@@ -186,3 +186,9 @@ pub(crate) mod theobald_coupled;
 /// REDUCED smoke on the labelled PLACEHOLDER vessel of
 /// cases/dust/rembeVented.jsonc (docs/17 DST-11).
 pub(crate) mod dst_rembe;
+
+/// docs/19 4.3, Gate VER-01: the steady scalar convection-diffusion MMS -
+/// the observed order of the four convection schemes on the exact
+/// trigonometric field of `vv::mms`, run live on N = 16/32/64 at two
+/// diffusivities, with the result document of docs/19 8.
+pub(crate) mod ver01;

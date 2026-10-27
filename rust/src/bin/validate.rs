@@ -4282,6 +4282,15 @@ fn run(c: &mut Checks) -> Result<()> {
     c.ran("check_dst_rembe", r)?;
     c.leave_gate();
     }
+    // docs/19 4.3 - VER-01: the steady scalar convection-diffusion MMS, the
+    // observed order of the four convection schemes on the exact field of
+    // vv::mms, run live, in src/bin/validate_gates/ver01.rs.
+    if c.section("VER-01: steady scalar convection-diffusion MMS, observed order per convection scheme (docs/19 4.3)") {
+    c.enter_gate(validate_gates::ver01::GATE);
+    let r = validate_gates::ver01::check_ver01(c, &gpu);
+    c.ran("check_ver01", r)?;
+    c.leave_gate();
+    }
 
     Ok(())
 }
