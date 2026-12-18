@@ -1626,7 +1626,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `controlDict/adjustTimeStep` | `yes` in `ofgpu-vof` only (with `maxCo`, `maxDeltaT`) | — | `yes` under every other driver | a fixed `deltaT` | `io::case::tests` (§20.2 row); `ofgpu-vof`'s pair test |
 | `solvers/alpha.<phase1>/*` and `<algo>/nAlphaSubCycles`, `nAlphaCorr`, `MULESCorr`, `alphaApplyPrevCorr` in `ofgpu-vof` (`src/vof.rs`, T20-VOF-01) | `cAlpha`; `nAlphaSubCycles` (a prescribed count, 1 to `maxAlphaSubCycles`, guarded by `maxAlphaCo` at run time, §20.2); `nLimiterIter`; `nAlphaCorr 1`, `MULESCorr no`, `alphaApplyPrevCorr no` accepted as what the step does. Those three, like `Gauss linear` and a laminar `momentumTransport` below, are accepted only at the one value the step always takes, so they have no §13.4.1 pair: there is no second honoured value | `<algo>/cAlpha`, `<algo>/nAlphaLimiterIters`, `<algo>/nAlphaSubCycles`; a quoted pattern key (`"alpha.*"`) | every other entry and value (`solver`, `smoother`, `tolerance`, `nSweeps`, geometric-VOF keys, ...), each **was silent**; `nAlphaSubCycles` outside 1 to `maxAlphaSubCycles`, an unreadable count or switch, and the two spellings of one quantity disagreeing (`Error::Config`, not downgradable) | the explicit FCT step, the entry ignored | `vof::tests::{the_alpha_entries_the_step_cannot_honour_are_refused_by_name, the_alpha_entries_that_map_onto_the_step_are_honoured, a_prescribed_alpha_sub_cycle_count_is_taken_exactly_or_refused, c_alpha_is_read_from_the_algorithm_dictionary_the_case_wrote}`; the `nAlphaSubCycles` (both spellings), `nLimiterIter` and `solvers/alpha.water/cAlpha` knobs of `ofgpu-vof`'s pair test |
 | `divSchemes/div(phi,alpha…)`, `div(phirb,alpha…)` in `ofgpu-vof` (T20-VOF-01) | `Gauss linear` (the linear high-order face value of §20.2's FCT) | `divSchemes/default` when there is no entry; `div(T,alpha)` for `div(T,alpha.<phase1>)` | anything else (`Gauss vanLeer`, `Gauss interfaceCompression …`, `Gauss MPLIC`, `bounded Gauss …`), **was silent** | `Gauss linear` | `vof::tests::alpha_div_schemes_other_than_gauss_linear_are_refused_by_name` |
-| `momentumTransport` / `turbulenceProperties` in `ofgpu-vof` (`src/vof.rs`, T20-VOF-01) | the laminar spellings: `simulationType laminar` (model absent or `Stokes`); `RAS`/`RASModel` with the model absent, empty or `laminar` | — | every turbulence model, `turbulence off` included, and every other `simulationType`, **was silent** (run laminar) | laminar (the mixture viscosity alone) | `vof::tests::{momentum_transport_other_than_laminar_is_refused_by_name, every_laminar_spelling_of_momentum_transport_is_accepted}` |
+| `momentumTransport` / `turbulenceProperties` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-01, T20-VOF-03) | the laminar spellings: `simulationType laminar` (model absent or `Stokes`); `RAS`/`RASModel` with the model absent, empty or `laminar`; and (§20.6, T20-VOF-03) `RAS`/`RASModel` with `kEpsilon`, `realizableKE` or `kOmegaSST` (and the registry's capitalised spellings), run in the mixture on `mu_eff = mu_mix + rho_mix nu_t`; `turbulence off` with one of the three runs laminar, bit for bit | `vof_tests::a_turbulent_dam_break_runs_with_each_of_the_three_models` (each closure against the laminar run of the same dam break) | every other RAS model (`RNGkEpsilon`, `kOmega`, `LaunderSharmaKE`, `SpalartAllmaras`, `kOmegaSSTLM`, `kOmegaSSTGamma`, ...) and every other `simulationType`, **was silent** (run laminar) before T20-VOF-01; under §20.6 also `adjustTimeStep yes`, `-maxCo`, `-restartWrite`/`-restartFrom`, a missing `0/k`, `0/<epsilon\|omega>` or `0/nut`, and an `endTime` that is not a whole number of `deltaT` (`Error::Config`, not downgradable) | laminar (the mixture viscosity alone) | `vof::tests::{momentum_transport_other_than_the_three_ras_models_is_refused_by_name, every_laminar_spelling_of_momentum_transport_is_accepted, the_ras_case_controls_follow_the_vof_case}`; `vof_tests::{a_turbulent_dam_break_runs_with_each_of_the_three_models, a_turbulent_run_refuses_what_it_cannot_honour}`; `tests/vof_ras.rs` (the §20.6 gate) |
 | polyMesh `boundary` `type` (`src/mesh.rs`, `PatchKind::from_type`) | `wall`, `empty`, `symmetry`, `cyclic`, `processor`, `patch` | `mappedWall` → wall; `symmetryPlane` → symmetry; `wedge` is its own kind (§119.1); `cyclicAMI`, `cyclicSlip` → cyclic; `processorCyclic` → processor; unknown → generic | none — a mesh's patch type is a fact about the mesh, not a setting; a `cyclicAMI` pair is imprinted into a conformal one by `io::polymesh` first (§120.13) | — | no test of its own: `from_type` is total, and `io::polymesh` refuses a `cyclic` without a `neighbourPatch` |
 | JSONC `motion` block (`src/io/case_json.rs`, `JsonMotion::lower`; §105.12) | `patches[]` rules `fixed`, `slide`, `move` with a `linear` or `sine` law, and `walls`, in `ofgpu-lowmach` on a transient laminar run | none | an unknown key; a law on `fixed`/`slide`; a `move` without one; a sine period that is not positive; a law that moves nothing; in `ofgpu-lowmach` a steady run, `-restartFrom`, `-restartWrite`, `-heaterPower`, `-sealed`, a turbulence model, `sources`, the `output` block, `-output` other than `foam`, a cyclic pair, a wall whose `U` is not a fixed value, a wall whose `U` value is not its law's velocity at `t = 0`, a moving fixed-velocity patch not in `walls`; the whole block in `ofgpu-k-epsilon`, `ofgpu-sample`, `ofgpu-decompose` | NOT downgradable | `io::case_json::tests::{a_motion_block_lowers_to_its_rule_table, a_motion_law_that_moves_nothing_or_has_no_period_is_refused_by_name, the_motion_reader_refuses_a_law_on_a_fixed_patch_and_a_move_without_one}`; `ofgpu-lowmach`'s `the_motion_block_is_refused_by_name_where_it_cannot_be_honoured` and `the_motion_block_changes_what_the_run_writes_and_the_stroke_follows_its_law` |
 
@@ -2144,6 +2144,112 @@ phi_g = -(g . x)_f (rho_N - rho_P) Delta_f |Sf| rAU_f  +  sigma-curvature term
 *Test*: a sealed tank of two stratified fluids at rest must stay at rest to
 round-off. That test fails immediately if `p_rgh` is not used, and it is the
 one test that proves this section is right.
+
+### 20.6 Turbulence in the mixture — RAS (T20-VOF-03)
+
+`ofgpu-vof` runs three RAS closures in the two-phase mixture: k-epsilon (§6.1,
+Launder & Spalding 1974), realizable k-epsilon (§40, Shih, Liou, Shabbir, Yang
+& Zhu 1995) and k-omega SST (§6.3, Menter 1994). The momentum equation of
+§20.3-§20.5 becomes
+
+```
+mu_eff = mu_mix + rho_mix nu_t                        cells AND boundary faces
+d(rho U)/dt + div(rho_phi U) - div(mu_eff grad U) - (grad U) . grad(mu_eff) = -grad(p_rgh) + (unchanged forces)
+```
+
+The last term on the left is the transpose half of the Boussinesq stress
+`mu_eff (grad U + grad U^T)` with a varying viscosity, `div(mu grad(u)^T) =
+(grad mu) . grad(u)^T` of §38.5(ii), built explicitly once per step from `U^n`
+and `nu_t^n` exactly as the single-phase momentum equation builds it. It is
+added under RAS ONLY: the laminar VOF equation does not carry it (its `mu`
+varies across the interface too), and adding it there is a numerics change
+that is the user's decision. The `2/3 rho k` part of the Boussinesq stress is
+absorbed into `p_rgh`, so the written `p_rgh` is the modified pressure.
+
+**The model's own equations.** k and epsilon/omega are transported unchanged,
+in their KINEMATIC form (§6.1, §40, §6.3), on the volumetric `phi` with one
+uniform `nu = mu_1/rho_1`, phase 1's kinematic viscosity; the wall functions of
+§6.4 see the same `nu`. There is no buoyancy production `G_b` (the models'
+gravity is zero). The rho-weighted form of §156 is not used. Stated
+limitation: cells and walls in phase 2 see phase 1's `nu`. Interface-turbulence
+corrections are NOT implemented and were NOT read: the buoyancy-modified
+production at the interface (Devolder, Rauwoens & Troch, *Coastal Eng.* 125
+(2017) 81–94) and the over-production of k beneath surface waves (Larsen &
+Fuhrman, *J. Fluid Mech.* 853 (2018) 419–460).
+
+**The order of one step.** (1) `alpha`; (2) the mixture properties; (3)
+`mu_eff` and the transpose stress from `nu_t^n`; (4) PISO; then, in the
+driver, (5) `inletOutlet` of k and the dissipation field from the NEW `phi`,
+and (6) the model's correction on the new `U` and `phi`.
+
+**What is accepted.** `simulationType laminar` (model absent or `Stokes`);
+`RAS`/`RASModel` with `RAS/model` (or `RAS/RASModel` when only that is
+present) absent, empty, `laminar`, or one of `kEpsilon`/`KEpsilon`,
+`realizableKE`/`RealizableKE`, `kOmegaSST`/`KOmegaSST` (the registry's
+spellings). Every other RAS model is refused by name (available: laminar,
+kEpsilon, realizableKE, kOmegaSST), every other `simulationType` too
+(available: laminar, RAS), a laminar model other than `Stokes` too;
+`-permissive` runs a refused model laminar. `RAS { ...; turbulence off; }`
+with one of the three builds no model, needs no `0/k`, and runs the laminar
+path bit for bit: a frozen `nu_t = 0` through the RAS path would add the
+transpose term from `grad(mu_mix)` at the interface, which the laminar
+equation does not carry.
+
+**The models' controls.** `read_case_controls`, unchanged (so a RAS VOF case
+names `div(phi,k)` and `div(phi,<epsilon|omega>)`, or a `divSchemes` default,
+and their solvers, as every RAS case does), with `nu = mu_1/rho_1`, gravity
+zero, the run's fixed `deltaT` under Euler, `p_rgh`'s solver for the SST wall
+distance, and the relaxation of k and the dissipation field from the case's
+own `relaxationFactors/equations` entry, else **1**: `ofgpu-vof` is
+one-outer-corrector transient, and `TurbulenceControls`' 0.7 is a steady
+default that would lag k behind the flow.
+
+**What a turbulent run refuses** (hard errors, not `-permissive`-able, each
+naming the entry and this section): `controlDict adjustTimeStep yes` and
+`-maxCo` (the models take `deltaT` once, at construction, and have no per-step
+setter); `-restartWrite` and `-restartFrom` (the checkpoint has no turbulence
+field); a missing `0/k`, `0/<epsilon|omega>` or `0/nut` at the start time
+(`nut`'s patch types are its wall treatment, §15.5, and the writer needs its
+template); an `endTime / deltaT` that is not a whole number of steps,
+`|n - round(n)| > 1e-6 max(n, 1)` (the driver clips the last step to land on
+`endTime`, which would hand the models a step they do not know). The written
+time directories carry `k`, the dissipation field and `nut` after `alpha`, `U`
+and `p_rgh`.
+
+**The laminar path is bit for bit what it was**: `Vof::step` issues exactly
+the launches it issued before this section, and no buffer of this section is
+allocated before the first `Vof::step_with_nut`.
+
+*Test*: `tests/vof_ras.rs`, in both builds. A 40 x 16 x 1 channel (inlet,
+outlet, two walls) full of phase 1 (`alpha = 1`, `rho_1 = 1000`, `mu_1 =
+1e-3`) is run 40 steps of 0.025 s by `Vof::step_with_nut` and a model, and by
+the transient single-phase PISO solver (`Simple`, transpose stress on) and the
+same model on the same mesh, from the same flux; rows U, `p_rgh/rho_1` against
+`p`, phi, k, the dissipation field, nut and `max |alpha - 1|`, each as
+`max|a - b| / max|b|`, must be at most class R's 1e-9 (1e-5 under `single`,
+D-F32-1), for kEpsilon, realizableKE and kOmegaSST. The run is not bit-identical
+by construction (`rho_1` scales every coefficient, `alpha` drifts from 1 by the
+continuity error, the solves amplify ulps), hence a tolerance, fixed before
+anything was measured; `rho_1 = 1000` makes a missing `rho` in `rho_mix nu_t`
+an O(1) miss. Two controls: the laminar single-phase run must be more than
+1e-3 away (the eddy viscosity matters here), and the turbulent single-phase run
+without the transpose stress more than ten times the gate or the pair's own
+distance away (the stress matters). The linear solves run at 1e-14, relTol 0,
+in at most 500 sweeps; under `single` at 1e-6 in at most 100, an input control
+and not a gate tolerance (§141.9's raw float floor: a float PBiCGStab driven
+past it degenerates, and §118.4's refinement carries the accuracy). Under
+`single` an error raised while stepping is printed `STOPPED` with its step and
+the test goes on; a setup error fails both builds.
+
+*Measured* (2026-12-19, f64): every row of the three closures at most
+8.1e-13 (U 1.7e-15 to 1.9e-15, `p` 3.6e-13 to 8.1e-13, nut 4.5e-15 to
+7.0e-14, `alpha` 1.4e-15 to 1.9e-15); N1 8.75e-2, N2 4.24e-4. Under
+`single` (1e-6 in 100) every run completes: the kEpsilon rows are 5.2e-6
+(`alpha`) and 9.4e-4 to 3.2e-3 (the other six, MISSED), the kOmegaSST rows
+1.6e-6 to 9.0e-5 (`p` MISSED), the realizableKE rows 4.5e-6 to 5.8e-5 (`p`,
+k and nut MISSED); N1 8.75e-2 holds, and N2 4.24e-4 is printed MISSED against
+the bar the kEpsilon pair's 9.4e-4 sets (9.4e-3). With 1e-6 in 300 the
+kEpsilon single-phase run went NaN at step 14 of 40.
 
 ---
 

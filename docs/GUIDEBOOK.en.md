@@ -763,7 +763,7 @@ field**.
 | `ofgpu-lowmach` | **U, p**, T, turbulence | directory / JSONC |
 | `ofgpu-buoyant` | **U, p**, T, buoyancy | directory |
 | `ofgpu-plume` | **U, p**, T, buoyant plume | directory |
-| `ofgpu-vof` | **U, p**, α — two-phase free surface | directory |
+| `ofgpu-vof` | **U, p**, α — two-phase free surface, laminar or RAS (kEpsilon, realizableKE, kOmegaSST) | directory |
 | `ofgpu-cht` | multi-region conduction + conjugate natural convection + thermal stress | JSONC |
 | `ofgpu-datacentre` | data-centre room (fans, tiles, humidity, metrics) | JSONC |
 | `ofgpu-compressible` | **U, p, T** — compressible, all speeds (SPEC-LIT §122-§127) | directory / JSONC |

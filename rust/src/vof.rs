@@ -27,7 +27,10 @@
 //!   ofgpu `SPEC-LIT.md` §20 (all five subsections) and §22 (the tests),
 //!     together with §2.4, §3, §4, §5.1 and §5.4, which the assembly here is
 //!     built out of; §120.14, the VOF-family boundary conditions this
-//!     solver rewrites once per time step.
+//!     solver rewrites once per time step; §20.6 (T20-VOF-03), the RAS
+//!     closures of §6.1, §6.3 and §40 (Launder & Spalding 1974; Menter 1994;
+//!     Shih et al. 1995) run in the mixture, with §38.5(ii)'s transpose
+//!     stress.
 //! No GPL-licensed source was consulted.
 //!
 //! # What this module owns
@@ -63,6 +66,12 @@
 //! 6  momentum predictor                                     §3, §5.1
 //! 7  n_correctors x [ rAU, HbyA, phi_HbyA | p_rgh | correct ]   §5.4
 //! ```
+//!
+//! Under RAS ([`Vof::step_with_nut`], §20.6) step 3 also writes
+//! `mu_eff = mu + rho nu_t` over the momentum laplacian's coefficient and
+//! builds the transpose stress `(grad U) . grad(mu_eff)` from `U^n`; the
+//! caller runs the model on the new `U` and `phi` afterwards. [`Vof::step`]
+//! issues exactly the launches it always did.
 //!
 //! Step 2 comes first because steps 3 and 4 are statements about the *new*
 //! `alpha`, and because the momentum equation must see a `rho_phi` consistent
@@ -150,7 +159,7 @@ use crate::contact_angle::{self, ContactAngleDevice, ContactAngleFaces};
 use crate::marangoni::{self, Marangoni, MarangoniModel};
 use crate::momentum::BuoyancyCoeffs;
 use crate::solver::{self, SolverKernels, SolverPerformance, SolverWorkspace};
-use crate::{Label, Scalar, Vec3};
+use crate::{Label, Scalar, Tensor, Vec3};
 
 // ==========================================================================
 //  Physical properties
@@ -496,6 +505,10 @@ struct VofKernels {
     correct_flux: CudaFunction,
     correct_flux_boundary: CudaFunction,
     correct_velocity: CudaFunction,
+    /// SPEC-LIT 20.6: `mu_eff = mu + rho nu_t`, launched only under RAS.
+    add: CudaFunction,
+    /// SPEC-LIT 20.6 and 38.5(ii): `(grad U) . grad(mu_eff)`, under RAS only.
+    stress: CudaFunction,
 
     // simple.cu
     face_flux_sum: CudaFunction,
@@ -548,6 +561,8 @@ impl VofKernels {
             correct_flux: m.func("momCorrectFlux")?,
             correct_flux_boundary: m.func("momCorrectFluxBoundary")?,
             correct_velocity: m.func("momCorrectVelocity")?,
+            add: m.func("momAdd")?,
+            stress: m.func("momStressCorrection")?,
 
             face_flux_sum: s.func("smpFaceFluxSum")?,
             pick_value: s.func("smpPickValue")?,
@@ -564,7 +579,7 @@ impl VofKernels {
 ///
 /// Borrows the mesh for its whole life. Setup writes the fields through the
 /// `_mut` accessors, calls [`Vof::initialise`] once, and then only ever calls
-/// [`Vof::step`].
+/// [`Vof::step`] (or, under RAS, [`Vof::step_with_nut`], SPEC-LIT 20.6).
 pub struct Vof<'m> {
     m: &'m GpuMesh,
     props: VofProperties,
@@ -669,8 +684,43 @@ pub struct Vof<'m> {
     div_phi: DevBuf<Scalar>,
     red: DevBuf<Scalar>,
 
+    // ---- RAS (SPEC-LIT 20.6) ----------------------------------------------
+    /// The eddy-viscosity buffers, allocated on the first
+    /// [`Vof::step_with_nut`]. A laminar run never allocates them.
+    eddy: Option<VofEddy>,
+    /// Whether this step's momentum equation carries the transpose stress:
+    /// set at the top of every step, true only under [`Vof::step_with_nut`].
+    stress_live: bool,
+
     pinned: bool,
     reference_cell: usize,
+}
+
+/// SPEC-LIT 20.6's buffers: `mu_eff = mu + rho nu_t` and the transpose half
+/// of the Boussinesq stress, `(grad U) . grad(mu_eff)`.
+struct VofEddy {
+    mu_eff: GpuScalarField,
+    /// `rho nu_t`, cells and boundary faces.
+    rho_nut: GpuScalarField,
+    grad_u: DevBuf<Tensor>,
+    grad_mu: DevBuf<Vec3>,
+    stress: DevBuf<Vec3>,
+    /// One component of `stress`, for `fvm_su`.
+    tmp_cell: DevBuf<Scalar>,
+}
+
+impl VofEddy {
+    fn new(gpu: &Gpu, m: &GpuMesh) -> Result<Self> {
+        let n = m.n_local().max(1);
+        Ok(Self {
+            mu_eff: GpuScalarField::zeros(gpu, m, "muEff")?,
+            rho_nut: GpuScalarField::zeros(gpu, m, "rhoNut")?,
+            grad_u: gpu.zeros(n)?,
+            grad_mu: gpu.zeros(n)?,
+            stress: gpu.zeros(n)?,
+            tmp_cell: gpu.zeros(n)?,
+        })
+    }
 }
 
 impl<'m> Vof<'m> {
@@ -780,6 +830,9 @@ impl<'m> Vof<'m> {
             force_flux: GpuSurfaceScalarField::zeros(gpu, m, "forceFlux")?,
             div_phi: gpu.zeros(one(n))?,
             red: gpu.zeros(1)?,
+
+            eddy: None,
+            stress_live: false,
 
             pinned: false,
             reference_cell: 0,
@@ -2213,6 +2266,19 @@ impl<'m> Vof<'m> {
             )?;
         }
 
+        // SPEC-LIT 20.6: under RAS the Boussinesq stress
+        // `mu_eff (grad U + grad U^T)` with a varying `mu_eff` carries its
+        // transpose half, `(grad U) . grad(mu_eff)` (§38.5(ii)), explicit,
+        // as `Momentum`'s `variable_viscosity_stress` branch adds it. Built
+        // once per step by `update_eddy_viscosity`. A laminar step never
+        // enters this branch, so its matrix is the one it always was.
+        if self.stress_live {
+            let Self { vk, fvk, a, eddy, .. } = self;
+            let e = eddy.as_mut().expect("step_with_nut allocates the eddy buffers");
+            launch_component(gpu, &vk.vec_component, &mut e.tmp_cell, &e.stress, cmpt, n)?;
+            fv::fvm_su(gpu, fvk, a, m, &e.tmp_cell, 1.0)?;
+        }
+
         // SPEC-LIT §87.4: the tangential interfacial stress, as a wholly
         // explicit cell source `source[P] += V_P f_M,P[cmpt]`.
         //
@@ -2554,6 +2620,36 @@ impl<'m> Vof<'m> {
     ///
     /// See the module header for why the order is the order.
     pub fn step(&mut self, gpu: &Gpu, dt: Scalar) -> Result<VofPerformance> {
+        self.step_impl(gpu, dt, None)
+    }
+
+    /// One step with an eddy viscosity (SPEC-LIT 20.6). `nut` is the
+    /// model's field, boundary values evaluated; the momentum equation runs
+    /// on `mu_eff = mu_mix + rho_mix nu_t` with the transpose stress, from
+    /// this `nut` and the `U` the step starts from. [`Self::mu`] stays the
+    /// mixture viscosity.
+    ///
+    /// Refuses a `nut` whose `f` is shorter than the cell count or whose `bf`
+    /// is not one value per boundary face.
+    pub fn step_with_nut(&mut self, gpu: &Gpu, dt: Scalar, nut: &GpuScalarField) -> Result<VofPerformance> {
+        let m = self.m;
+        if nut.f.len() < m.n_cells || nut.bf.len() != m.n_boundary_faces {
+            return Err(Error::Config(format!(
+                "Vof::step_with_nut: nut has {} cell and {} boundary-face values; the mesh has {} \
+                 cells and {} boundary faces (SPEC-LIT 20.6)",
+                nut.f.len(),
+                nut.bf.len(),
+                m.n_cells,
+                m.n_boundary_faces
+            )));
+        }
+        self.step_impl(gpu, dt, Some(nut))
+    }
+
+    /// [`Self::step`] and [`Self::step_with_nut`]: `None` issues exactly the
+    /// launches a laminar step always issued, in the same order.
+    fn step_impl(&mut self, gpu: &Gpu, dt: Scalar, nut: Option<&GpuScalarField>) -> Result<VofPerformance> {
+        self.stress_live = nut.is_some();
         let m = self.m;
         let n = m.n_cells;
         if n == 0 {
@@ -2587,6 +2683,10 @@ impl<'m> Vof<'m> {
         // §20.1 to §20.3.
         let (n_sub, co) = self.solve_alpha(gpu, dt)?;
         self.update_properties(gpu)?;
+        // SPEC-LIT 20.6: mu_eff and the transpose stress, from nu_t^n.
+        if let Some(nut) = nut {
+            self.update_eddy_viscosity(gpu, nut)?;
+        }
         self.update_rho_phi(gpu)?;
 
         // §20.4 and §20.5.
@@ -2630,6 +2730,50 @@ impl<'m> Vof<'m> {
             alpha_courant: co,
             continuity_error,
         })
+    }
+
+    /// SPEC-LIT 20.6, steps 1-4: `mu_eff = mu + rho nu_t` on cells and
+    /// boundary faces, its face value into `mu_face` and `mu_mag_sf` (over
+    /// what [`Self::update_properties`] wrote, for this step only), and the
+    /// transpose stress `(grad U) . grad(mu_eff)` exactly as
+    /// `Momentum::update_viscosity` computes its own.
+    fn update_eddy_viscosity(&mut self, gpu: &Gpu, nut: &GpuScalarField) -> Result<()> {
+        let m = self.m;
+        let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
+        if self.eddy.is_none() {
+            self.eddy = Some(VofEddy::new(gpu, m)?);
+        }
+        let Self { vk, fvk, eddy, rho, mu, mu_face, mu_mag_sf, u, .. } = self;
+        let e = eddy.as_mut().expect("allocated above");
+
+        // 1. `momMul` then `momAdd`: both take (out, a, b, n).
+        launch_mul(gpu, &vk.mul, &mut e.rho_nut.f, &rho.f, &nut.f, n)?;
+        launch_mul(gpu, &vk.mul, &mut e.rho_nut.bf, &rho.bf, &nut.bf, nbf)?;
+        launch_mul(gpu, &vk.add, &mut e.mu_eff.f, &mu.f, &e.rho_nut.f, n)?;
+        launch_mul(gpu, &vk.add, &mut e.mu_eff.bf, &mu.bf, &e.rho_nut.bf, nbf)?;
+
+        // 2-3.
+        fv::interpolate_linear(gpu, fvk, mu_face, &e.mu_eff, m)?;
+        launch_mul(gpu, &vk.mul, &mut mu_mag_sf.f, &mu_face.f, &m.mag_sf, nif)?;
+        launch_mul(gpu, &vk.mul, &mut mu_mag_sf.bf, &mu_face.bf, &m.b_mag_sf, nbf)?;
+
+        // 4.
+        fv::fvc_grad_vector(gpu, fvk, &mut e.grad_u, u, m)?;
+        fv::fvc_grad_scalar(gpu, fvk, &mut e.grad_mu, &e.mu_eff, m)?;
+        if n > 0 {
+            let nl = n as Label;
+            let f = vk.stress.clone();
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&f)
+                    .arg(&mut e.stress)
+                    .arg(&e.grad_u)
+                    .arg(&e.grad_mu)
+                    .arg(&nl)
+                    .launch(cfg_for(n))?;
+            }
+        }
+        Ok(())
     }
 
     // ---- diagnostics ------------------------------------------------------
@@ -3221,46 +3365,82 @@ fn one_spelling<T: PartialEq + Copy>(a: AlphaEntry<T>, b: AlphaEntry<T>) -> Resu
     }
 }
 
-/// SPEC-LIT 13.4, T20-VOF-01: `ofgpu-vof` has no turbulence closure, so
-/// `constant/momentumTransport` (or `turbulenceProperties`, the first that
-/// exists) is accepted only where it says laminar.
-fn refuse_turbulence(case_dir: &Path) -> Result<()> {
+/// The registry's spellings of the three closures `ofgpu-vof` runs in the
+/// mixture (SPEC-LIT 20.6).
+const VOF_RAS_MODELS: [&str; 6] = ["kEpsilon", "KEpsilon", "realizableKE", "RealizableKE", "kOmegaSST", "KOmegaSST"];
+
+/// The case's `constant/momentumTransport` (or `turbulenceProperties`, the
+/// first that exists), with its file name; `None` when it has neither.
+fn momentum_transport_dict(case_dir: &Path) -> Result<Option<(&'static str, FoamDict)>> {
     for nm in ["momentumTransport", "turbulenceProperties"] {
         let p = case_dir.join("constant").join(nm);
-        if !p.exists() {
-            continue;
+        if p.exists() {
+            return Ok(Some((nm, FoamDict::read(&p)?)));
         }
-        let d = FoamDict::read(&p)?;
-        let word = |k: &str| d.get(k).and_then(|v| v.split_whitespace().next()).unwrap_or("").to_string();
-        let st = d.get("simulationType").and_then(|v| v.split_whitespace().next()).unwrap_or("RAS").to_string();
-        let (key, value, available) = match st.as_str() {
-            "laminar" => ("laminar/model", word("laminar/model"), "Stokes"),
-            "RAS" | "RASModel" => {
-                let key = if !d.has("RAS/model") && d.has("RAS/RASModel") { "RAS/RASModel" } else { "RAS/model" };
-                (key, word(key), "laminar")
-            }
-            _ => {
-                return crate::io::contract::unsupported_note(
-                    &format!("constant/{nm}/simulationType"),
-                    &st,
-                    &["laminar", "RAS"],
-                    VOF_NO_TURBULENCE,
-                    "laminar (the mixture viscosity alone)",
+    }
+    Ok(None)
+}
+
+/// The first word of entry `k`, or `""`.
+fn first_word(d: &FoamDict, k: &str) -> String {
+    d.get(k).and_then(|v| v.split_whitespace().next()).unwrap_or("").to_string()
+}
+
+/// `simulationType` (`RAS` when absent) and, for `RAS`/`RASModel`, the key
+/// that names the model: `RAS/model`, or `RAS/RASModel` when only that is
+/// present.
+fn transport_request(d: &FoamDict) -> (String, &'static str) {
+    let st = d.get("simulationType").and_then(|v| v.split_whitespace().next()).unwrap_or("RAS").to_string();
+    let key = if !d.has("RAS/model") && d.has("RAS/RASModel") { "RAS/RASModel" } else { "RAS/model" };
+    (st, key)
+}
+
+/// SPEC-LIT 13.4 and 20.6: `ofgpu-vof` accepts a laminar `momentumTransport`
+/// and the three RAS closures [`VofRas`] runs; every other model and every
+/// other `simulationType` is refused by name.
+fn refuse_turbulence(case_dir: &Path) -> Result<()> {
+    let Some((nm, d)) = momentum_transport_dict(case_dir)? else {
+        return Ok(());
+    };
+    let (st, ras_key) = transport_request(&d);
+    let fallback = "laminar (the mixture viscosity alone)";
+    match st.as_str() {
+        "laminar" => {
+            let value = first_word(&d, "laminar/model");
+            if !(value.is_empty() || value == "Stokes") {
+                crate::io::contract::unsupported_note(
+                    &format!("constant/{nm}/laminar/model"),
+                    &value,
+                    &["Stokes"],
+                    VOF_TURBULENCE_NOTE,
+                    fallback,
                     (),
-                );
+                )?;
             }
-        };
-        if !(value.is_empty() || value == available) {
+        }
+        "RAS" | "RASModel" => {
+            let value = first_word(&d, ras_key);
+            if !(value.is_empty() || value == "laminar" || VOF_RAS_MODELS.contains(&value.as_str())) {
+                crate::io::contract::unsupported_note(
+                    &format!("constant/{nm}/{ras_key}"),
+                    &value,
+                    &["laminar", "kEpsilon", "realizableKE", "kOmegaSST"],
+                    VOF_TURBULENCE_NOTE,
+                    fallback,
+                    (),
+                )?;
+            }
+        }
+        _ => {
             crate::io::contract::unsupported_note(
-                &format!("constant/{nm}/{key}"),
-                &value,
-                &[available],
-                VOF_NO_TURBULENCE,
-                "laminar (the mixture viscosity alone)",
+                &format!("constant/{nm}/simulationType"),
+                &st,
+                &["laminar", "RAS"],
+                VOF_TURBULENCE_NOTE,
+                fallback,
                 (),
             )?;
         }
-        return Ok(());
     }
     Ok(())
 }
@@ -3412,9 +3592,111 @@ fn check_alpha_div_schemes(s: &FvSchemes, phase1: &str) -> Result<()> {
 }
 
 /// The note of [`refuse_turbulence`]'s refusals.
-const VOF_NO_TURBULENCE: &str = "ofgpu-vof has no turbulence closure: its momentum equation carries \
-     the two phases' mixture viscosity only (SPEC-LIT 20.3); turbulence in a VOF run is planned \
-     (docs/20 T20-VOF-03)";
+const VOF_TURBULENCE_NOTE: &str = "ofgpu-vof runs three RAS closures in the two-phase mixture, kEpsilon, \
+     realizableKE and kOmegaSST, on mu_eff = mu_mix + rho_mix nu_t (SPEC-LIT 20.6); every other model \
+     and simulationType is refused, and RAS with turbulence off runs the mixture viscosity alone";
+
+/// SPEC-LIT 20.6: what a turbulent VOF run reads from its case.
+pub struct VofRas {
+    /// `read_case_controls` with SPEC-LIT 20.6's overrides applied.
+    pub cc: crate::io::case::CaseControls,
+    /// Active, and one of KEpsilon / RealizableKE / KOmegaSST.
+    pub selection: crate::models::TurbulenceSelection,
+    /// `props.mu1 / props.rho1`, in `Scalar`.
+    pub nu: Scalar,
+}
+
+impl VofRas {
+    /// `Ok(None)` for a laminar case, a case with no
+    /// `momentumTransport`/`turbulenceProperties`, and `turbulence off`
+    /// (that last one also `warn_once`s that it runs the mixture viscosity
+    /// alone). A model [`VofProperties::from_case`] refused and `-permissive`
+    /// let through is `None` too: it runs laminar, as the refusal says.
+    ///
+    /// Under RAS: `controlDict adjustTimeStep yes` is a hard error (the
+    /// models take deltaT once, at construction); otherwise
+    /// `read_case_controls`, unchanged, with the overrides of SPEC-LIT 20.6 -
+    /// phase 1's `nu`, no gravity, this run's fixed Euler deltaT, the
+    /// pressure solver for the SST wall distance, and a relaxation of 1 for
+    /// k and the dissipation field unless the case names its own.
+    ///
+    /// Call after any `-deltaT` override has been applied to `ctrl`.
+    pub fn from_case(case_dir: &Path, props: &VofProperties, ctrl: &VofControls) -> Result<Option<Self>> {
+        let Some((nm, d)) = momentum_transport_dict(case_dir)? else {
+            return Ok(None);
+        };
+        let (st, ras_key) = transport_request(&d);
+        if !matches!(st.as_str(), "RAS" | "RASModel") {
+            return Ok(None);
+        }
+        let model = first_word(&d, ras_key);
+        if !VOF_RAS_MODELS.contains(&model.as_str()) {
+            return Ok(None);
+        }
+        if !d.bool("RAS/turbulence", true) {
+            crate::io::contract::warn_once(
+                "vof/RAS/turbulence",
+                &format!(
+                    "constant/{nm}: RAS {{ model {model}; turbulence off; }} - ofgpu-vof builds no \
+                     model and runs the mixture viscosity alone (SPEC-LIT 20.6)"
+                ),
+            );
+            return Ok(None);
+        }
+        if ctrl.adjust_time_step {
+            return Err(Error::Config(format!(
+                "system/controlDict adjustTimeStep yes: a turbulent ofgpu-vof run ({model}) steps at \
+                 a fixed deltaT, because the RAS models take deltaT once, at construction \
+                 (SPEC-LIT 20.6). Write adjustTimeStep no, or run the case laminar"
+            )));
+        }
+
+        let nu = props.mu1 / props.rho1;
+        let diss = if model.contains("Omega") { "omega" } else { "epsilon" };
+        let mut cc = crate::io::case::read_case_controls(case_dir)?;
+        cc.nu = nu;
+        cc.buoyancy.g = Vec3::ZERO;
+        cc.turb.delta_t = ctrl.delta_t;
+        cc.turb.ddt = crate::timescheme::DdtScheme::Euler;
+        cc.turb.steady = false;
+        cc.p_solver = ctrl.p_solver;
+        cc.turb.k_relax = crate::io::case::relaxation_factor(&cc.fv_solution, "k", 1.0)?;
+        cc.turb.eps_relax = crate::io::case::relaxation_factor(&cc.fv_solution, diss, 1.0)?;
+
+        let selection = crate::models::select_turbulence_model(&cc)?;
+        use crate::models::RasModel;
+        if !selection.active
+            || !matches!(selection.model, RasModel::KEpsilon | RasModel::RealizableKE | RasModel::KOmegaSST)
+        {
+            return Err(Error::Config(format!(
+                "constant/{nm}: {model} selected {} (active {}), which is not one of the closures \
+                 ofgpu-vof runs (kEpsilon, realizableKE, kOmegaSST; SPEC-LIT 20.6)",
+                selection.model.name(),
+                selection.active
+            )));
+        }
+        Ok(Some(Self { cc, selection, nu }))
+    }
+
+    /// "epsilon" or "omega".
+    pub fn dissipation(&self) -> &'static str {
+        self.selection.model.dissipation_field().unwrap_or("epsilon")
+    }
+
+    /// One banner line: the model, the section, the viscosity it runs on,
+    /// the `nu` its transport sees, and the fixed step.
+    pub fn describe(&self) -> String {
+        format!(
+            "turbulence: {} (SPEC-LIT 20.6): mu_eff = mu_mix + rho_mix nu_t; k and {} transported \
+             kinematically on phi with nu = mu1/rho1 = {} (phase 1's, in the molecular terms and the \
+             wall functions), no buoyancy production; fixed deltaT {}",
+            self.selection.describe(),
+            self.dissipation(),
+            self.nu,
+            self.cc.turb.delta_t
+        )
+    }
+}
 
 impl VofProperties {
     /// Read `constant/transportProperties`, `constant/g` and the compression
@@ -3423,6 +3705,12 @@ impl VofProperties {
     /// Viscosity may be given as the dynamic `mu` or the kinematic `nu`; the
     /// second is converted with that phase's own `rho`, which is the only
     /// density it could mean. `mu` wins where both are present.
+    ///
+    /// `momentumTransport` is checked here (SPEC-LIT 13.4, 20.6): a laminar
+    /// one and the three closures [`VofRas`] runs are accepted, everything
+    /// else is refused by name. A RAS model accepted here is run only by a
+    /// caller that also runs [`VofRas::from_case`] and steps with
+    /// [`Vof::step_with_nut`]; these properties alone describe the mixture.
     pub fn from_case(case_dir: &Path) -> Result<Self> {
         let mut c = Self::default();
         let names = phase_names(case_dir)?;
@@ -3567,8 +3855,8 @@ impl VofProperties {
             )));
         }
 
-        // SPEC-LIT 13.4, T20-VOF-01: a turbulence closure named for a run
-        // that has none is refused by name, not run laminar in silence.
+        // SPEC-LIT 13.4 and 20.6: a turbulence closure this solver does not
+        // run is refused by name, not run laminar in silence.
         refuse_turbulence(case_dir)?;
 
         // `constant/g`, through the reader that already knows both spellings.
@@ -5789,14 +6077,26 @@ mod tests {
         }
     }
 
-    /// SPEC-LIT 13.4, T20-VOF-01: `ofgpu-vof` has no turbulence closure, and
-    /// a case naming one used to run laminar with nothing printed.
+    /// SPEC-LIT 13.4 and 20.6, T20-VOF-03: `ofgpu-vof` runs kEpsilon,
+    /// realizableKE and kOmegaSST in the mixture; every other model and every
+    /// other `simulationType` is refused by name.
     #[test]
-    fn momentum_transport_other_than_laminar_is_refused_by_name() {
+    fn momentum_transport_other_than_the_three_ras_models_is_refused_by_name() {
         let _guard = crate::io::contract::permissive_test_guard();
         crate::io::contract::set_permissive(false);
         let dir = vof01_case("Mt", line!());
         let none = VofProperties::from_case(&dir).expect("the generated case reads");
+
+        for text in [
+            "simulationType RAS;\nRAS { model kEpsilon; turbulence on; }\n",
+            "simulationType RAS;\nRAS { model realizableKE; }\n",
+            "simulationType RAS;\nRAS { model kOmegaSST; turbulence off; }\n",
+            "simulationType RASModel;\nRAS { RASModel KOmegaSST; }\n",
+        ] {
+            vof01_transport(&dir, "momentumTransport", Some(text));
+            let got = VofProperties::from_case(&dir).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(got, none, "{text}");
+        }
 
         let refused = |text: &str, wants: &[&str]| {
             vof01_transport(&dir, "momentumTransport", Some(text));
@@ -5805,25 +6105,102 @@ mod tests {
             for w in wants {
                 assert!(msg.contains(w), "{text}: missing {w:?} in {msg}");
             }
+            msg
         };
-        let k_eps = "simulationType RAS;\nRAS { model kEpsilon; turbulence on; }\n";
-        refused(k_eps, &["constant/momentumTransport/RAS/model", "kEpsilon", "laminar", "T20-VOF-03"]);
-        refused("simulationType RAS;\nRAS { model kOmegaSST; turbulence off; }\n", &["kOmegaSST"]);
+        let rng = "simulationType RAS;\nRAS { model RNGkEpsilon; turbulence on; }\n";
+        let msg = refused(
+            rng,
+            &["constant/momentumTransport/RAS/model", "RNGkEpsilon", "kEpsilon", "realizableKE", "kOmegaSST", "SPEC-LIT 20.6"],
+        );
+        assert!(!msg.contains("planned") && !msg.contains("T20-VOF-03"), "{msg}");
+        refused("simulationType RAS;\nRAS { model SpalartAllmaras; }\n", &["SpalartAllmaras"]);
+        refused("simulationType RAS;\nRAS { model kOmegaSSTLM; }\n", &["kOmegaSSTLM"]);
         refused("simulationType LES;\nLES { model Smagorinsky; }\n", &["simulationType", "LES"]);
         refused("simulationType laminar;\nlaminar { model Maxwell; }\n", &["laminar/model", "Maxwell", "Stokes"]);
 
         vof01_transport(&dir, "momentumTransport", None);
-        vof01_transport(&dir, "turbulenceProperties", Some("simulationType RAS;\nRAS { RASModel kEpsilon; }\n"));
+        vof01_transport(&dir, "turbulenceProperties", Some("simulationType RAS;\nRAS { RASModel kOmega; }\n"));
         let msg = VofProperties::from_case(&dir).expect_err("turbulenceProperties is read too").to_string();
         assert!(msg.contains("constant/turbulenceProperties/RAS/RASModel"), "{msg}");
-        assert!(msg.contains("kEpsilon"), "{msg}");
+        assert!(msg.contains("kOmega"), "{msg}");
         vof01_transport(&dir, "turbulenceProperties", None);
 
-        vof01_transport(&dir, "momentumTransport", Some(k_eps));
+        vof01_transport(&dir, "momentumTransport", Some(rng));
         crate::io::contract::set_permissive(true);
         let got = VofProperties::from_case(&dir);
         crate::io::contract::set_permissive(false);
         assert_eq!(got.expect("-permissive runs laminar"), none);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SPEC-LIT 20.6, T20-VOF-03: what a turbulent VOF run reads from its
+    /// case - nothing at all for a laminar one.
+    #[test]
+    fn the_ras_case_controls_follow_the_vof_case() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let dir = vof01_case("Ras", line!());
+        let props = VofProperties::from_case(&dir).expect("props");
+        let ctrl = VofControls::from_case(&dir).expect("ctrl");
+        let ras = |ctrl: &VofControls| VofRas::from_case(&dir, &props, ctrl);
+
+        // (a) no file, (b) laminar, (c) turbulence off.
+        assert!(ras(&ctrl).expect("a").is_none(), "a");
+        vof01_transport(&dir, "momentumTransport", Some("simulationType laminar;\n"));
+        assert!(ras(&ctrl).expect("b").is_none(), "b");
+        vof01_transport(&dir, "momentumTransport", Some("simulationType RAS;\nRAS { model kOmegaSST; turbulence off; }\n"));
+        assert!(ras(&ctrl).expect("c").is_none(), "c");
+
+        // (d) kOmegaSST with its two convection entries.
+        let sch = "system/fvSchemes";
+        let sch0 = std::fs::read_to_string(dir.join(sch)).expect("fvSchemes");
+        let rho_u = "div(rhoPhi,U)    Gauss upwind;";
+        vof01_transport(&dir, "momentumTransport", Some("simulationType RAS;\nRAS { model kOmegaSST; }\n"));
+        vof01_edit(&dir, sch, &sch0, rho_u, &format!("{rho_u}\n    div(phi,k) Gauss upwind;\n    div(phi,omega) Gauss upwind;"));
+        let mut c2 = ctrl.clone();
+        c2.delta_t = 2.5e-4;
+        let r = ras(&c2).expect("d").expect("d is RAS");
+        assert_eq!(r.selection.model, crate::models::RasModel::KOmegaSST);
+        assert!(r.selection.active);
+        assert_eq!(r.nu.to_bits(), (props.mu1 / props.rho1).to_bits());
+        assert_eq!(r.cc.nu.to_bits(), r.nu.to_bits());
+        assert!(props.g != Vec3::ZERO, "the case's g must not be zero for this row to mean anything");
+        assert_eq!(r.cc.buoyancy.g, Vec3::ZERO);
+        assert_eq!(r.cc.turb.delta_t, 2.5e-4 as Scalar);
+        assert_eq!(r.cc.turb.ddt, crate::timescheme::DdtScheme::Euler);
+        assert!(!r.cc.turb.steady);
+        assert_eq!(r.cc.p_solver, c2.p_solver);
+        assert_eq!(r.cc.turb.k_relax, 1.0);
+        assert_eq!(r.cc.turb.eps_relax, 1.0);
+        assert_eq!(r.dissipation(), "omega");
+
+        // (e) the case's own k factor wins.
+        let sol = "system/fvSolution";
+        let sol0 = std::fs::read_to_string(dir.join(sol)).expect("fvSolution");
+        let u1 = "        U               1;";
+        vof01_edit(&dir, sol, &sol0, u1, &format!("{u1}\n        k               0.6;"));
+        let r = ras(&c2).expect("e").expect("e is RAS");
+        assert_eq!(r.cc.turb.k_relax, 0.6 as Scalar);
+        assert_eq!(r.cc.turb.eps_relax, 1.0);
+        std::fs::write(dir.join(sol), &sol0).expect("restore fvSolution");
+
+        // (f) kEpsilon on the pristine schemes: the reader's own refusal.
+        std::fs::write(dir.join(sch), &sch0).expect("restore fvSchemes");
+        vof01_transport(&dir, "momentumTransport", Some("simulationType RAS;\nRAS { model kEpsilon; }\n"));
+        let e = ras(&c2).err().expect("f must be refused").to_string();
+        assert!(e.contains("div(phi,k)"), "f: {e}");
+
+        // (g) d's files plus an adaptive step.
+        vof01_transport(&dir, "momentumTransport", Some("simulationType RAS;\nRAS { model kOmegaSST; }\n"));
+        vof01_edit(&dir, sch, &sch0, rho_u, &format!("{rho_u}\n    div(phi,k) Gauss upwind;\n    div(phi,omega) Gauss upwind;"));
+        let cd = dir.join("system").join("controlDict");
+        let cd0 = std::fs::read_to_string(&cd).expect("controlDict");
+        std::fs::write(&cd, format!("{cd0}\nadjustTimeStep yes;\nmaxCo 0.5;\n")).expect("controlDict");
+        let props_g = VofProperties::from_case(&dir).expect("props g");
+        let ctrl_g = VofControls::from_case(&dir).expect("ctrl g");
+        let e = VofRas::from_case(&dir, &props_g, &ctrl_g).err().expect("g must be refused").to_string();
+        assert!(e.contains("adjustTimeStep") && e.contains("SPEC-LIT 20.6"), "g: {e}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

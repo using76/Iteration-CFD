@@ -709,7 +709,7 @@ python tools\mesh\fluent_check.py tester_ours.msh tester_tet_geometry.json
 | `ofgpu-lowmach` | **U, p**, T, 난류 | 디렉터리 / JSONC |
 | `ofgpu-buoyant` | **U, p**, T, 부력 | 디렉터리 |
 | `ofgpu-plume` | **U, p**, T, 부력 플룸 | 디렉터리 |
-| `ofgpu-vof` | **U, p**, α — 2상 자유표면 | 디렉터리 |
+| `ofgpu-vof` | **U, p**, α — 2상 자유표면, 층류 또는 RAS(kEpsilon, realizableKE, kOmegaSST) | 디렉터리 |
 | `ofgpu-cht` | 다영역 전도 + 켤레 자연대류 + 열응력 | JSONC |
 | `ofgpu-datacentre` | 데이터센터 룸(팬·타일·습공기·지표) | JSONC |
 | `ofgpu-compressible` | **U, p, T** — 압축성, 전속도(SPEC-LIT §122-§127) | 디렉터리 / JSONC |
