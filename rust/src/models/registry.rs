@@ -674,7 +674,7 @@ pub fn select_turbulence_model(c: &CaseControls) -> Result<TurbulenceSelection> 
                     return select_hybrid(c, d, None);
                 }
             }
-            return select_les(d);
+            return select_les(c, d);
         }
         // A detached-eddy hybrid is a RANS model and an LES model with a
         // switch between them, and the switch is the model - which is now
@@ -798,7 +798,7 @@ pub fn select_turbulence_model(c: &CaseControls) -> Result<TurbulenceSelection> 
 /// mis-spelling - is refused rather than being read as `cubeRootVol`, because
 /// a filter width that is not the one the case asked for changes `nu_t`
 /// everywhere and shows up as nothing but a slightly different answer.
-fn select_les(d: &FoamDict) -> Result<TurbulenceSelection> {
+fn select_les(c: &CaseControls, d: &FoamDict) -> Result<TurbulenceSelection> {
     let raw = first_word(d.get_or("LES/model", d.get_or("LES/LESModel", "")));
 
     if raw.is_empty() {
@@ -845,6 +845,25 @@ fn select_les(d: &FoamDict) -> Result<TurbulenceSelection> {
     // counterpart does - which for an algebraic model means `nu_t = 0` and no
     // `correct`, i.e. a DNS on whatever mesh the case has.
     let active = d.bool("LES/turbulence", true);
+
+    // SPEC-LIT §30.2 (T20-TRB-01): a steady pure LES, the counterpart of
+    // §57.10's hybrid guard 1. Last, so every earlier LES refusal still gets
+    // its own error first; on or off alike, as the hybrid guard is.
+    if c.turb.steady {
+        return unsupported_note(
+            "ddtSchemes/default (under an LES model)",
+            &c.turb.ddt.describe(),
+            &["Euler", "backward", "CrankNicolson <theta>"],
+            "an LES resolves the energy-carrying eddies in time and models only \
+             the subgrid scales; a steady solve has no time in which to resolve \
+             them, so a steady LES is a laminar solve with an eddy viscosity \
+             taken from a converged mean gradient - neither an LES nor a \
+             calibrated RANS model (SPEC-LIT §30.2). Run one of the RANS models \
+             instead, or write a time scheme",
+            "laminar (nu_t = 0)",
+            TurbulenceSelection::laminar(),
+        );
+    }
 
     Ok(TurbulenceSelection {
         model: RasModel::Les,
@@ -3997,6 +4016,43 @@ mod tests {
         assert!(m.contains("WALE"), "{m}");
     }
 
+    /// [`case`] with a transient time scheme: what a successful pure-LES
+    /// selection needs since T20-TRB-01 (SPEC-LIT §30.2's steady-LES guard).
+    fn les_case(src: &str) -> CaseControls {
+        let mut c = case(src);
+        c.turb.steady = false;
+        c
+    }
+
+    /// SPEC-LIT §30.2 (T20-TRB-01): a steady pure LES is refused by name, the
+    /// counterpart of §57.10's hybrid guard 1 - whether the closure is on or
+    /// off - and the same dictionary under a transient scheme still selects.
+    #[test]
+    fn a_steady_les_is_refused_naming_the_time_scheme() {
+        for (name, want) in [
+            ("Smagorinsky", LesModel::Smagorinsky),
+            ("WALE", LesModel::Wale),
+            ("Deardorff", LesModel::Deardorff),
+        ] {
+            for extra in ["", " turbulence off;"] {
+                let src = format!("simulationType LES; LES {{ model {name};{extra} }}");
+                let m = match select_turbulence_model(&case(&src)) {
+                    Ok(s) => panic!("{src}: a steady LES was selected as {:?}", s.model),
+                    Err(e) => e.to_string(),
+                };
+                for w in ["ddtSchemes/default", "steadyState", "Euler", "RANS"] {
+                    assert!(m.contains(w), "{src}: the refusal does not name `{w}`: {m}");
+                }
+            }
+            let s = select_turbulence_model(&les_case(&format!(
+                "simulationType LES; LES {{ model {name}; }}"
+            )))
+            .expect("a transient LES selects");
+            assert_eq!(s.model, RasModel::Les);
+            assert_eq!(s.les.map(|l| l.model), Some(want));
+        }
+    }
+
     #[test]
     fn the_les_name_selects_the_subgrid_model() {
         for (name, want) in [
@@ -4004,7 +4060,7 @@ mod tests {
             ("WALE", LesModel::Wale),
             ("Deardorff", LesModel::Deardorff),
         ] {
-            let s = select_turbulence_model(&case(&format!(
+            let s = select_turbulence_model(&les_case(&format!(
                 "simulationType LES; LES {{ model {name}; }}"
             )))
             .expect("selects");
@@ -4018,7 +4074,7 @@ mod tests {
     /// able to read an LES case as laminar.
     #[test]
     fn an_les_case_is_not_a_laminar_case() {
-        let s = select_turbulence_model(&case("simulationType LES; LES { model WALE; }"))
+        let s = select_turbulence_model(&les_case("simulationType LES; LES { model WALE; }"))
             .expect("selects");
         assert_ne!(s.model, RasModel::Laminar);
         assert_ne!(s.model, RasModel::KEpsilon);
@@ -4109,7 +4165,7 @@ mod tests {
     /// answer could have silently overridden.
     #[test]
     fn an_empty_ras_block_beside_les_is_not_a_conflict() {
-        let s = select_turbulence_model(&case(
+        let s = select_turbulence_model(&les_case(
             "simulationType LES; LES { model WALE; } RAS { turbulence off; }",
         ))
         .expect("an empty RAS block names no model, so this is not the conflict");
@@ -4133,7 +4189,7 @@ mod tests {
 
     #[test]
     fn the_default_filter_width_is_the_cube_root_of_the_volume() {
-        let s = select_turbulence_model(&case("simulationType LES; LES { model WALE; }"))
+        let s = select_turbulence_model(&les_case("simulationType LES; LES { model WALE; }"))
             .expect("selects");
         let d = s.les.expect("an LES selection").delta;
         assert_eq!(d.base, BaseDelta::CubeRootVol);
@@ -4145,7 +4201,7 @@ mod tests {
     #[test]
     fn every_filter_width_is_reachable() {
         let d = |src: &str| {
-            select_turbulence_model(&case(src))
+            select_turbulence_model(&les_case(src))
                 .expect("selects")
                 .les
                 .expect("an LES selection")
@@ -4204,7 +4260,7 @@ mod tests {
 
     #[test]
     fn les_coefficients_are_read_from_either_place() {
-        let s = select_turbulence_model(&case(
+        let s = select_turbulence_model(&les_case(
             "simulationType LES; LES { model Smagorinsky; SmagorinskyCoeffs { Cs 0.12; } Ck 0.07; }",
         ))
         .expect("selects");
@@ -4215,7 +4271,7 @@ mod tests {
 
     #[test]
     fn les_turbulence_off_freezes_the_closure() {
-        let s = select_turbulence_model(&case(
+        let s = select_turbulence_model(&les_case(
             "simulationType LES; LES { model WALE; turbulence off; }",
         ))
         .expect("selects");
@@ -4332,7 +4388,9 @@ mod tests {
             ),
         ] {
             let cc = case(src);
-            let selection = select_turbulence_model(&cc)?;
+            // Selected under a time scheme (a steady pure LES is refused, §30.2);
+            // built from the same controls as before.
+            let selection = select_turbulence_model(&les_case(src))?;
             let turb = build_coupled(&gpu, &hm, &mesh, &cc, &selection, &no_walls, &no_roughness)?;
             assert_eq!(turb.name(), want_name, "case {src:?}");
             assert_eq!(turb.nut().f.len(), hm.n_cells);
@@ -4511,7 +4569,9 @@ mod tests {
 
         let mean_nut = |src: &str| -> Result<(String, Scalar)> {
             let cc = case(src);
-            let selection = select_turbulence_model(&cc)?;
+            // Only the selection is transient (§30.2); the build and the ten
+            // corrections run on the same controls as before.
+            let selection = select_turbulence_model(&les_case(src))?;
             let mut turb =
                 build_coupled(&gpu, &hm, &mesh, &cc, &selection, &no_walls, &no_roughness)?;
             for (name, f) in turb.output_fields_mut() {

@@ -135,8 +135,16 @@ use ofgpu::io::dict::FoamDict;
 use ofgpu::io::fields::{read_scalar_field, read_vector_field, RawScalarField};
 use ofgpu::io::schemes::DivEntry;
 use ofgpu::io::polymesh::{build_host_mesh, read_poly_mesh};
-use ofgpu::models::{KEpsilon, KEpsilonCoeffs};
+use ofgpu::field::GpuScalarField;
+use ofgpu::models::registry::{
+    realizable_ke_coeffs, refuse_realizable_ke_buoyancy, rng_ke_coeffs, select_turbulence_model,
+    RasModel,
+};
+use ofgpu::models::{
+    KEpsilon, KEpsilonCoeffs, RealizableKe, RealizableKeCoeffs, RngKe, RngKeCoeffs,
+};
 use ofgpu::momentum::BuoyancyForm;
+use ofgpu::solver::SolverPerformance;
 use ofgpu::turbulence::{BuoyancyProduction, C3Mode};
 use ofgpu::potential_flow::{
     mean_inflow_speed, solve_potential_flow, PotentialFlowResult, PotentialFlowSpec,
@@ -614,7 +622,7 @@ impl FieldWriter<'_> {
         &self,
         gpu: &Gpu,
         name: &str,
-        model: &KEpsilon<'_>,
+        model: &PlumeTurbulence<'_>,
         heat: &ScalarTransport<'_>,
         phi: &GpuSurfaceScalarField,
         hm: &HostMesh,
@@ -664,6 +672,235 @@ fn seed_types(src: &RawScalarField) -> RawScalarField {
     // across with the types and `harvest_scalar_field` expands it into one
     // explicit entry per patch on the way out.
     src.types_only()
+}
+
+// ==========================================================================
+//  The closure the case selects (SPEC-LIT §30.2, T20-TRB-01)
+// ==========================================================================
+
+/// The k-epsilon variants `ofgpu-plume` builds: the same two fields, the same
+/// `0/` files and the same three outputs, so the loops and the writer take
+/// this instead of `KEpsilon`. Private to this driver; `ofgpu-k-epsilon`
+/// keeps its own.
+enum PlumeTurbulence<'m> {
+    Standard(KEpsilon<'m>),
+    Rng(RngKe<'m>),
+    Realizable(RealizableKe<'m>),
+}
+
+impl PlumeTurbulence<'_> {
+    fn k(&self) -> &GpuScalarField {
+        match self {
+            Self::Standard(m) => m.k(),
+            Self::Rng(m) => m.k(),
+            Self::Realizable(m) => m.k(),
+        }
+    }
+    fn k_mut(&mut self) -> &mut GpuScalarField {
+        match self {
+            Self::Standard(m) => m.k_mut(),
+            Self::Rng(m) => m.k_mut(),
+            Self::Realizable(m) => m.k_mut(),
+        }
+    }
+    fn epsilon(&self) -> &GpuScalarField {
+        match self {
+            Self::Standard(m) => m.epsilon(),
+            Self::Rng(m) => m.epsilon(),
+            Self::Realizable(m) => m.epsilon(),
+        }
+    }
+    fn epsilon_mut(&mut self) -> &mut GpuScalarField {
+        match self {
+            Self::Standard(m) => m.epsilon_mut(),
+            Self::Rng(m) => m.epsilon_mut(),
+            Self::Realizable(m) => m.epsilon_mut(),
+        }
+    }
+    fn nut(&self) -> &GpuScalarField {
+        match self {
+            Self::Standard(m) => m.nut(),
+            Self::Rng(m) => m.nut(),
+            Self::Realizable(m) => m.nut(),
+        }
+    }
+    fn nut_mut(&mut self) -> &mut GpuScalarField {
+        match self {
+            Self::Standard(m) => m.nut_mut(),
+            Self::Rng(m) => m.nut_mut(),
+            Self::Realizable(m) => m.nut_mut(),
+        }
+    }
+    /// SPEC-LIT §17 (and §41.5 for RNG). realizableKE has no G_b (§40.5);
+    /// `run` refuses a buoyant one before it is built, so the arm below is
+    /// unreachable and answers with an error, never a panic.
+    fn set_buoyancy(&mut self, b: BuoyancyProduction) -> Result<()> {
+        match self {
+            Self::Standard(m) => m.set_buoyancy(b),
+            Self::Rng(m) => m.set_buoyancy(b),
+            Self::Realizable(_) => Err(Error::Config(
+                "realizableKE carries no buoyancy production (SPEC-LIT §40.5); a case with \
+                 gravity runs kEpsilon or RNGkEpsilon"
+                    .to_string(),
+            )),
+        }
+    }
+    fn buoyancy(&self) -> Option<BuoyancyProduction> {
+        match self {
+            Self::Standard(m) => m.buoyancy(),
+            Self::Rng(m) => m.buoyancy(),
+            Self::Realizable(_) => None,
+        }
+    }
+    fn initialise(&mut self, gpu: &Gpu, flow: &FlowState) -> Result<()> {
+        match self {
+            Self::Standard(m) => m.initialise(gpu, flow),
+            Self::Rng(m) => m.initialise(gpu, flow),
+            Self::Realizable(m) => m.initialise(gpu, flow),
+        }
+    }
+    /// `(epsilon, k)`, the order all three solve and return them in.
+    /// realizableKE has no G_b, so it ignores `t`.
+    fn correct_buoyant(
+        &mut self,
+        gpu: &Gpu,
+        flow: &FlowState,
+        t: Option<&GpuScalarField>,
+    ) -> Result<(SolverPerformance, SolverPerformance)> {
+        match self {
+            Self::Standard(m) => m.correct_buoyant(gpu, flow, t),
+            Self::Rng(m) => m.correct_buoyant(gpu, flow, t),
+            Self::Realizable(m) => m.correct(gpu, flow),
+        }
+    }
+    fn convergence_measure(&mut self, gpu: &Gpu) -> Result<Scalar> {
+        match self {
+            Self::Standard(m) => m.convergence_measure(gpu),
+            Self::Rng(m) => m.convergence_measure(gpu),
+            Self::Realizable(m) => m.convergence_measure(gpu),
+        }
+    }
+}
+
+/// The selected variant's coefficients. Only the selected one is read: each
+/// reader refuses the entries its own model does not consult (§40.6, §41.4).
+enum PlumeCoeffs {
+    Standard(KEpsilonCoeffs),
+    Rng(RngKeCoeffs),
+    Realizable(RealizableKeCoeffs),
+}
+
+/// Select through the registry and refuse by name what this driver cannot
+/// run: a model it does not build (R1, with the driver that does), and
+/// `simulationType laminar` / `turbulence off` (R2: no frozen-closure path).
+fn select_plume_closure(cc: &CaseControls) -> Result<PlumeCoeffs> {
+    let selection = select_turbulence_model(cc)?;
+    let ke = matches!(
+        selection.model,
+        RasModel::KEpsilon | RasModel::RNGkEpsilon | RasModel::RealizableKE
+    );
+    if selection.model == RasModel::Laminar || (ke && !selection.active) {
+        let what = if selection.model == RasModel::Laminar {
+            "simulationType laminar"
+        } else {
+            "RAS { turbulence off; }"
+        };
+        return Err(Error::Config(format!(
+            "this case runs {what} - ofgpu-plume corrects its k-epsilon closure every \
+             iteration (per-launch, -graph and transient alike) and has no frozen-closure \
+             path, so it cannot honour it; run it with ofgpu-buoyant or ofgpu-lowmach, or \
+             turn the closure on"
+        )));
+    }
+    match selection.model {
+        RasModel::KEpsilon => {
+            let d = KEpsilonCoeffs::default();
+            Ok(PlumeCoeffs::Standard(KEpsilonCoeffs {
+                cmu: model_coeff(cc, "Cmu", d.cmu),
+                c1: model_coeff(cc, "C1", d.c1),
+                c2: model_coeff(cc, "C2", d.c2),
+                c3: model_coeff(cc, "C3", d.c3),
+                sigmak: model_coeff(cc, "sigmak", d.sigmak),
+                sigma_eps: model_coeff(cc, "sigmaEps", d.sigma_eps),
+            }))
+        }
+        RasModel::RNGkEpsilon => Ok(PlumeCoeffs::Rng(rng_ke_coeffs(cc)?)),
+        RasModel::RealizableKE => {
+            // SPEC-LIT §40.5: no G_b, and this driver always wires G_b
+            // when the case has gravity.
+            refuse_realizable_ke_buoyancy(cc)?;
+            Ok(PlumeCoeffs::Realizable(realizable_ke_coeffs(cc)?))
+        }
+        other => Err(Error::Config(format!(
+            "this case asks for the {} model; run it with {} \
+             (ofgpu-plume builds kEpsilon, realizableKE and RNGkEpsilon)",
+            other.name(),
+            common::driver_for(other),
+        ))),
+    }
+}
+
+impl PlumeCoeffs {
+    /// The coefficient line. kEpsilon's is the line this driver has always
+    /// printed; the two variants' follow `ofgpu-k-epsilon`'s.
+    fn print(&self, nu: Scalar) {
+        match self {
+            Self::Standard(c) => println!(
+                "nu = {} | Cmu {} C1 {} C2 {} sigmak {} sigmaEps {}",
+                g(f64::from(nu)),
+                g(f64::from(c.cmu)),
+                g(f64::from(c.c1)),
+                g(f64::from(c.c2)),
+                g(f64::from(c.sigmak)),
+                g(f64::from(c.sigma_eps))
+            ),
+            Self::Rng(c) => println!(
+                "nu = {} | RNGkEpsilon (SPEC-LIT S41): Cmu {} C1 {} C2 {} alphak {} \
+alphaEps {} eta0 {} beta {}",
+                g(f64::from(nu)),
+                g(f64::from(c.cmu)),
+                g(f64::from(c.c1)),
+                g(f64::from(c.c2)),
+                g(f64::from(c.alpha_k)),
+                g(f64::from(c.alpha_eps)),
+                g(f64::from(c.eta0)),
+                g(f64::from(c.beta))
+            ),
+            Self::Realizable(c) => println!(
+                "nu = {} | realizableKE (SPEC-LIT S40): A0 {} C2 {} sigmak {} sigmaEps {}",
+                g(f64::from(nu)),
+                g(f64::from(c.a0)),
+                g(f64::from(c.c2)),
+                g(f64::from(c.sigmak)),
+                g(f64::from(c.sigma_eps))
+            ),
+        }
+    }
+
+    /// The model, built with the arguments `KEpsilon::new` has always had
+    /// here; the variants take the same seven others.
+    fn build<'m>(
+        self,
+        gpu: &Gpu,
+        hm: &HostMesh,
+        mesh: &'m GpuMesh,
+        cc: &CaseControls,
+        wf: &WallFaces,
+        rough: &NutRoughness,
+    ) -> Result<PlumeTurbulence<'m>> {
+        let wall = wall_coeffs_from_case(&cc.wall);
+        Ok(match self {
+            Self::Standard(c) => PlumeTurbulence::Standard(KEpsilon::new(
+                gpu, hm, mesh, c, cc.turb, wall, wf, rough,
+            )?),
+            Self::Rng(c) => {
+                PlumeTurbulence::Rng(RngKe::new(gpu, hm, mesh, c, cc.turb, wall, wf, rough)?)
+            }
+            Self::Realizable(c) => PlumeTurbulence::Realizable(RealizableKe::new(
+                gpu, hm, mesh, c, cc.turb, wall, wf, rough,
+            )?),
+        })
+    }
 }
 
 // ==========================================================================
@@ -726,7 +963,7 @@ fn is_write_time(t: f64, w: f64, dt: f64) -> bool {
 /// and the ordinary path have to record exactly the same sequence.
 fn one_iteration(
     gpu: &Gpu,
-    model: &mut KEpsilon<'_>,
+    model: &mut PlumeTurbulence<'_>,
     heat: &mut ScalarTransport<'_>,
     flow: &FlowState,
 ) -> Result<Residuals> {
@@ -752,7 +989,7 @@ fn one_iteration(
 /// the step had already settled on.
 fn one_step(
     gpu: &Gpu,
-    model: &mut KEpsilon<'_>,
+    model: &mut PlumeTurbulence<'_>,
     heat: &mut ScalarTransport<'_>,
     flow: &FlowState,
     outer: Label,
@@ -815,7 +1052,7 @@ fn print_residuals(it: Label, r: &Residuals, change: Scalar) {
 /// back at the check interval. Returns the number of iterations performed.
 fn run_per_launch(
     gpu: &Gpu,
-    model: &mut KEpsilon<'_>,
+    model: &mut PlumeTurbulence<'_>,
     heat: &mut ScalarTransport<'_>,
     flow: &FlowState,
     ctrl: &TurbulenceControls,
@@ -869,7 +1106,7 @@ fn run_per_launch(
 /// inside the graph is impossible for exactly that reason.
 fn run_graph(
     gpu: &Gpu,
-    model: &mut KEpsilon<'_>,
+    model: &mut PlumeTurbulence<'_>,
     heat: &mut ScalarTransport<'_>,
     flow: &FlowState,
     ctrl: &TurbulenceControls,
@@ -940,7 +1177,7 @@ fn run_graph(
 /// host transfer back into the loop that `-fixedIters` exists to empty.
 fn run_transient(
     gpu: &Gpu,
-    model: &mut KEpsilon<'_>,
+    model: &mut PlumeTurbulence<'_>,
     heat: &mut ScalarTransport<'_>,
     flow: &FlowState,
     hm: &HostMesh,
@@ -1210,27 +1447,15 @@ fn run(o: &Options) -> Result<()> {
     ofgpu::io::case::print_effective_settings(&cc);
     common::refuse_rheology_without_momentum(&cc, "ofgpu-plume")?;
 
-    let d = KEpsilonCoeffs::default();
-    let coeffs = KEpsilonCoeffs {
-        cmu: model_coeff(&cc, "Cmu", d.cmu),
-        c1: model_coeff(&cc, "C1", d.c1),
-        c2: model_coeff(&cc, "C2", d.c2),
-        c3: model_coeff(&cc, "C3", d.c3),
-        sigmak: model_coeff(&cc, "sigmak", d.sigmak),
-        sigma_eps: model_coeff(&cc, "sigmaEps", d.sigma_eps),
-    };
+    // SPEC-LIT §30.2 (T20-TRB-01): the case names the model. Until this
+    // selection existed `ofgpu-plume` built standard k-epsilon whatever
+    // `constant/momentumTransport` said. Every refusal comes before a field
+    // or `physicalProperties` is read.
+    let coeffs = select_plume_closure(&cc)?;
 
     let t_coeffs = read_prandtl(&o.case_dir, &cc)?;
 
-    println!(
-        "nu = {} | Cmu {} C1 {} C2 {} sigmak {} sigmaEps {}",
-        g(f64::from(cc.nu)),
-        g(f64::from(coeffs.cmu)),
-        g(f64::from(coeffs.c1)),
-        g(f64::from(coeffs.c2)),
-        g(f64::from(coeffs.sigmak)),
-        g(f64::from(coeffs.sigma_eps))
-    );
+    coeffs.print(cc.nu);
     println!(
         "T: Pr {} Prt {} -> alphaEff = nu/Pr + nut/Prt, laminar part {}",
         g(f64::from(t_coeffs.pr)),
@@ -1316,16 +1541,7 @@ fn run(o: &Options) -> Result<()> {
 
     let flow = FlowState::new(&u, &phi, cc.nu);
 
-    let mut model = KEpsilon::new(
-        &gpu,
-        &hm,
-        &mesh,
-        coeffs,
-        cc.turb,
-        wall_coeffs_from_case(&cc.wall),
-        &wf_faces,
-        &roughness,
-    )?;
+    let mut model = coeffs.build(&gpu, &hm, &mesh, &cc, &wf_faces, &roughness)?;
 
     setup_scalar_field(&gpu, model.k_mut(), &raw_k, &hm)?;
     setup_scalar_field(&gpu, model.epsilon_mut(), &raw_e, &hm)?;
@@ -1977,5 +2193,137 @@ mod plume_tests {
         let msg = format!("{e}");
         assert!(msg.contains("residualControl"), "the error must name the setting: {msg}");
         assert!(msg.contains("-fixedIters"), "the error must name the conflict: {msg}");
+    }
+
+    // ------------------------------------------------------------------
+    //  SPEC-LIT §30.2 (T20-TRB-01): the case names the model
+    // ------------------------------------------------------------------
+
+    /// Replace `from` (asserted present) by `to` in `case/file`.
+    fn edit_case(case: &Path, file: &str, from: &str, to: &str) {
+        let p = case.join(file);
+        let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert!(text.contains(from), "{file} no longer contains {from:?}");
+        std::fs::write(&p, text.replacen(from, to, 1)).unwrap_or_else(|e| panic!("{file}: {e}"));
+    }
+
+    /// A fresh `n`^3 plume case with `momentumTransport`'s model line replaced
+    /// by `line`, and `constant/g` set to zero when `gravity` is false. Zero,
+    /// not removed: a case with no `constant/g` gets Earth gravity
+    /// (`BuoyancyCoeffs::default`).
+    fn model_case(tag: &str, n: usize, line: &str, gravity: bool) -> PathBuf {
+        let case = scratch_dir(tag).join("case");
+        write_case(&case, CaseKind::Plume, n, n, n).expect("generate the plume case");
+        edit_case(&case, "constant/momentumTransport", "    model           kEpsilon;", line);
+        if !gravity {
+            edit_case(&case, "constant/g", "(0 0 -9.81)", "(0 0 0)");
+        }
+        case
+    }
+
+    /// `ofgpu-plume`'s own `parse` + `run` on `case` with `extra` flags.
+    fn run_case(case: &Path, extra: &[&str]) -> Result<()> {
+        let mut v = vec![case.to_string_lossy().to_string()];
+        v.extend(extra.iter().map(|s| (*s).to_string()));
+        let args = argv(&v.iter().map(String::as_str).collect::<Vec<_>>());
+        run(&parse(&args).expect("the command line must parse"))
+    }
+
+    /// The `k` file the run wrote at `<case>/1`.
+    fn written_k(case: &Path) -> String {
+        std::fs::read_to_string(case.join("1").join("k")).expect("the run wrote no k")
+    }
+
+    /// Every model this driver does not build, and `laminar` / `turbulence
+    /// off` (no frozen-closure path), is refused by name before any field is
+    /// read, naming the driver that runs it.
+    #[test]
+    fn a_model_ofgpu_plume_does_not_build_is_refused_by_name() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let rows: [(&str, &str, &[&str]); 5] = [
+            (
+                "    model           kOmegaSST;",
+                "sst",
+                &["kOmegaSST", "ofgpu-buoyant or ofgpu-lowmach", "ofgpu-plume builds"],
+            ),
+            ("    model           kOmega;", "kom", &["kOmega", "ofgpu-k-omega"]),
+            ("    model           SpalartAllmaras;", "sa", &["SpalartAllmaras", "ofgpu-sa"]),
+            ("    model           kEpsilon;", "off", &["turbulence off", "ofgpu-buoyant"]),
+            ("    model           kEpsilon;", "lam", &["simulationType laminar", "ofgpu-buoyant"]),
+        ];
+        for (line, tag, want) in rows {
+            let case = model_case(tag, 4, line, true);
+            let mt = "constant/momentumTransport";
+            if tag == "off" {
+                edit_case(&case, mt, "    turbulence      on;", "    turbulence      off;");
+            }
+            if tag == "lam" {
+                edit_case(&case, mt, "simulationType  RAS;", "simulationType laminar;");
+            }
+            let e = match run_case(&case, &["-iters", "2"]) {
+                Ok(()) => panic!("{tag}: the case ran; it must be refused by name"),
+                Err(e) => e.to_string(),
+            };
+            for w in want {
+                assert!(e.contains(w), "{tag}: the refusal does not name {w:?}: {e}");
+            }
+        }
+    }
+
+    /// `RAS { model RNGkEpsilon; }` builds RNG (with gravity: §41.5 carries
+    /// G_b), so the written state is not standard k-epsilon's.
+    #[test]
+    fn rng_k_epsilon_is_built_when_the_case_names_it() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let flags = ["-iters", "12", "-check", "100"];
+        let ke = model_case("rng_ke", 8, "    model           kEpsilon;", true);
+        run_case(&ke, &flags).expect("kEpsilon runs");
+        let rng = model_case("rng", 8, "    model           RNGkEpsilon;", true);
+        run_case(&rng, &flags).expect("RNGkEpsilon runs");
+        assert!(written_k(&ke) != written_k(&rng), "RNGkEpsilon wrote kEpsilon's k: the name was ignored");
+    }
+
+    /// realizableKE has no G_b (§40.5): refused with gravity, built without.
+    #[test]
+    fn realizable_ke_runs_without_gravity_and_is_refused_with_it() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let flags = ["-iters", "12", "-check", "100"];
+        let line = "    model           realizableKE;";
+        let e = match run_case(&model_case("rke_g", 8, line, true), &flags) {
+            Ok(()) => panic!("a buoyant realizableKE ran; §40.5 refuses it"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("realizableKE") && e.contains("gravity"), "{e}");
+
+        let rke = model_case("rke", 8, line, false);
+        run_case(&rke, &flags).expect("realizableKE without gravity runs");
+        let ke = model_case("rke_ke", 8, "    model           kEpsilon;", false);
+        run_case(&ke, &flags).expect("kEpsilon without gravity runs");
+        assert!(written_k(&ke) != written_k(&rke), "realizableKE wrote kEpsilon's k");
+    }
+
+    /// `-graph` captures the variants' correction the way it captures
+    /// kEpsilon's: each runs and writes finite fields.
+    #[test]
+    fn a_k_epsilon_variant_runs_under_graph_or_is_refused_by_name() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let flags = ["-iters", "12", "-fixedIters", "3", "-graph"];
+        for (tag, line, gravity) in [
+            ("g_rng", "    model           RNGkEpsilon;", true),
+            ("g_rke", "    model           realizableKE;", false),
+        ] {
+            let case = model_case(tag, 8, line, gravity);
+            run_case(&case, &flags).unwrap_or_else(|e| panic!("{tag} under -graph: {e}"));
+            let k = written_k(&case);
+            assert!(!k.contains("nan") && !k.contains("inf"), "{tag}: non-finite k under -graph");
+        }
     }
 }

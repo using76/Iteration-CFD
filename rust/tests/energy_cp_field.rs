@@ -61,12 +61,12 @@ fn w64(x: Scalar) -> f64 {
     x as f64
 }
 
-/// The parent commit's restart checkpoint, f64 build.
+/// The restart checkpoint, f64 build - re-pinned at T20-TRB-01 (SPEC-LIT 133.8).
 #[cfg(not(feature = "single"))]
-const DEFAULT_PIN: &str = "ca1682374dda61c7e50158cd90759ad9c062bc3a5c645c5ea275cc903f7d01e1";
-/// The parent commit's restart checkpoint, `single` build.
+const DEFAULT_PIN: &str = "6a92bb02ff958b98bff3ad8979be88349612bb664f93e05a45df320a3f63f8e1";
+/// The restart checkpoint, `single` build - re-pinned at T20-TRB-01 (SPEC-LIT 133.8).
 #[cfg(feature = "single")]
-const DEFAULT_PIN: &str = "eaffceeed13a09fc9febebc731e5c6a67fd7de2051d81fb08adce3a5585a748b";
+const DEFAULT_PIN: &str = "73ddf256f6816c998c0aa1641fe20a212e3f049504b98f281f1a12ea6fecf050";
 
 #[test]
 fn energy_cp_field_default_bitwise() {

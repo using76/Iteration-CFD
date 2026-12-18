@@ -6332,7 +6332,9 @@ mod tests {
             coeffs: Default::default(),
         });
         let lowered = case.lower().expect("lowers");
-        let cc = lowered.to_case_controls();
+        let mut cc = lowered.to_case_controls();
+        // A pure LES needs a time scheme (SPEC-LIT §30.2, T20-TRB-01).
+        cc.turb.steady = false;
         let sel = crate::models::registry::select_turbulence_model(&cc)
             .expect("selects without the simulationType complaint");
         assert!(

@@ -5825,6 +5825,14 @@ pub fn harvest_vector_field(
 /// wall shear.
 ///
 /// A patch the field file does not name gets `false`.
+///
+/// **The topology decides first** (SPEC-LIT §15.5): a patch whose kind the
+/// mesh fixes - empty, cyclic, processor, wedge, symmetry, the kinds
+/// `topology_override` overrides - gets `false` before its entry is read,
+/// whatever type name the field file gives it, the order `scalar_patch`
+/// uses. A type name on such a patch is therefore never read here at all.
+/// It is how the JSONC catch-all rule's wall-function names on a cyclic pair
+/// stopped pinning the seam cells as wall cells (§32.5.3.1).
 pub fn faces_where(
     raw: &RawScalarField,
     m: &HostMesh,
@@ -5833,6 +5841,9 @@ pub fn faces_where(
     let mut flags = vec![false; m.n_boundary_faces];
 
     for p in &m.patches {
+        if topology_override(p.kind).is_some() {
+            continue;
+        }
         let Some(spec) = raw.spec(&p.name)? else {
             continue;
         };
@@ -5861,7 +5872,10 @@ pub fn faces_where(
 /// * `totalFlowRateAdvectiveDiffusive`: `t_inf = T_in`, `advective`.
 ///
 /// Patches with other types are skipped; a caller hands the result over
-/// unchanged, whatever else `T` carries.
+/// unchanged, whatever else `T` carries. So is every patch whose kind the
+/// topology overrides, before its entry is read (SPEC-LIT §15.5, the rule
+/// [`faces_where`] applies): a heat-flux name on a cyclic or empty patch
+/// contributes no face.
 pub fn thermal_walls(
     raw: &RawScalarField,
     m: &HostMesh,
@@ -5870,6 +5884,9 @@ pub fn thermal_walls(
     let mut walls = Walls::default();
     let cf = m.geom64();
     for p in &m.patches {
+        if topology_override(p.kind).is_some() {
+            continue;
+        }
         let Some(spec) = raw.spec(&p.name)? else {
             continue;
         };
@@ -7366,6 +7383,99 @@ mod tests {
         let faces = WallFaces::from_case(&raw_eps, Some(&raw_nut), &m).expect("flags");
         assert!(!faces.constrained_cells[0]);
         assert!(faces.nut[0], "nutk must not be left inert by epsilon");
+    }
+
+    /// A 4x3x2 block, cyclic in x, walls in y, empty in z: xMin/xMax 6 faces
+    /// each, yMin/yMax 8, zMin/zMax 12. The fixture of the two §15.5
+    /// topology-rule tests below; its kinds and sizes are asserted first.
+    fn cyclic_wall_empty_block() -> HostMesh {
+        use crate::blockgen::{build_mesh, BlockSpec, GradedAxis};
+        let ax = |n| GradedAxis { lo: 0.0, hi: 1.0, n, ..GradedAxis::default() };
+        let mut b = BlockSpec { x: ax(4), y: ax(3), z: ax(2), ..BlockSpec::default() };
+        b.set_cyclic_axis(0).expect("cyclic x");
+        let m = build_mesh(&b).expect("mesh");
+        let want = [
+            ("xMin", PatchKind::Cyclic, 6),
+            ("xMax", PatchKind::Cyclic, 6),
+            ("yMin", PatchKind::Wall, 8),
+            ("yMax", PatchKind::Wall, 8),
+            ("zMin", PatchKind::Empty, 12),
+            ("zMax", PatchKind::Empty, 12),
+        ];
+        assert_eq!(m.patches.len(), 6);
+        for (p, (name, kind, size)) in m.patches.iter().zip(want) {
+            assert_eq!((p.name.as_str(), p.kind, p.size), (name, kind, size));
+        }
+        assert_eq!(m.n_boundary_faces, 52);
+        m
+    }
+
+    /// `type_name` on xMin, xMax, yMin and yMax; `rest` on zMin and zMax.
+    fn named_on_four(field: &str, s: &PatchFieldSpec, rest: &PatchFieldSpec) -> RawScalarField {
+        let mut raw = RawScalarField { name: field.into(), ..Default::default() };
+        for p in ["xMin", "xMax", "yMin", "yMax"] {
+            raw.boundary.insert(p.into(), s.clone());
+        }
+        for p in ["zMin", "zMax"] {
+            raw.boundary.insert(p.into(), rest.clone());
+        }
+        raw
+    }
+
+    /// The number of flagged faces, asserted 16 first (so a failure prints the
+    /// count) and then asserted to lie in yMin/yMax.
+    fn wall_only(flags: &[bool], m: &HostMesh, what: &str) -> usize {
+        let n = flags.iter().filter(|f| **f).count();
+        assert_eq!(n, 16, "{what} flags {n} faces, want 16 (yMin + yMax)");
+        let y = m.patches[2].start..m.patches[3].start + m.patches[3].size;
+        for (bf, f) in flags.iter().enumerate() {
+            assert!(!*f || y.contains(&bf), "{what}: face {bf} is flagged outside yMin/yMax");
+        }
+        n
+    }
+
+    /// SPEC-LIT §15.5 and §32.5.3.1 (T20-TRB-01): the topology decides first.
+    /// A wall-function name on a cyclic or empty patch - the JSONC catch-all
+    /// `"kind": "wall"` rule's doing - flags no face.
+    #[test]
+    fn a_topology_patch_never_gets_a_wall_flag_whatever_its_field_says() {
+        let m = cyclic_wall_empty_block();
+        let empty = spec("empty");
+        let eps = named_on_four("epsilon", &spec("epsilonWallFunction"), &empty);
+        let nut = named_on_four("nut", &spec("nutkWallFunction"), &empty);
+
+        let n = wall_only(&wall_cell_faces(&eps, &m).expect("eps"), &m, "wall_cell_faces");
+        assert_eq!(n, 16, "wall_cell_faces flags {n} faces, want 16 (yMin + yMax)");
+        let n = wall_only(&nut_wall_faces(&nut, &m).expect("nut"), &m, "nut_wall_faces");
+        assert_eq!(n, 16, "nut_wall_faces flags {n} faces, want 16");
+
+        let wf = WallFaces::from_case(&eps, Some(&nut), &m).expect("wall faces");
+        assert_eq!(wall_only(&wf.constrained_cells, &m, "constrained_cells"), 16);
+        assert_eq!(wall_only(&wf.nut, &m, "WallFaces::nut"), 16);
+
+        // The same name on the empties too: still only the two walls.
+        let all = named_on_four("epsilon", &spec("epsilonWallFunction"), &spec("epsilonWallFunction"));
+        let n = wall_only(&wall_cell_faces(&all, &m).expect("eps"), &m, "every patch");
+        assert_eq!(n, 16, "with the name on every patch {n} faces are flagged, want 16");
+    }
+
+    /// The thermal half of the same rule: a heat-flux condition written on a
+    /// cyclic patch contributes no thermal face.
+    #[test]
+    fn a_thermal_wall_on_a_topology_patch_contributes_no_face() {
+        let m = cyclic_wall_empty_block();
+        let mut q = spec("externalWallHeatFluxTemperature");
+        q.extra.insert("mode".into(), "flux".into());
+        q.extra.insert("q".into(), "100".into());
+        let t = named_on_four("T", &q, &spec("empty"));
+
+        let walls = thermal_walls(&t, &m).expect("thermal walls");
+        let mut flags = vec![false; m.n_boundary_faces];
+        for f in &walls.faces {
+            flags[f.bf] = true;
+        }
+        assert_eq!(walls.faces.len(), 16, "{} thermal faces, want 16", walls.faces.len());
+        assert_eq!(wall_only(&flags, &m, "thermal_walls"), 16);
     }
 
     // ------------------------------------------------------------------

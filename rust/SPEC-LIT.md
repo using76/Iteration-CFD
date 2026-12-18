@@ -1747,6 +1747,18 @@ Deriving one from another produces two opposite silent failures: a
 function because `epsilon` asked for one; and a `nutkWallFunction` left inert
 because `epsilon` did not. Both give a plausible field and a wrong wall shear.
 
+**The topology decides first** (2026-12-18, T20-TRB-01). A patch whose kind
+the mesh fixes — `empty`, `cyclic`, `processor`, `wedge`, `symmetry`, the
+kinds `field_setup::topology_override` overrides — never gets a
+wall-function, `nut`-wall, LES-wall or thermal-wall face, whatever its field
+file names: `field_setup::faces_where` and `field_setup::thermal_walls` skip
+such a patch before reading its entry, the order `scalar_patch` already used
+for the boundary kind. The reason is the JSONC catch-all rule on a cyclic
+pair: a case needs one, the shipped ones are `"kind": "wall"`, and its
+wall-function names on the two cyclic patches used to pin the seam cells as
+wall cells while the boundary kind stayed cyclic (§32.5.3.1, §143.5).
+Interface, wall and generic patches keep the per-field rule above unchanged.
+
 ### 15.6 Constants must reach the wall functions
 
 `C_mu`, `kappa` and `E` appear in both the model (§6.1) and the wall treatment
@@ -3095,7 +3107,13 @@ two (a rough LES wall model is future work, not an alias).
 *DESIGN.* The standalone drivers already dispatch on `RAS { model ...; }` /
 `simulationType`; the coupled solvers construct k-epsilon
 directly, so a case asking for SST or LES silently gets k-epsilon - the
-exact substitution class §13.4 forbids. The fix is one trait:
+exact substitution class §13.4 forbids. (2026-12-18, T20-TRB-01: `ofgpu-plume`
+did not dispatch either. It now selects through the registry, builds
+kEpsilon, RNGkEpsilon and realizableKE — the last only without gravity,
+§40.5 — refuses every other model by name with the driver that runs it, and
+refuses `simulationType laminar` and `turbulence off`, which its loops have no
+frozen-closure path for. `ofgpu-datacentre` runs kEpsilon by format and
+refuses a top-level `turbulence` key by name.) The fix is one trait:
 
 ```
 CoupledTurbulence
@@ -3120,6 +3138,11 @@ by the registry from the case. Requirements that come with it:
   Driest damping fed by the wall distance where the delta spec asks for it.
 - `simulationType LES` with a `RAS { model ...; }` block present (or vice
   versa) is a §13.4 error naming the conflict.
+- A steady pure LES (an algebraic or Deardorff subgrid model under a
+  `steadyState` or `localEuler` ddt) is a §13.4 error naming
+  `ddtSchemes/default`, the LES counterpart of §57.10's guard 1: a steady
+  solve has no time in which to resolve the eddies an LES leaves unmodelled
+  (2026-12-18, T20-TRB-01).
 
 ### 30.3 What must hold
 
@@ -3878,7 +3901,10 @@ and three input variants of it through the whole `ofgpu-lowmach` driver at
 40 000-iteration record digit for digit), reads the written fields back, and
 decomposes the realised friction factor as an exact identity. Three tests,
 each printing every number before it asserts:
-`val41_probe_the_shipped_leg_decomposes_and_its_seam_is_a_wall`,
+`val41_probe_the_shipped_leg_decomposes_and_its_seam_is_a_wall` (since
+T20-TRB-01 `val41_probe_the_shipped_leg_is_seam_free_since_trb01`, with the
+SEAM record, beside the fast, not-ignored
+`val41_the_shipped_leg_and_its_seam_free_variant_solve_the_same_fields`),
 `val41_probe_a_seam_that_is_not_a_wall_closes_half_of_it`,
 `val41_probe_the_first_cell_y_plus_sweep_with_the_seam_not_a_wall`, run as
 `cargo test --release --bin ofgpu-lowmach val41_probe -- --ignored
@@ -3927,6 +3953,30 @@ decision, and this addendum measures without either:
   rows). Whether the seam faces also receive a `nu_t` wall value (the `nut`
   set is flagged by the same `faces_where`) was not measured separately. The resolved leg (`nutLowRe`, no epsilon pin) is
   not affected by this path.
+
+**Option (a) is built** (2026-12-18, T20-TRB-01, the user's decision taken by recommendation):
+`faces_where` and `thermal_walls` skip every patch whose kind `topology_override` overrides — cyclic, and
+also empty, processor, wedge and symmetry — before reading its entry (§15.5's "the topology decides
+first"); `WallFaces::from_case` and every other caller get it through those two functions. The shipped leg
+now equals the SEAM leg bit for bit: `val41_the_shipped_leg_and_its_seam_free_variant_solve_the_same_fields`
+compares U, p, k, epsilon, nut and T after 100 iterations to the bit (before the fix its first difference
+was cell 0: `epsilon` 3.52679 against 5.10452, `U` 3.14891 against 3.1035). `ofgpu-lowmach
+cases/channelPeriodicFluxWF.jsonc -iters 40000 -check 5000`, before → after: `T_w` 317.497 → 316.396 K,
+`T_b` 293.251 → 293.329 K, ΔT 24.2454 → 23.0664 K, `U_b` 5.39407 → 5.13648 m/s, Re 28 768 → 27 395, `Nu`
+64.4894 → **67.8038**, y+ 56.88/57.77/58.57 → 59.93 (uniform: the flow is streamwise-invariant), thermostat
+−3.20056 W against 3.2 W (−5.57e-4 W) → −3.2 W (4.67e-8 W), measured `f` 0.0171402 → 0.0204168, Gnielinski
+at the pipe `f` −5.9 % → **+2.7 %**, Dittus–Boelter −12.9 % → **−4.7 %**, Reynolds analogy +34.3 % →
++23.2 % (still OPEN) — the seam-free readout above, digit for digit. `cases/channelPeriodicWF.jsonc
+-iters 3000 -check 3000 -heaterPower -6`, before → after: y+ (wallHot) 40.138/41.791/43.636 →
+41.952/43.172/44.393, total wall heat 6.00374 → 6.00389 W, `T_b` 314.255 → 316.056 K, `U_b` 3.53192 →
+3.35838 m/s, `Nu` 23.2958 → 24.2216 (Gnielinski −18.6 % → −11.8 %, Dittus–Boelter −23.1 % → −16.8 %,
+Reynolds analogy +34.8 % → +20.1 %). The printed `|U|` residual of both cases rises once the flow is
+streamwise-invariant (FluxWF 2.4e-8 → 0.20 from iteration 10 000 on, with every printed field frozen and
+`contErr` 2.9e-14; WF 4.9e-8 → 1.1e-3, flat from iteration 1000 while `contErr` falls to 2.4e-14 by 6000):
+a residual normalised by a vanishing denominator, reported and not tuned. A 6000-iteration rerun of the WF
+case leaves `U_b` and the y+ unchanged and moves `T_b` +0.033 K and the wall heat to 6.0000 W, so its
+3000-iteration readout's energy equation is still settling, as it was before the fix. The record above
+stays as written; it is the pre-fix record.
 
 No citation beyond Launder & Spalding and Kader, both already carried by
 §6.4.
@@ -51034,7 +51084,7 @@ because no one number divides a face-varying `phi_m` back to kg/s.
 
 | row | measure | tolerance | class | measured |
 |---|---|---|---|---|
-| `energy_cp_field_default_bitwise` | SHA-256 of the restart checkpoint of `cases/channelPeriodicFluxWF.jsonc`, `ofgpu-lowmach -iters 20 -restartWrite 20`, against the parent commit 0777b1d's binaries, one pin per build | bitwise | D | equal in both builds |
+| `energy_cp_field_default_bitwise` | SHA-256 of the restart checkpoint of `cases/channelPeriodicFluxWF.jsonc`, `ofgpu-lowmach -iters 20 -restartWrite 20`, against the parent commit 0777b1d's binaries, one pin per build. Re-pinned 2026-12-18 at T20-TRB-01, because the cyclic seam no longer gets a wall-cell pin (§15.5, §32.5.3.1); the parent commit gives the old pins | bitwise | D | equal in both builds |
 | `energy_uniform_cp_field_equals_constant` | 16-cell channel, plug flow 0.01 m/s, 310 K in, 10 steps of 2 s, Euler and backward: (a) a uniform field equal to `cp` against the constant path, T and `assembly_budget`'s entries; (b) a uniform `2 cp` with `k` against the constant `cp` with `k/2`, the same equation times two, which holds only if both rows read the field | `1e-12` relative (D-F32-1: `1e-5` in f32) | R | (a) `0` and the budget's entries within `9.7e-15` (f64), `3.0e-6` (f32, its mass rows, formed by another route); (b) `0` in both builds; the `2 cp` run differs from the `cp` run by `1.5e-2` (Euler) and `3.0e-3` (backward), so (b) is not vacuous |
 | `energy_cp_field_refuses_by_name` | zero, negative and NaN cells, a negative boundary face, a short buffer | refused by name | D | — |
 
@@ -59362,7 +59412,8 @@ pipe cases name `k` zeroGradient, `omega` zeroGradient and `nut` calculated in t
 cyclic faces no wall-function type; then the stations agree to the written digit (spread 0) and `|U_x|` falls to
 3.4e-9 m/s. The cure, `faces_where` skipping a patch whose `topology_override` is not `None`, moves the results of
 every shipped JSONC case with a cyclic pair and a turbulence model, so it is not made here; it is a REVIEW-LATER
-item.
+item. **Fixed 2026-12-18 by T20-TRB-01**: `faces_where` and `thermal_walls` now skip every topology-overridden
+patch (§15.5's "the topology decides first"); the pipe cases' input workaround stays and no longer matters.
 
 **Measured: the plan's 8000 iterations do not reach the fixed point.** On level 1 at 576.69 from rest (TG0's
 start) `U_b` at 8000 is 6.023051, 6.8e-4 below the oracle's 6.027151 on the same cells, with `U_axis` still moving

@@ -31,6 +31,11 @@
 //! is touched: every variant is a text edit of the case, and every number
 //! is read back from the run's own written fields.
 //!
+//! 2026-12-18, T20-TRB-01: the solver HAS since changed - SPEC-LIT 15.5's
+//! topology rule (32.5.3.1's option (a)) makes `faces_where` skip the cyclic
+//! pair, so the shipped leg is now the SEAM leg. T0 proves the two solve the
+//! same fields to the bit, and T1 carries the SEAM record.
+//!
 //! Written from SPEC-LIT 6.4, 32.5 and 32.5.3.1. No GPL-licensed source was
 //! consulted.
 
@@ -444,11 +449,57 @@ fn check(cond: bool, what: &str) {
     assert!(cond, "{what}");
 }
 
-/// T1: the shipped leg decomposes, its seam cells ARE half-wall cells, and
-/// the `bounded` correction on k and epsilon moves nothing.
+/// T0 (T20-TRB-01, SPEC-LIT 15.5 and 32.5.3.1 option (a)): the shipped leg
+/// and its SEAM variant solve the same internal fields to the bit. The seam
+/// patches are cyclic, so the wall-function names the catch-all writes on
+/// them are no longer read by `faces_where` - which makes the two cases
+/// one case. A remaining difference is another reader of raw patch types on
+/// the cyclic pair.
+#[test]
+fn val41_the_shipped_leg_and_its_seam_free_variant_solve_the_same_fields() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let a = run_variant("same_shipped", &shipped_case_text(), 100);
+    let b = run_variant("same_seam", &with_seam(shipped_case_text()), 100);
+    let n = 8 * 6;
+    let mut diffs = Vec::new();
+    let mut cmp = |field: &str, x: Vec<f64>, y: Vec<f64>| {
+        assert_eq!(x.len(), y.len(), "{field}: the two runs wrote different sizes");
+        let first = (0..x.len()).find(|&c| x[c].to_bits() != y[c].to_bits());
+        if let Some(c) = first {
+            let max = x.iter().zip(&y).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max);
+            diffs.push(format!(
+                "{field}: first differing cell {c} ({} against {}), max |diff| {max:.3e}",
+                x[c], y[c]
+            ));
+        }
+    };
+    let vec_of = |d: &Path| -> Vec<f64> {
+        let u = read_vector_field(&d.join("U"), n).expect("read the written U");
+        u.internal.iter().flat_map(|v| [v.x as f64, v.y as f64, v.z as f64]).collect()
+    };
+    cmp("U", vec_of(&a), vec_of(&b));
+    for f in ["p", "k", "epsilon", "nut", "T"] {
+        let s = |d: &Path| -> Vec<f64> {
+            let r = read_scalar_field(&d.join(f), n).unwrap_or_else(|e| panic!("read {f}: {e}"));
+            r.internal.iter().map(|v| *v as f64).collect()
+        };
+        cmp(f, s(&a), s(&b));
+    }
+    assert!(diffs.is_empty(), "VAL-41 T0: the shipped leg is not the SEAM leg:\n{}", diffs.join("\n"));
+}
+
+/// T1, rewritten by T20-TRB-01: since `faces_where` skips a cyclic patch the
+/// shipped leg IS the SEAM leg (T0 proves it to the bit), so it carries T2's
+/// SEAM record with T2's tolerances. The seam still NAMES the catch-all's
+/// wall-function type in the lowered fields; the name is now inert, so the
+/// seam cells are ordinary wall cells pinned like the rest. The record the
+/// shipped leg carried before the fix (U_b 5.39407, f_k 0.0171402, seam cells
+/// 13-14 % below epsilon_wall, k_P spread 6 %) is SPEC-LIT 32.5.3.1's.
 #[test]
 #[ignore = "VAL-41: two 10000-iteration runs of the wall-function gate, about 3 min"]
-fn val41_probe_the_shipped_leg_decomposes_and_its_seam_is_a_wall() {
+fn val41_probe_the_shipped_leg_is_seam_free_since_trb01() {
     if Gpu::new(0).is_err() {
         return;
     }
@@ -456,35 +507,29 @@ fn val41_probe_the_shipped_leg_decomposes_and_its_seam_is_a_wall() {
     let d = run_variant("shipped", &base, 10_000);
     let shipped = measure(&d, 8, 6);
     shipped.print("shipped");
-    rel_close(shipped.u_b, 5.39407, "U_b (shipped)");
-    rel_close(shipped.f_k, 0.0171402, "f_k (shipped)");
-    rel_close(shipped.f_visc, 0.0197831, "f_visc (shipped)");
-    rel_close(shipped.f_kin, 0.0214463, "f_kin (shipped)");
-    rel_close(shipped.f_pipe, 0.0238816, "f_pipe (shipped)");
-    abs_close(shipped.f1, 0.86639, 2e-3, "F1 (shipped)");
-    abs_close(shipped.f2, 0.92246, 2e-3, "F2 (shipped)");
-    abs_close(shipped.f3, 0.89803, 2e-3, "F3 (shipped)");
-    check(shipped.seam_type == "epsilonWallFunction", "the seam carries the catch-all's wall-function type");
+    rel_close(shipped.u_b, 5.13648, "U_b (shipped)");
+    rel_close(shipped.f_k, 0.0204168, "f_k (shipped)");
+    rel_close(shipped.f_visc, 0.0218959, "f_visc (shipped)");
+    rel_close(shipped.f_kin, 0.0236512, "f_kin (shipped)");
+    rel_close(shipped.f_pipe, 0.0241695, "f_pipe (shipped)");
+    abs_close(shipped.f1, 0.93245, 2e-3, "F1 (shipped)");
+    abs_close(shipped.f2, 0.92578, 2e-3, "F2 (shipped)");
+    abs_close(shipped.f3, 0.97856, 2e-3, "F3 (shipped)");
+    check(shipped.seam_type == "epsilonWallFunction", "the seam still names the catch-all's (now inert) wall-function type");
     check(shipped.pin_dev < 1e-4, "the interior wall cells are pinned to epsilon_wall (1e-4)");
     for (w, dp) in shipped.dev_plain.iter().enumerate() {
         check(
-            (-0.14..=-0.13).contains(dp),
-            &format!("seam cell {w} sits 13-14 % below epsilon_wall (dev_plain {dp:.4})"),
+            dp.abs() < 1e-4,
+            &format!("seam cell {w} is an ordinary wall cell (dev_plain {dp:.2e})"),
         );
     }
-    for (w, dm) in shipped.dev_mix.iter().enumerate() {
-        check(
-            dm.abs() < 1e-4,
-            &format!("seam cell {w} equals the area-weighted mix (dev_mix {dm:.2e})"),
-        );
-    }
-    check(shipped.kp_spread > 0.05, "the flow is not streamwise-invariant (k_P spread above 5 %)");
+    check(shipped.kp_spread < 1e-4, "the flow is streamwise-invariant (k_P spread under 1e-4)");
     check((shipped.visc_balance - 1.0).abs() < 1e-3, "the viscous form balances the body force (1e-3)");
 
     let d = run_variant("shipped_unbounded", &with_unbounded(base), 10_000);
     let unb = measure(&d, 8, 6);
     unb.print("shipped+UNBOUNDED");
-    ratio_close(unb.f_k, shipped.f_k, 1e-3, "f_k shipped -> shipped+UNBOUNDED");
+    ratio_close(unb.f_k, shipped.f_k, 1e-6, "f_k shipped -> shipped+UNBOUNDED");
 }
 
 /// T2: with the seam not a wall the flow is streamwise-invariant, the wall

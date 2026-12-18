@@ -634,6 +634,26 @@ fn an_unknown_entry_is_refused_rather_than_ignored() {
     );
 }
 
+/// SPEC-LIT §30.2 (T20-TRB-01): the format has no turbulence key, and one
+/// written anyway is refused with the model the format runs and the drivers
+/// that can choose another - not serde's bare "unknown field".
+#[test]
+fn a_turbulence_key_is_refused_naming_the_model_it_runs_and_the_driver_to_use() {
+    let text = BASE.replacen(
+        "\"name\": \"pair\",",
+        "\"name\": \"pair\",\n  \"turbulence\": { \"kind\": \"RAS\", \"model\": \"kOmegaSST\" },",
+        1,
+    );
+    assert_ne!(text, BASE, "the fixture must carry the key");
+    let e = match DcCase::parse(&text, "v") {
+        Ok(_) => panic!("a `turbulence` key must be refused"),
+        Err(e) => e.to_string(),
+    };
+    for w in ["`turbulence`", "kEpsilon", "ofgpu-lowmach", "ofgpu-buoyant"] {
+        assert!(e.contains(w), "the refusal does not name {w}: {e}");
+    }
+}
+
 /// §55.5: a rack is a contiguous span, and the alternative is named.
 #[test]
 fn a_scattered_rack_is_refused_by_name() {
