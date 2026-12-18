@@ -11743,6 +11743,13 @@ setting and the alternatives.
    implementation that ignored it would be a S13.4 violation in itself.** The
    blending function is NOT implemented; the refusal names it as what a case
    that genuinely wants an upwind-biased RANS region would need.
+   *Note, 2026-12-19 (T20-TRB-02b, docs/17 A155).* On a JSONC case guard 2
+   reads `numerics.div` `div(phi,U)` as the momentum equation resolves it
+   (`LoweredCase::div_for`: the named entry, else `default`, else upwind),
+   carried as `CaseControls::json_u_conv`; the dictionary route still reads
+   `divSchemes`. Before this a JSONC hybrid was judged on the empty
+   `fvSchemes` it lowers to, so it was refused as `Upwind` whatever it stated.
+   No JSONC hybrid run is claimed.
 4. **`cubeRootVol` as the DES filter width.** Refused, naming `maxDeltaxyz`.
    `C_DES = 0.65` is calibrated with `Delta = h_max` (Shur et al. 1999); on an
    anisotropic mesh `V^(1/3)` is smaller than `h_max` by the cell aspect ratio,
@@ -24717,6 +24724,19 @@ already carried `schemes`. An equation `read_case_controls` knows nothing
 about needs `solvers/<its own name>`, and reaching for the nearest slot that
 already exists is how this defect keeps recurring.
 
+*Note, 2026-12-19 (T20-TRB-02b).* A JSONC case has neither dictionary, so on
+that route `lm_controls` found nothing and the selection carried `k`'s solver
+and relaxation and `DivEntry::UPWIND` convection (bounded first-order upwind,
+the empty `fvSchemes`' answer) rather than `k`'s entry, whatever `numerics`
+said. The path could
+not run until T20-TRB-02a seeded `gamma` (it sat at 0). `ofgpu-lowmach` now
+calls `common::apply_jsonc_transition_controls` after the selection on a JSONC
+case: `gamma` and `ReThetat` take `numerics.solvers`, `numerics.relaxation`
+and `numerics.div` entries by their own names, with `k`'s solver, relaxation
+and convection entry (`TurbulenceControls::k_conv`) as the fallback. The
+dictionary route and `ofgpu-buoyant` (dictionary only) are unchanged. A defect
+fix of this documented contract, not a numerics option.
+
 ### 89.3 The refusal list, and what moved
 
 **Out:** `kOmegaSSTLM`. It is in `REGISTRY`, in `available_models()`, and
@@ -25655,6 +25675,12 @@ through any slot `TurbulenceControls` already owns, which is the defect
 that made `LmControls` necessary and would make all three inert here.
 Where the case writes no entry of its own, the fallback is `k`'s — the
 closest bounded scalar in the run, for the reason §89.2 gives.
+
+*Note, 2026-12-19 (T20-TRB-02b).* On a JSONC case the three entries come from
+`numerics` by `gamma`'s own name, `k`'s as the fallback, through the same
+`common::apply_jsonc_transition_controls` call §89.2's note describes; before
+it, the empty `fvSchemes` made the convection `DivEntry::UPWIND` (bounded
+upwind) whatever `numerics` said.
 
 ### 91.3 The refusal list, and what moved
 
@@ -47184,7 +47210,10 @@ density); a non-Newtonian rheology; a case with no gas. *As built* (CMP-25): Spa
 runs here in its conservative form (§127.1), on the OpenFOAM route and with the coupling of
 §127.1.2; a JSONC case naming it is refused with a message that names `physics.turbulence`,
 `SpalartAllmaras` and `nuTilda`, because the JSONC format has no nuTilda initial field to state
-the model's unknown with. A boundary
+the model's unknown with. *Note, 2026-12-19 (T20-TRB-02b).* The JSONC refusal is lifted for a case
+that states `initial.nuTilda` and `initial.nut` (the reader has both since T20-TRB-02a); one that
+states neither is refused naming `physics.turbulence`, `SpalartAllmaras` and `initial.nuTilda`,
+or `initial.nut` (§127.1.2). A boundary
 condition on `U`, `p` or `T` must be one of `fixedValue`, `zeroGradient`, `fixedGradient`,
 `mixed`, `noSlip`, `slip`, `symmetry`, `symmetryPlane` and `empty`, the types whose §4 triple
 as set up is the whole condition (§126.7). Every other type is refused with the field, the
@@ -47216,7 +47245,7 @@ warning (`energy::refuse_above_low_mach`, §93.6) and its banner line now name
 |---|---|---|
 | `every_knob_changes_the_run` | D | The 50-cell tube below, three steps. Each of 20 settings changes the written bytes: `div(phi,U)`, `div(phi,T)`, `div(phid,p)`, `grad` (with a limited scheme that reads it), `relaxation` `U`, `T` and `p` (with two outer correctors, so a non-final iteration is relaxed), `correctors`, `outerCorrectors`, the `p`, `U` and `T` solver tolerances, `ddt` Euler to backward, `deltaT`, `gamma`, `W`, `Pr`, the Sutherland `As`, `pOperating` and `gravity`. `nonOrthogonalCorrectors` is §13.4.1's one admissible exception (the tube is orthogonal, so the correction it repeats is zero) and is asserted on the controls |
 | `the_orthogonal_settings_reach_the_controls` | D | `nonOrthogonalCorrectors 2` reaches `pressure.n_non_orth_corr`; `-iters 7` overrides the case's 3 steps. On the OpenFOAM cavity made steady with `localEuler`, `SIMPLE/residualControl { p 1e-3; U 1e-4; h 1e-5; }` reaches the three bars and `maxCo 5` reaches `lts.cfl` (a steady run's stop and its pseudo step are not shown by three transient steps) |
-| `refusals_name_the_setting` | D | 11 JSONC refusals (SA naming nuTilda, kOmegaSST, `sources`, `motion`, `boussinesq`, `div(phid,p) Gauss linear`, `bounded`, an `inletOutlet` `U`, no `physics.compressible`, `-np`, `-writeEvery` on a transient run) and 5 OpenFOAM ones (`processor0`, `dynamicMeshDict`, `system/fvOptions`, `simulationType RAS`, no `thermophysicalProperties`); each message names its setting |
+| `refusals_name_the_setting` | D | 11 JSONC refusals (SA naming nuTilda - since T20-TRB-02b the SA row is the case with no `initial.nuTilda`, 2026-12-19 -, kOmegaSST, `sources`, `motion`, `boussinesq`, `div(phid,p) Gauss linear`, `bounded`, an `inletOutlet` `U`, no `physics.compressible`, `-np`, `-writeEvery` on a transient run) and 5 OpenFOAM ones (`processor0`, `dynamicMeshDict`, `system/fvOptions`, `simulationType RAS`, no `thermophysicalProperties`); each message names its setting |
 | `a_fifty_cell_tube_runs_in_under_thirty_seconds` | P | The smoke run: 1 m tube, 50 x 1 x 1 cells, air at 300 K and 50 m/s, a 320 K inlet, a fixed `p = 0` outlet, symmetry sides, Euler at `1e-5` s for 30 steps. It runs in under 30 s with no bounds violation, `M_max` in (0.14, 0.15) (50/347.2 = 0.144), and the five fields written |
 | `an_openfoam_case_runs_and_writes_the_five_fields` | P | A blockgen 8 x 8 x 1 cavity with `thermophysicalProperties` (§122.6's air), laminar, Euler at `1e-3` s for 5 steps, writes the five fields |
 
@@ -47881,7 +47910,24 @@ k-based wall function would be a wall treatment with no model behind it (§56.7)
 the refusal names `nut patch <name>` and the type. A JSONC case naming SA is refused
 with a message that names `physics.turbulence`, `SpalartAllmaras` and `nuTilda`: the
 JSONC format has no nuTilda initial field to state the model's unknown with
-(`LoweredCase` carries none). The model's convection entry is `div(phi,nuTilda)`
+(`LoweredCase` carries none).
+
+*Note, 2026-12-19 (T20-TRB-02b, docs/17 CMP-25).* That refusal is lifted: the JSONC
+reader states `initial.nuTilda` and `initial.nut` (T20-TRB-02a, §58.1), and the driver
+now accepts RAS `SpalartAllmaras` on both routes. On the JSONC route `sa_fields` takes
+`LoweredCase::nu_tilda_field` and `nut_field` in place of the two files, and they go
+through the same static check and `nut` list; a case that states no `initial.nuTilda`
+is refused with `physics.turbulence: SpalartAllmaras transports nu~, and this case
+states no initial.nuTilda (SPEC-LIT 127.1, 58.1). Add initial.nuTilda (3 nu to 5 nu in
+a free stream, Spalart & Rumsey 2007) and a nuTilda condition on every rule that is not
+a wall or a constraint`, one with no `initial.nut` with `physics.turbulence:
+SpalartAllmaras needs initial.nut - nut's own patch types are its wall treatment
+(SPEC-LIT 127.1, 15.5)`. `nut`'s list is `field_setup::SA_NUT_TYPES`, the one the
+coupled drivers read. `a_jsonc_sa_case_runs_on_its_stated_nu_tilda` (P) runs the 50-cell
+tube under SA with `wallTreatment lowRe` for two steps and writes a finite `nuTilda`
+above zero. The OpenFOAM route is unchanged.
+
+The model's convection entry is `div(phi,nuTilda)`
 through the driver's `bounded` refusal (§123.1, §125.1). The written times gain
 `nuTilda` and `nut` when a model is attached - the case's own patch types, dimensions
 `[0 2 -1 0 0 0 0]` - and the report line gains ` nuTilda <initial residual>` on the
@@ -60266,6 +60312,21 @@ states them (`initial.gamma`, `initial.ReThetat`, §29.1), and the banner names 
 uniform `gamma = 1` start prints `transition: kOmegaSSTLM (SPEC-LIT 89), initial gamma in [1, 1]`). The case files
 themselves are still not shipped; that is the second half of the unit.
 
+*Note, 2026-12-19 (T20-TRB-02b, docs/17 B21).* The two case files are shipped: `cases/t3aPlateLM.jsonc` and
+`cases/t3aPlateGamma.jsonc` (the same case with every `ReThetat` entry removed). They state the rig's box (leading
+edge `0.25 m` downstream of the inlet, `L = 3 m`, `H = 0.5 m`), `nu = 5e-6 m^2/s` at `U = 1 m/s` and the inflow
+`k = 0.00514215375`, `omega = 86.42275210084034`, `gamma = 1` and `ReThetat = re_thetat_inlet(5.855) =
+108.41486914151307`. They differ from the harness, and say so in their headers: the reader's `cartesian` mesh is
+uniform in `x` (`[260, 64, 1]`, `dx = 0.0125 m`, the edge on node 20) with the one `y` ratio `1000` (wall cell
+`5.197e-5 m`), and the plate takes §29.1's `standard` row, because the harness's `k = 0` + `omegaWallFunction` +
+`nutLowReWallFunction` is not a row of 29.1's table. `k` and `omega` convect with `bounded Gauss linearUpwind` (the
+harness's), `gamma` and `ReThetat` with `bounded Gauss upwind`. **Both are UNVERIFIED.** One smoke run each of
+`ofgpu-lowmach <case> -iters 50 -check 10` (f64) is recorded, not claimed: the LM run prints `transition: kOmegaSSTLM
+(SPEC-LIT 89), initial gamma in [1, 1]`, ends `iter 49 |U| res 0.00979585 |p| res 9.807e-03`, and writes finite
+fields, `gamma` in `[0.0237901, 1]` and `ReThetat` in `[107.299, 326.363]`; the Gamma run prints the 2015 model's line
+with `initial gamma in [1, 1]`, ends `iter 49 |U| res 0.0109405 |p| res 5.309e-02`, and writes `gamma` in
+`[0.0235484, 1]`, finite. T3B and T3A- stay on the harness (§144.7: a per-case fitted inflow).
+
 **The rig, scaled.** The TMR inflow (§88.10) is `U = 69.44 m/s`, `Re/m = 2.00e5`, `Tu_0 = 5.855 %`,
 `mu_t/mu = r = 11.90`, with the leading edge `0.250 m` downstream. The harness runs it at `U = 1 m/s` and
 `nu = 5e-6 m^2/s`, which is the same `Re/m` (`FlatPlateSpec::laminar()`'s free stream). With `k_0 = 3/2 (Tu_0 U)^2`
@@ -60398,7 +60459,8 @@ A miss of row 3 or 4 would register the closed-form gate `MISSES`, with the stud
 - The plan's "to 0.5 %" is read as the bar on both comparisons. The TMR row is therefore not met, by construction,
   and it is reported `OPEN` with its cause. The alternative reading would hold the TMR row to §88.10's 5 %, and this
   subsection does not adopt it.
-- The two case files are not shipped (see above).
+- The two case files are not shipped (see above). *Note, 2026-12-19 (T20-TRB-02b):* they are now shipped,
+  UNVERIFIED, with the differences and the smoke run recorded in the note above.
 - The box (`L = 3 m`, `H = 0.5 m`), the ratios and the three levels are this unit's inputs, chosen for `y+ < 1` and
   for edge cells within 5 % of each other.
 
@@ -60781,6 +60843,14 @@ twin the plan names, `cases/zpgPlateSA.jsonc`, is not shipped**: the JSONC reade
 JSONC drivers do not build SA (it runs through `ofgpu-sa` on a dictionary case), so the file could not state the
 case. Teaching the reader the field is the reader's owner's change.
 
+*Note, 2026-12-19 (T20-TRB-02b, docs/17 B21).* `cases/zpgPlateSA.jsonc` is shipped: zpgPlateSST's box, mesh, regions,
+physics and numerics shape under `SpalartAllmaras` with `"wallTreatment": "lowRe"` (nut `nutLowReWallFunction`, the
+reader's `nuTilda` wall preset `fixedValue 0`, SA's row since T20-TRB-02a), inflow `nuTilda = 3 nu = 6e-7 m^2/s`
+(zpg.rs `SA_NU_TILDA_RATIO`, inflow `nu_t/nu = chi f_v1(3) = 0.21043825715555026`). **UNVERIFIED.** One smoke run of
+`ofgpu-lowmach zpgPlateSA.jsonc -iters 50 -check 10` (f64) is recorded, not claimed: it ends `iter 49 |U| res
+0.0196812 |p| res 1.433e-02` and writes finite fields, `nuTilda` in `[2.10002e-08, 8.03462e-07]` and `nut` in
+`[6.79244e-14, 1.23223e-07]`.
+
 **Not claimed.** The TMR's `C_d`, its grid-convergence verification (§56.11), compressibility at `M = 0.2`, or any
 reading of the two correlations beyond the page's. Nor SA-neg, SA with `f_t2`, or the SST variants the TMR lists.
 
@@ -60879,7 +60949,10 @@ statement about what the run was fed, not about the solver. The new code is
 `src/bin/validate_gates/t3a.rs` that changes no numerics, and one section of
 `ofgpu-validate`. As in §144.3, the plan's case files are not shipped, because
 no driver can run the transition fields; the case lives on the harness, in
-memory.
+memory. *Note, 2026-12-19 (T20-TRB-02b):* the drivers now run the transition
+fields and §144.3's T3A files are shipped; T3B and T3A- are still not, because
+their inflow is fitted per case to the measured `Tu(x)`, which a case file
+cannot state.
 
 **The two keys.** The ERCOFTAC case 020 page (§144.6's source, read 2026-10-17)
 serves the same summary-table layout for T3B (`t3by.dat`, row `ercoftac-t3b`,

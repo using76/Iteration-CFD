@@ -28,8 +28,8 @@
 // nutLowReWallFunction beside omegaWallFunction instead, a pairing this
 // reader's wall-consistency contract refuses as not one row of 29.1's table.
 //
-// The Spalart-Allmaras twin of this file is NOT shipped: the JSONC reader has
-// no `nuTilda` field, and the JSONC drivers do not build SA (SPEC-LIT 144.5).
+// The Spalart-Allmaras twin of this file is cases/zpgPlateSA.jsonc
+// (T20-TRB-02).
 //
 // UNVERIFIED: no run of this file is recorded, and no number in it is a claim
 // about the solution.

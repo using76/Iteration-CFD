@@ -435,6 +435,46 @@ impl<'a> CaseNumerics<'a> {
             }
         }
     }
+
+    /// Whether the case is a JSONC one (`load_case`'s third value was `Some`).
+    pub fn is_json(&self) -> bool {
+        self.json.is_some()
+    }
+}
+
+/// SPEC-LIT §89.2 / §91.2 on a JSONC case (T20-TRB-02b, D11): the transition
+/// equations' solver, relaxation and convection, each by its own name from
+/// `numerics`, with `k`'s controls (`base`) as the fallback - the rule
+/// `registry::lm_controls`/`gamma_controls` apply on the dictionary route,
+/// where `c.fv_solution` and `c.schemes` exist. On a JSONC case both are
+/// empty, so without this the selection carried k's solver and relaxation
+/// and `DivEntry::UPWIND` convection whatever `numerics` said. A no-op on
+/// the dictionary route.
+pub fn apply_jsonc_transition_controls(
+    num: &CaseNumerics<'_>,
+    sel: &mut ofgpu::models::registry::TurbulenceSelection,
+    base: &ofgpu::io::case::TurbulenceControls,
+) -> Result<()> {
+    if !num.is_json() {
+        return Ok(());
+    }
+    let conv = |key: &str| -> Result<DivEntry> { Ok(num.div_named(key)?.unwrap_or(base.k_conv())) };
+    if let Some(lm) = sel.transition.as_mut() {
+        let c = &mut lm.controls;
+        c.gamma_solver = num.solver("gamma", base.k_solver)?;
+        c.gamma_relax = num.relax("gamma", base.k_relax)?;
+        c.gamma_conv = conv("div(phi,gamma)")?;
+        c.re_thetat_solver = num.solver("ReThetat", base.k_solver)?;
+        c.re_thetat_relax = num.relax("ReThetat", base.k_relax)?;
+        c.re_thetat_conv = conv("div(phi,ReThetat)")?;
+    }
+    if let Some(gm) = sel.gamma_transition.as_mut() {
+        let c = &mut gm.controls;
+        c.gamma_solver = num.solver("gamma", base.k_solver)?;
+        c.gamma_relax = num.relax("gamma", base.k_relax)?;
+        c.gamma_conv = conv("div(phi,gamma)")?;
+    }
+    Ok(())
 }
 
 // ==========================================================================

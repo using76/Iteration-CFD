@@ -2188,6 +2188,9 @@ impl LoweredCase {
             p_solver: self.p_solver,
             u_solver: self.u_solver,
             algorithm: self.algorithm,
+            // SPEC-LIT §57.10 guard 2 judges the entry the momentum
+            // equation runs (T20-TRB-02b, docs/17 A155).
+            json_u_conv: Some(self.div_for("div(phi,U)")),
             ..CaseControls::default()
         };
         if self.run.end_time > 0.0 {
@@ -6469,6 +6472,44 @@ mod tests {
         assert!(format!("{sel2:?}").contains("KOmegaSST"), "got {sel2:?}");
     }
 
+    /// SPEC-LIT §57.10 guard 2 on a JSONC case (T20-TRB-02b, docs/17 A155):
+    /// the hybrid is judged on the `div(phi,U)` entry its momentum equation
+    /// runs - `numerics.div`'s own key, else its `default` - not on the empty
+    /// `fvSchemes` a JSONC case lowers to.
+    #[test]
+    fn a_jsonc_hybrid_is_judged_on_its_own_div_phi_u() {
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let select = |div: &[(&str, &str)]| {
+            let mut case = minimal_case_with_mesh("");
+            case.turbulence = Some(JsonTurbulence {
+                kind: TurbulenceKind::Les,
+                model: "kOmegaSSTDDES".to_string(),
+                wall_functions: JsonWallFunctions { kappa: 0.41, e: 9.8 },
+                wall_treatment: WallTreatmentKind::Standard,
+                coeffs: Default::default(),
+            });
+            case.numerics.div = div.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let mut cc = case.lower().expect("lowers").to_case_controls();
+            cc.turb.steady = false;
+            crate::models::registry::select_turbulence_model(&cc)
+        };
+        // (a) a stated low-dissipation scheme, with an upwind `default` the
+        // fallback cannot pass on by accident.
+        let a = select(&[("default", "Gauss upwind"), ("div(phi,U)", "Gauss linear")]);
+        match &a {
+            Ok(sel) => assert_eq!(sel.model, crate::models::RasModel::HybridSst, "got {sel:?}"),
+            Err(e) => panic!("(a) Gauss linear must select the hybrid, got: {e}"),
+        }
+        // (b) a stated upwind scheme is refused by guard 2.
+        let b = select(&[("default", "Gauss linear"), ("div(phi,U)", "Gauss upwind")]);
+        let e = b.expect_err("(b) Gauss upwind must be refused").to_string();
+        assert!(e.contains("divSchemes/div(phi,U)"), "(b) got: {e}");
+        // (c) no `div(phi,U)` key: the momentum equation's fallback, `default`.
+        let c = select(&[("default", "Gauss linear")]);
+        assert!(c.is_ok(), "(c) default Gauss linear must select, got: {:?}", c.err().map(|e| e.to_string()));
+    }
+
     /// SPEC-LIT §134.8 (CHR-16): `turbulence.coeffs` lowers into
     /// `RAS/kEpsilonCoeffs/<name>`, which `model_coeff` reads exactly as it
     /// reads an OpenFOAM-written dictionary; a kOmegaSST model, a name
@@ -6692,6 +6733,54 @@ mod tests {
             "expected several .jsonc cases under {}, found {checked}",
             cases_dir.display()
         );
+    }
+
+    /// T20-TRB-02b (docs/17 B21): the three shipped twins state the
+    /// literature inflow - T3A's `k = 3/2 (Tu U)^2`, `omega = k/(11.90 nu)`,
+    /// `gamma = 1` and `ReThetat = re_thetat_inlet(Tu)` (SPEC-LIT 88.10,
+    /// 89.2), and SA's `nuTilda = 3 nu` (Spalart & Rumsey 2007, the TMR's) -
+    /// and each lowers under the strict contract.
+    #[test]
+    fn the_shipped_transition_and_sa_cases_state_the_literature_inflow() {
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cases");
+        let read = |f: &str| {
+            let p = dir.join(f);
+            let c = read_case_jsonc(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            let l = c.lower().unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            (c, l)
+        };
+        let rel = |a: f64, b: f64| ((a - b) / b).abs();
+        let (tu, u, nu) = (5.855_f64, 1.0_f64, 5e-6_f64);
+        let k0 = 1.5 * (0.01 * tu * u).powi(2);
+        let omega0 = k0 / (11.90 * nu);
+        let ret0 = crate::models::transition::re_thetat_inlet(tu as Scalar) as f64;
+        let ret_tol = if cfg!(feature = "single") { 1e-5 } else { 1e-12 };
+        for (file, lm) in [("t3aPlateLM.jsonc", true), ("t3aPlateGamma.jsonc", false)] {
+            let (c, l) = read(file);
+            assert_eq!(c.physics.fluid.nu, nu, "{file}");
+            let i = &c.initial;
+            assert!(rel(i.k.expect("k"), k0) < 1e-12, "{file}: k {:?} vs {k0}", i.k);
+            assert!(rel(i.omega.expect("omega"), omega0) < 1e-12, "{file}: omega {:?} vs {omega0}", i.omega);
+            assert_eq!(i.gamma, Some(1.0), "{file}");
+            assert!(l.gamma_field.is_some(), "{file}: gamma lowers");
+            if lm {
+                let r = i.re_thetat.expect("ReThetat");
+                assert!(rel(r, ret0) < ret_tol, "{file}: ReThetat {r} vs {ret0}");
+                assert!(l.re_thetat_field.is_some(), "{file}: ReThetat lowers");
+            } else {
+                assert!(i.re_thetat.is_none() && l.re_thetat_field.is_none(), "{file}");
+            }
+            assert!(i.nu_tilda.is_none(), "{file}");
+        }
+        let (c, l) = read("zpgPlateSA.jsonc");
+        let nu_sa = c.physics.fluid.nu;
+        assert_eq!(nu_sa, 2e-7);
+        let nt = c.initial.nu_tilda.expect("nuTilda");
+        assert!(rel(nt, 3.0 * nu_sa) < 1e-12, "zpgPlateSA: nuTilda {nt} vs {}", 3.0 * nu_sa);
+        assert!(l.nu_tilda_field.is_some() && l.nut_field.is_some());
+        assert!(c.initial.k.is_none() && c.initial.omega.is_none());
     }
 
     // ---- SPEC-LIT §18/§31.1: sources[] --------------------------------------

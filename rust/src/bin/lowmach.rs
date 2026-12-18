@@ -2222,7 +2222,7 @@ fn run(o: &Options) -> Result<RunEnd> {
     // `ofgpu-buoyant`'s adoption of the same registry is the pattern this
     // follows: nothing below this line names a concrete model, so nothing
     // below it has to pin the case to k-epsilon to reach `epsilon` directly.
-    let selection = select_turbulence_model(&cc)?;
+    let mut selection = select_turbulence_model(&cc)?;
     // "epsilon" for k-epsilon, "omega" for k-omega/SST, `None` for laminar
     // and LES, which solve no `k` equation and have no `0/` dissipation
     // file to find.
@@ -2239,6 +2239,14 @@ fn run(o: &Options) -> Result<RunEnd> {
         };
         ofgpu::field_setup::refuse_sa_nut_wall_functions(fields.nut.as_ref(), &source)?;
     }
+    // SPEC-LIT §89.2 / §91.2 (T20-TRB-02b, D11): a JSONC case's transition
+    // equations take `numerics` entries by their own names, k's as the
+    // fallback; the dictionary route keeps `lm_controls`/`gamma_controls`.
+    common::apply_jsonc_transition_controls(
+        &CaseNumerics::read(&o.case_path, &cc, lowered.as_ref())?,
+        &mut selection,
+        &cc.turb,
+    )?;
 
     // A setting this format does not define is refused by the READER,
     // before anything is reconciled or allocated - `deny_unknown_fields` on
@@ -8592,6 +8600,52 @@ mod lowmach_tests {
         read_scalar_field(&last.join(name), n_cells)
             .unwrap_or_else(|e| panic!("read the written {name}: {e}"))
             .internal
+    }
+
+    /// T-G1 (T20-TRB-02b D11; a `common` function, tested here beside the
+    /// FX-LM fixture it reuses): on a JSONC case the transition equations take
+    /// `numerics` entries by their own names, k's controls where the case
+    /// names none - never the `DivEntry::UPWIND` the empty `fvSchemes` gives.
+    #[test]
+    fn jsonc_transition_controls_reach_their_own_equations() {
+        use ofgpu::fv::DivScheme;
+        use ofgpu::io::schemes::DivEntry;
+        for model in ["LM", "GM"] {
+            let text = trb02_case_text(model)
+                .replace(r#""k": 0.7, "omega": 0.7"#, r#""k": 0.7, "omega": 0.7, "gamma": 0.6, "ReThetat": 0.55"#)
+                .replace(r#""div(phi,T)""#, r#""div(phi,gamma)": "Gauss linear", "div(phi,T)""#)
+                .replace(
+                    r#"{ "match": "T","#,
+                    r#"{ "match": "gamma", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-9, "relTol": 0.01, "maxIter": 200 },
+              { "match": "T","#,
+                );
+            let tag = format!("trb02_g1_{model}");
+            let l = lower_text(&text, &tag);
+            let cc = l.to_case_controls();
+            let mut sel = select_turbulence_model(&cc).expect("selects");
+            let num = CaseNumerics::read(&scratch_dir(&tag).join("case.jsonc"), &cc, Some(&l)).expect("numerics");
+            // The selection as built, before the call (the pre-fix state).
+            println!(
+                "{model} as selected: LM {:?} | Gamma {:?}",
+                sel.transition.map(|t| t.controls),
+                sel.gamma_transition.map(|t| t.controls)
+            );
+            common::apply_jsonc_transition_controls(&num, &mut sel, &cc.turb).expect("applies");
+            let linear = DivEntry { scheme: DivScheme::Central, bounded: false };
+            let (g_solver, g_relax, g_conv) = if model == "LM" {
+                let c = sel.transition.expect("LM selection").controls;
+                assert_eq!(c.re_thetat_relax, 0.55 as Scalar, "ReThetat relax");
+                assert_eq!(c.re_thetat_conv, cc.turb.k_conv(), "ReThetat conv falls back to k's");
+                assert_eq!(c.re_thetat_solver, cc.turb.k_solver, "ReThetat solver falls back to k's");
+                (c.gamma_solver, c.gamma_relax, c.gamma_conv)
+            } else {
+                let c = sel.gamma_transition.expect("Gamma selection").controls;
+                (c.gamma_solver, c.gamma_relax, c.gamma_conv)
+            };
+            assert_eq!(g_relax, 0.6 as Scalar, "{model}: gamma relax");
+            assert_eq!(g_conv, linear, "{model}: gamma conv");
+            assert_eq!(g_solver.tolerance, 1e-9 as Scalar, "{model}: gamma solver tolerance");
+        }
     }
 
     /// T-C1 (T20-TRB-02a D1, D2): `load_initial_fields` reads every field the

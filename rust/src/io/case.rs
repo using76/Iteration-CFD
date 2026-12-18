@@ -974,6 +974,11 @@ pub struct CaseControls {
     /// up through here by whoever assembles them - see [`div_entry`].
     pub schemes: FvSchemes,
 
+    /// SPEC-LIT §57.10 guard 2 (T20-TRB-02b, docs/17 A155): the `div(phi,U)` entry a JSONC case's
+    /// momentum equation runs (`LoweredCase::div_for`), so `select_hybrid` judges the scheme the run
+    /// uses; `None` for the dictionary format, which reads `schemes`.
+    pub json_u_conv: Option<crate::io::schemes::DivEntry>,
+
     /// `system/fvSolution`, kept whole for the same reason [`Self::schemes`]
     /// is: an equation `read_case_controls` knows nothing about needs
     /// `solvers/<its own name>` and `relaxationFactors/equations/<its own
@@ -1023,6 +1028,7 @@ impl Default for CaseControls {
             momentum_transport: FoamDict::default(),
             fv_solution: FoamDict::default(),
             schemes: FvSchemes::default(),
+            json_u_conv: None,
             p_solver: SolverControls::default(),
             u_solver: SolverControls::default(),
             residual_control: ResidualControl::default(),

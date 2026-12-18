@@ -78,11 +78,12 @@ pub enum RasModel {
     /// Standard k-epsilon - SPEC-LIT §6.1, Launder & Spalding (1974).
     KEpsilon,
     /// Launder-Sharma low-Reynolds-number k-epsilon - SPEC-LIT §33, Launder
-    /// & Sharma (1974). The only model `wallTreatment lowRe` is valid under
-    /// (`io::case::validate_low_re_wall_treatment`'s `LOW_RE_VALID`): it
-    /// integrates through the viscous sublayer instead of assuming a log
-    /// layer, which is what `lowRe`'s "no wall model, the mesh resolves it"
-    /// requires and neither `KEpsilon` nor `KOmega`/`KOmegaSST` can provide.
+    /// & Sharma (1974). One of the two models `wallTreatment lowRe` is valid
+    /// under (`io::case::validate_low_re_wall_treatment`'s `LOW_RE_VALID`,
+    /// with `SpalartAllmaras` since T20-TRB-02a): it integrates through the
+    /// viscous sublayer instead of assuming a log layer, which is what
+    /// `lowRe`'s "no wall model, the mesh resolves it" requires and neither
+    /// `KEpsilon` nor `KOmega`/`KOmegaSST` can provide.
     LaunderSharmaKE,
     /// Shih, Liou, Shabbir, Yang & Zhu's realizable k-epsilon - SPEC-LIT
     /// §40. §6.1's two equations with `C_mu` a FIELD, the `epsilon`
@@ -982,7 +983,13 @@ fn select_hybrid(
     }
 
     // ---- guard 2: an upwind-biased convection scheme ---------------------
-    let u_conv = c.schemes.div("div(phi,U)")?;
+    // A JSONC case has no `fvSchemes`: its momentum equation runs the entry
+    // `LoweredCase::div_for` resolves, carried here as `json_u_conv`
+    // (T20-TRB-02b, docs/17 A155); the dictionary route reads `schemes`.
+    let u_conv = match c.json_u_conv {
+        Some(e) => e,
+        None => c.schemes.div("div(phi,U)")?,
+    };
     if !hybrid_scheme_is_low_dissipation(u_conv.scheme) {
         return unsupported_note(
             "divSchemes/div(phi,U) (under a DES-family model)",
