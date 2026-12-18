@@ -41,7 +41,7 @@
 | A21 | (기존, CMP-14/CHR-10a가 발견) | single 빌드가 `cases/channelThermalWF.jsonc`에서 11스텝째 발산 (Mach 거부, 셀 3199에서 M 1.8e9) | f64는 정상. f32 SIMPLE floor 계열(A4)로 보인다. CHR-10a의 해시 고정은 channelPeriodicFluxWF를 쓴다 | `5a79bf0` |
 | A22 | AUT-04 | quick set 날개 12개 중 4개가 RM-TE 뒤에도 F3를 통과하지 못한다 (게이트 목표 6/12는 8/12로 통과) | A-1-024: F3e, capture 0.357. A-1-049: bump 없음, F3e만, capture 0.284, NO-REMEDY. 둘 다 뭉툭한 뒷전 밑면이 0.46-0.66 h_f로, 한 셀보다 가까운 두 feature 사슬을 (92.62)가 예산 안의 어떤 level에서도 함께 잡지 못한다. A-1-098/099(6 % 날개): RM-TE로 max/h_f 0.21-0.23이지만 pin이 5.4-6.5 % (F3a, F3b). automesher snap 쪽 항목이며 수치 변경은 만들지 않았다 | `9a6862b` |
 | A23 | AUT-07 | R-ECON 뒤에도 G-COST 미달 | quick set 중앙값 B0-template의 6.18배 (기준 1.5배). layer 셀과 R-WIN/R-CURV 벽 level이 남는다. AUT-06이 이미 layer 8개로는 1.5배가 불가능함을 보였다. D-8은 사용자 결정으로 남는다 | `9e5d05e` |
-| A24 | F32-13 | single, section 1-25 미달 18행 (모두 SPEC-LIT 118.14 표에 기록, 허용오차 그대로) | section 6: 밀폐 상자 'cuFFT == iterative' (R)가 NaN으로 ok→FAIL (A18과 같은 원인, NaN을 버리던 `max_abs_diff`를 고쳐서 드러남). section 9 부력: 밀폐 상자 균일 T의 flux 2.03e-4, 정지 2.19e-4 (R, 기준 1e-5), 'T == T_ref면 체적력 0' 5.20e-9 (D, 기준 0): `buoyancy_flux`가 상수를 w T + (1−w) T로 보간하는데 f32에서는 T가 아니다. section 10: G_b 1.07e-5 (R). section 11 VOF: 정적 물방울 `vof.step`이 single에서 발산 (alpha Courant 1.7e18), P행 3개 NaN FAIL (이전에는 실행 전체가 여기서 중단). section 17: 벽 drag 1.46e-5 두 행 (R, Scalar로 200면 합산). section 23 Kays-Crawford: Pe_t→∞ 596 대 0.2 등 4행 (Scalar 계산의 상쇄). section 24: kEpsilon 균질 전단 고정점 9.7e-3, P/eps 1.93e-2 (P, 기준 5e-3; f64는 5.5e-4, 1.1e-3). 해결책은 모두 f64 누적·평가 같은 수치 변경이다 | SPEC-LIT 118.14, `1a8b9ba` |
+| A24 | F32-13 | single, section 1-25 미달 18행 (모두 SPEC-LIT 118.14 표에 기록, 허용오차 그대로) | section 6: 밀폐 상자 'cuFFT == iterative' (R)가 NaN으로 ok→FAIL (A18과 같은 원인, NaN을 버리던 `max_abs_diff`를 고쳐서 드러남). section 9 부력: 밀폐 상자 균일 T의 flux 2.03e-4, 정지 2.19e-4 (R, 기준 1e-5), 'T == T_ref면 체적력 0' 5.20e-9 (D, 기준 0): `buoyancy_flux`가 상수를 w T + (1−w) T로 보간하는데 f32에서는 T가 아니다. section 10: G_b 1.07e-5 (R). section 11 VOF: 정적 물방울 `vof.step`이 single에서 발산 (alpha Courant 1.7e18), P행 3개 NaN FAIL (이전에는 실행 전체가 여기서 중단). section 17: 벽 drag 1.46e-5 두 행 (R, Scalar로 200면 합산). section 23 Kays-Crawford: Pe_t→∞ 596 대 0.2 등 4행 (Scalar 계산의 상쇄). section 24: kEpsilon 균질 전단 고정점 9.7e-3, P/eps 1.93e-2 (P, 기준 5e-3; f64는 5.5e-4, 1.1e-3). 해결책은 모두 f64 누적·평가 같은 수치 변경이다. **2026-12-19 좁힘 (T20-VOF-02 `fde919e`)**: VER-15 (section 98)의 rho 1:1 정지 방울은 single에서 깨끗이 돌고 f64와 약 1e-6까지 맞는다. 그래서 section 11의 single 발산은 그 1000:1 방울에 한정된다 | SPEC-LIT 118.14, `1a8b9ba` |
 | A25 | F32-14 | single, section 26-65: 실행한 34개 section에서 473행 중 416행 통과 | 미실행(600 s 두 번 초과): 29 (공액 계면, 상한 시점에 33행 중 19행 실패, 루프 미수렴), 44 (95-G, 모든 외부 루프가 2000 pass), 52 (100-C, 4000회에도 미수렴), 57 (94-D), 61 (CMP-B). Gate 105-B MISSED (피스톤 균일 상태 1.58e-2~6.01e-2, 역방향 차수 0.737 부족), Gate 95-D MISSED (외부 루프 수렴 D행 3개; 응력은 0.01에서 통과), Gate 95-A single 3/21 (어떤 메시에서도 block-coupled 루프 미수렴). 100-A: 60 pass에 1e-13 상대 변화에 못 닿는다 (마지막 3.1e-7). 100-D: T가 5.2e5 K로 발산. Scalar로 계산하는 닫힌 식·장부 행 다수 (§31, 32, 33/34, 38, 39, 40, 26, 27, 30, 48, 49, 50; 표는 SPEC-LIT 118.14). 95-E, 105-A, 110-C(16/16)는 f64 띠에서 통과 | SPEC-LIT 118.14, `8d2ba83` |
 | A26 | STU-19 | gui_control 모든 type이 4 s 안에 답한다는 게이트 미달 2건 | open_result: 14 walk 중 4개가 3.55-4.83 s. headless Chromium SwiftShader에서 viewer의 첫 엔진 초기화(WebGPURenderer.init의 WebGL2 fallback, PMREM, 첫 shader compile)가 답에 포함되고 4 CPU를 3 레인이 나눠 쓴다. Cartesian open_result_in_view: 3 walk 4.05-4.87 s, 2 walk 5 s hub TIMEOUT: walk의 start_run이 fixture를 다시 써서 서버가 dataset을 다시 읽는다. 실행 중인 결과를 열면 gui_control이 time out될 수 있다는 실제 지연이다. viewer 동작을 바꾸는 해결책은 만들지 않았다 | `cf5aac6` |
 | A27 | AUT-12 | tuning 투영 NO-GO: G-FAIL 71/420 > 23 (180 test body에서 30.4개 예상, 한계 10), G-COST 셀 중앙값 52,632 대 9,008 = 5.84배 (기준 1.5배) | G-FAIL 실패: A 날개 39 (대부분 F3d/F3e의 EXHAUSTED, NO-REMEDY), F 15 (RM-TE가 13개에서 이득 없음), G 15, D 1, E 1. G-FAIL의 나머지 세 조건과 G-BLC-0/1, G-QUAL은 통과. G-COST는 L5의 82.5배에서 R-ECON으로 내려왔지만 layer 8개와 R-WIN 벽 level이 남는다. D-8(1.5배 유지 여부)이 사용자 결정으로 남는 한 GO가 나올 수 없다 | `tools/autonomy/projection/AUT12.md`, `10ad60a` |
@@ -174,6 +174,19 @@
 | A154 | T20-TRB-02 (brief) | `ofgpu-sa` (고정 U)는 SA 아래 k 기반 nut 벽함수 (nutkWallFunction, nutUWallFunction, rough)를 받는데 아무 일도 하지 않는다 (SA `correct_nut`이 `update_nut`를 부르지 않는다) | compressible은 거부하고 coupled 드라이버는 TRB-02a 뒤 거부한다. `ofgpu-sa`만 남는다. 말없이 무시하는 경로 | T20-TRB-02 |
 | A155 | T20-TRB-02 (brief) | `registry.rs:985` (hybrid 가드 2)가 `c.schemes.div("div(phi,U)")`를 읽는데 JSONC에서는 비어 있어, JSONC DES 케이스는 numerics.div가 무엇이든 upwind fallback으로 판정된다 | 실행하지 않았다 (코드 읽기로 발견) | T20-TRB-02 |
 | A156 | T20-TRB-02 (brief) | `lowmach.rs:1066-1068` `RESERVED_OUTPUT_NAMES`가 "gammaInt"를 적지만 LM/Gamma는 "gamma"를 쓴다 | gamma라는 반응 화학종 이름이 거부되지 않는다 | T20-TRB-02 |
+| A157 | T20-SPC-01 | 낡은 글: GUIDEBOOK.en.md 1340-1347과 GUIDEBOOK.md 49, 1275-1280이 'No finite-rate chemistry', 'Radiation is S2S only', 'radiation and sprays have no case format'이라고 쓰고, README.md:160과 README.en.md:170은 화학종 수송에 케이스 형식이 없다고 쓴다 | brief 단계와 review에서 발견 (줄 번호는 `4d67c69` 기준). `4d67c69`·`d27759d`가 GUIDEBOOK의 화학종 문장은 고쳤지만 이 줄들은 범위 밖이었다. README 쪽은 D의 VAL-82 README 항목과 함께 다룬다 | `4d67c69`, T20-SPC-05 |
+| A158 | T20-SPC-01 (brief), T20-TRB-02 (brief 갱신) | lowmach 예약 출력 이름 두 곳: (1) 반응 경로의 예약 이름 검사 (`lowmach_chem` `refuse_settings`)는 G와 qr를 예약하지 않는다 (혼합 경로는 예약한다). (2) `RESERVED_OUTPUT_NAMES`의 "kl"은 어떤 모델도 쓰지 않는다 | (1)은 G나 qr라는 반응 화학종 이름이 쓴 필드와 부딪힐 수 있다. 실행해 재지 않았다. A156과 같은 목록 정리 | `4d67c69`, A156, T20-TRB-02 |
+| A159 | T20-SPC-01, T20-SPC-02 | `case_chem`의 화학종 거부 메시지가 꼬리표를 두 번 단다: R1-R18은 '(SPEC-LIT §133.13) (SPEC-LIT §137.2, §137.7)', R19-R23은 '(SPEC-LIT §133.14)'와 case_chem TAG '(SPEC-LIT §137.2, §137.7)' | review에서 발견. 출력 문구만의 문제 | SPEC-LIT 133.13, 133.14, `4d67c69`, `d27759d` |
+| A160 | T20-SPC-01 | `ofgpu-lowmach`는 `-endTime`이 `-writeInterval` 경계에 떨어지면 끝 시각을 두 번 쓴다 (pvd가 그 시각을 두 번 적고 두 vtu는 같다) | review에서 발견. 기존 동작이고 화학종 없는 경로도 같다 | `4d67c69` |
+| A161 | VER-15 | section 98: Rider & Kothe 역전 단일 와류 (T = 8)의 E1 차수 0.047 (single −0.088)로 대역 [0.7, 1.5] 밖 (MISSED 등록) | E1/A0 0.67/0.48/0.465 (N = 64/128/256)로 128→256에서 수렴하지 않는다. 대수적 MULES형 이류 + 압축 (cAlpha 1)이 T = 8의 가는 필라멘트를 풀지 못한다. single의 E1 수준은 진동해 (4.87e-2 / 3.06e-2 / 3.25e-2) single 레지스트리 연구의 p가 n/a다 (f64 p 3.628). 이음매는 alpha flux·압축 경로이고 VOF-10·VOF-11이 VER-15로 이득을 보고해야 한다 | `fde919e`, A137, C106 |
+| A162 | VER-15 | section 98: Popinet La 3000 감쇠 모세관파의 RMS 진폭 오차 차수 0.063으로 대역 밖 (MISSED 등록) | RMS 0.105/0.075/0.072 (파장당 N = 16/32/64)로 약 7 %에서 멈추고 위상 지연 (약 6-7 %)이 줄지 않는다. 격자 이하 진폭에서의 CSF 곡률이 원인으로 보인다 (Cummins 2005). 이음매는 `update_body_force`의 곡률 추정 (높이 함수, balanced-force CSF) | `fde919e` |
+| A163 | VER-15 | section 98: La 12000 정지 방울 (R = 0.25)의 Laplace 도약 dp/(σ/R)가 0.830/0.804/0.841 (N = 16/32/64), 상대 오차 0.170/0.196/0.159가 0.10 대역 밖 (MISSED 등록) | 도약 오차 차수 0.30. 곡률이 수렴하지 않는 것으로 A162와 같은 곡률 이음매다 | `fde919e`, A162 |
+| A164 | VER-02 | `VER-02.json`의 엔진 중립 부분 (공간 바닥 기준 계열, note 순서)은 마지막에 쓴 엔진을 따른다 | 기존 동작이고 `fde919e`의 정확한 읽기로 바뀌지 않았다. 두 엔진을 번갈아 돌리면 그 부분이 바뀐다 | `fde919e`, A153 |
+| A165 | T20-SPC-02 | 반응 경로의 inert 필드는 zero-gradient 면으로 만들어져 (field.rs `kinds_from_patches`), fixedValue 유입에서 `mixture_cp`의 경계 cp가 유입의 cp가 아니고 쓴 inert 경계 값도 틀린다 (`lowmach_chem::before_flow_with`) | 혼합 경로는 `d27759d`에서 닫힘 꼴 cp_b = cp_N + Σ (cp_k − cp_N) Y_k,b로 고쳤다 (T11의 같은 cp 실행 C가 B를 1.58 K 떠나던 것이 8.5e-13 K). 반응 경로는 바꾸지 않았다 | SPEC-LIT 133.14, `d27759d` |
+| A166 | T20-SPC-02 | 차가운 NH3 덕트의 p 행렬에서 PBiCGStab + DIC가 첫 단계에 무너진다 (duct_case fixture, species.cp 유무와 무관): 덕트 속도의 1e2-1e8배인 odd-even U, 유입 T가 불규칙 | T11은 PCG + DIC로 바꿨다. 같은 fixture를 쓰는 T1은 확인하지 않았다 | `d27759d` |
+| A167 | T20-SPC-02 | single: 닫힌 반응 상자 (box_case)에서 single 실행이 p를 균일하게 0으로 쓴다. f64는 0.039의 p 단차가 있다 | 반응 key 테스트 (b)가 single에서 MISS (출력만, 단언 안 함). key 없는 상자도 같아 key 탓이 아니다. f64는 d −2.626e-5 대 e −2.728e-5 (3.7 %, r 0.99725) | SPEC-LIT 133.14, `d27759d` |
+| A168 | T20-SPC-02 | `cases/nh3PuffBox.jsonc`는 이제 84 s (f64, 400단계, 중력과 species.cp) 걸려 brief 목표 60 s를 넘는다 (`4d67c69`에서 36 s). 예제 명령을 그대로 돌리면 'Euler not supported'로 멈춰 `-endTime 4 -deltaT 0.01`이 있어야 한다 | 등록만 했다 | `d27759d`, cases/README.md |
+| A169 | T20-VOF-03 (brief) | `io/case.rs` `read_control_dict`의 adjustTimeStep 노트 'ofgpu-vof is the one adaptive loop'는 VOF-03 뒤 층류 VOF에만 맞는다 (RAS VOF는 adjustTimeStep을 거부한다) | 글만 고치면 된다 (TRB-02a의 파일) | T20-VOF-03 |
 
 ## B. 측정·검증을 미룬 것 (10분 규칙 또는 하드웨어)
 
@@ -243,8 +256,22 @@
 | B62 | T20-VOF-01 (`8377121`) SPEC-LIT 기록 | §13.4.3의 knob 수는 `ofgpu-vof` (15 → 22)만 다시 셌고 다른 드라이버는 다시 세지 않았다. §120.14의 single 'before' channel 게이트 값은 이전 기록을 옮긴 것이고 변경 전 single 빌드로 다시 재지 않았다 | 다음에 §13.4.3이나 §120.14를 고치는 단위 |
 | B63 | T20-VOF-02 (brief) VER-15 | 비용으로 미룬 것 (하네스만): 3-D VER-15 (3-D 정지 방울 2σ/R, LeVeque 3-D 변형), 밀도비 변형 (1000:1, 같은 ν) | 사용자 요청 시 |
 | B64 | T20-VOF-02 (brief) VER-15 비용 | 모세관·방울 케이스의 비용은 p_rgh PCG+DIC가 정한다 (그 경로에 GAMG 없음) | T20-VOF-07 뒤 비용 사다리 단을 되돌린다 |
-| B65 | T20-VOF-02 (brief) VER-15 single 정지 방울 | A24처럼 발산할 것으로 본다. 그때까지 VER-15 방울의 single 열은 NaN이나 빈칸 | A24가 고쳐진 뒤 |
+| B65 | T20-VOF-02 (brief) VER-15 single 정지 방울 | A24처럼 발산할 것으로 본다. 그때까지 VER-15 방울의 single 열은 NaN이나 빈칸 | A24가 고쳐진 뒤. **해결 (2026-12-19, T20-VOF-02 `fde919e`)**: 예상과 달리 VER-15의 rho 1:1 방울은 single에서 발산하지 않고 f64와 약 1e-6까지 맞아 single 열이 채워졌다. A24를 section 11의 1000:1 방울로 좁혔다 |
 | B66 | T20-TRB-02 (brief) HybridSa | SA 배경 DES인 HybridSa는 transported_fields로 nuTilda를 받지만 SA nut 벽함수 거부가 덮지 않고, `driver_for(HybridSa)`는 `ofgpu-sa`만 이름 댄다. 그 nut 경로가 `update_nut`를 부르는지 확인하지 않았다 | T20-TRB-02 |
+| B67 | T20-SPC-02 (`d27759d`) 성분별 엔탈피 혼합선 | T11의 차가운 NH3 덕트 (NH3 자신의 cp) 실행 A가 성분별 엔탈피 혼합선을 3.95 K 빗나간다 (호스트 추정 4.4-4.5 K, 해상도와 무관; 결정 11, 출력만). (133.17)은 물리적 층류 확산의 엔탈피만 나르고 수치·난류 화학종 확산의 엔탈피는 나르지 않는다. 엔탈피 형 에너지 방정식이나 조립된 화학종 flux 위의 (133.17)은 수치 변경이다 | 수치 변경이라 opt-in (기본 꺼짐), 후보 단위 T20-SPC-07 |
+| B68 | T20-SPC-02 (brief) (133.17)의 난류 부분 | 두 경로 모두 (133.17)에 난류 부분이 없다. 혼합 경로의 몰 변화 (133.26)와 화학종 방정식은 ν_t/Sc_t를 포함하므로 난류로 섞인 성분은 엔탈피를 나르지 않는다 | 수치 변경이라 opt-in (기본 꺼짐), 후보 단위 T20-SPC-07 |
+| B69 | T20-SPC-02 (`d27759d`) k_eff와 열 벽함수의 cp | species.cp가 있어도 (반응 경로는 지금도) k_eff의 난류 부분 ρ·cp·ν_t/Pr_t와 §29.3 열 벽함수가 케이스 cp 1006을 읽는다. NH3 30 %에서 난류 열확산율이 24 % 낮다. 공유 kernel 변경이다 | 수치 변경이라 opt-in (기본 꺼짐), 후보 단위 T20-SPC-07 |
+| B70 | T20-SPC-01 (brief) 반응 경로의 몰 변화 (133.24) | 반응 경로의 몰 변화는 층류만이고 화학종 방정식은 ν_t/Sc_t로 확산한다 (혼합 경로의 (133.26)은 `4d67c69`에서 화학종 방정식과 같은 flux로 맞췄다). §133.11이 만들지 않은 것으로 적는다. 맞추는 것은 수치 변경이다 | 추천안대로 opt-in (기본 꺼짐), 후보 단위 T20-SPC-07 |
+| B71 | T20-SPC-02 (brief) 혼합 케이스의 thermostat 이득 | 이득이 `gas.rho_at(target)*props.cp` (lowmach.rs:3136)를 쓴다. 혼합물에서 `rho_at`이 무엇을 쓰는지, cp가 혼합 cp여야 하는지 확인하지 않았다 | 확인 뒤 A로 옮기거나 닫는다 |
+| B72 | T20-SPC-01 (`4d67c69`), T20-SPC-02 (`d27759d`)의 V-GUI | 이 checkout에 gui node_modules가 없어 V-GUI를 돌리지 않았다. `docs/schema/case-1.json`에 대한 gui schema 테스트의 species key·choice 기대값은 choicesOf/caseBlocks를 Python·node로 따라 해서만 확인했다 | gui node_modules가 있는 다음 실행 |
+| B73 | T20-SPC-02 (`d27759d`) `lowmach_chem::` 검증 줄 | 공유 GPU에서 10m05 (f64) / 10m37 (single)로 10분 규칙을 넘는다 | 검증 줄을 나눈다 (다음 lowmach_chem 단위) |
+| B74 | T20-VOF-02 (`fde919e`) VER-15 시간 | f64 section 98은 단계마다의 Zalesak 경계 flux 다운로드를 더하기 전 유휴 RTX 5070 Ti에서 222.5 s였다 (더한 뒤 추정 약 225-235 s). 다운로드를 더한 뒤의 round-1 실행은 다른 프로젝트의 GPU 작업과 공유해 f64 약 28분, single 약 15분이었고 (모세관 단계 185 s → 1462 s), 재검증 (single 118 s)도 공유 GPU였다 | 유휴 GPU에서 다시 잰다 |
+| B75 | T20-VOF-02 (`fde919e`) CRLF→LF 뒤 VER-15 | ver01/ver02/ver15.rs의 CRLF→LF 변환 (공백만) 뒤 VER-15를 다시 돌리지 않았다. bin 테스트와 `-sections 96,97`은 다시 돌려 cmp 0 | 다음 VER-15 실행 |
+| B76 | T20-VOF-02 (`fde919e`) 정지 방울의 가짜 흐름 | Ca가 세분할수록 커진다 (8.6e-4 → 2.6e-3 → 4.2e-3, 차수 −0.69). 아직 1e-2 아래라 통과 | 곡률 변경이 들어올 때 다시 본다 (A162, A163) |
+| B77 | T20-TRB-02 (brief 갱신) JSONC DES | `ofgpu-lowmach`의 JSONC DES 실행은 A155 수정 뒤에도 끝까지 돌려 본 적이 없다 | T20-TRB-02 또는 다음 DES 단위 |
+| B78 | T20-VOF-03 (brief) 층류 VOF의 전치 응력 | 층류 `ofgpu-vof`는 μ가 뛰는 곳에서 div(μ_mix (∇U)^T)를 빠뜨린다. VOF-03은 RAS에서만 더한다. 층류에 더하는 것은 수치 변경이다 | 사용자 결정, opt-in (기본 꺼짐) |
+| B79 | T20-VOF-03 (brief) k/ε 완화 기본값 | `TurbulenceControls`의 k_relax/eps_relax 기본 0.7은 fvSolution이 이름 대지 않을 때 transient 단일 바깥 반복의 buoyant/plume 실행에도 적용된다. VOF-03은 1을 기본으로 한다. 다른 드라이버를 맞추는 것은 수치 변경이다 | 사용자 결정, opt-in (기본 꺼짐) |
+| B80 | T20-VOF-03 (brief) 난류 VOF 검증 | 출하된 난류 VOF 케이스와 난류 자유표면 검증이 없다 | docs/19 V&V 후보 |
 
 ## C. 모델·설계 선택 (권고대로 진행, 검토 대기)
 
@@ -359,6 +386,15 @@
 | C107 | T20-VOF-02 (brief) | 전체 단계의 VOF 유계성은 p_rgh 허용오차까지만이다 (section 63: max alpha - 1 = 4.7e-7). VER-15는 벗어남을 지표로 기록하고 게이트하지 않는다 (권고대로) | T20-VOF-02 |
 | C108 | T20-TRB-02 (brief) | TRB-02b 뒤에도 T3B와 T3A-(validate_gates/t3_fitted.rs)는 하네스에 남는다 (케이스마다 맞춘 유입 omega). 선택이다 | T20-TRB-02 |
 | C109 | T20-TRB-02 (brief) | 출하 JSONC transition 평판은 §29.1의 표준 행 (kqR/omegaWF/nutkWF)을 쓰고, 하네스는 k = 0 + omegaWF + nutLowReWF를 쓰는데 이것은 §29.1 계약이 거부한다. transition 저Re 행은 §29.1 표 결정이 필요하다 | SPEC-LIT 29.1, T20-TRB-02 |
+| C110 | T20-SPC-01, T20-SPC-02 | 쓴 rho는 마지막 반복 시작의 밀도 (EOS(T, t_{k−1}의 Y))라 쓴 T·Y보다 한 단계 늦다 (NH3 창 근처에서 8.1e-3 차이). 기존 드라이버 순서다. 추천안대로 수치는 바꾸지 않고 SPEC-LIT §133.13과 GUIDEBOOK에 적었다 (`d27759d`) | SPEC-LIT 133.13, `4d67c69`, `d27759d` |
+| C111 | T20-SPC-02 (brief) | 부력 생성 (133.31)은 조성 부분에도 σ_t = Pr_t 하나를 쓴다 (Sc_t로 나누지 않는다) | SPEC-LIT 133.14, `d27759d` |
+| C112 | T20-SPC-02 (brief) | 조성 부력의 기준 Y0는 species.initial로 고정이고 key가 없다. 유입이나 주변이 그와 다르면 균일한 체적력 오프셋이 생긴다 | SPEC-LIT 133.14, `d27759d` |
+| C113 | T20-SPC-02 | collocated 격자의 시작 odd-even 모드는 점성으로만 약 4ν/h²로 감쇠한다 (h 0.01, ν 1.5e-5에서 계산 0.6/s, 측정 0.67/s). 그래서 거의 정지한 혼합물의 게이트는 20 s 넘게 돌려야 하고, T5는 brief의 5 s 대신 25 s (0.02 s 1250단계)로 돌려 max\|U\| 2.3e-9 (single 2.2e-5)에 이른다. T8의 K_off가 2.66으로 자라는 것도 이 모드의 전단 생성으로 보이나 재지 않았다 (T8은 여전히 G_b의 부호를 보인다) | SPEC-LIT 133.14, `d27759d` |
+| C114 | T20-VOF-02 | Zalesak 회전은 단위 정사각형의 열린 변을 넘어, zero-gradient alpha에서 N = 50에 V0의 1.9 %가 들어온다. 이것을 `Vof::alpha_phi`의 경계 alpha flux로 세어 balance 행 (8e-17)으로 두었다. 게이트 차수는 N = 100/200만 쓰지만 N = 50의 E1 (E1/A0 0.61)은 그 교환을 포함한다 | `fde919e` |
+| C115 | T20-VOF-02 | 받아들인 brief 이탈: F3 t = 0 허용오차 1e-13 (Weideman w(0) = 1 + 2.75e-14), 명목 표본 시각에서의 정확한 곡선, fallback 없는 PCG + DIC, 이류 케이스의 n_sub 1 대신 2 (brief의 Courant 0.22/0.2 추정이 압축 flux 상한을 빠뜨렸다) | `fde919e` |
+| C116 | T20-TRB-02 (brief 갱신) | A154의 수정 (TRB-02a)은 문서화된 계약을 바꾼다: `ofgpu-sa`가 SA 아래 nutkWallFunction 계열 nut를 거부하므로 SA로 바꾼 기본 생성 channel이 거부된다 (`-wallModel lowRe`는 돈다). SPEC-LIT §56.8/§56.10/§58.5에 날짜 노트. 추천안대로 (수치가 아닌 거부) | SPEC-LIT 56.8, 56.10, 58.5, A154, T20-TRB-02 |
+| C117 | T20-TRB-02 (brief 갱신) | HybridSa는 같은 SpalartAllmaras 모델을 만들어 (registry.rs:2425-2433) k 기반 벽함수가 똑같이 효과가 없지만 거부하지 않는다: sa_tests의 hybrid 테스트와 벽함수 메시의 DES 실행이 nutkWallFunction을 쓴다 | B66, T20-TRB-02 |
+| C118 | T20-VOF-03 (brief) | RAS에서 쓴 p_rgh는 2/3 ρ k를 포함한 수정 압력이다 (SPEC-LIT 20.6). 후처리에서 주의 | SPEC-LIT 20.6, T20-VOF-03 |
 
 ## D. 연결·기능이 남은 것 (API만 있거나 후속 작업 필요)
 
@@ -474,6 +510,19 @@
 - T20-TS-02 (`752babd`) 후속: `dust/progress.rs:672`는 다른 core의 `core.ddt.state`를 복사하지만 RasCore의 private `step_opened`는 복사하지 못한다. dust가 카운터로 단계를 열게 되면 넘김에서 '열림' 기록을 잃는다.
 - T20-TS-02 (`752babd`) 후속 정리: 기존 lib-test 경고 두 개 (wallfunctions.rs:5038 unused `r`, tetmesh/sizefield.rs:1904 unused `mut`).
 - T20-TRB-02 brief 후속 (G 레인 gui): gui가 새 JSONC key nuTilda, gamma, ReThetat를 모른다 (protocol.ts `PATCH_FIELDS`, guiBoundary.ts `RULE_KEYS`, registry.ts의 `requires.initial`은 LM의 필드를 gammaInt로 이름 댄다).
+- T20-SPC-01 (`4d67c69`) 후속: 비반응 혼합물 옆의 parcels 블록은 lowering에서 거부된다 (R18). inert·가열 parcel은 물리적으로 괜찮고, 증발 parcel은 (137.8)/(137.9)의 증기 입구가 필요하다. 이후 단위.
+- T20-SPC-01 (`4d67c69`) 후속: 사전 (case 디렉터리) 경로는 chemistry 없는 화학종을 여전히 거부하고 W/D/Sc의 case 디렉터리 철자가 없다.
+- T20-SPC-01 (`4d67c69`) 후속: blockgen은 JSONC `mesh.boundaries`의 중복 patch 이름을 거부한다 (두 면이 "sides"를 함께 쓸 수 없다). 문서로 적거나 면 합치기를 허용한다.
+- T20-SPC-01·SPC-02 후속 (gui 기준점): `gui/shared/src/ontology/seed/dc.capabilities.ts`의 CAP-SPECIES 설명이 낡았고 CAP-YPLUS 기준점 lowmach.rs:3873은 움직인다 (T18-TOOL-01). `gui/server/src/prompts/system.ts`의 화학종 줄이 인용하는 solver 줄 번호도 움직인다 (`d27759d`가 다시 맞췄다). 함수 이름만 적으면 버틴다.
+- T20-SPC-02 (`d27759d`) 후속: species.thermo에서 기준 T의 cp를 얻는 것은 만들지 않았다. species.cp가 유일한 출처다.
+- T20-SPC-02 (`d27759d`) 후속 (성능): `Energy::set_cp_field`가 두 경로 모두 바깥 반복마다 버퍼를 할당하고 다운로드한다.
+- T20-VOF-02 (`fde919e`) 후속 (성능): Zalesak balance가 단계마다 `vof.alpha_phi().bf`를 2N² 개 empty 면까지 포함해 내려받는다 (f64 실행당 약 2.96 GB, N = 200만 2.59 GB; 이류 단계 10.6 s → 49-92 s, GPU 공유 중). 경계 alpha flux를 device에서 (empty가 아닌 면만) 합하는 `Vof` 접근자가 이 다운로드를 없앤다 (B74).
+- T20-VOF-03 brief 후속: `FlowState::nu`, `RasCore`, 모든 벽함수는 균일한 층류 ν 하나를 받아 VOF RAS가 phase 2 셀과 phase 2에 젖은 벽에서 phase 1의 ν를 쓴다 (SPEC-LIT 20.6). 이음매는 FlowState·RasCore의 셀별 ν다.
+- T20-VOF-03 brief 후속: VOF에 난류의 계면 처리가 없다 (Devolder 외 2017 부력 수정 생성, Larsen & Fuhrman 2018 파랑의 k 과생성). SPEC-LIT 20.6에 만들지 않은 것으로 이름 댄다.
+- T20-VOF-03 brief 후속: RAS 모델은 delta_t를 한 번 받고 (`RasCore::open_time_step`) 단계별 setter가 없어 VOF RAS가 adjustTimeStep/`-maxCo`와 정수가 아닌 단계 수를 거부한다. 위 `ScalarTransport` 가변 dt 항목과 뿌리가 같아 setter 하나가 둘을 푼다.
+- T20-VOF-03 brief 후속: `ofgpu-vof`의 재시작 checkpoint가 k/eps/omega/nut를 지니지 않아 난류 VOF는 `-restartWrite`/`-restartFrom`을 거부한다.
+- T20-VOF-03 brief 후속 (이후 opt-in): VOF RAS는 k/omega를 운동학적 꼴로 나른다. ρ 가중 SST (SPEC-LIT §156)는 VOF에 연결되지 않았다.
+- T20-VOF-03·TRB-02 brief 후속 (G 레인 gui, V-GUI 필요): `gui/shared/src/registry.ts`에서 `ofgpu-vof`는 ['laminar']만 만들고 kEpsilon/realizableKE/kOmegaSST의 드라이버 목록에 `ofgpu-vof`가 없으며, 목적 문구 'with adaptive time stepping'은 RAS에서 맞지 않는다. 같은 파일 845행은 LM 모델의 방정식을 gammaInt로 적지만 solver는 gamma를 쓴다.
 
 ## E. 기존 gui 실패 (이번 트랜치가 원인 아님)
 
