@@ -8,8 +8,8 @@
     },
     "single": {
       "label": "single (f32 build, --features single)",
-      "comparable": false,
-      "reason": "not run: run the VER-02 section of ofgpu-validate built with this engine"
+      "comparable": true,
+      "reason": "ran: REDUCED, one mesh N = 32, 3 time steps dt = 0.025/0.0125/0.00625 to T = 0.5"
     }
   },
   "field": null,
@@ -45,7 +45,7 @@
           ],
           "y": [
             0.0013008438477850476,
-            0.00037592155171423645
+            0.0003759215517142365
           ]
         },
         {
@@ -71,7 +71,59 @@
           ],
           "y": [
             0.0013008438477947804,
-            0.00037592155171423645
+            0.0003759215517142365
+          ]
+        },
+        {
+          "label": "Euler (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125
+          ],
+          "y": [
+            0.02567003514007777,
+            0.013137888148809607
+          ]
+        },
+        {
+          "label": "backward (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125
+          ],
+          "y": [
+            0.0013006676070467923,
+            0.00037579824335311066
+          ]
+        },
+        {
+          "label": "CrankNicolson 0.5 (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125
+          ],
+          "y": [
+            0.00043107976891112543,
+            0.00010741985611882152
+          ]
+        },
+        {
+          "label": "backward, levels advanced by the harness (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125
+          ],
+          "y": [
+            0.0013007959951894157,
+            0.00037578762245430456
           ]
         },
         {
@@ -171,6 +223,66 @@
           ]
         },
         {
+          "label": "Euler (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125,
+            0.00625
+          ],
+          "y": [
+            0.05198558464673875,
+            0.026316374726496068,
+            0.0131788452079644
+          ]
+        },
+        {
+          "label": "backward (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125,
+            0.00625
+          ],
+          "y": [
+            0.0019119879309829535,
+            0.0006519326809192109,
+            0.0003135316582693565
+          ]
+        },
+        {
+          "label": "CrankNicolson 0.5 (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125,
+            0.00625
+          ],
+          "y": [
+            0.0007202253006078465,
+            0.00031915011566183106,
+            0.00023616646500223735
+          ]
+        },
+        {
+          "label": "backward, levels advanced by the harness (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125,
+            0.00625
+          ],
+          "y": [
+            0.0019121027886979157,
+            0.0006519190202682094,
+            0.0003135316582693565
+          ]
+        },
+        {
           "label": "spatial floor",
           "engine": "ref",
           "style": "dash",
@@ -180,9 +292,9 @@
             0.00625
           ],
           "y": [
-            0.00022302359818424732,
-            0.00022302359818424732,
-            0.00022302359818424732
+            0.00022839909774161066,
+            0.00022839909774161066,
+            0.00022839909774161066
           ]
         }
       ]
@@ -192,49 +304,49 @@
     {
       "label": "observed temporal order L2 of differences, Euler",
       "f64": 0.9660634082794706,
-      "single": null,
+      "single": 0.9663518827070783,
       "expect": 1.0
     },
     {
       "label": "observed temporal order of the volume mean (vv::observed_order), Euler",
-      "f64": 0.9695570701604319,
-      "single": null,
+      "f64": 0.969557070160432,
+      "single": 0.9698932766914368,
       "expect": 1.0
     },
     {
       "label": "observed temporal order L2 of differences, backward",
       "f64": 1.7909442594581204,
-      "single": null,
+      "single": 1.7912220921989872,
       "expect": 2.0
     },
     {
       "label": "observed temporal order of the volume mean (vv::observed_order), backward",
       "f64": 1.672833977806605,
-      "single": null,
+      "single": 1.673189640045166,
       "expect": 2.0
     },
     {
       "label": "observed temporal order L2 of differences, CrankNicolson 0.5",
       "f64": 2.0023071454741084,
-      "single": null,
+      "single": 2.004694162481223,
       "expect": 2.0
     },
     {
       "label": "observed temporal order of the volume mean (vv::observed_order), CrankNicolson 0.5",
       "f64": 2.0023672767369436,
-      "single": null,
+      "single": 2.004021644592285,
       "expect": 2.0
     },
     {
       "label": "observed temporal order L2 of differences, backward, levels advanced by the harness",
-      "f64": 1.7909442594689147,
-      "single": null,
+      "f64": 1.790944259468915,
+      "single": 1.7914052671234773,
       "expect": 2.0
     },
     {
       "label": "observed temporal order of the volume mean (vv::observed_order), backward, levels advanced by the harness",
       "f64": 1.6728339778022387,
-      "single": null,
+      "single": 1.673189640045166,
       "expect": 2.0
     }
   ],
@@ -247,6 +359,7 @@
     "CrankNicolson: RasCore leaves a CrankNicolson equation's ddt out of the assembly and applies apply_theta after relax, the wall constraint and the boundary fold, then the Euler-row ddt (T20-TS-01, SPEC-LIT 13.1), so the theta weighting acts on the spatial operator of ScalarTransport and of every RAS model",
     "the gate rows are the L2 self-convergence orders only, each within [p_f - 0.3, p_f + 0.5] of its scheme's formal temporal order p_f (Euler 1, backward 2, Crank-Nicolson 2); the volume-mean orders p_mean are recorded, not gated",
     "harness level: the gate drives ofgpu::scalar_transport and RasCore directly with the exact MMS source as a per-cell su through correct_with_source and assemble_transport + fvm_su + solve_equation; no solver, driver, kernel or numerics file is changed",
-    "f64: worst residual 1.267e-13 (backward, levels advanced by the harness, dt 0.02500); max outer calls 2; spatial floor 2.230e-4; backward vs backward with harness-advanced levels, max |phi difference| per level 7.438e-14 0.000e0 0.000e0"
+    "f64: worst residual 1.267e-13 (backward, levels advanced by the harness, dt 0.02500); max outer calls 2; spatial floor 2.230e-4; backward vs backward with harness-advanced levels, max |phi difference| per level 7.438e-14 0.000e0 0.000e0",
+    "single: worst residual 1.703e-6 (backward, levels advanced by the harness, dt 0.02500); max outer calls 2; spatial floor 2.284e-4; backward vs backward with harness-advanced levels, max |phi difference| per level 1.192e-6 2.384e-7 0.000e0"
   ]
 }
