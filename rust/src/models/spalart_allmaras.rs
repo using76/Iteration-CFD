@@ -1017,7 +1017,10 @@ impl<'m> SpalartAllmaras<'m> {
         // triple where a case asked for one, evaluated from the `k` a
         // one-equation model does not have. That is why `update_nut` is NOT
         // called here: there is no `k` to hand it. A case whose `nut` names a
-        // `k`-based wall function under SA is refused in `registry`.
+        // `k`-based wall function under SA is refused before this model is
+        // built: by `field_setup::refuse_sa_nut_wall_functions` in
+        // `ofgpu-lowmach`, `ofgpu-buoyant` and `ofgpu-sa`, and by
+        // `ofgpu-compressible`'s own `check_nut_bcs` (T20-TRB-02a).
         let _ = (wall, ctrl);
         Ok(())
     }

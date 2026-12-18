@@ -1047,29 +1047,55 @@ pub fn driver_for(m: RasModel) -> &'static str {
         // standalone driver in `ofgpu-sa`, which builds the model directly
         // rather than through `build_coupled`.
         // SPEC-LIT §56.8 refuses SA in a buoyant solver - §17's G_b enters a
-        // k equation and it has none - so `ofgpu-sa` is the driver that runs
-        // it, and its SA-background hybrids with it. The SST-background
-        // hybrids go through `build_coupled` like SST itself.
-        RasModel::SpalartAllmaras | RasModel::HybridSa => "ofgpu-sa",
+        // k equation and it has none - but with gravity (0 0 0) the coupled
+        // drivers run plain SA since T20-TRB-02a, which seeds its nuTilda
+        // (§58.1). Its SA-background hybrids stay with `ofgpu-sa`. The
+        // SST-background hybrids go through `build_coupled` like SST itself.
+        RasModel::SpalartAllmaras => {
+            "ofgpu-lowmach or ofgpu-buoyant with gravity (0 0 0), or ofgpu-sa on a frozen U"
+        }
+        RasModel::HybridSa => "ofgpu-sa",
         RasModel::HybridSst => "ofgpu-buoyant or ofgpu-lowmach",
         RasModel::Les => "ofgpu-buoyant or ofgpu-lowmach",
         RasModel::Laminar => "any driver",
     }
 }
 
-/// SPEC-LIT §90.5, §91.5: the `kOmegaSSTGamma` banner's `gamma`-range half.
+/// SPEC-LIT §89.1, §90.5, §91.5 (T20-TRB-02a D9): the transition banner's
+/// line for the model that runs, or `None` for a model that transports no
+/// `gamma`. `kOmegaSSTGamma`'s line closes with a claim that has a gate
+/// behind it (§90.7 measured the frame dependence LM2009 has and this model
+/// does not); `kOmegaSSTLM`'s carries no such claim.
+pub fn gamma_banner(model: RasModel, lo: f64, hi: f64) -> Option<String> {
+    match model {
+        RasModel::KOmegaSstGamma => Some(format!(
+            "transition: kOmegaSSTGamma (SPEC-LIT 90), initial gamma in [{}, {}] | \
+             Galilean invariant (Gate 90-G)",
+            g(lo),
+            g(hi)
+        )),
+        RasModel::KOmegaSstLM => Some(format!(
+            "transition: kOmegaSSTLM (SPEC-LIT 89), initial gamma in [{}, {}]",
+            g(lo),
+            g(hi)
+        )),
+        _ => None,
+    }
+}
+
+/// SPEC-LIT §89.1, §90.5, §91.5: the transition banner's `gamma`-range half.
 ///
 /// The coupled drivers print `turbulence model: <name>` BEFORE any `0/`
 /// field is uploaded, so the initial `gamma` range cannot ride that line -
 /// it is printed here instead, at the call site just before the first outer
 /// iteration's `correct`, on the field that `correct` will actually read
 /// (after `turb.initialise`, and after a restart's `.mcr` has overwritten
-/// it, which is the state worth reporting). The closing words are a claim
-/// with a gate behind it: §90.7 measured the frame dependence LM2009 has
-/// and this model does not. Silent on every model that transports no
+/// it, which is the state worth reporting). [`gamma_banner`] words the line
+/// for `model` (T20-TRB-02a D9). Silent on every model that transports no
 /// `gamma`.
 pub fn report_gamma_range(
     gpu: &Gpu,
+    model: RasModel,
     fields: &[(&'static str, &ofgpu::GpuScalarField)],
 ) -> Result<()> {
     let Some((_, gamma)) = fields.iter().find(|(n, _)| *n == "gamma") else {
@@ -1085,12 +1111,9 @@ pub fn report_gamma_range(
     if v.is_empty() {
         (lo, hi) = (0.0, 0.0);
     }
-    println!(
-        "transition: kOmegaSSTGamma (SPEC-LIT 90), initial gamma in [{}, {}] | \
-         Galilean invariant (Gate 90-G)",
-        g(lo),
-        g(hi)
-    );
+    if let Some(line) = gamma_banner(model, lo, hi) {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -1344,5 +1367,33 @@ mod tests {
         // And the same answer the transitional models get: one route, three.
         assert_eq!(d, driver_for(RasModel::KOmegaSstLM));
         assert_eq!(d, driver_for(RasModel::KOmegaSstGamma));
+    }
+
+    /// T-E1 (T20-TRB-02a D9): kOmegaSSTGamma's banner is today's line byte
+    /// for byte; kOmegaSSTLM's names its own model and makes no Galilean
+    /// claim (SPEC-LIT 90.7 measured LM2009 frame-dependent); a model that
+    /// transports no gamma prints nothing.
+    #[test]
+    fn gamma_banner_names_the_model_that_runs() {
+        assert_eq!(
+            gamma_banner(RasModel::KOmegaSstGamma, 0.0, 1.0).as_deref(),
+            Some(
+                "transition: kOmegaSSTGamma (SPEC-LIT 90), initial gamma in [0, 1] | \
+                 Galilean invariant (Gate 90-G)"
+            )
+        );
+        let lm = gamma_banner(RasModel::KOmegaSstLM, 1.0, 1.0).expect("LM has a banner");
+        assert!(lm.contains("kOmegaSSTLM") && lm.contains("[1, 1]"), "{lm}");
+        assert!(!lm.contains("Galilean"), "{lm}");
+        assert!(gamma_banner(RasModel::KOmegaSST, 0.0, 1.0).is_none());
+    }
+
+    /// T-E2 (T20-TRB-02a D10): a refusal of SpalartAllmaras points at the
+    /// coupled drivers (gravity 0) and still at `ofgpu-sa`.
+    #[test]
+    fn driver_for_points_sa_at_the_coupled_drivers() {
+        let d = driver_for(RasModel::SpalartAllmaras);
+        assert!(d.contains("ofgpu-lowmach") && d.contains("ofgpu-sa"), "{d}");
+        assert_eq!(driver_for(RasModel::HybridSa), "ofgpu-sa");
     }
 }

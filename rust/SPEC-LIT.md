@@ -1620,7 +1620,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `divSchemes/<key>` (`src/io/schemes.rs`, `parse_div`) | the fifteen names of `DIV_AVAILABLE`, `Gauss` integration only, `bounded` prefix honoured (refused in `ofgpu-vof`, §20.3); coefficients `limitedLinear`/`Sweby <β>` in [1, 2] (§7), `Gamma <β_m>` in [0.1, 0.5] (§11.6), `blended`/`linearUpwindBlended <γ>` in [0, 1] (§11.5); `linearUpwind grad(U)`'s trailing word is accepted and ignored (DESIGN, the field's own `gradSchemes` entry is used) | case variants (`quick`, `vanleer`, `minmod`, `superbee`, `muscl`, `gamma`, `sweby`) | the nineteen names of `DIV_KNOWN_UNIMPLEMENTED` (recognised, not implemented) and anything else; a non-`Gauss` integration; a missing coefficient; a coefficient outside its range — **was silent** (clamped in `fv.rs` with no message) | `Gauss upwind`; for a coefficient, the clamped value | `io::schemes::tests` (`every_limiter_of_section_7_is_reachable_by_name`, `an_unimplemented_scheme_is_an_error_naming_it_and_the_menu`, `a_scheme_coefficient_outside_its_range_is_refused_by_name`, `permissive_takes_the_clamped_coefficient`); every driver's `divSchemes` knobs |
 | `gradSchemes`, `snGradSchemes`, `laplacianSchemes`, `interpolationSchemes` | `GRAD_AVAILABLE` (Gauss linear, leastSquares, cell/faceLimited with Barth–Jespersen or Venkatakrishnan); `SNGRAD_AVAILABLE` (corrected, skewCorrected, uncorrected, limited <α>); `Gauss linear <snGrad>`; `linear` | `orthogonal` → uncorrected; bare `cellLimited` = Barth–Jespersen (DESIGN) | `GRAD_KNOWN_UNIMPLEMENTED`, `SNGRAD_KNOWN_UNIMPLEMENTED`, a non-`linear` laplacian interpolation, anything else | `Gauss linear`; `corrected`; `linear` | `io::schemes::tests::{grad_schemes_parse, sn_grad_schemes_parse, laplacian_yields_its_sn_grad_half, interpolation_is_read_rather_than_discarded}` |
 | `momentumTransport/simulationType`, `RAS/model`, `LES/model`, `DES/model`, `delta` (`src/models/registry.rs`) | `laminar`, `RAS`, `LES`, `DES`/`DDES`/`IDDES`; the models of `REGISTRY`, `HYBRID_REGISTRY`, `LES_REGISTRY`; the deltas of `DELTA_NAMES` and `HYBRID_DELTA_NAMES` | `RASModel`; case variants of every model name (`KEpsilon`, `RNGKEpsilon`, `KOmegaSST`, `SpalartAllmarras`, `smagorinsky`, `Wale`) | `kOmegaSSTSAS`, `kEpsilonPhitF`, `v2f`, `LRR`, `SSG` (each with its reason); `kEqn`, `dynamicKEqn`, `dynamicLagrangian`, `DeardorffDiffStress`, `Vreman`; an LES model under `RAS`, a hybrid model whose `simulationType` disagrees, a stray `LES {}`/`RAS {}` block; a delta not in the list; anything else | laminar (`nu_t = 0`) | `models::registry::tests` (seventy-five); every driver's `RAS/model` knob |
-| `RAS/wallTreatment` (`src/io/case.rs`, `WallTreatment::from_name`) | `standard`, `spalding`, `rough`, `lowRe` (with `LaunderSharmaKE` only, §33) | empty → standard | `rough` under LES; `lowRe` under any other model; anything else | standard | `io::case::tests` (§29, §33 rows); the wall-treatment knobs of the drivers that own one |
+| `RAS/wallTreatment` (`src/io/case.rs`, `WallTreatment::from_name`) | `standard`, `spalding`, `rough`, `lowRe` (with `LaunderSharmaKE` only, §33; with `SpalartAllmaras` too since 2026-12-19, T20-TRB-02a, §56.7) | empty → standard | `rough` under LES; `lowRe` under any other model; anything else | standard | `io::case::tests` (§29, §33 rows); the wall-treatment knobs of the drivers that own one |
 | `boundaryField/<patch>/type` (`src/field.rs`, `BcKind::from_name`) | `IMPLEMENTED_BC_NAMES` | `noSlip` → fixedValue (zero); `freestream`, `freestreamVelocity` → mixed; `slip`, `symmetryPlane` → symmetry; `wedge` → the rotational self-couple of §119.2, on a patch the mesh types `wedge` only; `cyclicSlip`, `processor` → cyclic; `cyclicAMI` → cyclic, its two patches imprinted conformal as the polyMesh is read (§120.13); `freestreamPressure` → inletOutlet; `uniformFixedGradient` → fixedGradient; `uniformFixedValue`, `fixedProfile` → fixedValue, `uniformInletOutlet` → inletOutlet, `uniformTotalPressure` → totalPressure, each reading its Function1 entry (§120.1); `compressible::alphatJayatillekeWallFunction` → thermalWallFunction (announced once, §29.3) | `outletInlet` (the reverse switch — **was silent**, mapped to inletOutlet), `nutkAtmRoughWallFunction`, anything else; permanently, with a reason (§120): `coded*`, `#codeStream`, `cyclicACMI`, `cyclicRepeatAMI`, `nonConformal*`, `v2WallFunction`, `fWallFunction`, `wave*` (not `waveTransmissive`), `activeBaffleVelocity`, `activePressureForceBaffleVelocity` (§158.8) | calculated (a fixed value at the file's `value`) | `field_setup::tests::every_bc_name_round_trips_to_the_condition_it_names`; `field::tests::cyclic_ami_is_the_conformal_cyclic_its_imprint_makes`; `field_setup::tests::nutk_atm_rough_wall_function_is_an_error_naming_the_two`; `field::tests::every_catalogue_name_has_a_status`; `field::tests::the_permanent_refusals_name_their_reason` |
 | `-output` (`src/io/output_plan.rs`, `parse_output_formats`); JSONC `output` block | `foam`, `vtu`, `nvdb`, `vdb`, `usda`; JSONC `vis` = `vdb`/`nvdb`, `exact` = `vtu`/`openfoam`/`foam`, precision `fp32`/`fp16` | `openfoam` → foam (JSONC) | anything else; a format in the wrong column (with a note) | NOT downgradable: `-output` is a plain error outside the contract — stated, not changed | `io::output_plan::tests::{a_format_from_the_wrong_column_is_refused_naming_the_right_one, an_unrecognised_format_names_that_sub_blocks_menu}` |
 | `controlDict/adjustTimeStep` | `yes` in `ofgpu-vof` only (with `maxCo`, `maxDeltaT`) | — | `yes` under every other driver | a fixed `deltaT` | `io::case::tests` (§20.2 row); `ofgpu-vof`'s pair test |
@@ -3078,6 +3078,18 @@ per-field types on one wall patch must belong to one row of the table above
 k/eps/omega columns). A mixed row is a §13.4 error naming the patch, the
 offending pair, and the consistent completions; `-permissive` substitutes the
 row implied by the NUT choice and says so.
+
+*Three more fields (2026-12-19, T20-TRB-02a).* The JSONC reader states
+`nuTilda`, `gamma` and `ReThetat` beside the four (`initial.<f>` and a
+`patches[]` key of the same name). A wall rule that does not state one takes a
+preset that does not vary with the treatment: `nuTilda` `fixedValue 0`
+(Spalart & Allmaras 1994, §56.7 - SA has no wall function on `nu~`), `gamma`
+and `ReThetat` `zeroGradient` (Langtry & Menter 2009). A non-wall rule must
+state each field the case gives an `initial` value for, and a constraint rule
+(`empty`, `symmetry`, `wedge`) refuses the keys, both with the texts the four
+already use. The three take no part in the consistency contract above: its row
+is `nut`/`k`/`epsilon`/`omega`, and none of the three has a wall-function
+column.
 
 ### 29.2 Rough walls — completing §15.3
 
@@ -10989,6 +11001,18 @@ override of `nu_t` is wanted it belongs on `nut` - which SA *computes* rather
 than solves - and the existing `NutkWallFunction` triple applies unchanged
 through `WallData::update_nut`.
 
+**Amended 2026-12-19 (T20-TRB-02a, docs/17 A154).** The last sentence holds
+only where a `k` exists: SA's `correct_nut` never calls `update_nut`, so a
+`nutkWallFunction`, `nutUWallFunction` or rough `nut` under SA would keep the
+first cell's `nu_t` on the wall face (`turbNutBoundary`). All three drivers
+that build SA refuse it by name - `ofgpu-lowmach`, `ofgpu-buoyant` and
+`ofgpu-sa` through `field_setup::refuse_sa_nut_wall_functions` (accepted:
+`field_setup::SA_NUT_TYPES`, `nutLowReWallFunction` the one wall type), and
+`ofgpu-compressible` by its own `check_nut_bcs`. The JSONC reader's wall preset
+for `nuTilda` is `fixedValue 0` whatever `wallTreatment` says (§29.1), and
+`wallTreatment lowRe` is valid under SA (`LOW_RE_VALID`, §32's second finding):
+SA integrates to the wall with `nu~ = 0` there.
+
 **The far-field value, and the two numbers the TMR publishes.** The TMR states
 `nu~_farfield = 3 nu_inf to 5 nu_inf`, and - this is the useful part -
 states what that means for the eddy viscosity: `nu_t/nu` between
@@ -11055,6 +11079,11 @@ instead of two, and it is where SA and its SA-background hybrids are reachable
 (`common::driver_for` says so, and a case naming another model is refused
 there by name pointing at the binary that does build it).
 
+*Note, 2026-12-19 (T20-TRB-02a).* With gravity `(0 0 0)` the refusal above
+does not fire, and both coupled drivers now read, seed and write `nuTilda`
+(§58.1), so an incompressible SA run goes through `ofgpu-lowmach` (either
+format) or `ofgpu-buoyant` too; `common::driver_for` names all three.
+
 `blockgen::write_case` now writes `0/nuTilda` with this section's own boundary
 table, `divSchemes/div(phi,nuTilda)`, `solvers/nuTilda` and
 `relaxationFactors/equations/nuTilda`, so
@@ -11062,6 +11091,10 @@ table, `divSchemes/div(phi,nuTilda)`, `solvers/nuTilda` and
 `divSchemes { default none; }` makes a missing entry a S13.4 error, which is
 the reader looking for the right key and finding nothing - correct, and
 useless. The seed is `3 nu`, the low end of the TMR's own far-field range.
+
+*Note, 2026-12-19 (T20-TRB-02a, docs/17 A154).* The generated case composes
+with `ofgpu-sa` under `-wallModel lowRe`; the standard row's `nutkWallFunction`
+is refused under SA (R4, §56.7).
 
 ### 56.9 Determinism
 
@@ -11168,6 +11201,11 @@ S58.4's pair tests are two such runs differing in one dictionary line and
 compared on everything they wrote. That is a statement about the plumbing -
 the case reader, the model and the writer - and it is a different statement
 from the two above.
+
+*Note, 2026-12-19 (T20-TRB-02a, docs/17 A154):* the generated case composes
+with `ofgpu-sa` under `-wallModel lowRe`; the standard row's `nutkWallFunction`
+is refused under SA (R4, §56.7), and the pair tests' channel is generated
+standard and rewritten to `nutLowReWallFunction` on every wall.
 
 **Amended by docs/17 VAL-34 (§144.5).** The TMR's 2DZP *validation* case now
 runs, incompressible, on the flat-plate harness of §144.2: Gate 132-Z holds
@@ -11865,6 +11903,28 @@ mistake `models/mod.rs` already argues against at length. **Two accessors that
 mean two different things, and both honest** - the design note's own
 recommendation, followed.
 
+**The coupled drivers read the list (2026-12-19, T20-TRB-02a).** Until this
+date `ofgpu-lowmach` and `ofgpu-buoyant` required, read and uploaded only `k`
+and `dissipation_field()`, so a gravity-free SA, `kOmegaSSTLM` or
+`kOmegaSSTGamma` run passed `build_coupled` and kept `nuTilda`, `gamma` and
+`ReThetat` at the zeros the models allocate - SA never produced an eddy
+viscosity and the transition models sat in §90.5's absorbing `gamma = 0`,
+with nothing reported. Both drivers now require and upload exactly
+`transported_fields()` (for every model whose list is `k` and its dissipation
+field, the same list as before), match the extra fields onto the model by
+name, and write them back with the case's own patch types. The `0/` route
+refuses a missing file with the existing "has no <field> field" text. The
+JSONC format states the three as `initial.nuTilda`, `initial.gamma` and
+`initial.ReThetat` with a `patches[]` key of the same name (§29.1's presets);
+`ofgpu-lowmach` refuses a transported field the case does not state by name,
+because there is no case-independent start value: `nu~ = 3 nu` to `5 nu`
+(Spalart & Rumsey 2007), `gamma = 1` (Langtry & Menter 2009), `ReThetat` from
+`Tu` through `models::transition::re_thetat_inlet` (§89.2). A field stated but
+not transported is accepted silently, as `omega` beside `kEpsilon` always was.
+SA keeps `WallFaces::none` in both drivers: it reads no `constrained_cells`
+and never calls `update_nut`, and a k-based `nut` wall function is refused
+under it (§56.7).
+
 **The seventh instance of the S13.4.1 failure, found here.**
 `io::case::dissipation_from_model` decides which `fvSchemes`/`fvSolution`
 entries fill the single dissipation slot in `TurbulenceControls`. It answers
@@ -12059,7 +12119,7 @@ name Langtry & Menter (2009), Menter et al. (2015) and the specific way
 | `RasModel::transported_fields()` | `[]`, `["k","epsilon"]`, `["k","omega"]`, `["nuTilda"]` per model; `dissipation_field()` unchanged and `None` for SA |
 | the twenty-nine pairs | each DIFFERENT, each failing by name |
 | pair 29's second half | `nuTilda` must NOT differ - `c_v1` does not appear in the `nu~` equation |
-| `ofgpu-generate-mesh` + `ofgpu-sa` | compose: a generated case runs Spalart-Allmaras with no hand-written file |
+| `ofgpu-generate-mesh` + `ofgpu-sa` | compose: a generated case runs Spalart-Allmaras with no hand-written file. *Note, 2026-12-19 (T20-TRB-02a, docs/17 A154):* under `-wallModel lowRe`; the standard row's `nutkWallFunction` is refused under SA (R4, §56.7) |
 | the refusals | each fires, each names the setting and the menu |
 | S6.1, S6.2, S6.3, S33, S40, S41 outputs | **unchanged, bit for bit**, on a case that names none of this |
 
@@ -24618,6 +24678,19 @@ number is not solved on paper, is
 `models::transition::re_thetat_inlet(Tu_percent)`, which is (88.9) at
 `lambda = 0` and is pinned against the TMR's farfield correlation by a test.
 
+**The coupled drivers (2026-12-19, T20-TRB-02a).** `ofgpu-lowmach` (both
+formats) and `ofgpu-buoyant` (`0/`) read `gamma` and `ReThetat` and upload them
+onto the attached model (§58.1), and `CoupledKOmegaSst::initialise` calls the
+new `KOmegaSst::initialise_transition` - `LangtryMenter::initialise` or
+`MenterGamma::initialise`, the bound and the boundary evaluation - before
+`KOmegaSst::initialise`, the order the harness (`validate_gates/t3a.rs`) uses
+by hand. `KOmegaSst::initialise` itself is unchanged, so every harness, capture
+and validate path that builds `KOmegaSst` directly is too. Both are written
+dimensionless. The drivers' banner, `common::report_gamma_range`, now takes
+the model: an LM run prints
+`transition: kOmegaSSTLM (SPEC-LIT 89), initial gamma in [lo, hi]`, without
+§90's Galilean-invariance claim, which §90.7 measured LM2009 not to have.
+
 ### 89.2 What is read, and from where
 
 Two records, because they come from two files.
@@ -25559,6 +25632,12 @@ model does not need. `0/gamma` is expected to be `1` everywhere, §90.5's
 starting state; a file of zeros is not refused, because `gamma = 0` is a
 stable state rather than a broken one, and §90.5's banner is what makes
 it visible.
+
+**The coupled drivers (2026-12-19, T20-TRB-02a).** §89.1's note holds for this
+model with one field fewer: the drivers read and upload `gamma`,
+`CoupledKOmegaSst::initialise` bounds it through `MenterGamma::initialise`
+before `KOmegaSst::initialise`, and the banner keeps its line byte for byte,
+`... | Galilean invariant (Gate 90-G)`.
 
 ### 91.2 What is read, and from where
 
@@ -60180,6 +60259,12 @@ The same banner line also names `kOmegaSSTGamma` for an LM run. A case file that
 laminar would claim what it does not do. The case therefore lives where it can be stated whole: on the harness, in
 memory, with the boundary conditions below. Teaching the drivers and the JSONC reader the two fields is a driver
 change, and it is left to the drivers' owner.
+
+*Note, 2026-12-19 (T20-TRB-02a).* The driver half is fixed: both coupled drivers read, upload and write `gamma` and
+`ReThetat` (§58.1, §89.1), `CoupledKOmegaSst::initialise` bounds them before the first `correct`, the JSONC reader
+states them (`initial.gamma`, `initial.ReThetat`, §29.1), and the banner names the model that runs (an LM run on a
+uniform `gamma = 1` start prints `transition: kOmegaSSTLM (SPEC-LIT 89), initial gamma in [1, 1]`). The case files
+themselves are still not shipped; that is the second half of the unit.
 
 **The rig, scaled.** The TMR inflow (§88.10) is `U = 69.44 m/s`, `Re/m = 2.00e5`, `Tu_0 = 5.855 %`,
 `mu_t/mu = r = 11.90`, with the leading edge `0.250 m` downstream. The harness runs it at `U = 1 m/s` and

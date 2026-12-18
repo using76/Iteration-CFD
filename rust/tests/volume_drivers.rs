@@ -151,6 +151,12 @@ fn k_epsilon_and_sa_write_vdb_on_a_graded_mesh() {
 
     let _ = std::fs::remove_dir_all(case.join("VDB"));
     set_model(&case, "SpalartAllmaras");
+    // T20-TRB-02a (docs/17 A154): SA refuses the standard row's k-based
+    // nutkWallFunction (SPEC-LIT 56.7); its wall is nutLowReWallFunction.
+    let nut = case.join("0").join("nut");
+    let text = std::fs::read_to_string(&nut).expect("0/nut");
+    assert!(text.contains("nutkWallFunction"), "the generator's standard row");
+    std::fs::write(&nut, text.replace("nutkWallFunction", "nutLowReWallFunction")).expect("write 0/nut");
     run_and_check(env!("CARGO_BIN_EXE_ofgpu-sa"), &case, "vdb", n);
     let _ = std::fs::remove_dir_all(&dir);
 }

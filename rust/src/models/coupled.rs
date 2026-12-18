@@ -715,7 +715,11 @@ impl<'m> CoupledKOmegaSst<'m> {
 }
 
 impl<'m> CoupledTurbulence for CoupledKOmegaSst<'m> {
+    /// SPEC-LIT §89.1/§91.1 (T20-TRB-02a D7): the attached transition
+    /// model's fields are bounded first, then SST's - the order the harness
+    /// (`validate_gates/t3a.rs`) uses by hand.
     fn initialise(&mut self, gpu: &Gpu, flow: &FlowState) -> Result<()> {
+        self.model.initialise_transition(gpu)?;
         self.model.initialise(gpu, flow)
     }
 

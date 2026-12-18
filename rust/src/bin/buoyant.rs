@@ -965,7 +965,10 @@ fn turb_field_dimensions(name: &str) -> &'static str {
         "k" => "[0 2 -2 0 0 0 0]",
         "epsilon" => "[0 2 -3 0 0 0 0]",
         "omega" => "[0 0 -1 0 0 0 0]",
-        // "nut" and anything else this batch's models do not name.
+        // SPEC-LIT §89.1/§91.1: the intermittency and the transported
+        // Re_theta_t are dimensionless (T20-TRB-02a).
+        "gamma" | "ReThetat" => "[0 0 0 0 0 0 0]",
+        // "nut", "nuTilda" and anything else this batch's models do not name.
         _ => "[0 2 -1 0 0 0 0]",
     }
 }
@@ -2051,11 +2054,11 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
     let t = find_start_time(&o.case_dir)?;
     let t_dir = o.case_dir.join(&t);
 
+    // SPEC-LIT §58.1 (T20-TRB-02a D1): every field the model transports -
+    // for the k-epsilon and k-omega families exactly `k` and the
+    // dissipation field, in the order this list always had.
     let mut required = vec!["U", "p", "T"];
-    if let Some(name) = diss_name {
-        required.push("k");
-        required.push(name);
-    }
+    required.extend_from_slice(selection.model.transported_fields());
     for name in &required {
         if !t_dir.join(name).exists() {
             return Err(Error::Config(format!(
@@ -2078,6 +2081,16 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
         Some(name) => read_scalar_field(&t_dir.join(name), hm.n_cells)?,
         None => RawScalarField::default(),
     };
+    // SPEC-LIT §58.1 (T20-TRB-02a D1): `nuTilda`, `gamma`, `ReThetat` - the
+    // transported fields beyond `k` and the dissipation field.
+    let raw_extra: Vec<(&'static str, RawScalarField)> = selection
+        .model
+        .transported_fields()
+        .iter()
+        .copied()
+        .filter(|n| *n != "k" && Some(*n) != diss_name)
+        .map(|n| Ok((n, read_scalar_field(&t_dir.join(n), hm.n_cells)?)))
+        .collect::<Result<_>>()?;
     let raw_t = read_scalar_field(&t_dir.join("T"), hm.n_cells)?;
 
     // SPEC-LIT 29.1: the per-field wall types must form one consistent row,
@@ -2288,6 +2301,14 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
             None
         }
     };
+    // SPEC-LIT §56.7 (T20-TRB-02a D6): SpalartAllmaras has no `k`, so a
+    // k-based nut wall function would keep the first cell's nu_t on the wall.
+    if selection.model == RasModel::SpalartAllmaras {
+        ofgpu::field_setup::refuse_sa_nut_wall_functions(
+            raw_nut_for_walls.as_ref(),
+            &t_dir.join("nut").display().to_string(),
+        )?;
+    }
     // SPEC-LIT §30.1: an LES case has no dissipation field for `WallFaces` to
     // read `constrained_cells` from, but it still has a `nut` file that may
     // name `wernerWengleWallFunction` on a wall patch - reading THAT is what
@@ -2319,10 +2340,11 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
     println!("turbulence model: {}", turb.name());
 
     for (fname, field) in turb.output_fields_mut() {
+        // SPEC-LIT §58.1 (T20-TRB-02a D1): the extra fields by name.
         let raw = match fname {
             "k" => Some(&raw_k),
             n if Some(n) == diss_name => Some(&raw_diss),
-            _ => None,
+            n => raw_extra.iter().find(|(e, _)| *e == n).map(|(_, r)| r),
         };
         if let Some(raw) = raw {
             setup_scalar_field(&gpu, field, raw, &hm)?;
@@ -2525,10 +2547,12 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
 
     // The boundary-type seeds `FieldWriter` inherits from, keyed by the
     // field names this run's model actually has - see `FieldWriter::raw_turb`.
-    let raw_turb: Vec<(&'static str, RawScalarField)> = match diss_name {
+    let mut raw_turb: Vec<(&'static str, RawScalarField)> = match diss_name {
         Some(name) => vec![("k", raw_k), (name, raw_diss)],
         None => Vec::new(),
     };
+    // SPEC-LIT §58.1 (T20-TRB-02a D1): the extra fields keep their patch types.
+    raw_turb.extend(raw_extra);
     let writer = FieldWriter {
         case_dir: &o.case_dir,
         raw_u: &raw_u,
@@ -2666,7 +2690,7 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
     // printed here because the `turbulence model:` line above ran before any
     // field was uploaded - this is the state the first outer iteration's
     // `correct` reads, restart restore included.
-    common::report_gamma_range(&gpu, &turb.output_fields())?;
+    common::report_gamma_range(&gpu, selection.model, &turb.output_fields())?;
 
     // SPEC-LIT 105.16: a transient run's first unit of work opens no time
     // step, so its counter stays 0 and `backward` takes its Euler row - but
@@ -3754,5 +3778,107 @@ mod buoyant_tests {
             "prghPressure on the outlet wrote the same run as a plain \
              fixedValue of the same static pressure"
         );
+    }
+
+    // ------------------------------------------------------------------
+    //  T20-TRB-02a: SpalartAllmaras without gravity (SPEC-LIT 58.1, 56.7)
+    // ------------------------------------------------------------------
+
+    /// The generated 4 x 4 x 4 plume (whose `0/nuTilda` is `cases/plumeB`'s
+    /// set on the generated patch names: internal 4.5e-05, every wall
+    /// `fixedValue 0`, the inlet `fixedValue 4.5e-05`, the outlet
+    /// `zeroGradient`) with `constant/g` at (0 0 0) and `RAS/model`
+    /// SpalartAllmaras; `lowre_nut` rewrites every `nutkWallFunction` in
+    /// `0/nut` to `nutLowReWallFunction`.
+    fn trb02_sa_plume(tag: &str, lowre_nut: bool) -> PathBuf {
+        let case = scratch_dir(tag).join("case");
+        write_case(&case, CaseKind::Plume, 4, 4, 4).expect("generate the plume case");
+        apply(
+            &case,
+            &Knob {
+                label: "constant/g zero",
+                file: "constant/g",
+                from: "(0 0 -9.81)",
+                to: "(0 0 0)",
+                pre: NO_PRE,
+            },
+            true,
+        );
+        apply(
+            &case,
+            &Knob {
+                label: "RAS/model",
+                file: "constant/momentumTransport",
+                from: "    model           kEpsilon;",
+                to: "    model           SpalartAllmaras;",
+                pre: NO_PRE,
+            },
+            true,
+        );
+        let nt = std::fs::read_to_string(case.join("0").join("nuTilda")).expect("0/nuTilda");
+        assert!(nt.contains("internalField   uniform 4.5e-05;"), "{nt}");
+        if lowre_nut {
+            let p = case.join("0").join("nut");
+            let text = std::fs::read_to_string(&p).expect("0/nut");
+            assert!(text.contains("nutkWallFunction"), "the generated nut names no nutkWallFunction");
+            std::fs::write(&p, text.replace("nutkWallFunction", "nutLowReWallFunction")).expect("write 0/nut");
+        }
+        case
+    }
+
+    fn trb02_run(case: &Path) -> Result<()> {
+        let args = argv(&[case.to_string_lossy().as_ref(), "-iters", "2", "-check", "100"]);
+        let o = parse(&args).expect("the command line must parse");
+        run(&o).map(|_| ())
+    }
+
+    /// T-D1 (T20-TRB-02a D1): a gravity-free SA case runs on its own
+    /// `0/nuTilda`, not on zeros.
+    #[test]
+    fn an_sa_case_without_gravity_runs_on_its_nu_tilda_file() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let case = trb02_sa_plume("trb02_d1", true);
+        trb02_run(&case).expect("the gravity-free SA plume runs");
+        let last = std::fs::read_dir(&case)
+            .expect("case dir")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.parse::<f64>().ok().filter(|t| *t > 0.0).map(|t| (t, e.path()))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .expect("a written time directory")
+            .1;
+        let nt = read_scalar_field(&last.join("nuTilda"), 64).expect("the written nuTilda").internal;
+        let min = nt.iter().fold(Scalar::INFINITY, |a, &b| a.min(b));
+        println!("T-D1: written nuTilda min {min:e}");
+        assert!(min > 0.0 as Scalar, "nuTilda min {min:e}");
+    }
+
+    /// T-D2 (T20-TRB-02a D6, R4): the generated standard row's
+    /// `nutkWallFunction` is refused under SpalartAllmaras by name.
+    #[test]
+    fn an_sa_case_with_a_k_based_nut_wall_function_is_refused() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let case = trb02_sa_plume("trb02_d2", false);
+        let e = trb02_run(&case).expect_err("nutkWallFunction under SA must be refused").to_string();
+        assert!(e.contains("nutkWallFunction") && e.contains("SpalartAllmaras"), "{e}");
+    }
+
+    /// T-D3 (T20-TRB-02a D2): an SA case without `0/nuTilda` is refused by
+    /// the existing "has no <field> field" text.
+    #[test]
+    fn an_sa_case_without_a_nu_tilda_file_is_refused_by_name() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let case = trb02_sa_plume("trb02_d3", true);
+        std::fs::remove_file(case.join("0").join("nuTilda")).expect("remove 0/nuTilda");
+        let e = trb02_run(&case).expect_err("an SA case without 0/nuTilda must be refused").to_string();
+        assert!(e.contains("has no nuTilda field"), "{e}");
     }
 }

@@ -920,7 +920,10 @@ fn turb_field_dimensions(name: &str) -> &'static str {
         "k" => "[0 2 -2 0 0 0 0]",
         "epsilon" => "[0 2 -3 0 0 0 0]",
         "omega" => "[0 0 -1 0 0 0 0]",
-        // "nut" and anything else this batch's models do not name.
+        // SPEC-LIT §89.1/§91.1: the intermittency and the transported
+        // Re_theta_t are dimensionless (T20-TRB-02a).
+        "gamma" | "ReThetat" => "[0 0 0 0 0 0 0]",
+        // "nut", "nuTilda" and anything else this batch's models do not name.
         _ => "[0 2 -1 0 0 0 0]",
     }
 }
@@ -1136,7 +1139,7 @@ fn output_field_names(
 /// case's own (SPEC-LIT §133.11 refuses a species named like one of them):
 /// `output_field_names`' fixed four and every turbulence model's fields.
 const RESERVED_OUTPUT_NAMES: [&str; 12] = [
-    "U", "p", "T", "rho", "k", "epsilon", "omega", "nut", "nuTilda", "gammaInt", "ReThetat", "kl",
+    "U", "p", "T", "rho", "k", "epsilon", "omega", "nut", "nuTilda", "gamma", "ReThetat", "kl",
 ];
 
 /// SPEC-LIT §133.11: the species equations' controls, each by its own entry
@@ -1305,22 +1308,61 @@ struct InitialFields {
     /// `0/` file name is `RasModel::dissipation_field()`.
     diss: Option<RawScalarField>,
     nut: Option<RawScalarField>,
+    /// SPEC-LIT §58.1 (T20-TRB-02a D1): every field the model transports
+    /// beyond `k` and the dissipation field, in `transported_fields()` order -
+    /// `nuTilda` for SA, `gamma` (and `ReThetat`) for the transition models,
+    /// empty for every other model.
+    extra: Vec<(&'static str, RawScalarField)>,
 }
 
-/// Read `U`, `p`, `T` (and `k`/the model's own dissipation field, `nut`, if
+/// SPEC-LIT §58.1 (T20-TRB-02a D1): the fields `model` transports beyond `k`
+/// and its dissipation field, in `transported_fields()` order.
+fn extra_transported_fields(model: RasModel) -> Vec<&'static str> {
+    let diss = model.dissipation_field();
+    model
+        .transported_fields()
+        .iter()
+        .copied()
+        .filter(|n| *n != "k" && Some(*n) != diss)
+        .collect()
+}
+
+/// R3 (T20-TRB-02a): why a transported field the JSONC case does not state
+/// cannot start at zero.
+fn unstated_field_reason(name: &str) -> &'static str {
+    match name {
+        "nuTilda" => {
+            "SpalartAllmaras's production is proportional to nu~, so the run would stay \
+             laminar; a free stream takes nu~ = 3 nu to 5 nu (Spalart & Rumsey 2007)"
+        }
+        "gamma" => {
+            "gamma = 0 is the transition model's absorbing laminar state (SPEC-LIT 90.5); \
+             a free stream takes gamma = 1 (Langtry & Menter 2009)"
+        }
+        "ReThetat" => {
+            "a free stream takes ReThetat from its Tu through the correlation \
+             ofgpu::models::transition::re_thetat_inlet (SPEC-LIT 89.2)"
+        }
+        _ => "no case-independent start value exists for it",
+    }
+}
+
+/// Read `U`, `p`, `T` (and every field `model` transports, `nut` if
 /// present) from either case format - the same duality
 /// [`common::load_case`] already gives the mesh and controls through.
 ///
-/// `diss_name` is `RasModel::dissipation_field()` for whichever model
-/// [`select_turbulence_model`] already chose - SPEC-LIT §30.2: `Some("epsilon")`
-/// for k-epsilon, `Some("omega")` for k-omega/SST, `None` for laminar/LES,
-/// which solve no `k` equation and have no `0/` dissipation file to find.
+/// `model` is whichever model [`select_turbulence_model`] already chose.
+/// Its `dissipation_field()` (SPEC-LIT §30.2: `Some("epsilon")` for
+/// k-epsilon, `Some("omega")` for k-omega/SST, `None` for laminar/LES/SA)
+/// fills `k`/`diss` as it always did, and the rest of its
+/// `transported_fields()` (SPEC-LIT §58.1) fill `extra`.
 fn load_initial_fields(
     case_path: &Path,
     hm: &HostMesh,
-    diss_name: Option<&'static str>,
-    model_name: &str,
+    model: RasModel,
 ) -> Result<(InitialFields, Option<ofgpu::io::case_json::LoweredCase>)> {
+    let diss_name = model.dissipation_field();
+    let model_name = model.name();
     if common::is_json_case(case_path) {
         let json = ofgpu::io::case_json::read_case_jsonc(case_path)?;
         let lowered = json.lower()?;
@@ -1339,6 +1381,21 @@ fn load_initial_fields(
             Some(other) => unreachable!("RasModel::dissipation_field only names epsilon/omega, got {other}"),
             None => (None, None),
         };
+        // SPEC-LIT §58.1 (T20-TRB-02a D1, D2): every other field the model
+        // transports, refused by name (R3) when the case does not state it -
+        // there is no case-independent start value.
+        let mut extra = Vec::new();
+        for name in extra_transported_fields(model) {
+            let f = lowered.turbulence_field(name).ok_or_else(|| {
+                Error::Config(format!(
+                    "ofgpu-lowmach needs `initial.{name}`: {model_name} transports {name} \
+                     (SPEC-LIT 58.1), and a field this case does not state would start at \
+                     zero - {}",
+                    unstated_field_reason(name)
+                ))
+            })?;
+            extra.push((name, f.to_raw(hm.n_cells)));
+        }
         let mut fields = InitialFields {
             u: lowered.u_field.to_raw(hm.n_cells),
             p: lowered.p_field.to_raw(hm.n_cells),
@@ -1346,6 +1403,7 @@ fn load_initial_fields(
             k,
             diss,
             nut: lowered.nut_field.as_ref().map(|f| f.to_raw(hm.n_cells)),
+            extra,
         };
         // SPEC-LIT 159.12: a case that states a dust.cloud may state a hot
         // initial kernel - `initial.regions` (SPEC-LIT 125.8.1), which the
@@ -1365,11 +1423,11 @@ fn load_initial_fields(
     } else {
         let t_name = find_start_time(case_path)?;
         let t_dir = case_path.join(&t_name);
+        // SPEC-LIT §58.1 (T20-TRB-02a D1): every field the model transports -
+        // for the k-epsilon and k-omega families exactly `k` and the
+        // dissipation field, in the order this list always had.
         let mut required = vec!["U", "p", "T"];
-        if let Some(name) = diss_name {
-            required.push("k");
-            required.push(name);
-        }
+        required.extend_from_slice(model.transported_fields());
         for name in &required {
             if !t_dir.join(name).exists() {
                 return Err(Error::Config(format!(
@@ -1404,6 +1462,10 @@ fn load_initial_fields(
             };
             validate_wall_rows(&hm.patches, nut.as_mut(), k.as_mut(), eps_slot, omega_slot)?;
         }
+        let mut extra = Vec::new();
+        for name in extra_transported_fields(model) {
+            extra.push((name, read_scalar_field(&t_dir.join(name), hm.n_cells)?));
+        }
         let fields = InitialFields {
             u: read_vector_field(&t_dir.join("U"), hm.n_cells)?,
             p: read_scalar_field(&t_dir.join("p"), hm.n_cells)?,
@@ -1411,6 +1473,7 @@ fn load_initial_fields(
             k,
             diss,
             nut,
+            extra,
         };
         Ok((fields, None))
     }
@@ -2165,8 +2228,17 @@ fn run(o: &Options) -> Result<RunEnd> {
     // file to find.
     let diss_name: Option<&'static str> = selection.model.dissipation_field();
 
-    let (fields, lowered) =
-        load_initial_fields(&o.case_path, &hm, diss_name, selection.model.name())?;
+    let (fields, lowered) = load_initial_fields(&o.case_path, &hm, selection.model)?;
+    // SPEC-LIT §56.7 (T20-TRB-02a D6): SpalartAllmaras has no `k`, so a
+    // k-based nut wall function would keep the first cell's nu_t on the wall.
+    if selection.model == RasModel::SpalartAllmaras {
+        let source = if lowered.is_some() {
+            "ofgpu-lowmach: patches[] nut".to_string()
+        } else {
+            o.case_path.join(find_start_time(&o.case_path)?).join("nut").display().to_string()
+        };
+        ofgpu::field_setup::refuse_sa_nut_wall_functions(fields.nut.as_ref(), &source)?;
+    }
 
     // A setting this format does not define is refused by the READER,
     // before anything is reconciled or allocated - `deny_unknown_fields` on
@@ -2677,10 +2749,12 @@ fn run(o: &Options) -> Result<RunEnd> {
     println!("turbulence model: {}", turb.name());
 
     for (fname, field) in turb.output_fields_mut() {
+        // SPEC-LIT §58.1 (T20-TRB-02a D1): `nuTilda`, `gamma` and `ReThetat`
+        // by name from `fields.extra`, beside `k` and the dissipation field.
         let raw = match fname {
             "k" => fields.k.as_ref(),
             n if Some(n) == diss_name => fields.diss.as_ref(),
-            _ => None,
+            n => fields.extra.iter().find(|(e, _)| *e == n).map(|(_, r)| r),
         };
         if let Some(raw) = raw {
             setup_scalar_field(&gpu, field, raw, &hm)?;
@@ -3315,10 +3389,13 @@ fn run(o: &Options) -> Result<RunEnd> {
     // falling back to an invented default (it has no case-file counterpart
     // with types to inherit) - exactly `ofgpu-buoyant`'s `raw_turb`/
     // `seed_for`.
-    let raw_turb: Vec<(&'static str, RawScalarField)> = match diss_name {
+    let mut raw_turb: Vec<(&'static str, RawScalarField)> = match diss_name {
         Some(name) => vec![("k", fields.k.clone().unwrap_or_default()), (name, fields.diss.clone().unwrap_or_default())],
         None => Vec::new(),
     };
+    // SPEC-LIT §58.1 (T20-TRB-02a D1): `nuTilda`, `gamma`, `ReThetat` keep
+    // the case's own patch types on the way out.
+    raw_turb.extend(fields.extra.iter().cloned());
     // `rho` has no case-file counterpart either - `T`'s own patch types
     // stand in, since `rho` shares its topology (an `inletOutlet` on T is a
     // `calculated`-like boundary on the density that tracks it).
@@ -3414,7 +3491,7 @@ fn run(o: &Options) -> Result<RunEnd> {
     // SPEC-LIT 90.5/91.5: the 2015-gamma banner's initial `gamma` range,
     // printed here because the `turbulence model:` line above ran before any
     // field was uploaded - this is the state the first `correct` reads.
-    common::report_gamma_range(&gpu, &turb.output_fields())?;
+    common::report_gamma_range(&gpu, selection.model, &turb.output_fields())?;
 
     // SPEC-LIT §93.5: the Mach number of the state the run starts from,
     // printed in the banner and enforced at every iteration below.
@@ -8371,5 +8448,271 @@ mod lowmach_tests {
         assert!((col("cmd_Fx_body") + 2.0 * mass * col("Vx")).abs() <= 0.05, "the lateral law's demand");
         assert!(col("cmd_Fy_body").abs() <= 0.05 && col("cmd_Fz_body").abs() <= 0.05, "y is free; no descent law");
         assert!(col("cmd_Mx_body") == 0.0 && col("cmd_My_body") == 0.0 && col("cmd_Mz_body") == 0.0, "no attitude block");
+    }
+
+    // ------------------------------------------------------------------
+    //  T20-TRB-02a: every transported field seeded (SPEC-LIT 58.1, 89.1)
+    // ------------------------------------------------------------------
+
+    /// T20-TRB-02a's fixtures (the lib's `io::case_json` tests carry the
+    /// same text): `"SA"` is FX-SA (SpalartAllmaras, lowRe, nu
+    /// 1e-5, nu~ 3e-5), `"LM"` FX-LM (kOmegaSSTLM, standard, nu 5e-6, the
+    /// T3A free stream) and `"GM"` FX-GM (FX-LM under kOmegaSSTGamma with
+    /// every ReThetat entry removed).
+    fn trb02_case_text(model: &str) -> String {
+        const SA_SOLVER: &str = r#"{ "match": "nuTilda", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-12, "relTol": 0.1, "maxIter": 200 },"#;
+        const KW_SOLVER: &str = r#"{ "match": "(k|omega)", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-12, "relTol": 0.1, "maxIter": 200 },"#;
+        let lm_inlet = r#""k": { "type": "fixedValue", "value": 0.00514215375 },
+              "omega": { "type": "fixedValue", "value": 86.42275210084034 },
+              "gamma": { "type": "fixedValue", "value": 1 },
+              "ReThetat": { "type": "fixedValue", "value": 108.41486914151307 },"#;
+        let lm_open = r#""k": { "type": "zeroGradient" }, "omega": { "type": "zeroGradient" },
+              "gamma": { "type": "zeroGradient" },
+              "ReThetat": { "type": "zeroGradient" },"#;
+        let lm_initial = r#""k": 0.00514215375, "omega": 86.42275210084034, "gamma": 1,
+              "ReThetat": 108.41486914151307,"#;
+        let kw_div = r#""div(phi,k)": "bounded Gauss upwind", "div(phi,omega)": "bounded Gauss upwind","#;
+        let (nu, turb, inlet, open, initial, div, relax, solver) = match model {
+            "SA" => (
+                "1e-5",
+                r#""model": "SpalartAllmaras", "wallFunctions": { "kappa": 0.41, "E": 9.8 }, "wallTreatment": "lowRe""#,
+                r#""nuTilda": { "type": "fixedValue", "value": 3e-5 },"#.to_string(),
+                r#""nuTilda": { "type": "zeroGradient" },"#.to_string(),
+                r#""nuTilda": 3e-5,"#.to_string(),
+                r#""div(phi,nuTilda)": "bounded Gauss upwind","#,
+                r#""nuTilda": 0.7"#,
+                SA_SOLVER,
+            ),
+            "LM" | "GM" => {
+                // Every ReThetat entry sits on its own line, so FX-GM is
+                // FX-LM with those lines dropped.
+                let strip = |s: &str| -> String {
+                    s.lines()
+                        .filter(|l| model == "LM" || !l.contains("\"ReThetat\""))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                (
+                    "5e-6",
+                    if model == "LM" {
+                        r#""model": "kOmegaSSTLM", "wallFunctions": { "kappa": 0.41, "E": 9.8 }, "wallTreatment": "standard""#
+                    } else {
+                        r#""model": "kOmegaSSTGamma", "wallFunctions": { "kappa": 0.41, "E": 9.8 }, "wallTreatment": "standard""#
+                    },
+                    strip(lm_inlet),
+                    strip(lm_open),
+                    strip(lm_initial),
+                    kw_div,
+                    r#""k": 0.7, "omega": 0.7"#,
+                    KW_SOLVER,
+                )
+            }
+            other => panic!("no TRB-02 fixture {other}"),
+        };
+        let text = r#"{
+          "name": "saSeed",
+          "mesh": {
+            "kind": "cartesian",
+            "bounds": { "min": [0, 0, 0], "max": [0.4, 0.1, 0.01] },
+            "cells": [8, 6, 1],
+            "boundaries": { "xmin": "inlet", "xmax": "outlet", "ymin": "plate", "ymax": "top", "zmin": "back", "zmax": "front" },
+            "regions": []
+          },
+          "physics": {
+            "gravity": [0, 0, 0],
+            "fluid": { "nu": @NU, "Pr": 0.71, "Prt": 0.85, "TRef": 293.15 },
+            "buoyancy": "densityRatio"
+          },
+          "turbulence": { "kind": "RAS", @TURB },
+          "patches": [
+            { "match": "(back|front)", "kind": "empty" },
+            { "match": "inlet", "kind": "inlet",
+              "U": { "type": "fixedValue", "value": [1, 0, 0] }, "p": { "type": "zeroGradient" },
+              "T": { "type": "fixedValue", "value": 293.15 },
+              @INLET
+              "nut": { "type": "calculated", "value": 0 } },
+            { "match": "(outlet|top)", "kind": "open",
+              "U": { "type": "zeroGradient" }, "p": { "type": "fixedValue", "value": 0 },
+              "T": { "type": "zeroGradient" },
+              @OPEN
+              "nut": { "type": "calculated", "value": 0 } },
+            { "match": ".*", "kind": "wall",
+              "U": { "type": "fixedValue", "value": [0, 0, 0] }, "p": { "type": "zeroGradient" },
+              "T": { "type": "zeroGradient" } }
+          ],
+          "initial": { "U": [1, 0, 0], "T": 293.15, "p": 0, @INITIAL "nut": 0 },
+          "numerics": {
+            "algorithm": { "kind": "SIMPLE" },
+            "ddt": "steadyState",
+            "div": { "default": "Gauss upwind", "div(phi,U)": "Gauss linearUpwind grad(U)", @DIV "div(phi,T)": "bounded Gauss upwind" },
+            "grad": "Gauss linear",
+            "laplacian": { "snGrad": "corrected", "nonOrthogonalCorrectors": 0 },
+            "relaxation": { "U": 0.7, "p": 0.3, "T": 0.7, @RELAX },
+            "solvers": [
+              { "match": "p", "solver": "PCG", "preconditioner": "DIC", "tolerance": 1e-12, "relTol": 0.05, "maxIter": 2000 },
+              { "match": "U", "solver": "PBiCGStab", "preconditioner": "DILU", "tolerance": 1e-12, "relTol": 0.1, "maxIter": 200 },
+              @SOLVER
+              { "match": "T", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-9, "relTol": 0.01, "maxIter": 200 }
+            ]
+          },
+          "run": { "endTime": 2, "deltaT": 1, "adjustTimeStep": false }
+        }"#;
+        text.replace("@NU", nu)
+            .replace("@TURB", turb)
+            .replace("@INLET", &inlet)
+            .replace("@OPEN", &open)
+            .replace("@INITIAL", &initial)
+            .replace("@DIV", div)
+            .replace("@RELAX", relax)
+            .replace("@SOLVER", solver)
+    }
+
+    /// `fx` written as `<tag>/case.jsonc`, its path and its mesh.
+    fn trb02_write(text: &str, tag: &str) -> (PathBuf, HostMesh) {
+        let path = scratch_dir(tag).join("case.jsonc");
+        std::fs::write(&path, text).expect("write case");
+        let l = read_case_jsonc(&path).expect("parse").lower().expect("lower");
+        let hm = ofgpu::blockgen::build_mesh(&l.block).expect("the fixture mesh builds");
+        (path, hm)
+    }
+
+    /// The internal values of `name` in the last time directory under a
+    /// JSONC run's output root.
+    fn trb02_written(root: &Path, name: &str, n_cells: usize) -> Vec<Scalar> {
+        let last = std::fs::read_dir(root)
+            .expect("the run wrote its output root")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.parse::<f64>().ok().filter(|t| *t > 0.0).map(|t| (t, e.path()))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .expect("a written time directory")
+            .1;
+        read_scalar_field(&last.join(name), n_cells)
+            .unwrap_or_else(|e| panic!("read the written {name}: {e}"))
+            .internal
+    }
+
+    /// T-C1 (T20-TRB-02a D1, D2): `load_initial_fields` reads every field the
+    /// model transports beyond `k` and the dissipation field, in
+    /// `transported_fields()` order, and refuses an unstated one by name.
+    #[test]
+    fn load_initial_fields_reads_every_transported_field() {
+        let (sa, hm) = trb02_write(&trb02_case_text("SA"), "trb02_c1_sa");
+        assert_eq!(hm.n_cells, 48);
+        let (f, _) = load_initial_fields(&sa, &hm, RasModel::SpalartAllmaras).expect("FX-SA loads");
+        let names: Vec<&str> = f.extra.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, vec!["nuTilda"]);
+        let nt = &f.extra[0].1;
+        assert_eq!(nt.internal.len(), 48);
+        assert!(nt.internal.iter().all(|&v| v == 3e-5 as Scalar));
+        assert_eq!(nt.boundary["plate"].type_name, "fixedValue");
+
+        let (lm, hm) = trb02_write(&trb02_case_text("LM"), "trb02_c1_lm");
+        let (f, _) = load_initial_fields(&lm, &hm, RasModel::KOmegaSstLM).expect("FX-LM loads");
+        let names: Vec<&str> = f.extra.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, vec!["gamma", "ReThetat"]);
+        assert!(f.extra[0].1.internal.iter().all(|&v| v == 1.0 as Scalar));
+        assert!(f.extra[1].1.internal.iter().all(|&v| v == 108.41486914151307 as Scalar));
+
+        let (gm, hm) = trb02_write(&trb02_case_text("GM"), "trb02_c1_gm");
+        let (f, _) = load_initial_fields(&gm, &hm, RasModel::KOmegaSstGamma).expect("FX-GM loads");
+        let names: Vec<&str> = f.extra.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, vec!["gamma"]);
+
+        let bare = trb02_case_text("SA")
+            .replace(r#""nuTilda": { "type": "fixedValue", "value": 3e-5 },"#, "")
+            .replace(r#""nuTilda": { "type": "zeroGradient" },"#, "")
+            .replace(r#""nuTilda": 3e-5,"#, "");
+        let (bare, hm) = trb02_write(&bare, "trb02_c1_bare");
+        let e = match load_initial_fields(&bare, &hm, RasModel::SpalartAllmaras) {
+            Ok(_) => panic!("an SA case without initial.nuTilda must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("initial.nuTilda") && e.contains("SpalartAllmaras"), "{e}");
+    }
+
+    /// T-C2 (T20-TRB-02a D1): an SA JSONC case runs on its stated nu~, so the
+    /// written nuTilda and nut are not the zeros they were before.
+    #[test]
+    fn an_sa_jsonc_case_runs_on_its_stated_nu_tilda() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let text = trb02_case_text("SA");
+        let case = run_case_text(&text, "trb02_c2", &["-iters", "2", "-check", "100"]);
+        let nt = trb02_written(&case, "nuTilda", 48);
+        let nut = trb02_written(&case, "nut", 48);
+        let max = |v: &[Scalar]| v.iter().fold(Scalar::NEG_INFINITY, |a, &b| a.max(b));
+        println!("T-C2: written nuTilda max {:e}, nut max {:e}", max(&nt), max(&nut));
+        assert!(max(&nt) > 1e-6 as Scalar, "nuTilda max {:e}", max(&nt));
+        assert!(max(&nut) > 0.0 as Scalar, "nut max {:e}", max(&nut));
+    }
+
+    /// T-C3 (T20-TRB-02a D1, D7): an LM JSONC case starts from its stated
+    /// gamma, not from the absorbing gamma = 0 state (SPEC-LIT 90.5).
+    #[test]
+    fn an_lm_jsonc_case_starts_from_its_stated_gamma() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let text = trb02_case_text("LM");
+        let case = run_case_text(&text, "trb02_c3", &["-iters", "2", "-check", "100"]);
+        let gm = trb02_written(&case, "gamma", 48);
+        let max = gm.iter().fold(Scalar::NEG_INFINITY, |a, &b| a.max(b));
+        println!("T-C3: written gamma max {max:e}");
+        assert!(max > 0.99 as Scalar, "gamma max {max:e}");
+    }
+
+    /// T-C4 (T20-TRB-02a D6, R4): an SA JSONC case whose wall takes the
+    /// standard row's nutkWallFunction is refused by name.
+    #[test]
+    fn an_sa_jsonc_case_with_a_k_based_nut_wall_is_refused() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let text = trb02_case_text("SA").replace(r#""wallTreatment": "lowRe""#, r#""wallTreatment": "standard""#);
+        let dir = scratch_dir("trb02_c4");
+        let path = dir.join("case.jsonc");
+        std::fs::write(&path, &text).expect("write case");
+        let o = parse(&argv(&[path.to_string_lossy().as_ref(), "-iters", "2", "-check", "100"]))
+            .expect("parse");
+        let e = match run(&o) {
+            Ok(_) => panic!("nutkWallFunction under SpalartAllmaras must be refused"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("nutkWallFunction") && e.contains("SpalartAllmaras"), "{e}");
+    }
+
+    /// T-A6 (T20-TRB-02a, docs/17 A156): every field a turbulence model
+    /// writes - its `transported_fields()` and `nut` - is reserved, so a
+    /// species named like one is refused by name.
+    #[test]
+    fn every_field_a_turbulence_model_writes_is_reserved() {
+        let models = [
+            RasModel::Laminar,
+            RasModel::Les,
+            RasModel::KEpsilon,
+            RasModel::LaunderSharmaKE,
+            RasModel::RealizableKE,
+            RasModel::RNGkEpsilon,
+            RasModel::KOmega,
+            RasModel::KOmegaSST,
+            RasModel::HybridSst,
+            RasModel::KOmegaSstLM,
+            RasModel::KOmegaSstGamma,
+            RasModel::SpalartAllmaras,
+            RasModel::HybridSa,
+        ];
+        for m in models {
+            for f in m.transported_fields().iter().chain(std::iter::once(&"nut")) {
+                assert!(
+                    RESERVED_OUTPUT_NAMES.contains(f),
+                    "{} writes {f}, which RESERVED_OUTPUT_NAMES does not name",
+                    m.name()
+                );
+            }
+        }
     }
 }

@@ -322,6 +322,15 @@ fn run(o: &Options) -> Result<()> {
     } else {
         None
     };
+    // SPEC-LIT §56.7 (T20-TRB-02a, docs/17 A154): SpalartAllmaras has no
+    // `k`, so a k-based nut wall function would keep the first cell's nu_t
+    // on the wall. HybridSa is not covered (docs/17 B66).
+    if selection.model == RasModel::SpalartAllmaras {
+        ofgpu::field_setup::refuse_sa_nut_wall_functions(
+            raw_nut.as_ref(),
+            &nut_path.display().to_string(),
+        )?;
+    }
     let wf_faces = WallFaces::from_case(&raw_nt, raw_nut.as_ref(), &hm)?;
     let roughness = NutRoughness::from_case(raw_nut.as_ref(), &hm)?;
 
@@ -546,7 +555,24 @@ mod sa_tests {
             .collect()
     }
 
+    /// The generated channel under SpalartAllmaras with every `nut` wall
+    /// rewritten from the generator's standard-row `nutkWallFunction` to
+    /// `nutLowReWallFunction` (nu_t = 0 at the wall), the row R4 accepts
+    /// under SA (T20-TRB-02a, docs/17 A154) - what `ofgpu-generate-mesh
+    /// channel ... -wallModel lowRe` writes.
     fn channel(tag: &str) -> PathBuf {
+        let case = channel_standard_row(tag);
+        let p = case.join("0").join("nut");
+        let text = std::fs::read_to_string(&p).expect("read 0/nut");
+        assert!(text.contains("nutkWallFunction"), "the generated nut names no nutkWallFunction");
+        std::fs::write(&p, text.replace("nutkWallFunction", "nutLowReWallFunction"))
+            .expect("write 0/nut");
+        case
+    }
+
+    /// The generated channel with only the model swapped to
+    /// SpalartAllmaras: its walls keep the standard row's `nutkWallFunction`.
+    fn channel_standard_row(tag: &str) -> PathBuf {
         let dir = scratch_dir(tag);
         let case = dir.join("case");
         write_case(&case, CaseKind::Channel, 16, 10, 1).expect("generate the channel case");
@@ -744,5 +770,25 @@ mod sa_tests {
             t.contains("ddtSchemes") || t.contains("2-D"),
             "the refusal names neither guard: {t}"
         );
+    }
+
+    /// T-F1 (T20-TRB-02a, docs/17 A154, R4): a k-based nut wall function is
+    /// refused under SpalartAllmaras by name - SA has no `k`, so the wall
+    /// would keep the first cell's nu_t (SPEC-LIT 56.7).
+    #[test]
+    fn a_k_based_nut_wall_function_is_refused_under_sa() {
+        if ofgpu::Gpu::new(0).is_err() {
+            return;
+        }
+        let case = channel_standard_row("sa_trb02_r4");
+        let args = argv(&[case.to_string_lossy().as_ref(), "-iters", "2", "-check", "2"]);
+        let o = parse(&args).expect("parse");
+        let e = match run(&o) {
+            Ok(_) => panic!("nutkWallFunction under SpalartAllmaras must be refused"),
+            Err(e) => e.to_string(),
+        };
+        for needle in ["nutkWallFunction", "SpalartAllmaras", "nutLowReWallFunction"] {
+            assert!(e.contains(needle), "{needle}: {e}");
+        }
     }
 }

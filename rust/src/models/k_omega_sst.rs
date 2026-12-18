@@ -692,6 +692,23 @@ impl<'m> KOmegaSst<'m> {
 
     // ---- set-up -----------------------------------------------------------
 
+    /// SPEC-LIT §89.1/§91.1 (T20-TRB-02a D7): bound the attached transition
+    /// model's fields and evaluate their boundaries -
+    /// `LangtryMenter::initialise` or `MenterGamma::initialise` - without
+    /// solving. `Ok(())` and no launch when neither is attached. The coupled
+    /// wrapper calls this before [`Self::initialise`], the harness's order;
+    /// [`Self::initialise`] does not call it, so every path that builds this
+    /// model directly is unchanged.
+    pub fn initialise_transition(&mut self, gpu: &Gpu) -> Result<()> {
+        if let Some(lm) = self.lm.as_mut() {
+            lm.initialise(gpu, self.core.mesh)?;
+        }
+        if let Some(gm) = self.gm.as_mut() {
+            gm.initialise(gpu, self.core.mesh)?;
+        }
+        Ok(())
+    }
+
     /// Bound the initial fields, evaluate their boundaries, build the blending
     /// functions and the first `nu_t`. Call once, after the initial fields are
     /// uploaded.

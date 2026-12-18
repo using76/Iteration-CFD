@@ -6075,6 +6075,47 @@ fn expand_patterns(
     Ok(Some(out))
 }
 
+/// The `nut` patch types a Spalart-Allmaras run accepts (SPEC-LIT §56.7,
+/// T20-TRB-02a D6): SA has no `k`, and its `correct_nut` never calls
+/// `update_nut`, so a k-based wall function would leave the wall at the
+/// first cell's nu_t - `nutLowReWallFunction` (nu_t = 0) is the one wall
+/// type. The same list `ofgpu-compressible`'s `check_nut_bcs` reads.
+pub const SA_NUT_TYPES: &[&str] = &[
+    "calculated",
+    "fixedValue",
+    "zeroGradient",
+    "nutLowReWallFunction",
+    "empty",
+    "symmetry",
+    "symmetryPlane",
+    "wedge",
+    "cyclic",
+];
+
+/// SPEC-LIT §56.7 (T20-TRB-02a D6, docs/17 A154): refuse a `nut` whose patch
+/// types name a k-based wall function under SpalartAllmaras, in
+/// `ofgpu-lowmach`, `ofgpu-buoyant` and `ofgpu-sa`. `Ok` for `None` and for
+/// a field whose every patch type is in [`SA_NUT_TYPES`]; otherwise the
+/// first offending patch in the map's order, by name. `source` names where
+/// the field came from (a `0/nut` path or the JSONC `patches[]`).
+pub fn refuse_sa_nut_wall_functions(nut: Option<&RawScalarField>, source: &str) -> Result<()> {
+    let Some(nut) = nut else { return Ok(()) };
+    for (patch, spec) in &nut.boundary {
+        let t = spec.type_name.as_str();
+        if !SA_NUT_TYPES.contains(&t) {
+            return Err(Error::Config(format!(
+                "{source}: patch \"{patch}\" gives nut {t}, a wall function SpalartAllmaras \
+                 cannot evaluate - it has no k, so the wall would keep the first cell's nu_t \
+                 (SPEC-LIT 56.7). Under SpalartAllmaras the wall's nut is nutLowReWallFunction \
+                 (nu_t = 0 at the wall): state that type (a JSONC case: \"wallTreatment\": \
+                 \"lowRe\"; ofgpu-generate-mesh: -wallModel lowRe). Accepted: {}",
+                SA_NUT_TYPES.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Which faces get which wall treatment - **one answer per field, from that
 /// field's own patch types** (SPEC-LIT §15.5).
 ///
@@ -9191,5 +9232,31 @@ mod tests {
             assert_eq!(vb.fr[f], 0.0);
             assert_eq!(vb.ref_value[f], Vec3::new(1.0, 2.0, 3.0));
         }
+    }
+
+    /// T-A5 (T20-TRB-02a D6): a k-based nut wall function is refused under
+    /// SpalartAllmaras by patch and type; `nutLowReWallFunction` and an
+    /// absent `nut` pass.
+    #[test]
+    fn sa_refuses_a_k_based_nut_wall_function() {
+        let field = |plate: &str| -> RawScalarField {
+            let mut f = RawScalarField { name: "nut".into(), ..Default::default() };
+            for (p, t) in [("plate", plate), ("inlet", "calculated"), ("front", "empty")] {
+                f.boundary.insert(
+                    p.to_string(),
+                    PatchFieldSpec { type_name: t.to_string(), ..Default::default() },
+                );
+            }
+            f
+        };
+        let e = refuse_sa_nut_wall_functions(Some(&field("nutkWallFunction")), "0/nut")
+            .expect_err("nutkWallFunction under SA is refused")
+            .to_string();
+        for needle in ["plate", "nutkWallFunction", "SpalartAllmaras", "nutLowReWallFunction"] {
+            assert!(e.contains(needle), "{needle}: {e}");
+        }
+        assert!(refuse_sa_nut_wall_functions(Some(&field("nutUWallFunction")), "0/nut").is_err());
+        assert!(refuse_sa_nut_wall_functions(Some(&field("nutLowReWallFunction")), "0/nut").is_ok());
+        assert!(refuse_sa_nut_wall_functions(None, "0/nut").is_ok());
     }
 }
