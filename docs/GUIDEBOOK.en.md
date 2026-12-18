@@ -625,8 +625,12 @@ the troubleshooting table below; if it reads well, fill in `0/`,
 `constant/` and `system/`. The shape of a case is [§4](#4-the-shape-of-a-case),
 the field and dictionary details are in
 [`cases/README.md`](../cases/README.md), and which driver solves what is
-[§6](#6-choosing-a-solver--where-people-go-wrong) — this site is a buoyant
-case, so it goes to `ofgpu-buoyant`.
+[§6](#6-choosing-a-solver--where-people-go-wrong) — this site's flow is a
+buoyant case, so it goes to `ofgpu-buoyant`. A case directory like this one
+carries no species; the ammonia itself as a transported species runs from a
+JSONC case's `species` block in `ofgpu-lowmach` (SPEC-LIT §133.13,
+`cases/nh3PuffBox.jsonc`), with gravity zero until composition buoyancy lands
+(T20-SPC-02).
 
 #### To Fluent
 
@@ -1341,9 +1345,14 @@ is enforced by a test rather than by prose (`provenance_audit`).
   reaction mechanisms.
 - **Radiation is surface-to-surface only.** Grey diffuse exchange across a
   *transparent* medium; nothing absorbs, emits or scatters inside a volume.
-- **Surface-to-surface radiation, species transport and Lagrangian sprays have
-  no case format.** All three are specified and gated as a library API, but no
-  driver binary reads them from a case file.
+- **Surface-to-surface radiation and Lagrangian sprays have no case format.**
+  Both are specified and gated as a library API, but no driver binary reads
+  them from a case file.
+- **Species transport runs from a JSONC case in `ofgpu-lowmach` only** —
+  reacting with a `chemistry` block (SPEC-LIT §133.11) or non-reacting without
+  one (§133.13). A non-reacting case refuses by name a steady run, a restart
+  and non-zero gravity with members of different molar mass; the dictionary
+  route refuses species.
 - **Adaptive refinement is wired to no solver.**
 - **No tetrahedral-to-polyhedral dual-mesh conversion.** Reading a tet mesh
   and solving on it work (Gmsh MSH 4.1, and the face-based model already

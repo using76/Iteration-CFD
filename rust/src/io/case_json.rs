@@ -1881,6 +1881,9 @@ pub struct LoweredCase {
     /// SPEC-LIT §137.2: the `species`, `chemistry` and `combustion` blocks,
     /// lowered onto one config (§137.7). `None` for every case without them.
     pub chem: Option<crate::io::case_chem::LoweredChem>,
+    /// SPEC-LIT §133.13: a species block without chemistry, lowered. None for
+    /// every other case.
+    pub mixture: Option<crate::io::case_chem::LoweredMixture>,
     /// SPEC-LIT §137.2: the `radiation` block, lowered onto the library's
     /// settings (§137.8). `None` for every case without the block.
     pub radiation: Option<crate::io::case_rad::LoweredRadiation>,
@@ -1932,9 +1935,12 @@ impl LoweredCase {
     /// chemistry or combustion. Every driver but `ofgpu-lowmach` (§133.11)
     /// would ignore them; `Ok` for every case without them.
     pub fn refuse_chemistry(&self) -> Result<()> {
-        match self.chem {
-            Some(_) => Err(crate::io::case_chem::refuse_chemistry_case("species")),
-            None => Ok(()),
+        // SPEC-LIT §133.13: a non-reacting species case is refused the same
+        // way - ofgpu-lowmach is its one driver too.
+        if self.chem.is_some() || self.mixture.is_some() {
+            Err(crate::io::case_chem::refuse_chemistry_case("species"))
+        } else {
+            Ok(())
         }
     }
 
@@ -4296,11 +4302,14 @@ impl JsonCase {
         let cloud = crate::io::case_dust::lower_cloud(self.combustion.as_ref(), self.dust.as_ref(), &cx)?;
         // SPEC-LIT §137.2 and §137.7: the three chemistry blocks, one
         // lowering; each solved species' field is built on the same patch
-        // names and rules as `T`'s. A dust case skips it entirely.
-        let chem = if dust.is_some() {
-            None
+        // names and rules as `T`'s. A dust case skips it entirely. SPEC-LIT
+        // §133.13: a species block without chemistry lowers to the
+        // non-reacting mixture instead (`lower_species_route`).
+        let (chem, mixture) = if dust.is_some() {
+            (None, None)
         } else {
-            crate::io::case_chem::lower_blocks(
+            use crate::io::case_chem::SpeciesRoute;
+            match crate::io::case_chem::lower_species_route(
                 crate::io::case_chem::ChemBlocks {
                     species: self.species.as_ref(),
                     chemistry: self.chemistry.as_ref(),
@@ -4309,8 +4318,21 @@ impl JsonCase {
                 crate::io::case_chem::MixingKind::of_model(turbulence_kind, turbulence_model.as_deref()),
                 compressible.is_some(),
                 Some((&names, &self.patches)),
-            )?
+            )? {
+                SpeciesRoute::None => (None, None),
+                SpeciesRoute::Reacting(c) => (Some(c), None),
+                SpeciesRoute::Mixture(m) => (None, Some(m)),
+            }
         };
+        // SPEC-LIT §133.13: parcels run beside a reacting case or none.
+        if mixture.is_some() && self.parcels.is_some() {
+            return Err(Error::Refused(
+                "parcels: stated beside a non-reacting species case; parcels run beside a \
+                 reacting case or none (SPEC-LIT §137.10), not yet beside a mixture (SPEC-LIT \
+                 §133.13)"
+                    .into(),
+            ));
+        }
         // SPEC-LIT §137.2: a mass coupling's vapour is checked against
         // `species.names` (refused without a species block); the parcels'
         // gravity, when the block states none, is the case's.
@@ -4378,6 +4400,7 @@ impl JsonCase {
             compressible,
             parcels,
             chem,
+            mixture,
             radiation,
             turbulence_coeffs,
             dust,

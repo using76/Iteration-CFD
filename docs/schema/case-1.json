@@ -3255,6 +3255,14 @@
       "description": "The `species` block (SPEC-LIT §137.2).",
       "type": "object",
       "properties": {
+        "W": {
+          "description": "name -> molar mass in kg/mol, for a non-reacting case (SPEC-LIT\n§133.13): every member, the inert one included, unless species.thermo\ncarries it. Refused beside a chemistry block, whose thermo carries\nevery member's.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
         "inert": {
           "description": "The species closed by `1 - sum` (SPEC-LIT §19). No default.",
           "type": [
@@ -3283,6 +3291,13 @@
           "items": {
             "$ref": "#/$defs/JsonSpeciesPatch"
           }
+        },
+        "thermo": {
+          "description": "A CHEMKIN thermo file, relative to the case, read only for the molar\nmass of the members species.W does not state (a non-reacting case,\nSPEC-LIT §133.13). Refused beside a chemistry block, which names its\nown.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "transport": {
           "anyOf": [
@@ -3324,8 +3339,24 @@
       "description": "`species.transport`.",
       "type": "object",
       "properties": {
+        "D": {
+          "description": "name -> molecular diffusivity in m2/s of a solved member, for a\nnon-reacting case (SPEC-LIT §133.13). Each solved member states D or\nSc, exactly one; the inert one states neither.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
         "Le": {
           "description": "name -> Lewis number; 1 for every species not named.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "Sc": {
+          "description": "name -> Schmidt number of a solved member, for a non-reacting case:\nD = nu/Sc with physics.fluid.nu (SPEC-LIT §133.13).",
           "type": "object",
           "additionalProperties": {
             "type": "number",

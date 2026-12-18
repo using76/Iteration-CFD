@@ -1,0 +1,116 @@
+// meteor-cfd case — a non-reacting ammonia release into a cross-wind, run by
+// ofgpu-lowmach as a variable-density mixture (SPEC-LIT §133.13, T20-SPC-01).
+//
+// A demonstration, not a validated dispersion case. Pure NH3 enters through
+// a 0.2 m x 0.2 m window in the floor at 0.1 m/s into air crossing the box at
+// 0.5 m/s. Two members: NH3 is solved, AIR is the inert one closed by 1 - sum
+// (SPEC-LIT §19), and the density is the mixture's (133.19)-(133.20).
+//
+// What is deliberately simple here:
+// * gravity is [0, 0, 0]: the body force reads T only, so ammonia's
+//   lightness (composition buoyancy) is not applied until T20-SPC-02, and
+//   ofgpu-lowmach refuses non-zero gravity with members of different W;
+// * D of NH3 in air below is an illustrative order of magnitude, not a cited
+//   value (T20-SPC-06 computes a mixture-averaged one);
+// * cp is the case's single constant cp for every member (NH3's real cp is
+//   about twice air's, so a hot release would mix to the wrong temperature;
+//   this one is isothermal).
+{
+  "$schema": "https://meteor-cfd.msimul.com/schema/case-1.json",
+  "name": "nh3PuffBox",
+
+  "mesh": {
+    "kind": "cartesian",
+    "bounds": { "min": [0, 0, 0], "max": [2, 1, 1] },
+    "cells": [40, 20, 20],
+    // blockgen refuses two patches of one name, so the two side walls are
+    // `sideA` and `sideB`; the catch-all wall rule below covers both.
+    "boundaries": {
+      "xmin": "airInlet", "xmax": "outlet",
+      "ymin": "sideA", "ymax": "sideB",
+      "zmin": "floor", "zmax": "top",
+    },
+    // The ammonia window: 4 x 4 cells cut from the floor.
+    "regions": [
+      {
+        "name": "nh3Inlet",
+        "on": "zmin",
+        "shape": { "kind": "box", "min": [0.3, 0.4, -1], "max": [0.5, 0.6, 1] },
+      },
+    ],
+  },
+
+  "physics": {
+    "gravity": [0, 0, 0],
+    "fluid": { "nu": 1.5e-5, "Pr": 0.71, "Prt": 0.85, "TRef": 293.15 },
+    "buoyancy": "densityRatio",
+  },
+
+  "patches": [
+    {
+      "match": "airInlet", "kind": "inlet",
+      "U": { "type": "fixedValue", "value": [0.5, 0, 0] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "fixedValue", "value": 293.15 },
+    },
+    {
+      "match": "nh3Inlet", "kind": "inlet",
+      "U": { "type": "fixedValue", "value": [0, 0, 0.1] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "fixedValue", "value": 293.15 },
+    },
+    {
+      "match": "outlet", "kind": "open",
+      "U": { "type": "zeroGradient" },
+      "p": { "type": "fixedValue", "value": 0 },
+      "T": { "type": "inletOutlet", "inletValue": 293.15 },
+    },
+    {
+      "match": ".*", "kind": "wall",
+      "U": { "type": "fixedValue", "value": [0, 0, 0] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "zeroGradient" },
+    },
+  ],
+
+  "initial": { "U": [0, 0, 0], "T": 293.15, "p": 0 },
+
+  "species": {
+    "names": ["NH3", "AIR"],
+    "inert": "AIR",
+    // kg/mol. NH3 from the standard atomic weights N 14.007 and H 1.008;
+    // AIR is the driver's default gas molar mass.
+    "W": { "NH3": 0.017031, "AIR": 0.0289647 },
+    // Illustrative order of magnitude, not a cited value (see the header).
+    "transport": { "D": { "NH3": 2.0e-5 } },
+    "initial": { "NH3": 0 },
+    // The outlet takes inletOutlet of the initial value and the walls
+    // zeroGradient, by default.
+    "patches": [
+      { "match": "airInlet", "Y": { "NH3": { "type": "fixedValue", "value": 0 } } },
+      { "match": "nh3Inlet", "Y": { "NH3": { "type": "fixedValue", "value": 1 } } },
+    ],
+  },
+
+  "numerics": {
+    "algorithm": { "kind": "PIMPLE", "correctors": 2 },
+    "ddt": "Euler",
+    "div": {
+      "default": "Gauss upwind",
+      "div(phi,U)": "Gauss upwind",
+      "div(phi,T)": "bounded Gauss upwind",
+      "div(phi,Yi)": "bounded Gauss upwind",
+    },
+    "grad": "Gauss linear",
+    "laplacian": { "snGrad": "corrected", "nonOrthogonalCorrectors": 0 },
+    "relaxation": { "U": 1.0, "p": 1.0, "T": 1.0, "Yi": 1.0 },
+    "solvers": [
+      { "match": "p", "solver": "PCG", "preconditioner": "DIC", "tolerance": 1e-8, "relTol": 0.0 },
+      { "match": "U", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-8, "relTol": 0.0 },
+      { "match": "T", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-8, "relTol": 0.0 },
+      { "match": "Yi", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-8, "relTol": 0.0 },
+    ],
+  },
+
+  "run": { "endTime": 4.0, "deltaT": 0.01 },
+}

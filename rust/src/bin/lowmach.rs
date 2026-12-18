@@ -123,14 +123,19 @@
 //!   `crate::energy`'s first module-level *DESIGN* note for why that is
 //!   exact, not approximate, at the buoyancy term, and a leading-order
 //!   simplification everywhere else.
-//! * **It transports no passive scalars.** §19's species equation is run
-//!   only for a JSONC case that states `species`, `chemistry` and
-//!   `combustion` (laminar finite rate, SPEC-LIT §133.11, `lowmach_chem`):
-//!   the split chemistry step, the mass-weighted species set, the heat
-//!   release and the mixture `rho`, with `Y_i` and `HRR` written. Steady
-//!   runs, Strang splitting, a ddt other than Euler, checkpoints, a motion
-//!   block and the EDM/EDC/PaSR closures are refused with one by name, and
-//!   the dictionary route keeps §137.7's refusal.
+//! * **Species run for a JSONC case only.** §19's species equation is run
+//!   for a JSONC case's `species` block, in one of two ways. Reacting, with
+//!   a `chemistry` block (SPEC-LIT §133.11, `lowmach_chem`): laminar finite
+//!   rate or EDC (§134.8), the split chemistry step, the mass-weighted
+//!   species set, the heat release and the mixture `rho`, with `Y_i` and
+//!   `HRR` written; EDM, PaSR, Strang splitting, steady runs, a ddt other
+//!   than Euler, checkpoints and a motion block are refused by name.
+//!   Non-reacting, without `chemistry` and `combustion` (SPEC-LIT §133.13,
+//!   `lowmach_mix`): the mass-weighted set and the mixture `rho` with every
+//!   member's constant `cp`, with `Y_i` and the inert member written; steady
+//!   runs, a ddt other than Euler, checkpoints, a motion block and non-zero
+//!   gravity with members of different molar mass are refused by name. The
+//!   dictionary route keeps §137.7's refusal.
 //! * **It runs the dust model** for a JSONC case whose `combustion.model`
 //!   is `FSC`/`TFC` with a `dust` block (SPEC-LIT §157.4, `lowmach_dust`):
 //!   the FSC/TFC closures and the c~ equation (155.3) solve ahead of the
@@ -230,6 +235,10 @@ mod common;
 #[path = "lowmach_chem/mod.rs"]
 mod lowmach_chem;
 use lowmach_chem::Reacting;
+
+#[path = "lowmach_mix/mod.rs"]
+mod lowmach_mix;
+use lowmach_mix::Mixing;
 
 #[path = "lowmach_rad/mod.rs"]
 mod lowmach_rad;
@@ -513,7 +522,9 @@ pub struct IterReport {
 ///
 /// A reacting run (SPEC-LIT §133.11) also rotates every solved mass
 /// fraction's levels here, after `p0`'s, so the step's `rho` of (133.20)
-/// reads the opening `Y` on its current and previous levels.
+/// reads the opening `Y` on its current and previous levels. A non-reacting
+/// mixture (SPEC-LIT §133.13) opens its members' levels at the same place.
+#[allow(clippy::too_many_arguments)]
 fn open_time_step(
     gpu: &Gpu,
     s: &mut Simple,
@@ -522,6 +533,7 @@ fn open_time_step(
     dt: Scalar,
     step: usize,
     chem: Option<&mut Reacting<'_>>,
+    mix: Option<&mut Mixing<'_>>,
     dust: Option<&mut DustSource<'_>>,
 ) -> Result<()> {
     if step == 0 {
@@ -533,6 +545,9 @@ fn open_time_step(
     gas.advance_time_levels();
     if let Some(r) = chem {
         r.open_step(gpu)?;
+    }
+    if let Some(x) = mix {
+        x.open_step(gpu)?;
     }
     // SPEC-LIT §157.4: the c~ equation's old level and its step-long
     // |grad c~|, opened after `p0`'s levels exactly as the species' are.
@@ -590,6 +605,11 @@ fn open_time_step(
 /// c~ solve, the heat release, the enthalpy diffusion, the molar change)
 /// ahead of every other source, and advances `p0` by (133.22) like the
 /// reacting step does; `t_new` is the step's end time, the closures' clock.
+///
+/// `mix` is SPEC-LIT §133.13's non-reacting mixture, never `Some` beside a
+/// `Some` `chem` or `dust`: the mixture density (133.20) in place of
+/// `update_density`, the molar change (133.26) set ahead of every source, the
+/// species solved after `T`, and `p0` advanced by (133.22).
 #[allow(clippy::too_many_arguments)]
 pub fn outer_iteration(
     gpu: &Gpu,
@@ -606,6 +626,7 @@ pub fn outer_iteration(
     is_final: bool,
     dt_for_p0: Option<Scalar>,
     mut chem: Option<&mut Reacting<'_>>,
+    mut mix: Option<&mut Mixing<'_>>,
     // SPEC-LIT 137.8: the case's radiation, rules 1-3 running in this
     // function between the thermostat and the target divergence.
     mut rad: Option<&mut CaseRadiation>,
@@ -632,18 +653,27 @@ pub fn outer_iteration(
             r.update_inlet_outlet(gpu, s.convective_flux())?;
             r.update_density(gpu, gas, energy.field())?;
         }
-        None => match dust.as_mut() {
-            Some(st) => {
+        None => match (mix.as_deref_mut(), dust.as_mut()) {
+            // SPEC-LIT §133.13: the members' inletOutlet faces, then (133.20).
+            (Some(x), _) => {
+                x.update_inlet_outlet(gpu, s.convective_flux())?;
+                x.update_density(gpu, gas, energy.field())?;
+            }
+            (None, Some(st)) => {
                 st.src.update_inlet_outlet(gpu, s.convective_flux())?;
                 st.src.update_density(gpu, gas, energy.field())?;
             }
-            None => gas.update_density(gpu, energy.field())?,
+            (None, None) => gas.update_density(gpu, energy.field())?,
         },
     }
 
     energy.sources_mut().clear(gpu)?;
     if let Some(r) = chem.as_deref_mut() {
         r.before_flow_with(gpu, m, energy, gas, parcels.and_then(|pc| pc.vapour()))?;
+    }
+    // SPEC-LIT §133.13: the molar change (133.26); nothing registers on `Q`.
+    if let Some(x) = mix.as_deref_mut() {
+        x.before_flow(gpu, m, gas, nut, nu)?;
     }
     // §157.4's order: the dust step's registrations land ahead of the
     // heater's and the thermostat's, exactly as the reacting step's do.
@@ -746,6 +776,15 @@ pub fn outer_iteration(
             let c = energy.constraint_integrals(gpu)?;
             gas.advance_p0_mixture(c, dt)?;
         }
+    } else if let Some(x) = mix.as_deref_mut() {
+        // SPEC-LIT §133.13: the reacting order without its split step - the
+        // species on the flux the pressure solve made, then (133.22).
+        let flow = FlowState::new(s.u(), s.convective_flux(), nu);
+        x.correct_species(gpu, &flow, nut, gas)?;
+        if let Some(dt) = dt_for_p0 {
+            let c = energy.constraint_integrals(gpu)?;
+            gas.advance_p0_mixture(c, dt)?;
+        }
     } else if dust.is_some() {
         // §157.4: (133.22) again - the two pseudo-species' constraint is
         // (133.21)'s, and the sealed p0 advances from its own integrals; an
@@ -792,6 +831,10 @@ pub fn outer_iteration(
         && p.iter().all(|v| v.is_finite())
         && match chem.as_deref() {
             Some(r) => r.finite(gpu)?,
+            None => true,
+        }
+        && match mix.as_deref() {
+            Some(x) => x.finite(gpu)?,
             None => true,
         }
         && match &dust {
@@ -909,6 +952,8 @@ fn write_time(
     volume: Option<&ofgpu::io::VolumeTarget>,
     // SPEC-LIT §133.11: a reacting run's mass fractions and heat release.
     chem: Option<&Reacting<'_>>,
+    // SPEC-LIT §133.13: a non-reacting mixture's members.
+    mix: Option<&Mixing<'_>>,
     // SPEC-LIT 137.8: the radiation fields `G` and `qr`, at every write.
     rad: Option<&CaseRadiation>,
     // SPEC-LIT §157.4: a dust run's c~, cbar, Ut, Cof, HRR and p0.
@@ -950,10 +995,13 @@ fn write_time(
     for (fname, out) in &out_turb {
         foam_fields.push(ofgpu::io::FoamField::scalar(fname, out));
     }
-    let out_chem = match chem {
+    let mut out_chem = match chem {
         Some(r) => r.output(gpu, hm)?,
         None => Vec::new(),
     };
+    if let Some(x) = mix {
+        out_chem.extend(x.output(gpu, hm)?);
+    }
     for (fname, out) in &out_chem {
         foam_fields.push(ofgpu::io::FoamField::scalar(fname, out));
     }
@@ -1039,6 +1087,7 @@ fn write_time(
 fn output_field_names(
     turb: &dyn CoupledTurbulence,
     chem: Option<&Reacting<'_>>,
+    mix: Option<&Mixing<'_>>,
     rad: Option<&CaseRadiation>,
     dust: Option<&DustSource<'_>>,
 ) -> Vec<String> {
@@ -1054,6 +1103,9 @@ fn output_field_names(
     }
     if let Some(r) = chem {
         names.extend(r.field_names());
+    }
+    if let Some(x) = mix {
+        names.extend(x.field_names());
     }
     if dust.is_some() {
         names.extend(DustSource::field_names().iter().copied().map(String::from));
@@ -2303,6 +2355,35 @@ fn run(o: &Options) -> Result<RunEnd> {
             },
         )?;
     }
+    // SPEC-LIT §133.13 (T20-SPC-01): a non-reacting species case - every
+    // member's W resolved (species.W or species.thermo) and the run refused
+    // by name where this driver cannot honour it, before a field is set up.
+    let mix_case: Option<(ofgpu::io::case_chem::LoweredMixture, ofgpu::io::case_chem::MemberMasses)> =
+        match lowered.as_ref().and_then(|l| l.mixture.clone()) {
+            None => None,
+            Some(mx) => {
+                let base = o.case_path.parent().unwrap_or_else(|| Path::new("."));
+                let masses = mx.molar_masses(base)?;
+                let mut reserved: Vec<String> = RESERVED_OUTPUT_NAMES.iter().map(|s| (*s).to_string()).collect();
+                reserved.extend(["G".to_string(), "qr".to_string()]);
+                let g = cc.buoyancy.g;
+                lowmach_mix::refuse_settings(
+                    &mx,
+                    &masses,
+                    &lowmach_mix::MixRunShape {
+                        transient,
+                        ddt: ctrls.energy.ddt,
+                        restart: o.restart_from.is_some()
+                            || o.restart_write.is_some()
+                            || output_plan.as_ref().is_some_and(|p| p.restart.is_some()),
+                        motion: lowered.as_ref().is_some_and(|l| l.motion.is_some()) || o.rigid_body.is_some(),
+                        gravity: [f64::from(g.x), f64::from(g.y), f64::from(g.z)],
+                        reserved: &reserved,
+                    },
+                )?;
+                Some((mx, masses))
+            }
+        };
 
     // SPEC-LIT §137.10 (CHR-26): a parcels case, refused by name where this
     // driver cannot honour it, still before a field is set up. The species
@@ -2830,7 +2911,23 @@ fn run(o: &Options) -> Result<RunEnd> {
         }
         None => None,
     };
-    if reacting.is_none() && dust_case.is_none() {
+    // SPEC-LIT §133.13: a non-reacting mixture's species set and its
+    // mixture; its density is (133.20) from here on. Every member takes the
+    // case's constant cp, so no energy meter or cp field is set.
+    let mut mixing: Option<Mixing<'_>> = match &mix_case {
+        None => None,
+        Some((mx, masses)) => {
+            let num = CaseNumerics::read(&o.case_path, &cc, lowered.as_ref())?;
+            let (y_ctrl, y_conv) = species_controls(&num, &cc.turb)?;
+            let raws = mx.fields.iter().map(|f| f.to_raw(hm.n_cells)).collect();
+            let x = Mixing::new(&gpu, &hm, &mesh, mx, masses, raws, cc.nu, y_ctrl, y_conv)?;
+            gas.use_mixture(&gpu, x.mixture.clone())?;
+            x.update_density(&gpu, &mut gas, energy.field())?;
+            println!("{}", x.describe());
+            Some(x)
+        }
+    };
+    if reacting.is_none() && mixing.is_none() && dust_case.is_none() {
         gas.update_density(&gpu, energy.field())?;
     }
 
@@ -3211,7 +3308,7 @@ fn run(o: &Options) -> Result<RunEnd> {
     // it again there - two statements of one set, and the second is what
     // makes the first safe to trust.
     if let Some(plan) = &output_plan {
-        let available = output_field_names(&*turb, reacting.as_ref(), rad.as_ref(), dust.as_ref());
+        let available = output_field_names(&*turb, reacting.as_ref(), mixing.as_ref(), rad.as_ref(), dust.as_ref());
         let refs: Vec<&str> = available.iter().map(String::as_str).collect();
         plan.check_fields(&refs)?;
     }
@@ -3323,6 +3420,7 @@ fn run(o: &Options) -> Result<RunEnd> {
                 dt,
                 step,
                 reacting.as_mut(),
+                mixing.as_mut(),
                 dust.as_mut(),
             )?;
             // SPEC-LIT 120.8: the one host round trip per time step - the
@@ -3474,6 +3572,7 @@ fn run(o: &Options) -> Result<RunEnd> {
             is_final,
             if transient { Some(dt) } else { None },
             reacting.as_mut(),
+            mixing.as_mut(),
             rad.as_mut(),
             encl.as_mut(),
             parcels.as_ref(),
@@ -3557,6 +3656,7 @@ fn run(o: &Options) -> Result<RunEnd> {
                 last_mach,
                 volume.as_ref(),
                 reacting.as_ref(),
+                mixing.as_ref(),
                 rad.as_ref(),
                 dust.as_mut(),
             )?;
@@ -3616,9 +3716,10 @@ fn run(o: &Options) -> Result<RunEnd> {
         t.iter().map(|v| f64::from(*v)).sum::<f64>() / t.len().max(1) as f64
     };
     // How the run ended, for `main`'s last line (SPEC-LIT §31.4).
-    let final_state = match reacting.as_ref() {
-        Some(r) => r.snapshot(&gpu, energy.field(), &gas)?,
-        None => match &dust {
+    let final_state = match (reacting.as_ref(), mixing.as_ref()) {
+        (Some(r), _) => r.snapshot(&gpu, energy.field(), &gas)?,
+        (None, Some(x)) => x.snapshot(&gpu, energy.field(), &gas)?,
+        (None, None) => match &dust {
             Some(ds) => ds.snapshot(&gpu, energy.field(), &gas)?,
             None => Vec::new(),
         },
@@ -3765,6 +3866,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         last_mach,
         volume.as_ref(),
         reacting.as_ref(),
+        mixing.as_ref(),
         rad.as_ref(),
         dust.as_mut(),
     )?;
@@ -5040,6 +5142,7 @@ mod lowmach_tests {
                 None,
                 None,
                 None,
+                None,
             )?;
             assert!(
                 last.finite,
@@ -5292,7 +5395,7 @@ mod lowmach_tests {
         k_zeros: &DevBuf<Scalar>,
         step: usize,
     ) -> Result<IterReport> {
-        open_time_step(gpu, &mut stack.s, &mut stack.energy, &mut stack.gas, dt, step, None, None)?;
+        open_time_step(gpu, &mut stack.s, &mut stack.energy, &mut stack.gas, dt, step, None, None, None)?;
 
         let flow = FlowState::new(stack.s.u(), stack.s.phi(), nu);
         stack.turb.correct(gpu, &flow, None)?;
@@ -5311,6 +5414,7 @@ mod lowmach_tests {
             None,
             true,
             Some(dt),
+            None,
             None,
             None,
             None,

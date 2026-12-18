@@ -51459,8 +51459,9 @@ value rules and the constraint patches kept. The final cell values of `T`,
 `RunEnd`, because the written fields carry six digits.
 
 **Refused by name, before a field is set up** (`lowmach_chem::refuse_settings`):
-a steady run (the split step integrates over a physical `dt`); EDM, EDC and
-PaSR, which lower (§137.7) and are CHR-14's and CHR-15's; Strang splitting;
+a steady run (the split step integrates over a physical `dt`); EDM and
+PaSR, which lower (§137.7) and are built but not wired (EDC runs, §134.8);
+Strang splitting;
 a `ddt` other than Euler (the box lands on the reactor under Euler, §133.9,
 and the species keep one old level); a checkpoint, `-restartFrom`,
 `-restartWrite` or an output restart series (the `.mcr` format carries no
@@ -51472,9 +51473,11 @@ cell and its status (CHR-13, §133.12); before, the cell's NaN surfaced later
 as a non-finite pressure residual.
 
 **What is not built, stated.** The dictionary route, Strang, `backward`, a
-restart of the mass fractions, the closures of §134, the turbulent part of
-(133.24), and §93.5's Mach number with the mixture's own `R_s` (it still
-reads the constant one, §133.10).
+restart of the mass fractions, EDM and PaSR (§134; EDC is wired, §134.8),
+the turbulent part of (133.24), and §93.5's Mach number with the mixture's
+own `R_s` (it still reads the constant one, §133.10). A `species` block with
+no `chemistry` block is no longer refused on this route: it runs as the
+non-reacting mixture of §133.13.
 
 **Tree against plan.** The plan's row names "a reduced 1-D JL flame".
 `cases/mech/jl4.ck` does not exist: its paper is unread and no rate is
@@ -51660,6 +51663,172 @@ Both exceed this unit's 3 h of card time; both are recorded NOT RUN with
 these prices (docs/17 §11 item 7).
 
 Labels: (133.25).
+
+### 133.13 The non-reacting mixture route (T20-SPC-01, `src/io/case_chem.rs`, `src/bin/lowmach_mix/`)
+
+No GPL-licensed source was consulted. The equations are §133.1-§133.10's,
+with the reaction half taken out; this
+section adds the route that reaches them without a mechanism, the molar
+change (133.26) and the 1-D gate. It is this project's own contract
+(ORIGINAL).
+
+**What runs.** `ofgpu-lowmach` runs a JSONC case with a `species` block and
+no `chemistry` and no `combustion` block as a non-reacting variable-density
+mixture. N members, N-1 solved, the inert one closed by `1 - sum` (§19);
+§86's mass-weighted equations, its boundedness clip and its ledger, exactly as
+§133.11's `Species` set runs them; the mixture density (133.19)-(133.20), the
+constraint (133.21) with the molar change of (133.26), and the sealed `p0` of
+(133.22). No reactor, no heat release, no `HRR`. Every solved `Y_k` and the
+inert member are written. Initial values are uniform; the boundary conditions
+are §137.7's (`fixedValue`, `inletOutlet`, `zeroGradient` and §120.1's
+`fixedProfile`), through the reacting route's own field lowering.
+
+**The keys.**
+
+| key | meaning |
+|---|---|
+| `species.W` | name -> molar mass in kg/mol, for every member the inert included, unless `species.thermo` carries it |
+| `species.thermo` | a CHEMKIN thermo file relative to the case, read only for the `molar_mass` of the members `species.W` does not state, with the call `LoweredChem::load` makes (`P_ATM`, the standard element table) |
+| `species.transport.D` | name -> molecular diffusivity in m2/s of a solved member |
+| `species.transport.Sc` | name -> Schmidt number of a solved member, `D = nu/Sc` with `physics.fluid.nu` |
+| `species.transport.Sct` | the turbulent Schmidt number, §19's 0.7 when absent |
+
+**The route** (`case_chem::lower_species_route`, the JSONC entry point;
+`lower_blocks` keeps its signature and its result for every input it took
+before, and the dictionary route and `tests/case_chem.rs` call it):
+
+| `species` | `chemistry` | `combustion` | result |
+|---|---|---|---|
+| absent | any | any | as before (`chemistry` or `combustion` without `species` refused, else nothing) |
+| present | present | any | reacting (§133.11), as before; `W`, `thermo`, `D` and `Sc` refused |
+| present | absent | present | refused (`combustion`) |
+| present | absent | absent | the mixture, `LoweredCase::mixture` (with `physics.compressible`, refused) |
+
+A dust case skips the lowering (§157.4). `LoweredCase::refuse_chemistry`
+refuses a mixture as it refuses a reacting case, so every other driver refuses
+it through `common::load_case`.
+
+**Decided by recommendation (2026-12-18).**
+
+1. *The lowering seam.* `lower_blocks` is unchanged for every input it
+   accepted; `lower_species_route` dispatches by the table above and returns
+   `SpeciesRoute`. The names, inert, initial, patch and field checks are one
+   code path for both routes; only the transport differs.
+2. *One spelling per meaning.* On the mixture route `transport.Le` is refused
+   (`Sc_k = Pr Le_k` gives the same `D = nu/(Pr Le)`), and so is
+   `transport.model` (mixture-averaged diffusion is T20-SPC-06). On the
+   reacting route `W`, `thermo`, `D` and `Sc` are refused, because they would
+   be read and ignored.
+3. *W.* Each member's `W` has exactly one source, `species.W` or the
+   `species.thermo` record; both, or neither, is refused. The band is
+   `1e-3 <= W < 1` kg/mol: a `W >= 1` is almost surely g/mol (ammonia is
+   0.017031).
+4. *cp.* The case's single constant `cp` (`GasProperties.cp`, 1006 J/(kg K)
+   on the JSONC route) is every member's. No NASA `cp`, no
+   `SpeciesEnthalpy`, no meters, no enthalpy diffusion. With equal `cp_k`,
+   (133.17)'s `sum_k cp_k j_k . grad T` vanishes identically because
+   `sum_k j_k = 0`, and (133.18) gives `cp`. *Stated limitation:* a member
+   whose real `cp` differs (NH3's is about twice air's) mixes to the wrong
+   adiabatic temperature; a per-member `cp` is left for later.
+5. *The molar change.* (133.24) without its reaction half, with the
+   conductance the species equation assembles - (133.26) below. The reacting
+   route stays laminar-only in (133.24) (§133.11); it is not changed.
+6. *Composition buoyancy.* The `densityRatio` body force reads `T` only
+   (§121.7). Until T20-SPC-02 a non-zero gravity is refused when any solved
+   member's `W` differs from the inert member's (an exact compare); an
+   equal-`W` tracer runs under gravity.
+7. *The example* is `cases/nh3PuffBox.jsonc` at the top level, where the
+   shipped-case scan reads it.
+
+**The molar change.** Per solved member and cell,
+
+```
+S_k,P = (1/V_P) Σ_f rho_f (D_k + nu_t,f/Sc_t) |S_f| snGrad(Y_k)_f                               (133.26)
+```
+
+`rho_f` interpolated linearly, `D_k + nu_t,f/Sc_t` `turbulence::face_diffusivity`
+on the member's own `ScalarTransport` coefficients (`alpha_laminar(nu)`,
+`r_prt()`) - the arguments `Reacting::budget` uses to rebuild the equation's
+boundary flux - the uncorrected `snGrad` and `fvc::div` of the face flux. It is
+(133.24)'s diffusion half with the face conductance the mass-weighted
+equation itself assembles, so the constraint and the species equation diffuse
+by one flux, the turbulent part included. `GasState::set_molar_change` forms
+(133.21)'s `Σ_k (1/W_k - 1/W_N) S_k` from it.
+
+**One step, in this order** (§133.11's, with the split step and its
+registrations removed): open the step from the second on (`Simple`, `T`'s and
+`p0`'s levels, then `Species::begin_time_step`, the members' one owner of
+their levels, SPEC-LIT 13.3); the members' `inletOutlet` faces; `rho` by
+(133.19)-(133.20); `EnergySources::clear`, then (133.26) into the molar change,
+ahead of `-heaterPower`, the thermostat and the case's sources;
+`Energy::update_target_divergence`, `Simple::correct_outer_low_mach`,
+`Energy::correct`; the species equations on the new flux; transient,
+`GasState::advance_p0_mixture`.
+
+**Refused by name.** At lowering (key, `§133.13` in the message): R1-R4
+`species.W`, `species.thermo`, `species.transport.D`/`.Sc` beside a chemistry
+block; R5 `combustion` without chemistry; R6 `species` with
+`physics.compressible`; R7-R9 a `species.W` name outside `names`, a value that
+is not finite and positive, a value outside `[0.001, 1)`; R10
+`species.transport.Le`; R11 `species.transport.model`; R12 a member with no
+molar mass; R13 a member in both `species.W` and `species.thermo` (in
+`LoweredMixture::molar_masses`); R14 a solved member with neither `D` nor
+`Sc`; R15 both; R16 either on the inert member; R17 a value that is not finite
+and positive; R18 `parcels` beside a mixture. In the driver
+(`lowmach_mix::refuse_settings`, before a field is set up, in this order): D1
+a steady run (`species`); D2 a `ddt` other than Euler; D3 a checkpoint
+(`restart`); D4 a moving mesh (`motion`); D5 non-zero `physics.gravity` with
+members of different `W`; D6 a member named like a field the run writes
+(`species.names`).
+
+**The seams.** Composition buoyancy is T20-SPC-02; volume sources, initial
+regions, time-varying inlets, steady runs and restarts are T20-SPC-03; the
+gates through the driver are T20-SPC-04; the NH3 site guidance is T20-SPC-05;
+mixture-averaged `D` is T20-SPC-06.
+
+**The 1-D gate.** A unit step of an equal-`W` tracer (`D` 0.01 m2/s, so the
+density is constant and the molar change exactly zero) enters a duct of 100
+cells over 1 m at `U` 0.1 m/s; 200 steps of 0.01 s to `t` = 2 s. The closed form
+is Ogata & Banks's step into a semi-infinite column,
+
+```
+C(x, t; D) = 1/2 [ erfc((x - U t)/(2 sqrt(D t))) + exp(U x/D) erfc((x + U t)/(2 sqrt(D t))) ]   (133.27)
+```
+
+(A. Ogata and R. B. Banks, *A solution of the differential equation of
+longitudinal dispersion in porous media*, U.S. Geological Survey Professional
+Paper 411-A (1961), a US-Government work, public domain), evaluated with A&S
+7.1.26's `erfc` (`dust::progress::erfc`), whose error at these points is at
+most 6.8e-6. *DERIVED here, cited to no paper:* the implicit-Euler upwind row
+`(Y_i - Y_i°)/Δt + U (Y_i - Y_(i-1))/Δx = D (Y_(i+1) - 2 Y_i + Y_(i-1))/Δx²`,
+Taylor-expanded about `(x_i, t^(n+1))`, is `Y_t + U Y_x = (D + U Δx/2) Y_xx +
+(Δt/2) Y_tt + ...`; with `Y_tt = U² Y_xx + O(D)` from the leading-order equation
+the scheme solves
+
+```
+Y_t + U Y_x = (D + D_num) Y_xx,      D_num = U Δx/2 + U² Δt/2                                     (133.28)
+```
+
+to leading order, `D_num` = 5.5e-4 m2/s here. The gate's error against
+(133.27) at `D` is therefore bounded by the lead `max_i |C(x_i, t; D + D_num) -
+C(x_i, t; D)|`, and the run must sit closer to `C(D + D_num)` than to `C(D)`.
+The host twin is the same discrete equations in f64 (implicit Euler, upwind,
+the Dirichlet inlet face at half a cell, zero-gradient outflow, the Thomas
+algorithm), the exact check of the driver.
+
+**Gates, measured 2026-12-18 (both builds, `lowmach_mix::tests`, bin tests of
+`ofgpu-lowmach`; `io::case_chem::tests`).**
+
+| test | what | expected | class | measured |
+|---|---|---|---|---|
+| `case_chem_mixture_lowers` | the three-member mixture's every key read back bit for bit; `D` and `Sc` per member; `Sct` and its default; `molar_masses` from `W` and from a thermo file (the `ThermoSet::read_chemkin` value, bitwise); `refuse_chemistry` names `species` and §133.13 | exact | D | passes, both builds |
+| `case_chem_mixture_refusals` | R1-R18, each naming its key and §133.13 | refused | D | passes, both builds |
+| `mixture_duct_step_matches_ogata_banks` | (a) every cell against the host twin; (b) against (133.27): `L∞ <= 1.25 lead`, `max \|Y - C(D + D_num)\| <= 0.4 lead`, RMS `<= 6.5e-3`; (c) `Y` in [0, 1], `\|Y + Y_AIR - 1\|`, `rho` against air's `p0 W/(R T)` | (a) `1e-9`, `2e-4` single; (c) `1e-15`/`1e-12`, `1e-7`/`1e-6` single | R | f64: (a) 8.3e-12; (b) `L∞` 8.92e-3 at x 0.435 against the lead 1.016e-2 (`D_num` 5.5e-4), `max \|Y - C(D + D_num)\|` 2.67e-3, RMS 4.61e-3; (c) closure 0, `rho` 5.7e-16. Single: (a) 1.75e-5; (b) 8.93e-3, 2.68e-3, 4.62e-3; closure 3.0e-8; **`rho` MISSED**, rel 3.1e-6 against 1e-6, printed and not asserted |
+| `mixture_density_is_the_mixture_eos` | 30 % NH3 in air, uniform, 20 steps: every `rho` against `p0/(R T (1/W_AIR + 0.3 (1/W_NH3 - 1/W_AIR)))` = 0.9722299042771855; NH3 and `Ux` unmoved | `1e-10`, `2e-6` single | R | f64 rel 1.7e-15 (NH3 5.6e-16, `Ux` 2.8e-17); single 1.2e-7 (NH3 1.0e-7, `Ux` 2.4e-8) |
+| `shipped_nh3_puff_box_runs` | `cases/nh3PuffBox.jsonc`, 10 steps: finite, `NH3`/`AIR` and no `HRR`, the closure, ammonia entering, `rho` between pure NH3's and pure air's | as stated | D | passes, max NH3 0.114, closure 0 (f64) and 3.0e-8 (single); single **MISSED** the band's 1e-6 slack by rel 9.8e-9 (one air cell's `rho` just above pure air's), printed and not asserted. The full 400 steps to `t` = 4 s take 36 s (f64) |
+| `mixture_refusals_name_the_setting` | D1-D6 by name; an equal-`W` tracer runs 2 steps under gravity; `common::load_case` refuses the case naming `species` and `ofgpu-lowmach` | refused | D | all six and the loader, both builds; the tracer runs under gravity |
+
+Labels: (133.26)-(133.28).
 
 ---
 
@@ -54128,7 +54297,18 @@ from a running model's `mixing_rate()`, for the driver. Then:
   on it.
 
 CHR-12b replaces the refusal on `ofgpu-lowmach`'s path for a JSONC case
-(§133.11); the dictionary route stays refused. The dust model's `combustion.model` `FSC`/`TFC` keys
+(§133.11); the dictionary route stays refused.
+
+**The non-reacting route (T20-SPC-01).** On the JSONC route a `species`
+block with no `chemistry` and no `combustion` block is no longer refused:
+`case_chem::lower_species_route`, the JSONC entry point, lowers it onto a
+`LoweredMixture` in `LoweredCase::mixture` (§133.13), which only
+`ofgpu-lowmach` runs; `refuse_chemistry` refuses it in every other driver.
+The sentence above, "A `species` block without `chemistry` is refused", now
+holds for `lower_blocks` and so for the dictionary route only. `species.W`,
+`species.thermo`, `species.transport.D` and `species.transport.Sc` belong to
+that route and are refused beside a chemistry block; `combustion` without
+`chemistry` is refused on both. The dust model's `combustion.model` `FSC`/`TFC` keys
 and its `dust` block lower in `src/io/case_dust.rs` instead (§157.7, DST-06). A case without the
 three blocks lowers, serialises and runs exactly as before.
 `docs/schema/case-1.json` is regenerated (§137.2).

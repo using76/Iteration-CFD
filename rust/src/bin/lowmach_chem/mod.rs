@@ -236,7 +236,7 @@ pub struct Reacting<'m> {
 /// `calculated` for every patch whose type names a value rule, so a field
 /// without its own boundary conditions (the inert remainder, `HRR`) is
 /// written with the constraint patches kept.
-fn calculated_seed(raw: &RawScalarField) -> RawScalarField {
+pub(crate) fn calculated_seed(raw: &RawScalarField) -> RawScalarField {
     let mut out = raw.types_only();
     for spec in out.boundary.values_mut() {
         if matches!(

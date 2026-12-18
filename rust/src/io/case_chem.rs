@@ -24,9 +24,16 @@
 //! dictionary route, refuses one by name ([`refuse_chemistry_case`]), the
 //! CHR-25 parcels seam's shape.
 //!
+//! A JSONC `species` block with no `chemistry` and no `combustion` block is
+//! the non-reacting mixture route (T20-SPC-01, SPEC-LIT §133.13):
+//! [`lower_species_route`] lowers it onto a [`LoweredMixture`] (each member's
+//! molar mass through `species.W` or `species.thermo`, each solved member's
+//! `D` or `Sc`), which only `ofgpu-lowmach` runs.
+//!
 //! Written from:
 //!   ofgpu SPEC-LIT.md §137.2 - the three tables and their refusals
 //!   ofgpu SPEC-LIT.md §137.7 - the as-built rules of this file
+//!   ofgpu SPEC-LIT.md §133.13 - the non-reacting mixture route
 //!   ofgpu SPEC-LIT.md §134.1-§134.4 - the closures' keys and the
 //!     combinations refused against `MixingRate` (`src/models/coupled.rs`)
 //!   ofgpu SPEC-LIT.md §128, §129, §132.8, §133.4, §19 - the thermo set, the
@@ -89,6 +96,18 @@ pub struct JsonSpecies {
     /// Ordered, first-match-wins, as `patches[]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patches: Vec<JsonSpeciesPatch>,
+    /// name -> molar mass in kg/mol, for a non-reacting case (SPEC-LIT
+    /// §133.13): every member, the inert one included, unless species.thermo
+    /// carries it. Refused beside a chemistry block, whose thermo carries
+    /// every member's.
+    #[serde(rename = "W", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub w: BTreeMap<String, f64>,
+    /// A CHEMKIN thermo file, relative to the case, read only for the molar
+    /// mass of the members species.W does not state (a non-reacting case,
+    /// SPEC-LIT §133.13). Refused beside a chemistry block, which names its
+    /// own.
+    #[serde(rename = "thermo", default, skip_serializing_if = "Option::is_none")]
+    pub thermo: Option<String>,
 }
 
 /// `species.transport`.
@@ -104,6 +123,15 @@ pub struct JsonSpeciesTransport {
     /// The turbulent Schmidt number; SPEC-LIT §19's 0.7 when absent.
     #[serde(rename = "Sct", default, skip_serializing_if = "Option::is_none")]
     pub sct: Option<f64>,
+    /// name -> molecular diffusivity in m2/s of a solved member, for a
+    /// non-reacting case (SPEC-LIT §133.13). Each solved member states D or
+    /// Sc, exactly one; the inert one states neither.
+    #[serde(rename = "D", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub d: BTreeMap<String, f64>,
+    /// name -> Schmidt number of a solved member, for a non-reacting case:
+    /// D = nu/Sc with physics.fluid.nu (SPEC-LIT §133.13).
+    #[serde(rename = "Sc", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sc: BTreeMap<String, f64>,
 }
 
 /// One `species.patches[]` rule: the mass-fraction condition of each named
@@ -351,6 +379,58 @@ pub struct LoweredChem {
     pub combustion: LoweredCombustion,
 }
 
+/// A solved member's molecular diffusivity as the case stated it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MemberDiffusivity {
+    /// `species.transport.D`, m2/s.
+    D(f64),
+    /// `species.transport.Sc`: `D = nu/Sc`.
+    Sc(f64),
+}
+
+impl MemberDiffusivity {
+    /// D in m2/s: the stated D, or nu/Sc (one division, `nu / sc`).
+    pub fn d(self, nu: f64) -> f64 {
+        match self {
+            Self::D(d) => d,
+            Self::Sc(sc) => nu / sc,
+        }
+    }
+}
+
+/// SPEC-LIT §133.13: a non-reacting species case, lowered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoweredMixture {
+    /// Every member, the inert one included, in the case's order.
+    pub names: Vec<String>,
+    pub inert: String,
+    /// `species.W` as stated (validated), kg/mol.
+    pub w: BTreeMap<String, f64>,
+    /// `species.thermo`, relative to the case.
+    pub thermo: Option<String>,
+    /// One per SOLVED member, in [`Self::names`] order without the inert.
+    pub diffusivity: Vec<MemberDiffusivity>,
+    /// `transport.Sct`, else §19's default.
+    pub sct: f64,
+    /// One field per solved member, built exactly as [`LoweredSpecies::fields`].
+    pub fields: Vec<LoweredScalarField>,
+}
+
+/// Every member's W in kg/mol, in the shape `GasMixture::new` takes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberMasses {
+    pub solved: Vec<(String, f64)>,
+    pub inert: (String, f64),
+}
+
+/// What a JSONC case's three blocks lower to (SPEC-LIT §133.13).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SpeciesRoute {
+    None,
+    Reacting(LoweredChem),
+    Mixture(LoweredMixture),
+}
+
 /// [`MixingRate`]'s four arms, by name: what the case's turbulence model
 /// gives a closure (§134.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -412,9 +492,10 @@ impl MixingKind {
 pub fn refuse_chemistry_case(source: &str) -> Error {
     Error::Refused(format!(
         "{source}: this case states species, chemistry or combustion, which this driver does \
-         not run; ofgpu-lowmach runs a reacting JSONC case (CHR-12b, SPEC-LIT §133.11), and no driver runs \
-         one from a case directory yet, so it is refused rather than run without its chemistry \
-         {TAG}"
+         not run; ofgpu-lowmach runs a JSONC case's species, reacting with a chemistry block \
+         (CHR-12b, SPEC-LIT §133.11) or non-reacting without one (T20-SPC-01, SPEC-LIT §133.13), \
+         and no driver runs one from a case directory yet, so it is refused rather than run \
+         without its species {TAG}"
     ))
 }
 
@@ -499,6 +580,7 @@ pub fn lower_blocks(
             "absent; a species block needs chemistry.mechanism and chemistry.thermo",
         ));
     };
+    refuse_mixture_keys(sp)?;
     let chemistry = lower_chemistry(ch)?;
     let combustion = match combustion {
         Some(c) => lower_combustion(c, mixing)?,
@@ -507,7 +589,275 @@ pub fn lower_blocks(
     Ok(Some(LoweredChem { species, chemistry, combustion }))
 }
 
+/// SPEC-LIT §133.13 (R1-R4): the mixture route's keys beside a chemistry
+/// block, where they would be read and ignored.
+fn refuse_mixture_keys(sp: &JsonSpecies) -> Result<()> {
+    if !sp.w.is_empty() {
+        return Err(refused(
+            "species.W",
+            "stated beside a chemistry block; a reacting case takes every member's molar mass \
+             from chemistry.thermo (SPEC-LIT §133.11), so this would be read and ignored; W \
+             belongs to a non-reacting case (SPEC-LIT §133.13)",
+        ));
+    }
+    if sp.thermo.is_some() {
+        return Err(refused(
+            "species.thermo",
+            "stated beside a chemistry block, which names its own thermo file in \
+             chemistry.thermo; species.thermo belongs to a non-reacting case (SPEC-LIT §133.13)",
+        ));
+    }
+    if let Some(t) = &sp.transport {
+        for (key, set) in [("species.transport.D", !t.d.is_empty()), ("species.transport.Sc", !t.sc.is_empty())] {
+            if set {
+                return Err(refused(
+                    key,
+                    "stated beside a chemistry block; a reacting case's diffusivity is the Lewis \
+                     route D = nu/(Pr Le) (SPEC-LIT §133.4, §133.11): state species.transport.Le \
+                     instead (SPEC-LIT §133.13)",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// SPEC-LIT §137.7 / §133.13: the JSONC entry point. A `species` block
+/// without `chemistry` and `combustion` lowers to the non-reacting mixture;
+/// every other input takes [`lower_blocks`] unchanged.
+pub fn lower_species_route(
+    blocks: ChemBlocks<'_>,
+    mixing: Option<MixingKind>,
+    compressible: bool,
+    boundary: Option<(&[String], &[JsonPatchRule])>,
+) -> Result<SpeciesRoute> {
+    if let ChemBlocks { species: Some(sp), chemistry: None, combustion } = blocks {
+        if combustion.is_some() {
+            return Err(refused(
+                "combustion",
+                "stated without a chemistry block: a closure reacts a reacting case's species \
+                 (SPEC-LIT §133.11); a non-reacting species case states neither block (SPEC-LIT \
+                 §133.13)",
+            ));
+        }
+        if compressible {
+            return Err(refused(
+                "species",
+                "stated with physics.compressible; ofgpu-compressible transports no species, and \
+                 ofgpu-lowmach carries a species case, reacting or not (SPEC-LIT §133.11, §133.13)",
+            ));
+        }
+        return lower_mixture(sp, boundary).map(SpeciesRoute::Mixture);
+    }
+    Ok(match lower_blocks(blocks, mixing, compressible, boundary)? {
+        Some(c) => SpeciesRoute::Reacting(c),
+        None => SpeciesRoute::None,
+    })
+}
+
+/// SPEC-LIT §133.13: a `species` block without chemistry. The names, inert,
+/// initial values and patches take the reacting route's checks; the molar
+/// masses and the diffusivities are this route's own.
+fn lower_mixture(sp: &JsonSpecies, boundary: Option<(&[String], &[JsonPatchRule])>) -> Result<LoweredMixture> {
+    let inert = species_inert(sp)?;
+    let names = &sp.names;
+    for (n, &v) in &sp.w {
+        let key = format!("species.W.{n}");
+        if !names.contains(n) {
+            return Err(refused(
+                "species.W",
+                &format!("\"{n}\" is not one of species.names {names:?} (SPEC-LIT §133.13)"),
+            ));
+        }
+        if !(v.is_finite() && v > 0.0) {
+            return Err(refused(&key, &format!("{v} is not a finite number above zero (SPEC-LIT §133.13)")));
+        }
+        if !(1e-3..1.0).contains(&v) {
+            return Err(refused(
+                &key,
+                &format!(
+                    "{v} is outside [0.001, 1) kg/mol; a molar mass is stated in kg/mol, not g/mol \
+                     (ammonia is 0.017031) (SPEC-LIT §133.13)"
+                ),
+            ));
+        }
+    }
+    if sp.thermo.is_none() {
+        if let Some(n) = names.iter().find(|n| !sp.w.contains_key(*n)) {
+            return Err(refused(
+                "species.W",
+                &format!(
+                    "\"{n}\" has no molar mass; state it in species.W or name a species.thermo file \
+                     carrying it (SPEC-LIT §133.13)"
+                ),
+            ));
+        }
+    }
+    let empty = JsonSpeciesTransport {
+        model: None,
+        le: BTreeMap::new(),
+        sct: None,
+        d: BTreeMap::new(),
+        sc: BTreeMap::new(),
+    };
+    let t = sp.transport.as_ref().unwrap_or(&empty);
+    if !t.le.is_empty() {
+        return Err(refused(
+            "species.transport.Le",
+            "the Lewis route belongs to a reacting case; a non-reacting case states each solved \
+             member's Sc (Sc = Pr Le gives the same D = nu/(Pr Le)) or D (SPEC-LIT §133.13)",
+        ));
+    }
+    if t.model.is_some() {
+        return Err(refused(
+            "species.transport.model",
+            "a non-reacting case has one diffusion model, a constant D per member; mixture-averaged \
+             diffusion is planned (T20-SPC-06) (SPEC-LIT §133.13)",
+        ));
+    }
+    for (key, map) in [("species.transport.D", &t.d), ("species.transport.Sc", &t.sc)] {
+        for (n, &v) in map {
+            if !names.contains(n) {
+                return Err(refused(
+                    key,
+                    &format!("\"{n}\" is not one of species.names {names:?} (SPEC-LIT §133.13)"),
+                ));
+            }
+            if *n == inert {
+                return Err(refused(
+                    key,
+                    &format!(
+                        "\"{n}\" is the inert member, closed by 1 - sum, so it has no equation to \
+                         diffuse in (SPEC-LIT §133.13)"
+                    ),
+                ));
+            }
+            if !(v.is_finite() && v > 0.0) {
+                return Err(refused(
+                    &format!("{key}.{n}"),
+                    &format!("{v} is not a finite number above zero (SPEC-LIT §133.13)"),
+                ));
+            }
+        }
+    }
+    let mut diffusivity = Vec::with_capacity(names.len() - 1);
+    for n in names.iter().filter(|n| **n != inert) {
+        diffusivity.push(match (t.d.get(n), t.sc.get(n)) {
+            (Some(&d), None) => MemberDiffusivity::D(d),
+            (None, Some(&sc)) => MemberDiffusivity::Sc(sc),
+            (Some(_), Some(_)) => {
+                return Err(refused(
+                    "species.transport.D",
+                    &format!(
+                        "\"{n}\" is in both species.transport.D and species.transport.Sc; state \
+                         one (SPEC-LIT §133.13)"
+                    ),
+                ))
+            }
+            (None, None) => {
+                return Err(refused(
+                    "species.transport",
+                    &format!(
+                        "the solved member \"{n}\" states neither D nor Sc; a non-reacting case \
+                         states one of them for every solved member (SPEC-LIT §133.13)"
+                    ),
+                ))
+            }
+        });
+    }
+    let sct = match t.sct {
+        Some(v) => positive("species.transport.Sct", v)?,
+        // §19's default, the reacting route's own value in both builds.
+        None => f64::from(crate::species::SpeciesCoeffs::default().sc_t),
+    };
+    let fields = species_fields(sp, &inert, boundary)?;
+    Ok(LoweredMixture {
+        names: names.clone(),
+        inert,
+        w: sp.w.clone(),
+        thermo: sp.thermo.clone(),
+        diffusivity,
+        sct,
+        fields,
+    })
+}
+
+impl LoweredMixture {
+    /// Every member's molar mass in kg/mol, from `species.W` or, for the
+    /// members it does not state, from the `species.thermo` file (relative to
+    /// `base`, read as [`LoweredChem::load`] reads `chemistry.thermo`). A
+    /// member in both, or in neither, is refused (SPEC-LIT §133.13).
+    pub fn molar_masses(&self, base: &Path) -> Result<MemberMasses> {
+        let set = match &self.thermo {
+            Some(f) => {
+                let tp = base.join(f);
+                let set = ThermoSet::read_chemkin(
+                    &read_text("species.thermo", &tp)?,
+                    &tp.display().to_string(),
+                    P_ATM,
+                    &ElementTable::standard(),
+                )
+                .map_err(|e| keyed("species.thermo", e))?;
+                Some((set, tp))
+            }
+            None => None,
+        };
+        let mut solved = Vec::with_capacity(self.names.len() - 1);
+        let mut inert = None;
+        for n in &self.names {
+            let rec = set.as_ref().and_then(|(s, tp)| s.index_of(n).map(|i| (s.species()[i].molar_mass, tp)));
+            let w = match (self.w.get(n), rec) {
+                (Some(_), Some((_, tp))) => {
+                    return Err(refused(
+                        "species.W",
+                        &format!(
+                            "\"{n}\" is stated in species.W and carried by the thermo file {}; one \
+                             source per member (SPEC-LIT §133.13)",
+                            tp.display()
+                        ),
+                    ))
+                }
+                (Some(&w), None) => w,
+                (None, Some((w, _))) => w,
+                (None, None) => {
+                    return Err(refused(
+                        "species.W",
+                        &format!(
+                            "\"{n}\" has no molar mass; state it in species.W or name a \
+                             species.thermo file carrying it (SPEC-LIT §133.13)"
+                        ),
+                    ))
+                }
+            };
+            if *n == self.inert {
+                inert = Some((n.clone(), w));
+            } else {
+                solved.push((n.clone(), w));
+            }
+        }
+        let inert = inert.ok_or_else(|| Error::Config("molar_masses: no inert member".into()))?;
+        Ok(MemberMasses { solved, inert })
+    }
+}
+
 fn lower_species(sp: &JsonSpecies, boundary: Option<(&[String], &[JsonPatchRule])>) -> Result<LoweredSpecies> {
+    let inert = species_inert(sp)?;
+    let (le, sct) = lewis_transport(sp)?;
+    let fields = species_fields(sp, &inert, boundary)?;
+    Ok(LoweredSpecies { names: sp.names.clone(), inert, le, sct, fields })
+}
+
+/// `"n"` is one of `names`, or the refusal naming `key`.
+fn named(names: &[String], key: &str, n: &str) -> Result<()> {
+    if names.iter().any(|m| m == n) {
+        Ok(())
+    } else {
+        Err(refused(key, &format!("\"{n}\" is not one of species.names {names:?}")))
+    }
+}
+
+/// `species.names` and `species.inert`, both routes (§137.7): the inert name.
+fn species_inert(sp: &JsonSpecies) -> Result<String> {
     let names = &sp.names;
     if names.len() < 2 {
         return Err(refused(
@@ -532,15 +882,14 @@ fn lower_species(sp: &JsonSpecies, boundary: Option<(&[String], &[JsonPatchRule]
     if !names.contains(&inert) {
         return Err(refused("species.inert", &format!("\"{inert}\" is not one of species.names {names:?}")));
     }
-    let named = |key: &str, n: &str| -> Result<()> {
-        if names.iter().any(|m| m == n) {
-            Ok(())
-        } else {
-            Err(refused(key, &format!("\"{n}\" is not one of species.names {names:?}")))
-        }
-    };
+    Ok(inert)
+}
 
-    // ---- transport: the Lewis route (§133.4) -----------------------------
+/// The reacting route's transport: the Lewis route (§133.4), `Le` per entry
+/// of `species.names` and `Sct`.
+fn lewis_transport(sp: &JsonSpecies) -> Result<(Vec<f64>, f64)> {
+    let names = &sp.names;
+    let named = |key: &str, n: &str| named(names, key, n);
     let mut le = vec![1.0f64; names.len()];
     let mut sct = f64::from(crate::species::SpeciesCoeffs::default().sc_t);
     if let Some(t) = &sp.transport {
@@ -571,8 +920,19 @@ fn lower_species(sp: &JsonSpecies, boundary: Option<(&[String], &[JsonPatchRule]
             sct = positive("species.transport.Sct", v)?;
         }
     }
+    Ok((le, sct))
+}
 
-    // ---- fields: the JSONC route only ------------------------------------
+/// Each solved species' field, both routes' rules: the JSONC route builds
+/// one per solved member from `initial` and `patches`; the dictionary route
+/// (`boundary` `None`) builds none, its fields being the case's `0/` files.
+fn species_fields(
+    sp: &JsonSpecies,
+    inert: &str,
+    boundary: Option<(&[String], &[JsonPatchRule])>,
+) -> Result<Vec<LoweredScalarField>> {
+    let names = &sp.names;
+    let named = |key: &str, n: &str| named(names, key, n);
     let mut fields = Vec::new();
     if let Some((patch_names, rules)) = boundary {
         for (n, v) in &sp.initial {
@@ -674,7 +1034,7 @@ fn lower_species(sp: &JsonSpecies, boundary: Option<(&[String], &[JsonPatchRule]
             "the dictionary route's fields are the case's 0/ files",
         ));
     }
-    Ok(LoweredSpecies { names: names.clone(), inert, le, sct, fields })
+    Ok(fields)
 }
 
 /// One solved species' condition on one patch: the first matching
@@ -1607,5 +1967,167 @@ mod tests {
         let dir = temp_case("missing", &[]);
         assert!(matches!(ok.load(&dir), Err(Error::Config(m)) if m.contains("chemistry.thermo")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SPEC-LIT §133.13's fixture: a non-reacting three-member set on
+    /// [`case_text`]'s boundary (`inlet` is an inlet, so both solved
+    /// members state a condition there).
+    const MIX: &str = r#""species": { "names": ["NH3", "H2O", "AIR"], "inert": "AIR",
+        "W": { "NH3": 0.017031, "H2O": 0.018015, "AIR": 0.0289647 },
+        "transport": { "D": { "NH3": 2.0e-5 }, "Sc": { "H2O": 0.6 }, "Sct": 0.9 },
+        "initial": { "NH3": 0.1, "H2O": 0.0 },
+        "patches": [ { "match": "inlet", "Y": { "NH3": { "type": "fixedValue", "value": 1.0 },
+            "H2O": { "type": "zeroGradient" } } } ] }"#;
+
+    /// [`MIX`] with one edit, lowered through the JSONC route.
+    fn mixed(from: &str, to: &str) -> Result<LoweredCase> {
+        assert!(MIX.contains(from), "the fixture holds {from}");
+        lower(&format!(",{}", MIX.replace(from, to)))
+    }
+
+    /// A refusal naming `key` and §133.13.
+    fn refuses13<T>(r: Result<T>, key: &str) {
+        match r {
+            Err(Error::Refused(m)) => {
+                assert!(m.contains(key) && m.contains("133.13"), "the refusal does not name {key} and 133.13: {m}")
+            }
+            Err(e) => panic!("{key}: expected a refusal, got {e:?}"),
+            Ok(_) => panic!("{key}: expected a refusal, got Ok"),
+        }
+    }
+
+    /// A thermo file holding NH3 and H2O, for `species.thermo`.
+    fn mix_thermo() -> String {
+        format!(
+            "THERMO ALL\n   200.000  1000.000  6000.000\n{}{}END\n",
+            record("NH3", &[("N", 1), ("H", 3)]),
+            record("H2O", &[("H", 2), ("O", 1)])
+        )
+    }
+
+    /// SPEC-LIT §133.13 `case_chem_mixture_lowers`: a species block without
+    /// chemistry lowers to the mixture; every key is read back bit for bit;
+    /// `W` resolves from the case or from `species.thermo`.
+    #[test]
+    fn case_chem_mixture_lowers() {
+        let l = lower(&format!(",{MIX}")).expect("the mixture case lowers");
+        assert!(l.chem.is_none(), "no chemistry block, no reacting case");
+        let x = l.mixture.clone().expect("the mixture lowers");
+        assert_eq!(x.names, ["NH3", "H2O", "AIR"]);
+        assert_eq!(x.inert, "AIR");
+        let w: Vec<(&str, u64)> = x.w.iter().map(|(n, v)| (n.as_str(), v.to_bits())).collect();
+        assert_eq!(
+            w,
+            [("AIR", 0.0289647f64.to_bits()), ("H2O", 0.018015f64.to_bits()), ("NH3", 0.017031f64.to_bits())]
+        );
+        assert_eq!(x.thermo, None);
+        assert_eq!(x.diffusivity, [MemberDiffusivity::D(2.0e-5), MemberDiffusivity::Sc(0.6)]);
+        assert_eq!(x.sct, 0.9);
+        let names: Vec<&str> = x.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["NH3", "H2O"], "one field per solved member, in order");
+        assert_eq!(x.fields[0].internal_uniform, 0.1 as Scalar);
+        assert_eq!(x.fields[0].boundary["inlet"].type_name, "fixedValue");
+        assert_eq!(x.fields[0].boundary["inlet"].value, vec![1.0 as Scalar]);
+        assert_eq!(x.fields[1].boundary["inlet"].type_name, "zeroGradient");
+        assert_eq!(x.fields[0].boundary["outlet"].type_name, "inletOutlet", "the open default");
+        assert_eq!(MemberDiffusivity::Sc(0.6).d(1.5e-5).to_bits(), (1.5e-5f64 / 0.6).to_bits());
+        assert_eq!(MemberDiffusivity::D(2.0e-5).d(1.5e-5).to_bits(), 2.0e-5f64.to_bits());
+        let mm = x.molar_masses(&std::env::temp_dir()).expect("every member has W");
+        let bits = |v: &[(String, f64)]| -> Vec<(String, u64)> { v.iter().map(|(n, w)| (n.clone(), w.to_bits())).collect() };
+        assert_eq!(
+            bits(&mm.solved),
+            bits(&[("NH3".to_string(), 0.017031), ("H2O".to_string(), 0.018015)])
+        );
+        assert_eq!((mm.inert.0.as_str(), mm.inert.1.to_bits()), ("AIR", 0.0289647f64.to_bits()));
+        match l.refuse_chemistry() {
+            Err(Error::Refused(m)) => assert!(m.contains("species") && m.contains("133.13"), "{m}"),
+            other => panic!("every other driver refuses a mixture case: {other:?}"),
+        }
+        // Sct absent: §19's default.
+        let d = mixed(r#", "Sct": 0.9"#, "").unwrap().mixture.unwrap();
+        assert_eq!(d.sct, f64::from(crate::species::SpeciesCoeffs::default().sc_t));
+
+        // species.thermo carries the members species.W does not state.
+        let dir = temp_case("mixthermo", &[("therm.dat", &mix_thermo())]);
+        let t = mixed(
+            r#""W": { "NH3": 0.017031, "H2O": 0.018015, "AIR": 0.0289647 },"#,
+            r#""W": { "AIR": 0.0289647 }, "thermo": "therm.dat","#,
+        )
+        .unwrap()
+        .mixture
+        .unwrap();
+        assert_eq!(t.thermo.as_deref(), Some("therm.dat"));
+        let tm = t.molar_masses(&dir).expect("the thermo file carries NH3 and H2O");
+        let tp = dir.join("therm.dat");
+        let set = ThermoSet::read_chemkin(&mix_thermo(), &tp.display().to_string(), P_ATM, &ElementTable::standard()).unwrap();
+        let w_of = |n: &str| set.species()[set.index_of(n).unwrap()].molar_mass;
+        assert_eq!(tm.solved[0].0, "NH3");
+        assert_eq!(tm.solved[0].1.to_bits(), w_of("NH3").to_bits());
+        assert_eq!(tm.solved[1].1.to_bits(), w_of("H2O").to_bits());
+        assert_eq!(tm.inert.1.to_bits(), 0.0289647f64.to_bits());
+        println!("  [133.13] thermo W: NH3 {} H2O {} kg/mol", w_of("NH3"), w_of("H2O"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SPEC-LIT §133.13 `case_chem_mixture_refusals`: R1-R18, each naming its
+    /// key and §133.13.
+    #[test]
+    fn case_chem_mixture_refusals() {
+        let mix = Some(MixingKind::Epsilon);
+        // R1-R4: the mixture keys beside a chemistry block, through `lb` and
+        // through the JSONC route.
+        let inert = r#""inert": "N2","#;
+        let sct = r#""Sct": 0.9 }"#;
+        for (key, sp_edit, every_edit) in [
+            ("species.W", r#""inert": "N2", "W": { "N2": 0.028 },"#, (inert, r#""inert": "N2", "W": { "N2": 0.028 },"#)),
+            ("species.thermo", r#""inert": "N2", "thermo": "t.dat","#, (inert, r#""inert": "N2", "thermo": "t.dat","#)),
+            ("species.transport.D", r#""inert": "N2", "transport": { "D": { "H2": 1e-5 } },"#, (sct, r#""Sct": 0.9, "D": { "H2": 1e-5 } }"#)),
+            ("species.transport.Sc", r#""inert": "N2", "transport": { "Sc": { "H2": 0.7 } },"#, (sct, r#""Sct": 0.9, "Sc": { "H2": 0.7 } }"#)),
+        ] {
+            refuses13(lb(&SP.replace(inert, sp_edit), CH, "", mix), key);
+            refuses13(lower(&format!(",{}", EVERY.replace(every_edit.0, every_edit.1))), key);
+        }
+        // R5, R6: the route table.
+        refuses13(lower(&format!(r#",{MIX}, "combustion": {{ "model": "laminar" }}"#)), "combustion");
+        {
+            let spj: JsonSpecies = serde_json::from_str(&MIX["\"species\": ".len()..]).unwrap();
+            let b = ChemBlocks { species: Some(&spj), chemistry: None, combustion: None };
+            refuses13(lower_species_route(b, mix, true, None), "physics.compressible");
+        }
+        let w = r#""AIR": 0.0289647 }"#;
+        // R7-R9: species.W's entries.
+        refuses13(mixed(w, r#""AIR": 0.0289647, "XE": 0.02 }"#), "species.W");
+        refuses13(mixed(r#""NH3": 0.017031,"#, r#""NH3": 0.0,"#), "species.W");
+        refuses13(mixed(r#""NH3": 0.017031,"#, r#""NH3": -1.0,"#), "species.W");
+        refuses13(mixed(r#""NH3": 0.017031,"#, r#""NH3": 17.031,"#), "kg/mol");
+        refuses13(mixed(r#""NH3": 0.017031,"#, r#""NH3": 5e-4,"#), "species.W");
+        // R10, R11: the reacting route's transport keys.
+        refuses13(mixed(sct, r#""Sct": 0.9, "Le": { "NH3": 1.0 } }"#), "species.transport.Le");
+        refuses13(mixed(sct, r#""Sct": 0.9, "Le": { "NH3": 1.0 } }"#), "Sc");
+        refuses13(mixed(sct, r#""Sct": 0.9, "model": "lewis" }"#), "species.transport.model");
+        // R12, R13: one source of W per member.
+        refuses13(mixed(r#""NH3": 0.017031,"#, ""), "species.W");
+        let dir = temp_case("mixboth", &[("therm.dat", &mix_thermo())]);
+        let both = mixed(
+            r#""W": { "NH3": 0.017031, "H2O": 0.018015, "AIR": 0.0289647 },"#,
+            r#""W": { "NH3": 0.017031, "AIR": 0.0289647 }, "thermo": "therm.dat","#,
+        )
+        .unwrap()
+        .mixture
+        .unwrap();
+        refuses13(both.molar_masses(&dir), "species.W");
+        let _ = std::fs::remove_dir_all(&dir);
+        // R14-R17: D or Sc, exactly one per solved member.
+        refuses13(mixed(r#""D": { "NH3": 2.0e-5 }, "#, ""), "species.transport");
+        refuses13(mixed(r#""transport": { "D": { "NH3": 2.0e-5 }, "Sc": { "H2O": 0.6 }, "Sct": 0.9 },"#, ""), "species.transport");
+        refuses13(mixed(r#""Sc": { "H2O": 0.6 }"#, r#""Sc": { "H2O": 0.6, "NH3": 0.7 }"#), "species.transport.D");
+        refuses13(mixed(r#""D": { "NH3": 2.0e-5 }"#, r#""D": { "NH3": 2.0e-5, "AIR": 2.0e-5 }"#), "species.transport.D");
+        refuses13(mixed(r#""Sc": { "H2O": 0.6 }"#, r#""Sc": { "H2O": 0.6, "AIR": 0.7 }"#), "species.transport.Sc");
+        refuses13(mixed(r#""D": { "NH3": 2.0e-5 }"#, r#""D": { "NH3": 0.0 }"#), "species.transport.D");
+        refuses13(mixed(r#""Sc": { "H2O": 0.6 }"#, r#""Sc": { "H2O": -1.0 }"#), "species.transport.Sc");
+        // R18: parcels beside a mixture.
+        let parcels = r#", "parcels": { "capacity": 64,
+            "injectors": [ { "position": [0.5, 0.5, 0.5], "massFlow": 1e-6 } ] }"#;
+        refuses13(lower(&format!(",{MIX}{parcels}")), "parcels");
     }
 }
