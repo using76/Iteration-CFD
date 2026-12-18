@@ -4291,6 +4291,15 @@ fn run(c: &mut Checks) -> Result<()> {
     c.ran("check_ver01", r)?;
     c.leave_gate();
     }
+    // docs/19 4.3 - VER-02: the unsteady scalar convection-diffusion MMS,
+    // the observed temporal order per ddt scheme on the exact field of
+    // vv::mms, run live, in src/bin/validate_gates/ver02.rs.
+    if c.section("VER-02: unsteady scalar MMS, observed temporal order per ddt scheme (docs/19 4.3)") {
+    c.enter_gate(validate_gates::ver02::GATE);
+    let r = validate_gates::ver02::check_ver02(c, &gpu);
+    c.ran("check_ver02", r)?;
+    c.leave_gate();
+    }
 
     Ok(())
 }

@@ -192,3 +192,11 @@ pub(crate) mod dst_rembe;
 /// trigonometric field of `vv::mms`, run live on N = 16/32/64 at two
 /// diffusivities, with the result document of docs/19 8.
 pub(crate) mod ver01;
+
+/// docs/19 4.3, Gate VER-02: the unsteady scalar convection-diffusion MMS -
+/// the observed temporal order per ddt scheme on the exact trigonometric
+/// field of `vv::mms` (VER02_2D), one mesh N = 32, three step counts
+/// 20/40/80 to T = 0.5, the fourth series the library's BDF2 with its time
+/// levels and step counter advanced by the harness (docs/19 7-1), with the
+/// result document of docs/19 8.
+pub(crate) mod ver02;

@@ -102,28 +102,28 @@ pub(crate) enum Engine {
 }
 
 impl Engine {
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Engine::F64 => "f64",
             Engine::Single => "single",
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Engine::F64 => "f64 (double-precision build)",
             Engine::Single => "single (f32 build, --features single)",
         }
     }
 
-    fn style(self) -> &'static str {
+    pub(crate) fn style(self) -> &'static str {
         match self {
             Engine::F64 => "line",
             Engine::Single => "dots",
         }
     }
 
-    fn other(self) -> Self {
+    pub(crate) fn other(self) -> Self {
         match self {
             Engine::F64 => Engine::Single,
             Engine::Single => Engine::F64,
@@ -131,7 +131,7 @@ impl Engine {
     }
 
     /// The engine this binary was built as.
-    fn this() -> Self {
+    pub(crate) fn this() -> Self {
         if cfg!(feature = "single") {
             Engine::Single
         } else {
@@ -164,61 +164,61 @@ struct SeriesRun {
 /// `docs/vv/results/VER-01.json`, in the other session's key order - the
 /// declaration order here IS the file's key order.
 #[derive(Serialize, Deserialize)]
-struct Document {
-    section: String,
-    engines: Engines,
-    field: Option<()>,
-    charts: Vec<Chart>,
-    metrics: Vec<Metric>,
-    notes: Vec<String>,
+pub(crate) struct Document {
+    pub(crate) section: String,
+    pub(crate) engines: Engines,
+    pub(crate) field: Option<()>,
+    pub(crate) charts: Vec<Chart>,
+    pub(crate) metrics: Vec<Metric>,
+    pub(crate) notes: Vec<String>,
 }
 
 /// The two engines' status entries, `f64` first.
 #[derive(Serialize, Deserialize)]
-struct Engines {
+pub(crate) struct Engines {
     #[serde(rename = "f64")]
-    f64_: EngineEntry,
-    single: EngineEntry,
+    pub(crate) f64_: EngineEntry,
+    pub(crate) single: EngineEntry,
 }
 
 /// One engine's status.
 #[derive(Serialize, Deserialize, Clone)]
-struct EngineEntry {
-    label: String,
-    comparable: bool,
-    reason: String,
+pub(crate) struct EngineEntry {
+    pub(crate) label: String,
+    pub(crate) comparable: bool,
+    pub(crate) reason: String,
 }
 
 /// One log-log chart: the L2 error against h for one Gamma.
 #[derive(Serialize, Deserialize)]
-struct Chart {
-    title: String,
-    x_label: String,
-    y_label: String,
-    x_log: bool,
-    y_log: bool,
-    caption: String,
-    series: Vec<Series>,
+pub(crate) struct Chart {
+    pub(crate) title: String,
+    pub(crate) x_label: String,
+    pub(crate) y_label: String,
+    pub(crate) x_log: bool,
+    pub(crate) y_log: bool,
+    pub(crate) caption: String,
+    pub(crate) series: Vec<Series>,
 }
 
 /// One line of a chart.
 #[derive(Serialize, Deserialize, Clone)]
-struct Series {
-    label: String,
-    engine: String,
-    style: String,
-    x: Vec<f64>,
-    y: Vec<f64>,
+pub(crate) struct Series {
+    pub(crate) label: String,
+    pub(crate) engine: String,
+    pub(crate) style: String,
+    pub(crate) x: Vec<f64>,
+    pub(crate) y: Vec<f64>,
 }
 
 /// One observed-order row: the two engines' columns and the formal order.
 #[derive(Serialize, Deserialize)]
-struct Metric {
-    label: String,
+pub(crate) struct Metric {
+    pub(crate) label: String,
     #[serde(rename = "f64")]
-    f64_: Option<f64>,
-    single: Option<f64>,
-    expect: f64,
+    pub(crate) f64_: Option<f64>,
+    pub(crate) single: Option<f64>,
+    pub(crate) expect: f64,
 }
 
 /// The document, built whole: `engine`'s runs as the fresh half, the other
@@ -624,7 +624,7 @@ fn run_one(
 
 /// The solve tolerance of the linear solver: 1e-13 in the f64 build, 1e-6
 /// under single.
-fn solve_tol() -> f64 {
+pub(crate) fn solve_tol() -> f64 {
     if cfg!(feature = "single") {
         1.0e-6
     } else {
@@ -633,7 +633,7 @@ fn solve_tol() -> f64 {
 }
 
 /// The cell's box in f64: centroid +/- h/2 in x and y, the true z extent.
-fn cell_box(g: &ofgpu::mesh::Geom64<'_>, i: usize, h: f64) -> ([f64; 3], [f64; 3]) {
+pub(crate) fn cell_box(g: &ofgpu::mesh::Geom64<'_>, i: usize, h: f64) -> ([f64; 3], [f64; 3]) {
     let (cx, cy) = (g.c[i].x, g.c[i].y);
     ([cx - 0.5 * h, cy - 0.5 * h, 0.0], [cx + 0.5 * h, cy + 0.5 * h, h])
 }
@@ -641,7 +641,7 @@ fn cell_box(g: &ofgpu::mesh::Geom64<'_>, i: usize, h: f64) -> ([f64; 3], [f64; 3
 /// The distance of the observed order `p` from the band [p_f - 0.3,
 /// p_f + 0.5]: 0 inside, otherwise the distance to the nearest edge, and
 /// infinity when no order could be established.
-fn band_distance(p: Option<f64>, p_f: f64) -> f64 {
+pub(crate) fn band_distance(p: Option<f64>, p_f: f64) -> f64 {
     let (lo, hi) = (p_f - 0.3, p_f + 0.5);
     match p {
         None => f64::INFINITY,
