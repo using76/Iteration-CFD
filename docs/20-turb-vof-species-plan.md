@@ -61,7 +61,8 @@ docs/18 §8의 나머지 USER 항목은 이 트랜치 뒤 tranche 18을 이어�
 
 ## 4. 단위
 
-코더: Sonnet 5.5 (GLM은 2026-12-18 잔액 소진 429/1113으로 쓸 수 없음). Opus 5.5가 계약 브리프를 쓰고 리뷰하고 커밋한다.
+코더: Opus 5.5 effort medium (사용자 2026-12-18 "오푸스 5.5 미디움으로 코딩"; GLM은 잔액 소진 429/1113, 첫 단위 TS-01만
+Sonnet 5.5로 시작해 그대로 끝냄). Opus 5.5가 계약 브리프를 쓰고 리뷰하고 커밋한다.
 단위는 한 번에 하나, 이 폴더의 `feat/t20`에서. 각 단위는 표적 테스트 + REDUCED 게이트 10분 이내, 미달은 MISSED로 기록하고
 진행한다. single 빌드도 컴파일과 표적 테스트를 한다.
 
@@ -102,13 +103,32 @@ docs/18 §8의 나머지 USER 항목은 이 트랜치 뒤 tranche 18을 이어�
 | T20-TRB-05 | kOmegaSSTSAS |
 | T20-TRB-06 | buoyantKEpsilon 이름, JSONC `coeffs`를 모든 RAS 모델에 |
 
+### W5 — 2026 공개 소스 반영 (사용자 2026-12-18, 조사 docs/20a)
+각 영역 웨이브 안에서 해당 단위 뒤에 이어서 한다. 참고한 허용 라이선스 코드는 PROVENANCE에 "informed by a review of"로 적고,
+코드는 새로 쓴다. GPL 계열은 논문 수식만.
+
+| id | 끝나면 참인 것 | 참고 |
+|---|---|---|
+| T20-VOF-10 | 다면체 THINC/QQ 선명화, VOF 질량유속 운동량 이송, 균형 모세관 분할 (옵션, 기본 꺼짐). VER-15로 개선량 기록 | CaNS-Fizzy 2.0 (MIT) |
+| T20-VOF-11 | DAVOF 닫힌 꼴 계면 법선·위치를 PLIC 단계로 (옵션) | arXiv 2610.38863 (수식만) |
+| T20-SPC-06 | 혼합평균 확산(Hirschfelder–Curtiss + 질량 보정 유속), Cantera 3.2로 만든 NH3/공기 오라클 표 대비 | Foehncraft v2.1 (MIT), Cantera (BSD) |
+| T20-TRB-07 | 평형 ODE 벽모델 LES(Kawai–Larsson 2012), 면 걷기 교환점, 재시작 정확 | Mallard (Apache, 0.7.0 이상만) |
+| T20-SOL-01 | f64 Krylov 안의 f32 AMG 전처리, single 빌드 확장정밀 전역 합 | hypre 3.0 (MIT/Apache), Neko 1.1 (BSD) |
+| T20-SOL-02 | 이전 단계 최소제곱 투영 초기추정 (옵션) | arXiv 2609.19828 (수식만) |
+| T20-ML-01 | DrivAerML 형식 내보내기(VTU/VTP, 힘 CSV, 셀 면적) — PhysicsNeMo·Transolver-3가 바로 학습 | DrivAerML (CC BY-SA), PhysicsNeMo (Apache) |
+| T20-TRB-08 | KAN SST 생성 보정 (옵션, 기본 꺼짐) | arXiv 2612.10832 (수식만) |
+
+기존 단위 보강: TRB-04는 Vreman·Sigma·kEqn(Mallard·Neko 참고), VOF-05/06은 Foehncraft·MFC 참고와 Stefan·sucking
+interface·Scriven 검증(arXiv 2604.14938), SPC-04는 SMEDIS v2.4의 Thorney Island·Desert Tortoise·FLADIS(라이선스 없음 →
+내부 전용, 저장소에 넣지 않음).
+
 ## 4.1 단위 진행 방식과 규칙
 
 - 단위마다: Opus 감독이 트리를 읽고 계약 브리프를 쓴다(목적, 맡은 파일, 시그니처, 거부 문구, 기대값이 적힌 픽스처, Verify
-  블록 — 함수 본문은 쓰지 않는다) → Sonnet 코더가 구현하고 Verify를 돈다 → Opus 감독이 diff를 리뷰하고 고칠 것을 실패 증상으로
+  블록 — 함수 본문은 쓰지 않는다) → 코더(Opus 5.5 medium)가 구현하고 Verify를 돈다 → Opus 감독이 diff를 리뷰하고 고칠 것을 실패 증상으로
   돌려준다(최대 3회) → Opus 감독이 커밋한다.
 - docs/18 §4.1–§5(트리, review-later 표기, V-RUST/V-GUI/V-PY, 규칙)를 그대로 따른다. 바뀐 것: 브랜치 `feat/t20`, 단위 id
-  `T20-*`, 새 review-later 행은 **A141, B56, C96**부터(오케스트레이터가 쓴다), 코더는 Sonnet 5.5.
+  `T20-*`, 새 review-later 행은 **A141, B56, C96**부터(오케스트레이터가 쓴다), 코더는 Opus 5.5 medium.
 - 깨끗한 방(clean room): 수식은 공개 문헌에서만, SPEC-LIT에 인용하고 새 파일에는 하우스 머리말과 PROVENANCE 행을 단다.
   OpenFOAM이나 다른 GPL/LGPL 소스는 열지 않는다.
 - dc.seed 앵커: re-anchor 도구(T18-TOOL-01)가 아직 없다. Rust 단위가 앵커 줄을 옮겨 gui shared `dc.seed` 테스트가 앵커
