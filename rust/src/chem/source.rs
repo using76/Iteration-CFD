@@ -436,6 +436,59 @@ impl SpeciesEnthalpy {
                 d.push(Acc::from(species.diffusivity(i).ok_or_else(|| other_set(i))?));
             }
         }
+        Self::with_rows(gpu, m, species, rows, d)
+    }
+
+    /// SPEC-LIT §133.14: the table for constant member heat capacities:
+    /// `cp[i]` J/(kg K) per member, the solved in set order then the inert,
+    /// as the row `[cp, 1000, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0]`, which
+    /// `energySpeciesCp` (`cuda/energy.cu`) evaluates to `cp * (1 + t * 0) =
+    /// cp` exactly for every finite `T`. `D_k` as [`Self::new`] reads it.
+    /// Refused by name: a count other than `n_solved + 1`, a `cp` not finite
+    /// and positive, a set whose fields are not on `m`.
+    pub fn with_constant_cp(gpu: &Gpu, m: &GpuMesh, cp: &[f64], species: &Species<'_>) -> Result<Self> {
+        let ns = species.n_solved();
+        if cp.len() != ns + 1 {
+            return Err(Error::Config(format!(
+                "species.cp: {} heat capacities for a set of {} members ({ns} solved and the inert \
+                 {}); one per member, the solved in order and then the inert (SPEC-LIT §133.14)",
+                cp.len(),
+                ns + 1,
+                species.inert_name()
+            )));
+        }
+        let mut rows = Vec::with_capacity(ns + 1);
+        let mut d = Vec::with_capacity(ns);
+        for (i, name) in species.names().iter().map(String::as_str).chain([species.inert_name()]).enumerate() {
+            let v = cp[i];
+            if !(v.is_finite() && v > 0.0) {
+                return Err(Error::Config(format!(
+                    "species.cp.{name}: {v} is not a finite heat capacity above zero, J/(kg K) \
+                     (SPEC-LIT §133.14)"
+                )));
+            }
+            let mut row: [Acc; 12] = [0.0; 12];
+            row[0] = v;
+            row[1] = 1000.0;
+            row[2] = 1.0;
+            row[7] = 1.0;
+            rows.push(gpu.upload(&row)?);
+            if i < ns {
+                d.push(Acc::from(species.diffusivity(i).ok_or_else(|| other_set(i))?));
+            }
+        }
+        Self::with_rows(gpu, m, species, rows, d)
+    }
+
+    /// The shared tail of both constructors: the mesh check, the kernels and
+    /// the scratch.
+    fn with_rows(
+        gpu: &Gpu,
+        m: &GpuMesh,
+        species: &Species<'_>,
+        rows: Vec<DevBuf<Acc>>,
+        d: Vec<Acc>,
+    ) -> Result<Self> {
         if species.inert().f.len() < m.n_cells || species.inert().bf.len() < m.n_boundary_faces {
             return Err(Error::Config(format!(
                 "chemistry: the species set's fields are not on this mesh ({} cells, {} \
@@ -803,5 +856,89 @@ mod tests {
         )
         .expect("SPEC-LIT §81.7: the split chemistry step must capture and replay bitwise");
         println!("  chem source: {report}");
+    }
+
+    /// **SPEC-LIT §133.14 (133.32).** The constant-cp table's mixture cp is
+    /// the host `Σ_m Y_m cp_m` over a 3-member set at arbitrary `Y` and `T`,
+    /// formed in f64 member by member in set order (each product fused into
+    /// the running sum, as nvcc contracts `acc += y * cp` in `energy.cu`) and
+    /// rounded once - bitwise in both builds; with every `cp` equal (133.17)
+    /// is exactly zero; a wrong count, a zero and a NaN are refused by name.
+    #[test]
+    fn constant_cp_rows_give_the_mixture_rule() {
+        let Some(g) = gpu() else { return };
+        let hm = boxed(3);
+        let m = GpuMesh::upload(&g, &hm).expect("mesh");
+        let (n, nb) = (hm.n_cells, hm.n_boundary_faces);
+        let names: Vec<String> = ["NH3", "H2O", "AIR"].iter().map(|s| s.to_string()).collect();
+        let coeffs = vec![
+            SpeciesCoeffs { d: 2.0e-5, ..SpeciesCoeffs::default() },
+            SpeciesCoeffs { d: 2.5e-5, ..SpeciesCoeffs::default() },
+            SpeciesCoeffs::default(),
+        ];
+        let ctrl = TurbulenceControls { steady: false, delta_t: 1.0e-3, ..Default::default() };
+        let mut sp = Species::new(&g, &hm, &m, &names, &coeffs, "AIR", 1.5e-5, ctrl).expect("set");
+        let ya: Vec<Scalar> = (0..n).map(|c| (0.05 + 0.013 * c as f64) as Scalar).collect();
+        let yb: Vec<Scalar> = (0..n).map(|c| (0.31 - 0.007 * c as f64) as Scalar).collect();
+        g.write(&mut sp.get_mut(0).expect("NH3").field_mut().f, &ya).expect("Y");
+        g.write(&mut sp.get_mut(1).expect("H2O").field_mut().f, &yb).expect("Y");
+        sp.initialise(&g).expect("initialise");
+        let mut t = GpuScalarField::zeros(&g, &m, "T").expect("T");
+        let tc: Vec<Scalar> = (0..n).map(|c| (250.0 + 37.25 * c as f64) as Scalar).collect();
+        let tb: Vec<Scalar> = (0..nb).map(|f| (280.0 + 3.5 * f as f64) as Scalar).collect();
+        g.write(&mut t.f, &tc).expect("T");
+        g.write(&mut t.bf, &tb).expect("T");
+        let cp = [2093.4, 1864.3, 1006.0];
+        let mut se = SpeciesEnthalpy::with_constant_cp(&g, &m, &cp, &sp).expect("the table");
+        let (mut cells, mut bnd) = (g.zeros(n).expect("c"), g.zeros(nb).expect("b"));
+        se.mixture_cp(&g, &sp, &t, &mut cells, &mut bnd).expect("mixture cp");
+        let host = |ys: [&[Scalar]; 3], len: usize| -> Vec<Scalar> {
+            (0..len)
+                .map(|i| {
+                    let mut acc = 0.0f64;
+                    for (y, c) in ys.iter().zip(cp) {
+                        let y = f64::from(y[i]);
+                        if y != 0.0 {
+                            acc = y.mul_add(c, acc);
+                        }
+                    }
+                    acc as Scalar
+                })
+                .collect()
+        };
+        let member = |i: usize, bf: bool| -> Vec<Scalar> {
+            let f = if i < 2 { sp.get(i).expect("solved").field() } else { sp.inert() };
+            g.download(if bf { &f.bf } else { &f.f }).expect("Y")
+        };
+        let want_c = host([&member(0, false), &member(1, false), &member(2, false)], n);
+        let want_b = host([&member(0, true), &member(1, true), &member(2, true)], nb);
+        let got_c = g.download(&cells).expect("cp");
+        let got_b = g.download(&bnd).expect("cp");
+        let differ = |a: &[Scalar], b: &[Scalar]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        println!(
+            "  [133.14] constant cp: cell 0 cp {} (host {}), {} of {n} cells and {} of {nb} faces differ",
+            got_c[0],
+            want_c[0],
+            differ(&got_c[..n], &want_c),
+            differ(&got_b[..nb], &want_b)
+        );
+        assert_eq!(differ(&got_c[..n], &want_c), 0, "the cells' mixture cp is not the host sum, bitwise");
+        assert_eq!(differ(&got_b[..nb], &want_b), 0, "the faces' mixture cp is not the host sum, bitwise");
+
+        // Every cp equal: (133.17) is exactly zero on every cell.
+        let mut eq = SpeciesEnthalpy::with_constant_cp(&g, &m, &[1006.0; 3], &sp).expect("the table");
+        let rho = g.upload(&vec![1.2 as Scalar; n]).expect("rho");
+        let mut q = g.upload(&vec![1.0 as Scalar; n]).expect("q");
+        eq.diffusion_source(&g, &m, &sp, &t, &rho, &mut q).expect("(133.17)");
+        let q = g.download(&q).expect("q");
+        assert!(q[..n].iter().all(|v| *v == 0.0), "(133.17) with equal cp is not zero: {:?}", &q[..n]);
+
+        // Refusals by name.
+        for (bad, key) in [(&[1006.0, 1006.0][..], "species.cp"), (&[0.0, 1006.0, 1006.0][..], "species.cp.NH3"), (&[1006.0, f64::NAN, 1006.0][..], "species.cp.H2O")] {
+            match SpeciesEnthalpy::with_constant_cp(&g, &m, bad, &sp).map(drop) {
+                Err(Error::Config(msg)) => assert!(msg.contains(key) && msg.contains("133.14"), "{msg}"),
+                other => panic!("{key}: expected a refusal, got {other:?}"),
+            }
+        }
     }
 }

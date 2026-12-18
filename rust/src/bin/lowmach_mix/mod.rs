@@ -14,21 +14,28 @@
 //! [`GasMixture`] in `rho` (133.20), in the constraint (133.21) and in the
 //! sealed `p0` (133.22), and (133.24)'s diffusion half as the molar change,
 //! formed from the conductance the species equation itself assembles
-//! ((133.26)). Every member takes the case's one constant `cp`, so no heat
-//! release, no enthalpy diffusion and no `cp` field is registered. This
-//! module only orders the library's calls, as `lowmach_chem::Reacting` does
-//! with the chemistry pieces removed.
+//! ((133.26)). Without `species.cp` every member takes the case's one
+//! constant `cp`, so no heat release, no enthalpy diffusion and no `cp`
+//! field is registered; with it (SPEC-LIT §133.14) the energy equation's
+//! `cp` field is the mixture's (133.32) and (133.17) is registered with
+//! constant member `cp`. Under gravity the body force and `G_b` read the
+//! virtual temperature `T_v` of (133.29) ([`VirtualTemperature`], also used
+//! by `lowmach_chem::Reacting` behind its key). This module only orders the
+//! library's calls, as `lowmach_chem::Reacting` does with the chemistry
+//! pieces removed.
 //!
-//! Written from SPEC-LIT §19, §86, §133.10, §133.11 and §133.13. No
-//! GPL-licensed source was consulted.
+//! Written from SPEC-LIT §19, §54.4, §86, §133.10, §133.11, §133.13 and
+//! §133.14. No GPL-licensed source was consulted.
 
+use ofgpu::chem::source::SpeciesEnthalpy;
 use ofgpu::device::DevBuf;
-use ofgpu::energy::{GasMixture, GasState};
+use ofgpu::energy::{Energy, GasMixture, GasState};
 use ofgpu::field::{GpuScalarField, GpuSurfaceScalarField};
 use ofgpu::field_ops::{self, update_inlet_outlet_scalar, FieldKernels};
 use ofgpu::field_setup::harvest_scalar_field;
 use ofgpu::fv::{self, FvKernels};
-use ofgpu::io::case_chem::{LoweredMixture, MemberMasses};
+use ofgpu::io::case_chem::{LoweredMixture, MemberCp, MemberMasses};
+use ofgpu::io::case_json::LoweredScalarField;
 use ofgpu::io::fields::RawScalarField;
 use ofgpu::io::DivEntry;
 use ofgpu::species::{Species, SpeciesCoeffs, SPECIES_BC_NAMES};
@@ -48,8 +55,6 @@ pub struct MixRunShape<'a> {
     pub restart: bool,
     /// A motion block or `-rigidBody`.
     pub motion: bool,
-    /// `physics.gravity` as lowered.
-    pub gravity: [f64; 3],
     pub reserved: &'a [String],
 }
 
@@ -57,9 +62,10 @@ fn refused(key: &str, msg: &str) -> Error {
     Error::Refused(format!("{key}: {msg} (SPEC-LIT §133.13)"))
 }
 
-/// §133.13's driver refusals (D1-D6), in this order, before a field is set
-/// up.
-pub fn refuse_settings(mix: &LoweredMixture, masses: &MemberMasses, shape: &MixRunShape<'_>) -> Result<()> {
+/// §133.13's driver refusals (D1-D4 and D6; D5, non-zero gravity with
+/// members of different molar mass, is retired by §133.14), in this order,
+/// before a field is set up.
+pub fn refuse_settings(mix: &LoweredMixture, shape: &MixRunShape<'_>) -> Result<()> {
     if !shape.transient {
         return Err(refused(
             "species",
@@ -91,26 +97,141 @@ pub fn refuse_settings(mix: &LoweredMixture, masses: &MemberMasses, shape: &MixR
             "a moving mesh with a species case: the species equations are not run on the ALE flux",
         ));
     }
-    if shape.gravity.iter().any(|g| *g != 0.0) {
-        let (xn, xw) = (&masses.inert.0, masses.inert.1);
-        if let Some((n, w)) = masses.solved.iter().find(|(_, w)| *w != xw) {
-            return Err(refused(
-                "physics.gravity",
-                &format!(
-                    "non-zero with members whose molar masses differ ({n} {w} vs inert {xn} {xw}): \
-                     the body force reads T only (densityRatio, SPEC-LIT §121.7), so the \
-                     composition's buoyancy would be dropped; set gravity [0, 0, 0] until \
-                     T20-SPC-02 makes the body force read the mixture density"
-                ),
-            ));
-        }
-    }
     for n in &mix.names {
         if shape.reserved.iter().any(|r| r == n) {
             return Err(refused("species.names", &format!("\"{n}\" is also the name of a field this run writes")));
         }
     }
     Ok(())
+}
+
+/// SPEC-LIT §133.14 (133.29): the virtual temperature the body force and
+/// `G_b` read, on every cell and boundary face,
+/// `T_v = T (1 + Σ_k c_k (Y_k - Y0_k))`, `c_k = (1/W_k - 1/W_N)/(1/W)_ref`.
+/// Built once; no allocation after [`Self::new`].
+pub struct VirtualTemperature {
+    tv: GpuScalarField,
+    fk: FieldKernels,
+    /// `[max(n_cells, n_bf)]`: one member's `c_k (Y_k + (-Y0_k))`.
+    work: DevBuf<Scalar>,
+    /// `[max(n_cells, n_bf)]`: `-Y0_k`, refilled per member.
+    shift: DevBuf<Scalar>,
+    /// `c_k`, solved order.
+    c: Vec<f64>,
+    /// `Y0_k`, solved order.
+    y0: Vec<f64>,
+    n: usize,
+    nb: usize,
+}
+
+impl VirtualTemperature {
+    /// `y0` the solved members' reference fractions in `mixture.names()`
+    /// order; `c_k = mixture.coefficient(k) / mixture.inverse_molar_mass(y0)`.
+    /// Refused by name: `y0.len() != mixture.n_solved()`, a non-finite or
+    /// out-of-[0, 1] `y0`.
+    pub fn new(gpu: &Gpu, m: &GpuMesh, mixture: &GasMixture, y0: &[f64]) -> Result<Self> {
+        if y0.len() != mixture.n_solved() {
+            return Err(Error::Config(format!(
+                "species.compositionBuoyancy: {} reference fractions for {} solved members {:?} \
+                 (SPEC-LIT §133.14)",
+                y0.len(),
+                mixture.n_solved(),
+                mixture.names()
+            )));
+        }
+        for (n, v) in mixture.names().iter().zip(y0) {
+            if !(v.is_finite() && (0.0..=1.0).contains(v)) {
+                return Err(Error::Config(format!(
+                    "species.compositionBuoyancy: the reference fraction of \"{n}\" (species.initial) \
+                     is {v}, not a mass fraction in [0, 1] (SPEC-LIT §133.14)"
+                )));
+            }
+        }
+        let inv_ref = mixture.inverse_molar_mass(y0);
+        let c = (0..mixture.n_solved()).map(|k| mixture.coefficient(k) / inv_ref).collect();
+        let (n, nb) = (m.n_cells, m.n_boundary_faces);
+        Ok(Self {
+            tv: GpuScalarField::zeros(gpu, m, "Tv")?,
+            fk: FieldKernels::new(gpu)?,
+            work: gpu.zeros(n.max(nb).max(1))?,
+            shift: gpu.zeros(n.max(nb).max(1))?,
+            c,
+            y0: y0.to_vec(),
+            n,
+            nb,
+        })
+    }
+
+    /// `T_v = T (1 + Σ_k c_k (Y_k - Y0_k))`, formed as `acc = 1; acc += c_k
+    /// (Y_k + (-Y0_k))` member by member in set order; `acc *= T` - on `.f`
+    /// (`n_cells`) and `.bf` (`n_boundary_faces`), from `t`'s and `species`'
+    /// current values. `species` must be the set built with the same mixture
+    /// order (checked by count).
+    pub fn update(&mut self, gpu: &Gpu, t: &GpuScalarField, species: &Species<'_>) -> Result<()> {
+        if species.n_solved() != self.c.len() {
+            return Err(Error::Config(format!(
+                "species.compositionBuoyancy: a set of {} solved members for {} coefficients \
+                 (SPEC-LIT §133.14)",
+                species.n_solved(),
+                self.c.len()
+            )));
+        }
+        let Self { tv, fk, work, shift, c, y0, n, nb } = self;
+        for (len, bf) in [(*n, false), (*nb, true)] {
+            let acc = if bf { &mut tv.bf } else { &mut tv.f };
+            field_ops::set_field(gpu, fk, acc, 1.0 as Scalar, len)?;
+            for (k, (&ck, &y0k)) in c.iter().zip(y0.iter()).enumerate() {
+                let y = species.get(k).expect("k < n_solved").field();
+                field_ops::copy_field(gpu, fk, work, if bf { &y.bf } else { &y.f }, len)?;
+                field_ops::set_field(gpu, fk, shift, -(y0k as Scalar), len)?;
+                field_ops::add_field(gpu, fk, work, shift, len)?;
+                field_ops::scale_field(gpu, fk, work, ck as Scalar, len)?;
+                field_ops::add_field(gpu, fk, acc, work, len)?;
+            }
+            field_ops::multiply_field(gpu, fk, acc, if bf { &t.bf } else { &t.f }, len)?;
+        }
+        Ok(())
+    }
+
+    pub fn field(&self) -> &GpuScalarField {
+        &self.tv
+    }
+
+    /// `c_k`, solved order (banner, tests); no caller in the driver yet.
+    #[allow(dead_code)]
+    pub fn coefficients(&self) -> &[f64] {
+        &self.c
+    }
+}
+
+/// The solved members' `species.initial` values in `names` order, looked up
+/// by name in `fields` ([`LoweredScalarField::internal_uniform`]); a missing
+/// name is an [`Error::Config`] naming it.
+pub(crate) fn reference_fractions(names: &[String], fields: &[LoweredScalarField]) -> Result<Vec<f64>> {
+    names
+        .iter()
+        .map(|n| {
+            fields.iter().find(|f| f.name == *n).map(|f| f64::from(f.internal_uniform)).ok_or_else(|| {
+                Error::Config(format!(
+                    "species.compositionBuoyancy: the solved member \"{n}\" has no species.initial \
+                     field to take its reference fraction from (SPEC-LIT §133.14)"
+                ))
+            })
+        })
+        .collect()
+}
+
+/// `species.cp`'s state (SPEC-LIT §133.14): the constant-cp table, the
+/// mixture cp's cell and boundary buffers and (133.17)'s source.
+struct MemberCpState {
+    enthalpy: SpeciesEnthalpy,
+    cp_c: DevBuf<Scalar>,
+    cp_b: DevBuf<Scalar>,
+    /// `[n_boundary_faces]` scratch of the boundary closure below.
+    work_b: DevBuf<Scalar>,
+    qhd: DevBuf<Scalar>,
+    /// As stated, solved order then the inert (banner).
+    values: Vec<(String, f64)>,
 }
 
 /// The non-reacting state of one run, and the pieces of §133.13's step.
@@ -131,6 +252,16 @@ pub struct Mixing<'m> {
     sct: Scalar,
     /// Per solved member, the raw field it was set up from (its patch types).
     seeds: Vec<RawScalarField>,
+    /// `species.compositionBuoyancy` as lowered (SPEC-LIT §133.14).
+    buoyancy_key: bool,
+    /// Whether the case's gravity is non-zero ([`Self::set_gravity`]).
+    gravity_on: bool,
+    /// (133.29)'s `T_v`, built by [`Self::enable_composition_buoyancy`].
+    tv: Option<VirtualTemperature>,
+    /// `species.cp`'s state, built by [`Self::enable_member_cp`].
+    cp: Option<MemberCpState>,
+    /// The case's one constant `cp`, J/(kg K) (banner).
+    case_cp: Scalar,
 }
 
 impl<'m> Mixing<'m> {
@@ -224,7 +355,94 @@ impl<'m> Mixing<'m> {
             d,
             sct: sc_t,
             seeds: raws,
+            buoyancy_key: mix.composition_buoyancy,
+            gravity_on: false,
+            tv: None,
+            cp: None,
+            case_cp: ofgpu::energy::GasProperties::default().cp,
         })
+    }
+
+    /// The run's gravity state and the case's one `cp`, for the banner
+    /// (SPEC-LIT §133.14): call once at setup.
+    pub fn set_run(&mut self, gravity_on: bool, case_cp: Scalar) {
+        self.gravity_on = gravity_on;
+        self.case_cp = case_cp;
+    }
+
+    /// SPEC-LIT §133.14: build `T_v` (133.29) against the reference
+    /// fractions `y0` (solved order). Call only under non-zero gravity with
+    /// `species.compositionBuoyancy`.
+    pub fn enable_composition_buoyancy(&mut self, gpu: &Gpu, m: &GpuMesh, y0: &[f64]) -> Result<()> {
+        self.tv = Some(VirtualTemperature::new(gpu, m, &self.mixture, y0)?);
+        self.gravity_on = true;
+        Ok(())
+    }
+
+    /// SPEC-LIT §133.14: `species.cp` - the constant-cp table
+    /// ([`SpeciesEnthalpy::with_constant_cp`], solved order then the inert),
+    /// the cell/boundary cp buffers and (133.17)'s buffer, and the energy
+    /// registry's meters. Refused by name: a `cp` whose names are not the
+    /// set's, in order.
+    pub fn enable_member_cp(&mut self, gpu: &Gpu, m: &GpuMesh, cp: &MemberCp, energy: &mut Energy<'_>) -> Result<()> {
+        let same_order = cp.solved.len() == self.species.n_solved()
+            && cp.solved.iter().zip(self.species.names()).all(|((a, _), b)| a == b)
+            && cp.inert.0 == self.species.inert_name();
+        if !same_order {
+            return Err(Error::Config(format!(
+                "species.cp: {cp:?} is not in the solved order {:?} + {} (SPEC-LIT §133.14)",
+                self.species.names(),
+                self.species.inert_name()
+            )));
+        }
+        let mut values: Vec<(String, f64)> = cp.solved.clone();
+        values.push(cp.inert.clone());
+        let v: Vec<f64> = values.iter().map(|(_, c)| *c).collect();
+        let enthalpy = SpeciesEnthalpy::with_constant_cp(gpu, m, &v, &self.species)?;
+        let (n, nb) = (m.n_cells, m.n_boundary_faces);
+        let z = |len: usize| gpu.upload(&vec![0.0 as Scalar; len.max(1)]);
+        self.cp = Some(MemberCpState { enthalpy, cp_c: z(n)?, cp_b: z(nb)?, work_b: z(nb)?, qhd: z(n)?, values });
+        energy.sources_mut().use_meters(gpu)
+    }
+
+    /// (133.29) from the current `T` and `Y`; a no-op without `T_v`.
+    pub fn update_virtual_temperature(&mut self, gpu: &Gpu, t: &GpuScalarField) -> Result<()> {
+        match self.tv.as_mut() {
+            Some(tv) => tv.update(gpu, t, &self.species),
+            None => Ok(()),
+        }
+    }
+
+    /// The temperature the body force and `G_b` read: `T_v` when built,
+    /// else `t`.
+    pub fn buoyancy_temperature<'a>(&'a self, t: &'a GpuScalarField) -> &'a GpuScalarField {
+        self.tv.as_ref().map_or(t, VirtualTemperature::field)
+    }
+
+    /// A no-op without `species.cp`; else, in the reacting route's order:
+    /// (133.32)'s mixture cp into the energy equation's cp field, then
+    /// (133.17) with the laminar `D_k` registered on the metered registry.
+    pub fn register_energy(&mut self, gpu: &Gpu, m: &GpuMesh, energy: &mut Energy<'_>, gas: &GasState) -> Result<()> {
+        let Some(st) = self.cp.as_mut() else { return Ok(()) };
+        st.enthalpy.mixture_cp(gpu, &self.species, energy.field(), &mut st.cp_c, &mut st.cp_b)?;
+        // The boundary faces in (133.32)'s closure form, `cp_N + sum_k
+        // (cp_k - cp_N) Y_k,b`, from the solved members' faces only: the
+        // inert field's faces are zero-gradient (`Species` builds it with
+        // the default kinds), so at a fixedValue inflow `Y_N,b` is the cell's
+        // value, not `1 - sum_k Y_k,b`, and `mixture_cp`'s face sum would
+        // not be the inflow's cp. The cells keep `mixture_cp`'s sum.
+        let nb = m.n_boundary_faces;
+        let cp_n = st.values.last().expect("the inert's cp").1;
+        field_ops::set_field(gpu, &self.fk, &mut st.cp_b, cp_n as Scalar, nb)?;
+        for (k, (_, cp_k)) in st.values[..st.values.len() - 1].iter().enumerate() {
+            let y = self.species.get(k).expect("k < n_solved").field();
+            field_ops::copy_field(gpu, &self.fk, &mut st.work_b, &y.bf, nb)?;
+            field_ops::scale_field(gpu, &self.fk, &mut st.work_b, (cp_k - cp_n) as Scalar, nb)?;
+            field_ops::add_field(gpu, &self.fk, &mut st.cp_b, &st.work_b, nb)?;
+        }
+        energy.set_cp_field(gpu, &st.cp_c, &st.cp_b)?;
+        st.enthalpy.diffusion_source(gpu, m, &self.species, energy.field(), &gas.rho().f, &mut st.qhd)?;
+        energy.sources_mut().register_enthalpy_diffusion(gpu, &st.qhd)
     }
 
     /// The solved members' fields, in [`GasMixture::names`] order.
@@ -261,7 +479,8 @@ impl<'m> Mixing<'m> {
     /// `S_k = (1/V) sum_f rho_f (D_k + nu_t,f/Sc_t) |S_f| snGrad(Y_k)`, with
     /// the conductance the species equation assembles (`face_diffusivity`
     /// on its own coefficients, times the linear face density). Nothing is
-    /// registered on the energy equation: every member has the case's `cp`.
+    /// registered on the energy equation here; `species.cp`'s registrations
+    /// are [`Self::register_energy`]'s.
     pub fn before_flow(
         &mut self,
         gpu: &Gpu,
@@ -366,10 +585,28 @@ impl<'m> Mixing<'m> {
 
     /// One line for the start-up banner.
     pub fn describe(&self) -> String {
+        let buoyancy = if !self.gravity_on {
+            "composition buoyancy: no gravity".to_string()
+        } else if self.tv.is_some() {
+            "composition buoyancy on (T_v, reference species.initial at TRef, SPEC-LIT §133.14)".to_string()
+        } else {
+            debug_assert!(!self.buoyancy_key);
+            "composition buoyancy off (species.compositionBuoyancy false): the body force reads T only".to_string()
+        };
+        let cp = match &self.cp {
+            None => format!("cp {} J/(kg K) for every member", self.case_cp),
+            Some(st) => {
+                let v: Vec<String> = st.values.iter().map(|(n, c)| format!("{n} {c}")).collect();
+                format!(
+                    "cp per member (species.cp) {} J/(kg K), mixture cp = sum Y cp, (133.17) with \
+                     laminar D; k_eff's turbulent part and the thermal wall function read the case cp",
+                    v.join(", ")
+                )
+            }
+        };
         format!(
             "non-reacting mixture (SPEC-LIT §133.13): {} solved species + inert {}, mass-weighted \
-             (§86), D_k from {} to {} m2/s, Sc_t {}, cp constant for every member, composition \
-             buoyancy not applied (T20-SPC-02)",
+             (§86), D_k from {} to {} m2/s, Sc_t {}, {buoyancy}, {cp}",
             self.species.n_solved(),
             self.species.inert_name(),
             self.d.iter().fold(Scalar::INFINITY, |a, &b| a.min(b)),

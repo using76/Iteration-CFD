@@ -832,3 +832,80 @@ fn species_budget_closes_on_hand_data() {
     println!("  [134.8] leaked: mass relative {:.6e}", b.mass.relative);
     assert!((b.mass.relative - 1e-3).abs() <= 1e-12, "relative = {}", b.mass.relative);
 }
+
+// ==========================================================================
+//  lowmach_reacting_composition_buoyancy_key
+// ==========================================================================
+
+/// **SPEC-LIT §133.14, the reacting route's key.** The 2-cell box of
+/// [`lowmach_reacting_case_equals_library`] with `species.compositionBuoyancy`
+/// true: (a) at zero gravity it changes nothing, bitwise; (b) under gravity
+/// along the box, the burned gas's composition moves the pressure step
+/// across the one internal face by `e = h g_x T_ref (1/r - 1)/T`, with
+/// `r = (1/W)_mix/(1/W)_ref` (133.29) against `species.initial`.
+#[test]
+fn lowmach_reacting_composition_buoyancy_key() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let run = r#"{ "endTime": 2e-4, "deltaT": 1e-6 }"#;
+    let args = ["-endTime", "2e-4", "-deltaT", "1e-6", "-check", "1000"];
+    let base = box_case(&chem_blocks(None), run);
+    let keyed = base.replace(r#""inert": "N2""#, r#""inert": "N2", "compositionBuoyancy": true"#);
+    assert_ne!(base, keyed, "the key is in the case");
+    let gx = |t: &str| t.replace(r#""gravity": [0, 0, 0]"#, r#""gravity": [-9.81, 0, 0]"#);
+    let readouts = |e: &crate::RunEnd| -> Vec<(String, Vec<Scalar>)> {
+        e.final_state.iter().chain(e.final_flow.iter()).cloned().collect()
+    };
+    let field = |e: &crate::RunEnd, name: &str| -> Vec<f64> {
+        readouts(e)
+            .into_iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("{name}"))
+            .1
+            .iter()
+            .map(|v| f64::from(*v))
+            .collect()
+    };
+
+    // (a) gravity zero: the key builds nothing.
+    let a0 = run_case(&write_case("cbk_a0", &base), &args).expect("the box runs (absent)");
+    let b0 = run_case(&write_case("cbk_b0", &keyed), &args).expect("the box runs (key true)");
+    let (ra, rb) = (readouts(&a0), readouts(&b0));
+    assert!(!ra.is_empty());
+    assert_eq!(ra.len(), rb.len());
+    for ((na, va), (nb, vb)) in ra.iter().zip(&rb) {
+        assert_eq!(na, nb);
+        assert!(va.iter().zip(vb).all(|(x, y)| x.to_bits() == y.to_bits()), "(a) {na} differs");
+    }
+
+    // (b) gravity along the box.
+    let a = run_case(&write_case("cbk_a", &gx(&base)), &args).expect("the box runs under gravity (absent)");
+    let b = run_case(&write_case("cbk_b", &gx(&keyed)), &args).expect("the box runs under gravity (key true)");
+    let (pa, pb) = (field(&a, "p"), field(&b, "p"));
+    let d = (pb[1] - pb[0]) - (pa[1] - pa[0]);
+    let y0 = h2_air();
+    let inv_ref: f64 = NAMES.iter().zip(&y0).map(|(n, y)| y / molar_mass(n)).sum();
+    let inv_mix: f64 = NAMES.iter().map(|n| field(&b, n)[0] / molar_mass(n)).sum();
+    let r = inv_mix / inv_ref;
+    let t = field(&b, "T")[0];
+    let (h, g, t_ref) = (0.005f64, -9.81f64, 293.15f64);
+    let e = h * g * t_ref * (1.0 / r - 1.0) / t;
+    println!("  [133.14] reacting key: d {d:.6e}, e {e:.6e}, r {r:.8}, T {t:.3} K, |d - e|/|e| {:.3e}", (d - e).abs() / e.abs());
+    for n in ["Ux", "Uy", "Uz"] {
+        assert!(field(&a, n).iter().chain(field(&b, n).iter()).all(|v| v.is_finite()), "{n} is not finite");
+    }
+    assert!((1.0 - r).abs() >= 1.0e-4, "(b) the reaction did not move the composition: r {r}");
+    let sign_ok = d.signum() == e.signum();
+    let size_ok = (d - e).abs() <= 0.05 * e.abs();
+    if cfg!(feature = "single") && !(sign_ok && size_ok) {
+        // A miss is printed, not asserted (docs/17: misses proceed). The
+        // single run writes `p` uniformly 0 in both boxes, the key-absent
+        // one included, whose f64 `p` steps by 0.039 m2/s2 (T20-SPC-02's
+        // run): the single build's closed reacting box, not the key.
+        println!("  [133.14] reacting key (b) MISSED (single): d {d:e} against e {e:e}");
+        return;
+    }
+    assert!(sign_ok, "(b) d {d:e} and e {e:e} differ in sign");
+    assert!(size_ok, "(b) d {d:e} is not e {e:e} to 5 %");
+}

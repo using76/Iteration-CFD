@@ -131,11 +131,15 @@
 //!   `HRR` written; EDM, PaSR, Strang splitting, steady runs, a ddt other
 //!   than Euler, checkpoints and a motion block are refused by name.
 //!   Non-reacting, without `chemistry` and `combustion` (SPEC-LIT §133.13,
-//!   `lowmach_mix`): the mass-weighted set and the mixture `rho` with every
-//!   member's constant `cp`, with `Y_i` and the inert member written; steady
-//!   runs, a ddt other than Euler, checkpoints, a motion block and non-zero
-//!   gravity with members of different molar mass are refused by name. The
-//!   dictionary route keeps §137.7's refusal.
+//!   `lowmach_mix`): the mass-weighted set and the mixture `rho`, with the
+//!   case's one `cp` or `species.cp`'s constant `cp` per member (§133.14),
+//!   and with `Y_i` and the inert member written; under gravity the body
+//!   force and `G_b` read the mixture density through the virtual
+//!   temperature (133.29), on by default (§133.14). Steady runs, a ddt other
+//!   than Euler, checkpoints and a motion block are refused by name. The
+//!   reacting route takes composition buoyancy through
+//!   `species.compositionBuoyancy` (default off). The dictionary route keeps
+//!   §137.7's refusal.
 //! * **It runs the dust model** for a JSONC case whose `combustion.model`
 //!   is `FSC`/`TFC` with a `dust` block (SPEC-LIT §157.4, `lowmach_dust`):
 //!   the FSC/TFC closures and the c~ equation (155.3) solve ahead of the
@@ -652,12 +656,17 @@ pub fn outer_iteration(
         Some(r) => {
             r.update_inlet_outlet(gpu, s.convective_flux())?;
             r.update_density(gpu, gas, energy.field())?;
+            // SPEC-LIT §133.14: (133.29) from this iteration's T and Y; a
+            // no-op without species.compositionBuoyancy.
+            r.update_virtual_temperature(gpu, energy.field())?;
         }
         None => match (mix.as_deref_mut(), dust.as_mut()) {
             // SPEC-LIT §133.13: the members' inletOutlet faces, then (133.20).
             (Some(x), _) => {
                 x.update_inlet_outlet(gpu, s.convective_flux())?;
                 x.update_density(gpu, gas, energy.field())?;
+                // SPEC-LIT §133.14: (133.29); a no-op without T_v.
+                x.update_virtual_temperature(gpu, energy.field())?;
             }
             (None, Some(st)) => {
                 st.src.update_inlet_outlet(gpu, s.convective_flux())?;
@@ -671,9 +680,13 @@ pub fn outer_iteration(
     if let Some(r) = chem.as_deref_mut() {
         r.before_flow_with(gpu, m, energy, gas, parcels.and_then(|pc| pc.vapour()))?;
     }
-    // SPEC-LIT §133.13: the molar change (133.26); nothing registers on `Q`.
+    // SPEC-LIT §133.13: the molar change (133.26); SPEC-LIT §133.14: with
+    // species.cp, the mixture cp field and (133.17) on the metered registry,
+    // ahead of the heater as the reacting registrations are (else nothing
+    // registers on `Q`).
     if let Some(x) = mix.as_deref_mut() {
         x.before_flow(gpu, m, gas, nut, nu)?;
+        x.register_energy(gpu, m, energy, gas)?;
     }
     // §157.4's order: the dust step's registrations land ahead of the
     // heater's and the thermostat's, exactly as the reacting step's do.
@@ -756,11 +769,17 @@ pub fn outer_iteration(
         energy.update_target_divergence(gpu, gas, nut, k, nu)?;
     }
 
+    // SPEC-LIT §133.14: the body force reads T_v where one is built, else T.
+    let t_buoy: &GpuScalarField = match (chem.as_deref(), mix.as_deref()) {
+        (Some(r), _) => r.buoyancy_temperature(energy.field()),
+        (None, Some(x)) => x.buoyancy_temperature(energy.field()),
+        (None, None) => energy.field(),
+    };
     let perf = s.correct_outer_low_mach(
         gpu,
         backend,
         nut,
-        energy.field(),
+        t_buoy,
         energy.target_divergence(),
         is_final,
     )?;
@@ -2366,10 +2385,8 @@ fn run(o: &Options) -> Result<RunEnd> {
                 let masses = mx.molar_masses(base)?;
                 let mut reserved: Vec<String> = RESERVED_OUTPUT_NAMES.iter().map(|s| (*s).to_string()).collect();
                 reserved.extend(["G".to_string(), "qr".to_string()]);
-                let g = cc.buoyancy.g;
                 lowmach_mix::refuse_settings(
                     &mx,
-                    &masses,
                     &lowmach_mix::MixRunShape {
                         transient,
                         ddt: ctrls.energy.ddt,
@@ -2377,7 +2394,6 @@ fn run(o: &Options) -> Result<RunEnd> {
                             || o.restart_write.is_some()
                             || output_plan.as_ref().is_some_and(|p| p.restart.is_some()),
                         motion: lowered.as_ref().is_some_and(|l| l.motion.is_some()) || o.rigid_body.is_some(),
-                        gravity: [f64::from(g.x), f64::from(g.y), f64::from(g.z)],
                         reserved: &reserved,
                     },
                 )?;
@@ -2885,6 +2901,12 @@ fn run(o: &Options) -> Result<RunEnd> {
         // `T` both restored bit-exact. See `GasState::set_dp0dt`'s doc.
         gas.set_dp0dt(rd.dp0dt as Scalar);
     }
+    // SPEC-LIT §133.14: composition buoyancy is built only under non-zero
+    // gravity, so g = 0 is bitwise on both species routes by construction.
+    let gravity_on = {
+        let g = cc.buoyancy.g;
+        [g.x, g.y, g.z].iter().any(|v| *v != 0.0)
+    };
     // SPEC-LIT §133.11: a reacting case's species set, split step and
     // mixture; its density is (133.20) from here on. Without one, the
     // constant-W density as before.
@@ -2906,23 +2928,41 @@ fn run(o: &Options) -> Result<RunEnd> {
             gas.use_mixture(&gpu, r.mixture.clone())?;
             energy.sources_mut().use_meters(&gpu)?;
             r.update_density(&gpu, &mut gas, energy.field())?;
+            // SPEC-LIT §133.14: species.compositionBuoyancy (default off on
+            // this route) under non-zero gravity builds T_v.
+            if ch.species.composition_buoyancy && gravity_on {
+                let y0 = lowmach_mix::reference_fractions(r.mixture.names(), &ch.species.fields)?;
+                r.enable_composition_buoyancy(&gpu, &mesh, &y0)?;
+            }
             println!("{}", r.describe());
             Some(r)
         }
         None => None,
     };
     // SPEC-LIT §133.13: a non-reacting mixture's species set and its
-    // mixture; its density is (133.20) from here on. Every member takes the
-    // case's constant cp, so no energy meter or cp field is set.
+    // mixture; its density is (133.20) from here on. SPEC-LIT §133.14: under
+    // non-zero gravity composition buoyancy builds T_v (on unless
+    // species.compositionBuoyancy is false), and species.cp sets the energy
+    // meters and, every outer iteration, the mixture cp field; without it
+    // every member takes the case's constant cp and no meter or cp field is
+    // set.
     let mut mixing: Option<Mixing<'_>> = match &mix_case {
         None => None,
         Some((mx, masses)) => {
             let num = CaseNumerics::read(&o.case_path, &cc, lowered.as_ref())?;
             let (y_ctrl, y_conv) = species_controls(&num, &cc.turb)?;
             let raws = mx.fields.iter().map(|f| f.to_raw(hm.n_cells)).collect();
-            let x = Mixing::new(&gpu, &hm, &mesh, mx, masses, raws, cc.nu, y_ctrl, y_conv)?;
+            let mut x = Mixing::new(&gpu, &hm, &mesh, mx, masses, raws, cc.nu, y_ctrl, y_conv)?;
             gas.use_mixture(&gpu, x.mixture.clone())?;
             x.update_density(&gpu, &mut gas, energy.field())?;
+            x.set_run(gravity_on, gas_props.cp);
+            if mx.composition_buoyancy && gravity_on {
+                let y0 = lowmach_mix::reference_fractions(x.mixture.names(), &mx.fields)?;
+                x.enable_composition_buoyancy(&gpu, &mesh, &y0)?;
+            }
+            if let Some(cp) = mx.member_cp() {
+                x.enable_member_cp(&gpu, &mesh, &cp, &mut energy)?;
+            }
             println!("{}", x.describe());
             Some(x)
         }
@@ -3504,6 +3544,19 @@ fn run(o: &Options) -> Result<RunEnd> {
         }
 
         let flow = FlowState::new(s.u(), s.convective_flux(), cc.nu);
+        // SPEC-LIT §133.14: G_b reads T_v where one is built - refreshed
+        // here, because T and Y changed since the last outer iteration.
+        if let Some(r) = reacting.as_mut() {
+            r.update_virtual_temperature(&gpu, energy.field())?;
+        }
+        if let Some(x) = mixing.as_mut() {
+            x.update_virtual_temperature(&gpu, energy.field())?;
+        }
+        let t_buoy: &GpuScalarField = match (reacting.as_ref(), mixing.as_ref()) {
+            (Some(r), _) => r.buoyancy_temperature(energy.field()),
+            (None, Some(x)) => x.buoyancy_temperature(energy.field()),
+            (None, None) => energy.field(),
+        };
         // SPEC-LIT §17/§30.2: `g`/`Prt` feed `G_b`; `self.buoy` (built once
         // by `build_coupled` from `models::buoyancy_settings`) is `None`
         // whenever the case has no gravity, and gates the whole term off
@@ -3511,7 +3564,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         // `Some` unconditionally is exactly the old unconditional
         // `Some(energy.field())` this replaces, for every model.
         let thermal = ThermalCtx {
-            t: energy.field(),
+            t: t_buoy,
             g: cc.buoyancy.g,
             prt: gas_props.pr_t,
             form: cc.buoyancy.form,

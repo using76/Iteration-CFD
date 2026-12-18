@@ -28,12 +28,14 @@
 //! the non-reacting mixture route (T20-SPC-01, SPEC-LIT §133.13):
 //! [`lower_species_route`] lowers it onto a [`LoweredMixture`] (each member's
 //! molar mass through `species.W` or `species.thermo`, each solved member's
-//! `D` or `Sc`), which only `ofgpu-lowmach` runs.
+//! `D` or `Sc`), which only `ofgpu-lowmach` runs. `species.compositionBuoyancy`
+//! (both routes) and `species.cp` (the mixture route) are SPEC-LIT §133.14's.
 //!
 //! Written from:
 //!   ofgpu SPEC-LIT.md §137.2 - the three tables and their refusals
 //!   ofgpu SPEC-LIT.md §137.7 - the as-built rules of this file
 //!   ofgpu SPEC-LIT.md §133.13 - the non-reacting mixture route
+//!   ofgpu SPEC-LIT.md §133.14 - composition buoyancy and per-member cp
 //!   ofgpu SPEC-LIT.md §134.1-§134.4 - the closures' keys and the
 //!     combinations refused against `MixingRate` (`src/models/coupled.rs`)
 //!   ofgpu SPEC-LIT.md §128, §129, §132.8, §133.4, §19 - the thermo set, the
@@ -108,6 +110,16 @@ pub struct JsonSpecies {
     /// own.
     #[serde(rename = "thermo", default, skip_serializing_if = "Option::is_none")]
     pub thermo: Option<String>,
+    /// Whether the body force and the turbulent buoyancy production read the
+    /// mixture density through its virtual temperature (SPEC-LIT §133.14):
+    /// default true without a chemistry block, false with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub composition_buoyancy: Option<bool>,
+    /// name -> constant heat capacity in J/(kg K), every member (the inert one
+    /// included) or none, for a non-reacting case (SPEC-LIT §133.14). Refused
+    /// beside a chemistry block, whose thermo gives each member's cp(T).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cp: BTreeMap<String, f64>,
 }
 
 /// `species.transport`.
@@ -316,6 +328,9 @@ pub struct LoweredSpecies {
     /// inert one. Empty on the dictionary route, whose fields are the case's
     /// `0/` files.
     pub fields: Vec<LoweredScalarField>,
+    /// species.compositionBuoyancy on the reacting route: false unless stated
+    /// true (SPEC-LIT §133.14).
+    pub composition_buoyancy: bool,
 }
 
 /// `chemistry.splitting`.
@@ -414,11 +429,23 @@ pub struct LoweredMixture {
     pub sct: f64,
     /// One field per solved member, built exactly as [`LoweredSpecies::fields`].
     pub fields: Vec<LoweredScalarField>,
+    /// species.compositionBuoyancy: true unless stated false (SPEC-LIT §133.14).
+    pub composition_buoyancy: bool,
+    /// species.cp as stated (validated, every member), J/(kg K); empty when not stated.
+    pub cp: BTreeMap<String, f64>,
 }
 
 /// Every member's W in kg/mol, in the shape `GasMixture::new` takes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MemberMasses {
+    pub solved: Vec<(String, f64)>,
+    pub inert: (String, f64),
+}
+
+/// Every member's constant cp in J/(kg K), in [`MemberMasses`]'s shape
+/// (SPEC-LIT §133.14).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemberCp {
     pub solved: Vec<(String, f64)>,
     pub inert: (String, f64),
 }
@@ -619,7 +646,56 @@ fn refuse_mixture_keys(sp: &JsonSpecies) -> Result<()> {
             }
         }
     }
+    // R19 (SPEC-LIT §133.14).
+    if !sp.cp.is_empty() {
+        return Err(refused(
+            "species.cp",
+            "stated beside a chemistry block; a reacting case's member cp is the NASA polynomial \
+             of chemistry.thermo at the cell's T (SPEC-LIT §133.9), so this would be read and \
+             ignored; species.cp belongs to a non-reacting case (SPEC-LIT §133.14)",
+        ));
+    }
     Ok(())
+}
+
+/// SPEC-LIT §133.14 (R20-R23): `species.cp` on the mixture route - every
+/// member or none, each a finite number in `[100, 50000)` J/(kg K).
+fn member_cp_map(sp: &JsonSpecies) -> Result<BTreeMap<String, f64>> {
+    let names = &sp.names;
+    if sp.cp.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    for (n, &v) in &sp.cp {
+        let key = format!("species.cp.{n}");
+        if !names.contains(n) {
+            return Err(refused(
+                "species.cp",
+                &format!("\"{n}\" is not one of species.names {names:?} (SPEC-LIT §133.14)"),
+            ));
+        }
+        if !(v.is_finite() && v > 0.0) {
+            return Err(refused(&key, &format!("{v} is not a finite number above zero (SPEC-LIT §133.14)")));
+        }
+        if !(100.0..50_000.0).contains(&v) {
+            return Err(refused(
+                &key,
+                &format!(
+                    "{v} is outside [100, 50000) J/(kg K); a heat capacity is stated in J/(kg K), \
+                     not kJ/(kg K) (air is 1006) (SPEC-LIT §133.14)"
+                ),
+            ));
+        }
+    }
+    if let Some(n) = names.iter().find(|n| !sp.cp.contains_key(*n)) {
+        return Err(refused(
+            "species.cp",
+            &format!(
+                "\"{n}\" has no cp; species.cp states every member, the inert one included, or none \
+                 (SPEC-LIT §133.14)"
+            ),
+        ));
+    }
+    Ok(sp.cp.clone())
 }
 
 /// SPEC-LIT §137.7 / §133.13: the JSONC entry point. A `species` block
@@ -770,6 +846,7 @@ fn lower_mixture(sp: &JsonSpecies, boundary: Option<(&[String], &[JsonPatchRule]
         // §19's default, the reacting route's own value in both builds.
         None => f64::from(crate::species::SpeciesCoeffs::default().sc_t),
     };
+    let cp = member_cp_map(sp)?;
     let fields = species_fields(sp, &inert, boundary)?;
     Ok(LoweredMixture {
         names: names.clone(),
@@ -779,10 +856,31 @@ fn lower_mixture(sp: &JsonSpecies, boundary: Option<(&[String], &[JsonPatchRule]
         diffusivity,
         sct,
         fields,
+        composition_buoyancy: sp.composition_buoyancy.unwrap_or(true),
+        cp,
     })
 }
 
 impl LoweredMixture {
+    /// `None` without species.cp; else the solved members in [`Self::names`]
+    /// order without the inert, and the inert (SPEC-LIT §133.14).
+    pub fn member_cp(&self) -> Option<MemberCp> {
+        if self.cp.is_empty() {
+            return None;
+        }
+        let mut solved = Vec::with_capacity(self.names.len() - 1);
+        let mut inert = None;
+        for n in &self.names {
+            let v = *self.cp.get(n)?;
+            if *n == self.inert {
+                inert = Some((n.clone(), v));
+            } else {
+                solved.push((n.clone(), v));
+            }
+        }
+        Some(MemberCp { solved, inert: inert? })
+    }
+
     /// Every member's molar mass in kg/mol, from `species.W` or, for the
     /// members it does not state, from the `species.thermo` file (relative to
     /// `base`, read as [`LoweredChem::load`] reads `chemistry.thermo`). A
@@ -844,7 +942,14 @@ fn lower_species(sp: &JsonSpecies, boundary: Option<(&[String], &[JsonPatchRule]
     let inert = species_inert(sp)?;
     let (le, sct) = lewis_transport(sp)?;
     let fields = species_fields(sp, &inert, boundary)?;
-    Ok(LoweredSpecies { names: sp.names.clone(), inert, le, sct, fields })
+    Ok(LoweredSpecies {
+        names: sp.names.clone(),
+        inert,
+        le,
+        sct,
+        fields,
+        composition_buoyancy: sp.composition_buoyancy.unwrap_or(false),
+    })
 }
 
 /// `"n"` is one of `names`, or the refusal naming `key`.
@@ -2129,5 +2234,78 @@ mod tests {
         let parcels = r#", "parcels": { "capacity": 64,
             "injectors": [ { "position": [0.5, 0.5, 0.5], "massFlow": 1e-6 } ] }"#;
         refuses13(lower(&format!(",{MIX}{parcels}")), "parcels");
+    }
+
+    /// SPEC-LIT §133.14's two-member fixture: NH3 solved, AIR inert.
+    const MIX2: &str = r#""species": { "names": ["NH3", "AIR"], "inert": "AIR",
+        "W": { "NH3": 0.017031, "AIR": 0.0289647 },
+        "transport": { "D": { "NH3": 2.0e-5 } },
+        "initial": { "NH3": 0.0 },
+        "patches": [ { "match": "inlet", "Y": { "NH3": { "type": "fixedValue", "value": 1.0 } } } ] }"#;
+
+    /// [`MIX2`] with one edit, lowered through the JSONC route.
+    fn mixed2(from: &str, to: &str) -> Result<LoweredCase> {
+        assert!(MIX2.contains(from), "the fixture holds {from}");
+        lower(&format!(",{}", MIX2.replace(from, to)))
+    }
+
+    /// A refusal naming `key` and §133.14.
+    fn refuses14<T>(r: Result<T>, key: &str) {
+        match r {
+            Err(Error::Refused(m)) => {
+                assert!(m.contains(key) && m.contains("133.14"), "the refusal does not name {key} and 133.14: {m}")
+            }
+            Err(e) => panic!("{key}: expected a refusal, got {e:?}"),
+            Ok(_) => panic!("{key}: expected a refusal, got Ok"),
+        }
+    }
+
+    /// SPEC-LIT §133.14 `case_chem_buoyancy_and_cp_keys`: (a) the mixture
+    /// route's compositionBuoyancy default and cp read back bit for bit;
+    /// (b) the reacting route's key, default false, the rest of the lowering
+    /// unchanged; (c) R19-R23, each naming its key and §133.14.
+    #[test]
+    fn case_chem_buoyancy_and_cp_keys() {
+        // (a) the mixture route.
+        let inert = r#""inert": "AIR","#;
+        let x = mixed2(inert, inert).unwrap().mixture.unwrap();
+        assert!(x.composition_buoyancy, "on by default without chemistry");
+        assert!(x.cp.is_empty());
+        assert_eq!(x.member_cp(), None);
+        let off = mixed2(inert, r#""inert": "AIR", "compositionBuoyancy": false,"#).unwrap().mixture.unwrap();
+        assert!(!off.composition_buoyancy);
+        let cp = r#""inert": "AIR", "cp": { "NH3": 2093.4, "AIR": 1006 },"#;
+        let c = mixed2(inert, cp).unwrap().mixture.unwrap();
+        let bits: Vec<(&str, u64)> = c.cp.iter().map(|(n, v)| (n.as_str(), v.to_bits())).collect();
+        assert_eq!(bits, [("AIR", 1006.0f64.to_bits()), ("NH3", 2093.4f64.to_bits())]);
+        assert_eq!(
+            c.member_cp(),
+            Some(MemberCp { solved: vec![("NH3".to_string(), 2093.4)], inert: ("AIR".to_string(), 1006.0) })
+        );
+        assert!(c.composition_buoyancy);
+
+        // (b) the reacting route, through lower_species_route.
+        let absent = lower(&format!(",{EVERY}")).unwrap().chem.unwrap();
+        assert!(!absent.species.composition_buoyancy, "off by default with chemistry");
+        let on = lower(&format!(",{}", EVERY.replace(r#""inert": "N2","#, r#""inert": "N2", "compositionBuoyancy": true,"#)))
+            .unwrap()
+            .chem
+            .unwrap();
+        assert!(on.species.composition_buoyancy);
+        let mut rest = on.clone();
+        rest.species.composition_buoyancy = false;
+        assert_eq!(rest, absent, "the key changes nothing else");
+
+        // (c) R19-R23.
+        refuses14(
+            lower(&format!(",{}", EVERY.replace(r#""inert": "N2","#, r#""inert": "N2", "cp": { "N2": 1040 },"#))),
+            "species.cp",
+        );
+        refuses14(mixed2(inert, r#""inert": "AIR", "cp": { "NH3": 2093.4, "AIR": 1006, "XE": 158 },"#), "species.cp");
+        refuses14(mixed2(inert, r#""inert": "AIR", "cp": { "NH3": 2093.4 },"#), "species.cp");
+        refuses14(mixed2(inert, r#""inert": "AIR", "cp": { "NH3": 0, "AIR": 1006 },"#), "species.cp.NH3");
+        refuses14(mixed2(inert, r#""inert": "AIR", "cp": { "NH3": -1.0, "AIR": 1006 },"#), "species.cp.NH3");
+        refuses14(mixed2(inert, r#""inert": "AIR", "cp": { "NH3": 2.0934, "AIR": 1006 },"#), "kJ");
+        refuses14(mixed2(inert, r#""inert": "AIR", "cp": { "NH3": 2093.4, "AIR": 50000 },"#), "species.cp.AIR");
     }
 }

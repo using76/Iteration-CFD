@@ -3263,6 +3263,21 @@
             "format": "double"
           }
         },
+        "compositionBuoyancy": {
+          "description": "Whether the body force and the turbulent buoyancy production read the\nmixture density through its virtual temperature (SPEC-LIT §133.14):\ndefault true without a chemistry block, false with one.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "cp": {
+          "description": "name -> constant heat capacity in J/(kg K), every member (the inert one\nincluded) or none, for a non-reacting case (SPEC-LIT §133.14). Refused\nbeside a chemistry block, whose thermo gives each member's cp(T).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
         "inert": {
           "description": "The species closed by `1 - sum` (SPEC-LIT §19). No default.",
           "type": [

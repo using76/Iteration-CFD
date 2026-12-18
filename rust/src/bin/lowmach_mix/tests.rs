@@ -10,7 +10,10 @@
 //! discrete host twin and against Ogata & Banks (1961) (U.S. Geological
 //! Survey Professional Paper 411-A, a US-Government work), the mixture
 //! equation of state, the shipped example, and the driver's refusals by
-//! name.
+//! name. SPEC-LIT §133.14's gates (T20-SPC-02) follow: the hydrostatic
+//! column of the mixture density, a light and a heavy jet under gravity,
+//! the damped `k` of a stable column, the equal-W tracer's bitwise `T_v`,
+//! and the per-member `cp` of a heated box and a cold-ammonia duct.
 
 use std::path::{Path, PathBuf};
 
@@ -233,26 +236,22 @@ fn mixture_duct_step_matches_ogata_banks() {
     assert!(eff <= 0.4 * lead, "max|Y - C(D+D_num)| {eff:.4e} is above 0.4 x lead {lead:.4e}");
     assert!(rms <= 6.5e-3, "RMS {rms:.4e} is above 6.5e-3");
 
-    // (c) bounds, the closure, the density.
+    // (c) bounds, the closure, the density - air's EOS at each cell's own
+    // T (SPEC-LIT §133.14: the single build's T-solve floor moves T itself).
     let sum_tol = if single { 1.0e-7 } else { 1.0e-15 };
     let rho_tol = if single { 1.0e-6 } else { 1.0e-12 };
-    let rho_ref = P0 / (R_U * 300.0 / W_AIR);
+    let temp = state(&end, "T");
     let mut worst_sum = 0.0f64;
     let mut worst_rho = 0.0f64;
     for c in 0..n {
         assert!((0.0..=1.0).contains(&y[c]), "TRACER {} in cell {c} is outside [0, 1]", y[c]);
         worst_sum = worst_sum.max((y[c] + air[c] - 1.0).abs());
+        let rho_ref = P0 / (R_U * temp[c] / W_AIR);
         worst_rho = worst_rho.max((rho[c] - rho_ref).abs() / rho_ref);
     }
-    println!("  [133.13] T1 |Y + AIR - 1| {worst_sum:.3e}, rho rel {worst_rho:.3e} of {rho_ref}");
+    println!("  [133.14] T1 |Y + AIR - 1| {worst_sum:.3e}, rho rel {worst_rho:.3e} of air's EOS at the cell's own T");
     assert!(worst_sum <= sum_tol, "the closure is off by {worst_sum:.3e}");
-    if single && worst_rho > rho_tol {
-        // A registered miss (house rule): the brief's single tolerance is
-        // printed against, not asserted.
-        println!("  [133.13] T1 MISSED (single): rho rel {worst_rho:.3e} > {rho_tol:.0e}");
-    } else {
-        assert!(worst_rho <= rho_tol, "rho left the air density by {worst_rho:.3e}");
-    }
+    assert!(worst_rho <= rho_tol, "rho left the air density at its own T by {worst_rho:.3e}");
 }
 
 /// **SPEC-LIT 133.13, (133.19)-(133.20).** 30 % NH3 by mass in air,
@@ -297,10 +296,10 @@ fn mixture_density_is_the_mixture_eos() {
     assert!(u_err <= u_tol, "Ux moved by {u_err:.3e}");
 }
 
-/// **SPEC-LIT 133.13, the shipped example.** `cases/nh3PuffBox.jsonc` runs
-/// ten steps: finite, `NH3` and `AIR` written and no `HRR`, the closure
-/// holding, ammonia entering, and every `rho` between pure ammonia's and
-/// pure air's at 293.15 K.
+/// **SPEC-LIT 133.13, the shipped example.** `cases/nh3PuffBox.jsonc`
+/// (gravity and `species.cp` on, §133.14) runs ten steps: finite, `NH3` and
+/// `AIR` written and no `HRR`, the closure holding, ammonia entering, and
+/// every `rho` between pure ammonia's and pure air's at the cell's own `T`.
 #[test]
 fn shipped_nh3_puff_box_runs() {
     if Gpu::new(0).is_err() {
@@ -315,25 +314,23 @@ fn shipped_nh3_puff_box_runs() {
     let y = state(&end, "NH3");
     let air = state(&end, "AIR");
     let rho = state(&end, "rho");
+    let temp = state(&end, "T");
     let sum_tol = if cfg!(feature = "single") { 1.0e-6 } else { 1.0e-12 };
-    let (lo, hi) = (0.7079990546184983 * (1.0 - 1e-6), 1.2040972472143983 * (1.0 + 1e-6));
+    let w_nh3 = 0.017031f64;
     let mut worst = 0.0f64;
-    let mut out_of_band = 0.0f64;
+    let mut margin = f64::INFINITY;
     for c in 0..y.len() {
         assert!(y[c].is_finite() && rho[c].is_finite(), "cell {c} is not finite");
         assert!((0.0..=1.0).contains(&y[c]), "NH3 {} in cell {c}", y[c]);
         worst = worst.max((y[c] + air[c] - 1.0).abs());
+        // The pure-member band at the cell's own T (SPEC-LIT §133.14).
+        let lo = P0 * w_nh3 / (R_U * temp[c]) * (1.0 - 1e-6);
+        let hi = P0 * W_AIR / (R_U * temp[c]) * (1.0 + 1e-6);
         let r = rho[c];
-        if cfg!(feature = "single") && !(r >= lo && r <= hi) {
-            // A registered miss (house rule), printed rather than asserted.
-            out_of_band = out_of_band.max((r / hi - 1.0).max(lo / r - 1.0));
-        } else {
-            assert!(r >= lo && r <= hi, "rho {r} in cell {c} is outside [{lo}, {hi}]");
-        }
+        assert!(r >= lo && r <= hi, "rho {r} in cell {c} is outside [{lo}, {hi}] at T {}", temp[c]);
+        margin = margin.min((r / lo - 1.0).min(1.0 - r / hi));
     }
-    if out_of_band > 0.0 {
-        println!("  [133.13] T3 MISSED (single): rho leaves the pure-member band by rel {out_of_band:.3e} beyond its 1e-6 slack");
-    }
+    println!("  [133.14] T3 rho inside the own-T band in every cell, least margin rel {margin:.3e}");
     let y_max = y.iter().fold(0.0f64, |a, v| a.max(*v));
     println!("  [133.13] T3 puff box: {} cells, max NH3 {y_max:.4e}, |NH3 + AIR - 1| {worst:.3e}", y.len());
     assert!(worst <= sum_tol, "the closure is off by {worst:.3e}");
@@ -341,8 +338,9 @@ fn shipped_nh3_puff_box_runs() {
 }
 
 /// **SPEC-LIT 133.13, row D.** What the mixture cannot honour is refused by
-/// name before the time loop; an equal-W tracer runs under gravity; every
-/// other driver's loader refuses the case.
+/// name before the time loop (D1-D4 and D6; D5 is retired by §133.14); an
+/// NH3 duct and an equal-W tracer run under gravity; every other driver's
+/// loader refuses the case.
 #[test]
 fn mixture_refusals_name_the_setting() {
     if Gpu::new(0).is_err() {
@@ -362,9 +360,11 @@ fn mixture_refusals_name_the_setting() {
     refuse("steady", &steady, &["-iters", "3"], "species");
     refuse("backward", &base.replace(r#""ddt": "Euler""#, r#""ddt": "backward""#), &tr, "numerics.ddt");
     refuse("restart", &base, &["-endTime", "0.02", "-deltaT", "0.01", "-restartWrite", "2"], "restart");
-    let g = r#""gravity": [0, 0, 0]"#;
-    refuse("gravity", &base.replace(g, r#""gravity": [0, 0, -9.81]"#), &tr, "physics.gravity");
     refuse("named", &base.replace("NH3", "nut"), &tr, "species.names");
+    // An NH3 duct runs under gravity (SPEC-LIT §133.14 retired D5).
+    let path = write_mix_case("nh3g", &duct_case(NH3_AIR, "[0, 0, -9.81]", 0.02, 0.01));
+    let end = run_case(&path, &tr).expect("an NH3 duct runs under gravity");
+    assert_eq!(end.steps, 2);
     // An equal-W tracer runs under gravity.
     let tracer = duct_case(TRACER, "[0, 0, -9.81]", 0.02, 0.01);
     let path = write_mix_case("tracerg", &tracer);
@@ -376,4 +376,515 @@ fn mixture_refusals_name_the_setting() {
         Err(Error::Refused(m)) => assert!(m.contains("species") && m.contains("ofgpu-lowmach"), "{m}"),
         other => panic!("common::load_case must refuse a mixture case: {other:?}"),
     }
+}
+
+// ==========================================================================
+//  SPEC-LIT §133.14: composition buoyancy and per-member cp (T20-SPC-02)
+// ==========================================================================
+
+/// CO2's molar mass, kg/mol (standard atomic weights C 12.011, O 15.999).
+const W_CO2: f64 = 0.044009;
+/// NH3's molar mass, kg/mol (as T2's).
+const W_NH3: f64 = 0.017031;
+/// `TRef` of every case below, K.
+const T_REF: f64 = 293.15;
+
+/// [`run_case`] with `Options::snapshot` set, so `RunEnd::snapshot` carries
+/// `U`, `p` and every turbulence field.
+fn run_snap(path: &Path, args: &[&str]) -> Result<crate::RunEnd, Error> {
+    let mut a = vec!["ofgpu-lowmach".to_string(), path.to_string_lossy().to_string()];
+    a.extend(args.iter().map(|s| (*s).to_string()));
+    let mut o = crate::parse(&a)?;
+    o.snapshot = true;
+    crate::run(&o)
+}
+
+/// One named field of the run's `final_flow` (or `snapshot`), in f64.
+fn field_of(fields: &[(String, Vec<ofgpu::Scalar>)], name: &str) -> Vec<f64> {
+    fields
+        .iter()
+        .find(|(n, _)| n == name)
+        .unwrap_or_else(|| panic!("{name} is not in the readout"))
+        .1
+        .iter()
+        .map(|v| f64::from(*v))
+        .collect()
+}
+
+/// The numerics block of [`duct_case`], with `tol()`.
+fn numerics() -> String {
+    let tol = tol();
+    format!(
+        r#""numerics": {{
+    "algorithm": {{ "kind": "PIMPLE", "correctors": 2 }},
+    "ddt": "Euler",
+    "div": {{ "default": "Gauss upwind", "div(phi,U)": "Gauss upwind", "div(phi,T)": "bounded Gauss upwind" }},
+    "grad": "Gauss linear",
+    "laplacian": {{ "snGrad": "corrected", "nonOrthogonalCorrectors": 0 }},
+    "relaxation": {{ "U": 1.0, "p": 1.0, "T": 1.0, "Yi": 1.0 }},
+    "solvers": [
+      {{ "match": "p", "solver": "PBiCGStab", "preconditioner": "DIC", "tolerance": {tol:e}, "relTol": 0.0, "maxIter": 1000 }},
+      {{ "match": "U", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": {tol:e}, "relTol": 0.0, "maxIter": 1000 }},
+      {{ "match": "T", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": {tol:e}, "relTol": 0.0, "maxIter": 1000 }},
+      {{ "match": "Yi", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": {tol:e}, "relTol": 0.0, "maxIter": 1000 }}
+    ]
+  }}"#
+    )
+}
+
+/// T5's column: 2 x 1 x 20 cells over 0.02 x 0.01 x 0.2 m (`h` 0.01 m),
+/// CO2 held at 1 on the `floor` wall and at 0 on the open `top`, symmetric
+/// sides, `T` = `TRef` everywhere, gravity -9.81 in z. `key` is spliced
+/// after `"inert": "AIR",` (empty: the key absent).
+fn column_case(key: &str) -> String {
+    format!(
+        r#"{{
+  "name": "co2Column",
+  "mesh": {{
+    "kind": "cartesian",
+    "bounds": {{ "min": [0, 0, 0], "max": [0.02, 0.01, 0.2] }},
+    "cells": [2, 1, 20],
+    "boundaries": {{ "xmin": "sideA", "xmax": "sideB", "ymin": "sideC", "ymax": "sideD", "zmin": "floor", "zmax": "top" }}
+  }},
+  "physics": {{
+    "gravity": [0, 0, -9.81],
+    "fluid": {{ "nu": 1.5e-5, "Pr": 0.71, "Prt": 0.85, "TRef": 293.15 }},
+    "buoyancy": "densityRatio"
+  }},
+  "patches": [
+    {{
+      "match": "top", "kind": "open",
+      "U": {{ "type": "zeroGradient" }},
+      "p": {{ "type": "fixedValue", "value": 0.0 }},
+      "T": {{ "type": "inletOutlet", "inletValue": 293.15 }}
+    }},
+    {{ "match": "side.*", "kind": "symmetry" }},
+    {{
+      "match": "floor", "kind": "wall",
+      "U": {{ "type": "fixedValue", "value": [0, 0, 0] }},
+      "p": {{ "type": "zeroGradient" }},
+      "T": {{ "type": "zeroGradient" }}
+    }}
+  ],
+  "initial": {{ "U": [0, 0, 0], "T": 293.15, "p": 0.0 }},
+  {},
+  "run": {{ "endTime": 25.0, "deltaT": 0.02 }},
+  "species": {{ "names": ["CO2", "AIR"], "inert": "AIR",{key}
+    "W": {{ "CO2": 0.044009, "AIR": 0.0289647 }},
+    "transport": {{ "D": {{ "CO2": 0.02 }} }},
+    "initial": {{ "CO2": 0.0 }},
+    "patches": [ {{ "match": "floor", "Y": {{ "CO2": {{ "type": "fixedValue", "value": 1.0 }} }} }},
+                 {{ "match": "top", "Y": {{ "CO2": {{ "type": "fixedValue", "value": 0.0 }} }} }} ] }}
+}}"#,
+        numerics()
+    )
+}
+
+/// `c_k` of (133.29) for a member of molar mass `w` against air, the
+/// reference composition being pure air (`Y0 = 0`).
+fn c_of(w: f64) -> f64 {
+    (1.0 / w - 1.0 / W_AIR) / (1.0 / W_AIR)
+}
+
+/// **SPEC-LIT §133.14, T5.** A CO2 column held at rest by its floor wall
+/// reaches the hydrostatic balance of the mixture density: (a) `U` vanishes;
+/// (b) every vertical face's `p_N - p_P` is `h g_z (T_ref/T_v,f - 1)` with
+/// `T_v = T (1 + c_CO2 Y)` (133.29)-(133.30); (c) the force is not vacuous
+/// near the floor; (d) with the key false the body force reads `T` = `TRef`
+/// only and `p` stays flat. Run to `t` = 25 s: the collocated scheme's
+/// start-up odd-even mode decays only by viscosity (about `4 nu/h^2` = 0.6/s),
+/// so a 5 s run ends with it still at max|U| 3.3e-4.
+#[test]
+fn composition_hydrostatic_column() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let single = cfg!(feature = "single");
+    let args = ["-endTime", "25", "-deltaT", "0.02", "-check", "250"];
+    let on = run_case(&write_mix_case("col_on", &column_case("")), &args).expect("the column runs (on)");
+    let off = run_case(&write_mix_case("col_off", &column_case(r#" "compositionBuoyancy": false,"#)), &args)
+        .expect("the column runs (off)");
+    assert_eq!(on.steps, 1250);
+    let (h, gz, c) = (0.01f64, -9.81f64, c_of(W_CO2));
+    let faces = |end: &crate::RunEnd| -> (Vec<f64>, Vec<f64>) {
+        let t = state(end, "T");
+        let y = state(end, "CO2");
+        let p = field_of(&end.final_flow, "p");
+        let (mut want, mut got) = (Vec::new(), Vec::new());
+        for i in 0..2 {
+            for k in 0..19 {
+                let (a, b) = (i + 2 * k, i + 2 * (k + 1));
+                let tv = |q: usize| t[q] * (1.0 + c * y[q]);
+                want.push(h * gz * (T_REF / ((tv(a) + tv(b)) / 2.0) - 1.0));
+                got.push(p[b] - p[a]);
+            }
+        }
+        (want, got)
+    };
+    let umax = |end: &crate::RunEnd| {
+        ["Ux", "Uy", "Uz"]
+            .iter()
+            .flat_map(|n| field_of(&end.final_flow, n))
+            .fold(0.0f64, |a, v| a.max(v.abs()))
+    };
+    let (want, got) = faces(&on);
+    let (_, got_off) = faces(&off);
+    let scale = want.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let resid = want.iter().zip(&got).fold(0.0f64, |a, (w, g)| a.max((w - g).abs()));
+    let off_max = got_off.iter().fold(0.0f64, |a, v| a.max(v.abs()));
+    let (u_on, u_off) = (umax(&on), umax(&off));
+    let y_diff = state(&on, "CO2").iter().zip(state(&off, "CO2")).fold(0.0f64, |a, (p, q)| a.max((p - q).abs()));
+    println!(
+        "  [133.14] T5 on: max|U| {u_on:.3e}, max|got - want| {resid:.3e} of max|want| {scale:.4e}, \
+         bottom face want {:.6e} got {:.6e}; off: max|U| {u_off:.3e}, max|dp| {off_max:.3e}; \
+         max|Y_on - Y_off| {y_diff:.3e}",
+        want[0], got[0]
+    );
+    // Diagnostic: the on - off pressure difference against `want`, which
+    // isolates the composition body force from any residue of the start-up
+    // mode common to both runs.
+    let diff = want
+        .iter()
+        .zip(got.iter().zip(&got_off))
+        .fold(0.0f64, |a, (w, (g, o))| a.max((w - (g - o)).abs()));
+    println!("  [133.14] T5 diagnostic: max|(got_on - got_off) - want| {diff:.3e} of max|want| {scale:.4e}");
+    let (u_tol, r_tol) = if single { (1.0e-4, 1.0e-3) } else { (1.0e-7, 1.0e-6) };
+    assert!(u_on <= u_tol, "(a) max|U| {u_on:.3e} > {u_tol:e}");
+    assert!(resid <= r_tol * scale, "(b) the face balance is off by {resid:.3e} > {r_tol:e} x {scale:.4e}");
+    assert!(want[0] <= -0.03 && want[19] <= -0.03, "(c) the bottom faces' force {} / {} is not below -0.03", want[0], want[19]);
+    assert!(off_max <= r_tol * scale, "(d) p is not flat with the key false: {off_max:.3e}");
+}
+
+/// T6's slot: 20 x 1 x 20 cells over 0.2 x 0.01 x 0.2 m, the member `x`
+/// (molar mass `w`) entering pure at 0.05 m/s through a 4-cell window `jet`
+/// on `xmin` centred at z 0.1, an open `outlet` on `xmax`, walls elsewhere.
+fn jet_case(x: &str, w: f64, gravity: &str) -> String {
+    format!(
+        r#"{{
+  "name": "jetSlot",
+  "mesh": {{
+    "kind": "cartesian",
+    "bounds": {{ "min": [0, 0, 0], "max": [0.2, 0.01, 0.2] }},
+    "cells": [20, 1, 20],
+    "boundaries": {{ "xmin": "west", "xmax": "outlet", "ymin": "sideA", "ymax": "sideB", "zmin": "floor", "zmax": "top" }},
+    "regions": [ {{ "name": "jet", "on": "xmin", "shape": {{ "kind": "box", "min": [-1, -1, 0.08], "max": [1, 1, 0.12] }} }} ]
+  }},
+  "physics": {{
+    "gravity": {gravity},
+    "fluid": {{ "nu": 1.5e-5, "Pr": 0.71, "Prt": 0.85, "TRef": 293.15 }},
+    "buoyancy": "densityRatio"
+  }},
+  "patches": [
+    {{
+      "match": "jet", "kind": "inlet",
+      "U": {{ "type": "fixedValue", "value": [0.05, 0, 0] }},
+      "p": {{ "type": "zeroGradient" }},
+      "T": {{ "type": "fixedValue", "value": 293.15 }}
+    }},
+    {{
+      "match": "outlet", "kind": "open",
+      "U": {{ "type": "zeroGradient" }},
+      "p": {{ "type": "fixedValue", "value": 0.0 }},
+      "T": {{ "type": "inletOutlet", "inletValue": 293.15 }}
+    }},
+    {{ "match": "side.*", "kind": "symmetry" }},
+    {{
+      "match": ".*", "kind": "wall",
+      "U": {{ "type": "fixedValue", "value": [0, 0, 0] }},
+      "p": {{ "type": "zeroGradient" }},
+      "T": {{ "type": "zeroGradient" }}
+    }}
+  ],
+  "initial": {{ "U": [0, 0, 0], "T": 293.15, "p": 0.0 }},
+  {},
+  "run": {{ "endTime": 0.3, "deltaT": 0.002 }},
+  "species": {{ "names": ["{x}", "AIR"], "inert": "AIR",
+    "W": {{ "{x}": {w:e}, "AIR": 0.0289647 }},
+    "transport": {{ "Sc": {{ "{x}": 0.71 }} }},
+    "initial": {{ "{x}": 0.0 }},
+    "patches": [ {{ "match": "jet", "Y": {{ "{x}": {{ "type": "fixedValue", "value": 1.0 }} }} }} ] }}
+}}"#,
+        numerics()
+    )
+}
+
+/// **SPEC-LIT §133.14, T6.** A light (NH3) and a heavy (CO2) jet into air at
+/// rest: under gravity the member's mass centroid rises or sinks and its
+/// mass-mean vertical velocity has the sign of `-(rho - rho_ref) g`; at
+/// zero gravity the centroid stays on the slot's mid-plane.
+#[test]
+fn composition_buoyancy_moves_light_up_and_heavy_down() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let single = cfg!(feature = "single");
+    let args = ["-endTime", "0.3", "-deltaT", "0.002", "-check", "50"];
+    let metrics = |x: &str, w: f64, g: &str| -> (f64, f64) {
+        let path = write_mix_case(&format!("jet_{x}"), &jet_case(x, w, g));
+        let end = run_case(&path, &args).expect("the jet runs");
+        assert_eq!(end.steps, 150);
+        let rho = state(&end, "rho");
+        let y = state(&end, x);
+        let uz = field_of(&end.final_flow, "Uz");
+        let (mut m, mut mz, mut mw) = (0.0f64, 0.0f64, 0.0f64);
+        for c in 0..rho.len() {
+            let z = ((c / 20) as f64 + 0.5) * 0.01;
+            let mass = rho[c] * y[c];
+            m += mass;
+            mz += mass * z;
+            mw += mass * uz[c];
+        }
+        (mz / m, mw / m)
+    };
+    let (nh3_g0, nh3_w0) = metrics("NH3", W_NH3, "[0, 0, 0]");
+    let (co2_g0, co2_w0) = metrics("CO2", W_CO2, "[0, 0, 0]");
+    let (nh3_z, nh3_w) = metrics("NH3", W_NH3, "[0, 0, -9.81]");
+    let (co2_z, co2_w) = metrics("CO2", W_CO2, "[0, 0, -9.81]");
+    println!(
+        "  [133.14] T6 g = 0: NH3 z-0.1 {:.3e} w {nh3_w0:.3e}, CO2 z-0.1 {:.3e} w {co2_w0:.3e}; \
+         g = -9.81: NH3 z-0.1 {:+.5} w {nh3_w:+.4}, CO2 z-0.1 {:+.5} w {co2_w:+.4} \
+         (proxy +0.01535/+0.154, -0.01703/-0.178)",
+        nh3_g0 - 0.1,
+        co2_g0 - 0.1,
+        nh3_z - 0.1,
+        co2_z - 0.1
+    );
+    let z_tol = if single { 1.0e-5 } else { 1.0e-9 };
+    assert!((nh3_g0 - 0.1).abs() <= z_tol, "NH3 at g = 0 left the mid-plane by {:.3e}", nh3_g0 - 0.1);
+    assert!((co2_g0 - 0.1).abs() <= z_tol, "CO2 at g = 0 left the mid-plane by {:.3e}", co2_g0 - 0.1);
+    assert!(nh3_z - 0.1 >= 0.005 && nh3_w >= 0.05, "NH3 did not rise: z-0.1 {} w {nh3_w}", nh3_z - 0.1);
+    assert!(co2_z - 0.1 <= -0.005 && co2_w <= -0.05, "CO2 did not sink: z-0.1 {} w {co2_w}", co2_z - 0.1);
+}
+
+/// T8's column: [`column_case`] with a RAS k-epsilon block, the `floor` an
+/// inlet at rest (no wall function) holding `k` 1e-4 and `epsilon` 1e-5,
+/// run 200 steps to t = 1 s.
+fn turbulent_column_case(key: &str) -> String {
+    // The case's own `patches` comes first; the species block's is left.
+    column_case(key)
+        .replacen(
+            r#"  "patches": ["#,
+            r#"  "turbulence": { "kind": "RAS", "model": "kEpsilon", "wallFunctions": { "kappa": 0.41, "E": 9.8 } },
+  "patches": ["#,
+            1,
+        )
+        .replace(
+            r#""T": { "type": "inletOutlet", "inletValue": 293.15 }"#,
+            r#""T": { "type": "inletOutlet", "inletValue": 293.15 },
+      "k": { "type": "zeroGradient" },
+      "epsilon": { "type": "zeroGradient" }"#,
+        )
+        .replace(
+            r#""match": "floor", "kind": "wall",
+      "U": { "type": "fixedValue", "value": [0, 0, 0] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "zeroGradient" }"#,
+            r#""match": "floor", "kind": "inlet",
+      "U": { "type": "fixedValue", "value": [0, 0, 0] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "fixedValue", "value": 293.15 },
+      "k": { "type": "fixedValue", "value": 1e-4 },
+      "epsilon": { "type": "fixedValue", "value": 1e-5 }"#,
+        )
+        .replace(
+            r#""initial": { "U": [0, 0, 0], "T": 293.15, "p": 0.0 }"#,
+            r#""initial": { "U": [0, 0, 0], "T": 293.15, "p": 0.0, "k": 1e-4, "epsilon": 1e-5 }"#,
+        )
+}
+
+/// **SPEC-LIT §133.14, T8.** In T5's stably stratified CO2 column with
+/// k-epsilon, (133.31)'s `G_b` is negative: the turbulence kinetic energy
+/// with composition buoyancy on ends below the run with the key false.
+#[test]
+fn composition_buoyancy_damps_k_in_a_stable_column() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let on_case = turbulent_column_case("");
+    assert!(on_case.contains(r#""kind": "inlet""#) && on_case.contains("kEpsilon"), "the edits applied");
+    let args = ["-endTime", "1", "-deltaT", "0.005", "-check", "100"];
+    let on = run_snap(&write_mix_case("kcol_on", &on_case), &args).expect("the k column runs (on)");
+    let off = run_snap(&write_mix_case("kcol_off", &turbulent_column_case(r#" "compositionBuoyancy": false,"#)), &args)
+        .expect("the k column runs (off)");
+    let k_on: f64 = field_of(&on.snapshot, "k").iter().sum();
+    let k_off: f64 = field_of(&off.snapshot, "k").iter().sum();
+    let rel = (k_off - k_on) / k_off;
+    println!("  [133.14] T8 sum k: on {k_on:.6e}, off {k_off:.6e}, (off - on)/off {rel:.4e}");
+    assert!(k_on < k_off && rel >= 1.0e-2, "composition buoyancy did not damp k: on {k_on:e} off {k_off:e}");
+}
+
+/// Every array of `final_state` and `final_flow` of `a` and `b`, bit for
+/// bit; the first difference panics naming the field and the cell.
+fn assert_bitwise(what: &str, a: &crate::RunEnd, b: &crate::RunEnd) {
+    for (la, lb) in [(&a.final_state, &b.final_state), (&a.final_flow, &b.final_flow)] {
+        assert_eq!(la.len(), lb.len(), "{what}: the readouts differ in length");
+        for ((na, va), (nb, vb)) in la.iter().zip(lb.iter()) {
+            assert_eq!(na, nb, "{what}: the readouts differ in order");
+            assert_eq!(va.len(), vb.len(), "{what}: {na} differs in length");
+            for (c, (x, y)) in va.iter().zip(vb).enumerate() {
+                assert!(x.to_bits() == y.to_bits(), "{what}: {na} differs at cell {c}: {x:e} vs {y:e}");
+            }
+        }
+    }
+}
+
+/// **SPEC-LIT §133.14, T9.** An equal-W tracer under gravity along the duct,
+/// at `T` 300 K != `TRef` (the body force is not zero): `T_v` is built
+/// with `c = 0` and equals `T` bit for bit, so the run with the key absent
+/// is bitwise the run with the key false.
+#[test]
+fn equal_w_tracer_under_gravity_is_bitwise() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let args = ["-endTime", "0.2", "-deltaT", "0.01", "-check", "50"];
+    let on = duct_case(TRACER, "[-9.81, 0, 0]", 0.2, 0.01);
+    let off = duct_case(&TRACER.replace(r#""inert": "AIR","#, r#""inert": "AIR", "compositionBuoyancy": false,"#), "[-9.81, 0, 0]", 0.2, 0.01);
+    assert_ne!(on, off, "the key is in the off case");
+    let a = run_case(&write_mix_case("tr_on", &on), &args).expect("the tracer runs (on)");
+    let b = run_case(&write_mix_case("tr_off", &off), &args).expect("the tracer runs (off)");
+    assert_eq!(a.steps, 20);
+    assert!(!a.final_flow.is_empty() && !a.final_state.is_empty());
+    assert_bitwise("T9", &a, &b);
+    println!("  [133.14] T9 key absent == key false, bitwise over {} + {} arrays", a.final_state.len(), a.final_flow.len());
+}
+
+/// T10's box: 4 x 1 x 1 cells over 0.1 m, `xmax` open with `T`
+/// zeroGradient, walls elsewhere, 30 % NH3 in air at 300 K, gravity zero;
+/// `cp` the `species.cp` entry (empty: none).
+fn heated_box_case(cp: &str) -> String {
+    format!(
+        r#"{{
+  "name": "heatedBox",
+  "mesh": {{
+    "kind": "cartesian",
+    "bounds": {{ "min": [0, 0, 0], "max": [0.1, 0.1, 0.1] }},
+    "cells": [4, 1, 1],
+    "boundaries": {{ "xmin": "w0", "xmax": "outlet", "ymin": "w1", "ymax": "w2", "zmin": "w3", "zmax": "w4" }}
+  }},
+  "physics": {{
+    "gravity": [0, 0, 0],
+    "fluid": {{ "nu": 1.5e-5, "Pr": 0.71, "Prt": 0.85, "TRef": 293.15 }},
+    "buoyancy": "densityRatio"
+  }},
+  "patches": [
+    {{
+      "match": "outlet", "kind": "open",
+      "U": {{ "type": "zeroGradient" }},
+      "p": {{ "type": "fixedValue", "value": 0.0 }},
+      "T": {{ "type": "zeroGradient" }}
+    }},
+    {{
+      "match": ".*", "kind": "wall",
+      "U": {{ "type": "fixedValue", "value": [0, 0, 0] }},
+      "p": {{ "type": "zeroGradient" }},
+      "T": {{ "type": "zeroGradient" }}
+    }}
+  ],
+  "initial": {{ "U": [0, 0, 0], "T": 300.0, "p": 0.0 }},
+  {},
+  "run": {{ "endTime": 0.01, "deltaT": 0.01 }},
+  "species": {{ "names": ["NH3", "AIR"], "inert": "AIR",{cp}
+    "W": {{ "NH3": 0.017031, "AIR": 0.0289647 }},
+    "transport": {{ "D": {{ "NH3": 2.0e-5 }} }},
+    "initial": {{ "NH3": 0.3 }} }}
+}}"#,
+        numerics()
+    )
+}
+
+/// **SPEC-LIT §133.14, T10.** A uniform 30 % NH3 box heated by 1e5 W/m3 for
+/// one step of 0.01 s rises by `q dt/(rho^0 cp_mix)` with (133.32)'s
+/// `cp_mix = 0.3 x 2093.4 + 0.7 x 1006`, and by `q dt/(rho^0 1006)` without
+/// `species.cp`.
+#[test]
+fn per_member_cp_heats_by_the_mixture_cp() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let single = cfg!(feature = "single");
+    let args = ["-heaterPower", "100", "-endTime", "0.01", "-deltaT", "0.01", "-check", "1"];
+    let cp = r#" "cp": { "NH3": 2093.4, "AIR": 1006 },"#;
+    let a = run_case(&write_mix_case("heat_cp", &heated_box_case(cp)), &args).expect("the box runs (cp)");
+    let b = run_case(&write_mix_case("heat_nocp", &heated_box_case("")), &args).expect("the box runs (no cp)");
+    assert_eq!(a.steps, 1);
+    let (ta, tb) = (state(&a, "T"), state(&b, "T"));
+    let tol = if single { 1.0e-4 } else { 1.0e-10 };
+    let ea = ta.iter().fold(0.0f64, |m, t| m.max((t - 300.77206715207325).abs()));
+    let eb = tb.iter().fold(0.0f64, |m, t| m.max((t - 301.0224287289613).abs()));
+    println!(
+        "  [133.14] T10 T^1 with cp {:.14} (err {ea:.3e}), without {:.14} (err {eb:.3e}), rise ratio {:.10}",
+        ta[0],
+        tb[0],
+        (tb[0] - 300.0) / (ta[0] - 300.0)
+    );
+    assert!(ea <= tol, "with species.cp T^1 is off 300.77206715207325 by {ea:.3e}");
+    assert!(eb <= tol, "without species.cp T^1 is off 301.0224287289613 by {eb:.3e}");
+}
+
+/// **SPEC-LIT §133.14, T11.** Cold (250 K) ammonia entering the 300 K duct:
+/// (a) its own `cp` (A) moves `T` from the one-`cp` run (B) by more than
+/// 0.5 K and (133.17)'s meter is positive (the source is negative; the
+/// budget reports `-sum q V`); (b) equal `cp` (C) is B to the closure's
+/// rounding. The per-member enthalpy mixing line is printed, not asserted
+/// (decision 11: the T form carries the enthalpy of the laminar flux only).
+#[test]
+fn cold_ammonia_mixes_by_its_own_cp() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let single = cfg!(feature = "single");
+    let species = |cp: &str| {
+        format!(
+            r#""species": {{ "names": ["NH3", "AIR"], "inert": "AIR",{cp}
+    "W": {{ "NH3": 0.017031, "AIR": 0.0289647 }},
+    "transport": {{ "D": {{ "NH3": 2.0e-5 }} }},
+    "initial": {{ "NH3": 0.0 }},
+    "patches": [ {{ "match": "inlet", "Y": {{ "NH3": {{ "type": "fixedValue", "value": 1.0 }} }} }} ] }}"#
+        )
+    };
+    let cold = |cp: &str| {
+        let text = duct_case(&species(cp), "[0, 0, 0]", 2.0, 0.01);
+        let inlet_t = r#""T": { "type": "fixedValue", "value": 300.0 }"#;
+        assert_eq!(text.matches(inlet_t).count(), 1, "the inlet T is the one fixedValue T");
+        // The pressure solve is PCG + DIC here, not duct_case's PBiCGStab:
+        // with the cold NH3 inlet PBiCGStab + DIC breaks down on this p
+        // matrix in the first step, with or without species.cp (an odd-even
+        // U of 1e2-1e8 x the duct's speed, erratic in the inlet T), and PCG
+        // solves the same symmetric system (T20-SPC-02's run).
+        let p_bicg = r#""match": "p", "solver": "PBiCGStab""#;
+        assert_eq!(text.matches(p_bicg).count(), 1, "one p solver entry");
+        text.replace(inlet_t, r#""T": { "type": "fixedValue", "value": 250.0 }"#)
+            .replace(p_bicg, r#""match": "p", "solver": "PCG""#)
+    };
+    let args = ["-endTime", "2.0", "-deltaT", "0.01", "-check", "50"];
+    let a = run_case(&write_mix_case("cold_a", &cold(r#" "cp": { "NH3": 2093.4, "AIR": 1006 },"#)), &args)
+        .expect("the cold duct runs (A)");
+    let b = run_case(&write_mix_case("cold_b", &cold("")), &args).expect("the cold duct runs (B)");
+    let c = run_case(&write_mix_case("cold_c", &cold(r#" "cp": { "NH3": 1006, "AIR": 1006 },"#)), &args)
+        .expect("the cold duct runs (C)");
+    assert_eq!(a.steps, 200);
+    let (ta, tb, tc) = (state(&a, "T"), state(&b, "T"), state(&c, "T"));
+    let (ya, yb) = (state(&a, "NH3"), state(&b, "NH3"));
+    let d_ab = ta.iter().zip(&tb).fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
+    let d_cb = tc.iter().zip(&tb).fold(0.0f64, |m, (x, y)| m.max((x - y).abs()));
+    let meter = a.budget.expect("the budget is computed every run").enthalpy_diffusion_w;
+    let meter_b = b.budget.expect("the budget is computed every run").enthalpy_diffusion_w;
+    let (cp_n, cp_a) = (2093.4f64, 1006.0f64);
+    let line = |y: f64, cn: f64| (y * cn * 250.0 + (1.0 - y) * cp_a * 300.0) / (y * cn + (1.0 - y) * cp_a);
+    let dev = |t: &[f64], y: &[f64], cn: f64| {
+        t.iter()
+            .zip(y)
+            .filter(|(_, y)| **y > 0.1 && **y < 0.9)
+            .fold(0.0f64, |m, (t, y)| m.max((t - line(*y, cn)).abs()))
+    };
+    let (dev_a, dev_b) = (dev(&ta, &ya, cp_n), dev(&tb, &yb, cp_a));
+    println!(
+        "  [133.14] T11 max|T_A - T_B| {d_ab:.4} K, A's (133.17) meter {meter:.6e} W (B {meter_b:e}), \
+         max|T_C - T_B| {d_cb:.3e} K; mixing line (printed, not asserted): A {dev_a:.4} K, B {dev_b:.4} K"
+    );
+    assert!(d_ab > 0.5, "(a) species.cp moved T by only {d_ab:.4} K");
+    assert!(meter.is_finite() && meter > 0.0, "(a) the enthalpy-diffusion meter is {meter:e}");
+    let tol = if single { 2.0e-3 } else { 1.0e-9 };
+    assert!(d_cb <= tol, "(b) equal cp moved T by {d_cb:.3e} K");
 }

@@ -51729,14 +51729,14 @@ it through `common::load_case`.
    (133.17)'s `sum_k cp_k j_k . grad T` vanishes identically because
    `sum_k j_k = 0`, and (133.18) gives `cp`. *Stated limitation:* a member
    whose real `cp` differs (NH3's is about twice air's) mixes to the wrong
-   adiabatic temperature; a per-member `cp` is left for later.
+   adiabatic temperature; `species.cp` gives one (§133.14).
 5. *The molar change.* (133.24) without its reaction half, with the
    conductance the species equation assembles - (133.26) below. The reacting
    route stays laminar-only in (133.24) (§133.11); it is not changed.
-6. *Composition buoyancy.* The `densityRatio` body force reads `T` only
-   (§121.7). Until T20-SPC-02 a non-zero gravity is refused when any solved
-   member's `W` differs from the inert member's (an exact compare); an
-   equal-`W` tracer runs under gravity.
+6. *Composition buoyancy* is §133.14's: under gravity the `densityRatio`
+   body force and `G_b` read the virtual temperature (133.29), so they read
+   the mixture density. D5 (non-zero gravity refused when a member's `W`
+   differed from the inert member's) is retired.
 7. *The example* is `cases/nh3PuffBox.jsonc` at the top level, where the
    shipped-case scan reads it.
 
@@ -51763,7 +51763,22 @@ their levels, SPEC-LIT 13.3); the members' `inletOutlet` faces; `rho` by
 ahead of `-heaterPower`, the thermostat and the case's sources;
 `Energy::update_target_divergence`, `Simple::correct_outer_low_mach`,
 `Energy::correct`; the species equations on the new flux; transient,
-`GasState::advance_p0_mixture`.
+`GasState::advance_p0_mixture`. §133.14 inserts three calls: `T_v`
+(133.29) right after (133.19)-(133.20) when one is built; with
+`species.cp`, `mixture_cp` -> `Energy::set_cp_field` -> (133.17)'s
+`diffusion_source` -> `register_enthalpy_diffusion` right after (133.26);
+and the body force (`correct_outer_low_mach`'s `t`) and `G_b`
+(`ThermalCtx::t`, refreshed before the turbulence correction) read `T_v`.
+
+**The written `rho`.** `rho` is formed at the top of the outer iteration
+(`update_density`) from that iteration's starting `T` and `Y`; with
+`ofgpu-lowmach`'s one outer corrector the `rho` written at `t_k` is
+`EOS(T, Y at t_(k-1))`, one step behind the `T` and `Y` written beside it.
+T20-SPC-01's review measured the written `rho` at 3.3e-16 (f64) of the EOS
+of the previous write's `T` and `Y`, and 8.1e-3 off the EOS of the `T` and
+`Y` written beside it. Compare a written `rho` with `EOS(T, Y)` of the
+previous write, or (as the gates below do) in a state where `T` and `Y`
+barely move per step. No numerics change (decision 9 of §133.14).
 
 **Refused by name.** At lowering (key, `§133.13` in the message): R1-R4
 `species.W`, `species.thermo`, `species.transport.D`/`.Sc` beside a chemistry
@@ -51777,11 +51792,10 @@ molar mass; R13 a member in both `species.W` and `species.thermo` (in
 and positive; R18 `parcels` beside a mixture. In the driver
 (`lowmach_mix::refuse_settings`, before a field is set up, in this order): D1
 a steady run (`species`); D2 a `ddt` other than Euler; D3 a checkpoint
-(`restart`); D4 a moving mesh (`motion`); D5 non-zero `physics.gravity` with
-members of different `W`; D6 a member named like a field the run writes
-(`species.names`).
+(`restart`); D4 a moving mesh (`motion`); D5 (retired by §133.14); D6 a
+member named like a field the run writes (`species.names`).
 
-**The seams.** Composition buoyancy is T20-SPC-02; volume sources, initial
+**The seams.** Composition buoyancy and per-member `cp` are §133.14's; volume sources, initial
 regions, time-varying inlets, steady runs and restarts are T20-SPC-03; the
 gates through the driver are T20-SPC-04; the NH3 site guidance is T20-SPC-05;
 mixture-averaged `D` is T20-SPC-06.
@@ -51823,12 +51837,192 @@ algorithm), the exact check of the driver.
 |---|---|---|---|---|
 | `case_chem_mixture_lowers` | the three-member mixture's every key read back bit for bit; `D` and `Sc` per member; `Sct` and its default; `molar_masses` from `W` and from a thermo file (the `ThermoSet::read_chemkin` value, bitwise); `refuse_chemistry` names `species` and §133.13 | exact | D | passes, both builds |
 | `case_chem_mixture_refusals` | R1-R18, each naming its key and §133.13 | refused | D | passes, both builds |
-| `mixture_duct_step_matches_ogata_banks` | (a) every cell against the host twin; (b) against (133.27): `L∞ <= 1.25 lead`, `max \|Y - C(D + D_num)\| <= 0.4 lead`, RMS `<= 6.5e-3`; (c) `Y` in [0, 1], `\|Y + Y_AIR - 1\|`, `rho` against air's `p0 W/(R T)` | (a) `1e-9`, `2e-4` single; (c) `1e-15`/`1e-12`, `1e-7`/`1e-6` single | R | f64: (a) 8.3e-12; (b) `L∞` 8.92e-3 at x 0.435 against the lead 1.016e-2 (`D_num` 5.5e-4), `max \|Y - C(D + D_num)\|` 2.67e-3, RMS 4.61e-3; (c) closure 0, `rho` 5.7e-16. Single: (a) 1.75e-5; (b) 8.93e-3, 2.68e-3, 4.62e-3; closure 3.0e-8; **`rho` MISSED**, rel 3.1e-6 against 1e-6, printed and not asserted |
+| `mixture_duct_step_matches_ogata_banks` | (a) every cell against the host twin; (b) against (133.27): `L∞ <= 1.25 lead`, `max \|Y - C(D + D_num)\| <= 0.4 lead`, RMS `<= 6.5e-3`; (c) `Y` in [0, 1], `\|Y + Y_AIR - 1\|`, `rho` against air's `p0 W/(R T_c)` at the cell's own `T` (§133.14) | (a) `1e-9`, `2e-4` single; (c) `1e-15`/`1e-12`, `1e-7`/`1e-6` single | R | f64: (a) 8.3e-12; (b) `L∞` 8.92e-3 at x 0.435 against the lead 1.016e-2 (`D_num` 5.5e-4), `max \|Y - C(D + D_num)\|` 2.67e-3, RMS 4.61e-3; (c) closure 0, `rho` 5.7e-16. Single: (a) 1.75e-5; (b) 8.93e-3, 2.68e-3, 4.62e-3; closure 3.0e-8; `rho` 2.8e-8 at the cell's own `T` (T20-SPC-02; against the nominal 300 K it MISSED at rel 3.1e-6, the single build's `T` floor) |
 | `mixture_density_is_the_mixture_eos` | 30 % NH3 in air, uniform, 20 steps: every `rho` against `p0/(R T (1/W_AIR + 0.3 (1/W_NH3 - 1/W_AIR)))` = 0.9722299042771855; NH3 and `Ux` unmoved | `1e-10`, `2e-6` single | R | f64 rel 1.7e-15 (NH3 5.6e-16, `Ux` 2.8e-17); single 1.2e-7 (NH3 1.0e-7, `Ux` 2.4e-8) |
-| `shipped_nh3_puff_box_runs` | `cases/nh3PuffBox.jsonc`, 10 steps: finite, `NH3`/`AIR` and no `HRR`, the closure, ammonia entering, `rho` between pure NH3's and pure air's | as stated | D | passes, max NH3 0.114, closure 0 (f64) and 3.0e-8 (single); single **MISSED** the band's 1e-6 slack by rel 9.8e-9 (one air cell's `rho` just above pure air's), printed and not asserted. The full 400 steps to `t` = 4 s take 36 s (f64) |
-| `mixture_refusals_name_the_setting` | D1-D6 by name; an equal-`W` tracer runs 2 steps under gravity; `common::load_case` refuses the case naming `species` and `ofgpu-lowmach` | refused | D | all six and the loader, both builds; the tracer runs under gravity |
+| `shipped_nh3_puff_box_runs` | `cases/nh3PuffBox.jsonc`, 10 steps: finite, `NH3`/`AIR` and no `HRR`, the closure, ammonia entering, `rho` between pure NH3's and pure air's at the cell's own `T` (§133.14) | as stated, slack `1e-6` | D | passes, max NH3 0.114, closure 0 (f64) and 3.0e-8 (single); least margin to the band rel 1.0e-6 (f64) and 7.5e-7 (single; against the nominal 293.15 K it MISSED by rel 9.8e-9, the single build's `T` floor). Since §133.14 the case runs under gravity with `species.cp`; the full run's time is §133.14's |
+| `mixture_refusals_name_the_setting` | D1-D4 and D6 by name; an NH3 duct runs 2 steps under gravity (D5 retired by §133.14); `common::load_case` refuses the case naming `species` and `ofgpu-lowmach` | refused | D | all five and the loader, both builds; the NH3 duct runs under gravity |
 
 Labels: (133.26)-(133.28).
+
+### 133.14 Composition buoyancy and per-member cp (T20-SPC-02, `src/bin/lowmach_mix/`, `src/bin/lowmach_chem/`, `src/chem/source.rs`)
+
+No GPL-licensed source was consulted. This section closes two gaps of
+§133.13's route and gives the reacting route the first behind a key. It is
+this project's own contract (ORIGINAL); (133.29)-(133.31) are DERIVED here
+from (133.19)-(133.20) and §17, and the energy equation is §133.9's
+temperature form of Day & Bell (2000), eqs. (1)-(6), with no reaction.
+
+**Composition buoyancy.** With the reference composition `Y0` =
+`species.initial` (the solved members' uniform initial fractions) and
+`(1/W)_ref` (133.19) at `Y0`,
+
+```
+T_v = T (1/W)_c / (1/W)_ref = T r_c,   r_c = 1 + Σ_k c_k (Y_k,c - Y0_k),   c_k = (1/W_k - 1/W_N) / (1/W)_ref   (133.29)
+```
+
+*DERIVED.* (133.19) is linear in `Y`, `(1/W)_c = (1/W)_ref + Σ_k (1/W_k -
+1/W_N)(Y_k,c - Y0_k)`, so `r_c = (1/W)_c/(1/W)_ref` exactly. At the
+constraint's one `p0`, (133.20) gives `rho_c/rho_ref = (T_ref (1/W)_ref)/(T_c
+(1/W)_c) = T_ref/T_v,c` with `rho_ref = rho(T_ref, Y0)` - an identity, not a
+linearisation. §9's `densityRatio` force on `T_v` is therefore
+
+```
+b = g (T_ref/T_v - 1) = g (rho/rho_ref - 1)                                                        (133.30)
+```
+
+and §17's SGDH production on `T_v` is
+
+```
+G_b = (nu_t/Pr_t) g . grad(T_v)/T_v = -(nu_t/Pr_t) g . grad(rho)/rho                              (133.31)
+```
+
+§17's density form on the mixture. The precedent is §54.4: the virtual
+temperature of moist air is formed into a separate field and handed to the
+unmodified `Momentum::update_buoyancy`; here `T_v`
+(`lowmach_mix::VirtualTemperature`) is handed to the unmodified
+`Simple::correct_outer_low_mach` (its `t`) and `ThermalCtx::t`, so
+`momentum.rs`, `turbulence.rs`, `models/*`, `simple.rs` and every kernel are
+untouched. `T_v` is formed from `field_ops` on `.f` and `.bf`: `acc = 1`;
+per solved member in set order `acc += c_k (Y_k + (-Y0_k))` (copy, add the
+constant `-Y0_k`, scale by `c_k`, add); `acc *= T`. `Y == Y0` gives `r = 1`
+and `T_v = T` bitwise; an equal-`W` member has `c_k = 0` exactly
+(`GasMixture::coefficient` is `1/W_k - 1/W_N` in f64), so a tracer's `T_v`
+is `T` bitwise. `T_v` keeps `BuoyancyCoeffs::t_min` (1 K) as `T` does. It is
+refreshed after `update_density` in every outer iteration and before the
+turbulence correction of every step.
+
+**Per-member cp.** `species.cp` states a constant `cp_m` in J/(kg K) for
+every member or none. The energy equation is (133.15) with `omega = 0`,
+
+```
+rho cp DT/Dt = div(lambda grad T) - Σ_m Γ_m . grad h_m + q + dp0/dt,   grad h_m = cp_m grad T
+cp_c = Σ_m Y_m,c cp_m                                                                               (133.32)
+```
+
+(Day & Bell 2000, eqs. (1)-(6), in §133.9's temperature form; `T` stays the
+transported variable). (133.32) is (133.18) with constant `cp_m`: the row
+`[cp, 1000, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0]`
+(`SpeciesEnthalpy::with_constant_cp`), which `energySpeciesCp` evaluates to
+`cp (1 + t 0) = cp` exactly for every finite `T`, goes through the reacting
+route's own `mixture_cp` kernels into `Energy::set_cp_field` (§133.8), and
+(133.17) becomes `Σ_k rho D_k (cp_k - cp_N) grad Y_k . grad T` with laminar
+`D_k`, registered through `EnergySources::use_meters` and
+`register_enthalpy_diffusion` as on the reacting route. With a `cp` field the
+constraint (133.21) reads the field, as on the reacting route. The boundary
+faces' `cp` is (133.32) in its closure form, `cp_N + Σ_k (cp_k - cp_N)
+Y_k,b`, from the solved members' faces only: `Species` builds the inert
+field with zero-gradient faces, so at a fixedValue inflow its face value is
+the cell's, not `1 - Σ_k Y_k,b`, and `mixture_cp`'s face sum there was not
+the inflow's `cp` (T11's equal-`cp` run C left the one-`cp` run B by 1.58 K
+with it, by 8.5e-13 K with the closure form). The cells keep `mixture_cp`'s
+sum over the closed inert field.
+
+**The route table.**
+
+| key | mixture route (no chemistry) | reacting route (chemistry) |
+|---|---|---|
+| `compositionBuoyancy` absent | on | off (bitwise as before) |
+| `compositionBuoyancy: true` | on | on |
+| `compositionBuoyancy: false` | off: the body force reads `T` only, the banner says so | off |
+| `cp` absent | every member at the case `cp` (1006), bitwise §133.13 | - |
+| `cp` stated | (133.32) and (133.17) with constant `cp_m` | refused (R19) |
+
+"On" builds `T_v` only when `physics.gravity` is non-zero; at zero gravity
+the key does nothing, so both routes are bitwise by construction.
+
+**Decided by recommendation (2026-12-18).**
+
+1. *`T_v` through the unmodified kernels.* Basis: (133.20) at fixed `p0`
+   makes `rho/rho_ref = T_ref/T_v` an identity; §54.4 already hands its
+   `T_v` to the same `update_buoyancy`; no library or kernel change, so every
+   other path is bitwise by construction.
+2. *Reference composition = `species.initial`.* Basis: `b = 0` in the
+   initial state, the role `TRef` plays for `T`, with no new key. *Stated
+   limitation:* an ambient (an inflow or an open boundary's inletValue) that
+   differs from `initial` sees a uniform offset in `b`, as a `TRef` off the
+   ambient does.
+3. *`G_b` with one `sigma_t = Pr_t`* (§17's SGDH with the case's `Prt`).
+   Basis: `ThermalCtx` carries one `prt`, and (133.31) is §17 on `rho`.
+   *Stated simplification:* the composition part is not weighted by `Sc_t`
+   separately.
+4. *Defaults* follow docs/20 §3 decision 6: on for the mixture route, off
+   behind the key for the reacting route. An explicit `false` on the mixture
+   route is accepted: the `T`-only force, and the contrast row of the gates;
+   the banner names it.
+5. *Built only under non-zero gravity*, so `g = 0` is bitwise on both routes
+   without a proof.
+6. *Per-member cp from `species.cp` only*, a constant per member, all or
+   none. Not from `species.thermo` at a reference `T`. Basis: one source per
+   member, the rule of `W` (R13); a NASA polynomial frozen at one `T` is a
+   hidden choice of temperature; the temperature-dependent `cp(T)` is the
+   reacting route's. *Stated limitations*, accepted and not refused:
+   `k_eff`'s turbulent part `rho cp nu_t/Pr_t` and the §29.3 thermal wall
+   function read the case `cp`, as §133.8 states for the reacting route
+   (refusing would leave a turbulent NH3 case with the larger error of one
+   `cp` for every member; the fix is a shared-kernel change for both routes,
+   the user's); (133.17) has no turbulent part.
+7. *Range guard `[100, 50000)` J/(kg K)* with a kJ hint. Basis: xenon is
+   about 158 and hydrogen about 14300; a kJ/(kg K) entry (1.006) falls below.
+8. *The single-build fixes of §133.13's T1(c) and T3*: both compare `rho`
+   against the EOS at the cell's own `T`, tolerances unchanged. Basis:
+   T20-SPC-01's review measured both single misses as the single build's
+   `T`-solve floor (the duct with and without its species block gives
+   bitwise the same `T` range).
+9. *The written `rho` lag* is documented (§133.13), no numerics change.
+10. *The gate* is a hydrostatic balance and a direction-of-motion check; the
+    lock-exchange Froude gate is T20-SPC-04's.
+11. *No mixing-line gate.* A host model of a cold-NH3 duct shows the
+    `T` form missing the per-member enthalpy mixing line by 4.4-4.5 K,
+    independent of resolution (n = 100/200/400: 4.415/4.492/4.423 K), because
+    (133.17) carries the enthalpy of the physical laminar diffusion only,
+    not of the numerical (or turbulent) species diffusion. It is printed,
+    not asserted; an enthalpy-form equation is the user's.
+
+**Refused by name** at lowering (key and `§133.14` in the message): R19
+`species.cp` beside a chemistry block; R20 a `species.cp` name outside
+`names`; R21 a member without `cp` when `species.cp` is stated; R22
+(`species.cp.<name>`) a value that is not finite and positive; R23
+(`species.cp.<name>`) a value outside `[100, 50000)` J/(kg K).
+`compositionBuoyancy` is accepted on both routes and refused nowhere.
+`SpeciesEnthalpy::with_constant_cp` refuses a count other than `n_solved +
+1` and a `cp` that is not finite and positive by name. D5 of §133.13 is
+retired.
+
+**Call order** (§133.13's step with §133.14's insertions): setup builds `T_v`
+(`enable_composition_buoyancy`, from `reference_fractions` of
+`species.initial`) when the key holds and gravity is non-zero, and with
+`species.cp` the constant-cp table, its buffers and the energy meters
+(`enable_member_cp`). Per step: `T_v` refreshed before `ThermalCtx`; per
+outer iteration: the members' `inletOutlet` faces, (133.19)-(133.20), `T_v`,
+`EnergySources::clear`, (133.26), then with `species.cp` `mixture_cp` ->
+`set_cp_field` -> (133.17) -> `register_enthalpy_diffusion`, then the heater
+and the rest; `correct_outer_low_mach` with `T_v` (else `T`). The reacting
+route refreshes `T_v` after its `update_density` in the same places.
+
+**Gates, measured 2026-12-19 (both builds, `lowmach_mix::tests` and
+`lowmach_chem::tests`, bin tests of `ofgpu-lowmach`; `io::case_chem::tests`,
+`chem::source::tests`).** `c_NH3` = 0.7007045974986787 and `c_CO2` =
+-0.3418459860483083 against pure air, so a pure member's `b_z` at `TRef` is
++4.0418 (NH3) and -5.0953 (CO2) m/s2.
+
+| test | what | expected | class | measured |
+|---|---|---|---|---|
+| `case_chem_buoyancy_and_cp_keys` | the mixture defaults (`compositionBuoyancy` true, `cp` empty), `cp` read back bit for bit and `member_cp` in set order; the reacting route's key absent (false) and true, the rest of the lowering equal; R19-R23 by key and §133.14 | exact | D | passes, both builds |
+| `constant_cp_rows_give_the_mixture_rule` | `with_constant_cp` rows through `mixture_cp` against a host `mul_add` sum on cells and faces; all `cp` 1006 makes (133.17) exactly 0; the count, a 0 and a NaN refused by name | bitwise | D | 0 of 27 cells and 0 of 54 faces differ, both builds |
+| `composition_hydrostatic_column` (T5) | a CO2 column (2 x 1 x 20, `h` 0.01 m, `D` 0.02, `Y` 1 on the floor wall and 0 at the open top), 1250 steps of 0.02 s to `t` = 25 s (the collocated scheme's start-up odd-even mode decays only by viscosity, about `4 nu/h^2` = 0.6/s, so a 5 s run still holds it at `max\|U\|` 3.3e-4): (a) `max\|U\|`; (b) every vertical face's `p_N - p_P` against `h g_z (T_ref/T_v,f - 1)`; (c) the bottom face's force; (d) `p` flat with the key false | (a) `1e-7` (`1e-4` single); (b), (d) `1e-6 max\|want\|` (`1e-3` single); (c) `<= -0.03` | R | f64: (a) 2.3e-9; (b) 4.6e-11 of 4.79e-2; (c) -4.787e-2; (d) 4.6e-11; `max\|(p_on - p_off) - want\|` 4.8e-15. Single: (a) 2.2e-5; (b) 1.2e-7; (d) 1.4e-6; `max\|(p_on - p_off) - want\|` 1.4e-6 |
+| `composition_buoyancy_moves_light_up_and_heavy_down` (T6) | pure NH3 or CO2 through a 4-cell side window, 150 steps: member-mass centroid shift and mean `w`; `g = 0` centred | `g = 0`: `1e-9` (`1e-5` single); NH3 `>= +0.005` m, `>= +0.05` m/s; CO2 `<= -0.005`, `<= -0.05` | R | NH3 +0.01492 m, +0.1507 m/s; CO2 -0.01725 m, -0.1798 m/s (the thermal proxy at 4d67c69: +0.01535/+0.154, -0.01703/-0.178), both builds; `g = 0` 8.3e-17 (single 2.9e-9) |
+| `composition_buoyancy_damps_k_in_a_stable_column` (T8) | T5's column with kEpsilon, 200 steps: `K = sum k` on and off | `K_on < K_off`, `(K_off - K_on)/K_off >= 1e-2` | R | `K_on` 2.139e-3, `K_off` 2.662, 0.9992, both builds |
+| `equal_w_tracer_under_gravity_is_bitwise` (T9) | an equal-`W` tracer under gravity along the duct (`T` 300 != `TRef`): key absent (`T_v` built, `c` = 0) against key false | bitwise | D | bitwise over 4 + 6 arrays, both builds |
+| `per_member_cp_heats_by_the_mixture_cp` (T10) | a uniform 30 % NH3 box, 1e5 W/m3 for one step of 0.01 s: `T^1` with (133.32) and without `species.cp` | 300.77206715207325 and 301.0224287289613 K, `1e-10` (`1e-4` single) | R | errors 1.1e-13 and 1.7e-13 (single 2.8e-5 and 1.7e-6); rise ratio 1.32427 |
+| `cold_ammonia_mixes_by_its_own_cp` (T11) | NH3 at 250 K into the 300 K duct (PCG pressure solve), 200 steps: (a) A (`cp` 2093.4/1006) against B (no `cp`), A's (133.17) meter; (b) C (`cp` 1006/1006) against B; the per-member enthalpy mixing line printed | (a) `> 0.5` K, meter finite and `> 0`; (b) `1e-9` K (`2e-3` single) | R | (a) 4.904 K (single 4.906), meter 6.246e-4 W; (b) 8.5e-13 K (single 2.1e-4); mixing-line deviation A 3.95 K, B 0.13 K (printed) |
+| `lowmach_reacting_composition_buoyancy_key` | the reacting box: (a) gravity 0, key true against absent; (b) gravity along x, the face `p` step `d` against `e = h g T_ref (1/r - 1)/T` | (a) bitwise; (b) `\|1 - r\| >= 1e-4`, same sign, `\|d - e\| <= 0.05 \|e\|` | R | (a) bitwise, both builds; (b) f64 `d` -2.626e-5, `e` -2.728e-5, `r` 0.99725, 3.7e-2; **single MISSED**, printed and not asserted: `d` 0 because the single run writes `p` uniformly 0 in both boxes, the key-absent one included (f64 steps it by 0.039 m2/s2) |
+| `mixture_refusals_name_the_setting` (T4) | D1-D4 and D6 by name; an NH3 duct under gravity runs | refused / runs | D | both builds |
+
+`cases/nh3PuffBox.jsonc`, now under gravity with `species.cp`, runs its 400
+steps to `t` = 4 s (`-endTime 4 -deltaT 0.01`) in 84 s (f64), against 36 s
+for §133.13's run without either.
+
+Labels: (133.29)-(133.32).
 
 ---
 
@@ -54308,7 +54502,9 @@ The sentence above, "A `species` block without `chemistry` is refused", now
 holds for `lower_blocks` and so for the dictionary route only. `species.W`,
 `species.thermo`, `species.transport.D` and `species.transport.Sc` belong to
 that route and are refused beside a chemistry block; `combustion` without
-`chemistry` is refused on both. The dust model's `combustion.model` `FSC`/`TFC` keys
+`chemistry` is refused on both. `species.compositionBuoyancy` lowers on both
+routes (§133.14); `species.cp` belongs to the mixture route and is refused
+beside chemistry. The dust model's `combustion.model` `FSC`/`TFC` keys
 and its `dust` block lower in `src/io/case_dust.rs` instead (§157.7, DST-06). A case without the
 three blocks lowers, serialises and runs exactly as before.
 `docs/schema/case-1.json` is regenerated (§137.2).
