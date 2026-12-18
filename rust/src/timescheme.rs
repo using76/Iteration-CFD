@@ -1149,6 +1149,11 @@ impl Ddt {
     /// `psi0` and `psi00` are `psi^{n-1}` and `psi^{n-2}`; both are required
     /// even for Euler, so that a caller with only one old level cannot ask for
     /// `backward` and be given Euler without noticing.
+    ///
+    /// `CrankNicolson` adds its Euler row here and nothing else: the theta
+    /// weighting of the spatial operator is [`apply_theta`]'s, and a caller
+    /// that assembles in `RasCore`'s order (ddt first) must use
+    /// [`Self::add_theta_weighted`] after its fold instead of this.
     pub fn add(
         &self,
         gpu: &Gpu,
@@ -1179,6 +1184,46 @@ impl Ddt {
         }
     }
 
+    /// The `CrankNicolson` ddt of an equation whose ddt is added AFTER the
+    /// boundary fold: [`apply_theta`] on the finished spatial matrix, then the
+    /// Euler-row ddt of [`Self::add`] (which is what `CrankNicolson` carries,
+    /// `SPEC-LIT` 13.1: the theta weighting acts on the spatial operator and
+    /// the time derivative is the plain `(psi^n - psi^{n-1})/dt`).
+    ///
+    /// **Call order**, the one [`apply_theta`] documents: after every spatial
+    /// operator, any relaxation, the wall constraint and
+    /// [`crate::ldu_ops::add_boundary_contributions`]; before any re-pin of a
+    /// constrained row and before the solve. `scratch` is `[n_cells]` and
+    /// holds `M psi^{n-1}` for the explicit half.
+    ///
+    /// Any other scheme is refused by name: only `CrankNicolson` defers its
+    /// ddt to this slot, every other scheme adds it in the assembly through
+    /// [`Self::add`] and is never routed here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_theta_weighted(
+        &self,
+        gpu: &Gpu,
+        lk: &LduKernels,
+        a: &mut GpuLduMatrix,
+        m: &GpuMesh,
+        psi0: &DevBuf<Scalar>,
+        psi00: &DevBuf<Scalar>,
+        scratch: &mut DevBuf<Scalar>,
+    ) -> Result<()> {
+        match self.scheme {
+            DdtScheme::CrankNicolson(theta) => {
+                apply_theta(gpu, &self.kernels, lk, a, m, psi0, scratch, theta)?;
+                self.add(gpu, a, m, psi0, psi00, 1.0)
+            }
+            other => Err(Error::Config(format!(
+                "add_theta_weighted: the ddt scheme is {other:?}; only \
+                 `CrankNicolson` defers its ddt to after the boundary fold \
+                 (SPEC-LIT 13.1), every other scheme adds it in the assembly \
+                 through `add`"
+            ))),
+        }
+    }
+
     /// [`Self::add`] for `sign · d(rho psi)/dt` - `SPEC-LIT` §86.3.
     ///
     /// The same three coefficients [`Self::add`] uses, so a mass-weighted
@@ -1190,8 +1235,12 @@ impl Ddt {
     /// preconditioner rather than a time derivative, so `d(rho psi)/dt` with
     /// a different `dt` in every cell conserves nothing, and the discrete
     /// continuity residual [`Self::rho_continuity`] forms would be a
-    /// statement about the preconditioner. `steadyState` is a no-op, exactly
-    /// as it is for [`Self::add`].
+    /// statement about the preconditioner. `CrankNicolson` is **refused by
+    /// name** too (§86.7, T20-TS-01): its theta weighting of the spatial
+    /// operator ([`Self::add_theta_weighted`]) is implemented on the
+    /// volumetric equation only, and this ddt is assembled with the spatial
+    /// terms, so it used to run as Euler in silence. `steadyState` is a
+    /// no-op, exactly as it is for [`Self::add`].
     pub fn add_rho(
         &self,
         gpu: &Gpu,
@@ -1214,6 +1263,17 @@ impl Ddt {
                  a different dt in every cell conserves nothing. Alternative: \
                  `Euler` or `backward` for a transient run, `steadyState` for \
                  a steady one - both are honoured here."
+                    .to_string(),
+            )),
+
+            DdtScheme::CrankNicolson(_) => Err(Error::Config(
+                "ddtSchemes named `CrankNicolson` and this equation is \
+                 mass-weighted (SPEC-LIT §86.7). The mass-weighted ddt \
+                 (86.3) is assembled with the spatial terms, and the theta \
+                 weighting of SPEC-LIT 13.1 is implemented only on the \
+                 volumetric equation. Alternative: `Euler` or `backward` for \
+                 a transient run, `steadyState` for a steady one - all three \
+                 are honoured here."
                     .to_string(),
             )),
 
@@ -1407,6 +1467,18 @@ impl Ddt {
                     "SPEC-LIT §86.7 refuses `localEuler` on a mass-weighted \
                      equation; this residual is not defined for it. \
                      Alternative: `Euler`, `backward` or `steadyState`."
+                        .to_string(),
+                ))
+            }
+            DdtScheme::CrankNicolson(_) => {
+                return Err(Error::Config(
+                    "SPEC-LIT §86.7 refuses `CrankNicolson` on a \
+                     mass-weighted equation: the mass-weighted ddt (86.3) is \
+                     assembled with the spatial terms, and the theta \
+                     weighting of SPEC-LIT 13.1 is implemented only on the \
+                     volumetric equation, so this residual is not defined \
+                     for it. Alternative: `Euler`, `backward` or \
+                     `steadyState`."
                         .to_string(),
                 ))
             }

@@ -44,8 +44,8 @@
             0.0125
           ],
           "y": [
-            0.025663341158300764,
-            0.013137088745356929
+            0.0013008438477850476,
+            0.00037592155171423645
           ]
         },
         {
@@ -57,8 +57,8 @@
             0.0125
           ],
           "y": [
-            0.010430125681831376,
-            0.005372462785972386
+            0.0004312547163707782,
+            0.00010764140217498356
           ]
         },
         {
@@ -135,9 +135,9 @@
             0.00625
           ],
           "y": [
-            0.05198382254028929,
-            0.026321300407224153,
-            0.013184573189699894
+            0.001909068448331712,
+            0.0006478804996079412,
+            0.00030844166132176705
           ]
         },
         {
@@ -150,9 +150,9 @@
             0.00625
           ],
           "y": [
-            0.021273035629035753,
-            0.010848908911153395,
-            0.005477764033156259
+            0.0007190759002760932,
+            0.0003175825008339409,
+            0.00023439867717876825
           ]
         },
         {
@@ -203,25 +203,25 @@
     },
     {
       "label": "observed temporal order L2 of differences, backward",
-      "f64": 0.9660634082794706,
+      "f64": 1.7909442594581204,
       "single": null,
       "expect": 2.0
     },
     {
       "label": "observed temporal order of the volume mean (vv::observed_order), backward",
-      "f64": 0.9695570701604319,
+      "f64": 1.672833977806605,
       "single": null,
       "expect": 2.0
     },
     {
       "label": "observed temporal order L2 of differences, CrankNicolson 0.5",
-      "f64": 0.957101052747787,
+      "f64": 2.0023071454741084,
       "single": null,
       "expect": 2.0
     },
     {
       "label": "observed temporal order of the volume mean (vv::observed_order), CrankNicolson 0.5",
-      "f64": 1.0236814849344502,
+      "f64": 2.0023672767369436,
       "single": null,
       "expect": 2.0
     },
@@ -243,10 +243,10 @@
     "the gate quantity is the temporal self-convergence order p = log2(D(dt)/D(dt/2)) of the volume-weighted L2 of the consecutive-level differences: the spatial error is the same in all three runs of a series - one mesh, one convection scheme - and cancels in the differences, so the limit is the semi-discrete solution. The L2 error against the exact cell average is recorded with the spatial floor (chart 2's dashed line), not gated",
     "the forcing time of a step landing on t_n is t_n for Euler and backward, and t_n - dt/2 for CrankNicolson: the tree's theta method (timescheme::apply_theta, SPEC-LIT 13.1 DESIGN) keeps the whole source b at the new level, so the midpoint forcing is what makes theta 0.5 second order in the forcing",
     "convection is Central, unbounded, at cell Pe 0.73 (|U| h / Gamma with h = 1/32, Gamma = 0.05): the matrix is an M-matrix, so relax at alpha 1 changes nothing, and Central carries no deferred correction, so one linear solve closes a step; the RasCore series measures the same equation through its own outer loop",
-    "start-up: the tree's DdtScheme::coeffs gives backward Euler coefficients at step 0, and the ScalarTransport path never advances its Ddt step counter or rotates f00 (correct_inner only stores f0), so on that path backward is Euler on every step; series 4 advances them and is the library's BDF2",
-    "CrankNicolson: on the ScalarTransport path Ddt::add uses Euler coefficients for CrankNicolson and nothing applies apply_theta in RasCore's assembly, so the theta weighting is not applied there",
+    "start-up: the tree's DdtScheme::coeffs gives backward Euler coefficients at step 0; ScalarTransport opens one time step per correct (T20-TS-01, SPEC-LIT 13.3), rotating f00 <- f0 <- f and advancing the Ddt step counter from the second call on, so backward through it is BDF2 after one Euler-row step; series 4 advances the levels and the counter itself and is the same BDF2 by the harness's own route",
+    "CrankNicolson: RasCore leaves a CrankNicolson equation's ddt out of the assembly and applies apply_theta after relax, the wall constraint and the boundary fold, then the Euler-row ddt (T20-TS-01, SPEC-LIT 13.1), so the theta weighting acts on the spatial operator of ScalarTransport and of every RAS model",
     "the gate rows are the L2 self-convergence orders only, each within [p_f - 0.3, p_f + 0.5] of its scheme's formal temporal order p_f (Euler 1, backward 2, Crank-Nicolson 2); the volume-mean orders p_mean are recorded, not gated",
     "harness level: the gate drives ofgpu::scalar_transport and RasCore directly with the exact MMS source as a per-cell su through correct_with_source and assemble_transport + fvm_su + solve_equation; no solver, driver, kernel or numerics file is changed",
-    "f64: worst residual 1.267e-13 (backward, levels advanced by the harness, dt 0.02500); max outer calls 2; spatial floor 2.230e-4; backward vs Euler, max |phi difference| per level 0.000e0 0.000e0 0.000e0"
+    "f64: worst residual 1.267e-13 (backward, levels advanced by the harness, dt 0.02500); max outer calls 2; spatial floor 2.230e-4; backward vs backward with harness-advanced levels, max |phi difference| per level 7.438e-14 0.000e0 0.000e0"
   ]
 }

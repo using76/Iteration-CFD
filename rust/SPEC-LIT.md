@@ -1078,6 +1078,28 @@ diag += V/dt ;  source += V psi^{n-1}/dt
 or the operator re-applied. *DESIGN*: we re-apply, because keeping a second
 matrix doubles the largest allocation in the solver.
 
+**Where `RasCore` applies theta.** The assembly of a `CrankNicolson` equation
+leaves its ddt out; the solve adds it after the relaxation, the wall constraint
+and the boundary fold — `Ddt::add_theta_weighted` is `apply_theta` followed by
+the Euler-row ddt, the order `apply_theta` documents (the spatial operators and
+the fold first, the ddt last) — and then re-pins every constrained row, the
+wall-function rows and the §18 fixed values, because theta and the ddt changed
+every diagonal the constraint had set. Refused by name, before any launch: a
+relaxation factor other than 1 in the solve (it would sit in theta's slot; the
+alternatives named are a factor of 1 or `backward`), a decomposed exchange or
+SPMD route (the explicit half reads `psi^{n-1}` at processor faces, whose halo
+is not exchanged), and the mass-weighted §86 equation (§86.7: its ddt is
+assembled with the spatial terms and theta is implemented on the volumetric
+equation only). Stated limitation: `relax` at `alpha = 1` still enforces
+diagonal dominance (§5.2) before the weighting; on an M-matrix that changes
+nothing, on a non-dominant operator it perturbs the explicit half, and the
+opt-in switch that turns the enforcement off (A138) is a later unit. Proof:
+`scalar_transport::tests::crank_nicolson_weights_the_operator_by_theta_on_the_slab`
+(the discrete decay `((1 - mu/2)/(1 + mu/2))^n` of a sine in a slab, against
+the Euler decay it was), `…::crank_nicolson_refusals_name_the_setting`,
+`…::crank_nicolson_keeps_a_fixed_value_cell_pinned`, and the temporal order of
+Gate VER-02 (docs/19 4.3) for `CrankNicolson 0.5` through `ScalarTransport`.
+
 A pure `theta = 1/2` is rarely usable on a real problem; off-centring towards
 Euler (`theta ≈ 0.9`) damps the ringing at a small cost in accuracy.
 
@@ -1115,6 +1137,22 @@ A field carrying only one old level cannot support BDF2, whatever the kernel
 can compute. The field type must hold two, and the rotation is
 `psi^{n-2} ← psi^{n-1} ← psi` in that order, once per time step and not once
 per outer corrector.
+
+**Who rotates a passive scalar's levels.** `ScalarTransport::correct` opens one
+time step itself, on entry: under `backward` the two old levels rotate
+(`f00 ← f0 ← f`) and the step counter of the ddt term advances from the second
+call on; under every other scheme only `f0 ← f` is refreshed, as before. The
+counter reads 0 during the first call after construction, so that call takes
+backward's Euler row (§105.16), and `initialise` restarts the count (§105.17's
+restart rule: a restart's first step is an Euler-row step). One `correct` is one
+time step, so a driver's outer passes are whole steps — the contract the
+drivers already document — and a caller must not rotate the field's levels
+itself. Before this, `correct` stored `f0` only and never touched `f00` or the
+counter, so `backward` ran as Euler on every step. Proof:
+`scalar_transport::tests::backward_is_bdf2_with_an_euler_first_step_on_the_slab`,
+`…::one_correct_opens_one_time_step_and_initialise_restarts_the_count`, and the
+temporal order of Gate VER-02 (docs/19 4.3) for `backward` through
+`ScalarTransport`.
 
 **Variable time step.** BDF2 with non-constant `dt` is not the constant-`dt`
 formula. With `r = dt_n / dt_{n-1}`:
@@ -1506,7 +1544,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`), `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7) |
 | GAMG sub-entries `smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `cacheAgglomeration`, `precision`, `mergeLevels`, `agglomerator` (`src/io/case.rs`, `read_gamg_controls`; JSONC `numerics.solvers[].gamg`, §141.7, §141.12) | `Chebyshev`, `l1Jacobi`, `Jacobi`; whole-number counts (sweeps `>= 0` with a non-zero sum, the other two `>= 1`); a Switch; `precision` `native` or `single` (dictionary route only); `mergeLevels 1` | — | `GaussSeidel`, `DICGaussSeidel`, `symGaussSeidel`, `nonBlockingGaussSeidel`, `DIC`, `DILU`, `FDIC` and anything else as `smoother`; `mergeLevels` other than 1; every `agglomerator`; a malformed count or switch, a `precision` other than `native`/`single` (not downgradable); in JSONC `mergeLevels`/`agglomerator`/`precision` as unknown keys and a `gamg` block on a rule naming no GAMG | Chebyshev; `mergeLevels 1`; the native aggregation | `tests/gamg_case.rs`: `every_gamg_key_reaches_the_solve` (one §13.4.1 pair per key), `unsupported_gamg_values_are_refused_by_name_with_the_alternative`; `tests/amg_single.rs`: `the_gamg_precision_key_reaches_the_solve` (§141.12.1); `io::case_json::tests::a_jsonc_gamg_block_reaches_the_controls_and_its_refusals_name_the_key` |
 | CHT `numerics.solver`, `numerics.preconditioner` (`src/io/case_cht.rs`) | `PCG`, `PBiCGStab`; `DIC`, `DILU`, `diagonal`, `none` | none | `GAMG`, anything else | PCG; DIC | `io::case_cht::tests::a_preconditioner_of_none_lowers_to_none` — `none` lowered to Jacobi, **was silent**; `io::case_cht::tests::two_cases_differing_only_in_the_preconditioner_produce_different_output` |
-| `ddtSchemes/default` (`src/timescheme.rs`, `DdtScheme::parse`) | `steadyState`, `Euler`, `backward`, `CrankNicolson <θ>` with θ in (0, 1], `localEuler`; a `bounded` prefix is accepted and ignored (documented) | `euler`; `LocalEuler`; `CrankNicholson` | `CoEuler`, `SLTS`, bare `bounded` (recognised, not implemented); anything else; per equation: `CrankNicolson` under implicit relaxation, `localEuler`/`CrankNicolson` on `T`, a steady scheme under DES; in `ofgpu-vof` everything but `Euler` — an UNPARSEABLE name **was silent** there (folded into Euler) | Euler (OpenFOAM route, `read_fv_schemes`); the JSONC route's `numerics.ddt` refusal is NOT downgradable — a stated asymmetry | `timescheme::tests`; `io::case::tests::ddt_schemes_reaches_the_controls_in_full`; `vof::tests::a_ddt_scheme_that_is_not_euler_is_refused_by_name_even_when_unparseable` |
+| `ddtSchemes/default` (`src/timescheme.rs`, `DdtScheme::parse`) | `steadyState`, `Euler`, `backward`, `CrankNicolson <θ>` with θ in (0, 1], `localEuler`; a `bounded` prefix is accepted and ignored (documented) | `euler`; `LocalEuler`; `CrankNicholson` | `CoEuler`, `SLTS`, bare `bounded` (recognised, not implemented); anything else; per equation: `CrankNicolson` under implicit relaxation, `localEuler`/`CrankNicolson` on `T`, a steady scheme under DES; `CrankNicolson` on the mass-weighted §86 equation, on a decomposed equation, and in a `RasCore` solve with a relaxation factor other than 1 (§13.1); in `ofgpu-vof` everything but `Euler` — an UNPARSEABLE name **was silent** there (folded into Euler) | Euler (OpenFOAM route, `read_fv_schemes`); the JSONC route's `numerics.ddt` refusal is NOT downgradable — a stated asymmetry | `timescheme::tests`; `io::case::tests::ddt_schemes_reaches_the_controls_in_full`; `vof::tests::a_ddt_scheme_that_is_not_euler_is_refused_by_name_even_when_unparseable`; `scalar_transport::tests::crank_nicolson_refusals_name_the_setting` |
 | `divSchemes/<key>` (`src/io/schemes.rs`, `parse_div`) | the fifteen names of `DIV_AVAILABLE`, `Gauss` integration only, `bounded` prefix honoured (refused in `ofgpu-vof`, §20.3); coefficients `limitedLinear`/`Sweby <β>` in [1, 2] (§7), `Gamma <β_m>` in [0.1, 0.5] (§11.6), `blended`/`linearUpwindBlended <γ>` in [0, 1] (§11.5); `linearUpwind grad(U)`'s trailing word is accepted and ignored (DESIGN, the field's own `gradSchemes` entry is used) | case variants (`quick`, `vanleer`, `minmod`, `superbee`, `muscl`, `gamma`, `sweby`) | the nineteen names of `DIV_KNOWN_UNIMPLEMENTED` (recognised, not implemented) and anything else; a non-`Gauss` integration; a missing coefficient; a coefficient outside its range — **was silent** (clamped in `fv.rs` with no message) | `Gauss upwind`; for a coefficient, the clamped value | `io::schemes::tests` (`every_limiter_of_section_7_is_reachable_by_name`, `an_unimplemented_scheme_is_an_error_naming_it_and_the_menu`, `a_scheme_coefficient_outside_its_range_is_refused_by_name`, `permissive_takes_the_clamped_coefficient`); every driver's `divSchemes` knobs |
 | `gradSchemes`, `snGradSchemes`, `laplacianSchemes`, `interpolationSchemes` | `GRAD_AVAILABLE` (Gauss linear, leastSquares, cell/faceLimited with Barth–Jespersen or Venkatakrishnan); `SNGRAD_AVAILABLE` (corrected, skewCorrected, uncorrected, limited <α>); `Gauss linear <snGrad>`; `linear` | `orthogonal` → uncorrected; bare `cellLimited` = Barth–Jespersen (DESIGN) | `GRAD_KNOWN_UNIMPLEMENTED`, `SNGRAD_KNOWN_UNIMPLEMENTED`, a non-`linear` laplacian interpolation, anything else | `Gauss linear`; `corrected`; `linear` | `io::schemes::tests::{grad_schemes_parse, sn_grad_schemes_parse, laplacian_yields_its_sn_grad_half, interpolation_is_read_rather_than_discarded}` |
 | `momentumTransport/simulationType`, `RAS/model`, `LES/model`, `DES/model`, `delta` (`src/models/registry.rs`) | `laminar`, `RAS`, `LES`, `DES`/`DDES`/`IDDES`; the models of `REGISTRY`, `HYBRID_REGISTRY`, `LES_REGISTRY`; the deltas of `DELTA_NAMES` and `HYBRID_DELTA_NAMES` | `RASModel`; case variants of every model name (`KEpsilon`, `RNGKEpsilon`, `KOmegaSST`, `SpalartAllmarras`, `smagorinsky`, `Wale`) | `kOmegaSSTSAS`, `kEpsilonPhitF`, `v2f`, `LRR`, `SSG` (each with its reason); `kEqn`, `dynamicKEqn`, `dynamicLagrangian`, `DeardorffDiffStress`, `Vreman`; an LES model under `RAS`, a hybrid model whose `simulationType` disagrees, a stray `LES {}`/`RAS {}` block; a delta not in the list; anything else | laminar (`nu_t = 0`) | `models::registry::tests` (seventy-five); every driver's `RAS/model` knob |
@@ -23162,7 +23200,8 @@ compare:
 * Inside `correct_inner`, every §86 line is inside `if let Some(rho)` or a
   `match` whose `None` arm is the line that was there before.
 * Inside `assemble_after_diffusivity`, `mass: None` reaches `self.ddt.add(...)`
-  and skips one `fvm_sp`, which is that function unchanged.
+  for every scheme but `CrankNicolson` — whose ddt the solve adds after the
+  fold (§13.1) — and skips one `fvm_sp`, which is that function unchanged.
 
 The one part of that argument a typo could break silently is the delegation
 itself — a `correct` that had quietly acquired a density would still run and
@@ -23182,6 +23221,7 @@ two published numbers on a tree that contains all of §86.
 | `-speciesEquation` anything else | **Refused by name**, quoting what was given and naming both values that work. |
 | a case key naming the species equation | **Not read, and none exists.** §86 is selected on the command line, beside the other legs the recorded run measured and compared. A case key would have to default to `Y` for the same reason the flag does, so it would buy reachability this already has. **Alternative: `-speciesEquation rhoY`.** Recorded here rather than left to be discovered. |
 | `ddtSchemes` naming `localEuler`, with `rhoY` | **Refused by name.** The local step (§13.2) is a per-cell preconditioner wearing a time derivative's clothes; `d(rho Y)/dt` with a different `dt` in every cell conserves nothing, and (86.4) would be a statement about the preconditioner. **Alternatives named in the message: `Euler`, `backward`, `steadyState`.** |
+| `ddtSchemes` naming `CrankNicolson`, with `rhoY` | **Refused by name** (**was silent**: the Euler row with no theta weighting). The mass-weighted ddt (86.3) is assembled with the spatial terms, and the theta weighting of §13.1 is implemented only on the volumetric equation. **Alternatives named in the message: `Euler`, `backward`, `steadyState`.** |
 | `ddtSchemes` naming `steadyState`, with `rhoY` | Honoured, and the `ddt` half of (86.4) is identically zero — the same no-op it is for the constant-density equation. |
 | `bounded Gauss ...` on `div(phi,Y_i)`, with `rhoY` | **Honoured, and its cost is measurable.** It is what the recorded case named, and refusing it would refuse the configuration that was measured. What it costs is (86.6)'s `sum_c Y_P R_P`, beside the budget it explains. **Alternative, on the line above it: the unbounded scheme, which closes (86.5).** |
 | a scalar transported OUTSIDE §19's closure by its own `ScalarTransport`, with `rhoY` | **Left volumetric, deliberately.** Such a scalar's source is `omega/rho`-shaped — the non-conservative form — and moving it would be a second unmeasured change on top of the one this section measures. Named here so it is on the record. |

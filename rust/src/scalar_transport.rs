@@ -260,6 +260,12 @@ pub struct ScalarTransport<'m> {
     /// over [`crate::distflow::RankCtx`]. `None` keeps the rank-local
     /// `correct_boundary_conditions` this struct always ran.
     exchange: Option<Box<dyn crate::distflow::FlowExchange + 'm>>,
+
+    /// SPEC-LIT 13.3 (T20-TS-01): has a `correct` opened a time step since
+    /// construction or the last [`Self::initialise`]? The next call advances
+    /// the step counter exactly when this is set, so the counter reads 0
+    /// during the first call and `k - 1` after `k >= 1` completed calls.
+    step_opened: bool,
 }
 
 impl<'m> ScalarTransport<'m> {
@@ -304,6 +310,7 @@ impl<'m> ScalarTransport<'m> {
             mass: None,
             route: None,
             exchange: None,
+            step_opened: false,
         })
     }
 
@@ -414,6 +421,11 @@ impl<'m> ScalarTransport<'m> {
     /// Without the second half, the first transient step differences against
     /// whatever `f0` was allocated with - zero - and a 1173 K inlet arrives as
     /// an enormous spurious ddt source.
+    ///
+    /// It also restarts the step count (SPEC-LIT 13.3, 105.17): the step
+    /// counter of the ddt term returns to 0 and no step counts as opened, so
+    /// the next [`Self::correct`] is a first step again - under `backward`
+    /// the Euler row (105.16), `psi^{n-2}` not being read.
     pub fn initialise(&mut self, gpu: &Gpu) -> Result<()> {
         // SPEC-LIT 139.5: the part's halo + boundary evaluation when an
         // exchange is set, the rank-local call otherwise.
@@ -426,7 +438,33 @@ impl<'m> ScalarTransport<'m> {
                 self.core.mesh,
             )?,
         }
-        field_ops::store_old_time(gpu, &self.core.fld, &mut self.psi)
+        field_ops::store_old_time(gpu, &self.core.fld, &mut self.psi)?;
+        self.core.ddt.state = crate::timescheme::TimeState::new(self.core.ddt.state.dt);
+        self.step_opened = false;
+        Ok(())
+    }
+
+    /// Open one time step (SPEC-LIT 13.3, T20-TS-01): close the step the
+    /// previous call took when there was one, then rotate the old levels.
+    ///
+    /// Under `backward` (the one scheme that reads `psi^{n-2}`) that is
+    /// `f00 <- f0 <- f` through [`field_ops::advance_time_levels`], in that
+    /// order; every other scheme refreshes `f0 <- f` only, with the launch it
+    /// has always made, so Euler, steady and `localEuler` are launch for
+    /// launch what they were. `deltaT` is constant here, so the next step's
+    /// size is the current one.
+    fn open_time_step(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.step_opened {
+            let dt = self.core.ddt.state.dt;
+            self.core.ddt.advance(dt);
+        }
+        if self.core.ddt.scheme.needs_second_old_level() {
+            field_ops::advance_time_levels(gpu, &self.core.fld, &mut self.psi)?;
+        } else {
+            field_ops::store_old_time(gpu, &self.core.fld, &mut self.psi)?;
+        }
+        self.step_opened = true;
+        Ok(())
     }
 
     /// One implicit step, or one outer iteration if the run is steady.
@@ -436,9 +474,17 @@ impl<'m> ScalarTransport<'m> {
     /// reference is what lets this equation be assembled by the same
     /// [`RasCore`] the turbulence models use, whose `nu_t` is its own.
     ///
-    /// The old-time level is refreshed on entry, so calling this twice in one
-    /// time step advances the scalar by two steps of `deltaT`. That is the
-    /// same convention `KEpsilon::correct` follows, and drivers document it.
+    /// **One call is one time step of `deltaT`** (SPEC-LIT 13.3, T20-TS-01):
+    /// the call opens the step itself, on entry. Every scheme but `backward`
+    /// refreshes the old level (`f0 <- f`); under `backward` the two old
+    /// levels rotate (`f00 <- f0 <- f`) and the step counter of the ddt term
+    /// advances from the second call on, so the first call after
+    /// construction or [`Self::initialise`] takes the Euler row (105.16) and
+    /// every later one is BDF2. Calling this twice in one time step
+    /// therefore advances the scalar by two steps of `deltaT`, the same
+    /// convention `KEpsilon::correct` follows, and drivers document it. A
+    /// caller must NOT rotate `psi`'s time levels itself: a second rotation
+    /// would collapse `f00` onto `f0` and make BDF2 first order again.
     pub fn correct(
         &mut self,
         gpu: &Gpu,
@@ -549,7 +595,9 @@ impl<'m> ScalarTransport<'m> {
             return Ok(SolverPerformance::default());
         }
 
-        field_ops::store_old_time(gpu, &self.core.fld, &mut self.psi)?;
+        // The time step this call is: counter, then level rotation. The
+        // non-orthogonal passes below stay inside it.
+        self.open_time_step(gpu)?;
 
         // The eddy viscosity the momentum equation used, boundary values and
         // all: on a wall those are what a wall function wrote, so the wall
@@ -756,6 +804,19 @@ impl<'m> ScalarTransport<'m> {
                     "distflow: a decomposed ScalarTransport cannot run the \
                      mass-weighted equation - rho's halo has no exchange yet \
                      (PAR-11)"
+                        .to_string(),
+                ));
+            }
+            if matches!(
+                self.core.ddt.scheme,
+                crate::timescheme::DdtScheme::CrankNicolson(_)
+            ) {
+                return Err(Error::Config(
+                    "distflow: a decomposed ScalarTransport cannot run \
+                     `CrankNicolson` - the explicit half of the theta \
+                     weighting reads psi^{n-1} at processor faces, whose halo \
+                     is not exchanged (SPEC-LIT 13.1). Alternative: `Euler` \
+                     or `backward`."
                         .to_string(),
                 ));
             }
@@ -1596,6 +1657,346 @@ mod tests {
             !msg.contains("  "),
             "the refusal must not carry a broken line continuation: {msg}"
         );
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------------
+    //  T20-TS-01: `backward` and `CrankNicolson` through the transport
+    // ----------------------------------------------------------------------
+
+    const SLAB_N: usize = 20;
+    const SLAB_H: Scalar = 0.05;
+    const SLAB_DT: Scalar = 0.5;
+    const SLAB_NU: Scalar = 1.0e-3;
+    const SLAB_NUT: Scalar = 3.0e-3;
+    const SLAB_COEFFS: ScalarTransportCoeffs = ScalarTransportCoeffs { pr: 0.71, prt: 0.85 };
+
+    /// The slab of `a_slab_cools_at_the_rate_the_effective_diffusivity_says`
+    /// under the named `ddtSchemes` entry, NOT yet initialised (so a test may
+    /// push a source first), with its seed `sin(pi x / L)`.
+    fn slab_transport<'m>(
+        g: &crate::Gpu,
+        hm: &HostMesh,
+        m: &'m crate::GpuMesh,
+        ddt: crate::timescheme::DdtScheme,
+    ) -> Result<(ScalarTransport<'m>, Vec<Scalar>)> {
+        let l = SLAB_N as Scalar * SLAB_H;
+        let ctrl = TurbulenceControls {
+            k_solver: SolverControls {
+                tolerance: 1e-14,
+                rel_tol: 0.0,
+                max_iter: 500,
+                check_interval: 1,
+                ..SolverControls::default()
+            },
+            k_relax: 1.0,
+            steady: false,
+            ddt,
+            delta_t: SLAB_DT,
+            sn_grad: crate::fv::SnGradScheme::Uncorrected,
+            ..TurbulenceControls::default()
+        };
+        let mut st = ScalarTransport::new(g, hm, m, "T", SLAB_COEFFS, ctrl)?;
+        let t0: Vec<Scalar> = (0..SLAB_N)
+            .map(|i| {
+                let x = (i as Scalar + 0.5) * SLAB_H;
+                (std::f64::consts::PI * f64::from(x) / f64::from(l)).sin() as Scalar
+            })
+            .collect();
+        let f = st.field_mut();
+        g.write(&mut f.f, &t0)?;
+        let nbf = hm.n_boundary_faces;
+        let mut kind = vec![crate::field::BcKind::Empty as crate::Label; nbf];
+        let mut fr = vec![0.0 as Scalar; nbf];
+        for pi in hm.patches.iter().take(2) {
+            for k in 0..pi.size {
+                kind[pi.start + k] = crate::field::BcKind::FixedValue as crate::Label;
+                fr[pi.start + k] = 1.0;
+            }
+        }
+        g.write(&mut f.bc_kind, &kind)?;
+        g.write(&mut f.fr, &fr)?;
+        Ok((st, t0))
+    }
+
+    /// Still fluid with the uniform eddy viscosity of the Euler slab test,
+    /// boundary faces included.
+    struct StillSlab {
+        nut: GpuScalarField,
+        u: crate::field::GpuVectorField,
+        phi: GpuSurfaceScalarField,
+    }
+
+    impl StillSlab {
+        fn new(g: &crate::Gpu, m: &crate::GpuMesh, hm: &HostMesh) -> Result<Self> {
+            let mut nut = GpuScalarField::zeros(g, m, "nut")?;
+            g.write(&mut nut.f, &vec![SLAB_NUT; hm.n_cells])?;
+            g.write(&mut nut.bf, &vec![SLAB_NUT; hm.n_boundary_faces])?;
+            g.write(
+                &mut nut.bc_kind,
+                &vec![crate::field::BcKind::Calculated as crate::Label; hm.n_boundary_faces],
+            )?;
+            Ok(Self {
+                nut,
+                u: crate::field::GpuVectorField::zeros(g, m, "U")?,
+                phi: GpuSurfaceScalarField::zeros(g, m, "phi")?,
+            })
+        }
+
+        fn flow(&self) -> FlowState<'_> {
+            FlowState::new(&self.u, &self.phi, SLAB_NU)
+        }
+    }
+
+    /// `mu = alpha_eff kappa dt` of the discrete operator, exactly as the
+    /// Euler slab test forms it.
+    fn slab_mu() -> f64 {
+        let alpha_eff = SLAB_NU / SLAB_COEFFS.pr + SLAB_NUT / SLAB_COEFFS.prt;
+        let l = SLAB_N as Scalar * SLAB_H;
+        let theta = std::f64::consts::PI * f64::from(SLAB_H) / f64::from(l);
+        let kappa = (2.0 - 2.0 * theta.cos()) / f64::from(SLAB_H * SLAB_H);
+        f64::from(alpha_eff) * kappa * f64::from(SLAB_DT)
+    }
+
+    /// Euler: `a_k = (1/(1+mu))^k`.
+    fn slab_euler_decay(mu: f64, steps: usize) -> f64 {
+        (1.0 / (1.0 + mu)).powi(steps as i32)
+    }
+
+    /// BDF2 with the Euler row on the first step (SPEC-LIT 105.16):
+    /// `a_1 = a_0/(1+mu)`, `a_{k+1} = (2 a_k - a_{k-1}/2)/(3/2 + mu)`.
+    fn slab_bdf2_decay(mu: f64, steps: usize) -> f64 {
+        let (mut prev, mut cur) = (1.0, 1.0 / (1.0 + mu));
+        for _ in 1..steps {
+            (prev, cur) = (cur, (2.0 * cur - 0.5 * prev) / (1.5 + mu));
+        }
+        cur
+    }
+
+    /// Crank-Nicolson at theta 1/2: `((1 - mu/2)/(1 + mu/2))^k`.
+    fn slab_cn_decay(mu: f64, steps: usize) -> f64 {
+        ((1.0 - 0.5 * mu) / (1.0 + 0.5 * mu)).powi(steps as i32)
+    }
+
+    /// Every cell of `got` is `decay * t0` to the Euler test's tolerance.
+    fn assert_slab_decay(got: &[Scalar], t0: &[Scalar], decay: f64, what: &str) {
+        for i in 0..SLAB_N {
+            let want = decay as Scalar * t0[i];
+            assert!(
+                (((got[i] - want).abs()) as f64)
+                    < crate::precision::roundoff_tol(1e-9) * (1.0 + want.abs()) as f64,
+                "{what}: cell {i}: T = {}, the discrete decay {decay} says {want}",
+                got[i]
+            );
+        }
+    }
+
+    fn bits(v: &[Scalar]) -> Vec<u64> {
+        v.iter().map(|&x| f64::from(x).to_bits()).collect()
+    }
+
+    /// **T20-TS-01.** `backward` through the transport is BDF2 with the
+    /// tree's start-up (the Euler row on the first step, SPEC-LIT 105.16):
+    /// `correct` opens its own time step, rotates `f00 <- f0 <- f` and
+    /// advances the counter from the second call on. Before the fix every
+    /// step took the step-0 Euler row, and the field decayed as Euler does.
+    #[test]
+    fn backward_is_bdf2_with_an_euler_first_step_on_the_slab() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = slab(SLAB_N, SLAB_H);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let (mut st, t0) = slab_transport(&g, &hm, &m, crate::timescheme::DdtScheme::Backward)?;
+        st.initialise(&g)?;
+        let still = StillSlab::new(&g, &m, &hm)?;
+        let flow = still.flow();
+        for _ in 0..10 {
+            st.correct(&g, &flow, &still.nut)?;
+        }
+        let mu = slab_mu();
+        let (bdf2, euler) = (slab_bdf2_decay(mu, 10), slab_euler_decay(mu, 10));
+        assert!(
+            (bdf2 - euler).abs() > 1.0e6 * 1.0e-9,
+            "BDF2 and Euler differ by only {}, which does not separate them",
+            (bdf2 - euler).abs()
+        );
+        let got = g.download(&st.field().f)?;
+        assert_slab_decay(&got, &t0, bdf2, "backward after 10 steps");
+        Ok(())
+    }
+
+    /// **T20-TS-01.** `CrankNicolson 0.5` through the transport weights the
+    /// operator by theta (SPEC-LIT 13.1): `((1 - mu/2)/(1 + mu/2))^k`, not
+    /// the Euler decay it produced while `RasCore` never called
+    /// `apply_theta`.
+    #[test]
+    fn crank_nicolson_weights_the_operator_by_theta_on_the_slab() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = slab(SLAB_N, SLAB_H);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let cn = crate::timescheme::DdtScheme::CrankNicolson(0.5);
+        let (mut st, t0) = slab_transport(&g, &hm, &m, cn)?;
+        st.initialise(&g)?;
+        let still = StillSlab::new(&g, &m, &hm)?;
+        let flow = still.flow();
+        for _ in 0..10 {
+            st.correct(&g, &flow, &still.nut)?;
+        }
+        let mu = slab_mu();
+        let (crank, euler) = (slab_cn_decay(mu, 10), slab_euler_decay(mu, 10));
+        assert!(
+            (crank - euler).abs() > 1.0e6 * 1.0e-9,
+            "CN and Euler differ by only {}, which does not separate them",
+            (crank - euler).abs()
+        );
+        let got = g.download(&st.field().f)?;
+        assert_slab_decay(&got, &t0, crank, "CrankNicolson 0.5 after 10 steps");
+        Ok(())
+    }
+
+    /// **T20-TS-01.** One `correct` is one time step: the counter reads 0
+    /// during the first call and advances from the second on, `f00 <- f0 <-
+    /// f` rotate bitwise under backward, `initialise` restarts the count
+    /// (SPEC-LIT 105.17), and Euler never writes `f00`.
+    #[test]
+    fn one_correct_opens_one_time_step_and_initialise_restarts_the_count() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = slab(SLAB_N, SLAB_H);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let still = StillSlab::new(&g, &m, &hm)?;
+        let flow = still.flow();
+
+        let (mut st, _) = slab_transport(&g, &hm, &m, crate::timescheme::DdtScheme::Backward)?;
+        st.initialise(&g)?;
+        let seeded = bits(&g.download(&st.field().f)?);
+        assert_eq!(st.core.ddt.state.step, 0, "after initialise");
+        st.correct(&g, &flow, &still.nut)?;
+        assert_eq!(st.core.ddt.state.step, 0, "after correct #1");
+        let after1 = bits(&g.download(&st.field().f)?);
+        st.correct(&g, &flow, &still.nut)?;
+        assert_eq!(st.core.ddt.state.step, 1, "after correct #2");
+        assert_eq!(bits(&g.download(&st.field().f0)?), after1, "f0 after #2 is the field after #1");
+        assert_eq!(bits(&g.download(&st.field().f00)?), seeded, "f00 after #2 is the seed");
+        st.correct(&g, &flow, &still.nut)?;
+        assert_eq!(st.core.ddt.state.step, 2, "after correct #3");
+
+        st.initialise(&g)?;
+        assert_eq!(st.core.ddt.state.step, 0, "after the second initialise");
+        st.correct(&g, &flow, &still.nut)?;
+        assert_eq!(st.core.ddt.state.step, 0, "after the first correct of the restart");
+
+        let (mut eu, _) = slab_transport(&g, &hm, &m, crate::timescheme::DdtScheme::Euler)?;
+        eu.initialise(&g)?;
+        let f00 = bits(&g.download(&eu.field().f00)?);
+        eu.correct(&g, &flow, &still.nut)?;
+        eu.correct(&g, &flow, &still.nut)?;
+        assert_eq!(bits(&g.download(&eu.field().f00)?), f00, "Euler wrote f00");
+        Ok(())
+    }
+
+    /// A `FlowExchange` that is never called: the refusal under test is made
+    /// before any exchange is used.
+    struct NeverCalled;
+
+    #[rustfmt::skip]
+    impl crate::distflow::FlowExchange for NeverCalled {
+        fn field(&mut self, _: &crate::Gpu, _: &field_ops::FieldKernels, _: &mut GpuScalarField, _: &GpuMesh) -> Result<()> { unreachable!() }
+        fn field_vector(&mut self, _: &crate::Gpu, _: &field_ops::FieldKernels, _: &mut crate::field::GpuVectorField, _: &GpuMesh) -> Result<()> { unreachable!() }
+        fn cells(&mut self, _: &crate::Gpu, _: &mut DevBuf<Scalar>) -> Result<()> { unreachable!() }
+        fn cells_vector(&mut self, _: &crate::Gpu, _: &mut DevBuf<crate::Vec3>) -> Result<()> { unreachable!() }
+        fn cells_label(&mut self, _: &crate::Gpu, _: &mut DevBuf<crate::Label>) -> Result<()> { unreachable!() }
+        fn max(&mut self, _: Scalar) -> Result<Scalar> { unreachable!() }
+        fn any(&mut self, _: bool) -> Result<bool> { unreachable!() }
+        fn owner_value(&mut self, _: Option<Scalar>) -> Result<Scalar> { unreachable!() }
+        fn local_of_global(&self, _: usize) -> Option<usize> { unreachable!() }
+        fn world_mean(&mut self, _: Scalar, _: usize) -> Result<Scalar> { unreachable!() }
+        fn world_mean_exact(&mut self, _: &crate::Gpu, _: &DevBuf<Scalar>, _: usize, _: usize) -> Result<Scalar> { unreachable!() }
+    }
+
+    /// **T20-TS-01, SPEC-LIT 13.4.** `CrankNicolson` is refused by name where
+    /// the theta weighting is not implemented: on the mass-weighted (86.3)
+    /// ddt, in a solve whose relaxation factor would sit in theta's slot, and
+    /// on a decomposed equation.
+    #[test]
+    fn crank_nicolson_refusals_name_the_setting() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        use crate::timescheme::{Ddt, DdtScheme, LtsControls};
+        let cn = DdtScheme::CrankNicolson(0.5);
+
+        // (a) The mass-weighted ddt: `rho_continuity` and `add_rho`.
+        let hm3 = box3(3, 0.02);
+        let m3 = crate::GpuMesh::upload(&g, &hm3)?;
+        let ddt = Ddt::new_with_relax(&g, &m3, cn, 0.004, LtsControls::default(), false)?;
+        let rho = seeded_density(&g, &m3, &hm3)?;
+        let mut cont: DevBuf<Scalar> = g.zeros(hm3.n_cells)?;
+        let psi = GpuScalarField::zeros(&g, &m3, "psi")?;
+        let mut a = crate::ldu::GpuLduMatrix::new(&g, &m3)?;
+        a.zero(&g)?;
+        let refusals = [
+            ddt.rho_continuity(&g, &mut cont, &m3, &rho.f, &rho.f0, &rho.f00),
+            ddt.add_rho(&g, &mut a, &m3, &rho.f, &rho.f0, &rho.f00, &psi.f0, &psi.f00, 1.0),
+        ];
+        for r in refusals {
+            let msg = r.expect_err("CrankNicolson on a mass-weighted equation must be refused").to_string();
+            for word in ["CrankNicolson", "Euler", "backward", "steadyState", "86.7"] {
+                assert!(msg.contains(word), "the refusal must contain {word}: {msg}");
+            }
+            assert!(!msg.contains("  "), "the refusal carries a broken line continuation: {msg}");
+        }
+
+        // (b) A relaxation factor other than 1 in a CrankNicolson solve.
+        let hm = slab(SLAB_N, SLAB_H);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let (mut st, _) = slab_transport(&g, &hm, &m, cn)?;
+        st.initialise(&g)?;
+        let still = StillSlab::new(&g, &m, &hm)?;
+        let flow = still.flow();
+        let sc = st.core.ctrl.k_solver;
+        st.core.assemble_transport(&g, &flow, &st.psi, st.conv, st.coeffs.r_prt())?;
+        let msg = st
+            .core
+            .solve_equation_with(&g, &mut st.psi, 0.7, &sc, false, false)
+            .expect_err("a relaxation factor of 0.7 under CrankNicolson must be refused")
+            .to_string();
+        assert!(msg.contains("CrankNicolson") && msg.contains("0.7"), "{msg}");
+
+        // (c) A decomposed equation.
+        let msg = st
+            .set_exchange(Some(Box::new(NeverCalled)))
+            .expect_err("a decomposed CrankNicolson transport must be refused")
+            .to_string();
+        assert!(msg.starts_with("distflow: ") && msg.contains("CrankNicolson"), "{msg}");
+        Ok(())
+    }
+
+    /// **T20-TS-01.** The theta weighting is applied to the whole matrix, so
+    /// a pinned row must be pinned AFTER it: cell 7 holds its §18 fixed value
+    /// through every `CrankNicolson` step while the rest of the slab moves.
+    #[test]
+    fn crank_nicolson_keeps_a_fixed_value_cell_pinned() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        use crate::sources::{CellSelector, Source, SourceTerm};
+        let hm = slab(SLAB_N, SLAB_H);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let cn = crate::timescheme::DdtScheme::CrankNicolson(0.5);
+        let (mut st, t0) = slab_transport(&g, &hm, &m, cn)?;
+        let pin = Source::new(&g, &hm, "pin", CellSelector::Cells(vec![7]), SourceTerm::FixedValue(0.25))?;
+        st.sources_mut().push(pin);
+        st.initialise(&g)?;
+        let still = StillSlab::new(&g, &m, &hm)?;
+        let flow = still.flow();
+        for step in 0..3 {
+            st.correct(&g, &flow, &still.nut)?;
+            let got = g.download(&st.field().f)?;
+            assert!(
+                (f64::from(got[7]) - 0.25).abs() < crate::precision::roundoff_tol(1e-9) * 1.25,
+                "step {step}: the pinned cell reads {}",
+                got[7]
+            );
+            assert!(
+                (f64::from(got[6]) - f64::from(t0[6])).abs() > 1.0e-6,
+                "step {step}: the neighbour of the pinned cell did not move"
+            );
+        }
         Ok(())
     }
 }

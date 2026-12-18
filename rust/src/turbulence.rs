@@ -75,7 +75,7 @@ use crate::fv::{
 use crate::io::schemes::DivEntry;
 use crate::ldu::GpuLduMatrix;
 use crate::ldu_ops::{add_boundary_contributions, relax, LduKernels};
-use crate::timescheme::Ddt;
+use crate::timescheme::{Ddt, DdtScheme};
 use crate::mesh::{GpuMesh, HostMesh};
 use crate::momentum::BuoyancyForm;
 use crate::solver::{
@@ -1751,6 +1751,13 @@ pub struct RasCore<'m> {
     /// exchange, rebuilt from the model's owned `r_sigma` each blended
     /// assembly.
     r_sigma_halo: Option<DevBuf<Scalar>>,
+
+    /// `[n_cells]` the `M psi^{n-1}` scratch of
+    /// [`Ddt::add_theta_weighted`] (SPEC-LIT 13.1, T20-TS-01). `Some` only
+    /// when the gated scheme is `CrankNicolson`, so every other scheme
+    /// allocates exactly what it did and SPEC-LIT §81's "no per-iteration
+    /// allocation" holds.
+    theta_scratch: Option<DevBuf<Scalar>>,
 }
 
 impl<'m> RasCore<'m> {
@@ -1785,6 +1792,31 @@ impl<'m> RasCore<'m> {
         let nif = mesh.n_internal_faces.max(1);
         let nbf = mesh.n_boundary_faces.max(1);
 
+        // The time scheme `ddtSchemes` named, in full. This used to be a
+        // single `1/dt` that was zero when steady, which turned
+        // `backward` and `localEuler` into first-order Euler in silence
+        // (SPEC-LIT 13.3, 13.4).
+        // `relaxed = k_relax < 1.0`: this is also the ddt a passive
+        // scalar built on `RasCore` (`scalar_transport::Transport`) gets,
+        // so `CrankNicolson` becomes reachable there too whenever the
+        // case leaves that equation's relaxation factor at 1 (SPEC-LIT
+        // §13.1, `timescheme::Ddt::new_with_relax`).
+        let ddt = Ddt::new_with_relax(
+            gpu,
+            mesh,
+            ctrl.ddt.reconciled(ctrl.steady),
+            ctrl.delta_t,
+            ctrl.lts,
+            ctrl.k_relax < 1.0,
+        )?;
+        // SPEC-LIT 13.1 (T20-TS-01): the `M psi^{n-1}` scratch exists for the
+        // gated `CrankNicolson` only.
+        let theta_scratch = if matches!(ddt.scheme, DdtScheme::CrankNicolson(_)) {
+            Some(gpu.zeros(mesh.n_cells.max(1))?)
+        } else {
+            None
+        };
+
         Ok(Self {
             mesh,
             ctrl,
@@ -1796,23 +1828,7 @@ impl<'m> RasCore<'m> {
             sol: SolverKernels::new(gpu)?,
             turb: TurbKernels::new(gpu)?,
 
-            // The time scheme `ddtSchemes` named, in full. This used to be a
-            // single `1/dt` that was zero when steady, which turned
-            // `backward` and `localEuler` into first-order Euler in silence
-            // (SPEC-LIT 13.3, 13.4).
-            // `relaxed = k_relax < 1.0`: this is also the ddt a passive
-            // scalar built on `RasCore` (`scalar_transport::Transport`) gets,
-            // so `CrankNicolson` becomes reachable there too whenever the
-            // case leaves that equation's relaxation factor at 1 (SPEC-LIT
-            // §13.1, `timescheme::Ddt::new_with_relax`).
-            ddt: Ddt::new_with_relax(
-                gpu,
-                mesh,
-                ctrl.ddt.reconciled(ctrl.steady),
-                ctrl.delta_t,
-                ctrl.lts,
-                ctrl.k_relax < 1.0,
-            )?,
+            ddt,
 
             // SPEC-LIT §29.1/§29.2: `roughness` is `nut`'s own per-face
             // `Ks`/`Cs` (or [`crate::field_setup::NutRoughness::none`] where
@@ -1855,6 +1871,7 @@ impl<'m> RasCore<'m> {
             proc_faces: None,
             n_proc_faces: 0,
             r_sigma_halo: None,
+            theta_scratch,
         })
     }
 
@@ -2319,6 +2336,12 @@ impl<'m> RasCore<'m> {
         // are passed even for Euler, which ignores the second - a caller that
         // has only one cannot ask for `backward` and be quietly given Euler.
         match mass {
+            // SPEC-LIT 13.1 (T20-TS-01): a `CrankNicolson` equation's ddt is
+            // deferred to the solve, which applies theta to the finished
+            // spatial matrix and only then adds the Euler-row ddt
+            // ([`Ddt::add_theta_weighted`]); adding it here would put V/dt on
+            // the diagonal before theta scaled it.
+            None if matches!(self.ddt.scheme, DdtScheme::CrankNicolson(_)) => {}
             None => self.ddt.add(gpu, &mut self.a, self.mesh, &psi.f0, &psi.f00, 1.0)?,
             // SPEC-LIT §86.3: `ddt(rho, psi)`, each old level carrying its
             // OWN density, which is what makes the discrete term conserve
@@ -2447,6 +2470,12 @@ impl<'m> RasCore<'m> {
     /// row eliminated before the fold would have the boundary coefficients
     /// added straight back into it, and a row eliminated before relaxation
     /// would then have its pinned diagonal divided by alpha.
+    ///
+    /// **`CrankNicolson`** (SPEC-LIT 13.1, T20-TS-01): the assembly left this
+    /// equation's ddt out, and it is added here, after the relaxation, the
+    /// wall constraint and the fold, by [`Ddt::add_theta_weighted`]; every row
+    /// a constraint pins is then pinned again. A relaxation factor other than
+    /// 1 and a decomposed solve are refused by name before any launch.
     pub fn solve_equation_with(
         &mut self,
         gpu: &Gpu,
@@ -2456,6 +2485,7 @@ impl<'m> RasCore<'m> {
         constrain_walls: bool,
         constrain_fixed: bool,
     ) -> Result<SolverPerformance> {
+        self.refuse_crank_nicolson_solve(alpha, self.route.is_some())?;
         relax(gpu, &self.ldu, &mut self.a, self.mesh, &psi.f, alpha)?;
 
         if constrain_walls {
@@ -2477,6 +2507,8 @@ impl<'m> RasCore<'m> {
         }
 
         add_boundary_contributions(gpu, &self.ldu, &mut self.a, self.mesh)?;
+
+        self.add_theta_ddt(gpu, psi, constrain_walls)?;
 
         if constrain_fixed {
             crate::ldu_ops::set_values(gpu, &self.ldu, &mut self.a, self.mesh)?;
@@ -2519,6 +2551,7 @@ impl<'m> RasCore<'m> {
         constrain_fixed: bool,
         route: Option<&mut (dyn crate::momentum::ComponentRoute + '_)>,
     ) -> Result<SolverPerformance> {
+        self.refuse_crank_nicolson_solve(alpha, route.is_some())?;
         relax(gpu, &self.ldu, &mut self.a, self.mesh, &psi.f, alpha)?;
 
         if constrain_walls {
@@ -2541,6 +2574,8 @@ impl<'m> RasCore<'m> {
 
         add_boundary_contributions(gpu, &self.ldu, &mut self.a, self.mesh)?;
 
+        self.add_theta_ddt(gpu, psi, constrain_walls)?;
+
         if constrain_fixed {
             crate::ldu_ops::set_values(gpu, &self.ldu, &mut self.a, self.mesh)?;
         }
@@ -2551,6 +2586,77 @@ impl<'m> RasCore<'m> {
                 crate::solver::solve(gpu, &self.sol, &mut psi.f, &self.a, self.mesh, &mut self.ws, sc)
             }
         }
+    }
+
+    /// SPEC-LIT 13.1 (T20-TS-01): what a `CrankNicolson` solve refuses, by
+    /// name, before it makes a single launch. Nothing under any other scheme.
+    ///
+    /// * a relaxation factor other than 1 - [`Ddt::new_with_relax`] gates on
+    ///   `k_relax` only, and the models solve `epsilon`, `omega`, `nuTilda`,
+    ///   `gamma` and `ReThetat` with factors of their own;
+    /// * a decomposed solve (`exchange` or an SPMD route) - the explicit half
+    ///   of theta reads `psi^{n-1}` at processor faces, whose halo is not
+    ///   exchanged.
+    fn refuse_crank_nicolson_solve(&self, alpha: Scalar, routed: bool) -> Result<()> {
+        if !matches!(self.ddt.scheme, DdtScheme::CrankNicolson(_)) {
+            return Ok(());
+        }
+        if alpha != 1.0 {
+            return Err(Error::Config(format!(
+                "ddtSchemes named `CrankNicolson` and this equation is solved \
+                 with a relaxation factor of {alpha} (SPEC-LIT 13.1). The \
+                 relaxation would sit in the slot the theta weighting needs, \
+                 and the two cannot be combined. Alternative: a relaxation \
+                 factor of 1 for this equation, or `backward`."
+            )));
+        }
+        if self.exchange.is_some() || routed {
+            return Err(Error::Config(
+                "distflow: ddtSchemes named `CrankNicolson` on a decomposed \
+                 equation - the explicit half of the theta weighting reads \
+                 psi^{n-1} at processor faces, whose halo is not exchanged \
+                 (SPEC-LIT 13.1). Alternative: `Euler` or `backward`."
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// SPEC-LIT 13.1 (T20-TS-01): the `CrankNicolson` ddt, after the boundary
+    /// fold - [`Ddt::add_theta_weighted`] - and the wall rows pinned again,
+    /// because theta and the ddt just changed every diagonal the wall
+    /// constraint had set. The §18 fixed-value rows are re-pinned by the
+    /// `set_values` the caller runs next. A no-op under every other scheme.
+    fn add_theta_ddt(
+        &mut self,
+        gpu: &Gpu,
+        psi: &GpuScalarField,
+        constrain_walls: bool,
+    ) -> Result<()> {
+        if !matches!(self.ddt.scheme, DdtScheme::CrankNicolson(_)) {
+            return Ok(());
+        }
+        let Some(scratch) = self.theta_scratch.as_mut() else {
+            return Err(Error::Config(
+                "ddtSchemes named `CrankNicolson` but the theta scratch was \
+                 never built (SPEC-LIT 13.1); the scheme was set after \
+                 RasCore::new"
+                    .to_string(),
+            ));
+        };
+        self.ddt.add_theta_weighted(
+            gpu,
+            &self.ldu,
+            &mut self.a,
+            self.mesh,
+            &psi.f0,
+            &psi.f00,
+            scratch,
+        )?;
+        if constrain_walls {
+            crate::ldu_ops::set_values(gpu, &self.ldu, &mut self.a, self.mesh)?;
+        }
+        Ok(())
     }
 
     /// `k_prev <- k`. Called at the top of every `correct`, so that
@@ -2623,7 +2729,10 @@ impl<'m> RasCore<'m> {
     /// 3. `gradSchemes` not plain `Gauss linear` - a limiter reads its
     ///    neighbours' extrema;
     /// 4. buoyancy production attached - `G_b` needs the temperature's
-    ///    gradient, which PAR-12 does not exchange.
+    ///    gradient, which PAR-12 does not exchange;
+    /// 5. `ddtSchemes` naming `CrankNicolson` (SPEC-LIT 13.1, T20-TS-01) - the
+    ///    explicit half of the theta weighting reads `psi^{n-1}` at processor
+    ///    faces, whose halo is not exchanged.
     ///
     /// Then the processor faces: every boundary face of every patch whose
     /// `type_name` is `"processor"` (a TRUE cyclic patch is not one of them),
@@ -2677,6 +2786,15 @@ impl<'m> RasCore<'m> {
                      production G_b - it reads grad(T) at the far cell of a \
                      face, and the temperature's gradient has no halo on the \
                      turbulence path yet (PAR-12)"
+                        .to_string(),
+                ));
+            }
+            if matches!(self.ddt.scheme, DdtScheme::CrankNicolson(_)) {
+                return Err(Error::Config(
+                    "distflow: ddtSchemes named `CrankNicolson` on a decomposed \
+                     RAS model - the explicit half of the theta weighting reads \
+                     psi^{n-1} at processor faces, whose halo is not exchanged \
+                     (SPEC-LIT 13.1). Alternative: `Euler` or `backward`."
                         .to_string(),
                 ));
             }

@@ -271,10 +271,12 @@ fn set_source(gpu: &Gpu, rig: &mut Rig<'_>, t_face: f64) -> Result<()> {
 /// One ScalarTransport-path run: `n_steps` steps of `dt`, the exact
 /// Dirichlet face values re-uploaded at every step's forcing time, the exact
 /// source as a per-cell cell average, ONE `correct_with_source` per step (a
-/// second call would advance time again). The old level is refreshed on
-/// entry (`correct_inner` stores f0), the Ddt step counter and f00 never
-/// move - on this path backward is Euler on every step, and CrankNicolson
-/// carries Euler coefficients with no theta weighting.
+/// second call would advance time again). Each call opens its own time step
+/// (T20-TS-01, SPEC-LIT 13.3): backward rotates f00 <- f0 <- f and advances
+/// the Ddt step counter from the second step on, so the first step takes the
+/// Euler row and the rest are BDF2; every other scheme refreshes f0 only.
+/// CrankNicolson's ddt is added after the boundary fold with the theta
+/// weighting applied to the spatial operator (SPEC-LIT 13.1).
 fn run_scalar(
     gpu: &Gpu,
     rig: &mut Rig<'_>,
@@ -495,8 +497,8 @@ pub(crate) fn check_ver02(c: &mut Checks, gpu: &Gpu) -> Result<()> {
     let mut missed: Vec<String> = Vec::new();
     let mut first_missed_means: Option<[Level; 3]> = None;
     let mut floor = 0.0f64;
-    let mut max_de = [0.0f64; 3];
-    let mut euler_phi: Option<Vec<Vec<f64>>> = None;
+    let mut max_db = [0.0f64; 3];
+    let mut st_bdf2_phi: Option<Vec<Vec<f64>>> = None;
 
     for (si, series) in SERIES.iter().enumerate() {
         let (label, via, scheme, p_f) = *series;
@@ -590,18 +592,20 @@ pub(crate) fn check_ver02(c: &mut Checks, gpu: &Gpu) -> Result<()> {
                 .collect();
             floor = l2(&shifted, &exact, &volumes);
         }
-        // The diagnostic: backward (series 2) against Euler (series 1), on
-        // the path where both run the same coefficients - the two fields
-        // should differ by nothing at all.
-        if si == 0 {
-            euler_phi = Some(phis.clone());
-        }
+        // The diagnostic: backward through ScalarTransport (series 2, whose
+        // `correct` opens the steps itself) against backward through RasCore
+        // with the levels and the counter advanced by the harness (series
+        // 4) - the same BDF2 on the same equation by two routes, so the two
+        // fields should differ by the linear solver's tolerance only.
         if si == 1 {
-            if let Some(eu) = &euler_phi {
-                for (l, mx) in max_de.iter_mut().enumerate() {
+            st_bdf2_phi = Some(phis.clone());
+        }
+        if si == 3 {
+            if let Some(st) = &st_bdf2_phi {
+                for (l, mx) in max_db.iter_mut().enumerate() {
                     *mx = phis[l]
                         .iter()
-                        .zip(&eu[l])
+                        .zip(&st[l])
                         .map(|(&x, &y)| (x - y).abs())
                         .fold(0.0f64, f64::max);
                 }
@@ -621,7 +625,7 @@ pub(crate) fn check_ver02(c: &mut Checks, gpu: &Gpu) -> Result<()> {
             converged,
         });
     }
-    write_document(c, &runs, floor, &max_de)?;
+    write_document(c, &runs, floor, &max_db)?;
     c.note(&format!("section wall time {:.1} s", t0.elapsed().as_secs_f64()));
 
     if !missed.is_empty() {
@@ -654,7 +658,7 @@ fn build_document(
     engine: Engine,
     runs: &[SeriesRun],
     floor: f64,
-    max_de: &[f64; 3],
+    max_db: &[f64; 3],
     existing: Option<&str>,
 ) -> Result<String> {
     let other = engine.other();
@@ -761,7 +765,7 @@ fn build_document(
             .to_string(),
         series: series2,
     });
-    build_document_rest(engine, other, runs, prev, engines, charts, floor, max_de)
+    build_document_rest(engine, other, runs, prev, engines, charts, floor, max_db)
 }
 
 /// The two engines' series in one list, f64 first when both are present.
@@ -812,7 +816,7 @@ fn build_document_rest(
     engines: Engines,
     charts: Vec<Chart>,
     floor: f64,
-    max_de: &[f64; 3],
+    max_db: &[f64; 3],
 ) -> Result<String> {
     // Two rows per series, in the series' order: the gated L2 order of the
     // differences and the recorded order of the volume mean.
@@ -867,14 +871,16 @@ fn build_document_rest(
          carries no deferred correction, so one linear solve closes a step; the RasCore series \
          measures the same equation through its own outer loop"
             .to_string(),
-        "start-up: the tree's DdtScheme::coeffs gives backward Euler coefficients at step 0, and \
-         the ScalarTransport path never advances its Ddt step counter or rotates f00 \
-         (correct_inner only stores f0), so on that path backward is Euler on every step; \
-         series 4 advances them and is the library's BDF2"
+        "start-up: the tree's DdtScheme::coeffs gives backward Euler coefficients at step 0; \
+         ScalarTransport opens one time step per correct (T20-TS-01, SPEC-LIT 13.3), rotating \
+         f00 <- f0 <- f and advancing the Ddt step counter from the second call on, so \
+         backward through it is BDF2 after one Euler-row step; series 4 advances the levels \
+         and the counter itself and is the same BDF2 by the harness's own route"
             .to_string(),
-        "CrankNicolson: on the ScalarTransport path Ddt::add uses Euler coefficients for \
-         CrankNicolson and nothing applies apply_theta in RasCore's assembly, so the theta \
-         weighting is not applied there"
+        "CrankNicolson: RasCore leaves a CrankNicolson equation's ddt out of the assembly and \
+         applies apply_theta after relax, the wall constraint and the boundary fold, then the \
+         Euler-row ddt (T20-TS-01, SPEC-LIT 13.1), so the theta weighting acts on the spatial \
+         operator of ScalarTransport and of every RAS model"
             .to_string(),
         "the gate rows are the L2 self-convergence orders only, each within [p_f - 0.3, \
          p_f + 0.5] of its scheme's formal temporal order p_f (Euler 1, backward 2, \
@@ -894,7 +900,7 @@ fn build_document_rest(
             }
         }
     }
-    notes.push(format!("{}: {}", engine.key(), engine_note(runs, floor, max_de)));
+    notes.push(format!("{}: {}", engine.key(), engine_note(runs, floor, max_db)));
 
     let doc = Document {
         section: "VER-02".to_string(),
@@ -912,9 +918,10 @@ fn build_document_rest(
 }
 
 /// One engine's note: the worst residual with its series and dt, the most
-/// outer calls, the spatial floor, the backward-vs-Euler max difference per
-/// level, and every UNCONVERGED series.
-fn engine_note(runs: &[SeriesRun], floor: f64, max_de: &[f64; 3]) -> String {
+/// outer calls, the spatial floor, the max difference per level between
+/// backward through ScalarTransport and backward with harness-advanced
+/// levels, and every UNCONVERGED series.
+fn engine_note(runs: &[SeriesRun], floor: f64, max_db: &[f64; 3]) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(w) = runs.iter().max_by(|a, b| a.final_res.total_cmp(&b.final_res)) {
         parts.push(format!(
@@ -927,8 +934,9 @@ fn engine_note(runs: &[SeriesRun], floor: f64, max_de: &[f64; 3]) -> String {
     }
     parts.push(format!("spatial floor {:.3e}", floor));
     parts.push(format!(
-        "backward vs Euler, max |phi difference| per level {:.3e} {:.3e} {:.3e}",
-        max_de[0], max_de[1], max_de[2]
+        "backward vs backward with harness-advanced levels, max |phi difference| per level \
+         {:.3e} {:.3e} {:.3e}",
+        max_db[0], max_db[1], max_db[2]
     ));
     for r in runs.iter().filter(|r| !r.converged) {
         parts.push(format!(
@@ -940,7 +948,7 @@ fn engine_note(runs: &[SeriesRun], floor: f64, max_de: &[f64; 3]) -> String {
 }
 
 /// The result file, merged over whatever an earlier engine wrote.
-fn write_document(c: &mut Checks, runs: &[SeriesRun], floor: f64, max_de: &[f64; 3]) -> Result<()> {
+fn write_document(c: &mut Checks, runs: &[SeriesRun], floor: f64, max_db: &[f64; 3]) -> Result<()> {
     let results_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/vv/results");
     std::fs::create_dir_all(&results_dir).path(&results_dir)?;
     let path = results_dir.join("VER-02.json");
@@ -950,7 +958,7 @@ fn write_document(c: &mut Checks, runs: &[SeriesRun], floor: f64, max_de: &[f64;
             c.note("the existing docs/vv/results/VER-02.json does not parse; starting fresh");
         }
     }
-    let text = build_document(Engine::this(), runs, floor, max_de, existing.as_deref())?;
+    let text = build_document(Engine::this(), runs, floor, max_db, existing.as_deref())?;
     std::fs::write(&path, &text).path(&path)?;
     c.note("wrote docs/vv/results/VER-02.json");
     Ok(())
