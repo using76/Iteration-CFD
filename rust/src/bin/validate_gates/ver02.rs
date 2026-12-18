@@ -51,8 +51,8 @@ use ofgpu::vv::Level;
 use ofgpu::{vv, DevBuf, Error, Gpu, GpuMesh, HostMesh, Result, Scalar, Vec3};
 
 use super::ver01::{
-    band_distance, cell_box, solve_tol, Chart, Document, Engine, EngineEntry, Engines, Metric,
-    Series,
+    band_distance, cell_box, parse_exact, solve_tol, Chart, Document, Engine, EngineEntry, Engines,
+    Metric, Series,
 };
 use crate::{Checks, GateReport, How, Uncertainty, Verdict};
 
@@ -662,7 +662,7 @@ fn build_document(
     existing: Option<&str>,
 ) -> Result<String> {
     let other = engine.other();
-    let prev: Option<Document> = existing.and_then(|t| serde_json::from_str(t).ok());
+    let prev: Option<Document> = existing.and_then(parse_exact);
 
     let ran_entry = EngineEntry {
         label: engine.label().to_string(),
@@ -954,7 +954,7 @@ fn write_document(c: &mut Checks, runs: &[SeriesRun], floor: f64, max_db: &[f64;
     let path = results_dir.join("VER-02.json");
     let existing = std::fs::read_to_string(&path).ok();
     if let Some(text) = &existing {
-        if serde_json::from_str::<Document>(text).is_err() {
+        if parse_exact(text).is_none() {
             c.note("the existing docs/vv/results/VER-02.json does not parse; starting fresh");
         }
     }

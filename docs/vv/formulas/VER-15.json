@@ -1,0 +1,186 @@
+{
+  "id": "VER-15",
+  "title": "VER-15: VOF 계면 검증 (Zalesak, Rider-Kothe, 감쇠 모세관파, 정지 액적)",
+  "intro": "네 가지 고전 시험으로 VOF 계면 계산을 검증한다: Zalesak 슬롯 원판의 한 바퀴 회전과 Rider-Kothe 역전 와류는 형상 오차 E1과 경계성, 상 체적 보존을, 감쇠 모세관파는 진폭의 RMS 오차를, 정지 액적은 Laplace 압력 도약과 기생 전류의 모세관 수를 잰다. 네 시험 모두 솔버를 고치지 않고 기존 ofgpu::vof 라이브러리를 하네스 수준에서 직접 구동한다(유동장은 처방된 유선 함수 플럭스이거나 전체 Vof::step). 게이트 값은 가장 고운 두 격자에서 구한 영 극한 차수 p = log2(E(N_mid)/E(N_fine))이며 [0.7, 1.5] 안에 있어야 한다. 모세관파의 기준값은 Prosperetti (1981)의 닫힌 해를 Weideman의 Faddeeva 근사와 Durand-Kerner 근으로 매 실행마다 배정밀도로 계산한 것이다.",
+  "equations": [
+    {
+      "env": "equation",
+      "tex": "E_1 = \\sum_c \\left| \\alpha_c(T) - \\alpha_c(0) \\right| h^2"
+    },
+    {
+      "env": "equation",
+      "tex": "\\psi_{\\mathrm{rot}}(x, y) = \\frac{\\omega}{2}\\left[(x - 0.5)^2 + (y - 0.5)^2\\right], \\quad u = -\\frac{\\partial \\psi}{\\partial y}, \\; v = \\frac{\\partial \\psi}{\\partial x}, \\quad \\phi_f = \\Delta z \\left[\\psi(P_a) - \\psi(P_b)\\right]"
+    },
+    {
+      "env": "equation",
+      "tex": "\\psi_{\\mathrm{RK}}(x, y, t) = \\frac{1}{\\pi} \\sin^2(\\pi x) \\sin^2(\\pi y) \\cos\\left(\\frac{\\pi t}{T}\\right), \\quad T = 8"
+    },
+    {
+      "env": "equation",
+      "tex": "p = \\log_2\\left(\\frac{E_{N/2}}{E_N}\\right)"
+    },
+    {
+      "env": "equation",
+      "tex": "\\beta = \\frac{\\rho_1 \\rho_2}{(\\rho_1 + \\rho_2)^2}, \\quad \\omega_0^2 = \\frac{\\sigma k^3}{\\rho_1 + \\rho_2}, \\quad \\varepsilon = \\nu k^2"
+    },
+    {
+      "env": "equation",
+      "tex": "z^4 - 4\\beta\\sqrt{\\varepsilon}\\, z^3 + 2(1 - 6\\beta)\\varepsilon z^2 + 4(1 - 3\\beta)\\varepsilon^{3/2} z + (1 - 4\\beta)\\varepsilon^2 + \\omega_0^2 = 0"
+    },
+    {
+      "env": "equation",
+      "tex": "\\frac{a(t)}{a_0} = \\frac{4(1 - 4\\beta)\\varepsilon^2}{8(1 - 4\\beta)\\varepsilon^2 + \\omega_0^2} \\operatorname{erfc}\\left(\\sqrt{\\varepsilon t}\\right) + \\sum_{i=1}^{4} \\frac{z_i \\omega_0^2}{Z_i (z_i^2 - \\varepsilon)} e^{-\\varepsilon t} w\\left(i z_i \\sqrt{t}\\right), \\quad Z_i = \\prod_{j \\ne i} (z_j - z_i), \\quad e^{(z^2 - \\varepsilon)t} \\operatorname{erfc}(z\\sqrt{t}) = e^{-\\varepsilon t} w(i z \\sqrt{t})"
+    },
+    {
+      "env": "equation",
+      "tex": "E = \\frac{1}{a_0} \\sqrt{\\frac{1}{S} \\sum_{s=1}^{S} \\left(a_s - a_{\\mathrm{ex}}(t_s)\\right)^2}"
+    },
+    {
+      "env": "equation",
+      "tex": "a = \\frac{\\sum_i m_i \\bar{\\eta}_i}{\\sum_i m_i^2}, \\quad \\bar{\\eta}_i = h \\sum_j \\alpha_{ij} - \\lambda, \\quad m_i = \\frac{\\sin(k x_{i+1}) - \\sin(k x_i)}{k h}"
+    },
+    {
+      "env": "equation",
+      "tex": "\\Delta p = \\frac{\\sigma}{R} \\quad (2\\text{-D})"
+    },
+    {
+      "env": "equation",
+      "tex": "\\mathrm{Ca} = \\frac{\\mu \\max_c |\\mathbf{U}_c|}{\\sigma}"
+    },
+    {
+      "env": "equation",
+      "tex": "r_1 = \\frac{M(1/2)}{M(1/4)}, \\quad r_2 = \\frac{M(1)}{M(1/2)}, \\quad \\frac{\\max(r_2 - r_1, 0)}{r_1} \\le 0.05, \\quad M(q) = \\max_{s \\le 100 q} \\max_c |\\mathbf{U}_c|(t_s)"
+    }
+  ],
+  "parameters": {
+    "zalesak_R": 0.15,
+    "zalesak_centre_x": 0.5,
+    "zalesak_centre_y": 0.75,
+    "zalesak_slot_width": 0.05,
+    "zalesak_slot_top": 0.85,
+    "zalesak_omega": 1.0,
+    "zalesak_N": [
+      50,
+      100,
+      200
+    ],
+    "zalesak_steps_per_N": 20,
+    "rk_R": 0.15,
+    "rk_T": 8.0,
+    "rk_N": [
+      64,
+      128,
+      256
+    ],
+    "rk_steps_per_N": 40,
+    "advection_c_alpha": 1.0,
+    "advection_max_alpha_co": 0.5,
+    "advection_n_limiter_iters": 3,
+    "cw_lambda": 1.0,
+    "cw_La": 3000.0,
+    "cw_rho": 1.0,
+    "cw_sigma": 1.0,
+    "cw_mu": 0.018257418583505537,
+    "cw_a0": 0.01,
+    "cw_omega0": 11.136655993663416,
+    "cw_t_omega0_end": 25.0,
+    "cw_samples": 250,
+    "cw_sample_dt": 0.008979356106258328,
+    "cw_N": [
+      16,
+      32,
+      64
+    ],
+    "cw_steps_per_sample": [
+      3,
+      9,
+      24
+    ],
+    "drop_R": 0.25,
+    "drop_La": 12000.0,
+    "drop_rho": 1.0,
+    "drop_sigma": 1.0,
+    "drop_mu": 0.006454972243679028,
+    "drop_t_end": 0.5,
+    "drop_N": [
+      16,
+      32,
+      64
+    ],
+    "drop_steps": [
+      200,
+      500,
+      1300
+    ],
+    "drop_history_samples": 100,
+    "brackbill_dt_factor": 0.5,
+    "subsamples": 64,
+    "order_p_f": 1.0,
+    "order_band": [
+      0.7,
+      1.5
+    ],
+    "drop_jump_tol": 0.1,
+    "drop_ca_tol": 0.01,
+    "drop_growth_tol": 0.05,
+    "bounds_tol": 1e-12,
+    "advection_volume_tol": 1e-09,
+    "full_step_volume_tol": 1e-12,
+    "weideman_N": 32,
+    "rung": 0
+  },
+  "sources": [
+    {
+      "cite": "S. T. Zalesak, J. Comput. Phys. 31 (1979) 335-362 - the slotted disc and flux-corrected transport",
+      "doi_or_url": "10.1016/0021-9991(79)90051-2"
+    },
+    {
+      "cite": "W. J. Rider, D. B. Kothe, J. Comput. Phys. 141 (1998) 112-152 - the reversed vortex and the E1 norm",
+      "doi_or_url": "10.1006/jcph.1998.5906"
+    },
+    {
+      "cite": "A. Prosperetti, Phys. Fluids 24 (1981) 1217-1223 - the closed form of the damped capillary wave",
+      "doi_or_url": "10.1063/1.863522"
+    },
+    {
+      "cite": "S. Popinet, J. Comput. Phys. 228 (2009) 5838-5866 - the capillary-wave setup (La 3000), the RMS norm, the static droplet La 12000",
+      "doi_or_url": "10.1016/j.jcp.2009.04.042"
+    },
+    {
+      "cite": "J. U. Brackbill, D. B. Kothe, C. Zemach, J. Comput. Phys. 100 (1992) 335-354 - CSF and the capillary time-step limit",
+      "doi_or_url": "10.1016/0021-9991(92)90240-Y"
+    },
+    {
+      "cite": "M. M. Francois et al., J. Comput. Phys. 213 (2006) 141-173 - the static drop and balanced force",
+      "doi_or_url": "10.1016/j.jcp.2005.08.004"
+    },
+    {
+      "cite": "S. J. Cummins, M. M. Francois, D. B. Kothe, Comput. Struct. 83 (2005) 425-434 - the non-convergence of VOF curvature",
+      "doi_or_url": "10.1016/j.compstruc.2004.08.017"
+    },
+    {
+      "cite": "B. Lafaurie et al., J. Comput. Phys. 113 (1994) 134-147 - the spurious-current Ca scale",
+      "doi_or_url": "10.1006/jcph.1994.1123"
+    },
+    {
+      "cite": "S. S. Deshpande, L. Anumolu, M. F. Trujillo, Comput. Sci. Discov. 5 (2012) 014016 - algebraic-VOF behaviour on these tests",
+      "doi_or_url": "10.1088/1749-4699/5/1/014016"
+    },
+    {
+      "cite": "J. A. C. Weideman, SIAM J. Numer. Anal. 31 (1994) 1497-1518 - the Faddeeva approximation",
+      "doi_or_url": "10.1137/0731077"
+    },
+    {
+      "cite": "I. O. Kerner, Numer. Math. 8 (1966) 290-294 - simultaneous root iteration",
+      "doi_or_url": "10.1007/BF02162564"
+    },
+    {
+      "cite": "P. J. Roache, J. Fluids Eng. 124 (2002) 4-10 - the known-zero-limit order (docs/17 A137)",
+      "doi_or_url": "10.1115/1.1436090"
+    },
+    {
+      "cite": "docs/19-vv-plan.md 4.1, 4.3, 7-1, 8 - the REDUCED levels, the VER-15 row, the harness level, the result format",
+      "doi_or_url": "docs/19-vv-plan.md"
+    }
+  ]
+}

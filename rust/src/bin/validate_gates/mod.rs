@@ -200,3 +200,12 @@ pub(crate) mod ver01;
 /// levels and step counter advanced by the harness (docs/19 7-1), with the
 /// result document of docs/19 8.
 pub(crate) mod ver02;
+
+/// docs/19 4.3, Gate VER-15: the VOF verification at harness level -
+/// Zalesak's slotted disc and Rider & Kothe's reversed vortex through
+/// `Vof::solve_alpha` with a prescribed stream-function flux (E1 orders on
+/// N = 50/100/200 and 64/128/256), the damped capillary wave against
+/// Prosperetti's (1981) closed form evaluated live (N = 16/32/64 per
+/// wavelength) and the static drop (N = 16/32/64), with the result document
+/// of docs/19 8 and an exact other-engine merge.
+pub(crate) mod ver15;

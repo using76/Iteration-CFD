@@ -4300,6 +4300,15 @@ fn run(c: &mut Checks) -> Result<()> {
     c.ran("check_ver02", r)?;
     c.leave_gate();
     }
+    // docs/19 4.3 - VER-15: the VOF verification - Zalesak, Rider-Kothe, the
+    // Prosperetti capillary wave and the static drop - run live at harness
+    // level on ofgpu::vof, in src/bin/validate_gates/ver15.rs.
+    if c.section("VER-15: VOF verification - Zalesak and Rider-Kothe shape-error order, Prosperetti capillary wave, static drop (docs/19 4.3)") {
+    c.enter_gate(validate_gates::ver15::GATE);
+    let r = validate_gates::ver15::check_ver15(c, &gpu);
+    c.ran("check_ver15", r)?;
+    c.leave_gate();
+    }
 
     Ok(())
 }

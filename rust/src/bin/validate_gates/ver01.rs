@@ -221,13 +221,217 @@ pub(crate) struct Metric {
     pub(crate) expect: f64,
 }
 
+// ==========================================================================
+//  An exact reader for the merge (the brief's ADDENDUM)
+// ==========================================================================
+
+/// An existing result document, read so that every number comes back as
+/// the f64 it was written from (shared by VER-01, VER-02 and VER-15).
+/// serde_json without its `float_roundtrip` feature parses some decimal
+/// strings 1 ulp off (VER-01/VER-02 lost the last digit of f64 columns on a
+/// single merge, docs/17 A153), so the merge reads the text with this small
+/// JSON reader - numbers through `str::parse::<f64>`, which rounds
+/// correctly - into a `serde_json::Value`, and only then into `Document`. A
+/// series point serde_json wrote as `null` (a non-finite f64) reads back as
+/// NaN, which serialises to `null` again, so such a series survives the
+/// merge too instead of failing the whole document. `None` when the text is
+/// not one JSON value or not a `Document`.
+pub(crate) fn parse_exact(text: &str) -> Option<Document> {
+    let mut r = JsonReader { b: text.as_bytes(), at: 0 };
+    let mut v = r.value()?;
+    r.space();
+    if r.at != r.b.len() {
+        return None;
+    }
+    let mut held: Vec<[Vec<f64>; 2]> = Vec::new();
+    if let Some(charts) = v.get_mut("charts").and_then(|c| c.as_array_mut()) {
+        for ch in charts {
+            let Some(series) = ch.get_mut("series").and_then(|s| s.as_array_mut()) else {
+                continue;
+            };
+            for s in series {
+                let mut take = |k: &str| -> Option<Vec<f64>> {
+                    let a = s.get_mut(k)?.as_array_mut()?;
+                    let out = a
+                        .iter()
+                        .map(|e| if e.is_null() { Some(f64::NAN) } else { e.as_f64() })
+                        .collect::<Option<Vec<f64>>>()?;
+                    a.clear();
+                    Some(out)
+                };
+                let x = take("x")?;
+                let y = take("y")?;
+                held.push([x, y]);
+            }
+        }
+    }
+    let mut d: Document = serde_json::from_value(v).ok()?;
+    let mut it = held.into_iter();
+    for ch in &mut d.charts {
+        for s in &mut ch.series {
+            let [x, y] = it.next()?;
+            s.x = x;
+            s.y = y;
+        }
+    }
+    Some(d)
+}
+
+/// A cursor over the document's bytes.
+struct JsonReader<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl JsonReader<'_> {
+    fn space(&mut self) {
+        while self.at < self.b.len() && matches!(self.b[self.at], b' ' | b'\n' | b'\r' | b'\t') {
+            self.at += 1;
+        }
+    }
+
+    fn eat(&mut self, lit: &[u8]) -> Option<()> {
+        if self.b[self.at..].starts_with(lit) {
+            self.at += lit.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn value(&mut self) -> Option<serde_json::Value> {
+        use serde_json::Value;
+        self.space();
+        match *self.b.get(self.at)? {
+            b'{' => {
+                self.at += 1;
+                let mut map = serde_json::Map::new();
+                self.space();
+                if self.eat(b"}").is_some() {
+                    return Some(Value::Object(map));
+                }
+                loop {
+                    self.space();
+                    let k = self.string()?;
+                    self.space();
+                    self.eat(b":")?;
+                    let v = self.value()?;
+                    map.insert(k, v);
+                    self.space();
+                    if self.eat(b",").is_none() {
+                        self.eat(b"}")?;
+                        return Some(Value::Object(map));
+                    }
+                }
+            }
+            b'[' => {
+                self.at += 1;
+                let mut arr = Vec::new();
+                self.space();
+                if self.eat(b"]").is_some() {
+                    return Some(Value::Array(arr));
+                }
+                loop {
+                    arr.push(self.value()?);
+                    self.space();
+                    if self.eat(b",").is_none() {
+                        self.eat(b"]")?;
+                        return Some(Value::Array(arr));
+                    }
+                }
+            }
+            b'"' => self.string().map(Value::String),
+            b't' => self.eat(b"true").map(|()| Value::Bool(true)),
+            b'f' => self.eat(b"false").map(|()| Value::Bool(false)),
+            b'n' => self.eat(b"null").map(|()| Value::Null),
+            _ => self.number(),
+        }
+    }
+
+    /// A number token: an integer stays an integer, anything with a
+    /// fraction or an exponent is `str::parse::<f64>`, correctly rounded.
+    fn number(&mut self) -> Option<serde_json::Value> {
+        let start = self.at;
+        while self.at < self.b.len() && matches!(self.b[self.at], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+            self.at += 1;
+        }
+        let tok = std::str::from_utf8(&self.b[start..self.at]).ok()?;
+        if tok.is_empty() {
+            return None;
+        }
+        if tok.contains(['.', 'e', 'E']) {
+            let v: f64 = tok.parse().ok()?;
+            serde_json::Number::from_f64(v).map(serde_json::Value::Number)
+        } else if let Ok(i) = tok.parse::<i64>() {
+            Some(serde_json::Value::Number(i.into()))
+        } else {
+            let u: u64 = tok.parse().ok()?;
+            Some(serde_json::Value::Number(u.into()))
+        }
+    }
+
+    /// A string with the JSON escapes, surrogate pairs included.
+    fn string(&mut self) -> Option<String> {
+        self.eat(b"\"")?;
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let ch = *self.b.get(self.at)?;
+            self.at += 1;
+            match ch {
+                b'"' => return String::from_utf8(out).ok(),
+                b'\\' => {
+                    let e = *self.b.get(self.at)?;
+                    self.at += 1;
+                    let simple = match e {
+                        b'"' => Some(b'"'),
+                        b'\\' => Some(b'\\'),
+                        b'/' => Some(b'/'),
+                        b'b' => Some(8),
+                        b'f' => Some(12),
+                        b'n' => Some(b'\n'),
+                        b'r' => Some(b'\r'),
+                        b't' => Some(b'\t'),
+                        _ => None,
+                    };
+                    if let Some(s) = simple {
+                        out.push(s);
+                        continue;
+                    }
+                    if e != b'u' {
+                        return None;
+                    }
+                    let mut cp = self.hex4()?;
+                    if (0xD800..0xDC00).contains(&cp) {
+                        self.eat(b"\\u")?;
+                        let lo = self.hex4()?;
+                        if !(0xDC00..0xE000).contains(&lo) {
+                            return None;
+                        }
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    }
+                    let c = char::from_u32(cp)?;
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+                _ => out.push(ch),
+            }
+        }
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        let s = std::str::from_utf8(self.b.get(self.at..self.at + 4)?).ok()?;
+        self.at += 4;
+        u32::from_str_radix(s, 16).ok()
+    }
+}
+
 /// The document, built whole: `engine`'s runs as the fresh half, the other
 /// engine's parts kept from `existing` when it parses (its engines entry,
 /// its series, its metrics column matched by label, its prefixed notes).
 /// The same inputs give byte-identical output.
 fn build_document(engine: Engine, runs: &[SeriesRun], existing: Option<&str>) -> Result<String> {
     let other = engine.other();
-    let prev: Option<Document> = existing.and_then(|t| serde_json::from_str(t).ok());
+    let prev: Option<Document> = existing.and_then(parse_exact);
 
     let ran_entry = EngineEntry {
         label: engine.label().to_string(),
@@ -804,7 +1008,7 @@ fn write_document(c: &mut Checks, runs: &[SeriesRun]) -> Result<()> {
     let path = results_dir.join("VER-01.json");
     let existing = std::fs::read_to_string(&path).ok();
     if let Some(text) = &existing {
-        if serde_json::from_str::<Document>(text).is_err() {
+        if parse_exact(text).is_none() {
             c.note("the existing docs/vv/results/VER-01.json does not parse; starting fresh");
         }
     }
