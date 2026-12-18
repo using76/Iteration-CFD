@@ -70,6 +70,7 @@ Sonnet 5.5로 시작해 그대로 끝냄). Opus 5.5가 계약 브리프를 쓰�
 | id | 끝나면 참인 것 | 닫는 것 |
 |---|---|---|
 | T20-TS-01 | `ScalarTransport`가 단계마다 시간 단계(카운터, f00)를 넘겨 backward가 BDF2로 돈다. `RasCore` 조립이 CN의 θ 가중을 쓴다. VER-02의 backward·CN 행이 정식 차수 대역에 든다 | VER-02 발견, 비정상 스칼라·난류 정확도 |
+| T20-TS-02 | 비압축 운동량(U)의 CN이 θ 가중을 쓴다(지금은 조용히 Euler). 난류 모델의 첫 단계가 SPEC-LIT 105.16의 Euler 행이다(지금은 같은 두 수준의 BDF2). lowmach_chem의 바깥 수준 회전을 정리해 backward를 열 준비 | TS-01 리뷰 발견 |
 | T20-TRB-01 | plume·datacentre가 선택기를 거치거나 다른 모델을 이름으로 거부한다. 정상 순수 LES 거부. `faces_where`가 패치 종류를 본다 | A39, A96, 조사 §2.1 |
 | T20-VOF-01 | `ofgpu-vof`가 `momentumTransport`를 읽어 층류가 아니면 이름으로 거부한다. `solvers/alpha.*`와 `div(phi,alpha)`를 읽거나 이름으로 거부한다. prgh 계열 `rho_f`를 매 단계 갱신한다. 낡은 주석 정리 | C12, 조사 §2.2 |
 
