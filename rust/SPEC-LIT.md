@@ -1368,7 +1368,7 @@ named `every_wired_setting_changes_what_the_run_writes`:
 | `ofgpu-lowmach` | generated JSONC text | 13 |
 | `ofgpu-plume` | `blockgen::write_case(Plume, 8×8×8)` | 11 |
 | `ofgpu-buoyant` | `blockgen::write_case(Plume, 8×8×8)` | 17 |
-| `ofgpu-vof` | `blockgen::write_case(DamBreak, 20×30×1)` | 15 |
+| `ofgpu-vof` | `blockgen::write_case(DamBreak, 20×30×1)` | 22 |
 | `ofgpu-k-epsilon` | `blockgen::write_case(Channel, 16×10×1)` | 11 |
 | `ofgpu-k-omega` | the same, with `RAS { model kOmega; }` | 11 |
 
@@ -1499,7 +1499,11 @@ was the RIGHT one: §20.3's conservative form must not subtract `Σ_f rhoPhi_f`
 from the diagonal, because that quantity is `−(ρ − ρ⁰)V/Δt` exactly and is the
 other half of `d(ρψ)/dt`, not a spurious source. Being right is not a licence
 to be silent; a case asking for the correction is asking for an equation that
-is neither conservative nor non-conservative, and has to be told.
+is neither conservative nor non-conservative, and has to be told. T20-VOF-01
+added three more, each of which was silent: a `momentumTransport` naming
+anything but laminar (the solver has no turbulence closure), the
+`solvers/alpha.<phase1>` entries the explicit FCT step cannot honour, and an
+alpha `divSchemes` entry other than `Gauss linear` (§13.4.4, §20.2).
 
 #### 13.4.3 Refreshing what the defect already published
 
@@ -1620,6 +1624,9 @@ that no reader asks for are listed as owed rather than hidden.
 | `boundaryField/<patch>/type` (`src/field.rs`, `BcKind::from_name`) | `IMPLEMENTED_BC_NAMES` | `noSlip` → fixedValue (zero); `freestream`, `freestreamVelocity` → mixed; `slip`, `symmetryPlane` → symmetry; `wedge` → the rotational self-couple of §119.2, on a patch the mesh types `wedge` only; `cyclicSlip`, `processor` → cyclic; `cyclicAMI` → cyclic, its two patches imprinted conformal as the polyMesh is read (§120.13); `freestreamPressure` → inletOutlet; `uniformFixedGradient` → fixedGradient; `uniformFixedValue`, `fixedProfile` → fixedValue, `uniformInletOutlet` → inletOutlet, `uniformTotalPressure` → totalPressure, each reading its Function1 entry (§120.1); `compressible::alphatJayatillekeWallFunction` → thermalWallFunction (announced once, §29.3) | `outletInlet` (the reverse switch — **was silent**, mapped to inletOutlet), `nutkAtmRoughWallFunction`, anything else; permanently, with a reason (§120): `coded*`, `#codeStream`, `cyclicACMI`, `cyclicRepeatAMI`, `nonConformal*`, `v2WallFunction`, `fWallFunction`, `wave*` (not `waveTransmissive`), `activeBaffleVelocity`, `activePressureForceBaffleVelocity` (§158.8) | calculated (a fixed value at the file's `value`) | `field_setup::tests::every_bc_name_round_trips_to_the_condition_it_names`; `field::tests::cyclic_ami_is_the_conformal_cyclic_its_imprint_makes`; `field_setup::tests::nutk_atm_rough_wall_function_is_an_error_naming_the_two`; `field::tests::every_catalogue_name_has_a_status`; `field::tests::the_permanent_refusals_name_their_reason` |
 | `-output` (`src/io/output_plan.rs`, `parse_output_formats`); JSONC `output` block | `foam`, `vtu`, `nvdb`, `vdb`, `usda`; JSONC `vis` = `vdb`/`nvdb`, `exact` = `vtu`/`openfoam`/`foam`, precision `fp32`/`fp16` | `openfoam` → foam (JSONC) | anything else; a format in the wrong column (with a note) | NOT downgradable: `-output` is a plain error outside the contract — stated, not changed | `io::output_plan::tests::{a_format_from_the_wrong_column_is_refused_naming_the_right_one, an_unrecognised_format_names_that_sub_blocks_menu}` |
 | `controlDict/adjustTimeStep` | `yes` in `ofgpu-vof` only (with `maxCo`, `maxDeltaT`) | — | `yes` under every other driver | a fixed `deltaT` | `io::case::tests` (§20.2 row); `ofgpu-vof`'s pair test |
+| `solvers/alpha.<phase1>/*` and `<algo>/nAlphaSubCycles`, `nAlphaCorr`, `MULESCorr`, `alphaApplyPrevCorr` in `ofgpu-vof` (`src/vof.rs`, T20-VOF-01) | `cAlpha`; `nAlphaSubCycles` (a prescribed count, 1 to `maxAlphaSubCycles`, guarded by `maxAlphaCo` at run time, §20.2); `nLimiterIter`; `nAlphaCorr 1`, `MULESCorr no`, `alphaApplyPrevCorr no` accepted as what the step does. Those three, like `Gauss linear` and a laminar `momentumTransport` below, are accepted only at the one value the step always takes, so they have no §13.4.1 pair: there is no second honoured value | `<algo>/cAlpha`, `<algo>/nAlphaLimiterIters`, `<algo>/nAlphaSubCycles`; a quoted pattern key (`"alpha.*"`) | every other entry and value (`solver`, `smoother`, `tolerance`, `nSweeps`, geometric-VOF keys, ...), each **was silent**; `nAlphaSubCycles` outside 1 to `maxAlphaSubCycles`, an unreadable count or switch, and the two spellings of one quantity disagreeing (`Error::Config`, not downgradable) | the explicit FCT step, the entry ignored | `vof::tests::{the_alpha_entries_the_step_cannot_honour_are_refused_by_name, the_alpha_entries_that_map_onto_the_step_are_honoured, a_prescribed_alpha_sub_cycle_count_is_taken_exactly_or_refused, c_alpha_is_read_from_the_algorithm_dictionary_the_case_wrote}`; the `nAlphaSubCycles` (both spellings), `nLimiterIter` and `solvers/alpha.water/cAlpha` knobs of `ofgpu-vof`'s pair test |
+| `divSchemes/div(phi,alpha…)`, `div(phirb,alpha…)` in `ofgpu-vof` (T20-VOF-01) | `Gauss linear` (the linear high-order face value of §20.2's FCT) | `divSchemes/default` when there is no entry; `div(T,alpha)` for `div(T,alpha.<phase1>)` | anything else (`Gauss vanLeer`, `Gauss interfaceCompression …`, `Gauss MPLIC`, `bounded Gauss …`), **was silent** | `Gauss linear` | `vof::tests::alpha_div_schemes_other_than_gauss_linear_are_refused_by_name` |
+| `momentumTransport` / `turbulenceProperties` in `ofgpu-vof` (`src/vof.rs`, T20-VOF-01) | the laminar spellings: `simulationType laminar` (model absent or `Stokes`); `RAS`/`RASModel` with the model absent, empty or `laminar` | — | every turbulence model, `turbulence off` included, and every other `simulationType`, **was silent** (run laminar) | laminar (the mixture viscosity alone) | `vof::tests::{momentum_transport_other_than_laminar_is_refused_by_name, every_laminar_spelling_of_momentum_transport_is_accepted}` |
 | polyMesh `boundary` `type` (`src/mesh.rs`, `PatchKind::from_type`) | `wall`, `empty`, `symmetry`, `cyclic`, `processor`, `patch` | `mappedWall` → wall; `symmetryPlane` → symmetry; `wedge` is its own kind (§119.1); `cyclicAMI`, `cyclicSlip` → cyclic; `processorCyclic` → processor; unknown → generic | none — a mesh's patch type is a fact about the mesh, not a setting; a `cyclicAMI` pair is imprinted into a conformal one by `io::polymesh` first (§120.13) | — | no test of its own: `from_type` is total, and `io::polymesh` refuses a `cyclic` without a `neighbourPatch` |
 | JSONC `motion` block (`src/io/case_json.rs`, `JsonMotion::lower`; §105.12) | `patches[]` rules `fixed`, `slide`, `move` with a `linear` or `sine` law, and `walls`, in `ofgpu-lowmach` on a transient laminar run | none | an unknown key; a law on `fixed`/`slide`; a `move` without one; a sine period that is not positive; a law that moves nothing; in `ofgpu-lowmach` a steady run, `-restartFrom`, `-restartWrite`, `-heaterPower`, `-sealed`, a turbulence model, `sources`, the `output` block, `-output` other than `foam`, a cyclic pair, a wall whose `U` is not a fixed value, a wall whose `U` value is not its law's velocity at `t = 0`, a moving fixed-velocity patch not in `walls`; the whole block in `ofgpu-k-epsilon`, `ofgpu-sample`, `ofgpu-decompose` | NOT downgradable | `io::case_json::tests::{a_motion_block_lowers_to_its_rule_table, a_motion_law_that_moves_nothing_or_has_no_period_is_refused_by_name, the_motion_reader_refuses_a_law_on_a_fixed_patch_and_a_move_without_one}`; `ofgpu-lowmach`'s `the_motion_block_is_refused_by_name_where_it_cannot_be_honoured` and `the_motion_block_changes_what_the_run_writes_and_the_stroke_follows_its_law` |
 
@@ -2065,6 +2072,18 @@ the entire justification for the machinery.
 the momentum equation is not. Split the time step into `n` sub-cycles with
 `n = ceil(Co_alpha / Co_max_alpha)` and advance alpha `n` times per momentum
 step, accumulating the flux so the momentum equation sees a consistent one.
+
+*DESIGN* (T20-VOF-01): a case may PRESCRIBE the count instead,
+`nAlphaSubCycles N` (in `solvers/alpha.<phase1>` or the algorithm
+dictionary), with `1 <= N <= maxAlphaSubCycles` checked when the controls
+are read. The step then runs exactly `N` sub-cycles; `Co_alpha` is still
+measured, and `Co_alpha / N > Co_max_alpha` is an error naming both rather
+than an update past the bound. Without the entry the count is derived as
+above, bit for bit. The high-order face value of step 2 is LINEAR
+interpolation for both the convective and the compression term, so `Gauss
+linear` is the one alpha `divSchemes` entry (`div(phi,alpha…)`,
+`div(phirb,alpha…)`) that maps onto the step; compression is set by
+`cAlpha` (§20.1), not by a scheme.
 
 ### 20.3 Mixture properties
 
@@ -21424,9 +21443,12 @@ sub-cycle count it then loops over on the host. This is the one thing a graph
 structurally cannot hold: it would record whatever count the capture happened
 to see and replay that count for ever, on every flux field. Everything else in
 the step — the momentum predictor, the pressure correctors — is capturable and
-is gated through `momentum.rs` and `solver.rs`. **Alternative:** a *prescribed*
-`nAlphaSubCycles` from the case rather than one derived from the flux, which
-removes the read-back. Not implemented.
+is gated through `momentum.rs` and `solver.rs`. A *prescribed*
+`nAlphaSubCycles` is now read (T20-VOF-01, §20.2), but the step still
+downloads the alpha Courant number, to guard the prescribed count against
+`maxAlphaCo` and to drive the adaptive step, so the read-back and the refusal
+stand. **Alternative:** drop the download under a prescribed count with a
+fixed step.
 
 **(b) `PCG` and `DIC` — a correctness check that lands on the host.**
 `solver::solve` verifies that the matrix really is symmetric before running
@@ -43956,10 +43978,15 @@ are DERIVED conditions in the sense of the `field_setup` module header:
 evaluated once, at setup, from the case's initial fields (`rho_f` from the
 initial `alpha`, `U_f` from the initial velocity), as `totalPressure` is.
 That is exact while the face's phase and velocity do not change - the open
-top of a tank in the light phase, a side opening in one fluid. A face whose
-`alpha` changes during the run keeps its initial `rho_f`; the per-step
-refresh was left to the VOF family unit (BC-21), which did not take it -
-it would change existing runs, the user's decision (§120.14).
+top of a tank in the light phase, a side opening in one fluid. Under
+`BcInputs::vof_family` (T20-VOF-01, docs/17 C12) the setup also records a
+rule for (120.7b), (120.7c) and (120.7e) in the absolute form, and
+`Vof::refresh_vof_family` rewrites their `rho_f` once per step from the
+face's current mixture density, in this section's operation order; `U_f`
+and the inflow decision are kept from setup, as `totalPressure` keeps them.
+(120.7d), the kinematic form and any setup without `vof_family` keep the
+setup-time value. Proof: `tests/bc_buoyant_pressure.rs`,
+`prgh_rho_f_follows_the_face_alpha_each_step`.
 
 **Inputs and refusals.** `BcInputs::prgh: Option<PrghInputs>` carries
 `g` (the solver's own gravity), `rho_b` (per flattened boundary face, the
@@ -45160,11 +45187,19 @@ vector field; a missing `lowerBound`, `upperBound`, `flowRate`, `Umean`,
 time-varying `flowRate` or `Umean`; an `alpha` or `phaseFraction` entry
 naming any field but the solver's phase fraction.
 
-Not taken: §120.7 left the per-step refresh of the four buoyant-pressure
-names' `rho_f` to this unit. Refreshing them would change what an existing
-`prghPressure` run computes wherever the face's `alpha` moves, which is a
-numerics change of an existing path (docs/17 §5.3.4) and the user's
-decision; they keep their setup-time `rho_f`.
+Taken by T20-VOF-01 (docs/17 C12): the per-step refresh of the buoyant
+pressure names' `rho_f`, which §120.7 had left to this unit and this unit
+had not taken. `prghPressure`, `prghTotalPressure` and
+`uniformDensityHydrostaticPressure` in the absolute form, set up under
+`BcInputs::vof_family`, carry a rule (`VofFamilyKind`'s three prgh
+variants) and are rewritten by the same `refresh_vof_family` call with the
+same refreshed `rho_f` (120.14d) reads; `U_f` and the inflow decision stay
+the setup's, and `prghTotalHydrostaticPressure` is not refreshed. What it
+changes: an `ofgpu-vof` run with one of the three names on a face whose
+`alpha` moves. Nothing shipped names one where the face is wet: the dam
+break with `prghPressure` on its dry atmosphere writes the same files bit
+for bit. The channel gate below, whose open top under air carries round-off
+`alpha`, moves in its last digits (figures there); the side tank does not.
 
 **Gates** (`tests/bc_vof_family.rs`, both builds; class per docs/17 §5.1,
 D-F32-1, R rows at `max(t, min(2^29 t, 1e-5))`).
@@ -45186,9 +45221,11 @@ value. `vof_family_refusals_are_by_name` - every refusal above (class D).
 of 5e-3 with one sub-cycle: the liquid the alpha equation transports
 through the inlet each step is `Q` within 1.0e-15 relative (`single`
 2.6e-8), the inlet identity within 1.0e-15 (`single` 4.1e-9), the outlet's
-phase mean within 2.8e-16 (`single` 3.4e-8), `alpha_b` on the inlet is the
-clamp exactly, and `alpha` stays in `[-5.3e-23, 1 + 1.5e-13]` (`single`
-`[-2.8e-14, 1 + 7.2e-6]`), all against 1e-12 (class R).
+phase mean within 4.2e-16 (`single` 3.7e-8), `alpha_b` on the inlet is the
+clamp exactly, and `alpha` stays in `[-2.6e-23, 1 + 1.6e-13]` (`single`
+`[-1.4e-14, 1 + 6.7e-6]`), all against 1e-12 (class R). (Before T20-VOF-01
+refreshed the open top's `rho_f`: 2.8e-16 (`single` 3.4e-8) and
+`[-5.3e-23, 1 + 1.5e-13]` (`single` `[-2.8e-14, 1 + 7.2e-6]`).)
 `a_tank_open_at_a_phase_hydrostatic_side_stays_at_rest` - a 24 x 1 x 24
 tank, water under air to z = 0.5, `prghPressure p 1000` on the top and
 (120.14d) with `rho 1000`, `pRefValue 1004.905` and `pRefPoint (0 0 0.5)`

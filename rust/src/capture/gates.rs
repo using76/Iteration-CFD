@@ -673,9 +673,11 @@ fn the_momentum_predictor_replays_bitwise() {
 /// sub-cycle count it then loops over on the host. That is the
 /// data-dependent trip count a graph cannot hold: the graph would record
 /// whatever count the capture happened to see and replay that count for
-/// ever. `SPEC-LIT` 13.4's alternative is a **prescribed**
-/// `nAlphaSubCycles`, given by the case rather than derived from the flux -
-/// which is what removes the read-back. It is not implemented.
+/// ever. A **prescribed** `nAlphaSubCycles` is now read (T20-VOF-01,
+/// `SPEC-LIT` 20.2), but the step still downloads the alpha Courant number
+/// to guard that count against maxAlphaCo and to drive the adaptive step,
+/// so the read-back and the refusal stand. Dropping the download under a
+/// prescribed count with a fixed step is the remaining alternative.
 ///
 /// It used to measure two, the second being the discrete-ordinates sweep of
 /// a participating radiation model whose ordinate coupling ran through the

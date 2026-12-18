@@ -257,6 +257,13 @@ pub struct VofControls {
     /// fails as a diagnosable error instead of hanging the run.
     pub max_sub_cycles: Label,
 
+    /// `nAlphaSubCycles` (T20-VOF-01, SPEC-LIT §20.2): a PRESCRIBED
+    /// sub-cycle count. `0`, the default, derives the count from
+    /// `maxAlphaCo` as §20.2 writes it; `N` in `1..=max_sub_cycles` runs
+    /// exactly `N`, and a step whose Courant number per sub-cycle `Co/N`
+    /// exceeds `maxAlphaCo` is an error rather than an unbounded update.
+    pub n_alpha_sub_cycles: Label,
+
     /// *DESIGN*, SPEC-LIT §20.2: how many times the Zalesak limiter is
     /// recomputed against the room its own previous pass left. Three. Zero is
     /// legal and is exactly first-order upwind - useful only to show what the
@@ -346,6 +353,7 @@ impl Default for VofControls {
             delta_t: 1e-3,
             max_alpha_co: 0.5,
             max_sub_cycles: 100,
+            n_alpha_sub_cycles: 0,
             n_limiter_iters: 3,
             n_correctors: 2,
             n_non_orth_correctors: 0,
@@ -389,6 +397,9 @@ impl VofControls {
                  be taken",
                 self.max_sub_cycles
             )));
+        }
+        if self.n_alpha_sub_cycles < 0 || self.n_alpha_sub_cycles > self.max_sub_cycles {
+            return Err(sub_cycle_count_error("nAlphaSubCycles", self.n_alpha_sub_cycles, self.max_sub_cycles));
         }
         if self.n_limiter_iters < 0 {
             return Err(Error::Config(format!(
@@ -929,7 +940,11 @@ impl<'m> Vof<'m> {
     /// the CURRENT phase fraction - (120.14a) on `alpha` from its cells, then
     /// `alpha`'s faces re-evaluated, then (120.14b)/(120.14c) on `U` and
     /// (120.14d) on `p_rgh` from those faces (and `p_rgh`'s mixture density
-    /// refreshed to them). On the host: each field carrying a rule is
+    /// refreshed to them), with SPEC-LIT 120.7's `prghPressure`,
+    /// `prghTotalPressure` and `uniformDensityHydrostaticPressure` in the
+    /// absolute form taking the same refreshed `rho_f` (T20-VOF-01, docs/17
+    /// C12; `U_f` and the inflow decision stay the setup's). On the host:
+    /// each field carrying a rule is
     /// downloaded, rewritten on the rule's faces only and uploaded. A run
     /// with no rule returns at once and changes nothing, bit for bit.
     ///
@@ -1001,15 +1016,19 @@ impl<'m> Vof<'m> {
             let mut rv = gpu.download(&self.p_rgh.ref_value)?;
             let mut rg = gpu.download(&self.p_rgh.ref_grad)?;
             for r in &self.p_rgh.vof_rules {
-                vof_family::phase_hydrostatic_pressure(
-                    r,
-                    self.props.g,
-                    &alpha_b,
-                    &rho_b,
-                    &mut fr,
-                    &mut rv,
-                    &mut rg,
-                );
+                match r.kind {
+                    VofFamilyKind::PhaseHydrostaticPressure { .. } => vof_family::phase_hydrostatic_pressure(
+                        r,
+                        self.props.g,
+                        &alpha_b,
+                        &rho_b,
+                        &mut fr,
+                        &mut rv,
+                        &mut rg,
+                    ),
+                    // T20-VOF-01, docs/17 C12: SPEC-LIT 120.7's absolute form.
+                    _ => vof_family::prgh_family_pressure(r, self.props.g, &rho_b, &mut fr, &mut rv, &mut rg),
+                }
             }
             gpu.write(&mut self.p_rgh.fr, &fr)?;
             gpu.write(&mut self.p_rgh.ref_value, &rv)?;
@@ -1585,6 +1604,25 @@ impl<'m> Vof<'m> {
                  gone non-finite, which means the previous pressure solve \
                  diverged"
             )));
+        }
+
+        // T20-VOF-01: a prescribed `nAlphaSubCycles` is taken exactly, with
+        // `maxAlphaCo` as its guard; the range against `maxAlphaSubCycles`
+        // was checked when the controls were read.
+        let n_given = self.ctrl.n_alpha_sub_cycles;
+        if n_given > 0 {
+            let per = co / n_given as Scalar;
+            if per > self.ctrl.max_alpha_co {
+                return Err(Error::Config(format!(
+                    "vof: nAlphaSubCycles = {n_given} gives a Courant number of \
+                     {per:.3} per sub-cycle (the step's {co:.3} over {n_given}), \
+                     above maxAlphaCo = {}. Raise nAlphaSubCycles, reduce deltaT, \
+                     or drop nAlphaSubCycles to derive the count from maxAlphaCo \
+                     (SPEC-LIT 20.2)",
+                    self.ctrl.max_alpha_co
+                )));
+            }
+            return Ok((n_given, co));
         }
 
         let want = (co / self.ctrl.max_alpha_co).ceil();
@@ -3119,6 +3157,265 @@ fn required(
     Ok(v)
 }
 
+/// T20-VOF-01, SPEC-LIT 20.2: a prescribed sub-cycle count outside
+/// `1..=maxAlphaSubCycles`, read from `key`.
+fn sub_cycle_count_error(key: &str, n: Label, max: Label) -> Error {
+    Error::Config(format!(
+        "vof: {key} = {n}, and maxAlphaSubCycles is {max}; a prescribed \
+         alpha sub-cycle count runs from 1 to maxAlphaSubCycles. Omit \
+         nAlphaSubCycles to derive the count from maxAlphaCo (SPEC-LIT 20.2)"
+    ))
+}
+
+/// One alpha entry as the case wrote it: the full key, the raw text and
+/// the value it reads as (T20-VOF-01).
+type AlphaEntry<T> = Option<(String, String, T)>;
+
+/// A count at `key`: absent is `None`; a token that is not a whole number
+/// goes through [`crate::io::contract::unreadable`] (absent under
+/// `-permissive`).
+fn alpha_count(d: &FoamDict, key: &str) -> Result<AlphaEntry<Label>> {
+    let Some(raw) = d.get(key) else { return Ok(None) };
+    let raw = raw.trim();
+    match crate::io::dict::last_number(raw) {
+        Some(v) if v.fract() == 0.0 && v.abs() <= f64::from(Label::MAX) => {
+            Ok(Some((key.to_string(), raw.to_string(), v as Label)))
+        }
+        _ => crate::io::contract::unreadable(key, raw, "a whole number", None),
+    }
+}
+
+/// An OpenFOAM `Switch` at `key`, read strictly.
+fn alpha_switch(d: &FoamDict, key: &str) -> Result<AlphaEntry<bool>> {
+    let Some(raw) = d.get(key) else { return Ok(None) };
+    let raw = raw.trim();
+    match raw.split_whitespace().next().and_then(crate::io::dict::parse_switch) {
+        Some(b) => Ok(Some((key.to_string(), raw.to_string(), b))),
+        None => crate::io::contract::unreadable(key, raw, "a Switch (yes/no, on/off, true/false)", None),
+    }
+}
+
+/// A number at `key`.
+fn alpha_scalar(d: &FoamDict, key: &str) -> Result<AlphaEntry<Scalar>> {
+    let Some(raw) = d.get(key) else { return Ok(None) };
+    let raw = raw.trim();
+    match crate::io::dict::last_number(raw) {
+        Some(v) => Ok(Some((key.to_string(), raw.to_string(), v as Scalar))),
+        None => crate::io::contract::unreadable(key, raw, "a number", None),
+    }
+}
+
+/// The same quantity spelled in the alpha solver dictionary (`a`) and in
+/// the algorithm dictionary (`b`): either alone, or both when equal. Two
+/// different values are an `Error::Config` `-permissive` does not soften -
+/// there is nothing honest to substitute.
+fn one_spelling<T: PartialEq + Copy>(a: AlphaEntry<T>, b: AlphaEntry<T>) -> Result<AlphaEntry<T>> {
+    match (a, b) {
+        (Some(x), Some(y)) if x.2 != y.2 => Err(Error::Config(format!(
+            "vof: {} = {} and {} = {} set the same alpha-equation quantity \
+             (SPEC-LIT 20.2) to two values; keep one, or make them equal",
+            x.0, x.1, y.0, y.1
+        ))),
+        (Some(x), _) => Ok(Some(x)),
+        (None, y) => Ok(y),
+    }
+}
+
+/// SPEC-LIT 13.4, T20-VOF-01: `ofgpu-vof` has no turbulence closure, so
+/// `constant/momentumTransport` (or `turbulenceProperties`, the first that
+/// exists) is accepted only where it says laminar.
+fn refuse_turbulence(case_dir: &Path) -> Result<()> {
+    for nm in ["momentumTransport", "turbulenceProperties"] {
+        let p = case_dir.join("constant").join(nm);
+        if !p.exists() {
+            continue;
+        }
+        let d = FoamDict::read(&p)?;
+        let word = |k: &str| d.get(k).and_then(|v| v.split_whitespace().next()).unwrap_or("").to_string();
+        let st = d.get("simulationType").and_then(|v| v.split_whitespace().next()).unwrap_or("RAS").to_string();
+        let (key, value, available) = match st.as_str() {
+            "laminar" => ("laminar/model", word("laminar/model"), "Stokes"),
+            "RAS" | "RASModel" => {
+                let key = if !d.has("RAS/model") && d.has("RAS/RASModel") { "RAS/RASModel" } else { "RAS/model" };
+                (key, word(key), "laminar")
+            }
+            _ => {
+                return crate::io::contract::unsupported_note(
+                    &format!("constant/{nm}/simulationType"),
+                    &st,
+                    &["laminar", "RAS"],
+                    VOF_NO_TURBULENCE,
+                    "laminar (the mixture viscosity alone)",
+                    (),
+                );
+            }
+        };
+        if !(value.is_empty() || value == available) {
+            crate::io::contract::unsupported_note(
+                &format!("constant/{nm}/{key}"),
+                &value,
+                &[available],
+                VOF_NO_TURBULENCE,
+                "laminar (the mixture viscosity alone)",
+                (),
+            )?;
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// T20-VOF-01, SPEC-LIT 13.4 and 20.2: the alpha-equation entries of
+/// `solvers/alpha.<phase1>` (an exact key or a quoted pattern) and their
+/// `<algo>` spellings. `nAlphaSubCycles` and `nLimiterIter` are honoured,
+/// `cAlpha` is [`VofProperties::from_case`]'s; `nAlphaCorr 1`, `MULESCorr
+/// no` and `alphaApplyPrevCorr no` are what the step does and are accepted;
+/// every other value and every other entry is refused by name.
+fn read_alpha_entries(c: &mut VofControls, d: &FoamDict, dict: &str, phase1: &str) -> Result<()> {
+    use crate::io::contract::unsupported_note;
+    let k = d.resolve("solvers", &format!("alpha.{phase1}"))?;
+    let in_solver = |e: &str| k.as_ref().map(|k| format!("solvers/{k}/{e}"));
+    let in_algo = |e: &str| format!("{dict}/{e}");
+
+    if let Some(k) = &k {
+        for e in d.sub_keys(&format!("solvers/{k}")) {
+            if ALPHA_ENTRIES.contains(&e.as_str()) {
+                continue;
+            }
+            let key = format!("solvers/{k}/{e}");
+            unsupported_note(
+                &key,
+                d.get_or(&key, "").trim(),
+                &["cAlpha", "nAlphaSubCycles", "nLimiterIter", "nAlphaCorr 1", "MULESCorr no", "alphaApplyPrevCorr no"],
+                "the alpha step is the explicit FCT of SPEC-LIT 20.2: no alpha linear system is solved and \
+                 no interface is reconstructed, so this entry would reach nothing",
+                "ignoring the entry",
+                (),
+            )?;
+        }
+    }
+
+    let count = |e: &str| -> Result<AlphaEntry<Label>> {
+        match in_solver(e) {
+            Some(key) => alpha_count(d, &key),
+            None => Ok(None),
+        }
+    };
+    let switch = |e: &str| -> Result<AlphaEntry<bool>> {
+        match in_solver(e) {
+            Some(key) => alpha_switch(d, &key),
+            None => Ok(None),
+        }
+    };
+
+    if let Some((key, _, n)) = one_spelling(count("nAlphaSubCycles")?, alpha_count(d, &in_algo("nAlphaSubCycles"))?)? {
+        if n < 1 || n > c.max_sub_cycles {
+            return Err(sub_cycle_count_error(&key, n, c.max_sub_cycles));
+        }
+        c.n_alpha_sub_cycles = n;
+    }
+
+    // `<algo>/nAlphaLimiterIters` is read as it always was, above; here it
+    // only meets its other spelling.
+    let lim_key = in_algo("nAlphaLimiterIters");
+    let lim = d.get(&lim_key).map(|raw| (lim_key.clone(), raw.trim().to_string(), c.n_limiter_iters));
+    if let Some((_, _, n)) = one_spelling(count("nLimiterIter")?, lim)? {
+        c.n_limiter_iters = n;
+    }
+
+    if let Some((key, raw, n)) = one_spelling(count("nAlphaCorr")?, alpha_count(d, &in_algo("nAlphaCorr"))?)? {
+        if n != 1 {
+            unsupported_note(
+                &key,
+                &raw,
+                &["1"],
+                "the alpha equation is advanced once per sub-cycle by the explicit FCT of SPEC-LIT 20.2, \
+                 so there is no corrector loop to repeat",
+                "one alpha correction",
+                (),
+            )?;
+        }
+    }
+    for (e, note, fallback) in [
+        (
+            "MULESCorr",
+            "the alpha step is the explicit FCT of SPEC-LIT 20.2, with no implicit upwind predictor \
+             for a correction to follow",
+            "the explicit FCT step",
+        ),
+        (
+            "alphaApplyPrevCorr",
+            "there is no implicit predictor, so there is no previous correction to carry over \
+             (SPEC-LIT 20.2)",
+            "no carried-over correction",
+        ),
+    ] {
+        if let Some((key, raw, true)) = one_spelling(switch(e)?, alpha_switch(d, &in_algo(e))?)? {
+            unsupported_note(&key, &raw, &["no"], note, fallback, ())?;
+        }
+    }
+    Ok(())
+}
+
+/// The six entries [`read_alpha_entries`] judges; anything else in the
+/// alpha solver dictionary is refused by name.
+const ALPHA_ENTRIES: [&str; 6] = [
+    "cAlpha",
+    "nAlphaSubCycles",
+    "nLimiterIter",
+    "nAlphaCorr",
+    "MULESCorr",
+    "alphaApplyPrevCorr",
+];
+
+/// T20-VOF-01, SPEC-LIT 13.4 and 20.2: `div(phi,alpha...)` and
+/// `div(phirb,alpha...)`. The alpha step's high-order face value is linear
+/// for both the convective and the compression term, so `Gauss linear` is
+/// the one value that maps; anything else is refused by name. Looked up as
+/// `div(T,alpha.<phase1>)`, then `div(T,alpha)`, then `divSchemes/default`
+/// unless that is `none` or empty; no entry at all is accepted.
+fn check_alpha_div_schemes(s: &FvSchemes, phase1: &str) -> Result<()> {
+    let d = s.dict();
+    for t in ["phi", "phirb"] {
+        let full = format!("div({t},alpha.{phase1})");
+        let found = match d.resolve("divSchemes", &full)? {
+            Some(k) => Some(k),
+            None => d.resolve("divSchemes", &format!("div({t},alpha)"))?,
+        };
+        let (setting, raw) = match found {
+            Some(k) => {
+                let key = format!("divSchemes/{k}");
+                let raw = d.get_or(&key, "").trim().to_string();
+                (key, raw)
+            }
+            None => {
+                let dflt = d.get_or("divSchemes/default", "").trim();
+                if dflt.is_empty() || dflt == "none" {
+                    continue;
+                }
+                (format!("divSchemes/default (read for {full})"), dflt.to_string())
+            }
+        };
+        if raw.split_whitespace().collect::<Vec<_>>() != ["Gauss", "linear"] {
+            crate::io::contract::unsupported_note(
+                &setting,
+                &raw,
+                &["Gauss linear"],
+                "the alpha step is the FCT of SPEC-LIT 20.2: a linear high-order face value plus cAlpha \
+                 compression, limited by Zalesak's limiter. Compression is set by cAlpha, not by the scheme",
+                "Gauss linear (SPEC-LIT 20.2's FCT)",
+                (),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// The note of [`refuse_turbulence`]'s refusals.
+const VOF_NO_TURBULENCE: &str = "ofgpu-vof has no turbulence closure: its momentum equation carries \
+     the two phases' mixture viscosity only (SPEC-LIT 20.3); turbulence in a VOF run is planned \
+     (docs/20 T20-VOF-03)";
+
 impl VofProperties {
     /// Read `constant/transportProperties`, `constant/g` and the compression
     /// coefficient out of `system/fvSolution`.
@@ -3270,22 +3567,32 @@ impl VofProperties {
             )));
         }
 
+        // SPEC-LIT 13.4, T20-VOF-01: a turbulence closure named for a run
+        // that has none is refused by name, not run laminar in silence.
+        refuse_turbulence(case_dir)?;
+
         // `constant/g`, through the reader that already knows both spellings.
         c.g = BuoyancyCoeffs::from_case(case_dir)?.g;
 
-        // §20.1's c_alpha. `PIMPLE/cAlpha` is where this crate writes it;
+        // §20.1's c_alpha. `<algo>/cAlpha` is where this crate writes it -
+        // whichever algorithm dictionary the case wrote, `PIMPLE` when none
+        // (T20-VOF-01: it used to be the literal `PIMPLE` only);
         // `solvers/alpha.<phase1>/cAlpha` is where OpenFOAM's own cases put
-        // it, and both are accepted because a user should not have to move an
-        // entry to run a case they already have.
+        // it. Both are accepted, and two different values are refused.
         let fvs = case_dir.join("system").join("fvSolution");
         if fvs.exists() {
             let d = FoamDict::read(&fvs)?;
+            let algo = crate::io::case::AlgorithmControls::read(&d);
+            let dict = if algo.dict.is_empty() { "PIMPLE" } else { algo.dict };
             let alpha_key = format!("alpha.{}", names[0]);
-            let mut ca = c.c_alpha;
-            if let Some(k) = d.resolve("solvers", &alpha_key)? {
-                ca = d.scalar(&format!("solvers/{k}/cAlpha"), ca);
+            let from_solver = match d.resolve("solvers", &alpha_key)? {
+                Some(k) => alpha_scalar(&d, &format!("solvers/{k}/cAlpha"))?,
+                None => None,
+            };
+            let from_algo = alpha_scalar(&d, &format!("{dict}/cAlpha"))?;
+            if let Some((_, _, v)) = one_spelling(from_solver, from_algo)? {
+                c.c_alpha = v;
             }
-            c.c_alpha = d.scalar("PIMPLE/cAlpha", ca);
         }
 
         c.validate()?;
@@ -3332,6 +3639,12 @@ impl VofControls {
     /// <algo>/maxAlphaCo                 §20.2 the sub-cycle Courant limit
     /// <algo>/maxAlphaSubCycles          §20.2
     /// <algo>/nAlphaLimiterIters         §20.2 *DESIGN*, three
+    /// <algo>/nAlphaSubCycles            §20.2 a prescribed count (T20-VOF-01)
+    /// solvers/alpha.<phase1>/nAlphaSubCycles, nLimiterIter   the same two
+    /// solvers/alpha.<phase1>/nAlphaCorr, MULESCorr, alphaApplyPrevCorr
+    ///                                   §20.2 1 / no / no only (and <algo>/...)
+    /// solvers/alpha.<phase1>/<other>    refused by name (T20-VOF-01)
+    /// divSchemes/div(phi,alpha...), div(phirb,alpha...)   §20.2 Gauss linear only
     /// ddtSchemes/default                §3.3  Euler, and only Euler
     /// divSchemes/div(rhoPhi,U)          §20.3 the MASS flux, not phi
     /// gradSchemes/grad(U)               §12.1 the momentum gradient
@@ -3401,6 +3714,7 @@ impl VofControls {
             c.max_alpha_co = d.scalar(&format!("{dict}/maxAlphaCo"), c.max_alpha_co);
             c.max_sub_cycles = d.label(&format!("{dict}/maxAlphaSubCycles"), c.max_sub_cycles);
             c.n_limiter_iters = d.label(&format!("{dict}/nAlphaLimiterIters"), c.n_limiter_iters);
+            read_alpha_entries(&mut c, &d, dict, &names[0])?;
 
             // Through the pattern resolver, so `equations { ".*" 1; }` reaches
             // `U` (SPEC-LIT §13.4.1 and `relaxation_factor`'s own doc).
@@ -3520,6 +3834,9 @@ impl VofControls {
                     )?;
                 }
             }
+
+            // T20-VOF-01: the alpha convection and compression schemes.
+            check_alpha_div_schemes(&s, &names[0])?;
         }
 
         let cd = case_dir.join("system").join("controlDict");
@@ -5438,5 +5755,309 @@ mod tests {
         let c = VofControls { n_correctors: 0, ..VofControls::default() };
         let e = c.validate().unwrap_err().to_string();
         assert!(e.contains("nCorrectors"), "{e}");
+    }
+
+    // ----------------------------------------------------------------------
+    //  T20-VOF-01: the case entries ofgpu-vof used to parse and drop
+    //  (SPEC-LIT 13.4, 20.2)
+    // ----------------------------------------------------------------------
+
+    /// A generated DamBreak 4 x 6 x 1 in a scratch directory named for the
+    /// process and the caller's line.
+    fn vof01_case(tag: &str, line: u32) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ofgpuVof01{tag}_{}_{line}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        crate::blockgen::write_case(&dir, crate::blockgen::CaseKind::DamBreak, 4, 6, 1).expect("scratch case");
+        dir
+    }
+
+    /// `file` rewritten from `pristine` with the first `from` turned into
+    /// `to`; `from` must be in the generated text.
+    fn vof01_edit(dir: &Path, file: &str, pristine: &str, from: &str, to: &str) {
+        assert!(pristine.contains(from), "generator text drifted: missing {from:?}");
+        std::fs::write(dir.join(file), pristine.replacen(from, to, 1)).expect("rewrite");
+    }
+
+    /// `constant/<name>` written, or removed with `None`.
+    fn vof01_transport(dir: &Path, name: &str, text: Option<&str>) {
+        let p = dir.join("constant").join(name);
+        match text {
+            Some(t) => std::fs::write(&p, t).expect("write"),
+            None => {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+
+    /// SPEC-LIT 13.4, T20-VOF-01: `ofgpu-vof` has no turbulence closure, and
+    /// a case naming one used to run laminar with nothing printed.
+    #[test]
+    fn momentum_transport_other_than_laminar_is_refused_by_name() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let dir = vof01_case("Mt", line!());
+        let none = VofProperties::from_case(&dir).expect("the generated case reads");
+
+        let refused = |text: &str, wants: &[&str]| {
+            vof01_transport(&dir, "momentumTransport", Some(text));
+            let e = VofProperties::from_case(&dir).expect_err(&format!("{text} must be refused"));
+            let msg = e.to_string();
+            for w in wants {
+                assert!(msg.contains(w), "{text}: missing {w:?} in {msg}");
+            }
+        };
+        let k_eps = "simulationType RAS;\nRAS { model kEpsilon; turbulence on; }\n";
+        refused(k_eps, &["constant/momentumTransport/RAS/model", "kEpsilon", "laminar", "T20-VOF-03"]);
+        refused("simulationType RAS;\nRAS { model kOmegaSST; turbulence off; }\n", &["kOmegaSST"]);
+        refused("simulationType LES;\nLES { model Smagorinsky; }\n", &["simulationType", "LES"]);
+        refused("simulationType laminar;\nlaminar { model Maxwell; }\n", &["laminar/model", "Maxwell", "Stokes"]);
+
+        vof01_transport(&dir, "momentumTransport", None);
+        vof01_transport(&dir, "turbulenceProperties", Some("simulationType RAS;\nRAS { RASModel kEpsilon; }\n"));
+        let msg = VofProperties::from_case(&dir).expect_err("turbulenceProperties is read too").to_string();
+        assert!(msg.contains("constant/turbulenceProperties/RAS/RASModel"), "{msg}");
+        assert!(msg.contains("kEpsilon"), "{msg}");
+        vof01_transport(&dir, "turbulenceProperties", None);
+
+        vof01_transport(&dir, "momentumTransport", Some(k_eps));
+        crate::io::contract::set_permissive(true);
+        let got = VofProperties::from_case(&dir);
+        crate::io::contract::set_permissive(false);
+        assert_eq!(got.expect("-permissive runs laminar"), none);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The guard of the test above: every laminar spelling is accepted and
+    /// reads exactly as the case with no file.
+    #[test]
+    fn every_laminar_spelling_of_momentum_transport_is_accepted() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let dir = vof01_case("Lam", line!());
+        let none = VofProperties::from_case(&dir).expect("no file");
+        for text in [
+            "simulationType laminar;\n",
+            "simulationType laminar;\nlaminar { model Stokes; }\n",
+            "simulationType RAS;\nRAS { model laminar; turbulence on; }\n",
+            "simulationType RASModel;\nRAS { RASModel laminar; }\n",
+            "RAS { model laminar; }\n",
+            "simulationType RAS;\n",
+        ] {
+            vof01_transport(&dir, "momentumTransport", Some(text));
+            let got = VofProperties::from_case(&dir).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(got, none, "{text}");
+        }
+        vof01_transport(&dir, "momentumTransport", Some("simulationType laminar;\n"));
+        vof01_transport(&dir, "turbulenceProperties", Some("simulationType RAS;\nRAS { model kEpsilon; }\n"));
+        assert_eq!(VofProperties::from_case(&dir).expect("the first file wins"), none);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SPEC-LIT 13.4 and 20.2, T20-VOF-01: the `solvers/alpha.<phase1>`
+    /// entries the explicit FCT step has no place for, refused by name, and
+    /// the two spellings of one quantity refused when they disagree.
+    #[test]
+    fn the_alpha_entries_the_step_cannot_honour_are_refused_by_name() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let dir = vof01_case("Alpha", line!());
+        let fvs = "system/fvSolution";
+        let pristine = std::fs::read_to_string(dir.join(fvs)).expect("read fvSolution");
+        let solvers = "solvers\n{\n";
+        let in_alpha = |key: &str, body: &str| format!("{solvers}    {key}\n    {{\n        {body}\n    }}\n");
+
+        let cases: [(&str, &str, bool, &[&str]); 11] = [
+            ("alpha.water", "nAlphaCorr 2;", false, &["nAlphaCorr", "2", "1"]),
+            ("alpha.water", "MULESCorr yes;", false, &["MULESCorr", "no"]),
+            ("alpha.water", "alphaApplyPrevCorr yes;", false, &["alphaApplyPrevCorr"]),
+            ("alpha.water", "solver smoothSolver;", false, &["solvers/alpha.water/solver", "smoothSolver"]),
+            ("alpha.water", "tolerance 1e-8;", false, &["tolerance"]),
+            ("alpha.water", "isoFaceTol 1e-8;", false, &["isoFaceTol"]),
+            ("alpha.water", "nAlphaSubCycles 0;", false, &["nAlphaSubCycles", "maxAlphaSubCycles"]),
+            ("alpha.water", "nAlphaSubCycles 200;", false, &["nAlphaSubCycles", "100"]),
+            ("alpha.water", "nAlphaSubCycles two;", false, &["nAlphaSubCycles", "two"]),
+            ("alpha.water", "nLimiterIter 1;", false, &["nLimiterIter", "nAlphaLimiterIters"]),
+            ("alpha.water", "cAlpha 0.5;", true, &["cAlpha", "0.5", "1"]),
+        ];
+        for (key, body, props, wants) in cases {
+            vof01_edit(&dir, fvs, &pristine, solvers, &in_alpha(key, body));
+            let e = if props {
+                VofProperties::from_case(&dir).err()
+            } else {
+                VofControls::from_case(&dir).err()
+            };
+            let msg = e.unwrap_or_else(|| panic!("{body} must be refused")).to_string();
+            for w in wants {
+                assert!(msg.contains(w), "{body}: missing {w:?} in {msg}");
+            }
+        }
+
+        let limiter = "    nAlphaLimiterIters 3;\n";
+        vof01_edit(&dir, fvs, &pristine, limiter, &format!("{limiter}    nAlphaCorr 3;\n"));
+        let msg = VofControls::from_case(&dir).expect_err("PIMPLE/nAlphaCorr 3").to_string();
+        assert!(msg.contains("PIMPLE/nAlphaCorr"), "{msg}");
+
+        vof01_edit(&dir, fvs, &pristine, solvers, &in_alpha("\"alpha.*\"", "MULESCorr yes;"));
+        let msg = VofControls::from_case(&dir).expect_err("a pattern key is the same dictionary").to_string();
+        assert!(msg.contains("MULESCorr"), "{msg}");
+
+        vof01_edit(&dir, fvs, &pristine, solvers, &in_alpha("alpha.water", "MULESCorr yes;"));
+        crate::io::contract::set_permissive(true);
+        let got = VofControls::from_case(&dir);
+        crate::io::contract::set_permissive(false);
+        assert!(got.is_ok(), "-permissive runs the explicit FCT step: {got:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SPEC-LIT 13.4 and 20.2, T20-VOF-01: the alpha step's high-order face
+    /// value is linear, so `Gauss linear` is the one alpha divScheme.
+    #[test]
+    fn alpha_div_schemes_other_than_gauss_linear_are_refused_by_name() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let dir = vof01_case("Div", line!());
+        let fvs = "system/fvSchemes";
+        let pristine = std::fs::read_to_string(dir.join(fvs)).expect("read fvSchemes");
+        let base = VofControls::from_case(&dir).expect("pristine");
+        let dflt = "    default         none;\n";
+        let after = |line: &str| format!("{dflt}    {line}\n");
+
+        for (to, wants) in [
+            (after("div(phi,alpha.water) Gauss vanLeer;"), &["div(phi,alpha.water)", "vanLeer", "Gauss linear"][..]),
+            (after("div(phirb,alpha.water) Gauss interfaceCompression vanLeer 1;"), &["div(phirb,alpha.water)", "interfaceCompression"][..]),
+            (after("div(phi,alpha) Gauss MPLIC;"), &["div(phi,alpha)", "MPLIC"][..]),
+            ("    default         Gauss upwind;\n".to_string(), &["divSchemes/default", "div(phi,alpha.water)", "upwind"][..]),
+        ] {
+            vof01_edit(&dir, fvs, &pristine, dflt, &to);
+            let msg = VofControls::from_case(&dir).expect_err(&to).to_string();
+            for w in wants {
+                assert!(msg.contains(w), "{to}: missing {w:?} in {msg}");
+            }
+        }
+
+        let both = format!("{dflt}    div(phi,alpha.water) Gauss linear;\n    div(phirb,alpha.water) Gauss linear;\n");
+        vof01_edit(&dir, fvs, &pristine, dflt, &both);
+        assert_eq!(VofControls::from_case(&dir).expect("Gauss linear is the step"), base);
+        vof01_edit(&dir, fvs, &pristine, dflt, "    default         Gauss linear;\n");
+        VofControls::from_case(&dir).expect("a Gauss linear default");
+
+        vof01_edit(&dir, fvs, &pristine, dflt, &after("div(phi,alpha.water) Gauss vanLeer;"));
+        crate::io::contract::set_permissive(true);
+        let got = VofControls::from_case(&dir);
+        crate::io::contract::set_permissive(false);
+        assert!(got.is_ok(), "-permissive runs Gauss linear: {got:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T20-VOF-01: `cAlpha` is read from the algorithm dictionary the case
+    /// wrote, not from the literal `PIMPLE`.
+    #[test]
+    fn c_alpha_is_read_from_the_algorithm_dictionary_the_case_wrote() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let dir = vof01_case("Piso", line!());
+        let fvs = "system/fvSolution";
+        let pristine = std::fs::read_to_string(dir.join(fvs)).expect("read fvSolution");
+        let renamed = pristine.replacen("PIMPLE\n{\n", "PISO\n{\n", 1);
+        vof01_edit(&dir, fvs, &renamed, "    cAlpha          1;\n", "    cAlpha          0.5;\n");
+        assert!(pristine.contains("PIMPLE\n{\n"), "generator text drifted");
+        let p = VofProperties::from_case(&dir).expect("PISO/cAlpha");
+        assert_eq!(p.c_alpha, 0.5, "PISO/cAlpha was not read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T20-VOF-01: the alpha entries that map onto the step reach the
+    /// controls, in either spelling, and change nothing else.
+    #[test]
+    fn the_alpha_entries_that_map_onto_the_step_are_honoured() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let dir = vof01_case("Map", line!());
+        let fvs = "system/fvSolution";
+        let pristine = std::fs::read_to_string(dir.join(fvs)).expect("read fvSolution");
+        let base = VofControls::from_case(&dir).expect("pristine");
+        let base_p = VofProperties::from_case(&dir).expect("pristine");
+        assert_eq!(base.n_alpha_sub_cycles, 0, "pristine derives the count");
+        let solvers = "solvers\n{\n";
+        let limiter = "    nAlphaLimiterIters 3;\n";
+        let in_alpha = |key: &str, body: &str| format!("{solvers}    {key}\n    {{\n        {body}\n    }}\n");
+        let algo_too = |text: &str| text.replacen(limiter, &format!("{limiter}    nAlphaSubCycles 2;\n"), 1);
+
+        vof01_edit(&dir, fvs, &pristine, solvers, &in_alpha("alpha.water", "nAlphaSubCycles 2;"));
+        let c = VofControls::from_case(&dir).expect("solvers/alpha.water/nAlphaSubCycles");
+        assert_eq!(c, VofControls { n_alpha_sub_cycles: 2, ..base });
+        vof01_edit(&dir, fvs, &pristine, limiter, &format!("{limiter}    nAlphaSubCycles 2;\n"));
+        assert_eq!(VofControls::from_case(&dir).expect("PIMPLE").n_alpha_sub_cycles, 2);
+        let both = algo_too(&pristine);
+        vof01_edit(&dir, fvs, &both, solvers, &in_alpha("alpha.water", "nAlphaSubCycles 2;"));
+        assert_eq!(VofControls::from_case(&dir).expect("both, equal").n_alpha_sub_cycles, 2);
+
+        let no_lim = pristine.replacen(limiter, "", 1);
+        vof01_edit(&dir, fvs, &no_lim, solvers, &in_alpha("alpha.water", "nLimiterIter 1;"));
+        assert_eq!(VofControls::from_case(&dir).expect("nLimiterIter").n_limiter_iters, 1);
+
+        let same = "nAlphaCorr 1; MULESCorr no; alphaApplyPrevCorr no; cAlpha 1;";
+        vof01_edit(&dir, fvs, &pristine, solvers, &in_alpha("alpha.water", same));
+        assert_eq!(VofControls::from_case(&dir).expect("what the step does"), base);
+        assert_eq!(VofProperties::from_case(&dir).expect("what the step does"), base_p);
+
+        vof01_edit(&dir, fvs, &pristine, solvers, &in_alpha("\"alpha.*\"", "nAlphaSubCycles 3;"));
+        assert_eq!(VofControls::from_case(&dir).expect("a pattern key").n_alpha_sub_cycles, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// T20-VOF-01, SPEC-LIT 20.2: a prescribed count is run exactly, with
+    /// the same measured Courant number; a count that leaves a sub-cycle
+    /// above maxAlphaCo is refused at the step, and one above
+    /// maxAlphaSubCycles at construction.
+    #[test]
+    fn a_prescribed_alpha_sub_cycle_count_is_taken_exactly_or_refused() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let nx = 40usize;
+        let h = 0.005 as Scalar;
+        let hm = boxed(
+            [nx, 1, 1],
+            Vec3::new(h, 0.01, 0.01),
+            [
+                PatchKind::Generic,
+                PatchKind::Generic,
+                PatchKind::Wall,
+                PatchKind::Wall,
+                PatchKind::Empty,
+                PatchKind::Empty,
+            ],
+        );
+        let m = GpuMesh::upload(&g, &hm)?;
+        let dt = 2.0 * h;
+        let run = |n: Label| -> Result<(Label, Scalar)> {
+            let (props, mut ctrl) = advection_only(1.0);
+            ctrl.delta_t = 1.0;
+            ctrl.n_alpha_sub_cycles = n;
+            let mut vof = Vof::new(&g, &hm, &m, props, ctrl)?;
+            let a0: Vec<Scalar> = (0..hm.n_cells).map(|c| if hm.c[c].x < 0.05 { 1.0 } else { 0.0 }).collect();
+            g.write(&mut vof.alpha_mut().f, &a0)?;
+            set_scalar_bcs(&g, vof.alpha_mut(), &hm, &[Some(1.0), None, None, None, None, None])?;
+            write_analytic_flux(&g, vof.phi_mut(), &hm, |_p: Vec3| Vec3::new(1.0, 0.0, 0.0))?;
+            vof.initialise(&g)?;
+            vof.solve_alpha(&g, dt)
+        };
+
+        let max_co = advection_only(1.0).1.max_alpha_co;
+        let (n0, co0) = run(0)?;
+        assert!(co0 > max_co && n0 >= 2, "precondition: Co {co0} needs sub-cycling ({n0})");
+        let (n1, co1) = run(n0 + 2)?;
+        println!("  prescribed alpha sub-cycles: derived {n0} at Co {co0}, prescribed {n1} at Co {co1}");
+        assert_eq!(n1, n0 + 2, "the prescribed count was not taken");
+        assert_eq!(co1.to_bits(), co0.to_bits(), "the measured Courant number moved");
+
+        let msg = run(1).expect_err("one sub-cycle at Co above maxAlphaCo").to_string();
+        assert!(msg.contains("nAlphaSubCycles") && msg.contains("maxAlphaCo"), "{msg}");
+        let msg = run(101).expect_err("above maxAlphaSubCycles").to_string();
+        assert!(msg.contains("nAlphaSubCycles") && msg.contains("maxAlphaSubCycles"), "{msg}");
+        Ok(())
     }
 }

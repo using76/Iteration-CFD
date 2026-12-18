@@ -83,7 +83,13 @@
 //! SPEC-LIT 120.7's four buoyant pressure names are derived conditions in the
 //! same sense: evaluated once, here, from the case's initial fields - `rho_f`
 //! from the initial `alpha` (or 1, the kinematic form), `U_f` from the initial
-//! velocity - through [`BcInputs::prgh`], and never refreshed.
+//! velocity - through [`BcInputs::prgh`]. In the absolute form under
+//! [`BcInputs::vof_family`] (T20-VOF-01, docs/17 C12), `prghPressure`,
+//! `prghTotalPressure` and `uniformDensityHydrostaticPressure` also record a
+//! [`VofFamilyRule`], and `Vof::refresh_vof_family` rewrites their `rho_f`
+//! from the face's current mixture density once per step; `U_f` and the
+//! inflow decision stay the setup's. `prghTotalHydrostaticPressure`, the
+//! kinematic form and any setup without `vof_family` are never refreshed.
 //!
 //! SPEC-LIT 120.14's four VOF-family names are NOT evaluated here: the setup
 //! seeds them and builds a [`VofFamilyRule`] per patch, and
@@ -1390,6 +1396,14 @@ fn prgh_entry(spec: &PatchFieldSpec, name: &str, patch: &str, field: &str) -> Re
     })
 }
 
+/// `|U_f|^2 = U_x^2 + U_y^2 + U_z^2` of face `i`, widened, from
+/// [`PrghInputs::u_b`] (zero without one) - the one place both the setup's
+/// dynamic term and the refreshed rule's `inflow_u2` take it from.
+fn prgh_face_u2(aux: &PatchAux<'_>, i: usize, prgh: &PrghInputs<'_>) -> f64 {
+    let u = prgh.u_b.map_or(Vec3::ZERO, |u| u[aux.at + i]);
+    u.x as f64 * u.x as f64 + u.y as f64 * u.y as f64 + u.z as f64 * u.z as f64
+}
+
 /// (120.7a)-(120.7e) on face `i`, in the operation order SPEC-LIT 120.7
 /// writes them: f64 end to end, the `Scalar` inputs widened once, the result
 /// rounded once by the caller's cast.
@@ -1403,11 +1417,7 @@ fn prgh_face_value(name: &str, aux: &PatchAux<'_>, i: usize, e: &PrghEntry, prgh
     let gh = gx * x.x + gy * x.y + gz * x.z;
     let r = prgh.rho_b.map_or(1.0, |rho| rho[at] as f64);
     // The Bernoulli term `(0.5 rho_f) |U_f|^2` of the two total forms.
-    let dynamic = || {
-        let u = prgh.u_b.map_or(Vec3::ZERO, |u| u[at]);
-        let u2 = u.x as f64 * u.x as f64 + u.y as f64 * u.y as f64 + u.z as f64 * u.z as f64;
-        (0.5 * r) * u2
-    };
+    let dynamic = || (0.5 * r) * prgh_face_u2(aux, i, prgh);
     match name {
         // (120.7b): p_rgh = p - rho_f gh_f.
         "prghPressure" => e.p - r * gh,
@@ -1604,6 +1614,7 @@ fn vof_family_rule(
         mag_sf: aux.mag64.clone(),
         x_world: aux.bc_f.clone(),
         x_local: aux.bc_f_local.clone(),
+        inflow_u2: Vec::new(),
     })
 }
 
@@ -2270,9 +2281,13 @@ fn scalar_patch(
     // SPEC-LIT 120.7: the buoyant pressure family, before the static arms
     // for the same reason - `from_name` would silently ride `FixedValue` /
     // `TotalPressure` with a face value the static arm cannot compute. A
-    // section-4 triple with `fr = 1` and `ref_grad = 0`, evaluated ONCE from
+    // section-4 triple with `fr = 1` and `ref_grad = 0`, evaluated here from
     // the case's initial fields through `BcInputs::prgh` - see the module
-    // header on when the derived conditions are evaluated.
+    // header on when the derived conditions are evaluated. In the absolute
+    // form under `BcInputs::vof_family` (T20-VOF-01, docs/17 C12) the patch
+    // also records a [`VofFamilyRule`], so `Vof::refresh_vof_family`
+    // rewrites its `rho_f` once per step; (120.7d) and the kinematic form
+    // record none and keep this value.
     if matches!(
         spec.type_name.as_str(),
         "prghPressure"
@@ -2291,6 +2306,36 @@ fn scalar_patch(
             out.ref_value[at + i] = rv;
             out.ref_grad[at + i] = 0.0;
             out.value[at + i] = rv;
+        }
+        if prgh.rho_b.is_some() && aux.inputs.vof_family.is_some() && name != "prghTotalHydrostaticPressure" {
+            let rule_kind = match name {
+                "prghPressure" => VofFamilyKind::PrghPressure { p: e.p },
+                "prghTotalPressure" => VofFamilyKind::PrghTotalPressure { p0: e.p },
+                _ => VofFamilyKind::UniformDensityHydrostaticPressure {
+                    p_ref: e.pref,
+                    rho_ref: e.rho_ref,
+                    x_ref: e.x_ref,
+                },
+            };
+            let inflow_u2 = if name == "prghTotalPressure" {
+                (0..n)
+                    .map(|i| aux.is_inflow_prgh(i, prgh).then(|| prgh_face_u2(aux, i, prgh)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            out.vof_rules.push(VofFamilyRule {
+                kind: rule_kind,
+                patch: patch.to_string(),
+                start: aux.at,
+                size: n,
+                cells: aux.cells.clone(),
+                normal: aux.normal64.clone(),
+                mag_sf: aux.mag64.clone(),
+                x_world: aux.bc_f.clone(),
+                x_local: aux.bc_f_local.clone(),
+                inflow_u2,
+            });
         }
         return Ok(());
     }

@@ -540,9 +540,12 @@ pub const REGISTRY: &[(&str, Stance)] = &[
              predictor, the pressure correctors - is capturable and is gated \
              through src/momentum.rs and src/solver.rs. Measured, not \
              asserted: `the_refusal_is_measured_and_not_asserted`. \
-             Alternative: a PRESCRIBED nAlphaSubCycles from the case instead \
-             of one derived from the flux, which removes the read-back; not \
-             implemented",
+             A PRESCRIBED nAlphaSubCycles is now read (T20-VOF-01, SPEC-LIT \
+             20.2), but the step still downloads the alpha Courant number to \
+             guard that count against maxAlphaCo and to drive the adaptive \
+             step, so the read-back and this refusal stand. Remaining \
+             alternative: drop the download under a prescribed count with a \
+             fixed step",
         ),
     ),
     (

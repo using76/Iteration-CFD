@@ -22,12 +22,22 @@
 //! calls them once per time step, before the boundary values are
 //! evaluated; nothing else does.
 //!
+//! T20-VOF-01 (docs/17 C12): the rule also carries three of SPEC-LIT
+//! 120.7's buoyant pressure names in the absolute form - `prghPressure`,
+//! `prghTotalPressure` and `uniformDensityHydrostaticPressure` - recorded
+//! by the setup under `BcInputs::vof_family`, so the same call site
+//! refreshes their `rho_f` from the face's current mixture density through
+//! [`prgh_family_pressure`]. `U_f` and the inflow decision stay the
+//! setup's, and `prghTotalHydrostaticPressure` is not refreshed.
+//!
 //! No GPL-licensed source was consulted.
 
 use crate::types::DVec3;
 use crate::{Scalar, Vec3};
 
-/// Which of the four names one patch carries, with its constant entries.
+/// Which of the four names one patch carries, with its constant entries -
+/// or which of the three refreshed buoyant pressure names (SPEC-LIT 120.7,
+/// T20-VOF-01), with its widened entries.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum VofFamilyKind {
     /// (120.14a) on the phase fraction: `lowerBound`, `upperBound`, each
@@ -42,9 +52,21 @@ pub enum VofFamilyKind {
     /// (120.14d) on `p_rgh`: the phase's density `rho`, `pRefValue` and
     /// `pRefPoint` (a world position).
     PhaseHydrostaticPressure { rho: f64, p_ref: f64, x_ref: DVec3 },
+    /// (120.7b) `prghPressure` on `p_rgh`, the absolute form: the widened
+    /// `p` (T20-VOF-01, docs/17 C12).
+    PrghPressure { p: f64 },
+    /// (120.7c) `prghTotalPressure` on `p_rgh`, the absolute form: the
+    /// widened `p0`; the inflow decision and `|U_f|^2` are the setup's,
+    /// in [`VofFamilyRule::inflow_u2`].
+    PrghTotalPressure { p0: f64 },
+    /// (120.7e) `uniformDensityHydrostaticPressure` on `p_rgh`, the
+    /// absolute form: the widened `pRefValue`, `rhoRef` and `pRefPoint` (a
+    /// WORLD position).
+    UniformDensityHydrostaticPressure { p_ref: f64, rho_ref: f64, x_ref: DVec3 },
 }
 
-/// One patch's VOF-family rule (SPEC-LIT 120.14), built by `field_setup` and
+/// One patch's VOF-family rule (SPEC-LIT 120.14), or one refreshed buoyant
+/// pressure patch (SPEC-LIT 120.7, T20-VOF-01), built by `field_setup` and
 /// held by the field (`GpuScalarField::vof_rules`, `GpuVectorField::vof_rules`).
 ///
 /// The per-face arrays are indexed by the face's position in the patch,
@@ -70,6 +92,11 @@ pub struct VofFamilyRule {
     /// 118.7), for (120.14d)'s `g . (x_f - O)` - the solver's own body force
     /// reads the stored centres, as (120.7a) records.
     pub x_local: Vec<DVec3>,
+    /// `[size]` for [`VofFamilyKind::PrghTotalPressure`] only, empty for
+    /// every other kind: `Some(|U_f|^2)` on a face the setup judged inflow,
+    /// `None` on an outflow face. `U_f` and the inflow decision are kept
+    /// from setup (SPEC-LIT 120.7); only `rho_f` is refreshed.
+    pub inflow_u2: Vec<Option<f64>>,
 }
 
 /// `a_f = clamp(alpha_b, 0, 1)` widened to f64 - the face phase fraction
@@ -224,6 +251,58 @@ pub fn phase_hydrostatic_pressure(
         let r = (p_ref + rho * gdr) - rho_b[f] as f64 * gh;
         fr[f] = a as Scalar;
         ref_value[f] = r as Scalar;
+        ref_grad[f] = 0.0;
+    }
+}
+
+/// (120.7b), (120.7c) and (120.7e), the absolute form, with `rho_f` the
+/// face's CURRENT mixture density (T20-VOF-01, docs/17 C12): `fr = 1`,
+/// `refGrad = 0` and `r_f` in `field_setup`'s operation order -
+/// `gh = g . (x_f - O)` on the stored centre, `r = rho_b` widened, the
+/// dynamic term `(0.5 r) |U_f|^2` with the setup's `|U_f|^2` on a face the
+/// setup judged inflow, and (120.7e)'s `g . (x_f - x_ref)` in world
+/// coordinates. With the setup's `rho_b` it writes the setup's value bit
+/// for bit. Any other kind returns at once.
+pub fn prgh_family_pressure(
+    rule: &VofFamilyRule,
+    g: Vec3,
+    rho_b: &[Scalar],
+    fr: &mut [Scalar],
+    ref_value: &mut [Scalar],
+    ref_grad: &mut [Scalar],
+) {
+    if !matches!(
+        rule.kind,
+        VofFamilyKind::PrghPressure { .. }
+            | VofFamilyKind::PrghTotalPressure { .. }
+            | VofFamilyKind::UniformDensityHydrostaticPressure { .. }
+    ) {
+        return;
+    }
+    let (gx, gy, gz) = (g.x as f64, g.y as f64, g.z as f64);
+    for i in 0..rule.size {
+        let f = rule.start + i;
+        let x = rule.x_local[i];
+        let gh = gx * x.x + gy * x.y + gz * x.z;
+        let r = rho_b[f] as f64;
+        let v = match rule.kind {
+            VofFamilyKind::PrghPressure { p } => p - r * gh,
+            VofFamilyKind::PrghTotalPressure { p0 } => match rule.inflow_u2[i] {
+                Some(u2) => (p0 - (0.5 * r) * u2) - r * gh,
+                None => p0 - r * gh,
+            },
+            VofFamilyKind::UniformDensityHydrostaticPressure { p_ref, rho_ref, x_ref } => {
+                let xw = rule.x_world[i];
+                let dx = xw.x - x_ref.x;
+                let dy = xw.y - x_ref.y;
+                let dz = xw.z - x_ref.z;
+                let gdr = gx * dx + gy * dy + gz * dz;
+                (p_ref + rho_ref * gdr) - r * gh
+            }
+            _ => return,
+        };
+        fr[f] = 1.0;
+        ref_value[f] = v as Scalar;
         ref_grad[f] = 0.0;
     }
 }

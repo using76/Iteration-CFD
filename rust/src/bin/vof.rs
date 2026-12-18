@@ -471,14 +471,26 @@ fn run(o: &Options) -> Result<()> {
         ctrl.n_non_orth_correctors,
         if ctrl.momentum_predictor { "on" } else { "off" }
     );
-    println!(
-        "alpha: maxAlphaCo {}, up to {} sub-cycles, {} Zalesak limiter \
-         iteration(s), cAlpha {}",
-        g(f64::from(ctrl.max_alpha_co)),
-        ctrl.max_sub_cycles,
-        ctrl.n_limiter_iters,
-        g(f64::from(props.c_alpha))
-    );
+    if ctrl.n_alpha_sub_cycles > 0 {
+        // T20-VOF-01, SPEC-LIT §20.2: a prescribed count, maxAlphaCo its guard.
+        println!(
+            "alpha: {} sub-cycles prescribed by nAlphaSubCycles (maxAlphaCo {} is \
+             the guard), {} Zalesak limiter iteration(s), cAlpha {}",
+            ctrl.n_alpha_sub_cycles,
+            g(f64::from(ctrl.max_alpha_co)),
+            ctrl.n_limiter_iters,
+            g(f64::from(props.c_alpha))
+        );
+    } else {
+        println!(
+            "alpha: maxAlphaCo {}, up to {} sub-cycles, {} Zalesak limiter \
+             iteration(s), cAlpha {}",
+            g(f64::from(ctrl.max_alpha_co)),
+            ctrl.max_sub_cycles,
+            ctrl.n_limiter_iters,
+            g(f64::from(props.c_alpha))
+        );
+    }
     // SPEC-LIT §13.4.2: the numerics this run will actually use, per entry
     // and by that entry's own key. Everything but the first line here was
     // read by nobody before this sweep - see `VofControls::from_case`.
@@ -1269,6 +1281,38 @@ mod vof_tests {
                 from: "    cAlpha          1;",
                 to: "    cAlpha          0;",
                 pre: NO_PRE,
+            },
+            // T20-VOF-01. The released column needs one sub-cycle (see
+            // maxAlphaCo above), so a prescribed three is a different run.
+            Knob {
+                label: "solvers/alpha.water/nAlphaSubCycles",
+                file: "system/fvSolution",
+                from: "solvers\n{\n",
+                to: "solvers\n{\n    alpha.water\n    {\n        nAlphaSubCycles 3;\n    }\n",
+                pre: NO_PRE,
+            },
+            Knob {
+                label: "PIMPLE/nAlphaSubCycles",
+                file: "system/fvSolution",
+                from: "    nAlphaLimiterIters 3;\n",
+                to: "    nAlphaLimiterIters 3;\n    nAlphaSubCycles 3;\n",
+                pre: NO_PRE,
+            },
+            // The alpha-dictionary spellings of two `<algo>` entries; the
+            // `<algo>` one goes in `pre`, so the pair differs in one entry.
+            Knob {
+                label: "solvers/alpha.water/nLimiterIter",
+                file: "system/fvSolution",
+                from: "solvers\n{\n",
+                to: "solvers\n{\n    alpha.water\n    {\n        nLimiterIter 0;\n    }\n",
+                pre: ("system/fvSolution", "    nAlphaLimiterIters 3;\n", ""),
+            },
+            Knob {
+                label: "solvers/alpha.water/cAlpha",
+                file: "system/fvSolution",
+                from: "solvers\n{\n",
+                to: "solvers\n{\n    alpha.water\n    {\n        cAlpha 0;\n    }\n",
+                pre: ("system/fvSolution", "    cAlpha          1;\n", ""),
             },
             Knob {
                 label: "relaxationFactors/equations/U",
