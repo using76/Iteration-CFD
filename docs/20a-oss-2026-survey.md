@@ -42,6 +42,8 @@
 | 22 | SMEDIS v2.4 (Desert Tortoise NH3, FLADIS NH3, Thorney Island) + Jack Rabbit II | 옛 자료, 내려받기 가능 / JR II는 요청 | 라이선스 없음 | 무거운 가스·NH3 확산 검증 (내부 전용) | DATA (내부 전용) |
 | 23 | 제외 | — | — | AB-UPT 원 저장소(비생산 라이선스), DrivAerStar·DrivAerNet++(CC BY-NC), VelaCFD(PolyForm NC), rapidmesh(0.6.0부터 AGPL), TetGen(AGPL), cfMesh·interLevelSetFoam(GPL), JAX-Fluids 2.0(GPL) | SKIP |
 
+| 24 | **gncSolids4Foam** (사용자가 준 논문, arXiv 2612.26766, cs.CE) — 의존성 없는 CUDA 유한체적 고체역학 + 비압축 분할 FSI, 원 solids4Foam와 0 ULP 일치 | 2026-12-16 v1 | 논문: arXiv 비독점 배포 라이선스. 코드: 공개 저장소 없음(요청 시). 원본 solids4Foam은 GPL → 논문과 그 인용 논문의 수식만 | 직교이방 선형탄성, 열탄성, TL/UL 초탄성(Neo-Hookean, St Venant–Kirchhoff, Mooney–Rivlin), J2 소성(소변형 radial return, 대변형 UL 곱 분해), 접촉(penalty, Coulomb 마찰, Uzawa 증강 Lagrangian, 다각형 겹침 간극), 세 변위 성분이 한 계층을 공유하는 벡터 AMG + 다색 hybrid GS, 분할 FSI(ALE PIMPLE, DGCL, 비정합 계면 전치 일관 힘 사상, Aitken, IQN-ILS). 검증 목록: 왜곡 patch, Kirsch, 14:1 CFRP, Timoshenko 열원통, 강체 회전 객관성, Neo-Hookean 용기, Cook 막(GCI), Hill 원통, Hertz, perpendicularFlap, Turek–Hron FSI3 | ADOPT-IDEA |
+
 확인 못 함: PyFR v3.1 라이선스, NVIDIA cuISS 문서·라이선스. 2026년에 나온 허용 라이선스의 경계층 격자기는 찾지 못했다.
 
 참고: 검색 결과에 이 저장소의 공개 포크(`Py-CI-Park/Iteration-CFD`)가 나왔다. 저장소는 PUBLIC이다.

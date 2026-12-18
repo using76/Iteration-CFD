@@ -122,6 +122,21 @@ Sonnet 5.5로 시작해 그대로 끝냄). Opus 5.5가 계약 브리프를 쓰�
 interface·Scriven 검증(arXiv 2604.14938), SPC-04는 SMEDIS v2.4의 Thorney Island·Desert Tortoise·FLADIS(라이선스 없음 →
 내부 전용, 저장소에 넣지 않음).
 
+### W6 — 고체역학과 FSI (사용자가 준 논문 arXiv 2612.26766, docs/20a #24)
+트리에는 선형 열탄성 고체(분리·블록 결합 풀이)와 Turek–Hron CFD1–3이 있고, 초탄성·소성·접촉·FSI 결합은 `NotBuilt`로
+거부된다. 원 solids4Foam은 GPL이므로 이 논문과 그 인용 논문(Jasak–Weller 2000, Cardiff 외 solid FV 논문, Turek–Hron 2006,
+Degroote IQN-ILS 2009, Küttler–Wall Aitken 2008, Simo–Hughes radial return 등)의 수식만 쓴다. 10분 규칙에 맞춰 REDUCED 격자로
+게이트를 둔다. 세 영역(W1–W5) 뒤에 한다.
+
+| id | 끝나면 참인 것 | 게이트 |
+|---|---|---|
+| T20-SLD-01 | 직교이방 선형탄성, 왜곡 patch 시험 | 일정 응력 patch, 14:1 직교이방 patch, Kirsch 평판, Timoshenko 열원통 |
+| T20-SLD-02 | 초탄성 TL/UL: Neo-Hookean, St Venant–Kirchhoff, Mooney–Rivlin | 강체 회전 객관성, Neo-Hookean 두꺼운 용기, Cook 막 GCI |
+| T20-SLD-03 | J2 소성: 소변형 radial return + 구간선형 경화, 대변형 UL 곱 분해 | Hill(1950) 원통, 주기 하중에서 det(b̄_E)=1 |
+| T20-SLD-04 | 접촉: penalty, Coulomb 마찰, Uzawa 증강 Lagrangian, 다각형 겹침 간극 | 2-D Hertz |
+| T20-SLD-05 | 변위 세 성분이 집합 계층 하나를 공유하는 벡터 AMG, 다색 hybrid GS ("fast" 모드) | 반복 수·시간을 PCG+DIC와 비교, 결과 일치 |
+| T20-FSI-01 | 분할 FSI: ALE 비정상 유체(기존 ale_flow), 비정합 계면 전치 일관 힘 사상, 고정·Aitken·IQN-ILS 완화 | perpendicularFlap 힘 균형, Turek–Hron CSM1–3 / FSI3 (FSI3는 진동 기준 대비, 논문은 정상 처짐으로 실패 — 우리 목표는 진동 재현) |
+
 ## 4.1 단위 진행 방식과 규칙
 
 - 단위마다: Opus 감독이 트리를 읽고 계약 브리프를 쓴다(목적, 맡은 파일, 시그니처, 거부 문구, 기대값이 적힌 픽스처, Verify
