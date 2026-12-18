@@ -261,11 +261,11 @@ pub struct ScalarTransport<'m> {
     /// `correct_boundary_conditions` this struct always ran.
     exchange: Option<Box<dyn crate::distflow::FlowExchange + 'm>>,
 
-    /// SPEC-LIT 13.3 (T20-TS-01): has a `correct` opened a time step since
-    /// construction or the last [`Self::initialise`]? The next call advances
-    /// the step counter exactly when this is set, so the counter reads 0
-    /// during the first call and `k - 1` after `k >= 1` completed calls.
-    step_opened: bool,
+    /// SPEC-LIT 13.3 (T20-TS-02): has [`Self::begin_time_step`] opened the
+    /// step the next `correct` is to use? The step counter and its "opened"
+    /// record live in [`RasCore`] (`open_time_step`/`restart_time_steps`),
+    /// the one owner the RAS models share.
+    caller_opened: bool,
 }
 
 impl<'m> ScalarTransport<'m> {
@@ -310,7 +310,7 @@ impl<'m> ScalarTransport<'m> {
             mass: None,
             route: None,
             exchange: None,
-            step_opened: false,
+            caller_opened: false,
         })
     }
 
@@ -439,8 +439,8 @@ impl<'m> ScalarTransport<'m> {
             )?,
         }
         field_ops::store_old_time(gpu, &self.core.fld, &mut self.psi)?;
-        self.core.ddt.state = crate::timescheme::TimeState::new(self.core.ddt.state.dt);
-        self.step_opened = false;
+        self.core.restart_time_steps();
+        self.caller_opened = false;
         Ok(())
     }
 
@@ -454,16 +454,44 @@ impl<'m> ScalarTransport<'m> {
     /// launch what they were. `deltaT` is constant here, so the next step's
     /// size is the current one.
     fn open_time_step(&mut self, gpu: &Gpu) -> Result<()> {
-        if self.step_opened {
-            let dt = self.core.ddt.state.dt;
-            self.core.ddt.advance(dt);
-        }
+        self.core.open_time_step(self.core.ddt.state.dt);
         if self.core.ddt.scheme.needs_second_old_level() {
             field_ops::advance_time_levels(gpu, &self.core.fld, &mut self.psi)?;
         } else {
             field_ops::store_old_time(gpu, &self.core.fld, &mut self.psi)?;
         }
-        self.step_opened = true;
+        Ok(())
+    }
+
+    /// SPEC-LIT 13.3 (T20-TS-02): open this field's next time step now, for
+    /// a caller that must read the opening levels before the solve; the next
+    /// correct uses this opening instead of opening its own.
+    ///
+    /// The counter first ([`RasCore::open_time_step`]), then
+    /// `f00 <- f0 <- f` under EVERY scheme. Under Euler that is one launch
+    /// more than [`Self::open_time_step`]'s `store_old_time`, deliberately:
+    /// these are the two launches a caller made when it rotated the levels
+    /// itself, so its Euler run stays bitwise, and a caller that reads the
+    /// opening levels (lowmach's mixture density, SPEC-LIT 133.10) needs
+    /// both. A second begin before a `correct` has used the first is refused
+    /// by name and changes nothing. Nothing at all on an empty mesh.
+    pub fn begin_time_step(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.core.mesh.n_cells == 0 {
+            return Ok(());
+        }
+        if self.caller_opened {
+            return Err(Error::Config(format!(
+                "ScalarTransport::begin_time_step: \"{}\" already has an \
+                 opened time step that no correct has used; one \
+                 begin_time_step opens one step for the next correct \
+                 (SPEC-LIT 13.3). Alternative: call correct before opening \
+                 the next step.",
+                self.psi.name
+            )));
+        }
+        self.core.open_time_step(self.core.ddt.state.dt);
+        field_ops::advance_time_levels(gpu, &self.core.fld, &mut self.psi)?;
+        self.caller_opened = true;
         Ok(())
     }
 
@@ -483,8 +511,10 @@ impl<'m> ScalarTransport<'m> {
     /// every later one is BDF2. Calling this twice in one time step
     /// therefore advances the scalar by two steps of `deltaT`, the same
     /// convention `KEpsilon::correct` follows, and drivers document it. A
-    /// caller must NOT rotate `psi`'s time levels itself: a second rotation
-    /// would collapse `f00` onto `f0` and make BDF2 first order again.
+    /// caller never rotates `psi`'s time levels itself (a second rotation
+    /// would collapse `f00` onto `f0` and make BDF2 first order again); a
+    /// caller that must read the opening levels before the solve calls
+    /// [`Self::begin_time_step`], and this call then uses that opening.
     pub fn correct(
         &mut self,
         gpu: &Gpu,
@@ -596,8 +626,13 @@ impl<'m> ScalarTransport<'m> {
         }
 
         // The time step this call is: counter, then level rotation. The
-        // non-orthogonal passes below stay inside it.
-        self.open_time_step(gpu)?;
+        // non-orthogonal passes below stay inside it. A step a caller opened
+        // through `begin_time_step` is used as it stands (SPEC-LIT 13.3).
+        if self.caller_opened {
+            self.caller_opened = false;
+        } else {
+            self.open_time_step(gpu)?;
+        }
 
         // The eddy viscosity the momentum equation used, boundary values and
         // all: on a wall those are what a wall function wrote, so the wall
@@ -1890,6 +1925,69 @@ mod tests {
         eu.correct(&g, &flow, &still.nut)?;
         eu.correct(&g, &flow, &still.nut)?;
         assert_eq!(bits(&g.download(&eu.field().f00)?), f00, "Euler wrote f00");
+        Ok(())
+    }
+
+    /// **T20-TS-02 (T-ST).** `begin_time_step` opens this field's next time
+    /// step for a caller that must read the opening levels first (SPEC-LIT
+    /// 13.3): the counter, then `f00 <- f0 <- f`, handed to the next
+    /// `correct`, which does not open another. A second begin before a
+    /// correct is refused and changes nothing; a correct without a begin
+    /// still opens its own step; `initialise` restarts the record.
+    #[test]
+    fn begin_time_step_hands_one_opening_to_the_next_correct() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = slab(SLAB_N, SLAB_H);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let still = StillSlab::new(&g, &m, &hm)?;
+        let flow = still.flow();
+        let mu = slab_mu();
+        if !cfg!(feature = "single") {
+            for (got, want, what) in [
+                (mu, 0.024317312362213381, "mu"),
+                (slab_bdf2_decay(mu, 1), 0.97625998109303225, "decay after 1"),
+                (slab_bdf2_decay(mu, 2), 0.95289868481196638, "decay after 2"),
+                (slab_bdf2_decay(mu, 3), 0.93003429638969137, "decay after 3"),
+            ] {
+                assert!((got - want).abs() < 1e-12, "{what}: {got} against the supervisor's {want}");
+            }
+        }
+
+        let (mut st, _) = slab_transport(&g, &hm, &m, crate::timescheme::DdtScheme::Backward)?;
+        st.initialise(&g)?;
+        let t0 = g.download(&st.field().f)?;
+        // 1. correct #1 opens its own step.
+        st.correct(&g, &flow, &still.nut)?;
+        let t1 = g.download(&st.field().f)?;
+        assert_slab_decay(&t1, &t0, slab_bdf2_decay(mu, 1), "after correct #1");
+        // 2. the caller opens step 2.
+        st.begin_time_step(&g)?;
+        assert_eq!(st.core.ddt.state.step, 1, "after begin_time_step");
+        assert_eq!(bits(&g.download(&st.field().f0)?), bits(&t1), "f0 after the begin is T1");
+        assert_eq!(bits(&g.download(&st.field().f00)?), bits(&t0), "f00 after the begin is t0");
+        // 3. a second begin is refused and changes nothing.
+        let e = st.begin_time_step(&g).expect_err("a second begin must be refused").to_string();
+        println!("{e}");
+        assert!(e.contains("begin_time_step") && e.contains("correct") && e.contains("13.3"), "{e}");
+        assert!(!e.contains("  "), "double space in: {e}");
+        assert_eq!(st.core.ddt.state.step, 1, "the refusal moved the counter");
+        assert_eq!(bits(&g.download(&st.field().f0)?), bits(&t1), "the refusal moved f0");
+        assert_eq!(bits(&g.download(&st.field().f00)?), bits(&t0), "the refusal moved f00");
+        // 4. correct #2 uses that opening.
+        st.correct(&g, &flow, &still.nut)?;
+        assert_eq!(st.core.ddt.state.step, 1, "after correct #2");
+        assert_eq!(bits(&g.download(&st.field().f0)?), bits(&t1), "correct #2 rotated f0");
+        assert_eq!(bits(&g.download(&st.field().f00)?), bits(&t0), "correct #2 rotated f00");
+        assert_slab_decay(&g.download(&st.field().f)?, &t0, slab_bdf2_decay(mu, 2), "after correct #2");
+        // 5. correct #3, with no begin, opens its own step.
+        st.correct(&g, &flow, &still.nut)?;
+        assert_eq!(st.core.ddt.state.step, 2, "after correct #3");
+        assert_slab_decay(&g.download(&st.field().f)?, &t0, slab_bdf2_decay(mu, 3), "after correct #3");
+        // 6. initialise restarts the record.
+        st.initialise(&g)?;
+        assert_eq!(st.core.ddt.state.step, 0, "after the second initialise");
+        st.begin_time_step(&g)?;
+        assert_eq!(st.core.ddt.state.step, 0, "the first begin after a restart");
         Ok(())
     }
 

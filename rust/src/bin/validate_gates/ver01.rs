@@ -491,7 +491,7 @@ fn run_one(
     let hm = build_mesh(&BlockSpec {
         x: GradedAxis { lo: 0.0, hi: 1.0, n, expansion: 1.0, two_sided: false },
         y: GradedAxis { lo: 0.0, hi: 1.0, n, expansion: 1.0, two_sided: false },
-        z: GradedAxis { lo: 0.0, hi: h, n: 1, expansion: 1.0, two_sided: false },
+        z: GradedAxis { lo: 0.0, hi: h as Scalar, n: 1, expansion: 1.0, two_sided: false },
         patch_name: ["left", "right", "bottom", "top", "front", "back"].map(String::from),
         patch_type: ["patch", "patch", "patch", "patch", "empty", "empty"].map(String::from),
         windows: Vec::new(),

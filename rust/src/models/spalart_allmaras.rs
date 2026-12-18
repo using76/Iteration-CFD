@@ -843,6 +843,9 @@ impl<'m> SpalartAllmaras<'m> {
         self.update_invariants(gpu)?;
         self.correct_nut(gpu, flow)?;
         self.core.store_k_prev(gpu, &self.nu_tilda.f)?;
+        // SPEC-LIT 105.17 (T20-TS-02): the next `correct` is a first step
+        // again - backward's Euler row (105.16). Host-only, no launch.
+        self.core.restart_time_steps();
         Ok(())
     }
 
@@ -878,7 +881,7 @@ impl<'m> SpalartAllmaras<'m> {
 
         self.core.store_k_prev(gpu, &self.nu_tilda.f)?;
         advance_time_levels(gpu, &self.core.fld, &mut self.nu_tilda)?;
-        self.core.ddt.advance(ctrl.delta_t);
+        self.core.open_time_step(ctrl.delta_t);
 
         self.core.update_flow_derived(gpu, flow)?;
         self.update_invariants(gpu)?;

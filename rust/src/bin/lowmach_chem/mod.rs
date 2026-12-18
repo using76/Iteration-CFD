@@ -461,14 +461,13 @@ impl<'m> Reacting<'m> {
     }
 
     /// Open a time step (from the second on): every solved field's levels
-    /// rotate, so (133.20)'s old levels hold the step's opening `Y` as `T`'s
-    /// do after `Energy::advance_time_levels` (§133.10, "the order of a step").
+    /// rotate through their owner, `ScalarTransport` (SPEC-LIT 13.3,
+    /// `Species::begin_time_step`), so (133.20)'s old levels hold the step's
+    /// opening `Y` as `T`'s do after `Energy::advance_time_levels` (§133.10,
+    /// "the order of a step"), and the next species correct uses that opening
+    /// instead of rotating again.
     pub fn open_step(&mut self, gpu: &Gpu) -> Result<()> {
-        for i in 0..self.species.n_solved() {
-            let st = self.species.get_mut(i).expect("i < n_solved");
-            field_ops::advance_time_levels(gpu, &self.fk, st.field_mut())?;
-        }
-        Ok(())
+        self.species.begin_time_step(gpu)
     }
 
     /// Step 1: the species' `inletOutlet` faces switch on the previous flux,

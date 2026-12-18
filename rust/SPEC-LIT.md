@@ -1100,6 +1100,45 @@ the Euler decay it was), `…::crank_nicolson_refusals_name_the_setting`,
 `…::crank_nicolson_keeps_a_fixed_value_cell_pinned`, and the temporal order of
 Gate VER-02 (docs/19 4.3) for `CrankNicolson 0.5` through `ScalarTransport`.
 
+**Where `Momentum` applies theta** (T20-TS-02). The same contract, per velocity
+component: `assemble_component` leaves a `CrankNicolson` ddt out of the assembly,
+keeps every spatial term, the §18 sources, `relax` and the boundary fold as they
+were, adds the ddt through `Ddt::add_theta_weighted` after the fold, and then
+re-pins the §18 constrained rows; the per-component `su` the solve reads therefore
+carries the explicit half `-(1 - theta) M U^{n-1}`. The pressure gradient and the
+body force are not weighted: they enter at the solve through `force`
+(`a.source = su + force V`), at the newest iterate, because `p` is the Lagrange
+multiplier that makes `U^n` divergence-free. **Kim & Moin, *J. Comput. Phys.* 59
+(1985) 308–323** treat the viscous terms by Crank–Nicolson with the pressure
+implicit at the new level; **Van Kan, *SIAM J. Sci. Stat. Comput.* 7 (1986)
+870–891** builds a second-order incremental pressure correction around a
+Crank–Nicolson momentum step; **Brown, Cortez & Minion, *J. Comput. Phys.* 168
+(2001) 464–499** show that in such a projection the computed pressure approximates
+`p^{n-1/2}` while the velocity stays second order; Ferziger & Perić §7 take the
+pressure gradient at the new level in implicit pressure-correction schemes.
+Rhie–Chow's `rAU = V/diag` and `HbyA` and SIMPLEC's row sums read the matrix
+actually solved and the `su` that carries the explicit half, so the face flux is
+consistent with the theta-weighted system with no change of their own.
+`U^{n-1}` is rotated once per time step by `Simple::begin_time_step`, so every
+PIMPLE outer pass and PISO corrector differences against the same level.
+Refused by name, before any launch: a relaxation factor other than 1 at the
+solve (`set_relaxation` can change it after the construction gate saw the
+case's value), a routed or decomposed momentum equation (`Momentum`'s SPMD route
+at the solve, `Simple::set_exchange` at the exchange: the explicit half reads
+`U^{n-1}` at processor faces, whose halo is not exchanged), and a moving mesh
+(the moving-mesh ddt reads each level's own volume, §105.7; `Simple::attach_motion`
+already refuses it earlier). Stated limitations: explicit sources in `b` use `b^n`
+— a temperature-dependent buoyancy, the deferred and non-orthogonal corrections
+and the variable-viscosity stress — so a source that varies inside a step is
+lagged to first order, the *DESIGN* `apply_theta` documents; `relax` at
+`alpha = 1` still enforces diagonal dominance (§5.2) before the weighting (A138);
+under `single` the plain form loses increments below the f32 unit roundoff of
+`|U|` (the B55 class). Before this, `CrankNicolson` on `U` was the Euler row in
+silence, and only `ofgpu-buoyant` reached it. Proof:
+`momentum::tests::crank_nicolson_weights_the_viscous_operator_by_theta_on_a_shear_slab`
+(a sine shear profile decays by `((1 - mu/2)/(1 + mu/2))^n`, against the Euler
+decay it was) and `…::crank_nicolson_on_momentum_refuses_what_it_cannot_weight`.
+
 A pure `theta = 1/2` is rarely usable on a real problem; off-centring towards
 Euler (`theta ≈ 0.9`) damps the ringing at a small cost in accuracy.
 
@@ -1153,6 +1192,35 @@ counter, so `backward` ran as Euler on every step. Proof:
 `…::one_correct_opens_one_time_step_and_initialise_restarts_the_count`, and the
 temporal order of Gate VER-02 (docs/19 4.3) for `backward` through
 `ScalarTransport`.
+
+**A caller that needs the opening levels first** (T20-TS-02).
+`ScalarTransport::begin_time_step` opens the field's next step now — the counter,
+then `f00 ← f0 ← f` under every scheme — and hands that opening to the next
+`correct`, which then opens none of its own; `Species::begin_time_step` does the
+same for every solved member of a set. lowmach's reacting route needs it: the
+mixture density of (133.20) reads the species' old levels before the species are
+solved (§133.10's measured order), so the levels must be rotated before
+`correct`. It used to rotate them from outside with `advance_time_levels`; under
+`backward` that external rotation followed by `correct`'s own would have
+collapsed `f00` onto `f0`, and it was harmless only because lowmach admits Euler
+alone, where the second rotation copies identical bits. A second
+`begin_time_step` before a `correct` has used the first is refused by name and
+changes nothing; a `correct` without a begin still opens its own step. Proof:
+`scalar_transport::tests::begin_time_step_hands_one_opening_to_the_next_correct`,
+`lowmach_chem::tests::lowmach_reacting_case_equals_library` and
+`lowmach_cloud::tests::no_cloud_no_change`.
+
+**The RAS models' step** (T20-TS-02). Every model's `correct` opens its ddt
+counter through `RasCore::open_time_step`, and every `initialise` restarts it
+through `RasCore::restart_time_steps` — the record `ScalarTransport` now shares.
+The first `correct` after construction or `initialise` therefore takes
+backward's Euler row (§105.16), and a restart's first step is an Euler-row step
+(§105.17). Before this, every `correct` advanced the counter on entry, so the
+first step was already BDF2: over the two equal levels a driver seeds
+(`f0 = f00 = f`, which is Euler at `2 dt/3`), or against a zero `psi^{n-2}` when
+the levels were not seeded. Nothing else moved, because no other row reads the
+counter. Proof:
+`models::k_epsilon::tests::backward_takes_the_euler_row_on_the_first_step`.
 
 **Variable time step.** BDF2 with non-constant `dt` is not the constant-`dt`
 formula. With `r = dt_n / dt_{n-1}`:
@@ -1544,7 +1612,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`), `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7) |
 | GAMG sub-entries `smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `cacheAgglomeration`, `precision`, `mergeLevels`, `agglomerator` (`src/io/case.rs`, `read_gamg_controls`; JSONC `numerics.solvers[].gamg`, §141.7, §141.12) | `Chebyshev`, `l1Jacobi`, `Jacobi`; whole-number counts (sweeps `>= 0` with a non-zero sum, the other two `>= 1`); a Switch; `precision` `native` or `single` (dictionary route only); `mergeLevels 1` | — | `GaussSeidel`, `DICGaussSeidel`, `symGaussSeidel`, `nonBlockingGaussSeidel`, `DIC`, `DILU`, `FDIC` and anything else as `smoother`; `mergeLevels` other than 1; every `agglomerator`; a malformed count or switch, a `precision` other than `native`/`single` (not downgradable); in JSONC `mergeLevels`/`agglomerator`/`precision` as unknown keys and a `gamg` block on a rule naming no GAMG | Chebyshev; `mergeLevels 1`; the native aggregation | `tests/gamg_case.rs`: `every_gamg_key_reaches_the_solve` (one §13.4.1 pair per key), `unsupported_gamg_values_are_refused_by_name_with_the_alternative`; `tests/amg_single.rs`: `the_gamg_precision_key_reaches_the_solve` (§141.12.1); `io::case_json::tests::a_jsonc_gamg_block_reaches_the_controls_and_its_refusals_name_the_key` |
 | CHT `numerics.solver`, `numerics.preconditioner` (`src/io/case_cht.rs`) | `PCG`, `PBiCGStab`; `DIC`, `DILU`, `diagonal`, `none` | none | `GAMG`, anything else | PCG; DIC | `io::case_cht::tests::a_preconditioner_of_none_lowers_to_none` — `none` lowered to Jacobi, **was silent**; `io::case_cht::tests::two_cases_differing_only_in_the_preconditioner_produce_different_output` |
-| `ddtSchemes/default` (`src/timescheme.rs`, `DdtScheme::parse`) | `steadyState`, `Euler`, `backward`, `CrankNicolson <θ>` with θ in (0, 1], `localEuler`; a `bounded` prefix is accepted and ignored (documented) | `euler`; `LocalEuler`; `CrankNicholson` | `CoEuler`, `SLTS`, bare `bounded` (recognised, not implemented); anything else; per equation: `CrankNicolson` under implicit relaxation, `localEuler`/`CrankNicolson` on `T`, a steady scheme under DES; `CrankNicolson` on the mass-weighted §86 equation, on a decomposed equation, and in a `RasCore` solve with a relaxation factor other than 1 (§13.1); in `ofgpu-vof` everything but `Euler` — an UNPARSEABLE name **was silent** there (folded into Euler) | Euler (OpenFOAM route, `read_fv_schemes`); the JSONC route's `numerics.ddt` refusal is NOT downgradable — a stated asymmetry | `timescheme::tests`; `io::case::tests::ddt_schemes_reaches_the_controls_in_full`; `vof::tests::a_ddt_scheme_that_is_not_euler_is_refused_by_name_even_when_unparseable`; `scalar_transport::tests::crank_nicolson_refusals_name_the_setting` |
+| `ddtSchemes/default` (`src/timescheme.rs`, `DdtScheme::parse`) | `steadyState`, `Euler`, `backward`, `CrankNicolson <θ>` with θ in (0, 1], `localEuler`; a `bounded` prefix is accepted and ignored (documented) | `euler`; `LocalEuler`; `CrankNicholson` | `CoEuler`, `SLTS`, bare `bounded` (recognised, not implemented); anything else; per equation: `CrankNicolson` under implicit relaxation, `localEuler`/`CrankNicolson` on `T`, a steady scheme under DES; `CrankNicolson` on the mass-weighted §86 equation, on a decomposed equation, and in a `RasCore` solve with a relaxation factor other than 1 (§13.1); `CrankNicolson` on `U` with a relaxation factor other than 1 at the solve, on a routed or decomposed momentum equation, or on a moving mesh (§13.1); in `ofgpu-vof` everything but `Euler` — an UNPARSEABLE name **was silent** there (folded into Euler) | Euler (OpenFOAM route, `read_fv_schemes`); the JSONC route's `numerics.ddt` refusal is NOT downgradable — a stated asymmetry | `timescheme::tests`; `io::case::tests::ddt_schemes_reaches_the_controls_in_full`; `vof::tests::a_ddt_scheme_that_is_not_euler_is_refused_by_name_even_when_unparseable`; `scalar_transport::tests::crank_nicolson_refusals_name_the_setting`; `momentum::tests::crank_nicolson_on_momentum_refuses_what_it_cannot_weight` |
 | `divSchemes/<key>` (`src/io/schemes.rs`, `parse_div`) | the fifteen names of `DIV_AVAILABLE`, `Gauss` integration only, `bounded` prefix honoured (refused in `ofgpu-vof`, §20.3); coefficients `limitedLinear`/`Sweby <β>` in [1, 2] (§7), `Gamma <β_m>` in [0.1, 0.5] (§11.6), `blended`/`linearUpwindBlended <γ>` in [0, 1] (§11.5); `linearUpwind grad(U)`'s trailing word is accepted and ignored (DESIGN, the field's own `gradSchemes` entry is used) | case variants (`quick`, `vanleer`, `minmod`, `superbee`, `muscl`, `gamma`, `sweby`) | the nineteen names of `DIV_KNOWN_UNIMPLEMENTED` (recognised, not implemented) and anything else; a non-`Gauss` integration; a missing coefficient; a coefficient outside its range — **was silent** (clamped in `fv.rs` with no message) | `Gauss upwind`; for a coefficient, the clamped value | `io::schemes::tests` (`every_limiter_of_section_7_is_reachable_by_name`, `an_unimplemented_scheme_is_an_error_naming_it_and_the_menu`, `a_scheme_coefficient_outside_its_range_is_refused_by_name`, `permissive_takes_the_clamped_coefficient`); every driver's `divSchemes` knobs |
 | `gradSchemes`, `snGradSchemes`, `laplacianSchemes`, `interpolationSchemes` | `GRAD_AVAILABLE` (Gauss linear, leastSquares, cell/faceLimited with Barth–Jespersen or Venkatakrishnan); `SNGRAD_AVAILABLE` (corrected, skewCorrected, uncorrected, limited <α>); `Gauss linear <snGrad>`; `linear` | `orthogonal` → uncorrected; bare `cellLimited` = Barth–Jespersen (DESIGN) | `GRAD_KNOWN_UNIMPLEMENTED`, `SNGRAD_KNOWN_UNIMPLEMENTED`, a non-`linear` laplacian interpolation, anything else | `Gauss linear`; `corrected`; `linear` | `io::schemes::tests::{grad_schemes_parse, sn_grad_schemes_parse, laplacian_yields_its_sn_grad_half, interpolation_is_read_rather_than_discarded}` |
 | `momentumTransport/simulationType`, `RAS/model`, `LES/model`, `DES/model`, `delta` (`src/models/registry.rs`) | `laminar`, `RAS`, `LES`, `DES`/`DDES`/`IDDES`; the models of `REGISTRY`, `HYBRID_REGISTRY`, `LES_REGISTRY`; the deltas of `DELTA_NAMES` and `HYBRID_DELTA_NAMES` | `RASModel`; case variants of every model name (`KEpsilon`, `RNGKEpsilon`, `KOmegaSST`, `SpalartAllmarras`, `smagorinsky`, `Wale`) | `kOmegaSSTSAS`, `kEpsilonPhitF`, `v2f`, `LRR`, `SSG` (each with its reason); `kEqn`, `dynamicKEqn`, `dynamicLagrangian`, `DeardorffDiffStress`, `Vreman`; an LES model under `RAS`, a hybrid model whose `simulationType` disagrees, a stray `LES {}`/`RAS {}` block; a delta not in the list; anything else | laminar (`nu_t = 0`) | `models::registry::tests` (seventy-five); every driver's `RAS/model` knob |
@@ -33510,7 +33578,9 @@ then: `ofgpu-lowmach` still called `Energy::advance_time_step` and
 `GasState::advance_time_levels` on every transient step (§105.17 has since
 moved both, with `T`'s own rotation, to the second step on), `ofgpu-plume`
 has no such call (its equations are Euler), and no library loop, kernel or
-solver control moved.
+solver control moved. The RAS models and `ScalarTransport` follow the same rule
+inside their own `correct`: the counter reads 0 during the first call after
+construction or `initialise` (§13.3, T20-TS-01 and T20-TS-02).
 
 Gate 105-D is `ofgpu-lowmach`'s test
 `gate_105d_backward_starts_from_the_euler_row_and_the_stroke_is_second_order`:

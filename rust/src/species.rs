@@ -798,6 +798,22 @@ impl<'m> Species<'m> {
         Ok(())
     }
 
+    /// SPEC-LIT 13.3 (T20-TS-02): open every solved member's next time step
+    /// now ([`ScalarTransport::begin_time_step`]), for a caller that must
+    /// read the opening levels before the solve - lowmach's mixture density
+    /// (SPEC-LIT 133.10) reads the species' old levels before they are
+    /// solved. The next correct of each member uses that opening. The inert
+    /// field is not rotated: it is closed from the solved ones.
+    pub fn begin_time_step(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.m.n_cells == 0 {
+            return Ok(());
+        }
+        for st in &mut self.solved {
+            st.begin_time_step(gpu)?;
+        }
+        Ok(())
+    }
+
     // ---- one step ---------------------------------------------------------
 
     /// Solve every species, bound it, and close the inert one.

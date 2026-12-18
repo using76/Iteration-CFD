@@ -477,10 +477,7 @@ fn lowmach_reacting_case_equals_library() {
             e.advance_time_levels(&g).expect("T levels");
             e.advance_time_step(dt_s);
             gas.advance_time_levels();
-            for i in 0..ns {
-                field_ops::advance_time_levels(&g, &fk, sp.get_mut(i).expect("solved").field_mut())
-                    .expect("Y levels");
-            }
+            sp.begin_time_step(&g).expect("Y levels");
         }
         e.advance_lumped_masses(&g).expect("lumps");
         update_inlet_outlet_scalar(&g, &fk, e.field_mut(), &phi0).expect("T inletOutlet");

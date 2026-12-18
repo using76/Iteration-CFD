@@ -245,6 +245,9 @@ impl<'m> KOmega<'m> {
         self.correct_nut(gpu, flow)?;
         self.core.store_k_prev(gpu, &self.k.f)?;
 
+        // SPEC-LIT 105.17 (T20-TS-02): the next `correct` is a first step
+        // again - backward's Euler row (105.16). Host-only, no launch.
+        self.core.restart_time_steps();
         Ok(())
     }
 
@@ -283,10 +286,11 @@ impl<'m> KOmega<'m> {
         // `correct` is one time step for every driver that calls it, so this
         // is the once-per-step rotation BDF2 needs; a driver running several
         // outer correctors per step must lift it out, and the note above says
-        // what that costs.
+        // what that costs. The counter opens through `RasCore::open_time_step`,
+        // as in `k_epsilon.rs` (SPEC-LIT 105.16, T20-TS-02).
         advance_time_levels(gpu, &self.core.fld, &mut self.k)?;
         advance_time_levels(gpu, &self.core.fld, &mut self.omega)?;
-        self.core.ddt.advance(ctrl.delta_t);
+        self.core.open_time_step(ctrl.delta_t);
 
         self.core.update_flow_derived(gpu, flow)?;
 

@@ -256,6 +256,9 @@ impl<'m> KEpsilon<'m> {
         self.correct_nut(gpu, flow)?;
         self.core.store_k_prev(gpu, &self.k.f)?;
 
+        // SPEC-LIT 105.17 (T20-TS-02): the next `correct` is a first step
+        // again - backward's Euler row (105.16). Host-only, no launch.
+        self.core.restart_time_steps();
         Ok(())
     }
 
@@ -300,10 +303,13 @@ impl<'m> KEpsilon<'m> {
         // `correct` is one time step for every driver that calls it, so this
         // is the once-per-step rotation BDF2 needs; a driver running several
         // outer correctors per step must lift it out, and the note above says
-        // what that costs.
+        // what that costs. The ddt counter opens through
+        // `RasCore::open_time_step` (T20-TS-02): it reads 0 during the first
+        // call after construction, so that step takes backward's Euler row
+        // (SPEC-LIT 105.16), and `initialise` restarts it (105.17).
         advance_time_levels(gpu, &self.core.fld, &mut self.k)?;
         advance_time_levels(gpu, &self.core.fld, &mut self.epsilon)?;
-        self.core.ddt.advance(ctrl.delta_t);
+        self.core.open_time_step(ctrl.delta_t);
 
         // 2. grad U, G and div u. G uses the PREVIOUS nu_t, which is the
         //    eddy viscosity the momentum equation was solved with.
@@ -1106,5 +1112,184 @@ mod tests {
         }
 
         Ok(())
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 13.3, 105.16, 105.17 (T20-TS-02): the model's own time step
+    // ----------------------------------------------------------------------
+
+    const STEP_DT: Scalar = 1.0 / 16.0;
+
+    /// `quiet_box` decay at `dt = 1/16` under `ddt`, `k = eps = 1` written to
+    /// `f` (and to `f0`/`f00` when `seed_old`, as `setup_scalar_field` does
+    /// for a driver), then `initialise`.
+    fn step_model<'m>(
+        gpu: &Gpu,
+        hm: &HostMesh,
+        mesh: &'m GpuMesh,
+        flow: &FlowState,
+        ddt: crate::timescheme::DdtScheme,
+        seed_old: bool,
+    ) -> Result<KEpsilon<'m>> {
+        let no_walls = crate::field_setup::WallFaces::none(hm.n_boundary_faces);
+        let no_roughness = crate::field_setup::NutRoughness::none(hm.n_boundary_faces);
+        let ctrl = TurbulenceControls { ddt, ..decay_controls(STEP_DT) };
+        let mut model = KEpsilon::new(
+            gpu,
+            hm,
+            mesh,
+            KEpsilonCoeffs::default(),
+            ctrl,
+            WallFunctionCoeffs::default(),
+            &no_walls,
+            &no_roughness,
+        )?;
+        let one = vec![1.0 as Scalar; hm.n_cells];
+        for which in 0..2 {
+            let f = if which == 0 { model.k_mut() } else { model.epsilon_mut() };
+            gpu.write(&mut f.f, &one)?;
+            if seed_old {
+                gpu.write(&mut f.f0, &one)?;
+                gpu.write(&mut f.f00, &one)?;
+            }
+        }
+        model.initialise(gpu, flow)?;
+        Ok(model)
+    }
+
+    /// Every cell of `k` and `epsilon` is `(k, eps)` to the house tolerance,
+    /// and equal to cell 0 (the homogeneity premise of the decay test).
+    fn assert_uniform(gpu: &Gpu, model: &KEpsilon, k: f64, eps: f64, what: &str) -> Result<()> {
+        for (name, f, want) in [("k", &model.k().f, k), ("epsilon", &model.epsilon().f, eps)] {
+            let got = gpu.download(f)?;
+            let c0 = f64::from(got[0]);
+            for (i, &v) in got.iter().enumerate() {
+                let v = f64::from(v);
+                assert!(
+                    (v - c0).abs() <= crate::precision::roundoff_tol(1e-12) * c0.abs(),
+                    "{what}: {name} in cell {i} is {v}, cell 0 holds {c0}"
+                );
+                assert!(
+                    (v - want).abs() < crate::precision::roundoff_tol(1e-9) * (1.0 + want.abs()),
+                    "{what}: {name} in cell {i} is {v}, the reference says {want}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The host reference of the uniform decay (no transport, no production):
+    /// eps with `sp = c2 eps^{n-1}/k^{n-1}`, then k with `sp = eps^n/k^{n-1}`.
+    /// `Backward`: the Euler row on the first step (SPEC-LIT 105.16) and BDF2
+    /// at a step ratio of 1 after it. `CrankNicolson(theta)`:
+    /// `x^n = x^{n-1} (1/dt - (1 - theta) a)/(1/dt + theta a)`. `Euler`:
+    /// `x^n = x^{n-1}/(1 + a dt)`.
+    fn decay_reference(scheme: crate::timescheme::DdtScheme, steps: usize) -> (f64, f64) {
+        use crate::timescheme::DdtScheme;
+        let c2 = f64::from(KEpsilonCoeffs::default().c2);
+        let dt = f64::from(STEP_DT);
+        // One implicit row: `x_new` from the last two levels and the sink rate.
+        let row = |m: usize, x: f64, x_old: f64, a: f64| -> f64 {
+            match scheme {
+                DdtScheme::Backward if m > 0 => (2.0 * x - 0.5 * x_old) / (1.5 + a * dt),
+                DdtScheme::CrankNicolson(th) => {
+                    let th = f64::from(th);
+                    x * (1.0 / dt - (1.0 - th) * a) / (1.0 / dt + th * a)
+                }
+                _ => x / (1.0 + a * dt),
+            }
+        };
+        let (mut k, mut eps) = (1.0_f64, 1.0_f64);
+        let (mut k_old, mut eps_old) = (1.0_f64, 1.0_f64);
+        for m in 0..steps {
+            let e = row(m, eps, eps_old, c2 * eps / k);
+            let kn = row(m, k, k_old, e / k);
+            (k_old, eps_old, k, eps) = (k, eps, kn, e);
+        }
+        (k, eps)
+    }
+
+    /// **T20-TS-02 (T-KE1).** Under `backward` a RAS model's first step
+    /// after construction or `initialise` is the Euler row (SPEC-LIT 105.16,
+    /// 105.17), the counter opening through `RasCore::open_time_step`. Before
+    /// it, the counter was already 1 during the first `correct`, and the
+    /// first step was BDF2 over the two equal seeded levels.
+    #[test]
+    fn backward_takes_the_euler_row_on_the_first_step() -> Result<()> {
+        let Some(gpu) = gpu() else { return Ok(()) };
+        let hm = quiet_box();
+        let mesh = GpuMesh::upload(&gpu, &hm)?;
+        let u = GpuVectorField::zeros(&gpu, &mesh, "U")?;
+        let phi = GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi")?;
+        let flow = FlowState::new(&u, &phi, 1e-3);
+        let backward = crate::timescheme::DdtScheme::Backward;
+        let mut model = step_model(&gpu, &hm, &mesh, &flow, backward, true)?;
+
+        let (k1, e1) = decay_reference(backward, 1);
+        let (k16, e16) = decay_reference(backward, 16);
+        if !cfg!(feature = "single") {
+            for (got, want, what) in [
+                (k1, 0.94714587737843559, "k after 1"),
+                (e1, 0.89285714285714279, "eps after 1"),
+                (k16, 0.52133756136936482, "k after 16"),
+                (e16, 0.25420767221241186, "eps after 16"),
+            ] {
+                assert!((got - want).abs() < 1e-12, "{what}: {got} against the supervisor's {want}");
+            }
+        }
+
+        assert_eq!(model.core.ddt.state.step, 0, "after initialise");
+        model.correct(&gpu, &flow)?;
+        assert_eq!(model.core.ddt.state.step, 0, "after correct #1");
+        assert_uniform(&gpu, &model, k1, e1, "backward, step 1 (the Euler row)")?;
+        model.correct(&gpu, &flow)?;
+        assert_eq!(model.core.ddt.state.step, 1, "after correct #2");
+        for _ in 2..16 {
+            model.correct(&gpu, &flow)?;
+        }
+        assert_eq!(model.core.ddt.state.step, 15, "after correct #16");
+        assert_uniform(&gpu, &model, k16, e16, "backward, step 16")?;
+
+        model.initialise(&gpu, &flow)?;
+        assert_eq!(model.core.ddt.state.step, 0, "after the second initialise");
+        model.correct(&gpu, &flow)?;
+        assert_eq!(model.core.ddt.state.step, 0, "after the first correct of the restart");
+        Ok(())
+    }
+
+    /// **T20-TS-02 (T-KE2).** `CrankNicolson 0.5` through a RAS model, end to
+    /// end (TS-01's `RasCore` path): the uniform decay is theta-weighted,
+    /// `x^n = x^{n-1} (1/dt - a/2)/(1/dt + a/2)`, and not the Euler decay.
+    #[test]
+    fn crank_nicolson_weights_the_homogeneous_decay_by_theta() -> Result<()> {
+        let Some(gpu) = gpu() else { return Ok(()) };
+        let hm = quiet_box();
+        let mesh = GpuMesh::upload(&gpu, &hm)?;
+        let u = GpuVectorField::zeros(&gpu, &mesh, "U")?;
+        let phi = GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi")?;
+        let flow = FlowState::new(&u, &phi, 1e-3);
+        let cn = crate::timescheme::DdtScheme::CrankNicolson(0.5);
+        let mut model = step_model(&gpu, &hm, &mesh, &flow, cn, false)?;
+        let (k16, e16) = decay_reference(cn, 16);
+        let (ke, ee) = decay_reference(crate::timescheme::DdtScheme::Euler, 16);
+        if !cfg!(feature = "single") {
+            for (got, want, what) in [
+                (k16, 0.52588953886709566, "CN k after 16"),
+                (e16, 0.25979989112251944, "CN eps after 16"),
+                (ke, 0.52539785775977776, "Euler k after 16"),
+                (ee, 0.26814197998434575, "Euler eps after 16"),
+            ] {
+                assert!((got - want).abs() < 1e-12, "{what}: {got} against the supervisor's {want}");
+            }
+        }
+        // The Euler control: 4.9e-4 and 8.3e-3 away.
+        assert!(
+            (k16 - ke).abs() > 4.0e-4 && (e16 - ee).abs() > 8.0e-3,
+            "CN ({k16}, {e16}) and Euler ({ke}, {ee}) do not separate"
+        );
+        for _ in 0..16 {
+            model.correct(&gpu, &flow)?;
+        }
+        assert_uniform(&gpu, &model, k16, e16, "CrankNicolson 0.5, step 16")
     }
 }

@@ -737,6 +737,13 @@ impl<'m> Simple<'m> {
                         .to_string(),
                 ));
             }
+            // SPEC-LIT 13.1 (T20-TS-02): the scheme cannot change after
+            // `Simple::new`, so this one check covers every outer iteration.
+            if matches!(self.momentum.ddt.scheme, DdtScheme::CrankNicolson(_)) {
+                return Err(Error::Config(
+                    crate::momentum::CN_DECOMPOSED_MOMENTUM.to_string(),
+                ));
+            }
         }
         self.exchange = x;
         Ok(())

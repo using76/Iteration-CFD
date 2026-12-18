@@ -1758,6 +1758,12 @@ pub struct RasCore<'m> {
     /// allocates exactly what it did and SPEC-LIT §81's "no per-iteration
     /// allocation" holds.
     theta_scratch: Option<DevBuf<Scalar>>,
+
+    /// SPEC-LIT 13.3 (T20-TS-02): has [`Self::open_time_step`] opened a
+    /// step since construction or the last [`Self::restart_time_steps`]?
+    /// The next opening advances the ddt counter exactly when this is set,
+    /// so the counter reads `k` during the k-th opened step (k = 0, 1, ...).
+    step_opened: bool,
 }
 
 impl<'m> RasCore<'m> {
@@ -1872,7 +1878,29 @@ impl<'m> RasCore<'m> {
             n_proc_faces: 0,
             r_sigma_halo: None,
             theta_scratch,
+            step_opened: false,
         })
+    }
+
+    /// SPEC-LIT 13.3, 105.16 (T20-TS-02): open one time step of the ddt
+    /// counter. Closes the step the previous opening took (`advance(dt)`)
+    /// when there was one, then records that a step is open; the first
+    /// opening after construction or [`Self::restart_time_steps`] therefore
+    /// leaves the counter at 0, and `backward` takes its Euler row. Host-only:
+    /// it launches nothing, and rotates no field level (the caller does).
+    pub fn open_time_step(&mut self, dt: Scalar) {
+        if self.step_opened {
+            self.ddt.advance(dt);
+        }
+        self.step_opened = true;
+    }
+
+    /// SPEC-LIT 105.17 (T20-TS-02): the next [`Self::open_time_step`] is a
+    /// first step again - the counter returns to 0 at the current `dt` and
+    /// no step counts as opened. Host-only.
+    pub fn restart_time_steps(&mut self) {
+        self.ddt.state = crate::timescheme::TimeState::new(self.ddt.state.dt);
+        self.step_opened = false;
     }
 
     /// `nu_t = 0` everywhere, boundary faces included, and the Robin triple
