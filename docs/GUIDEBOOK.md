@@ -731,6 +731,7 @@ python tools\mesh\fluent_check.py tester_ours.msh tester_tet_geometry.json
 | `LaunderSharmaKE` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 | `kOmega` | `ofgpu-k-omega` |
 | `kOmega2006` | `ofgpu-lowmach` 또는 `ofgpu-buoyant`(중력 0) |
+| LES (Smagorinsky, WALE, Deardorff, Vreman, Sigma) | ofgpu-buoyant 또는 ofgpu-lowmach |
 | `kOmegaSST` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 | `kOmegaSSTLM`, `kOmegaSSTGamma` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 

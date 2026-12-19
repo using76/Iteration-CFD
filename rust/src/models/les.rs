@@ -4,7 +4,8 @@
 // Enquiries: simul@msimul.com
 // See LICENSE at the repository root.
 
-//! The three subgrid-scale models of SPEC-LIT §6.5.
+//! The algebraic subgrid-scale models: the three of SPEC-LIT §6.5, and
+//! Vreman's and Sigma (SPEC-LIT §162, T20-TRB-04a).
 //!
 //! Written from:
 //!   Smagorinsky, *Mon. Weather Rev.* 91 (1963) 99-164
@@ -17,8 +18,11 @@
 //!   Lilly, in *Proc. IBM Sci. Comput. Symp. Environ. Sci.* (1967) - the value
 //!     of `C_s` that the inertial-range argument gives, and why the wall-bounded
 //!     value is lower
-//!   ofgpu `SPEC-LIT.md` §6.5 for the models and §16 for the filter width they
-//!     share, which lives in [`crate::les`]
+//!   Vreman, *Phys. Fluids* 16 (2004) 3670-3681, and Nicoud, Baya Toda,
+//!     Cabrit, Bose & Lee, *Phys. Fluids* 23 (2011) 085106 (Sigma) - cited,
+//!     not read; SPEC-LIT §162 states the equations and constants used
+//!   ofgpu `SPEC-LIT.md` §6.5 and §162 for the models and §16 for the filter
+//!     width they share, which lives in [`crate::les`]
 //! No GPL-licensed source was consulted.
 //!
 //! # Acknowledgement
@@ -63,7 +67,8 @@ use crate::field::{GpuScalarField, GpuVectorField};
 use crate::field_ops::{correct_boundary_conditions, FieldKernels};
 use crate::fv::{fvc_grad_vector, FvKernels};
 use crate::les::{
-    nut_deardorff, nut_smagorinsky, nut_wale, test_filter, DeltaSpec, LesDelta, LesKernels,
+    nut_deardorff, nut_sigma, nut_smagorinsky, nut_vreman, nut_wale, test_filter, DeltaSpec,
+    LesDelta, LesKernels, LesSgsKernels,
 };
 use crate::mesh::{GpuMesh, HostMesh};
 use crate::turbulence::{nut_boundary, strain_rate_mag, FlowState, TurbKernels, TurbulenceControls};
@@ -80,6 +85,12 @@ pub enum LesModel {
     Wale,
     /// Deardorff (1980), in FDS's algebraic form.
     Deardorff,
+    /// Vreman (2004): `nu_t = c Delta² sqrt(B/aa)`, zero in a pure shear and
+    /// O(y) at a no-slip wall - SPEC-LIT §162.1.
+    Vreman,
+    /// Nicoud et al. (2011): `nu_t = (C_sigma Delta)² D` from the singular
+    /// values of `grad U`, O(y³) at a no-slip wall - SPEC-LIT §162.2.
+    Sigma,
 }
 
 impl LesModel {
@@ -89,6 +100,8 @@ impl LesModel {
             Self::Smagorinsky => "Smagorinsky",
             Self::Wale => "WALE",
             Self::Deardorff => "Deardorff",
+            Self::Vreman => "Vreman",
+            Self::Sigma => "Sigma",
         }
     }
 
@@ -99,7 +112,8 @@ impl LesModel {
     /// stress goes like `y³`, which is what van Driest damping (§16.4) is for.
     /// WALE does not, by construction. Deardorff's estimate inherits whatever
     /// the resolved velocity difference does, which vanishes at a wall because
-    /// the velocity does. Reported rather than enforced, so a driver can say
+    /// the velocity does. Vreman's goes like `y` and Sigma's like `y³`
+    /// (SPEC-LIT §162.3), so neither asks. Reported rather than enforced, so a driver can say
     /// so in its log instead of a user finding out from a profile.
     pub fn wants_van_driest(self) -> bool {
         matches!(self, Self::Smagorinsky)
@@ -123,6 +137,12 @@ pub struct LesCoeffs {
     pub cw: Scalar,
     /// Deardorff's `C_D`, 0.1 - the value FDS uses (`C_DEARDORFF`).
     pub cd: Scalar,
+    /// Vreman's `c`, 0.07 (case key `Cv`) - Vreman (2004)'s `c ≈ 2.5 C_s²`,
+    /// 0.0706 at this solver's `C_s` 0.168; SPEC-LIT §162.1.
+    pub cv: Scalar,
+    /// Sigma's `C_sigma`, 1.35 (case key `Csigma`) - Nicoud et al. (2011);
+    /// SPEC-LIT §162.2.
+    pub csigma: Scalar,
 }
 
 impl Default for LesCoeffs {
@@ -131,6 +151,8 @@ impl Default for LesCoeffs {
             cs: 0.168,
             cw: 0.325,
             cd: 0.1,
+            cv: 0.07,
+            csigma: 1.35,
         }
     }
 }
@@ -155,6 +177,10 @@ pub struct Les<'m> {
     /// borrow the kernels and the field it writes at the same time, which a
     /// reach-through accessor on `delta` would not allow.
     les: LesKernels,
+    /// `cuda/les_sgs.cu`'s entry points (SPEC-LIT §162) - `Some` only for
+    /// Vreman and Sigma, so an existing model's construction loads nothing
+    /// new.
+    sgs: Option<LesSgsKernels>,
 
     /// The Werner-Wengle LES wall model of SPEC-LIT §30.1, on whichever faces
     /// `nut`'s OWN patch type asked for one and nothing else's (SPEC-LIT
@@ -220,7 +246,13 @@ impl<'m> Les<'m> {
                 )));
             }
         }
-        for (name, v) in [("Cs", coeffs.cs), ("Cw", coeffs.cw), ("Cd", coeffs.cd)] {
+        for (name, v) in [
+            ("Cs", coeffs.cs),
+            ("Cw", coeffs.cw),
+            ("Cd", coeffs.cd),
+            ("Cv", coeffs.cv),
+            ("Csigma", coeffs.csigma),
+        ] {
             if !(v >= 0.0) || !v.is_finite() {
                 return Err(Error::Config(format!(
                     "LES: {name} = {v}; a model constant must be finite and \
@@ -247,6 +279,10 @@ impl<'m> Les<'m> {
             fld,
             turb: TurbKernels::new(gpu)?,
             les: LesKernels::new(gpu)?,
+            sgs: match model {
+                LesModel::Vreman | LesModel::Sigma => Some(LesSgsKernels::new(gpu)?),
+                LesModel::Smagorinsky | LesModel::Wale | LesModel::Deardorff => None,
+            },
 
             // `wall_faces.nut` is `nut`'s OWN patch type test - SPEC-LIT
             // §30.1/§15.5 - populated by `les_nut_wall_faces`, which reads
@@ -396,6 +432,26 @@ impl<'m> Les<'m> {
                     n,
                 )?;
             }
+            LesModel::Vreman => nut_vreman(
+                gpu,
+                self.sgs.as_ref().ok_or_else(Self::no_sgs)?,
+                &mut self.nut.f,
+                &self.grad_u,
+                self.delta.delta(),
+                self.coeffs.cv,
+                nut_max,
+                n,
+            )?,
+            LesModel::Sigma => nut_sigma(
+                gpu,
+                self.sgs.as_ref().ok_or_else(Self::no_sgs)?,
+                &mut self.nut.f,
+                &self.grad_u,
+                self.delta.delta(),
+                self.coeffs.csigma,
+                nut_max,
+                n,
+            )?,
         }
 
         // Zero-gradient everywhere the model owns the face, then the wall
@@ -407,6 +463,17 @@ impl<'m> Les<'m> {
         nut_boundary(gpu, &self.turb, &mut self.nut, self.mesh)?;
 
         Ok(())
+    }
+
+    /// A Vreman or Sigma `Les` without `cuda/les_sgs.cu`'s kernels: an
+    /// internal error, since [`Self::new`] resolves them for exactly those
+    /// two models.
+    fn no_sgs() -> Error {
+        Error::Config(
+            "Les::correct: a Vreman or Sigma model has no les_sgs kernels - an \
+             internal error in Les::new, not a setting a case file can fix"
+                .to_string(),
+        )
     }
 
     /// The Werner-Wengle wall-function pass (SPEC-LIT §30.1), for a driver
@@ -995,6 +1062,127 @@ mod tests {
         assert!((c.cw - 0.325).abs() < 1e-15);
         assert!((c.cd - 0.1).abs() < 1e-15);
         assert!((0.1..=0.2).contains(&c.cs), "Cs = {} is outside SPEC-LIT §6.5's range", c.cs);
+    }
+
+    // ----------------------------------------------------------------------
+    //  Vreman and Sigma - SPEC-LIT §162 (T20-TRB-04a)
+    // ----------------------------------------------------------------------
+
+    /// T-A1: the two published constants, and Vreman's c = 2.5 C_s² against
+    /// this solver's own Lilly C_s (2.5 * 0.168² = 0.0706).
+    #[test]
+    fn vreman_and_sigma_constants_and_the_smagorinsky_identity() {
+        let c = LesCoeffs::default();
+        assert_eq!(c.cv, 0.07 as Scalar);
+        assert_eq!(c.csigma, 1.35 as Scalar);
+        let cs = f64::from(c.cs);
+        let cv = f64::from(c.cv);
+        let r = (cv - 2.5 * cs * cs).abs() / cv;
+        println!("T-A1: 2.5 Cs² = {:.6}, Cv = {cv}, rel {r:.4e}", 2.5 * cs * cs);
+        assert!(r <= 0.01, "Cv {cv} against 2.5 Cs² {}", 2.5 * cs * cs);
+    }
+
+    /// The SPEC-LIT 162.2 floor of the closed-form singular values.
+    fn sqrt_eps_floor() -> f64 {
+        if cfg!(feature = "single") {
+            3e-3
+        } else {
+            1e-6
+        }
+    }
+
+    /// A unit block of 4³ cells, every patch a plain `patch`.
+    fn plain_box() -> HostMesh {
+        use crate::blockgen::{build_mesh, BlockSpec, GradedAxis};
+        let ax = || GradedAxis { lo: 0.0, hi: 1.0, n: 4, expansion: 1.0, two_sided: false };
+        build_mesh(&BlockSpec {
+            x: ax(),
+            y: ax(),
+            z: ax(),
+            patch_type: ["patch", "patch", "patch", "patch", "patch", "patch"].map(String::from),
+            ..Default::default()
+        })
+        .expect("the 4^3 block")
+    }
+
+    /// T-A5: through `Les::correct` on uniform gradients, the closed forms
+    /// of T-A2 and its zero classes.
+    #[test]
+    fn vreman_and_sigma_are_the_closed_forms_on_uniform_gradients() -> Result<()> {
+        let Some(gpu) = gpu() else {
+            return Ok(());
+        };
+        let hm = plain_box();
+        let mesh = GpuMesh::upload(&gpu, &hm)?;
+        let co = LesCoeffs::default();
+        let (cv, cs) = (f64::from(co.cv), f64::from(co.csigma));
+        let tol = crate::precision::roundoff_tol(1e-12);
+        let floor = sqrt_eps_floor();
+        let (s, a_d, a_e) = (4.0, 1.5, 0.7);
+
+        // (row, U, Vreman's closed form / Delta², Sigma's / (C_sigma Delta)²
+        // or None for a zero class with its sigma1).
+        type Row = (&'static str, fn(Vec3) -> Vec3, f64, Option<f64>, f64);
+        let rows: [Row; 5] = [
+            ("(a) diag(3,-1,-2)", |c| Vec3::new(3.0 * c.x, -c.y, -2.0 * c.z), (49.0_f64 / 14.0).sqrt(), Some(1.0 / 9.0), 3.0),
+            ("(b) pure shear", |c| Vec3::new(4.0 * c.y, 0.0, 0.0), 0.0, None, 4.0),
+            ("(c) solid rotation", |c| Vec3::new(-2.0 * c.y, 2.0 * c.x, 0.0), 2.0 / 2.0_f64.sqrt(), None, 2.0),
+            ("(d) axisymmetric", |c| Vec3::new(3.0 * c.x, -1.5 * c.y, -1.5 * c.z), a_d * 1.5_f64.sqrt(), None, 2.0 * a_d),
+            ("(e) isotropic", |c| Vec3::new(0.7 * c.x, 0.7 * c.y, 0.7 * c.z), a_e, None, a_e),
+        ];
+        for (row, f, vrem, sig, s1) in rows {
+            let (v, _, delta) = run(&gpu, &hm, &mesh, LesModel::Vreman, DeltaSpec::default(), f)?;
+            let (g, _, _) = run(&gpu, &hm, &mesh, LesModel::Sigma, DeltaSpec::default(), f)?;
+            let (mut wv, mut wg) = (0.0_f64, 0.0_f64);
+            for c in 0..hm.n_cells {
+                let d = f64::from(delta[c]);
+                let (vc, gc) = (f64::from(v[c]), f64::from(g[c]));
+                if vrem > 0.0 {
+                    let want = cv * d * d * vrem;
+                    wv = wv.max((vc - want).abs() / (tol * want));
+                } else {
+                    wv = wv.max(vc.abs() / (tol * cv * d * d * s));
+                }
+                if let Some(k) = sig {
+                    let want = cs * d * cs * d * k;
+                    wg = wg.max((gc - want).abs() / (tol * want));
+                } else {
+                    wg = wg.max(gc.abs() / (floor * cs * d * cs * d * s1));
+                }
+            }
+            println!("T-A5 {row}: Vreman worst ratio {wv:.3e}, Sigma worst ratio {wg:.3e}");
+            assert!(wv <= 1.0, "{row}: Vreman ratio {wv:e}");
+            assert!(wg <= 1.0, "{row}: Sigma ratio {wg:e}");
+        }
+        Ok(())
+    }
+
+    /// T-A6: a uniform flow gives the two new models no eddy viscosity, to
+    /// the floor the Green-Gauss round-off and SPEC-LIT 162.2 leave.
+    #[test]
+    fn a_uniform_flow_gives_vreman_and_sigma_no_eddy_viscosity() -> Result<()> {
+        let Some(gpu) = gpu() else {
+            return Ok(());
+        };
+        let h: Scalar = 0.2;
+        let hm = flat_box(5, h);
+        let mesh = GpuMesh::upload(&gpu, &hm)?;
+        let co = LesCoeffs::default();
+        let speed = (1.7_f64 * 1.7 + 0.3 * 0.3).sqrt();
+        for (model, c) in [(LesModel::Vreman, f64::from(co.cv)), (LesModel::Sigma, f64::from(co.csigma).powi(2))] {
+            let (nut, _, delta) = run(&gpu, &hm, &mesh, model, DeltaSpec::default(), |_| {
+                Vec3::new(1.7, -0.3, 0.0)
+            })?;
+            let mut worst = 0.0_f64;
+            for (i, &v) in nut.iter().enumerate() {
+                let d = f64::from(delta[i]);
+                let bound = sqrt_eps_floor() * c * d * d * speed / f64::from(h);
+                worst = worst.max(f64::from(v).abs() / bound);
+                assert!(f64::from(v).abs() <= bound, "{}: cell {i} nu_t {v:e}, bound {bound:e}", model.name());
+            }
+            println!("T-A6 {}: worst nu_t / bound {worst:.3e}", model.name());
+        }
+        Ok(())
     }
 
     /// A filter-width description that mentions a stage the spec does not have

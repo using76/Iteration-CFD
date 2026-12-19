@@ -658,6 +658,9 @@ which is its reason for existing.
 uses; see `reference/fds` and the FDS Technical Reference Guide, both public
 domain.
 
+*(2026-12-19, T20-TRB-04a)* Two more algebraic subgrid models, Vreman (2004) and Sigma (Nicoud et al. 2011),
+are arms of the same `Les` type: §162.
+
 ### 6.6 Wall distance
 
 Required by SST and by several LES deltas. The Poisson approach
@@ -68150,3 +68153,141 @@ before the time loop, instead of every step; the comparison covers it.
   only; lateral correction the other way waits until the roll moves on.
 * The lateral demand is evaluated at the step's start and held over the step in body axes (the
   zero-order hold of §161.18). Version 2's limits (§161.18) stand.
+
+## 162. Vreman, Sigma and kEqn — three more subgrid models (T20-TRB-04)
+
+T20-TRB-04a (2026-12-19) adds two algebraic subgrid viscosities to the `Les` type of §6.5: Vreman (2004) and
+Sigma (Nicoud et al. 2011). They are `LesModel` arms beside Smagorinsky, WALE and Deardorff: stateless, one
+kernel each, chosen once per step outside every launch. Their kernels live in a unit of their own,
+`cuda/les_sgs.cu`, so `cuda/les.cu`'s CUBIN, and with it every existing LES kernel's SASS, is untouched by
+construction. `Les` resolves that unit only when the case names one of the two (`sgs: Option<LesSgsKernels>`).
+T20-TRB-04b adds kEqn in two further subsections, numbered 4 and 5, before the Not claimed list. `162` is the
+next free top-level number after `## 161.`.
+
+**Sources.** Vreman, A. W., *Phys. Fluids* 16 (2004) 3670-3681; Nicoud, F., Baya Toda, H., Cabrit, O.,
+Bose, S. & Lee, J., *Phys. Fluids* 23 (2011) 085106. **Both cited, not read.** Every equation and constant
+below is as the T20-TRB-04 contract states it; none was checked against the paper's own page. Where a digit
+comes from is said beside it. No Mallard or Neko source was reviewed for this unit.
+
+### 162.1 Vreman (2004)
+
+`T(i,j) = dU_j/dx_i`, the device layout, which is Vreman's `alpha_ij`. With `G = TᵀT`:
+
+```
+aa   = Σ_ij T(i,j)²                                                          (162.1)
+G_ij = Σ_m T(m,i) T(m,j)        (Vreman's beta_ij = Delta² G_ij)
+B    = G_xx G_yy − G_xy² + G_xx G_zz − G_xz² + G_yy G_zz − G_yz²              (B_beta = Delta⁴ B)
+nu_t = c Delta² sqrt(B/aa)      where aa > 0 and B > 0, else 0;   min(nu_t, nutMax)      (162.2)
+```
+
+* **Delta** is §16's width, isotropic. Vreman's per-direction `Delta_m` is not built: an unstructured cell has
+  no three spacings. That is a design choice, recorded, and an opt-in candidate.
+* **c = 0.07**, case key `Cv`. Basis: Vreman (2004)'s `c ≈ 2.5 C_s²` as the contract carries it;
+  `2.5 · 0.168² = 0.07056`, 0.80 % from 0.07 at this solver's Lilly `C_s` (§6.5). T-A1 checks it.
+* `B = 0` exactly in a pure shear (`G` has rank one), so `nu_t` vanishes there with no damping function.
+* Kernel order: `aa` row-major; `G` as xx, xy, xz, yy, yz, zz, each `Σ_m` over m = x, y, z; `B` in the term
+  order above.
+
+### 162.2 Sigma (Nicoud et al. 2011)
+
+```
+nu_t = (C_sigma Delta)² D,   D = sigma3 (sigma1 − sigma2)(sigma2 − sigma3) / sigma1²             (162.3)
+```
+
+`sigma1 ≥ sigma2 ≥ sigma3 ≥ 0` are `T`'s singular values, the square roots of `G`'s eigenvalues by the closed
+form the contract attributes to the paper's appendix:
+
+```
+I1 = tr G;  I2 = ((tr G)² − tr(G²))/2;  I3 = det G                                              (162.4)
+a1 = I1²/9 − I2/3;  a2 = I1³/27 − I1 I2/6 + I3/2
+a3 = acos(clamp(a2 / a1^{3/2}, −1, 1))/3
+lam1 = I1/3 + 2 sqrt(a1) cos(a3)
+lam2 = I1/3 − 2 sqrt(a1) cos(pi/3 + a3)
+lam3 = I1/3 − 2 sqrt(a1) cos(pi/3 − a3)
+sigma_i = sqrt(max(lam_i, 0))                                                                   (162.5)
+```
+
+* **Guards, in this order:** `a1 ≤ 0` gives three equal `sigma = sqrt(max(I1/3, 0))`, so `D = 0`;
+  `sigma1 = 0` gives `nu_t = 0`; `D = max(D, 0)`; then `min(nu_t, nutMax)`.
+* **C_sigma = 1.35**, case key `Csigma`, as the contract carries Nicoud et al. (2011); not checked against the
+  paper.
+* **The sqrt(eps) floor.** Squaring `T` makes a small singular value accurate only to about
+  `sqrt(eps) sigma1`: about 1e-8 in f64 and 2.4e-4 in f32. Sigma's "zero" classes therefore come out at that
+  floor, not at 0. It is a property of the closed form, recorded and tested (T-A4, T-A5, T-A6), not
+  corrected. Measured: the largest Sigma error seen against the floor's scale is, in f64, 2.98e-14
+  `c Delta² |T|_F` on T-A4's three meshes and 3.40e-9 `(C_sigma Delta)² sigma1` on T-A5's zero rows (the
+  axisymmetric row); in single, 6.36e-6 and 4.46e-9 (the pure-shear row).
+
+### 162.3 What the algebraic pair was checked against
+
+* **The twin** (`src/les.rs` `pub mod twin`, f64 in both builds, device layout): Vreman is the kernel's
+  expression in its order; Sigma's singular values come from a one-sided (Hestenes) Jacobi SVD of `T` itself
+  (rotations until every column pair is orthogonal to 1e-15 relative), never through `TᵀT`, so the twin is
+  independent of the closed form it checks.
+* **T-A2, the closed forms** (Delta 0.25, c 0.07, C_sigma 1.35; every non-zero value within 1e-14 relative,
+  both builds): `diag(3,−1,−2)` gives Vreman `cDelta² sqrt(49/14)` and Sigma `(C_sigma Delta)²/9`; a pure
+  shear gives Vreman exactly 0; a solid rotation gives Vreman `cDelta² · 2/√2`; `diag(2a,−a,−a)` gives
+  `cDelta² a sqrt(1.5)`; `diag(a,a,a)` gives `cDelta² a`; Sigma is at most `1e-14 (C_sigma Delta)²` times the
+  scale on the four zero classes and on 50 two-dimensional LCG tensors; on 200 LCG tensors the SVD reproduces
+  `sigma1 sigma2 sigma3 = |det T|` and `Σ sigma² = |T|_F²` to 1.735e-14 and 1.305e-15 relative (worst of 200;
+  the same in both builds, the twin being f64).
+* **T-A3, the near-wall orders** of Nicoud et al. (2011)'s table (Smagorinsky O(1), Vreman O(y), Sigma
+  O(y³)), on the no-slip, divergence-free field `u = (a1 y + a2 y² + a3 x y, −(a3 + c3) y²/2, c1 y + c2 y² +
+  c3 z y)` (a1 1.3, a2 −0.7, a3 0.4, c1 0.9, c2 0.5, c3 −0.6) at x 0.3, z 0.2, as the twin's log-log slopes
+  between y = 1e-2 and 1e-3: Smagorinsky −0.00177, Vreman 0.99898, Sigma 3.00183, and Sigma 3.00019 between
+  1e-3 and 1e-4 (bands 0, 1, 3 ± 0.02; identical in both builds). The table is cited from the contract, not
+  read.
+* **T-A4, the device row**, on a 4³ block with plain patches, `jittered_block(8, 0.25)` and a block graded 20:1
+  in y, `U = (sin(2x+y) z + y², cos(x−3z) + x y, x exp(0.3y) − z²)` with exact boundary values: per cell,
+  where the twin is well conditioned `|v_dev − v_twin| ≤ roundoff_tol(1e-12) v_twin`, and everywhere
+  `|v_dev − v_twin| ≤ F c Delta² |T|_F` (c = `Cv` or `C_sigma²`; F 1e-6 in f64, 3e-3 in single); a cap at the
+  70th percentile clips 30 %, and a second launch is bitwise the first. Well conditioned means `B/aa² ≥ 1e-4`
+  for Vreman and, for Sigma, `K = k3 + k12² + k23² ≤ 300` from the twin's singular values, with
+  `k3 = (sigma1/sigma3)²`, `k12 = sigma1²/(sigma1² − sigma2²)`, `k23 = sigma1²/(sigma2² − sigma3²)` (an
+  infinite or NaN `K` is not well conditioned). The tight tier asserts per cell in f64; under single it prints
+  each miss as `T-A4 MISSED` with `K`, `k3`, `k12`, `k23` and a summary line, and does not fail (the f32 closed
+  form). The floor tier, the ≥ 50 % share, the cap and the rerun assert in both builds.
+
+  *Basis for K (a supervisor host probe, not a test):* the closed form's relative error in `D` grows about as
+  `0.4 k3 ε` (sigma3 small), `4-5 k12² ε` (sigma1 ≈ sigma2) and `0.3-0.5 k23² ε` (sigma2 ≈ sigma3), with
+  `ε = 2^-52`; `sigma3/sigma1 ≥ 1e-2` bounds only `k3`. With `K ≤ 300`, 13 924 of 20 000 Gaussian tensors
+  qualify in f64 with worst relative error 4.733e-13 and none above 1e-12 (estimated share on the three meshes'
+  analytic field 0.67 / 0.66 / 0.70); `K ≤ 200` gave worst 2.18e-13 but a share of 0.55-0.57, and `K ≤ 1000`
+  exceeds 1e-12 (3.0e-12). The f32 closed form exceeds 1e-5 in 211 of the 13 924 (worst 1.432e-4), so single
+  still prints some misses; that is the method, recorded, and the tolerance is not loosened. The first run of
+  this test used `sigma3/sigma1 ≥ 1e-2` and missed in 7 of 792 well-conditioned cells in f64 (worst 3.199 times
+  the tolerance) and 127 of 792 in single (worst 198 times); that is why the condition changed - the tolerance
+  did not.
+
+  Measured (4³ / jittered / graded). Vreman: every cell well conditioned (64/64, 512/512, 240/240), worst tight
+  `|d|/(tol v)` 1.014e-3 / 1.884e-3 / 3.035e-3 in f64 (tol 1e-12) and 5.519e-2 / 6.549e-2 / 8.389e-2 in single
+  (tol 1e-5), worst floor ratio 3.823e-10 (f64) and 3.485e-5 (single) of F. Sigma: well conditioned 42/64,
+  345/512, 174/240 (561 of 816) in both builds; worst tight 8.061e-2 / 7.195e-2 / 2.171e-2 in f64, no miss;
+  in single 2.298 / 1.171 / 1.373, MISSED in 1 / 4 / 1 cells (6 of 561, printed, not failing); worst floor
+  ratio 2.978e-8 (f64) and 2.120e-3 (single) of F. Caps clipped 20/64, 154/512, 72/240; every rerun bitwise.
+* **T-A5** through `Les::correct` on a 4³ block with linear `U` and exact boundary values: the non-zero rows
+  within `roundoff_tol(1e-12)` of T-A2's closed forms (worst f64 4.248e-4 of the tolerance, single 1.064e-2),
+  Vreman's pure shear at most `roundoff_tol(1e-12) c Delta² s` (0 in both), Sigma's zero rows (b)-(e) at most
+  `F (C_sigma Delta)² sigma1` (worst 3.401e-3 of F in f64, 1.488e-6 in single).
+* **T-A6**, a uniform flow on `flat_box(5, 0.2)`: `nu_t ≤ F c Delta² |U|/h`; worst `nu_t`/bound f64 1.841e-11
+  (Vreman) and 1.794e-19 (Sigma), single 1.372e-6 and 1.847e-13.
+* **T-A7**, the capture gate `the_les_vreman_and_sigma_corrections_replay_bitwise`: 5 nodes, 3 replays
+  bitwise, each model.
+* **R-A1, the foreign keys** (§40.6's "read and thrown away" rule): under Vreman a case that writes `Cs`,
+  `Cw`, `Cd`, `Ck`, `Ce` or `Csigma`, under Sigma `Cs`, `Cw`, `Cd`, `Ck`, `Ce` or `Cv`, at `LES/<key>` or
+  `LES/<model>Coeffs/<key>`, is refused by name: setting `momentumTransport/LES/<key> (under `model <m>`)`,
+  available = the model's own key, note `"<key> is <owner>'s coefficient; Vreman reads Cv, its c = 2.5 C_s²
+  (SPEC-LIT 162.1), and a value read and thrown away is SPEC-LIT 40.6's failure"` (Sigma: `Sigma reads Csigma
+  (SPEC-LIT 162.2)`), fallback `"nothing - the entry is not read by this model"`. Smagorinsky, WALE and
+  Deardorff keep their lenient reads. `RAS { model Vreman; }` and `RAS { model Sigma; }` get the "needs
+  `simulationType LES;`" hint. `wants_van_driest()` is false for both (O(y), O(y³)).
+* **T-A9**, `ofgpu-lowmach` on a JSONC LES duct (`les_case_text`): 3 Euler steps each, written `nut` finite
+  and non-negative. Measured (f64): written `nut` max 2.05705e-6 (Vreman) and 3.83653e-7 (Sigma) m²/s, and the
+  log line `turbulence model: Vreman` / `Sigma`.
+
+### 162.6 Not claimed
+
+No a-posteriori LES case (a decaying-HIT or Taylor-Green run) for either model; Vreman's per-direction
+`Delta_m`; a Sigma path through an SVD on the device; a subgrid buoyancy term; dynamic procedures
+(`dynamicKEqn`, `dynamicLagrangian`); a JSONC `coeffs` route for LES. The papers' own pages were not read
+(§162 header).

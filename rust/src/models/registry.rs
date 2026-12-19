@@ -365,15 +365,17 @@ const RECOGNISED_NOT_IMPLEMENTED: &[(&str, &str)] = &[
 /// model - it is an LES model written under the RANS heading, and the fix is
 /// one line in the same file. Telling a user "ofgpu has not got Smagorinsky"
 /// when it has would send them looking for the wrong thing.
-const LES_MODEL_UNDER_RAS: &[&str] = &["Smagorinsky", "WALE", "Deardorff"];
+const LES_MODEL_UNDER_RAS: &[&str] = &["Smagorinsky", "WALE", "Deardorff", "Vreman", "Sigma"];
 
-/// LES models this solver implements - SPEC-LIT §6.5.
+/// LES models this solver implements - SPEC-LIT §6.5 and §162.
 const LES_REGISTRY: &[(&str, LesModel)] = &[
     ("Smagorinsky", LesModel::Smagorinsky),
     ("smagorinsky", LesModel::Smagorinsky),
     ("WALE", LesModel::Wale),
     ("Wale", LesModel::Wale),
     ("Deardorff", LesModel::Deardorff),
+    ("Vreman", LesModel::Vreman),
+    ("Sigma", LesModel::Sigma),
 ];
 
 /// LES models this solver recognises and has not got.
@@ -386,7 +388,6 @@ const LES_RECOGNISED_NOT_IMPLEMENTED: &[&str] = &[
     "dynamicKEqn",
     "dynamicLagrangian",
     "DeardorffDiffStress",
-    "Vreman",
 ];
 
 /// Filter widths this solver implements - SPEC-LIT §16.
@@ -455,7 +456,7 @@ pub fn available_hybrid_deltas() -> Vec<&'static str> {
 
 /// The menu a rejected `LES { model ...; }` is shown.
 pub fn available_les_models() -> Vec<&'static str> {
-    vec!["Smagorinsky", "WALE", "Deardorff"]
+    vec!["Smagorinsky", "WALE", "Deardorff", "Vreman", "Sigma"]
 }
 
 /// The menu a rejected `LES { delta ...; }` is shown.
@@ -841,6 +842,19 @@ fn select_les(c: &CaseControls, d: &FoamDict) -> Result<TurbulenceSelection> {
         }
     };
 
+    // SPEC-LIT §162.3 (T20-TRB-04a, R-A1): under the two newer models a
+    // sibling model's coefficient is refused by name; the three older ones
+    // keep their lenient reads.
+    match model {
+        LesModel::Vreman => {
+            refuse_inert_les_coefficients(d, "Vreman", &["Cv"], VREMAN_FOREIGN)?
+        }
+        LesModel::Sigma => {
+            refuse_inert_les_coefficients(d, "Sigma", &["Csigma"], SIGMA_FOREIGN)?
+        }
+        LesModel::Smagorinsky | LesModel::Wale | LesModel::Deardorff => {}
+    }
+
     // The coefficients, from `<model>Coeffs` or from the LES dict itself -
     // the same two-place lookup `io::case::model_coeff` does for RAS, so a
     // case can write either and neither is silently ignored.
@@ -849,6 +863,8 @@ fn select_les(c: &CaseControls, d: &FoamDict) -> Result<TurbulenceSelection> {
         cs: les_coeff(d, raw.as_str(), "Cs", def.cs),
         cw: les_coeff(d, raw.as_str(), "Cw", def.cw),
         cd: les_coeff(d, raw.as_str(), "Ck", les_coeff(d, raw.as_str(), "Cd", def.cd)),
+        cv: les_coeff(d, raw.as_str(), "Cv", def.cv),
+        csigma: les_coeff(d, raw.as_str(), "Csigma", def.csigma),
     };
 
     let delta = parse_delta(d, first_word(d.get_or("LES/delta", "cubeRootVol")), 0)?;
@@ -1790,6 +1806,60 @@ fn les_coeff(d: &FoamDict, model: &str, name: &str, fallback: Scalar) -> Scalar 
         return d.scalar(&b, fallback);
     }
     fallback
+}
+
+/// R-A1 (SPEC-LIT §162.3, §40.6): the keys of the other LES models, each
+/// with the note a case that writes it under Vreman is shown.
+const VREMAN_FOREIGN: &[(&str, &str)] = &[
+    ("Cs", "Cs is Smagorinsky's coefficient; Vreman reads Cv, its c = 2.5 C_s² (SPEC-LIT 162.1), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+    ("Cw", "Cw is WALE's coefficient; Vreman reads Cv, its c = 2.5 C_s² (SPEC-LIT 162.1), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+    ("Cd", "Cd is Deardorff's coefficient; Vreman reads Cv, its c = 2.5 C_s² (SPEC-LIT 162.1), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+    ("Ck", "Ck is Deardorff's and kEqn's coefficient; Vreman reads Cv, its c = 2.5 C_s² (SPEC-LIT 162.1), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+    ("Ce", "Ce is kEqn's coefficient; Vreman reads Cv, its c = 2.5 C_s² (SPEC-LIT 162.1), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+    ("Csigma", "Csigma is Sigma's coefficient; Vreman reads Cv, its c = 2.5 C_s² (SPEC-LIT 162.1), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+];
+
+/// R-A1 under Sigma.
+const SIGMA_FOREIGN: &[(&str, &str)] = &[
+    ("Cs", "Cs is Smagorinsky's coefficient; Sigma reads Csigma (SPEC-LIT 162.2), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+    ("Cw", "Cw is WALE's coefficient; Sigma reads Csigma (SPEC-LIT 162.2), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+    ("Cd", "Cd is Deardorff's coefficient; Sigma reads Csigma (SPEC-LIT 162.2), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+    ("Ck", "Ck is Deardorff's and kEqn's coefficient; Sigma reads Csigma (SPEC-LIT 162.2), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+    ("Ce", "Ce is kEqn's coefficient; Sigma reads Csigma (SPEC-LIT 162.2), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+    ("Cv", "Cv is Vreman's coefficient; Sigma reads Csigma (SPEC-LIT 162.2), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+];
+
+/// Refuse, by name, every `LES { ... }` entry that belongs to another LES
+/// model - [`refuse_inert_coefficients`]' shape with `LES/` paths (SPEC-LIT
+/// §162.3, §40.6). Both places [`les_coeff`] reads are checked:
+/// `LES/<key>` and `LES/<model>Coeffs/<key>`.
+fn refuse_inert_les_coefficients(
+    d: &FoamDict,
+    model: &str,
+    read: &[&str],
+    foreign: &[(&str, &str)],
+) -> Result<()> {
+    for (key, why) in foreign {
+        let direct = format!("LES/{key}");
+        let in_coeffs = format!("LES/{model}Coeffs/{key}");
+        if d.has(&direct) || d.has(&in_coeffs) {
+            let value = d
+                .get(&direct)
+                .or_else(|| d.get(&in_coeffs))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            unsupported_note::<()>(
+                &format!("momentumTransport/LES/{key} (under `model {model}`)"),
+                &value,
+                read,
+                why,
+                "nothing - the entry is not read by this model",
+                (),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// The filter width named by `name`, recursively - SPEC-LIT §16.
@@ -4222,6 +4292,8 @@ mod tests {
             ("Smagorinsky", LesModel::Smagorinsky),
             ("WALE", LesModel::Wale),
             ("Deardorff", LesModel::Deardorff),
+            ("Vreman", LesModel::Vreman),
+            ("Sigma", LesModel::Sigma),
         ] {
             for extra in ["", " turbulence off;"] {
                 let src = format!("simulationType LES; LES {{ model {name};{extra} }}");
@@ -4248,6 +4320,8 @@ mod tests {
             ("Smagorinsky", LesModel::Smagorinsky),
             ("WALE", LesModel::Wale),
             ("Deardorff", LesModel::Deardorff),
+            ("Vreman", LesModel::Vreman),
+            ("Sigma", LesModel::Sigma),
         ] {
             let s = select_turbulence_model(&les_case(&format!(
                 "simulationType LES; LES {{ model {name}; }}"
@@ -4273,7 +4347,7 @@ mod tests {
 
     #[test]
     fn an_unimplemented_subgrid_model_errors_and_names_the_alternatives() {
-        for name in ["kEqn", "dynamicKEqn", "Vreman"] {
+        for name in ["kEqn", "dynamicKEqn"] {
             let e = select_turbulence_model(&case(&format!(
                 "simulationType LES; LES {{ model {name}; }}"
             )))
@@ -4288,10 +4362,14 @@ mod tests {
     /// message has to say which line.
     #[test]
     fn an_les_model_under_ras_says_so() {
-        let e = select_turbulence_model(&case("simulationType RAS; RAS { model WALE; }"))
-            .expect_err("WALE is not a RAS model");
-        let m = e.to_string();
-        assert!(m.contains("simulationType LES"), "{m}");
+        for name in ["WALE", "Vreman", "Sigma"] {
+            let e = select_turbulence_model(&case(&format!(
+                "simulationType RAS; RAS {{ model {name}; }}"
+            )))
+            .expect_err("an LES model is not a RAS model");
+            let m = e.to_string();
+            assert!(m.contains("simulationType LES"), "{name}: {m}");
+        }
     }
 
     /// SPEC-LIT §30.2: `simulationType LES;` beside a leftover
@@ -4458,6 +4536,53 @@ mod tests {
         assert!((l.coeffs.cd - 0.07).abs() < 1e-12, "Ck was not read");
     }
 
+    /// T-A8 (T20-TRB-04a, SPEC-LIT 162.1-162.3): Vreman and Sigma are
+    /// selected and read their own coefficients, from either place.
+    #[test]
+    fn vreman_and_sigma_are_selected_and_read_their_own_coefficients() {
+        let l = |src: &str| {
+            select_turbulence_model(&les_case(src)).expect("selects").les.expect("an LES selection")
+        };
+        let v = l("simulationType LES; LES { model Vreman; VremanCoeffs { Cv 0.05; } }");
+        assert_eq!(v.model, LesModel::Vreman);
+        assert!((v.coeffs.cv - 0.05).abs() < 1e-12, "Cv {}", v.coeffs.cv);
+        assert_eq!(v.coeffs.csigma, LesCoeffs::default().csigma);
+        let g = l("simulationType LES; LES { model Sigma; Csigma 1.5; }");
+        assert_eq!(g.model, LesModel::Sigma);
+        assert!((g.coeffs.csigma - 1.5).abs() < 1e-12, "Csigma {}", g.coeffs.csigma);
+        assert_eq!(g.coeffs.cv, LesCoeffs::default().cv);
+        let def = l("simulationType LES; LES { model Vreman; }");
+        assert_eq!(def.coeffs, LesCoeffs::default());
+        let def = l("simulationType LES; LES { model Sigma; }");
+        assert_eq!(def.coeffs, LesCoeffs::default());
+    }
+
+    /// T-A8 R-A1: under the two new models another LES model's coefficient,
+    /// in either place, is refused by name (SPEC-LIT 40.6).
+    #[test]
+    fn a_foreign_les_coefficient_is_refused_under_vreman_and_sigma() {
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let refused = |src: &str| match select_turbulence_model(&les_case(src)) {
+            Ok(s) => panic!("{src}: selected {:?}", s.les.map(|l| l.model)),
+            Err(e) => e.to_string(),
+        };
+        let m = refused("simulationType LES; LES { model Vreman; Cs 0.1; }");
+        println!("R-A1 Vreman: {m}");
+        for w in ["Cs", "Vreman", "Cv", "162.1", "Smagorinsky"] {
+            assert!(m.contains(w), "the refusal does not name `{w}`: {m}");
+        }
+        let m = refused("simulationType LES; LES { model Sigma; SigmaCoeffs { Cw 0.3; } }");
+        println!("R-A1 Sigma: {m}");
+        for w in ["Cw", "Csigma", "162.2", "WALE"] {
+            assert!(m.contains(w), "the refusal does not name `{w}`: {m}");
+        }
+        for (model, key) in [("Vreman", "Csigma"), ("Vreman", "Ck"), ("Sigma", "Cv"), ("Sigma", "Ce")] {
+            let m = refused(&format!("simulationType LES; LES {{ model {model}; {key} 0.2; }}"));
+            assert!(m.contains(key) && m.contains(model), "{m}");
+        }
+    }
+
     #[test]
     fn les_turbulence_off_freezes_the_closure() {
         let s = select_turbulence_model(&les_case(
@@ -4574,6 +4699,8 @@ mod tests {
             ("simulationType LES; LES { model Smagorinsky; }", "Smagorinsky"),
             ("simulationType LES; LES { model WALE; }", "WALE"),
             ("simulationType LES; LES { model Deardorff; }", "Deardorff"),
+            ("simulationType LES; LES { model Vreman; }", "Vreman"),
+            ("simulationType LES; LES { model Sigma; }", "Sigma"),
             // §16.4/§30.2: van Driest damping needs the wall distance -
             // exercises the branch in `build_coupled` that runs the Poisson
             // solve, not just the `NO_WALL` sentinel path the other three

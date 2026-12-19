@@ -785,6 +785,7 @@ The code decides which binary a model name means. `driver_for` in
 | `LaunderSharmaKE` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 | `kOmega` | `ofgpu-k-omega` |
 | `kOmega2006` | `ofgpu-lowmach` or `ofgpu-buoyant` (gravity 0) |
+| LES (Smagorinsky, WALE, Deardorff, Vreman, Sigma) | ofgpu-buoyant or ofgpu-lowmach |
 | `kOmegaSST` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 | `kOmegaSSTLM`, `kOmegaSSTGamma` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 

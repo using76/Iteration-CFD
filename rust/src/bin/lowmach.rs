@@ -8804,6 +8804,70 @@ mod lowmach_tests {
         assert!(e.contains("kOmega2006") && e.contains("143.4") && e.contains("kOmegaSST"), "{e}");
     }
 
+    /// The `knob_case_text` duct as a transient LES (T20-TRB-04a; 04b reuses
+    /// it with `keqn`): `"kind": "LES"` naming `model`, `lowRe` walls, Euler
+    /// under PIMPLE, `nut` calculated 0 on the inlet and outlet, and no `k` or
+    /// `epsilon` anywhere unless `keqn`, which states `k` 1e-4 on the inlet,
+    /// zero gradient on the outlet and `initial.k` 1e-4.
+    fn les_case_text(model: &str, keqn: bool) -> String {
+        let base = knob_case_text(&Knobs { ddt: "Euler", algo_kind: "PIMPLE", ..Knobs::default() });
+        let turb = base
+            .replace(
+                "\"kind\": \"RAS\",\n    \"model\": \"kEpsilon\",",
+                &format!("\"kind\": \"LES\",\n    \"model\": \"{model}\","),
+            )
+            .replace("\"wallTreatment\": \"standard\"", "\"wallTreatment\": \"lowRe\"");
+        assert_ne!(turb, base, "the LES fixture must move the turbulence block");
+        turb.lines()
+            .filter(|l| !l.contains("\"epsilon\": {"))
+            .filter_map(|l| {
+                if l.contains("\"k\": { \"type\": \"fixedValue\"") {
+                    keqn.then(|| l.replace("0.03", "1e-4"))
+                } else if l.contains("\"k\": {") {
+                    keqn.then(|| l.to_string())
+                } else if l.contains("\"k\": 0.03, \"epsilon\": 0.3, ") {
+                    let k = if keqn { "\"k\": 1e-4, " } else { "" };
+                    Some(l.replace("\"k\": 0.03, \"epsilon\": 0.3, ", k))
+                } else {
+                    Some(l.to_string())
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// T-A9 (T20-TRB-04a, SPEC-LIT 162.3): a JSONC LES case runs Vreman and
+    /// Sigma for 3 steps; the written `nut` is finite and non-negative, and
+    /// the case selects the model it names.
+    #[test]
+    fn an_les_jsonc_case_runs_vreman_and_sigma() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        for model in ["Vreman", "Sigma"] {
+            let text = les_case_text(model, false);
+            // No `k`/`epsilon` rule or initial value; the numerics' relaxation
+            // and solver rows for them are inert under an algebraic model.
+            assert!(
+                !text.contains("\"epsilon\": {") && !text.contains("\"k\": {") && !text.contains("\"k\": 0.03"),
+                "{text}"
+            );
+            let tag = format!("trb04a_a9_{model}");
+            let cc = lower_text(&text, &tag).to_case_controls();
+            let sel = select_turbulence_model(&cc).expect("selects");
+            assert_eq!(sel.les.map(|l| l.model.name()), Some(model));
+            let case = run_case_text(
+                &text,
+                &tag,
+                &["-iters", "3", "-endTime", "0.003", "-deltaT", "0.001", "-check", "100"],
+            );
+            let nut = trb02_written(&case, "nut", 150);
+            let max = nut.iter().fold(0.0 as Scalar, |a, &b| a.max(b));
+            println!("T-A9 {model}: written nut max {max:e}");
+            assert!(nut.iter().all(|v| v.is_finite() && *v >= 0.0), "{model}: nut {nut:?}");
+        }
+    }
+
     /// T-C4 (T20-TRB-02a D6, R4): an SA JSONC case whose wall takes the
     /// standard row's nutkWallFunction is refused by name.
     #[test]

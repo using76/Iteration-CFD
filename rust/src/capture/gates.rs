@@ -581,6 +581,51 @@ fn the_les_correction_replays_bitwise() {
     println!("  LES: {report}");
 }
 
+/// `SPEC-LIT` 162 (T20-TRB-04a): Vreman and Sigma, on a sheared field so
+/// both kernels write non-zero `nu_t`.
+#[test]
+fn the_les_vreman_and_sigma_corrections_replay_bitwise() {
+    let Some(gpu) = gpu() else { return };
+    let hm = box4();
+    let mesh = GpuMesh::upload(&gpu, &hm).expect("mesh");
+    let ctrl = fixed(1e-3);
+    let wf = WallFaces::none(hm.n_boundary_faces);
+    let mut u = GpuVectorField::zeros(&gpu, &mesh, "U").expect("U");
+    let cells: Vec<Vec3> = hm.c[..hm.n_cells]
+        .iter()
+        .map(|c| Vec3::new(3.0 * c.y + c.z * c.z, c.x * c.x - c.z, c.x * c.y))
+        .collect();
+    gpu.write(&mut u.f, &cells).expect("U cells");
+    let phi = GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi").expect("phi");
+    let flow = FlowState::new(&u, &phi, 1e-3);
+    let (y, gy) = wall_distance(&gpu, hm.n_cells).expect("y");
+
+    for model in [crate::models::les::LesModel::Vreman, crate::models::les::LesModel::Sigma] {
+        let report = capture_replays_bitwise(
+            &gpu,
+            &format!("LES {} subgrid (SPEC-LIT 162)", model.name()),
+            || {
+                crate::models::les::Les::new(
+                    &gpu,
+                    &hm,
+                    &mesh,
+                    model,
+                    Default::default(),
+                    Default::default(),
+                    ctrl,
+                    &wf,
+                    &y,
+                    &gy,
+                )
+            },
+            |m| m.correct(&gpu, &flow),
+            |m| Ok(vec![field(&gpu, "nut", m.nut())?]),
+        )
+        .expect("SPEC-LIT 81.7: LES Vreman and Sigma must capture and replay bitwise");
+        println!("  LES {}: {report}", model.name());
+    }
+}
+
 /// `SPEC-LIT` 57: the DES length scale, on the SA background.
 #[test]
 fn the_des_correction_replays_bitwise() {
