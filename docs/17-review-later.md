@@ -187,6 +187,17 @@
 | A167 | T20-SPC-02 | single: 닫힌 반응 상자 (box_case)에서 single 실행이 p를 균일하게 0으로 쓴다. f64는 0.039의 p 단차가 있다 | 반응 key 테스트 (b)가 single에서 MISS (출력만, 단언 안 함). key 없는 상자도 같아 key 탓이 아니다. f64는 d −2.626e-5 대 e −2.728e-5 (3.7 %, r 0.99725) | SPEC-LIT 133.14, `d27759d` |
 | A168 | T20-SPC-02 | `cases/nh3PuffBox.jsonc`는 이제 84 s (f64, 400단계, 중력과 species.cp) 걸려 brief 목표 60 s를 넘는다 (`4d67c69`에서 36 s). 예제 명령을 그대로 돌리면 'Euler not supported'로 멈춰 `-endTime 4 -deltaT 0.01`이 있어야 한다 | 등록만 했다 | `d27759d`, cases/README.md |
 | A169 | T20-VOF-03 (brief) | `io/case.rs` `read_control_dict`의 adjustTimeStep 노트 'ofgpu-vof is the one adaptive loop'는 VOF-03 뒤 층류 VOF에만 맞는다 (RAS VOF는 adjustTimeStep을 거부한다) | 글만 고치면 된다 (TRB-02a의 파일) | T20-VOF-03 |
+| A170 | T20-TRB-02a (`9ffe92b`) review | `models::registry::tests` 가운데 `permissive_test_guard`를 쓰지 않는 테스트 (les_without_a_model_is_refused, a_typo_errors_and_names_the_setting 등)가 `-permissive true`를 켜는 guard 테스트와 공유 플래그로 경쟁해, 병렬 실행 3-5번에 한 번 1-9개가 실패한다 | 02a 이전부터 있던 문제다 (02a의 새 테스트를 모두 빼도 재현). 직렬 (`--test-threads=1`)로는 통과한다. 테스트만의 문제 | `9ffe92b` |
+| A171 | T20-TRB-02b (`16483d1`) | `io::case_json::tests::the_shipped_schema_is_the_generated_one`이 병렬 실행에서 `schema_writes_to_docs_schema_directory`가 쓰는 중인 빈 파일을 읽어 한 번 실패했다 | 기존 테스트 경쟁. 혼자 또는 `--test-threads=1`로는 통과한다 | `16483d1` |
+| A172 | T20-TRB-02b (`16483d1`) review | 사전 경로의 convection fallback이 문서와 다르다: registry.rs:1726, SPEC-LIT 89.2 (~25676)와 91.2 (~24718)는 이름 없는 div(phi,gamma)/div(phi,ReThetat)가 k의 항목으로 돌아간다고 쓰지만, 코드 (`registry::lm_controls` 1521-1522, `gamma_controls` 1737)는 `io::case::div_entry` = `c.schemes.div` → divSchemes/default 또는 upwind를 쓴다 (solver와 relax는 k를 따른다) | 기존 문제. default와 div(phi,k)만 이름 댄 사전 케이스와 그 JSONC 쌍이 gamma를 다르게 이류한다. 추천안대로 결정: 문서가 코드를 따른다 (수치 변경 없음). 사전 경로를 k의 fallback에 맞추는 것은 opt-in 수치 변경이다 | SPEC-LIT 89.2, 91.2, `16483d1` |
+| A173 | T20-VOF-03 (`3b98300`) | single §20.6 미달 (출하한 single 풀이 1e-6, 최대 100 sweep, 기준 1e-5): kEpsilon U 9.400e-4, p 1.664e-3, phi 9.383e-4, k 2.041e-3, eps 3.189e-3, nut 1.237e-3; kOmegaSST p 9.001e-5; realizableKE p 5.798e-5, k 1.275e-5, nut 3.161e-5; G4 N2 4.243e-4가 kEpsilon 쌍이 정한 막대 9.400e-3에 MISSED | MISSED로 출력만 한다. f64는 모든 행을 단언하고 최대 8.112e-13이다. N1 8.751e-2는 두 빌드 모두 성립한다. 원인은 B85의 single PISO 취약성과 함께 본다 | SPEC-LIT 20.6, `3b98300`, B85 |
+| A174 | T20-SPC-03 (`aa8c63e`) | single S1 미달: (a) Y 균일성 3.9e-7 / 9.8e-7 (dt 0.02 / 0.01) 대 기준 1e-7, (d) max\|T − 300\| 3.05e-3 K 대 기준 2e-3 K (dt 0.02 쪽 1.2e-3 K는 통과) | 출력만, 단언 안 함. f64는 (a) 2.0e-15 / 1.2e-15, (d) 3.1e-12 / 3.8e-12 K | SPEC-LIT 133.15, `aa8c63e` |
+| A175 | T20-SPC-03 (`aa8c63e`) | duct_case의 fixedValue 기본 케이스 자체도 PBiCGStab + DIC p 풀이에서 0단계에 Mach 6e6으로 멈춘다 | A166의 차가운 NH3 덕트 붕괴가 화학종과 무관하다는 뜻이다. F2는 PCG로 바꿨다 | A166, `aa8c63e` |
+| A176 | T20-VOF-04 (`20b35a7`) | Gate 87-W의 PBiCGStab p 풀이가 driving field의 ulp 수준 벽 값에 취약하다: y-벽 면에 owner 셀의 x (zeroGradient T가 지니는 값, 면 중심 x와 1 ulp 차이)를 둔 처방 field는 에너지 코드 없이도 1단계 p 풀이가 1000회 상한에 닿고 (Gate 87-W 자신의 field는 439회) 2단계가 alpha Courant 1.92e22에서 멈춘다 | PCG로는 둘 다 330회에 수렴하고 두 실행의 U가 40단계 동안 2.2e-22 m/s까지 맞는다 (f64 임시 probe 테스트로 재고 지웠다). L-E4는 입력 제어로 PCG를 쓴다. §20.7이 아니라 solver의 문제 | SPEC-LIT 20.7, 87, `20b35a7` |
+| A177 | T20-VOF-04 (`20b35a7`) | single §20.7 R행 미달 (house single 풀이 1e-6, 최대 100 sweep): A1 1.29e-4, A1' 4.62e-5, B3 1.17e-5 대 기준 1e-5 | MISSED로 출력, 원인은 분리하지 않았다. round-off가 아니라 single 풀이 허용오차를 재는 것으로 보이며, single에서 1e-14, 500회는 돌리지 않았다. P행 (A2 0.0440 K, B1 8.72e-3 K, B2 0.175 K)은 통과 | SPEC-LIT 20.7, `20b35a7` |
+| A178 | T20-TRB-03 (brief) clean-room | `docs/01-model-catalog.md:573`의 kOmega2006 행이 GPL 파일 경로 (`[Foundation-12] .../RAS/kOmega2006/kOmega2006.H`)와 다른 코드의 keyword를 인용한다 | 출처가 될 수 없다. 다시 쓰거나 표시한다 | T20-TRB-03 |
+| A179 | T20-TRB-03 (brief) | 글 결함: SPEC-LIT §143.5 (rust/SPEC-LIT.md 60498-60624, `20b35a7` 기준)에 '§' 자리에 잘못 인코딩된 '짠'이 17개 있다 | 글만 고치면 된다 | SPEC-LIT 143.5, T20-TRB-03 |
+| A180 | T20-TRB-04 (brief) | Deardorff 계수가 key Ck도 읽는데 kEqn이 이제 Ck를 C_k로 쓴다: 이름 하나에 상수 둘 | §162.4에 적는다 | SPEC-LIT 162.4, T20-TRB-04 |
 
 ## B. 측정·검증을 미룬 것 (10분 규칙 또는 하드웨어)
 
@@ -272,6 +283,30 @@
 | B78 | T20-VOF-03 (brief) 층류 VOF의 전치 응력 | 층류 `ofgpu-vof`는 μ가 뛰는 곳에서 div(μ_mix (∇U)^T)를 빠뜨린다. VOF-03은 RAS에서만 더한다. 층류에 더하는 것은 수치 변경이다 | 사용자 결정, opt-in (기본 꺼짐) |
 | B79 | T20-VOF-03 (brief) k/ε 완화 기본값 | `TurbulenceControls`의 k_relax/eps_relax 기본 0.7은 fvSolution이 이름 대지 않을 때 transient 단일 바깥 반복의 buoyant/plume 실행에도 적용된다. VOF-03은 1을 기본으로 한다. 다른 드라이버를 맞추는 것은 수치 변경이다 | 사용자 결정, opt-in (기본 꺼짐) |
 | B80 | T20-VOF-03 (brief) 난류 VOF 검증 | 출하된 난류 VOF 케이스와 난류 자유표면 검증이 없다 | docs/19 V&V 후보 |
+| B81 | T20-TRB-02a (`9ffe92b`), T20-VOF-03 (`3b98300`) 긴 validate section | live validate section 80/81/92/95 (`ofgpu-lowmach`를 띄운다)는 9분 넘게 걸려, `ofgpu-lowmach`를 건드리는 단위가 짧은 bitwise 증명에 넣을 수 없다. `-sections 11,63`도 약 8.5분이다 | REDUCED 변형이나 `-sections` 시간 예산 |
+| B82 | T20-TRB-02a (`9ffe92b`) lowmach 검증 줄 | lowmach named + `lowmach_mix` + `lowmach_chem`을 합친 검증이 732 s로 10분 규칙을 넘었고 나누지 않았다 | 검증 줄을 나눈다 (B73과 함께) |
+| B83 | T20-TRB-02b (`16483d1`) JSONC SA·transition 케이스 | T-G3의 compressible JSONC SA 관에는 벽이 없어 nuTilda가 유입 3e-5에 머문다 (경로가 돌고 쓴다는 것만 보이고 SA 난류 생성은 보이지 않는다). t3aPlateLM/t3aPlateGamma의 50회 smoke는 omega 최소 약 0.01, k 최대가 유입보다 크다 (시작 과도로 보고 판정 안 함). zpgPlateSA/t3aPlateLM/t3aPlateGamma는 UNVERIFIED (머리말에 적음)이고 평판은 §29.1의 표준 행을 쓴다 (C109) | 결과를 주장하기 전 검증 실행 |
+| B84 | T20-VOF-03 (`3b98300`) §118.4 refined solver | §118.4 혼합 정밀도 refined Krylov가 Stagnated/BudgetSpent에서 마지막 바깥 단계를, 그 단계가 잔차를 올렸어도 지닌다 (판정과 무관하게 x_hi를 갱신한 뒤 좁힌다; solver.rs 3130-3205, precision.rs `ir_verdict`). 망가진 float 풀이가 저장 field를 오염시킬 수 있다. 잔차가 오르면 이전 단계로 되돌리는 것이 해결책이다 | 수치 변경이라 opt-in (기본 꺼짐), 사용자 결정 |
+| B85 | T20-VOF-03 (`3b98300`) single PISO 취약성 | §20.6 channel의 single PISO 결과가 풀이 예산에 달렸다: 1e-14/500에서 realizableKE VOF가 19단계에 alpha sub-cycle 한계 (Courant 2663.7)로 멈추고, 1e-6/300에서 kEpsilon Simple이 40단계 중 14단계에 NaN, 1e-6/100에서 kEpsilon 쌍이 9.4e-4..3.2e-3 (A173) | B84와 함께 조사 |
+| B86 | T20-VOF-04 (`20b35a7`) 조화 면 전도도 | VOF 에너지에 조화 면 전도도 2k1k2/(k1+k2)와 parse_laplacian의 `Gauss harmonic` 수용. 선형 면 값이 계면 면을 과전도한다 (Gate A, h 5e-4 물/기름에서 열 flux +1.03 %; h 1e-4에서 약 −1.5e-4 m²K/W 접촉 저항 상당; Patankar 1980 §4.2-3) | 수치 변경이라 opt-in (기본 꺼짐), 사용자 결정 |
+| B87 | T20-VOF-04 (`20b35a7`) VOF RAS 열 벽함수 | VOF RAS에 열 벽함수 (Jayatilleke alphat)가 없다. VOF-04는 벽함수 nut와 Prt를 쓰고 0/alphat를 이름으로 거부한다 | 후속 VOF 에너지 단위 |
+| B88 | T20-VOF-04 (`20b35a7`) 물성·물리 | T 의존 물성 (VOF의 열 부력 ρ(T), μ(T), κ(T), cp(T)), 복사, 점성 소산이 없다 (§20.7에 만들지 않은 것으로 적었다) | 후속 VOF 에너지 단위 |
+| B89 | T20-VOF-04 (`20b35a7`) 상변화 | 상변화와 잠열이 없다 | 후속 단위 |
+| B90 | T20-VOF-04 (`20b35a7`) Marangoni 이동 속도 | 이동 속도 게이트인 Gates 87-D (Young-Goldstein-Block 종단 속도)와 87-E (Ma & Bothe U/U_YGB 대 Ma)를 여전히 돌리지 않았다. 3-D 또는 축대칭 방울 예산이 필요하다 | 사용자 요청 시 |
+| B91 | T20-VOF-04 (brief) 열모세관 게이트 | 축소한 출판 열모세관 게이트 (Pendse & Esmaeeli 2010 두 층 channel, Re, Ma → 0)를 돌리지 않았다. 닫힌 식과 cyclic VOF patch가 필요하다 | 사용자 요청 시 |
+| B92 | T20-SPC-03 (brief) 원천 희석 | 희석 −Y_i Σ mdot'''가 바깥 반복을 여는 Y에서 명시적이다. 큰 mdot'''·dt/ρ에서는 암시적 Sp가 더 견고하다 | 수치 변경이라 opt-in (기본 꺼짐), 사용자 결정 |
+| B93 | T20-SPC-04 (brief) 비 Boussinesq lock exchange | γ가 1보다 훨씬 작은 lock exchange (Lowe, Rottman & Linden 2005; Birman 2005의 더 빠른 무거운 전선)는 ρ 가중 운동량이 필요하다. lowmach 운동량은 운동학적이다 (§5) | ρ 가중 운동량 이후 |
+| B94 | T20-SPC-04 (brief) lock exchange 게이트 범위 | no-slip lock exchange (Hartel 약 20 % 느린 전선), Fr의 Re 의존성, 3-D lock exchange, 흐름 깊이 (h ≈ H/2; Birman 가벼운 전선 0.47)를 게이트하지 않는다 | 사용자 요청 시 |
+| B95 | T20-SPC-04 (brief) lock exchange 비용 | 비용을 p의 PCG+DIC가 정한다. 더 빠른 p 풀이면 Birman의 Re 4000을 n = 128에서 돌릴 수 있다 | 더 빠른 p 풀이 뒤 |
+| B96 | T20-SPC-06 (brief) D(NH3-air) | D(NH3-air)를 측정 자료 (Marrero & Mason 1972)와 비교하지 않는다. Cantera는 같은 입력으로 방법만 확인한다 | 사용자 요청 시 |
+| B97 | T20-SPC-06 (brief) Cantera oracle | Cantera oracle은 손으로만 다시 만든다. manifest sha256 말고는 Cantera를 커밋된 CSV와 다시 돌려 보는 것이 없다 | 사용자 요청 시 |
+| B98 | T20-TRB-03 (brief) 부력 kOmega2006 | 부력 kOmega2006은 이름으로 거부된다 (SPEC-LIT 143.4, 13.4): Wilcox 2008은 G_b를 주지 않고 omega 대 omega-hat 읽기가 열려 있다 | 수치 변경이라 opt-in (기본 꺼짐), 사용자 결정 |
+| B99 | T20-TRB-03 (brief) kOmega2006 검증 | 파이프 확인은 oracle 대비 f64에서만이다 (single 벽 셀이 f에서 약 6e-4 어긋남, R 계열). TMR ZPG·Karman-Schoenherr 평판 다리가 없고 (§144.5 하네스는 SA와 SST만 만든다), level-1/2 device 기록과 Gate 131-P 행도 없다 (level-0 확인만) | 사용자 요청 시 |
+| B100 | T20-TRB-04 (brief) kEqn 부격자 부력 | kEqn의 k 방정식에 Pr_t를 쓴 부격자 부력 G_b (§30.2는 SGS-TKE 방정식이 "G_b를 바로 받는다"고 쓴다)를 만들지 않았다 | 수치 변경이라 opt-in (기본 꺼짐), 사용자 결정 |
+| B101 | T20-TRB-04 (brief) Vreman 방향별 Δ | Vreman 방향별 Δ_m을 만들지 않았고 등방 §16 Δ를 쓴다 | 수치 변경이라 opt-in (기본 꺼짐), 사용자 결정 |
+| B102 | T20-TRB-04 (brief) Sigma SVD 경로 | Sigma의 영 계열과 y^3 차수는 sqrt(eps) 바닥 (f64 약 1e-8, f32 2.4e-4)까지만 성립한다. Jacobi/SVD device 경로가 그 바닥을 없앤다 | 수치 변경이라 opt-in (기본 꺼짐), 사용자 결정 |
+| B103 | T20-TRB-04 (brief) LES 사후 검증 | 어떤 LES 모델도 사후 검증이 없다 (TGV Re 1600, 또는 축소 크기 감쇠 등방 난류 대 Comte-Bellot-Corrsin이 첫 후보) | docs/19 V&V 후보 |
+| B104 | T20-TRB-04 (brief) kEqn 재시작과 single | kEqn 재시작 정확성 (k의 이전 level을 지닌 .mcr)을 시험하지 않는다. single 빌드는 kEqn 드라이버 smoke와 LES 드라이버 diff -r을 돌리지 않는다 | T20-TRB-04 뒤 |
 
 ## C. 모델·설계 선택 (권고대로 진행, 검토 대기)
 
@@ -395,6 +430,31 @@
 | C116 | T20-TRB-02 (brief 갱신) | A154의 수정 (TRB-02a)은 문서화된 계약을 바꾼다: `ofgpu-sa`가 SA 아래 nutkWallFunction 계열 nut를 거부하므로 SA로 바꾼 기본 생성 channel이 거부된다 (`-wallModel lowRe`는 돈다). SPEC-LIT §56.8/§56.10/§58.5에 날짜 노트. 추천안대로 (수치가 아닌 거부) | SPEC-LIT 56.8, 56.10, 58.5, A154, T20-TRB-02 |
 | C117 | T20-TRB-02 (brief 갱신) | HybridSa는 같은 SpalartAllmaras 모델을 만들어 (registry.rs:2425-2433) k 기반 벽함수가 똑같이 효과가 없지만 거부하지 않는다: sa_tests의 hybrid 테스트와 벽함수 메시의 DES 실행이 nutkWallFunction을 쓴다 | B66, T20-TRB-02 |
 | C118 | T20-VOF-03 (brief) | RAS에서 쓴 p_rgh는 2/3 ρ k를 포함한 수정 압력이다 (SPEC-LIT 20.6). 후처리에서 주의 | SPEC-LIT 20.6, T20-VOF-03 |
+| C119 | T20-VOF-03 (`3b98300`) | tests/vof_ras.rs 모듈 머리말은 "a row above it is printed as MISSED"만 적고 STOPPED 규칙은 적지 않는다 (`or_stopped`와 SPEC-LIT 20.6에는 적혀 있다) | SPEC-LIT 20.6, `3b98300` |
+| C120 | T20-VOF-04 (`20b35a7`) | 에너지가 있는 VOF 재시작 (`-restartWrite`/`-restartFrom`)은 거부된다 (.mcr checkpoint가 T를 지니지 않는다). T를 지니는 재시작은 이후 단위 | SPEC-LIT 20.7, `20b35a7` |
+| C121 | T20-VOF-04 (`20b35a7`) | A154 같은 계약 변경: 0/T 없이 cp/Cp/kappa/Prt를 이름 댄 두 상 케이스는 말없이 돌았지만 이제 0/T를 이름 대며 거부된다 (`-permissive`는 전처럼 등온으로 돈다) | SPEC-LIT 20.7, `20b35a7` |
+| C122 | T20-VOF-04 (`20b35a7`) | Prt는 최상위 transportProperties에서만 읽고 RAS 계수 dict에서는 읽지 않는다 | SPEC-LIT 20.7, `20b35a7` |
+| C123 | T20-VOF-04 (`20b35a7`) | solvers/T가 없으면 말없이 `SolverControls::default()`를 쓴다 (U와 같다). solvers/T와 laplacian(kappaEff,T)에는 짝 테스트가 없고 §13.4.1 행이 근거를 적는다 (허용오차, 그리고 fixture의 직교 격자에서는 비직교 보정이 답을 움직이지 않는다) | SPEC-LIT 13.4.1, 20.7, `20b35a7` |
+| C124 | T20-VOF-04 (`20b35a7`) | 설계대로 (§87.10 위험 1) T는 alpha가 쓴 PISO 전 phi로 이류된다 | SPEC-LIT 87.10, 20.7, `20b35a7` |
+| C125 | T20-SPC-03 (`aa8c63e`) | 원천 질량은 셀의 T와 U로 들어온다. 에너지·운동량 원천 항은 없다 | SPEC-LIT 133.15, `aa8c63e` |
+| C126 | T20-SPC-03 (`aa8c63e`) | inert 멤버와 같은 W의 원천 멤버는 거부된다 (S1): (133.35)의 1/W_k − 1/W_N이 0이라 계수 f_k가 정의되지 않는다 | SPEC-LIT 133.15, `aa8c63e` |
+| C127 | T20-SPC-03 (`aa8c63e`) | 결정 (1): 범위는 혼합 경로뿐이다. 반응 경로는 sources, regions, chemistry 옆 uniformFixedValue Y를 lowering에서 거부하고 (R24-R26) steady·checkpoint 거부를 지니므로 구성상 bitwise다 | SPEC-LIT 133.15, `aa8c63e` |
+| C128 | T20-SPC-03 (`aa8c63e`) | 재시작의 한계: (1) 화학종 clip 장부를 지니지 않는다. (2) single checkpoint 시각은 모든 드라이버에서 f32라 (`restart_shell(Scalar)`) timed inlet의 시계가 f32 ulp만큼 떨어져 재개한다 (R3 single은 checkpoint 시각 0.39999998, max\|Y_B − Y_C\| 3.7e-9). (3) checkpoint한 단계 동안 flux 부호가 바뀐 면은 연속 실행이 쓴 flux가 아니라 복원한 flux로 inletOutlet을 전환한다 | SPEC-LIT 133.15, `aa8c63e` |
+| C129 | T20-SPC-03 (`aa8c63e`) | 계약 변경: Y의 온도 조건 (fixedFluxTemperature 등)은 이제 lowering이 아니라 parse에서 다섯 type을 이름 대는 unknown-variant 오류로 실패한다 (case_chem_refusals ~1970) | SPEC-LIT 133.15, `aa8c63e` |
+| C130 | T20-SPC-03 (`aa8c63e`) | steadyState 케이스를 transient로 돌려도 화학종의 ddt는 승격되지 않는다. 그래서 ST1은 수치만 다른 두 케이스 글을 쓴다 | SPEC-LIT 133.15, `aa8c63e` |
+| C131 | T20-SPC-03 (`aa8c63e`) | ST1의 유출 Y 0.016733334가 질량 수지 0.016713971보다 상대 1.16e-3 위다. dx의 1차 이산화 오차다: 50/100/200 셀에서 상대 1.1585e-3/5.7974e-4/2.9000e-4로 반씩 줄어 수지로 수렴한다 (§133.15 표). 수치는 바꾸지 않았다 | SPEC-LIT 133.15, `aa8c63e` |
+| C132 | T20-SPC-04 (brief) | 이진 확산 게이트는 상수 D를 쓴다. 혼합 평균 확산은 SPC-06의 것 (Cantera oracle)이다 | T20-SPC-04, T20-SPC-06 |
+| C133 | T20-SPC-04 (brief) | Fr 대역의 하한 0.44는 Hartel의 5-10 % 실험 폭을 0.487에 적용한 것이다. 더 좁은 대역은 사용자 결정 | T20-SPC-04 |
+| C134 | T20-TRB-03 (brief) | k_omega.rs 머리말의 "0.52 is not a k-omega number at all"은 Wilcox 2006의 γ = 13/25와 어긋난다. 03a가 날짜 붙은 주석만의 노트를 더한다 | T20-TRB-03 |
+| C135 | T20-TRB-03 (brief) | omegaWallFunction의 omega_vis는 모든 omega 모델에 β1 = 0.075를 쓴다 (kOmega 0.072, Wilcox 2006 β0 0.0708). oracle (143.8)도 같아 같은 것끼리 비교한다 | SPEC-LIT 143.8, T20-TRB-03 |
+| C136 | T20-SPC-06 (brief) | Neufeld 충돌 적분 맞춤 계수를 FDS `data.f90` (commit ecef8d4, NIST 공공 영역 고지)에서 가져온다. 출처 근거를 T20-SPC-06a review에서 확인한다 | T20-SPC-06 |
+| C137 | T20-SPC-06 (brief) | 극성 분자: Stockmayer δ*와 Cantera의 극성-비극성 ξ 보정을 만들지 않는다. NH3는 Svehla의 점도 맞춤 LJ 12-6으로 나른다 | T20-SPC-06 |
+| C138 | T20-SPC-06 (brief) | Neufeld 맞춤의 유효 범위를 강제하지 않는다 (논문을 읽지 않았다). oracle은 200-1500 K를 덮는다 | T20-SPC-06 |
+| C139 | T20-SPC-06 (brief) | species.cp와 mixtureAveraged를 함께 쓰면 거부된다 (R43): (133.17)이 각 멤버의 상수 D를 읽어 HC flux가 필요하다 | SPEC-LIT 133.17, T20-SPC-06 |
+| C140 | T20-SPC-06 (brief) | 반응 경로는 mixtureAveraged를 계속 거부한다 (TM-4513 기록에 LJ 상수가 없고 `lowmach_chem`의 화학종 방정식에 연결하지 않았다) | T20-SPC-06 |
+| C141 | T20-SPC-06 (brief) | 명시적 HC 보정이 바깥 반복 하나 늦다. 면마다 Σ Γ = 0은 늦은 상태에서 성립하고, 암시적 갱신의 O(dY) 불균형은 inert가 흡수한다 | T20-SPC-06 |
+| C142 | T20-SPC-06 (brief) | 비직교 격자: 명시적 flux (직교 snGrad)와 암시적 laplacian (보정 포함)이 비직교도 차수로 다르다 | T20-SPC-06 |
+| C143 | T20-SPC-06 (brief) | Cantera는 순수 멤버에 D = 0을 준다. 트리는 같은 trace 극한을 쓰고, oracle의 순수 행 39개는 뺀다 | T20-SPC-06 |
 
 ## D. 연결·기능이 남은 것 (API만 있거나 후속 작업 필요)
 
@@ -523,6 +583,26 @@
 - T20-VOF-03 brief 후속: `ofgpu-vof`의 재시작 checkpoint가 k/eps/omega/nut를 지니지 않아 난류 VOF는 `-restartWrite`/`-restartFrom`을 거부한다.
 - T20-VOF-03 brief 후속 (이후 opt-in): VOF RAS는 k/omega를 운동학적 꼴로 나른다. ρ 가중 SST (SPEC-LIT §156)는 VOF에 연결되지 않았다.
 - T20-VOF-03·TRB-02 brief 후속 (G 레인 gui, V-GUI 필요): `gui/shared/src/registry.ts`에서 `ofgpu-vof`는 ['laminar']만 만들고 kEpsilon/realizableKE/kOmegaSST의 드라이버 목록에 `ofgpu-vof`가 없으며, 목적 문구 'with adaptive time stepping'은 RAS에서 맞지 않는다. 같은 파일 845행은 LM 모델의 방정식을 gammaInt로 적지만 solver는 gamma를 쓴다.
+- T20-TRB-02a (`9ffe92b`) 후속 (G 레인 gui): `gui/shared/src/registry.ts`가 SpalartAllmaras의 드라이버를 `ofgpu-sa`만 적는다. 중력 (0 0 0)에서는 `ofgpu-lowmach`와 `ofgpu-buoyant`도 이제 SA를 돌린다.
+- T20-VOF-03 (`3b98300`) 후속: `-surge` 보고에 난류 잔차가 없다.
+- T20-VOF-04 (`20b35a7`) 후속: T에는 VOF 계열 BC 이름을 따르지 않는다 (T는 `BcInputs::default()`로 setup한다).
+- T20-VOF-04 (`20b35a7`) 후속 (G 레인 gui, V-GUI 필요): gui registry와 studio prompt가 `ofgpu-vof`의 에너지 항목 (0/T, cp, kappa, Prt, dSigmaDT, T0, sigmaMin)을 적지 않는다.
+- T20-SPC-03 (`aa8c63e`) 후속: 시간에 따라 바뀌는 massFlow (멈추는 누출)가 없다. F1Clock이 모는 단계별 device scale이 필요하다.
+- T20-SPC-03 (`aa8c63e`) 후속: JSONC의 U와 T에는 uniformFixedValue가 없어 timed inlet은 Y뿐이다. 창의 속도는 Y가 멈출 때 멈추지 않는다.
+- T20-SPC-03 (`aa8c63e`) 후속: `ofgpu-lowmach`에서 혼합물 옆의 initial.regions (차가운 구름의 T, U, p)는 여전히 거부된다.
+- T20-SPC-03 (`aa8c63e`) 후속: uniformInletOutlet, uniformFixedGradient, 파일 기반 Function1 type이 JSONC 화학종 schema에 없다.
+- T20-SPC-03 (`aa8c63e`) 후속: `cases/nh3LeakBox.jsonc`도 명령에 `-endTime`/`-deltaT`가 있어야 한다 (A168의 nh3PuffBox와 같다. 없으면 steady로 보고 Euler ddt를 거부한다).
+- T20-SPC-04 brief 후속: SMEDIS v2.4 현장 시험 자료 (Thorney Island, Desert Tortoise, FLADIS)는 라이선스가 없다. 이후 무거운 기체 검증은 내부 전용으로 저장소 밖에서만 하고 커밋하지 않는다.
+- T20-SPC-04 brief 후속: `cases/`에 lock-exchange나 이진 확산 예제가 없다.
+- T20-SPC-06 brief 후속: Soret 확산과 압력 확산은 모델링하지 않는다.
+- T20-SPC-06 brief 후속: 층류 확산계수 hook은 분해 (exchange/halo) 실행에서 거부된다.
+- T20-SPC-06 brief 후속: D_km을 출력 field로 쓰지 않는다.
+- T20-TRB-03 brief 후속: `ofgpu-k-omega`는 여전히 1988 kOmega만 만든다. kOmega2006은 `build_coupled` 드라이버로만 돈다.
+- T20-TRB-03·TRB-04 brief 후속: JSONC `physics.turbulence.coeffs`는 kOmega2006과 LES 모델에 거부된 채로 남는다 (T20-TRB-06 범위).
+- T20-TRB-03·TRB-04 brief 후속: `tools/cad/case_writer.py` (~542)의 유효 모델 이름 목록에 kOmega2006과 LES 모델이 없고 "SpalartAllmarras" alias가 있다.
+- T20-TRB-04 brief 후속: dynamicKEqn, dynamicLagrangian, DeardorffDiffStress는 인식만 하고 만들지 않은 채로 남는다.
+- T20-TRB-04 brief 후속: GUIDEBOOK의 모델→드라이버 표는 `driver_for`를 "exactly" 적는다고 하지만 kOmegaSST, SA, hybrid, (04a 전) LES가 없다.
+- T20-TRB-04 brief 후속: TRB-03은 README 쌍을 갖지 않아 README 기능 행이 TRB-03 뒤에도 kOmega2006을 이름 대지 않는다.
 
 ## E. 기존 gui 실패 (이번 트랜치가 원인 아님)
 
