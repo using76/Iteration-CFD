@@ -447,7 +447,7 @@
 | C133 | T20-SPC-04 (brief) | Fr 대역의 하한 0.44는 Hartel의 5-10 % 실험 폭을 0.487에 적용한 것이다. 더 좁은 대역은 사용자 결정 | T20-SPC-04 |
 | C134 | T20-TRB-03 (brief) | k_omega.rs 머리말의 "0.52 is not a k-omega number at all"은 Wilcox 2006의 γ = 13/25와 어긋난다. 03a가 날짜 붙은 주석만의 노트를 더한다 | T20-TRB-03 |
 | C135 | T20-TRB-03 (brief) | omegaWallFunction의 omega_vis는 모든 omega 모델에 β1 = 0.075를 쓴다 (kOmega 0.072, Wilcox 2006 β0 0.0708). oracle (143.8)도 같아 같은 것끼리 비교한다 | SPEC-LIT 143.8, T20-TRB-03 |
-| C136 | T20-SPC-06 (brief) | Neufeld 충돌 적분 맞춤 계수를 FDS `data.f90` (commit ecef8d4, NIST 공공 영역 고지)에서 가져온다. 출처 근거를 T20-SPC-06a review에서 확인한다 | T20-SPC-06 |
+| C136 | T20-SPC-06 (brief) | **해결 (2026-12-20, T20 SPC-06a `625d79e`)**: review에서 확인했다. FDS `Source/data.f90` (ecef8d4, sha256 `53a60145…cc7aa`)는 NIST 공공 서비스 고지 아래의 미국 정부 저작물이고 copyleft가 없다. 2600-2601행의 계수 여덟 개만 (133.42)에 쓰고, FDS 코드와 bar 기준 상수 `0.00266E-4`는 쓰지 않는다 (전인자는 `K_BOLTZMANN`, `N_AVOGADRO`로 만든다). `chem/transport.rs`, `mixdiff.rs`, `mixdiff.cu` 머리말과 PROVENANCE 행, SPEC-LIT §133.17이 NIST를 출처로 적는다. NOTICE의 FDS 문단은 "FDS 소스에서 옮겨 적은 것이 없다"고 했으므로 그 문장을 고쳤다: FDS 코드는 복사하지 않았고, 이 두 파일은 `data.f90`의 Neufeld 계수 여덟 개만 가져온다. 원래 내용: Neufeld 충돌 적분 맞춤 계수를 FDS `data.f90` (commit ecef8d4, NIST 공공 영역 고지)에서 가져온다. 출처 근거를 T20-SPC-06a review에서 확인한다 | T20-SPC-06 |
 | C137 | T20-SPC-06 (brief) | 극성 분자: Stockmayer δ*와 Cantera의 극성-비극성 ξ 보정을 만들지 않는다. NH3는 Svehla의 점도 맞춤 LJ 12-6으로 나른다 | T20-SPC-06 |
 | C138 | T20-SPC-06 (brief) | Neufeld 맞춤의 유효 범위를 강제하지 않는다 (논문을 읽지 않았다). oracle은 200-1500 K를 덮는다 | T20-SPC-06 |
 | C139 | T20-SPC-06 (brief) | species.cp와 mixtureAveraged를 함께 쓰면 거부된다 (R43): (133.17)이 각 멤버의 상수 D를 읽어 HC flux가 필요하다 | SPEC-LIT 133.17, T20-SPC-06 |
