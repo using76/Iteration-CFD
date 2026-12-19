@@ -767,7 +767,7 @@ field**.
 | `ofgpu-lowmach` | **U, p**, T, turbulence | directory / JSONC |
 | `ofgpu-buoyant` | **U, p**, T, buoyancy | directory |
 | `ofgpu-plume` | **U, p**, T, buoyant plume | directory |
-| `ofgpu-vof` | **U, p**, α — two-phase free surface, laminar or RAS (kEpsilon, realizableKE, kOmegaSST); with a `0/T` and each phase's `cp` and `kappa`, the mixture energy equation and thermal Marangoni (`dSigmaDT`, `T0`) | directory |
+| `ofgpu-vof` | **U, p**, α — two-phase free surface, laminar or RAS (kEpsilon, realizableKE, kOmegaSST); with a `0/T` and each phase's `cp` and `kappa`, the mixture energy equation and thermal Marangoni (`dSigmaDT`, `T0`); cavitation (Kunz, Merkle, Schnerr-Sauer) with `phaseChangeModel` | directory |
 | `ofgpu-cht` | multi-region conduction + conjugate natural convection + thermal stress | JSONC |
 | `ofgpu-datacentre` | data-centre room (fans, tiles, humidity, metrics) | JSONC |
 | `ofgpu-compressible` | **U, p, T** — compressible, all speeds (SPEC-LIT §122-§127) | directory / JSONC |

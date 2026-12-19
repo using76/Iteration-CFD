@@ -1635,6 +1635,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `divSchemes/div(phi,alpha…)`, `div(phirb,alpha…)` in `ofgpu-vof` (T20-VOF-01) | `Gauss linear` (the linear high-order face value of §20.2's FCT) | `divSchemes/default` when there is no entry; `div(T,alpha)` for `div(T,alpha.<phase1>)` | anything else (`Gauss vanLeer`, `Gauss interfaceCompression …`, `Gauss MPLIC`, `bounded Gauss …`), **was silent** | `Gauss linear` | `vof::tests::alpha_div_schemes_other_than_gauss_linear_are_refused_by_name` |
 | `momentumTransport` / `turbulenceProperties` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-01, T20-VOF-03) | the laminar spellings: `simulationType laminar` (model absent or `Stokes`); `RAS`/`RASModel` with the model absent, empty or `laminar`; and (§20.6, T20-VOF-03) `RAS`/`RASModel` with `kEpsilon`, `realizableKE` or `kOmegaSST` (and the registry's capitalised spellings), run in the mixture on `mu_eff = mu_mix + rho_mix nu_t`; `turbulence off` with one of the three runs laminar, bit for bit | `vof_tests::a_turbulent_dam_break_runs_with_each_of_the_three_models` (each closure against the laminar run of the same dam break) | every other RAS model (`RNGkEpsilon`, `kOmega`, `LaunderSharmaKE`, `SpalartAllmaras`, `kOmegaSSTLM`, `kOmegaSSTGamma`, ...) and every other `simulationType`, **was silent** (run laminar) before T20-VOF-01; under §20.6 also `adjustTimeStep yes`, `-maxCo`, `-restartWrite`/`-restartFrom`, a missing `0/k`, `0/<epsilon\|omega>` or `0/nut`, and an `endTime` that is not a whole number of `deltaT` (`Error::Config`, not downgradable) | laminar (the mixture viscosity alone) | `vof::tests::{momentum_transport_other_than_the_three_ras_models_is_refused_by_name, every_laminar_spelling_of_momentum_transport_is_accepted, the_ras_case_controls_follow_the_vof_case}`; `vof_tests::{a_turbulent_dam_break_runs_with_each_of_the_three_models, a_turbulent_run_refuses_what_it_cannot_honour}`; `tests/vof_ras.rs` (the §20.6 gate) |
 | `0/T`, `<phase>/cp` (`Cp`), `<phase>/kappa`, `Prt`, `dSigmaDT`, `T0`, `sigmaMin`, `divSchemes/div(rhoPhi,T)` (`div(phi,T)`), `gradSchemes/grad(T)`, `laplacianSchemes/laplacian(kappaEff,T)`, `solvers/T` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-04) | the mixture energy equation of §20.7, on iff the start-time directory has a `T`: each phase's `cp` and `kappa` (required, positive), `Prt` (default 0.85, under RAS), a non-zero `dSigmaDT` with its `T0` and `sigmaMin` turning §87's model on with the transported `T`, the three schemes and the solver; written `T` after every other field | `vof_tests::a_two_phase_energy_run_writes_t_and_each_entry_moves_the_answer` (`0/T`, `kappa`, `dSigmaDT`, `T0`, `div(rhoPhi,T)`, and the flow bit for bit without Marangoni); `vof_tests::a_turbulent_two_phase_energy_run_writes_t_and_reads_prt` (`Prt`) | a `bounded` prefix on `div(rhoPhi,T)`, a `relaxationFactors` entry for `T` other than 1 and `0/alphat` (through `unsupported_note`); without `T`, a `cp`, `Cp`, `kappa` or `Prt` (`unsupported_note`, naming `0/T`) and `dSigmaDT` (by name, naming §20.7), each **was silent** or refused for want of an energy equation before T20-VOF-04; a missing or non-positive `cp`/`kappa`, `cp` and `Cp` disagreeing, `Prt` not positive, `dSigmaDT` without `T0`, and `-restartWrite`/`-restartFrom` with `T` (`Error::Config`, not downgradable) | isothermal: the entry not read (`-permissive`). Honoured with no pair test: `solvers/T` and `laplacian(kappaEff,T)` (a solver tolerance does not move the answer, and on the fixtures' orthogonal meshes neither does the non-orthogonal correction), `grad(T)` (the fixtures' upwind convection and orthogonal meshes never read it); `sigmaMin` is paired by §87's own floor test `marangoni::tests::the_linear_closure_is_the_one_young_goldstein_and_block_assume`; `Cp` is a spelling of `cp`, held by `the_energy_entries_are_read_from_the_case` step (c) | `vof::tests::{the_energy_entries_are_read_from_the_case, the_energy_entries_that_cannot_be_honoured_are_refused_by_name, the_heat_capacity_flux_is_consistent_with_the_heat_capacity_it_advects, the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does}`; `vof_tests::a_two_phase_energy_run_refuses_what_it_cannot_honour`; `tests/vof_energy.rs` (the §20.7 gates) |
+| `phaseChangeModel`, `pSat`, `KunzCoeffs`, `MerkleCoeffs`, `SchnerrSauerCoeffs` (`UInf`, `tInf`, `n`, `Cc`, `Cv`), `phaseChangeTwoPhaseMixture` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-05) | the three cavitation models of §20.8 (Kunz, Merkle, Schnerr-Sauer) through the mass-transfer hook: `pSat` and each model's coefficients, required and ranged as §20.8 states, Schnerr-Sauer's `Cc`/`Cv` defaulting to 1; the other models' Coeffs dictionaries ignored | `vof_tests::a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer` (`phaseChangeModel`, `pSat`, `UInf`, `tInf`, `Cv`, `n`, and a zero-rate run byte-identical to the plain one; `Cc` against its own base with `pSat -1000`, where the dam break's air condenses, §20.8); `vof::tests::the_phase_change_entries_are_read_from_the_case` | an unknown model (`unsupported`); `phaseChangeTwoPhaseMixture`, and without a model `pSat` or a Coeffs dictionary (`unsupported_note`), each **was silent** before T20-VOF-05; a missing or out-of-range value, `rho1 < rho2`, a sealed domain, a start-time `0/T`, RAS and `-restartWrite`/`-restartFrom` with a model (`Error::Config`, not downgradable) | no phase change (`-permissive`) | `vof::tests::{the_phase_change_entries_are_read_from_the_case, the_phase_change_entries_that_cannot_be_honoured_are_refused_by_name, phase_change_refuses_a_sealed_domain_and_what_it_cannot_combine_with}`; `vof_tests::a_cavitating_run_refuses_what_it_cannot_honour`; `tests/vof_phase_change.rs` (the §20.8 gates) |
 | polyMesh `boundary` `type` (`src/mesh.rs`, `PatchKind::from_type`) | `wall`, `empty`, `symmetry`, `cyclic`, `processor`, `patch` | `mappedWall` → wall; `symmetryPlane` → symmetry; `wedge` is its own kind (§119.1); `cyclicAMI`, `cyclicSlip` → cyclic; `processorCyclic` → processor; unknown → generic | none — a mesh's patch type is a fact about the mesh, not a setting; a `cyclicAMI` pair is imprinted into a conformal one by `io::polymesh` first (§120.13) | — | no test of its own: `from_type` is total, and `io::polymesh` refuses a `cyclic` without a `neighbourPatch` |
 | JSONC `motion` block (`src/io/case_json.rs`, `JsonMotion::lower`; §105.12) | `patches[]` rules `fixed`, `slide`, `move` with a `linear` or `sine` law, and `walls`, in `ofgpu-lowmach` on a transient laminar run | none | an unknown key; a law on `fixed`/`slide`; a `move` without one; a sine period that is not positive; a law that moves nothing; in `ofgpu-lowmach` a steady run, `-restartFrom`, `-restartWrite`, `-heaterPower`, `-sealed`, a turbulence model, `sources`, the `output` block, `-output` other than `foam`, a cyclic pair, a wall whose `U` is not a fixed value, a wall whose `U` value is not its law's velocity at `t = 0`, a moving fixed-velocity patch not in `walls`; the whole block in `ofgpu-k-epsilon`, `ofgpu-sample`, `ofgpu-decompose` | NOT downgradable | `io::case_json::tests::{a_motion_block_lowers_to_its_rule_table, a_motion_law_that_moves_nothing_or_has_no_period_is_refused_by_name, the_motion_reader_refuses_a_law_on_a_fixed_patch_and_a_move_without_one}`; `ofgpu-lowmach`'s `the_motion_block_is_refused_by_name_where_it_cannot_be_honoured` and `the_motion_block_changes_what_the_run_writes_and_the_stroke_follows_its_law` |
 
@@ -2378,8 +2379,266 @@ and a uniform 300 K unmoved through the interface at `rho1 cp1 / rho2 cp2 =
 *Measured* (2026-12-19, f64): A1 2.66e-13, A2 0.0376 K (interface 336.326 K against 336.364 K; the linear interface face carries 1.03 % more heat than the series value, printed), A1' 2.08e-13 with the control 9.85e-2, B1 9.73e-3 K (337.875 K against 337.885 K), B2 0.174 K, B3 8.18e-13; `max |U|` 0 in every column run. The flux identity's worst residual 1.30e-12 against a scale of 784, and a uniform `T` moved by 5.7e-16 relative. §87.6 row 13: the transported and the prescribed run give the same band-mean velocity, 2.3687e-8 m/s, bit for bit (`max |T - x|` 0 after 40 steps); that test solves the pressure by PCG in both runs, an input control: with Gate 87-W's PBiCGStab the prescribed field with its y-wall faces at the owner cell's `x` (one ulp from the face centre's, and no energy equation involved) runs the step-1 pressure solve to its 1000-iteration cap and the next step stops at an alpha Courant number of 1.9e22, where Gate 87-W's own field converges in 439. Unchanged by proof: `ofgpu-validate -sections 11,63` (125 rows) and `-sections 98` (143 rows) identical through `tools/f64_identity.py`, the 60 x 36 dam break to 0.02 s at a fixed `deltaT` and under `-maxCo 0.5` `diff -r` empty against the parent's binary, and §20.6's gate lines identical. Under `single` (1e-6 in at most 100) every run completes and the P rows hold (A2 0.0440 K, B1 8.72e-3 K, B2 0.175 K, the A' control 9.84e-2); A1 1.29e-4, A1' 4.62e-5 and B3 1.17e-5 are printed MISSED against class R's 1e-5, their cause not isolated; the flux identity 5.49e-4 of 784 and the uniform `T` 2.0e-7 hold; the §87.6 row 13 test is ignored under `single` (§112.3).
 
 **Not claimed.** The harmonic face conductivity, a thermal wall function,
-temperature-dependent properties, phase change, viscous heating and pressure
-work; a restart with `T`; a migration-velocity gate (§87.10).
+temperature-dependent properties, phase change (cavitation is §20.8, which
+refuses the energy equation; thermal phase change is T20-VOF-06), viscous
+heating and pressure work; a restart with `T`; a migration-velocity gate
+(§87.10).
+
+### 20.8 Phase change — cavitation (T20-VOF-05)
+
+*Sources:* R. F. Kunz, D. A. Boger, D. R. Stinebring, T. S. Chyczewski,
+J. W. Lindau, H. J. Gibeling, S. Venkateswaran, T. R. Govindan, *Computers &
+Fluids* 29 (2000) 849-875; C. L. Merkle, J. Feng, P. E. O. Buelow, 3rd Int.
+Symp. on Cavitation (CAV1998), Grenoble (1998); G. H. Schnerr, J. Sauer, 4th
+Int. Conf. on Multiphase Flow (ICMF-2001), New Orleans (2001); I. Senocak,
+W. Shyy, *Int. J. Numer. Meth. Fluids* 44 (2004) 975-995 (the comparison
+whose forms the table below follows); Lord Rayleigh, *Phil. Mag.* 34 (1917)
+94-98 (the inertial growth rate); S. V. Patankar, *Numerical Heat Transfer
+and Fluid Flow* (1980) §4.2 (the pointwise-implicit split of a linear
+source). The Kunz and Merkle forms and their `q_inf t_inf` normalisation are
+written as the supervisor stated them from that comparison; checking them
+against the original papers is a review item. No GPL-licensed source was
+consulted.
+
+**The hook.** Phase 1 (`alpha = 1`, the first entry of `phases`) is the
+liquid, phase 2 its vapour. `mdot` [kg/(m^3 s)] is the mass converted per unit
+volume and time, positive for condensation (phase 2 to phase 1). Every model
+gives two non-negative cell coefficients `mc`, `mv`, frozen at the step's
+start state:
+
+```text
+mdot = mc (1 - alpha) - mv alpha
+d(alpha)/dt + div(phi alpha) + div(phi_r alpha (1 - alpha)) = mdot / rho1
+div(u) = mdot (1/rho1 - 1/rho2)
+```
+
+The pair conserves the mixture mass (phase 1 gains what phase 2 loses) and the
+momentum equation is unchanged. In advective form
+`D(alpha)/Dt = mdot ((1 - alpha)/rho1 + alpha/rho2) = mdot rho/(rho1 rho2)`.
+`rho1 >= rho2` is required (refused otherwise); `rho1 = rho2` is allowed and
+has no dilatation. The linear split is this tree's: it makes the source
+implicit and bounded for every model here, and it is exact for Merkle and
+Kunz's evaporation.
+
+**The alpha source (in the sub-cycle).** In every sub-cycle of §20.2, after
+the low-order update and before the limiter iterations, one launch:
+
+```text
+a        = alpha                                  the low-order value
+an       = (a + dtau mc / rho1) / (1 + dtau (mc + mv) / rho1)
+alpha    = an
+mdot    += (1/n_sub) (mc (1 - an) - mv an)
+```
+
+`mdot` is zeroed at the top of the alpha solve, so after the loop it is the
+step's rate, the average of the applied ones, accumulated beside
+`alpha_phi_sum`. Since `an - a = dtau (mc (1 - an) - mv an)/rho1`,
+`(alpha^{n+1} - alpha^n) V/dt + Σ_f alpha_phi_sum_f = V mdot / rho1` holds to
+round-off (`the_alpha_source_is_conserved_with_the_limited_alpha_flux`). The
+source sees the same `dtau` as the flux it competes with, and the limiter
+measures its room from the post-source value with its global bounds. The map
+`a -> an` sends `[0, 1]` into `[0, 1]` for any `dtau, mc, mv >= 0`, so with a
+solenoidal flux `alpha` stays bounded; with the dilatation the low-order update
+keeps `alpha >= 0` but can exceed 1 by up to `dtau |Σ_f phi_f| / V` in a
+compressing (condensing) cell, which the Courant number below bounds. There is
+no clip: a clip would break the identity above, which the pressure source
+relies on. The coefficients read `alpha` clamped to `[0, 1]`; the field itself
+is never clamped.
+
+**The sub-cycle count.** Between `vofCourant` and its reduction,
+`co = max(co, |mc (1 - a) - mv a| kpc)` with `kpc = (1/rho2 - 1/rho1)/(1 +
+c_alpha)`, so the step's Courant number is `max(Co_adv, Co_pc)` with
+`Co_pc = dt max_c |mdot_c| (1/rho2 - 1/rho1)`, the dilatation Courant number.
+`n_sub`, `nAlphaSubCycles`, `maxAlphaSubCycles` and the adaptive step (`-maxCo`,
+`adjustTimeStep`) therefore hold it too.
+
+**The pressure equation.** After the face-flux sum of `phi_HbyA`, `p_rgh`'s
+source gains `(1/rho2 - 1/rho1) V mdot` (`fvm_su`). With the laplacian
+assembled as `(A p)_P = Σ_f gD (p_N - p_P)` and the source `Σ_f phi_HbyA`, the
+corrected flux has `Σ_f phi_f = V mdot (1/rho1 - 1/rho2)`, the dilatation
+(checked against `smpFaceFluxSum` and measured by Gate K's K4). A sealed
+domain (no `fixedValue`-type level on `p_rgh`) is refused in `initialise` and
+again in each step after the VOF-family conditions are refreshed: the phases
+are incompressible and change volume, and the mean removal of a pinned system
+would silently delete the dilatation. `continuity_error` reports
+`max_c |Σ_f phi_f - V_c mdot_c (1/rho1 - 1/rho2)|`. The momentum equation's
+mass identity (§20.3) now carries the lag of the segregated step:
+
+```text
+(rho - rho0) V/dt + Σ_f rho_phi_f = V (1 - rho2/rho1)(mdot^n - mdot^{n-1}) + rho2 (solver residual)
+```
+
+because `alpha` is advected by the `phi` of step `n-1` (dilatation `mdot^{n-1}`)
+and sourced by `mdot^n`. It telescopes: the mixture mass defect at any time is
+`dt V (1 - rho2/rho1)(mdot^N - mdot^0)`, `O(dt)`, never accumulating. Gate K
+row K3 measures it; removing it is a review item.
+
+**The models.** `p = p_rgh + rho (g . x_c)` (§20.5's static pressure, `rho`
+the mixture at `alpha^n`), `p_v = pSat`, `a = clamp(alpha^n, 0, 1)`,
+`av = 1 - a`, `q_inf = rho1 U_inf^2 / 2`:
+
+| model | `mc` (multiplies `1 - alpha`) | `mv` (multiplies `alpha`) |
+|---|---|---|
+| Kunz | `Cc rho2 a^2 / t_inf` for every `p` (Kunz's production term has no pressure) | `Cv rho2 max(p_v - p, 0) / (q_inf t_inf)` |
+| Merkle | `Cc rho1 max(p - p_v, 0) / (q_inf t_inf)` | `Cv (rho1^2/rho2) max(p_v - p, 0) / (q_inf t_inf)` |
+| Schnerr-Sauer | `Cc K cbrt(a^4 / av)` if `p > p_v` and `av > 0`, else 0 | `Cv K cbrt(a av^2)` if `p < p_v`, else 0 |
+
+For Schnerr-Sauer `n` is the bubble count per unit liquid volume,
+`R_B = cbrt((3/(4 pi n)) av/a)`, `U_R = sqrt((2/3)|p - p_v|/rho1)`,
+`K = (rho1 rho2/rho) kss U_R` with `kss = 3 cbrt(4 pi n/3)`, so that
+`mc (1 - a) = mv a = (rho1 rho2/rho) a av (3/R_B) U_R` (times `Cc` or `Cv`):
+Schnerr & Sauer's rate written without a division by `R_B` or `a`, both of
+which vanish at the ends; `av` is exactly 0 or at least half an ulp of 1, so
+`cbrt(a^4/av)` cannot overflow. Schnerr-Sauer needs vapour to act on: pure
+liquid does not cavitate and pure vapour does not condense, so a case must
+seed nuclei (`alpha < 1`). At `p = p_v` exactly every rate is 0. The host
+forms the constants once (Kunz `kc = Cc rho2/t_inf`, `kv = Cv rho2/(q_inf
+t_inf)`; Merkle `kc = Cc rho1/(q_inf t_inf)`, `kv = Cv rho1 rho1/(rho2 q_inf
+t_inf)`; Schnerr-Sauer `rho1 rho2`, `kss`, `2/(3 rho1)`), and the kernel forms
+`p` with round-to-nearest products and sums so that no contraction moves
+`p - p_v` (the host twin of `the_mass_transfer_coefficients_follow_the_stated_models`
+reproduces it). Kunz's `a^2` is the one frozen non-linear coefficient besides
+Schnerr-Sauer's: an `O(dt)` lag.
+
+**Library.** `PhaseChangeModel` (public: `Kunz { p_sat, u_inf, t_inf, c_c,
+c_v }`, `Merkle { .. }` the same, `SchnerrSauer { p_sat, n, c_c, c_v }`;
+`name`, `validate`, `from_case`, `describe`); `Vof::enable_phase_change`
+(after `Vof::new`, before `initialise`), `phase_change_is_on`,
+`phase_change`, `mass_transfer_rate` (the step's `mdot`, cells) and
+`mass_transfer_coefficients`. Its state (`VofPhaseChange`, private: the model,
+the host constants, six kernel handles and `mc`, `mv`, `mdot` of length
+`n_local`) is allocated there, and `cuda/vof_phase_change.cu` is loaded only
+there, so a run without phase change neither loads the module nor launches a
+kernel of it and is the step it was, bit for bit. Refused by `Error::Config`
+naming this section: a second `enable_phase_change`, `rho1 < rho2`, a model
+that fails `validate`, and the energy equation of §20.7 beside a cavitation
+model in either order (the three models carry no latent heat, and the
+conservative energy equation would read the mass exchange as sensible heat).
+`VofProperties`, `VofControls`, `VofThermal` and `VofPerformance` are
+unchanged.
+
+**The case route.** Read from the first of `constant/transportProperties` and
+`constant/physicalProperties` that exists; each value is its entry's last
+number (a dimension set is allowed):
+
+| entry | symbol | unit | with a model |
+|---|---|---|---|
+| `phaseChangeModel` | | | `none` (or absent), `Kunz`, `Merkle`, `SchnerrSauer` |
+| `pSat` | `p_v` | Pa, in the level of `p_rgh + rho g.x` | required, finite |
+| `KunzCoeffs/UInf`, `MerkleCoeffs/UInf` | `U_inf` | m/s | required, `> 0` |
+| `KunzCoeffs/tInf`, `MerkleCoeffs/tInf` | `t_inf` | s | required, `> 0` |
+| `KunzCoeffs/Cc`, `Cv`; `MerkleCoeffs/Cc`, `Cv` | `Cc`, `Cv` | - | required, `>= 0` |
+| `SchnerrSauerCoeffs/n` | `n` | 1/m^3 of liquid | required, `> 0` |
+| `SchnerrSauerCoeffs/Cc`, `Cv` | `Cc`, `Cv` | - | default 1 (the paper's model), `>= 0` |
+
+A missing or out-of-range value is an `Error::Config` naming
+`constant/<file>: <entry path>` and this section; `rho1 < rho2` names both
+phases and their `rho`. The Coeffs dictionary of a model other than the
+selected one is ignored (cases keep several). An unknown model name goes
+through `unsupported` (menu `none, Kunz, Merkle, SchnerrSauer`, fallback "none
+- no phase change"). `phaseChangeTwoPhaseMixture`, whatever its value and with
+or without `phaseChangeModel`, is refused through `unsupported_note` ("this
+tree's keyword is phaseChangeModel, and its models are SPEC-LIT 20.8's, not
+claimed to equal another code's", fallback "ignored"); without a model a
+`pSat`, `KunzCoeffs`, `MerkleCoeffs` or `SchnerrSauerCoeffs` (the first found
+in that order) is refused through `unsupported_note` naming it and
+`phaseChangeModel`. Each of these ran silently before T20-VOF-05;
+`-permissive` runs the case without phase change. The driver refuses a model
+together with a start-time `T` (the reason above), with §20.6's RAS (no gate
+covers the RAS models in a dilating mixture flux; turbulent cavitation is a
+review item) and with `-restartWrite`/`-restartFrom` (the `.mcr` carries
+alpha, U, p_rgh, phi, alphaPhi, rhoPhi and rho0, which is everything a
+phase-change step reads, since `mc` and `mv` are recomputed from `alpha` and
+`p_rgh` at the top of every step, but no test proves a resumed run bit for bit
+yet). The banner prints one `phase change (SPEC-LIT 20.8)` line, the report
+line gains `mdot [min, max]` (cells, at report steps only), and no new field is
+written.
+
+**Gates** (`tests/vof_phase_change.rs`, both builds, through the public API).
+A uniform cavity column: 10 cells over `L = 1e-4` m (`h = 1e-5`), a wall at
+`xMin`, `p_rgh` fixed at 0 on `xMax` (the pressure datum), the rest `empty`;
+`rho` 1000 / 10, `mu` 1e-3 / 1e-3, `sigma = 0`, `g = 0`, `c_alpha = 0` (no
+interface compression: these gates test the source, and the measured note
+below says what compression does to a uniform `0 < alpha < 1` column);
+PCG/DIC for `p_rgh`, two correctors; `alpha` uniform `alpha0` with
+`zeroGradient` at both ends, `U = 0`. `pSat = +1e4` Pa (evaporation) or
+`-1e4` Pa (condensation), a gauge value against the outlet's datum, so
+`|p - p_v| = 1e4`; `U_inf = 1`, `t_inf = 0.01` (`q_inf t_inf = 5` Pa s). With `alpha` uniform and
+`g = 0` every cell obeys the 0-D equation
+`d alpha/dt = mdot (alpha) rho / (rho1 rho2)` to the column's acceleration
+pressure `rho (dD/dt + D^2)(L^2 - x^2)/2` (at most 99 Pa against `|p - p_v| =
+1e4`, the reason the column is short), and the scheme's own recurrence, in f64
+on the host from the GPU's per-step `n_sub`, is D2 with the low-order update
+`a - dtau a m_prev (1/rho1 - 1/rho2)` of the previous step's dilatation. The
+closed forms:
+
+- Kunz condensation (`Cc 1, Cv 0.05`, `pSat -1e4`, `alpha0 0.5`, so `mv = 0`
+  and `mc = 1000 a^2` for every `p`): with `kap = rho1/rho2 - 1 = 99`,
+  `Kc = 1000`, partial fractions give
+  `t(alpha) = (rho1/Kc)[(1 - kap) ln(alpha/alpha0) - (1/alpha - 1/alpha0) -
+  ln((1 - alpha)/(1 - alpha0))/(1 + kap) + (kap^2/(1 + kap)) ln((1 + kap
+  alpha)/(1 + kap alpha0))]`, inverted by 200 bisections; `alpha(0.02) =
+  0.661442`.
+- Kunz and Merkle evaporation (constant `mv`): `d alpha/dt = -alpha (A + B
+  alpha)` with `A = mv/rho1`, `B = mv (1/rho2 - 1/rho1)`, Bernoulli:
+  `alpha(t) = A alpha0 / ((A + B alpha0) e^{A t} - B alpha0)`; Kunz (`Cc 0,
+  Cv 0.05`, `alpha0 1`) `A = 1, B = 99`, `alpha(0.01) = 0.498749`; Merkle
+  (`Cc 5e-4, Cv 1e-5`) `A = 2, B = 198`, `alpha(0.01) = 0.331111`.
+- Merkle condensation (`alpha0 0.5`, `mc = 1000`): the same form in
+  `beta = 1 - alpha` with `A' = mc/rho2 = 100`, `B' = mc (1/rho1 - 1/rho2) =
+  -99`; `alpha(0.01) = 0.732296`.
+- Schnerr-Sauer (`n 1e4, Cc 1, Cv 1`): with `alpha = 1/(1 + n (4 pi/3) R^3)`
+  the rate is exactly `dR/dt = +/- U_R`, Rayleigh's inertial asymptote whatever
+  the density ratio: `R(t) = R0 +/- U_R t`, `U_R = 2.581989` m/s; growth
+  (`alpha0 0.999`, to 0.01 s) `R0 = 2.8804e-3`, `R = 2.8700e-2` m,
+  `alpha = 0.502449`; collapse (`alpha0 0.5`, to 0.008 s) `R0 = 2.8794e-2`,
+  `R = 8.138e-3`, `alpha = 0.977921`.
+
+R rows are class R (`roundoff_tol`, printed MISSED under `single`); P rows hold
+one bar in both builds. Every row is printed; an R row that misses under
+`single` prints `[20.8] MISSED` and the test goes on, any other miss prints
+`[20.8] MISSED` and fails the test after its last row (`tests/vof_energy.rs`'s
+convention).
+
+| row | statement | bar |
+|---|---|---|
+| K0 (R) | the cell spread `max alpha - min alpha` after every step, Kunz condensation, `dt` 2e-5 and 1e-5 | 1e-12 |
+| K1 (R) | cell 0 against the recurrence, every step, both runs | 1e-9 |
+| K2 (P) | `alpha_0(0.02)` against `t(alpha)`, both runs (expected error `-3.459e-4` and `-1.731e-4`) | 1e-3 |
+| K3 (R) | the lag residual above over `V max|mdot|`, last step at `dt` 2e-5 (printed also without the lag term) | 1e-9 |
+| K4 (R) | `continuity_error / (V max|mdot (1/rho1 - 1/rho2)|)`, last step, both runs | 1e-9 |
+| K5 (P) | the order `err(2e-5)/err(1e-5)` | [1.9, 2.1] |
+| KE1, KE2 (P) | Kunz evaporation against Bernoulli; cell 0 against the recurrence | 5e-4; 1e-4 |
+| ME1, MC1 (P) | Merkle evaporation, condensation against Bernoulli | 5e-4; 1e-3 |
+| ME2, MC2 (P) | cell 0 against the recurrence | 1e-4 |
+| SE1, SC1 (P) | Schnerr-Sauer growth, collapse against `R0 +/- U_R t` | 1e-2; 2e-3 |
+| SE2, SC2 (P) | cell 0 against the recurrence | 1e-4 |
+
+Library tests (`src/vof.rs`): `the_alpha_source_is_conserved_with_the_limited_alpha_flux`
+(the identity of the alpha source, to `roundoff_tol(1e-10)` of its scale, on
+the rotating 40 x 40 blob of `the_mass_flux_is_consistent_with_the_density_it_advects`
+with a Merkle model on a `p_rgh` that evaporates left of the centre and
+condenses right of it); `the_mass_transfer_coefficients_follow_the_stated_models`
+(the three models' `mc`, `mv` against a host twin under gravity, class R
+1e-13); `the_phase_change_entries_are_read_from_the_case`;
+`the_phase_change_entries_that_cannot_be_honoured_are_refused_by_name`;
+`a_phase_change_model_with_zero_rates_leaves_the_step_bit_for_bit` (Kunz with
+`Cc = Cv = 0` against no model, ten steps); `phase_change_refuses_a_sealed_domain_and_what_it_cannot_combine_with`.
+Driver tests: `vof_tests::a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer`
+(the pairs below and a zero-rate run byte-identical to the plain one) and
+`vof_tests::a_cavitating_run_refuses_what_it_cannot_honour`.
+
+*Measured* (2026-12-20). The library rows hold in f64: the alpha-source identity's worst residual 6.12e-19 against a scale of 1.87e-4 (`alpha` after the source in `[-3.5e-18, 1]`, `mdot` in `[-27.5, 97.5]`), the device coefficients against the twin 0 (Kunz, Merkle) and 2.1e-16 (Schnerr-Sauer), and the zero-rate run bit for bit with no signed zero. **The column gates' first run missed.** As first written (`c_alpha = 1`, `pSat = 1e5`, `p_out` 9e4 / 1.1e5) the column did not stay uniform: Kunz condensation's spread K0 reached 0.946 (`dt` 2e-5) and 0.997 (`dt` 1e-5), so K1 was 7.6e-2 / 7.8e-2, K2 +7.58e-2 / -7.86e-2 (`alpha_0(0.02)` 0.737236 / 0.582869 against 0.661442) and K5 -0.965; KE1 6.12e-2, KE2 6.94e-2; ME1 5.91e-2, ME2 7.06e-2, MC1 4.64e-2, MC2 4.66e-2; SE1 0.186, SE2 0.181, SC1 1.80e-2, SC2 7.69e-2 (the collapse run reached `alpha` 1.000047, the condensing overshoot stated above); K3 9.27e-10 and K4 7.22e-10 / 9.68e-10 held. Under `single` the same (K2 +6.08e-2 / +6.05e-2, KE1 5.64e-2, ME1 5.99e-2, MC1 5.87e-2, SE1 0.195, SC1 4.24e-2, K3 0.301, K4 0.221 / 0.145). Two premises of the fixture were wrong, and the review changed its inputs, not a bar. (i) Interface compression acts in a uniform `0 < alpha < 1` column. Where `|grad alpha|` is below §20.1's `epsN` (`1e-8` over the cube root of the mean cell volume, here 1e-3 /m) the normal is about `grad alpha / epsN`, so the compression flux `c_alpha |phi| alpha (1 - alpha) n` is an anti-diffusion of coefficient about `c_alpha |U| alpha (1 - alpha) / epsN`, some 0.3 m^2/s at the column's 1.4e-3 m/s against the mesh's `h^2/dt` of 5e-6 m^2/s. In Kunz evaporation the cell spread that the column's acceleration pressure put into `mdot` was 4.5e-8 at step 2 and 4e-3 at step 21, and the limiter's bounds then held the column split. A probe with only `c_alpha = 0` changed kept the column uniform to 1.6e-11 and held every P row (K2 -3.459e-4 / -1.731e-4, K5 1.9985, KE1 8.07e-5, ME1 1.46e-5, MC1 1.71e-4, SE1 4.81e-3, SC1 3.47e-4), so the gates run `c_alpha = 0`. (ii) The R bars of K0, K3 and K4 assume a pressure solve whose rounding is small against the pressure differences the fluxes see. With `p` near 1e5 Pa that probe still left K0 1.6e-11 / 5.7e-12, K3 1.8e-9 and K4 6.4e-10 / 4.2e-10; with only the datum then moved (the outlet at 0, `pSat` +1e4 or -1e4, the same `|p - p_v|`) they are 1.1e-16 / 0, 8.6e-12 and 1.5e-15 / 1.0e-15, so the floor was the pressure level, and the gates take the outlet as their datum. **As gated**, f64: K0 1.1102e-16 / 0, K1 0 / 0, K2 3.4594e-4 / 1.7310e-4, K3 8.6320e-12 (1.4772e-5 without the lag term), K4 1.4667e-15 / 1.0367e-15, K5 1.9985, KE1 8.0662e-5, KE2 4.9739e-6, ME1 1.4639e-5, ME2 1.9792e-5, MC1 1.7113e-4, MC2 7.6333e-7, SE1 4.8144e-3, SE2 4.7951e-6, SC1 3.4719e-4, SC2 1.7648e-6, every row inside its bar with `n_sub` 1 throughout. Under `single` every row holds (K0 5.96e-8 / 5.96e-8, K1 7.31e-7 / 4.66e-6, K2 3.4555e-4 / 1.6918e-4, K4 3.23e-7 / 6.45e-7, K5 2.0425, KE1 7.5635e-5, KE2 5.00e-6, ME1 2.0661e-5, ME2 1.97e-5, MC1 1.6612e-4, MC2 4.45e-6, SE1 4.8089e-3, SE2 3.54e-6, SC1 3.4651e-4, SC2 1.77e-6) but K3, 2.17e-2 (2.18e-2 without the lag term) against class R's 1e-5, printed MISSED, its cause not isolated by a probe: one f32 spacing of `rho` at 664 kg/m^3 (6.1e-5) over `dt = 2e-5` is 2.06e-2 of `max|mdot|` (148 kg/(m^3 s)), and `(rho - rho0) V/dt` is formed from `rho` stored in f32. A case whose vapour is distributed through the cells rather than held behind an interface (a cavitation cloud) meets mechanism (i) too: it should state `cAlpha 0`. `ofgpu-vof` neither warns nor switches compression off where mass transfer acts; that is a review item. In the driver, pairs `Cc` (1e-6 against 1e-7) did not move the written `alpha.water` in the first run: in the dam break `p = p_rgh + rho g.x` exceeds `pSat 1000` only where `1 - alpha` is round-off (the run's largest positive `mdot` was 4e-36). The pair now runs against its own base with `pSat -1000`, below the air's gauge pressure, and moves the answer; every other pair moves it and the zero-rate run is byte-identical. The library tests pass under `single` (the alpha-source identity 3.16e-10 of 1.87e-4, the zero-rate run bit for bit); the coefficient twin, in f64, prints 30 entries MISSED (worst 7.63e-3 relative, on cells 1 Pa from `p_v`, which is f32's spacing of 7.8e-3 Pa at 1e5 Pa over 1 Pa). Unchanged by proof: `ofgpu-validate -sections 11,63` (126 rows) and `-sections 98` (144 rows) identical through `tools/f64_identity.py`, the 60 x 36 dam break to 0.02 s at a fixed `deltaT` and under `-maxCo 0.5` `diff -r` empty against the parent's binary, §20.6's and §20.7's gate lines identical, and every cubin's SASS as before apart from the new `vof_phase_change.cubin` and, in f64, `solidblock.cubin`, which flipped to another hash on this rebuild with nothing it reads changed (`solidblock.cu` and `ofgpu_device.cuh` untouched; §118.4's recorded nvcc nondeterminism): its kernel `solidBlockRow` holds the same multiset of arithmetic and memory instructions in another order, its moves and padding differing.
+
+**Not claimed.** A lag correction of the residual above; turbulent cavitation
+(RAS with phase change, a turbulence-damping correction); thermal effects of
+cavitation; a non-condensable gas; Rayleigh-Plesset bubble inertia
+(Schnerr-Sauer is its asymptotic growth); a restart that carries phase change;
+writing `mdot`; a GUI entry; the sucking-interface and Scriven gates (thermal
+phase change is T20-VOF-06). The column gates are 0-D in content (a uniform
+phase fraction) and say nothing about sheet or cloud cavitation; no gate is
+against an experiment. The column gates run without interface compression,
+so they say nothing of compression acting on a mixture.
 
 ---
 

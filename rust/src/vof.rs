@@ -32,7 +32,12 @@
 //!     Shih et al. 1995) run in the mixture, with §38.5(ii)'s transpose
 //!     stress; §20.7 (T20-VOF-04), the mixture energy equation (Patankar
 //!     1980 §4.2-4.3, with §20.3's flux identity carried to `rho cp`) and
-//!     through it §87's Marangoni model from the case.
+//!     through it §87's Marangoni model from the case; §20.8 (T20-VOF-05),
+//!     cavitation as a mass-transfer hook: R. F. Kunz et al., *Computers &
+//!     Fluids* 29 (2000) 849 and C. L. Merkle, J. Feng, P. E. O. Buelow,
+//!     CAV1998, in the forms compared by I. Senocak, W. Shyy, *Int. J.
+//!     Numer. Meth. Fluids* 44 (2004) 975; G. H. Schnerr, J. Sauer,
+//!     ICMF-2001; Patankar (1980) §4.2 for the pointwise-implicit source.
 //! No GPL-licensed source was consulted.
 //!
 //! # What this module owns
@@ -81,6 +86,16 @@
 //! `alpha` and the accumulated limited flux (`rho_cp_phi` built as step 4
 //! builds `rho_phi`), then copied into §87's driving field when that model is
 //! on. Without it nothing of the energy equation is allocated or launched.
+//!
+//! With phase change on ([`Vof::enable_phase_change`], §20.8) step 2 first
+//! freezes the model's `mc`, `mv` from `alpha^{n-1}` and `p_rgh^{n-1}`, the
+//! Courant number also counts `|mdot| (1/rho2 - 1/rho1)`, and each sub-cycle
+//! applies the source `mdot/rho1` pointwise-implicitly on the low-order value
+//! before the limiter, accumulating the step's `mdot`; step 7 adds the
+//! dilatation `V mdot (1/rho2 - 1/rho1)` to `p_rgh`'s source. The identity
+//! below then holds with `V (1 - rho2/rho1)(mdot^n - mdot^{n-1})` on its
+//! right-hand side. Without it nothing of phase change is allocated or
+//! launched.
 //!
 //! Step 2 comes first because steps 3 and 4 are statements about the *new*
 //! `alpha`, and because the momentum equation must see a `rho_phi` consistent
@@ -516,6 +531,321 @@ impl Default for VofThermal {
 }
 
 // ==========================================================================
+//  Phase change - cavitation (SPEC-LIT 20.8, T20-VOF-05)
+// ==========================================================================
+
+/// SPEC-LIT 20.8: the mass-transfer model of a two-phase run. Phase 1 is the liquid, phase 2 its vapour.
+/// VOF-06 adds a Lee arm; keep every match on it in this file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PhaseChangeModel {
+    /// Kunz et al. (2000), in the form compared by Senocak & Shyy (2004). Case: KunzCoeffs.
+    Kunz { p_sat: Scalar, u_inf: Scalar, t_inf: Scalar, c_c: Scalar, c_v: Scalar },
+    /// Merkle, Feng & Buelow (1998), in the same form. Case: MerkleCoeffs.
+    Merkle { p_sat: Scalar, u_inf: Scalar, t_inf: Scalar, c_c: Scalar, c_v: Scalar },
+    /// Schnerr & Sauer (2001); `n` bubbles per unit liquid volume. Case: SchnerrSauerCoeffs.
+    SchnerrSauer { p_sat: Scalar, n: Scalar, c_c: Scalar, c_v: Scalar },
+}
+
+/// The case spellings `phaseChangeModel` takes (SPEC-LIT 20.8).
+const PHASE_CHANGE_MENU: [&str; 4] = ["none", "Kunz", "Merkle", "SchnerrSauer"];
+
+impl PhaseChangeModel {
+    /// "Kunz" | "Merkle" | "SchnerrSauer" (the case spelling).
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Kunz { .. } => "Kunz",
+            Self::Merkle { .. } => "Merkle",
+            Self::SchnerrSauer { .. } => "SchnerrSauer",
+        }
+    }
+
+    /// `pSat`, Pa, in the pressure level of `p_rgh + rho g.x`.
+    fn p_sat(&self) -> Scalar {
+        match *self {
+            Self::Kunz { p_sat, .. } | Self::Merkle { p_sat, .. } | Self::SchnerrSauer { p_sat, .. } => p_sat,
+        }
+    }
+
+    /// Every entry as (case path, value, range): `pSat` finite (`None`),
+    /// `UInf`, `tInf` and `n` above zero (`Some(true)`), `Cc` and `Cv` at
+    /// least zero (`Some(false)`).
+    fn entries(&self) -> Vec<(String, Scalar, Option<bool>)> {
+        let d = format!("{}Coeffs", self.name());
+        let mut v = vec![("pSat".to_string(), self.p_sat(), None)];
+        match *self {
+            Self::Kunz { u_inf, t_inf, c_c, c_v, .. } | Self::Merkle { u_inf, t_inf, c_c, c_v, .. } => {
+                v.push((format!("{d}/UInf"), u_inf, Some(true)));
+                v.push((format!("{d}/tInf"), t_inf, Some(true)));
+                v.push((format!("{d}/Cc"), c_c, Some(false)));
+                v.push((format!("{d}/Cv"), c_v, Some(false)));
+            }
+            Self::SchnerrSauer { n, c_c, c_v, .. } => {
+                v.push((format!("{d}/n"), n, Some(true)));
+                v.push((format!("{d}/Cc"), c_c, Some(false)));
+                v.push((format!("{d}/Cv"), c_v, Some(false)));
+            }
+        }
+        v
+    }
+
+    /// D7's ranges, each error naming the case entry path ("KunzCoeffs/UInf", "pSat") and "SPEC-LIT 20.8".
+    pub fn validate(&self) -> Result<()> {
+        for (key, v, range) in self.entries() {
+            if let Some(want) = range_error(v, range) {
+                return Err(Error::Config(format!(
+                    "phaseChangeModel {}: {key} = {v}; it must be {want} (SPEC-LIT 20.8)",
+                    self.name()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// D7. Ok(None) without a model (after the refusals of D7's WITHOUT list).
+    ///
+    /// Reads the first of `constant/transportProperties` and
+    /// `constant/physicalProperties` that exists. A value is its entry's last
+    /// number (a dimension set is allowed). With a model `pSat` is required
+    /// and finite, `UInf`, `tInf` and `n` finite and above zero, `Cc` and `Cv`
+    /// finite and at least zero (Schnerr-Sauer's default to 1), and
+    /// `rho1 >= rho2`; the Coeffs dictionary of a model other than the
+    /// selected one is ignored. Without one a `pSat` or a Coeffs dictionary is
+    /// refused through `unsupported_note`, as is `phaseChangeTwoPhaseMixture`
+    /// whatever else the case says; an unknown model name through
+    /// `unsupported`.
+    pub fn from_case(case_dir: &Path, props: &VofProperties) -> Result<Option<Self>> {
+        let mut file = None;
+        for nm in ["transportProperties", "physicalProperties"] {
+            let p = case_dir.join("constant").join(nm);
+            if p.exists() {
+                file = Some((nm, FoamDict::read(&p)?));
+                break;
+            }
+        }
+        let Some((nm, d)) = file else { return Ok(None) };
+
+        if d.has("phaseChangeTwoPhaseMixture") {
+            crate::io::contract::unsupported_note(
+                &format!("constant/{nm}: phaseChangeTwoPhaseMixture"),
+                d.get_or("phaseChangeTwoPhaseMixture", "").trim(),
+                &[],
+                "this tree's keyword is phaseChangeModel, and its models are SPEC-LIT 20.8's, not claimed to \
+                 equal another code's",
+                "ignored",
+                (),
+            )?;
+        }
+
+        let word = first_word(&d, "phaseChangeModel");
+        if word.is_empty() || word == "none" {
+            let stray = ["pSat", "KunzCoeffs", "MerkleCoeffs", "SchnerrSauerCoeffs"]
+                .into_iter()
+                .find(|k| d.has(k) || d.dict_exists(k));
+            let Some(key) = stray else { return Ok(None) };
+            return crate::io::contract::unsupported_note(
+                &format!("constant/{nm}: {key}"),
+                d.get(key).map(str::trim).unwrap_or("a dictionary"),
+                &[],
+                &format!(
+                    "{key} is read only by the cavitation models of SPEC-LIT 20.8, which run when \
+                     phaseChangeModel names one; this case names none"
+                ),
+                "nothing - no phase change",
+                None,
+            );
+        }
+
+        // The number at `key`, its last token: `None` range finite,
+        // `Some(true)` above zero, `Some(false)` at least zero; a missing key
+        // takes `default` or is a hard error.
+        let number = |key: &str, range: Option<bool>, default: Option<Scalar>| -> Result<Scalar> {
+            let Some(raw) = d.get(key) else {
+                return default.ok_or_else(|| {
+                    Error::Config(format!(
+                        "constant/{nm}: {key} is missing; phaseChangeModel {word} needs it (SPEC-LIT 20.8)"
+                    ))
+                });
+            };
+            let v = crate::io::dict::last_number(raw.trim()).map(|v| v as Scalar).unwrap_or(Scalar::NAN);
+            match range_error(v, range) {
+                None => Ok(v),
+                Some(want) => Err(Error::Config(format!(
+                    "constant/{nm}: {key} = \"{}\"; phaseChangeModel {word} needs it {want} (SPEC-LIT 20.8)",
+                    raw.trim()
+                ))),
+            }
+        };
+
+        let model = match word.as_str() {
+            "Kunz" | "Merkle" => {
+                let c = format!("{word}Coeffs");
+                let p_sat = number("pSat", None, None)?;
+                let u_inf = number(&format!("{c}/UInf"), Some(true), None)?;
+                let t_inf = number(&format!("{c}/tInf"), Some(true), None)?;
+                let c_c = number(&format!("{c}/Cc"), Some(false), None)?;
+                let c_v = number(&format!("{c}/Cv"), Some(false), None)?;
+                if word == "Kunz" {
+                    Self::Kunz { p_sat, u_inf, t_inf, c_c, c_v }
+                } else {
+                    Self::Merkle { p_sat, u_inf, t_inf, c_c, c_v }
+                }
+            }
+            "SchnerrSauer" => Self::SchnerrSauer {
+                p_sat: number("pSat", None, None)?,
+                n: number("SchnerrSauerCoeffs/n", Some(true), None)?,
+                c_c: number("SchnerrSauerCoeffs/Cc", Some(false), Some(1.0))?,
+                c_v: number("SchnerrSauerCoeffs/Cv", Some(false), Some(1.0))?,
+            },
+            other => {
+                return unsupported(
+                    &format!("constant/{nm}: phaseChangeModel"),
+                    other,
+                    &PHASE_CHANGE_MENU,
+                    "none - no phase change",
+                    None,
+                )
+            }
+        };
+        if props.rho1 < props.rho2 {
+            let names = phase_names(case_dir)?;
+            return Err(Error::Config(format!(
+                "constant/{nm}: phaseChangeModel {word} takes phase 1 ({}, rho {}) as the liquid and phase 2 \
+                 ({}, rho {}) as its vapour, so rho1 >= rho2 is required; list the liquid first in phases \
+                 (SPEC-LIT 20.8)",
+                names[0], props.rho1, names[1], props.rho2
+            )));
+        }
+        model.validate()?;
+        Ok(Some(model))
+    }
+
+    /// One banner line containing "SPEC-LIT 20.8", the model name, pSat, every coefficient, and
+    /// "<phase 1 name> is the liquid".
+    pub fn describe(&self, names: &[String; 2], props: &VofProperties) -> String {
+        let coeffs: Vec<String> = self
+            .entries()
+            .iter()
+            .skip(1)
+            .map(|(k, v, _)| format!("{} {v}", k.rsplit('/').next().unwrap_or(k)))
+            .collect();
+        format!(
+            "phase change (SPEC-LIT 20.8): {} | pSat {} Pa | {} | {} is the liquid (rho {}), {} its vapour \
+             (rho {}): an alpha source in the sub-cycle and the p_rgh dilatation",
+            self.name(),
+            self.p_sat(),
+            coeffs.join(", "),
+            names[0],
+            props.rho1,
+            names[1],
+            props.rho2
+        )
+    }
+}
+
+/// `None` when `v` is in `range` (`None` finite, `Some(true)` finite and
+/// above zero, `Some(false)` finite and at least zero); else what it must be.
+fn range_error(v: Scalar, range: Option<bool>) -> Option<&'static str> {
+    match range {
+        None if !v.is_finite() => Some("finite"),
+        Some(true) if !(v.is_finite() && v > 0.0) => Some("finite and above zero"),
+        Some(false) if !(v.is_finite() && v >= 0.0) => Some("finite and at least zero"),
+        _ => None,
+    }
+}
+
+/// D6: the refusal of a cavitation model beside the energy equation.
+fn phase_change_energy_refusal(model: &PhaseChangeModel) -> String {
+    format!(
+        "phaseChangeModel {} with the energy equation on: the cavitation models of SPEC-LIT 20.8 carry no \
+         latent heat, and the energy equation of SPEC-LIT 20.7 would read the mass exchange as sensible heat",
+        model.name()
+    )
+}
+
+/// SPEC-LIT 20.8's state: the model, its host constants, its kernels and
+/// three cell buffers. Allocated by [`Vof::enable_phase_change`], which is the
+/// only place `cuda/vof_phase_change.cu` is loaded, so a run without phase
+/// change neither loads the module nor allocates a byte of this.
+struct VofPhaseChange {
+    model: PhaseChangeModel,
+    /// The model kernel's two constants: Kunz `kc = Cc rho2 / t_inf`,
+    /// `kv = Cv rho2 / (q_inf t_inf)`; Merkle `kc = Cc rho1 / (q_inf t_inf)`,
+    /// `kv = Cv rho1 rho1 / (rho2 q_inf t_inf)`; unused by Schnerr-Sauer.
+    kc: Scalar,
+    kv: Scalar,
+    /// Schnerr-Sauer's `rho1 rho2`, `3 cbrt(4 pi n / 3)` and `2 / (3 rho1)`.
+    rr: Scalar,
+    kss: Scalar,
+    two3: Scalar,
+    /// `(1/rho2 - 1/rho1) / (1 + c_alpha)`, D3's Courant factor.
+    kpc: Scalar,
+    /// `1/rho1`, D2's source.
+    inv_rho1: Scalar,
+    /// `1/rho2 - 1/rho1`, D4's pressure source.
+    k_dil: Scalar,
+    /// `1/rho1 - 1/rho2`, D4's continuity measure.
+    k_cont: Scalar,
+    kunz: CudaFunction,
+    merkle: CudaFunction,
+    schnerr_sauer: CudaFunction,
+    courant: CudaFunction,
+    source: CudaFunction,
+    continuity: CudaFunction,
+    /// The coefficients of D1, frozen at the step's start, and the step's
+    /// applied rate (D2), each `m.n_local()` long.
+    mc: DevBuf<Scalar>,
+    mv: DevBuf<Scalar>,
+    mdot: DevBuf<Scalar>,
+}
+
+impl VofPhaseChange {
+    fn new(gpu: &Gpu, m: &GpuMesh, model: PhaseChangeModel, props: &VofProperties) -> Result<Self> {
+        let k = KernelSet::new(gpu, crate::kernels::VOF_PHASE_CHANGE)?;
+        let (r1, r2) = (props.rho1, props.rho2);
+        let (mut kc, mut kv, mut rr, mut kss, mut two3) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        match model {
+            PhaseChangeModel::Kunz { u_inf, t_inf, c_c, c_v, .. } => {
+                let qt = 0.5 * r1 * u_inf * u_inf * t_inf;
+                kc = c_c * r2 / t_inf;
+                kv = c_v * r2 / qt;
+            }
+            PhaseChangeModel::Merkle { u_inf, t_inf, c_c, c_v, .. } => {
+                let qt = 0.5 * r1 * u_inf * u_inf * t_inf;
+                kc = c_c * r1 / qt;
+                kv = c_v * r1 * r1 / (r2 * qt);
+            }
+            PhaseChangeModel::SchnerrSauer { n, .. } => {
+                rr = r1 * r2;
+                kss = 3.0 * (4.0 * std::f64::consts::PI as Scalar * n / 3.0).cbrt();
+                two3 = 2.0 / (3.0 * r1);
+            }
+        }
+        let n = m.n_local().max(1);
+        Ok(Self {
+            model,
+            kc,
+            kv,
+            rr,
+            kss,
+            two3,
+            kpc: (1.0 / r2 - 1.0 / r1) / (1.0 + props.c_alpha),
+            inv_rho1: 1.0 / r1,
+            k_dil: 1.0 / r2 - 1.0 / r1,
+            k_cont: 1.0 / r1 - 1.0 / r2,
+            kunz: k.func("vofPcKunz")?,
+            merkle: k.func("vofPcMerkle")?,
+            schnerr_sauer: k.func("vofPcSchnerrSauer")?,
+            courant: k.func("vofPcCourant")?,
+            source: k.func("vofPcSource")?,
+            continuity: k.func("vofPcContinuity")?,
+            mc: gpu.zeros(n)?,
+            mv: gpu.zeros(n)?,
+            mdot: gpu.zeros(n)?,
+        })
+    }
+}
+
+// ==========================================================================
 //  Kernels
 // ==========================================================================
 
@@ -758,6 +1088,8 @@ pub struct Vof<'m> {
     /// The mixture energy equation's buffers, allocated by
     /// [`Vof::enable_energy`]. A run without it never allocates them.
     energy: Option<VofEnergy>,
+    /// SPEC-LIT 20.8: cavitation, when [`Self::enable_phase_change`] turned it on.
+    phase_change: Option<VofPhaseChange>,
 
     pinned: bool,
     reference_cell: usize,
@@ -959,6 +1291,7 @@ impl<'m> Vof<'m> {
             eddy: None,
             stress_live: false,
             energy: None,
+            phase_change: None,
 
             pinned: false,
             reference_cell: 0,
@@ -1102,6 +1435,8 @@ impl<'m> Vof<'m> {
 
         self.pinned = !self.pressure_has_a_dirichlet(gpu)?;
         self.reference_cell = 0;
+        // SPEC-LIT 20.8 (D4): the dilatation needs a p_rgh level to leave by.
+        self.refuse_sealed_phase_change()?;
 
         Ok(())
     }
@@ -1785,6 +2120,8 @@ impl<'m> Vof<'m> {
                     .launch(cfg_for(n))?;
             }
         }
+        // SPEC-LIT 20.8 (D3): the transfer term's own rate.
+        self.phase_change_courant(gpu)?;
 
         {
             let Self { solk, ws, co_cell, .. } = self;
@@ -1849,6 +2186,15 @@ impl<'m> Vof<'m> {
             return Ok((1, 0.0));
         }
 
+        // SPEC-LIT 20.8 (D1): mc and mv frozen at the step's start, before the
+        // Courant number that reads them; the step's rate accumulates from 0.
+        if self.phase_change.is_some() {
+            self.update_mass_transfer_coefficients(gpu)?;
+            if let Some(pc) = self.phase_change.as_mut() {
+                gpu.fill_zero(&mut pc.mdot)?;
+            }
+        }
+
         let (n_sub, co) = self.alpha_sub_cycles(gpu, dt)?;
         let dtau = dt / n_sub as Scalar;
         let weight = 1.0 / n_sub as Scalar;
@@ -1873,6 +2219,10 @@ impl<'m> Vof<'m> {
 
             // §20.2 step 4: the bounded low-order solution.
             self.advance_alpha(gpu, 0, dtau)?;
+
+            // SPEC-LIT 20.8 (D2): the mass-transfer source, on the low-order
+            // value, so the limiter's room is measured after it.
+            self.phase_change_source(gpu, dtau, weight)?;
 
             // §20.2 steps 5-7, iterated. Each pass measures the room the
             // previous one left and adds as much of what remains as fits.
@@ -2669,6 +3019,15 @@ impl<'m> Vof<'m> {
             )?;
         }
 
+        // SPEC-LIT 20.8 (D4): the dilatation, div u = mdot (1/rho1 - 1/rho2).
+        // A pinned p_rgh was refused, so the block below never sees it.
+        {
+            let Self { a_p, fvk, phase_change, .. } = self;
+            if let Some(pc) = phase_change.as_ref() {
+                fv::fvm_su(gpu, fvk, a_p, m, &pc.mdot, pc.k_dil)?;
+            }
+        }
+
         // A singular system needs a consistent right-hand side - the same
         // argument `smpSubScalar` in cuda/simple.cu spells out.
         if self.pinned && n > 0 {
@@ -2830,6 +3189,8 @@ impl<'m> Vof<'m> {
         // SPEC-LIT 120.14: the VOF-family triples follow the alpha the last
         // step left, once per step, before the faces are evaluated.
         self.refresh_vof_family(gpu)?;
+        // SPEC-LIT 20.8 (D4): a VOF-family p_rgh may have lost its level.
+        self.refuse_sealed_phase_change()?;
         field_ops::correct_boundary_conditions_vector(gpu, &self.fldk, &mut self.u, m)?;
         field_ops::correct_boundary_conditions(gpu, &self.fldk, &mut self.p_rgh, m)?;
 
@@ -2950,10 +3311,162 @@ impl<'m> Vof<'m> {
                 "Vof::enable_energy: the energy equation is already on (SPEC-LIT 20.7)".into(),
             ));
         }
+        if let Some(pc) = &self.phase_change {
+            return Err(Error::Config(format!("Vof::enable_energy: {}", phase_change_energy_refusal(&pc.model))));
+        }
         thermal.validate()?;
         self.energy = Some(VofEnergy::new(gpu, self.m, thermal, &self.props)?);
         if let Some(model) = thermal.marangoni {
             self.set_marangoni(gpu, model)?;
+        }
+        Ok(())
+    }
+
+    /// D6. Call after Vof::new (and after enable_energy, which a cavitation model refuses) and before initialise.
+    ///
+    /// Allocates SPEC-LIT 20.8's hook and loads `cuda/vof_phase_change.cu`,
+    /// the only place it is loaded. An `Error::Config` naming SPEC-LIT 20.8
+    /// when called twice, when `rho1 < rho2` (phase 1 must be the liquid),
+    /// when `model.validate()` fails, and with the energy equation on.
+    pub fn enable_phase_change(&mut self, gpu: &Gpu, model: PhaseChangeModel) -> Result<()> {
+        if let Some(pc) = &self.phase_change {
+            return Err(Error::Config(format!(
+                "Vof::enable_phase_change: phase change ({}) is already on (SPEC-LIT 20.8)",
+                pc.model.name()
+            )));
+        }
+        if self.props.rho1 < self.props.rho2 {
+            return Err(Error::Config(format!(
+                "Vof::enable_phase_change: phaseChangeModel {} takes phase 1 as the liquid and phase 2 as its \
+                 vapour, so rho1 >= rho2 is required; rho1 = {} and rho2 = {} (SPEC-LIT 20.8)",
+                model.name(),
+                self.props.rho1,
+                self.props.rho2
+            )));
+        }
+        model.validate()?;
+        if self.energy.is_some() {
+            return Err(Error::Config(format!("Vof::enable_phase_change: {}", phase_change_energy_refusal(&model))));
+        }
+        self.phase_change = Some(VofPhaseChange::new(gpu, self.m, model, &self.props)?);
+        Ok(())
+    }
+
+    /// Whether a cavitation model of SPEC-LIT 20.8 is on.
+    pub fn phase_change_is_on(&self) -> bool {
+        self.phase_change.is_some()
+    }
+
+    /// The model [`Self::enable_phase_change`] turned on.
+    pub fn phase_change(&self) -> Option<&PhaseChangeModel> {
+        self.phase_change.as_ref().map(|pc| &pc.model)
+    }
+
+    /// The step's applied mass-transfer rate (D2), kg/(m^3 s), + = condensation, cells (length n_local),
+    /// as of the last solve_alpha.
+    pub fn mass_transfer_rate(&self) -> Option<&DevBuf<Scalar>> {
+        self.phase_change.as_ref().map(|pc| &pc.mdot)
+    }
+
+    /// (mc, mv) of the last solve_alpha, frozen at its start (D1).
+    pub fn mass_transfer_coefficients(&self) -> Option<(&DevBuf<Scalar>, &DevBuf<Scalar>)> {
+        self.phase_change.as_ref().map(|pc| (&pc.mc, &pc.mv))
+    }
+
+    /// D4: incompressible phases that change volume need a fixed `p_rgh`
+    /// level for the dilatation to leave through; a sealed (pinned) domain is
+    /// refused with phase change on.
+    fn refuse_sealed_phase_change(&self) -> Result<()> {
+        if self.phase_change.is_some() && self.pinned {
+            return Err(Error::Config(
+                "Vof: phase change (SPEC-LIT 20.8) changes the volume of the two incompressible phases, so p_rgh \
+                 needs a fixed level (a fixedValue-type boundary) for the dilatation to leave through; this case \
+                 has none (a sealed domain)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// D1/D5: the model's `mc`, `mv` on the cells, from `alpha`, `p_rgh` and
+    /// `rho` as they stand (the start of the step), the cell centres and `g`.
+    fn update_mass_transfer_coefficients(&mut self, gpu: &Gpu) -> Result<()> {
+        let Self { m, props, alpha, p_rgh, rho, phase_change, .. } = self;
+        let Some(pc) = phase_change.as_mut() else {
+            return Err(Error::Config("Vof: phase change is off (SPEC-LIT 20.8)".into()));
+        };
+        let n = m.n_cells;
+        if n == 0 {
+            return Ok(());
+        }
+        let nl = n as Label;
+        let (gx, gy, gz) = (props.g.x, props.g.y, props.g.z);
+        let p_sat = pc.model.p_sat();
+        let VofPhaseChange { model, kc, kv, rr, kss, two3, kunz, merkle, schnerr_sauer, mc, mv, .. } = pc;
+        let mut b = match *model {
+            PhaseChangeModel::Kunz { .. } => gpu.stream().launch_builder(kunz),
+            PhaseChangeModel::Merkle { .. } => gpu.stream().launch_builder(merkle),
+            PhaseChangeModel::SchnerrSauer { .. } => gpu.stream().launch_builder(schnerr_sauer),
+        };
+        b.arg(mc).arg(mv).arg(&alpha.f).arg(&p_rgh.f).arg(&rho.f).arg(&m.c);
+        b.arg(&gx).arg(&gy).arg(&gz).arg(&p_sat);
+        let (c_c, c_v) = match *model {
+            PhaseChangeModel::SchnerrSauer { c_c, c_v, .. } => (c_c, c_v),
+            _ => (0.0, 0.0),
+        };
+        if let PhaseChangeModel::SchnerrSauer { .. } = *model {
+            b.arg(&*rr).arg(&*kss).arg(&*two3).arg(&c_c).arg(&c_v);
+        } else {
+            b.arg(&*kc).arg(&*kv);
+        }
+        b.arg(&nl);
+        unsafe {
+            b.launch(cfg_for(n))?;
+        }
+        Ok(())
+    }
+
+    /// D3: `co = max(co, |m| kpc)` per cell, between `vofCourant` and the
+    /// reduction. A no-op with phase change off.
+    fn phase_change_courant(&mut self, gpu: &Gpu) -> Result<()> {
+        let Self { m, alpha, co_cell, phase_change, .. } = self;
+        let Some(pc) = phase_change.as_ref() else { return Ok(()) };
+        let n = m.n_cells;
+        let nl = n as Label;
+        unsafe {
+            gpu.stream()
+                .launch_builder(&pc.courant)
+                .arg(co_cell)
+                .arg(&alpha.f)
+                .arg(&pc.mc)
+                .arg(&pc.mv)
+                .arg(&pc.kpc)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+        }
+        Ok(())
+    }
+
+    /// D2: one sub-cycle's pointwise-implicit alpha source, after the
+    /// low-order update and before the limiter. A no-op with phase change off.
+    fn phase_change_source(&mut self, gpu: &Gpu, dtau: Scalar, weight: Scalar) -> Result<()> {
+        let Self { m, alpha, phase_change, .. } = self;
+        let Some(pc) = phase_change.as_mut() else { return Ok(()) };
+        let n = m.n_cells;
+        let nl = n as Label;
+        let VofPhaseChange { source, mdot, mc, mv, inv_rho1, .. } = pc;
+        unsafe {
+            gpu.stream()
+                .launch_builder(source)
+                .arg(&mut alpha.f)
+                .arg(mdot)
+                .arg(&*mc)
+                .arg(&*mv)
+                .arg(&dtau)
+                .arg(&*inv_rho1)
+                .arg(&weight)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
         }
         Ok(())
     }
@@ -3147,6 +3660,21 @@ impl<'m> Vof<'m> {
         {
             let Self { vk, div_phi, phi, .. } = self;
             launch_face_flux_sum(gpu, &vk.face_flux_sum, div_phi, &phi.f, &phi.bf, m, false)?;
+        }
+        // SPEC-LIT 20.8 (D4): with phase change the volume the cell makes is
+        // the dilatation V mdot (1/rho1 - 1/rho2), which is not an error.
+        if let Some(pc) = &self.phase_change {
+            let nl = n as Label;
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&pc.continuity)
+                    .arg(&mut self.div_phi)
+                    .arg(&pc.mdot)
+                    .arg(&m.v)
+                    .arg(&pc.k_cont)
+                    .arg(&nl)
+                    .launch(cfg_for(n))?;
+            }
         }
         {
             let Self { solk, ws, div_phi, .. } = self;
@@ -7474,6 +8002,415 @@ mod tests {
         );
         assert!(on_e > 0.0, "the transported T drove the interface at {on_e:e} m/s");
         assert!((on_e / on_p - 1.0).abs() <= 1e-6, "transported {on_e:e} against prescribed {on_p:e}");
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.8 (T20-VOF-05): phase change - cavitation
+    // ----------------------------------------------------------------------
+
+    /// An R row of the §20.8 lib tests: f64 asserts; `single` prints MISSED
+    /// and goes on.
+    fn pc_r_row(what: &str, v: f64, tol: f64) {
+        if v <= tol {
+            return;
+        }
+        if cfg!(feature = "single") {
+            println!("[20.8] MISSED: {what} single build: {v:e} > {tol:e}; cause: not isolated");
+        } else {
+            panic!("{what}: {v:e} > {tol:e}");
+        }
+    }
+
+    /// **L-P1.** D2's identity, measured: the rotating blob of
+    /// `the_mass_flux_is_consistent_with_the_density_it_advects` with a
+    /// Merkle model on a `p_rgh` that evaporates left of the centre and
+    /// condenses right of it, through one `solve_alpha`:
+    /// `(alpha - alpha0) V/dt + sum_f alpha_phi_f = V mdot / rho1` per cell.
+    #[test]
+    fn the_alpha_source_is_conserved_with_the_limited_alpha_flux() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let nx = 40usize;
+        let h = 1.0 / nx as Scalar;
+        let w = PatchKind::Wall;
+        let hm = boxed([nx, nx, 1], Vec3::new(h, h, h), [w, w, w, w, PatchKind::Empty, PatchKind::Empty]);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let props = VofProperties { rho1: 1000.0, rho2: 1.0, mu1: 0.0, mu2: 0.0, sigma: 0.0, g: Vec3::ZERO, c_alpha: 1.0 };
+        let ctrl = VofControls { max_alpha_co: 0.5, report_continuity: false, ..VofControls::default() };
+        let mut vof = Vof::new(&g, &hm, &m, props, ctrl)?;
+        let model = PhaseChangeModel::Merkle { p_sat: 1e5, u_inf: 1.0, t_inf: 1.0, c_c: 0.05, c_v: 5e-5 };
+        vof.enable_phase_change(&g, model)?;
+
+        let a: Vec<Scalar> = (0..hm.n_cells)
+            .map(|c| {
+                let d = hm.c[c] - Vec3::new(0.5, 0.7, 0.0);
+                if (d.x * d.x + d.y * d.y).sqrt() < 0.15 { 1.0 } else { 0.0 }
+            })
+            .collect();
+        g.write(&mut vof.alpha_mut().f, &a)?;
+        set_scalar_bcs(&g, vof.alpha_mut(), &hm, &[None; 6])?;
+        let p: Vec<Scalar> = (0..hm.n_cells).map(|c| 1e5 + 2e3 * (hm.c[c].x - 0.5)).collect();
+        g.write(&mut vof.p_rgh_mut().f, &p)?;
+        set_scalar_bcs(&g, vof.p_rgh_mut(), &hm, &[Some(1e5), None, None, None, None, None])?;
+        let rot = |p: Vec3| Vec3::new(-(p.y - 0.5), p.x - 0.5, 0.0);
+        write_analytic_flux(&g, vof.phi_mut(), &hm, rot)?;
+        vof.initialise(&g)?;
+
+        let dt = 0.2 * h;
+        let before = g.download(&vof.alpha().f)?;
+        vof.solve_alpha(&g, dt)?;
+        let after = g.download(&vof.alpha().f)?;
+        let ap = g.download(&vof.alpha_phi().f)?;
+        let bap = g.download(&vof.alpha_phi().bf)?;
+        let mdot = g.download(vof.mass_transfer_rate().expect("phase change is on"))?;
+
+        let mut div = vec![0.0 as Scalar; hm.n_cells];
+        for f in 0..hm.n_internal_faces {
+            div[hm.owner[f] as usize] += ap[f];
+            div[hm.neighbour[f] as usize] -= ap[f];
+        }
+        for b in 0..hm.n_boundary_faces {
+            if hm.b_kind[b] != PatchKind::Empty as Label {
+                div[hm.b_face_cells[b] as usize] += bap[b];
+            }
+        }
+        let (mut worst, mut scale) = (0.0 as Scalar, 0.0 as Scalar);
+        for c in 0..hm.n_cells {
+            let ddt = (after[c] - before[c]) * hm.v[c] / dt;
+            let src = hm.v[c] * mdot[c] / props.rho1;
+            worst = worst.max((ddt + div[c] - src).abs());
+            scale = scale.max(ddt.abs().max(div[c].abs()).max(src.abs()));
+        }
+        println!("  alpha source consistency: worst residual {worst:e} against a scale of {scale:e}");
+        assert!(scale > 0.0, "nothing moved, so nothing was tested");
+        assert!(
+            (worst as f64) < crate::precision::roundoff_tol(1e-10) * scale.max(1.0) as f64,
+            "d(alpha)/dt + div(alpha phi) - mdot/rho1 = {worst:e}, which is not round-off"
+        );
+
+        let (lo, hi) = (0..hm.n_cells).fold((Scalar::MAX, Scalar::MIN), |(l, u), c| (l.min(after[c]), u.max(after[c])));
+        let tol = crate::precision::roundoff_tol(1e-12);
+        println!("  alpha after the source in [{lo:e}, {hi:e}]");
+        pc_r_row("L-P1 row 2: alpha below 0", -(lo as f64), tol);
+        pc_r_row("L-P1 row 2: alpha above 1", hi as f64 - 1.0, tol);
+
+        let (mlo, mhi) = (0..hm.n_cells).fold((Scalar::MAX, Scalar::MIN), |(l, u), c| (l.min(mdot[c]), u.max(mdot[c])));
+        println!("  mdot in [{mlo:e}, {mhi:e}] kg/(m^3 s)");
+        assert!(mhi > 0.0 && mlo < 0.0, "both branches must act: mdot in [{mlo:e}, {mhi:e}]");
+        Ok(())
+    }
+
+    /// D5 in f64, in the kernels' order, from a cell's (downloaded) `alpha`,
+    /// `p_rgh`, `rho`, centre and `g`: L-P2's twin.
+    fn pc_twin(model: &PhaseChangeModel, props: &VofProperties, a: f64, prgh: f64, rho: f64, c: Vec3) -> (f64, f64) {
+        let w = |x: Scalar| x as f64;
+        let (r1, r2) = (w(props.rho1), w(props.rho2));
+        let gh = w(props.g.x) * w(c.x) + w(props.g.y) * w(c.y) + w(props.g.z) * w(c.z);
+        let p = prgh + rho * gh;
+        let a = a.clamp(0.0, 1.0);
+        match *model {
+            PhaseChangeModel::Kunz { p_sat, u_inf, t_inf, c_c, c_v } => {
+                let qt = 0.5 * r1 * w(u_inf) * w(u_inf) * w(t_inf);
+                let (kc, kv) = (w(c_c) * r2 / w(t_inf), w(c_v) * r2 / qt);
+                (kc * (a * a), kv * (w(p_sat) - p).max(0.0))
+            }
+            PhaseChangeModel::Merkle { p_sat, u_inf, t_inf, c_c, c_v } => {
+                let qt = 0.5 * r1 * w(u_inf) * w(u_inf) * w(t_inf);
+                let (kc, kv) = (w(c_c) * r1 / qt, w(c_v) * r1 * r1 / (r2 * qt));
+                (kc * (p - w(p_sat)).max(0.0), kv * (w(p_sat) - p).max(0.0))
+            }
+            PhaseChangeModel::SchnerrSauer { p_sat, n, c_c, c_v } => {
+                let av = 1.0 - a;
+                let dp = p - w(p_sat);
+                let kss = 3.0 * (4.0 * std::f64::consts::PI * w(n) / 3.0).cbrt();
+                let u_r = (2.0 / (3.0 * r1) * dp.abs()).sqrt();
+                let k = (r1 * r2 / rho) * kss * u_r;
+                let a2 = a * a;
+                let mc = if dp > 0.0 && av > 0.0 { w(c_c) * k * (a2 * a2 / av).cbrt() } else { 0.0 };
+                let mv = if dp < 0.0 { w(c_v) * k * (a * (av * av)).cbrt() } else { 0.0 };
+                (mc, mv)
+            }
+        }
+    }
+
+    /// **L-P2.** The three models' `mc`, `mv` on the device against a host
+    /// twin of D5, on cells cycling through `alpha` from below 0 to above 1
+    /// and `p_rgh` around `p_v`, under gravity (so `p` is not `p_rgh`).
+    #[test]
+    fn the_mass_transfer_coefficients_follow_the_stated_models() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let h = 0.01;
+        let w = PatchKind::Wall;
+        let hm = boxed([12, 2, 1], Vec3::new(h, h, h), [w, w, w, w, PatchKind::Empty, PatchKind::Empty]);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let props = VofProperties {
+            rho1: 1000.0,
+            rho2: 10.0,
+            mu1: 1e-3,
+            mu2: 1e-5,
+            sigma: 0.0,
+            g: Vec3::new(0.0, -9.81, 0.0),
+            c_alpha: 1.0,
+        };
+        let alphas = [0.0, 1e-12, 0.1, 0.5, 0.9, 1.0 - 1e-6, 1.0, -1e-3, 1.0 + 1e-3, 0.3, 0.7, 0.999];
+        let dps = [-1e4, -1.0, 0.0, 1.0, 1e4, -3e3, 3e3, 0.0];
+        let p_v = 1e5;
+        let a: Vec<Scalar> = (0..hm.n_cells).map(|c| alphas[c % alphas.len()] as Scalar).collect();
+        let p: Vec<Scalar> = (0..hm.n_cells).map(|c| (p_v + dps[c % dps.len()]) as Scalar).collect();
+        let tol = crate::precision::roundoff_tol(1e-13);
+        let models = [
+            PhaseChangeModel::Kunz { p_sat: 1e5, u_inf: 10.0, t_inf: 0.005, c_c: 100.0, c_v: 100.0 },
+            PhaseChangeModel::Merkle { p_sat: 1e5, u_inf: 10.0, t_inf: 0.005, c_c: 1e-3, c_v: 1e-3 },
+            PhaseChangeModel::SchnerrSauer { p_sat: 1e5, n: 1e13, c_c: 0.7, c_v: 1.3 },
+        ];
+        for model in models {
+            let mut vof = Vof::new(&g, &hm, &m, props, VofControls::default())?;
+            vof.enable_phase_change(&g, model)?;
+            g.write(&mut vof.alpha_mut().f, &a)?;
+            set_scalar_bcs(&g, vof.alpha_mut(), &hm, &[None; 6])?;
+            g.write(&mut vof.p_rgh_mut().f, &p)?;
+            set_scalar_bcs(&g, vof.p_rgh_mut(), &hm, &[Some(p_v as Scalar), None, None, None, None, None])?;
+            vof.initialise(&g)?;
+            vof.update_mass_transfer_coefficients(&g)?;
+            let (mc, mv) = vof.mass_transfer_coefficients().expect("phase change is on");
+            let (mc, mv) = (g.download(mc)?, g.download(mv)?);
+            let al = g.download(&vof.alpha().f)?;
+            let pr = g.download(&vof.p_rgh().f)?;
+            let rho = g.download(&vof.rho().f)?;
+            let mut worst = [0.0_f64; 2];
+            for c in 0..hm.n_cells {
+                let twin = pc_twin(&model, &props, al[c] as f64, pr[c] as f64, rho[c] as f64, hm.c[c]);
+                for (k, (dev, tw)) in [(mc[c] as f64, twin.0), (mv[c] as f64, twin.1)].into_iter().enumerate() {
+                    let what = format!("L-P2 {} {} cell {c}", model.name(), ["mc", "mv"][k]);
+                    if tw == 0.0 {
+                        pc_r_row(&format!("{what}: the twin is exactly 0, the device"), dev.abs(), 0.0);
+                        continue;
+                    }
+                    let r = (dev - tw).abs() / (tw.abs() + 1e-300);
+                    worst[k] = worst[k].max(r);
+                    pc_r_row(&what, r, tol);
+                }
+            }
+            println!("  {}: worst |dev - twin|/|twin| mc {:e}, mv {:e} (tol {tol:e})", model.name(), worst[0], worst[1]);
+        }
+        Ok(())
+    }
+
+    /// L-P3's `K` block, appended to the generated transportProperties.
+    const PC_K: &str = "phaseChangeModel Kunz;\npSat 2300;\nKunzCoeffs\n{\n    UInf 10;\n    tInf 0.005;\n    Cc 100;\n    Cv 100;\n}\n";
+
+    /// The case's transportProperties rewritten as `pristine` plus `block`,
+    /// then read.
+    fn pc_read(dir: &Path, pristine: &str, block: &str) -> Result<Option<PhaseChangeModel>> {
+        std::fs::write(dir.join("constant").join("transportProperties"), format!("{pristine}\n{block}")).expect("write");
+        let props = VofProperties::from_case(dir)?;
+        PhaseChangeModel::from_case(dir, &props)
+    }
+
+    /// **L-P3.** SPEC-LIT 20.8: what the cavitation route reads from the case.
+    #[test]
+    fn the_phase_change_entries_are_read_from_the_case() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let dir = vof01_case("PhaseChange", line!());
+        let tp0 = std::fs::read_to_string(dir.join("constant").join("transportProperties")).expect("read");
+        let read = |block: &str| pc_read(&dir, &tp0, block).unwrap_or_else(|e| panic!("{block}: {e}"));
+
+        assert_eq!(read(""), None, "a");
+        let b = PhaseChangeModel::Kunz { p_sat: 2300.0, u_inf: 10.0, t_inf: 0.005, c_c: 100.0, c_v: 100.0 };
+        assert_eq!(read(PC_K), Some(b), "b");
+        let c = PC_K.replace("Kunz", "Merkle").replace("Cc 100;", "Cc 1e-3;").replace("Cv 100;", "Cv 1e-3;");
+        let want_c = PhaseChangeModel::Merkle { p_sat: 2300.0, u_inf: 10.0, t_inf: 0.005, c_c: 1e-3, c_v: 1e-3 };
+        assert_eq!(read(&c), Some(want_c), "c");
+        let d = "phaseChangeModel SchnerrSauer;\npSat 2300;\nSchnerrSauerCoeffs\n{\n    n 1e13;\n}\n";
+        let want_d = PhaseChangeModel::SchnerrSauer { p_sat: 2300.0, n: 1e13, c_c: 1.0, c_v: 1.0 };
+        assert_eq!(read(d), Some(want_d), "d");
+        let e = d.replace("    n 1e13;\n", "    n 1e13;\n    Cc 0.5;\n    Cv 2;\n");
+        let want_e = PhaseChangeModel::SchnerrSauer { p_sat: 2300.0, n: 1e13, c_c: 0.5, c_v: 2.0 };
+        assert_eq!(read(&e), Some(want_e), "e");
+        assert_eq!(read("phaseChangeModel none;\n"), None, "f");
+        let merkle_block = &c[c.find("MerkleCoeffs").expect("c's block")..];
+        assert_eq!(read(&format!("{PC_K}{merkle_block}")), Some(b), "g");
+        assert_eq!(read(&PC_K.replace("pSat 2300;", "pSat [1 -1 -2 0 0 0 0] 2300;")), Some(b), "h");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **L-P4.** SPEC-LIT 13.4 and 20.8: what the cavitation route cannot
+    /// honour, refused by name.
+    #[test]
+    fn the_phase_change_entries_that_cannot_be_honoured_are_refused_by_name() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let dir = vof01_case("PhaseChangeNo", line!());
+        let tp0 = std::fs::read_to_string(dir.join("constant").join("transportProperties")).expect("read");
+        let refused = |what: &str, tp: &str, block: &str, wants: &[&str]| {
+            let msg = pc_read(&dir, tp, block).err().unwrap_or_else(|| panic!("{what} must be refused")).to_string();
+            for w in wants {
+                assert!(msg.contains(w), "{what}: missing {w:?} in {msg}");
+            }
+        };
+        let permissive_none = |what: &str, block: &str| {
+            crate::io::contract::set_permissive(true);
+            let got = pc_read(&dir, &tp0, block);
+            crate::io::contract::set_permissive(false);
+            assert_eq!(got.unwrap_or_else(|e| panic!("{what}: {e}")), None, "{what} under -permissive");
+        };
+        let c = PC_K.replace("Kunz", "Merkle").replace("Cc 100;", "Cc 1e-3;").replace("Cv 100;", "Cv 1e-3;");
+        let d = "phaseChangeModel SchnerrSauer;\npSat 2300;\nSchnerrSauerCoeffs\n{\n    n 1e13;\n}\n";
+
+        refused("Zwart", &tp0, "phaseChangeModel Zwart;\n", &["phaseChangeModel", "Zwart"]);
+        permissive_none("Zwart", "phaseChangeModel Zwart;\n");
+        refused("no pSat", &tp0, &PC_K.replace("pSat 2300;\n", ""), &["pSat", "SPEC-LIT 20.8"]);
+        refused("no tInf", &tp0, &PC_K.replace("    tInf 0.005;\n", ""), &["KunzCoeffs/tInf"]);
+        refused("UInf 0", &tp0, &PC_K.replace("UInf 10;", "UInf 0;"), &["KunzCoeffs/UInf"]);
+        refused("Cc -1", &tp0, &c.replace("Cc 1e-3;", "Cc -1;"), &["MerkleCoeffs/Cc"]);
+        refused("n -1", &tp0, &d.replace("n 1e13;", "n -1;"), &["SchnerrSauerCoeffs/n"]);
+        let mix = "phaseChangeTwoPhaseMixture Kunz;\n";
+        refused("phaseChangeTwoPhaseMixture", &tp0, mix, &["phaseChangeTwoPhaseMixture", "phaseChangeModel"]);
+        permissive_none("phaseChangeTwoPhaseMixture", mix);
+        refused("pSat alone", &tp0, "pSat 2300;\n", &["pSat", "phaseChangeModel"]);
+        permissive_none("pSat alone", "pSat 2300;\n");
+        let kc = &PC_K[PC_K.find("KunzCoeffs").expect("K's block")..];
+        refused("KunzCoeffs alone", &tp0, kc, &["KunzCoeffs", "phaseChangeModel"]);
+        let water_rho = "    rho             [1 -3 0 0 0 0 0] 998.2;";
+        assert!(tp0.contains(water_rho), "generator text drifted: missing {water_rho:?}");
+        let light = tp0.replacen(water_rho, "    rho             [1 -3 0 0 0 0 0] 1;", 1);
+        refused("water rho 1", &light, PC_K, &["rho", "water", "SPEC-LIT 20.8"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// L-P5 and L-P6's tank: 16 x 16 cells of 1/16, walls on three sides and
+    /// `top` (a `Generic` open top, or a fourth wall).
+    fn pc_tank(top: PatchKind) -> HostMesh {
+        let (h, w) = (1.0 / 16.0, PatchKind::Wall);
+        boxed([16, 16, 1], Vec3::new(h, h, h), [w, w, w, top, PatchKind::Empty, PatchKind::Empty])
+    }
+
+    /// The house linear solves: `tight()` in f64; under `single` 1e-6 in at
+    /// most 100 sweeps (an input control). `p_rgh` by PCG.
+    fn pc_controls() -> VofControls {
+        let s = if cfg!(feature = "single") {
+            SolverControls { tolerance: 1e-6, max_iter: 100, ..tight() }
+        } else {
+            tight()
+        };
+        VofControls {
+            u_solver: s,
+            p_solver: SolverControls { solver: LinearSolverKind::PCG, ..s },
+            ..VofControls::default()
+        }
+    }
+
+    /// **L-P5.** A selected model whose rates are exactly zero (Kunz with
+    /// `Cc = Cv = 0`) leaves ten steps of a small dam break bit for bit: every
+    /// new launch adds or multiplies an exact zero.
+    #[test]
+    fn a_phase_change_model_with_zero_rates_leaves_the_step_bit_for_bit() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = pc_tank(PatchKind::Generic);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let props = VofProperties {
+            rho1: 1000.0,
+            rho2: 1.0,
+            mu1: 1e-3,
+            mu2: 1e-5,
+            sigma: 0.07,
+            g: Vec3::new(0.0, -9.81, 0.0),
+            c_alpha: 1.0,
+        };
+        let run = |pc: Option<PhaseChangeModel>| -> Result<Vec<Vec<Scalar>>> {
+            let mut vof = Vof::new(&g, &hm, &m, props, pc_controls())?;
+            if let Some(model) = pc {
+                vof.enable_phase_change(&g, model)?;
+            }
+            let a: Vec<Scalar> = (0..hm.n_cells)
+                .map(|c| if hm.c[c].x < 0.5 && hm.c[c].y < 0.5 { 1.0 } else { 0.0 })
+                .collect();
+            g.write(&mut vof.alpha_mut().f, &a)?;
+            set_scalar_bcs(&g, vof.alpha_mut(), &hm, &[None; 6])?;
+            let z = Some(Vec3::ZERO);
+            set_velocity_bcs(&g, vof.u_mut(), &hm, &[z, z, z, None, None, None])?;
+            set_scalar_bcs(&g, vof.p_rgh_mut(), &hm, &[None, None, None, Some(0.0), None, None])?;
+            vof.initialise_flux_from_velocity(&g)?;
+            vof.initialise(&g)?;
+            for _ in 0..10 {
+                vof.step(&g, 1e-3)?;
+            }
+            let u: Vec<Scalar> = g.download(&vof.u().f)?.iter().flat_map(|v| [v.x, v.y, v.z]).collect();
+            Ok(vec![
+                g.download(&vof.alpha().f)?,
+                u,
+                g.download(&vof.p_rgh().f)?,
+                g.download(&vof.phi().f)?,
+                g.download(&vof.phi().bf)?,
+            ])
+        };
+        let plain = run(None)?;
+        let zero = run(Some(PhaseChangeModel::Kunz { p_sat: 0.0, u_inf: 1.0, t_inf: 1.0, c_c: 0.0, c_v: 0.0 }))?;
+        let mut signed_zeros = 0usize;
+        for (k, name) in ["alpha", "U", "p_rgh", "phi", "phi.bf"].iter().enumerate() {
+            assert_eq!(plain[k].len(), zero[k].len(), "{name}");
+            for (i, (x, y)) in plain[k].iter().zip(&zero[k]).enumerate() {
+                if x.to_bits() == y.to_bits() {
+                    continue;
+                }
+                assert!(*x == 0.0 && *y == 0.0, "{name}[{i}]: {x:e} against {y:e} - not bit for bit");
+                signed_zeros += 1;
+            }
+        }
+        println!("  L-P5: bit for bit, {signed_zeros} entries differing only in the sign of a zero");
+        Ok(())
+    }
+
+    /// **L-P6.** What phase change refuses: a sealed `p_rgh`, a second
+    /// `enable_phase_change`, `rho1 < rho2`, the energy equation either way
+    /// round, and a model that fails `validate`.
+    #[test]
+    fn phase_change_refuses_a_sealed_domain_and_what_it_cannot_combine_with() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let merkle = PhaseChangeModel::Merkle { p_sat: 1e5, u_inf: 1.0, t_inf: 1.0, c_c: 0.05, c_v: 5e-5 };
+        let props = VofProperties { rho1: 1000.0, rho2: 1.0, ..VofProperties::default() };
+        let has = |e: Error, wants: &[&str], what: &str| {
+            let msg = e.to_string();
+            for w in wants {
+                assert!(msg.contains(w), "{what}: missing {w:?} in {msg}");
+            }
+        };
+
+        // (a) a sealed tank.
+        let sealed = pc_tank(PatchKind::Wall);
+        let ms = GpuMesh::upload(&g, &sealed)?;
+        let mut vof = Vof::new(&g, &sealed, &ms, props, pc_controls())?;
+        vof.enable_phase_change(&g, merkle)?;
+        set_scalar_bcs(&g, vof.alpha_mut(), &sealed, &[None; 6])?;
+        set_velocity_bcs(&g, vof.u_mut(), &sealed, &[Some(Vec3::ZERO); 6])?;
+        set_scalar_bcs(&g, vof.p_rgh_mut(), &sealed, &[None; 6])?;
+        has(vof.initialise(&g).expect_err("(a) a sealed domain"), &["SPEC-LIT 20.8", "p_rgh", "fixed"], "(a)");
+
+        let hm = pc_tank(PatchKind::Generic);
+        let m = GpuMesh::upload(&g, &hm)?;
+        // (b) twice.
+        let mut vof = Vof::new(&g, &hm, &m, props, pc_controls())?;
+        vof.enable_phase_change(&g, merkle)?;
+        vof.enable_phase_change(&g, merkle).expect_err("(b) a second enable_phase_change");
+        // (c) phase 1 lighter than phase 2.
+        let light = VofProperties { rho1: 1.0, rho2: 10.0, ..props };
+        let mut vof = Vof::new(&g, &hm, &m, light, pc_controls())?;
+        has(vof.enable_phase_change(&g, merkle).expect_err("(c) rho1 < rho2"), &["rho"], "(c)");
+        // (d) the energy equation, then phase change.
+        let mut vof = Vof::new(&g, &hm, &m, props, pc_controls())?;
+        vof.enable_energy(&g, VofThermal::default())?;
+        has(vof.enable_phase_change(&g, merkle).expect_err("(d) energy then phase change"), &["SPEC-LIT 20.8"], "(d)");
+        // (e) the reverse.
+        let mut vof = Vof::new(&g, &hm, &m, props, pc_controls())?;
+        vof.enable_phase_change(&g, merkle)?;
+        vof.enable_energy(&g, VofThermal::default()).expect_err("(e) phase change then energy");
+        // (f) validate.
+        let bad = PhaseChangeModel::Kunz { p_sat: 1e5, u_inf: 0.0, t_inf: 1.0, c_c: 1.0, c_v: 1.0 };
+        let mut vof = Vof::new(&g, &hm, &m, props, pc_controls())?;
+        has(vof.enable_phase_change(&g, bad).expect_err("(f) UInf 0"), &["UInf"], "(f)");
         Ok(())
     }
 }

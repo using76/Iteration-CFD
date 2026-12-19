@@ -91,7 +91,7 @@ use ofgpu::io::polymesh::{build_host_mesh, read_poly_mesh};
 use ofgpu::models::{build_coupled, CoupledTurbulence};
 use ofgpu::restart::{self, RestartData};
 use ofgpu::turbulence::FlowState;
-use ofgpu::vof::{phase_names, Vof, VofControls, VofProperties, VofRas, VofThermal};
+use ofgpu::vof::{phase_names, PhaseChangeModel, Vof, VofControls, VofProperties, VofRas, VofThermal};
 use ofgpu::{Error, Gpu, GpuMesh, HostMesh, Result, Scalar, Vec3};
 
 #[path = "common/mod.rs"]
@@ -603,6 +603,41 @@ fn run(o: &Options) -> Result<()> {
         println!("{}", th.describe(&names));
     }
 
+    // SPEC-LIT 20.8: cavitation as a mass-transfer hook. `None` for a case
+    // without `phaseChangeModel`, which then takes exactly the path it always
+    // took. Refused beside a start-time `T`, a RAS model and a checkpoint.
+    let phase_change = PhaseChangeModel::from_case(case, &props)?;
+    if let Some(pc) = &phase_change {
+        let name = pc.name();
+        if thermal.is_some() {
+            return Err(Error::Config(format!(
+                "phaseChangeModel {name} with a start-time T: the cavitation models of SPEC-LIT 20.8 carry no \
+                 latent heat, and the energy equation of SPEC-LIT 20.7 would read the mass exchange as sensible \
+                 heat; run without 0/T"
+            )));
+        }
+        if ras.is_some() {
+            return Err(Error::Config(format!(
+                "phaseChangeModel {name} with simulationType RAS: no gate covers the RAS models in a dilating \
+                 mixture flux (SPEC-LIT 20.8); run laminar"
+            )));
+        }
+        for (flag, set) in [
+            ("-restartWrite", o.restart_write.is_some()),
+            ("-restartFrom", o.restart_from.is_some()),
+        ] {
+            if set {
+                return Err(Error::Config(format!(
+                    "{flag}: an ofgpu-vof run with phaseChangeModel is not written to or resumed from a .mcr \
+                     checkpoint: the checkpoint carries alpha, U, p_rgh, phi, alphaPhi, rhoPhi and rho0, which is \
+                     everything a phase-change step reads, but no test proves a resumed run bit for bit yet \
+                     (SPEC-LIT 20.8)"
+                )));
+            }
+        }
+        println!("{}", pc.describe(&names, &props));
+    }
+
     let alpha_path = dir.join(&alpha_name);
     if !alpha_path.exists() {
         return Err(Error::Config(format!(
@@ -620,6 +655,9 @@ fn run(o: &Options) -> Result<()> {
     let mut vof = Vof::new(&gpu, &hm, &m, props, ctrl)?;
     if let Some(th) = thermal {
         vof.enable_energy(&gpu, th)?;
+    }
+    if let Some(pc) = phase_change {
+        vof.enable_phase_change(&gpu, pc)?;
     }
 
     // SPEC-LIT 120.14: this driver runs `Vof::refresh_vof_family` every
@@ -941,9 +979,20 @@ fn run(o: &Options) -> Result<()> {
                 }
                 None => String::new(),
             };
+            // SPEC-LIT 20.8: the step's mass-transfer rate, cells only.
+            let mdot_range = match vof.mass_transfer_rate() {
+                Some(md) => {
+                    let v = gpu.download(md)?;
+                    let (a, b) = v[..hm.n_cells]
+                        .iter()
+                        .fold((Scalar::INFINITY, Scalar::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
+                    format!("  mdot [{}, {}]", g(f64::from(a)), g(f64::from(b)))
+                }
+                None => String::new(),
+            };
             println!(
                 "step {step:>5}  t = {:>10}  dt {:>10}  alphaCo {:>8}  x{} sub  p_rgh {} -> {} in {} \
-                 iters  continuity {}  alpha [{}, {}]{turb_res}{t_range}",
+                 iters  continuity {}  alpha [{}, {}]{turb_res}{t_range}{mdot_range}",
                 g(f64::from(t)),
                 g(f64::from(dt)),
                 g(f64::from(perf.alpha_courant)),
@@ -2105,5 +2154,128 @@ mod vof_tests {
         edit(&b, "constant/transportProperties", SIGMA, &format!("{SIGMA}Prt 0.001;\n"));
         run_case(&b, &[]).expect("(b)");
         assert_ne!(written(&b, "T"), written(&a, "T"), "(b) Prt did not move T");
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.8 (T20-VOF-05): cavitation in the mixture
+    // ----------------------------------------------------------------------
+
+    /// A `MerkleCoeffs` case block. The numbers are NOT physical: they move
+    /// `alpha` at the writer's six digits in eight steps of 5e-4 s with a
+    /// dilatation under 0.1 /s. A wiring fixture.
+    fn merkle_block(p_sat: &str, u_inf: &str, t_inf: &str, c_c: &str, c_v: &str) -> String {
+        format!(
+            "phaseChangeModel Merkle;\npSat             {p_sat};\nMerkleCoeffs\n{{\n    UInf    {u_inf};\n    \
+             tInf    {t_inf};\n    Cc      {c_c};\n    Cv      {c_v};\n}}\n"
+        )
+    }
+
+    /// The base block `MERKLE` of T-P1.
+    fn merkle() -> String {
+        merkle_block("1000", "1", "0.001", "1e-7", "2e-11")
+    }
+
+    const KUNZ: &str =
+        "phaseChangeModel Kunz;\npSat 1000;\nKunzCoeffs\n{\n    UInf 1;\n    tInf 0.001;\n    Cc 1e-3;\n    Cv 1e-5;\n}\n";
+
+    /// A `SchnerrSauerCoeffs` block with `n` bubbles per m^3 of liquid.
+    fn ss_block(n: &str) -> String {
+        format!("phaseChangeModel SchnerrSauer;\npSat 1000;\nSchnerrSauerCoeffs\n{{\n    n {n};\n    Cc 1e-5;\n    Cv 1e-5;\n}}\n")
+    }
+
+    /// `dam_break(tag)` with `block` appended to `constant/transportProperties`.
+    fn cavitating_dam_break(tag: &str, block: &str) -> PathBuf {
+        let case = dam_break(tag);
+        append_block(&case, block);
+        case
+    }
+
+    fn append_block(case: &Path, block: &str) {
+        let p = case.join("constant").join("transportProperties");
+        let text = std::fs::read_to_string(&p).expect("read transportProperties");
+        std::fs::write(&p, format!("{text}\n{block}")).expect("write transportProperties");
+    }
+
+    /// **SPEC-LIT 20.8 and 13.4.1's pairs** for `phaseChangeModel`, `pSat`,
+    /// `UInf`, `tInf`, `Cc`, `Cv` and `n`, and (z) the proof that a model with
+    /// zero rates leaves the run bit for bit as it was.
+    #[test]
+    fn a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let aw = "alpha.water";
+        let ran = |tag: &str, block: &str| -> PathBuf {
+            let case = cavitating_dam_break(tag, block);
+            run_case(&case, &[]).unwrap_or_else(|e| panic!("({tag}) {e}"));
+            case
+        };
+        // (p) the plain run, (a) MERKLE.
+        let p = dam_break("pcP");
+        run_case(&p, &[]).expect("(p) the plain run");
+        let alpha_p = written(&p, aw).expect("(p) alpha.water");
+        let a = ran("pcA", &merkle());
+        let alpha_a = written(&a, aw).expect("(a) alpha.water");
+        assert_ne!(alpha_a, alpha_p, "(a) MERKLE did not move alpha.water");
+        // (b), (d)-(f) each entry against (a).
+        for (tag, block) in [
+            ("pcB", merkle_block("1000", "1", "0.001", "1e-7", "2e-10")),
+            ("pcD", merkle_block("2000", "1", "0.001", "1e-7", "2e-11")),
+            ("pcE", merkle_block("1000", "2", "0.001", "1e-7", "2e-11")),
+            ("pcF", merkle_block("1000", "1", "0.002", "1e-7", "2e-11")),
+        ] {
+            let c = ran(tag, &block);
+            assert_ne!(written(&c, aw), Some(alpha_a.clone()), "({tag}) did not move alpha.water against (a)");
+        }
+        // (c) Cc against its own base (c0): with pSat 1000, p = p_rgh + rho g.x
+        // exceeds pSat only where 1 - alpha is round-off (a -reportEvery 1 run
+        // of (a) printed mdot at most 4e-36), so condensation needs a pSat
+        // below the air's gauge pressure; with -1000 every air cell condenses.
+        let c0 = ran("pcC0", &merkle_block("-1000", "1", "0.001", "1e-7", "2e-11"));
+        let c = ran("pcC", &merkle_block("-1000", "1", "0.001", "1e-6", "2e-11"));
+        assert_ne!(written(&c, aw), written(&c0, aw), "(c) Cc did not move alpha.water against (c0)");
+        // (g) KUNZ, (h) SS against the plain run; (i) n against (h).
+        let g = ran("pcG", KUNZ);
+        assert_ne!(written(&g, aw), Some(alpha_p.clone()), "(g) KUNZ did not move alpha.water");
+        let h = ran("pcH", &ss_block("1e9"));
+        let alpha_h = written(&h, aw).expect("(h) alpha.water");
+        assert_ne!(alpha_h, alpha_p, "(h) SS did not move alpha.water");
+        let i = ran("pcI", &ss_block("1e10"));
+        assert_ne!(written(&i, aw), Some(alpha_h), "(i) n did not move alpha.water");
+        // (z) zero rates: byte-identical to the plain run.
+        let z = ran("pcZ", &merkle_block("1000", "1", "0.001", "0", "0"));
+        for f in [aw, "U", "p_rgh"] {
+            assert_eq!(written(&z, f), written(&p, f), "(z) {f} moved under zero rates");
+        }
+    }
+
+    /// SPEC-LIT 20.8: what a cavitating run cannot honour, refused by name.
+    #[test]
+    fn a_cavitating_run_refuses_what_it_cannot_honour() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let check = |tag: &str, case: &Path, extra: &[&str], wants: &[&str]| {
+            let e = run_case(case, extra).err().unwrap_or_else(|| panic!("({tag}) must be refused")).to_string();
+            for w in wants {
+                assert!(e.contains(w), "({tag}): missing {w:?} in {e}");
+            }
+        };
+        let no_psat = merkle().replace("pSat             1000;\n", "");
+        check("a", &cavitating_dam_break("pcRa", &no_psat), &[], &["pSat", "SPEC-LIT 20.8"]);
+        let no_uinf = merkle().replace("    UInf    1;\n", "");
+        check("b", &cavitating_dam_break("pcRb", &no_uinf), &[], &["MerkleCoeffs/UInf"]);
+        check("c", &cavitating_dam_break("pcRc", "phaseChangeModel Zwart;\n"), &[], &["phaseChangeModel"]);
+        let mix = "phaseChangeTwoPhaseMixture SchnerrSauer;\n";
+        check("d", &cavitating_dam_break("pcRd", mix), &[], &["phaseChangeTwoPhaseMixture"]);
+        check("e", &cavitating_dam_break("pcRe", "pSat 1000;\n"), &[], &["pSat", "phaseChangeModel"]);
+        check("f", &cavitating_dam_break("pcRf", &merkle()), &["-restartWrite", "2"], &["-restartWrite", "SPEC-LIT 20.8"]);
+        let en = energy_dam_break("pcRg");
+        append_block(&en, &merkle());
+        check("g", &en, &[], &["phaseChangeModel", "SPEC-LIT 20.8", "T"]);
+        let ras = ras_dam_break("pcRh", "kEpsilon");
+        append_block(&ras, &merkle());
+        check("h", &ras, &[], &["phaseChangeModel", "RAS"]);
+        check("i", &cavitating_dam_break("pcRi", &ss_block("0")), &[], &["SchnerrSauerCoeffs/n"]);
     }
 }
