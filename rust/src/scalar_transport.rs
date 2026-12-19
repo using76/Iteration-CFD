@@ -218,6 +218,16 @@ struct MassState {
     cont_ddt: DevBuf<Scalar>,
 }
 
+/// **SPEC-LIT §133.17.** The laminar half of the effective diffusivity read
+/// per cell and boundary face from a field instead of the constant
+/// `coeffs().alpha_laminar(nu)`. Allocated once by
+/// [`ScalarTransport::use_laminar_diffusivity`].
+struct LamState {
+    /// m2/s; `f` per cell, `bf` per boundary face.
+    field: GpuScalarField,
+    k: crate::mixdiff::MixDiffKernels,
+}
+
 /// One transported passive scalar, resident on the device.
 pub struct ScalarTransport<'m> {
     core: RasCore<'m>,
@@ -251,6 +261,12 @@ pub struct ScalarTransport<'m> {
     /// next would have an `f0` in the wrong currency, and the two would be
     /// indistinguishable afterwards.
     mass: Option<MassState>,
+
+    /// **SPEC-LIT §133.17.** `None` reads the constant
+    /// `coeffs().alpha_laminar(nu)`, every line this struct had before;
+    /// `Some` reads the laminar diffusivity per cell and boundary face from
+    /// its field (mass-weighted equations only).
+    lam: Option<LamState>,
 
     /// SPEC-LIT 139.5 (PAR-11): this equation's solve through a part's SPMD
     /// Krylov. `None` keeps [`crate::solver::solve`], and every launch this
@@ -308,6 +324,7 @@ impl<'m> ScalarTransport<'m> {
             sources: crate::sources::SourceSet::new(),
             srck: crate::sources::SourceKernels::new(gpu)?,
             mass: None,
+            lam: None,
             route: None,
             exchange: None,
             caller_opened: false,
@@ -360,6 +377,53 @@ impl<'m> ScalarTransport<'m> {
     /// Is this equation integrated in `rho psi` (SPEC-LIT §86)?
     pub fn is_mass_weighted(&self) -> bool {
         self.mass.is_some()
+    }
+
+    /// SPEC-LIT §133.17: read the laminar half of the effective diffusivity
+    /// per cell and boundary face from a field (m2/s) instead of
+    /// `coeffs().alpha_laminar(nu)`. Mass-weighted equations only (refused
+    /// otherwise, by name); refused with an exchange (a decomposed run).
+    /// Allocates the field (zeros) and the kernels once; a second call keeps
+    /// them.
+    pub fn use_laminar_diffusivity(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.lam.is_some() {
+            return Ok(());
+        }
+        if self.exchange.is_some() {
+            return Err(Error::Config(
+                "distflow: use_laminar_diffusivity on a decomposed ScalarTransport - the \
+                 per-cell laminar diffusivity has no halo exchange (SPEC-LIT 133.17)"
+                    .to_string(),
+            ));
+        }
+        if self.mass.is_none() {
+            return Err(Error::Config(format!(
+                "use_laminar_diffusivity: \"{}\" is a constant-density equation; the \
+                 per-cell laminar diffusivity is built for the mass-weighted one only - \
+                 call use_mass_weighting first (SPEC-LIT 133.17, §86)",
+                self.psi.name
+            )));
+        }
+        let m = self.core.mesh;
+        let name = format!("{}LamD", self.psi.name);
+        self.lam = Some(LamState {
+            field: GpuScalarField::zeros(gpu, m, &name)?,
+            k: crate::mixdiff::MixDiffKernels::new(gpu)?,
+        });
+        Ok(())
+    }
+
+    /// The laminar diffusivity field of [`Self::use_laminar_diffusivity`]
+    /// (m2/s, cells and boundary faces), for the caller to fill; `None`
+    /// before that call.
+    pub fn laminar_diffusivity_mut(&mut self) -> Option<&mut GpuScalarField> {
+        self.lam.as_mut().map(|l| &mut l.field)
+    }
+
+    /// Does this equation read its laminar diffusivity from a field
+    /// (SPEC-LIT §133.17)?
+    pub fn has_laminar_diffusivity(&self) -> bool {
+        self.lam.is_some()
     }
 
     /// The mass flux `phi_m = rho_f phi` this equation last convected with -
@@ -724,14 +788,27 @@ impl<'m> ScalarTransport<'m> {
                         rho_face: &mw.rho_face,
                         cont_ddt: &mw.cont_ddt,
                     };
-                    self.core.assemble_transport_mass_weighted(
-                        gpu,
-                        &thermal,
-                        &self.psi,
-                        self.conv,
-                        self.coeffs.r_prt(),
-                        &mass,
-                    )?
+                    match &self.lam {
+                        None => self.core.assemble_transport_mass_weighted(
+                            gpu,
+                            &thermal,
+                            &self.psi,
+                            self.conv,
+                            self.coeffs.r_prt(),
+                            &mass,
+                        )?,
+                        // SPEC-LIT §133.17: the laminar half from the field.
+                        Some(lam) => self.core.assemble_transport_mass_weighted_lam(
+                            gpu,
+                            &thermal,
+                            &self.psi,
+                            self.conv,
+                            self.coeffs.r_prt(),
+                            &mass,
+                            &lam.field,
+                            &lam.k,
+                        )?,
+                    }
                 }
                 (Some(_), None) => unreachable!(
                     "correct_with_density refuses the mass-weighted/no-rho pair \
@@ -2095,6 +2172,93 @@ mod tests {
                 "step {step}: the neighbour of the pinned cell did not move"
             );
         }
+        Ok(())
+    }
+
+    /// **H1 (SPEC-LIT §133.17).** The laminar-diffusivity hook filled with
+    /// `coeffs().alpha_laminar(nu)` on every cell and boundary face is the
+    /// constant path bit for bit: a mass-weighted equation on a 4x4x4 box
+    /// with a non-solenoidal flux, a density varying in space and time
+    /// levels, a uniform non-zero `nu_t` and fixed values varying over the
+    /// boundary, three steps. (c) twice the constant moves the answer, so
+    /// (b) is not vacuous; (d) the hook on a constant-density equation is
+    /// refused by name.
+    #[test]
+    fn a_laminar_diffusivity_field_filled_with_the_constant_is_the_constant_path() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+
+        let hm = box3(4, 0.02);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let (n, nb) = (hm.n_cells, hm.n_boundary_faces);
+        // Pr 0.05: a laminar diffusivity of 3e-4 m2/s, so the diffusion
+        // number D dt/h^2 is 3e-3 and doubling it moves the answer.
+        let coeffs = ScalarTransportCoeffs { pr: 0.05, prt: 0.7 };
+        let rho = seeded_density(&g, &m, &hm)?;
+        // `non_solenoidal_flux`'s shape at 1e-5 m3/s rather than 1e-3: still
+        // not solenoidal in any cell, and its net outflow per cell stays well
+        // below rho V/dt, so the system is well conditioned.
+        let mut phi = crate::field::GpuSurfaceScalarField::zeros(&g, &m, "phi")?;
+        g.write(
+            &mut phi.f,
+            &(0..hm.n_internal_faces).map(|i| 1e-5 * (0.7 + ((i as Scalar) * 0.19).sin())).collect::<Vec<_>>(),
+        )?;
+        g.write(&mut phi.bf, &(0..nb).map(|i| 1e-5 * (0.4 + ((i as Scalar) * 0.11).cos())).collect::<Vec<_>>())?;
+        let u = crate::field::GpuVectorField::zeros(&g, &m, "U")?;
+        let mut nut = GpuScalarField::zeros(&g, &m, "nut")?;
+        let nl = nut.f.len();
+        g.write(&mut nut.f, &vec![2e-5 as Scalar; nl])?;
+        g.write(&mut nut.bf, &vec![2e-5 as Scalar; nb])?;
+        let flow = FlowState::new(&u, &phi, 1.5e-5);
+        let alpha = coeffs.alpha_laminar(flow.nu);
+
+        let run = |lam: Option<Scalar>| -> Result<(Vec<Scalar>, Vec<Scalar>)> {
+            let mut st = ScalarTransport::new(&g, &hm, &m, "Y_A", coeffs, mass_controls(0.004))?;
+            st.use_mass_weighting(&g)?;
+            let y0: Vec<Scalar> = (0..n).map(|i| 0.3 + 0.2 * ((i as Scalar) * 0.41).sin()).collect();
+            let yb: Vec<Scalar> = (0..nb).map(|i| 0.4 + 0.3 * ((i as Scalar) * 0.23).cos()).collect();
+            let fld = st.field_mut();
+            g.write(&mut fld.f, &y0)?;
+            g.write(&mut fld.bc_kind, &vec![crate::field::BcKind::FixedValue as crate::Label; nb])?;
+            g.write(&mut fld.fr, &vec![1.0 as Scalar; nb])?;
+            g.write(&mut fld.ref_value, &yb)?;
+            st.initialise(&g)?;
+            if let Some(v) = lam {
+                st.use_laminar_diffusivity(&g)?;
+                assert!(st.has_laminar_diffusivity());
+                let f = st.laminar_diffusivity_mut().expect("the field was allocated");
+                let len = f.f.len();
+                g.write(&mut f.f, &vec![v; len])?;
+                g.write(&mut f.bf, &vec![v; nb])?;
+            }
+            for _ in 0..3 {
+                st.correct_with_density(&g, &flow, &nut, None, Some(&rho))?;
+            }
+            Ok((g.download(&st.field().f)?, g.download(&st.field().bf)?))
+        };
+
+        let (a_f, a_b) = run(None)?;
+        let (b_f, b_b) = run(Some(alpha))?;
+        assert_eq!(bits(&a_f), bits(&b_f), "psi.f: the hook filled with the constant must be the constant path");
+        assert_eq!(bits(&a_b), bits(&b_b), "psi.bf: the hook filled with the constant must be the constant path");
+
+        let (c_f, _) = run(Some(2.0 * alpha))?;
+        let moved = a_f.iter().zip(&c_f).map(|(x, y)| (f64::from(*x) - f64::from(*y)).abs()).fold(0.0, f64::max);
+        let lo = a_f.iter().copied().fold(Scalar::INFINITY, Scalar::min);
+        let hi = a_f.iter().copied().fold(Scalar::NEG_INFINITY, Scalar::max);
+        println!(
+            "  H1: {n} cells and {nb} boundary faces bitwise (psi in [{lo:.6}, {hi:.6}]); \
+             twice the constant moves psi by {moved:.4e}"
+        );
+        assert!(moved > 1e-6, "twice the laminar diffusivity moved psi by only {moved:e}");
+
+        let mut st = ScalarTransport::new(&g, &hm, &m, "Y_A", coeffs, mass_controls(0.004))?;
+        let e = st.use_laminar_diffusivity(&g).expect_err("a constant-density equation must refuse the hook");
+        let msg = e.to_string();
+        assert!(
+            msg.contains("use_laminar_diffusivity") && msg.contains("use_mass_weighting") && msg.contains("133.17"),
+            "the refusal must name the hook, the way out and the section: {msg}"
+        );
+        assert!(!st.has_laminar_diffusivity());
         Ok(())
     }
 }

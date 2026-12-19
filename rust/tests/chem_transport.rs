@@ -15,6 +15,10 @@
 //! the air Y (X_N2/X_O2 = 0.79/0.21) and Y zero elsewhere - the species a
 //! zero Y leaves out are not evaluated, like `ThermoSet::cp_mass`.
 //!
+//! T20-SPC-06a's gates of SPEC-LIT §133.17 follow: route (b) for stated
+//! Lennard-Jones constants (T1-T4), and O1 against the Cantera 3.2.0 tables
+//! of `reference/cantera-mixdiff`.
+//!
 //! An integration test, so it runs in both builds: the host module is f64
 //! in every build, and the device kernels compute in double in every
 //! build, the Scalar crossing rounded once (§133.4).
@@ -28,8 +32,8 @@ use ofgpu::chem::device::{
 };
 use ofgpu::chem::thermo::{SpeciesThermo, ThermoSet};
 use ofgpu::chem::transport::{
-    lewis_diffusivity, prandtl_conductivity, read_table_iv_csv, Lewis, SpeciesTransport,
-    TransportFit, TransportSet,
+    lewis_diffusivity, omega11, prandtl_conductivity, read_table_iv_csv, LennardJones,
+    LennardJonesSet, Lewis, SpeciesTransport, TransportFit, TransportSet,
 };
 use ofgpu::chem::R_GAS;
 use ofgpu::device::Gpu;
@@ -344,9 +348,11 @@ fn transport_air_conductivity_vs_kadoya() {
     assert!((lam300 / 2.5804e-02 - 1.0).abs() <= 0.005);
 }
 
-/// Route (b) is NAMED and NOT BUILT: both entry points refuse by name as
-/// `Error::Refused`, with the fit, its authors, the read state, the
-/// section and the alternative in the message.
+/// Route (b) is built for stated Lennard-Jones constants
+/// (`LennardJonesSet`, SPEC-LIT §133.17), and TM-4513's records carry none:
+/// both `TransportSet` entry points still refuse by name as
+/// `Error::Refused`, naming the built route, the section, why this set
+/// cannot use it and the alternative.
 #[test]
 fn transport_route_b_named() {
     let set = air_set();
@@ -360,10 +366,10 @@ fn transport_route_b_named() {
             panic!("route (b) must refuse as Error::Refused, got {e}");
         };
         for part in [
-            "route (b)",
-            "Neufeld, Janzen & Aziz (1972)",
-            "not read",
-            "SPEC-LIT 133.4",
+            "route (b) is built for stated Lennard-Jones constants",
+            "LennardJonesSet",
+            "SPEC-LIT 133.17",
+            "TM-4513 records carry none",
             "(`Lewis`)",
             "available alternative",
         ] {
@@ -673,4 +679,250 @@ fn transport_device_refuses_by_status() {
         .max((lam_d[6] as f64 / mix.conductivity - 1.0).abs());
     println!("  device refusals: the valid cell's worst rel {rel:.3e} (tol {tol:.0e})");
     assert!(rel <= tol, "valid cell rel {rel:.3e} > {tol:.3e}");
+}
+
+// ==========================================================================
+//  Route (b): Chapman-Enskog with Lennard-Jones constants - SPEC-LIT §133.17
+// ==========================================================================
+
+/// Svehla 1962 (NASA TR R-132) Table I(a): (sigma Angstrom, eps/k K) and the
+/// molar masses (kg/mol) of the brief, by name.
+fn svehla(name: &str) -> (LennardJones, f64) {
+    let (s, e, w) = match name {
+        "NH3" => (2.900, 558.3, 0.017031),
+        "AIR" => (3.711, 78.6, 0.0289647),
+        "N2" => (3.798, 71.4, 0.028014),
+        "O2" => (3.467, 106.7, 0.031998),
+        "AR" => (3.542, 93.3, 0.03995),
+        other => panic!("no Svehla constants for {other}"),
+    };
+    (LennardJones { sigma_angstrom: s, epsilon_over_k: e }, w)
+}
+
+/// A set over `names` with Svehla's constants; `w` overrides the molar
+/// masses when given (the oracle's own).
+fn lj_set(names: &[&str], w: Option<&[f64]>) -> LennardJonesSet {
+    let owned: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+    let lj: Vec<LennardJones> = names.iter().map(|n| svehla(n).0).collect();
+    let ws: Vec<f64> = match w {
+        Some(w) => w.to_vec(),
+        None => names.iter().map(|n| svehla(n).1).collect(),
+    };
+    LennardJonesSet::new(&owned, &ws, &lj).expect("Svehla's constants are valid")
+}
+
+fn rel(a: f64, b: f64) -> f64 {
+    (a / b - 1.0).abs()
+}
+
+/// **T1 (SPEC-LIT (133.42)).** The Neufeld-Janzen-Aziz Omega(1,1)* fit at
+/// seven reduced temperatures, against the brief's host values, 1e-14.
+#[test]
+fn neufeld_omega11_is_the_printed_fit() {
+    let rows = [
+        (0.3, 2.650176361097787),
+        (0.5, 2.0674771298650496),
+        (1.0, 1.4404663995933595),
+        (2.5, 1.0004121061060531),
+        (5.0, 0.8431156446478627),
+        (10.0, 0.741854874843624),
+        (100.0, 0.5167176976723339),
+    ];
+    for (ts, want) in rows {
+        let got = omega11(ts);
+        assert!(rel(got, want) <= 1e-14, "Omega11({ts}) = {got:e}, expected {want:e}");
+    }
+}
+
+/// **T2 (SPEC-LIT (133.43)).** The first Chapman-Enskog approximation on
+/// five pairs, 1e-14; symmetric bit for bit; `1/p` exactly.
+#[test]
+fn binary_diffusion_is_the_first_chapman_enskog_approximation() {
+    let names = ["NH3", "AIR", "N2", "O2", "AR"];
+    let set = lj_set(&names, None);
+    let rows = [
+        (0, 1, 300.0, 101325.0, 2.2077648558416647e-05),
+        (0, 1, 1000.0, 101325.0, 1.9295441496394633e-04),
+        (0, 1, 300.0, 202650.0, 1.1038824279208323e-05),
+        (0, 2, 293.15, 101325.0, 2.112450312229439e-05),
+        (2, 3, 293.15, 101325.0, 1.9827083759645106e-05),
+    ];
+    for (k, j, t, p, want) in rows {
+        let got = set.binary_diffusion(k, j, t, p).unwrap();
+        println!("  D({},{}) T {t} p {p}: {got:e} (rel {:.3e})", names[k], names[j], rel(got, want));
+        assert!(rel(got, want) <= 1e-14, "D({k},{j}) = {got:e}, expected {want:e}");
+        let back = set.binary_diffusion(j, k, t, p).unwrap();
+        assert_eq!(got.to_bits(), back.to_bits(), "D_kj and D_jk must be one value");
+        let half = set.binary_diffusion(k, j, t, 2.0 * p).unwrap() / got;
+        assert!((half / 0.5 - 1.0).abs() <= 1e-15, "D(T, 2p)/D(T, p) = {half:e}");
+    }
+}
+
+/// **T3 (SPEC-LIT (133.44)).** The Hirschfelder-Curtiss mixture
+/// coefficient: the binary identities, a quaternary, the equal-trace limit
+/// at a pure member and a binary trace, each 1e-14.
+#[test]
+fn mixture_diffusivities_hold_the_hirschfelder_curtiss_identities() {
+    let check = |got: &[f64], want: &[f64], what: &str| {
+        for (m, (g, w)) in got.iter().zip(want).enumerate() {
+            assert!(rel(*g, *w) <= 1e-14, "{what}: member {m} {g:e}, expected {w:e}");
+        }
+    };
+    // (a) binary NH3/AIR at X_NH3 0.3.
+    let bin = lj_set(&["NH3", "AIR"], None);
+    let y = [0.20127565582111037, 0.7987243441788896];
+    let d = bin.mixture_diffusivities(300.0, 101325.0, &y).unwrap();
+    check(&d, &[2.519136480833335e-05, 1.481231064194434e-05], "binary X 0.3");
+    let (w1, w2) = (0.017031, 0.0289647);
+    let wbar = 1.0 / (y[0] / w1 + y[1] / w2);
+    let d12 = bin.binary_diffusion(0, 1, 300.0, 101325.0).unwrap();
+    assert!(rel(d[0], d12 * w2 / wbar) <= 1e-14, "D_1m = D_12 W_2/Wbar");
+    assert!(rel(d[1], d12 * w1 / wbar) <= 1e-14, "D_2m = D_12 W_1/Wbar");
+    // (b) the quaternary at X_NH3 0.1, dry air.
+    let q = lj_set(&["NH3", "N2", "O2", "AR"], None);
+    let yq = [0.061334557875236444, 0.7092529499431426, 0.217314100693928, 0.012098391487692976];
+    let dq = q.mixture_diffusivities(293.15, 101325.0, &yq).unwrap();
+    check(
+        &dq,
+        &[2.1975865573311528e-05, 1.9789079504802132e-05, 1.923727945667481e-05, 1.888838581676082e-05],
+        "quaternary",
+    );
+    // (c) the pure limit.
+    let dp = q.mixture_diffusivities(293.15, 101325.0, &[1.0, 0.0, 0.0, 0.0]).unwrap();
+    check(
+        &dp,
+        &[4.064387606824657e-05, 2.112450312229439e-05, 2.0906902980426254e-05, 2.030814979537975e-05],
+        "pure NH3",
+    );
+    // (d) the binary trace: NH3's coefficient is D_12.
+    let dt = bin.mixture_diffusivities(300.0, 101325.0, &[0.0, 1.0]).unwrap();
+    check(&dt, &[2.2077648558416647e-05, 1.2981471674085833e-05], "trace NH3");
+    assert!(rel(dt[0], d12) <= 1e-14, "the trace coefficient is D_12");
+}
+
+/// **T4 (SPEC-LIT §133.17).** Every refusal of route (b) by name, as
+/// `Error::Refused`.
+#[test]
+fn route_b_refuses_by_name() {
+    let refused = |e: Error, parts: &[&str], what: &str| {
+        let Error::Refused(msg) = &e else {
+            panic!("{what}: must refuse as Error::Refused, got {e}");
+        };
+        for p in parts {
+            assert!(msg.contains(p), "{what}: `{p}` missing from: {msg}");
+        }
+    };
+    let set = lj_set(&["NH3", "AIR"], None);
+    for t in [150.0, f64::NAN] {
+        refused(set.binary_diffusion(0, 1, t, 101325.0).unwrap_err(), &["T", "200 K"], "T binary");
+        refused(set.mixture_diffusivities(t, 101325.0, &[0.5, 0.5]).unwrap_err(), &["T", "200 K"], "T mix");
+    }
+    refused(set.binary_diffusion(0, 1, 300.0, 0.0).unwrap_err(), &["p"], "p 0");
+    refused(set.binary_diffusion(0, 2, 300.0, 101325.0).unwrap_err(), &["member"], "j out of range");
+    refused(set.mixture_diffusivities(300.0, 101325.0, &[1.0]).unwrap_err(), &["y"], "y length");
+    for bad in [-0.1, 1.5] {
+        refused(set.mixture_diffusivities(300.0, 101325.0, &[bad, 0.5]).unwrap_err(), &["y"], "y range");
+    }
+    let names = ["NH3".to_string(), "AIR".to_string()];
+    let good = LennardJones { sigma_angstrom: 2.9, epsilon_over_k: 558.3 };
+    for (sigma, eps, w, what) in [
+        (0.0, 558.3, 0.017, "sigma 0"),
+        (-1.0, 558.3, 0.017, "sigma < 0"),
+        (f64::NAN, 558.3, 0.017, "sigma NaN"),
+        (2.9, 0.0, 0.017, "eps 0"),
+        (2.9, f64::NAN, 0.017, "eps NaN"),
+        (2.9, 558.3, 0.0, "W 0"),
+        (2.9, 558.3, f64::NAN, "W NaN"),
+    ] {
+        let lj = [LennardJones { sigma_angstrom: sigma, epsilon_over_k: eps }, good];
+        let e = LennardJonesSet::new(&names, &[w, 0.0289647], &lj).unwrap_err();
+        refused(e, &["NH3"], what);
+    }
+    let e = LennardJonesSet::new(&names, &[0.017], &[good, good]).unwrap_err();
+    refused(e, &["length"], "lengths differ");
+}
+
+/// One row of a CSV whose header is `header`, split on commas.
+fn csv_rows<'a>(text: &'a str, header: &str) -> Vec<Vec<&'a str>> {
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some(header), "the oracle's header");
+    lines.map(|l| l.split(',').collect()).collect()
+}
+
+/// **O1 (SPEC-LIT §133.17).** Route (b) against Cantera 3.2.0's NH3/air
+/// tables (`reference/cantera-mixdiff`, written by
+/// `tools/oracle/cantera_mixdiff.py`) with the same Svehla constants and the
+/// file's molar masses: every non-pure `D_mix` and every `D_bin` within
+/// 2e-3 relative (P). Cantera's pure-member rows (D = 0) are excluded.
+#[test]
+fn mixture_diffusivities_match_the_cantera_oracle() {
+    // answer-key: cantera-mixdiff-mix
+    let mix = include_str!("../../reference/cantera-mixdiff/mixdiff.csv");
+    // answer-key: cantera-mixdiff-binary
+    let bin = include_str!("../../reference/cantera-mixdiff/binary.csv");
+    let members = |mixture: &str| -> Vec<&'static str> {
+        match mixture {
+            "nh3_air" => vec!["NH3", "AIR"],
+            "nh3_n2_o2_ar" => vec!["NH3", "N2", "O2", "AR"],
+            other => panic!("unknown mixture {other}"),
+        }
+    };
+    let num = |s: &str| -> f64 { s.parse().expect("a number") };
+
+    let rows = csv_rows(mix, "mixture,T_K,p_Pa,X_NH3,member,W_kgmol,X,Y,D_mix_m2s,pure");
+    let (mut compared, mut worst, mut worst_at) = (0usize, 0.0f64, String::new());
+    let mut i = 0;
+    while i < rows.len() {
+        let names = members(rows[i][0]);
+        let group = &rows[i..i + names.len()];
+        let w: Vec<f64> = group.iter().map(|r| num(r[5])).collect();
+        let y: Vec<f64> = group.iter().map(|r| num(r[7])).collect();
+        for (r, n) in group.iter().zip(&names) {
+            assert_eq!(r[4], *n, "row {}: member order", i + 2);
+        }
+        let set = lj_set(&names, Some(&w));
+        let (t, p) = (num(group[0][1]), num(group[0][2]));
+        let ours = set.mixture_diffusivities(t, p, &y).expect("an oracle state is valid");
+        for (k, r) in group.iter().enumerate() {
+            if r[9] == "1" {
+                continue;
+            }
+            let e = rel(ours[k], num(r[8]));
+            compared += 1;
+            if e > worst {
+                worst = e;
+                worst_at = format!("{} T {t} p {p} X_NH3 {} {}", r[0], r[3], r[4]);
+            }
+            assert!(e <= 2e-3, "{} T {t} X_NH3 {} {}: ours {:e} Cantera {} rel {e:e}", r[0], r[3], r[4], ours[k], r[8]);
+        }
+        i += names.len();
+    }
+    println!("  O1 mixdiff.csv: {compared} non-pure rows, worst rel {worst:.4e} at {worst_at}");
+    assert_eq!(compared, 819, "819 non-pure rows");
+
+    // binary.csv carries no W column: each mixture's molar masses are the
+    // ones mixdiff.csv states for it.
+    let mix_rows = csv_rows(mix, "mixture,T_K,p_Pa,X_NH3,member,W_kgmol,X,Y,D_mix_m2s,pure");
+    let w_of = |mixture: &str| -> Vec<f64> {
+        let at = mix_rows.iter().position(|r| r[0] == mixture).expect("the mixture is in mixdiff.csv");
+        mix_rows[at..at + members(mixture).len()].iter().map(|r| num(r[5])).collect()
+    };
+    let rows = csv_rows(bin, "mixture,T_K,p_Pa,i,j,D_bin_m2s");
+    let (mut compared, mut worst, mut worst_at) = (0usize, 0.0f64, String::new());
+    for r in &rows {
+        let names = members(r[0]);
+        let set = lj_set(&names, Some(&w_of(r[0])));
+        let k = names.iter().position(|n| *n == r[3]).expect("member i");
+        let j = names.iter().position(|n| *n == r[4]).expect("member j");
+        let (t, p) = (num(r[1]), num(r[2]));
+        let e = rel(set.binary_diffusion(k, j, t, p).unwrap(), num(r[5]));
+        compared += 1;
+        if e > worst {
+            worst = e;
+            worst_at = format!("{} T {t} p {p} {}-{}", r[0], r[3], r[4]);
+        }
+        assert!(e <= 2e-3, "{} T {t} {}-{}: rel {e:e}", r[0], r[3], r[4]);
+    }
+    println!("  O1 binary.csv: {compared} rows, worst rel {worst:.4e} at {worst_at}");
+    assert_eq!(compared, 91, "91 binary rows");
 }

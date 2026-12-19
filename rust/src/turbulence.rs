@@ -2111,6 +2111,54 @@ impl<'m> RasCore<'m> {
         self.assemble_after_diffusivity(gpu, flow, psi, conv, Some(mass))
     }
 
+    /// [`Self::assemble_transport_mass_weighted`] with the laminar half of
+    /// the diffusivity read per cell and boundary face from `lam` (m2/s)
+    /// instead of `flow.nu` - SPEC-LIT §133.17. The only difference is
+    /// [`crate::mixdiff::gamma_lam`] in place of [`face_diffusivity`]; the
+    /// `rho_f` products and `assemble_after_diffusivity` are the same calls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_transport_mass_weighted_lam(
+        &mut self,
+        gpu: &Gpu,
+        flow: &FlowState,
+        psi: &GpuScalarField,
+        conv: DivEntry,
+        r_sigma: Scalar,
+        mass: &MassWeighting<'_>,
+        lam: &GpuScalarField,
+        k: &crate::mixdiff::MixDiffKernels,
+    ) -> Result<()> {
+        self.a.zero(gpu)?;
+
+        crate::mixdiff::gamma_lam(
+            gpu,
+            k,
+            &mut self.gamma,
+            &mut self.b_gamma,
+            &self.nut,
+            lam,
+            self.mesh,
+            r_sigma,
+        )?;
+
+        crate::field_ops::multiply_field(
+            gpu,
+            &self.fld,
+            &mut self.gamma,
+            &mass.rho_face.f,
+            self.mesh.n_internal_faces,
+        )?;
+        crate::field_ops::multiply_field(
+            gpu,
+            &self.fld,
+            &mut self.b_gamma,
+            &mass.rho_face.bf,
+            self.mesh.n_boundary_faces,
+        )?;
+
+        self.assemble_after_diffusivity(gpu, flow, psi, conv, Some(mass))
+    }
+
     /// [`Self::assemble_transport`] with the diffusivity `a·nu + b·nu_t` -
     /// SPEC-LIT §41.2.
     ///

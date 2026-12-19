@@ -51345,6 +51345,14 @@ it did not build (133.5), and §132.11 says why.
   needs them transcribed from a read copy, and until then **`D_kj` from (133.7)
   is NAMED and NOT BUILT.**
 
+  *2026-12-20, T20-SPC-06a:* route (b) is built for stated Lennard-Jones
+  constants (§133.17): the first Chapman-Enskog approximation (133.43) with
+  the Neufeld fit (133.42), whose eight coefficients are read from FDS's
+  public-domain `Source/data.f90` (the paper is still not read), and
+  (133.12) as (133.44). FDS's 2.66e-7 (`0.00266E-4` in `data.f90`) is the
+  per-bar constant (2.663525e-7), 1.19 % above the first approximation's
+  2.628694e-7 at 1 atm; §133.17 uses the exact form.
+
 **The Lennard-Jones and `eps/k_B` data** for route (b) are not GRI's
 `transport.dat`, which is not vendored (§129.6). A candidate open source is the
 species data in FDS's own public-domain source. CHR-08 checks it. It is not
@@ -51390,7 +51398,7 @@ constant.
 |---|---|---|---|
 | `transport_air_viscosity_vs_kadoya` | (133.8) on N2/O2 0.79/0.21 with route (a), 300-1500 K, against `reference/kadoya1985` | 2 % | P |
 | `transport_air_conductivity_vs_kadoya` | (133.9) and (133.11), same | 5 % | P |
-| `transport_route_b_named` | `D_kj` refused by name until Neufeld is read | — | D |
+| `transport_route_b_named` | `D_kj` refused by name until Neufeld is read; *2026-12-20 (T20-SPC-06a):* route (b) is built for stated Lennard-Jones constants (§133.17), and TM-4513's records carry none, so `TransportSet` still refuses, with that reason | — | D |
 | `species_fluxes_sum_to_zero` (CHR-09; not built, §132.11) | `abs(Σ_m Γ_m)` per face from (133.5) | 1e-14 relative to `Σ abs(Γ_m)` | A |
 | `gas_wmix_sealed_box_p0_closed_form` (CHR-11) | `dp0/dt` from (133.4) against the analytic sealed box | 1e-12 relative | A |
 | `gas_constant_w_default_bitwise` (CHR-11) | one species, constant W: (133.4) reduces to §25.1 bitwise | bitwise | D |
@@ -51425,7 +51433,7 @@ Labels: (133.1)-(133.12).
 | Niemeyer & Sung 2014; Curtis et al. 2017; pyJac 2017 | the three DOIs above | closed | no | DOIs confirmed |
 | Day & Bell 2000 | 10.1088/1364-7830/4/4/309 | green OA (UNT) | yes | DOI confirmed; **(133.5) adopted from it** |
 | Wilke 1950 | 10.1063/1.1747673 | closed | via RP-1311 (5.3)/(5.5) | DOI confirmed |
-| Neufeld et al. 1972 | 10.1063/1.1678363 | closed | no | DOI confirmed; **route (b) waits for a read copy** |
+| Neufeld et al. 1972 | 10.1063/1.1678363 | closed | no | DOI confirmed; **route (b) waits for a read copy**; *2026-12-20:* the fit's coefficients are read from FDS `data.f90` and route (b) is built for stated constants (§133.17) |
 | Mathur et al. 1967 | 10.1080/00268976700100731 | closed | no | DOI confirmed; **RP-1311 (5.4)/(5.6) is the v1 conductivity** |
 | Konnov et al. 2018 | 10.1016/j.pecs.2018.05.003 | **closed** (OpenAlex; Lund holds a metadata record and no file) | no | the plan's "open access, to be confirmed": **it is not open**; CHR-00c/CHR-13 need a read copy or name G-FLAME NOT RUN |
 | FDS TRG | firemodels/fds `e14ec3f` | public domain | yes (kinetic theory) | — |
@@ -51478,7 +51486,11 @@ are kept as printed.
   it is the only source of `D_m`.
 * **T4, route (b)** (`binary_diffusion`, `mixture_diffusivities`) returns
   `Error::Refused`, naming Neufeld, Janzen & Aziz (1972) as not read and
-  this section, and pointing to the Lewis route.
+  this section, and pointing to the Lewis route. *2026-12-20, T20-SPC-06a:*
+  route (b) is built for stated Lennard-Jones constants (`LennardJonesSet`,
+  §133.17); TM-4513's records carry none, so `TransportSet` still refuses,
+  and the message now says so, names `LennardJonesSet` and §133.17, and
+  still points to the Lewis route.
 * **T5, the device.** Three kernels compute in `ofchem` in both builds:
   `chemMixtureTransport` (the host's `mixture_ty`, choice for choice),
   `chemPrandtlConductivity` and `chemLewisDiffusivity`. `T`, `Y`, `ρ`,
@@ -51511,7 +51523,7 @@ every printed Table 8/12 value from 300 to 1000 K.
 |---|---|---|---|---|
 | `transport_air_viscosity_vs_kadoya` | (133.8) with (133.10), N2/O2 0.79/0.21 | 2 % | P | worst `9.16e-3`, the printed 1000 K value (equation: `9.04e-3` at 1000 K); `mu_mix(300 K) = 1.8505e-5` Pa s |
 | `transport_air_conductivity_vs_kadoya` | (133.9) with (133.11), the same | 5 % | P | worst `2.24e-2`, the printed 400 K value (equation: `2.23e-2` at 1250 K); `lambda_mix(300 K) = 2.5804e-2` W/(m K) |
-| `transport_route_b_named` | both route-(b) entries | refused by name | D | — |
+| `transport_route_b_named` | both route-(b) entries | refused by name | D | — (*2026-12-20, T20-SPC-06a:* the reason is now that TM-4513's records carry no Lennard-Jones constants, §133.17) |
 | `transport_table_iv_reads` | N2 and O2 at 300 and 1500 K against an independent float64 evaluation | 1e-9 relative | A | `2.4e-11` |
 | `transport_device_matches_host` | 4096 random cells (T 300-3000 K, ten species, every 10th with one Y zeroed): mu, lambda, the Prandtl lambda and the ten D_m | 1e-12 (f64 build); f32 build: host on the inputs as rounded, 1e-5 (D-F32-1) | P; R in f32 | f64 build `1.9e-15`; f32 build `5.9e-8` |
 | `transport_device_refuses_by_status` | statuses 2, 3, 4, 10 and the NaN outputs | exact | D | — |
@@ -52913,6 +52925,208 @@ is printed, not banded); the single build's n = 32 front; anything about
 SMEDIS (decision 11).
 
 Labels: (133.38)-(133.41).
+
+### 133.17 Mixture-averaged diffusion coefficients: route (b) built (T20-SPC-06a, `src/chem/transport.rs`, `src/mixdiff.rs`, `cuda/mixdiff.cu`)
+
+No GPL-licensed source was consulted. This section builds §133.4's route
+(b) - the first Chapman-Enskog binary diffusion coefficient with
+Lennard-Jones 12-6 constants and the Neufeld, Janzen & Aziz collision
+integral - and the Hirschfelder-Curtiss mixture coefficient (133.12), on the
+host (`LennardJonesSet`), on the device (`cuda/mixdiff.cu`), and as a
+per-cell laminar-diffusivity hook in `ScalarTransport`. No driver and no
+JSONC key changes here; the mixture route's use of it is T20-SPC-06b's.
+
+**Sources and their read state.**
+
+| source | identifier | read here | used for |
+|---|---|---|---|
+| Svehla, *Estimated viscosities and thermal conductivities of gases at high temperatures*, NASA TR R-132 (1962) | NTRS 19630012982; the PDF read has sha256 `f2800954e610767678bff9e66edea0fc301667f2c5e3a91b17d23958208fd8e2` | yes, Table I(a) pp. 20-23 from the page images | the Lennard-Jones constants of decision 13 (US-Government work, public domain) |
+| FDS (NIST) `Source/data.f90`, `SUBROUTINE CALC_GAS_PROPS`, lines 2600-2601 | firemodels/fds `ecef8d4`; sha256 `53a6014527c09edda0fcac03df1fc574471b57a0d847300c871ea48cbc1cc7aa` | yes (NIST's public-service notice, US-Government work) | the eight coefficients of (133.42), and nothing else: FDS's per-bar constant `0.00266E-4` is not used and no FDS code is |
+| Neufeld, Janzen & Aziz (1972) | DOI 10.1063/1.1678363 | **no** (closed) | (133.42)'s fit, its coefficients quoted from FDS |
+| Cantera 3.2.0, `src/transport/GasTransport.cpp` | cantera.org, BSD-3-Clause | reviewed (structure and formulas, not copied) | the first-approximation formula `(3/16) sqrt(2 pi (k_B T)^3/m_kj)/(pi sigma_kj^2 Omega p)`, its Monchick-Mason integrals at `delta* = 0` and its degree-4 fit in `ln T`; the oracle of this section |
+| Foehncraft v2.1.0, `crates/foehncraft-flow/src/species.rs` | chiefenne/Foehncraft, MIT, copyright 2026 Andreas Ennemoser | reviewed (structure only) | the cancellation-free form of (133.44), and the flux split T20-SPC-06b builds |
+| Hirschfelder, Curtiss & Bird (1954); TRANSPORT, SAND86-8246 | book; OSTI 7157265 | **no** | (133.12) stays stated as a model, as §133.4 states it |
+
+The code is written fresh. `src/chem/transport.rs`, `src/mixdiff.rs` and
+`cuda/mixdiff.cu` carry "informed by a review of Cantera 3.2.0
+(BSD-3-Clause) ... and Foehncraft v2.1.0 (MIT) ...; no code was copied" and
+name FDS (NIST) `data.f90` at `ecef8d4` as where the coefficients were read,
+which is the acknowledgement NIST's notice asks for.
+
+**The equations.**
+
+```
+Omega11*(T*) = 1.06036 T*^(-0.15610) + 0.19300 exp(-0.47635 T*) + 1.03587 exp(-1.52996 T*) + 1.76474 exp(-3.89411 T*)
+               (Neufeld, Janzen & Aziz 1972, as printed in FDS data.f90; the paper not read)                     (133.42)
+D_kj = (3/16) sqrt(2 pi (k_B T)^3 / m_kj) / (pi sigma_kj^2 Omega11*(T/eps_kj) p0),
+       m_kj = W_k W_j / (N_A (W_k + W_j)),  sigma_kj = 1e-10 (sigma_k + sigma_j)/2 m,  eps_kj = sqrt(eps_k eps_j) K     (133.43)
+D_km = Σ_{j≠k} Y_j / (W̄ Σ_{j≠k} Y_j/(W_j D_kj)),   W̄ = 1 / Σ_i Y_i/W_i   (= (133.12));
+D_km = Σ_{j≠k} W_j / (W_k Σ_{j≠k} 1/D_kj)   when Σ_{j≠k} Y_j = 0                                                  (133.44)
+```
+
+The sums run over **every** member, the inert included, in `GasMixture`
+order (the solved members, then the inert), in ascending `j`, skipping `k`.
+`k_B` and `N_A` are the exact SI values of `chem::mechanism`
+(`K_BOLTZMANN`, `N_AVOGADRO`). As coded, (133.43) is `pref (T sqrt T) /
+(sigma_kj^2 Omega p)` with `pref = (3/16) sqrt(2 pi k_B^3 / m_kj) / pi`
+formed once per pair; `D_kj == D_jk` bit for bit, and `p` enters as one
+product, so `D(T, 2p) = D(T, p)/2` exactly.
+
+**Decisions (taken by recommendation; T20-SPC-06 brief §3).**
+
+1. *Route (b) as §133.4 planned it.* §133.4 named Chapman-Enskog with
+   Lennard-Jones constants and the Neufeld fit "the plan's route" and held
+   it back only for a read copy of the fit. The fit's eight coefficients are
+   now read where FDS's public-domain source prints them; the paper itself
+   stays unread (table above).
+2. *The exact first approximation, not FDS's 2.66e-7.* (133.43) is the form
+   Cantera 3.2.0 evaluates. At 1 atm its prefactor is 2.628694e-7 m2/s (W in
+   g/mol, sigma in Å); FDS's 2.66e-7 is the same constant per **bar**
+   (2.663525e-7), 1.19 % above it at 1 atm. `p` is the run's thermodynamic
+   `p0` (§25.2).
+3. *Lorentz-Berthelot combining rules, no polar corrections.*
+   `sigma_kj = (sigma_k + sigma_j)/2`, `eps_kj = sqrt(eps_k eps_j)`, as in
+   (133.7). The constants shipped are Svehla's viscosity-fitted 12-6 values,
+   which carry no dipole. Stockmayer `delta*` integrals and Cantera's
+   polar-nonpolar `xi` correction are named and not built.
+4. *(133.12) in its cancellation-free form (133.44), with the equal-trace
+   limit at a pure member.* `(1 - Y_k)/Σ_{j≠k} X_j/D_kj` equals (133.44)'s
+   first line because `X_j = Y_j W̄/W_j`; the second form avoids `1 - Y_k`
+   cancelling near a pure member (Foehncraft writes it so). At `Σ_{j≠k} Y_j
+   = 0` both are 0/0; the limit along equal trace mole fractions of the
+   others is (133.44)'s second line, for two members the binary `D_12
+   W_2/W_1`. Cantera returns 0 there and Foehncraft adds 1e-12 to every `X`;
+   neither is adopted, and the oracle's rows at a pure member are excluded.
+7. *The hook.* A per-cell laminar diffusivity is read exactly where
+   `turbGammaInternal` reads `nu`: `mdGammaInternal`/`mdGammaBoundary` are
+   its expressions with `nu` replaced by `lam[owner]`, `lam[neighbour]` and
+   `lamB[f]`, so the field filled with `alpha_laminar(nu)` is the constant
+   path bit for bit (H1). Mass-weighted equations only; refused with an
+   exchange (a decomposed run).
+8. *One new kernel unit*, `cuda/mixdiff.cu`, last in `KERNEL_UNITS`, with the
+   default flags (not in `FMAD_OFF_UNITS` or `F32_TWIN_UNITS`), so every
+   existing cubin's SASS is unchanged (measured below).
+9. *`ofacc` throughout.* Every device coefficient is formed in `double` in
+   both builds and rounded once to `ofscalar` (`update_density_mixture`'s
+   rule): the single build's `D` is the host value to one rounding.
+10. *The 200 K floor of §133.7 T1.* A `T` below 200 K or not finite is
+   refused on the host (`Error::Refused`, naming `T`, the floor and this
+   section) and gets status 10 with NaN in every output on the device. No
+   upper bound is enforced: the oracle covers 200-1500 K, and above 1500 K
+   the agreement is unmeasured.
+11. *The oracle is two small CSV files an offline tool writes, never a
+   dependency* (below).
+12. *The oracle is a method check with identical inputs, not a validation.*
+   Cantera computes the same first approximation from its own tabulated
+   collision integrals and a degree-4 fit in `ln T` over the phase's range
+   (200-1500 K), and reports its own largest fit error as 1.052e-3
+   (`transport_fitting_errors`, `diff-coeff-max-rel-error`). Validation
+   against measured NH3-air diffusion (Marrero & Mason 1972) is not done.
+13. *The constants*, Svehla (1962) Table I(a), read from the page images,
+   all by Svehla's method 1 (viscosity): NH3 2.900 Å / 558.3 K, air 3.711 /
+   78.6, N2 3.798 / 71.4, O2 3.467 / 106.7, Ar 3.542 / 93.3. Air is one
+   pseudo-species there, which is what the mixture route's `AIR` member is.
+
+Decisions 5, 6 and 14 (the fluxes, their split and the driver's refusals)
+are T20-SPC-06b's. Foehncraft's other choices - Poling's per-bar constant, an
+`X` floor of 1e-12, Brokaw's polar terms, Soret diffusion for light species
+- are not adopted.
+
+**The host.** `LennardJones { sigma_angstrom, epsilon_over_k }`, `omega11`
+(133.42) and `LennardJonesSet` (`new`, `binary_diffusion`,
+`mixture_diffusivities`, `pair_constants`, `names`, `molar_masses`), f64 in
+every build. `new` refuses by name lengths that differ, fewer than two
+members, an empty name, and a `W`, `sigma` or `eps/k` not finite and above
+zero; `binary_diffusion` refuses `T` below 200 K or not finite, `p` not
+finite and above zero, and an index out of range; `mixture_diffusivities`
+adds a `y` of the wrong length or outside [0, 1]. `TransportSet::
+binary_diffusion` and `mixture_diffusivities` still refuse: TM-4513's
+records carry no Lennard-Jones constants, and the message now says that
+route (b) is built for stated constants (`LennardJonesSet`, this section)
+and names the Lewis route as the available alternative.
+
+**The device** (`cuda/mixdiff.cu`, `src/mixdiff.rs`). `MixDiffTable::new`
+uploads `N`, `W` and `pair_constants` (`[sigma_kj m, eps_kj K, pref]`,
+k-major) as `ofacc`, once. `mixture_diffusivity` covers `n` entries (cells
+or boundary faces): `mdStageY` stages each solved member's `Y` as `ofacc`
+and forms their sum in `ofscalar` in member order (`spcAccumulate`'s sum),
+then `mdCoefficients` closes the inert exactly as `spcCloseInert` does
+(`clamp(1 - Σ, 0, 1)` in `ofscalar`), forms `W̄`, every member's `D_km` by
+(133.42)-(133.44) and `ln W̄` in `ofacc`, and rounds each once. Status 0 is
+ok and 10 (`OUTSIDE_TRANSPORT_RANGE`, §133.7's code) is `T` below 200 K or
+not finite, with every output of that entry NaN. `max_status` is the one
+host read: an integer `atomicMax` over the entries, one 4-byte download,
+and only when it is not 0 an `atomicMin` for the first entry carrying it.
+`MixDiffOut::new` allocates every output and staging array once; the
+launchers allocate nothing (§81). One thread per entry, reading only its
+own entry: the coefficients are bitwise reproducible, and the two integer
+reductions' results do not depend on thread order.
+
+**The hook** (`src/scalar_transport.rs`, `src/turbulence.rs`,
+`src/species.rs`). `ScalarTransport::use_laminar_diffusivity` allocates a
+`GpuScalarField` (zeros) and the kernels once; `laminar_diffusivity_mut`
+hands it to the caller to fill, `has_laminar_diffusivity` says whether it
+is set. In `correct_inner`'s mass-weighted arm, with the field set, the
+assembly is `RasCore::assemble_transport_mass_weighted_lam`:
+`assemble_transport_mass_weighted` with `face_diffusivity(.., flow.nu,
+r_sigma)` replaced by `mixdiff::gamma_lam(.., lam, .., r_sigma)`, the
+`rho_f` products and `assemble_after_diffusivity` unchanged. Without the
+field the arm makes today's call, and the constant-density arm is
+untouched. The hook is refused by name on a constant-density equation and
+on a decomposed one. `Species::use_laminar_diffusivity` calls it for every
+solved member and `laminar_diffusivity_mut(i)` passes through; a member
+with species boundary-condition rules (§120.15) and a laminar field is
+refused by name in `correct_with_density`, because the film law reads the
+constant `nu_lam` (JSONC never builds both, so the refusal is defensive).
+
+**The oracle.** `tools/oracle/cantera_mixdiff.py` runs Cantera 3.2.0 from an
+isolated venv (its docstring gives the recipe; any other Cantera version is
+refused by name) and writes `reference/cantera-mixdiff/mixdiff.csv` (858
+rows, Cantera's `mix_diff_coeffs`, sha256
+`df164dae27044fe1575b59e33f4c216574fc122b09e604d81060d7dfc6a2d86f`) and
+`binary.csv` (91 rows, `binary_diff_coeffs` at `X_NH3` = 0.5, sha256
+`c86dc35aa935801c8876c2a1f0648d5ca089a46b819862149672adc12b51de0a`). The
+mixtures are `nh3_air` (NH3, AIR) and `nh3_n2_o2_ar` (NH3, N2, O2, AR; dry
+air N2 0.78084, O2 0.20946, Ar 0.00934, US Standard Atmosphere 1976,
+normalised over the three); the states `T` in {200, 250, 293.15, 300, 350,
+400, 500, 600, 800, 1000, 1200, 1500} K at 101325 Pa plus 300 K at 202650
+Pa, `X_NH3` in {0, 0.01, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 0.9, 0.99, 1}. The
+tool writes its own phase from Svehla's constants (no dipole, no
+polarizability; constant-cp thermo on 200-1500 K, which sets Cantera's
+fitting range; the pseudo-element `Ai` at 28.9647 g/mol carries air), not
+from `gri30.yaml` (§129.6). Rows where a member's `X` is exactly 1 are
+flagged `pure = 1` (39 rows). The files are committed with their digests in
+`reference/PROVENANCE.md` (`cantera-mixdiff-mix`, `cantera-mixdiff-binary`)
+and read by the tests through `include_str!`; no Cargo, npm or runtime path
+imports Cantera. *Licence basis:* the files are numerical output of a run of
+Cantera (BSD-3-Clause), which is neither distributed nor a dependency; no
+Cantera source, data file or mechanism is copied, so NOTICE carries no
+Cantera licence (docs/20a §0). The inputs are a US-Government work (NASA),
+public domain. *What it checks:* that this route evaluates the same first
+approximation with the same constants to within Cantera's own fit error.
+*What it does not:* the constants' accuracy, the model's against
+measurement, polar molecules, or anything above 1500 K.
+
+**Stated limitations.** Lennard-Jones 12-6 only, with no polar or `delta*`
+correction (NH3 is carried by Svehla's viscosity-fitted 12-6 constants); no
+Soret or pressure diffusion; the 200 K floor, and no measurement above
+1500 K; the Neufeld fit's own stated validity range was not read, so it is
+not enforced; decomposed runs are refused by the hook.
+
+**Gates (both builds; the host is f64 in both).**
+
+| test | what | expected | class | measured |
+|---|---|---|---|---|
+| T1 `neufeld_omega11_is_the_printed_fit` (tests/chem_transport.rs) | (133.42) at T* 0.3, 0.5, 1, 2.5, 5, 10, 100 against stated values of the four-term sum | 1e-14 rel | R | within 1e-14 in both builds (asserted, not printed) |
+| T2 `binary_diffusion_is_the_first_chapman_enskog_approximation` | (133.43) on NH3-AIR at 300 K, 1000 K and 300 K / 2 atm, NH3-N2 and N2-O2 at 293.15 K, against the formula in SI constants; `D_kj == D_jk` bitwise; `D(T, 2p)/D(T, p) = 1/2` | 1e-14 rel; bitwise; 1e-15 | R | worst 4.441e-16 (`D(NH3,AIR)` 300 K 2.2077648558416647e-5 m2/s); symmetric bitwise; the ratio within 1e-15, in both builds |
+| T3 `mixture_diffusivities_hold_the_hirschfelder_curtiss_identities` | (133.44): (a) binary `D_1m = D_12 W_2/W̄`, `D_2m = D_12 W_1/W̄`; (b) the quaternary at `X_NH3` 0.1 in dry air against stated values; (c) the pure limit; (d) the binary trace `D_12` | 1e-14 rel | R | within 1e-14 in both builds (asserted) |
+| T4 `route_b_refuses_by_name` | `T` 150 K / NaN, `p` 0, an index out of range, a `y` of the wrong length or outside [0, 1], a constant not above zero or NaN, lengths that differ | `Error::Refused` naming the input | D | every refusal by name, both builds |
+| `transport_route_b_named` (CHR-08, its expected text moved by design) | `TransportSet`'s two route-(b) entries | refused, naming `LennardJonesSet`, §133.17, TM-4513 and the Lewis route | D | passes in both builds; at failing-first it failed on the old text |
+| O1 `mixture_diffusivities_match_the_cantera_oracle` | 819 non-pure rows of `mixdiff.csv` and 91 of `binary.csv`, the file's molar masses, Svehla's constants | 2e-3 rel per row | P | worst 8.9828e-4 in both files (`nh3_n2_o2_ar`, 250 K: N2 at `X_NH3` = 1, the NH3-N2 pair), in both builds |
+| K1 `mixdiff::tests::the_device_coefficients_match_the_host` | 4096 seeded entries (NH3, N2, O2 solved, Ar inert; a zeroed solved `Y` every 7th, pure NH3 every 31st, T uniform on [200, 1500) K, p0 101325 Pa) and three refused entries (T 150, NaN, 199.999) | f64: `D_km` 1e-12 rel, `ln W̄` 1e-14 abs; single: 1e-6 rel both; the inert bitwise; status 10 and NaN on the refused entries; `max_status` (10, 4096) over all and (0, 0) over the valid | R | f64 6.6613e-16 / 4.4409e-16; single 5.8971e-8 / 3.5491e-8 (`ln W̄` relative); the inert bitwise and the status rows exact in both |
+| H1 `scalar_transport::tests::a_laminar_diffusivity_field_filled_with_the_constant_is_the_constant_path` | 4^3 box, seeded density, a non-solenoidal flux, `nu_t` 2e-5, Pr 0.05 / Pr_t 0.7, a fixedValue inlet, 3 mass-weighted steps, the field filled with `alpha_laminar(nu)` against the constant path; then twice the constant; and the constant-density equation | bitwise on `f` and `bf`; moves by > 1e-6; refused by name | D | 64 cells and 96 boundary faces bitwise in both builds; twice the constant moves `psi` by 2.6550e-2 (f64) / 2.6550e-2 (single); the refusal names `use_mass_weighting` |
+
+Labels: (133.42)-(133.44).
 
 ---
 

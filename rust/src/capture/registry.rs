@@ -328,6 +328,7 @@ pub const REGISTRY: &[(&str, Stance)] = &[
     ("src/ldu_ops.rs", Stance::Via("src/solver.rs")),
     ("src/les.rs", Stance::Via("src/models/les.rs")),
     ("src/marangoni.rs", Stance::Via("src/vof.rs")),
+    ("src/mixdiff.rs", Stance::Via("src/species.rs")),
     (
         "src/models/des.rs",
         Stance::Gate("the_des_correction_replays_bitwise"),

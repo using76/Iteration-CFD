@@ -32,7 +32,7 @@ Provenance
 The numerical core of meteor-cfd is implemented from published literature.
 Every formulation is specified and cited in `rust/SPEC-LIT.md`, and every
 source file carries a header naming the papers it was written from and the
-line "No GPL-licensed source was consulted." All 584 source files under
+line "No GPL-licensed source was consulted." All 586 source files under
 `rust/` (`src/`, `cuda/`, `tests/`, `build.rs`) carry both that line and the
 copyright header, and every one of them is classified in `rust/PROVENANCE.md`
 — checked in both directions.
@@ -270,11 +270,16 @@ Fire Dynamics Simulator (FDS)
   not endorse meteor-cfd, and provides the FDS software "AS IS" with no
   warranty of any kind.
 
-  Nothing in this repository is transcribed from FDS source. Where FDS is used
-  it is used as published documentation - the FDS User's Guide's mesh-resolution
-  arithmetic, and the public-domain HVAC and hose-stream validation decks and
-  their CSVs - and each such use is stated in the file's own header and in
-  `rust/PROVENANCE.md`.
+  No FDS code is copied into this repository. Where an FDS source file was
+  read, the reading file's header and `rust/PROVENANCE.md` name it and what was
+  taken from it; for example, `rust/src/chem/transport.rs` and
+  `rust/cuda/mixdiff.cu` take only the eight published Neufeld, Janzen & Aziz
+  (1972) collision-integral coefficients printed in FDS `Source/data.f90` at
+  commit `ecef8d4` (SPEC-LIT section 133.17) and name NIST as their source.
+  Otherwise, where FDS is used it is used as published documentation - the FDS
+  User's Guide's mesh-resolution arithmetic, and the public-domain HVAC and
+  hose-stream validation decks and their CSVs - and each such use is stated in
+  the file's own header and in `rust/PROVENANCE.md`.
 
 PyFR
   Copyright (c) Imperial College London and the PyFR authors.
