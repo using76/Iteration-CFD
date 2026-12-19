@@ -1627,6 +1627,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `solvers/alpha.<phase1>/*` and `<algo>/nAlphaSubCycles`, `nAlphaCorr`, `MULESCorr`, `alphaApplyPrevCorr` in `ofgpu-vof` (`src/vof.rs`, T20-VOF-01) | `cAlpha`; `nAlphaSubCycles` (a prescribed count, 1 to `maxAlphaSubCycles`, guarded by `maxAlphaCo` at run time, §20.2); `nLimiterIter`; `nAlphaCorr 1`, `MULESCorr no`, `alphaApplyPrevCorr no` accepted as what the step does. Those three, like `Gauss linear` and a laminar `momentumTransport` below, are accepted only at the one value the step always takes, so they have no §13.4.1 pair: there is no second honoured value | `<algo>/cAlpha`, `<algo>/nAlphaLimiterIters`, `<algo>/nAlphaSubCycles`; a quoted pattern key (`"alpha.*"`) | every other entry and value (`solver`, `smoother`, `tolerance`, `nSweeps`, geometric-VOF keys, ...), each **was silent**; `nAlphaSubCycles` outside 1 to `maxAlphaSubCycles`, an unreadable count or switch, and the two spellings of one quantity disagreeing (`Error::Config`, not downgradable) | the explicit FCT step, the entry ignored | `vof::tests::{the_alpha_entries_the_step_cannot_honour_are_refused_by_name, the_alpha_entries_that_map_onto_the_step_are_honoured, a_prescribed_alpha_sub_cycle_count_is_taken_exactly_or_refused, c_alpha_is_read_from_the_algorithm_dictionary_the_case_wrote}`; the `nAlphaSubCycles` (both spellings), `nLimiterIter` and `solvers/alpha.water/cAlpha` knobs of `ofgpu-vof`'s pair test |
 | `divSchemes/div(phi,alpha…)`, `div(phirb,alpha…)` in `ofgpu-vof` (T20-VOF-01) | `Gauss linear` (the linear high-order face value of §20.2's FCT) | `divSchemes/default` when there is no entry; `div(T,alpha)` for `div(T,alpha.<phase1>)` | anything else (`Gauss vanLeer`, `Gauss interfaceCompression …`, `Gauss MPLIC`, `bounded Gauss …`), **was silent** | `Gauss linear` | `vof::tests::alpha_div_schemes_other_than_gauss_linear_are_refused_by_name` |
 | `momentumTransport` / `turbulenceProperties` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-01, T20-VOF-03) | the laminar spellings: `simulationType laminar` (model absent or `Stokes`); `RAS`/`RASModel` with the model absent, empty or `laminar`; and (§20.6, T20-VOF-03) `RAS`/`RASModel` with `kEpsilon`, `realizableKE` or `kOmegaSST` (and the registry's capitalised spellings), run in the mixture on `mu_eff = mu_mix + rho_mix nu_t`; `turbulence off` with one of the three runs laminar, bit for bit | `vof_tests::a_turbulent_dam_break_runs_with_each_of_the_three_models` (each closure against the laminar run of the same dam break) | every other RAS model (`RNGkEpsilon`, `kOmega`, `LaunderSharmaKE`, `SpalartAllmaras`, `kOmegaSSTLM`, `kOmegaSSTGamma`, ...) and every other `simulationType`, **was silent** (run laminar) before T20-VOF-01; under §20.6 also `adjustTimeStep yes`, `-maxCo`, `-restartWrite`/`-restartFrom`, a missing `0/k`, `0/<epsilon\|omega>` or `0/nut`, and an `endTime` that is not a whole number of `deltaT` (`Error::Config`, not downgradable) | laminar (the mixture viscosity alone) | `vof::tests::{momentum_transport_other_than_the_three_ras_models_is_refused_by_name, every_laminar_spelling_of_momentum_transport_is_accepted, the_ras_case_controls_follow_the_vof_case}`; `vof_tests::{a_turbulent_dam_break_runs_with_each_of_the_three_models, a_turbulent_run_refuses_what_it_cannot_honour}`; `tests/vof_ras.rs` (the §20.6 gate) |
+| `0/T`, `<phase>/cp` (`Cp`), `<phase>/kappa`, `Prt`, `dSigmaDT`, `T0`, `sigmaMin`, `divSchemes/div(rhoPhi,T)` (`div(phi,T)`), `gradSchemes/grad(T)`, `laplacianSchemes/laplacian(kappaEff,T)`, `solvers/T` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-04) | the mixture energy equation of §20.7, on iff the start-time directory has a `T`: each phase's `cp` and `kappa` (required, positive), `Prt` (default 0.85, under RAS), a non-zero `dSigmaDT` with its `T0` and `sigmaMin` turning §87's model on with the transported `T`, the three schemes and the solver; written `T` after every other field | `vof_tests::a_two_phase_energy_run_writes_t_and_each_entry_moves_the_answer` (`0/T`, `kappa`, `dSigmaDT`, `T0`, `div(rhoPhi,T)`, and the flow bit for bit without Marangoni); `vof_tests::a_turbulent_two_phase_energy_run_writes_t_and_reads_prt` (`Prt`) | a `bounded` prefix on `div(rhoPhi,T)`, a `relaxationFactors` entry for `T` other than 1 and `0/alphat` (through `unsupported_note`); without `T`, a `cp`, `Cp`, `kappa` or `Prt` (`unsupported_note`, naming `0/T`) and `dSigmaDT` (by name, naming §20.7), each **was silent** or refused for want of an energy equation before T20-VOF-04; a missing or non-positive `cp`/`kappa`, `cp` and `Cp` disagreeing, `Prt` not positive, `dSigmaDT` without `T0`, and `-restartWrite`/`-restartFrom` with `T` (`Error::Config`, not downgradable) | isothermal: the entry not read (`-permissive`). Honoured with no pair test: `solvers/T` and `laplacian(kappaEff,T)` (a solver tolerance does not move the answer, and on the fixtures' orthogonal meshes neither does the non-orthogonal correction), `grad(T)` (the fixtures' upwind convection and orthogonal meshes never read it); `sigmaMin` is paired by §87's own floor test `marangoni::tests::the_linear_closure_is_the_one_young_goldstein_and_block_assume`; `Cp` is a spelling of `cp`, held by `the_energy_entries_are_read_from_the_case` step (c) | `vof::tests::{the_energy_entries_are_read_from_the_case, the_energy_entries_that_cannot_be_honoured_are_refused_by_name, the_heat_capacity_flux_is_consistent_with_the_heat_capacity_it_advects, the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does}`; `vof_tests::a_two_phase_energy_run_refuses_what_it_cannot_honour`; `tests/vof_energy.rs` (the §20.7 gates) |
 | polyMesh `boundary` `type` (`src/mesh.rs`, `PatchKind::from_type`) | `wall`, `empty`, `symmetry`, `cyclic`, `processor`, `patch` | `mappedWall` → wall; `symmetryPlane` → symmetry; `wedge` is its own kind (§119.1); `cyclicAMI`, `cyclicSlip` → cyclic; `processorCyclic` → processor; unknown → generic | none — a mesh's patch type is a fact about the mesh, not a setting; a `cyclicAMI` pair is imprinted into a conformal one by `io::polymesh` first (§120.13) | — | no test of its own: `from_type` is total, and `io::polymesh` refuses a `cyclic` without a `neighbourPatch` |
 | JSONC `motion` block (`src/io/case_json.rs`, `JsonMotion::lower`; §105.12) | `patches[]` rules `fixed`, `slide`, `move` with a `linear` or `sine` law, and `walls`, in `ofgpu-lowmach` on a transient laminar run | none | an unknown key; a law on `fixed`/`slide`; a `move` without one; a sine period that is not positive; a law that moves nothing; in `ofgpu-lowmach` a steady run, `-restartFrom`, `-restartWrite`, `-heaterPower`, `-sealed`, a turbulence model, `sources`, the `output` block, `-output` other than `foam`, a cyclic pair, a wall whose `U` is not a fixed value, a wall whose `U` value is not its law's velocity at `t = 0`, a moving fixed-velocity patch not in `walls`; the whole block in `ofgpu-k-epsilon`, `ofgpu-sample`, `ofgpu-decompose` | NOT downgradable | `io::case_json::tests::{a_motion_block_lowers_to_its_rule_table, a_motion_law_that_moves_nothing_or_has_no_period_is_refused_by_name, the_motion_reader_refuses_a_law_on_a_fixed_patch_and_a_move_without_one}`; `ofgpu-lowmach`'s `the_motion_block_is_refused_by_name_where_it_cannot_be_honoured` and `the_motion_block_changes_what_the_run_writes_and_the_stroke_follows_its_law` |
 
@@ -2250,6 +2251,128 @@ the test goes on; a setup error fails both builds.
 k and nut MISSED); N1 8.75e-2 holds, and N2 4.24e-4 is printed MISSED against
 the bar the kEpsilon pair's 9.4e-4 sets (9.4e-3). With 1e-6 in 300 the
 kEpsilon single-phase run went NaN at step 14 of 40.
+
+### 20.7 Heat in the mixture — the energy equation (T20-VOF-04)
+
+*Sources:* S. V. Patankar, *Numerical Heat Transfer and Fluid Flow* (1980)
+§4.2-4.3 (the conservative finite-volume diffusion-convection equation and its
+face conductance); §20.3 of this document (the flux identity, carried from
+`rho` to `rho cp`). H. S. Carslaw & J. C. Jaeger, *Conduction of Heat in
+Solids*, 2nd ed. (1959) ch. II, is cited for Gate B's closed form only and
+carries nothing the solver computes. No GPL-licensed source was consulted.
+
+**The equation.** With the energy equation on, `ofgpu-vof` transports a
+temperature `T` through both phases:
+
+```text
+d(rho_cp T)/dt + div(rho_cp_phi, T) - div(kth_f grad T) = 0
+rho_cp     = alpha rho1 cp1 + (1 - alpha) rho2 cp2           cells and boundary faces
+kth        = alpha kappa1 + (1 - alpha) kappa2  [+ rho_cp nu_t / Prt]
+rho_cp_phi = rho2 cp2 phi + (rho1 cp1 - rho2 cp2) alpha_phi_sum
+```
+
+`rho_cp_phi` is §20.3's `rho_phi` with `rho cp` for `rho` — the same
+`vofRhoPhi` kernel on the same accumulated limited `alpha` flux — so
+
+```text
+(rho_cp - rho_cp0) V/dt + Σ_f (±rho_cp_phi_f) = 0
+```
+
+holds to round-off for the same reason §20.3's identity holds, and the
+equation is solved in **conservative form with no bounded correction**: the
+face sum of `rho_cp_phi` is the other half of `d(rho_cp T)/dt`, exactly as
+§20.3 argues for momentum, so a uniform `T` stays uniform through a moving
+interface whatever the ratio `rho1 cp1 / rho2 cp2`. The time derivative is
+implicit Euler (`fvm_ddt_euler` with `rho_cp`/`rho_cp0`), convection
+`div(rhoPhi,T)` (else `div(phi,T)`; `bounded` refused), the laplacian's
+coefficient `kth_f |Sf|` with `kth_f` the **linear** face interpolation of the
+cell mixture (the harmonic mean is not implemented: REVIEW-LATER), its
+non-orthogonal correction by `laplacian(kappaEff,T)`'s snGrad, and the
+gradient by `grad(T)`. There is no source term (no viscous heating, no
+pressure work, no latent heat) and no radiation. `cp` and `kappa` are
+constants per phase, and `T` does not feed the density: `rho1` and `rho2` are
+constants, so there is no thermal buoyancy.
+
+**Order in the step.** Step 1 stores `T^{n-1}` and `rho_cp^{n-1}` (the value
+of the step's starting `alpha`); `T`'s inletOutlet faces follow `phi` beside
+`alpha`'s; after §20.3's `rho_phi` the energy equation is assembled on the
+new `alpha` and the accumulated flux and solved once (no outer iteration, so a
+`relaxationFactors` entry for `T` other than 1 is refused); `T` is then copied
+into §87's driving field when that model is on, before §20.4's force reads it
+(the explicit coupling of §87.4). `Vof::initialise` evaluates `T`'s faces,
+stores its old level and builds the initial mixture properties.
+
+**Under RAS (§20.6).** The closure is the Reynolds analogy with a constant
+turbulent Prandtl number: `Vof::step_with_nut` adds `rho_cp nu_t / Prt` to the
+cell and boundary-face conductivity (`Prt` from `transportProperties`, default
+0.85), formed as `vofMixture`, then `momMul` (`rho_cp nu_t`), a scale by
+`1/Prt`, then `momAdd`; the wall faces take `nut`'s boundary values. There is
+no thermal wall function and `0/alphat` is not read (refused by name).
+
+**Marangoni from the case (§87).** With `T` present, a non-zero `dSigmaDT`
+turns §87's model on with `sigma0 = sigma`, the required `T0` (the
+temperature at which `sigma` is stated) and `sigmaMin` (default 0), and the
+model's driving field is the transported `T`. Without `0/T`, `dSigmaDT` is
+refused by name as before, now naming this section.
+
+**Library.** `VofThermal` (public: the two phases' `cp` and `kappa`, `Prt`,
+the three schemes, `solvers/T`, the optional `MarangoniModel`);
+`Vof::enable_energy` (after `Vof::new`, before `T` is set up and before
+`initialise`; refused twice), `Vof::solve_energy`, the accessors `thermal`,
+`temperature`, `temperature_mut`, `rho_cp`, `rho_cp_phi`, `conductivity` and
+`energy_is_on`; `VofPerformance::energy`. Every buffer is the energy
+equation's own (`VofEnergy`, private), so with it off nothing is allocated or
+launched and a laminar or §20.6 step is the step it was, bit for bit; `cuda/`
+is unchanged.
+
+**The case route.** The energy equation is on iff the start-time directory
+has a `T`. Then each phase's `cp` (or `Cp`; both present and different is an
+error naming both) and `kappa` are required, finite and positive
+(`Error::Config` naming `constant/<file>: <phase>/cp` and this section);
+`Prt` must be positive; `solvers/T` is read from the default controls;
+`-restartWrite`/`-restartFrom` are refused (the checkpoint carries no `T`);
+`adjustTimeStep` and `-maxCo` are honoured. Without `T`, a `cp`, `Cp` or
+`kappa` in either phase or a top-level `Prt` is refused through
+`unsupported_note` naming the first one and `0/T` (`-permissive` runs
+isothermal). The banner prints one `energy (SPEC-LIT 20.7)` line, the report
+line gains `T [min, max]`, and every write appends `T` after the fields
+§20.6 writes.
+
+**Gates** (`tests/vof_energy.rs`, both builds, through the public API). A
+1-D column (`[n, 1, 1]`, walls at both `x` ends, the rest `empty`) with a
+fixed interface: `U = 0`, `g = 0`, `sigma = 0`, phases `rho` 1000 / 900,
+`cp` 4180 / 1900, `kappa` 0.6 / 0.15, so the energy equation is pure
+conduction across two phases. The solves run at 1e-14, relTol 0, in at most
+500 sweeps; under `single` at 1e-6 in at most 100 (the input control of
+§20.6's gate, not a gate tolerance). R rows are class R (`roundoff_tol`,
+asserted in f64, printed MISSED under `single`); P rows hold the same bar in
+both builds.
+
+| row | statement | bar |
+|---|---|---|
+| A1 (R) | 40 cells over 0.02 m, interface at 0.012 (24 + 16 cells), `fixedValue` 350 K / 300 K, twelve steps of 1e5 s: `max_j abs(T_j - T_j,key) / 50` against the discrete series resistance of this assembly (cell `kappa`, the interface face at `(k1 + k2)/2`, half-cell wall faces) | 1e-9 |
+| A2 (P) | the flux-weighted interface temperature against the continuous two-layer value | 0.5 K |
+| A1' (R) | A1 through `Vof::step_with_nut` with `nu_t = 1e-6` and the key's `k_i' = kappa_i + rho_i cp_i nu_t / Prt`; control: the laminar key missed by more than 0.02 | 1e-9 |
+| B1 (P) | 400 cells over 0.04 m, 350 K / 300 K brought into contact at 0.02, sealed (`zeroGradient`), 500 steps of 0.1 s: the interface temperature against the effusivity-weighted `(e1 T1 + e2 T2)/(e1 + e2)` of the composite infinite solid | 0.5 K |
+| B2 (P) | `T` within 5 mm of the interface against the two erf branches (`erf` by Abramowitz & Stegun 7.1.26, test only) | 1 K |
+| B3 (R) | `sum rho_cp T V` conserved, relative | 1e-9 |
+
+Library tests (`src/vof.rs`): `the_heat_capacity_flux_is_consistent_with_the_heat_capacity_it_advects`
+(the identity above to `roundoff_tol(1e-10)` of its scale on the rotating
+40 x 40 fixture of `the_mass_flux_is_consistent_with_the_density_it_advects`,
+and a uniform 300 K unmoved through the interface at `rho1 cp1 / rho2 cp2 =
+4180`); `the_energy_entries_are_read_from_the_case`;
+`the_energy_entries_that_cannot_be_honoured_are_refused_by_name`;
+`the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does`
+(§87.6 row 13). Driver tests: `vof_tests::a_two_phase_energy_run_writes_t_and_each_entry_moves_the_answer`,
+`vof_tests::a_two_phase_energy_run_refuses_what_it_cannot_honour`,
+`vof_tests::a_turbulent_two_phase_energy_run_writes_t_and_reads_prt`.
+
+*Measured* (2026-12-19, f64): A1 2.66e-13, A2 0.0376 K (interface 336.326 K against 336.364 K; the linear interface face carries 1.03 % more heat than the series value, printed), A1' 2.08e-13 with the control 9.85e-2, B1 9.73e-3 K (337.875 K against 337.885 K), B2 0.174 K, B3 8.18e-13; `max |U|` 0 in every column run. The flux identity's worst residual 1.30e-12 against a scale of 784, and a uniform `T` moved by 5.7e-16 relative. §87.6 row 13: the transported and the prescribed run give the same band-mean velocity, 2.3687e-8 m/s, bit for bit (`max |T - x|` 0 after 40 steps); that test solves the pressure by PCG in both runs, an input control: with Gate 87-W's PBiCGStab the prescribed field with its y-wall faces at the owner cell's `x` (one ulp from the face centre's, and no energy equation involved) runs the step-1 pressure solve to its 1000-iteration cap and the next step stops at an alpha Courant number of 1.9e22, where Gate 87-W's own field converges in 439. Unchanged by proof: `ofgpu-validate -sections 11,63` (125 rows) and `-sections 98` (143 rows) identical through `tools/f64_identity.py`, the 60 x 36 dam break to 0.02 s at a fixed `deltaT` and under `-maxCo 0.5` `diff -r` empty against the parent's binary, and §20.6's gate lines identical. Under `single` (1e-6 in at most 100) every run completes and the P rows hold (A2 0.0440 K, B1 8.72e-3 K, B2 0.175 K, the A' control 9.84e-2); A1 1.29e-4, A1' 4.62e-5 and B3 1.17e-5 are printed MISSED against class R's 1e-5, their cause not isolated; the flux identity 5.49e-4 of 784 and the uniform `T` 2.0e-7 hold; the §87.6 row 13 test is ignored under `single` (§112.3).
+
+**Not claimed.** The harmonic face conductivity, a thermal wall function,
+temperature-dependent properties, phase change, viscous heating and pressure
+work; a restart with `T`; a migration-velocity gate (§87.10).
 
 ---
 
@@ -23954,13 +24077,16 @@ same way; this one was found by looking for it, because §39 had happened.
 | 10 | `sigma` never goes negative, and the count of clipped cells is readable | `marSigmaFloor`, `Vof::marangoni_clipped_cells` |
 | 11 | (87.4) reaches the momentum matrix, with the sign (87.3) gives, and moves fluid of the right order | `the_marangoni_source_reaches_the_momentum_equation_and_drives_flow` |
 | 12 | nothing added here scatters or uses an f64 atomic | four elementwise kernels and one gather that was already there |
+| 13 | the TRANSPORTED `T` of §20.7 drives the force as a prescribed `T` of the same values does: Gate 87-W's fixture with `T = x` between `fixedValue` 0 and 1 moves the interface at the prescribed run's band-mean velocity to `1e-6` | `the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does` |
 
 ### 87.7 §13.4 contract — what is refused, and by what name
 
 | entry | verdict |
 |---|---|
 | `constant/transportProperties: sigma` | honoured, unchanged: it is `sigma0` |
-| `constant/transportProperties: dSigmaDT` | **REFUSED BY NAME.** The model is real and is reached through `Vof::set_marangoni`, but the case-file route needs a `0/T` field the two-phase reader does not read and an energy equation §87.10 does not ship. Refusing is the §13.4 contract; silently ignoring an entry that names a physical coefficient is what §13.4 exists to stop |
+| `constant/transportProperties: dSigmaDT` | **honoured with the energy equation of §20.7** (T20-VOF-04): with a `T` in the start-time directory a non-zero value turns the model on with `sigma0 = sigma` and the transported `T` as its driving field, and 0 is no model. **REFUSED BY NAME** without `T`, naming §20.7 and `0/T`: there is no temperature for it to multiply |
+| `constant/transportProperties: T0` | honoured with `dSigmaDT` (§20.7): the temperature at which `sigma` is stated, REQUIRED with a non-zero `dSigmaDT` (`Error::Config` naming `T0`, `dSigmaDT` and §20.7) |
+| `constant/transportProperties: sigmaMin` | honoured with `dSigmaDT` (§20.7): §87.2's floor, default 0 |
 | `constant/transportProperties: viscosityModel` | refused by name already, §38 and §20.3 |
 | a non-linear `sigma(T)` | not implemented. It is one kernel (`marSigmaFromT`) and nothing else, and (87.1) is what Gate 87-D's closed form assumes |
 | surfactant-driven Marangoni | **REFUSED.** It needs the surfactant concentration transported *on* the moving interface — a PDE on a codimension-1, moving, topology-changing set. On an unstructured VOF mesh that is either a diffuse `Gamma` with interface-localised sources or genuine interface reconstruction, and the second wants a scatter. Thermal Marangoni ships; surfactant Marangoni does not, and saying so is better than a term nobody can trust |
@@ -24126,17 +24252,17 @@ closed-form surface integral on two geometries, one to `6e-9` and one to
 **exactly** zero in a pure phase; and that a case which does not ask for it is
 bit-for-bit unaffected.
 
-**Not claimed: a migration velocity.** §87 has no energy equation, so `T` is
-prescribed, and a prescribed `T` is exact only in the `Ma -> 0`, `beta = 1`
-corner of (87.8). The two-phase energy equation is
-`d(rho cp T)/dt + div(rho cp phi, T) - laplacian(k_th, T) = 0` with `alpha`-
-mixed coefficients — one more scalar transport of the shape
-`RasCore::assemble_transport` already assembles, with two real hazards: the
-mixture `rho cp` must be differenced from the **same limited alpha fluxes** as
-§20.3's `rho_phi` or the interface manufactures energy, and `k_1/k_2 ~ 20` for
-a gas–liquid pair makes the laplacian coefficient jump harder than the passive
-scalar `scalar_transport.rs` was written for. That is the next unit of work
-here, and Gate 87-D is what it should be gated on.
+**Not claimed: a migration velocity.** Since T20-VOF-04 `T` can be
+TRANSPORTED (§20.7: `d(rho_cp T)/dt + div(rho_cp_phi, T) - div(kth_f grad T)
+= 0` with `rho_cp_phi` from the same limited alpha fluxes as §20.3's
+`rho_phi`), and §87.6 row 13 shows the transported `T` drives the force as a
+prescribed one of the same values does. No migration-velocity gate has been
+run with it: Gates 87-D (Young, Goldstein & Block's terminal velocity, (87.8))
+and 87-E (Ma & Bothe's `U/U_YGB` against `Ma`) both remain NOT RUN; each needs
+a drop, a far-field gradient and a run to a terminal velocity.
+The face conductivity is the linear mean, so a `k_1/k_2 ~ 20` gas–liquid
+jump is smeared over the interface cells (the harmonic mean is not
+implemented).
 
 **Not claimed: that the split of §87.4 leaks no spurious normal component.**
 The design note asks for a static-drop spurious-current check at uniform
@@ -24146,10 +24272,12 @@ varying along a static interface, spurious currents compared against the same
 case at `d sigma/dT = 0` — is not run. Gate 87-C bounds the error in the force
 that drives them, which is a different statement and a weaker one.
 
-**Not claimed: a case-file route.** `dSigmaDT` in `transportProperties` is
-refused by name (§87.7). The model is reachable only from Rust, through
-`Vof::set_marangoni` and `Vof::marangoni_temperature_mut`, and that is stated
-so that nobody reads §87 as shipping a solver option it does not ship.
+**Claimed since T20-VOF-04: a case-file route, with the energy equation.**
+`dSigmaDT` (with `T0` and `sigmaMin`) is read when the start-time directory
+has a `T` and turns the model on with the transported `T` as its driving field
+(§87.7, §20.7); without `T` it is still refused by name. A prescribed `T`
+remains reachable only from Rust, through `Vof::set_marangoni` and
+`Vof::marangoni_temperature_mut`.
 
 ---
 
@@ -35299,7 +35427,7 @@ eight-decade solves). Its probe `gate_95a_probe_how_far_eight_decades_lands_from
 `#[cfg(not(feature = "single"))]` and a plain `#[ignore]` measurement, and moves neither count.
 
 Every other test in the failed and did-not-finish columns now carries
-`#[cfg_attr(feature = "single", ignore = "fails at f32: SPEC-LIT 112.3")]`: **254** library
+`#[cfg_attr(feature = "single", ignore = "fails at f32: SPEC-LIT 112.3")]`: **255** library
 tests and **9** binary tests. (F32-17 left 191; the 192nd is CHR-24's `io::case_rad::tests::field_file_lowers_and_refuses`, first compiled under single at lane M's W10 merge with main: it asserts the read emissivity 0.8 exactly, and the single build's reader gives 0.800000011920929, an exact-value test kept by F32-16's rule. VAL-81 (below) added 62 library and 2 binary tests, failures that no unit had run under the feature before.) So the second invocation of the house command reports
 1577 passed, 0 failed, 442 ignored for the library (1085 s; the 1577th is the counting
 test below) and 259 passed, 13 ignored for the binaries (0 failed unless the schema
@@ -35310,7 +35438,7 @@ does nothing without the feature: the f64 lists and results are the ones above.
 and holds them to the two bold numbers in this paragraph (it is itself one more library
 test, so the f64 build now lists 2020 and passes 2010). The library count was 432 when this
 paragraph was measured; a later section that adds such a test moves the bold number and says so
-where the test is described - §109.3 added six, §109.5 four, §109.6 four, §109.8 one, §95.11 four, §98 seven, §100 fifteen, §98.8 two, §100.12 seven, §100.13 three, §120.1 one, F32-16 (below) took 186 away, F32-17 (below) took 112 more, and VAL-81 (below) added 62; the merge of lane G's W8 into lane M (2026-10-19) was recounted by this test and moved neither number, because F32-15 (§118.15) runs its four tests as `tests/f32_unfinished.rs` and changes no attribute. The binary count was 13 when this paragraph was measured; §105.16 added one (Gate
+where the test is described - §109.3 added six, §109.5 four, §109.6 four, §109.8 one, §95.11 four, §98 seven, §100 fifteen, §98.8 two, §100.12 seven, §100.13 three, §120.1 one, F32-16 (below) took 186 away, F32-17 (below) took 112 more, VAL-81 (below) added 62, and §20.7 (T20-VOF-04) one (Gate 87-W's fixture with the transported `T`, `the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does`, the attribute Gate 87-W's own test carries for VAL-81, on the same fixture; not run under `single`); the merge of lane G's W8 into lane M (2026-10-19) was recounted by this test and moved neither number, because F32-15 (§118.15) runs its four tests as `tests/f32_unfinished.rs` and changes no attribute. The binary count was 13 when this paragraph was measured; §105.16 added one (Gate
 105-D's `ofgpu-lowmach` test), §105.17 one (Gate 105-E's), §105.18 one (the `backward`
 stroke's regression test) and §144.3 one (`ofgpu-validate`'s 10:1 cantilever mesh test, which first compiled under
 the feature there: its cubic-cell volume misses its `1e-6` relative bar by the f32 rounding of the points, `1.6e-5`). F32-17 (below) took eleven away and added one (`ofgpu-compressible`'s `every_knob_changes_the_run`). VAL-81 (below) added two (`ofgpu-buoyant`'s `buoyant_s2s_parallel_plates` and `ofgpu-compressible`'s `a_dust_sst_vent_case_hands_over`).

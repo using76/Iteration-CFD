@@ -236,10 +236,10 @@ impl MarangoniKernels {
 pub struct Marangoni {
     pub kern: MarangoniKernels,
     pub model: MarangoniModel,
-    /// The driving field. **Prescribed** - §87 ships the force, not the
-    /// two-phase energy equation that would transport it (§87.10 says so in
-    /// as many words, and names what that costs). The caller writes `.f` and
-    /// `.bf` and this module reads them.
+    /// The driving field. Either **prescribed** - the caller writes `.f` and
+    /// `.bf` - or, when the owning `Vof` runs the energy equation of
+    /// SPEC-LIT 20.7, **transported**: `Vof` copies its `T` here, cells and
+    /// boundary faces, after every energy solve. This module only reads it.
     pub t: GpuScalarField,
     /// `sigma(T)` on cells and on boundary faces. The boundary values are not
     /// a boundary CONDITION - the closure is algebraic, so they are the same

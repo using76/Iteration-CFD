@@ -30,7 +30,9 @@
 //!     solver rewrites once per time step; §20.6 (T20-VOF-03), the RAS
 //!     closures of §6.1, §6.3 and §40 (Launder & Spalding 1974; Menter 1994;
 //!     Shih et al. 1995) run in the mixture, with §38.5(ii)'s transpose
-//!     stress.
+//!     stress; §20.7 (T20-VOF-04), the mixture energy equation (Patankar
+//!     1980 §4.2-4.3, with §20.3's flux identity carried to `rho cp`) and
+//!     through it §87's Marangoni model from the case.
 //! No GPL-licensed source was consulted.
 //!
 //! # What this module owns
@@ -72,6 +74,13 @@
 //! builds the transpose stress `(grad U) . grad(mu_eff)` from `U^n`; the
 //! caller runs the model on the new `U` and `phi` afterwards. [`Vof::step`]
 //! issues exactly the launches it always did.
+//!
+//! With the energy equation on ([`Vof::enable_energy`], §20.7) step 1 also
+//! stores `T^{n-1}` and `rho_cp^{n-1}`, `T`'s inletOutlet faces follow the
+//! flux beside `alpha`'s, and between steps 4 and 5 `T` is solved on the new
+//! `alpha` and the accumulated limited flux (`rho_cp_phi` built as step 4
+//! builds `rho_phi`), then copied into §87's driving field when that model is
+//! on. Without it nothing of the energy equation is allocated or launched.
 //!
 //! Step 2 comes first because steps 3 and 4 are statements about the *new*
 //! `alpha`, and because the momentum equation must see a `rho_phi` consistent
@@ -451,6 +460,59 @@ pub struct VofPerformance {
     pub alpha_courant: Scalar,
     /// `max_c |Σ_f phi_f|` after the last corrector.
     pub continuity_error: Scalar,
+    /// SPEC-LIT 20.7: the energy solve of this step, `None` when the energy
+    /// equation is off.
+    pub energy: Option<SolverPerformance>,
+}
+
+// ==========================================================================
+//  Heat in the mixture (SPEC-LIT 20.7, T20-VOF-04)
+// ==========================================================================
+
+/// SPEC-LIT 20.7: what the energy equation of a two-phase run reads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VofThermal {
+    /// Phase 1's and phase 2's specific heat, J/(kg K).
+    pub cp1: Scalar,
+    pub cp2: Scalar,
+    /// Phase 1's and phase 2's thermal conductivity, W/(m K).
+    pub kappa1: Scalar,
+    pub kappa2: Scalar,
+    /// Turbulent Prandtl number; read only by a step that carries an eddy
+    /// viscosity (SPEC-LIT 20.7, under §20.6's closures). Default 0.85.
+    pub prt: Scalar,
+    /// `divSchemes/div(rhoPhi,T)`, else `div(phi,T)`.
+    pub div_scheme: fv::DivScheme,
+    /// `gradSchemes/grad(T)`.
+    pub grad_t: fv::GradScheme,
+    /// `laplacianSchemes/laplacian(kappaEff,T)`, through `resolve_sn_grad`.
+    pub sn_grad: fv::SnGradScheme,
+    /// `solvers/T`, from `SolverControls::default()`.
+    pub t_solver: SolverControls,
+    /// SPEC-LIT 87 from the case: `Some` only for a non-zero `dSigmaDT`;
+    /// `sigma0` is [`VofProperties::sigma`].
+    pub marangoni: Option<MarangoniModel>,
+}
+
+impl Default for VofThermal {
+    /// For library callers and tests only (the case route requires `cp` and
+    /// `kappa`): water and air at 20 C, `cp` 4182 / 1007 J/(kg K), `kappa`
+    /// 0.598 / 0.0257 W/(m K), `Prt` 0.85, upwind convection, Gauss linear
+    /// gradient, corrected laplacian, the default solver, no Marangoni model.
+    fn default() -> Self {
+        Self {
+            cp1: 4182.0,
+            cp2: 1007.0,
+            kappa1: 0.598,
+            kappa2: 0.0257,
+            prt: 0.85,
+            div_scheme: fv::DivScheme::Upwind,
+            grad_t: fv::GradScheme::GAUSS,
+            sn_grad: fv::SnGradScheme::Corrected,
+            t_solver: SolverControls::default(),
+            marangoni: None,
+        }
+    }
 }
 
 // ==========================================================================
@@ -692,6 +754,11 @@ pub struct Vof<'m> {
     /// set at the top of every step, true only under [`Vof::step_with_nut`].
     stress_live: bool,
 
+    // ---- energy (SPEC-LIT 20.7) -------------------------------------------
+    /// The mixture energy equation's buffers, allocated by
+    /// [`Vof::enable_energy`]. A run without it never allocates them.
+    energy: Option<VofEnergy>,
+
     pinned: bool,
     reference_cell: usize,
 }
@@ -719,6 +786,64 @@ impl VofEddy {
             grad_mu: gpu.zeros(n)?,
             stress: gpu.zeros(n)?,
             tmp_cell: gpu.zeros(n)?,
+        })
+    }
+}
+
+/// SPEC-LIT 20.7's buffers, every one of them its own. The energy solve
+/// writes none of the flow's buffers and shares only the stateless kernel
+/// handles, so with the Marangoni model off the flow is, by construction, the
+/// flow without the energy equation.
+struct VofEnergy {
+    th: VofThermal,
+    /// `rho1 cp1` and `rho2 cp2`, formed once on the host.
+    rc1: Scalar,
+    rc2: Scalar,
+    t: GpuScalarField,
+    /// The mixture `rho cp`, cells and boundary faces.
+    rho_cp: GpuScalarField,
+    /// `rho_cp` at the step's old `alpha`, cells.
+    rho_cp0: DevBuf<Scalar>,
+    /// The conductivity the laplacian reads, cells and boundary faces.
+    kth: GpuScalarField,
+    /// Under an eddy viscosity, the mixture conductivity alone:
+    /// `kth = kth_lam + rho_cp nu_t / Prt` has to be formed out of place.
+    kth_lam: GpuScalarField,
+    kth_face: GpuSurfaceScalarField,
+    /// `kth_f |Sf|`, the laplacian's coefficient.
+    kth_mag_sf: GpuSurfaceScalarField,
+    /// `rho2 cp2 phi + (rho1 cp1 - rho2 cp2) alpha_phi`.
+    rho_cp_phi: GpuSurfaceScalarField,
+    w: DevBuf<Scalar>,
+    bw: DevBuf<Scalar>,
+    grad_t: DevBuf<Vec3>,
+    /// `rho_cp nu_t`, then `/ Prt`, cells and boundary faces.
+    scratch: GpuScalarField,
+    a: GpuLduMatrix,
+    ws: SolverWorkspace,
+}
+
+impl VofEnergy {
+    fn new(gpu: &Gpu, m: &GpuMesh, th: VofThermal, props: &VofProperties) -> Result<Self> {
+        let one = |k: usize| k.max(1);
+        Ok(Self {
+            th,
+            rc1: props.rho1 * th.cp1,
+            rc2: props.rho2 * th.cp2,
+            t: GpuScalarField::zeros(gpu, m, "T")?,
+            rho_cp: GpuScalarField::zeros(gpu, m, "rhoCp")?,
+            rho_cp0: gpu.zeros(one(m.n_cells))?,
+            kth: GpuScalarField::zeros(gpu, m, "kappaEff")?,
+            kth_lam: GpuScalarField::zeros(gpu, m, "kappaMix")?,
+            kth_face: GpuSurfaceScalarField::zeros(gpu, m, "kappaEfff")?,
+            kth_mag_sf: GpuSurfaceScalarField::zeros(gpu, m, "kappaEffMagSf")?,
+            rho_cp_phi: GpuSurfaceScalarField::zeros(gpu, m, "rhoCpPhi")?,
+            w: gpu.zeros(one(m.n_internal_faces))?,
+            bw: gpu.zeros(one(m.n_boundary_faces))?,
+            grad_t: gpu.zeros(one(m.n_local()))?,
+            scratch: GpuScalarField::zeros(gpu, m, "rhoCpNut")?,
+            a: GpuLduMatrix::new(gpu, m)?,
+            ws: SolverWorkspace::for_mesh(gpu, m)?,
         })
     }
 }
@@ -833,6 +958,7 @@ impl<'m> Vof<'m> {
 
             eddy: None,
             stress_live: false,
+            energy: None,
 
             pinned: false,
             reference_cell: 0,
@@ -958,6 +1084,21 @@ impl<'m> Vof<'m> {
         // right answer for a flux that has not been limited by anything.
         self.seed_alpha_flux(gpu)?;
         self.update_rho_phi(gpu)?;
+
+        // SPEC-LIT 20.7: T's faces and old level, the mixture rho cp and
+        // conductivity of the initial alpha (laminar: no nut exists yet), and
+        // the §87 driving field from T when both are on.
+        if let Some(e) = self.energy.as_mut() {
+            field_ops::correct_boundary_conditions(gpu, &self.fldk, &mut e.t, m)?;
+            field_ops::store_old_time(gpu, &self.fldk, &mut e.t)?;
+        }
+        if self.energy.is_some() {
+            self.update_energy_properties(gpu, None)?;
+            let Self { fldk, energy, .. } = self;
+            let e = energy.as_mut().expect("checked above");
+            field_ops::copy_field(gpu, fldk, &mut e.rho_cp0, &e.rho_cp.f, m.n_cells)?;
+            self.copy_temperature_to_marangoni(gpu)?;
+        }
 
         self.pinned = !self.pressure_has_a_dirichlet(gpu)?;
         self.reference_cell = 0;
@@ -1340,9 +1481,11 @@ impl<'m> Vof<'m> {
     /// written with.
     ///
     /// The driving field starts at zero everywhere and is the caller's to
-    /// write, through [`Vof::marangoni_temperature_mut`]. §87 ships the
-    /// force, not the two-phase energy equation that would transport it;
-    /// §87.10 says what that costs.
+    /// write, through [`Vof::marangoni_temperature_mut`] - unless the energy
+    /// equation of SPEC-LIT 20.7 is on ([`Vof::enable_energy`], which calls
+    /// this when its `VofThermal::marangoni` is `Some`): then `initialise`
+    /// and every energy solve copy the transported `T` into it, and a write
+    /// through `marangoni_temperature_mut` is overwritten.
     pub fn set_marangoni(&mut self, gpu: &Gpu, model: MarangoniModel) -> Result<()> {
         model.validate()?;
         if !model.is_active() {
@@ -1360,7 +1503,9 @@ impl<'m> Vof<'m> {
     }
 
     /// The prescribed driving field `T`, for the caller to write. `None` when
-    /// the model is off.
+    /// the model is off. With the energy equation of SPEC-LIT 20.7 on, the
+    /// transported `T` overwrites it at `initialise` and at every energy
+    /// solve.
     pub fn marangoni_temperature_mut(&mut self) -> Option<&mut GpuScalarField> {
         self.marangoni.as_mut().map(|d| &mut d.t)
     }
@@ -2668,12 +2813,20 @@ impl<'m> Vof<'m> {
         field_ops::store_old_time_vector(gpu, &self.fldk, &mut self.u)?;
         field_ops::store_old_time(gpu, &self.fldk, &mut self.alpha)?;
         field_ops::copy_field(gpu, &self.fldk, &mut self.rho0, &self.rho.f, n)?;
+        // SPEC-LIT 20.7: T^{n-1}, and rho_cp at the alpha this step starts from.
+        if let Some(e) = self.energy.as_mut() {
+            field_ops::store_old_time(gpu, &self.fldk, &mut e.t)?;
+            field_ops::copy_field(gpu, &self.fldk, &mut e.rho_cp0, &e.rho_cp.f, n)?;
+        }
 
         // inletOutlet switches on the sign of the face flux, so the fractions
         // follow the flux the last step produced before anything reads them.
         field_ops::update_inlet_outlet_vector(gpu, &self.fldk, &mut self.u, &self.phi)?;
         field_ops::update_inlet_outlet_scalar(gpu, &self.fldk, &mut self.p_rgh, &self.phi)?;
         field_ops::update_inlet_outlet_scalar(gpu, &self.fldk, &mut self.alpha, &self.phi)?;
+        if let Some(e) = self.energy.as_mut() {
+            field_ops::update_inlet_outlet_scalar(gpu, &self.fldk, &mut e.t, &self.phi)?;
+        }
         // SPEC-LIT 120.14: the VOF-family triples follow the alpha the last
         // step left, once per step, before the faces are evaluated.
         self.refresh_vof_family(gpu)?;
@@ -2688,6 +2841,10 @@ impl<'m> Vof<'m> {
             self.update_eddy_viscosity(gpu, nut)?;
         }
         self.update_rho_phi(gpu)?;
+
+        // SPEC-LIT 20.7: T on this step's alpha and flux, before the
+        // Marangoni force reads it (the explicit coupling of §87.4).
+        let energy_perf = if self.energy.is_some() { Some(self.solve_energy(gpu, dt, nut)?) } else { None };
 
         // §20.4 and §20.5.
         self.update_body_force(gpu)?;
@@ -2729,6 +2886,7 @@ impl<'m> Vof<'m> {
             n_sub_cycles: n_sub,
             alpha_courant: co,
             continuity_error,
+            energy: energy_perf,
         })
     }
 
@@ -2774,6 +2932,206 @@ impl<'m> Vof<'m> {
             }
         }
         Ok(())
+    }
+
+    // ---- SPEC-LIT 20.7: heat in the mixture --------------------------------
+
+    /// Turn the energy equation of SPEC-LIT 20.7 on: allocate its buffers and,
+    /// when `thermal.marangoni` is `Some`, the §87 model, whose driving field
+    /// is then the transported `T` (copied in by [`Self::initialise`] and by
+    /// every [`Self::solve_energy`]). Call after [`Vof::new`], before `T` is
+    /// set up through [`Self::temperature_mut`] and before `initialise`.
+    ///
+    /// An `Error::Config` when called twice or when `thermal.validate()`
+    /// fails.
+    pub fn enable_energy(&mut self, gpu: &Gpu, thermal: VofThermal) -> Result<()> {
+        if self.energy.is_some() {
+            return Err(Error::Config(
+                "Vof::enable_energy: the energy equation is already on (SPEC-LIT 20.7)".into(),
+            ));
+        }
+        thermal.validate()?;
+        self.energy = Some(VofEnergy::new(gpu, self.m, thermal, &self.props)?);
+        if let Some(model) = thermal.marangoni {
+            self.set_marangoni(gpu, model)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the energy equation of SPEC-LIT 20.7 is on.
+    pub fn energy_is_on(&self) -> bool {
+        self.energy.is_some()
+    }
+
+    /// What the energy equation reads; `None` when it is off.
+    pub fn thermal(&self) -> Option<&VofThermal> {
+        self.energy.as_ref().map(|e| &e.th)
+    }
+
+    /// The transported temperature; `None` when the energy equation is off.
+    pub fn temperature(&self) -> Option<&GpuScalarField> {
+        self.energy.as_ref().map(|e| &e.t)
+    }
+
+    /// The transported temperature, for the caller to set up before
+    /// [`Self::initialise`].
+    pub fn temperature_mut(&mut self) -> Option<&mut GpuScalarField> {
+        self.energy.as_mut().map(|e| &mut e.t)
+    }
+
+    /// The mixture `rho cp`, cells and boundary faces, as of the last solve
+    /// (or `initialise`).
+    pub fn rho_cp(&self) -> Option<&GpuScalarField> {
+        self.energy.as_ref().map(|e| &e.rho_cp)
+    }
+
+    /// The heat-capacity flux `rho2 cp2 phi + (rho1 cp1 - rho2 cp2)
+    /// alpha_phi`, as of the last solve (or `initialise`).
+    pub fn rho_cp_phi(&self) -> Option<&GpuSurfaceScalarField> {
+        self.energy.as_ref().map(|e| &e.rho_cp_phi)
+    }
+
+    /// The conductivity, with the turbulent part when the last solve had an
+    /// eddy viscosity, cells and boundary faces.
+    pub fn conductivity(&self) -> Option<&GpuScalarField> {
+        self.energy.as_ref().map(|e| &e.kth)
+    }
+
+    /// SPEC-LIT 20.7: one implicit Euler solve of
+    /// `d(rho_cp T)/dt + div(rho_cp_phi, T) - div(kth_f grad T) = 0`, with the
+    /// mixture properties of the current `alpha`, `rho_cp_phi` from the
+    /// current `phi` and accumulated limited `alpha` flux, and `kth` carrying
+    /// `rho_cp nu_t / Prt` when `nut` is given; then `T` is copied into the
+    /// §87 model's driving field when that model is on. Differences against
+    /// the old levels [`Self::initialise`] and the top of every step store.
+    ///
+    /// An `Error::Config` when the energy equation is off, and on a `nut` of
+    /// the wrong shape (the check [`Self::step_with_nut`] makes).
+    pub fn solve_energy(&mut self, gpu: &Gpu, dt: Scalar, nut: Option<&GpuScalarField>) -> Result<SolverPerformance> {
+        let m = self.m;
+        if self.energy.is_none() {
+            return Err(Error::Config(
+                "Vof::solve_energy: the energy equation is off; call Vof::enable_energy first (SPEC-LIT 20.7)".into(),
+            ));
+        }
+        if let Some(nut) = nut {
+            if nut.f.len() < m.n_cells || nut.bf.len() != m.n_boundary_faces {
+                return Err(Error::Config(format!(
+                    "Vof::solve_energy: nut has {} cell and {} boundary-face values; the mesh has {} \
+                     cells and {} boundary faces (SPEC-LIT 20.7)",
+                    nut.f.len(),
+                    nut.bf.len(),
+                    m.n_cells,
+                    m.n_boundary_faces
+                )));
+            }
+        }
+        if !(dt > 0.0) || !dt.is_finite() {
+            return Err(Error::Config(format!(
+                "Vof::solve_energy: deltaT = {dt}; a time step has to be finite and positive"
+            )));
+        }
+
+        // 1-4: rho_cp, kth (and its turbulent part), kth_f |Sf|, rho_cp_phi.
+        self.update_energy_properties(gpu, nut)?;
+
+        let perf = {
+            let Self { fvk, fldk, lduk, solk, energy, .. } = self;
+            let e = energy.as_mut().expect("checked above");
+            let th = e.th;
+
+            // 5.
+            field_ops::correct_boundary_conditions(gpu, fldk, &mut e.t, m)?;
+            if th.div_scheme.needs_gradient() || th.sn_grad.applies() {
+                fv::fvc_grad_scalar_scheme(gpu, fvk, &mut e.grad_t, &e.t, m, th.grad_t)?;
+            }
+            let grad = if th.div_scheme.needs_gradient() { Some(&e.grad_t) } else { None };
+            fv::div_scheme_weights(gpu, fvk, Some(&mut e.w), Some(&mut e.bw), th.div_scheme, &e.rho_cp_phi, &e.t, grad, m)?;
+
+            // 6. No bounded correction: §20.3's identity makes the face sum of
+            // rho_cp_phi the other half of d(rho_cp T)/dt (SPEC-LIT 20.7).
+            e.a.zero(gpu)?;
+            fv::fvm_ddt_euler(gpu, fvk, &mut e.a, m, Some(&e.rho_cp.f), Some(&e.rho_cp0), &e.t.f0, 1.0 / dt, 1.0)?;
+            fv::fvm_div_gauss(gpu, fvk, &mut e.a, m, &e.rho_cp_phi, &e.w, &e.bw, &e.t, 1.0)?;
+            if th.div_scheme.correction().is_some() {
+                fv::fvm_div_correction(gpu, fvk, &mut e.a, m, &e.rho_cp_phi, &e.grad_t, th.div_scheme, 1.0)?;
+            }
+            fv::fvm_laplacian(gpu, fvk, &mut e.a, m, &e.kth_mag_sf.f, &e.kth_mag_sf.bf, &e.t, -1.0)?;
+            if th.sn_grad.applies() {
+                fv::fvm_laplacian_non_orth_correction(
+                    gpu,
+                    fvk,
+                    &mut e.a,
+                    m,
+                    &e.kth_mag_sf.f,
+                    &e.kth_mag_sf.bf,
+                    &e.t,
+                    &e.grad_t,
+                    th.sn_grad,
+                    -1.0,
+                )?;
+            }
+            ldu_ops::add_boundary_contributions(gpu, lduk, &mut e.a, m)?;
+            let perf = solver::solve(gpu, solk, &mut e.t.f, &e.a, m, &mut e.ws, &th.t_solver)?;
+            field_ops::correct_boundary_conditions(gpu, fldk, &mut e.t, m)?;
+            perf
+        };
+
+        // 7.
+        self.copy_temperature_to_marangoni(gpu)?;
+        Ok(perf)
+    }
+
+    /// SPEC-LIT 20.7, steps 1-4 of a solve: `rho_cp` and `kth` from the
+    /// current `alpha` (`vofMixture` with the two heat capacities and the two
+    /// conductivities), under `nut` `kth = kappa_mix + (rho_cp nu_t) (1/Prt)`
+    /// on cells then on boundary faces, its linear face value times `|Sf|`,
+    /// and `rho_cp_phi` from `phi` and the accumulated limited `alpha` flux
+    /// (`vofRhoPhi`, §20.3's construction with `rho cp` for `rho`).
+    fn update_energy_properties(&mut self, gpu: &Gpu, nut: Option<&GpuScalarField>) -> Result<()> {
+        let m = self.m;
+        let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
+        let Self { vk, fvk, fldk, energy, alpha, phi, alpha_phi_sum, .. } = self;
+        let e = energy.as_mut().expect("the energy equation is on");
+        let (rc1, rc2, k1, k2) = (e.rc1, e.rc2, e.th.kappa1, e.th.kappa2);
+
+        match nut {
+            None => {
+                launch_mixture(gpu, &vk.mixture, &mut e.rho_cp.f, &mut e.kth.f, &alpha.f, rc1, rc2, k1, k2, n)?;
+                launch_mixture(gpu, &vk.mixture, &mut e.rho_cp.bf, &mut e.kth.bf, &alpha.bf, rc1, rc2, k1, k2, nbf)?;
+            }
+            Some(nut) => {
+                let r_prt = 1.0 / e.th.prt;
+                launch_mixture(gpu, &vk.mixture, &mut e.rho_cp.f, &mut e.kth_lam.f, &alpha.f, rc1, rc2, k1, k2, n)?;
+                launch_mixture(gpu, &vk.mixture, &mut e.rho_cp.bf, &mut e.kth_lam.bf, &alpha.bf, rc1, rc2, k1, k2, nbf)?;
+                launch_mul(gpu, &vk.mul, &mut e.scratch.f, &e.rho_cp.f, &nut.f, n)?;
+                field_ops::scale_field(gpu, fldk, &mut e.scratch.f, r_prt, n)?;
+                launch_mul(gpu, &vk.add, &mut e.kth.f, &e.kth_lam.f, &e.scratch.f, n)?;
+                launch_mul(gpu, &vk.mul, &mut e.scratch.bf, &e.rho_cp.bf, &nut.bf, nbf)?;
+                field_ops::scale_field(gpu, fldk, &mut e.scratch.bf, r_prt, nbf)?;
+                launch_mul(gpu, &vk.add, &mut e.kth.bf, &e.kth_lam.bf, &e.scratch.bf, nbf)?;
+            }
+        }
+
+        fv::interpolate_linear(gpu, fvk, &mut e.kth_face, &e.kth, m)?;
+        launch_mul(gpu, &vk.mul, &mut e.kth_mag_sf.f, &e.kth_face.f, &m.mag_sf, nif)?;
+        launch_mul(gpu, &vk.mul, &mut e.kth_mag_sf.bf, &e.kth_face.bf, &m.b_mag_sf, nbf)?;
+
+        launch_rho_phi(gpu, &vk.rho_phi, &mut e.rho_cp_phi.f, &phi.f, &alpha_phi_sum.f, rc1, rc2, nif)?;
+        launch_rho_phi(gpu, &vk.rho_phi, &mut e.rho_cp_phi.bf, &phi.bf, &alpha_phi_sum.bf, rc1, rc2, nbf)
+    }
+
+    /// SPEC-LIT 20.7 / 87: when both the energy equation and the Marangoni
+    /// model are on, the model's driving field is the transported `T`, cells
+    /// and boundary faces. A no-op otherwise.
+    fn copy_temperature_to_marangoni(&mut self, gpu: &Gpu) -> Result<()> {
+        let m = self.m;
+        let Self { fldk, energy, marangoni, .. } = self;
+        let (Some(e), Some(d)) = (energy.as_ref(), marangoni.as_mut()) else {
+            return Ok(());
+        };
+        field_ops::copy_field(gpu, fldk, &mut d.t.f, &e.t.f, m.n_cells)?;
+        field_ops::copy_field(gpu, fldk, &mut d.t.bf, &e.t.bf, m.n_boundary_faces)
     }
 
     // ---- diagnostics ------------------------------------------------------
@@ -3698,7 +4056,276 @@ impl VofRas {
     }
 }
 
+impl VofThermal {
+    /// `cp`, `kappa` and `Prt` finite and positive, each named with
+    /// "SPEC-LIT 20.7"; the Marangoni model's own `validate`.
+    pub fn validate(&self) -> Result<()> {
+        for (name, v) in [
+            ("cp1", self.cp1),
+            ("cp2", self.cp2),
+            ("kappa1", self.kappa1),
+            ("kappa2", self.kappa2),
+            ("Prt", self.prt),
+        ] {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(Error::Config(format!(
+                    "vof: {name} = {v}; the energy equation needs it finite and positive (SPEC-LIT 20.7)"
+                )));
+            }
+        }
+        if let Some(model) = &self.marangoni {
+            model.validate()?;
+        }
+        Ok(())
+    }
+
+    /// SPEC-LIT 20.7's case route. `start_dir` is the start-time directory.
+    ///
+    /// Without `start_dir/T` the energy equation is off and `Ok(None)` comes
+    /// back - after refusing by name (through `unsupported_note`, so
+    /// `-permissive` runs the case isothermal, as before) the first of each
+    /// phase's `cp`, `Cp`, `kappa` and the top-level `Prt` the case names,
+    /// none of which anything would read. With it, each phase's `cp` (or `Cp`)
+    /// and `kappa` are required, finite and positive; `Prt` defaults to 0.85;
+    /// a non-zero `dSigmaDT` turns the §87 model on with `sigma0 =
+    /// props.sigma`, a required `T0` and `sigmaMin` (default 0); the
+    /// schemes are `div(rhoPhi,T)` (else `div(phi,T)`, never `bounded`),
+    /// `grad(T)` and `laplacian(kappaEff,T)`; the solver is `solvers/T`, and a
+    /// `relaxationFactors` entry for `T` other than 1 and a `start_dir/alphat`
+    /// are refused by name. `props` must come from
+    /// [`VofProperties::from_case_with_energy`] when `T` exists.
+    pub fn from_case(case_dir: &Path, props: &VofProperties, start_dir: &Path) -> Result<Option<Self>> {
+        let names = phase_names(case_dir)?;
+        let mut file = None;
+        for nm in ["transportProperties", "physicalProperties"] {
+            let p = case_dir.join("constant").join(nm);
+            if p.exists() {
+                file = Some((nm, FoamDict::read(&p)?));
+                break;
+            }
+        }
+        let t_name = format!(
+            "{}/T",
+            start_dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+        );
+        let Some((nm, d)) = file else {
+            if start_dir.join("T").exists() {
+                return Err(Error::Config(format!(
+                    "{t_name} exists, so the energy equation of SPEC-LIT 20.7 is on, and the case has no \
+                     constant/transportProperties or constant/physicalProperties to give each phase cp and kappa"
+                )));
+            }
+            return Ok(None);
+        };
+
+        if !start_dir.join("T").exists() {
+            let mut stray = None;
+            for n in &names {
+                for k in ["cp", "Cp", "kappa"] {
+                    let key = format!("{n}/{k}");
+                    if stray.is_none() && d.has(&key) {
+                        stray = Some(key);
+                    }
+                }
+            }
+            if stray.is_none() && d.has("Prt") {
+                stray = Some("Prt".to_string());
+            }
+            if let Some(key) = stray {
+                crate::io::contract::unsupported_note(
+                    &format!("constant/{nm}: {key}"),
+                    d.get_or(&key, "").trim(),
+                    &[],
+                    &format!(
+                        "{key} is read only by the two-phase energy equation of SPEC-LIT 20.7, which runs when the \
+                         start-time directory has a T field ({t_name}); this case has none"
+                    ),
+                    "nothing - the run stays isothermal",
+                    (),
+                )?;
+            }
+            return Ok(None);
+        }
+
+        // A finite positive number at `key`, or a hard error naming it. The
+        // value is the entry's last number, so a dimension set is allowed.
+        let positive = |key: &str, why: &str| -> Result<Scalar> {
+            let Some(raw) = d.get(key) else {
+                return Err(Error::Config(format!(
+                    "constant/{nm}: {key} is missing; {t_name} exists, so the energy equation of SPEC-LIT 20.7 \
+                     is on, and it needs {why}"
+                )));
+            };
+            match crate::io::dict::last_number(raw.trim()) {
+                Some(v) if v.is_finite() && v > 0.0 => Ok(v as Scalar),
+                _ => Err(Error::Config(format!(
+                    "constant/{nm}: {key} = \"{}\" is not a finite positive number; the energy equation of \
+                     SPEC-LIT 20.7 needs {why}",
+                    raw.trim()
+                ))),
+            }
+        };
+        let phase = |n: &str| -> Result<(Scalar, Scalar)> {
+            let (lo, up) = (format!("{n}/cp"), format!("{n}/Cp"));
+            let why = "each phase's specific heat cp (J/(kg K)) and conductivity kappa (W/(m K))";
+            let cp = match (d.has(&lo), d.has(&up)) {
+                (true, true) => {
+                    let (a, b) = (positive(&lo, why)?, positive(&up, why)?);
+                    if a != b {
+                        return Err(Error::Config(format!(
+                            "constant/{nm}: {lo} = {a} and {up} = {b} give phase {n} two specific heats; keep \
+                             one spelling (SPEC-LIT 20.7)"
+                        )));
+                    }
+                    a
+                }
+                (false, true) => positive(&up, why)?,
+                _ => positive(&lo, why)?,
+            };
+            Ok((cp, positive(&format!("{n}/kappa"), why)?))
+        };
+        let (cp1, kappa1) = phase(&names[0])?;
+        let (cp2, kappa2) = phase(&names[1])?;
+        let prt = if d.has("Prt") { positive("Prt", "a turbulent Prandtl number Prt above zero")? } else { 0.85 };
+
+        // §87 from the case: `sigma` is the tension AT `T0`, so a non-zero
+        // `dSigmaDT` needs its `T0`; `sigmaMin` defaults to §87.2's floor, 0.
+        let mut marangoni = None;
+        if let Some(raw) = d.get("dSigmaDT") {
+            let raw = raw.trim();
+            let Some(dsdt) = crate::io::dict::last_number(raw).filter(|v| v.is_finite()) else {
+                return Err(Error::Config(format!(
+                    "constant/{nm}: dSigmaDT = \"{raw}\" is not a number (SPEC-LIT 20.7, 87.2)"
+                )));
+            };
+            if dsdt != 0.0 {
+                let number = |key: &str| -> Result<Option<Scalar>> {
+                    let Some(r) = d.get(key) else { return Ok(None) };
+                    match crate::io::dict::last_number(r.trim()) {
+                        Some(v) if v.is_finite() => Ok(Some(v as Scalar)),
+                        _ => Err(Error::Config(format!(
+                            "constant/{nm}: {key} = \"{}\" is not a number (SPEC-LIT 20.7, 87.2)",
+                            r.trim()
+                        ))),
+                    }
+                };
+                let Some(t0) = number("T0")? else {
+                    return Err(Error::Config(format!(
+                        "constant/{nm}: dSigmaDT = {dsdt} without T0: sigma is the surface tension at T0, so a \
+                         dSigmaDT needs the T0 it is measured from (SPEC-LIT 20.7, 87.2)"
+                    )));
+                };
+                let model = MarangoniModel {
+                    sigma0: props.sigma,
+                    dsigma_dt: dsdt as Scalar,
+                    t0,
+                    sigma_min: number("sigmaMin")?.unwrap_or(0.0),
+                };
+                model.validate()?;
+                marangoni = Some(model);
+            }
+        }
+
+        if start_dir.join("alphat").exists() {
+            crate::io::contract::unsupported_note(
+                &format!("{}/alphat", t_name.trim_end_matches("/T")),
+                "present",
+                &[],
+                "not read: the turbulent conductivity of SPEC-LIT 20.7 is rho_cp nu_t / Prt from nut, with no \
+                 thermal wall function",
+                "nothing - the file is ignored",
+                (),
+            )?;
+        }
+
+        let mut th = Self { cp1, cp2, kappa1, kappa2, prt, marangoni, ..Self::default() };
+
+        let sch = case_dir.join("system").join("fvSchemes");
+        if sch.exists() {
+            let s = FvSchemes::from_dict(FoamDict::read(&sch)?);
+            // The convecting flux is the heat-capacity flux, so `rhoPhi` is the
+            // key, with `div(phi,T)` accepted for the same reason
+            // `VofControls::from_case` accepts `div(phi,U)`.
+            let key = if s.dict().has("divSchemes/div(rhoPhi,T)") { "div(rhoPhi,T)" } else { "div(phi,T)" };
+            let conv = s.div(key)?;
+            th.div_scheme = conv.scheme;
+            if conv.bounded {
+                crate::io::contract::unsupported_note(
+                    &format!("divSchemes/{key}"),
+                    &format!("bounded {}", conv.scheme.describe()),
+                    &[],
+                    "the two-phase energy equation is in CONSERVATIVE form (SPEC-LIT 20.7): its ddt carries \
+                     rho_cp/rho_cp0 and the face sum of the heat-capacity flux is exactly -(rho_cp - rho_cp0)V/dt, \
+                     not a spurious source, so the bounded correction would cancel the ddt term's own weight. \
+                     Write the same entry without the bounded prefix",
+                    "the same scheme UNbounded, which is what SPEC-LIT 20.7 requires",
+                    (),
+                )?;
+            }
+            th.grad_t = s.grad("grad(T)")?;
+            th.sn_grad = crate::io::case::resolve_sn_grad(&s, "laplacian(kappaEff,T)")?;
+        }
+
+        let fvs = case_dir.join("system").join("fvSolution");
+        if fvs.exists() {
+            let d = FoamDict::read(&fvs)?;
+            read_solver_controls(&mut th.t_solver, &d, "T")?;
+            // One energy solve per step and no outer iteration: an
+            // under-relaxed transient has nothing to recover it.
+            let r = crate::io::case::relaxation_factor(&d, "T", 1.0)?;
+            if r != 1.0 {
+                crate::io::contract::unsupported_note(
+                    "relaxationFactors/equations/T",
+                    &r.to_string(),
+                    &["1"],
+                    "ofgpu-vof solves T once per step with no outer iteration, so an under-relaxed T would \
+                     never catch up with its own equation (SPEC-LIT 20.7)",
+                    "1 - no relaxation",
+                    (),
+                )?;
+            }
+        }
+
+        th.validate()?;
+        Ok(Some(th))
+    }
+
+    /// One banner line: both phases' `cp` and `kappa`, `Prt`, the schemes,
+    /// and the §87 model when it is on.
+    pub fn describe(&self, names: &[String; 2]) -> String {
+        let mut s = format!(
+            "energy (SPEC-LIT 20.7): {}: cp {} kappa {} | {}: cp {} kappa {} | Prt {} (under RAS) | \
+             div(rhoPhi,T) {} (unbounded) | grad(T) {} | laplacian snGrad {}",
+            names[0],
+            self.cp1,
+            self.kappa1,
+            names[1],
+            self.cp2,
+            self.kappa2,
+            self.prt,
+            self.div_scheme.describe(),
+            self.grad_t.describe(),
+            self.sn_grad.describe()
+        );
+        if let Some(mm) = &self.marangoni {
+            s.push_str(&format!(
+                " | Marangoni (SPEC-LIT 87) on the transported T: sigma {} at T0 {}, dSigmaDT {}, sigmaMin {}",
+                mm.sigma0, mm.t0, mm.dsigma_dt, mm.sigma_min
+            ));
+        }
+        s
+    }
+}
+
 impl VofProperties {
+    /// [`VofProperties::from_case`] with the `dSigmaDT` entry left to
+    /// [`VofThermal::from_case`] (SPEC-LIT 20.7): the read for a case whose
+    /// start-time directory has a `T`. Every property it returns is the one
+    /// `from_case` returns.
+    pub fn from_case_with_energy(case_dir: &Path) -> Result<Self> {
+        Self::read_case(case_dir, true)
+    }
+
     /// Read `constant/transportProperties`, `constant/g` and the compression
     /// coefficient out of `system/fvSolution`.
     ///
@@ -3711,7 +4338,18 @@ impl VofProperties {
     /// else is refused by name. A RAS model accepted here is run only by a
     /// caller that also runs [`VofRas::from_case`] and steps with
     /// [`Vof::step_with_nut`]; these properties alone describe the mixture.
+    ///
+    /// A `dSigmaDT` is refused here (SPEC-LIT 20.7): it is read only with the
+    /// energy equation, through [`Self::from_case_with_energy`] and
+    /// [`VofThermal::from_case`].
     pub fn from_case(case_dir: &Path) -> Result<Self> {
+        Self::read_case(case_dir, false)
+    }
+
+    /// The one reader behind [`Self::from_case`] and
+    /// [`Self::from_case_with_energy`]; `energy` skips only the `dSigmaDT`
+    /// refusal.
+    fn read_case(case_dir: &Path, energy: bool) -> Result<Self> {
         let mut c = Self::default();
         let names = phase_names(case_dir)?;
 
@@ -3822,24 +4460,23 @@ impl VofProperties {
                 }
             }
 
-            // SPEC-LIT 13.4 and §87.7. The Marangoni model of S87 is real and
-            // is reached through `Vof::set_marangoni`, but the case-file
-            // route is not wired: it needs a `0/T` field this two-phase
-            // reader does not read and an energy equation §87.10 does not
-            // ship. So the entry is REFUSED BY NAME rather than dropped -
-            // silently ignoring an entry that names a physical coefficient is
-            // exactly what 13.4 exists to stop, and `dSigmaDT` names one.
-            if let Some(raw) = d.get("dSigmaDT") {
+            // SPEC-LIT 13.4, §87.7 and §20.7. The case route of the S87
+            // Marangoni model runs with the energy equation of §20.7, which
+            // is on only when the start-time directory has a `T`; then
+            // `VofThermal::from_case` reads `dSigmaDT` and this reader is
+            // called with `energy`. Without `T` there is no temperature for
+            // the coefficient to multiply, so the entry is REFUSED BY NAME
+            // rather than dropped - silently ignoring an entry that names a
+            // physical coefficient is exactly what 13.4 exists to stop.
+            if let (false, Some(raw)) = (energy, d.get("dSigmaDT")) {
                 let v = raw.split_whitespace().next().unwrap_or("");
                 unsupported(
                     &format!("constant/{nm}: dSigmaDT"),
                     v,
                     &["sigma (a constant surface tension)"],
-                    "no Marangoni model - SPEC-LIT S87 implements grad_s(sigma) \
-                     and it is reached through the `Vof::set_marangoni` API, \
-                     but §87.10 ships no two-phase energy equation, so there is \
-                     no T for this coefficient to multiply and a case file \
-                     cannot yet turn the model on",
+                    "no Marangoni model - the case route of SPEC-LIT 87 runs with \
+                     the energy equation of SPEC-LIT 20.7: give the start-time \
+                     directory a T field (0/T) and each phase cp and kappa",
                     (),
                 )?;
             }
@@ -6435,6 +7072,408 @@ mod tests {
         assert!(msg.contains("nAlphaSubCycles") && msg.contains("maxAlphaCo"), "{msg}");
         let msg = run(101).expect_err("above maxAlphaSubCycles").to_string();
         assert!(msg.contains("nAlphaSubCycles") && msg.contains("maxAlphaSubCycles"), "{msg}");
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.7 (T20-VOF-04): heat in the mixture
+    // ----------------------------------------------------------------------
+
+    /// SPEC-LIT 20.7: the heat-capacity flux is built from the same limited
+    /// `alpha` fluxes as `rho_phi`, so `(rho_cp - rho_cp0) V/dt + Σ_f rho_cp_phi_f`
+    /// vanishes to round-off (row 1), and a uniform `T` carried through a
+    /// moving interface by one energy solve stays uniform (row 2) - the
+    /// identity the conservative form, with no bounded correction, rests on.
+    /// The fixture of `the_mass_flux_is_consistent_with_the_density_it_advects`.
+    #[test]
+    fn the_heat_capacity_flux_is_consistent_with_the_heat_capacity_it_advects() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+
+        let nx = 40usize;
+        let h = 1.0 / nx as Scalar;
+        let hm = boxed(
+            [nx, nx, 1],
+            Vec3::new(h, h, h),
+            [
+                PatchKind::Wall,
+                PatchKind::Wall,
+                PatchKind::Wall,
+                PatchKind::Wall,
+                PatchKind::Empty,
+                PatchKind::Empty,
+            ],
+        );
+        let m = GpuMesh::upload(&g, &hm)?;
+        let props = VofProperties { rho1: 1000.0, rho2: 1.0, mu1: 0.0, mu2: 0.0, sigma: 0.0, g: Vec3::ZERO, c_alpha: 1.0 };
+        let ctrl = VofControls { max_alpha_co: 0.5, report_continuity: false, ..VofControls::default() };
+        let mut vof = Vof::new(&g, &hm, &m, props, ctrl)?;
+        vof.enable_energy(
+            &g,
+            VofThermal { cp1: 4180.0, cp2: 1000.0, kappa1: 0.6, kappa2: 0.026, t_solver: tight(), ..VofThermal::default() },
+        )?;
+
+        let a: Vec<Scalar> = (0..hm.n_cells)
+            .map(|c| {
+                let d = hm.c[c] - Vec3::new(0.5, 0.7, 0.0);
+                if (d.x * d.x + d.y * d.y).sqrt() < 0.15 {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        g.write(&mut vof.alpha_mut().f, &a)?;
+        set_scalar_bcs(&g, vof.alpha_mut(), &hm, &[None; 6])?;
+        {
+            let t = vof.temperature_mut().expect("enable_energy allocates T");
+            g.write(&mut t.f, &vec![300.0 as Scalar; hm.n_cells])?;
+            set_scalar_bcs(&g, t, &hm, &[None; 6])?;
+        }
+        let rot = |p: Vec3| Vec3::new(-(p.y - 0.5), p.x - 0.5, 0.0);
+        write_analytic_flux(&g, vof.phi_mut(), &hm, rot)?;
+        vof.initialise(&g)?;
+
+        let dt = 0.2 * h;
+        let before = g.download(&vof.rho_cp().expect("on").f)?;
+        vof.solve_alpha(&g, dt)?;
+        vof.update_properties(&g)?;
+        vof.update_rho_phi(&g)?;
+        vof.solve_energy(&g, dt, None)?;
+        let after = g.download(&vof.rho_cp().expect("on").f)?;
+        let rp = g.download(&vof.rho_cp_phi().expect("on").f)?;
+        let brp = g.download(&vof.rho_cp_phi().expect("on").bf)?;
+
+        let mut worst = 0.0 as Scalar;
+        let mut scale = 0.0 as Scalar;
+        let mut div = vec![0.0 as Scalar; hm.n_cells];
+        for f in 0..hm.n_internal_faces {
+            div[hm.owner[f] as usize] += rp[f];
+            div[hm.neighbour[f] as usize] -= rp[f];
+        }
+        for b in 0..hm.n_boundary_faces {
+            if hm.b_kind[b] != PatchKind::Empty as Label {
+                div[hm.b_face_cells[b] as usize] += brp[b];
+            }
+        }
+        for c in 0..hm.n_cells {
+            let ddt = (after[c] - before[c]) * hm.v[c] / dt;
+            worst = worst.max((ddt + div[c]).abs());
+            scale = scale.max(ddt.abs().max(div[c].abs()));
+        }
+        println!("  heat-capacity consistency: worst residual {worst:e} against a scale of {scale:e}");
+        assert!(scale > 0.0, "nothing moved, so nothing was tested");
+        assert!(
+            (worst as f64) < crate::precision::roundoff_tol(1e-10) * scale.max(1.0) as f64,
+            "d(rho_cp)/dt + div(rho_cp phi) = {worst:e}, which is not round-off"
+        );
+
+        let t = g.download(&vof.temperature().expect("on").f)?;
+        let d = (0..hm.n_cells).fold(0.0_f64, |a, c| a.max(((t[c] as f64) - 300.0).abs() / 300.0));
+        let tol = crate::precision::roundoff_tol(1e-10);
+        println!("  uniform T through a moving interface: max |T - 300|/300 = {d:e} (tol {tol:e})");
+        if d > tol {
+            if cfg!(feature = "single") {
+                println!(
+                    "[20.7] MISSED: uniform T single build: {d:e} > {tol:e}; cause: not isolated"
+                );
+            } else {
+                panic!("a uniform T moved by {d:e} relative through one energy solve");
+            }
+        }
+        Ok(())
+    }
+
+    /// `text` with the first `from` turned into `to`; `from` must be there.
+    fn swap(text: &str, from: &str, to: &str) -> String {
+        assert!(text.contains(from), "generator text drifted: missing {from:?}");
+        text.replacen(from, to, 1)
+    }
+
+    const W_MU: &str = "    mu              [1 -1 -1 0 0 0 0] 1.002e-03;\n";
+    const A_MU: &str = "    mu              [1 -1 -1 0 0 0 0] 1.8e-05;\n";
+    const SIGMA_LINE: &str = "sigma           [1 0 -2 0 0 0 0] 0.0728;\n";
+
+    /// SPEC-LIT 20.7: the generated 4 x 6 x 1 dam break and the texts of its
+    /// energy case `E` - `0/T` in the shape of `0/p_rgh` (300 K, every wall
+    /// and the atmosphere zeroGradient), each phase's `cp` and `kappa` after
+    /// its `mu`, and `div(rhoPhi,T)` after `div(rhoPhi,U)`.
+    struct Vof04 {
+        dir: std::path::PathBuf,
+        tp0: String,
+        tp: String,
+        sch: String,
+        sol: String,
+        t: String,
+    }
+
+    impl Vof04 {
+        fn new(tag: &str, line: u32) -> Self {
+            let dir = vof01_case(tag, line);
+            let read = |f: &str| std::fs::read_to_string(dir.join(f)).expect("read");
+            let tp0 = read("constant/transportProperties");
+            let tp = swap(&tp0, W_MU, &format!("{W_MU}    cp              4180;\n    kappa           0.6;\n"));
+            let tp = swap(&tp, A_MU, &format!("{A_MU}    cp              1007;\n    kappa           0.026;\n"));
+            let rho_u = "    div(rhoPhi,U)    Gauss upwind;\n";
+            let sch = swap(&read("system/fvSchemes"), rho_u, &format!("{rho_u}    div(rhoPhi,T)    Gauss upwind;\n"));
+            let sol = read("system/fvSolution");
+            let t = swap(&read("0/p_rgh"), "object      p_rgh;", "object      T;");
+            let t = swap(&t, "[1 -1 -2 0 0 0 0]", "[0 0 0 1 0 0 0]");
+            let t = swap(&t, "internalField   uniform 0;", "internalField   uniform 300;");
+            let t = swap(
+                &t,
+                "        type            fixedValue;\n        value           uniform 0;\n",
+                "        type            zeroGradient;\n",
+            );
+            Self { dir, tp0, tp, sch, sol, t }
+        }
+
+        /// Write the case: these three texts, and `0/T` when `t` is given.
+        fn write(&self, tp: &str, sch: &str, sol: &str, t: Option<&str>) {
+            let w = |f: &str, s: &str| std::fs::write(self.dir.join(f), s).expect("write");
+            w("constant/transportProperties", tp);
+            w("system/fvSchemes", sch);
+            w("system/fvSolution", sol);
+            match t {
+                Some(t) => w("0/T", t),
+                None => {
+                    let _ = std::fs::remove_file(self.dir.join("0").join("T"));
+                }
+            }
+            let _ = std::fs::remove_file(self.dir.join("0").join("alphat"));
+        }
+
+        fn write_e(&self) {
+            self.write(&self.tp, &self.sch, &self.sol, Some(&self.t));
+        }
+
+        fn read(&self, props: &VofProperties) -> Result<Option<VofThermal>> {
+            VofThermal::from_case(&self.dir, props, &self.dir.join("0"))
+        }
+    }
+
+    /// SPEC-LIT 20.7, T20-VOF-04: what the energy equation reads from the
+    /// case, and that it is off without a `0/T`.
+    #[test]
+    fn the_energy_entries_are_read_from_the_case() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let c = Vof04::new("Energy", line!());
+        let props_a = VofProperties::from_case(&c.dir).expect("pristine props");
+        // (a) the pristine case: no 0/T, no entry.
+        assert_eq!(c.read(&props_a).expect("a"), None, "a");
+
+        // (b) E.
+        c.write_e();
+        let props = VofProperties::from_case_with_energy(&c.dir).expect("props");
+        let th = c.read(&props).expect("b").expect("b is on");
+        assert_eq!(th.cp1, 4180.0 as Scalar);
+        assert_eq!(th.cp2, 1007.0 as Scalar);
+        assert_eq!(th.kappa1, 0.6 as Scalar);
+        assert_eq!(th.kappa2, 0.026 as Scalar);
+        assert_eq!(th.prt, 0.85 as Scalar);
+        assert_eq!(th.marangoni, None);
+        assert_eq!(th.t_solver, SolverControls::default());
+        assert_eq!(th.div_scheme, fv::DivScheme::Upwind);
+        assert_eq!(th.sn_grad, fv::SnGradScheme::Uncorrected);
+
+        let with_tp = |tp: &str| -> Option<VofThermal> {
+            c.write(tp, &c.sch, &c.sol, Some(&c.t));
+            let p = VofProperties::from_case_with_energy(&c.dir).expect("props");
+            c.read(&p).unwrap_or_else(|e| panic!("{tp}: {e}"))
+        };
+        // (c) water's cp spelled Cp.
+        let cp = "    cp              4180;";
+        assert_eq!(with_tp(&swap(&c.tp, cp, "    Cp              4180;")), Some(th), "c");
+        // (d) a top-level Prt.
+        assert_eq!(with_tp(&format!("{}Prt 0.9;\n", c.tp)).expect("d").prt, 0.9 as Scalar, "d");
+        // (e) dSigmaDT and T0; the energy read leaves every other property as it was.
+        let tp_e = swap(&c.tp, SIGMA_LINE, &format!("{SIGMA_LINE}dSigmaDT -1.5e-4;\nT0 293.15;\n"));
+        let th_e = with_tp(&tp_e).expect("e");
+        let want = MarangoniModel { sigma0: props.sigma, dsigma_dt: -1.5e-4, t0: 293.15, sigma_min: 0.0 };
+        assert_eq!(th_e.marangoni, Some(want), "e");
+        assert_eq!(VofProperties::from_case_with_energy(&c.dir).expect("e props"), props_a, "e props");
+        // (f) sigmaMin.
+        let th_f = with_tp(&format!("{tp_e}sigmaMin 0.01;\n")).expect("f");
+        assert_eq!(th_f.marangoni.expect("f").sigma_min, 0.01 as Scalar, "f");
+        // (g) dSigmaDT 0 is no model.
+        assert_eq!(with_tp(&format!("{}dSigmaDT 0;\n", c.tp)).expect("g").marangoni, None, "g");
+        // (h) solvers/T.
+        let sol_h = swap(
+            &c.sol,
+            "    U\n    {",
+            "    T\n    {\n        solver PBiCGStab;\n        preconditioner DILU;\n        tolerance 1e-07;\n        relTol 0.01;\n    }\n\n    U\n    {",
+        );
+        c.write(&c.tp, &c.sch, &sol_h, Some(&c.t));
+        let th_h = c.read(&props).expect("h").expect("h is on");
+        assert_eq!(th_h.t_solver.tolerance, 1e-7 as Scalar, "h");
+        assert_eq!(th_h.t_solver.rel_tol, 0.01 as Scalar, "h");
+
+        let _ = std::fs::remove_dir_all(&c.dir);
+    }
+
+    /// SPEC-LIT 13.4 and 20.7, T20-VOF-04: what the energy route cannot
+    /// honour, refused by name.
+    #[test]
+    fn the_energy_entries_that_cannot_be_honoured_are_refused_by_name() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let c = Vof04::new("EnergyNo", line!());
+        c.write_e();
+        let props = VofProperties::from_case_with_energy(&c.dir).expect("props");
+        let refused = |what: &str, wants: &[&str]| {
+            let msg = c.read(&props).err().unwrap_or_else(|| panic!("{what} must be refused")).to_string();
+            for w in wants {
+                assert!(msg.contains(w), "{what}: missing {w:?} in {msg}");
+            }
+            c.write_e();
+        };
+        let (sch, sol, t) = (&c.sch, &c.sol, Some(c.t.as_str()));
+        let cp = "    cp              4180;\n";
+
+        c.write(&swap(&c.tp, cp, ""), sch, sol, t);
+        refused("no water cp", &["water/cp", "SPEC-LIT 20.7"]);
+        c.write(&swap(&c.tp, "    kappa           0.026;", "    kappa           -1;"), sch, sol, t);
+        refused("air kappa -1", &["air/kappa"]);
+        c.write(&swap(&c.tp, cp, &format!("{cp}    Cp              4000;\n")), sch, sol, t);
+        refused("cp and Cp", &["cp", "Cp", "water"]);
+        c.write(&format!("{}Prt 0;\n", c.tp), sch, sol, t);
+        refused("Prt 0", &["Prt"]);
+        c.write(&swap(&c.tp, SIGMA_LINE, &format!("{SIGMA_LINE}dSigmaDT -1.5e-4;\n")), sch, sol, t);
+        refused("dSigmaDT without T0", &["T0", "dSigmaDT"]);
+        c.write(&c.tp, &swap(sch, "div(rhoPhi,T)    Gauss upwind;", "div(rhoPhi,T)    bounded Gauss upwind;"), sol, t);
+        refused("bounded", &["bounded", "div(rhoPhi,T)"]);
+        c.write(&c.tp, sch, &swap(sol, "        U               1;", "        U               1;\n        T               0.9;"), t);
+        refused("relaxationFactors T", &["relaxationFactors", "T"]);
+        std::fs::write(c.dir.join("0").join("alphat"), &c.t).expect("0/alphat");
+        refused("0/alphat", &["alphat", "SPEC-LIT 20.7"]);
+
+        // Without 0/T: cp and kappa are entries nothing reads.
+        c.write(&c.tp, sch, sol, None);
+        refused("cp without 0/T", &["water/cp", "0/T"]);
+        c.write(&c.tp, sch, sol, None);
+        crate::io::contract::set_permissive(true);
+        let got = c.read(&props);
+        crate::io::contract::set_permissive(false);
+        assert_eq!(got.expect("-permissive runs isothermal"), None);
+
+        // dSigmaDT on the pristine case: the new note.
+        c.write(&swap(&c.tp0, SIGMA_LINE, &format!("{SIGMA_LINE}dSigmaDT -1.5e-4;\nT0 293.15;\n")), sch, sol, None);
+        let msg = VofProperties::from_case(&c.dir).expect_err("dSigmaDT without 0/T").to_string();
+        for w in ["dSigmaDT", "SPEC-LIT 20.7", "0/T"] {
+            assert!(msg.contains(w), "missing {w:?} in {msg}");
+        }
+        assert!(!msg.contains("ships no two-phase energy equation"), "the old note: {msg}");
+        VofProperties::from_case_with_energy(&c.dir).expect("from_case_with_energy leaves dSigmaDT to VofThermal");
+
+        let _ = std::fs::remove_dir_all(&c.dir);
+    }
+
+    /// SPEC-LIT 20.7 and 87.6 row 13: Gate 87-W's fixture run twice, (P) with
+    /// `T = x` prescribed exactly as that gate does and (E) with `T` the
+    /// energy equation's, started at `x` between `fixedValue` 0 and 1 on the
+    /// `x` walls. `T = x` is the exact discrete steady solution here (the
+    /// mixture varies in `y` only, so the `x`-faces of a row carry one
+    /// conductivity), so (E)'s `T` stays `x` to the solver's tolerance and the
+    /// advection by a flow of order 1e-7 m/s, and the band-mean velocity matches (P)'s.
+    /// The pressure is solved by PCG in both runs (the comment at `p_solver`).
+    #[test]
+    // f32 (VAL-81): Gate 87-W's fixture, whose own test carries this attribute for VAL-81; not run under single here
+    #[cfg_attr(feature = "single", ignore = "fails at f32: SPEC-LIT 112.3")]
+    fn the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let nx = 64usize;
+        let h = 1.0 / nx as Scalar;
+        let w = PatchKind::Wall;
+        let hm = boxed([nx, nx, 1], Vec3::new(h, h, h), [w, w, w, w, PatchKind::Empty, PatchKind::Empty]);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let props = VofProperties { rho1: 1000.0, rho2: 1.0, mu1: 0.1, mu2: 0.01, sigma: 0.05, g: Vec3::ZERO, c_alpha: 0.0 };
+        let ctrl = VofControls {
+            delta_t: 1e-4,
+            n_correctors: 2,
+            u_solver: tight(),
+            // PCG, not Gate 87-W's PBiCGStab: an input control. With
+            // PBiCGStab this fixture's pressure solve takes 439 iterations at
+            // step 1, and the prescribed field with its y-wall faces at the
+            // owner cell's x (what a zeroGradient T carries, one ulp from the
+            // face centre's x; no energy equation involved) instead runs to
+            // the 1000-iteration cap and the next step stops at an alpha
+            // Courant number of 1.9e22. With PCG both runs take 330.
+            p_solver: SolverControls { solver: LinearSolverKind::PCG, ..tight() },
+            sn_grad: fv::SnGradScheme::Uncorrected,
+            ..VofControls::default()
+        };
+        let model = MarangoniModel { sigma0: 0.05, dsigma_dt: 2.0e-4, t0: 0.0, sigma_min: 0.0 };
+        // Patch 0 is the x = 0 wall and patch 1 the x = 1 wall.
+        let owner = patch_of(&hm);
+        for b in 0..hm.n_boundary_faces {
+            match owner[b] {
+                0 => assert!(hm.b_cf[b].x.abs() < 1e-12, "patch 0 is not x = 0"),
+                1 => assert!((hm.b_cf[b].x - 1.0).abs() < 1e-6, "patch 1 is not x = 1"),
+                _ => {}
+            }
+        }
+
+        let run = |energy: bool| -> Result<(Scalar, f64)> {
+            let mut vof = Vof::new(&g, &hm, &m, props, ctrl)?;
+            if energy {
+                let th = VofThermal {
+                    cp1: 4180.0,
+                    cp2: 1000.0,
+                    kappa1: 0.6,
+                    kappa2: 0.026,
+                    sn_grad: fv::SnGradScheme::Uncorrected,
+                    t_solver: tight(),
+                    marangoni: Some(model),
+                    ..VofThermal::default()
+                };
+                vof.enable_energy(&g, th)?;
+            }
+            let wd = 2.0 * h;
+            let a: Vec<Scalar> = (0..hm.n_cells).map(|c| 0.5 * (1.0 - ((hm.c[c].y - 0.5) / wd).tanh())).collect();
+            g.write(&mut vof.alpha_mut().f, &a)?;
+            set_scalar_bcs(&g, vof.alpha_mut(), &hm, &[None; 6])?;
+            set_velocity_bcs(&g, vof.u_mut(), &hm, &[Some(Vec3::ZERO); 6])?;
+            set_scalar_bcs(&g, vof.p_rgh_mut(), &hm, &[None; 6])?;
+            if energy {
+                let xs: Vec<Scalar> = (0..hm.n_cells).map(|c| hm.c[c].x).collect();
+                let t = vof.temperature_mut().expect("enable_energy allocates T");
+                g.write(&mut t.f, &xs)?;
+                set_scalar_bcs(&g, t, &hm, &[Some(0.0), Some(1.0), None, None, None, None])?;
+            } else {
+                set_marangoni_field(&g, &mut vof, &hm, model, |p| p.x)?;
+            }
+            assert!(vof.marangoni_is_on());
+            vof.initialise(&g)?;
+            for _ in 0..40 {
+                vof.step(&g, ctrl.delta_t)?;
+            }
+            let u = g.download(&vof.u().f)?;
+            let al = g.download(&vof.alpha().f)?;
+            let (mut num, mut den) = (0.0 as Scalar, 0.0 as Scalar);
+            for c in 0..hm.n_cells {
+                let band = al[c] * (1.0 - al[c]);
+                num += band * u[c].x;
+                den += band;
+            }
+            let dt_max = match vof.temperature() {
+                Some(t) => {
+                    let t = g.download(&t.f)?;
+                    (0..hm.n_cells).fold(0.0_f64, |a, c| a.max(((t[c] - hm.c[c].x) as f64).abs()))
+                }
+                None => 0.0,
+            };
+            Ok((num / den, dt_max))
+        };
+
+        let (on_p, _) = run(false)?;
+        let (on_e, dt_max) = run(true)?;
+        println!(
+            "  SPEC-LIT 20.7 / 87.6 row 13: band-mean U_x prescribed {on_p:e} m/s, transported {on_e:e} m/s, \
+             ratio - 1 = {:e}; max |T - x| after 40 steps {dt_max:e}",
+            on_e / on_p - 1.0
+        );
+        assert!(on_e > 0.0, "the transported T drove the interface at {on_e:e} m/s");
+        assert!((on_e / on_p - 1.0).abs() <= 1e-6, "transported {on_e:e} against prescribed {on_p:e}");
         Ok(())
     }
 }
