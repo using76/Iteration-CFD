@@ -41,6 +41,11 @@
 //! SST's business, not this file's. A case dictionary can still override
 //! `gamma`, and `KOmegaCoeffs` is the single place the value lives.
 //!
+//! (2026-12-19, T20-TRB-03a: 0.52 IS a k-omega number in Wilcox's 2006
+//! revision, `gamma = 13/25` with `beta_0 = 0.0708` and `sigma = 0.5`, built
+//! in `k_omega_2006.rs` - SPEC-LIT §143.3. The argument above concerns the
+//! 1988 form this file implements.)
+//!
 //! `beta = 0.072` is likewise SPEC-LIT's number and is what this file
 //! defaults to. It is worth recording that Wilcox's 1988 paper carries
 //! `beta = 3/40 = 0.075`; 0.072 is the value of the later editions of the

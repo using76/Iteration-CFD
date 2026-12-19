@@ -45,6 +45,7 @@ pub mod des;
 pub mod k_epsilon;
 pub mod ke_variants;
 pub mod k_omega;
+pub mod k_omega_2006;
 pub mod k_omega_sst;
 pub mod launder_sharma;
 pub mod les;
@@ -62,6 +63,7 @@ pub use des::{DesBranch, DesCoeffs, DesLengthScale, HybridBackground, HybridDelt
 pub use k_epsilon::{KEpsilon, KEpsilonCoeffs};
 pub use ke_variants::{RealizableKe, RealizableKeCoeffs, RngKe, RngKeCoeffs};
 pub use k_omega::{KOmega, KOmegaCoeffs};
+pub use k_omega_2006::{KOmega2006, KOmega2006Coeffs};
 pub use launder_sharma::{f2, f_mu, mesh_resolution_report, LaunderSharmaKE, MeshResolutionReport};
 pub use k_omega_sst::{KOmegaSst, KOmegaSstCoeffs};
 pub use les::{Les, LesCoeffs, LesModel};

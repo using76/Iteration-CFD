@@ -341,6 +341,10 @@ pub const REGISTRY: &[(&str, Stance)] = &[
         Stance::Gate("the_k_omega_correction_replays_bitwise"),
     ),
     (
+        "src/models/k_omega_2006.rs",
+        Stance::Gate("the_k_omega_2006_correction_replays_bitwise"),
+    ),
+    (
         "src/models/k_omega_sst.rs",
         Stance::Gate("the_sst_correction_replays_bitwise"),
     ),

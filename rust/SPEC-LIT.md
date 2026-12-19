@@ -555,6 +555,9 @@ alpha_k = 0.5  alpha_w = 0.5
 Note `gamma = 5/9` in Wilcox's original; some codes carry 0.52. Verify against
 the edition in use and record which was chosen.
 
+(2026-12-19, T20-TRB-03a: 13/25 = 0.52 is Wilcox 2006's gamma, with beta_0 = 0.0708 and sigma = 0.5; that model
+is §143.3. The 1988 form here keeps 5/9.)
+
 ### 6.3 Menter k-omega SST
 
 **Menter, *AIAA J.* 32 (1994) 1598–1605**, with the 2003 revision in
@@ -60492,13 +60495,152 @@ a measurement of the intercept.
 **Not claimed.** The oracle discretises each model's equations on TG0's cells; its table is the models' answer on
 that cell set with a pinned wall-cell omega, not a device run and not validation of the solver. Wilcox 2006 exists
 only in the oracle: there is no device kernel, case keyword or registry row (VAL-22a-c, conditional on D-VAL-5).
+(2026-12-19, T20-TRB-03a: on the device in §143.3, per docs/20 §3 row 3; the case keyword is §143.4.)
+
+### 143.3 Wilcox 2006 on the device (VAL-22a/b, T20-TRB-03a)
+
+`No GPL-licensed source was consulted.` docs/20 §3 row 3 reverses D-VAL-5's outcome (§143.2) and builds the model on
+the device. Sources: §143.2's, i.e. the NASA TMR page as (143.15) transcribes it, citing Wilcox, *AIAA J.* 46(11)
+(2008) 2823-2838, doi:10.2514/1.36541, and Wilcox, *Turbulence Modeling for CFD*, 3rd ed. (DCW, 2006) (both cited,
+not read); Patankar (1980) §4.2 for the source split. Files: `cuda/k_omega_2006.cu` (`kw06Ratio`, `kw06Nut`,
+`kw06OmegaSources`, default fmad, not in `FMAD_OFF_UNITS`) and `src/models/k_omega_2006.rs` (`KOmega2006Coeffs`,
+`Kw06Kernels` and its three launchers, `KOmega2006`, `pub mod twin`, the tests). No case reaches the model yet: the
+keyword is §143.4 (T20-TRB-03b).
+
+**The stress limiter and the eddy viscosity (143.19)**, `g_ij = dU_j/dx_i` (the device layout), per cell:
+
+```
+tr = g_ii,  dd = Σ_ij (g_ij + g_ji) g_ij,  P = dd - (2/3) tr^2       (sstProductionByNut's arithmetic, sst.cu)
+Pc = max(P, 0),  omega_hat = max(omega, C_lim sqrt(Pc / beta*))
+nu_t = min(v, nutMax),  v = omega_hat > 0 ? max(k, 0)/omega_hat : nutMax                                (143.19)
+```
+
+`P` is `2 Sbar_ij Sbar_ij` (`Sbar` the traceless strain) and is non-negative in exact arithmetic; `Pc` removes a
+rounding-negative `P` from both the square root and the production. With `C_lim = 0` and `omega > 0`, (143.19) is
+`turbNutKOmega` (§6.2) bit for bit. In the pipe, `P = (dU/drho)^2` and (143.19) is (143.16).
+
+**The omega sink coefficient (143.20)**:
+
+```
+O_ij = (g_ij - g_ji)/2,   Sh_ij = (g_ij + g_ji)/2 - (tr/2) delta_ij
+chi  = |Σ_i Σ_j Σ_k O_ij O_jk Sh_ki| / (beta* omega)^3      (i outer, then j, then k; one product per term)
+f_beta = (1 + 85 chi)/(1 + 100 chi)                                                                      (143.20)
+```
+
+`chi` is transpose-invariant (`Sh` is unchanged and `O` changes sign in each of its two factors), so the device layout
+and the oracle's `grad_u[i][j] = du_i/dx_j` give the same sum. The 85 and 100 are struct fields (`f_beta_num`,
+`f_beta_den`) so a test can set them; with both 0, `f_beta` is exactly 1 for any finite `chi`.
+
+**The omega sources (143.21)**, assembled as `... + sp psi = su` (Patankar's split: the destruction implicit and
+positive, the production and the cross-diffusion explicit and non-negative):
+
+```
+dot = grad k . grad omega   (gk.x gw.x + gk.y gw.y + gk.z gw.z)
+su  = gamma (omega/omega_hat) Pc + (dot > 0 ? (sigma_do/omega) dot : 0)
+sp  = beta_0 f_beta omega                                                                                (143.21)
+```
+
+`gamma (omega/omega_hat) Pc` is `gamma (omega/k) nu_t P` with `nu_t = k/omega_hat`, written without the division by
+`k` (the oracle's (143.16) form); the zero clause gives `+0.0` exactly. `grad k` and `grad omega` are
+`fvc_grad_scalar_scheme` under the case's `gradSchemes` entry (`TurbulenceControls::grad_scheme`). The k equation is
+§6.2's: `G = nu_t P` from `RasCore::update_flow_derived` (the previous `nu_t`) with the wall-cell override, the sink
+`beta* omega` and `(2/3) div U` as a `Susp` (`turbKOmegaKSources`), with (143.22)'s diffusivity.
+
+**The diffusivities (143.22)**, on the cells and on the boundary faces (a second launch):
+
+```
+kc = max(k, 0),   r = kc == 0 ? 0 : (omega > 0 ? min(kc/omega, nutMax) : nutMax)
+Gamma_f |Sf| = (nu + sigma r_f) |Sf|,   sigma = sigma_k (k) or sigma_w (omega)                           (143.22)
+```
+
+`r` uses `omega`, not `omega_hat` (§143.2: "the diffusivities carry k/omega, not nu_t"). The face value is
+`turbulence::face_diffusivity` (`turbGammaInternal`/`turbGammaBoundary`) called with `r` in place of `nu_t`, the
+interpolation every other model uses. A wall face with `k = 0` has `r_b = 0` and the diffusivity `nu`, the oracle's
+`add_wall(mesh, nu, 0)`. On the cells, where `omega > 0` after bounding, `r` is `turbNutKOmega`'s expression. The
+`nutMax` cap is §6.1's *DESIGN* cap, inactive at physical states, and is not a Wilcox feature.
+
+**Order of work in one `correct`** (1988's `correct_buoyant` with no temperature, line by line, except the marked
+steps): `store_k_prev`; `advance_time_levels` for k then omega; `open_time_step`; `update_flow_derived`;
+`wd.update_nut`, then `wd.update_omega` (the omega pin and the G override); **new:** `grad k` and `grad omega`, then
+`r` on the cells and on the boundary faces, once, from the start-of-sweep k and omega; omega: the assembly with
+`sigma_w r`, **(143.21)** into `su`/`sp`, `fvm_su`, `fvm_sp`, the solve (`eps_relax`, the epsilon solver),
+`bound_omega`, the boundary conditions; k: the assembly with `sigma_k r` and the SAME `r`, then 1988's k lines
+unchanged; `correct_nut`: **(143.19)** from the step's `grad U`, then the boundary conditions, `nut_boundary` and
+`wd.update_nut`. `initialise` is 1988's with `update_flow_derived` before `correct_nut` (the limiter reads
+`grad U`). There is no buoyancy path.
+
+**The coefficients** (the defaults are `vv::rans1d::Wilcox2006Coeffs::default()`; the names are what §143.4 reads):
+
+| field | default | name |
+|-------|---------|------|
+| `beta_star` | 0.09 | `betaStar` |
+| `beta_0` | 0.0708 | `beta0` |
+| `gamma` | 13/25 (written `13.0/25.0`) | `gamma` |
+| `sigma_k` | 0.6 | `alphaK` |
+| `sigma_w` | 0.5 | `alphaOmega` |
+| `sigma_do` | 1/8 | `sigmaDo` |
+| `c_lim` | 7/8 | `Clim` |
+| `f_beta_num` | 85 | none (fixed) |
+| `f_beta_den` | 100 | none (fixed) |
+
+`betaStar`, `gamma`, `alphaK` and `alphaOmega` are this repo's `kOmega` names for the same roles; `beta0`, `sigmaDo`
+and `Clim` are Wilcox (2008)'s symbols.
+
+**Wall treatment.** The omega family's, unchanged: `omegaWallFunction`, `kqRWallFunction`, `nut*WallFunction`, §29.1
+through `dissipation_from_model`, and `wd.update_omega`'s pin and G override. The wall function's `omega_vis` keeps
+`WallFunctionCoeffs::beta1 = 0.075`, as for 1988 and SST and as the oracle's (143.8). `LOW_RE_VALID` does not gain the
+model (it needs the omega pin, as `kOmega` does).
+
+**The host twin and the tests.** `twin` is f64 in both builds (§118.2), in the device layout and the kernels'
+expression order: `production`, `production_abs` (`D = Σ|(g_ij + g_ji) g_ij| + (2/3) tr^2`), `omega_hat`, `chi`,
+`chi_terms_abs` (`T = Σ|O_ij O_jk Sh_ki|/(beta* omega)^3`), `f_beta`, `cross_diffusion`, `omega_sources`, `nut`,
+`ratio`. It is a test reference, not a code path. The tests (`models::k_omega_2006::tests` unless stated):
+
+| test | what | class |
+|------|------|-------|
+| T-A1 `the_coefficients_are_the_oracles_and_gamma_closes_the_log_layer` | every default `==` the oracle's (single: `==` the oracle's as `Scalar`); `\|gamma - (beta_0/beta* - sigma_w 0.40^2/sqrt(beta*))\| <= 1e-15` on the f64 set; `decay_exponent() == beta*/beta_0` | D, A |
+| T-A2 `the_twin_is_the_oracle_on_pipe_states_and_on_tensors` | (a) per cell of the oracle's converged level-0 pipe at Re_tau 576.69, embedded as `g[0][2] = dU/drho`: `omega_hat`, `nu_t`, `su`, `sp` against `wilcox2006_omega_hat`, `k/omega_hat`, `gamma (omega/omega_hat)(dU/drho)^2 + wilcox2006_cross_diffusion` and `beta_0 wilcox2006_f_beta omega` within 1e-14 rel; (b) the 85729/100729 tensor within 1e-15 and 200 LCG tensors within `1e-14 (1 + 16 T)` of the oracle on the transpose; (c) `+0.0` bits for `dot <= 0` | A |
+| T-A3 `the_sources_are_patankar_signed` | `su >= 0`, `sp >= 0`, `nu_t` and `r` in `[0, nutMax]` and finite, over (b)'s set, signed k, rounding-negative P and a negative `dot` | D |
+| T-A4 `the_device_kernels_match_the_host_twin` | per cell `\|v_dev - v_twin\| <= tol (\|v_twin\| + A)`, `tol = roundoff_tol(1e-13)`, on a 4^3 box, `jittered_block(8, 0.25)` and a block graded 20:1 in y, with an inactive `nutMax` and one clipping at least 10 % of the cells; A is 0 for `r`, `nu_t D/Pc` for `nu_t` where the limiter is active, `gamma (omega/omega_hat) D + (sigma_do/omega) Σ\|gk_i gw_i\|` for `su` and `16 beta_0 omega T` for `sp`; the boundary-face rows `(0, 0) -> 0`, `(1e-3, 0) -> nutMax`, `(-1e-6, 5) -> 0` bit for bit; every launch replayed bit for bit | R |
+| T-A5 `decaying_isotropic_turbulence_follows_beta_star_over_beta_0` | §6.2's decay test at `beta_0` 0.0708 and 0.09 on a 4^3 block with plain patches: omega within 1 %, k within 2 %, the fitted exponent within 2 %, every cell equal to `roundoff_tol(1e-12)` | A |
+| T-A6 `with_1988_constants_and_no_limiter_it_is_k_omega` | 1988's constants with `sigma_do = C_lim = f_beta_num = f_beta_den = 0` against `KOmega`, five corrects on a frozen `U = (5y, 0, 0)`, k, omega and `nu_t` per cell within `roundoff_tol(1e-10)` rel | R |
+| T-A7 `capture::gates::the_k_omega_2006_correction_replays_bitwise` | §81's capture/replay, k, omega and `nu_t` bitwise; registry row `src/models/k_omega_2006.rs` | D |
+
+**Measured** (`models::k_omega_2006` with `--nocapture`, RTX 5070 Ti, 2026-12-19; f64 and single):
+
+- T-A2 (a), 40 cells, both builds: worst relative difference `omega_hat` 0, `nu_t` 0, `su` 2.244e-16, `sp` 0; the
+  cross-diffusion is `+0.0` in 23 cells and positive in 17. (b): `|df_beta|/(1e-14 (1 + 16 T))` 0 on all 200 tensors.
+- T-A3: 206 tensors, of which 1 isotropic-compression tensor has `P < 0` by rounding.
+- T-A4, worst `|d|/(tol (|v| + A))` over the three meshes and both caps: f64 (tol 1e-13) `r` 0, `nu_t` 6.530e-4,
+  `su` 2.665e-3, `sp` 3.617e-3; single (tol 1e-5) `r` 5.860e-3, `nu_t` 5.860e-3, `su` 9.608e-3, `sp` 1.858e-2. The
+  clipping caps cut 17 of 64, 132 of 512 and 62 of 240 cells; the limiter is active in 3, 22 and 5 cells and
+  `f_beta < 1` in every cell (the single run's inputs).
+- T-A5, f64: omega within 2.848e-14 and 2.378e-14, k within 3.474e-3 and 3.160e-3, the fitted exponent 1.27037
+  against 1.27119 and 0.99941 against 1.00000 at `beta_0` 0.0708 and 0.09. Single (the solves at 1e-6 in at
+  most 100 sweeps, the house single input setting): omega within 1.291e-6 and 2.444e-7, k within 3.473e-3 and
+  3.159e-3, the same fitted exponents to the printed digit.
+- T-A6: k, omega and `nu_t` differ by 0 in every cell in both builds (the rounding the basis allows for does not
+  occur on this fixture).
+- T-A7: 224 graph nodes (202 kernel, 22 memset), 3 replays bitwise.
+
+T-A5 runs on a blockgen block with plain patches, not the 4^3 box of §6.2's test: that box's `zmin`/`zmax` are `empty`
+with four cell layers between them, and the Gauss gradient of a uniform field of 1 there is `(0, 0, +-4)` in the two
+layers touching them (measured), which the cross-diffusion reads and 1988's model does not. That is the fixture's, not
+the gradient's: an `empty` patch declares a direction one cell thick, where a cell's two skipped faces cancel.
+
+**Not claimed.** No case keyword (§143.4); no low-Re (transitional) variant, no compressibility correction, no
+production limiter (the 2006 model has none) and no buoyancy production: Wilcox (2008) states none, and with the
+`gamma (omega/omega_hat) P` form a `G_b` term has two readings (over omega or over omega_hat), so a buoyant case is
+to be refused by name (§143.4) rather than one reading chosen (§13.4). No validation: the tests hold the kernels
+against the twin and the twin against the oracle; the device-against-oracle pipe run is §143.4's.
 
 ### 143.5 Gate 131-P: TG0's turbulent pipe on the true wedge, kOmegaSST, replayed (VAL-23)
 
 `No GPL-licensed source was consulted.` Docs/17 VAL-23. 짠143.3 and 짠143.4 were allocated to VAL-22a and VAL-22c,
 which are not built because D-VAL-5 did not fire (짠143.2), so this unit records kOmegaSST only and there is no
 `kOmega2006` case keyword. No new equation: the metrics are (143.13) and the bands (143.17), evaluated by
-`vv::rans1d` itself.
+`vv::rans1d` itself. (2026-12-19: the allocated sections are now built by T20-TRB-03a (§143.3, the device model)
+and T20-TRB-03b (§143.4, the case keyword), per docs/20 §3 row 3, which reverses D-VAL-5's outcome.)
 
 **The rig.** TG0's pipe (짠114.1) on 짠119.0's wedge: `R = 0.025 m`, `theta = 5 deg`, periodic length `L = 0.1 m`
 in 4 axial cells, `nu = 1.516e-5 m^2/s`, `x` the radius, `z` the axis, `zmin`/`zmax` a cyclic pair. The wedge is

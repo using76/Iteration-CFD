@@ -147,6 +147,50 @@ fn the_k_omega_correction_replays_bitwise() {
     println!("  k-omega: {report}");
 }
 
+/// `SPEC-LIT` 143.3: Wilcox (2006) k-omega.
+#[test]
+fn the_k_omega_2006_correction_replays_bitwise() {
+    let Some(gpu) = gpu() else { return };
+    let hm = box4();
+    let mesh = GpuMesh::upload(&gpu, &hm).expect("mesh");
+    let ctrl = fixed(1e-3);
+    let wf = WallFaces::none(hm.n_boundary_faces);
+    let rough = NutRoughness::none(hm.n_boundary_faces);
+    let quiet = Quiet::new(&gpu, &mesh).expect("flow");
+    let flow = quiet.state();
+
+    let report = capture_replays_bitwise(
+        &gpu,
+        "k-omega 2006 (SPEC-LIT 143.3)",
+        || {
+            let mut m = crate::models::k_omega_2006::KOmega2006::new(
+                &gpu,
+                &hm,
+                &mesh,
+                Default::default(),
+                ctrl,
+                WallFunctionCoeffs::default(),
+                &wf,
+                &rough,
+            )?;
+            gpu.write(&mut m.k_mut().f, &vec![0.05 as Scalar; hm.n_cells])?;
+            gpu.write(&mut m.omega_mut().f, &vec![50.0 as Scalar; hm.n_cells])?;
+            m.initialise(&gpu, &flow)?;
+            Ok(m)
+        },
+        |m| m.correct(&gpu, &flow).map(|_| ()),
+        |m| {
+            Ok(vec![
+                field(&gpu, "k", m.k())?,
+                field(&gpu, "omega", m.omega())?,
+                field(&gpu, "nut", m.nut())?,
+            ])
+        },
+    )
+    .expect("SPEC-LIT 81.7: k-omega 2006 must capture and replay bitwise");
+    println!("  k-omega 2006: {report}");
+}
+
 /// `SPEC-LIT` 41: Launder-Sharma low-Reynolds k-epsilon.
 #[test]
 fn the_launder_sharma_correction_replays_bitwise() {
