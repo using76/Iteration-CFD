@@ -746,18 +746,26 @@ mod tests {
         println!("rows {} failures {}", c.total, c.failures);
     }
 
-    /// The written fields of one `ofgpu-lowmach` run of a pipe case:
-    /// `OFGPU_PIPE_CASE` names the case file (its output is `<stem>_jsonc`
-    /// next to it), `OFGPU_PIPE_META` is `re_tau,level,seconds,build,commit`.
-    /// Prints a [`PipeRecord`] literal (SPEC-LIT 143.5's recipe).
-    #[test]
-    #[ignore = "reads a recorded ofgpu-lowmach run of SPEC-LIT 143.5"]
-    fn record_pipe() {
-        let case = PathBuf::from(std::env::var("OFGPU_PIPE_CASE").expect("OFGPU_PIPE_CASE"));
-        let meta = std::env::var("OFGPU_PIPE_META").expect("OFGPU_PIPE_META");
-        let m: Vec<&str> = meta.split(',').collect();
-        let (re_tau, level): (f64, u32) = (m[0].parse().unwrap(), m[1].parse().unwrap());
-        let lowered = read_case_jsonc(&case).expect("read").lower().expect("lower");
+    /// One `ofgpu-lowmach` run of a pipe case read back: the oracle's mesh on
+    /// the run's cells, the station-averaged metrics and TG0 bands, and the
+    /// last write's `change` and `spread` (SPEC-LIT 143.5's recipe).
+    struct PipeRun {
+        mesh: rans1d::PipeMesh,
+        n: usize,
+        ex: f64,
+        last: usize,
+        met: rans1d::PipeMetrics,
+        bands: rans1d::Tg0Bands,
+        change: f64,
+        spread: f64,
+    }
+
+    /// Reads the run of `case` (its output is `<stem>_jsonc` next to it):
+    /// the cell check, the last two writes, the station means, `metrics`,
+    /// `tg0_bands`, `change` and `spread`. `model` is the profile's label
+    /// for `rans1d::Solution`.
+    fn read_pipe_run(case: &Path, re_tau: f64, level: u32, model: rans1d::Model) -> PipeRun {
+        let lowered = read_case_jsonc(case).expect("read").lower().expect("lower");
         let hm = lowered.build_host_mesh().expect("mesh");
         let n = lowered.block.x.n;
         assert_eq!(n, n_radial(level));
@@ -799,7 +807,7 @@ mod tests {
         };
         let (prof, nut_prof) = (station_mean(&u), station_mean(&nut));
         let sol = rans1d::Solution {
-            model: rans1d::Model::KOmegaSst,
+            model,
             u: prof.clone(),
             nut: nut_prof,
             k: vec![],
@@ -814,6 +822,22 @@ mod tests {
         let bands = rans1d::tg0_bands(&mesh, &pc, &sol, &met);
         let change = u.iter().zip(&u_prev).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) / met.u_axis;
         let spread = (0..hm.n_cells).map(|c| (u[c] - prof[c % n]).abs()).fold(0.0, f64::max) / met.u_axis;
+        PipeRun { mesh, n, ex, last, met, bands, change, spread }
+    }
+
+    /// The written fields of one `ofgpu-lowmach` run of a pipe case:
+    /// `OFGPU_PIPE_CASE` names the case file (its output is `<stem>_jsonc`
+    /// next to it), `OFGPU_PIPE_META` is `re_tau,level,seconds,build,commit`.
+    /// Prints a [`PipeRecord`] literal (SPEC-LIT 143.5's recipe).
+    #[test]
+    #[ignore = "reads a recorded ofgpu-lowmach run of SPEC-LIT 143.5"]
+    fn record_pipe() {
+        let case = PathBuf::from(std::env::var("OFGPU_PIPE_CASE").expect("OFGPU_PIPE_CASE"));
+        let meta = std::env::var("OFGPU_PIPE_META").expect("OFGPU_PIPE_META");
+        let m: Vec<&str> = meta.split(',').collect();
+        let (re_tau, level): (f64, u32) = (m[0].parse().unwrap(), m[1].parse().unwrap());
+        let PipeRun { n, ex, last, met, bands, change, spread, .. } =
+            read_pipe_run(&case, re_tau, level, rans1d::Model::KOmegaSst);
         println!(
             "RECORD PipeRecord {{ re_tau_in: {re_tau:?}, level: {level}, n_radial: {n}, expansion: {ex:?}, \
              iterations: {last}, u_b: {:?}, u_tau: {:?}, u_axis: {:?}, f: {:?}, defect: {:?}, nut_axis: {:?}, \
@@ -831,6 +855,70 @@ mod tests {
             m[2],
             m[3],
             m[4]
+        );
+    }
+
+    /// SPEC-LIT 143.4 (T20-TRB-03b, D13): one recorded `ofgpu-lowmach` run of
+    /// a level copy of a pipe case under kOmega2006, against
+    /// `rans1d::solve`'s Wilcox 2006 on the same cells: `U_b` and `f` within
+    /// [`ORACLE_TOL`] (class P, f64). The four band errors are printed beside
+    /// SPEC-LIT 143.2's 640-cell Wilcox 2006 row and are not gated. The
+    /// environment is `record_pipe`'s.
+    #[test]
+    #[ignore = "reads a recorded ofgpu-lowmach kOmega2006 run (SPEC-LIT 143.4)"]
+    fn kw06_pipe_run_matches_the_oracle() {
+        let case = PathBuf::from(std::env::var("OFGPU_PIPE_CASE").expect("OFGPU_PIPE_CASE"));
+        let meta = std::env::var("OFGPU_PIPE_META").expect("OFGPU_PIPE_META");
+        let m: Vec<&str> = meta.split(',').collect();
+        let (re_tau, level): (f64, u32) = (m[0].parse().unwrap(), m[1].parse().unwrap());
+        let lowered = read_case_jsonc(&case).expect("read").lower().expect("lower");
+        let model = lowered.to_case_controls().model_name;
+        assert_eq!(model.trim(), "kOmega2006", "the run's turbulence model");
+        let run = read_pipe_run(&case, re_tau, level, rans1d::Model::Wilcox2006);
+        let oracle_model = rans1d::Model::Wilcox2006;
+        let pc = rans1d::PipeCase::tg0(re_tau);
+        let sol = rans1d::solve(&run.mesh, &pc, oracle_model, &rans1d::Controls::for_model(oracle_model))
+            .expect("the oracle solves");
+        let om = rans1d::metrics(&run.mesh, &pc, &sol);
+        let rel_u_b = (run.met.u_b / om.u_b - 1.0).abs();
+        let rel_f = (run.met.f / om.f - 1.0).abs();
+        let (b, met) = (&run.bands, &run.met);
+        // SPEC-LIT 143.2's 640-cell Wilcox 2006 row: Prandtl (extrapolated),
+        // Blasius, the log law, the defect.
+        let published = if re_tau < 1000.0 { "+3.44 % / +0.11 % / 1.134 / -5.2 %" } else { "-0.60 % / +0.17 % / 1.179 / -11.8 %" };
+        println!(
+            "KW06 re_tau {re_tau} level {level} n {} iterations {} | u_b dev {:.9} oracle {:.9} rel {:.3e} | \
+             f dev {:.9} oracle {:.9} rel {:.3e} | change {:.3e} spread {:.3e} seconds {} | bands Prandtl {:+.2} % \
+             Blasius {:+.2} % log law {:.3} over {} cells defect {:+.1} % (143.2's 640-cell row: {published}) | \
+             oracle sweeps {} | {} build at {}",
+            run.n,
+            run.last,
+            met.u_b,
+            om.u_b,
+            rel_u_b,
+            met.f,
+            om.f,
+            rel_f,
+            run.change,
+            run.spread,
+            m[2],
+            100.0 * b.f_vs_prandtl,
+            100.0 * b.f_vs_blasius,
+            b.loglaw_dev,
+            b.loglaw_cells,
+            100.0 * b.defect_vs_4_07,
+            sol.iterations,
+            m[3],
+            m[4]
+        );
+        if rel_u_b > ORACLE_TOL || rel_f > ORACLE_TOL {
+            println!(
+                "KW06 MISSED: re_tau {re_tau} level {level}: U_b rel {rel_u_b:.3e}, f rel {rel_f:.3e} against {ORACLE_TOL:e}"
+            );
+        }
+        assert!(
+            rel_u_b <= ORACLE_TOL && rel_f <= ORACLE_TOL,
+            "U_b rel {rel_u_b:.3e}, f rel {rel_f:.3e} against ORACLE_TOL {ORACLE_TOL:e} (SPEC-LIT 143.4)"
         );
     }
 }

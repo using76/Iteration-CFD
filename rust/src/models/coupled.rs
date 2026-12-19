@@ -83,7 +83,8 @@ use crate::error::Result;
 use crate::field::GpuScalarField;
 use crate::models::les::Les;
 use crate::models::{
-    KEpsilon, KOmega, KOmegaSst, LaunderSharmaKE, RealizableKe, RngKe, SpalartAllmaras,
+    KEpsilon, KOmega, KOmega2006, KOmegaSst, LaunderSharmaKE, RealizableKe, RngKe,
+    SpalartAllmaras,
 };
 use crate::momentum::BuoyancyForm;
 use crate::solver::SolverPerformance;
@@ -674,6 +675,68 @@ impl<'m> CoupledTurbulence for CoupledKOmega<'m> {
     }
     fn name(&self) -> &str {
         "kOmega"
+    }
+    fn output_fields(&self) -> Vec<(&'static str, &GpuScalarField)> {
+        self.model.named_fields()
+    }
+    fn output_fields_mut(&mut self) -> Vec<(&'static str, &mut GpuScalarField)> {
+        self.model.named_fields_mut()
+    }
+    fn mixing_rate(&self) -> MixingRate<'_> {
+        MixingRate::Omega {
+            omega: self.model.omega(),
+            beta_star: self.model.coeffs().beta_star,
+        }
+    }
+}
+
+// ==========================================================================
+//  kOmega2006 - SPEC-LIT §143.3, §143.4
+// ==========================================================================
+
+/// [`KOmega2006`] behind [`CoupledTurbulence`].
+///
+/// No `buoy` field, as for [`CoupledRealizableKe`] and for the same kind of
+/// reason: Wilcox (2008) states no buoyancy production for the 2006 model,
+/// so `registry::build_coupled` refuses a buoyant case under this model by
+/// name (`refuse_k_omega_2006_buoyancy`, SPEC-LIT 143.4) and a `ThermalCtx`
+/// never reaches here; the `correct` below would not read one.
+pub struct CoupledKOmega2006<'m> {
+    model: KOmega2006<'m>,
+}
+
+impl<'m> CoupledKOmega2006<'m> {
+    pub fn new(model: KOmega2006<'m>) -> Self {
+        Self { model }
+    }
+
+    pub fn model(&self) -> &KOmega2006<'m> {
+        &self.model
+    }
+    pub fn model_mut(&mut self) -> &mut KOmega2006<'m> {
+        &mut self.model
+    }
+}
+
+impl<'m> CoupledTurbulence for CoupledKOmega2006<'m> {
+    fn initialise(&mut self, gpu: &Gpu, flow: &FlowState) -> Result<()> {
+        self.model.initialise(gpu, flow)
+    }
+
+    fn correct(
+        &mut self,
+        gpu: &Gpu,
+        flow: &FlowState,
+        _thermal: Option<&ThermalCtx>,
+    ) -> Result<(SolverPerformance, SolverPerformance)> {
+        self.model.correct(gpu, flow)
+    }
+
+    fn nut(&self) -> &GpuScalarField {
+        self.model.nut()
+    }
+    fn name(&self) -> &str {
+        "kOmega2006"
     }
     fn output_fields(&self) -> Vec<(&'static str, &GpuScalarField)> {
         self.model.named_fields()

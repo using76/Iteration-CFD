@@ -730,6 +730,7 @@ python tools\mesh\fluent_check.py tester_ours.msh tester_tet_geometry.json
 | `kEpsilon`, `RealizableKE`, `RNGkEpsilon` | `ofgpu-k-epsilon` |
 | `LaunderSharmaKE` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 | `kOmega` | `ofgpu-k-omega` |
+| `kOmega2006` | `ofgpu-lowmach` 또는 `ofgpu-buoyant`(중력 0) |
 | `kOmegaSST` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 | `kOmegaSSTLM`, `kOmegaSSTGamma` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 
@@ -743,6 +744,14 @@ python tools\mesh\fluent_check.py tester_ours.msh tester_tet_geometry.json
 받습니다. `build_coupled`는 모델을 만들기 전에 벽 거리를 계산하지만
 `ofgpu-k-omega`는 전혀 계산하지 않으므로, SST는 `ofgpu-buoyant`와
 `ofgpu-lowmach`를 통해서만 도달합니다.
+
+`kOmega2006`(Wilcox 2006, SPEC-LIT §143.3-§143.4)도 `build_coupled`를 통해서만
+만들어지므로 `ofgpu-lowmach`와 `ofgpu-buoyant`에서 돌아갑니다. `ofgpu-k-omega`는
+1988년형 `KOmega`만 만들고, 이 이름은 위 두 드라이버를 안내하며 거부합니다.
+Wilcox(2008)는 2006 모델의 부력 생성항을 정하지 않으므로 중력이 있는 케이스는
+이름으로 거부됩니다(§143.4) — `ofgpu-buoyant`에서는 중력 `(0 0 0)`일 때만
+돕니다. level 0 관(반지름 40칸)에서 장치의 U_b와 f는 같은 셀의 1-D 오라클과
+상대차 3e-7 이내로 일치합니다(Re_tau 576.69와 2358, §143.4).
 
 ### 난류 전용 드라이버는 언제 쓰는가
 

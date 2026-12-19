@@ -60628,11 +60628,95 @@ with four cell layers between them, and the Gauss gradient of a uniform field of
 layers touching them (measured), which the cross-diffusion reads and 1988's model does not. That is the fixture's, not
 the gradient's: an `empty` patch declares a direction one cell thick, where a cell's two skipped faces cancel.
 
-**Not claimed.** No case keyword (§143.4); no low-Re (transitional) variant, no compressibility correction, no
+**Not claimed.** No case keyword (§143.4; 2026-12-19, T20-TRB-03b: the keyword, its refusals and the level-0 pipe
+against the oracle are now §143.4); no low-Re (transitional) variant, no compressibility correction, no
 production limiter (the 2006 model has none) and no buoyancy production: Wilcox (2008) states none, and with the
 `gamma (omega/omega_hat) P` form a `G_b` term has two readings (over omega or over omega_hat), so a buoyant case is
 to be refused by name (§143.4) rather than one reading chosen (§13.4). No validation: the tests hold the kernels
 against the twin and the twin against the oracle; the device-against-oracle pipe run is §143.4's.
+
+### 143.4 kOmega2006 as a case keyword, and the device against the oracle (VAL-22c, T20-TRB-03b)
+
+`No GPL-licensed source was consulted.` No new equation: the model is §143.3's, the metrics (143.13) and the bands
+(143.17). This section makes §143.3's model reachable from a case and holds one device run of the level-0 pipe
+against the 1-D oracle of §143.2 on the same cells.
+
+**The keyword.** `RasModel::KOmega2006` (`src/models/registry.rs`), selected by `RAS { model kOmega2006; }` or the
+alias `KOmega2006`, named `kOmega2006`, in the menu after `kOmega`. It transports `k` and `omega` (its dissipation
+field is `omega`), so a driver finds and writes the same `0/` files as for `kOmega`, plus `nut`. The coefficients
+are read by `k_omega_2006_coeffs` with §143.3's names, `betaStar`, `beta0`, `gamma`, `alphaK`, `alphaOmega`,
+`sigmaDo` and `Clim`, directly in `RAS` or in `kOmega2006Coeffs { }` (`model_coeff`); an absent one keeps the
+oracle's default. `f_beta_num`/`f_beta_den` (85, 100) are not read: they define `f_beta`. **R2:** 1988's `beta`
+under this model is refused by name (§40.6's rule, `refuse_inert_coefficients`), with the text
+"kOmega2006 has no constant beta: its omega sink is beta_0 f_beta, with f_beta = (1 + 85 chi)/(1 + 100 chi)
+computed per cell (SPEC-LIT 143.3). Set beta0 to move beta_0, or run `kOmega`, whose beta IS a constant". The JSONC
+`physics.turbulence.coeffs` block stays refused for this model through its existing path.
+
+**The drivers.** The model is built only by `registry::build_coupled` (refusal, coefficients, `KOmega2006::new`,
+`freeze_nut` under `turbulence off`), behind `CoupledKOmega2006` (`src/models/coupled.rs`, name `kOmega2006`, no
+buoyancy field, the trait's default refusals for `set_rho_options`/`correct_rho`). So it runs in `ofgpu-lowmach`
+(JSONC and `0/`) and in `ofgpu-buoyant` with gravity `(0 0 0)`. Every other driver refuses it by its existing text:
+`ofgpu-k-omega` builds only 1988's `KOmega` and names `common::driver_for`'s
+"ofgpu-lowmach or ofgpu-buoyant, with gravity (0 0 0) (SPEC-LIT 143.4)"; `ofgpu-compressible`, `ofgpu-plume`,
+`ofgpu-k-epsilon` and `ofgpu-sa` refuse as for any model they do not build; `-rigidBody` refuses it (it is not in
+`RIGID_BODY_VERIFIED_MODELS`, §161.16), and `wallTreatment lowRe` refuses it (`LOW_RE_VALID` is unchanged). Its
+species mixing rate is `MixingRate::Omega { omega, beta_star }`, and `MixingKind::of_model` lists it (Omega).
+
+**R1, a case with gravity.** `refuse_k_omega_2006_buoyancy`, first in the `build_coupled` arm, refuses with
+`unsupported_note`: setting "momentumTransport/RAS/model (`kOmega2006` in a case with gravity)", alternatives
+`kOmega`, `kOmegaSST`, `kEpsilon`, `RNGkEpsilon`, and the note "SPEC-LIT 143.4: Wilcox (2008) states no buoyancy
+production for the 2006 model, and its omega production gamma (omega/omega_hat) P leaves a G_b term two readings
+(over omega or over the limited omega_hat) that this solver will not choose between (SPEC-LIT 13.4). kOmega,
+kOmegaSST, kEpsilon and RNGkEpsilon carry section 17's G_b"; the fallback is "nothing - a buoyant kOmega2006 run is
+refused". Choosing one reading would be §13.4's invented model (§40.5's `realizableKE` precedent).
+
+**The tests** (T20-TRB-03b): `models::registry::tests::the_name_selects_the_model` and
+`build_coupled_constructs_the_model_the_case_names` gain the two spellings (the second with gravity zeroed, since
+the fixture's `CaseControls::default()` carries Earth gravity); `k_omega_2006_coefficients_are_read_and_beta_is_refused`
+(both routes, the defaults, R2 by both routes); `a_buoyant_k_omega_2006_case_is_refused_by_name` (R1, and the model
+builds with gravity zero); `io::case_chem::tests::the_mixing_kind_of_k_omega_2006_is_omega`;
+`common::tests::driver_for_points_k_omega_2006_at_the_coupled_drivers`; `ofgpu-lowmach`'s
+`a_k_omega_2006_jsonc_case_runs` (the TRB-02 fixture with `kOmega2006`, 3 iterations, finite `k`, `omega` and `nut`,
+`nut` max > 0, and the same case with gravity `[0, 0, -9.81]` refused by R1) and the reserved-name and rigid-body
+refusal lists; `ofgpu-k-omega`'s `a_k_omega_2006_case_is_refused_with_the_driver_that_runs_it`; and the ignored
+`validate_gates::pipe::tests::kw06_pipe_run_matches_the_oracle` below.
+
+**The device against the oracle (VAL-22c).** Recipe (§143.5's, D13): scratch copies of `cases/pipeTurb576.jsonc` and
+`cases/pipeTurb2358.jsonc` with ONLY `"model": "kOmega2006"`, `"cells": [40, 1, 4]`, `"expansion":
+0.00306719135840698` (`pipe.rs::expansion(0)`) and `endTime` 12000 or 16000 edited (SST's level-0 counts), run by
+`ofgpu-lowmach <copy> -iters 12000|16000 -writeEvery 1000`, then
+`OFGPU_PIPE_CASE=<copy> OFGPU_PIPE_META=re_tau,0,seconds,f64,commit cargo test --release --bin ofgpu-validate
+kw06_pipe_run_matches_the_oracle -- --ignored --nocapture`. The test asserts the lowered case names `kOmega2006`,
+reads the run through `record_pipe`'s reading (now one test-module helper; `record_pipe`'s printed line is unchanged),
+solves `rans1d::solve(.., Model::Wilcox2006, Controls::for_model(Model::Wilcox2006))` on the same cells and asserts
+`|U_b/U_b,oracle - 1| <= 1e-4` and `|f/f_oracle - 1| <= 1e-4` (`ORACLE_TOL`, class P, f64). The band errors, `change`
+and `spread` are printed, not gated. Measured on 2026-12-19, f64, at `539374e` plus this unit's tree, RTX 5070 Ti
+(shared):
+
+```
+KW06 re_tau 576.69 level 0 n 40 iterations 12000 | u_b dev 6.145032205 oracle 6.145030541 rel 2.708e-7 | f dev 0.025908668 oracle 0.025908670 rel 9.401e-8 | change 0.000e0 spread 0.000e0 seconds 99.3 | bands Prandtl +0.46 % Blasius -2.30 % log law 0.895 over 9 cells defect -5.2 % (143.2's 640-cell row: +3.44 % / +0.11 % / 1.134 / -5.2 %) | oracle sweeps 96 | f64 build at 539374e
+KW06 re_tau 2358 level 0 n 40 iterations 16000 | u_b dev 31.276067084 oracle 31.276064598 rel 7.948e-8 | f dev 0.016721363 oracle 0.016721367 rel 2.374e-7 | change 0.000e0 spread 0.000e0 seconds 136.8 | bands Prandtl -7.19 % Blasius -5.29 % log law 0.724 over 17 cells defect -11.8 % (143.2's 640-cell row: -0.60 % / +0.17 % / 1.179 / -11.8 %) | oracle sweeps 88 | f64 build at 539374e
+```
+
+Both rows hold: the device's `U_b` and `f` are within 2.7e-7 and 2.4e-7 of the oracle's on the same 40 cells, against
+`ORACLE_TOL` 1e-4. `change` is 0 between the last two writes (1000 iterations apart) at both `Re_tau`: every
+written `U` value agrees in all six significant digits the test reads (one unit in the last digit is 1.3e-6 of
+`u_axis` at 576.69 and 2.8e-6 at 2358), so the runs had stopped moving at that resolution and no rerun at 1.5x was
+made; the two agreements above are measured at the same resolution. The
+band errors are level 0's (40 cells, `f` against Prandtl at that level, not an extrapolate), printed beside §143.2's
+640-cell row (whose Prandtl column is against `f_ext`); they are a record, not a gate and not a grid study. The
+seconds are wall-clock on a card shared with another job and are not part of any comparison.
+
+**Smoke** (record, claim nothing): `cases/zpgPlateSST.jsonc` with only `"model": "kOmega2006"`, `ofgpu-lowmach -iters
+50 -check 10`, ran to its budget (`run ended: budget | 50 iterations reached`); the last report line `iter 49 |U| res
+0.0196584 |p| res 1.399e-02 contErr 1.64242e-12`; the written `k`, `omega` and `nut` (26880 cells each) are finite,
+`k` in [9.093e-13, 1.987e-6], `omega` in [16.71, 1.600e7], `nut` in [5.684e-20, 1.778e-9].
+
+**Not claimed.** Levels 1 and 2, a grid study and Gate 131-P rows for this model (the validate section replays
+kOmegaSST only); the single build's pipe check (the runs above are f64); a flat-plate leg; the JSONC
+`physics.turbulence.coeffs` block for this model; buoyancy (R1); and `ofgpu-k-omega` building the model. The level-0
+agreement is the device against the oracle's discretisation of the same equations on the same cells (§143.2's "not
+validation" applies); the band errors are not claimed to close TG0.
 
 ### 143.5 Gate 131-P: TG0's turbulent pipe on the true wedge, kOmegaSST, replayed (VAL-23)
 

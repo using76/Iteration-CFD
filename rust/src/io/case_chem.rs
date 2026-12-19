@@ -661,13 +661,14 @@ impl MixingKind {
             return Some(Self::Strain);
         }
         let Some(name) = model else { return Some(Self::None) };
-        const MODELS: [RasModel; 10] = [
+        const MODELS: [RasModel; 11] = [
             RasModel::Laminar,
             RasModel::KEpsilon,
             RasModel::LaunderSharmaKE,
             RasModel::RealizableKE,
             RasModel::RNGkEpsilon,
             RasModel::KOmega,
+            RasModel::KOmega2006,
             RasModel::KOmegaSST,
             RasModel::KOmegaSstLM,
             RasModel::KOmegaSstGamma,
@@ -2973,5 +2974,15 @@ mod tests {
         let (ea, eb) = bx(2.0, 3.0);
         x.regions = vec![LoweredSpeciesRegion { entry: 0, min: ea, max: eb, y: vec![0.1, 0.0] }];
         refuses15(x.apply_regions(&hm, &mut raws), "species.regions[0].box");
+    }
+
+    /// SPEC-LIT 143.4 (T20-TRB-03b, D10): kOmega2006 is an omega-family
+    /// model, so a mixing-limited species case reads `beta* omega` from it.
+    #[test]
+    fn the_mixing_kind_of_k_omega_2006_is_omega() {
+        assert_eq!(
+            MixingKind::of_model(Some(TurbulenceKind::Ras), Some("kOmega2006")),
+            Some(MixingKind::Omega)
+        );
     }
 }

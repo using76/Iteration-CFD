@@ -1064,6 +1064,10 @@ pub fn driver_for(m: RasModel) -> &'static str {
         // coupled drivers are where it is reachable.
         RasModel::LaunderSharmaKE => "ofgpu-buoyant or ofgpu-lowmach",
         RasModel::KOmega => "ofgpu-k-omega",
+        // SPEC-LIT 143.4 (T20-TRB-03b D8): Wilcox 2006 is built only through
+        // `build_coupled`, and refused there in a case with gravity (it has
+        // no G_b). `ofgpu-k-omega` builds the 1988 `KOmega` alone.
+        RasModel::KOmega2006 => "ofgpu-lowmach or ofgpu-buoyant, with gravity (0 0 0) (SPEC-LIT 143.4)",
         // SST is built only where SPEC-LIT 6.6's wall distance is computed:
         // `KOmegaSst::new` takes it and checks its length, `build_coupled`
         // computes it, and `ofgpu-k-omega` does neither.
@@ -1435,5 +1439,14 @@ mod tests {
         let d = driver_for(RasModel::SpalartAllmaras);
         assert!(d.contains("ofgpu-lowmach") && d.contains("ofgpu-sa"), "{d}");
         assert_eq!(driver_for(RasModel::HybridSa), "ofgpu-sa");
+    }
+
+    /// SPEC-LIT 143.4 (T20-TRB-03b, D8): kOmega2006 is built only through
+    /// `build_coupled`, so `driver_for` names the coupled drivers.
+    #[test]
+    fn driver_for_points_k_omega_2006_at_the_coupled_drivers() {
+        let d = driver_for(RasModel::KOmega2006);
+        assert!(d.contains("ofgpu-lowmach") && d.contains("ofgpu-buoyant") && d.contains("143.4"), "{d}");
+        assert!(!d.contains("ofgpu-k-omega"), "{d}");
     }
 }

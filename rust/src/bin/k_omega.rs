@@ -785,6 +785,36 @@ mod k_omega_tests {
         assert!(msg.contains("9.81"), "the error must quote what the case said: {msg}");
     }
 
+    /// T-B6 (T20-TRB-03b, SPEC-LIT 143.4): this driver builds only the 1988
+    /// `KOmega`; a case naming kOmega2006 is refused with the drivers that
+    /// build it.
+    #[test]
+    fn a_k_omega_2006_case_is_refused_with_the_driver_that_runs_it() {
+        if ofgpu::Gpu::new(0).is_err() {
+            return;
+        }
+        let case = channel("kw06");
+        apply(
+            &case,
+            &Knob {
+                label: "RAS/model",
+                file: "constant/momentumTransport",
+                from: "    model           kOmega;",
+                to: "    model           kOmega2006;",
+                pre: NO_PRE,
+            },
+            true,
+        );
+        let args = argv(&[case.to_string_lossy().as_ref(), "-iters", "2"]);
+        let o = parse(&args).expect("parses");
+        let e = match run(&o) {
+            Ok(_) => panic!("ofgpu-k-omega must refuse kOmega2006"),
+            Err(e) => e.to_string(),
+        };
+        println!("T-B6: {e}");
+        assert!(e.contains("kOmega2006") && e.contains("ofgpu-lowmach"), "{e}");
+    }
+
     /// SPEC-LIT 13.4, found BY the pair test above rather than by the audit
     /// that prompted it.
     ///

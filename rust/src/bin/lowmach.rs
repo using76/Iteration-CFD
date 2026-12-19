@@ -8068,6 +8068,7 @@ mod lowmach_tests {
         }
         for model in [
             RasModel::LaunderSharmaKE,
+            RasModel::KOmega2006,
             RasModel::KOmegaSstLM,
             RasModel::KOmegaSstGamma,
             RasModel::SpalartAllmaras,
@@ -8537,12 +8538,15 @@ mod lowmach_tests {
                 r#""nuTilda": 0.7"#,
                 SA_SOLVER,
             ),
-            "LM" | "GM" => {
+            "LM" | "GM" | "KW06" => {
                 // Every ReThetat entry sits on its own line, so FX-GM is
-                // FX-LM with those lines dropped.
+                // FX-LM with those lines dropped; "KW06" (T20-TRB-03b) also
+                // drops every gamma line and names kOmega2006.
                 let strip = |s: &str| -> String {
+                    let s = if model == "KW06" { s.replace(r#" "gamma": 1,"#, "") } else { s.to_string() };
                     s.lines()
                         .filter(|l| model == "LM" || !l.contains("\"ReThetat\""))
+                        .filter(|l| model != "KW06" || !l.contains("\"gamma\""))
                         .collect::<Vec<_>>()
                         .join("\n")
                 };
@@ -8550,8 +8554,10 @@ mod lowmach_tests {
                     "5e-6",
                     if model == "LM" {
                         r#""model": "kOmegaSSTLM", "wallFunctions": { "kappa": 0.41, "E": 9.8 }, "wallTreatment": "standard""#
-                    } else {
+                    } else if model == "GM" {
                         r#""model": "kOmegaSSTGamma", "wallFunctions": { "kappa": 0.41, "E": 9.8 }, "wallTreatment": "standard""#
+                    } else {
+                        r#""model": "kOmega2006", "wallFunctions": { "kappa": 0.41, "E": 9.8 }, "wallTreatment": "standard""#
                     },
                     strip(lm_inlet),
                     strip(lm_open),
@@ -8765,6 +8771,39 @@ mod lowmach_tests {
         assert!(max > 0.99 as Scalar, "gamma max {max:e}");
     }
 
+    /// T-B5 (T20-TRB-03b, SPEC-LIT 143.4): a JSONC case naming kOmega2006
+    /// runs and writes finite k, omega and nut; the same case with gravity is
+    /// refused by name (R1).
+    #[test]
+    fn a_k_omega_2006_jsonc_case_runs() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let text = trb02_case_text("KW06");
+        let case = run_case_text(&text, "trb03b_b5", &["-iters", "3", "-check", "100"]);
+        let max = |v: &[Scalar]| v.iter().fold(Scalar::NEG_INFINITY, |a, &b| a.max(b));
+        for name in ["k", "omega", "nut"] {
+            let f = trb02_written(&case, name, 48);
+            assert!(f.iter().all(|x| x.is_finite()), "{name} is not finite");
+            println!("T-B5: written {name} max {:e}", max(&f));
+        }
+        let nut = trb02_written(&case, "nut", 48);
+        assert!(max(&nut) > 0.0 as Scalar, "nut max {:e}", max(&nut));
+
+        let buoyant = text.replace(r#""gravity": [0, 0, 0]"#, r#""gravity": [0, 0, -9.81]"#);
+        assert_ne!(buoyant, text);
+        let path = scratch_dir("trb03b_b5g").join("case.jsonc");
+        std::fs::write(&path, &buoyant).expect("write case");
+        let o = parse(&argv(&[path.to_string_lossy().as_ref(), "-iters", "3", "-check", "100"]))
+            .expect("parse");
+        let e = match run(&o) {
+            Ok(_) => panic!("a buoyant kOmega2006 case must be refused"),
+            Err(e) => e.to_string(),
+        };
+        println!("T-B5 R1: {e}");
+        assert!(e.contains("kOmega2006") && e.contains("143.4") && e.contains("kOmegaSST"), "{e}");
+    }
+
     /// T-C4 (T20-TRB-02a D6, R4): an SA JSONC case whose wall takes the
     /// standard row's nutkWallFunction is refused by name.
     #[test]
@@ -8798,6 +8837,7 @@ mod lowmach_tests {
             RasModel::RealizableKE,
             RasModel::RNGkEpsilon,
             RasModel::KOmega,
+            RasModel::KOmega2006,
             RasModel::KOmegaSST,
             RasModel::HybridSst,
             RasModel::KOmegaSstLM,

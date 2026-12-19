@@ -53,8 +53,8 @@ use crate::io::dict::FoamDict;
 use crate::les::{BaseDelta, DeltaSpec, SmoothSpec};
 use crate::mesh::{GpuMesh, HostMesh};
 use crate::models::coupled::{
-    BuoyancySettings, CoupledKEpsilon, CoupledKOmega, CoupledKOmegaSst, CoupledLaminar,
-    CoupledLaunderSharmaKE, CoupledLes, CoupledRealizableKe, CoupledRngKe,
+    BuoyancySettings, CoupledKEpsilon, CoupledKOmega, CoupledKOmega2006, CoupledKOmegaSst,
+    CoupledLaminar, CoupledLaunderSharmaKE, CoupledLes, CoupledRealizableKe, CoupledRngKe,
     CoupledSpalartAllmaras, CoupledTurbulence,
 };
 use crate::models::des::{DesBranch, DesCoeffs, HybridBackground, HybridDelta};
@@ -63,8 +63,9 @@ use crate::models::menter_gamma::{GammaControls, GammaCoeffs, MenterGamma};
 use crate::models::spalart_allmaras::{SaCoeffs, SaVariant};
 use crate::models::transition::{LangtryMenter, LmCoeffs, LmControls};
 use crate::models::{
-    KEpsilon, KEpsilonCoeffs, KOmega, KOmegaCoeffs, KOmegaSst, KOmegaSstCoeffs, LaunderSharmaKE,
-    RealizableKe, RealizableKeCoeffs, RngKe, RngKeCoeffs, SpalartAllmaras,
+    KEpsilon, KEpsilonCoeffs, KOmega, KOmega2006, KOmega2006Coeffs, KOmegaCoeffs, KOmegaSst,
+    KOmegaSstCoeffs, LaunderSharmaKE, RealizableKe, RealizableKeCoeffs, RngKe, RngKeCoeffs,
+    SpalartAllmaras,
 };
 use crate::turbulence::C3Mode;
 use crate::{Label, Scalar, Vec3};
@@ -98,6 +99,11 @@ pub enum RasModel {
     RNGkEpsilon,
     /// Wilcox k-omega, the 1988 form - SPEC-LIT §6.2.
     KOmega,
+    /// Wilcox k-omega, the 2006 revision - SPEC-LIT §143.3, §143.4: the
+    /// stress limiter, `f_beta` and the cross-diffusion on 1988's two
+    /// fields. Built only through [`build_coupled`], and refused in a case
+    /// with gravity ([`refuse_k_omega_2006_buoyancy`] says why).
+    KOmega2006,
     /// Menter k-omega SST, the 2003 revision - SPEC-LIT §6.3. Needs the wall
     /// distance of §6.6, which a driver must compute before constructing it.
     KOmegaSST,
@@ -161,6 +167,7 @@ impl RasModel {
             Self::RealizableKE => "realizableKE",
             Self::RNGkEpsilon => "RNGkEpsilon",
             Self::KOmega => "kOmega",
+            Self::KOmega2006 => "kOmega2006",
             Self::KOmegaSST => "kOmegaSST",
             Self::KOmegaSstLM => "kOmegaSSTLM",
             Self::KOmegaSstGamma => "kOmegaSSTGamma",
@@ -191,6 +198,7 @@ impl RasModel {
             Self::RealizableKE => Some("epsilon"),
             Self::RNGkEpsilon => Some("epsilon"),
             Self::KOmega => Some("omega"),
+            Self::KOmega2006 => Some("omega"),
             Self::KOmegaSST => Some("omega"),
             // The transition model transports FOUR fields and `omega` is
             // still the dissipation variable among them - `gamma` and
@@ -236,7 +244,7 @@ impl RasModel {
             | Self::LaunderSharmaKE
             | Self::RealizableKE
             | Self::RNGkEpsilon => &["k", "epsilon"],
-            Self::KOmega | Self::KOmegaSST | Self::HybridSst => &["k", "omega"],
+            Self::KOmega | Self::KOmega2006 | Self::KOmegaSST | Self::HybridSst => &["k", "omega"],
             // SPEC-LIT §89.1. The order is the order they are solved in.
             Self::KOmegaSstLM => &["k", "omega", "gamma", "ReThetat"],
             // SPEC-LIT §91.1. Same rule, one field fewer.
@@ -262,6 +270,8 @@ const REGISTRY: &[(&str, RasModel)] = &[
     ("RNGKEpsilon", RasModel::RNGkEpsilon),
     ("kOmega", RasModel::KOmega),
     ("KOmega", RasModel::KOmega),
+    ("kOmega2006", RasModel::KOmega2006),
+    ("KOmega2006", RasModel::KOmega2006),
     ("kOmegaSST", RasModel::KOmegaSST),
     ("kOmegaSSTLM", RasModel::KOmegaSstLM),
     ("kOmegaSSTGamma", RasModel::KOmegaSstGamma),
@@ -422,6 +432,7 @@ pub fn available_models() -> Vec<&'static str> {
         "realizableKE",
         "RNGkEpsilon",
         "kOmega",
+        "kOmega2006",
         "kOmegaSST",
         "kOmegaSSTLM",
         "kOmegaSSTGamma",
@@ -2086,6 +2097,69 @@ pub fn refuse_realizable_ke_buoyancy(c: &CaseControls) -> Result<()> {
     )
 }
 
+// ==========================================================================
+//  §143.4 - Wilcox 2006's coefficients, and the 1988 entry it does NOT read
+// ==========================================================================
+
+/// Every key `kOmega2006` reads out of `RAS { ... }` (SPEC-LIT 143.3's
+/// table; the last three as in [`REALIZABLE_KE_KEYS`]).
+const KOMEGA_2006_KEYS: &[&str] = &[
+    "betaStar", "beta0", "gamma", "alphaK", "alphaOmega", "sigmaDo", "Clim", "kappa", "E",
+    "nutMaxCoeff",
+];
+
+/// SPEC-LIT §143.4: 1988's constant `beta` would be read into nothing under
+/// the 2006 model, whose omega sink coefficient is `beta_0 f_beta` per cell -
+/// §40.6's rule, refused by name.
+const KOMEGA_2006_INERT: &[(&str, &str)] = &[(
+    "beta",
+    "kOmega2006 has no constant beta: its omega sink is beta_0 f_beta, with \
+     f_beta = (1 + 85 chi)/(1 + 100 chi) computed per cell (SPEC-LIT 143.3). Set beta0 to \
+     move beta_0, or run `kOmega`, whose beta IS a constant",
+)];
+
+/// SPEC-LIT §143.4: the 2006 coefficients from the case, with D2's names
+/// (`betaStar`, `beta0`, `gamma`, `alphaK`, `alphaOmega`, `sigmaDo`, `Clim`),
+/// after refusing 1988's `beta` by name. `f_beta_num`/`f_beta_den` define
+/// `f_beta` itself and keep their defaults.
+pub fn k_omega_2006_coeffs(c: &CaseControls) -> Result<KOmega2006Coeffs> {
+    refuse_inert_coefficients(c, "kOmega2006", KOMEGA_2006_KEYS, KOMEGA_2006_INERT)?;
+    let d = KOmega2006Coeffs::default();
+    Ok(KOmega2006Coeffs {
+        beta_star: model_coeff(c, "betaStar", d.beta_star),
+        beta_0: model_coeff(c, "beta0", d.beta_0),
+        gamma: model_coeff(c, "gamma", d.gamma),
+        sigma_k: model_coeff(c, "alphaK", d.sigma_k),
+        sigma_w: model_coeff(c, "alphaOmega", d.sigma_w),
+        sigma_do: model_coeff(c, "sigmaDo", d.sigma_do),
+        c_lim: model_coeff(c, "Clim", d.c_lim),
+        ..d
+    })
+}
+
+/// SPEC-LIT §143.4 (T20-TRB-03b D7): `kOmega2006` in a case with gravity is
+/// refused by name rather than run with `G_b` silently at zero, or with a
+/// `G_b` this solver chose. Wilcox (2008) states no buoyancy production for
+/// the 2006 model, and its omega production `gamma (omega/omega_hat) P`
+/// leaves a `G_b` term two readings; choosing one would be §13.4's invented
+/// model (§40.5's `realizableKE` precedent).
+pub fn refuse_k_omega_2006_buoyancy(c: &CaseControls) -> Result<()> {
+    if !c.buoyancy.is_active() {
+        return Ok(());
+    }
+    unsupported_note::<()>(
+        "momentumTransport/RAS/model (`kOmega2006` in a case with gravity)",
+        "kOmega2006",
+        &["kOmega", "kOmegaSST", "kEpsilon", "RNGkEpsilon"],
+        "SPEC-LIT 143.4: Wilcox (2008) states no buoyancy production for the 2006 model, and \
+         its omega production gamma (omega/omega_hat) P leaves a G_b term two readings (over \
+         omega or over the limited omega_hat) that this solver will not choose between \
+         (SPEC-LIT 13.4). kOmega, kOmegaSST, kEpsilon and RNGkEpsilon carry section 17's G_b",
+        "nothing - a buoyant kOmega2006 run is refused",
+        (),
+    )
+}
+
 /// Build the turbulence closure a coupled solver (`ofgpu-buoyant`,
 /// `ofgpu-lowmach`) drives, from the case's own `constant/momentumTransport` -
 /// SPEC-LIT §30.2.
@@ -2218,6 +2292,19 @@ pub fn build_coupled<'m>(
                 model.freeze_nut(gpu)?;
             }
             Ok(Box::new(CoupledKOmega::new(model, buoy)))
+        }
+
+        // SPEC-LIT §143.4. `buoy` is refused rather than ignored, as for
+        // `realizableKE`: Wilcox (2008) states no G_b for the 2006 model.
+        RasModel::KOmega2006 => {
+            refuse_k_omega_2006_buoyancy(cc)?;
+            let coeffs = k_omega_2006_coeffs(cc)?;
+            let mut model =
+                KOmega2006::new(gpu, hm, mesh, coeffs, cc.turb, wall, wall_faces, roughness)?;
+            if !selection.active {
+                model.freeze_nut(gpu)?;
+            }
+            Ok(Box::new(CoupledKOmega2006::new(model)))
         }
 
         RasModel::KOmegaSST => {
@@ -3798,6 +3885,18 @@ mod tests {
                 .map(|s| s.model),
             Some(RasModel::KOmega)
         );
+        // SPEC-LIT 143.4 (T20-TRB-03b): Wilcox 2006 by name and by alias,
+        // in the menu and in the registry.
+        for name in ["kOmega2006", "KOmega2006"] {
+            let s = select_turbulence_model(&case(&format!("RAS {{ model {name}; }}")))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(s.model, RasModel::KOmega2006, "{name}");
+            assert_eq!(s.model.name(), "kOmega2006");
+            assert_eq!(s.model.dissipation_field(), Some("omega"));
+            assert_eq!(s.model.transported_fields(), &["k", "omega"]);
+            assert!(REGISTRY.iter().any(|(n, _)| *n == name), "{name}");
+        }
+        assert!(available_models().contains(&"kOmega2006"));
     }
 
     /// The whole point of the registry. These used to run standard k-epsilon
@@ -3974,6 +4073,89 @@ mod tests {
 
         // RNG in the same case is fine.
         assert!(rng_ke_coeffs(&cc).is_ok());
+    }
+
+    /// SPEC-LIT 143.4 (T20-TRB-03b, D2, R2): the 2006 coefficients a case
+    /// writes reach the struct by both routes, the absent ones keep the
+    /// oracle's defaults, and 1988's `beta` is refused by name.
+    #[test]
+    fn k_omega_2006_coefficients_are_read_and_beta_is_refused() {
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        crate::io::contract::reset_warnings();
+
+        let d = crate::models::KOmega2006Coeffs::default();
+        let c = k_omega_2006_coeffs(&case(
+            "RAS { model kOmega2006; beta0 0.075; Clim 0.9; sigmaDo 0.1; alphaK 0.5; }",
+        ))
+        .expect("reads");
+        assert_eq!(c.beta_0, 0.075 as Scalar);
+        assert_eq!(c.c_lim, 0.9 as Scalar);
+        assert_eq!(c.sigma_do, 0.1 as Scalar);
+        assert_eq!(c.sigma_k, 0.5 as Scalar);
+        assert_eq!(c.beta_star, d.beta_star, "betaStar keeps its default");
+        assert_eq!(c.gamma, d.gamma, "gamma keeps its default");
+        assert_eq!(c.sigma_w, d.sigma_w, "alphaOmega keeps its default");
+        assert_eq!((c.f_beta_num, c.f_beta_den), (85.0, 100.0), "f_beta is fixed");
+        assert_eq!(k_omega_2006_coeffs(&case("RAS { model kOmega2006; }")).expect("reads"), d);
+
+        let c = k_omega_2006_coeffs(&case(
+            "RAS { model kOmega2006; kOmega2006Coeffs { betaStar 0.1; gamma 0.5; alphaOmega 0.6; } }",
+        ))
+        .expect("reads");
+        assert_eq!(c.beta_star, 0.1 as Scalar);
+        assert_eq!(c.gamma, 0.5 as Scalar);
+        assert_eq!(c.sigma_w, 0.6 as Scalar);
+
+        for src in [
+            "RAS { model kOmega2006; beta 0.072; }",
+            "RAS { model kOmega2006; kOmega2006Coeffs { beta 0.072; } }",
+        ] {
+            let e = k_omega_2006_coeffs(&case(src))
+                .expect_err("1988's beta must not be read and discarded");
+            let m = e.to_string();
+            println!("R2: {m}");
+            assert!(m.contains("beta") && m.contains("beta0") && m.contains("143.3"), "{m}");
+        }
+    }
+
+    /// SPEC-LIT 143.4 (T20-TRB-03b, D7, R1): a buoyant kOmega2006 case is
+    /// refused by name; with gravity (0 0 0) the model builds.
+    #[test]
+    fn a_buoyant_k_omega_2006_case_is_refused_by_name() -> Result<()> {
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        crate::io::contract::reset_warnings();
+
+        let mut cc = case("RAS { model kOmega2006; }");
+        cc.buoyancy.g = Vec3::ZERO;
+        assert!(refuse_k_omega_2006_buoyancy(&cc).is_ok(), "no gravity, no refusal");
+
+        cc.buoyancy.g = Vec3::new(0.0, 0.0, -9.81);
+        assert!(cc.buoyancy.is_active(), "the knob must reach the controls");
+        let e = refuse_k_omega_2006_buoyancy(&cc)
+            .expect_err("a buoyant kOmega2006 run must be refused");
+        let m = e.to_string();
+        println!("R1: {m}");
+        assert!(m.contains("kOmega2006") && m.contains("143.4") && m.contains("kOmegaSST"), "{m}");
+
+        let Some(gpu) = gpu() else {
+            return Ok(());
+        };
+        let hm = wall_box();
+        let mesh = crate::mesh::GpuMesh::upload(&gpu, &hm)?;
+        let no_walls = crate::field_setup::WallFaces::none(hm.n_boundary_faces);
+        let no_roughness = crate::field_setup::NutRoughness::none(hm.n_boundary_faces);
+        let selection = select_turbulence_model(&cc)?;
+        let e = match build_coupled(&gpu, &hm, &mesh, &cc, &selection, &no_walls, &no_roughness) {
+            Ok(_) => panic!("build_coupled must refuse a buoyant kOmega2006"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("kOmega2006") && e.contains("143.4"), "{e}");
+        cc.buoyancy.g = Vec3::ZERO;
+        let turb = build_coupled(&gpu, &hm, &mesh, &cc, &selection, &no_walls, &no_roughness)?;
+        assert_eq!(turb.name(), "kOmega2006");
+        Ok(())
     }
 
     #[test]
@@ -4349,8 +4531,15 @@ mod tests {
             ("RAS { model kEpsilon; }", "kEpsilon"),
             ("RAS { model kOmega; }", "kOmega"),
             ("RAS { model kOmegaSST; }", "kOmegaSST"),
+            ("RAS { model kOmega2006; }", "kOmega2006"),
+            ("RAS { model KOmega2006; }", "kOmega2006"),
         ] {
-            let cc = case(src);
+            let mut cc = case(src);
+            // `case` carries Earth gravity (`BuoyancyCoeffs::default()`), and
+            // kOmega2006 refuses a buoyant case (SPEC-LIT 143.4, R1).
+            if want_name == "kOmega2006" {
+                cc.buoyancy.g = crate::Vec3::ZERO;
+            }
             let selection = select_turbulence_model(&cc)?;
             let turb =
                 build_coupled(&gpu, &hm, &mesh, &cc, &selection, &no_walls, &no_roughness)?;

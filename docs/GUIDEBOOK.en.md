@@ -784,6 +784,7 @@ The code decides which binary a model name means. `driver_for` in
 | `kEpsilon`, `RealizableKE`, `RNGkEpsilon` | `ofgpu-k-epsilon` |
 | `LaunderSharmaKE` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 | `kOmega` | `ofgpu-k-omega` |
+| `kOmega2006` | `ofgpu-lowmach` or `ofgpu-buoyant` (gravity 0) |
 | `kOmegaSST` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 | `kOmegaSSTLM`, `kOmegaSSTGamma` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 
@@ -798,6 +799,15 @@ distance (SPEC-LIT §6.6). `KOmegaSst::new` takes it as a required argument,
 `build_coupled` computes it before constructing the model, and
 `ofgpu-k-omega` never computes one — so SST is reachable only through
 `ofgpu-buoyant` and `ofgpu-lowmach`.
+
+`kOmega2006` (Wilcox 2006, SPEC-LIT §143.3-§143.4) is likewise built only
+through `build_coupled`, so it runs in `ofgpu-lowmach` and `ofgpu-buoyant`.
+`ofgpu-k-omega` builds only the 1988 `KOmega` and refuses this name, pointing
+at those two drivers. Wilcox (2008) states no buoyancy production for the 2006
+model, so a case with gravity is refused by name (§143.4) — in `ofgpu-buoyant`
+it runs only with gravity `(0 0 0)`. On the level-0 pipe (40 radial cells) the
+device's U_b and f agree with the 1-D oracle on the same cells to within 3e-7
+relative (Re_tau 576.69 and 2358, §143.4).
 
 ### When the turbulence-only drivers are the right tool
 
