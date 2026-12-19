@@ -785,7 +785,7 @@ The code decides which binary a model name means. `driver_for` in
 | `LaunderSharmaKE` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 | `kOmega` | `ofgpu-k-omega` |
 | `kOmega2006` | `ofgpu-lowmach` or `ofgpu-buoyant` (gravity 0) |
-| LES (Smagorinsky, WALE, Deardorff, Vreman, Sigma) | ofgpu-buoyant or ofgpu-lowmach |
+| LES (Smagorinsky, WALE, Deardorff, Vreman, Sigma, kEqn) | ofgpu-buoyant or ofgpu-lowmach |
 | `kOmegaSST` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 | `kOmegaSSTLM`, `kOmegaSSTGamma` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 
@@ -809,6 +809,11 @@ model, so a case with gravity is refused by name (§143.4) — in `ofgpu-buoyant
 it runs only with gravity `(0 0 0)`. On the level-0 pipe (40 radial cells) the
 device's U_b and f agree with the 1-D oracle on the same cells to within 3e-7
 relative (Re_tau 576.69 and 2358, §143.4).
+
+LES `kEqn` (SPEC-LIT §162.4-§162.5) transports the subgrid kinetic energy `k`,
+so it needs `initial.k` in a JSONC case (or `0/k` in a case directory); a wall
+rule that states no `k` gets `fixedValue 0` under `lowRe` and `zeroGradient`
+otherwise, and there is no subgrid buoyancy term.
 
 ### When the turbulence-only drivers are the right tool
 

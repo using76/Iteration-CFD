@@ -1327,16 +1327,21 @@ struct InitialFields {
     extra: Vec<(&'static str, RawScalarField)>,
 }
 
-/// SPEC-LIT §58.1 (T20-TRB-02a D1): the fields `model` transports beyond `k`
-/// and its dissipation field, in `transported_fields()` order.
-fn extra_transported_fields(model: RasModel) -> Vec<&'static str> {
-    let diss = model.dissipation_field();
-    model
-        .transported_fields()
+/// SPEC-LIT §58.1 (T20-TRB-02a D1): the fields of `transported` (a
+/// selection's `transported_fields()`, SPEC-LIT §162.5) beyond `k` and the
+/// dissipation field `diss`, in that order.
+fn extra_transported_fields(transported: &[&'static str], diss: Option<&str>) -> Vec<&'static str> {
+    transported
         .iter()
         .copied()
         .filter(|n| *n != "k" && Some(*n) != diss)
         .collect()
+}
+
+/// Whether `sel` is LES kEqn (SPEC-LIT §162.4).
+fn keqn_selected(sel: &ofgpu::models::TurbulenceSelection) -> bool {
+    sel.model == RasModel::Les
+        && sel.les.as_ref().is_some_and(|l| l.model == ofgpu::models::les::LesModel::KEqn)
 }
 
 /// R3 (T20-TRB-02a): why a transported field the JSONC case does not state
@@ -1363,7 +1368,9 @@ fn unstated_field_reason(name: &str) -> &'static str {
 /// present) from either case format - the same duality
 /// [`common::load_case`] already gives the mesh and controls through.
 ///
-/// `model` is whichever model [`select_turbulence_model`] already chose.
+/// `sel` is whatever [`select_turbulence_model`] already chose; its
+/// `transported_fields()` is the list read (SPEC-LIT §162.5: `k` under LES
+/// kEqn, which `RasModel::Les` alone cannot say).
 /// Its `dissipation_field()` (SPEC-LIT §30.2: `Some("epsilon")` for
 /// k-epsilon, `Some("omega")` for k-omega/SST, `None` for laminar/LES/SA)
 /// fills `k`/`diss` as it always did, and the rest of its
@@ -1371,8 +1378,10 @@ fn unstated_field_reason(name: &str) -> &'static str {
 fn load_initial_fields(
     case_path: &Path,
     hm: &HostMesh,
-    model: RasModel,
+    sel: &ofgpu::models::TurbulenceSelection,
 ) -> Result<(InitialFields, Option<ofgpu::io::case_json::LoweredCase>)> {
+    let model = sel.model;
+    let transported = sel.transported_fields();
     let diss_name = model.dissipation_field();
     let model_name = model.name();
     if common::is_json_case(case_path) {
@@ -1391,13 +1400,26 @@ fn load_initial_fields(
             Some("epsilon") => (Some(need("k", &lowered.k_field)?), Some(need("epsilon", &lowered.epsilon_field)?)),
             Some("omega") => (Some(need("k", &lowered.k_field)?), Some(need("omega", &lowered.omega_field)?)),
             Some(other) => unreachable!("RasModel::dissipation_field only names epsilon/omega, got {other}"),
+            // SPEC-LIT §162.5 (R-K1): LES kEqn's k, with no dissipation field.
+            None if transported.contains(&"k") => {
+                let k = lowered.k_field.as_ref().map(|x| x.to_raw(hm.n_cells)).ok_or_else(|| {
+                    Error::Config(
+                        "ofgpu-lowmach needs `initial.k`: kEqn transports k, the subgrid kinetic \
+                         energy (SPEC-LIT 162.4), and a field this case does not state would \
+                         start at zero - nu_t = C_k Delta sqrt(k) is then zero and k is never \
+                         produced, the model's absorbing state; state its start value"
+                            .to_string(),
+                    )
+                })?;
+                (Some(k), None)
+            }
             None => (None, None),
         };
         // SPEC-LIT §58.1 (T20-TRB-02a D1, D2): every other field the model
         // transports, refused by name (R3) when the case does not state it -
         // there is no case-independent start value.
         let mut extra = Vec::new();
-        for name in extra_transported_fields(model) {
+        for name in extra_transported_fields(transported, diss_name) {
             let f = lowered.turbulence_field(name).ok_or_else(|| {
                 Error::Config(format!(
                     "ofgpu-lowmach needs `initial.{name}`: {model_name} transports {name} \
@@ -1439,7 +1461,7 @@ fn load_initial_fields(
         // for the k-epsilon and k-omega families exactly `k` and the
         // dissipation field, in the order this list always had.
         let mut required = vec!["U", "p", "T"];
-        required.extend_from_slice(model.transported_fields());
+        required.extend_from_slice(transported);
         for name in &required {
             if !t_dir.join(name).exists() {
                 return Err(Error::Config(format!(
@@ -1449,9 +1471,10 @@ fn load_initial_fields(
                 )));
             }
         }
-        let mut k = match diss_name {
-            Some(_) => Some(read_scalar_field(&t_dir.join("k"), hm.n_cells)?),
-            None => None,
+        let mut k = if transported.contains(&"k") {
+            Some(read_scalar_field(&t_dir.join("k"), hm.n_cells)?)
+        } else {
+            None
         };
         let mut diss = match diss_name {
             Some(name) => Some(read_scalar_field(&t_dir.join(name), hm.n_cells)?),
@@ -1475,7 +1498,7 @@ fn load_initial_fields(
             validate_wall_rows(&hm.patches, nut.as_mut(), k.as_mut(), eps_slot, omega_slot)?;
         }
         let mut extra = Vec::new();
-        for name in extra_transported_fields(model) {
+        for name in extra_transported_fields(transported, diss_name) {
             extra.push((name, read_scalar_field(&t_dir.join(name), hm.n_cells)?));
         }
         let fields = InitialFields {
@@ -2240,7 +2263,7 @@ fn run(o: &Options) -> Result<RunEnd> {
     // file to find.
     let diss_name: Option<&'static str> = selection.model.dissipation_field();
 
-    let (fields, lowered) = load_initial_fields(&o.case_path, &hm, selection.model)?;
+    let (fields, lowered) = load_initial_fields(&o.case_path, &hm, &selection)?;
     // SPEC-LIT §56.7 (T20-TRB-02a D6): SpalartAllmaras has no `k`, so a
     // k-based nut wall function would keep the first cell's nu_t on the wall.
     if selection.model == RasModel::SpalartAllmaras {
@@ -2250,6 +2273,16 @@ fn run(o: &Options) -> Result<RunEnd> {
             o.case_path.join(find_start_time(&o.case_path)?).join("nut").display().to_string()
         };
         ofgpu::field_setup::refuse_sa_nut_wall_functions(fields.nut.as_ref(), &source)?;
+    }
+    // SPEC-LIT §162.5 (T20-TRB-04b, R-K2): kEqn's subgrid k takes no RAS
+    // k wall function.
+    if let (true, Some(k)) = (keqn_selected(&selection), fields.k.as_ref()) {
+        let source = if lowered.is_some() {
+            "ofgpu-lowmach: patches[] k".to_string()
+        } else {
+            o.case_path.join(find_start_time(&o.case_path)?).join("k").display().to_string()
+        };
+        ofgpu::field_setup::refuse_keqn_k_wall_types(k, &source)?;
     }
     // SPEC-LIT §89.2 / §91.2 (T20-TRB-02b, D11): a JSONC case's transition
     // equations take `numerics` entries by their own names, k's as the
@@ -2839,6 +2872,19 @@ fn run(o: &Options) -> Result<RunEnd> {
              (SPEC-LIT §13.4)",
             turb.name()
         )));
+    }
+    // SPEC-LIT §162.5 (T20-TRB-04b, R-K3): under LES a `k` field is kEqn's
+    // subgrid energy, which §29.3's u_tau does not read.
+    if t_thermal_wall_faces.iter().any(|&on| on)
+        && selection.model == RasModel::Les
+        && find_field(&turb.output_fields(), "k").is_some()
+    {
+        return Err(Error::Config(
+            "T names a thermalWallFunction patch, but kEqn's k is the subgrid energy, not the \
+             turbulence kinetic energy SPEC-LIT §29.3's u_tau = C_mu^{1/4} sqrt(k_P) reads \
+             (SPEC-LIT §13.4)"
+                .to_string(),
+        ));
     }
     energy.set_thermal_wall(&gpu, wall_coeffs_from_case(&cc.wall), &t_thermal_wall_faces)?;
 
@@ -3433,7 +3479,8 @@ fn run(o: &Options) -> Result<RunEnd> {
     // `seed_for`.
     let mut raw_turb: Vec<(&'static str, RawScalarField)> = match diss_name {
         Some(name) => vec![("k", fields.k.clone().unwrap_or_default()), (name, fields.diss.clone().unwrap_or_default())],
-        None => Vec::new(),
+        // SPEC-LIT §162.5: LES kEqn's `k` keeps the case's own patch types.
+        None => fields.k.iter().map(|k| ("k", k.clone())).collect(),
     };
     // SPEC-LIT §58.1 (T20-TRB-02a D1): `nuTilda`, `gamma`, `ReThetat` keep
     // the case's own patch types on the way out.
@@ -4113,9 +4160,11 @@ fn run(o: &Options) -> Result<RunEnd> {
         // velocity directly). `None` here just means the y+ COLUMN below is
         // skipped; the wall heat flux integral above it does not depend on
         // `k` and is reported regardless.
+        // SPEC-LIT §162.5 (T20-TRB-04b, D9): under LES a `k` is kEqn's
+        // subgrid energy, not the k this y+ reads, so the column is skipped.
         let k_internal = match find_field(&turb.output_fields(), "k") {
-            Some(f) => Some(gpu.download(&f.f)?),
-            None => None,
+            Some(f) if selection.model != RasModel::Les => Some(gpu.download(&f.f)?),
+            _ => None,
         };
         let wc = wall_coeffs_from_case(&cc.wall);
         let cmu25 = f64::from(wc.cmu).powf(0.25);
@@ -8707,7 +8756,7 @@ mod lowmach_tests {
     fn load_initial_fields_reads_every_transported_field() {
         let (sa, hm) = trb02_write(&trb02_case_text("SA"), "trb02_c1_sa");
         assert_eq!(hm.n_cells, 48);
-        let (f, _) = load_initial_fields(&sa, &hm, RasModel::SpalartAllmaras).expect("FX-SA loads");
+        let (f, _) = load_initial_fields(&sa, &hm, &sel_of(RasModel::SpalartAllmaras)).expect("FX-SA loads");
         let names: Vec<&str> = f.extra.iter().map(|(n, _)| *n).collect();
         assert_eq!(names, vec!["nuTilda"]);
         let nt = &f.extra[0].1;
@@ -8716,14 +8765,14 @@ mod lowmach_tests {
         assert_eq!(nt.boundary["plate"].type_name, "fixedValue");
 
         let (lm, hm) = trb02_write(&trb02_case_text("LM"), "trb02_c1_lm");
-        let (f, _) = load_initial_fields(&lm, &hm, RasModel::KOmegaSstLM).expect("FX-LM loads");
+        let (f, _) = load_initial_fields(&lm, &hm, &sel_of(RasModel::KOmegaSstLM)).expect("FX-LM loads");
         let names: Vec<&str> = f.extra.iter().map(|(n, _)| *n).collect();
         assert_eq!(names, vec!["gamma", "ReThetat"]);
         assert!(f.extra[0].1.internal.iter().all(|&v| v == 1.0 as Scalar));
         assert!(f.extra[1].1.internal.iter().all(|&v| v == 108.41486914151307 as Scalar));
 
         let (gm, hm) = trb02_write(&trb02_case_text("GM"), "trb02_c1_gm");
-        let (f, _) = load_initial_fields(&gm, &hm, RasModel::KOmegaSstGamma).expect("FX-GM loads");
+        let (f, _) = load_initial_fields(&gm, &hm, &sel_of(RasModel::KOmegaSstGamma)).expect("FX-GM loads");
         let names: Vec<&str> = f.extra.iter().map(|(n, _)| *n).collect();
         assert_eq!(names, vec!["gamma"]);
 
@@ -8732,11 +8781,29 @@ mod lowmach_tests {
             .replace(r#""nuTilda": { "type": "zeroGradient" },"#, "")
             .replace(r#""nuTilda": 3e-5,"#, "");
         let (bare, hm) = trb02_write(&bare, "trb02_c1_bare");
-        let e = match load_initial_fields(&bare, &hm, RasModel::SpalartAllmaras) {
+        let e = match load_initial_fields(&bare, &hm, &sel_of(RasModel::SpalartAllmaras)) {
             Ok(_) => panic!("an SA case without initial.nuTilda must be refused"),
             Err(e) => e.to_string(),
         };
         assert!(e.contains("initial.nuTilda") && e.contains("SpalartAllmaras"), "{e}");
+
+        // T20-TRB-04b (SPEC-LIT 162.5): kEqn's selection lists `k`, which is
+        // read into `k`, with no dissipation field and no extra.
+        let text = les_case_text("kEqn", true);
+        let sel = select_turbulence_model(&lower_text(&text, "trb04b_c1_cc").to_case_controls())
+            .expect("kEqn selects");
+        assert_eq!(sel.transported_fields(), &["k"]);
+        let (keqn, hm) = trb02_write(&text, "trb04b_c1");
+        let (f, _) = load_initial_fields(&keqn, &hm, &sel).expect("kEqn loads");
+        let k = f.k.expect("kEqn reads k");
+        assert!(k.internal.iter().all(|&v| v == 1e-4 as Scalar));
+        assert!(f.diss.is_none() && f.extra.is_empty());
+    }
+
+    /// A selection carrying only `model` - what `load_initial_fields` reads
+    /// for every model but LES.
+    fn sel_of(model: RasModel) -> ofgpu::models::TurbulenceSelection {
+        ofgpu::models::TurbulenceSelection { model, ..ofgpu::models::TurbulenceSelection::laminar() }
     }
 
     /// T-C2 (T20-TRB-02a D1): an SA JSONC case runs on its stated nu~, so the
@@ -8866,6 +8933,86 @@ mod lowmach_tests {
             println!("T-A9 {model}: written nut max {max:e}");
             assert!(nut.iter().all(|v| v.is_finite() && *v >= 0.0), "{model}: nut {nut:?}");
         }
+    }
+
+    /// The refusal `run` gives `text`, as a string.
+    fn refusal_of(text: &str, tag: &str) -> String {
+        let path = scratch_dir(tag).join("case.jsonc");
+        std::fs::write(&path, text).expect("write case");
+        let o = parse(&argv(&[
+            path.to_string_lossy().as_ref(),
+            "-iters", "3", "-endTime", "0.003", "-deltaT", "0.001", "-check", "100",
+        ]))
+        .expect("parse");
+        match run(&o) {
+            Ok(_) => panic!("{tag}: the case must be refused"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    /// T-B9 (T20-TRB-04b, SPEC-LIT 162.5): a JSONC kEqn duct runs 3 steps
+    /// and writes its subgrid `k`, finite, non-negative and not all zero,
+    /// beside a finite, non-negative `nut`.
+    #[test]
+    fn an_les_keqn_jsonc_case_runs_and_writes_k() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let text = les_case_text("kEqn", true);
+        let case = run_case_text(
+            &text,
+            "trb04b_b9",
+            &["-iters", "3", "-endTime", "0.003", "-deltaT", "0.001", "-check", "100"],
+        );
+        let k = trb02_written(&case, "k", 150);
+        let nut = trb02_written(&case, "nut", 150);
+        let min = k.iter().fold(Scalar::INFINITY, |a, &b| a.min(b));
+        let max = k.iter().fold(Scalar::NEG_INFINITY, |a, &b| a.max(b));
+        let nut_max = nut.iter().fold(0.0 as Scalar, |a, &b| a.max(b));
+        println!("T-B9: written k min {min:e} max {max:e}, nut max {nut_max:e}");
+        assert!(k.iter().all(|v| v.is_finite()) && min >= 0.0 && max > 0.0, "k {k:?}");
+        assert!(nut.iter().all(|v| v.is_finite() && *v >= 0.0), "nut {nut:?}");
+    }
+
+    /// T-B9 R-K1: a JSONC kEqn case that states no `initial.k` is refused.
+    #[test]
+    fn an_les_keqn_case_without_initial_k_is_refused() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let text = les_case_text("kEqn", true).replace("\"k\": 1e-4, ", "");
+        assert!(!text.contains("\"k\": 1e-4, "));
+        let e = refusal_of(&text, "trb04b_rk1");
+        println!("R-K1: {e}");
+        assert_eq!(
+            e,
+            "ofgpu-lowmach needs `initial.k`: kEqn transports k, the subgrid kinetic energy \
+             (SPEC-LIT 162.4), and a field this case does not state would start at zero - nu_t = \
+             C_k Delta sqrt(k) is then zero and k is never produced, the model's absorbing state; \
+             state its start value"
+        );
+    }
+
+    /// T-B9 R-K3: under LES a `thermalWallFunction` on T is refused even
+    /// though kEqn has a `k` - it is the subgrid energy, not RAS k.
+    #[test]
+    fn a_thermal_wall_function_under_les_keqn_is_refused() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let text = les_case_text("kEqn", true).replace(
+            "\"T\": { \"type\": \"fixedValue\", \"value\": 373.15 }",
+            "\"T\": { \"type\": \"thermalWallFunction\", \"value\": 373.15 }",
+        );
+        assert!(text.contains("thermalWallFunction"));
+        let e = refusal_of(&text, "trb04b_rk3");
+        println!("R-K3: {e}");
+        assert_eq!(
+            e,
+            "T names a thermalWallFunction patch, but kEqn's k is the subgrid energy, not the \
+             turbulence kinetic energy SPEC-LIT §29.3's u_tau = C_mu^{1/4} sqrt(k_P) reads \
+             (SPEC-LIT §13.4)"
+        );
     }
 
     /// T-C4 (T20-TRB-02a D6, R4): an SA JSONC case whose wall takes the

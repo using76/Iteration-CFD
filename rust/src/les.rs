@@ -22,6 +22,10 @@
 //!     algebraic models whose kernels are in `cuda/les_sgs.cu`, launched
 //!     here, with their f64 host twin in [`twin`]; both cited, not read, as
 //!     SPEC-LIT §162 states them
+//!   Yoshizawa, *Phys. Fluids* 29 (1986) 2152-2164, and Fureby, Tabor,
+//!     Weller & Gosman, *Phys. Fluids* 9 (1997) 1416-1429 - kEqn, whose
+//!     `nu_t` and source kernels are in the same unit and launched here for
+//!     `src/models/les_keqn.rs`; both cited, not read (SPEC-LIT §162.4)
 //!   Tucker, *Applied Mathematical Modelling* 22 (1998) 293-305 - the wall
 //!     distance van Driest damping needs
 //!   ofgpu `SPEC-LIT.md` §16, §6.5 and §162
@@ -509,6 +513,10 @@ pub fn nut_deardorff(
 pub struct LesSgsKernels {
     nut_vreman: CudaFunction,
     nut_sigma: CudaFunction,
+    /// kEqn's `nu_t` and linearised sources (SPEC-LIT §162.4,
+    /// [`crate::models::LesKEqn`]).
+    nut_keqn: CudaFunction,
+    keqn_sources: CudaFunction,
 }
 
 impl LesSgsKernels {
@@ -517,6 +525,8 @@ impl LesSgsKernels {
         Ok(Self {
             nut_vreman: k.func("lesNutVreman")?,
             nut_sigma: k.func("lesNutSigma")?,
+            nut_keqn: k.func("lesKEqnNut")?,
+            keqn_sources: k.func("lesKEqnSources")?,
         })
     }
 }
@@ -585,6 +595,82 @@ pub fn nut_sigma(
     n: usize,
 ) -> Result<()> {
     launch_sgs_nut(gpu, &k.nut_sigma, nut, grad_u, delta, csigma, nut_max, n)
+}
+
+/// `nu_t = min(C_k Delta sqrt(max(k, 0)), nutMax)` - kEqn, SPEC-LIT (162.6).
+#[allow(clippy::too_many_arguments)]
+pub fn nut_keqn(
+    gpu: &Gpu,
+    kern: &LesSgsKernels,
+    nut: &mut DevBuf<Scalar>,
+    k: &DevBuf<Scalar>,
+    delta: &DevBuf<Scalar>,
+    ck: Scalar,
+    nut_max: Scalar,
+    n: usize,
+) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    expect_len(nut, n, "nut")?;
+    expect_len(k, n, "k")?;
+    expect_len(delta, n, "delta")?;
+
+    let nl = n as Label;
+    let f = kern.nut_keqn.clone();
+    unsafe {
+        gpu.stream()
+            .launch_builder(&f)
+            .arg(nut)
+            .arg(k)
+            .arg(delta)
+            .arg(&ck)
+            .arg(&nut_max)
+            .arg(&nl)
+            .launch(cfg_for(n))?;
+    }
+    Ok(())
+}
+
+/// kEqn's linearised sources - SPEC-LIT (162.7)-(162.8): the Patankar sink
+/// `sp = C_e sqrt(max(k, 0))/Delta` (0 where `Delta <= 0`) and
+/// `susp = (2/3) div u`, for `fvm_sp` and `fvm_susp`.
+#[allow(clippy::too_many_arguments)]
+pub fn keqn_k_sources(
+    gpu: &Gpu,
+    kern: &LesSgsKernels,
+    sp: &mut DevBuf<Scalar>,
+    susp: &mut DevBuf<Scalar>,
+    k: &DevBuf<Scalar>,
+    delta: &DevBuf<Scalar>,
+    div_u: &DevBuf<Scalar>,
+    ce: Scalar,
+    n: usize,
+) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    expect_len(sp, n, "sp")?;
+    expect_len(susp, n, "susp")?;
+    expect_len(k, n, "k")?;
+    expect_len(delta, n, "delta")?;
+    expect_len(div_u, n, "div u")?;
+
+    let nl = n as Label;
+    let f = kern.keqn_sources.clone();
+    unsafe {
+        gpu.stream()
+            .launch_builder(&f)
+            .arg(sp)
+            .arg(susp)
+            .arg(k)
+            .arg(delta)
+            .arg(div_u)
+            .arg(&ce)
+            .arg(&nl)
+            .launch(cfg_for(n))?;
+    }
+    Ok(())
 }
 
 /// The f64 host twin of `cuda/les_sgs.cu` - SPEC-LIT §162.3 - in both builds.
@@ -697,6 +783,21 @@ pub mod twin {
             }
         }
         (cs * delta) * (cs * delta) * (2.0 * ss).sqrt()
+    }
+
+    /// kEqn's `nu_t = C_k Delta sqrt(max(k, 0))` (SPEC-LIT §162.4, (162.6)); no cap.
+    pub fn keqn_nut(ck: f64, delta: f64, k: f64) -> f64 {
+        ck * delta * k.max(0.0).sqrt()
+    }
+
+    /// kEqn's implicit sink `sp = C_e sqrt(max(k, 0))/Delta`, zero where
+    /// `Delta <= 0` (SPEC-LIT §162.4, (162.7)).
+    pub fn keqn_sp(ce: f64, delta: f64, k: f64) -> f64 {
+        if delta > 0.0 {
+            ce * k.max(0.0).sqrt() / delta
+        } else {
+            0.0
+        }
     }
 }
 
@@ -1819,6 +1920,110 @@ mod sgs_tests {
                 );
                 println!("T-A4 {name} {model}: cap clipped {n_clip}/{n}, rerun bitwise");
             }
+        }
+        Ok(())
+    }
+
+    /// The relative difference of a device value from the twin's, with a
+    /// zero twin value asking for an exact zero.
+    fn rel(dev: Scalar, want: f64) -> f64 {
+        let d = (f64::from(dev) - want).abs();
+        if want == 0.0 {
+            if d == 0.0 {
+                0.0
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            d / want.abs()
+        }
+    }
+
+    /// T-B2 (T20-TRB-04b, SPEC-LIT 162.5): kEqn's two kernels against the
+    /// f64 twin on T-A4's three meshes - `k = 0.01 (1.5 + sin(5x + 3y + z))`
+    /// with every 7th cell at -1e-6, `div u` from a non-conservative face
+    /// flux - cell by cell within `roundoff_tol(1e-13)` relative, and a
+    /// second launch bit for bit.
+    #[test]
+    fn the_keqn_kernels_match_the_twin() -> Result<()> {
+        let Ok(gpu) = Gpu::new(0) else {
+            return Ok(());
+        };
+        let kern = LesSgsKernels::new(&gpu)?;
+        let fv = crate::fv::FvKernels::new(&gpu)?;
+        let co = crate::models::les::LesCoeffs::default();
+        let (ck, ce) = (f64::from(co.ck), f64::from(co.ce));
+        let tol = crate::precision::roundoff_tol(1e-13);
+        let meshes = [
+            ("4^3 block", plain_block([4, 4, 4], 1.0)?),
+            ("jittered 8^3", crate::solid::prototype::jittered_block(8, 0.25)?),
+            ("graded 20:1 in y", plain_block([5, 12, 4], 20.0)?),
+        ];
+        for (name, hm) in &meshes {
+            let mesh = GpuMesh::upload(&gpu, hm)?;
+            let n = hm.n_cells;
+            let hk: Vec<Scalar> = (0..n)
+                .map(|i| {
+                    let p = hm.c[i];
+                    if i % 7 == 0 {
+                        -1e-6
+                    } else {
+                        0.01 * (1.5 + (5.0 * p.x + 3.0 * p.y + p.z).sin())
+                    }
+                })
+                .collect();
+            let k = gpu.upload(&hk)?;
+            // A face flux no velocity field produced: div u is non-zero.
+            let mut phi = crate::field::GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi")?;
+            let fi: Vec<Scalar> = (0..hm.n_internal_faces)
+                .map(|f| 1e-3 * (1.0 + 0.37 * (f % 11) as Scalar))
+                .collect();
+            let fb: Vec<Scalar> =
+                (0..hm.n_boundary_faces).map(|f| -2e-4 * (f % 5) as Scalar).collect();
+            gpu.write(&mut phi.f, &fi)?;
+            gpu.write(&mut phi.bf, &fb)?;
+            let mut div_u: DevBuf<Scalar> = gpu.zeros(n)?;
+            crate::fv::fvc_div_surface(&gpu, &fv, &mut div_u, &phi, &mesh)?;
+            let delta = LesDelta::new(&gpu, &mesh, DeltaSpec::default())?;
+            gpu.sync()?;
+            let hd = gpu.download(delta.delta())?;
+            let hdiv = gpu.download(&div_u)?;
+
+            let launch = || -> Result<(Vec<Scalar>, Vec<Scalar>, Vec<Scalar>)> {
+                let mut nut: DevBuf<Scalar> = gpu.zeros(n)?;
+                let mut sp: DevBuf<Scalar> = gpu.zeros(n)?;
+                let mut susp: DevBuf<Scalar> = gpu.zeros(n)?;
+                nut_keqn(&gpu, &kern, &mut nut, &k, delta.delta(), co.ck, 1e30 as Scalar, n)?;
+                keqn_k_sources(&gpu, &kern, &mut sp, &mut susp, &k, delta.delta(), &div_u, co.ce, n)?;
+                gpu.sync()?;
+                Ok((gpu.download(&nut)?, gpu.download(&sp)?, gpu.download(&susp)?))
+            };
+            let (nut, sp, susp) = launch()?;
+            let (mut wn, mut ws, mut wu) = (0.0_f64, 0.0_f64, 0.0_f64);
+            let mut negative = 0usize;
+            for i in 0..n {
+                let (kk, dl) = (f64::from(hk[i]), f64::from(hd[i]));
+                negative += usize::from(kk < 0.0);
+                let r = [
+                    rel(nut[i], twin::keqn_nut(ck, dl, kk)),
+                    rel(sp[i], twin::keqn_sp(ce, dl, kk)),
+                    rel(susp[i], 2.0 / 3.0 * f64::from(hdiv[i])),
+                ];
+                for (j, what) in ["nu_t", "sp", "susp"].iter().enumerate() {
+                    assert!(r[j] <= tol, "{name} cell {i}: {what} rel {:e} (tol {tol:e})", r[j]);
+                }
+                wn = wn.max(r[0]);
+                ws = ws.max(r[1]);
+                wu = wu.max(r[2]);
+            }
+            assert!(negative > 0 && hdiv.iter().any(|v| *v != 0.0), "{name}: the field tests nothing");
+            let (nut2, sp2, susp2) = launch()?;
+            let same = |a: &[Scalar], b: &[Scalar]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+            assert!(same(&nut, &nut2) && same(&sp, &sp2) && same(&susp, &susp2), "{name}: rerun");
+            println!(
+                "T-B2 {name}: worst rel nu_t {wn:.3e}, sp {ws:.3e}, susp {wu:.3e} (tol {tol:e}); \
+                 {negative}/{n} cells at k < 0; rerun bitwise"
+            );
         }
         Ok(())
     }

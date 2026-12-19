@@ -3725,6 +3725,18 @@ fn turb_field_spec(
         rule.cs.map(|v| v as Scalar),
         &setting,
     )?;
+    // SPEC-LIT §162.5 (T20-TRB-04b, D10): under LES the only `k` is kEqn's
+    // subgrid energy, which no RAS wall function sets - `fixedValue 0` on a
+    // resolved (lowRe) wall, `zeroGradient` beside a wall-modelled `nut`.
+    if turbulence_kind == Some(TurbulenceKind::Les) && field_name == "k" {
+        return Ok(if treatment == crate::io::case::WallTreatment::LowRe {
+            let mut s = spec("fixedValue");
+            s.value = vec![0.0];
+            s
+        } else {
+            spec("zeroGradient")
+        });
+    }
     Ok(wall_preset_bc_spec(treatment, roughness, field_name))
 }
 
@@ -6470,6 +6482,34 @@ mod tests {
         let sel2 = crate::models::registry::select_turbulence_model(&cc2)
             .expect("RAS route");
         assert!(format!("{sel2:?}").contains("KOmegaSST"), "got {sel2:?}");
+    }
+
+    /// T-B7 (T20-TRB-04b, SPEC-LIT 162.5, D10): under `"kind": "LES"` a wall
+    /// rule that states no `k` takes kEqn's resolved-wall row - `fixedValue
+    /// 0` under `lowRe`, `zeroGradient` under `standard` - not the RAS
+    /// `kLowReWallFunction`/`kqRWallFunction`.
+    #[test]
+    fn an_les_case_s_k_wall_preset_is_the_resolved_row() {
+        for (wt, want) in [(WallTreatmentKind::LowRe, "fixedValue"), (WallTreatmentKind::Standard, "zeroGradient")] {
+            let mut case = minimal_case_with_mesh("");
+            case.turbulence = Some(JsonTurbulence {
+                kind: TurbulenceKind::Les,
+                model: "kEqn".to_string(),
+                wall_functions: JsonWallFunctions { kappa: 0.41, e: 9.8 },
+                wall_treatment: wt,
+                coeffs: Default::default(),
+            });
+            case.initial.k = Some(1e-4);
+            let lowered = case.lower().unwrap_or_else(|e| panic!("{wt:?}: {e}"));
+            let k = lowered.k_field.as_ref().expect("initial.k lowers a k field");
+            for (p, s) in &k.boundary {
+                assert_eq!(s.type_name, want, "{wt:?} patch {p}");
+                if want == "fixedValue" {
+                    assert_eq!(s.value, vec![0.0 as Scalar], "{wt:?} patch {p}");
+                }
+            }
+            println!("T-B7: {wt:?} -> k {want} on {} wall patches", k.boundary.len());
+        }
     }
 
     /// SPEC-LIT §57.10 guard 2 on a JSONC case (T20-TRB-02b, docs/17 A155):

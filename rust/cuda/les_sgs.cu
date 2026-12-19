@@ -7,7 +7,8 @@
 /*---------------------------------------------------------------------------*\
   les_sgs.cu - two more algebraic subgrid viscosities, Vreman's and Sigma,
   in a unit of their own so that cuda/les.cu - and with it every existing LES
-  kernel's SASS - is untouched by construction.
+  kernel's SASS - is untouched by construction; and kEqn's eddy viscosity
+  and linearised sources (T20-TRB-04b, appended after them).
 
   Written from:
     Vreman, "An eddy-viscosity subgrid-scale model for turbulent shear flow:
@@ -16,6 +17,9 @@
     Nicoud, Baya Toda, Cabrit, Bose & Lee, "Using singular values to build a
       subgrid-scale model for large eddy simulations", Phys. Fluids 23 (2011)
       085106 (cited, not read)
+    Yoshizawa, Phys. Fluids 29 (1986) 2152-2164, and Fureby, Tabor, Weller
+      & Gosman, Phys. Fluids 9 (1997) 1416-1429 - kEqn, the one-equation
+      subgrid model and its transport form (both cited, not read)
     ofgpu SPEC-LIT.md section 162, which states every expression below
   No GPL-licensed source was consulted.
 
@@ -201,4 +205,58 @@ extern "C" __global__ void lesNutSigma
 
     const ofscalar cd = csigma*delta[c];
     nut[c] = ofmin_(cd*cd*D, nutMax);
+}
+
+
+// ==========================================================================
+//  SPEC-LIT (162.6)-(162.8) - kEqn, the one-equation subgrid kinetic energy
+//  (Yoshizawa 1986; the transport form of Fureby et al. 1997)
+//
+//      nu_t = C_k Delta sqrt(k)
+//      d k/dt + div(phi k) - div((nu + nu_t) grad k)
+//           = G - (2/3) k div u - C_e k^{3/2}/Delta
+//
+//  The transport equation is assembled on the host side by RasCore; these
+//  two kernels give it the eddy viscosity and the two linearised sources:
+//  the Patankar sink sp = C_e sqrt(k)/Delta, so -sp k is -C_e k^{3/2}/Delta
+//  taken implicitly, and susp = (2/3) div u, which fvm_susp splits by sign.
+//  k below zero (a solve's undershoot before bound_k) reads as zero.
+// ==========================================================================
+
+extern "C" __global__ void lesKEqnNut
+(
+    ofscalar* __restrict__ nut,
+    const ofscalar* __restrict__ k,
+    const ofscalar* __restrict__ delta,
+    ofscalar ck,
+    ofscalar nutMax,
+    oflabel nCells
+)
+{
+    const oflabel c = OFGPU_TID;
+    if (c >= nCells) return;
+
+    nut[c] = ofmin_(ck*delta[c]*ofsqrt_(ofmax_(k[c], (ofscalar)0)), nutMax);
+}
+
+
+extern "C" __global__ void lesKEqnSources
+(
+    ofscalar* __restrict__ sp,
+    ofscalar* __restrict__ susp,
+    const ofscalar* __restrict__ k,
+    const ofscalar* __restrict__ delta,
+    const ofscalar* __restrict__ divU,
+    ofscalar ce,
+    oflabel nCells
+)
+{
+    const oflabel c = OFGPU_TID;
+    if (c >= nCells) return;
+
+    const ofscalar d = delta[c];
+    sp[c] = d > (ofscalar)0
+        ? ce*ofsqrt_(ofmax_(k[c], (ofscalar)0))/d
+        : (ofscalar)0;
+    susp[c] = ((ofscalar)2/(ofscalar)3)*divU[c];
 }

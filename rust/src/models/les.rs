@@ -91,6 +91,11 @@ pub enum LesModel {
     /// Nicoud et al. (2011): `nu_t = (C_sigma Delta)² D` from the singular
     /// values of `grad U`, O(y³) at a no-slip wall - SPEC-LIT §162.2.
     Sigma,
+    /// kEqn (Yoshizawa 1986): `nu_t = C_k Delta sqrt(k)` with `k` the
+    /// TRANSPORTED subgrid energy - SPEC-LIT §162.4. Not built by [`Les`]:
+    /// it carries state between steps, so it is
+    /// [`crate::models::LesKEqn`], and `Les::new` refuses it.
+    KEqn,
 }
 
 impl LesModel {
@@ -102,6 +107,7 @@ impl LesModel {
             Self::Deardorff => "Deardorff",
             Self::Vreman => "Vreman",
             Self::Sigma => "Sigma",
+            Self::KEqn => "kEqn",
         }
     }
 
@@ -113,7 +119,9 @@ impl LesModel {
     /// WALE does not, by construction. Deardorff's estimate inherits whatever
     /// the resolved velocity difference does, which vanishes at a wall because
     /// the velocity does. Vreman's goes like `y` and Sigma's like `y³`
-    /// (SPEC-LIT §162.3), so neither asks. Reported rather than enforced, so a driver can say
+    /// (SPEC-LIT §162.3), so neither asks; nor does kEqn, whose `nu_t` goes
+    /// like `y` with `k = 0` at the wall (SPEC-LIT §162.4). Reported rather
+    /// than enforced, so a driver can say
     /// so in its log instead of a user finding out from a profile.
     pub fn wants_van_driest(self) -> bool {
         matches!(self, Self::Smagorinsky)
@@ -143,6 +151,12 @@ pub struct LesCoeffs {
     /// Sigma's `C_sigma`, 1.35 (case key `Csigma`) - Nicoud et al. (2011);
     /// SPEC-LIT §162.2.
     pub csigma: Scalar,
+    /// kEqn's `C_k`, 0.094 (case key `Ck`, also Deardorff's alias, read into
+    /// [`Self::cd`] there) - Yoshizawa (1986) as the one-equation literature
+    /// carries it; SPEC-LIT §162.4.
+    pub ck: Scalar,
+    /// kEqn's `C_e`, 1.048 (case key `Ce`) - the same source; SPEC-LIT §162.4.
+    pub ce: Scalar,
 }
 
 impl Default for LesCoeffs {
@@ -153,6 +167,8 @@ impl Default for LesCoeffs {
             cd: 0.1,
             cv: 0.07,
             csigma: 1.35,
+            ck: 0.094,
+            ce: 1.048,
         }
     }
 }
@@ -230,6 +246,9 @@ impl<'m> Les<'m> {
         y: &DevBuf<Scalar>,
         grad_y: &DevBuf<Vec3>,
     ) -> Result<Self> {
+        if model == LesModel::KEqn {
+            return Err(Self::keqn_is_not_les());
+        }
         if hm.n_cells != mesh.n_cells || hm.n_boundary_faces != mesh.n_boundary_faces {
             return Err(Error::Config(format!(
                 "Les::new: the host mesh has ({}, {}) cells/boundary faces and \
@@ -281,7 +300,7 @@ impl<'m> Les<'m> {
             les: LesKernels::new(gpu)?,
             sgs: match model {
                 LesModel::Vreman | LesModel::Sigma => Some(LesSgsKernels::new(gpu)?),
-                LesModel::Smagorinsky | LesModel::Wale | LesModel::Deardorff => None,
+                LesModel::Smagorinsky | LesModel::Wale | LesModel::Deardorff | LesModel::KEqn => None,
             },
 
             // `wall_faces.nut` is `nut`'s OWN patch type test - SPEC-LIT
@@ -452,6 +471,7 @@ impl<'m> Les<'m> {
                 nut_max,
                 n,
             )?,
+            LesModel::KEqn => return Err(Self::keqn_is_not_les()),
         }
 
         // Zero-gradient everywhere the model owns the face, then the wall
@@ -463,6 +483,16 @@ impl<'m> Les<'m> {
         nut_boundary(gpu, &self.turb, &mut self.nut, self.mesh)?;
 
         Ok(())
+    }
+
+    /// kEqn reaching `Les`: an internal error, since `build_coupled` builds
+    /// [`crate::models::LesKEqn`] for it (SPEC-LIT §162.4).
+    fn keqn_is_not_les() -> Error {
+        Error::Config(
+            "Les: kEqn transports k and is built by LesKEqn, not Les - an \
+             internal error in build_coupled, not a setting a case file can fix"
+                .to_string(),
+        )
     }
 
     /// A Vreman or Sigma `Les` without `cuda/les_sgs.cu`'s kernels: an

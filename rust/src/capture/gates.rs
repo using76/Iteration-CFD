@@ -626,6 +626,52 @@ fn the_les_vreman_and_sigma_corrections_replay_bitwise() {
     }
 }
 
+/// `SPEC-LIT` 162.4 (T20-TRB-04b): kEqn's transported subgrid energy, on a
+/// sheared field so the production, the sink and `nu_t` all move.
+#[test]
+fn the_les_keqn_correction_replays_bitwise() {
+    let Some(gpu) = gpu() else { return };
+    let hm = box4();
+    let mesh = GpuMesh::upload(&gpu, &hm).expect("mesh");
+    let ctrl = fixed(1e-3);
+    let wf = WallFaces::none(hm.n_boundary_faces);
+    let mut u = GpuVectorField::zeros(&gpu, &mesh, "U").expect("U");
+    let cells: Vec<Vec3> = hm.c[..hm.n_cells]
+        .iter()
+        .map(|c| Vec3::new(3.0 * c.y + c.z * c.z, c.x * c.x - c.z, c.x * c.y))
+        .collect();
+    gpu.write(&mut u.f, &cells).expect("U cells");
+    let phi = GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi").expect("phi");
+    let flow = FlowState::new(&u, &phi, 1e-3);
+    let (y, gy) = wall_distance(&gpu, hm.n_cells).expect("y");
+
+    let report = capture_replays_bitwise(
+        &gpu,
+        "LES kEqn subgrid energy (SPEC-LIT 162.4)",
+        || {
+            let mut m = crate::models::les_keqn::LesKEqn::new(
+                &gpu,
+                &hm,
+                &mesh,
+                Default::default(),
+                Default::default(),
+                ctrl,
+                WallFunctionCoeffs::default(),
+                &wf,
+                &y,
+                &gy,
+            )?;
+            gpu.write(&mut m.k_mut().f, &vec![0.05 as Scalar; hm.n_cells])?;
+            m.initialise(&gpu, &flow)?;
+            Ok(m)
+        },
+        |m| m.correct(&gpu, &flow).map(|_| ()),
+        |m| Ok(vec![field(&gpu, "k", m.k())?, field(&gpu, "nut", m.nut())?]),
+    )
+    .expect("SPEC-LIT 81.7: LES kEqn must capture and replay bitwise");
+    println!("  LES kEqn: {report}");
+}
+
 /// `SPEC-LIT` 57: the DES length scale, on the SA background.
 #[test]
 fn the_des_correction_replays_bitwise() {

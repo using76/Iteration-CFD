@@ -82,6 +82,7 @@ use crate::device::{DevBuf, Gpu};
 use crate::error::Result;
 use crate::field::GpuScalarField;
 use crate::models::les::Les;
+use crate::models::les_keqn::LesKEqn;
 use crate::models::{
     KEpsilon, KOmega, KOmega2006, KOmegaSst, LaunderSharmaKE, RealizableKe, RngKe,
     SpalartAllmaras,
@@ -949,6 +950,63 @@ impl<'m> CoupledTurbulence for CoupledLes<'m> {
         // one-iteration lag `nut()` itself already carries into momentum and
         // energy, and true of all three LES submodels alike: SPEC-LIT §6.5
         // draws no distinction between them at this seam.
+        MixingRate::Strain(self.model.strain_rate())
+    }
+}
+
+/// kEqn (SPEC-LIT §162.4), the one LES model with a transported field, over
+/// [`LesKEqn`]. Like [`CoupledLes`] it builds no buoyancy production -
+/// `thermal` is accepted and ignored (SPEC-LIT §30.2, §162.4) - and its
+/// mixing rate is the strain rate. Unlike it, `k` is a real field, written
+/// and restarted beside `nut`.
+pub struct CoupledLesKEqn<'m> {
+    model: LesKEqn<'m>,
+}
+
+impl<'m> CoupledLesKEqn<'m> {
+    pub fn new(model: LesKEqn<'m>) -> Self {
+        Self { model }
+    }
+
+    pub fn model(&self) -> &LesKEqn<'m> {
+        &self.model
+    }
+    pub fn model_mut(&mut self) -> &mut LesKEqn<'m> {
+        &mut self.model
+    }
+}
+
+impl<'m> CoupledTurbulence for CoupledLesKEqn<'m> {
+    fn initialise(&mut self, gpu: &Gpu, flow: &FlowState) -> Result<()> {
+        self.model.initialise(gpu, flow)?;
+        self.model.apply_werner_wengle_wall_function(gpu, flow.u, flow.nu)
+    }
+
+    fn correct(
+        &mut self,
+        gpu: &Gpu,
+        flow: &FlowState,
+        _thermal: Option<&ThermalCtx>,
+    ) -> Result<(SolverPerformance, SolverPerformance)> {
+        let k_perf = self.model.correct(gpu, flow)?;
+        self.model.apply_werner_wengle_wall_function(gpu, flow.u, flow.nu)?;
+        Ok((SolverPerformance::default(), k_perf))
+    }
+
+    fn nut(&self) -> &GpuScalarField {
+        self.model.nut()
+    }
+    fn name(&self) -> &str {
+        "kEqn"
+    }
+    fn output_fields(&self) -> Vec<(&'static str, &GpuScalarField)> {
+        vec![("k", self.model.k()), ("nut", self.model.nut())]
+    }
+    fn output_fields_mut(&mut self) -> Vec<(&'static str, &mut GpuScalarField)> {
+        let (k, nut) = self.model.k_and_nut_mut();
+        vec![("k", k), ("nut", nut)]
+    }
+    fn mixing_rate(&self) -> MixingRate<'_> {
         MixingRate::Strain(self.model.strain_rate())
     }
 }

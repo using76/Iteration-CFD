@@ -731,7 +731,7 @@ python tools\mesh\fluent_check.py tester_ours.msh tester_tet_geometry.json
 | `LaunderSharmaKE` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 | `kOmega` | `ofgpu-k-omega` |
 | `kOmega2006` | `ofgpu-lowmach` 또는 `ofgpu-buoyant`(중력 0) |
-| LES (Smagorinsky, WALE, Deardorff, Vreman, Sigma) | ofgpu-buoyant 또는 ofgpu-lowmach |
+| LES (Smagorinsky, WALE, Deardorff, Vreman, Sigma, kEqn) | ofgpu-buoyant 또는 ofgpu-lowmach |
 | `kOmegaSST` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 | `kOmegaSSTLM`, `kOmegaSSTGamma` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 
@@ -753,6 +753,11 @@ Wilcox(2008)는 2006 모델의 부력 생성항을 정하지 않으므로 중력
 이름으로 거부됩니다(§143.4) — `ofgpu-buoyant`에서는 중력 `(0 0 0)`일 때만
 돕니다. level 0 관(반지름 40칸)에서 장치의 U_b와 f는 같은 셀의 1-D 오라클과
 상대차 3e-7 이내로 일치합니다(Re_tau 576.69와 2358, §143.4).
+
+LES `kEqn`(SPEC-LIT §162.4-§162.5)은 아격자 운동에너지 `k`를 수송하므로 JSONC는
+`initial.k`, 케이스 디렉터리는 `0/k`가 있어야 하고, `k`를 적지 않은 벽 규칙은
+`lowRe`에서 `fixedValue 0`, 그 밖에서는 `zeroGradient`가 되며, 아격자 부력
+생성항은 없습니다.
 
 ### 난류 전용 드라이버는 언제 쓰는가
 

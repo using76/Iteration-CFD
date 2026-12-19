@@ -32,7 +32,10 @@ cargo run --release --bin ofgpu-generate-mesh -- <case> <outputDir> [nx ny nz] [
 (Werner & Wengle 1991 — 첫 셀 평균 속도로 적분·역해한 멱법칙, Newton 반복 없음)
 으로 읽히고, `lowRe`는 그대로 `nutLowReWallFunction`(`nu_t,w = 0`)이며, `rough`는
 아직 LES 벽모형이 없어 둘 중 하나를 이름으로 밝힌 §13.4 오류로 거부됩니다(조용한
-대체 없음 — 미래 작업).
+대체 없음 — 미래 작업). (2026-12-19, T20-TRB-04b) LES `kEqn`만은 `k`를 수송하므로
+`k`를 적지 않은 JSONC 벽 규칙의 `k`는 `lowRe`에서 `fixedValue 0`, 그 밖에서는
+`zeroGradient`이고, `kLowReWallFunction`은 두 형식 모두에서 이름으로 거부됩니다
+(SPEC-LIT §162.5).
 
 `-wallModel`을 주지 않으면 기존 동작(레거시 기본값) 그대로입니다. `rough`는
 `-Ks`(모래알 거칠기, m)가 필수이고 `-Cs`(거칠기 상수, 기본 0.5)는 선택입니다.

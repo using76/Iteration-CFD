@@ -365,6 +365,10 @@ pub const REGISTRY: &[(&str, Stance)] = &[
         Stance::Gate("the_les_correction_replays_bitwise"),
     ),
     (
+        "src/models/les_keqn.rs",
+        Stance::Gate("the_les_keqn_correction_replays_bitwise"),
+    ),
+    (
         "src/models/menter_gamma.rs",
         Stance::Gate("the_gamma_transition_correction_replays_bitwise"),
     ),

@@ -150,7 +150,7 @@ The guide, the tool list, and what the server refuses to do:
 |---|---|
 | Discretisation | Gauss linear, upwind, linearUpwind, cubic, QUICK, Gamma, blended; six TVD limiters; Green–Gauss and least-squares gradients with cell- and face-limiters (Barth–Jespersen, Venkatakrishnan); over-relaxed non-orthogonal correction; steadyState, Euler, BDF2, local time stepping |
 | Pressure–velocity | SIMPLE, SIMPLEC, PISO, PIMPLE. Rhie–Chow interpolation, with body forces treated at the face rather than interpolated from cell values |
-| Turbulence | RANS: standard, realizable and RNG k-ε, Wilcox k-ω, Menter SST, Launder–Sharma low-Re, Spalart-Allmaras (four variants). LES: Smagorinsky, WALE, Deardorff, Vreman, Sigma. Hybrid: DES97, DDES, IDDES. Transition: k-ω SST-LM, k-ω SST-γ (Menter 2015, Galilean invariant). Wall treatment: standard and continuous wall functions, `lowRe` integration, the Jayatilleke thermal wall function, roughness |
+| Turbulence | RANS: standard, realizable and RNG k-ε, Wilcox k-ω, Menter SST, Launder–Sharma low-Re, Spalart-Allmaras (four variants). LES: Smagorinsky, WALE, Deardorff, Vreman, Sigma, kEqn. Hybrid: DES97, DDES, IDDES. Transition: k-ω SST-LM, k-ω SST-γ (Menter 2015, Galilean invariant). Wall treatment: standard and continuous wall functions, `lowRe` integration, the Jayatilleke thermal wall function, roughness |
 | Multiphase and transport | VOF (interface compression, Zalesak FCT bounding, CSF surface tension, static, hysteresis and dynamic contact angles), multicomponent species, six generalised-Newtonian viscosity models, Darcy–Forchheimer porosity, non-Boussinesq buoyancy |
 | Conjugate heat transfer | Solid regions, contact resistance, harmonic-mean interface conductivity, a fluid region with up to one inlet and one outlet |
 | Ventilation and data centre | Fan performance curves (AMCA 210 corrections), porous jumps, moist air (Hyland–Wexler), RCI, RTI, SHI and RHI metrics |
@@ -338,6 +338,8 @@ Sources for the numerical methods and models. Section numbers refer to SPEC-LIT,
 - Nicoud, F., & Ducros, F. (1999). *Flow, Turbulence and Combustion*, 62, 183–200. — §6.5 (WALE)
 - Vreman, A. W. (2004). *Physics of Fluids*, 16, 3670–3681. **Not read**; the equations and the constant are SPEC-LIT's. — §162.1
 - Nicoud, F., Baya Toda, H., Cabrit, O., Bose, S., & Lee, J. (2011). *Physics of Fluids*, 23, 085106. **Not read**; the equations and the constant are SPEC-LIT's. — §162.2 (Sigma)
+- Yoshizawa, A. (1986). *Physics of Fluids*, 29, 2152–2164. **Not read**; the equations and the constants are SPEC-LIT's. — §162.4 (kEqn)
+- Fureby, C., Tabor, G., Weller, H. G., & Gosman, A. D. (1997). *Physics of Fluids*, 9, 1416–1429. **Not read**; the equations and the constants are SPEC-LIT's. — §162.4 (kEqn)
 - van Driest, E. R. (1956). *Journal of the Aeronautical Sciences*, 23, 1007–1011. — §16.4
 - Scotti, A., Meneveau, C., & Lilly, D. K. (1993). *Physics of Fluids A*, 5, 2306–2308. — §16.3
 ### Turbulence — hybrid RANS-LES

@@ -6116,6 +6116,30 @@ pub fn refuse_sa_nut_wall_functions(nut: Option<&RawScalarField>, source: &str) 
     Ok(())
 }
 
+/// The `k` patch types LES kEqn refuses (SPEC-LIT §162.5, R-K2): the RAS
+/// wall functions that set `k` from a y+ law. `kqRWallFunction`, a zero
+/// gradient, is not among them.
+pub const KEQN_K_REFUSED_TYPES: &[&str] = &["kLowReWallFunction"];
+
+/// SPEC-LIT §162.5 (T20-TRB-04b, R-K2): refuse a kEqn `k` whose patch types
+/// name a [`KEQN_K_REFUSED_TYPES`] entry, the first in the map's order, by
+/// patch and type. `source` names where the field came from (a `0/k` path or
+/// the JSONC `patches[]`).
+pub fn refuse_keqn_k_wall_types(k: &RawScalarField, source: &str) -> Result<()> {
+    for (patch, spec) in &k.boundary {
+        let t = spec.type_name.as_str();
+        if KEQN_K_REFUSED_TYPES.contains(&t) {
+            return Err(Error::Config(format!(
+                "{source}: patch \"{patch}\" gives k {t}, a RAS wall function that sets k from \
+                 a y+ law; kEqn's k is the subgrid energy, which vanishes at a resolved no-slip \
+                 wall (SPEC-LIT 162.5). Use fixedValue 0 (resolved wall) or zeroGradient (with \
+                 wernerWengleWallFunction on nut)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Which faces get which wall treatment - **one answer per field, from that
 /// field's own patch types** (SPEC-LIT §15.5).
 ///
@@ -9258,5 +9282,35 @@ mod tests {
         assert!(refuse_sa_nut_wall_functions(Some(&field("nutUWallFunction")), "0/nut").is_err());
         assert!(refuse_sa_nut_wall_functions(Some(&field("nutLowReWallFunction")), "0/nut").is_ok());
         assert!(refuse_sa_nut_wall_functions(None, "0/nut").is_ok());
+    }
+
+    /// T-B8 (T20-TRB-04b, SPEC-LIT 162.5, R-K2): kEqn's subgrid `k` refuses
+    /// `kLowReWallFunction` by patch and type; `kqRWallFunction` (zero
+    /// gradient) and `fixedValue` pass.
+    #[test]
+    fn keqn_refuses_a_k_wall_function_by_name() {
+        let field = |wall: &str| -> RawScalarField {
+            let mut f = RawScalarField { name: "k".into(), ..Default::default() };
+            for (p, t) in [("wallHi", wall), ("inlet", "fixedValue"), ("outlet", "zeroGradient")] {
+                f.boundary.insert(
+                    p.to_string(),
+                    PatchFieldSpec { type_name: t.to_string(), ..Default::default() },
+                );
+            }
+            f
+        };
+        let e = refuse_keqn_k_wall_types(&field("kLowReWallFunction"), "0/k")
+            .expect_err("kLowReWallFunction under kEqn is refused")
+            .to_string();
+        println!("R-K2: {e}");
+        assert_eq!(
+            e,
+            "0/k: patch \"wallHi\" gives k kLowReWallFunction, a RAS wall function \
+             that sets k from a y+ law; kEqn's k is the subgrid energy, which vanishes at a resolved \
+             no-slip wall (SPEC-LIT 162.5). Use fixedValue 0 (resolved wall) or zeroGradient (with \
+             wernerWengleWallFunction on nut)"
+        );
+        assert!(refuse_keqn_k_wall_types(&field("kqRWallFunction"), "0/k").is_ok());
+        assert!(refuse_keqn_k_wall_types(&field("fixedValue"), "0/k").is_ok());
     }
 }

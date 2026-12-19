@@ -54,11 +54,12 @@ use crate::les::{BaseDelta, DeltaSpec, SmoothSpec};
 use crate::mesh::{GpuMesh, HostMesh};
 use crate::models::coupled::{
     BuoyancySettings, CoupledKEpsilon, CoupledKOmega, CoupledKOmega2006, CoupledKOmegaSst,
-    CoupledLaminar, CoupledLaunderSharmaKE, CoupledLes, CoupledRealizableKe, CoupledRngKe,
-    CoupledSpalartAllmaras, CoupledTurbulence,
+    CoupledLaminar, CoupledLaunderSharmaKE, CoupledLes, CoupledLesKEqn, CoupledRealizableKe,
+    CoupledRngKe, CoupledSpalartAllmaras, CoupledTurbulence,
 };
 use crate::models::des::{DesBranch, DesCoeffs, HybridBackground, HybridDelta};
 use crate::models::les::{Les, LesCoeffs, LesModel};
+use crate::models::les_keqn::LesKEqn;
 use crate::models::menter_gamma::{GammaControls, GammaCoeffs, MenterGamma};
 use crate::models::spalart_allmaras::{SaCoeffs, SaVariant};
 use crate::models::transition::{LangtryMenter, LmCoeffs, LmControls};
@@ -365,7 +366,7 @@ const RECOGNISED_NOT_IMPLEMENTED: &[(&str, &str)] = &[
 /// model - it is an LES model written under the RANS heading, and the fix is
 /// one line in the same file. Telling a user "ofgpu has not got Smagorinsky"
 /// when it has would send them looking for the wrong thing.
-const LES_MODEL_UNDER_RAS: &[&str] = &["Smagorinsky", "WALE", "Deardorff", "Vreman", "Sigma"];
+const LES_MODEL_UNDER_RAS: &[&str] = &["Smagorinsky", "WALE", "Deardorff", "Vreman", "Sigma", "kEqn"];
 
 /// LES models this solver implements - SPEC-LIT §6.5 and §162.
 const LES_REGISTRY: &[(&str, LesModel)] = &[
@@ -376,15 +377,14 @@ const LES_REGISTRY: &[(&str, LesModel)] = &[
     ("Deardorff", LesModel::Deardorff),
     ("Vreman", LesModel::Vreman),
     ("Sigma", LesModel::Sigma),
+    ("kEqn", LesModel::KEqn),
 ];
 
 /// LES models this solver recognises and has not got.
 ///
-/// Every one of them solves a transport equation or runs a dynamic procedure,
-/// which is the line the three implemented models sit on the other side of:
-/// all three of ours are algebraic.
+/// Every one of them runs a dynamic procedure or transports a stress tensor;
+/// kEqn, the one transported scalar, is built (SPEC-LIT §162.4).
 const LES_RECOGNISED_NOT_IMPLEMENTED: &[&str] = &[
-    "kEqn",
     "dynamicKEqn",
     "dynamicLagrangian",
     "DeardorffDiffStress",
@@ -456,7 +456,7 @@ pub fn available_hybrid_deltas() -> Vec<&'static str> {
 
 /// The menu a rejected `LES { model ...; }` is shown.
 pub fn available_les_models() -> Vec<&'static str> {
-    vec!["Smagorinsky", "WALE", "Deardorff", "Vreman", "Sigma"]
+    vec!["Smagorinsky", "WALE", "Deardorff", "Vreman", "Sigma", "kEqn"]
 }
 
 /// The menu a rejected `LES { delta ...; }` is shown.
@@ -605,10 +605,16 @@ impl TurbulenceSelection {
         }
     }
 
-    /// Every `0/` file this selection needs - SPEC-LIT §58.1.
+    /// Every `0/` file this selection needs - SPEC-LIT §58.1; under LES
+    /// kEqn, its subgrid `k` (SPEC-LIT §162.5, D8), which
+    /// [`RasModel::transported_fields`] cannot know since every LES model is
+    /// one `RasModel::Les`.
     #[must_use]
     pub fn transported_fields(&self) -> &'static [&'static str] {
-        self.model.transported_fields()
+        match &self.les {
+            Some(l) if self.model == RasModel::Les && l.model == LesModel::KEqn => &["k"],
+            _ => self.model.transported_fields(),
+        }
     }
 
     /// The run banner's model line, branch included.
@@ -852,6 +858,9 @@ fn select_les(c: &CaseControls, d: &FoamDict) -> Result<TurbulenceSelection> {
         LesModel::Sigma => {
             refuse_inert_les_coefficients(d, "Sigma", &["Csigma"], SIGMA_FOREIGN)?
         }
+        LesModel::KEqn => {
+            refuse_inert_les_coefficients(d, "kEqn", &["Ck", "Ce"], KEQN_FOREIGN)?
+        }
         LesModel::Smagorinsky | LesModel::Wale | LesModel::Deardorff => {}
     }
 
@@ -865,6 +874,8 @@ fn select_les(c: &CaseControls, d: &FoamDict) -> Result<TurbulenceSelection> {
         cd: les_coeff(d, raw.as_str(), "Ck", les_coeff(d, raw.as_str(), "Cd", def.cd)),
         cv: les_coeff(d, raw.as_str(), "Cv", def.cv),
         csigma: les_coeff(d, raw.as_str(), "Csigma", def.csigma),
+        ck: les_coeff(d, raw.as_str(), "Ck", def.ck),
+        ce: les_coeff(d, raw.as_str(), "Ce", def.ce),
     };
 
     let delta = parse_delta(d, first_word(d.get_or("LES/delta", "cubeRootVol")), 0)?;
@@ -1829,6 +1840,15 @@ const SIGMA_FOREIGN: &[(&str, &str)] = &[
     ("Cv", "Cv is Vreman's coefficient; Sigma reads Csigma (SPEC-LIT 162.2), and a value read and thrown away is SPEC-LIT 40.6's failure"),
 ];
 
+/// R-A1 under kEqn (SPEC-LIT §162.4, D5).
+const KEQN_FOREIGN: &[(&str, &str)] = &[
+    ("Cs", "Cs is Smagorinsky's coefficient; kEqn reads Ck and Ce (SPEC-LIT 162.4), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+    ("Cw", "Cw is WALE's coefficient; kEqn reads Ck and Ce (SPEC-LIT 162.4), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+    ("Cd", "Cd is Deardorff's coefficient; kEqn reads Ck and Ce (SPEC-LIT 162.4), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+    ("Cv", "Cv is Vreman's coefficient; kEqn reads Ck and Ce (SPEC-LIT 162.4), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+    ("Csigma", "Csigma is Sigma's coefficient; kEqn reads Ck and Ce (SPEC-LIT 162.4), and a value read and thrown away is SPEC-LIT 40.6's failure"),
+];
+
 /// Refuse, by name, every `LES { ... }` entry that belongs to another LES
 /// model - [`refuse_inert_coefficients`]' shape with `LES/` paths (SPEC-LIT
 /// §162.3, §40.6). Both places [`les_coeff`] reads are checked:
@@ -2670,6 +2690,27 @@ pub fn build_coupled<'m>(
                     gpu.upload(&vec![Vec3::ZERO; n])?,
                 )
             };
+
+            // SPEC-LIT §162.4 (T20-TRB-04b): kEqn transports k, so it is its
+            // own type on `RasCore`; every other LES model takes the path below.
+            if sel.model == LesModel::KEqn {
+                let mut model = LesKEqn::new(
+                    gpu,
+                    hm,
+                    mesh,
+                    sel.coeffs,
+                    sel.delta,
+                    cc.turb,
+                    wall,
+                    wall_faces,
+                    &y,
+                    &grad_y,
+                )?;
+                if !selection.active {
+                    model.freeze_nut(gpu)?;
+                }
+                return Ok(Box::new(CoupledLesKEqn::new(model)));
+            }
 
             let mut model = Les::new(
                 gpu,
@@ -4294,6 +4335,7 @@ mod tests {
             ("Deardorff", LesModel::Deardorff),
             ("Vreman", LesModel::Vreman),
             ("Sigma", LesModel::Sigma),
+            ("kEqn", LesModel::KEqn),
         ] {
             for extra in ["", " turbulence off;"] {
                 let src = format!("simulationType LES; LES {{ model {name};{extra} }}");
@@ -4322,6 +4364,7 @@ mod tests {
             ("Deardorff", LesModel::Deardorff),
             ("Vreman", LesModel::Vreman),
             ("Sigma", LesModel::Sigma),
+            ("kEqn", LesModel::KEqn),
         ] {
             let s = select_turbulence_model(&les_case(&format!(
                 "simulationType LES; LES {{ model {name}; }}"
@@ -4347,7 +4390,7 @@ mod tests {
 
     #[test]
     fn an_unimplemented_subgrid_model_errors_and_names_the_alternatives() {
-        for name in ["kEqn", "dynamicKEqn"] {
+        for name in ["dynamicKEqn"] {
             let e = select_turbulence_model(&case(&format!(
                 "simulationType LES; LES {{ model {name}; }}"
             )))
@@ -4362,7 +4405,7 @@ mod tests {
     /// message has to say which line.
     #[test]
     fn an_les_model_under_ras_says_so() {
-        for name in ["WALE", "Vreman", "Sigma"] {
+        for name in ["WALE", "Vreman", "Sigma", "kEqn"] {
             let e = select_turbulence_model(&case(&format!(
                 "simulationType RAS; RAS {{ model {name}; }}"
             )))
@@ -4583,6 +4626,77 @@ mod tests {
         }
     }
 
+    /// T-B6 (T20-TRB-04b, SPEC-LIT 162.4-162.5): kEqn is selected, reads `Ck`
+    /// and `Ce` from either place, transports `k` - and only kEqn's list
+    /// moved - and `build_coupled` builds it with `k` and `nut` as its fields.
+    #[test]
+    fn keqn_is_selected_and_reads_its_own_coefficients() -> Result<()> {
+        let l = |src: &str| {
+            select_turbulence_model(&les_case(src)).expect("selects").les.expect("an LES selection")
+        };
+        let a = l("simulationType LES; LES { model kEqn; kEqnCoeffs { Ck 0.08; Ce 1.0; } }");
+        assert_eq!(a.model, LesModel::KEqn);
+        assert!((a.coeffs.ck - 0.08).abs() < 1e-12 && (a.coeffs.ce - 1.0).abs() < 1e-12, "{a:?}");
+        let b = l("simulationType LES; LES { model kEqn; Ck 0.1; }");
+        assert!((b.coeffs.ck - 0.1).abs() < 1e-12, "Ck {}", b.coeffs.ck);
+        assert_eq!(b.coeffs.ce, LesCoeffs::default().ce);
+        assert_eq!(l("simulationType LES; LES { model kEqn; }").coeffs, LesCoeffs::default());
+
+        let keqn = select_turbulence_model(&les_case("simulationType LES; LES { model kEqn; }"))?;
+        assert_eq!(keqn.transported_fields(), &["k"]);
+        // Every other selection of the two build_coupled tables keeps its
+        // model's list.
+        for src in [
+            "",
+            "simulationType laminar; RAS { model kEpsilon; }",
+            "RAS { model kEpsilon; }",
+            "RAS { model kOmega; }",
+            "RAS { model kOmegaSST; }",
+            "RAS { model kOmega2006; }",
+        ] {
+            let s = select_turbulence_model(&case(src))?;
+            assert_eq!(s.transported_fields(), s.model.transported_fields(), "{src:?}");
+        }
+        for m in ["Smagorinsky", "WALE", "Deardorff", "Vreman", "Sigma"] {
+            let s = select_turbulence_model(&les_case(&format!("simulationType LES; LES {{ model {m}; }}")))?;
+            assert_eq!(s.transported_fields(), &[] as &[&str], "{m}");
+        }
+
+        let Some(gpu) = gpu() else {
+            return Ok(());
+        };
+        let hm = wall_box();
+        let mesh = crate::mesh::GpuMesh::upload(&gpu, &hm)?;
+        let no_walls = crate::field_setup::WallFaces::none(hm.n_boundary_faces);
+        let no_roughness = crate::field_setup::NutRoughness::none(hm.n_boundary_faces);
+        let cc = case("simulationType LES; LES { model kEqn; }");
+        let turb = build_coupled(&gpu, &hm, &mesh, &cc, &keqn, &no_walls, &no_roughness)?;
+        assert_eq!(turb.name(), "kEqn");
+        let names: Vec<&str> = turb.output_fields().iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, vec!["k", "nut"]);
+        Ok(())
+    }
+
+    /// T-B6 R-A1 under kEqn: another LES model's key is refused by name.
+    #[test]
+    fn a_foreign_les_coefficient_is_refused_under_keqn() {
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let refused = |src: &str| match select_turbulence_model(&les_case(src)) {
+            Ok(s) => panic!("{src}: selected {:?}", s.les.map(|l| l.model)),
+            Err(e) => e.to_string(),
+        };
+        let m = refused("simulationType LES; LES { model kEqn; Cs 0.1; }");
+        println!("R-A1 kEqn: {m}");
+        for w in ["Cs", "kEqn", "Ck", "Ce", "162.4", "Smagorinsky"] {
+            assert!(m.contains(w), "the refusal does not name `{w}`: {m}");
+        }
+        let m = refused("simulationType LES; LES { model kEqn; kEqnCoeffs { Cv 0.07; } }");
+        for w in ["Cv", "Vreman", "162.4"] {
+            assert!(m.contains(w), "the refusal does not name `{w}`: {m}");
+        }
+    }
+
     #[test]
     fn les_turbulence_off_freezes_the_closure() {
         let s = select_turbulence_model(&les_case(
@@ -4701,6 +4815,7 @@ mod tests {
             ("simulationType LES; LES { model Deardorff; }", "Deardorff"),
             ("simulationType LES; LES { model Vreman; }", "Vreman"),
             ("simulationType LES; LES { model Sigma; }", "Sigma"),
+            ("simulationType LES; LES { model kEqn; }", "kEqn"),
             // §16.4/§30.2: van Driest damping needs the wall distance -
             // exercises the branch in `build_coupled` that runs the Poisson
             // solve, not just the `NO_WALL` sentinel path the other three

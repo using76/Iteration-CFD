@@ -659,7 +659,8 @@ uses; see `reference/fds` and the FDS Technical Reference Guide, both public
 domain.
 
 *(2026-12-19, T20-TRB-04a)* Two more algebraic subgrid models, Vreman (2004) and Sigma (Nicoud et al. 2011),
-are arms of the same `Les` type: §162.
+are arms of the same `Les` type: §162. *(2026-12-19, T20-TRB-04b)* kEqn, the one-equation subgrid
+kinetic-energy model, is a type of its own on the RAS core, since it transports `k`: §162.4.
 
 ### 6.6 Wall distance
 
@@ -3468,6 +3469,11 @@ by the registry from the case. Requirements that come with it:
   Smagorinsky and WALE are algebraic - no transport equation, so no G_b
   term, and the buoyant force still acts through the resolved momentum
   equation. State this in the model docs rather than inventing a term.
+  *(2026-12-19, T20-TRB-04b)* LES `kEqn` (§162.4) does transport a subgrid
+  energy, and it too takes no G_b: its `k` equation has shear production,
+  compression and dissipation only, the buoyant force acting through the
+  resolved momentum equation as for the algebraic models; a subgrid G_b is
+  not claimed (§162.6).
 - An LES in the coupled solvers uses the §16 delta machinery, with van
   Driest damping fed by the wall distance where the delta spec asks for it.
 - `simulationType LES` with a `RAS { model ...; }` block present (or vice
@@ -68161,7 +68167,8 @@ Sigma (Nicoud et al. 2011). They are `LesModel` arms beside Smagorinsky, WALE an
 kernel each, chosen once per step outside every launch. Their kernels live in a unit of their own,
 `cuda/les_sgs.cu`, so `cuda/les.cu`'s CUBIN, and with it every existing LES kernel's SASS, is untouched by
 construction. `Les` resolves that unit only when the case names one of the two (`sgs: Option<LesSgsKernels>`).
-T20-TRB-04b adds kEqn in two further subsections, numbered 4 and 5, before the Not claimed list. `162` is the
+T20-TRB-04b (2026-12-19) adds kEqn, the one-equation subgrid kinetic-energy model, in §162.4 and §162.5,
+before the Not claimed list. `162` is the
 next free top-level number after `## 161.`.
 
 **Sources.** Vreman, A. W., *Phys. Fluids* 16 (2004) 3670-3681; Nicoud, F., Baya Toda, H., Cabrit, O.,
@@ -68285,9 +68292,111 @@ sigma_i = sqrt(max(lam_i, 0))                                                   
   and non-negative. Measured (f64): written `nut` max 2.05705e-6 (Vreman) and 3.83653e-7 (Sigma) m²/s, and the
   log line `turbulence model: Vreman` / `Sigma`.
 
+### 162.4 kEqn (Yoshizawa 1986)
+
+**Sources.** Yoshizawa, A., *Phys. Fluids* 29 (1986) 2152-2164 (the one-equation subgrid model); Fureby, C.,
+Tabor, G., Weller, H. G. & Gosman, A. D., *Phys. Fluids* 9 (1997) 1416-1429 (its transport form in an
+unstructured finite-volume LES). **Both cited, not read.** Every equation and constant below is as the
+T20-TRB-04 contract states it. No Mallard or Neko source was reviewed.
+
+```
+nu_t = C_k Delta sqrt(k);   min(nu_t, nutMax)                                                   (162.6)
+dk/dt + div(phi k) − div((nu + nu_t) grad k) = G − (2/3) k div u − C_e k^{3/2}/Delta              (162.7)
+G = nu_t P (the RAS core's production);  C_s,eq = C_k^{3/4} / C_e^{1/4}                         (162.8)
+```
+
+* **Constants.** `C_k = 0.094` (case key `Ck`), `C_e = 1.048` (case key `Ce`), as the contract carries them.
+  In local equilibrium (`G = C_e k^{3/2}/Delta`, no transport) (162.6)-(162.7) give Smagorinsky's
+  `nu_t = (C_s,eq Delta)² |S|` with (162.8): `0.094^{3/4}/1.048^{1/4} = 0.167786`, 0.13 % from this solver's
+  Lilly `C_s = 0.168` (§6.5). T-B1 checks it. `LesKEqn::new` refuses `Ck` not finite or negative and `Ce` not
+  finite and positive (`C_e = 0` removes the only sink).
+* **`Ck` names two constants.** Deardorff (§6.5) already reads `Ck` as an alias of its `C_D` (`Ck` first, then
+  `Cd`), and kEqn reads `Ck` as `C_k`. Each model uses only its own field, so the same key sets a different
+  constant by model: `LES { model Deardorff; Ck 0.07; }` sets `C_D`, `LES { model kEqn; Ck 0.07; }` sets `C_k`.
+  Under kEqn `Cd` is refused by name (R-A1, §162.5); Deardorff keeps its lenient read (docs/17 A180).
+* **Discretisation.** `k` is a `GpuScalarField` on the RAS core (`RasCore`, §6), built with no RAS wall faces:
+  `Su = G` explicit, with the previous step's `nu_t`; `Sp = C_e sqrt(max(k, 0))/Delta` (0 where `Delta ≤ 0`), the
+  implicit Patankar sink; `SuSp = (2/3) div u`, split by sign; diffusivity `nu + nu_t` (`sigma_k = 1`). Order in
+  one `correct`: store k's previous level, advance time levels, open the step, `grad U`/`G`/`div u`, the strain
+  rate, §16's `Delta` (with the previous `nu_t`, as `Les`), assemble, the sources kernel, `Su`, `Sp`, `SuSp`, solve
+  with `k`'s controls, bound `k`, its boundary values, then (162.6), `nut`'s boundary values and the Werner-Wengle
+  wall value (§30.1) on the faces `nut`'s own patch type asks for.
+* **Kernels.** `lesKEqnNut` and `lesKEqnSources`, appended to `cuda/les_sgs.cu` after Vreman's and Sigma's;
+  their f64 twins are `les::twin::keqn_nut` and `keqn_sp`.
+* **No subgrid buoyancy.** `G_b` is not added to (162.7) (§30.2's dated note).
+* `wants_van_driest()` is false: `nu_t` goes like `y` with `k = 0` at a resolved wall.
+
+### 162.5 kEqn: checks, drivers and wall rows
+
+* **T-B1** `keqn_constants_reproduce_the_smagorinsky_constant`: `C_k`, `C_e` at `Scalar`; `C_s,eq` 0.167786
+  against `C_s` 0.168, relative 1.2742e-3 (bound 0.01).
+* **T-B2** `the_keqn_kernels_match_the_twin`, on a plain 4³ block, `jittered_block(8, 0.25)` and a block graded
+  20:1 in y, every 7th cell at `k = −1e-6` (10/64, 74/512, 35/240 cells): `nu_t`, `Sp` and `SuSp` against the
+  f64 twin within `roundoff_tol(1e-13)`. Worst relative f64 0 in all three (the kernel reproduces the twin
+  bit for bit there); single 1.243e-7 (`nu_t`), 1.278e-7 (`Sp`), 7.945e-8 (`SuSp`) against 1e-5. Reruns bitwise.
+* **T-B3** `decaying_subgrid_energy_follows_the_exact_solution_at_first_order`: `U = 0` on a plain 4³ block,
+  `k0 = 1`, so `dk/dt = −C_e k^{3/2}/Delta` and `k = (k0^{−1/2} + C_e t/(2 Delta))^{−2}`; to `t = 2.4` in 1000 and
+  2000 Euler steps, `|k/k_exact − 1|` 1.4999e-3 and 7.4969e-4, order 1.00051 (f64); 1.5000e-3, 7.5032e-4,
+  0.99935 (single). Bounds: 0.01 at 2000 steps, order in [0.9, 1.1].
+* **T-B4** `homogeneous_shear_equilibrium_is_smagorinsky`: `U = (S y, 0, 0)`, `S = 10`, `k0 = 1e-4`, `dt = 0.002`,
+  3000 steps. With `s = sqrt(k)` the cell equation is a Riccati equation, `ds/dt = a − b s²`,
+  `a = C_k Delta S²/2`, `b = C_e/(2 Delta)`, whose solution `s* tanh(sqrt(ab) t + atanh(s0/s*))` the step-500
+  value is held against (relative 3.2465e-3 f64, 3.2468e-3 single; bound 0.01); at `t = 6` `k` against
+  `k* = (C_k/C_e) Delta² S²` = 0.560592 and `nu_t` against `Les` Smagorinsky with `C_s = C_s,eq` on the same
+  flow, per cell within `roundoff_tol(1e-6)`: worst 2.763e-8 and 1.382e-8 (f64). Under single (house solver
+  input, tolerance 1e-6, maxIter 100) the per-cell check is printed, not asserted: `k` MISSED in 64/64 cells,
+  worst 1.651e-5 against `roundoff_tol(1e-6)` = 1e-5; `nu_t` worst 8.363e-6, within it.
+  *Cause (a supervisor host probe, not a test):* the cell's step `k_new = (k/dt + G)/(1/dt + Sp)` iterated in f32
+  stops moving once its increment, about `Sp dt |k − k*|`, falls below half an ulp of `k`, so its rounded fixed
+  point sits about `u/(Sp* dt)` from `k*` (`u` = 2^-24, `1/(Sp* dt)` = 159 here). The emulated recurrence gives
+  `k/k* − 1` = −1.652e-5 in f32 (the device's worst 1.651e-5) and −2.763e-8 in f64 at 3000 steps (the f64
+  transient, −2.3e-14 at 6000 steps); the f32 value does not move over the last 50 steps or with 6000 steps, and it
+  scales as `1/dt`: −7.380e-6 at `dt` 0.004, −1.107e-6 at 0.02, −8.904e-5 at 0.0005. It is the method in f32, not
+  a kernel defect, and the tolerance is not loosened.
+* **T-B5** `capture::gates::the_les_keqn_correction_replays_bitwise`: `initialise` then `correct` on a sheared
+  4³ box, fields `k` and `nut`, replays bitwise; registry row `src/models/les_keqn.rs`.
+* **T-B6** (registry): `kEqn` selects `LesModel::KEqn` and reads `Ck` and `Ce` from `LES/` and
+  `LES/kEqnCoeffs/`; under kEqn `Cs`, `Cw`, `Cd`, `Cv` and `Csigma` are refused by name (R-A1's shape, the note
+  `"<key> is <owner>'s coefficient; kEqn reads Ck and Ce (SPEC-LIT 162.4), and a value read and thrown away is
+  SPEC-LIT 40.6's failure"`). `kEqn` leaves the recognised-not-implemented list (`dynamicKEqn` stays), and
+  `RAS { model kEqn; }` gets the "needs `simulationType LES;`" hint.
+* **D8, drivers.** `TurbulenceSelection::transported_fields()` is `["k"]` under LES kEqn and unchanged for every
+  other selection. `ofgpu-lowmach`'s `load_initial_fields` and `ofgpu-buoyant`'s field reads take the
+  selection's list; the mixing rate is the strain rate; `driver_for` and the rigid-body list are unchanged.
+  `k` keeps the case's own patch types on the way out in both writers.
+* **D9.** Under LES with a `k` field a `thermalWallFunction` on `T` is refused (R-K3, `ofgpu-lowmach`); the
+  no-`k` refusal text is unchanged. The wall y+ column is not reported under LES.
+* **D10, wall rows.** Under `"kind": "LES"` a JSONC wall rule that states no `k` gets `fixedValue 0` under
+  `lowRe` and `zeroGradient` otherwise (T-B7, both on all 6 wall patches of the fixture). In both formats a
+  `kLowReWallFunction` on `k` under kEqn is refused (R-K2, T-B8); `kqRWallFunction` and `fixedValue` pass.
+* **The refusals, verbatim.**
+  * R-K1: `ofgpu-lowmach needs `initial.k`: kEqn transports k, the subgrid kinetic energy (SPEC-LIT 162.4),
+    and a field this case does not state would start at zero - nu_t = C_k Delta sqrt(k) is then zero and k is
+    never produced, the model's absorbing state; state its start value`
+  * R-K2: `{source}: patch "{patch}" gives k kLowReWallFunction, a RAS wall function that sets k from a y+
+    law; kEqn's k is the subgrid energy, which vanishes at a resolved no-slip wall (SPEC-LIT 162.5). Use
+    fixedValue 0 (resolved wall) or zeroGradient (with wernerWengleWallFunction on nut)`
+  * R-K3: `T names a thermalWallFunction patch, but kEqn's k is the subgrid energy, not the turbulence kinetic
+    energy SPEC-LIT §29.3's u_tau = C_mu^{1/4} sqrt(k_P) reads (SPEC-LIT §13.4)`
+* **T-B9**, `ofgpu-lowmach` on `les_case_text("kEqn", true)` (the T-A9 duct with `k` 1e-4 on the inlet and in
+  `initial`), 3 Euler steps: written `k` min 1.00848e-4, max 2.13375e-2, `nut` max 2.58426e-4, all finite and
+  non-negative; the same case without `initial.k` is refused by R-K1, and with a `thermalWallFunction` wall `T`
+  by R-K3 (f64).
+* **T-B10**, `ofgpu-buoyant` on the generated 4³ plume with `simulationType LES; LES { model kEqn; }`, Euler under
+  PIMPLE, `deltaT` 0.01, gravity on, 2 iterations: it reads `0/k` and writes a finite `k`, max 1.55905e-2 (f64).
+* **Smoke (recorded, nothing claimed; f64).** `ofgpu-lowmach` on the kEqn duct, `-iters 50 -endTime 0.05
+  -deltaT 0.001`: ran to its budget (50 steps), last report line `iter 49 |U| res 0.0106475 |p| res 5.093e-03`,
+  written `k` [1.079e-2, 2.9489] and `nut` [1.8377e-4, 3.03805e-3], finite. `ofgpu-buoyant` on a copy of
+  `cases/plumeB` as an LES kEqn case (Euler, `deltaT` 0.01, PIMPLE, its own `0/k`), `-iters 20`: not converged
+  in 20 iterations, last residuals `Ux 1.256e-03 Uy 5.529e-03 Uz 5.039e-03 p 1.680e-03 k 3.314e-01`, written
+  `k` [1.33531e-2, 2.35009e-2] and `nut` [1.62193e-3, 2.15171e-3], finite.
+
 ### 162.6 Not claimed
 
 No a-posteriori LES case (a decaying-HIT or Taylor-Green run) for either model; Vreman's per-direction
 `Delta_m`; a Sigma path through an SVD on the device; a subgrid buoyancy term; dynamic procedures
 (`dynamicKEqn`, `dynamicLagrangian`); a JSONC `coeffs` route for LES. The papers' own pages were not read
-(§162 header).
+(§162 header). For kEqn (§162.4-§162.5): an a-posteriori LES case; a subgrid `G_b`; a restart of `k` (no test
+reads one back); kEqn in any driver but
+`ofgpu-lowmach` and `ofgpu-buoyant`; `C_k` and `C_e` against the papers' own pages; the smoke runs above as
+results.

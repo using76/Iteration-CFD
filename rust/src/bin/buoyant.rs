@@ -2058,7 +2058,8 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
     // for the k-epsilon and k-omega families exactly `k` and the
     // dissipation field, in the order this list always had.
     let mut required = vec!["U", "p", "T"];
-    required.extend_from_slice(selection.model.transported_fields());
+    // SPEC-LIT §162.5: the selection's list - `k` under LES kEqn.
+    required.extend_from_slice(selection.transported_fields());
     for name in &required {
         if !t_dir.join(name).exists() {
             return Err(Error::Config(format!(
@@ -2073,9 +2074,10 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
 
     let raw_u = read_vector_field(&t_dir.join("U"), hm.n_cells)?;
     let raw_p = read_scalar_field(&t_dir.join("p"), hm.n_cells)?;
-    let mut raw_k = match diss_name {
-        Some(_) => read_scalar_field(&t_dir.join("k"), hm.n_cells)?,
-        None => RawScalarField::default(),
+    let mut raw_k = if selection.transported_fields().contains(&"k") {
+        read_scalar_field(&t_dir.join("k"), hm.n_cells)?
+    } else {
+        RawScalarField::default()
     };
     let mut raw_diss = match diss_name {
         Some(name) => read_scalar_field(&t_dir.join(name), hm.n_cells)?,
@@ -2084,7 +2086,6 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
     // SPEC-LIT §58.1 (T20-TRB-02a D1): `nuTilda`, `gamma`, `ReThetat` - the
     // transported fields beyond `k` and the dissipation field.
     let raw_extra: Vec<(&'static str, RawScalarField)> = selection
-        .model
         .transported_fields()
         .iter()
         .copied()
@@ -2308,6 +2309,13 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
             raw_nut_for_walls.as_ref(),
             &t_dir.join("nut").display().to_string(),
         )?;
+    }
+    // SPEC-LIT §162.5 (T20-TRB-04b, R-K2): kEqn's subgrid k takes no RAS k
+    // wall function.
+    if selection.model == RasModel::Les
+        && selection.les.as_ref().is_some_and(|l| l.model == ofgpu::models::les::LesModel::KEqn)
+    {
+        ofgpu::field_setup::refuse_keqn_k_wall_types(&raw_k, &t_dir.join("k").display().to_string())?;
     }
     // SPEC-LIT §30.1: an LES case has no dissipation field for `WallFaces` to
     // read `constrained_cells` from, but it still has a `nut` file that may
@@ -2549,6 +2557,8 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
     // field names this run's model actually has - see `FieldWriter::raw_turb`.
     let mut raw_turb: Vec<(&'static str, RawScalarField)> = match diss_name {
         Some(name) => vec![("k", raw_k), (name, raw_diss)],
+        // SPEC-LIT §162.5: LES kEqn's `k` keeps the case's own patch types.
+        None if selection.transported_fields().contains(&"k") => vec![("k", raw_k)],
         None => Vec::new(),
     };
     // SPEC-LIT §58.1 (T20-TRB-02a D1): the extra fields keep their patch types.
@@ -3880,5 +3890,55 @@ mod buoyant_tests {
         std::fs::remove_file(case.join("0").join("nuTilda")).expect("remove 0/nuTilda");
         let e = trb02_run(&case).expect_err("an SA case without 0/nuTilda must be refused").to_string();
         assert!(e.contains("has no nuTilda field"), "{e}");
+    }
+
+    /// T-B10 (T20-TRB-04b, SPEC-LIT 162.5): the generated 4 x 4 x 4 plume,
+    /// gravity on, as an LES kEqn case (`simulationType LES; LES { model
+    /// kEqn; }`, Euler under PIMPLE, deltaT 0.01) reads its `0/k`, runs 2 steps and writes
+    /// a finite `k` that is positive somewhere.
+    #[test]
+    fn an_les_keqn_case_directory_reads_and_writes_k() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let case = scratch_dir("trb04b_b10").join("case");
+        write_case(&case, CaseKind::Plume, 4, 4, 4).expect("generate the plume case");
+        for (file, from, to) in [
+            ("system/fvSchemes", "default         steadyState;", "default         Euler;"),
+            ("system/controlDict", "deltaT          1;", "deltaT          0.01;"),
+            (
+                "system/fvSolution",
+                "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n}",
+                "PIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n    nOuterCorrectors 1;\n    nCorrectors 2;\n}",
+            ),
+        ] {
+            apply(&case, &Knob { label: file, file, from, to, pre: NO_PRE }, true);
+        }
+        let mt = case.join("constant").join("momentumTransport");
+        let text = std::fs::read_to_string(&mt).expect("momentumTransport");
+        let head = text.split("simulationType").next().expect("a header");
+        std::fs::write(
+            &mt,
+            format!("{head}simulationType  LES;\n\nLES\n{{\n    model           kEqn;\n    delta           cubeRootVol;\n}}\n"),
+        )
+        .expect("write momentumTransport");
+        assert!(case.join("0").join("k").exists(), "the generated plume has no 0/k");
+
+        trb02_run(&case).expect("the LES kEqn plume runs");
+        let last = std::fs::read_dir(&case)
+            .expect("case dir")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().to_string();
+                n.parse::<f64>().ok().filter(|t| *t > 0.0).map(|t| (t, e.path()))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .expect("a written time directory")
+            .1;
+        let k = read_scalar_field(&last.join("k"), 64).expect("the written k").internal;
+        let max = k.iter().fold(Scalar::NEG_INFINITY, |a, &b| a.max(b));
+        println!("T-B10: written k max {max:e} at {}", last.display());
+        assert!(k.iter().all(|v| v.is_finite()), "k {k:?}");
+        assert!(max > 0.0 as Scalar, "k max {max:e}");
     }
 }
