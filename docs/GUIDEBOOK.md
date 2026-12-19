@@ -757,7 +757,9 @@ Wilcox(2008)는 2006 모델의 부력 생성항을 정하지 않으므로 중력
 LES `kEqn`(SPEC-LIT §162.4-§162.5)은 아격자 운동에너지 `k`를 수송하므로 JSONC는
 `initial.k`, 케이스 디렉터리는 `0/k`가 있어야 하고, `k`를 적지 않은 벽 규칙은
 `lowRe`에서 `fixedValue 0`, 그 밖에서는 `zeroGradient`가 되며, 아격자 부력
-생성항은 없습니다.
+생성항은 없습니다. JSONC LES에서 `nut`을 적지 않은 벽 규칙은 `standard`/`spalding`이면
+Werner-Wengle(Spalding 식이 아닌 멱법칙), `lowRe`이면 해상된 벽(`nu_t,w = 0`)이 되고
+`rough`는 거부되며, 벽모형을 쓰는 케이스는 `initial.nut`이 있어야 합니다(SPEC-LIT §162.7).
 
 ### 난류 전용 드라이버는 언제 쓰는가
 

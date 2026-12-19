@@ -3327,6 +3327,13 @@ already use. The three take no part in the consistency contract above: its row
 is `nut`/`k`/`epsilon`/`omega`, and none of the three has a wall-function
 column.
 
+*(2026-12-20, T20-TRB-04c)* The table above is the RAS one. Under the JSONC
+reader's `"kind": "LES"` a wall rule's `nut` takes §30.1's row instead
+(`standard`/`spalding` -> `wernerWengleWallFunction`, `lowRe` ->
+`nutLowReWallFunction`, `rough` refused), with the same precedence; a JSONC rule
+can name `wernerWengleWallFunction` itself. A hybrid (§57) keeps this table.
+§162.7.
+
 ### 29.2 Rough walls — completing §15.3
 
 §15.3 already specifies the Cebeci-Bradshaw downshift dB(Ks+, Cs). The
@@ -3436,6 +3443,13 @@ Selection: the `wallTreatment` rows of §29.1 apply to RAS; under
 `simulationType LES` the presets map `standard|spalding -> wernerWengle`,
 `lowRe -> resolved (nu_t,w = 0)`, and `rough` is a §13.4 error naming the
 two (a rough LES wall model is future work, not an alias).
+
+*(2026-12-20, T20-TRB-04c)* The mapping above now holds in the JSONC route:
+under `"kind": "LES"` a wall rule that states no `nut` lowers to this row
+(before, `standard`/`spalding` lowered to §29.1's RAS `nut` and ran with no wall
+model), `rough` is refused (R-L1), and a wall model with no `initial.nut` is
+refused (R-L3). `wernerWengleWallFunction` under a RAS model is refused (R-W1).
+§162.7.
 
 ### 30.2 Turbulence selection in the coupled solvers
 
@@ -68816,3 +68830,126 @@ No a-posteriori LES case (a decaying-HIT or Taylor-Green run) for either model; 
 reads one back); kEqn in any driver but
 `ofgpu-lowmach` and `ofgpu-buoyant`; `C_k` and `C_e` against the papers' own pages; the smoke runs above as
 results.
+The JSONC LES wall rows (Werner-Wengle under `standard`/`spalding`) and R-W1 are §162.7 (T20-TRB-04c).
+
+### 162.7 The JSONC LES wall rows, and Werner-Wengle refused under RAS (T20-TRB-04c)
+
+*(2026-12-20.)* §30.1's LES row held in the dictionary route's tests only (`apply_les_wall_treatment_defaults`
+is test-only, and the dictionary route has no LES `wallTreatment` expansion). The JSONC route lowered an LES
+case's `nut` through §29.1's RAS row: under `"kind": "LES"` a `standard` or `spalding` wall got
+`nutkWallFunction` or `nutUWallFunction`, which the LES wall pass does not select (`les_nut_wall_faces` takes
+only `wernerWengleWallFunction`), so those walls ran with zero-gradient `nut` and no wall model; `rough` lowered
+to `nutkRoughWallFunction` and ran with none either; JSONC could not name Werner-Wengle at all; an LES case without
+`initial.nut` lowered no `nut` field, so its walls had no wall model whatever `wallTreatment` said; and
+`wernerWengleWallFunction` under a RAS model was zero-gradient too (`nut_wall_faces` skips it). No new equation:
+Werner & Wengle (1991) is §30.1's.
+
+**Decisions.**
+* **D1.** Under `"kind": "LES"` a JSONC wall rule that states no `nut` takes §30.1's row through
+  `WallTreatment::les_nut_type_at`: `standard` and `spalding` -> `wernerWengleWallFunction`, `lowRe` ->
+  `nutLowReWallFunction` (the RAS preset's own string, so `lowRe` lowers byte-identically), `rough` -> R-L1. The
+  rule's own `treatment` overrides `turbulence.wallTreatment`, and an explicit `nut` on the rule still wins
+  (§29.1's precedence). No `value` is set, as for the RAS preset. A hybrid RANS-LES model (§57, the
+  `HYBRID_REGISTRY` names, stated under `"kind": "LES"`) is excluded: its walls run the RAS route
+  (`WallFaces::from_case`) and keep §29.1's row. The brief's condition named LES alone; the exclusion was the
+  coder's, and the review kept it: §58.1 gives SST's hybrids `0/k`, `0/omega` and `0/nut` exactly as §6.3 does,
+  §57.10 (5) says a hybrid's RANS branch carries the near-wall treatment, and `ofgpu-lowmach` takes every model
+  with a dissipation field through `WallFaces::from_case`, so a hybrid's walls lowered to
+  `wernerWengleWallFunction` would be R-W1 at run time.
+  *Not changed here (REVIEW-LATER):* §162.5's D10 `k` row (T20-TRB-04b) is keyed on `"kind": "LES"` alone, so a
+  hybrid under it lowers a wall's `k` to `zeroGradient` or `fixedValue 0` where §29.1 gives `kqRWallFunction` or
+  `kLowReWallFunction`. The numbers do not change: `field_setup.rs` gives `kqRWallFunction` and `zeroGradient` the
+  one coefficient triple (0, 0, 0), and `kLowReWallFunction` and `fixedValue 0` the triple (1, 0, 0). No kernel
+  reads `k`'s patch kind; `turbNutBoundary` reads `nut`'s. The consistency contract accepts either name beside
+  the row's `nut`, because it reads `zeroGradient` and `fixedValue` on `k` as no opinion. Only the names differ
+  from §29.1's; the fix is the same hybrid condition on that row.
+* **D2.** `spalding` under LES is Werner-Wengle's power law, not Spalding's formula: §30.1 states it, `les_nut_type`
+  and its test pin it, and both rows are velocity-based (u_tau from the local velocity, no `k`).
+* **D3.** `rough` is refused by its LES meaning before `Roughness::resolve`, so a rough LES rule without `Ks` is
+  told there is no rough LES wall model, not that it needs `Ks`. `les_nut_type()` delegates to
+  `les_nut_type_at("RAS/wallTreatment (simulationType LES)")`, its text unchanged; `-permissive` substitutes
+  Werner-Wengle with its warning.
+* **D4.** Under LES with no `initial.nut`, the first wall rule (mesh patch order) whose effective treatment is not
+  `lowRe` and which states no `nut` is refused (R-L3). A rule that states `nut` without `initial.nut` lowers as
+  before. Synthesising a `nut` field was rejected: it would also need a `nut` row on every inlet and open rule.
+* **D5.** `TurbBc::WernerWengleWallFunction { value }` (`"type": "wernerWengleWallFunction"`), lowered as
+  `nutkWallFunction` is: the type, then `value`. One `TurbBc` branch in `docs/schema/case-1.json`.
+* **D6.** `WallFaces::from_case`, the RAS route of every RAS driver, first calls
+  `refuse_les_wall_models_under_ras` when `nut` is given: topology patches skipped first (§15.5's rule), the first
+  patch in mesh order whose `nut` names an entry of `LES_ONLY_NUT_TYPES` (`[("wernerWengleWallFunction", "30.1")]`,
+  a table T20-TRB-07b extends) is R-W1. `grep -rni wernerWengle src/bin src/blockgen.rs` finds two comments
+  (`buoyant.rs`, `lowmach.rs`) and validate's two host checks of the WW functions; no case or gate names it
+  under RAS.
+* **D7, not changed.** A RAS `nut` wall function under LES stays "no LES wall model here" (`models/les.rs`'s
+  documented choice; TRB-04's `plumeB_les` control relies on it); the JSONC LES thermal preset; the dictionary
+  route's lack of an LES `wallTreatment` expansion; `wallFunctions.kappa`/`E`, which Werner-Wengle does not read.
+
+**The refusals, verbatim.**
+* R-L1 (`les_nut_type_at`, setting `patches: rule "{pattern}" wallTreatment (turbulence.kind LES)`):
+  `patches: rule "wall.*" wallTreatment (turbulence.kind LES): "rough" is not supported by ofgpu; available:
+  standard or spalding (-> wernerWengleWallFunction), lowRe (-> nutLowReWallFunction, nu_t,w = 0)` and, on its
+  own line, ``(run with -permissive to substitute wernerWengleWallFunction (the `standard` row's LES wall model) and
+  continue)``
+* R-L3 (the lowering): `patches: rule "{pattern}" gives its walls wallTreatment "{t}" (turbulence.kind LES), a
+  wall model that lives on nut's wall faces (SPEC-LIT 30.1), but the case states no initial.nut, so no nut field
+  is lowered and those walls would run with no wall model; state initial.nut (0 is the usual start), or give the
+  walls wallTreatment "lowRe" for a resolved wall`, `{t}` the JSONC spelling (`standard`, `spalding`, `rough`)
+* R-W1 (`WallFaces::from_case`): `{nut.name}: patch "{patch}" gives nut {type}, an LES wall model (SPEC-LIT
+  {sec}), but this case runs a RAS model, whose wall treatment is SPEC-LIT 29.1's; give nut a RAS wall function
+  (nutkWallFunction, nutUWallFunction) or nutLowReWallFunction, or run the case as simulationType LES`
+
+**The twin, and T5.** `cases/plume.jsonc` against a scratch LES copy of `cases/plumeB`, both in `ofgpu-lowmach` as
+LES Smagorinsky (`cubeRootVol`), Euler, PIMPLE 1 outer x 2 correctors, `-iters 3 -endTime 0.03 -deltaT 0.01
+-check 100`, 82,320 cells; the JSONC side with no `k`/`epsilon`/`omega` and the wall rule's `nut` removed, the
+dictionary side with `0/U`'s `noSlip` walls written as `fixedValue uniform (0 0 0)`. Brief phase (the
+`8713cf8`-era binary) and before this unit (the `592567a` binaries, the same result):
+
+| JSONC walls | Dictionary `0/nut` walls | Every file of the two written `0.03/` |
+|---|---|---|
+| `lowRe` | `nutLowReWallFunction` | identical |
+| `standard` | `nutkWallFunction` | identical - JSONC `standard` was "no wall model" |
+| `standard` | `wernerWengleWallFunction` | `T`, `U`, `nut`, `p`, `rho` differ |
+
+The same pair as RAS kEpsilon (steady, 3 iterations) is identical in every field and residual line. T5
+`the_jsonc_les_wall_presets_run_the_dictionary_route_s_werner_wengle_bitwise` (f64) builds both legs from the
+repository files and compares every file of both `0.03/` byte for byte: control (`lowRe` against
+`nutLowReWallFunction`), `standard`, `spalding` and an explicit `lowRe` rule naming `wernerWengleWallFunction`
+(each against `wernerWengleWallFunction`) are all identical, about 1.5 s a leg. Before this unit the control was
+identical, `standard` and `spalding` differed in `T`, `U`, `nut`, `p` and `rho`, and the explicit leg did not
+parse (`unknown variant wernerWengleWallFunction`).
+
+**What moves (recorded, not gated).**
+1. In-tree JSONC LES cases at `592567a`: `cases/` ships none (`cases/README.md`'s LES paragraph is prose);
+   `ofgpu-lowmach`'s `les_case_text` (`lowRe`, T-A9 and T-B9) is unchanged - both run with the same printed values
+   as §162.3 and §162.5; TRB-04b's `lesduct_*` smokes (`lowRe`) are unchanged, bitwise below; case_json's
+   `jsonc_kind_les_routes_to_the_les_selector` and the `standard` leg of
+   `an_les_case_s_k_wall_preset_is_the_resolved_row` each gain `initial.nut = 0` (R-L3), assertions unchanged;
+   `a_jsonc_hybrid_is_judged_on_its_own_div_phi_u` (kOmegaSSTDDES under `"kind": "LES"`, `standard`, no
+   `initial.nut`) is unchanged by D1's hybrid exclusion; every dictionary LES case, TRB-04's `plumeB_les` included,
+   is unchanged (no JSONC lowering). The GUI server and `tools/` hold no JSONC LES case.
+2. The twin's JSONC `standard` leg, before (zero-gradient `nut`) and after (Werner-Wengle, equal to the dictionary
+   WW run), at 3 steps, `tau_w (magnitude)`: wallXMin 1.99309e-7 -> 3.20164e-7 Pa, wallYMin 7.11907e-4 ->
+   8.0303e-5 Pa, wallYMax 6.18572e-4 -> 7.25314e-5 Pa, floor 2.30696e-3 -> 2.13441e-4 Pa, ceiling 6.37601e-4 ->
+   7.59395e-5 Pa; `U_b` 0.0671215 -> 0.0671019 m/s; iteration-2 `|p| res` 1.338e-2 -> 1.129e-2. Under Smagorinsky
+   the zero-gradient wall took the first cell's `nu_t`, larger than the Werner-Wengle `nu_t,w` here.
+3. A second point, the T20-TRB-07 brief's channel probe `ch_small.jsonc` (WALE, `standard`, `initial.nut` 0,
+   16 x 16 x 8 cells, cyclic in x and z, 1 m/s2 body force, `nu` 5e-4, `U` 20 m/s at the start), 500 steps of
+   0.004 s: `U_b` 21.6839 m/s before, 20.2667 m/s after; the printed wall `tau_w` 0.188311 Pa before, 0.532187 Pa
+   after. Here the wall model raises the wall shear, where in the plume it lowered it: the direction depends on
+   the subgrid model and the flow. Nothing is claimed from either point.
+4. A hybrid (§57-§58, any `simulationType` that selects one) whose `nut` names `wernerWengleWallFunction` is now
+   R-W1. Its walls run `WallFaces::from_case`, which before this unit skipped the name, so that wall ran
+   zero-gradient `nut` with no wall model. This is D6's class and is intended. R-W1's remedy list
+   (`nutkWallFunction`, `nutUWallFunction`, `nutLowReWallFunction`) holds for a hybrid. Its words "this case runs a
+   RAS model" then mean the hybrid's RANS branch, and its last remedy ("run the case as simulationType LES") does
+   not apply. *REVIEW-LATER:* a text that names the hybrid, written when T20-TRB-07b adds its row to
+   `LES_ONLY_NUT_TYPES`. No shipped case or gate names the type under a hybrid.
+
+**Bitwise.** Every RAS path except a `nut` naming `wernerWengleWallFunction` (now R-W1), every JSONC LES case on
+`lowRe`, every dictionary case and every kernel are unchanged: `ofgpu-validate -sections 10,14-28,30-34,37` ROWS
+IDENTICAL 516 and `-sections 66-69,77` ROWS IDENTICAL 139 (the same 11 pre-existing FAIL lines before and after),
+and `diff -r` is empty for zpgPlateSST, plume, the Smagorinsky, WALE and kEqn LES ducts (`ofgpu-lowmach`),
+`cases/plumeB` and its LES Smagorinsky and kEqn copies (`ofgpu-buoyant`) and compressibleTube
+(`ofgpu-compressible`), the logs differing only on timing and path lines; no `.cu` file changed (SASS IDENTICAL 58 in f64 and 57 in single).
+
+**Not claimed.** D7's four; a rough LES wall model; the twin and channel numbers as results.

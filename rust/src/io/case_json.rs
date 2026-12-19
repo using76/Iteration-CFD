@@ -1058,6 +1058,10 @@ pub enum TurbBc {
     /// `lowRe` preset row's `k`, nameable explicitly on one patch.
     #[serde(rename = "kLowReWallFunction")]
     KLowReWallFunction { value: f64 },
+    /// SPEC-LIT §30.1: the LES wall model, nameable on one patch - what the `standard`/`spalding` rows lower to under LES.
+    /// Refused under a RAS model (SPEC-LIT §162.7, R-W1).
+    #[serde(rename = "wernerWengleWallFunction")]
+    WernerWengleWallFunction { value: f64 },
 }
 
 /// The turbulence intensity/mixing-length estimate an inlet carries, in the
@@ -1096,6 +1100,9 @@ pub struct JsonPatchRule {
     pub epsilon: Option<TurbBc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omega: Option<TurbBc>,
+    /// `nut`'s own condition. A wall rule without one takes its `treatment`'s row: SPEC-LIT §29.1's under RAS,
+    /// §30.1's under LES (`standard`/`spalding` -> `wernerWengleWallFunction`, `lowRe` -> `nutLowReWallFunction`,
+    /// `rough` refused) - SPEC-LIT §162.7.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nut: Option<TurbBc>,
     /// `nuTilda`'s own condition (SPEC-LIT 58.1); a wall rule without one takes `fixedValue 0`.
@@ -3610,6 +3617,11 @@ fn turb_bc_spec(bc: &TurbBc) -> PatchFieldSpec {
             s.value = vec![*value as Scalar];
             s
         }
+        TurbBc::WernerWengleWallFunction { value } => {
+            let mut s = spec("wernerWengleWallFunction");
+            s.value = vec![*value as Scalar];
+            s
+        }
     }
 }
 
@@ -3719,6 +3731,13 @@ fn turb_field_spec(
     } else {
         treatment
     };
+    // SPEC-LIT §30.1, §162.7 (T20-TRB-04c, D1/D3): under LES `nut`'s wall row
+    // is §30.1's, ahead of `Roughness::resolve`, so `rough` is R-L1 before any
+    // `Ks` question. A hybrid (§57) runs the RAS wall route and keeps §29.1's.
+    if turbulence_kind == Some(TurbulenceKind::Les) && field_name == "nut" && !is_hybrid(model_name) {
+        let t = treatment.les_nut_type_at(&format!("{setting} wallTreatment (turbulence.kind LES)"))?;
+        return Ok(spec(t));
+    }
     let roughness = crate::io::case::Roughness::resolve(
         treatment,
         rule.ks.map(|v| v as Scalar),
@@ -3738,6 +3757,12 @@ fn turb_field_spec(
         });
     }
     Ok(wall_preset_bc_spec(treatment, roughness, field_name))
+}
+
+/// True when `model_name` is a hybrid RANS-LES model (§57) - stated under
+/// `"kind": "LES"`, but its walls run the RAS route (`WallFaces::from_case`).
+fn is_hybrid(model_name: Option<&str>) -> bool {
+    model_name.is_some_and(|m| crate::models::registry::available_hybrid_models().contains(&m))
 }
 
 /// Every patch NAME actually present in the mesh: the six boundary slots plus
@@ -4228,6 +4253,32 @@ impl JsonCase {
             }))
         };
 
+        // SPEC-LIT §162.7 (T20-TRB-04c, D4, R-L3): an LES wall model lives on
+        // `nut`'s wall faces, so a wall rule asking for one needs a `nut` field.
+        if turbulence_kind == Some(TurbulenceKind::Les)
+            && self.initial.nut.is_none()
+            && !is_hybrid(turbulence_model.as_deref())
+        {
+            for pname in &names {
+                let rule = resolve_patch_rule(&self.patches, pname)?;
+                let t = rule.wall_treatment.unwrap_or(wall_treatment_default).to_case();
+                if rule.kind != PatchPresetKind::Wall
+                    || rule.nut.is_some()
+                    || t == crate::io::case::WallTreatment::LowRe
+                {
+                    continue;
+                }
+                return Err(Error::Config(format!(
+                    "patches: rule \"{}\" gives its walls wallTreatment \"{}\" (turbulence.kind LES), \
+                     a wall model that lives on nut's wall faces (SPEC-LIT 30.1), but the case states \
+                     no initial.nut, so no nut field is lowered and those walls would run with no wall \
+                     model; state initial.nut (0 is the usual start), or give the walls wallTreatment \
+                     \"lowRe\" for a resolved wall",
+                    rule.pattern,
+                    t.name()
+                )));
+            }
+        }
         let mut k_field = turb_field(self.initial.k, "k", "[0 2 -2 0 0 0 0]")?;
         let mut epsilon_field = turb_field(self.initial.epsilon, "epsilon", "[0 2 -3 0 0 0 0]")?;
         let mut omega_field = turb_field(self.initial.omega, "omega", "[0 0 -1 0 0 0 0]")?;
@@ -6457,6 +6508,7 @@ mod tests {
             wall_treatment: WallTreatmentKind::Standard,
             coeffs: Default::default(),
         });
+        case.initial.nut = Some(0.0);
         let lowered = case.lower().expect("lowers");
         let mut cc = lowered.to_case_controls();
         // A pure LES needs a time scheme (SPEC-LIT §30.2, T20-TRB-01).
@@ -6500,6 +6552,9 @@ mod tests {
                 coeffs: Default::default(),
             });
             case.initial.k = Some(1e-4);
+            if wt == WallTreatmentKind::Standard {
+                case.initial.nut = Some(0.0);
+            }
             let lowered = case.lower().unwrap_or_else(|e| panic!("{wt:?}: {e}"));
             let k = lowered.k_field.as_ref().expect("initial.k lowers a k field");
             for (p, s) in &k.boundary {
@@ -6510,6 +6565,118 @@ mod tests {
             }
             println!("T-B7: {wt:?} -> k {want} on {} wall patches", k.boundary.len());
         }
+    }
+
+    /// [`minimal_case_with_mesh`] (six wall patches) under `kind`/`model` at
+    /// `wt`, with `initial.nut` 0 - the T20-TRB-04c fixture.
+    fn nut_case(kind: TurbulenceKind, model: &str, wt: WallTreatmentKind) -> JsonCase {
+        let mut case = minimal_case_with_mesh("");
+        case.turbulence = Some(JsonTurbulence {
+            kind,
+            model: model.to_string(),
+            wall_functions: JsonWallFunctions { kappa: 0.41, e: 9.8 },
+            wall_treatment: wt,
+            coeffs: Default::default(),
+        });
+        case.initial.nut = Some(0.0);
+        case
+    }
+
+    /// The lowered `nut` type on every patch, in patch-name order.
+    fn nut_types(case: &JsonCase) -> Vec<(String, String)> {
+        let lowered = case.lower().unwrap_or_else(|e| panic!("lowers: {e}"));
+        let nut = lowered.nut_field.expect("initial.nut lowers a nut field");
+        nut.boundary.iter().map(|(p, s)| (p.clone(), s.type_name.clone())).collect()
+    }
+
+    /// T20-TRB-04c T2 (SPEC-LIT §30.1, §162.7): under `"kind": "LES"` a wall
+    /// rule without its own `nut` takes §30.1's row; `rough` is R-L1 before
+    /// any `Ks` question; RAS is unchanged; no `initial.nut` beside a wall
+    /// model is R-L3.
+    #[test]
+    fn an_les_case_s_nut_wall_preset_is_the_les_row() {
+        use TurbulenceKind::{Les, Ras};
+        use WallTreatmentKind::{LowRe, Rough, Spalding, Standard};
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        crate::io::contract::reset_warnings();
+        let all = |v: &[(String, String)], want: &str| v.len() == 6 && v.iter().all(|(_, t)| t == want);
+        // Rows.
+        for (wt, want) in [
+            (Standard, "wernerWengleWallFunction"),
+            (Spalding, "wernerWengleWallFunction"),
+            (LowRe, "nutLowReWallFunction"),
+        ] {
+            let got = nut_types(&nut_case(Les, "Smagorinsky", wt));
+            println!("T2 rows: {wt:?} -> {got:?}");
+            assert!(all(&got, want), "{wt:?}: {got:?}");
+        }
+        // Override: the rule's own treatment wins over the case's.
+        let mut case = nut_case(Les, "Smagorinsky", LowRe);
+        let mut first = case.patches[0].clone();
+        first.pattern = "xa".to_string();
+        first.wall_treatment = Some(Spalding);
+        case.patches.insert(0, first);
+        for (p, t) in nut_types(&case) {
+            let want = if p == "xa" { "wernerWengleWallFunction" } else { "nutLowReWallFunction" };
+            assert_eq!(t, want, "override: patch {p}");
+        }
+        // Rough, with and without Ks: R-L1, never the Ks text.
+        for ks in [Some(1e-3), None] {
+            let mut case = nut_case(Les, "Smagorinsky", Rough);
+            case.patches[0].ks = ks;
+            let msg = case.lower().err().expect("rough under LES is refused").to_string();
+            println!("T2 R-L1 (Ks {ks:?}): {msg}");
+            assert!(msg.contains("patches: rule \".*\" wallTreatment (turbulence.kind LES)"), "{msg}");
+            assert!(msg.contains("rough") && msg.contains("wernerWengle"), "{msg}");
+            assert!(!msg.contains("Ks"), "{msg}");
+        }
+        // RAS unchanged.
+        for (wt, want) in [(Standard, "nutkWallFunction"), (Spalding, "nutUWallFunction")] {
+            let got = nut_types(&nut_case(Ras, "kEpsilon", wt));
+            assert!(all(&got, want), "RAS {wt:?}: {got:?}");
+        }
+        // A hybrid under "kind": "LES" runs the RAS wall route: unchanged.
+        let got = nut_types(&nut_case(Les, "kOmegaSSTDDES", Standard));
+        assert!(all(&got, "nutkWallFunction"), "hybrid: {got:?}");
+        // R-L3: a wall model and no initial.nut.
+        let mut case = nut_case(Les, "Smagorinsky", Standard);
+        case.initial.nut = None;
+        let msg = case.lower().err().expect("R-L3").to_string();
+        println!("T2 R-L3: {msg}");
+        assert_eq!(
+            msg,
+            "patches: rule \".*\" gives its walls wallTreatment \"standard\" (turbulence.kind LES), \
+             a wall model that lives on nut's wall faces (SPEC-LIT 30.1), but the case states no \
+             initial.nut, so no nut field is lowered and those walls would run with no wall model; \
+             state initial.nut (0 is the usual start), or give the walls wallTreatment \"lowRe\" for \
+             a resolved wall"
+        );
+        let mut case = nut_case(Les, "Smagorinsky", LowRe);
+        case.initial.nut = None;
+        assert!(case.lower().expect("lowRe without initial.nut lowers").nut_field.is_none());
+    }
+
+    /// T20-TRB-04c T3 (SPEC-LIT §30.1, §162.7): a rule's `nut` can name the
+    /// LES wall model; it lowers as `nutkWallFunction` does, type then value.
+    #[test]
+    fn a_werner_wengle_rule_lowers_to_its_nut_condition() {
+        let bc: TurbBc =
+            serde_json::from_str(r#"{ "type": "wernerWengleWallFunction", "value": 0 }"#).expect("parses");
+        let mut case = nut_case(TurbulenceKind::Les, "Smagorinsky", WallTreatmentKind::LowRe);
+        case.patches[0].nut = Some(bc);
+        let lowered = case.lower().expect("lowers");
+        let nut = lowered.nut_field.expect("nut lowers");
+        assert_eq!(nut.boundary.len(), 6);
+        for (p, s) in &nut.boundary {
+            assert_eq!(s.type_name, "wernerWengleWallFunction", "patch {p}");
+            assert_eq!(s.value, vec![0.0 as Scalar], "patch {p}");
+        }
+        let e = serde_json::from_str::<TurbBc>(r#"{ "type": "wernerWengleWallFunction" }"#)
+            .expect_err("value is required")
+            .to_string();
+        println!("T3 missing value: {e}");
+        assert!(e.contains("value"), "{e}");
     }
 
     /// SPEC-LIT §57.10 guard 2 on a JSONC case (T20-TRB-02b, docs/17 A155):

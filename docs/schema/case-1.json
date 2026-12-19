@@ -2556,6 +2556,7 @@
           ]
         },
         "nut": {
+          "description": "`nut`'s own condition. A wall rule without one takes its `treatment`'s row: SPEC-LIT §29.1's under RAS,\n§30.1's under LES (`standard`/`spalding` -> `wernerWengleWallFunction`, `lowRe` -> `nutLowReWallFunction`,\n`rough` refused) - SPEC-LIT §162.7.",
           "anyOf": [
             {
               "$ref": "#/$defs/TurbBc"
@@ -4357,6 +4358,25 @@
             "type": {
               "type": "string",
               "const": "kLowReWallFunction"
+            },
+            "value": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "description": "SPEC-LIT §30.1: the LES wall model, nameable on one patch - what the `standard`/`spalding` rows lower to under LES.\nRefused under a RAS model (SPEC-LIT §162.7, R-W1).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "wernerWengleWallFunction"
             },
             "value": {
               "type": "number",

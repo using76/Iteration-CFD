@@ -813,7 +813,11 @@ relative (Re_tau 576.69 and 2358, §143.4).
 LES `kEqn` (SPEC-LIT §162.4-§162.5) transports the subgrid kinetic energy `k`,
 so it needs `initial.k` in a JSONC case (or `0/k` in a case directory); a wall
 rule that states no `k` gets `fixedValue 0` under `lowRe` and `zeroGradient`
-otherwise, and there is no subgrid buoyancy term.
+otherwise, and there is no subgrid buoyancy term. Under JSONC LES a wall rule
+that states no `nut` gets Werner-Wengle under `standard`/`spalding` (a power
+law, not Spalding's formula), a resolved wall (`nu_t,w = 0`) under `lowRe`, and
+a refusal under `rough`; a case whose walls take a wall model needs
+`initial.nut` (SPEC-LIT §162.7).
 
 ### When the turbulence-only drivers are the right tool
 

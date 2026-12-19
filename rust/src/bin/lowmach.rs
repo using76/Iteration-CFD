@@ -9026,6 +9026,190 @@ mod lowmach_tests {
         );
     }
 
+    /// `text` with `from` replaced by `to`, asserting the replacement happened.
+    fn replaced(text: &str, from: &str, to: &str, what: &str) -> String {
+        assert!(text.contains(from), "{what}: `{from}` not found");
+        text.replace(from, to)
+    }
+
+    /// T20-TRB-04c T5's JSONC leg: `cases/plume.jsonc` as an LES Smagorinsky
+    /// case at `treatment` (the brief-phase twin builder's edits): no `k`,
+    /// `epsilon` or `omega` rule entry or initial value, the wall rule's
+    /// `nut` gone, or replaced by `wall_nut` when given; PIMPLE 1 x 2, Euler,
+    /// deltaT 0.01.
+    fn plume_les_jsonc(treatment: &str, wall_nut: Option<&str>) -> String {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cases/plume.jsonc");
+        let t = std::fs::read_to_string(&root).expect("read cases/plume.jsonc").replace("\r\n", "\n");
+        let t = replaced(
+            &t,
+            "\"kind\": \"RAS\",\n    \"model\": \"kEpsilon\",",
+            &format!("\"kind\": \"LES\",\n    \"model\": \"Smagorinsky\",\n    \"wallTreatment\": \"{treatment}\","),
+            "turbulence",
+        );
+        let wall = "      \"nut\": { \"type\": \"nutkWallFunction\", \"value\": 0 },\n";
+        let ww = wall_nut.map(|n| format!("      \"nut\": {n},\n"));
+        let t = replaced(&t, wall, ww.as_deref().unwrap_or(""), "the wall rule's nut");
+        let (mut dropped, mut kept) = (0, Vec::new());
+        for l in t.lines() {
+            let s = l.trim_start();
+            let rule_or_initial = ["\"k\": ", "\"epsilon\": ", "\"omega\": "]
+                .iter()
+                .any(|f| s.strip_prefix(f).is_some_and(|r| r.starts_with('{') || r.starts_with(|c: char| c.is_ascii_digit())));
+            if rule_or_initial {
+                dropped += 1;
+            } else {
+                kept.push(l);
+            }
+        }
+        assert_eq!(dropped, 3 * 3 + 3, "the k/epsilon/omega rule entries and initial values");
+        let t = kept.join("\n");
+        let t = replaced(
+            &t,
+            "\"algorithm\": { \"kind\": \"SIMPLE\" }",
+            "\"algorithm\": { \"kind\": \"PIMPLE\", \"outerCorrectors\": 1, \"correctors\": 2 }",
+            "algorithm",
+        );
+        let t = replaced(&t, "\"ddt\": \"steadyState\"", "\"ddt\": \"Euler\"", "ddt");
+        replaced(&t, "\"deltaT\": 1.0,", "\"deltaT\": 0.01,", "deltaT")
+    }
+
+    /// T5's dictionary leg: a copy of `cases/plumeB` in `dir` as LES
+    /// Smagorinsky (cubeRootVol), Euler, PIMPLE 1 x 2, deltaT 0.01, its five
+    /// `0/nut` walls on `wall_nut` and `0/U`'s noSlip walls as fixedValue 0.
+    fn plume_b_les_dict(dir: &Path, wall_nut: &str) {
+        copy_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../cases/plumeB"), dir);
+        let edit = |rel: &str, from: &str, to: &str| {
+            let p = dir.join(rel);
+            let t = std::fs::read_to_string(&p).expect("read").replace("\r\n", "\n");
+            std::fs::write(&p, replaced(&t, from, to, rel)).expect("write");
+        };
+        edit(
+            "constant/momentumTransport",
+            "simulationType  RAS;\n\nRAS\n{\n    model           kEpsilon;\n    turbulence      on;\n    printCoeffs     on;\n}",
+            "simulationType  LES;\n\nLES\n{\n    model           Smagorinsky;\n    delta           cubeRootVol;\n}",
+        );
+        edit("system/fvSchemes", "default         steadyState;", "default         Euler;");
+        edit(
+            "system/fvSolution",
+            "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n",
+            "PIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n    nOuterCorrectors 1;\n    nCorrectors 2;\n",
+        );
+        edit("system/controlDict", "deltaT          1;", "deltaT          0.01;");
+        let nut = std::fs::read_to_string(dir.join("0/nut")).expect("read 0/nut");
+        assert_eq!(nut.matches("nutkWallFunction").count(), 5, "0/nut's five walls");
+        edit("0/nut", "nutkWallFunction", wall_nut);
+        let u = std::fs::read_to_string(dir.join("0/U")).expect("read 0/U");
+        assert_eq!(u.matches("type            noSlip;").count(), 5, "0/U's five walls");
+        edit(
+            "0/U",
+            "type            noSlip;",
+            "type            fixedValue;\n        value           uniform (0 0 0);",
+        );
+    }
+
+    /// Every file of `a` and `b`, byte for byte; each difference printed
+    /// with its first differing line. `None` when identical.
+    fn first_differences(a: &Path, b: &Path) -> Option<String> {
+        let (fa, fb) = (written_bytes(a), written_bytes(b));
+        assert!(!fa.is_empty() && !fb.is_empty(), "{} or {} wrote nothing", a.display(), b.display());
+        let names = |f: &[(String, Vec<u8>)]| f.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        if names(&fa) != names(&fb) {
+            return Some(format!("file lists differ: {:?} vs {:?}", names(&fa), names(&fb)));
+        }
+        let mut out = String::new();
+        for ((n, x), (_, y)) in fa.iter().zip(&fb) {
+            if x != y {
+                let (sx, sy) = (String::from_utf8_lossy(x), String::from_utf8_lossy(y));
+                let line = sx.lines().zip(sy.lines()).enumerate().find(|(_, (p, q))| p != q);
+                out += &format!("{n} differs; first at {line:?}\n");
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// T20-TRB-04c T5 (SPEC-LIT §30.1, §162.7): the JSONC LES wall presets
+    /// run the dictionary route's case byte for byte - `lowRe` against
+    /// nutLowReWallFunction, `standard`, `spalding` and an explicit rule
+    /// against wernerWengleWallFunction - every file of both written `0.03/`.
+    #[test]
+    fn the_jsonc_les_wall_presets_run_the_dictionary_route_s_werner_wengle_bitwise() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let ww = "{ \"type\": \"wernerWengleWallFunction\", \"value\": 0 }";
+        let legs: [(&str, &str, Option<&str>, &str); 4] = [
+            ("control", "lowRe", None, "nutLowReWallFunction"),
+            ("standard", "standard", None, "wernerWengleWallFunction"),
+            ("spalding", "spalding", None, "wernerWengleWallFunction"),
+            ("explicit", "lowRe", Some(ww), "wernerWengleWallFunction"),
+        ];
+        let args = ["-iters", "3", "-endTime", "0.03", "-deltaT", "0.01", "-check", "100"];
+        let mut failed = Vec::new();
+        for (leg, treatment, wall_nut, dict_nut) in legs {
+            let t0 = std::time::Instant::now();
+            let jsonc = run_case_text(&plume_les_jsonc(treatment, wall_nut), &format!("trb04c_t5j_{leg}"), &args);
+            let dir = scratch_dir(&format!("trb04c_t5d_{leg}")).join("plumeB_les");
+            plume_b_les_dict(&dir, dict_nut);
+            let mut a = vec![dir.to_string_lossy().to_string()];
+            a.extend(args.iter().map(|s| (*s).to_string()));
+            run(&parse(&argv(&a.iter().map(String::as_str).collect::<Vec<_>>())).expect("parse"))
+                .expect("the dictionary case must run");
+            let diff = first_differences(&jsonc.join("0.03"), &dir.join("0.03"));
+            println!("T5 {leg}: {} ({:.1} s)", diff.as_deref().unwrap_or("identical"), t0.elapsed().as_secs_f64());
+            if let Some(d) = diff {
+                failed.push(format!("{leg}:\n{d}"));
+            }
+        }
+        assert!(failed.is_empty(), "JSONC and dictionary differ:\n{}", failed.join("\n"));
+    }
+
+    /// T20-TRB-04c T6 (SPEC-LIT §162.7): R-L1, R-L3 and R-W1 through the
+    /// driver, verbatim.
+    #[test]
+    fn les_and_ras_wall_rows_are_refused_by_name() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let les = les_case_text("WALE", false);
+        let rough = replaced(&les, "\"wallTreatment\": \"lowRe\"", "\"wallTreatment\": \"rough\"", "rough");
+        let e = refusal_of(&rough, "trb04c_rl1");
+        println!("R-L1: {e}");
+        assert_eq!(
+            e,
+            "patches: rule \"wall.*\" wallTreatment (turbulence.kind LES): \"rough\" is not supported \
+             by ofgpu; available: standard or spalding (-> wernerWengleWallFunction), lowRe (-> \
+             nutLowReWallFunction, nu_t,w = 0)\n  (run with -permissive to substitute \
+             wernerWengleWallFunction (the `standard` row's LES wall model) and continue)"
+        );
+        let std_ = replaced(&les, "\"wallTreatment\": \"lowRe\"", "\"wallTreatment\": \"standard\"", "standard");
+        let no_nut = replaced(&std_, "\"p\": 0.0,\n    \"nut\": 0.0\n", "\"p\": 0.0\n", "initial.nut");
+        let e = refusal_of(&no_nut, "trb04c_rl3");
+        println!("R-L3: {e}");
+        assert_eq!(
+            e,
+            "patches: rule \"wall.*\" gives its walls wallTreatment \"standard\" (turbulence.kind \
+             LES), a wall model that lives on nut's wall faces (SPEC-LIT 30.1), but the case states \
+             no initial.nut, so no nut field is lowered and those walls would run with no wall \
+             model; state initial.nut (0 is the usual start), or give the walls wallTreatment \
+             \"lowRe\" for a resolved wall"
+        );
+        let ras = replaced(
+            &knob_case_text(&Knobs::default()),
+            "      \"T\": { \"type\": \"fixedValue\", \"value\": 373.15 }\n",
+            "      \"T\": { \"type\": \"fixedValue\", \"value\": 373.15 },\n      \"nut\": { \"type\": \"wernerWengleWallFunction\", \"value\": 0 }\n",
+            "the wall.* rule",
+        );
+        let e = refusal_of(&ras, "trb04c_rw1");
+        println!("R-W1: {e}");
+        assert_eq!(
+            e,
+            "nut: patch \"wallLo\" gives nut wernerWengleWallFunction, an LES wall model (SPEC-LIT \
+             30.1), but this case runs a RAS model, whose wall treatment is SPEC-LIT 29.1's; give \
+             nut a RAS wall function (nutkWallFunction, nutUWallFunction) or nutLowReWallFunction, \
+             or run the case as simulationType LES"
+        );
+    }
+
     /// T-C4 (T20-TRB-02a D6, R4): an SA JSONC case whose wall takes the
     /// standard row's nutkWallFunction is refused by name.
     #[test]

@@ -6040,6 +6040,37 @@ pub fn les_nut_wall_faces(raw: &RawScalarField, m: &HostMesh) -> Result<Vec<bool
     faces_where(raw, m, BcKind::is_werner_wengle_wall_function)
 }
 
+/// The `nut` patch types that only an LES wall pass evaluates, and the SPEC-LIT section of each. T20-TRB-07b appends
+/// `("equilibriumODEWallModel", "165")`.
+pub const LES_ONLY_NUT_TYPES: &[(&str, &str)] = &[("wernerWengleWallFunction", "30.1")];
+
+/// SPEC-LIT §162.7 (R-W1): under a RAS model refuse the first non-topology patch whose `nut` names one of them.
+///
+/// Every RAS route reads `nut`'s wall faces through [`nut_wall_faces`], which
+/// skips these names, so such a wall would run zero-gradient `nu_t` with no
+/// wall model. Topology patches are skipped first (SPEC-LIT §15.5's rule,
+/// [`faces_where`]'s order).
+pub fn refuse_les_wall_models_under_ras(nut: &RawScalarField, m: &HostMesh) -> Result<()> {
+    for p in &m.patches {
+        if topology_override(p.kind).is_some() {
+            continue;
+        }
+        let Some(spec) = nut.spec(&p.name)? else {
+            continue;
+        };
+        if let Some((t, sec)) = LES_ONLY_NUT_TYPES.iter().find(|(t, _)| *t == spec.type_name) {
+            return Err(Error::Config(format!(
+                "{}: patch \"{}\" gives nut {t}, an LES wall model (SPEC-LIT {sec}), but this case runs \
+                 a RAS model, whose wall treatment is SPEC-LIT 29.1's; give nut a RAS wall function \
+                 (nutkWallFunction, nutUWallFunction) or nutLowReWallFunction, or run the case as \
+                 simulationType LES",
+                nut.name, p.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The old single-flag entry point, kept for callers that have only the
 /// dissipation field to hand.
 ///
@@ -6179,6 +6210,9 @@ impl WallFaces {
         nut: Option<&RawScalarField>,
         m: &HostMesh,
     ) -> Result<Self> {
+        if let Some(raw) = nut {
+            refuse_les_wall_models_under_ras(raw, m)?;
+        }
         let constrained_cells = wall_cell_faces(dissipation, m)?;
 
         let nut = match nut {
@@ -7493,6 +7527,54 @@ mod tests {
         let faces = WallFaces::from_case(&raw_eps, Some(&raw_nut), &m).expect("flags");
         assert!(!faces.constrained_cells[0]);
         assert!(faces.nut[0], "nutk must not be left inert by epsilon");
+    }
+
+    /// T20-TRB-04c T4 (SPEC-LIT §162.7, R-W1): `WallFaces::from_case` - the
+    /// RAS route - refuses an LES wall model on `nut`, after the topology
+    /// rule; a `nut` without one gives the flags it gave before.
+    #[test]
+    fn werner_wengle_under_a_ras_model_is_refused() {
+        let m = mesh_with_wall();
+        let eps = scalar_field("wall1", spec("epsilonWallFunction"));
+        let mut nut = scalar_field("wall1", spec("wernerWengleWallFunction"));
+        nut.name = "nut".into();
+        let e = WallFaces::from_case(&eps, Some(&nut), &m).expect_err("R-W1").to_string();
+        println!("T4 R-W1: {e}");
+        assert_eq!(
+            e,
+            "nut: patch \"wall1\" gives nut wernerWengleWallFunction, an LES wall model (SPEC-LIT \
+             30.1), but this case runs a RAS model, whose wall treatment is SPEC-LIT 29.1's; give \
+             nut a RAS wall function (nutkWallFunction, nutUWallFunction) or nutLowReWallFunction, \
+             or run the case as simulationType LES"
+        );
+
+        // Topology first: the name on cyclic (xMin, xMax) and empty (zMin,
+        // zMax) patches only, the walls on nutLowReWallFunction.
+        let m = cyclic_wall_empty_block();
+        let mut nut = RawScalarField { name: "nut".into(), ..Default::default() };
+        for p in ["xMin", "xMax", "zMin", "zMax"] {
+            nut.boundary.insert(p.into(), spec("wernerWengleWallFunction"));
+        }
+        for p in ["yMin", "yMax"] {
+            nut.boundary.insert(p.into(), spec("nutLowReWallFunction"));
+        }
+        let mut eps = RawScalarField { name: "epsilon".into(), ..Default::default() };
+        for p in ["xMin", "xMax", "yMin", "yMax", "zMin", "zMax"] {
+            eps.boundary.insert(p.into(), spec("epsilonWallFunction"));
+        }
+        let faces = WallFaces::from_case(&eps, Some(&nut), &m).expect("topology patches are skipped");
+        assert!(faces.nut.iter().all(|f| !f));
+
+        // A nut without it: each_field_owns_its_own_wall_decision's flags.
+        let m = mesh_with_areas();
+        let raw_nut = scalar_field("inlet", spec("nutLowReWallFunction"));
+        let raw_eps = scalar_field("inlet", spec("epsilonWallFunction"));
+        let faces = WallFaces::from_case(&raw_eps, Some(&raw_nut), &m).expect("flags");
+        assert!(faces.constrained_cells[0] && !faces.nut[0]);
+        let raw_nut = scalar_field("inlet", spec("nutkWallFunction"));
+        let raw_eps = scalar_field("inlet", spec("fixedValue"));
+        let faces = WallFaces::from_case(&raw_eps, Some(&raw_nut), &m).expect("flags");
+        assert!(!faces.constrained_cells[0] && faces.nut[0]);
     }
 
     /// A 4x3x2 block, cyclic in x, walls in y, empty in z: xMin/xMax 6 faces

@@ -605,11 +605,17 @@ impl WallTreatment {
     /// model yet - a §13.4 error naming the two that exist, not a silent
     /// substitution to one of them.
     pub fn les_nut_type(self) -> Result<&'static str> {
+        self.les_nut_type_at("RAS/wallTreatment (simulationType LES)")
+    }
+
+    /// [`Self::les_nut_type`] with the refusal naming `setting` - the JSONC
+    /// route names its rule (SPEC-LIT §162.7, R-L1).
+    pub fn les_nut_type_at(self, setting: &str) -> Result<&'static str> {
         match self {
             Self::Standard | Self::Spalding => Ok("wernerWengleWallFunction"),
             Self::LowRe => Ok("nutLowReWallFunction"),
             Self::Rough => unsupported(
-                "RAS/wallTreatment (simulationType LES)",
+                setting,
                 "rough",
                 &[
                     "standard or spalding (-> wernerWengleWallFunction)",
@@ -2373,6 +2379,25 @@ mod tests {
         assert_eq!(t, "wernerWengleWallFunction");
 
         crate::io::contract::set_permissive(false);
+    }
+
+    /// T20-TRB-04c T1 (SPEC-LIT §162.7): `les_nut_type_at` names the setting
+    /// it is given in R-L1, and agrees with `les_nut_type` on every other row.
+    #[test]
+    fn les_nut_type_at_names_the_setting_it_is_given() {
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        crate::io::contract::reset_warnings();
+
+        let setting = "patches: rule \"w\" wallTreatment (turbulence.kind LES)";
+        let msg = WallTreatment::Rough.les_nut_type_at(setting).unwrap_err().to_string();
+        println!("T1 R-L1: {msg}");
+        assert!(msg.contains(setting), "{msg}");
+        assert!(msg.contains("rough"), "{msg}");
+        assert!(msg.contains("wernerWengle"), "{msg}");
+        for wt in [WallTreatment::Standard, WallTreatment::Spalding, WallTreatment::LowRe] {
+            assert_eq!(wt.les_nut_type_at(setting).unwrap(), wt.les_nut_type().unwrap(), "{wt:?}");
+        }
     }
 
     #[test]

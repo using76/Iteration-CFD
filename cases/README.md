@@ -37,6 +37,12 @@ cargo run --release --bin ofgpu-generate-mesh -- <case> <outputDir> [nx ny nz] [
 `zeroGradient`이고, `kLowReWallFunction`은 두 형식 모두에서 이름으로 거부됩니다
 (SPEC-LIT §162.5).
 
+(2026-12-20, T20-TRB-04c) JSONC LES 케이스는 이제 이 표 그대로 낮춰집니다 — 그 전에는
+JSONC LES 케이스의 `standard`/`spalding` 벽이 벽모형 없이 돌았습니다; JSONC 규칙은
+`wernerWengleWallFunction`을 직접 적을 수 있고, 벽이 벽모형을 받는 LES 케이스는
+`initial.nut`을 적어야 하며, RAS 모델 아래의 `wernerWengleWallFunction`은 거부됩니다
+(SPEC-LIT §162.7).
+
 `-wallModel`을 주지 않으면 기존 동작(레거시 기본값) 그대로입니다. `rough`는
 `-Ks`(모래알 거칠기, m)가 필수이고 `-Cs`(거칠기 상수, 기본 0.5)는 선택입니다.
 예:
