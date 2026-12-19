@@ -209,3 +209,11 @@ pub(crate) mod ver02;
 /// wavelength) and the static drop (N = 16/32/64), with the result document
 /// of docs/19 8 and an exact other-engine merge.
 pub(crate) mod ver15;
+
+/// docs/19 4.3, Gate VER-18 (SPEC-LIT §133.16): species transport through
+/// the sibling `ofgpu-lowmach`, end to end - 1-D binary diffusion of an
+/// equal-W pair and of NH3/air against the erf solution and the binary
+/// mass-averaged velocity (n = 40/80/160 at r = 0.5), and the Boussinesq
+/// lock exchange's front Froude numbers against Benjamin's 1/2 (n =
+/// 16/32/64), with the result document of docs/19 8.
+pub(crate) mod ver18;

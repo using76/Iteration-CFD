@@ -4309,6 +4309,16 @@ fn run(c: &mut Checks) -> Result<()> {
     c.ran("check_ver15", r)?;
     c.leave_gate();
     }
+    // docs/19 4.3 - VER-18: species transport through the sibling
+    // ofgpu-lowmach, end to end - binary diffusion against erf and the
+    // lock-exchange front Froude number - in src/bin/validate_gates/ver18.rs
+    // (SPEC-LIT 133.16). The runs are child processes; no GPU handle here.
+    if c.section("VER-18: species transport through ofgpu-lowmach - 1-D binary diffusion against erf and the lock-exchange front Froude number against Benjamin and Shin, Dalziel & Linden (docs/19 4.3, docs/20 T20-SPC-04)") {
+    c.enter_gate(validate_gates::ver18::GATE_ERF);
+    let r = validate_gates::ver18::check_ver18(c);
+    c.ran("check_ver18", r)?;
+    c.leave_gate();
+    }
 
     Ok(())
 }

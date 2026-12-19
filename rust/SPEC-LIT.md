@@ -52163,7 +52163,7 @@ included since §133.15); D7 and D8 are §133.15's.
 
 **The seams.** Composition buoyancy and per-member `cp` are §133.14's; volume sources, initial
 regions, time-varying inlets, steady runs and restarts are §133.15's; the
-gates through the driver are T20-SPC-04; the NH3 site guidance is T20-SPC-05;
+gates through the driver are T20-SPC-04 - the end-to-end gates are §133.16 (VER-18); the NH3 site guidance is T20-SPC-05;
 mixture-averaged `D` is T20-SPC-06.
 
 **The 1-D gate.** A unit step of an equal-`W` tracer (`D` 0.01 m2/s, so the
@@ -52661,6 +52661,249 @@ The reviewer's runs:
 levels at the top of every outer iteration. The fix is decision 10's order.
 
 Labels: (133.33)-(133.37).
+
+### 133.16 Gates through the driver: binary diffusion and the lock exchange (T20-SPC-04, VER-18, `src/bin/validate_gates/ver18.rs`)
+
+No GPL-licensed source was consulted. This section is the `ofgpu-validate`
+section VER-18 (docs/19 4.3), the last section of the run. It spawns the
+sibling `ofgpu-lowmach` on JSONC cases it writes itself, on the
+non-reacting mixture route of §133.13-§133.15, with the initial composition
+set by `species.regions` (§133.15), and reads the written state back. It
+changes no solver, driver, library or kernel file.
+
+**Part A, 1-D binary diffusion.** A duct `x` in `[0, 0.2]` m, a wall at
+`x = 0`, open at `x = 0.2`, gravity 0, `T` = `TRef` = 293.15 K, `D` =
+2.0e-5 m2/s; the pure member A fills `x < x0 = 0.1` m (the region's box
+ends on a face, so exactly half the cells), air the rest. The step's
+similarity solution is (Crank 1975 §2.2)
+
+```
+X_A = (1/2) erfc((x - x0)/(2 sqrt(D t)))                                                            (133.38)
+```
+
+For A1, an equal-`W` pair (`TR`/`AIR`, both 0.0289647 kg/mol), the density
+is uniform and the molar change exactly 0, so `u = 0` and `Y = X` obeys
+`dY/dt = D d2Y/dx2`. For A2, NH3/air, *DERIVED.* At constant `p0` and `T`
+the ideal-gas molar concentration `c = p0/(R T)` is uniform; summing the two
+molar balances gives `d(c v*)/dx = 0`, and `v* = 0` at the wall, so the
+molar-averaged velocity is 0 everywhere. For a binary mixture Fick's law in
+mass form `j_A = -rho D grad Y_A` is the same law as the molar form `J*_A =
+-c D grad X_A`, with the same `D` (Bird, Stewart & Lightfoot 2002, ch. 17),
+so the mole fraction obeys (133.38), and the mass-averaged velocity is
+
+```
+rho u = W_A N_A + W_B N_B = -(W_A - W_B) c D dX_A/dx
+u = -(W_A - W_B) D (dX_A/dx) / W_bar,   W_bar = X_A W_A + (1 - X_A) W_B                           (133.39)
+```
+
+It goes as `t^(-1/2)`, so from the step it is singular at `t = 0`. A2
+therefore starts from (133.38) at `t0` = 1.25 s (`2 sqrt(D t0)` = 1 cm, two
+coarse cells), written as one `species.regions` box per cell (its faces
+bound it, so it selects exactly that cell) holding the mass fraction of
+`X(x_i, t0)`, clamped to [0, 1]; it runs 5 s and is compared with
+(133.38)-(133.39) at `t` = 6.25 s, where the velocity's peak is
+-2.676954e-4 m/s, 3.35 mm into the NH3 side. A1 starts from the step.
+
+**Part B, the lock exchange.** A closed 2-D channel of height `H` = 0.1 m
+and length 12 `H` on `12 n x 1 x n` cells: slip (symmetry) floor and lid,
+no-slip walls at both ends, symmetric sides, `-sealed`, gravity -9.81 in
+`z`. The left half (`x <= 6 H`, a face) is air enriched with CO2 to
+`Y_CO2` = 0.057358705199142046, so that `(1/W)_l/(1/W)_d` = `rho_d/rho_l`
+= 1.02; the right half is air; both at rest at `t` = 0. `species.initial`
+is the light side, so `Y0` and `rho_ref` are the light side's, and
+composition buoyancy (§133.14) drives the flow. Benjamin's (1968) general
+energy-conserving current `U^2 = g' h (H - h)(2H - h)/(H (H + h))` at `h =
+H/2` is
+
+```
+U = (1/2) sqrt(g' H)                         (Benjamin 1968; Shin, Dalziel & Linden 2004)         (133.40)
+g' = g (rho_d - rho_l)/rho_ref = g (rho_d/rho_l - 1),   rho_ref = rho_l,   u_b = sqrt(g' H)         (133.41)
+```
+
+*DERIVED.* (133.41) is (133.30) with `rho_ref = rho_l`: the force per unit
+mass in the dense fluid is `g (rho_d/rho_l - 1)`. `u_b` = 0.14007141035914508
+m/s (`sqrt(9.81 (1.02 - 1) 0.1)`), `nu` = `D_CO2` = 1.4007141035914508e-5
+m2/s (Sc = 1), so `Re_H = u_b H/nu` = 1000 and Härtel's `Gr = (sqrt(g'H/2)
+(H/2)/nu)^2` = 1.25e5.
+
+**Regime.** Boussinesq. The momentum equation is kinematic (§5) and the
+density ratio enters only the force (133.30), so the solver's lock exchange
+is the Boussinesq problem with (133.41)'s `g'`. The ratio `gamma =
+rho_l/rho_d` = 0.98039 is also physically Boussinesq: Birman et al. (2005)
+find that gamma 0.998 reproduces the Boussinesq results and call gamma 0.92
+"close to the limit". Birman's `g'_B = g (1 - gamma)` is 1.96 % smaller
+than (133.41)'s, and Härtel's `g'` on the mean density lies between the
+two, so the reference-density convention moves `Fr` by at most 1 %; the
+section prints `Fr sqrt(g'/g'_B)` beside each value and does not band it.
+
+**The cases** (written by `ver18.rs` with `serde_json::json!`, after
+`lowmach_mix`'s duct skeleton). Part A: `cartesian` `[0, 0, 0]`-`[0.2,
+0.01, 0.01]` on `[n, 1, 1]`; `xmin` a wall (U fixed 0, `T` zero gradient,
+`Y` zero gradient by the route's rule), `xmax` open (U zeroGradient, p
+fixedValue 0, `T` inletOutlet 293.15, `Y` zero gradient), the sides
+symmetry; `nu` 1.5e-5, `buoyancy` densityRatio; PIMPLE with 2 correctors,
+Euler, `div(phi,U)` Gauss linear, `div(phi,T)` bounded Gauss upwind,
+`div(phi,Yi)` bounded Gauss linear; `p` PCG + DIC (§133.14's lesson:
+PBiCGStab + DIC broke down on an NH3 duct's `p`), U/T/Yi PBiCGStab +
+diagonal, tolerance 1e-13 (the house single input 1e-6 under `single`),
+relTol 0, maxIter 1000. Run: `ofgpu-lowmach <case> -endTime 5 -deltaT dt
+-check 100 -restartWrite <steps>`. Part B: `cartesian` `[0, 0, 0]`-`[12 H,
+H/n, H]` on `[12 n, 1, n]`; `xmin`/`xmax` walls, `zmin`/`zmax` symmetry
+(slip), `ymin`/`ymax` symmetry; `T` zero gradient on the walls;
+`div(phi,U)` Gauss linearUpwind grad(U), `div(phi,Yi)` bounded Gauss
+vanLeer, `div(phi,T)` bounded Gauss upwind; `p` PCG + DIC at 1e-8, U/T/Yi
+PBiCGStab + diagonal at 1e-10 (1e-6 under `single`). Run:
+`ofgpu-lowmach <case> -sealed -endTime 8 H/u_b -deltaT 0.5 (H/n)/u_b
+-writeInterval 0.25 H/u_b -check 100 -restartWrite <steps>` - 16 n steps
+and 32 writes.
+
+**Decisions** (taken by recommendation; docs/20 §3 decisions 4 and 7, W2 row
+T20-SPC-04):
+
+1. *One `ofgpu-validate` section, VER-18, appended last, in its own module,
+   writing `docs/vv/results/VER-18.json` in the docs/19 §8 format in both
+   builds.* docs/19 §4.1 makes gates VER sections whose misses are
+   registered while the run goes on, and §8 fixes the record; a bin test
+   can do neither. Appending last moves no section number (VER-15's
+   precedent), so every `-sections` list stays valid. Spawning the sibling
+   `ofgpu-lowmach` is DST-B-LAM's pattern (§159.11), and it is what "through
+   the driver end to end" asks for. One section, two gates: `enter_gate` is
+   called again for Part B, since re-entering replaces the open gate.
+2. *The id is VER-18.* docs/19 §4.3's table ended at VER-17; `VAL-<n>` is
+   docs/17's tracking namespace.
+3. *The written state is read from the run's own `.mcr` checkpoint.* The
+   time directories carry 6 significant digits (the house `writePrecision`),
+   which cannot resolve Part A's 1e-10 twin row; `-restartWrite <steps>`
+   writes the end state as exact f64 (`src/restart.rs`), `p0` with it, and
+   the exact solutions are taken at the checkpoint's own time. Part B's
+   fronts are read from the time directories (6 digits are ample for a
+   front position), each `t` the directory's name.
+4. *Part A runs at a constant diffusion number `r = D dt/h^2` = 0.5 and
+   gates the known-zero-limit orders `p = log2(E_mid/E_fine)` (Roache 2002)
+   of L-inf and L2 (`sqrt(sum e^2 h/L)`).* With `dt` proportional to `h^2`
+   the implicit-Euler error is O(h^2), so the formal order is 2 for both
+   pairs, and docs/19 §4.1's band [p_f - 0.3, p_f + 0.5] = [1.7, 2.5]
+   applies. A1 is also held to its discrete host twin (implicit Euler,
+   central FV, zero flux at both ends, the step on the face at `x0`, a
+   Thomas solve in f64) to 1e-10 (class R: `tol32` 1e-5 under `single`).
+   `1/W_TR - 1/W_AIR` is 0, but the pressure solve leaves a round-off flux
+   at the open face (|u| up to 8.2e-18 m/s in f64), and `inletOutlet`
+   switches between zero gradient and a fixed value on its sign; so `Y` at
+   the open face is zero gradient, which is the twin's boundary for either
+   sign.
+5. *A2 is gated on the mole fraction and on the velocity against
+   (133.38)-(133.39)* - the only closed-form check of (133.21) through the
+   whole driver. The velocity row's norm is `max|u - u_exact|/max|u_exact|`
+   over the cells, `max|u_exact|` the scanned peak of (133.39) (step 1e-5
+   m). A2 starts from (133.38) at `t0` = 1.25 s, not from the step, because
+   the step's exact velocity is singular at `t = 0`. With the step start the
+   orders were 1.2165 / 1.0907 (f64) and 1.2352 / 1.0981 (single), and at n =
+   80 in f64 the run repeated at dt/4 and dt/16 gave E_inf 3.812245e-3 and
+   1.997535e-3 against 9.910943e-3 at r = 0.5, a time error going as about
+   dt^0.88 at fixed h; the mechanism inside the coupled step is not
+   isolated.
+6. *The lock exchange is Boussinesq, slip floor and lid, Re_H = 1000, Sc =
+   1, gamma = 0.98, 2-D.* Slip walls are the configuration of Benjamin's and
+   Shin's theory and of Härtel et al. 2000 §5 and Birman et al. 2005; at
+   Re_H = 1000 the finest level `H/64` meets the DNS requirement `dx <~ (Re
+   Sc)^(-1/2) H = H/32` (Birman §3.1, after Härtel 2000); Re_H 4000 would
+   need n = 128 and about 4x the steps. A non-Boussinesq lock exchange needs
+   a rho-weighted momentum equation, which this driver does not have.
+7. *The front and the window.* Rows are selected by cell centre from the
+   JSONC lowering's own mesh (bottom `z_c < h`, top `z_c > H - h`, each
+   sorted by `x_c`); along a row `c = Y_CO2/Y_d`, `q = 1 - c`, and the front
+   is `flame1d::front_position(q, h, 0.5)`, the first crossing of 0.5 from
+   `x = 0`, linear between centres - on the bottom row the dense nose, on
+   the top row the light nose. `Fr_d = slope(x_d)/u_b`, `Fr_l =
+   -slope(x_l)/u_b`, each slope `fit_slope` over the writes with t* in [3,
+   8] (21 writes; the ends carry 1e-4 in t* for the directories' 6-digit
+   names). Birman et al. 2005 fig. 5: the front speed approaches its steady
+   value after a few `H/u_b`; at t* = 8 the fronts are about 4 H from the
+   gate and 2 H from the end walls; the collocated start-up odd-even mode
+   decays at about `4 nu/h^2` (1.43/s at n = 16, 23/s at n = 64), gone by
+   the window's start (2.14 s).
+8. *The band for Fr is [0.44, 0.52], on both fronts, finest level.* The
+   upper edge is the energy-conserving 1/2 (Benjamin 1968; Shin et al.'s
+   abstract: dissipation "reduc[es] the current speed by a few percent from
+   the energy-conserving value") plus 4 % for the tracker and the finite
+   grid. The lower edge is Härtel et al.'s 2-D slip-wall high-Gr value
+   (`Fr_h` 0.689 at Gr 2e7 and 0.691 at 4e8 and 2e9 on the half height, a
+   limit 0.69 beyond Gr about 1e8, that is `Fr_H` 0.487-0.489) less their
+   10 % laboratory span (their §4.1: 5-10 %), 0.438, which covers the slower
+   front of a lower Gr (`Fr` grows with Gr over their whole range, fig. 4;
+   this gate's Gr is 1.25e5). Birman et al. 2005 (Re 4000, slip, the same
+   `u_b` and `H`): the light front approaches "a steady-state value just
+   below 0.5". The band is fixed and never moved.
+9. *The other Part B rows.* (b3) point symmetry `|Fr_d - Fr_l| <= 0.02` on
+   the finest level (the kinematic momentum makes the problem symmetric,
+   Birman fig. 2(d); the only asymmetry is (133.21)'s small molar-change
+   divergence); the grid study `vv::grid_study` of `Fr_l` with its GCI,
+   printed as the uncertainty; each run's class D rows (the run completes,
+   at least 4 fronts of each row in the window); the sealed box's `p0` at
+   the end, printed against 101325.
+10. *The cost ladder* (VER-15's `RUNG`): rung 0 runs the lock exchange at n
+    = 16/32/64; rung 1 at 12/24/48; rung 2 at 8/16/32 with `div(phi,Yi)`
+    unchanged. The window, the domain and the band never move. Part A runs
+    `N_d = sqrt(D t_end)/h` = 2/4/8 (n = 40/80/160, `dt` =
+    0.625/0.15625/0.0390625 s, 8/32/128 steps) on every rung. The levels
+    first planned, `N_d` = 5/10/20 (n = 100/200/400), were measured before
+    the section was built: one f64 400-cell A1 run took 412 s, and with p's
+    `maxIter` cut to 20 a 20-step probe took 3.3 s against 11.4 s, so the
+    p solve sets that cost; both pairs at that level do not fit the
+    10-minute budget beside Part B. At 2/4/8 the host twin's mid-fine orders
+    against (133.38) are 2.0045 (L-inf) and 2.0033 (L2), as clean as 2.0018
+    and 2.0005 at 5/10/20 (both sets are host tests). The rung is 0: the
+    n = 64 lock exchange alone took 286.8 s in f64 (its log's `done in`;
+    whether the GPU was shared was not recorded), and 133.5 s inside the
+    section.
+11. *SMEDIS v2.4 (Thorney Island, Desert Tortoise, FLADIS) is left out*
+    (docs/20 W5): it has no licence, so it is a future internal-only item,
+    never in the repository - no key, no fetch, no file.
+
+**The gates** (measured 2026-12-19, rung 0, both builds; the section took
+195.9 s in f64 and 319.1 s under `single` on the shared RTX 5070 Ti; every
+printed value was the same in every run of a build, and the result document
+is a byte fixed point of single, f64, single). Gate VER-18a holds (a1)-(a7):
+it is met in f64 and MISSES under `single` on (a1) at n = 80 and 160 only.
+Gate VER-18b holds (b1)-(b3) and is met in both builds. A gate registers a
+verdict only when it misses, as VER-15's do.
+
+| row | quantity | band | f64 | single |
+|---|---|---|---|---|
+| (a1) | A1 `max|Y - twin|` at n = 40 / 80 / 160 | 1e-10 (class R; 1e-5 under `single`) | 4.490e-13 / 1.899e-12 / 4.124e-12 | 7.480e-6 / 1.385e-5 / 9.545e-5, **MISSED** at n = 80 and 160 |
+| (a2) | A1 L-inf order (mid-fine), t = 5 s | [1.7, 2.5] | 2.0045 (E 1.256695e-2 / 3.181197e-3 / 7.927971e-4) | 2.0284 |
+| (a3) | A1 L2 order | [1.7, 2.5] | 2.0033 (E 4.507020e-3 / 1.114374e-3 / 2.779594e-4) | 2.0160 |
+| (a4) | A1 `max|u|`, printed | - | 1.075e-18 / 3.077e-18 / 8.187e-18 m/s | 5.256e-10 / 1.052e-9 / 2.342e-9 m/s |
+| (a5) | A2 L-inf order of X, t = 6.25 s | [1.7, 2.5] | 1.9897 (E 8.988402e-3 / 2.330832e-3 / 5.868982e-4) | 2.1295 (E 8.986230e-3 / 2.332800e-3 / 5.331443e-4) |
+| (a6) | A2 L2 order of X | [1.7, 2.5] | 1.9903 (E 2.857577e-3 / 7.332948e-4 / 1.845637e-4) | 2.0593 |
+| (a7) | A2 velocity order, `max|u - (133.39)|/max|(133.39)|` | [1.7, 2.5] | 2.0377 (E 1.181838e-1 / 2.599767e-2 / 6.331822e-3) | 2.1239 |
+| (b1) | `Fr_l`, n = 64 | [0.44, 0.52] | 0.463472 | 0.470278 |
+| (b2) | `Fr_d`, n = 64 | [0.44, 0.52] | 0.463023 | 0.468412 |
+| (b3) | `|Fr_d - Fr_l|`, n = 64 | 0.02 | 4.487e-4 | 1.866e-3 |
+| - | `Fr_d` / `Fr_l` at n = 16 and 32, printed | - | 0.441412 / 0.442135; 0.456273 / 0.456816 | 0.441461 / 0.442133; 0.444218 / 0.532606 |
+| - | grid study of `Fr_l`, printed | - | monotone, p = 1.141, phi_ext 0.4689913, U_fine 6.900e-3 | oscillatory, U_fine 3.070e-1 (Fs 3) |
+| - | `p0` at the end of each sealed run, printed | 101325 | 101325.000000 Pa at every level | the same |
+| - | `Fr sqrt(g'/g'_B)` at n = 64, printed | - | 0.467630 / 0.468083 | 0.473073 / 0.474958 |
+
+Measured beside the rows (recorded in the unit's scratch logs, not in the
+section). (a1): with `Y` `inletOutlet` at the open face the f64 distances
+were 4.438e-9 / 2.038e-10 / 1.244e-11, largest in the cell next to that
+face, and a twin with a fixed 0 there differed by 4.877e-8 and 1.903e-10 at
+n = 40 and 80; with zero gradient they are the table's. Under `single` the
+distances are unchanged by the boundary and their maximum lies in interior
+cells (12 / 48 / 101). (a5)-(a7): with the step start see decision 5. The
+single build's n = 32 lock exchange is the only run whose fronts are not
+point-symmetric (`Fr_l` 0.532606 against `Fr_d` 0.444218); it is the same
+value in every run, and n = 64 is symmetric to 1.9e-3.
+
+**Not claimed.** A2 from the step (it loses the order, decision 5); the A1
+twin at round-off under `single` (it misses at n = 80 and 160); a lock
+exchange at Re_H 4000 or with no-slip floor and lid, partial-depth locks,
+3-D, a non-Boussinesq exchange, or Fr in a grid-converged sense (the study
+is printed, not banded); the single build's n = 32 front; anything about
+SMEDIS (decision 11).
+
+Labels: (133.38)-(133.41).
 
 ---
 

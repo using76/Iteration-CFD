@@ -1,0 +1,92 @@
+{
+  "id": "VER-18",
+  "title": "VER-18: 화학종 수송 끝까지 검증 (1-D 이성분 확산 erf 해, 잠금 교환 선단 Froude 수)",
+  "intro": "ofgpu-lowmach의 비반응 혼합 경로(SPEC-LIT §133.13-§133.15)를 형제 실행 파일로 끝까지 돌려 두 가지를 검증한다. 초기 조성은 species.regions로 놓는다. A부는 한쪽 끝이 벽이고 다른 쪽이 열린 덕트에서 순수 성분이 x < 0.1 m를 채운 1-D 이성분 확산이다. 분자량이 같은 쌍(A1)은 질량 분율이, NH3/공기(A2)는 몰 분율이 erf 상사해 (133.38)을 따르고, A2의 질량 평균 속도는 이성분 Fick 법칙과 일정한 몰 농도에서 유도한 (133.39)를 따른다. 계단에서 출발하면 (133.39)가 t = 0에서 특이하므로, A2는 t0 = 1.25 s의 (133.38) 분포에서 출발해 5 s 뒤인 t = 6.25 s에서 비교한다. 확산 수 r = D dt/h² = 0.5를 고정한 세 격자(n = 40/80/160, N_d = sqrt(D t)/h = 2/4/8)에서 가장 고운 두 격자의 영 극한 차수 p = log2(E_mid/E_fine)가 형식 차수 2의 띠 [1.7, 2.5] 안에 있어야 하고, A1은 호스트 쌍둥이와 반올림 오차 수준(1e-10)으로 일치해야 한다. B부는 CO2를 섞어 밀도를 2 % 높인 공기와 공기의 2-D Boussinesq 잠금 교환(미끄럼 벽, Re_H 1000, Sc 1, 밀폐 상자)이며, 바닥 행의 무거운 선단과 천장 행의 가벼운 선단의 Froude 수 Fr = U/sqrt(g'H)를 t* = 3에서 8까지 최소제곱 기울기로 구한다. 가장 고운 격자에서 두 Fr이 모두 [0.44, 0.52] 안에 있어야 하며(Benjamin 1968의 에너지 보존 값 1/2, Härtel 외 2000의 미끄럼 벽 값과 실험 범위), 두 값의 차는 0.02 이하여야 한다.",
+  "equations": [
+    {
+      "env": "equation",
+      "tex": "X_A(x, t) = \\frac{1}{2} \\operatorname{erfc}\\left(\\frac{x - x_0}{2\\sqrt{D t}}\\right) \\quad (133.38)"
+    },
+    {
+      "env": "equation",
+      "tex": "\\rho u = W_A N_A + W_B N_B = -(W_A - W_B)\\, c D \\frac{\\partial X_A}{\\partial x} \\;\\Rightarrow\\; u = -\\frac{(W_A - W_B) D}{\\bar W} \\frac{\\partial X_A}{\\partial x}, \\quad \\bar W = X_A W_A + (1 - X_A) W_B \\quad (133.39)"
+    },
+    {
+      "env": "equation",
+      "tex": "U^2 = \\frac{g' h (H - h)(2H - h)}{H (H + h)}, \\quad h = \\frac{H}{2} \\;\\Rightarrow\\; U = \\frac{1}{2}\\sqrt{g' H} \\quad (133.40)"
+    },
+    {
+      "env": "equation",
+      "tex": "g' = g \\frac{\\rho_d - \\rho_l}{\\rho_{\\mathrm{ref}}} = g \\left(\\frac{\\rho_d}{\\rho_l} - 1\\right), \\quad \\rho_{\\mathrm{ref}} = \\rho_l, \\quad u_b = \\sqrt{g' H}, \\quad \\mathrm{Fr} = \\frac{U}{u_b} \\quad (133.41)"
+    },
+    {
+      "env": "equation",
+      "tex": "p = \\log_2\\left(\\frac{E_{\\mathrm{mid}}}{E_{\\mathrm{fine}}}\\right)"
+    }
+  ],
+  "parameters": {
+    "D": 2.0e-5,
+    "duct_length": 0.2,
+    "x0": 0.1,
+    "t_end_A": 5.0,
+    "t0_A2": 1.25,
+    "N_d": [2, 4, 8],
+    "n_A": [40, 80, 160],
+    "dt_A": [0.625, 0.15625, 0.0390625],
+    "diffusion_number_r": 0.5,
+    "W_TR": 0.0289647,
+    "W_NH3": 0.017031,
+    "W_AIR": 0.0289647,
+    "W_CO2": 0.044009,
+    "twin_tol": 1e-10,
+    "order_p_f": 2.0,
+    "order_band": [1.7, 2.5],
+    "H": 0.1,
+    "channel_length_H": 12.0,
+    "rho_d_over_rho_l": 1.02,
+    "Y_CO2_dense": 0.057358705199142046,
+    "nu": 1.4007141035914508e-5,
+    "D_CO2": 1.4007141035914508e-5,
+    "Re_H": 1000.0,
+    "Gr": 1.25e5,
+    "u_b": 0.14007141035914508,
+    "n_B": [16, 32, 64],
+    "courant_on_u_b": 0.5,
+    "t_star_end": 8.0,
+    "t_star_write": 0.25,
+    "window_t_star": [3.0, 8.0],
+    "fr_band": [0.44, 0.52],
+    "symmetry_tol": 0.02,
+    "rung": 0
+  },
+  "sources": [
+    {
+      "cite": "J. Crank, The Mathematics of Diffusion, 2nd ed., Oxford University Press 1975, §2.2 - the erfc solution of a step",
+      "doi_or_url": "none (a book)"
+    },
+    {
+      "cite": "R. B. Bird, W. E. Stewart, E. N. Lightfoot, Transport Phenomena, 2nd ed., Wiley 2002, ch. 17 - the binary Fick law in mass and molar form",
+      "doi_or_url": "none (a book)"
+    },
+    {
+      "cite": "T. B. Benjamin, J. Fluid Mech. 31 (1968) 209-248 - gravity currents and the energy-conserving current",
+      "doi_or_url": "10.1017/S0022112068000133"
+    },
+    {
+      "cite": "J. O. Shin, S. B. Dalziel, P. F. Linden, J. Fluid Mech. 521 (2004) 1-34 - gravity currents produced by lock exchange",
+      "doi_or_url": "10.1017/S002211200400165X"
+    },
+    {
+      "cite": "C. Härtel, E. Meiburg, F. Necker, J. Fluid Mech. 418 (2000) 189-212 - the flow at a gravity-current head, 2-D slip-wall front Froude numbers",
+      "doi_or_url": "10.1017/S0022112000001221"
+    },
+    {
+      "cite": "V. K. Birman, J. E. Martin, E. Meiburg, J. Fluid Mech. 537 (2005) 125-144 - the non-Boussinesq lock exchange, high-resolution simulations",
+      "doi_or_url": "10.1017/S0022112005005033"
+    },
+    {
+      "cite": "P. J. Roache, J. Fluids Eng. 124 (2002) 4-10 - code verification by the method of manufactured solutions, the known-zero-limit order",
+      "doi_or_url": "10.1115/1.1436090"
+    }
+  ]
+}
