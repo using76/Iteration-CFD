@@ -112,6 +112,13 @@ const T_END_A: f64 = 5.0;
 /// t = 0; A2 runs `T_END_A` from there and is compared at t0 + 5 s. A1
 /// starts from the step (its velocity is 0).
 const T0_A2: f64 = 1.25;
+/// A3 (SPEC-LIT §133.18): NH3/air under `mixtureAveraged` with Svehla's
+/// (1962, NASA TR R-132, Table I(a)) Lennard-Jones constants, sigma in Å and
+/// eps/k in K; for two members (133.45) is Fick's binary law with
+/// `D = D_12(TRef, P0)` (133.43), whose value [`d12`] holds to 1e-15.
+const LJ_NH3: (f64, f64) = (2.900, 558.3);
+const LJ_AIR: (f64, f64) = (3.711, 78.6);
+const D12_A3: f64 = 2.1118521854507903e-05;
 /// The three levels N_d = sqrt(D t_end)/h, their cells and their steps:
 /// n = 20 N_d, dt = 0.5 h^2/D = {0.625, 0.15625, 0.0390625} s (8/32/128
 /// steps). The levels first planned, N_d = 5/10/20, cost 412 s for one
@@ -251,6 +258,8 @@ pub(crate) enum Pair {
     EqualW,
     /// A2: NH3 against air.
     Nh3Air,
+    /// A3: NH3 against air under `mixtureAveraged` (SPEC-LIT §133.18).
+    Nh3AirMa,
 }
 
 impl Pair {
@@ -258,15 +267,34 @@ impl Pair {
     fn member(self) -> (&'static str, f64) {
         match self {
             Pair::EqualW => ("TR", W_AIR),
-            Pair::Nh3Air => ("NH3", W_NH3),
+            Pair::Nh3Air | Pair::Nh3AirMa => ("NH3", W_NH3),
         }
     }
     fn tag(self) -> &'static str {
         match self {
             Pair::EqualW => "A1",
             Pair::Nh3Air => "A2",
+            Pair::Nh3AirMa => "A3",
         }
     }
+    /// The binary diffusivity of the exact solutions, m2/s: `D_A`, or A3's
+    /// `D_12` through the Lennard-Jones route.
+    fn d(self) -> f64 {
+        match self {
+            Pair::EqualW | Pair::Nh3Air => D_A,
+            Pair::Nh3AirMa => d12(),
+        }
+    }
+}
+
+/// A3's `D_12(TRef, P0)` (133.43), computed through
+/// `LennardJonesSet::binary_diffusion` (SPEC-LIT §133.17).
+fn d12() -> f64 {
+    use ofgpu::chem::transport::{LennardJones, LennardJonesSet};
+    let lj = |(s, e): (f64, f64)| LennardJones { sigma_angstrom: s, epsilon_over_k: e };
+    let set = LennardJonesSet::new(&["NH3".to_string(), "AIR".to_string()], &[W_NH3, W_AIR], &[lj(LJ_NH3), lj(LJ_AIR)])
+        .expect("Svehla's constants are valid");
+    set.binary_diffusion(0, 1, T_REF, P0).expect("293.15 K and 101325 Pa are in range")
 }
 
 /// A linear-solver rule of the case.
@@ -293,6 +321,13 @@ fn build_tol(f64_tol: f64) -> f64 {
 pub(crate) fn diffusion_case(pair: Pair, n: usize, dt: f64) -> serde_json::Value {
     let (a, wa) = pair.member();
     let tol = build_tol(1.0e-13);
+    // A3 (SPEC-LIT §133.18): mixtureAveraged with every member's constants, no D.
+    let transport = match pair {
+        Pair::EqualW | Pair::Nh3Air => serde_json::json!({ "D": { a: D_A } }),
+        Pair::Nh3AirMa => serde_json::json!({ "model": "mixtureAveraged", "lennardJones": {
+            a: { "sigma": LJ_NH3.0, "epsilonOverK": LJ_NH3.1 },
+            "AIR": { "sigma": LJ_AIR.0, "epsilonOverK": LJ_AIR.1 } } }),
+    };
     serde_json::json!({
         "name": format!("ver18{}", pair.tag()),
         "mesh": { "kind": "cartesian", "bounds": { "min": [0, 0, 0], "max": [L_A, 0.01, 0.01] },
@@ -326,7 +361,7 @@ pub(crate) fn diffusion_case(pair: Pair, n: usize, dt: f64) -> serde_json::Value
         "run": { "endTime": T_END_A, "deltaT": dt },
         "species": {
             "names": [a, "AIR"], "inert": "AIR", "W": { a: wa, "AIR": W_AIR },
-            "transport": { "D": { a: D_A } }, "initial": { a: 0.0 },
+            "transport": transport, "initial": { a: 0.0 },
             "regions": diffusion_regions(pair, n),
             "patches": [ { "match": "outlet", "Y": { a: { "type": "zeroGradient" } } } ]
         }
@@ -344,7 +379,7 @@ fn diffusion_regions(pair: Pair, n: usize) -> serde_json::Value {
     let h = L_A / n as f64;
     let boxes: Vec<serde_json::Value> = (0..n)
         .map(|i| {
-            let y = a2_start_y(i, n, wa);
+            let y = a2_start_y(i, n, wa, pair.d());
             serde_json::json!({ "box": { "min": [i as f64 * h, -1, -1], "max": [(i + 1) as f64 * h, 1, 1] },
                                 "Y": { a: y } })
         })
@@ -352,12 +387,12 @@ fn diffusion_regions(pair: Pair, n: usize) -> serde_json::Value {
     serde_json::Value::Array(boxes)
 }
 
-/// A2's starting mass fraction in cell `i` of `n`: X = (133.38) at the cell
-/// centre and `T0_A2`, y = X W_A / (X W_A + (1 - X) W_AIR), clamped to
-/// [0, 1] (near X = 1 the quotient rounds to 1 + 4e-16, which the case
-/// reader refuses).
-fn a2_start_y(i: usize, n: usize, wa: f64) -> f64 {
-    let x = erf_mole_fraction((i as f64 + 0.5) * L_A / n as f64, T0_A2, D_A, X0);
+/// A2's (and A3's) starting mass fraction in cell `i` of `n`: X = (133.38)
+/// with diffusivity `d` at the cell centre and `T0_A2`, y = X W_A / (X W_A +
+/// (1 - X) W_AIR), clamped to [0, 1] (near X = 1 the quotient rounds to 1 +
+/// 4e-16, which the case reader refuses). A2 passes `D_A`, A3 its `D_12`.
+fn a2_start_y(i: usize, n: usize, wa: f64, d: f64) -> f64 {
+    let x = erf_mole_fraction((i as f64 + 0.5) * L_A / n as f64, T0_A2, d, X0);
     (x * wa / (x * wa + (1.0 - x) * W_AIR)).clamp(0.0, 1.0)
 }
 
@@ -534,10 +569,10 @@ impl DiffRun {
 
 /// The peak of |(133.39)| at `t` for the pair, scanned every 1e-5 m over
 /// x0 +- 0.03 m (the NH3/air peak lies 2.99 mm into the NH3 side at t = 5 s
-/// and 3.35 mm at 6.25 s).
-fn u_peak(t: f64, wa: f64) -> f64 {
+/// and 3.35 mm at 6.25 s), with diffusivity `d`.
+fn u_peak(t: f64, wa: f64, d: f64) -> f64 {
     (-3000..=3000)
-        .map(|k| binary_velocity(X0 + k as f64 * 1e-5, t, D_A, X0, wa, W_AIR).abs())
+        .map(|k| binary_velocity(X0 + k as f64 * 1e-5, t, d, X0, wa, W_AIR).abs())
         .fold(0.0f64, f64::max)
 }
 
@@ -587,12 +622,13 @@ fn run_diffusion(
     let y = restart_cells(&rd, a)?;
     let uv = restart_cells(&rd, "U")?;
     let h = L_A / n as f64;
-    // A2 started from (133.38) at T0_A2, so its exact solutions are taken at
-    // t0 plus the checkpoint's own time.
+    // A2 and A3 started from (133.38) at T0_A2, so their exact solutions are
+    // taken at t0 plus the checkpoint's own time, with the pair's D.
     let t0 = if pair == Pair::EqualW { 0.0 } else { T0_A2 };
     let t = t0 + rd.time;
+    let d = pair.d();
     let tw = if pair == Pair::EqualW { twin(n, dt, steps, D_A) } else { Vec::new() };
-    let peak = u_peak(t, wa);
+    let peak = u_peak(t, wa, d);
     let mut r = DiffRun::failed(n, steps);
     r.t = t;
     let (mut e_inf, mut s2, mut e_u, mut e_tw) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -602,15 +638,15 @@ fn run_diffusion(
         let x = f64::from(hm.c[cell].x);
         let xa = match pair {
             Pair::EqualW => y[cell],
-            Pair::Nh3Air => mole_fraction(y[cell], wa, W_AIR),
+            Pair::Nh3Air | Pair::Nh3AirMa => mole_fraction(y[cell], wa, W_AIR),
         };
-        let e = xa - erf_mole_fraction(x, t, D_A, X0);
+        let e = xa - erf_mole_fraction(x, t, d, X0);
         e_inf = e_inf.max(e.abs());
         s2 += e * e * h / L_A;
         let u = uv[3 * cell];
         e_u = match pair {
             Pair::EqualW => e_u.max(u.abs()),
-            Pair::Nh3Air => e_u.max((u - binary_velocity(x, t, D_A, X0, wa, W_AIR)).abs()),
+            Pair::Nh3Air | Pair::Nh3AirMa => e_u.max((u - binary_velocity(x, t, d, X0, wa, W_AIR)).abs()),
         };
         if pair == Pair::EqualW {
             let i = ((x / h).floor() as usize).min(n - 1);
@@ -812,8 +848,9 @@ fn outside(v: f64, band: [f64; 2]) -> f64 {
 /// Part A's rows (decision 4 and SPEC-LIT §133.16's table): (a1) the
 /// equal-W pair against its twin on every level, (a2)/(a3) its L-inf/L2
 /// orders, (a4) its max|u| printed; (a5)/(a6) NH3/air's X orders and (a7)
-/// its velocity order.
-fn diffusion_rows(c: &mut Checks, t: &mut Tally, notes: &mut Vec<String>, a1: &[DiffRun], a2: &[DiffRun]) {
+/// its velocity order; (a8)/(a9) A3's X orders and (a10) its velocity order
+/// (SPEC-LIT §133.18), and A3's finest errors printed beside A2's.
+fn diffusion_rows(c: &mut Checks, t: &mut Tally, notes: &mut Vec<String>, a1: &[DiffRun], a2: &[DiffRun], a3: &[DiffRun]) {
     let hs: [f64; 3] = std::array::from_fn(|l| L_A / N_A[l] as f64);
     for r in a1 {
         let what = format!("VER-18 A1 n={}: |Y - twin|_inf (a1)", r.n);
@@ -838,6 +875,14 @@ fn diffusion_rows(c: &mut Checks, t: &mut Tally, notes: &mut Vec<String>, a1: &[
     order_row(c, t, "A2 L-inf of X - erf (a5)", pick(a2, &|r| r.e_inf));
     order_row(c, t, "A2 L2 of X - erf (a6)", pick(a2, &|r| r.e_2));
     order_row(c, t, "A2 max|u - (133.39)|/max|(133.39)| (a7)", pick(a2, &|r| r.e_u));
+    order_row(c, t, "A3 L-inf of X - erf (a8)", pick(a3, &|r| r.e_inf));
+    order_row(c, t, "A3 L2 of X - erf (a9)", pick(a3, &|r| r.e_2));
+    order_row(c, t, "A3 max|u - (133.39)|/max|(133.39)| (a10)", pick(a3, &|r| r.e_u));
+    let line3 = format!(
+        "VER-18 A3 (mixtureAveraged, D_12 = {D12_A3:e} m2/s, printed): finest level n={}: E_inf(X) {:.6e}, \
+         E_2(X) {:.6e}, E_u {:.6e} at t = {} s against A2's {:.6e}, {:.6e}, {:.6e}",
+        N_A[2], a3[2].e_inf, a3[2].e_2, a3[2].e_u, T0_A2 + T_END_A, a2[2].e_inf, a2[2].e_2, a2[2].e_u
+    );
     let line = format!(
         "VER-18 A1 max|u| (a4, printed): {:.3e} / {:.3e} / {:.3e} m/s; finest level n={}: A2 E_inf(X) \
          {:.6e} at t = {} s against A1's {:.6e} at t = {} s, A2 E_2(X) {:.6e}, A2 E_u {:.6e}",
@@ -845,6 +890,8 @@ fn diffusion_rows(c: &mut Checks, t: &mut Tally, notes: &mut Vec<String>, a1: &[
     );
     c.note(&line);
     notes.push(line);
+    c.note(&line3);
+    notes.push(line3);
 }
 
 /// g'/g'_B: (133.41)'s reduced gravity on rho_ref = rho_l against Birman's
@@ -898,6 +945,8 @@ fn lock_rows(c: &mut Checks, t: &mut Tally, notes: &mut Vec<String>, runs: &[Loc
 struct Ver18Runs {
     a1: Vec<DiffRun>,
     a2: Vec<DiffRun>,
+    /// A3 (SPEC-LIT §133.18).
+    a3: Vec<DiffRun>,
     lock: Vec<LockRun>,
     notes: Vec<String>,
 }
@@ -965,8 +1014,13 @@ pub(crate) fn check_ver18(c: &mut Checks) -> Result<()> {
         a1.push(run_diffusion(c, &driver, &dir_for(l)?, Pair::EqualW, n, dt, &mut missed_a)?);
         a2.push(run_diffusion(c, &driver, &dir_for(3 + l)?, Pair::Nh3Air, n, dt, &mut missed_a)?);
     }
-    notes.extend(a1.iter().chain(&a2).map(|r| r.line.clone()));
-    diffusion_rows(c, &mut ta, &mut notes, &a1, &a2);
+    // A3 (SPEC-LIT §133.18): after A1 and A2, which it leaves unchanged.
+    let mut a3 = Vec::new();
+    for (l, (&n, &dt)) in N_A.iter().zip(&DT_A).enumerate() {
+        a3.push(run_diffusion(c, &driver, &dir_for(9 + l)?, Pair::Nh3AirMa, n, dt, &mut missed_a)?);
+    }
+    notes.extend(a1.iter().chain(&a2).chain(&a3).map(|r| r.line.clone()));
+    diffusion_rows(c, &mut ta, &mut notes, &a1, &a2, &a3);
     report(c, GATE_ERF, AGAINST_ERF, ta, missed_a, None);
     c.note(&format!("VER-18 part A done at {:.1} s", clock.elapsed().as_secs_f64()));
 
@@ -983,7 +1037,7 @@ pub(crate) fn check_ver18(c: &mut Checks) -> Result<()> {
     notes.extend(regime_notes());
     c.note(&format!("VER-18 part B done at {:.1} s", clock.elapsed().as_secs_f64()));
 
-    let runs = Ver18Runs { a1, a2, lock, notes };
+    let runs = Ver18Runs { a1, a2, a3, lock, notes };
     write_document(c, &runs)?;
     c.note(&format!("VER-18 section wall time {:.1} s", clock.elapsed().as_secs_f64()));
     for d in &scratch {
@@ -1090,6 +1144,7 @@ fn build_charts(engine: Engine, runs: &Ver18Runs, prev: Option<&Document>) -> Ve
         series(format!("A1 L-inf ({key})"), key, style, &h, &col(&runs.a1, &|r| r.e_inf)),
         series(format!("A2 X L-inf ({key})"), key, style, &h, &col(&runs.a2, &|r| r.e_inf)),
         series(format!("A2 u ({key})"), key, style, &h, &col(&runs.a2, &|r| r.e_u)),
+        series(format!("A3 X L-inf ({key})"), key, style, &h, &col(&runs.a3, &|r| r.e_inf)),
     ];
     let mut s = merge_series(prev, title, engine, mine);
     s.extend(slope2_ref(&s, "A1 L-inf"));
@@ -1104,7 +1159,7 @@ fn build_charts(engine: Engine, runs: &Ver18Runs, prev: Option<&Document>) -> Ve
     let title = "binary diffusion at t = 6.25 s, finest level";
     let f = &runs.a2[2];
     let te = if f.t.is_finite() { f.t } else { T0_A2 + T_END_A };
-    let peak = u_peak(te, W_NH3);
+    let peak = u_peak(te, W_NH3, D_A);
     let un: Vec<f64> = f.u.iter().map(|u| u / peak).collect();
     let mine = vec![
         series(format!("A2 X ({key})"), key, style, &f.x, &f.xa),
@@ -1180,6 +1235,9 @@ fn metric_values(runs: &Ver18Runs) -> Vec<(String, Option<f64>, f64)> {
         (format!("A2 order of L-inf(X - erf), log2(E({})/E({}))", N_A[1], N_A[2]), ord(&runs.a2, &|r| r.e_inf), 2.0),
         (format!("A2 order of L2(X - erf), log2(E({})/E({}))", N_A[1], N_A[2]), ord(&runs.a2, &|r| r.e_2), 2.0),
         (format!("A2 order of the velocity error, log2(E({})/E({}))", N_A[1], N_A[2]), ord(&runs.a2, &|r| r.e_u), 2.0),
+        (format!("A3 order of L-inf(X - erf), log2(E({})/E({}))", N_A[1], N_A[2]), ord(&runs.a3, &|r| r.e_inf), 2.0),
+        (format!("A3 order of L2(X - erf), log2(E({})/E({}))", N_A[1], N_A[2]), ord(&runs.a3, &|r| r.e_2), 2.0),
+        (format!("A3 order of the velocity error, log2(E({})/E({}))", N_A[1], N_A[2]), ord(&runs.a3, &|r| r.e_u), 2.0),
         (format!("lock exchange Fr_l, n = {}", f.n), fin(f.fr_l), 0.5),
         (format!("lock exchange Fr_d, n = {}", f.n), fin(f.fr_d), 0.5),
         (format!("lock exchange |Fr_d - Fr_l|, n = {}", f.n), fin((f.fr_d - f.fr_l).abs()), 0.0),
@@ -1311,7 +1369,7 @@ mod tests {
                 assert_eq!(m.regions.len(), 200);
                 for (i, r) in m.regions.iter().enumerate() {
                     assert_eq!(ofgpu::io::case_chem::cells_in_box(&hm, &r.min, &r.max), vec![i], "region {i}");
-                    assert_eq!(r.y, vec![a2_start_y(i, 200, W_NH3)], "region {i}");
+                    assert_eq!(r.y, vec![a2_start_y(i, 200, W_NH3, D_A)], "region {i}");
                 }
             }
             assert_eq!(v["species"]["patches"][0]["Y"][a]["type"], "zeroGradient");
@@ -1409,7 +1467,7 @@ mod tests {
             .fold((0, 0.0f64), |a, b| if b.1.abs() > a.1.abs() { b } else { a });
         assert_eq!(k, -299, "the extremum at x - x0 = {} m", k as f64 * 1e-5);
         assert!((u / -2.992925e-4 - 1.0).abs() <= 1e-6, "extremum {u}");
-        assert_eq!(u_peak(T_END_A, W_NH3), u.abs());
+        assert_eq!(u_peak(T_END_A, W_NH3, D_A), u.abs());
         for x in [0.09, 0.097, 0.104] {
             let dx = 1e-6;
             let g = (erf_mole_fraction(x + dx, T_END_A, D_A, X0) - erf_mole_fraction(x - dx, T_END_A, D_A, X0)) / (2.0 * dx);
@@ -1417,6 +1475,38 @@ mod tests {
             let want = -(W_NH3 - W_AIR) * D_A * g / (xa * W_NH3 + (1.0 - xa) * W_AIR);
             let got = binary_velocity(x, T_END_A, D_A, X0, W_NH3, W_AIR);
             assert!((got / want - 1.0).abs() <= 1e-8, "x {x}: {got} against {want}");
+        }
+    }
+
+    /// A3 (SPEC-LIT §133.18): `D_12(293.15 K, 101325 Pa)` through the
+    /// Lennard-Jones route is the literal to 1e-15, r = D_12 dt/h^2 is
+    /// 0.5279630463626975 on every level, (133.39)'s extremum at t = 6.25 s
+    /// is -2.750791302992904e-4 m/s at x - x0 = -0.00344 m (the 1e-5 scan),
+    /// and the case lowers to mixtureAveraged with the D_12 start.
+    #[test]
+    fn the_a3_case_is_the_lennard_jones_binary() {
+        let d = d12();
+        assert!((d / D12_A3 - 1.0).abs() <= 1e-15, "D_12 {d:e} against {D12_A3:e}");
+        for l in 0..3 {
+            let h = L_A / N_A[l] as f64;
+            let r = d * DT_A[l] / (h * h);
+            assert!((r - 0.5279630463626975).abs() <= 1e-15, "r {r} on level {l}");
+        }
+        let t = T0_A2 + T_END_A;
+        let (k, u) = (-3000..=3000)
+            .map(|k| (k, binary_velocity(X0 + k as f64 * 1e-5, t, d, X0, W_NH3, W_AIR)))
+            .fold((0, 0.0f64), |a, b| if b.1.abs() > a.1.abs() { b } else { a });
+        assert_eq!(k, -344, "the extremum at x - x0 = {} m", k as f64 * 1e-5);
+        assert!((u / -2.750791302992904e-4 - 1.0).abs() <= 1e-12, "extremum {u:e}");
+        assert_eq!(u_peak(t, W_NH3, d), u.abs());
+        let l = lowered(&diffusion_case(Pair::Nh3AirMa, 40, DT_A[0]));
+        let m = l.mixture.as_ref().expect("the mixture route");
+        let lj = m.mixture_averaged.as_ref().expect("mixtureAveraged");
+        let got: Vec<(&str, f64, f64)> = lj.iter().map(|(n, c)| (n.as_str(), c.sigma_angstrom, c.epsilon_over_k)).collect();
+        assert_eq!(got, vec![("NH3", LJ_NH3.0, LJ_NH3.1), ("AIR", LJ_AIR.0, LJ_AIR.1)]);
+        assert_eq!(m.diffusivity, vec![ofgpu::io::case_chem::MemberDiffusivity::MixtureAveraged]);
+        for (i, r) in m.regions.iter().enumerate() {
+            assert_eq!(r.y, vec![a2_start_y(i, 40, W_NH3, d)], "region {i}");
         }
     }
 
@@ -1494,7 +1584,7 @@ mod tests {
             n, fr_d: 0.46 + seed / 100.0, fr_l: 0.47, in_window: 21,
             p0_end: P0, fronts: vec![(3.0, 7.5, 4.5), (4.0, 8.0, 4.0 + seed)], line: format!("n={n}"),
         };
-        Ver18Runs { a1: a(), a2: a(), lock: vec![l(16), l(32), l(64)], notes: vec![format!("seed {seed}")] }
+        Ver18Runs { a1: a(), a2: a(), a3: a(), lock: vec![l(16), l(32), l(64)], notes: vec![format!("seed {seed}")] }
     }
 
     /// The other engine's numbers survive a merge bit for bit, hard-to-
@@ -1523,7 +1613,7 @@ mod tests {
         assert!(d.engines.f64_.comparable && d.engines.single.comparable);
         assert_eq!(d.section, "VER-18");
         assert_eq!(d.charts.len(), 4);
-        assert_eq!(d.metrics.len(), 8);
+        assert_eq!(d.metrics.len(), 11);
         for ch in &d.charts {
             let refs: Vec<&String> = ch.series.iter().filter(|x| x.engine == "ref").map(|x| &x.label).collect();
             let mut dedup = refs.clone();

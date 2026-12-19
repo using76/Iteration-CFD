@@ -421,6 +421,9 @@ fn mixture_refusals_name_the_setting() {
     let path = write_mix_case("tracerg", &tracer);
     let end = run_case(&path, &tr).expect("an equal-W tracer runs under gravity");
     assert_eq!(end.steps, 2);
+    // SPEC-LIT §133.18 (T4): M1's case at 150 K, below the Lennard-Jones
+    // route's 200 K floor, is refused by the run naming T and the floor.
+    refuse_in("ma_cold", &m1_case(M1_MA).replace("300.0", "150.0"), &tr, "T = 150 K", "200 K floor");
     // Every other driver's loader refuses it.
     let path = write_mix_case("loader", &base);
     match crate::common::load_case(&path).map(drop) {
@@ -1514,4 +1517,77 @@ fn shipped_nh3_leak_box_runs() {
     let nh3 = std::fs::read_to_string(dir.join("NH3")).expect("NH3 written");
     let at = nh3.find("nh3Inlet").expect("nh3Inlet in NH3");
     assert!(nh3[at..].lines().take(4).any(|l| l.contains("uniformFixedValue")), "the written NH3 names uniformFixedValue on nh3Inlet");
+}
+
+// ==========================================================================
+//  SPEC-LIT §133.18: mixture-averaged diffusion (T20-SPC-06b)
+// ==========================================================================
+
+/// M1's species block: NH3, O2, AR solved, N2 inert, with `transport`
+/// spliced in; `initial` O2 0.233, AR 0.0129, NH3 0, and x in [0, 0.5] at
+/// NH3 0.3, O2 0.1631, AR 0.00903 through `species.regions`.
+fn m1_block(transport: &str) -> String {
+    format!(
+        r#",
+  "species": {{ "names": ["NH3", "O2", "AR", "N2"], "inert": "N2",
+    "W": {{ "NH3": 0.017031, "O2": 0.031998, "AR": 0.03995, "N2": 0.028014 }},
+    "transport": {transport},
+    "initial": {{ "NH3": 0.0, "O2": 0.233, "AR": 0.0129 }},
+    "regions": [ {{ "box": {{ "min": [-1, -1, -1], "max": [0.5, 1, 1] }}, "Y": {{ "NH3": 0.3, "O2": 0.1631, "AR": 0.00903 }} }} ] }}"#
+    )
+}
+
+/// `mixtureAveraged` with Svehla 1962 (NASA TR R-132, Table I(a)) for all four.
+const M1_MA: &str = r#"{ "model": "mixtureAveraged", "lennardJones": {
+      "NH3": { "sigma": 2.900, "epsilonOverK": 558.3 }, "O2": { "sigma": 3.467, "epsilonOverK": 106.7 },
+      "AR": { "sigma": 3.542, "epsilonOverK": 93.3 }, "N2": { "sigma": 3.798, "epsilonOverK": 71.4 } } }"#;
+
+/// M1's case: [`source_duct_case`]'s 50 cells over 1 m, a wall at `xmin`,
+/// `xmax` open, T 300 K, PCG on p.
+fn m1_case(transport: &str) -> String {
+    source_duct_case(&m1_block(transport), 50, None, &numerics_pcg(false))
+}
+
+/// **M1 (SPEC-LIT §133.18, §133.5's `species_fluxes_sum_to_zero`).** M1's
+/// case to t = 0.2 s at dt 0.01: (a) `MA:fluxSum / MA:fluxScale` of the last
+/// `before_flow` at most 1e-14 (single 1e-6); (b) the closure `max|Σ_k Y_k -
+/// 1|` (the inert included) at most 1e-12 (single 3e-6) and every Y in [0,
+/// 1]; (c) against the same case with a constant D 2e-5 per solved member,
+/// NH3 differs by more than 1e-4 somewhere (non-vacuity). Single misses
+/// print MISSED and proceed.
+#[test]
+fn mixture_averaged_fluxes_sum_to_zero() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let single = cfg!(feature = "single");
+    let args = ["-endTime", "0.2", "-deltaT", "0.01", "-check", "100"];
+    let end = run_snap(&write_mix_case("m1", &m1_case(M1_MA)), &args).expect("the mixture-averaged duct runs");
+    assert_eq!(end.steps, 20);
+    let sum = field_of(&end.snapshot, "MA:fluxSum")[0];
+    let scale = field_of(&end.snapshot, "MA:fluxScale")[0];
+    let ratio = sum / scale;
+    let names = ["NH3", "O2", "AR", "N2"];
+    let ys: Vec<Vec<f64>> = names.iter().map(|n| state(&end, n)).collect();
+    let closure = (0..ys[0].len()).fold(0.0f64, |m, c| m.max((ys.iter().map(|y| y[c]).sum::<f64>() - 1.0).abs()));
+    let bounded = ys.iter().flatten().all(|v| (0.0..=1.0).contains(v));
+    let d_text = r#"{ "D": { "NH3": 2e-5, "O2": 2e-5, "AR": 2e-5 } }"#;
+    let end_d = run_snap(&write_mix_case("m1_d", &m1_case(d_text)), &args).expect("the constant-D duct runs");
+    let diff = max_diff(&ys[0], &state(&end_d, "NH3"));
+    println!(
+        "  [133.18] M1 fluxSum {sum:.6e} / fluxScale {scale:.6e} = {ratio:.6e}, closure {closure:.3e}, \
+         every Y in [0, 1] {bounded}, max|Y_NH3(MA) - Y_NH3(D)| {diff:.6e}"
+    );
+    let (r_tol, c_tol) = if single { (1e-6, 3e-6) } else { (1e-14, 1e-12) };
+    let gate = |ok: bool, msg: String| {
+        if !ok {
+            println!("  [133.18] M1 MISSED: {msg}");
+            assert!(single, "{msg}");
+        }
+    };
+    assert!(scale > 0.0 && sum.is_finite(), "the readout is empty: {sum} / {scale}");
+    gate(ratio <= r_tol, format!("(a) fluxSum/fluxScale {ratio:.3e} > {r_tol:e}"));
+    gate(closure <= c_tol, format!("(b) closure {closure:.3e} > {c_tol:e}"));
+    gate(bounded, "(b) a Y outside [0, 1]".to_string());
+    assert!(diff > 1e-4, "(c) the model changes NH3 by only {diff:.3e}");
 }

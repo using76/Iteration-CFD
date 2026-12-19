@@ -51173,7 +51173,10 @@ and the diffusivity it corrects is not there yet: §133.4's route (b) is
 refused by name (§133.7), and on the Lewis route with one Lewis number for
 every species the correction is identically zero. This was decided by
 recommendation, and the row moves to the unit that brings species-specific
-mixture-averaged diffusivities into the species equation.
+mixture-averaged diffusivities into the species equation. *(2026-12-20,
+T20-SPC-06b: built on the non-reacting mixture route as (133.45)-(133.46),
+in mole-fraction gradients with the mass correction, §133.18; M1 measures
+the identity. The reacting route still does not have it.)*
 
 | row | measure | tolerance | class | measured |
 |---|---|---|---|---|
@@ -51321,7 +51324,11 @@ form already does.
 **On the mesh**, (133.5) is evaluated per face with face-interpolated `Y_m`,
 and its sum over `m` is zero per face up to round-off. §86's species budget
 then closes with the correction metered, not hidden. CHR-09 was to prove it;
-it did not build (133.5), and §132.11 says why.
+it did not build (133.5), and §132.11 says why. *(2026-12-20, T20-SPC-06b:
+the mixture route builds the correction in mole-fraction gradients,
+(133.45)-(133.46) of §133.18. (133.5) with (133.12)'s `D_m` is not Fick's
+binary law: for two members it is off by the factor `W_2/W̄`, 1.26 for
+NH3/air at `X` = 0.5.)*
 
 ### 133.4 Mixture-averaged coefficients
 
@@ -51399,7 +51406,7 @@ constant.
 | `transport_air_viscosity_vs_kadoya` | (133.8) on N2/O2 0.79/0.21 with route (a), 300-1500 K, against `reference/kadoya1985` | 2 % | P |
 | `transport_air_conductivity_vs_kadoya` | (133.9) and (133.11), same | 5 % | P |
 | `transport_route_b_named` | `D_kj` refused by name until Neufeld is read; *2026-12-20 (T20-SPC-06a):* route (b) is built for stated Lennard-Jones constants (§133.17), and TM-4513's records carry none, so `TransportSet` still refuses, with that reason | — | D |
-| `species_fluxes_sum_to_zero` (CHR-09; not built, §132.11) | `abs(Σ_m Γ_m)` per face from (133.5) | 1e-14 relative to `Σ abs(Γ_m)` | A |
+| `species_fluxes_sum_to_zero` (CHR-09; not built, §132.11; *2026-12-20 (T20-SPC-06b):* built on the mixture route as M1 `mixture_averaged_fluxes_sum_to_zero`, from (133.46), §133.18) | `abs(Σ_m Γ_m)` per face from (133.5) | 1e-14 relative to `Σ abs(Γ_m)` | A |
 | `gas_wmix_sealed_box_p0_closed_form` (CHR-11) | `dp0/dt` from (133.4) against the analytic sealed box | 1e-12 relative | A |
 | `gas_constant_w_default_bitwise` (CHR-11) | one species, constant W: (133.4) reduces to §25.1 bitwise | bitwise | D |
 
@@ -52102,7 +52109,10 @@ it through `common::load_case`.
    code path for both routes; only the transport differs.
 2. *One spelling per meaning.* On the mixture route `transport.Le` is refused
    (`Sc_k = Pr Le_k` gives the same `D = nu/(Pr Le)`), and so is
-   `transport.model` (mixture-averaged diffusion is T20-SPC-06). On the
+   `transport.model` (mixture-averaged diffusion is T20-SPC-06; *2026-12-20,
+   T20-SPC-06b:* `transport.model: "mixtureAveraged"` with
+   `transport.lennardJones` is now accepted, every other value refused,
+   §133.18). On the
    reacting route `W`, `thermo`, `D` and `Sc` are refused, because they would
    be read and ignored.
 3. *W.* Each member's `W` has exactly one source, `species.W` or the
@@ -52185,7 +52195,8 @@ included since §133.15); D7 and D8 are §133.15's.
 **The seams.** Composition buoyancy and per-member `cp` are §133.14's; volume sources, initial
 regions, time-varying inlets, steady runs and restarts are §133.15's; the
 gates through the driver are T20-SPC-04 - the end-to-end gates are §133.16 (VER-18); the NH3 site guidance is T20-SPC-05;
-mixture-averaged `D` is T20-SPC-06.
+mixture-averaged `D` is T20-SPC-06 (*2026-12-20:* built, §133.17's
+coefficients and §133.18's fluxes on this route).
 
 **The 1-D gate.** A unit step of an equal-`W` tracer (`D` 0.01 m2/s, so the
 density is constant and the molar change exactly zero) enters a duct of 100
@@ -52884,7 +52895,9 @@ T20-SPC-04):
 **The gates** (measured 2026-12-19, rung 0, both builds; the section took
 195.9 s in f64 and 319.1 s under `single` on the shared RTX 5070 Ti; every
 printed value was the same in every run of a build, and the result document
-is a byte fixed point of single, f64, single). Gate VER-18a holds (a1)-(a7):
+is a byte fixed point of single, f64, single). *2026-12-20 (T20-SPC-06b):*
+A3's rows (a8)-(a10) join Gate VER-18a, measured below with every other
+row's value unchanged (§133.18). Gate VER-18a holds (a1)-(a7):
 it is met in f64 and MISSES under `single` on (a1) at n = 80 and 160 only.
 Gate VER-18b holds (b1)-(b3) and is met in both builds. A gate registers a
 verdict only when it misses, as VER-15's do.
@@ -52898,6 +52911,9 @@ verdict only when it misses, as VER-15's do.
 | (a5) | A2 L-inf order of X, t = 6.25 s | [1.7, 2.5] | 1.9897 (E 8.988402e-3 / 2.330832e-3 / 5.868982e-4) | 2.1295 (E 8.986230e-3 / 2.332800e-3 / 5.331443e-4) |
 | (a6) | A2 L2 order of X | [1.7, 2.5] | 1.9903 (E 2.857577e-3 / 7.332948e-4 / 1.845637e-4) | 2.0593 |
 | (a7) | A2 velocity order, `max|u - (133.39)|/max|(133.39)|` | [1.7, 2.5] | 2.0377 (E 1.181838e-1 / 2.599767e-2 / 6.331822e-3) | 2.1239 |
+| (a8) | A3 (§133.18, 2026-12-20) L-inf order of X, t = 6.25 s, `D = D_12` | [1.7, 2.5] | 1.9928 (E 1.157827e-2 / 2.979378e-3 / 7.485510e-4) | 2.0012 (E 1.157870e-2 / 2.975923e-3 / 7.433389e-4) |
+| (a9) | A3 L2 order of X | [1.7, 2.5] | 1.9924 (E 4.061179e-3 / 1.038644e-3 / 2.610299e-4) | 1.9917 |
+| (a10) | A3 velocity order | [1.7, 2.5] | 2.0529 (E 1.436967e-1 / 3.131681e-2 / 7.547398e-3) | 2.0563 |
 | (b1) | `Fr_l`, n = 64 | [0.44, 0.52] | 0.463472 | 0.470278 |
 | (b2) | `Fr_d`, n = 64 | [0.44, 0.52] | 0.463023 | 0.468412 |
 | (b3) | `|Fr_d - Fr_l|`, n = 64 | 0.02 | 4.487e-4 | 1.866e-3 |
@@ -53127,6 +53143,192 @@ not enforced; decomposed runs are refused by the hook.
 | H1 `scalar_transport::tests::a_laminar_diffusivity_field_filled_with_the_constant_is_the_constant_path` | 4^3 box, seeded density, a non-solenoidal flux, `nu_t` 2e-5, Pr 0.05 / Pr_t 0.7, a fixedValue inlet, 3 mass-weighted steps, the field filled with `alpha_laminar(nu)` against the constant path; then twice the constant; and the constant-density equation | bitwise on `f` and `bf`; moves by > 1e-6; refused by name | D | 64 cells and 96 boundary faces bitwise in both builds; twice the constant moves `psi` by 2.6550e-2 (f64) / 2.6550e-2 (single); the refusal names `use_mass_weighting` |
 
 Labels: (133.42)-(133.44).
+
+### 133.18 Mixture-averaged diffusion in the mixture route (T20-SPC-06b, `src/io/case_chem.rs`, `src/bin/lowmach_mix/`)
+
+No GPL-licensed source was consulted. `ofgpu-lowmach`'s non-reacting
+mixture route (§133.13-§133.15) takes §133.17's coefficients as an opt-in
+diffusion model: Hirschfelder-Curtiss fluxes in mole-fraction gradients with
+the mass correction, so that the members' fluxes sum to zero on every face.
+Without the key every arm is the code before this section, byte for byte.
+
+**The keys.** `species.transport` gains `lennardJones`, name -> `{ "sigma"
+(Å), "epsilonOverK" (K) }` for EVERY member, the inert one included:
+
+```
+"species": { ..., "transport": { "model": "mixtureAveraged",
+                                 "lennardJones": { "NH3": { "sigma": 2.900, "epsilonOverK": 558.3 },
+                                                   "AIR": { "sigma": 3.711, "epsilonOverK": 78.6 } } } }
+```
+
+| key | mixture route | reacting route |
+|---|---|---|
+| `transport.model` absent | constant D/Sc (§133.13, bitwise) | Lewis (§133.4) |
+| `transport.model: "mixtureAveraged"` | (133.42)-(133.47); needs `lennardJones` for every member; refuses `D`, `Sc`, `species.cp` | refused (TM-4513's records carry no Lennard-Jones constants; the species equation is not wired) |
+| `transport.model: "lewis"` | refused (R37) | Lewis |
+| `transport.lennardJones` | only with `mixtureAveraged` (R38) | refused (R44) |
+| `transport.Sct` | as §133.13 | as §133.4 |
+
+Every solved member lowers to `MemberDiffusivity::MixtureAveraged`, whose
+`d(nu)` is 0 (the species set then carries `Pr = Scalar::MAX`, and the
+hook of §133.17 replaces the laminar half), and `LoweredMixture::
+mixture_averaged` holds the constants in `names` order.
+
+**The flux.** With `X_k = Y_k W̄/W_k`, so that `(W_k/W̄) ∇X_k = ∇Y_k + Y_k ∇ln W̄`:
+
+```
+Γ_k = -ρ D_km (W_k/W̄) ∇X_k + Y_k Σ_j ρ D_jm (W_j/W̄) ∇X_j  -  (μ_t/Sc_t) ∇Y_k
+    = -ρ (D_km + ν_t/Sc_t) ∇Y_k  -  ρ D_km Y_k ∇ln W̄  +  Y_k F,   F = Σ_j ρ D_jm (∇Y_j + Y_j ∇ln W̄)            (133.45)
+Γ_k,f·S_f = -[ρ_f (D̄_km,f + ν̄_t,f/Sc_t) |S_f| snGrad(Y_k)]_implicit + E_k,f
+E_k,f = Y_k,f (C_f - G_k,f),   G_k,f = ρ_f D̄_km,f |S_f| snGrad(ln W̄)_f,
+C_f = Σ_j [ ρ_f D̄_jm,f |S_f| snGrad(Y_j)_f + Y_j,f G_j,f ]                                                     (133.46)
+su_k = -(∇·E_k)_c,   net_k = (∇·[ρ_f (D̄_km,f + ν̄_t,f/Sc_t)|S_f| snGrad Y_k])_c - (∇·E_k)_c   (+ §133.15's source arm) (133.47)
+```
+
+`D̄_km,f = w D_km,P + (1 - w) D_km,N` on an internal face and `D_km,b` on a
+boundary face (`mdGammaInternal`/`mdGammaBoundary`, r = 0 for the laminar
+`G` and `C`); `Y_k,f` is `interpolate_linear` (a boundary face takes the
+field's value); `snGrad` is `fv::sn_grad_flux`'s orthogonal flux; `ρ_f` is
+the linear face density `before_flow` already forms. Every sum over `j`
+runs over every member, the inert included: its cells are the closed
+`clamp(1 - Σ_i Y_i, 0, 1)` that `mdCoefficients` writes beside the
+coefficients, and its boundary faces are closed the same way from the
+solved faces, not read from `Species::inert().bf` (whose faces are
+zero-gradient). The inert's and `ln W̄`'s faces are held as fixed values
+(`fr` 1, `refValue` the face), so their `snGrad` is the evaluated face's.
+
+*The identity* (§133.5's `species_fluxes_sum_to_zero`, built as M1). Per
+face, with `F_k = ρ_f D̄_km,f |S_f| snGrad Y_k`, `Σ_k (-F_k + E_k) = -Σ_k F_k
++ (Σ_k Y_k,f) C_f - Σ_k Y_k,f G_k,f = 0` because `Σ_k Y_k,f = 1`: linear
+interpolation of a set that sums to one sums to one, and the boundary inert
+is closed from the solved faces. The turbulent part sums to zero by itself
+and stays outside the correction.
+
+*The binary check* (A3). For two members (133.45) is `-ρ D_12 ∇Y_1`
+exactly (Bird, Stewart & Lightfoot 2002, ch. 17), since `D_1m W̄/W_2 =
+D_12`, so §133.16's similarity solution (133.38)-(133.39) holds with `D =
+D_12(T, p0)`.
+
+**Decisions (taken by recommendation; T20-SPC-06 brief §3).**
+
+5. *The flux is Hirschfelder-Curtiss in mole-fraction gradients with the
+   mass correction (133.45), not (133.5)'s `Y`-gradient form.* With
+   (133.12)'s `D_m`, `-ρ D_m ∇Y_m` misses Fick's binary law by the factor
+   `W_2/W̄` (1.26 for NH3/air at `X` = 0.5); the `X` form gives it back
+   exactly (`D_1m W̄/W_2 = D_12`), and it is the flux Cantera's
+   mixture-averaged model evaluates. The correction keeps Day & Bell's
+   mass-weighted redistribution (§133.3), now over the Hirschfelder-Curtiss
+   driving forces. Turbulent diffusion stays `-(μ_t/Sc_t) ∇Y_k`, which sums
+   to zero by itself.
+6. *Implicit Fick-in-`Y`, explicit rest.* Implicit: `-ρ (D_km + ν_t/Sc_t)
+   ∇Y_k` with the per-cell `D_km`, through §133.17's hook. Explicit (`su`):
+   the `∇ln W̄` term and the correction, both at the outer iteration's
+   opening `Y`, as the molar change already is. Both explicit terms are
+   first-derivative transport terms of size `D ∇ln W̄`; implicit treatment
+   would couple every member's matrix. Foehncraft v2.1.0 (MIT, reviewed)
+   splits the flux the same way (`∇Y_k + Y_k ∇ln W̄`). The lag is O(Δt) and
+   vanishes at a steady fixed point.
+10. *The 200 K floor at run time.* `update_diffusivities` reads the maximum
+   status once per outer iteration for the cells and once for the boundary
+   faces (`mixdiff::max_status`, one 4-byte read each, a second only on a
+   refusal) and refuses by name: `species.transport.model: mixtureAveraged:
+   T = <T> K at <cell c | boundary face f> is below the 200 K floor of the
+   Lennard-Jones route (SPEC-LIT §133.17, §133.7)` ("is not finite, outside"
+   for a non-finite `T`). The read is a host read; `ofgpu-lowmach` captures
+   no CUDA graph, so it sits outside any captured region. The device does
+   not clamp a negative solved `Y` before forming `W̄` and `D` (§133.17);
+   `Species` clips `Y` to [0, 1] after each solve, so nothing reaches it.
+14. *Refusals of this route.* `species.cp` beside `mixtureAveraged` (R43),
+   because (133.17)'s enthalpy diffusion reads each member's constant `D`;
+   the reacting route keeps refusing `mixtureAveraged`, because its TM-4513
+   records carry no Lennard-Jones constants and `lowmach_chem`'s species
+   equation is not wired; `lennardJones` beside a chemistry block (R44).
+
+**The call order.** Setup: `Mixing::new` -> `GasState::use_mixture` ->
+`restore` -> `update_density` -> (`enable_composition_buoyancy`,
+`enable_member_cp`) -> `enable_mixture_averaged` -> `enable_sources`.
+`enable_mixture_averaged` builds the `LennardJonesSet` in `GasMixture` order
+with the case's molar masses, the `MixDiffTable`, every array the two
+calls below use (per member `D_km` fields, the closed inert and `ln W̄`
+fields, the `F`, `G`, `Y_f`, `E` face fields, `C`, scratch), the hook on
+every solved member and their sources `su` (`enable_sources` keeps them,
+so the two compose in either order). Per outer iteration:
+`update_inlet_outlet` -> `update_density` -> `update_virtual_temperature`
+-> `update_diffusivities` -> `before_flow` -> ... `update_diffusivities` is
+a no-op (no launch) without the model; with it, (133.42)-(133.44) on the
+cells (`T.f`, the solved `f`) and the boundary faces (`T.bf`, the solved
+`bf`) at `gas.p0()`, the status read, then every member's `D_km`, the
+closed inert and `ln W̄` into their fields and each solved member's `D_km`
+into its laminar field. `before_flow` then follows (133.46)-(133.47): per
+member `j` (all `N`) the laminar `gamma_lam` (r = 0) times `ρ_f`, `F_j` and
+`G_j` (`sn_grad_flux` on `Y_j` and on `ln W̄`), `Y_j,f`; `C`; `E_j`; per
+solved `k`, `su_k` zeroed then given `-div(E_k)` (`fvc_div_surface`), and
+`net_k` = the divergence of the implicit flux (`gamma_lam` with r = 1/Sc_t
+times `ρ_f`) minus `div(E_k)`. §133.15's source arm then adds to `su` (it
+no longer zeroes it when the model is on), and `set_molar_change` and the
+dilution follow as before. Nothing is allocated after
+`enable_mixture_averaged` (§81). `ma_snapshot` is the test readout:
+`MA:fluxSum` = `max_f |Σ_k (-F_k + E_k)|` and `MA:fluxScale` = `max_f Σ_k
+|-F_k + E_k|` over every internal and boundary face, the inert's `E_N`
+included, from the last `before_flow`, summed on the host in f64. The
+banner's clause "D_k from .. to .. m2/s" becomes "mixture-averaged
+diffusion (Hirschfelder-Curtiss with the mass correction, SPEC-LIT
+§133.17-§133.18), Lennard-Jones constants for <names>".
+
+**Refusals**, each naming its key and this section: R37
+`species.transport.model` `"lewis"` (a reacting case's model) or any other
+value but `"mixtureAveraged"`; R38 `species.transport.lennardJones` without
+`mixtureAveraged`; R39 a member, the inert included, without constants
+(naming it and Svehla 1962 NASA TR R-132 Table I as a public source); R40
+`species.transport.lennardJones.<n>` not a member; R41
+`...lennardJones.<n>.sigma` / `.epsilonOverK` not finite and above zero;
+R42 `species.transport.D` / `.Sc` beside `mixtureAveraged`; R43
+`species.cp` beside it; R44 (`refuse_mixture_keys`)
+`species.transport.lennardJones` beside a chemistry block. At run time, the
+200 K floor of decision 10.
+
+**Gates (2026-12-20, both builds).**
+
+| test | what | expected | class | measured |
+|---|---|---|---|---|
+| L4 `io::case_chem::tests::case_chem_mixture_averaged_lowers` | a `mixtureAveraged` case lowers to `MixtureAveraged` per solved member and the constants in `names` order | exact | D | passes in both builds |
+| L5 `case_chem_mixture_averaged_refusals` (and one row in `case_chem_refusals`) | R37-R44 and the reacting route's refusal | refused by key, naming §133.18 | D | every refusal by name, both builds |
+| M1 `lowmach_mix::tests::mixture_averaged_fluxes_sum_to_zero` (§133.5's `species_fluxes_sum_to_zero`) | 50-cell duct, NH3/O2/AR solved, N2 inert, Svehla's constants, NH3 0.3 over x < 0.5, 20 steps of 0.01 s: (a) `MA:fluxSum/MA:fluxScale`; (b) `max|Σ Y - 1|` with the inert, every Y in [0, 1]; (c) the same case at constant D 2e-5 | (a) 1e-14 (single 1e-6); (b) 1e-12 (single 3e-6); (c) NH3 differs by > 1e-4 | A | (a) 1.3448e-16 f64 / 2.2468e-8 single; (b) 0 / 4.377e-8, bounded in both; (c) 6.5740e-4 / 6.5732e-4 |
+| T4 (a row of `mixture_refusals_name_the_setting`) | M1's case at 150 K | refused naming `T = 150 K` and the 200 K floor | D | passes in both builds |
+| A3, VER-18 (a8)-(a10) (§133.16) | NH3/air under `mixtureAveraged`, `D_12` = 2.1118521854507903e-5 m2/s, from (133.38) at 1.25 s, compared at 6.25 s | orders in [1.7, 2.5] | A | f64 1.9928 / 1.9924 / 2.0529; single 2.0012 / 1.9917 / 2.0563 |
+| `the_a3_case_is_the_lennard_jones_binary` (ofgpu-validate) | `D_12` through `binary_diffusion` against the literal, r = 0.5279630463626975 per level, (133.39)'s extremum at 6.25 s, the lowered case | 1e-15; 1e-15; at x - x0 = -0.00344 m, -2.750791302992904e-4 m/s to 1e-12 | R | passes in both builds |
+
+A3's errors are 1.29-1.31 times those of the T20-SPC-06 brief's
+constant-`D_12` proxy (8.855830e-3 / 2.303394e-3 / 5.809666e-4 against
+1.157827e-2 / 2.979378e-3 / 7.485510e-4 in f64); the orders are second.
+The difference is the explicit part's lag, measured by a supervisor probe
+(a scratch run, not a test): on n = 80 at `dt`, `dt/4` and `dt/16`
+(0.15625, 0.0390625, 0.009765625 s), A3's case gives E_inf(X) 2.979378e-3
+/ 1.061847e-3 / 6.005041e-4 and the constant-`D_12` case 2.303394e-3 /
+9.037767e-4 / 5.601305e-4, so the gap 6.7598e-4 / 1.5807e-4 / 4.0374e-5
+falls by 4.28 and 3.92 per quartering of `dt` - first order in `dt`,
+which is O(h^2) at `dt ∝ h^2` - and extrapolates to about 1e-6 as `dt ->
+0`, so the per-face interpolated `D_1m` adds next to nothing. For two
+members the implicit `D_1m = (W_2/W̄) D_12` exceeds `D_12` and the explicit
+terms take the excess back, `+ρ (W_2/W̄ - 1) D_12 ∇Y_1` at the opening `Y`:
+an anti-diffusive explicit part, which enlarges Euler's O(dt) error
+constant. The T20-SPC-06 brief expected A3 within a few percent of the
+proxy; that expectation missed this, and no band moves. Without the key every path is the code
+before this section: `diff -r` of `nh3PuffBox.jsonc` (`-endTime 0.5
+-deltaT 0.01`), `nh3LeakBox.jsonc` (`-endTime 0.1 -deltaT 0.01`) and
+`plume.jsonc` (`-iters 20`) between the binaries before and after is
+empty, VER-18's A1, A2 and B values and document entries are unchanged,
+and every cubin's SASS is identical in both builds (no kernel changed).
+
+**Stated limitations.** The explicit part lags one outer iteration (per
+face `Σ Γ = 0` holds at the lagged state, and the inert absorbs the
+implicit update's O(ΔY) imbalance); the explicit fluxes use the orthogonal
+`snGrad` while the implicit laplacian applies the case's non-orthogonal
+correction, so they differ at O(non-orthogonality); `species.cp` is refused
+and the reacting route is not wired; the `D_km` fields are not written as
+output; decomposed runs are refused by §133.17's hook.
+
+Labels: (133.45)-(133.47).
 
 ---
 
@@ -55143,7 +55345,7 @@ implementation detail from that catalogue is used (plan §2.6).
 |---|---|---|---|
 | `names` | string array | — (required) | duplicate name; a name not in the thermo set (§128) |
 | `inert` | string | — (required) | absent, or not in `names` |
-| `transport.model` | `mixtureAveraged` \| `lewis` | `lewis` | `mixtureAveraged` until §133's route (b) is read (§133.4) |
+| `transport.model` | `mixtureAveraged` \| `lewis` | `lewis` | `mixtureAveraged` until §133's route (b) is read (§133.4); *2026-12-20 (T20-SPC-06b):* route (b) is built (§133.17) and the mixture route takes `mixtureAveraged` (§133.18), but the reacting route still refuses it: TM-4513's records carry no Lennard-Jones constants and its species equation is not wired |
 | `transport.Le` | object name → number | 1 for every species | non-positive |
 | `transport.Sct` | number | §19's | non-positive |
 | `initial`, `patches` | per species, as `initial`/`patches` for any scalar | — | a species with no initial value |

@@ -32,10 +32,19 @@
 //! steady runs, and the solved members in the `.mcr` checkpoint by name
 //! ([`Mixing::restart_fields`], [`Mixing::restore`]).
 //!
+//! SPEC-LIT §133.18 (T20-SPC-06b) adds `species.transport.model:
+//! "mixtureAveraged"` ([`Mixing::enable_mixture_averaged`]): every outer
+//! iteration each member's `D_km` from the Lennard-Jones route (§133.17,
+//! [`Mixing::update_diffusivities`]) into the species' laminar-diffusivity
+//! hook, and in [`Mixing::before_flow`] the Hirschfelder-Curtiss fluxes with
+//! the mass correction (133.45)-(133.47): the `ln Wbar` term and the
+//! correction explicit in `su`, both in the molar change.
+//!
 //! Written from SPEC-LIT §19, §54.4, §86, §120.1, §133.10, §133.11, §133.13,
-//! §133.14 and §133.15. No GPL-licensed source was consulted.
+//! §133.14, §133.15, §133.17 and §133.18. No GPL-licensed source was consulted.
 
 use ofgpu::chem::source::SpeciesEnthalpy;
+use ofgpu::chem::transport::{LennardJones, LennardJonesSet};
 use ofgpu::device::DevBuf;
 use ofgpu::energy::{Energy, GasMixture, GasState};
 use ofgpu::field::{GpuScalarField, GpuSurfaceScalarField};
@@ -47,6 +56,7 @@ use ofgpu::io::case_chem::{LoweredMixture, LoweredSpeciesSource, MemberCp, Membe
 use ofgpu::io::case_json::LoweredScalarField;
 use ofgpu::io::fields::RawScalarField;
 use ofgpu::io::DivEntry;
+use ofgpu::mixdiff::{self, MixDiffKernels, MixDiffOut, MixDiffTable};
 use ofgpu::restart::{RestartData, RestartField};
 use ofgpu::species::{Species, SpeciesCoeffs, SPECIES_BC_NAMES};
 use ofgpu::timescheme::DdtScheme;
@@ -293,6 +303,36 @@ struct MemberCpState {
     values: Vec<(String, f64)>,
 }
 
+/// SPEC-LIT §133.18's state, built by [`Mixing::enable_mixture_averaged`]:
+/// every array is allocated there, none after (§81). Members are in
+/// [`GasMixture`] order, the solved ones then the inert.
+struct MixtureAveraged {
+    names: Vec<String>,
+    k: MixDiffKernels,
+    table: MixDiffTable,
+    /// (133.42)-(133.44) over the cells and over the boundary faces.
+    out_c: MixDiffOut,
+    out_b: MixDiffOut,
+    /// Per member, `D_km` on every cell and boundary face, m2/s.
+    d: Vec<GpuScalarField>,
+    /// The closed inert `clamp(1 - Σ_i Y_i, 0, 1)` and `ln Wbar`, cells and
+    /// faces; their faces are held as fixed values (`fr` 1, `refValue` the
+    /// face), so `snGrad` reads them as the evaluated faces they are.
+    y_inert: GpuScalarField,
+    ln_wbar: GpuScalarField,
+    /// Per member, (133.46)'s `F_j`, `G_j`, `Y_j,f` and `E_j` of the last
+    /// [`Mixing::before_flow`].
+    f: Vec<GpuSurfaceScalarField>,
+    g: Vec<GpuSurfaceScalarField>,
+    yf: Vec<GpuSurfaceScalarField>,
+    e: Vec<GpuSurfaceScalarField>,
+    /// (133.46)'s `C_f`, and scratch.
+    c: GpuSurfaceScalarField,
+    work: GpuSurfaceScalarField,
+    /// `[n_local]`: `div(E_k)`, then its negative.
+    div: DevBuf<Scalar>,
+}
+
 /// The non-reacting state of one run, and the pieces of §133.13's step.
 pub struct Mixing<'m> {
     /// The mixture of the species set, handed to `GasState::use_mixture`.
@@ -326,6 +366,9 @@ pub struct Mixing<'m> {
     /// The time-varying inlets (SPEC-LIT §133.15 decision 4.8); `None`
     /// without a non-empty [`TimedBcs`].
     timed: Option<TimedState>,
+    /// `species.transport.model: "mixtureAveraged"` (SPEC-LIT §133.18),
+    /// built by [`Self::enable_mixture_averaged`].
+    ma: Option<MixtureAveraged>,
 }
 
 impl<'m> Mixing<'m> {
@@ -451,6 +494,7 @@ impl<'m> Mixing<'m> {
             case_cp: ofgpu::energy::GasProperties::default().cp,
             sources: None,
             timed,
+            ma: None,
         })
     }
 
@@ -540,8 +584,135 @@ impl<'m> Mixing<'m> {
             field_ops::add_field(gpu, &self.fk, &mut total, &e.rate, n)?;
         }
         let work = gpu.zeros(n.max(1))?;
-        self.species.use_reaction_sources(gpu)?;
+        if !self.species.has_reaction_sources() {
+            self.species.use_reaction_sources(gpu)?;
+        }
         self.sources = Some(SourceState { entries, total, work });
+        Ok(())
+    }
+
+    /// SPEC-LIT §133.18: `species.transport.model: "mixtureAveraged"`. The
+    /// [`LennardJonesSet`] of `lj` (every member, by name) in [`GasMixture`]
+    /// order with `masses`' molar masses, its [`MixDiffTable`], every array
+    /// [`Self::update_diffusivities`] and [`Self::before_flow`] use, the
+    /// laminar-diffusivity hook on every solved member and their sources
+    /// `su` (kept if [`Self::enable_sources`] made them). Call once, after
+    /// [`Self::new`] and the restore, before `enable_sources`. Refused by
+    /// name: a member `lj` does not carry.
+    pub fn enable_mixture_averaged(
+        &mut self,
+        gpu: &Gpu,
+        m: &GpuMesh,
+        lj: &[(String, LennardJones)],
+        masses: &MemberMasses,
+    ) -> Result<()> {
+        let (mut names, mut w, mut c) = (Vec::new(), Vec::new(), Vec::new());
+        for (n, wk) in masses.solved.iter().chain(std::iter::once(&masses.inert)) {
+            let Some((_, v)) = lj.iter().find(|(a, _)| a == n) else {
+                return Err(Error::Refused(format!(
+                    "species.transport.lennardJones: \"{n}\" has no constants (SPEC-LIT §133.18)"
+                )));
+            };
+            names.push(n.clone());
+            w.push(*wk);
+            c.push(*v);
+        }
+        let set = LennardJonesSet::new(&names, &w, &c)?;
+        let table = MixDiffTable::new(gpu, &set)?;
+        let (nn, nb) = (names.len(), m.n_boundary_faces);
+        let fixed = |name: &str| -> Result<GpuScalarField> {
+            let mut f = GpuScalarField::zeros(gpu, m, name)?;
+            field_ops::set_field(gpu, &self.fk, &mut f.fr, 1.0 as Scalar, nb)?;
+            Ok(f)
+        };
+        let y_inert = fixed("maYInert")?;
+        let ln_wbar = fixed("maLnWbar")?;
+        let mut d = Vec::with_capacity(nn);
+        for n in &names {
+            d.push(GpuScalarField::zeros(gpu, m, &format!("{n}Dm"))?);
+        }
+        let surf = |tag: &str| -> Result<Vec<GpuSurfaceScalarField>> {
+            names.iter().map(|n| GpuSurfaceScalarField::zeros(gpu, m, &format!("{n}{tag}"))).collect()
+        };
+        let (f, g, yf, e) = (surf("maF")?, surf("maG")?, surf("maYf")?, surf("maE")?);
+        let ma = MixtureAveraged {
+            k: MixDiffKernels::new(gpu)?,
+            out_c: MixDiffOut::new(gpu, &table, m.n_cells)?,
+            out_b: MixDiffOut::new(gpu, &table, nb)?,
+            table,
+            d,
+            y_inert,
+            ln_wbar,
+            f,
+            g,
+            yf,
+            e,
+            c: GpuSurfaceScalarField::zeros(gpu, m, "maC")?,
+            work: GpuSurfaceScalarField::zeros(gpu, m, "maWork")?,
+            div: gpu.zeros(m.n_local())?,
+            names,
+        };
+        self.species.use_laminar_diffusivity(gpu)?;
+        if !self.species.has_reaction_sources() {
+            self.species.use_reaction_sources(gpu)?;
+        }
+        self.ma = Some(ma);
+        Ok(())
+    }
+
+    /// SPEC-LIT §133.18: (133.42)-(133.44) on the cells (`t.f` and the solved
+    /// `f`) and on the boundary faces (`t.bf`, the solved `bf`) at the run's
+    /// `p0`, each followed by its one status read (`mixdiff::max_status`, a
+    /// host read: the driver captures no CUDA graph around it); refused by
+    /// name when a `T` is below the 200 K floor or not finite. Then every
+    /// member's `D_km`, the closed inert and `ln Wbar` into their fields and
+    /// each solved member's `D_km` into its laminar field. A no-op (no
+    /// launch) without the model.
+    pub fn update_diffusivities(&mut self, gpu: &Gpu, m: &GpuMesh, t: &GpuScalarField, gas: &GasState) -> Result<()> {
+        let Self { species, fk, ma, .. } = self;
+        let Some(ma) = ma.as_mut() else { return Ok(()) };
+        let ns = species.n_solved();
+        for (bf, len) in [(false, m.n_cells), (true, m.n_boundary_faces)] {
+            let ys: Vec<&DevBuf<Scalar>> = (0..ns)
+                .map(|i| {
+                    let y = species.get(i).expect("i < n_solved").field();
+                    if bf { &y.bf } else { &y.f }
+                })
+                .collect();
+            let tv = if bf { &t.bf } else { &t.f };
+            let out = if bf { &mut ma.out_b } else { &mut ma.out_c };
+            mixdiff::mixture_diffusivity(gpu, &ma.k, &ma.table, tv, &ys, gas.p0(), len, out)?;
+            let (max, first) = mixdiff::max_status(gpu, &ma.k, out, len)?;
+            if max != 0 {
+                let at = if bf { format!("boundary face {first}") } else { format!("cell {first}") };
+                let v = gpu.download(tv)?[first];
+                let why = if v.is_finite() { "is below" } else { "is not finite, outside" };
+                return Err(Error::Refused(format!(
+                    "species.transport.model: mixtureAveraged: T = {v} K at {at} {why} the 200 K floor of \
+                     the Lennard-Jones route (SPEC-LIT §133.17, §133.7)"
+                )));
+            }
+            if len == 0 {
+                continue;
+            }
+            for (k, dk) in ma.d.iter_mut().enumerate() {
+                let dst = if bf { &mut dk.bf } else { &mut dk.f };
+                gpu.stream().memcpy_dtod(&out.d(k, len)?, &mut dst.slice_mut(0..len))?;
+            }
+            for (src, dst) in [(out.ln_wbar(), &mut ma.ln_wbar), (out.y_inert(), &mut ma.y_inert)] {
+                let to = if bf { &mut dst.bf } else { &mut dst.f };
+                gpu.stream().memcpy_dtod(&src.slice(0..len), &mut to.slice_mut(0..len))?;
+                if bf {
+                    field_ops::copy_field(gpu, fk, &mut dst.ref_value, &dst.bf, len)?;
+                }
+            }
+        }
+        let (n, nb) = (m.n_cells, m.n_boundary_faces);
+        for (k, dk) in ma.d.iter().take(ns).enumerate() {
+            let lam = species.laminar_diffusivity_mut(k).expect("enable_mixture_averaged set every hook");
+            field_ops::copy_field(gpu, fk, &mut lam.f, &dk.f, n)?;
+            field_ops::copy_field(gpu, fk, &mut lam.bf, &dk.bf, nb)?;
+        }
         Ok(())
     }
 
@@ -615,6 +786,32 @@ impl<'m> Mixing<'m> {
             v.push((format!("{name}:b"), gpu.download(&self.species.get(i).expect("i < n_solved").field().bf)?));
         }
         Ok(v)
+    }
+
+    /// Test readout (SPEC-LIT §133.18), empty without the model: from the
+    /// last [`Self::before_flow`], over every internal and boundary face,
+    /// `("MA:fluxSum", [max_f |Σ_k (-F_k + E_k)|])` and `("MA:fluxScale",
+    /// [max_f Σ_k |-F_k + E_k|])`, every member counted (the inert's `E_N`
+    /// included), summed on the host in f64.
+    pub fn ma_snapshot(&self, gpu: &Gpu) -> Result<Vec<(String, Vec<Scalar>)>> {
+        let Some(ma) = self.ma.as_ref() else { return Ok(Vec::new()) };
+        let (mut sum, mut scale): (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+        for (fj, ej) in ma.f.iter().zip(&ma.e) {
+            let fv: Vec<Scalar> = [gpu.download(&fj.f)?, gpu.download(&fj.bf)?].concat();
+            let ev: Vec<Scalar> = [gpu.download(&ej.f)?, gpu.download(&ej.bf)?].concat();
+            sum.resize(fv.len(), 0.0);
+            scale.resize(fv.len(), 0.0);
+            for (i, (a, b)) in fv.iter().zip(&ev).enumerate() {
+                let v = f64::from(*b) - f64::from(*a);
+                sum[i] += v;
+                scale[i] += v.abs();
+            }
+        }
+        let max = |v: &[f64], abs: bool| v.iter().fold(0.0f64, |m, x| m.max(if abs { x.abs() } else { *x }));
+        Ok(vec![
+            ("MA:fluxSum".to_string(), vec![max(&sum, true) as Scalar]),
+            ("MA:fluxScale".to_string(), vec![max(&scale, false) as Scalar]),
+        ])
     }
 
     /// (133.29) from the current `T` and `Y`; a no-op without `T_v`.
@@ -692,7 +889,10 @@ impl<'m> Mixing<'m> {
     /// the conductance the species equation assembles (`face_diffusivity`
     /// on its own coefficients, times the linear face density). Nothing is
     /// registered on the energy equation here; `species.cp`'s registrations
-    /// are [`Self::register_energy`]'s.
+    /// are [`Self::register_energy`]'s. Under the mixture-averaged model
+    /// (SPEC-LIT §133.18) the fluxes are (133.45)-(133.47) instead
+    /// ([`Self::mixture_averaged_fluxes`]); the source arm and the molar
+    /// change follow either way.
     pub fn before_flow(
         &mut self,
         gpu: &Gpu,
@@ -703,6 +903,28 @@ impl<'m> Mixing<'m> {
     ) -> Result<()> {
         let nf = m.n_internal_faces;
         let nb = m.n_boundary_faces;
+        if self.ma.is_some() {
+            self.mixture_averaged_fluxes(gpu, m, gas, nut)?;
+        } else {
+            self.constant_d_fluxes(gpu, m, gas, nut, nu, nf, nb)?;
+        }
+        self.sources_and_molar_change(gpu, m, gas)
+    }
+
+    /// Today's (133.26) with the constant `D_k`: per solved member the
+    /// species equation's own conductance times the linear face density,
+    /// its `snGrad` flux and divergence into `net`.
+    #[allow(clippy::too_many_arguments)]
+    fn constant_d_fluxes(
+        &mut self,
+        gpu: &Gpu,
+        m: &GpuMesh,
+        gas: &GasState,
+        nut: &GpuScalarField,
+        nu: Scalar,
+        nf: usize,
+        nb: usize,
+    ) -> Result<()> {
         fv::interpolate_linear(gpu, &self.fvk, &mut self.rho_face, gas.rho(), m)?;
         for i in 0..self.species.n_solved() {
             let Self { species, fk, fvk, tk, rho_face, gamma, flux, net, .. } = self;
@@ -723,6 +945,75 @@ impl<'m> Mixing<'m> {
             fv::sn_grad_flux(gpu, fvk, flux, st.field(), &gamma.f, &gamma.bf, m)?;
             fv::fvc_div_surface(gpu, fvk, &mut net[i], flux, m)?;
         }
+        Ok(())
+    }
+
+    /// SPEC-LIT §133.18 (133.46)-(133.47), at the opening `Y`: per member `j`
+    /// (the inert included) the laminar `rho_f D_jm,f |S_f|` (`gamma_lam`,
+    /// r = 0), `F_j` and `G_j` (`snGrad` of `Y_j` and of `ln Wbar`), `Y_j,f`;
+    /// then `C`; `E_j = Y_j,f (C - G_j)`; per solved `k`, `su_k = -div(E_k)`
+    /// and `net_k` = the divergence of the implicit flux (`gamma_lam` with
+    /// r = 1/Sc_t, times `rho_f`) minus `div(E_k)`.
+    fn mixture_averaged_fluxes(&mut self, gpu: &Gpu, m: &GpuMesh, gas: &GasState, nut: &GpuScalarField) -> Result<()> {
+        let (n, nf, nb) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
+        let Self { species, fk, fvk, rho_face, gamma, flux, net, ma, .. } = self;
+        let ma = ma.as_mut().expect("called with the model");
+        fv::interpolate_linear(gpu, fvk, rho_face, gas.rho(), m)?;
+        let ns = species.n_solved();
+        let MixtureAveraged { k, d, y_inert, ln_wbar, f, g, yf, e, c, work, div, .. } = ma;
+        let mul = |gpu: &Gpu, a: &mut GpuSurfaceScalarField, b: &GpuSurfaceScalarField| -> Result<()> {
+            field_ops::multiply_field(gpu, fk, &mut a.f, &b.f, nf)?;
+            field_ops::multiply_field(gpu, fk, &mut a.bf, &b.bf, nb)
+        };
+        let add = |gpu: &Gpu, a: &mut GpuSurfaceScalarField, b: &GpuSurfaceScalarField| -> Result<()> {
+            field_ops::add_field(gpu, fk, &mut a.f, &b.f, nf)?;
+            field_ops::add_field(gpu, fk, &mut a.bf, &b.bf, nb)
+        };
+        let copy = |gpu: &Gpu, a: &mut GpuSurfaceScalarField, b: &GpuSurfaceScalarField| -> Result<()> {
+            field_ops::copy_field(gpu, fk, &mut a.f, &b.f, nf)?;
+            field_ops::copy_field(gpu, fk, &mut a.bf, &b.bf, nb)
+        };
+        field_ops::set_field(gpu, fk, &mut c.f, 0.0 as Scalar, nf)?;
+        field_ops::set_field(gpu, fk, &mut c.bf, 0.0 as Scalar, nb)?;
+        for j in 0..d.len() {
+            let y = if j < ns { species.get(j).expect("j < n_solved").field() } else { &*y_inert };
+            mixdiff::gamma_lam(gpu, k, &mut gamma.f, &mut gamma.bf, nut, &d[j], m, 0.0 as Scalar)?;
+            mul(gpu, gamma, rho_face)?;
+            fv::sn_grad_flux(gpu, fvk, &mut f[j], y, &gamma.f, &gamma.bf, m)?;
+            fv::sn_grad_flux(gpu, fvk, &mut g[j], ln_wbar, &gamma.f, &gamma.bf, m)?;
+            fv::interpolate_linear(gpu, fvk, &mut yf[j], y, m)?;
+            copy(gpu, work, &yf[j])?;
+            mul(gpu, work, &g[j])?;
+            add(gpu, work, &f[j])?;
+            add(gpu, c, work)?;
+        }
+        for j in 0..d.len() {
+            copy(gpu, &mut e[j], &g[j])?;
+            field_ops::scale_field(gpu, fk, &mut e[j].f, -1.0 as Scalar, nf)?;
+            field_ops::scale_field(gpu, fk, &mut e[j].bf, -1.0 as Scalar, nb)?;
+            add(gpu, &mut e[j], c)?;
+            mul(gpu, &mut e[j], &yf[j])?;
+        }
+        for i in 0..ns {
+            fv::fvc_div_surface(gpu, fvk, div, &e[i], m)?;
+            field_ops::scale_field(gpu, fk, div, -1.0 as Scalar, n)?;
+            let r = species.get(i).expect("i < n_solved").coeffs().r_prt();
+            mixdiff::gamma_lam(gpu, k, &mut gamma.f, &mut gamma.bf, nut, &d[i], m, r)?;
+            mul(gpu, gamma, rho_face)?;
+            fv::sn_grad_flux(gpu, fvk, flux, species.get(i).expect("i < n_solved").field(), &gamma.f, &gamma.bf, m)?;
+            fv::fvc_div_surface(gpu, fvk, &mut net[i], flux, m)?;
+            field_ops::add_field(gpu, fk, &mut net[i], div, n)?;
+            let su = species.reaction_source_mut(i).expect("enable_mixture_averaged gave every member su");
+            field_ops::set_field(gpu, fk, su, 0.0 as Scalar, n)?;
+            field_ops::add_field(gpu, fk, su, div, n)?;
+        }
+        Ok(())
+    }
+
+    /// The molar change of `net` (133.26), with §133.15's source arm when
+    /// sources exist; under the mixture-averaged model `su` already holds
+    /// `-div(E_k)` and the arm adds to it.
+    fn sources_and_molar_change(&mut self, gpu: &Gpu, m: &GpuMesh, gas: &mut GasState) -> Result<()> {
         let Some(src) = self.sources.as_mut() else {
             let refs: Vec<&DevBuf<Scalar>> = self.net.iter().collect();
             return gas.set_molar_change(gpu, &refs);
@@ -734,7 +1025,10 @@ impl<'m> Mixing<'m> {
         // with `Y_i` as it stands here.
         let n = m.n_cells;
         let ns = self.species.n_solved();
-        for i in 0..ns {
+        // SPEC-LIT §133.18: with the model `su` was zeroed and given
+        // -div(E_k) by `mixture_averaged_fluxes`.
+        let zero_su = self.ma.is_none();
+        for i in (0..ns).filter(|_| zero_su) {
             let su = self.species.reaction_source_mut(i).expect("enable_sources gave every member su");
             field_ops::set_field(gpu, &self.fk, su, 0.0 as Scalar, n)?;
         }
@@ -853,13 +1147,25 @@ impl<'m> Mixing<'m> {
                 )
             }
         };
+        // SPEC-LIT §133.18: the clause names the model; without it the line
+        // is today's byte for byte.
+        let diffusion = match &self.ma {
+            None => format!(
+                "D_k from {} to {} m2/s",
+                self.d.iter().fold(Scalar::INFINITY, |a, &b| a.min(b)),
+                self.d.iter().fold(0.0 as Scalar, |a, &b| a.max(b)),
+            ),
+            Some(ma) => format!(
+                "mixture-averaged diffusion (Hirschfelder-Curtiss with the mass correction, SPEC-LIT \
+                 §133.17-§133.18), Lennard-Jones constants for {}",
+                ma.names.join(", ")
+            ),
+        };
         let mut line = format!(
             "non-reacting mixture (SPEC-LIT §133.13): {} solved species + inert {}, mass-weighted \
-             (§86), D_k from {} to {} m2/s, Sc_t {}, {buoyancy}, {cp}",
+             (§86), {diffusion}, Sc_t {}, {buoyancy}, {cp}",
             self.species.n_solved(),
             self.species.inert_name(),
-            self.d.iter().fold(Scalar::INFINITY, |a, &b| a.min(b)),
-            self.d.iter().fold(0.0 as Scalar, |a, &b| a.max(b)),
             self.sct,
         );
         // SPEC-LIT §133.15: a clause only with the new state, so a case

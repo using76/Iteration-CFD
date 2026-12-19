@@ -1,7 +1,7 @@
 {
   "id": "VER-18",
   "title": "VER-18: 화학종 수송 끝까지 검증 (1-D 이성분 확산 erf 해, 잠금 교환 선단 Froude 수)",
-  "intro": "ofgpu-lowmach의 비반응 혼합 경로(SPEC-LIT §133.13-§133.15)를 형제 실행 파일로 끝까지 돌려 두 가지를 검증한다. 초기 조성은 species.regions로 놓는다. A부는 한쪽 끝이 벽이고 다른 쪽이 열린 덕트에서 순수 성분이 x < 0.1 m를 채운 1-D 이성분 확산이다. 분자량이 같은 쌍(A1)은 질량 분율이, NH3/공기(A2)는 몰 분율이 erf 상사해 (133.38)을 따르고, A2의 질량 평균 속도는 이성분 Fick 법칙과 일정한 몰 농도에서 유도한 (133.39)를 따른다. 계단에서 출발하면 (133.39)가 t = 0에서 특이하므로, A2는 t0 = 1.25 s의 (133.38) 분포에서 출발해 5 s 뒤인 t = 6.25 s에서 비교한다. 확산 수 r = D dt/h² = 0.5를 고정한 세 격자(n = 40/80/160, N_d = sqrt(D t)/h = 2/4/8)에서 가장 고운 두 격자의 영 극한 차수 p = log2(E_mid/E_fine)가 형식 차수 2의 띠 [1.7, 2.5] 안에 있어야 하고, A1은 호스트 쌍둥이와 반올림 오차 수준(1e-10)으로 일치해야 한다. B부는 CO2를 섞어 밀도를 2 % 높인 공기와 공기의 2-D Boussinesq 잠금 교환(미끄럼 벽, Re_H 1000, Sc 1, 밀폐 상자)이며, 바닥 행의 무거운 선단과 천장 행의 가벼운 선단의 Froude 수 Fr = U/sqrt(g'H)를 t* = 3에서 8까지 최소제곱 기울기로 구한다. 가장 고운 격자에서 두 Fr이 모두 [0.44, 0.52] 안에 있어야 하며(Benjamin 1968의 에너지 보존 값 1/2, Härtel 외 2000의 미끄럼 벽 값과 실험 범위), 두 값의 차는 0.02 이하여야 한다.",
+  "intro": "ofgpu-lowmach의 비반응 혼합 경로(SPEC-LIT §133.13-§133.15)를 형제 실행 파일로 끝까지 돌려 두 가지를 검증한다. 초기 조성은 species.regions로 놓는다. A부는 한쪽 끝이 벽이고 다른 쪽이 열린 덕트에서 순수 성분이 x < 0.1 m를 채운 1-D 이성분 확산이다. 분자량이 같은 쌍(A1)은 질량 분율이, NH3/공기(A2)는 몰 분율이 erf 상사해 (133.38)을 따르고, A2의 질량 평균 속도는 이성분 Fick 법칙과 일정한 몰 농도에서 유도한 (133.39)를 따른다. 계단에서 출발하면 (133.39)가 t = 0에서 특이하므로, A2는 t0 = 1.25 s의 (133.38) 분포에서 출발해 5 s 뒤인 t = 6.25 s에서 비교한다. 확산 수 r = D dt/h² = 0.5를 고정한 세 격자(n = 40/80/160, N_d = sqrt(D t)/h = 2/4/8)에서 가장 고운 두 격자의 영 극한 차수 p = log2(E_mid/E_fine)가 형식 차수 2의 띠 [1.7, 2.5] 안에 있어야 하고, A1은 호스트 쌍둥이와 반올림 오차 수준(1e-10)으로 일치해야 한다. B부는 CO2를 섞어 밀도를 2 % 높인 공기와 공기의 2-D Boussinesq 잠금 교환(미끄럼 벽, Re_H 1000, Sc 1, 밀폐 상자)이며, 바닥 행의 무거운 선단과 천장 행의 가벼운 선단의 Froude 수 Fr = U/sqrt(g'H)를 t* = 3에서 8까지 최소제곱 기울기로 구한다. 가장 고운 격자에서 두 Fr이 모두 [0.44, 0.52] 안에 있어야 하며(Benjamin 1968의 에너지 보존 값 1/2, Härtel 외 2000의 미끄럼 벽 값과 실험 범위), 두 값의 차는 0.02 이하여야 한다. A3(SPEC-LIT §133.18)는 A2와 같은 NH3/공기 확산을 species.transport.model mixtureAveraged와 Svehla(1962)의 Lennard-Jones 상수(NH3 2.900 Å/558.3 K, 공기 3.711 Å/78.6 K)로 돌린다. 두 성분에서 Hirschfelder-Curtiss 유속은 정확히 이성분 Fick 법칙이므로 (133.38)-(133.39)가 D = D_12(293.15 K, 101325 Pa) = 2.1118521854507903e-5 m²/s로 성립하고(r = 0.5279630463626975), A2와 같은 t0 = 1.25 s 출발, t = 6.25 s 비교, 같은 차수 띠를 쓴다.",
   "equations": [
     {
       "env": "equation",
@@ -22,6 +22,10 @@
     {
       "env": "equation",
       "tex": "p = \\log_2\\left(\\frac{E_{\\mathrm{mid}}}{E_{\\mathrm{fine}}}\\right)"
+    },
+    {
+      "env": "equation",
+      "tex": "\\Gamma_k = -\\rho (D_{km} + \\nu_t/\\mathrm{Sc}_t) \\nabla Y_k - \\rho D_{km} Y_k \\nabla \\ln \\bar W + Y_k \\sum_j \\rho D_{jm} (\\nabla Y_j + Y_j \\nabla \\ln \\bar W) \\quad (133.45)"
     }
   ],
   "parameters": {
@@ -34,6 +38,9 @@
     "n_A": [40, 80, 160],
     "dt_A": [0.625, 0.15625, 0.0390625],
     "diffusion_number_r": 0.5,
+    "D_12_A3": 2.1118521854507903e-5,
+    "diffusion_number_r_A3": 0.5279630463626975,
+    "lennard_jones_A3": { "NH3": [2.900, 558.3], "AIR": [3.711, 78.6] },
     "W_TR": 0.0289647,
     "W_NH3": 0.017031,
     "W_AIR": 0.0289647,
@@ -87,6 +94,10 @@
     {
       "cite": "P. J. Roache, J. Fluids Eng. 124 (2002) 4-10 - code verification by the method of manufactured solutions, the known-zero-limit order",
       "doi_or_url": "10.1115/1.1436090"
+    },
+    {
+      "cite": "R. A. Svehla, Estimated viscosities and thermal conductivities of gases at high temperatures, NASA TR R-132 (1962), Table I(a) - the Lennard-Jones constants of A3",
+      "doi_or_url": "NTRS 19630012982"
     }
   ]
 }

@@ -68,6 +68,21 @@
           ]
         },
         {
+          "label": "A3 X L-inf (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.005,
+            0.0025,
+            0.00125
+          ],
+          "y": [
+            0.01157826934418521,
+            0.0029793779519758923,
+            0.0007485510184019328
+          ]
+        },
+        {
           "label": "A1 L-inf (single)",
           "engine": "single",
           "style": "dots",
@@ -110,6 +125,21 @@
             0.11817966132920403,
             0.02606748252620253,
             0.005980441758553751
+          ]
+        },
+        {
+          "label": "A3 X L-inf (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.005,
+            0.0025,
+            0.00125
+          ],
+          "y": [
+            0.011578701044649697,
+            0.0029759230799989433,
+            0.0007433389111450306
           ]
         },
         {
@@ -3523,6 +3553,24 @@
       "expect": 2.0
     },
     {
+      "label": "A3 order of L-inf(X - erf), log2(E(80)/E(160))",
+      "f64": 1.9928385963454334,
+      "single": 2.0012452018968876,
+      "expect": 2.0
+    },
+    {
+      "label": "A3 order of L2(X - erf), log2(E(80)/E(160))",
+      "f64": 1.9924152212616129,
+      "single": 1.991701072893016,
+      "expect": 2.0
+    },
+    {
+      "label": "A3 order of the velocity error, log2(E(80)/E(160))",
+      "f64": 2.0528861129051608,
+      "single": 2.056348200368186,
+      "expect": 2.0
+    },
+    {
       "label": "lock exchange Fr_l, n = 64",
       "f64": 0.4634715028870089,
       "single": 0.4702780419947498,
@@ -3549,12 +3597,19 @@
     "f64: VER-18 A2 n=40: N_d 2, 8 steps of 0.625 s from t0 = 1.25 s to t = 6.25 s, E_inf 8.988402e-3, E_2 2.857577e-3, E_u/max|u_exact| 1.181838e-1",
     "f64: VER-18 A2 n=80: N_d 4, 32 steps of 0.15625 s from t0 = 1.25 s to t = 6.25 s, E_inf 2.330832e-3, E_2 7.332948e-4, E_u/max|u_exact| 2.599767e-2",
     "f64: VER-18 A2 n=160: N_d 8, 128 steps of 0.0390625 s from t0 = 1.25 s to t = 6.25 s, E_inf 5.868982e-4, E_2 1.845637e-4, E_u/max|u_exact| 6.331822e-3",
+    "f64: VER-18 A3 n=40: N_d 2, 8 steps of 0.625 s from t0 = 1.25 s to t = 6.25 s, E_inf 1.157827e-2, E_2 4.061179e-3, E_u/max|u_exact| 1.436967e-1",
+    "f64: VER-18 A3 n=80: N_d 4, 32 steps of 0.15625 s from t0 = 1.25 s to t = 6.25 s, E_inf 2.979378e-3, E_2 1.038644e-3, E_u/max|u_exact| 3.131681e-2",
+    "f64: VER-18 A3 n=160: N_d 8, 128 steps of 0.0390625 s from t0 = 1.25 s to t = 6.25 s, E_inf 7.485510e-4, E_2 2.610299e-4, E_u/max|u_exact| 7.547398e-3",
     "f64: VER-18 A1 L-inf of Y - erf (a2): errors 1.256695e-2 / 3.181197e-3 / 7.927971e-4, log2 orders 1.9820 (coarse-mid) and 2.0045 (mid-fine)",
     "f64: VER-18 A1 L2 of Y - erf (a3): errors 4.507020e-3 / 1.114374e-3 / 2.779594e-4, log2 orders 2.0159 (coarse-mid) and 2.0033 (mid-fine)",
     "f64: VER-18 A2 L-inf of X - erf (a5): errors 8.988402e-3 / 2.330832e-3 / 5.868982e-4, log2 orders 1.9472 (coarse-mid) and 1.9897 (mid-fine)",
     "f64: VER-18 A2 L2 of X - erf (a6): errors 2.857577e-3 / 7.332948e-4 / 1.845637e-4, log2 orders 1.9623 (coarse-mid) and 1.9903 (mid-fine)",
     "f64: VER-18 A2 max|u - (133.39)|/max|(133.39)| (a7): errors 1.181838e-1 / 2.599767e-2 / 6.331822e-3, log2 orders 2.1846 (coarse-mid) and 2.0377 (mid-fine)",
+    "f64: VER-18 A3 L-inf of X - erf (a8): errors 1.157827e-2 / 2.979378e-3 / 7.485510e-4, log2 orders 1.9583 (coarse-mid) and 1.9928 (mid-fine)",
+    "f64: VER-18 A3 L2 of X - erf (a9): errors 4.061179e-3 / 1.038644e-3 / 2.610299e-4, log2 orders 1.9672 (coarse-mid) and 1.9924 (mid-fine)",
+    "f64: VER-18 A3 max|u - (133.39)|/max|(133.39)| (a10): errors 1.436967e-1 / 3.131681e-2 / 7.547398e-3, log2 orders 2.1980 (coarse-mid) and 2.0529 (mid-fine)",
     "f64: VER-18 A1 max|u| (a4, printed): 1.075e-18 / 3.077e-18 / 8.187e-18 m/s; finest level n=160: A2 E_inf(X) 5.868982e-4 at t = 6.25 s against A1's 7.927971e-4 at t = 5 s, A2 E_2(X) 1.845637e-4, A2 E_u 6.331822e-3",
+    "f64: VER-18 A3 (mixtureAveraged, D_12 = 2.1118521854507903e-5 m2/s, printed): finest level n=160: E_inf(X) 7.485510e-4, E_2(X) 2.610299e-4, E_u 7.547398e-3 at t = 6.25 s against A2's 5.868982e-4, 1.845637e-4, 6.331822e-3",
     "f64: VER-18 B n=16: 3072 cells, 256 steps of 2.231005e-2 s, 21/21 fronts in the window, Fr_d 0.441412, Fr_l 0.442135, p0 at the end 101325.000000 Pa",
     "f64: VER-18 B n=32: 12288 cells, 512 steps of 1.115502e-2 s, 21/21 fronts in the window, Fr_d 0.456273, Fr_l 0.456816, p0 at the end 101325.000000 Pa",
     "f64: VER-18 B n=64: 49152 cells, 1024 steps of 5.577512e-3 s, 21/21 fronts in the window, Fr_d 0.463023, Fr_l 0.463472, p0 at the end 101325.000000 Pa",
@@ -3572,12 +3627,19 @@
     "single: VER-18 A2 n=40: N_d 2, 8 steps of 0.625 s from t0 = 1.25 s to t = 6.25 s, E_inf 8.986230e-3, E_2 2.856876e-3, E_u/max|u_exact| 1.181797e-1",
     "single: VER-18 A2 n=80: N_d 4, 32 steps of 0.15625 s from t0 = 1.25 s to t = 6.25 s, E_inf 2.332800e-3, E_2 7.341988e-4, E_u/max|u_exact| 2.606748e-2",
     "single: VER-18 A2 n=160: N_d 8, 128 steps of 0.0390625 s from t0 = 1.25 s to t = 6.25 s, E_inf 5.331443e-4, E_2 1.761533e-4, E_u/max|u_exact| 5.980442e-3",
+    "single: VER-18 A3 n=40: N_d 2, 8 steps of 0.625 s from t0 = 1.25 s to t = 6.25 s, E_inf 1.157870e-2, E_2 4.060823e-3, E_u/max|u_exact| 1.436959e-1",
+    "single: VER-18 A3 n=80: N_d 4, 32 steps of 0.15625 s from t0 = 1.25 s to t = 6.25 s, E_inf 2.975923e-3, E_2 1.036111e-3, E_u/max|u_exact| 3.137024e-2",
+    "single: VER-18 A3 n=160: N_d 8, 128 steps of 0.0390625 s from t0 = 1.25 s to t = 6.25 s, E_inf 7.433389e-4, E_2 2.605220e-4, E_u/max|u_exact| 7.542153e-3",
     "single: VER-18 A1 L-inf of Y - erf (a2): errors 1.256807e-2 / 3.189890e-3 / 7.819342e-4, log2 orders 1.9782 (coarse-mid) and 2.0284 (mid-fine)",
     "single: VER-18 A1 L2 of Y - erf (a3): errors 4.507358e-3 / 1.117016e-3 / 2.761752e-4, log2 orders 2.0126 (coarse-mid) and 2.0160 (mid-fine)",
     "single: VER-18 A2 L-inf of X - erf (a5): errors 8.986230e-3 / 2.332800e-3 / 5.331443e-4, log2 orders 1.9457 (coarse-mid) and 2.1295 (mid-fine)",
     "single: VER-18 A2 L2 of X - erf (a6): errors 2.856876e-3 / 7.341988e-4 / 1.761533e-4, log2 orders 1.9602 (coarse-mid) and 2.0593 (mid-fine)",
     "single: VER-18 A2 max|u - (133.39)|/max|(133.39)| (a7): errors 1.181797e-1 / 2.606748e-2 / 5.980442e-3, log2 orders 2.1807 (coarse-mid) and 2.1239 (mid-fine)",
+    "single: VER-18 A3 L-inf of X - erf (a8): errors 1.157870e-2 / 2.975923e-3 / 7.433389e-4, log2 orders 1.9601 (coarse-mid) and 2.0012 (mid-fine)",
+    "single: VER-18 A3 L2 of X - erf (a9): errors 4.060823e-3 / 1.036111e-3 / 2.605220e-4, log2 orders 1.9706 (coarse-mid) and 1.9917 (mid-fine)",
+    "single: VER-18 A3 max|u - (133.39)|/max|(133.39)| (a10): errors 1.436959e-1 / 3.137024e-2 / 7.542153e-3, log2 orders 2.1956 (coarse-mid) and 2.0563 (mid-fine)",
     "single: VER-18 A1 max|u| (a4, printed): 5.256e-10 / 1.052e-9 / 2.342e-9 m/s; finest level n=160: A2 E_inf(X) 5.331443e-4 at t = 6.25 s against A1's 7.819342e-4 at t = 5 s, A2 E_2(X) 1.761533e-4, A2 E_u 5.980442e-3",
+    "single: VER-18 A3 (mixtureAveraged, D_12 = 2.1118521854507903e-5 m2/s, printed): finest level n=160: E_inf(X) 7.433389e-4, E_2(X) 2.605220e-4, E_u 7.542153e-3 at t = 6.25 s against A2's 5.331443e-4, 1.761533e-4, 5.980442e-3",
     "single: VER-18 B n=16: 3072 cells, 256 steps of 2.231005e-2 s, 21/21 fronts in the window, Fr_d 0.441461, Fr_l 0.442133, p0 at the end 101325.000000 Pa",
     "single: VER-18 B n=32: 12288 cells, 512 steps of 1.115502e-2 s, 21/21 fronts in the window, Fr_d 0.444218, Fr_l 0.532606, p0 at the end 101325.000000 Pa",
     "single: VER-18 B n=64: 49152 cells, 1024 steps of 5.577512e-3 s, 21/21 fronts in the window, Fr_d 0.468412, Fr_l 0.470278, p0 at the end 101325.000000 Pa",

@@ -139,7 +139,10 @@
 //!   transient, writes and resumes checkpoints, and takes volume sources,
 //!   initial regions and time-varying (`uniformFixedValue`) inlets
 //!   (§133.15); a ddt other than Euler on a transient run and a motion
-//!   block are refused by name. The
+//!   block are refused by name. With `species.transport.model:
+//!   mixtureAveraged` and Lennard-Jones constants per member it runs
+//!   Hirschfelder-Curtiss diffusion with the mass correction (§133.17,
+//!   §133.18). The
 //!   reacting route takes composition buoyancy through
 //!   `species.compositionBuoyancy` (default off). The dictionary route keeps
 //!   §137.7's refusal.
@@ -689,6 +692,9 @@ pub fn outer_iteration(
     // ahead of the heater as the reacting registrations are (else nothing
     // registers on `Q`).
     if let Some(x) = mix.as_deref_mut() {
+        // SPEC-LIT §133.18: D_km from this iteration's T, Y and p0; a no-op
+        // without species.transport.model mixtureAveraged.
+        x.update_diffusivities(gpu, m, energy.field(), gas)?;
         x.before_flow(gpu, m, gas, nut, nu)?;
         x.register_energy(gpu, m, energy, gas)?;
     }
@@ -3122,6 +3128,10 @@ fn run(o: &Options) -> Result<RunEnd> {
             if let Some(cp) = mx.member_cp() {
                 x.enable_member_cp(&gpu, &mesh, &cp, &mut energy)?;
             }
+            // SPEC-LIT §133.18: before enable_sources, which keeps its su.
+            if let Some(lj) = &mx.mixture_averaged {
+                x.enable_mixture_averaged(&gpu, &mesh, lj, masses)?;
+            }
             if !mx.sources.is_empty() {
                 x.enable_sources(&gpu, &hm, &mx.sources)?;
             }
@@ -4054,6 +4064,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         snapshot.push(("phiB".to_string(), gpu.download(&s.phi().bf)?));
         if let Some(x) = mixing.as_ref() {
             snapshot.extend(x.boundary_snapshot(&gpu)?);
+            snapshot.extend(x.ma_snapshot(&gpu)?);
         }
     }
     let mut run_end = RunEnd {

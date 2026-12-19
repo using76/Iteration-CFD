@@ -98,7 +98,7 @@ describe('case blocks (CHR-28)', () => {
   // The oracle over today's docs/schema/case-1.json: every dotted choice
   // path the five blocks' descriptions offer, nothing else.
   const EXPECTED_CHOICES: Record<string, string[]> = {
-    'species.transport.model': ['lewis'],
+    'species.transport.model': ['lewis', 'mixtureAveraged'],
     'chemistry.integrator': ['rodas3', 'ros3'],
     'chemistry.splitting': ['lie', 'strang'],
     'combustion.model': ['laminar', 'EDM', 'EDC', 'PaSR', 'FSC', 'TFC'],

@@ -1374,7 +1374,13 @@ is enforced by a test rather than by prose (`provenance_audit`).
   a checkpoint, and takes volume sources in kg/s, initial regions and
   time-varying inlets (§133.15); the reacting route refuses those three keys,
   steady runs and restarts. Under gravity its body force reads the mixture density (§133.14),
-  and `species.cp` gives each member its own constant `cp`. The `rho` it
+  and `species.cp` gives each member its own constant `cp`. With
+  `species.transport.model: "mixtureAveraged"` and Lennard-Jones constants for
+  every member (the inert included) in `species.transport.lennardJones`, it
+  diffuses by mixture-averaged (Hirschfelder-Curtiss) fluxes with the mass
+  correction instead of a constant `D`; `D`, `Sc` and `species.cp` are then
+  refused, and a temperature below 200 K is refused at run time
+  (§133.17-§133.18). The `rho` it
   writes is the density of the step's start, one step behind the `T` and `Y`
   written beside it (§133.13). The dictionary route refuses species.
 - **Adaptive refinement is wired to no solver.**

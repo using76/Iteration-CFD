@@ -1879,6 +1879,27 @@
       },
       "additionalProperties": false
     },
+    "JsonLennardJones": {
+      "description": "One member's Lennard-Jones 12-6 constants (SPEC-LIT §133.17, §133.18).",
+      "type": "object",
+      "properties": {
+        "epsilonOverK": {
+          "description": "Well depth over Boltzmann's constant, K.",
+          "type": "number",
+          "format": "double"
+        },
+        "sigma": {
+          "description": "Collision diameter, Å (e.g. Svehla 1962, NASA TR R-132, Table I).",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "sigma",
+        "epsilonOverK"
+      ]
+    },
     "JsonLiquid": {
       "description": "`parcels.evaporation.liquid` - a preset (`water`, the default, or\n`benzene`) and any of its nine properties overridden.",
       "type": "object",
@@ -3595,8 +3616,15 @@
           ],
           "format": "double"
         },
+        "lennardJones": {
+          "description": "name -> Lennard-Jones 12-6 constants of EVERY member (inert included), for\n`model: \"mixtureAveraged\"` on a non-reacting case (SPEC-LIT §133.18).",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonLennardJones"
+          }
+        },
         "model": {
-          "description": "`lewis` (the default). `mixtureAveraged` is refused (§133.4).",
+          "description": "`lewis` (the default) | `mixtureAveraged`. A reacting case reads\n`lewis` and refuses `mixtureAveraged` (§133.18). A non-reacting case:\nabsent means a constant D or Sc per member (§133.13), and\n`mixtureAveraged` is the one recognised value (Hirschfelder-Curtiss\nwith the mass correction, §133.17-§133.18).",
           "type": [
             "string",
             "null"

@@ -32,6 +32,9 @@
 //! (both routes) and `species.cp` (the mixture route) are SPEC-LIT §133.14's;
 //! `species.sources`, `species.regions` and a `uniformFixedValue` mass-fraction
 //! condition (the mixture route, refused beside chemistry) are §133.15's.
+//! `species.transport.model: "mixtureAveraged"` with `lennardJones` for every
+//! member (the mixture route; refused beside `D`, `Sc`, `species.cp` and a
+//! chemistry block) is SPEC-LIT §133.18's.
 //!
 //! Written from:
 //!   ofgpu SPEC-LIT.md §137.2 - the three tables and their refusals
@@ -39,6 +42,7 @@
 //!   ofgpu SPEC-LIT.md §133.13 - the non-reacting mixture route
 //!   ofgpu SPEC-LIT.md §133.14 - composition buoyancy and per-member cp
 //!   ofgpu SPEC-LIT.md §133.15 - volume sources, initial regions, timed inlets
+//!   ofgpu SPEC-LIT.md §133.18 - mixture-averaged diffusion's keys (R37-R44)
 //!   ofgpu SPEC-LIT.md §134.1-§134.4 - the closures' keys and the
 //!     combinations refused against `MixingRate` (`src/models/coupled.rs`)
 //!   ofgpu SPEC-LIT.md §128, §129, §132.8, §133.4, §19 - the thermo set, the
@@ -57,6 +61,7 @@ use crate::chem::mechanism::Mechanism;
 use crate::chem::reactor::ReactorOptions;
 use crate::chem::rosenbrock::Method;
 use crate::chem::thermo::{ElementTable, ThermoSet, P_ATM};
+use crate::chem::transport::LennardJones;
 use crate::error::{Error, Result};
 use crate::io::case_json::{
     check_fixed_profile_scalar, patch_class, resolve_patch_rule, scalar_fixed_profile_spec,
@@ -136,7 +141,11 @@ pub struct JsonSpecies {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JsonSpeciesTransport {
-    /// `lewis` (the default). `mixtureAveraged` is refused (§133.4).
+    /// `lewis` (the default) | `mixtureAveraged`. A reacting case reads
+    /// `lewis` and refuses `mixtureAveraged` (§133.18). A non-reacting case:
+    /// absent means a constant D or Sc per member (§133.13), and
+    /// `mixtureAveraged` is the one recognised value (Hirschfelder-Curtiss
+    /// with the mass correction, §133.17-§133.18).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// name -> Lewis number; 1 for every species not named.
@@ -154,6 +163,21 @@ pub struct JsonSpeciesTransport {
     /// D = nu/Sc with physics.fluid.nu (SPEC-LIT §133.13).
     #[serde(rename = "Sc", default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sc: BTreeMap<String, f64>,
+    /// name -> Lennard-Jones 12-6 constants of EVERY member (inert included), for
+    /// `model: "mixtureAveraged"` on a non-reacting case (SPEC-LIT §133.18).
+    #[serde(rename = "lennardJones", default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lennard_jones: BTreeMap<String, JsonLennardJones>,
+}
+
+/// One member's Lennard-Jones 12-6 constants (SPEC-LIT §133.17, §133.18).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JsonLennardJones {
+    /// Collision diameter, Å (e.g. Svehla 1962, NASA TR R-132, Table I).
+    pub sigma: f64,
+    /// Well depth over Boltzmann's constant, K.
+    #[serde(rename = "epsilonOverK")]
+    pub epsilon_over_k: f64,
 }
 
 /// One `species.patches[]` rule: the mass-fraction condition of each named
@@ -501,14 +525,20 @@ pub enum MemberDiffusivity {
     D(f64),
     /// `species.transport.Sc`: `D = nu/Sc`.
     Sc(f64),
+    /// `species.transport.model: "mixtureAveraged"`: (133.44)-(133.47), the
+    /// per-cell `D_km` of the Lennard-Jones route (SPEC-LIT §133.18).
+    MixtureAveraged,
 }
 
 impl MemberDiffusivity {
-    /// D in m2/s: the stated D, or nu/Sc (one division, `nu / sc`).
+    /// D in m2/s: the stated D, or nu/Sc (one division, `nu / sc`); 0 for
+    /// `MixtureAveraged`, whose laminar half the per-cell field replaces
+    /// (`Species` then carries `Pr = Scalar::MAX`).
     pub fn d(self, nu: f64) -> f64 {
         match self {
             Self::D(d) => d,
             Self::Sc(sc) => nu / sc,
+            Self::MixtureAveraged => 0.0,
         }
     }
 }
@@ -539,6 +569,9 @@ pub struct LoweredMixture {
     pub regions: Vec<LoweredSpeciesRegion>,
     /// Some species patch is a uniformFixedValue `table` (SPEC-LIT §133.15, D7).
     pub timed: bool,
+    /// `transport.lennardJones` in [`Self::names`] order, every member; `None`
+    /// is the constant D/Sc route (SPEC-LIT §133.18).
+    pub mixture_averaged: Option<Vec<(String, LennardJones)>>,
 }
 
 /// One `species.sources[]` entry, lowered (SPEC-LIT §133.15).
@@ -824,6 +857,15 @@ fn refuse_mixture_keys(sp: &JsonSpecies) -> Result<()> {
                 ));
             }
         }
+        // R44 (SPEC-LIT §133.18).
+        if !t.lennard_jones.is_empty() {
+            return Err(refused(
+                "species.transport.lennardJones",
+                "stated beside a chemistry block; mixture-averaged diffusion is built on the \
+                 non-reacting route only, and a reacting case's diffusivity is the Lewis route \
+                 (SPEC-LIT §133.4, §133.18)",
+            ));
+        }
     }
     // R19 (SPEC-LIT §133.14).
     if !sp.cp.is_empty() {
@@ -954,6 +996,7 @@ fn lower_mixture(sp: &JsonSpecies, boundary: Option<(&[String], &[JsonPatchRule]
         sct: None,
         d: BTreeMap::new(),
         sc: BTreeMap::new(),
+        lennard_jones: BTreeMap::new(),
     };
     let t = sp.transport.as_ref().unwrap_or(&empty);
     if !t.le.is_empty() {
@@ -963,13 +1006,36 @@ fn lower_mixture(sp: &JsonSpecies, boundary: Option<(&[String], &[JsonPatchRule]
              member's Sc (Sc = Pr Le gives the same D = nu/(Pr Le)) or D (SPEC-LIT §133.13)",
         ));
     }
-    if t.model.is_some() {
-        return Err(refused(
-            "species.transport.model",
-            "a non-reacting case has one diffusion model, a constant D per member; mixture-averaged \
-             diffusion is planned (T20-SPC-06) (SPEC-LIT §133.13)",
-        ));
-    }
+    // SPEC-LIT §133.18 (R37, R38): no model is today's constant D/Sc route.
+    let mixture_averaged = match t.model.as_deref() {
+        None if t.lennard_jones.is_empty() => None,
+        None => {
+            return Err(refused(
+                "species.transport.lennardJones",
+                "stated without species.transport.model \"mixtureAveraged\", so it would be read \
+                 and ignored; the constant D/Sc route reads no Lennard-Jones constants (SPEC-LIT \
+                 §133.18)",
+            ))
+        }
+        Some("mixtureAveraged") => Some(mixture_averaged_constants(sp, t)?),
+        Some("lewis") => {
+            return Err(refused(
+                "species.transport.model",
+                "\"lewis\" belongs to a reacting case; a non-reacting case states each solved \
+                 member's D or Sc (SPEC-LIT §133.13) or \"mixtureAveraged\" (SPEC-LIT §133.18)",
+            ))
+        }
+        Some(other) => {
+            return Err(refused(
+                "species.transport.model",
+                &format!(
+                    "\"{other}\": the one recognised model of a non-reacting case is \
+                     \"mixtureAveraged\" (SPEC-LIT §133.18); without a model each solved member \
+                     states D or Sc (SPEC-LIT §133.13)"
+                ),
+            ))
+        }
+    };
     for (key, map) in [("species.transport.D", &t.d), ("species.transport.Sc", &t.sc)] {
         for (n, &v) in map {
             if !names.contains(n) {
@@ -997,6 +1063,10 @@ fn lower_mixture(sp: &JsonSpecies, boundary: Option<(&[String], &[JsonPatchRule]
     }
     let mut diffusivity = Vec::with_capacity(names.len() - 1);
     for n in names.iter().filter(|n| **n != inert) {
+        if mixture_averaged.is_some() {
+            diffusivity.push(MemberDiffusivity::MixtureAveraged);
+            continue;
+        }
         diffusivity.push(match (t.d.get(n), t.sc.get(n)) {
             (Some(&d), None) => MemberDiffusivity::D(d),
             (None, Some(&sc)) => MemberDiffusivity::Sc(sc),
@@ -1047,7 +1117,60 @@ fn lower_mixture(sp: &JsonSpecies, boundary: Option<(&[String], &[JsonPatchRule]
         sources,
         regions,
         timed,
+        mixture_averaged,
     })
+}
+
+/// SPEC-LIT §133.18 (R39-R43): `model: "mixtureAveraged"` on the mixture
+/// route - no `D`, `Sc` or `species.cp` beside it, and `lennardJones` for
+/// every member, the inert one included, each finite and above zero; the
+/// constants in `names` order.
+fn mixture_averaged_constants(sp: &JsonSpecies, t: &JsonSpeciesTransport) -> Result<Vec<(String, LennardJones)>> {
+    let names = &sp.names;
+    for (key, set) in [("species.transport.D", !t.d.is_empty()), ("species.transport.Sc", !t.sc.is_empty())] {
+        if set {
+            return Err(refused(
+                key,
+                "stated beside species.transport.model \"mixtureAveraged\": two diffusion models; \
+                 the mixture-averaged D_km comes from species.transport.lennardJones (SPEC-LIT \
+                 §133.18)",
+            ));
+        }
+    }
+    if !sp.cp.is_empty() {
+        return Err(refused(
+            "species.cp",
+            "stated beside species.transport.model \"mixtureAveraged\": (133.17)'s enthalpy \
+             diffusion reads each member's constant D, not the mixture-averaged fluxes (SPEC-LIT \
+             §133.18); state D or Sc, or drop species.cp",
+        ));
+    }
+    for (n, lj) in &t.lennard_jones {
+        let key = format!("species.transport.lennardJones.{n}");
+        if !names.contains(n) {
+            return Err(refused(&key, &format!("\"{n}\" is not one of species.names {names:?} (SPEC-LIT §133.18)")));
+        }
+        for (k, v) in [("sigma", lj.sigma), ("epsilonOverK", lj.epsilon_over_k)] {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(refused(&format!("{key}.{k}"), &format!("{v} is not a finite number above zero (SPEC-LIT §133.18)")));
+            }
+        }
+    }
+    let mut v = Vec::with_capacity(names.len());
+    for n in names {
+        let Some(lj) = t.lennard_jones.get(n) else {
+            return Err(refused(
+                "species.transport.lennardJones",
+                &format!(
+                    "\"{n}\" has no constants; mixtureAveraged needs sigma (Å) and epsilonOverK (K) \
+                     for every member, the inert one included - Svehla 1962, NASA TR R-132, Table I \
+                     is a public source (SPEC-LIT §133.18)"
+                ),
+            ));
+        };
+        v.push((n.clone(), LennardJones { sigma_angstrom: lj.sigma, epsilon_over_k: lj.epsilon_over_k }));
+    }
+    Ok(v)
 }
 
 /// R30/R35: every bound finite and `min <= max` per axis.
@@ -1372,9 +1495,10 @@ fn lewis_transport(sp: &JsonSpecies) -> Result<(Vec<f64>, f64)> {
             Some("mixtureAveraged") => {
                 return Err(refused(
                     "species.transport.model",
-                    "\"mixtureAveraged\" needs the mixture diffusivities of §133.4's route (b), \
-                     which wait for a read copy of Neufeld, Janzen & Aziz (1972); the recognised \
-                     model is \"lewis\"",
+                    "\"mixtureAveraged\" is built on the non-reacting route only (SPEC-LIT §133.18): \
+                     a reacting case's TM-4513 records carry no Lennard-Jones constants (SPEC-LIT \
+                     §133.18) and its species equation is not wired to the mixture-averaged \
+                     fluxes; the recognised model is \"lewis\"",
                 ))
             }
             Some(other) => {
@@ -2397,6 +2521,7 @@ mod tests {
         refuses(lb(&sp(""), CH, "", mix), "species.inert");
         refuses(lb(&sp(r#""inert": "AR","#), CH, "", mix), "species.inert");
         refuses(lb(&sp(r#""inert": "N2", "transport": { "model": "mixtureAveraged" },"#), CH, "", mix), "species.transport.model");
+        refuses(lb(&sp(r#""inert": "N2", "transport": { "model": "mixtureAveraged" },"#), CH, "", mix), "no Lennard-Jones constants (SPEC-LIT §133.18)");
         refuses(lb(&sp(r#""inert": "N2", "transport": { "model": "fickian" },"#), CH, "", mix), "species.transport.model");
         refuses(lb(&sp(r#""inert": "N2", "transport": { "Le": { "AR": 1.0 } },"#), CH, "", mix), "species.transport.Le.AR");
         refuses(lb(&sp(r#""inert": "N2", "transport": { "Le": { "H2": 0.0 } },"#), CH, "", mix), "species.transport.Le.H2");
@@ -2684,6 +2809,98 @@ mod tests {
         let parcels = r#", "parcels": { "capacity": 64,
             "injectors": [ { "position": [0.5, 0.5, 0.5], "massFlow": 1e-6 } ] }"#;
         refuses13(lower(&format!(",{MIX}{parcels}")), "parcels");
+    }
+
+    /// [`MIX`]'s transport entry, which the SPEC-LIT §133.18 fixtures replace.
+    const MIX_TRANSPORT: &str = r#""transport": { "D": { "NH3": 2.0e-5 }, "Sc": { "H2O": 0.6 }, "Sct": 0.9 },"#;
+    /// `mixtureAveraged` with every member's constants: NH3's and AIR's are
+    /// Svehla 1962 (NASA TR R-132, Table I(a)); H2O's are this test's inputs.
+    const MA: &str = r#""transport": { "model": "mixtureAveraged", "Sct": 0.9,
+            "lennardJones": { "NH3": { "sigma": 2.9, "epsilonOverK": 558.3 },
+                              "H2O": { "sigma": 2.641, "epsilonOverK": 809.1 },
+                              "AIR": { "sigma": 3.711, "epsilonOverK": 78.6 } } },"#;
+
+    /// [`MIX`] with [`MA`] in place of its transport, with one edit of `MA`.
+    fn mixed_ma(from: &str, to: &str) -> Result<LoweredCase> {
+        assert!(MA.contains(from), "the fixture holds {from}");
+        mixed(MIX_TRANSPORT, &MA.replace(from, to))
+    }
+
+    /// A refusal naming `key` and §133.18.
+    fn refuses18<T>(r: Result<T>, key: &str) {
+        match r {
+            Err(Error::Refused(m)) => {
+                assert!(m.contains(key) && m.contains("133.18"), "the refusal does not name {key} and 133.18: {m}")
+            }
+            Err(e) => panic!("{key}: expected a refusal, got {e:?}"),
+            Ok(_) => panic!("{key}: expected a refusal, got Ok"),
+        }
+    }
+
+    /// **L4 (SPEC-LIT §133.18).** `mixtureAveraged` lowers every member's
+    /// constants in `names` order bit for bit and every solved member to
+    /// `MixtureAveraged` with `d(nu) == 0`; the block survives a serde round
+    /// trip; the case without the keys lowers as before (no constants, and
+    /// nothing new serialised).
+    #[test]
+    fn case_chem_mixture_averaged_lowers() {
+        let x = mixed(MIX_TRANSPORT, MA).expect("the mixture-averaged case lowers").mixture.expect("the mixture");
+        let ma = x.mixture_averaged.clone().expect("mixtureAveraged lowers its constants");
+        let got: Vec<(String, u64, u64)> =
+            ma.iter().map(|(n, lj)| (n.clone(), lj.sigma_angstrom.to_bits(), lj.epsilon_over_k.to_bits())).collect();
+        let want: Vec<(String, u64, u64)> = [("NH3", 2.9f64, 558.3f64), ("H2O", 2.641, 809.1), ("AIR", 3.711, 78.6)]
+            .iter()
+            .map(|(n, s, e)| (n.to_string(), s.to_bits(), e.to_bits()))
+            .collect();
+        assert_eq!(got, want, "every member, in names order");
+        assert_eq!(x.diffusivity, [MemberDiffusivity::MixtureAveraged; 2]);
+        assert_eq!(MemberDiffusivity::MixtureAveraged.d(1.5e-5).to_bits(), 0.0f64.to_bits());
+        assert_eq!(x.sct, 0.9);
+        let body = MIX.replace(MIX_TRANSPORT, MA);
+        let sp: JsonSpecies = serde_json::from_str(&body["\"species\": ".len()..]).expect("parses");
+        assert_eq!(sp.transport.as_ref().expect("transport").lennard_jones.len(), 3);
+        let back: JsonSpecies = serde_json::from_str(&serde_json::to_string(&sp).unwrap()).unwrap();
+        assert_eq!(back, sp, "a serde round trip");
+        // Without the keys: no constants, and the block serialises without them.
+        let plain = lower(&format!(",{MIX}")).unwrap().mixture.unwrap();
+        assert_eq!(plain.mixture_averaged, None);
+        let spj: JsonSpecies = serde_json::from_str(&MIX["\"species\": ".len()..]).unwrap();
+        assert!(!serde_json::to_string(&spj).unwrap().contains("lennardJones"));
+    }
+
+    /// **L5 (SPEC-LIT §133.18).** R37-R44, each naming its key and §133.18.
+    #[test]
+    fn case_chem_mixture_averaged_refusals() {
+        let m = r#""model": "mixtureAveraged", "#;
+        // R37: another model on the mixture route.
+        refuses18(mixed_ma(m, r#""model": "lewis", "#), "species.transport.model");
+        refuses18(mixed_ma(m, r#""model": "fickian", "#), "\"mixtureAveraged\"");
+        // R38: lennardJones without mixtureAveraged.
+        refuses18(mixed_ma(m, r#""D": { "NH3": 2.0e-5 }, "Sc": { "H2O": 0.6 }, "#), "species.transport.lennardJones");
+        // R39: a member without constants, the inert one included.
+        let h2o = r#""H2O": { "sigma": 2.641, "epsilonOverK": 809.1 },"#;
+        refuses18(mixed_ma(h2o, ""), "\"H2O\"");
+        refuses18(mixed_ma(h2o, ""), "R-132");
+        let air = r#",
+                              "AIR": { "sigma": 3.711, "epsilonOverK": 78.6 }"#;
+        refuses18(mixed_ma(air, ""), "\"AIR\"");
+        // R40: not a member.
+        refuses18(mixed_ma(h2o, &format!(r#"{h2o} "XE": {{ "sigma": 4.0, "epsilonOverK": 200.0 }},"#)), "species.transport.lennardJones.XE");
+        // R41: sigma and epsilonOverK finite and above zero.
+        refuses18(mixed_ma(r#""sigma": 2.9,"#, r#""sigma": 0.0,"#), "species.transport.lennardJones.NH3.sigma");
+        refuses18(mixed_ma(r#""epsilonOverK": 78.6"#, r#""epsilonOverK": -1.0"#), "species.transport.lennardJones.AIR.epsilonOverK");
+        // R42: two diffusion models.
+        refuses18(mixed_ma(m, &format!(r#"{m}"D": {{ "NH3": 2.0e-5 }}, "#)), "species.transport.D");
+        refuses18(mixed_ma(m, &format!(r#"{m}"Sc": {{ "H2O": 0.6 }}, "#)), "species.transport.Sc");
+        // R43: species.cp beside mixtureAveraged.
+        let cp = r#""transport": { "model": "mixtureAveraged","#;
+        refuses18(
+            mixed_ma(cp, &format!(r#""cp": {{ "NH3": 2175.0, "H2O": 1864.0, "AIR": 1006.0 }}, {cp}"#)),
+            "species.cp",
+        );
+        // R44: lennardJones beside a chemistry block.
+        let lj = r#""inert": "N2", "transport": { "lennardJones": { "N2": { "sigma": 3.798, "epsilonOverK": 71.4 } } },"#;
+        refuses18(lb(&SP.replace(r#""inert": "N2","#, lj), CH, "", Some(MixingKind::Epsilon)), "species.transport.lennardJones");
     }
 
     /// SPEC-LIT §133.14's two-member fixture: NH3 solved, AIR inert.
