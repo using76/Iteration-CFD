@@ -43261,8 +43261,10 @@ not advance Function1 boundary conditions - because running it at its first
 value would be the silent substitution §13.4 forbids. The `*_timed` entry
 points take the run's `[t_start, t_end]`, evaluate every time-varying patch
 at `t_start` for the initial triple, and return the `TimedBcs` a driver
-applies after each `F1Clock::advance`. Wiring the drivers is a follow-up
-unit; until it lands the time-varying forms run through the library API.
+applies after each `F1Clock::advance`. `ofgpu-lowmach`'s non-reacting
+species route wires `uniformFixedValue` for mass fractions (T20-SPC-03,
+§133.15); every other driver and field still runs the time-varying forms
+through the library API.
 
 **Gates** (precision class D - bitwise - in both builds; A for the integral):
 `function1::tests::device_equals_host_bitwise_at_1000_points_per_type`
@@ -51910,9 +51912,10 @@ mixture. N members, N-1 solved, the inert one closed by `1 - sum` (§19);
 §133.11's `Species` set runs them; the mixture density (133.19)-(133.20), the
 constraint (133.21) with the molar change of (133.26), and the sealed `p0` of
 (133.22). No reactor, no heat release, no `HRR`. Every solved `Y_k` and the
-inert member are written. Initial values are uniform; the boundary conditions
-are §137.7's (`fixedValue`, `inletOutlet`, `zeroGradient` and §120.1's
-`fixedProfile`), through the reacting route's own field lowering.
+inert member are written. Initial values are uniform, or set by §133.15's
+regions; the boundary conditions are §137.7's (`fixedValue`, `inletOutlet`,
+`zeroGradient` and §120.1's `fixedProfile`) and `uniformFixedValue`
+(§133.15), through the reacting route's own field lowering.
 
 **The keys.**
 
@@ -52022,12 +52025,13 @@ molar mass; R13 a member in both `species.W` and `species.thermo` (in
 `Sc`; R15 both; R16 either on the inert member; R17 a value that is not finite
 and positive; R18 `parcels` beside a mixture. In the driver
 (`lowmach_mix::refuse_settings`, before a field is set up, in this order): D1
-a steady run (`species`); D2 a `ddt` other than Euler; D3 a checkpoint
-(`restart`); D4 a moving mesh (`motion`); D5 (retired by §133.14); D6 a
-member named like a field the run writes (`species.names`).
+(retired by §133.15); D2 a `ddt` other than Euler on a transient run; D3
+(retired by §133.15); D4 a moving mesh (`motion`); D5 (retired by §133.14);
+D6 a member named like a field the run writes (`species.names`, `phi`
+included since §133.15); D7 and D8 are §133.15's.
 
 **The seams.** Composition buoyancy and per-member `cp` are §133.14's; volume sources, initial
-regions, time-varying inlets, steady runs and restarts are T20-SPC-03; the
+regions, time-varying inlets, steady runs and restarts are §133.15's; the
 gates through the driver are T20-SPC-04; the NH3 site guidance is T20-SPC-05;
 mixture-averaged `D` is T20-SPC-06.
 
@@ -52071,7 +52075,7 @@ algorithm), the exact check of the driver.
 | `mixture_duct_step_matches_ogata_banks` | (a) every cell against the host twin; (b) against (133.27): `L∞ <= 1.25 lead`, `max \|Y - C(D + D_num)\| <= 0.4 lead`, RMS `<= 6.5e-3`; (c) `Y` in [0, 1], `\|Y + Y_AIR - 1\|`, `rho` against air's `p0 W/(R T_c)` at the cell's own `T` (§133.14) | (a) `1e-9`, `2e-4` single; (c) `1e-15`/`1e-12`, `1e-7`/`1e-6` single | R | f64: (a) 8.3e-12; (b) `L∞` 8.92e-3 at x 0.435 against the lead 1.016e-2 (`D_num` 5.5e-4), `max \|Y - C(D + D_num)\|` 2.67e-3, RMS 4.61e-3; (c) closure 0, `rho` 5.7e-16. Single: (a) 1.75e-5; (b) 8.93e-3, 2.68e-3, 4.62e-3; closure 3.0e-8; `rho` 2.8e-8 at the cell's own `T` (T20-SPC-02; against the nominal 300 K it MISSED at rel 3.1e-6, the single build's `T` floor) |
 | `mixture_density_is_the_mixture_eos` | 30 % NH3 in air, uniform, 20 steps: every `rho` against `p0/(R T (1/W_AIR + 0.3 (1/W_NH3 - 1/W_AIR)))` = 0.9722299042771855; NH3 and `Ux` unmoved | `1e-10`, `2e-6` single | R | f64 rel 1.7e-15 (NH3 5.6e-16, `Ux` 2.8e-17); single 1.2e-7 (NH3 1.0e-7, `Ux` 2.4e-8) |
 | `shipped_nh3_puff_box_runs` | `cases/nh3PuffBox.jsonc`, 10 steps: finite, `NH3`/`AIR` and no `HRR`, the closure, ammonia entering, `rho` between pure NH3's and pure air's at the cell's own `T` (§133.14) | as stated, slack `1e-6` | D | passes, max NH3 0.114, closure 0 (f64) and 3.0e-8 (single); least margin to the band rel 1.0e-6 (f64) and 7.5e-7 (single; against the nominal 293.15 K it MISSED by rel 9.8e-9, the single build's `T` floor). Since §133.14 the case runs under gravity with `species.cp`; the full run's time is §133.14's |
-| `mixture_refusals_name_the_setting` | D1-D4 and D6 by name; an NH3 duct runs 2 steps under gravity (D5 retired by §133.14); `common::load_case` refuses the case naming `species` and `ofgpu-lowmach` | refused | D | all five and the loader, both builds; the NH3 duct runs under gravity |
+| `mixture_refusals_name_the_setting` | D2, D4, D6 by name; a steady run and a checkpoint run (§133.15); an NH3 duct runs 2 steps under gravity (D5 retired by §133.14); `common::load_case` refuses the case naming `species` and `ofgpu-lowmach` | refused | D | D2, D4, D6 and the loader, both builds; the steady and checkpoint rows run since §133.15 (its T4 row); the NH3 duct runs under gravity |
 
 Labels: (133.26)-(133.28).
 
@@ -52247,13 +52251,285 @@ route refreshes `T_v` after its `update_density` in the same places.
 | `per_member_cp_heats_by_the_mixture_cp` (T10) | a uniform 30 % NH3 box, 1e5 W/m3 for one step of 0.01 s: `T^1` with (133.32) and without `species.cp` | 300.77206715207325 and 301.0224287289613 K, `1e-10` (`1e-4` single) | R | errors 1.1e-13 and 1.7e-13 (single 2.8e-5 and 1.7e-6); rise ratio 1.32427 |
 | `cold_ammonia_mixes_by_its_own_cp` (T11) | NH3 at 250 K into the 300 K duct (PCG pressure solve), 200 steps: (a) A (`cp` 2093.4/1006) against B (no `cp`), A's (133.17) meter; (b) C (`cp` 1006/1006) against B; the per-member enthalpy mixing line printed | (a) `> 0.5` K, meter finite and `> 0`; (b) `1e-9` K (`2e-3` single) | R | (a) 4.904 K (single 4.906), meter 6.246e-4 W; (b) 8.5e-13 K (single 2.1e-4); mixing-line deviation A 3.95 K, B 0.13 K (printed) |
 | `lowmach_reacting_composition_buoyancy_key` | the reacting box: (a) gravity 0, key true against absent; (b) gravity along x, the face `p` step `d` against `e = h g T_ref (1/r - 1)/T` | (a) bitwise; (b) `\|1 - r\| >= 1e-4`, same sign, `\|d - e\| <= 0.05 \|e\|` | R | (a) bitwise, both builds; (b) f64 `d` -2.626e-5, `e` -2.728e-5, `r` 0.99725, 3.7e-2; **single MISSED**, printed and not asserted: `d` 0 because the single run writes `p` uniformly 0 in both boxes, the key-absent one included (f64 steps it by 0.039 m2/s2) |
-| `mixture_refusals_name_the_setting` (T4) | D1-D4 and D6 by name; an NH3 duct under gravity runs | refused / runs | D | both builds |
+| `mixture_refusals_name_the_setting` (T4) | D1-D4 and D6 by name (D1 and D3 retired by §133.15); an NH3 duct under gravity runs | refused / runs | D | both builds |
 
 `cases/nh3PuffBox.jsonc`, now under gravity with `species.cp`, runs its 400
 steps to `t` = 4 s (`-endTime 4 -deltaT 0.01`) in 84 s (f64), against 36 s
 for §133.13's run without either.
 
 Labels: (133.29)-(133.32).
+
+### 133.15 Volume sources, initial regions, time-varying inlets, steady runs and restarts (T20-SPC-03, `src/io/case_chem.rs`, `src/bin/lowmach_mix/`)
+
+No GPL-licensed source was consulted.
+
+The docs/20 W2 row ("species volume sources in kg/s over a region, species
+initial regions, Function1 time-varying inlets, steady species runs and
+restarts") adds five capabilities to `ofgpu-lowmach`'s non-reacting mixture
+route (§133.13). They are all JSONC and all opt-in, and every case without
+them runs bitwise as before.
+
+**The keys.** These are new on `species` (`JsonSpecies`, `deny_unknown_fields`):
+- `sources: [{species, box: {min, max}, massFlow}]` puts `massFlow` kg/s of
+  one solved member, pure, into the cells whose absolute centre lies in the
+  closed box.
+- `regions: [{box: {min, max}, Y: {name: fraction}}]` sets the solved
+  members' initial composition in its box. An unstated solved member is 0,
+  the inert member takes the remainder, and a later region wins.
+
+A mass-fraction condition on `species.patches[].Y` is now its own type,
+`SpeciesBc`. It has `fixedValue`, `inletOutlet`, `zeroGradient` and
+`fixedProfile` as before, plus `uniformFixedValue {uniformValue: <Function1>}`.
+The Function1 is one of two forms:
+- `{type: constant, value}`;
+- `{type: table, values: [[t, v], ...], outOfBounds?, interpolationScheme?}`.
+  `outOfBounds` is clamp (absent), warn, error or repeat, and
+  `interpolationScheme` is linear (absent) or step.
+
+A temperature condition on `Y` is now the reader's unknown-variant error,
+which lists the five accepted types. `T`'s `ScalarBc` is unchanged.
+
+| key | non-reacting mixture (§133.13) | reacting (§133.11) |
+|---|---|---|
+| `species.sources` | (133.33)-(133.35) | refused, R24 |
+| `species.regions` | applied to the raw `Y` before setup | refused, R25 |
+| `uniformFixedValue` on `species.patches[].Y` | timed setup and one `F1Clock` (a `constant` is static) | refused, R26 |
+| a steady run (`-iters`) | runs (D1 retired); refused with a `table` inlet (D7) or with sources on a sealed domain (D8) | refused (unchanged) |
+| `-restartFrom`, `-restartWrite`, `output.restart` | runs (D3 retired) | refused (unchanged) |
+
+**The source.** It is `massFlow` spread uniformly per volume over the box's
+cells, with §125.8.1's cell-centre selection (absolute centre
+`hm.origin + hm.c[c]` in f64, `min <= x <= max` per axis):
+
+```
+mdot'''_c = massFlow / V_box   (c in the box),   V_box = Σ_{c in box} V_c,   0 elsewhere                      (133.33)
+```
+
+It enters exactly as the reacting route's external sources do (§137.10
+(137.8)-(137.9), §159.10 (159.20)-(159.22)), on the bounded non-conservative
+species equations `rho DY_i/Dt = ...` (86.6):
+
+```
+S_i = δ_ik mdot'''_k  -  Y_i Σ_k mdot'''_k        (every solved i; Y_i the step's opening value)            (133.34)
+S_k,mol = S_k,diff + (1 + f_k) mdot'''_k,   f_k = (1/W_N)/(1/W_k - 1/W_N)                                      (133.35)
+```
+
+So (133.21)'s molar sum gains `mdot'''_k/W_k`, the volume the added moles
+occupy: (77.9)'s `S_m/rho` in mixture form. *DERIVED here:* a source over the
+whole of an open duct at rest gives a uniform `Y` with
+
+```
+dY/dt = c (1 - Y)(a Y + b),  a = 1/W_k - 1/W_N,  b = 1/W_N,  c = mdot''' R T/p0
+Y(t) = (K E - b)/(a + K E),  K = (a Y0 + b)/(1 - Y0),  E = exp(c t / W_k)                                   (133.36)
+```
+
+*DERIVED here:* in an open box at uniform `T` the outflow is
+
+```
+Σ_out phi = massFlow R T / (p0 W_k)                                                                         (133.37)
+```
+
+**Decisions taken by recommendation.** Each is listed with its basis.
+1. *Scope: the mixture route only.* The reacting route refuses the three keys
+   at lowering (R24-R26) and keeps its steady and checkpoint refusals.
+   Basis: the docs/20 row targets the dispersion route. The split step owns
+   its own time and reactor state, so the reacting route stays bitwise by
+   construction.
+2. *The source form.* Kilograms per second of one pure solved member over a
+   closed box of cell centres, spread per volume (133.33), so that
+   `Σ mdot''' V = massFlow` to rounding. Basis: the row says kg/s over a
+   region, a per-volume spread conserves the stated kg/s exactly, and one box
+   semantics holds across the format.
+3. *The source physics.* (133.34)-(133.35) exactly as
+   `lowmach_chem::before_flow_with`'s external sources, in this order:
+   - `su_k += mdot'''`;
+   - `net_k += mdot'''`, then `net_k += f_k mdot'''`;
+   - `set_molar_change`;
+   - then the dilution `su_i += -Y_i Σ mdot'''` for every solved `i`. It
+     comes after the molar change and never goes into `net`.
+
+   `Y_i` is the field as it stands at `before_flow`, and `su` is zeroed every
+   outer iteration. The term is explicit, as (159.22) is. Basis: it is the
+   same algebra as §137.10 and §159.10.
+4. *Equal molar mass refused (S1).* If a source member has the inert
+   member's `W`, (133.35)'s `f_k` is undefined
+   (`GasMixture::coefficient(k) == 0.0`), so it is refused by name, as
+   `lowmach_parcels::vapour_member` refuses the vapour.
+5. *`massFlow` is a constant, positive.* A time-varying source would need a
+   per-step device scale on the clock. A sink of a pure member out of a
+   mixture cell is a different term and is refused (R29).
+6. *Regions are whole compositions.* Their sum is checked at lowering and a
+   later entry wins. A region that selects no cell is refused, by §125.8.1's
+   rule. They are applied host-side to `RawScalarField.internal` before
+   `Mixing::new`, so setup, `seed_old_time` and the inert closure all see
+   them. The `T_v` reference stays `species.initial`.
+7. *The time-varying inlet is species-local.* It lives in `SpeciesBc` in
+   `case_chem.rs`, not in a new `ScalarBc` variant. It lowers to §120.1's own
+   `PatchFieldSpec` (`uniformFixedValue`) in one of three forms:
+   - `constant v` in `extra["uniformValue"]`;
+   - a linear clamp table as form 3, `table ((t v) ...)`;
+   - any other table as form 5 in `dicts["uniformValue"]`.
+
+   Every number is written with Rust's shortest round trip. `output` copies
+   `dicts` back, so form 5 writes back as its sub-dictionary.
+8. *One clock, at the new time.* A member with a `uniformFixedValue` patch is
+   set up through `field_setup::setup_scalar_field_timed`; every other member
+   keeps `Species::setup_member`. If at least one non-empty `TimedBcs`
+   results, `Mixing` owns one `F1Kernels` and one
+   `F1Clock::new(t0, f64::from(dt))`, where `t0` is 0 or the checkpoint's
+   `time`. Once per transient step, right after the driver's
+   `t_phys += f64::from(dt)`, `Mixing::advance_boundaries` does
+   `clock.advance`, then `apply_scalar` and `correct_boundary_conditions` on
+   each timed member. Every read in the step therefore sees the boundary at
+   `t^(n+1)`, the time implicit Euler solves at.
+9. *Steady runs (D1 retired).* The existing steady path is used: the species'
+   ddt is SteadyState and `relaxation.Yi` applies. D2 now applies to transient
+   runs only. Two new refusals: D7 refuses a steady run with a `table` inlet,
+   and D8 refuses a steady run on a sealed domain with sources.
+10. *Restart (D3 retired).* `build_restart_data` carries the solved members
+    as `restart_scalar(<member name>, f, bf)` after the turbulence fields.
+    On `-restartFrom`, `Mixing::restore` runs after `Mixing::new` and before
+    the first `update_density`, in this order:
+    1. each member's `f` and `bf` from the checkpoint;
+    2. every member's `inletOutlet` faces switched on the restored flux (the
+       one `Mixing::update_inlet_outlet` reads);
+    3. `Species::initialise`;
+    4. each member's `bf` written from the checkpoint again, over what
+       `initialise` re-derived from a cold start (as the driver's own U/p/T
+       restore does);
+    5. `seed_old_time` per member.
+
+    A checkpoint without a member is refused
+    by name (S4). The `.mcr` field list is name-based, so `VERSION` stays 2
+    and every non-mixture checkpoint is byte-identical. `phi` joins the
+    mixture's reserved names (D6).
+11. *The example* is a new `cases/nh3LeakBox.jsonc`, not an edit of
+    `nh3PuffBox.jsonc`, whose gate values stay as they are.
+12. *T20-SPC-05 folds in here.* That covers the README pair's species clause
+    and the GUIDEBOOK's NH3 paragraph and species bullet.
+
+**Stated limitations.**
+- The arriving mass carries no energy (it takes the cell's `T`) and no
+  momentum (the cell's `U`).
+- There is one member per source entry. Entries may overlap, and they add.
+- `massFlow` is constant.
+- The dilution is explicit, at the `Y` each outer iteration opens with.
+- The timed inlet times `Y` only, so a window's `U` does not stop with its
+  `Y`.
+- `initial.regions` (`T`, `U`, `p`) stays refused beside a mixture.
+- The species clip ledger (§86.9) restarts at zero.
+- A face whose flux changes sign during the checkpointed step switches on the
+  restored flux, not on the flux the continuous run switched on.
+- In the single build the checkpoint `time` is rounded to f32
+  (`restart_shell` takes `Scalar`, in every driver), so a timed inlet's clock
+  resumes up to an f32 ulp of `t` away.
+
+**Refused by name.** At lowering (key, `§133.15` in the message):
+- R24-R26: `species.sources`, `species.regions` and a `uniformFixedValue`
+  condition beside a chemistry block.
+- R27/R28: a source's `species` that is not a member, or is the inert one.
+- R29: a `massFlow` that is not finite and positive.
+- R30/R35: a box with a non-finite bound or `min > max` on an axis.
+- R31-R33: a region's `Y` naming a non-member or the inert member, or a value
+  that is not a fraction.
+- R34: a region's stated sum above 1.
+- R36: a `uniformValue` that is a `constant` or a table value that is not a
+  fraction; a table with no point, a non-finite time, or times not strictly
+  increasing; `repeat` with fewer than two points.
+
+In the driver:
+- D7 (`species.patches`) and D8 (`species.sources`), in `refuse_settings`
+  after D2, D4 and D6.
+- S1 (`species.sources[i]`): one molar mass with the inert member.
+- S2 (`species.sources[i].box`) and S3 (`species.regions[i].box`): no cell
+  selected.
+- S4 (`-restartFrom`): the checkpoint names no field after the member.
+
+**The call order.** At setup:
+1. the regions onto the raw fields;
+2. `Mixing::new` with the clock;
+3. `use_mixture`;
+4. `restore` (on `-restartFrom`, on the restored flux);
+5. `update_density`;
+6. ..., then `enable_sources` before the banner.
+
+Per transient step, `advance_boundaries` runs right after `t_phys`. Per outer
+iteration: (133.26), the source arm, `set_molar_change`, the dilution, then
+§133.14's order. The checkpoint carries `U`, `p`, `phi`, `T`, the turbulence
+fields and the solved members' `Y` by name. `rho` is recomputed from the
+restored `T` and `Y` at the top of the first outer iteration, as in every
+step.
+
+**Gates, measured 2026-12-19 (both builds, `lowmach_mix::tests`, bin tests of
+`ofgpu-lowmach`; `io::case_chem::tests`).** `values.py` (the host closed forms):
+- S1: `Y(1)` 0.08380410557658272 (dt 0.02) and 0.0837915652235842 (dt 0.01)
+  for the forward-Euler twin, and 0.08377901680204669 from (133.36).
+- S1: the outflow 1.4454353721938934e-5 m3/s.
+- ST1: the mass balance 0.01671397147632255.
+
+| test | what | expected | class | measured |
+|---|---|---|---|---|
+| `case_chem_sources_regions_and_timed_inlets_lower` (L1) | two sources (one box overlapping the other), two regions (the second naming one of two members), `uniformFixedValue` `constant` 0.25, a default table and a `repeat`/`step` table: every lowered field bit for bit, `timed`, the three `PatchFieldSpec`s exactly, and §120.1's `F1::parse`/`eval` at eight times bitwise to the hand values; the reacting route without the keys unchanged and equal through a serde round trip | exact | D | passes, both builds |
+| `case_chem_sources_regions_and_timed_inlets_refusals` (L2) | R24-R36, each naming its key and §133.15; a `fixedFluxTemperature` on `Y` a parse error naming `fixedFluxTemperature` and `uniformFixedValue` (in `case_chem_refusals`) | refused | D | passes, both builds |
+| `species_boxes_select_by_cell_centre` (L3) | a 10 x 1 x 1 mesh: x in [0.2, 0.4] selects cells 2, 3, and so does the box from cell 2's stored centre to cell 3's (closed); `rates` of 1e-3 kg/s there: `V_box` the f64 sum, 2e-5, `rate` 50, `Σ rate V = 1e-3`; a box beyond the mesh refused; `apply_regions` writes cells 1-2 (0.4, 0.1) and 3-4 (0.2, 0), counts [4, 2]; an empty region refused | exact; nominal `V_box`, `rate` rel `1e-12` (`1e-6` single) | D | passes, both builds |
+| `a_uniform_source_fills_an_open_duct` (S1) | 20 cells, a wall at `xmin`, an open `xmax`, 1e-5 kg/s of NH3 over the whole duct (`mdot'''` 0.1 kg/(m3 s)), to `t` = 1 s at dt 0.02 and 0.01: (a) `Y` uniform; (b) the forward-Euler twin; (c) (133.36) first order; (d) `T`; (e) the closure; (f) (133.37) | (a) `1e-14` (`1e-7` single); (b) `1e-11` (`2e-6`); (c) ratio in [1.9, 2.1] (printed in single); (d) `1e-9` K (`2e-3` K); (e) `1e-15` (`3e-8`); (f) rel `1e-9` (`1e-5`) | R | f64, dt 0.02 / 0.01: (a) 2.0e-15 / 1.2e-15; (b) 1.0e-15 / 8.3e-16 (the twin 0.08380410557658272 and 0.08379156522358421, equal to `values.py`'s); (c) `e` 2.5089e-5 / 1.2548e-5, ratio 1.99936; (d) 3.1e-12 / 3.8e-12 K; (e) 0 / 0; (f) rel 5.5e-15 / 4.5e-15. Single: (a) **MISSED** 3.9e-7 / 9.8e-7; (b) 2.3e-7 / 5.9e-7; (c) ratio 1.92135; (d) 1.2e-3 / **MISSED** 3.05e-3 K; (e) 3.0e-8 / 2.2e-8; (f) rel 1.8e-6 / 1.5e-6. The single misses are printed and not asserted (the f32 floor of a 1e-15-sized source per step) |
+| `a_source_dilutes_every_other_member` (S2) | S1's duct at dt 0.02 with NH3, CO2 (initial 0.2) and AIR: (a) `Y_CO2/(1 - Y_NH3) = 0.2`; (b) S1's (f); (c) `Y_NH3 > 0.07` | (a) `1e-12` (`1e-6` single); (b) as S1 (f) | R | f64: (a) 8.6e-16; (b) rel 4.5e-15; (c) 0.0785155; single: (a) 5.1e-7; (b) 1.9e-6; (c) 0.0785156 |
+| `species_regions_start_where_they_say` (I1) | the 100-cell duct, regions [0.2, 0.4] NH3 0.5 then [0.3, 0.35] NH3 0.25, one step of 1e-8 s | 5 cells at 0.25, 15 at 0.5, 0 elsewhere, `1e-6` | R | 5 and 15 cells; f64 6.0e-8, single 0 |
+| `a_timed_inlet_follows_its_table` (F1) | T1's tracer duct, the inlet table [[0, 0], [1, 1]], 50 steps of 0.01 s: (a) the inlet face at the end time; (b) every cell against the twin at `g(t) = min(t, 1)` | (a) 4 ulp (single: `t as f32` to 1 ulp); (b) `1e-9` (`2e-4` single) | R | (a) 0 ulp both builds; (b) 6.2e-13 (single 6.4e-6) |
+| `a_constant_timed_inlet_is_bitwise_its_fixed_value` (F2) | NH3 at 0.3 into the duct (PCG pressure), 10 steps: `fixedValue` against `constant` and against a flat table | bitwise | D | bitwise over 4 + 6 arrays, both builds |
+| `a_steady_mixture_reaches_the_transient_fixed_point` (ST1) | 50 cells, inlet 0.5 m/s with NH3 0, 1e-6 kg/s over x in [0.3, 0.4] (5 cells): steady (SIMPLE, 400 iterations) against transient (the same text with PIMPLE/Euler, 20 s at 0.02) | `1e-9` (`2e-5` single) | R | 1.3e-13 (single 1.1e-6); the transient's last second changed nothing; the last 5 cells 0.016733334 against the mass balance `massFlow/(rho_in U A + massFlow)` 0.016713971 (rel 1.16e-3 above; first order in dx, see below) |
+| `a_steady_species_restart_is_bitwise` (R1) | ST1's steady case: 50 iterations and a checkpoint, 50 more from it, against 100 straight | bitwise | D | bitwise over 4 + 6 arrays, both builds |
+| `a_transient_species_restart_matches_the_continuous_run` (R2) | (a) ST1's transient case without species: A to 0.4 s with a checkpoint, B from it to 0.8 s, C straight to 0.8 s; (b) the same with species | (b) bitwise when (a) is | D | (a) bitwise and (b) bitwise, both builds |
+| `a_restart_keeps_the_inlet_clock` (R3) | R2(b) with the inlet NH3 table [[0, 0], [0.8, 0.05]], and a control with the inlet held at a `fixedValue` 0.05 | f64 bitwise; the control bitwise in both builds; single R3 printed | D | f64: R3 and the control bitwise in every field, the inlet face and `t_end` identical. Single: the control bitwise; R3 differs by `max\|Y_B - Y_C\|` 3.7e-9, the checkpoint `time` 0.39999998 being f32 (stated limitation). Before the fix found in review, see below |
+| `shipped_nh3_leak_box_runs` (E1) | `cases/nh3LeakBox.jsonc` to 0.05 s and 0.1 s: finite, `NH3`/`AIR` and no `HRR`, the closure, NH3 > 0 and rising in all 32 source cells, the region's centre, the written `NH3` naming `uniformFixedValue` on `nh3Inlet` | as stated | D | min source-cell NH3 0.019456, 32 of 32 rising, the region centre 0.01987, closure 0 (single 3.0e-8), both builds |
+| `mixture_refusals_name_the_setting` (T4) | D2, D4, D6 (`nut`, `phi`) by name; a steady run (2 iterations) and a checkpoint run (`restart.mcr` written) run; D7, D8, S1 (a TRACER source), S2, S3 and S4 by key | refused / runs | D | all, both builds |
+
+`cases/nh3LeakBox.jsonc` runs its 400 steps to `t` = 4 s (`-endTime 4
+-deltaT 0.01`) in 11.1 s (f64, an RTX 5070 Ti). The banner reads "volume
+sources NH3 0.001 kg/s over 32 cells (0.003999999999999997 m3)" and the
+region selects 576 cells. At 4 s the max NH3 is 0.104, and the written
+`nh3Inlet` holds `uniformFixedValue`, `value uniform 0` and its table.
+
+*ST1's mass balance: first order in dx.* The steady and transient fixed
+points agree to 1.3e-13. The outflow `Y` sits above `massFlow/(rho_in U A +
+massFlow)` = 0.01671397147632255 by an amount that halves with the cell size.
+Measured on ST1's transient text (20 s at 0.02, f64) with only the cell count
+changed, reading the last cell:
+
+| cells | outflow `Y` | rel to the balance |
+|---|---|---|
+| 50 | 1.673333445438e-2 | 1.1585e-3 |
+| 100 | 1.672366127150e-2 | 5.7974e-4 |
+| 200 | 1.671881845429e-2 | 2.9000e-4 |
+
+This is the first-order discretisation error converging to the balance. It is
+not a defect.
+
+*R3, found in review and fixed.* Before the fix, R3 missed bitwise in f64.
+The per-field differences were `T` 2.8e-13, `rho` 8.9e-16, `NH3` 2.8e-17,
+`U` 1.1e-16 and `p` 3.4e-16. The control missed the same way (`T` 2.3e-13,
+`NH3` 2.8e-17).
+
+The cause was in `Mixing::restore`. `update_inlet_outlet_scalar` sets only the
+switch `fr`. `restore` wrote `f` and `bf` and then called
+`Species::initialise`, which re-evaluated every face with the cold-start
+switch. The open outlet's NH3 face therefore took its `inletValue`, and the
+checkpoint's `bf` was lost. The first outer iteration then read that face
+before the species solve corrected it, in `update_density` and in (133.26),
+and in R3 also in `advance_boundaries`. R2(b) was bitwise only because its
+outlet NH3 is 0.
+
+The reviewer's runs:
+- after one restarted step, only `NH3` in cell 49 (next to the outlet) and
+  that cell's faces differed, by 1.06e-22;
+- with the species outlet stated `zeroGradient`, the trio was bitwise over 40
+  steps;
+- the step-20 checkpoint was byte-identical at the end of a run and mid-run.
+
+`rho` was not the cause: `update_density_mixture` recomputes `rho` and its old
+levels at the top of every outer iteration. The fix is decision 10's order.
+
+Labels: (133.33)-(133.37).
 
 ---
 
@@ -54735,7 +55011,9 @@ holds for `lower_blocks` and so for the dictionary route only. `species.W`,
 that route and are refused beside a chemistry block; `combustion` without
 `chemistry` is refused on both. `species.compositionBuoyancy` lowers on both
 routes (§133.14); `species.cp` belongs to the mixture route and is refused
-beside chemistry. The dust model's `combustion.model` `FSC`/`TFC` keys
+beside chemistry. `species.sources`, `species.regions` and a
+`uniformFixedValue` species condition belong to the mixture route too and are
+refused beside chemistry (§133.15). The dust model's `combustion.model` `FSC`/`TFC` keys
 and its `dust` block lower in `src/io/case_dust.rs` instead (§157.7, DST-06). A case without the
 three blocks lowers, serialises and runs exactly as before.
 `docs/schema/case-1.json` is regenerated (§137.2).

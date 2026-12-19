@@ -1164,6 +1164,78 @@
         "T"
       ]
     },
+    "JsonFunction1": {
+      "description": "A Function1 of time for a mass fraction (SPEC-LIT §120.1, §133.15).",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "constant"
+            },
+            "value": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "description": "[[t, v], ...] with t strictly increasing, in seconds.",
+          "type": "object",
+          "properties": {
+            "interpolationScheme": {
+              "description": "Between two points; linear when absent.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/JsonInterpolation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "outOfBounds": {
+              "description": "Past the table's ends; clamp when absent.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/JsonOutOfBounds"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "table"
+            },
+            "values": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "format": "double"
+                },
+                "maxItems": 2,
+                "minItems": 2
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "values"
+          ]
+        }
+      ]
+    },
     "JsonGamg": {
       "description": "A rule's `gamg` block (SPEC-LIT 141.7): the keys of an OpenFOAM GAMG\nentry this solver honours, each optional. OpenFOAM's `mergeLevels` and\n`agglomerator` are not keys here; `deny_unknown_fields` refuses them by\nname with the accepted keys as the menu.",
       "type": "object",
@@ -1627,6 +1699,14 @@
         "massFlow"
       ]
     },
+    "JsonInterpolation": {
+      "description": "A table's rule between two points (SPEC-LIT §120.1).",
+      "type": "string",
+      "enum": [
+        "linear",
+        "step"
+      ]
+    },
     "JsonIsaac": {
       "description": "`output.visualisation.isaac` - SPEC-LIT 117.9's nine keys, `field`\nrequired, the rest optional. Resolved, and every 117.12 refusal raised,\nby [`crate::io::output_plan::OutputPlan::from_json`]; nothing here\nvalidates.",
       "type": "object",
@@ -2037,6 +2117,16 @@
         "grad",
         "laplacian",
         "solvers"
+      ]
+    },
+    "JsonOutOfBounds": {
+      "description": "A table's rule past its ends (SPEC-LIT §120.1).",
+      "type": "string",
+      "enum": [
+        "clamp",
+        "warn",
+        "error",
+        "repeat"
       ]
     },
     "JsonOutput": {
@@ -3364,6 +3454,20 @@
             "$ref": "#/$defs/JsonSpeciesPatch"
           }
         },
+        "regions": {
+          "description": "Initial composition boxes, later entries winning, for a non-reacting case (SPEC-LIT §133.15).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JsonSpeciesRegion"
+          }
+        },
+        "sources": {
+          "description": "Volume sources of a solved member in kg/s over a box of cell centres, for a non-reacting case (SPEC-LIT §133.15).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JsonSpeciesSource"
+          }
+        },
         "thermo": {
           "description": "A CHEMKIN thermo file, relative to the case, read only for the molar\nmass of the members species.W does not state (a non-reacting case,\nSPEC-LIT §133.13). Refused beside a chemistry block, which names its\nown.",
           "type": [
@@ -3394,7 +3498,7 @@
         "Y": {
           "type": "object",
           "additionalProperties": {
-            "$ref": "#/$defs/ScalarBc"
+            "$ref": "#/$defs/SpeciesBc"
           },
           "default": {}
         },
@@ -3405,6 +3509,54 @@
       "additionalProperties": false,
       "required": [
         "match"
+      ]
+    },
+    "JsonSpeciesRegion": {
+      "description": "One `species.regions[]` entry (SPEC-LIT §133.15).",
+      "type": "object",
+      "properties": {
+        "Y": {
+          "description": "name -> mass fraction of a solved member in the box; a solved member not named takes 0, the inert one the remainder.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          },
+          "default": {}
+        },
+        "box": {
+          "description": "The cell-centre box, absolute coordinates, closed on both ends.",
+          "$ref": "#/$defs/JsonBounds"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "box"
+      ]
+    },
+    "JsonSpeciesSource": {
+      "description": "One `species.sources[]` entry (SPEC-LIT §133.15).",
+      "type": "object",
+      "properties": {
+        "box": {
+          "description": "The cell-centre box, absolute coordinates, closed on both ends (as initial.regions, SPEC-LIT 125.8.1).",
+          "$ref": "#/$defs/JsonBounds"
+        },
+        "massFlow": {
+          "description": "kg/s, finite and positive, spread uniformly per volume over the box's cells.",
+          "type": "number",
+          "format": "double"
+        },
+        "species": {
+          "description": "The solved member the mass is made of.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "species",
+        "box",
+        "massFlow"
       ]
     },
     "JsonSpeciesTransport": {
@@ -3889,6 +4041,120 @@
             "type",
             "direction",
             "profile"
+          ]
+        }
+      ]
+    },
+    "SpeciesBc": {
+      "description": "A mass-fraction condition (SPEC-LIT §137.7, §133.15).",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "fixedValue"
+            },
+            "value": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "inletValue": {
+              "type": "number",
+              "format": "double"
+            },
+            "type": {
+              "type": "string",
+              "const": "inletOutlet"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "inletValue"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "zeroGradient"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "SPEC-LIT §120.1's profile of one face coordinate, exactly as on `T`.",
+          "type": "object",
+          "properties": {
+            "direction": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "double"
+              },
+              "maxItems": 3,
+              "minItems": 3
+            },
+            "origin": {
+              "type": "number",
+              "format": "double",
+              "default": 0.0
+            },
+            "profile": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "format": "double"
+                },
+                "maxItems": 2,
+                "minItems": 2
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "fixedProfile"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "direction",
+            "profile"
+          ]
+        },
+        {
+          "description": "SPEC-LIT §120.1's time-varying value, on the non-reacting route only\n(SPEC-LIT §133.15).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "uniformFixedValue"
+            },
+            "uniformValue": {
+              "$ref": "#/$defs/JsonFunction1"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "uniformValue"
           ]
         }
       ]

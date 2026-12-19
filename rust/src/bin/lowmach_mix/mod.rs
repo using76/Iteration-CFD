@@ -24,35 +24,46 @@
 //! library's calls, as `lowmach_chem::Reacting` does with the chemistry
 //! pieces removed.
 //!
-//! Written from SPEC-LIT §19, §54.4, §86, §133.10, §133.11, §133.13 and
-//! §133.14. No GPL-licensed source was consulted.
+//! SPEC-LIT §133.15 (T20-SPC-03) adds `species.sources` ((133.33)-(133.35):
+//! `mdot''' = massFlow/V_box` on the reaction source, its molar change and
+//! the explicit dilution of every other member), `species.regions` (applied
+//! to the raw fields before [`Mixing::new`]), `uniformFixedValue` inlets on
+//! §120.1's timed path with one clock ([`Mixing::advance_boundaries`]),
+//! steady runs, and the solved members in the `.mcr` checkpoint by name
+//! ([`Mixing::restart_fields`], [`Mixing::restore`]).
+//!
+//! Written from SPEC-LIT §19, §54.4, §86, §120.1, §133.10, §133.11, §133.13,
+//! §133.14 and §133.15. No GPL-licensed source was consulted.
 
 use ofgpu::chem::source::SpeciesEnthalpy;
 use ofgpu::device::DevBuf;
 use ofgpu::energy::{Energy, GasMixture, GasState};
 use ofgpu::field::{GpuScalarField, GpuSurfaceScalarField};
 use ofgpu::field_ops::{self, update_inlet_outlet_scalar, FieldKernels};
-use ofgpu::field_setup::harvest_scalar_field;
+use ofgpu::field_setup::{harvest_scalar_field, setup_scalar_field_timed, BcInputs, F1Setup, TimedBcs};
+use ofgpu::function1::{F1Clock, F1Kernels};
 use ofgpu::fv::{self, FvKernels};
-use ofgpu::io::case_chem::{LoweredMixture, MemberCp, MemberMasses};
+use ofgpu::io::case_chem::{LoweredMixture, LoweredSpeciesSource, MemberCp, MemberMasses};
 use ofgpu::io::case_json::LoweredScalarField;
 use ofgpu::io::fields::RawScalarField;
 use ofgpu::io::DivEntry;
+use ofgpu::restart::{RestartData, RestartField};
 use ofgpu::species::{Species, SpeciesCoeffs, SPECIES_BC_NAMES};
 use ofgpu::timescheme::DdtScheme;
 use ofgpu::turbulence::{FlowState, TurbKernels, TurbulenceControls};
 use ofgpu::{Error, Gpu, GpuMesh, HostMesh, Result, Scalar};
 
+use crate::common::{find_restart_field, restart_scalar};
 use crate::lowmach_chem::calculated_seed;
 
-/// The run settings §133.13 refuses with a non-reacting species case, by
-/// name, before a field is set up. `reserved` is every other field the run
-/// may write.
+/// The run settings §133.13 and §133.15 refuse with a non-reacting species
+/// case, by name, before a field is set up. `reserved` is every other field
+/// the run may write or checkpoint.
 pub struct MixRunShape<'a> {
     pub transient: bool,
     pub ddt: DdtScheme,
-    /// `-restartFrom`, `-restartWrite` or an output restart series.
-    pub restart: bool,
+    /// `-sealed`: a closed domain whose `p0` follows its mass (D8).
+    pub sealed: bool,
     /// A motion block or `-rigidBody`.
     pub motion: bool,
     pub reserved: &'a [String],
@@ -62,19 +73,16 @@ fn refused(key: &str, msg: &str) -> Error {
     Error::Refused(format!("{key}: {msg} (SPEC-LIT §133.13)"))
 }
 
-/// §133.13's driver refusals (D1-D4 and D6; D5, non-zero gravity with
-/// members of different molar mass, is retired by §133.14), in this order,
-/// before a field is set up.
+fn refused15(key: &str, msg: &str) -> Error {
+    Error::Refused(format!("{key}: {msg} (SPEC-LIT §133.15)"))
+}
+
+/// §133.13's and §133.15's driver refusals, in this order, before a field
+/// is set up: D2 (a transient ddt other than Euler), D4, D6, D7 and D8. D1
+/// (steady runs) and D3 (checkpoints) are retired by §133.15 and D5 by
+/// §133.14; their numbers stay unused.
 pub fn refuse_settings(mix: &LoweredMixture, shape: &MixRunShape<'_>) -> Result<()> {
-    if !shape.transient {
-        return Err(refused(
-            "species",
-            "a steady run with a non-reacting species case: the mass-weighted species and the \
-             mixture density are run transient only until T20-SPC-03; run it with -endTime and \
-             -deltaT",
-        ));
-    }
-    if shape.ddt != DdtScheme::Euler {
+    if shape.transient && shape.ddt != DdtScheme::Euler {
         return Err(refused(
             "numerics.ddt",
             &format!(
@@ -82,13 +90,6 @@ pub fn refuse_settings(mix: &LoweredMixture, shape: &MixRunShape<'_>) -> Result<
                  one old level, so only Euler is run",
                 shape.ddt
             ),
-        ));
-    }
-    if shape.restart {
-        return Err(refused(
-            "restart",
-            "a checkpoint (-restartFrom, -restartWrite or an output restart series) with a species \
-             case: the .mcr format carries no mass fractions (T20-SPC-03)",
         ));
     }
     if shape.motion {
@@ -102,7 +103,65 @@ pub fn refuse_settings(mix: &LoweredMixture, shape: &MixRunShape<'_>) -> Result<
             return Err(refused("species.names", &format!("\"{n}\" is also the name of a field this run writes")));
         }
     }
+    if !shape.transient && mix.timed {
+        return Err(refused15(
+            "species.patches",
+            "a steady run with a uniformFixedValue table inlet: a steady run has no time for the \
+             table; run it with -endTime and -deltaT, or state a fixedValue",
+        ));
+    }
+    if !shape.transient && shape.sealed && !mix.sources.is_empty() {
+        return Err(refused15(
+            "species.sources",
+            "a steady run on a sealed domain (-sealed) with a volume source: the mass the source \
+             adds has no outlet, so there is no steady state; run it with -endTime and -deltaT, \
+             or open the domain",
+        ));
+    }
     Ok(())
+}
+
+/// The run's time, for the time-varying inlets (SPEC-LIT §120.1, §133.15):
+/// `t_start` the run's `t0` (0, or the checkpoint's time), `dt` the f64 the
+/// driver adds to its clock each step.
+pub struct MixClock<'a> {
+    pub t_start: f64,
+    pub t_end: f64,
+    pub dt: f64,
+    pub case_dir: Option<&'a std::path::Path>,
+}
+
+/// One `species.sources` entry on the device (SPEC-LIT §133.15).
+struct SourceEntry {
+    /// The member, in the solved order.
+    index: usize,
+    /// `[n]`: `mdot'''` on the box's cells, 0 elsewhere, kg/(m3 s).
+    rate: DevBuf<Scalar>,
+    /// (133.35)'s `f_k = (1/W_N)/(1/W_k - 1/W_N)`.
+    factor: Scalar,
+    /// The member's name, `massFlow`, the cell count and `V_box` (banner).
+    name: String,
+    mass_flow: f64,
+    cells: usize,
+    volume: f64,
+}
+
+/// (133.33)-(133.35)'s state, built by [`Mixing::enable_sources`].
+struct SourceState {
+    entries: Vec<SourceEntry>,
+    /// `[n]`: `Σ mdot'''` over the entries.
+    total: DevBuf<Scalar>,
+    /// `[n]`: scratch.
+    work: DevBuf<Scalar>,
+}
+
+/// The members set up on the timed path and their one clock (SPEC-LIT
+/// §120.1, §133.15 decision 4.8).
+struct TimedState {
+    k: F1Kernels,
+    clock: F1Clock,
+    /// `(solved index, its timed patches)`.
+    members: Vec<(usize, TimedBcs)>,
 }
 
 /// SPEC-LIT §133.14 (133.29): the virtual temperature the body force and
@@ -262,12 +321,19 @@ pub struct Mixing<'m> {
     cp: Option<MemberCpState>,
     /// The case's one constant `cp`, J/(kg K) (banner).
     case_cp: Scalar,
+    /// `species.sources` (SPEC-LIT §133.15), built by [`Self::enable_sources`].
+    sources: Option<SourceState>,
+    /// The time-varying inlets (SPEC-LIT §133.15 decision 4.8); `None`
+    /// without a non-empty [`TimedBcs`].
+    timed: Option<TimedState>,
 }
 
 impl<'m> Mixing<'m> {
     /// Build the set: one mass-weighted species equation per solved member,
     /// set up from `raws` (in the solved order), with `D_k` the case's `D`
-    /// or `nu/Sc` and `Sc_t` the case's; the mixture from `masses`.
+    /// or `nu/Sc` and `Sc_t` the case's; the mixture from `masses`. A member
+    /// with a `uniformFixedValue` patch is set up on §120.1's timed path at
+    /// `clock`'s start; the others through `Species::setup_member`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         gpu: &Gpu,
@@ -279,6 +345,7 @@ impl<'m> Mixing<'m> {
         nu: Scalar,
         ctrl: TurbulenceControls,
         conv: DivEntry,
+        clock: &MixClock<'_>,
     ) -> Result<Self> {
         if mix.diffusivity.len() + 1 != mix.names.len() {
             return Err(Error::Config(format!(
@@ -315,9 +382,31 @@ impl<'m> Mixing<'m> {
         }
         // SPEC-LIT 120.15: a member's species boundary conditions are
         // lowered by the set; without one this is setup_scalar_field.
+        // SPEC-LIT §133.15 decision 4.8: a member with a uniformFixedValue
+        // patch takes §120.1's timed setup (no species boundary condition
+        // rides with it on this route); every other member is unchanged.
+        let f1 = F1Setup { t_start: clock.t_start, t_end: clock.t_end, case_dir: clock.case_dir };
+        let mut timed_members = Vec::new();
         for (i, raw) in raws.iter().enumerate() {
-            species.setup_member(gpu, hm, i, raw)?;
+            if raw.boundary.values().any(|p| p.type_name == "uniformFixedValue") {
+                let field = species.get_mut(i).expect("i < n_solved").field_mut();
+                let t = setup_scalar_field_timed(gpu, field, raw, hm, BcInputs::default(), &f1)?;
+                if !t.is_empty() {
+                    timed_members.push((i, t));
+                }
+            } else {
+                species.setup_member(gpu, hm, i, raw)?;
+            }
         }
+        let timed = if timed_members.is_empty() {
+            None
+        } else {
+            Some(TimedState {
+                k: F1Kernels::new(gpu)?,
+                clock: F1Clock::new(gpu, clock.t_start, clock.dt)?,
+                members: timed_members,
+            })
+        };
         species.initialise(gpu)?;
         let fk = FieldKernels::new(gpu)?;
         for i in 0..ns {
@@ -360,6 +449,8 @@ impl<'m> Mixing<'m> {
             tv: None,
             cp: None,
             case_cp: ofgpu::energy::GasProperties::default().cp,
+            sources: None,
+            timed,
         })
     }
 
@@ -403,6 +494,127 @@ impl<'m> Mixing<'m> {
         let z = |len: usize| gpu.upload(&vec![0.0 as Scalar; len.max(1)]);
         self.cp = Some(MemberCpState { enthalpy, cp_c: z(n)?, cp_b: z(nb)?, work_b: z(nb)?, qhd: z(n)?, values });
         energy.sources_mut().use_meters(gpu)
+    }
+
+    /// SPEC-LIT §133.15 (133.33)-(133.35): per entry the rate on its cells
+    /// ([`LoweredSpeciesSource::rates`], uploaded as `Scalar`), the member
+    /// and `f_k = inverse_molar_mass(&[]) / coefficient(k)`, the per-cell
+    /// total `Σ mdot'''` (device adds in file order) and one work buffer;
+    /// then `Species::use_reaction_sources`. Allocates here only (§81). Call
+    /// once, after [`Self::new`], only when sources exist. Refused by name
+    /// (S1): a member whose molar mass is the inert member's; (S2): a box
+    /// that selects no cell.
+    pub fn enable_sources(&mut self, gpu: &Gpu, hm: &HostMesh, sources: &[LoweredSpeciesSource]) -> Result<()> {
+        let n = hm.n_cells;
+        let mut entries = Vec::with_capacity(sources.len());
+        for s in sources {
+            let c = self.mixture.coefficient(s.index);
+            if c == 0.0 {
+                return Err(refused15(
+                    &format!("species.sources[{}]", s.entry),
+                    &format!(
+                        "\"{}\" and the inert member \"{}\" have one molar mass, so (133.35)'s \
+                         (1/W_N)/(1/W_k - 1/W_N) is undefined; name a member of another molar mass",
+                        s.species,
+                        self.species.inert_name()
+                    ),
+                ));
+            }
+            let r = s.rates(hm)?;
+            let mut host = vec![0.0 as Scalar; n.max(1)];
+            for &cell in &r.cells {
+                host[cell] = r.rate as Scalar;
+            }
+            entries.push(SourceEntry {
+                index: s.index,
+                rate: gpu.upload(&host)?,
+                factor: (self.mixture.inverse_molar_mass(&[]) / c) as Scalar,
+                name: s.species.clone(),
+                mass_flow: s.mass_flow,
+                cells: r.cells.len(),
+                volume: r.volume,
+            });
+        }
+        let mut total: DevBuf<Scalar> = gpu.zeros(n.max(1))?;
+        for e in &entries {
+            field_ops::add_field(gpu, &self.fk, &mut total, &e.rate, n)?;
+        }
+        let work = gpu.zeros(n.max(1))?;
+        self.species.use_reaction_sources(gpu)?;
+        self.sources = Some(SourceState { entries, total, work });
+        Ok(())
+    }
+
+    /// SPEC-LIT §133.15 decision 4.8: the clock to the step's new time, then
+    /// each timed member's patches and its boundary values. Call once per
+    /// transient step, right after the driver's `t_phys += dt`. A no-op (no
+    /// launch) without timed members.
+    pub fn advance_boundaries(&mut self, gpu: &Gpu, m: &GpuMesh) -> Result<()> {
+        let Some(t) = self.timed.as_mut() else { return Ok(()) };
+        t.clock.advance(gpu, &t.k)?;
+        for (i, bcs) in &t.members {
+            let f = self.species.get_mut(*i).expect("i < n_solved").field_mut();
+            bcs.apply_scalar(gpu, &t.k, &t.clock, f)?;
+            field_ops::correct_boundary_conditions(gpu, &self.fk, f, m)?;
+        }
+        Ok(())
+    }
+
+    /// SPEC-LIT §133.15 decision 4.10: the solved members as
+    /// `restart_scalar(<name>, f, bf)`, in the solved order.
+    pub fn restart_fields(&self, gpu: &Gpu) -> Result<Vec<RestartField>> {
+        let mut v = Vec::with_capacity(self.species.n_solved());
+        for (i, name) in self.species.names().iter().enumerate() {
+            let y = self.species.get(i).expect("i < n_solved").field();
+            v.push(restart_scalar(name, &gpu.download(&y.f)?, &gpu.download(&y.bf)?));
+        }
+        Ok(v)
+    }
+
+    /// SPEC-LIT §133.15 decision 4.10, in this order: each solved member's
+    /// `f` and `bf` from `rd`; its `inletOutlet` faces switched on `phi` (the
+    /// restored flux, the one [`Self::update_inlet_outlet`] reads);
+    /// `Species::initialise`; the checkpoint's `bf` written again over what
+    /// `initialise` re-derived from the cold start (as the driver's own
+    /// U/p/T restore does); `seed_old_time` per member. Call after `new` and
+    /// before the first `update_density`. Refused by name (S4): a member `rd`
+    /// does not carry.
+    pub fn restore(&mut self, gpu: &Gpu, rd: &RestartData, phi: &GpuSurfaceScalarField) -> Result<()> {
+        for i in 0..self.species.n_solved() {
+            let name = self.species.names()[i].clone();
+            let rf = find_restart_field(rd, &name).map_err(|_| {
+                refused15(
+                    "-restartFrom",
+                    &format!(
+                        "the checkpoint carries no field named \"{name}\": it was written by a run \
+                         without this species set; start this case without -restartFrom"
+                    ),
+                )
+            })?;
+            let f = self.species.get_mut(i).expect("i < n_solved").field_mut();
+            gpu.write(&mut f.f, &crate::common::from_restart_scalars(&rf.internal))?;
+            gpu.write(&mut f.bf, &crate::common::from_restart_scalars(&rf.boundary))?;
+        }
+        self.update_inlet_outlet(gpu, phi)?;
+        self.species.initialise(gpu)?;
+        for i in 0..self.species.n_solved() {
+            let rf = find_restart_field(rd, &self.species.names()[i])?;
+            let bf = crate::common::from_restart_scalars(&rf.boundary);
+            gpu.write(&mut self.species.get_mut(i).expect("i < n_solved").field_mut().bf, &bf)?;
+        }
+        for i in 0..self.species.n_solved() {
+            field_ops::seed_old_time(gpu, &self.fk, self.species.get_mut(i).expect("i < n_solved").field_mut())?;
+        }
+        Ok(())
+    }
+
+    /// Test readout: per solved member `("<name>:b", bf)`.
+    pub fn boundary_snapshot(&self, gpu: &Gpu) -> Result<Vec<(String, Vec<Scalar>)>> {
+        let mut v = Vec::with_capacity(self.species.n_solved());
+        for (i, name) in self.species.names().iter().enumerate() {
+            v.push((format!("{name}:b"), gpu.download(&self.species.get(i).expect("i < n_solved").field().bf)?));
+        }
+        Ok(v)
     }
 
     /// (133.29) from the current `T` and `Y`; a no-op without `T_v`.
@@ -511,8 +723,40 @@ impl<'m> Mixing<'m> {
             fv::sn_grad_flux(gpu, fvk, flux, st.field(), &gamma.f, &gamma.bf, m)?;
             fv::fvc_div_surface(gpu, fvk, &mut net[i], flux, m)?;
         }
+        let Some(src) = self.sources.as_mut() else {
+            let refs: Vec<&DevBuf<Scalar>> = self.net.iter().collect();
+            return gas.set_molar_change(gpu, &refs);
+        };
+        // SPEC-LIT §133.15 (133.34)-(133.35), lowmach_chem's external-source
+        // algebra: `su_k += mdot'''`; `net_k += mdot''' + f_k mdot'''`, so
+        // (133.21)'s molar sum gains `mdot'''/W_k`; then, after the molar
+        // change and never into `net`, the dilution `su_i += -Y_i Σ mdot'''`
+        // with `Y_i` as it stands here.
+        let n = m.n_cells;
+        let ns = self.species.n_solved();
+        for i in 0..ns {
+            let su = self.species.reaction_source_mut(i).expect("enable_sources gave every member su");
+            field_ops::set_field(gpu, &self.fk, su, 0.0 as Scalar, n)?;
+        }
+        for e in &src.entries {
+            let su = self.species.reaction_source_mut(e.index).expect("enable_sources gave every member su");
+            field_ops::add_field(gpu, &self.fk, su, &e.rate, n)?;
+            field_ops::add_field(gpu, &self.fk, &mut self.net[e.index], &e.rate, n)?;
+            field_ops::copy_field(gpu, &self.fk, &mut src.work, &e.rate, n)?;
+            field_ops::scale_field(gpu, &self.fk, &mut src.work, e.factor, n)?;
+            field_ops::add_field(gpu, &self.fk, &mut self.net[e.index], &src.work, n)?;
+        }
         let refs: Vec<&DevBuf<Scalar>> = self.net.iter().collect();
-        gas.set_molar_change(gpu, &refs)
+        gas.set_molar_change(gpu, &refs)?;
+        for i in 0..ns {
+            let y = self.species.get(i).expect("i < n_solved").field();
+            field_ops::copy_field(gpu, &self.fk, &mut src.work, &y.f, n)?;
+            field_ops::multiply_field(gpu, &self.fk, &mut src.work, &src.total, n)?;
+            field_ops::scale_field(gpu, &self.fk, &mut src.work, -1.0 as Scalar, n)?;
+            let su = self.species.reaction_source_mut(i).expect("enable_sources gave every member su");
+            field_ops::add_field(gpu, &self.fk, su, &src.work, n)?;
+        }
+        Ok(())
     }
 
     /// The species equations on the flux the pressure solve made, in
@@ -570,6 +814,11 @@ impl<'m> Mixing<'m> {
                     if SPECIES_BC_NAMES.contains(&spec.type_name.as_str()) {
                         dst.neighbour_patch.clone_from(&spec.neighbour_patch);
                     }
+                    // SPEC-LIT §133.15: a form-5 table writes back as its
+                    // sub-dictionary (`types_only` keeps `extra` already).
+                    if dst.dicts.is_empty() {
+                        dst.dicts.clone_from(&spec.dicts);
+                    }
                 }
             }
             harvest_scalar_field(gpu, &mut r, self.species.get(i).expect("i < n_solved").field(), hm)?;
@@ -604,7 +853,7 @@ impl<'m> Mixing<'m> {
                 )
             }
         };
-        format!(
+        let mut line = format!(
             "non-reacting mixture (SPEC-LIT §133.13): {} solved species + inert {}, mass-weighted \
              (§86), D_k from {} to {} m2/s, Sc_t {}, {buoyancy}, {cp}",
             self.species.n_solved(),
@@ -612,7 +861,22 @@ impl<'m> Mixing<'m> {
             self.d.iter().fold(Scalar::INFINITY, |a, &b| a.min(b)),
             self.d.iter().fold(0.0 as Scalar, |a, &b| a.max(b)),
             self.sct,
-        )
+        );
+        // SPEC-LIT §133.15: a clause only with the new state, so a case
+        // without it prints the line above byte for byte.
+        if let Some(src) = &self.sources {
+            let v: Vec<String> = src
+                .entries
+                .iter()
+                .map(|e| format!("{} {} kg/s over {} cells ({} m3)", e.name, e.mass_flow, e.cells, e.volume))
+                .collect();
+            line.push_str(&format!(", volume sources {} (SPEC-LIT §133.15)", v.join("; ")));
+        }
+        if let Some(t) = &self.timed {
+            let v: Vec<&str> = t.members.iter().map(|(i, _)| self.species.names()[*i].as_str()).collect();
+            line.push_str(&format!(", time-varying inlets on {} (§120.1, §133.15)", v.join(", ")));
+        }
+        line
     }
 }
 

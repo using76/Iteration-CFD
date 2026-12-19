@@ -29,13 +29,16 @@
 //! [`lower_species_route`] lowers it onto a [`LoweredMixture`] (each member's
 //! molar mass through `species.W` or `species.thermo`, each solved member's
 //! `D` or `Sc`), which only `ofgpu-lowmach` runs. `species.compositionBuoyancy`
-//! (both routes) and `species.cp` (the mixture route) are SPEC-LIT §133.14's.
+//! (both routes) and `species.cp` (the mixture route) are SPEC-LIT §133.14's;
+//! `species.sources`, `species.regions` and a `uniformFixedValue` mass-fraction
+//! condition (the mixture route, refused beside chemistry) are §133.15's.
 //!
 //! Written from:
 //!   ofgpu SPEC-LIT.md §137.2 - the three tables and their refusals
 //!   ofgpu SPEC-LIT.md §137.7 - the as-built rules of this file
 //!   ofgpu SPEC-LIT.md §133.13 - the non-reacting mixture route
 //!   ofgpu SPEC-LIT.md §133.14 - composition buoyancy and per-member cp
+//!   ofgpu SPEC-LIT.md §133.15 - volume sources, initial regions, timed inlets
 //!   ofgpu SPEC-LIT.md §134.1-§134.4 - the closures' keys and the
 //!     combinations refused against `MixingRate` (`src/models/coupled.rs`)
 //!   ofgpu SPEC-LIT.md §128, §129, §132.8, §133.4, §19 - the thermo set, the
@@ -57,13 +60,14 @@ use crate::chem::thermo::{ElementTable, ThermoSet, P_ATM};
 use crate::error::{Error, Result};
 use crate::io::case_json::{
     check_fixed_profile_scalar, patch_class, resolve_patch_rule, scalar_fixed_profile_spec,
-    JsonPatchRule, LoweredScalarField, PatchPresetKind, ScalarBc, TurbulenceKind,
+    JsonPatchRule, LoweredScalarField, PatchPresetKind, TurbulenceKind,
 };
 use crate::io::dict::FoamDict;
 use crate::io::fields::PatchFieldSpec;
 use crate::io::regex::Regex;
 use crate::models::coupled::MixingRate;
 use crate::models::registry::RasModel;
+use crate::types::GeomPoint;
 use crate::Scalar;
 
 /// The dictionary route's files inside a case directory.
@@ -120,6 +124,12 @@ pub struct JsonSpecies {
     /// beside a chemistry block, whose thermo gives each member's cp(T).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cp: BTreeMap<String, f64>,
+    /// Volume sources of a solved member in kg/s over a box of cell centres, for a non-reacting case (SPEC-LIT §133.15).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<JsonSpeciesSource>,
+    /// Initial composition boxes, later entries winning, for a non-reacting case (SPEC-LIT §133.15).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<JsonSpeciesRegion>,
 }
 
 /// `species.transport`.
@@ -154,7 +164,97 @@ pub struct JsonSpeciesPatch {
     #[serde(rename = "match")]
     pub pattern: String,
     #[serde(rename = "Y", default)]
-    pub y: BTreeMap<String, ScalarBc>,
+    pub y: BTreeMap<String, SpeciesBc>,
+}
+
+/// A mass-fraction condition (SPEC-LIT §137.7, §133.15).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum SpeciesBc {
+    FixedValue {
+        value: f64,
+    },
+    InletOutlet {
+        #[serde(rename = "inletValue")]
+        inlet_value: f64,
+    },
+    ZeroGradient {},
+    /// SPEC-LIT §120.1's profile of one face coordinate, exactly as on `T`.
+    FixedProfile {
+        direction: [f64; 3],
+        #[serde(default)]
+        origin: f64,
+        profile: Vec<[f64; 2]>,
+    },
+    /// SPEC-LIT §120.1's time-varying value, on the non-reacting route only
+    /// (SPEC-LIT §133.15).
+    UniformFixedValue {
+        #[serde(rename = "uniformValue")]
+        uniform_value: JsonFunction1,
+    },
+}
+
+/// A Function1 of time for a mass fraction (SPEC-LIT §120.1, §133.15).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
+pub enum JsonFunction1 {
+    Constant {
+        value: f64,
+    },
+    /// [[t, v], ...] with t strictly increasing, in seconds.
+    Table {
+        values: Vec<[f64; 2]>,
+        /// Past the table's ends; clamp when absent.
+        #[serde(rename = "outOfBounds", default, skip_serializing_if = "Option::is_none")]
+        out_of_bounds: Option<JsonOutOfBounds>,
+        /// Between two points; linear when absent.
+        #[serde(rename = "interpolationScheme", default, skip_serializing_if = "Option::is_none")]
+        interpolation_scheme: Option<JsonInterpolation>,
+    },
+}
+
+/// A table's rule past its ends (SPEC-LIT §120.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum JsonOutOfBounds {
+    Clamp,
+    Warn,
+    Error,
+    Repeat,
+}
+
+/// A table's rule between two points (SPEC-LIT §120.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum JsonInterpolation {
+    Linear,
+    Step,
+}
+
+/// One `species.sources[]` entry (SPEC-LIT §133.15).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JsonSpeciesSource {
+    /// The solved member the mass is made of.
+    pub species: String,
+    /// The cell-centre box, absolute coordinates, closed on both ends (as initial.regions, SPEC-LIT 125.8.1).
+    #[serde(rename = "box")]
+    pub bounds: crate::io::case_json::JsonBounds,
+    /// kg/s, finite and positive, spread uniformly per volume over the box's cells.
+    #[serde(rename = "massFlow")]
+    pub mass_flow: f64,
+}
+
+/// One `species.regions[]` entry (SPEC-LIT §133.15).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JsonSpeciesRegion {
+    /// The cell-centre box, absolute coordinates, closed on both ends.
+    #[serde(rename = "box")]
+    pub bounds: crate::io::case_json::JsonBounds,
+    /// name -> mass fraction of a solved member in the box; a solved member not named takes 0, the inert one the remainder.
+    #[serde(rename = "Y", default)]
+    pub y: BTreeMap<String, f64>,
 }
 
 /// The `chemistry` block (SPEC-LIT §137.2).
@@ -433,6 +533,80 @@ pub struct LoweredMixture {
     pub composition_buoyancy: bool,
     /// species.cp as stated (validated, every member), J/(kg K); empty when not stated.
     pub cp: BTreeMap<String, f64>,
+    /// species.sources, validated, in file order (SPEC-LIT §133.15).
+    pub sources: Vec<LoweredSpeciesSource>,
+    /// species.regions, validated, in file order (SPEC-LIT §133.15).
+    pub regions: Vec<LoweredSpeciesRegion>,
+    /// Some species patch is a uniformFixedValue `table` (SPEC-LIT §133.15, D7).
+    pub timed: bool,
+}
+
+/// One `species.sources[]` entry, lowered (SPEC-LIT §133.15).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoweredSpeciesSource {
+    /// Position in species.sources (names the key in refusals).
+    pub entry: usize,
+    pub species: String,
+    /// In the solved order (names without the inert, case order).
+    pub index: usize,
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+    /// kg/s.
+    pub mass_flow: f64,
+}
+
+/// (133.33) on one mesh: the selected cells, `V_box` and `mdot'''`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SourceRates {
+    pub cells: Vec<usize>,
+    /// m3, `Σ V_c` in f64.
+    pub volume: f64,
+    /// kg/(m3 s), `mass_flow / volume`.
+    pub rate: f64,
+}
+
+impl LoweredSpeciesSource {
+    /// (133.33): the cells by [`cells_in_box`], `V_box` summed in f64 from
+    /// `f64::from(hm.v[c])`, the rate in f64. Refused (key
+    /// `species.sources[<entry>].box`, SPEC-LIT §133.15): no cell selected.
+    pub fn rates(&self, hm: &crate::mesh::HostMesh) -> Result<SourceRates> {
+        let cells = cells_in_box(hm, &self.min, &self.max);
+        if cells.is_empty() {
+            return Err(refused(
+                &format!("species.sources[{}].box", self.entry),
+                &format!(
+                    "{:?} to {:?} selects no cell centre of this mesh, so the {} kg/s would go \
+                     nowhere (SPEC-LIT §133.15)",
+                    self.min, self.max, self.mass_flow
+                ),
+            ));
+        }
+        let volume: f64 = cells.iter().map(|&c| f64::from(hm.v[c])).sum();
+        Ok(SourceRates { rate: self.mass_flow / volume, volume, cells })
+    }
+}
+
+/// One `species.regions[]` entry, lowered (SPEC-LIT §133.15).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoweredSpeciesRegion {
+    pub entry: usize,
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+    /// Solved order; an unstated member 0.0.
+    pub y: Vec<f64>,
+}
+
+/// SPEC-LIT §125.8.1's selection, shared by sources and regions: the cells
+/// whose absolute centre `hm.origin + hm.c[c]` (f64) lies in `[min, max]`,
+/// closed on both ends, ascending.
+pub fn cells_in_box(hm: &crate::mesh::HostMesh, min: &[f64; 3], max: &[f64; 3]) -> Vec<usize> {
+    (0..hm.n_cells)
+        .filter(|&c| {
+            let x = hm.origin + hm.c[c].to_dvec3();
+            let xr = [x.x, x.y, x.z];
+            (0..3).all(|k| min[k] <= xr[k] && xr[k] <= max[k])
+        })
+        .collect()
 }
 
 /// Every member's W in kg/mol, in the shape `GasMixture::new` takes.
@@ -599,6 +773,10 @@ pub fn lower_blocks(
             "stated with physics.compressible; compressible reacting flow is out of scope \
              (docs/17 section 2), and ofgpu-lowmach carries the reacting case",
         ));
+    }
+    // SPEC-LIT §133.15 (R24-R26): before any species field is built.
+    if chemistry.is_some() {
+        refuse_mixture_only_keys(sp)?;
     }
     let species = lower_species(sp, boundary)?;
     let Some(ch) = chemistry else {
@@ -848,6 +1026,13 @@ fn lower_mixture(sp: &JsonSpecies, boundary: Option<(&[String], &[JsonPatchRule]
     };
     let cp = member_cp_map(sp)?;
     let fields = species_fields(sp, &inert, boundary)?;
+    let sources = lower_sources(sp, &inert)?;
+    let regions = lower_regions(sp, &inert)?;
+    let timed = sp.patches.iter().any(|r| {
+        r.y.values().any(|bc| {
+            matches!(bc, SpeciesBc::UniformFixedValue { uniform_value: JsonFunction1::Table { .. } })
+        })
+    });
     Ok(LoweredMixture {
         names: names.clone(),
         inert,
@@ -858,10 +1043,193 @@ fn lower_mixture(sp: &JsonSpecies, boundary: Option<(&[String], &[JsonPatchRule]
         fields,
         composition_buoyancy: sp.composition_buoyancy.unwrap_or(true),
         cp,
+        sources,
+        regions,
+        timed,
     })
 }
 
+/// R30/R35: every bound finite and `min <= max` per axis.
+fn check_box(key: &str, b: &crate::io::case_json::JsonBounds) -> Result<()> {
+    let finite = b.min.iter().chain(&b.max).all(|v| v.is_finite());
+    if !finite || (0..3).any(|k| b.min[k] > b.max[k]) {
+        return Err(refused(
+            key,
+            &format!(
+                "min {:?} max {:?} is not a box: every bound finite and min <= max on each axis \
+                 (SPEC-LIT §133.15)",
+                b.min, b.max
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// SPEC-LIT §133.15 (R27-R30): `species.sources`, in file order.
+fn lower_sources(sp: &JsonSpecies, inert: &str) -> Result<Vec<LoweredSpeciesSource>> {
+    let solved: Vec<&String> = sp.names.iter().filter(|n| *n != inert).collect();
+    let mut out = Vec::with_capacity(sp.sources.len());
+    for (i, s) in sp.sources.iter().enumerate() {
+        let key = format!("species.sources[{i}].species");
+        if !sp.names.contains(&s.species) {
+            return Err(refused(
+                &key,
+                &format!("\"{}\" is not one of species.names {:?} (SPEC-LIT §133.15)", s.species, sp.names),
+            ));
+        }
+        if s.species == inert {
+            return Err(refused(
+                &key,
+                &format!(
+                    "\"{}\" is the inert member, closed by 1 - sum; a source adds a solved member \
+                     (SPEC-LIT §133.15)",
+                    s.species
+                ),
+            ));
+        }
+        if !(s.mass_flow.is_finite() && s.mass_flow > 0.0) {
+            return Err(refused(
+                &format!("species.sources[{i}].massFlow"),
+                &format!(
+                    "{} is not a finite number above zero; a source adds kg/s of a pure member, \
+                     and a sink would also remove the other members' mass (SPEC-LIT §133.15)",
+                    s.mass_flow
+                ),
+            ));
+        }
+        check_box(&format!("species.sources[{i}].box"), &s.bounds)?;
+        let index = solved.iter().position(|n| **n == s.species).expect("a solved member");
+        out.push(LoweredSpeciesSource {
+            entry: i,
+            species: s.species.clone(),
+            index,
+            min: s.bounds.min,
+            max: s.bounds.max,
+            mass_flow: s.mass_flow,
+        });
+    }
+    Ok(out)
+}
+
+/// SPEC-LIT §133.15 (R31-R35): `species.regions`, in file order.
+fn lower_regions(sp: &JsonSpecies, inert: &str) -> Result<Vec<LoweredSpeciesRegion>> {
+    let solved: Vec<&String> = sp.names.iter().filter(|n| *n != inert).collect();
+    let mut out = Vec::with_capacity(sp.regions.len());
+    for (i, r) in sp.regions.iter().enumerate() {
+        let mut sum = 0.0f64;
+        for (n, &v) in &r.y {
+            let key = format!("species.regions[{i}].Y.{n}");
+            if !sp.names.contains(n) {
+                return Err(refused(
+                    &key,
+                    &format!("\"{n}\" is not one of species.names {:?} (SPEC-LIT §133.15)", sp.names),
+                ));
+            }
+            if n == inert {
+                return Err(refused(
+                    &key,
+                    &format!(
+                        "\"{n}\" is the inert member; a region states the solved members and the \
+                         inert takes the remainder (SPEC-LIT §133.15)"
+                    ),
+                ));
+            }
+            if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
+                return Err(refused(&key, &format!("{v} is not a mass fraction in [0, 1] (SPEC-LIT §133.15)")));
+            }
+            sum += v;
+        }
+        if sum > 1.0 {
+            return Err(refused(
+                &format!("species.regions[{i}].Y"),
+                &format!(
+                    "the stated members sum to {sum}, so the inert \"{inert}\" would be negative \
+                     (SPEC-LIT §133.15)"
+                ),
+            ));
+        }
+        check_box(&format!("species.regions[{i}].box"), &r.bounds)?;
+        out.push(LoweredSpeciesRegion {
+            entry: i,
+            min: r.bounds.min,
+            max: r.bounds.max,
+            y: solved.iter().map(|n| r.y.get(*n).copied().unwrap_or(0.0)).collect(),
+        });
+    }
+    Ok(out)
+}
+
+/// SPEC-LIT §133.15 (R24-R26): the mixture route's sources, regions and
+/// time-varying inlets beside a chemistry block, before any field is built.
+fn refuse_mixture_only_keys(sp: &JsonSpecies) -> Result<()> {
+    const WHY: &str = "belongs to the non-reacting route (no chemistry block); the reacting \
+                       route's split step owns its own time and reactor state, so it is refused \
+                       here rather than read and ignored (SPEC-LIT §133.15)";
+    if !sp.sources.is_empty() {
+        return Err(refused("species.sources", &format!("stated beside a chemistry block: a volume source {WHY}")));
+    }
+    if !sp.regions.is_empty() {
+        return Err(refused("species.regions", &format!("stated beside a chemistry block: an initial region {WHY}")));
+    }
+    for (r, rule) in sp.patches.iter().enumerate() {
+        for (n, bc) in &rule.y {
+            if matches!(bc, SpeciesBc::UniformFixedValue { .. }) {
+                return Err(refused(
+                    &format!("species.patches[{r}].Y.{n}"),
+                    &format!("uniformFixedValue beside a chemistry block: a time-varying inlet {WHY}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl LoweredMixture {
+    /// Every region in file order onto `raws` (solved order, per-cell
+    /// internal of length `n_cells`): each selected cell's internal is
+    /// `y[m] as Scalar` for every solved `m`. Returns each region's cell
+    /// count. Refused (SPEC-LIT §133.15): a region that selects no cell
+    /// (`species.regions[<entry>].box`); `raws` not one per solved member
+    /// (`species.regions`).
+    pub fn apply_regions(
+        &self,
+        hm: &crate::mesh::HostMesh,
+        raws: &mut [crate::io::fields::RawScalarField],
+    ) -> Result<Vec<usize>> {
+        let ns = self.names.len() - 1;
+        if raws.len() != ns || raws.iter().any(|r| r.internal.len() != hm.n_cells) {
+            return Err(refused(
+                "species.regions",
+                &format!(
+                    "{} per-cell fields for {ns} solved members on {} cells (SPEC-LIT §133.15)",
+                    raws.len(),
+                    hm.n_cells
+                ),
+            ));
+        }
+        let mut counts = Vec::with_capacity(self.regions.len());
+        for r in &self.regions {
+            let cells = cells_in_box(hm, &r.min, &r.max);
+            if cells.is_empty() {
+                return Err(refused(
+                    &format!("species.regions[{}].box", r.entry),
+                    &format!(
+                        "{:?} to {:?} selects no cell centre of this mesh, a composition the run \
+                         would never see (SPEC-LIT §125.8.1, §133.15)",
+                        r.min, r.max
+                    ),
+                ));
+            }
+            for (raw, &y) in raws.iter_mut().zip(&r.y) {
+                for &c in &cells {
+                    raw.internal[c] = y as Scalar;
+                }
+            }
+            counts.push(cells.len());
+        }
+        Ok(counts)
+    }
+
     /// `None` without species.cp; else the solved members in [`Self::names`]
     /// order without the inert, and the inert (SPEC-LIT §133.14).
     pub fn member_cp(&self) -> Option<MemberCp> {
@@ -1083,28 +1451,26 @@ fn species_fields(
                     ));
                 }
                 match bc {
-                    ScalarBc::FixedValue { value } => {
+                    SpeciesBc::FixedValue { value } => {
                         fraction(&key, *value)?;
                     }
-                    ScalarBc::InletOutlet { inlet_value } => {
+                    SpeciesBc::InletOutlet { inlet_value } => {
                         fraction(&key, *inlet_value)?;
                     }
-                    ScalarBc::ZeroGradient {} => {}
+                    SpeciesBc::ZeroGradient {} => {}
                     // SPEC-LIT §120.1's `fixedProfile`: the dictionary route's
                     // shape check, then this route's `fraction` on every value -
                     // a profile's values are mass fractions on the faces.
-                    ScalarBc::FixedProfile { direction, profile, .. } => {
+                    SpeciesBc::FixedProfile { direction, profile, .. } => {
                         check_fixed_profile_scalar(&key, direction, profile)?;
                         for &[_, v] in profile {
                             fraction(&key, v)?;
                         }
                     }
-                    _ => {
-                        return Err(refused(
-                            &key,
-                            "a temperature condition; a mass fraction takes fixedValue, \
-                             inletOutlet or zeroGradient",
-                        ))
+                    // SPEC-LIT §133.15 (R36); the reacting route refused it
+                    // above (R26).
+                    SpeciesBc::UniformFixedValue { uniform_value } => {
+                        check_function1(&format!("{key}.uniformValue"), uniform_value)?;
                     }
                 }
             }
@@ -1145,7 +1511,7 @@ fn species_fields(
 /// One solved species' condition on one patch: the first matching
 /// `species.patches` rule's, else the patch kind's default.
 fn species_spec(
-    own: Option<&ScalarBc>,
+    own: Option<&SpeciesBc>,
     kind: PatchPresetKind,
     y0: f64,
     name: &str,
@@ -1154,12 +1520,12 @@ fn species_spec(
     let spec = |t: &str| PatchFieldSpec { type_name: t.to_string(), ..PatchFieldSpec::default() };
     if let Some(bc) = own {
         return Ok(match bc {
-            ScalarBc::FixedValue { value } => {
+            SpeciesBc::FixedValue { value } => {
                 let mut s = spec("fixedValue");
                 s.value = vec![*value as Scalar];
                 s
             }
-            ScalarBc::InletOutlet { inlet_value } => {
+            SpeciesBc::InletOutlet { inlet_value } => {
                 let mut s = spec("inletOutlet");
                 s.inlet_value = vec![*inlet_value as Scalar];
                 s.value = vec![*inlet_value as Scalar];
@@ -1167,10 +1533,16 @@ fn species_spec(
             }
             // SPEC-LIT §120.1: the same `PatchFieldSpec` `T` lowers to - the
             // catch-all's `zeroGradient` must not swallow it.
-            ScalarBc::FixedProfile { direction, origin, profile } => {
+            SpeciesBc::FixedProfile { direction, origin, profile } => {
                 scalar_fixed_profile_spec(direction, *origin, profile)
             }
-            _ => spec("zeroGradient"),
+            SpeciesBc::ZeroGradient {} => spec("zeroGradient"),
+            // SPEC-LIT §133.15 decision 4.7: §120.1's own entry forms.
+            SpeciesBc::UniformFixedValue { uniform_value } => {
+                let mut s = spec("uniformFixedValue");
+                function1_entry(uniform_value, &mut s);
+                s
+            }
         });
     }
     match kind {
@@ -1192,6 +1564,76 @@ fn species_spec(
             "species.patches",
             &format!("patch \"{patch}\" is a compressible preset, and a species case is not compressible"),
         )),
+    }
+}
+
+/// SPEC-LIT §133.15 (R36): a mass fraction's Function1 - a `constant` or
+/// every table value a fraction; a table with at least one point, finite
+/// times strictly increasing; `repeat` with at least two points.
+fn check_function1(key: &str, f: &JsonFunction1) -> Result<()> {
+    let bad = |msg: String| Err(refused(key, &format!("{msg} (SPEC-LIT §120.1, §133.15)")));
+    match f {
+        JsonFunction1::Constant { value } => {
+            if !(value.is_finite() && (0.0..=1.0).contains(value)) {
+                return bad(format!("constant {value} is not a mass fraction in [0, 1]"));
+            }
+        }
+        JsonFunction1::Table { values, out_of_bounds, .. } => {
+            if values.is_empty() {
+                return bad("a table with no point".to_string());
+            }
+            for (j, &[t, v]) in values.iter().enumerate() {
+                if !t.is_finite() {
+                    return bad(format!("point {j}: the time {t} is not finite"));
+                }
+                if j > 0 && t <= values[j - 1][0] {
+                    return bad(format!("point {j}: the time {t} is not above the previous {}", values[j - 1][0]));
+                }
+                if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
+                    return bad(format!("point {j}: {v} is not a mass fraction in [0, 1]"));
+                }
+            }
+            if *out_of_bounds == Some(JsonOutOfBounds::Repeat) && values.len() < 2 {
+                return bad("outOfBounds repeat needs at least two points (a period)".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// SPEC-LIT §133.15 decision 4.7: a [`JsonFunction1`] as §120.1's own entry
+/// on `s` - `constant v` (form 2) or `table ((t v) ...)` (form 3) in
+/// `extra["uniformValue"]` for a constant or a linear/clamp table, else the
+/// form-5 sub-dictionary in `dicts["uniformValue"]`. Every number with `{}`.
+fn function1_entry(f: &JsonFunction1, s: &mut PatchFieldSpec) {
+    match f {
+        JsonFunction1::Constant { value } => {
+            s.extra.insert("uniformValue".to_string(), format!("constant {value}"));
+        }
+        JsonFunction1::Table { values, out_of_bounds, interpolation_scheme } => {
+            let pts: Vec<String> = values.iter().map(|[t, v]| format!("({t} {v})")).collect();
+            let list = format!("({})", pts.join(" "));
+            let oob = out_of_bounds.unwrap_or(JsonOutOfBounds::Clamp);
+            let interp = interpolation_scheme.unwrap_or(JsonInterpolation::Linear);
+            if oob == JsonOutOfBounds::Clamp && interp == JsonInterpolation::Linear {
+                s.extra.insert("uniformValue".to_string(), format!("table {list}"));
+            } else {
+                let o = match oob {
+                    JsonOutOfBounds::Clamp => "clamp",
+                    JsonOutOfBounds::Warn => "warn",
+                    JsonOutOfBounds::Error => "error",
+                    JsonOutOfBounds::Repeat => "repeat",
+                };
+                let i = match interp {
+                    JsonInterpolation::Linear => "linear",
+                    JsonInterpolation::Step => "step",
+                };
+                s.dicts.insert(
+                    "uniformValue".to_string(),
+                    format!("type table; values {list}; outOfBounds {o}; interpolationScheme {i};"),
+                );
+            }
+        }
     }
 }
 
@@ -1967,7 +2409,14 @@ mod tests {
         let pat = |y: &str| SP.replace(r#""H2O": { "type": "zeroGradient" }"#, y);
         refuses(lb(&pat(r#""H2O": { "type": "zeroGradient" }, "AR": { "type": "zeroGradient" }"#), CH, "", mix), "species.patches[0].Y.AR");
         refuses(lb(&pat(r#""H2O": { "type": "zeroGradient" }, "N2": { "type": "zeroGradient" }"#), CH, "", mix), "species.patches[0].Y.N2");
-        refuses(lb(&pat(r#""H2O": { "type": "fixedFluxTemperature", "q": 1.0 }"#), CH, "", mix), "species.patches[0].Y.H2O");
+        {
+            // SPEC-LIT §133.15 decision 4.7: a temperature condition is not a
+            // SpeciesBc, so the reader refuses it, naming the accepted types.
+            let e = serde_json::from_str::<JsonSpecies>(&pat(r#""H2O": { "type": "fixedFluxTemperature", "q": 1.0 }"#))
+                .expect_err("a temperature condition on Y is a parse error")
+                .to_string();
+            assert!(e.contains("fixedFluxTemperature") && e.contains("uniformFixedValue"), "{e}");
+        }
         refuses(lb(&pat(r#""H2O": { "type": "fixedValue", "value": -0.1 }"#), CH, "", mix), "species.patches[0].Y.H2O");
         refuses(lb(&pat(r#""X": { "type": "zeroGradient" }"#), CH, "", mix), "species.patches[0].Y.X");
         refuses(lb(&SP.replace(r#", "H2O": { "type": "zeroGradient" }"#, ""), CH, "", mix), "\"H2O\" on it");
@@ -2307,5 +2756,222 @@ mod tests {
         refuses14(mixed2(inert, r#""inert": "AIR", "cp": { "NH3": -1.0, "AIR": 1006 },"#), "species.cp.NH3");
         refuses14(mixed2(inert, r#""inert": "AIR", "cp": { "NH3": 2.0934, "AIR": 1006 },"#), "kJ");
         refuses14(mixed2(inert, r#""inert": "AIR", "cp": { "NH3": 2093.4, "AIR": 50000 },"#), "species.cp.AIR");
+    }
+
+    // ======================================================================
+    //  SPEC-LIT §133.15: sources, regions and time-varying inlets
+    // ======================================================================
+
+    /// [`MIX`]'s `initial` entry, after which §133.15's keys are spliced.
+    const MIX_INITIAL: &str = r#""initial": { "NH3": 0.1, "H2O": 0.0 },"#;
+
+    /// [`MIX`] with `extra` spliced after its `initial` and its `patches`
+    /// replaced by `patches`, lowered through the JSONC route.
+    fn mixed15(extra: &str, patches: Option<&str>) -> Result<LoweredCase> {
+        let mut text = MIX.replace(MIX_INITIAL, &format!("{MIX_INITIAL} {extra}"));
+        if let Some(p) = patches {
+            let at = text.find(r#""patches""#).expect("MIX has patches");
+            text = format!("{}\"patches\": {p} }}", &text[..at]);
+        }
+        lower(&format!(",{text}"))
+    }
+
+    /// A refusal naming `key` and §133.15.
+    fn refuses15<T>(r: Result<T>, key: &str) {
+        match r {
+            Err(Error::Refused(m)) => {
+                assert!(m.contains(key) && m.contains("133.15"), "the refusal does not name {key} and 133.15: {m}")
+            }
+            Err(e) => panic!("{key}: expected a refusal, got {e:?}"),
+            Ok(_) => panic!("{key}: expected a refusal, got Ok"),
+        }
+    }
+
+    const SOURCES15: &str = r#""sources": [
+            { "species": "NH3", "box": { "min": [0.0, 0.0, 0.0], "max": [0.5, 1.0, 1.0] }, "massFlow": 1.0e-3 },
+            { "species": "NH3", "box": { "min": [0.25, 0.0, 0.0], "max": [0.75, 0.5, 1.0] }, "massFlow": 2.5e-4 } ],
+        "regions": [
+            { "box": { "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0] }, "Y": { "NH3": 0.25, "H2O": 0.125 } },
+            { "box": { "min": [0.5, 0.0, 0.0], "max": [1.0, 0.5, 0.5] }, "Y": { "H2O": 0.5 } } ],"#;
+
+    const TIMED15: &str = r#"[ { "match": "inlet", "Y": {
+            "NH3": { "type": "uniformFixedValue", "uniformValue": { "type": "constant", "value": 0.25 } },
+            "H2O": { "type": "uniformFixedValue", "uniformValue": { "type": "table", "values": [[0, 0], [1, 0.5], [2, 0.25]] } } } },
+          { "match": "outlet", "Y": {
+            "NH3": { "type": "uniformFixedValue", "uniformValue": { "type": "table", "values": [[0, 0], [1, 0.5], [2, 0.25]],
+                     "outOfBounds": "repeat", "interpolationScheme": "step" } } } } ]"#;
+
+    /// SPEC-LIT §133.15 L1 `case_chem_sources_regions_and_timed_inlets_lower`:
+    /// every lowered field bit for bit, the three `PatchFieldSpec`s exactly,
+    /// and §120.1's own reader evaluating each bitwise at eight times.
+    #[test]
+    fn case_chem_sources_regions_and_timed_inlets_lower() {
+        let x = mixed15(SOURCES15, Some(TIMED15)).expect("the §133.15 mixture lowers").mixture.expect("a mixture");
+        assert_eq!(
+            x.sources,
+            vec![
+                LoweredSpeciesSource { entry: 0, species: "NH3".into(), index: 0, min: [0.0; 3], max: [0.5, 1.0, 1.0], mass_flow: 1.0e-3 },
+                LoweredSpeciesSource { entry: 1, species: "NH3".into(), index: 0, min: [0.25, 0.0, 0.0], max: [0.75, 0.5, 1.0], mass_flow: 2.5e-4 },
+            ]
+        );
+        assert_eq!(x.sources[1].mass_flow.to_bits(), 2.5e-4f64.to_bits());
+        assert_eq!(
+            x.regions,
+            vec![
+                LoweredSpeciesRegion { entry: 0, min: [0.0; 3], max: [1.0; 3], y: vec![0.25, 0.125] },
+                LoweredSpeciesRegion { entry: 1, min: [0.5, 0.0, 0.0], max: [1.0, 0.5, 0.5], y: vec![0.0, 0.5] },
+            ]
+        );
+        assert!(x.timed, "a table inlet makes the case timed");
+        let constant_only = r#"[ { "match": "inlet", "Y": {
+            "NH3": { "type": "uniformFixedValue", "uniformValue": { "type": "constant", "value": 0.25 } },
+            "H2O": { "type": "zeroGradient" } } } ]"#;
+        assert!(!mixed15("", Some(constant_only)).unwrap().mixture.unwrap().timed, "a constant is not timed");
+        let (nh3, h2o) = (&x.fields[0].boundary, &x.fields[1].boundary);
+        let c = &nh3["inlet"];
+        assert_eq!(c.type_name, "uniformFixedValue");
+        assert_eq!(c.extra["uniformValue"], "constant 0.25");
+        let lin = &h2o["inlet"];
+        assert_eq!(lin.extra["uniformValue"], "table ((0 0) (1 0.5) (2 0.25))");
+        assert!(lin.dicts.is_empty());
+        let rep = &nh3["outlet"];
+        assert_eq!(
+            rep.dicts["uniformValue"],
+            "type table; values ((0 0) (1 0.5) (2 0.25)); outOfBounds repeat; interpolationScheme step;"
+        );
+        assert!(!rep.extra.contains_key("uniformValue"));
+        let f1 = |s: &PatchFieldSpec| {
+            crate::function1::F1::parse(&crate::function1::patch_entries(s, "s").unwrap(), "uniformValue", 1, "s", None)
+                .unwrap()
+                .expect("an entry")
+        };
+        let ts = [-0.5, 0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 2.75];
+        let lin_want: [f64; 8] = [0.0, 0.0, 0.125, 0.25, 0.5, 0.375, 0.25, 0.25];
+        let rep_want: [f64; 8] = [0.5, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0];
+        let (fc, fl, fr) = (f1(c), f1(lin), f1(rep));
+        for (i, &t) in ts.iter().enumerate() {
+            assert_eq!(fc.eval(t)[0].to_bits(), 0.25f64.to_bits(), "constant at {t}");
+            assert_eq!(fl.eval(t)[0].to_bits(), lin_want[i].to_bits(), "linear/clamp at {t}: {}", fl.eval(t)[0]);
+            assert_eq!(fr.eval(t)[0].to_bits(), rep_want[i].to_bits(), "step/repeat at {t}: {}", fr.eval(t)[0]);
+        }
+        // The reacting route lowers the same species block without the keys
+        // as before: the new keys serialise away when empty.
+        let spj: JsonSpecies = serde_json::from_str(SP).unwrap();
+        let text = serde_json::to_string(&spj).unwrap();
+        assert!(!text.contains("sources") && !text.contains("regions"), "{text}");
+        let r = lb(SP, CH, "", Some(MixingKind::Epsilon)).unwrap().unwrap();
+        assert_eq!(r.species.fields[0].boundary["inlet"].type_name, "fixedValue");
+        assert_eq!(r.species.fields[2].boundary["inlet"].type_name, "zeroGradient");
+        assert_eq!(r, lb(&text, CH, "", Some(MixingKind::Epsilon)).unwrap().unwrap(), "a serde round trip lowers equal");
+    }
+
+    /// SPEC-LIT §133.15 L2 `case_chem_sources_regions_and_timed_inlets_refusals`:
+    /// R24-R36, each naming its key and §133.15.
+    #[test]
+    fn case_chem_sources_regions_and_timed_inlets_refusals() {
+        let mix = Some(MixingKind::Epsilon);
+        let inert = r#""inert": "N2","#;
+        let src = r#""sources": [ { "species": "H2", "box": { "min": [0,0,0], "max": [1,1,1] }, "massFlow": 1e-3 } ],"#;
+        let reg = r#""regions": [ { "box": { "min": [0,0,0], "max": [1,1,1] }, "Y": { "H2": 0.1 } } ],"#;
+        // R24-R26 beside a chemistry block.
+        refuses15(lb(&SP.replace(inert, &format!("{inert} {src}")), CH, "", mix), "species.sources");
+        refuses15(lb(&SP.replace(inert, &format!("{inert} {reg}")), CH, "", mix), "species.regions");
+        let ufv = r#""H2O": { "type": "uniformFixedValue", "uniformValue": { "type": "constant", "value": 0.1 } }"#;
+        refuses15(lb(&SP.replace(r#""H2O": { "type": "zeroGradient" }"#, ufv), CH, "", mix), "species.patches[0].Y.H2O");
+        // R27-R30: species.sources.
+        let s = |sp: &str, b: &str, m: &str| {
+            format!(r#""sources": [ {{ "species": "{sp}", "box": {b}, "massFlow": {m} }} ],"#)
+        };
+        let b = r#"{ "min": [0,0,0], "max": [1,1,1] }"#;
+        refuses15(mixed15(&s("XE", b, "1e-3"), None), "species.sources[0].species");
+        refuses15(mixed15(&s("AIR", b, "1e-3"), None), "species.sources[0].species");
+        refuses15(mixed15(&s("NH3", b, "0"), None), "species.sources[0].massFlow");
+        refuses15(mixed15(&s("NH3", b, "-1e-3"), None), "species.sources[0].massFlow");
+        refuses15(mixed15(&s("NH3", r#"{ "min": [0.5,0,0], "max": [0.4,1,1] }"#, "1e-3"), None), "species.sources[0].box");
+        // JSON carries no non-finite number; the check itself, directly.
+        let nan = crate::io::case_json::JsonBounds { min: [0.0, f64::NAN, 0.0], max: [1.0; 3] };
+        refuses15(check_box("species.sources[0].box", &nan), "species.sources[0].box");
+        // R31-R35: species.regions.
+        let r = |y: &str, b: &str| format!(r#""regions": [ {{ "box": {b}, "Y": {y} }} ],"#);
+        refuses15(mixed15(&r(r#"{ "XE": 0.1 }"#, b), None), "species.regions[0].Y.XE");
+        refuses15(mixed15(&r(r#"{ "AIR": 0.1 }"#, b), None), "species.regions[0].Y.AIR");
+        refuses15(mixed15(&r(r#"{ "NH3": 1.5 }"#, b), None), "species.regions[0].Y.NH3");
+        refuses15(mixed15(&r(r#"{ "NH3": 0.6, "H2O": 0.5 }"#, b), None), "species.regions[0].Y");
+        refuses15(mixed15(&r(r#"{ "NH3": 0.1 }"#, r#"{ "min": [0,0,0], "max": [1,-1,1] }"#), None), "species.regions[0].box");
+        // R36: the Function1.
+        let p = |f: &str| {
+            format!(
+                r#"[ {{ "match": "inlet", "Y": {{ "NH3": {{ "type": "uniformFixedValue", "uniformValue": {f} }},
+                   "H2O": {{ "type": "zeroGradient" }} }} }} ]"#
+            )
+        };
+        let key = "species.patches[0].Y.NH3.uniformValue";
+        for f in [
+            r#"{ "type": "constant", "value": 1.5 }"#,
+            r#"{ "type": "table", "values": [] }"#,
+            r#"{ "type": "table", "values": [[0, 0.1], [0, 0.2]] }"#,
+            r#"{ "type": "table", "values": [[0, 0.1], [1, -0.2]] }"#,
+            r#"{ "type": "table", "values": [[0, 0.1]], "outOfBounds": "repeat" }"#,
+        ] {
+            refuses15(mixed15("", Some(&p(f))), key);
+        }
+        let inf = JsonFunction1::Table { values: vec![[0.0, 0.1], [f64::INFINITY, 0.2]], out_of_bounds: None, interpolation_scheme: None };
+        refuses15(check_function1(key, &inf), key);
+        mixed15("", Some(&p(r#"{ "type": "table", "values": [[0, 0.1]] }"#))).expect("one point is a constant table");
+    }
+
+    /// SPEC-LIT §133.15 L3 `species_boxes_select_by_cell_centre`: §125.8.1's
+    /// selection on a 10 x 1 x 1 mesh, (133.33)'s rate, and the regions.
+    #[test]
+    fn species_boxes_select_by_cell_centre() {
+        let text = case_text(&format!(",{MIX}"))
+            .replace(r#""max": [1,1,1]"#, r#""max": [1, 0.01, 0.01]"#)
+            .replace(r#""cells": [4, 2, 2]"#, r#""cells": [10, 1, 1]"#);
+        let l = read_case_jsonc_str(&text, "boxTest").and_then(|c| c.lower()).expect("the box case lowers");
+        let hm = l.build_host_mesh().expect("the duct meshes");
+        assert_eq!(hm.n_cells, 10);
+        let yz = ([-1.0, -1.0], [1.0, 1.0]);
+        let bx = |x0: f64, x1: f64| ([x0, yz.0[0], yz.0[1]], [x1, yz.1[0], yz.1[1]]);
+        let (a, b) = bx(0.2, 0.4);
+        assert_eq!(cells_in_box(&hm, &a, &b), vec![2, 3]);
+        // Closed on both ends: a box from cell 2's centre to cell 3's, as
+        // `cells_in_box` forms them (the stored centre, in f64), selects both
+        // (in the single build the centre 0.35 is an f32 number, not 0.35).
+        let centre = |c: usize| (hm.origin + hm.c[c].to_dvec3()).x;
+        let (a2, b2) = bx(centre(2), centre(3));
+        assert_eq!(cells_in_box(&hm, &a2, &b2), vec![2, 3], "closed on both ends");
+        let s = LoweredSpeciesSource { entry: 0, species: "NH3".into(), index: 0, min: a, max: b, mass_flow: 1e-3 };
+        let r = s.rates(&hm).expect("two cells");
+        let v: f64 = [2usize, 3].iter().map(|&c| f64::from(hm.v[c])).sum();
+        assert_eq!(r.cells, vec![2, 3]);
+        assert_eq!(r.volume.to_bits(), v.to_bits());
+        // The nominal values to the storage's precision (cell volumes are
+        // `Scalar`).
+        let rel = if cfg!(feature = "single") { 1e-6 } else { 1e-12 };
+        assert!((r.volume - 2e-5).abs() <= rel * 2e-5, "V_box {}", r.volume);
+        assert!((r.rate - 50.0).abs() <= rel * 50.0, "rate {}", r.rate);
+        let total: f64 = r.cells.iter().map(|&c| r.rate * f64::from(hm.v[c])).sum();
+        assert!((total - 1e-3).abs() <= 1e-15 * 1e-3, "Σ rate V = {total}");
+        let (a3, b3) = bx(1.5, 2.0);
+        let far = LoweredSpeciesSource { min: a3, max: b3, ..s.clone() };
+        refuses15(far.rates(&hm), "species.sources[0].box");
+
+        let mut x = l.mixture.clone().expect("a mixture");
+        let (r0a, r0b) = bx(0.1, 0.5);
+        let (r1a, r1b) = bx(0.3, 0.5);
+        x.regions = vec![
+            LoweredSpeciesRegion { entry: 0, min: r0a, max: r0b, y: vec![0.4, 0.1] },
+            LoweredSpeciesRegion { entry: 1, min: r1a, max: r1b, y: vec![0.2, 0.0] },
+        ];
+        let mut raws: Vec<_> = x.fields.iter().map(|f| f.to_raw(hm.n_cells)).collect();
+        let counts = x.apply_regions(&hm, &mut raws).expect("both regions select");
+        assert_eq!(counts, vec![4, 2]);
+        let want_nh3: Vec<Scalar> = [0.1f64, 0.4, 0.4, 0.2, 0.2, 0.1, 0.1, 0.1, 0.1, 0.1].iter().map(|&v| v as Scalar).collect();
+        let want_h2o: Vec<Scalar> = [0.0f64, 0.1, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0].iter().map(|&v| v as Scalar).collect();
+        assert_eq!(raws[0].internal, want_nh3, "cells 1-2 (0.4, 0.1), 3-4 (0.2, 0.0), the rest untouched");
+        assert_eq!(raws[1].internal, want_h2o);
+        let (ea, eb) = bx(2.0, 3.0);
+        x.regions = vec![LoweredSpeciesRegion { entry: 0, min: ea, max: eb, y: vec![0.1, 0.0] }];
+        refuses15(x.apply_regions(&hm, &mut raws), "species.regions[0].box");
     }
 }

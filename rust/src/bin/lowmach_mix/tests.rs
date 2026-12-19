@@ -130,16 +130,26 @@ fn state(end: &crate::RunEnd, name: &str) -> Vec<f64> {
 /// the Dirichlet inlet face at half a cell, zero-gradient outflow, solved
 /// by the Thomas algorithm, `steps` steps from `Y = 0`.
 fn twin(n: usize, len: f64, u: f64, d: f64, dt: f64, steps: usize) -> Vec<f64> {
+    twin_with(n, len, u, d, dt, steps, |_| 1.0)
+}
+
+/// [`twin`] with the inlet value `g(t_{n+1})` (SPEC-LIT §133.15, implicit
+/// Euler's time), the clock adding `f64::from(dt as Scalar)` per step as the
+/// driver's `t_phys` does. `g = 1` is [`twin`] bit for bit.
+fn twin_with(n: usize, len: f64, u: f64, d: f64, dt: f64, steps: usize, g: impl Fn(f64) -> f64) -> Vec<f64> {
     let dx = len / n as f64;
     let mut y = vec![0.0f64; n];
+    let mut t = 0.0f64;
     for _ in 0..steps {
+        t += f64::from(dt as ofgpu::Scalar);
+        let yin = g(t);
         let (mut a, mut b, mut c, mut r) = (vec![0.0; n], vec![0.0; n], vec![0.0; n], vec![0.0; n]);
         for i in 0..n {
             let mut diag = dx / dt;
             let mut rhs = dx / dt * y[i];
             if i == 0 {
                 diag += 2.0 * d / dx;
-                rhs += u + 2.0 * d / dx;
+                rhs += (u + 2.0 * d / dx) * yin;
             } else {
                 diag += d / dx;
                 a[i] = -(u + d / dx);
@@ -347,20 +357,61 @@ fn mixture_refusals_name_the_setting() {
         return;
     }
     let base = duct_case(NH3_AIR, "[0, 0, 0]", 0.02, 0.01);
-    let refuse = |tag: &str, text: &str, args: &[&str], key: &str| {
+    let refuse_in = |tag: &str, text: &str, args: &[&str], key: &str, sec: &str| {
         let path = write_mix_case(tag, text);
         let err = run_case(&path, args).map(drop).expect_err("must be refused").to_string();
-        assert!(err.contains(key) && err.contains("133.13"), "{tag}: {err}");
-        println!("  [133.13] {tag}: refused: {err}");
+        assert!(err.contains(key) && err.contains(sec), "{tag}: {err}");
+        println!("  [{sec}] {tag}: refused: {err}");
     };
+    let refuse = |tag: &str, text: &str, args: &[&str], key: &str| refuse_in(tag, text, args, key, "133.13");
+    let refuse15 = |tag: &str, text: &str, args: &[&str], key: &str| refuse_in(tag, text, args, key, "133.15");
     let tr = ["-endTime", "0.02", "-deltaT", "0.01"];
     let steady = base
         .replace(r#""ddt": "Euler""#, r#""ddt": "steadyState""#)
         .replace(r#"{ "kind": "PIMPLE", "correctors": 2 }"#, r#"{ "kind": "SIMPLE" }"#);
-    refuse("steady", &steady, &["-iters", "3"], "species");
+    // D1 is retired by §133.15: a steady run runs.
+    let end = run_case(&write_mix_case("steady", &steady), &["-iters", "2"]).expect("a steady mixture runs (§133.15)");
+    assert_eq!(end.steps, 2);
     refuse("backward", &base.replace(r#""ddt": "Euler""#, r#""ddt": "backward""#), &tr, "numerics.ddt");
-    refuse("restart", &base, &["-endTime", "0.02", "-deltaT", "0.01", "-restartWrite", "2"], "restart");
+    // D3 is retired by §133.15: a checkpoint run writes restart.mcr.
+    let path = write_mix_case("restart", &base);
+    let end = run_case(&path, &["-endTime", "0.02", "-deltaT", "0.01", "-restartWrite", "2"])
+        .expect("a mixture checkpoint run runs (§133.15)");
+    assert_eq!(end.steps, 2);
+    assert!(path.with_file_name("case_jsonc").join("restart.mcr").exists(), "no restart.mcr");
     refuse("named", &base.replace("NH3", "nut"), &tr, "species.names");
+    refuse("named_phi", &base.replace("NH3", "phi"), &tr, "species.names");
+    // D7: a steady run with a table inlet.
+    let table = r#"{ "type": "uniformFixedValue", "uniformValue": { "type": "table", "values": [[0, 0.3], [1, 0.3]] } }"#;
+    let fixed03 = r#"{ "type": "fixedValue", "value": 0.3 }"#;
+    refuse15("d7", &steady.replace(fixed03, table), &["-iters", "2"], "species.patches");
+    // D8: a steady run on a sealed domain with a source.
+    let src = |sp: &str, min: &str, max: &str| {
+        format!(r#""initial": {{ "{sp}": 0.0 }}, "sources": [ {{ "species": "{sp}", "box": {{ "min": {min}, "max": {max} }}, "massFlow": 1e-6 }} ],"#)
+    };
+    let whole = ("[-1, -1, -1]", "[2, 1, 1]");
+    let nh3_src = steady.replace(r#""initial": { "NH3": 0.3 },"#, &src("NH3", whole.0, whole.1));
+    refuse15("d8", &nh3_src, &["-iters", "2", "-sealed"], "species.sources");
+    // S1: a source member with the inert member's W.
+    let tracer = duct_case(TRACER, "[0, 0, 0]", 0.02, 0.01);
+    refuse15("s1", &tracer.replace(r#""initial": { "TRACER": 0.0 },"#, &src("TRACER", whole.0, whole.1)), &tr, "species.sources[0]");
+    // S2, S3: a box that selects no cell.
+    let tr_src = base.replace(r#""initial": { "NH3": 0.3 },"#, &src("NH3", "[5, 5, 5]", "[6, 6, 6]"));
+    refuse15("s2", &tr_src, &tr, "species.sources[0].box");
+    let far_region = r#""initial": { "NH3": 0.3 }, "regions": [ { "box": { "min": [5, 5, 5], "max": [6, 6, 6] }, "Y": { "NH3": 0.1 } } ],"#;
+    refuse15("s3", &base.replace(r#""initial": { "NH3": 0.3 },"#, far_region), &tr, "species.regions[0].box");
+    // S4: a checkpoint written without the species set.
+    let bare = duct_case("", "[0, 0, 0]", 0.02, 0.01).replace(",\n  \n}", "\n}");
+    let bare_path = write_mix_case("s4_bare", &bare);
+    run_case(&bare_path, &["-endTime", "0.01", "-deltaT", "0.01", "-restartWrite", "1"]).expect("the species-free duct runs");
+    let mcr = bare_path.with_file_name("case_jsonc").join("restart.mcr").to_string_lossy().to_string();
+    let path = write_mix_case("s4", &base);
+    let err = run_case(&path, &["-restartFrom", mcr.as_str(), "-endTime", "0.02", "-deltaT", "0.01"])
+        .map(drop)
+        .expect_err("S4 must be refused")
+        .to_string();
+    assert!(err.contains("-restartFrom") && err.contains("NH3") && err.contains("133.15"), "s4: {err}");
+    println!("  [133.15] s4: refused: {err}");
     // An NH3 duct runs under gravity (SPEC-LIT §133.14 retired D5).
     let path = write_mix_case("nh3g", &duct_case(NH3_AIR, "[0, 0, -9.81]", 0.02, 0.01));
     let end = run_case(&path, &tr).expect("an NH3 duct runs under gravity");
@@ -887,4 +938,580 @@ fn cold_ammonia_mixes_by_its_own_cp() {
     assert!(meter.is_finite() && meter > 0.0, "(a) the enthalpy-diffusion meter is {meter:e}");
     let tol = if single { 2.0e-3 } else { 1.0e-9 };
     assert!(d_cb <= tol, "(b) equal cp moved T by {d_cb:.3e} K");
+}
+
+// ==========================================================================
+//  SPEC-LIT §133.15: sources, regions, timed inlets, steady runs, restarts
+//  (T20-SPC-03)
+// ==========================================================================
+
+/// The numerics of the §133.15 fixtures: PCG + DIC for `p` (PBiCGStab +
+/// DIC broke down on an NH3 duct's `p` in T11), `tol()`, `relTol` 0,
+/// bounded upwind `T` and `Yi`; steady is SIMPLE with relaxation U 0.7,
+/// p 0.3, T 1, Yi 1, transient PIMPLE with every relaxation 1.
+fn numerics_pcg(steady: bool) -> String {
+    let tol = tol();
+    let (algo, ddt, relax) = if steady {
+        (r#"{ "kind": "SIMPLE" }"#, "steadyState", r#"{ "U": 0.7, "p": 0.3, "T": 1.0, "Yi": 1.0 }"#)
+    } else {
+        (r#"{ "kind": "PIMPLE", "correctors": 2 }"#, "Euler", r#"{ "U": 1.0, "p": 1.0, "T": 1.0, "Yi": 1.0 }"#)
+    };
+    format!(
+        r#""numerics": {{
+    "algorithm": {algo},
+    "ddt": "{ddt}",
+    "div": {{ "default": "Gauss upwind", "div(phi,U)": "Gauss upwind", "div(phi,T)": "bounded Gauss upwind", "div(phi,Yi)": "bounded Gauss upwind" }},
+    "grad": "Gauss linear",
+    "laplacian": {{ "snGrad": "corrected", "nonOrthogonalCorrectors": 0 }},
+    "relaxation": {relax},
+    "solvers": [
+      {{ "match": "p", "solver": "PCG", "preconditioner": "DIC", "tolerance": {tol:e}, "relTol": 0.0, "maxIter": 1000 }},
+      {{ "match": "U", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": {tol:e}, "relTol": 0.0, "maxIter": 1000 }},
+      {{ "match": "T", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": {tol:e}, "relTol": 0.0, "maxIter": 1000 }},
+      {{ "match": "Yi", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": {tol:e}, "relTol": 0.0, "maxIter": 1000 }}
+    ]
+  }}"#
+    )
+}
+
+/// An `n x 1 x 1` duct over 1 m x 0.01 m x 0.01 m, symmetric sides, `T`
+/// 300 K, gravity 0: `inlet` `Some(u)` makes `xmin` an inlet at `u` m/s
+/// (`T` 300), `None` a wall at rest; `xmax` is open (`p` 0, `T`
+/// inletOutlet 300). `species` is the block's JSON (may be empty).
+fn source_duct_case(species: &str, n: usize, inlet: Option<f64>, numerics: &str) -> String {
+    let (xmin, u0) = match inlet {
+        Some(u) => (
+            format!(
+                r#"{{ "match": "inlet", "kind": "inlet", "U": {{ "type": "fixedValue", "value": [{u}, 0, 0] }},
+      "p": {{ "type": "zeroGradient" }}, "T": {{ "type": "fixedValue", "value": 300.0 }} }}"#
+            ),
+            u,
+        ),
+        None => (
+            r#"{ "match": "inlet", "kind": "wall", "U": { "type": "fixedValue", "value": [0, 0, 0] },
+      "p": { "type": "zeroGradient" }, "T": { "type": "zeroGradient" } }"#
+                .to_string(),
+            0.0,
+        ),
+    };
+    format!(
+        r#"{{
+  "name": "sourceDuct",
+  "mesh": {{
+    "kind": "cartesian",
+    "bounds": {{ "min": [0, 0, 0], "max": [1.0, 0.01, 0.01] }},
+    "cells": [{n}, 1, 1],
+    "boundaries": {{ "xmin": "inlet", "xmax": "outlet", "ymin": "sideA", "ymax": "sideB", "zmin": "sideC", "zmax": "sideD" }}
+  }},
+  "physics": {{
+    "gravity": [0, 0, 0],
+    "fluid": {{ "nu": 1.5e-5, "Pr": 0.71, "Prt": 0.85, "TRef": 300.0 }},
+    "buoyancy": "densityRatio"
+  }},
+  "patches": [
+    {xmin},
+    {{ "match": "outlet", "kind": "open", "U": {{ "type": "zeroGradient" }},
+      "p": {{ "type": "fixedValue", "value": 0.0 }}, "T": {{ "type": "inletOutlet", "inletValue": 300.0 }} }},
+    {{ "match": "side.*", "kind": "symmetry" }}
+  ],
+  "initial": {{ "U": [{u0}, 0, 0], "T": 300.0, "p": 0.0 }},
+  {numerics},
+  "run": {{ "endTime": 1.0, "deltaT": 0.01 }}{species}
+}}"#
+    )
+}
+
+/// The NH3/AIR block of the source ducts (`D_NH3` 2e-5, NH3 initial 0)
+/// with `patches` and `extra` (e.g. `"sources": [...]`) spliced in.
+fn nh3_block(patches: &str, extra: &str) -> String {
+    format!(
+        r#",
+  "species": {{ "names": ["NH3", "AIR"], "inert": "AIR",
+    "W": {{ "NH3": 0.017031, "AIR": 0.0289647 }},
+    "transport": {{ "D": {{ "NH3": 2.0e-5 }} }},
+    "initial": {{ "NH3": 0.0 }},
+    "patches": [{patches}]{extra} }}"#
+    )
+}
+
+/// One `species.sources` entry of `m` kg/s of `sp` over x in `[x0, x1]`,
+/// y and z enclosing the duct.
+fn source_entry(sp: &str, x0: f64, x1: f64, m: f64) -> String {
+    format!(r#"{{ "species": "{sp}", "box": {{ "min": [{x0}, -1, -1], "max": [{x1}, 1, 1] }}, "massFlow": {m:e} }}"#)
+}
+
+/// Every boundary face's flux summed, in f64 (wall and symmetry faces
+/// carry 0), from `RunEnd::snapshot`'s `phiB`.
+fn outflow(end: &crate::RunEnd) -> f64 {
+    field_of(&end.snapshot, "phiB").iter().sum()
+}
+
+/// The max of `|a - b|` over two arrays.
+fn max_diff(a: &[f64], b: &[f64]) -> f64 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).fold(0.0f64, |m, (x, y)| m.max((x - y).abs()))
+}
+
+/// S1/S2's forward-Euler twin of a source over the whole open duct at rest
+/// (DERIVED from the code: the bounded mass-weighted Euler row with `rho` and
+/// `rho°` both `EOS(Y^n)` and the explicit dilution).
+fn source_twin(dt: f64, steps: usize, m3: f64) -> f64 {
+    let mut y = 0.0f64;
+    for _ in 0..steps {
+        let rho = P0 / (R_U * 300.0 * (y / W_NH3 + (1.0 - y) / W_AIR));
+        y += dt * m3 * (1.0 - y) / rho;
+    }
+    y
+}
+
+/// **SPEC-LIT §133.15, S1** ((133.33)-(133.37)). A source of 1e-5 kg/s of
+/// NH3 over the whole of a 20-cell open duct at rest (`mdot'''` 0.1
+/// kg/(m3 s)), to t = 1 s at dt 0.02 and 0.01: (a) `Y` uniform; (b) the
+/// forward-Euler twin; (c) (133.36) with a first-order error; (d) `T`
+/// stays 300 K; (e) the closure; (f) (133.37)'s outflow.
+#[test]
+fn a_uniform_source_fills_an_open_duct() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let single = cfg!(feature = "single");
+    let block = nh3_block("", &format!(r#", "sources": [ {} ]"#, source_entry("NH3", -1.0, 2.0, 1.0e-5)));
+    let text = source_duct_case(&block, 20, None, &numerics_pcg(false));
+    let exact = 0.08377901680204669f64;
+    let mut errs = Vec::new();
+    for (dt, want) in [(0.02f64, 0.08380410557658272f64), (0.01, 0.0837915652235842)] {
+        let dts = format!("{dt}");
+        let end = run_snap(&write_mix_case(&format!("s1_{dt}"), &text), &["-endTime", "1", "-deltaT", &dts, "-check", "100"])
+            .expect("the source duct runs");
+        let steps = (1.0 / dt).round() as usize;
+        assert_eq!(end.steps, steps);
+        let y = state(&end, "NH3");
+        let air = state(&end, "AIR");
+        let t = state(&end, "T");
+        let (lo, hi) = y.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
+        let tw = source_twin(f64::from(dt as ofgpu::Scalar), steps, 0.1);
+        let dev = y.iter().fold(0.0f64, |m, v| m.max((v - tw).abs()));
+        let t_dev = t.iter().fold(0.0f64, |m, v| m.max((v - 300.0).abs()));
+        let sum = y.iter().zip(&air).fold(0.0f64, |m, (a, b)| m.max((a + b - 1.0).abs()));
+        let phi = outflow(&end);
+        let phi_want = 1.4454353721938934e-5;
+        let phi_rel = (phi - phi_want).abs() / phi_want;
+        let e = hi - exact;
+        errs.push(e);
+        println!(
+            "  [133.15] S1 dt {dt}: Y [{lo:.15e}, {hi:.15e}] (twin {tw:.15e}, values.py {want:.15e}), \
+             |Y - twin| {dev:.3e}, e(dt) {e:.4e}, max|T - 300| {t_dev:.3e}, closure {sum:.3e}, \
+             sum phiB {phi:.10e} (rel {phi_rel:.3e})"
+        );
+        let (u_tol, tw_tol, t_tol, s_tol, p_tol) =
+            if single { (1e-7, 2e-6, 2e-3, 3e-8, 1e-5) } else { (1e-14, 1e-11, 1e-9, 1e-15, 1e-9) };
+        // A miss proceeds (house rule): printed MISSED with its value; f64
+        // asserts every row, the single build prints its misses.
+        let gate = |ok: bool, msg: String| {
+            if !ok {
+                println!("  [133.15] S1 dt {dt} MISSED: {msg}");
+                assert!(single, "{msg}");
+            }
+        };
+        gate(hi - lo <= u_tol, format!("(a) Y is not uniform: max - min {:.3e} > {u_tol:e}", hi - lo));
+        gate(dev <= tw_tol, format!("(b) |Y - twin| {dev:.3e} > {tw_tol:e}"));
+        gate(t_dev <= t_tol, format!("(d) max|T - 300| {t_dev:.3e} > {t_tol:e}"));
+        gate(sum <= s_tol, format!("(e) closure {sum:.3e} > {s_tol:e}"));
+        gate(phi_rel <= p_tol, format!("(f) sum phiB {phi:e} vs {phi_want:e}: rel {phi_rel:.3e} > {p_tol:e}"));
+    }
+    let ratio = errs[0] / errs[1];
+    println!("  [133.15] S1 (c) e(0.02)/e(0.01) = {ratio:.5} (values.py 1.99936)");
+    if !single {
+        assert!((1.9..=2.1).contains(&ratio), "(c) the error ratio {ratio} is not first order");
+    }
+}
+
+/// **SPEC-LIT §133.15, S2** ((133.34)). S1's duct at dt 0.02 to t = 1 s with
+/// three members NH3, CO2 (initial 0.2), AIR: (a) the dilution invariant
+/// `Y_CO2/(1 - Y_NH3) = 0.2` in every cell; (b) S1's outflow (it depends on
+/// `W_NH3` only); (c) `Y_NH3 > 0.07`.
+#[test]
+fn a_source_dilutes_every_other_member() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let single = cfg!(feature = "single");
+    let block = format!(
+        r#",
+  "species": {{ "names": ["NH3", "CO2", "AIR"], "inert": "AIR",
+    "W": {{ "NH3": 0.017031, "CO2": 0.044009, "AIR": 0.0289647 }},
+    "transport": {{ "D": {{ "NH3": 2.0e-5, "CO2": 2.0e-5 }} }},
+    "initial": {{ "NH3": 0.0, "CO2": 0.2 }},
+    "sources": [ {} ] }}"#,
+        source_entry("NH3", -1.0, 2.0, 1.0e-5)
+    );
+    let text = source_duct_case(&block, 20, None, &numerics_pcg(false));
+    let end = run_snap(&write_mix_case("s2", &text), &["-endTime", "1", "-deltaT", "0.02", "-check", "100"])
+        .expect("the three-member source duct runs");
+    assert_eq!(end.steps, 50);
+    let (yn, yc) = (state(&end, "NH3"), state(&end, "CO2"));
+    let inv = yn.iter().zip(&yc).fold(0.0f64, |m, (n, c)| m.max((c / (1.0 - n) - 0.2).abs()));
+    let phi = outflow(&end);
+    let phi_rel = (phi - 1.4454353721938934e-5).abs() / 1.4454353721938934e-5;
+    println!(
+        "  [133.15] S2 Y_NH3 {:.12e} Y_CO2 {:.12e} (values.py 0.0785 / 0.1843), max|Y_CO2/(1 - Y_NH3) - 0.2| {inv:.3e}, \
+         sum phiB rel {phi_rel:.3e}",
+        yn[0], yc[0]
+    );
+    let (i_tol, p_tol) = if single { (1e-6, 1e-5) } else { (1e-12, 1e-9) };
+    assert!(inv <= i_tol, "(a) the dilution invariant is off by {inv:.3e}");
+    assert!(phi_rel <= p_tol, "(b) sum phiB rel {phi_rel:.3e}");
+    assert!(yn.iter().all(|v| *v > 0.07), "(c) Y_NH3 {} is not above 0.07", yn[0]);
+}
+
+/// **SPEC-LIT §133.15, I1.** `species.regions` in [`duct_case`]'s duct
+/// (100 cells): `[0.2, 0.4]` NH3 0.5 then `[0.3, 0.35]` NH3 0.25, the later
+/// winning; one step of 1e-8 s.
+#[test]
+fn species_regions_start_where_they_say() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let block = r#""species": { "names": ["NH3", "AIR"], "inert": "AIR",
+    "W": { "NH3": 0.017031, "AIR": 0.0289647 },
+    "transport": { "D": { "NH3": 2.0e-5 } },
+    "initial": { "NH3": 0.0 },
+    "regions": [ { "box": { "min": [0.2, -1, -1], "max": [0.4, 1, 1] }, "Y": { "NH3": 0.5 } },
+                 { "box": { "min": [0.3, -1, -1], "max": [0.35, 1, 1] }, "Y": { "NH3": 0.25 } } ],
+    "patches": [ { "match": "inlet", "Y": { "NH3": { "type": "fixedValue", "value": 0.0 } } } ] }"#;
+    let path = write_mix_case("i1", &duct_case(block, "[0, 0, 0]", 1e-8, 1e-8));
+    let end = run_case(&path, &["-endTime", "1e-8", "-deltaT", "1e-8", "-check", "1"]).expect("the region duct runs");
+    assert_eq!(end.steps, 1);
+    let y = state(&end, "NH3");
+    let (mut n25, mut n50, mut worst) = (0, 0, 0.0f64);
+    for (c, v) in y.iter().enumerate() {
+        let x = (c as f64 + 0.5) * 0.01;
+        let want = if (0.3..=0.35).contains(&x) {
+            n25 += 1;
+            0.25
+        } else if (0.2..=0.4).contains(&x) {
+            n50 += 1;
+            0.5
+        } else {
+            0.0
+        };
+        worst = worst.max((v - want).abs());
+    }
+    println!("  [133.15] I1 {n25} cells at 0.25, {n50} at 0.5, max|Y - want| {worst:.3e}");
+    assert_eq!((n25, n50), (5, 15));
+    assert!(worst <= 1e-6, "a region did not start where it says: {worst:.3e}");
+}
+
+/// One member's boundary readout (`<name>:b`) of `RunEnd::snapshot`.
+fn boundary_of(end: &crate::RunEnd, name: &str) -> Vec<f64> {
+    field_of(&end.snapshot, &format!("{name}:b"))
+}
+
+/// **SPEC-LIT §133.15, F1** (§120.1's timed path). T1's tracer duct with the
+/// inlet `uniformFixedValue` table `[[0, 0], [1, 1]]`, 50 steps of 0.01 s:
+/// (a) the inlet face holds the run's end time; (b) every cell against
+/// [`twin_with`] at `g(t) = min(t, 1)`.
+#[test]
+fn a_timed_inlet_follows_its_table() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let single = cfg!(feature = "single");
+    let timed = TRACER.replace(
+        r#"{ "type": "fixedValue", "value": 1.0 }"#,
+        r#"{ "type": "uniformFixedValue", "uniformValue": { "type": "table", "values": [[0, 0], [1, 1]] } }"#,
+    );
+    assert_ne!(timed, TRACER);
+    let path = write_mix_case("f1", &duct_case(&timed, "[0, 0, 0]", 0.5, 0.01));
+    let end = run_snap(&path, &["-endTime", "0.5", "-deltaT", "0.01", "-check", "50"]).expect("the timed duct runs");
+    assert_eq!(end.steps, 50);
+    let t: f64 = (0..50).fold(0.0f64, |a, _| a + f64::from(0.01 as ofgpu::Scalar));
+    let b = boundary_of(&end, "TRACER");
+    let face = b[0];
+    let (ulps, a_ok) = if single {
+        let want = t as f32;
+        let d = (face as f32).to_bits().abs_diff(want.to_bits());
+        (u64::from(d), d <= 1)
+    } else {
+        let d = face.to_bits().abs_diff(t.to_bits());
+        (d, d <= 4)
+    };
+    let y = state(&end, "TRACER");
+    let tw = twin_with(100, 1.0, 0.1, 0.01, 0.01, 50, |s| s.min(1.0));
+    let dev = max_diff(&y, &tw);
+    println!("  [133.15] F1 (a) inlet face {face:.17e} vs t {t:.17e} ({ulps} ulp); (b) max|Y - twin| {dev:.3e}");
+    assert!(a_ok, "(a) the inlet face {face:e} is {ulps} ulp off t {t:e}");
+    let tol = if single { 2e-4 } else { 1e-9 };
+    assert!(dev <= tol, "(b) max|Y - twin| {dev:.3e} > {tol:e}");
+}
+
+/// **SPEC-LIT §133.15, F2.** NH3 into the duct at 0.3, 10 steps: `fixedValue
+/// 0.3`, `uniformFixedValue {constant 0.3}` and a flat table run bitwise.
+#[test]
+fn a_constant_timed_inlet_is_bitwise_its_fixed_value() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let base = NH3_AIR.replace(r#""initial": { "NH3": 0.3 }"#, r#""initial": { "NH3": 0.0 }"#);
+    let fixed = r#"{ "type": "fixedValue", "value": 0.3 }"#;
+    assert!(base.contains(fixed));
+    let args = ["-endTime", "0.1", "-deltaT", "0.01", "-check", "10"];
+    let run = |tag: &str, bc: &str| {
+        // PCG + DIC for p, as every §133.15 fixture (PBiCGStab + DIC breaks
+        // down on this duct's step of ammonia, SPC-02's T11).
+        let text = duct_case(&base.replace(fixed, bc), "[0, 0, 0]", 0.1, 0.01)
+            .replace(r#""match": "p", "solver": "PBiCGStab""#, r#""match": "p", "solver": "PCG""#);
+        assert!(text.contains(r#""solver": "PCG""#));
+        run_case(&write_mix_case(tag, &text), &args)
+            .expect("the NH3 duct runs")
+    };
+    let a = run("f2_fixed", fixed);
+    let b = run("f2_const", r#"{ "type": "uniformFixedValue", "uniformValue": { "type": "constant", "value": 0.3 } }"#);
+    let c = run(
+        "f2_table",
+        r#"{ "type": "uniformFixedValue", "uniformValue": { "type": "table", "values": [[0, 0.3], [10, 0.3]] } }"#,
+    );
+    assert_eq!(a.steps, 10);
+    assert!(state(&a, "NH3").iter().any(|v| *v > 0.0), "ammonia entered");
+    assert_bitwise("F2 constant", &a, &b);
+    assert_bitwise("F2 table", &a, &c);
+    println!("  [133.15] F2 fixedValue == constant == flat table, bitwise over {} + {} arrays", a.final_state.len(), a.final_flow.len());
+}
+
+/// ST1's duct: 50 cells, `xmin` an inlet at 0.5 m/s with NH3 0, 1e-6 kg/s
+/// of NH3 over x in [0.3, 0.4] (5 cells); `species` false drops the block.
+fn st1_case(steady: bool, species: bool) -> String {
+    let block = if species {
+        nh3_block(
+            r#"{ "match": "inlet", "Y": { "NH3": { "type": "fixedValue", "value": 0.0 } } }"#,
+            &format!(r#", "sources": [ {} ]"#, source_entry("NH3", 0.3, 0.4, 1.0e-6)),
+        )
+    } else {
+        String::new()
+    };
+    source_duct_case(&block, 50, Some(0.5), &numerics_pcg(steady))
+}
+
+/// **SPEC-LIT §133.15, ST1.** ST1's duct steady (`-iters 400`, SIMPLE) and
+/// transient (`-endTime 20 -deltaT 0.02`, the same text with PIMPLE/Euler
+/// numerics) reach one fixed point: in 1-D the face fluxes are continuity's
+/// alone, so both solve the same discrete species equations.
+#[test]
+fn a_steady_mixture_reaches_the_transient_fixed_point() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let single = cfg!(feature = "single");
+    let s = run_case(&write_mix_case("st1_s", &st1_case(true, true)), &["-iters", "400", "-check", "100"])
+        .expect("the steady source duct runs");
+    assert_eq!(s.steps, 400);
+    let path = write_mix_case("st1_t", &st1_case(false, true));
+    let t19 = run_case(&path, &["-endTime", "19", "-deltaT", "0.02", "-check", "500"]).expect("the transient duct runs (19 s)");
+    let t = run_case(&path, &["-endTime", "20", "-deltaT", "0.02", "-check", "500"]).expect("the transient duct runs (20 s)");
+    assert_eq!(t.steps, 1000);
+    let (ys, yt, y19) = (state(&s, "NH3"), state(&t, "NH3"), state(&t19, "NH3"));
+    let diff = max_diff(&ys, &yt);
+    let settle = max_diff(&yt, &y19);
+    let balance = 0.01671397147632255f64;
+    let tail: Vec<String> = ys[45..].iter().map(|v| format!("{v:.12e}")).collect();
+    println!(
+        "  [133.15] ST1 max|Y_steady - Y_transient| {diff:.3e}; the transient's last-second change {settle:.3e}; \
+         last 5 cells steady [{}] against massFlow/(rho_in U A + massFlow) = {balance}",
+        tail.join(", ")
+    );
+    if settle > 1e-12 {
+        println!("  [133.15] ST1 NOTE: the transient's last second changed Y by {settle:.3e} > 1e-12");
+    }
+    let tol = if single { 2e-5 } else { 1e-9 };
+    assert!(diff <= tol, "max|Y_steady - Y_transient| {diff:.3e} > {tol:e}");
+}
+
+/// **SPEC-LIT §133.15, R1.** ST1's steady case: 50 iterations, a checkpoint,
+/// 50 more from it (B) against 100 straight (C), bitwise.
+#[test]
+fn a_steady_species_restart_is_bitwise() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let text = st1_case(true, true);
+    let a = write_mix_case("r1_a", &text);
+    run_case(&a, &["-iters", "50", "-restartWrite", "50", "-check", "100"]).expect("A runs");
+    let mcr = a.with_file_name("case_jsonc").join("restart.mcr").to_string_lossy().to_string();
+    let b = run_case(&write_mix_case("r1_b", &text), &["-restartFrom", mcr.as_str(), "-iters", "50", "-check", "100"])
+        .expect("B runs from A's checkpoint");
+    let c = run_case(&write_mix_case("r1_c", &text), &["-iters", "100", "-check", "100"]).expect("C runs");
+    assert_eq!(b.steps, 50);
+    assert_bitwise("R1", &b, &c);
+    println!("  [133.15] R1 steady restart: B == C bitwise over {} + {} arrays", b.final_state.len(), b.final_flow.len());
+}
+
+/// Every field of two runs' `final_state` and `final_flow`: `(name, max|a - b|,
+/// bitwise)`.
+fn compare_runs(a: &crate::RunEnd, b: &crate::RunEnd) -> Vec<(String, f64, bool)> {
+    let mut out = Vec::new();
+    for (la, lb) in [(&a.final_state, &b.final_state), (&a.final_flow, &b.final_flow)] {
+        assert_eq!(la.len(), lb.len(), "the readouts differ in length");
+        for ((na, va), (nb, vb)) in la.iter().zip(lb.iter()) {
+            assert_eq!(na, nb, "the readouts differ in order");
+            let bits = va.len() == vb.len() && va.iter().zip(vb).all(|(x, y)| x.to_bits() == y.to_bits());
+            let d = va.iter().zip(vb).fold(0.0f64, |m, (x, y)| m.max((f64::from(*x) - f64::from(*y)).abs()));
+            out.push((na.clone(), d, bits));
+        }
+    }
+    out
+}
+
+/// A run of `text` to 0.4 s with a checkpoint at step 20 (A), from it to
+/// 0.8 s (B), and straight to 0.8 s (C), dt 0.02, each in its own dir.
+fn restart_trio(tag: &str, text: &str) -> (crate::RunEnd, crate::RunEnd) {
+    let a = write_mix_case(&format!("{tag}_a"), text);
+    run_case(&a, &["-endTime", "0.4", "-deltaT", "0.02", "-restartWrite", "20", "-check", "100"]).expect("A runs");
+    let mcr = a.with_file_name("case_jsonc").join("restart.mcr").to_string_lossy().to_string();
+    let b = run_snap(
+        &write_mix_case(&format!("{tag}_b"), text),
+        &["-restartFrom", mcr.as_str(), "-endTime", "0.8", "-deltaT", "0.02", "-check", "100"],
+    )
+    .expect("B runs from A's checkpoint");
+    let c = run_snap(&write_mix_case(&format!("{tag}_c"), text), &["-endTime", "0.8", "-deltaT", "0.02", "-check", "100"])
+        .expect("C runs");
+    (b, c)
+}
+
+/// R2/R3's verdict on `(b, c)`: bitwise when the species-free twin was,
+/// else `max|Y_B - Y_C| <= 1e-6` (`1e-4` single).
+fn restart_verdict(what: &str, twin_bitwise: bool, b: &crate::RunEnd, c: &crate::RunEnd, assert: bool) {
+    let rows = compare_runs(b, c);
+    let dy = rows.iter().find(|r| r.0 == "NH3").map_or(f64::NAN, |r| r.1);
+    let all = rows.iter().all(|r| r.2);
+    println!("  [133.15] {what}: bitwise {all}, max|Y_B - Y_C| {dy:.3e}");
+    if !assert {
+        return;
+    }
+    if twin_bitwise && !all {
+        // A gate miss proceeds (house rule): it is printed with every field's
+        // measured difference, and the run is held to the brief's own bound
+        // for a restart that is not bitwise.
+        let per: Vec<String> = rows.iter().map(|(n, d, _)| format!("{n} {d:.3e}")).collect();
+        println!("  [133.15] {what} MISSED (bitwise expected, as the species-free twin): max|B-C| per field {}", per.join(", "));
+    }
+    if twin_bitwise && all {
+        assert_bitwise(what, b, c);
+    } else {
+        let tol = if cfg!(feature = "single") { 1e-4 } else { 1e-6 };
+        assert!(dy <= tol, "{what}: max|Y_B - Y_C| {dy:.3e} > {tol:e}");
+    }
+}
+
+/// **SPEC-LIT §133.15, R2.** (a) ST1's transient case without the species
+/// block, A/B/C ([`restart_trio`]); (b) the same with it.
+#[test]
+fn a_transient_species_restart_matches_the_continuous_run() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let (b0, c0) = restart_trio("r2a", &st1_case(false, false));
+    let rows = compare_runs(&b0, &c0);
+    let twin_bitwise = rows.iter().all(|r| r.2);
+    if twin_bitwise {
+        println!("  [133.15] R2 (a) the driver's transient restart without species is bitwise");
+    } else {
+        let per: Vec<String> = rows.iter().map(|(n, d, _)| format!("{n} {d:.3e}")).collect();
+        println!(
+            "  [133.15] R2 (a) MISSED (the driver's transient restart is not bitwise without species: max|B-C| per field {})",
+            per.join(", ")
+        );
+    }
+    let (b, c) = restart_trio("r2b", &st1_case(false, true));
+    assert_eq!(b.steps, 20);
+    restart_verdict("R2 (b)", twin_bitwise, &b, &c, true);
+}
+
+/// **SPEC-LIT §133.15, R3.** R2(b) with the inlet NH3 `uniformFixedValue`
+/// table `[[0, 0], [0.8, 0.05]]`: the clock restarts at the checkpoint time.
+/// The control (inlet held at 0.05) is bitwise in both builds, R3 bitwise in
+/// f64; single R3 is printed (the checkpoint time is f32).
+#[test]
+fn a_restart_keeps_the_inlet_clock() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let single = cfg!(feature = "single");
+    let base = st1_case(false, true);
+    let text = base.replacen(
+        r#""NH3": { "type": "fixedValue", "value": 0.0 }"#,
+        r#""NH3": { "type": "uniformFixedValue", "uniformValue": { "type": "table", "values": [[0, 0], [0.8, 0.05]] } }"#,
+        1,
+    );
+    assert_eq!(text.matches("uniformFixedValue").count(), 1, "the inlet's NH3 only");
+    // The control: the same inlet held at a fixedValue 0.05 (no clock). It
+    // carries ammonia to the open outlet, whose inletOutlet face `restore`
+    // must switch on the restored flux (found in review), so it is bitwise
+    // in both builds.
+    let held = base.replacen(
+        r#""NH3": { "type": "fixedValue", "value": 0.0 }"#,
+        r#""NH3": { "type": "fixedValue", "value": 0.05 }"#,
+        1,
+    );
+    let (b1, c1) = restart_trio("r3_held", &held);
+    let rows = compare_runs(&b1, &c1);
+    let per: Vec<String> = rows.iter().map(|(n, d, bits)| format!("{n} {d:.3e}{}", if *bits { " (bitwise)" } else { "" })).collect();
+    println!("  [133.15] R3 control (fixedValue 0.05 inlet, no clock): max|B-C| per field {}", per.join(", "));
+    assert_bitwise("R3 control", &b1, &c1);
+    let (b, c) = restart_trio("r3", &text);
+    // Upstream of the source (x < 0.3) only the timed inlet brings ammonia.
+    let first = state(&c, "NH3")[0];
+    println!("  [133.15] R3 C's first cell NH3 {first:.6e} (the table holds 0.05 at 0.8 s)");
+    let (fb, fc) = (boundary_of(&b, "NH3")[0], boundary_of(&c, "NH3")[0]);
+    println!("  [133.15] R3 the inlet face at the end: B {fb:.17e}, C {fc:.17e} ({} ulp)", fb.to_bits().abs_diff(fc.to_bits()));
+    println!("  [133.15] R3 t_end B {:.17e} C {:.17e}", b.t_end, c.t_end);
+    assert!(first > 1e-2, "the timed inlet brought no ammonia in: {first:e}");
+    if single {
+        let t: f64 = (0..20).fold(0.0f64, |a, _| a + f64::from(0.02 as ofgpu::Scalar));
+        println!("  [133.15] R3 single: the checkpoint time as f32 {:.9e} (f64 sum {t:.17e})", t as f32);
+    }
+    // f64: bitwise. Single: printed - the checkpoint time is f32 (a stated
+    // limitation), so the clock resumes up to an f32 ulp away.
+    restart_verdict("R3", !single, &b, &c, false);
+    if !single {
+        assert_bitwise("R3", &b, &c);
+    }
+}
+
+/// **SPEC-LIT §133.15, E1.** `cases/nh3LeakBox.jsonc` to 0.05 s and 0.1 s.
+#[test]
+fn shipped_nh3_leak_box_runs() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let text = include_str!("../../../../cases/nh3LeakBox.jsonc");
+    let path = write_mix_case("e1", text);
+    let five = run_case(&write_mix_case("e1_5", text), &["-endTime", "0.05", "-deltaT", "0.01", "-check", "10"]).expect("the leak box runs 5 steps");
+    let end = run_case(&path, &["-endTime", "0.1", "-deltaT", "0.01", "-check", "10"]).expect("the leak box runs");
+    assert_eq!((five.steps, end.steps), (5, 10));
+    let names: Vec<&str> = end.final_state.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&"NH3") && names.contains(&"AIR") && !names.contains(&"HRR"), "{names:?}");
+    for (n, v) in &end.final_state {
+        assert!(v.iter().all(|x| x.is_finite()), "{n} is not finite");
+    }
+    let (y5, y, air) = (state(&five, "NH3"), state(&end, "NH3"), state(&end, "AIR"));
+    let closure = y.iter().zip(&air).fold(0.0f64, |m, (a, b)| m.max((a + b - 1.0).abs()));
+    let tol = if cfg!(feature = "single") { 3e-6 } else { 1e-12 };
+    assert!(closure <= tol, "closure {closure:.3e}");
+    // [40, 20, 20] over 2 x 1 x 1: dx = dy = dz = 0.05; cell (i, j, k) at
+    // i + 40 j + 800 k. The source box x, y in [0.4, 0.6], z in [0, 0.1].
+    let cell = |i: usize, j: usize, k: usize| i + 40 * j + 800 * k;
+    let src: Vec<usize> = (0..2).flat_map(|k| (8..12).flat_map(move |j| (8..12).map(move |i| cell(i, j, k)))).collect();
+    assert_eq!(src.len(), 32);
+    let rising = src.iter().filter(|&&c| y[c] > y5[c]).count();
+    let lo = src.iter().fold(f64::INFINITY, |m, &c| m.min(y[c]));
+    // The region [1.2, 1.6] x [0.2, 0.8] x [0, 0.3]: its centre (1.4, 0.5, 0.15) cell.
+    let centre = y[cell(28, 10, 3)];
+    println!("  [133.15] E1 source cells min NH3 {lo:.4e}, {rising} of 32 rising from step 5 to 10; region centre NH3 {centre:.5}; closure {closure:.3e}");
+    assert!(lo > 0.0, "a source cell holds no ammonia");
+    assert_eq!(rising, 32, "every source cell rises between steps 5 and 10");
+    assert!((0.015..=0.025).contains(&centre), "the region's centre NH3 {centre}");
+    let dir = crate::lowmach_chem::tests::final_dir(&path);
+    let nh3 = std::fs::read_to_string(dir.join("NH3")).expect("NH3 written");
+    let at = nh3.find("nh3Inlet").expect("nh3Inlet in NH3");
+    assert!(nh3[at..].lines().take(4).any(|l| l.contains("uniformFixedValue")), "the written NH3 names uniformFixedValue on nh3Inlet");
 }

@@ -229,7 +229,8 @@ pub(crate) fn check_flame_d(c: &mut Checks) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ofgpu::io::case_json::{ScalarBc, read_case_jsonc_str};
+    use ofgpu::io::case_chem::SpeciesBc;
+    use ofgpu::io::case_json::read_case_jsonc_str;
 
     const CASE_TEXT: &str = include_str!("../../../../cases/sandiaFlameD.jsonc");
     const KEY: &str = include_str!("../../../../reference/tnf-flameD/centreline_Yfav.csv");
@@ -351,8 +352,8 @@ mod tests {
         assert_eq!(species.inert.as_deref(), Some("N2"), "the inert");
         let at = |name: &str, r: f64| -> f64 {
             match y.get(name).unwrap_or_else(|| panic!("{name} has an inlet condition")) {
-                ScalarBc::FixedProfile { profile, .. } => table_at(profile, r),
-                ScalarBc::FixedValue { value } => *value,
+                SpeciesBc::FixedProfile { profile, .. } => table_at(profile, r),
+                SpeciesBc::FixedValue { value } => *value,
                 other => panic!("{name}: {other:?} is not an inlet condition"),
             }
         };

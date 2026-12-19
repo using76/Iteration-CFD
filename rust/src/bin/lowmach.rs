@@ -135,8 +135,11 @@
 //!   case's one `cp` or `species.cp`'s constant `cp` per member (§133.14),
 //!   and with `Y_i` and the inert member written; under gravity the body
 //!   force and `G_b` read the mixture density through the virtual
-//!   temperature (133.29), on by default (§133.14). Steady runs, a ddt other
-//!   than Euler, checkpoints and a motion block are refused by name. The
+//!   temperature (133.29), on by default (§133.14). It runs steady and
+//!   transient, writes and resumes checkpoints, and takes volume sources,
+//!   initial regions and time-varying (`uniformFixedValue`) inlets
+//!   (§133.15); a ddt other than Euler on a transient run and a motion
+//!   block are refused by name. The
 //!   reacting route takes composition buoyancy through
 //!   `species.compositionBuoyancy` (default off). The dictionary route keeps
 //!   §137.7's refusal.
@@ -176,7 +179,8 @@
 //!
 //! `-restartWrite N`/`-restartFrom FILE` are
 //! `restart::write_restart`/`read_restart`, in the `.mcr` format of
-//! `docs/05-io-redesign.md` §4.6.
+//! `docs/05-io-redesign.md` §4.6. A non-reacting mixture run's checkpoint
+//! also carries its solved members' `Y`, by member name (SPEC-LIT §133.15).
 //!
 //! One thing is peculiar to a low-Mach restart: the thermodynamic pressure
 //! `p0` (§25.2) has to survive the round trip too, or the resumed run starts
@@ -1191,8 +1195,9 @@ fn write_series_checkpoint(
     pipeline: &mut ofgpu::io::OutputPipeline,
     mesh_hash: u64,
     t: Scalar,
+    mix: Option<&Mixing<'_>>,
 ) -> Result<()> {
-    let data = build_restart_data(gpu, s, turb, energy, gas, hm, mesh_hash, t)?;
+    let data = build_restart_data(gpu, s, turb, energy, gas, hm, mesh_hash, t, mix)?;
     let label = format_time_name(t);
     let Some(ck) = pipeline.restart_mut() else { return Ok(()) };
     let (path, removed) = ck.write(&data, &label)?;
@@ -1208,8 +1213,10 @@ fn write_series_checkpoint(
     Ok(())
 }
 
-/// Everything one restart interval needs: `U`, `p`, `phi`, `T` and the
-/// turbulence model's own fields. `p0` (SPEC-LIT §25.2) rides in the `.mcr`
+/// Everything one restart interval needs: `U`, `p`, `phi`, `T`, the
+/// turbulence model's own fields and, with a non-reacting mixture, its
+/// solved members by name (SPEC-LIT §133.15; `None` builds the data every
+/// other run always had). `p0` (SPEC-LIT §25.2) rides in the `.mcr`
 /// header's own `p0` slot, exactly, since unlike `ofgpu-buoyant`/
 /// `ofgpu-vof`'s incompressible pressure it IS the state variable that
 /// slot names - see the restore side's own comment in `run` for why this
@@ -1228,6 +1235,7 @@ fn build_restart_data(
     hm: &HostMesh,
     mesh_hash: u64,
     t: Scalar,
+    mix: Option<&Mixing<'_>>,
 ) -> Result<RestartData> {
     let u_i = gpu.download(&s.u().f)?;
     let u_b = gpu.download(&s.u().bf)?;
@@ -1254,6 +1262,9 @@ fn build_restart_data(
         let fb = gpu.download(&field.bf)?;
         data.fields.push(restart_scalar(fname, &fi, &fb));
     }
+    if let Some(x) = mix {
+        data.fields.extend(x.restart_fields(gpu)?);
+    }
 
     Ok(data)
 }
@@ -1272,8 +1283,9 @@ fn write_restart_checkpoint(
     case_path: &Path,
     mesh_hash: u64,
     t: Scalar,
+    mix: Option<&Mixing<'_>>,
 ) -> Result<()> {
-    let data = build_restart_data(gpu, s, turb, energy, gas, hm, mesh_hash, t)?;
+    let data = build_restart_data(gpu, s, turb, energy, gas, hm, mesh_hash, t, mix)?;
     let out_root = output_root(case_path);
     std::fs::create_dir_all(&out_root).map_err(|e| {
         Error::Config(format!(
@@ -2464,15 +2476,15 @@ fn run(o: &Options) -> Result<RunEnd> {
                 let base = o.case_path.parent().unwrap_or_else(|| Path::new("."));
                 let masses = mx.molar_masses(base)?;
                 let mut reserved: Vec<String> = RESERVED_OUTPUT_NAMES.iter().map(|s| (*s).to_string()).collect();
-                reserved.extend(["G".to_string(), "qr".to_string()]);
+                // SPEC-LIT §133.15: the members share the checkpoint's
+                // namespace with U, p, phi, T and the turbulence fields.
+                reserved.extend(["G".to_string(), "qr".to_string(), "phi".to_string()]);
                 lowmach_mix::refuse_settings(
                     &mx,
                     &lowmach_mix::MixRunShape {
                         transient,
                         ddt: ctrls.energy.ddt,
-                        restart: o.restart_from.is_some()
-                            || o.restart_write.is_some()
-                            || output_plan.as_ref().is_some_and(|p| p.restart.is_some()),
+                        sealed: o.sealed,
                         motion: lowered.as_ref().is_some_and(|l| l.motion.is_some()) || o.rigid_body.is_some(),
                         reserved: &reserved,
                     },
@@ -3033,9 +3045,28 @@ fn run(o: &Options) -> Result<RunEnd> {
         Some((mx, masses)) => {
             let num = CaseNumerics::read(&o.case_path, &cc, lowered.as_ref())?;
             let (y_ctrl, y_conv) = species_controls(&num, &cc.turb)?;
-            let raws = mx.fields.iter().map(|f| f.to_raw(hm.n_cells)).collect();
-            let mut x = Mixing::new(&gpu, &hm, &mesh, mx, masses, raws, cc.nu, y_ctrl, y_conv)?;
+            let mut raws: Vec<_> = mx.fields.iter().map(|f| f.to_raw(hm.n_cells)).collect();
+            // SPEC-LIT §133.15: the initial regions onto the raw fields, so
+            // setup, the old levels and the inert closure all see them.
+            if !mx.regions.is_empty() {
+                for (i, n) in mx.apply_regions(&hm, &mut raws)?.iter().enumerate() {
+                    println!("species.regions[{i}]: {n} cells (SPEC-LIT §133.15)");
+                }
+            }
+            let clock = lowmach_mix::MixClock {
+                t_start: restart_data.as_ref().map_or(0.0, |d| d.time),
+                t_end: o.end_time,
+                dt: f64::from(dt),
+                case_dir: o.case_path.parent(),
+            };
+            let mut x = Mixing::new(&gpu, &hm, &mesh, mx, masses, raws, cc.nu, y_ctrl, y_conv, &clock)?;
             gas.use_mixture(&gpu, x.mixture.clone())?;
+            // SPEC-LIT §133.15 decision 4.10: the members from the
+            // checkpoint, switched on the restored flux, before the first
+            // density.
+            if let Some(rd) = &restart_data {
+                x.restore(&gpu, rd, s.convective_flux())?;
+            }
             x.update_density(&gpu, &mut gas, energy.field())?;
             x.set_run(gravity_on, gas_props.cp);
             if mx.composition_buoyancy && gravity_on {
@@ -3044,6 +3075,9 @@ fn run(o: &Options) -> Result<RunEnd> {
             }
             if let Some(cp) = mx.member_cp() {
                 x.enable_member_cp(&gpu, &mesh, &cp, &mut energy)?;
+            }
+            if !mx.sources.is_empty() {
+                x.enable_sources(&gpu, &hm, &mx.sources)?;
             }
             println!("{}", x.describe());
             Some(x)
@@ -3554,6 +3588,11 @@ fn run(o: &Options) -> Result<RunEnd> {
             // correct.
             energy.advance_lumped_masses(&gpu)?;
             t_phys += f64::from(dt);
+            // SPEC-LIT §133.15 decision 4.8: the species' timed inlets at
+            // the step's new time (no launch without one).
+            if let Some(x) = mixing.as_mut() {
+                x.advance_boundaries(&gpu, &mesh)?;
+            }
         } else {
             // SPEC-LIT §44.9: a steady run's clock is its iteration counter -
             // the reading `io::case` already takes for controlDict's `endTime`
@@ -3828,13 +3867,14 @@ fn run(o: &Options) -> Result<RunEnd> {
                     &o.case_path,
                     mesh_hash,
                     t_phys as Scalar,
+                    mixing.as_ref(),
                 )?;
             }
         }
         if transient && pipeline.restart_mut().is_some_and(|c| c.due(t_phys)) {
             write_series_checkpoint(
                 &gpu, &s, &*turb, &energy, &gas, &hm, &mut pipeline,
-                mesh_hash, t_phys as Scalar,
+                mesh_hash, t_phys as Scalar, mixing.as_ref(),
             )?;
         }
         // SPEC-LIT 161.15: "run ended: touchdown" was printed by the body;
@@ -3963,6 +4003,11 @@ fn run(o: &Options) -> Result<RunEnd> {
         for (name, f) in turb.output_fields() {
             snapshot.push((name.to_string(), gpu.download(&f.f)?));
         }
+        // SPEC-LIT §133.15 (tests): the boundary flux and the members' faces.
+        snapshot.push(("phiB".to_string(), gpu.download(&s.phi().bf)?));
+        if let Some(x) = mixing.as_ref() {
+            snapshot.extend(x.boundary_snapshot(&gpu)?);
+        }
     }
     let mut run_end = RunEnd {
         steps: steps_done,
@@ -4025,7 +4070,7 @@ fn run(o: &Options) -> Result<RunEnd> {
     if pipeline.has_restart() {
         write_series_checkpoint(
             &gpu, &s, &*turb, &energy, &gas, &hm, &mut pipeline, mesh_hash,
-            t_phys as Scalar,
+            t_phys as Scalar, mixing.as_ref(),
         )?;
     }
 
@@ -5670,6 +5715,7 @@ mod lowmach_tests {
             &case_dir,
             mesh_hash,
             t_phys,
+            None,
         )?;
         let rd = restart::read_restart(output_root(&case_dir).join("restart.mcr"), mesh_hash)?;
         let _ = std::fs::remove_dir_all(&case_dir);

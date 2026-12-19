@@ -630,7 +630,11 @@ buoyant case, so it goes to `ofgpu-buoyant`. A case directory like this one
 carries no species; the ammonia itself as a transported species runs from a
 JSONC case's `species` block in `ofgpu-lowmach` (SPEC-LIT §133.13,
 `cases/nh3PuffBox.jsonc`), where the body force and the turbulent buoyancy
-production read the mixture density, so the ammonia rises (§133.14).
+production read the mixture density, so the ammonia rises (§133.14). A leak
+is a `species.sources` box in kg/s, an initial cloud a `species.regions` box,
+and a release that stops a `uniformFixedValue` table on the inlet's `Y`; the
+same case runs steady with `-iters` (without a table) and restarts from a
+checkpoint (§133.15, `cases/nh3LeakBox.jsonc`).
 
 #### To Fluent
 
@@ -1350,8 +1354,10 @@ is enforced by a test rather than by prose (`provenance_audit`).
   them from a case file.
 - **Species transport runs from a JSONC case in `ofgpu-lowmach` only** —
   reacting with a `chemistry` block (SPEC-LIT §133.11) or non-reacting without
-  one (§133.13). A non-reacting case refuses by name a steady run and a
-  restart. Under gravity its body force reads the mixture density (§133.14),
+  one (§133.13). A non-reacting case runs transient or steady, restarts from
+  a checkpoint, and takes volume sources in kg/s, initial regions and
+  time-varying inlets (§133.15); the reacting route refuses those three keys,
+  steady runs and restarts. Under gravity its body force reads the mixture density (§133.14),
   and `species.cp` gives each member its own constant `cp`. The `rho` it
   writes is the density of the step's start, one step behind the `T` and `Y`
   written beside it (§133.13). The dictionary route refuses species.
