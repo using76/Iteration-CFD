@@ -197,7 +197,7 @@
 | A177 | T20-VOF-04 (`20b35a7`) | single §20.7 R행 미달 (house single 풀이 1e-6, 최대 100 sweep): A1 1.29e-4, A1' 4.62e-5, B3 1.17e-5 대 기준 1e-5 | MISSED로 출력, 원인은 분리하지 않았다. round-off가 아니라 single 풀이 허용오차를 재는 것으로 보이며, single에서 1e-14, 500회는 돌리지 않았다. P행 (A2 0.0440 K, B1 8.72e-3 K, B2 0.175 K)은 통과 | SPEC-LIT 20.7, `20b35a7` |
 | A178 | T20-TRB-03 (brief) clean-room | `docs/01-model-catalog.md:573`의 kOmega2006 행이 GPL 파일 경로 (`[Foundation-12] .../RAS/kOmega2006/kOmega2006.H`)와 다른 코드의 keyword를 인용한다 | 출처가 될 수 없다. 다시 쓰거나 표시한다 | T20-TRB-03 |
 | A179 | T20-TRB-03 (brief) | 글 결함: SPEC-LIT §143.5 (rust/SPEC-LIT.md 60498-60624, `20b35a7` 기준)에 '§' 자리에 잘못 인코딩된 '짠'이 17개 있다 | 글만 고치면 된다 | SPEC-LIT 143.5, T20-TRB-03 |
-| A180 | T20-TRB-04 (brief) | Deardorff 계수가 key Ck도 읽는데 kEqn이 이제 Ck를 C_k로 쓴다: 이름 하나에 상수 둘 | §162.4에 적는다 | SPEC-LIT 162.4, T20-TRB-04 |
+| A180 | T20-TRB-04 (brief) | **해결 (2026-12-20, T20 TRB-04b `f0fccf6`)**: SPEC-LIT §162.4에 `Ck`가 상수 둘을 가리킨다고 적었다. Deardorff는 `Ck`를 C_D의 별칭으로 먼저 읽고 (그다음 `Cd`), kEqn은 `Ck`를 C_k로 읽는다. 각 모델은 자기 필드만 쓰므로 `LES { model Deardorff; Ck 0.07; }`는 C_D를, `LES { model kEqn; Ck 0.07; }`는 C_k를 정한다. kEqn에서 `Cd`는 이름으로 거부된다 (R-A1). 원래 내용: Deardorff 계수가 key Ck도 읽는데 kEqn이 이제 Ck를 C_k로 쓴다: 이름 하나에 상수 둘 | §162.4에 적는다 | SPEC-LIT 162.4, T20-TRB-04 |
 
 ## B. 측정·검증을 미룬 것 (10분 규칙 또는 하드웨어)
 
