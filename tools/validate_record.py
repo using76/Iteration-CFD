@@ -610,6 +610,32 @@ def _case9():
     assert [s["n"] for s in merged["sections"]] == [1, 2, 3]
 
 
+def _case10():
+    """Three marker blocks in one text (docs/17 VAL-82 -> tools, C95): each is rewritten in its
+    own place and the prose before, between and after them is kept, whether the blocks ahead
+    grew or shrank."""
+    rec1 = split_sections(*_run1_out1())
+    want = {"status": render_status(rec1, None, "en"), "gates": render_gates(rec1, None, "en"),
+            "sections": render_sections(rec1, None, "en")}
+
+    def mark(b, which):
+        return "<!-- validate-run:%s:en %s -->" % (b, which)
+
+    grow, shrink = ["stale"], ["s%d" % k for k in range(9)]
+    for order, stale in ((("status", "gates", "sections"), (grow, grow, grow)),
+                         (("gates", "sections", "status"), (shrink, grow, shrink))):
+        text, expect = ["head"], ["head"]
+        for k, (b, s) in enumerate(zip(order, stale)):
+            text += [mark(b, "begin")] + s + [mark(b, "end"), "prose %d" % k]
+            expect += [mark(b, "begin"), want[b], mark(b, "end"), "prose %d" % k]
+        text, expect = "\n".join(text + [""]), "\n".join(expect + [""])
+        new, reports = check_text(text, rec1, None, write=True)
+        assert reports == ["wrote <text> %s:en" % b for b in order], reports
+        assert new == expect, "a multi-block write misplaced a block (order %s)" % (order,)
+        _, reports = check_text(new, rec1, None)
+        assert reports == ["ok   <text> %s:en" % b for b in order], reports
+
+
 def _selftest():
     """Synthetic runs in memory: no file, no GPU."""
     cases = (("split stamped unfiltered 2-section run", _case1),
@@ -620,7 +646,8 @@ def _selftest():
              ("check/write round trip on a string", _case6),
              ("repeated gate names keep every registration", _case7),
              ("verdict line order mismatch raises ValueError", _case8),
-             ("merge sorts gates by section (stable)", _case9))
+             ("merge sorts gates by section (stable)", _case9),
+             ("three blocks in one text, each written in its place", _case10))
     for name, fn in cases:
         fn()
         print("[ok] %s" % name)
