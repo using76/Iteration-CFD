@@ -5035,7 +5035,7 @@ mod tests {
         assert!(lines.iter().all(|l| !l.contains("DEFAULT")));
         let no_axis = drag_report(&m, &ws, &pf, None, &u_i, &rho_cells, 1.2, nu);
         let lines = no_axis.lines(&m, &fmt);
-        for (row, r) in no_axis.by_patch.iter().enumerate() {
+        for row in 0..no_axis.by_patch.len() {
             let l = &lines[1 + 2 * row];
             assert!(l.contains("DEFAULT"), "axis line must say DEFAULT: {l}");
         }

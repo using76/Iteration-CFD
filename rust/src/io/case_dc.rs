@@ -484,10 +484,29 @@ impl DcCase {
     /// reader every other case format in this crate goes through, so the
     /// syntax a user has learned once is the syntax everywhere.
     pub fn read(path: &Path) -> Result<Self> {
-        crate::io::case_json::parse_jsonc_file(path)
+        let text = crate::error::IoContext::path(std::fs::read_to_string(path), path)?;
+        Self::parse(&text, &path.display().to_string())
     }
 
+    /// SPEC-LIT §30.2 (T20-TRB-01): a top-level `turbulence` key is refused
+    /// by name before the typed parse, which would only say "unknown field".
+    /// A document the untyped parse rejects falls through to the typed one,
+    /// so a malformed file reports exactly what it always did.
     pub fn parse(text: &str, what: &str) -> Result<Self> {
+        if let Ok(serde_json::Value::Object(top)) =
+            crate::io::case_json::parse_jsonc_str::<serde_json::Value>(text, what)
+        {
+            if top.contains_key("turbulence") {
+                return Err(Error::Config(format!(
+                    "{what}: `turbulence` is not a key of the data-centre case format - \
+                     ofgpu-datacentre always runs the standard kEpsilon model (SPEC-LIT §6.1) \
+                     with §15's standard wall functions, and the format has no key that \
+                     chooses another. A case that needs another closure runs as a JSONC case \
+                     under ofgpu-lowmach (its `turbulence.model`) or as an OpenFOAM case \
+                     under ofgpu-buoyant"
+                )));
+            }
+        }
         crate::io::case_json::parse_jsonc_str(text, what)
     }
 

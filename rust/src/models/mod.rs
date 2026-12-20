@@ -45,9 +45,11 @@ pub mod des;
 pub mod k_epsilon;
 pub mod ke_variants;
 pub mod k_omega;
+pub mod k_omega_2006;
 pub mod k_omega_sst;
 pub mod launder_sharma;
 pub mod les;
+pub mod les_keqn;
 pub mod menter_gamma;
 pub mod registry;
 pub mod spalart_allmaras;
@@ -55,16 +57,18 @@ pub mod transition;
 
 pub use coupled::{
     BuoyancySettings, CoupledKEpsilon, CoupledKOmega, CoupledKOmegaSst,
-    CoupledLaminar, CoupledLaunderSharmaKE, CoupledLes, CoupledRealizableKe, CoupledRngKe,
-    CoupledSpalartAllmaras, CoupledTurbulence, MixingRate, ThermalCtx,
+    CoupledLaminar, CoupledLaunderSharmaKE, CoupledLes, CoupledLesKEqn, CoupledRealizableKe,
+    CoupledRngKe, CoupledSpalartAllmaras, CoupledTurbulence, MixingRate, ThermalCtx,
 };
 pub use des::{DesBranch, DesCoeffs, DesLengthScale, HybridBackground, HybridDelta};
 pub use k_epsilon::{KEpsilon, KEpsilonCoeffs};
 pub use ke_variants::{RealizableKe, RealizableKeCoeffs, RngKe, RngKeCoeffs};
 pub use k_omega::{KOmega, KOmegaCoeffs};
+pub use k_omega_2006::{KOmega2006, KOmega2006Coeffs};
 pub use launder_sharma::{f2, f_mu, mesh_resolution_report, LaunderSharmaKE, MeshResolutionReport};
 pub use k_omega_sst::{KOmegaSst, KOmegaSstCoeffs};
 pub use les::{Les, LesCoeffs, LesModel};
+pub use les_keqn::LesKEqn;
 pub use menter_gamma::{GammaCoeffs, GammaControls, MenterGamma};
 pub use spalart_allmaras::{SaCoeffs, SaVariant, SpalartAllmaras};
 pub use transition::{LangtryMenter, LmCoeffs, LmControls};

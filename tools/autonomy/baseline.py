@@ -1671,7 +1671,14 @@ def _selftest_body(tmp):
     H = {"tmp": tmp}
     gates = schema.load_gates()
     knobs = schema.load_knobs()
-    campaign._fake_campaign(H, "t", list(_IDS5), _SCRIPT_T, mode="b0-template")
+    # stl_repair closes G-1-026 today, so the stand-in keeps it the SURFACE-OPEN
+    # geometry groups 2-4 count (as prior.py's selftest, D17-U17b)
+    real, campaign.observe = campaign._surface_open_observe("G-1-026")
+    try:
+        campaign._fake_campaign(H, "t", list(_IDS5), _SCRIPT_T,
+                                mode="b0-template")
+    finally:
+        campaign.observe = real
     campaign._fake_campaign(H, "l", ["D-1-010", "F-1-009"], _SCRIPT_L,
                             mode="b0-lhs")
     mrows = {r["geometry_id"]: r for r in campaign.load_manifest(

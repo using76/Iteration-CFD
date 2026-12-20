@@ -1,0 +1,158 @@
+// SPEC-LIT 144.3 - the ERCOFTAC T3A flat plate (bypass transition) with the
+// Langtry-Menter kOmegaSSTLM model (SPEC-LIT 88, 89; docs/17 B21), on the rig
+// of Gate 88-T / 90-T leg 2 (validate_gates/t3a.rs). The NASA/TMBWG inflow,
+// U = 69.44 m/s and Re/m = 2.00e5, is run at U = 1 m/s and nu = 5e-6 m2/s,
+// the same Re/m. The box is the rig's: the leading edge 0.25 m downstream of
+// the inlet (x = 0), the plate 3 m long (Re_L = 6e5), H = 0.5 m, one cell of
+// 0.01 m in z. The free stream is the TMR's: Tu = 5.855 % and mu_t/mu = 11.90,
+// so k = 1.5 (Tu U)^2 = 0.00514215375 m2/s2, omega = k/(11.90 nu) =
+// 86.42275210084034 1/s, gamma = 1 (Langtry & Menter 2009) and ReThetat =
+// re_thetat_inlet(5.855) = 331.50 (Tu - 0.5658)^-0.671 = 108.41486914151307
+// (ofgpu::models::transition::re_thetat_inlet, SPEC-LIT 89.2).
+//
+// THE MESH HERE IS NOT THE GATE'S. This reader's `cartesian` mesh carries one
+// grading ratio per axis, toward an END of the axis, so it cannot refine x
+// toward an interior leading edge from both sides (SPEC-LIT 144.1). This file
+// is therefore UNIFORM in x (dx = 0.0125 m, the edge on node 20) and graded
+// only to the wall in y (ratio 1000, the rig's, a wall cell of 5.197e-5 m,
+// y+ about 0.4 at u_tau 0.04 m/s). The gate solves the rig's graded harness
+// mesh in memory (ofgpu::blockgen::build_flat_plate_mesh, end-cell ratios
+// 3 / 10 / 1000, three levels); it does not read this file.
+//
+// Boundaries: the inlet is the free stream; the outlet and the top are open at
+// p = 0; the floor ahead of the edge is a `symmetry` plane, the `plate` wall
+// behind it; front and back are the 2-D `empty` constraint. The plate takes
+// SPEC-LIT 29.1's `standard` row (kqRWallFunction, omegaWallFunction,
+// nutkWallFunction): at the plate's y+ < 1 omega's wall function is the
+// viscous omega and nutk's wall value is 0. The harness pins k = 0 and
+// nutLowReWallFunction beside omegaWallFunction instead, a pairing this
+// reader's wall-consistency contract refuses as not one row of 29.1's table
+// (the reason cases/zpgPlateSST.jsonc gives). gamma and ReThetat take
+// zeroGradient at the wall (the reader's preset, Langtry & Menter 2009), as
+// the harness does. k and omega convect with bounded linearUpwind, as the
+// harness's (its free-stream decay is what leg 1 reads); gamma and ReThetat
+// with bounded upwind, the harness's default.
+//
+// T3B and T3A- are not shipped: each runs on the harness with an inflow fitted
+// to its own measured Tu(x) (SPEC-LIT 144.7), which a case file cannot state.
+//
+// UNVERIFIED: no number in this file is a claim about the solution. A 50-
+// iteration smoke run of ofgpu-lowmach is recorded in SPEC-LIT 144.3 as such.
+// ============================================================================
+{
+  "$schema": "https://meteor-cfd.msimul.com/schema/case-1.json",
+  "name": "t3aPlateLM",
+
+  "mesh": {
+    "kind": "cartesian",
+    "bounds": { "min": [-0.25, 0.0, 0.0], "max": [3.0, 0.5, 0.01] },
+    "cells":  [260, 64, 1],
+
+    "boundaries": {
+      "xmin": "inlet", "xmax": "outlet",
+      "ymin": "plate", "ymax": "top",
+      "zmin": "back",  "zmax": "front",
+    },
+
+    // The floor's 20 columns whose centres lie ahead of the edge.
+    "regions": [
+      {
+        "name": "symmetry",
+        "on": "ymin",
+        "shape": { "kind": "box", "min": [-0.25, -1, -1], "max": [0.0, 1, 1] },
+      },
+    ],
+
+    "grading": { "y": { "expansion": 1000.0 } },
+  },
+
+  "physics": {
+    "gravity": [0, 0, 0],
+    "fluid": { "nu": 5e-6, "Pr": 0.71, "Prt": 0.85, "TRef": 293.15 },
+    "buoyancy": "densityRatio",
+  },
+
+  "turbulence": {
+    "kind": "RAS",
+    "model": "kOmegaSSTLM",
+    "wallFunctions": { "kappa": 0.41, "E": 9.8 },
+    "wallTreatment": "standard",
+  },
+
+  "patches": [
+    { "match": "(back|front)", "kind": "empty" },
+    { "match": "symmetry", "kind": "symmetry" },
+    {
+      "match": "inlet",
+      "kind": "inlet",
+      "U": { "type": "fixedValue", "value": [1.0, 0, 0] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "fixedValue", "value": 293.15 },
+      "k": { "type": "fixedValue", "value": 0.00514215375 },
+      "omega": { "type": "fixedValue", "value": 86.42275210084034 },
+      "gamma": { "type": "fixedValue", "value": 1.0 },
+      "ReThetat": { "type": "fixedValue", "value": 108.41486914151307 },
+      "nut": { "type": "calculated", "value": 0.0 },
+    },
+    {
+      "match": "(outlet|top)",
+      "kind": "open",
+      "U": { "type": "zeroGradient" },
+      "p": { "type": "fixedValue", "value": 0.0 },
+      "T": { "type": "zeroGradient" },
+      "k": { "type": "zeroGradient" },
+      "omega": { "type": "zeroGradient" },
+      "gamma": { "type": "zeroGradient" },
+      "ReThetat": { "type": "zeroGradient" },
+      "nut": { "type": "calculated", "value": 0.0 },
+    },
+    {
+      // The plate.
+      "match": ".*",
+      "kind": "wall",
+      "U": { "type": "fixedValue", "value": [0, 0, 0] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "zeroGradient" },
+    },
+  ],
+
+  "initial": {
+    "U": [1.0, 0, 0],
+    "T": 293.15,
+    "p": 0.0,
+    "k": 0.00514215375,
+    "omega": 86.42275210084034,
+    "gamma": 1.0,
+    "ReThetat": 108.41486914151307,
+    "nut": 0,
+  },
+
+  "numerics": {
+    "algorithm": { "kind": "SIMPLE" },
+    "ddt": "steadyState",
+    "div": {
+      "default": "Gauss upwind",
+      "div(phi,U)": "bounded Gauss linearUpwind grad(U)",
+      "div(phi,k)": "bounded Gauss linearUpwind grad(k)",
+      "div(phi,omega)": "bounded Gauss linearUpwind grad(omega)",
+      "div(phi,gamma)": "bounded Gauss upwind",
+      "div(phi,ReThetat)": "bounded Gauss upwind",
+      "div(phi,T)": "bounded Gauss upwind",
+    },
+    "grad": "Gauss linear",
+    "laplacian": { "snGrad": "corrected", "nonOrthogonalCorrectors": 0 },
+    "relaxation": { "U": 0.7, "p": 0.3, "T": 0.7, "k": 0.7, "omega": 0.7, "gamma": 0.7, "ReThetat": 0.7 },
+    "solvers": [
+      { "match": "p", "solver": "PCG", "preconditioner": "DIC", "tolerance": 1e-12, "relTol": 0.05, "maxIter": 2000 },
+      { "match": "U", "solver": "PBiCGStab", "preconditioner": "DILU", "tolerance": 1e-12, "relTol": 0.1,  "maxIter": 200 },
+      { "match": "(k|omega|gamma|ReThetat)", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-12, "relTol": 0.1, "maxIter": 200 },
+      { "match": "T", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-9, "relTol": 0.01, "maxIter": 200 },
+    ],
+  },
+
+  "run": {
+    "endTime": 20000,
+    "deltaT": 1,
+    "adjustTimeStep": false,
+  },
+}

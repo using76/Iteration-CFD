@@ -186,3 +186,34 @@ pub(crate) mod theobald_coupled;
 /// REDUCED smoke on the labelled PLACEHOLDER vessel of
 /// cases/dust/rembeVented.jsonc (docs/17 DST-11).
 pub(crate) mod dst_rembe;
+
+/// docs/19 4.3, Gate VER-01: the steady scalar convection-diffusion MMS -
+/// the observed order of the four convection schemes on the exact
+/// trigonometric field of `vv::mms`, run live on N = 16/32/64 at two
+/// diffusivities, with the result document of docs/19 8.
+pub(crate) mod ver01;
+
+/// docs/19 4.3, Gate VER-02: the unsteady scalar convection-diffusion MMS -
+/// the observed temporal order per ddt scheme on the exact trigonometric
+/// field of `vv::mms` (VER02_2D), one mesh N = 32, three step counts
+/// 20/40/80 to T = 0.5, the fourth series the library's BDF2 with its time
+/// levels and step counter advanced by the harness (docs/19 7-1), with the
+/// result document of docs/19 8.
+pub(crate) mod ver02;
+
+/// docs/19 4.3, Gate VER-15: the VOF verification at harness level -
+/// Zalesak's slotted disc and Rider & Kothe's reversed vortex through
+/// `Vof::solve_alpha` with a prescribed stream-function flux (E1 orders on
+/// N = 50/100/200 and 64/128/256), the damped capillary wave against
+/// Prosperetti's (1981) closed form evaluated live (N = 16/32/64 per
+/// wavelength) and the static drop (N = 16/32/64), with the result document
+/// of docs/19 8 and an exact other-engine merge.
+pub(crate) mod ver15;
+
+/// docs/19 4.3, Gate VER-18 (SPEC-LIT §133.16): species transport through
+/// the sibling `ofgpu-lowmach`, end to end - 1-D binary diffusion of an
+/// equal-W pair and of NH3/air against the erf solution and the binary
+/// mass-averaged velocity (n = 40/80/160 at r = 0.5), and the Boussinesq
+/// lock exchange's front Froude numbers against Benjamin's 1/2 (n =
+/// 16/32/64), with the result document of docs/19 8.
+pub(crate) mod ver18;

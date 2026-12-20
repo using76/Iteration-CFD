@@ -1059,7 +1059,7 @@ mod tests {
 
     #[test]
     fn every_answer_key_is_named_in_the_manifest_and_every_row_has_its_marker() {
-        const SCAN: [(&str, &str); 8] = [
+        const SCAN: [(&str, &str); 9] = [
             ("rust/src/bin/validate.rs", include_str!("../validate.rs")),
             ("rust/src/bin/validate_key/mod.rs", include_str!("mod.rs")),
             ("rust/src/bin/validate_gates/dst_leeds.rs", include_str!("../validate_gates/dst_leeds.rs")),
@@ -1068,6 +1068,7 @@ mod tests {
             ("rust/src/simple.rs", include_str!("../../simple.rs")),
             ("rust/src/fan/tests.rs", include_str!("../../fan/tests.rs")),
             ("rust/src/cht/ambient.rs", include_str!("../../cht/ambient.rs")),
+            ("rust/tests/chem_transport.rs", include_str!("../../../tests/chem_transport.rs")),
         ];
         let needle: &str = concat!("// answer-key", ": ");
         let mut markers: Vec<(String, &str)> = Vec::new();
@@ -1083,7 +1084,7 @@ mod tests {
         let distinct = seen.len();
         seen.dedup();
         assert_eq!(distinct, seen.len(), "a marker appears twice: {seen:?}");
-        assert_eq!(markers.len(), 48, "forty-eight markers, found {markers:?}");
+        assert_eq!(markers.len(), 50, "fifty markers, found {markers:?}");
         let m = Manifest::load().expect("reference/PROVENANCE.md parses");
         let mut row_ids: Vec<&str> = m.rows.iter().map(|r| r.id.as_str()).collect();
         row_ids.sort_unstable();
@@ -1124,6 +1125,8 @@ mod tests {
                 "huang2022-corn-starch-table1",
                 "tmr-ks-cf",
                 "tmr-coles-uplus",
+                "cantera-mixdiff-mix",
+                "cantera-mixdiff-binary",
             ]
         );
         let fetched_ids: Vec<&str> = m

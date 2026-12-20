@@ -59,7 +59,8 @@ use crate::mesh::{GpuMesh, HostMesh};
 use crate::solver::SolverPerformance;
 use crate::turbulence::{
     add_buoyancy_to_epsilon, add_buoyancy_to_k, bound_epsilon, bound_k, k_sources, nut_boundary,
-    nut_k_epsilon, strain_rate_mag, BuoyancyProduction, FlowState, RasCore, TurbulenceControls,
+    continues_without_an_open_step, nut_k_epsilon, strain_rate_mag, BuoyancyProduction, FlowState,
+    RasCore, StepPass, TurbulenceControls,
 };
 use crate::wallfunctions::WallFunctionCoeffs;
 use crate::{Label, Scalar, Tensor};
@@ -873,6 +874,9 @@ impl<'m> RealizableKe<'m> {
         self.correct_nut(gpu, flow)?;
         self.core.store_k_prev(gpu, &self.k.f)?;
 
+        // SPEC-LIT 105.17 (T20-TS-02): the next `correct` is a first step
+        // again - backward's Euler row (105.16). Host-only, no launch.
+        self.core.restart_time_steps();
         Ok(())
     }
 
@@ -885,6 +889,24 @@ impl<'m> RealizableKe<'m> {
         gpu: &Gpu,
         flow: &FlowState,
     ) -> Result<(SolverPerformance, SolverPerformance)> {
+        self.correct_pass(gpu, flow, StepPass::Opens)
+    }
+
+    /// [`RealizableKe::correct`] as one outer pass of a time step (SPEC-LIT
+    /// 13.3, T20-PLM-01): `StepPass::Opens` is `correct`, launch for launch;
+    /// `StepPass::Continues` re-solves the step the last `Opens` pass opened,
+    /// moving no old level and no ddt counter, and is refused (R-P1) when no
+    /// step has been opened since construction or `initialise`.
+    pub fn correct_pass(
+        &mut self,
+        gpu: &Gpu,
+        flow: &FlowState,
+        pass: StepPass,
+    ) -> Result<(SolverPerformance, SolverPerformance)> {
+        // R-P1 (SPEC-LIT 13.3, T20-PLM-01), before any launch.
+        if pass == StepPass::Continues && !self.core.step_is_open() {
+            return Err(continues_without_an_open_step("RealizableKe::correct_pass"));
+        }
         let n = self.core.mesh.n_cells;
         let ctrl = self.core.ctrl;
         let wall = self.core.wall;
@@ -893,9 +915,12 @@ impl<'m> RealizableKe<'m> {
         let nut_max = self.core.nut_max(nu);
 
         self.core.store_k_prev(gpu, &self.k.f)?;
-        advance_time_levels(gpu, &self.core.fld, &mut self.k)?;
-        advance_time_levels(gpu, &self.core.fld, &mut self.epsilon)?;
-        self.core.ddt.advance(ctrl.delta_t);
+        // The opening is a `StepPass::Opens` pass's (SPEC-LIT 13.3, T20-PLM-01).
+        if pass == StepPass::Opens {
+            advance_time_levels(gpu, &self.core.fld, &mut self.k)?;
+            advance_time_levels(gpu, &self.core.fld, &mut self.epsilon)?;
+            self.core.open_time_step(ctrl.delta_t);
+        }
 
         self.core.update_flow_derived(gpu, flow)?;
 
@@ -1248,6 +1273,9 @@ impl<'m> RngKe<'m> {
         self.correct_nut(gpu, flow)?;
         self.core.store_k_prev(gpu, &self.k.f)?;
 
+        // SPEC-LIT 105.17 (T20-TS-02): the next `correct` is a first step
+        // again - backward's Euler row (105.16). Host-only, no launch.
+        self.core.restart_time_steps();
         Ok(())
     }
 
@@ -1267,6 +1295,25 @@ impl<'m> RngKe<'m> {
         flow: &FlowState,
         t: Option<&GpuScalarField>,
     ) -> Result<(SolverPerformance, SolverPerformance)> {
+        self.correct_pass(gpu, flow, t, StepPass::Opens)
+    }
+
+    /// [`RngKe::correct_buoyant`] as one outer pass of a time step (SPEC-LIT
+    /// 13.3, T20-PLM-01): `StepPass::Opens` is `correct_buoyant`, launch for
+    /// launch; `StepPass::Continues` re-solves the step the last `Opens` pass
+    /// opened, moving no old level and no ddt counter, and is refused (R-P1)
+    /// when no step has been opened since construction or `initialise`.
+    pub fn correct_pass(
+        &mut self,
+        gpu: &Gpu,
+        flow: &FlowState,
+        t: Option<&GpuScalarField>,
+        pass: StepPass,
+    ) -> Result<(SolverPerformance, SolverPerformance)> {
+        // R-P1 (SPEC-LIT 13.3, T20-PLM-01), before any launch.
+        if pass == StepPass::Continues && !self.core.step_is_open() {
+            return Err(continues_without_an_open_step("RngKe::correct_pass"));
+        }
         let n = self.core.mesh.n_cells;
         let ctrl = self.core.ctrl;
         let wall = self.core.wall;
@@ -1275,9 +1322,12 @@ impl<'m> RngKe<'m> {
         let nut_max = self.core.nut_max(nu);
 
         self.core.store_k_prev(gpu, &self.k.f)?;
-        advance_time_levels(gpu, &self.core.fld, &mut self.k)?;
-        advance_time_levels(gpu, &self.core.fld, &mut self.epsilon)?;
-        self.core.ddt.advance(ctrl.delta_t);
+        // The opening is a `StepPass::Opens` pass's (SPEC-LIT 13.3, T20-PLM-01).
+        if pass == StepPass::Opens {
+            advance_time_levels(gpu, &self.core.fld, &mut self.k)?;
+            advance_time_levels(gpu, &self.core.fld, &mut self.epsilon)?;
+            self.core.open_time_step(ctrl.delta_t);
+        }
 
         self.core.update_flow_derived(gpu, flow)?;
 
@@ -2570,5 +2620,145 @@ mod tests {
             assert!(runs[0][i].iter().any(|v| *v != 0.0), "{name} is identically zero");
         }
         Ok(())
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 13.3 (T20-PLM-01): outer passes of one time step
+    // ----------------------------------------------------------------------
+
+    /// What T2 needs of either variant.
+    trait Passes {
+        const WHO: &'static str;
+        fn pass(&mut self, gpu: &Gpu, flow: &FlowState, p: StepPass) -> Result<()>;
+        fn plain(&mut self, gpu: &Gpu, flow: &FlowState) -> Result<()>;
+        fn fields(&self) -> [&GpuScalarField; 3];
+        fn counter(&self) -> u64;
+    }
+    impl Passes for RealizableKe<'_> {
+        const WHO: &'static str = "RealizableKe::correct_pass";
+        fn pass(&mut self, gpu: &Gpu, flow: &FlowState, p: StepPass) -> Result<()> {
+            self.correct_pass(gpu, flow, p).map(|_| ())
+        }
+        fn plain(&mut self, gpu: &Gpu, flow: &FlowState) -> Result<()> {
+            self.correct(gpu, flow).map(|_| ())
+        }
+        fn fields(&self) -> [&GpuScalarField; 3] {
+            [self.k(), self.epsilon(), self.nut()]
+        }
+        fn counter(&self) -> u64 {
+            self.core.ddt.state.step
+        }
+    }
+    impl Passes for RngKe<'_> {
+        const WHO: &'static str = "RngKe::correct_pass";
+        fn pass(&mut self, gpu: &Gpu, flow: &FlowState, p: StepPass) -> Result<()> {
+            self.correct_pass(gpu, flow, None, p).map(|_| ())
+        }
+        fn plain(&mut self, gpu: &Gpu, flow: &FlowState) -> Result<()> {
+            self.correct(gpu, flow).map(|_| ())
+        }
+        fn fields(&self) -> [&GpuScalarField; 3] {
+            [self.k(), self.epsilon(), self.nut()]
+        }
+        fn counter(&self) -> u64 {
+            self.core.ddt.state.step
+        }
+    }
+
+    fn bits(gpu: &Gpu, b: &DevBuf<Scalar>) -> Result<Vec<u64>> {
+        Ok(gpu.download(b)?.iter().map(|&v| f64::from(v).to_bits()).collect())
+    }
+
+    /// `k.f0`, `k.f00`, `epsilon.f0`, `epsilon.f00`.
+    fn levels<M: Passes>(gpu: &Gpu, m: &M) -> Result<Vec<Vec<u64>>> {
+        let [k, e, _] = m.fields();
+        Ok(vec![bits(gpu, &k.f0)?, bits(gpu, &k.f00)?, bits(gpu, &e.f0)?, bits(gpu, &e.f00)?])
+    }
+
+    /// T2 on one variant; `make` builds a fresh, initialised model.
+    fn check_passes<M: Passes>(
+        gpu: &Gpu,
+        flow: &FlowState,
+        make: impl Fn() -> Result<M>,
+    ) -> Result<()> {
+        let who = M::WHO;
+        // (a) 4 steps of [Opens, Continues].
+        let mut m = make()?;
+        for s in 1..=4 {
+            m.pass(gpu, flow, StepPass::Opens)?;
+            let (step, lv, k1) = (m.counter(), levels(gpu, &m)?, bits(gpu, &m.fields()[0].f)?);
+            m.pass(gpu, flow, StepPass::Continues)?;
+            assert_eq!(m.counter(), step, "{who} step {s}: the counter moved");
+            assert!(levels(gpu, &m)? == lv, "{who} step {s}: an old level moved");
+            let k2 = bits(gpu, &m.fields()[0].f)?;
+            assert!(k1 != k2, "{who} step {s}: the Continues pass changed no k");
+        }
+        // (b) `Opens` is `correct`, bit for bit.
+        let (mut a, mut b) = (make()?, make()?);
+        for _ in 0..8 {
+            a.plain(gpu, flow)?;
+            b.pass(gpu, flow, StepPass::Opens)?;
+        }
+        for i in [1, 2] {
+            let (x, y) = (bits(gpu, &a.fields()[i].f)?, bits(gpu, &b.fields()[i].f)?);
+            assert!(x == y, "{who}: Opens is not correct on field {}", a.fields()[i].name);
+        }
+        // (c) R-P1 right after initialise.
+        let mut m = make()?;
+        let k0 = bits(gpu, &m.fields()[0].f)?;
+        let want = format!(
+            "{who}: a StepPass::Continues pass re-solves the time step the last \
+             StepPass::Opens pass opened, and no step has been opened since construction \
+             or initialise (SPEC-LIT 13.3). Alternative: make the step's first pass \
+             StepPass::Opens."
+        );
+        match m.pass(gpu, flow, StepPass::Continues) {
+            Err(Error::Config(msg)) => assert_eq!(msg, want),
+            other => panic!("{who}: R-P1 expected, got {other:?}"),
+        }
+        assert!(bits(gpu, &m.fields()[0].f)? == k0, "{who}: the refusal moved k");
+        Ok(())
+    }
+
+    /// **T20-PLM-01 (T2).** In both variants a `StepPass::Continues` pass
+    /// moves no old level and no counter, still does work, `Opens` is
+    /// `correct` bit for bit, and a `Continues` with no opened step is
+    /// refused (SPEC-LIT 13.3). `both_variants_are_bitwise_reproducible`'s
+    /// fixture.
+    #[test]
+    fn a_continuing_pass_moves_no_level_in_either_variant() -> Result<()> {
+        let Some(gpu) = gpu() else { return Ok(()) };
+        let hm = quiet_box();
+        let mesh = GpuMesh::upload(&gpu, &hm)?;
+        let no_walls = crate::field_setup::WallFaces::none(hm.n_boundary_faces);
+        let no_rough = crate::field_setup::NutRoughness::none(hm.n_boundary_faces);
+        let ctrl = TurbulenceControls { steady: false, delta_t: 1e-3, ..Default::default() };
+        let wall = WallFunctionCoeffs::default();
+        let mut u = GpuVectorField::zeros(&gpu, &mesh, "U")?;
+        let uv: Vec<Vec3> = (0..hm.n_cells)
+            .map(|c| Vec3::new(3.0 * hm.c[c].y, 0.7 * hm.c[c].z, 0.0))
+            .collect();
+        gpu.write(&mut u.f, &uv)?;
+        let phi = GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi")?;
+        let flow = FlowState::new(&u, &phi, 1.5e-5);
+        let k0 = vec![0.5 as Scalar; hm.n_cells];
+        let e0 = vec![3.0 as Scalar; hm.n_cells];
+        let (g, f) = (&gpu, &flow);
+        check_passes(g, f, || {
+            let c = RealizableKeCoeffs::default();
+            let mut m = RealizableKe::new(g, &hm, &mesh, c, ctrl, wall, &no_walls, &no_rough)?;
+            g.write(&mut m.k_mut().f, &k0)?;
+            g.write(&mut m.epsilon_mut().f, &e0)?;
+            m.initialise(g, f)?;
+            Ok(m)
+        })?;
+        check_passes(g, f, || {
+            let c = RngKeCoeffs::default();
+            let mut m = RngKe::new(g, &hm, &mesh, c, ctrl, wall, &no_walls, &no_rough)?;
+            g.write(&mut m.k_mut().f, &k0)?;
+            g.write(&mut m.epsilon_mut().f, &e0)?;
+            m.initialise(g, f)?;
+            Ok(m)
+        })
     }
 }

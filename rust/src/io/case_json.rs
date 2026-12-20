@@ -1058,6 +1058,10 @@ pub enum TurbBc {
     /// `lowRe` preset row's `k`, nameable explicitly on one patch.
     #[serde(rename = "kLowReWallFunction")]
     KLowReWallFunction { value: f64 },
+    /// SPEC-LIT §30.1: the LES wall model, nameable on one patch - what the `standard`/`spalding` rows lower to under LES.
+    /// Refused under a RAS model (SPEC-LIT §162.7, R-W1).
+    #[serde(rename = "wernerWengleWallFunction")]
+    WernerWengleWallFunction { value: f64 },
 }
 
 /// The turbulence intensity/mixing-length estimate an inlet carries, in the
@@ -1096,8 +1100,20 @@ pub struct JsonPatchRule {
     pub epsilon: Option<TurbBc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub omega: Option<TurbBc>,
+    /// `nut`'s own condition. A wall rule without one takes its `treatment`'s row: SPEC-LIT §29.1's under RAS,
+    /// §30.1's under LES (`standard`/`spalding` -> `wernerWengleWallFunction`, `lowRe` -> `nutLowReWallFunction`,
+    /// `rough` refused) - SPEC-LIT §162.7.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nut: Option<TurbBc>,
+    /// `nuTilda`'s own condition (SPEC-LIT 58.1); a wall rule without one takes `fixedValue 0`.
+    #[serde(rename = "nuTilda", default, skip_serializing_if = "Option::is_none")]
+    pub nu_tilda: Option<TurbBc>,
+    /// `gamma`'s own condition (SPEC-LIT 89.1, 91.1); a wall rule without one takes `zeroGradient`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamma: Option<TurbBc>,
+    /// `ReThetat`'s own condition (SPEC-LIT 89.1); a wall rule without one takes `zeroGradient`.
+    #[serde(rename = "ReThetat", default, skip_serializing_if = "Option::is_none")]
+    pub re_thetat: Option<TurbBc>,
     /// SPEC-LIT §29.1 route (b): this patch's own `wallTreatment` override,
     /// on a `wall`-kind patch only - `None` falls back to
     /// `turbulence.wallTreatment`, the case-level default. Meaningless (and
@@ -1130,7 +1146,8 @@ pub struct JsonInitial {
     #[serde(rename = "T", default, skip_serializing_if = "Option::is_none")]
     pub t: Option<f64>,
     pub p: f64,
-    /// The four turbulence closure fields, each absent when the case does
+    /// The seven turbulence closure fields (`k`, `epsilon`, `omega`, `nut`,
+    /// `nuTilda`, `gamma`, `ReThetat`), each absent when the case does
     /// not solve it - same reasoning as [`Self::t`]. Present exactly when a
     /// `patches[]` rule must carry the matching [`TurbBc`] - see
     /// [`turb_field_spec`].
@@ -1142,6 +1159,15 @@ pub struct JsonInitial {
     pub omega: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nut: Option<f64>,
+    /// Spalart-Allmaras's working variable nu~, m2/s (SPEC-LIT 58.1); 3 nu to 5 nu in a free stream.
+    #[serde(rename = "nuTilda", default, skip_serializing_if = "Option::is_none")]
+    pub nu_tilda: Option<f64>,
+    /// The transition models' intermittency (SPEC-LIT 89.1, 91.1); 1 in a free stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamma: Option<f64>,
+    /// kOmegaSSTLM's transported Re_theta_t (SPEC-LIT 89.1); from the free stream's Tu (89.2).
+    #[serde(rename = "ReThetat", default, skip_serializing_if = "Option::is_none")]
+    pub re_thetat: Option<f64>,
     /// SPEC-LIT 125.8.1: `initial.regions`, the boxes that override `U`, `p`
     /// and/or `T` in the cells whose centre lies in them. Only
     /// `ofgpu-compressible` applies them, and [`JsonCase::lower`] refuses
@@ -1850,6 +1876,18 @@ pub struct LoweredCase {
     /// `crate::field_setup::WallFaces::from_case` already applies to an
     /// OpenFOAM case with no `nut` file.
     pub nut_field: Option<LoweredScalarField>,
+    /// SPEC-LIT §58.1 (T20-TRB-02a): Spalart-Allmaras's working variable,
+    /// `None` when `initial.nuTilda` is absent. A wall rule that does not
+    /// state it takes `fixedValue 0` (§56.7), whatever `wallTreatment` says.
+    pub nu_tilda_field: Option<LoweredScalarField>,
+    /// SPEC-LIT §89.1/§91.1 (T20-TRB-02a): the intermittency, `None` when
+    /// `initial.gamma` is absent; a wall rule that does not state it takes
+    /// `zeroGradient` (Langtry & Menter 2009).
+    pub gamma_field: Option<LoweredScalarField>,
+    /// SPEC-LIT §89.1 (T20-TRB-02a): the transported onset momentum-thickness
+    /// Reynolds number, `None` when `initial.ReThetat` is absent; a wall
+    /// rule that does not state it takes `zeroGradient`.
+    pub re_thetat_field: Option<LoweredScalarField>,
 
     pub output: Option<JsonOutput>,
 
@@ -1881,6 +1919,9 @@ pub struct LoweredCase {
     /// SPEC-LIT §137.2: the `species`, `chemistry` and `combustion` blocks,
     /// lowered onto one config (§137.7). `None` for every case without them.
     pub chem: Option<crate::io::case_chem::LoweredChem>,
+    /// SPEC-LIT §133.13: a species block without chemistry, lowered. None for
+    /// every other case.
+    pub mixture: Option<crate::io::case_chem::LoweredMixture>,
     /// SPEC-LIT §137.2: the `radiation` block, lowered onto the library's
     /// settings (§137.8). `None` for every case without the block.
     pub radiation: Option<crate::io::case_rad::LoweredRadiation>,
@@ -1928,13 +1969,34 @@ pub struct LoweredInitialRegion {
 }
 
 impl LoweredCase {
+    /// SPEC-LIT §58.1 (T20-TRB-02a): the stated turbulence field named as a
+    /// model's `transported_fields()` (or `nut`) names it - `Some` for a
+    /// field among `k`, `epsilon`, `omega`, `nut`, `nuTilda`, `gamma` and
+    /// `ReThetat` that this case states, `None` for an absent field or any
+    /// other name.
+    pub fn turbulence_field(&self, name: &str) -> Option<&LoweredScalarField> {
+        match name {
+            "k" => self.k_field.as_ref(),
+            "epsilon" => self.epsilon_field.as_ref(),
+            "omega" => self.omega_field.as_ref(),
+            "nut" => self.nut_field.as_ref(),
+            "nuTilda" => self.nu_tilda_field.as_ref(),
+            "gamma" => self.gamma_field.as_ref(),
+            "ReThetat" => self.re_thetat_field.as_ref(),
+            _ => None,
+        }
+    }
+
     /// SPEC-LIT §137.7: a driver's refusal of a case that states species,
     /// chemistry or combustion. Every driver but `ofgpu-lowmach` (§133.11)
     /// would ignore them; `Ok` for every case without them.
     pub fn refuse_chemistry(&self) -> Result<()> {
-        match self.chem {
-            Some(_) => Err(crate::io::case_chem::refuse_chemistry_case("species")),
-            None => Ok(()),
+        // SPEC-LIT §133.13: a non-reacting species case is refused the same
+        // way - ofgpu-lowmach is its one driver too.
+        if self.chem.is_some() || self.mixture.is_some() {
+            Err(crate::io::case_chem::refuse_chemistry_case("species"))
+        } else {
+            Ok(())
         }
     }
 
@@ -1956,6 +2018,21 @@ impl LoweredCase {
             Some(_) => Err(Error::Refused(
                 "vent: the vent block is run by ofgpu-compressible only; this driver \
                  would ignore it (SPEC-LIT §158.8)"
+                    .into(),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// SPEC-LIT §125.8.3: a driver's refusal of a case that states the gas
+    /// block (`physics.compressible`, §122.6). Only `ofgpu-compressible` runs
+    /// it; every other driver would solve another problem with the gas law
+    /// dropped. `Ok` for every case without the block.
+    pub fn refuse_compressible(&self) -> Result<()> {
+        match self.compressible {
+            Some(_) => Err(Error::Refused(
+                "physics.compressible: the gas block is run by ofgpu-compressible only; \
+                 this driver would ignore it (SPEC-LIT §122.6, §125.8.3)"
                     .into(),
             )),
             None => Ok(()),
@@ -2133,6 +2210,9 @@ impl LoweredCase {
             p_solver: self.p_solver,
             u_solver: self.u_solver,
             algorithm: self.algorithm,
+            // SPEC-LIT §57.10 guard 2 judges the entry the momentum
+            // equation runs (T20-TRB-02b, docs/17 A155).
+            json_u_conv: Some(self.div_for("div(phi,U)")),
             ..CaseControls::default()
         };
         if self.run.end_time > 0.0 {
@@ -2406,6 +2486,15 @@ fn validate_constraint_rules(patches: &[JsonPatchRule]) -> Result<()> {
         }
         if rule.nut.is_some() {
             return Err(reject("nut"));
+        }
+        if rule.nu_tilda.is_some() {
+            return Err(reject("nuTilda"));
+        }
+        if rule.gamma.is_some() {
+            return Err(reject("gamma"));
+        }
+        if rule.re_thetat.is_some() {
+            return Err(reject("ReThetat"));
         }
         if rule.wall_treatment.is_some() {
             return Err(reject("treatment"));
@@ -3543,6 +3632,11 @@ fn turb_bc_spec(bc: &TurbBc) -> PatchFieldSpec {
             s.value = vec![*value as Scalar];
             s
         }
+        TurbBc::WernerWengleWallFunction { value } => {
+            let mut s = spec("wernerWengleWallFunction");
+            s.value = vec![*value as Scalar];
+            s
+        }
     }
 }
 
@@ -3564,6 +3658,16 @@ fn wall_preset_bc_spec(
         "k" => treatment.k_type(),
         "epsilon" => treatment.epsilon_type(),
         "omega" => treatment.omega_type(),
+        // T20-TRB-02a D3: nu~ = 0 at a no-slip wall whatever the treatment
+        // (Spalart & Allmaras 1994, SPEC-LIT §56.7 - SA has no wall
+        // function on nu~), the row `blockgen::write_case` writes.
+        "nuTilda" => {
+            let mut s = spec("fixedValue");
+            s.value = vec![0.0 as Scalar];
+            return s;
+        }
+        // Zero normal flux at the wall for both (Langtry & Menter 2009).
+        "gamma" | "ReThetat" => "zeroGradient",
         _ => "zeroGradient",
     };
     let mut s = spec(type_name);
@@ -3576,7 +3680,8 @@ fn wall_preset_bc_spec(
     s
 }
 
-/// `k`/`epsilon`/`omega`/`nut` at one resolved rule - SPEC-LIT §29.1's three
+/// `k`/`epsilon`/`omega`/`nut`/`nuTilda`/`gamma`/`ReThetat` at one resolved
+/// rule - SPEC-LIT §29.1's three
 /// routes, precedence most-specific-wins: the rule's own field-specific
 /// [`TurbBc`] if it has one; otherwise, on a `wall`-kind patch, the
 /// `wallTreatment` preset row (the rule's own `treatment` override if it has
@@ -3601,7 +3706,12 @@ fn turb_field_spec(
         "epsilon" => &rule.epsilon,
         "omega" => &rule.omega,
         "nut" => &rule.nut,
-        _ => unreachable!("turb_field_spec only called with k/epsilon/omega/nut"),
+        "nuTilda" => &rule.nu_tilda,
+        "gamma" => &rule.gamma,
+        "ReThetat" => &rule.re_thetat,
+        _ => unreachable!(
+            "turb_field_spec only called with k/epsilon/omega/nut/nuTilda/gamma/ReThetat"
+        ),
     };
     if let Some(bc) = opt {
         return Ok(turb_bc_spec(bc));
@@ -3636,13 +3746,38 @@ fn turb_field_spec(
     } else {
         treatment
     };
+    // SPEC-LIT §30.1, §162.7 (T20-TRB-04c, D1/D3): under LES `nut`'s wall row
+    // is §30.1's, ahead of `Roughness::resolve`, so `rough` is R-L1 before any
+    // `Ks` question. A hybrid (§57) runs the RAS wall route and keeps §29.1's.
+    if turbulence_kind == Some(TurbulenceKind::Les) && field_name == "nut" && !is_hybrid(model_name) {
+        let t = treatment.les_nut_type_at(&format!("{setting} wallTreatment (turbulence.kind LES)"))?;
+        return Ok(spec(t));
+    }
     let roughness = crate::io::case::Roughness::resolve(
         treatment,
         rule.ks.map(|v| v as Scalar),
         rule.cs.map(|v| v as Scalar),
         &setting,
     )?;
+    // SPEC-LIT §162.5 (T20-TRB-04b, D10): under LES the only `k` is kEqn's
+    // subgrid energy, which no RAS wall function sets - `fixedValue 0` on a
+    // resolved (lowRe) wall, `zeroGradient` beside a wall-modelled `nut`.
+    if turbulence_kind == Some(TurbulenceKind::Les) && field_name == "k" {
+        return Ok(if treatment == crate::io::case::WallTreatment::LowRe {
+            let mut s = spec("fixedValue");
+            s.value = vec![0.0];
+            s
+        } else {
+            spec("zeroGradient")
+        });
+    }
     Ok(wall_preset_bc_spec(treatment, roughness, field_name))
+}
+
+/// True when `model_name` is a hybrid RANS-LES model (§57) - stated under
+/// `"kind": "LES"`, but its walls run the RAS route (`WallFaces::from_case`).
+fn is_hybrid(model_name: Option<&str>) -> bool {
+    model_name.is_some_and(|m| crate::models::registry::available_hybrid_models().contains(&m))
 }
 
 /// Every patch NAME actually present in the mesh: the six boundary slots plus
@@ -4133,10 +4268,41 @@ impl JsonCase {
             }))
         };
 
+        // SPEC-LIT §162.7 (T20-TRB-04c, D4, R-L3): an LES wall model lives on
+        // `nut`'s wall faces, so a wall rule asking for one needs a `nut` field.
+        if turbulence_kind == Some(TurbulenceKind::Les)
+            && self.initial.nut.is_none()
+            && !is_hybrid(turbulence_model.as_deref())
+        {
+            for pname in &names {
+                let rule = resolve_patch_rule(&self.patches, pname)?;
+                let t = rule.wall_treatment.unwrap_or(wall_treatment_default).to_case();
+                if rule.kind != PatchPresetKind::Wall
+                    || rule.nut.is_some()
+                    || t == crate::io::case::WallTreatment::LowRe
+                {
+                    continue;
+                }
+                return Err(Error::Config(format!(
+                    "patches: rule \"{}\" gives its walls wallTreatment \"{}\" (turbulence.kind LES), \
+                     a wall model that lives on nut's wall faces (SPEC-LIT 30.1), but the case states \
+                     no initial.nut, so no nut field is lowered and those walls would run with no wall \
+                     model; state initial.nut (0 is the usual start), or give the walls wallTreatment \
+                     \"lowRe\" for a resolved wall",
+                    rule.pattern,
+                    t.name()
+                )));
+            }
+        }
         let mut k_field = turb_field(self.initial.k, "k", "[0 2 -2 0 0 0 0]")?;
         let mut epsilon_field = turb_field(self.initial.epsilon, "epsilon", "[0 2 -3 0 0 0 0]")?;
         let mut omega_field = turb_field(self.initial.omega, "omega", "[0 0 -1 0 0 0 0]")?;
         let mut nut_field = turb_field(self.initial.nut, "nut", "[0 2 -1 0 0 0 0]")?;
+        // T20-TRB-02a (SPEC-LIT 58.1, 89.1, 91.1): the three fields beyond
+        // the four. They take no part in the §29.1 consistency row below.
+        let nu_tilda_field = turb_field(self.initial.nu_tilda, "nuTilda", "[0 2 -1 0 0 0 0]")?;
+        let gamma_field = turb_field(self.initial.gamma, "gamma", "[0 0 0 0 0 0 0]")?;
+        let re_thetat_field = turb_field(self.initial.re_thetat, "ReThetat", "[0 0 0 0 0 0 0]")?;
 
         // ---- SPEC-LIT §29.1 point 3: the consistency contract -------------
         //
@@ -4296,11 +4462,14 @@ impl JsonCase {
         let cloud = crate::io::case_dust::lower_cloud(self.combustion.as_ref(), self.dust.as_ref(), &cx)?;
         // SPEC-LIT §137.2 and §137.7: the three chemistry blocks, one
         // lowering; each solved species' field is built on the same patch
-        // names and rules as `T`'s. A dust case skips it entirely.
-        let chem = if dust.is_some() {
-            None
+        // names and rules as `T`'s. A dust case skips it entirely. SPEC-LIT
+        // §133.13: a species block without chemistry lowers to the
+        // non-reacting mixture instead (`lower_species_route`).
+        let (chem, mixture) = if dust.is_some() {
+            (None, None)
         } else {
-            crate::io::case_chem::lower_blocks(
+            use crate::io::case_chem::SpeciesRoute;
+            match crate::io::case_chem::lower_species_route(
                 crate::io::case_chem::ChemBlocks {
                     species: self.species.as_ref(),
                     chemistry: self.chemistry.as_ref(),
@@ -4309,8 +4478,21 @@ impl JsonCase {
                 crate::io::case_chem::MixingKind::of_model(turbulence_kind, turbulence_model.as_deref()),
                 compressible.is_some(),
                 Some((&names, &self.patches)),
-            )?
+            )? {
+                SpeciesRoute::None => (None, None),
+                SpeciesRoute::Reacting(c) => (Some(c), None),
+                SpeciesRoute::Mixture(m) => (None, Some(m)),
+            }
         };
+        // SPEC-LIT §133.13: parcels run beside a reacting case or none.
+        if mixture.is_some() && self.parcels.is_some() {
+            return Err(Error::Refused(
+                "parcels: stated beside a non-reacting species case; parcels run beside a \
+                 reacting case or none (SPEC-LIT §137.10), not yet beside a mixture (SPEC-LIT \
+                 §133.13)"
+                    .into(),
+            ));
+        }
         // SPEC-LIT §137.2: a mass coupling's vapour is checked against
         // `species.names` (refused without a species block); the parcels'
         // gravity, when the block states none, is the case's.
@@ -4370,6 +4552,9 @@ impl JsonCase {
             epsilon_field,
             omega_field,
             nut_field,
+            nu_tilda_field,
+            gamma_field,
+            re_thetat_field,
             output: self.output.clone(),
             sources,
             motion,
@@ -4378,6 +4563,7 @@ impl JsonCase {
             compressible,
             parcels,
             chem,
+            mixture,
             radiation,
             turbulence_coeffs,
             dust,
@@ -5227,9 +5413,7 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/schema/case-1.json");
         let shipped = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-        let norm = |s: &str| s.replace("
-", "
-").trim_end().to_string();
+        let norm = |s: &str| s.replace("\r\n", "\n").trim_end().to_string();
         assert_eq!(
             norm(&shipped),
             norm(&emit_schema()),
@@ -6189,6 +6373,9 @@ mod tests {
                 epsilon: None,
                 omega: None,
                 nut: None,
+                nu_tilda: None,
+                gamma: None,
+                re_thetat: None,
                 wall_treatment: None,
                 ks: None,
                 cs: None,
@@ -6205,6 +6392,9 @@ mod tests {
                 epsilon: None,
                 omega: None,
                 nut: None,
+                nu_tilda: None,
+                gamma: None,
+                re_thetat: None,
                 wall_treatment: None,
                 ks: None,
                 cs: None,
@@ -6297,7 +6487,8 @@ mod tests {
         let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/schema");
         std::fs::create_dir_all(&out_dir).expect("create docs/schema");
         let out_path = out_dir.join("case-1.json");
-        std::fs::write(&out_path, emit_schema()).expect("write docs/schema/case-1.json");
+        crate::io::write_atomically(&out_path, emit_schema().as_bytes())
+            .expect("write docs/schema/case-1.json");
         assert!(out_path.exists());
     }
 
@@ -6331,8 +6522,11 @@ mod tests {
             wall_treatment: WallTreatmentKind::Standard,
             coeffs: Default::default(),
         });
+        case.initial.nut = Some(0.0);
         let lowered = case.lower().expect("lowers");
-        let cc = lowered.to_case_controls();
+        let mut cc = lowered.to_case_controls();
+        // A pure LES needs a time scheme (SPEC-LIT §30.2, T20-TRB-01).
+        cc.turb.steady = false;
         let sel = crate::models::registry::select_turbulence_model(&cc)
             .expect("selects without the simulationType complaint");
         assert!(
@@ -6354,6 +6548,187 @@ mod tests {
         let sel2 = crate::models::registry::select_turbulence_model(&cc2)
             .expect("RAS route");
         assert!(format!("{sel2:?}").contains("KOmegaSST"), "got {sel2:?}");
+    }
+
+    /// T-B7 (T20-TRB-04b, SPEC-LIT 162.5, D10): under `"kind": "LES"` a wall
+    /// rule that states no `k` takes kEqn's resolved-wall row - `fixedValue
+    /// 0` under `lowRe`, `zeroGradient` under `standard` - not the RAS
+    /// `kLowReWallFunction`/`kqRWallFunction`.
+    #[test]
+    fn an_les_case_s_k_wall_preset_is_the_resolved_row() {
+        for (wt, want) in [(WallTreatmentKind::LowRe, "fixedValue"), (WallTreatmentKind::Standard, "zeroGradient")] {
+            let mut case = minimal_case_with_mesh("");
+            case.turbulence = Some(JsonTurbulence {
+                kind: TurbulenceKind::Les,
+                model: "kEqn".to_string(),
+                wall_functions: JsonWallFunctions { kappa: 0.41, e: 9.8 },
+                wall_treatment: wt,
+                coeffs: Default::default(),
+            });
+            case.initial.k = Some(1e-4);
+            if wt == WallTreatmentKind::Standard {
+                case.initial.nut = Some(0.0);
+            }
+            let lowered = case.lower().unwrap_or_else(|e| panic!("{wt:?}: {e}"));
+            let k = lowered.k_field.as_ref().expect("initial.k lowers a k field");
+            for (p, s) in &k.boundary {
+                assert_eq!(s.type_name, want, "{wt:?} patch {p}");
+                if want == "fixedValue" {
+                    assert_eq!(s.value, vec![0.0 as Scalar], "{wt:?} patch {p}");
+                }
+            }
+            println!("T-B7: {wt:?} -> k {want} on {} wall patches", k.boundary.len());
+        }
+    }
+
+    /// [`minimal_case_with_mesh`] (six wall patches) under `kind`/`model` at
+    /// `wt`, with `initial.nut` 0 - the T20-TRB-04c fixture.
+    fn nut_case(kind: TurbulenceKind, model: &str, wt: WallTreatmentKind) -> JsonCase {
+        let mut case = minimal_case_with_mesh("");
+        case.turbulence = Some(JsonTurbulence {
+            kind,
+            model: model.to_string(),
+            wall_functions: JsonWallFunctions { kappa: 0.41, e: 9.8 },
+            wall_treatment: wt,
+            coeffs: Default::default(),
+        });
+        case.initial.nut = Some(0.0);
+        case
+    }
+
+    /// The lowered `nut` type on every patch, in patch-name order.
+    fn nut_types(case: &JsonCase) -> Vec<(String, String)> {
+        let lowered = case.lower().unwrap_or_else(|e| panic!("lowers: {e}"));
+        let nut = lowered.nut_field.expect("initial.nut lowers a nut field");
+        nut.boundary.iter().map(|(p, s)| (p.clone(), s.type_name.clone())).collect()
+    }
+
+    /// T20-TRB-04c T2 (SPEC-LIT §30.1, §162.7): under `"kind": "LES"` a wall
+    /// rule without its own `nut` takes §30.1's row; `rough` is R-L1 before
+    /// any `Ks` question; RAS is unchanged; no `initial.nut` beside a wall
+    /// model is R-L3.
+    #[test]
+    fn an_les_case_s_nut_wall_preset_is_the_les_row() {
+        use TurbulenceKind::{Les, Ras};
+        use WallTreatmentKind::{LowRe, Rough, Spalding, Standard};
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        crate::io::contract::reset_warnings();
+        let all = |v: &[(String, String)], want: &str| v.len() == 6 && v.iter().all(|(_, t)| t == want);
+        // Rows.
+        for (wt, want) in [
+            (Standard, "wernerWengleWallFunction"),
+            (Spalding, "wernerWengleWallFunction"),
+            (LowRe, "nutLowReWallFunction"),
+        ] {
+            let got = nut_types(&nut_case(Les, "Smagorinsky", wt));
+            println!("T2 rows: {wt:?} -> {got:?}");
+            assert!(all(&got, want), "{wt:?}: {got:?}");
+        }
+        // Override: the rule's own treatment wins over the case's.
+        let mut case = nut_case(Les, "Smagorinsky", LowRe);
+        let mut first = case.patches[0].clone();
+        first.pattern = "xa".to_string();
+        first.wall_treatment = Some(Spalding);
+        case.patches.insert(0, first);
+        for (p, t) in nut_types(&case) {
+            let want = if p == "xa" { "wernerWengleWallFunction" } else { "nutLowReWallFunction" };
+            assert_eq!(t, want, "override: patch {p}");
+        }
+        // Rough, with and without Ks: R-L1, never the Ks text.
+        for ks in [Some(1e-3), None] {
+            let mut case = nut_case(Les, "Smagorinsky", Rough);
+            case.patches[0].ks = ks;
+            let msg = case.lower().err().expect("rough under LES is refused").to_string();
+            println!("T2 R-L1 (Ks {ks:?}): {msg}");
+            assert!(msg.contains("patches: rule \".*\" wallTreatment (turbulence.kind LES)"), "{msg}");
+            assert!(msg.contains("rough") && msg.contains("wernerWengle"), "{msg}");
+            assert!(!msg.contains("Ks"), "{msg}");
+        }
+        // RAS unchanged.
+        for (wt, want) in [(Standard, "nutkWallFunction"), (Spalding, "nutUWallFunction")] {
+            let got = nut_types(&nut_case(Ras, "kEpsilon", wt));
+            assert!(all(&got, want), "RAS {wt:?}: {got:?}");
+        }
+        // A hybrid under "kind": "LES" runs the RAS wall route: unchanged.
+        let got = nut_types(&nut_case(Les, "kOmegaSSTDDES", Standard));
+        assert!(all(&got, "nutkWallFunction"), "hybrid: {got:?}");
+        // R-L3: a wall model and no initial.nut.
+        let mut case = nut_case(Les, "Smagorinsky", Standard);
+        case.initial.nut = None;
+        let msg = case.lower().err().expect("R-L3").to_string();
+        println!("T2 R-L3: {msg}");
+        assert_eq!(
+            msg,
+            "patches: rule \".*\" gives its walls wallTreatment \"standard\" (turbulence.kind LES), \
+             a wall model that lives on nut's wall faces (SPEC-LIT 30.1), but the case states no \
+             initial.nut, so no nut field is lowered and those walls would run with no wall model; \
+             state initial.nut (0 is the usual start), or give the walls wallTreatment \"lowRe\" for \
+             a resolved wall"
+        );
+        let mut case = nut_case(Les, "Smagorinsky", LowRe);
+        case.initial.nut = None;
+        assert!(case.lower().expect("lowRe without initial.nut lowers").nut_field.is_none());
+    }
+
+    /// T20-TRB-04c T3 (SPEC-LIT §30.1, §162.7): a rule's `nut` can name the
+    /// LES wall model; it lowers as `nutkWallFunction` does, type then value.
+    #[test]
+    fn a_werner_wengle_rule_lowers_to_its_nut_condition() {
+        let bc: TurbBc =
+            serde_json::from_str(r#"{ "type": "wernerWengleWallFunction", "value": 0 }"#).expect("parses");
+        let mut case = nut_case(TurbulenceKind::Les, "Smagorinsky", WallTreatmentKind::LowRe);
+        case.patches[0].nut = Some(bc);
+        let lowered = case.lower().expect("lowers");
+        let nut = lowered.nut_field.expect("nut lowers");
+        assert_eq!(nut.boundary.len(), 6);
+        for (p, s) in &nut.boundary {
+            assert_eq!(s.type_name, "wernerWengleWallFunction", "patch {p}");
+            assert_eq!(s.value, vec![0.0 as Scalar], "patch {p}");
+        }
+        let e = serde_json::from_str::<TurbBc>(r#"{ "type": "wernerWengleWallFunction" }"#)
+            .expect_err("value is required")
+            .to_string();
+        println!("T3 missing value: {e}");
+        assert!(e.contains("value"), "{e}");
+    }
+
+    /// SPEC-LIT §57.10 guard 2 on a JSONC case (T20-TRB-02b, docs/17 A155):
+    /// the hybrid is judged on the `div(phi,U)` entry its momentum equation
+    /// runs - `numerics.div`'s own key, else its `default` - not on the empty
+    /// `fvSchemes` a JSONC case lowers to.
+    #[test]
+    fn a_jsonc_hybrid_is_judged_on_its_own_div_phi_u() {
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let select = |div: &[(&str, &str)]| {
+            let mut case = minimal_case_with_mesh("");
+            case.turbulence = Some(JsonTurbulence {
+                kind: TurbulenceKind::Les,
+                model: "kOmegaSSTDDES".to_string(),
+                wall_functions: JsonWallFunctions { kappa: 0.41, e: 9.8 },
+                wall_treatment: WallTreatmentKind::Standard,
+                coeffs: Default::default(),
+            });
+            case.numerics.div = div.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let mut cc = case.lower().expect("lowers").to_case_controls();
+            cc.turb.steady = false;
+            crate::models::registry::select_turbulence_model(&cc)
+        };
+        // (a) a stated low-dissipation scheme, with an upwind `default` the
+        // fallback cannot pass on by accident.
+        let a = select(&[("default", "Gauss upwind"), ("div(phi,U)", "Gauss linear")]);
+        match &a {
+            Ok(sel) => assert_eq!(sel.model, crate::models::RasModel::HybridSst, "got {sel:?}"),
+            Err(e) => panic!("(a) Gauss linear must select the hybrid, got: {e}"),
+        }
+        // (b) a stated upwind scheme is refused by guard 2.
+        let b = select(&[("default", "Gauss linear"), ("div(phi,U)", "Gauss upwind")]);
+        let e = b.expect_err("(b) Gauss upwind must be refused").to_string();
+        assert!(e.contains("divSchemes/div(phi,U)"), "(b) got: {e}");
+        // (c) no `div(phi,U)` key: the momentum equation's fallback, `default`.
+        let c = select(&[("default", "Gauss linear")]);
+        assert!(c.is_ok(), "(c) default Gauss linear must select, got: {:?}", c.err().map(|e| e.to_string()));
     }
 
     /// SPEC-LIT §134.8 (CHR-16): `turbulence.coeffs` lowers into
@@ -6579,6 +6954,54 @@ mod tests {
             "expected several .jsonc cases under {}, found {checked}",
             cases_dir.display()
         );
+    }
+
+    /// T20-TRB-02b (docs/17 B21): the three shipped twins state the
+    /// literature inflow - T3A's `k = 3/2 (Tu U)^2`, `omega = k/(11.90 nu)`,
+    /// `gamma = 1` and `ReThetat = re_thetat_inlet(Tu)` (SPEC-LIT 88.10,
+    /// 89.2), and SA's `nuTilda = 3 nu` (Spalart & Rumsey 2007, the TMR's) -
+    /// and each lowers under the strict contract.
+    #[test]
+    fn the_shipped_transition_and_sa_cases_state_the_literature_inflow() {
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cases");
+        let read = |f: &str| {
+            let p = dir.join(f);
+            let c = read_case_jsonc(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            let l = c.lower().unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            (c, l)
+        };
+        let rel = |a: f64, b: f64| ((a - b) / b).abs();
+        let (tu, u, nu) = (5.855_f64, 1.0_f64, 5e-6_f64);
+        let k0 = 1.5 * (0.01 * tu * u).powi(2);
+        let omega0 = k0 / (11.90 * nu);
+        let ret0 = crate::models::transition::re_thetat_inlet(tu as Scalar) as f64;
+        let ret_tol = if cfg!(feature = "single") { 1e-5 } else { 1e-12 };
+        for (file, lm) in [("t3aPlateLM.jsonc", true), ("t3aPlateGamma.jsonc", false)] {
+            let (c, l) = read(file);
+            assert_eq!(c.physics.fluid.nu, nu, "{file}");
+            let i = &c.initial;
+            assert!(rel(i.k.expect("k"), k0) < 1e-12, "{file}: k {:?} vs {k0}", i.k);
+            assert!(rel(i.omega.expect("omega"), omega0) < 1e-12, "{file}: omega {:?} vs {omega0}", i.omega);
+            assert_eq!(i.gamma, Some(1.0), "{file}");
+            assert!(l.gamma_field.is_some(), "{file}: gamma lowers");
+            if lm {
+                let r = i.re_thetat.expect("ReThetat");
+                assert!(rel(r, ret0) < ret_tol, "{file}: ReThetat {r} vs {ret0}");
+                assert!(l.re_thetat_field.is_some(), "{file}: ReThetat lowers");
+            } else {
+                assert!(i.re_thetat.is_none() && l.re_thetat_field.is_none(), "{file}");
+            }
+            assert!(i.nu_tilda.is_none(), "{file}");
+        }
+        let (c, l) = read("zpgPlateSA.jsonc");
+        let nu_sa = c.physics.fluid.nu;
+        assert_eq!(nu_sa, 2e-7);
+        let nt = c.initial.nu_tilda.expect("nuTilda");
+        assert!(rel(nt, 3.0 * nu_sa) < 1e-12, "zpgPlateSA: nuTilda {nt} vs {}", 3.0 * nu_sa);
+        assert!(l.nu_tilda_field.is_some() && l.nut_field.is_some());
+        assert!(c.initial.k.is_none() && c.initial.omega.is_none());
     }
 
     // ---- SPEC-LIT §18/§31.1: sources[] --------------------------------------
@@ -7729,5 +8152,196 @@ mod tests {
         assert_eq!(v.wall, crate::dust::vent::MembraneWall::NoSlip);
         let e = low.refuse_vent().err().expect("the vent is refused");
         assert!(e.to_string().contains("ofgpu-compressible"), "{e}");
+    }
+
+    // ------------------------------------------------------------------
+    //  T20-TRB-02a: nuTilda, gamma and ReThetat (SPEC-LIT 58.1, 89.1, 91.1)
+    // ------------------------------------------------------------------
+
+    /// The brief's fixtures: `"SA"` is FX-SA (SpalartAllmaras, lowRe, nu
+    /// 1e-5, nu~ 3e-5), `"LM"` FX-LM (kOmegaSSTLM, standard, nu 5e-6, the
+    /// T3A free stream) and `"GM"` FX-GM (FX-LM under kOmegaSSTGamma with
+    /// every ReThetat entry removed).
+    fn trb02_case_text(model: &str) -> String {
+        const SA_SOLVER: &str = r#"{ "match": "nuTilda", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-12, "relTol": 0.1, "maxIter": 200 },"#;
+        const KW_SOLVER: &str = r#"{ "match": "(k|omega)", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-12, "relTol": 0.1, "maxIter": 200 },"#;
+        let lm_inlet = r#""k": { "type": "fixedValue", "value": 0.00514215375 },
+              "omega": { "type": "fixedValue", "value": 86.42275210084034 },
+              "gamma": { "type": "fixedValue", "value": 1 },
+              "ReThetat": { "type": "fixedValue", "value": 108.41486914151307 },"#;
+        let lm_open = r#""k": { "type": "zeroGradient" }, "omega": { "type": "zeroGradient" },
+              "gamma": { "type": "zeroGradient" },
+              "ReThetat": { "type": "zeroGradient" },"#;
+        let lm_initial = r#""k": 0.00514215375, "omega": 86.42275210084034, "gamma": 1,
+              "ReThetat": 108.41486914151307,"#;
+        let kw_div = r#""div(phi,k)": "bounded Gauss upwind", "div(phi,omega)": "bounded Gauss upwind","#;
+        let (nu, turb, inlet, open, initial, div, relax, solver) = match model {
+            "SA" => (
+                "1e-5",
+                r#""model": "SpalartAllmaras", "wallFunctions": { "kappa": 0.41, "E": 9.8 }, "wallTreatment": "lowRe""#,
+                r#""nuTilda": { "type": "fixedValue", "value": 3e-5 },"#.to_string(),
+                r#""nuTilda": { "type": "zeroGradient" },"#.to_string(),
+                r#""nuTilda": 3e-5,"#.to_string(),
+                r#""div(phi,nuTilda)": "bounded Gauss upwind","#,
+                r#""nuTilda": 0.7"#,
+                SA_SOLVER,
+            ),
+            "LM" | "GM" => {
+                // Every ReThetat entry sits on its own line, so FX-GM is
+                // FX-LM with those lines dropped.
+                let strip = |s: &str| -> String {
+                    s.lines()
+                        .filter(|l| model == "LM" || !l.contains("\"ReThetat\""))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                (
+                    "5e-6",
+                    if model == "LM" {
+                        r#""model": "kOmegaSSTLM", "wallFunctions": { "kappa": 0.41, "E": 9.8 }, "wallTreatment": "standard""#
+                    } else {
+                        r#""model": "kOmegaSSTGamma", "wallFunctions": { "kappa": 0.41, "E": 9.8 }, "wallTreatment": "standard""#
+                    },
+                    strip(lm_inlet),
+                    strip(lm_open),
+                    strip(lm_initial),
+                    kw_div,
+                    r#""k": 0.7, "omega": 0.7"#,
+                    KW_SOLVER,
+                )
+            }
+            other => panic!("no TRB-02 fixture {other}"),
+        };
+        let text = r#"{
+          "name": "saSeed",
+          "mesh": {
+            "kind": "cartesian",
+            "bounds": { "min": [0, 0, 0], "max": [0.4, 0.1, 0.01] },
+            "cells": [8, 6, 1],
+            "boundaries": { "xmin": "inlet", "xmax": "outlet", "ymin": "plate", "ymax": "top", "zmin": "back", "zmax": "front" },
+            "regions": []
+          },
+          "physics": {
+            "gravity": [0, 0, 0],
+            "fluid": { "nu": @NU, "Pr": 0.71, "Prt": 0.85, "TRef": 293.15 },
+            "buoyancy": "densityRatio"
+          },
+          "turbulence": { "kind": "RAS", @TURB },
+          "patches": [
+            { "match": "(back|front)", "kind": "empty" },
+            { "match": "inlet", "kind": "inlet",
+              "U": { "type": "fixedValue", "value": [1, 0, 0] }, "p": { "type": "zeroGradient" },
+              "T": { "type": "fixedValue", "value": 293.15 },
+              @INLET
+              "nut": { "type": "calculated", "value": 0 } },
+            { "match": "(outlet|top)", "kind": "open",
+              "U": { "type": "zeroGradient" }, "p": { "type": "fixedValue", "value": 0 },
+              "T": { "type": "zeroGradient" },
+              @OPEN
+              "nut": { "type": "calculated", "value": 0 } },
+            { "match": ".*", "kind": "wall",
+              "U": { "type": "fixedValue", "value": [0, 0, 0] }, "p": { "type": "zeroGradient" },
+              "T": { "type": "zeroGradient" } }
+          ],
+          "initial": { "U": [1, 0, 0], "T": 293.15, "p": 0, @INITIAL "nut": 0 },
+          "numerics": {
+            "algorithm": { "kind": "SIMPLE" },
+            "ddt": "steadyState",
+            "div": { "default": "Gauss upwind", "div(phi,U)": "Gauss linearUpwind grad(U)", @DIV "div(phi,T)": "bounded Gauss upwind" },
+            "grad": "Gauss linear",
+            "laplacian": { "snGrad": "corrected", "nonOrthogonalCorrectors": 0 },
+            "relaxation": { "U": 0.7, "p": 0.3, "T": 0.7, @RELAX },
+            "solvers": [
+              { "match": "p", "solver": "PCG", "preconditioner": "DIC", "tolerance": 1e-12, "relTol": 0.05, "maxIter": 2000 },
+              { "match": "U", "solver": "PBiCGStab", "preconditioner": "DILU", "tolerance": 1e-12, "relTol": 0.1, "maxIter": 200 },
+              @SOLVER
+              { "match": "T", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-9, "relTol": 0.01, "maxIter": 200 }
+            ]
+          },
+          "run": { "endTime": 2, "deltaT": 1, "adjustTimeStep": false }
+        }"#;
+        text.replace("@NU", nu)
+            .replace("@TURB", turb)
+            .replace("@INLET", &inlet)
+            .replace("@OPEN", &open)
+            .replace("@INITIAL", &initial)
+            .replace("@DIV", div)
+            .replace("@RELAX", relax)
+            .replace("@SOLVER", solver)
+    }
+
+    fn trb02_lower(text: &str) -> Result<LoweredCase> {
+        read_case_jsonc_str(text, "trb02 fixture")?.lower()
+    }
+
+    /// T-A1: `initial.nuTilda` lowers onto `nu_tilda_field` with its stated
+    /// patch conditions, the wall rule that states none takes `fixedValue 0`
+    /// (SPEC-LIT 56.7), and `wallTreatment lowRe` is accepted under SA.
+    #[test]
+    fn jsonc_nu_tilda_lowers_with_the_sa_wall_row() {
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let l = trb02_lower(&trb02_case_text("SA")).expect("FX-SA lowers");
+        let f = l.nu_tilda_field.as_ref().expect("initial.nuTilda lowers");
+        assert_eq!(f.internal_uniform, 3e-5 as Scalar);
+        assert_eq!(f.dimensions, "[0 2 -1 0 0 0 0]");
+        let b = |p: &str| f.boundary.get(p).unwrap_or_else(|| panic!("no {p}")).clone();
+        assert_eq!(b("inlet").type_name, "fixedValue");
+        assert_eq!(b("inlet").value, vec![3e-5 as Scalar]);
+        assert_eq!(b("plate").type_name, "fixedValue");
+        assert_eq!(b("plate").value, vec![0.0 as Scalar]);
+        assert_eq!(b("top").type_name, "zeroGradient");
+        assert_eq!(b("outlet").type_name, "zeroGradient");
+        assert_eq!(b("back").type_name, "empty");
+        assert_eq!(b("front").type_name, "empty");
+        let nut = l.nut_field.as_ref().expect("initial.nut lowers");
+        assert_eq!(nut.boundary["plate"].type_name, "nutLowReWallFunction");
+        assert!(l.gamma_field.is_none() && l.re_thetat_field.is_none());
+        assert_eq!(l.turbulence_field("nuTilda"), Some(f));
+        assert!(l.turbulence_field("bogus").is_none());
+        assert!(l.turbulence_field("gamma").is_none());
+    }
+
+    /// T-A2: `initial.gamma` and `initial.ReThetat` lower dimensionless, the
+    /// wall rule that states neither takes `zeroGradient` for both
+    /// (Langtry & Menter 2009).
+    #[test]
+    fn jsonc_gamma_and_rethetat_lower_with_the_transition_wall_row() {
+        let l = trb02_lower(&trb02_case_text("LM")).expect("FX-LM lowers");
+        let g = l.gamma_field.as_ref().expect("initial.gamma lowers");
+        assert_eq!(g.internal_uniform, 1.0 as Scalar);
+        assert_eq!(g.dimensions, "[0 0 0 0 0 0 0]");
+        assert_eq!(g.boundary["inlet"].type_name, "fixedValue");
+        assert_eq!(g.boundary["inlet"].value, vec![1.0 as Scalar]);
+        assert_eq!(g.boundary["plate"].type_name, "zeroGradient");
+        let r = l.re_thetat_field.as_ref().expect("initial.ReThetat lowers");
+        assert_eq!(r.internal_uniform, 108.41486914151307 as Scalar);
+        assert_eq!(r.dimensions, "[0 0 0 0 0 0 0]");
+        assert_eq!(r.boundary["inlet"].type_name, "fixedValue");
+        assert_eq!(r.boundary["inlet"].value, vec![108.41486914151307 as Scalar]);
+        assert_eq!(r.boundary["plate"].type_name, "zeroGradient");
+        assert!(l.nu_tilda_field.is_none());
+        assert_eq!(l.turbulence_field("ReThetat"), Some(r));
+        // FX-GM states no ReThetat at all.
+        let gm = trb02_lower(&trb02_case_text("GM")).expect("FX-GM lowers");
+        assert!(gm.gamma_field.is_some() && gm.re_thetat_field.is_none());
+    }
+
+    /// T-A3: the three keys follow the constraint refusal (R2) and the
+    /// non-wall condition rule (R1) of the four that came before them.
+    #[test]
+    fn jsonc_new_turbulence_keys_follow_the_constraint_and_condition_rules() {
+        let sa = trb02_case_text("SA").replace(
+            r#"{ "match": "(back|front)", "kind": "empty" }"#,
+            r#"{ "match": "(back|front)", "kind": "empty", "nuTilda": { "type": "zeroGradient" } }"#,
+        );
+        let e = trb02_lower(&sa).err().expect("nuTilda on an empty rule is refused").to_string();
+        assert!(e.contains("CONSTRAINT") && e.contains("\"nuTilda\""), "{e}");
+
+        let lm = trb02_case_text("LM")
+            .replace(r#""ReThetat": { "type": "fixedValue", "value": 108.41486914151307 },"#, "");
+        let e = trb02_lower(&lm).err().expect("the inlet without ReThetat is refused").to_string();
+        assert!(e.contains("has no \"ReThetat\" condition"), "{e}");
+        assert!(e.contains("initial.ReThetat is given"), "{e}");
     }
 }

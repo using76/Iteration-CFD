@@ -1262,3 +1262,64 @@ fn a_hybrid_and_a_transition_model_together_are_refused_by_name() {
     assert!(s.contains("sstKSources"), "the refusal does not name the buffer: {s}");
     assert!(s.contains("88.9"), "the refusal does not cite the section: {s}");
 }
+
+/// **T-B1 (T20-TRB-02a D7): the coupled drivers' `initialise` bounds the
+/// attached LM fields, as the harness does by hand.**
+///
+/// `CoupledKOmegaSst::initialise` calls `KOmegaSst::initialise_transition`
+/// before `KOmegaSst::initialise`, the harness order (t3a.rs). Out-of-range
+/// starts, gamma 1.5 and ReThetat 5, come out at `gamma_max` 1 and
+/// `re_thetat_min` 20. `KOmegaSst::initialise` alone is the harness's
+/// boundary and leaves them as written.
+#[test]
+fn coupled_sst_initialise_bounds_the_attached_lm_fields() {
+    use crate::models::CoupledTurbulence;
+    let Some(gpu) = gpu() else { return };
+    let hm = block(4);
+    let mesh = crate::mesh::GpuMesh::upload(&gpu, &hm).expect("mesh");
+    let n = hm.n_cells;
+    let wf = crate::field_setup::WallFaces::none(hm.n_boundary_faces);
+    let no_roughness = crate::field_setup::NutRoughness::none(hm.n_boundary_faces);
+    let u = GpuVectorField::zeros(&gpu, &mesh, "U").expect("U");
+    let phi = GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi").expect("phi");
+    let flow = FlowState::new(&u, &phi, 1e-5);
+    let mut y: DevBuf<Scalar> = gpu.zeros(n).expect("y");
+    gpu.write(&mut y, &vec![0.05 as Scalar; n]).expect("write y");
+    let (g, h, me, w, yy, nr) = (&gpu, &hm, &mesh, &wf, &y, &no_roughness);
+    let build = move || {
+        let mut m = crate::models::KOmegaSst::new(
+            g,
+            h,
+            me,
+            Default::default(),
+            crate::io::case::TurbulenceControls::default(),
+            crate::wallfunctions::WallFunctionCoeffs::default(),
+            w,
+            yy,
+            nr,
+        )
+        .expect("sst");
+        g.write(&mut m.k_mut().f, &vec![0.05 as Scalar; n]).expect("k");
+        g.write(&mut m.omega_mut().f, &vec![50.0 as Scalar; n]).expect("omega");
+        let mut lm = LangtryMenter::new(g, me, LmCoeffs::default(), LmControls::default(), yy)
+            .expect("lm");
+        g.write(&mut lm.gamma_mut().f, &vec![1.5 as Scalar; n]).expect("gamma");
+        g.write(&mut lm.re_thetat_mut().f, &vec![5.0 as Scalar; n]).expect("rtt");
+        m.set_transition(Some(lm)).expect("attach");
+        m
+    };
+    let read = |f: &crate::field::GpuScalarField| -> Vec<Scalar> { gpu.download(&f.f).expect("read") };
+
+    let mut plain = build();
+    plain.initialise(&gpu, &flow).expect("init");
+    let lm = plain.transition().expect("attached");
+    assert!(read(lm.gamma()).iter().all(|&v| v == 1.5 as Scalar), "the harness boundary moved gamma");
+    assert!(read(lm.re_thetat()).iter().all(|&v| v == 5.0 as Scalar), "the harness boundary moved ReThetat");
+
+    let mut c = crate::models::CoupledKOmegaSst::new(build(), None);
+    c.initialise(&gpu, &flow).expect("init");
+    let lm = c.model().transition().expect("attached");
+    let (gm, rt) = (read(lm.gamma()), read(lm.re_thetat()));
+    assert!(gm.iter().all(|&v| v == 1.0 as Scalar), "gamma not bounded to 1: {:?}", &gm[..4]);
+    assert!(rt.iter().all(|&v| v == 20.0 as Scalar), "ReThetat not bounded to 20: {:?}", &rt[..4]);
+}

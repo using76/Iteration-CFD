@@ -81,15 +81,17 @@ use std::time::Instant;
 
 use ofgpu::field_ops::{self, FieldKernels};
 use ofgpu::field_setup::{
-    harvest_scalar_field, harvest_vector_field, setup_scalar_field_with, setup_vector_field_with,
-    BcInputs, PrghInputs,
+    harvest_scalar_field, harvest_vector_field, setup_scalar_field, setup_scalar_field_with,
+    setup_vector_field_with, validate_wall_rows, BcInputs, NutRoughness, PrghInputs, WallFaces,
 };
-use ofgpu::io::case::{find_start_time, format_time_name};
+use ofgpu::io::case::{find_start_time, format_time_name, LinearSolverKind};
 use ofgpu::io::dict::FoamDict;
-use ofgpu::io::fields::{read_scalar_field, read_vector_field};
+use ofgpu::io::fields::{read_scalar_field, read_vector_field, RawScalarField};
 use ofgpu::io::polymesh::{build_host_mesh, read_poly_mesh};
+use ofgpu::models::{build_coupled, CoupledTurbulence};
 use ofgpu::restart::{self, RestartData};
-use ofgpu::vof::{phase_names, Vof, VofControls, VofProperties};
+use ofgpu::turbulence::FlowState;
+use ofgpu::vof::{phase_names, PhaseChangeModel, Vof, VofControls, VofProperties, VofRas, VofThermal};
 use ofgpu::{Error, Gpu, GpuMesh, HostMesh, Result, Scalar, Vec3};
 
 #[path = "common/mod.rs"]
@@ -409,7 +411,16 @@ fn run(o: &Options) -> Result<()> {
 
     // ---- the case ---------------------------------------------------------
     let names = phase_names(case)?;
-    let props = VofProperties::from_case(case)?;
+    // SPEC-LIT 20.7 (T20-VOF-04): the energy equation is on iff the
+    // start-time directory has a `T`; then `dSigmaDT` is `VofThermal`'s to
+    // read. The probe does not fail: a case without a start time fails
+    // where it always failed, below.
+    let t_present = find_start_time(case).map(|s| case.join(s).join("T").exists()).unwrap_or(false);
+    let props = if t_present {
+        VofProperties::from_case_with_energy(case)?
+    } else {
+        VofProperties::from_case(case)?
+    };
     let mut ctrl = VofControls::from_case(case)?;
 
     let control_dict = case.join("system").join("controlDict");
@@ -463,6 +474,47 @@ fn run(o: &Options) -> Result<()> {
         0.0
     };
 
+    // SPEC-LIT 20.6 (T20-VOF-03): a RAS case runs its model in the mixture.
+    // `None` for every laminar case, which then takes exactly the path it
+    // always took. The models take deltaT once, at construction, and the
+    // checkpoint carries no turbulence field, so what would change either
+    // under a running model is refused here, before a kernel launches.
+    let ras = VofRas::from_case(case, &props, &ctrl)?;
+    if let Some(r) = &ras {
+        let model = r.selection.model.name();
+        if o.max_co > 0.0 {
+            return Err(Error::Config(format!(
+                "-maxCo {}: a turbulent ofgpu-vof run ({model}) steps at a fixed deltaT, because \
+                 the RAS models take deltaT once, at construction (SPEC-LIT 20.6). Drop -maxCo, \
+                 or run the case laminar",
+                g(o.max_co)
+            )));
+        }
+        for (flag, set) in [
+            ("-restartWrite", o.restart_write.is_some()),
+            ("-restartFrom", o.restart_from.is_some()),
+        ] {
+            if set {
+                return Err(Error::Config(format!(
+                    "{flag}: the .mcr checkpoint carries no turbulence field, so a turbulent \
+                     ofgpu-vof run ({model}) cannot be written to or resumed from one \
+                     (SPEC-LIT 20.6)"
+                )));
+            }
+        }
+        let n = f64::from(end_time) / f64::from(ctrl.delta_t);
+        if (n - n.round()).abs() > 1e-6 * n.max(1.0) {
+            return Err(Error::Config(format!(
+                "endTime {} / deltaT {} = {} steps, not a whole number: the last step would be \
+                 clipped to land on endTime, and a turbulent ofgpu-vof run ({model}) holds one \
+                 deltaT from construction (SPEC-LIT 20.6). Make endTime a whole number of deltaT",
+                g(f64::from(end_time)),
+                g(f64::from(ctrl.delta_t)),
+                g(n)
+            )));
+        }
+    }
+
     println!("\n{}", props.describe(&names));
     println!("Atwood number {}", g(f64::from(props.atwood())));
     println!(
@@ -471,14 +523,26 @@ fn run(o: &Options) -> Result<()> {
         ctrl.n_non_orth_correctors,
         if ctrl.momentum_predictor { "on" } else { "off" }
     );
-    println!(
-        "alpha: maxAlphaCo {}, up to {} sub-cycles, {} Zalesak limiter \
-         iteration(s), cAlpha {}",
-        g(f64::from(ctrl.max_alpha_co)),
-        ctrl.max_sub_cycles,
-        ctrl.n_limiter_iters,
-        g(f64::from(props.c_alpha))
-    );
+    if ctrl.n_alpha_sub_cycles > 0 {
+        // T20-VOF-01, SPEC-LIT §20.2: a prescribed count, maxAlphaCo its guard.
+        println!(
+            "alpha: {} sub-cycles prescribed by nAlphaSubCycles (maxAlphaCo {} is \
+             the guard), {} Zalesak limiter iteration(s), cAlpha {}",
+            ctrl.n_alpha_sub_cycles,
+            g(f64::from(ctrl.max_alpha_co)),
+            ctrl.n_limiter_iters,
+            g(f64::from(props.c_alpha))
+        );
+    } else {
+        println!(
+            "alpha: maxAlphaCo {}, up to {} sub-cycles, {} Zalesak limiter \
+             iteration(s), cAlpha {}",
+            g(f64::from(ctrl.max_alpha_co)),
+            ctrl.max_sub_cycles,
+            ctrl.n_limiter_iters,
+            g(f64::from(props.c_alpha))
+        );
+    }
     // SPEC-LIT §13.4.2: the numerics this run will actually use, per entry
     // and by that entry's own key. Everything but the first line here was
     // read by nobody before this sweep - see `VofControls::from_case`.
@@ -508,11 +572,79 @@ fn run(o: &Options) -> Result<()> {
         g(f64::from(end_time)),
         g(f64::from(write_interval))
     );
+    if let Some(r) = &ras {
+        println!("{}", r.describe());
+    }
 
     // ---- fields -----------------------------------------------------------
     let start = find_start_time(case)?;
     let dir = case.join(&start);
     let alpha_name = format!("alpha.{}", names[0]);
+
+    // SPEC-LIT 20.7: the mixture energy equation, and through it §87's
+    // Marangoni model from the case. `None` for a case without `T`, which
+    // then takes exactly the path it always took. The checkpoint carries no
+    // `T`, so a restart is refused before a kernel launches.
+    let thermal = VofThermal::from_case(case, &props, &dir)?;
+    if thermal.is_some() {
+        for (flag, set) in [
+            ("-restartWrite", o.restart_write.is_some()),
+            ("-restartFrom", o.restart_from.is_some()),
+        ] {
+            if set {
+                return Err(Error::Config(format!(
+                    "{flag}: the .mcr checkpoint carries no T, so an ofgpu-vof run with the energy \
+                     equation cannot be written to or resumed from one (SPEC-LIT 20.7)"
+                )));
+            }
+        }
+    }
+    if let Some(th) = &thermal {
+        println!("{}", th.describe(&names));
+    }
+
+    // SPEC-LIT 20.8: cavitation as a mass-transfer hook. `None` for a case
+    // without `phaseChangeModel`, which then takes exactly the path it always
+    // took. Refused beside a start-time `T`, a RAS model and a checkpoint.
+    // SPEC-LIT 20.9: Lee's thermal model through the same hook needs the
+    // start-time `T` instead; the RAS and checkpoint refusals cover it.
+    let phase_change = PhaseChangeModel::from_case(case, &props)?;
+    if let Some(pc) = &phase_change {
+        let name = pc.name();
+        let is_lee = matches!(pc, PhaseChangeModel::Lee { .. });
+        if is_lee && thermal.is_none() {
+            return Err(Error::Config(format!(
+                "phaseChangeModel Lee needs the energy equation, and {start}/T does not exist (SPEC-LIT 20.9)"
+            )));
+        }
+        if !is_lee && thermal.is_some() {
+            return Err(Error::Config(format!(
+                "phaseChangeModel {name} with a start-time T: the cavitation models of SPEC-LIT 20.8 carry no \
+                 latent heat, and the energy equation of SPEC-LIT 20.7 would read the mass exchange as sensible \
+                 heat; run without 0/T"
+            )));
+        }
+        if ras.is_some() {
+            return Err(Error::Config(format!(
+                "phaseChangeModel {name} with simulationType RAS: no gate covers the RAS models in a dilating \
+                 mixture flux (SPEC-LIT 20.8); run laminar"
+            )));
+        }
+        for (flag, set) in [
+            ("-restartWrite", o.restart_write.is_some()),
+            ("-restartFrom", o.restart_from.is_some()),
+        ] {
+            if set {
+                return Err(Error::Config(format!(
+                    "{flag}: an ofgpu-vof run with phaseChangeModel is not written to or resumed from a .mcr \
+                     checkpoint: the checkpoint carries alpha, U, p_rgh, phi, alphaPhi, rhoPhi and rho0, which is \
+                     everything a phase-change step reads, but no test proves a resumed run bit for bit yet \
+                     (SPEC-LIT 20.8)"
+                )));
+            }
+        }
+        println!("{}", pc.describe(&names, &props));
+    }
 
     let alpha_path = dir.join(&alpha_name);
     if !alpha_path.exists() {
@@ -529,6 +661,26 @@ fn run(o: &Options) -> Result<()> {
     let mut raw_p = read_scalar_field(&dir.join("p_rgh"), hm.n_cells)?;
 
     let mut vof = Vof::new(&gpu, &hm, &m, props, ctrl)?;
+    if let Some(b) = vof.p_rgh_gamg() {
+        // SPEC-LIT 20.10: p_rgh's own GAMG backend.
+        let c = b.run_controls();
+        let role = match c.solver {
+            LinearSolverKind::Gamg => "solver",
+            LinearSolverKind::PCG => "preconditioner of PCG",
+            LinearSolverKind::PBiCGStab => "preconditioner of PBiCGStab",
+        };
+        println!(
+            "p_rgh: GAMG as the {role} on a hierarchy of its own, re-gathered on the kept aggregation while the \
+             matrix moves (cacheAgglomeration {}; SPEC-LIT 20.10, 141.8)",
+            if c.gamg.cache_agglomeration { "on" } else { "off" }
+        );
+    }
+    if let Some(th) = thermal {
+        vof.enable_energy(&gpu, th)?;
+    }
+    if let Some(pc) = phase_change {
+        vof.enable_phase_change(&gpu, pc)?;
+    }
 
     // SPEC-LIT 120.14: this driver runs `Vof::refresh_vof_family` every
     // step, so it - and only it - honours the four VOF-family names, each
@@ -584,6 +736,17 @@ fn run(o: &Options) -> Result<()> {
     } else {
         setup_scalar_field_with(&gpu, vof.p_rgh_mut(), &raw_p, &hm, vof_family)?;
     }
+
+    // SPEC-LIT 20.7: `T`, set up as any scalar field; `raw_t` is the template
+    // `write_time` harvests into.
+    let mut raw_t = match vof.temperature_mut() {
+        Some(t) => {
+            let raw = read_scalar_field(&dir.join("T"), hm.n_cells)?;
+            setup_scalar_field_with(&gpu, t, &raw, &hm, BcInputs::default())?;
+            Some(raw)
+        }
+        None => None,
+    };
 
     // SPEC-LIT S39: the contact angle, out of the SAME alpha field entries
     // `setup_scalar_field` just read. A case naming neither
@@ -668,6 +831,61 @@ fn run(o: &Options) -> Result<()> {
         gpu.write(vof.rho_old_mut(), &from_restart_scalars(&rho0.internal))?;
     }
 
+    // SPEC-LIT 20.6: the model, built and seeded the way ofgpu-buoyant
+    // builds its own (§30.2), on the VOF flux. `raws` are the `0/`
+    // templates `write_time` harvests into, in the order they are written.
+    let mut turb: Option<(Box<dyn CoupledTurbulence + '_>, Vec<(&'static str, RawScalarField)>)> = None;
+    if let Some(r) = &ras {
+        let diss = r.dissipation();
+        for f in ["k", diss, "nut"] {
+            let p = dir.join(f);
+            if !p.exists() {
+                return Err(Error::Config(format!(
+                    "{}: no {f} field. A turbulent ofgpu-vof run ({}) needs k, {diss} and nut at \
+                     the start time; nut's patch types are its wall treatment (SPEC-LIT 15.5, 20.6)",
+                    p.display(),
+                    r.selection.model.name()
+                )));
+            }
+        }
+        let mut raw_k = read_scalar_field(&dir.join("k"), hm.n_cells)?;
+        let mut raw_diss = read_scalar_field(&dir.join(diss), hm.n_cells)?;
+        let mut raw_nut = read_scalar_field(&dir.join("nut"), hm.n_cells)?;
+        {
+            let (eps_slot, omega_slot) = if diss == "omega" {
+                (None, Some(&mut raw_diss))
+            } else {
+                (Some(&mut raw_diss), None)
+            };
+            validate_wall_rows(&hm.patches, Some(&mut raw_nut), Some(&mut raw_k), eps_slot, omega_slot)?;
+        }
+        let wall = WallFaces::from_case(&raw_diss, Some(&raw_nut), &hm)?;
+        let rough = NutRoughness::from_case(Some(&raw_nut), &hm)?;
+        let mut model = build_coupled(&gpu, &hm, &m, &r.cc, &r.selection, &wall, &rough)?;
+        for (fname, field) in model.output_fields_mut() {
+            let raw = match fname {
+                "k" => &raw_k,
+                "nut" => &raw_nut,
+                n if n == diss => &raw_diss,
+                other => {
+                    return Err(Error::Config(format!(
+                        "ofgpu-vof: the {} model owns a field {other} this driver does not read \
+                         (SPEC-LIT 20.6)",
+                        r.selection.model.name()
+                    )))
+                }
+            };
+            setup_scalar_field(&gpu, field, raw, &hm)?;
+        }
+        model.initialise(&gpu, &FlowState::new(vof.u(), vof.phi(), r.nu))?;
+        println!("turbulence model: {}", model.name());
+        turb = Some((model, vec![("k", raw_k), (diss, raw_diss), ("nut", raw_nut)]));
+    }
+    let turb_fk = match &turb {
+        Some(_) => Some(FieldKernels::new(&gpu)?),
+        None => None,
+    };
+
     println!(
         "interface normal eps = {} (SPEC-LIT 20.1, stated as the section asks)",
         sci(f64::from(vof.interface_eps()), 3)
@@ -722,7 +940,31 @@ fn run(o: &Options) -> Result<()> {
             dt = end_time - t;
         }
 
-        let perf = vof.step(&gpu, dt)?;
+        // SPEC-LIT 20.6's order under RAS: the step with nu_t^n, then the
+        // inletOutlet faces of the transported fields from the NEW phi, then
+        // the model on the new U and phi.
+        let mut turb_res = String::new();
+        let perf = match turb.as_mut() {
+            None => vof.step(&gpu, dt)?,
+            Some((model, _)) => {
+                let perf = vof.step_with_nut(&gpu, dt, model.nut())?;
+                let fk = turb_fk.as_ref().expect("built with the model");
+                for (name, f) in model.output_fields_mut() {
+                    if name != "nut" {
+                        field_ops::update_inlet_outlet_scalar(&gpu, fk, f, vof.phi())?;
+                    }
+                }
+                let nu = ras.as_ref().expect("a model is built only under RAS").nu;
+                let (d, k) = model.correct(&gpu, &FlowState::new(vof.u(), vof.phi(), nu), None)?;
+                let diss = ras.as_ref().expect("RAS").dissipation();
+                turb_res = format!(
+                    "  {diss} {}  k {}",
+                    sci(f64::from(d.initial_residual), 2),
+                    sci(f64::from(k.initial_residual), 2)
+                );
+                perf
+            }
+        };
         t += dt;
         step += 1;
 
@@ -748,9 +990,31 @@ fn run(o: &Options) -> Result<()> {
             t_prev = t;
         } else if step == 1 || step % o.report_every == 0 || t >= end_time {
             let (lo, hi) = vof.alpha_bounds(&gpu)?;
+            // SPEC-LIT 20.7: `T`'s range, downloaded at report steps only.
+            let t_range = match vof.temperature() {
+                Some(tf) => {
+                    let tv = gpu.download(&tf.f)?;
+                    let (a, b) = tv[..hm.n_cells]
+                        .iter()
+                        .fold((Scalar::INFINITY, Scalar::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
+                    format!("  T [{}, {}]", g(f64::from(a)), g(f64::from(b)))
+                }
+                None => String::new(),
+            };
+            // SPEC-LIT 20.8: the step's mass-transfer rate, cells only.
+            let mdot_range = match vof.mass_transfer_rate() {
+                Some(md) => {
+                    let v = gpu.download(md)?;
+                    let (a, b) = v[..hm.n_cells]
+                        .iter()
+                        .fold((Scalar::INFINITY, Scalar::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
+                    format!("  mdot [{}, {}]", g(f64::from(a)), g(f64::from(b)))
+                }
+                None => String::new(),
+            };
             println!(
                 "step {step:>5}  t = {:>10}  dt {:>10}  alphaCo {:>8}  x{} sub  p_rgh {} -> {} in {} \
-                 iters  continuity {}  alpha [{}, {}]",
+                 iters  continuity {}  alpha [{}, {}]{turb_res}{t_range}{mdot_range}",
                 g(f64::from(t)),
                 g(f64::from(dt)),
                 g(f64::from(perf.alpha_courant)),
@@ -780,6 +1044,8 @@ fn run(o: &Options) -> Result<()> {
             write_time(
                 &gpu, &vof, &hm, case, t, &output, cart.as_ref(), volume.as_ref(), &alpha_name,
                 &mut raw_alpha, &mut raw_u, &mut raw_p,
+                turb.as_mut().map(|(t, raws)| (&**t, raws)),
+                raw_t.as_mut(),
             )?;
             next_write += write_interval;
         }
@@ -809,11 +1075,16 @@ fn run(o: &Options) -> Result<()> {
         sci(f64::from((v1 - v0) / v0.max(Scalar::MIN_POSITIVE)), 2)
     );
     println!("alpha in [{}, {}]", sci(f64::from(lo), 3), g(f64::from(hi)));
+    if let Some(b) = vof.p_rgh_gamg() {
+        println!("{}", b.summary());
+    }
 
     if o.do_write {
         write_time(
             &gpu, &vof, &hm, case, t, &output, cart.as_ref(), volume.as_ref(), &alpha_name,
             &mut raw_alpha, &mut raw_u, &mut raw_p,
+            turb.as_mut().map(|(t, raws)| (&**t, raws)),
+            raw_t.as_mut(),
         )?;
     }
 
@@ -890,6 +1161,12 @@ fn write_time(
     raw_alpha: &mut ofgpu::io::fields::RawScalarField,
     raw_u: &mut ofgpu::io::fields::RawVectorField,
     raw_p: &mut ofgpu::io::fields::RawScalarField,
+    // SPEC-LIT 20.6: the model and its `0/` templates (k, the dissipation
+    // field, nut), written after alpha, U and p_rgh; `None` for a laminar run.
+    turb: Option<(&dyn CoupledTurbulence, &mut Vec<(&'static str, RawScalarField)>)>,
+    // SPEC-LIT 20.7: `T`'s `0/` template, written after every field above;
+    // `None` without the energy equation.
+    raw_t: Option<&mut RawScalarField>,
 ) -> Result<()> {
     let name = format_time_name(t);
 
@@ -897,18 +1174,52 @@ fn write_time(
     harvest_vector_field(gpu, raw_u, vof.u(), hm)?;
     harvest_scalar_field(gpu, raw_p, vof.p_rgh(), hm)?;
 
+    let raws: &[(&'static str, RawScalarField)] = match turb {
+        Some((model, raws)) => {
+            for (fname, raw) in raws.iter_mut() {
+                let f = model
+                    .output_fields()
+                    .into_iter()
+                    .find(|(n, _)| n == fname)
+                    .map(|(_, f)| f)
+                    .ok_or_else(|| Error::Config(format!("ofgpu-vof: the model has no {fname} field")))?;
+                harvest_scalar_field(gpu, raw, f, hm)?;
+            }
+            &raws[..]
+        }
+        None => &[],
+    };
+    let raw_t: Option<&RawScalarField> = match raw_t {
+        Some(raw) => {
+            let t = vof.temperature().ok_or_else(|| {
+                Error::Config("ofgpu-vof: a T template without the energy equation (SPEC-LIT 20.7)".into())
+            })?;
+            harvest_scalar_field(gpu, raw, t, hm)?;
+            Some(&*raw)
+        }
+        None => None,
+    };
+
     // One seam call per requested format, replacing what used to be three
     // scattered `fields::write_*` sites - see `ofgpu::io::writer`.
-    let foam_fields = [
+    let mut foam_fields = vec![
         ofgpu::io::FoamField::scalar(alpha_name, raw_alpha),
         ofgpu::io::FoamField::vector("U", raw_u),
         ofgpu::io::FoamField::scalar("p_rgh", raw_p),
     ];
-    let vis_fields = [
+    let mut vis_fields = vec![
         ofgpu::io::OutputField::scalar(alpha_name, &raw_alpha.internal),
         ofgpu::io::OutputField::vector("U", &raw_u.internal),
         ofgpu::io::OutputField::scalar("p_rgh", &raw_p.internal),
     ];
+    for (fname, raw) in raws {
+        foam_fields.push(ofgpu::io::FoamField::scalar(fname, raw));
+        vis_fields.push(ofgpu::io::OutputField::scalar(fname, &raw.internal));
+    }
+    if let Some(raw) = raw_t {
+        foam_fields.push(ofgpu::io::FoamField::scalar("T", raw));
+        vis_fields.push(ofgpu::io::OutputField::scalar("T", &raw.internal));
+    }
     let ctx = ofgpu::io::WriteCtx {
         time: t,
         step: 0,
@@ -1270,6 +1581,38 @@ mod vof_tests {
                 to: "    cAlpha          0;",
                 pre: NO_PRE,
             },
+            // T20-VOF-01. The released column needs one sub-cycle (see
+            // maxAlphaCo above), so a prescribed three is a different run.
+            Knob {
+                label: "solvers/alpha.water/nAlphaSubCycles",
+                file: "system/fvSolution",
+                from: "solvers\n{\n",
+                to: "solvers\n{\n    alpha.water\n    {\n        nAlphaSubCycles 3;\n    }\n",
+                pre: NO_PRE,
+            },
+            Knob {
+                label: "PIMPLE/nAlphaSubCycles",
+                file: "system/fvSolution",
+                from: "    nAlphaLimiterIters 3;\n",
+                to: "    nAlphaLimiterIters 3;\n    nAlphaSubCycles 3;\n",
+                pre: NO_PRE,
+            },
+            // The alpha-dictionary spellings of two `<algo>` entries; the
+            // `<algo>` one goes in `pre`, so the pair differs in one entry.
+            Knob {
+                label: "solvers/alpha.water/nLimiterIter",
+                file: "system/fvSolution",
+                from: "solvers\n{\n",
+                to: "solvers\n{\n    alpha.water\n    {\n        nLimiterIter 0;\n    }\n",
+                pre: ("system/fvSolution", "    nAlphaLimiterIters 3;\n", ""),
+            },
+            Knob {
+                label: "solvers/alpha.water/cAlpha",
+                file: "system/fvSolution",
+                from: "solvers\n{\n",
+                to: "solvers\n{\n    alpha.water\n    {\n        cAlpha 0;\n    }\n",
+                pre: ("system/fvSolution", "    cAlpha          1;\n", ""),
+            },
             Knob {
                 label: "relaxationFactors/equations/U",
                 file: "system/fvSolution",
@@ -1283,6 +1626,27 @@ mod vof_tests {
                 from: "        tolerance       1e-09;\n        relTol          0.001;",
                 to: "        tolerance       1e-02;\n        relTol          0.5;",
                 pre: NO_PRE,
+            },
+            // SPEC-LIT 20.10 (T20-VOF-07): p_rgh by the native GAMG on a
+            // backend of its own. The p_rgh block comes before U's, and U
+            // takes `diagonal`, so the match is p_rgh's.
+            Knob {
+                label: "solvers/p_rgh/solver GAMG",
+                file: "system/fvSolution",
+                from: "        solver          PBiCGStab;\n        preconditioner  DIC;",
+                to: "        solver          GAMG;",
+                pre: NO_PRE,
+            },
+            Knob {
+                label: "solvers/p_rgh/smoother",
+                file: "system/fvSolution",
+                from: "        solver          GAMG;",
+                to: "        solver          GAMG;\n        smoother        l1Jacobi;",
+                pre: (
+                    "system/fvSolution",
+                    "        solver          PBiCGStab;\n        preconditioner  DIC;",
+                    "        solver          GAMG;",
+                ),
             },
             // The whole algorithm dictionary under its OTHER legal name.
             // `AlgorithmControls::read` accepts all three; this module used
@@ -1386,6 +1750,168 @@ mod vof_tests {
     }
 
     // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.6 (T20-VOF-03): the RAS closures in the mixture
+    // ----------------------------------------------------------------------
+
+    /// One `0/<name>` turbulence field in the shape of the generated
+    /// `0/p_rgh`: uniform `internal`, `wall` on the three walls, `atm` on
+    /// the atmosphere, `empty` front and back.
+    fn turb_file(name: &str, dims: &str, internal: &str, wall: &str, atm: &str) -> String {
+        let patch = |p: &str, body: &str| format!("    {p}\n    {{\n{body}    }}\n");
+        let wall_body = format!("        type            {wall};\n        value           uniform {internal};\n");
+        let atm_body = if atm == "inletOutlet" {
+            format!(
+                "        type            inletOutlet;\n        inletValue      uniform {internal};\n        value           uniform {internal};\n"
+            )
+        } else {
+            format!("        type            {atm};\n        value           uniform {internal};\n")
+        };
+        let empty = "        type            empty;\n";
+        format!(
+            "FoamFile\n{{\n    format      ascii;\n    class       volScalarField;\n    location    \"0\";\n    object      {name};\n}}\n\n\
+             dimensions      {dims};\n\ninternalField   uniform {internal};\n\nboundaryField\n{{\n{}{}{}{}{}{}}}\n",
+            patch("atmosphere", &atm_body),
+            patch("back", empty),
+            patch("front", empty),
+            patch("leftWall", &wall_body),
+            patch("lowerWall", &wall_body),
+            patch("rightWall", &wall_body),
+        )
+    }
+
+    /// `dam_break(tag)` made turbulent with `model` (SPEC-LIT 20.6).
+    fn ras_dam_break(tag: &str, model: &str) -> PathBuf {
+        let case = dam_break(tag);
+        let diss = if model == "kOmegaSST" { "omega" } else { "epsilon" };
+        std::fs::write(
+            case.join("constant").join("momentumTransport"),
+            format!("simulationType RAS;\nRAS {{ model {model}; turbulence on; }}\n"),
+        )
+        .expect("momentumTransport");
+        let edit = |file: &str, from: &str, to: &str| {
+            let p = case.join(file);
+            let text = std::fs::read_to_string(&p).expect("read");
+            assert!(text.contains(from), "{file}: generator text drifted, no {from:?}");
+            std::fs::write(&p, text.replacen(from, to, 1)).expect("write");
+        };
+        let rho_u = "div(rhoPhi,U)    Gauss upwind;";
+        edit(
+            "system/fvSchemes",
+            rho_u,
+            &format!("{rho_u}\n    div(phi,k)      Gauss upwind;\n    div(phi,{diss}) Gauss upwind;"),
+        );
+        edit(
+            "system/fvSolution",
+            "    U\n    {",
+            "    \"(k|epsilon|omega)\"\n    {\n        solver          PBiCGStab;\n        preconditioner  diagonal;\n        \
+             tolerance       1e-08;\n        relTol          0;\n        maxIter         200;\n    }\n\n    U\n    {",
+        );
+        let zero = case.join("0");
+        let (diss_dims, diss_value, diss_wall) = if diss == "omega" {
+            ("[0 0 -1 0 0 0 0]", "1.1111111111111112", "omegaWallFunction")
+        } else {
+            ("[0 2 -3 0 0 0 0]", "1e-5", "epsilonWallFunction")
+        };
+        for (name, text) in [
+            ("k", turb_file("k", "[0 2 -2 0 0 0 0]", "1e-4", "kqRWallFunction", "inletOutlet")),
+            (diss, turb_file(diss, diss_dims, diss_value, diss_wall, "inletOutlet")),
+            ("nut", turb_file("nut", "[0 2 -1 0 0 0 0]", "0", "nutkWallFunction", "calculated")),
+        ] {
+            std::fs::write(zero.join(name), text).expect("0/ field");
+        }
+        case
+    }
+
+    fn ras_args(case: &Path, extra: &[&str]) -> Vec<String> {
+        let c = case.to_string_lossy().to_string();
+        let mut v = vec![c.as_str(), "-endTime", "0.004", "-deltaT", "0.0005", "-reportEvery", "1000"];
+        v.extend_from_slice(extra);
+        argv(&v)
+    }
+
+    /// The internal values of one written field, parsed.
+    fn written_internal(file: &str) -> Vec<f64> {
+        let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let at = text.find("internalField").expect("internalField");
+        let rest = &text[at..];
+        if let Some(u) = rest.strip_prefix("internalField   uniform ") {
+            let v: f64 = u.split(';').next().unwrap().trim().parse().expect("uniform value");
+            return vec![v];
+        }
+        let open = rest.find('(').expect("list");
+        let close = rest.find(')').expect("list end");
+        rest[open + 1..close].split_whitespace().map(|t| t.parse().expect("number")).collect()
+    }
+
+    /// **SPEC-LIT 20.6 and 13.4.1's pair for `momentumTransport` in this
+    /// driver.** Each of the three closures runs a dam break, writes its
+    /// fields, and writes a different `U` from the laminar run of the same
+    /// case.
+    #[test]
+    fn a_turbulent_dam_break_runs_with_each_of_the_three_models() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let lam = dam_break("rasLam");
+        std::fs::write(lam.join("constant").join("momentumTransport"), "simulationType laminar;\n")
+            .expect("laminar momentumTransport");
+        run(&parse(&ras_args(&lam, &[])).expect("parse")).expect("the laminar run");
+        let lam_dirs = written_time_dirs(&lam);
+        let lam_u = lam_dirs.iter().find(|(n, _)| n == "0.004/U").expect("laminar U");
+
+        for model in ["kEpsilon", "realizableKE", "kOmegaSST"] {
+            let case = ras_dam_break(&format!("ras{model}"), model);
+            run(&parse(&ras_args(&case, &[])).expect("parse")).unwrap_or_else(|e| panic!("{model}: {e}"));
+            let diss = if model == "kOmegaSST" { "omega" } else { "epsilon" };
+            let tdir = case.join("0.004");
+            for f in ["k", diss, "nut"] {
+                let v = written_internal(&tdir.join(f).to_string_lossy());
+                assert!(v.iter().all(|x| x.is_finite()), "{model}: {f} has a non-finite value");
+                if f == "nut" {
+                    let max = v.iter().cloned().fold(f64::MIN, f64::max);
+                    assert!(max > 0.0, "{model}: nut's internal max is {max}");
+                }
+            }
+            let dirs = written_time_dirs(&case);
+            let u = dirs.iter().find(|(n, _)| *n == lam_u.0).expect("turbulent U");
+            assert_ne!(u.1, lam_u.1, "{model}: the turbulent run wrote the laminar U");
+        }
+    }
+
+    /// SPEC-LIT 20.6: what a turbulent run cannot honour, refused by name.
+    #[test]
+    fn a_turbulent_run_refuses_what_it_cannot_honour() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let check = |case: &Path, extra: &[&str], wants: &[&str]| {
+            let o = parse(&ras_args(case, extra)).expect("parse");
+            let e = run(&o).err().unwrap_or_else(|| panic!("{extra:?} must be refused")).to_string();
+            for w in wants {
+                assert!(e.contains(w), "{extra:?}: missing {w:?} in {e}");
+            }
+        };
+        let case = ras_dam_break("rasRefA", "kEpsilon");
+        check(&case, &["-maxCo", "0.5"], &["-maxCo", "SPEC-LIT 20.6"]);
+
+        let case = ras_dam_break("rasRefB", "kEpsilon");
+        let cd = case.join("system").join("controlDict");
+        let text = std::fs::read_to_string(&cd).expect("controlDict");
+        std::fs::write(&cd, format!("{text}\nadjustTimeStep yes;\nmaxCo 0.5;\n")).expect("controlDict");
+        check(&case, &[], &["adjustTimeStep", "SPEC-LIT 20.6"]);
+
+        let case = ras_dam_break("rasRefC", "kEpsilon");
+        check(&case, &["-restartWrite", "2"], &["-restartWrite"]);
+
+        let case = ras_dam_break("rasRefD", "kEpsilon");
+        std::fs::remove_file(case.join("0").join("nut")).expect("remove nut");
+        check(&case, &[], &["nut"]);
+
+        let case = ras_dam_break("rasRefE", "kEpsilon");
+        check(&case, &["-endTime", "0.0041"], &["endTime", "deltaT"]);
+    }
+
+    // ----------------------------------------------------------------------
     //  SPEC-LIT 13.4: recognised, not implemented -> a named error
     // ----------------------------------------------------------------------
 
@@ -1450,6 +1976,25 @@ mod vof_tests {
         assert!(msg.contains("nCorrectors"), "must name what IS available: {msg}");
     }
 
+    /// SPEC-LIT 20.10: ofgpu-vof builds a GAMG hierarchy for p_rgh only, so
+    /// a U entry naming GAMG is refused when the case is read.
+    #[test]
+    fn a_gamg_entry_on_u_is_a_named_error() {
+        let msg = refusal(
+            Knob {
+                label: "solvers/U/preconditioner GAMG",
+                file: "system/fvSolution",
+                from: "        preconditioner  diagonal;",
+                to: "        preconditioner  GAMG;",
+                pre: NO_PRE,
+            },
+            "gamgU",
+        );
+        for w in ["solvers/U/preconditioner", "GAMG", "p_rgh"] {
+            assert!(msg.contains(w), "must contain {w:?}: {msg}");
+        }
+    }
+
     #[test]
     fn relaxing_the_pressure_is_a_named_error() {
         let msg = refusal(
@@ -1480,5 +2025,446 @@ mod vof_tests {
         );
         assert!(msg.contains("residualControl"), "must name the entry: {msg}");
         assert!(msg.contains("-endTime"), "must name what stops the run: {msg}");
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.7 (T20-VOF-04): the energy equation in the mixture
+    // ----------------------------------------------------------------------
+
+    const WATER_MU: &str = "    mu              [1 -1 -1 0 0 0 0] 1.002e-03;\n";
+    const AIR_MU: &str = "    mu              [1 -1 -1 0 0 0 0] 1.8e-05;\n";
+    const SIGMA: &str = "sigma           [1 0 -2 0 0 0 0] 0.0728;\n";
+    const MARANGONI: &str = "dSigmaDT -5e-4;\nT0 350;\n";
+    const RHO_U: &str = "div(rhoPhi,U)    Gauss upwind;";
+    const RHO_T: &str = "div(rhoPhi,T)    Gauss upwind;";
+
+    /// `case`'s `file` with the first `from` turned into `to`.
+    fn edit(case: &Path, file: &str, from: &str, to: &str) {
+        let p = case.join(file);
+        let text = std::fs::read_to_string(&p).expect("read");
+        assert!(text.contains(from), "{file}: generator text drifted, no {from:?}");
+        std::fs::write(&p, text.replacen(from, to, 1)).expect("write");
+    }
+
+    /// `0/T` in the shape of the generated `0/p_rgh`: 300 K inside, the left
+    /// wall at 400 K, the other walls zeroGradient, the atmosphere
+    /// inletOutlet at 300 K.
+    fn t_file() -> String {
+        let patch = |p: &str, body: &str| format!("    {p}\n    {{\n{body}    }}\n");
+        let zg = "        type            zeroGradient;\n";
+        let empty = "        type            empty;\n";
+        format!(
+            "FoamFile\n{{\n    format      ascii;\n    class       volScalarField;\n    location    \"0\";\n    object      T;\n}}\n\n\
+             dimensions      [0 0 0 1 0 0 0];\n\ninternalField   uniform 300;\n\nboundaryField\n{{\n{}{}{}{}{}{}}}\n",
+            patch(
+                "atmosphere",
+                "        type            inletOutlet;\n        inletValue      uniform 300;\n        value           uniform 300;\n"
+            ),
+            patch("back", empty),
+            patch("front", empty),
+            patch("leftWall", "        type            fixedValue;\n        value           uniform 400;\n"),
+            patch("lowerWall", zg),
+            patch("rightWall", zg),
+        )
+    }
+
+    /// The three edits that turn a dam break into an energy run. The
+    /// coefficients are NOT physical: `D = kappa/(rho cp)` of about 1 m^2/s
+    /// moves `T` within eight steps of 5e-4 s at the writer's six digits. A
+    /// wiring fixture.
+    fn add_energy(case: &Path) {
+        let tp = "constant/transportProperties";
+        edit(case, tp, WATER_MU, &format!("{WATER_MU}    cp              1;\n    kappa           1000;\n"));
+        edit(case, tp, AIR_MU, &format!("{AIR_MU}    cp              1;\n    kappa           1;\n"));
+        edit(case, "system/fvSchemes", RHO_U, &format!("{RHO_U}\n    {RHO_T}"));
+        std::fs::write(case.join("0").join("T"), t_file()).expect("0/T");
+    }
+
+    /// `dam_break(tag)` with `add_energy`'s three edits (SPEC-LIT 20.7).
+    fn energy_dam_break(tag: &str) -> PathBuf {
+        let case = dam_break(tag);
+        add_energy(&case);
+        case
+    }
+
+    /// `parse` + `run` with the fixture's flags plus `extra`.
+    fn run_case(case: &Path, extra: &[&str]) -> Result<()> {
+        run(&parse(&ras_args(case, extra)).expect("parse"))
+    }
+
+    /// The text of file `f` in the time directory the run wrote.
+    fn written(case: &Path, f: &str) -> Option<String> {
+        std::fs::read_to_string(case.join("0.004").join(f)).ok()
+    }
+
+    /// **SPEC-LIT 20.7 and 13.4.1's pairs** for `0/T`, `kappa` (and `cp`,
+    /// the same read), `dSigmaDT`, `T0` and `div(rhoPhi,T)`, and the proof
+    /// that the energy equation without Marangoni leaves the flow bit for
+    /// bit as it was (d).
+    #[test]
+    fn a_two_phase_energy_run_writes_t_and_each_entry_moves_the_answer() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let tp = "constant/transportProperties";
+        // (a) the base run.
+        let a = energy_dam_break("enA");
+        run_case(&a, &[]).expect("(a) the energy run");
+        let t_a = written(&a, "T").expect("(a) wrote no T");
+        let v = written_internal(&a.join("0.004").join("T").to_string_lossy());
+        assert!(v.iter().all(|x| x.is_finite() && (299.0..=401.0).contains(x)), "(a) T out of [299, 401]");
+        let max = v.iter().cloned().fold(f64::MIN, f64::max);
+        assert!(max > 300.5, "(a) T's internal max is {max}: the hot wall did not reach the cells");
+
+        // (b) water's kappa.
+        let b = energy_dam_break("enB");
+        edit(&b, tp, "    kappa           1000;", "    kappa           2000;");
+        run_case(&b, &[]).expect("(b)");
+        assert_ne!(written(&b, "T"), Some(t_a.clone()), "(b) kappa did not move T");
+
+        // (c) the Marangoni variant moves U.
+        let c = energy_dam_break("enC");
+        edit(&c, tp, SIGMA, &format!("{SIGMA}{MARANGONI}"));
+        run_case(&c, &[]).expect("(c)");
+        let u_c = written(&c, "U").expect("(c) U");
+        assert_ne!(Some(u_c.clone()), written(&a, "U"), "(c) dSigmaDT did not move U");
+
+        // (d) without Marangoni the flow is the plain dam break's, bit for bit.
+        let d = dam_break("enD");
+        run_case(&d, &[]).expect("(d)");
+        for f in ["alpha.water", "U", "p_rgh"] {
+            assert_eq!(written(&d, f), written(&a, f), "(d) {f} moved under a passive energy equation");
+        }
+        assert!(written(&d, "T").is_none(), "(d) a run without 0/T wrote T");
+
+        // (e) T0 moves U.
+        let e = energy_dam_break("enE");
+        edit(&e, tp, SIGMA, &format!("{SIGMA}{}", MARANGONI.replace("T0 350", "T0 330")));
+        run_case(&e, &[]).expect("(e)");
+        assert_ne!(written(&e, "U"), Some(u_c), "(e) T0 did not move U");
+
+        // (f) div(rhoPhi,T).
+        let f = energy_dam_break("enF");
+        edit(&f, "system/fvSchemes", RHO_T, "div(rhoPhi,T)    Gauss linear;");
+        run_case(&f, &[]).expect("(f)");
+        assert_ne!(written(&f, "T"), Some(t_a), "(f) div(rhoPhi,T) did not move T");
+    }
+
+    /// SPEC-LIT 20.7: what an energy run cannot honour, refused by name.
+    #[test]
+    fn a_two_phase_energy_run_refuses_what_it_cannot_honour() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let tp = "constant/transportProperties";
+        let check = |tag: &str, prep: &dyn Fn(&Path), extra: &[&str], wants: &[&str]| {
+            let case = energy_dam_break(tag);
+            prep(&case);
+            let e = run_case(&case, extra).err().unwrap_or_else(|| panic!("{tag} must be refused")).to_string();
+            for w in wants {
+                assert!(e.contains(w), "{tag}: missing {w:?} in {e}");
+            }
+        };
+        let cp_kappa = |k: &str| format!("    cp              1;\n    kappa           {k};\n");
+        check("enRa", &|c| edit(c, tp, &cp_kappa("1000"), "    kappa           1000;\n"), &[], &["water/cp", "SPEC-LIT 20.7"]);
+        check("enRb", &|c| edit(c, tp, &cp_kappa("1"), "    cp              1;\n"), &[], &["air/kappa"]);
+        check(
+            "enRc",
+            &|c| std::fs::remove_file(c.join("0").join("T")).expect("remove 0/T"),
+            &[],
+            &["water/cp", "0/T"],
+        );
+        // (d) a plain dam break with the Marangoni lines and nothing else.
+        let d = dam_break("enRd");
+        edit(&d, tp, SIGMA, &format!("{SIGMA}{MARANGONI}"));
+        let e = run_case(&d, &[]).expect_err("(d) dSigmaDT without 0/T").to_string();
+        assert!(e.contains("dSigmaDT") && e.contains("SPEC-LIT 20.7"), "(d): {e}");
+        check("enRe", &|c| edit(c, tp, SIGMA, &format!("{SIGMA}dSigmaDT -5e-4;\n")), &[], &["T0"]);
+        check("enRf", &|_| {}, &["-restartWrite", "2"], &["-restartWrite", "SPEC-LIT 20.7"]);
+        check(
+            "enRg",
+            &|c| edit(c, "system/fvSolution", "        U               1;", "        U               1;\n        T               0.9;"),
+            &[],
+            &["relaxationFactors"],
+        );
+        check("enRh", &|c| edit(c, "system/fvSchemes", RHO_T, "div(rhoPhi,T)    bounded Gauss upwind;"), &[], &["bounded"]);
+        check(
+            "enRi",
+            &|c| std::fs::copy(c.join("0").join("T"), c.join("0").join("alphat")).map(|_| ()).expect("0/alphat"),
+            &[],
+            &["alphat"],
+        );
+        // SPEC-LIT 20.10: T naming GAMG is refused when the case is read.
+        let t_gamg = "solvers\n{\n    T\n    {\n        solver          GAMG;\n        tolerance       1e-08;\n        relTol          0;\n    }\n";
+        check(
+            "enRj",
+            &|c| edit(c, "system/fvSolution", "solvers\n{\n", t_gamg),
+            &[],
+            &["solvers/T/solver", "SPEC-LIT 20.10"],
+        );
+    }
+
+    /// **SPEC-LIT 20.7 under 20.6**: a turbulent energy run writes `T` beside
+    /// the model's fields, and `Prt` is read (13.4.1's pair). `Prt 0.001`
+    /// makes `rho cp nu_t / Prt` about 90 W/(m K) against `kappa 1000`, a
+    /// change the six-digit `T` shows; 0.85 would not.
+    #[test]
+    fn a_turbulent_two_phase_energy_run_writes_t_and_reads_prt() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let a = ras_dam_break("enTa", "kEpsilon");
+        add_energy(&a);
+        run_case(&a, &[]).expect("(a) the turbulent energy run");
+        for f in ["T", "k", "epsilon", "nut"] {
+            assert!(written(&a, f).is_some(), "(a) no {f} written");
+        }
+        let v = written_internal(&a.join("0.004").join("T").to_string_lossy());
+        assert!(v.iter().all(|x| x.is_finite()), "(a) T has a non-finite value");
+
+        let b = ras_dam_break("enTb", "kEpsilon");
+        add_energy(&b);
+        edit(&b, "constant/transportProperties", SIGMA, &format!("{SIGMA}Prt 0.001;\n"));
+        run_case(&b, &[]).expect("(b)");
+        assert_ne!(written(&b, "T"), written(&a, "T"), "(b) Prt did not move T");
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.8 (T20-VOF-05): cavitation in the mixture
+    // ----------------------------------------------------------------------
+
+    /// A `MerkleCoeffs` case block. The numbers are NOT physical: they move
+    /// `alpha` at the writer's six digits in eight steps of 5e-4 s with a
+    /// dilatation under 0.1 /s. A wiring fixture.
+    fn merkle_block(p_sat: &str, u_inf: &str, t_inf: &str, c_c: &str, c_v: &str) -> String {
+        format!(
+            "phaseChangeModel Merkle;\npSat             {p_sat};\nMerkleCoeffs\n{{\n    UInf    {u_inf};\n    \
+             tInf    {t_inf};\n    Cc      {c_c};\n    Cv      {c_v};\n}}\n"
+        )
+    }
+
+    /// The base block `MERKLE` of T-P1.
+    fn merkle() -> String {
+        merkle_block("1000", "1", "0.001", "1e-7", "2e-11")
+    }
+
+    const KUNZ: &str =
+        "phaseChangeModel Kunz;\npSat 1000;\nKunzCoeffs\n{\n    UInf 1;\n    tInf 0.001;\n    Cc 1e-3;\n    Cv 1e-5;\n}\n";
+
+    /// A `SchnerrSauerCoeffs` block with `n` bubbles per m^3 of liquid.
+    fn ss_block(n: &str) -> String {
+        format!("phaseChangeModel SchnerrSauer;\npSat 1000;\nSchnerrSauerCoeffs\n{{\n    n {n};\n    Cc 1e-5;\n    Cv 1e-5;\n}}\n")
+    }
+
+    /// `dam_break(tag)` with `block` appended to `constant/transportProperties`.
+    fn cavitating_dam_break(tag: &str, block: &str) -> PathBuf {
+        let case = dam_break(tag);
+        append_block(&case, block);
+        case
+    }
+
+    fn append_block(case: &Path, block: &str) {
+        let p = case.join("constant").join("transportProperties");
+        let text = std::fs::read_to_string(&p).expect("read transportProperties");
+        std::fs::write(&p, format!("{text}\n{block}")).expect("write transportProperties");
+    }
+
+    /// **SPEC-LIT 20.8 and 13.4.1's pairs** for `phaseChangeModel`, `pSat`,
+    /// `UInf`, `tInf`, `Cc`, `Cv` and `n`, and (z) the proof that a model with
+    /// zero rates leaves the run bit for bit as it was.
+    #[test]
+    fn a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let aw = "alpha.water";
+        let ran = |tag: &str, block: &str| -> PathBuf {
+            let case = cavitating_dam_break(tag, block);
+            run_case(&case, &[]).unwrap_or_else(|e| panic!("({tag}) {e}"));
+            case
+        };
+        // (p) the plain run, (a) MERKLE.
+        let p = dam_break("pcP");
+        run_case(&p, &[]).expect("(p) the plain run");
+        let alpha_p = written(&p, aw).expect("(p) alpha.water");
+        let a = ran("pcA", &merkle());
+        let alpha_a = written(&a, aw).expect("(a) alpha.water");
+        assert_ne!(alpha_a, alpha_p, "(a) MERKLE did not move alpha.water");
+        // (b), (d)-(f) each entry against (a).
+        for (tag, block) in [
+            ("pcB", merkle_block("1000", "1", "0.001", "1e-7", "2e-10")),
+            ("pcD", merkle_block("2000", "1", "0.001", "1e-7", "2e-11")),
+            ("pcE", merkle_block("1000", "2", "0.001", "1e-7", "2e-11")),
+            ("pcF", merkle_block("1000", "1", "0.002", "1e-7", "2e-11")),
+        ] {
+            let c = ran(tag, &block);
+            assert_ne!(written(&c, aw), Some(alpha_a.clone()), "({tag}) did not move alpha.water against (a)");
+        }
+        // (c) Cc against its own base (c0): with pSat 1000, p = p_rgh + rho g.x
+        // exceeds pSat only where 1 - alpha is round-off (a -reportEvery 1 run
+        // of (a) printed mdot at most 4e-36), so condensation needs a pSat
+        // below the air's gauge pressure; with -1000 every air cell condenses.
+        let c0 = ran("pcC0", &merkle_block("-1000", "1", "0.001", "1e-7", "2e-11"));
+        let c = ran("pcC", &merkle_block("-1000", "1", "0.001", "1e-6", "2e-11"));
+        assert_ne!(written(&c, aw), written(&c0, aw), "(c) Cc did not move alpha.water against (c0)");
+        // (g) KUNZ, (h) SS against the plain run; (i) n against (h).
+        let g = ran("pcG", KUNZ);
+        assert_ne!(written(&g, aw), Some(alpha_p.clone()), "(g) KUNZ did not move alpha.water");
+        let h = ran("pcH", &ss_block("1e9"));
+        let alpha_h = written(&h, aw).expect("(h) alpha.water");
+        assert_ne!(alpha_h, alpha_p, "(h) SS did not move alpha.water");
+        let i = ran("pcI", &ss_block("1e10"));
+        assert_ne!(written(&i, aw), Some(alpha_h), "(i) n did not move alpha.water");
+        // (z) zero rates: byte-identical to the plain run.
+        let z = ran("pcZ", &merkle_block("1000", "1", "0.001", "0", "0"));
+        for f in [aw, "U", "p_rgh"] {
+            assert_eq!(written(&z, f), written(&p, f), "(z) {f} moved under zero rates");
+        }
+    }
+
+    /// SPEC-LIT 20.8: what a cavitating run cannot honour, refused by name.
+    #[test]
+    fn a_cavitating_run_refuses_what_it_cannot_honour() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let check = |tag: &str, case: &Path, extra: &[&str], wants: &[&str]| {
+            let e = run_case(case, extra).err().unwrap_or_else(|| panic!("({tag}) must be refused")).to_string();
+            for w in wants {
+                assert!(e.contains(w), "({tag}): missing {w:?} in {e}");
+            }
+        };
+        let no_psat = merkle().replace("pSat             1000;\n", "");
+        check("a", &cavitating_dam_break("pcRa", &no_psat), &[], &["pSat", "SPEC-LIT 20.8"]);
+        let no_uinf = merkle().replace("    UInf    1;\n", "");
+        check("b", &cavitating_dam_break("pcRb", &no_uinf), &[], &["MerkleCoeffs/UInf"]);
+        check("c", &cavitating_dam_break("pcRc", "phaseChangeModel Zwart;\n"), &[], &["phaseChangeModel"]);
+        let mix = "phaseChangeTwoPhaseMixture SchnerrSauer;\n";
+        check("d", &cavitating_dam_break("pcRd", mix), &[], &["phaseChangeTwoPhaseMixture"]);
+        check("e", &cavitating_dam_break("pcRe", "pSat 1000;\n"), &[], &["pSat", "phaseChangeModel"]);
+        check("f", &cavitating_dam_break("pcRf", &merkle()), &["-restartWrite", "2"], &["-restartWrite", "SPEC-LIT 20.8"]);
+        let en = energy_dam_break("pcRg");
+        append_block(&en, &merkle());
+        check("g", &en, &[], &["phaseChangeModel", "SPEC-LIT 20.8", "T"]);
+        let ras = ras_dam_break("pcRh", "kEpsilon");
+        append_block(&ras, &merkle());
+        check("h", &ras, &[], &["phaseChangeModel", "RAS"]);
+        check("i", &cavitating_dam_break("pcRi", &ss_block("0")), &[], &["SchnerrSauerCoeffs/n"]);
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.9 (T20-VOF-06): thermal phase change, Lee's model
+    // ----------------------------------------------------------------------
+
+    /// A `LeeCoeffs` case block. The numbers are NOT physical: with
+    /// `add_energy`'s `cp 1` they move `alpha.water` and `T` at the writer's
+    /// six digits in eight steps with `Co_lat` near 1e-5; `TSat 350` puts the
+    /// water by the 400 K wall above saturation and the 300 K air below it.
+    /// A wiring fixture.
+    fn lee_block(t_sat: &str, latent: &str, r_evap: &str, r_cond: &str) -> String {
+        format!(
+            "phaseChangeModel Lee;\nLeeCoeffs\n{{\n    TSat        {t_sat};\n    latentHeat  {latent};\n    \
+             rEvap       {r_evap};\n    rCond       {r_cond};\n}}\n"
+        )
+    }
+
+    /// The base block `LEE` of T-L1.
+    fn lee() -> String {
+        lee_block("350", "1e5", "1e-4", "1e-4")
+    }
+
+    /// `energy_dam_break(tag)` with `block` appended to
+    /// `constant/transportProperties`.
+    fn boiling_dam_break(tag: &str, block: &str) -> PathBuf {
+        let case = energy_dam_break(tag);
+        append_block(&case, block);
+        case
+    }
+
+    /// `a` and `b` the same text, or differing only where both tokens parse
+    /// to the same number (a written `-0` against `0`); the count of such
+    /// tokens.
+    fn same_by_value(a: &str, b: &str, what: &str) -> usize {
+        if a == b {
+            return 0;
+        }
+        let (ta, tb): (Vec<&str>, Vec<&str>) = (a.split_whitespace().collect(), b.split_whitespace().collect());
+        assert_eq!(ta.len(), tb.len(), "{what}: the token counts differ");
+        let mut n = 0;
+        for (x, y) in ta.iter().zip(&tb) {
+            if x == y {
+                continue;
+            }
+            let p = |s: &str| s.trim_matches(|c| c == '(' || c == ')' || c == ';').parse::<f64>().ok();
+            match (p(x), p(y)) {
+                (Some(u), Some(v)) if u == v => n += 1,
+                _ => panic!("{what}: {x:?} against {y:?}"),
+            }
+        }
+        n
+    }
+
+    /// **SPEC-LIT 20.9 and 13.4.1's pairs** for `phaseChangeModel Lee`,
+    /// `TSat`, `latentHeat`, `rEvap` and `rCond`, and (z) the proof that Lee
+    /// with zero rates is the energy run without phase change.
+    #[test]
+    fn a_boiling_dam_break_runs_lee_and_each_entry_moves_the_answer() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let aw = "alpha.water";
+        let ran = |tag: &str, block: &str| -> PathBuf {
+            let case = boiling_dam_break(tag, block);
+            run_case(&case, &[]).unwrap_or_else(|e| panic!("({tag}) {e}"));
+            case
+        };
+        // (p) the energy run, (a) LEE.
+        let p = energy_dam_break("leP");
+        run_case(&p, &[]).expect("(p) the energy run");
+        let a = ran("leA", &lee());
+        let (alpha_a, t_a) = (written(&a, aw).expect("(a) alpha.water"), written(&a, "T").expect("(a) T"));
+        assert_ne!(Some(alpha_a.clone()), written(&p, aw), "(a) LEE did not move alpha.water");
+        assert_ne!(Some(t_a.clone()), written(&p, "T"), "(a) LEE did not move T");
+        // (b)-(e), each entry against (a).
+        let b = ran("leB", &lee_block("360", "1e5", "1e-4", "1e-4"));
+        assert_ne!(written(&b, aw), Some(alpha_a.clone()), "(b) TSat did not move alpha.water");
+        let c = ran("leC", &lee_block("350", "2e5", "1e-4", "1e-4"));
+        assert_ne!(written(&c, "T"), Some(t_a.clone()), "(c) latentHeat did not move T");
+        let d = ran("leD", &lee_block("350", "1e5", "2e-4", "1e-4"));
+        assert_ne!(written(&d, aw), Some(alpha_a.clone()), "(d) rEvap did not move alpha.water");
+        let e = ran("leE", &lee_block("350", "1e5", "1e-4", "2e-4"));
+        let (e_alpha, e_t) = (written(&e, aw) != Some(alpha_a), written(&e, "T") != Some(t_a));
+        println!("  T-L1 (e) rCond: moves alpha.water {e_alpha}, moves T {e_t}");
+        assert!(e_alpha || e_t, "(e) rCond moved neither alpha.water nor T");
+        // (z) zero rates: the energy run, byte for byte (a signed zero by value).
+        let z = ran("leZ", &lee_block("350", "1e5", "0", "0"));
+        for f in [aw, "U", "p_rgh", "T"] {
+            let (wz, wp) = (written(&z, f).expect("(z) written"), written(&p, f).expect("(p) written"));
+            let n = same_by_value(&wz, &wp, &format!("(z) {f}"));
+            println!("  T-L1 (z) {f}: {}", if n == 0 { "byte-identical".to_string() } else { format!("{n} signed zeros") });
+        }
+    }
+
+    /// SPEC-LIT 20.9: what a boiling run cannot honour, refused by name.
+    #[test]
+    fn a_boiling_run_refuses_what_it_cannot_honour() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let check = |tag: &str, case: &Path, extra: &[&str], wants: &[&str]| {
+            let e = run_case(case, extra).err().unwrap_or_else(|| panic!("({tag}) must be refused")).to_string();
+            for w in wants {
+                assert!(e.contains(w), "({tag}): missing {w:?} in {e}");
+            }
+        };
+        check("a", &cavitating_dam_break("leRa", &lee()), &[], &["Lee", "T", "SPEC-LIT 20.9"]);
+        let no_tsat = lee().replace("    TSat        350;\n", "");
+        check("b", &boiling_dam_break("leRb", &no_tsat), &[], &["LeeCoeffs/TSat"]);
+        check("c", &boiling_dam_break("leRc", &lee()), &["-restartWrite", "2"], &["-restartWrite"]);
+        let ras = ras_dam_break("leRd", "kEpsilon");
+        add_energy(&ras);
+        append_block(&ras, &lee());
+        check("d", &ras, &[], &["phaseChangeModel", "RAS"]);
+        check("e", &boiling_dam_break("leRe", &lee_block("350", "1e5", "1e9", "1e-4")), &[], &["rEvap", "deltaT"]);
     }
 }

@@ -246,3 +246,94 @@ fn refine_count_predicted() {
     );
     assert!(ok, "count deviation {dev}");
 }
+
+/// D17-U09: a point from its three coordinates' bit patterns.
+fn pt_bits(b: [u64; 3]) -> Point {
+    b.map(f64::from_bits)
+}
+
+/// D17-U09 T1 (docs/17 A31): two kept-sliver shapes near (5, 5, 5) with
+/// ~0.1 m edges whose float (116.19) denominator rounds to exactly 0.0
+/// while the exact one is +6.6605e-21 and -5.6049e-22 (the brief's
+/// sliver oracle, exact rational arithmetic). Their circumcentres exist,
+/// ~3e15 m away; the robust centre is within 1e-12 relative of the exact
+/// one, and the pass reads it (rho, R and h rebuilt from it).
+#[test]
+fn a_sliver_whose_float_determinant_is_zero_has_a_robust_circumcentre() {
+    use ofgpu::tetmesh::refine::{circumsphere, circumsphere_robust, pass_quality};
+    let sets: [([[u64; 3]; 4], [u64; 3], f64); 2] = [
+        (
+            [
+                [0x40130dec63c9dd05, 0x40128e28249511b4, 0x4014b2dcfa405892],
+                [0x4012eac99cad53e6, 0x401246fb51993958, 0x40149e5eef18289e],
+                [0x4013587c24a21d23, 0x40126fb25e5be6d6, 0x4014a645f2272e48],
+                [0x4013225614c65e31, 0x40125c64cffde68d, 0x4014a29e35a6a141],
+            ],
+            [0xc2dcfd59a7a4a7fe, 0x430a426e0012298f, 0xc3253f878ba29c3b],
+            3.132484689974025e15,
+        ),
+        (
+            [
+                [0x4016c55c48ab1a42, 0x40136e0d18a4ec31, 0x4010702e045f467e],
+                [0x4016d8652db5976e, 0x40138f3c0ecfc4ef, 0x40102feadbb71541],
+                [0x4016c22faf04d9ac, 0x40134d5c2c2bce94, 0x40107b585e50d6c1],
+                [0x4016c91536535cea, 0x4013618f901f1e33, 0x401063ed3a364cea],
+            ],
+            [0xc3369c39a9e69775, 0xc2bc98ab16a5038b, 0xc31b050a9fdd08d6],
+            6.642243452210766e15,
+        ),
+    ];
+    let h = |_: Point| 0.25;
+    for (k, (pb, cb, r_exact)) in sets.iter().enumerate() {
+        let p = pb.map(pt_bits);
+        let exact = pt_bits(*cb);
+        let (naive, _) = circumsphere(p);
+        assert!(!naive.iter().all(|x| x.is_finite()), "set {k}: the premise - the float centre is {naive:?}");
+        let (c, r) = circumsphere_robust(p).unwrap_or_else(|| panic!("set {k}: no robust centre"));
+        let worst = (0..3).map(|i| rel(c[i], exact[i])).fold(0.0, f64::max);
+        println!("sliver set {k}: robust centre {c:?} radius {r:e}, worst relative error {worst:.3e} (bar 1e-12), radius {:.3e}", rel(r, *r_exact));
+        assert!(worst <= 1e-12, "set {k}: centre {c:?} against {exact:?}: {worst:e}");
+        assert!(rel(r, *r_exact) <= 1e-12, "set {k}: radius {r} against {r_exact}");
+        let q = pass_quality(p, &h).unwrap_or_else(|| panic!("set {k}: the pass skipped a sliver"));
+        assert_eq!((q.centre, q.radius), (c, r), "set {k}: the pass reads the robust centre");
+        assert_eq!(q.rho, r / q.l_min, "set {k}: rho from the robust radius");
+        assert_eq!(q.h, 0.25, "set {k}: h at the robust centre");
+    }
+}
+
+/// D17-U09 T2: four exactly coplanar points (the exact denominator is 0)
+/// have no circumsphere, so the robust path gives `None` and the pass
+/// skips the flat tetrahedron; and on 1 000 seeded well-shaped tetrahedra,
+/// where the float centre is finite, the pass reads `quality` itself, bit
+/// for bit (the call-site rule, not the arithmetic).
+#[test]
+fn four_coplanar_points_have_no_circumsphere() {
+    use ofgpu::tetmesh::refine::{circumsphere, circumsphere_robust, pass_quality};
+    let flat: [Point; 4] = [[5.0, 5.0, 5.0], [5.25, 5.0, 5.0], [5.0, 5.25, 5.0], [5.125, 5.3, 5.0]];
+    assert_eq!(circumsphere_robust(flat), None, "four coplanar points");
+    assert!(pass_quality(flat, &|_: Point| 0.25).is_none(), "the pass skips a flat tetrahedron");
+    let mut st = 2026_1220u64;
+    let mut next = || {
+        st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = st;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (z >> 11) as f64 / (1u64 << 53) as f64
+    };
+    let h = |x: Point| 0.1 + 0.01 * (x[0] + x[1] + x[2]);
+    let mut n = 0;
+    while n < 1000 {
+        let o: Point = [0, 1, 2].map(|_| 10.0 * next());
+        let mut p = [o; 4];
+        for q in p.iter_mut().skip(1) {
+            *q = [0, 1, 2].map(|k| o[k] + 2.0 * next() - 1.0);
+        }
+        let v = dot(sub(p[1], p[0]), cross(sub(p[2], p[0]), sub(p[3], p[0])));
+        if v.abs() < 0.05 || !circumsphere(p).0.iter().all(|x| x.is_finite()) {
+            continue;
+        }
+        assert_eq!(pass_quality(p, &h), Some(quality(p, &h)), "tetrahedron {n}: {p:?}");
+        n += 1;
+    }
+}

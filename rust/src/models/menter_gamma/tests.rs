@@ -1836,3 +1836,58 @@ fn two_transition_models_on_one_background_are_refused_by_name() {
     assert!(s.contains("kOmegaSSTLM") && s.contains("kOmegaSSTGamma"), "{s}");
     assert!(s.contains("sstKSources"), "the refusal does not name the buffer: {s}");
 }
+
+/// **T-B2 (T20-TRB-02a D7): the coupled drivers' `initialise` bounds the
+/// attached gamma field.** `CoupledKOmegaSst::initialise` calls
+/// `KOmegaSst::initialise_transition` first, so a gamma of 1.5 comes out at
+/// `gamma_max` 1; `KOmegaSst::initialise` alone leaves it.
+#[test]
+fn coupled_sst_initialise_bounds_the_attached_gamma_field() {
+    use crate::models::CoupledTurbulence;
+    let Some(gpu) = gpu() else { return };
+    let hm = block(4);
+    let mesh = crate::mesh::GpuMesh::upload(&gpu, &hm).expect("mesh");
+    let n = hm.n_cells;
+    let wf = crate::field_setup::WallFaces::none(hm.n_boundary_faces);
+    let no_roughness = crate::field_setup::NutRoughness::none(hm.n_boundary_faces);
+    let u = crate::field::GpuVectorField::zeros(&gpu, &mesh, "U").expect("U");
+    let phi = crate::field::GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi").expect("phi");
+    let flow = crate::turbulence::FlowState::new(&u, &phi, 1e-5);
+    let mut y: DevBuf<Scalar> = gpu.zeros(n).expect("y");
+    gpu.write(&mut y, &vec![0.05 as Scalar; n]).expect("write y");
+    let gy: DevBuf<Vec3> = gpu.zeros(n).expect("gy");
+    let (g, h, me, w, yy, gyy, nr) = (&gpu, &hm, &mesh, &wf, &y, &gy, &no_roughness);
+    let build = move || {
+        let mut m = crate::models::KOmegaSst::new(
+            g,
+            h,
+            me,
+            Default::default(),
+            crate::io::case::TurbulenceControls::default(),
+            crate::wallfunctions::WallFunctionCoeffs::default(),
+            w,
+            yy,
+            nr,
+        )
+        .expect("sst");
+        g.write(&mut m.k_mut().f, &vec![0.05 as Scalar; n]).expect("k");
+        g.write(&mut m.omega_mut().f, &vec![50.0 as Scalar; n]).expect("omega");
+        let mut gm =
+            MenterGamma::new(g, me, GammaCoeffs::default(), GammaControls::default(), yy, gyy)
+                .expect("gamma model");
+        g.write(&mut gm.gamma_mut().f, &vec![1.5 as Scalar; n]).expect("gamma");
+        m.set_gamma_transition(Some(gm)).expect("attach");
+        m
+    };
+    let read = |f: &crate::field::GpuScalarField| -> Vec<Scalar> { gpu.download(&f.f).expect("read") };
+
+    let mut plain = build();
+    plain.initialise(&gpu, &flow).expect("init");
+    let gm = plain.gamma_transition().expect("attached");
+    assert!(read(gm.gamma()).iter().all(|&v| v == 1.5 as Scalar), "the harness boundary moved gamma");
+
+    let mut c = crate::models::CoupledKOmegaSst::new(build(), None);
+    c.initialise(&gpu, &flow).expect("init");
+    let v = read(c.model().gamma_transition().expect("attached").gamma());
+    assert!(v.iter().all(|&x| x == 1.0 as Scalar), "gamma not bounded to 1: {:?}", &v[..4]);
+}

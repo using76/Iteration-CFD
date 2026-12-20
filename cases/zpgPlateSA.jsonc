@@ -1,0 +1,139 @@
+// SPEC-LIT 144.5 - the NASA TMR zero-pressure-gradient turbulent flat plate
+// (2DZP, tmbwg.github.io/turbmodels/flatplate_val.html) with Spalart-
+// Allmaras (docs/17 VAL-34, B21), the twin of cases/zpgPlateSST.jsonc. The
+// TMR's box, x [-1/3, 2] m, y [0, 1] m, one cell of 0.01 m in z: the floor is
+// a `symmetry` plane ahead of the leading edge at x = 0 and the `plate` wall
+// behind it. U_inf = 1 m/s and nu = 2e-7 m2/s make the TMR's Re = 5e6 per
+// unit length, so Re_x = 1e7 at the trailing edge. The free stream is the TMR
+// SA page's: nu~ = 3 nu = 6e-7 m2/s (Spalart & Rumsey 2007;
+// validate_gates/zpg.rs's SA_NU_TILDA_RATIO 3.0), so the inflow nu_t/nu =
+// chi f_v1(3) = 0.21043825715555026 (TMR 0.210438).
+//
+// THE MESH HERE IS NOT THE GATE'S. This reader's `cartesian` mesh carries one
+// grading ratio per axis, toward an END of the axis, so it cannot refine x
+// toward an interior leading edge from both sides (SPEC-LIT 144.1). This file
+// is therefore UNIFORM in x (dx = 1/120 m, the edge on node 40) and graded only
+// to the wall in y (ratio 54200, a wall cell of 2.0e-6 m, the TMR 137x97
+// grid's). Gate 132-Z (SPEC-LIT 144.5) solves the graded harness mesh in
+// memory, with the same box, patches, free stream and wall conditions, on
+// three meshes; it does not read this file. The graded mesh is
+//
+//   ofgpu::blockgen::build_flat_plate_mesh(&spec)   (x_up 1/3, L 2, H 1,
+//   r_up 10, r_plate 10, r_y 54200; validate_gates/zpg.rs's zpg_spec)
+//
+// Boundaries: the inlet is the free stream; the outlet and the top are open at
+// p = 0; front and back are the 2-D `empty` constraint. The plate is no-slip
+// and takes the `lowRe` row (nut nutLowReWallFunction, nu_t = 0 at the wall,
+// SPEC-LIT 56.7) with the reader's nuTilda wall preset, fixedValue 0
+// (Spalart & Allmaras 1994) - the harness's own pair. SA has no k, so a
+// k-based nut wall function is refused under it (SPEC-LIT 56.7). nuTilda
+// convects with bounded upwind, the harness's default (144.5).
+//
+// UNVERIFIED: no number in this file is a claim about the solution. A 50-
+// iteration smoke run of ofgpu-lowmach is recorded in SPEC-LIT 144.5 as such.
+// ============================================================================
+{
+  "$schema": "https://meteor-cfd.msimul.com/schema/case-1.json",
+  "name": "zpgPlateSA",
+
+  "mesh": {
+    "kind": "cartesian",
+    "bounds": { "min": [-0.3333333333333333, 0.0, 0.0], "max": [2.0, 1.0, 0.01] },
+    "cells":  [280, 96, 1],
+
+    "boundaries": {
+      "xmin": "inlet", "xmax": "outlet",
+      "ymin": "plate", "ymax": "top",
+      "zmin": "back",  "zmax": "front",
+    },
+
+    // The floor's 40 columns whose centres lie ahead of the edge.
+    "regions": [
+      {
+        "name": "symmetry",
+        "on": "ymin",
+        "shape": { "kind": "box", "min": [-0.3333333333333333, -1, -1], "max": [0.0, 1, 1] },
+      },
+    ],
+
+    "grading": { "y": { "expansion": 54200.0 } },
+  },
+
+  "physics": {
+    "gravity": [0, 0, 0],
+    "fluid": { "nu": 2e-7, "Pr": 0.71, "Prt": 0.85, "TRef": 293.15 },
+    "buoyancy": "densityRatio",
+  },
+
+  "turbulence": {
+    "kind": "RAS",
+    "model": "SpalartAllmaras",
+    "wallFunctions": { "kappa": 0.41, "E": 9.8 },
+    "wallTreatment": "lowRe",
+  },
+
+  "patches": [
+    { "match": "(back|front)", "kind": "empty" },
+    { "match": "symmetry", "kind": "symmetry" },
+    {
+      "match": "inlet",
+      "kind": "inlet",
+      "U": { "type": "fixedValue", "value": [1.0, 0, 0] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "fixedValue", "value": 293.15 },
+      "nuTilda": { "type": "fixedValue", "value": 6e-7 },
+      "nut": { "type": "calculated", "value": 0.0 },
+    },
+    {
+      "match": "(outlet|top)",
+      "kind": "open",
+      "U": { "type": "zeroGradient" },
+      "p": { "type": "fixedValue", "value": 0.0 },
+      "T": { "type": "zeroGradient" },
+      "nuTilda": { "type": "zeroGradient" },
+      "nut": { "type": "calculated", "value": 0.0 },
+    },
+    {
+      // The plate.
+      "match": ".*",
+      "kind": "wall",
+      "U": { "type": "fixedValue", "value": [0, 0, 0] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "zeroGradient" },
+    },
+  ],
+
+  "initial": {
+    "U": [1.0, 0, 0],
+    "T": 293.15,
+    "p": 0.0,
+    "nuTilda": 6e-7,
+    "nut": 0,
+  },
+
+  "numerics": {
+    "algorithm": { "kind": "SIMPLE" },
+    "ddt": "steadyState",
+    "div": {
+      "default": "Gauss upwind",
+      "div(phi,U)": "Gauss linearUpwind grad(U)",
+      "div(phi,nuTilda)": "bounded Gauss upwind",
+      "div(phi,T)": "bounded Gauss upwind",
+    },
+    "grad": "Gauss linear",
+    "laplacian": { "snGrad": "corrected", "nonOrthogonalCorrectors": 0 },
+    "relaxation": { "U": 0.7, "p": 0.3, "T": 0.7, "nuTilda": 0.7 },
+    "solvers": [
+      { "match": "p", "solver": "PCG", "preconditioner": "DIC", "tolerance": 1e-12, "relTol": 0.05, "maxIter": 2000 },
+      { "match": "U", "solver": "PBiCGStab", "preconditioner": "DILU", "tolerance": 1e-12, "relTol": 0.1,  "maxIter": 200 },
+      { "match": "nuTilda", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-12, "relTol": 0.1, "maxIter": 200 },
+      { "match": "T", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-9, "relTol": 0.01, "maxIter": 200 },
+    ],
+  },
+
+  "run": {
+    "endTime": 20000,
+    "deltaT": 1,
+    "adjustTimeStep": false,
+  },
+}

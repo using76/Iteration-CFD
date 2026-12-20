@@ -147,6 +147,50 @@ fn the_k_omega_correction_replays_bitwise() {
     println!("  k-omega: {report}");
 }
 
+/// `SPEC-LIT` 143.3: Wilcox (2006) k-omega.
+#[test]
+fn the_k_omega_2006_correction_replays_bitwise() {
+    let Some(gpu) = gpu() else { return };
+    let hm = box4();
+    let mesh = GpuMesh::upload(&gpu, &hm).expect("mesh");
+    let ctrl = fixed(1e-3);
+    let wf = WallFaces::none(hm.n_boundary_faces);
+    let rough = NutRoughness::none(hm.n_boundary_faces);
+    let quiet = Quiet::new(&gpu, &mesh).expect("flow");
+    let flow = quiet.state();
+
+    let report = capture_replays_bitwise(
+        &gpu,
+        "k-omega 2006 (SPEC-LIT 143.3)",
+        || {
+            let mut m = crate::models::k_omega_2006::KOmega2006::new(
+                &gpu,
+                &hm,
+                &mesh,
+                Default::default(),
+                ctrl,
+                WallFunctionCoeffs::default(),
+                &wf,
+                &rough,
+            )?;
+            gpu.write(&mut m.k_mut().f, &vec![0.05 as Scalar; hm.n_cells])?;
+            gpu.write(&mut m.omega_mut().f, &vec![50.0 as Scalar; hm.n_cells])?;
+            m.initialise(&gpu, &flow)?;
+            Ok(m)
+        },
+        |m| m.correct(&gpu, &flow).map(|_| ()),
+        |m| {
+            Ok(vec![
+                field(&gpu, "k", m.k())?,
+                field(&gpu, "omega", m.omega())?,
+                field(&gpu, "nut", m.nut())?,
+            ])
+        },
+    )
+    .expect("SPEC-LIT 81.7: k-omega 2006 must capture and replay bitwise");
+    println!("  k-omega 2006: {report}");
+}
+
 /// `SPEC-LIT` 41: Launder-Sharma low-Reynolds k-epsilon.
 #[test]
 fn the_launder_sharma_correction_replays_bitwise() {
@@ -537,6 +581,97 @@ fn the_les_correction_replays_bitwise() {
     println!("  LES: {report}");
 }
 
+/// `SPEC-LIT` 162 (T20-TRB-04a): Vreman and Sigma, on a sheared field so
+/// both kernels write non-zero `nu_t`.
+#[test]
+fn the_les_vreman_and_sigma_corrections_replay_bitwise() {
+    let Some(gpu) = gpu() else { return };
+    let hm = box4();
+    let mesh = GpuMesh::upload(&gpu, &hm).expect("mesh");
+    let ctrl = fixed(1e-3);
+    let wf = WallFaces::none(hm.n_boundary_faces);
+    let mut u = GpuVectorField::zeros(&gpu, &mesh, "U").expect("U");
+    let cells: Vec<Vec3> = hm.c[..hm.n_cells]
+        .iter()
+        .map(|c| Vec3::new(3.0 * c.y + c.z * c.z, c.x * c.x - c.z, c.x * c.y))
+        .collect();
+    gpu.write(&mut u.f, &cells).expect("U cells");
+    let phi = GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi").expect("phi");
+    let flow = FlowState::new(&u, &phi, 1e-3);
+    let (y, gy) = wall_distance(&gpu, hm.n_cells).expect("y");
+
+    for model in [crate::models::les::LesModel::Vreman, crate::models::les::LesModel::Sigma] {
+        let report = capture_replays_bitwise(
+            &gpu,
+            &format!("LES {} subgrid (SPEC-LIT 162)", model.name()),
+            || {
+                crate::models::les::Les::new(
+                    &gpu,
+                    &hm,
+                    &mesh,
+                    model,
+                    Default::default(),
+                    Default::default(),
+                    ctrl,
+                    &wf,
+                    &y,
+                    &gy,
+                )
+            },
+            |m| m.correct(&gpu, &flow),
+            |m| Ok(vec![field(&gpu, "nut", m.nut())?]),
+        )
+        .expect("SPEC-LIT 81.7: LES Vreman and Sigma must capture and replay bitwise");
+        println!("  LES {}: {report}", model.name());
+    }
+}
+
+/// `SPEC-LIT` 162.4 (T20-TRB-04b): kEqn's transported subgrid energy, on a
+/// sheared field so the production, the sink and `nu_t` all move.
+#[test]
+fn the_les_keqn_correction_replays_bitwise() {
+    let Some(gpu) = gpu() else { return };
+    let hm = box4();
+    let mesh = GpuMesh::upload(&gpu, &hm).expect("mesh");
+    let ctrl = fixed(1e-3);
+    let wf = WallFaces::none(hm.n_boundary_faces);
+    let mut u = GpuVectorField::zeros(&gpu, &mesh, "U").expect("U");
+    let cells: Vec<Vec3> = hm.c[..hm.n_cells]
+        .iter()
+        .map(|c| Vec3::new(3.0 * c.y + c.z * c.z, c.x * c.x - c.z, c.x * c.y))
+        .collect();
+    gpu.write(&mut u.f, &cells).expect("U cells");
+    let phi = GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi").expect("phi");
+    let flow = FlowState::new(&u, &phi, 1e-3);
+    let (y, gy) = wall_distance(&gpu, hm.n_cells).expect("y");
+
+    let report = capture_replays_bitwise(
+        &gpu,
+        "LES kEqn subgrid energy (SPEC-LIT 162.4)",
+        || {
+            let mut m = crate::models::les_keqn::LesKEqn::new(
+                &gpu,
+                &hm,
+                &mesh,
+                Default::default(),
+                Default::default(),
+                ctrl,
+                WallFunctionCoeffs::default(),
+                &wf,
+                &y,
+                &gy,
+            )?;
+            gpu.write(&mut m.k_mut().f, &vec![0.05 as Scalar; hm.n_cells])?;
+            m.initialise(&gpu, &flow)?;
+            Ok(m)
+        },
+        |m| m.correct(&gpu, &flow).map(|_| ()),
+        |m| Ok(vec![field(&gpu, "k", m.k())?, field(&gpu, "nut", m.nut())?]),
+    )
+    .expect("SPEC-LIT 81.7: LES kEqn must capture and replay bitwise");
+    println!("  LES kEqn: {report}");
+}
+
 /// `SPEC-LIT` 57: the DES length scale, on the SA background.
 #[test]
 fn the_des_correction_replays_bitwise() {
@@ -673,9 +808,11 @@ fn the_momentum_predictor_replays_bitwise() {
 /// sub-cycle count it then loops over on the host. That is the
 /// data-dependent trip count a graph cannot hold: the graph would record
 /// whatever count the capture happened to see and replay that count for
-/// ever. `SPEC-LIT` 13.4's alternative is a **prescribed**
-/// `nAlphaSubCycles`, given by the case rather than derived from the flux -
-/// which is what removes the read-back. It is not implemented.
+/// ever. A **prescribed** `nAlphaSubCycles` is now read (T20-VOF-01,
+/// `SPEC-LIT` 20.2), but the step still downloads the alpha Courant number
+/// to guard that count against maxAlphaCo and to drive the adaptive step,
+/// so the read-back and the refusal stand. Dropping the download under a
+/// prescribed count with a fixed step is the remaining alternative.
 ///
 /// It used to measure two, the second being the discrete-ordinates sweep of
 /// a participating radiation model whose ordinate coupling ran through the

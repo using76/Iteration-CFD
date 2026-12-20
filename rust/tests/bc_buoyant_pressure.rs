@@ -1089,3 +1089,165 @@ fn prgh_refusals_are_by_name() -> Result<()> {
 
     Ok(())
 }
+
+// ==========================================================================
+//  docs/17 C12 (T20-VOF-01) - the absolute form's rho_f follows the face alpha
+// ==========================================================================
+
+/// What one C12 setup leaves: the face velocity and densities it was set up
+/// from, `p_rgh`'s `refValue` after `initialise` (a) and after every cell
+/// went to `alpha = 1` and the family was refreshed (b), and the rule count.
+struct Refreshed {
+    hm: HostMesh,
+    ub: Vec<Vec3>,
+    rho_b0: Vec<Scalar>,
+    rv_a: Vec<Scalar>,
+    rho_b1: Vec<Scalar>,
+    rv_b: Vec<Scalar>,
+    n_rules: usize,
+}
+
+/// A 4 x 1 x 4 box, water and air, `alpha = 0` everywhere, `U` fed at
+/// (1, 0, 0) on `xMin`; `p_rgh` carries `prghTotalPressure` on `xMin`,
+/// `uniformDensityHydrostaticPressure` on `xMax` and `prghPressure` on
+/// `zMax`, set up in the absolute form with or without `vof_family`.
+fn prgh_refresh_run(gpu: &Gpu, family: bool) -> Result<Refreshed> {
+    let g = Vec3::new(0.0, 0.0, -9.81);
+    let hm = blockgen::build_mesh(&box_spec(
+        [4, 1, 4],
+        [0.0, 0.0, 0.0],
+        [1.0, 0.25, 1.0],
+        ["patch", "patch", "empty", "empty", "wall", "patch"],
+    ))?;
+    let m = GpuMesh::upload(gpu, &hm)?;
+    let props = VofProperties {
+        rho1: 1000.0,
+        rho2: 1.0,
+        mu1: 1.002e-3,
+        mu2: 1.8e-5,
+        sigma: 0.0,
+        g,
+        c_alpha: 1.0,
+    };
+    let ctrl = VofControls {
+        delta_t: 2.5e-4,
+        ..VofControls::default()
+    };
+    let mut vof = Vof::new(gpu, &hm, &m, props, ctrl)?;
+
+    let mut ba = all_six(ps("zeroGradient"));
+    ba[2].1 = ps("empty");
+    ba[3].1 = ps("empty");
+    setup_scalar_field_with(gpu, vof.alpha_mut(), &raw_scalar("alpha", ba, 0.0), &hm, BcInputs::default())?;
+    let mut inlet = ps("fixedValue");
+    inlet.value_v = vec![Vec3::new(1.0, 0.0, 0.0)];
+    let bu = vec![
+        ("xMin", inlet),
+        ("xMax", ps("zeroGradient")),
+        ("yMin", ps("empty")),
+        ("yMax", ps("empty")),
+        ("zMin", ps("noSlip")),
+        ("zMax", ps("zeroGradient")),
+    ];
+    setup_vector_field_with(gpu, vof.u_mut(), &raw_u(bu, Vec3::ZERO), &hm, BcInputs::default())?;
+    let ub = gpu.download(&vof.u().bf)?;
+    let rho_b0 = vof.boundary_density(gpu)?;
+
+    let bp = vec![
+        ("xMin", prgh_bc("prghTotalPressure")),
+        ("xMax", prgh_bc("uniformDensityHydrostaticPressure")),
+        ("yMin", ps("empty")),
+        ("yMax", ps("empty")),
+        ("zMin", ps("zeroGradient")),
+        ("zMax", prgh_bc("prghPressure")),
+    ];
+    let inputs = BcInputs {
+        prgh: Some(PrghInputs {
+            g,
+            rho_b: Some(&rho_b0),
+            u_b: Some(&ub),
+            ph_rgh_b: None,
+        }),
+        vof_family: if family { Some("alpha") } else { None },
+        ..BcInputs::default()
+    };
+    setup_scalar_field_with(gpu, vof.p_rgh_mut(), &raw_scalar("p_rgh", bp, 0.0), &hm, inputs)?;
+    vof.initialise_flux_from_velocity(gpu)?;
+    vof.initialise(gpu)?;
+    let rv_a = gpu.download(&vof.p_rgh().ref_value)?;
+    let n_rules = vof.p_rgh().vof_rules.len();
+
+    // Every cell goes to the heavy phase: the faces' rho_f goes 1 -> 1000.
+    gpu.write(&mut vof.alpha_mut().f, &vec![1.0 as Scalar; hm.n_cells])?;
+    let rho_b1 = vof.boundary_density(gpu)?;
+    vof.refresh_vof_family(gpu)?;
+    let rv_b = gpu.download(&vof.p_rgh().ref_value)?;
+    Ok(Refreshed {
+        hm,
+        ub,
+        rho_b0,
+        rv_a,
+        rho_b1,
+        rv_b,
+        n_rules,
+    })
+}
+
+/// docs/17 C12: under `BcInputs::vof_family` the absolute form's `rho_f`
+/// is refreshed by `Vof::refresh_vof_family` from the face's CURRENT
+/// mixture density, in (120.7)'s operation order, while `U_f` and the
+/// inflow decision stay those of the setup; without `vof_family` the
+/// setup-time value is kept (class D, both builds).
+#[test]
+fn prgh_rho_f_follows_the_face_alpha_each_step() -> Result<()> {
+    let Some(gpu) = Gpu::new(0).ok() else {
+        return Ok(());
+    };
+    let g = Vec3::new(0.0, 0.0, -9.81);
+    let on = prgh_refresh_run(&gpu, true)?;
+    let off = prgh_refresh_run(&gpu, false)?;
+    let hm = &on.hm;
+    let faces: Vec<(&str, usize)> = [
+        ("prghTotalPressure", "xMin"),
+        ("uniformDensityHydrostaticPressure", "xMax"),
+        ("prghPressure", "zMax"),
+    ]
+    .into_iter()
+    .flat_map(|(name, patch)| {
+        let p = &hm.patches[patch_of(hm, patch)];
+        (p.start..p.start + p.size).map(move |f| (name, f))
+    })
+    .collect();
+    let want = |name: &str, f: usize, r: Scalar, ub: &[Vec3]| -> Scalar {
+        want_prgh(name, hm, f, g, w64(r), ub[f], 0.0, name == "prghTotalPressure") as Scalar
+    };
+
+    // (a) the setup's value, after initialise's refresh.
+    for &(name, f) in &faces {
+        assert_eq!(w64(on.rv_a[f]), w64(want(name, f, on.rho_b0[f], &on.ub)), "(a) {name} face {f}");
+    }
+    // (b) the refreshed value from the new face density, and it moved.
+    for &(name, f) in &faces {
+        let b = want(name, f, on.rho_b1[f], &on.ub);
+        assert_eq!(w64(on.rv_b[f]), w64(b), "(b) {name} face {f}: rho_f was not refreshed");
+        assert_ne!(w64(on.rv_b[f]), w64(on.rv_a[f]), "(b) {name} face {f}: the control did not move");
+    }
+    eprintln!(
+        "  [120.7 refresh] {} faces: rho_f {} -> {}, e.g. face {} {:.6} -> {:.6}",
+        faces.len(),
+        w64(on.rho_b0[faces[0].1]),
+        w64(on.rho_b1[faces[0].1]),
+        faces[0].1,
+        w64(on.rv_a[faces[0].1]),
+        w64(on.rv_b[faces[0].1])
+    );
+    // (c) without vof_family the setup's value is kept, bit for bit.
+    for &(name, f) in &faces {
+        assert_eq!(w64(off.rv_b[f]), w64(off.rv_a[f]), "(c) {name} face {f}: the frozen path moved");
+        assert_eq!(w64(off.rv_a[f]), w64(want(name, f, off.rho_b0[f], &off.ub)), "(c) {name} face {f}");
+    }
+    // (d) one rule per prgh patch with the opt-in, none without.
+    assert_eq!(on.n_rules, 3, "(d) rules with vof_family");
+    assert_eq!(off.n_rules, 0, "(d) rules without vof_family");
+    Ok(())
+}

@@ -140,7 +140,7 @@ claude mcp add ofgpu -- node mcp\server.mjs
 |---|---|
 | 이산화 | Gauss linear·upwind·linearUpwind·cubic·QUICK·Gamma·blended, TVD 제한자 6종, Green–Gauss·최소제곱 기울기와 제한자(Barth–Jespersen, Venkatakrishnan), 과이완 비직교 보정, steadyState·Euler·BDF2·국소 시간전진 |
 | 압력–속도 | SIMPLE, SIMPLEC, PISO, PIMPLE. Rhie–Chow 보간이며 체적력은 셀 값을 보간하지 않고 면에서 직접 처리 |
-| 난류 | RANS: 표준·realizable·RNG k-ε, Wilcox k-ω, Menter SST, Launder–Sharma 저Re, Spalart-Allmaras(4변종). LES: Smagorinsky, WALE, Deardorff. 하이브리드: DES97·DDES·IDDES. 천이: k-ω SST-LM, k-ω SST-γ(Menter 2015, Galilean 불변). 벽 처리: 표준·연속 벽함수, `lowRe` 적분, Jayatilleke 열 벽함수, 거칠기 |
+| 난류 | RANS: 표준·realizable·RNG k-ε, Wilcox k-ω, Menter SST, Launder–Sharma 저Re, Spalart-Allmaras(4변종). LES: Smagorinsky, WALE, Deardorff, Vreman, Sigma, kEqn. 하이브리드: DES97·DDES·IDDES. 천이: k-ω SST-LM, k-ω SST-γ(Menter 2015, Galilean 불변). 벽 처리: 표준·연속 벽함수, `lowRe` 적분, Jayatilleke 열 벽함수, 거칠기 |
 | 다상·수송 | VOF(계면 압축, Zalesak FCT, CSF 표면장력, 정적·이력·동적 접촉각), 다성분 화학종, 일반화 뉴턴 점성 6종, Darcy–Forchheimer 다공성, 비Boussinesq 부력 |
 | 켤레 열전달 | 고체 영역, 접촉저항, 조화평균 계면 전도도, 유입구 하나와 유출구 하나까지의 유체 영역 |
 | 환기·데이터센터 | 팬 성능곡선(AMCA 210 보정), 다공성 점프, 습공기(Hyland–Wexler), RCI·RTI·SHI·RHI 지표 |
@@ -157,7 +157,8 @@ claude mcp add ofgpu -- node mcp\server.mjs
 - **유한율(아레니우스) 화학 없음** — 경직 ODE 적분기도, 야코비안도, 반응 메커니즘도 없습니다.
 - **Crank–Nicolson은 저완화 방정식과 함께 쓸 수 없습니다** — 묵시적으로 Euler로 대체하지 않고 사유를 오류로 보고합니다.
 - **복사는 면대면(surface-to-surface)만 있습니다.** §49/§50은 *투명* 매질을 가로지르는 회색 확산 교환을 풀며, 체적 안에서 흡수·방출·산란하는 것은 없습니다. `radiationModel` 선택기는 `viewFactor`(그리고 같은 모델의 고유 표기 `s2s`)만 **인식**하고 그 밖의 값은 **인식되지 않는 설정**으로, 인식되는 집합을 함께 제시하며 거부됩니다 — 조용한 대체는 없습니다(§13.4). `constant/radiationProperties`가 존재하는데 `radiationModel`을 이름하지 않는 경우도 같은 이유로 거부됩니다: 그 항목에는 기본값이 없으며, 추측하는 리더는 케이스가 묻지 않은 질문에 답하는 셈이기 때문입니다.
-- **면대면 복사·화학종 수송·라그랑주 스프레이는 케이스 형식이 없습니다.** 셋 다 라이브러리 API로 명세되고 게이트되어 있으나 어느 드라이버 바이너리도 케이스 파일에서 밀폐공간·화학종 집합·스프레이를 읽지 않습니다(§50.12, §13.4.2).
+- **면대면 복사·라그랑주 스프레이는 케이스 형식이 없습니다.** 둘 다 라이브러리 API로 명세되고 게이트되어 있으나 어느 드라이버 바이너리도 케이스 파일에서 밀폐공간·스프레이를 읽지 않습니다(§50.12, §13.4.2).
+- **화학종 수송은 JSONC 케이스로 ofgpu-lowmach에서만 돌아갑니다.** `chemistry` 블록이 있으면 반응 케이스(§133.11), 없으면 비반응 혼합물(§133.13)이며, 비반응 혼합물은 체적 원천·초기 영역·시간에 따라 바뀌는 유입구·정상상태 실행·재시작, Lennard-Jones 상수에서 얻는 혼합 평균 확산을 받습니다(§133.15, §133.18). 사전 경로는 화학종을 거부합니다.
 - **`ofgpu-generate-mesh`가 `p`와 `T`를 쓰지 않는 프리셋은 `damBreak` 하나입니다.** 나머지 — `channel`, `cavity`, `step`, `big`과 부력 쌍 `plume`/`room` — 은 블록·컷셀 두 생성 경로 모두 `0/`에 `p`와 `T`까지 쓰므로 운동량을 푸는 드라이버도 갓 생성된 케이스를 그대로 받아 돌립니다. `damBreak`는 2상 경로라 `0/`이 `alpha.water`와 `p_rgh`를 담고, 여기에 `ofgpu-lowmach`를 들이대면 여전히 `has no p field`로 거절합니다. 컷셀 경로가 `ofgpu-sa`용 `nuTilda`를 쓰지 않는 것도 그대로입니다 — 그 필드는 블록 격자 경로만 더 씁니다.
 - **파셀은 스플래시 자식 액적을 만들지 않고, 막(film) 수송이 없으며, 복사를 흡수하지 않습니다**(§78.11, §68.13).
 - **적응 세분화는 어떤 솔버에도 연결되어 있지 않습니다** — 면 플럭스를 옮기지 않고, 적응 후 압력 투영도 없습니다.
@@ -325,6 +326,10 @@ claude mcp add ofgpu -- node mcp\server.mjs
 - Deardorff, J. W. (1970). *Journal of Fluid Mechanics*, 41, 453–480. — §16.1
 - Deardorff, J. W. (1980). *Boundary-Layer Meteorology*, 18, 495–527. — §6.5 (the model FDS uses)
 - Nicoud, F., & Ducros, F. (1999). *Flow, Turbulence and Combustion*, 62, 183–200. — §6.5 (WALE)
+- Vreman, A. W. (2004). *Physics of Fluids*, 16, 3670–3681. **Not read**; the equations and the constant are SPEC-LIT's. — §162.1
+- Nicoud, F., Baya Toda, H., Cabrit, O., Bose, S., & Lee, J. (2011). *Physics of Fluids*, 23, 085106. **Not read**; the equations and the constant are SPEC-LIT's. — §162.2 (Sigma)
+- Yoshizawa, A. (1986). *Physics of Fluids*, 29, 2152–2164. **Not read**; the equations and the constants are SPEC-LIT's. — §162.4 (kEqn)
+- Fureby, C., Tabor, G., Weller, H. G., & Gosman, A. D. (1997). *Physics of Fluids*, 9, 1416–1429. **Not read**; the equations and the constants are SPEC-LIT's. — §162.4 (kEqn)
 - van Driest, E. R. (1956). *Journal of the Aeronautical Sciences*, 23, 1007–1011. — §16.4
 - Scotti, A., Meneveau, C., & Lilly, D. K. (1993). *Physics of Fluids A*, 5, 2306–2308. — §16.3
 ### 난류 모형 — 하이브리드 RANS-LES

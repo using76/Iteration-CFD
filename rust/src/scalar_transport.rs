@@ -60,7 +60,7 @@ use crate::ldu::GpuLduMatrix;
 use crate::mesh::{GpuMesh, HostMesh};
 use crate::solver::SolverPerformance;
 use crate::io::schemes::DivEntry;
-use crate::turbulence::{FlowState, RasCore};
+use crate::turbulence::{continues_without_an_open_step, FlowState, RasCore, StepPass};
 use crate::Scalar;
 
 // ==========================================================================
@@ -218,6 +218,16 @@ struct MassState {
     cont_ddt: DevBuf<Scalar>,
 }
 
+/// **SPEC-LIT §133.17.** The laminar half of the effective diffusivity read
+/// per cell and boundary face from a field instead of the constant
+/// `coeffs().alpha_laminar(nu)`. Allocated once by
+/// [`ScalarTransport::use_laminar_diffusivity`].
+struct LamState {
+    /// m2/s; `f` per cell, `bf` per boundary face.
+    field: GpuScalarField,
+    k: crate::mixdiff::MixDiffKernels,
+}
+
 /// One transported passive scalar, resident on the device.
 pub struct ScalarTransport<'m> {
     core: RasCore<'m>,
@@ -252,6 +262,12 @@ pub struct ScalarTransport<'m> {
     /// indistinguishable afterwards.
     mass: Option<MassState>,
 
+    /// **SPEC-LIT §133.17.** `None` reads the constant
+    /// `coeffs().alpha_laminar(nu)`, every line this struct had before;
+    /// `Some` reads the laminar diffusivity per cell and boundary face from
+    /// its field (mass-weighted equations only).
+    lam: Option<LamState>,
+
     /// SPEC-LIT 139.5 (PAR-11): this equation's solve through a part's SPMD
     /// Krylov. `None` keeps [`crate::solver::solve`], and every launch this
     /// struct ever made, bit for bit.
@@ -260,6 +276,12 @@ pub struct ScalarTransport<'m> {
     /// over [`crate::distflow::RankCtx`]. `None` keeps the rank-local
     /// `correct_boundary_conditions` this struct always ran.
     exchange: Option<Box<dyn crate::distflow::FlowExchange + 'm>>,
+
+    /// SPEC-LIT 13.3 (T20-TS-02): has [`Self::begin_time_step`] opened the
+    /// step the next `correct` is to use? The step counter and its "opened"
+    /// record live in [`RasCore`] (`open_time_step`/`restart_time_steps`),
+    /// the one owner the RAS models share.
+    caller_opened: bool,
 }
 
 impl<'m> ScalarTransport<'m> {
@@ -302,8 +324,10 @@ impl<'m> ScalarTransport<'m> {
             sources: crate::sources::SourceSet::new(),
             srck: crate::sources::SourceKernels::new(gpu)?,
             mass: None,
+            lam: None,
             route: None,
             exchange: None,
+            caller_opened: false,
         })
     }
 
@@ -353,6 +377,53 @@ impl<'m> ScalarTransport<'m> {
     /// Is this equation integrated in `rho psi` (SPEC-LIT §86)?
     pub fn is_mass_weighted(&self) -> bool {
         self.mass.is_some()
+    }
+
+    /// SPEC-LIT §133.17: read the laminar half of the effective diffusivity
+    /// per cell and boundary face from a field (m2/s) instead of
+    /// `coeffs().alpha_laminar(nu)`. Mass-weighted equations only (refused
+    /// otherwise, by name); refused with an exchange (a decomposed run).
+    /// Allocates the field (zeros) and the kernels once; a second call keeps
+    /// them.
+    pub fn use_laminar_diffusivity(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.lam.is_some() {
+            return Ok(());
+        }
+        if self.exchange.is_some() {
+            return Err(Error::Config(
+                "distflow: use_laminar_diffusivity on a decomposed ScalarTransport - the \
+                 per-cell laminar diffusivity has no halo exchange (SPEC-LIT 133.17)"
+                    .to_string(),
+            ));
+        }
+        if self.mass.is_none() {
+            return Err(Error::Config(format!(
+                "use_laminar_diffusivity: \"{}\" is a constant-density equation; the \
+                 per-cell laminar diffusivity is built for the mass-weighted one only - \
+                 call use_mass_weighting first (SPEC-LIT 133.17, §86)",
+                self.psi.name
+            )));
+        }
+        let m = self.core.mesh;
+        let name = format!("{}LamD", self.psi.name);
+        self.lam = Some(LamState {
+            field: GpuScalarField::zeros(gpu, m, &name)?,
+            k: crate::mixdiff::MixDiffKernels::new(gpu)?,
+        });
+        Ok(())
+    }
+
+    /// The laminar diffusivity field of [`Self::use_laminar_diffusivity`]
+    /// (m2/s, cells and boundary faces), for the caller to fill; `None`
+    /// before that call.
+    pub fn laminar_diffusivity_mut(&mut self) -> Option<&mut GpuScalarField> {
+        self.lam.as_mut().map(|l| &mut l.field)
+    }
+
+    /// Does this equation read its laminar diffusivity from a field
+    /// (SPEC-LIT §133.17)?
+    pub fn has_laminar_diffusivity(&self) -> bool {
+        self.lam.is_some()
     }
 
     /// The mass flux `phi_m = rho_f phi` this equation last convected with -
@@ -414,6 +485,11 @@ impl<'m> ScalarTransport<'m> {
     /// Without the second half, the first transient step differences against
     /// whatever `f0` was allocated with - zero - and a 1173 K inlet arrives as
     /// an enormous spurious ddt source.
+    ///
+    /// It also restarts the step count (SPEC-LIT 13.3, 105.17): the step
+    /// counter of the ddt term returns to 0 and no step counts as opened, so
+    /// the next [`Self::correct`] is a first step again - under `backward`
+    /// the Euler row (105.16), `psi^{n-2}` not being read.
     pub fn initialise(&mut self, gpu: &Gpu) -> Result<()> {
         // SPEC-LIT 139.5: the part's halo + boundary evaluation when an
         // exchange is set, the rank-local call otherwise.
@@ -426,7 +502,61 @@ impl<'m> ScalarTransport<'m> {
                 self.core.mesh,
             )?,
         }
-        field_ops::store_old_time(gpu, &self.core.fld, &mut self.psi)
+        field_ops::store_old_time(gpu, &self.core.fld, &mut self.psi)?;
+        self.core.restart_time_steps();
+        self.caller_opened = false;
+        Ok(())
+    }
+
+    /// Open one time step (SPEC-LIT 13.3, T20-TS-01): close the step the
+    /// previous call took when there was one, then rotate the old levels.
+    ///
+    /// Under `backward` (the one scheme that reads `psi^{n-2}`) that is
+    /// `f00 <- f0 <- f` through [`field_ops::advance_time_levels`], in that
+    /// order; every other scheme refreshes `f0 <- f` only, with the launch it
+    /// has always made, so Euler, steady and `localEuler` are launch for
+    /// launch what they were. `deltaT` is constant here, so the next step's
+    /// size is the current one.
+    fn open_time_step(&mut self, gpu: &Gpu) -> Result<()> {
+        self.core.open_time_step(self.core.ddt.state.dt);
+        if self.core.ddt.scheme.needs_second_old_level() {
+            field_ops::advance_time_levels(gpu, &self.core.fld, &mut self.psi)?;
+        } else {
+            field_ops::store_old_time(gpu, &self.core.fld, &mut self.psi)?;
+        }
+        Ok(())
+    }
+
+    /// SPEC-LIT 13.3 (T20-TS-02): open this field's next time step now, for
+    /// a caller that must read the opening levels before the solve; the next
+    /// correct uses this opening instead of opening its own.
+    ///
+    /// The counter first ([`RasCore::open_time_step`]), then
+    /// `f00 <- f0 <- f` under EVERY scheme. Under Euler that is one launch
+    /// more than [`Self::open_time_step`]'s `store_old_time`, deliberately:
+    /// these are the two launches a caller made when it rotated the levels
+    /// itself, so its Euler run stays bitwise, and a caller that reads the
+    /// opening levels (lowmach's mixture density, SPEC-LIT 133.10) needs
+    /// both. A second begin before a `correct` has used the first is refused
+    /// by name and changes nothing. Nothing at all on an empty mesh.
+    pub fn begin_time_step(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.core.mesh.n_cells == 0 {
+            return Ok(());
+        }
+        if self.caller_opened {
+            return Err(Error::Config(format!(
+                "ScalarTransport::begin_time_step: \"{}\" already has an \
+                 opened time step that no correct has used; one \
+                 begin_time_step opens one step for the next correct \
+                 (SPEC-LIT 13.3). Alternative: call correct before opening \
+                 the next step.",
+                self.psi.name
+            )));
+        }
+        self.core.open_time_step(self.core.ddt.state.dt);
+        field_ops::advance_time_levels(gpu, &self.core.fld, &mut self.psi)?;
+        self.caller_opened = true;
+        Ok(())
     }
 
     /// One implicit step, or one outer iteration if the run is steady.
@@ -436,9 +566,22 @@ impl<'m> ScalarTransport<'m> {
     /// reference is what lets this equation be assembled by the same
     /// [`RasCore`] the turbulence models use, whose `nu_t` is its own.
     ///
-    /// The old-time level is refreshed on entry, so calling this twice in one
-    /// time step advances the scalar by two steps of `deltaT`. That is the
-    /// same convention `KEpsilon::correct` follows, and drivers document it.
+    /// **One call is one time step of `deltaT`** (SPEC-LIT 13.3, T20-TS-01):
+    /// the call opens the step itself, on entry. Every scheme but `backward`
+    /// refreshes the old level (`f0 <- f`); under `backward` the two old
+    /// levels rotate (`f00 <- f0 <- f`) and the step counter of the ddt term
+    /// advances from the second call on, so the first call after
+    /// construction or [`Self::initialise`] takes the Euler row (105.16) and
+    /// every later one is BDF2. Calling this twice in one time step
+    /// therefore advances the scalar by two steps of `deltaT`, the same
+    /// convention `KEpsilon::correct` follows, and drivers document it. A
+    /// driver that runs several outer passes in one step makes its later
+    /// passes [`Self::correct_pass`] with `StepPass::Continues`, which opens
+    /// nothing (T20-PLM-01). A
+    /// caller never rotates `psi`'s time levels itself (a second rotation
+    /// would collapse `f00` onto `f0` and make BDF2 first order again); a
+    /// caller that must read the opening levels before the solve calls
+    /// [`Self::begin_time_step`], and this call then uses that opening.
     pub fn correct(
         &mut self,
         gpu: &Gpu,
@@ -504,6 +647,34 @@ impl<'m> ScalarTransport<'m> {
         nut: &GpuScalarField,
         su: Option<&DevBuf<Scalar>>,
     ) -> Result<SolverPerformance> {
+        self.correct_constant_density(gpu, flow, nut, su, StepPass::Opens)
+    }
+
+    /// [`Self::correct`] as one outer pass of a time step (SPEC-LIT 13.3,
+    /// T20-PLM-01). `Opens` is `correct`, call for call; `Continues`
+    /// re-solves the step the last `Opens` opened (or refuses, R-P1/R-P2).
+    /// The constant-density, no-source entry: a mass-weighted transport gets
+    /// [`Self::correct_with_source`]'s refusal, for both passes.
+    pub fn correct_pass(
+        &mut self,
+        gpu: &Gpu,
+        flow: &FlowState,
+        nut: &GpuScalarField,
+        pass: StepPass,
+    ) -> Result<SolverPerformance> {
+        self.correct_constant_density(gpu, flow, nut, None, pass)
+    }
+
+    /// [`Self::correct_with_source`]'s body, with the pass
+    /// [`Self::correct_pass`] names (T20-PLM-01).
+    fn correct_constant_density(
+        &mut self,
+        gpu: &Gpu,
+        flow: &FlowState,
+        nut: &GpuScalarField,
+        su: Option<&DevBuf<Scalar>>,
+        pass: StepPass,
+    ) -> Result<SolverPerformance> {
         if self.mass.is_some() {
             return Err(Error::Config(format!(
                 "\"{}\" is integrated in rho*psi (SPEC-LIT §86) and this \
@@ -512,7 +683,7 @@ impl<'m> ScalarTransport<'m> {
                 self.psi.name
             )));
         }
-        self.correct_inner(gpu, flow, nut, su, None)
+        self.correct_inner(gpu, flow, nut, su, None, pass)
     }
 
     /// [`Self::correct_with_source`] on the mass-weighted equation -
@@ -526,7 +697,7 @@ impl<'m> ScalarTransport<'m> {
         su: Option<&DevBuf<Scalar>>,
         rho: &GpuScalarField,
     ) -> Result<SolverPerformance> {
-        self.correct_inner(gpu, flow, nut, su, Some(rho))
+        self.correct_inner(gpu, flow, nut, su, Some(rho), StepPass::Opens)
     }
 
     /// The one body both of the above run.
@@ -542,6 +713,7 @@ impl<'m> ScalarTransport<'m> {
         nut: &GpuScalarField,
         su: Option<&DevBuf<Scalar>>,
         rho: Option<&GpuScalarField>,
+        pass: StepPass,
     ) -> Result<SolverPerformance> {
         let m = self.core.mesh;
         let n = m.n_cells;
@@ -549,7 +721,36 @@ impl<'m> ScalarTransport<'m> {
             return Ok(SolverPerformance::default());
         }
 
-        field_ops::store_old_time(gpu, &self.core.fld, &mut self.psi)?;
+        // The time step this call is: counter, then level rotation. The
+        // non-orthogonal passes below stay inside it. A step a caller opened
+        // through `begin_time_step` is used as it stands (SPEC-LIT 13.3). A
+        // `StepPass::Continues` pass opens nothing: it re-solves the step the
+        // last `Opens` pass opened, and refuses (R-P2, then R-P1) before any
+        // launch when there is none to re-solve (T20-PLM-01).
+        match pass {
+            StepPass::Opens => {
+                if self.caller_opened {
+                    self.caller_opened = false;
+                } else {
+                    self.open_time_step(gpu)?;
+                }
+            }
+            StepPass::Continues => {
+                if self.caller_opened {
+                    return Err(Error::Config(format!(
+                        "ScalarTransport::correct_pass (\"{}\"): begin_time_step opened a \
+                         time step that no correct has used, and a StepPass::Continues \
+                         pass would leave it unused (SPEC-LIT 13.3). Alternative: make \
+                         the step's first pass StepPass::Opens, which uses that opening.",
+                        self.psi.name
+                    )));
+                }
+                if !self.core.step_is_open() {
+                    let who = format!("ScalarTransport::correct_pass (\"{}\")", self.psi.name);
+                    return Err(continues_without_an_open_step(&who));
+                }
+            }
+        }
 
         // The eddy viscosity the momentum equation used, boundary values and
         // all: on a wall those are what a wall function wrote, so the wall
@@ -641,14 +842,27 @@ impl<'m> ScalarTransport<'m> {
                         rho_face: &mw.rho_face,
                         cont_ddt: &mw.cont_ddt,
                     };
-                    self.core.assemble_transport_mass_weighted(
-                        gpu,
-                        &thermal,
-                        &self.psi,
-                        self.conv,
-                        self.coeffs.r_prt(),
-                        &mass,
-                    )?
+                    match &self.lam {
+                        None => self.core.assemble_transport_mass_weighted(
+                            gpu,
+                            &thermal,
+                            &self.psi,
+                            self.conv,
+                            self.coeffs.r_prt(),
+                            &mass,
+                        )?,
+                        // SPEC-LIT §133.17: the laminar half from the field.
+                        Some(lam) => self.core.assemble_transport_mass_weighted_lam(
+                            gpu,
+                            &thermal,
+                            &self.psi,
+                            self.conv,
+                            self.coeffs.r_prt(),
+                            &mass,
+                            &lam.field,
+                            &lam.k,
+                        )?,
+                    }
                 }
                 (Some(_), None) => unreachable!(
                     "correct_with_density refuses the mass-weighted/no-rho pair \
@@ -756,6 +970,19 @@ impl<'m> ScalarTransport<'m> {
                     "distflow: a decomposed ScalarTransport cannot run the \
                      mass-weighted equation - rho's halo has no exchange yet \
                      (PAR-11)"
+                        .to_string(),
+                ));
+            }
+            if matches!(
+                self.core.ddt.scheme,
+                crate::timescheme::DdtScheme::CrankNicolson(_)
+            ) {
+                return Err(Error::Config(
+                    "distflow: a decomposed ScalarTransport cannot run \
+                     `CrankNicolson` - the explicit half of the theta \
+                     weighting reads psi^{n-1} at processor faces, whose halo \
+                     is not exchanged (SPEC-LIT 13.1). Alternative: `Euler` \
+                     or `backward`."
                         .to_string(),
                 ));
             }
@@ -1596,6 +1823,603 @@ mod tests {
             !msg.contains("  "),
             "the refusal must not carry a broken line continuation: {msg}"
         );
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------------
+    //  T20-TS-01: `backward` and `CrankNicolson` through the transport
+    // ----------------------------------------------------------------------
+
+    const SLAB_N: usize = 20;
+    const SLAB_H: Scalar = 0.05;
+    const SLAB_DT: Scalar = 0.5;
+    const SLAB_NU: Scalar = 1.0e-3;
+    const SLAB_NUT: Scalar = 3.0e-3;
+    const SLAB_COEFFS: ScalarTransportCoeffs = ScalarTransportCoeffs { pr: 0.71, prt: 0.85 };
+
+    /// The slab of `a_slab_cools_at_the_rate_the_effective_diffusivity_says`
+    /// under the named `ddtSchemes` entry, NOT yet initialised (so a test may
+    /// push a source first), with its seed `sin(pi x / L)`.
+    fn slab_transport<'m>(
+        g: &crate::Gpu,
+        hm: &HostMesh,
+        m: &'m crate::GpuMesh,
+        ddt: crate::timescheme::DdtScheme,
+    ) -> Result<(ScalarTransport<'m>, Vec<Scalar>)> {
+        let l = SLAB_N as Scalar * SLAB_H;
+        let ctrl = TurbulenceControls {
+            k_solver: SolverControls {
+                tolerance: 1e-14,
+                rel_tol: 0.0,
+                max_iter: 500,
+                check_interval: 1,
+                ..SolverControls::default()
+            },
+            k_relax: 1.0,
+            steady: false,
+            ddt,
+            delta_t: SLAB_DT,
+            sn_grad: crate::fv::SnGradScheme::Uncorrected,
+            ..TurbulenceControls::default()
+        };
+        let mut st = ScalarTransport::new(g, hm, m, "T", SLAB_COEFFS, ctrl)?;
+        let t0: Vec<Scalar> = (0..SLAB_N)
+            .map(|i| {
+                let x = (i as Scalar + 0.5) * SLAB_H;
+                (std::f64::consts::PI * f64::from(x) / f64::from(l)).sin() as Scalar
+            })
+            .collect();
+        let f = st.field_mut();
+        g.write(&mut f.f, &t0)?;
+        let nbf = hm.n_boundary_faces;
+        let mut kind = vec![crate::field::BcKind::Empty as crate::Label; nbf];
+        let mut fr = vec![0.0 as Scalar; nbf];
+        for pi in hm.patches.iter().take(2) {
+            for k in 0..pi.size {
+                kind[pi.start + k] = crate::field::BcKind::FixedValue as crate::Label;
+                fr[pi.start + k] = 1.0;
+            }
+        }
+        g.write(&mut f.bc_kind, &kind)?;
+        g.write(&mut f.fr, &fr)?;
+        Ok((st, t0))
+    }
+
+    /// Still fluid with the uniform eddy viscosity of the Euler slab test,
+    /// boundary faces included.
+    struct StillSlab {
+        nut: GpuScalarField,
+        u: crate::field::GpuVectorField,
+        phi: GpuSurfaceScalarField,
+    }
+
+    impl StillSlab {
+        fn new(g: &crate::Gpu, m: &crate::GpuMesh, hm: &HostMesh) -> Result<Self> {
+            let mut nut = GpuScalarField::zeros(g, m, "nut")?;
+            g.write(&mut nut.f, &vec![SLAB_NUT; hm.n_cells])?;
+            g.write(&mut nut.bf, &vec![SLAB_NUT; hm.n_boundary_faces])?;
+            g.write(
+                &mut nut.bc_kind,
+                &vec![crate::field::BcKind::Calculated as crate::Label; hm.n_boundary_faces],
+            )?;
+            Ok(Self {
+                nut,
+                u: crate::field::GpuVectorField::zeros(g, m, "U")?,
+                phi: GpuSurfaceScalarField::zeros(g, m, "phi")?,
+            })
+        }
+
+        fn flow(&self) -> FlowState<'_> {
+            FlowState::new(&self.u, &self.phi, SLAB_NU)
+        }
+    }
+
+    /// `mu = alpha_eff kappa dt` of the discrete operator, exactly as the
+    /// Euler slab test forms it.
+    fn slab_mu() -> f64 {
+        let alpha_eff = SLAB_NU / SLAB_COEFFS.pr + SLAB_NUT / SLAB_COEFFS.prt;
+        let l = SLAB_N as Scalar * SLAB_H;
+        let theta = std::f64::consts::PI * f64::from(SLAB_H) / f64::from(l);
+        let kappa = (2.0 - 2.0 * theta.cos()) / f64::from(SLAB_H * SLAB_H);
+        f64::from(alpha_eff) * kappa * f64::from(SLAB_DT)
+    }
+
+    /// Euler: `a_k = (1/(1+mu))^k`.
+    fn slab_euler_decay(mu: f64, steps: usize) -> f64 {
+        (1.0 / (1.0 + mu)).powi(steps as i32)
+    }
+
+    /// BDF2 with the Euler row on the first step (SPEC-LIT 105.16):
+    /// `a_1 = a_0/(1+mu)`, `a_{k+1} = (2 a_k - a_{k-1}/2)/(3/2 + mu)`.
+    fn slab_bdf2_decay(mu: f64, steps: usize) -> f64 {
+        let (mut prev, mut cur) = (1.0, 1.0 / (1.0 + mu));
+        for _ in 1..steps {
+            (prev, cur) = (cur, (2.0 * cur - 0.5 * prev) / (1.5 + mu));
+        }
+        cur
+    }
+
+    /// Crank-Nicolson at theta 1/2: `((1 - mu/2)/(1 + mu/2))^k`.
+    fn slab_cn_decay(mu: f64, steps: usize) -> f64 {
+        ((1.0 - 0.5 * mu) / (1.0 + 0.5 * mu)).powi(steps as i32)
+    }
+
+    /// Every cell of `got` is `decay * t0` to the Euler test's tolerance.
+    fn assert_slab_decay(got: &[Scalar], t0: &[Scalar], decay: f64, what: &str) {
+        for i in 0..SLAB_N {
+            let want = decay as Scalar * t0[i];
+            assert!(
+                (((got[i] - want).abs()) as f64)
+                    < crate::precision::roundoff_tol(1e-9) * (1.0 + want.abs()) as f64,
+                "{what}: cell {i}: T = {}, the discrete decay {decay} says {want}",
+                got[i]
+            );
+        }
+    }
+
+    fn bits(v: &[Scalar]) -> Vec<u64> {
+        v.iter().map(|&x| f64::from(x).to_bits()).collect()
+    }
+
+    /// **T20-TS-01.** `backward` through the transport is BDF2 with the
+    /// tree's start-up (the Euler row on the first step, SPEC-LIT 105.16):
+    /// `correct` opens its own time step, rotates `f00 <- f0 <- f` and
+    /// advances the counter from the second call on. Before the fix every
+    /// step took the step-0 Euler row, and the field decayed as Euler does.
+    #[test]
+    fn backward_is_bdf2_with_an_euler_first_step_on_the_slab() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = slab(SLAB_N, SLAB_H);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let (mut st, t0) = slab_transport(&g, &hm, &m, crate::timescheme::DdtScheme::Backward)?;
+        st.initialise(&g)?;
+        let still = StillSlab::new(&g, &m, &hm)?;
+        let flow = still.flow();
+        for _ in 0..10 {
+            st.correct(&g, &flow, &still.nut)?;
+        }
+        let mu = slab_mu();
+        let (bdf2, euler) = (slab_bdf2_decay(mu, 10), slab_euler_decay(mu, 10));
+        assert!(
+            (bdf2 - euler).abs() > 1.0e6 * 1.0e-9,
+            "BDF2 and Euler differ by only {}, which does not separate them",
+            (bdf2 - euler).abs()
+        );
+        let got = g.download(&st.field().f)?;
+        assert_slab_decay(&got, &t0, bdf2, "backward after 10 steps");
+        Ok(())
+    }
+
+    /// **T20-TS-01.** `CrankNicolson 0.5` through the transport weights the
+    /// operator by theta (SPEC-LIT 13.1): `((1 - mu/2)/(1 + mu/2))^k`, not
+    /// the Euler decay it produced while `RasCore` never called
+    /// `apply_theta`.
+    #[test]
+    fn crank_nicolson_weights_the_operator_by_theta_on_the_slab() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = slab(SLAB_N, SLAB_H);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let cn = crate::timescheme::DdtScheme::CrankNicolson(0.5);
+        let (mut st, t0) = slab_transport(&g, &hm, &m, cn)?;
+        st.initialise(&g)?;
+        let still = StillSlab::new(&g, &m, &hm)?;
+        let flow = still.flow();
+        for _ in 0..10 {
+            st.correct(&g, &flow, &still.nut)?;
+        }
+        let mu = slab_mu();
+        let (crank, euler) = (slab_cn_decay(mu, 10), slab_euler_decay(mu, 10));
+        assert!(
+            (crank - euler).abs() > 1.0e6 * 1.0e-9,
+            "CN and Euler differ by only {}, which does not separate them",
+            (crank - euler).abs()
+        );
+        let got = g.download(&st.field().f)?;
+        assert_slab_decay(&got, &t0, crank, "CrankNicolson 0.5 after 10 steps");
+        Ok(())
+    }
+
+    /// **T20-TS-01.** One `correct` is one time step: the counter reads 0
+    /// during the first call and advances from the second on, `f00 <- f0 <-
+    /// f` rotate bitwise under backward, `initialise` restarts the count
+    /// (SPEC-LIT 105.17), and Euler never writes `f00`.
+    #[test]
+    fn one_correct_opens_one_time_step_and_initialise_restarts_the_count() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = slab(SLAB_N, SLAB_H);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let still = StillSlab::new(&g, &m, &hm)?;
+        let flow = still.flow();
+
+        let (mut st, _) = slab_transport(&g, &hm, &m, crate::timescheme::DdtScheme::Backward)?;
+        st.initialise(&g)?;
+        let seeded = bits(&g.download(&st.field().f)?);
+        assert_eq!(st.core.ddt.state.step, 0, "after initialise");
+        st.correct(&g, &flow, &still.nut)?;
+        assert_eq!(st.core.ddt.state.step, 0, "after correct #1");
+        let after1 = bits(&g.download(&st.field().f)?);
+        st.correct(&g, &flow, &still.nut)?;
+        assert_eq!(st.core.ddt.state.step, 1, "after correct #2");
+        assert_eq!(bits(&g.download(&st.field().f0)?), after1, "f0 after #2 is the field after #1");
+        assert_eq!(bits(&g.download(&st.field().f00)?), seeded, "f00 after #2 is the seed");
+        st.correct(&g, &flow, &still.nut)?;
+        assert_eq!(st.core.ddt.state.step, 2, "after correct #3");
+
+        st.initialise(&g)?;
+        assert_eq!(st.core.ddt.state.step, 0, "after the second initialise");
+        st.correct(&g, &flow, &still.nut)?;
+        assert_eq!(st.core.ddt.state.step, 0, "after the first correct of the restart");
+
+        let (mut eu, _) = slab_transport(&g, &hm, &m, crate::timescheme::DdtScheme::Euler)?;
+        eu.initialise(&g)?;
+        let f00 = bits(&g.download(&eu.field().f00)?);
+        eu.correct(&g, &flow, &still.nut)?;
+        eu.correct(&g, &flow, &still.nut)?;
+        assert_eq!(bits(&g.download(&eu.field().f00)?), f00, "Euler wrote f00");
+        Ok(())
+    }
+
+    /// **T20-TS-02 (T-ST).** `begin_time_step` opens this field's next time
+    /// step for a caller that must read the opening levels first (SPEC-LIT
+    /// 13.3): the counter, then `f00 <- f0 <- f`, handed to the next
+    /// `correct`, which does not open another. A second begin before a
+    /// correct is refused and changes nothing; a correct without a begin
+    /// still opens its own step; `initialise` restarts the record.
+    #[test]
+    fn begin_time_step_hands_one_opening_to_the_next_correct() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = slab(SLAB_N, SLAB_H);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let still = StillSlab::new(&g, &m, &hm)?;
+        let flow = still.flow();
+        let mu = slab_mu();
+        if !cfg!(feature = "single") {
+            for (got, want, what) in [
+                (mu, 0.024317312362213381, "mu"),
+                (slab_bdf2_decay(mu, 1), 0.97625998109303225, "decay after 1"),
+                (slab_bdf2_decay(mu, 2), 0.95289868481196638, "decay after 2"),
+                (slab_bdf2_decay(mu, 3), 0.93003429638969137, "decay after 3"),
+            ] {
+                assert!((got - want).abs() < 1e-12, "{what}: {got} against the supervisor's {want}");
+            }
+        }
+
+        let (mut st, _) = slab_transport(&g, &hm, &m, crate::timescheme::DdtScheme::Backward)?;
+        st.initialise(&g)?;
+        let t0 = g.download(&st.field().f)?;
+        // 1. correct #1 opens its own step.
+        st.correct(&g, &flow, &still.nut)?;
+        let t1 = g.download(&st.field().f)?;
+        assert_slab_decay(&t1, &t0, slab_bdf2_decay(mu, 1), "after correct #1");
+        // 2. the caller opens step 2.
+        st.begin_time_step(&g)?;
+        assert_eq!(st.core.ddt.state.step, 1, "after begin_time_step");
+        assert_eq!(bits(&g.download(&st.field().f0)?), bits(&t1), "f0 after the begin is T1");
+        assert_eq!(bits(&g.download(&st.field().f00)?), bits(&t0), "f00 after the begin is t0");
+        // 3. a second begin is refused and changes nothing.
+        let e = st.begin_time_step(&g).expect_err("a second begin must be refused").to_string();
+        println!("{e}");
+        assert!(e.contains("begin_time_step") && e.contains("correct") && e.contains("13.3"), "{e}");
+        assert!(!e.contains("  "), "double space in: {e}");
+        assert_eq!(st.core.ddt.state.step, 1, "the refusal moved the counter");
+        assert_eq!(bits(&g.download(&st.field().f0)?), bits(&t1), "the refusal moved f0");
+        assert_eq!(bits(&g.download(&st.field().f00)?), bits(&t0), "the refusal moved f00");
+        // 4. correct #2 uses that opening.
+        st.correct(&g, &flow, &still.nut)?;
+        assert_eq!(st.core.ddt.state.step, 1, "after correct #2");
+        assert_eq!(bits(&g.download(&st.field().f0)?), bits(&t1), "correct #2 rotated f0");
+        assert_eq!(bits(&g.download(&st.field().f00)?), bits(&t0), "correct #2 rotated f00");
+        assert_slab_decay(&g.download(&st.field().f)?, &t0, slab_bdf2_decay(mu, 2), "after correct #2");
+        // 5. correct #3, with no begin, opens its own step.
+        st.correct(&g, &flow, &still.nut)?;
+        assert_eq!(st.core.ddt.state.step, 2, "after correct #3");
+        assert_slab_decay(&g.download(&st.field().f)?, &t0, slab_bdf2_decay(mu, 3), "after correct #3");
+        // 6. initialise restarts the record.
+        st.initialise(&g)?;
+        assert_eq!(st.core.ddt.state.step, 0, "after the second initialise");
+        st.begin_time_step(&g)?;
+        assert_eq!(st.core.ddt.state.step, 0, "the first begin after a restart");
+        Ok(())
+    }
+
+    /// A `FlowExchange` that is never called: the refusal under test is made
+    /// before any exchange is used.
+    struct NeverCalled;
+
+    #[rustfmt::skip]
+    impl crate::distflow::FlowExchange for NeverCalled {
+        fn field(&mut self, _: &crate::Gpu, _: &field_ops::FieldKernels, _: &mut GpuScalarField, _: &GpuMesh) -> Result<()> { unreachable!() }
+        fn field_vector(&mut self, _: &crate::Gpu, _: &field_ops::FieldKernels, _: &mut crate::field::GpuVectorField, _: &GpuMesh) -> Result<()> { unreachable!() }
+        fn cells(&mut self, _: &crate::Gpu, _: &mut DevBuf<Scalar>) -> Result<()> { unreachable!() }
+        fn cells_vector(&mut self, _: &crate::Gpu, _: &mut DevBuf<crate::Vec3>) -> Result<()> { unreachable!() }
+        fn cells_label(&mut self, _: &crate::Gpu, _: &mut DevBuf<crate::Label>) -> Result<()> { unreachable!() }
+        fn max(&mut self, _: Scalar) -> Result<Scalar> { unreachable!() }
+        fn any(&mut self, _: bool) -> Result<bool> { unreachable!() }
+        fn owner_value(&mut self, _: Option<Scalar>) -> Result<Scalar> { unreachable!() }
+        fn local_of_global(&self, _: usize) -> Option<usize> { unreachable!() }
+        fn world_mean(&mut self, _: Scalar, _: usize) -> Result<Scalar> { unreachable!() }
+        fn world_mean_exact(&mut self, _: &crate::Gpu, _: &DevBuf<Scalar>, _: usize, _: usize) -> Result<Scalar> { unreachable!() }
+    }
+
+    /// **T20-TS-01, SPEC-LIT 13.4.** `CrankNicolson` is refused by name where
+    /// the theta weighting is not implemented: on the mass-weighted (86.3)
+    /// ddt, in a solve whose relaxation factor would sit in theta's slot, and
+    /// on a decomposed equation.
+    #[test]
+    fn crank_nicolson_refusals_name_the_setting() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        use crate::timescheme::{Ddt, DdtScheme, LtsControls};
+        let cn = DdtScheme::CrankNicolson(0.5);
+
+        // (a) The mass-weighted ddt: `rho_continuity` and `add_rho`.
+        let hm3 = box3(3, 0.02);
+        let m3 = crate::GpuMesh::upload(&g, &hm3)?;
+        let ddt = Ddt::new_with_relax(&g, &m3, cn, 0.004, LtsControls::default(), false)?;
+        let rho = seeded_density(&g, &m3, &hm3)?;
+        let mut cont: DevBuf<Scalar> = g.zeros(hm3.n_cells)?;
+        let psi = GpuScalarField::zeros(&g, &m3, "psi")?;
+        let mut a = crate::ldu::GpuLduMatrix::new(&g, &m3)?;
+        a.zero(&g)?;
+        let refusals = [
+            ddt.rho_continuity(&g, &mut cont, &m3, &rho.f, &rho.f0, &rho.f00),
+            ddt.add_rho(&g, &mut a, &m3, &rho.f, &rho.f0, &rho.f00, &psi.f0, &psi.f00, 1.0),
+        ];
+        for r in refusals {
+            let msg = r.expect_err("CrankNicolson on a mass-weighted equation must be refused").to_string();
+            for word in ["CrankNicolson", "Euler", "backward", "steadyState", "86.7"] {
+                assert!(msg.contains(word), "the refusal must contain {word}: {msg}");
+            }
+            assert!(!msg.contains("  "), "the refusal carries a broken line continuation: {msg}");
+        }
+
+        // (b) A relaxation factor other than 1 in a CrankNicolson solve.
+        let hm = slab(SLAB_N, SLAB_H);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let (mut st, _) = slab_transport(&g, &hm, &m, cn)?;
+        st.initialise(&g)?;
+        let still = StillSlab::new(&g, &m, &hm)?;
+        let flow = still.flow();
+        let sc = st.core.ctrl.k_solver;
+        st.core.assemble_transport(&g, &flow, &st.psi, st.conv, st.coeffs.r_prt())?;
+        let msg = st
+            .core
+            .solve_equation_with(&g, &mut st.psi, 0.7, &sc, false, false)
+            .expect_err("a relaxation factor of 0.7 under CrankNicolson must be refused")
+            .to_string();
+        assert!(msg.contains("CrankNicolson") && msg.contains("0.7"), "{msg}");
+
+        // (c) A decomposed equation.
+        let msg = st
+            .set_exchange(Some(Box::new(NeverCalled)))
+            .expect_err("a decomposed CrankNicolson transport must be refused")
+            .to_string();
+        assert!(msg.starts_with("distflow: ") && msg.contains("CrankNicolson"), "{msg}");
+        Ok(())
+    }
+
+    /// **T20-TS-01.** The theta weighting is applied to the whole matrix, so
+    /// a pinned row must be pinned AFTER it: cell 7 holds its §18 fixed value
+    /// through every `CrankNicolson` step while the rest of the slab moves.
+    #[test]
+    fn crank_nicolson_keeps_a_fixed_value_cell_pinned() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        use crate::sources::{CellSelector, Source, SourceTerm};
+        let hm = slab(SLAB_N, SLAB_H);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let cn = crate::timescheme::DdtScheme::CrankNicolson(0.5);
+        let (mut st, t0) = slab_transport(&g, &hm, &m, cn)?;
+        let pin = Source::new(&g, &hm, "pin", CellSelector::Cells(vec![7]), SourceTerm::FixedValue(0.25))?;
+        st.sources_mut().push(pin);
+        st.initialise(&g)?;
+        let still = StillSlab::new(&g, &m, &hm)?;
+        let flow = still.flow();
+        for step in 0..3 {
+            st.correct(&g, &flow, &still.nut)?;
+            let got = g.download(&st.field().f)?;
+            assert!(
+                (f64::from(got[7]) - 0.25).abs() < crate::precision::roundoff_tol(1e-9) * 1.25,
+                "step {step}: the pinned cell reads {}",
+                got[7]
+            );
+            assert!(
+                (f64::from(got[6]) - f64::from(t0[6])).abs() > 1.0e-6,
+                "step {step}: the neighbour of the pinned cell did not move"
+            );
+        }
+        Ok(())
+    }
+
+    /// **H1 (SPEC-LIT §133.17).** The laminar-diffusivity hook filled with
+    /// `coeffs().alpha_laminar(nu)` on every cell and boundary face is the
+    /// constant path bit for bit: a mass-weighted equation on a 4x4x4 box
+    /// with a non-solenoidal flux, a density varying in space and time
+    /// levels, a uniform non-zero `nu_t` and fixed values varying over the
+    /// boundary, three steps. (c) twice the constant moves the answer, so
+    /// (b) is not vacuous; (d) the hook on a constant-density equation is
+    /// refused by name.
+    #[test]
+    fn a_laminar_diffusivity_field_filled_with_the_constant_is_the_constant_path() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+
+        let hm = box3(4, 0.02);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let (n, nb) = (hm.n_cells, hm.n_boundary_faces);
+        // Pr 0.05: a laminar diffusivity of 3e-4 m2/s, so the diffusion
+        // number D dt/h^2 is 3e-3 and doubling it moves the answer.
+        let coeffs = ScalarTransportCoeffs { pr: 0.05, prt: 0.7 };
+        let rho = seeded_density(&g, &m, &hm)?;
+        // `non_solenoidal_flux`'s shape at 1e-5 m3/s rather than 1e-3: still
+        // not solenoidal in any cell, and its net outflow per cell stays well
+        // below rho V/dt, so the system is well conditioned.
+        let mut phi = crate::field::GpuSurfaceScalarField::zeros(&g, &m, "phi")?;
+        g.write(
+            &mut phi.f,
+            &(0..hm.n_internal_faces).map(|i| 1e-5 * (0.7 + ((i as Scalar) * 0.19).sin())).collect::<Vec<_>>(),
+        )?;
+        g.write(&mut phi.bf, &(0..nb).map(|i| 1e-5 * (0.4 + ((i as Scalar) * 0.11).cos())).collect::<Vec<_>>())?;
+        let u = crate::field::GpuVectorField::zeros(&g, &m, "U")?;
+        let mut nut = GpuScalarField::zeros(&g, &m, "nut")?;
+        let nl = nut.f.len();
+        g.write(&mut nut.f, &vec![2e-5 as Scalar; nl])?;
+        g.write(&mut nut.bf, &vec![2e-5 as Scalar; nb])?;
+        let flow = FlowState::new(&u, &phi, 1.5e-5);
+        let alpha = coeffs.alpha_laminar(flow.nu);
+
+        let run = |lam: Option<Scalar>| -> Result<(Vec<Scalar>, Vec<Scalar>)> {
+            let mut st = ScalarTransport::new(&g, &hm, &m, "Y_A", coeffs, mass_controls(0.004))?;
+            st.use_mass_weighting(&g)?;
+            let y0: Vec<Scalar> = (0..n).map(|i| 0.3 + 0.2 * ((i as Scalar) * 0.41).sin()).collect();
+            let yb: Vec<Scalar> = (0..nb).map(|i| 0.4 + 0.3 * ((i as Scalar) * 0.23).cos()).collect();
+            let fld = st.field_mut();
+            g.write(&mut fld.f, &y0)?;
+            g.write(&mut fld.bc_kind, &vec![crate::field::BcKind::FixedValue as crate::Label; nb])?;
+            g.write(&mut fld.fr, &vec![1.0 as Scalar; nb])?;
+            g.write(&mut fld.ref_value, &yb)?;
+            st.initialise(&g)?;
+            if let Some(v) = lam {
+                st.use_laminar_diffusivity(&g)?;
+                assert!(st.has_laminar_diffusivity());
+                let f = st.laminar_diffusivity_mut().expect("the field was allocated");
+                let len = f.f.len();
+                g.write(&mut f.f, &vec![v; len])?;
+                g.write(&mut f.bf, &vec![v; nb])?;
+            }
+            for _ in 0..3 {
+                st.correct_with_density(&g, &flow, &nut, None, Some(&rho))?;
+            }
+            Ok((g.download(&st.field().f)?, g.download(&st.field().bf)?))
+        };
+
+        let (a_f, a_b) = run(None)?;
+        let (b_f, b_b) = run(Some(alpha))?;
+        assert_eq!(bits(&a_f), bits(&b_f), "psi.f: the hook filled with the constant must be the constant path");
+        assert_eq!(bits(&a_b), bits(&b_b), "psi.bf: the hook filled with the constant must be the constant path");
+
+        let (c_f, _) = run(Some(2.0 * alpha))?;
+        let moved = a_f.iter().zip(&c_f).map(|(x, y)| (f64::from(*x) - f64::from(*y)).abs()).fold(0.0, f64::max);
+        let lo = a_f.iter().copied().fold(Scalar::INFINITY, Scalar::min);
+        let hi = a_f.iter().copied().fold(Scalar::NEG_INFINITY, Scalar::max);
+        println!(
+            "  H1: {n} cells and {nb} boundary faces bitwise (psi in [{lo:.6}, {hi:.6}]); \
+             twice the constant moves psi by {moved:.4e}"
+        );
+        assert!(moved > 1e-6, "twice the laminar diffusivity moved psi by only {moved:e}");
+
+        let mut st = ScalarTransport::new(&g, &hm, &m, "Y_A", coeffs, mass_controls(0.004))?;
+        let e = st.use_laminar_diffusivity(&g).expect_err("a constant-density equation must refuse the hook");
+        let msg = e.to_string();
+        assert!(
+            msg.contains("use_laminar_diffusivity") && msg.contains("use_mass_weighting") && msg.contains("133.17"),
+            "the refusal must name the hook, the way out and the section: {msg}"
+        );
+        assert!(!st.has_laminar_diffusivity());
+        Ok(())
+    }
+
+    /// `(counter, f, f0, f00)` of a transport, `f`.. as bits.
+    fn st_state(g: &crate::Gpu, st: &ScalarTransport) -> Result<(u64, [Vec<u64>; 3])> {
+        let f = st.field();
+        Ok((
+            st.core.ddt.state.step,
+            [bits(&g.download(&f.f)?), bits(&g.download(&f.f0)?), bits(&g.download(&f.f00)?)],
+        ))
+    }
+
+    /// **T20-PLM-01 (T3).** A `StepPass::Continues` pass re-solves the step
+    /// the last `Opens` pass opened against that step's own old levels, and
+    /// is refused when there is no opened step (R-P1) or when a
+    /// `begin_time_step` opening is unused (R-P2) - SPEC-LIT 13.3.
+    #[test]
+    fn a_continuing_pass_keeps_the_step_s_old_levels() -> Result<()> {
+        use crate::timescheme::DdtScheme::{Backward, Euler};
+        use crate::turbulence::StepPass::{Continues, Opens};
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = slab(SLAB_N, SLAB_H);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let still = StillSlab::new(&g, &m, &hm)?;
+        let flow = still.flow();
+        let nut = &still.nut;
+        let mu = slab_mu();
+
+        // (a) backward: Opens, Continues, Opens.
+        let (mut st, _) = slab_transport(&g, &hm, &m, Backward)?;
+        st.initialise(&g)?;
+        let t0 = g.download(&st.field().f)?;
+        st.correct_pass(&g, &flow, nut, Opens)?;
+        let (step, lv) = st_state(&g, &st)?;
+        assert_eq!(step, 0, "(a) after Opens #1");
+        assert_slab_decay(&g.download(&st.field().f)?, &t0, slab_bdf2_decay(mu, 1), "(a) Opens #1");
+        st.correct_pass(&g, &flow, nut, Continues)?;
+        let (step, lv2) = st_state(&g, &st)?;
+        assert_eq!(step, 0, "(a) after Continues");
+        assert!(lv2[1] == lv[1] && lv2[2] == lv[2], "(a) the Continues pass moved f0 or f00");
+        assert_slab_decay(&g.download(&st.field().f)?, &t0, slab_bdf2_decay(mu, 1), "(a) Continues");
+        st.correct_pass(&g, &flow, nut, Opens)?;
+        let (step, lv3) = st_state(&g, &st)?;
+        assert_eq!(step, 1, "(a) after Opens #2");
+        assert_eq!(lv3[2], bits(&t0), "(a) f00 after Opens #2 is t0");
+        assert_slab_decay(&g.download(&st.field().f)?, &t0, slab_bdf2_decay(mu, 2), "(a) Opens #2");
+
+        // (b) Euler: Opens then Continues.
+        let (mut st, _) = slab_transport(&g, &hm, &m, Euler)?;
+        st.initialise(&g)?;
+        st.correct_pass(&g, &flow, nut, Opens)?;
+        let (_, lv) = st_state(&g, &st)?;
+        let t1 = g.download(&st.field().f)?;
+        st.correct_pass(&g, &flow, nut, Continues)?;
+        let (_, lv2) = st_state(&g, &st)?;
+        assert_eq!(lv2[1], lv[1], "(b) the Continues pass moved f0");
+        let t2 = g.download(&st.field().f)?;
+        for (i, (a, b)) in t1.iter().zip(t2.iter()).enumerate() {
+            let tol = crate::precision::roundoff_tol(1e-9) * (1.0 + f64::from(a.abs()));
+            assert!(f64::from((a - b).abs()) <= tol, "(b) cell {i}: Opens {a}, Continues {b}");
+        }
+
+        // (c) `Opens` is `correct`, bit for bit.
+        let (mut a, _) = slab_transport(&g, &hm, &m, Backward)?;
+        let (mut b, _) = slab_transport(&g, &hm, &m, Backward)?;
+        a.initialise(&g)?;
+        b.initialise(&g)?;
+        for _ in 0..3 {
+            a.correct(&g, &flow, nut)?;
+            b.correct_pass(&g, &flow, nut, Opens)?;
+        }
+        assert!(st_state(&g, &a)? == st_state(&g, &b)?, "(c) Opens is not correct");
+
+        // (d) R-P1 after initialise.
+        let r_p1 = "ScalarTransport::correct_pass (\"T\"): a StepPass::Continues pass re-solves \
+                    the time step the last StepPass::Opens pass opened, and no step has been \
+                    opened since construction or initialise (SPEC-LIT 13.3). Alternative: make \
+                    the step's first pass StepPass::Opens.";
+        let (mut st, _) = slab_transport(&g, &hm, &m, Backward)?;
+        st.initialise(&g)?;
+        let before = st_state(&g, &st)?;
+        match st.correct_pass(&g, &flow, nut, Continues) {
+            Err(Error::Config(msg)) => assert_eq!(msg, r_p1, "(d)"),
+            other => panic!("(d): R-P1 expected, got {other:?}"),
+        }
+        assert!(st_state(&g, &st)? == before, "(d) the refusal moved the counter or a level");
+
+        // (e) R-P2: a begin_time_step opening no correct has used.
+        let r_p2 = "ScalarTransport::correct_pass (\"T\"): begin_time_step opened a time step \
+                    that no correct has used, and a StepPass::Continues pass would leave it \
+                    unused (SPEC-LIT 13.3). Alternative: make the step's first pass \
+                    StepPass::Opens, which uses that opening.";
+        let (mut st, _) = slab_transport(&g, &hm, &m, Backward)?;
+        st.initialise(&g)?;
+        st.correct(&g, &flow, nut)?;
+        st.begin_time_step(&g)?;
+        let before = st_state(&g, &st)?;
+        assert_eq!(before.0, 1, "(e) after begin_time_step");
+        match st.correct_pass(&g, &flow, nut, Continues) {
+            Err(Error::Config(msg)) => assert_eq!(msg, r_p2, "(e)"),
+            other => panic!("(e): R-P2 expected, got {other:?}"),
+        }
+        assert!(st_state(&g, &st)? == before, "(e) the refusal moved the counter or a level");
+        st.correct_pass(&g, &flow, nut, Opens)?;
+        let (step, lv) = st_state(&g, &st)?;
+        assert_eq!(step, 1, "(e) Opens used the begin's opening");
+        assert!(lv[1] == before.1[1] && lv[2] == before.1[2], "(e) Opens rotated again");
         Ok(())
     }
 }

@@ -41,6 +41,11 @@
 //! SST's business, not this file's. A case dictionary can still override
 //! `gamma`, and `KOmegaCoeffs` is the single place the value lives.
 //!
+//! (2026-12-19, T20-TRB-03a: 0.52 IS a k-omega number in Wilcox's 2006
+//! revision, `gamma = 13/25` with `beta_0 = 0.0708` and `sigma = 0.5`, built
+//! in `k_omega_2006.rs` - SPEC-LIT §143.3. The argument above concerns the
+//! 1988 form this file implements.)
+//!
 //! `beta = 0.072` is likewise SPEC-LIT's number and is what this file
 //! defaults to. It is worth recording that Wilcox's 1988 paper carries
 //! `beta = 3/40 = 0.075`; 0.072 is the value of the later editions of the
@@ -245,6 +250,9 @@ impl<'m> KOmega<'m> {
         self.correct_nut(gpu, flow)?;
         self.core.store_k_prev(gpu, &self.k.f)?;
 
+        // SPEC-LIT 105.17 (T20-TS-02): the next `correct` is a first step
+        // again - backward's Euler row (105.16). Host-only, no launch.
+        self.core.restart_time_steps();
         Ok(())
     }
 
@@ -283,10 +291,11 @@ impl<'m> KOmega<'m> {
         // `correct` is one time step for every driver that calls it, so this
         // is the once-per-step rotation BDF2 needs; a driver running several
         // outer correctors per step must lift it out, and the note above says
-        // what that costs.
+        // what that costs. The counter opens through `RasCore::open_time_step`,
+        // as in `k_epsilon.rs` (SPEC-LIT 105.16, T20-TS-02).
         advance_time_levels(gpu, &self.core.fld, &mut self.k)?;
         advance_time_levels(gpu, &self.core.fld, &mut self.omega)?;
-        self.core.ddt.advance(ctrl.delta_t);
+        self.core.open_time_step(ctrl.delta_t);
 
         self.core.update_flow_derived(gpu, flow)?;
 

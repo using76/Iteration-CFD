@@ -339,7 +339,7 @@ impl<'m> SpalartAllmaras<'m> {
 
         self.core.store_k_prev(gpu, &self.nu_tilda.f)?;
         advance_time_levels(gpu, &self.core.fld, &mut self.nu_tilda)?;
-        self.core.ddt.advance(ctrl.delta_t);
+        self.core.open_time_step(ctrl.delta_t);
 
         self.core.update_flow_derived(gpu, flow)?;
         self.update_invariants(gpu)?;

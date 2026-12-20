@@ -2573,7 +2573,8 @@ fn cht_schema_writes_to_docs_schema_directory() {
     let out_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/schema");
     std::fs::create_dir_all(&out_dir).expect("create docs/schema");
     let out_path = out_dir.join("cht-1.json");
-    std::fs::write(&out_path, emit_cht_schema()).expect("write docs/schema/cht-1.json");
+    crate::io::write_atomically(&out_path, emit_cht_schema().as_bytes())
+        .expect("write docs/schema/cht-1.json");
     assert!(out_path.exists());
 }
 

@@ -585,8 +585,15 @@ error: no time directory with initial fields found in nh3_case
 `0/`, `constant/`, `system/`을 채웁니다. 케이스의 구조는
 [§4](#4-케이스의-구조), 필드와 사전의 상세는
 [`cases/README.md`](../cases/README.md), 어느 드라이버가 무엇을 푸는지는
-[§6](#6-솔버-고르기--가장-많이-틀리는-곳) — 부력 케이스인 이 부지는
-`ofgpu-buoyant`로 갑니다.
+[§6](#6-솔버-고르기--가장-많이-틀리는-곳) — 이 부지의 유동은 부력 케이스이므로
+`ofgpu-buoyant`로 갑니다. 이런 케이스 디렉터리에는 화학종이 없습니다. 암모니아
+자체를 수송되는 화학종으로 다루는 것은 JSONC 케이스의 `species` 블록으로
+`ofgpu-lowmach`에서 돌리며(SPEC-LIT §133.13, `cases/nh3PuffBox.jsonc`), 체적력과
+난류 부력 생성항이 혼합물 밀도를 읽으므로 암모니아가 떠오릅니다(§133.14). 누출은
+kg/s로 주는 `species.sources` 상자, 처음부터 있는 구름은 `species.regions` 상자,
+멈추는 방출은 유입구 `Y`의 `uniformFixedValue` 표입니다. 같은 케이스가 표 없이
+`-iters`로 정상상태로 돌고, 체크포인트에서 재시작합니다(§133.15,
+`cases/nh3LeakBox.jsonc`).
 
 #### Fluent로
 
@@ -706,12 +713,14 @@ python tools\mesh\fluent_check.py tester_ours.msh tester_tet_geometry.json
 | `ofgpu-lowmach` | **U, p**, T, 난류 | 디렉터리 / JSONC |
 | `ofgpu-buoyant` | **U, p**, T, 부력 | 디렉터리 |
 | `ofgpu-plume` | **U, p**, T, 부력 플룸 | 디렉터리 |
-| `ofgpu-vof` | **U, p**, α — 2상 자유표면 | 디렉터리 |
+| `ofgpu-vof` | **U, p**, α — 2상 자유표면, 층류 또는 RAS(kEpsilon, realizableKE, kOmegaSST); `0/T`와 각 상의 `cp`·`kappa`가 있으면 혼합물 에너지 방정식과 열 마랑고니(`dSigmaDT`, `T0`). `phaseChangeModel`로 공동 상변화(Kunz, Merkle, Schnerr-Sauer), 에너지 방정식과 함께 Lee 모델로 비등·응축 | 디렉터리 |
 | `ofgpu-cht` | 다영역 전도 + 켤레 자연대류 + 열응력 | JSONC |
 | `ofgpu-datacentre` | 데이터센터 룸(팬·타일·습공기·지표) | JSONC |
 | `ofgpu-compressible` | **U, p, T** — 압축성, 전속도(SPEC-LIT §122-§127) | 디렉터리 / JSONC |
 
 속도장이 필요하면 **굵게 표시된 것 중에서 고르십시오.**
+
+physics.compressible을 적은 JSONC 케이스는 ofgpu-compressible에서만 돕니다. 다른 드라이버는 기체 법칙을 버리고 푸는 대신 이름으로 거부합니다(SPEC-LIT §125.8.3).
 
 ### 어떤 모델이 어느 드라이버로 가는가
 
@@ -723,6 +732,8 @@ python tools\mesh\fluent_check.py tester_ours.msh tester_tet_geometry.json
 | `kEpsilon`, `RealizableKE`, `RNGkEpsilon` | `ofgpu-k-epsilon` |
 | `LaunderSharmaKE` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 | `kOmega` | `ofgpu-k-omega` |
+| `kOmega2006` | `ofgpu-lowmach` 또는 `ofgpu-buoyant`(중력 0) |
+| LES (Smagorinsky, WALE, Deardorff, Vreman, Sigma, kEqn) | ofgpu-buoyant 또는 ofgpu-lowmach |
 | `kOmegaSST` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 | `kOmegaSSTLM`, `kOmegaSSTGamma` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 
@@ -736,6 +747,21 @@ python tools\mesh\fluent_check.py tester_ours.msh tester_tet_geometry.json
 받습니다. `build_coupled`는 모델을 만들기 전에 벽 거리를 계산하지만
 `ofgpu-k-omega`는 전혀 계산하지 않으므로, SST는 `ofgpu-buoyant`와
 `ofgpu-lowmach`를 통해서만 도달합니다.
+
+`kOmega2006`(Wilcox 2006, SPEC-LIT §143.3-§143.4)도 `build_coupled`를 통해서만
+만들어지므로 `ofgpu-lowmach`와 `ofgpu-buoyant`에서 돌아갑니다. `ofgpu-k-omega`는
+1988년형 `KOmega`만 만들고, 이 이름은 위 두 드라이버를 안내하며 거부합니다.
+Wilcox(2008)는 2006 모델의 부력 생성항을 정하지 않으므로 중력이 있는 케이스는
+이름으로 거부됩니다(§143.4) — `ofgpu-buoyant`에서는 중력 `(0 0 0)`일 때만
+돕니다. level 0 관(반지름 40칸)에서 장치의 U_b와 f는 같은 셀의 1-D 오라클과
+상대차 3e-7 이내로 일치합니다(Re_tau 576.69와 2358, §143.4).
+
+LES `kEqn`(SPEC-LIT §162.4-§162.5)은 아격자 운동에너지 `k`를 수송하므로 JSONC는
+`initial.k`, 케이스 디렉터리는 `0/k`가 있어야 하고, `k`를 적지 않은 벽 규칙은
+`lowRe`에서 `fixedValue 0`, 그 밖에서는 `zeroGradient`가 되며, 아격자 부력
+생성항은 없습니다. JSONC LES에서 `nut`을 적지 않은 벽 규칙은 `standard`/`spalding`이면
+Werner-Wengle(Spalding 식이 아닌 멱법칙), `lowRe`이면 해상된 벽(`nu_t,w = 0`)이 되고
+`rough`는 거부되며, 벽모형을 쓰는 케이스는 `initial.nut`이 있어야 합니다(SPEC-LIT §162.7).
 
 ### 난류 전용 드라이버는 언제 쓰는가
 
@@ -977,6 +1003,8 @@ ofgpu-validate
 
 현재의 통과 수와 MISSES/OPEN 목록은 전체 실행 한 번의 것이며, SPEC-LIT §110.5가 기록하고 이 절의 끝에 표로 실었습니다. [`README.md`](../README.md)의 「현황」도 같은 생성 블록을 싣습니다.
 
+**검증 결과 포털.** VER 절(docs/19 §4.3)은 실행할 때마다 두 엔진(f64, single)의 수치를 `docs/vv/results/<id>.json`에 남기고, 그 수식은 `docs/vv/formulas/<id>.json`에 있습니다. `python -I tools/vv/site.py`가 둘을 `docs/vv/site/`의 정적 HTML(수식, 수렴 그래프, 지표, 메모, 참고 문헌)로 만들고 — 저장소에는 넣지 않습니다 — `index.html`을 열면 됩니다. `--check`는 아무것도 쓰지 않고 두 폴더가 docs/19 §8 형식을 지키는지 봅니다. 통과·빗나감 판정은 포털이 아니라 `ofgpu-validate`의 레지스트리가 내립니다.
+
 ### 검증 항목 하나하나 — 어떤 검증이며, 무엇을 근거로 견주었는가
 
 아래 표는 `ofgpu-validate`가 출력하는 절(`=== … ===` 제목) 하나하나에 대해 세 가지를
@@ -1037,6 +1065,10 @@ ofgpu-validate
 | `droplet-wall impact (SPEC-LIT 78)` | 항등식+공개 기준: 78-A 영역 경계를 발표 기준의 닫힌 역함수와 10⁻¹² 양쪽에서, 78-B 벽에 닿은 질량의 비트 원장, 78-C 벽을 안 만나면 비트 불변, 78-D 두 발표 스플래시 기준의 상호 불일치(We 4.78배) — **OPEN** | Mundo, Sommerfeld & Tropea (1995) *IJMF* 21, 151(K = Oh·Re^1.25, K_crit = 57.7, 기본값 — 실험 데이터 자체는 전사하지 않음); Bai & Gosman (1995) SAE 950283(대안 문턱); Yarin (2006) 리뷰; IAPWS R1-76 표면장력 | Mundo 등: DOI 10.1016/0301-9322(94)00069-V; Bai & Gosman: DOI 10.4271/950283; Yarin: DOI 10.1146/annurev.fluid.38.050304.092144; IAPWS R1-76: <http://www.iapws.org/> |
 | §38.9 비뉴턴 채널 (Gate 1 Herschel–Bulkley 평면 Poiseuille LIVE, Gate 2 Buckingham–Reiner) | 해석해: 두 격자·네 멱지수에서 §38.9가 유도한 닫힌 프로파일; Buckingham–Reiner = Bingham 프로파일의 적분(계수 1, −4/3, +1/3을 수치 적분으로 확인); Papanastasiou m ↑ 에서 단조 접근 | Herschel & Bulkley (1926) *Kolloid-Z.* 39, 291; Papanastasiou (1987) *J. Rheol.* 31, 385(정규화); Buckingham–Reiner: Chhabra & Richardson (2008) *Non-Newtonian Flow and Applied Rheology* 2판 | Herschel & Bulkley: DOI 10.1007/BF01432034; Papanastasiou: DOI 10.1122/1.549926; Chhabra & Richardson: Butterworth-Heinemann, ISBN 978-0-7506-8532-0 (DOI 없음) |
 | §39.7 접촉각 (Jurin, Hoffman, Tanner, Šikalo) | 해석해: Jurin 높이 h = 2σcosθ/(ρgR)의 부호(θ > 90°는 하강, 90°는 0), Hoffman 곡선을 Jiang–Oh–Slattery 상관식으로, Tanner R ∼ t^(1/10), Šikalo 등의 동접촉각 | Jurin (1718) 모세관 상승 / Washburn (1921) *Phys. Rev.* 17, 273; Hoffman (1975) *JCIS* 50, 228; Jiang, Oh & Slattery (1979) *JCIS* 69, 74; Tanner (1979) *J. Phys. D* 12, 1473; Šikalo 등 (2005) *Phys. Fluids* 17, 062103 | Washburn: DOI 10.1103/PhysRev.17.273; Hoffman: DOI 10.1016/0021-9797(75)90225-8; Jiang 등: DOI 10.1016/0021-9797(79)90081-X; Tanner: DOI 10.1088/0022-3727/12/9/009; Šikalo 등: DOI 10.1063/1.1928828 |
+| `VER-01: steady scalar convection-diffusion MMS, observed order per convection scheme (docs/19 4.3)` | 제조해: Γ = 0.05와 0.005에서 N = 16/32/64일 때 upwind, linear, linearUpwind, vanLeer의 L2 차수를 [p_f − 0.3, p_f + 0.5] 안(upwind 1, 나머지 2)에서, **Celik의 관측 차수(SPEC-LIT §94.1)**로; `docs/vv/results/VER-01.json`에 기록 | Roy, Nelson, Smith & Ober (2004)의 삼각함수 장, 소스는 SymPy로(`tools/mms`); Roache (2002); Salari & Knupp (2000) | DOI 10.1002/fld.660; DOI 10.1115/1.1436090; DOI 10.2172/759450 |
+| `VER-02: unsteady scalar MMS, observed temporal order per ddt scheme (docs/19 4.3)` | 제조해: Euler, backward, Crank-Nicolson 0.5의 시간 차수를 N = 32 격자 하나에서 dt = 0.025/0.0125/0.00625, T = 0.5까지 L2(φ(dt) − φ(dt/2))의 자기 수렴 차수로 [p_f − 0.3, p_f + 0.5] 안에서; `docs/vv/results/VER-02.json` | VER-01의 장에 (1 + ε sin ωt)를 곱한 것; Roache (2002) | DOI 10.1115/1.1436090 |
+| `VER-15: VOF verification - Zalesak and Rider-Kothe shape-error order, Prosperetti capillary wave, static drop (docs/19 4.3)` | 발표 벤치마크+닫힌 해: Zalesak 홈 파인 원판과 Rider & Kothe 역회전 와류의 형상 오차 차수 log2(E1(N_mid)/E1(N_fine))를 [0.7, 1.5] 안에서; 감쇠 모세관파의 RMS 진폭 오차를 Prosperetti (1981) 닫힌 해에; 정지 액적의 Laplace 압력차와 가짜 흐름 Ca를 11절의 허용치에; `docs/vv/results/VER-15.json` | Zalesak (1979); Rider & Kothe (1998); Prosperetti (1981); Popinet (2009); Brackbill, Kothe & Zemach (1992) | DOI 10.1016/0021-9991(79)90051-2; 10.1006/jcph.1998.5906; 10.1063/1.863522; 10.1016/j.jcp.2009.04.042; 10.1016/0021-9991(92)90240-Y |
+| `VER-18: species transport through ofgpu-lowmach - 1-D binary diffusion against erf and the lock-exchange front Froude number against Benjamin and Shin, Dalziel & Linden (docs/19 4.3, docs/20 T20-SPC-04)` | 해석해+발표 자료: 1차원 이성분 확산을 erfc 해와 이성분 질량 평균 속도에, 차수 log2(E_mid/E_fine)를 [1.7, 2.5] 안에서; 잠금 교환 전선의 Froude 수를 [0.44, 0.52] 안에서; `docs/vv/results/VER-18.json` | Crank (1975) §2.2; Bird, Stewart & Lightfoot (2002) 17장; Benjamin (1968); Shin, Dalziel & Linden (2004); Härtel, Meiburg & Necker (2000) | DOI 10.1017/S0022112068000133; 10.1017/S002211200400165X; 10.1017/S0022112000001221; 책: DOI 없음 |
 | `cargo test --release --bin ofgpu-validate -- --ignored` — Ghia 뚜껑 구동 공동 Re 100/400 | 공개 벤치마크(분 단위라 `#[ignore]`): 공동 중심선의 u, v 17점을 Ghia, Ghia & Shin (1982) 표 I·II에 2 % 안(Re 400은 논문의 정오표 반영) | Ghia, Ghia & Shin (1982) *J. Comput. Phys.* 48, 387 — 표 I(u), II(v) | Ghia 등: DOI 10.1016/0021-9991(82)90058-4 |
 
 **처음 빗나간 게이트와 열린 게이트의 근거.** 2026-09-09 실행이 마지막에 이름으로 부른 여덟 개가 무엇에 견준 것인지입니다. 2026-10-20 전체 실행이 출력한 목록 전부는 이 절의 끝에, 그 기록에서 생성해 실었습니다.
@@ -1275,9 +1307,20 @@ ofgpu-validate (f32)   1431 / 1655 checks passed in 95 sections (2026-10-20, 실
 - **유한율(아레니우스) 화학 없음** — 경직 ODE 적분기도, 반응 메커니즘도 없습니다.
 - **복사는 면대면만.** 투명 매질을 가로지르는 회색 확산 교환이며, 체적 안에서
   흡수·방출·산란하는 것은 없습니다.
-- **면대면 복사·화학종 수송·라그랑주 스프레이는 케이스 형식이 없습니다.** 셋 다
+- **면대면 복사·라그랑주 스프레이는 케이스 형식이 없습니다.** 둘 다
   라이브러리 API로 명세되고 게이트되어 있으나 어느 드라이버도 케이스 파일에서
   읽지 않습니다.
+- **화학종 수송은 JSONC 케이스로 ofgpu-lowmach에서만 돌아갑니다.** `chemistry`
+  블록이 있으면 반응 케이스(SPEC-LIT §133.11), 없으면 비반응 혼합물(§133.13)입니다.
+  비반응 케이스는 비정상과 정상상태로 돌고 체크포인트에서 재시작하며, kg/s
+  체적 원천·초기 영역·시간에 따라 바뀌는 유입구를 받습니다(§133.15). 반응 경로는
+  이 세 키와 정상상태 실행, 재시작을 거부합니다. 중력이 있으면
+  체적력이 혼합물 밀도를 읽고(§133.14), `species.cp`로 구성원마다 상수 `cp`를 줄 수
+  있습니다. `species.transport.model: "mixtureAveraged"`와 구성원마다(불활성 포함)
+  `species.transport.lennardJones`의 Lennard-Jones 상수를 주면 상수 `D` 대신 혼합 평균
+  확산(Hirschfelder-Curtiss, 질량 보정)으로 확산하며, 이때 `D`, `Sc`, `species.cp`는
+  거부되고 200 K 아래의 온도는 실행 중에 거부됩니다(§133.17-§133.18). 기록되는 `rho`는 그 스텝 시작의 밀도라서, 함께 기록되는 `T`와 `Y`보다
+  한 스텝 늦습니다(§133.13). 사전 경로는 화학종을 거부합니다.
 - **적응 세분화는 어떤 솔버에도 연결되어 있지 않습니다.**
 - **사면체 격자의 다면체 쌍대 변환은 없습니다.** 사면체 격자를 읽고 그 위에서
   푸는 것은 됩니다(Gmsh MSH 4.1, 면 기반 모델이라 읽힌 사면체는 일반 다면체

@@ -555,6 +555,9 @@ alpha_k = 0.5  alpha_w = 0.5
 Note `gamma = 5/9` in Wilcox's original; some codes carry 0.52. Verify against
 the edition in use and record which was chosen.
 
+(2026-12-19, T20-TRB-03a: 13/25 = 0.52 is Wilcox 2006's gamma, with beta_0 = 0.0708 and sigma = 0.5; that model
+is §143.3. The 1988 form here keeps 5/9.)
+
 ### 6.3 Menter k-omega SST
 
 **Menter, *AIAA J.* 32 (1994) 1598–1605**, with the 2003 revision in
@@ -654,6 +657,10 @@ which is its reason for existing.
 **Deardorff, *Boundary-Layer Meteorol.* 18 (1980) 495–527** — the model FDS
 uses; see `reference/fds` and the FDS Technical Reference Guide, both public
 domain.
+
+*(2026-12-19, T20-TRB-04a)* Two more algebraic subgrid models, Vreman (2004) and Sigma (Nicoud et al. 2011),
+are arms of the same `Les` type: §162. *(2026-12-19, T20-TRB-04b)* kEqn, the one-equation subgrid
+kinetic-energy model, is a type of its own on the RAS core, since it transports `k`: §162.4.
 
 ### 6.6 Wall distance
 
@@ -1078,6 +1085,67 @@ diag += V/dt ;  source += V psi^{n-1}/dt
 or the operator re-applied. *DESIGN*: we re-apply, because keeping a second
 matrix doubles the largest allocation in the solver.
 
+**Where `RasCore` applies theta.** The assembly of a `CrankNicolson` equation
+leaves its ddt out; the solve adds it after the relaxation, the wall constraint
+and the boundary fold — `Ddt::add_theta_weighted` is `apply_theta` followed by
+the Euler-row ddt, the order `apply_theta` documents (the spatial operators and
+the fold first, the ddt last) — and then re-pins every constrained row, the
+wall-function rows and the §18 fixed values, because theta and the ddt changed
+every diagonal the constraint had set. Refused by name, before any launch: a
+relaxation factor other than 1 in the solve (it would sit in theta's slot; the
+alternatives named are a factor of 1 or `backward`), a decomposed exchange or
+SPMD route (the explicit half reads `psi^{n-1}` at processor faces, whose halo
+is not exchanged), and the mass-weighted §86 equation (§86.7: its ddt is
+assembled with the spatial terms and theta is implemented on the volumetric
+equation only). Stated limitation: `relax` at `alpha = 1` still enforces
+diagonal dominance (§5.2) before the weighting; on an M-matrix that changes
+nothing, on a non-dominant operator it perturbs the explicit half, and the
+opt-in switch that turns the enforcement off (A138) is a later unit. Proof:
+`scalar_transport::tests::crank_nicolson_weights_the_operator_by_theta_on_the_slab`
+(the discrete decay `((1 - mu/2)/(1 + mu/2))^n` of a sine in a slab, against
+the Euler decay it was), `…::crank_nicolson_refusals_name_the_setting`,
+`…::crank_nicolson_keeps_a_fixed_value_cell_pinned`, and the temporal order of
+Gate VER-02 (docs/19 4.3) for `CrankNicolson 0.5` through `ScalarTransport`.
+
+**Where `Momentum` applies theta** (T20-TS-02). The same contract, per velocity
+component: `assemble_component` leaves a `CrankNicolson` ddt out of the assembly,
+keeps every spatial term, the §18 sources, `relax` and the boundary fold as they
+were, adds the ddt through `Ddt::add_theta_weighted` after the fold, and then
+re-pins the §18 constrained rows; the per-component `su` the solve reads therefore
+carries the explicit half `-(1 - theta) M U^{n-1}`. The pressure gradient and the
+body force are not weighted: they enter at the solve through `force`
+(`a.source = su + force V`), at the newest iterate, because `p` is the Lagrange
+multiplier that makes `U^n` divergence-free. **Kim & Moin, *J. Comput. Phys.* 59
+(1985) 308–323** treat the viscous terms by Crank–Nicolson with the pressure
+implicit at the new level; **Van Kan, *SIAM J. Sci. Stat. Comput.* 7 (1986)
+870–891** builds a second-order incremental pressure correction around a
+Crank–Nicolson momentum step; **Brown, Cortez & Minion, *J. Comput. Phys.* 168
+(2001) 464–499** show that in such a projection the computed pressure approximates
+`p^{n-1/2}` while the velocity stays second order; Ferziger & Perić §7 take the
+pressure gradient at the new level in implicit pressure-correction schemes.
+Rhie–Chow's `rAU = V/diag` and `HbyA` and SIMPLEC's row sums read the matrix
+actually solved and the `su` that carries the explicit half, so the face flux is
+consistent with the theta-weighted system with no change of their own.
+`U^{n-1}` is rotated once per time step by `Simple::begin_time_step`, so every
+PIMPLE outer pass and PISO corrector differences against the same level.
+Refused by name, before any launch: a relaxation factor other than 1 at the
+solve (`set_relaxation` can change it after the construction gate saw the
+case's value), a routed or decomposed momentum equation (`Momentum`'s SPMD route
+at the solve, `Simple::set_exchange` at the exchange: the explicit half reads
+`U^{n-1}` at processor faces, whose halo is not exchanged), and a moving mesh
+(the moving-mesh ddt reads each level's own volume, §105.7; `Simple::attach_motion`
+already refuses it earlier). Stated limitations: explicit sources in `b` use `b^n`
+— a temperature-dependent buoyancy, the deferred and non-orthogonal corrections
+and the variable-viscosity stress — so a source that varies inside a step is
+lagged to first order, the *DESIGN* `apply_theta` documents; `relax` at
+`alpha = 1` still enforces diagonal dominance (§5.2) before the weighting (A138);
+under `single` the plain form loses increments below the f32 unit roundoff of
+`|U|` (the B55 class). Before this, `CrankNicolson` on `U` was the Euler row in
+silence, and only `ofgpu-buoyant` reached it. Proof:
+`momentum::tests::crank_nicolson_weights_the_viscous_operator_by_theta_on_a_shear_slab`
+(a sine shear profile decays by `((1 - mu/2)/(1 + mu/2))^n`, against the Euler
+decay it was) and `…::crank_nicolson_on_momentum_refuses_what_it_cannot_weight`.
+
 A pure `theta = 1/2` is rarely usable on a real problem; off-centring towards
 Euler (`theta ≈ 0.9`) damps the ringing at a small cost in accuracy.
 
@@ -1115,6 +1183,117 @@ A field carrying only one old level cannot support BDF2, whatever the kernel
 can compute. The field type must hold two, and the rotation is
 `psi^{n-2} ← psi^{n-1} ← psi` in that order, once per time step and not once
 per outer corrector.
+
+**Who rotates a passive scalar's levels.** `ScalarTransport::correct` opens one
+time step itself, on entry: under `backward` the two old levels rotate
+(`f00 ← f0 ← f`) and the step counter of the ddt term advances from the second
+call on; under every other scheme only `f0 ← f` is refreshed, as before. The
+counter reads 0 during the first call after construction, so that call takes
+backward's Euler row (§105.16), and `initialise` restarts the count (§105.17's
+restart rule: a restart's first step is an Euler-row step). One `correct` is one
+time step, so a driver's outer passes are whole steps — the contract the
+drivers already document — and a caller must not rotate the field's levels
+itself. *(2026-12-20, T20-PLM-01: a driver's later passes call `correct_pass`
+with `StepPass::Continues`, which opens nothing; see "Outer passes of one step"
+below.)* Before this, `correct` stored `f0` only and never touched `f00` or the
+counter, so `backward` ran as Euler on every step. Proof:
+`scalar_transport::tests::backward_is_bdf2_with_an_euler_first_step_on_the_slab`,
+`…::one_correct_opens_one_time_step_and_initialise_restarts_the_count`, and the
+temporal order of Gate VER-02 (docs/19 4.3) for `backward` through
+`ScalarTransport`.
+
+**A caller that needs the opening levels first** (T20-TS-02).
+`ScalarTransport::begin_time_step` opens the field's next step now — the counter,
+then `f00 ← f0 ← f` under every scheme — and hands that opening to the next
+`correct`, which then opens none of its own; `Species::begin_time_step` does the
+same for every solved member of a set. lowmach's reacting route needs it: the
+mixture density of (133.20) reads the species' old levels before the species are
+solved (§133.10's measured order), so the levels must be rotated before
+`correct`. It used to rotate them from outside with `advance_time_levels`; under
+`backward` that external rotation followed by `correct`'s own would have
+collapsed `f00` onto `f0`, and it was harmless only because lowmach admits Euler
+alone, where the second rotation copies identical bits. A second
+`begin_time_step` before a `correct` has used the first is refused by name and
+changes nothing; a `correct` without a begin still opens its own step. Proof:
+`scalar_transport::tests::begin_time_step_hands_one_opening_to_the_next_correct`,
+`lowmach_chem::tests::lowmach_reacting_case_equals_library` and
+`lowmach_cloud::tests::no_cloud_no_change`.
+
+**The RAS models' step** (T20-TS-02). Every model's `correct` opens its ddt
+counter through `RasCore::open_time_step`, and every `initialise` restarts it
+through `RasCore::restart_time_steps` — the record `ScalarTransport` now shares.
+The first `correct` after construction or `initialise` therefore takes
+backward's Euler row (§105.16), and a restart's first step is an Euler-row step
+(§105.17). Before this, every `correct` advanced the counter on entry, so the
+first step was already BDF2: over the two equal levels a driver seeds
+(`f0 = f00 = f`, which is Euler at `2 dt/3`), or against a zero `psi^{n-2}` when
+the levels were not seeded. Nothing else moved, because no other row reads the
+counter. Proof:
+`models::k_epsilon::tests::backward_takes_the_euler_row_on_the_first_step`.
+
+**Outer passes of one step** (T20-PLM-01, 2026-12-20). `StepPass::Opens` opens
+the step (the levels rotate and the ddt counter opens, exactly what `correct`
+does); `StepPass::Continues` re-solves the step the last `Opens` opened, against
+that step's own old levels, with the coefficients (sources, `G`, `G_b`, wall
+functions, `nu_t`) taken from the latest iterate, and moves no level and no
+counter. `correct_pass(…, pass)` exists on `KEpsilon`, `RngKe`, `RealizableKe`
+and `ScalarTransport`; every old entry (`correct`, `correct_buoyant`,
+`correct_with_source`, `correct_with_density`) reaches the same body with
+`Opens`, whose arm is the old opening lines in the old order, so every caller of
+`correct` is bitwise unchanged by construction. `ofgpu-plume`'s transient pass 1
+is `Opens` and passes 2..N are `Continues`: one time level per step, N outer
+correctors on the frozen flow. The defect it closes (docs/17 C97): every pass
+opened its own step, so `-outerIters N` advanced `k`, `epsilon` and `T` by N
+steps of `dt` while the clock advanced one. Measured on the HEAD binary, every
+written file compared with the FoamFile `location` line dropped: `-outerIters 2`
+for N steps was byte-identical to `-outerIters 1` for 2N steps on the generated
+16×8×8 plume (N 4, `-deltaT 0.05`; T max 930.185 K against 714.792 for
+`-outerIters 1` over the same 4 steps), on a `cases/plumeB` copy at default
+flags (N 3, `-deltaT 0.01`; 662.588 against 502.341) and on the decay fixture
+(the plume at rest, no gravity, zeroGradient `k`/`epsilon`, relaxation 1; k
+0.0138056, the 8-step value); a host twin of the decay fixture reproduced the
+GPU's 6 written digits with "each pass rotates the levels" (k 3.7e-7, ε 1.1e-6
+relative) and missed them by 3.94e-2 / 7.70e-2 with "one level per step"; and
+the `-graph` replay was byte-identical to per-launch. Two refusals,
+`Error::Config`, made before any launch and changing nothing:
+
+- R-P1 (all four): `{who}: a StepPass::Continues pass re-solves the time step
+  the last StepPass::Opens pass opened, and no step has been opened since
+  construction or initialise (SPEC-LIT 13.3). Alternative: make the step's
+  first pass StepPass::Opens.` (`who` is `KEpsilon::correct_pass`,
+  `RngKe::correct_pass`, `RealizableKe::correct_pass` or
+  `ScalarTransport::correct_pass ("<field>")`; one line in the code.)
+- R-P2 (`ScalarTransport`): `ScalarTransport::correct_pass ("<field>"):
+  begin_time_step opened a time step that no correct has used, and a
+  StepPass::Continues pass would leave it unused (SPEC-LIT 13.3). Alternative:
+  make the step's first pass StepPass::Opens, which uses that opening.`
+
+`correct_pass` is `ScalarTransport`'s constant-density, no-source entry; a
+mass-weighted transport gets `correct_with_source`'s refusal for both passes.
+The convergence baseline (`store_k_prev`) stays per pass. Every pass relaxes with
+the case's factors, the last one too. Scope: `ofgpu-plume` only;
+`ofgpu-buoyant`'s `-outerIters > 1` still makes whole steps for `k`, the
+dissipation variable and `T` (it calls `correct` on every `CoupledTurbulence`
+model, docs/17 C97's remaining half), and is unchanged. Moved by design, every
+`ofgpu-plume` transient run with `-outerIters >= 2`, the default included: the
+16×8×8 plume at default flags, `-endTime 0.2 -deltaT 0.05`, T max 930.185 →
+803.336 K, mass-weighted mean 295.625 → 294.806 K (max |after − `-outerIters
+1`| T 88.7 K, k 1.51e-2, ε 9.07e-3, `nu_t` 2.58e-3); the `cases/plumeB` copy,
+`-endTime 0.03 -deltaT 0.01`, 662.588 → 559.215 K, 293.535 → 293.408 K (against
+`-outerIters 1`: T 59.5 K, k 1.99e-2, ε 1.03e-2); the decay fixture k 0.0138056
+→ 0.0143721, ε 0.00281096 → 0.00304531 (the host reference of 4 steps × 2 passes
+is 0.014372054212173246 / 0.0030453097507829683). A transient case with
+`residualControl` moves too (a step stopped after pass p used to advance p·dt,
+now dt); no tree case states one. Proof:
+`models::k_epsilon::tests::a_continuing_pass_re_solves_the_step_it_did_not_open`,
+`models::ke_variants::tests::a_continuing_pass_moves_no_level_in_either_variant`,
+`scalar_transport::tests::a_continuing_pass_keeps_the_step_s_old_levels` and
+`ofgpu-plume`'s `outer_passes_re_solve_one_time_step`; validate `-sections
+10,14-28,30-34,37`, `66-69,77` and `97` ROWS IDENTICAL 516 / 139 / 106 before and
+after; `diff -r` empty on nine runs (`ofgpu-plume` transient at `-outerIters 1`
+on three cases, under `-graph`, and steady; `ofgpu-buoyant` at `-outerIters` 1
+and 2; `ofgpu-k-epsilon`; `ofgpu-lowmach`). Not claimed: §14's unrelaxed final
+pass, and any statement of how many outer passes a plume case needs.
 
 **Variable time step.** BDF2 with non-constant `dt` is not the constant-`dt`
 formula. With `r = dt_n / dt_{n-1}`:
@@ -1262,7 +1441,7 @@ named `every_wired_setting_changes_what_the_run_writes`:
 | `ofgpu-lowmach` | generated JSONC text | 13 |
 | `ofgpu-plume` | `blockgen::write_case(Plume, 8×8×8)` | 11 |
 | `ofgpu-buoyant` | `blockgen::write_case(Plume, 8×8×8)` | 17 |
-| `ofgpu-vof` | `blockgen::write_case(DamBreak, 20×30×1)` | 15 |
+| `ofgpu-vof` | `blockgen::write_case(DamBreak, 20×30×1)` | 22 |
 | `ofgpu-k-epsilon` | `blockgen::write_case(Channel, 16×10×1)` | 11 |
 | `ofgpu-k-omega` | the same, with `RAS { model kOmega; }` | 11 |
 
@@ -1393,7 +1572,11 @@ was the RIGHT one: §20.3's conservative form must not subtract `Σ_f rhoPhi_f`
 from the diagonal, because that quantity is `−(ρ − ρ⁰)V/Δt` exactly and is the
 other half of `d(ρψ)/dt`, not a spurious source. Being right is not a licence
 to be silent; a case asking for the correction is asking for an equation that
-is neither conservative nor non-conservative, and has to be told.
+is neither conservative nor non-conservative, and has to be told. T20-VOF-01
+added three more, each of which was silent: a `momentumTransport` naming
+anything but laminar (the solver has no turbulence closure), the
+`solvers/alpha.<phase1>` entries the explicit FCT step cannot honour, and an
+alpha `divSchemes` entry other than `Gauss linear` (§13.4.4, §20.2).
 
 #### 13.4.3 Refreshing what the defect already published
 
@@ -1502,18 +1685,24 @@ that no reader asks for are listed as owed rather than hidden.
 
 | setting | honoured | aliases (same thing) | refused by name | `-permissive` runs | proof |
 |---|---|---|---|---|---|
-| `solvers/<var>/solver` (`src/io/case.rs`, `LinearSolverKind::from_name`) | `PBiCGStab`; `PCG` (symmetric matrices only, checked at solve time, §8.2); `GAMG` on a pressure equation solved by `PbicgstabBackend`, with the sub-entries of §141.7 | `BiCGStab`, `PBiCCCG`, empty → PBiCGStab; `CG`, `PPCG` → PCG | `GAMG` where no hierarchy is built: every equation outside `PbicgstabBackend` (§141.7), refused by `solver::solve` naming `set_gamg` (§141.5); `smoothSolver`, `PBiCG`, `PPCR`, anything else | PBiCGStab | `io::case::tests::an_unimplemented_solver_is_an_error_that_names_it`; `solver::tests::gamg_without_a_hierarchy_is_refused_by_name`; `pressure::tests::gamg_on_the_pressure_equation_is_served_with_a_hierarchy_of_its_matrix`; `tests/gamg_case.rs` (§141.7); the `solvers/p/solver` knob of `ofgpu-buoyant`'s pair test |
-| `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`), `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7) |
+| `solvers/<var>/solver` (`src/io/case.rs`, `LinearSolverKind::from_name`) | `PBiCGStab`; `PCG` (symmetric matrices only, checked at solve time, §8.2); `GAMG` on a pressure equation solved by `PbicgstabBackend`, with the sub-entries of §141.7; `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `BiCGStab`, `PBiCCCG`, empty → PBiCGStab; `CG`, `PPCG` → PCG | `GAMG` where no hierarchy is built: every equation outside `PbicgstabBackend` (§141.7), refused by `solver::solve` naming `set_gamg` (§141.5); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `smoothSolver`, `PBiCG`, `PPCR`, anything else | PBiCGStab | `io::case::tests::an_unimplemented_solver_is_an_error_that_names_it`; `solver::tests::gamg_without_a_hierarchy_is_refused_by_name`; `pressure::tests::gamg_on_the_pressure_equation_is_served_with_a_hierarchy_of_its_matrix`; `tests/gamg_case.rs` (§141.7); the `solvers/p/solver` knob of `ofgpu-buoyant`'s pair test; `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, the `solvers/p_rgh/solver` knob of `ofgpu-vof`'s pair test, `tests/vof_gamg.rs` (§20.10) |
+| `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7); `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7); `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, `vof_tests::a_gamg_entry_on_u_is_a_named_error`, `tests/vof_gamg.rs` (§20.10) |
 | GAMG sub-entries `smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `cacheAgglomeration`, `precision`, `mergeLevels`, `agglomerator` (`src/io/case.rs`, `read_gamg_controls`; JSONC `numerics.solvers[].gamg`, §141.7, §141.12) | `Chebyshev`, `l1Jacobi`, `Jacobi`; whole-number counts (sweeps `>= 0` with a non-zero sum, the other two `>= 1`); a Switch; `precision` `native` or `single` (dictionary route only); `mergeLevels 1` | — | `GaussSeidel`, `DICGaussSeidel`, `symGaussSeidel`, `nonBlockingGaussSeidel`, `DIC`, `DILU`, `FDIC` and anything else as `smoother`; `mergeLevels` other than 1; every `agglomerator`; a malformed count or switch, a `precision` other than `native`/`single` (not downgradable); in JSONC `mergeLevels`/`agglomerator`/`precision` as unknown keys and a `gamg` block on a rule naming no GAMG | Chebyshev; `mergeLevels 1`; the native aggregation | `tests/gamg_case.rs`: `every_gamg_key_reaches_the_solve` (one §13.4.1 pair per key), `unsupported_gamg_values_are_refused_by_name_with_the_alternative`; `tests/amg_single.rs`: `the_gamg_precision_key_reaches_the_solve` (§141.12.1); `io::case_json::tests::a_jsonc_gamg_block_reaches_the_controls_and_its_refusals_name_the_key` |
 | CHT `numerics.solver`, `numerics.preconditioner` (`src/io/case_cht.rs`) | `PCG`, `PBiCGStab`; `DIC`, `DILU`, `diagonal`, `none` | none | `GAMG`, anything else | PCG; DIC | `io::case_cht::tests::a_preconditioner_of_none_lowers_to_none` — `none` lowered to Jacobi, **was silent**; `io::case_cht::tests::two_cases_differing_only_in_the_preconditioner_produce_different_output` |
-| `ddtSchemes/default` (`src/timescheme.rs`, `DdtScheme::parse`) | `steadyState`, `Euler`, `backward`, `CrankNicolson <θ>` with θ in (0, 1], `localEuler`; a `bounded` prefix is accepted and ignored (documented) | `euler`; `LocalEuler`; `CrankNicholson` | `CoEuler`, `SLTS`, bare `bounded` (recognised, not implemented); anything else; per equation: `CrankNicolson` under implicit relaxation, `localEuler`/`CrankNicolson` on `T`, a steady scheme under DES; in `ofgpu-vof` everything but `Euler` — an UNPARSEABLE name **was silent** there (folded into Euler) | Euler (OpenFOAM route, `read_fv_schemes`); the JSONC route's `numerics.ddt` refusal is NOT downgradable — a stated asymmetry | `timescheme::tests`; `io::case::tests::ddt_schemes_reaches_the_controls_in_full`; `vof::tests::a_ddt_scheme_that_is_not_euler_is_refused_by_name_even_when_unparseable` |
+| `ddtSchemes/default` (`src/timescheme.rs`, `DdtScheme::parse`) | `steadyState`, `Euler`, `backward`, `CrankNicolson <θ>` with θ in (0, 1], `localEuler`; a `bounded` prefix is accepted and ignored (documented) | `euler`; `LocalEuler`; `CrankNicholson` | `CoEuler`, `SLTS`, bare `bounded` (recognised, not implemented); anything else; per equation: `CrankNicolson` under implicit relaxation, `localEuler`/`CrankNicolson` on `T`, a steady scheme under DES; `CrankNicolson` on the mass-weighted §86 equation, on a decomposed equation, and in a `RasCore` solve with a relaxation factor other than 1 (§13.1); `CrankNicolson` on `U` with a relaxation factor other than 1 at the solve, on a routed or decomposed momentum equation, or on a moving mesh (§13.1); in `ofgpu-vof` everything but `Euler` — an UNPARSEABLE name **was silent** there (folded into Euler) | Euler (OpenFOAM route, `read_fv_schemes`); the JSONC route's `numerics.ddt` refusal is NOT downgradable — a stated asymmetry | `timescheme::tests`; `io::case::tests::ddt_schemes_reaches_the_controls_in_full`; `vof::tests::a_ddt_scheme_that_is_not_euler_is_refused_by_name_even_when_unparseable`; `scalar_transport::tests::crank_nicolson_refusals_name_the_setting`; `momentum::tests::crank_nicolson_on_momentum_refuses_what_it_cannot_weight` |
 | `divSchemes/<key>` (`src/io/schemes.rs`, `parse_div`) | the fifteen names of `DIV_AVAILABLE`, `Gauss` integration only, `bounded` prefix honoured (refused in `ofgpu-vof`, §20.3); coefficients `limitedLinear`/`Sweby <β>` in [1, 2] (§7), `Gamma <β_m>` in [0.1, 0.5] (§11.6), `blended`/`linearUpwindBlended <γ>` in [0, 1] (§11.5); `linearUpwind grad(U)`'s trailing word is accepted and ignored (DESIGN, the field's own `gradSchemes` entry is used) | case variants (`quick`, `vanleer`, `minmod`, `superbee`, `muscl`, `gamma`, `sweby`) | the nineteen names of `DIV_KNOWN_UNIMPLEMENTED` (recognised, not implemented) and anything else; a non-`Gauss` integration; a missing coefficient; a coefficient outside its range — **was silent** (clamped in `fv.rs` with no message) | `Gauss upwind`; for a coefficient, the clamped value | `io::schemes::tests` (`every_limiter_of_section_7_is_reachable_by_name`, `an_unimplemented_scheme_is_an_error_naming_it_and_the_menu`, `a_scheme_coefficient_outside_its_range_is_refused_by_name`, `permissive_takes_the_clamped_coefficient`); every driver's `divSchemes` knobs |
 | `gradSchemes`, `snGradSchemes`, `laplacianSchemes`, `interpolationSchemes` | `GRAD_AVAILABLE` (Gauss linear, leastSquares, cell/faceLimited with Barth–Jespersen or Venkatakrishnan); `SNGRAD_AVAILABLE` (corrected, skewCorrected, uncorrected, limited <α>); `Gauss linear <snGrad>`; `linear` | `orthogonal` → uncorrected; bare `cellLimited` = Barth–Jespersen (DESIGN) | `GRAD_KNOWN_UNIMPLEMENTED`, `SNGRAD_KNOWN_UNIMPLEMENTED`, a non-`linear` laplacian interpolation, anything else | `Gauss linear`; `corrected`; `linear` | `io::schemes::tests::{grad_schemes_parse, sn_grad_schemes_parse, laplacian_yields_its_sn_grad_half, interpolation_is_read_rather_than_discarded}` |
 | `momentumTransport/simulationType`, `RAS/model`, `LES/model`, `DES/model`, `delta` (`src/models/registry.rs`) | `laminar`, `RAS`, `LES`, `DES`/`DDES`/`IDDES`; the models of `REGISTRY`, `HYBRID_REGISTRY`, `LES_REGISTRY`; the deltas of `DELTA_NAMES` and `HYBRID_DELTA_NAMES` | `RASModel`; case variants of every model name (`KEpsilon`, `RNGKEpsilon`, `KOmegaSST`, `SpalartAllmarras`, `smagorinsky`, `Wale`) | `kOmegaSSTSAS`, `kEpsilonPhitF`, `v2f`, `LRR`, `SSG` (each with its reason); `kEqn`, `dynamicKEqn`, `dynamicLagrangian`, `DeardorffDiffStress`, `Vreman`; an LES model under `RAS`, a hybrid model whose `simulationType` disagrees, a stray `LES {}`/`RAS {}` block; a delta not in the list; anything else | laminar (`nu_t = 0`) | `models::registry::tests` (seventy-five); every driver's `RAS/model` knob |
-| `RAS/wallTreatment` (`src/io/case.rs`, `WallTreatment::from_name`) | `standard`, `spalding`, `rough`, `lowRe` (with `LaunderSharmaKE` only, §33) | empty → standard | `rough` under LES; `lowRe` under any other model; anything else | standard | `io::case::tests` (§29, §33 rows); the wall-treatment knobs of the drivers that own one |
+| `RAS/wallTreatment` (`src/io/case.rs`, `WallTreatment::from_name`) | `standard`, `spalding`, `rough`, `lowRe` (with `LaunderSharmaKE` only, §33; with `SpalartAllmaras` too since 2026-12-19, T20-TRB-02a, §56.7) | empty → standard | `rough` under LES; `lowRe` under any other model; anything else | standard | `io::case::tests` (§29, §33 rows); the wall-treatment knobs of the drivers that own one |
 | `boundaryField/<patch>/type` (`src/field.rs`, `BcKind::from_name`) | `IMPLEMENTED_BC_NAMES` | `noSlip` → fixedValue (zero); `freestream`, `freestreamVelocity` → mixed; `slip`, `symmetryPlane` → symmetry; `wedge` → the rotational self-couple of §119.2, on a patch the mesh types `wedge` only; `cyclicSlip`, `processor` → cyclic; `cyclicAMI` → cyclic, its two patches imprinted conformal as the polyMesh is read (§120.13); `freestreamPressure` → inletOutlet; `uniformFixedGradient` → fixedGradient; `uniformFixedValue`, `fixedProfile` → fixedValue, `uniformInletOutlet` → inletOutlet, `uniformTotalPressure` → totalPressure, each reading its Function1 entry (§120.1); `compressible::alphatJayatillekeWallFunction` → thermalWallFunction (announced once, §29.3) | `outletInlet` (the reverse switch — **was silent**, mapped to inletOutlet), `nutkAtmRoughWallFunction`, anything else; permanently, with a reason (§120): `coded*`, `#codeStream`, `cyclicACMI`, `cyclicRepeatAMI`, `nonConformal*`, `v2WallFunction`, `fWallFunction`, `wave*` (not `waveTransmissive`), `activeBaffleVelocity`, `activePressureForceBaffleVelocity` (§158.8) | calculated (a fixed value at the file's `value`) | `field_setup::tests::every_bc_name_round_trips_to_the_condition_it_names`; `field::tests::cyclic_ami_is_the_conformal_cyclic_its_imprint_makes`; `field_setup::tests::nutk_atm_rough_wall_function_is_an_error_naming_the_two`; `field::tests::every_catalogue_name_has_a_status`; `field::tests::the_permanent_refusals_name_their_reason` |
 | `-output` (`src/io/output_plan.rs`, `parse_output_formats`); JSONC `output` block | `foam`, `vtu`, `nvdb`, `vdb`, `usda`; JSONC `vis` = `vdb`/`nvdb`, `exact` = `vtu`/`openfoam`/`foam`, precision `fp32`/`fp16` | `openfoam` → foam (JSONC) | anything else; a format in the wrong column (with a note) | NOT downgradable: `-output` is a plain error outside the contract — stated, not changed | `io::output_plan::tests::{a_format_from_the_wrong_column_is_refused_naming_the_right_one, an_unrecognised_format_names_that_sub_blocks_menu}` |
 | `controlDict/adjustTimeStep` | `yes` in `ofgpu-vof` only (with `maxCo`, `maxDeltaT`) | — | `yes` under every other driver | a fixed `deltaT` | `io::case::tests` (§20.2 row); `ofgpu-vof`'s pair test |
+| `solvers/alpha.<phase1>/*` and `<algo>/nAlphaSubCycles`, `nAlphaCorr`, `MULESCorr`, `alphaApplyPrevCorr` in `ofgpu-vof` (`src/vof.rs`, T20-VOF-01) | `cAlpha`; `nAlphaSubCycles` (a prescribed count, 1 to `maxAlphaSubCycles`, guarded by `maxAlphaCo` at run time, §20.2); `nLimiterIter`; `nAlphaCorr 1`, `MULESCorr no`, `alphaApplyPrevCorr no` accepted as what the step does. Those three, like `Gauss linear` and a laminar `momentumTransport` below, are accepted only at the one value the step always takes, so they have no §13.4.1 pair: there is no second honoured value | `<algo>/cAlpha`, `<algo>/nAlphaLimiterIters`, `<algo>/nAlphaSubCycles`; a quoted pattern key (`"alpha.*"`) | every other entry and value (`solver`, `smoother`, `tolerance`, `nSweeps`, geometric-VOF keys, ...), each **was silent**; `nAlphaSubCycles` outside 1 to `maxAlphaSubCycles`, an unreadable count or switch, and the two spellings of one quantity disagreeing (`Error::Config`, not downgradable) | the explicit FCT step, the entry ignored | `vof::tests::{the_alpha_entries_the_step_cannot_honour_are_refused_by_name, the_alpha_entries_that_map_onto_the_step_are_honoured, a_prescribed_alpha_sub_cycle_count_is_taken_exactly_or_refused, c_alpha_is_read_from_the_algorithm_dictionary_the_case_wrote}`; the `nAlphaSubCycles` (both spellings), `nLimiterIter` and `solvers/alpha.water/cAlpha` knobs of `ofgpu-vof`'s pair test |
+| `divSchemes/div(phi,alpha…)`, `div(phirb,alpha…)` in `ofgpu-vof` (T20-VOF-01) | `Gauss linear` (the linear high-order face value of §20.2's FCT) | `divSchemes/default` when there is no entry; `div(T,alpha)` for `div(T,alpha.<phase1>)` | anything else (`Gauss vanLeer`, `Gauss interfaceCompression …`, `Gauss MPLIC`, `bounded Gauss …`), **was silent** | `Gauss linear` | `vof::tests::alpha_div_schemes_other_than_gauss_linear_are_refused_by_name` |
+| `momentumTransport` / `turbulenceProperties` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-01, T20-VOF-03) | the laminar spellings: `simulationType laminar` (model absent or `Stokes`); `RAS`/`RASModel` with the model absent, empty or `laminar`; and (§20.6, T20-VOF-03) `RAS`/`RASModel` with `kEpsilon`, `realizableKE` or `kOmegaSST` (and the registry's capitalised spellings), run in the mixture on `mu_eff = mu_mix + rho_mix nu_t`; `turbulence off` with one of the three runs laminar, bit for bit | `vof_tests::a_turbulent_dam_break_runs_with_each_of_the_three_models` (each closure against the laminar run of the same dam break) | every other RAS model (`RNGkEpsilon`, `kOmega`, `LaunderSharmaKE`, `SpalartAllmaras`, `kOmegaSSTLM`, `kOmegaSSTGamma`, ...) and every other `simulationType`, **was silent** (run laminar) before T20-VOF-01; under §20.6 also `adjustTimeStep yes`, `-maxCo`, `-restartWrite`/`-restartFrom`, a missing `0/k`, `0/<epsilon\|omega>` or `0/nut`, and an `endTime` that is not a whole number of `deltaT` (`Error::Config`, not downgradable) | laminar (the mixture viscosity alone) | `vof::tests::{momentum_transport_other_than_the_three_ras_models_is_refused_by_name, every_laminar_spelling_of_momentum_transport_is_accepted, the_ras_case_controls_follow_the_vof_case}`; `vof_tests::{a_turbulent_dam_break_runs_with_each_of_the_three_models, a_turbulent_run_refuses_what_it_cannot_honour}`; `tests/vof_ras.rs` (the §20.6 gate) |
+| `0/T`, `<phase>/cp` (`Cp`), `<phase>/kappa`, `Prt`, `dSigmaDT`, `T0`, `sigmaMin`, `divSchemes/div(rhoPhi,T)` (`div(phi,T)`), `gradSchemes/grad(T)`, `laplacianSchemes/laplacian(kappaEff,T)`, `solvers/T` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-04) | the mixture energy equation of §20.7, on iff the start-time directory has a `T`: each phase's `cp` and `kappa` (required, positive), `Prt` (default 0.85, under RAS), a non-zero `dSigmaDT` with its `T0` and `sigmaMin` turning §87's model on with the transported `T`, the three schemes and the solver; written `T` after every other field | `vof_tests::a_two_phase_energy_run_writes_t_and_each_entry_moves_the_answer` (`0/T`, `kappa`, `dSigmaDT`, `T0`, `div(rhoPhi,T)`, and the flow bit for bit without Marangoni); `vof_tests::a_turbulent_two_phase_energy_run_writes_t_and_reads_prt` (`Prt`) | a `bounded` prefix on `div(rhoPhi,T)`, a `relaxationFactors` entry for `T` other than 1 and `0/alphat` (through `unsupported_note`); without `T`, a `cp`, `Cp`, `kappa` or `Prt` (`unsupported_note`, naming `0/T`) and `dSigmaDT` (by name, naming §20.7), each **was silent** or refused for want of an energy equation before T20-VOF-04; a missing or non-positive `cp`/`kappa`, `cp` and `Cp` disagreeing, `Prt` not positive, `dSigmaDT` without `T0`, and `-restartWrite`/`-restartFrom` with `T` (`Error::Config`, not downgradable) | isothermal: the entry not read (`-permissive`). Honoured with no pair test: `solvers/T` and `laplacian(kappaEff,T)` (a solver tolerance does not move the answer, and on the fixtures' orthogonal meshes neither does the non-orthogonal correction), `grad(T)` (the fixtures' upwind convection and orthogonal meshes never read it); `sigmaMin` is paired by §87's own floor test `marangoni::tests::the_linear_closure_is_the_one_young_goldstein_and_block_assume`; `Cp` is a spelling of `cp`, held by `the_energy_entries_are_read_from_the_case` step (c) | `vof::tests::{the_energy_entries_are_read_from_the_case, the_energy_entries_that_cannot_be_honoured_are_refused_by_name, the_heat_capacity_flux_is_consistent_with_the_heat_capacity_it_advects, the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does}`; `vof_tests::a_two_phase_energy_run_refuses_what_it_cannot_honour`; `tests/vof_energy.rs` (the §20.7 gates) |
+| `phaseChangeModel`, `pSat`, `KunzCoeffs`, `MerkleCoeffs`, `SchnerrSauerCoeffs` (`UInf`, `tInf`, `n`, `Cc`, `Cv`), `LeeCoeffs` (`TSat`, `latentHeat`, `rEvap`, `rCond`), `phaseChangeTwoPhaseMixture` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-05, T20-VOF-06) | the three cavitation models of §20.8 (Kunz, Merkle, Schnerr-Sauer) through the mass-transfer hook: `pSat` and each model's coefficients, required and ranged as §20.8 states, Schnerr-Sauer's `Cc`/`Cv` defaulting to 1; the other models' Coeffs dictionaries ignored; Lee's thermal model of §20.9 with the energy equation, `LeeCoeffs`' four values required and ranged as §20.9 states | `vof_tests::a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer` (`phaseChangeModel`, `pSat`, `UInf`, `tInf`, `Cv`, `n`, and a zero-rate run byte-identical to the plain one; `Cc` against its own base with `pSat -1000`, where the dam break's air condenses, §20.8); `vof::tests::the_phase_change_entries_are_read_from_the_case`; `vof_tests::a_boiling_dam_break_runs_lee_and_each_entry_moves_the_answer` (`phaseChangeModel Lee`, `TSat`, `latentHeat`, `rEvap`, `rCond`, and Lee with zero rates byte-identical to the energy run); `vof::tests::the_lee_entries_are_read_from_the_case` | an unknown model (`unsupported`); `phaseChangeTwoPhaseMixture`, and without a model `pSat` or a Coeffs dictionary (`unsupported_note`), each **was silent** before T20-VOF-05; a missing or out-of-range value, `rho1 < rho2`, a sealed domain, a start-time `0/T`, RAS and `-restartWrite`/`-restartFrom` with a model (`Error::Config`, not downgradable); with Lee (§20.9) a missing `0/T`, the energy equation off in the library and `Co_lat >= 1` (`Error::Config`), `pSat` beside it and `LeeCoeffs` without a model (`unsupported_note`) | no phase change (`-permissive`) | `vof::tests::{the_phase_change_entries_are_read_from_the_case, the_phase_change_entries_that_cannot_be_honoured_are_refused_by_name, phase_change_refuses_a_sealed_domain_and_what_it_cannot_combine_with}`; `vof_tests::a_cavitating_run_refuses_what_it_cannot_honour`; `tests/vof_phase_change.rs` (the §20.8 gates); `vof::tests::{the_lee_entries_that_cannot_be_honoured_are_refused_by_name, lee_refuses_what_it_cannot_honour}`; `vof_tests::a_boiling_run_refuses_what_it_cannot_honour`; `tests/vof_stefan.rs` (the §20.9 gate) |
+| `solvers/p_rgh` GAMG keys in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-07) | `solver GAMG`, `preconditioner GAMG` (of PCG or PBiCGStab), and every §141.7 key (`smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `precision`, `mergeLevels`, `agglomerator`, read and refused by the shared reader exactly as §141.7 states), served by a `GamgBackend` of its own; `cacheAgglomeration` with `GamgBackend`'s meaning (§141.8: on, the aggregation kept and each new matrix re-gathered onto it; off, built at every solve) | `solver` and `smoother` by `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `solvers/p_rgh/solver GAMG` and `solvers/p_rgh/smoother` knobs); `cacheAgglomeration` by `vof::tests::the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves` (15 builds against 1); the others have no pair test here, because they are mapped by the shared reader, whose pairs are `tests/gamg_case.rs`'s (§141.7) | as §141.7; `solvers/U/solver`, `solvers/U/preconditioner`, `solvers/T/solver` and `solvers/T/preconditioner` naming GAMG (`unsupported_note`, naming p_rgh and SPEC-LIT 20.10), which before T20-VOF-07 failed at the first solve with `solve_gamg`'s internal-API message; a `u_solver` or `t_solver` naming GAMG in the library (`Error::Config` from `VofControls::validate` / `VofThermal::validate`) | `U`/`T`: PBiCGStab with the diagonal preconditioner for `solver GAMG`, the diagonal preconditioner for `preconditioner GAMG`, the entry's tolerances kept (`-permissive`) | `vof::tests::{the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name, the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves}`; `vof_tests::{a_gamg_entry_on_u_is_a_named_error, a_two_phase_energy_run_refuses_what_it_cannot_honour}`; `tests/vof_gamg.rs` (the §20.10 gates) |
 | polyMesh `boundary` `type` (`src/mesh.rs`, `PatchKind::from_type`) | `wall`, `empty`, `symmetry`, `cyclic`, `processor`, `patch` | `mappedWall` → wall; `symmetryPlane` → symmetry; `wedge` is its own kind (§119.1); `cyclicAMI`, `cyclicSlip` → cyclic; `processorCyclic` → processor; unknown → generic | none — a mesh's patch type is a fact about the mesh, not a setting; a `cyclicAMI` pair is imprinted into a conformal one by `io::polymesh` first (§120.13) | — | no test of its own: `from_type` is total, and `io::polymesh` refuses a `cyclic` without a `neighbourPatch` |
 | JSONC `motion` block (`src/io/case_json.rs`, `JsonMotion::lower`; §105.12) | `patches[]` rules `fixed`, `slide`, `move` with a `linear` or `sine` law, and `walls`, in `ofgpu-lowmach` on a transient laminar run | none | an unknown key; a law on `fixed`/`slide`; a `move` without one; a sine period that is not positive; a law that moves nothing; in `ofgpu-lowmach` a steady run, `-restartFrom`, `-restartWrite`, `-heaterPower`, `-sealed`, a turbulence model, `sources`, the `output` block, `-output` other than `foam`, a cyclic pair, a wall whose `U` is not a fixed value, a wall whose `U` value is not its law's velocity at `t = 0`, a moving fixed-velocity patch not in `walls`; the whole block in `ofgpu-k-epsilon`, `ofgpu-sample`, `ofgpu-decompose` | NOT downgradable | `io::case_json::tests::{a_motion_block_lowers_to_its_rule_table, a_motion_law_that_moves_nothing_or_has_no_period_is_refused_by_name, the_motion_reader_refuses_a_law_on_a_fixed_patch_and_a_move_without_one}`; `ofgpu-lowmach`'s `the_motion_block_is_refused_by_name_where_it_cannot_be_honoured` and `the_motion_block_changes_what_the_run_writes_and_the_stroke_follows_its_law` |
 
@@ -1577,7 +1766,10 @@ for outer in 1..nOuterCorrectors:
 On the final outer iteration relaxation is switched off so the time step ends
 on the unrelaxed equations. With `nOuterCorrectors = 1` and no relaxation
 PIMPLE is exactly PISO; with a steady `ddt` it is exactly SIMPLE. Implement one
-loop with both switches rather than three algorithms.
+loop with both switches rather than three algorithms. *(2026-12-20, T20-PLM-01)*
+ofgpu-plume's -outerIters is this outer loop for k, epsilon and T on its frozen
+flow, one time level per step (§13.3); its passes keep the case's relaxation
+factors on the final pass too.
 
 **Convergence control.** `residualControl` gives a per-field tolerance; the
 outer loop stops when every named field's *initial* residual for that iteration
@@ -1708,6 +1900,18 @@ Deriving one from another produces two opposite silent failures: a
 `fixedValue 0` on `nut` (the correct low-Re setup) overwritten by a wall
 function because `epsilon` asked for one; and a `nutkWallFunction` left inert
 because `epsilon` did not. Both give a plausible field and a wrong wall shear.
+
+**The topology decides first** (2026-12-18, T20-TRB-01). A patch whose kind
+the mesh fixes — `empty`, `cyclic`, `processor`, `wedge`, `symmetry`, the
+kinds `field_setup::topology_override` overrides — never gets a
+wall-function, `nut`-wall, LES-wall or thermal-wall face, whatever its field
+file names: `field_setup::faces_where` and `field_setup::thermal_walls` skip
+such a patch before reading its entry, the order `scalar_patch` already used
+for the boundary kind. The reason is the JSONC catch-all rule on a cyclic
+pair: a case needs one, the shipped ones are `"kind": "wall"`, and its
+wall-function names on the two cyclic patches used to pin the seam cells as
+wall cells while the boundary kind stayed cyclic (§32.5.3.1, §143.5).
+Interface, wall and generic patches keep the per-field rule above unchanged.
 
 ### 15.6 Constants must reach the wall functions
 
@@ -1948,6 +2152,18 @@ the momentum equation is not. Split the time step into `n` sub-cycles with
 `n = ceil(Co_alpha / Co_max_alpha)` and advance alpha `n` times per momentum
 step, accumulating the flux so the momentum equation sees a consistent one.
 
+*DESIGN* (T20-VOF-01): a case may PRESCRIBE the count instead,
+`nAlphaSubCycles N` (in `solvers/alpha.<phase1>` or the algorithm
+dictionary), with `1 <= N <= maxAlphaSubCycles` checked when the controls
+are read. The step then runs exactly `N` sub-cycles; `Co_alpha` is still
+measured, and `Co_alpha / N > Co_max_alpha` is an error naming both rather
+than an update past the bound. Without the entry the count is derived as
+above, bit for bit. The high-order face value of step 2 is LINEAR
+interpolation for both the convective and the compression term, so `Gauss
+linear` is the one alpha `divSchemes` entry (`div(phi,alpha…)`,
+`div(phirb,alpha…)`) that maps onto the step; compression is set by
+`cAlpha` (§20.1), not by a scheme.
+
 ### 20.3 Mixture properties
 
 ```
@@ -2007,6 +2223,1019 @@ phi_g = -(g . x)_f (rho_N - rho_P) Delta_f |Sf| rAU_f  +  sigma-curvature term
 *Test*: a sealed tank of two stratified fluids at rest must stay at rest to
 round-off. That test fails immediately if `p_rgh` is not used, and it is the
 one test that proves this section is right.
+
+(2026-12-19, T20-VOF-07) The `p_rgh` solve may be GAMG: §20.10.
+
+### 20.6 Turbulence in the mixture — RAS (T20-VOF-03)
+
+`ofgpu-vof` runs three RAS closures in the two-phase mixture: k-epsilon (§6.1,
+Launder & Spalding 1974), realizable k-epsilon (§40, Shih, Liou, Shabbir, Yang
+& Zhu 1995) and k-omega SST (§6.3, Menter 1994). The momentum equation of
+§20.3-§20.5 becomes
+
+```
+mu_eff = mu_mix + rho_mix nu_t                        cells AND boundary faces
+d(rho U)/dt + div(rho_phi U) - div(mu_eff grad U) - (grad U) . grad(mu_eff) = -grad(p_rgh) + (unchanged forces)
+```
+
+The last term on the left is the transpose half of the Boussinesq stress
+`mu_eff (grad U + grad U^T)` with a varying viscosity, `div(mu grad(u)^T) =
+(grad mu) . grad(u)^T` of §38.5(ii), built explicitly once per step from `U^n`
+and `nu_t^n` exactly as the single-phase momentum equation builds it. It is
+added under RAS ONLY: the laminar VOF equation does not carry it (its `mu`
+varies across the interface too), and adding it there is a numerics change
+that is the user's decision. The `2/3 rho k` part of the Boussinesq stress is
+absorbed into `p_rgh`, so the written `p_rgh` is the modified pressure.
+
+**The model's own equations.** k and epsilon/omega are transported unchanged,
+in their KINEMATIC form (§6.1, §40, §6.3), on the volumetric `phi` with one
+uniform `nu = mu_1/rho_1`, phase 1's kinematic viscosity; the wall functions of
+§6.4 see the same `nu`. There is no buoyancy production `G_b` (the models'
+gravity is zero). The rho-weighted form of §156 is not used. Stated
+limitation: cells and walls in phase 2 see phase 1's `nu`. Interface-turbulence
+corrections are NOT implemented and were NOT read: the buoyancy-modified
+production at the interface (Devolder, Rauwoens & Troch, *Coastal Eng.* 125
+(2017) 81–94) and the over-production of k beneath surface waves (Larsen &
+Fuhrman, *J. Fluid Mech.* 853 (2018) 419–460).
+
+**The order of one step.** (1) `alpha`; (2) the mixture properties; (3)
+`mu_eff` and the transpose stress from `nu_t^n`; (4) PISO; then, in the
+driver, (5) `inletOutlet` of k and the dissipation field from the NEW `phi`,
+and (6) the model's correction on the new `U` and `phi`.
+
+**What is accepted.** `simulationType laminar` (model absent or `Stokes`);
+`RAS`/`RASModel` with `RAS/model` (or `RAS/RASModel` when only that is
+present) absent, empty, `laminar`, or one of `kEpsilon`/`KEpsilon`,
+`realizableKE`/`RealizableKE`, `kOmegaSST`/`KOmegaSST` (the registry's
+spellings). Every other RAS model is refused by name (available: laminar,
+kEpsilon, realizableKE, kOmegaSST), every other `simulationType` too
+(available: laminar, RAS), a laminar model other than `Stokes` too;
+`-permissive` runs a refused model laminar. `RAS { ...; turbulence off; }`
+with one of the three builds no model, needs no `0/k`, and runs the laminar
+path bit for bit: a frozen `nu_t = 0` through the RAS path would add the
+transpose term from `grad(mu_mix)` at the interface, which the laminar
+equation does not carry.
+
+**The models' controls.** `read_case_controls`, unchanged (so a RAS VOF case
+names `div(phi,k)` and `div(phi,<epsilon|omega>)`, or a `divSchemes` default,
+and their solvers, as every RAS case does), with `nu = mu_1/rho_1`, gravity
+zero, the run's fixed `deltaT` under Euler, `p_rgh`'s solver for the SST wall
+distance, and the relaxation of k and the dissipation field from the case's
+own `relaxationFactors/equations` entry, else **1**: `ofgpu-vof` is
+one-outer-corrector transient, and `TurbulenceControls`' 0.7 is a steady
+default that would lag k behind the flow.
+
+**What a turbulent run refuses** (hard errors, not `-permissive`-able, each
+naming the entry and this section): `controlDict adjustTimeStep yes` and
+`-maxCo` (the models take `deltaT` once, at construction, and have no per-step
+setter); `-restartWrite` and `-restartFrom` (the checkpoint has no turbulence
+field); a missing `0/k`, `0/<epsilon|omega>` or `0/nut` at the start time
+(`nut`'s patch types are its wall treatment, §15.5, and the writer needs its
+template); an `endTime / deltaT` that is not a whole number of steps,
+`|n - round(n)| > 1e-6 max(n, 1)` (the driver clips the last step to land on
+`endTime`, which would hand the models a step they do not know). The written
+time directories carry `k`, the dissipation field and `nut` after `alpha`, `U`
+and `p_rgh`.
+
+**The laminar path is bit for bit what it was**: `Vof::step` issues exactly
+the launches it issued before this section, and no buffer of this section is
+allocated before the first `Vof::step_with_nut`.
+
+*Test*: `tests/vof_ras.rs`, in both builds. A 40 x 16 x 1 channel (inlet,
+outlet, two walls) full of phase 1 (`alpha = 1`, `rho_1 = 1000`, `mu_1 =
+1e-3`) is run 40 steps of 0.025 s by `Vof::step_with_nut` and a model, and by
+the transient single-phase PISO solver (`Simple`, transpose stress on) and the
+same model on the same mesh, from the same flux; rows U, `p_rgh/rho_1` against
+`p`, phi, k, the dissipation field, nut and `max |alpha - 1|`, each as
+`max|a - b| / max|b|`, must be at most class R's 1e-9 (1e-5 under `single`,
+D-F32-1), for kEpsilon, realizableKE and kOmegaSST. The run is not bit-identical
+by construction (`rho_1` scales every coefficient, `alpha` drifts from 1 by the
+continuity error, the solves amplify ulps), hence a tolerance, fixed before
+anything was measured; `rho_1 = 1000` makes a missing `rho` in `rho_mix nu_t`
+an O(1) miss. Two controls: the laminar single-phase run must be more than
+1e-3 away (the eddy viscosity matters here), and the turbulent single-phase run
+without the transpose stress more than ten times the gate or the pair's own
+distance away (the stress matters). The linear solves run at 1e-14, relTol 0,
+in at most 500 sweeps; under `single` at 1e-6 in at most 100, an input control
+and not a gate tolerance (§141.9's raw float floor: a float PBiCGStab driven
+past it degenerates, and §118.4's refinement carries the accuracy). Under
+`single` an error raised while stepping is printed `STOPPED` with its step and
+the test goes on; a setup error fails both builds.
+
+*Measured* (2026-12-19, f64): every row of the three closures at most
+8.1e-13 (U 1.7e-15 to 1.9e-15, `p` 3.6e-13 to 8.1e-13, nut 4.5e-15 to
+7.0e-14, `alpha` 1.4e-15 to 1.9e-15); N1 8.75e-2, N2 4.24e-4. Under
+`single` (1e-6 in 100) every run completes: the kEpsilon rows are 5.2e-6
+(`alpha`) and 9.4e-4 to 3.2e-3 (the other six, MISSED), the kOmegaSST rows
+1.6e-6 to 9.0e-5 (`p` MISSED), the realizableKE rows 4.5e-6 to 5.8e-5 (`p`,
+k and nut MISSED); N1 8.75e-2 holds, and N2 4.24e-4 is printed MISSED against
+the bar the kEpsilon pair's 9.4e-4 sets (9.4e-3). With 1e-6 in 300 the
+kEpsilon single-phase run went NaN at step 14 of 40.
+
+### 20.7 Heat in the mixture — the energy equation (T20-VOF-04)
+
+*Sources:* S. V. Patankar, *Numerical Heat Transfer and Fluid Flow* (1980)
+§4.2-4.3 (the conservative finite-volume diffusion-convection equation and its
+face conductance); §20.3 of this document (the flux identity, carried from
+`rho` to `rho cp`). H. S. Carslaw & J. C. Jaeger, *Conduction of Heat in
+Solids*, 2nd ed. (1959) ch. II, is cited for Gate B's closed form only and
+carries nothing the solver computes. No GPL-licensed source was consulted.
+
+**The equation.** With the energy equation on, `ofgpu-vof` transports a
+temperature `T` through both phases:
+
+```text
+d(rho_cp T)/dt + div(rho_cp_phi, T) - div(kth_f grad T) = 0
+rho_cp     = alpha rho1 cp1 + (1 - alpha) rho2 cp2           cells and boundary faces
+kth        = alpha kappa1 + (1 - alpha) kappa2  [+ rho_cp nu_t / Prt]
+rho_cp_phi = rho2 cp2 phi + (rho1 cp1 - rho2 cp2) alpha_phi_sum
+```
+
+`rho_cp_phi` is §20.3's `rho_phi` with `rho cp` for `rho` — the same
+`vofRhoPhi` kernel on the same accumulated limited `alpha` flux — so
+
+```text
+(rho_cp - rho_cp0) V/dt + Σ_f (±rho_cp_phi_f) = 0
+```
+
+holds to round-off for the same reason §20.3's identity holds, and the
+equation is solved in **conservative form with no bounded correction**: the
+face sum of `rho_cp_phi` is the other half of `d(rho_cp T)/dt`, exactly as
+§20.3 argues for momentum, so a uniform `T` stays uniform through a moving
+interface whatever the ratio `rho1 cp1 / rho2 cp2`. The time derivative is
+implicit Euler (`fvm_ddt_euler` with `rho_cp`/`rho_cp0`), convection
+`div(rhoPhi,T)` (else `div(phi,T)`; `bounded` refused), the laplacian's
+coefficient `kth_f |Sf|` with `kth_f` the **linear** face interpolation of the
+cell mixture (the harmonic mean is not implemented: REVIEW-LATER), its
+non-orthogonal correction by `laplacian(kappaEff,T)`'s snGrad, and the
+gradient by `grad(T)`. There is no source term (no viscous heating, no
+pressure work, no latent heat) and no radiation. `cp` and `kappa` are
+constants per phase, and `T` does not feed the density: `rho1` and `rho2` are
+constants, so there is no thermal buoyancy.
+
+**Order in the step.** Step 1 stores `T^{n-1}` and `rho_cp^{n-1}` (the value
+of the step's starting `alpha`); `T`'s inletOutlet faces follow `phi` beside
+`alpha`'s; after §20.3's `rho_phi` the energy equation is assembled on the
+new `alpha` and the accumulated flux and solved once (no outer iteration, so a
+`relaxationFactors` entry for `T` other than 1 is refused); `T` is then copied
+into §87's driving field when that model is on, before §20.4's force reads it
+(the explicit coupling of §87.4). `Vof::initialise` evaluates `T`'s faces,
+stores its old level and builds the initial mixture properties.
+
+**Under RAS (§20.6).** The closure is the Reynolds analogy with a constant
+turbulent Prandtl number: `Vof::step_with_nut` adds `rho_cp nu_t / Prt` to the
+cell and boundary-face conductivity (`Prt` from `transportProperties`, default
+0.85), formed as `vofMixture`, then `momMul` (`rho_cp nu_t`), a scale by
+`1/Prt`, then `momAdd`; the wall faces take `nut`'s boundary values. There is
+no thermal wall function and `0/alphat` is not read (refused by name).
+
+**Marangoni from the case (§87).** With `T` present, a non-zero `dSigmaDT`
+turns §87's model on with `sigma0 = sigma`, the required `T0` (the
+temperature at which `sigma` is stated) and `sigmaMin` (default 0), and the
+model's driving field is the transported `T`. Without `0/T`, `dSigmaDT` is
+refused by name as before, now naming this section.
+
+**Library.** `VofThermal` (public: the two phases' `cp` and `kappa`, `Prt`,
+the three schemes, `solvers/T`, the optional `MarangoniModel`);
+`Vof::enable_energy` (after `Vof::new`, before `T` is set up and before
+`initialise`; refused twice), `Vof::solve_energy`, the accessors `thermal`,
+`temperature`, `temperature_mut`, `rho_cp`, `rho_cp_phi`, `conductivity` and
+`energy_is_on`; `VofPerformance::energy`. Every buffer is the energy
+equation's own (`VofEnergy`, private), so with it off nothing is allocated or
+launched and a laminar or §20.6 step is the step it was, bit for bit; `cuda/`
+is unchanged.
+
+**The case route.** The energy equation is on iff the start-time directory
+has a `T`. Then each phase's `cp` (or `Cp`; both present and different is an
+error naming both) and `kappa` are required, finite and positive
+(`Error::Config` naming `constant/<file>: <phase>/cp` and this section);
+`Prt` must be positive; `solvers/T` is read from the default controls;
+`-restartWrite`/`-restartFrom` are refused (the checkpoint carries no `T`);
+`adjustTimeStep` and `-maxCo` are honoured. Without `T`, a `cp`, `Cp` or
+`kappa` in either phase or a top-level `Prt` is refused through
+`unsupported_note` naming the first one and `0/T` (`-permissive` runs
+isothermal). The banner prints one `energy (SPEC-LIT 20.7)` line, the report
+line gains `T [min, max]`, and every write appends `T` after the fields
+§20.6 writes.
+
+**Gates** (`tests/vof_energy.rs`, both builds, through the public API). A
+1-D column (`[n, 1, 1]`, walls at both `x` ends, the rest `empty`) with a
+fixed interface: `U = 0`, `g = 0`, `sigma = 0`, phases `rho` 1000 / 900,
+`cp` 4180 / 1900, `kappa` 0.6 / 0.15, so the energy equation is pure
+conduction across two phases. The solves run at 1e-14, relTol 0, in at most
+500 sweeps; under `single` at 1e-6 in at most 100 (the input control of
+§20.6's gate, not a gate tolerance). R rows are class R (`roundoff_tol`,
+asserted in f64, printed MISSED under `single`); P rows hold the same bar in
+both builds.
+
+| row | statement | bar |
+|---|---|---|
+| A1 (R) | 40 cells over 0.02 m, interface at 0.012 (24 + 16 cells), `fixedValue` 350 K / 300 K, twelve steps of 1e5 s: `max_j abs(T_j - T_j,key) / 50` against the discrete series resistance of this assembly (cell `kappa`, the interface face at `(k1 + k2)/2`, half-cell wall faces) | 1e-9 |
+| A2 (P) | the flux-weighted interface temperature against the continuous two-layer value | 0.5 K |
+| A1' (R) | A1 through `Vof::step_with_nut` with `nu_t = 1e-6` and the key's `k_i' = kappa_i + rho_i cp_i nu_t / Prt`; control: the laminar key missed by more than 0.02 | 1e-9 |
+| B1 (P) | 400 cells over 0.04 m, 350 K / 300 K brought into contact at 0.02, sealed (`zeroGradient`), 500 steps of 0.1 s: the interface temperature against the effusivity-weighted `(e1 T1 + e2 T2)/(e1 + e2)` of the composite infinite solid | 0.5 K |
+| B2 (P) | `T` within 5 mm of the interface against the two erf branches (`erf` by Abramowitz & Stegun 7.1.26, test only) | 1 K |
+| B3 (R) | `sum rho_cp T V` conserved, relative | 1e-9 |
+
+Library tests (`src/vof.rs`): `the_heat_capacity_flux_is_consistent_with_the_heat_capacity_it_advects`
+(the identity above to `roundoff_tol(1e-10)` of its scale on the rotating
+40 x 40 fixture of `the_mass_flux_is_consistent_with_the_density_it_advects`,
+and a uniform 300 K unmoved through the interface at `rho1 cp1 / rho2 cp2 =
+4180`); `the_energy_entries_are_read_from_the_case`;
+`the_energy_entries_that_cannot_be_honoured_are_refused_by_name`;
+`the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does`
+(§87.6 row 13). Driver tests: `vof_tests::a_two_phase_energy_run_writes_t_and_each_entry_moves_the_answer`,
+`vof_tests::a_two_phase_energy_run_refuses_what_it_cannot_honour`,
+`vof_tests::a_turbulent_two_phase_energy_run_writes_t_and_reads_prt`.
+
+*Measured* (2026-12-19, f64): A1 2.66e-13, A2 0.0376 K (interface 336.326 K against 336.364 K; the linear interface face carries 1.03 % more heat than the series value, printed), A1' 2.08e-13 with the control 9.85e-2, B1 9.73e-3 K (337.875 K against 337.885 K), B2 0.174 K, B3 8.18e-13; `max |U|` 0 in every column run. The flux identity's worst residual 1.30e-12 against a scale of 784, and a uniform `T` moved by 5.7e-16 relative. §87.6 row 13: the transported and the prescribed run give the same band-mean velocity, 2.3687e-8 m/s, bit for bit (`max |T - x|` 0 after 40 steps); that test solves the pressure by PCG in both runs, an input control: with Gate 87-W's PBiCGStab the prescribed field with its y-wall faces at the owner cell's `x` (one ulp from the face centre's, and no energy equation involved) runs the step-1 pressure solve to its 1000-iteration cap and the next step stops at an alpha Courant number of 1.9e22, where Gate 87-W's own field converges in 439. Unchanged by proof: `ofgpu-validate -sections 11,63` (125 rows) and `-sections 98` (143 rows) identical through `tools/f64_identity.py`, the 60 x 36 dam break to 0.02 s at a fixed `deltaT` and under `-maxCo 0.5` `diff -r` empty against the parent's binary, and §20.6's gate lines identical. Under `single` (1e-6 in at most 100) every run completes and the P rows hold (A2 0.0440 K, B1 8.72e-3 K, B2 0.175 K, the A' control 9.84e-2); A1 1.29e-4, A1' 4.62e-5 and B3 1.17e-5 are printed MISSED against class R's 1e-5, their cause not isolated; the flux identity 5.49e-4 of 784 and the uniform `T` 2.0e-7 hold; the §87.6 row 13 test is ignored under `single` (§112.3).
+
+**Not claimed.** The harmonic face conductivity, a thermal wall function,
+temperature-dependent properties, phase change (cavitation is §20.8, which
+refuses the energy equation; thermal phase change is §20.9), viscous
+heating and pressure work; a restart with `T`; a migration-velocity gate
+(§87.10).
+
+### 20.8 Phase change — cavitation (T20-VOF-05)
+
+*Sources:* R. F. Kunz, D. A. Boger, D. R. Stinebring, T. S. Chyczewski,
+J. W. Lindau, H. J. Gibeling, S. Venkateswaran, T. R. Govindan, *Computers &
+Fluids* 29 (2000) 849-875; C. L. Merkle, J. Feng, P. E. O. Buelow, 3rd Int.
+Symp. on Cavitation (CAV1998), Grenoble (1998); G. H. Schnerr, J. Sauer, 4th
+Int. Conf. on Multiphase Flow (ICMF-2001), New Orleans (2001); I. Senocak,
+W. Shyy, *Int. J. Numer. Meth. Fluids* 44 (2004) 975-995 (the comparison
+whose forms the table below follows); Lord Rayleigh, *Phil. Mag.* 34 (1917)
+94-98 (the inertial growth rate); S. V. Patankar, *Numerical Heat Transfer
+and Fluid Flow* (1980) §4.2 (the pointwise-implicit split of a linear
+source). The Kunz and Merkle forms and their `q_inf t_inf` normalisation are
+written as the supervisor stated them from that comparison; checking them
+against the original papers is a review item. No GPL-licensed source was
+consulted.
+
+**The hook.** Phase 1 (`alpha = 1`, the first entry of `phases`) is the
+liquid, phase 2 its vapour. `mdot` [kg/(m^3 s)] is the mass converted per unit
+volume and time, positive for condensation (phase 2 to phase 1). Every model
+gives two non-negative cell coefficients `mc`, `mv`, frozen at the step's
+start state:
+
+```text
+mdot = mc (1 - alpha) - mv alpha
+d(alpha)/dt + div(phi alpha) + div(phi_r alpha (1 - alpha)) = mdot / rho1
+div(u) = mdot (1/rho1 - 1/rho2)
+```
+
+The pair conserves the mixture mass (phase 1 gains what phase 2 loses) and the
+momentum equation is unchanged. In advective form
+`D(alpha)/Dt = mdot ((1 - alpha)/rho1 + alpha/rho2) = mdot rho/(rho1 rho2)`.
+`rho1 >= rho2` is required (refused otherwise); `rho1 = rho2` is allowed and
+has no dilatation. The linear split is this tree's: it makes the source
+implicit and bounded for every model here, and it is exact for Merkle and
+Kunz's evaporation.
+
+**The alpha source (in the sub-cycle).** In every sub-cycle of §20.2, after
+the low-order update and before the limiter iterations, one launch:
+
+```text
+a        = alpha                                  the low-order value
+an       = (a + dtau mc / rho1) / (1 + dtau (mc + mv) / rho1)
+alpha    = an
+mdot    += (1/n_sub) (mc (1 - an) - mv an)
+```
+
+`mdot` is zeroed at the top of the alpha solve, so after the loop it is the
+step's rate, the average of the applied ones, accumulated beside
+`alpha_phi_sum`. Since `an - a = dtau (mc (1 - an) - mv an)/rho1`,
+`(alpha^{n+1} - alpha^n) V/dt + Σ_f alpha_phi_sum_f = V mdot / rho1` holds to
+round-off (`the_alpha_source_is_conserved_with_the_limited_alpha_flux`). The
+source sees the same `dtau` as the flux it competes with, and the limiter
+measures its room from the post-source value with its global bounds. The map
+`a -> an` sends `[0, 1]` into `[0, 1]` for any `dtau, mc, mv >= 0`, so with a
+solenoidal flux `alpha` stays bounded; with the dilatation the low-order update
+keeps `alpha >= 0` but can exceed 1 by up to `dtau |Σ_f phi_f| / V` in a
+compressing (condensing) cell, which the Courant number below bounds. There is
+no clip: a clip would break the identity above, which the pressure source
+relies on. The coefficients read `alpha` clamped to `[0, 1]`; the field itself
+is never clamped.
+
+**The sub-cycle count.** Between `vofCourant` and its reduction,
+`co = max(co, |mc (1 - a) - mv a| kpc)` with `kpc = (1/rho2 - 1/rho1)/(1 +
+c_alpha)`, so the step's Courant number is `max(Co_adv, Co_pc)` with
+`Co_pc = dt max_c |mdot_c| (1/rho2 - 1/rho1)`, the dilatation Courant number.
+`n_sub`, `nAlphaSubCycles`, `maxAlphaSubCycles` and the adaptive step (`-maxCo`,
+`adjustTimeStep`) therefore hold it too.
+
+**The pressure equation.** After the face-flux sum of `phi_HbyA`, `p_rgh`'s
+source gains `(1/rho2 - 1/rho1) V mdot` (`fvm_su`). With the laplacian
+assembled as `(A p)_P = Σ_f gD (p_N - p_P)` and the source `Σ_f phi_HbyA`, the
+corrected flux has `Σ_f phi_f = V mdot (1/rho1 - 1/rho2)`, the dilatation
+(checked against `smpFaceFluxSum` and measured by Gate K's K4). A sealed
+domain (no `fixedValue`-type level on `p_rgh`) is refused in `initialise` and
+again in each step after the VOF-family conditions are refreshed: the phases
+are incompressible and change volume, and the mean removal of a pinned system
+would silently delete the dilatation. `continuity_error` reports
+`max_c |Σ_f phi_f - V_c mdot_c (1/rho1 - 1/rho2)|`. The momentum equation's
+mass identity (§20.3) now carries the lag of the segregated step:
+
+```text
+(rho - rho0) V/dt + Σ_f rho_phi_f = V (1 - rho2/rho1)(mdot^n - mdot^{n-1}) + rho2 (solver residual)
+```
+
+because `alpha` is advected by the `phi` of step `n-1` (dilatation `mdot^{n-1}`)
+and sourced by `mdot^n`. It telescopes: the mixture mass defect at any time is
+`dt V (1 - rho2/rho1)(mdot^N - mdot^0)`, `O(dt)`, never accumulating. Gate K
+row K3 measures it; removing it is a review item.
+
+**The models.** `p = p_rgh + rho (g . x_c)` (§20.5's static pressure, `rho`
+the mixture at `alpha^n`), `p_v = pSat`, `a = clamp(alpha^n, 0, 1)`,
+`av = 1 - a`, `q_inf = rho1 U_inf^2 / 2`:
+
+| model | `mc` (multiplies `1 - alpha`) | `mv` (multiplies `alpha`) |
+|---|---|---|
+| Kunz | `Cc rho2 a^2 / t_inf` for every `p` (Kunz's production term has no pressure) | `Cv rho2 max(p_v - p, 0) / (q_inf t_inf)` |
+| Merkle | `Cc rho1 max(p - p_v, 0) / (q_inf t_inf)` | `Cv (rho1^2/rho2) max(p_v - p, 0) / (q_inf t_inf)` |
+| Schnerr-Sauer | `Cc K cbrt(a^4 / av)` if `p > p_v` and `av > 0`, else 0 | `Cv K cbrt(a av^2)` if `p < p_v`, else 0 |
+
+For Schnerr-Sauer `n` is the bubble count per unit liquid volume,
+`R_B = cbrt((3/(4 pi n)) av/a)`, `U_R = sqrt((2/3)|p - p_v|/rho1)`,
+`K = (rho1 rho2/rho) kss U_R` with `kss = 3 cbrt(4 pi n/3)`, so that
+`mc (1 - a) = mv a = (rho1 rho2/rho) a av (3/R_B) U_R` (times `Cc` or `Cv`):
+Schnerr & Sauer's rate written without a division by `R_B` or `a`, both of
+which vanish at the ends; `av` is exactly 0 or at least half an ulp of 1, so
+`cbrt(a^4/av)` cannot overflow. Schnerr-Sauer needs vapour to act on: pure
+liquid does not cavitate and pure vapour does not condense, so a case must
+seed nuclei (`alpha < 1`). At `p = p_v` exactly every rate is 0. The host
+forms the constants once (Kunz `kc = Cc rho2/t_inf`, `kv = Cv rho2/(q_inf
+t_inf)`; Merkle `kc = Cc rho1/(q_inf t_inf)`, `kv = Cv rho1 rho1/(rho2 q_inf
+t_inf)`; Schnerr-Sauer `rho1 rho2`, `kss`, `2/(3 rho1)`), and the kernel forms
+`p` with round-to-nearest products and sums so that no contraction moves
+`p - p_v` (the host twin of `the_mass_transfer_coefficients_follow_the_stated_models`
+reproduces it). Kunz's `a^2` is the one frozen non-linear coefficient besides
+Schnerr-Sauer's: an `O(dt)` lag.
+
+**Library.** `PhaseChangeModel` (public: `Kunz { p_sat, u_inf, t_inf, c_c,
+c_v }`, `Merkle { .. }` the same, `SchnerrSauer { p_sat, n, c_c, c_v }`;
+`name`, `validate`, `from_case`, `describe`); `Vof::enable_phase_change`
+(after `Vof::new`, before `initialise`), `phase_change_is_on`,
+`phase_change`, `mass_transfer_rate` (the step's `mdot`, cells) and
+`mass_transfer_coefficients`. Its state (`VofPhaseChange`, private: the model,
+the host constants, six kernel handles and `mc`, `mv`, `mdot` of length
+`n_local`) is allocated there, and `cuda/vof_phase_change.cu` is loaded only
+there, so a run without phase change neither loads the module nor launches a
+kernel of it and is the step it was, bit for bit. Refused by `Error::Config`
+naming this section: a second `enable_phase_change`, `rho1 < rho2`, a model
+that fails `validate`, and the energy equation of §20.7 beside a cavitation
+model in either order (the three models carry no latent heat, and the
+conservative energy equation would read the mass exchange as sensible heat).
+`VofProperties`, `VofControls`, `VofThermal` and `VofPerformance` are
+unchanged.
+
+**The case route.** Read from the first of `constant/transportProperties` and
+`constant/physicalProperties` that exists; each value is its entry's last
+number (a dimension set is allowed):
+
+| entry | symbol | unit | with a model |
+|---|---|---|---|
+| `phaseChangeModel` | | | `none` (or absent), `Kunz`, `Merkle`, `SchnerrSauer` (and `Lee`, §20.9) |
+| `pSat` | `p_v` | Pa, in the level of `p_rgh + rho g.x` | required, finite |
+| `KunzCoeffs/UInf`, `MerkleCoeffs/UInf` | `U_inf` | m/s | required, `> 0` |
+| `KunzCoeffs/tInf`, `MerkleCoeffs/tInf` | `t_inf` | s | required, `> 0` |
+| `KunzCoeffs/Cc`, `Cv`; `MerkleCoeffs/Cc`, `Cv` | `Cc`, `Cv` | - | required, `>= 0` |
+| `SchnerrSauerCoeffs/n` | `n` | 1/m^3 of liquid | required, `> 0` |
+| `SchnerrSauerCoeffs/Cc`, `Cv` | `Cc`, `Cv` | - | default 1 (the paper's model), `>= 0` |
+
+A missing or out-of-range value is an `Error::Config` naming
+`constant/<file>: <entry path>` and this section; `rho1 < rho2` names both
+phases and their `rho`. The Coeffs dictionary of a model other than the
+selected one is ignored (cases keep several). An unknown model name goes
+through `unsupported` (menu `none, Kunz, Merkle, SchnerrSauer`, fallback "none
+- no phase change"). `phaseChangeTwoPhaseMixture`, whatever its value and with
+or without `phaseChangeModel`, is refused through `unsupported_note` ("this
+tree's keyword is phaseChangeModel, and its models are SPEC-LIT 20.8's, not
+claimed to equal another code's", fallback "ignored"); without a model a
+`pSat`, `KunzCoeffs`, `MerkleCoeffs` or `SchnerrSauerCoeffs` (the first found
+in that order) is refused through `unsupported_note` naming it and
+`phaseChangeModel`. Each of these ran silently before T20-VOF-05;
+`-permissive` runs the case without phase change. The driver refuses a model
+together with a start-time `T` (the reason above), with §20.6's RAS (no gate
+covers the RAS models in a dilating mixture flux; turbulent cavitation is a
+review item) and with `-restartWrite`/`-restartFrom` (the `.mcr` carries
+alpha, U, p_rgh, phi, alphaPhi, rhoPhi and rho0, which is everything a
+phase-change step reads, since `mc` and `mv` are recomputed from `alpha` and
+`p_rgh` at the top of every step, but no test proves a resumed run bit for bit
+yet). The banner prints one `phase change (SPEC-LIT 20.8)` line, the report
+line gains `mdot [min, max]` (cells, at report steps only), and no new field is
+written.
+
+**Gates** (`tests/vof_phase_change.rs`, both builds, through the public API).
+A uniform cavity column: 10 cells over `L = 1e-4` m (`h = 1e-5`), a wall at
+`xMin`, `p_rgh` fixed at 0 on `xMax` (the pressure datum), the rest `empty`;
+`rho` 1000 / 10, `mu` 1e-3 / 1e-3, `sigma = 0`, `g = 0`, `c_alpha = 0` (no
+interface compression: these gates test the source, and the measured note
+below says what compression does to a uniform `0 < alpha < 1` column);
+PCG/DIC for `p_rgh`, two correctors; `alpha` uniform `alpha0` with
+`zeroGradient` at both ends, `U = 0`. `pSat = +1e4` Pa (evaporation) or
+`-1e4` Pa (condensation), a gauge value against the outlet's datum, so
+`|p - p_v| = 1e4`; `U_inf = 1`, `t_inf = 0.01` (`q_inf t_inf = 5` Pa s). With `alpha` uniform and
+`g = 0` every cell obeys the 0-D equation
+`d alpha/dt = mdot (alpha) rho / (rho1 rho2)` to the column's acceleration
+pressure `rho (dD/dt + D^2)(L^2 - x^2)/2` (at most 99 Pa against `|p - p_v| =
+1e4`, the reason the column is short), and the scheme's own recurrence, in f64
+on the host from the GPU's per-step `n_sub`, is D2 with the low-order update
+`a - dtau a m_prev (1/rho1 - 1/rho2)` of the previous step's dilatation. The
+closed forms:
+
+- Kunz condensation (`Cc 1, Cv 0.05`, `pSat -1e4`, `alpha0 0.5`, so `mv = 0`
+  and `mc = 1000 a^2` for every `p`): with `kap = rho1/rho2 - 1 = 99`,
+  `Kc = 1000`, partial fractions give
+  `t(alpha) = (rho1/Kc)[(1 - kap) ln(alpha/alpha0) - (1/alpha - 1/alpha0) -
+  ln((1 - alpha)/(1 - alpha0))/(1 + kap) + (kap^2/(1 + kap)) ln((1 + kap
+  alpha)/(1 + kap alpha0))]`, inverted by 200 bisections; `alpha(0.02) =
+  0.661442`.
+- Kunz and Merkle evaporation (constant `mv`): `d alpha/dt = -alpha (A + B
+  alpha)` with `A = mv/rho1`, `B = mv (1/rho2 - 1/rho1)`, Bernoulli:
+  `alpha(t) = A alpha0 / ((A + B alpha0) e^{A t} - B alpha0)`; Kunz (`Cc 0,
+  Cv 0.05`, `alpha0 1`) `A = 1, B = 99`, `alpha(0.01) = 0.498749`; Merkle
+  (`Cc 5e-4, Cv 1e-5`) `A = 2, B = 198`, `alpha(0.01) = 0.331111`.
+- Merkle condensation (`alpha0 0.5`, `mc = 1000`): the same form in
+  `beta = 1 - alpha` with `A' = mc/rho2 = 100`, `B' = mc (1/rho1 - 1/rho2) =
+  -99`; `alpha(0.01) = 0.732296`.
+- Schnerr-Sauer (`n 1e4, Cc 1, Cv 1`): with `alpha = 1/(1 + n (4 pi/3) R^3)`
+  the rate is exactly `dR/dt = +/- U_R`, Rayleigh's inertial asymptote whatever
+  the density ratio: `R(t) = R0 +/- U_R t`, `U_R = 2.581989` m/s; growth
+  (`alpha0 0.999`, to 0.01 s) `R0 = 2.8804e-3`, `R = 2.8700e-2` m,
+  `alpha = 0.502449`; collapse (`alpha0 0.5`, to 0.008 s) `R0 = 2.8794e-2`,
+  `R = 8.138e-3`, `alpha = 0.977921`.
+
+R rows are class R (`roundoff_tol`, printed MISSED under `single`); P rows hold
+one bar in both builds. Every row is printed; an R row that misses under
+`single` prints `[20.8] MISSED` and the test goes on, any other miss prints
+`[20.8] MISSED` and fails the test after its last row (`tests/vof_energy.rs`'s
+convention).
+
+| row | statement | bar |
+|---|---|---|
+| K0 (R) | the cell spread `max alpha - min alpha` after every step, Kunz condensation, `dt` 2e-5 and 1e-5 | 1e-12 |
+| K1 (R) | cell 0 against the recurrence, every step, both runs | 1e-9 |
+| K2 (P) | `alpha_0(0.02)` against `t(alpha)`, both runs (expected error `-3.459e-4` and `-1.731e-4`) | 1e-3 |
+| K3 (R) | the lag residual above over `V max|mdot|`, last step at `dt` 2e-5 (printed also without the lag term) | 1e-9 |
+| K4 (R) | `continuity_error / (V max|mdot (1/rho1 - 1/rho2)|)`, last step, both runs | 1e-9 |
+| K5 (P) | the order `err(2e-5)/err(1e-5)` | [1.9, 2.1] |
+| KE1, KE2 (P) | Kunz evaporation against Bernoulli; cell 0 against the recurrence | 5e-4; 1e-4 |
+| ME1, MC1 (P) | Merkle evaporation, condensation against Bernoulli | 5e-4; 1e-3 |
+| ME2, MC2 (P) | cell 0 against the recurrence | 1e-4 |
+| SE1, SC1 (P) | Schnerr-Sauer growth, collapse against `R0 +/- U_R t` | 1e-2; 2e-3 |
+| SE2, SC2 (P) | cell 0 against the recurrence | 1e-4 |
+
+Library tests (`src/vof.rs`): `the_alpha_source_is_conserved_with_the_limited_alpha_flux`
+(the identity of the alpha source, to `roundoff_tol(1e-10)` of its scale, on
+the rotating 40 x 40 blob of `the_mass_flux_is_consistent_with_the_density_it_advects`
+with a Merkle model on a `p_rgh` that evaporates left of the centre and
+condenses right of it); `the_mass_transfer_coefficients_follow_the_stated_models`
+(the three models' `mc`, `mv` against a host twin under gravity, class R
+1e-13); `the_phase_change_entries_are_read_from_the_case`;
+`the_phase_change_entries_that_cannot_be_honoured_are_refused_by_name`;
+`a_phase_change_model_with_zero_rates_leaves_the_step_bit_for_bit` (Kunz with
+`Cc = Cv = 0` against no model, ten steps); `phase_change_refuses_a_sealed_domain_and_what_it_cannot_combine_with`.
+Driver tests: `vof_tests::a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer`
+(the pairs below and a zero-rate run byte-identical to the plain one) and
+`vof_tests::a_cavitating_run_refuses_what_it_cannot_honour`.
+
+*Measured* (2026-12-20). The library rows hold in f64: the alpha-source identity's worst residual 6.12e-19 against a scale of 1.87e-4 (`alpha` after the source in `[-3.5e-18, 1]`, `mdot` in `[-27.5, 97.5]`), the device coefficients against the twin 0 (Kunz, Merkle) and 2.1e-16 (Schnerr-Sauer), and the zero-rate run bit for bit with no signed zero. **The column gates' first run missed.** As first written (`c_alpha = 1`, `pSat = 1e5`, `p_out` 9e4 / 1.1e5) the column did not stay uniform: Kunz condensation's spread K0 reached 0.946 (`dt` 2e-5) and 0.997 (`dt` 1e-5), so K1 was 7.6e-2 / 7.8e-2, K2 +7.58e-2 / -7.86e-2 (`alpha_0(0.02)` 0.737236 / 0.582869 against 0.661442) and K5 -0.965; KE1 6.12e-2, KE2 6.94e-2; ME1 5.91e-2, ME2 7.06e-2, MC1 4.64e-2, MC2 4.66e-2; SE1 0.186, SE2 0.181, SC1 1.80e-2, SC2 7.69e-2 (the collapse run reached `alpha` 1.000047, the condensing overshoot stated above); K3 9.27e-10 and K4 7.22e-10 / 9.68e-10 held. Under `single` the same (K2 +6.08e-2 / +6.05e-2, KE1 5.64e-2, ME1 5.99e-2, MC1 5.87e-2, SE1 0.195, SC1 4.24e-2, K3 0.301, K4 0.221 / 0.145). Two premises of the fixture were wrong, and the review changed its inputs, not a bar. (i) Interface compression acts in a uniform `0 < alpha < 1` column. Where `|grad alpha|` is below §20.1's `epsN` (`1e-8` over the cube root of the mean cell volume, here 1e-3 /m) the normal is about `grad alpha / epsN`, so the compression flux `c_alpha |phi| alpha (1 - alpha) n` is an anti-diffusion of coefficient about `c_alpha |U| alpha (1 - alpha) / epsN`, some 0.3 m^2/s at the column's 1.4e-3 m/s against the mesh's `h^2/dt` of 5e-6 m^2/s. In Kunz evaporation the cell spread that the column's acceleration pressure put into `mdot` was 4.5e-8 at step 2 and 4e-3 at step 21, and the limiter's bounds then held the column split. A probe with only `c_alpha = 0` changed kept the column uniform to 1.6e-11 and held every P row (K2 -3.459e-4 / -1.731e-4, K5 1.9985, KE1 8.07e-5, ME1 1.46e-5, MC1 1.71e-4, SE1 4.81e-3, SC1 3.47e-4), so the gates run `c_alpha = 0`. (ii) The R bars of K0, K3 and K4 assume a pressure solve whose rounding is small against the pressure differences the fluxes see. With `p` near 1e5 Pa that probe still left K0 1.6e-11 / 5.7e-12, K3 1.8e-9 and K4 6.4e-10 / 4.2e-10; with only the datum then moved (the outlet at 0, `pSat` +1e4 or -1e4, the same `|p - p_v|`) they are 1.1e-16 / 0, 8.6e-12 and 1.5e-15 / 1.0e-15, so the floor was the pressure level, and the gates take the outlet as their datum. **As gated**, f64: K0 1.1102e-16 / 0, K1 0 / 0, K2 3.4594e-4 / 1.7310e-4, K3 8.6320e-12 (1.4772e-5 without the lag term), K4 1.4667e-15 / 1.0367e-15, K5 1.9985, KE1 8.0662e-5, KE2 4.9739e-6, ME1 1.4639e-5, ME2 1.9792e-5, MC1 1.7113e-4, MC2 7.6333e-7, SE1 4.8144e-3, SE2 4.7951e-6, SC1 3.4719e-4, SC2 1.7648e-6, every row inside its bar with `n_sub` 1 throughout. Under `single` every row holds (K0 5.96e-8 / 5.96e-8, K1 7.31e-7 / 4.66e-6, K2 3.4555e-4 / 1.6918e-4, K4 3.23e-7 / 6.45e-7, K5 2.0425, KE1 7.5635e-5, KE2 5.00e-6, ME1 2.0661e-5, ME2 1.97e-5, MC1 1.6612e-4, MC2 4.45e-6, SE1 4.8089e-3, SE2 3.54e-6, SC1 3.4651e-4, SC2 1.77e-6) but K3, 2.17e-2 (2.18e-2 without the lag term) against class R's 1e-5, printed MISSED, its cause not isolated by a probe: one f32 spacing of `rho` at 664 kg/m^3 (6.1e-5) over `dt = 2e-5` is 2.06e-2 of `max|mdot|` (148 kg/(m^3 s)), and `(rho - rho0) V/dt` is formed from `rho` stored in f32. A case whose vapour is distributed through the cells rather than held behind an interface (a cavitation cloud) meets mechanism (i) too: it should state `cAlpha 0`. `ofgpu-vof` neither warns nor switches compression off where mass transfer acts; that is a review item. In the driver, pairs `Cc` (1e-6 against 1e-7) did not move the written `alpha.water` in the first run: in the dam break `p = p_rgh + rho g.x` exceeds `pSat 1000` only where `1 - alpha` is round-off (the run's largest positive `mdot` was 4e-36). The pair now runs against its own base with `pSat -1000`, below the air's gauge pressure, and moves the answer; every other pair moves it and the zero-rate run is byte-identical. The library tests pass under `single` (the alpha-source identity 3.16e-10 of 1.87e-4, the zero-rate run bit for bit); the coefficient twin, in f64, prints 30 entries MISSED (worst 7.63e-3 relative, on cells 1 Pa from `p_v`, which is f32's spacing of 7.8e-3 Pa at 1e5 Pa over 1 Pa). Unchanged by proof: `ofgpu-validate -sections 11,63` (126 rows) and `-sections 98` (144 rows) identical through `tools/f64_identity.py`, the 60 x 36 dam break to 0.02 s at a fixed `deltaT` and under `-maxCo 0.5` `diff -r` empty against the parent's binary, §20.6's and §20.7's gate lines identical, and every cubin's SASS as before apart from the new `vof_phase_change.cubin` and, in f64, `solidblock.cubin`, which flipped to another hash on this rebuild with nothing it reads changed (`solidblock.cu` and `ofgpu_device.cuh` untouched; §118.4's recorded nvcc nondeterminism): its kernel `solidBlockRow` holds the same multiset of arithmetic and memory instructions in another order, its moves and padding differing.
+
+**Not claimed.** A lag correction of the residual above; turbulent cavitation
+(RAS with phase change, a turbulence-damping correction); thermal effects of
+cavitation; a non-condensable gas; Rayleigh-Plesset bubble inertia
+(Schnerr-Sauer is its asymptotic growth); a restart that carries phase change;
+writing `mdot`; a GUI entry; the sucking-interface and Scriven gates. Thermal
+phase change through the same hook is §20.9. The column gates are 0-D in
+content (a uniform phase fraction) and say nothing about sheet or cloud
+cavitation; no gate is against an experiment. The column gates run without
+interface compression, so they say nothing of compression acting on a mixture.
+
+### 20.9 Phase change — thermal, Lee's model (T20-VOF-06)
+
+*Sources:* W. H. Lee, "A pressure iteration scheme for two-phase flow
+modeling", in T. N. Veziroglu (ed.), *Multiphase Transport: Fundamentals,
+Reactor Safety, Applications*, Hemisphere, Washington (1980); S. W. J. Welch,
+J. Wilson, *J. Comput. Phys.* 160 (2000) 662-682 (the one-sided Stefan
+setting with a vapour layer at a hot wall); H. S. Carslaw, J. C. Jaeger,
+*Conduction of Heat in Solids*, 2nd ed., Oxford (1959) §11.2 (Neumann's
+solution); V. Alexiades, A. D. Solomon, *Mathematical Modeling of Melting
+and Freezing Processes*, Hemisphere (1993) (the one-phase Stefan problem);
+M. Abramowitz, I. A. Stegun, *Handbook of Mathematical Functions* 7.1.26
+(`erf`). The citations are the supervisor's; no paper was read for this
+section, and every expression below is stated in full. No GPL-licensed source
+was consulted.
+
+**The model.** §20.8's hook unchanged: phase 1 is the liquid, phase 2 its
+vapour, `mdot = mc (1 - alpha) - mv alpha`, positive for condensation. With
+`T` the energy equation's temperature at the start of the step (`T^n`, cells):
+
+```text
+mv = r_e rho1 max(T - T_sat, 0) / T_sat        evaporation of the liquid (multiplies alpha)
+mc = r_c rho2 max(T_sat - T, 0) / T_sat        condensation of the vapour (multiplies 1 - alpha)
+```
+
+Lee's rate is exactly linear in `alpha`, so §20.8's pointwise-implicit source
+in the sub-cycle, its dilatation Courant number, the `p_rgh` dilatation, the
+sealed-domain refusal and the continuity measure apply unchanged: a model arm,
+not a mechanism. `r_e`, `r_c` [1/s] are the model's relaxation frequencies;
+`T_sat` is a constant. The host forms `ke = r_e rho1 / T_sat` and
+`kc = r_c rho2 / T_sat` once in `Scalar`; the kernel `vofPcLee` takes
+`d = T - T_sat`, `mv = d > 0 ? ke d : 0`, `mc = d < 0 ? kc (-d) : 0` (both 0 at
+`T = T_sat`).
+
+**The latent heat.** Each phase carries `h_1 = cp1 (T - T_sat)` and
+`h_2 = cp2 (T - T_sat) + L`. The mixture enthalpy equation
+`d(sum alpha_k rho_k h_k)/dt + div(sum alpha_k rho_k h_k u) = div(k grad T)`
+with the phase masses `d(alpha rho1)/dt + div(alpha rho1 u) = mdot` (and minus
+that for the vapour) gives, since `sum alpha_k rho_k h_k = rho_cp (T - T_sat)
++ (1 - alpha) rho2 L` and the vapour mass balance turns the `L` terms into
+`-L mdot`, §20.7's conservative equation with a source:
+
+```text
+d(rho_cp T)/dt + div(rho_cp_phi T) - div(kth grad T) = mdot [L + (cp1 - cp2) T_sat]      (conservative)
+rho_cp DT/Dt - div(kth grad T) = mdot [L - (cp1 - cp2)(T - T_sat)]                         (advective, the same)
+```
+
+(the second by subtracting `T` times `d(rho_cp)/dt + div(rho_cp u) = (cp1 -
+cp2) mdot`). Condensation (`mdot > 0`) releases heat, evaporation absorbs it.
+Discretely, in the energy solve after the laplacian (and its non-orthogonal
+correction) and before the boundary contributions, one `fvm_su`:
+`source_P += V_P mdot_P latent` with `latent = L + (cp1 - cp2) T_sat` formed
+once on the host from the energy equation's `cp1`, `cp2`. `mdot` is the step's
+applied rate of §20.8 (accumulated over the sub-cycles; the alpha solve runs
+before the energy solve), so the source is explicit in `T`, frozen at `T^n`
+through `mc`, `mv`. It is added for Lee only (the cavitation models refuse the
+energy equation). The total enthalpy then changes only through the walls and
+by this source (`the_latent_heat_is_the_only_change_of_a_sealed_box_s_enthalpy`).
+
+**What the lag leaves.** §20.7's heat-capacity identity with phase change
+becomes, per cell,
+`(rho_cp^{n+1} - rho_cp^n) V/dt + Σ_f rho_cp_phi_f = V (cp1 - cp2) mdot^n +
+V cp2 (1 - rho2/rho1)(mdot^n - mdot^{n-1}) + rho2 cp2 (pressure-solve residual)`,
+because `alpha` is advected by the flux of step `n-1` (§20.8's lag). With a
+solenoidal flux it is exactly `(rho1 cp1 - rho2 cp2) V mdot / rho1`. The second
+term heats or cools a uniform `T` by `cp2 (1 - rho2/rho1)(mdot^n - mdot^{n-1})
+T / rho_cp` per unit time and telescopes like §20.8's mass lag. The supervisor's
+host model of Gate ST put the change of the vapour-layer error from removing it
+at no more than 0.6 percentage points (3.27 % to 3.09 % at `r = 1e5`, 2.76 % to
+2.20 % at `r = 2e5`); it is not corrected here, and a lag correction is a
+review item (a numerics opt-in).
+
+**Stability, refused not clamped.** In a liquid cell above saturation
+`rho_cp dT/dt ~ -r_e rho1 alpha L (T - T_sat)/T_sat` with `rho_cp >= alpha rho1
+cp1`, and alike for the vapour, so the explicit source relaxes `T` toward
+`T_sat` without overshoot iff
+
+```text
+Co_lat = dt max(r_e/cp1, r_c/cp2) L / T_sat < 1.
+```
+
+`enable_phase_change` forms `k_lat = max(r_e/cp1, r_c/cp2) L / T_sat` on the
+host, and the step returns `Error::Config` before touching any field when
+`dt k_lat >= 1` ("Vof: deltaT = <dt> s gives Lee's explicit latent source a
+relaxation number dt max(rEvap/cp1, rCond/cp2) latentHeat/TSat = <x>, which
+must stay below 1 for T to relax toward TSat without overshoot (SPEC-LIT
+20.9); lower deltaT, rEvap or rCond"). Nothing is clamped and the adaptive step
+does not hold `Co_lat` (both, and a semi-implicit latent source, are review
+items: a clamp would break the conservation above).
+
+**Library.** `PhaseChangeModel::Lee { t_sat, latent_heat, r_evap, r_cond }`
+(`name` "Lee"; `validate`, `from_case`, `describe` gain its arm).
+`enable_phase_change(Lee)` requires the energy equation of §20.7 on
+(`Error::Config` naming `Lee`, `0/T`, "call enable_energy first" and this
+section); the cavitation models keep refusing it, and `enable_energy` after a
+phase-change model keeps §20.8's refusal (only a cavitation model can reach
+it). `VofPhaseChange` gains the host scalars `latent` and `k_lat` (0 for the
+other models) and the kernel handle `vofPcLee`, which the mass-transfer update
+launches on the cells reading `T^n`. `VofProperties`, `VofControls`,
+`VofThermal` and `VofPerformance` are unchanged; no public function is added.
+
+**The case route.** From the first of `constant/transportProperties` and
+`constant/physicalProperties`, each value its entry's last number:
+
+| entry | symbol | unit | with `phaseChangeModel Lee` |
+|---|---|---|---|
+| `LeeCoeffs/TSat` | `T_sat` | K | required, finite, `> 0` |
+| `LeeCoeffs/latentHeat` | `L` | J/kg | required, finite, `> 0` |
+| `LeeCoeffs/rEvap` | `r_e` | 1/s | required, finite, `>= 0` |
+| `LeeCoeffs/rCond` | `r_c` | 1/s | required, finite, `>= 0` |
+
+Each hard error names `constant/<file>: LeeCoeffs/<entry>` and this section;
+`rho1 < rho2` is refused as in §20.8. The unknown-model menu is `none, Kunz,
+Merkle, SchnerrSauer, Lee`. `LeeCoeffs` without a model joins §20.8's list
+refused through `unsupported_note` naming it and `phaseChangeModel`; beside a
+cavitation model it is ignored like the other models' dictionaries. With Lee a
+`pSat` is refused through `unsupported_note` ("pSat is read only by the
+cavitation models of SPEC-LIT 20.8; Lee's model reads LeeCoeffs/TSat",
+fallback "ignored"). The driver refuses Lee without a start-time `T`
+("phaseChangeModel Lee needs the energy equation, and <start>/T does not exist
+(SPEC-LIT 20.9)"); §20.8's refusal of a start-time `T` now applies to the
+cavitation models only; §20.8's RAS and restart refusals cover Lee unchanged
+(§20.7's `T` restart refusal fires first). `dSigmaDT` (§87 through §20.7) is
+allowed with Lee: the Marangoni force reads the transported `T` and nothing in
+it depends on the flux's divergence; no gate combines them. The banner's
+`phase change (SPEC-LIT 20.9)` line names Lee's four values.
+
+**Gate ST** (`tests/vof_stefan.rs`, both builds, through the public API): the
+one-sided Stefan problem in Welch & Wilson's setting. A wall at `x = 0` held
+at `T_w > T_sat`; vapour (phase 2, at rest: it is made at the interface and the
+wall is closed) in `0 < x < delta(t)`; liquid (phase 1) at `T_sat` beyond,
+pushed away at `u_l = (1 - rho2/rho1) d delta/dt`. In the vapour
+`dT/dt = a_v d2T/dx2`, `a_v = kappa2/(rho2 cp2)`, `T(0) = T_w`,
+`T(delta) = T_sat`, and at the interface the vapour mass flux carries the
+conducted heat, `rho2 L d delta/dt = -kappa2 dT/dx (delta-)`. Neumann's
+similarity solution (Carslaw & Jaeger §11.2): with `eta = x/(2 sqrt(a_v t))`,
+
+```text
+delta(t) = 2 beta sqrt(a_v t)
+T(x, t)  = T_w - (T_w - T_sat) erf(eta) / erf(beta)                         (0 <= x <= delta)
+beta exp(beta^2) erf(beta) = St / sqrt(pi),    St = cp2 (T_w - T_sat) / L
+q_w(t)   = kappa2 (T_w - T_sat) / (erf(beta) sqrt(pi a_v t))
+```
+
+(substituting `-dT/dx (delta) = (T_w - T_sat) exp(-beta^2)/(erf(beta) sqrt(pi
+a_v t))` and `d delta/dt = beta sqrt(a_v/t)` into the interface condition gives
+the transcendental equation, solved by bisection on `[1e-6, 2]` with A&S
+7.1.26's `erf`). The fixture: 100 cells over 1e-3 m (`h = 1e-5`), `xMin` the
+wall (`T` fixed at `T_w`, `U` no-slip, `p_rgh` and `alpha` zero-gradient),
+`xMax` open (`p_rgh` fixed at 0, `U`, `alpha` and `T` zero-gradient), the rest
+`empty`; `rho` 10 / 1, `mu` 1e-4 / 1e-4, `sigma = 0`, `g = 0`, `c_alpha = 1`
+(the mixture lives only at the moving interface); `cp` 1000 / 1000, `kappa`
+0.1 / 0.1 (`a_v = 1e-4` m^2/s), upwind, uncorrected; PCG/DIC for `p_rgh`, two
+correctors; `T_sat = 373.15` K, `T_w = 383.15` K, `L = 1e5` J/kg, so `St = 0.1`
+and `beta = 0.2200163`. Started from Neumann's profile at `t0 = delta0^2/(4
+beta^2 a_v) = 5.16452e-4` s, `delta0 = 1e-4` (vapour and the profile in the
+ten cells with `x_c < delta0`, liquid at `T_sat` beyond, `U = 0`), stepped 1239
+times at `dt = 1e-5` to `t_end = 0.01290645` s, where `delta = 4.99906e-4` m
+(fifty cells), `q_w = 2032.70` W/m^2 and `u_l = 0.017430` m/s; run A at
+`r_e = r_c = 1e5` /s (`Co_lat` 0.268), run B at `2e5` (0.536). Measured:
+`delta_num = Σ_c (1 - alpha_c) h`; `e_T = max |T_c - T(x_c, t_end)|/(T_w -
+T_sat)` over the cells with `x_c <= min(delta_num, delta) - 2h` (at least 40);
+`q_num = kappa2 (T_w - T_0)/(h/2)`, the fixed-value face's flux. The brackets
+are the supervisor's host model of this exact fixture (D1-D2's recurrences:
+upwind `alpha` with §20.8's source, the flux from the lagged dilatation, the
+conservative energy equation with the latent source, implicit conduction, in
+f64 with §20.8's sub-cycling); in it run A's layer error was +3.5 %, +3.7 %,
++3.5 % at `t0 + 0.003, 0.006, 0.009` s, and halving `h` and `dt` together left
+it at +3.3 %: the error is Lee's `r`, not the mesh.
+
+| row | statement | bar [host model] |
+|---|---|---|
+| ST1 (P) | run A: `|delta_num/delta - 1|` | 0.06 [+3.27 %] |
+| ST2 (P) | run A: `e_T` | 0.04 [1.30 %] |
+| ST3 (P) | run A: `|q_num/q_w - 1|` | 0.04 [+1.39 %] |
+| ST4 (P) | run B below run A in each of the three measures (Lee's model tends to the sharp Stefan condition as `r` grows) | [B: +2.76 %, 0.64 %, +0.74 %] |
+| ST5 (P) | both runs: `alpha` within `[-1e-6, 1 + 1e-6]` at every step (a `T` below `T_sat` is printed, not asserted) | 1e-6 |
+
+Every row is printed. In f64 a miss prints `[20.9] MISSED` and fails the test
+after its last row (`tests/vof_phase_change.rs`'s convention); under `single`
+a miss prints `[20.9] MISSED` with what was measured about it and the test
+goes on (the review's ruling on run A's single-build misses below, no bar
+moved), and a run that returns an error prints `[20.9] MISSED: ST single
+build: <err>`.
+
+Library tests (`src/vof.rs`): `the_lee_coefficients_follow_the_stated_model`
+(`mc`, `mv` against an f64 twin of the kernel's order on cells cycling
+through `T - T_sat` of both signs and 0, class R 1e-13, exactly 0 where the
+twin is); `the_latent_heat_is_the_only_change_of_a_sealed_box_s_enthalpy`
+(an 8 x 8 walled box at rest, `p_rgh` fixed at 0 on one side, `cp` 4000 /
+2000, `L = 2e6`, `r = 10`, `alpha` and `T` varying so both coefficients act,
+one manual step whose old levels are `initialise`'s: row 1 the box's
+`Σ (rho_cp T)` change against `Σ V mdot latent`, row 2 each cell's `rho_cp`
+change against `(rho1 cp1 - rho2 cp2) V mdot / rho1`, both class R 1e-10);
+`the_lee_entries_are_read_from_the_case`;
+`the_lee_entries_that_cannot_be_honoured_are_refused_by_name`;
+`lee_refuses_what_it_cannot_honour` (no energy equation; `Co_lat = 1.34e3`
+refused with `alpha` untouched). Driver tests:
+`vof_tests::a_boiling_dam_break_runs_lee_and_each_entry_moves_the_answer`
+(the dam break of §20.7's driver tests with `TSat 350`, `latentHeat 1e5`,
+`rEvap`/`rCond 1e-4`, wiring values, against the energy run and each entry
+against that; zero rates byte-identical to the energy run) and
+`vof_tests::a_boiling_run_refuses_what_it_cannot_honour`.
+
+**Measured (2026-12-20, `tests/vof_stefan.rs`).** f64: run A `delta_num` at
+`t0 + 0.003, 0.006, 0.009` s +3.47 %, +3.73 %, +3.52 % and at `t_end`
+5.1623e-4 m (ST1 3.2646e-2), ST2 1.2974e-2 over 48 cells, ST3 1.3903e-2
+(`q_num` 2061.0 W/m^2), outlet `U` 1.7678e-2 m/s against `u_l` 1.7430e-2,
+largest `n_sub` 1; run B ST1 2.7597e-2, `e_T` 6.3505e-3, `q` 7.4222e-3, outlet
+`U` 7.7245e-3 m/s, largest `n_sub` 2; ST4 holds in all three measures; ST5
+8.8818e-16 (A) and 1.5221e-12 (B). The host model's brackets are met to the
+printed digits for ST1-ST3 and for run B's layer error. `T` falls below
+`T_sat`, to 373.1165 K in run A and 371.7306 K in run B (reported, not
+asserted). A review probe located both minima in the start-up steps ahead of
+the starting interface, in cells holding vapour that Lee's model made from the
+superheat the implicit conduction leaks into the liquid: run A at step 12 in
+cell 18 (`x` 1.85e-4 m, `alpha` 0.988), run B at step 8 in cell 12 (`x` 1.25e-4
+m, `alpha` 0.790), each where a strong evaporation had just turned to a weak
+condensation (A: `mdot` -99.2 to +0.023, B: -3190 to +48.5 kg/(m^3 s)). The
+heat-capacity lag of the paragraph above, `-dt cp2 (1 - rho2/rho1)(mdot^n -
+mdot^{n-1}) T^n / rho_cp` per step, gives in those cells -1.13 K and -1.34 K
+on B's last two steps against the measured -1.16 K and -0.97 K, and -3.65e-2 K
+and -3.37e-2 K on A's against -4.45e-2 K and -2.65e-2 K: the undershoot is
+that lag; the latent source has the sign and place *The latent heat* states
+(condensation heats; the box enthalpy of the library test moves by
+`Σ V mdot latent` alone). The cells of pure liquid
+(`alpha > 0.999`) reach 373.1446 K (A) and 373.0642 K (B). Under `single` (the T
+and `p_rgh` solves at 1e-6 in at most 100 sweeps): run A ST1 5.1676e-2 holds,
+but ST2 9.7022e-2 and ST3 1.2516e-1 miss their bars of 4e-2 (`q_num` 2287.1
+W/m^2, outlet `U` 2.0100e-2 m/s, `delta_num` drifting from +3.55 % at `t0 +
+0.003` s to +5.17 % at `t_end`), while run B holds every row (ST1 2.8284e-2,
+`e_T` 6.1576e-3, `q` 8.0517e-3) and ST4 and ST5 (2.3842e-7, f32's spacing at
+1) hold; the two misses print `[20.9] MISSED` and the test goes on. The cause
+of run A's single miss is not isolated: three single-variable probes each left
+run A missing - the T solve at 1e-14 in at most 500 sweeps (final residuals at
+most 5.6e-14; ST1 6.1097e-2, ST2 9.6625e-2, ST3 1.3326e-1), the `p_rgh` solve
+at 1e-14 (ST2 7.6861e-2, ST3 1.0264e-1) and `c_alpha = 0` (ST1 1.0330e-1, ST2
+3.6708e-2, ST3 5.5193e-2, run B then missing ST1 too at 8.4976e-2, so the
+gate keeps `c_alpha = 1`). The house solves at 1e-6 stop inside their 100
+sweeps (the T solve in at most 11 and 17, `p_rgh` in at most 53, once at the
+cap in run B). The run-A minimum of `T` is the same in both builds (373.116486
+K under `single`), so the undershoot above is not f32's.
+
+**Not claimed.** `T_sat` as a function of pressure; a semi-implicit latent
+source, a clamp of `T` at `T_sat`, and `Co_lat` held by the adaptive step; a
+correction of the heat-capacity lag above; a sharp-interface or
+interface-gradient mass flux (Lee's is a volumetric relaxation whose
+frequencies are case inputs, so the gate's accuracy is the model's at those
+frequencies, not a mesh-converged statement); the two-sided Stefan problem,
+film boiling, nucleate boiling, the sucking interface and any experiment;
+phase change with RAS or a restart (refused); writing `mdot`; a GUI entry;
+`dSigmaDT` with Lee beyond running (no gate combines them). Gate ST runs
+`c_alpha = 1` on an interface that stays one cell wide in 1-D; it says nothing
+of compression where mixture is distributed through the cells (§20.8).
+
+### 20.10 The `p_rgh` solve by GAMG (T20-VOF-07)
+
+*Sources:* no new literature. The multigrid is §141's (Notay 2010; Stüben
+2001; Saad 2003, as §141 cites them), already in the tree; this section routes
+one equation to it. The citations are the supervisor's. No GPL-licensed source
+was consulted.
+
+**What serves it.** When `solvers/p_rgh` names GAMG - `solver GAMG`, or
+`solver PCG` / `PBiCGStab` with `preconditioner GAMG` - `Vof::new` builds a
+`pressure::GamgBackend` of its own (§141.8): `GamgBackend::new(p_solver)`,
+then `setup` with a probe that carries only the cell count, because
+`resolve_controls` hands a GAMG-naming entry back as it stands. The backend
+clones the host mesh and allocates its own `SolverKernels` and
+`SolverWorkspace`. In each corrector `step_impl` solves `p_rgh` through
+`backend.solve`, and through `solver::solve` on the shared workspace `ws`
+otherwise; the pinned source-mean subtraction in `assemble_pressure`,
+`fix_pressure_level` and the boundary update after each solve are where they
+were. A `p_rgh` entry naming no GAMG builds no backend, clones no mesh and
+issues the launches it issued before, in the same order (the proof below).
+`Vof::p_rgh_gamg` exposes the backend (`builds`, `regathers`, their seconds,
+`sizes`, `summary`, `run_controls`).
+
+Why not `PbicgstabBackend` (§141.7): the `p_rgh` matrix carries the step's
+mixture density and momentum diagonal through `rAU_f`, so it moves every step,
+and `PbicgstabBackend::attach_gamg` rebuilds the whole hierarchy - a host
+aggregation - on every matrix that is not bit for bit the last one.
+`GamgBackend` keeps the aggregation and re-gathers each new matrix onto it
+((141.14)-(141.16)). Why not the shared workspace: `ws` serves the `U` solve
+and the alpha Courant and pinned-mean reductions; a hierarchy attached there
+would be picked up by a `U` entry naming `preconditioner GAMG`, and `U`'s
+matrix would be preconditioned with `p_rgh`'s hierarchy without a word. There
+is no selector and no `-backend` flag: the case's entry decides, as every
+other `solvers/<var>` entry does.
+
+**The keys.** `smoother`, `nPreSweeps`, `nPostSweeps`,
+`nCellsInCoarsestLevel`, `maxLevels`, `precision`, `mergeLevels` and
+`agglomerator` are read and refused by the shared reader exactly as §141.7
+states. `cacheAgglomeration` (default on) has `GamgBackend`'s meaning
+(§141.8): on, the aggregation is kept and each new matrix is re-gathered onto
+it, a bit-for-bit repeat reused; off, a hierarchy is built at every solve.
+That is NOT §141.7's `PbicgstabBackend` meaning (keep only while the matrix is
+bit for bit the same). Within one `ofgpu-vof` step the correctors see one
+matrix (`rAU_f` is the momentum predictor's), so with the key on a run builds
+once and re-gathers once per later step; with it off it builds at every
+corrector. `solver PCG; preconditioner GAMG;` with `nPreSweeps != nPostSweeps`
+is refused by `solve_pcg` before any launch, as everywhere. The K-cycle and
+FCG stay unselectable from a case.
+
+**The pinned system.** A sealed domain (no Dirichlet on `p_rgh`) is singular.
+`assemble_pressure` already makes the right-hand side consistent by
+subtracting its mean, and `fix_pressure_level` re-levels after the solve;
+GAMG's coarsest level of a singular system is §141.4's projected, pinned
+Cholesky. Gate G-B and L-G2 (ii) run a pinned system.
+
+**`U` and `T` refuse GAMG.** `p_rgh` is the only `ofgpu-vof` equation with a
+hierarchy. `solvers/U/solver GAMG`, `solvers/U/preconditioner GAMG` and the
+same two for `solvers/T` are refused when the case is read
+(`VofControls::from_case`, `VofThermal::from_case`), through
+`unsupported_note` with the note "ofgpu-vof builds a GAMG hierarchy for p_rgh
+only (SPEC-LIT 20.10): U carries a ddt term, is diagonally dominant, and is
+solved by PBiCGStab or PCG" (`T` for `T`); `-permissive` runs PBiCGStab with
+the diagonal preconditioner for `solver GAMG` and the diagonal preconditioner
+for `preconditioner GAMG`, the entry's tolerances kept. Before T20-VOF-07 such
+an entry failed at the first solve with `solve_gamg`'s internal-API message.
+In the library `VofControls::validate` and `VofThermal::validate` refuse a
+`u_solver` or `t_solver` naming GAMG: "vof: u_solver names GAMG as its
+{solver|preconditioner}; ofgpu-vof builds a GAMG hierarchy for p_rgh only
+(SPEC-LIT 20.10)". §20.8 and §20.9 add no solved equation (`mdot` is
+pointwise, Lee's latent heat is a source in `T`'s own equation), and §20.8's
+`p_rgh` dilatation source changes the right-hand side, not the matrix.
+
+**The driver.** With the backend on, `ofgpu-vof` prints after `Vof::new`
+"p_rgh: GAMG as the {solver|preconditioner of PCG|preconditioner of
+PBiCGStab} on a hierarchy of its own, re-gathered on the kept aggregation
+while the matrix moves (cacheAgglomeration {on|off}; SPEC-LIT 20.10, 141.8)",
+and after the phase-fraction bounds at the end `GamgBackend::summary()`. The
+per-step report is unchanged; its `in N iters` is GAMG cycles under `solver
+GAMG` and Krylov iterations under `preconditioner GAMG`.
+
+**The gates** (`tests/vof_gamg.rs`, both builds, the public API). Each runs
+one fixture four times from the same initial state, differing only in
+`p_rgh`'s controls: P is PCG + DIC, G `solver GAMG` (default cycle: Chebyshev,
+V(2,2)), Gp PCG + `preconditioner GAMG`, each at `1e-11`, relTol 0, maxIter
+2000, and R is PCG + DIC at `1e-13` (`1e-12` on G-B), maxIter 20000; `U` and
+`T` are solved at `1e-14`. The brief's inputs, P, G and Gp at `1e-9` and R at
+`1e-13` in every gate, are the first run below; the inputs moved, the bar did
+not. After the last step, with R as the reference: `e^U = max|U_X - U_R| /
+max|U_R|`, `e^p = max|p_X - p_R| / (max p_R - min p_R)`, `e^alpha =
+max|alpha_X - alpha_R|`, `e^T` as `e^p`. Row A (class P, f64): `e_G <= 10 e_P
++ roundoff_tol(1e-12)` and the same for Gp, per field - GAMG at the case's
+tolerance lands as close to the converged answer as PCG at the same tolerance
+does, to a factor of ten (a factor set without a measurement). Row D (both
+builds): every run completes, every field is finite, G and Gp build once and
+re-gather at least once. G-A: the open-tank dam break, 30 x 18 cells over
+0.25 x 0.15 m, water in `x < 0.05, y < 0.1`, water/air, `sigma` 0.0728,
+`c_alpha` 1, `p_rgh` 0 on the top, `dt` 2e-4, three correctors, 25 steps.
+G-B: Gate 87-W's sealed box (64 x 64, rho 1000/1, mu 0.1/0.01, `sigma` 0.05,
+`g` 0, `c_alpha` 0, the tanh interface at `y = 0.5`, the Marangoni model with
+`dsigma/dT` 2e-4 on `T = x`), `dt` 1e-4, two correctors, 40 steps, pinned; P
+is PCG + DIC, not Gate 87-W's PBiCGStab + diagonal, which is fragile to
+ulp-level wall values (docs/17 A176). G-C: G-A with the energy equation
+(water 300 K, air 320 K, the top 320 K) and a prescribed `nu_t` of 1e-5 m^2/s
+through `step_with_nut`. G-D: G-A with Merkle cavitation (`pSat` 1000 on the
+gauge `p_rgh`, `UInf` 1, `tInf` 1e-3, `Cc` 1e-7, `Cv` 2e-11, §20.8 T-P1's
+wiring values).
+
+**Measured** (2026-12-20; one card, shared with other projects' processes, so
+the times are indicative). f64, as gated:
+
+| gate | field | `e_P` | `e_G` | `e_Gp` | bar `10 e_P + 1e-12` |
+|---|---|---|---|---|---|
+| G-A | U | 1.7707e-10 | 5.8958e-10 | 1.6516e-10 | 1.7717e-9 |
+| G-A | p_rgh | 7.2752e-12 | 6.3865e-12 | 6.8147e-12 | 7.3752e-11 |
+| G-A | alpha | 1.0101e-12 | 1.1365e-12 | 4.0745e-13 | 1.1101e-11 |
+| G-B | U | 1.1991e-13 | 5.4785e-13 | 9.3028e-14 | 2.1991e-12 |
+| G-B | p_rgh | 2.0894e-14 | 1.3476e-13 | 9.5393e-14 | 1.2089e-12 |
+| G-B | alpha | 0 | 0 | 0 | 1.0000e-12 |
+| G-C | U | 1.9531e-10 | 4.8546e-10 | 1.7623e-10 | 1.9541e-9 |
+| G-C | p_rgh | 7.7199e-12 | 6.8410e-12 | 1.0783e-11 | 7.8199e-11 |
+| G-C | alpha | 1.1877e-12 | 9.1027e-13 | 6.0058e-13 | 1.2877e-11 |
+| G-C | T | 3.7086e-10 | 4.3775e-10 | 1.3332e-10 | 3.7096e-9 |
+| G-D | U | 1.7568e-10 | 4.5879e-10 | 2.6481e-10 | 1.7578e-9 |
+| G-D | p_rgh | 1.0814e-11 | 1.1950e-11 | 5.3330e-12 | 1.0914e-10 |
+| G-D | alpha | 3.2341e-13 | 1.0337e-12 | 1.6942e-13 | 4.2341e-12 |
+
+Every Row A holds, the nearest G-A's `e_G^U` at 0.33 of its bar and every
+other at 0.26 or less; `cargo test --release --test vof_gamg` is 4 passed, and a
+second run printed every line but the wall times identically. On G-B, R at
+1e-12 and P at 1e-11 land on one answer (`e_P` at round-off), so its bar is the
+`1e-12` term and its Row A says GAMG at 1e-11 lands within it. Every Row D
+holds in every gate: all four runs complete with finite fields, and G and Gp
+build once and re-gather 24 times (G-A, G-C, G-D) or 39 times (G-B). G-D
+cavitates: `max|mdot|` is 3.3560e-2 kg/(m^3 s) in all four runs (and under
+`single`).
+
+**The first run** (the coder's, at the brief's inputs: P, G and Gp at 1e-9, R at
+1e-13 in every gate; two runs, the same rows), f64:
+
+| gate | field | `e_P` | `e_G` | `e_Gp` | bar `10 e_P + 1e-12` |
+|---|---|---|---|---|---|
+| G-A | U | 1.4585e-8 | 4.4152e-8 | 8.2581e-8 | 1.4585e-7 |
+| G-A | p_rgh | 4.3888e-10 | 2.5814e-10 | 8.4012e-10 | 4.3898e-9 |
+| G-A | alpha | 1.0163e-10 | 7.0893e-11 | 1.0783e-10 | 1.0173e-9 |
+| G-B | U | 1.5183e-7 | 1.5184e-7 | 1.5183e-7 | 1.5183e-6 |
+| G-B | p_rgh | 1.9183e-8 | 1.9185e-8 | 1.9185e-8 | 1.9183e-7 |
+| G-B | alpha | 7.7716e-16 | 7.7716e-16 | 7.7716e-16 | 1.0078e-12 |
+| G-C | U | 1.5992e-8 | 4.1850e-8 | 6.4329e-8 | 1.5992e-7 |
+| G-C | p_rgh | 4.7115e-10 | 3.1106e-10 | **1.2049e-8, MISSED** | 4.7125e-9 |
+| G-C | alpha | 5.4511e-11 | 6.8431e-11 | 4.1461e-11 | 5.4611e-10 |
+| G-C | T | 3.7882e-8 | 2.5488e-8 | 1.3917e-8 | 3.7882e-7 |
+| G-D | U | 1.4735e-8 | 3.1194e-8 | 7.9621e-8 | 1.4735e-7 |
+| G-D | p_rgh | 5.1507e-10 | 1.2883e-9 | 8.4431e-10 | 5.1517e-9 |
+| G-D | alpha | 3.6783e-11 | 5.7624e-11 | 9.3536e-11 | 3.6883e-10 |
+
+There every Row A held but G-C's `e_Gp^p_rgh`, 1.2049e-8 against 10 e_P +
+1e-12 = 4.7125e-9, printed `[20.10] MISSED`, and the f64 test failed after its
+last row (3 passed, 1 failed). The supervisor's review probes (a temporary copy
+of the gate taking the tolerances from the environment, and a temporary print
+of every `p_rgh` solve in `step_impl`, both removed, `src/vof.rs` restored byte
+for byte; the logs in the review's scratch folder):
+
+- the energy equation alone left every U, `p_rgh` and alpha row of G-A
+  unchanged to the printed digit, and the eddy viscosity alone reproduced the
+  miss to every digit (1.2049150590715673e-8), so the miss was the `nu_t`
+  path's, not `T`'s;
+- at 1e-9 the third corrector began below the tolerance and did no iteration
+  in 8, 7 and 17 of G-A's 25 steps (P, G, Gp) and 7, 4 and 11 of the `nu_t`
+  tank's, and at 1e-11 in none; `e_P` did not follow the tolerance there -
+  G-C's `e_P^p_rgh` was 4.7115e-10 at 1e-9 and 6.5265e-10 at 1e-10, then
+  7.7199e-12 at 1e-11 and 5.2143e-13 at 1e-12 - so at 1e-9 it measured which
+  correctors happened to iterate;
+- with P, G and Gp at 1e-10, 1e-11 and 1e-12 every Row A of G-A, G-C and G-D
+  held (G-C's `e_Gp^p_rgh` 1.5256e-10, 1.0783e-11 and 7.9298e-13 against
+  6.5275e-9, 7.8199e-11 and 6.2143e-12);
+- G-B's `e_P`, `e_G` and `e_Gp` were equal to five digits (U 1.5183e-7,
+  `p_rgh` 1.9183e-8) at 1e-9 and again at 1e-11, so they measured R's distance
+  from all three. With R at 1e-12 it took 126.72 iterations a last corrector
+  (640.40 at 1e-13) and P landed 2.0894e-14 from it in `p_rgh`; with R at
+  1e-14 most of its solves stopped at maxIter 20000 (18102.70 a last
+  corrector) and it landed 2.0423e-1 (`p_rgh`) and 1.5008e-3 (U) from the
+  other three. PCG + DIC on this pinned system iterates past the residual it
+  reaches by convergence somewhere between 1e-12 and 1e-13, and its answer
+  moves with the iterations spent there. That is a REVIEW-LATER item (docs/17
+  B105): a sealed `ofgpu-vof` case given a `p_rgh` tolerance below that level
+  gets a moved answer and no warning.
+
+The misses came from the brief's premises that `e_P` at 1e-9 measures how
+close PCG lands at that tolerance and that R at 1e-13 is the converged answer
+on every fixture. As SPC-04 (`9228ab7`), TRB-04a (`8713cf8`) and VOF-05
+(`cb7507b`) did, the inputs moved and the bar did not: 1e-11 is the first
+decade at which every corrector of every run iterated in the two tanks the
+per-solve print covered (G-A and the `nu_t` tank, whose `p_rgh` rows are
+G-C's), with R two decades below it on the tanks and one on G-B, the tightest
+decade at which R converges there. Why the `nu_t`
+tank's Gp landed 25.6 `e_P` away at 1e-9 while the plain tank's did not was not
+isolated.
+
+The cost lines, f64 (the last-corrector count is the one `p_rgh` solve
+`VofPerformance` reports, as a mean over the steps; it is not a step's cost,
+which the earlier correctors dominate - the review's per-solve print gave, over
+G-A's 25 steps at 1e-11, first, second and third corrector totals of
+1396/1012/326 iterations for P, 1443/724/95 cycles for G and 359/249/72 for Gp,
+so the cost is the wall time; then GAMG's mean re-gather and its levels):
+
+| gate | P | G | Gp | R |
+|---|---|---|---|---|
+| G-A | 13.04 it, 1.68e-2 s | 3.80 cycles, 3.25e-2 s, re-gather 0.894 ms, levels 540/136/35 | 2.88 it, 1.43e-2 s, 0.814 ms | 35.04 it, 2.18e-2 s |
+| G-B | 102.53 it, 3.36e-2 s | 146.00 cycles, 2.10e-1 s, 2.632 ms, levels 4096/1024/257/67/17 | 21.35 it, 3.46e-2 s, 2.044 ms | 126.72 it, 3.74e-2 s |
+| G-C | 21.24 it, 1.87e-2 s | 5.40 cycles, 3.18e-2 s, 0.977 ms, levels 540/136/35 | 3.92 it, 1.53e-2 s, 0.872 ms | 36.72 it, 2.28e-2 s |
+| G-D | 12.72 it, 1.69e-2 s | 3.64 cycles, 3.14e-2 s, 0.893 ms, levels 540/135/34 | 2.76 it, 1.46e-2 s, 0.925 ms | 35.24 it, 2.21e-2 s |
+
+The second run's counts were identical and its wall times within 9 % per step
+(the re-gathers within 33 %). The first run's cost lines read 0.28 to 1.04
+last-corrector iterations on the tanks, where the third corrector began at the
+1e-9 tolerance. G-B's band-mean `U_x` (Gate 87-W's quantity) is 2.368658e-8
+m/s in all four runs, at either set of inputs.
+
+Under `single` every solve runs at the house single input (1e-6 in at most 100
+sweeps), so P and R are the same run (`e_P` is 0 on every field) and Row A is
+printed, not gated: `e_G` and `e_Gp` are U 7.2816e-5 / 5.3088e-5, p_rgh 4.2673e-6 /
+4.4253e-6, alpha 3.5763e-7 / 1.4878e-7 (G-A); U 5.1928e-5 / 3.4875e-5,
+p_rgh 6.7646e-6 / 6.6698e-6, alpha 1.5087e-7 / 2.1607e-7, T 6.8662e-5 /
+6.1033e-5 (G-C); U 7.4983e-5 / 5.2565e-5, p_rgh 6.3190e-7 / 9.7945e-7, alpha
+4.7684e-7 / 4.7684e-7 (G-D). Every Row D holds (1 build, 24 re-gathers; the
+G-C levels 540/136/34, the G-D levels 540/136/35), the last corrector's mean
+iterations are 0.00 in every run, and the wall time is 5.4e-3 to 6.5e-3 s per
+step in every run. G-B is ignored under `single` (Gate 87-W's fixture: the
+alpha Courant number overflows in f32, VAL-81, §112.3), so `cargo test
+--features single --test vof_gamg` is 3 passed, 1 ignored.
+
+**The library tests.** `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`
+(host): a `p_rgh` entry with `solver GAMG; smoother l1Jacobi; nPreSweeps 1;
+nPostSweeps 1; nCellsInCoarsestLevel 16; cacheAgglomeration no;` reaches the
+controls; `U` naming GAMG as either is refused by name and substituted under
+`-permissive` with its tolerances kept; the programmatic `u_solver`/`t_solver`
+refusals; `solvers/T/solver GAMG` refused through VOF-04's reader.
+`vof::tests::a_frozen_p_rgh_system_is_solved_by_gamg_as_close_to_the_converged_answer_as_by_pcg`
+(the last assembled system of each fixture after 5 steps, solved from zero
+with fresh kernels and workspaces or a fresh backend; f64): (i) the open tank
+at 30 x 18, `s = max|x_R|` 9.7900e2, `e_P` 1.4582e-5, `e_G` 2.4734e-6, `e_Gp`
+2.7186e-6 against the bar 1.4582e-4, in 60 PCG, 57 GAMG cycles, 16 PCG + GAMG
+and 77 reference iterations; (ii) a sealed 32 x 32 box with a disc of water
+(pinned, compared less the reference cell), `s` 8.1272e3, `e_P` 5.5842e-6,
+`e_G` 3.4073e-5, `e_Gp` 4.8254e-6 against 5.5843e-5, in 89, 112, 21 and 112.
+`vof::tests::the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves`
+(fixture (i), 5 steps x 3 correctors): PCG + DIC builds no backend and leaves
+`ws` without a hierarchy; `solver GAMG` with `cacheAgglomeration` on builds 1
+and re-gathers 4 (levels 540/135/35, 2.872 ms a build, 1.041 ms a re-gather),
+off builds 15 and re-gathers 0 (2.383 ms a build); `ws` never holds one. Under `single`
+(every solve at 1e-6 in at most 100 sweeps, so P and R are one run) the three
+pass: L-G2 prints (i) `e_G` 3.9673e-3 and `e_Gp` 3.1738e-3 (`s` 9.7900e2;
+49, 30, 12 and 49 iterations) and (ii) 3.4542e-2 and 1.8481e-2 (`s` 8.1271e3;
+73, 55, 15 and 73), every solve converged; L-G3 builds 1 and re-gathers 4 with
+the key on, 15 and 0 with it off.
+
+**Unchanged, by proof** (f64, the V0 binaries against these): `ofgpu-validate
+-sections 11,63` ROWS IDENTICAL 126 and `-sections 98` ROWS IDENTICAL 144
+through `tools/f64_identity.py` (98 exits 1 on the same 5 VER-15 FAIL lines
+before and after); the generated 60 x 36 dam break to 0.02 s at a fixed step
+and under `-maxCo 0.5`, `diff -r` empty, the logs differing on the timing and
+path lines only; the `[20.6]`, `[20.7]`, `[20.8]` and `[20.9]` lines of
+`tests/vof_ras.rs`, `tests/vof_energy.rs`, `tests/vof_phase_change.rs` and
+`tests/vof_stefan.rs` textually identical. No `cuda/` file changed.
+
+**Not claimed.** No speed-up: the re-gather is a host operation on every new
+matrix (§141.8) and was measured here on meshes of at most 4,096 cells only,
+where G took 1.7 to 6.2 times P's wall time per step in every f64 gate (G-B
+the most) and Gp 0.82 to 1.03 times, in both runs. No selector
+and no `-backend` flag. No K-cycle or FCG. No GAMG for `U`, `T` or any §20.8 or
+§20.9 quantity. VER-15's cost ladder (docs/17 B64) was not re-run.
 
 ---
 
@@ -2942,6 +4171,25 @@ k/eps/omega columns). A mixed row is a §13.4 error naming the patch, the
 offending pair, and the consistent completions; `-permissive` substitutes the
 row implied by the NUT choice and says so.
 
+*Three more fields (2026-12-19, T20-TRB-02a).* The JSONC reader states
+`nuTilda`, `gamma` and `ReThetat` beside the four (`initial.<f>` and a
+`patches[]` key of the same name). A wall rule that does not state one takes a
+preset that does not vary with the treatment: `nuTilda` `fixedValue 0`
+(Spalart & Allmaras 1994, §56.7 - SA has no wall function on `nu~`), `gamma`
+and `ReThetat` `zeroGradient` (Langtry & Menter 2009). A non-wall rule must
+state each field the case gives an `initial` value for, and a constraint rule
+(`empty`, `symmetry`, `wedge`) refuses the keys, both with the texts the four
+already use. The three take no part in the consistency contract above: its row
+is `nut`/`k`/`epsilon`/`omega`, and none of the three has a wall-function
+column.
+
+*(2026-12-20, T20-TRB-04c)* The table above is the RAS one. Under the JSONC
+reader's `"kind": "LES"` a wall rule's `nut` takes §30.1's row instead
+(`standard`/`spalding` -> `wernerWengleWallFunction`, `lowRe` ->
+`nutLowReWallFunction`, `rough` refused), with the same precedence; a JSONC rule
+can name `wernerWengleWallFunction` itself. A hybrid (§57) keeps this table.
+§162.7.
+
 ### 29.2 Rough walls — completing §15.3
 
 §15.3 already specifies the Cebeci-Bradshaw downshift dB(Ks+, Cs). The
@@ -3052,12 +4300,25 @@ Selection: the `wallTreatment` rows of §29.1 apply to RAS; under
 `lowRe -> resolved (nu_t,w = 0)`, and `rough` is a §13.4 error naming the
 two (a rough LES wall model is future work, not an alias).
 
+*(2026-12-20, T20-TRB-04c)* The mapping above now holds in the JSONC route:
+under `"kind": "LES"` a wall rule that states no `nut` lowers to this row
+(before, `standard`/`spalding` lowered to §29.1's RAS `nut` and ran with no wall
+model), `rough` is refused (R-L1), and a wall model with no `initial.nut` is
+refused (R-L3). `wernerWengleWallFunction` under a RAS model is refused (R-W1).
+§162.7.
+
 ### 30.2 Turbulence selection in the coupled solvers
 
 *DESIGN.* The standalone drivers already dispatch on `RAS { model ...; }` /
 `simulationType`; the coupled solvers construct k-epsilon
 directly, so a case asking for SST or LES silently gets k-epsilon - the
-exact substitution class §13.4 forbids. The fix is one trait:
+exact substitution class §13.4 forbids. (2026-12-18, T20-TRB-01: `ofgpu-plume`
+did not dispatch either. It now selects through the registry, builds
+kEpsilon, RNGkEpsilon and realizableKE — the last only without gravity,
+§40.5 — refuses every other model by name with the driver that runs it, and
+refuses `simulationType laminar` and `turbulence off`, which its loops have no
+frozen-closure path for. `ofgpu-datacentre` runs kEpsilon by format and
+refuses a top-level `turbulence` key by name.) The fix is one trait:
 
 ```
 CoupledTurbulence
@@ -3078,10 +4339,20 @@ by the registry from the case. Requirements that come with it:
   Smagorinsky and WALE are algebraic - no transport equation, so no G_b
   term, and the buoyant force still acts through the resolved momentum
   equation. State this in the model docs rather than inventing a term.
+  *(2026-12-19, T20-TRB-04b)* LES `kEqn` (§162.4) does transport a subgrid
+  energy, and it too takes no G_b: its `k` equation has shear production,
+  compression and dissipation only, the buoyant force acting through the
+  resolved momentum equation as for the algebraic models; a subgrid G_b is
+  not claimed (§162.6).
 - An LES in the coupled solvers uses the §16 delta machinery, with van
   Driest damping fed by the wall distance where the delta spec asks for it.
 - `simulationType LES` with a `RAS { model ...; }` block present (or vice
   versa) is a §13.4 error naming the conflict.
+- A steady pure LES (an algebraic or Deardorff subgrid model under a
+  `steadyState` or `localEuler` ddt) is a §13.4 error naming
+  `ddtSchemes/default`, the LES counterpart of §57.10's guard 1: a steady
+  solve has no time in which to resolve the eddies an LES leaves unmodelled
+  (2026-12-18, T20-TRB-01).
 
 ### 30.3 What must hold
 
@@ -3840,7 +5111,10 @@ and three input variants of it through the whole `ofgpu-lowmach` driver at
 40 000-iteration record digit for digit), reads the written fields back, and
 decomposes the realised friction factor as an exact identity. Three tests,
 each printing every number before it asserts:
-`val41_probe_the_shipped_leg_decomposes_and_its_seam_is_a_wall`,
+`val41_probe_the_shipped_leg_decomposes_and_its_seam_is_a_wall` (since
+T20-TRB-01 `val41_probe_the_shipped_leg_is_seam_free_since_trb01`, with the
+SEAM record, beside the fast, not-ignored
+`val41_the_shipped_leg_and_its_seam_free_variant_solve_the_same_fields`),
 `val41_probe_a_seam_that_is_not_a_wall_closes_half_of_it`,
 `val41_probe_the_first_cell_y_plus_sweep_with_the_seam_not_a_wall`, run as
 `cargo test --release --bin ofgpu-lowmach val41_probe -- --ignored
@@ -3889,6 +5163,30 @@ decision, and this addendum measures without either:
   rows). Whether the seam faces also receive a `nu_t` wall value (the `nut`
   set is flagged by the same `faces_where`) was not measured separately. The resolved leg (`nutLowRe`, no epsilon pin) is
   not affected by this path.
+
+**Option (a) is built** (2026-12-18, T20-TRB-01, the user's decision taken by recommendation):
+`faces_where` and `thermal_walls` skip every patch whose kind `topology_override` overrides — cyclic, and
+also empty, processor, wedge and symmetry — before reading its entry (§15.5's "the topology decides
+first"); `WallFaces::from_case` and every other caller get it through those two functions. The shipped leg
+now equals the SEAM leg bit for bit: `val41_the_shipped_leg_and_its_seam_free_variant_solve_the_same_fields`
+compares U, p, k, epsilon, nut and T after 100 iterations to the bit (before the fix its first difference
+was cell 0: `epsilon` 3.52679 against 5.10452, `U` 3.14891 against 3.1035). `ofgpu-lowmach
+cases/channelPeriodicFluxWF.jsonc -iters 40000 -check 5000`, before → after: `T_w` 317.497 → 316.396 K,
+`T_b` 293.251 → 293.329 K, ΔT 24.2454 → 23.0664 K, `U_b` 5.39407 → 5.13648 m/s, Re 28 768 → 27 395, `Nu`
+64.4894 → **67.8038**, y+ 56.88/57.77/58.57 → 59.93 (uniform: the flow is streamwise-invariant), thermostat
+−3.20056 W against 3.2 W (−5.57e-4 W) → −3.2 W (4.67e-8 W), measured `f` 0.0171402 → 0.0204168, Gnielinski
+at the pipe `f` −5.9 % → **+2.7 %**, Dittus–Boelter −12.9 % → **−4.7 %**, Reynolds analogy +34.3 % →
++23.2 % (still OPEN) — the seam-free readout above, digit for digit. `cases/channelPeriodicWF.jsonc
+-iters 3000 -check 3000 -heaterPower -6`, before → after: y+ (wallHot) 40.138/41.791/43.636 →
+41.952/43.172/44.393, total wall heat 6.00374 → 6.00389 W, `T_b` 314.255 → 316.056 K, `U_b` 3.53192 →
+3.35838 m/s, `Nu` 23.2958 → 24.2216 (Gnielinski −18.6 % → −11.8 %, Dittus–Boelter −23.1 % → −16.8 %,
+Reynolds analogy +34.8 % → +20.1 %). The printed `|U|` residual of both cases rises once the flow is
+streamwise-invariant (FluxWF 2.4e-8 → 0.20 from iteration 10 000 on, with every printed field frozen and
+`contErr` 2.9e-14; WF 4.9e-8 → 1.1e-3, flat from iteration 1000 while `contErr` falls to 2.4e-14 by 6000):
+a residual normalised by a vanishing denominator, reported and not tuned. A 6000-iteration rerun of the WF
+case leaves `U_b` and the y+ unchanged and moves `T_b` +0.033 K and the wall heat to 6.0000 W, so its
+3000-iteration readout's energy equation is still settling, as it was before the fix. The record above
+stays as written; it is the pre-fix record.
 
 No citation beyond Launder & Spalding and Kader, both already carried by
 §6.4.
@@ -10814,6 +12112,18 @@ override of `nu_t` is wanted it belongs on `nut` - which SA *computes* rather
 than solves - and the existing `NutkWallFunction` triple applies unchanged
 through `WallData::update_nut`.
 
+**Amended 2026-12-19 (T20-TRB-02a, docs/17 A154).** The last sentence holds
+only where a `k` exists: SA's `correct_nut` never calls `update_nut`, so a
+`nutkWallFunction`, `nutUWallFunction` or rough `nut` under SA would keep the
+first cell's `nu_t` on the wall face (`turbNutBoundary`). All three drivers
+that build SA refuse it by name - `ofgpu-lowmach`, `ofgpu-buoyant` and
+`ofgpu-sa` through `field_setup::refuse_sa_nut_wall_functions` (accepted:
+`field_setup::SA_NUT_TYPES`, `nutLowReWallFunction` the one wall type), and
+`ofgpu-compressible` by its own `check_nut_bcs`. The JSONC reader's wall preset
+for `nuTilda` is `fixedValue 0` whatever `wallTreatment` says (§29.1), and
+`wallTreatment lowRe` is valid under SA (`LOW_RE_VALID`, §32's second finding):
+SA integrates to the wall with `nu~ = 0` there.
+
 **The far-field value, and the two numbers the TMR publishes.** The TMR states
 `nu~_farfield = 3 nu_inf to 5 nu_inf`, and - this is the useful part -
 states what that means for the eddy viscosity: `nu_t/nu` between
@@ -10880,6 +12190,11 @@ instead of two, and it is where SA and its SA-background hybrids are reachable
 (`common::driver_for` says so, and a case naming another model is refused
 there by name pointing at the binary that does build it).
 
+*Note, 2026-12-19 (T20-TRB-02a).* With gravity `(0 0 0)` the refusal above
+does not fire, and both coupled drivers now read, seed and write `nuTilda`
+(§58.1), so an incompressible SA run goes through `ofgpu-lowmach` (either
+format) or `ofgpu-buoyant` too; `common::driver_for` names all three.
+
 `blockgen::write_case` now writes `0/nuTilda` with this section's own boundary
 table, `divSchemes/div(phi,nuTilda)`, `solvers/nuTilda` and
 `relaxationFactors/equations/nuTilda`, so
@@ -10887,6 +12202,10 @@ table, `divSchemes/div(phi,nuTilda)`, `solvers/nuTilda` and
 `divSchemes { default none; }` makes a missing entry a S13.4 error, which is
 the reader looking for the right key and finding nothing - correct, and
 useless. The seed is `3 nu`, the low end of the TMR's own far-field range.
+
+*Note, 2026-12-19 (T20-TRB-02a, docs/17 A154).* The generated case composes
+with `ofgpu-sa` under `-wallModel lowRe`; the standard row's `nutkWallFunction`
+is refused under SA (R4, §56.7).
 
 ### 56.9 Determinism
 
@@ -10993,6 +12312,11 @@ S58.4's pair tests are two such runs differing in one dictionary line and
 compared on everything they wrote. That is a statement about the plumbing -
 the case reader, the model and the writer - and it is a different statement
 from the two above.
+
+*Note, 2026-12-19 (T20-TRB-02a, docs/17 A154):* the generated case composes
+with `ofgpu-sa` under `-wallModel lowRe`; the standard row's `nutkWallFunction`
+is refused under SA (R4, §56.7), and the pair tests' channel is generated
+standard and rewritten to `nutLowReWallFunction` on every wall.
 
 **Amended by docs/17 VAL-34 (§144.5).** The TMR's 2DZP *validation* case now
 runs, incompressible, on the flat-plate harness of §144.2: Gate 132-Z holds
@@ -11530,6 +12854,13 @@ setting and the alternatives.
    implementation that ignored it would be a S13.4 violation in itself.** The
    blending function is NOT implemented; the refusal names it as what a case
    that genuinely wants an upwind-biased RANS region would need.
+   *Note, 2026-12-19 (T20-TRB-02b, docs/17 A155).* On a JSONC case guard 2
+   reads `numerics.div` `div(phi,U)` as the momentum equation resolves it
+   (`LoweredCase::div_for`: the named entry, else `default`, else upwind),
+   carried as `CaseControls::json_u_conv`; the dictionary route still reads
+   `divSchemes`. Before this a JSONC hybrid was judged on the empty
+   `fvSchemes` it lowers to, so it was refused as `Upwind` whatever it stated.
+   No JSONC hybrid run is claimed.
 4. **`cubeRootVol` as the DES filter width.** Refused, naming `maxDeltaxyz`.
    `C_DES = 0.65` is calibrated with `Delta = h_max` (Shur et al. 1999); on an
    anisotropic mesh `V^(1/3)` is smaller than `h_max` by the cell aspect ratio,
@@ -11689,6 +13020,28 @@ dissipation rate and overloading the accessor to say it is would be the same
 mistake `models/mod.rs` already argues against at length. **Two accessors that
 mean two different things, and both honest** - the design note's own
 recommendation, followed.
+
+**The coupled drivers read the list (2026-12-19, T20-TRB-02a).** Until this
+date `ofgpu-lowmach` and `ofgpu-buoyant` required, read and uploaded only `k`
+and `dissipation_field()`, so a gravity-free SA, `kOmegaSSTLM` or
+`kOmegaSSTGamma` run passed `build_coupled` and kept `nuTilda`, `gamma` and
+`ReThetat` at the zeros the models allocate - SA never produced an eddy
+viscosity and the transition models sat in §90.5's absorbing `gamma = 0`,
+with nothing reported. Both drivers now require and upload exactly
+`transported_fields()` (for every model whose list is `k` and its dissipation
+field, the same list as before), match the extra fields onto the model by
+name, and write them back with the case's own patch types. The `0/` route
+refuses a missing file with the existing "has no <field> field" text. The
+JSONC format states the three as `initial.nuTilda`, `initial.gamma` and
+`initial.ReThetat` with a `patches[]` key of the same name (§29.1's presets);
+`ofgpu-lowmach` refuses a transported field the case does not state by name,
+because there is no case-independent start value: `nu~ = 3 nu` to `5 nu`
+(Spalart & Rumsey 2007), `gamma = 1` (Langtry & Menter 2009), `ReThetat` from
+`Tu` through `models::transition::re_thetat_inlet` (§89.2). A field stated but
+not transported is accepted silently, as `omega` beside `kEpsilon` always was.
+SA keeps `WallFaces::none` in both drivers: it reads no `constrained_cells`
+and never calls `update_nut`, and a k-based `nut` wall function is refused
+under it (§56.7).
 
 **The seventh instance of the S13.4.1 failure, found here.**
 `io::case::dissipation_from_model` decides which `fvSchemes`/`fvSolution`
@@ -11884,7 +13237,7 @@ name Langtry & Menter (2009), Menter et al. (2015) and the specific way
 | `RasModel::transported_fields()` | `[]`, `["k","epsilon"]`, `["k","omega"]`, `["nuTilda"]` per model; `dissipation_field()` unchanged and `None` for SA |
 | the twenty-nine pairs | each DIFFERENT, each failing by name |
 | pair 29's second half | `nuTilda` must NOT differ - `c_v1` does not appear in the `nu~` equation |
-| `ofgpu-generate-mesh` + `ofgpu-sa` | compose: a generated case runs Spalart-Allmaras with no hand-written file |
+| `ofgpu-generate-mesh` + `ofgpu-sa` | compose: a generated case runs Spalart-Allmaras with no hand-written file. *Note, 2026-12-19 (T20-TRB-02a, docs/17 A154):* under `-wallModel lowRe`; the standard row's `nutkWallFunction` is refused under SA (R4, §56.7) |
 | the refusals | each fires, each names the setting and the menu |
 | S6.1, S6.2, S6.3, S33, S40, S41 outputs | **unchanged, bit for bit**, on a case that names none of this |
 
@@ -21268,9 +22621,12 @@ sub-cycle count it then loops over on the host. This is the one thing a graph
 structurally cannot hold: it would record whatever count the capture happened
 to see and replay that count for ever, on every flux field. Everything else in
 the step — the momentum predictor, the pressure correctors — is capturable and
-is gated through `momentum.rs` and `solver.rs`. **Alternative:** a *prescribed*
-`nAlphaSubCycles` from the case rather than one derived from the flux, which
-removes the read-back. Not implemented.
+is gated through `momentum.rs` and `solver.rs`. A *prescribed*
+`nAlphaSubCycles` is now read (T20-VOF-01, §20.2), but the step still
+downloads the alpha Courant number, to guard the prescribed count against
+`maxAlphaCo` and to drive the adaptive step, so the read-back and the refusal
+stand. **Alternative:** drop the download under a prescribed count with a
+fixed step.
 
 **(b) `PCG` and `DIC` — a correctness check that lands on the host.**
 `solver::solve` verifies that the matrix really is symmetric before running
@@ -23162,7 +24518,8 @@ compare:
 * Inside `correct_inner`, every §86 line is inside `if let Some(rho)` or a
   `match` whose `None` arm is the line that was there before.
 * Inside `assemble_after_diffusivity`, `mass: None` reaches `self.ddt.add(...)`
-  and skips one `fvm_sp`, which is that function unchanged.
+  for every scheme but `CrankNicolson` — whose ddt the solve adds after the
+  fold (§13.1) — and skips one `fvm_sp`, which is that function unchanged.
 
 The one part of that argument a typo could break silently is the delegation
 itself — a `correct` that had quietly acquired a density would still run and
@@ -23182,6 +24539,7 @@ two published numbers on a tree that contains all of §86.
 | `-speciesEquation` anything else | **Refused by name**, quoting what was given and naming both values that work. |
 | a case key naming the species equation | **Not read, and none exists.** §86 is selected on the command line, beside the other legs the recorded run measured and compared. A case key would have to default to `Y` for the same reason the flag does, so it would buy reachability this already has. **Alternative: `-speciesEquation rhoY`.** Recorded here rather than left to be discovered. |
 | `ddtSchemes` naming `localEuler`, with `rhoY` | **Refused by name.** The local step (§13.2) is a per-cell preconditioner wearing a time derivative's clothes; `d(rho Y)/dt` with a different `dt` in every cell conserves nothing, and (86.4) would be a statement about the preconditioner. **Alternatives named in the message: `Euler`, `backward`, `steadyState`.** |
+| `ddtSchemes` naming `CrankNicolson`, with `rhoY` | **Refused by name** (**was silent**: the Euler row with no theta weighting). The mass-weighted ddt (86.3) is assembled with the spatial terms, and the theta weighting of §13.1 is implemented only on the volumetric equation. **Alternatives named in the message: `Euler`, `backward`, `steadyState`.** |
 | `ddtSchemes` naming `steadyState`, with `rhoY` | Honoured, and the `ddt` half of (86.4) is identically zero — the same no-op it is for the constant-density equation. |
 | `bounded Gauss ...` on `div(phi,Y_i)`, with `rhoY` | **Honoured, and its cost is measurable.** It is what the recorded case named, and refusing it would refuse the configuration that was measured. What it costs is (86.6)'s `sum_c Y_P R_P`, beside the budget it explains. **Alternative, on the line above it: the unbounded scheme, which closes (86.5).** |
 | a scalar transported OUTSIDE §19's closure by its own `ScalarTransport`, with `rhoY` | **Left volumetric, deliberately.** Such a scalar's source is `omega/rho`-shaped — the non-conservative form — and moving it would be a second unmeasured change on top of the one this section measures. Named here so it is on the record. |
@@ -23601,13 +24959,16 @@ same way; this one was found by looking for it, because §39 had happened.
 | 10 | `sigma` never goes negative, and the count of clipped cells is readable | `marSigmaFloor`, `Vof::marangoni_clipped_cells` |
 | 11 | (87.4) reaches the momentum matrix, with the sign (87.3) gives, and moves fluid of the right order | `the_marangoni_source_reaches_the_momentum_equation_and_drives_flow` |
 | 12 | nothing added here scatters or uses an f64 atomic | four elementwise kernels and one gather that was already there |
+| 13 | the TRANSPORTED `T` of §20.7 drives the force as a prescribed `T` of the same values does: Gate 87-W's fixture with `T = x` between `fixedValue` 0 and 1 moves the interface at the prescribed run's band-mean velocity to `1e-6` | `the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does` |
 
 ### 87.7 §13.4 contract — what is refused, and by what name
 
 | entry | verdict |
 |---|---|
 | `constant/transportProperties: sigma` | honoured, unchanged: it is `sigma0` |
-| `constant/transportProperties: dSigmaDT` | **REFUSED BY NAME.** The model is real and is reached through `Vof::set_marangoni`, but the case-file route needs a `0/T` field the two-phase reader does not read and an energy equation §87.10 does not ship. Refusing is the §13.4 contract; silently ignoring an entry that names a physical coefficient is what §13.4 exists to stop |
+| `constant/transportProperties: dSigmaDT` | **honoured with the energy equation of §20.7** (T20-VOF-04): with a `T` in the start-time directory a non-zero value turns the model on with `sigma0 = sigma` and the transported `T` as its driving field, and 0 is no model. **REFUSED BY NAME** without `T`, naming §20.7 and `0/T`: there is no temperature for it to multiply |
+| `constant/transportProperties: T0` | honoured with `dSigmaDT` (§20.7): the temperature at which `sigma` is stated, REQUIRED with a non-zero `dSigmaDT` (`Error::Config` naming `T0`, `dSigmaDT` and §20.7) |
+| `constant/transportProperties: sigmaMin` | honoured with `dSigmaDT` (§20.7): §87.2's floor, default 0 |
 | `constant/transportProperties: viscosityModel` | refused by name already, §38 and §20.3 |
 | a non-linear `sigma(T)` | not implemented. It is one kernel (`marSigmaFromT`) and nothing else, and (87.1) is what Gate 87-D's closed form assumes |
 | surfactant-driven Marangoni | **REFUSED.** It needs the surfactant concentration transported *on* the moving interface — a PDE on a codimension-1, moving, topology-changing set. On an unstructured VOF mesh that is either a diffuse `Gamma` with interface-localised sources or genuine interface reconstruction, and the second wants a scatter. Thermal Marangoni ships; surfactant Marangoni does not, and saying so is better than a term nobody can trust |
@@ -23773,17 +25134,17 @@ closed-form surface integral on two geometries, one to `6e-9` and one to
 **exactly** zero in a pure phase; and that a case which does not ask for it is
 bit-for-bit unaffected.
 
-**Not claimed: a migration velocity.** §87 has no energy equation, so `T` is
-prescribed, and a prescribed `T` is exact only in the `Ma -> 0`, `beta = 1`
-corner of (87.8). The two-phase energy equation is
-`d(rho cp T)/dt + div(rho cp phi, T) - laplacian(k_th, T) = 0` with `alpha`-
-mixed coefficients — one more scalar transport of the shape
-`RasCore::assemble_transport` already assembles, with two real hazards: the
-mixture `rho cp` must be differenced from the **same limited alpha fluxes** as
-§20.3's `rho_phi` or the interface manufactures energy, and `k_1/k_2 ~ 20` for
-a gas–liquid pair makes the laplacian coefficient jump harder than the passive
-scalar `scalar_transport.rs` was written for. That is the next unit of work
-here, and Gate 87-D is what it should be gated on.
+**Not claimed: a migration velocity.** Since T20-VOF-04 `T` can be
+TRANSPORTED (§20.7: `d(rho_cp T)/dt + div(rho_cp_phi, T) - div(kth_f grad T)
+= 0` with `rho_cp_phi` from the same limited alpha fluxes as §20.3's
+`rho_phi`), and §87.6 row 13 shows the transported `T` drives the force as a
+prescribed one of the same values does. No migration-velocity gate has been
+run with it: Gates 87-D (Young, Goldstein & Block's terminal velocity, (87.8))
+and 87-E (Ma & Bothe's `U/U_YGB` against `Ma`) both remain NOT RUN; each needs
+a drop, a far-field gradient and a run to a terminal velocity.
+The face conductivity is the linear mean, so a `k_1/k_2 ~ 20` gas–liquid
+jump is smeared over the interface cells (the harmonic mean is not
+implemented).
 
 **Not claimed: that the split of §87.4 leaks no spurious normal component.**
 The design note asks for a static-drop spurious-current check at uniform
@@ -23793,10 +25154,12 @@ varying along a static interface, spurious currents compared against the same
 case at `d sigma/dT = 0` — is not run. Gate 87-C bounds the error in the force
 that drives them, which is a different statement and a weaker one.
 
-**Not claimed: a case-file route.** `dSigmaDT` in `transportProperties` is
-refused by name (§87.7). The model is reachable only from Rust, through
-`Vof::set_marangoni` and `Vof::marangoni_temperature_mut`, and that is stated
-so that nobody reads §87 as shipping a solver option it does not ship.
+**Claimed since T20-VOF-04: a case-file route, with the energy equation.**
+`dSigmaDT` (with `T0` and `sigmaMin`) is read when the start-time directory
+has a `T` and turns the model on with the transported `T` as its driving field
+(§87.7, §20.7); without `T` it is still refused by name. A prescribed `T`
+remains reachable only from Rust, through `Vof::set_marangoni` and
+`Vof::marangoni_temperature_mut`.
 
 ---
 
@@ -24438,6 +25801,19 @@ number is not solved on paper, is
 `models::transition::re_thetat_inlet(Tu_percent)`, which is (88.9) at
 `lambda = 0` and is pinned against the TMR's farfield correlation by a test.
 
+**The coupled drivers (2026-12-19, T20-TRB-02a).** `ofgpu-lowmach` (both
+formats) and `ofgpu-buoyant` (`0/`) read `gamma` and `ReThetat` and upload them
+onto the attached model (§58.1), and `CoupledKOmegaSst::initialise` calls the
+new `KOmegaSst::initialise_transition` - `LangtryMenter::initialise` or
+`MenterGamma::initialise`, the bound and the boundary evaluation - before
+`KOmegaSst::initialise`, the order the harness (`validate_gates/t3a.rs`) uses
+by hand. `KOmegaSst::initialise` itself is unchanged, so every harness, capture
+and validate path that builds `KOmegaSst` directly is too. Both are written
+dimensionless. The drivers' banner, `common::report_gamma_range`, now takes
+the model: an LM run prints
+`transition: kOmegaSSTLM (SPEC-LIT 89), initial gamma in [lo, hi]`, without
+§90's Galilean-invariance claim, which §90.7 measured LM2009 not to have.
+
 ### 89.2 What is read, and from where
 
 Two records, because they come from two files.
@@ -24463,6 +25839,19 @@ This forced one addition outside §88: `CaseControls` now carries
 already carried `schemes`. An equation `read_case_controls` knows nothing
 about needs `solvers/<its own name>`, and reaching for the nearest slot that
 already exists is how this defect keeps recurring.
+
+*Note, 2026-12-19 (T20-TRB-02b).* A JSONC case has neither dictionary, so on
+that route `lm_controls` found nothing and the selection carried `k`'s solver
+and relaxation and `DivEntry::UPWIND` convection (bounded first-order upwind,
+the empty `fvSchemes`' answer) rather than `k`'s entry, whatever `numerics`
+said. The path could
+not run until T20-TRB-02a seeded `gamma` (it sat at 0). `ofgpu-lowmach` now
+calls `common::apply_jsonc_transition_controls` after the selection on a JSONC
+case: `gamma` and `ReThetat` take `numerics.solvers`, `numerics.relaxation`
+and `numerics.div` entries by their own names, with `k`'s solver, relaxation
+and convection entry (`TurbulenceControls::k_conv`) as the fallback. The
+dictionary route and `ofgpu-buoyant` (dictionary only) are unchanged. A defect
+fix of this documented contract, not a numerics option.
 
 ### 89.3 The refusal list, and what moved
 
@@ -25380,6 +26769,12 @@ starting state; a file of zeros is not refused, because `gamma = 0` is a
 stable state rather than a broken one, and §90.5's banner is what makes
 it visible.
 
+**The coupled drivers (2026-12-19, T20-TRB-02a).** §89.1's note holds for this
+model with one field fewer: the drivers read and upload `gamma`,
+`CoupledKOmegaSst::initialise` bounds it through `MenterGamma::initialise`
+before `KOmegaSst::initialise`, and the banner keeps its line byte for byte,
+`... | Galilean invariant (Gate 90-G)`.
+
 ### 91.2 What is read, and from where
 
 Two records, because they come from two files — §89.2's split, kept:
@@ -25396,6 +26791,12 @@ through any slot `TurbulenceControls` already owns, which is the defect
 that made `LmControls` necessary and would make all three inert here.
 Where the case writes no entry of its own, the fallback is `k`'s — the
 closest bounded scalar in the run, for the reason §89.2 gives.
+
+*Note, 2026-12-19 (T20-TRB-02b).* On a JSONC case the three entries come from
+`numerics` by `gamma`'s own name, `k`'s as the fallback, through the same
+`common::apply_jsonc_transition_controls` call §89.2's note describes; before
+it, the empty `fvSchemes` made the convection `DivEntry::UPWIND` (bounded
+upwind) whatever `numerics` said.
 
 ### 91.3 The refusal list, and what moved
 
@@ -33420,7 +34821,9 @@ then: `ofgpu-lowmach` still called `Energy::advance_time_step` and
 `GasState::advance_time_levels` on every transient step (§105.17 has since
 moved both, with `T`'s own rotation, to the second step on), `ofgpu-plume`
 has no such call (its equations are Euler), and no library loop, kernel or
-solver control moved.
+solver control moved. The RAS models and `ScalarTransport` follow the same rule
+inside their own `correct`: the counter reads 0 during the first call after
+construction or `initialise` (§13.3, T20-TS-01 and T20-TS-02).
 
 Gate 105-D is `ofgpu-lowmach`'s test
 `gate_105d_backward_starts_from_the_euler_row_and_the_stroke_is_second_order`:
@@ -34906,7 +36309,7 @@ eight-decade solves). Its probe `gate_95a_probe_how_far_eight_decades_lands_from
 `#[cfg(not(feature = "single"))]` and a plain `#[ignore]` measurement, and moves neither count.
 
 Every other test in the failed and did-not-finish columns now carries
-`#[cfg_attr(feature = "single", ignore = "fails at f32: SPEC-LIT 112.3")]`: **254** library
+`#[cfg_attr(feature = "single", ignore = "fails at f32: SPEC-LIT 112.3")]`: **255** library
 tests and **9** binary tests. (F32-17 left 191; the 192nd is CHR-24's `io::case_rad::tests::field_file_lowers_and_refuses`, first compiled under single at lane M's W10 merge with main: it asserts the read emissivity 0.8 exactly, and the single build's reader gives 0.800000011920929, an exact-value test kept by F32-16's rule. VAL-81 (below) added 62 library and 2 binary tests, failures that no unit had run under the feature before.) So the second invocation of the house command reports
 1577 passed, 0 failed, 442 ignored for the library (1085 s; the 1577th is the counting
 test below) and 259 passed, 13 ignored for the binaries (0 failed unless the schema
@@ -34917,7 +36320,7 @@ does nothing without the feature: the f64 lists and results are the ones above.
 and holds them to the two bold numbers in this paragraph (it is itself one more library
 test, so the f64 build now lists 2020 and passes 2010). The library count was 432 when this
 paragraph was measured; a later section that adds such a test moves the bold number and says so
-where the test is described - §109.3 added six, §109.5 four, §109.6 four, §109.8 one, §95.11 four, §98 seven, §100 fifteen, §98.8 two, §100.12 seven, §100.13 three, §120.1 one, F32-16 (below) took 186 away, F32-17 (below) took 112 more, and VAL-81 (below) added 62; the merge of lane G's W8 into lane M (2026-10-19) was recounted by this test and moved neither number, because F32-15 (§118.15) runs its four tests as `tests/f32_unfinished.rs` and changes no attribute. The binary count was 13 when this paragraph was measured; §105.16 added one (Gate
+where the test is described - §109.3 added six, §109.5 four, §109.6 four, §109.8 one, §95.11 four, §98 seven, §100 fifteen, §98.8 two, §100.12 seven, §100.13 three, §120.1 one, F32-16 (below) took 186 away, F32-17 (below) took 112 more, VAL-81 (below) added 62, and §20.7 (T20-VOF-04) one (Gate 87-W's fixture with the transported `T`, `the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does`, the attribute Gate 87-W's own test carries for VAL-81, on the same fixture; not run under `single`); the merge of lane G's W8 into lane M (2026-10-19) was recounted by this test and moved neither number, because F32-15 (§118.15) runs its four tests as `tests/f32_unfinished.rs` and changes no attribute. The binary count was 13 when this paragraph was measured; §105.16 added one (Gate
 105-D's `ofgpu-lowmach` test), §105.17 one (Gate 105-E's), §105.18 one (the `backward`
 stroke's regression test) and §144.3 one (`ofgpu-validate`'s 10:1 cantilever mesh test, which first compiled under
 the feature there: its cubic-cell volume misses its `1e-6` relative bar by the f32 rounding of the points, `1.6e-5`). F32-17 (below) took eleven away and added one (`ofgpu-compressible`'s `every_knob_changes_the_run`). VAL-81 (below) added two (`ofgpu-buoyant`'s `buoyant_s2s_parallel_plates` and `ofgpu-compressible`'s `a_dust_sst_vent_case_hands_over`).
@@ -35181,6 +36584,14 @@ ignored. The binaries pass 518 of 582, with 3 failing (the two rigid-body tests 
 and 61 ignored. VAL-81's gate asks for a stated f32 posture for every new test and gate. It holds: every test target
 has run under the feature, each failure has a posture or is named above, and §112.4 has a row for every
 `ofgpu-validate` section, 1 to 95.
+
+*(2026-12-20, T18-TEST-01)* The schema race named above is closed. Every test that regenerates a shipped file
+(`docs/schema/case-1.json`, `cht-1.json`, `dc-1.json`, `bc-catalogue-1.json` and
+`gui/shared/src/bcCatalogue.data.ts`) writes a sibling temporary file and renames it over the target through
+`io::write_atomically`, so a drift test running beside it reads the old file or the new one, never an empty or
+partial one. Measured: a reader making 10 000 reads during 200 plain rewrites saw 31, 40 and 34 empty and 0 partial
+files in three runs; through `write_atomically` it saw none (`io::write_atomically_tests`). The schema write and
+drift tests no longer need to run alone.
 
 ### 112.4 `ofgpu-validate` at f32, section by section
 
@@ -38212,6 +39623,37 @@ or of the bound, falls below it. A sweep of `c` on the fixture gave these result
 The default is now `c = 0.8`. It is DESIGN: the value where `m_edge` is closest to 1. The same
 `c` holds both bands with the sphere's `h` at 0.18 (`m_edge` 1.032, `+6.5 %`) and at 0.35
 (1.006, `+15.3 %`, with `H = 2h`). Neither gate band changed.
+
+**Robust circumcentres and coincident centres (D17-U09, 2026-12-20; docs/17 A31).** On a kept
+sliver, (116.19)'s float denominator `2 a.(b x c)` can round to exactly `0.0` while the true one is
+not zero. Box-sphere runs at level 1 (`base_size` 0.25 and 0.40 m) stopped that way with
+`refine/centre` after 8.8 s (pass 237) and 44.0 s (pass 227), with float `den` 0.0 where
+`orient3d_exact` gave 2.71e-20 and 2.17e-19. Where the float centre is not finite, the pass now
+evaluates the denominator and the three numerators of (116.19) exactly in §116.4's expansions
+(from the input coordinates, the differences exact by (116.3e)), rounds each to f64 (its
+components summed smallest first), and takes `x_T = p_0 + num / den`. `R`, `rho` and `h(x_T)` are
+rebuilt from that centre, and the pass goes on by its existing rules. On two oracle slivers whose
+float denominator is `0.0` (exact `+6.66e-21` and `-5.60e-22`, centres ~3e15 m away), the centre
+agrees with exact rational arithmetic to 1.3e-16 relative. Four exactly coplanar points (exact
+denominator 0, possible under §116.5's perturbation) have no circumsphere: such a tetrahedron is
+skipped and counted (`RefineStats::flat`, summed over passes). It is not exempt, and a pass ends
+when it finds no bad tetrahedron that is not skipped. The second stop was at 0.35 and 0.30 m:
+`delaunay/duplicate: new point 8692 coincides with point 7944` (pass 22, 2.6 s) and `... 233868
+coincides with point 193382` (pass 163, 93.8 s). Both were raised by the planning-time `cavity`
+of an interior circumcentre, (2.875, 9.1875, 0.3125) and (4.2043, 4.1562, 9.8637), each already
+a point of the triangulation. Such a centre is now skipped and counted (`RefineStats::coincident`,
+the kernel's own `==`). A pass that then inserts nothing is refused as `refine/coincident: pass
+{n} planned {k} interior point(s), each already a vertex of the triangulation, and inserted
+none - refinement cannot progress (SPEC-LIT §116.13)`. Both skips stand exactly where the run
+used to stop. The automesher's refine line adds `flat N` and `coincident N` only when N > 0,
+so every mesh that built before is the same bit for bit (box_sphere_tet.json's case directory,
+the tetmesh integration tests, Gate 116-P's rows). Measured after (release,
+`perf::sphere_box_ladder_h040`, `_h035`, `_h025`, 540 s caps): none of the three stops now.
+All three are still refining at 540 s, which is MISSED. Insertion caps show how far each gets.
+At 0.40 m the run goes beyond pass 227: 231 passes, 334 448 points and 1 229 420 kept
+tetrahedra at 317 s. At 0.25 m it goes beyond pass 237 (238 passes at 10 s). At 0.35 m it plans
+past pass 22 (`perf::a_planned_centre_that_is_already_a_vertex_is_skipped`). TET-15's 120 s bar
+(§116.18) stays MISSED. That is the refinement's cost, not one of these stops.
 
 ### 116.14 Optimisation
 
@@ -42868,8 +44310,10 @@ not advance Function1 boundary conditions - because running it at its first
 value would be the silent substitution §13.4 forbids. The `*_timed` entry
 points take the run's `[t_start, t_end]`, evaluate every time-varying patch
 at `t_start` for the initial triple, and return the `TimedBcs` a driver
-applies after each `F1Clock::advance`. Wiring the drivers is a follow-up
-unit; until it lands the time-varying forms run through the library API.
+applies after each `F1Clock::advance`. `ofgpu-lowmach`'s non-reacting
+species route wires `uniformFixedValue` for mass fractions (T20-SPC-03,
+§133.15); every other driver and field still runs the time-varying forms
+through the library API.
 
 **Gates** (precision class D - bitwise - in both builds; A for the integral):
 `function1::tests::device_equals_host_bitwise_at_1000_points_per_type`
@@ -43796,10 +45240,15 @@ are DERIVED conditions in the sense of the `field_setup` module header:
 evaluated once, at setup, from the case's initial fields (`rho_f` from the
 initial `alpha`, `U_f` from the initial velocity), as `totalPressure` is.
 That is exact while the face's phase and velocity do not change - the open
-top of a tank in the light phase, a side opening in one fluid. A face whose
-`alpha` changes during the run keeps its initial `rho_f`; the per-step
-refresh was left to the VOF family unit (BC-21), which did not take it -
-it would change existing runs, the user's decision (§120.14).
+top of a tank in the light phase, a side opening in one fluid. Under
+`BcInputs::vof_family` (T20-VOF-01, docs/17 C12) the setup also records a
+rule for (120.7b), (120.7c) and (120.7e) in the absolute form, and
+`Vof::refresh_vof_family` rewrites their `rho_f` once per step from the
+face's current mixture density, in this section's operation order; `U_f`
+and the inflow decision are kept from setup, as `totalPressure` keeps them.
+(120.7d), the kinematic form and any setup without `vof_family` keep the
+setup-time value. Proof: `tests/bc_buoyant_pressure.rs`,
+`prgh_rho_f_follows_the_face_alpha_each_step`.
 
 **Inputs and refusals.** `BcInputs::prgh: Option<PrghInputs>` carries
 `g` (the solver's own gravity), `rho_b` (per flattened boundary face, the
@@ -45000,11 +46449,19 @@ vector field; a missing `lowerBound`, `upperBound`, `flowRate`, `Umean`,
 time-varying `flowRate` or `Umean`; an `alpha` or `phaseFraction` entry
 naming any field but the solver's phase fraction.
 
-Not taken: §120.7 left the per-step refresh of the four buoyant-pressure
-names' `rho_f` to this unit. Refreshing them would change what an existing
-`prghPressure` run computes wherever the face's `alpha` moves, which is a
-numerics change of an existing path (docs/17 §5.3.4) and the user's
-decision; they keep their setup-time `rho_f`.
+Taken by T20-VOF-01 (docs/17 C12): the per-step refresh of the buoyant
+pressure names' `rho_f`, which §120.7 had left to this unit and this unit
+had not taken. `prghPressure`, `prghTotalPressure` and
+`uniformDensityHydrostaticPressure` in the absolute form, set up under
+`BcInputs::vof_family`, carry a rule (`VofFamilyKind`'s three prgh
+variants) and are rewritten by the same `refresh_vof_family` call with the
+same refreshed `rho_f` (120.14d) reads; `U_f` and the inflow decision stay
+the setup's, and `prghTotalHydrostaticPressure` is not refreshed. What it
+changes: an `ofgpu-vof` run with one of the three names on a face whose
+`alpha` moves. Nothing shipped names one where the face is wet: the dam
+break with `prghPressure` on its dry atmosphere writes the same files bit
+for bit. The channel gate below, whose open top under air carries round-off
+`alpha`, moves in its last digits (figures there); the side tank does not.
 
 **Gates** (`tests/bc_vof_family.rs`, both builds; class per docs/17 §5.1,
 D-F32-1, R rows at `max(t, min(2^29 t, 1e-5))`).
@@ -45026,9 +46483,11 @@ value. `vof_family_refusals_are_by_name` - every refusal above (class D).
 of 5e-3 with one sub-cycle: the liquid the alpha equation transports
 through the inlet each step is `Q` within 1.0e-15 relative (`single`
 2.6e-8), the inlet identity within 1.0e-15 (`single` 4.1e-9), the outlet's
-phase mean within 2.8e-16 (`single` 3.4e-8), `alpha_b` on the inlet is the
-clamp exactly, and `alpha` stays in `[-5.3e-23, 1 + 1.5e-13]` (`single`
-`[-2.8e-14, 1 + 7.2e-6]`), all against 1e-12 (class R).
+phase mean within 4.2e-16 (`single` 3.7e-8), `alpha_b` on the inlet is the
+clamp exactly, and `alpha` stays in `[-2.6e-23, 1 + 1.6e-13]` (`single`
+`[-1.4e-14, 1 + 6.7e-6]`), all against 1e-12 (class R). (Before T20-VOF-01
+refreshed the open top's `rho_f`: 2.8e-16 (`single` 3.4e-8) and
+`[-5.3e-23, 1 + 1.5e-13]` (`single` `[-2.8e-14, 1 + 7.2e-6]`).)
 `a_tank_open_at_a_phase_hydrostatic_side_stays_at_rest` - a 24 x 1 x 24
 tank, water under air to z = 0.5, `prghPressure p 1000` on the top and
 (120.14d) with `rho 1000`, `pRefValue 1004.905` and `pRefPoint (0 0 0.5)`
@@ -46908,7 +48367,10 @@ density); a non-Newtonian rheology; a case with no gas. *As built* (CMP-25): Spa
 runs here in its conservative form (§127.1), on the OpenFOAM route and with the coupling of
 §127.1.2; a JSONC case naming it is refused with a message that names `physics.turbulence`,
 `SpalartAllmaras` and `nuTilda`, because the JSONC format has no nuTilda initial field to state
-the model's unknown with. A boundary
+the model's unknown with. *Note, 2026-12-19 (T20-TRB-02b).* The JSONC refusal is lifted for a case
+that states `initial.nuTilda` and `initial.nut` (the reader has both since T20-TRB-02a); one that
+states neither is refused naming `physics.turbulence`, `SpalartAllmaras` and `initial.nuTilda`,
+or `initial.nut` (§127.1.2). A boundary
 condition on `U`, `p` or `T` must be one of `fixedValue`, `zeroGradient`, `fixedGradient`,
 `mixed`, `noSlip`, `slip`, `symmetry`, `symmetryPlane` and `empty`, the types whose §4 triple
 as set up is the whole condition (§126.7). Every other type is refused with the field, the
@@ -46940,7 +48402,7 @@ warning (`energy::refuse_above_low_mach`, §93.6) and its banner line now name
 |---|---|---|
 | `every_knob_changes_the_run` | D | The 50-cell tube below, three steps. Each of 20 settings changes the written bytes: `div(phi,U)`, `div(phi,T)`, `div(phid,p)`, `grad` (with a limited scheme that reads it), `relaxation` `U`, `T` and `p` (with two outer correctors, so a non-final iteration is relaxed), `correctors`, `outerCorrectors`, the `p`, `U` and `T` solver tolerances, `ddt` Euler to backward, `deltaT`, `gamma`, `W`, `Pr`, the Sutherland `As`, `pOperating` and `gravity`. `nonOrthogonalCorrectors` is §13.4.1's one admissible exception (the tube is orthogonal, so the correction it repeats is zero) and is asserted on the controls |
 | `the_orthogonal_settings_reach_the_controls` | D | `nonOrthogonalCorrectors 2` reaches `pressure.n_non_orth_corr`; `-iters 7` overrides the case's 3 steps. On the OpenFOAM cavity made steady with `localEuler`, `SIMPLE/residualControl { p 1e-3; U 1e-4; h 1e-5; }` reaches the three bars and `maxCo 5` reaches `lts.cfl` (a steady run's stop and its pseudo step are not shown by three transient steps) |
-| `refusals_name_the_setting` | D | 11 JSONC refusals (SA naming nuTilda, kOmegaSST, `sources`, `motion`, `boussinesq`, `div(phid,p) Gauss linear`, `bounded`, an `inletOutlet` `U`, no `physics.compressible`, `-np`, `-writeEvery` on a transient run) and 5 OpenFOAM ones (`processor0`, `dynamicMeshDict`, `system/fvOptions`, `simulationType RAS`, no `thermophysicalProperties`); each message names its setting |
+| `refusals_name_the_setting` | D | 11 JSONC refusals (SA naming nuTilda - since T20-TRB-02b the SA row is the case with no `initial.nuTilda`, 2026-12-19 -, kOmegaSST, `sources`, `motion`, `boussinesq`, `div(phid,p) Gauss linear`, `bounded`, an `inletOutlet` `U`, no `physics.compressible`, `-np`, `-writeEvery` on a transient run) and 5 OpenFOAM ones (`processor0`, `dynamicMeshDict`, `system/fvOptions`, `simulationType RAS`, no `thermophysicalProperties`); each message names its setting |
 | `a_fifty_cell_tube_runs_in_under_thirty_seconds` | P | The smoke run: 1 m tube, 50 x 1 x 1 cells, air at 300 K and 50 m/s, a 320 K inlet, a fixed `p = 0` outlet, symmetry sides, Euler at `1e-5` s for 30 steps. It runs in under 30 s with no bounds violation, `M_max` in (0.14, 0.15) (50/347.2 = 0.144), and the five fields written |
 | `an_openfoam_case_runs_and_writes_the_five_fields` | P | A blockgen 8 x 8 x 1 cavity with `thermophysicalProperties` (§122.6's air), laminar, Euler at `1e-3` s for 5 steps, writes the five fields |
 
@@ -46979,6 +48441,8 @@ The box is closed, so a centre on a face of it is inside. A later region overrid
 
 **Measured** (2026-10-18, this tree, the RTX 5070 Ti shared with two other jobs): `ofgpu-compressible cases/sodShockTube.jsonc` prints `initial.regions[0]: 100 cells` and runs 176 steps with no bound, in 25.3 s (f64; final `M_max` 0.9918) and 39.3 s (f32; final `M_max` 0.9930).
 
+*(2026-12-20, T18-SOLV-06a)* With physics.compressible stated, every driver but ofgpu-compressible now refuses the case at load (§125.8.3), so a region can no longer reach a driver that ignores it.
+
 #### 125.8.2 The nozzle recipe: `cases/nozzle` (CMP-28)
 
 `No GPL-licensed source was consulted.` A JSONC mesh is a box, so Gate CMP-NOZ's duct (§127.5.2) ships as an OpenFOAM case directory. Its `constant/polyMesh` is what `write_poly_mesh_raw` writes for `nozzle_duct(&DuctSpec::default())`: 200 cells, patches `inlet`, `outlet`, `walls` and `frontAndBack`. The test `the_shipped_nozzle_case_is_the_generated_one` pins it to that builder, and with `OFGPU_WRITE_NOZZLE_CASE=1` the same test rewrites it. The case is the gate's subsonic regime: air with `mu = 0` and `p_op = 1e5` Pa, a `totalPressure` inlet (`p0 = 0` gauge, so `p_t1 = p_op`) with `totalTemperature` `T0 = 300` K, a fixed outlet `p = -5000` Pa (`p_b/p_t1 = 0.95`), and `symmetry` walls. It starts at rest at `T = 300` K, with a gauge `p` of `-25 (2i + 1)/2` Pa in cell `i`: the gate's linear start, taken at each cell's axial midpoint (ORIGINAL). It runs the gate's controls: `localEuler` at `maxCo 1`, one outer corrector, van Leer on the three convections, relaxation `p` 0.3, `U` 0.7 and `T` 0.7, and 15000 iterations. `cases/nozzle/README.md` is the recipe. The gate MISSES its `M(x)` bar on this duct (§127.6.5), and the case reproduces that run; it does not claim a pass.
@@ -46990,6 +48454,56 @@ The box is closed, so a centre on a face of it is inside. A later region overrid
 | `the_shipped_nozzle_recipe_runs` (bin) | P | `-iters 200` runs 200 iterations with no bound |
 
 **Measured** (2026-10-18, the shared RTX 5070 Ti): as written, f64, 15000 iterations in 463 s, no bound, final `M_max` 0.6736 and `M_mean` 0.4503. The single build's `-iters 200` smoke ran in 10.2 s with no bound. Its 15000-iteration run was not made under the 10-minute rule. All 19 of `ofgpu-compressible`'s tests pass in f64. Under `single`, 18 pass, and the one failure is the pre-existing `every_knob_changes_the_run` of §112.3.
+
+#### 125.8.3 Every other driver refuses the gas block (T18-SOLV-06a)
+
+`No GPL-licensed source was consulted.` *(2026-12-20, T18-SOLV-06a; docs/18 row T18-SOLV-06, part a; decisions taken by recommendation under the user's 2026-12-20 rule that a stated setting silently not honoured is a defect.)* **DESIGN.**
+
+**The defect.** A JSONC case that states `physics.compressible` (§122.6's gas law) could be given to any driver that loads JSONC through the shared seam (`common::load_case_inner`). `ofgpu-lowmach`, `ofgpu-k-epsilon` and `ofgpu-par` took it, and nothing but the dust+gas text of §158.6 read `lowered.compressible`, so the run dropped the gas law and solved another problem: §13.4's silent substitution (docs/17 D:514, CMP-28's bullet). Measured before with the `1b0fd27` binaries and after with these (`-check` opens no GPU):
+
+| case | `ofgpu-par <case> -check` before | exit | after | exit |
+|---|---|---|---|---|
+| `cases/compressibleTube.jsonc` | `takes the decomposed laminar SIMPLE path (SPEC-LIT 139.10)` | 0 | `ofgpu-par: ` + R1 | 1 |
+| `cases/sodShockTube.jsonc` | `takes the decomposed laminar SIMPLE path (SPEC-LIT 139.10)` | 0 | `ofgpu-par: ` + R1 | 1 |
+| `cases/plume.jsonc` (control) | `takes the decomposed laminar SIMPLE path (SPEC-LIT 139.10)` | 0 | the same line | 0 |
+
+**The refusal, R1** (`Error::Refused`, its `Display` the text itself), from `LoweredCase::refuse_compressible`:
+
+```
+physics.compressible: the gas block is run by ofgpu-compressible only; this driver would ignore it (SPEC-LIT §122.6, §125.8.3)
+```
+
+- **D1.** One check at the shared seam, last in the JSON branch of `load_case_inner`, after `refuse_parcels`/`refuse_chemistry`/`refuse_radiation` (under `!allow_chemistry`), the dust+gas text of §158.6 (under `allow_chemistry`), `refuse_dust` and `refuse_vent`, and just before `build_host_mesh`. Every case refused before is refused with the same text; the dust+gas text answers first for `ofgpu-lowmach`.
+- **D2.** A hard refusal, as its siblings at this seam are, not `io::contract::unsupported`: a case that states a gas law is another physical problem, not a degraded setting, so `-permissive` has nothing to keep.
+- **D3.** Who lets the block through (`load_case_inner`'s fifth parameter, `allow_compressible`):
+
+| wrapper | callers | allow_compressible |
+|---|---|---|
+| `load_case` | `ofgpu-k-epsilon`, `ofgpu-par` | false (R1) |
+| `load_case_with(_, allow_chemistry)` | `ofgpu-lowmach` (`true`) | false (R1) |
+| `load_case_vented` | `ofgpu-compressible` | true |
+| `load_case_reading(_, allow_chemistry)` (new) | `ofgpu-sample` (`true`), `ofgpu-decompose` (`false`) | true |
+
+`load_case_reading(p, c)` is `load_case_inner(p, c, false, c, true)`: `load_case_with(p, c)` with the gas block let through, the seam of a binary that reads a case without running its physics. Every other refusal is `load_case_with`'s, so `ofgpu-sample` and `ofgpu-decompose` keep every behaviour they had.
+
+- **D4.** `initial.regions` is unchanged: `JsonCase::lower` already refuses a region on a case that states neither the gas block nor a `dust.cloud` (§125.8.1; `ofgpu-lowmach` applies a cloud case's regions, §159.12), and with the gas block stated R1 now answers first on every other driver.
+- **D5.** The dictionary route is not part of this rule: `ofgpu-lowmach` reads `constant/thermophysicalProperties` for its own low-Mach gas, and `ofgpu-par` refuses that file by name in its own pre-load list.
+- **D6.** Two `ofgpu-compressible` tests that loaded a gas JSONC through plain `load_case` take `load_case_vented`, the driver's own seam, with every assertion unchanged: `the_orthogonal_settings_reach_the_controls` (the tube) and `the_shipped_sod_case_states_the_gate_pimple_controls`. The cavity in the first and `the_shipped_nozzle_case_states_the_gate_controls` load case directories and keep `load_case`.
+- **D7.** The studio is unchanged: `statesCompressible`/`driversFor` already route a gas case to `ofgpu-compressible` only.
+- **D8.** Not changed: the GAMG refusal of docs/18's part b, the order of every other refusal, and every case without the block.
+
+**The shipped cases.** A host oracle (the brief's `solv06a_cases.py`) parses all 39 `cases/**/*.jsonc` but `.cht`/`.dc` and walks D1's order for the five loaders of D3. Exactly four loader results change, each from `Ok` to R1: `load_case` and `load_case_with(true)` on `compressibleTube.jsonc` and on `sodShockTube.jsonc`. `cases/dust/rembeVented.jsonc` (gas, dust and vent) keeps its first refusal in every loader: `refuse_dust` through `load_case` and `load_case_reading(false)`, the dust+gas text through `load_case_with(true)` and `load_case_reading(true)`, `Ok` through `load_case_vented`. Every other case keeps its outcome.
+
+| test | class | what it holds |
+|---|---|---|
+| `a_gas_case_is_refused_by_every_loader_that_would_ignore_it` (bin, `ofgpu-compressible`) | D | `load_case` and `load_case_with(_, true)` on both shipped gas cases fail with R1, by equality; the tube with a `vent` line is refused by `load_case` with a text that starts `vent: ` and does not name `physics.compressible` (the vent answers first) |
+| `a_gas_case_loads_where_it_is_run_or_only_read` (bin, `ofgpu-compressible`) | D | `load_case_vented`, `load_case_reading(_, true)` and `load_case_reading(_, false)` load both cases, each lowering keeps its gas block, the three `HostMesh` values print alike (`{:?}`), and the region counts agree |
+
+Failing first, with `refuse_compressible` returning `Ok(())` and `load_case_reading` returning `Err(Config("stub"))`: 0 passed, 2 failed, at `load_case accepted cases/compressibleTube.jsonc` and at `load_case_reading(true) refused cases/compressibleTube.jsonc: stub`.
+
+**Proof** (f64, the `1b0fd27` binaries against these, the GPU shared): `ofgpu-par -check` as in the table above; `ofgpu-lowmach cases/compressibleTube.jsonc` exits 3 with `error: ` + R1 on stderr and the last stdout line `run ended: refused | ` + R1 + ` | exit code 3`; `ofgpu-k-epsilon cases/compressibleTube.jsonc` exits 1 with `error: ` + R1 (the `1b0fd27` binaries stop on the tube as written too, for other reasons: `ofgpu-lowmach` exits 3 refusing `numerics.ddt` `Euler` because no `-endTime` was given, and `ofgpu-k-epsilon` exits 1 because the case has no `initial.k`; given `-endTime 3e-5 -deltaT 1e-5`, the `1b0fd27` `ofgpu-lowmach` runs the tube 3 steps and exits 0 with the gas law dropped, and this build refuses it with R1, exit 3; measured in review); `ofgpu-lowmach plume.jsonc -iters 20` and `ofgpu-compressible compressibleTube.jsonc` write the same bits (`diff -r` of `plume_jsonc/` and `compressibleTube_jsonc/` empty, the logs differing only on their timing line); `ofgpu-decompose compressibleTube.jsonc -parts 2 -sweeps 2 -quiet` exits 0 in both with the same verdict lines, the log differing only on timing lines. No kernel is touched.
+
+Not claimed: the dictionary route (D5); `ofgpu-vof`'s JSONC route (T20-VOF-09, later).
 
 ---
 
@@ -47605,7 +49119,24 @@ k-based wall function would be a wall treatment with no model behind it (§56.7)
 the refusal names `nut patch <name>` and the type. A JSONC case naming SA is refused
 with a message that names `physics.turbulence`, `SpalartAllmaras` and `nuTilda`: the
 JSONC format has no nuTilda initial field to state the model's unknown with
-(`LoweredCase` carries none). The model's convection entry is `div(phi,nuTilda)`
+(`LoweredCase` carries none).
+
+*Note, 2026-12-19 (T20-TRB-02b, docs/17 CMP-25).* That refusal is lifted: the JSONC
+reader states `initial.nuTilda` and `initial.nut` (T20-TRB-02a, §58.1), and the driver
+now accepts RAS `SpalartAllmaras` on both routes. On the JSONC route `sa_fields` takes
+`LoweredCase::nu_tilda_field` and `nut_field` in place of the two files, and they go
+through the same static check and `nut` list; a case that states no `initial.nuTilda`
+is refused with `physics.turbulence: SpalartAllmaras transports nu~, and this case
+states no initial.nuTilda (SPEC-LIT 127.1, 58.1). Add initial.nuTilda (3 nu to 5 nu in
+a free stream, Spalart & Rumsey 2007) and a nuTilda condition on every rule that is not
+a wall or a constraint`, one with no `initial.nut` with `physics.turbulence:
+SpalartAllmaras needs initial.nut - nut's own patch types are its wall treatment
+(SPEC-LIT 127.1, 15.5)`. `nut`'s list is `field_setup::SA_NUT_TYPES`, the one the
+coupled drivers read. `a_jsonc_sa_case_runs_on_its_stated_nu_tilda` (P) runs the 50-cell
+tube under SA with `wallTreatment lowRe` for two steps and writes a finite `nuTilda`
+above zero. The OpenFOAM route is unchanged.
+
+The model's convection entry is `div(phi,nuTilda)`
 through the driver's `bounded` refusal (§123.1, §125.1). The written times gain
 `nuTilda` and `nut` when a model is attached - the case's own patch types, dimensions
 `[0 2 -1 0 0 0 0]` - and the report line gains ` nuTilda <initial residual>` on the
@@ -50603,7 +52134,10 @@ and the diffusivity it corrects is not there yet: §133.4's route (b) is
 refused by name (§133.7), and on the Lewis route with one Lewis number for
 every species the correction is identically zero. This was decided by
 recommendation, and the row moves to the unit that brings species-specific
-mixture-averaged diffusivities into the species equation.
+mixture-averaged diffusivities into the species equation. *(2026-12-20,
+T20-SPC-06b: built on the non-reacting mixture route as (133.45)-(133.46),
+in mole-fraction gradients with the mass correction, §133.18; M1 measures
+the identity. The reacting route still does not have it.)*
 
 | row | measure | tolerance | class | measured |
 |---|---|---|---|---|
@@ -50751,7 +52285,11 @@ form already does.
 **On the mesh**, (133.5) is evaluated per face with face-interpolated `Y_m`,
 and its sum over `m` is zero per face up to round-off. §86's species budget
 then closes with the correction metered, not hidden. CHR-09 was to prove it;
-it did not build (133.5), and §132.11 says why.
+it did not build (133.5), and §132.11 says why. *(2026-12-20, T20-SPC-06b:
+the mixture route builds the correction in mole-fraction gradients,
+(133.45)-(133.46) of §133.18. (133.5) with (133.12)'s `D_m` is not Fick's
+binary law: for two members it is off by the factor `W_2/W̄`, 1.26 for
+NH3/air at `X` = 0.5.)*
 
 ### 133.4 Mixture-averaged coefficients
 
@@ -50774,6 +52312,14 @@ it did not build (133.5), and §132.11 says why.
   and was not read**, so its coefficients are not written here. Route (b)
   needs them transcribed from a read copy, and until then **`D_kj` from (133.7)
   is NAMED and NOT BUILT.**
+
+  *2026-12-20, T20-SPC-06a:* route (b) is built for stated Lennard-Jones
+  constants (§133.17): the first Chapman-Enskog approximation (133.43) with
+  the Neufeld fit (133.42), whose eight coefficients are read from FDS's
+  public-domain `Source/data.f90` (the paper is still not read), and
+  (133.12) as (133.44). FDS's 2.66e-7 (`0.00266E-4` in `data.f90`) is the
+  per-bar constant (2.663525e-7), 1.19 % above the first approximation's
+  2.628694e-7 at 1 atm; §133.17 uses the exact form.
 
 **The Lennard-Jones and `eps/k_B` data** for route (b) are not GRI's
 `transport.dat`, which is not vendored (§129.6). A candidate open source is the
@@ -50820,8 +52366,8 @@ constant.
 |---|---|---|---|
 | `transport_air_viscosity_vs_kadoya` | (133.8) on N2/O2 0.79/0.21 with route (a), 300-1500 K, against `reference/kadoya1985` | 2 % | P |
 | `transport_air_conductivity_vs_kadoya` | (133.9) and (133.11), same | 5 % | P |
-| `transport_route_b_named` | `D_kj` refused by name until Neufeld is read | — | D |
-| `species_fluxes_sum_to_zero` (CHR-09; not built, §132.11) | `abs(Σ_m Γ_m)` per face from (133.5) | 1e-14 relative to `Σ abs(Γ_m)` | A |
+| `transport_route_b_named` | `D_kj` refused by name until Neufeld is read; *2026-12-20 (T20-SPC-06a):* route (b) is built for stated Lennard-Jones constants (§133.17), and TM-4513's records carry none, so `TransportSet` still refuses, with that reason | — | D |
+| `species_fluxes_sum_to_zero` (CHR-09; not built, §132.11; *2026-12-20 (T20-SPC-06b):* built on the mixture route as M1 `mixture_averaged_fluxes_sum_to_zero`, from (133.46), §133.18) | `abs(Σ_m Γ_m)` per face from (133.5) | 1e-14 relative to `Σ abs(Γ_m)` | A |
 | `gas_wmix_sealed_box_p0_closed_form` (CHR-11) | `dp0/dt` from (133.4) against the analytic sealed box | 1e-12 relative | A |
 | `gas_constant_w_default_bitwise` (CHR-11) | one species, constant W: (133.4) reduces to §25.1 bitwise | bitwise | D |
 
@@ -50855,7 +52401,7 @@ Labels: (133.1)-(133.12).
 | Niemeyer & Sung 2014; Curtis et al. 2017; pyJac 2017 | the three DOIs above | closed | no | DOIs confirmed |
 | Day & Bell 2000 | 10.1088/1364-7830/4/4/309 | green OA (UNT) | yes | DOI confirmed; **(133.5) adopted from it** |
 | Wilke 1950 | 10.1063/1.1747673 | closed | via RP-1311 (5.3)/(5.5) | DOI confirmed |
-| Neufeld et al. 1972 | 10.1063/1.1678363 | closed | no | DOI confirmed; **route (b) waits for a read copy** |
+| Neufeld et al. 1972 | 10.1063/1.1678363 | closed | no | DOI confirmed; **route (b) waits for a read copy**; *2026-12-20:* the fit's coefficients are read from FDS `data.f90` and route (b) is built for stated constants (§133.17) |
 | Mathur et al. 1967 | 10.1080/00268976700100731 | closed | no | DOI confirmed; **RP-1311 (5.4)/(5.6) is the v1 conductivity** |
 | Konnov et al. 2018 | 10.1016/j.pecs.2018.05.003 | **closed** (OpenAlex; Lund holds a metadata record and no file) | no | the plan's "open access, to be confirmed": **it is not open**; CHR-00c/CHR-13 need a read copy or name G-FLAME NOT RUN |
 | FDS TRG | firemodels/fds `e14ec3f` | public domain | yes (kinetic theory) | — |
@@ -50908,7 +52454,11 @@ are kept as printed.
   it is the only source of `D_m`.
 * **T4, route (b)** (`binary_diffusion`, `mixture_diffusivities`) returns
   `Error::Refused`, naming Neufeld, Janzen & Aziz (1972) as not read and
-  this section, and pointing to the Lewis route.
+  this section, and pointing to the Lewis route. *2026-12-20, T20-SPC-06a:*
+  route (b) is built for stated Lennard-Jones constants (`LennardJonesSet`,
+  §133.17); TM-4513's records carry none, so `TransportSet` still refuses,
+  and the message now says so, names `LennardJonesSet` and §133.17, and
+  still points to the Lewis route.
 * **T5, the device.** Three kernels compute in `ofchem` in both builds:
   `chemMixtureTransport` (the host's `mixture_ty`, choice for choice),
   `chemPrandtlConductivity` and `chemLewisDiffusivity`. `T`, `Y`, `ρ`,
@@ -50941,7 +52491,7 @@ every printed Table 8/12 value from 300 to 1000 K.
 |---|---|---|---|---|
 | `transport_air_viscosity_vs_kadoya` | (133.8) with (133.10), N2/O2 0.79/0.21 | 2 % | P | worst `9.16e-3`, the printed 1000 K value (equation: `9.04e-3` at 1000 K); `mu_mix(300 K) = 1.8505e-5` Pa s |
 | `transport_air_conductivity_vs_kadoya` | (133.9) with (133.11), the same | 5 % | P | worst `2.24e-2`, the printed 400 K value (equation: `2.23e-2` at 1250 K); `lambda_mix(300 K) = 2.5804e-2` W/(m K) |
-| `transport_route_b_named` | both route-(b) entries | refused by name | D | — |
+| `transport_route_b_named` | both route-(b) entries | refused by name | D | — (*2026-12-20, T20-SPC-06a:* the reason is now that TM-4513's records carry no Lennard-Jones constants, §133.17) |
 | `transport_table_iv_reads` | N2 and O2 at 300 and 1500 K against an independent float64 evaluation | 1e-9 relative | A | `2.4e-11` |
 | `transport_device_matches_host` | 4096 random cells (T 300-3000 K, ten species, every 10th with one Y zeroed): mu, lambda, the Prandtl lambda and the ten D_m | 1e-12 (f64 build); f32 build: host on the inputs as rounded, 1e-5 (D-F32-1) | P; R in f32 | f64 build `1.9e-15`; f32 build `5.9e-8` |
 | `transport_device_refuses_by_status` | statuses 2, 3, 4, 10 and the NaN outputs | exact | D | — |
@@ -50994,7 +52544,7 @@ because no one number divides a face-varying `phi_m` back to kg/s.
 
 | row | measure | tolerance | class | measured |
 |---|---|---|---|---|
-| `energy_cp_field_default_bitwise` | SHA-256 of the restart checkpoint of `cases/channelPeriodicFluxWF.jsonc`, `ofgpu-lowmach -iters 20 -restartWrite 20`, against the parent commit 0777b1d's binaries, one pin per build | bitwise | D | equal in both builds |
+| `energy_cp_field_default_bitwise` | SHA-256 of the restart checkpoint of `cases/channelPeriodicFluxWF.jsonc`, `ofgpu-lowmach -iters 20 -restartWrite 20`, against the parent commit 0777b1d's binaries, one pin per build. Re-pinned 2026-12-18 at T20-TRB-01, because the cyclic seam no longer gets a wall-cell pin (§15.5, §32.5.3.1); the parent commit gives the old pins | bitwise | D | equal in both builds |
 | `energy_uniform_cp_field_equals_constant` | 16-cell channel, plug flow 0.01 m/s, 310 K in, 10 steps of 2 s, Euler and backward: (a) a uniform field equal to `cp` against the constant path, T and `assembly_budget`'s entries; (b) a uniform `2 cp` with `k` against the constant `cp` with `k/2`, the same equation times two, which holds only if both rows read the field | `1e-12` relative (D-F32-1: `1e-5` in f32) | R | (a) `0` and the budget's entries within `9.7e-15` (f64), `3.0e-6` (f32, its mass rows, formed by another route); (b) `0` in both builds; the `2 cp` run differs from the `cp` run by `1.5e-2` (Euler) and `3.0e-3` (backward), so (b) is not vacuous |
 | `energy_cp_field_refuses_by_name` | zero, negative and NaN cells, a negative boundary face, a short buffer | refused by name | D | — |
 
@@ -51262,8 +52812,9 @@ value rules and the constraint patches kept. The final cell values of `T`,
 `RunEnd`, because the written fields carry six digits.
 
 **Refused by name, before a field is set up** (`lowmach_chem::refuse_settings`):
-a steady run (the split step integrates over a physical `dt`); EDM, EDC and
-PaSR, which lower (§137.7) and are CHR-14's and CHR-15's; Strang splitting;
+a steady run (the split step integrates over a physical `dt`); EDM and
+PaSR, which lower (§137.7) and are built but not wired (EDC runs, §134.8);
+Strang splitting;
 a `ddt` other than Euler (the box lands on the reactor under Euler, §133.9,
 and the species keep one old level); a checkpoint, `-restartFrom`,
 `-restartWrite` or an output restart series (the `.mcr` format carries no
@@ -51275,9 +52826,11 @@ cell and its status (CHR-13, §133.12); before, the cell's NaN surfaced later
 as a non-finite pressure residual.
 
 **What is not built, stated.** The dictionary route, Strang, `backward`, a
-restart of the mass fractions, the closures of §134, the turbulent part of
-(133.24), and §93.5's Mach number with the mixture's own `R_s` (it still
-reads the constant one, §133.10).
+restart of the mass fractions, EDM and PaSR (§134; EDC is wired, §134.8),
+the turbulent part of (133.24), and §93.5's Mach number with the mixture's
+own `R_s` (it still reads the constant one, §133.10). A `species` block with
+no `chemistry` block is no longer refused on this route: it runs as the
+non-reacting mixture of §133.13.
 
 **Tree against plan.** The plan's row names "a reduced 1-D JL flame".
 `cases/mech/jl4.ck` does not exist: its paper is unread and no rate is
@@ -51463,6 +53016,1280 @@ Both exceed this unit's 3 h of card time; both are recorded NOT RUN with
 these prices (docs/17 §11 item 7).
 
 Labels: (133.25).
+
+### 133.13 The non-reacting mixture route (T20-SPC-01, `src/io/case_chem.rs`, `src/bin/lowmach_mix/`)
+
+No GPL-licensed source was consulted. The equations are §133.1-§133.10's,
+with the reaction half taken out; this
+section adds the route that reaches them without a mechanism, the molar
+change (133.26) and the 1-D gate. It is this project's own contract
+(ORIGINAL).
+
+**What runs.** `ofgpu-lowmach` runs a JSONC case with a `species` block and
+no `chemistry` and no `combustion` block as a non-reacting variable-density
+mixture. N members, N-1 solved, the inert one closed by `1 - sum` (§19);
+§86's mass-weighted equations, its boundedness clip and its ledger, exactly as
+§133.11's `Species` set runs them; the mixture density (133.19)-(133.20), the
+constraint (133.21) with the molar change of (133.26), and the sealed `p0` of
+(133.22). No reactor, no heat release, no `HRR`. Every solved `Y_k` and the
+inert member are written. Initial values are uniform, or set by §133.15's
+regions; the boundary conditions are §137.7's (`fixedValue`, `inletOutlet`,
+`zeroGradient` and §120.1's `fixedProfile`) and `uniformFixedValue`
+(§133.15), through the reacting route's own field lowering.
+
+**The keys.**
+
+| key | meaning |
+|---|---|
+| `species.W` | name -> molar mass in kg/mol, for every member the inert included, unless `species.thermo` carries it |
+| `species.thermo` | a CHEMKIN thermo file relative to the case, read only for the `molar_mass` of the members `species.W` does not state, with the call `LoweredChem::load` makes (`P_ATM`, the standard element table) |
+| `species.transport.D` | name -> molecular diffusivity in m2/s of a solved member |
+| `species.transport.Sc` | name -> Schmidt number of a solved member, `D = nu/Sc` with `physics.fluid.nu` |
+| `species.transport.Sct` | the turbulent Schmidt number, §19's 0.7 when absent |
+
+**The route** (`case_chem::lower_species_route`, the JSONC entry point;
+`lower_blocks` keeps its signature and its result for every input it took
+before, and the dictionary route and `tests/case_chem.rs` call it):
+
+| `species` | `chemistry` | `combustion` | result |
+|---|---|---|---|
+| absent | any | any | as before (`chemistry` or `combustion` without `species` refused, else nothing) |
+| present | present | any | reacting (§133.11), as before; `W`, `thermo`, `D` and `Sc` refused |
+| present | absent | present | refused (`combustion`) |
+| present | absent | absent | the mixture, `LoweredCase::mixture` (with `physics.compressible`, refused) |
+
+A dust case skips the lowering (§157.4). `LoweredCase::refuse_chemistry`
+refuses a mixture as it refuses a reacting case, so every other driver refuses
+it through `common::load_case`.
+
+**Decided by recommendation (2026-12-18).**
+
+1. *The lowering seam.* `lower_blocks` is unchanged for every input it
+   accepted; `lower_species_route` dispatches by the table above and returns
+   `SpeciesRoute`. The names, inert, initial, patch and field checks are one
+   code path for both routes; only the transport differs.
+2. *One spelling per meaning.* On the mixture route `transport.Le` is refused
+   (`Sc_k = Pr Le_k` gives the same `D = nu/(Pr Le)`), and so is
+   `transport.model` (mixture-averaged diffusion is T20-SPC-06; *2026-12-20,
+   T20-SPC-06b:* `transport.model: "mixtureAveraged"` with
+   `transport.lennardJones` is now accepted, every other value refused,
+   §133.18). On the
+   reacting route `W`, `thermo`, `D` and `Sc` are refused, because they would
+   be read and ignored.
+3. *W.* Each member's `W` has exactly one source, `species.W` or the
+   `species.thermo` record; both, or neither, is refused. The band is
+   `1e-3 <= W < 1` kg/mol: a `W >= 1` is almost surely g/mol (ammonia is
+   0.017031).
+4. *cp.* The case's single constant `cp` (`GasProperties.cp`, 1006 J/(kg K)
+   on the JSONC route) is every member's. No NASA `cp`, no
+   `SpeciesEnthalpy`, no meters, no enthalpy diffusion. With equal `cp_k`,
+   (133.17)'s `sum_k cp_k j_k . grad T` vanishes identically because
+   `sum_k j_k = 0`, and (133.18) gives `cp`. *Stated limitation:* a member
+   whose real `cp` differs (NH3's is about twice air's) mixes to the wrong
+   adiabatic temperature; `species.cp` gives one (§133.14).
+5. *The molar change.* (133.24) without its reaction half, with the
+   conductance the species equation assembles - (133.26) below. The reacting
+   route stays laminar-only in (133.24) (§133.11); it is not changed.
+6. *Composition buoyancy* is §133.14's: under gravity the `densityRatio`
+   body force and `G_b` read the virtual temperature (133.29), so they read
+   the mixture density. D5 (non-zero gravity refused when a member's `W`
+   differed from the inert member's) is retired.
+7. *The example* is `cases/nh3PuffBox.jsonc` at the top level, where the
+   shipped-case scan reads it.
+
+**The molar change.** Per solved member and cell,
+
+```
+S_k,P = (1/V_P) Σ_f rho_f (D_k + nu_t,f/Sc_t) |S_f| snGrad(Y_k)_f                               (133.26)
+```
+
+`rho_f` interpolated linearly, `D_k + nu_t,f/Sc_t` `turbulence::face_diffusivity`
+on the member's own `ScalarTransport` coefficients (`alpha_laminar(nu)`,
+`r_prt()`) - the arguments `Reacting::budget` uses to rebuild the equation's
+boundary flux - the uncorrected `snGrad` and `fvc::div` of the face flux. It is
+(133.24)'s diffusion half with the face conductance the mass-weighted
+equation itself assembles, so the constraint and the species equation diffuse
+by one flux, the turbulent part included. `GasState::set_molar_change` forms
+(133.21)'s `Σ_k (1/W_k - 1/W_N) S_k` from it.
+
+**One step, in this order** (§133.11's, with the split step and its
+registrations removed): open the step from the second on (`Simple`, `T`'s and
+`p0`'s levels, then `Species::begin_time_step`, the members' one owner of
+their levels, SPEC-LIT 13.3); the members' `inletOutlet` faces; `rho` by
+(133.19)-(133.20); `EnergySources::clear`, then (133.26) into the molar change,
+ahead of `-heaterPower`, the thermostat and the case's sources;
+`Energy::update_target_divergence`, `Simple::correct_outer_low_mach`,
+`Energy::correct`; the species equations on the new flux; transient,
+`GasState::advance_p0_mixture`. §133.14 inserts three calls: `T_v`
+(133.29) right after (133.19)-(133.20) when one is built; with
+`species.cp`, `mixture_cp` -> `Energy::set_cp_field` -> (133.17)'s
+`diffusion_source` -> `register_enthalpy_diffusion` right after (133.26);
+and the body force (`correct_outer_low_mach`'s `t`) and `G_b`
+(`ThermalCtx::t`, refreshed before the turbulence correction) read `T_v`.
+
+**The written `rho`.** `rho` is formed at the top of the outer iteration
+(`update_density`) from that iteration's starting `T` and `Y`; with
+`ofgpu-lowmach`'s one outer corrector the `rho` written at `t_k` is
+`EOS(T, Y at t_(k-1))`, one step behind the `T` and `Y` written beside it.
+T20-SPC-01's review measured the written `rho` at 3.3e-16 (f64) of the EOS
+of the previous write's `T` and `Y`, and 8.1e-3 off the EOS of the `T` and
+`Y` written beside it. Compare a written `rho` with `EOS(T, Y)` of the
+previous write, or (as the gates below do) in a state where `T` and `Y`
+barely move per step. No numerics change (decision 9 of §133.14).
+
+**Refused by name.** At lowering (key, `§133.13` in the message): R1-R4
+`species.W`, `species.thermo`, `species.transport.D`/`.Sc` beside a chemistry
+block; R5 `combustion` without chemistry; R6 `species` with
+`physics.compressible`; R7-R9 a `species.W` name outside `names`, a value that
+is not finite and positive, a value outside `[0.001, 1)`; R10
+`species.transport.Le`; R11 `species.transport.model`; R12 a member with no
+molar mass; R13 a member in both `species.W` and `species.thermo` (in
+`LoweredMixture::molar_masses`); R14 a solved member with neither `D` nor
+`Sc`; R15 both; R16 either on the inert member; R17 a value that is not finite
+and positive; R18 `parcels` beside a mixture. In the driver
+(`lowmach_mix::refuse_settings`, before a field is set up, in this order): D1
+(retired by §133.15); D2 a `ddt` other than Euler on a transient run; D3
+(retired by §133.15); D4 a moving mesh (`motion`); D5 (retired by §133.14);
+D6 a member named like a field the run writes (`species.names`, `phi`
+included since §133.15); D7 and D8 are §133.15's.
+
+**The seams.** Composition buoyancy and per-member `cp` are §133.14's; volume sources, initial
+regions, time-varying inlets, steady runs and restarts are §133.15's; the
+gates through the driver are T20-SPC-04 - the end-to-end gates are §133.16 (VER-18); the NH3 site guidance is T20-SPC-05;
+mixture-averaged `D` is T20-SPC-06 (*2026-12-20:* built, §133.17's
+coefficients and §133.18's fluxes on this route).
+
+**The 1-D gate.** A unit step of an equal-`W` tracer (`D` 0.01 m2/s, so the
+density is constant and the molar change exactly zero) enters a duct of 100
+cells over 1 m at `U` 0.1 m/s; 200 steps of 0.01 s to `t` = 2 s. The closed form
+is Ogata & Banks's step into a semi-infinite column,
+
+```
+C(x, t; D) = 1/2 [ erfc((x - U t)/(2 sqrt(D t))) + exp(U x/D) erfc((x + U t)/(2 sqrt(D t))) ]   (133.27)
+```
+
+(A. Ogata and R. B. Banks, *A solution of the differential equation of
+longitudinal dispersion in porous media*, U.S. Geological Survey Professional
+Paper 411-A (1961), a US-Government work, public domain), evaluated with A&S
+7.1.26's `erfc` (`dust::progress::erfc`), whose error at these points is at
+most 6.8e-6. *DERIVED here, cited to no paper:* the implicit-Euler upwind row
+`(Y_i - Y_i°)/Δt + U (Y_i - Y_(i-1))/Δx = D (Y_(i+1) - 2 Y_i + Y_(i-1))/Δx²`,
+Taylor-expanded about `(x_i, t^(n+1))`, is `Y_t + U Y_x = (D + U Δx/2) Y_xx +
+(Δt/2) Y_tt + ...`; with `Y_tt = U² Y_xx + O(D)` from the leading-order equation
+the scheme solves
+
+```
+Y_t + U Y_x = (D + D_num) Y_xx,      D_num = U Δx/2 + U² Δt/2                                     (133.28)
+```
+
+to leading order, `D_num` = 5.5e-4 m2/s here. The gate's error against
+(133.27) at `D` is therefore bounded by the lead `max_i |C(x_i, t; D + D_num) -
+C(x_i, t; D)|`, and the run must sit closer to `C(D + D_num)` than to `C(D)`.
+The host twin is the same discrete equations in f64 (implicit Euler, upwind,
+the Dirichlet inlet face at half a cell, zero-gradient outflow, the Thomas
+algorithm), the exact check of the driver.
+
+**Gates, measured 2026-12-18 (both builds, `lowmach_mix::tests`, bin tests of
+`ofgpu-lowmach`; `io::case_chem::tests`).**
+
+| test | what | expected | class | measured |
+|---|---|---|---|---|
+| `case_chem_mixture_lowers` | the three-member mixture's every key read back bit for bit; `D` and `Sc` per member; `Sct` and its default; `molar_masses` from `W` and from a thermo file (the `ThermoSet::read_chemkin` value, bitwise); `refuse_chemistry` names `species` and §133.13 | exact | D | passes, both builds |
+| `case_chem_mixture_refusals` | R1-R18, each naming its key and §133.13 | refused | D | passes, both builds |
+| `mixture_duct_step_matches_ogata_banks` | (a) every cell against the host twin; (b) against (133.27): `L∞ <= 1.25 lead`, `max \|Y - C(D + D_num)\| <= 0.4 lead`, RMS `<= 6.5e-3`; (c) `Y` in [0, 1], `\|Y + Y_AIR - 1\|`, `rho` against air's `p0 W/(R T_c)` at the cell's own `T` (§133.14) | (a) `1e-9`, `2e-4` single; (c) `1e-15`/`1e-12`, `1e-7`/`1e-6` single | R | f64: (a) 8.3e-12; (b) `L∞` 8.92e-3 at x 0.435 against the lead 1.016e-2 (`D_num` 5.5e-4), `max \|Y - C(D + D_num)\|` 2.67e-3, RMS 4.61e-3; (c) closure 0, `rho` 5.7e-16. Single: (a) 1.75e-5; (b) 8.93e-3, 2.68e-3, 4.62e-3; closure 3.0e-8; `rho` 2.8e-8 at the cell's own `T` (T20-SPC-02; against the nominal 300 K it MISSED at rel 3.1e-6, the single build's `T` floor) |
+| `mixture_density_is_the_mixture_eos` | 30 % NH3 in air, uniform, 20 steps: every `rho` against `p0/(R T (1/W_AIR + 0.3 (1/W_NH3 - 1/W_AIR)))` = 0.9722299042771855; NH3 and `Ux` unmoved | `1e-10`, `2e-6` single | R | f64 rel 1.7e-15 (NH3 5.6e-16, `Ux` 2.8e-17); single 1.2e-7 (NH3 1.0e-7, `Ux` 2.4e-8) |
+| `shipped_nh3_puff_box_runs` | `cases/nh3PuffBox.jsonc`, 10 steps: finite, `NH3`/`AIR` and no `HRR`, the closure, ammonia entering, `rho` between pure NH3's and pure air's at the cell's own `T` (§133.14) | as stated, slack `1e-6` | D | passes, max NH3 0.114, closure 0 (f64) and 3.0e-8 (single); least margin to the band rel 1.0e-6 (f64) and 7.5e-7 (single; against the nominal 293.15 K it MISSED by rel 9.8e-9, the single build's `T` floor). Since §133.14 the case runs under gravity with `species.cp`; the full run's time is §133.14's |
+| `mixture_refusals_name_the_setting` | D2, D4, D6 by name; a steady run and a checkpoint run (§133.15); an NH3 duct runs 2 steps under gravity (D5 retired by §133.14); `common::load_case` refuses the case naming `species` and `ofgpu-lowmach` | refused | D | D2, D4, D6 and the loader, both builds; the steady and checkpoint rows run since §133.15 (its T4 row); the NH3 duct runs under gravity |
+
+Labels: (133.26)-(133.28).
+
+### 133.14 Composition buoyancy and per-member cp (T20-SPC-02, `src/bin/lowmach_mix/`, `src/bin/lowmach_chem/`, `src/chem/source.rs`)
+
+No GPL-licensed source was consulted. This section closes two gaps of
+§133.13's route and gives the reacting route the first behind a key. It is
+this project's own contract (ORIGINAL); (133.29)-(133.31) are DERIVED here
+from (133.19)-(133.20) and §17, and the energy equation is §133.9's
+temperature form of Day & Bell (2000), eqs. (1)-(6), with no reaction.
+
+**Composition buoyancy.** With the reference composition `Y0` =
+`species.initial` (the solved members' uniform initial fractions) and
+`(1/W)_ref` (133.19) at `Y0`,
+
+```
+T_v = T (1/W)_c / (1/W)_ref = T r_c,   r_c = 1 + Σ_k c_k (Y_k,c - Y0_k),   c_k = (1/W_k - 1/W_N) / (1/W)_ref   (133.29)
+```
+
+*DERIVED.* (133.19) is linear in `Y`, `(1/W)_c = (1/W)_ref + Σ_k (1/W_k -
+1/W_N)(Y_k,c - Y0_k)`, so `r_c = (1/W)_c/(1/W)_ref` exactly. At the
+constraint's one `p0`, (133.20) gives `rho_c/rho_ref = (T_ref (1/W)_ref)/(T_c
+(1/W)_c) = T_ref/T_v,c` with `rho_ref = rho(T_ref, Y0)` - an identity, not a
+linearisation. §9's `densityRatio` force on `T_v` is therefore
+
+```
+b = g (T_ref/T_v - 1) = g (rho/rho_ref - 1)                                                        (133.30)
+```
+
+and §17's SGDH production on `T_v` is
+
+```
+G_b = (nu_t/Pr_t) g . grad(T_v)/T_v = -(nu_t/Pr_t) g . grad(rho)/rho                              (133.31)
+```
+
+§17's density form on the mixture. The precedent is §54.4: the virtual
+temperature of moist air is formed into a separate field and handed to the
+unmodified `Momentum::update_buoyancy`; here `T_v`
+(`lowmach_mix::VirtualTemperature`) is handed to the unmodified
+`Simple::correct_outer_low_mach` (its `t`) and `ThermalCtx::t`, so
+`momentum.rs`, `turbulence.rs`, `models/*`, `simple.rs` and every kernel are
+untouched. `T_v` is formed from `field_ops` on `.f` and `.bf`: `acc = 1`;
+per solved member in set order `acc += c_k (Y_k + (-Y0_k))` (copy, add the
+constant `-Y0_k`, scale by `c_k`, add); `acc *= T`. `Y == Y0` gives `r = 1`
+and `T_v = T` bitwise; an equal-`W` member has `c_k = 0` exactly
+(`GasMixture::coefficient` is `1/W_k - 1/W_N` in f64), so a tracer's `T_v`
+is `T` bitwise. `T_v` keeps `BuoyancyCoeffs::t_min` (1 K) as `T` does. It is
+refreshed after `update_density` in every outer iteration and before the
+turbulence correction of every step.
+
+**Per-member cp.** `species.cp` states a constant `cp_m` in J/(kg K) for
+every member or none. The energy equation is (133.15) with `omega = 0`,
+
+```
+rho cp DT/Dt = div(lambda grad T) - Σ_m Γ_m . grad h_m + q + dp0/dt,   grad h_m = cp_m grad T
+cp_c = Σ_m Y_m,c cp_m                                                                               (133.32)
+```
+
+(Day & Bell 2000, eqs. (1)-(6), in §133.9's temperature form; `T` stays the
+transported variable). (133.32) is (133.18) with constant `cp_m`: the row
+`[cp, 1000, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0]`
+(`SpeciesEnthalpy::with_constant_cp`), which `energySpeciesCp` evaluates to
+`cp (1 + t 0) = cp` exactly for every finite `T`, goes through the reacting
+route's own `mixture_cp` kernels into `Energy::set_cp_field` (§133.8), and
+(133.17) becomes `Σ_k rho D_k (cp_k - cp_N) grad Y_k . grad T` with laminar
+`D_k`, registered through `EnergySources::use_meters` and
+`register_enthalpy_diffusion` as on the reacting route. With a `cp` field the
+constraint (133.21) reads the field, as on the reacting route. The boundary
+faces' `cp` is (133.32) in its closure form, `cp_N + Σ_k (cp_k - cp_N)
+Y_k,b`, from the solved members' faces only: `Species` builds the inert
+field with zero-gradient faces, so at a fixedValue inflow its face value is
+the cell's, not `1 - Σ_k Y_k,b`, and `mixture_cp`'s face sum there was not
+the inflow's `cp` (T11's equal-`cp` run C left the one-`cp` run B by 1.58 K
+with it, by 8.5e-13 K with the closure form). The cells keep `mixture_cp`'s
+sum over the closed inert field.
+
+**The route table.**
+
+| key | mixture route (no chemistry) | reacting route (chemistry) |
+|---|---|---|
+| `compositionBuoyancy` absent | on | off (bitwise as before) |
+| `compositionBuoyancy: true` | on | on |
+| `compositionBuoyancy: false` | off: the body force reads `T` only, the banner says so | off |
+| `cp` absent | every member at the case `cp` (1006), bitwise §133.13 | - |
+| `cp` stated | (133.32) and (133.17) with constant `cp_m` | refused (R19) |
+
+"On" builds `T_v` only when `physics.gravity` is non-zero; at zero gravity
+the key does nothing, so both routes are bitwise by construction.
+
+**Decided by recommendation (2026-12-18).**
+
+1. *`T_v` through the unmodified kernels.* Basis: (133.20) at fixed `p0`
+   makes `rho/rho_ref = T_ref/T_v` an identity; §54.4 already hands its
+   `T_v` to the same `update_buoyancy`; no library or kernel change, so every
+   other path is bitwise by construction.
+2. *Reference composition = `species.initial`.* Basis: `b = 0` in the
+   initial state, the role `TRef` plays for `T`, with no new key. *Stated
+   limitation:* an ambient (an inflow or an open boundary's inletValue) that
+   differs from `initial` sees a uniform offset in `b`, as a `TRef` off the
+   ambient does.
+3. *`G_b` with one `sigma_t = Pr_t`* (§17's SGDH with the case's `Prt`).
+   Basis: `ThermalCtx` carries one `prt`, and (133.31) is §17 on `rho`.
+   *Stated simplification:* the composition part is not weighted by `Sc_t`
+   separately.
+4. *Defaults* follow docs/20 §3 decision 6: on for the mixture route, off
+   behind the key for the reacting route. An explicit `false` on the mixture
+   route is accepted: the `T`-only force, and the contrast row of the gates;
+   the banner names it.
+5. *Built only under non-zero gravity*, so `g = 0` is bitwise on both routes
+   without a proof.
+6. *Per-member cp from `species.cp` only*, a constant per member, all or
+   none. Not from `species.thermo` at a reference `T`. Basis: one source per
+   member, the rule of `W` (R13); a NASA polynomial frozen at one `T` is a
+   hidden choice of temperature; the temperature-dependent `cp(T)` is the
+   reacting route's. *Stated limitations*, accepted and not refused:
+   `k_eff`'s turbulent part `rho cp nu_t/Pr_t` and the §29.3 thermal wall
+   function read the case `cp`, as §133.8 states for the reacting route
+   (refusing would leave a turbulent NH3 case with the larger error of one
+   `cp` for every member; the fix is a shared-kernel change for both routes,
+   the user's); (133.17) has no turbulent part.
+7. *Range guard `[100, 50000)` J/(kg K)* with a kJ hint. Basis: xenon is
+   about 158 and hydrogen about 14300; a kJ/(kg K) entry (1.006) falls below.
+8. *The single-build fixes of §133.13's T1(c) and T3*: both compare `rho`
+   against the EOS at the cell's own `T`, tolerances unchanged. Basis:
+   T20-SPC-01's review measured both single misses as the single build's
+   `T`-solve floor (the duct with and without its species block gives
+   bitwise the same `T` range).
+9. *The written `rho` lag* is documented (§133.13), no numerics change.
+10. *The gate* is a hydrostatic balance and a direction-of-motion check; the
+    lock-exchange Froude gate is T20-SPC-04's.
+11. *No mixing-line gate.* A host model of a cold-NH3 duct shows the
+    `T` form missing the per-member enthalpy mixing line by 4.4-4.5 K,
+    independent of resolution (n = 100/200/400: 4.415/4.492/4.423 K), because
+    (133.17) carries the enthalpy of the physical laminar diffusion only,
+    not of the numerical (or turbulent) species diffusion. It is printed,
+    not asserted; an enthalpy-form equation is the user's.
+
+**Refused by name** at lowering (key and `§133.14` in the message): R19
+`species.cp` beside a chemistry block; R20 a `species.cp` name outside
+`names`; R21 a member without `cp` when `species.cp` is stated; R22
+(`species.cp.<name>`) a value that is not finite and positive; R23
+(`species.cp.<name>`) a value outside `[100, 50000)` J/(kg K).
+`compositionBuoyancy` is accepted on both routes and refused nowhere.
+`SpeciesEnthalpy::with_constant_cp` refuses a count other than `n_solved +
+1` and a `cp` that is not finite and positive by name. D5 of §133.13 is
+retired.
+
+**Call order** (§133.13's step with §133.14's insertions): setup builds `T_v`
+(`enable_composition_buoyancy`, from `reference_fractions` of
+`species.initial`) when the key holds and gravity is non-zero, and with
+`species.cp` the constant-cp table, its buffers and the energy meters
+(`enable_member_cp`). Per step: `T_v` refreshed before `ThermalCtx`; per
+outer iteration: the members' `inletOutlet` faces, (133.19)-(133.20), `T_v`,
+`EnergySources::clear`, (133.26), then with `species.cp` `mixture_cp` ->
+`set_cp_field` -> (133.17) -> `register_enthalpy_diffusion`, then the heater
+and the rest; `correct_outer_low_mach` with `T_v` (else `T`). The reacting
+route refreshes `T_v` after its `update_density` in the same places.
+
+**Gates, measured 2026-12-19 (both builds, `lowmach_mix::tests` and
+`lowmach_chem::tests`, bin tests of `ofgpu-lowmach`; `io::case_chem::tests`,
+`chem::source::tests`).** `c_NH3` = 0.7007045974986787 and `c_CO2` =
+-0.3418459860483083 against pure air, so a pure member's `b_z` at `TRef` is
++4.0418 (NH3) and -5.0953 (CO2) m/s2.
+
+| test | what | expected | class | measured |
+|---|---|---|---|---|
+| `case_chem_buoyancy_and_cp_keys` | the mixture defaults (`compositionBuoyancy` true, `cp` empty), `cp` read back bit for bit and `member_cp` in set order; the reacting route's key absent (false) and true, the rest of the lowering equal; R19-R23 by key and §133.14 | exact | D | passes, both builds |
+| `constant_cp_rows_give_the_mixture_rule` | `with_constant_cp` rows through `mixture_cp` against a host `mul_add` sum on cells and faces; all `cp` 1006 makes (133.17) exactly 0; the count, a 0 and a NaN refused by name | bitwise | D | 0 of 27 cells and 0 of 54 faces differ, both builds |
+| `composition_hydrostatic_column` (T5) | a CO2 column (2 x 1 x 20, `h` 0.01 m, `D` 0.02, `Y` 1 on the floor wall and 0 at the open top), 1250 steps of 0.02 s to `t` = 25 s (the collocated scheme's start-up odd-even mode decays only by viscosity, about `4 nu/h^2` = 0.6/s, so a 5 s run still holds it at `max\|U\|` 3.3e-4): (a) `max\|U\|`; (b) every vertical face's `p_N - p_P` against `h g_z (T_ref/T_v,f - 1)`; (c) the bottom face's force; (d) `p` flat with the key false | (a) `1e-7` (`1e-4` single); (b), (d) `1e-6 max\|want\|` (`1e-3` single); (c) `<= -0.03` | R | f64: (a) 2.3e-9; (b) 4.6e-11 of 4.79e-2; (c) -4.787e-2; (d) 4.6e-11; `max\|(p_on - p_off) - want\|` 4.8e-15. Single: (a) 2.2e-5; (b) 1.2e-7; (d) 1.4e-6; `max\|(p_on - p_off) - want\|` 1.4e-6 |
+| `composition_buoyancy_moves_light_up_and_heavy_down` (T6) | pure NH3 or CO2 through a 4-cell side window, 150 steps: member-mass centroid shift and mean `w`; `g = 0` centred | `g = 0`: `1e-9` (`1e-5` single); NH3 `>= +0.005` m, `>= +0.05` m/s; CO2 `<= -0.005`, `<= -0.05` | R | NH3 +0.01492 m, +0.1507 m/s; CO2 -0.01725 m, -0.1798 m/s (the thermal proxy at 4d67c69: +0.01535/+0.154, -0.01703/-0.178), both builds; `g = 0` 8.3e-17 (single 2.9e-9) |
+| `composition_buoyancy_damps_k_in_a_stable_column` (T8) | T5's column with kEpsilon, 200 steps: `K = sum k` on and off | `K_on < K_off`, `(K_off - K_on)/K_off >= 1e-2` | R | `K_on` 2.139e-3, `K_off` 2.662, 0.9992, both builds |
+| `equal_w_tracer_under_gravity_is_bitwise` (T9) | an equal-`W` tracer under gravity along the duct (`T` 300 != `TRef`): key absent (`T_v` built, `c` = 0) against key false | bitwise | D | bitwise over 4 + 6 arrays, both builds |
+| `per_member_cp_heats_by_the_mixture_cp` (T10) | a uniform 30 % NH3 box, 1e5 W/m3 for one step of 0.01 s: `T^1` with (133.32) and without `species.cp` | 300.77206715207325 and 301.0224287289613 K, `1e-10` (`1e-4` single) | R | errors 1.1e-13 and 1.7e-13 (single 2.8e-5 and 1.7e-6); rise ratio 1.32427 |
+| `cold_ammonia_mixes_by_its_own_cp` (T11) | NH3 at 250 K into the 300 K duct (PCG pressure solve), 200 steps: (a) A (`cp` 2093.4/1006) against B (no `cp`), A's (133.17) meter; (b) C (`cp` 1006/1006) against B; the per-member enthalpy mixing line printed | (a) `> 0.5` K, meter finite and `> 0`; (b) `1e-9` K (`2e-3` single) | R | (a) 4.904 K (single 4.906), meter 6.246e-4 W; (b) 8.5e-13 K (single 2.1e-4); mixing-line deviation A 3.95 K, B 0.13 K (printed) |
+| `lowmach_reacting_composition_buoyancy_key` | the reacting box: (a) gravity 0, key true against absent; (b) gravity along x, the face `p` step `d` against `e = h g T_ref (1/r - 1)/T` | (a) bitwise; (b) `\|1 - r\| >= 1e-4`, same sign, `\|d - e\| <= 0.05 \|e\|` | R | (a) bitwise, both builds; (b) f64 `d` -2.626e-5, `e` -2.728e-5, `r` 0.99725, 3.7e-2; **single MISSED**, printed and not asserted: `d` 0 because the single run writes `p` uniformly 0 in both boxes, the key-absent one included (f64 steps it by 0.039 m2/s2) |
+| `mixture_refusals_name_the_setting` (T4) | D1-D4 and D6 by name (D1 and D3 retired by §133.15); an NH3 duct under gravity runs | refused / runs | D | both builds |
+
+`cases/nh3PuffBox.jsonc`, now under gravity with `species.cp`, runs its 400
+steps to `t` = 4 s (`-endTime 4 -deltaT 0.01`) in 84 s (f64), against 36 s
+for §133.13's run without either.
+
+Labels: (133.29)-(133.32).
+
+### 133.15 Volume sources, initial regions, time-varying inlets, steady runs and restarts (T20-SPC-03, `src/io/case_chem.rs`, `src/bin/lowmach_mix/`)
+
+No GPL-licensed source was consulted.
+
+The docs/20 W2 row ("species volume sources in kg/s over a region, species
+initial regions, Function1 time-varying inlets, steady species runs and
+restarts") adds five capabilities to `ofgpu-lowmach`'s non-reacting mixture
+route (§133.13). They are all JSONC and all opt-in, and every case without
+them runs bitwise as before.
+
+**The keys.** These are new on `species` (`JsonSpecies`, `deny_unknown_fields`):
+- `sources: [{species, box: {min, max}, massFlow}]` puts `massFlow` kg/s of
+  one solved member, pure, into the cells whose absolute centre lies in the
+  closed box.
+- `regions: [{box: {min, max}, Y: {name: fraction}}]` sets the solved
+  members' initial composition in its box. An unstated solved member is 0,
+  the inert member takes the remainder, and a later region wins.
+
+A mass-fraction condition on `species.patches[].Y` is now its own type,
+`SpeciesBc`. It has `fixedValue`, `inletOutlet`, `zeroGradient` and
+`fixedProfile` as before, plus `uniformFixedValue {uniformValue: <Function1>}`.
+The Function1 is one of two forms:
+- `{type: constant, value}`;
+- `{type: table, values: [[t, v], ...], outOfBounds?, interpolationScheme?}`.
+  `outOfBounds` is clamp (absent), warn, error or repeat, and
+  `interpolationScheme` is linear (absent) or step.
+
+A temperature condition on `Y` is now the reader's unknown-variant error,
+which lists the five accepted types. `T`'s `ScalarBc` is unchanged.
+
+| key | non-reacting mixture (§133.13) | reacting (§133.11) |
+|---|---|---|
+| `species.sources` | (133.33)-(133.35) | refused, R24 |
+| `species.regions` | applied to the raw `Y` before setup | refused, R25 |
+| `uniformFixedValue` on `species.patches[].Y` | timed setup and one `F1Clock` (a `constant` is static) | refused, R26 |
+| a steady run (`-iters`) | runs (D1 retired); refused with a `table` inlet (D7) or with sources on a sealed domain (D8) | refused (unchanged) |
+| `-restartFrom`, `-restartWrite`, `output.restart` | runs (D3 retired) | refused (unchanged) |
+
+**The source.** It is `massFlow` spread uniformly per volume over the box's
+cells, with §125.8.1's cell-centre selection (absolute centre
+`hm.origin + hm.c[c]` in f64, `min <= x <= max` per axis):
+
+```
+mdot'''_c = massFlow / V_box   (c in the box),   V_box = Σ_{c in box} V_c,   0 elsewhere                      (133.33)
+```
+
+It enters exactly as the reacting route's external sources do (§137.10
+(137.8)-(137.9), §159.10 (159.20)-(159.22)), on the bounded non-conservative
+species equations `rho DY_i/Dt = ...` (86.6):
+
+```
+S_i = δ_ik mdot'''_k  -  Y_i Σ_k mdot'''_k        (every solved i; Y_i the step's opening value)            (133.34)
+S_k,mol = S_k,diff + (1 + f_k) mdot'''_k,   f_k = (1/W_N)/(1/W_k - 1/W_N)                                      (133.35)
+```
+
+So (133.21)'s molar sum gains `mdot'''_k/W_k`, the volume the added moles
+occupy: (77.9)'s `S_m/rho` in mixture form. *DERIVED here:* a source over the
+whole of an open duct at rest gives a uniform `Y` with
+
+```
+dY/dt = c (1 - Y)(a Y + b),  a = 1/W_k - 1/W_N,  b = 1/W_N,  c = mdot''' R T/p0
+Y(t) = (K E - b)/(a + K E),  K = (a Y0 + b)/(1 - Y0),  E = exp(c t / W_k)                                   (133.36)
+```
+
+*DERIVED here:* in an open box at uniform `T` the outflow is
+
+```
+Σ_out phi = massFlow R T / (p0 W_k)                                                                         (133.37)
+```
+
+**Decisions taken by recommendation.** Each is listed with its basis.
+1. *Scope: the mixture route only.* The reacting route refuses the three keys
+   at lowering (R24-R26) and keeps its steady and checkpoint refusals.
+   Basis: the docs/20 row targets the dispersion route. The split step owns
+   its own time and reactor state, so the reacting route stays bitwise by
+   construction.
+2. *The source form.* Kilograms per second of one pure solved member over a
+   closed box of cell centres, spread per volume (133.33), so that
+   `Σ mdot''' V = massFlow` to rounding. Basis: the row says kg/s over a
+   region, a per-volume spread conserves the stated kg/s exactly, and one box
+   semantics holds across the format.
+3. *The source physics.* (133.34)-(133.35) exactly as
+   `lowmach_chem::before_flow_with`'s external sources, in this order:
+   - `su_k += mdot'''`;
+   - `net_k += mdot'''`, then `net_k += f_k mdot'''`;
+   - `set_molar_change`;
+   - then the dilution `su_i += -Y_i Σ mdot'''` for every solved `i`. It
+     comes after the molar change and never goes into `net`.
+
+   `Y_i` is the field as it stands at `before_flow`, and `su` is zeroed every
+   outer iteration. The term is explicit, as (159.22) is. Basis: it is the
+   same algebra as §137.10 and §159.10.
+4. *Equal molar mass refused (S1).* If a source member has the inert
+   member's `W`, (133.35)'s `f_k` is undefined
+   (`GasMixture::coefficient(k) == 0.0`), so it is refused by name, as
+   `lowmach_parcels::vapour_member` refuses the vapour.
+5. *`massFlow` is a constant, positive.* A time-varying source would need a
+   per-step device scale on the clock. A sink of a pure member out of a
+   mixture cell is a different term and is refused (R29).
+6. *Regions are whole compositions.* Their sum is checked at lowering and a
+   later entry wins. A region that selects no cell is refused, by §125.8.1's
+   rule. They are applied host-side to `RawScalarField.internal` before
+   `Mixing::new`, so setup, `seed_old_time` and the inert closure all see
+   them. The `T_v` reference stays `species.initial`.
+7. *The time-varying inlet is species-local.* It lives in `SpeciesBc` in
+   `case_chem.rs`, not in a new `ScalarBc` variant. It lowers to §120.1's own
+   `PatchFieldSpec` (`uniformFixedValue`) in one of three forms:
+   - `constant v` in `extra["uniformValue"]`;
+   - a linear clamp table as form 3, `table ((t v) ...)`;
+   - any other table as form 5 in `dicts["uniformValue"]`.
+
+   Every number is written with Rust's shortest round trip. `output` copies
+   `dicts` back, so form 5 writes back as its sub-dictionary.
+8. *One clock, at the new time.* A member with a `uniformFixedValue` patch is
+   set up through `field_setup::setup_scalar_field_timed`; every other member
+   keeps `Species::setup_member`. If at least one non-empty `TimedBcs`
+   results, `Mixing` owns one `F1Kernels` and one
+   `F1Clock::new(t0, f64::from(dt))`, where `t0` is 0 or the checkpoint's
+   `time`. Once per transient step, right after the driver's
+   `t_phys += f64::from(dt)`, `Mixing::advance_boundaries` does
+   `clock.advance`, then `apply_scalar` and `correct_boundary_conditions` on
+   each timed member. Every read in the step therefore sees the boundary at
+   `t^(n+1)`, the time implicit Euler solves at.
+9. *Steady runs (D1 retired).* The existing steady path is used: the species'
+   ddt is SteadyState and `relaxation.Yi` applies. D2 now applies to transient
+   runs only. Two new refusals: D7 refuses a steady run with a `table` inlet,
+   and D8 refuses a steady run on a sealed domain with sources.
+10. *Restart (D3 retired).* `build_restart_data` carries the solved members
+    as `restart_scalar(<member name>, f, bf)` after the turbulence fields.
+    On `-restartFrom`, `Mixing::restore` runs after `Mixing::new` and before
+    the first `update_density`, in this order:
+    1. each member's `f` and `bf` from the checkpoint;
+    2. every member's `inletOutlet` faces switched on the restored flux (the
+       one `Mixing::update_inlet_outlet` reads);
+    3. `Species::initialise`;
+    4. each member's `bf` written from the checkpoint again, over what
+       `initialise` re-derived from a cold start (as the driver's own U/p/T
+       restore does);
+    5. `seed_old_time` per member.
+
+    A checkpoint without a member is refused
+    by name (S4). The `.mcr` field list is name-based, so `VERSION` stays 2
+    and every non-mixture checkpoint is byte-identical. `phi` joins the
+    mixture's reserved names (D6).
+11. *The example* is a new `cases/nh3LeakBox.jsonc`, not an edit of
+    `nh3PuffBox.jsonc`, whose gate values stay as they are.
+12. *T20-SPC-05 folds in here.* That covers the README pair's species clause
+    and the GUIDEBOOK's NH3 paragraph and species bullet.
+
+**Stated limitations.**
+- The arriving mass carries no energy (it takes the cell's `T`) and no
+  momentum (the cell's `U`).
+- There is one member per source entry. Entries may overlap, and they add.
+- `massFlow` is constant.
+- The dilution is explicit, at the `Y` each outer iteration opens with.
+- The timed inlet times `Y` only, so a window's `U` does not stop with its
+  `Y`.
+- `initial.regions` (`T`, `U`, `p`) stays refused beside a mixture.
+- The species clip ledger (§86.9) restarts at zero.
+- A face whose flux changes sign during the checkpointed step switches on the
+  restored flux, not on the flux the continuous run switched on.
+- In the single build the checkpoint `time` is rounded to f32
+  (`restart_shell` takes `Scalar`, in every driver), so a timed inlet's clock
+  resumes up to an f32 ulp of `t` away.
+
+**Refused by name.** At lowering (key, `§133.15` in the message):
+- R24-R26: `species.sources`, `species.regions` and a `uniformFixedValue`
+  condition beside a chemistry block.
+- R27/R28: a source's `species` that is not a member, or is the inert one.
+- R29: a `massFlow` that is not finite and positive.
+- R30/R35: a box with a non-finite bound or `min > max` on an axis.
+- R31-R33: a region's `Y` naming a non-member or the inert member, or a value
+  that is not a fraction.
+- R34: a region's stated sum above 1.
+- R36: a `uniformValue` that is a `constant` or a table value that is not a
+  fraction; a table with no point, a non-finite time, or times not strictly
+  increasing; `repeat` with fewer than two points.
+
+In the driver:
+- D7 (`species.patches`) and D8 (`species.sources`), in `refuse_settings`
+  after D2, D4 and D6.
+- S1 (`species.sources[i]`): one molar mass with the inert member.
+- S2 (`species.sources[i].box`) and S3 (`species.regions[i].box`): no cell
+  selected.
+- S4 (`-restartFrom`): the checkpoint names no field after the member.
+
+**The call order.** At setup:
+1. the regions onto the raw fields;
+2. `Mixing::new` with the clock;
+3. `use_mixture`;
+4. `restore` (on `-restartFrom`, on the restored flux);
+5. `update_density`;
+6. ..., then `enable_sources` before the banner.
+
+Per transient step, `advance_boundaries` runs right after `t_phys`. Per outer
+iteration: (133.26), the source arm, `set_molar_change`, the dilution, then
+§133.14's order. The checkpoint carries `U`, `p`, `phi`, `T`, the turbulence
+fields and the solved members' `Y` by name. `rho` is recomputed from the
+restored `T` and `Y` at the top of the first outer iteration, as in every
+step.
+
+**Gates, measured 2026-12-19 (both builds, `lowmach_mix::tests`, bin tests of
+`ofgpu-lowmach`; `io::case_chem::tests`).** `values.py` (the host closed forms):
+- S1: `Y(1)` 0.08380410557658272 (dt 0.02) and 0.0837915652235842 (dt 0.01)
+  for the forward-Euler twin, and 0.08377901680204669 from (133.36).
+- S1: the outflow 1.4454353721938934e-5 m3/s.
+- ST1: the mass balance 0.01671397147632255.
+
+| test | what | expected | class | measured |
+|---|---|---|---|---|
+| `case_chem_sources_regions_and_timed_inlets_lower` (L1) | two sources (one box overlapping the other), two regions (the second naming one of two members), `uniformFixedValue` `constant` 0.25, a default table and a `repeat`/`step` table: every lowered field bit for bit, `timed`, the three `PatchFieldSpec`s exactly, and §120.1's `F1::parse`/`eval` at eight times bitwise to the hand values; the reacting route without the keys unchanged and equal through a serde round trip | exact | D | passes, both builds |
+| `case_chem_sources_regions_and_timed_inlets_refusals` (L2) | R24-R36, each naming its key and §133.15; a `fixedFluxTemperature` on `Y` a parse error naming `fixedFluxTemperature` and `uniformFixedValue` (in `case_chem_refusals`) | refused | D | passes, both builds |
+| `species_boxes_select_by_cell_centre` (L3) | a 10 x 1 x 1 mesh: x in [0.2, 0.4] selects cells 2, 3, and so does the box from cell 2's stored centre to cell 3's (closed); `rates` of 1e-3 kg/s there: `V_box` the f64 sum, 2e-5, `rate` 50, `Σ rate V = 1e-3`; a box beyond the mesh refused; `apply_regions` writes cells 1-2 (0.4, 0.1) and 3-4 (0.2, 0), counts [4, 2]; an empty region refused | exact; nominal `V_box`, `rate` rel `1e-12` (`1e-6` single) | D | passes, both builds |
+| `a_uniform_source_fills_an_open_duct` (S1) | 20 cells, a wall at `xmin`, an open `xmax`, 1e-5 kg/s of NH3 over the whole duct (`mdot'''` 0.1 kg/(m3 s)), to `t` = 1 s at dt 0.02 and 0.01: (a) `Y` uniform; (b) the forward-Euler twin; (c) (133.36) first order; (d) `T`; (e) the closure; (f) (133.37) | (a) `1e-14` (`1e-7` single); (b) `1e-11` (`2e-6`); (c) ratio in [1.9, 2.1] (printed in single); (d) `1e-9` K (`2e-3` K); (e) `1e-15` (`3e-8`); (f) rel `1e-9` (`1e-5`) | R | f64, dt 0.02 / 0.01: (a) 2.0e-15 / 1.2e-15; (b) 1.0e-15 / 8.3e-16 (the twin 0.08380410557658272 and 0.08379156522358421, equal to `values.py`'s); (c) `e` 2.5089e-5 / 1.2548e-5, ratio 1.99936; (d) 3.1e-12 / 3.8e-12 K; (e) 0 / 0; (f) rel 5.5e-15 / 4.5e-15. Single: (a) **MISSED** 3.9e-7 / 9.8e-7; (b) 2.3e-7 / 5.9e-7; (c) ratio 1.92135; (d) 1.2e-3 / **MISSED** 3.05e-3 K; (e) 3.0e-8 / 2.2e-8; (f) rel 1.8e-6 / 1.5e-6. The single misses are printed and not asserted (the f32 floor of a 1e-15-sized source per step) |
+| `a_source_dilutes_every_other_member` (S2) | S1's duct at dt 0.02 with NH3, CO2 (initial 0.2) and AIR: (a) `Y_CO2/(1 - Y_NH3) = 0.2`; (b) S1's (f); (c) `Y_NH3 > 0.07` | (a) `1e-12` (`1e-6` single); (b) as S1 (f) | R | f64: (a) 8.6e-16; (b) rel 4.5e-15; (c) 0.0785155; single: (a) 5.1e-7; (b) 1.9e-6; (c) 0.0785156 |
+| `species_regions_start_where_they_say` (I1) | the 100-cell duct, regions [0.2, 0.4] NH3 0.5 then [0.3, 0.35] NH3 0.25, one step of 1e-8 s | 5 cells at 0.25, 15 at 0.5, 0 elsewhere, `1e-6` | R | 5 and 15 cells; f64 6.0e-8, single 0 |
+| `a_timed_inlet_follows_its_table` (F1) | T1's tracer duct, the inlet table [[0, 0], [1, 1]], 50 steps of 0.01 s: (a) the inlet face at the end time; (b) every cell against the twin at `g(t) = min(t, 1)` | (a) 4 ulp (single: `t as f32` to 1 ulp); (b) `1e-9` (`2e-4` single) | R | (a) 0 ulp both builds; (b) 6.2e-13 (single 6.4e-6) |
+| `a_constant_timed_inlet_is_bitwise_its_fixed_value` (F2) | NH3 at 0.3 into the duct (PCG pressure), 10 steps: `fixedValue` against `constant` and against a flat table | bitwise | D | bitwise over 4 + 6 arrays, both builds |
+| `a_steady_mixture_reaches_the_transient_fixed_point` (ST1) | 50 cells, inlet 0.5 m/s with NH3 0, 1e-6 kg/s over x in [0.3, 0.4] (5 cells): steady (SIMPLE, 400 iterations) against transient (the same text with PIMPLE/Euler, 20 s at 0.02) | `1e-9` (`2e-5` single) | R | 1.3e-13 (single 1.1e-6); the transient's last second changed nothing; the last 5 cells 0.016733334 against the mass balance `massFlow/(rho_in U A + massFlow)` 0.016713971 (rel 1.16e-3 above; first order in dx, see below) |
+| `a_steady_species_restart_is_bitwise` (R1) | ST1's steady case: 50 iterations and a checkpoint, 50 more from it, against 100 straight | bitwise | D | bitwise over 4 + 6 arrays, both builds |
+| `a_transient_species_restart_matches_the_continuous_run` (R2) | (a) ST1's transient case without species: A to 0.4 s with a checkpoint, B from it to 0.8 s, C straight to 0.8 s; (b) the same with species | (b) bitwise when (a) is | D | (a) bitwise and (b) bitwise, both builds |
+| `a_restart_keeps_the_inlet_clock` (R3) | R2(b) with the inlet NH3 table [[0, 0], [0.8, 0.05]], and a control with the inlet held at a `fixedValue` 0.05 | f64 bitwise; the control bitwise in both builds; single R3 printed | D | f64: R3 and the control bitwise in every field, the inlet face and `t_end` identical. Single: the control bitwise; R3 differs by `max\|Y_B - Y_C\|` 3.7e-9, the checkpoint `time` 0.39999998 being f32 (stated limitation). Before the fix found in review, see below |
+| `shipped_nh3_leak_box_runs` (E1) | `cases/nh3LeakBox.jsonc` to 0.05 s and 0.1 s: finite, `NH3`/`AIR` and no `HRR`, the closure, NH3 > 0 and rising in all 32 source cells, the region's centre, the written `NH3` naming `uniformFixedValue` on `nh3Inlet` | as stated | D | min source-cell NH3 0.019456, 32 of 32 rising, the region centre 0.01987, closure 0 (single 3.0e-8), both builds |
+| `mixture_refusals_name_the_setting` (T4) | D2, D4, D6 (`nut`, `phi`) by name; a steady run (2 iterations) and a checkpoint run (`restart.mcr` written) run; D7, D8, S1 (a TRACER source), S2, S3 and S4 by key | refused / runs | D | all, both builds |
+
+`cases/nh3LeakBox.jsonc` runs its 400 steps to `t` = 4 s (`-endTime 4
+-deltaT 0.01`) in 11.1 s (f64, an RTX 5070 Ti). The banner reads "volume
+sources NH3 0.001 kg/s over 32 cells (0.003999999999999997 m3)" and the
+region selects 576 cells. At 4 s the max NH3 is 0.104, and the written
+`nh3Inlet` holds `uniformFixedValue`, `value uniform 0` and its table.
+
+*ST1's mass balance: first order in dx.* The steady and transient fixed
+points agree to 1.3e-13. The outflow `Y` sits above `massFlow/(rho_in U A +
+massFlow)` = 0.01671397147632255 by an amount that halves with the cell size.
+Measured on ST1's transient text (20 s at 0.02, f64) with only the cell count
+changed, reading the last cell:
+
+| cells | outflow `Y` | rel to the balance |
+|---|---|---|
+| 50 | 1.673333445438e-2 | 1.1585e-3 |
+| 100 | 1.672366127150e-2 | 5.7974e-4 |
+| 200 | 1.671881845429e-2 | 2.9000e-4 |
+
+This is the first-order discretisation error converging to the balance. It is
+not a defect.
+
+*R3, found in review and fixed.* Before the fix, R3 missed bitwise in f64.
+The per-field differences were `T` 2.8e-13, `rho` 8.9e-16, `NH3` 2.8e-17,
+`U` 1.1e-16 and `p` 3.4e-16. The control missed the same way (`T` 2.3e-13,
+`NH3` 2.8e-17).
+
+The cause was in `Mixing::restore`. `update_inlet_outlet_scalar` sets only the
+switch `fr`. `restore` wrote `f` and `bf` and then called
+`Species::initialise`, which re-evaluated every face with the cold-start
+switch. The open outlet's NH3 face therefore took its `inletValue`, and the
+checkpoint's `bf` was lost. The first outer iteration then read that face
+before the species solve corrected it, in `update_density` and in (133.26),
+and in R3 also in `advance_boundaries`. R2(b) was bitwise only because its
+outlet NH3 is 0.
+
+The reviewer's runs:
+- after one restarted step, only `NH3` in cell 49 (next to the outlet) and
+  that cell's faces differed, by 1.06e-22;
+- with the species outlet stated `zeroGradient`, the trio was bitwise over 40
+  steps;
+- the step-20 checkpoint was byte-identical at the end of a run and mid-run.
+
+`rho` was not the cause: `update_density_mixture` recomputes `rho` and its old
+levels at the top of every outer iteration. The fix is decision 10's order.
+
+Labels: (133.33)-(133.37).
+
+### 133.16 Gates through the driver: binary diffusion and the lock exchange (T20-SPC-04, VER-18, `src/bin/validate_gates/ver18.rs`)
+
+No GPL-licensed source was consulted. This section is the `ofgpu-validate`
+section VER-18 (docs/19 4.3), the last section of the run. It spawns the
+sibling `ofgpu-lowmach` on JSONC cases it writes itself, on the
+non-reacting mixture route of §133.13-§133.15, with the initial composition
+set by `species.regions` (§133.15), and reads the written state back. It
+changes no solver, driver, library or kernel file.
+
+**Part A, 1-D binary diffusion.** A duct `x` in `[0, 0.2]` m, a wall at
+`x = 0`, open at `x = 0.2`, gravity 0, `T` = `TRef` = 293.15 K, `D` =
+2.0e-5 m2/s; the pure member A fills `x < x0 = 0.1` m (the region's box
+ends on a face, so exactly half the cells), air the rest. The step's
+similarity solution is (Crank 1975 §2.2)
+
+```
+X_A = (1/2) erfc((x - x0)/(2 sqrt(D t)))                                                            (133.38)
+```
+
+For A1, an equal-`W` pair (`TR`/`AIR`, both 0.0289647 kg/mol), the density
+is uniform and the molar change exactly 0, so `u = 0` and `Y = X` obeys
+`dY/dt = D d2Y/dx2`. For A2, NH3/air, *DERIVED.* At constant `p0` and `T`
+the ideal-gas molar concentration `c = p0/(R T)` is uniform; summing the two
+molar balances gives `d(c v*)/dx = 0`, and `v* = 0` at the wall, so the
+molar-averaged velocity is 0 everywhere. For a binary mixture Fick's law in
+mass form `j_A = -rho D grad Y_A` is the same law as the molar form `J*_A =
+-c D grad X_A`, with the same `D` (Bird, Stewart & Lightfoot 2002, ch. 17),
+so the mole fraction obeys (133.38), and the mass-averaged velocity is
+
+```
+rho u = W_A N_A + W_B N_B = -(W_A - W_B) c D dX_A/dx
+u = -(W_A - W_B) D (dX_A/dx) / W_bar,   W_bar = X_A W_A + (1 - X_A) W_B                           (133.39)
+```
+
+It goes as `t^(-1/2)`, so from the step it is singular at `t = 0`. A2
+therefore starts from (133.38) at `t0` = 1.25 s (`2 sqrt(D t0)` = 1 cm, two
+coarse cells), written as one `species.regions` box per cell (its faces
+bound it, so it selects exactly that cell) holding the mass fraction of
+`X(x_i, t0)`, clamped to [0, 1]; it runs 5 s and is compared with
+(133.38)-(133.39) at `t` = 6.25 s, where the velocity's peak is
+-2.676954e-4 m/s, 3.35 mm into the NH3 side. A1 starts from the step.
+
+**Part B, the lock exchange.** A closed 2-D channel of height `H` = 0.1 m
+and length 12 `H` on `12 n x 1 x n` cells: slip (symmetry) floor and lid,
+no-slip walls at both ends, symmetric sides, `-sealed`, gravity -9.81 in
+`z`. The left half (`x <= 6 H`, a face) is air enriched with CO2 to
+`Y_CO2` = 0.057358705199142046, so that `(1/W)_l/(1/W)_d` = `rho_d/rho_l`
+= 1.02; the right half is air; both at rest at `t` = 0. `species.initial`
+is the light side, so `Y0` and `rho_ref` are the light side's, and
+composition buoyancy (§133.14) drives the flow. Benjamin's (1968) general
+energy-conserving current `U^2 = g' h (H - h)(2H - h)/(H (H + h))` at `h =
+H/2` is
+
+```
+U = (1/2) sqrt(g' H)                         (Benjamin 1968; Shin, Dalziel & Linden 2004)         (133.40)
+g' = g (rho_d - rho_l)/rho_ref = g (rho_d/rho_l - 1),   rho_ref = rho_l,   u_b = sqrt(g' H)         (133.41)
+```
+
+*DERIVED.* (133.41) is (133.30) with `rho_ref = rho_l`: the force per unit
+mass in the dense fluid is `g (rho_d/rho_l - 1)`. `u_b` = 0.14007141035914508
+m/s (`sqrt(9.81 (1.02 - 1) 0.1)`), `nu` = `D_CO2` = 1.4007141035914508e-5
+m2/s (Sc = 1), so `Re_H = u_b H/nu` = 1000 and Härtel's `Gr = (sqrt(g'H/2)
+(H/2)/nu)^2` = 1.25e5.
+
+**Regime.** Boussinesq. The momentum equation is kinematic (§5) and the
+density ratio enters only the force (133.30), so the solver's lock exchange
+is the Boussinesq problem with (133.41)'s `g'`. The ratio `gamma =
+rho_l/rho_d` = 0.98039 is also physically Boussinesq: Birman et al. (2005)
+find that gamma 0.998 reproduces the Boussinesq results and call gamma 0.92
+"close to the limit". Birman's `g'_B = g (1 - gamma)` is 1.96 % smaller
+than (133.41)'s, and Härtel's `g'` on the mean density lies between the
+two, so the reference-density convention moves `Fr` by at most 1 %; the
+section prints `Fr sqrt(g'/g'_B)` beside each value and does not band it.
+
+**The cases** (written by `ver18.rs` with `serde_json::json!`, after
+`lowmach_mix`'s duct skeleton). Part A: `cartesian` `[0, 0, 0]`-`[0.2,
+0.01, 0.01]` on `[n, 1, 1]`; `xmin` a wall (U fixed 0, `T` zero gradient,
+`Y` zero gradient by the route's rule), `xmax` open (U zeroGradient, p
+fixedValue 0, `T` inletOutlet 293.15, `Y` zero gradient), the sides
+symmetry; `nu` 1.5e-5, `buoyancy` densityRatio; PIMPLE with 2 correctors,
+Euler, `div(phi,U)` Gauss linear, `div(phi,T)` bounded Gauss upwind,
+`div(phi,Yi)` bounded Gauss linear; `p` PCG + DIC (§133.14's lesson:
+PBiCGStab + DIC broke down on an NH3 duct's `p`), U/T/Yi PBiCGStab +
+diagonal, tolerance 1e-13 (the house single input 1e-6 under `single`),
+relTol 0, maxIter 1000. Run: `ofgpu-lowmach <case> -endTime 5 -deltaT dt
+-check 100 -restartWrite <steps>`. Part B: `cartesian` `[0, 0, 0]`-`[12 H,
+H/n, H]` on `[12 n, 1, n]`; `xmin`/`xmax` walls, `zmin`/`zmax` symmetry
+(slip), `ymin`/`ymax` symmetry; `T` zero gradient on the walls;
+`div(phi,U)` Gauss linearUpwind grad(U), `div(phi,Yi)` bounded Gauss
+vanLeer, `div(phi,T)` bounded Gauss upwind; `p` PCG + DIC at 1e-8, U/T/Yi
+PBiCGStab + diagonal at 1e-10 (1e-6 under `single`). Run:
+`ofgpu-lowmach <case> -sealed -endTime 8 H/u_b -deltaT 0.5 (H/n)/u_b
+-writeInterval 0.25 H/u_b -check 100 -restartWrite <steps>` - 16 n steps
+and 32 writes.
+
+**Decisions** (taken by recommendation; docs/20 §3 decisions 4 and 7, W2 row
+T20-SPC-04):
+
+1. *One `ofgpu-validate` section, VER-18, appended last, in its own module,
+   writing `docs/vv/results/VER-18.json` in the docs/19 §8 format in both
+   builds.* docs/19 §4.1 makes gates VER sections whose misses are
+   registered while the run goes on, and §8 fixes the record; a bin test
+   can do neither. Appending last moves no section number (VER-15's
+   precedent), so every `-sections` list stays valid. Spawning the sibling
+   `ofgpu-lowmach` is DST-B-LAM's pattern (§159.11), and it is what "through
+   the driver end to end" asks for. One section, two gates: `enter_gate` is
+   called again for Part B, since re-entering replaces the open gate.
+2. *The id is VER-18.* docs/19 §4.3's table ended at VER-17; `VAL-<n>` is
+   docs/17's tracking namespace.
+3. *The written state is read from the run's own `.mcr` checkpoint.* The
+   time directories carry 6 significant digits (the house `writePrecision`),
+   which cannot resolve Part A's 1e-10 twin row; `-restartWrite <steps>`
+   writes the end state as exact f64 (`src/restart.rs`), `p0` with it, and
+   the exact solutions are taken at the checkpoint's own time. Part B's
+   fronts are read from the time directories (6 digits are ample for a
+   front position), each `t` the directory's name.
+4. *Part A runs at a constant diffusion number `r = D dt/h^2` = 0.5 and
+   gates the known-zero-limit orders `p = log2(E_mid/E_fine)` (Roache 2002)
+   of L-inf and L2 (`sqrt(sum e^2 h/L)`).* With `dt` proportional to `h^2`
+   the implicit-Euler error is O(h^2), so the formal order is 2 for both
+   pairs, and docs/19 §4.1's band [p_f - 0.3, p_f + 0.5] = [1.7, 2.5]
+   applies. A1 is also held to its discrete host twin (implicit Euler,
+   central FV, zero flux at both ends, the step on the face at `x0`, a
+   Thomas solve in f64) to 1e-10 (class R: `tol32` 1e-5 under `single`).
+   `1/W_TR - 1/W_AIR` is 0, but the pressure solve leaves a round-off flux
+   at the open face (|u| up to 8.2e-18 m/s in f64), and `inletOutlet`
+   switches between zero gradient and a fixed value on its sign; so `Y` at
+   the open face is zero gradient, which is the twin's boundary for either
+   sign.
+5. *A2 is gated on the mole fraction and on the velocity against
+   (133.38)-(133.39)* - the only closed-form check of (133.21) through the
+   whole driver. The velocity row's norm is `max|u - u_exact|/max|u_exact|`
+   over the cells, `max|u_exact|` the scanned peak of (133.39) (step 1e-5
+   m). A2 starts from (133.38) at `t0` = 1.25 s, not from the step, because
+   the step's exact velocity is singular at `t = 0`. With the step start the
+   orders were 1.2165 / 1.0907 (f64) and 1.2352 / 1.0981 (single), and at n =
+   80 in f64 the run repeated at dt/4 and dt/16 gave E_inf 3.812245e-3 and
+   1.997535e-3 against 9.910943e-3 at r = 0.5, a time error going as about
+   dt^0.88 at fixed h; the mechanism inside the coupled step is not
+   isolated.
+6. *The lock exchange is Boussinesq, slip floor and lid, Re_H = 1000, Sc =
+   1, gamma = 0.98, 2-D.* Slip walls are the configuration of Benjamin's and
+   Shin's theory and of Härtel et al. 2000 §5 and Birman et al. 2005; at
+   Re_H = 1000 the finest level `H/64` meets the DNS requirement `dx <~ (Re
+   Sc)^(-1/2) H = H/32` (Birman §3.1, after Härtel 2000); Re_H 4000 would
+   need n = 128 and about 4x the steps. A non-Boussinesq lock exchange needs
+   a rho-weighted momentum equation, which this driver does not have.
+7. *The front and the window.* Rows are selected by cell centre from the
+   JSONC lowering's own mesh (bottom `z_c < h`, top `z_c > H - h`, each
+   sorted by `x_c`); along a row `c = Y_CO2/Y_d`, `q = 1 - c`, and the front
+   is `flame1d::front_position(q, h, 0.5)`, the first crossing of 0.5 from
+   `x = 0`, linear between centres - on the bottom row the dense nose, on
+   the top row the light nose. `Fr_d = slope(x_d)/u_b`, `Fr_l =
+   -slope(x_l)/u_b`, each slope `fit_slope` over the writes with t* in [3,
+   8] (21 writes; the ends carry 1e-4 in t* for the directories' 6-digit
+   names). Birman et al. 2005 fig. 5: the front speed approaches its steady
+   value after a few `H/u_b`; at t* = 8 the fronts are about 4 H from the
+   gate and 2 H from the end walls; the collocated start-up odd-even mode
+   decays at about `4 nu/h^2` (1.43/s at n = 16, 23/s at n = 64), gone by
+   the window's start (2.14 s).
+8. *The band for Fr is [0.44, 0.52], on both fronts, finest level.* The
+   upper edge is the energy-conserving 1/2 (Benjamin 1968; Shin et al.'s
+   abstract: dissipation "reduc[es] the current speed by a few percent from
+   the energy-conserving value") plus 4 % for the tracker and the finite
+   grid. The lower edge is Härtel et al.'s 2-D slip-wall high-Gr value
+   (`Fr_h` 0.689 at Gr 2e7 and 0.691 at 4e8 and 2e9 on the half height, a
+   limit 0.69 beyond Gr about 1e8, that is `Fr_H` 0.487-0.489) less their
+   10 % laboratory span (their §4.1: 5-10 %), 0.438, which covers the slower
+   front of a lower Gr (`Fr` grows with Gr over their whole range, fig. 4;
+   this gate's Gr is 1.25e5). Birman et al. 2005 (Re 4000, slip, the same
+   `u_b` and `H`): the light front approaches "a steady-state value just
+   below 0.5". The band is fixed and never moved.
+9. *The other Part B rows.* (b3) point symmetry `|Fr_d - Fr_l| <= 0.02` on
+   the finest level (the kinematic momentum makes the problem symmetric,
+   Birman fig. 2(d); the only asymmetry is (133.21)'s small molar-change
+   divergence); the grid study `vv::grid_study` of `Fr_l` with its GCI,
+   printed as the uncertainty; each run's class D rows (the run completes,
+   at least 4 fronts of each row in the window); the sealed box's `p0` at
+   the end, printed against 101325.
+10. *The cost ladder* (VER-15's `RUNG`): rung 0 runs the lock exchange at n
+    = 16/32/64; rung 1 at 12/24/48; rung 2 at 8/16/32 with `div(phi,Yi)`
+    unchanged. The window, the domain and the band never move. Part A runs
+    `N_d = sqrt(D t_end)/h` = 2/4/8 (n = 40/80/160, `dt` =
+    0.625/0.15625/0.0390625 s, 8/32/128 steps) on every rung. The levels
+    first planned, `N_d` = 5/10/20 (n = 100/200/400), were measured before
+    the section was built: one f64 400-cell A1 run took 412 s, and with p's
+    `maxIter` cut to 20 a 20-step probe took 3.3 s against 11.4 s, so the
+    p solve sets that cost; both pairs at that level do not fit the
+    10-minute budget beside Part B. At 2/4/8 the host twin's mid-fine orders
+    against (133.38) are 2.0045 (L-inf) and 2.0033 (L2), as clean as 2.0018
+    and 2.0005 at 5/10/20 (both sets are host tests). The rung is 0: the
+    n = 64 lock exchange alone took 286.8 s in f64 (its log's `done in`;
+    whether the GPU was shared was not recorded), and 133.5 s inside the
+    section.
+11. *SMEDIS v2.4 (Thorney Island, Desert Tortoise, FLADIS) is left out*
+    (docs/20 W5): it has no licence, so it is a future internal-only item,
+    never in the repository - no key, no fetch, no file.
+
+**The gates** (measured 2026-12-19, rung 0, both builds; the section took
+195.9 s in f64 and 319.1 s under `single` on the shared RTX 5070 Ti; every
+printed value was the same in every run of a build, and the result document
+is a byte fixed point of single, f64, single). *2026-12-20 (T20-SPC-06b):*
+A3's rows (a8)-(a10) join Gate VER-18a, measured below with every other
+row's value unchanged (§133.18). Gate VER-18a holds (a1)-(a7):
+it is met in f64 and MISSES under `single` on (a1) at n = 80 and 160 only.
+Gate VER-18b holds (b1)-(b3) and is met in both builds. A gate registers a
+verdict only when it misses, as VER-15's do.
+
+| row | quantity | band | f64 | single |
+|---|---|---|---|---|
+| (a1) | A1 `max|Y - twin|` at n = 40 / 80 / 160 | 1e-10 (class R; 1e-5 under `single`) | 4.490e-13 / 1.899e-12 / 4.124e-12 | 7.480e-6 / 1.385e-5 / 9.545e-5, **MISSED** at n = 80 and 160 |
+| (a2) | A1 L-inf order (mid-fine), t = 5 s | [1.7, 2.5] | 2.0045 (E 1.256695e-2 / 3.181197e-3 / 7.927971e-4) | 2.0284 |
+| (a3) | A1 L2 order | [1.7, 2.5] | 2.0033 (E 4.507020e-3 / 1.114374e-3 / 2.779594e-4) | 2.0160 |
+| (a4) | A1 `max|u|`, printed | - | 1.075e-18 / 3.077e-18 / 8.187e-18 m/s | 5.256e-10 / 1.052e-9 / 2.342e-9 m/s |
+| (a5) | A2 L-inf order of X, t = 6.25 s | [1.7, 2.5] | 1.9897 (E 8.988402e-3 / 2.330832e-3 / 5.868982e-4) | 2.1295 (E 8.986230e-3 / 2.332800e-3 / 5.331443e-4) |
+| (a6) | A2 L2 order of X | [1.7, 2.5] | 1.9903 (E 2.857577e-3 / 7.332948e-4 / 1.845637e-4) | 2.0593 |
+| (a7) | A2 velocity order, `max|u - (133.39)|/max|(133.39)|` | [1.7, 2.5] | 2.0377 (E 1.181838e-1 / 2.599767e-2 / 6.331822e-3) | 2.1239 |
+| (a8) | A3 (§133.18, 2026-12-20) L-inf order of X, t = 6.25 s, `D = D_12` | [1.7, 2.5] | 1.9928 (E 1.157827e-2 / 2.979378e-3 / 7.485510e-4) | 2.0012 (E 1.157870e-2 / 2.975923e-3 / 7.433389e-4) |
+| (a9) | A3 L2 order of X | [1.7, 2.5] | 1.9924 (E 4.061179e-3 / 1.038644e-3 / 2.610299e-4) | 1.9917 |
+| (a10) | A3 velocity order | [1.7, 2.5] | 2.0529 (E 1.436967e-1 / 3.131681e-2 / 7.547398e-3) | 2.0563 |
+| (b1) | `Fr_l`, n = 64 | [0.44, 0.52] | 0.463472 | 0.470278 |
+| (b2) | `Fr_d`, n = 64 | [0.44, 0.52] | 0.463023 | 0.468412 |
+| (b3) | `|Fr_d - Fr_l|`, n = 64 | 0.02 | 4.487e-4 | 1.866e-3 |
+| - | `Fr_d` / `Fr_l` at n = 16 and 32, printed | - | 0.441412 / 0.442135; 0.456273 / 0.456816 | 0.441461 / 0.442133; 0.444218 / 0.532606 |
+| - | grid study of `Fr_l`, printed | - | monotone, p = 1.141, phi_ext 0.4689913, U_fine 6.900e-3 | oscillatory, U_fine 3.070e-1 (Fs 3) |
+| - | `p0` at the end of each sealed run, printed | 101325 | 101325.000000 Pa at every level | the same |
+| - | `Fr sqrt(g'/g'_B)` at n = 64, printed | - | 0.467630 / 0.468083 | 0.473073 / 0.474958 |
+
+Measured beside the rows (recorded in the unit's scratch logs, not in the
+section). (a1): with `Y` `inletOutlet` at the open face the f64 distances
+were 4.438e-9 / 2.038e-10 / 1.244e-11, largest in the cell next to that
+face, and a twin with a fixed 0 there differed by 4.877e-8 and 1.903e-10 at
+n = 40 and 80; with zero gradient they are the table's. Under `single` the
+distances are unchanged by the boundary and their maximum lies in interior
+cells (12 / 48 / 101). (a5)-(a7): with the step start see decision 5. The
+single build's n = 32 lock exchange is the only run whose fronts are not
+point-symmetric (`Fr_l` 0.532606 against `Fr_d` 0.444218); it is the same
+value in every run, and n = 64 is symmetric to 1.9e-3.
+
+**Not claimed.** A2 from the step (it loses the order, decision 5); the A1
+twin at round-off under `single` (it misses at n = 80 and 160); a lock
+exchange at Re_H 4000 or with no-slip floor and lid, partial-depth locks,
+3-D, a non-Boussinesq exchange, or Fr in a grid-converged sense (the study
+is printed, not banded); the single build's n = 32 front; anything about
+SMEDIS (decision 11).
+
+Labels: (133.38)-(133.41).
+
+### 133.17 Mixture-averaged diffusion coefficients: route (b) built (T20-SPC-06a, `src/chem/transport.rs`, `src/mixdiff.rs`, `cuda/mixdiff.cu`)
+
+No GPL-licensed source was consulted. This section builds §133.4's route
+(b) - the first Chapman-Enskog binary diffusion coefficient with
+Lennard-Jones 12-6 constants and the Neufeld, Janzen & Aziz collision
+integral - and the Hirschfelder-Curtiss mixture coefficient (133.12), on the
+host (`LennardJonesSet`), on the device (`cuda/mixdiff.cu`), and as a
+per-cell laminar-diffusivity hook in `ScalarTransport`. No driver and no
+JSONC key changes here; the mixture route's use of it is T20-SPC-06b's.
+
+**Sources and their read state.**
+
+| source | identifier | read here | used for |
+|---|---|---|---|
+| Svehla, *Estimated viscosities and thermal conductivities of gases at high temperatures*, NASA TR R-132 (1962) | NTRS 19630012982; the PDF read has sha256 `f2800954e610767678bff9e66edea0fc301667f2c5e3a91b17d23958208fd8e2` | yes, Table I(a) pp. 20-23 from the page images | the Lennard-Jones constants of decision 13 (US-Government work, public domain) |
+| FDS (NIST) `Source/data.f90`, `SUBROUTINE CALC_GAS_PROPS`, lines 2600-2601 | firemodels/fds `ecef8d4`; sha256 `53a6014527c09edda0fcac03df1fc574471b57a0d847300c871ea48cbc1cc7aa` | yes (NIST's public-service notice, US-Government work) | the eight coefficients of (133.42), and nothing else: FDS's per-bar constant `0.00266E-4` is not used and no FDS code is |
+| Neufeld, Janzen & Aziz (1972) | DOI 10.1063/1.1678363 | **no** (closed) | (133.42)'s fit, its coefficients quoted from FDS |
+| Cantera 3.2.0, `src/transport/GasTransport.cpp` | cantera.org, BSD-3-Clause | reviewed (structure and formulas, not copied) | the first-approximation formula `(3/16) sqrt(2 pi (k_B T)^3/m_kj)/(pi sigma_kj^2 Omega p)`, its Monchick-Mason integrals at `delta* = 0` and its degree-4 fit in `ln T`; the oracle of this section |
+| Foehncraft v2.1.0, `crates/foehncraft-flow/src/species.rs` | chiefenne/Foehncraft, MIT, copyright 2026 Andreas Ennemoser | reviewed (structure only) | the cancellation-free form of (133.44), and the flux split T20-SPC-06b builds |
+| Hirschfelder, Curtiss & Bird (1954); TRANSPORT, SAND86-8246 | book; OSTI 7157265 | **no** | (133.12) stays stated as a model, as §133.4 states it |
+
+The code is written fresh. `src/chem/transport.rs`, `src/mixdiff.rs` and
+`cuda/mixdiff.cu` carry "informed by a review of Cantera 3.2.0
+(BSD-3-Clause) ... and Foehncraft v2.1.0 (MIT) ...; no code was copied" and
+name FDS (NIST) `data.f90` at `ecef8d4` as where the coefficients were read,
+which is the acknowledgement NIST's notice asks for.
+
+**The equations.**
+
+```
+Omega11*(T*) = 1.06036 T*^(-0.15610) + 0.19300 exp(-0.47635 T*) + 1.03587 exp(-1.52996 T*) + 1.76474 exp(-3.89411 T*)
+               (Neufeld, Janzen & Aziz 1972, as printed in FDS data.f90; the paper not read)                     (133.42)
+D_kj = (3/16) sqrt(2 pi (k_B T)^3 / m_kj) / (pi sigma_kj^2 Omega11*(T/eps_kj) p0),
+       m_kj = W_k W_j / (N_A (W_k + W_j)),  sigma_kj = 1e-10 (sigma_k + sigma_j)/2 m,  eps_kj = sqrt(eps_k eps_j) K     (133.43)
+D_km = Σ_{j≠k} Y_j / (W̄ Σ_{j≠k} Y_j/(W_j D_kj)),   W̄ = 1 / Σ_i Y_i/W_i   (= (133.12));
+D_km = Σ_{j≠k} W_j / (W_k Σ_{j≠k} 1/D_kj)   when Σ_{j≠k} Y_j = 0                                                  (133.44)
+```
+
+The sums run over **every** member, the inert included, in `GasMixture`
+order (the solved members, then the inert), in ascending `j`, skipping `k`.
+`k_B` and `N_A` are the exact SI values of `chem::mechanism`
+(`K_BOLTZMANN`, `N_AVOGADRO`). As coded, (133.43) is `pref (T sqrt T) /
+(sigma_kj^2 Omega p)` with `pref = (3/16) sqrt(2 pi k_B^3 / m_kj) / pi`
+formed once per pair; `D_kj == D_jk` bit for bit, and `p` enters as one
+product, so `D(T, 2p) = D(T, p)/2` exactly.
+
+**Decisions (taken by recommendation; T20-SPC-06 brief §3).**
+
+1. *Route (b) as §133.4 planned it.* §133.4 named Chapman-Enskog with
+   Lennard-Jones constants and the Neufeld fit "the plan's route" and held
+   it back only for a read copy of the fit. The fit's eight coefficients are
+   now read where FDS's public-domain source prints them; the paper itself
+   stays unread (table above).
+2. *The exact first approximation, not FDS's 2.66e-7.* (133.43) is the form
+   Cantera 3.2.0 evaluates. At 1 atm its prefactor is 2.628694e-7 m2/s (W in
+   g/mol, sigma in Å); FDS's 2.66e-7 is the same constant per **bar**
+   (2.663525e-7), 1.19 % above it at 1 atm. `p` is the run's thermodynamic
+   `p0` (§25.2).
+3. *Lorentz-Berthelot combining rules, no polar corrections.*
+   `sigma_kj = (sigma_k + sigma_j)/2`, `eps_kj = sqrt(eps_k eps_j)`, as in
+   (133.7). The constants shipped are Svehla's viscosity-fitted 12-6 values,
+   which carry no dipole. Stockmayer `delta*` integrals and Cantera's
+   polar-nonpolar `xi` correction are named and not built.
+4. *(133.12) in its cancellation-free form (133.44), with the equal-trace
+   limit at a pure member.* `(1 - Y_k)/Σ_{j≠k} X_j/D_kj` equals (133.44)'s
+   first line because `X_j = Y_j W̄/W_j`; the second form avoids `1 - Y_k`
+   cancelling near a pure member (Foehncraft writes it so). At `Σ_{j≠k} Y_j
+   = 0` both are 0/0; the limit along equal trace mole fractions of the
+   others is (133.44)'s second line, for two members the binary `D_12
+   W_2/W_1`. Cantera returns 0 there and Foehncraft adds 1e-12 to every `X`;
+   neither is adopted, and the oracle's rows at a pure member are excluded.
+7. *The hook.* A per-cell laminar diffusivity is read exactly where
+   `turbGammaInternal` reads `nu`: `mdGammaInternal`/`mdGammaBoundary` are
+   its expressions with `nu` replaced by `lam[owner]`, `lam[neighbour]` and
+   `lamB[f]`, so the field filled with `alpha_laminar(nu)` is the constant
+   path bit for bit (H1). Mass-weighted equations only; refused with an
+   exchange (a decomposed run).
+8. *One new kernel unit*, `cuda/mixdiff.cu`, last in `KERNEL_UNITS`, with the
+   default flags (not in `FMAD_OFF_UNITS` or `F32_TWIN_UNITS`), so every
+   existing cubin's SASS is unchanged (measured below).
+9. *`ofacc` throughout.* Every device coefficient is formed in `double` in
+   both builds and rounded once to `ofscalar` (`update_density_mixture`'s
+   rule): the single build's `D` is the host value to one rounding.
+10. *The 200 K floor of §133.7 T1.* A `T` below 200 K or not finite is
+   refused on the host (`Error::Refused`, naming `T`, the floor and this
+   section) and gets status 10 with NaN in every output on the device. No
+   upper bound is enforced: the oracle covers 200-1500 K, and above 1500 K
+   the agreement is unmeasured.
+11. *The oracle is two small CSV files an offline tool writes, never a
+   dependency* (below).
+12. *The oracle is a method check with identical inputs, not a validation.*
+   Cantera computes the same first approximation from its own tabulated
+   collision integrals and a degree-4 fit in `ln T` over the phase's range
+   (200-1500 K), and reports its own largest fit error as 1.052e-3
+   (`transport_fitting_errors`, `diff-coeff-max-rel-error`). Validation
+   against measured NH3-air diffusion (Marrero & Mason 1972) is not done.
+13. *The constants*, Svehla (1962) Table I(a), read from the page images,
+   all by Svehla's method 1 (viscosity): NH3 2.900 Å / 558.3 K, air 3.711 /
+   78.6, N2 3.798 / 71.4, O2 3.467 / 106.7, Ar 3.542 / 93.3. Air is one
+   pseudo-species there, which is what the mixture route's `AIR` member is.
+
+Decisions 5, 6 and 14 (the fluxes, their split and the driver's refusals)
+are T20-SPC-06b's. Foehncraft's other choices - Poling's per-bar constant, an
+`X` floor of 1e-12, Brokaw's polar terms, Soret diffusion for light species
+- are not adopted.
+
+**The host.** `LennardJones { sigma_angstrom, epsilon_over_k }`, `omega11`
+(133.42) and `LennardJonesSet` (`new`, `binary_diffusion`,
+`mixture_diffusivities`, `pair_constants`, `names`, `molar_masses`), f64 in
+every build. `new` refuses by name lengths that differ, fewer than two
+members, an empty name, and a `W`, `sigma` or `eps/k` not finite and above
+zero; `binary_diffusion` refuses `T` below 200 K or not finite, `p` not
+finite and above zero, and an index out of range; `mixture_diffusivities`
+adds a `y` of the wrong length or outside [0, 1]. `TransportSet::
+binary_diffusion` and `mixture_diffusivities` still refuse: TM-4513's
+records carry no Lennard-Jones constants, and the message now says that
+route (b) is built for stated constants (`LennardJonesSet`, this section)
+and names the Lewis route as the available alternative.
+
+**The device** (`cuda/mixdiff.cu`, `src/mixdiff.rs`). `MixDiffTable::new`
+uploads `N`, `W` and `pair_constants` (`[sigma_kj m, eps_kj K, pref]`,
+k-major) as `ofacc`, once. `mixture_diffusivity` covers `n` entries (cells
+or boundary faces): `mdStageY` stages each solved member's `Y` as `ofacc`
+and forms their sum in `ofscalar` in member order (`spcAccumulate`'s sum),
+then `mdCoefficients` closes the inert exactly as `spcCloseInert` does
+(`clamp(1 - Σ, 0, 1)` in `ofscalar`), forms `W̄`, every member's `D_km` by
+(133.42)-(133.44) and `ln W̄` in `ofacc`, and rounds each once. Status 0 is
+ok and 10 (`OUTSIDE_TRANSPORT_RANGE`, §133.7's code) is `T` below 200 K or
+not finite, with every output of that entry NaN. `max_status` is the one
+host read: an integer `atomicMax` over the entries, one 4-byte download,
+and only when it is not 0 an `atomicMin` for the first entry carrying it.
+`MixDiffOut::new` allocates every output and staging array once; the
+launchers allocate nothing (§81). One thread per entry, reading only its
+own entry: the coefficients are bitwise reproducible, and the two integer
+reductions' results do not depend on thread order.
+
+**The hook** (`src/scalar_transport.rs`, `src/turbulence.rs`,
+`src/species.rs`). `ScalarTransport::use_laminar_diffusivity` allocates a
+`GpuScalarField` (zeros) and the kernels once; `laminar_diffusivity_mut`
+hands it to the caller to fill, `has_laminar_diffusivity` says whether it
+is set. In `correct_inner`'s mass-weighted arm, with the field set, the
+assembly is `RasCore::assemble_transport_mass_weighted_lam`:
+`assemble_transport_mass_weighted` with `face_diffusivity(.., flow.nu,
+r_sigma)` replaced by `mixdiff::gamma_lam(.., lam, .., r_sigma)`, the
+`rho_f` products and `assemble_after_diffusivity` unchanged. Without the
+field the arm makes today's call, and the constant-density arm is
+untouched. The hook is refused by name on a constant-density equation and
+on a decomposed one. `Species::use_laminar_diffusivity` calls it for every
+solved member and `laminar_diffusivity_mut(i)` passes through; a member
+with species boundary-condition rules (§120.15) and a laminar field is
+refused by name in `correct_with_density`, because the film law reads the
+constant `nu_lam` (JSONC never builds both, so the refusal is defensive).
+
+**The oracle.** `tools/oracle/cantera_mixdiff.py` runs Cantera 3.2.0 from an
+isolated venv (its docstring gives the recipe; any other Cantera version is
+refused by name) and writes `reference/cantera-mixdiff/mixdiff.csv` (858
+rows, Cantera's `mix_diff_coeffs`, sha256
+`df164dae27044fe1575b59e33f4c216574fc122b09e604d81060d7dfc6a2d86f`) and
+`binary.csv` (91 rows, `binary_diff_coeffs` at `X_NH3` = 0.5, sha256
+`c86dc35aa935801c8876c2a1f0648d5ca089a46b819862149672adc12b51de0a`). The
+mixtures are `nh3_air` (NH3, AIR) and `nh3_n2_o2_ar` (NH3, N2, O2, AR; dry
+air N2 0.78084, O2 0.20946, Ar 0.00934, US Standard Atmosphere 1976,
+normalised over the three); the states `T` in {200, 250, 293.15, 300, 350,
+400, 500, 600, 800, 1000, 1200, 1500} K at 101325 Pa plus 300 K at 202650
+Pa, `X_NH3` in {0, 0.01, 0.05, 0.1, 0.2, 0.3, 0.5, 0.7, 0.9, 0.99, 1}. The
+tool writes its own phase from Svehla's constants (no dipole, no
+polarizability; constant-cp thermo on 200-1500 K, which sets Cantera's
+fitting range; the pseudo-element `Ai` at 28.9647 g/mol carries air), not
+from `gri30.yaml` (§129.6). Rows where a member's `X` is exactly 1 are
+flagged `pure = 1` (39 rows). The files are committed with their digests in
+`reference/PROVENANCE.md` (`cantera-mixdiff-mix`, `cantera-mixdiff-binary`)
+and read by the tests through `include_str!`; no Cargo, npm or runtime path
+imports Cantera. *Licence basis:* the files are numerical output of a run of
+Cantera (BSD-3-Clause), which is neither distributed nor a dependency; no
+Cantera source, data file or mechanism is copied, so NOTICE carries no
+Cantera licence (docs/20a §0). The inputs are a US-Government work (NASA),
+public domain. *What it checks:* that this route evaluates the same first
+approximation with the same constants to within Cantera's own fit error.
+*What it does not:* the constants' accuracy, the model's against
+measurement, polar molecules, or anything above 1500 K.
+
+**Stated limitations.** Lennard-Jones 12-6 only, with no polar or `delta*`
+correction (NH3 is carried by Svehla's viscosity-fitted 12-6 constants); no
+Soret or pressure diffusion; the 200 K floor, and no measurement above
+1500 K; the Neufeld fit's own stated validity range was not read, so it is
+not enforced; decomposed runs are refused by the hook.
+
+**Gates (both builds; the host is f64 in both).**
+
+| test | what | expected | class | measured |
+|---|---|---|---|---|
+| T1 `neufeld_omega11_is_the_printed_fit` (tests/chem_transport.rs) | (133.42) at T* 0.3, 0.5, 1, 2.5, 5, 10, 100 against stated values of the four-term sum | 1e-14 rel | R | within 1e-14 in both builds (asserted, not printed) |
+| T2 `binary_diffusion_is_the_first_chapman_enskog_approximation` | (133.43) on NH3-AIR at 300 K, 1000 K and 300 K / 2 atm, NH3-N2 and N2-O2 at 293.15 K, against the formula in SI constants; `D_kj == D_jk` bitwise; `D(T, 2p)/D(T, p) = 1/2` | 1e-14 rel; bitwise; 1e-15 | R | worst 4.441e-16 (`D(NH3,AIR)` 300 K 2.2077648558416647e-5 m2/s); symmetric bitwise; the ratio within 1e-15, in both builds |
+| T3 `mixture_diffusivities_hold_the_hirschfelder_curtiss_identities` | (133.44): (a) binary `D_1m = D_12 W_2/W̄`, `D_2m = D_12 W_1/W̄`; (b) the quaternary at `X_NH3` 0.1 in dry air against stated values; (c) the pure limit; (d) the binary trace `D_12` | 1e-14 rel | R | within 1e-14 in both builds (asserted) |
+| T4 `route_b_refuses_by_name` | `T` 150 K / NaN, `p` 0, an index out of range, a `y` of the wrong length or outside [0, 1], a constant not above zero or NaN, lengths that differ | `Error::Refused` naming the input | D | every refusal by name, both builds |
+| `transport_route_b_named` (CHR-08, its expected text moved by design) | `TransportSet`'s two route-(b) entries | refused, naming `LennardJonesSet`, §133.17, TM-4513 and the Lewis route | D | passes in both builds; at failing-first it failed on the old text |
+| O1 `mixture_diffusivities_match_the_cantera_oracle` | 819 non-pure rows of `mixdiff.csv` and 91 of `binary.csv`, the file's molar masses, Svehla's constants | 2e-3 rel per row | P | worst 8.9828e-4 in both files (`nh3_n2_o2_ar`, 250 K: N2 at `X_NH3` = 1, the NH3-N2 pair), in both builds |
+| K1 `mixdiff::tests::the_device_coefficients_match_the_host` | 4096 seeded entries (NH3, N2, O2 solved, Ar inert; a zeroed solved `Y` every 7th, pure NH3 every 31st, T uniform on [200, 1500) K, p0 101325 Pa) and three refused entries (T 150, NaN, 199.999) | f64: `D_km` 1e-12 rel, `ln W̄` 1e-14 abs; single: 1e-6 rel both; the inert bitwise; status 10 and NaN on the refused entries; `max_status` (10, 4096) over all and (0, 0) over the valid | R | f64 6.6613e-16 / 4.4409e-16; single 5.8971e-8 / 3.5491e-8 (`ln W̄` relative); the inert bitwise and the status rows exact in both |
+| H1 `scalar_transport::tests::a_laminar_diffusivity_field_filled_with_the_constant_is_the_constant_path` | 4^3 box, seeded density, a non-solenoidal flux, `nu_t` 2e-5, Pr 0.05 / Pr_t 0.7, a fixedValue inlet, 3 mass-weighted steps, the field filled with `alpha_laminar(nu)` against the constant path; then twice the constant; and the constant-density equation | bitwise on `f` and `bf`; moves by > 1e-6; refused by name | D | 64 cells and 96 boundary faces bitwise in both builds; twice the constant moves `psi` by 2.6550e-2 (f64) / 2.6550e-2 (single); the refusal names `use_mass_weighting` |
+
+Labels: (133.42)-(133.44).
+
+### 133.18 Mixture-averaged diffusion in the mixture route (T20-SPC-06b, `src/io/case_chem.rs`, `src/bin/lowmach_mix/`)
+
+No GPL-licensed source was consulted. `ofgpu-lowmach`'s non-reacting
+mixture route (§133.13-§133.15) takes §133.17's coefficients as an opt-in
+diffusion model: Hirschfelder-Curtiss fluxes in mole-fraction gradients with
+the mass correction, so that the members' fluxes sum to zero on every face.
+Without the key every arm is the code before this section, byte for byte.
+
+**The keys.** `species.transport` gains `lennardJones`, name -> `{ "sigma"
+(Å), "epsilonOverK" (K) }` for EVERY member, the inert one included:
+
+```
+"species": { ..., "transport": { "model": "mixtureAveraged",
+                                 "lennardJones": { "NH3": { "sigma": 2.900, "epsilonOverK": 558.3 },
+                                                   "AIR": { "sigma": 3.711, "epsilonOverK": 78.6 } } } }
+```
+
+| key | mixture route | reacting route |
+|---|---|---|
+| `transport.model` absent | constant D/Sc (§133.13, bitwise) | Lewis (§133.4) |
+| `transport.model: "mixtureAveraged"` | (133.42)-(133.47); needs `lennardJones` for every member; refuses `D`, `Sc`, `species.cp` | refused (TM-4513's records carry no Lennard-Jones constants; the species equation is not wired) |
+| `transport.model: "lewis"` | refused (R37) | Lewis |
+| `transport.lennardJones` | only with `mixtureAveraged` (R38) | refused (R44) |
+| `transport.Sct` | as §133.13 | as §133.4 |
+
+Every solved member lowers to `MemberDiffusivity::MixtureAveraged`, whose
+`d(nu)` is 0 (the species set then carries `Pr = Scalar::MAX`, and the
+hook of §133.17 replaces the laminar half), and `LoweredMixture::
+mixture_averaged` holds the constants in `names` order.
+
+**The flux.** With `X_k = Y_k W̄/W_k`, so that `(W_k/W̄) ∇X_k = ∇Y_k + Y_k ∇ln W̄`:
+
+```
+Γ_k = -ρ D_km (W_k/W̄) ∇X_k + Y_k Σ_j ρ D_jm (W_j/W̄) ∇X_j  -  (μ_t/Sc_t) ∇Y_k
+    = -ρ (D_km + ν_t/Sc_t) ∇Y_k  -  ρ D_km Y_k ∇ln W̄  +  Y_k F,   F = Σ_j ρ D_jm (∇Y_j + Y_j ∇ln W̄)            (133.45)
+Γ_k,f·S_f = -[ρ_f (D̄_km,f + ν̄_t,f/Sc_t) |S_f| snGrad(Y_k)]_implicit + E_k,f
+E_k,f = Y_k,f (C_f - G_k,f),   G_k,f = ρ_f D̄_km,f |S_f| snGrad(ln W̄)_f,
+C_f = Σ_j [ ρ_f D̄_jm,f |S_f| snGrad(Y_j)_f + Y_j,f G_j,f ]                                                     (133.46)
+su_k = -(∇·E_k)_c,   net_k = (∇·[ρ_f (D̄_km,f + ν̄_t,f/Sc_t)|S_f| snGrad Y_k])_c - (∇·E_k)_c   (+ §133.15's source arm) (133.47)
+```
+
+`D̄_km,f = w D_km,P + (1 - w) D_km,N` on an internal face and `D_km,b` on a
+boundary face (`mdGammaInternal`/`mdGammaBoundary`, r = 0 for the laminar
+`G` and `C`); `Y_k,f` is `interpolate_linear` (a boundary face takes the
+field's value); `snGrad` is `fv::sn_grad_flux`'s orthogonal flux; `ρ_f` is
+the linear face density `before_flow` already forms. Every sum over `j`
+runs over every member, the inert included: its cells are the closed
+`clamp(1 - Σ_i Y_i, 0, 1)` that `mdCoefficients` writes beside the
+coefficients, and its boundary faces are closed the same way from the
+solved faces, not read from `Species::inert().bf` (whose faces are
+zero-gradient). The inert's and `ln W̄`'s faces are held as fixed values
+(`fr` 1, `refValue` the face), so their `snGrad` is the evaluated face's.
+
+*The identity* (§133.5's `species_fluxes_sum_to_zero`, built as M1). Per
+face, with `F_k = ρ_f D̄_km,f |S_f| snGrad Y_k`, `Σ_k (-F_k + E_k) = -Σ_k F_k
++ (Σ_k Y_k,f) C_f - Σ_k Y_k,f G_k,f = 0` because `Σ_k Y_k,f = 1`: linear
+interpolation of a set that sums to one sums to one, and the boundary inert
+is closed from the solved faces. The turbulent part sums to zero by itself
+and stays outside the correction.
+
+*The binary check* (A3). For two members (133.45) is `-ρ D_12 ∇Y_1`
+exactly (Bird, Stewart & Lightfoot 2002, ch. 17), since `D_1m W̄/W_2 =
+D_12`, so §133.16's similarity solution (133.38)-(133.39) holds with `D =
+D_12(T, p0)`.
+
+**Decisions (taken by recommendation; T20-SPC-06 brief §3).**
+
+5. *The flux is Hirschfelder-Curtiss in mole-fraction gradients with the
+   mass correction (133.45), not (133.5)'s `Y`-gradient form.* With
+   (133.12)'s `D_m`, `-ρ D_m ∇Y_m` misses Fick's binary law by the factor
+   `W_2/W̄` (1.26 for NH3/air at `X` = 0.5); the `X` form gives it back
+   exactly (`D_1m W̄/W_2 = D_12`), and it is the flux Cantera's
+   mixture-averaged model evaluates. The correction keeps Day & Bell's
+   mass-weighted redistribution (§133.3), now over the Hirschfelder-Curtiss
+   driving forces. Turbulent diffusion stays `-(μ_t/Sc_t) ∇Y_k`, which sums
+   to zero by itself.
+6. *Implicit Fick-in-`Y`, explicit rest.* Implicit: `-ρ (D_km + ν_t/Sc_t)
+   ∇Y_k` with the per-cell `D_km`, through §133.17's hook. Explicit (`su`):
+   the `∇ln W̄` term and the correction, both at the outer iteration's
+   opening `Y`, as the molar change already is. Both explicit terms are
+   first-derivative transport terms of size `D ∇ln W̄`; implicit treatment
+   would couple every member's matrix. Foehncraft v2.1.0 (MIT, reviewed)
+   splits the flux the same way (`∇Y_k + Y_k ∇ln W̄`). The lag is O(Δt) and
+   vanishes at a steady fixed point.
+10. *The 200 K floor at run time.* `update_diffusivities` reads the maximum
+   status once per outer iteration for the cells and once for the boundary
+   faces (`mixdiff::max_status`, one 4-byte read each, a second only on a
+   refusal) and refuses by name: `species.transport.model: mixtureAveraged:
+   T = <T> K at <cell c | boundary face f> is below the 200 K floor of the
+   Lennard-Jones route (SPEC-LIT §133.17, §133.7)` ("is not finite, outside"
+   for a non-finite `T`). The read is a host read; `ofgpu-lowmach` captures
+   no CUDA graph, so it sits outside any captured region. The device does
+   not clamp a negative solved `Y` before forming `W̄` and `D` (§133.17);
+   `Species` clips `Y` to [0, 1] after each solve, so nothing reaches it.
+14. *Refusals of this route.* `species.cp` beside `mixtureAveraged` (R43),
+   because (133.17)'s enthalpy diffusion reads each member's constant `D`;
+   the reacting route keeps refusing `mixtureAveraged`, because its TM-4513
+   records carry no Lennard-Jones constants and `lowmach_chem`'s species
+   equation is not wired; `lennardJones` beside a chemistry block (R44).
+
+**The call order.** Setup: `Mixing::new` -> `GasState::use_mixture` ->
+`restore` -> `update_density` -> (`enable_composition_buoyancy`,
+`enable_member_cp`) -> `enable_mixture_averaged` -> `enable_sources`.
+`enable_mixture_averaged` builds the `LennardJonesSet` in `GasMixture` order
+with the case's molar masses, the `MixDiffTable`, every array the two
+calls below use (per member `D_km` fields, the closed inert and `ln W̄`
+fields, the `F`, `G`, `Y_f`, `E` face fields, `C`, scratch), the hook on
+every solved member and their sources `su` (`enable_sources` keeps them,
+so the two compose in either order). Per outer iteration:
+`update_inlet_outlet` -> `update_density` -> `update_virtual_temperature`
+-> `update_diffusivities` -> `before_flow` -> ... `update_diffusivities` is
+a no-op (no launch) without the model; with it, (133.42)-(133.44) on the
+cells (`T.f`, the solved `f`) and the boundary faces (`T.bf`, the solved
+`bf`) at `gas.p0()`, the status read, then every member's `D_km`, the
+closed inert and `ln W̄` into their fields and each solved member's `D_km`
+into its laminar field. `before_flow` then follows (133.46)-(133.47): per
+member `j` (all `N`) the laminar `gamma_lam` (r = 0) times `ρ_f`, `F_j` and
+`G_j` (`sn_grad_flux` on `Y_j` and on `ln W̄`), `Y_j,f`; `C`; `E_j`; per
+solved `k`, `su_k` zeroed then given `-div(E_k)` (`fvc_div_surface`), and
+`net_k` = the divergence of the implicit flux (`gamma_lam` with r = 1/Sc_t
+times `ρ_f`) minus `div(E_k)`. §133.15's source arm then adds to `su` (it
+no longer zeroes it when the model is on), and `set_molar_change` and the
+dilution follow as before. Nothing is allocated after
+`enable_mixture_averaged` (§81). `ma_snapshot` is the test readout:
+`MA:fluxSum` = `max_f |Σ_k (-F_k + E_k)|` and `MA:fluxScale` = `max_f Σ_k
+|-F_k + E_k|` over every internal and boundary face, the inert's `E_N`
+included, from the last `before_flow`, summed on the host in f64. The
+banner's clause "D_k from .. to .. m2/s" becomes "mixture-averaged
+diffusion (Hirschfelder-Curtiss with the mass correction, SPEC-LIT
+§133.17-§133.18), Lennard-Jones constants for <names>".
+
+**Refusals**, each naming its key and this section: R37
+`species.transport.model` `"lewis"` (a reacting case's model) or any other
+value but `"mixtureAveraged"`; R38 `species.transport.lennardJones` without
+`mixtureAveraged`; R39 a member, the inert included, without constants
+(naming it and Svehla 1962 NASA TR R-132 Table I as a public source); R40
+`species.transport.lennardJones.<n>` not a member; R41
+`...lennardJones.<n>.sigma` / `.epsilonOverK` not finite and above zero;
+R42 `species.transport.D` / `.Sc` beside `mixtureAveraged`; R43
+`species.cp` beside it; R44 (`refuse_mixture_keys`)
+`species.transport.lennardJones` beside a chemistry block. At run time, the
+200 K floor of decision 10.
+
+**Gates (2026-12-20, both builds).**
+
+| test | what | expected | class | measured |
+|---|---|---|---|---|
+| L4 `io::case_chem::tests::case_chem_mixture_averaged_lowers` | a `mixtureAveraged` case lowers to `MixtureAveraged` per solved member and the constants in `names` order | exact | D | passes in both builds |
+| L5 `case_chem_mixture_averaged_refusals` (and one row in `case_chem_refusals`) | R37-R44 and the reacting route's refusal | refused by key, naming §133.18 | D | every refusal by name, both builds |
+| M1 `lowmach_mix::tests::mixture_averaged_fluxes_sum_to_zero` (§133.5's `species_fluxes_sum_to_zero`) | 50-cell duct, NH3/O2/AR solved, N2 inert, Svehla's constants, NH3 0.3 over x < 0.5, 20 steps of 0.01 s: (a) `MA:fluxSum/MA:fluxScale`; (b) `max|Σ Y - 1|` with the inert, every Y in [0, 1]; (c) the same case at constant D 2e-5 | (a) 1e-14 (single 1e-6); (b) 1e-12 (single 3e-6); (c) NH3 differs by > 1e-4 | A | (a) 1.3448e-16 f64 / 2.2468e-8 single; (b) 0 / 4.377e-8, bounded in both; (c) 6.5740e-4 / 6.5732e-4 |
+| T4 (a row of `mixture_refusals_name_the_setting`) | M1's case at 150 K | refused naming `T = 150 K` and the 200 K floor | D | passes in both builds |
+| A3, VER-18 (a8)-(a10) (§133.16) | NH3/air under `mixtureAveraged`, `D_12` = 2.1118521854507903e-5 m2/s, from (133.38) at 1.25 s, compared at 6.25 s | orders in [1.7, 2.5] | A | f64 1.9928 / 1.9924 / 2.0529; single 2.0012 / 1.9917 / 2.0563 |
+| `the_a3_case_is_the_lennard_jones_binary` (ofgpu-validate) | `D_12` through `binary_diffusion` against the literal, r = 0.5279630463626975 per level, (133.39)'s extremum at 6.25 s, the lowered case | 1e-15; 1e-15; at x - x0 = -0.00344 m, -2.750791302992904e-4 m/s to 1e-12 | R | passes in both builds |
+
+A3's errors are 1.29-1.31 times those of the T20-SPC-06 brief's
+constant-`D_12` proxy (8.855830e-3 / 2.303394e-3 / 5.809666e-4 against
+1.157827e-2 / 2.979378e-3 / 7.485510e-4 in f64); the orders are second.
+The difference is the explicit part's lag, measured by a supervisor probe
+(a scratch run, not a test): on n = 80 at `dt`, `dt/4` and `dt/16`
+(0.15625, 0.0390625, 0.009765625 s), A3's case gives E_inf(X) 2.979378e-3
+/ 1.061847e-3 / 6.005041e-4 and the constant-`D_12` case 2.303394e-3 /
+9.037767e-4 / 5.601305e-4, so the gap 6.7598e-4 / 1.5807e-4 / 4.0374e-5
+falls by 4.28 and 3.92 per quartering of `dt` - first order in `dt`,
+which is O(h^2) at `dt ∝ h^2` - and extrapolates to about 1e-6 as `dt ->
+0`, so the per-face interpolated `D_1m` adds next to nothing. For two
+members the implicit `D_1m = (W_2/W̄) D_12` exceeds `D_12` and the explicit
+terms take the excess back, `+ρ (W_2/W̄ - 1) D_12 ∇Y_1` at the opening `Y`:
+an anti-diffusive explicit part, which enlarges Euler's O(dt) error
+constant. The T20-SPC-06 brief expected A3 within a few percent of the
+proxy; that expectation missed this, and no band moves. Without the key every path is the code
+before this section: `diff -r` of `nh3PuffBox.jsonc` (`-endTime 0.5
+-deltaT 0.01`), `nh3LeakBox.jsonc` (`-endTime 0.1 -deltaT 0.01`) and
+`plume.jsonc` (`-iters 20`) between the binaries before and after is
+empty, VER-18's A1, A2 and B values and document entries are unchanged,
+and every cubin's SASS is identical in both builds (no kernel changed).
+
+**Stated limitations.** The explicit part lags one outer iteration (per
+face `Σ Γ = 0` holds at the lagged state, and the inert absorbs the
+implicit update's O(ΔY) imbalance); the explicit fluxes use the orthogonal
+`snGrad` while the implicit laplacian applies the case's non-orthogonal
+correction, so they differ at O(non-orthogonality); `species.cp` is refused
+and the reacting route is not wired; the `D_km` fields are not written as
+output; decomposed runs are refused by §133.17's hook.
+
+Labels: (133.45)-(133.47).
 
 ---
 
@@ -53479,7 +56306,7 @@ implementation detail from that catalogue is used (plan §2.6).
 |---|---|---|---|
 | `names` | string array | — (required) | duplicate name; a name not in the thermo set (§128) |
 | `inert` | string | — (required) | absent, or not in `names` |
-| `transport.model` | `mixtureAveraged` \| `lewis` | `lewis` | `mixtureAveraged` until §133's route (b) is read (§133.4) |
+| `transport.model` | `mixtureAveraged` \| `lewis` | `lewis` | `mixtureAveraged` until §133's route (b) is read (§133.4); *2026-12-20 (T20-SPC-06b):* route (b) is built (§133.17) and the mixture route takes `mixtureAveraged` (§133.18), but the reacting route still refuses it: TM-4513's records carry no Lennard-Jones constants and its species equation is not wired |
 | `transport.Le` | object name → number | 1 for every species | non-positive |
 | `transport.Sct` | number | §19's | non-positive |
 | `initial`, `patches` | per species, as `initial`/`patches` for any scalar | — | a species with no initial value |
@@ -53931,7 +56758,22 @@ from a running model's `mixing_rate()`, for the driver. Then:
   on it.
 
 CHR-12b replaces the refusal on `ofgpu-lowmach`'s path for a JSONC case
-(§133.11); the dictionary route stays refused. The dust model's `combustion.model` `FSC`/`TFC` keys
+(§133.11); the dictionary route stays refused.
+
+**The non-reacting route (T20-SPC-01).** On the JSONC route a `species`
+block with no `chemistry` and no `combustion` block is no longer refused:
+`case_chem::lower_species_route`, the JSONC entry point, lowers it onto a
+`LoweredMixture` in `LoweredCase::mixture` (§133.13), which only
+`ofgpu-lowmach` runs; `refuse_chemistry` refuses it in every other driver.
+The sentence above, "A `species` block without `chemistry` is refused", now
+holds for `lower_blocks` and so for the dictionary route only. `species.W`,
+`species.thermo`, `species.transport.D` and `species.transport.Sc` belong to
+that route and are refused beside a chemistry block; `combustion` without
+`chemistry` is refused on both. `species.compositionBuoyancy` lowers on both
+routes (§133.14); `species.cp` belongs to the mixture route and is refused
+beside chemistry. `species.sources`, `species.regions` and a
+`uniformFixedValue` species condition belong to the mixture route too and are
+refused beside chemistry (§133.15). The dust model's `combustion.model` `FSC`/`TFC` keys
 and its `dust` block lower in `src/io/case_dust.rs` instead (§157.7, DST-06). A case without the
 three blocks lowers, serialises and runs exactly as before.
 `docs/schema/case-1.json` is regenerated (§137.2).
@@ -57940,7 +60782,9 @@ removed. Every other solve keeps §141.5's refusal naming `set_gamg`: a hierarch
 the pressure equation is solved by a `PbicgstabBackend` (the SIMPLE/PISO core of `src/simple.rs` with
 the backend a driver hands it, as `ofgpu-buoyant`, `ofgpu-lowmach` and `ofgpu-datacentre` do, the CHT
 flow of `src/cht/flow.rs`, and the ALE and Turek-Hron flows). `ofgpu-vof`'s `p_rgh`, the compressible pressure, the energy and turbulence equations and
-`dist_solve` do not build one. AMG-05 adds GAMG as a backend of its own.
+`dist_solve` do not build one. AMG-05 adds GAMG as a backend of its own. (2026-12-19, T20-VOF-07)
+`ofgpu-vof`'s `p_rgh` now builds one, through a `GamgBackend` of its own (§20.10); its `U` and `T` refuse
+GAMG when the case is read.
 
 Sources: no new literature. The key names are the case format's, as `fvSolution` files write them;
 what each key does here is the setting of §141.3 or §141.5 it is mapped onto, stated below. OpenFOAM's
@@ -58062,7 +60906,8 @@ reports is what a solve in a time loop costs: the matrix download, the re-gather
 `set-up` column (the `setup` call plus that time) beside the `solve` column. A third defaulted method,
 `run_summary`, gives `ofgpu-buoyant` the line it prints at the end of a run: aggregations built,
 re-gathers and the mean of each. `auto` still picks the fastest survivor by measurement only. No
-default moves: `-backend` is `auto` as before, and no backend is preferred by a rule.
+default moves: `-backend` is `auto` as before, and no backend is preferred by a rule. (2026-12-19,
+T20-VOF-07) `GamgBackend` also serves `ofgpu-vof`'s `p_rgh`, outside the selector (§20.10).
 
 #### 141.8.1 The gates
 
@@ -59282,13 +62127,236 @@ a measurement of the intercept.
 **Not claimed.** The oracle discretises each model's equations on TG0's cells; its table is the models' answer on
 that cell set with a pinned wall-cell omega, not a device run and not validation of the solver. Wilcox 2006 exists
 only in the oracle: there is no device kernel, case keyword or registry row (VAL-22a-c, conditional on D-VAL-5).
+(2026-12-19, T20-TRB-03a: on the device in §143.3, per docs/20 §3 row 3; the case keyword is §143.4.)
+
+### 143.3 Wilcox 2006 on the device (VAL-22a/b, T20-TRB-03a)
+
+`No GPL-licensed source was consulted.` docs/20 §3 row 3 reverses D-VAL-5's outcome (§143.2) and builds the model on
+the device. Sources: §143.2's, i.e. the NASA TMR page as (143.15) transcribes it, citing Wilcox, *AIAA J.* 46(11)
+(2008) 2823-2838, doi:10.2514/1.36541, and Wilcox, *Turbulence Modeling for CFD*, 3rd ed. (DCW, 2006) (both cited,
+not read); Patankar (1980) §4.2 for the source split. Files: `cuda/k_omega_2006.cu` (`kw06Ratio`, `kw06Nut`,
+`kw06OmegaSources`, default fmad, not in `FMAD_OFF_UNITS`) and `src/models/k_omega_2006.rs` (`KOmega2006Coeffs`,
+`Kw06Kernels` and its three launchers, `KOmega2006`, `pub mod twin`, the tests). No case reaches the model yet: the
+keyword is §143.4 (T20-TRB-03b).
+
+**The stress limiter and the eddy viscosity (143.19)**, `g_ij = dU_j/dx_i` (the device layout), per cell:
+
+```
+tr = g_ii,  dd = Σ_ij (g_ij + g_ji) g_ij,  P = dd - (2/3) tr^2       (sstProductionByNut's arithmetic, sst.cu)
+Pc = max(P, 0),  omega_hat = max(omega, C_lim sqrt(Pc / beta*))
+nu_t = min(v, nutMax),  v = omega_hat > 0 ? max(k, 0)/omega_hat : nutMax                                (143.19)
+```
+
+`P` is `2 Sbar_ij Sbar_ij` (`Sbar` the traceless strain) and is non-negative in exact arithmetic; `Pc` removes a
+rounding-negative `P` from both the square root and the production. With `C_lim = 0` and `omega > 0`, (143.19) is
+`turbNutKOmega` (§6.2) bit for bit. In the pipe, `P = (dU/drho)^2` and (143.19) is (143.16).
+
+**The omega sink coefficient (143.20)**:
+
+```
+O_ij = (g_ij - g_ji)/2,   Sh_ij = (g_ij + g_ji)/2 - (tr/2) delta_ij
+chi  = |Σ_i Σ_j Σ_k O_ij O_jk Sh_ki| / (beta* omega)^3      (i outer, then j, then k; one product per term)
+f_beta = (1 + 85 chi)/(1 + 100 chi)                                                                      (143.20)
+```
+
+`chi` is transpose-invariant (`Sh` is unchanged and `O` changes sign in each of its two factors), so the device layout
+and the oracle's `grad_u[i][j] = du_i/dx_j` give the same sum. The 85 and 100 are struct fields (`f_beta_num`,
+`f_beta_den`) so a test can set them; with both 0, `f_beta` is exactly 1 for any finite `chi`.
+
+**The omega sources (143.21)**, assembled as `... + sp psi = su` (Patankar's split: the destruction implicit and
+positive, the production and the cross-diffusion explicit and non-negative):
+
+```
+dot = grad k . grad omega   (gk.x gw.x + gk.y gw.y + gk.z gw.z)
+su  = gamma (omega/omega_hat) Pc + (dot > 0 ? (sigma_do/omega) dot : 0)
+sp  = beta_0 f_beta omega                                                                                (143.21)
+```
+
+`gamma (omega/omega_hat) Pc` is `gamma (omega/k) nu_t P` with `nu_t = k/omega_hat`, written without the division by
+`k` (the oracle's (143.16) form); the zero clause gives `+0.0` exactly. `grad k` and `grad omega` are
+`fvc_grad_scalar_scheme` under the case's `gradSchemes` entry (`TurbulenceControls::grad_scheme`). The k equation is
+§6.2's: `G = nu_t P` from `RasCore::update_flow_derived` (the previous `nu_t`) with the wall-cell override, the sink
+`beta* omega` and `(2/3) div U` as a `Susp` (`turbKOmegaKSources`), with (143.22)'s diffusivity.
+
+**The diffusivities (143.22)**, on the cells and on the boundary faces (a second launch):
+
+```
+kc = max(k, 0),   r = kc == 0 ? 0 : (omega > 0 ? min(kc/omega, nutMax) : nutMax)
+Gamma_f |Sf| = (nu + sigma r_f) |Sf|,   sigma = sigma_k (k) or sigma_w (omega)                           (143.22)
+```
+
+`r` uses `omega`, not `omega_hat` (§143.2: "the diffusivities carry k/omega, not nu_t"). The face value is
+`turbulence::face_diffusivity` (`turbGammaInternal`/`turbGammaBoundary`) called with `r` in place of `nu_t`, the
+interpolation every other model uses. A wall face with `k = 0` has `r_b = 0` and the diffusivity `nu`, the oracle's
+`add_wall(mesh, nu, 0)`. On the cells, where `omega > 0` after bounding, `r` is `turbNutKOmega`'s expression. The
+`nutMax` cap is §6.1's *DESIGN* cap, inactive at physical states, and is not a Wilcox feature.
+
+**Order of work in one `correct`** (1988's `correct_buoyant` with no temperature, line by line, except the marked
+steps): `store_k_prev`; `advance_time_levels` for k then omega; `open_time_step`; `update_flow_derived`;
+`wd.update_nut`, then `wd.update_omega` (the omega pin and the G override); **new:** `grad k` and `grad omega`, then
+`r` on the cells and on the boundary faces, once, from the start-of-sweep k and omega; omega: the assembly with
+`sigma_w r`, **(143.21)** into `su`/`sp`, `fvm_su`, `fvm_sp`, the solve (`eps_relax`, the epsilon solver),
+`bound_omega`, the boundary conditions; k: the assembly with `sigma_k r` and the SAME `r`, then 1988's k lines
+unchanged; `correct_nut`: **(143.19)** from the step's `grad U`, then the boundary conditions, `nut_boundary` and
+`wd.update_nut`. `initialise` is 1988's with `update_flow_derived` before `correct_nut` (the limiter reads
+`grad U`). There is no buoyancy path.
+
+**The coefficients** (the defaults are `vv::rans1d::Wilcox2006Coeffs::default()`; the names are what §143.4 reads):
+
+| field | default | name |
+|-------|---------|------|
+| `beta_star` | 0.09 | `betaStar` |
+| `beta_0` | 0.0708 | `beta0` |
+| `gamma` | 13/25 (written `13.0/25.0`) | `gamma` |
+| `sigma_k` | 0.6 | `alphaK` |
+| `sigma_w` | 0.5 | `alphaOmega` |
+| `sigma_do` | 1/8 | `sigmaDo` |
+| `c_lim` | 7/8 | `Clim` |
+| `f_beta_num` | 85 | none (fixed) |
+| `f_beta_den` | 100 | none (fixed) |
+
+`betaStar`, `gamma`, `alphaK` and `alphaOmega` are this repo's `kOmega` names for the same roles; `beta0`, `sigmaDo`
+and `Clim` are Wilcox (2008)'s symbols.
+
+**Wall treatment.** The omega family's, unchanged: `omegaWallFunction`, `kqRWallFunction`, `nut*WallFunction`, §29.1
+through `dissipation_from_model`, and `wd.update_omega`'s pin and G override. The wall function's `omega_vis` keeps
+`WallFunctionCoeffs::beta1 = 0.075`, as for 1988 and SST and as the oracle's (143.8). `LOW_RE_VALID` does not gain the
+model (it needs the omega pin, as `kOmega` does).
+
+**The host twin and the tests.** `twin` is f64 in both builds (§118.2), in the device layout and the kernels'
+expression order: `production`, `production_abs` (`D = Σ|(g_ij + g_ji) g_ij| + (2/3) tr^2`), `omega_hat`, `chi`,
+`chi_terms_abs` (`T = Σ|O_ij O_jk Sh_ki|/(beta* omega)^3`), `f_beta`, `cross_diffusion`, `omega_sources`, `nut`,
+`ratio`. It is a test reference, not a code path. The tests (`models::k_omega_2006::tests` unless stated):
+
+| test | what | class |
+|------|------|-------|
+| T-A1 `the_coefficients_are_the_oracles_and_gamma_closes_the_log_layer` | every default `==` the oracle's (single: `==` the oracle's as `Scalar`); `\|gamma - (beta_0/beta* - sigma_w 0.40^2/sqrt(beta*))\| <= 1e-15` on the f64 set; `decay_exponent() == beta*/beta_0` | D, A |
+| T-A2 `the_twin_is_the_oracle_on_pipe_states_and_on_tensors` | (a) per cell of the oracle's converged level-0 pipe at Re_tau 576.69, embedded as `g[0][2] = dU/drho`: `omega_hat`, `nu_t`, `su`, `sp` against `wilcox2006_omega_hat`, `k/omega_hat`, `gamma (omega/omega_hat)(dU/drho)^2 + wilcox2006_cross_diffusion` and `beta_0 wilcox2006_f_beta omega` within 1e-14 rel; (b) the 85729/100729 tensor within 1e-15 and 200 LCG tensors within `1e-14 (1 + 16 T)` of the oracle on the transpose; (c) `+0.0` bits for `dot <= 0` | A |
+| T-A3 `the_sources_are_patankar_signed` | `su >= 0`, `sp >= 0`, `nu_t` and `r` in `[0, nutMax]` and finite, over (b)'s set, signed k, rounding-negative P and a negative `dot` | D |
+| T-A4 `the_device_kernels_match_the_host_twin` | per cell `\|v_dev - v_twin\| <= tol (\|v_twin\| + A)`, `tol = roundoff_tol(1e-13)`, on a 4^3 box, `jittered_block(8, 0.25)` and a block graded 20:1 in y, with an inactive `nutMax` and one clipping at least 10 % of the cells; A is 0 for `r`, `nu_t D/Pc` for `nu_t` where the limiter is active, `gamma (omega/omega_hat) D + (sigma_do/omega) Σ\|gk_i gw_i\|` for `su` and `16 beta_0 omega T` for `sp`; the boundary-face rows `(0, 0) -> 0`, `(1e-3, 0) -> nutMax`, `(-1e-6, 5) -> 0` bit for bit; every launch replayed bit for bit | R |
+| T-A5 `decaying_isotropic_turbulence_follows_beta_star_over_beta_0` | §6.2's decay test at `beta_0` 0.0708 and 0.09 on a 4^3 block with plain patches: omega within 1 %, k within 2 %, the fitted exponent within 2 %, every cell equal to `roundoff_tol(1e-12)` | A |
+| T-A6 `with_1988_constants_and_no_limiter_it_is_k_omega` | 1988's constants with `sigma_do = C_lim = f_beta_num = f_beta_den = 0` against `KOmega`, five corrects on a frozen `U = (5y, 0, 0)`, k, omega and `nu_t` per cell within `roundoff_tol(1e-10)` rel | R |
+| T-A7 `capture::gates::the_k_omega_2006_correction_replays_bitwise` | §81's capture/replay, k, omega and `nu_t` bitwise; registry row `src/models/k_omega_2006.rs` | D |
+
+**Measured** (`models::k_omega_2006` with `--nocapture`, RTX 5070 Ti, 2026-12-19; f64 and single):
+
+- T-A2 (a), 40 cells, both builds: worst relative difference `omega_hat` 0, `nu_t` 0, `su` 2.244e-16, `sp` 0; the
+  cross-diffusion is `+0.0` in 23 cells and positive in 17. (b): `|df_beta|/(1e-14 (1 + 16 T))` 0 on all 200 tensors.
+- T-A3: 206 tensors, of which 1 isotropic-compression tensor has `P < 0` by rounding.
+- T-A4, worst `|d|/(tol (|v| + A))` over the three meshes and both caps: f64 (tol 1e-13) `r` 0, `nu_t` 6.530e-4,
+  `su` 2.665e-3, `sp` 3.617e-3; single (tol 1e-5) `r` 5.860e-3, `nu_t` 5.860e-3, `su` 9.608e-3, `sp` 1.858e-2. The
+  clipping caps cut 17 of 64, 132 of 512 and 62 of 240 cells; the limiter is active in 3, 22 and 5 cells and
+  `f_beta < 1` in every cell (the single run's inputs).
+- T-A5, f64: omega within 2.848e-14 and 2.378e-14, k within 3.474e-3 and 3.160e-3, the fitted exponent 1.27037
+  against 1.27119 and 0.99941 against 1.00000 at `beta_0` 0.0708 and 0.09. Single (the solves at 1e-6 in at
+  most 100 sweeps, the house single input setting): omega within 1.291e-6 and 2.444e-7, k within 3.473e-3 and
+  3.159e-3, the same fitted exponents to the printed digit.
+- T-A6: k, omega and `nu_t` differ by 0 in every cell in both builds (the rounding the basis allows for does not
+  occur on this fixture).
+- T-A7: 224 graph nodes (202 kernel, 22 memset), 3 replays bitwise.
+
+T-A5 runs on a blockgen block with plain patches, not the 4^3 box of §6.2's test: that box's `zmin`/`zmax` are `empty`
+with four cell layers between them, and the Gauss gradient of a uniform field of 1 there is `(0, 0, +-4)` in the two
+layers touching them (measured), which the cross-diffusion reads and 1988's model does not. That is the fixture's, not
+the gradient's: an `empty` patch declares a direction one cell thick, where a cell's two skipped faces cancel.
+
+**Not claimed.** No case keyword (§143.4; 2026-12-19, T20-TRB-03b: the keyword, its refusals and the level-0 pipe
+against the oracle are now §143.4); no low-Re (transitional) variant, no compressibility correction, no
+production limiter (the 2006 model has none) and no buoyancy production: Wilcox (2008) states none, and with the
+`gamma (omega/omega_hat) P` form a `G_b` term has two readings (over omega or over omega_hat), so a buoyant case is
+to be refused by name (§143.4) rather than one reading chosen (§13.4). No validation: the tests hold the kernels
+against the twin and the twin against the oracle; the device-against-oracle pipe run is §143.4's.
+
+### 143.4 kOmega2006 as a case keyword, and the device against the oracle (VAL-22c, T20-TRB-03b)
+
+`No GPL-licensed source was consulted.` No new equation: the model is §143.3's, the metrics (143.13) and the bands
+(143.17). This section makes §143.3's model reachable from a case and holds one device run of the level-0 pipe
+against the 1-D oracle of §143.2 on the same cells.
+
+**The keyword.** `RasModel::KOmega2006` (`src/models/registry.rs`), selected by `RAS { model kOmega2006; }` or the
+alias `KOmega2006`, named `kOmega2006`, in the menu after `kOmega`. It transports `k` and `omega` (its dissipation
+field is `omega`), so a driver finds and writes the same `0/` files as for `kOmega`, plus `nut`. The coefficients
+are read by `k_omega_2006_coeffs` with §143.3's names, `betaStar`, `beta0`, `gamma`, `alphaK`, `alphaOmega`,
+`sigmaDo` and `Clim`, directly in `RAS` or in `kOmega2006Coeffs { }` (`model_coeff`); an absent one keeps the
+oracle's default. `f_beta_num`/`f_beta_den` (85, 100) are not read: they define `f_beta`. **R2:** 1988's `beta`
+under this model is refused by name (§40.6's rule, `refuse_inert_coefficients`), with the text
+"kOmega2006 has no constant beta: its omega sink is beta_0 f_beta, with f_beta = (1 + 85 chi)/(1 + 100 chi)
+computed per cell (SPEC-LIT 143.3). Set beta0 to move beta_0, or run `kOmega`, whose beta IS a constant". The JSONC
+`physics.turbulence.coeffs` block stays refused for this model through its existing path.
+
+**The drivers.** The model is built only by `registry::build_coupled` (refusal, coefficients, `KOmega2006::new`,
+`freeze_nut` under `turbulence off`), behind `CoupledKOmega2006` (`src/models/coupled.rs`, name `kOmega2006`, no
+buoyancy field, the trait's default refusals for `set_rho_options`/`correct_rho`). So it runs in `ofgpu-lowmach`
+(JSONC and `0/`) and in `ofgpu-buoyant` with gravity `(0 0 0)`. Every other driver refuses it by its existing text:
+`ofgpu-k-omega` builds only 1988's `KOmega` and names `common::driver_for`'s
+"ofgpu-lowmach or ofgpu-buoyant, with gravity (0 0 0) (SPEC-LIT 143.4)"; `ofgpu-compressible`, `ofgpu-plume`,
+`ofgpu-k-epsilon` and `ofgpu-sa` refuse as for any model they do not build; `-rigidBody` refuses it (it is not in
+`RIGID_BODY_VERIFIED_MODELS`, §161.16), and `wallTreatment lowRe` refuses it (`LOW_RE_VALID` is unchanged). Its
+species mixing rate is `MixingRate::Omega { omega, beta_star }`, and `MixingKind::of_model` lists it (Omega).
+
+**R1, a case with gravity.** `refuse_k_omega_2006_buoyancy`, first in the `build_coupled` arm, refuses with
+`unsupported_note`: setting "momentumTransport/RAS/model (`kOmega2006` in a case with gravity)", alternatives
+`kOmega`, `kOmegaSST`, `kEpsilon`, `RNGkEpsilon`, and the note "SPEC-LIT 143.4: Wilcox (2008) states no buoyancy
+production for the 2006 model, and its omega production gamma (omega/omega_hat) P leaves a G_b term two readings
+(over omega or over the limited omega_hat) that this solver will not choose between (SPEC-LIT 13.4). kOmega,
+kOmegaSST, kEpsilon and RNGkEpsilon carry section 17's G_b"; the fallback is "nothing - a buoyant kOmega2006 run is
+refused". Choosing one reading would be §13.4's invented model (§40.5's `realizableKE` precedent).
+
+**The tests** (T20-TRB-03b): `models::registry::tests::the_name_selects_the_model` and
+`build_coupled_constructs_the_model_the_case_names` gain the two spellings (the second with gravity zeroed, since
+the fixture's `CaseControls::default()` carries Earth gravity); `k_omega_2006_coefficients_are_read_and_beta_is_refused`
+(both routes, the defaults, R2 by both routes); `a_buoyant_k_omega_2006_case_is_refused_by_name` (R1, and the model
+builds with gravity zero); `io::case_chem::tests::the_mixing_kind_of_k_omega_2006_is_omega`;
+`common::tests::driver_for_points_k_omega_2006_at_the_coupled_drivers`; `ofgpu-lowmach`'s
+`a_k_omega_2006_jsonc_case_runs` (the TRB-02 fixture with `kOmega2006`, 3 iterations, finite `k`, `omega` and `nut`,
+`nut` max > 0, and the same case with gravity `[0, 0, -9.81]` refused by R1) and the reserved-name and rigid-body
+refusal lists; `ofgpu-k-omega`'s `a_k_omega_2006_case_is_refused_with_the_driver_that_runs_it`; and the ignored
+`validate_gates::pipe::tests::kw06_pipe_run_matches_the_oracle` below.
+
+**The device against the oracle (VAL-22c).** Recipe (§143.5's, D13): scratch copies of `cases/pipeTurb576.jsonc` and
+`cases/pipeTurb2358.jsonc` with ONLY `"model": "kOmega2006"`, `"cells": [40, 1, 4]`, `"expansion":
+0.00306719135840698` (`pipe.rs::expansion(0)`) and `endTime` 12000 or 16000 edited (SST's level-0 counts), run by
+`ofgpu-lowmach <copy> -iters 12000|16000 -writeEvery 1000`, then
+`OFGPU_PIPE_CASE=<copy> OFGPU_PIPE_META=re_tau,0,seconds,f64,commit cargo test --release --bin ofgpu-validate
+kw06_pipe_run_matches_the_oracle -- --ignored --nocapture`. The test asserts the lowered case names `kOmega2006`,
+reads the run through `record_pipe`'s reading (now one test-module helper; `record_pipe`'s printed line is unchanged),
+solves `rans1d::solve(.., Model::Wilcox2006, Controls::for_model(Model::Wilcox2006))` on the same cells and asserts
+`|U_b/U_b,oracle - 1| <= 1e-4` and `|f/f_oracle - 1| <= 1e-4` (`ORACLE_TOL`, class P, f64). The band errors, `change`
+and `spread` are printed, not gated. Measured on 2026-12-19, f64, at `539374e` plus this unit's tree, RTX 5070 Ti
+(shared):
+
+```
+KW06 re_tau 576.69 level 0 n 40 iterations 12000 | u_b dev 6.145032205 oracle 6.145030541 rel 2.708e-7 | f dev 0.025908668 oracle 0.025908670 rel 9.401e-8 | change 0.000e0 spread 0.000e0 seconds 99.3 | bands Prandtl +0.46 % Blasius -2.30 % log law 0.895 over 9 cells defect -5.2 % (143.2's 640-cell row: +3.44 % / +0.11 % / 1.134 / -5.2 %) | oracle sweeps 96 | f64 build at 539374e
+KW06 re_tau 2358 level 0 n 40 iterations 16000 | u_b dev 31.276067084 oracle 31.276064598 rel 7.948e-8 | f dev 0.016721363 oracle 0.016721367 rel 2.374e-7 | change 0.000e0 spread 0.000e0 seconds 136.8 | bands Prandtl -7.19 % Blasius -5.29 % log law 0.724 over 17 cells defect -11.8 % (143.2's 640-cell row: -0.60 % / +0.17 % / 1.179 / -11.8 %) | oracle sweeps 88 | f64 build at 539374e
+```
+
+Both rows hold: the device's `U_b` and `f` are within 2.7e-7 and 2.4e-7 of the oracle's on the same 40 cells, against
+`ORACLE_TOL` 1e-4. `change` is 0 between the last two writes (1000 iterations apart) at both `Re_tau`: every
+written `U` value agrees in all six significant digits the test reads (one unit in the last digit is 1.3e-6 of
+`u_axis` at 576.69 and 2.8e-6 at 2358), so the runs had stopped moving at that resolution and no rerun at 1.5x was
+made; the two agreements above are measured at the same resolution. The
+band errors are level 0's (40 cells, `f` against Prandtl at that level, not an extrapolate), printed beside §143.2's
+640-cell row (whose Prandtl column is against `f_ext`); they are a record, not a gate and not a grid study. The
+seconds are wall-clock on a card shared with another job and are not part of any comparison.
+
+**Smoke** (record, claim nothing): `cases/zpgPlateSST.jsonc` with only `"model": "kOmega2006"`, `ofgpu-lowmach -iters
+50 -check 10`, ran to its budget (`run ended: budget | 50 iterations reached`); the last report line `iter 49 |U| res
+0.0196584 |p| res 1.399e-02 contErr 1.64242e-12`; the written `k`, `omega` and `nut` (26880 cells each) are finite,
+`k` in [9.093e-13, 1.987e-6], `omega` in [16.71, 1.600e7], `nut` in [5.684e-20, 1.778e-9].
+
+**Not claimed.** Levels 1 and 2, a grid study and Gate 131-P rows for this model (the validate section replays
+kOmegaSST only); the single build's pipe check (the runs above are f64); a flat-plate leg; the JSONC
+`physics.turbulence.coeffs` block for this model; buoyancy (R1); and `ofgpu-k-omega` building the model. The level-0
+agreement is the device against the oracle's discretisation of the same equations on the same cells (§143.2's "not
+validation" applies); the band errors are not claimed to close TG0.
 
 ### 143.5 Gate 131-P: TG0's turbulent pipe on the true wedge, kOmegaSST, replayed (VAL-23)
 
 `No GPL-licensed source was consulted.` Docs/17 VAL-23. 짠143.3 and 짠143.4 were allocated to VAL-22a and VAL-22c,
 which are not built because D-VAL-5 did not fire (짠143.2), so this unit records kOmegaSST only and there is no
 `kOmega2006` case keyword. No new equation: the metrics are (143.13) and the bands (143.17), evaluated by
-`vv::rans1d` itself.
+`vv::rans1d` itself. (2026-12-19: the allocated sections are now built by T20-TRB-03a (§143.3, the device model)
+and T20-TRB-03b (§143.4, the case keyword), per docs/20 §3 row 3, which reverses D-VAL-5's outcome.)
 
 **The rig.** TG0's pipe (짠114.1) on 짠119.0's wedge: `R = 0.025 m`, `theta = 5 deg`, periodic length `L = 0.1 m`
 in 4 axial cells, `nu = 1.516e-5 m^2/s`, `x` the radius, `z` the axis, `zmin`/`zmax` a cyclic pair. The wedge is
@@ -59322,7 +62390,8 @@ pipe cases name `k` zeroGradient, `omega` zeroGradient and `nut` calculated in t
 cyclic faces no wall-function type; then the stations agree to the written digit (spread 0) and `|U_x|` falls to
 3.4e-9 m/s. The cure, `faces_where` skipping a patch whose `topology_override` is not `None`, moves the results of
 every shipped JSONC case with a cyclic pair and a turbulence model, so it is not made here; it is a REVIEW-LATER
-item.
+item. **Fixed 2026-12-18 by T20-TRB-01**: `faces_where` and `thermal_walls` now skip every topology-overridden
+patch (§15.5's "the topology decides first"); the pipe cases' input workaround stays and no longer matters.
 
 **Measured: the plan's 8000 iterations do not reach the fixed point.** On level 1 at 576.69 from rest (TG0's
 start) `U_b` at 8000 is 6.023051, 6.8e-4 below the oracle's 6.027151 on the same cells, with `U_axis` still moving
@@ -59607,6 +62676,27 @@ laminar would claim what it does not do. The case therefore lives where it can b
 memory, with the boundary conditions below. Teaching the drivers and the JSONC reader the two fields is a driver
 change, and it is left to the drivers' owner.
 
+*Note, 2026-12-19 (T20-TRB-02a).* The driver half is fixed: both coupled drivers read, upload and write `gamma` and
+`ReThetat` (§58.1, §89.1), `CoupledKOmegaSst::initialise` bounds them before the first `correct`, the JSONC reader
+states them (`initial.gamma`, `initial.ReThetat`, §29.1), and the banner names the model that runs (an LM run on a
+uniform `gamma = 1` start prints `transition: kOmegaSSTLM (SPEC-LIT 89), initial gamma in [1, 1]`). The case files
+themselves are still not shipped; that is the second half of the unit.
+
+*Note, 2026-12-19 (T20-TRB-02b, docs/17 B21).* The two case files are shipped: `cases/t3aPlateLM.jsonc` and
+`cases/t3aPlateGamma.jsonc` (the same case with every `ReThetat` entry removed). They state the rig's box (leading
+edge `0.25 m` downstream of the inlet, `L = 3 m`, `H = 0.5 m`), `nu = 5e-6 m^2/s` at `U = 1 m/s` and the inflow
+`k = 0.00514215375`, `omega = 86.42275210084034`, `gamma = 1` and `ReThetat = re_thetat_inlet(5.855) =
+108.41486914151307`. They differ from the harness, and say so in their headers: the reader's `cartesian` mesh is
+uniform in `x` (`[260, 64, 1]`, `dx = 0.0125 m`, the edge on node 20) with the one `y` ratio `1000` (wall cell
+`5.197e-5 m`), and the plate takes §29.1's `standard` row, because the harness's `k = 0` + `omegaWallFunction` +
+`nutLowReWallFunction` is not a row of 29.1's table. `k` and `omega` convect with `bounded Gauss linearUpwind` (the
+harness's), `gamma` and `ReThetat` with `bounded Gauss upwind`. **Both are UNVERIFIED.** One smoke run each of
+`ofgpu-lowmach <case> -iters 50 -check 10` (f64) is recorded, not claimed: the LM run prints `transition: kOmegaSSTLM
+(SPEC-LIT 89), initial gamma in [1, 1]`, ends `iter 49 |U| res 0.00979585 |p| res 9.807e-03`, and writes finite
+fields, `gamma` in `[0.0237901, 1]` and `ReThetat` in `[107.299, 326.363]`; the Gamma run prints the 2015 model's line
+with `initial gamma in [1, 1]`, ends `iter 49 |U| res 0.0109405 |p| res 5.309e-02`, and writes `gamma` in
+`[0.0235484, 1]`, finite. T3B and T3A- stay on the harness (§144.7: a per-case fitted inflow).
+
 **The rig, scaled.** The TMR inflow (§88.10) is `U = 69.44 m/s`, `Re/m = 2.00e5`, `Tu_0 = 5.855 %`,
 `mu_t/mu = r = 11.90`, with the leading edge `0.250 m` downstream. The harness runs it at `U = 1 m/s` and
 `nu = 5e-6 m^2/s`, which is the same `Re/m` (`FlatPlateSpec::laminar()`'s free stream). With `k_0 = 3/2 (Tu_0 U)^2`
@@ -59739,7 +62829,8 @@ A miss of row 3 or 4 would register the closed-form gate `MISSES`, with the stud
 - The plan's "to 0.5 %" is read as the bar on both comparisons. The TMR row is therefore not met, by construction,
   and it is reported `OPEN` with its cause. The alternative reading would hold the TMR row to §88.10's 5 %, and this
   subsection does not adopt it.
-- The two case files are not shipped (see above).
+- The two case files are not shipped (see above). *Note, 2026-12-19 (T20-TRB-02b):* they are now shipped,
+  UNVERIFIED, with the differences and the smoke run recorded in the note above.
 - The box (`L = 3 m`, `H = 0.5 m`), the ratios and the three levels are this unit's inputs, chosen for `y+ < 1` and
   for edge cells within 5 % of each other.
 
@@ -60122,6 +63213,14 @@ twin the plan names, `cases/zpgPlateSA.jsonc`, is not shipped**: the JSONC reade
 JSONC drivers do not build SA (it runs through `ofgpu-sa` on a dictionary case), so the file could not state the
 case. Teaching the reader the field is the reader's owner's change.
 
+*Note, 2026-12-19 (T20-TRB-02b, docs/17 B21).* `cases/zpgPlateSA.jsonc` is shipped: zpgPlateSST's box, mesh, regions,
+physics and numerics shape under `SpalartAllmaras` with `"wallTreatment": "lowRe"` (nut `nutLowReWallFunction`, the
+reader's `nuTilda` wall preset `fixedValue 0`, SA's row since T20-TRB-02a), inflow `nuTilda = 3 nu = 6e-7 m^2/s`
+(zpg.rs `SA_NU_TILDA_RATIO`, inflow `nu_t/nu = chi f_v1(3) = 0.21043825715555026`). **UNVERIFIED.** One smoke run of
+`ofgpu-lowmach zpgPlateSA.jsonc -iters 50 -check 10` (f64) is recorded, not claimed: it ends `iter 49 |U| res
+0.0196812 |p| res 1.433e-02` and writes finite fields, `nuTilda` in `[2.10002e-08, 8.03462e-07]` and `nut` in
+`[6.79244e-14, 1.23223e-07]`.
+
 **Not claimed.** The TMR's `C_d`, its grid-convergence verification (§56.11), compressibility at `M = 0.2`, or any
 reading of the two correlations beyond the page's. Nor SA-neg, SA with `f_t2`, or the SST variants the TMR lists.
 
@@ -60220,7 +63319,10 @@ statement about what the run was fed, not about the solver. The new code is
 `src/bin/validate_gates/t3a.rs` that changes no numerics, and one section of
 `ofgpu-validate`. As in §144.3, the plan's case files are not shipped, because
 no driver can run the transition fields; the case lives on the harness, in
-memory.
+memory. *Note, 2026-12-19 (T20-TRB-02b):* the drivers now run the transition
+fields and §144.3's T3A files are shipped; T3B and T3A- are still not, because
+their inflow is fitted per case to the measured `Tu(x)`, which a case file
+cannot state.
 
 **The two keys.** The ERCOFTAC case 020 page (§144.6's source, read 2026-10-17)
 serves the same summary-table layout for T3B (`t3by.dat`, row `ercoftac-t3b`,
@@ -66437,3 +69539,367 @@ before the time loop, instead of every step; the comparison covers it.
   only; lateral correction the other way waits until the roll moves on.
 * The lateral demand is evaluated at the step's start and held over the step in body axes (the
   zero-order hold of §161.18). Version 2's limits (§161.18) stand.
+
+## 162. Vreman, Sigma and kEqn — three more subgrid models (T20-TRB-04)
+
+T20-TRB-04a (2026-12-19) adds two algebraic subgrid viscosities to the `Les` type of §6.5: Vreman (2004) and
+Sigma (Nicoud et al. 2011). They are `LesModel` arms beside Smagorinsky, WALE and Deardorff: stateless, one
+kernel each, chosen once per step outside every launch. Their kernels live in a unit of their own,
+`cuda/les_sgs.cu`, so `cuda/les.cu`'s CUBIN, and with it every existing LES kernel's SASS, is untouched by
+construction. `Les` resolves that unit only when the case names one of the two (`sgs: Option<LesSgsKernels>`).
+T20-TRB-04b (2026-12-19) adds kEqn, the one-equation subgrid kinetic-energy model, in §162.4 and §162.5,
+before the Not claimed list. `162` is the
+next free top-level number after `## 161.`.
+
+**Sources.** Vreman, A. W., *Phys. Fluids* 16 (2004) 3670-3681; Nicoud, F., Baya Toda, H., Cabrit, O.,
+Bose, S. & Lee, J., *Phys. Fluids* 23 (2011) 085106. **Both cited, not read.** Every equation and constant
+below is as the T20-TRB-04 contract states it; none was checked against the paper's own page. Where a digit
+comes from is said beside it. No Mallard or Neko source was reviewed for this unit.
+
+### 162.1 Vreman (2004)
+
+`T(i,j) = dU_j/dx_i`, the device layout, which is Vreman's `alpha_ij`. With `G = TᵀT`:
+
+```
+aa   = Σ_ij T(i,j)²                                                          (162.1)
+G_ij = Σ_m T(m,i) T(m,j)        (Vreman's beta_ij = Delta² G_ij)
+B    = G_xx G_yy − G_xy² + G_xx G_zz − G_xz² + G_yy G_zz − G_yz²              (B_beta = Delta⁴ B)
+nu_t = c Delta² sqrt(B/aa)      where aa > 0 and B > 0, else 0;   min(nu_t, nutMax)      (162.2)
+```
+
+* **Delta** is §16's width, isotropic. Vreman's per-direction `Delta_m` is not built: an unstructured cell has
+  no three spacings. That is a design choice, recorded, and an opt-in candidate.
+* **c = 0.07**, case key `Cv`. Basis: Vreman (2004)'s `c ≈ 2.5 C_s²` as the contract carries it;
+  `2.5 · 0.168² = 0.07056`, 0.80 % from 0.07 at this solver's Lilly `C_s` (§6.5). T-A1 checks it.
+* `B = 0` exactly in a pure shear (`G` has rank one), so `nu_t` vanishes there with no damping function.
+* Kernel order: `aa` row-major; `G` as xx, xy, xz, yy, yz, zz, each `Σ_m` over m = x, y, z; `B` in the term
+  order above.
+
+### 162.2 Sigma (Nicoud et al. 2011)
+
+```
+nu_t = (C_sigma Delta)² D,   D = sigma3 (sigma1 − sigma2)(sigma2 − sigma3) / sigma1²             (162.3)
+```
+
+`sigma1 ≥ sigma2 ≥ sigma3 ≥ 0` are `T`'s singular values, the square roots of `G`'s eigenvalues by the closed
+form the contract attributes to the paper's appendix:
+
+```
+I1 = tr G;  I2 = ((tr G)² − tr(G²))/2;  I3 = det G                                              (162.4)
+a1 = I1²/9 − I2/3;  a2 = I1³/27 − I1 I2/6 + I3/2
+a3 = acos(clamp(a2 / a1^{3/2}, −1, 1))/3
+lam1 = I1/3 + 2 sqrt(a1) cos(a3)
+lam2 = I1/3 − 2 sqrt(a1) cos(pi/3 + a3)
+lam3 = I1/3 − 2 sqrt(a1) cos(pi/3 − a3)
+sigma_i = sqrt(max(lam_i, 0))                                                                   (162.5)
+```
+
+* **Guards, in this order:** `a1 ≤ 0` gives three equal `sigma = sqrt(max(I1/3, 0))`, so `D = 0`;
+  `sigma1 = 0` gives `nu_t = 0`; `D = max(D, 0)`; then `min(nu_t, nutMax)`.
+* **C_sigma = 1.35**, case key `Csigma`, as the contract carries Nicoud et al. (2011); not checked against the
+  paper.
+* **The sqrt(eps) floor.** Squaring `T` makes a small singular value accurate only to about
+  `sqrt(eps) sigma1`: about 1e-8 in f64 and 2.4e-4 in f32. Sigma's "zero" classes therefore come out at that
+  floor, not at 0. It is a property of the closed form, recorded and tested (T-A4, T-A5, T-A6), not
+  corrected. Measured: the largest Sigma error seen against the floor's scale is, in f64, 2.98e-14
+  `c Delta² |T|_F` on T-A4's three meshes and 3.40e-9 `(C_sigma Delta)² sigma1` on T-A5's zero rows (the
+  axisymmetric row); in single, 6.36e-6 and 4.46e-9 (the pure-shear row).
+
+### 162.3 What the algebraic pair was checked against
+
+* **The twin** (`src/les.rs` `pub mod twin`, f64 in both builds, device layout): Vreman is the kernel's
+  expression in its order; Sigma's singular values come from a one-sided (Hestenes) Jacobi SVD of `T` itself
+  (rotations until every column pair is orthogonal to 1e-15 relative), never through `TᵀT`, so the twin is
+  independent of the closed form it checks.
+* **T-A2, the closed forms** (Delta 0.25, c 0.07, C_sigma 1.35; every non-zero value within 1e-14 relative,
+  both builds): `diag(3,−1,−2)` gives Vreman `cDelta² sqrt(49/14)` and Sigma `(C_sigma Delta)²/9`; a pure
+  shear gives Vreman exactly 0; a solid rotation gives Vreman `cDelta² · 2/√2`; `diag(2a,−a,−a)` gives
+  `cDelta² a sqrt(1.5)`; `diag(a,a,a)` gives `cDelta² a`; Sigma is at most `1e-14 (C_sigma Delta)²` times the
+  scale on the four zero classes and on 50 two-dimensional LCG tensors; on 200 LCG tensors the SVD reproduces
+  `sigma1 sigma2 sigma3 = |det T|` and `Σ sigma² = |T|_F²` to 1.735e-14 and 1.305e-15 relative (worst of 200;
+  the same in both builds, the twin being f64).
+* **T-A3, the near-wall orders** of Nicoud et al. (2011)'s table (Smagorinsky O(1), Vreman O(y), Sigma
+  O(y³)), on the no-slip, divergence-free field `u = (a1 y + a2 y² + a3 x y, −(a3 + c3) y²/2, c1 y + c2 y² +
+  c3 z y)` (a1 1.3, a2 −0.7, a3 0.4, c1 0.9, c2 0.5, c3 −0.6) at x 0.3, z 0.2, as the twin's log-log slopes
+  between y = 1e-2 and 1e-3: Smagorinsky −0.00177, Vreman 0.99898, Sigma 3.00183, and Sigma 3.00019 between
+  1e-3 and 1e-4 (bands 0, 1, 3 ± 0.02; identical in both builds). The table is cited from the contract, not
+  read.
+* **T-A4, the device row**, on a 4³ block with plain patches, `jittered_block(8, 0.25)` and a block graded 20:1
+  in y, `U = (sin(2x+y) z + y², cos(x−3z) + x y, x exp(0.3y) − z²)` with exact boundary values: per cell,
+  where the twin is well conditioned `|v_dev − v_twin| ≤ roundoff_tol(1e-12) v_twin`, and everywhere
+  `|v_dev − v_twin| ≤ F c Delta² |T|_F` (c = `Cv` or `C_sigma²`; F 1e-6 in f64, 3e-3 in single); a cap at the
+  70th percentile clips 30 %, and a second launch is bitwise the first. Well conditioned means `B/aa² ≥ 1e-4`
+  for Vreman and, for Sigma, `K = k3 + k12² + k23² ≤ 300` from the twin's singular values, with
+  `k3 = (sigma1/sigma3)²`, `k12 = sigma1²/(sigma1² − sigma2²)`, `k23 = sigma1²/(sigma2² − sigma3²)` (an
+  infinite or NaN `K` is not well conditioned). The tight tier asserts per cell in f64; under single it prints
+  each miss as `T-A4 MISSED` with `K`, `k3`, `k12`, `k23` and a summary line, and does not fail (the f32 closed
+  form). The floor tier, the ≥ 50 % share, the cap and the rerun assert in both builds.
+
+  *Basis for K (a supervisor host probe, not a test):* the closed form's relative error in `D` grows about as
+  `0.4 k3 ε` (sigma3 small), `4-5 k12² ε` (sigma1 ≈ sigma2) and `0.3-0.5 k23² ε` (sigma2 ≈ sigma3), with
+  `ε = 2^-52`; `sigma3/sigma1 ≥ 1e-2` bounds only `k3`. With `K ≤ 300`, 13 924 of 20 000 Gaussian tensors
+  qualify in f64 with worst relative error 4.733e-13 and none above 1e-12 (estimated share on the three meshes'
+  analytic field 0.67 / 0.66 / 0.70); `K ≤ 200` gave worst 2.18e-13 but a share of 0.55-0.57, and `K ≤ 1000`
+  exceeds 1e-12 (3.0e-12). The f32 closed form exceeds 1e-5 in 211 of the 13 924 (worst 1.432e-4), so single
+  still prints some misses; that is the method, recorded, and the tolerance is not loosened. The first run of
+  this test used `sigma3/sigma1 ≥ 1e-2` and missed in 7 of 792 well-conditioned cells in f64 (worst 3.199 times
+  the tolerance) and 127 of 792 in single (worst 198 times); that is why the condition changed - the tolerance
+  did not.
+
+  Measured (4³ / jittered / graded). Vreman: every cell well conditioned (64/64, 512/512, 240/240), worst tight
+  `|d|/(tol v)` 1.014e-3 / 1.884e-3 / 3.035e-3 in f64 (tol 1e-12) and 5.519e-2 / 6.549e-2 / 8.389e-2 in single
+  (tol 1e-5), worst floor ratio 3.823e-10 (f64) and 3.485e-5 (single) of F. Sigma: well conditioned 42/64,
+  345/512, 174/240 (561 of 816) in both builds; worst tight 8.061e-2 / 7.195e-2 / 2.171e-2 in f64, no miss;
+  in single 2.298 / 1.171 / 1.373, MISSED in 1 / 4 / 1 cells (6 of 561, printed, not failing); worst floor
+  ratio 2.978e-8 (f64) and 2.120e-3 (single) of F. Caps clipped 20/64, 154/512, 72/240; every rerun bitwise.
+* **T-A5** through `Les::correct` on a 4³ block with linear `U` and exact boundary values: the non-zero rows
+  within `roundoff_tol(1e-12)` of T-A2's closed forms (worst f64 4.248e-4 of the tolerance, single 1.064e-2),
+  Vreman's pure shear at most `roundoff_tol(1e-12) c Delta² s` (0 in both), Sigma's zero rows (b)-(e) at most
+  `F (C_sigma Delta)² sigma1` (worst 3.401e-3 of F in f64, 1.488e-6 in single).
+* **T-A6**, a uniform flow on `flat_box(5, 0.2)`: `nu_t ≤ F c Delta² |U|/h`; worst `nu_t`/bound f64 1.841e-11
+  (Vreman) and 1.794e-19 (Sigma), single 1.372e-6 and 1.847e-13.
+* **T-A7**, the capture gate `the_les_vreman_and_sigma_corrections_replay_bitwise`: 5 nodes, 3 replays
+  bitwise, each model.
+* **R-A1, the foreign keys** (§40.6's "read and thrown away" rule): under Vreman a case that writes `Cs`,
+  `Cw`, `Cd`, `Ck`, `Ce` or `Csigma`, under Sigma `Cs`, `Cw`, `Cd`, `Ck`, `Ce` or `Cv`, at `LES/<key>` or
+  `LES/<model>Coeffs/<key>`, is refused by name: setting `momentumTransport/LES/<key> (under `model <m>`)`,
+  available = the model's own key, note `"<key> is <owner>'s coefficient; Vreman reads Cv, its c = 2.5 C_s²
+  (SPEC-LIT 162.1), and a value read and thrown away is SPEC-LIT 40.6's failure"` (Sigma: `Sigma reads Csigma
+  (SPEC-LIT 162.2)`), fallback `"nothing - the entry is not read by this model"`. Smagorinsky, WALE and
+  Deardorff keep their lenient reads. `RAS { model Vreman; }` and `RAS { model Sigma; }` get the "needs
+  `simulationType LES;`" hint. `wants_van_driest()` is false for both (O(y), O(y³)).
+* **T-A9**, `ofgpu-lowmach` on a JSONC LES duct (`les_case_text`): 3 Euler steps each, written `nut` finite
+  and non-negative. Measured (f64): written `nut` max 2.05705e-6 (Vreman) and 3.83653e-7 (Sigma) m²/s, and the
+  log line `turbulence model: Vreman` / `Sigma`.
+
+### 162.4 kEqn (Yoshizawa 1986)
+
+**Sources.** Yoshizawa, A., *Phys. Fluids* 29 (1986) 2152-2164 (the one-equation subgrid model); Fureby, C.,
+Tabor, G., Weller, H. G. & Gosman, A. D., *Phys. Fluids* 9 (1997) 1416-1429 (its transport form in an
+unstructured finite-volume LES). **Both cited, not read.** Every equation and constant below is as the
+T20-TRB-04 contract states it. No Mallard or Neko source was reviewed.
+
+```
+nu_t = C_k Delta sqrt(k);   min(nu_t, nutMax)                                                   (162.6)
+dk/dt + div(phi k) − div((nu + nu_t) grad k) = G − (2/3) k div u − C_e k^{3/2}/Delta              (162.7)
+G = nu_t P (the RAS core's production);  C_s,eq = C_k^{3/4} / C_e^{1/4}                         (162.8)
+```
+
+* **Constants.** `C_k = 0.094` (case key `Ck`), `C_e = 1.048` (case key `Ce`), as the contract carries them.
+  In local equilibrium (`G = C_e k^{3/2}/Delta`, no transport) (162.6)-(162.7) give Smagorinsky's
+  `nu_t = (C_s,eq Delta)² |S|` with (162.8): `0.094^{3/4}/1.048^{1/4} = 0.167786`, 0.13 % from this solver's
+  Lilly `C_s = 0.168` (§6.5). T-B1 checks it. `LesKEqn::new` refuses `Ck` not finite or negative and `Ce` not
+  finite and positive (`C_e = 0` removes the only sink).
+* **`Ck` names two constants.** Deardorff (§6.5) already reads `Ck` as an alias of its `C_D` (`Ck` first, then
+  `Cd`), and kEqn reads `Ck` as `C_k`. Each model uses only its own field, so the same key sets a different
+  constant by model: `LES { model Deardorff; Ck 0.07; }` sets `C_D`, `LES { model kEqn; Ck 0.07; }` sets `C_k`.
+  Under kEqn `Cd` is refused by name (R-A1, §162.5); Deardorff keeps its lenient read (docs/17 A180).
+* **Discretisation.** `k` is a `GpuScalarField` on the RAS core (`RasCore`, §6), built with no RAS wall faces:
+  `Su = G` explicit, with the previous step's `nu_t`; `Sp = C_e sqrt(max(k, 0))/Delta` (0 where `Delta ≤ 0`), the
+  implicit Patankar sink; `SuSp = (2/3) div u`, split by sign; diffusivity `nu + nu_t` (`sigma_k = 1`). Order in
+  one `correct`: store k's previous level, advance time levels, open the step, `grad U`/`G`/`div u`, the strain
+  rate, §16's `Delta` (with the previous `nu_t`, as `Les`), assemble, the sources kernel, `Su`, `Sp`, `SuSp`, solve
+  with `k`'s controls, bound `k`, its boundary values, then (162.6), `nut`'s boundary values and the Werner-Wengle
+  wall value (§30.1) on the faces `nut`'s own patch type asks for.
+* **Kernels.** `lesKEqnNut` and `lesKEqnSources`, appended to `cuda/les_sgs.cu` after Vreman's and Sigma's;
+  their f64 twins are `les::twin::keqn_nut` and `keqn_sp`.
+* **No subgrid buoyancy.** `G_b` is not added to (162.7) (§30.2's dated note).
+* `wants_van_driest()` is false: `nu_t` goes like `y` with `k = 0` at a resolved wall.
+
+### 162.5 kEqn: checks, drivers and wall rows
+
+* **T-B1** `keqn_constants_reproduce_the_smagorinsky_constant`: `C_k`, `C_e` at `Scalar`; `C_s,eq` 0.167786
+  against `C_s` 0.168, relative 1.2742e-3 (bound 0.01).
+* **T-B2** `the_keqn_kernels_match_the_twin`, on a plain 4³ block, `jittered_block(8, 0.25)` and a block graded
+  20:1 in y, every 7th cell at `k = −1e-6` (10/64, 74/512, 35/240 cells): `nu_t`, `Sp` and `SuSp` against the
+  f64 twin within `roundoff_tol(1e-13)`. Worst relative f64 0 in all three (the kernel reproduces the twin
+  bit for bit there); single 1.243e-7 (`nu_t`), 1.278e-7 (`Sp`), 7.945e-8 (`SuSp`) against 1e-5. Reruns bitwise.
+* **T-B3** `decaying_subgrid_energy_follows_the_exact_solution_at_first_order`: `U = 0` on a plain 4³ block,
+  `k0 = 1`, so `dk/dt = −C_e k^{3/2}/Delta` and `k = (k0^{−1/2} + C_e t/(2 Delta))^{−2}`; to `t = 2.4` in 1000 and
+  2000 Euler steps, `|k/k_exact − 1|` 1.4999e-3 and 7.4969e-4, order 1.00051 (f64); 1.5000e-3, 7.5032e-4,
+  0.99935 (single). Bounds: 0.01 at 2000 steps, order in [0.9, 1.1].
+* **T-B4** `homogeneous_shear_equilibrium_is_smagorinsky`: `U = (S y, 0, 0)`, `S = 10`, `k0 = 1e-4`, `dt = 0.002`,
+  3000 steps. With `s = sqrt(k)` the cell equation is a Riccati equation, `ds/dt = a − b s²`,
+  `a = C_k Delta S²/2`, `b = C_e/(2 Delta)`, whose solution `s* tanh(sqrt(ab) t + atanh(s0/s*))` the step-500
+  value is held against (relative 3.2465e-3 f64, 3.2468e-3 single; bound 0.01); at `t = 6` `k` against
+  `k* = (C_k/C_e) Delta² S²` = 0.560592 and `nu_t` against `Les` Smagorinsky with `C_s = C_s,eq` on the same
+  flow, per cell within `roundoff_tol(1e-6)`: worst 2.763e-8 and 1.382e-8 (f64). Under single (house solver
+  input, tolerance 1e-6, maxIter 100) the per-cell check is printed, not asserted: `k` MISSED in 64/64 cells,
+  worst 1.651e-5 against `roundoff_tol(1e-6)` = 1e-5; `nu_t` worst 8.363e-6, within it.
+  *Cause (a supervisor host probe, not a test):* the cell's step `k_new = (k/dt + G)/(1/dt + Sp)` iterated in f32
+  stops moving once its increment, about `Sp dt |k − k*|`, falls below half an ulp of `k`, so its rounded fixed
+  point sits about `u/(Sp* dt)` from `k*` (`u` = 2^-24, `1/(Sp* dt)` = 159 here). The emulated recurrence gives
+  `k/k* − 1` = −1.652e-5 in f32 (the device's worst 1.651e-5) and −2.763e-8 in f64 at 3000 steps (the f64
+  transient, −2.3e-14 at 6000 steps); the f32 value does not move over the last 50 steps or with 6000 steps, and it
+  scales as `1/dt`: −7.380e-6 at `dt` 0.004, −1.107e-6 at 0.02, −8.904e-5 at 0.0005. It is the method in f32, not
+  a kernel defect, and the tolerance is not loosened.
+* **T-B5** `capture::gates::the_les_keqn_correction_replays_bitwise`: `initialise` then `correct` on a sheared
+  4³ box, fields `k` and `nut`, replays bitwise; registry row `src/models/les_keqn.rs`.
+* **T-B6** (registry): `kEqn` selects `LesModel::KEqn` and reads `Ck` and `Ce` from `LES/` and
+  `LES/kEqnCoeffs/`; under kEqn `Cs`, `Cw`, `Cd`, `Cv` and `Csigma` are refused by name (R-A1's shape, the note
+  `"<key> is <owner>'s coefficient; kEqn reads Ck and Ce (SPEC-LIT 162.4), and a value read and thrown away is
+  SPEC-LIT 40.6's failure"`). `kEqn` leaves the recognised-not-implemented list (`dynamicKEqn` stays), and
+  `RAS { model kEqn; }` gets the "needs `simulationType LES;`" hint.
+* **D8, drivers.** `TurbulenceSelection::transported_fields()` is `["k"]` under LES kEqn and unchanged for every
+  other selection. `ofgpu-lowmach`'s `load_initial_fields` and `ofgpu-buoyant`'s field reads take the
+  selection's list; the mixing rate is the strain rate; `driver_for` and the rigid-body list are unchanged.
+  `k` keeps the case's own patch types on the way out in both writers.
+* **D9.** Under LES with a `k` field a `thermalWallFunction` on `T` is refused (R-K3, `ofgpu-lowmach`); the
+  no-`k` refusal text is unchanged. The wall y+ column is not reported under LES.
+* **D10, wall rows.** Under `"kind": "LES"` a JSONC wall rule that states no `k` gets `fixedValue 0` under
+  `lowRe` and `zeroGradient` otherwise (T-B7, both on all 6 wall patches of the fixture). In both formats a
+  `kLowReWallFunction` on `k` under kEqn is refused (R-K2, T-B8); `kqRWallFunction` and `fixedValue` pass.
+* **The refusals, verbatim.**
+  * R-K1: `ofgpu-lowmach needs `initial.k`: kEqn transports k, the subgrid kinetic energy (SPEC-LIT 162.4),
+    and a field this case does not state would start at zero - nu_t = C_k Delta sqrt(k) is then zero and k is
+    never produced, the model's absorbing state; state its start value`
+  * R-K2: `{source}: patch "{patch}" gives k kLowReWallFunction, a RAS wall function that sets k from a y+
+    law; kEqn's k is the subgrid energy, which vanishes at a resolved no-slip wall (SPEC-LIT 162.5). Use
+    fixedValue 0 (resolved wall) or zeroGradient (with wernerWengleWallFunction on nut)`
+  * R-K3: `T names a thermalWallFunction patch, but kEqn's k is the subgrid energy, not the turbulence kinetic
+    energy SPEC-LIT §29.3's u_tau = C_mu^{1/4} sqrt(k_P) reads (SPEC-LIT §13.4)`
+* **T-B9**, `ofgpu-lowmach` on `les_case_text("kEqn", true)` (the T-A9 duct with `k` 1e-4 on the inlet and in
+  `initial`), 3 Euler steps: written `k` min 1.00848e-4, max 2.13375e-2, `nut` max 2.58426e-4, all finite and
+  non-negative; the same case without `initial.k` is refused by R-K1, and with a `thermalWallFunction` wall `T`
+  by R-K3 (f64).
+* **T-B10**, `ofgpu-buoyant` on the generated 4³ plume with `simulationType LES; LES { model kEqn; }`, Euler under
+  PIMPLE, `deltaT` 0.01, gravity on, 2 iterations: it reads `0/k` and writes a finite `k`, max 1.55905e-2 (f64).
+* **Smoke (recorded, nothing claimed; f64).** `ofgpu-lowmach` on the kEqn duct, `-iters 50 -endTime 0.05
+  -deltaT 0.001`: ran to its budget (50 steps), last report line `iter 49 |U| res 0.0106475 |p| res 5.093e-03`,
+  written `k` [1.079e-2, 2.9489] and `nut` [1.8377e-4, 3.03805e-3], finite. `ofgpu-buoyant` on a copy of
+  `cases/plumeB` as an LES kEqn case (Euler, `deltaT` 0.01, PIMPLE, its own `0/k`), `-iters 20`: not converged
+  in 20 iterations, last residuals `Ux 1.256e-03 Uy 5.529e-03 Uz 5.039e-03 p 1.680e-03 k 3.314e-01`, written
+  `k` [1.33531e-2, 2.35009e-2] and `nut` [1.62193e-3, 2.15171e-3], finite.
+
+### 162.6 Not claimed
+
+No a-posteriori LES case (a decaying-HIT or Taylor-Green run) for either model; Vreman's per-direction
+`Delta_m`; a Sigma path through an SVD on the device; a subgrid buoyancy term; dynamic procedures
+(`dynamicKEqn`, `dynamicLagrangian`); a JSONC `coeffs` route for LES. The papers' own pages were not read
+(§162 header). For kEqn (§162.4-§162.5): an a-posteriori LES case; a subgrid `G_b`; a restart of `k` (no test
+reads one back); kEqn in any driver but
+`ofgpu-lowmach` and `ofgpu-buoyant`; `C_k` and `C_e` against the papers' own pages; the smoke runs above as
+results.
+The JSONC LES wall rows (Werner-Wengle under `standard`/`spalding`) and R-W1 are §162.7 (T20-TRB-04c).
+
+### 162.7 The JSONC LES wall rows, and Werner-Wengle refused under RAS (T20-TRB-04c)
+
+*(2026-12-20.)* §30.1's LES row held in the dictionary route's tests only (`apply_les_wall_treatment_defaults`
+is test-only, and the dictionary route has no LES `wallTreatment` expansion). The JSONC route lowered an LES
+case's `nut` through §29.1's RAS row: under `"kind": "LES"` a `standard` or `spalding` wall got
+`nutkWallFunction` or `nutUWallFunction`, which the LES wall pass does not select (`les_nut_wall_faces` takes
+only `wernerWengleWallFunction`), so those walls ran with zero-gradient `nut` and no wall model; `rough` lowered
+to `nutkRoughWallFunction` and ran with none either; JSONC could not name Werner-Wengle at all; an LES case without
+`initial.nut` lowered no `nut` field, so its walls had no wall model whatever `wallTreatment` said; and
+`wernerWengleWallFunction` under a RAS model was zero-gradient too (`nut_wall_faces` skips it). No new equation:
+Werner & Wengle (1991) is §30.1's.
+
+**Decisions.**
+* **D1.** Under `"kind": "LES"` a JSONC wall rule that states no `nut` takes §30.1's row through
+  `WallTreatment::les_nut_type_at`: `standard` and `spalding` -> `wernerWengleWallFunction`, `lowRe` ->
+  `nutLowReWallFunction` (the RAS preset's own string, so `lowRe` lowers byte-identically), `rough` -> R-L1. The
+  rule's own `treatment` overrides `turbulence.wallTreatment`, and an explicit `nut` on the rule still wins
+  (§29.1's precedence). No `value` is set, as for the RAS preset. A hybrid RANS-LES model (§57, the
+  `HYBRID_REGISTRY` names, stated under `"kind": "LES"`) is excluded: its walls run the RAS route
+  (`WallFaces::from_case`) and keep §29.1's row. The brief's condition named LES alone; the exclusion was the
+  coder's, and the review kept it: §58.1 gives SST's hybrids `0/k`, `0/omega` and `0/nut` exactly as §6.3 does,
+  §57.10 (5) says a hybrid's RANS branch carries the near-wall treatment, and `ofgpu-lowmach` takes every model
+  with a dissipation field through `WallFaces::from_case`, so a hybrid's walls lowered to
+  `wernerWengleWallFunction` would be R-W1 at run time.
+  *Not changed here (REVIEW-LATER):* §162.5's D10 `k` row (T20-TRB-04b) is keyed on `"kind": "LES"` alone, so a
+  hybrid under it lowers a wall's `k` to `zeroGradient` or `fixedValue 0` where §29.1 gives `kqRWallFunction` or
+  `kLowReWallFunction`. The numbers do not change: `field_setup.rs` gives `kqRWallFunction` and `zeroGradient` the
+  one coefficient triple (0, 0, 0), and `kLowReWallFunction` and `fixedValue 0` the triple (1, 0, 0). No kernel
+  reads `k`'s patch kind; `turbNutBoundary` reads `nut`'s. The consistency contract accepts either name beside
+  the row's `nut`, because it reads `zeroGradient` and `fixedValue` on `k` as no opinion. Only the names differ
+  from §29.1's; the fix is the same hybrid condition on that row.
+* **D2.** `spalding` under LES is Werner-Wengle's power law, not Spalding's formula: §30.1 states it, `les_nut_type`
+  and its test pin it, and both rows are velocity-based (u_tau from the local velocity, no `k`).
+* **D3.** `rough` is refused by its LES meaning before `Roughness::resolve`, so a rough LES rule without `Ks` is
+  told there is no rough LES wall model, not that it needs `Ks`. `les_nut_type()` delegates to
+  `les_nut_type_at("RAS/wallTreatment (simulationType LES)")`, its text unchanged; `-permissive` substitutes
+  Werner-Wengle with its warning.
+* **D4.** Under LES with no `initial.nut`, the first wall rule (mesh patch order) whose effective treatment is not
+  `lowRe` and which states no `nut` is refused (R-L3). A rule that states `nut` without `initial.nut` lowers as
+  before. Synthesising a `nut` field was rejected: it would also need a `nut` row on every inlet and open rule.
+* **D5.** `TurbBc::WernerWengleWallFunction { value }` (`"type": "wernerWengleWallFunction"`), lowered as
+  `nutkWallFunction` is: the type, then `value`. One `TurbBc` branch in `docs/schema/case-1.json`.
+* **D6.** `WallFaces::from_case`, the RAS route of every RAS driver, first calls
+  `refuse_les_wall_models_under_ras` when `nut` is given: topology patches skipped first (§15.5's rule), the first
+  patch in mesh order whose `nut` names an entry of `LES_ONLY_NUT_TYPES` (`[("wernerWengleWallFunction", "30.1")]`,
+  a table T20-TRB-07b extends) is R-W1. `grep -rni wernerWengle src/bin src/blockgen.rs` finds two comments
+  (`buoyant.rs`, `lowmach.rs`) and validate's two host checks of the WW functions; no case or gate names it
+  under RAS.
+* **D7, not changed.** A RAS `nut` wall function under LES stays "no LES wall model here" (`models/les.rs`'s
+  documented choice; TRB-04's `plumeB_les` control relies on it); the JSONC LES thermal preset; the dictionary
+  route's lack of an LES `wallTreatment` expansion; `wallFunctions.kappa`/`E`, which Werner-Wengle does not read.
+
+**The refusals, verbatim.**
+* R-L1 (`les_nut_type_at`, setting `patches: rule "{pattern}" wallTreatment (turbulence.kind LES)`):
+  `patches: rule "wall.*" wallTreatment (turbulence.kind LES): "rough" is not supported by ofgpu; available:
+  standard or spalding (-> wernerWengleWallFunction), lowRe (-> nutLowReWallFunction, nu_t,w = 0)` and, on its
+  own line, ``(run with -permissive to substitute wernerWengleWallFunction (the `standard` row's LES wall model) and
+  continue)``
+* R-L3 (the lowering): `patches: rule "{pattern}" gives its walls wallTreatment "{t}" (turbulence.kind LES), a
+  wall model that lives on nut's wall faces (SPEC-LIT 30.1), but the case states no initial.nut, so no nut field
+  is lowered and those walls would run with no wall model; state initial.nut (0 is the usual start), or give the
+  walls wallTreatment "lowRe" for a resolved wall`, `{t}` the JSONC spelling (`standard`, `spalding`, `rough`)
+* R-W1 (`WallFaces::from_case`): `{nut.name}: patch "{patch}" gives nut {type}, an LES wall model (SPEC-LIT
+  {sec}), but this case runs a RAS model, whose wall treatment is SPEC-LIT 29.1's; give nut a RAS wall function
+  (nutkWallFunction, nutUWallFunction) or nutLowReWallFunction, or run the case as simulationType LES`
+
+**The twin, and T5.** `cases/plume.jsonc` against a scratch LES copy of `cases/plumeB`, both in `ofgpu-lowmach` as
+LES Smagorinsky (`cubeRootVol`), Euler, PIMPLE 1 outer x 2 correctors, `-iters 3 -endTime 0.03 -deltaT 0.01
+-check 100`, 82,320 cells; the JSONC side with no `k`/`epsilon`/`omega` and the wall rule's `nut` removed, the
+dictionary side with `0/U`'s `noSlip` walls written as `fixedValue uniform (0 0 0)`. Brief phase (the
+`8713cf8`-era binary) and before this unit (the `592567a` binaries, the same result):
+
+| JSONC walls | Dictionary `0/nut` walls | Every file of the two written `0.03/` |
+|---|---|---|
+| `lowRe` | `nutLowReWallFunction` | identical |
+| `standard` | `nutkWallFunction` | identical - JSONC `standard` was "no wall model" |
+| `standard` | `wernerWengleWallFunction` | `T`, `U`, `nut`, `p`, `rho` differ |
+
+The same pair as RAS kEpsilon (steady, 3 iterations) is identical in every field and residual line. T5
+`the_jsonc_les_wall_presets_run_the_dictionary_route_s_werner_wengle_bitwise` (f64) builds both legs from the
+repository files and compares every file of both `0.03/` byte for byte: control (`lowRe` against
+`nutLowReWallFunction`), `standard`, `spalding` and an explicit `lowRe` rule naming `wernerWengleWallFunction`
+(each against `wernerWengleWallFunction`) are all identical, about 1.5 s a leg. Before this unit the control was
+identical, `standard` and `spalding` differed in `T`, `U`, `nut`, `p` and `rho`, and the explicit leg did not
+parse (`unknown variant wernerWengleWallFunction`).
+
+**What moves (recorded, not gated).**
+1. In-tree JSONC LES cases at `592567a`: `cases/` ships none (`cases/README.md`'s LES paragraph is prose);
+   `ofgpu-lowmach`'s `les_case_text` (`lowRe`, T-A9 and T-B9) is unchanged - both run with the same printed values
+   as §162.3 and §162.5; TRB-04b's `lesduct_*` smokes (`lowRe`) are unchanged, bitwise below; case_json's
+   `jsonc_kind_les_routes_to_the_les_selector` and the `standard` leg of
+   `an_les_case_s_k_wall_preset_is_the_resolved_row` each gain `initial.nut = 0` (R-L3), assertions unchanged;
+   `a_jsonc_hybrid_is_judged_on_its_own_div_phi_u` (kOmegaSSTDDES under `"kind": "LES"`, `standard`, no
+   `initial.nut`) is unchanged by D1's hybrid exclusion; every dictionary LES case, TRB-04's `plumeB_les` included,
+   is unchanged (no JSONC lowering). The GUI server and `tools/` hold no JSONC LES case.
+2. The twin's JSONC `standard` leg, before (zero-gradient `nut`) and after (Werner-Wengle, equal to the dictionary
+   WW run), at 3 steps, `tau_w (magnitude)`: wallXMin 1.99309e-7 -> 3.20164e-7 Pa, wallYMin 7.11907e-4 ->
+   8.0303e-5 Pa, wallYMax 6.18572e-4 -> 7.25314e-5 Pa, floor 2.30696e-3 -> 2.13441e-4 Pa, ceiling 6.37601e-4 ->
+   7.59395e-5 Pa; `U_b` 0.0671215 -> 0.0671019 m/s; iteration-2 `|p| res` 1.338e-2 -> 1.129e-2. Under Smagorinsky
+   the zero-gradient wall took the first cell's `nu_t`, larger than the Werner-Wengle `nu_t,w` here.
+3. A second point, the T20-TRB-07 brief's channel probe `ch_small.jsonc` (WALE, `standard`, `initial.nut` 0,
+   16 x 16 x 8 cells, cyclic in x and z, 1 m/s2 body force, `nu` 5e-4, `U` 20 m/s at the start), 500 steps of
+   0.004 s: `U_b` 21.6839 m/s before, 20.2667 m/s after; the printed wall `tau_w` 0.188311 Pa before, 0.532187 Pa
+   after. Here the wall model raises the wall shear, where in the plume it lowered it: the direction depends on
+   the subgrid model and the flow. Nothing is claimed from either point.
+4. A hybrid (§57-§58, any `simulationType` that selects one) whose `nut` names `wernerWengleWallFunction` is now
+   R-W1. Its walls run `WallFaces::from_case`, which before this unit skipped the name, so that wall ran
+   zero-gradient `nut` with no wall model. This is D6's class and is intended. R-W1's remedy list
+   (`nutkWallFunction`, `nutUWallFunction`, `nutLowReWallFunction`) holds for a hybrid. Its words "this case runs a
+   RAS model" then mean the hybrid's RANS branch, and its last remedy ("run the case as simulationType LES") does
+   not apply. *REVIEW-LATER:* a text that names the hybrid, written when T20-TRB-07b adds its row to
+   `LES_ONLY_NUT_TYPES`. No shipped case or gate names the type under a hybrid.
+
+**Bitwise.** Every RAS path except a `nut` naming `wernerWengleWallFunction` (now R-W1), every JSONC LES case on
+`lowRe`, every dictionary case and every kernel are unchanged: `ofgpu-validate -sections 10,14-28,30-34,37` ROWS
+IDENTICAL 516 and `-sections 66-69,77` ROWS IDENTICAL 139 (the same 11 pre-existing FAIL lines before and after),
+and `diff -r` is empty for zpgPlateSST, plume, the Smagorinsky, WALE and kEqn LES ducts (`ofgpu-lowmach`),
+`cases/plumeB` and its LES Smagorinsky and kEqn copies (`ofgpu-buoyant`) and compressibleTube
+(`ofgpu-compressible`), the logs differing only on timing and path lines; no `.cu` file changed (SASS IDENTICAL 58 in f64 and 57 in single).
+
+**Not claimed.** D7's four; a rough LES wall model; the twin and channel numbers as results.

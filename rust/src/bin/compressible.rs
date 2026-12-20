@@ -344,25 +344,17 @@ fn refuse_out_of_scope(case_path: &Path, cc: &CaseControls, lowered: Option<&Low
             && sel.des.is_none();
         let is_sa = sel.model == RasModel::SpalartAllmaras && sel.les.is_none() && sel.des.is_none();
         // SPEC-LIT §127.1.2: Spalart-Allmaras runs here in its conservative
-        // form - but only through the OpenFOAM case format, whose `0/nuTilda`
-        // states the field the equation transports. The JSONC format has no
-        // nuTilda initial field (`LoweredCase` carries none), so an SA case
-        // stated in JSONC would run the model without its unknown.
-        if !is_laminar && !is_dust_sst && !(is_sa && lowered.is_none()) {
+        // form, from either case format: `0/nuTilda` or, since T20-TRB-02b
+        // (docs/17 CMP-25), JSONC `initial.nuTilda` states the field the
+        // equation transports - `sa_fields` refuses a case that states none.
+        if !is_laminar && !is_dust_sst && !is_sa {
             let setting = if lowered.is_some() {
                 "physics.turbulence"
             } else {
                 "constant/momentumTransport"
             };
             let name = sel.describe();
-            let why = if is_sa {
-                format!(
-                    "{name}: SpalartAllmaras runs in ofgpu-compressible in its conservative \
-                     form (SPEC-LIT §127.1), which reads a nuTilda initial field - and the \
-                     JSONC format has no nuTilda to state it with. Alternative: the OpenFOAM \
-                     case format"
-                )
-            } else if sel.model == RasModel::KOmegaSST && sel.les.is_none() && sel.des.is_none() {
+            let why = if sel.model == RasModel::KOmegaSST && sel.les.is_none() && sel.des.is_none() {
                 format!(
                     "{name}: kOmegaSST runs in ofgpu-compressible only with a dust block, as \
                      §156's rho-weighted form (SPEC-LIT §158.6); without the model's own \
@@ -465,25 +457,15 @@ fn check_static_bcs(field: &str, boundary: &BTreeMap<String, PatchFieldSpec>) ->
     Ok(())
 }
 
-/// The `nut` patch types the SA coupling accepts (SPEC-LIT §56.7, §127.1):
-/// SA has no `k`, so a k-based wall function would be a wall treatment with
-/// no model behind it here - `nutLowReWallFunction` is the one wall type.
-const SA_NUT_TYPES: &[&str] = &[
-    "calculated",
-    "fixedValue",
-    "zeroGradient",
-    "nutLowReWallFunction",
-    "empty",
-    "symmetry",
-    "symmetryPlane",
-    "wedge",
-    "cyclic",
-];
-
 /// `nut`'s patch types, checked apart from `nuTilda`'s - the wall-function
 /// families the incompressible drivers take name a `k` this model does not
-/// have (SPEC-LIT §56.7).
+/// have (SPEC-LIT §56.7). The accepted list is the lib's
+/// `ofgpu::field_setup::SA_NUT_TYPES` (SPEC-LIT §56.7, §127.1), the one the
+/// coupled drivers read: SA has no `k`, so a k-based wall function would be a
+/// wall treatment with no model behind it here - `nutLowReWallFunction` is
+/// the one wall type.
 fn check_nut_bcs(nut: &RawScalarField) -> Result<()> {
+    use ofgpu::field_setup::SA_NUT_TYPES;
     for (patch, spec) in &nut.boundary {
         if !SA_NUT_TYPES.contains(&spec.type_name.as_str()) {
             return Err(refuse(
@@ -630,32 +612,59 @@ fn driver_controls(
     Ok(DriverControls { ctrl, transient, n_steps })
 }
 
-/// The `0/` fields and controls of the SA coupling (SPEC-LIT §127.1.2), the
-/// pattern of `ofgpu-sa`'s setup. `0/nuTilda` and `0/nut` are REQUIRED - the
+/// The fields and controls of the SA coupling (SPEC-LIT §127.1.2), the
+/// pattern of `ofgpu-sa`'s setup. nuTilda and nut are REQUIRED - the
 /// equation transports nu~, and nut's own patch types are what decide its
 /// wall treatment (SPEC-LIT §15.5) - and nuTilda's types go through the same
-/// static check U, p and T do. Reached on the OpenFOAM route only (§122.4's
-/// refusal above).
+/// static check U, p and T do. The OpenFOAM route reads `0/nuTilda` and
+/// `0/nut`; a JSONC case (`lowered`, T20-TRB-02b) states them as
+/// `initial.nuTilda` and `initial.nut`, and is refused by name without them.
 fn sa_fields(
     case_path: &Path,
     cc: &CaseControls,
+    lowered: Option<&LoweredCase>,
     dc: &DriverControls,
     hm: &HostMesh,
 ) -> Result<(RawScalarField, RawScalarField, TurbulenceControls)> {
-    let dir = case_path.join(find_start_time(case_path)?);
-    for name in ["nuTilda", "nut"] {
-        if !dir.join(name).exists() {
-            return Err(refuse(
-                &format!("{}/{}", dir.display(), name),
-                &format!(
-                    "no {name} field: SpalartAllmaras transports nu~ and nut's own patch \
-                     types are its wall treatment (SPEC-LIT §127.1, §15.5). Add the file"
-                ),
-            ));
+    let (raw_nt, raw_nut) = match lowered {
+        Some(l) => {
+            let Some(nt) = l.nu_tilda_field.as_ref() else {
+                return Err(refuse(
+                    "physics.turbulence",
+                    "SpalartAllmaras transports nu~, and this case states no initial.nuTilda \
+                     (SPEC-LIT 127.1, 58.1). Add initial.nuTilda (3 nu to 5 nu in a free stream, \
+                     Spalart & Rumsey 2007) and a nuTilda condition on every rule that is not a \
+                     wall or a constraint",
+                ));
+            };
+            let Some(nut) = l.nut_field.as_ref() else {
+                return Err(refuse(
+                    "physics.turbulence",
+                    "SpalartAllmaras needs initial.nut - nut's own patch types are its wall \
+                     treatment (SPEC-LIT 127.1, 15.5)",
+                ));
+            };
+            (nt.to_raw(hm.n_cells), nut.to_raw(hm.n_cells))
         }
-    }
-    let raw_nt = read_scalar_field(&dir.join("nuTilda"), hm.n_cells)?;
-    let raw_nut = read_scalar_field(&dir.join("nut"), hm.n_cells)?;
+        None => {
+            let dir = case_path.join(find_start_time(case_path)?);
+            for name in ["nuTilda", "nut"] {
+                if !dir.join(name).exists() {
+                    return Err(refuse(
+                        &format!("{}/{}", dir.display(), name),
+                        &format!(
+                            "no {name} field: SpalartAllmaras transports nu~ and nut's own patch \
+                             types are its wall treatment (SPEC-LIT §127.1, §15.5). Add the file"
+                        ),
+                    ));
+                }
+            }
+            (
+                read_scalar_field(&dir.join("nuTilda"), hm.n_cells)?,
+                read_scalar_field(&dir.join("nut"), hm.n_cells)?,
+            )
+        }
+    };
     check_static_bcs("nuTilda", &raw_nt.boundary)?;
     check_nut_bcs(&raw_nut)?;
 
@@ -663,7 +672,7 @@ fn sa_fields(
     // ddt pinned to the flow's - §127.1.2 refuses the disagreement, and a
     // steady run takes steadyState and the nuTilda relaxation instead
     // (`localEuler` on the model itself is §86.7's refusal).
-    let num = CaseNumerics::read(case_path, cc, None)?;
+    let num = CaseNumerics::read(case_path, cc, lowered)?;
     let mut ctrl = cc.turb;
     if dc.transient {
         ctrl.steady = false;
@@ -675,7 +684,7 @@ fn sa_fields(
     }
     // A `bounded` entry is refused by name like U's and T's: div(mdot) is
     // -ddt(rho) in a compressible flow (§123.1, §125.1).
-    ctrl.eps_div_scheme = unbounded("div(phi,nuTilda)", num.div("div(phi,nuTilda)")?, false)?;
+    ctrl.eps_div_scheme = unbounded("div(phi,nuTilda)", num.div("div(phi,nuTilda)")?, lowered.is_some())?;
     ctrl.eps_bounded_convection = false;
     Ok((raw_nt, raw_nut, ctrl))
 }
@@ -1576,8 +1585,8 @@ fn run(o: &Options) -> Result<RunEnd> {
         None => None,
     };
 
-    // SPEC-LIT §127.1.2: SA reached the solver on the OpenFOAM route (the
-    // refusal above); read its fields and controls now, and attach the model
+    // SPEC-LIT §127.1.2: SA reached the solver (either format since
+    // T20-TRB-02b); read its fields and controls now, and attach the model
     // once the solver exists, before `initialise`.
     let sa_parts =
         match select_turbulence_model(&cc) {
@@ -1585,7 +1594,7 @@ fn run(o: &Options) -> Result<RunEnd> {
                 && sel.les.is_none()
                 && sel.des.is_none() =>
             {
-                Some(sa_fields(&o.case_path, &cc, &dc, &hm)?)
+                Some(sa_fields(&o.case_path, &cc, lowered.as_ref(), &dc, &hm)?)
             }
             _ => None,
         };
@@ -2198,7 +2207,7 @@ mod compressible {
     fn the_orthogonal_settings_reach_the_controls() {
         let (_dir, case) = tube("cmp15_ctrl");
         edit(&case, r#""nonOrthogonalCorrectors": 0"#, r#""nonOrthogonalCorrectors": 2"#);
-        let (hm, cc, l) = load_case(&case).expect("the tube loads");
+        let (hm, cc, l) = load_case_vented(&case).expect("the tube loads");
         let (_, gas) = load_fields_and_gas(&case, &hm, l.as_ref()).expect("the gas");
         let dc = driver_controls(&case, &cc, l.as_ref(), gas, None).expect("the controls");
         assert_eq!(dc.ctrl.pressure.n_non_orth_corr, 2);
@@ -3051,6 +3060,44 @@ pOperating [1 -1 -2 0 0 0 0] 1e5;
         }
     }
 
+    /// T-G3 (T20-TRB-02b D13): a JSONC SA case that states `initial.nuTilda`
+    /// (3 nu, Spalart & Rumsey 2007) and `initial.nut` runs - the tube of
+    /// `refusals_name_the_setting` under SA with the low-Re row - and writes
+    /// a finite nuTilda that is not zero.
+    #[test]
+    fn a_jsonc_sa_case_runs_on_its_stated_nu_tilda() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
+        let (_dir, case) = tube("trb02b_g3_sa");
+        edit(
+            &case,
+            r#""initial": { "U": [50, 0, 0], "p": 0.0, "T": 300.0 },"#,
+            r#""turbulence": {"kind":"RAS","model":"SpalartAllmaras","wallFunctions":{"kappa":0.41,"E":9.8},"wallTreatment":"lowRe"},
+  "initial": { "U": [50, 0, 0], "p": 0.0, "T": 300.0, "nuTilda": 3e-5, "nut": 0 },"#,
+        );
+        edit(
+            &case,
+            r#""T": { "type": "fixedValue", "value": 320 } },"#,
+            r#""T": { "type": "fixedValue", "value": 320 }, "nuTilda": { "type": "fixedValue", "value": 3e-5 }, "nut": { "type": "calculated", "value": 0 } },"#,
+        );
+        edit(
+            &case,
+            r#""T": { "type": "zeroGradient" } },"#,
+            r#""T": { "type": "zeroGradient" }, "nuTilda": { "type": "zeroGradient" }, "nut": { "type": "calculated", "value": 0 } },"#,
+        );
+        let o = parse(&argv(&[case.to_string_lossy().as_ref(), "-iters", "2"])).unwrap();
+        let end = run(&o).unwrap_or_else(|e| panic!("the JSONC SA tube must run: {e}"));
+        assert_eq!(end.steps, 2);
+        let nt = read_scalar_field(&final_time_dir(&case).join("nuTilda"), 50).expect("nuTilda is written");
+        assert!(nt.internal.iter().all(|x| f64::from(*x).is_finite()), "nuTilda is not finite");
+        let max = nt.internal.iter().map(|x| f64::from(*x)).fold(f64::MIN, f64::max);
+        println!("T-G3: written nuTilda internal max {max:e}");
+        assert!(max > 0.0, "nuTilda max {max}");
+    }
+
     // ==========================================================================
     //  CMP-28: the two shipped compressible recipes load and run as written
     // ==========================================================================
@@ -3132,7 +3179,7 @@ pOperating [1 -1 -2 0 0 0 0] 1e5;
     #[test]
     fn the_shipped_sod_case_states_the_gate_pimple_controls() {
         let case = shipped("cmp28_sod_ctrl", "sodShockTube.jsonc");
-        let (hm, cc, l) = load_case(&case).expect("the shipped case loads");
+        let (hm, cc, l) = load_case_vented(&case).expect("the shipped case loads");
         let (_, gas) = load_fields_and_gas(&case, &hm, l.as_ref()).expect("the fields load");
         let dc = driver_controls(&case, &cc, l.as_ref(), gas, None).expect("the controls");
         assert_eq!(dc.ctrl.n_outer, 5, "PIMPLE's five outer iterations");
@@ -3194,6 +3241,66 @@ pOperating [1 -1 -2 0 0 0 0] 1e5;
             Viscosity::Constant { mu: 0.0 },
             "the inviscid gas"
         );
+    }
+
+    // ==========================================================================
+    //  T18-SOLV-06a: the gas block on every other driver (SPEC-LIT §125.8.3)
+    // ==========================================================================
+
+    /// R1, verbatim: the text every loader that would ignore the gas block
+    /// refuses a case with.
+    const R1: &str = "physics.compressible: the gas block is run by ofgpu-compressible \
+                      only; this driver would ignore it (SPEC-LIT §122.6, §125.8.3)";
+
+    /// The shipped cases that state `physics.compressible`.
+    const GAS_CASES: [&str; 2] = ["compressibleTube.jsonc", "sodShockTube.jsonc"];
+
+    /// T1: `load_case` (ofgpu-k-epsilon, ofgpu-par) and
+    /// `load_case_with(_, true)` (ofgpu-lowmach) refuse a gas case with R1,
+    /// and a vent beside the gas block still answers first.
+    #[test]
+    fn a_gas_case_is_refused_by_every_loader_that_would_ignore_it() {
+        for (i, from) in GAS_CASES.iter().enumerate() {
+            let case = shipped(&format!("t18s06_r_{i}"), from);
+            let e = load_case(&case)
+                .err()
+                .unwrap_or_else(|| panic!("load_case accepted cases/{from}"));
+            assert_eq!(e.to_string(), R1, "load_case on cases/{from}");
+            let e = common::load_case_with(&case, true)
+                .err()
+                .unwrap_or_else(|| panic!("load_case_with(true) accepted cases/{from}"));
+            assert_eq!(e.to_string(), R1, "load_case_with(true) on cases/{from}");
+        }
+        // The order row: the vent refusal comes first.
+        let (_d, case) = tube("t18s06_vent");
+        add_vent(&case, "5000");
+        let e = load_case(&case).err().expect("the vented gas case is refused").to_string();
+        assert!(e.starts_with("vent: "), "the vent answers first: {e}");
+        assert!(!e.contains("physics.compressible"), "the vent answers first: {e}");
+    }
+
+    /// T2: the driver that runs a gas case (`load_case_vented`) and the
+    /// binaries that only read one (`load_case_reading`) load it alike.
+    #[test]
+    fn a_gas_case_loads_where_it_is_run_or_only_read() {
+        for (i, from) in GAS_CASES.iter().enumerate() {
+            let case = shipped(&format!("t18s06_l_{i}"), from);
+            let mut got = Vec::new();
+            for (name, r) in [
+                ("load_case_vented", common::load_case_vented(&case)),
+                ("load_case_reading(true)", common::load_case_reading(&case, true)),
+                ("load_case_reading(false)", common::load_case_reading(&case, false)),
+            ] {
+                let (hm, _cc, l) = r.unwrap_or_else(|e| panic!("{name} refused cases/{from}: {e}"));
+                let l = l.unwrap_or_else(|| panic!("{name}: cases/{from} has no lowering"));
+                assert!(l.compressible.is_some(), "{name}: cases/{from} lost its gas block");
+                got.push((name, format!("{hm:?}"), l.initial_regions.len()));
+            }
+            for (name, mesh, regions) in &got[1..] {
+                assert!(*mesh == got[0].1, "{name}: cases/{from}'s mesh differs from load_case_vented's");
+                assert_eq!(*regions, got[0].2, "{name}: cases/{from}'s initial regions");
+            }
+        }
     }
 
     /// The duct polyMesh and `0/p`'s internal list, exactly as generated:

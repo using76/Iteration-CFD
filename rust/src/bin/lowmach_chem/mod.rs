@@ -231,12 +231,16 @@ pub struct Reacting<'m> {
     /// `set_dilution_sources` fills it, `before_flow_with` reads it - onto
     /// su only, after the molar sum is formed, never into `net`.
     dilution: Vec<(usize, DevBuf<Scalar>)>,
+    /// SPEC-LIT §133.14: (133.29)'s `T_v`, built by
+    /// [`Self::enable_composition_buoyancy`] (`species.compositionBuoyancy`
+    /// under gravity); `None` is every run without the key, unchanged.
+    tv: Option<crate::lowmach_mix::VirtualTemperature>,
 }
 
 /// `calculated` for every patch whose type names a value rule, so a field
 /// without its own boundary conditions (the inert remainder, `HRR`) is
 /// written with the constraint patches kept.
-fn calculated_seed(raw: &RawScalarField) -> RawScalarField {
+pub(crate) fn calculated_seed(raw: &RawScalarField) -> RawScalarField {
     let mut out = raw.types_only();
     for spec in out.boundary.values_mut() {
         if matches!(
@@ -366,7 +370,30 @@ impl<'m> Reacting<'m> {
             elements,
             external: Vec::new(),
             dilution: Vec::new(),
+            tv: None,
         })
+    }
+
+    /// SPEC-LIT §133.14: build `T_v` (133.29) against the reference
+    /// fractions `y0` (solved order, `species.initial`). Call only under
+    /// non-zero gravity with `species.compositionBuoyancy` true.
+    pub fn enable_composition_buoyancy(&mut self, gpu: &Gpu, m: &GpuMesh, y0: &[f64]) -> Result<()> {
+        self.tv = Some(crate::lowmach_mix::VirtualTemperature::new(gpu, m, &self.mixture, y0)?);
+        Ok(())
+    }
+
+    /// (133.29) from the current `T` and `Y`; a no-op without `T_v`.
+    pub fn update_virtual_temperature(&mut self, gpu: &Gpu, t: &GpuScalarField) -> Result<()> {
+        match self.tv.as_mut() {
+            Some(tv) => tv.update(gpu, t, &self.species),
+            None => Ok(()),
+        }
+    }
+
+    /// The temperature the body force and `G_b` read: `T_v` when built,
+    /// else `t`.
+    pub fn buoyancy_temperature<'a>(&'a self, t: &'a GpuScalarField) -> &'a GpuScalarField {
+        self.tv.as_ref().map_or(t, crate::lowmach_mix::VirtualTemperature::field)
     }
 
     /// Take over this step's external species sources - SPEC-LIT §159.10
@@ -461,14 +488,13 @@ impl<'m> Reacting<'m> {
     }
 
     /// Open a time step (from the second on): every solved field's levels
-    /// rotate, so (133.20)'s old levels hold the step's opening `Y` as `T`'s
-    /// do after `Energy::advance_time_levels` (§133.10, "the order of a step").
+    /// rotate through their owner, `ScalarTransport` (SPEC-LIT 13.3,
+    /// `Species::begin_time_step`), so (133.20)'s old levels hold the step's
+    /// opening `Y` as `T`'s do after `Energy::advance_time_levels` (§133.10,
+    /// "the order of a step"), and the next species correct uses that opening
+    /// instead of rotating again.
     pub fn open_step(&mut self, gpu: &Gpu) -> Result<()> {
-        for i in 0..self.species.n_solved() {
-            let st = self.species.get_mut(i).expect("i < n_solved");
-            field_ops::advance_time_levels(gpu, &self.fk, st.field_mut())?;
-        }
-        Ok(())
+        self.species.begin_time_step(gpu)
     }
 
     /// Step 1: the species' `inletOutlet` faces switch on the previous flux,
@@ -905,7 +931,7 @@ impl<'m> Reacting<'m> {
 
     /// One line for the start-up banner.
     pub fn describe(&self) -> String {
-        format!(
+        let line = format!(
             "reacting (SPEC-LIT §133.11): {} solved species + inert {}, laminar finite rate, Lie \
              split at dt {} s, mass-weighted species (§86), D_k = nu/(Pr Le_k) from {} to {} m2/s",
             self.species.n_solved(),
@@ -913,7 +939,11 @@ impl<'m> Reacting<'m> {
             self.dt,
             self.d.iter().fold(Scalar::INFINITY, |a, &b| a.min(b)),
             self.d.iter().fold(0.0 as Scalar, |a, &b| a.max(b)),
-        )
+        );
+        match self.tv {
+            None => line,
+            Some(_) => format!("{line}, composition buoyancy on (species.compositionBuoyancy, SPEC-LIT §133.14)"),
+        }
     }
 
     /// One line for the end-of-run report (SPEC-LIT §134.8): the split

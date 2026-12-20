@@ -83,7 +83,13 @@
 //! SPEC-LIT 120.7's four buoyant pressure names are derived conditions in the
 //! same sense: evaluated once, here, from the case's initial fields - `rho_f`
 //! from the initial `alpha` (or 1, the kinematic form), `U_f` from the initial
-//! velocity - through [`BcInputs::prgh`], and never refreshed.
+//! velocity - through [`BcInputs::prgh`]. In the absolute form under
+//! [`BcInputs::vof_family`] (T20-VOF-01, docs/17 C12), `prghPressure`,
+//! `prghTotalPressure` and `uniformDensityHydrostaticPressure` also record a
+//! [`VofFamilyRule`], and `Vof::refresh_vof_family` rewrites their `rho_f`
+//! from the face's current mixture density once per step; `U_f` and the
+//! inflow decision stay the setup's. `prghTotalHydrostaticPressure`, the
+//! kinematic form and any setup without `vof_family` are never refreshed.
 //!
 //! SPEC-LIT 120.14's four VOF-family names are NOT evaluated here: the setup
 //! seeds them and builds a [`VofFamilyRule`] per patch, and
@@ -1390,6 +1396,14 @@ fn prgh_entry(spec: &PatchFieldSpec, name: &str, patch: &str, field: &str) -> Re
     })
 }
 
+/// `|U_f|^2 = U_x^2 + U_y^2 + U_z^2` of face `i`, widened, from
+/// [`PrghInputs::u_b`] (zero without one) - the one place both the setup's
+/// dynamic term and the refreshed rule's `inflow_u2` take it from.
+fn prgh_face_u2(aux: &PatchAux<'_>, i: usize, prgh: &PrghInputs<'_>) -> f64 {
+    let u = prgh.u_b.map_or(Vec3::ZERO, |u| u[aux.at + i]);
+    u.x as f64 * u.x as f64 + u.y as f64 * u.y as f64 + u.z as f64 * u.z as f64
+}
+
 /// (120.7a)-(120.7e) on face `i`, in the operation order SPEC-LIT 120.7
 /// writes them: f64 end to end, the `Scalar` inputs widened once, the result
 /// rounded once by the caller's cast.
@@ -1403,11 +1417,7 @@ fn prgh_face_value(name: &str, aux: &PatchAux<'_>, i: usize, e: &PrghEntry, prgh
     let gh = gx * x.x + gy * x.y + gz * x.z;
     let r = prgh.rho_b.map_or(1.0, |rho| rho[at] as f64);
     // The Bernoulli term `(0.5 rho_f) |U_f|^2` of the two total forms.
-    let dynamic = || {
-        let u = prgh.u_b.map_or(Vec3::ZERO, |u| u[at]);
-        let u2 = u.x as f64 * u.x as f64 + u.y as f64 * u.y as f64 + u.z as f64 * u.z as f64;
-        (0.5 * r) * u2
-    };
+    let dynamic = || (0.5 * r) * prgh_face_u2(aux, i, prgh);
     match name {
         // (120.7b): p_rgh = p - rho_f gh_f.
         "prghPressure" => e.p - r * gh,
@@ -1604,6 +1614,7 @@ fn vof_family_rule(
         mag_sf: aux.mag64.clone(),
         x_world: aux.bc_f.clone(),
         x_local: aux.bc_f_local.clone(),
+        inflow_u2: Vec::new(),
     })
 }
 
@@ -2270,9 +2281,13 @@ fn scalar_patch(
     // SPEC-LIT 120.7: the buoyant pressure family, before the static arms
     // for the same reason - `from_name` would silently ride `FixedValue` /
     // `TotalPressure` with a face value the static arm cannot compute. A
-    // section-4 triple with `fr = 1` and `ref_grad = 0`, evaluated ONCE from
+    // section-4 triple with `fr = 1` and `ref_grad = 0`, evaluated here from
     // the case's initial fields through `BcInputs::prgh` - see the module
-    // header on when the derived conditions are evaluated.
+    // header on when the derived conditions are evaluated. In the absolute
+    // form under `BcInputs::vof_family` (T20-VOF-01, docs/17 C12) the patch
+    // also records a [`VofFamilyRule`], so `Vof::refresh_vof_family`
+    // rewrites its `rho_f` once per step; (120.7d) and the kinematic form
+    // record none and keep this value.
     if matches!(
         spec.type_name.as_str(),
         "prghPressure"
@@ -2291,6 +2306,36 @@ fn scalar_patch(
             out.ref_value[at + i] = rv;
             out.ref_grad[at + i] = 0.0;
             out.value[at + i] = rv;
+        }
+        if prgh.rho_b.is_some() && aux.inputs.vof_family.is_some() && name != "prghTotalHydrostaticPressure" {
+            let rule_kind = match name {
+                "prghPressure" => VofFamilyKind::PrghPressure { p: e.p },
+                "prghTotalPressure" => VofFamilyKind::PrghTotalPressure { p0: e.p },
+                _ => VofFamilyKind::UniformDensityHydrostaticPressure {
+                    p_ref: e.pref,
+                    rho_ref: e.rho_ref,
+                    x_ref: e.x_ref,
+                },
+            };
+            let inflow_u2 = if name == "prghTotalPressure" {
+                (0..n)
+                    .map(|i| aux.is_inflow_prgh(i, prgh).then(|| prgh_face_u2(aux, i, prgh)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            out.vof_rules.push(VofFamilyRule {
+                kind: rule_kind,
+                patch: patch.to_string(),
+                start: aux.at,
+                size: n,
+                cells: aux.cells.clone(),
+                normal: aux.normal64.clone(),
+                mag_sf: aux.mag64.clone(),
+                x_world: aux.bc_f.clone(),
+                x_local: aux.bc_f_local.clone(),
+                inflow_u2,
+            });
         }
         return Ok(());
     }
@@ -5825,6 +5870,14 @@ pub fn harvest_vector_field(
 /// wall shear.
 ///
 /// A patch the field file does not name gets `false`.
+///
+/// **The topology decides first** (SPEC-LIT §15.5): a patch whose kind the
+/// mesh fixes - empty, cyclic, processor, wedge, symmetry, the kinds
+/// `topology_override` overrides - gets `false` before its entry is read,
+/// whatever type name the field file gives it, the order `scalar_patch`
+/// uses. A type name on such a patch is therefore never read here at all.
+/// It is how the JSONC catch-all rule's wall-function names on a cyclic pair
+/// stopped pinning the seam cells as wall cells (§32.5.3.1).
 pub fn faces_where(
     raw: &RawScalarField,
     m: &HostMesh,
@@ -5833,6 +5886,9 @@ pub fn faces_where(
     let mut flags = vec![false; m.n_boundary_faces];
 
     for p in &m.patches {
+        if topology_override(p.kind).is_some() {
+            continue;
+        }
         let Some(spec) = raw.spec(&p.name)? else {
             continue;
         };
@@ -5861,7 +5917,10 @@ pub fn faces_where(
 /// * `totalFlowRateAdvectiveDiffusive`: `t_inf = T_in`, `advective`.
 ///
 /// Patches with other types are skipped; a caller hands the result over
-/// unchanged, whatever else `T` carries.
+/// unchanged, whatever else `T` carries. So is every patch whose kind the
+/// topology overrides, before its entry is read (SPEC-LIT §15.5, the rule
+/// [`faces_where`] applies): a heat-flux name on a cyclic or empty patch
+/// contributes no face.
 pub fn thermal_walls(
     raw: &RawScalarField,
     m: &HostMesh,
@@ -5870,6 +5929,9 @@ pub fn thermal_walls(
     let mut walls = Walls::default();
     let cf = m.geom64();
     for p in &m.patches {
+        if topology_override(p.kind).is_some() {
+            continue;
+        }
         let Some(spec) = raw.spec(&p.name)? else {
             continue;
         };
@@ -5978,6 +6040,37 @@ pub fn les_nut_wall_faces(raw: &RawScalarField, m: &HostMesh) -> Result<Vec<bool
     faces_where(raw, m, BcKind::is_werner_wengle_wall_function)
 }
 
+/// The `nut` patch types that only an LES wall pass evaluates, and the SPEC-LIT section of each. T20-TRB-07b appends
+/// `("equilibriumODEWallModel", "165")`.
+pub const LES_ONLY_NUT_TYPES: &[(&str, &str)] = &[("wernerWengleWallFunction", "30.1")];
+
+/// SPEC-LIT §162.7 (R-W1): under a RAS model refuse the first non-topology patch whose `nut` names one of them.
+///
+/// Every RAS route reads `nut`'s wall faces through [`nut_wall_faces`], which
+/// skips these names, so such a wall would run zero-gradient `nu_t` with no
+/// wall model. Topology patches are skipped first (SPEC-LIT §15.5's rule,
+/// [`faces_where`]'s order).
+pub fn refuse_les_wall_models_under_ras(nut: &RawScalarField, m: &HostMesh) -> Result<()> {
+    for p in &m.patches {
+        if topology_override(p.kind).is_some() {
+            continue;
+        }
+        let Some(spec) = nut.spec(&p.name)? else {
+            continue;
+        };
+        if let Some((t, sec)) = LES_ONLY_NUT_TYPES.iter().find(|(t, _)| *t == spec.type_name) {
+            return Err(Error::Config(format!(
+                "{}: patch \"{}\" gives nut {t}, an LES wall model (SPEC-LIT {sec}), but this case runs \
+                 a RAS model, whose wall treatment is SPEC-LIT 29.1's; give nut a RAS wall function \
+                 (nutkWallFunction, nutUWallFunction) or nutLowReWallFunction, or run the case as \
+                 simulationType LES",
+                nut.name, p.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The old single-flag entry point, kept for callers that have only the
 /// dissipation field to hand.
 ///
@@ -6011,6 +6104,71 @@ fn expand_patterns(
     }
 
     Ok(Some(out))
+}
+
+/// The `nut` patch types a Spalart-Allmaras run accepts (SPEC-LIT §56.7,
+/// T20-TRB-02a D6): SA has no `k`, and its `correct_nut` never calls
+/// `update_nut`, so a k-based wall function would leave the wall at the
+/// first cell's nu_t - `nutLowReWallFunction` (nu_t = 0) is the one wall
+/// type. The same list `ofgpu-compressible`'s `check_nut_bcs` reads.
+pub const SA_NUT_TYPES: &[&str] = &[
+    "calculated",
+    "fixedValue",
+    "zeroGradient",
+    "nutLowReWallFunction",
+    "empty",
+    "symmetry",
+    "symmetryPlane",
+    "wedge",
+    "cyclic",
+];
+
+/// SPEC-LIT §56.7 (T20-TRB-02a D6, docs/17 A154): refuse a `nut` whose patch
+/// types name a k-based wall function under SpalartAllmaras, in
+/// `ofgpu-lowmach`, `ofgpu-buoyant` and `ofgpu-sa`. `Ok` for `None` and for
+/// a field whose every patch type is in [`SA_NUT_TYPES`]; otherwise the
+/// first offending patch in the map's order, by name. `source` names where
+/// the field came from (a `0/nut` path or the JSONC `patches[]`).
+pub fn refuse_sa_nut_wall_functions(nut: Option<&RawScalarField>, source: &str) -> Result<()> {
+    let Some(nut) = nut else { return Ok(()) };
+    for (patch, spec) in &nut.boundary {
+        let t = spec.type_name.as_str();
+        if !SA_NUT_TYPES.contains(&t) {
+            return Err(Error::Config(format!(
+                "{source}: patch \"{patch}\" gives nut {t}, a wall function SpalartAllmaras \
+                 cannot evaluate - it has no k, so the wall would keep the first cell's nu_t \
+                 (SPEC-LIT 56.7). Under SpalartAllmaras the wall's nut is nutLowReWallFunction \
+                 (nu_t = 0 at the wall): state that type (a JSONC case: \"wallTreatment\": \
+                 \"lowRe\"; ofgpu-generate-mesh: -wallModel lowRe). Accepted: {}",
+                SA_NUT_TYPES.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The `k` patch types LES kEqn refuses (SPEC-LIT §162.5, R-K2): the RAS
+/// wall functions that set `k` from a y+ law. `kqRWallFunction`, a zero
+/// gradient, is not among them.
+pub const KEQN_K_REFUSED_TYPES: &[&str] = &["kLowReWallFunction"];
+
+/// SPEC-LIT §162.5 (T20-TRB-04b, R-K2): refuse a kEqn `k` whose patch types
+/// name a [`KEQN_K_REFUSED_TYPES`] entry, the first in the map's order, by
+/// patch and type. `source` names where the field came from (a `0/k` path or
+/// the JSONC `patches[]`).
+pub fn refuse_keqn_k_wall_types(k: &RawScalarField, source: &str) -> Result<()> {
+    for (patch, spec) in &k.boundary {
+        let t = spec.type_name.as_str();
+        if KEQN_K_REFUSED_TYPES.contains(&t) {
+            return Err(Error::Config(format!(
+                "{source}: patch \"{patch}\" gives k {t}, a RAS wall function that sets k from \
+                 a y+ law; kEqn's k is the subgrid energy, which vanishes at a resolved no-slip \
+                 wall (SPEC-LIT 162.5). Use fixedValue 0 (resolved wall) or zeroGradient (with \
+                 wernerWengleWallFunction on nut)"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Which faces get which wall treatment - **one answer per field, from that
@@ -6052,6 +6210,9 @@ impl WallFaces {
         nut: Option<&RawScalarField>,
         m: &HostMesh,
     ) -> Result<Self> {
+        if let Some(raw) = nut {
+            refuse_les_wall_models_under_ras(raw, m)?;
+        }
         let constrained_cells = wall_cell_faces(dissipation, m)?;
 
         let nut = match nut {
@@ -7366,6 +7527,147 @@ mod tests {
         let faces = WallFaces::from_case(&raw_eps, Some(&raw_nut), &m).expect("flags");
         assert!(!faces.constrained_cells[0]);
         assert!(faces.nut[0], "nutk must not be left inert by epsilon");
+    }
+
+    /// T20-TRB-04c T4 (SPEC-LIT §162.7, R-W1): `WallFaces::from_case` - the
+    /// RAS route - refuses an LES wall model on `nut`, after the topology
+    /// rule; a `nut` without one gives the flags it gave before.
+    #[test]
+    fn werner_wengle_under_a_ras_model_is_refused() {
+        let m = mesh_with_wall();
+        let eps = scalar_field("wall1", spec("epsilonWallFunction"));
+        let mut nut = scalar_field("wall1", spec("wernerWengleWallFunction"));
+        nut.name = "nut".into();
+        let e = WallFaces::from_case(&eps, Some(&nut), &m).expect_err("R-W1").to_string();
+        println!("T4 R-W1: {e}");
+        assert_eq!(
+            e,
+            "nut: patch \"wall1\" gives nut wernerWengleWallFunction, an LES wall model (SPEC-LIT \
+             30.1), but this case runs a RAS model, whose wall treatment is SPEC-LIT 29.1's; give \
+             nut a RAS wall function (nutkWallFunction, nutUWallFunction) or nutLowReWallFunction, \
+             or run the case as simulationType LES"
+        );
+
+        // Topology first: the name on cyclic (xMin, xMax) and empty (zMin,
+        // zMax) patches only, the walls on nutLowReWallFunction.
+        let m = cyclic_wall_empty_block();
+        let mut nut = RawScalarField { name: "nut".into(), ..Default::default() };
+        for p in ["xMin", "xMax", "zMin", "zMax"] {
+            nut.boundary.insert(p.into(), spec("wernerWengleWallFunction"));
+        }
+        for p in ["yMin", "yMax"] {
+            nut.boundary.insert(p.into(), spec("nutLowReWallFunction"));
+        }
+        let mut eps = RawScalarField { name: "epsilon".into(), ..Default::default() };
+        for p in ["xMin", "xMax", "yMin", "yMax", "zMin", "zMax"] {
+            eps.boundary.insert(p.into(), spec("epsilonWallFunction"));
+        }
+        let faces = WallFaces::from_case(&eps, Some(&nut), &m).expect("topology patches are skipped");
+        assert!(faces.nut.iter().all(|f| !f));
+
+        // A nut without it: each_field_owns_its_own_wall_decision's flags.
+        let m = mesh_with_areas();
+        let raw_nut = scalar_field("inlet", spec("nutLowReWallFunction"));
+        let raw_eps = scalar_field("inlet", spec("epsilonWallFunction"));
+        let faces = WallFaces::from_case(&raw_eps, Some(&raw_nut), &m).expect("flags");
+        assert!(faces.constrained_cells[0] && !faces.nut[0]);
+        let raw_nut = scalar_field("inlet", spec("nutkWallFunction"));
+        let raw_eps = scalar_field("inlet", spec("fixedValue"));
+        let faces = WallFaces::from_case(&raw_eps, Some(&raw_nut), &m).expect("flags");
+        assert!(!faces.constrained_cells[0] && faces.nut[0]);
+    }
+
+    /// A 4x3x2 block, cyclic in x, walls in y, empty in z: xMin/xMax 6 faces
+    /// each, yMin/yMax 8, zMin/zMax 12. The fixture of the two §15.5
+    /// topology-rule tests below; its kinds and sizes are asserted first.
+    fn cyclic_wall_empty_block() -> HostMesh {
+        use crate::blockgen::{build_mesh, BlockSpec, GradedAxis};
+        let ax = |n| GradedAxis { lo: 0.0, hi: 1.0, n, ..GradedAxis::default() };
+        let mut b = BlockSpec { x: ax(4), y: ax(3), z: ax(2), ..BlockSpec::default() };
+        b.set_cyclic_axis(0).expect("cyclic x");
+        let m = build_mesh(&b).expect("mesh");
+        let want = [
+            ("xMin", PatchKind::Cyclic, 6),
+            ("xMax", PatchKind::Cyclic, 6),
+            ("yMin", PatchKind::Wall, 8),
+            ("yMax", PatchKind::Wall, 8),
+            ("zMin", PatchKind::Empty, 12),
+            ("zMax", PatchKind::Empty, 12),
+        ];
+        assert_eq!(m.patches.len(), 6);
+        for (p, (name, kind, size)) in m.patches.iter().zip(want) {
+            assert_eq!((p.name.as_str(), p.kind, p.size), (name, kind, size));
+        }
+        assert_eq!(m.n_boundary_faces, 52);
+        m
+    }
+
+    /// `type_name` on xMin, xMax, yMin and yMax; `rest` on zMin and zMax.
+    fn named_on_four(field: &str, s: &PatchFieldSpec, rest: &PatchFieldSpec) -> RawScalarField {
+        let mut raw = RawScalarField { name: field.into(), ..Default::default() };
+        for p in ["xMin", "xMax", "yMin", "yMax"] {
+            raw.boundary.insert(p.into(), s.clone());
+        }
+        for p in ["zMin", "zMax"] {
+            raw.boundary.insert(p.into(), rest.clone());
+        }
+        raw
+    }
+
+    /// The number of flagged faces, asserted 16 first (so a failure prints the
+    /// count) and then asserted to lie in yMin/yMax.
+    fn wall_only(flags: &[bool], m: &HostMesh, what: &str) -> usize {
+        let n = flags.iter().filter(|f| **f).count();
+        assert_eq!(n, 16, "{what} flags {n} faces, want 16 (yMin + yMax)");
+        let y = m.patches[2].start..m.patches[3].start + m.patches[3].size;
+        for (bf, f) in flags.iter().enumerate() {
+            assert!(!*f || y.contains(&bf), "{what}: face {bf} is flagged outside yMin/yMax");
+        }
+        n
+    }
+
+    /// SPEC-LIT §15.5 and §32.5.3.1 (T20-TRB-01): the topology decides first.
+    /// A wall-function name on a cyclic or empty patch - the JSONC catch-all
+    /// `"kind": "wall"` rule's doing - flags no face.
+    #[test]
+    fn a_topology_patch_never_gets_a_wall_flag_whatever_its_field_says() {
+        let m = cyclic_wall_empty_block();
+        let empty = spec("empty");
+        let eps = named_on_four("epsilon", &spec("epsilonWallFunction"), &empty);
+        let nut = named_on_four("nut", &spec("nutkWallFunction"), &empty);
+
+        let n = wall_only(&wall_cell_faces(&eps, &m).expect("eps"), &m, "wall_cell_faces");
+        assert_eq!(n, 16, "wall_cell_faces flags {n} faces, want 16 (yMin + yMax)");
+        let n = wall_only(&nut_wall_faces(&nut, &m).expect("nut"), &m, "nut_wall_faces");
+        assert_eq!(n, 16, "nut_wall_faces flags {n} faces, want 16");
+
+        let wf = WallFaces::from_case(&eps, Some(&nut), &m).expect("wall faces");
+        assert_eq!(wall_only(&wf.constrained_cells, &m, "constrained_cells"), 16);
+        assert_eq!(wall_only(&wf.nut, &m, "WallFaces::nut"), 16);
+
+        // The same name on the empties too: still only the two walls.
+        let all = named_on_four("epsilon", &spec("epsilonWallFunction"), &spec("epsilonWallFunction"));
+        let n = wall_only(&wall_cell_faces(&all, &m).expect("eps"), &m, "every patch");
+        assert_eq!(n, 16, "with the name on every patch {n} faces are flagged, want 16");
+    }
+
+    /// The thermal half of the same rule: a heat-flux condition written on a
+    /// cyclic patch contributes no thermal face.
+    #[test]
+    fn a_thermal_wall_on_a_topology_patch_contributes_no_face() {
+        let m = cyclic_wall_empty_block();
+        let mut q = spec("externalWallHeatFluxTemperature");
+        q.extra.insert("mode".into(), "flux".into());
+        q.extra.insert("q".into(), "100".into());
+        let t = named_on_four("T", &q, &spec("empty"));
+
+        let walls = thermal_walls(&t, &m).expect("thermal walls");
+        let mut flags = vec![false; m.n_boundary_faces];
+        for f in &walls.faces {
+            flags[f.bf] = true;
+        }
+        assert_eq!(walls.faces.len(), 16, "{} thermal faces, want 16", walls.faces.len());
+        assert_eq!(wall_only(&flags, &m, "thermal_walls"), 16);
     }
 
     // ------------------------------------------------------------------
@@ -9036,5 +9338,61 @@ mod tests {
             assert_eq!(vb.fr[f], 0.0);
             assert_eq!(vb.ref_value[f], Vec3::new(1.0, 2.0, 3.0));
         }
+    }
+
+    /// T-A5 (T20-TRB-02a D6): a k-based nut wall function is refused under
+    /// SpalartAllmaras by patch and type; `nutLowReWallFunction` and an
+    /// absent `nut` pass.
+    #[test]
+    fn sa_refuses_a_k_based_nut_wall_function() {
+        let field = |plate: &str| -> RawScalarField {
+            let mut f = RawScalarField { name: "nut".into(), ..Default::default() };
+            for (p, t) in [("plate", plate), ("inlet", "calculated"), ("front", "empty")] {
+                f.boundary.insert(
+                    p.to_string(),
+                    PatchFieldSpec { type_name: t.to_string(), ..Default::default() },
+                );
+            }
+            f
+        };
+        let e = refuse_sa_nut_wall_functions(Some(&field("nutkWallFunction")), "0/nut")
+            .expect_err("nutkWallFunction under SA is refused")
+            .to_string();
+        for needle in ["plate", "nutkWallFunction", "SpalartAllmaras", "nutLowReWallFunction"] {
+            assert!(e.contains(needle), "{needle}: {e}");
+        }
+        assert!(refuse_sa_nut_wall_functions(Some(&field("nutUWallFunction")), "0/nut").is_err());
+        assert!(refuse_sa_nut_wall_functions(Some(&field("nutLowReWallFunction")), "0/nut").is_ok());
+        assert!(refuse_sa_nut_wall_functions(None, "0/nut").is_ok());
+    }
+
+    /// T-B8 (T20-TRB-04b, SPEC-LIT 162.5, R-K2): kEqn's subgrid `k` refuses
+    /// `kLowReWallFunction` by patch and type; `kqRWallFunction` (zero
+    /// gradient) and `fixedValue` pass.
+    #[test]
+    fn keqn_refuses_a_k_wall_function_by_name() {
+        let field = |wall: &str| -> RawScalarField {
+            let mut f = RawScalarField { name: "k".into(), ..Default::default() };
+            for (p, t) in [("wallHi", wall), ("inlet", "fixedValue"), ("outlet", "zeroGradient")] {
+                f.boundary.insert(
+                    p.to_string(),
+                    PatchFieldSpec { type_name: t.to_string(), ..Default::default() },
+                );
+            }
+            f
+        };
+        let e = refuse_keqn_k_wall_types(&field("kLowReWallFunction"), "0/k")
+            .expect_err("kLowReWallFunction under kEqn is refused")
+            .to_string();
+        println!("R-K2: {e}");
+        assert_eq!(
+            e,
+            "0/k: patch \"wallHi\" gives k kLowReWallFunction, a RAS wall function \
+             that sets k from a y+ law; kEqn's k is the subgrid energy, which vanishes at a resolved \
+             no-slip wall (SPEC-LIT 162.5). Use fixedValue 0 (resolved wall) or zeroGradient (with \
+             wernerWengleWallFunction on nut)"
+        );
+        assert!(refuse_keqn_k_wall_types(&field("kqRWallFunction"), "0/k").is_ok());
+        assert!(refuse_keqn_k_wall_types(&field("fixedValue"), "0/k").is_ok());
     }
 }

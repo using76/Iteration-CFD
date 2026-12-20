@@ -625,8 +625,16 @@ the troubleshooting table below; if it reads well, fill in `0/`,
 `constant/` and `system/`. The shape of a case is [§4](#4-the-shape-of-a-case),
 the field and dictionary details are in
 [`cases/README.md`](../cases/README.md), and which driver solves what is
-[§6](#6-choosing-a-solver--where-people-go-wrong) — this site is a buoyant
-case, so it goes to `ofgpu-buoyant`.
+[§6](#6-choosing-a-solver--where-people-go-wrong) — this site's flow is a
+buoyant case, so it goes to `ofgpu-buoyant`. A case directory like this one
+carries no species; the ammonia itself as a transported species runs from a
+JSONC case's `species` block in `ofgpu-lowmach` (SPEC-LIT §133.13,
+`cases/nh3PuffBox.jsonc`), where the body force and the turbulent buoyancy
+production read the mixture density, so the ammonia rises (§133.14). A leak
+is a `species.sources` box in kg/s, an initial cloud a `species.regions` box,
+and a release that stops a `uniformFixedValue` table on the inlet's `Y`; the
+same case runs steady with `-iters` (without a table) and restarts from a
+checkpoint (§133.15, `cases/nh3LeakBox.jsonc`).
 
 #### To Fluent
 
@@ -759,12 +767,14 @@ field**.
 | `ofgpu-lowmach` | **U, p**, T, turbulence | directory / JSONC |
 | `ofgpu-buoyant` | **U, p**, T, buoyancy | directory |
 | `ofgpu-plume` | **U, p**, T, buoyant plume | directory |
-| `ofgpu-vof` | **U, p**, α — two-phase free surface | directory |
+| `ofgpu-vof` | **U, p**, α — two-phase free surface, laminar or RAS (kEpsilon, realizableKE, kOmegaSST); with a `0/T` and each phase's `cp` and `kappa`, the mixture energy equation and thermal Marangoni (`dSigmaDT`, `T0`); cavitation (Kunz, Merkle, Schnerr-Sauer) with `phaseChangeModel`, and boiling and condensation (Lee) with the energy equation | directory |
 | `ofgpu-cht` | multi-region conduction + conjugate natural convection + thermal stress | JSONC |
 | `ofgpu-datacentre` | data-centre room (fans, tiles, humidity, metrics) | JSONC |
 | `ofgpu-compressible` | **U, p, T** — compressible, all speeds (SPEC-LIT §122-§127) | directory / JSONC |
 
 If you want a velocity field, **pick one of the bold ones.**
+
+A JSONC case that states physics.compressible runs on ofgpu-compressible only: every other driver refuses it by name instead of solving it without its gas law (SPEC-LIT §125.8.3).
 
 ### Which model goes to which driver
 
@@ -776,6 +786,8 @@ The code decides which binary a model name means. `driver_for` in
 | `kEpsilon`, `RealizableKE`, `RNGkEpsilon` | `ofgpu-k-epsilon` |
 | `LaunderSharmaKE` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 | `kOmega` | `ofgpu-k-omega` |
+| `kOmega2006` | `ofgpu-lowmach` or `ofgpu-buoyant` (gravity 0) |
+| LES (Smagorinsky, WALE, Deardorff, Vreman, Sigma, kEqn) | ofgpu-buoyant or ofgpu-lowmach |
 | `kOmegaSST` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 | `kOmegaSSTLM`, `kOmegaSSTGamma` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 
@@ -790,6 +802,24 @@ distance (SPEC-LIT §6.6). `KOmegaSst::new` takes it as a required argument,
 `build_coupled` computes it before constructing the model, and
 `ofgpu-k-omega` never computes one — so SST is reachable only through
 `ofgpu-buoyant` and `ofgpu-lowmach`.
+
+`kOmega2006` (Wilcox 2006, SPEC-LIT §143.3-§143.4) is likewise built only
+through `build_coupled`, so it runs in `ofgpu-lowmach` and `ofgpu-buoyant`.
+`ofgpu-k-omega` builds only the 1988 `KOmega` and refuses this name, pointing
+at those two drivers. Wilcox (2008) states no buoyancy production for the 2006
+model, so a case with gravity is refused by name (§143.4) — in `ofgpu-buoyant`
+it runs only with gravity `(0 0 0)`. On the level-0 pipe (40 radial cells) the
+device's U_b and f agree with the 1-D oracle on the same cells to within 3e-7
+relative (Re_tau 576.69 and 2358, §143.4).
+
+LES `kEqn` (SPEC-LIT §162.4-§162.5) transports the subgrid kinetic energy `k`,
+so it needs `initial.k` in a JSONC case (or `0/k` in a case directory); a wall
+rule that states no `k` gets `fixedValue 0` under `lowRe` and `zeroGradient`
+otherwise, and there is no subgrid buoyancy term. Under JSONC LES a wall rule
+that states no `nut` gets Werner-Wengle under `standard`/`spalding` (a power
+law, not Spalding's formula), a resolved wall (`nu_t,w = 0`) under `lowRe`, and
+a refusal under `rough`; a case whose walls take a wall model needs
+`initial.nut` (SPEC-LIT §162.7).
 
 ### When the turbulence-only drivers are the right tool
 
@@ -1037,6 +1067,8 @@ new gate cannot fall off the list.
 
 The current counts and the MISSES/OPEN list are those of one full run, recorded in SPEC-LIT §110.5 and tabulated at the end of this section; the Status section of [`README.md`](../README.en.md) carries the same generated block.
 
+**The verification results portal.** Every run of a VER section (docs/19 §4.3) leaves both engines' (f64, single) numbers in `docs/vv/results/<id>.json`, and its formulas live in `docs/vv/formulas/<id>.json`. `python -I tools/vv/site.py` renders the two into static HTML in `docs/vv/site/` (equations, convergence charts, metrics, notes, references) — not committed to the repository — and you open `index.html`. `--check` writes nothing and checks that both folders keep the docs/19 §8 format. The pass/miss verdict comes from `ofgpu-validate`'s registry, not from the portal.
+
 ### Every check, one by one — what kind of verification it is, and what it was compared against
 
 The table below takes every section `ofgpu-validate` prints (the `=== … ===` headings) and
@@ -1100,6 +1132,10 @@ with the output of another CFD code (SPEC-LIT §0 rule 4).
 | `droplet-wall impact (SPEC-LIT 78)` | Identities + published criteria: 78-A the regime boundaries against the closed-form inverse of the published criterion at 10⁻¹² either side, 78-B the wall mass ledger bit by bit, 78-C a run that meets no wall bit-unchanged, 78-D the two published splash criteria disagree with each other (We × 4.78) — **OPEN** | Mundo, Sommerfeld & Tropea (1995) *IJMF* 21, 151 (K = Oh·Re^1.25, K_crit = 57.7, the default — the experimental data itself was not transcribed); Bai & Gosman (1995) SAE 950283 (the alternative threshold); the review of Yarin (2006); IAPWS R1-76 surface tension | Mundo et al.: DOI 10.1016/0301-9322(94)00069-V; Bai & Gosman: DOI 10.4271/950283; Yarin: DOI 10.1146/annurev.fluid.38.050304.092144; IAPWS R1-76: <http://www.iapws.org/> |
 | §38.9 non-Newtonian channel (Gate 1 Herschel–Bulkley plane Poiseuille live, Gate 2 Buckingham–Reiner) | Analytic: the closed-form profile §38.9 derives, on two meshes and four power-law indices; Buckingham–Reiner equal to the integral of its own Bingham profile (the coefficients 1, −4/3, +1/3 verified by quadrature); monotone approach as Papanastasiou's m rises | Herschel & Bulkley (1926) *Kolloid-Z.* 39, 291; Papanastasiou (1987) *J. Rheol.* 31, 385 (the regularisation); Buckingham–Reiner after Chhabra & Richardson (2008) *Non-Newtonian Flow and Applied Rheology*, 2nd ed. | Herschel & Bulkley: DOI 10.1007/BF01432034; Papanastasiou: DOI 10.1122/1.549926; Chhabra & Richardson: Butterworth-Heinemann, ISBN 978-0-7506-8532-0 (no DOI) |
 | §39.7 contact angle (Jurin, Hoffman, Tanner, Šikalo) | Analytic: the sign of Jurin's height h = 2σcosθ/(ρgR) (θ > 90° depresses, 90° gives zero), Hoffman's master curve through the Jiang–Oh–Slattery correlation, Tanner's R ∼ t^(1/10), the dynamic angles of Šikalo et al. | Jurin (1718) capillary rise / Washburn (1921) *Phys. Rev.* 17, 273; Hoffman (1975) *JCIS* 50, 228; Jiang, Oh & Slattery (1979) *JCIS* 69, 74; Tanner (1979) *J. Phys. D* 12, 1473; Šikalo et al. (2005) *Phys. Fluids* 17, 062103 | Washburn: DOI 10.1103/PhysRev.17.273; Hoffman: DOI 10.1016/0021-9797(75)90225-8; Jiang et al.: DOI 10.1016/0021-9797(79)90081-X; Tanner: DOI 10.1088/0022-3727/12/9/009; Šikalo et al.: DOI 10.1063/1.1928828 |
+| `VER-01: steady scalar convection-diffusion MMS, observed order per convection scheme (docs/19 4.3)` | Manufactured solution: the L2 order of upwind, linear, linearUpwind and vanLeer on N = 16/32/64 at Γ = 0.05 and 0.005 within [p_f − 0.3, p_f + 0.5] (upwind 1, the others 2), as **Celik's observed order (SPEC-LIT §94.1)**; recorded in `docs/vv/results/VER-01.json` | Roy, Nelson, Smith & Ober (2004)'s trigonometric field, sources by SymPy (`tools/mms`); Roache (2002); Salari & Knupp (2000) | DOI 10.1002/fld.660; DOI 10.1115/1.1436090; DOI 10.2172/759450 |
+| `VER-02: unsteady scalar MMS, observed temporal order per ddt scheme (docs/19 4.3)` | Manufactured solution: the temporal order of Euler, backward and Crank-Nicolson 0.5 as the self-convergence order of L2(φ(dt) − φ(dt/2)) on one N = 32 mesh, dt = 0.025/0.0125/0.00625 to T = 0.5, within [p_f − 0.3, p_f + 0.5]; `docs/vv/results/VER-02.json` | VER-01's field times (1 + ε sin ωt); Roache (2002) | DOI 10.1115/1.1436090 |
+| `VER-15: VOF verification - Zalesak and Rider-Kothe shape-error order, Prosperetti capillary wave, static drop (docs/19 4.3)` | Published benchmarks + closed form: the shape-error orders log2(E1(N_mid)/E1(N_fine)) of Zalesak's slotted disc and Rider & Kothe's reversed vortex within [0.7, 1.5]; the damped capillary wave's RMS amplitude error against Prosperetti's (1981) closed form; the static drop's Laplace jump and spurious-current Ca against section 11's tolerances; `docs/vv/results/VER-15.json` | Zalesak (1979); Rider & Kothe (1998); Prosperetti (1981); Popinet (2009); Brackbill, Kothe & Zemach (1992) | DOI 10.1016/0021-9991(79)90051-2; 10.1006/jcph.1998.5906; 10.1063/1.863522; 10.1016/j.jcp.2009.04.042; 10.1016/0021-9991(92)90240-Y |
+| `VER-18: species transport through ofgpu-lowmach - 1-D binary diffusion against erf and the lock-exchange front Froude number against Benjamin and Shin, Dalziel & Linden (docs/19 4.3, docs/20 T20-SPC-04)` | Analytic + published data: 1-D binary diffusion against the erfc solution and the binary mass-averaged velocity, orders log2(E_mid/E_fine) within [1.7, 2.5]; the lock-exchange front Froude numbers in [0.44, 0.52]; `docs/vv/results/VER-18.json` | Crank (1975) §2.2; Bird, Stewart & Lightfoot (2002) ch. 17; Benjamin (1968); Shin, Dalziel & Linden (2004); Härtel, Meiburg & Necker (2000) | DOI 10.1017/S0022112068000133; 10.1017/S002211200400165X; 10.1017/S0022112000001221; books: no DOI |
 | `cargo test --release --bin ofgpu-validate -- --ignored` — Ghia lid-driven cavity, Re 100/400 | Published benchmark (`#[ignore]`d, minutes): 17 centreline points of u and v against Ghia, Ghia & Shin's (1982) Tables I and II within 2 % (with the paper's erratum at Re 400) | Ghia, Ghia & Shin (1982) *J. Comput. Phys.* 48, 387 — Tables I (u) and II (v) | Ghia et al.: DOI 10.1016/0021-9991(82)90058-4 |
 
 **What the first gates that miss and the first gates that are open were compared against.** This table was written for the eight names the run of 2026-09-09 printed; the full list the run of 2026-10-20 printed is at the end of this section, generated from its record.
@@ -1341,9 +1377,24 @@ is enforced by a test rather than by prose (`provenance_audit`).
   reaction mechanisms.
 - **Radiation is surface-to-surface only.** Grey diffuse exchange across a
   *transparent* medium; nothing absorbs, emits or scatters inside a volume.
-- **Surface-to-surface radiation, species transport and Lagrangian sprays have
-  no case format.** All three are specified and gated as a library API, but no
-  driver binary reads them from a case file.
+- **Surface-to-surface radiation and Lagrangian sprays have no case format.**
+  Both are specified and gated as a library API, but no driver binary reads
+  them from a case file.
+- **Species transport runs from a JSONC case in `ofgpu-lowmach` only** —
+  reacting with a `chemistry` block (SPEC-LIT §133.11) or non-reacting without
+  one (§133.13). A non-reacting case runs transient or steady, restarts from
+  a checkpoint, and takes volume sources in kg/s, initial regions and
+  time-varying inlets (§133.15); the reacting route refuses those three keys,
+  steady runs and restarts. Under gravity its body force reads the mixture density (§133.14),
+  and `species.cp` gives each member its own constant `cp`. With
+  `species.transport.model: "mixtureAveraged"` and Lennard-Jones constants for
+  every member (the inert included) in `species.transport.lennardJones`, it
+  diffuses by mixture-averaged (Hirschfelder-Curtiss) fluxes with the mass
+  correction instead of a constant `D`; `D`, `Sc` and `species.cp` are then
+  refused, and a temperature below 200 K is refused at run time
+  (§133.17-§133.18). The `rho` it
+  writes is the density of the step's start, one step behind the `T` and `Y`
+  written beside it (§133.13). The dictionary route refuses species.
 - **Adaptive refinement is wired to no solver.**
 - **No tetrahedral-to-polyhedral dual-mesh conversion.** Reading a tet mesh
   and solving on it work (Gmsh MSH 4.1, and the face-based model already

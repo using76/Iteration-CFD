@@ -328,6 +328,7 @@ pub const REGISTRY: &[(&str, Stance)] = &[
     ("src/ldu_ops.rs", Stance::Via("src/solver.rs")),
     ("src/les.rs", Stance::Via("src/models/les.rs")),
     ("src/marangoni.rs", Stance::Via("src/vof.rs")),
+    ("src/mixdiff.rs", Stance::Via("src/species.rs")),
     (
         "src/models/des.rs",
         Stance::Gate("the_des_correction_replays_bitwise"),
@@ -339,6 +340,10 @@ pub const REGISTRY: &[(&str, Stance)] = &[
     (
         "src/models/k_omega.rs",
         Stance::Gate("the_k_omega_correction_replays_bitwise"),
+    ),
+    (
+        "src/models/k_omega_2006.rs",
+        Stance::Gate("the_k_omega_2006_correction_replays_bitwise"),
     ),
     (
         "src/models/k_omega_sst.rs",
@@ -359,6 +364,10 @@ pub const REGISTRY: &[(&str, Stance)] = &[
     (
         "src/models/les.rs",
         Stance::Gate("the_les_correction_replays_bitwise"),
+    ),
+    (
+        "src/models/les_keqn.rs",
+        Stance::Gate("the_les_keqn_correction_replays_bitwise"),
     ),
     (
         "src/models/menter_gamma.rs",
@@ -540,9 +549,12 @@ pub const REGISTRY: &[(&str, Stance)] = &[
              predictor, the pressure correctors - is capturable and is gated \
              through src/momentum.rs and src/solver.rs. Measured, not \
              asserted: `the_refusal_is_measured_and_not_asserted`. \
-             Alternative: a PRESCRIBED nAlphaSubCycles from the case instead \
-             of one derived from the flux, which removes the read-back; not \
-             implemented",
+             A PRESCRIBED nAlphaSubCycles is now read (T20-VOF-01, SPEC-LIT \
+             20.2), but the step still downloads the alpha Courant number to \
+             guard that count against maxAlphaCo and to drive the adaptive \
+             step, so the read-back and this refusal stand. Remaining \
+             alternative: drop the download under a prescribed count with a \
+             fixed step",
         ),
     ),
     (

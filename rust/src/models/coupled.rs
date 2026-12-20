@@ -82,8 +82,10 @@ use crate::device::{DevBuf, Gpu};
 use crate::error::Result;
 use crate::field::GpuScalarField;
 use crate::models::les::Les;
+use crate::models::les_keqn::LesKEqn;
 use crate::models::{
-    KEpsilon, KOmega, KOmegaSst, LaunderSharmaKE, RealizableKe, RngKe, SpalartAllmaras,
+    KEpsilon, KOmega, KOmega2006, KOmegaSst, LaunderSharmaKE, RealizableKe, RngKe,
+    SpalartAllmaras,
 };
 use crate::momentum::BuoyancyForm;
 use crate::solver::SolverPerformance;
@@ -690,6 +692,68 @@ impl<'m> CoupledTurbulence for CoupledKOmega<'m> {
 }
 
 // ==========================================================================
+//  kOmega2006 - SPEC-LIT §143.3, §143.4
+// ==========================================================================
+
+/// [`KOmega2006`] behind [`CoupledTurbulence`].
+///
+/// No `buoy` field, as for [`CoupledRealizableKe`] and for the same kind of
+/// reason: Wilcox (2008) states no buoyancy production for the 2006 model,
+/// so `registry::build_coupled` refuses a buoyant case under this model by
+/// name (`refuse_k_omega_2006_buoyancy`, SPEC-LIT 143.4) and a `ThermalCtx`
+/// never reaches here; the `correct` below would not read one.
+pub struct CoupledKOmega2006<'m> {
+    model: KOmega2006<'m>,
+}
+
+impl<'m> CoupledKOmega2006<'m> {
+    pub fn new(model: KOmega2006<'m>) -> Self {
+        Self { model }
+    }
+
+    pub fn model(&self) -> &KOmega2006<'m> {
+        &self.model
+    }
+    pub fn model_mut(&mut self) -> &mut KOmega2006<'m> {
+        &mut self.model
+    }
+}
+
+impl<'m> CoupledTurbulence for CoupledKOmega2006<'m> {
+    fn initialise(&mut self, gpu: &Gpu, flow: &FlowState) -> Result<()> {
+        self.model.initialise(gpu, flow)
+    }
+
+    fn correct(
+        &mut self,
+        gpu: &Gpu,
+        flow: &FlowState,
+        _thermal: Option<&ThermalCtx>,
+    ) -> Result<(SolverPerformance, SolverPerformance)> {
+        self.model.correct(gpu, flow)
+    }
+
+    fn nut(&self) -> &GpuScalarField {
+        self.model.nut()
+    }
+    fn name(&self) -> &str {
+        "kOmega2006"
+    }
+    fn output_fields(&self) -> Vec<(&'static str, &GpuScalarField)> {
+        self.model.named_fields()
+    }
+    fn output_fields_mut(&mut self) -> Vec<(&'static str, &mut GpuScalarField)> {
+        self.model.named_fields_mut()
+    }
+    fn mixing_rate(&self) -> MixingRate<'_> {
+        MixingRate::Omega {
+            omega: self.model.omega(),
+            beta_star: self.model.coeffs().beta_star,
+        }
+    }
+}
+
+// ==========================================================================
 //  kOmegaSST
 // ==========================================================================
 
@@ -715,7 +779,11 @@ impl<'m> CoupledKOmegaSst<'m> {
 }
 
 impl<'m> CoupledTurbulence for CoupledKOmegaSst<'m> {
+    /// SPEC-LIT §89.1/§91.1 (T20-TRB-02a D7): the attached transition
+    /// model's fields are bounded first, then SST's - the order the harness
+    /// (`validate_gates/t3a.rs`) uses by hand.
     fn initialise(&mut self, gpu: &Gpu, flow: &FlowState) -> Result<()> {
+        self.model.initialise_transition(gpu)?;
         self.model.initialise(gpu, flow)
     }
 
@@ -882,6 +950,63 @@ impl<'m> CoupledTurbulence for CoupledLes<'m> {
         // one-iteration lag `nut()` itself already carries into momentum and
         // energy, and true of all three LES submodels alike: SPEC-LIT §6.5
         // draws no distinction between them at this seam.
+        MixingRate::Strain(self.model.strain_rate())
+    }
+}
+
+/// kEqn (SPEC-LIT §162.4), the one LES model with a transported field, over
+/// [`LesKEqn`]. Like [`CoupledLes`] it builds no buoyancy production -
+/// `thermal` is accepted and ignored (SPEC-LIT §30.2, §162.4) - and its
+/// mixing rate is the strain rate. Unlike it, `k` is a real field, written
+/// and restarted beside `nut`.
+pub struct CoupledLesKEqn<'m> {
+    model: LesKEqn<'m>,
+}
+
+impl<'m> CoupledLesKEqn<'m> {
+    pub fn new(model: LesKEqn<'m>) -> Self {
+        Self { model }
+    }
+
+    pub fn model(&self) -> &LesKEqn<'m> {
+        &self.model
+    }
+    pub fn model_mut(&mut self) -> &mut LesKEqn<'m> {
+        &mut self.model
+    }
+}
+
+impl<'m> CoupledTurbulence for CoupledLesKEqn<'m> {
+    fn initialise(&mut self, gpu: &Gpu, flow: &FlowState) -> Result<()> {
+        self.model.initialise(gpu, flow)?;
+        self.model.apply_werner_wengle_wall_function(gpu, flow.u, flow.nu)
+    }
+
+    fn correct(
+        &mut self,
+        gpu: &Gpu,
+        flow: &FlowState,
+        _thermal: Option<&ThermalCtx>,
+    ) -> Result<(SolverPerformance, SolverPerformance)> {
+        let k_perf = self.model.correct(gpu, flow)?;
+        self.model.apply_werner_wengle_wall_function(gpu, flow.u, flow.nu)?;
+        Ok((SolverPerformance::default(), k_perf))
+    }
+
+    fn nut(&self) -> &GpuScalarField {
+        self.model.nut()
+    }
+    fn name(&self) -> &str {
+        "kEqn"
+    }
+    fn output_fields(&self) -> Vec<(&'static str, &GpuScalarField)> {
+        vec![("k", self.model.k()), ("nut", self.model.nut())]
+    }
+    fn output_fields_mut(&mut self) -> Vec<(&'static str, &mut GpuScalarField)> {
+        let (k, nut) = self.model.k_and_nut_mut();
+        vec![("k", k), ("nut", nut)]
+    }
+    fn mixing_rate(&self) -> MixingRate<'_> {
         MixingRate::Strain(self.model.strain_rate())
     }
 }

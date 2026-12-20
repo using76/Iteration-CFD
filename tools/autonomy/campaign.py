@@ -1984,6 +1984,25 @@ def _fake_attempt(script):
     return attempt
 
 
+def _surface_open_observe(gid):
+    """observe with gid's surface left open: since AUT-02a stl_repair closes
+    G-1-026 (a duplicate), and no tuning row stays open, so the selftests
+    (here, prior.py and baseline.py) stand it in as the SURFACE-OPEN geometry
+    it was. Returns (the real observe, the stand-in); the caller swaps the
+    module's observe and restores the real one."""
+    real = observe
+
+    def stand_in(c, mrow):
+        obs = real(c, mrow)
+        if mrow["geometry_id"] != gid:
+            return obs
+        surf = dict(obs["surface"] or {}, closed_after=False, repaired=False)
+        return {"terminal": "SURFACE-OPEN",
+                "reason": "stl_repair leaves the surface open (selftest stand-in)",
+                "surface": surf}
+    return real, stand_in
+
+
 def _fake_campaign(H, name, ids, script, *, mode="rules", system=None, ablate=(),
                    probe=1000, hooks=None):
     return run_campaign({"manifest": "tuning", "ids": list(ids),
@@ -2191,9 +2210,12 @@ def _g5_observe(H):
     assert raw == out and H["obs"]["D-1-010"]["surface"]["repaired"] is False
     s16 = H["obs"]["G-1-016"]["surface"]
     assert s16["repaired"] is True and s16["open_edges_before"] == 24
+    # stl_repair closes G-1-026 today (12 non-manifold edges -> 0, D17-U17b);
+    # the groups that need a SURFACE-OPEN geometry use _surface_open_observe
     s26 = H["obs"]["G-1-026"]["surface"]
-    assert H["obs"]["G-1-026"]["terminal"] == "SURFACE-OPEN"
-    assert s26["non_manifold_after"] == 12
+    assert (s26["closed_before"] is False and s26["non_manifold_before"] == 12
+            and s26["closed_after"] is True and s26["non_manifold_after"] == 0
+            and s26["repaired"] is True), (H["obs"]["G-1-026"]["terminal"], s26)
     for gid in ("D-1-010", "F-1-009", "G-1-016", "F-1-005"):
         errs = schema.errors(H["obs"][gid]["fingerprint"], "Fingerprint")
         assert errs == [], (gid, errs)
@@ -2223,7 +2245,12 @@ _G6_SCRIPT = {"D-1-010": ["pass"], "F-1-009": ["F3d"], "G-1-016": ["F3a"],
 
 
 def _g6_fake_rules(H):
-    end = _fake_campaign(H, "g6", _G6_IDS, _G6_SCRIPT)
+    global observe
+    real, observe = _surface_open_observe("G-1-026")
+    try:
+        end = _fake_campaign(H, "g6", _G6_IDS, _G6_SCRIPT)
+    finally:
+        observe = real
     d = os.path.join(H["tmp"], "g6")
     rows = load_rows(d)
     geoms = {g["geometry_id"]: g for g in load_geometries(d)}
@@ -2668,7 +2695,9 @@ def _g13_live(H):
         geoms = {g["geometry_id"]: g for g in load_geometries(d)}
         assert geoms["D-1-010"]["terminal"] == "PASS"
         assert geoms["F-1-005"]["terminal"] == "NO-REMEDY"
-        assert geoms["G-1-026"]["terminal"] == "SURFACE-OPEN"
+        # the CLI cannot take the stand-in: stl_repair closes G-1-026 and the
+        # rules mesh it (measured D17-U17b, PASS in both runs)
+        assert geoms["G-1-026"]["terminal"] == "PASS", geoms["G-1-026"]["terminal"]
         n, eq = _audit_counts(d)
         assert n >= 1 and eq == n, (n, eq)
         cases = os.path.join(d, "cases")
@@ -2772,9 +2801,11 @@ def selftest():
                "refused before any directory, the row writer refuses a test row, "
                "an altered row refused, evaluate runs a tuning row", _g4_seal, H)
         _group("observe: D-1-010 raw bytes kept (closed), G-1-016 repaired (24 open "
-               "edges -> closed), G-1-026 SURFACE-OPEN (12 non-manifold), "
+               "edges -> closed), G-1-026 repaired (12 non-manifold edges -> 0; "
+               "SURFACE-OPEN only as the selftest stand-in), "
                "4 fingerprints valid", _g5_observe, H)
-        _group("fake rules campaign: 5 geometries, {rows} rows valid, audit ok, "
+        _group("fake rules campaign (G-1-026 SURFACE-OPEN by the stand-in): "
+               "5 geometries, {rows} rows valid, audit ok, "
                "{recs} records tagged, terminals {terms}", _g6_fake_rules, H)
         _group("replay: {decisions} decisions over 5 geometries reproduced; a "
                "tampered rule id, config file and veto are each reported",
@@ -2795,7 +2826,8 @@ def selftest():
         _group("resume: 2 ended geometries skipped (0 new rows), a partial geometry "
                "refused by name, a changed mode refused, a non-empty directory "
                "refused without --resume", _g12_resume, H)
-        _group("live: D-1-010 PASS, F-1-005 NO-REMEDY, G-1-026 SURFACE-OPEN through "
+        _group("live: D-1-010 PASS, F-1-005 NO-REMEDY, G-1-026 PASS (repaired, no "
+               "stand-in in a subprocess) through "
                "the CLI twice at 2 streams, rows and content sha identical, "
                "replay {d} decisions, {a} audited reruns equal, no polyMesh left, "
                "peak {peak} MiB; the CLI refuses the sealed test manifest and "

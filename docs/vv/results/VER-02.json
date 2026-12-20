@@ -1,0 +1,365 @@
+{
+  "section": "VER-02",
+  "engines": {
+    "f64": {
+      "label": "f64 (double-precision build)",
+      "comparable": true,
+      "reason": "ran: REDUCED, one mesh N = 32, 3 time steps dt = 0.025/0.0125/0.00625 to T = 0.5"
+    },
+    "single": {
+      "label": "single (f32 build, --features single)",
+      "comparable": true,
+      "reason": "ran: REDUCED, one mesh N = 32, 3 time steps dt = 0.025/0.0125/0.00625 to T = 0.5"
+    }
+  },
+  "field": null,
+  "charts": [
+    {
+      "title": "temporal self-convergence: L2 of phi(dt) - phi(dt/2) at T = 0.5, N = 32",
+      "x_label": "dt",
+      "y_label": "L2 of phi(dt) - phi(dt/2)",
+      "x_log": true,
+      "y_log": true,
+      "caption": "log-log L2 of the consecutive-level differences against dt for the four series on N = 32, with slope 1 through Euler's first point and slope 2 through the harness-advanced BDF2's",
+      "series": [
+        {
+          "label": "Euler (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.025,
+            0.0125
+          ],
+          "y": [
+            0.025663341158300764,
+            0.013137088745356929
+          ]
+        },
+        {
+          "label": "backward (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.025,
+            0.0125
+          ],
+          "y": [
+            0.0013008438477850476,
+            0.00037592155171423645
+          ]
+        },
+        {
+          "label": "CrankNicolson 0.5 (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.025,
+            0.0125
+          ],
+          "y": [
+            0.0004312547163707782,
+            0.00010764140217498356
+          ]
+        },
+        {
+          "label": "backward, levels advanced by the harness (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.025,
+            0.0125
+          ],
+          "y": [
+            0.0013008438477947804,
+            0.00037592155171423645
+          ]
+        },
+        {
+          "label": "Euler (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125
+          ],
+          "y": [
+            0.02567003514007777,
+            0.013137888148809607
+          ]
+        },
+        {
+          "label": "backward (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125
+          ],
+          "y": [
+            0.0013006676070467923,
+            0.00037579824335311066
+          ]
+        },
+        {
+          "label": "CrankNicolson 0.5 (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125
+          ],
+          "y": [
+            0.00043107976891112543,
+            0.00010741985611882152
+          ]
+        },
+        {
+          "label": "backward, levels advanced by the harness (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125
+          ],
+          "y": [
+            0.0013007959951894157,
+            0.00037578762245430456
+          ]
+        },
+        {
+          "label": "slope 1",
+          "engine": "ref",
+          "style": "dash",
+          "x": [
+            0.025,
+            0.0125
+          ],
+          "y": [
+            0.025663341158300764,
+            0.012831670579150382
+          ]
+        },
+        {
+          "label": "slope 2",
+          "engine": "ref",
+          "style": "dash",
+          "x": [
+            0.025,
+            0.0125
+          ],
+          "y": [
+            0.0013008438477947804,
+            0.0003252109619486951
+          ]
+        }
+      ]
+    },
+    {
+      "title": "L2 error against the exact cell average at T = 0.5, N = 32",
+      "x_label": "dt",
+      "y_label": "L2 error of phi",
+      "x_log": true,
+      "y_log": true,
+      "caption": "log-log L2 error against the exact cell average against dt for the four series on N = 32, with the Richardson spatial floor of the harness-advanced BDF2 run as the dashed line",
+      "series": [
+        {
+          "label": "Euler (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.025,
+            0.0125,
+            0.00625
+          ],
+          "y": [
+            0.05198382254028929,
+            0.026321300407224153,
+            0.013184573189699894
+          ]
+        },
+        {
+          "label": "backward (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.025,
+            0.0125,
+            0.00625
+          ],
+          "y": [
+            0.001909068448331712,
+            0.0006478804996079412,
+            0.00030844166132176705
+          ]
+        },
+        {
+          "label": "CrankNicolson 0.5 (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.025,
+            0.0125,
+            0.00625
+          ],
+          "y": [
+            0.0007190759002760932,
+            0.0003175825008339409,
+            0.00023439867717876825
+          ]
+        },
+        {
+          "label": "backward, levels advanced by the harness (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.025,
+            0.0125,
+            0.00625
+          ],
+          "y": [
+            0.001909068448340066,
+            0.0006478804996079412,
+            0.00030844166132176705
+          ]
+        },
+        {
+          "label": "Euler (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125,
+            0.00625
+          ],
+          "y": [
+            0.05198558464673875,
+            0.026316374726496068,
+            0.0131788452079644
+          ]
+        },
+        {
+          "label": "backward (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125,
+            0.00625
+          ],
+          "y": [
+            0.0019119879309829535,
+            0.0006519326809192109,
+            0.0003135316582693565
+          ]
+        },
+        {
+          "label": "CrankNicolson 0.5 (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125,
+            0.00625
+          ],
+          "y": [
+            0.0007202253006078465,
+            0.00031915011566183106,
+            0.00023616646500223735
+          ]
+        },
+        {
+          "label": "backward, levels advanced by the harness (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.025,
+            0.0125,
+            0.00625
+          ],
+          "y": [
+            0.0019121027886979157,
+            0.0006519190202682094,
+            0.0003135316582693565
+          ]
+        },
+        {
+          "label": "spatial floor",
+          "engine": "ref",
+          "style": "dash",
+          "x": [
+            0.025,
+            0.0125,
+            0.00625
+          ],
+          "y": [
+            0.00022839909774161066,
+            0.00022839909774161066,
+            0.00022839909774161066
+          ]
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "label": "observed temporal order L2 of differences, Euler",
+      "f64": 0.9660634082794706,
+      "single": 0.9663518827070783,
+      "expect": 1.0
+    },
+    {
+      "label": "observed temporal order of the volume mean (vv::observed_order), Euler",
+      "f64": 0.9695570701604319,
+      "single": 0.9698932766914368,
+      "expect": 1.0
+    },
+    {
+      "label": "observed temporal order L2 of differences, backward",
+      "f64": 1.7909442594581204,
+      "single": 1.7912220921989872,
+      "expect": 2.0
+    },
+    {
+      "label": "observed temporal order of the volume mean (vv::observed_order), backward",
+      "f64": 1.672833977806605,
+      "single": 1.673189640045166,
+      "expect": 2.0
+    },
+    {
+      "label": "observed temporal order L2 of differences, CrankNicolson 0.5",
+      "f64": 2.0023071454741084,
+      "single": 2.004694162481223,
+      "expect": 2.0
+    },
+    {
+      "label": "observed temporal order of the volume mean (vv::observed_order), CrankNicolson 0.5",
+      "f64": 2.0023672767369436,
+      "single": 2.004021644592285,
+      "expect": 2.0
+    },
+    {
+      "label": "observed temporal order L2 of differences, backward, levels advanced by the harness",
+      "f64": 1.7909442594689147,
+      "single": 1.7914052671234773,
+      "expect": 2.0
+    },
+    {
+      "label": "observed temporal order of the volume mean (vv::observed_order), backward, levels advanced by the harness",
+      "f64": 1.6728339778022387,
+      "single": 1.673189640045166,
+      "expect": 2.0
+    }
+  ],
+  "notes": [
+    "REDUCED: one uniform mesh, the unit square at N = 32 cells per side, 2-D (VER02_2D); the three levels are time steps dt = 0.025/0.0125/0.00625 (20/40/80 steps, coarse to fine) to T = 0.5",
+    "the gate quantity is the temporal self-convergence order p = log2(D(dt)/D(dt/2)) of the volume-weighted L2 of the consecutive-level differences: the spatial error is the same in all three runs of a series - one mesh, one convection scheme - and cancels in the differences, so the limit is the semi-discrete solution. The L2 error against the exact cell average is recorded with the spatial floor (chart 2's dashed line), not gated",
+    "the forcing time of a step landing on t_n is t_n for Euler and backward, and t_n - dt/2 for CrankNicolson: the tree's theta method (timescheme::apply_theta, SPEC-LIT 13.1 DESIGN) keeps the whole source b at the new level, so the midpoint forcing is what makes theta 0.5 second order in the forcing",
+    "convection is Central, unbounded, at cell Pe 0.73 (|U| h / Gamma with h = 1/32, Gamma = 0.05): the matrix is an M-matrix, so relax at alpha 1 changes nothing, and Central carries no deferred correction, so one linear solve closes a step; the RasCore series measures the same equation through its own outer loop",
+    "start-up: the tree's DdtScheme::coeffs gives backward Euler coefficients at step 0; ScalarTransport opens one time step per correct (T20-TS-01, SPEC-LIT 13.3), rotating f00 <- f0 <- f and advancing the Ddt step counter from the second call on, so backward through it is BDF2 after one Euler-row step; series 4 advances the levels and the counter itself and is the same BDF2 by the harness's own route",
+    "CrankNicolson: RasCore leaves a CrankNicolson equation's ddt out of the assembly and applies apply_theta after relax, the wall constraint and the boundary fold, then the Euler-row ddt (T20-TS-01, SPEC-LIT 13.1), so the theta weighting acts on the spatial operator of ScalarTransport and of every RAS model",
+    "the gate rows are the L2 self-convergence orders only, each within [p_f - 0.3, p_f + 0.5] of its scheme's formal temporal order p_f (Euler 1, backward 2, Crank-Nicolson 2); the volume-mean orders p_mean are recorded, not gated",
+    "harness level: the gate drives ofgpu::scalar_transport and RasCore directly with the exact MMS source as a per-cell su through correct_with_source and assemble_transport + fvm_su + solve_equation; no solver, driver, kernel or numerics file is changed",
+    "f64: worst residual 1.267e-13 (backward, levels advanced by the harness, dt 0.02500); max outer calls 2; spatial floor 2.230e-4; backward vs backward with harness-advanced levels, max |phi difference| per level 7.438e-14 0.000e0 0.000e0",
+    "single: worst residual 1.703e-6 (backward, levels advanced by the harness, dt 0.02500); max outer calls 2; spatial floor 2.284e-4; backward vs backward with harness-advanced levels, max |phi difference| per level 1.192e-6 2.384e-7 0.000e0"
+  ]
+}

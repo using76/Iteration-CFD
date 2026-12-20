@@ -103,6 +103,7 @@ pub mod solid;
 pub mod solver;
 pub mod sources;
 pub mod species;
+pub mod mixdiff;
 pub mod timescheme;
 pub mod turbulence;
 pub mod turek_hron;

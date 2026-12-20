@@ -150,7 +150,7 @@ The guide, the tool list, and what the server refuses to do:
 |---|---|
 | Discretisation | Gauss linear, upwind, linearUpwind, cubic, QUICK, Gamma, blended; six TVD limiters; Green–Gauss and least-squares gradients with cell- and face-limiters (Barth–Jespersen, Venkatakrishnan); over-relaxed non-orthogonal correction; steadyState, Euler, BDF2, local time stepping |
 | Pressure–velocity | SIMPLE, SIMPLEC, PISO, PIMPLE. Rhie–Chow interpolation, with body forces treated at the face rather than interpolated from cell values |
-| Turbulence | RANS: standard, realizable and RNG k-ε, Wilcox k-ω, Menter SST, Launder–Sharma low-Re, Spalart-Allmaras (four variants). LES: Smagorinsky, WALE, Deardorff. Hybrid: DES97, DDES, IDDES. Transition: k-ω SST-LM, k-ω SST-γ (Menter 2015, Galilean invariant). Wall treatment: standard and continuous wall functions, `lowRe` integration, the Jayatilleke thermal wall function, roughness |
+| Turbulence | RANS: standard, realizable and RNG k-ε, Wilcox k-ω, Menter SST, Launder–Sharma low-Re, Spalart-Allmaras (four variants). LES: Smagorinsky, WALE, Deardorff, Vreman, Sigma, kEqn. Hybrid: DES97, DDES, IDDES. Transition: k-ω SST-LM, k-ω SST-γ (Menter 2015, Galilean invariant). Wall treatment: standard and continuous wall functions, `lowRe` integration, the Jayatilleke thermal wall function, roughness |
 | Multiphase and transport | VOF (interface compression, Zalesak FCT bounding, CSF surface tension, static, hysteresis and dynamic contact angles), multicomponent species, six generalised-Newtonian viscosity models, Darcy–Forchheimer porosity, non-Boussinesq buoyancy |
 | Conjugate heat transfer | Solid regions, contact resistance, harmonic-mean interface conductivity, a fluid region with up to one inlet and one outlet |
 | Ventilation and data centre | Fan performance curves (AMCA 210 corrections), porous jumps, moist air (Hyland–Wexler), RCI, RTI, SHI and RHI metrics |
@@ -167,7 +167,8 @@ The guide, the tool list, and what the server refuses to do:
 - **No finite-rate (Arrhenius) chemistry** — no stiff ODE integrator, no Jacobian, no reaction mechanism.
 - **Crank–Nicolson cannot be used with an under-relaxed equation** — it reports the reason as an error rather than silently falling back to Euler.
 - **Radiation here is surface-to-surface only.** §49/§50 solve grey diffuse exchange across a *transparent* medium; nothing in the volume absorbs, emits or scatters. The `radiationModel` selector recognises `viewFactor` (and `s2s`, the native spelling of the same model) and nothing else — any other value is an **unrecognised setting**, refused with the recognised set beside it rather than substituted for (§13.4). A `constant/radiationProperties` that exists and names no `radiationModel` is refused for the same reason: there is no default for the entry, and a reader that guessed would answer a question the case never asked.
-- **Surface-to-surface radiation, species transport and Lagrangian sprays have no case format.** All three are specified and gated as library APIs, but no driver binary reads an enclosure, a species set or a spray out of a case file (§50.12, §13.4.2).
+- **Surface-to-surface radiation and Lagrangian sprays have no case format.** Both are specified and gated as library APIs, but no driver binary reads an enclosure or a spray out of a case file (§50.12, §13.4.2).
+- **Species transport runs from a JSONC case in `ofgpu-lowmach` only** — reacting with a `chemistry` block (§133.11) or non-reacting without one (§133.13); the non-reacting mixture takes volume sources, initial regions, time-varying inlets, steady runs and restarts (§133.15), and mixture-averaged diffusion from Lennard-Jones constants (§133.18). The dictionary route refuses species.
 - **The one preset for which `ofgpu-generate-mesh` writes neither `p` nor `T` is `damBreak`.** Every other preset — `channel`, `cavity`, `step`, `big`, and the buoyant pair `plume`/`room` — gets both written into `0/` on both generation paths, block and cut cell, so a momentum driver runs a freshly generated case as it stands. `damBreak` is the two-phase path and its `0/` holds `alpha.water` and `p_rgh`; pointing `ofgpu-lowmach` at it still earns `has no p field`. The cut-cell path still writes no `nuTilda` for `ofgpu-sa` — that field is added by the block path only.
 - **Parcels do not create splash children, there is no film transport, and parcels do not absorb radiation** (§78.11, §68.13).
 - **Adaptive refinement is wired to no solver** — face fluxes are not transferred and there is no post-adaptation pressure projection.
@@ -335,6 +336,10 @@ Sources for the numerical methods and models. Section numbers refer to SPEC-LIT,
 - Deardorff, J. W. (1970). *Journal of Fluid Mechanics*, 41, 453–480. — §16.1
 - Deardorff, J. W. (1980). *Boundary-Layer Meteorology*, 18, 495–527. — §6.5 (the model FDS uses)
 - Nicoud, F., & Ducros, F. (1999). *Flow, Turbulence and Combustion*, 62, 183–200. — §6.5 (WALE)
+- Vreman, A. W. (2004). *Physics of Fluids*, 16, 3670–3681. **Not read**; the equations and the constant are SPEC-LIT's. — §162.1
+- Nicoud, F., Baya Toda, H., Cabrit, O., Bose, S., & Lee, J. (2011). *Physics of Fluids*, 23, 085106. **Not read**; the equations and the constant are SPEC-LIT's. — §162.2 (Sigma)
+- Yoshizawa, A. (1986). *Physics of Fluids*, 29, 2152–2164. **Not read**; the equations and the constants are SPEC-LIT's. — §162.4 (kEqn)
+- Fureby, C., Tabor, G., Weller, H. G., & Gosman, A. D. (1997). *Physics of Fluids*, 9, 1416–1429. **Not read**; the equations and the constants are SPEC-LIT's. — §162.4 (kEqn)
 - van Driest, E. R. (1956). *Journal of the Aeronautical Sciences*, 23, 1007–1011. — §16.4
 - Scotti, A., Meneveau, C., & Lilly, D. K. (1993). *Physics of Fluids A*, 5, 2306–2308. — §16.3
 ### Turbulence — hybrid RANS-LES

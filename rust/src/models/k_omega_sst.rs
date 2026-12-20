@@ -692,6 +692,23 @@ impl<'m> KOmegaSst<'m> {
 
     // ---- set-up -----------------------------------------------------------
 
+    /// SPEC-LIT §89.1/§91.1 (T20-TRB-02a D7): bound the attached transition
+    /// model's fields and evaluate their boundaries -
+    /// `LangtryMenter::initialise` or `MenterGamma::initialise` - without
+    /// solving. `Ok(())` and no launch when neither is attached. The coupled
+    /// wrapper calls this before [`Self::initialise`], the harness's order;
+    /// [`Self::initialise`] does not call it, so every path that builds this
+    /// model directly is unchanged.
+    pub fn initialise_transition(&mut self, gpu: &Gpu) -> Result<()> {
+        if let Some(lm) = self.lm.as_mut() {
+            lm.initialise(gpu, self.core.mesh)?;
+        }
+        if let Some(gm) = self.gm.as_mut() {
+            gm.initialise(gpu, self.core.mesh)?;
+        }
+        Ok(())
+    }
+
     /// Bound the initial fields, evaluate their boundaries, build the blending
     /// functions and the first `nu_t`. Call once, after the initial fields are
     /// uploaded.
@@ -719,6 +736,9 @@ impl<'m> KOmegaSst<'m> {
         self.correct_nut(gpu, flow)?;
         self.core.store_k_prev(gpu, &self.k.f)?;
 
+        // SPEC-LIT 105.17 (T20-TS-02): the next `correct` is a first step
+        // again - backward's Euler row (105.16). Host-only, no launch.
+        self.core.restart_time_steps();
         Ok(())
     }
 
@@ -1017,7 +1037,8 @@ impl<'m> KOmegaSst<'m> {
 
         self.core.store_k_prev(gpu, &self.k.f)?;
         // psi^{n-2} <- psi^{n-1} <- psi, once per step (SPEC-LIT 13.3), the
-        // same rotation and the same caveat as `k_omega.rs`.
+        // same rotation and the same caveat as `k_omega.rs`; the counter opens
+        // through `RasCore::open_time_step` below (105.16, T20-TS-02).
         advance_time_levels(gpu, &self.core.fld, &mut self.k)?;
         advance_time_levels(gpu, &self.core.fld, &mut self.omega)?;
         // §88.5: all four equations see the same time levels, so the
@@ -1032,7 +1053,7 @@ impl<'m> KOmegaSst<'m> {
         if let Some(gm) = &mut self.gm {
             gm.advance_time_levels(gpu)?;
         }
-        self.core.ddt.advance(ctrl.delta_t);
+        self.core.open_time_step(ctrl.delta_t);
 
         self.core.update_flow_derived(gpu, flow)?;
         // §156.1: `update_flow_derived` formed `div u` from `flow.phi`, which

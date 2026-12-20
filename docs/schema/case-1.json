@@ -1164,6 +1164,78 @@
         "T"
       ]
     },
+    "JsonFunction1": {
+      "description": "A Function1 of time for a mass fraction (SPEC-LIT §120.1, §133.15).",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "constant"
+            },
+            "value": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "description": "[[t, v], ...] with t strictly increasing, in seconds.",
+          "type": "object",
+          "properties": {
+            "interpolationScheme": {
+              "description": "Between two points; linear when absent.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/JsonInterpolation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "outOfBounds": {
+              "description": "Past the table's ends; clamp when absent.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/JsonOutOfBounds"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "table"
+            },
+            "values": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "format": "double"
+                },
+                "maxItems": 2,
+                "minItems": 2
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "values"
+          ]
+        }
+      ]
+    },
     "JsonGamg": {
       "description": "A rule's `gamg` block (SPEC-LIT 141.7): the keys of an OpenFOAM GAMG\nentry this solver honours, each optional. OpenFOAM's `mergeLevels` and\n`agglomerator` are not keys here; `deny_unknown_fields` refuses them by\nname with the accepted keys as the menu.",
       "type": "object",
@@ -1391,6 +1463,14 @@
     "JsonInitial": {
       "type": "object",
       "properties": {
+        "ReThetat": {
+          "description": "kOmegaSSTLM's transported Re_theta_t (SPEC-LIT 89.1); from the free stream's Tu (89.2).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "T": {
           "description": "Absent for an isothermal case - not every case solves a temperature\nequation, and a `0` here would claim one does.",
           "type": [
@@ -1415,8 +1495,24 @@
           ],
           "format": "double"
         },
+        "gamma": {
+          "description": "The transition models' intermittency (SPEC-LIT 89.1, 91.1); 1 in a free stream.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "k": {
-          "description": "The four turbulence closure fields, each absent when the case does\nnot solve it - same reasoning as [`Self::t`]. Present exactly when a\n`patches[]` rule must carry the matching [`TurbBc`] - see\n[`turb_field_spec`].",
+          "description": "The seven turbulence closure fields (`k`, `epsilon`, `omega`, `nut`,\n`nuTilda`, `gamma`, `ReThetat`), each absent when the case does\nnot solve it - same reasoning as [`Self::t`]. Present exactly when a\n`patches[]` rule must carry the matching [`TurbBc`] - see\n[`turb_field_spec`].",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "nuTilda": {
+          "description": "Spalart-Allmaras's working variable nu~, m2/s (SPEC-LIT 58.1); 3 nu to 5 nu in a free stream.",
           "type": [
             "number",
             "null"
@@ -1603,6 +1699,14 @@
         "massFlow"
       ]
     },
+    "JsonInterpolation": {
+      "description": "A table's rule between two points (SPEC-LIT §120.1).",
+      "type": "string",
+      "enum": [
+        "linear",
+        "step"
+      ]
+    },
     "JsonIsaac": {
       "description": "`output.visualisation.isaac` - SPEC-LIT 117.9's nine keys, `field`\nrequired, the rest optional. Resolved, and every 117.12 refusal raised,\nby [`crate::io::output_plan::OutputPlan::from_json`]; nothing here\nvalidates.",
       "type": "object",
@@ -1774,6 +1878,27 @@
         }
       },
       "additionalProperties": false
+    },
+    "JsonLennardJones": {
+      "description": "One member's Lennard-Jones 12-6 constants (SPEC-LIT §133.17, §133.18).",
+      "type": "object",
+      "properties": {
+        "epsilonOverK": {
+          "description": "Well depth over Boltzmann's constant, K.",
+          "type": "number",
+          "format": "double"
+        },
+        "sigma": {
+          "description": "Collision diameter, Å (e.g. Svehla 1962, NASA TR R-132, Table I).",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "sigma",
+        "epsilonOverK"
+      ]
     },
     "JsonLiquid": {
       "description": "`parcels.evaporation.liquid` - a preset (`water`, the default, or\n`benzene`) and any of its nine properties overridden.",
@@ -2013,6 +2138,16 @@
         "grad",
         "laplacian",
         "solvers"
+      ]
+    },
+    "JsonOutOfBounds": {
+      "description": "A table's rule past its ends (SPEC-LIT §120.1).",
+      "type": "string",
+      "enum": [
+        "clamp",
+        "warn",
+        "error",
+        "repeat"
       ]
     },
     "JsonOutput": {
@@ -2329,6 +2464,17 @@
           ],
           "format": "double"
         },
+        "ReThetat": {
+          "description": "`ReThetat`'s own condition (SPEC-LIT 89.1); a wall rule without one takes `zeroGradient`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurbBc"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "T": {
           "anyOf": [
             {
@@ -2370,6 +2516,17 @@
             }
           ]
         },
+        "gamma": {
+          "description": "`gamma`'s own condition (SPEC-LIT 89.1, 91.1); a wall rule without one takes `zeroGradient`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurbBc"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "k": {
           "description": "`k`'s own condition. Only required when `initial.k` is given (this\ncase solves `k`) - see [`turb_field_spec`].",
           "anyOf": [
@@ -2387,7 +2544,19 @@
         "match": {
           "type": "string"
         },
+        "nuTilda": {
+          "description": "`nuTilda`'s own condition (SPEC-LIT 58.1); a wall rule without one takes `fixedValue 0`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurbBc"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "nut": {
+          "description": "`nut`'s own condition. A wall rule without one takes its `treatment`'s row: SPEC-LIT §29.1's under RAS,\n§30.1's under LES (`standard`/`spalding` -> `wernerWengleWallFunction`, `lowRe` -> `nutLowReWallFunction`,\n`rough` refused) - SPEC-LIT §162.7.",
           "anyOf": [
             {
               "$ref": "#/$defs/TurbBc"
@@ -3255,6 +3424,29 @@
       "description": "The `species` block (SPEC-LIT §137.2).",
       "type": "object",
       "properties": {
+        "W": {
+          "description": "name -> molar mass in kg/mol, for a non-reacting case (SPEC-LIT\n§133.13): every member, the inert one included, unless species.thermo\ncarries it. Refused beside a chemistry block, whose thermo carries\nevery member's.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "compositionBuoyancy": {
+          "description": "Whether the body force and the turbulent buoyancy production read the\nmixture density through its virtual temperature (SPEC-LIT §133.14):\ndefault true without a chemistry block, false with one.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "cp": {
+          "description": "name -> constant heat capacity in J/(kg K), every member (the inert one\nincluded) or none, for a non-reacting case (SPEC-LIT §133.14). Refused\nbeside a chemistry block, whose thermo gives each member's cp(T).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
         "inert": {
           "description": "The species closed by `1 - sum` (SPEC-LIT §19). No default.",
           "type": [
@@ -3284,6 +3476,27 @@
             "$ref": "#/$defs/JsonSpeciesPatch"
           }
         },
+        "regions": {
+          "description": "Initial composition boxes, later entries winning, for a non-reacting case (SPEC-LIT §133.15).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JsonSpeciesRegion"
+          }
+        },
+        "sources": {
+          "description": "Volume sources of a solved member in kg/s over a box of cell centres, for a non-reacting case (SPEC-LIT §133.15).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JsonSpeciesSource"
+          }
+        },
+        "thermo": {
+          "description": "A CHEMKIN thermo file, relative to the case, read only for the molar\nmass of the members species.W does not state (a non-reacting case,\nSPEC-LIT §133.13). Refused beside a chemistry block, which names its\nown.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "transport": {
           "anyOf": [
             {
@@ -3307,7 +3520,7 @@
         "Y": {
           "type": "object",
           "additionalProperties": {
-            "$ref": "#/$defs/ScalarBc"
+            "$ref": "#/$defs/SpeciesBc"
           },
           "default": {}
         },
@@ -3320,12 +3533,76 @@
         "match"
       ]
     },
+    "JsonSpeciesRegion": {
+      "description": "One `species.regions[]` entry (SPEC-LIT §133.15).",
+      "type": "object",
+      "properties": {
+        "Y": {
+          "description": "name -> mass fraction of a solved member in the box; a solved member not named takes 0, the inert one the remainder.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          },
+          "default": {}
+        },
+        "box": {
+          "description": "The cell-centre box, absolute coordinates, closed on both ends.",
+          "$ref": "#/$defs/JsonBounds"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "box"
+      ]
+    },
+    "JsonSpeciesSource": {
+      "description": "One `species.sources[]` entry (SPEC-LIT §133.15).",
+      "type": "object",
+      "properties": {
+        "box": {
+          "description": "The cell-centre box, absolute coordinates, closed on both ends (as initial.regions, SPEC-LIT 125.8.1).",
+          "$ref": "#/$defs/JsonBounds"
+        },
+        "massFlow": {
+          "description": "kg/s, finite and positive, spread uniformly per volume over the box's cells.",
+          "type": "number",
+          "format": "double"
+        },
+        "species": {
+          "description": "The solved member the mass is made of.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "species",
+        "box",
+        "massFlow"
+      ]
+    },
     "JsonSpeciesTransport": {
       "description": "`species.transport`.",
       "type": "object",
       "properties": {
+        "D": {
+          "description": "name -> molecular diffusivity in m2/s of a solved member, for a\nnon-reacting case (SPEC-LIT §133.13). Each solved member states D or\nSc, exactly one; the inert one states neither.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
         "Le": {
           "description": "name -> Lewis number; 1 for every species not named.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "Sc": {
+          "description": "name -> Schmidt number of a solved member, for a non-reacting case:\nD = nu/Sc with physics.fluid.nu (SPEC-LIT §133.13).",
           "type": "object",
           "additionalProperties": {
             "type": "number",
@@ -3340,8 +3617,15 @@
           ],
           "format": "double"
         },
+        "lennardJones": {
+          "description": "name -> Lennard-Jones 12-6 constants of EVERY member (inert included), for\n`model: \"mixtureAveraged\"` on a non-reacting case (SPEC-LIT §133.18).",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonLennardJones"
+          }
+        },
         "model": {
-          "description": "`lewis` (the default). `mixtureAveraged` is refused (§133.4).",
+          "description": "`lewis` (the default) | `mixtureAveraged`. A reacting case reads\n`lewis` and refuses `mixtureAveraged` (§133.18). A non-reacting case:\nabsent means a constant D or Sc per member (§133.13), and\n`mixtureAveraged` is the one recognised value (Hirschfelder-Curtiss\nwith the mass correction, §133.17-§133.18).",
           "type": [
             "string",
             "null"
@@ -3790,6 +4074,120 @@
         }
       ]
     },
+    "SpeciesBc": {
+      "description": "A mass-fraction condition (SPEC-LIT §137.7, §133.15).",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "fixedValue"
+            },
+            "value": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "inletValue": {
+              "type": "number",
+              "format": "double"
+            },
+            "type": {
+              "type": "string",
+              "const": "inletOutlet"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "inletValue"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "zeroGradient"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "SPEC-LIT §120.1's profile of one face coordinate, exactly as on `T`.",
+          "type": "object",
+          "properties": {
+            "direction": {
+              "type": "array",
+              "items": {
+                "type": "number",
+                "format": "double"
+              },
+              "maxItems": 3,
+              "minItems": 3
+            },
+            "origin": {
+              "type": "number",
+              "format": "double",
+              "default": 0.0
+            },
+            "profile": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "number",
+                  "format": "double"
+                },
+                "maxItems": 2,
+                "minItems": 2
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "fixedProfile"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "direction",
+            "profile"
+          ]
+        },
+        {
+          "description": "SPEC-LIT §120.1's time-varying value, on the non-reacting route only\n(SPEC-LIT §133.15).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "uniformFixedValue"
+            },
+            "uniformValue": {
+              "$ref": "#/$defs/JsonFunction1"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "uniformValue"
+          ]
+        }
+      ]
+    },
     "TurbBc": {
       "description": "One `k`/`epsilon`/`omega`/`nut` boundary condition. A superset of\n[`ScalarBc`]: a turbulence closure field's wall treatment is a wall\nFUNCTION, not `fixedValue`/`zeroGradient`, and which one governs whether\n[`crate::field_setup::WallFaces::from_case`] treats a patch as a wall at\nall (it reads `epsilon`'s and `nut`'s own patch *type strings* - see that\nfunction and `crate::field_setup::wall_cell_faces`/`nut_wall_faces`). This\ntype exists because the B3 gate (`docs/05-io-redesign.md` phase 1) needs a\nJSONC case to reproduce a generated OpenFOAM case's `k`/`epsilon`/`nut`\nEXACTLY, wall-function type strings included - `JsonPatchTurbulence`'s\nintensity/mixing-length inlet estimate has nothing to say about a wall\npatch's type, only an inlet's value. `value` is the uniform value written\non every variant, including the wall-function ones: OpenFOAM itself writes\na `value` entry there too (the field's own initial guess before the wall\nfunction first runs), and `docs/case-example.json`'s own generated\ncounterpart does the same - see e.g. `cases/plumeB/0/k`'s `floor` entry.",
       "oneOf": [
@@ -3960,6 +4358,25 @@
             "type": {
               "type": "string",
               "const": "kLowReWallFunction"
+            },
+            "value": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "value"
+          ]
+        },
+        {
+          "description": "SPEC-LIT §30.1: the LES wall model, nameable on one patch - what the `standard`/`spalding` rows lower to under LES.\nRefused under a RAS model (SPEC-LIT §162.7, R-W1).",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "wernerWengleWallFunction"
             },
             "value": {
               "type": "number",

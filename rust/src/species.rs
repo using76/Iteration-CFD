@@ -608,6 +608,25 @@ impl<'m> Species<'m> {
         Ok(())
     }
 
+    /// **SPEC-LIT §133.17.** Every solved species reads its laminar
+    /// diffusivity per cell and boundary face from a field
+    /// ([`ScalarTransport::use_laminar_diffusivity`]); refused unless the
+    /// set is mass-weighted. The fields start at zero, for the caller to
+    /// fill through [`Self::laminar_diffusivity_mut`].
+    pub fn use_laminar_diffusivity(&mut self, gpu: &Gpu) -> Result<()> {
+        for st in &mut self.solved {
+            st.use_laminar_diffusivity(gpu)?;
+        }
+        Ok(())
+    }
+
+    /// Solved species `i`'s laminar diffusivity field (m2/s, SPEC-LIT
+    /// §133.17); `None` for an index out of range or before
+    /// [`Self::use_laminar_diffusivity`].
+    pub fn laminar_diffusivity_mut(&mut self, i: usize) -> Option<&mut GpuScalarField> {
+        self.solved.get_mut(i)?.laminar_diffusivity_mut()
+    }
+
     /// Does this set carry reaction sources (SPEC-LIT §132.11)?
     pub fn has_reaction_sources(&self) -> bool {
         !self.reaction.is_empty()
@@ -798,6 +817,22 @@ impl<'m> Species<'m> {
         Ok(())
     }
 
+    /// SPEC-LIT 13.3 (T20-TS-02): open every solved member's next time step
+    /// now ([`ScalarTransport::begin_time_step`]), for a caller that must
+    /// read the opening levels before the solve - lowmach's mixture density
+    /// (SPEC-LIT 133.10) reads the species' old levels before they are
+    /// solved. The next correct of each member uses that opening. The inert
+    /// field is not rotated: it is closed from the solved ones.
+    pub fn begin_time_step(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.m.n_cells == 0 {
+            return Ok(());
+        }
+        for st in &mut self.solved {
+            st.begin_time_step(gpu)?;
+        }
+        Ok(())
+    }
+
     // ---- one step ---------------------------------------------------------
 
     /// Solve every species, bound it, and close the inert one.
@@ -847,6 +882,18 @@ impl<'m> Species<'m> {
             // from the fields as they stand and this call's nut. Nothing
             // is launched for a species without a rule.
             if let Some(rules) = self.bc.get(i).filter(|r| !r.is_empty()) {
+                // SPEC-LIT §133.17: the film law reads the constant nu_lam
+                // below, which a per-cell laminar field replaces. JSONC never
+                // builds both, so this refusal is defensive.
+                if st.has_laminar_diffusivity() {
+                    return Err(Error::Config(format!(
+                        "species \"{}\": a species boundary condition (SPEC-LIT 120.15) \
+                         reads the constant laminar diffusivity, and this member's is a \
+                         per-cell field (use_laminar_diffusivity, SPEC-LIT 133.17); the \
+                         two are not combined",
+                        self.names[i]
+                    )));
+                }
                 let nu_lam = st.coeffs().alpha_laminar(flow.nu);
                 let r_sigma = st.coeffs().r_prt();
                 for r in rules {

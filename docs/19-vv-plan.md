@@ -125,6 +125,7 @@ airfoil near-wake. CFL3D·FUN3D의 격자 계열과 격자수렴 값이 공개(�
 | VER-15 | Zalesak, Rider-Kothe, 감쇠 모세관파, 정지 액적 | vof | 형상오차 차수, 기생류 |
 | VER-16 | 변형격자 MMS (GCL 확장) | ale_flow | 2 |
 | VER-17 | VER-01/03/04를 single 빌드로 | f32 | 차수가 꺾이는 h와 오차 바닥 기록 |
+| `VER-18` | 1-D 이성분 확산 erf 해와 이성분 속도 + 혼합평균 이성분 (A3), 잠금 교환 선단 Froude 수 (Benjamin 1968, Shin 외 2004), `ofgpu-lowmach` 끝까지 | lowmach 혼합 경로 (§133.13-§133.16, §133.18) | 차수 2 (dt ∝ h²), Fr ∈ [0.44, 0.52] |
 
 ## 5. Validation — 실험 자료 조사 결과
 
@@ -175,6 +176,9 @@ fetched(D-VAL-2 선례).
    바이너리는 수정하지 않는다. (b)의 훅은 만들지 않는다.
 2. **포털 = 형식만 가져와서 이 폴더에 따로 만든다.** 다른 세션의 코드·페이지는 복사하지 않고 데이터 형식(§8)만
    맞춘다. 위치 `docs/vv/` (수식 `docs/vv/formulas/`, 결과 `docs/vv/results/`, 페이지 `docs/vv/site/`).
+   (2026-12-20: `tools/vv/site.py`, V19-P `9f31110` — Python 표준 라이브러리만, `docs/vv/site/`는 요청할 때 만들고
+   git에 넣지 않음, 수식은 KaTeX 0.19.1 (jsDelivr, SRI 고정)이고 오프라인이면 TeX 원문, `--check`가 §8 형식과
+   결과·수식 짝을 검사)
 3. (권장으로 결정) **validation 첫 축 = NASA TMR 확장** (공공영역, 2D, 132-Z의 SA/SST·키 경로 재사용, 10분 규칙에
    맞음). 두 번째 = NH3 부지 확산(firemodels/exp `LNG_Dispersion`·`Askervein_Hill`), 세 번째 = 데이터센터 열.
 4. (권장으로 결정) **지금 시작한다.** tranche 18 W1 은 10-25 이후 커밋이 없고 이 폴더에서 돌고 있는 작업이 없다.

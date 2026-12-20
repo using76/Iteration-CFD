@@ -1901,7 +1901,7 @@ mod tests {
         // a: inside the box the answer is the box size, bit for bit.
         let mut rng = SplitMix64::new(44);
         let want_bits = 0.125f64.to_bits();
-        let mut check_inside = |x: Point| {
+        let check_inside = |x: Point| {
             assert_eq!(field.h(x).to_bits(), want_bits, "inside {x:?}");
         };
         for _ in 0..100_000 {

@@ -1,0 +1,493 @@
+{
+  "section": "VER-01",
+  "engines": {
+    "f64": {
+      "label": "f64 (double-precision build)",
+      "comparable": true,
+      "reason": "ran: REDUCED, 3 levels N = 16/32/64"
+    },
+    "single": {
+      "label": "single (f32 build, --features single)",
+      "comparable": true,
+      "reason": "ran: REDUCED, 3 levels N = 16/32/64"
+    }
+  },
+  "field": null,
+  "charts": [
+    {
+      "title": "Gamma 0.05: L2 error of phi, cell Pe 1.46 (N=16), 0.36 (N=64)",
+      "x_label": "h",
+      "y_label": "L2 error of phi",
+      "x_log": true,
+      "y_log": true,
+      "caption": "Gamma 0.05: log-log L2 error of phi against h for the four convection schemes on N = 16/32/64, with slope 1 and slope 2 references through the coarsest upwind and linear points",
+      "series": [
+        {
+          "label": "upwind (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.007071582198314484,
+            0.004153006361162743,
+            0.0022965427413638192
+          ]
+        },
+        {
+          "label": "linear (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.000745508830548386,
+            0.00018636546480193543,
+            0.00004659758228254017
+          ]
+        },
+        {
+          "label": "linearUpwind (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.0005230596511251389,
+            0.00014718893830534407,
+            0.00003951279429132822
+          ]
+        },
+        {
+          "label": "vanLeer (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.0006532047861044955,
+            0.00018226124445810415,
+            0.00004685353431683994
+          ]
+        },
+        {
+          "label": "upwind (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.007072155556887311,
+            0.00415271620513569,
+            0.002307792370985703
+          ]
+        },
+        {
+          "label": "linear (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.000745017131101225,
+            0.00018546673191974957,
+            0.000046558185105337054
+          ]
+        },
+        {
+          "label": "linearUpwind (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.0005235462030527836,
+            0.00014704818962255387,
+            0.000048650136023285175
+          ]
+        },
+        {
+          "label": "vanLeer (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.0006532131711728231,
+            0.00018236444280417117,
+            0.00004698798564229659
+          ]
+        },
+        {
+          "label": "slope 1",
+          "engine": "ref",
+          "style": "dash",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.007071582198314484,
+            0.003535791099157242,
+            0.001767895549578621
+          ]
+        },
+        {
+          "label": "slope 2",
+          "engine": "ref",
+          "style": "dash",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.000745508830548386,
+            0.0001863772076370965,
+            0.000046594301909274126
+          ]
+        }
+      ]
+    },
+    {
+      "title": "Gamma 0.005: L2 error of phi, cell Pe 14.58 (N=16), 3.64 (N=64)",
+      "x_label": "h",
+      "y_label": "L2 error of phi",
+      "x_log": true,
+      "y_log": true,
+      "caption": "Gamma 0.005: log-log L2 error of phi against h for the four convection schemes on N = 16/32/64, with slope 1 and slope 2 references through the coarsest upwind and linear points",
+      "series": [
+        {
+          "label": "upwind (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.012296181045871008,
+            0.005001244598262161,
+            0.002474051887130211
+          ]
+        },
+        {
+          "label": "linear (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            2.821809500014937e+42,
+            0.0002517399071879867,
+            0.000058061859812837504
+          ]
+        },
+        {
+          "label": "linearUpwind (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.0009056407326113034,
+            0.0001609336568428781,
+            0.000036810206131304776
+          ]
+        },
+        {
+          "label": "vanLeer (f64)",
+          "engine": "f64",
+          "style": "line",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.0030397844464487593,
+            0.00019085662071903026,
+            0.000042802751556319966
+          ]
+        },
+        {
+          "label": "upwind (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.012305327234113235,
+            0.005002776843897171,
+            0.0024785120622659675
+          ]
+        },
+        {
+          "label": "linear (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            null,
+            0.00025084990373757635,
+            0.000057353845543286434
+          ]
+        },
+        {
+          "label": "linearUpwind (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.0009089400705144624,
+            0.00016225659871500037,
+            0.000042198487652177324
+          ]
+        },
+        {
+          "label": "vanLeer (single)",
+          "engine": "single",
+          "style": "dots",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.002412872061446562,
+            0.00020853539072065115,
+            0.000059772222887155424
+          ]
+        },
+        {
+          "label": "slope 1",
+          "engine": "ref",
+          "style": "dash",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            0.012296181045871008,
+            0.006148090522935504,
+            0.003074045261467752
+          ]
+        },
+        {
+          "label": "slope 2",
+          "engine": "ref",
+          "style": "dash",
+          "x": [
+            0.0625,
+            0.03125,
+            0.015625
+          ],
+          "y": [
+            2.821809500014937e+42,
+            7.054523750037342e+41,
+            1.7636309375093354e+41
+          ]
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "label": "observed order L2, upwind, Gamma 0.05",
+      "f64": 0.6527075124415893,
+      "single": 0.6621301174163818,
+      "expect": 1.0
+    },
+    {
+      "label": "observed order L1, upwind, Gamma 0.05",
+      "f64": 0.7520249109540661,
+      "single": 0.7621070146560669,
+      "expect": 1.0
+    },
+    {
+      "label": "observed order Linf, upwind, Gamma 0.05",
+      "f64": 0.6742091177594892,
+      "single": 0.6820282340049744,
+      "expect": 1.0
+    },
+    {
+      "label": "observed order L2, linear, Gamma 0.05",
+      "f64": 2.000185361443076,
+      "single": 2.0101327896118164,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order L1, linear, Gamma 0.05",
+      "f64": 2.004001277530807,
+      "single": 2.012976884841919,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order Linf, linear, Gamma 0.05",
+      "f64": 1.9890526944900786,
+      "single": 2.0025858879089355,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order L2, linearUpwind, Gamma 0.05",
+      "f64": 1.8035378558249964,
+      "single": 1.9359403848648071,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order L1, linearUpwind, Gamma 0.05",
+      "f64": 1.7871091090668696,
+      "single": 1.9129228591918945,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order Linf, linearUpwind, Gamma 0.05",
+      "f64": 2.029718986099472,
+      "single": 2.1974689960479736,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order L2, vanLeer, Gamma 0.05",
+      "f64": 1.7982442263063123,
+      "single": null,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order L1, vanLeer, Gamma 0.05",
+      "f64": 1.7472834526200087,
+      "single": null,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order Linf, vanLeer, Gamma 0.05",
+      "f64": 1.759799606078867,
+      "single": null,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order L2, upwind, Gamma 0.005",
+      "f64": 1.529359728438001,
+      "single": 1.5325373411178589,
+      "expect": 1.0
+    },
+    {
+      "label": "observed order L1, upwind, Gamma 0.005",
+      "f64": 1.195018801629209,
+      "single": 1.196901559829712,
+      "expect": 1.0
+    },
+    {
+      "label": "observed order Linf, upwind, Gamma 0.005",
+      "f64": 1.92988837679979,
+      "single": 1.9296185970306396,
+      "expect": 1.0
+    },
+    {
+      "label": "observed order L2, linear, Gamma 0.005",
+      "f64": null,
+      "single": null,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order L1, linear, Gamma 0.005",
+      "f64": null,
+      "single": null,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order Linf, linear, Gamma 0.005",
+      "f64": null,
+      "single": null,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order L2, linearUpwind, Gamma 0.005",
+      "f64": 2.58489735487005,
+      "single": 2.63676381111145,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order L1, linearUpwind, Gamma 0.005",
+      "f64": 2.343847129648316,
+      "single": 2.4035820960998535,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order Linf, linearUpwind, Gamma 0.005",
+      "f64": 2.9715463964060302,
+      "single": 3.010178804397583,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order L2, vanLeer, Gamma 0.005",
+      "f64": null,
+      "single": null,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order L1, vanLeer, Gamma 0.005",
+      "f64": null,
+      "single": null,
+      "expect": 2.0
+    },
+    {
+      "label": "observed order Linf, vanLeer, Gamma 0.005",
+      "f64": null,
+      "single": null,
+      "expect": 2.0
+    }
+  ],
+  "notes": [
+    "REDUCED: three uniform levels N = 16/32/64 (h = 1/N) of the unit square, 2-D; the full study, five levels N = 8..128, is deferred",
+    "the error is e = phi_h - phi_cell_average over each cell's box, by the 4-point Gauss-Legendre box rule of vv::mms; the source is injected as a cell average, so the reference is the same average, and on a smooth field the cell-centre value and the cell average differ by (h^2/24) lap(phi) + O(h^4), an O(h^2) term that changes a second-order scheme's constant, not its order (upwind's first order dominates either way)",
+    "the gate rows are the L2 orders only, each within [p_f - 0.3, p_f + 0.5] of its scheme's formal order p_f (upwind 1, linear/linearUpwind/vanLeer 2); the L1 and Linf orders are recorded, not gated",
+    "harness level: the gate drives ofgpu::scalar_transport directly with the exact MMS source as a per-cell su through correct_with_source; no solver, driver, kernel or numerics file is changed",
+    "vanLeer alone runs under-relaxed at the stiff Gamma: k_relax 1.0 at Gamma 0.05, 0.5 at Gamma 0.005, the other schemes 1.0 throughout. The limiter makes the outer fixed-point iteration nonlinear and at cell Pe 3.7-14.6 the undamped iteration cycles; damping contracts the cycle and does not move the steady fixed point, and at 0.5 the N = 32 and 64 levels converge while N = 16 keeps a residual cycle and its series is reported UNCONVERGED. A series that is unconverged, or that carries a non-finite error, carries no observed order at all - its p entries are null and its gate row misses",
+    "f64: worst final residual 8.474e-2 (linear, Gamma 0.005, N=16); max outer calls 500; UNCONVERGED: linear, Gamma 0.005, N=16, residual 8.474e-2; UNCONVERGED: vanLeer, Gamma 0.005, N=16, residual 1.333e-3",
+    "single: worst final residual 9.532e-4 (vanLeer, Gamma 0.005, N=16); max outer calls 500; UNCONVERGED: vanLeer, Gamma 0.05, N=64, residual 1.060e-5; UNCONVERGED: linear, Gamma 0.005, N=32, residual 8.360e-6; UNCONVERGED: vanLeer, Gamma 0.005, N=16, residual 9.532e-4"
+  ]
+}

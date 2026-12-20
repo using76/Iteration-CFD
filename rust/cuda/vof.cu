@@ -675,10 +675,10 @@ extern "C" __global__ void vofAlphaFlux
 //  There is nothing to correct. Where the flux leaves the domain the upwind
 //  value IS the cell value and every scheme agrees; where it enters, the
 //  boundary condition supplies the value and no interpolation is involved.
-//  Compression is left off a boundary face on purpose: the interface normal
-//  there is the contact-angle model this solver does not have (see
-//  vofFaceUnitNormalBoundary), and an unbounded guess at it would be corrected
-//  by nothing, since a boundary face has only one cell to draw room from.
+//  Compression is left off a boundary face on purpose. The normal there is
+//  SPEC-LIT S39's contact angle where a patch names one (a literal 0 elsewhere,
+//  see vofFaceUnitNormalBoundary) and feeds the curvature only; a compression
+//  flux here would be corrected by nothing - one cell to draw room from.
 //
 //  An empty patch carries no flux, exactly as everywhere else in this crate.
 extern "C" __global__ void vofAlphaFluxBoundary

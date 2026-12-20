@@ -107,6 +107,14 @@ use crate::{Label, Scalar, Tensor, Vec3};
 //  Where one component's system is solved - SPEC-LIT 139.3 (PAR-10b)
 // ==========================================================================
 
+/// SPEC-LIT 13.1 (T20-TS-02): the refusal of a `CrankNicolson` momentum
+/// equation on a decomposed run, shared by [`Momentum`]'s routed solve and
+/// [`crate::simple::Simple::set_exchange`].
+pub const CN_DECOMPOSED_MOMENTUM: &str = "distflow: ddtSchemes named \
+    `CrankNicolson` on a decomposed momentum equation - the explicit half of \
+    the theta weighting reads U^{n-1} at processor faces, whose halo is not \
+    exchanged (SPEC-LIT 13.1). Alternative: `Euler` or `backward`.";
+
 /// Where one velocity component's system is solved.
 ///
 /// `None` (the default, and every existing path) is [`solver::solve`], the
@@ -884,6 +892,11 @@ pub struct Momentum<'m> {
     /// `A·u` for one component.
     au: DevBuf<Scalar>,
     tmp_cell: DevBuf<Scalar>,
+    /// `[n_cells]` the `M psi^{n-1}` scratch of
+    /// [`crate::timescheme::Ddt::add_theta_weighted`] (SPEC-LIT 13.1,
+    /// T20-TS-02). `Some` only when the gated scheme is `CrankNicolson`, so
+    /// every other scheme allocates exactly what it did.
+    theta_scratch: Option<DevBuf<Scalar>>,
 
     grad_uc: DevBuf<Vec3>,
     grad_u: DevBuf<Tensor>,
@@ -988,7 +1001,7 @@ impl<'m> Momentum<'m> {
             Some(RheologyKernels::new(gpu)?)
         };
 
-        Ok(Self {
+        let mut mom = Self {
             m,
             ctrl,
             buoyancy,
@@ -1033,6 +1046,7 @@ impl<'m> Momentum<'m> {
             row_sum: gpu.zeros(one(n_local))?,
             au: gpu.zeros(one(n_local))?,
             tmp_cell: gpu.zeros(one(n_local))?,
+            theta_scratch: None,
 
             grad_uc: gpu.zeros(one(n_local))?,
             grad_u: gpu.zeros(one(n_local))?,
@@ -1062,7 +1076,14 @@ impl<'m> Momentum<'m> {
             sn_grad_p: GpuSurfaceScalarField::zeros(gpu, m, "snGradP")?,
             phi_hbya: GpuSurfaceScalarField::zeros(gpu, m, "phiHbyA")?,
             force_flux: GpuSurfaceScalarField::zeros(gpu, m, "forceFlux")?,
-        })
+        };
+        // SPEC-LIT 13.1 (T20-TS-02): the `M psi^{n-1}` scratch exists for the
+        // gated `CrankNicolson` only, allocated last so every other scheme
+        // allocates exactly what it did, in the same order.
+        if matches!(mom.ddt.scheme, crate::timescheme::DdtScheme::CrankNicolson(_)) {
+            mom.theta_scratch = Some(gpu.zeros(one(m.n_cells))?);
+        }
+        Ok(mom)
     }
 
     // ---- accessors --------------------------------------------------------
@@ -1660,6 +1681,7 @@ impl<'m> Momentum<'m> {
         if n == 0 {
             return Ok([SolverPerformance::default(); 3]);
         }
+        self.refuse_crank_nicolson(ale.is_some())?;
 
         // SPEC-LIT 38: the laminar viscosity first, then nu_eff = nu_lam +
         // nu_t. Under a Newtonian case the first call launches nothing.
@@ -1718,11 +1740,52 @@ impl<'m> Momentum<'m> {
         if n == 0 {
             return Ok(());
         }
+        self.refuse_crank_nicolson(ale.is_some())?;
         self.update_rheology(gpu, u)?;
         self.update_viscosity(gpu, u, nut)?;
         self.update_div_weights(gpu, u, phi)?;
         for c in 0..3 {
             self.assemble_component(gpu, u, phi, c as Label, ale)?;
+        }
+        Ok(())
+    }
+
+    /// SPEC-LIT 13.1 (T20-TS-02): what a `CrankNicolson` momentum equation
+    /// refuses, by name, before its first launch. Nothing under any other
+    /// scheme.
+    ///
+    /// * a relaxation factor other than 1 - [`Self::set_relaxation`] can
+    ///   change it after the construction gate saw the case's value;
+    /// * a routed (SPMD) component solve - the explicit half of theta reads
+    ///   `U^{n-1}` at processor faces, whose halo is not exchanged;
+    /// * a moving mesh - the theta weighting is implemented on the
+    ///   static-volume equation only.
+    fn refuse_crank_nicolson(&self, moving: bool) -> Result<()> {
+        if !matches!(self.ddt.scheme, crate::timescheme::DdtScheme::CrankNicolson(_)) {
+            return Ok(());
+        }
+        let alpha = self.ctrl.u_relax;
+        if alpha != 1.0 {
+            return Err(Error::Config(format!(
+                "ddtSchemes named `CrankNicolson` and the momentum equation is \
+                 solved with a relaxation factor of {alpha} (SPEC-LIT 13.1). \
+                 The relaxation would sit in the slot the theta weighting \
+                 needs, and the two cannot be combined. Alternative: a \
+                 relaxation factor of 1 for U, or `backward`."
+            )));
+        }
+        if self.route.is_some() {
+            return Err(Error::Config(CN_DECOMPOSED_MOMENTUM.to_string()));
+        }
+        if moving {
+            return Err(Error::Config(
+                "ddtSchemes named `CrankNicolson` on a moving mesh - the theta \
+                 weighting is implemented on the static-volume momentum \
+                 equation only, and the moving-mesh ddt reads each level's \
+                 own volume (SPEC-LIT 13.1, 105.7). Alternative: `Euler` or \
+                 `backward`."
+                    .to_string(),
+            ));
         }
         Ok(())
     }
@@ -1865,6 +1928,10 @@ impl<'m> Momentum<'m> {
             self.ddt.update_local_step(gpu, phi, m)?;
         }
 
+        // SPEC-LIT 13.1 (T20-TS-02): a `CrankNicolson` ddt is deferred to
+        // after the relaxation and the boundary fold, below.
+        let crank_nicolson =
+            matches!(self.ddt.scheme, crate::timescheme::DdtScheme::CrankNicolson(_));
         {
             // SPEC-LIT 13: the scheme `ddtSchemes` named, applied to the two
             // old levels of THIS component. On a moving mesh (SPEC-LIT 105.7)
@@ -1872,6 +1939,8 @@ impl<'m> Momentum<'m> {
             // form keeps the static term, its consistent partner.
             let Self { ddt, a, uc, ctrl, .. } = self;
             match ale {
+                // Deferred to after the fold (SPEC-LIT 13.1).
+                _ if crank_nicolson => {}
                 Some(ale) if !ctrl.bounded_convection => {
                     let c = ddt.state.coeffs(ddt.scheme)?;
                     ale.fvm_ddt(gpu, a, m, &uc.f0, &uc.f00, c, 1.0)?;
@@ -1993,6 +2062,23 @@ impl<'m> Momentum<'m> {
             ldu_ops::relax(gpu, lduk, a, m, &uc.f, alpha)?;
         }
         ldu_ops::add_boundary_contributions(gpu, &self.lduk, &mut self.a, m)?;
+
+        // SPEC-LIT 13.1 (T20-TS-02): the `CrankNicolson` ddt on the finished
+        // spatial matrix - `apply_theta`, then the Euler-row ddt - after the
+        // relaxation and the fold and before the re-pin below. `su` then
+        // carries the explicit half `-(1 - theta) M U^{n-1}`.
+        if crank_nicolson {
+            let Self { ddt, lduk, a, uc, theta_scratch, .. } = self;
+            let Some(scratch) = theta_scratch.as_mut() else {
+                return Err(Error::Config(
+                    "ddtSchemes named `CrankNicolson` but the momentum theta \
+                     scratch was never built (SPEC-LIT 13.1); the scheme was \
+                     set after Momentum::new"
+                        .to_string(),
+                ));
+            };
+            ddt.add_theta_weighted(gpu, lduk, a, m, &uc.f0, &uc.f00, scratch)?;
+        }
 
         // setValues AFTER the fold: a row eliminated before it would have the
         // boundary coefficients added straight back into it.
@@ -2928,5 +3014,208 @@ mod tests {
         let e = hb.set_laminar_viscosity(&gpu, &nu, &b_nu).unwrap_err().to_string();
         println!("{e}");
         assert!(e.contains("HerschelBulkley") && e.contains("SPEC-LIT 100.14"), "{e}");
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 13.1 (T20-TS-02): CrankNicolson on the momentum equation
+    // ----------------------------------------------------------------------
+
+    /// One-dimensional slab: `n` cells along `x`, patches 0 and 1 the two
+    /// ends, patches 2-5 empty (a copy of `scalar_transport`'s test slab).
+    fn shear_slab(n: usize, h: Scalar) -> crate::mesh::HostMesh {
+        use crate::mesh::PatchKind;
+        let (mut m, points, faces) =
+            crate::mesh::topology::tests::box_mesh([n, 1, 1], crate::Vec3::new(h, h, h));
+        let kinds = [
+            PatchKind::Generic,
+            PatchKind::Generic,
+            PatchKind::Empty,
+            PatchKind::Empty,
+            PatchKind::Empty,
+            PatchKind::Empty,
+        ];
+        for (p, k) in m.patches.iter_mut().zip(kinds) {
+            p.kind = k;
+            p.type_name = if k == PatchKind::Empty { "empty" } else { "patch" }.to_string();
+        }
+        m.compute_geometry(&points, &faces).expect("slab geometry");
+        m.build_cell_face_maps();
+        m
+    }
+
+    const SHEAR_N: usize = 20;
+    const SHEAR_H: Scalar = 0.05;
+    const SHEAR_NU: Scalar = 1.0e-2;
+    const SHEAR_DT: Scalar = 0.5;
+
+    /// T-M1's controls under the named scheme.
+    fn shear_controls(ddt: crate::timescheme::DdtScheme) -> MomentumControls {
+        MomentumControls {
+            nu: SHEAR_NU,
+            u_relax: 1.0,
+            ddt,
+            steady: false,
+            delta_t: SHEAR_DT,
+            div_scheme: DivScheme::Upwind,
+            bounded_convection: false,
+            sn_grad: SnGradScheme::Uncorrected,
+            variable_viscosity_stress: false,
+            u_solver: SolverControls {
+                tolerance: 1e-14,
+                rel_tol: 0.0,
+                max_iter: 500,
+                check_interval: 1,
+                ..SolverControls::default()
+            },
+            ..MomentumControls::default()
+        }
+    }
+
+    /// `U = (0, sin(pi x/L), 0)` with `U = 0` fixed at both ends, `phi = 0`
+    /// and `nut = 0`, the boundary faces evaluated once.
+    fn shear_fields(
+        g: &Gpu,
+        hm: &crate::mesh::HostMesh,
+        m: &GpuMesh,
+    ) -> Result<(GpuVectorField, GpuSurfaceScalarField, GpuScalarField, Vec<f64>)> {
+        let l = f64::from(SHEAR_N as Scalar * SHEAR_H);
+        let s: Vec<f64> = (0..SHEAR_N)
+            .map(|i| {
+                let x = f64::from((i as Scalar + 0.5) * SHEAR_H);
+                (std::f64::consts::PI * x / l).sin()
+            })
+            .collect();
+        let mut u = GpuVectorField::zeros(g, m, "U")?;
+        let u0: Vec<Vec3> = s.iter().map(|&v| Vec3::new(0.0, v as Scalar, 0.0)).collect();
+        g.write(&mut u.f, &u0)?;
+        let nbf = hm.n_boundary_faces;
+        let mut kind = vec![crate::field::BcKind::Empty as Label; nbf];
+        let mut fr = vec![0.0 as Scalar; nbf];
+        for p in hm.patches.iter().take(2) {
+            for k in 0..p.size {
+                kind[p.start + k] = crate::field::BcKind::FixedValue as Label;
+                fr[p.start + k] = 1.0;
+            }
+        }
+        g.write(&mut u.bc_kind, &kind)?;
+        g.write(&mut u.fr, &fr)?;
+        g.write(&mut u.ref_value, &vec![Vec3::ZERO; nbf])?;
+        let fldk = FieldKernels::new(g)?;
+        field_ops::correct_boundary_conditions_vector(g, &fldk, &mut u, m)?;
+        let phi = GpuSurfaceScalarField::zeros(g, m, "phi")?;
+        let nut = GpuScalarField::zeros(g, m, "nut")?;
+        Ok((u, phi, nut, s))
+    }
+
+    /// **T20-TS-02 (T-M1).** `CrankNicolson 0.5` on the momentum equation
+    /// weights the viscous operator by theta (SPEC-LIT 13.1): a sine shear
+    /// profile decays by `((1 - mu/2)/(1 + mu/2))^k`, not by the Euler row's
+    /// `(1/(1 + mu))^k` it took while `Momentum` never called `apply_theta`.
+    #[test]
+    fn crank_nicolson_weights_the_viscous_operator_by_theta_on_a_shear_slab() -> Result<()> {
+        let Some(g) = Gpu::new(0).ok() else { return Ok(()) };
+        let hm = shear_slab(SHEAR_N, SHEAR_H);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let cn = crate::timescheme::DdtScheme::CrankNicolson(0.5);
+        let mut mom = Momentum::new(&g, &m, shear_controls(cn), BuoyancyCoeffs::default())?;
+        let (mut u, phi, nut, s) = shear_fields(&g, &hm, &m)?;
+        let fldk = FieldKernels::new(&g)?;
+        for _ in 0..10 {
+            field_ops::advance_time_levels_vector(&g, &fldk, &mut u)?;
+            mom.solve(&g, &mut u, &phi, &nut)?;
+        }
+
+        let l = f64::from(SHEAR_N as Scalar * SHEAR_H);
+        let h = f64::from(SHEAR_H);
+        let theta = std::f64::consts::PI * h / l;
+        let kappa = (2.0 - 2.0 * theta.cos()) / (h * h);
+        let mu = f64::from(SHEAR_NU) * kappa * f64::from(SHEAR_DT);
+        let crank = ((1.0 - 0.5 * mu) / (1.0 + 0.5 * mu)).powi(10);
+        let euler = (1.0 / (1.0 + mu)).powi(10);
+        if !cfg!(feature = "single") {
+            for (got, want, what) in [
+                (kappa, 9.8493275238897819, "kappa"),
+                (mu, 0.049246637619448912, "mu"),
+                (crank, 0.61105644596444753, "CN decay"),
+                (euler, 0.61833543932214663, "Euler decay"),
+            ] {
+                assert!((got - want).abs() < 1e-12, "{what}: {got} against the supervisor's {want}");
+            }
+        }
+        assert!((crank - euler).abs() > 1.0e6 * 1.0e-9, "CN {crank} and Euler {euler} do not separate");
+
+        let got = g.download(&u.f)?;
+        for (i, v) in got.iter().take(SHEAR_N).enumerate() {
+            let want = crank * s[i];
+            let y = f64::from(v.y);
+            assert!(
+                (y - want).abs() < crate::precision::roundoff_tol(1e-9) * (1.0 + want.abs()),
+                "cell {i}: U_y = {y}, the CN decay {crank} says {want} (Euler says {})",
+                euler * s[i]
+            );
+            for (c, w) in [("x", v.x), ("z", v.z)] {
+                assert!(
+                    f64::from(w).abs() <= crate::precision::roundoff_tol(1e-12),
+                    "cell {i}: U_{c} = {w} left zero"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A route that is never asked to solve: the refusal under test is made
+    /// before any component system is handed to it.
+    struct NeverRouted;
+
+    impl ComponentRoute for NeverRouted {
+        fn solve_component(
+            &mut self,
+            _: &Gpu,
+            _: &mut DevBuf<Scalar>,
+            _: &GpuLduMatrix,
+            _: &GpuMesh,
+            _: &SolverControls,
+        ) -> Result<SolverPerformance> {
+            unreachable!()
+        }
+    }
+
+    /// **T20-TS-02 (T-M2).** What a `CrankNicolson` momentum equation cannot
+    /// theta-weight is refused by name at the solve (SPEC-LIT 13.1): a
+    /// relaxation factor other than 1 set after construction, and a routed
+    /// component solve. The refusal is CN-only: Euler at 0.7 still solves.
+    #[test]
+    fn crank_nicolson_on_momentum_refuses_what_it_cannot_weight() -> Result<()> {
+        let Some(g) = Gpu::new(0).ok() else { return Ok(()) };
+        let hm = shear_slab(SHEAR_N, SHEAR_H);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let cn = crate::timescheme::DdtScheme::CrankNicolson(0.5);
+        let (mut u, phi, nut, _) = shear_fields(&g, &hm, &m)?;
+
+        // (a) a relaxation factor of 0.7, at the solve and at the assembly.
+        let mut mom = Momentum::new(&g, &m, shear_controls(cn), BuoyancyCoeffs::default())?;
+        mom.set_relaxation(0.7)?;
+        let e1 = mom.solve(&g, &mut u, &phi, &nut).expect_err("CN at 0.7 must be refused").to_string();
+        let e2 = mom.assemble_only(&g, &u, &phi, &nut).expect_err("and so must its assembly").to_string();
+        for e in [&e1, &e2] {
+            println!("{e}");
+            assert!(e.contains("CrankNicolson") && e.contains("0.7") && e.contains("13.1"), "{e}");
+            assert!(!e.contains("  "), "double space in: {e}");
+        }
+
+        // (b) a routed (decomposed) component solve.
+        let mut mom = Momentum::new(&g, &m, shear_controls(cn), BuoyancyCoeffs::default())?;
+        mom.set_route(Some(Box::new(NeverRouted)));
+        let e = mom.solve(&g, &mut u, &phi, &nut).expect_err("a routed CN solve must be refused").to_string();
+        println!("{e}");
+        assert!(e.starts_with("distflow: ") && e.contains("CrankNicolson"), "{e}");
+        assert!(!e.contains("  "), "double space in: {e}");
+
+        // (c) control: the refusal is CN-only.
+        let eu = crate::timescheme::DdtScheme::Euler;
+        let mut mom = Momentum::new(&g, &m, shear_controls(eu), BuoyancyCoeffs::default())?;
+        mom.set_relaxation(0.7)?;
+        mom.solve(&g, &mut u, &phi, &nut).expect("Euler at 0.7 solves");
+        Ok(())
     }
 }

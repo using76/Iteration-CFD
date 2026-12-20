@@ -17,9 +17,18 @@
 //!     *Flow Turbul. Combust.* 62 (1999) 183-200, and Deardorff,
 //!     *Boundary-Layer Meteorol.* 18 (1980) 495-527 - the three models these
 //!     widths feed; the models themselves are in `src/models/les.rs`
+//!   Vreman, *Phys. Fluids* 16 (2004) 3670-3681, and Nicoud, Baya Toda,
+//!     Cabrit, Bose & Lee, *Phys. Fluids* 23 (2011) 085106 (Sigma) - the two
+//!     algebraic models whose kernels are in `cuda/les_sgs.cu`, launched
+//!     here, with their f64 host twin in [`twin`]; both cited, not read, as
+//!     SPEC-LIT §162 states them
+//!   Yoshizawa, *Phys. Fluids* 29 (1986) 2152-2164, and Fureby, Tabor,
+//!     Weller & Gosman, *Phys. Fluids* 9 (1997) 1416-1429 - kEqn, whose
+//!     `nu_t` and source kernels are in the same unit and launched here for
+//!     `src/models/les_keqn.rs`; both cited, not read (SPEC-LIT §162.4)
 //!   Tucker, *Applied Mathematical Modelling* 22 (1998) 293-305 - the wall
 //!     distance van Driest damping needs
-//!   ofgpu `SPEC-LIT.md` §16 and §6.5
+//!   ofgpu `SPEC-LIT.md` §16, §6.5 and §162
 //! No GPL-licensed source was consulted.
 //!
 //! # Why the filter width is its own object
@@ -490,6 +499,306 @@ pub fn nut_deardorff(
             .launch(cfg_for(n))?;
     }
     Ok(())
+}
+
+// ==========================================================================
+//  Vreman and Sigma - SPEC-LIT §162, `cuda/les_sgs.cu`
+// ==========================================================================
+
+/// Every entry point in `cuda/les_sgs.cu`, resolved once.
+///
+/// A unit of its own, so `cuda/les.cu`'s CUBIN - and every existing LES
+/// kernel's SASS - is untouched by the two models it holds (SPEC-LIT §162).
+/// [`crate::models::Les`] resolves it only when the case names one of them.
+pub struct LesSgsKernels {
+    nut_vreman: CudaFunction,
+    nut_sigma: CudaFunction,
+    /// kEqn's `nu_t` and linearised sources (SPEC-LIT §162.4,
+    /// [`crate::models::LesKEqn`]).
+    nut_keqn: CudaFunction,
+    keqn_sources: CudaFunction,
+}
+
+impl LesSgsKernels {
+    pub fn new(gpu: &Gpu) -> Result<Self> {
+        let k = KernelSet::new(gpu, crate::kernels::LES_SGS)?;
+        Ok(Self {
+            nut_vreman: k.func("lesNutVreman")?,
+            nut_sigma: k.func("lesNutSigma")?,
+            nut_keqn: k.func("lesKEqnNut")?,
+            keqn_sources: k.func("lesKEqnSources")?,
+        })
+    }
+}
+
+/// The shared launch of the two `nu_t` kernels: one thread per cell, the
+/// same argument list.
+#[allow(clippy::too_many_arguments)]
+fn launch_sgs_nut(
+    gpu: &Gpu,
+    f: &CudaFunction,
+    nut: &mut DevBuf<Scalar>,
+    grad_u: &DevBuf<Tensor>,
+    delta: &DevBuf<Scalar>,
+    c: Scalar,
+    nut_max: Scalar,
+    n: usize,
+) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    expect_len(nut, n, "nut")?;
+    expect_len(grad_u, n, "grad U")?;
+    expect_len(delta, n, "delta")?;
+
+    let nl = n as Label;
+    let f = f.clone();
+    unsafe {
+        gpu.stream()
+            .launch_builder(&f)
+            .arg(nut)
+            .arg(grad_u)
+            .arg(delta)
+            .arg(&c)
+            .arg(&nut_max)
+            .arg(&nl)
+            .launch(cfg_for(n))?;
+    }
+    Ok(())
+}
+
+/// `nu_t = c Delta² sqrt(B/aa)` - Vreman (2004), SPEC-LIT §162.1.
+#[allow(clippy::too_many_arguments)]
+pub fn nut_vreman(
+    gpu: &Gpu,
+    k: &LesSgsKernels,
+    nut: &mut DevBuf<Scalar>,
+    grad_u: &DevBuf<Tensor>,
+    delta: &DevBuf<Scalar>,
+    cv: Scalar,
+    nut_max: Scalar,
+    n: usize,
+) -> Result<()> {
+    launch_sgs_nut(gpu, &k.nut_vreman, nut, grad_u, delta, cv, nut_max, n)
+}
+
+/// `nu_t = (C_sigma Delta)² D` - Nicoud et al. (2011), SPEC-LIT §162.2.
+#[allow(clippy::too_many_arguments)]
+pub fn nut_sigma(
+    gpu: &Gpu,
+    k: &LesSgsKernels,
+    nut: &mut DevBuf<Scalar>,
+    grad_u: &DevBuf<Tensor>,
+    delta: &DevBuf<Scalar>,
+    csigma: Scalar,
+    nut_max: Scalar,
+    n: usize,
+) -> Result<()> {
+    launch_sgs_nut(gpu, &k.nut_sigma, nut, grad_u, delta, csigma, nut_max, n)
+}
+
+/// `nu_t = min(C_k Delta sqrt(max(k, 0)), nutMax)` - kEqn, SPEC-LIT (162.6).
+#[allow(clippy::too_many_arguments)]
+pub fn nut_keqn(
+    gpu: &Gpu,
+    kern: &LesSgsKernels,
+    nut: &mut DevBuf<Scalar>,
+    k: &DevBuf<Scalar>,
+    delta: &DevBuf<Scalar>,
+    ck: Scalar,
+    nut_max: Scalar,
+    n: usize,
+) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    expect_len(nut, n, "nut")?;
+    expect_len(k, n, "k")?;
+    expect_len(delta, n, "delta")?;
+
+    let nl = n as Label;
+    let f = kern.nut_keqn.clone();
+    unsafe {
+        gpu.stream()
+            .launch_builder(&f)
+            .arg(nut)
+            .arg(k)
+            .arg(delta)
+            .arg(&ck)
+            .arg(&nut_max)
+            .arg(&nl)
+            .launch(cfg_for(n))?;
+    }
+    Ok(())
+}
+
+/// kEqn's linearised sources - SPEC-LIT (162.7)-(162.8): the Patankar sink
+/// `sp = C_e sqrt(max(k, 0))/Delta` (0 where `Delta <= 0`) and
+/// `susp = (2/3) div u`, for `fvm_sp` and `fvm_susp`.
+#[allow(clippy::too_many_arguments)]
+pub fn keqn_k_sources(
+    gpu: &Gpu,
+    kern: &LesSgsKernels,
+    sp: &mut DevBuf<Scalar>,
+    susp: &mut DevBuf<Scalar>,
+    k: &DevBuf<Scalar>,
+    delta: &DevBuf<Scalar>,
+    div_u: &DevBuf<Scalar>,
+    ce: Scalar,
+    n: usize,
+) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    expect_len(sp, n, "sp")?;
+    expect_len(susp, n, "susp")?;
+    expect_len(k, n, "k")?;
+    expect_len(delta, n, "delta")?;
+    expect_len(div_u, n, "div u")?;
+
+    let nl = n as Label;
+    let f = kern.keqn_sources.clone();
+    unsafe {
+        gpu.stream()
+            .launch_builder(&f)
+            .arg(sp)
+            .arg(susp)
+            .arg(k)
+            .arg(delta)
+            .arg(div_u)
+            .arg(&ce)
+            .arg(&nl)
+            .launch(cfg_for(n))?;
+    }
+    Ok(())
+}
+
+/// The f64 host twin of `cuda/les_sgs.cu` - SPEC-LIT §162.3 - in both builds.
+///
+/// Device layout, `t[i][j] = dU_j/dx_i`. Vreman is the kernel's expression
+/// in the kernel's order. Sigma is NOT the kernel's closed form: its singular
+/// values come from a one-sided (Hestenes) Jacobi SVD of `t` itself, never
+/// through `tᵀt`, so a small singular value keeps its accuracy and the twin
+/// is independent of the arithmetic it checks.
+pub mod twin {
+    /// A velocity gradient in device layout.
+    pub type T3 = [[f64; 3]; 3];
+
+    /// `sqrt(sum_ij t_ij²)`.
+    pub fn frob(t: &T3) -> f64 {
+        t.iter().flatten().map(|v| v * v).sum::<f64>().sqrt()
+    }
+
+    /// `G = tᵀ t` as (xx, xy, xz, yy, yz, zz), the kernel's order.
+    fn gram(t: &T3) -> [f64; 6] {
+        let g = |i: usize, j: usize| t[0][i] * t[0][j] + t[1][i] * t[1][j] + t[2][i] * t[2][j];
+        [g(0, 0), g(0, 1), g(0, 2), g(1, 1), g(1, 2), g(2, 2)]
+    }
+
+    /// Vreman's `B` and `aa` (SPEC-LIT 162.1).
+    fn vreman_b_aa(t: &T3) -> (f64, f64) {
+        let aa = t.iter().flatten().map(|v| v * v).sum::<f64>();
+        let [xx, xy, xz, yy, yz, zz] = gram(t);
+        let b = xx * yy - xy * xy + xx * zz - xz * xz + yy * zz - yz * yz;
+        (b, aa)
+    }
+
+    /// `B/aa²`, scale-free: how far a tensor is from Vreman's `B = 0`
+    /// classes, where `B` is a difference of rounded products.
+    pub fn vreman_b_over_aa2(t: &T3) -> f64 {
+        let (b, aa) = vreman_b_aa(t);
+        if aa > 0.0 {
+            b / (aa * aa)
+        } else {
+            0.0
+        }
+    }
+
+    /// `nu_t = c Delta² sqrt(B/aa)`, zero unless `aa > 0` and `B > 0`; no cap.
+    pub fn vreman(c: f64, delta: f64, t: &T3) -> f64 {
+        let (b, aa) = vreman_b_aa(t);
+        if !(aa > 0.0 && b > 0.0) {
+            return 0.0;
+        }
+        c * (delta * delta) * (b / aa).sqrt()
+    }
+
+    /// The singular values of `t`, descending: one-sided Jacobi rotations of
+    /// its columns until every pair is orthogonal to 1e-15 relative; the
+    /// singular values are then the column norms.
+    pub fn singular_values(t: &T3) -> [f64; 3] {
+        let mut a = *t;
+        for _sweep in 0..60 {
+            let mut rotated = false;
+            for (p, q) in [(0, 1), (0, 2), (1, 2)] {
+                let (mut alpha, mut beta, mut gamma) = (0.0, 0.0, 0.0);
+                for row in &a {
+                    alpha += row[p] * row[p];
+                    beta += row[q] * row[q];
+                    gamma += row[p] * row[q];
+                }
+                if gamma == 0.0 || gamma.abs() <= 1e-15 * (alpha * beta).sqrt() {
+                    continue;
+                }
+                rotated = true;
+                let zeta = (beta - alpha) / (2.0 * gamma);
+                let tan = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
+                let cos = 1.0 / (1.0 + tan * tan).sqrt();
+                let sin = cos * tan;
+                for row in a.iter_mut() {
+                    let (ap, aq) = (row[p], row[q]);
+                    row[p] = cos * ap - sin * aq;
+                    row[q] = sin * ap + cos * aq;
+                }
+            }
+            if !rotated {
+                break;
+            }
+        }
+        let norm = |j: usize| (a[0][j] * a[0][j] + a[1][j] * a[1][j] + a[2][j] * a[2][j]).sqrt();
+        let mut s = [norm(0), norm(1), norm(2)];
+        s.sort_by(|x, y| y.total_cmp(x));
+        s
+    }
+
+    /// `nu_t = (C_sigma Delta)² sigma3 (sigma1 - sigma2)(sigma2 - sigma3)/sigma1²`
+    /// (SPEC-LIT 162.2) on the SVD's singular values; no cap.
+    pub fn sigma(c: f64, delta: f64, t: &T3) -> f64 {
+        let [s1, s2, s3] = singular_values(t);
+        if !(s1 > 0.0) {
+            return 0.0;
+        }
+        let d = (s3 * (s1 - s2) * (s2 - s3) / (s1 * s1)).max(0.0);
+        (c * delta) * (c * delta) * d
+    }
+
+    /// `(C_s Delta)² sqrt(2 S:S)`, `S = symm(t)` - Smagorinsky, for T-A3's
+    /// near-wall comparison.
+    pub fn smagorinsky(cs: f64, delta: f64, t: &T3) -> f64 {
+        let mut ss = 0.0;
+        for i in 0..3 {
+            for j in 0..3 {
+                let s = 0.5 * (t[i][j] + t[j][i]);
+                ss += s * s;
+            }
+        }
+        (cs * delta) * (cs * delta) * (2.0 * ss).sqrt()
+    }
+
+    /// kEqn's `nu_t = C_k Delta sqrt(max(k, 0))` (SPEC-LIT §162.4, (162.6)); no cap.
+    pub fn keqn_nut(ck: f64, delta: f64, k: f64) -> f64 {
+        ck * delta * k.max(0.0).sqrt()
+    }
+
+    /// kEqn's implicit sink `sp = C_e sqrt(max(k, 0))/Delta`, zero where
+    /// `Delta <= 0` (SPEC-LIT §162.4, (162.7)).
+    pub fn keqn_sp(ce: f64, delta: f64, k: f64) -> f64 {
+        if delta > 0.0 {
+            ce * k.max(0.0).sqrt() / delta
+        } else {
+            0.0
+        }
+    }
 }
 
 // ==========================================================================
@@ -1270,5 +1579,452 @@ mod tests {
         for want in ["maxDeltaxyz", "Scotti", "vanDriest", "smooth"] {
             assert!(s.contains(want), "{s} does not mention {want}");
         }
+    }
+}
+
+// ==========================================================================
+//  Tests - Vreman and Sigma (T20-TRB-04a, SPEC-LIT §162.3)
+// ==========================================================================
+
+#[cfg(test)]
+mod sgs_tests {
+    use super::twin::{self, T3};
+    use super::*;
+    use crate::mesh::HostMesh;
+
+    /// A small LCG on [-1, 1): the tensors are fixed by the seed.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        }
+        fn tensor(&mut self) -> T3 {
+            let mut t = [[0.0; 3]; 3];
+            for row in t.iter_mut() {
+                for v in row.iter_mut() {
+                    *v = 3.0 * self.next();
+                }
+            }
+            t
+        }
+    }
+
+    fn diag(a: f64, b: f64, c: f64) -> T3 {
+        [[a, 0.0, 0.0], [0.0, b, 0.0], [0.0, 0.0, c]]
+    }
+
+    fn det(t: &T3) -> f64 {
+        t[0][0] * (t[1][1] * t[2][2] - t[1][2] * t[2][1])
+            - t[0][1] * (t[1][0] * t[2][2] - t[1][2] * t[2][0])
+            + t[0][2] * (t[1][0] * t[2][1] - t[1][1] * t[2][0])
+    }
+
+    fn close(what: &str, got: f64, want: f64) {
+        assert!(want != 0.0, "{what}: the closed form is zero");
+        let r = (got - want).abs() / want.abs();
+        assert!(r <= 1e-14, "{what}: twin {got:e}, closed form {want:e}, rel {r:e}");
+    }
+
+    /// T-A2: the twin against the papers' closed forms and zero-nu_t classes,
+    /// and the SVD against two invariants it never reads. f64 in both builds.
+    #[test]
+    fn the_twin_has_the_published_closed_forms() {
+        let (d, c, cs) = (0.25_f64, 0.07_f64, 1.35_f64);
+        let kv = c * d * d;
+        let ks = (cs * d) * (cs * d);
+
+        // (a) diag(3, -1, -2): a²b² + a²c² + b²c² = 49, aa = 14; sigma 3, 2, 1.
+        let t = diag(3.0, -1.0, -2.0);
+        close("(a) Vreman", twin::vreman(c, d, &t), kv * (49.0_f64 / 14.0).sqrt());
+        close("(a) Sigma", twin::sigma(cs, d, &t), ks * 1.0 * (3.0 - 2.0) * (2.0 - 1.0) / 9.0);
+
+        // (b) a pure shear: G has rank one, so B = 0 exactly.
+        let s = 4.0;
+        let mut t = [[0.0; 3]; 3];
+        t[1][0] = s;
+        assert_eq!(twin::vreman(c, d, &t), 0.0, "(b) Vreman in a pure shear");
+        assert!(twin::sigma(cs, d, &t) <= 1e-14 * ks * s, "(b) Sigma {:e}", twin::sigma(cs, d, &t));
+
+        // (c) solid rotation, Omega = 2.
+        let mut t = [[0.0; 3]; 3];
+        t[0][1] = 2.0;
+        t[1][0] = -2.0;
+        close("(c) Vreman", twin::vreman(c, d, &t), kv * 2.0 / 2.0_f64.sqrt());
+        assert!(twin::sigma(cs, d, &t) <= 1e-14 * ks * 2.0, "(c) Sigma {:e}", twin::sigma(cs, d, &t));
+
+        // (d) axisymmetric strain diag(2a, -a, -a).
+        let a = 1.5;
+        let t = diag(2.0 * a, -a, -a);
+        close("(d) Vreman", twin::vreman(c, d, &t), kv * a * 1.5_f64.sqrt());
+        assert!(twin::sigma(cs, d, &t) <= 1e-14 * ks * 2.0 * a, "(d) Sigma {:e}", twin::sigma(cs, d, &t));
+
+        // (e) isotropic expansion diag(a, a, a).
+        let a = 0.7;
+        let t = diag(a, a, a);
+        close("(e) Vreman", twin::vreman(c, d, &t), kv * a);
+        assert!(twin::sigma(cs, d, &t) <= 1e-14 * ks * a, "(e) Sigma {:e}", twin::sigma(cs, d, &t));
+
+        // Any two-dimensional tensor: sigma3 = 0, so D = 0.
+        let mut g = Lcg(0x5eed_2011);
+        for i in 0..50 {
+            let mut t = g.tensor();
+            for j in 0..3 {
+                t[2][j] = 0.0;
+                t[j][2] = 0.0;
+            }
+            let s1 = twin::singular_values(&t)[0];
+            let v = twin::sigma(cs, d, &t);
+            assert!(v <= 1e-14 * ks * s1, "2-D draw {i}: Sigma {v:e}, sigma1 {s1:e}");
+        }
+
+        // The SVD: sigma1 sigma2 sigma3 = |det t| and the sum of sigma² = frob².
+        let mut worst = (0.0_f64, 0.0_f64);
+        for i in 0..200 {
+            let t = g.tensor();
+            let sv = twin::singular_values(&t);
+            assert!(sv[0] >= sv[1] && sv[1] >= sv[2] && sv[2] >= 0.0, "draw {i}: {sv:?}");
+            let dd = det(&t).abs();
+            let rp = (sv[0] * sv[1] * sv[2] - dd).abs() / dd;
+            let f2 = twin::frob(&t).powi(2);
+            let rs = (sv.iter().map(|v| v * v).sum::<f64>() - f2).abs() / f2;
+            assert!(rp <= 1e-13 && rs <= 1e-13, "draw {i}: |det| rel {rp:e}, frob² rel {rs:e}");
+            worst = (worst.0.max(rp), worst.1.max(rs));
+        }
+        println!("T-A2: SVD worst |det| rel {:.3e}, frob² rel {:.3e}", worst.0, worst.1);
+    }
+
+    /// The near-wall field of T-A3 in device layout at x = 0.3, z = 0.2: no
+    /// slip, divergence-free.
+    fn near_wall(y: f64) -> T3 {
+        let (a1, a2, a3, c1, c2, c3) = (1.3, -0.7, 0.4, 0.9, 0.5, -0.6);
+        let (x, z) = (0.3, 0.2);
+        let mut t = [[0.0; 3]; 3];
+        t[1][0] = a1 + 2.0 * a2 * y + a3 * x;
+        t[0][0] = a3 * y;
+        t[1][1] = -(a3 + c3) * y;
+        t[1][2] = c1 + 2.0 * c2 * y + c3 * z;
+        t[2][2] = c3 * y;
+        t
+    }
+
+    /// T-A3: the near-wall orders Nicoud et al. (2011) tabulate - Smagorinsky
+    /// O(1), Vreman O(y), Sigma O(y³) - as log-log slopes of the twin.
+    #[test]
+    fn the_twin_reproduces_the_near_wall_orders_of_nicoud_2011() {
+        let d = 0.25;
+        let slope = |f: &dyn Fn(f64) -> f64, y0: f64, y1: f64| (f(y0) / f(y1)).log10() / (y0 / y1).log10();
+        let smag = |y: f64| twin::smagorinsky(0.168, d, &near_wall(y));
+        let vrem = |y: f64| twin::vreman(0.07, d, &near_wall(y));
+        let sigm = |y: f64| twin::sigma(1.35, d, &near_wall(y));
+
+        let s_smag = slope(&smag, 1e-2, 1e-3);
+        let s_vrem = slope(&vrem, 1e-2, 1e-3);
+        let s_sigm = slope(&sigm, 1e-2, 1e-3);
+        let s_sigm_deep = slope(&sigm, 1e-3, 1e-4);
+        println!(
+            "T-A3: slopes Smagorinsky {s_smag:.5}, Vreman {s_vrem:.5}, Sigma {s_sigm:.5} \
+             (1e-2..1e-3), Sigma {s_sigm_deep:.5} (1e-3..1e-4)"
+        );
+        assert!((s_smag - 0.0).abs() <= 0.02, "Smagorinsky slope {s_smag}");
+        assert!((s_vrem - 1.0).abs() <= 0.02, "Vreman slope {s_vrem}");
+        assert!((s_sigm - 3.0).abs() <= 0.02, "Sigma slope {s_sigm}");
+        assert!((s_sigm_deep - 3.0).abs() <= 0.02, "Sigma slope (1e-3..1e-4) {s_sigm_deep}");
+    }
+
+    /// A unit block, `n` cells per axis, `y` graded `ey`:1, every patch a
+    /// plain `patch` - no `empty` pair to bias the gradient.
+    fn plain_block(n: [usize; 3], ey: Scalar) -> Result<HostMesh> {
+        use crate::blockgen::{build_mesh, BlockSpec, GradedAxis};
+        let ax = |n: usize, e: Scalar| GradedAxis { lo: 0.0, hi: 1.0, n, expansion: e, two_sided: false };
+        build_mesh(&BlockSpec {
+            x: ax(n[0], 1.0),
+            y: ax(n[1], ey),
+            z: ax(n[2], 1.0),
+            patch_type: ["patch", "patch", "patch", "patch", "patch", "patch"].map(String::from),
+            ..Default::default()
+        })
+    }
+
+    fn u_of(p: Vec3) -> Vec3 {
+        let (x, y, z) = (p.x, p.y, p.z);
+        Vec3::new(
+            (2.0 * x + y).sin() * z + y * y,
+            (x - 3.0 * z).cos() + x * y,
+            x * (0.3 * y).exp() - z * z,
+        )
+    }
+
+    fn g64(t: &Tensor) -> T3 {
+        let f = f64::from;
+        [
+            [f(t.xx), f(t.xy), f(t.xz)],
+            [f(t.yx), f(t.yy), f(t.yz)],
+            [f(t.zx), f(t.zy), f(t.zz)],
+        ]
+    }
+
+    type Launcher = fn(
+        &Gpu,
+        &LesSgsKernels,
+        &mut DevBuf<Scalar>,
+        &DevBuf<Tensor>,
+        &DevBuf<Scalar>,
+        Scalar,
+        Scalar,
+        usize,
+    ) -> Result<()>;
+
+    /// Sigma's conditioning for T-A4's tight tier, from the SVD twin:
+    /// `[K, k3, k12, k23]` with `k3 = (s1/s3)²`, `k12 = s1²/(s1² - s2²)`,
+    /// `k23 = s1²/(s2² - s3²)` and `K = k3 + k12² + k23²` (SPEC-LIT 162.3).
+    /// A zero denominator gives an infinite or NaN `K`, which never passes
+    /// `K <= 300`.
+    fn sigma_conditioning(sv: &[f64; 3]) -> [f64; 4] {
+        let (a, b, c) = (sv[0] * sv[0], sv[1] * sv[1], sv[2] * sv[2]);
+        let k3 = a / c;
+        let k12 = a / (a - b);
+        let k23 = a / (b - c);
+        [k3 + k12 * k12 + k23 * k23, k3, k12, k23]
+    }
+
+    /// T-A4: the two kernels against the f64 twin (an SVD for Sigma), cell by
+    /// cell, on three meshes - tight where the twin is well conditioned
+    /// (Vreman `B/aa² >= 1e-4`, Sigma `K <= 300`; asserted in f64), at
+    /// SPEC-LIT 162.2's sqrt(eps) floor everywhere - plus a clipping cap and
+    /// a second launch bit for bit.
+    #[test]
+    fn the_vreman_and_sigma_kernels_match_the_twin() -> Result<()> {
+        let Ok(gpu) = Gpu::new(0) else {
+            return Ok(());
+        };
+        let kern = LesSgsKernels::new(&gpu)?;
+        let fv = crate::fv::FvKernels::new(&gpu)?;
+        let co = crate::models::les::LesCoeffs::default();
+        let tol = crate::precision::roundoff_tol(1e-12);
+        let floor = if cfg!(feature = "single") { 3e-3 } else { 1e-6 };
+        let meshes = [
+            ("4^3 block", plain_block([4, 4, 4], 1.0)?),
+            ("jittered 8^3", crate::solid::prototype::jittered_block(8, 0.25)?),
+            ("graded 20:1 in y", plain_block([5, 12, 4], 20.0)?),
+        ];
+        let models: [(&str, Scalar, Launcher); 2] =
+            [("Vreman", co.cv, nut_vreman), ("Sigma", co.csigma, nut_sigma)];
+
+        for (name, hm) in &meshes {
+            let mesh = GpuMesh::upload(&gpu, hm)?;
+            let n = hm.n_cells;
+            let mut u = crate::field::GpuVectorField::zeros(&gpu, &mesh, "U")?;
+            gpu.write(&mut u.f, &hm.c[..n].iter().map(|&p| u_of(p)).collect::<Vec<_>>())?;
+            gpu.write(&mut u.bf, &hm.b_cf.iter().map(|&p| u_of(p)).collect::<Vec<_>>())?;
+            let mut grad_u: DevBuf<Tensor> = gpu.zeros(n)?;
+            crate::fv::fvc_grad_vector(&gpu, &fv, &mut grad_u, &u, &mesh)?;
+            let delta = LesDelta::new(&gpu, &mesh, DeltaSpec::default())?;
+            gpu.sync()?;
+            let hg = gpu.download(&grad_u)?;
+            let hd = gpu.download(delta.delta())?;
+
+            for (model, c, launch) in models {
+                let run = |nut_max: Scalar| -> Result<Vec<Scalar>> {
+                    let mut nut: DevBuf<Scalar> = gpu.zeros(n)?;
+                    launch(&gpu, &kern, &mut nut, &grad_u, delta.delta(), c, nut_max, n)?;
+                    gpu.sync()?;
+                    gpu.download(&nut)
+                };
+                let free = run(1e30 as Scalar)?;
+                let c64 = f64::from(c);
+                let c_eff = if model == "Vreman" { c64 } else { c64 * c64 };
+
+                let (mut well, mut worst_tight, mut worst_floor) = (0usize, 0.0_f64, 0.0_f64);
+                let mut tight_missed = 0usize;
+                for i in 0..n {
+                    let t = g64(&hg[i]);
+                    let dl = f64::from(hd[i]);
+                    let (want, conditioned) = if model == "Vreman" {
+                        (twin::vreman(c64, dl, &t), twin::vreman_b_over_aa2(&t) >= 1e-4)
+                    } else {
+                        let sv = twin::singular_values(&t);
+                        // NaN or infinite K is not well conditioned.
+                        (twin::sigma(c64, dl, &t), sigma_conditioning(&sv)[0] <= 300.0)
+                    };
+                    let err = (f64::from(free[i]) - want).abs();
+                    if conditioned {
+                        well += 1;
+                        let r = err / (tol * want);
+                        worst_tight = worst_tight.max(r);
+                        if !(r <= 1.0) {
+                            tight_missed += 1;
+                            println!(
+                                "T-A4 MISSED {name} {model} cell {i}: device {:e}, twin {want:e}, \
+                                 |d|/(tol v) {r:.3e}, {}",
+                                free[i],
+                                if model == "Vreman" {
+                                    format!("B/aa² {:.3e}", twin::vreman_b_over_aa2(&t))
+                                } else {
+                                    let [k, k3, k12, k23] =
+                                        sigma_conditioning(&twin::singular_values(&t));
+                                    format!("K {k:.3e}, k3 {k3:.3e}, k12 {k12:.3e}, k23 {k23:.3e}")
+                                }
+                            );
+                        }
+                    }
+                    let r = err / (floor * c_eff * dl * dl * twin::frob(&t));
+                    worst_floor = worst_floor.max(r);
+                    assert!(r <= 1.0, "{name} {model} cell {i}: floor ratio {r:e}");
+                }
+                let share = well as f64 / n as f64;
+                println!(
+                    "T-A4 {name} {model}: well conditioned {well}/{n}, worst tight |d|/(tol v) \
+                     {worst_tight:.3e} (tol {tol:e}), worst floor |d|/(F c Delta² |T|) \
+                     {worst_floor:.3e} (F {floor:e})"
+                );
+                assert!(share >= 0.5, "{name} {model}: only {well}/{n} cells well conditioned");
+                if tight_missed > 0 {
+                    println!(
+                        "T-A4 MISSED {name} {model}: the tight tier missed in {tight_missed}/{well} \
+                         well-conditioned cells, worst {worst_tight:.3e} (gate 1)"
+                    );
+                }
+                // The tight tier is asserted in f64; under single it is
+                // printed only (SPEC-LIT 162.3: the f32 closed form).
+                if !cfg!(feature = "single") {
+                    assert_eq!(
+                        tight_missed, 0,
+                        "{name} {model}: the tight tier missed in {tight_missed}/{well} cells"
+                    );
+                }
+
+                // A cap at the 70th percentile clips the top 30 %.
+                let mut sorted = free.clone();
+                sorted.sort_by(|a, b| a.total_cmp(b));
+                let cap = sorted[(7 * n) / 10];
+                let clipped = run(cap)?;
+                let mut n_clip = 0usize;
+                for i in 0..n {
+                    assert!(clipped[i] <= cap, "{name} {model} cell {i} above the cap");
+                    if free[i] >= cap {
+                        assert_eq!(clipped[i], cap);
+                        n_clip += 1;
+                    } else {
+                        assert_eq!(clipped[i].to_bits(), free[i].to_bits());
+                    }
+                }
+                assert!(n_clip * 10 >= n, "{name} {model}: the cap clipped {n_clip}/{n}");
+                let again = run(cap)?;
+                assert!(
+                    again.iter().zip(&clipped).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "{name} {model}: a second launch is not bitwise the first"
+                );
+                println!("T-A4 {name} {model}: cap clipped {n_clip}/{n}, rerun bitwise");
+            }
+        }
+        Ok(())
+    }
+
+    /// The relative difference of a device value from the twin's, with a
+    /// zero twin value asking for an exact zero.
+    fn rel(dev: Scalar, want: f64) -> f64 {
+        let d = (f64::from(dev) - want).abs();
+        if want == 0.0 {
+            if d == 0.0 {
+                0.0
+            } else {
+                f64::INFINITY
+            }
+        } else {
+            d / want.abs()
+        }
+    }
+
+    /// T-B2 (T20-TRB-04b, SPEC-LIT 162.5): kEqn's two kernels against the
+    /// f64 twin on T-A4's three meshes - `k = 0.01 (1.5 + sin(5x + 3y + z))`
+    /// with every 7th cell at -1e-6, `div u` from a non-conservative face
+    /// flux - cell by cell within `roundoff_tol(1e-13)` relative, and a
+    /// second launch bit for bit.
+    #[test]
+    fn the_keqn_kernels_match_the_twin() -> Result<()> {
+        let Ok(gpu) = Gpu::new(0) else {
+            return Ok(());
+        };
+        let kern = LesSgsKernels::new(&gpu)?;
+        let fv = crate::fv::FvKernels::new(&gpu)?;
+        let co = crate::models::les::LesCoeffs::default();
+        let (ck, ce) = (f64::from(co.ck), f64::from(co.ce));
+        let tol = crate::precision::roundoff_tol(1e-13);
+        let meshes = [
+            ("4^3 block", plain_block([4, 4, 4], 1.0)?),
+            ("jittered 8^3", crate::solid::prototype::jittered_block(8, 0.25)?),
+            ("graded 20:1 in y", plain_block([5, 12, 4], 20.0)?),
+        ];
+        for (name, hm) in &meshes {
+            let mesh = GpuMesh::upload(&gpu, hm)?;
+            let n = hm.n_cells;
+            let hk: Vec<Scalar> = (0..n)
+                .map(|i| {
+                    let p = hm.c[i];
+                    if i % 7 == 0 {
+                        -1e-6
+                    } else {
+                        0.01 * (1.5 + (5.0 * p.x + 3.0 * p.y + p.z).sin())
+                    }
+                })
+                .collect();
+            let k = gpu.upload(&hk)?;
+            // A face flux no velocity field produced: div u is non-zero.
+            let mut phi = crate::field::GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi")?;
+            let fi: Vec<Scalar> = (0..hm.n_internal_faces)
+                .map(|f| 1e-3 * (1.0 + 0.37 * (f % 11) as Scalar))
+                .collect();
+            let fb: Vec<Scalar> =
+                (0..hm.n_boundary_faces).map(|f| -2e-4 * (f % 5) as Scalar).collect();
+            gpu.write(&mut phi.f, &fi)?;
+            gpu.write(&mut phi.bf, &fb)?;
+            let mut div_u: DevBuf<Scalar> = gpu.zeros(n)?;
+            crate::fv::fvc_div_surface(&gpu, &fv, &mut div_u, &phi, &mesh)?;
+            let delta = LesDelta::new(&gpu, &mesh, DeltaSpec::default())?;
+            gpu.sync()?;
+            let hd = gpu.download(delta.delta())?;
+            let hdiv = gpu.download(&div_u)?;
+
+            let launch = || -> Result<(Vec<Scalar>, Vec<Scalar>, Vec<Scalar>)> {
+                let mut nut: DevBuf<Scalar> = gpu.zeros(n)?;
+                let mut sp: DevBuf<Scalar> = gpu.zeros(n)?;
+                let mut susp: DevBuf<Scalar> = gpu.zeros(n)?;
+                nut_keqn(&gpu, &kern, &mut nut, &k, delta.delta(), co.ck, 1e30 as Scalar, n)?;
+                keqn_k_sources(&gpu, &kern, &mut sp, &mut susp, &k, delta.delta(), &div_u, co.ce, n)?;
+                gpu.sync()?;
+                Ok((gpu.download(&nut)?, gpu.download(&sp)?, gpu.download(&susp)?))
+            };
+            let (nut, sp, susp) = launch()?;
+            let (mut wn, mut ws, mut wu) = (0.0_f64, 0.0_f64, 0.0_f64);
+            let mut negative = 0usize;
+            for i in 0..n {
+                let (kk, dl) = (f64::from(hk[i]), f64::from(hd[i]));
+                negative += usize::from(kk < 0.0);
+                let r = [
+                    rel(nut[i], twin::keqn_nut(ck, dl, kk)),
+                    rel(sp[i], twin::keqn_sp(ce, dl, kk)),
+                    rel(susp[i], 2.0 / 3.0 * f64::from(hdiv[i])),
+                ];
+                for (j, what) in ["nu_t", "sp", "susp"].iter().enumerate() {
+                    assert!(r[j] <= tol, "{name} cell {i}: {what} rel {:e} (tol {tol:e})", r[j]);
+                }
+                wn = wn.max(r[0]);
+                ws = ws.max(r[1]);
+                wu = wu.max(r[2]);
+            }
+            assert!(negative > 0 && hdiv.iter().any(|v| *v != 0.0), "{name}: the field tests nothing");
+            let (nut2, sp2, susp2) = launch()?;
+            let same = |a: &[Scalar], b: &[Scalar]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+            assert!(same(&nut, &nut2) && same(&sp, &sp2) && same(&susp, &susp2), "{name}: rerun");
+            println!(
+                "T-B2 {name}: worst rel nu_t {wn:.3e}, sp {ws:.3e}, susp {wu:.3e} (tol {tol:e}); \
+                 {negative}/{n} cells at k < 0; rerun bitwise"
+            );
+        }
+        Ok(())
     }
 }

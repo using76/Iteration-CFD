@@ -4282,6 +4282,43 @@ fn run(c: &mut Checks) -> Result<()> {
     c.ran("check_dst_rembe", r)?;
     c.leave_gate();
     }
+    // docs/19 4.3 - VER-01: the steady scalar convection-diffusion MMS, the
+    // observed order of the four convection schemes on the exact field of
+    // vv::mms, run live, in src/bin/validate_gates/ver01.rs.
+    if c.section("VER-01: steady scalar convection-diffusion MMS, observed order per convection scheme (docs/19 4.3)") {
+    c.enter_gate(validate_gates::ver01::GATE);
+    let r = validate_gates::ver01::check_ver01(c, &gpu);
+    c.ran("check_ver01", r)?;
+    c.leave_gate();
+    }
+    // docs/19 4.3 - VER-02: the unsteady scalar convection-diffusion MMS,
+    // the observed temporal order per ddt scheme on the exact field of
+    // vv::mms, run live, in src/bin/validate_gates/ver02.rs.
+    if c.section("VER-02: unsteady scalar MMS, observed temporal order per ddt scheme (docs/19 4.3)") {
+    c.enter_gate(validate_gates::ver02::GATE);
+    let r = validate_gates::ver02::check_ver02(c, &gpu);
+    c.ran("check_ver02", r)?;
+    c.leave_gate();
+    }
+    // docs/19 4.3 - VER-15: the VOF verification - Zalesak, Rider-Kothe, the
+    // Prosperetti capillary wave and the static drop - run live at harness
+    // level on ofgpu::vof, in src/bin/validate_gates/ver15.rs.
+    if c.section("VER-15: VOF verification - Zalesak and Rider-Kothe shape-error order, Prosperetti capillary wave, static drop (docs/19 4.3)") {
+    c.enter_gate(validate_gates::ver15::GATE);
+    let r = validate_gates::ver15::check_ver15(c, &gpu);
+    c.ran("check_ver15", r)?;
+    c.leave_gate();
+    }
+    // docs/19 4.3 - VER-18: species transport through the sibling
+    // ofgpu-lowmach, end to end - binary diffusion against erf and the
+    // lock-exchange front Froude number - in src/bin/validate_gates/ver18.rs
+    // (SPEC-LIT 133.16). The runs are child processes; no GPU handle here.
+    if c.section("VER-18: species transport through ofgpu-lowmach - 1-D binary diffusion against erf and the lock-exchange front Froude number against Benjamin and Shin, Dalziel & Linden (docs/19 4.3, docs/20 T20-SPC-04)") {
+    c.enter_gate(validate_gates::ver18::GATE_ERF);
+    let r = validate_gates::ver18::check_ver18(c);
+    c.ran("check_ver18", r)?;
+    c.leave_gate();
+    }
 
     Ok(())
 }

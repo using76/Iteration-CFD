@@ -144,6 +144,41 @@ pub fn quality(p: [Point; 4], h: &dyn Fn(Point) -> f64) -> TetQuality {
     }
 }
 
+/// (116.19) robust (D17-U09 D1/D2): `None` for four coplanar points (no
+/// circumsphere); otherwise the centre `p0 + num/den` from
+/// [`circumsphere_parts_exact`](super::predicates::circumsphere_parts_exact)
+/// and its radius. Called only where [`circumsphere`] is not finite.
+pub fn circumsphere_robust(p: [Point; 4]) -> Option<(Point, f64)> {
+    let (num, den) = super::predicates::circumsphere_parts_exact(p);
+    if den == 0.0 {
+        return None;
+    }
+    let off = num.map(|n| n / den);
+    Some((
+        [p[0][0] + off[0], p[0][1] + off[1], p[0][2] + off[2]],
+        norm(off),
+    ))
+}
+
+/// The measures the refinement pass reads (D17-U09): [`quality`] itself
+/// where its centre is finite; otherwise rebuilt from
+/// [`circumsphere_robust`] (radius, `rho`, `h(x_T)`), and `None` for a
+/// flat tetrahedron, which the pass skips and counts.
+pub fn pass_quality(p: [Point; 4], h: &dyn Fn(Point) -> f64) -> Option<TetQuality> {
+    let q = quality(p, h);
+    if q.centre.iter().all(|x| x.is_finite()) {
+        return Some(q);
+    }
+    let (centre, radius) = circumsphere_robust(p)?;
+    Some(TetQuality {
+        centre,
+        radius,
+        l_min: q.l_min,
+        rho: radius / q.l_min,
+        h: h(centre),
+    })
+}
+
 fn tet_points(points: &[Point], t: [u32; 4]) -> [Point; 4] {
     t.map(|v| points[v as usize])
 }
@@ -207,6 +242,13 @@ pub struct RefineStats {
     /// Circumcentres left to a later pass because their cavity touched an
     /// earlier one's.
     pub deferred: usize,
+    /// Kept tetrahedra skipped because their four points are exactly
+    /// coplanar, so they have no circumsphere (D17-U09 D2), summed over
+    /// the passes.
+    pub flat: usize,
+    /// Planned circumcentres skipped because each was already a vertex of
+    /// the triangulation (D17-U09 D3), summed over the passes.
+    pub coincident: usize,
 }
 
 impl RefineStats {
@@ -550,7 +592,9 @@ fn plan_outside(cx: &Ctx, pts: &[Point], bs: &BoxState, x: Point, plan: &mut Pla
 /// (`refine/h`), a kept tetrahedron without a finite circumcentre
 /// (`refine/centre`), a chain point that is not an edge site
 /// (`refine/input`), a facet that cannot be triangulated (`refine/facet`), a
-/// split that no longer separates its ends (`refine/split`), a pass with
+/// split that no longer separates its ends (`refine/split`), a pass whose
+/// planned centres were all already vertices and that inserts nothing
+/// (`refine/coincident`, D17-U09), a pass with
 /// nothing to insert (`refine/stall`) and a pass that would take the
 /// insertions past `spec.max_inserted_points` (`refine/cap`); the carve's
 /// and the kernel's refusals pass through.
@@ -675,6 +719,8 @@ pub fn refine_bodies(
     let mut stats = RefineStats::default();
     loop {
         stats.passes += 1;
+        // The planned centres this pass skipped as already vertices (D3).
+        let mut pass_coincident = 0usize;
         // The circumcentres planned THIS pass, so two bad tetrahedra that
         // share one circumsphere exempt the second instead of refusing.
         let mut planned: HashSet<[u64; 3]> = HashSet::new();
@@ -761,7 +807,13 @@ pub fn refine_bodies(
             let mut bad: Vec<(f64, usize, TetQuality)> = Vec::new();
             for (ki, (&slot, &t)) in c.kept_slots.iter().zip(&c.tets).enumerate() {
                 let p = tet_points(&fr.points, t);
-                let q = quality(p, h);
+                // (116.19) in floats; where its centre is not finite, the
+                // exact denominator and numerators (D17-U09 D1). A flat
+                // tetrahedron has no circumsphere: skipped and counted (D2).
+                let Some(q) = pass_quality(p, h) else {
+                    stats.flat += 1;
+                    continue;
+                };
                 if !q.centre.iter().all(|x| x.is_finite()) {
                     return Err(Error::Refused(format!(
                         "refine/centre: kept tetrahedron {t:?} has no finite circumcentre"
@@ -816,7 +868,18 @@ pub fn refine_bodies(
                         continue;
                     }
                     let pid = pid0 + plan.interior.len();
-                    let cav = d.cavity(&x, pid, slot as u32)?;
+                    // A centre that is already a vertex of the triangulation
+                    // (the kernel's own `==` test, refused by name as
+                    // `delaunay/duplicate`) is skipped and counted (D17-U09
+                    // D3); a pass that then inserts nothing is refused below.
+                    let cav = match d.cavity(&x, pid, slot as u32) {
+                        Err(Error::Refused(m)) if m.starts_with("delaunay/duplicate:") => {
+                            stats.coincident += 1;
+                            pass_coincident += 1;
+                            continue;
+                        }
+                        r => r?,
+                    };
                     let cavset: HashSet<u32> = cav.iter().copied().collect();
                     let mut enc_seg: Vec<(usize, usize)> = Vec::new();
                     let mut enc_tri: Vec<(usize, usize)> = Vec::new();
@@ -910,6 +973,14 @@ pub fn refine_bodies(
         }
         // Apply the plan.
         let new = plan.len();
+        if new == 0 && pass_coincident > 0 {
+            return Err(Error::Refused(format!(
+                "refine/coincident: pass {} planned {pass_coincident} interior point(s), each already a \
+                 vertex of the triangulation, and inserted none - refinement cannot progress (SPEC-LIT \
+                 §116.13)",
+                stats.passes
+            )));
+        }
         if new == 0 {
             return Err(Error::Refused(format!(
                 "refine/stall: pass {} found work but scheduled no point",

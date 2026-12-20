@@ -843,6 +843,9 @@ impl<'m> SpalartAllmaras<'m> {
         self.update_invariants(gpu)?;
         self.correct_nut(gpu, flow)?;
         self.core.store_k_prev(gpu, &self.nu_tilda.f)?;
+        // SPEC-LIT 105.17 (T20-TS-02): the next `correct` is a first step
+        // again - backward's Euler row (105.16). Host-only, no launch.
+        self.core.restart_time_steps();
         Ok(())
     }
 
@@ -878,7 +881,7 @@ impl<'m> SpalartAllmaras<'m> {
 
         self.core.store_k_prev(gpu, &self.nu_tilda.f)?;
         advance_time_levels(gpu, &self.core.fld, &mut self.nu_tilda)?;
-        self.core.ddt.advance(ctrl.delta_t);
+        self.core.open_time_step(ctrl.delta_t);
 
         self.core.update_flow_derived(gpu, flow)?;
         self.update_invariants(gpu)?;
@@ -1014,7 +1017,10 @@ impl<'m> SpalartAllmaras<'m> {
         // triple where a case asked for one, evaluated from the `k` a
         // one-equation model does not have. That is why `update_nut` is NOT
         // called here: there is no `k` to hand it. A case whose `nut` names a
-        // `k`-based wall function under SA is refused in `registry`.
+        // `k`-based wall function under SA is refused before this model is
+        // built: by `field_setup::refuse_sa_nut_wall_functions` in
+        // `ofgpu-lowmach`, `ofgpu-buoyant` and `ofgpu-sa`, and by
+        // `ofgpu-compressible`'s own `check_nut_bcs` (T20-TRB-02a).
         let _ = (wall, ctrl);
         Ok(())
     }

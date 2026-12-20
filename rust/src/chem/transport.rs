@@ -4,6 +4,9 @@
 // Enquiries: simul@msimul.com
 // See LICENSE at the repository root.
 // Provenance: see PROVENANCE.md. No GPL-licensed source was consulted.
+// Informed by a review of Cantera 3.2.0 (BSD-3-Clause) src/transport/GasTransport.cpp and Foehncraft v2.1.0 (MIT)
+// crates/foehncraft-flow/src/species.rs; no code was copied. The Neufeld-Janzen-Aziz coefficients are read from
+// FDS (NIST) Source/data.f90 at ecef8d4. No GPL-licensed source was consulted.
 
 //! Mixture-averaged transport (SPEC-LIT §133.4), host side: the
 //! pure-species viscosity and conductivity of NASA TM-4513's eq. (10)
@@ -12,15 +15,19 @@
 //! mixture conductivity (133.9) with (133.10) and (133.11), and the
 //! Lewis-number route - `lambda = mu cp / Pr`, `D_m = lambda /
 //! (rho cp Le_m)` - the one v1 route that needs no diffusion data. Route
-//! (b), the Chapman-Enskog binary diffusion of (133.7) with the Neufeld,
-//! Janzen & Aziz collision integrals, is NAMED and NOT BUILT: every entry
-//! point refuses by name ([`TransportSet::binary_diffusion`],
-//! [`TransportSet::mixture_diffusivities`]). The device twins of
-//! [`TransportSet::mixture_ty`] and the Lewis route live in
-//! [`crate::chem::device`]. Everything here is f64 in every build.
+//! (b), the first Chapman-Enskog binary diffusion coefficient with the
+//! Neufeld, Janzen & Aziz collision integral and the Hirschfelder-Curtiss
+//! mixture coefficient, is built for stated Lennard-Jones constants
+//! ([`LennardJonesSet`], SPEC-LIT §133.17, (133.42)-(133.44)); TM-4513's
+//! records carry none, so [`TransportSet::binary_diffusion`] and
+//! [`TransportSet::mixture_diffusivities`] still refuse by name. The device
+//! twins of [`TransportSet::mixture_ty`] and the Lewis route live in
+//! [`crate::chem::device`], route (b)'s in [`crate::mixdiff`]. Everything
+//! here is f64 in every build.
 //!
 //! No GPL-licensed source was consulted.
 
+use crate::chem::mechanism::{K_BOLTZMANN, N_AVOGADRO};
 use crate::error::{Error, Result};
 
 /// Pa s per micropoise: table_IV.csv's viscosity fits are micropoise.
@@ -482,30 +489,32 @@ impl TransportSet {
         })
     }
 
-    /// Route (b), (133.7): NAMED and NOT BUILT. The Neufeld, Janzen & Aziz
-    /// (1972) collision-integral fit was not read, so no `D_kj` exists to
-    /// return; the Lewis route is the available alternative. Always
-    /// [`Error::Refused`].
+    /// Route (b), (133.43): built for stated Lennard-Jones constants
+    /// ([`LennardJonesSet`], SPEC-LIT §133.17), and TM-4513's records carry
+    /// none, so this set has nothing to evaluate it with; the Lewis route is
+    /// the available alternative. Always [`Error::Refused`].
     pub fn binary_diffusion(&self, i: usize, j: usize, t: f64, p: f64) -> Result<f64> {
         let _ = (i, j, t, p);
         Err(refused_route_b("the binary diffusion D_kj"))
     }
 
-    /// (133.12): NAMED and NOT BUILT with route (b), which its `D_mj`
-    /// waits on. Always [`Error::Refused`].
+    /// (133.12) with route (b)'s `D_mj`: as [`Self::binary_diffusion`].
+    /// Always [`Error::Refused`].
     pub fn mixture_diffusivities(&self, t: f64, p: f64, y: &[f64]) -> Result<Vec<f64>> {
         let _ = (t, p, y);
         Err(refused_route_b("the mixture-averaged diffusivity D_m of (133.12)"))
     }
 }
 
-/// The refusal both route-(b) entry points return: the coefficients were
-/// not read, so nothing is built from them (SPEC-LIT 133.4).
+/// The refusal both `TransportSet` route-(b) entry points return: the
+/// route is built for stated Lennard-Jones constants, and a TM-4513 set has
+/// none (SPEC-LIT 133.17).
 fn refused_route_b(what: &str) -> Error {
     Error::Refused(format!(
-        "{what} is route (b) and is NAMED and NOT BUILT: the Chapman-Enskog collision \
-         integrals of Neufeld, Janzen & Aziz (1972) were not read, so no D_kj of (133.7) \
-         exists to build it from (SPEC-LIT 133.4). The Lewis route (`Lewis`) is the \
+        "{what} needs route (b): route (b) is built for stated Lennard-Jones constants \
+         (`LennardJonesSet`, the first Chapman-Enskog approximation with the Neufeld, \
+         Janzen & Aziz collision integral, SPEC-LIT 133.17), and TM-4513 records carry \
+         none, so this TransportSet cannot evaluate it. The Lewis route (`Lewis`) is the \
          available alternative: lambda = mu cp / Pr, D_m = lambda / (rho cp Le_m)."
     ))
 }
@@ -557,4 +566,217 @@ pub fn prandtl_conductivity(mu: f64, cp: f64, pr: f64) -> f64 {
 /// exactly `lambda / ((rho * cp) * le)`.
 pub fn lewis_diffusivity(lambda: f64, rho: f64, cp: f64, le: f64) -> f64 {
     lambda / ((rho * cp) * le)
+}
+
+// ==========================================================================
+//  Route (b): Chapman-Enskog with stated Lennard-Jones constants
+//  (SPEC-LIT §133.17, (133.42)-(133.44))
+// ==========================================================================
+
+/// SPEC-LIT §133.17: one member's Lennard-Jones 12-6 constants - the
+/// collision diameter `sigma` in Angstrom and the well depth over
+/// Boltzmann's constant in K (e.g. Svehla 1962, NASA TR R-132, Table I).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LennardJones {
+    pub sigma_angstrom: f64,
+    pub epsilon_over_k: f64,
+}
+
+/// (133.42): the Neufeld, Janzen & Aziz (1972) fit of the reduced
+/// collision integral `Omega(1,1)*(T*)`, f64, no range check. The eight
+/// coefficients are quoted from FDS (NIST) `Source/data.f90` at ecef8d4;
+/// the paper was not read (SPEC-LIT §133.17).
+pub fn omega11(t_star: f64) -> f64 {
+    1.06036 * t_star.powf(-0.15610)
+        + 0.19300 * (-0.47635 * t_star).exp()
+        + 1.03587 * (-1.52996 * t_star).exp()
+        + 1.76474 * (-3.89411 * t_star).exp()
+}
+
+/// Route (b) for a set of members in `GasMixture` order (the solved, then
+/// the inert): names, molar masses (kg/mol), Lennard-Jones constants, and
+/// the per-pair constants (133.43) reads, formed once by [`Self::new`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct LennardJonesSet {
+    names: Vec<String>,
+    w: Vec<f64>,
+    lj: Vec<LennardJones>,
+    /// `N*N`, k-major: `[sigma_kj (m), eps_kj (K), (3/16) sqrt(2 pi k_B^3 /
+    /// m_kj) / pi]`.
+    pairs: Vec<[f64; 3]>,
+}
+
+impl LennardJonesSet {
+    /// Refused by name ([`Error::Refused`]): lengths that differ; fewer
+    /// than two members; an empty name; a `W`, `sigma` or `eps/k` that is
+    /// not finite and above zero.
+    pub fn new(names: &[String], w: &[f64], lj: &[LennardJones]) -> Result<Self> {
+        if names.len() != w.len() || names.len() != lj.len() {
+            return Err(Error::Refused(format!(
+                "LennardJonesSet: the names, molar masses and Lennard-Jones constants differ \
+                 in length ({}, {}, {}) (SPEC-LIT 133.17)",
+                names.len(),
+                w.len(),
+                lj.len()
+            )));
+        }
+        if names.len() < 2 {
+            return Err(Error::Refused(format!(
+                "LennardJonesSet: {} member(s); a mixture-averaged coefficient needs at least \
+                 two (SPEC-LIT 133.17)",
+                names.len()
+            )));
+        }
+        let positive = |v: f64| v.is_finite() && v > 0.0;
+        for ((name, &wk), c) in names.iter().zip(w).zip(lj) {
+            if name.is_empty() {
+                return Err(Error::Refused(
+                    "LennardJonesSet: a member with an empty name (SPEC-LIT 133.17)".to_string(),
+                ));
+            }
+            for (what, v) in [
+                ("the molar mass W (kg/mol)", wk),
+                ("sigma (Angstrom)", c.sigma_angstrom),
+                ("eps/k (K)", c.epsilon_over_k),
+            ] {
+                if !positive(v) {
+                    return Err(Error::Refused(format!(
+                        "LennardJonesSet: member \"{name}\" has {what} = {v}, which must be \
+                         finite and above zero (SPEC-LIT 133.17)"
+                    )));
+                }
+            }
+        }
+        let n = names.len();
+        let mut pairs = Vec::with_capacity(n * n);
+        for k in 0..n {
+            for j in 0..n {
+                let sigma = 0.5 * (lj[k].sigma_angstrom + lj[j].sigma_angstrom) * 1e-10;
+                let eps = (lj[k].epsilon_over_k * lj[j].epsilon_over_k).sqrt();
+                let m = w[k] * w[j] / (N_AVOGADRO * (w[k] + w[j]));
+                let kb3 = K_BOLTZMANN * K_BOLTZMANN * K_BOLTZMANN;
+                let pref = 3.0 / 16.0 * (2.0 * std::f64::consts::PI * kb3 / m).sqrt()
+                    / std::f64::consts::PI;
+                pairs.push([sigma, eps, pref]);
+            }
+        }
+        Ok(Self { names: names.to_vec(), w: w.to_vec(), lj: lj.to_vec(), pairs })
+    }
+
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// kg/mol, in set order.
+    pub fn molar_masses(&self) -> &[f64] {
+        &self.w
+    }
+
+    /// The constants each member was given, in set order.
+    pub fn constants(&self) -> &[LennardJones] {
+        &self.lj
+    }
+
+    /// The per-pair constants `cuda/mixdiff.cu` reads, `N*N`, k-major:
+    /// `[sigma_kj (m), eps_kj (K), (3/16) sqrt(2 pi k_B^3 / m_kj) / pi]`.
+    /// Symmetric in `k` and `j` bit for bit.
+    pub fn pair_constants(&self) -> Vec<[f64; 3]> {
+        self.pairs.clone()
+    }
+
+    /// `T` at or above the 200 K floor and finite, `p` finite and above
+    /// zero - the refusals every route-(b) evaluation shares.
+    fn check_state(t: f64, p: f64) -> Result<()> {
+        if !t.is_finite() || t < TRANSPORT_FLOOR_K {
+            let why = if t.is_finite() { "is below" } else { "is not finite, so not above" };
+            return Err(Error::Refused(format!(
+                "route (b): T = {t} K {why} the {TRANSPORT_FLOOR_K} K floor of the \
+                 Lennard-Jones route (SPEC-LIT 133.17, 133.7 T1)"
+            )));
+        }
+        if !p.is_finite() || p <= 0.0 {
+            return Err(Error::Refused(format!(
+                "route (b): the pressure p = {p} Pa must be finite and above zero \
+                 (SPEC-LIT 133.17)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// (133.43) for the pair `idx = k N + j`, unchecked: `pref (T sqrt T) /
+    /// (sigma^2 Omega(T/eps) p)`, the device's operation order.
+    fn pair_diffusion(&self, idx: usize, t: f64, p: f64) -> f64 {
+        let [sigma, eps, pref] = self.pairs[idx];
+        pref * (t * t.sqrt()) / (sigma * sigma * omega11(t / eps) * p)
+    }
+
+    /// (133.43): `D_kj` in m2/s at `T` (K) and `p` (Pa). Refused: `T`
+    /// below [`TRANSPORT_FLOOR_K`] or not finite (naming T, the 200 K floor
+    /// and §133.17); `p` not finite and above zero; `k` or `j` out of range.
+    /// `D_kj == D_jk` bit for bit.
+    pub fn binary_diffusion(&self, k: usize, j: usize, t: f64, p: f64) -> Result<f64> {
+        let n = self.names.len();
+        if k >= n || j >= n {
+            return Err(Error::Refused(format!(
+                "route (b): member index ({k}, {j}) out of range for {n} members \
+                 (SPEC-LIT 133.17)"
+            )));
+        }
+        Self::check_state(t, p)?;
+        Ok(self.pair_diffusion(k * n + j, t, p))
+    }
+
+    /// (133.44) for every member: `D_km = Σ_{j≠k} Y_j / (Wbar Σ_{j≠k}
+    /// Y_j/(W_j D_kj))`, and at a pure member (`Σ_{j≠k} Y_j == 0`) the
+    /// equal-trace limit `Σ_{j≠k} W_j / (W_k Σ_{j≠k} 1/D_kj)`. `y` holds one
+    /// mass fraction per member in set order, the inert's included, each
+    /// finite in [0, 1]. Refused as [`Self::binary_diffusion`], plus a `y` of
+    /// the wrong length or a value outside [0, 1]. Every sum runs over `j`
+    /// in ascending order, skipping `k`.
+    pub fn mixture_diffusivities(&self, t: f64, p: f64, y: &[f64]) -> Result<Vec<f64>> {
+        let n = self.names.len();
+        if y.len() != n {
+            return Err(Error::Refused(format!(
+                "route (b): y has {} values for {n} members (SPEC-LIT 133.17)",
+                y.len()
+            )));
+        }
+        for (name, &v) in self.names.iter().zip(y) {
+            if !(v.is_finite() && (0.0..=1.0).contains(&v)) {
+                return Err(Error::Refused(format!(
+                    "route (b): y of \"{name}\" is {v}, outside [0, 1] (SPEC-LIT 133.17)"
+                )));
+            }
+        }
+        Self::check_state(t, p)?;
+
+        let mut s = 0.0;
+        for (yi, wi) in y.iter().zip(&self.w) {
+            s += yi / wi;
+        }
+        let wbar = 1.0 / s;
+        let mut out = Vec::with_capacity(n);
+        for k in 0..n {
+            let mut num = 0.0;
+            for j in (0..n).filter(|&j| j != k) {
+                num += y[j];
+            }
+            let d = if num == 0.0 {
+                let (mut sw, mut sinv) = (0.0, 0.0);
+                for j in (0..n).filter(|&j| j != k) {
+                    sw += self.w[j];
+                    sinv += 1.0 / self.pair_diffusion(k * n + j, t, p);
+                }
+                sw / (self.w[k] * sinv)
+            } else {
+                let mut den = 0.0;
+                for j in (0..n).filter(|&j| j != k) {
+                    den += y[j] / (self.w[j] * self.pair_diffusion(k * n + j, t, p));
+                }
+                num / (wbar * den)
+            };
+            out.push(d);
+        }
+        Ok(out)
+    }
 }

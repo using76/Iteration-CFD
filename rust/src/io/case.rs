@@ -605,11 +605,17 @@ impl WallTreatment {
     /// model yet - a §13.4 error naming the two that exist, not a silent
     /// substitution to one of them.
     pub fn les_nut_type(self) -> Result<&'static str> {
+        self.les_nut_type_at("RAS/wallTreatment (simulationType LES)")
+    }
+
+    /// [`Self::les_nut_type`] with the refusal naming `setting` - the JSONC
+    /// route names its rule (SPEC-LIT §162.7, R-L1).
+    pub fn les_nut_type_at(self, setting: &str) -> Result<&'static str> {
         match self {
             Self::Standard | Self::Spalding => Ok("wernerWengleWallFunction"),
             Self::LowRe => Ok("nutLowReWallFunction"),
             Self::Rough => unsupported(
-                "RAS/wallTreatment (simulationType LES)",
+                setting,
                 "rough",
                 &[
                     "standard or spalding (-> wernerWengleWallFunction)",
@@ -716,8 +722,10 @@ pub fn read_wall_treatment(d: &FoamDict) -> Result<(WallTreatment, Option<Roughn
 /// (Launder & Sharma 1974, SPEC-LIT §33) is the low-Re variant that fixes
 /// this - `f_mu`, `f_2`, the `D` and `E` terms are exactly what makes
 /// `epsilon = 0` and `k = 0` at the wall a correct boundary condition rather
-/// than a high-Re model with the wall model removed - and it is the only
-/// entry `LOW_RE_VALID` below carries.
+/// than a high-Re model with the wall model removed. `LOW_RE_VALID` below
+/// carries it and, since T20-TRB-02a, `SpalartAllmaras` (SPEC-LIT §56.7:
+/// nu~ = 0 at the wall, solved through the sublayer, no wall function on
+/// nu~).
 ///
 /// `treatment` passes through unchanged when it is not `lowRe`, and
 /// `model_name` empty or `"laminar"` is left alone too - a laminar run has
@@ -745,9 +753,11 @@ pub fn validate_low_re_wall_treatment(
 
     // SPEC-LIT §33: LaunderSharmaKE integrates through the viscous sublayer
     // (f_mu, f_2, D and E - the damping functions that make `lowRe` a real
-    // treatment rather than a high-Re model with no wall model at all), so
-    // it is the one entry this list carries.
-    const LOW_RE_VALID: &[&str] = &["LaunderSharmaKE"];
+    // treatment rather than a high-Re model with no wall model at all).
+    // T20-TRB-02a: SpalartAllmaras does too - nu~ = 0 at the wall, solved
+    // through the sublayer, no wall function on nu~ (§56.7) - so `lowRe`
+    // (nut `nutLowReWallFunction`) is its honest row.
+    const LOW_RE_VALID: &[&str] = &["LaunderSharmaKE", "SpalartAllmaras"];
     if LOW_RE_VALID.contains(&name) {
         return Ok(treatment);
     }
@@ -763,10 +773,13 @@ pub fn validate_low_re_wall_treatment(
          second finding). RNGkEpsilon in particular carries \
          alphak = alphaEps = 1.39, the HIGH-Reynolds limit of the RNG \
          differential relation (SPEC-LIT S41.2), so it is no more valid \
-         in the sublayer than the others. The low-Re variant that fixes \
-         this, \
-         LaunderSharmaKE (SPEC-LIT S33), is implemented and is what \
-         `wallTreatment lowRe` needs here",
+         in the sublayer than the others. Two models integrate through \
+         the sublayer and are what `wallTreatment lowRe` needs here: the \
+         low-Re variant LaunderSharmaKE (SPEC-LIT S33), whose damping \
+         functions make k = 0 and epsilon = 0 at the wall a correct \
+         condition, and SpalartAllmaras (SPEC-LIT S56), which solves nu~ \
+         to the wall with nu~ = 0 there and has no wall function on nu~ \
+         (S56.7)",
         "standard (the full wall-function row)",
         WallTreatment::Standard,
     )
@@ -967,6 +980,11 @@ pub struct CaseControls {
     /// up through here by whoever assembles them - see [`div_entry`].
     pub schemes: FvSchemes,
 
+    /// SPEC-LIT §57.10 guard 2 (T20-TRB-02b, docs/17 A155): the `div(phi,U)` entry a JSONC case's
+    /// momentum equation runs (`LoweredCase::div_for`), so `select_hybrid` judges the scheme the run
+    /// uses; `None` for the dictionary format, which reads `schemes`.
+    pub json_u_conv: Option<crate::io::schemes::DivEntry>,
+
     /// `system/fvSolution`, kept whole for the same reason [`Self::schemes`]
     /// is: an equation `read_case_controls` knows nothing about needs
     /// `solvers/<its own name>` and `relaxationFactors/equations/<its own
@@ -1016,6 +1034,7 @@ impl Default for CaseControls {
             momentum_transport: FoamDict::default(),
             fv_solution: FoamDict::default(),
             schemes: FvSchemes::default(),
+            json_u_conv: None,
             p_solver: SolverControls::default(),
             u_solver: SolverControls::default(),
             residual_control: ResidualControl::default(),
@@ -2294,6 +2313,20 @@ mod tests {
         assert_eq!(wt, WallTreatment::LowRe);
     }
 
+    /// T20-TRB-02a (D5): `lowRe` is accepted under `SpalartAllmaras` - SA
+    /// integrates to the wall with nu~ = 0 there and has no wall function on
+    /// nu~ (SPEC-LIT §56.7) - and the high-Re closures stay refused.
+    #[test]
+    fn low_re_is_valid_under_spalart_allmaras() {
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+
+        let wt = validate_low_re_wall_treatment("test", "SpalartAllmaras", WallTreatment::LowRe)
+            .expect("SpalartAllmaras must be accepted under lowRe");
+        assert_eq!(wt, WallTreatment::LowRe);
+        assert!(validate_low_re_wall_treatment("test", "kOmegaSST", WallTreatment::LowRe).is_err());
+    }
+
     /// A non-`lowRe` treatment is untouched under every model name - the
     /// gate only has an opinion about `lowRe` itself.
     #[test]
@@ -2346,6 +2379,25 @@ mod tests {
         assert_eq!(t, "wernerWengleWallFunction");
 
         crate::io::contract::set_permissive(false);
+    }
+
+    /// T20-TRB-04c T1 (SPEC-LIT §162.7): `les_nut_type_at` names the setting
+    /// it is given in R-L1, and agrees with `les_nut_type` on every other row.
+    #[test]
+    fn les_nut_type_at_names_the_setting_it_is_given() {
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        crate::io::contract::reset_warnings();
+
+        let setting = "patches: rule \"w\" wallTreatment (turbulence.kind LES)";
+        let msg = WallTreatment::Rough.les_nut_type_at(setting).unwrap_err().to_string();
+        println!("T1 R-L1: {msg}");
+        assert!(msg.contains(setting), "{msg}");
+        assert!(msg.contains("rough"), "{msg}");
+        assert!(msg.contains("wernerWengle"), "{msg}");
+        for wt in [WallTreatment::Standard, WallTreatment::Spalding, WallTreatment::LowRe] {
+            assert_eq!(wt.les_nut_type_at(setting).unwrap(), wt.les_nut_type().unwrap(), "{wt:?}");
+        }
     }
 
     #[test]

@@ -62,8 +62,8 @@ use crate::mesh::{GpuMesh, HostMesh};
 use crate::solver::SolverPerformance;
 use crate::turbulence::{
     add_buoyancy_to_epsilon, add_buoyancy_to_k, bound_epsilon, bound_k, epsilon_sources,
-    k_sources, nut_boundary, nut_k_epsilon, BuoyancyProduction, FlowState, RasCore,
-    TurbulenceControls,
+    continues_without_an_open_step, k_sources, nut_boundary, nut_k_epsilon, BuoyancyProduction,
+    FlowState, RasCore, StepPass, TurbulenceControls,
 };
 use crate::wallfunctions::WallFunctionCoeffs;
 use crate::Scalar;
@@ -256,6 +256,9 @@ impl<'m> KEpsilon<'m> {
         self.correct_nut(gpu, flow)?;
         self.core.store_k_prev(gpu, &self.k.f)?;
 
+        // SPEC-LIT 105.17 (T20-TS-02): the next `correct` is a first step
+        // again - backward's Euler row (105.16). Host-only, no launch.
+        self.core.restart_time_steps();
         Ok(())
     }
 
@@ -284,6 +287,26 @@ impl<'m> KEpsilon<'m> {
         flow: &FlowState,
         t: Option<&GpuScalarField>,
     ) -> Result<(SolverPerformance, SolverPerformance)> {
+        self.correct_pass(gpu, flow, t, StepPass::Opens)
+    }
+
+    /// [`KEpsilon::correct_buoyant`] as one outer pass of a time step
+    /// (SPEC-LIT 13.3, T20-PLM-01). `StepPass::Opens` is `correct_buoyant`,
+    /// launch for launch; `StepPass::Continues` re-solves the step the last
+    /// `Opens` pass opened, moving no old level and no ddt counter, and is
+    /// refused (R-P1) when no step has been opened since construction or
+    /// `initialise`.
+    pub fn correct_pass(
+        &mut self,
+        gpu: &Gpu,
+        flow: &FlowState,
+        t: Option<&GpuScalarField>,
+        pass: StepPass,
+    ) -> Result<(SolverPerformance, SolverPerformance)> {
+        // R-P1 (SPEC-LIT 13.3, T20-PLM-01), before any launch.
+        if pass == StepPass::Continues && !self.core.step_is_open() {
+            return Err(continues_without_an_open_step("KEpsilon::correct_pass"));
+        }
         let n = self.core.mesh.n_cells;
         let ctrl = self.core.ctrl;
         let wall = self.core.wall;
@@ -291,19 +314,23 @@ impl<'m> KEpsilon<'m> {
         let nu = flow.nu;
         let nut_max = self.core.nut_max(nu);
 
-        // 1. the convergence baseline and the old time levels. Both copies
-        //    are per OUTER ITERATION, which for `nOuterIterations > 1` makes a
-        //    step behave like that many Euler sub-steps; the drivers document
-        //    it where it matters.
+        // 1. the convergence baseline, per pass (read only by the steady
+        //    convergence measure), and the old time levels.
         self.core.store_k_prev(gpu, &self.k.f)?;
-        // psi^{n-2} <- psi^{n-1} <- psi, in that order (SPEC-LIT 13.3). One
-        // `correct` is one time step for every driver that calls it, so this
-        // is the once-per-step rotation BDF2 needs; a driver running several
-        // outer correctors per step must lift it out, and the note above says
-        // what that costs.
-        advance_time_levels(gpu, &self.core.fld, &mut self.k)?;
-        advance_time_levels(gpu, &self.core.fld, &mut self.epsilon)?;
-        self.core.ddt.advance(ctrl.delta_t);
+        // psi^{n-2} <- psi^{n-1} <- psi, in that order (SPEC-LIT 13.3), and
+        // the ddt counter through `RasCore::open_time_step` (T20-TS-02): both
+        // are a `StepPass::Opens` pass's - every `correct` - so this is the
+        // once-per-step rotation BDF2 needs. A `StepPass::Continues` pass (a
+        // driver's later outer pass of the same step, T20-PLM-01) makes
+        // neither and re-solves against the step's own old levels. The
+        // counter reads 0 during the first opening after construction, so
+        // that step takes backward's Euler row (SPEC-LIT 105.16), and
+        // `initialise` restarts it (105.17).
+        if pass == StepPass::Opens {
+            advance_time_levels(gpu, &self.core.fld, &mut self.k)?;
+            advance_time_levels(gpu, &self.core.fld, &mut self.epsilon)?;
+            self.core.open_time_step(ctrl.delta_t);
+        }
 
         // 2. grad U, G and div u. G uses the PREVIOUS nu_t, which is the
         //    eddy viscosity the momentum equation was solved with.
@@ -1105,6 +1132,351 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 13.3, 105.16, 105.17 (T20-TS-02): the model's own time step
+    // ----------------------------------------------------------------------
+
+    const STEP_DT: Scalar = 1.0 / 16.0;
+
+    /// `quiet_box` decay at `dt = 1/16` under `ddt`, `k = eps = 1` written to
+    /// `f` (and to `f0`/`f00` when `seed_old`, as `setup_scalar_field` does
+    /// for a driver), then `initialise`.
+    fn step_model<'m>(
+        gpu: &Gpu,
+        hm: &HostMesh,
+        mesh: &'m GpuMesh,
+        flow: &FlowState,
+        ddt: crate::timescheme::DdtScheme,
+        seed_old: bool,
+    ) -> Result<KEpsilon<'m>> {
+        let no_walls = crate::field_setup::WallFaces::none(hm.n_boundary_faces);
+        let no_roughness = crate::field_setup::NutRoughness::none(hm.n_boundary_faces);
+        let ctrl = TurbulenceControls { ddt, ..decay_controls(STEP_DT) };
+        let mut model = KEpsilon::new(
+            gpu,
+            hm,
+            mesh,
+            KEpsilonCoeffs::default(),
+            ctrl,
+            WallFunctionCoeffs::default(),
+            &no_walls,
+            &no_roughness,
+        )?;
+        let one = vec![1.0 as Scalar; hm.n_cells];
+        for which in 0..2 {
+            let f = if which == 0 { model.k_mut() } else { model.epsilon_mut() };
+            gpu.write(&mut f.f, &one)?;
+            if seed_old {
+                gpu.write(&mut f.f0, &one)?;
+                gpu.write(&mut f.f00, &one)?;
+            }
+        }
+        model.initialise(gpu, flow)?;
+        Ok(model)
+    }
+
+    /// Every cell of `k` and `epsilon` is `(k, eps)` to the house tolerance,
+    /// and equal to cell 0 (the homogeneity premise of the decay test).
+    fn assert_uniform(gpu: &Gpu, model: &KEpsilon, k: f64, eps: f64, what: &str) -> Result<()> {
+        for (name, f, want) in [("k", &model.k().f, k), ("epsilon", &model.epsilon().f, eps)] {
+            let got = gpu.download(f)?;
+            let c0 = f64::from(got[0]);
+            for (i, &v) in got.iter().enumerate() {
+                let v = f64::from(v);
+                assert!(
+                    (v - c0).abs() <= crate::precision::roundoff_tol(1e-12) * c0.abs(),
+                    "{what}: {name} in cell {i} is {v}, cell 0 holds {c0}"
+                );
+                assert!(
+                    (v - want).abs() < crate::precision::roundoff_tol(1e-9) * (1.0 + want.abs()),
+                    "{what}: {name} in cell {i} is {v}, the reference says {want}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The host reference of the uniform decay (no transport, no production):
+    /// eps with `sp = c2 eps^{n-1}/k^{n-1}`, then k with `sp = eps^n/k^{n-1}`.
+    /// `Backward`: the Euler row on the first step (SPEC-LIT 105.16) and BDF2
+    /// at a step ratio of 1 after it. `CrankNicolson(theta)`:
+    /// `x^n = x^{n-1} (1/dt - (1 - theta) a)/(1/dt + theta a)`. `Euler`:
+    /// `x^n = x^{n-1}/(1 + a dt)`.
+    fn decay_reference(scheme: crate::timescheme::DdtScheme, steps: usize) -> (f64, f64) {
+        use crate::timescheme::DdtScheme;
+        let c2 = f64::from(KEpsilonCoeffs::default().c2);
+        let dt = f64::from(STEP_DT);
+        // One implicit row: `x_new` from the last two levels and the sink rate.
+        let row = |m: usize, x: f64, x_old: f64, a: f64| -> f64 {
+            match scheme {
+                DdtScheme::Backward if m > 0 => (2.0 * x - 0.5 * x_old) / (1.5 + a * dt),
+                DdtScheme::CrankNicolson(th) => {
+                    let th = f64::from(th);
+                    x * (1.0 / dt - (1.0 - th) * a) / (1.0 / dt + th * a)
+                }
+                _ => x / (1.0 + a * dt),
+            }
+        };
+        let (mut k, mut eps) = (1.0_f64, 1.0_f64);
+        let (mut k_old, mut eps_old) = (1.0_f64, 1.0_f64);
+        for m in 0..steps {
+            let e = row(m, eps, eps_old, c2 * eps / k);
+            let kn = row(m, k, k_old, e / k);
+            (k_old, eps_old, k, eps) = (k, eps, kn, e);
+        }
+        (k, eps)
+    }
+
+    /// **T20-TS-02 (T-KE1).** Under `backward` a RAS model's first step
+    /// after construction or `initialise` is the Euler row (SPEC-LIT 105.16,
+    /// 105.17), the counter opening through `RasCore::open_time_step`. Before
+    /// it, the counter was already 1 during the first `correct`, and the
+    /// first step was BDF2 over the two equal seeded levels.
+    #[test]
+    fn backward_takes_the_euler_row_on_the_first_step() -> Result<()> {
+        let Some(gpu) = gpu() else { return Ok(()) };
+        let hm = quiet_box();
+        let mesh = GpuMesh::upload(&gpu, &hm)?;
+        let u = GpuVectorField::zeros(&gpu, &mesh, "U")?;
+        let phi = GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi")?;
+        let flow = FlowState::new(&u, &phi, 1e-3);
+        let backward = crate::timescheme::DdtScheme::Backward;
+        let mut model = step_model(&gpu, &hm, &mesh, &flow, backward, true)?;
+
+        let (k1, e1) = decay_reference(backward, 1);
+        let (k16, e16) = decay_reference(backward, 16);
+        if !cfg!(feature = "single") {
+            for (got, want, what) in [
+                (k1, 0.94714587737843559, "k after 1"),
+                (e1, 0.89285714285714279, "eps after 1"),
+                (k16, 0.52133756136936482, "k after 16"),
+                (e16, 0.25420767221241186, "eps after 16"),
+            ] {
+                assert!((got - want).abs() < 1e-12, "{what}: {got} against the supervisor's {want}");
+            }
+        }
+
+        assert_eq!(model.core.ddt.state.step, 0, "after initialise");
+        model.correct(&gpu, &flow)?;
+        assert_eq!(model.core.ddt.state.step, 0, "after correct #1");
+        assert_uniform(&gpu, &model, k1, e1, "backward, step 1 (the Euler row)")?;
+        model.correct(&gpu, &flow)?;
+        assert_eq!(model.core.ddt.state.step, 1, "after correct #2");
+        for _ in 2..16 {
+            model.correct(&gpu, &flow)?;
+        }
+        assert_eq!(model.core.ddt.state.step, 15, "after correct #16");
+        assert_uniform(&gpu, &model, k16, e16, "backward, step 16")?;
+
+        model.initialise(&gpu, &flow)?;
+        assert_eq!(model.core.ddt.state.step, 0, "after the second initialise");
+        model.correct(&gpu, &flow)?;
+        assert_eq!(model.core.ddt.state.step, 0, "after the first correct of the restart");
+        Ok(())
+    }
+
+    /// **T20-TS-02 (T-KE2).** `CrankNicolson 0.5` through a RAS model, end to
+    /// end (TS-01's `RasCore` path): the uniform decay is theta-weighted,
+    /// `x^n = x^{n-1} (1/dt - a/2)/(1/dt + a/2)`, and not the Euler decay.
+    #[test]
+    fn crank_nicolson_weights_the_homogeneous_decay_by_theta() -> Result<()> {
+        let Some(gpu) = gpu() else { return Ok(()) };
+        let hm = quiet_box();
+        let mesh = GpuMesh::upload(&gpu, &hm)?;
+        let u = GpuVectorField::zeros(&gpu, &mesh, "U")?;
+        let phi = GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi")?;
+        let flow = FlowState::new(&u, &phi, 1e-3);
+        let cn = crate::timescheme::DdtScheme::CrankNicolson(0.5);
+        let mut model = step_model(&gpu, &hm, &mesh, &flow, cn, false)?;
+        let (k16, e16) = decay_reference(cn, 16);
+        let (ke, ee) = decay_reference(crate::timescheme::DdtScheme::Euler, 16);
+        if !cfg!(feature = "single") {
+            for (got, want, what) in [
+                (k16, 0.52588953886709566, "CN k after 16"),
+                (e16, 0.25979989112251944, "CN eps after 16"),
+                (ke, 0.52539785775977776, "Euler k after 16"),
+                (ee, 0.26814197998434575, "Euler eps after 16"),
+            ] {
+                assert!((got - want).abs() < 1e-12, "{what}: {got} against the supervisor's {want}");
+            }
+        }
+        // The Euler control: 4.9e-4 and 8.3e-3 away.
+        assert!(
+            (k16 - ke).abs() > 4.0e-4 && (e16 - ee).abs() > 8.0e-3,
+            "CN ({k16}, {e16}) and Euler ({ke}, {ee}) do not separate"
+        );
+        for _ in 0..16 {
+            model.correct(&gpu, &flow)?;
+        }
+        assert_uniform(&gpu, &model, k16, e16, "CrankNicolson 0.5, step 16")
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 13.3 (T20-PLM-01): outer passes of one time step
+    // ----------------------------------------------------------------------
+
+    /// [`decay_reference`] with `passes` outer passes per step: every pass of
+    /// step `m` reads the STEP's levels and takes its sink rate from the
+    /// latest iterate - eps with `a = c2 eps_cur/k_cur`, then k with
+    /// `a = eps_new/k_cur`. `passes = 1` is `decay_reference`.
+    fn outer_reference(
+        scheme: crate::timescheme::DdtScheme,
+        steps: usize,
+        passes: usize,
+    ) -> (f64, f64) {
+        use crate::timescheme::DdtScheme;
+        let c2 = f64::from(KEpsilonCoeffs::default().c2);
+        let dt = f64::from(STEP_DT);
+        let row = |m: usize, x: f64, x_old: f64, a: f64| -> f64 {
+            match scheme {
+                DdtScheme::Backward if m > 0 => (2.0 * x - 0.5 * x_old) / (1.5 + a * dt),
+                _ => x / (1.0 + a * dt),
+            }
+        };
+        let (mut k, mut eps) = (1.0_f64, 1.0_f64);
+        let (mut k_old, mut eps_old) = (1.0_f64, 1.0_f64);
+        for m in 0..steps {
+            let (mut kc, mut ec) = (k, eps);
+            for _ in 0..passes {
+                let e = row(m, eps, eps_old, c2 * ec / kc);
+                let kn = row(m, k, k_old, e / kc);
+                (kc, ec) = (kn, e);
+            }
+            (k_old, eps_old, k, eps) = (k, eps, kc, ec);
+        }
+        (k, eps)
+    }
+
+    /// The bits of one device buffer, widened to f64 (exact for f32).
+    fn bits(gpu: &Gpu, b: &crate::device::DevBuf<Scalar>) -> Result<Vec<u64>> {
+        Ok(gpu.download(b)?.iter().map(|&v| f64::from(v).to_bits()).collect())
+    }
+
+    /// `k.f0`, `k.f00`, `epsilon.f0`, `epsilon.f00`, in that order.
+    fn levels(gpu: &Gpu, m: &KEpsilon) -> Result<[Vec<u64>; 4]> {
+        Ok([
+            bits(gpu, &m.k().f0)?,
+            bits(gpu, &m.k().f00)?,
+            bits(gpu, &m.epsilon().f0)?,
+            bits(gpu, &m.epsilon().f00)?,
+        ])
+    }
+
+    /// `steps` steps of `passes` passes, the first `Opens` and the rest
+    /// `Continues`; after every `Continues` the counter and the four old
+    /// levels are what that step's `Opens` left.
+    fn run_passes(
+        gpu: &Gpu,
+        flow: &FlowState,
+        model: &mut KEpsilon,
+        steps: usize,
+        passes: usize,
+        what: &str,
+    ) -> Result<()> {
+        for s in 0..steps {
+            model.correct_pass(gpu, flow, None, StepPass::Opens)?;
+            let step = model.core.ddt.state.step;
+            let lv = levels(gpu, model)?;
+            for p in 1..passes {
+                model.correct_pass(gpu, flow, None, StepPass::Continues)?;
+                let at = format!("{what}: step {}, pass {}", s + 1, p + 1);
+                assert_eq!(model.core.ddt.state.step, step, "{at}: the counter moved");
+                assert!(levels(gpu, model)? == lv, "{at}: an old level moved");
+            }
+        }
+        Ok(())
+    }
+
+    /// **T20-PLM-01 (T1).** A `StepPass::Continues` pass re-solves the step
+    /// the last `Opens` pass opened: no old level and no counter moves, and N
+    /// passes per step are one time step of `dt`, not N (SPEC-LIT 13.3).
+    #[test]
+    fn a_continuing_pass_re_solves_the_step_it_did_not_open() -> Result<()> {
+        use crate::timescheme::DdtScheme::{Backward, Euler};
+        // (a) the host references, pinned (f64 only).
+        if !cfg!(feature = "single") {
+            for (got, want, what) in [
+                (outer_reference(Euler, 1, 2), (0.9440359684262124, 0.89837427486929744), "E 1x2"),
+                (outer_reference(Backward, 1, 2), (0.9440359684262124, 0.89837427486929744), "B 1x2"),
+                (outer_reference(Euler, 16, 2), (0.49824118300018255, 0.27078210632051181), "E 16x2"),
+                (outer_reference(Euler, 16, 3), (0.49868797284365185, 0.26978097210754742), "E 16x3"),
+                (outer_reference(Backward, 16, 2), (0.49184597023383303, 0.25704360446945851), "B 16x2"),
+                (outer_reference(Euler, 16, 1), (0.52539785775977776, 0.26814197998434575), "E 16x1"),
+            ] {
+                assert!((got.0 - want.0).abs() < 1e-12, "{what}: k {} against {}", got.0, want.0);
+                assert!((got.1 - want.1).abs() < 1e-12, "{what}: eps {} against {}", got.1, want.1);
+            }
+            for s in [Euler, Backward] {
+                for n in [1, 16] {
+                    let (o, d) = (outer_reference(s, n, 1), decay_reference(s, n));
+                    assert!((o.0 - d.0).abs() < 1e-15 && (o.1 - d.1).abs() < 1e-15, "{s:?} {n}");
+                }
+            }
+        }
+        let Some(gpu) = gpu() else { return Ok(()) };
+        let hm = quiet_box();
+        let mesh = GpuMesh::upload(&gpu, &hm)?;
+        let u = GpuVectorField::zeros(&gpu, &mesh, "U")?;
+        let phi = GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi")?;
+        let flow = FlowState::new(&u, &phi, 1e-3);
+
+        // (b) Euler, 2 and 3 passes; (c) backward, 2 passes.
+        for (scheme, passes) in [(Euler, 2), (Euler, 3), (Backward, 2)] {
+            let what = format!("{scheme:?} 16 x {passes}");
+            let mut model = step_model(&gpu, &hm, &mesh, &flow, scheme, true)?;
+            run_passes(&gpu, &flow, &mut model, 16, passes, &what)?;
+            if scheme == Backward {
+                assert_eq!(model.core.ddt.state.step, 15, "{what}: the counter after 16 steps");
+            }
+            let (k, e) = outer_reference(scheme, 16, passes);
+            assert_uniform(&gpu, &model, k, e, &what)?;
+        }
+
+        // (d) `Opens` is `correct`, bit for bit.
+        let mut a = step_model(&gpu, &hm, &mesh, &flow, Backward, true)?;
+        let mut b = step_model(&gpu, &hm, &mesh, &flow, Backward, true)?;
+        for _ in 0..5 {
+            a.correct(&gpu, &flow)?;
+            b.correct_pass(&gpu, &flow, None, StepPass::Opens)?;
+        }
+        assert_eq!(a.core.ddt.state.step, b.core.ddt.state.step, "(d) counters");
+        for (x, y, what) in [
+            (&a.k().f, &b.k().f, "k"),
+            (&a.epsilon().f, &b.epsilon().f, "epsilon"),
+            (&a.nut().f, &b.nut().f, "nut"),
+        ] {
+            assert!(bits(&gpu, x)? == bits(&gpu, y)?, "(d) {what}: Opens is not correct");
+        }
+
+        // (e) R-P1: a Continues pass with no step opened is refused and moves nothing.
+        let want = "KEpsilon::correct_pass: a StepPass::Continues pass re-solves the time step \
+                    the last StepPass::Opens pass opened, and no step has been opened since \
+                    construction or initialise (SPEC-LIT 13.3). Alternative: make the step's \
+                    first pass StepPass::Opens.";
+        let mut m = step_model(&gpu, &hm, &mesh, &flow, Euler, true)?;
+        let snap = |m: &KEpsilon| -> Result<Vec<Vec<u64>>> {
+            Ok(vec![
+                bits(&gpu, &m.k().f)?,
+                bits(&gpu, &m.k().f0)?,
+                bits(&gpu, &m.epsilon().f)?,
+                bits(&gpu, &m.epsilon().f0)?,
+            ])
+        };
+        for round in ["after construction", "after a second initialise"] {
+            let before = snap(&m)?;
+            match m.correct_pass(&gpu, &flow, None, StepPass::Continues) {
+                Err(crate::error::Error::Config(msg)) => assert_eq!(msg, want, "(e) {round}"),
+                other => panic!("(e) {round}: R-P1 expected, got {other:?}"),
+            }
+            assert_eq!(m.core.ddt.state.step, 0, "(e) {round}: the counter");
+            assert!(snap(&m)? == before, "(e) {round}: a level moved");
+            m.correct_pass(&gpu, &flow, None, StepPass::Opens)?;
+            m.correct_pass(&gpu, &flow, None, StepPass::Opens)?;
+            m.initialise(&gpu, &flow)?;
+        }
         Ok(())
     }
 }

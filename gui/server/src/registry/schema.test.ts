@@ -98,7 +98,7 @@ describe('case blocks (CHR-28)', () => {
   // The oracle over today's docs/schema/case-1.json: every dotted choice
   // path the five blocks' descriptions offer, nothing else.
   const EXPECTED_CHOICES: Record<string, string[]> = {
-    'species.transport.model': ['lewis'],
+    'species.transport.model': ['lewis', 'mixtureAveraged'],
     'chemistry.integrator': ['rodas3', 'ros3'],
     'chemistry.splitting': ['lie', 'strang'],
     'combustion.model': ['laminar', 'EDM', 'EDC', 'PaSR', 'FSC', 'TFC'],
@@ -139,7 +139,7 @@ describe('case blocks (CHR-28)', () => {
     expect(blocks.radiation.required).toEqual(['model'])
     expect(blocks.parcels.required).toEqual(['capacity', 'injectors'])
     expect(blocks.radiation.keys).toEqual(['absorption', 'agglomerate', 'ambientTemperature', 'every', 'maxScatterIterations', 'model', 'open', 'quadrature', 'radiationRelaxation', 'radiositySweeps', 'scatter', 'scatterTol', 'viewFactorQuadrature', 'walls'])
-    expect(blocks.species.keys).toEqual(['inert', 'initial', 'names', 'patches', 'transport'])
+    expect(blocks.species.keys).toEqual(['W', 'compositionBuoyancy', 'cp', 'inert', 'initial', 'names', 'patches', 'regions', 'sources', 'thermo', 'transport'])
     expect(blocks.chemistry.keys).toEqual(['atol', 'integrator', 'mechanism', 'rtol', 'splitting', 'thermo', 'transport'])
     const union: Record<string, string[]> = {}
     for (const b of Object.values(blocks)) for (const [k, v] of Object.entries(b.choices)) union[k] = v

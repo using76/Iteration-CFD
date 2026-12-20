@@ -95,32 +95,49 @@ pub fn load_case(case_path: &Path) -> Result<(HostMesh, CaseControls, Option<Low
 /// other driver keeps §137.7's refusal through [`load_case`]. The same flag
 /// also lets `parcels` and `radiation` through, which the same driver runs
 /// from a JSONC case (SPEC-LIT §137.8, §137.10). The dictionary
-/// route is refused on both, by `read_case_controls`.
+/// route is refused on both, by `read_case_controls`. Both refuse a case
+/// that states the gas block (`physics.compressible`), last, which only
+/// `ofgpu-compressible` runs (SPEC-LIT §125.8.3).
 pub fn load_case_with(
     case_path: &Path,
     allow_chemistry: bool,
 ) -> Result<(HostMesh, CaseControls, Option<LoweredCase>)> {
-    load_case_inner(case_path, allow_chemistry, false, allow_chemistry)
+    load_case_inner(case_path, allow_chemistry, false, allow_chemistry, false)
+}
+
+/// [`load_case_with`], with the gas block let through: the seam of a binary
+/// that reads a case without running its physics (`ofgpu-sample`,
+/// `ofgpu-decompose`; SPEC-LIT §125.8.3). Every other refusal is
+/// `load_case_with`'s.
+pub fn load_case_reading(
+    case_path: &Path,
+    allow_chemistry: bool,
+) -> Result<(HostMesh, CaseControls, Option<LoweredCase>)> {
+    load_case_inner(case_path, allow_chemistry, false, allow_chemistry, true)
 }
 
 /// [`load_case`], with a JSONC case's `vent` block AND its `dust` block let
 /// through - SPEC-LIT §158.8: `ofgpu-compressible` is the one driver of the
 /// vent, and SPEC-LIT §158.6 makes it the one driver of the dust model on
 /// the mixture gas, so this loader is that driver's alone. The chemistry
-/// refusal stays: the two combustions never share a case.
+/// refusal stays: the two combustions never share a case. The gas block
+/// (`physics.compressible`) is let through too: this driver runs it
+/// (SPEC-LIT §125.8.3).
 pub fn load_case_vented(
     case_path: &Path,
 ) -> Result<(HostMesh, CaseControls, Option<LoweredCase>)> {
-    load_case_inner(case_path, false, true, true)
+    load_case_inner(case_path, false, true, true, true)
 }
 
-/// [`load_case_with`]'s body, with the vent refusal of its own key and the
-/// dust seam's own.
+/// [`load_case_with`]'s body, with the vent refusal of its own key, the
+/// dust seam's own, and the gas block's (`allow_compressible`, SPEC-LIT
+/// §125.8.3).
 fn load_case_inner(
     case_path: &Path,
     allow_chemistry: bool,
     allow_vent: bool,
     allow_dust: bool,
+    allow_compressible: bool,
 ) -> Result<(HostMesh, CaseControls, Option<LoweredCase>)> {
     if is_json_case(case_path) {
         let json = read_case_jsonc(case_path)?;
@@ -161,6 +178,12 @@ fn load_case_inner(
         // DST-09's part 3 wires it into ofgpu-compressible only.
         if !allow_vent {
             lowered.refuse_vent()?;
+        }
+        // SPEC-LIT §125.8.3: the gas block is refused the same way, last, so
+        // every refusal above keeps its text - ofgpu-compressible runs it,
+        // and ofgpu-sample/ofgpu-decompose only read the case.
+        if !allow_compressible {
+            lowered.refuse_compressible()?;
         }
         // SPEC-LIT 119.3: `build_host_mesh` is `blockgen::build_mesh` for
         // every case without `mesh.wedge` (bit for bit what the line below
@@ -435,6 +458,46 @@ impl<'a> CaseNumerics<'a> {
             }
         }
     }
+
+    /// Whether the case is a JSONC one (`load_case`'s third value was `Some`).
+    pub fn is_json(&self) -> bool {
+        self.json.is_some()
+    }
+}
+
+/// SPEC-LIT §89.2 / §91.2 on a JSONC case (T20-TRB-02b, D11): the transition
+/// equations' solver, relaxation and convection, each by its own name from
+/// `numerics`, with `k`'s controls (`base`) as the fallback - the rule
+/// `registry::lm_controls`/`gamma_controls` apply on the dictionary route,
+/// where `c.fv_solution` and `c.schemes` exist. On a JSONC case both are
+/// empty, so without this the selection carried k's solver and relaxation
+/// and `DivEntry::UPWIND` convection whatever `numerics` said. A no-op on
+/// the dictionary route.
+pub fn apply_jsonc_transition_controls(
+    num: &CaseNumerics<'_>,
+    sel: &mut ofgpu::models::registry::TurbulenceSelection,
+    base: &ofgpu::io::case::TurbulenceControls,
+) -> Result<()> {
+    if !num.is_json() {
+        return Ok(());
+    }
+    let conv = |key: &str| -> Result<DivEntry> { Ok(num.div_named(key)?.unwrap_or(base.k_conv())) };
+    if let Some(lm) = sel.transition.as_mut() {
+        let c = &mut lm.controls;
+        c.gamma_solver = num.solver("gamma", base.k_solver)?;
+        c.gamma_relax = num.relax("gamma", base.k_relax)?;
+        c.gamma_conv = conv("div(phi,gamma)")?;
+        c.re_thetat_solver = num.solver("ReThetat", base.k_solver)?;
+        c.re_thetat_relax = num.relax("ReThetat", base.k_relax)?;
+        c.re_thetat_conv = conv("div(phi,ReThetat)")?;
+    }
+    if let Some(gm) = sel.gamma_transition.as_mut() {
+        let c = &mut gm.controls;
+        c.gamma_solver = num.solver("gamma", base.k_solver)?;
+        c.gamma_relax = num.relax("gamma", base.k_relax)?;
+        c.gamma_conv = conv("div(phi,gamma)")?;
+    }
+    Ok(())
 }
 
 // ==========================================================================
@@ -1024,6 +1087,10 @@ pub fn driver_for(m: RasModel) -> &'static str {
         // coupled drivers are where it is reachable.
         RasModel::LaunderSharmaKE => "ofgpu-buoyant or ofgpu-lowmach",
         RasModel::KOmega => "ofgpu-k-omega",
+        // SPEC-LIT 143.4 (T20-TRB-03b D8): Wilcox 2006 is built only through
+        // `build_coupled`, and refused there in a case with gravity (it has
+        // no G_b). `ofgpu-k-omega` builds the 1988 `KOmega` alone.
+        RasModel::KOmega2006 => "ofgpu-lowmach or ofgpu-buoyant, with gravity (0 0 0) (SPEC-LIT 143.4)",
         // SST is built only where SPEC-LIT 6.6's wall distance is computed:
         // `KOmegaSst::new` takes it and checks its length, `build_coupled`
         // computes it, and `ofgpu-k-omega` does neither.
@@ -1047,29 +1114,55 @@ pub fn driver_for(m: RasModel) -> &'static str {
         // standalone driver in `ofgpu-sa`, which builds the model directly
         // rather than through `build_coupled`.
         // SPEC-LIT §56.8 refuses SA in a buoyant solver - §17's G_b enters a
-        // k equation and it has none - so `ofgpu-sa` is the driver that runs
-        // it, and its SA-background hybrids with it. The SST-background
-        // hybrids go through `build_coupled` like SST itself.
-        RasModel::SpalartAllmaras | RasModel::HybridSa => "ofgpu-sa",
+        // k equation and it has none - but with gravity (0 0 0) the coupled
+        // drivers run plain SA since T20-TRB-02a, which seeds its nuTilda
+        // (§58.1). Its SA-background hybrids stay with `ofgpu-sa`. The
+        // SST-background hybrids go through `build_coupled` like SST itself.
+        RasModel::SpalartAllmaras => {
+            "ofgpu-lowmach or ofgpu-buoyant with gravity (0 0 0), or ofgpu-sa on a frozen U"
+        }
+        RasModel::HybridSa => "ofgpu-sa",
         RasModel::HybridSst => "ofgpu-buoyant or ofgpu-lowmach",
         RasModel::Les => "ofgpu-buoyant or ofgpu-lowmach",
         RasModel::Laminar => "any driver",
     }
 }
 
-/// SPEC-LIT §90.5, §91.5: the `kOmegaSSTGamma` banner's `gamma`-range half.
+/// SPEC-LIT §89.1, §90.5, §91.5 (T20-TRB-02a D9): the transition banner's
+/// line for the model that runs, or `None` for a model that transports no
+/// `gamma`. `kOmegaSSTGamma`'s line closes with a claim that has a gate
+/// behind it (§90.7 measured the frame dependence LM2009 has and this model
+/// does not); `kOmegaSSTLM`'s carries no such claim.
+pub fn gamma_banner(model: RasModel, lo: f64, hi: f64) -> Option<String> {
+    match model {
+        RasModel::KOmegaSstGamma => Some(format!(
+            "transition: kOmegaSSTGamma (SPEC-LIT 90), initial gamma in [{}, {}] | \
+             Galilean invariant (Gate 90-G)",
+            g(lo),
+            g(hi)
+        )),
+        RasModel::KOmegaSstLM => Some(format!(
+            "transition: kOmegaSSTLM (SPEC-LIT 89), initial gamma in [{}, {}]",
+            g(lo),
+            g(hi)
+        )),
+        _ => None,
+    }
+}
+
+/// SPEC-LIT §89.1, §90.5, §91.5: the transition banner's `gamma`-range half.
 ///
 /// The coupled drivers print `turbulence model: <name>` BEFORE any `0/`
 /// field is uploaded, so the initial `gamma` range cannot ride that line -
 /// it is printed here instead, at the call site just before the first outer
 /// iteration's `correct`, on the field that `correct` will actually read
 /// (after `turb.initialise`, and after a restart's `.mcr` has overwritten
-/// it, which is the state worth reporting). The closing words are a claim
-/// with a gate behind it: §90.7 measured the frame dependence LM2009 has
-/// and this model does not. Silent on every model that transports no
+/// it, which is the state worth reporting). [`gamma_banner`] words the line
+/// for `model` (T20-TRB-02a D9). Silent on every model that transports no
 /// `gamma`.
 pub fn report_gamma_range(
     gpu: &Gpu,
+    model: RasModel,
     fields: &[(&'static str, &ofgpu::GpuScalarField)],
 ) -> Result<()> {
     let Some((_, gamma)) = fields.iter().find(|(n, _)| *n == "gamma") else {
@@ -1085,12 +1178,9 @@ pub fn report_gamma_range(
     if v.is_empty() {
         (lo, hi) = (0.0, 0.0);
     }
-    println!(
-        "transition: kOmegaSSTGamma (SPEC-LIT 90), initial gamma in [{}, {}] | \
-         Galilean invariant (Gate 90-G)",
-        g(lo),
-        g(hi)
-    );
+    if let Some(line) = gamma_banner(model, lo, hi) {
+        println!("{line}");
+    }
     Ok(())
 }
 
@@ -1344,5 +1434,42 @@ mod tests {
         // And the same answer the transitional models get: one route, three.
         assert_eq!(d, driver_for(RasModel::KOmegaSstLM));
         assert_eq!(d, driver_for(RasModel::KOmegaSstGamma));
+    }
+
+    /// T-E1 (T20-TRB-02a D9): kOmegaSSTGamma's banner is today's line byte
+    /// for byte; kOmegaSSTLM's names its own model and makes no Galilean
+    /// claim (SPEC-LIT 90.7 measured LM2009 frame-dependent); a model that
+    /// transports no gamma prints nothing.
+    #[test]
+    fn gamma_banner_names_the_model_that_runs() {
+        assert_eq!(
+            gamma_banner(RasModel::KOmegaSstGamma, 0.0, 1.0).as_deref(),
+            Some(
+                "transition: kOmegaSSTGamma (SPEC-LIT 90), initial gamma in [0, 1] | \
+                 Galilean invariant (Gate 90-G)"
+            )
+        );
+        let lm = gamma_banner(RasModel::KOmegaSstLM, 1.0, 1.0).expect("LM has a banner");
+        assert!(lm.contains("kOmegaSSTLM") && lm.contains("[1, 1]"), "{lm}");
+        assert!(!lm.contains("Galilean"), "{lm}");
+        assert!(gamma_banner(RasModel::KOmegaSST, 0.0, 1.0).is_none());
+    }
+
+    /// T-E2 (T20-TRB-02a D10): a refusal of SpalartAllmaras points at the
+    /// coupled drivers (gravity 0) and still at `ofgpu-sa`.
+    #[test]
+    fn driver_for_points_sa_at_the_coupled_drivers() {
+        let d = driver_for(RasModel::SpalartAllmaras);
+        assert!(d.contains("ofgpu-lowmach") && d.contains("ofgpu-sa"), "{d}");
+        assert_eq!(driver_for(RasModel::HybridSa), "ofgpu-sa");
+    }
+
+    /// SPEC-LIT 143.4 (T20-TRB-03b, D8): kOmega2006 is built only through
+    /// `build_coupled`, so `driver_for` names the coupled drivers.
+    #[test]
+    fn driver_for_points_k_omega_2006_at_the_coupled_drivers() {
+        let d = driver_for(RasModel::KOmega2006);
+        assert!(d.contains("ofgpu-lowmach") && d.contains("ofgpu-buoyant") && d.contains("143.4"), "{d}");
+        assert!(!d.contains("ofgpu-k-omega"), "{d}");
     }
 }
