@@ -774,6 +774,8 @@ field**.
 
 If you want a velocity field, **pick one of the bold ones.**
 
+A JSONC case that states physics.compressible runs on ofgpu-compressible only: every other driver refuses it by name instead of solving it without its gas law (SPEC-LIT §125.8.3).
+
 ### Which model goes to which driver
 
 The code decides which binary a model name means. `driver_for` in

@@ -720,6 +720,8 @@ python tools\mesh\fluent_check.py tester_ours.msh tester_tet_geometry.json
 
 속도장이 필요하면 **굵게 표시된 것 중에서 고르십시오.**
 
+physics.compressible을 적은 JSONC 케이스는 ofgpu-compressible에서만 돕니다. 다른 드라이버는 기체 법칙을 버리고 푸는 대신 이름으로 거부합니다(SPEC-LIT §125.8.3).
+
 ### 어떤 모델이 어느 드라이버로 가는가
 
 모델 이름이 어느 바이너리에서 돌아가는지는 코드가 정합니다.

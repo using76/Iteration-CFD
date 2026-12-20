@@ -548,7 +548,9 @@ impl DistRig {
 fn main() -> Result<()> {
     let args = parse()?;
     let gpu = Gpu::new(0)?;
-    let (m, _cc, _lowered) = common::load_case(&args.case)?;
+    // SPEC-LIT §125.8.3: this binary reads the case's mesh and runs none of
+    // its physics, so the gas block is let through (the reading seam).
+    let (m, _cc, _lowered) = common::load_case_reading(&args.case, false)?;
     common::refuse_motion_block(_lowered.as_ref(), "ofgpu-decompose")?;
 
     if !args.quiet {

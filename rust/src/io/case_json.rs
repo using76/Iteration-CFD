@@ -2024,6 +2024,21 @@ impl LoweredCase {
         }
     }
 
+    /// SPEC-LIT §125.8.3: a driver's refusal of a case that states the gas
+    /// block (`physics.compressible`, §122.6). Only `ofgpu-compressible` runs
+    /// it; every other driver would solve another problem with the gas law
+    /// dropped. `Ok` for every case without the block.
+    pub fn refuse_compressible(&self) -> Result<()> {
+        match self.compressible {
+            Some(_) => Err(Error::Refused(
+                "physics.compressible: the gas block is run by ofgpu-compressible only; \
+                 this driver would ignore it (SPEC-LIT §122.6, §125.8.3)"
+                    .into(),
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// SPEC-LIT §137.6: a driver's refusal of a case that states parcels.
     /// Only `ofgpu-lowmach` carries a case's parcels (§137.10, CHR-26), so a
     /// run of any other driver would ignore them; `Ok` for every case without

@@ -9,8 +9,8 @@
 //! gates of SPEC-LIT §110 record their measurements with: a column of cells
 //! along an axis through a point, and a wall patch's adjacent-cell velocity
 //! with its sign changes (the reattachment search of Gate 110-B). It is
-//! built on `common::load_case_with` (the lowmach-only blocks let through,
-//! docs/17 VAL-54) and `common::output_root` and nothing else of its own; it
+//! built on `common::load_case_reading` (the lowmach-only blocks let through,
+//! docs/17 VAL-54, and the gas block, SPEC-LIT §125.8.3) and `common::output_root` and nothing else of its own; it
 //! reads, it never solves. Original, no external source.
 //!
 //! `volume` is SPEC-LIT 117.11's offline path (docs/17 VIO-06): the volume
@@ -276,13 +276,15 @@ fn run(args: &[String]) -> Result<()> {
     }
 }
 
-/// The case a sampler subcommand reads: [`common::load_case_with`] with the
+/// The case a sampler subcommand reads: [`common::load_case_reading`], the
+/// seam of a binary that reads a case without running its physics, with the
 /// lowmach-only blocks let through. The sampler reads a run's mesh and fields
 /// and never runs its physics, so a case's `radiation` (and `species` /
 /// `chemistry` / `parcels`) block is not a silently dropped source here - the
-/// drivers' refusal is not this tool's (SPEC-LIT 110.5 / docs/17 VAL-54).
+/// drivers' refusal is not this tool's (SPEC-LIT 110.5 / docs/17 VAL-54) -
+/// and neither is the gas block (`physics.compressible`, SPEC-LIT §125.8.3).
 fn load_sampled_case(case: &Path) -> Result<(HostMesh, CaseControls, Option<LoweredCase>)> {
-    common::load_case_with(case, true)
+    common::load_case_reading(case, true)
 }
 
 /// The fields of one time directory: `U`, and `T` when it is there.

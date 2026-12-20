@@ -48333,6 +48333,8 @@ The box is closed, so a centre on a face of it is inside. A later region overrid
 
 **Measured** (2026-10-18, this tree, the RTX 5070 Ti shared with two other jobs): `ofgpu-compressible cases/sodShockTube.jsonc` prints `initial.regions[0]: 100 cells` and runs 176 steps with no bound, in 25.3 s (f64; final `M_max` 0.9918) and 39.3 s (f32; final `M_max` 0.9930).
 
+*(2026-12-20, T18-SOLV-06a)* With physics.compressible stated, every driver but ofgpu-compressible now refuses the case at load (§125.8.3), so a region can no longer reach a driver that ignores it.
+
 #### 125.8.2 The nozzle recipe: `cases/nozzle` (CMP-28)
 
 `No GPL-licensed source was consulted.` A JSONC mesh is a box, so Gate CMP-NOZ's duct (§127.5.2) ships as an OpenFOAM case directory. Its `constant/polyMesh` is what `write_poly_mesh_raw` writes for `nozzle_duct(&DuctSpec::default())`: 200 cells, patches `inlet`, `outlet`, `walls` and `frontAndBack`. The test `the_shipped_nozzle_case_is_the_generated_one` pins it to that builder, and with `OFGPU_WRITE_NOZZLE_CASE=1` the same test rewrites it. The case is the gate's subsonic regime: air with `mu = 0` and `p_op = 1e5` Pa, a `totalPressure` inlet (`p0 = 0` gauge, so `p_t1 = p_op`) with `totalTemperature` `T0 = 300` K, a fixed outlet `p = -5000` Pa (`p_b/p_t1 = 0.95`), and `symmetry` walls. It starts at rest at `T = 300` K, with a gauge `p` of `-25 (2i + 1)/2` Pa in cell `i`: the gate's linear start, taken at each cell's axial midpoint (ORIGINAL). It runs the gate's controls: `localEuler` at `maxCo 1`, one outer corrector, van Leer on the three convections, relaxation `p` 0.3, `U` 0.7 and `T` 0.7, and 15000 iterations. `cases/nozzle/README.md` is the recipe. The gate MISSES its `M(x)` bar on this duct (§127.6.5), and the case reproduces that run; it does not claim a pass.
@@ -48344,6 +48346,56 @@ The box is closed, so a centre on a face of it is inside. A later region overrid
 | `the_shipped_nozzle_recipe_runs` (bin) | P | `-iters 200` runs 200 iterations with no bound |
 
 **Measured** (2026-10-18, the shared RTX 5070 Ti): as written, f64, 15000 iterations in 463 s, no bound, final `M_max` 0.6736 and `M_mean` 0.4503. The single build's `-iters 200` smoke ran in 10.2 s with no bound. Its 15000-iteration run was not made under the 10-minute rule. All 19 of `ofgpu-compressible`'s tests pass in f64. Under `single`, 18 pass, and the one failure is the pre-existing `every_knob_changes_the_run` of §112.3.
+
+#### 125.8.3 Every other driver refuses the gas block (T18-SOLV-06a)
+
+`No GPL-licensed source was consulted.` *(2026-12-20, T18-SOLV-06a; docs/18 row T18-SOLV-06, part a; decisions taken by recommendation under the user's 2026-12-20 rule that a stated setting silently not honoured is a defect.)* **DESIGN.**
+
+**The defect.** A JSONC case that states `physics.compressible` (§122.6's gas law) could be given to any driver that loads JSONC through the shared seam (`common::load_case_inner`). `ofgpu-lowmach`, `ofgpu-k-epsilon` and `ofgpu-par` took it, and nothing but the dust+gas text of §158.6 read `lowered.compressible`, so the run dropped the gas law and solved another problem: §13.4's silent substitution (docs/17 D:514, CMP-28's bullet). Measured before with the `1b0fd27` binaries and after with these (`-check` opens no GPU):
+
+| case | `ofgpu-par <case> -check` before | exit | after | exit |
+|---|---|---|---|---|
+| `cases/compressibleTube.jsonc` | `takes the decomposed laminar SIMPLE path (SPEC-LIT 139.10)` | 0 | `ofgpu-par: ` + R1 | 1 |
+| `cases/sodShockTube.jsonc` | `takes the decomposed laminar SIMPLE path (SPEC-LIT 139.10)` | 0 | `ofgpu-par: ` + R1 | 1 |
+| `cases/plume.jsonc` (control) | `takes the decomposed laminar SIMPLE path (SPEC-LIT 139.10)` | 0 | the same line | 0 |
+
+**The refusal, R1** (`Error::Refused`, its `Display` the text itself), from `LoweredCase::refuse_compressible`:
+
+```
+physics.compressible: the gas block is run by ofgpu-compressible only; this driver would ignore it (SPEC-LIT §122.6, §125.8.3)
+```
+
+- **D1.** One check at the shared seam, last in the JSON branch of `load_case_inner`, after `refuse_parcels`/`refuse_chemistry`/`refuse_radiation` (under `!allow_chemistry`), the dust+gas text of §158.6 (under `allow_chemistry`), `refuse_dust` and `refuse_vent`, and just before `build_host_mesh`. Every case refused before is refused with the same text; the dust+gas text answers first for `ofgpu-lowmach`.
+- **D2.** A hard refusal, as its siblings at this seam are, not `io::contract::unsupported`: a case that states a gas law is another physical problem, not a degraded setting, so `-permissive` has nothing to keep.
+- **D3.** Who lets the block through (`load_case_inner`'s fifth parameter, `allow_compressible`):
+
+| wrapper | callers | allow_compressible |
+|---|---|---|
+| `load_case` | `ofgpu-k-epsilon`, `ofgpu-par` | false (R1) |
+| `load_case_with(_, allow_chemistry)` | `ofgpu-lowmach` (`true`) | false (R1) |
+| `load_case_vented` | `ofgpu-compressible` | true |
+| `load_case_reading(_, allow_chemistry)` (new) | `ofgpu-sample` (`true`), `ofgpu-decompose` (`false`) | true |
+
+`load_case_reading(p, c)` is `load_case_inner(p, c, false, c, true)`: `load_case_with(p, c)` with the gas block let through, the seam of a binary that reads a case without running its physics. Every other refusal is `load_case_with`'s, so `ofgpu-sample` and `ofgpu-decompose` keep every behaviour they had.
+
+- **D4.** `initial.regions` is unchanged: `JsonCase::lower` already refuses a region on a case that states neither the gas block nor a `dust.cloud` (§125.8.1; `ofgpu-lowmach` applies a cloud case's regions, §159.12), and with the gas block stated R1 now answers first on every other driver.
+- **D5.** The dictionary route is not part of this rule: `ofgpu-lowmach` reads `constant/thermophysicalProperties` for its own low-Mach gas, and `ofgpu-par` refuses that file by name in its own pre-load list.
+- **D6.** Two `ofgpu-compressible` tests that loaded a gas JSONC through plain `load_case` take `load_case_vented`, the driver's own seam, with every assertion unchanged: `the_orthogonal_settings_reach_the_controls` (the tube) and `the_shipped_sod_case_states_the_gate_pimple_controls`. The cavity in the first and `the_shipped_nozzle_case_states_the_gate_controls` load case directories and keep `load_case`.
+- **D7.** The studio is unchanged: `statesCompressible`/`driversFor` already route a gas case to `ofgpu-compressible` only.
+- **D8.** Not changed: the GAMG refusal of docs/18's part b, the order of every other refusal, and every case without the block.
+
+**The shipped cases.** A host oracle (the brief's `solv06a_cases.py`) parses all 39 `cases/**/*.jsonc` but `.cht`/`.dc` and walks D1's order for the five loaders of D3. Exactly four loader results change, each from `Ok` to R1: `load_case` and `load_case_with(true)` on `compressibleTube.jsonc` and on `sodShockTube.jsonc`. `cases/dust/rembeVented.jsonc` (gas, dust and vent) keeps its first refusal in every loader: `refuse_dust` through `load_case` and `load_case_reading(false)`, the dust+gas text through `load_case_with(true)` and `load_case_reading(true)`, `Ok` through `load_case_vented`. Every other case keeps its outcome.
+
+| test | class | what it holds |
+|---|---|---|
+| `a_gas_case_is_refused_by_every_loader_that_would_ignore_it` (bin, `ofgpu-compressible`) | D | `load_case` and `load_case_with(_, true)` on both shipped gas cases fail with R1, by equality; the tube with a `vent` line is refused by `load_case` with a text that starts `vent: ` and does not name `physics.compressible` (the vent answers first) |
+| `a_gas_case_loads_where_it_is_run_or_only_read` (bin, `ofgpu-compressible`) | D | `load_case_vented`, `load_case_reading(_, true)` and `load_case_reading(_, false)` load both cases, each lowering keeps its gas block, the three `HostMesh` values print alike (`{:?}`), and the region counts agree |
+
+Failing first, with `refuse_compressible` returning `Ok(())` and `load_case_reading` returning `Err(Config("stub"))`: 0 passed, 2 failed, at `load_case accepted cases/compressibleTube.jsonc` and at `load_case_reading(true) refused cases/compressibleTube.jsonc: stub`.
+
+**Proof** (f64, the `1b0fd27` binaries against these, the GPU shared): `ofgpu-par -check` as in the table above; `ofgpu-lowmach cases/compressibleTube.jsonc` exits 3 with `error: ` + R1 on stderr and the last stdout line `run ended: refused | ` + R1 + ` | exit code 3`; `ofgpu-k-epsilon cases/compressibleTube.jsonc` exits 1 with `error: ` + R1 (the `1b0fd27` binaries stop on the tube as written too, for other reasons: `ofgpu-lowmach` exits 3 refusing `numerics.ddt` `Euler` because no `-endTime` was given, and `ofgpu-k-epsilon` exits 1 because the case has no `initial.k`; given `-endTime 3e-5 -deltaT 1e-5`, the `1b0fd27` `ofgpu-lowmach` runs the tube 3 steps and exits 0 with the gas law dropped, and this build refuses it with R1, exit 3; measured in review); `ofgpu-lowmach plume.jsonc -iters 20` and `ofgpu-compressible compressibleTube.jsonc` write the same bits (`diff -r` of `plume_jsonc/` and `compressibleTube_jsonc/` empty, the logs differing only on their timing line); `ofgpu-decompose compressibleTube.jsonc -parts 2 -sweeps 2 -quiet` exits 0 in both with the same verdict lines, the log differing only on timing lines. No kernel is touched.
+
+Not claimed: the dictionary route (D5); `ofgpu-vof`'s JSONC route (T20-VOF-09, later).
 
 ---
 

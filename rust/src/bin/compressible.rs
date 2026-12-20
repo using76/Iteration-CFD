@@ -2207,7 +2207,7 @@ mod compressible {
     fn the_orthogonal_settings_reach_the_controls() {
         let (_dir, case) = tube("cmp15_ctrl");
         edit(&case, r#""nonOrthogonalCorrectors": 0"#, r#""nonOrthogonalCorrectors": 2"#);
-        let (hm, cc, l) = load_case(&case).expect("the tube loads");
+        let (hm, cc, l) = load_case_vented(&case).expect("the tube loads");
         let (_, gas) = load_fields_and_gas(&case, &hm, l.as_ref()).expect("the gas");
         let dc = driver_controls(&case, &cc, l.as_ref(), gas, None).expect("the controls");
         assert_eq!(dc.ctrl.pressure.n_non_orth_corr, 2);
@@ -3179,7 +3179,7 @@ pOperating [1 -1 -2 0 0 0 0] 1e5;
     #[test]
     fn the_shipped_sod_case_states_the_gate_pimple_controls() {
         let case = shipped("cmp28_sod_ctrl", "sodShockTube.jsonc");
-        let (hm, cc, l) = load_case(&case).expect("the shipped case loads");
+        let (hm, cc, l) = load_case_vented(&case).expect("the shipped case loads");
         let (_, gas) = load_fields_and_gas(&case, &hm, l.as_ref()).expect("the fields load");
         let dc = driver_controls(&case, &cc, l.as_ref(), gas, None).expect("the controls");
         assert_eq!(dc.ctrl.n_outer, 5, "PIMPLE's five outer iterations");
@@ -3241,6 +3241,66 @@ pOperating [1 -1 -2 0 0 0 0] 1e5;
             Viscosity::Constant { mu: 0.0 },
             "the inviscid gas"
         );
+    }
+
+    // ==========================================================================
+    //  T18-SOLV-06a: the gas block on every other driver (SPEC-LIT §125.8.3)
+    // ==========================================================================
+
+    /// R1, verbatim: the text every loader that would ignore the gas block
+    /// refuses a case with.
+    const R1: &str = "physics.compressible: the gas block is run by ofgpu-compressible \
+                      only; this driver would ignore it (SPEC-LIT §122.6, §125.8.3)";
+
+    /// The shipped cases that state `physics.compressible`.
+    const GAS_CASES: [&str; 2] = ["compressibleTube.jsonc", "sodShockTube.jsonc"];
+
+    /// T1: `load_case` (ofgpu-k-epsilon, ofgpu-par) and
+    /// `load_case_with(_, true)` (ofgpu-lowmach) refuse a gas case with R1,
+    /// and a vent beside the gas block still answers first.
+    #[test]
+    fn a_gas_case_is_refused_by_every_loader_that_would_ignore_it() {
+        for (i, from) in GAS_CASES.iter().enumerate() {
+            let case = shipped(&format!("t18s06_r_{i}"), from);
+            let e = load_case(&case)
+                .err()
+                .unwrap_or_else(|| panic!("load_case accepted cases/{from}"));
+            assert_eq!(e.to_string(), R1, "load_case on cases/{from}");
+            let e = common::load_case_with(&case, true)
+                .err()
+                .unwrap_or_else(|| panic!("load_case_with(true) accepted cases/{from}"));
+            assert_eq!(e.to_string(), R1, "load_case_with(true) on cases/{from}");
+        }
+        // The order row: the vent refusal comes first.
+        let (_d, case) = tube("t18s06_vent");
+        add_vent(&case, "5000");
+        let e = load_case(&case).err().expect("the vented gas case is refused").to_string();
+        assert!(e.starts_with("vent: "), "the vent answers first: {e}");
+        assert!(!e.contains("physics.compressible"), "the vent answers first: {e}");
+    }
+
+    /// T2: the driver that runs a gas case (`load_case_vented`) and the
+    /// binaries that only read one (`load_case_reading`) load it alike.
+    #[test]
+    fn a_gas_case_loads_where_it_is_run_or_only_read() {
+        for (i, from) in GAS_CASES.iter().enumerate() {
+            let case = shipped(&format!("t18s06_l_{i}"), from);
+            let mut got = Vec::new();
+            for (name, r) in [
+                ("load_case_vented", common::load_case_vented(&case)),
+                ("load_case_reading(true)", common::load_case_reading(&case, true)),
+                ("load_case_reading(false)", common::load_case_reading(&case, false)),
+            ] {
+                let (hm, _cc, l) = r.unwrap_or_else(|e| panic!("{name} refused cases/{from}: {e}"));
+                let l = l.unwrap_or_else(|| panic!("{name}: cases/{from} has no lowering"));
+                assert!(l.compressible.is_some(), "{name}: cases/{from} lost its gas block");
+                got.push((name, format!("{hm:?}"), l.initial_regions.len()));
+            }
+            for (name, mesh, regions) in &got[1..] {
+                assert!(*mesh == got[0].1, "{name}: cases/{from}'s mesh differs from load_case_vented's");
+                assert_eq!(*regions, got[0].2, "{name}: cases/{from}'s initial regions");
+            }
+        }
     }
 
     /// The duct polyMesh and `0/p`'s internal list, exactly as generated:
