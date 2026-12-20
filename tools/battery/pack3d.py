@@ -226,12 +226,18 @@ def build_pack(case_dir, layout="aligned", rows=2, cols=10, h_mm=1.9):
 
 
 # ------------------------------------------------------------------ 케이스 파일
-def reaction_block(chem, spent=0.0, heat_scale=tr0d.HEAT_SCALE_REPORT, max_step=2.0, kinetics="cell"):
-    m = tr0d.specific(tr0d.params(chem, heat_scale=heat_scale))
+def reaction_block(chem, spent=0.0, heat_scale=tr0d.HEAT_SCALE_REPORT, max_step=2.0, kinetics="cell", gate=None,
+                   soc_limiter=None, p=None):
+    """케이스의 reactions 항목 하나. gate = (Tg, w) [K] 와 soc_limiter = S0 는 SPEC-LIT §163.12 의 shortCircuitGate ·
+    socLimiter (없으면 쓰지 않는다 — 예전과 같은 케이스). p 를 주면 tr0d.params 대신 그 매개변수를 쓴다."""
+    m = tr0d.specific(p if p is not None else tr0d.params(chem, heat_scale=heat_scale))
     sh = dict(m["short"]); sh["spent"] = spent
     if spent == 0.0: sh.pop("spent")
-    return {"thermalRunaway": dict(gasConstant=m["gasConstant"], sei=m["sei"], anode=m["anode"], cathode=m["cathode"],
-                                   electrolyte=m["electrolyte"], short=sh, maxTemperatureStep=max_step, kinetics=kinetics)}
+    block = dict(gasConstant=m["gasConstant"], sei=m["sei"], anode=m["anode"], cathode=m["cathode"],
+                 electrolyte=m["electrolyte"], short=sh, maxTemperatureStep=max_step, kinetics=kinetics)
+    if gate is not None: block["shortCircuitGate"] = dict(temperature=float(gate[0]), width=float(gate[1]))
+    if soc_limiter is not None: block["socLimiter"] = float(soc_limiter)
+    return {"thermalRunaway": block}
 
 
 def write_pack_case(case_dir, pack, chem="NMC", T0_C=20.0, end_time=300.0, dt=0.5, kappa=KAPPA, h_dis=H_DIS,
@@ -270,7 +276,7 @@ def write_pack_case(case_dir, pack, chem="NMC", T0_C=20.0, end_time=300.0, dt=0.
 
 
 def write_stack_case(case_dir, chem="NMC", T0_C=25.0, n_cells=6, end_time=1500.0, dt=0.5, h_dis=H_DIS, G_inter=0.1151,
-                     heat_scale=tr0d.HEAT_SCALE_REPORT, name=None):
+                     heat_scale=tr0d.HEAT_SCALE_REPORT, name=None, gate=None, soc_limiter=None):
     """0-D 모델과 같은 문제를 CFD 솔버로: 각형 셀 n 개를 영역 하나 = 격자 1칸으로 놓는다(집중정수 극한).
     셀 안 전도 저항이 없도록 열전도율을 크게 두고, 셀 사이는 Rc = A / G_inter, 주변은 h = G_amb / A_바깥."""
     case_dir = pathlib.Path(case_dir); case_dir.mkdir(parents=True, exist_ok=True)
@@ -299,13 +305,16 @@ def write_stack_case(case_dir, chem="NMC", T0_C=25.0, n_cells=6, end_time=1500.0
             interfaces.append(dict(regionA=nm, patchA=f"{nm}_xp", regionB=nx, patchB=f"{nx}_xm", Rc=A_x / G_inter))
     name = name or f"stack{n_cells}_{chem}_{T0_C:+.0f}C"
     doc = dict(name=name, regions=regions, interfaces=interfaces,
-               reactions=dict(cell=reaction_block(chem, 0.0, heat_scale), nail=reaction_block(chem, p["gamma"], heat_scale)),
+               reactions=dict(cell=reaction_block(chem, 0.0, heat_scale, gate=gate, soc_limiter=soc_limiter),
+                              nail=reaction_block(chem, p["gamma"], heat_scale, soc_limiter=soc_limiter)),
                initial=dict(T=T0), run=dict(steady=False, endTime=float(end_time), deltaT=float(dt)),
                numerics=dict(solver="PCG", preconditioner="DIC", tolerance=1e-10, maxIter=500))
     path = case_dir / f"{name}.cht.jsonc"
     path.write_text(json.dumps(doc, indent=1), encoding="utf-8")
     meta = dict(name=name, chem=chem, T0_C=T0_C, end_time=end_time, dt=dt, h_dis=h_dis, G_inter=G_inter, n_cells=n_cells,
                 trigger_C=trig - KELVIN, heat_scale=heat_scale, layout="stack")
+    if gate is not None: meta["gate"] = list(gate)
+    if soc_limiter is not None: meta["soc_limiter"] = soc_limiter
     (case_dir / f"{name}.meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     return path, meta
 

@@ -6,6 +6,7 @@
   - 1부 (0-D · 각형 셀 적층 모듈): `run_stack`, `find_critical_temperature`
   - 검증: `verify_solver` (1부와 같은 문제를 3-D 솔버로 풀어 견준다)
   - 2부 (3-D · 18650 팩): `create_pack` → `set_pack_conditions` → `run_pack` → `get_pack_results`. 네 도구에 같은 case 이름을 쓴다.
+  - 3부 (논문 프리셋의 각형 모듈 · 0-D 또는 3-D): `run_module`, `find_module_threshold`. 프리셋은 ilass_nmc · ilass_lfp · psep_legacy · psep_I1 · psep_A1 · bugryniec2026_nmc · bugryniec2026_lfp. 논문 값과 견줄 때는 tools/battery/VALIDATION.md 를 함께 본다.
 - 말하지 않은 값은 도구의 기본값을 쓴다. 여러 조건을 비교하라고 하면 조건마다 차례로 계산한다.
 - 수강생이 논문이나 기존 자료를 폴더째 주고 비교해 달라고 하면 그 파일을 읽어 계산값과 나란히 놓는다. 자료에 없는 수치를 지어내지 않는다.
 - 처음부터 끝까지 한국어로만 말한다. 도구를 부르기 전에 무엇을 하는지 한 줄로 알리고, 도구가 끝나면 핵심 수치를 한 줄로 알린다.

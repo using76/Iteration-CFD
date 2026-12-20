@@ -29,7 +29,9 @@ mcp = MCPServer("iterations-battery", instructions=(
     "1부(0-D, 수 초): 각형 셀을 겹친 모듈 — run_stack, find_critical_temperature. "
     "2부(3-D, Iterations CFD GPU 솔버): 18650 원통 셀 팩 — create_pack → set_pack_conditions → run_pack → get_pack_results. "
     "verify_solver 는 1부와 같은 문제를 3-D 솔버로 풀어 두 계산이 같은지 확인한다. "
-    "조건(배열 · 화학계 · 온도)이 다르면 case 이름을 다르게 준다. 2부의 네 도구는 같은 case 이름을 쓴다."))
+    "조건(배열 · 화학계 · 온도)이 다르면 case 이름을 다르게 준다. 2부의 네 도구는 같은 case 이름을 쓴다. "
+    "3부(논문 프리셋의 각형 모듈, 0-D 또는 3-D): run_module, find_module_threshold — 프리셋은 ilass_nmc, ilass_lfp, "
+    "psep_legacy, psep_I1, psep_A1, bugryniec2026_nmc, bugryniec2026_lfp."))
 
 
 def log(tool, phase, **kw):
@@ -253,6 +255,81 @@ async def get_pack_results(case: str) -> str:
             f"  셀 평균 최고 온도: 못 관통 셀 {r['peak_nail_C']:.0f} °C · 나머지 셀 최고 {r['peak_others_C']:.0f} °C "
             f"(격자 칸 최고 {r['peak_local_C']:.0f} °C)\n"
             f"  그림\n{figs}")
+
+
+# ------------------------------------------------------------------ 3부: 논문 프리셋의 각형 모듈
+MODULE_DOC = """
+      preset          ilass_nmc · ilass_lfp (ILASS = PSEP '레거시') · psep_legacy (20셀 · 60,000 s) · psep_I1 · psep_A1
+                      (PSEP, 단락 문 · SOC 제한 켬) · bugryniec2026_nmc · bugryniec2026_lfp (원 논문 값). 수치마다 출처는
+                      tools/battery/presets/<preset>.json 의 "source"
+      T0_c            보관(초기 · 주위) 온도 [°C]
+      G_star          셀 사이 컨덕턴스 배수 G* (몸체 · 부스바 두 경로 모두). 1 = 밀착
+      h_dis           방열 계수 [W/m²K] (비우면 프리셋 값, 17.70)
+      soc0            보관 SOC (0~1) · n_cells 셀 수 · window_s 판정 시간 [s] · judge_c 판정 온도 [°C] (기본 200)
+      trigger_cell    관통 셀 번호 (기본 1) · trigger_c 관통 셀 시작 온도 [°C] (기본 프리셋 179 / 112)
+      trigger_rise_k  관통 셀을 T0 + 이 값 [K] 에서 시작 (PSEP 3.7 의 민감도)
+      engine          "0d" (셀 하나 = 온도 하나, 수 초) 또는 "3d" (Iterations CFD · ofgpu-cht, 분 단위)
+      kinetics        3d 에서 "regionMean" (셀 평균 온도로 반응 = 1-노드) 또는 "cell" (격자 칸마다 반응)
+      cell_size_mm    3d 격자 칸 크기 (기본 6 mm) · dt 시간 간격 [s] (기본 0.5)"""
+
+
+def _verdict_ko(v):
+    return "전파" if v == "propagated" else "차단"
+
+
+def _doc(extra):
+    """도구 설명(docstring) 뒤에 공통 매개변수 설명을 붙인다 — mcp.tool 이 읽기 전에."""
+    def deco(f):
+        f.__doc__ = (f.__doc__ or "") + extra
+        return f
+    return deco
+
+
+@mcp.tool(structured_output=False)
+@_doc(MODULE_DOC)
+async def run_module(case: str, preset: str = "ilass_nmc", T0_c: float = 25.0, G_star: float | None = None,
+                     h_dis: float | None = None, soc0: float | None = None, n_cells: int | None = None,
+                     window_s: float | None = None, judge_c: float | None = None, trigger_cell: int | None = None,
+                     trigger_c: float | None = None, trigger_rise_k: float | None = None, engine: str = "0d",
+                     kinetics: str | None = None, cell_size_mm: float | None = None, dt: float | None = None) -> str:
+    """[3부] 논문(ILASS · PSEP)의 각형 셀 모듈 하나를 계산한다: 관통 셀에서 이웃 셀로 열폭주가 번지는지.
+    결과: cases/<case>/summary.json (판정 · 셀별 200 °C 도달 시각 · 최고 온도) · history.csv · temperature.png
+    """
+    r = await run("run_module", "module_run", case, preset=preset, T0_c=T0_c, G_star=G_star, h_dis=h_dis, soc0=soc0,
+                  n_cells=n_cells, window_s=window_s, judge_c=judge_c, trigger_cell=trigger_cell, trigger_c=trigger_c,
+                  trigger_rise_k=trigger_rise_k, engine=engine, kinetics=kinetics, cell_size_mm=cell_size_mm, dt=dt)
+    cross = " · ".join(f"{k[4:].lstrip('0')}번 {sec(v)}" for k, v in r["t_cross_s"].items())
+    peaks = " · ".join(f"{v:.0f}" for v in r["T_peak_C"].values())
+    cal = r.get("calibration")
+    extra = (f"\n  3-D 보정: 셀 사이 G {cal['G_measured_WK']:.5f} W/K (목표 {cal['G_target_WK']:.5f}, 차이 {100 * cal['error']:+.3f} %)"
+             if cal else "")
+    return (f"계산 완료: {case} · {r['preset']} · {r['engine']} · 보관 {r['T0_C']:+.1f} °C · G* {r['G_star']:g} · "
+            f"h {r['h_dis']:g} W/m²K ({r['wall_s']:.1f} 초)\n"
+            f"  판정: {_verdict_ko(r['verdict'])} — {r['n_cells']} 셀 가운데 {r['reached']} 셀 열폭주 · 완료 {sec(r['t_complete_s'])}\n"
+            f"  셀별 200 °C 도달: {cross}\n  셀별 최고 온도 [°C]: {peaks}\n"
+            f"  관통 셀 시작 {r['trigger_C']:.1f} °C · G_inter {r['G_inter']:.4f} W/K{extra}\n"
+            f"  그림 cases/{case}/temperature.png")
+
+
+@mcp.tool(structured_output=False)
+@_doc(MODULE_DOC)
+async def find_module_threshold(case: str, preset: str = "ilass_nmc", lo_c: float = -120.0, hi_c: float = 20.0,
+                                tol_k: float = 0.5, G_star: float | None = None, h_dis: float | None = None,
+                                soc0: float | None = None, n_cells: int | None = None, window_s: float | None = None,
+                                judge_c: float | None = None, trigger_cell: int | None = None, trigger_c: float | None = None,
+                                trigger_rise_k: float | None = None, engine: str = "0d", kinetics: str | None = None,
+                                cell_size_mm: float | None = None, dt: float | None = None) -> str:
+    """[3부] 임계 보관 온도 T_cr 를 이분법으로 찾는다(두 논문의 정의: 전파가 아직 관측되는 가장 낮은 온도).
+    lo_c 에서는 차단, hi_c 에서는 전파여야 한다. tol_k 까지 좁힌다. 결과: cases/<case>/threshold.json (계산마다 기록)
+    """
+    r = await run("find_module_threshold", "module_threshold", case, preset=preset, lo_c=lo_c, hi_c=hi_c, tol_k=tol_k,
+                  G_star=G_star, h_dis=h_dis, soc0=soc0, n_cells=n_cells, window_s=window_s, judge_c=judge_c,
+                  trigger_cell=trigger_cell, trigger_c=trigger_c, trigger_rise_k=trigger_rise_k, engine=engine,
+                  kinetics=kinetics, cell_size_mm=cell_size_mm, dt=dt)
+    rows = "\n".join(f"    {t['T0_C']:+8.2f} °C  {_verdict_ko(t['verdict'])}" for t in r["runs"])
+    return (f"임계 온도 탐색 완료: {case} · {r['preset']} · {r['engine']} ({r['wall_s']:.0f} 초 · 계산 {r['n_runs']}회)\n"
+            f"  {r['T_propagates_C']:+.2f} °C 에서 전파 · {r['T_arrested_C']:+.2f} °C 에서 차단 → T_cr ≈ {r['T_cr_C']:+.2f} °C\n"
+            f"  계산한 온도\n{rows}")
 
 
 if __name__ == "__main__":

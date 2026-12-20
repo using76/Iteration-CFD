@@ -176,13 +176,16 @@ def find_critical(ws, name, chemistry="NMC", n_cells=6):
     return out
 
 
-def verify_solver(ws, name, chemistry="NMC", ambient_c=25.0, n_cells=6):
-    """같은 적층 문제를 3-D 솔버(ofgpu-cht)로 풀어 0-D 계산과 견준다. 셀 하나 = 영역 하나 = 격자 1칸."""
+def verify_solver(ws, name, chemistry="NMC", ambient_c=25.0, n_cells=6, short_gate=None, soc_limiter=None):
+    """같은 적층 문제를 3-D 솔버(ofgpu-cht)로 풀어 0-D 계산과 견준다. 셀 하나 = 영역 하나 = 격자 1칸.
+    short_gate = [Tg, w] (K) 와 soc_limiter = S0 를 주면 두 계산 모두 PSEP 의 보정(SPEC-LIT §163.12)을 켠다."""
     d = case_dir(ws, name); chem = chem_of(chemistry); T0 = check_temp(ambient_c); n = int(n_cells)
-    o, t, T = tr0d.run_stack(chem, T0, n_cells=n)
+    gate = tuple(short_gate) if short_gate is not None else None
+    opt = {} if gate is None and soc_limiter is None else dict(gate=gate, soc_limiter=soc_limiter)
+    o, t, T = tr0d.run_stack(chem, T0, n_cells=n, **opt)
     end = (o["t_complete_s"] + 300.0) if o["t_complete_s"] else 3000.0
     end = math.ceil(end / 100.0) * 100.0
-    path, meta = pack3d.write_stack_case(d, chem, T0, n_cells=n, end_time=end, name="stack")
+    path, meta = pack3d.write_stack_case(d, chem, T0, n_cells=n, end_time=end, name="stack", **opt)
     r = pack3d.run_solver(path)
     s = pack3d.summarize(path)
     th, names, Tm, Tx, Q, soc = pack3d.read_history(d / "stack.history.csv")
@@ -204,7 +207,7 @@ def verify_solver(ws, name, chemistry="NMC", ambient_c=25.0, n_cells=6):
     out = dict(kind="verify", case=name, chemistry=chem, ambient_c=T0, n_cells=n, t_reach_0d_s=a, t_reach_cfd_s=b,
                t_complete_0d_s=o["t_complete_s"], t_complete_cfd_s=s["t_complete_s"], same_cells=same,
                max_diff_s=max(diffs) if diffs else None, peak_0d_C=o["T_max_C"], peak_cfd_C=[s["peak_mean_C"][k] for k in names],
-               dt=0.5, seconds=r["wall_s"], gpu=r["gpu"], figure=f"cases/{name}/verify.png")
+               dt=0.5, seconds=r["wall_s"], gpu=r["gpu"], figure=f"cases/{name}/verify.png", **opt)
     jdump(d / "verify.json", out)
     return out
 
@@ -437,9 +440,38 @@ def _gif(path, ts, maps, xs, ys, vmin, vmax, t_end):
     frames[0].save(path, save_all=True, append_images=frames[1:], duration=120, loop=0)
 
 
+# ------------------------------------------------------------------ 3부: 논문 프리셋의 각형 모듈 (module.py)
+def _module_kw(T0_c=None, G_star=None, h_dis=None, soc0=None, n_cells=None, window_s=None, judge_c=None, trigger_cell=None,
+               trigger_c=None, trigger_rise_k=None, engine=None, kinetics=None, cell_size_mm=None, dt=None):
+    return dict(T0_C=T0_c, G_star=G_star, h_dis=h_dis, soc0=soc0, n_cells=n_cells, window_s=window_s, judge_C=judge_c,
+                trigger_cell=trigger_cell, T_trigger_C=trigger_c, trigger_rise_K=trigger_rise_k, engine=engine, kinetics=kinetics,
+                cell_size_mm=cell_size_mm, dt=dt)
+
+
+def module_run(ws, name, preset="ilass_nmc", **kw):
+    """module.py 의 계산 한 번. 결과: cases/<name>/summary.json · history.csv · temperature.png"""
+    import module
+    try:
+        r = module.run_module(ws, name, preset, **_module_kw(**kw))
+    except module.Stop as e:
+        raise Stop(str(e))
+    r["case"] = name
+    return r
+
+
+def module_threshold(ws, name, preset="ilass_nmc", lo_c=-120.0, hi_c=20.0, tol_k=0.5, **kw):
+    """module.py 의 임계 보관 온도 이분법. 결과: cases/<name>/threshold.json"""
+    import module
+    try:
+        r = module.find_threshold(ws, name, preset, lo_c, hi_c, tol_k, **_module_kw(**kw))
+    except module.Stop as e:
+        raise Stop(str(e))
+    return r
+
+
 FUNCS = dict(run_stack=run_stack, find_critical=find_critical, verify_solver=verify_solver, create_pack=create_pack,
              set_pack_conditions=set_pack_conditions, pack_command=pack_command, finish_pack=finish_pack,
-             get_pack_results=get_pack_results)
+             get_pack_results=get_pack_results, module_run=module_run, module_threshold=module_threshold)
 
 if __name__ == "__main__":
     fn, ws, args, outp = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), sys.argv[4]

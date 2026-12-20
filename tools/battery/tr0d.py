@@ -60,9 +60,26 @@ def specific(p):
     )
 
 
-def react(T, s, dt, m, cp, gamma, dT_max=2.0, h_min=1e-9):
+def gate_value(T, gate):
+    """SPEC-LIT (S163.12): 내부 단락 소모율에 곱하는 문(gate) 1/(1+exp(-(T-Tg)/w)). gate = (Tg [K], w [K])."""
+    try:
+        return 1.0 / (1.0 + math.exp(-(T - gate[0]) / gate[1]))
+    except OverflowError:                    # 솔버(Rust)에서는 exp 가 inf 가 되어 0
+        return 0.0
+
+
+def limited_drain(se, ah, s0):
+    """SPEC-LIT (S163.13): S1 (S1 + S0) = se (S1 + S0) - ah S1 의 0 이상인 근 — SOC 는 0 아래로 가지 않는다."""
+    b = s0 - se + ah
+    d = math.sqrt(b * b + 4.0 * se * s0)
+    return 0.5 * (d - b) if b <= 0.0 else 2.0 * se * s0 / (b + d)
+
+
+def react(T, s, dt, m, cp, gamma, dT_max=2.0, h_min=1e-9, gate=None, soc_limiter=None):
     """단열 반응 한 걸음. T (K), s = [c_sei, c_ne, t_sei, c_pe, c_ele, soc], m = specific(p), cp (J/kg K).
-    돌려주는 값: 새 온도, 낸 열(J/kg). s 는 제자리에서 바뀐다. ofgpu-cht 의 reaction.rs 와 같은 식 · 같은 순서."""
+    돌려주는 값: 새 온도, 낸 열(J/kg). s 는 제자리에서 바뀐다. ofgpu-cht 의 reaction.rs 와 같은 식 · 같은 순서.
+    gate = (Tg, w) [K] 이면 단락 소모율에 문을 곱하고, soc_limiter = S0 이면 [SOC > 0] 대신 S/(S+S0) 를 쓴다
+    (PSEP 110043 의 두 보정, SPEC-LIT §163.12). 둘 다 None 이면 예전과 같은 계산이다."""
     R = m["gasConstant"]
     w_sei = m["sei"]["massFraction"] * m["sei"]["H"]; w_ne = m["anode"]["massFraction"] * m["anode"]["H"]
     w_pe = m["cathode"]["massFraction"] * m["cathode"]["H"]; w_el = m["electrolyte"]["massFraction"] * m["electrolyte"]["H"]
@@ -76,6 +93,8 @@ def react(T, s, dt, m, cp, gamma, dT_max=2.0, h_min=1e-9):
         k_pe = m["cathode"]["A"] * math.exp(-m["cathode"]["Ea"] / rt)
         k_el = m["electrolyte"]["A"] * math.exp(-m["electrolyte"]["Ea"] / rt)
         k_sc = m["short"]["A"] * math.exp(-m["short"]["Ea"] / rt)
+        if gate is not None:
+            k_sc = k_sc * gate_value(T, gate)
         c_sei, c_ne, t_sei, c_pe, c_el, soc = s
         while True:
             d_sei = -c_sei * math.expm1(-k_sei * h)                                   # 쓴 양(>= 0)
@@ -85,8 +104,12 @@ def react(T, s, dt, m, cp, gamma, dT_max=2.0, h_min=1e-9):
             d_pe = c_pe1 - c_pe                                                       # 생긴 양(>= 0)
             d_el = -c_el * math.expm1(-k_el * h)
             # 식 (16): 첫 항은 구간의 평균 농도로, 둘째 항은 지수로. SOC 는 0 에서 멈춘다.
-            drain = k_sc * (1.0 - 0.5 * (c_pe + c_pe1)) * (c_ne - 0.5 * d_ne) * h if soc > 0.0 else 0.0
-            soc1 = max(0.0, soc * math.exp(d_pe - d_ne) - drain)
+            if soc_limiter is None:
+                drain = k_sc * (1.0 - 0.5 * (c_pe + c_pe1)) * (c_ne - 0.5 * d_ne) * h if soc > 0.0 else 0.0
+                soc1 = max(0.0, soc * math.exp(d_pe - d_ne) - drain)
+            else:
+                soc1 = limited_drain(soc * math.exp(d_pe - d_ne),
+                                     k_sc * (1.0 - 0.5 * (c_pe + c_pe1)) * (c_ne - 0.5 * d_ne) * h, soc_limiter)
             dq = w_sei * d_sei + w_ne * d_ne + w_pe * d_pe + w_el * d_el + w_sc * (soc - soc1)
             dT = dq / cp
             if abs(dT) <= dT_max or h <= h_min: break
@@ -108,8 +131,11 @@ def g_amb(p, h_dis, end=False):
 
 
 def run_stack(chem="NMC", T0_C=25.0, n_cells=6, h_dis=17.70, G_inter=0.1151, t_end=None, T_trigger_C=None,
-              judge_C=200.0, dt=0.5, dT_max=2.0, record_dt=None, stop_when_done=True, **over):
+              judge_C=200.0, dt=0.5, dT_max=2.0, record_dt=None, stop_when_done=True, gate=None, soc_limiter=None,
+              stop_first=False, **over):
     """직렬 n 셀 스택. 1번 셀이 관통 셀(시작 온도 = 트리거 온도, gamma = 0.51), 나머지는 T0. 주변 온도 = T0.
+    gate = (Tg, w) [K]: 관통 셀이 아닌 셀의 단락에 문을 단다. soc_limiter = S0: 모든 셀의 단락에 S/(S+S0) 를 쓴다.
+    stop_first: 관통 셀 말고 한 셀이라도 판정 온도를 넘으면 그 자리에서 멈춘다(전파 여부만 볼 때).
     돌려주는 값: (요약 dict, 기록 시각 배열, 셀 온도[C] 배열(n, 기록 수))."""
     p = params(chem, **over); m = specific(p)
     T0 = T0_C + 273.15
@@ -131,9 +157,10 @@ def run_stack(chem="NMC", T0_C=25.0, n_cells=6, h_dis=17.70, G_inter=0.1151, t_e
     reach = [0.0 if T[i] - 273.15 >= judge_C else None for i in range(n)]
     Tmax = T.copy()
     wall = time.time(); t = 0.0; nsteps = int(round(t_end / dt)); next_rec = rec; quiet_after = None
+    gates = [None] + [gate] * (n - 1)
     for k in range(nsteps):
         for i in range(n):
-            T[i], _ = react(T[i], S[i], dt, m, p["Cp"], gam[i], dT_max)
+            T[i], _ = react(T[i], S[i], dt, m, p["Cp"], gam[i], dT_max, gate=gates[i], soc_limiter=soc_limiter)
         Tmax = np.maximum(Tmax, T)
         T = Minv @ (C / dt * T + Gamb * T0)
         t = (k + 1) * dt
@@ -141,6 +168,8 @@ def run_stack(chem="NMC", T0_C=25.0, n_cells=6, h_dis=17.70, G_inter=0.1151, t_e
             if reach[i] is None and T[i] - 273.15 >= judge_C: reach[i] = t
         if t >= next_rec - 1e-9:
             ts.append(t); Ts.append(T.copy() - 273.15); next_rec += rec
+        if stop_first and any(r is not None for r in reach[1:]):
+            break
         if stop_when_done:
             if all(r is not None for r in reach):
                 quiet_after = quiet_after or t + 600.0          # 다 번지면 10분 더 보고 끝낸다
