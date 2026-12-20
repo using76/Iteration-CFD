@@ -1571,6 +1571,52 @@ same way rather than dropped:
   test would see is a hard zero and it would be met on the second iteration of
   any run. A setting that is read, stored and cannot be tested is the inert
   setting of §13.4.1, so the COMBINATION is refused by name.
+  *(2026-12-21, T20-BUO-01b)* `ofgpu-buoyant` refuses the same combination
+  with the same text (R-FX). Before, it kept the control out of the solve and
+  the stop and still printed it in the Numerics block as tested "(on the
+  INITIAL residual)": on the generated 8³ plume `p 0.5` under `-iters 8
+  -check 1 -fixedIters 3` and `p 1e3` under `-endTime 0.1 -deltaT 0.05
+  -fixedIters 3` wrote fields byte-identical to the no-control runs, while
+  their read-residual twins were honoured (the steady one stopped at unit 4,
+  the transient one wrote different fields). R-FX is checked first; the name
+  checks of R-RC1/R-RC2 below run only when residuals are read.
+  `-permissive` keeps the old run.
+* **`residualControl` names under `ofgpu-buoyant`** *(2026-12-21,
+  T20-BUO-01b)*. A key naming a field the run did not test was silently
+  ignored, matched against the wrong field, or met by a zero. Measured on the
+  generated 8³ plume (`-iters 300 -check 1`, `-backend pbicgstab`): under
+  SpalartAllmaras `nuTilda 0.1` never stopped the run (300 units: the residual
+  was reported as `k` and `epsilon`), while `k 0.1` stopped it at unit 20 on
+  `nu~`'s residual; under kEpsilon `nuTilda 0.1` ran 300 units silently; a
+  laminar `k 0.1` "converged" at unit 2 on a reported `k` of zero; in a
+  transient run (`-endTime 0.1 -deltaT 0.05`) `T 1e3` and `k 1e3` wrote
+  fields byte-identical to no control, because a transient run tests
+  `residualControl` only in the PIMPLE outer correctors (§14). What a run
+  TESTS: a steady run, at its run level, `U` (the worst component), `Ux`,
+  `Uy`, `Uz`, `p`, `T` and the model's own fields (k-epsilon family `k`,
+  `epsilon`; k-omega family, the transition and hybrid forms included, `k`,
+  `omega`; SpalartAllmaras and its hybrids `nuTilda`; LES kEqn `k`; laminar
+  and the algebraic LES nothing); a transient run `U`, `Ux`, `Uy`, `Uz` and
+  `p`. A key (or each alternative of `"(a|b)"`) naming a field the run solves
+  but does not test is refused (R-RC2); else a key naming no tested field is
+  refused (R-RC1); an alternative naming a field the run does not solve is
+  inert. Both through `unsupported_note`, before any field is set up:
+  R-RC1's note `"<key>" names no field this ofgpu-buoyant run tests; it tests
+  <tested> (SPEC-LIT 13.4, 14)`; R-RC2's `in a transient run ofgpu-buoyant
+  tests residualControl inside the PIMPLE outer correctors, which report U,
+  Ux, Uy, Uz and p, so "<name>" would never be tested (SPEC-LIT 14)` (in a
+  steady run, for a transition model's `gamma`/`ReThetat`: `a steady
+  ofgpu-buoyant run solves "<name>" but reports no residual for it, so it
+  would never be tested; it tests <tested> (SPEC-LIT 13.4, 14)`).
+  `-permissive` keeps the old run bitwise: the control reaches `Simple` and
+  the run unchanged and the run level matches it against the old names (`U`,
+  `p`, `k`, `epsilon` or `omega`, `T`, where `k` and `epsilon` carry
+  SpalartAllmaras's `nu~` residual or a laminar run's zeros). The printed
+  residual block keeps its `k`/`epsilon` labels (the studio's parser reads
+  that line). Tests: `a_spalart_allmaras_case_is_stopped_by_its_nu_tilda_control`,
+  `a_control_naming_a_field_the_run_does_not_test_is_refused_by_name`,
+  `an_honoured_control_moves_nothing`,
+  `the_names_a_run_tests_are_the_names_it_reports`.
 
 `ofgpu-vof` acquired five refusals of the ordinary "recognised, not
 implemented" kind at the same time, all of which used to parse and vanish:
@@ -1790,7 +1836,10 @@ factors on the final pass too.
 **Convergence control.** `residualControl` gives a per-field tolerance; the
 outer loop stops when every named field's *initial* residual for that iteration
 is below its tolerance. Initial, not final — the final residual only says the
-linear solver worked.
+linear solver worked. *(2026-12-21, T20-BUO-01b)* In `ofgpu-buoyant` a
+transient run tests the PIMPLE loop's `U` and `p` (with `Ux`, `Uy`, `Uz`)
+only, and a steady run also tests `T` and the model's own fields at the run
+level; a key naming anything else is refused by name (§13.4).
 
 ---
 
