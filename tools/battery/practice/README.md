@@ -23,7 +23,7 @@
 2. 열린 창에 `claude` 를 입력하고 Enter.
 3. 처음 한 번, 이 폴더를 믿는지 묻습니다 (`Accessing workspace` 화면). **↓ 키**로 `Yes, I trust this folder` 로 내려간 뒤 Enter.
    (처음에는 `No, continue without these permissions` 에 놓여 있습니다. 그대로 Enter 를 누르면 계산 도구가 연결되지 않습니다.)
-4. `/mcp` 를 입력하고 Enter — `iterations-battery` 앞에 초록색 `✔` 와 `7 tools` 가 보이면 준비 끝. Esc 로 닫습니다.
+4. `/mcp` 를 입력하고 Enter — `iterations-battery` 앞에 초록색 `✔` 와 `9 tools` 가 보이면 준비 끝. Esc 로 닫습니다.
 5. `프롬프트_모음.md` 의 질문을 차례로 붙여 넣습니다.
 
 결과 그림과 수치는 `cases/<case 이름>/` 폴더에 생깁니다 (`cases/` 는 저장소에 올라가지 않습니다).
@@ -42,7 +42,7 @@
 | `../` (`tools/battery`) | 계산 도구. `battery_mcp.py`(MCP 서버) · `tr_pipeline.py`(단계) · `tr0d.py`(0-D 모델) · `pack3d.py`(3-D 팩의 격자 · 케이스) · `check.py`(시험) |
 | `cases/` | 계산 결과가 쌓이는 곳 |
 
-## 도구 일곱 개
+## 도구 아홉 개
 
 | 도구 | 하는 일 |
 |---|---|
@@ -53,6 +53,8 @@
 | `set_pack_conditions` | [2부 ②] 화학계 · 주변 온도 · 해석 시간 · 못 관통 셀 |
 | `run_pack` | [2부 ③] GPU 해석 |
 | `get_pack_results` | [2부 ④] 셀별 도달 시각 · 전파 순서 · 그림 |
+| `run_module` | [3부] 논문 프리셋(ILASS · PSEP · Bugryniec)의 각형 모듈 한 번 계산 (0-D 또는 3-D) |
+| `find_module_threshold` | [3부] 논문 프리셋 모듈에서 전파가 멈추는 온도 찾기 (논문 값은 `../VALIDATION.md`) |
 
 ## 모델과 한계
 
