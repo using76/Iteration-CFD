@@ -77,6 +77,45 @@ pub struct ThermalRunaway {
     /// spread evenly over the region's mass. `false` - every thermal cell
     /// reacts at its own temperature.
     pub region_mean: bool,
+    /// §163.12: the logistic gate on the short circuit's drain. `None` - no
+    /// gate, the drain of (S163.5) as written.
+    pub short_gate: Option<ShortGate>,
+    /// §163.12: `S0` of the smooth limiter `S/(S + S0)` that replaces the
+    /// hard `[SOC > 0]` of (S163.5). `None` - the hard cut-off.
+    pub soc_limiter: Option<f64>,
+}
+
+/// (S163.12): `g(T) = 1/(1 + exp(-(T - Tg)/w))`, the factor on the short
+/// circuit's drain of a cell whose separator has not yet failed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShortGate {
+    /// `Tg`, K.
+    pub temperature: f64,
+    /// `w`, K.
+    pub width: f64,
+}
+
+impl ShortGate {
+    /// The gate at `t` K, in [0, 1]: exactly 0.5 at `Tg`.
+    pub fn value(&self, t: f64) -> f64 {
+        1.0 / (1.0 + (-(t - self.temperature) / self.width).exp())
+    }
+}
+
+/// (S163.13): one sub-step of the limited drain `dS/dt = -a S/(S + S0)`,
+/// taken implicit in `S` from `se` (the state of charge after the
+/// sub-step's `(dc_pe + dc_ne) SOC` factor) with `ah` the frozen
+/// `a h >= 0`: the non-negative root of `S1 (S1 + S0) = se (S1 + S0) - ah S1`.
+/// The root is never below 0 and is 0 only when `se` is.
+fn limited_drain(se: f64, ah: f64, s0: f64) -> f64 {
+    let b = s0 - se + ah;
+    let d = (b * b + 4.0 * se * s0).sqrt();
+    // the two forms of the same root, each free of cancellation on its side
+    if b <= 0.0 {
+        0.5 * (d - b)
+    } else {
+        2.0 * se * s0 / (b + d)
+    }
 }
 
 /// The six progress variables of one cell: `c_sei, c_ne, t_sei, c_pe, c_ele,
@@ -141,7 +180,39 @@ impl ThermalRunaway {
             )));
         }
         frac(self.soc0, "short/soc0")?;
+        if let Some(g) = self.short_gate {
+            if !g.temperature.is_finite() {
+                return Err(Error::Config(format!(
+                    "{path}/shortCircuitGate/temperature = {} is not a finite number of kelvin \
+                     (SPEC-LIT 163.12)",
+                    g.temperature
+                )));
+            }
+            if !(g.width > 0.0 && g.width.is_finite()) {
+                return Err(Error::Config(format!(
+                    "{path}/shortCircuitGate/width = {} is not positive - the gate's logistic \
+                     scale, K (SPEC-LIT 163.12)",
+                    g.width
+                )));
+            }
+        }
+        if let Some(s0) = self.soc_limiter {
+            if !(s0 > 0.0 && s0.is_finite()) {
+                return Err(Error::Config(format!(
+                    "{path}/socLimiter = {s0} is not positive - S0 of the limiter S/(S + S0) \
+                     (SPEC-LIT 163.12)"
+                )));
+            }
+        }
         pos(self.max_temperature_step, "maxTemperatureStep")
+    }
+
+    /// The short circuit's rate constant at `t` K with the gate, if any.
+    fn short_rate(&self, k_ec: f64, t: f64) -> f64 {
+        match self.short_gate {
+            None => k_ec,
+            Some(g) => k_ec * g.value(t),
+        }
     }
 
     /// The progress variables at t = 0.
@@ -169,7 +240,20 @@ impl ThermalRunaway {
         let r_ne = k[1] * c_ne * (-t_sei / self.t_sei0).exp();
         let r_pe = k[2] * c_pe * (1.0 - c_pe);
         let r_ele = k[3] * c_ele;
-        let drain = if soc > 0.0 { k[4] * (1.0 - c_pe) * c_ne } else { 0.0 };
+        let k_ec = self.short_rate(k[4], t);
+        let drain = match self.soc_limiter {
+            None => {
+                if soc > 0.0 {
+                    k_ec * (1.0 - c_pe) * c_ne
+                } else {
+                    0.0
+                }
+            }
+            Some(s0) => {
+                let s = soc.max(0.0);
+                k_ec * (1.0 - c_pe) * c_ne * (s / (s + s0))
+            }
+        };
         let d_soc = -drain + (r_pe - r_ne) * soc;
         self.sei.heat * r_sei + self.anode.heat * r_ne + self.cathode.heat * r_pe
             + self.electrolyte.heat * r_ele
@@ -184,6 +268,7 @@ impl ThermalRunaway {
         let (mut rem, mut h, mut q) = (dt, dt, 0.0);
         while rem > 0.0 {
             let k = self.constants(t);
+            let k_ec = self.short_rate(k[4], t);
             let [c_sei, c_ne, t_sei, c_pe, c_ele, soc] = *s;
             let (d_sei, d_ne, c_pe1, d_ele, soc1, dq, d_t) = loop {
                 // each variable by the closed form of its own equation at this T
@@ -198,12 +283,22 @@ impl ThermalRunaway {
                 };
                 let d_pe = c_pe1 - c_pe;
                 let d_ele = -c_ele * (-k[3] * h).exp_m1();
-                let drain = if soc > 0.0 {
-                    k[4] * (1.0 - 0.5 * (c_pe + c_pe1)) * (c_ne - 0.5 * d_ne) * h
-                } else {
-                    0.0
+                let soc1 = match self.soc_limiter {
+                    None => {
+                        let drain = if soc > 0.0 {
+                            k_ec * (1.0 - 0.5 * (c_pe + c_pe1)) * (c_ne - 0.5 * d_ne) * h
+                        } else {
+                            0.0
+                        };
+                        (soc * (d_pe - d_ne).exp() - drain).max(0.0)
+                    }
+                    // (S163.13): the limited drain, implicit in S
+                    Some(s0) => limited_drain(
+                        soc * (d_pe - d_ne).exp(),
+                        k_ec * (1.0 - 0.5 * (c_pe + c_pe1)) * (c_ne - 0.5 * d_ne) * h,
+                        s0,
+                    ),
                 };
-                let soc1 = (soc * (d_pe - d_ne).exp() - drain).max(0.0);
                 let dq = self.sei.heat * d_sei
                     + self.anode.heat * d_ne
                     + self.cathode.heat * d_pe
@@ -234,7 +329,7 @@ impl ThermalRunaway {
             + self.cathode.heat * (1.0 - self.cathode.c0)
             + self.electrolyte.heat * self.electrolyte.c0
             + self.short_heat * self.soc0;
-        format!(
+        let mut line = format!(
             "thermalRunaway '{}': four Arrhenius reactions and the short circuit, {:.4e} J/kg \
              to release, sub-steps of at most {} K, {}",
             self.name,
@@ -245,7 +340,17 @@ impl ThermalRunaway {
             } else {
                 "every cell at its own temperature"
             }
-        )
+        );
+        if let Some(g) = self.short_gate {
+            line += &format!(
+                ", short circuit gated at {} K over {} K (S163.12)",
+                g.temperature, g.width
+            );
+        }
+        if let Some(s0) = self.soc_limiter {
+            line += &format!(", drain limited by S/(S + {s0}) (S163.13)");
+        }
+        line
     }
 }
 
@@ -417,7 +522,18 @@ mod tests {
             soc0: 1.0,
             max_temperature_step: 2.0,
             region_mean: false,
+            short_gate: None,
+            soc_limiter: None,
         }
+    }
+
+    /// The PSEP corrections (§163.12): the gate at `tg` K over 2 K and the
+    /// limiter at 1e-3.
+    fn psep(spent: f64, tg: f64) -> ThermalRunaway {
+        let mut m = nmc(spent);
+        m.short_gate = Some(ShortGate { temperature: tg, width: 2.0 });
+        m.soc_limiter = Some(1.0e-3);
+        m
     }
 
     /// SPEC-LIT §163.9: the rate at a fixed state against the five terms
@@ -487,15 +603,16 @@ mod tests {
     }
 
     /// SPEC-LIT §163.9: the step asked for does not move the answer - the
-    /// time a cell at 380 K takes to cross 473.15 K, and the temperature it
-    /// ends at, agree across deltaT 1, 0.5 and 0.1 s to one step.
+    /// time a cell at 350 K takes to cross 473.15 K, and the temperature it
+    /// ends at, agree across deltaT 1, 0.5 and 0.1 s to two steps (BAT-02:
+    /// started at 380 K it crossed within the first second at every step).
     #[test]
     fn the_time_to_ignition_does_not_depend_on_the_step() {
         let m = nmc(0.0);
         let mut seen: Vec<(f64, f64, f64)> = Vec::new();
         for dt in [1.0, 0.5, 0.1] {
             let mut s = m.initial_state();
-            let (mut t, mut at) = (380.0, f64::NAN);
+            let (mut t, mut at) = (350.0, f64::NAN);
             for n in 0..(3000.0 / dt) as usize {
                 t = m.advance(t, &mut s, dt, 1100.0).0;
                 if at.is_nan() && t >= 473.15 {
@@ -536,5 +653,181 @@ mod tests {
         let e = m.validate("reactions/nmc").unwrap_err().to_string();
         assert!(e.contains("short") && e.contains("negative"), "{e}");
         nmc(0.51).validate("reactions/nmc").unwrap();
+    }
+
+    /// SPEC-LIT §163.12: the gate is 1/2 at its centre, rises through it and
+    /// is all but shut at 25 C for the PSEP's Tg = 130 C, w = 2 K.
+    #[test]
+    fn the_gate_is_one_half_at_its_centre() {
+        let g = ShortGate { temperature: 403.15, width: 2.0 };
+        assert_eq!(g.value(403.15), 0.5);
+        assert!(g.value(298.15) < 1.0e-22 && g.value(298.15) > 0.0, "{}", g.value(298.15));
+        assert!(1.0 - g.value(443.15) < 1.0e-8, "{}", g.value(443.15));
+        let mut last = 0.0;
+        for i in 0..200 {
+            let v = g.value(380.0 + 0.25 * f64::from(i));
+            assert!(v >= last, "the gate falls at {} K", 380.0 + 0.25 * f64::from(i));
+            last = v;
+        }
+        // far from the centre it saturates to 0 and 1, never NaN: exp overflows to inf and 1/inf is 0
+        assert!(g.value(0.0) < 1.0e-80, "{}", g.value(0.0));
+        assert_eq!(ShortGate { temperature: 403.15, width: 0.1 }.value(0.0), 0.0);
+        assert_eq!(g.value(1.0e6), 1.0);
+    }
+
+    /// SPEC-LIT §163.12: a gate centre that is not finite, a width or an S0
+    /// that is not positive, are refused naming the entry.
+    #[test]
+    fn a_bad_gate_or_limiter_is_refused_by_name() {
+        for tg in [f64::NAN, f64::INFINITY] {
+            let e = psep(0.0, tg).validate("reactions/nmc").unwrap_err().to_string();
+            assert!(e.contains("reactions/nmc/shortCircuitGate/temperature") && e.contains("finite"), "{e}");
+        }
+        let mut m = psep(0.0, 403.15);
+        m.short_gate = Some(ShortGate { temperature: 403.15, width: 0.0 });
+        let e = m.validate("reactions/nmc").unwrap_err().to_string();
+        assert!(e.contains("reactions/nmc/shortCircuitGate/width"), "{e}");
+        let mut m = psep(0.0, 403.15);
+        m.soc_limiter = Some(f64::NAN);
+        let e = m.validate("reactions/nmc").unwrap_err().to_string();
+        assert!(e.contains("reactions/nmc/socLimiter"), "{e}");
+        psep(0.51, 403.15).validate("reactions/nmc").unwrap();
+    }
+
+    /// The four decompositions frozen (`A = 0`): what is left is the short.
+    fn short_only(mut m: ThermalRunaway) -> ThermalRunaway {
+        for s in [&mut m.sei, &mut m.anode, &mut m.cathode, &mut m.electrolyte] {
+            s.a = 0.0;
+        }
+        m
+    }
+
+    /// SPEC-LIT §163.12: an intact cell at 25 C. Un-gated, the short alone
+    /// releases the PSEP's 5.88 W (§2.3) and heats the cell by tens of kelvin
+    /// in an hour; gated at 130 C, it releases no more in that hour than the
+    /// gate's value at the hottest temperature reached times the un-gated
+    /// rate there.
+    #[test]
+    fn a_gated_cell_at_25_c_releases_no_short_circuit_heat_beyond_the_gate() {
+        let (c, t0) = (1100.0, 298.15);
+        let open = short_only(nmc(0.0));
+        let watts = open.rate(t0, &open.initial_state()) * 0.72;
+        println!("un-gated short at 25 C: {watts:.4} W per 0.72 kg cell (PSEP 2.3: 5.88 W)");
+        assert!((watts - 5.88).abs() < 0.005, "{watts} W against the PSEP's 5.88 W");
+        let shut = short_only(psep(0.0, 403.15));
+        let (mut s, mut t, mut q) = (shut.initial_state(), t0, 0.0);
+        let (mut so, mut to, mut qo) = (open.initial_state(), t0, 0.0);
+        for _ in 0..3600 {
+            let (t1, dq) = shut.advance(t, &mut s, 1.0, c);
+            (t, q) = (t1, q + dq);
+            let (t1, dq) = open.advance(to, &mut so, 1.0, c);
+            (to, qo) = (t1, qo + dq);
+        }
+        let g = shut.short_gate.unwrap().value(t);
+        let k = 1.67e10 * (-1.40e-19 / (1.38e-23 * t)).exp();
+        let bound = g * k * 0.96 * 0.75 * shut.short_heat * 3600.0;
+        println!("an hour: gated {q:.3e} J/kg (bound {bound:.3e}), un-gated {qo:.4e} J/kg, {:.2} K", to - t0);
+        assert!(q >= 0.0 && q <= bound * (1.0 + 1.0e-9), "gated {q} against the bound {bound}");
+        assert!(qo > 1.0e4 && to - t0 > 10.0, "un-gated {qo} J/kg, {} K", to - t0);
+    }
+
+    /// SPEC-LIT §163.12: the limited drain has no step at an empty charge -
+    /// the hard cut-off of (S163.5) does - and S never goes below 0.
+    #[test]
+    fn the_limiter_is_smooth_across_an_empty_charge() {
+        let t = 450.0_f64;
+        let state = |soc: f64| -> State { [0.1, 0.5, 0.3, 0.5, 0.5, soc] };
+        let (hard, soft) = (nmc(0.0), psep(0.0, 403.15));
+        let full = soft.short_heat * soft.short_rate(1.67e10 * (-1.40e-19 / (1.38e-23 * t)).exp(), t) * 0.5 * 0.5;
+        let jump = |m: &ThermalRunaway| m.rate(t, &state(1.0e-12)) - m.rate(t, &state(0.0));
+        println!("rate step at SOC 0+: hard {:.4e}, limited {:.4e} W/kg (drain heat at full charge {full:.4e})",
+            jump(&hard), jump(&soft));
+        assert!(jump(&hard) > 0.5 * full, "the hard cut-off should step: {}", jump(&hard));
+        assert!(jump(&soft).abs() < 1.0e-6 * full, "the limiter steps: {}", jump(&soft));
+        // below zero S is floored: only the (dc_pe + dc_ne) SOC term moves, by its own 1e-9
+        assert!((soft.rate(t, &state(-1.0e-9)) - soft.rate(t, &state(0.0))).abs() < 1.0e-6 * full);
+        // the root never leaves [0, se]
+        for (se, ah) in [(1.0, 0.0), (1.0, 5.0), (1.0e-6, 1.0e3), (0.0, 1.0), (0.5, 0.4999)] {
+            let s1 = limited_drain(se, ah, 1.0e-3);
+            assert!((0.0..=se).contains(&s1), "se {se}, ah {ah}: {s1}");
+            assert!((s1 * (s1 + 1.0e-3) - (se * (s1 + 1.0e-3) - ah * s1)).abs() <= 1.0e-12, "not a root: {s1}");
+        }
+        let mut s = soft.initial_state();
+        let mut t = 453.15;
+        for _ in 0..1200 {
+            t = soft.advance(t, &mut s, 0.5, 1100.0).0;
+            assert!(s[5] >= 0.0, "SOC {}", s[5]);
+        }
+    }
+
+    /// SPEC-LIT §163.12: gated and limited, a cell still releases exactly what
+    /// its variables say it spent, the short's share is h_ec(1 - eta)(SOC_0 -
+    /// SOC_end) with SOC_end >= 0 - so never more than the cell holds - and
+    /// the temperature rises by exactly q/c, at any step.
+    #[test]
+    fn a_gated_and_limited_cell_releases_no_more_than_it_holds() {
+        let m = psep(0.0, 403.15);
+        let c = 1100.0;
+        for dt in [0.5, 0.05, 5.0] {
+            let mut s = m.initial_state();
+            let (mut t, mut q) = (453.15, 0.0);
+            for _ in 0..(600.0 / dt) as usize {
+                let (t1, dq) = m.advance(t, &mut s, dt, c);
+                t = t1;
+                q += dq;
+            }
+            let s0 = m.initial_state();
+            let spent = m.sei.heat * (s0[0] - s[0]) + m.anode.heat * (s0[1] - s[1])
+                + m.cathode.heat * (s[3] - s0[3]) + m.electrolyte.heat * (s0[4] - s[4]);
+            let short = q - spent;
+            println!("dt {dt}: T {t:.2} K, q {q:.6e} J/kg, short {short:.6e}, SOC_end {:.3e}", s[5]);
+            assert!((0.0..1.0e-3).contains(&s[5]), "SOC_end {}", s[5]);
+            assert!((short - m.short_heat * (1.0 - s[5])).abs() <= 1.0e-9 * m.short_heat, "{short}");
+            assert!(short <= m.short_heat * (1.0 + 1.0e-12), "{short} above {}", m.short_heat);
+            assert!(((t - 453.15) - q / c).abs() < 1.0e-6 * (q / c), "{t} against q/c {}", q / c);
+        }
+    }
+
+    /// SPEC-LIT §163.12: the scheme converges as `maxTemperatureStep` falls.
+    /// A cell started at 390 K - below the gate, the electrolyte warming it
+    /// through it - is integrated in 0.25 s steps; the times its charge falls
+    /// through 1/2 and its temperature through 473.15 K, at limits 4, 2, 1
+    /// and 0.5 K, approach those at 1/32 K, each halving no farther off.
+    #[test]
+    fn the_gated_limited_scheme_converges_as_the_step_limit_falls() {
+        let crossings = |mts: f64| -> (f64, f64) {
+            let mut m = psep(0.0, 403.15);
+            m.max_temperature_step = mts;
+            let (mut s, mut t, dt) = (m.initial_state(), 390.0, 0.25);
+            let (mut at_soc, mut at_t) = (f64::NAN, f64::NAN);
+            for n in 0..40_000 {
+                let (soc, t_old) = (s[5], t);
+                t = m.advance(t, &mut s, dt, 1100.0).0;
+                let t_n = n as f64 * dt;
+                if at_soc.is_nan() && s[5] <= 0.5 {
+                    at_soc = t_n + dt * (soc - 0.5) / (soc - s[5]);
+                }
+                if at_t.is_nan() && t >= 473.15 {
+                    at_t = t_n + dt * (473.15 - t_old) / (t - t_old);
+                }
+                if !at_soc.is_nan() && !at_t.is_nan() {
+                    break;
+                }
+            }
+            (at_soc, at_t)
+        };
+        let reference = crossings(1.0 / 32.0);
+        let mut errors = Vec::new();
+        for mts in [4.0, 2.0, 1.0, 0.5] {
+            let (a, b) = crossings(mts);
+            let e = (a - reference.0).abs().max((b - reference.1).abs());
+            println!("limit {mts} K: SOC 1/2 at {a:.4} s, 473.15 K at {b:.4} s, off by {e:.3e} s (reference {reference:?})");
+            errors.push(e);
+        }
+        assert!(reference.0.is_finite() && reference.1.is_finite(), "{reference:?}");
+        for w in errors.windows(2) {
+            assert!(w[1] <= w[0], "a halving moved farther off: {errors:?}");
+        }
+        assert!(errors[3] <= 0.25 * errors[0], "three halvings gained less than 4x: {errors:?}");
     }
 }

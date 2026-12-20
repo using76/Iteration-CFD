@@ -69954,6 +69954,14 @@ The paper writes the model for a whole 0.72 kg cell with reactant masses in kilo
 and `H_ec` by the cell mass gives the entries below, and a region of any size and shape then releases the same
 heat per kilogram. That step is this section's and not the paper's: the paper's cell is one node.
 
+BAT-02 (2026-12-20): with the paper's `H_ec = 3600 C V` = 333,000 J, `C_p` = 1100 J/(kg K) and `M` = 0.72 kg, the
+start above is 25 + 214 = 239 °C at +25 °C. The papers state 179 °C there (Bugryniec & Brown's base case as
+Oh et al., PSEP (2026) 110043, §2.2 quotes it; ILASS and PSEP Table 1), which is `T_int + gamma H_ec/C_p` without
+`M`: 154 K, 122 kJ in the cell. The solver computes neither - the nailed region starts at the case's `initialT`.
+tools/battery computes the 179 °C form (tr0d.py's `T_trig_rise`, and module.py for a preset that fixes no start),
+its ILASS and PSEP presets fix 179 / 112 °C at every store as those papers do, and its VALIDATION.md records the
+difference.
+
 ### 163.6 A region's own initial temperature
 
 `regions[i].initialT`, K, replaces `initial.T` on that region: its cells start there, a curve of the region is
@@ -70090,3 +70098,73 @@ part of a cell that touches a burning neighbour ignites by itself and a reaction
 `regionMean` the cell ignites when its MEAN temperature has risen far enough, which is the lumped model's
 criterion on a body that conducts in three dimensions. A region of one thermal cell is the same under both.
 `regionMean` conserves what (S163.7) conserves: the heat handed to the region is `rho q` times its volume.
+
+### 163.12 Two opt-in corrections of the short circuit - a gate and a smooth limiter
+
+`No GPL-licensed source was consulted.` Written from H. Oh, J. T. Kim, D. H. Shin and J. H. Moon, "Cold storage of
+retired lithium-ion modules: what room-temperature calibration can and cannot establish about the threshold that
+stops thermal-runaway propagation", *Process Safety and Environmental Protection* (2026) 110043,
+DOI 10.1016/j.psep.2026.110043, read in its uncorrected proof: §2.2-§2.3, Eqs. (2)-(5) and Table 1. The paper
+publishes no code and none was consulted.
+
+The paper finds two things wrong with (S163.5) as Bugryniec & Brown write it. The short circuit has no activation
+condition, so an intact cell at +25 °C drains its charge and heats at 5.88 W (§2.3) - a separator that has not
+failed shorts nothing. And the hard `[SOC > 0]` is a discontinuity in the right-hand side. It corrects both, and
+a reaction entry of `reactions` may now say so:
+
+```
+dSOC/dt = -g(T) k_ec (1 - c_pe) c_ne L(SOC)  +  (dc_pe/dt + dc_ne/dt) SOC
+
+g(T)   = 1 / (1 + exp(-(T - Tg)/w))                       absent: g = 1           (S163.12)
+L(SOC) = S / (S + S0),   S = max(SOC, 0)                  absent: L = [SOC > 0]
+```
+
+`T` is the temperature the sub-step is taken at - the cell's own, or under `kinetics: regionMean` the region's
+volume mean. `Tg`, `w` and `S0` are the entry's. The heat stays (S163.6) with the corrected `dSOC/dt`. The
+paper gates every cell but the penetrated one: in a case that is the nailed region's own entry, which writes no
+gate. The paper's words are "the state-of-charge rate outside the penetrated cell is multiplied by a logistic gate"
+(§2.3); this section reads that as the depletion term and leaves `(dc_pe/dt + dc_ne/dt) SOC` ungated. With this
+reading tools/battery reproduces the paper's one-node thresholds I-1 and A-1 within 0.15 K (its VALIDATION.md). Table 1 gives `Tg = 130 °C`, `w = 2 K`, `S0 = 1e-3`. Its third change, the "ARC-consistent" electrolyte with
+`A_ele = 2.98e9 1/s`, is a number. `electrolyte.A` already expresses it.
+
+The sub-step of (S163.7) changes in the drain only. The gate multiplies `k_ec` at the sub-step's frozen `T`. With
+the limiter, the SOC update is taken implicit in `S`:
+
+```
+a h = g(T) k_ec (1 - <c_pe>) <c_ne> h          (the means of (S163.7), at the frozen T)
+s_e = SOC exp(d c_pe - d c_ne)
+SOC -> the non-negative root S1 of   S1 (S1 + S0) = s_e (S1 + S0) - a h S1                      (S163.13)
+```
+
+The quadratic has exactly one non-negative root, written in whichever of its two forms has no cancellation. It is
+0 only when `s_e` is, so SOC never goes below 0. The short circuit's heat is `h_ec (1 - eta - gamma)` times the
+sum of the sub-steps' SOC differences. That sum telescopes to `SOC_0 - SOC_end <= SOC_0`, so a cell still releases
+no more than it holds. As `S0 -> 0` the root tends to `max(s_e - a h, 0)`, the hard cut-off's update. The scheme is
+first order in the sub-step (`T` is frozen over it): in the test below each halving of `maxTemperatureStep` from
+4 K to 0.5 K cuts the error by 1.6 to 1.8 times. An entry
+that writes neither key takes the sub-step of (S163.7) operation for operation: the drain's rate constant is
+`k_ec` itself, not `k_ec` times 1.
+
+```jsonc
+"cell": { "thermalRunaway": { ...,
+    "shortCircuitGate": { "temperature": 403.15, "width": 2.0 },   // K, K; absent: no gate
+    "socLimiter": 1.0e-3                                          // S0; absent: the hard cut-off
+} }
+```
+
+| # | what the case wrote | refused, naming |
+|---|---|---|
+| 10 | a `shortCircuitGate/width` that is not a positive finite number | the entry's path and the number |
+| 11 | a `shortCircuitGate/temperature` that is not finite | the entry's path and the number |
+| 12 | a `socLimiter` that is not a positive finite number | the entry's path and the number |
+| 13 | a key inside `shortCircuitGate` other than `temperature` and `width`, or either one missing | the reader, naming the key |
+
+Tests (`src/cht/reaction.rs`, host): the gate is exactly 1/2 at `Tg`, rises through it and is below 1e-22 at
++25 °C for `Tg = 130 °C`. With the four decompositions frozen, the un-gated short at +25 °C releases the paper's
+5.88 W per 0.72 kg cell, and the gated cell releases in an hour no more than the gate times the un-gated rate at
+the hottest temperature it reached. The limited rate has no step at `SOC = 0` (the hard cut-off steps by the
+whole drain), and every root stays in `[0, s_e]`. Gated and limited, a cell from 453.15 K releases exactly what
+its variables say at `Delta t` 5, 0.5 and 0.05 s, with `SOC_end >= 0`. A cell from 390 K, stepped at
+`maxTemperatureStep` 4, 2, 1 and 0.5 K, crosses SOC 1/2 and 473.15 K no farther from the 1/32 K reference at each
+halving. `src/io/case_cht/tests.rs`: both keys lower onto the entry that writes them and not onto another, and rows
+10, 12 and 13 refuse by name. Row 11 is tested on the model: JSON writes no infinity.

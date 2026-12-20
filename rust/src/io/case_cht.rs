@@ -81,7 +81,7 @@ use crate::io::polymesh::{build_host_mesh, read_poly_mesh, PolyMeshRaw};
 use crate::mesh::{HostMesh, PatchKind};
 use crate::momentum::BuoyancyForm;
 use crate::properties::{Piece, Property};
-use crate::cht::reaction::{Stage, ThermalRunaway};
+use crate::cht::reaction::{ShortGate, Stage, ThermalRunaway};
 use crate::cht::volumetric::{LoweredSource, SourceLaw, TimeTable};
 use crate::sources::CellSelector;
 use crate::solid::{BondTreatment, Material, NotBuilt};
@@ -449,6 +449,26 @@ pub struct ChtThermalRunaway {
     /// listing both.
     #[serde(default = "default_kinetics")]
     pub kinetics: String,
+    /// SPEC-LIT §163.12 (S163.12): the short circuit's drain is multiplied by
+    /// `1/(1 + exp(-(T - temperature)/width))` at the cell's temperature - a
+    /// short that needs the separator to fail first. Absent: no gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_circuit_gate: Option<ChtShortCircuitGate>,
+    /// SPEC-LIT §163.12 (S163.13): `S0` of the smooth limiter `S/(S + S0)`,
+    /// `S = max(SOC, 0)`, that replaces the hard `[SOC > 0]` on the drain.
+    /// Absent: the hard cut-off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soc_limiter: Option<f64>,
+}
+
+/// SPEC-LIT §163.12: the logistic gate on the short circuit's drain.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChtShortCircuitGate {
+    /// `Tg`, K: where the gate is one half.
+    pub temperature: f64,
+    /// `w`, K: the logistic scale, positive.
+    pub width: f64,
 }
 
 fn default_max_temperature_step() -> f64 {
@@ -563,6 +583,10 @@ impl ChtThermalRunaway {
             soc0: sc.soc0,
             max_temperature_step: self.max_temperature_step,
             region_mean,
+            short_gate: self
+                .short_circuit_gate
+                .map(|g| ShortGate { temperature: g.temperature, width: g.width }),
+            soc_limiter: self.soc_limiter,
         };
         if !(sc.energy > 0.0) || !sc.energy.is_finite() {
             return Err(Error::Config(format!(

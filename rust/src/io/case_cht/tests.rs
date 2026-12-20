@@ -5993,6 +5993,56 @@ mod thermal_runaway {
         assert!(e.contains("SOC"), "{e}");
     }
 
+    /// `nmc("")` with `extra` written after the short circuit's entry.
+    fn nmc_with(extra: &str) -> String {
+        nmc("").replacen(r#""soc0": 1.0 }"#, &format!(r#""soc0": 1.0 }}{extra}"#), 1)
+    }
+
+    /// SPEC-LIT §163.12: the gate and the limiter lower onto the entry that
+    /// writes them, and an entry that writes neither has neither.
+    #[test]
+    fn a_short_circuit_gate_and_a_soc_limiter_lower_onto_their_entry() {
+        let gated = nmc_with(r#", "shortCircuitGate": { "temperature": 403.15, "width": 2.0 }, "socLimiter": 1.0e-3"#);
+        let top = format!(r#""reactions": {{ "cell": {gated}, "nail": {} }},"#, nmc(r#", "spent": 0.51"#));
+        let text = pair(r#""reaction": "nail", "initialT": 452.15,"#, r#""reaction": "cell","#, &top, "", RUN);
+        let low = read(&text).unwrap().lower().unwrap();
+        let (nail, cell) = (low.reactions[0].as_ref().unwrap(), low.reactions[1].as_ref().unwrap());
+        let g = cell.short_gate.expect("the cell's gate");
+        assert_eq!((g.temperature, g.width, cell.soc_limiter), (403.15, 2.0, Some(1.0e-3)));
+        assert!(nail.short_gate.is_none() && nail.soc_limiter.is_none(), "{nail:?}");
+        assert!(cell.describe().contains("gated at 403.15 K") && !nail.describe().contains("gated"));
+        // each alone
+        let only = nmc_with(r#", "socLimiter": 0.01"#);
+        let top = format!(r#""reactions": {{ "cell": {only} }},"#);
+        let low = read(&pair(r#""reaction": "cell","#, "", &top, "", RUN)).unwrap().lower().unwrap();
+        let m = low.reactions[0].as_ref().unwrap();
+        assert_eq!((m.short_gate, m.soc_limiter), (None, Some(0.01)));
+    }
+
+    /// SPEC-LIT §163.12: a width or an S0 that is not positive, and an
+    /// unknown or missing key inside the gate, are refused naming the entry.
+    #[test]
+    fn a_bad_gate_or_limiter_is_refused_by_name() {
+        let case = |extra: &str| {
+            let top = format!(r#""reactions": {{ "cell": {} }},"#, nmc_with(extra));
+            pair(r#""reaction": "cell","#, "", &top, "", RUN)
+        };
+        for w in ["0.0", "-2.0"] {
+            let e = refused(&case(&format!(r#", "shortCircuitGate": {{ "temperature": 403.15, "width": {w} }}"#)));
+            assert!(e.contains("reactions/cell/thermalRunaway/shortCircuitGate/width") && e.contains("not positive"), "{e}");
+        }
+        for s0 in ["0.0", "-1e-3"] {
+            let e = refused(&case(&format!(r#", "socLimiter": {s0}"#)));
+            assert!(e.contains("reactions/cell/thermalRunaway/socLimiter") && e.contains("not positive"), "{e}");
+        }
+        let e = read(&case(r#", "shortCircuitGate": { "temperature": 403.15, "width": 2.0, "centre": 400.0 }"#))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("centre"), "{e}");
+        let e = read(&case(r#", "shortCircuitGate": { "temperature": 403.15 }"#)).unwrap_err().to_string();
+        assert!(e.contains("width"), "{e}");
+    }
+
     /// SPEC-LIT §163.6: two insulated blocks of one heat capacity, one at
     /// 400 K and one at 300 K, end at 350 K - the initial field is each
     /// region's own.
