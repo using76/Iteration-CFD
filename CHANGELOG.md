@@ -3,12 +3,12 @@
 All notable changes to meteor-cfd (`ofgpu`). The project is source-available under the
 Prosperity Public License 3.0.0; see `LICENSE` and `LICENSING.md`.
 
-## 2.1.0 — 2026-12-20
+## 2.1.0 — 2026-12-21
 
 A release for a course. `ofgpu-cht` gains a lithium-ion thermal-runaway heat source (SPEC-LIT §163),
 `tools/battery` gains the course tools that drive it, and the release carries prebuilt Windows binaries so
 that a student installs the engine without the CUDA Toolkit, MSVC or Rust. Three reviewed commits on top of
-main 97f3bfa: BAT-01 4909af2, BAT-02a 1a2cbad and BAT-02b 33b0e94.
+main 97f3bfa: BAT-01 4909af2, BAT-02a 1a2cbad and BAT-02b 33b0e94, merged into main by PR #2 (875edb8).
 
 Measured on those commits' tree, one NVIDIA GeForce RTX 5070 Ti (sm_120, f64), as each commit message
 records; the release commit changes only the version and this file:
