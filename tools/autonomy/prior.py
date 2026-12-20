@@ -2128,26 +2128,9 @@ def _g7_gate(H):
           "reuses the round and gives an equal report")
 
 
-def _surface_open_observe(gid):
-    """campaign.observe with gid's surface left open: since AUT-02a stl_repair
-    closes G-1-026 (a duplicate), and no tuning row stays open, so the selftest
-    stands it in as the SURFACE-OPEN geometry it was."""
-    real = campaign.observe
-
-    def observe(c, mrow):
-        obs = real(c, mrow)
-        if mrow["geometry_id"] != gid:
-            return obs
-        surf = dict(obs["surface"] or {}, closed_after=False, repaired=False)
-        return {"terminal": "SURFACE-OPEN",
-                "reason": "stl_repair leaves the surface open (selftest stand-in)",
-                "surface": surf}
-    return real, observe
-
-
 def _g8_disabled(H):
     r2 = os.path.join(H["tmp"], "rules_pass")
-    real, campaign.observe = _surface_open_observe("G-1-026")
+    real, campaign.observe = campaign._surface_open_observe("G-1-026")
     try:
         _run_oracle(r2, _pass_oracle, ids=IDS8 + ("G-1-026",))   # + one SURFACE-OPEN
     finally:
