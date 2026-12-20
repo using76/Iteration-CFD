@@ -193,6 +193,8 @@ fn run(o: &Options) -> Result<()> {
 
     let raw_mesh = read_poly_mesh(&o.case_dir)?;
     let hm = build_host_mesh(&raw_mesh)?;
+    // SPEC-LIT §34.1 (D17-U12 A2): an empty patch on a resolved direction.
+    common::refuse_multilayer_empty(&hm)?;
     hm.print_report();
 
     let mesh = GpuMesh::upload(&gpu, &hm)?;

@@ -91,6 +91,7 @@ use ofgpu::compressible::{
 };
 use ofgpu::dust::source::{CompressibleDust, DustSetup};
 use ofgpu::dust::vent;
+use ofgpu::energy::PrtModel;
 use ofgpu::field_setup::{
     harvest_scalar_field, harvest_vector_field, setup_scalar_field, wall_coeffs_from_case,
     NutRoughness, WallFaces,
@@ -492,6 +493,9 @@ struct DriverControls {
     ctrl: CompressibleControls,
     transient: bool,
     n_steps: u64,
+    /// L-P1 (D17-U12 B4): the JSONC route's `physics.fluid` line, printed
+    /// after the gas banner; `None` on the dictionary route.
+    fluid_line: Option<String>,
 }
 
 /// A convection entry with the `bounded` prefix is refused by name: the
@@ -534,6 +538,60 @@ fn retarded(num: &CaseNumerics, lowered: bool) -> Result<Retarded> {
     }
 }
 
+/// SPEC-LIT §122.1, §13.4.2 (D17-U12 B1-B4): `physics.fluid` beside the gas
+/// block, on the JSONC route. The case file is read again for the block as
+/// written, in f64 (the lowering keeps it in `Scalar`). B1: `Prt` is the
+/// gas's `Pr_t` - the gas block has no key for it. B2: a `Pr` that differs
+/// from the Pr in force (`physics.compressible.Pr`, or 0.71 when absent) by
+/// more than 1e-12 relative is refused by name (R-P1). B3: a `PrtModel` other
+/// than constant is refused by name (R-P2). `-permissive` keeps the Pr in
+/// force and the constant `Pr_t`. B4: the line (L-P1) printed after the gas
+/// banner, naming `nu` and `TRef` as unused.
+fn gas_fluid(case_path: &Path, l: &LoweredCase, mut gas: PerfectGas) -> Result<(PerfectGas, String)> {
+    let json = ofgpu::io::case_json::read_case_jsonc(case_path)?;
+    let f = &json.physics.fluid;
+    gas.pr_t = f.prt;
+    gas.validate().map_err(|e| Error::Config(format!("physics.fluid.Prt: {e}")))?;
+    if (f.pr - gas.pr).abs() > 1e-12 * gas.pr.abs() {
+        let in_force = g(gas.pr);
+        let stated = json.physics.compressible.as_ref().is_some_and(|c| c.pr.is_some());
+        ofgpu::io::contract::unsupported_note(
+            "physics.fluid.Pr",
+            &g(f.pr),
+            &[in_force.as_str()],
+            &format!(
+                "ofgpu-compressible's Prandtl number is physics.compressible.Pr ({in_force}{}) \
+                 - the gas block's (SPEC-LIT §122.1); a second, different statement in \
+                 physics.fluid would not be used; state one value, or state it in \
+                 physics.compressible",
+                if stated { "" } else { ", the default when absent" }
+            ),
+            &format!("Pr {in_force}"),
+            (),
+        )?;
+    }
+    if l.prt_model != PrtModel::Constant {
+        ofgpu::io::contract::unsupported_note(
+            "physics.fluid.PrtModel",
+            f.prt_model.as_deref().unwrap_or(l.prt_model.name()),
+            &["constant"],
+            "ofgpu-compressible's turbulent heat flux uses one constant Pr_t \
+             (physics.fluid.Prt, SPEC-LIT §122.1)",
+            &format!("constant Pr_t {}", g(gas.pr_t)),
+            (),
+        )?;
+    }
+    let line = format!(
+        "physics.fluid: nu {} and TRef {} are not used by ofgpu-compressible - its viscosity \
+         is physics.compressible.viscosity (SPEC-LIT §122.6) and its temperatures are the \
+         case's fields; Prt {} is the gas's Pr_t (SPEC-LIT §13.4.2)",
+        g(f.nu),
+        g(f.t_ref),
+        g(gas.pr_t)
+    );
+    Ok((gas, line))
+}
+
 /// SPEC-LIT §13.4.1: one function, called by [`run`] and by the pair test,
 /// that reads every setting the solver honours from either case format.
 fn driver_controls(
@@ -565,6 +623,14 @@ fn driver_controls(
     };
     let g_vec = cc.buoyancy.g;
 
+    // SPEC-LIT §122.1 (D17-U12 B1-B4): physics.fluid beside the gas block.
+    let (gas, fluid_line) = match lowered {
+        Some(l) => {
+            let (gas, line) = gas_fluid(case_path, l, gas)?;
+            (gas, Some(line))
+        }
+        None => (gas, None),
+    };
     let mut ctrl = d;
     ctrl.gas = gas;
 
@@ -609,7 +675,7 @@ fn driver_controls(
     };
     ctrl.log = false;
 
-    Ok(DriverControls { ctrl, transient, n_steps })
+    Ok(DriverControls { ctrl, transient, n_steps, fluid_line })
 }
 
 /// The fields and controls of the SA coupling (SPEC-LIT §127.1.2), the
@@ -709,6 +775,9 @@ fn print_controls(dc: &DriverControls) {
         visc,
         g(gas.p_op)
     );
+    if let Some(line) = &dc.fluid_line {
+        println!("{line}");
+    }
     println!(
         "run: {} {} {}, ddt {}{}",
         if dc.transient { "transient PIMPLE," } else { "steady SIMPLE," },
@@ -2185,7 +2254,16 @@ mod compressible {
             knob("run.deltaT", r#""deltaT": 0.00001"#, r#""deltaT": 0.000015"#, NO_PRE),
             knob("physics.compressible.gamma", r#""gamma": 1.4"#, r#""gamma": 1.3"#, NO_PRE),
             knob("physics.compressible.W", r#""W": 0.0289647"#, r#""W": 0.032"#, NO_PRE),
-            knob("physics.compressible.Pr", r#""W": 0.0289647, "Pr": 0.71"#, r#""W": 0.0289647, "Pr": 0.5"#, NO_PRE),
+            // D17-U12 B2: physics.fluid.Pr must state the gas's Pr, so the
+            // knob turns both statements of the one Prandtl number.
+            knob(
+                "physics.compressible.Pr",
+                concat!(r#""Pr": 0.71, "Prt": 0.85, "TRef": 300 },"#, "\n    \"buoyancy\": \"densityRatio\",\n",
+                    "    \"compressible\": {\n", r#"      "gamma": 1.4, "W": 0.0289647, "Pr": 0.71"#),
+                concat!(r#""Pr": 0.5, "Prt": 0.85, "TRef": 300 },"#, "\n    \"buoyancy\": \"densityRatio\",\n",
+                    "    \"compressible\": {\n", r#"      "gamma": 1.4, "W": 0.0289647, "Pr": 0.5"#),
+                NO_PRE,
+            ),
             knob("physics.compressible.viscosity", r#""As": 1.458e-6"#, r#""As": 3e-6"#, NO_PRE),
             knob("physics.compressible.pOperating", r#""pOperating": 1e5"#, r#""pOperating": 2e5"#, NO_PRE),
             knob("physics.gravity", r#""gravity": [0, 0, 0]"#, r#""gravity": [-9.81, 0, 0]"#, NO_PRE),
@@ -2200,6 +2278,55 @@ mod compressible {
         }
         println!("{} knobs, inert: {inert:?}", knobs.len());
         assert_none_inert(&inert);
+    }
+
+    /// SPEC-LIT §122.1, §13.4.2 (D17-U12 T4): on the JSONC route the gas's
+    /// Pr_t is `physics.fluid.Prt`; a `physics.fluid.Pr` that disagrees with
+    /// the Pr in force (R-P1) and a `PrtModel` other than constant (R-P2) are
+    /// refused by name, and `-permissive` keeps the Pr in force and the
+    /// constant Pr_t.
+    #[test]
+    fn a_gas_case_honours_its_fluid_prt_and_refuses_a_second_pr() {
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
+        let controls = |tag: &str, from: &str, to: &str| -> Result<DriverControls> {
+            let (_dir, case) = tube(tag);
+            if !from.is_empty() {
+                edit(&case, from, to);
+            }
+            let (hm, cc, l) = load_case_vented(&case).expect("the tube loads");
+            let (_, gas) = load_fields_and_gas(&case, &hm, l.as_ref()).expect("the gas");
+            driver_controls(&case, &cc, l.as_ref(), gas, None)
+        };
+        const FLUID: &str = r#""Pr": 0.71, "Prt": 0.85"#;
+        let dc = controls("u12_t4_a", "", "").expect("the tube as shipped");
+        assert_eq!(dc.ctrl.gas.pr_t, 0.85);
+        let dc = controls("u12_t4_b", FLUID, r#""Pr": 0.71, "Prt": 0.9"#).expect("Prt 0.9");
+        assert_eq!(dc.ctrl.gas.pr_t, 0.9, "physics.fluid.Prt is the gas's Pr_t");
+
+        let pr = (FLUID, r#""Pr": 0.72, "Prt": 0.85"#);
+        let e = controls("u12_t4_c", pr.0, pr.1).err().expect("a second, different Pr is refused");
+        assert!(matches!(e, Error::Refused(_)), "{e}");
+        let m = e.to_string();
+        for needle in ["physics.fluid.Pr", "\"0.72\"", "available: 0.71", "SPEC-LIT §122.1"] {
+            assert!(m.contains(needle), "{needle:?} not in {m}");
+        }
+        let model = (FLUID, r#""Pr": 0.71, "Prt": 0.85, "PrtModel": "KaysCrawford""#);
+        let e = controls("u12_t4_d", model.0, model.1).err().expect("KaysCrawford is refused");
+        assert!(matches!(e, Error::Refused(_)), "{e}");
+        let m = e.to_string();
+        for needle in ["physics.fluid.PrtModel", "\"KaysCrawford\"", "available: constant"] {
+            assert!(m.contains(needle), "{needle:?} not in {m}");
+        }
+
+        ofgpu::io::contract::set_permissive(true);
+        let dc = controls("u12_t4_e", pr.0, pr.1);
+        let dk = controls("u12_t4_f", model.0, model.1);
+        ofgpu::io::contract::set_permissive(false);
+        let dc = dc.expect("-permissive keeps the Pr in force");
+        assert_eq!((dc.ctrl.gas.pr, dc.ctrl.gas.pr_t), (0.71, 0.85));
+        let dk = dk.expect("-permissive keeps a constant Pr_t");
+        assert_eq!(dk.ctrl.gas.pr_t, 0.85);
     }
 
     /// The settings the tube cannot show in its output reach the controls.

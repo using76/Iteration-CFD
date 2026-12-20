@@ -1183,6 +1183,52 @@ impl GpuMesh {
     }
 }
 
+/// What [`check_empty_directions`] found on a mesh it does not accept: the
+/// first cell whose count of `empty` faces is not the mesh's, that count, the
+/// count a one-cell-thick mesh has on every cell (2, or 4 for a 1-D one), and
+/// the names of the patches typed `empty`, in patch order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmptyLayerFinding {
+    pub cell: usize,
+    pub count: usize,
+    pub expected: usize,
+    pub patches: Vec<String>,
+}
+
+/// SPEC-LIT §34.1 (D17-U12 A1): an `empty` patch drops a direction only a one-cell-thick mesh lacks.
+/// Ok when no face is empty, or every cell owns the same number (2 or 4) of empty faces;
+/// otherwise the first offending cell, its count, and the empty patch names.
+///
+/// Reads only `patches` and `b_face_cells`, so a mesh built by hand (no
+/// geometry, no `b_kind`) is checked the same as a loaded one; an `empty`
+/// patch with no faces drops nothing and is not counted. `expected` is
+/// 2 when the most common nonzero count is at most 2, else 4 (ties go to the
+/// smaller count).
+pub fn check_empty_directions(hm: &HostMesh) -> std::result::Result<(), EmptyLayerFinding> {
+    let mut count = vec![0usize; hm.n_cells];
+    let mut patches = Vec::new();
+    for p in hm.patches.iter().filter(|p| p.kind == PatchKind::Empty) {
+        patches.push(p.name.clone());
+        for &c in &hm.b_face_cells[p.start..p.start + p.size] {
+            count[c as usize] += 1;
+        }
+    }
+    if count.iter().all(|&n| n == 0) {
+        return Ok(());
+    }
+    // The most common nonzero count says which kind of mesh the case meant.
+    let mut freq = [0usize; 7];
+    for &n in &count {
+        freq[n.min(6)] += 1;
+    }
+    let mode = (1..7).fold(1, |best, n| if freq[n] > freq[best] { n } else { best });
+    let expected = if mode <= 2 { 2 } else { 4 };
+    match count.iter().position(|&n| n != expected) {
+        None => Ok(()),
+        Some(cell) => Err(EmptyLayerFinding { cell, count: count[cell], expected, patches }),
+    }
+}
+
 pub mod ale;
 pub mod geometry;
 pub mod gpuemit;
@@ -1208,6 +1254,44 @@ mod tests {
         assert_eq!(PatchKind::from_type("symmetry"), PatchKind::Symmetry);
         assert_eq!(PatchKind::from_type("symmetryPlane"), PatchKind::Symmetry);
         assert_eq!(PatchKind::Interface as i32, 6);
+    }
+
+    /// SPEC-LIT §34.1 (D17-U12 A1, T1): an `empty` patch is accepted only
+    /// where every cell owns the same 2 (2-D) or 4 (1-D) empty faces.
+    #[test]
+    fn an_empty_patch_must_face_a_one_cell_thick_direction() {
+        use super::{check_empty_directions, HostMesh};
+        use crate::mesh::topology::tests::box_mesh;
+        use crate::Vec3;
+        let boxed = |n: [usize; 3], empty: &[&str]| -> HostMesh {
+            let (mut m, _, _) = box_mesh(n, Vec3::new(1.0, 1.0, 1.0));
+            for p in &mut m.patches {
+                p.kind = if empty.contains(&p.name.as_str()) {
+                    PatchKind::Empty
+                } else {
+                    PatchKind::Generic
+                };
+            }
+            m
+        };
+        // 4 x 3 x 1, zmin/zmax empty: a 2-D mesh.
+        assert_eq!(check_empty_directions(&boxed([4, 3, 1], &["zmin", "zmax"])), Ok(()));
+        // 4 x 3 x 3, the same patches: the end layers own 1, the middle 0.
+        let f = check_empty_directions(&boxed([4, 3, 3], &["zmin", "zmax"]))
+            .expect_err("a three-layer mesh with empty zmin/zmax must be refused");
+        assert!(f.cell < 12, "the first offending cell is in layer 0: {f:?}");
+        assert_eq!((f.count, f.expected), (1, 2), "{f:?}");
+        assert_eq!(f.patches, vec!["zmin".to_string(), "zmax".to_string()]);
+        // 4 x 1 x 1, y and z empty: a 1-D mesh, 4 on every cell.
+        let one_d = ["ymin", "ymax", "zmin", "zmax"];
+        assert_eq!(check_empty_directions(&boxed([4, 1, 1], &one_d)), Ok(()));
+        // 4 x 3 x 1 with ONLY zmin empty: 1 on every cell, not 2.
+        let f = check_empty_directions(&boxed([4, 3, 1], &["zmin"]))
+            .expect_err("one empty side of a 2-D mesh must be refused");
+        assert_eq!((f.cell, f.count, f.expected), (0, 1, 2), "{f:?}");
+        assert_eq!(f.patches, vec!["zmin".to_string()]);
+        // No empty patch at all: nothing to check.
+        assert_eq!(check_empty_directions(&boxed([4, 3, 3], &[])), Ok(()));
     }
 
     /// The device mirrors the host enum: every `.cu` that tests a patch kind

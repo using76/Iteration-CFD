@@ -1504,6 +1504,10 @@ A k, epsilon or omega wall function (kqRWallFunction, epsilonWallFunction, omega
 kLowReWallFunction) written on nut is refused by name, and so is a k-based nut wall function under an
 SA-background hybrid such as SpalartAllmarasDDES (SPEC-LIT §15.5, §56.7).
 
+A patch of type empty is accepted only where the mesh is one cell thick across it (2 empty faces on every cell,
+or 4 in 1-D); on a mesh more than one cell thick there, every solver but ofgpu-cht refuses it by name, as its faces
+contribute nothing and the first and last layers would see a gradient that is not there (SPEC-LIT §34.1).
+
 ### The non-orthogonality warning
 
 Normal on a cut-cell mesh. If convergence suffers, raise the non-orthogonal

@@ -6116,6 +6116,83 @@ mod lowmach_tests {
             .expect("lowmach_controls on a valid case")
     }
 
+    /// SPEC-LIT §34.1 (D17-U12 T2): the knob case's three-cell z extent,
+    /// written as a polyMesh and read back through `mesh.kind "polymesh"`
+    /// with `sideLo`/`sideHi` given `"kind": "empty"` (the cartesian route
+    /// already refuses an empty slot on a multi-cell axis at lowering), is
+    /// refused by name at the loader; `-permissive` loads it as declared.
+    #[test]
+    fn a_driver_refuses_a_multilayer_empty_mesh_by_name() {
+        let k = Knobs::default();
+        let (dir, _, lowered) = lower_knobs(&k, "u12_t2");
+        assert_eq!(lowered.block.z.n, 3, "the knob case is three cells in z");
+        let raw = lowered.build_raw_mesh().expect("the raw mesh");
+        ofgpu::io::polymesh::write_poly_mesh_raw(&dir.with_file_name("mesh").join("constant/polyMesh"), &raw)
+            .expect("the polyMesh writes");
+        let mesh_dir = dir.with_file_name("mesh").display().to_string().replace('\\', "/");
+        let text = knob_case_text(&k);
+        let cart = text.find("\"mesh\": {").expect("the mesh block");
+        let end = cart + text[cart..].find("\n  },").expect("the mesh block's end") + 4;
+        let text = format!(
+            "{}\"mesh\": {{ \"kind\": \"polymesh\", \"path\": \"{mesh_dir}\" }}{}",
+            &text[..cart],
+            &text[end..]
+        );
+        let side = text.find("\"match\": \"side.*\", \"kind\": \"wall\",").expect("the side rule");
+        let side_end = side + text[side..].find("\n    },").expect("the side rule's end");
+        let text = format!("{}\"match\": \"side.*\", \"kind\": \"empty\"{}", &text[..side], &text[side_end..]);
+        let case = dir.with_file_name("case_u12_empty.jsonc");
+        std::fs::write(&case, text).expect("write the case");
+
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
+        let e = common::load_case_with(&case, true).err().expect("a three-layer empty mesh must be refused");
+        assert!(matches!(e, Error::Refused(_)), "a refusal is its own variant: {e}");
+        let m = e.to_string();
+        for needle in ["sideLo, sideHi (type empty)", "SPEC-LIT §34.1", "+-phi/dz", "has 1 empty face(s)"] {
+            assert!(m.contains(needle), "{needle:?} not in {m}");
+        }
+        ofgpu::io::contract::set_permissive(true);
+        let loaded = common::load_case_with(&case, true);
+        ofgpu::io::contract::set_permissive(false);
+        let (hm, _, _) = loaded.expect("-permissive loads the patch as declared");
+        assert_eq!(hm.n_cells, 150);
+    }
+
+    /// SPEC-LIT §34.1 (D17-U12 T3): every shipped case with an `empty` patch
+    /// is one cell thick across it - each JSONC case lowered (the cht case
+    /// through its own lowering, region by region), and every mesh passes
+    /// `check_empty_directions`. `turekHron/{cfd1,fsi1}.jsonc` are skeletons
+    /// no driver reads (their header), in a format no reader takes yet, with
+    /// a mesh that is not shipped, so they are not here; neither is a polyMesh
+    /// under `cases/`, which is generated (.gitignore), not shipped.
+    #[test]
+    fn every_shipped_case_with_an_empty_patch_is_one_cell_thick() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cases");
+        let check = |what: &str, hm: &HostMesh| {
+            assert!(hm.patches.iter().any(|p| p.kind == ofgpu::PatchKind::Empty), "{what}: no empty patch");
+            assert_eq!(ofgpu::mesh::check_empty_directions(hm), Ok(()), "{what}");
+        };
+        for f in [
+            "channelDns180.jsonc", "channelDns395.jsonc", "channelDns590.jsonc",
+            "channelPeriodicFluxLowRe.jsonc", "channelPeriodicFluxWF.jsonc", "flatPlateLaminar.jsonc",
+            "t3aPlateGamma.jsonc", "t3aPlateLM.jsonc", "zpgPlateSA.jsonc", "zpgPlateSST.jsonc",
+        ] {
+            let l = read_case_jsonc(&root.join(f)).and_then(|c| c.lower()).unwrap_or_else(|e| panic!("{f}: {e}"));
+            check(f, &l.build_host_mesh().unwrap_or_else(|e| panic!("{f}: {e}")));
+        }
+        let cht = root.join("kaminskiPrakash.cht.jsonc");
+        let low = ofgpu::io::case_cht::read_cht_case(&cht)
+            .and_then(|c| c.lower_in(cht.parent()))
+            .expect("kaminskiPrakash.cht.jsonc lowers");
+        let empties: Vec<&HostMesh> =
+            low.meshes.iter().filter(|m| m.patches.iter().any(|p| p.kind == ofgpu::PatchKind::Empty)).collect();
+        assert!(!empties.is_empty(), "kaminskiPrakash: no region has an empty patch");
+        for hm in empties {
+            check("kaminskiPrakash.cht.jsonc", hm);
+        }
+    }
+
     // ----------------------------------------------------------------------
     //  Layer 1: each setting reaches the struct the solver is constructed
     //  from, by ITS OWN name

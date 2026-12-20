@@ -102,7 +102,7 @@ pub fn load_case_with(
     case_path: &Path,
     allow_chemistry: bool,
 ) -> Result<(HostMesh, CaseControls, Option<LoweredCase>)> {
-    load_case_inner(case_path, allow_chemistry, false, allow_chemistry, false)
+    load_case_inner(case_path, allow_chemistry, false, allow_chemistry, false, true)
 }
 
 /// [`load_case_with`], with the gas block let through: the seam of a binary
@@ -113,7 +113,7 @@ pub fn load_case_reading(
     case_path: &Path,
     allow_chemistry: bool,
 ) -> Result<(HostMesh, CaseControls, Option<LoweredCase>)> {
-    load_case_inner(case_path, allow_chemistry, false, allow_chemistry, true)
+    load_case_inner(case_path, allow_chemistry, false, allow_chemistry, true, false)
 }
 
 /// [`load_case`], with a JSONC case's `vent` block AND its `dust` block let
@@ -126,18 +126,21 @@ pub fn load_case_reading(
 pub fn load_case_vented(
     case_path: &Path,
 ) -> Result<(HostMesh, CaseControls, Option<LoweredCase>)> {
-    load_case_inner(case_path, false, true, true, true)
+    load_case_inner(case_path, false, true, true, true, true)
 }
 
 /// [`load_case_with`]'s body, with the vent refusal of its own key, the
 /// dust seam's own, and the gas block's (`allow_compressible`, SPEC-LIT
-/// §125.8.3).
+/// §125.8.3). `solver` is false only for [`load_case_reading`], the seam of
+/// the binaries that read a case without solving it: they skip SPEC-LIT
+/// §34.1's empty-direction refusal ([`refuse_multilayer_empty`]).
 fn load_case_inner(
     case_path: &Path,
     allow_chemistry: bool,
     allow_vent: bool,
     allow_dust: bool,
     allow_compressible: bool,
+    solver: bool,
 ) -> Result<(HostMesh, CaseControls, Option<LoweredCase>)> {
     if is_json_case(case_path) {
         let json = read_case_jsonc(case_path)?;
@@ -190,6 +193,10 @@ fn load_case_inner(
         // always built) and the 119.0 wedge mesh - with the case's own
         // boundary names - for a wedge one.
         let hm = lowered.build_host_mesh()?;
+        // SPEC-LIT §34.1 (D17-U12 A2): an empty patch on a resolved direction.
+        if solver {
+            refuse_multilayer_empty(&hm)?;
+        }
         let cc = lowered.to_case_controls();
         Ok((hm, cc, Some(lowered)))
     } else {
@@ -199,6 +206,10 @@ fn load_case_inner(
         // however far from the axis the case sits. One line says so when the
         // case actually moved; an axis through zero is never shifted.
         let hm = build_host_mesh_local(&raw)?;
+        // SPEC-LIT §34.1 (D17-U12 A2): an empty patch on a resolved direction.
+        if solver {
+            refuse_multilayer_empty(&hm)?;
+        }
         if hm.origin != DVec3::ZERO {
             println!(
                 "local origin: ({}, {}, {}) m (SPEC-LIT 118.7)",
@@ -208,6 +219,33 @@ fn load_case_inner(
         let cc = ofgpu::io::case::read_case_controls(case_path)?;
         Ok((hm, cc, None))
     }
+}
+
+/// SPEC-LIT §34.1 (D17-U12 A2/A3): `check_empty_directions` through
+/// `unsupported_note` (R-E1). Called by every SOLVER loader right after its
+/// host mesh exists - [`load_case`], [`load_case_with`],
+/// [`load_case_vented`] and the drivers that read their polyMesh themselves -
+/// and by no tool. `-permissive` keeps the patch as declared, so a permissive
+/// run is today's run.
+pub fn refuse_multilayer_empty(hm: &HostMesh) -> Result<()> {
+    let Err(f) = ofgpu::mesh::check_empty_directions(hm) else {
+        return Ok(());
+    };
+    ofgpu::io::contract::unsupported_note(
+        &format!("{} (type empty)", f.patches.join(", ")),
+        &format!(
+            "a patch on a direction the mesh resolves (cell {} has {} empty face(s), \
+             a one-cell-thick mesh has {} on every cell)",
+            f.cell, f.count, f.expected
+        ),
+        &["empty on a one-cell-thick direction", "symmetry", "slip or zeroGradient walls"],
+        "an empty patch contributes nothing to any surface integral (SPEC-LIT §34.1), so \
+         on a mesh more than one cell thick across it the Gauss gradient of a uniform \
+         field is +-phi/dz in the first and last layers; make the mesh one cell thick \
+         there, or give the patch a kind that carries the faces",
+        "the empty patch as declared (its faces contribute nothing)",
+        (),
+    )
 }
 
 /// The raw polyMesh of the case [`load_case`] loaded, which it does not keep:
