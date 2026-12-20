@@ -305,8 +305,8 @@ export const BINARIES: BinarySpec[] = [
     positionals: [{ name: 'caseDir', type: 'path', description: 'OpenFOAM case directory.' }],
     flags: [
       ITERS, FIXED_ITERS, CHECK, WRITE, NO_WRITE, GRAPH, END_TIME, DELTA_T, WRITE_INTERVAL, OUTER_ITERS,
-      { name: '-nCorrectors', type: 'int', description: 'PISO/PIMPLE pressure correctors per outer iteration.' },
-      { name: '-backend', type: 'enum', values: ['auto', 'pbicgstab', 'fft', 'amgx'], default: 'auto', description: 'Pressure linear backend.' },
+      { name: '-nCorrectors', type: 'int', description: 'PIMPLE outer correctors per unit of work (default 2); overrides nOuterCorrectors.' },
+      { name: '-backend', type: 'enum', values: ['auto', 'pbicgstab', 'fft', 'amgx', 'gamg'], default: 'auto', description: 'Pressure linear backend.' },
       { name: '-probe', type: 'flag', description: 'Print per-layer probes.' },
       NO_POTENTIAL, INLET_PATCH, OUTLET_PATCH, OUTPUT_LIST, RESTART_WRITE, RESTART_FROM, PERMISSIVE,
     ],

@@ -17,7 +17,9 @@
 //!   -write NAME       time directory to write into (default: from controlDict)
 //!   -noWrite          do not write fields; useful when timing
 //!   -graph            capture ONE unit of work as a CUDA graph and replay it;
-//!                     requires -fixedIters and -backend pbicgstab
+//!                     requires -fixedIters, -backend pbicgstab, and captured
+//!                     solvers that run no symmetry check (no PCG, no DIC
+//!                     preconditioner: use DILU)
 //!   -noPotential      do not solve for the starting flux; start from
 //!                     interpolate(U) & Sf instead
 //!   -inletPatch NAME  patch the flow enters through (default: inlet)
@@ -133,7 +135,7 @@ use ofgpu::field_setup::{
 };
 use ofgpu::io::case::{
     find_start_time, format_time_name, model_coeff, read_case_controls, CaseControls,
-    PressureReference, SolverControls, TurbulenceControls,
+    LinearSolverKind, Preconditioner, PressureReference, SolverControls, TurbulenceControls,
 };
 use ofgpu::io::dict::FoamDict;
 use ofgpu::io::fields::{
@@ -606,6 +608,37 @@ fn make_fixed(sc: &mut SolverControls, sweeps: Label) {
     sc.fixed_iters = true;
     sc.max_iter = sweeps;
     sc.report_residuals = false;
+}
+
+/// R-G1 (T20-BUO-01a, SPEC-LIT 113.2): `-graph` refused, before any field is
+/// set up or any step runs, when a solve the captured unit runs would read
+/// back to the host - which, inside the capture, fails with §81.3's generic
+/// `Gpu::download` text after the warm-up has already written.
+///
+/// `entries` are the captured solves by their `solvers/` entry, in the order
+/// the unit runs them. Each is checked solver first, then preconditioner,
+/// and the first hit is refused: `PCG` and `DIC` run the per-solve symmetry
+/// check (SPEC-LIT 8.2, 21), and on `p` - the one entry a hierarchy is
+/// served on (`PbicgstabBackend`, SPEC-LIT 141.7) - `GAMG` re-reads the
+/// matrix on the host every solve. GAMG on another entry is refused per
+/// launch by `solve_gamg`, so it is not this check's business.
+fn refuse_graph_symmetry(entries: &[(&str, &SolverControls)]) -> Result<()> {
+    for &(e, sc) in entries {
+        let gamg = e == "p";
+        let why = if sc.solver == LinearSolverKind::PCG {
+            format!("-graph: solvers/{e}/solver PCG checks that the matrix is symmetric before every solve with a device-to-host copy (SPEC-LIT 8.2), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/solver PBiCGStab, or run without -graph.")
+        } else if gamg && sc.solver == LinearSolverKind::Gamg {
+            format!("-graph: solvers/{e}/solver GAMG builds its hierarchy from a host copy of the pressure matrix on every solve (SPEC-LIT 141.7), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/solver PBiCGStab with preconditioner DILU, or run without -graph.")
+        } else if sc.precon == Preconditioner::Dic {
+            format!("-graph: solvers/{e}/preconditioner DIC checks that the matrix is symmetric before every solve with a device-to-host copy (SPEC-LIT 21), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/preconditioner DILU, the asymmetric form of the same factorisation, which runs no check, or run without -graph.")
+        } else if gamg && sc.precon == Preconditioner::Gamg {
+            format!("-graph: solvers/{e}/preconditioner GAMG builds its hierarchy from a host copy of the pressure matrix on every solve (SPEC-LIT 141.7), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/preconditioner DILU, or run without -graph.")
+        } else {
+            continue;
+        };
+        return Err(Error::Config(why));
+    }
+    Ok(())
 }
 
 // ==========================================================================
@@ -1968,6 +2001,25 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
     // "epsilon" for k-epsilon, "omega" for k-omega/SST, `None` for a genuine
     // `simulationType laminar;` - which has neither.
     let diss_name: Option<&'static str> = selection.model.dissipation_field();
+
+    // R-G1 (T20-BUO-01a, SPEC-LIT 113.2): before any field is set up or any
+    // step runs, the solves the captured unit runs - p, U, k and the
+    // dissipation entry when the model transports them (SA's nuTilda takes
+    // the dissipation slot, SPEC-LIT 58.1), T - must read nothing back.
+    // `Phi` runs before the loop and is not captured.
+    if o.graph {
+        let transported = selection.transported_fields();
+        let mut entries: Vec<(&str, &SolverControls)> =
+            vec![("p", &simple_ctrl.p_solver), ("U", &simple_ctrl.momentum.u_solver)];
+        if transported.contains(&"k") {
+            entries.push(("k", &cc.turb.k_solver));
+        }
+        if let Some(d) = diss_name.or_else(|| transported.iter().copied().find(|n| *n == "nuTilda")) {
+            entries.push((d, &cc.turb.epsilon_solver));
+        }
+        entries.push(("T", &t_ctrl.k_solver));
+        refuse_graph_symmetry(&entries)?;
+    }
 
     let t_coeffs = read_prandtl(&o.case_dir, &cc)?;
     let buoy: BuoyancyCoeffs = cc.buoyancy;
@@ -4010,5 +4062,167 @@ mod buoyant_tests {
             "{e}"
         );
         trb02_run(&cases[1]).expect("the hybrid with nutLowReWallFunction walls runs");
+    }
+
+    // ------------------------------------------------------------------
+    //  T20-BUO-01a: -graph and the solves a graph cannot hold
+    // ------------------------------------------------------------------
+
+    /// The generated plume's `p` block head, as `write_case` writes it.
+    const BUO01_P_BLOCK: &str =
+        "    p\n    {\n        solver          PBiCGStab;\n        preconditioner  DIC;\n";
+
+    /// The generated 8 x 8 x 8 plume with its `p` block head replaced by
+    /// `p_to` (when given) and `RAS/model` set to `model` (when given).
+    fn buo01_plume(tag: &str, p_to: Option<&str>, model: Option<&str>) -> PathBuf {
+        let case = scratch_dir(tag).join("case");
+        write_case(&case, CaseKind::Plume, 8, 8, 8).expect("generate the plume case");
+        if let Some(to) = p_to {
+            let fs = case.join("system").join("fvSolution");
+            let text = std::fs::read_to_string(&fs).expect("fvSolution");
+            assert_eq!(text.matches(BUO01_P_BLOCK).count(), 1, "the generated p block moved");
+            std::fs::write(&fs, text.replace(BUO01_P_BLOCK, to)).expect("write fvSolution");
+        }
+        if let Some(m) = model {
+            let mt = case.join("constant").join("momentumTransport");
+            let text = std::fs::read_to_string(&mt).expect("momentumTransport");
+            let from = "    model           kEpsilon;";
+            assert_eq!(text.matches(from).count(), 1, "the generated model line moved");
+            std::fs::write(&mt, text.replace(from, &format!("    model           {m};"))).expect("write");
+        }
+        case
+    }
+
+    fn buo01_run(case: &Path, extra: &[&str]) -> Result<()> {
+        let mut v = vec![case.to_string_lossy().to_string()];
+        v.extend(extra.iter().map(|s| (*s).to_string()));
+        let refs: Vec<&str> = v.iter().map(String::as_str).collect();
+        let o = parse(&argv(&refs))?;
+        run(&o).map(|_| ())
+    }
+
+    /// Every numeric time directory the run left, sorted by name.
+    fn buo01_times(case: &Path) -> Vec<String> {
+        let mut t: Vec<String> = std::fs::read_dir(case)
+            .expect("case dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.parse::<f64>().is_ok())
+            .collect();
+        t.sort();
+        t
+    }
+
+    fn buo01_rg1_solver(e: &str) -> String {
+        format!("-graph: solvers/{e}/solver PCG checks that the matrix is symmetric before every solve with a device-to-host copy (SPEC-LIT 8.2), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/solver PBiCGStab, or run without -graph.")
+    }
+
+    fn buo01_rg1_precon(e: &str) -> String {
+        format!("-graph: solvers/{e}/preconditioner DIC checks that the matrix is symmetric before every solve with a device-to-host copy (SPEC-LIT 21), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/preconditioner DILU, the asymmetric form of the same factorisation, which runs no check, or run without -graph.")
+    }
+
+    const BUO01_RG1_GAMG_SOLVER: &str = "-graph: solvers/p/solver GAMG builds its hierarchy from a host copy of the pressure matrix on every solve (SPEC-LIT 141.7), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/p/solver PBiCGStab with preconditioner DILU, or run without -graph.";
+    const BUO01_RG1_GAMG_PRECON: &str = "-graph: solvers/p/preconditioner GAMG builds its hierarchy from a host copy of the pressure matrix on every solve (SPEC-LIT 141.7), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/p/preconditioner DILU, or run without -graph.";
+
+    /// T-A1 (T20-BUO-01a, a guard): with `p` on DILU every captured solve
+    /// runs no symmetry check, and `-graph` replays the per-launch run byte
+    /// for byte - transient at two and one outer passes, steady, and once
+    /// under kOmegaSST.
+    #[test]
+    fn the_graph_replay_is_the_per_launch_run() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let dilu = "    p\n    {\n        solver          PBiCGStab;\n        preconditioner  DILU;\n";
+        let t = ["-endTime", "0.4", "-deltaT", "0.05"];
+        let modes: [(&str, Option<&str>, Vec<&str>, &str); 4] = [
+            ("t2", None, [&t[..], &["-outerIters", "2"][..]].concat(), "0.4"),
+            ("t1", None, [&t[..], &["-outerIters", "1"][..]].concat(), "0.4"),
+            ("s", None, vec!["-iters", "8"], "1"),
+            ("sst_t2", Some("kOmegaSST"), [&t[..], &["-outerIters", "2"][..]].concat(), "0.4"),
+        ];
+        for (tag, model, flags, last) in modes {
+            let mut written = Vec::new();
+            for graph in [false, true] {
+                let case = buo01_plume(&format!("buo01_ta1_{tag}_{graph}"), Some(dilu), model);
+                let mut args = flags.clone();
+                args.extend(["-fixedIters", "3", "-backend", "pbicgstab"]);
+                if graph {
+                    args.push("-graph");
+                }
+                buo01_run(&case, &args).unwrap_or_else(|e| panic!("{tag} graph {graph}: {e}"));
+                let w = written_state(&case.join(last));
+                assert!(w.iter().any(|(n, _)| n == "phi"), "{tag}: no phi in {last}/");
+                written.push(w);
+            }
+            assert!(written[0] == written[1], "{tag}: the graph replay differs from the per-launch run");
+            println!("T-A1 {tag}: {} files of {last}/ byte-identical", written[0].len());
+        }
+    }
+
+    /// T-A2 (T20-BUO-01a, R-G1; ADDENDUM 2's GAMG rows - the brief's
+    /// `graph_refuses_a_symmetry_checked_solve_by_name`, renamed): `-graph`
+    /// with a captured solve that reads back is refused by its entry's name
+    /// before any step, so no time directory but `0` is written.
+    #[test]
+    fn graph_refuses_a_solve_a_graph_cannot_hold_by_name() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let flags = [
+            "-endTime", "0.4", "-deltaT", "0.05", "-writeInterval", "0.05", "-fixedIters", "3", "-graph",
+            "-backend", "pbicgstab",
+        ];
+        let head = |s: &str, p: &str| format!("    p\n    {{\n        solver          {s};\n{p}");
+        let pre = |p: &str| format!("        preconditioner  {p};\n");
+        let rows: [(&str, Option<String>, String); 6] = [
+            ("a", None, buo01_rg1_precon("p")),
+            ("b", Some(head("PCG", &pre("diagonal"))), buo01_rg1_solver("p")),
+            ("d", Some(head("GAMG", "")), BUO01_RG1_GAMG_SOLVER.to_string()),
+            ("e", Some(head("PBiCGStab", &pre("GAMG"))), BUO01_RG1_GAMG_PRECON.to_string()),
+            ("f", Some(head("PCG", &pre("GAMG"))), buo01_rg1_solver("p")),
+            ("g", None, "-graph needs -backend pbicgstab".to_string()),
+        ];
+        for (row, p_to, want) in rows {
+            let case = buo01_plume(&format!("buo01_ta2_{row}"), p_to.as_deref(), None);
+            let mut args = flags.to_vec();
+            if row == "g" {
+                *args.last_mut().expect("flags") = "gamg";
+            }
+            let err = buo01_run(&case, &args).expect_err(&format!("row {row} must be refused"));
+            match (row, err) {
+                ("g", Error::Config(m)) => assert!(m.starts_with(&want), "row g: {m}"),
+                (_, Error::Config(m)) => assert_eq!(m, want, "row {row}"),
+                (_, other) => panic!("row {row}: expected Error::Config, got {other}"),
+            }
+            assert_eq!(buo01_times(&case), vec!["0".to_string()], "row {row} wrote a time directory");
+        }
+
+        // (c) host rows on the helper.
+        let sc = |solver: LinearSolverKind, precon: Preconditioner| SolverControls {
+            solver,
+            precon,
+            ..SolverControls::default()
+        };
+        let (pb, pcg, gamg) = (LinearSolverKind::PBiCGStab, LinearSolverKind::PCG, LinearSolverKind::Gamg);
+        let (diag, dic, gp) = (Preconditioner::Diagonal, Preconditioner::Dic, Preconditioner::Gamg);
+        let d = sc(pb, diag);
+        let msg = |e: Result<()>| match e {
+            Err(Error::Config(m)) => m,
+            other => panic!("expected Error::Config, got {other:?}"),
+        };
+        let t_dic = sc(pb, dic);
+        assert_eq!(
+            msg(refuse_graph_symmetry(&[("p", &d), ("U", &d), ("k", &d), ("epsilon", &d), ("T", &t_dic)])),
+            buo01_rg1_precon("T")
+        );
+        refuse_graph_symmetry(&[("p", &d), ("U", &d), ("k", &d), ("omega", &d), ("T", &d)]).expect("all diagonal");
+        let both = sc(pcg, dic);
+        assert_eq!(msg(refuse_graph_symmetry(&[("p", &d), ("nuTilda", &both)])), buo01_rg1_solver("nuTilda"));
+        let (pg_s, pg_p, pcg_g) = (sc(gamg, diag), sc(pb, gp), sc(pcg, gp));
+        assert_eq!(msg(refuse_graph_symmetry(&[("p", &pg_s)])), BUO01_RG1_GAMG_SOLVER);
+        assert_eq!(msg(refuse_graph_symmetry(&[("p", &pg_p)])), BUO01_RG1_GAMG_PRECON);
+        assert_eq!(msg(refuse_graph_symmetry(&[("p", &pcg_g)])), buo01_rg1_solver("p"));
+        refuse_graph_symmetry(&[("p", &d), ("U", &pg_s), ("T", &pg_p)]).expect("GAMG off p is not R-G1's");
     }
 }

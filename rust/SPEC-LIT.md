@@ -1695,8 +1695,8 @@ that no reader asks for are listed as owed rather than hidden.
 
 | setting | honoured | aliases (same thing) | refused by name | `-permissive` runs | proof |
 |---|---|---|---|---|---|
-| `solvers/<var>/solver` (`src/io/case.rs`, `LinearSolverKind::from_name`) | `PBiCGStab`; `PCG` (symmetric matrices only, checked at solve time, §8.2); `GAMG` on a pressure equation solved by `PbicgstabBackend`, with the sub-entries of §141.7; `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `BiCGStab`, `PBiCCCG`, empty → PBiCGStab; `CG`, `PPCG` → PCG | `GAMG` where no hierarchy is built: every equation outside `PbicgstabBackend` (§141.7), refused by `solver::solve` naming `set_gamg` (§141.5); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `smoothSolver`, `PBiCG`, `PPCR`, anything else | PBiCGStab | `io::case::tests::an_unimplemented_solver_is_an_error_that_names_it`; `solver::tests::gamg_without_a_hierarchy_is_refused_by_name`; `pressure::tests::gamg_on_the_pressure_equation_is_served_with_a_hierarchy_of_its_matrix`; `tests/gamg_case.rs` (§141.7); the `solvers/p/solver` knob of `ofgpu-buoyant`'s pair test; `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, the `solvers/p_rgh/solver` knob of `ofgpu-vof`'s pair test, `tests/vof_gamg.rs` (§20.10) |
-| `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7); `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7); `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, `vof_tests::a_gamg_entry_on_u_is_a_named_error`, `tests/vof_gamg.rs` (§20.10) |
+| `solvers/<var>/solver` (`src/io/case.rs`, `LinearSolverKind::from_name`) | `PBiCGStab`; `PCG` (symmetric matrices only, checked at solve time, §8.2); `GAMG` on a pressure equation solved by `PbicgstabBackend`, with the sub-entries of §141.7; `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `BiCGStab`, `PBiCCCG`, empty → PBiCGStab; `CG`, `PPCG` → PCG | `GAMG` where no hierarchy is built: every equation outside `PbicgstabBackend` (§141.7), refused by `solver::solve` naming `set_gamg` (§141.5); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `smoothSolver`, `PBiCG`, `PPCR`, anything else; `PCG` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1) | PBiCGStab | `io::case::tests::an_unimplemented_solver_is_an_error_that_names_it`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::gamg_without_a_hierarchy_is_refused_by_name`; `pressure::tests::gamg_on_the_pressure_equation_is_served_with_a_hierarchy_of_its_matrix`; `tests/gamg_case.rs` (§141.7); the `solvers/p/solver` knob of `ofgpu-buoyant`'s pair test; `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, the `solvers/p_rgh/solver` knob of `ofgpu-vof`'s pair test, `tests/vof_gamg.rs` (§20.10) |
+| `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7); `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace; `DIC` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1) | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7); `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, `vof_tests::a_gamg_entry_on_u_is_a_named_error`, `tests/vof_gamg.rs` (§20.10) |
 | GAMG sub-entries `smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `cacheAgglomeration`, `precision`, `mergeLevels`, `agglomerator` (`src/io/case.rs`, `read_gamg_controls`; JSONC `numerics.solvers[].gamg`, §141.7, §141.12) | `Chebyshev`, `l1Jacobi`, `Jacobi`; whole-number counts (sweeps `>= 0` with a non-zero sum, the other two `>= 1`); a Switch; `precision` `native` or `single` (dictionary route only); `mergeLevels 1` | — | `GaussSeidel`, `DICGaussSeidel`, `symGaussSeidel`, `nonBlockingGaussSeidel`, `DIC`, `DILU`, `FDIC` and anything else as `smoother`; `mergeLevels` other than 1; every `agglomerator`; a malformed count or switch, a `precision` other than `native`/`single` (not downgradable); in JSONC `mergeLevels`/`agglomerator`/`precision` as unknown keys and a `gamg` block on a rule naming no GAMG | Chebyshev; `mergeLevels 1`; the native aggregation | `tests/gamg_case.rs`: `every_gamg_key_reaches_the_solve` (one §13.4.1 pair per key), `unsupported_gamg_values_are_refused_by_name_with_the_alternative`; `tests/amg_single.rs`: `the_gamg_precision_key_reaches_the_solve` (§141.12.1); `io::case_json::tests::a_jsonc_gamg_block_reaches_the_controls_and_its_refusals_name_the_key` |
 | CHT `numerics.solver`, `numerics.preconditioner` (`src/io/case_cht.rs`) | `PCG`, `PBiCGStab`; `DIC`, `DILU`, `diagonal`, `none` | none | `GAMG`, anything else | PCG; DIC | `io::case_cht::tests::a_preconditioner_of_none_lowers_to_none` — `none` lowered to Jacobi, **was silent**; `io::case_cht::tests::two_cases_differing_only_in_the_preconditioner_produce_different_output` |
 | `ddtSchemes/default` (`src/timescheme.rs`, `DdtScheme::parse`) | `steadyState`, `Euler`, `backward`, `CrankNicolson <θ>` with θ in (0, 1], `localEuler`; a `bounded` prefix is accepted and ignored (documented) | `euler`; `LocalEuler`; `CrankNicholson` | `CoEuler`, `SLTS`, bare `bounded` (recognised, not implemented); anything else; per equation: `CrankNicolson` under implicit relaxation, `localEuler`/`CrankNicolson` on `T`, a steady scheme under DES; `CrankNicolson` on the mass-weighted §86 equation, on a decomposed equation, and in a `RasCore` solve with a relaxation factor other than 1 (§13.1); `CrankNicolson` on `U` with a relaxation factor other than 1 at the solve, on a routed or decomposed momentum equation, or on a moving mesh (§13.1); in `ofgpu-vof` everything but `Euler` — an UNPARSEABLE name **was silent** there (folded into Euler) | Euler (OpenFOAM route, `read_fv_schemes`); the JSONC route's `numerics.ddt` refusal is NOT downgradable — a stated asymmetry | `timescheme::tests`; `io::case::tests::ddt_schemes_reaches_the_controls_in_full`; `vof::tests::a_ddt_scheme_that_is_not_euler_is_refused_by_name_even_when_unparseable`; `scalar_transport::tests::crank_nicolson_refusals_name_the_setting`; `momentum::tests::crank_nicolson_on_momentum_refuses_what_it_cannot_weight` |
@@ -22717,7 +22717,9 @@ does, on a matrix that is symmetric, so the refusal cannot be the asymmetry
 refusal wearing the wrong name. **The consequence for a case is concrete:
 choosing `PCG` in `fvSolution` costs that equation its CUDA graph, whatever
 `fixed_iters` says.** `cht.rs`'s own default controls select `PCG` + `DIC`, and
-its gate therefore runs `PBiCGStab` + `DILU`.
+its gate therefore runs `PBiCGStab` + `DILU`. *(2026-12-21, T20-BUO-01a)* `solve` now refuses
+such a solve itself, by the setting's name, before the check's copy (R-S1, §113.2), and the
+test asserts that text in place of the download guard's.
 
 **(c) `pressure/fft.rs` — a safety check that lives on the host.**
 `FftBackend::solve` **downloads** the matrix on every call — `upper` always,
@@ -37069,6 +37071,44 @@ instead. Outside a capture nothing changes. The proof is
 `a_round_trip_solve_is_refused_by_name_inside_a_capture`, which also captures a
 fixed-iteration solve on the same `Gpu` right after the refusals, to show that a
 refusal leaves nothing armed.
+
+*(2026-12-21, T20-BUO-01a)* **The symmetry check and the GAMG copy are round trips too.**
+`solve` checks the matrix before every `PCG` or `DIC` solve (§8.2, §21): `symmetry_defects`
+reduces on the device and copies two scalars back. Inside a capture that copy reached §81.3's
+generic `Gpu::download` refusal, which names neither the solve nor the setting. The same held
+for `PbicgstabBackend::solve` with GAMG as the solver or the preconditioner (§141.7): its
+`attach_gamg` starts with a host copy of the whole matrix on every solve. Both are now refused
+by name before anything launches, and only when `Gpu::is_capturing`; every other call is
+untouched. R-S1, in `solve`, is "solver::solve was called inside a CUDA-graph capture with solver
+PCG. PCG checks that the matrix is symmetric before every solve with a device-to-host copy
+(SPEC-LIT 8.2), and a graph cannot record that copy or the decision the host makes on it. Use
+solver PBiCGStab for a captured solve - SPEC-LIT 113.2 and SPEC-LIT 81.3", and, when the solver
+is not PCG, "solver::solve was called inside a CUDA-graph capture with preconditioner DIC. DIC
+checks that the matrix is symmetric before every solve with a device-to-host copy (SPEC-LIT 21),
+and a graph cannot record that copy or the decision the host makes on it. Use preconditioner
+DILU, the asymmetric form of the same factorisation, which runs no check, for a captured solve -
+SPEC-LIT 113.2 and SPEC-LIT 81.3". R-S2, in the backend, is "PbicgstabBackend::solve was called
+inside a CUDA-graph capture with GAMG as the {solver|preconditioner}. The backend builds or
+re-checks the hierarchy from a host copy of the matrix on every solve (SPEC-LIT 141.7), and a
+graph cannot record that copy. Use preconditioner DILU for a captured solve - SPEC-LIT 113.2 and
+SPEC-LIT 81.3". DILU and diagonal run no check and capture.
+
+`ofgpu-buoyant -graph` met it on every shipped and generated case, whose `p` says DIC: the run
+did its five warm-up units, wrote their `-writeInterval` directories, and failed at the capture
+with the generic text. Measured on the generated 8³ plume (`-fixedIters 3 -backend pbicgstab`;
+8 steps of 0.05 s at `-outerIters` 2 and 1, and steady `-iters 8`): `p` as PBiCGStab/DIC, PCG/DIC,
+PCG/diagonal, GAMG, PBiCGStab/GAMG and PCG/GAMG all failed so in every mode run; PBiCGStab/DILU
+and PBiCGStab/diagonal captured and wrote fields byte-identical to the per-launch run in all three
+modes, as did kOmegaSST and SpalartAllmaras (all three) and LES kEqn (transient) with `p` on DILU,
+and `cases/plumeB` (82,320 cells) on DILU, transient and steady. On the 8³ plume and on
+`cases/plumeB`, DIC and DILU per-launch wrote byte-identical fields; that is claimed for those two
+cases only. The driver now refuses before any field is set up (R-G1, its own text naming
+`solvers/<entry>`, for `p`, `U`, `k`, the dissipation entry or `nuTilda`, and `T`; GAMG on `p` only,
+the one entry a hierarchy is served on), so the library refusals are what other capturing callers
+meet. Tests: `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`,
+`pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture` (each captures DILU on the
+same `Gpu` right after), and `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name`
+and `the_graph_replay_is_the_per_launch_run`.
 
 ### 113.3 `checkInterval` — the case keyword, and the default
 
@@ -57133,6 +57173,7 @@ must close the view, `ambientTemperature` (§49.6) does it.
 | an enclosure where no face radiates | §98.7 row 14 |
 | `-restartFrom` with `radiationRelaxation < 1` | the relaxed irradiation `H_old` is not in the checkpoint |
 | `ofgpu-buoyant -graph` with an enclosure | the exchange reads back every iteration (§98.10) |
+| `ofgpu-buoyant -graph` with a captured solve on `PCG`, `DIC` or `GAMG` | the symmetry check, or the GAMG hierarchy's host copy, reads back every solve (§113.2) |
 | `ofgpu-buoyant` with `radiationModel P1` or `fvDOM` | `ofgpu-lowmach` runs a participating medium (§137.8) |
 
 `ofgpu-lowmach` keeps §137.8's refusals of a `motion` block and
@@ -60956,6 +60997,10 @@ is that of the §118.4-refined solve):
 
 The two builds coarsen `POI(16)` differently below 256 cells for the reason §141.3 gives for
 `POI(64)`: the f64 face coefficients differ in the last bits and move the tie-breaks.
+
+*(2026-12-21, T20-BUO-01a)* GAMG on the pressure equation re-reads the matrix on the host every
+solve, so a captured solve that names it is refused by name (R-S2, §113.2); `ofgpu-buoyant -graph`
+refuses it before the run (R-G1).
 
 ### 141.8 GAMG as a pressure backend: the kept aggregation, the re-gather, and the measurement (AMG-05)
 
