@@ -1766,6 +1766,30 @@ pub struct RasCore<'m> {
     step_opened: bool,
 }
 
+/// SPEC-LIT 13.3 (T20-PLM-01): what one `correct_pass` does with the time step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepPass {
+    /// Open the next time step, then solve: the old levels rotate and the ddt
+    /// counter opens through `RasCore::open_time_step` - what every `correct`
+    /// has always done.
+    Opens,
+    /// A further outer pass of the step the last `Opens` pass opened: no level
+    /// moves and the counter does not advance; the equation is re-assembled
+    /// from the latest iterate against the step's own old levels.
+    Continues,
+}
+
+/// SPEC-LIT 13.3 (T20-PLM-01): R-P1 for the entry `who`, as `Error::Config` -
+/// a `Continues` pass with no step opened since construction or `initialise`.
+pub(crate) fn continues_without_an_open_step(who: &str) -> Error {
+    Error::Config(format!(
+        "{who}: a StepPass::Continues pass re-solves the time step the last \
+         StepPass::Opens pass opened, and no step has been opened since \
+         construction or initialise (SPEC-LIT 13.3). Alternative: make the \
+         step's first pass StepPass::Opens."
+    ))
+}
+
 impl<'m> RasCore<'m> {
     pub fn new(
         gpu: &Gpu,
@@ -1901,6 +1925,13 @@ impl<'m> RasCore<'m> {
     pub fn restart_time_steps(&mut self) {
         self.ddt.state = crate::timescheme::TimeState::new(self.ddt.state.dt);
         self.step_opened = false;
+    }
+
+    /// SPEC-LIT 13.3 (T20-PLM-01): has a step been opened since construction
+    /// or the last [`Self::restart_time_steps`]? Reads `step_opened`.
+    /// Host-only.
+    pub fn step_is_open(&self) -> bool {
+        self.step_opened
     }
 
     /// `nu_t = 0` everywhere, boundary faces included, and the Robin triple

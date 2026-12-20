@@ -60,7 +60,7 @@ use crate::ldu::GpuLduMatrix;
 use crate::mesh::{GpuMesh, HostMesh};
 use crate::solver::SolverPerformance;
 use crate::io::schemes::DivEntry;
-use crate::turbulence::{FlowState, RasCore};
+use crate::turbulence::{continues_without_an_open_step, FlowState, RasCore, StepPass};
 use crate::Scalar;
 
 // ==========================================================================
@@ -575,6 +575,9 @@ impl<'m> ScalarTransport<'m> {
     /// every later one is BDF2. Calling this twice in one time step
     /// therefore advances the scalar by two steps of `deltaT`, the same
     /// convention `KEpsilon::correct` follows, and drivers document it. A
+    /// driver that runs several outer passes in one step makes its later
+    /// passes [`Self::correct_pass`] with `StepPass::Continues`, which opens
+    /// nothing (T20-PLM-01). A
     /// caller never rotates `psi`'s time levels itself (a second rotation
     /// would collapse `f00` onto `f0` and make BDF2 first order again); a
     /// caller that must read the opening levels before the solve calls
@@ -644,6 +647,34 @@ impl<'m> ScalarTransport<'m> {
         nut: &GpuScalarField,
         su: Option<&DevBuf<Scalar>>,
     ) -> Result<SolverPerformance> {
+        self.correct_constant_density(gpu, flow, nut, su, StepPass::Opens)
+    }
+
+    /// [`Self::correct`] as one outer pass of a time step (SPEC-LIT 13.3,
+    /// T20-PLM-01). `Opens` is `correct`, call for call; `Continues`
+    /// re-solves the step the last `Opens` opened (or refuses, R-P1/R-P2).
+    /// The constant-density, no-source entry: a mass-weighted transport gets
+    /// [`Self::correct_with_source`]'s refusal, for both passes.
+    pub fn correct_pass(
+        &mut self,
+        gpu: &Gpu,
+        flow: &FlowState,
+        nut: &GpuScalarField,
+        pass: StepPass,
+    ) -> Result<SolverPerformance> {
+        self.correct_constant_density(gpu, flow, nut, None, pass)
+    }
+
+    /// [`Self::correct_with_source`]'s body, with the pass
+    /// [`Self::correct_pass`] names (T20-PLM-01).
+    fn correct_constant_density(
+        &mut self,
+        gpu: &Gpu,
+        flow: &FlowState,
+        nut: &GpuScalarField,
+        su: Option<&DevBuf<Scalar>>,
+        pass: StepPass,
+    ) -> Result<SolverPerformance> {
         if self.mass.is_some() {
             return Err(Error::Config(format!(
                 "\"{}\" is integrated in rho*psi (SPEC-LIT §86) and this \
@@ -652,7 +683,7 @@ impl<'m> ScalarTransport<'m> {
                 self.psi.name
             )));
         }
-        self.correct_inner(gpu, flow, nut, su, None)
+        self.correct_inner(gpu, flow, nut, su, None, pass)
     }
 
     /// [`Self::correct_with_source`] on the mass-weighted equation -
@@ -666,7 +697,7 @@ impl<'m> ScalarTransport<'m> {
         su: Option<&DevBuf<Scalar>>,
         rho: &GpuScalarField,
     ) -> Result<SolverPerformance> {
-        self.correct_inner(gpu, flow, nut, su, Some(rho))
+        self.correct_inner(gpu, flow, nut, su, Some(rho), StepPass::Opens)
     }
 
     /// The one body both of the above run.
@@ -682,6 +713,7 @@ impl<'m> ScalarTransport<'m> {
         nut: &GpuScalarField,
         su: Option<&DevBuf<Scalar>>,
         rho: Option<&GpuScalarField>,
+        pass: StepPass,
     ) -> Result<SolverPerformance> {
         let m = self.core.mesh;
         let n = m.n_cells;
@@ -691,11 +723,33 @@ impl<'m> ScalarTransport<'m> {
 
         // The time step this call is: counter, then level rotation. The
         // non-orthogonal passes below stay inside it. A step a caller opened
-        // through `begin_time_step` is used as it stands (SPEC-LIT 13.3).
-        if self.caller_opened {
-            self.caller_opened = false;
-        } else {
-            self.open_time_step(gpu)?;
+        // through `begin_time_step` is used as it stands (SPEC-LIT 13.3). A
+        // `StepPass::Continues` pass opens nothing: it re-solves the step the
+        // last `Opens` pass opened, and refuses (R-P2, then R-P1) before any
+        // launch when there is none to re-solve (T20-PLM-01).
+        match pass {
+            StepPass::Opens => {
+                if self.caller_opened {
+                    self.caller_opened = false;
+                } else {
+                    self.open_time_step(gpu)?;
+                }
+            }
+            StepPass::Continues => {
+                if self.caller_opened {
+                    return Err(Error::Config(format!(
+                        "ScalarTransport::correct_pass (\"{}\"): begin_time_step opened a \
+                         time step that no correct has used, and a StepPass::Continues \
+                         pass would leave it unused (SPEC-LIT 13.3). Alternative: make \
+                         the step's first pass StepPass::Opens, which uses that opening.",
+                        self.psi.name
+                    )));
+                }
+                if !self.core.step_is_open() {
+                    let who = format!("ScalarTransport::correct_pass (\"{}\")", self.psi.name);
+                    return Err(continues_without_an_open_step(&who));
+                }
+            }
         }
 
         // The eddy viscosity the momentum equation used, boundary values and
@@ -2259,6 +2313,113 @@ mod tests {
             "the refusal must name the hook, the way out and the section: {msg}"
         );
         assert!(!st.has_laminar_diffusivity());
+        Ok(())
+    }
+
+    /// `(counter, f, f0, f00)` of a transport, `f`.. as bits.
+    fn st_state(g: &crate::Gpu, st: &ScalarTransport) -> Result<(u64, [Vec<u64>; 3])> {
+        let f = st.field();
+        Ok((
+            st.core.ddt.state.step,
+            [bits(&g.download(&f.f)?), bits(&g.download(&f.f0)?), bits(&g.download(&f.f00)?)],
+        ))
+    }
+
+    /// **T20-PLM-01 (T3).** A `StepPass::Continues` pass re-solves the step
+    /// the last `Opens` pass opened against that step's own old levels, and
+    /// is refused when there is no opened step (R-P1) or when a
+    /// `begin_time_step` opening is unused (R-P2) - SPEC-LIT 13.3.
+    #[test]
+    fn a_continuing_pass_keeps_the_step_s_old_levels() -> Result<()> {
+        use crate::timescheme::DdtScheme::{Backward, Euler};
+        use crate::turbulence::StepPass::{Continues, Opens};
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = slab(SLAB_N, SLAB_H);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let still = StillSlab::new(&g, &m, &hm)?;
+        let flow = still.flow();
+        let nut = &still.nut;
+        let mu = slab_mu();
+
+        // (a) backward: Opens, Continues, Opens.
+        let (mut st, _) = slab_transport(&g, &hm, &m, Backward)?;
+        st.initialise(&g)?;
+        let t0 = g.download(&st.field().f)?;
+        st.correct_pass(&g, &flow, nut, Opens)?;
+        let (step, lv) = st_state(&g, &st)?;
+        assert_eq!(step, 0, "(a) after Opens #1");
+        assert_slab_decay(&g.download(&st.field().f)?, &t0, slab_bdf2_decay(mu, 1), "(a) Opens #1");
+        st.correct_pass(&g, &flow, nut, Continues)?;
+        let (step, lv2) = st_state(&g, &st)?;
+        assert_eq!(step, 0, "(a) after Continues");
+        assert!(lv2[1] == lv[1] && lv2[2] == lv[2], "(a) the Continues pass moved f0 or f00");
+        assert_slab_decay(&g.download(&st.field().f)?, &t0, slab_bdf2_decay(mu, 1), "(a) Continues");
+        st.correct_pass(&g, &flow, nut, Opens)?;
+        let (step, lv3) = st_state(&g, &st)?;
+        assert_eq!(step, 1, "(a) after Opens #2");
+        assert_eq!(lv3[2], bits(&t0), "(a) f00 after Opens #2 is t0");
+        assert_slab_decay(&g.download(&st.field().f)?, &t0, slab_bdf2_decay(mu, 2), "(a) Opens #2");
+
+        // (b) Euler: Opens then Continues.
+        let (mut st, _) = slab_transport(&g, &hm, &m, Euler)?;
+        st.initialise(&g)?;
+        st.correct_pass(&g, &flow, nut, Opens)?;
+        let (_, lv) = st_state(&g, &st)?;
+        let t1 = g.download(&st.field().f)?;
+        st.correct_pass(&g, &flow, nut, Continues)?;
+        let (_, lv2) = st_state(&g, &st)?;
+        assert_eq!(lv2[1], lv[1], "(b) the Continues pass moved f0");
+        let t2 = g.download(&st.field().f)?;
+        for (i, (a, b)) in t1.iter().zip(t2.iter()).enumerate() {
+            let tol = crate::precision::roundoff_tol(1e-9) * (1.0 + f64::from(a.abs()));
+            assert!(f64::from((a - b).abs()) <= tol, "(b) cell {i}: Opens {a}, Continues {b}");
+        }
+
+        // (c) `Opens` is `correct`, bit for bit.
+        let (mut a, _) = slab_transport(&g, &hm, &m, Backward)?;
+        let (mut b, _) = slab_transport(&g, &hm, &m, Backward)?;
+        a.initialise(&g)?;
+        b.initialise(&g)?;
+        for _ in 0..3 {
+            a.correct(&g, &flow, nut)?;
+            b.correct_pass(&g, &flow, nut, Opens)?;
+        }
+        assert!(st_state(&g, &a)? == st_state(&g, &b)?, "(c) Opens is not correct");
+
+        // (d) R-P1 after initialise.
+        let r_p1 = "ScalarTransport::correct_pass (\"T\"): a StepPass::Continues pass re-solves \
+                    the time step the last StepPass::Opens pass opened, and no step has been \
+                    opened since construction or initialise (SPEC-LIT 13.3). Alternative: make \
+                    the step's first pass StepPass::Opens.";
+        let (mut st, _) = slab_transport(&g, &hm, &m, Backward)?;
+        st.initialise(&g)?;
+        let before = st_state(&g, &st)?;
+        match st.correct_pass(&g, &flow, nut, Continues) {
+            Err(Error::Config(msg)) => assert_eq!(msg, r_p1, "(d)"),
+            other => panic!("(d): R-P1 expected, got {other:?}"),
+        }
+        assert!(st_state(&g, &st)? == before, "(d) the refusal moved the counter or a level");
+
+        // (e) R-P2: a begin_time_step opening no correct has used.
+        let r_p2 = "ScalarTransport::correct_pass (\"T\"): begin_time_step opened a time step \
+                    that no correct has used, and a StepPass::Continues pass would leave it \
+                    unused (SPEC-LIT 13.3). Alternative: make the step's first pass \
+                    StepPass::Opens, which uses that opening.";
+        let (mut st, _) = slab_transport(&g, &hm, &m, Backward)?;
+        st.initialise(&g)?;
+        st.correct(&g, &flow, nut)?;
+        st.begin_time_step(&g)?;
+        let before = st_state(&g, &st)?;
+        assert_eq!(before.0, 1, "(e) after begin_time_step");
+        match st.correct_pass(&g, &flow, nut, Continues) {
+            Err(Error::Config(msg)) => assert_eq!(msg, r_p2, "(e)"),
+            other => panic!("(e): R-P2 expected, got {other:?}"),
+        }
+        assert!(st_state(&g, &st)? == before, "(e) the refusal moved the counter or a level");
+        st.correct_pass(&g, &flow, nut, Opens)?;
+        let (step, lv) = st_state(&g, &st)?;
+        assert_eq!(step, 1, "(e) Opens used the begin's opening");
+        assert!(lv[1] == before.1[1] && lv[2] == before.1[2], "(e) Opens rotated again");
         Ok(())
     }
 }

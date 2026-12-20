@@ -96,18 +96,17 @@
 //!
 //! ## What an outer iteration does to the old-time level
 //!
-//! `KEpsilon::correct` and `ScalarTransport::correct` each call
-//! `store_old_time` on entry, so `psi.f0` is refreshed by *every* pass, not
-//! once per time step. With `-outerIters 1` that is exactly Euler implicit.
-//! With more than one pass each pass differences against the previous pass
-//! rather than against the start of the step, so a step of `n` passes advances
-//! the transported fields like `n` Euler sub-steps of `dt`. It is stable and it
-//! reaches the same steady state, but it is not the PIMPLE semantics of
-//! one time level per step, and a run that needs those should use
-//! `-outerIters 1` with a correspondingly smaller `-deltaT`. Fixing it properly
-//! means lifting `store_old_time` out of `correct` into a new
-//! `store_time_level` on both models, which is a library change and not this
-//! driver's to make.
+//! One time step is `outerIters` passes of (k-epsilon, then T). The first
+//! pass opens the step (`StepPass::Opens`): the old levels of `k`, `epsilon`
+//! and `T` rotate and their ddt counters open. The later passes
+//! (`StepPass::Continues`) re-solve the same step against the same old
+//! levels, with the latest `k`, `epsilon`, `nu_t` and `T` in their
+//! coefficients - PIMPLE's outer correctors on the frozen flow, one time
+//! level per step (SPEC-LIT 13.3, §14). Every pass relaxes with the case's
+//! factors, the last one too. Before T20-PLM-01 every pass opened its own
+//! step, so `n` passes were `n` steps of `dt` (measured: `-outerIters 2` for
+//! 4 steps was byte-identical to `-outerIters 1` for 8, SPEC-LIT 13.3).
+//! `ofgpu-buoyant`'s `-outerIters` still makes whole steps (docs/17 C97).
 //!
 //! Provenance: ORIGINAL driver code over LITERATURE numerics. The buoyancy
 //! treatment and the transport equations it drives are cited in the library
@@ -145,7 +144,7 @@ use ofgpu::models::{
 };
 use ofgpu::momentum::BuoyancyForm;
 use ofgpu::solver::SolverPerformance;
-use ofgpu::turbulence::{BuoyancyProduction, C3Mode};
+use ofgpu::turbulence::{BuoyancyProduction, C3Mode, StepPass};
 use ofgpu::potential_flow::{
     mean_inflow_speed, solve_potential_flow, PotentialFlowResult, PotentialFlowSpec,
 };
@@ -760,17 +759,19 @@ impl PlumeTurbulence<'_> {
         }
     }
     /// `(epsilon, k)`, the order all three solve and return them in.
-    /// realizableKE has no G_b, so it ignores `t`.
-    fn correct_buoyant(
+    /// realizableKE has no G_b, so it ignores `t`. `pass` is the outer pass's
+    /// place in its time step (SPEC-LIT 13.3, T20-PLM-01).
+    fn correct_pass(
         &mut self,
         gpu: &Gpu,
         flow: &FlowState,
         t: Option<&GpuScalarField>,
+        pass: StepPass,
     ) -> Result<(SolverPerformance, SolverPerformance)> {
         match self {
-            Self::Standard(m) => m.correct_buoyant(gpu, flow, t),
-            Self::Rng(m) => m.correct_buoyant(gpu, flow, t),
-            Self::Realizable(m) => m.correct(gpu, flow),
+            Self::Standard(m) => m.correct_pass(gpu, flow, t, pass),
+            Self::Rng(m) => m.correct_pass(gpu, flow, t, pass),
+            Self::Realizable(m) => m.correct_pass(gpu, flow, pass),
         }
     }
     fn convergence_measure(&mut self, gpu: &Gpu) -> Result<Scalar> {
@@ -961,16 +962,21 @@ fn is_write_time(t: f64, w: f64, dt: f64) -> bool {
 /// `nut` must be this iteration's, which is why the order is fixed and why
 /// this is one function rather than two calls at each site - the capture path
 /// and the ordinary path have to record exactly the same sequence.
+///
+/// `pass` is `StepPass::Opens` for a steady iteration and for a time step's
+/// first outer pass, `StepPass::Continues` for its later ones (SPEC-LIT 13.3,
+/// T20-PLM-01).
 fn one_iteration(
     gpu: &Gpu,
     model: &mut PlumeTurbulence<'_>,
     heat: &mut ScalarTransport<'_>,
     flow: &FlowState,
+    pass: StepPass,
 ) -> Result<Residuals> {
     // SPEC-LIT 17: the temperature reaches the turbulence model, so the
     // buoyancy production is in the k and epsilon equations.
-    let (eps, k) = model.correct_buoyant(gpu, flow, Some(heat.field()))?;
-    let t = heat.correct(gpu, flow, model.nut())?;
+    let (eps, k) = model.correct_pass(gpu, flow, Some(heat.field()), pass)?;
+    let t = heat.correct_pass(gpu, flow, model.nut(), pass)?;
 
     Ok(Residuals {
         eps_res: eps.initial_residual,
@@ -996,12 +1002,16 @@ fn one_step(
     rc: &ResidualControl,
 ) -> Result<Residuals> {
     let mut r = Residuals::default();
-    for _ in 0..outer.max(1) {
-        r = one_iteration(gpu, model, heat, flow)?;
+    for i in 0..outer.max(1) {
+        // SPEC-LIT 13.3 (T20-PLM-01): one time level per step - the first
+        // pass opens it, every later pass re-solves it.
+        let pass = if i == 0 { StepPass::Opens } else { StepPass::Continues };
+        r = one_iteration(gpu, model, heat, flow, pass)?;
         // SPEC-LIT §13.4 and §14: in a transient run `residualControl` stops
-        // the OUTER correctors of the step, which is what PIMPLE's own entry
-        // means; the run itself still ends on `-endTime`. Empty - every case
-        // in this tree - leaves the loop exactly as it was.
+        // the OUTER correctors of ONE time level, which is what PIMPLE's own
+        // entry means; the step still advances one `dt` and the run itself
+        // still ends on `-endTime`. Empty - every case in this tree - leaves
+        // the loop exactly as it was.
         if !rc.is_empty() && rc.all_satisfied(&r.by_field()) {
             break;
         }
@@ -1063,7 +1073,7 @@ fn run_per_launch(
     let mut done: Label = 0;
 
     for it in 1..=n_iters {
-        let r = one_iteration(gpu, model, heat, flow)?;
+        let r = one_iteration(gpu, model, heat, flow, StepPass::Opens)?;
         done = it;
 
         if it % every == 0 || it == 1 {
@@ -1117,14 +1127,14 @@ fn run_graph(
     let mut done: Label = 0;
 
     for it in 1..=warmup {
-        one_iteration(gpu, model, heat, flow)?;
+        one_iteration(gpu, model, heat, flow, StepPass::Opens)?;
         done = it;
     }
     gpu.sync()?;
 
     let t_cap = Instant::now();
     let graph = gpu.capture(|_| {
-        one_iteration(gpu, model, heat, flow)?;
+        one_iteration(gpu, model, heat, flow, StepPass::Opens)?;
         Ok(())
     })?;
 
@@ -2325,5 +2335,186 @@ mod plume_tests {
             let k = written_k(&case);
             assert!(!k.contains("nan") && !k.contains("inf"), "{tag}: non-finite k under -graph");
         }
+    }
+
+    // ------------------------------------------------------------------
+    //  SPEC-LIT 13.3 (T20-PLM-01): outer passes of one time step
+    // ------------------------------------------------------------------
+
+    /// The generated plume's seven patches, in `0/k`'s order.
+    const PLUME_PATCHES: [&str; 7] =
+        ["ceiling", "floor", "inlet", "outlet", "wallXMin", "wallYMax", "wallYMin"];
+
+    /// `case/file`'s boundaryField replaced by `entry` on every patch, after
+    /// asserting the file names exactly [`PLUME_PATCHES`].
+    fn set_every_patch(case: &Path, file: &str, entry: &str) {
+        let p = case.join(file);
+        let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let i = text.find("boundaryField").unwrap_or_else(|| panic!("{file}: no boundaryField"));
+        for name in PLUME_PATCHES {
+            assert!(text[i..].contains(&format!("\n    {name}\n    {{\n")), "{file}: no {name}");
+        }
+        assert_eq!(text[i..].matches("\n    {\n").count(), 7, "{file}: not seven patches");
+        let mut out = format!("{}boundaryField\n{{\n", &text[..i]);
+        for name in PLUME_PATCHES {
+            out.push_str(&format!("    {name}\n    {{\n{entry}    }}\n"));
+        }
+        out.push_str("}\n\n\n// ************************************************************************* //\n");
+        std::fs::write(&p, out).unwrap_or_else(|e| panic!("{file}: {e}"));
+    }
+
+    /// In `system/fvSolution`'s solver block of `field`, `from` (asserted
+    /// present) becomes `to`.
+    fn edit_solver(case: &Path, field: &str, from: &str, to: &str) {
+        let p = case.join("system/fvSolution");
+        let text = std::fs::read_to_string(&p).expect("fvSolution");
+        let head = format!("\n    {field}\n    {{");
+        let s = text.find(&head).unwrap_or_else(|| panic!("fvSolution: no {field} block"));
+        let e = s + text[s..].find("\n    }").expect("the block closes");
+        assert!(text[s..e].contains(from), "fvSolution {field}: no {from:?}");
+        let block = text[s..e].replacen(from, to, 1);
+        std::fs::write(&p, format!("{}{block}{}", &text[..s], &text[e..])).expect("fvSolution");
+    }
+
+    /// The decay fixture (T4's D): the 16x8x8 plume at rest, no gravity,
+    /// every `k`/`epsilon` patch zeroGradient, `nut` calculated 0, the
+    /// k, epsilon and T relaxation 1 and their solves to 1e-15 with relTol 0
+    /// - so a pass is k-epsilon's per-cell decay, Euler implicit, on `phi = 0`.
+    fn decay_case(tag: &str) -> PathBuf {
+        let case = scratch_dir(tag).join("case");
+        write_case(&case, CaseKind::Plume, 16, 8, 8).expect("generate the plume case");
+        let (u0, u1) = ("value           uniform (0 0 2);", "value           uniform (0 0 0);");
+        edit_case(&case, "0/U", u0, u1);
+        let zg = "        type            zeroGradient;\n";
+        set_every_patch(&case, "0/k", zg);
+        set_every_patch(&case, "0/epsilon", zg);
+        let calc = "        type            calculated;\n        value           uniform 0;\n";
+        set_every_patch(&case, "0/nut", calc);
+        edit_case(&case, "constant/g", "(0 0 -9.81)", "(0 0 0)");
+        for (f, pad) in [("T", "               "), ("k", "               "), ("epsilon", "         ")] {
+            let fs = "system/fvSolution";
+            edit_case(&case, fs, &format!("\n        {f}{pad}0.7;"), &format!("\n        {f}{pad}1;"));
+            edit_solver(&case, f, "tolerance       1e-08;", "tolerance       1e-15;");
+            edit_solver(&case, f, "relTol          0.01;", "relTol          0;");
+        }
+        case
+    }
+
+    /// The uniform decay under Euler with `passes` outer passes per step,
+    /// every pass reading the STEP's level and its sink from the latest
+    /// iterate: eps with `a = c2 eps_cur/k_cur`, then k with
+    /// `a = eps_new/k_cur` (`models::k_epsilon`'s `outer_reference`).
+    fn outer_reference(steps: usize, passes: usize, k0: f64, e0: f64, dt: f64) -> (f64, f64) {
+        let c2 = 1.92;
+        let (mut k, mut eps) = (k0, e0);
+        for _ in 0..steps {
+            let (mut kc, mut ec) = (k, eps);
+            for _ in 0..passes {
+                let e = eps / (1.0 + c2 * ec / kc * dt);
+                let kn = k / (1.0 + e / kc * dt);
+                (kc, ec) = (kn, e);
+            }
+            (k, eps) = (kc, ec);
+        }
+        (k, eps)
+    }
+
+    /// The internal field of `case/<time>/<name>` (16x8x8).
+    fn internal(case: &Path, time: &str, name: &str) -> Vec<f64> {
+        let raw = read_scalar_field(&case.join(time).join(name), 1024)
+            .unwrap_or_else(|e| panic!("{time}/{name}: {e}"));
+        raw.internal.iter().map(|&v| f64::from(v)).collect()
+    }
+
+    /// Every file under `case/<time>`, the FoamFile `location` line dropped.
+    fn written_at(case: &Path, time: &str) -> Vec<(String, String)> {
+        written_state(&case.join(time))
+            .into_iter()
+            .map(|(p, s)| {
+                let s: Vec<&str> = s.lines().filter(|l| !l.trim_start().starts_with("location")).collect();
+                (p, s.join("\n"))
+            })
+            .collect()
+    }
+
+    /// **T20-PLM-01 (T4).** `-outerIters N` makes N outer passes of ONE time
+    /// step: pass 1 opens `k`, `epsilon` and `T`, passes 2..N re-solve the
+    /// step against the same old levels (SPEC-LIT 13.3, §14). Before, every
+    /// pass opened its own step, so `-outerIters 2` for 4 steps was byte for
+    /// byte `-outerIters 1` for 8.
+    #[test]
+    fn outer_passes_re_solve_one_time_step() {
+        if Gpu::new(0).is_err() || cfg!(feature = "single") {
+            return;
+        }
+        // (a) the decay fixture against the host reference.
+        let (d2, d1, d1x2) = (decay_case("d2"), decay_case("d1"), decay_case("d1x2"));
+        let uniform = |name: &str| -> f64 {
+            let s = std::fs::read_to_string(d2.join("0").join(name)).expect("an initial field");
+            let v = s.split("internalField   uniform ").nth(1).expect("a uniform internal field");
+            v[..v.find(';').expect(";")].trim().parse().expect("a number")
+        };
+        let (k0, e0) = (uniform("k"), uniform("epsilon"));
+        println!("T4 (a) the generated case's k0 {k0}, epsilon0 {e0}");
+        // The pinned reference is for these two values: a generator that
+        // moves them fails here by name rather than skipping the pin.
+        assert_eq!(
+            (k0, e0),
+            (0.015, 0.00330453),
+            "T4 (a): the generated plume's k0/epsilon0 moved; re-take the pinned reference"
+        );
+        let (kr, er) = outer_reference(4, 2, k0, e0, 0.05);
+        assert!((kr - 0.014372054212173246).abs() < 1e-12, "reference k {kr}");
+        assert!((er - 0.0030453097507829683).abs() < 1e-12, "reference eps {er}");
+        let run_ok = |c: &Path, f: &[&str]| run_case(c, f).unwrap_or_else(|e| panic!("{e}"));
+        run_ok(&d2, &["-endTime", "0.2", "-deltaT", "0.05", "-outerIters", "2"]);
+        run_ok(&d1, &["-endTime", "0.2", "-deltaT", "0.05", "-outerIters", "1"]);
+        run_ok(&d1x2, &["-endTime", "0.4", "-deltaT", "0.05", "-outerIters", "1"]);
+        for (name, want) in [("k", kr), ("epsilon", er)] {
+            let got = internal(&d2, "0.2", name);
+            let worst = got.iter().map(|v| (v - want).abs() / want).fold(0.0, f64::max);
+            println!("T4 (a) {name}: cell 0 {} against {want}, worst relative {worst:.3e}", got[0]);
+            assert!(worst < 1e-5, "{name}: worst relative {worst:.3e} against the reference {want}");
+        }
+        let max_diff = |a: &[f64], b: &[f64]| {
+            a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max)
+        };
+        let t2 = internal(&d2, "0.2", "T");
+        let near = max_diff(&t2, &internal(&d1, "0.2", "T"));
+        let far = max_diff(&t2, &internal(&d1x2, "0.4", "T"));
+        println!("T4 (a) max|T_D2 - T_D1| {near:.6e} K, max|T_D2 - T_D1x2| {far:.6e} K");
+        assert!(near < 0.1 * far, "T: {near} against a tenth of {far}");
+
+        // (b) two passes are not two steps, on the unedited 8^3 plume.
+        let mk = |tag: &str| {
+            let c = scratch_dir(tag).join("case");
+            write_case(&c, CaseKind::Plume, 8, 8, 8).expect("generate the plume case");
+            c
+        };
+        let (o2, o1) = (mk("o2"), mk("o1x2"));
+        run_ok(&o2, &["-endTime", "0.2", "-deltaT", "0.05", "-outerIters", "2"]);
+        run_ok(&o1, &["-endTime", "0.4", "-deltaT", "0.05", "-outerIters", "1"]);
+        let (a, b) = (written_at(&o2, "0.2"), written_at(&o1, "0.4"));
+        assert_eq!(a.len(), b.len(), "(b) the two runs wrote different file sets");
+        for ((p, x), (q, y)) in a.iter().zip(&b) {
+            assert_eq!(p, q, "(b) the two runs wrote different file names");
+            println!("T4 (b) {p}: {}", if x == y { "identical" } else { "differs" });
+        }
+        let k_of = |w: &[(String, String)]| {
+            w.iter().find(|(p, _)| p == "k").map(|(_, s)| s.clone()).expect("(b) a written k")
+        };
+        assert!(
+            k_of(&a) != k_of(&b),
+            "(b) -outerIters 2 x 4 steps wrote -outerIters 1 x 8 steps' k"
+        );
+
+        // (c) -graph replays what per-launch runs (8 steps > GRAPH_WARMUP).
+        let (gl, gg) = (mk("g_launch"), mk("g_graph"));
+        let f = ["-endTime", "0.4", "-deltaT", "0.05", "-fixedIters", "3", "-outerIters", "2"];
+        run_ok(&gl, &f);
+        run_ok(&gg, &[&f[..], &["-graph"][..]].concat());
+        let (sl, sg) = (written_state(&gl), written_state(&gg));
+        assert!(sl.iter().any(|(p, _)| p == "0.4/k"), "(c) the per-launch run wrote no 0.4/k");
+        assert!(sl == sg, "(c) -graph wrote other files");
     }
 }

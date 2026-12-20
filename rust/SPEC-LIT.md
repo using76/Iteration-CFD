@@ -1193,7 +1193,9 @@ backward's Euler row (§105.16), and `initialise` restarts the count (§105.17's
 restart rule: a restart's first step is an Euler-row step). One `correct` is one
 time step, so a driver's outer passes are whole steps — the contract the
 drivers already document — and a caller must not rotate the field's levels
-itself. Before this, `correct` stored `f0` only and never touched `f00` or the
+itself. *(2026-12-20, T20-PLM-01: a driver's later passes call `correct_pass`
+with `StepPass::Continues`, which opens nothing; see "Outer passes of one step"
+below.)* Before this, `correct` stored `f0` only and never touched `f00` or the
 counter, so `backward` ran as Euler on every step. Proof:
 `scalar_transport::tests::backward_is_bdf2_with_an_euler_first_step_on_the_slab`,
 `…::one_correct_opens_one_time_step_and_initialise_restarts_the_count`, and the
@@ -1228,6 +1230,70 @@ first step was already BDF2: over the two equal levels a driver seeds
 the levels were not seeded. Nothing else moved, because no other row reads the
 counter. Proof:
 `models::k_epsilon::tests::backward_takes_the_euler_row_on_the_first_step`.
+
+**Outer passes of one step** (T20-PLM-01, 2026-12-20). `StepPass::Opens` opens
+the step (the levels rotate and the ddt counter opens, exactly what `correct`
+does); `StepPass::Continues` re-solves the step the last `Opens` opened, against
+that step's own old levels, with the coefficients (sources, `G`, `G_b`, wall
+functions, `nu_t`) taken from the latest iterate, and moves no level and no
+counter. `correct_pass(…, pass)` exists on `KEpsilon`, `RngKe`, `RealizableKe`
+and `ScalarTransport`; every old entry (`correct`, `correct_buoyant`,
+`correct_with_source`, `correct_with_density`) reaches the same body with
+`Opens`, whose arm is the old opening lines in the old order, so every caller of
+`correct` is bitwise unchanged by construction. `ofgpu-plume`'s transient pass 1
+is `Opens` and passes 2..N are `Continues`: one time level per step, N outer
+correctors on the frozen flow. The defect it closes (docs/17 C97): every pass
+opened its own step, so `-outerIters N` advanced `k`, `epsilon` and `T` by N
+steps of `dt` while the clock advanced one. Measured on the HEAD binary, every
+written file compared with the FoamFile `location` line dropped: `-outerIters 2`
+for N steps was byte-identical to `-outerIters 1` for 2N steps on the generated
+16×8×8 plume (N 4, `-deltaT 0.05`; T max 930.185 K against 714.792 for
+`-outerIters 1` over the same 4 steps), on a `cases/plumeB` copy at default
+flags (N 3, `-deltaT 0.01`; 662.588 against 502.341) and on the decay fixture
+(the plume at rest, no gravity, zeroGradient `k`/`epsilon`, relaxation 1; k
+0.0138056, the 8-step value); a host twin of the decay fixture reproduced the
+GPU's 6 written digits with "each pass rotates the levels" (k 3.7e-7, ε 1.1e-6
+relative) and missed them by 3.94e-2 / 7.70e-2 with "one level per step"; and
+the `-graph` replay was byte-identical to per-launch. Two refusals,
+`Error::Config`, made before any launch and changing nothing:
+
+- R-P1 (all four): `{who}: a StepPass::Continues pass re-solves the time step
+  the last StepPass::Opens pass opened, and no step has been opened since
+  construction or initialise (SPEC-LIT 13.3). Alternative: make the step's
+  first pass StepPass::Opens.` (`who` is `KEpsilon::correct_pass`,
+  `RngKe::correct_pass`, `RealizableKe::correct_pass` or
+  `ScalarTransport::correct_pass ("<field>")`; one line in the code.)
+- R-P2 (`ScalarTransport`): `ScalarTransport::correct_pass ("<field>"):
+  begin_time_step opened a time step that no correct has used, and a
+  StepPass::Continues pass would leave it unused (SPEC-LIT 13.3). Alternative:
+  make the step's first pass StepPass::Opens, which uses that opening.`
+
+`correct_pass` is `ScalarTransport`'s constant-density, no-source entry; a
+mass-weighted transport gets `correct_with_source`'s refusal for both passes.
+The convergence baseline (`store_k_prev`) stays per pass. Every pass relaxes with
+the case's factors, the last one too. Scope: `ofgpu-plume` only;
+`ofgpu-buoyant`'s `-outerIters > 1` still makes whole steps for `k`, the
+dissipation variable and `T` (it calls `correct` on every `CoupledTurbulence`
+model, docs/17 C97's remaining half), and is unchanged. Moved by design, every
+`ofgpu-plume` transient run with `-outerIters >= 2`, the default included: the
+16×8×8 plume at default flags, `-endTime 0.2 -deltaT 0.05`, T max 930.185 →
+803.336 K, mass-weighted mean 295.625 → 294.806 K (max |after − `-outerIters
+1`| T 88.7 K, k 1.51e-2, ε 9.07e-3, `nu_t` 2.58e-3); the `cases/plumeB` copy,
+`-endTime 0.03 -deltaT 0.01`, 662.588 → 559.215 K, 293.535 → 293.408 K (against
+`-outerIters 1`: T 59.5 K, k 1.99e-2, ε 1.03e-2); the decay fixture k 0.0138056
+→ 0.0143721, ε 0.00281096 → 0.00304531 (the host reference of 4 steps × 2 passes
+is 0.014372054212173246 / 0.0030453097507829683). A transient case with
+`residualControl` moves too (a step stopped after pass p used to advance p·dt,
+now dt); no tree case states one. Proof:
+`models::k_epsilon::tests::a_continuing_pass_re_solves_the_step_it_did_not_open`,
+`models::ke_variants::tests::a_continuing_pass_moves_no_level_in_either_variant`,
+`scalar_transport::tests::a_continuing_pass_keeps_the_step_s_old_levels` and
+`ofgpu-plume`'s `outer_passes_re_solve_one_time_step`; validate `-sections
+10,14-28,30-34,37`, `66-69,77` and `97` ROWS IDENTICAL 516 / 139 / 106 before and
+after; `diff -r` empty on nine runs (`ofgpu-plume` transient at `-outerIters 1`
+on three cases, under `-graph`, and steady; `ofgpu-buoyant` at `-outerIters` 1
+and 2; `ofgpu-k-epsilon`; `ofgpu-lowmach`). Not claimed: §14's unrelaxed final
+pass, and any statement of how many outer passes a plume case needs.
 
 **Variable time step.** BDF2 with non-constant `dt` is not the constant-`dt`
 formula. With `r = dt_n / dt_{n-1}`:
@@ -1700,7 +1766,10 @@ for outer in 1..nOuterCorrectors:
 On the final outer iteration relaxation is switched off so the time step ends
 on the unrelaxed equations. With `nOuterCorrectors = 1` and no relaxation
 PIMPLE is exactly PISO; with a steady `ddt` it is exactly SIMPLE. Implement one
-loop with both switches rather than three algorithms.
+loop with both switches rather than three algorithms. *(2026-12-20, T20-PLM-01)*
+ofgpu-plume's -outerIters is this outer loop for k, epsilon and T on its frozen
+flow, one time level per step (§13.3); its passes keep the case's relaxation
+factors on the final pass too.
 
 **Convergence control.** `residualControl` gives a per-field tolerance; the
 outer loop stops when every named field's *initial* residual for that iteration
