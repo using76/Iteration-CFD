@@ -1921,6 +1921,8 @@ wall-function names on the two cyclic patches used to pin the seam cells as
 wall cells while the boundary kind stayed cyclic (§32.5.3.1, §143.5).
 Interface, wall and generic patches keep the per-field rule above unchanged.
 
+*(2026-12-20, D17-U01b)* **A k, epsilon or omega wall-function name on `nut` is refused by name.** `kqRWallFunction`, `epsilonWallFunction`, `omegaWallFunction` and `kLowReWallFunction` written on `nut` set no nut wall function (the rule above: `nut`'s own type decides). Before, ofgpu-k-epsilon ran each on the generated 16 x 10 x 1 channel (both walls renamed) with exit 0 and no warning, and each run's `5/k`, `5/epsilon` and `5/nut` differed from the `nutkWallFunction` run's. `BcKind::from_name` now refuses the four on a field named `nut` (R-U3, `unsupported`, `Error::Refused`): `nut: boundaryField/<patch>/type: "<name>" is not supported by ofgpu; available: nutkWallFunction, nutUWallFunction, nutkRoughWallFunction, nutURoughWallFunction, nutkAtmRoughWallFunction, nutUBlendedWallFunction, nutLowReWallFunction` (`field::NUT_WALL_FUNCTION_NAMES`), and `-permissive` substitutes "<name> as every run before took it (a k, epsilon or omega wall condition, which sets no nut wall function; SPEC-LIT 15.5)", the kind the name always mapped to, so a permissive run is today's byte for byte (measured: one warning per wall patch, two on the channel, and output identical to before). On every other field - `k`, `epsilon`, `omega`, and `psi`, the field the §120 catalogue probes - the four names map as before. Every route reaches `from_name` (the dictionary setup, the JSONC lowering, `validate_wall_rows`, `WallFaces::from_case`), so the one arm refuses them all.
+
 ### 15.6 Constants must reach the wall functions
 
 `C_mu`, `kappa` and `E` appear in both the model (§6.1) and the wall treatment
@@ -12140,6 +12142,8 @@ states what that means for the eddy viscosity: `nu_t/nu` between
 (56.1) against both. It is the only place in this section where a published
 number can be reproduced without a flow solve, and it pins `c_v1` and the
 whole of `f_v1` at one stroke.
+
+*(2026-12-20, D17-U01b, docs/17 B66, C117)* **A154's refusal covers the SA-background hybrid.** `HybridSa` (the DES97/DDES/IDDES family on the SA background, §57) computes `nu_t` from `nuTilda` with no `k` either, so ofgpu-sa, ofgpu-buoyant and ofgpu-lowmach now call `field_setup::refuse_sa_nut_wall_functions` for `RasModel::SpalartAllmaras | RasModel::HybridSa`, with A154's text unchanged and hard (`Error::Config`, no `-permissive`). Before, the generated 4 x 4 x 4 plume as a transient `SpalartAllmarasDDES` case (Euler under PIMPLE, `div(phi,U)` Gauss linear, gravity 0) with its generated `nutkWallFunction` walls ran 2 steps with exit 0 in ofgpu-sa and ofgpu-buoyant, and so did ofgpu-lowmach's JSONC duct under `"kind": "LES"` with `"wallTreatment": "standard"`, which lowers a hybrid's walls to the RAS `nutkWallFunction` rows (§162.7); each run's output differed from its `nutLowReWallFunction` / `"lowRe"` twin's. Measured after: the three are refused (exit 1) with nothing written and the twins write output byte-identical to before. ofgpu-lowmach's dictionary route builds no hybrid today - `Euler` is refused by its ddt reader and `steadyState` by §57.10's first guard - and the guard reads `fields.nut` on both routes, so it covers that route the day it opens. `HybridSst` is untouched (SST has a `k`).
 
 ### 56.8 What the case can say
 

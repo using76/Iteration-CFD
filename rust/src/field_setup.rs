@@ -6124,7 +6124,8 @@ pub const SA_NUT_TYPES: &[&str] = &[
 ];
 
 /// SPEC-LIT §56.7 (T20-TRB-02a D6, docs/17 A154): refuse a `nut` whose patch
-/// types name a k-based wall function under SpalartAllmaras, in
+/// types name a k-based wall function under SpalartAllmaras and its
+/// SA-background hybrids (D17-U01b), in
 /// `ofgpu-lowmach`, `ofgpu-buoyant` and `ofgpu-sa`. `Ok` for `None` and for
 /// a field whose every patch type is in [`SA_NUT_TYPES`]; otherwise the
 /// first offending patch in the map's order, by name. `source` names where

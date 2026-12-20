@@ -1511,4 +1511,27 @@ mod k_epsilon_tests {
         zero.turb.n_non_orth_correctors = 0;
         assert!(common::refuse_non_orth_correctors_without_another_equation(&zero, "D").is_ok());
     }
+
+    /// T-B2 (D17-U01b, SPEC-LIT 15.5): `kqRWallFunction` written on `nut` sets no nut wall function, so the
+    /// channel whose two `nutkWallFunction` walls are renamed to it is refused by name (R-U3).
+    #[test]
+    fn a_k_wall_function_name_on_nut_is_refused_by_name() {
+        if ofgpu::Gpu::new(0).is_err() {
+            return;
+        }
+        let case = channel("u01b_b2");
+        let p = case.join("0").join("nut");
+        let text = std::fs::read_to_string(&p).expect("0/nut");
+        assert_eq!(text.matches("nutkWallFunction").count(), 2, "{text}");
+        std::fs::write(&p, text.replace("nutkWallFunction", "kqRWallFunction")).expect("write 0/nut");
+        let o = parse(&argv(&[case.to_string_lossy().as_ref(), "-iters", "2", "-noWrite"]))
+            .expect("the command line must parse");
+        match run(&o) {
+            Err(Error::Refused(m)) => assert!(
+                m.contains("kqRWallFunction") && m.contains("nut: boundaryField/") && m.contains("nutkWallFunction"),
+                "{m}"
+            ),
+            other => panic!("kqRWallFunction on nut: expected Error::Refused, got {other:?}"),
+        }
+    }
 }

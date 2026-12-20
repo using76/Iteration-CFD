@@ -532,6 +532,10 @@ pub const FLUX_SWITCHED_LAST: Label = BcKind::PressureInletOutletVelocity as Lab
 pub const PRESSURE_INLET_FIRST: Label = BcKind::PressureInletVelocity as Label;
 pub const PRESSURE_INLET_LAST: Label = BcKind::PressureInletOutletParSlipVelocity as Label;
 
+/// SPEC-LIT §15.5 (D17-U01b): the nut wall conditions `from_name` maps, R-U3's menu.
+pub const NUT_WALL_FUNCTION_NAMES: &[&str] = &["nutkWallFunction", "nutUWallFunction", "nutkRoughWallFunction",
+    "nutURoughWallFunction", "nutkAtmRoughWallFunction", "nutUBlendedWallFunction", "nutLowReWallFunction"];
+
 /// Every condition [`BcKind::from_name`] accepts, for the diagnostic a
 /// rejected name gets. Kept next to the match so the two cannot drift.
 pub const IMPLEMENTED_BC_NAMES: &[&str] = &[
@@ -1093,10 +1097,31 @@ impl BcKind {
                 Self::Cyclic
             }
             "nutLowReWallFunction" => Self::NutLowReWallFunction,
-            "epsilonWallFunction" => Self::EpsilonWallFunction,
-            "omegaWallFunction" => Self::OmegaWallFunction,
-            "kqRWallFunction" => Self::KqRWallFunction,
-            "kLowReWallFunction" => Self::KLowReWallFunction,
+            // SPEC-LIT 15.5 (D17-U01b, R-U3): `nut`'s own patch type decides
+            // nu_t's wall treatment, and a k, epsilon or omega wall condition
+            // sets no nut wall function - on `nut` the name is refused by
+            // name, and `-permissive` keeps the kind it always mapped to.
+            "epsilonWallFunction" | "omegaWallFunction" | "kqRWallFunction" | "kLowReWallFunction" => {
+                let kind = match name {
+                    "epsilonWallFunction" => Self::EpsilonWallFunction,
+                    "omegaWallFunction" => Self::OmegaWallFunction,
+                    "kqRWallFunction" => Self::KqRWallFunction,
+                    _ => Self::KLowReWallFunction,
+                };
+                if field == "nut" {
+                    return unsupported(
+                        &format!("{field}: boundaryField/{patch}/type"),
+                        name,
+                        NUT_WALL_FUNCTION_NAMES,
+                        &format!(
+                            "{name} as every run before took it (a k, epsilon or omega wall \
+                             condition, which sets no nut wall function; SPEC-LIT 15.5)"
+                        ),
+                        kind,
+                    );
+                }
+                kind
+            }
             "thermalWallFunction" => Self::ThermalWallFunction,
 
             // SPEC-LIT 30.1: the LES wall model. Nothing to alias here - this
@@ -1986,6 +2011,54 @@ mod tests {
 
     fn gpu() -> Option<Gpu> {
         Gpu::new(0).ok()
+    }
+
+    /// SPEC-LIT §15.5 (D17-U01b, T-B1): a k, epsilon or omega wall-function name on `nut` sets no nut wall
+    /// function, so it is refused by name (R-U3); `-permissive` keeps the kind it always mapped to, and on every
+    /// other field (the catalogue probes `psi`) the four names map as before.
+    #[test]
+    fn k_epsilon_omega_wall_function_names_are_refused_on_nut() {
+        use crate::io::contract::{permissive_test_guard, reset_warnings, set_permissive, warned};
+        let _g = permissive_test_guard();
+        set_permissive(false);
+        reset_warnings();
+        let today = [
+            ("epsilonWallFunction", BcKind::EpsilonWallFunction),
+            ("omegaWallFunction", BcKind::OmegaWallFunction),
+            ("kqRWallFunction", BcKind::KqRWallFunction),
+            ("kLowReWallFunction", BcKind::KLowReWallFunction),
+        ];
+        for (name, _) in today {
+            match BcKind::from_name(name, "nut", "wall1") {
+                Err(crate::error::Error::Refused(m)) => assert!(
+                    m.contains(name)
+                        && m.contains("nut: boundaryField/wall1/type")
+                        && m.contains("nutLowReWallFunction"),
+                    "{name}: {m}"
+                ),
+                other => panic!("{name} on nut: expected Error::Refused, got {other:?}"),
+            }
+        }
+        assert_eq!(BcKind::from_name("kqRWallFunction", "k", "wall1").unwrap(), BcKind::KqRWallFunction);
+        assert_eq!(BcKind::from_name("kLowReWallFunction", "k", "wall1").unwrap(), BcKind::KLowReWallFunction);
+        assert_eq!(
+            BcKind::from_name("epsilonWallFunction", "epsilon", "wall1").unwrap(),
+            BcKind::EpsilonWallFunction
+        );
+        assert_eq!(BcKind::from_name("omegaWallFunction", "omega", "wall1").unwrap(), BcKind::OmegaWallFunction);
+        for (name, kind) in today {
+            assert_eq!(BcKind::from_name(name, "psi", "wall1").unwrap(), kind, "{name} on psi");
+        }
+        set_permissive(true);
+        for (name, kind) in today {
+            assert_eq!(BcKind::from_name(name, "nut", "wall1").unwrap(), kind, "{name} on nut, -permissive");
+        }
+        assert!(warned("nut: boundaryField/wall1/type"));
+        set_permissive(false);
+        for name in NUT_WALL_FUNCTION_NAMES {
+            let k = BcKind::from_name(name, "nut", "wall1").unwrap();
+            assert!(k.is_nut_wall_function() || k.is_nut_low_re(), "{name} -> {k:?}");
+        }
     }
 
     /// SPEC-LIT §39.3: the contact angle is a condition on the PHASE

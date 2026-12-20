@@ -1418,6 +1418,10 @@ ofgpu-validate (f32)   1431 / 1655 checks passed in 95 sections (2026-10-20, 실
 자신의 수준(셀 0에서 p = 0)을 적은 경우가 아니면 이름으로 거부됩니다. ofgpu-vof는 푸는 장이 p_rgh이므로 그때
 pRefValue를 모두 거부합니다(SPEC-LIT §8.5).
 
+nut에 적은 k, epsilon, omega 벽함수(kqRWallFunction, epsilonWallFunction, omegaWallFunction,
+kLowReWallFunction)는 이름으로 거부되며, SpalartAllmarasDDES 같은 SA 배경 하이브리드에서 k 기반 nut 벽함수도
+마찬가지입니다(SPEC-LIT §15.5, §56.7).
+
 ### 비직교 경고
 
 컷셀 격자에서는 정상입니다. 수렴이 나쁘면 `fvSolution`의 비직교 보정 횟수를

@@ -1500,6 +1500,10 @@ In a case whose pressure has no fixedValue boundary, pRefCell, pRefValue and pRe
 or PIMPLE are refused by name unless they state the solver's own level (p = 0 at cell 0); ofgpu-vof refuses every
 pRefValue there, because its solved field is p_rgh (SPEC-LIT §8.5).
 
+A k, epsilon or omega wall function (kqRWallFunction, epsilonWallFunction, omegaWallFunction,
+kLowReWallFunction) written on nut is refused by name, and so is a k-based nut wall function under an
+SA-background hybrid such as SpalartAllmarasDDES (SPEC-LIT §15.5, §56.7).
+
 ### The non-orthogonality warning
 
 Normal on a cut-cell mesh. If convergence suffers, raise the non-orthogonal

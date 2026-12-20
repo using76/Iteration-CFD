@@ -2271,8 +2271,10 @@ fn run(o: &Options) -> Result<RunEnd> {
 
     let (fields, lowered) = load_initial_fields(&o.case_path, &hm, &selection)?;
     // SPEC-LIT §56.7 (T20-TRB-02a D6): SpalartAllmaras has no `k`, so a
-    // k-based nut wall function would keep the first cell's nu_t on the wall.
-    if selection.model == RasModel::SpalartAllmaras {
+    // k-based nut wall function would keep the first cell's nu_t on the wall;
+    // the same holds for its SA-background hybrid, HybridSa (D17-U01b,
+    // docs/17 B66, C117).
+    if matches!(selection.model, RasModel::SpalartAllmaras | RasModel::HybridSa) {
         let source = if lowered.is_some() {
             "ofgpu-lowmach: patches[] nut".to_string()
         } else {
@@ -8961,6 +8963,88 @@ mod lowmach_tests {
             Ok(_) => panic!("{tag}: the case must be refused"),
             Err(e) => e.to_string(),
         }
+    }
+
+    /// T-B5's case (D17-U01b): the knob duct as a SpalartAllmarasDDES hybrid under `"kind": "LES"` with the
+    /// standard wall treatment, Euler under PIMPLE, `div(phi,U)` Gauss linear, gravity 0.
+    const U01B_HYBRID_SA_DUCT: &str = r#"{
+  "name": "u01HybridSa",
+  "mesh": {
+    "kind": "cartesian",
+    "bounds": { "min": [0.0, 0.0, 0.0], "max": [0.4, 0.05, 0.05] },
+    "cells":  [10, 5, 3],
+    "boundaries": {
+      "xmin": "inlet", "xmax": "outlet",
+      "ymin": "wallLo", "ymax": "wallHi",
+      "zmin": "sideLo", "zmax": "sideHi"
+    }
+  },
+  "physics": {
+    "gravity": [0, 0, 0],
+    "fluid": { "nu": 1.5e-5, "Pr": 0.71, "Prt": 0.85, "TRef": 293.15 },
+    "buoyancy": "densityRatio"
+  },
+  "turbulence": {
+    "kind": "LES",
+    "model": "SpalartAllmarasDDES",
+    "wallFunctions": { "kappa": 0.41, "E": 9.8 },
+    "wallTreatment": "standard"
+  },
+  "patches": [
+    { "match": "inlet", "kind": "inlet",
+      "U": { "type": "fixedValue", "value": [3.0, 0, 0] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "fixedValue", "value": 293.15 },
+      "nuTilda": { "type": "fixedValue", "value": 4.5e-5 },
+      "nut": { "type": "calculated", "value": 0 } },
+    { "match": "outlet", "kind": "open",
+      "U": { "type": "inletOutlet", "inletValue": [0, 0, 0] },
+      "p": { "type": "fixedValue", "value": 0.0 },
+      "T": { "type": "inletOutlet", "inletValue": 293.15 },
+      "nuTilda": { "type": "zeroGradient" },
+      "nut": { "type": "calculated", "value": 0 } },
+    { "match": "side.*", "kind": "wall",
+      "U": { "type": "fixedValue", "value": [0, 0, 0] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "zeroGradient" } },
+    { "match": "wall.*", "kind": "wall",
+      "U": { "type": "fixedValue", "value": [0, 0, 0] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "fixedValue", "value": 373.15 } }
+  ],
+  "initial": { "U": [3.0, 0, 0], "T": 293.15, "p": 0.0, "nuTilda": 4.5e-5, "nut": 0.0 },
+  "numerics": {
+    "algorithm": { "kind": "PIMPLE" },
+    "ddt": "Euler",
+    "div": { "default": "Gauss upwind", "div(phi,U)": "Gauss linear", "div(phi,T)": "bounded Gauss upwind",
+             "div(phi,nuTilda)": "bounded Gauss upwind" },
+    "grad": "Gauss linear",
+    "laplacian": { "snGrad": "corrected", "nonOrthogonalCorrectors": 0 },
+    "relaxation": { "U": 0.7, "p": 0.3, "T": 0.7 },
+    "solvers": [
+      { "match": "p", "solver": "PBiCGStab", "preconditioner": "DIC", "tolerance": 1e-9, "relTol": 0.01, "maxIter": 500 },
+      { "match": "U|T|nuTilda", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-9, "relTol": 0.0, "maxIter": 200 }
+    ]
+  },
+  "run": { "endTime": 0.002, "deltaT": 0.001 }
+}
+"#;
+
+    /// T-B5 (D17-U01b, SPEC-LIT 56.7, docs/17 C117): the JSONC lowering gives the hybrid the RAS nut rows, so its
+    /// standard walls are `nutkWallFunction`, which A154's refusal now names under the SA-background hybrid; the
+    /// `"lowRe"` variant runs.
+    #[test]
+    fn a_jsonc_hybrid_sa_with_a_k_based_nut_wall_is_refused() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let e = refusal_of(U01B_HYBRID_SA_DUCT, "u01b_b5_standard");
+        for needle in ["nutkWallFunction", "SpalartAllmaras", "nutLowReWallFunction"] {
+            assert!(e.contains(needle), "{needle}: {e}");
+        }
+        let lowre = U01B_HYBRID_SA_DUCT.replace(r#""wallTreatment": "standard""#, r#""wallTreatment": "lowRe""#);
+        assert_ne!(lowre, U01B_HYBRID_SA_DUCT);
+        run_case_text(&lowre, "u01b_b5_lowre", &["-endTime", "0.002", "-deltaT", "0.001"]);
     }
 
     /// T-B9 (T20-TRB-04b, SPEC-LIT 162.5): a JSONC kEqn duct runs 3 steps

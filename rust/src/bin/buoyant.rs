@@ -2305,8 +2305,10 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
         }
     };
     // SPEC-LIT §56.7 (T20-TRB-02a D6): SpalartAllmaras has no `k`, so a
-    // k-based nut wall function would keep the first cell's nu_t on the wall.
-    if selection.model == RasModel::SpalartAllmaras {
+    // k-based nut wall function would keep the first cell's nu_t on the wall;
+    // the same holds for its SA-background hybrid, HybridSa (D17-U01b,
+    // docs/17 B66, C117).
+    if matches!(selection.model, RasModel::SpalartAllmaras | RasModel::HybridSa) {
         ofgpu::field_setup::refuse_sa_nut_wall_functions(
             raw_nut_for_walls.as_ref(),
             &t_dir.join("nut").display().to_string(),
@@ -3968,5 +3970,43 @@ mod buoyant_tests {
         let e = e.to_string();
         assert!(e.contains("SIMPLE/pRefCell") && e.contains("\"3\"") && e.contains("cell 0"), "{e}");
         trb02_run(&cases[1]).expect("pRefCell 0; pRefValue 0; states the solver's own level and runs");
+    }
+
+    /// T-B4 (D17-U01b, SPEC-LIT 56.7): the SA plume as a SpalartAllmarasDDES hybrid (Euler under PIMPLE,
+    /// `div(phi,U)` Gauss linear) gets A154's refusal for its generated `nutkWallFunction` walls; the same case with
+    /// `nutLowReWallFunction` runs.
+    #[test]
+    fn a_buoyant_hybrid_sa_with_a_k_based_nut_wall_is_refused() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let mut cases = Vec::new();
+        for (tag, lowre) in [("u01b_b4_nutk", false), ("u01b_b4_lowre", true)] {
+            let case = trb02_sa_plume(tag, lowre);
+            for (file, from, to) in [
+                ("system/fvSchemes", "default         steadyState;", "default         Euler;"),
+                ("system/fvSchemes", "div(phi,U)       Gauss linearUpwind grad(U);", "div(phi,U)       Gauss linear;"),
+                ("system/controlDict", "deltaT          1;", "deltaT          0.01;"),
+                (
+                    "system/fvSolution",
+                    "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n}",
+                    "PIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n    nOuterCorrectors 1;\n    nCorrectors 2;\n}",
+                ),
+            ] {
+                apply(&case, &Knob { label: file, file, from, to, pre: NO_PRE }, true);
+            }
+            let mt = case.join("constant").join("momentumTransport");
+            let text = std::fs::read_to_string(&mt).expect("momentumTransport");
+            let head = text.split("simulationType").next().expect("a header");
+            std::fs::write(&mt, format!("{head}simulationType  LES;\n\nLES\n{{\n    model           SpalartAllmarasDDES;\n}}\n"))
+                .expect("write momentumTransport");
+            cases.push(case);
+        }
+        let e = trb02_run(&cases[0]).expect_err("nutkWallFunction under SpalartAllmarasDDES must be refused").to_string();
+        assert!(
+            e.contains("nutkWallFunction") && e.contains("SpalartAllmaras") && e.contains("nutLowReWallFunction"),
+            "{e}"
+        );
+        trb02_run(&cases[1]).expect("the hybrid with nutLowReWallFunction walls runs");
     }
 }
