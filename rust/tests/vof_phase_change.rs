@@ -197,6 +197,7 @@ fn coefficients(model: &PhaseChangeModel, a: f64, p: f64) -> (f64, f64) {
             let mv = if dp < 0.0 { w64(c_v) * k * (a * av * av).cbrt() } else { 0.0 };
             (mc, mv)
         }
+        PhaseChangeModel::Lee { .. } => unreachable!("the column gates run the cavitation models of SPEC-LIT 20.8"),
     }
 }
 

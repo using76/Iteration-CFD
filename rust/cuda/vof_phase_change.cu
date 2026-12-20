@@ -11,6 +11,8 @@
   continuity measure with the dilatation taken out. A unit of its own, so
   cuda/vof.cu - and with it every existing VOF kernel's SASS - is untouched
   by construction, and a run without phase change never loads it.
+  T20-VOF-06 appends one kernel, vofPcLee: Lee's thermal model through the
+  same interface, driven by the energy equation's temperature.
 
   Written from:
     R. F. Kunz, D. A. Boger, D. R. Stinebring, T. S. Chyczewski, J. W.
@@ -27,7 +29,12 @@
       (cited, not read)
     S. V. Patankar, "Numerical Heat Transfer and Fluid Flow" (1980) section
       4.2 - the pointwise-implicit split of a linear source
-    ofgpu SPEC-LIT.md section 20.8, which states every expression below
+    W. H. Lee, "A pressure iteration scheme for two-phase flow modeling",
+      in T. N. Veziroglu (ed.), Multiphase Transport: Fundamentals, Reactor
+      Safety, Applications, Hemisphere, Washington (1980) - vofPcLee (cited,
+      not read)
+    ofgpu SPEC-LIT.md sections 20.8 and 20.9, which state every expression
+      below
   No GPL-licensed source was consulted.
 
   ------------------------------------------------------------------------
@@ -294,4 +301,36 @@ extern "C" __global__ void vofPcContinuity
     if (c >= n) return;
 
     div[c] -= V[c]*kv*mdot[c];
+}
+
+
+// ==========================================================================
+//  SPEC-LIT 20.9 (T20-VOF-06) - Lee (1980): relaxation toward T_sat, driven
+//  by the energy equation's temperature at the step's start (T^n)
+//
+//      d  = T - T_sat
+//      mv = d > 0 ? ke d : 0          ke = r_e rho1 / T_sat  (evaporation)
+//      mc = d < 0 ? kc (-d) : 0       kc = r_c rho2 / T_sat  (condensation)
+//
+//  ke and kc are formed once on the host. T == T_sat gives both 0. Lee's
+//  rate is linear in alpha, so the hook's source, Courant number and
+//  dilatation apply unchanged.
+// ==========================================================================
+extern "C" __global__ void vofPcLee
+(
+    ofscalar* __restrict__ mc,
+    ofscalar* __restrict__ mv,
+    const ofscalar* __restrict__ T,
+    ofscalar Tsat,
+    ofscalar ke,
+    ofscalar kc,
+    oflabel n
+)
+{
+    const oflabel c = OFGPU_TID;
+    if (c >= n) return;
+
+    const ofscalar d = T[c] - Tsat;
+    mv[c] = d > (ofscalar)0 ? ke*d : (ofscalar)0;
+    mc[c] = d < (ofscalar)0 ? kc*(-d) : (ofscalar)0;
 }

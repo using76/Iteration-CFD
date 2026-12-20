@@ -1635,7 +1635,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `divSchemes/div(phi,alpha…)`, `div(phirb,alpha…)` in `ofgpu-vof` (T20-VOF-01) | `Gauss linear` (the linear high-order face value of §20.2's FCT) | `divSchemes/default` when there is no entry; `div(T,alpha)` for `div(T,alpha.<phase1>)` | anything else (`Gauss vanLeer`, `Gauss interfaceCompression …`, `Gauss MPLIC`, `bounded Gauss …`), **was silent** | `Gauss linear` | `vof::tests::alpha_div_schemes_other_than_gauss_linear_are_refused_by_name` |
 | `momentumTransport` / `turbulenceProperties` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-01, T20-VOF-03) | the laminar spellings: `simulationType laminar` (model absent or `Stokes`); `RAS`/`RASModel` with the model absent, empty or `laminar`; and (§20.6, T20-VOF-03) `RAS`/`RASModel` with `kEpsilon`, `realizableKE` or `kOmegaSST` (and the registry's capitalised spellings), run in the mixture on `mu_eff = mu_mix + rho_mix nu_t`; `turbulence off` with one of the three runs laminar, bit for bit | `vof_tests::a_turbulent_dam_break_runs_with_each_of_the_three_models` (each closure against the laminar run of the same dam break) | every other RAS model (`RNGkEpsilon`, `kOmega`, `LaunderSharmaKE`, `SpalartAllmaras`, `kOmegaSSTLM`, `kOmegaSSTGamma`, ...) and every other `simulationType`, **was silent** (run laminar) before T20-VOF-01; under §20.6 also `adjustTimeStep yes`, `-maxCo`, `-restartWrite`/`-restartFrom`, a missing `0/k`, `0/<epsilon\|omega>` or `0/nut`, and an `endTime` that is not a whole number of `deltaT` (`Error::Config`, not downgradable) | laminar (the mixture viscosity alone) | `vof::tests::{momentum_transport_other_than_the_three_ras_models_is_refused_by_name, every_laminar_spelling_of_momentum_transport_is_accepted, the_ras_case_controls_follow_the_vof_case}`; `vof_tests::{a_turbulent_dam_break_runs_with_each_of_the_three_models, a_turbulent_run_refuses_what_it_cannot_honour}`; `tests/vof_ras.rs` (the §20.6 gate) |
 | `0/T`, `<phase>/cp` (`Cp`), `<phase>/kappa`, `Prt`, `dSigmaDT`, `T0`, `sigmaMin`, `divSchemes/div(rhoPhi,T)` (`div(phi,T)`), `gradSchemes/grad(T)`, `laplacianSchemes/laplacian(kappaEff,T)`, `solvers/T` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-04) | the mixture energy equation of §20.7, on iff the start-time directory has a `T`: each phase's `cp` and `kappa` (required, positive), `Prt` (default 0.85, under RAS), a non-zero `dSigmaDT` with its `T0` and `sigmaMin` turning §87's model on with the transported `T`, the three schemes and the solver; written `T` after every other field | `vof_tests::a_two_phase_energy_run_writes_t_and_each_entry_moves_the_answer` (`0/T`, `kappa`, `dSigmaDT`, `T0`, `div(rhoPhi,T)`, and the flow bit for bit without Marangoni); `vof_tests::a_turbulent_two_phase_energy_run_writes_t_and_reads_prt` (`Prt`) | a `bounded` prefix on `div(rhoPhi,T)`, a `relaxationFactors` entry for `T` other than 1 and `0/alphat` (through `unsupported_note`); without `T`, a `cp`, `Cp`, `kappa` or `Prt` (`unsupported_note`, naming `0/T`) and `dSigmaDT` (by name, naming §20.7), each **was silent** or refused for want of an energy equation before T20-VOF-04; a missing or non-positive `cp`/`kappa`, `cp` and `Cp` disagreeing, `Prt` not positive, `dSigmaDT` without `T0`, and `-restartWrite`/`-restartFrom` with `T` (`Error::Config`, not downgradable) | isothermal: the entry not read (`-permissive`). Honoured with no pair test: `solvers/T` and `laplacian(kappaEff,T)` (a solver tolerance does not move the answer, and on the fixtures' orthogonal meshes neither does the non-orthogonal correction), `grad(T)` (the fixtures' upwind convection and orthogonal meshes never read it); `sigmaMin` is paired by §87's own floor test `marangoni::tests::the_linear_closure_is_the_one_young_goldstein_and_block_assume`; `Cp` is a spelling of `cp`, held by `the_energy_entries_are_read_from_the_case` step (c) | `vof::tests::{the_energy_entries_are_read_from_the_case, the_energy_entries_that_cannot_be_honoured_are_refused_by_name, the_heat_capacity_flux_is_consistent_with_the_heat_capacity_it_advects, the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does}`; `vof_tests::a_two_phase_energy_run_refuses_what_it_cannot_honour`; `tests/vof_energy.rs` (the §20.7 gates) |
-| `phaseChangeModel`, `pSat`, `KunzCoeffs`, `MerkleCoeffs`, `SchnerrSauerCoeffs` (`UInf`, `tInf`, `n`, `Cc`, `Cv`), `phaseChangeTwoPhaseMixture` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-05) | the three cavitation models of §20.8 (Kunz, Merkle, Schnerr-Sauer) through the mass-transfer hook: `pSat` and each model's coefficients, required and ranged as §20.8 states, Schnerr-Sauer's `Cc`/`Cv` defaulting to 1; the other models' Coeffs dictionaries ignored | `vof_tests::a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer` (`phaseChangeModel`, `pSat`, `UInf`, `tInf`, `Cv`, `n`, and a zero-rate run byte-identical to the plain one; `Cc` against its own base with `pSat -1000`, where the dam break's air condenses, §20.8); `vof::tests::the_phase_change_entries_are_read_from_the_case` | an unknown model (`unsupported`); `phaseChangeTwoPhaseMixture`, and without a model `pSat` or a Coeffs dictionary (`unsupported_note`), each **was silent** before T20-VOF-05; a missing or out-of-range value, `rho1 < rho2`, a sealed domain, a start-time `0/T`, RAS and `-restartWrite`/`-restartFrom` with a model (`Error::Config`, not downgradable) | no phase change (`-permissive`) | `vof::tests::{the_phase_change_entries_are_read_from_the_case, the_phase_change_entries_that_cannot_be_honoured_are_refused_by_name, phase_change_refuses_a_sealed_domain_and_what_it_cannot_combine_with}`; `vof_tests::a_cavitating_run_refuses_what_it_cannot_honour`; `tests/vof_phase_change.rs` (the §20.8 gates) |
+| `phaseChangeModel`, `pSat`, `KunzCoeffs`, `MerkleCoeffs`, `SchnerrSauerCoeffs` (`UInf`, `tInf`, `n`, `Cc`, `Cv`), `LeeCoeffs` (`TSat`, `latentHeat`, `rEvap`, `rCond`), `phaseChangeTwoPhaseMixture` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-05, T20-VOF-06) | the three cavitation models of §20.8 (Kunz, Merkle, Schnerr-Sauer) through the mass-transfer hook: `pSat` and each model's coefficients, required and ranged as §20.8 states, Schnerr-Sauer's `Cc`/`Cv` defaulting to 1; the other models' Coeffs dictionaries ignored; Lee's thermal model of §20.9 with the energy equation, `LeeCoeffs`' four values required and ranged as §20.9 states | `vof_tests::a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer` (`phaseChangeModel`, `pSat`, `UInf`, `tInf`, `Cv`, `n`, and a zero-rate run byte-identical to the plain one; `Cc` against its own base with `pSat -1000`, where the dam break's air condenses, §20.8); `vof::tests::the_phase_change_entries_are_read_from_the_case`; `vof_tests::a_boiling_dam_break_runs_lee_and_each_entry_moves_the_answer` (`phaseChangeModel Lee`, `TSat`, `latentHeat`, `rEvap`, `rCond`, and Lee with zero rates byte-identical to the energy run); `vof::tests::the_lee_entries_are_read_from_the_case` | an unknown model (`unsupported`); `phaseChangeTwoPhaseMixture`, and without a model `pSat` or a Coeffs dictionary (`unsupported_note`), each **was silent** before T20-VOF-05; a missing or out-of-range value, `rho1 < rho2`, a sealed domain, a start-time `0/T`, RAS and `-restartWrite`/`-restartFrom` with a model (`Error::Config`, not downgradable); with Lee (§20.9) a missing `0/T`, the energy equation off in the library and `Co_lat >= 1` (`Error::Config`), `pSat` beside it and `LeeCoeffs` without a model (`unsupported_note`) | no phase change (`-permissive`) | `vof::tests::{the_phase_change_entries_are_read_from_the_case, the_phase_change_entries_that_cannot_be_honoured_are_refused_by_name, phase_change_refuses_a_sealed_domain_and_what_it_cannot_combine_with}`; `vof_tests::a_cavitating_run_refuses_what_it_cannot_honour`; `tests/vof_phase_change.rs` (the §20.8 gates); `vof::tests::{the_lee_entries_that_cannot_be_honoured_are_refused_by_name, lee_refuses_what_it_cannot_honour}`; `vof_tests::a_boiling_run_refuses_what_it_cannot_honour`; `tests/vof_stefan.rs` (the §20.9 gate) |
 | polyMesh `boundary` `type` (`src/mesh.rs`, `PatchKind::from_type`) | `wall`, `empty`, `symmetry`, `cyclic`, `processor`, `patch` | `mappedWall` → wall; `symmetryPlane` → symmetry; `wedge` is its own kind (§119.1); `cyclicAMI`, `cyclicSlip` → cyclic; `processorCyclic` → processor; unknown → generic | none — a mesh's patch type is a fact about the mesh, not a setting; a `cyclicAMI` pair is imprinted into a conformal one by `io::polymesh` first (§120.13) | — | no test of its own: `from_type` is total, and `io::polymesh` refuses a `cyclic` without a `neighbourPatch` |
 | JSONC `motion` block (`src/io/case_json.rs`, `JsonMotion::lower`; §105.12) | `patches[]` rules `fixed`, `slide`, `move` with a `linear` or `sine` law, and `walls`, in `ofgpu-lowmach` on a transient laminar run | none | an unknown key; a law on `fixed`/`slide`; a `move` without one; a sine period that is not positive; a law that moves nothing; in `ofgpu-lowmach` a steady run, `-restartFrom`, `-restartWrite`, `-heaterPower`, `-sealed`, a turbulence model, `sources`, the `output` block, `-output` other than `foam`, a cyclic pair, a wall whose `U` is not a fixed value, a wall whose `U` value is not its law's velocity at `t = 0`, a moving fixed-velocity patch not in `walls`; the whole block in `ofgpu-k-epsilon`, `ofgpu-sample`, `ofgpu-decompose` | NOT downgradable | `io::case_json::tests::{a_motion_block_lowers_to_its_rule_table, a_motion_law_that_moves_nothing_or_has_no_period_is_refused_by_name, the_motion_reader_refuses_a_law_on_a_fixed_patch_and_a_move_without_one}`; `ofgpu-lowmach`'s `the_motion_block_is_refused_by_name_where_it_cannot_be_honoured` and `the_motion_block_changes_what_the_run_writes_and_the_stroke_follows_its_law` |
 
@@ -2380,7 +2380,7 @@ and a uniform 300 K unmoved through the interface at `rho1 cp1 / rho2 cp2 =
 
 **Not claimed.** The harmonic face conductivity, a thermal wall function,
 temperature-dependent properties, phase change (cavitation is §20.8, which
-refuses the energy equation; thermal phase change is T20-VOF-06), viscous
+refuses the energy equation; thermal phase change is §20.9), viscous
 heating and pressure work; a restart with `T`; a migration-velocity gate
 (§87.10).
 
@@ -2523,7 +2523,7 @@ number (a dimension set is allowed):
 
 | entry | symbol | unit | with a model |
 |---|---|---|---|
-| `phaseChangeModel` | | | `none` (or absent), `Kunz`, `Merkle`, `SchnerrSauer` |
+| `phaseChangeModel` | | | `none` (or absent), `Kunz`, `Merkle`, `SchnerrSauer` (and `Lee`, §20.9) |
 | `pSat` | `p_v` | Pa, in the level of `p_rgh + rho g.x` | required, finite |
 | `KunzCoeffs/UInf`, `MerkleCoeffs/UInf` | `U_inf` | m/s | required, `> 0` |
 | `KunzCoeffs/tInf`, `MerkleCoeffs/tInf` | `t_inf` | s | required, `> 0` |
@@ -2634,11 +2634,265 @@ Driver tests: `vof_tests::a_cavitating_dam_break_runs_each_model_and_each_entry_
 (RAS with phase change, a turbulence-damping correction); thermal effects of
 cavitation; a non-condensable gas; Rayleigh-Plesset bubble inertia
 (Schnerr-Sauer is its asymptotic growth); a restart that carries phase change;
-writing `mdot`; a GUI entry; the sucking-interface and Scriven gates (thermal
-phase change is T20-VOF-06). The column gates are 0-D in content (a uniform
-phase fraction) and say nothing about sheet or cloud cavitation; no gate is
-against an experiment. The column gates run without interface compression,
-so they say nothing of compression acting on a mixture.
+writing `mdot`; a GUI entry; the sucking-interface and Scriven gates. Thermal
+phase change through the same hook is §20.9. The column gates are 0-D in
+content (a uniform phase fraction) and say nothing about sheet or cloud
+cavitation; no gate is against an experiment. The column gates run without
+interface compression, so they say nothing of compression acting on a mixture.
+
+### 20.9 Phase change — thermal, Lee's model (T20-VOF-06)
+
+*Sources:* W. H. Lee, "A pressure iteration scheme for two-phase flow
+modeling", in T. N. Veziroglu (ed.), *Multiphase Transport: Fundamentals,
+Reactor Safety, Applications*, Hemisphere, Washington (1980); S. W. J. Welch,
+J. Wilson, *J. Comput. Phys.* 160 (2000) 662-682 (the one-sided Stefan
+setting with a vapour layer at a hot wall); H. S. Carslaw, J. C. Jaeger,
+*Conduction of Heat in Solids*, 2nd ed., Oxford (1959) §11.2 (Neumann's
+solution); V. Alexiades, A. D. Solomon, *Mathematical Modeling of Melting
+and Freezing Processes*, Hemisphere (1993) (the one-phase Stefan problem);
+M. Abramowitz, I. A. Stegun, *Handbook of Mathematical Functions* 7.1.26
+(`erf`). The citations are the supervisor's; no paper was read for this
+section, and every expression below is stated in full. No GPL-licensed source
+was consulted.
+
+**The model.** §20.8's hook unchanged: phase 1 is the liquid, phase 2 its
+vapour, `mdot = mc (1 - alpha) - mv alpha`, positive for condensation. With
+`T` the energy equation's temperature at the start of the step (`T^n`, cells):
+
+```text
+mv = r_e rho1 max(T - T_sat, 0) / T_sat        evaporation of the liquid (multiplies alpha)
+mc = r_c rho2 max(T_sat - T, 0) / T_sat        condensation of the vapour (multiplies 1 - alpha)
+```
+
+Lee's rate is exactly linear in `alpha`, so §20.8's pointwise-implicit source
+in the sub-cycle, its dilatation Courant number, the `p_rgh` dilatation, the
+sealed-domain refusal and the continuity measure apply unchanged: a model arm,
+not a mechanism. `r_e`, `r_c` [1/s] are the model's relaxation frequencies;
+`T_sat` is a constant. The host forms `ke = r_e rho1 / T_sat` and
+`kc = r_c rho2 / T_sat` once in `Scalar`; the kernel `vofPcLee` takes
+`d = T - T_sat`, `mv = d > 0 ? ke d : 0`, `mc = d < 0 ? kc (-d) : 0` (both 0 at
+`T = T_sat`).
+
+**The latent heat.** Each phase carries `h_1 = cp1 (T - T_sat)` and
+`h_2 = cp2 (T - T_sat) + L`. The mixture enthalpy equation
+`d(sum alpha_k rho_k h_k)/dt + div(sum alpha_k rho_k h_k u) = div(k grad T)`
+with the phase masses `d(alpha rho1)/dt + div(alpha rho1 u) = mdot` (and minus
+that for the vapour) gives, since `sum alpha_k rho_k h_k = rho_cp (T - T_sat)
++ (1 - alpha) rho2 L` and the vapour mass balance turns the `L` terms into
+`-L mdot`, §20.7's conservative equation with a source:
+
+```text
+d(rho_cp T)/dt + div(rho_cp_phi T) - div(kth grad T) = mdot [L + (cp1 - cp2) T_sat]      (conservative)
+rho_cp DT/Dt - div(kth grad T) = mdot [L - (cp1 - cp2)(T - T_sat)]                         (advective, the same)
+```
+
+(the second by subtracting `T` times `d(rho_cp)/dt + div(rho_cp u) = (cp1 -
+cp2) mdot`). Condensation (`mdot > 0`) releases heat, evaporation absorbs it.
+Discretely, in the energy solve after the laplacian (and its non-orthogonal
+correction) and before the boundary contributions, one `fvm_su`:
+`source_P += V_P mdot_P latent` with `latent = L + (cp1 - cp2) T_sat` formed
+once on the host from the energy equation's `cp1`, `cp2`. `mdot` is the step's
+applied rate of §20.8 (accumulated over the sub-cycles; the alpha solve runs
+before the energy solve), so the source is explicit in `T`, frozen at `T^n`
+through `mc`, `mv`. It is added for Lee only (the cavitation models refuse the
+energy equation). The total enthalpy then changes only through the walls and
+by this source (`the_latent_heat_is_the_only_change_of_a_sealed_box_s_enthalpy`).
+
+**What the lag leaves.** §20.7's heat-capacity identity with phase change
+becomes, per cell,
+`(rho_cp^{n+1} - rho_cp^n) V/dt + Σ_f rho_cp_phi_f = V (cp1 - cp2) mdot^n +
+V cp2 (1 - rho2/rho1)(mdot^n - mdot^{n-1}) + rho2 cp2 (pressure-solve residual)`,
+because `alpha` is advected by the flux of step `n-1` (§20.8's lag). With a
+solenoidal flux it is exactly `(rho1 cp1 - rho2 cp2) V mdot / rho1`. The second
+term heats or cools a uniform `T` by `cp2 (1 - rho2/rho1)(mdot^n - mdot^{n-1})
+T / rho_cp` per unit time and telescopes like §20.8's mass lag. The supervisor's
+host model of Gate ST put the change of the vapour-layer error from removing it
+at no more than 0.6 percentage points (3.27 % to 3.09 % at `r = 1e5`, 2.76 % to
+2.20 % at `r = 2e5`); it is not corrected here, and a lag correction is a
+review item (a numerics opt-in).
+
+**Stability, refused not clamped.** In a liquid cell above saturation
+`rho_cp dT/dt ~ -r_e rho1 alpha L (T - T_sat)/T_sat` with `rho_cp >= alpha rho1
+cp1`, and alike for the vapour, so the explicit source relaxes `T` toward
+`T_sat` without overshoot iff
+
+```text
+Co_lat = dt max(r_e/cp1, r_c/cp2) L / T_sat < 1.
+```
+
+`enable_phase_change` forms `k_lat = max(r_e/cp1, r_c/cp2) L / T_sat` on the
+host, and the step returns `Error::Config` before touching any field when
+`dt k_lat >= 1` ("Vof: deltaT = <dt> s gives Lee's explicit latent source a
+relaxation number dt max(rEvap/cp1, rCond/cp2) latentHeat/TSat = <x>, which
+must stay below 1 for T to relax toward TSat without overshoot (SPEC-LIT
+20.9); lower deltaT, rEvap or rCond"). Nothing is clamped and the adaptive step
+does not hold `Co_lat` (both, and a semi-implicit latent source, are review
+items: a clamp would break the conservation above).
+
+**Library.** `PhaseChangeModel::Lee { t_sat, latent_heat, r_evap, r_cond }`
+(`name` "Lee"; `validate`, `from_case`, `describe` gain its arm).
+`enable_phase_change(Lee)` requires the energy equation of §20.7 on
+(`Error::Config` naming `Lee`, `0/T`, "call enable_energy first" and this
+section); the cavitation models keep refusing it, and `enable_energy` after a
+phase-change model keeps §20.8's refusal (only a cavitation model can reach
+it). `VofPhaseChange` gains the host scalars `latent` and `k_lat` (0 for the
+other models) and the kernel handle `vofPcLee`, which the mass-transfer update
+launches on the cells reading `T^n`. `VofProperties`, `VofControls`,
+`VofThermal` and `VofPerformance` are unchanged; no public function is added.
+
+**The case route.** From the first of `constant/transportProperties` and
+`constant/physicalProperties`, each value its entry's last number:
+
+| entry | symbol | unit | with `phaseChangeModel Lee` |
+|---|---|---|---|
+| `LeeCoeffs/TSat` | `T_sat` | K | required, finite, `> 0` |
+| `LeeCoeffs/latentHeat` | `L` | J/kg | required, finite, `> 0` |
+| `LeeCoeffs/rEvap` | `r_e` | 1/s | required, finite, `>= 0` |
+| `LeeCoeffs/rCond` | `r_c` | 1/s | required, finite, `>= 0` |
+
+Each hard error names `constant/<file>: LeeCoeffs/<entry>` and this section;
+`rho1 < rho2` is refused as in §20.8. The unknown-model menu is `none, Kunz,
+Merkle, SchnerrSauer, Lee`. `LeeCoeffs` without a model joins §20.8's list
+refused through `unsupported_note` naming it and `phaseChangeModel`; beside a
+cavitation model it is ignored like the other models' dictionaries. With Lee a
+`pSat` is refused through `unsupported_note` ("pSat is read only by the
+cavitation models of SPEC-LIT 20.8; Lee's model reads LeeCoeffs/TSat",
+fallback "ignored"). The driver refuses Lee without a start-time `T`
+("phaseChangeModel Lee needs the energy equation, and <start>/T does not exist
+(SPEC-LIT 20.9)"); §20.8's refusal of a start-time `T` now applies to the
+cavitation models only; §20.8's RAS and restart refusals cover Lee unchanged
+(§20.7's `T` restart refusal fires first). `dSigmaDT` (§87 through §20.7) is
+allowed with Lee: the Marangoni force reads the transported `T` and nothing in
+it depends on the flux's divergence; no gate combines them. The banner's
+`phase change (SPEC-LIT 20.9)` line names Lee's four values.
+
+**Gate ST** (`tests/vof_stefan.rs`, both builds, through the public API): the
+one-sided Stefan problem in Welch & Wilson's setting. A wall at `x = 0` held
+at `T_w > T_sat`; vapour (phase 2, at rest: it is made at the interface and the
+wall is closed) in `0 < x < delta(t)`; liquid (phase 1) at `T_sat` beyond,
+pushed away at `u_l = (1 - rho2/rho1) d delta/dt`. In the vapour
+`dT/dt = a_v d2T/dx2`, `a_v = kappa2/(rho2 cp2)`, `T(0) = T_w`,
+`T(delta) = T_sat`, and at the interface the vapour mass flux carries the
+conducted heat, `rho2 L d delta/dt = -kappa2 dT/dx (delta-)`. Neumann's
+similarity solution (Carslaw & Jaeger §11.2): with `eta = x/(2 sqrt(a_v t))`,
+
+```text
+delta(t) = 2 beta sqrt(a_v t)
+T(x, t)  = T_w - (T_w - T_sat) erf(eta) / erf(beta)                         (0 <= x <= delta)
+beta exp(beta^2) erf(beta) = St / sqrt(pi),    St = cp2 (T_w - T_sat) / L
+q_w(t)   = kappa2 (T_w - T_sat) / (erf(beta) sqrt(pi a_v t))
+```
+
+(substituting `-dT/dx (delta) = (T_w - T_sat) exp(-beta^2)/(erf(beta) sqrt(pi
+a_v t))` and `d delta/dt = beta sqrt(a_v/t)` into the interface condition gives
+the transcendental equation, solved by bisection on `[1e-6, 2]` with A&S
+7.1.26's `erf`). The fixture: 100 cells over 1e-3 m (`h = 1e-5`), `xMin` the
+wall (`T` fixed at `T_w`, `U` no-slip, `p_rgh` and `alpha` zero-gradient),
+`xMax` open (`p_rgh` fixed at 0, `U`, `alpha` and `T` zero-gradient), the rest
+`empty`; `rho` 10 / 1, `mu` 1e-4 / 1e-4, `sigma = 0`, `g = 0`, `c_alpha = 1`
+(the mixture lives only at the moving interface); `cp` 1000 / 1000, `kappa`
+0.1 / 0.1 (`a_v = 1e-4` m^2/s), upwind, uncorrected; PCG/DIC for `p_rgh`, two
+correctors; `T_sat = 373.15` K, `T_w = 383.15` K, `L = 1e5` J/kg, so `St = 0.1`
+and `beta = 0.2200163`. Started from Neumann's profile at `t0 = delta0^2/(4
+beta^2 a_v) = 5.16452e-4` s, `delta0 = 1e-4` (vapour and the profile in the
+ten cells with `x_c < delta0`, liquid at `T_sat` beyond, `U = 0`), stepped 1239
+times at `dt = 1e-5` to `t_end = 0.01290645` s, where `delta = 4.99906e-4` m
+(fifty cells), `q_w = 2032.70` W/m^2 and `u_l = 0.017430` m/s; run A at
+`r_e = r_c = 1e5` /s (`Co_lat` 0.268), run B at `2e5` (0.536). Measured:
+`delta_num = Σ_c (1 - alpha_c) h`; `e_T = max |T_c - T(x_c, t_end)|/(T_w -
+T_sat)` over the cells with `x_c <= min(delta_num, delta) - 2h` (at least 40);
+`q_num = kappa2 (T_w - T_0)/(h/2)`, the fixed-value face's flux. The brackets
+are the supervisor's host model of this exact fixture (D1-D2's recurrences:
+upwind `alpha` with §20.8's source, the flux from the lagged dilatation, the
+conservative energy equation with the latent source, implicit conduction, in
+f64 with §20.8's sub-cycling); in it run A's layer error was +3.5 %, +3.7 %,
++3.5 % at `t0 + 0.003, 0.006, 0.009` s, and halving `h` and `dt` together left
+it at +3.3 %: the error is Lee's `r`, not the mesh.
+
+| row | statement | bar [host model] |
+|---|---|---|
+| ST1 (P) | run A: `|delta_num/delta - 1|` | 0.06 [+3.27 %] |
+| ST2 (P) | run A: `e_T` | 0.04 [1.30 %] |
+| ST3 (P) | run A: `|q_num/q_w - 1|` | 0.04 [+1.39 %] |
+| ST4 (P) | run B below run A in each of the three measures (Lee's model tends to the sharp Stefan condition as `r` grows) | [B: +2.76 %, 0.64 %, +0.74 %] |
+| ST5 (P) | both runs: `alpha` within `[-1e-6, 1 + 1e-6]` at every step (a `T` below `T_sat` is printed, not asserted) | 1e-6 |
+
+Every row is printed. In f64 a miss prints `[20.9] MISSED` and fails the test
+after its last row (`tests/vof_phase_change.rs`'s convention); under `single`
+a miss prints `[20.9] MISSED` with what was measured about it and the test
+goes on (the review's ruling on run A's single-build misses below, no bar
+moved), and a run that returns an error prints `[20.9] MISSED: ST single
+build: <err>`.
+
+Library tests (`src/vof.rs`): `the_lee_coefficients_follow_the_stated_model`
+(`mc`, `mv` against an f64 twin of the kernel's order on cells cycling
+through `T - T_sat` of both signs and 0, class R 1e-13, exactly 0 where the
+twin is); `the_latent_heat_is_the_only_change_of_a_sealed_box_s_enthalpy`
+(an 8 x 8 walled box at rest, `p_rgh` fixed at 0 on one side, `cp` 4000 /
+2000, `L = 2e6`, `r = 10`, `alpha` and `T` varying so both coefficients act,
+one manual step whose old levels are `initialise`'s: row 1 the box's
+`Σ (rho_cp T)` change against `Σ V mdot latent`, row 2 each cell's `rho_cp`
+change against `(rho1 cp1 - rho2 cp2) V mdot / rho1`, both class R 1e-10);
+`the_lee_entries_are_read_from_the_case`;
+`the_lee_entries_that_cannot_be_honoured_are_refused_by_name`;
+`lee_refuses_what_it_cannot_honour` (no energy equation; `Co_lat = 1.34e3`
+refused with `alpha` untouched). Driver tests:
+`vof_tests::a_boiling_dam_break_runs_lee_and_each_entry_moves_the_answer`
+(the dam break of §20.7's driver tests with `TSat 350`, `latentHeat 1e5`,
+`rEvap`/`rCond 1e-4`, wiring values, against the energy run and each entry
+against that; zero rates byte-identical to the energy run) and
+`vof_tests::a_boiling_run_refuses_what_it_cannot_honour`.
+
+**Measured (2026-12-20, `tests/vof_stefan.rs`).** f64: run A `delta_num` at
+`t0 + 0.003, 0.006, 0.009` s +3.47 %, +3.73 %, +3.52 % and at `t_end`
+5.1623e-4 m (ST1 3.2646e-2), ST2 1.2974e-2 over 48 cells, ST3 1.3903e-2
+(`q_num` 2061.0 W/m^2), outlet `U` 1.7678e-2 m/s against `u_l` 1.7430e-2,
+largest `n_sub` 1; run B ST1 2.7597e-2, `e_T` 6.3505e-3, `q` 7.4222e-3, outlet
+`U` 7.7245e-3 m/s, largest `n_sub` 2; ST4 holds in all three measures; ST5
+8.8818e-16 (A) and 1.5221e-12 (B). The host model's brackets are met to the
+printed digits for ST1-ST3 and for run B's layer error. `T` falls below
+`T_sat`, to 373.1165 K in run A and 371.7306 K in run B (reported, not
+asserted). A review probe located both minima in the start-up steps ahead of
+the starting interface, in cells holding vapour that Lee's model made from the
+superheat the implicit conduction leaks into the liquid: run A at step 12 in
+cell 18 (`x` 1.85e-4 m, `alpha` 0.988), run B at step 8 in cell 12 (`x` 1.25e-4
+m, `alpha` 0.790), each where a strong evaporation had just turned to a weak
+condensation (A: `mdot` -99.2 to +0.023, B: -3190 to +48.5 kg/(m^3 s)). The
+heat-capacity lag of the paragraph above, `-dt cp2 (1 - rho2/rho1)(mdot^n -
+mdot^{n-1}) T^n / rho_cp` per step, gives in those cells -1.13 K and -1.34 K
+on B's last two steps against the measured -1.16 K and -0.97 K, and -3.65e-2 K
+and -3.37e-2 K on A's against -4.45e-2 K and -2.65e-2 K: the undershoot is
+that lag; the latent source has the sign and place *The latent heat* states
+(condensation heats; the box enthalpy of the library test moves by
+`Σ V mdot latent` alone). The cells of pure liquid
+(`alpha > 0.999`) reach 373.1446 K (A) and 373.0642 K (B). Under `single` (the T
+and `p_rgh` solves at 1e-6 in at most 100 sweeps): run A ST1 5.1676e-2 holds,
+but ST2 9.7022e-2 and ST3 1.2516e-1 miss their bars of 4e-2 (`q_num` 2287.1
+W/m^2, outlet `U` 2.0100e-2 m/s, `delta_num` drifting from +3.55 % at `t0 +
+0.003` s to +5.17 % at `t_end`), while run B holds every row (ST1 2.8284e-2,
+`e_T` 6.1576e-3, `q` 8.0517e-3) and ST4 and ST5 (2.3842e-7, f32's spacing at
+1) hold; the two misses print `[20.9] MISSED` and the test goes on. The cause
+of run A's single miss is not isolated: three single-variable probes each left
+run A missing - the T solve at 1e-14 in at most 500 sweeps (final residuals at
+most 5.6e-14; ST1 6.1097e-2, ST2 9.6625e-2, ST3 1.3326e-1), the `p_rgh` solve
+at 1e-14 (ST2 7.6861e-2, ST3 1.0264e-1) and `c_alpha = 0` (ST1 1.0330e-1, ST2
+3.6708e-2, ST3 5.5193e-2, run B then missing ST1 too at 8.4976e-2, so the
+gate keeps `c_alpha = 1`). The house solves at 1e-6 stop inside their 100
+sweeps (the T solve in at most 11 and 17, `p_rgh` in at most 53, once at the
+cap in run B). The run-A minimum of `T` is the same in both builds (373.116486
+K under `single`), so the undershoot above is not f32's.
+
+**Not claimed.** `T_sat` as a function of pressure; a semi-implicit latent
+source, a clamp of `T` at `T_sat`, and `Co_lat` held by the adaptive step; a
+correction of the heat-capacity lag above; a sharp-interface or
+interface-gradient mass flux (Lee's is a volumetric relaxation whose
+frequencies are case inputs, so the gate's accuracy is the model's at those
+frequencies, not a mesh-converged statement); the two-sided Stefan problem,
+film boiling, nucleate boiling, the sucking interface and any experiment;
+phase change with RAS or a restart (refused); writing `mdot`; a GUI entry;
+`dSigmaDT` with Lee beyond running (no gate combines them). Gate ST runs
+`c_alpha = 1` on an interface that stays one cell wide in 1-D; it says nothing
+of compression where mixture is distributed through the cells (§20.8).
 
 ---
 

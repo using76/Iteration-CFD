@@ -37,7 +37,10 @@
 //!     Fluids* 29 (2000) 849 and C. L. Merkle, J. Feng, P. E. O. Buelow,
 //!     CAV1998, in the forms compared by I. Senocak, W. Shyy, *Int. J.
 //!     Numer. Meth. Fluids* 44 (2004) 975; G. H. Schnerr, J. Sauer,
-//!     ICMF-2001; Patankar (1980) §4.2 for the pointwise-implicit source.
+//!     ICMF-2001; Patankar (1980) §4.2 for the pointwise-implicit source;
+//!     §20.9 (T20-VOF-06), thermal phase change through the same hook:
+//!     W. H. Lee, in T. N. Veziroglu (ed.), *Multiphase Transport*,
+//!     Hemisphere (1980), with the latent heat in §20.7's energy equation.
 //! No GPL-licensed source was consulted.
 //!
 //! # What this module owns
@@ -96,6 +99,13 @@
 //! below then holds with `V (1 - rho2/rho1)(mdot^n - mdot^{n-1})` on its
 //! right-hand side. Without it nothing of phase change is allocated or
 //! launched.
+//!
+//! With Lee's thermal model (§20.9), which requires the energy equation, the
+//! step first refuses a `deltaT` whose `Co_lat = dt max(r_e/cp1, r_c/cp2)
+//! L/T_sat` is 1 or more; step 2 freezes `mc`, `mv` from `T^{n-1}`; and the
+//! energy solve adds the explicit latent source `V mdot (L + (cp1 - cp2)
+//! T_sat)` with the step's `mdot`. The cavitation models refuse the energy
+//! equation, so the latent source is Lee's alone.
 //!
 //! Step 2 comes first because steps 3 and 4 are statements about the *new*
 //! `alpha`, and because the momentum equation must see a `rho_phi` consistent
@@ -544,34 +554,52 @@ pub enum PhaseChangeModel {
     Merkle { p_sat: Scalar, u_inf: Scalar, t_inf: Scalar, c_c: Scalar, c_v: Scalar },
     /// Schnerr & Sauer (2001); `n` bubbles per unit liquid volume. Case: SchnerrSauerCoeffs.
     SchnerrSauer { p_sat: Scalar, n: Scalar, c_c: Scalar, c_v: Scalar },
+    /// Lee (1980): relaxation toward T_sat. Case: LeeCoeffs. Requires the energy equation (SPEC-LIT 20.9).
+    Lee { t_sat: Scalar, latent_heat: Scalar, r_evap: Scalar, r_cond: Scalar },
 }
 
-/// The case spellings `phaseChangeModel` takes (SPEC-LIT 20.8).
-const PHASE_CHANGE_MENU: [&str; 4] = ["none", "Kunz", "Merkle", "SchnerrSauer"];
+/// The case spellings `phaseChangeModel` takes (SPEC-LIT 20.8, 20.9).
+const PHASE_CHANGE_MENU: [&str; 5] = ["none", "Kunz", "Merkle", "SchnerrSauer", "Lee"];
 
 impl PhaseChangeModel {
-    /// "Kunz" | "Merkle" | "SchnerrSauer" (the case spelling).
+    /// "Kunz" | "Merkle" | "SchnerrSauer" | "Lee" (the case spelling).
     pub fn name(&self) -> &'static str {
         match self {
             Self::Kunz { .. } => "Kunz",
             Self::Merkle { .. } => "Merkle",
             Self::SchnerrSauer { .. } => "SchnerrSauer",
+            Self::Lee { .. } => "Lee",
         }
     }
 
-    /// `pSat`, Pa, in the pressure level of `p_rgh + rho g.x`.
+    /// The SPEC-LIT section that states the model: 20.8 for cavitation,
+    /// 20.9 for Lee's thermal model.
+    fn section(&self) -> &'static str {
+        match self {
+            Self::Lee { .. } => "20.9",
+            _ => "20.8",
+        }
+    }
+
+    /// `pSat`, Pa, in the pressure level of `p_rgh + rho g.x`; Lee's model
+    /// has none (0, never read).
     fn p_sat(&self) -> Scalar {
         match *self {
             Self::Kunz { p_sat, .. } | Self::Merkle { p_sat, .. } | Self::SchnerrSauer { p_sat, .. } => p_sat,
+            Self::Lee { .. } => 0.0,
         }
     }
 
     /// Every entry as (case path, value, range): `pSat` finite (`None`),
     /// `UInf`, `tInf` and `n` above zero (`Some(true)`), `Cc` and `Cv` at
-    /// least zero (`Some(false)`).
+    /// least zero (`Some(false)`); Lee's `TSat` and `latentHeat` above zero,
+    /// `rEvap` and `rCond` at least zero, and no `pSat`.
     fn entries(&self) -> Vec<(String, Scalar, Option<bool>)> {
         let d = format!("{}Coeffs", self.name());
-        let mut v = vec![("pSat".to_string(), self.p_sat(), None)];
+        let mut v = match self {
+            Self::Lee { .. } => Vec::new(),
+            _ => vec![("pSat".to_string(), self.p_sat(), None)],
+        };
         match *self {
             Self::Kunz { u_inf, t_inf, c_c, c_v, .. } | Self::Merkle { u_inf, t_inf, c_c, c_v, .. } => {
                 v.push((format!("{d}/UInf"), u_inf, Some(true)));
@@ -584,17 +612,25 @@ impl PhaseChangeModel {
                 v.push((format!("{d}/Cc"), c_c, Some(false)));
                 v.push((format!("{d}/Cv"), c_v, Some(false)));
             }
+            Self::Lee { t_sat, latent_heat, r_evap, r_cond } => {
+                v.push((format!("{d}/TSat"), t_sat, Some(true)));
+                v.push((format!("{d}/latentHeat"), latent_heat, Some(true)));
+                v.push((format!("{d}/rEvap"), r_evap, Some(false)));
+                v.push((format!("{d}/rCond"), r_cond, Some(false)));
+            }
         }
         v
     }
 
-    /// D7's ranges, each error naming the case entry path ("KunzCoeffs/UInf", "pSat") and "SPEC-LIT 20.8".
+    /// D7's ranges, each error naming the case entry path ("KunzCoeffs/UInf", "pSat") and "SPEC-LIT 20.8"
+    /// (Lee's: "LeeCoeffs/TSat" and "SPEC-LIT 20.9").
     pub fn validate(&self) -> Result<()> {
         for (key, v, range) in self.entries() {
             if let Some(want) = range_error(v, range) {
                 return Err(Error::Config(format!(
-                    "phaseChangeModel {}: {key} = {v}; it must be {want} (SPEC-LIT 20.8)",
-                    self.name()
+                    "phaseChangeModel {}: {key} = {v}; it must be {want} (SPEC-LIT {})",
+                    self.name(),
+                    self.section()
                 )));
             }
         }
@@ -638,22 +674,30 @@ impl PhaseChangeModel {
 
         let word = first_word(&d, "phaseChangeModel");
         if word.is_empty() || word == "none" {
-            let stray = ["pSat", "KunzCoeffs", "MerkleCoeffs", "SchnerrSauerCoeffs"]
+            let stray = ["pSat", "KunzCoeffs", "MerkleCoeffs", "SchnerrSauerCoeffs", "LeeCoeffs"]
                 .into_iter()
                 .find(|k| d.has(k) || d.dict_exists(k));
             let Some(key) = stray else { return Ok(None) };
+            let note = if key == "LeeCoeffs" {
+                "LeeCoeffs is read only by Lee's model of SPEC-LIT 20.9, which runs when phaseChangeModel \
+                 names it; this case names none"
+                    .to_string()
+            } else {
+                format!(
+                    "{key} is read only by the cavitation models of SPEC-LIT 20.8, which run when \
+                     phaseChangeModel names one; this case names none"
+                )
+            };
             return crate::io::contract::unsupported_note(
                 &format!("constant/{nm}: {key}"),
                 d.get(key).map(str::trim).unwrap_or("a dictionary"),
                 &[],
-                &format!(
-                    "{key} is read only by the cavitation models of SPEC-LIT 20.8, which run when \
-                     phaseChangeModel names one; this case names none"
-                ),
+                &note,
                 "nothing - no phase change",
                 None,
             );
         }
+        let sec = if word == "Lee" { "20.9" } else { "20.8" };
 
         // The number at `key`, its last token: `None` range finite,
         // `Some(true)` above zero, `Some(false)` at least zero; a missing key
@@ -662,7 +706,7 @@ impl PhaseChangeModel {
             let Some(raw) = d.get(key) else {
                 return default.ok_or_else(|| {
                     Error::Config(format!(
-                        "constant/{nm}: {key} is missing; phaseChangeModel {word} needs it (SPEC-LIT 20.8)"
+                        "constant/{nm}: {key} is missing; phaseChangeModel {word} needs it (SPEC-LIT {sec})"
                     ))
                 });
             };
@@ -670,7 +714,7 @@ impl PhaseChangeModel {
             match range_error(v, range) {
                 None => Ok(v),
                 Some(want) => Err(Error::Config(format!(
-                    "constant/{nm}: {key} = \"{}\"; phaseChangeModel {word} needs it {want} (SPEC-LIT 20.8)",
+                    "constant/{nm}: {key} = \"{}\"; phaseChangeModel {word} needs it {want} (SPEC-LIT {sec})",
                     raw.trim()
                 ))),
             }
@@ -696,6 +740,12 @@ impl PhaseChangeModel {
                 c_c: number("SchnerrSauerCoeffs/Cc", Some(false), Some(1.0))?,
                 c_v: number("SchnerrSauerCoeffs/Cv", Some(false), Some(1.0))?,
             },
+            "Lee" => Self::Lee {
+                t_sat: number("LeeCoeffs/TSat", Some(true), None)?,
+                latent_heat: number("LeeCoeffs/latentHeat", Some(true), None)?,
+                r_evap: number("LeeCoeffs/rEvap", Some(false), None)?,
+                r_cond: number("LeeCoeffs/rCond", Some(false), None)?,
+            },
             other => {
                 return unsupported(
                     &format!("constant/{nm}: phaseChangeModel"),
@@ -711,17 +761,38 @@ impl PhaseChangeModel {
             return Err(Error::Config(format!(
                 "constant/{nm}: phaseChangeModel {word} takes phase 1 ({}, rho {}) as the liquid and phase 2 \
                  ({}, rho {}) as its vapour, so rho1 >= rho2 is required; list the liquid first in phases \
-                 (SPEC-LIT 20.8)",
+                 (SPEC-LIT {sec})",
                 names[0], props.rho1, names[1], props.rho2
             )));
         }
         model.validate()?;
+        if let Self::Lee { .. } = model {
+            if d.has("pSat") {
+                return crate::io::contract::unsupported_note(
+                    &format!("constant/{nm}: pSat"),
+                    d.get_or("pSat", "").trim(),
+                    &[],
+                    "pSat is read only by the cavitation models of SPEC-LIT 20.8; Lee's model reads \
+                     LeeCoeffs/TSat (SPEC-LIT 20.9)",
+                    "ignored",
+                    Some(model),
+                );
+            }
+        }
         Ok(Some(model))
     }
 
     /// One banner line containing "SPEC-LIT 20.8", the model name, pSat, every coefficient, and
-    /// "<phase 1 name> is the liquid".
+    /// "<phase 1 name> is the liquid"; for Lee "SPEC-LIT 20.9" and its four values.
     pub fn describe(&self, names: &[String; 2], props: &VofProperties) -> String {
+        if let Self::Lee { t_sat, latent_heat, r_evap, r_cond } = *self {
+            return format!(
+                "phase change (SPEC-LIT 20.9): Lee | TSat {t_sat} K, latentHeat {latent_heat} J/kg, rEvap {r_evap} \
+                 1/s, rCond {r_cond} 1/s | {} is the liquid (rho {}), {} its vapour (rho {}): an alpha source in \
+                 the sub-cycle, the p_rgh dilatation and the latent heat in the energy equation",
+                names[0], props.rho1, names[1], props.rho2
+            );
+        }
         let coeffs: Vec<String> = self
             .entries()
             .iter()
@@ -762,6 +833,13 @@ fn phase_change_energy_refusal(model: &PhaseChangeModel) -> String {
     )
 }
 
+/// SPEC-LIT 20.9: Lee's model without the energy equation.
+fn lee_energy_refusal() -> String {
+    "Vof::enable_phase_change: Lee's model is driven by the temperature and carries latent heat, so it needs the \
+     energy equation of SPEC-LIT 20.7 (a case's 0/T): call enable_energy first (SPEC-LIT 20.9)"
+        .to_string()
+}
+
 /// SPEC-LIT 20.8's state: the model, its host constants, its kernels and
 /// three cell buffers. Allocated by [`Vof::enable_phase_change`], which is the
 /// only place `cuda/vof_phase_change.cu` is loaded, so a run without phase
@@ -770,7 +848,9 @@ struct VofPhaseChange {
     model: PhaseChangeModel,
     /// The model kernel's two constants: Kunz `kc = Cc rho2 / t_inf`,
     /// `kv = Cv rho2 / (q_inf t_inf)`; Merkle `kc = Cc rho1 / (q_inf t_inf)`,
-    /// `kv = Cv rho1 rho1 / (rho2 q_inf t_inf)`; unused by Schnerr-Sauer.
+    /// `kv = Cv rho1 rho1 / (rho2 q_inf t_inf)`; Lee (SPEC-LIT 20.9)
+    /// `kc = r_c rho2 / T_sat`, `kv = ke = r_e rho1 / T_sat`; unused by
+    /// Schnerr-Sauer.
     kc: Scalar,
     kv: Scalar,
     /// Schnerr-Sauer's `rho1 rho2`, `3 cbrt(4 pi n / 3)` and `2 / (3 rho1)`.
@@ -785,12 +865,19 @@ struct VofPhaseChange {
     k_dil: Scalar,
     /// `1/rho1 - 1/rho2`, D4's continuity measure.
     k_cont: Scalar,
+    /// Lee only (SPEC-LIT 20.9), 0 for the other models: the energy
+    /// source's `latent = L + (cp1 - cp2) T_sat` and the relaxation rate
+    /// `k_lat = max(r_e/cp1, r_c/cp2) L / T_sat` whose `dt k_lat` the step
+    /// refuses at 1 or above.
+    latent: Scalar,
+    k_lat: Scalar,
     kunz: CudaFunction,
     merkle: CudaFunction,
     schnerr_sauer: CudaFunction,
     courant: CudaFunction,
     source: CudaFunction,
     continuity: CudaFunction,
+    lee: CudaFunction,
     /// The coefficients of D1, frozen at the step's start, and the step's
     /// applied rate (D2), each `m.n_local()` long.
     mc: DevBuf<Scalar>,
@@ -799,10 +886,20 @@ struct VofPhaseChange {
 }
 
 impl VofPhaseChange {
-    fn new(gpu: &Gpu, m: &GpuMesh, model: PhaseChangeModel, props: &VofProperties) -> Result<Self> {
+    /// `thermal` is the energy equation's, which Lee's model requires
+    /// ([`Vof::enable_phase_change`] checked it); the cavitation models
+    /// never read it.
+    fn new(
+        gpu: &Gpu,
+        m: &GpuMesh,
+        model: PhaseChangeModel,
+        props: &VofProperties,
+        thermal: Option<&VofThermal>,
+    ) -> Result<Self> {
         let k = KernelSet::new(gpu, crate::kernels::VOF_PHASE_CHANGE)?;
         let (r1, r2) = (props.rho1, props.rho2);
         let (mut kc, mut kv, mut rr, mut kss, mut two3) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut latent, mut k_lat) = (0.0, 0.0);
         match model {
             PhaseChangeModel::Kunz { u_inf, t_inf, c_c, c_v, .. } => {
                 let qt = 0.5 * r1 * u_inf * u_inf * t_inf;
@@ -819,6 +916,13 @@ impl VofPhaseChange {
                 kss = 3.0 * (4.0 * std::f64::consts::PI as Scalar * n / 3.0).cbrt();
                 two3 = 2.0 / (3.0 * r1);
             }
+            PhaseChangeModel::Lee { t_sat, latent_heat, r_evap, r_cond } => {
+                let th = thermal.ok_or_else(|| Error::Config(lee_energy_refusal()))?;
+                kv = r_evap * r1 / t_sat;
+                kc = r_cond * r2 / t_sat;
+                latent = latent_heat + (th.cp1 - th.cp2) * t_sat;
+                k_lat = (r_evap / th.cp1).max(r_cond / th.cp2) * latent_heat / t_sat;
+            }
         }
         let n = m.n_local().max(1);
         Ok(Self {
@@ -832,12 +936,15 @@ impl VofPhaseChange {
             inv_rho1: 1.0 / r1,
             k_dil: 1.0 / r2 - 1.0 / r1,
             k_cont: 1.0 / r1 - 1.0 / r2,
+            latent,
+            k_lat,
             kunz: k.func("vofPcKunz")?,
             merkle: k.func("vofPcMerkle")?,
             schnerr_sauer: k.func("vofPcSchnerrSauer")?,
             courant: k.func("vofPcCourant")?,
             source: k.func("vofPcSource")?,
             continuity: k.func("vofPcContinuity")?,
+            lee: k.func("vofPcLee")?,
             mc: gpu.zeros(n)?,
             mv: gpu.zeros(n)?,
             mdot: gpu.zeros(n)?,
@@ -3165,6 +3272,19 @@ impl<'m> Vof<'m> {
                  positive"
             )));
         }
+        // SPEC-LIT 20.9: Lee's explicit latent source relaxes T toward T_sat
+        // without overshoot only below Co_lat = dt k_lat = 1; refused, not
+        // clamped, before any field moves.
+        if let Some(pc) = &self.phase_change {
+            if matches!(pc.model, PhaseChangeModel::Lee { .. }) && dt * pc.k_lat >= 1.0 {
+                return Err(Error::Config(format!(
+                    "Vof: deltaT = {dt} s gives Lee's explicit latent source a relaxation number dt \
+                     max(rEvap/cp1, rCond/cp2) latentHeat/TSat = {}, which must stay below 1 for T to relax \
+                     toward TSat without overshoot (SPEC-LIT 20.9); lower deltaT, rEvap or rCond",
+                    dt * pc.k_lat
+                )));
+            }
+        }
 
         // The old levels this step differences against, taken BEFORE anything
         // moves: U^{n-1} for the momentum ddt, rho^{n-1} for the same ddt's
@@ -3327,7 +3447,8 @@ impl<'m> Vof<'m> {
     /// Allocates SPEC-LIT 20.8's hook and loads `cuda/vof_phase_change.cu`,
     /// the only place it is loaded. An `Error::Config` naming SPEC-LIT 20.8
     /// when called twice, when `rho1 < rho2` (phase 1 must be the liquid),
-    /// when `model.validate()` fails, and with the energy equation on.
+    /// when `model.validate()` fails, and with the energy equation on for a
+    /// cavitation model; naming SPEC-LIT 20.9 for Lee's model without it.
     pub fn enable_phase_change(&mut self, gpu: &Gpu, model: PhaseChangeModel) -> Result<()> {
         if let Some(pc) = &self.phase_change {
             return Err(Error::Config(format!(
@@ -3338,21 +3459,29 @@ impl<'m> Vof<'m> {
         if self.props.rho1 < self.props.rho2 {
             return Err(Error::Config(format!(
                 "Vof::enable_phase_change: phaseChangeModel {} takes phase 1 as the liquid and phase 2 as its \
-                 vapour, so rho1 >= rho2 is required; rho1 = {} and rho2 = {} (SPEC-LIT 20.8)",
+                 vapour, so rho1 >= rho2 is required; rho1 = {} and rho2 = {} (SPEC-LIT {})",
                 model.name(),
                 self.props.rho1,
-                self.props.rho2
+                self.props.rho2,
+                model.section()
             )));
         }
         model.validate()?;
-        if self.energy.is_some() {
+        // SPEC-LIT 20.9: Lee's model needs the energy equation; the
+        // cavitation models of 20.8 refuse it.
+        let is_lee = matches!(model, PhaseChangeModel::Lee { .. });
+        if is_lee && self.energy.is_none() {
+            return Err(Error::Config(lee_energy_refusal()));
+        }
+        if !is_lee && self.energy.is_some() {
             return Err(Error::Config(format!("Vof::enable_phase_change: {}", phase_change_energy_refusal(&model))));
         }
-        self.phase_change = Some(VofPhaseChange::new(gpu, self.m, model, &self.props)?);
+        let thermal = self.energy.as_ref().map(|e| &e.th);
+        self.phase_change = Some(VofPhaseChange::new(gpu, self.m, model, &self.props, thermal)?);
         Ok(())
     }
 
-    /// Whether a cavitation model of SPEC-LIT 20.8 is on.
+    /// Whether a phase-change model of SPEC-LIT 20.8 or 20.9 is on.
     pub fn phase_change_is_on(&self) -> bool {
         self.phase_change.is_some()
     }
@@ -3389,9 +3518,10 @@ impl<'m> Vof<'m> {
     }
 
     /// D1/D5: the model's `mc`, `mv` on the cells, from `alpha`, `p_rgh` and
-    /// `rho` as they stand (the start of the step), the cell centres and `g`.
+    /// `rho` as they stand (the start of the step), the cell centres and `g`;
+    /// for Lee's model (SPEC-LIT 20.9) from the energy equation's `T^n`.
     fn update_mass_transfer_coefficients(&mut self, gpu: &Gpu) -> Result<()> {
-        let Self { m, props, alpha, p_rgh, rho, phase_change, .. } = self;
+        let Self { m, props, alpha, p_rgh, rho, phase_change, energy, .. } = self;
         let Some(pc) = phase_change.as_mut() else {
             return Err(Error::Config("Vof: phase change is off (SPEC-LIT 20.8)".into()));
         };
@@ -3400,6 +3530,25 @@ impl<'m> Vof<'m> {
             return Ok(());
         }
         let nl = n as Label;
+        // SPEC-LIT 20.9: Lee's model reads T^n, the energy equation's cells
+        // (at the top of solve_alpha the energy solve has not run yet).
+        if let PhaseChangeModel::Lee { t_sat, .. } = pc.model {
+            let Some(e) = energy.as_ref() else { return Err(Error::Config(lee_energy_refusal())) };
+            let VofPhaseChange { kc, kv, lee, mc, mv, .. } = pc;
+            unsafe {
+                gpu.stream()
+                    .launch_builder(lee)
+                    .arg(mc)
+                    .arg(mv)
+                    .arg(&e.t.f)
+                    .arg(&t_sat)
+                    .arg(&*kv)
+                    .arg(&*kc)
+                    .arg(&nl)
+                    .launch(cfg_for(n))?;
+            }
+            return Ok(());
+        }
         let (gx, gy, gz) = (props.g.x, props.g.y, props.g.z);
         let p_sat = pc.model.p_sat();
         let VofPhaseChange { model, kc, kv, rr, kss, two3, kunz, merkle, schnerr_sauer, mc, mv, .. } = pc;
@@ -3407,6 +3556,7 @@ impl<'m> Vof<'m> {
             PhaseChangeModel::Kunz { .. } => gpu.stream().launch_builder(kunz),
             PhaseChangeModel::Merkle { .. } => gpu.stream().launch_builder(merkle),
             PhaseChangeModel::SchnerrSauer { .. } => gpu.stream().launch_builder(schnerr_sauer),
+            PhaseChangeModel::Lee { .. } => unreachable!("Lee's model launched above"),
         };
         b.arg(mc).arg(mv).arg(&alpha.f).arg(&p_rgh.f).arg(&rho.f).arg(&m.c);
         b.arg(&gx).arg(&gy).arg(&gz).arg(&p_sat);
@@ -3549,7 +3699,7 @@ impl<'m> Vof<'m> {
         self.update_energy_properties(gpu, nut)?;
 
         let perf = {
-            let Self { fvk, fldk, lduk, solk, energy, .. } = self;
+            let Self { fvk, fldk, lduk, solk, energy, phase_change, .. } = self;
             let e = energy.as_mut().expect("checked above");
             let th = e.th;
 
@@ -3583,6 +3733,11 @@ impl<'m> Vof<'m> {
                     th.sn_grad,
                     -1.0,
                 )?;
+            }
+            // SPEC-LIT 20.9: Lee's latent heat, explicit in T through the
+            // step's applied mdot: source[P] += V_P mdot_P (L + (cp1 - cp2) T_sat).
+            if let Some(pc) = phase_change.as_ref().filter(|pc| matches!(pc.model, PhaseChangeModel::Lee { .. })) {
+                fv::fvm_su(gpu, fvk, &mut e.a, m, &pc.mdot, pc.latent)?;
             }
             ldu_ops::add_boundary_contributions(gpu, lduk, &mut e.a, m)?;
             let perf = solver::solve(gpu, solk, &mut e.t.f, &e.a, m, &mut e.ws, &th.t_solver)?;
@@ -8130,6 +8285,7 @@ mod tests {
                 let mv = if dp < 0.0 { w(c_v) * k * (a * (av * av)).cbrt() } else { 0.0 };
                 (mc, mv)
             }
+            PhaseChangeModel::Lee { .. } => unreachable!("L-P2 runs the cavitation models"),
         }
     }
 
@@ -8411,6 +8567,273 @@ mod tests {
         let bad = PhaseChangeModel::Kunz { p_sat: 1e5, u_inf: 0.0, t_inf: 1.0, c_c: 1.0, c_v: 1.0 };
         let mut vof = Vof::new(&g, &hm, &m, props, pc_controls())?;
         has(vof.enable_phase_change(&g, bad).expect_err("(f) UInf 0"), &["UInf"], "(f)");
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.9 (T20-VOF-06): phase change - thermal, Lee's model
+    // ----------------------------------------------------------------------
+
+    /// An R row of the §20.9 lib tests: f64 asserts; `single` prints MISSED
+    /// and goes on.
+    fn lee_r_row(what: &str, v: f64, tol: f64) {
+        if v <= tol {
+            return;
+        }
+        if cfg!(feature = "single") {
+            println!("[20.9] MISSED: {what} single build: {v:e} > {tol:e}; cause: not isolated");
+        } else {
+            panic!("{what}: {v:e} > {tol:e}");
+        }
+    }
+
+    /// **L-L1.** Lee's `mc`, `mv` on the device against an f64 twin of D1
+    /// from the downloaded `T`, on cells cycling through `T - T_sat` of both
+    /// signs and exactly 0, with `alpha` cycling too (Lee does not read it).
+    #[test]
+    fn the_lee_coefficients_follow_the_stated_model() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let h = 0.01;
+        let w = PatchKind::Wall;
+        let hm = boxed([12, 2, 1], Vec3::new(h, h, h), [w, w, w, w, PatchKind::Empty, PatchKind::Empty]);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let props = VofProperties { rho1: 1000.0, rho2: 1.0, ..VofProperties::default() };
+        let (t_sat, r_e, r_c) = (373.15 as Scalar, 0.7 as Scalar, 1.3 as Scalar);
+        let lee = PhaseChangeModel::Lee { t_sat, latent_heat: 2.26e6, r_evap: r_e, r_cond: r_c };
+        let mut vof = Vof::new(&g, &hm, &m, props, VofControls::default())?;
+        vof.enable_energy(&g, VofThermal::default())?;
+        vof.enable_phase_change(&g, lee)?;
+        let dts = [-10.0, -1e-6, 0.0, 1e-6, 10.0, -0.5, 0.5, 100.0];
+        let alphas = [0.0, 0.5, 1.0, 0.2];
+        let t: Vec<Scalar> = (0..hm.n_cells).map(|c| t_sat + dts[c % dts.len()] as Scalar).collect();
+        let a: Vec<Scalar> = (0..hm.n_cells).map(|c| alphas[c % alphas.len()] as Scalar).collect();
+        g.write(&mut vof.alpha_mut().f, &a)?;
+        set_scalar_bcs(&g, vof.alpha_mut(), &hm, &[None; 6])?;
+        set_scalar_bcs(&g, vof.p_rgh_mut(), &hm, &[Some(0.0), None, None, None, None, None])?;
+        {
+            let tf = vof.temperature_mut().expect("enable_energy allocates T");
+            g.write(&mut tf.f, &t)?;
+            set_scalar_bcs(&g, tf, &hm, &[None; 6])?;
+        }
+        vof.initialise(&g)?;
+        vof.update_mass_transfer_coefficients(&g)?;
+        let (mc, mv) = vof.mass_transfer_coefficients().expect("phase change is on");
+        let (mc, mv) = (g.download(mc)?, g.download(mv)?);
+        let td = g.download(&vof.temperature().expect("on").f)?;
+
+        let wd = |x: Scalar| x as f64;
+        let ke = wd(r_e) * wd(props.rho1) / wd(t_sat);
+        let kc = wd(r_c) * wd(props.rho2) / wd(t_sat);
+        let tol = crate::precision::roundoff_tol(1e-13);
+        let mut worst = [0.0_f64; 2];
+        let mut signs = [0usize; 3];
+        for c in 0..hm.n_cells {
+            let d = wd(td[c]) - wd(t_sat);
+            signs[if d < 0.0 { 0 } else if d == 0.0 { 1 } else { 2 }] += 1;
+            let twin = [if d < 0.0 { kc * -d } else { 0.0 }, if d > 0.0 { ke * d } else { 0.0 }];
+            for (k, (dev, tw)) in [(wd(mc[c]), twin[0]), (wd(mv[c]), twin[1])].into_iter().enumerate() {
+                let what = format!("L-L1 {} cell {c} (T - TSat = {d:e})", ["mc", "mv"][k]);
+                if tw == 0.0 {
+                    lee_r_row(&format!("{what}: the twin is exactly 0, the device"), dev.abs(), 0.0);
+                    continue;
+                }
+                let r = (dev - tw).abs() / tw.abs();
+                worst[k] = worst[k].max(r);
+                lee_r_row(&what, r, tol);
+            }
+        }
+        println!(
+            "  L-L1: worst |dev - twin|/|twin| mc {:e}, mv {:e} (tol {tol:e}); cells below, at and above TSat {:?}",
+            worst[0], worst[1], signs
+        );
+        assert!(signs.iter().all(|&s| s > 0), "both branches and T = TSat must appear: {signs:?}");
+        Ok(())
+    }
+
+    /// L-L2 and L-L5's box: 8 x 8 cells of 1e-3, walls all round.
+    fn lee_box_mesh() -> HostMesh {
+        let (h, w) = (1e-3, PatchKind::Wall);
+        boxed([8, 8, 1], Vec3::new(h, h, h), [w, w, w, w, PatchKind::Empty, PatchKind::Empty])
+    }
+
+    /// L-L2 and L-L5's fixture on [`lee_box_mesh`]: water and its vapour at
+    /// rest (`U` and `phi` zero), `p_rgh` `fixedValue 0` on `-x` (the
+    /// dilatation's way out; VOF-05's sealed-domain refusal reads the types
+    /// only), `T` `zeroGradient` everywhere, `cp` 4000 / 2000 and `kappa`
+    /// 0.6 / 0.03, Lee's model `lee`; `alpha = 0.3 + 0.4 y / 8e-3`,
+    /// `T = 373.15 + 5 cos(2 pi x / 8e-3)`. Initialised. The linear solves are
+    /// `pc_controls`' (the T solve takes its `u_solver`: `tight()` in f64).
+    fn lee_box<'m>(g: &Gpu, hm: &HostMesh, m: &'m GpuMesh, lee: PhaseChangeModel) -> Result<Vof<'m>> {
+        let props = VofProperties { rho1: 1000.0, rho2: 1.0, mu1: 1e-3, mu2: 1e-3, sigma: 0.0, g: Vec3::ZERO, c_alpha: 1.0 };
+        let ctrl = pc_controls();
+        let t_solver = ctrl.u_solver;
+        let mut vof = Vof::new(g, hm, m, props, ctrl)?;
+        let th = VofThermal { cp1: 4000.0, cp2: 2000.0, kappa1: 0.6, kappa2: 0.03, t_solver, ..VofThermal::default() };
+        vof.enable_energy(g, th)?;
+        vof.enable_phase_change(g, lee)?;
+        let l = 8e-3 as Scalar;
+        let two_pi = 2.0 * std::f64::consts::PI as Scalar;
+        let a: Vec<Scalar> = (0..hm.n_cells).map(|c| 0.3 + 0.4 * hm.c[c].y / l).collect();
+        let t: Vec<Scalar> = (0..hm.n_cells).map(|c| 373.15 + 5.0 * (two_pi * hm.c[c].x / l).cos()).collect();
+        g.write(&mut vof.alpha_mut().f, &a)?;
+        set_scalar_bcs(g, vof.alpha_mut(), hm, &[None; 6])?;
+        let z = Some(Vec3::ZERO);
+        set_velocity_bcs(g, vof.u_mut(), hm, &[z, z, z, z, None, None])?;
+        set_scalar_bcs(g, vof.p_rgh_mut(), hm, &[Some(0.0), None, None, None, None, None])?;
+        {
+            let tf = vof.temperature_mut().expect("enable_energy allocates T");
+            g.write(&mut tf.f, &t)?;
+            set_scalar_bcs(g, tf, hm, &[None; 6])?;
+        }
+        vof.initialise(g)?;
+        Ok(vof)
+    }
+
+    /// **L-L2.** D2 and D3 on [`lee_box`] through one manual step (the
+    /// sequence of `the_heat_capacity_flux_is_consistent_with_the_heat_capacity_it_advects`,
+    /// whose old levels `T^n` and `rho_cp^n` are the ones `initialise` stores:
+    /// `T`'s old level and `rho_cp0` copied from `rho_cp`): the box's
+    /// enthalpy changes by the latent source alone (row 1), and each cell's
+    /// heat capacity by `(rho1 cp1 - rho2 cp2) mdot / rho1` (row 2).
+    #[test]
+    fn the_latent_heat_is_the_only_change_of_a_sealed_box_s_enthalpy() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = lee_box_mesh();
+        let m = GpuMesh::upload(&g, &hm)?;
+        let (t_sat, latent) = (373.15 as Scalar, 2e6 as Scalar);
+        let lee = PhaseChangeModel::Lee { t_sat, latent_heat: latent, r_evap: 10.0, r_cond: 10.0 };
+        let mut vof = lee_box(&g, &hm, &m, lee)?;
+        let dt = 1e-3 as Scalar;
+        let rc0 = g.download(&vof.rho_cp().expect("on").f)?;
+        let t0 = g.download(&vof.temperature().expect("on").f)?;
+        vof.solve_alpha(&g, dt)?;
+        vof.update_properties(&g)?;
+        vof.update_rho_phi(&g)?;
+        vof.solve_energy(&g, dt, None)?;
+        let rc1 = g.download(&vof.rho_cp().expect("on").f)?;
+        let t1 = g.download(&vof.temperature().expect("on").f)?;
+        let mdot = g.download(vof.mass_transfer_rate().expect("phase change is on"))?;
+
+        let wd = |x: Scalar| x as f64;
+        let (cp1, cp2, rho1, rho2) = (4000.0_f64, 2000.0_f64, 1000.0_f64, 1.0_f64);
+        let lat = wd(latent) + (cp1 - cp2) * wd(t_sat);
+        let kr = (rho1 * cp1 - rho2 * cp2) / rho1;
+        let (mut de, mut src, mut s) = (0.0_f64, 0.0_f64, 0.0_f64);
+        let (mut worst, mut scale) = (0.0_f64, 0.0_f64);
+        let (mut mlo, mut mhi) = (f64::MAX, f64::MIN);
+        for c in 0..hm.n_cells {
+            let (v, dtf, md) = (wd(hm.v[c]), wd(dt), wd(mdot[c]));
+            de += (wd(rc1[c]) * wd(t1[c]) - wd(rc0[c]) * wd(t0[c])) * v / dtf;
+            src += v * md * lat;
+            s += wd(rc1[c]) * wd(t1[c]) * v / dtf;
+            let (ddt, want) = ((wd(rc1[c]) - wd(rc0[c])) * v / dtf, kr * v * md);
+            worst = worst.max((ddt - want).abs());
+            scale = scale.max(ddt.abs()).max(want.abs());
+            mlo = mlo.min(md);
+            mhi = mhi.max(md);
+        }
+        let tol = crate::precision::roundoff_tol(1e-10);
+        let r1 = (de - src).abs();
+        println!("  L-L2 row 1: |d(sum rho_cp T V)/dt - sum V mdot latent| = {r1:e} against S = {s:e} (tol {tol:e} S)");
+        println!("  L-L2 row 2: worst |d(rho_cp) V/dt - (rho1 cp1 - rho2 cp2) V mdot/rho1| = {worst:e} against {scale:e}");
+        println!("  L-L2 row 3: sum V mdot latent = {src:e} W, S = {s:e} W, mdot in [{mlo:e}, {mhi:e}]");
+        assert!(mlo < 0.0 && mhi > 0.0, "both coefficients must act: mdot in [{mlo:e}, {mhi:e}]");
+        lee_r_row("L-L2 row 1", r1, tol * s);
+        lee_r_row("L-L2 row 2", worst, tol * scale.max(1.0));
+        Ok(())
+    }
+
+    /// L-L3's `LEE` block, appended to the generated transportProperties.
+    const PC_LEE: &str =
+        "phaseChangeModel Lee;\nLeeCoeffs\n{\n    TSat 373.15;\n    latentHeat 2.26e6;\n    rEvap 0.1;\n    rCond 0.2;\n}\n";
+
+    /// **L-L3.** SPEC-LIT 20.9: what Lee's route reads from the case.
+    #[test]
+    fn the_lee_entries_are_read_from_the_case() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let dir = vof01_case("Lee", line!());
+        let tp0 = std::fs::read_to_string(dir.join("constant").join("transportProperties")).expect("read");
+        let read = |block: &str| pc_read(&dir, &tp0, block).unwrap_or_else(|e| panic!("{block}: {e}"));
+
+        let a = PhaseChangeModel::Lee { t_sat: 373.15, latent_heat: 2.26e6, r_evap: 0.1, r_cond: 0.2 };
+        assert_eq!(read(PC_LEE), Some(a), "a");
+        let merkle = "MerkleCoeffs\n{\n    UInf 10;\n    tInf 0.005;\n    Cc 1e-3;\n    Cv 1e-3;\n}\n";
+        assert_eq!(read(&format!("{PC_LEE}{merkle}")), Some(a), "b");
+        let k = PhaseChangeModel::Kunz { p_sat: 2300.0, u_inf: 10.0, t_inf: 0.005, c_c: 100.0, c_v: 100.0 };
+        let lee_block = &PC_LEE[PC_LEE.find("LeeCoeffs").expect("LEE's block")..];
+        assert_eq!(read(&format!("{PC_K}{lee_block}")), Some(k), "c");
+        assert_eq!(read(&PC_LEE.replace("TSat 373.15;", "TSat [0 0 0 1 0 0 0] 373.15;")), Some(a), "d");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **L-L4.** SPEC-LIT 13.4 and 20.9: what Lee's route cannot honour,
+    /// refused by name.
+    #[test]
+    fn the_lee_entries_that_cannot_be_honoured_are_refused_by_name() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let dir = vof01_case("LeeNo", line!());
+        let tp0 = std::fs::read_to_string(dir.join("constant").join("transportProperties")).expect("read");
+        let refused = |what: &str, block: &str, wants: &[&str]| {
+            let msg = pc_read(&dir, &tp0, block).err().unwrap_or_else(|| panic!("{what} must be refused")).to_string();
+            for w in wants {
+                assert!(msg.contains(w), "{what}: missing {w:?} in {msg}");
+            }
+        };
+        let permissive = |what: &str, block: &str| {
+            crate::io::contract::set_permissive(true);
+            let got = pc_read(&dir, &tp0, block);
+            crate::io::contract::set_permissive(false);
+            got.unwrap_or_else(|e| panic!("{what} under -permissive: {e}"))
+        };
+        let a = PhaseChangeModel::Lee { t_sat: 373.15, latent_heat: 2.26e6, r_evap: 0.1, r_cond: 0.2 };
+
+        refused("no TSat", &PC_LEE.replace("    TSat 373.15;\n", ""), &["LeeCoeffs/TSat", "SPEC-LIT 20.9"]);
+        refused("latentHeat 0", &PC_LEE.replace("latentHeat 2.26e6;", "latentHeat 0;"), &["LeeCoeffs/latentHeat"]);
+        refused("rEvap -1", &PC_LEE.replace("rEvap 0.1;", "rEvap -1;"), &["LeeCoeffs/rEvap"]);
+        refused("no rCond", &PC_LEE.replace("    rCond 0.2;\n", ""), &["LeeCoeffs/rCond"]);
+        let lee_block = &PC_LEE[PC_LEE.find("LeeCoeffs").expect("LEE's block")..];
+        refused("LeeCoeffs alone", lee_block, &["LeeCoeffs", "phaseChangeModel"]);
+        assert_eq!(permissive("LeeCoeffs alone", lee_block), None, "LeeCoeffs alone under -permissive");
+        let with_psat = format!("{PC_LEE}pSat 2300;\n");
+        refused("pSat with Lee", &with_psat, &["pSat", "Lee"]);
+        assert_eq!(permissive("pSat with Lee", &with_psat), Some(a), "pSat with Lee under -permissive");
+        refused("Boiling", "phaseChangeModel Boiling;\n", &["Boiling", "Lee"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **L-L5.** What Lee's model refuses: no energy equation (a), and a step
+    /// whose explicit latent source would overshoot (b), the fields
+    /// untouched; (c), the energy equation beside a cavitation model, is
+    /// VOF-05's L-P6 (d), run unchanged by its own test.
+    #[test]
+    fn lee_refuses_what_it_cannot_honour() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let has = |e: Error, wants: &[&str], what: &str| {
+            let msg = e.to_string();
+            for w in wants {
+                assert!(msg.contains(w), "{what}: missing {w:?} in {msg}");
+            }
+        };
+        let hm = lee_box_mesh();
+        let m = GpuMesh::upload(&g, &hm)?;
+        // (a) Lee without the energy equation.
+        let props = VofProperties { rho1: 1000.0, rho2: 1.0, ..VofProperties::default() };
+        let mut vof = Vof::new(&g, &hm, &m, props, pc_controls())?;
+        let lee = PhaseChangeModel::Lee { t_sat: 373.15, latent_heat: 2e6, r_evap: 10.0, r_cond: 10.0 };
+        let e = vof.enable_phase_change(&g, lee).expect_err("(a) Lee without the energy equation");
+        has(e, &["Lee", "enable_energy", "SPEC-LIT 20.9"], "(a)");
+        // (b) Co_lat = 1e-3 x (1e6/4000) x 2e6/373.15 = 1.34e3.
+        let fast = PhaseChangeModel::Lee { t_sat: 373.15, latent_heat: 2e6, r_evap: 1e6, r_cond: 10.0 };
+        let mut vof = lee_box(&g, &hm, &m, fast)?;
+        let before = g.download(&vof.alpha().f)?;
+        let e = vof.step(&g, 1e-3).expect_err("(b) Co_lat above 1");
+        has(e, &["rEvap", "deltaT", "SPEC-LIT 20.9"], "(b)");
+        let after = g.download(&vof.alpha().f)?;
+        assert!(before.iter().zip(&after).all(|(x, y)| x.to_bits() == y.to_bits()), "(b) alpha moved");
         Ok(())
     }
 }

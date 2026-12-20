@@ -606,10 +606,18 @@ fn run(o: &Options) -> Result<()> {
     // SPEC-LIT 20.8: cavitation as a mass-transfer hook. `None` for a case
     // without `phaseChangeModel`, which then takes exactly the path it always
     // took. Refused beside a start-time `T`, a RAS model and a checkpoint.
+    // SPEC-LIT 20.9: Lee's thermal model through the same hook needs the
+    // start-time `T` instead; the RAS and checkpoint refusals cover it.
     let phase_change = PhaseChangeModel::from_case(case, &props)?;
     if let Some(pc) = &phase_change {
         let name = pc.name();
-        if thermal.is_some() {
+        let is_lee = matches!(pc, PhaseChangeModel::Lee { .. });
+        if is_lee && thermal.is_none() {
+            return Err(Error::Config(format!(
+                "phaseChangeModel Lee needs the energy equation, and {start}/T does not exist (SPEC-LIT 20.9)"
+            )));
+        }
+        if !is_lee && thermal.is_some() {
             return Err(Error::Config(format!(
                 "phaseChangeModel {name} with a start-time T: the cavitation models of SPEC-LIT 20.8 carry no \
                  latent heat, and the energy equation of SPEC-LIT 20.7 would read the mass exchange as sensible \
@@ -2277,5 +2285,121 @@ mod vof_tests {
         append_block(&ras, &merkle());
         check("h", &ras, &[], &["phaseChangeModel", "RAS"]);
         check("i", &cavitating_dam_break("pcRi", &ss_block("0")), &[], &["SchnerrSauerCoeffs/n"]);
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.9 (T20-VOF-06): thermal phase change, Lee's model
+    // ----------------------------------------------------------------------
+
+    /// A `LeeCoeffs` case block. The numbers are NOT physical: with
+    /// `add_energy`'s `cp 1` they move `alpha.water` and `T` at the writer's
+    /// six digits in eight steps with `Co_lat` near 1e-5; `TSat 350` puts the
+    /// water by the 400 K wall above saturation and the 300 K air below it.
+    /// A wiring fixture.
+    fn lee_block(t_sat: &str, latent: &str, r_evap: &str, r_cond: &str) -> String {
+        format!(
+            "phaseChangeModel Lee;\nLeeCoeffs\n{{\n    TSat        {t_sat};\n    latentHeat  {latent};\n    \
+             rEvap       {r_evap};\n    rCond       {r_cond};\n}}\n"
+        )
+    }
+
+    /// The base block `LEE` of T-L1.
+    fn lee() -> String {
+        lee_block("350", "1e5", "1e-4", "1e-4")
+    }
+
+    /// `energy_dam_break(tag)` with `block` appended to
+    /// `constant/transportProperties`.
+    fn boiling_dam_break(tag: &str, block: &str) -> PathBuf {
+        let case = energy_dam_break(tag);
+        append_block(&case, block);
+        case
+    }
+
+    /// `a` and `b` the same text, or differing only where both tokens parse
+    /// to the same number (a written `-0` against `0`); the count of such
+    /// tokens.
+    fn same_by_value(a: &str, b: &str, what: &str) -> usize {
+        if a == b {
+            return 0;
+        }
+        let (ta, tb): (Vec<&str>, Vec<&str>) = (a.split_whitespace().collect(), b.split_whitespace().collect());
+        assert_eq!(ta.len(), tb.len(), "{what}: the token counts differ");
+        let mut n = 0;
+        for (x, y) in ta.iter().zip(&tb) {
+            if x == y {
+                continue;
+            }
+            let p = |s: &str| s.trim_matches(|c| c == '(' || c == ')' || c == ';').parse::<f64>().ok();
+            match (p(x), p(y)) {
+                (Some(u), Some(v)) if u == v => n += 1,
+                _ => panic!("{what}: {x:?} against {y:?}"),
+            }
+        }
+        n
+    }
+
+    /// **SPEC-LIT 20.9 and 13.4.1's pairs** for `phaseChangeModel Lee`,
+    /// `TSat`, `latentHeat`, `rEvap` and `rCond`, and (z) the proof that Lee
+    /// with zero rates is the energy run without phase change.
+    #[test]
+    fn a_boiling_dam_break_runs_lee_and_each_entry_moves_the_answer() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let aw = "alpha.water";
+        let ran = |tag: &str, block: &str| -> PathBuf {
+            let case = boiling_dam_break(tag, block);
+            run_case(&case, &[]).unwrap_or_else(|e| panic!("({tag}) {e}"));
+            case
+        };
+        // (p) the energy run, (a) LEE.
+        let p = energy_dam_break("leP");
+        run_case(&p, &[]).expect("(p) the energy run");
+        let a = ran("leA", &lee());
+        let (alpha_a, t_a) = (written(&a, aw).expect("(a) alpha.water"), written(&a, "T").expect("(a) T"));
+        assert_ne!(Some(alpha_a.clone()), written(&p, aw), "(a) LEE did not move alpha.water");
+        assert_ne!(Some(t_a.clone()), written(&p, "T"), "(a) LEE did not move T");
+        // (b)-(e), each entry against (a).
+        let b = ran("leB", &lee_block("360", "1e5", "1e-4", "1e-4"));
+        assert_ne!(written(&b, aw), Some(alpha_a.clone()), "(b) TSat did not move alpha.water");
+        let c = ran("leC", &lee_block("350", "2e5", "1e-4", "1e-4"));
+        assert_ne!(written(&c, "T"), Some(t_a.clone()), "(c) latentHeat did not move T");
+        let d = ran("leD", &lee_block("350", "1e5", "2e-4", "1e-4"));
+        assert_ne!(written(&d, aw), Some(alpha_a.clone()), "(d) rEvap did not move alpha.water");
+        let e = ran("leE", &lee_block("350", "1e5", "1e-4", "2e-4"));
+        let (e_alpha, e_t) = (written(&e, aw) != Some(alpha_a), written(&e, "T") != Some(t_a));
+        println!("  T-L1 (e) rCond: moves alpha.water {e_alpha}, moves T {e_t}");
+        assert!(e_alpha || e_t, "(e) rCond moved neither alpha.water nor T");
+        // (z) zero rates: the energy run, byte for byte (a signed zero by value).
+        let z = ran("leZ", &lee_block("350", "1e5", "0", "0"));
+        for f in [aw, "U", "p_rgh", "T"] {
+            let (wz, wp) = (written(&z, f).expect("(z) written"), written(&p, f).expect("(p) written"));
+            let n = same_by_value(&wz, &wp, &format!("(z) {f}"));
+            println!("  T-L1 (z) {f}: {}", if n == 0 { "byte-identical".to_string() } else { format!("{n} signed zeros") });
+        }
+    }
+
+    /// SPEC-LIT 20.9: what a boiling run cannot honour, refused by name.
+    #[test]
+    fn a_boiling_run_refuses_what_it_cannot_honour() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let check = |tag: &str, case: &Path, extra: &[&str], wants: &[&str]| {
+            let e = run_case(case, extra).err().unwrap_or_else(|| panic!("({tag}) must be refused")).to_string();
+            for w in wants {
+                assert!(e.contains(w), "({tag}): missing {w:?} in {e}");
+            }
+        };
+        check("a", &cavitating_dam_break("leRa", &lee()), &[], &["Lee", "T", "SPEC-LIT 20.9"]);
+        let no_tsat = lee().replace("    TSat        350;\n", "");
+        check("b", &boiling_dam_break("leRb", &no_tsat), &[], &["LeeCoeffs/TSat"]);
+        check("c", &boiling_dam_break("leRc", &lee()), &["-restartWrite", "2"], &["-restartWrite"]);
+        let ras = ras_dam_break("leRd", "kEpsilon");
+        add_energy(&ras);
+        append_block(&ras, &lee());
+        check("d", &ras, &[], &["phaseChangeModel", "RAS"]);
+        check("e", &boiling_dam_break("leRe", &lee_block("350", "1e5", "1e9", "1e-4")), &[], &["rEvap", "deltaT"]);
     }
 }
