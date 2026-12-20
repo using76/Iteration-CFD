@@ -1496,6 +1496,10 @@ answer use `-restartFrom`; re-running the case starts from the initial fields in
 Intended (SPEC-LIT §13.4): there is no silent substitution. Pass `-permissive` to
 take documented defaults; it prints what it replaced with what.
 
+In a case whose pressure has no fixedValue boundary, pRefCell, pRefValue and pRefPoint in SIMPLE, PISO
+or PIMPLE are refused by name unless they state the solver's own level (p = 0 at cell 0); ofgpu-vof refuses every
+pRefValue there, because its solved field is p_rgh (SPEC-LIT §8.5).
+
 ### The non-orthogonality warning
 
 Normal on a cut-cell mesh. If convergence suffers, raise the non-orthogonal

@@ -133,7 +133,7 @@ use ofgpu::field_setup::{
 };
 use ofgpu::io::case::{
     find_start_time, format_time_name, model_coeff, read_case_controls, CaseControls,
-    SolverControls, TurbulenceControls,
+    PressureReference, SolverControls, TurbulenceControls,
 };
 use ofgpu::io::dict::FoamDict;
 use ofgpu::io::fields::{
@@ -2286,6 +2286,8 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
         gpu.write(&mut s.p_mut().bf, &from_restart_scalars(&p.boundary))?;
     }
 
+    // SPEC-LIT §8.5 (D17-U01a, R-U2)
+    PressureReference::read(&cc.fv_solution)?.refuse_unhonoured(s.pressure_is_pinned(), s.reference_cell(), "p")?;
     if s.pressure_is_pinned() {
         println!(
             "the pressure has no fixedValue anywhere, so cell 0 is pinned to zero: \
@@ -3940,5 +3942,31 @@ mod buoyant_tests {
         println!("T-B10: written k max {max:e} at {}", last.display());
         assert!(k.iter().all(|v| v.is_finite()), "k {k:?}");
         assert!(max > 0.0 as Scalar, "k max {max:e}");
+    }
+
+    /// T-A4 (D17-U01a, SPEC-LIT 8.5): the generated closed cavity pins p at cell 0, so a stated
+    /// `pRefCell 3; pRefValue 1e5;` that would move that level is refused by name (R-U2); a reference that states
+    /// the solver's own level (`pRefCell 0; pRefValue 0;`) runs.
+    #[test]
+    fn a_pressure_reference_in_a_pinned_run_is_refused_by_name() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let from = "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n}";
+        let mut cases = Vec::new();
+        for (tag, to) in [
+            ("u01a_a4_ref", "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n    pRefCell 3;\n    pRefValue 1e5;\n}"),
+            ("u01a_a4_own", "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n    pRefCell 0;\n    pRefValue 0;\n}"),
+        ] {
+            let case = scratch_dir(tag).join("case");
+            write_case(&case, CaseKind::Cavity, 8, 8, 1).expect("generate the cavity case");
+            apply(&case, &Knob { label: "SIMPLE pRef", file: "system/fvSolution", from, to, pre: NO_PRE }, true);
+            cases.push(case);
+        }
+        let e = trb02_run(&cases[0]).expect_err("pRefCell 3 in a pinned run must be refused");
+        assert!(matches!(e, Error::Refused(_)), "{e:?}");
+        let e = e.to_string();
+        assert!(e.contains("SIMPLE/pRefCell") && e.contains("\"3\"") && e.contains("cell 0"), "{e}");
+        trb02_run(&cases[1]).expect("pRefCell 0; pRefValue 0; states the solver's own level and runs");
     }
 }

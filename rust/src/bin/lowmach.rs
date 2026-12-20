@@ -221,7 +221,7 @@ use ofgpu::field_setup::{
     validate_wall_rows, wall_coeffs_from_case,
     BcInputs, NutRoughness, WallFaces,
 };
-use ofgpu::io::case::{find_start_time, format_time_name, CaseControls};
+use ofgpu::io::case::{find_start_time, format_time_name, CaseControls, PressureReference};
 use ofgpu::io::fields::{read_scalar_field, read_vector_field, RawScalarField, RawVectorField};
 use ofgpu::io::case_json::{LoweredCase, LoweredMotion};
 use ofgpu::io::case_rad::{claim_s2s_walls, DriverEnclosure};
@@ -2705,6 +2705,8 @@ fn run(o: &Options) -> Result<RunEnd> {
         gpu.write(&mut s.p_mut().f, &from_restart_scalars(&p.internal))?;
     }
     s.initialise(&gpu)?;
+    // SPEC-LIT §8.5 (D17-U01a, R-U2)
+    PressureReference::read(&cc.fv_solution)?.refuse_unhonoured(s.pressure_is_pinned(), s.reference_cell(), "p")?;
     if let Some(rd) = &restart_data {
         // `initialise` re-derives every boundary cell generically, which
         // assumes a cold start - see `ofgpu-buoyant`'s identical fix. The

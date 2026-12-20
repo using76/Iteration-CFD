@@ -1173,6 +1173,98 @@ impl AlgorithmControls {
     }
 }
 
+/// SPEC-LIT §8.5 (D17-U01a): `pRefCell`, `pRefValue` and `pRefPoint` as the case states them in `SIMPLE`, `PISO`
+/// and `PIMPLE`, read in that order with the later dictionary winning per entry (`AlgorithmControls::read`'s rule),
+/// each with the dictionary it came from. `None` = not stated.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PressureReference {
+    pub cell: Option<(i64, &'static str)>,
+    pub value: Option<(f64, &'static str)>,
+    pub point: Option<([f64; 3], &'static str)>,
+}
+
+impl PressureReference {
+    /// Present but unreadable -> `io::contract::unreadable` (`Error::Config`; `-permissive`: warned, read as not
+    /// stated). `pRefCell`: one token, an integer >= 0 ("a cell index (a non-negative integer)"). `pRefValue`: the
+    /// last token that parses as a number, `required_scalar`'s rule ("a number"). `pRefPoint`: `( x y z )`, exactly
+    /// three numbers ("a point (x y z)"). The setting named is `<dict>/<entry>`.
+    pub fn read(d: &FoamDict) -> Result<Self> {
+        let mut r = Self::default();
+        for algo in ["SIMPLE", "PISO", "PIMPLE"] {
+            if !d.dict_exists(algo) {
+                continue;
+            }
+            if let Some(raw) = d.get(&format!("{algo}/pRefCell")) {
+                let t = raw.trim();
+                match t.parse::<i64>() {
+                    Ok(c) if c >= 0 => r.cell = Some((c, algo)),
+                    _ => crate::io::contract::unreadable(
+                        &format!("{algo}/pRefCell"),
+                        t,
+                        "a cell index (a non-negative integer)",
+                        (),
+                    )?,
+                }
+            }
+            if let Some(raw) = d.get(&format!("{algo}/pRefValue")) {
+                match raw.split_whitespace().filter_map(|t| t.parse::<f64>().ok()).next_back() {
+                    Some(v) => r.value = Some((v, algo)),
+                    None => crate::io::contract::unreadable(&format!("{algo}/pRefValue"), raw.trim(), "a number", ())?,
+                }
+            }
+            if let Some(raw) = d.get(&format!("{algo}/pRefPoint")) {
+                let t = raw.trim();
+                let inner = t.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+                let xyz: Option<Vec<f64>> =
+                    inner.map(|s| s.split_whitespace().map(|w| w.parse::<f64>().ok()).collect()).unwrap_or(None);
+                match xyz.as_deref() {
+                    Some(&[x, y, z]) => r.point = Some(([x, y, z], algo)),
+                    _ => crate::io::contract::unreadable(&format!("{algo}/pRefPoint"), t, "a point (x y z)", ())?,
+                }
+            }
+        }
+        Ok(r)
+    }
+
+    /// SPEC-LIT §8.5: `Ok` when `pinned` is false. In a pinned run, refuses in this order a `pRefCell` other than
+    /// `reference_cell`, any `pRefPoint`, and a `pRefValue` other than 0 (any `pRefValue` when `solved == "p_rgh"`),
+    /// each through `unsupported_note` (R-U2). `solved` is "p" or "p_rgh".
+    pub fn refuse_unhonoured(&self, pinned: bool, reference_cell: usize, solved: &str) -> Result<()> {
+        if !pinned {
+            return Ok(());
+        }
+        let p_rgh = solved == "p_rgh";
+        let vof = if p_rgh {
+            ", and p there is rho (g . x) of that cell, not a stated value (SPEC-LIT 20.5)"
+        } else {
+            ""
+        };
+        let note = format!(
+            "this run's {solved} has no fixedValue boundary, so the solver fixes its level itself: {solved} is 0 at \
+             cell {reference_cell} after every pressure solve (SPEC-LIT 8.5){vof}; ofgpu does not read a stated \
+             pressure reference. Remove the entry, or give {solved} a fixedValue boundary"
+        );
+        let fallback = format!("the solver's own level ({solved} = 0 at cell {reference_cell})");
+        // The value is printed as FoamDict holds it: a number token is printed back as the f64 it parsed.
+        if let Some((c, dict)) = self.cell {
+            if c != reference_cell as i64 {
+                let own = reference_cell.to_string();
+                unsupported_note(&format!("{dict}/pRefCell"), &c.to_string(), &[own.as_str()], &note, &fallback, ())?;
+            }
+        }
+        if let Some(([x, y, z], dict)) = self.point {
+            unsupported_note(&format!("{dict}/pRefPoint"), &format!("({x} {y} {z})"), &[], &note, &fallback, ())?;
+        }
+        if let Some((v, dict)) = self.value {
+            if p_rgh || v != 0.0 {
+                let menu: &[&str] = if p_rgh { &[] } else { &["0"] };
+                unsupported_note(&format!("{dict}/pRefValue"), &v.to_string(), menu, &note, &fallback, ())?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// SPEC-LIT §31.3: a case is transient when its `run` has a positive
 /// `endTime` and its `ddt` scheme is not `steadyState`.
 ///
@@ -3288,5 +3380,75 @@ mod tests {
             "expected to check several case files under {}, found {checked}",
             cases_dir.display()
         );
+    }
+
+    /// SPEC-LIT §8.5 (D17-U01a, T-A3): the three entries are read later-wins with their dictionary, and refused
+    /// (R-U2) only in a pinned run where they would move the level the solver fixes itself.
+    #[test]
+    fn a_pressure_reference_is_read_and_refused_only_when_pinned() {
+        use crate::io::contract::{reset_warnings, set_permissive, warned};
+        let _g = crate::io::contract::permissive_test_guard();
+        set_permissive(false);
+        reset_warnings();
+        let parse = |src: &str| FoamDict::parse(src, "fvSolution").unwrap();
+        let refused = |r: Result<()>| match r {
+            Err(Error::Refused(m)) => m,
+            other => panic!("expected Error::Refused, got {other:?}"),
+        };
+
+        // (a) a stated cell and value: inert unpinned, refused pinned by the cell first.
+        let a = PressureReference::read(&parse("SIMPLE { pRefCell 3; pRefValue 1e5; }")).unwrap();
+        assert_eq!(a.cell, Some((3, "SIMPLE")));
+        assert_eq!(a.value, Some((100000.0, "SIMPLE")));
+        assert_eq!(a.point, None);
+        assert!(a.refuse_unhonoured(false, 0, "p").is_ok());
+        let m = refused(a.refuse_unhonoured(true, 0, "p"));
+        assert!(m.contains("SIMPLE/pRefCell") && m.contains("\"3\"") && m.contains("SPEC-LIT 8.5"), "{m}");
+
+        // (b) the solver's own cell with a stated value: the value is named.
+        let b = PressureReference::read(&parse("SIMPLE { pRefCell 0; pRefValue 1e5; }")).unwrap();
+        let m = refused(b.refuse_unhonoured(true, 0, "p"));
+        assert!(m.contains("SIMPLE/pRefValue"), "{m}");
+
+        // (c) any point is refused in a pinned run.
+        let c = PressureReference::read(&parse("PIMPLE { pRefPoint (0 0 1); }")).unwrap();
+        let m = refused(c.refuse_unhonoured(true, 0, "p"));
+        assert!(m.contains("PIMPLE/pRefPoint"), "{m}");
+
+        // (d) cell 0 and value 0 state the solver's own level of p, but not of p_rgh.
+        let d = PressureReference::read(&parse("SIMPLE { pRefCell 0; pRefValue 0; }")).unwrap();
+        assert!(d.refuse_unhonoured(true, 0, "p").is_ok());
+        let m = refused(d.refuse_unhonoured(true, 0, "p_rgh"));
+        assert!(m.contains("SIMPLE/pRefValue") && m.contains("SPEC-LIT 20.5"), "{m}");
+
+        // (e) the later dictionary wins per entry.
+        let e = PressureReference::read(&parse("SIMPLE { pRefValue 1e5; } PIMPLE { pRefValue 0; }")).unwrap();
+        assert_eq!(e.value, Some((0.0, "PIMPLE")));
+        assert!(e.refuse_unhonoured(true, 0, "p").is_ok());
+
+        // (f) a present and unreadable entry is an Error::Config.
+        match PressureReference::read(&parse("SIMPLE { pRefValue abc; }")) {
+            Err(Error::Config(m)) => assert!(m.contains("SIMPLE/pRefValue") && m.contains("abc"), "{m}"),
+            other => panic!("pRefValue abc: expected Error::Config, got {other:?}"),
+        }
+        for src in ["SIMPLE { pRefCell -1; }", "SIMPLE { pRefPoint (0 1); }"] {
+            assert!(
+                matches!(PressureReference::read(&parse(src)), Err(Error::Config(_))),
+                "{src}: expected Error::Config"
+            );
+        }
+
+        // (g) -permissive: warned and today's run; an unreadable entry reads as not stated.
+        set_permissive(true);
+        assert!(a.refuse_unhonoured(true, 0, "p").is_ok());
+        assert!(warned("SIMPLE/pRefCell") && warned("SIMPLE/pRefValue"));
+        let f = PressureReference::read(&parse("SIMPLE { pRefValue abc; }")).unwrap();
+        assert_eq!(f.value, None);
+        set_permissive(false);
+
+        // (h) nothing stated.
+        let h = PressureReference::read(&FoamDict::default()).unwrap();
+        assert_eq!(h, PressureReference::default());
+        assert!(h.refuse_unhonoured(true, 0, "p").is_ok());
     }
 }

@@ -1414,6 +1414,10 @@ ofgpu-validate (f32)   1431 / 1655 checks passed in 95 sections (2026-10-20, 실
 의도된 동작입니다(SPEC-LIT §13.4) — 조용한 대체는 없습니다. 기본값으로
 넘어가려면 `-permissive`를 주십시오. 무엇을 무엇으로 대체했는지 출력합니다.
 
+압력에 fixedValue 경계가 없는 케이스에서 SIMPLE, PISO, PIMPLE의 pRefCell, pRefValue, pRefPoint는 솔버
+자신의 수준(셀 0에서 p = 0)을 적은 경우가 아니면 이름으로 거부됩니다. ofgpu-vof는 푸는 장이 p_rgh이므로 그때
+pRefValue를 모두 거부합니다(SPEC-LIT §8.5).
+
 ### 비직교 경고
 
 컷셀 격자에서는 정상입니다. 수렴이 나쁘면 `fvSolution`의 비직교 보정 횟수를
