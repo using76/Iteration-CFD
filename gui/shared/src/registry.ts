@@ -283,8 +283,8 @@ export const BINARIES: BinarySpec[] = [
   {
     name: 'ofgpu-plume',
     source: 'src/bin/plume.rs',
-    purpose: 'Buoyant plume solver: momentum, pressure, temperature and k-epsilon with buoyancy production, steady or transient.',
-    summary: 'Buoyant plume (U, p, T, k, epsilon) — OpenFOAM case directory.',
+    purpose: 'Frozen-flow plume: k-epsilon (kEpsilon, RNGkEpsilon, realizableKE) with buoyancy production and a transported temperature T on a fixed flux (phi from disk, else potential flow); U and p are not solved. Steady or transient.',
+    summary: 'Frozen-flow plume (k, epsilon, T; U held) — OpenFOAM case directory.',
     kind: 'solver',
     positionals: [{ name: 'caseDir', type: 'path', description: 'OpenFOAM case directory.' }],
     flags: [ITERS, FIXED_ITERS, CHECK, WRITE, NO_WRITE, GRAPH, END_TIME, DELTA_T, WRITE_INTERVAL, OUTER_ITERS, NO_POTENTIAL, INLET_PATCH, OUTLET_PATCH, PERMISSIVE],

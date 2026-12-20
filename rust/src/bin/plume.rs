@@ -602,6 +602,85 @@ fn make_fixed(sc: &mut SolverControls, sweeps: Label) {
 //  Writing a time directory
 // ==========================================================================
 
+/// SPEC-LIT 13.4.4 (T20-PLM-02): what `system/controlDict` says about how
+/// ofgpu-plume writes a time directory. `precision` is `writePrecision`
+/// (default 6) for k, epsilon, T and nut; phi keeps
+/// `io::fields::PHI_PRECISION`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WriteControls {
+    precision: usize,
+}
+
+impl Default for WriteControls {
+    /// 6: OpenFOAM's default `writePrecision`, and what
+    /// `io::fields::write_scalar_field` writes.
+    fn default() -> Self {
+        WriteControls { precision: 6 }
+    }
+}
+
+/// Read `<case>/system/controlDict`'s `writeFormat`, `writeCompression` and
+/// `writePrecision`, in that order. A case with no controlDict gets the
+/// defaults.
+///
+/// There is no binary or compressed writer, so `writeFormat` other than
+/// `ascii` and a compressing `writeCompression` are refused by name
+/// (`-permissive`: ASCII, uncompressed). A value that does not parse goes
+/// through `contract::unreadable` (`-permissive`: the default). `FoamDict`
+/// keeps a number token as the number it parsed, printed back, so
+/// `writePrecision 1e1;` reads as 10 and `6.0` as 6, and a refusal quotes
+/// that text (`6.50` as "6.5"), not the spelling in the file.
+fn read_write_controls(case_dir: &Path) -> Result<WriteControls> {
+    use ofgpu::io::contract::{unreadable, unsupported};
+    let mut wc = WriteControls::default();
+    let p = case_dir.join("system").join("controlDict");
+    if !p.exists() {
+        return Ok(wc);
+    }
+    let d = FoamDict::read(&p)?;
+
+    if let Some(raw) = d.get("writeFormat").map(str::trim) {
+        if raw != "ascii" {
+            let what = "ascii (the one format ofgpu-plume writes)";
+            unsupported("controlDict/writeFormat", raw, &["ascii"], what, ())?;
+        }
+    }
+
+    if let Some(raw) = d.get("writeCompression").map(str::trim) {
+        let one = if raw.split_whitespace().count() == 1 { Some(raw) } else { None };
+        let compress = match one {
+            Some("compressed") => Some(true),
+            Some("uncompressed") => Some(false),
+            Some(t) => ofgpu::io::dict::parse_switch(t),
+            None => None,
+        };
+        match compress {
+            Some(false) => {}
+            Some(true) => {
+                let what = "an uncompressed file (the only kind ofgpu-plume writes)";
+                unsupported("controlDict/writeCompression", raw, &["off"], what, ())?;
+            }
+            None => {
+                let what = "a Switch (on/off, yes/no, true/false) or compressed/uncompressed";
+                unreadable("controlDict/writeCompression", raw, what, ())?;
+            }
+        }
+    }
+
+    if let Some(raw) = d.get("writePrecision").map(str::trim) {
+        let digits = !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit());
+        match raw.parse::<usize>() {
+            Ok(n) if digits && n >= 1 => wc.precision = n,
+            _ => {
+                let what = "a whole number of at least 1";
+                wc.precision = unreadable("controlDict/writePrecision", raw, what, wc.precision)?;
+            }
+        }
+    }
+
+    Ok(wc)
+}
+
 /// Where results go, and the three input fields whose boundary *type* strings
 /// every written directory has to carry.
 ///
@@ -614,6 +693,9 @@ struct FieldWriter<'a> {
     raw_k: &'a RawScalarField,
     raw_e: &'a RawScalarField,
     raw_t: &'a RawScalarField,
+    /// `controlDict`'s `writePrecision` for k, epsilon, T and nut
+    /// ([`read_write_controls`]); phi keeps its round-trip precision.
+    precision: usize,
 }
 
 impl FieldWriter<'_> {
@@ -653,10 +735,16 @@ impl FieldWriter<'_> {
             self.raw_t.dimensions.clone()
         };
 
-        ofgpu::io::fields::write_scalar_field(&out_dir.join("k"), &out_k, name)?;
-        ofgpu::io::fields::write_scalar_field(&out_dir.join("epsilon"), &out_e, name)?;
-        ofgpu::io::fields::write_scalar_field(&out_dir.join("T"), &out_t, name)?;
-        ofgpu::io::fields::write_scalar_field(&out_dir.join("nut"), &out_nut, name)?;
+        // SPEC-LIT 13.4.4 (T20-PLM-02): `writePrecision`'s digits; the
+        // `true` is what `write_scalar_field` passes, so 6 is its bytes.
+        let write = |file: &str, f: &RawScalarField| {
+            let p = out_dir.join(file);
+            ofgpu::io::fields::write_scalar_field_prec(&p, f, name, self.precision, true)
+        };
+        write("k", &out_k)?;
+        write("epsilon", &out_e)?;
+        write("T", &out_t)?;
+        write("nut", &out_nut)?;
         // The flux this run was driven by, so a restart reproduces it exactly
         // instead of re-deriving one - SPEC-LIT §5.1.
         ofgpu::io::fields::write_surface_scalar_field(&out_dir.join("phi"), &out_phi, name)?;
@@ -1374,6 +1462,9 @@ fn run(o: &Options) -> Result<()> {
 
     // ---- controls ---------------------------------------------------------
     let mut cc = read_case_controls(&o.case_dir)?;
+    // SPEC-LIT 13.4.4 (T20-PLM-02): a refused write key stops the run here,
+    // before anything is written.
+    let wc = read_write_controls(&o.case_dir)?;
 
     if o.n_iters > 0 {
         cc.turb.n_outer_iterations = o.n_iters;
@@ -1638,6 +1729,7 @@ fn run(o: &Options) -> Result<()> {
         raw_k: &raw_k,
         raw_e: &raw_e,
         raw_t: &raw_t,
+        precision: wc.precision,
     };
 
     // ---- transient: device only between writes ----------------------------
@@ -2056,6 +2148,14 @@ mod plume_tests {
                 to: "nu              [0 2 -1 0 0 0 0] 1.5e-04;",
                 pre: NO_PRE,
             },
+            // SPEC-LIT 13.4.4 (T20-PLM-02): the written digits.
+            Knob {
+                label: "controlDict/writePrecision",
+                file: "system/controlDict",
+                from: "writePrecision  6;",
+                to: "writePrecision  12;",
+                pre: NO_PRE,
+            },
         ];
 
         let mut inert: Vec<&str> = Vec::new();
@@ -2176,6 +2276,8 @@ mod plume_tests {
     /// field of zeros.
     #[test]
     fn residual_control_with_fixed_iters_is_a_named_error() {
+        // A strict-mode refusal: serialised against the -permissive tests.
+        let _g = ofgpu::io::contract::permissive_test_guard();
         let dir = scratch_dir("rc");
         let case = dir.join("case");
         write_case(&case, CaseKind::Plume, 4, 4, 4).expect("generate");
@@ -2303,6 +2405,8 @@ mod plume_tests {
         if Gpu::new(0).is_err() {
             return;
         }
+        // A strict-mode refusal: serialised against the -permissive tests.
+        let _g = ofgpu::io::contract::permissive_test_guard();
         let flags = ["-iters", "12", "-check", "100"];
         let line = "    model           realizableKE;";
         let e = match run_case(&model_case("rke_g", 8, line, true), &flags) {
@@ -2516,5 +2620,220 @@ mod plume_tests {
         let (sl, sg) = (written_state(&gl), written_state(&gg));
         assert!(sl.iter().any(|(p, _)| p == "0.4/k"), "(c) the per-launch run wrote no 0.4/k");
         assert!(sl == sg, "(c) -graph wrote other files");
+    }
+
+    // ------------------------------------------------------------------
+    //  SPEC-LIT 13.4.4 (T20-PLM-02): how controlDict says to write
+    // ------------------------------------------------------------------
+
+    /// A scratch case holding only `system/controlDict`, whose body is
+    /// `lines` (`None`: no controlDict at all).
+    fn control_case(tag: &str, lines: Option<&str>) -> PathBuf {
+        let case = scratch_dir(tag).join("case");
+        std::fs::create_dir_all(case.join("system")).expect("system/");
+        if let Some(body) = lines {
+            let head = "FoamFile\n{\n    version     2.0;\n    format      ascii;\n    \
+                        class       dictionary;\n    object      controlDict;\n}\n\n";
+            let text = format!("{head}application     ofgpu-plume;\nendTime         1;\n{body}\n");
+            std::fs::write(case.join("system/controlDict"), text).expect("controlDict");
+        }
+        case
+    }
+
+    /// The reader on a controlDict carrying `line`.
+    fn read_wc(tag: &str, line: &str) -> Result<WriteControls> {
+        read_write_controls(&control_case(tag, Some(line)))
+    }
+
+    /// The error text of a refused `line`, checking its variant.
+    fn refusal(line: &str, refused: bool) -> String {
+        match read_wc("wc_err", line) {
+            Ok(w) => panic!("{line:?} was accepted as {w:?}; it must be refused"),
+            Err(Error::Refused(s)) if refused => s,
+            Err(Error::Config(s)) if !refused => s,
+            Err(e) => panic!("{line:?}: the wrong error variant: {e:?}"),
+        }
+    }
+
+    /// **T20-PLM-02 (W1).** `writePrecision` is honoured; `writeFormat` and
+    /// `writeCompression` other than ASCII, uncompressed are refused by name;
+    /// a malformed value is refused as unreadable; `-permissive` keeps 6,
+    /// ASCII, uncompressed (SPEC-LIT 13.4.4).
+    #[test]
+    fn the_control_dict_write_keys_are_read_or_refused_by_name() {
+        use ofgpu::io::contract::{permissive_test_guard, set_permissive};
+        let _g = permissive_test_guard();
+        set_permissive(false);
+        let six = WriteControls { precision: 6 };
+        let p = |n| WriteControls { precision: n };
+
+        // Defaults.
+        assert_eq!(read_write_controls(&control_case("wc_none", None)).expect("none"), six);
+        assert_eq!(read_wc("wc_bare", "deltaT 1;").expect("no write keys"), six);
+
+        // Honoured.
+        for (line, n) in [("writePrecision  6;", 6), ("writePrecision 12;", 12), ("writePrecision 17;", 17)] {
+            assert_eq!(read_wc("wc_p", line).expect(line), p(n), "{line}");
+        }
+        assert_eq!(read_wc("wc_fa", "writeFormat     ascii;").expect("ascii"), six);
+        for v in ["off", "no", "false", "uncompressed"] {
+            let line = format!("writeCompression {v};");
+            assert_eq!(read_wc("wc_c", &line).expect(&line), six, "{line}");
+        }
+
+        // FoamDict stores a number token as the number it parsed, printed
+        // back, so `1e1` is read as 10 - what the vof.rs `alpha_count`
+        // precedent accepts too.
+        assert_eq!(read_wc("wc_e", "writePrecision  1e1;").expect("1e1"), p(10));
+
+        // R-W3: a malformed writePrecision (empty and two tokens included).
+        for v in ["banana", "0", "-3", "6.5", "", "6 7"] {
+            refusal(&format!("writePrecision  {v};"), false);
+        }
+        assert_eq!(
+            refusal("writePrecision  banana;", false),
+            "controlDict/writePrecision: \"banana\" is not a whole number of at least 1\n  \
+             (run with -permissive to continue with the default)"
+        );
+
+        // R-W1: a format other than ascii.
+        refusal("writeFormat     text;", true);
+        assert_eq!(
+            refusal("writeFormat     binary;", true),
+            "controlDict/writeFormat: \"binary\" is not supported by ofgpu; available: ascii\n  \
+             (run with -permissive to substitute ascii (the one format ofgpu-plume writes) and continue)"
+        );
+
+        // R-W2: compressed output.
+        refusal("writeCompression compressed;", true);
+        assert_eq!(
+            refusal("writeCompression on;", true),
+            "controlDict/writeCompression: \"on\" is not supported by ofgpu; available: off\n  \
+             (run with -permissive to substitute an uncompressed file (the only kind ofgpu-plume \
+             writes) and continue)"
+        );
+
+        // R-W4: a writeCompression that is no Switch.
+        assert_eq!(
+            refusal("writeCompression maybe;", false),
+            "controlDict/writeCompression: \"maybe\" is not a Switch (on/off, yes/no, true/false) \
+             or compressed/uncompressed\n  (run with -permissive to continue with the default)"
+        );
+
+        // -permissive: today's run (ASCII, uncompressed, 6 digits). The
+        // warn-once set is test-only inside the library, so the printed
+        // line is not asserted here; the run carries on with the default.
+        set_permissive(true);
+        let wf = read_wc("wc_pf", "writeFormat     binary;");
+        let wc = read_wc("wc_pc", "writeCompression on;");
+        let wp = read_wc("wc_pp", "writePrecision  banana;");
+        let wpf = read_wc("wc_pfp", "writeFormat     binary;\nwritePrecision  12;");
+        set_permissive(false);
+        assert_eq!(wf.expect("-permissive binary"), six);
+        assert_eq!(wc.expect("-permissive on"), six);
+        assert_eq!(wp.expect("-permissive banana"), six);
+        assert_eq!(wpf.expect("-permissive binary, 12"), p(12));
+    }
+
+    /// Significant digits of one written number (`-1.25e-05` has 3).
+    fn sig_digits(s: &str) -> usize {
+        let m = s.trim().split(['e', 'E']).next().unwrap_or("");
+        let d: String = m.chars().filter(char::is_ascii_digit).collect();
+        d.trim_start_matches('0').len()
+    }
+
+    /// **T20-PLM-02 (W2).** The written `k`, `epsilon`, `T` and `nut` carry
+    /// `writePrecision`'s digits (a), none is 6 (b), and the refused keys
+    /// stop the run before it writes, `-permissive` writing today's bytes (c).
+    #[test]
+    fn the_written_fields_carry_the_stated_write_precision() {
+        if Gpu::new(0).is_err() || cfg!(feature = "single") {
+            return;
+        }
+        use ofgpu::io::contract::{permissive_test_guard, set_permissive};
+        let _g = permissive_test_guard();
+        set_permissive(false);
+        let cd = "system/controlDict";
+
+        // (a) writePrecision 17 on the decay fixture against the host reference.
+        let d = decay_case("w2_17");
+        edit_case(&d, cd, "writePrecision  6;", "writePrecision  17;");
+        let (kr, er) = outer_reference(4, 1, 0.015, 0.00330453, 0.05);
+        assert!((kr - 0.014378895767619925).abs() < 1e-12, "reference k {kr}");
+        assert!((er - 0.0030429421311403411).abs() < 1e-12, "reference eps {er}");
+        run_case(&d, &["-endTime", "0.2", "-deltaT", "0.05", "-outerIters", "1"])
+            .unwrap_or_else(|e| panic!("(a) {e}"));
+        for (name, want) in [("k", kr), ("epsilon", er)] {
+            let got = internal(&d, "0.2", name);
+            let worst = got.iter().map(|v| (v - want).abs() / want).fold(0.0, f64::max);
+            println!("W2 (a) {name}: cell 0 {} against {want}, worst relative {worst:.3e}", got[0]);
+            assert!(worst < 1e-9, "(a) {name}: worst relative {worst:.3e} against {want}");
+        }
+        let t = std::fs::read_to_string(d.join("0.2/T")).expect("(a) 0.2/T");
+        assert!(
+            t.contains("value           uniform 1173.1500000000001;"),
+            "(a) 0.2/T's inlet is not written at 17 digits"
+        );
+        let body = t.split("internalField").nth(1).expect("(a) an internalField");
+        let list = &body[body.find('(').expect("(a) a list")..body.find(')').expect("(a) a list end")];
+        let most = list.lines().map(sig_digits).max().unwrap_or(0);
+        println!("W2 (a) 0.2/T: the most significant digits in one internal value {most}");
+        assert!(most >= 10, "(a) 0.2/T's internal values carry at most {most} digits");
+
+        // (b) no writePrecision is 6, on the 8^3 plume, steady -iters 3.
+        let mk = |tag: &str| {
+            let c = scratch_dir(tag).join("case");
+            write_case(&c, CaseKind::Plume, 8, 8, 8).expect("generate the plume case");
+            c
+        };
+        let steady = ["-iters", "3"];
+        let (c6, cn) = (mk("w2_6"), mk("w2_none"));
+        edit_case(&cn, cd, "writePrecision  6;\n", "");
+        run_case(&c6, &steady).unwrap_or_else(|e| panic!("(b) 6: {e}"));
+        run_case(&cn, &steady).unwrap_or_else(|e| panic!("(b) none: {e}"));
+        let w6 = written_state(&c6.join("1"));
+        assert!(w6.iter().any(|(p, _)| p == "k"), "(b) the 6 run wrote no 1/k");
+        assert!(written_state(&cn.join("1")) == w6, "(b) no writePrecision wrote other bytes than 6");
+
+        // (c) the refusals end to end, then -permissive's today's bytes.
+        let rows = [
+            (
+                "w2_wf",
+                "writeFormat     ascii;",
+                "writeFormat     binary;",
+                "controlDict/writeFormat: \"binary\" is not supported by ofgpu; available: ascii\n  \
+                 (run with -permissive to substitute ascii (the one format ofgpu-plume writes) and continue)",
+            ),
+            (
+                "w2_wc",
+                "writeCompression off;",
+                "writeCompression on;",
+                "controlDict/writeCompression: \"on\" is not supported by ofgpu; available: off\n  \
+                 (run with -permissive to substitute an uncompressed file (the only kind ofgpu-plume \
+                 writes) and continue)",
+            ),
+            (
+                "w2_wp",
+                "writePrecision  6;",
+                "writePrecision  banana;",
+                "controlDict/writePrecision: \"banana\" is not a whole number of at least 1\n  \
+                 (run with -permissive to continue with the default)",
+            ),
+        ];
+        for (tag, from, to, text) in rows {
+            let c = mk(tag);
+            edit_case(&c, cd, from, to);
+            match run_case(&c, &steady) {
+                Ok(()) => panic!("(c) {to} ran; it must be refused"),
+                Err(e) => assert_eq!(e.to_string(), text, "(c) {to}"),
+            }
+            assert!(!c.join("1").exists(), "(c) {to}: the refused run wrote 1/");
+
+            set_permissive(true);
+            let r = run_case(&c, &steady);
+            set_permissive(false);
+            r.unwrap_or_else(|e| panic!("(c) -permissive {to}: {e}"));
+            assert!(written_state(&c.join("1")) == w6, "(c) -permissive {to} wrote other bytes than 6");
+        }
     }
 }
