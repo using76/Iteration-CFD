@@ -72,6 +72,13 @@
         "null"
       ]
     },
+    "reactions": {
+      "description": "SPEC-LIT §163: named reaction heat models a solid region may carry by\nwriting `\"reaction\": \"<name>\"`. An entry no region names is refused -\na setting the solver would ignore (§13.4.1). Empty on every case\nwritten before §163.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ChtReaction"
+      }
+    },
     "regions": {
       "description": "At least one. Region order fixes the concatenated cell numbering\n(SPEC-LIT §47.4), so it is the case's own decision and not this\nreader's.",
       "type": "array",
@@ -97,6 +104,46 @@
       "enum": [
         "densityRatio",
         "boussinesq"
+      ]
+    },
+    "ChtAnodeStage": {
+      "description": "The anode reaction of §163, which also carries the SEI thickness scale.",
+      "type": "object",
+      "properties": {
+        "A": {
+          "type": "number",
+          "format": "double"
+        },
+        "Ea": {
+          "type": "number",
+          "format": "double"
+        },
+        "H": {
+          "type": "number",
+          "format": "double"
+        },
+        "c0": {
+          "type": "number",
+          "format": "double"
+        },
+        "massFraction": {
+          "type": "number",
+          "format": "double"
+        },
+        "tSei0": {
+          "description": "`t_sei,0` of (S163.2), which is also where `t_sei` starts.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "A",
+        "Ea",
+        "H",
+        "massFraction",
+        "c0",
+        "tSei0"
       ]
     },
     "ChtBlockMesh": {
@@ -491,7 +538,7 @@
       "type": "object",
       "properties": {
         "T": {
-          "description": "Uniform initial temperature, K. Per-region initial fields are not\nimplemented; a case that needs one should say so and be told, rather\nthan have this reader guess.",
+          "description": "Uniform initial temperature, K. A region of a pure-conduction case\nmay state its own uniform `initialT` instead (SPEC-LIT §163.6); an\ninitial FIELD inside a region is not implemented.",
           "type": "number",
           "format": "double"
         }
@@ -977,6 +1024,63 @@
         "coefficients"
       ]
     },
+    "ChtReaction": {
+      "description": "SPEC-LIT §163: one named reaction heat model, one key: `{ \"thermalRunaway\":\n.. }`.",
+      "oneOf": [
+        {
+          "description": "(S163.1)-(S163.6): four Arrhenius decomposition reactions and the\ninternal short circuit of a lithium-ion cell.",
+          "type": "object",
+          "properties": {
+            "thermalRunaway": {
+              "$ref": "#/$defs/ChtThermalRunaway"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "thermalRunaway"
+          ]
+        }
+      ]
+    },
+    "ChtReactionStage": {
+      "description": "One Arrhenius reaction of §163.",
+      "type": "object",
+      "properties": {
+        "A": {
+          "description": "Frequency factor, 1/s.",
+          "type": "number",
+          "format": "double"
+        },
+        "Ea": {
+          "description": "Activation energy, in the unit `gasConstant` is written per.",
+          "type": "number",
+          "format": "double"
+        },
+        "H": {
+          "description": "Heat of reaction, J per kg of REACTANT.",
+          "type": "number",
+          "format": "double"
+        },
+        "c0": {
+          "description": "The progress variable at t = 0, in [0, 1].",
+          "type": "number",
+          "format": "double"
+        },
+        "massFraction": {
+          "description": "Kilograms of reactant per kilogram of the region's material.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "A",
+        "Ea",
+        "H",
+        "massFraction",
+        "c0"
+      ]
+    },
     "ChtRegion": {
       "description": "One region: a block of cells, one material, its own boundary conditions.",
       "type": "object",
@@ -991,6 +1095,14 @@
               "type": "null"
             }
           ]
+        },
+        "initialT": {
+          "description": "SPEC-LIT §163.6: this region's own uniform initial temperature, K, in\nplace of `initial.T` - the cell a nail has already heated. A\npure-conduction case only (§163.8).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
         },
         "kind": {
           "description": "`\"solid\"` or `\"fluid\"` - SPEC-LIT §60.2. Anything else is a §13.4\nerror listing both. A fluid region must be the FIRST region and there\ncan be at most one (§47.4's numbering invariant).",
@@ -1039,6 +1151,13 @@
           "items": {
             "$ref": "#/$defs/ChtPatchRule"
           }
+        },
+        "reaction": {
+          "description": "SPEC-LIT §163: the name of one entry of the case's `reactions` - the\nheat this region's own material releases as it reacts, on every cell\nof the region, each cell with its own progress. A solid region of a\ntransient case only (§163.8).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "source": {
           "description": "Volumetric heat source `q'''`, W/m^3 - SPEC-LIT (S46.1): the die's\nown dissipation, in the case this format exists for. A number, a\ncurve in `T`, or a table in `t` (SPEC-LIT §100.11).",
@@ -1323,6 +1442,70 @@
         }
       ]
     },
+    "ChtShortCircuit": {
+      "description": "The internal short circuit of (S163.5).",
+      "type": "object",
+      "properties": {
+        "A": {
+          "description": "Frequency factor, 1/s.",
+          "type": "number",
+          "format": "double"
+        },
+        "Ea": {
+          "type": "number",
+          "format": "double"
+        },
+        "efficiency": {
+          "description": "`eta`: the fraction of `h_ec` that leaves with the vented gas and\nheats nothing.",
+          "type": "number",
+          "format": "double"
+        },
+        "energy": {
+          "description": "The cell's electrical energy `h_ec`, J per kg of the region's material.",
+          "type": "number",
+          "format": "double"
+        },
+        "soc0": {
+          "description": "State of charge at t = 0, in [0, 1].",
+          "type": "number",
+          "format": "double"
+        },
+        "spent": {
+          "description": "`gamma`: the fraction of `h_ec` already spent raising this cell to its\n`initialT` - the nail's local heating. Absent: 0.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "A",
+        "Ea",
+        "energy",
+        "efficiency",
+        "soc0"
+      ]
+    },
+    "ChtShortCircuitGate": {
+      "description": "SPEC-LIT §163.12: the logistic gate on the short circuit's drain.",
+      "type": "object",
+      "properties": {
+        "temperature": {
+          "description": "`Tg`, K: where the gate is one half.",
+          "type": "number",
+          "format": "double"
+        },
+        "width": {
+          "description": "`w`, K: the logistic scale, positive.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "temperature",
+        "width"
+      ]
+    },
     "ChtSolidSolver": {
       "description": "The outer displacement loop's own settings - SPEC-LIT §96.1. Two knobs,\nboth optional and defaulted; the two entries that are NOT offered\n(`relaxation`, `ddtScheme`) are present as fields so their refusals can\nsay why, exactly as `JsonExact::precision` does.",
       "type": "object",
@@ -1436,6 +1619,76 @@
         "TRef",
         "S",
         "range"
+      ]
+    },
+    "ChtThermalRunaway": {
+      "description": "SPEC-LIT (S163.1)-(S163.6) as a case writes it. Every number is the case's;\nnothing here has a default but the sub-step limit.",
+      "type": "object",
+      "properties": {
+        "anode": {
+          "description": "Anode-electrolyte reaction, (S163.2): `dc/dt = -k c exp(-t_sei/tSei0)`,\n`dt_sei/dt = +k c exp(-t_sei/tSei0)`.",
+          "$ref": "#/$defs/ChtAnodeStage"
+        },
+        "cathode": {
+          "description": "Cathode decomposition, (S163.3): `dc/dt = +k c (1 - c)`.",
+          "$ref": "#/$defs/ChtReactionStage"
+        },
+        "electrolyte": {
+          "description": "Electrolyte decomposition, (S163.4): `dc/dt = -k c`.",
+          "$ref": "#/$defs/ChtReactionStage"
+        },
+        "gasConstant": {
+          "description": "`R` of `k = A exp(-Ea/(R T))`, in the unit `Ea` is written per: the\nBoltzmann constant, J/K, for `Ea` in J per particle; 8.314 J/(mol K)\nfor `Ea` in J/mol.",
+          "type": "number",
+          "format": "double"
+        },
+        "kinetics": {
+          "description": "(S163.11): `\"cell\"` - the default - every thermal cell reacts at its\nown temperature with its own progress; `\"regionMean\"` - the region\ncarries ONE set of progress variables, advanced at its volume-mean\ntemperature, and its heat is spread evenly over its mass: a lumped\ncell's chemistry on a conducting body. Anything else is refused\nlisting both.",
+          "type": "string",
+          "default": "cell"
+        },
+        "maxTemperatureStep": {
+          "description": "The largest temperature change one adiabatic sub-step may make, K\n(S163.7). Absent: 2 K.",
+          "type": "number",
+          "format": "double",
+          "default": 2.0
+        },
+        "sei": {
+          "description": "SEI decomposition, (S163.1): `dc/dt = -k c`.",
+          "$ref": "#/$defs/ChtReactionStage"
+        },
+        "short": {
+          "description": "The internal short circuit, (S163.5).",
+          "$ref": "#/$defs/ChtShortCircuit"
+        },
+        "shortCircuitGate": {
+          "description": "SPEC-LIT §163.12 (S163.12): the short circuit's drain is multiplied by\n`1/(1 + exp(-(T - temperature)/width))` at the cell's temperature - a\nshort that needs the separator to fail first. Absent: no gate.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChtShortCircuitGate"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "socLimiter": {
+          "description": "SPEC-LIT §163.12 (S163.13): `S0` of the smooth limiter `S/(S + S0)`,\n`S = max(SOC, 0)`, that replaces the hard `[SOC > 0]` on the drain.\nAbsent: the hard cut-off.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "gasConstant",
+        "sei",
+        "anode",
+        "cathode",
+        "electrolyte",
+        "short"
       ]
     },
     "ChtTimeTable": {

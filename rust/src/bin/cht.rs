@@ -14,7 +14,8 @@
 //! No GPL-licensed source was consulted.
 //!
 //! ```text
-//! ofgpu-cht <case.jsonc> [-csv <out.csv>]
+//! ofgpu-cht <case.jsonc> [-csv <out.csv>] [-history <out.csv>]
+//!           [-snapshots <dir> -snapshotInterval <seconds>]
 //! ```
 //!
 //! # What it solves, and what it does not
@@ -46,7 +47,7 @@ mod common;
 use common::output_root;
 
 use ofgpu::cht::flow::{run_flow_case, ChtFlowSolution};
-use ofgpu::cht::{run_case, ChtSolution};
+use ofgpu::cht::{run_case_observed, ChtSolution, StepReport};
 use ofgpu::error::{IoContext, Result};
 use ofgpu::io::case_cht::{read_cht_case, LoweredBc, LoweredChtCase};
 use ofgpu::io::output_plan::{build_writers, has_volume_format, volume_target, FieldSelection, VolumeTarget};
@@ -60,6 +61,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let mut case_path: Option<PathBuf> = None;
     let mut csv: Option<PathBuf> = None;
+    let mut watch = WatchArgs::default();
 
     let mut i = 1;
     while i < args.len() {
@@ -70,6 +72,36 @@ fn main() -> ExitCode {
                     Some(p) => csv = Some(PathBuf::from(p)),
                     None => {
                         eprintln!("-csv needs a path");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "-history" => {
+                i += 1;
+                match args.get(i) {
+                    Some(p) => watch.history = Some(PathBuf::from(p)),
+                    None => {
+                        eprintln!("-history needs a path");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "-snapshots" => {
+                i += 1;
+                match args.get(i) {
+                    Some(p) => watch.snapshots = Some(PathBuf::from(p)),
+                    None => {
+                        eprintln!("-snapshots needs a directory");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "-snapshotInterval" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<f64>().ok()) {
+                    Some(v) if v > 0.0 => watch.interval = Some(v),
+                    _ => {
+                        eprintln!("-snapshotInterval needs a positive number of seconds");
                         return ExitCode::FAILURE;
                     }
                 }
@@ -92,7 +124,13 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    match run(&case_path, csv.as_deref()) {
+    // SPEC-LIT 163.10: the two snapshot options name one thing together.
+    if watch.snapshots.is_some() != watch.interval.is_some() {
+        eprintln!("-snapshots <dir> and -snapshotInterval <seconds> are given together or not at all");
+        return ExitCode::FAILURE;
+    }
+
+    match run(&case_path, csv.as_deref(), &watch) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("\nofgpu-cht: {e}");
@@ -101,19 +139,39 @@ fn main() -> ExitCode {
     }
 }
 
+/// SPEC-LIT 163.10's three options.
+#[derive(Default)]
+struct WatchArgs {
+    history: Option<PathBuf>,
+    snapshots: Option<PathBuf>,
+    interval: Option<f64>,
+}
+
 const USAGE: &str = "\
-ofgpu-cht <case.jsonc> [-csv <out.csv>]
+ofgpu-cht <case.jsonc> [-csv <out.csv>] [-history <out.csv>]
+          [-snapshots <dir> -snapshotInterval <seconds>]
 
 Multi-region conduction with conjugate interfaces - SPEC-LIT 46/47 - and,
 when a region says \"kind\": \"fluid\", conjugate natural convection in a
 closed cavity - SPEC-LIT 59/60.
 Writes a per-cell temperature CSV when -csv is given.
 
+A transient conduction case also takes (SPEC-LIT 163.10):
+  -history <out.csv>   one line per region and time step: the region's
+                       minimum, volume-mean and maximum temperature, and on
+                       a reacting region its reaction power and mean state
+                       of charge.
+  -snapshots <dir> -snapshotInterval <seconds>
+                       the temperature of every cell at t = 0 and then every
+                       <seconds>: <dir>/cells.csv once, <dir>/T_NNNN.f32
+                       (little-endian f32, cells.csv's order) per snapshot,
+                       <dir>/snapshots.csv listing them.
+
 A `mechanics` block on a solid region and `\"mode\": \"stress\"` on `run`
 solve SPEC-LIT 95's displacement after the thermal solve (SPEC-LIT 96);
 the case's output block (`exact.format: vtu`) writes one VTU per region.";
 
-fn run(case_path: &Path, csv: Option<&Path>) -> Result<()> {
+fn run(case_path: &Path, csv: Option<&Path>, watch: &WatchArgs) -> Result<()> {
     let case = read_cht_case(case_path)?;
     // The case directory is what a region's `polyMesh` path is resolved
     // against (SPEC-LIT 97.2); all-block cases never touch it.
@@ -204,6 +262,13 @@ fn run(case_path: &Path, csv: Option<&Path>) -> Result<()> {
             let cells = s.cells.as_ref().map_or(String::new(), |c| format!(", {} cells", c.len()));
             println!("    source {} ({}{cells})", s.law.describe(), s.path);
         }
+        // SPEC-LIT §163: what this region starts at and what it reacts by.
+        if low.region_initial_t[i] != low.initial_t {
+            println!("    initialT {:.4} K (the case's is {:.4} K)", f64::from(low.region_initial_t[i]), f64::from(low.initial_t));
+        }
+        if let Some(rx) = &low.reactions[i] {
+            println!("    reaction {} (SPEC-LIT 163)", rx.describe());
+        }
     }
     if let Some(b) = &low.buoyancy {
         // SPEC-LIT 121.7: the banner names the form the case asked for.
@@ -262,6 +327,15 @@ fn run(case_path: &Path, csv: Option<&Path>) -> Result<()> {
     let gpu = Gpu::new(0)?;
     println!("  device {}", gpu.ctx().name()?);
 
+    let watching = watch.history.is_some() || watch.snapshots.is_some();
+    if watching && (low.has_fluid() || low.steady) {
+        return Err(ofgpu::error::Error::Config(
+            "-history and -snapshots follow a transient conduction case step by step; this case \
+             is steady or has a fluid region, and has one state to show (SPEC-LIT 163.10)"
+                .to_string(),
+        ));
+    }
+
     if low.has_fluid() {
         let case = low
             .flow_case()
@@ -280,8 +354,18 @@ fn run(case_path: &Path, csv: Option<&Path>) -> Result<()> {
     // output.visualisation names a volume format.
     let volumes = region_volume_targets(&low)?;
 
-    let sol = run_case(&gpu, &low)?;
+    let mut watcher = Watcher::open(watch, f64::from(low.delta_t))?;
+    let sol = if watching {
+        let mut obs = |r: &StepReport<'_>| watcher.step(r);
+        run_case_observed(&gpu, &low, Some(&mut obs))?
+    } else {
+        run_case_observed(&gpu, &low, None)?
+    };
+    watcher.close()?;
     report(&low, &sol);
+    for line in watcher.written() {
+        println!("  wrote {line}");
+    }
 
     // SPEC-LIT 96.2: `mode stress` refuses to go on unless every region's
     // thermal solve converged, then solves 95's displacement per region.
@@ -682,6 +766,16 @@ fn report(low: &LoweredChtCase, sol: &ChtSolution) {
             f64::from(sol.region_mean(i))
         );
     }
+    // SPEC-LIT §163.7: what each reacting region released over the run.
+    if !sol.reaction_energy.is_empty() {
+        let total: f64 = sol.reaction_energy.iter().map(|e| f64::from(*e)).sum();
+        println!("\n  reaction heat released over the run: {total:.6e} J in all (SPEC-LIT 163.7)");
+        for (i, name) in low.region_names.iter().enumerate() {
+            if low.reactions[i].is_some() {
+                println!("    region '{name}': {:.6e} J", f64::from(sol.reaction_energy[i]));
+            }
+        }
+    }
 
     if !m.pairs.is_empty() {
         // SPEC-LIT §47.12 Gate 4. Printed every run, because it is the
@@ -707,6 +801,140 @@ fn report(low: &LoweredChtCase, sol: &ChtSolution) {
                 worst_jump.max((sol.bt[p.bf_a as usize] - sol.bt[p.bf_b as usize]).abs());
         }
         println!("  largest interface temperature JUMP: {:.6} K", f64::from(worst_jump));
+    }
+}
+
+/// SPEC-LIT 163.10: the history file and the snapshot directory, written as
+/// the run goes - a run that is stopped keeps what it had reached.
+struct Watcher {
+    history: Option<(PathBuf, std::io::BufWriter<std::fs::File>)>,
+    snapshots: Option<(PathBuf, f64)>,
+    dt: f64,
+    index: String,
+    n_snap: usize,
+    rows: usize,
+}
+
+impl Watcher {
+    fn open(args: &WatchArgs, dt: f64) -> Result<Self> {
+        use std::io::Write as _;
+        let history = match &args.history {
+            None => None,
+            Some(p) => {
+                if let Some(d) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(d).path(d)?;
+                }
+                let mut w = std::io::BufWriter::new(std::fs::File::create(p).path(p)?);
+                writeln!(w, "step,time,region,T_min,T_mean,T_max,reaction_W,soc").path(p)?;
+                Some((p.clone(), w))
+            }
+        };
+        let snapshots = match (&args.snapshots, args.interval) {
+            (Some(d), Some(every)) => {
+                std::fs::create_dir_all(d).path(d)?;
+                Some((d.clone(), every))
+            }
+            _ => None,
+        };
+        Ok(Self { history, snapshots, dt, index: "index,step,time,file\n".to_string(), n_snap: 0, rows: 0 })
+    }
+
+    fn step(&mut self, r: &StepReport<'_>) -> Result<()> {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+        let (m, time) = (r.mesh, f64::from(r.time));
+        if let Some((path, w)) = &mut self.history {
+            for (i, block) in m.regions.iter().enumerate() {
+                let (mut lo, mut hi, mut num, mut den) = (f64::INFINITY, f64::NEG_INFINITY, 0.0, 0.0);
+                for c in block.cells() {
+                    let (t, v) = (f64::from(r.t[c]), f64::from(m.host.v[c]));
+                    lo = lo.min(t);
+                    hi = hi.max(t);
+                    num += t * v;
+                    den += v;
+                }
+                let power = r.reaction_power.get(i).map_or(0.0, |p| f64::from(*p));
+                let soc = match r.soc.get(i).copied().flatten() {
+                    Some(s) => format!("{:.6}", f64::from(s)),
+                    None => String::new(),
+                };
+                writeln!(
+                    w,
+                    "{},{time:.6},{},{lo:.4},{:.4},{hi:.4},{power:.6e},{soc}",
+                    r.step,
+                    block.name,
+                    if den > 0.0 { num / den } else { 0.0 }
+                )
+                .path(&*path)?;
+            }
+            self.rows += 1;
+            if self.rows % 50 == 0 {
+                w.flush().path(&*path)?;
+            }
+        }
+        if let Some((dir, every)) = &self.snapshots {
+            // a snapshot at step 0 and at the first step at or past each k*every
+            let due = if r.step == 0 {
+                true
+            } else {
+                let k_now = ((time + 1.0e-9 * self.dt) / every).floor();
+                let k_before = ((time - self.dt + 1.0e-9 * self.dt) / every).floor();
+                k_now > k_before
+            };
+            if due {
+                if self.n_snap == 0 {
+                    let mut out = String::with_capacity(64 * m.host.n_cells);
+                    out.push_str("region,cell,x,y,z,V\n");
+                    for block in &m.regions {
+                        for c in block.cells() {
+                            let p = m.host.c[c];
+                            let _ = writeln!(
+                                out,
+                                "{},{c},{:.9e},{:.9e},{:.9e},{:.9e}",
+                                block.name,
+                                f64::from(p.x),
+                                f64::from(p.y),
+                                f64::from(p.z),
+                                f64::from(m.host.v[c])
+                            );
+                        }
+                    }
+                    let p = dir.join("cells.csv");
+                    std::fs::write(&p, out).path(&p)?;
+                }
+                let name = format!("T_{:04}.f32", self.n_snap);
+                let mut bytes = Vec::with_capacity(4 * r.t.len());
+                for t in r.t {
+                    bytes.extend_from_slice(&(f64::from(*t) as f32).to_le_bytes());
+                }
+                let p = dir.join(&name);
+                std::fs::write(&p, bytes).path(&p)?;
+                let _ = writeln!(self.index, "{},{},{time:.6},{name}", self.n_snap, r.step);
+                self.n_snap += 1;
+                let p = dir.join("snapshots.csv");
+                std::fs::write(&p, &self.index).path(&p)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<()> {
+        use std::io::Write as _;
+        if let Some((path, w)) = &mut self.history {
+            w.flush().path(&*path)?;
+        }
+        Ok(())
+    }
+
+    fn written(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some((p, _)) = &self.history {
+            out.push(format!("{} ({} time levels)", p.display(), self.rows));
+        }
+        if let Some((d, every)) = &self.snapshots {
+            out.push(format!("{} ({} snapshots, one every {every} s)", d.display(), self.n_snap));
+        }
+        out
     }
 }
 
