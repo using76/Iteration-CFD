@@ -36516,6 +36516,14 @@ and 61 ignored. VAL-81's gate asks for a stated f32 posture for every new test a
 has run under the feature, each failure has a posture or is named above, and §112.4 has a row for every
 `ofgpu-validate` section, 1 to 95.
 
+*(2026-12-20, T18-TEST-01)* The schema race named above is closed. Every test that regenerates a shipped file
+(`docs/schema/case-1.json`, `cht-1.json`, `dc-1.json`, `bc-catalogue-1.json` and
+`gui/shared/src/bcCatalogue.data.ts`) writes a sibling temporary file and renames it over the target through
+`io::write_atomically`, so a drift test running beside it reads the old file or the new one, never an empty or
+partial one. Measured: a reader making 10 000 reads during 200 plain rewrites saw 31, 40 and 34 empty and 0 partial
+files in three runs; through `write_atomically` it saw none (`io::write_atomically_tests`). The schema write and
+drift tests no longer need to run alone.
+
 ### 112.4 `ofgpu-validate` at f32, section by section
 
 This table replaces the run of 2026-09-24. That run aborted at section 8's first conduction case, with the anisotropy

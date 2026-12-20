@@ -169,7 +169,8 @@ fn the_shipped_bc_catalogue_is_the_generated_one() {
         let path = root.join(rel);
         let shipped = std::fs::read_to_string(&path).unwrap_or_default();
         if norm(&shipped) != norm(want) {
-            std::fs::write(&path, want).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+            crate::io::write_atomically(&path, want.as_bytes())
+                .unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
             stale.push(rel);
         }
     }

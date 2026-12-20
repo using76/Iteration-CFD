@@ -5413,9 +5413,7 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/schema/case-1.json");
         let shipped = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-        let norm = |s: &str| s.replace("
-", "
-").trim_end().to_string();
+        let norm = |s: &str| s.replace("\r\n", "\n").trim_end().to_string();
         assert_eq!(
             norm(&shipped),
             norm(&emit_schema()),
@@ -6489,7 +6487,8 @@ mod tests {
         let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/schema");
         std::fs::create_dir_all(&out_dir).expect("create docs/schema");
         let out_path = out_dir.join("case-1.json");
-        std::fs::write(&out_path, emit_schema()).expect("write docs/schema/case-1.json");
+        crate::io::write_atomically(&out_path, emit_schema().as_bytes())
+            .expect("write docs/schema/case-1.json");
         assert!(out_path.exists());
     }
 

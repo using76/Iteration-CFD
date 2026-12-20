@@ -2541,7 +2541,7 @@ mod tests {
         let out_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/schema");
         std::fs::create_dir_all(&out_dir).expect("create docs/schema");
         let out_path = out_dir.join("dc-1.json");
-        std::fs::write(&out_path, ofgpu::io::case_dc::emit_dc_schema())
+        ofgpu::io::write_atomically(&out_path, ofgpu::io::case_dc::emit_dc_schema().as_bytes())
             .expect("write docs/schema/dc-1.json");
         assert!(out_path.exists());
     }
