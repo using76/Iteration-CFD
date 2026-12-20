@@ -296,6 +296,46 @@ pub fn insphere_exact(a: &Point, b: &Point, c: &Point, d: &Point, e: &Point) -> 
     det.last().copied().unwrap_or(0.0)
 }
 
+/// (116.19)'s parts in exact arithmetic (D17-U09): `(num, den)` with
+/// `den = 2 a.(b x c)` and `num = |a|^2 (b x c) + |b|^2 (c x a) + |c|^2 (a x b)`,
+/// `a, b, c` the edges from `p[0]`, every product and sum an expansion of
+/// (116.3d) and (116.3e) and each result rounded to f64. `den == 0.0`
+/// iff the four points are coplanar. An expansion is rounded by summing its
+/// components smallest first; they are non-overlapping and increasing, so
+/// the sum is within a few ulps of the exact value. Should that sum cancel
+/// to 0.0 on a non-empty expansion, its largest component is taken, so the
+/// result is 0.0 only for the empty (exactly zero) expansion.
+pub(crate) fn circumsphere_parts_exact(p: [Point; 4]) -> ([f64; 3], f64) {
+    let edge = |i: usize| [0, 1, 2].map(|k| diff_exp(p[i][k], p[0][k]));
+    let (a, b, c) = (edge(1), edge(2), edge(3));
+    let cross = |u: &[Vec<f64>; 3], v: &[Vec<f64>; 3]| -> [Vec<f64>; 3] {
+        [
+            sub_exp(&product_exp(&u[1], &v[2]), &product_exp(&u[2], &v[1])),
+            sub_exp(&product_exp(&u[2], &v[0]), &product_exp(&u[0], &v[2])),
+            sub_exp(&product_exp(&u[0], &v[1]), &product_exp(&u[1], &v[0])),
+        ]
+    };
+    let dot = |u: &[Vec<f64>; 3], v: &[Vec<f64>; 3]| -> Vec<f64> {
+        sum_exp(
+            &sum_exp(&product_exp(&u[0], &v[0]), &product_exp(&u[1], &v[1])),
+            &product_exp(&u[2], &v[2]),
+        )
+    };
+    let round = |e: &[f64]| {
+        let r = e.iter().fold(0.0, |s, &x| s + x);
+        if r == 0.0 { e.last().copied().unwrap_or(0.0) } else { r }
+    };
+    let (bc, ca, ab) = (cross(&b, &c), cross(&c, &a), cross(&a, &b));
+    let (la, lb, lc) = (dot(&a, &a), dot(&b, &b), dot(&c, &c));
+    let num = [0, 1, 2].map(|k| {
+        round(&sum_exp(
+            &sum_exp(&product_exp(&la, &bc[k]), &product_exp(&lb, &ca[k])),
+            &product_exp(&lc, &ab[k]),
+        ))
+    });
+    (num, 2.0 * round(&dot(&a, &bc)))
+}
+
 /// The exact sign of (116.1): stage A, the filter of (116.3b), decides
 /// when `det~ > bound || -det~ > bound`, and then `det~` itself is
 /// returned unchanged; otherwise the exact stage of (116.3d) and

@@ -39555,6 +39555,37 @@ The default is now `c = 0.8`. It is DESIGN: the value where `m_edge` is closest 
 `c` holds both bands with the sphere's `h` at 0.18 (`m_edge` 1.032, `+6.5 %`) and at 0.35
 (1.006, `+15.3 %`, with `H = 2h`). Neither gate band changed.
 
+**Robust circumcentres and coincident centres (D17-U09, 2026-12-20; docs/17 A31).** On a kept
+sliver, (116.19)'s float denominator `2 a.(b x c)` can round to exactly `0.0` while the true one is
+not zero. Box-sphere runs at level 1 (`base_size` 0.25 and 0.40 m) stopped that way with
+`refine/centre` after 8.8 s (pass 237) and 44.0 s (pass 227), with float `den` 0.0 where
+`orient3d_exact` gave 2.71e-20 and 2.17e-19. Where the float centre is not finite, the pass now
+evaluates the denominator and the three numerators of (116.19) exactly in §116.4's expansions
+(from the input coordinates, the differences exact by (116.3e)), rounds each to f64 (its
+components summed smallest first), and takes `x_T = p_0 + num / den`. `R`, `rho` and `h(x_T)` are
+rebuilt from that centre, and the pass goes on by its existing rules. On two oracle slivers whose
+float denominator is `0.0` (exact `+6.66e-21` and `-5.60e-22`, centres ~3e15 m away), the centre
+agrees with exact rational arithmetic to 1.3e-16 relative. Four exactly coplanar points (exact
+denominator 0, possible under §116.5's perturbation) have no circumsphere: such a tetrahedron is
+skipped and counted (`RefineStats::flat`, summed over passes). It is not exempt, and a pass ends
+when it finds no bad tetrahedron that is not skipped. The second stop was at 0.35 and 0.30 m:
+`delaunay/duplicate: new point 8692 coincides with point 7944` (pass 22, 2.6 s) and `... 233868
+coincides with point 193382` (pass 163, 93.8 s). Both were raised by the planning-time `cavity`
+of an interior circumcentre, (2.875, 9.1875, 0.3125) and (4.2043, 4.1562, 9.8637), each already
+a point of the triangulation. Such a centre is now skipped and counted (`RefineStats::coincident`,
+the kernel's own `==`). A pass that then inserts nothing is refused as `refine/coincident: pass
+{n} planned {k} interior point(s), each already a vertex of the triangulation, and inserted
+none - refinement cannot progress (SPEC-LIT §116.13)`. Both skips stand exactly where the run
+used to stop. The automesher's refine line adds `flat N` and `coincident N` only when N > 0,
+so every mesh that built before is the same bit for bit (box_sphere_tet.json's case directory,
+the tetmesh integration tests, Gate 116-P's rows). Measured after (release,
+`perf::sphere_box_ladder_h040`, `_h035`, `_h025`, 540 s caps): none of the three stops now.
+All three are still refining at 540 s, which is MISSED. Insertion caps show how far each gets.
+At 0.40 m the run goes beyond pass 227: 231 passes, 334 448 points and 1 229 420 kept
+tetrahedra at 317 s. At 0.25 m it goes beyond pass 237 (238 passes at 10 s). At 0.35 m it plans
+past pass 22 (`perf::a_planned_centre_that_is_already_a_vertex_is_skipped`). TET-15's 120 s bar
+(§116.18) stays MISSED. That is the refinement's cost, not one of these stops.
+
 ### 116.14 Optimisation
 
 **Implemented by TET-10a** (flips) **and TET-10b** (smoothing and sliver perturbation). The file

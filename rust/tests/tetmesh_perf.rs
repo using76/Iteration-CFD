@@ -15,7 +15,11 @@
 //! a supervisor run): a sphere in a box sized for about a million
 //! tetrahedra, `run_tet` end to end in 120 s or less; a miss prints MISSED
 //! with the time and the cause, per the tranche's rule that a miss is
-//! recorded, never widened.
+//! recorded, never widened. `perf::sphere_box_ladder_h040`, `_h035` and
+//! `_h025` (`#[ignore]`, D17-U09) run the same box-sphere at `base_size`
+//! 0.40, 0.35 and 0.25 m, each under a 540 s cap, and print where each run
+//! ends; `perf::a_planned_centre_that_is_already_a_vertex_is_skipped`
+//! (D17-U09 D3) runs 0.35 m to a cap of 8254 insertions.
 //!
 //! Provenance: ORIGINAL. No GPL-licensed source was consulted.
 
@@ -268,5 +272,101 @@ mod perf {
                 assert!(text.contains("refine/"), "{err}");
             }
         }
+    }
+
+    /// D17-U09 T3 (D3): box_sphere_tet.json at `base_size` 0.35 m, level 1,
+    /// plans at pass 22 an interior circumcentre, (2.875, 9.1875, 0.3125),
+    /// that is already a vertex; before D17-U09 the kernel refused it
+    /// (`delaunay/duplicate: new point 8692 coincides with point 7944`, 2.6
+    /// s). With the cap at 8254 insertions (8253 were made by pass 21) the
+    /// run now skips that centre, finishes planning pass 22 and stops at the
+    /// cap by name, in about 3 s.
+    #[test]
+    fn a_planned_centre_that_is_already_a_vertex_is_skipped() {
+        let text = BOX_SPHERE_TET
+            .replace("\"base_size\": 1.0", "\"base_size\": 0.35")
+            .replace("{ \"distance\": 0.0, \"level\": 2 }", "{ \"distance\": 0.0, \"level\": 1 }")
+            .replace("\"max_level\": 2", "\"max_level\": 1")
+            .replace(
+                "\"refine\": { \"radius_edge\": 2.0, \"size_factor\": 0.8 }",
+                "\"refine\": { \"radius_edge\": 2.0, \"size_factor\": 0.8, \"max_inserted_points\": 8254 }",
+            );
+        assert_eq!(text.matches("8254").count(), 1, "the four replacements took");
+        let cfg = read_config_str(&text, "coincident.json").expect("the config parses");
+        cfg.validate().expect("the config validates");
+        let err = run_tet(&cfg, &sphere(), &mut |_: &str| {}).expect_err("the cap stops the run");
+        let text = err.to_string();
+        println!("coincident: {text}");
+        assert!(
+            text.starts_with("refine/cap: 8253 points inserted after 22 passes"),
+            "pass 22 must plan past its coincident centre: {text}"
+        );
+    }
+
+    /// D17-U09's ladder (`#[ignore]`, supervisor runs like `million_tets`):
+    /// box_sphere_tet.json at `base_size` H with the sphere band and
+    /// `max_level` at level 1, one test per H (0.40, 0.35 and 0.25 m; the
+    /// last is `million_tets`' own config), each run on its own thread under
+    /// a 540 s cap. It prints the last stage that finished, `Ok(n_tets,
+    /// seconds)` or the refusal's first 300 characters, and the refine line
+    /// (where the `flat` / `coincident` counts appear when non-zero). No
+    /// assertion beyond "it ended": a refusal, or a run past 540 s, is
+    /// printed MISSED with what was measured.
+    fn ladder_row(h: &str) {
+        let text = BOX_SPHERE_TET
+            .replace("\"base_size\": 1.0", &format!("\"base_size\": {h}"))
+            .replace("{ \"distance\": 0.0, \"level\": 2 }", "{ \"distance\": 0.0, \"level\": 1 }")
+            .replace("\"max_level\": 2", "\"max_level\": 1");
+        assert_ne!(text, BOX_SPHERE_TET);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stage, refine_line) = (
+            std::sync::Arc::new(std::sync::Mutex::new(String::from("(none)"))),
+            std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+        );
+        let (st, rl) = (stage.clone(), refine_line.clone());
+        let t0 = std::time::Instant::now();
+        std::thread::spawn(move || {
+            let cfg = read_config_str(&text, "sphere_box_ladder.json").expect("the config parses");
+            cfg.validate().expect("the config validates");
+            let res = run_tet(&cfg, &sphere(), &mut |l: &str| {
+                if let Some(s) = l.strip_prefix("--- ") {
+                    *st.lock().unwrap() = s.to_string();
+                } else if l.trim_start().starts_with("refine:") {
+                    *rl.lock().unwrap() = l.trim().to_string();
+                }
+            });
+            let _ = tx.send(res.map(|out| out.n_tets).map_err(|e| e.to_string()));
+        });
+        let res = rx.recv_timeout(std::time::Duration::from_secs(540));
+        let seconds = t0.elapsed().as_secs_f64();
+        let stage = stage.lock().unwrap().clone();
+        match res {
+            Ok(Ok(n)) => println!("ladder H {h}: Ok({n} tetrahedra, {seconds:.1} s); last stage {stage}"),
+            Ok(Err(e)) => {
+                let head: String = e.chars().take(300).collect();
+                println!("ladder H {h}: MISSED after {seconds:.1} s, last stage {stage} - {head}");
+            }
+            Err(_) => println!("ladder H {h}: MISSED - still running after {seconds:.1} s (cap 540 s), last stage {stage}"),
+        }
+        let rl = refine_line.lock().unwrap().clone();
+        println!("ladder H {h}: {}", if rl.is_empty() { "(no refine line)" } else { &rl });
+    }
+
+    #[test]
+    #[ignore = "D17-U09 supervisor run: the box-sphere ladder at H 0.40 m, release only"]
+    fn sphere_box_ladder_h040() {
+        ladder_row("0.4");
+    }
+
+    #[test]
+    #[ignore = "D17-U09 supervisor run: the box-sphere ladder at H 0.35 m, release only"]
+    fn sphere_box_ladder_h035() {
+        ladder_row("0.35");
+    }
+
+    #[test]
+    #[ignore = "D17-U09 supervisor run: the box-sphere ladder at H 0.25 m, release only"]
+    fn sphere_box_ladder_h025() {
+        ladder_row("0.25");
     }
 }

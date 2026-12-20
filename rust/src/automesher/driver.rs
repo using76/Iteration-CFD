@@ -1259,7 +1259,7 @@ pub fn run_tet(
         "box_face_splits": rs.box_face_splits, "box_edge_splits": rs.box_edge_splits,
         "total": rs.inserted(),
     });
-    let line = format!(
+    let mut line = format!(
         "refine: {} points inserted in {} passes ({} interior), {} kept tetrahedra of volume {}, \
          {} exempt next to protected angles",
         rs.inserted(),
@@ -1269,12 +1269,26 @@ pub fn run_tet(
         refined.carved.volume,
         refined.exempt.len()
     );
-    let counts = json!({
+    // D17-U09: the skips, printed only when there were any, so a run
+    // without them logs and records exactly as before.
+    if rs.flat > 0 {
+        line.push_str(&format!(", flat {}", rs.flat));
+    }
+    if rs.coincident > 0 {
+        line.push_str(&format!(", coincident {}", rs.coincident));
+    }
+    let mut counts = json!({
         "steiner": refine_json, "passes": rs.passes, "rejected": rs.rejected,
         "deferred": rs.deferred, "n_kept_tets": refined.carved.tets.len(),
         "kept_volume": refined.carved.volume, "n_exempt": refined.exempt.len(),
         "n_dropped_regions": refined.carved.dropped().len(),
     });
+    if rs.flat > 0 {
+        counts["flat"] = json!(rs.flat);
+    }
+    if rs.coincident > 0 {
+        counts["coincident"] = json!(rs.coincident);
+    }
     tet_end(progress, &mut stages, 4, started, line, counts);
 
     // ---- stage 6: optimisation (§116.14).
