@@ -1508,6 +1508,10 @@ A patch of type empty is accepted only where the mesh is one cell thick across i
 or 4 in 1-D); on a mesh more than one cell thick there, every solver but ofgpu-cht refuses it by name, as its faces
 contribute nothing and the first and last layers would see a gradient that is not there (SPEC-LIT §34.1).
 
+ofgpu-lowmach refuses by name a transient open run (no -sealed) on a mesh whose pressure has no fixedValue
+boundary when it carries -heaterPower, a reacting chemistry block or a dust block: with nowhere for the volume
+to go, only -sealed (p0 rising with the heat) can hold it (SPEC-LIT §25.2).
+
 ### The non-orthogonality warning
 
 Normal on a cut-cell mesh. If convergence suffers, raise the non-orthogonal

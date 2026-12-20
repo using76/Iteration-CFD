@@ -393,7 +393,7 @@ fn lowmach_reacting_case_equals_library() {
     let dt = f64::from(dt_s);
     let path = write_case("pair", &box_case(&chem_blocks(None), r#"{ "endTime": 2e-4, "deltaT": 1e-6 }"#));
     let end =
-        run_case(&path, &["-endTime", "2e-4", "-deltaT", "1e-6", "-check", "1000"]).expect("the reacting box runs");
+        crate::run_open_box_permissive(&path, &["-endTime", "2e-4", "-deltaT", "1e-6", "-check", "1000"]).expect("the reacting box runs");
     let out = final_dir(&path);
 
     // ---- the library path ------------------------------------------------
@@ -664,7 +664,7 @@ fn lowmach_reacting_refused_cell_is_named() {
         box_case(&chem_blocks(None), r#"{ "endTime": 1e-5, "deltaT": 1e-6 }"#)
             .replace(r#""T": 1400.0"#, r#""T": 150.0"#);
     let path = write_case("refused", &cold);
-    let err = run_case(&path, &["-endTime", "1e-5", "-deltaT", "1e-6"])
+    let err = crate::run_open_box_permissive(&path, &["-endTime", "1e-5", "-deltaT", "1e-6"])
         .expect_err("the cold box must be refused")
         .to_string();
     println!("  [133.11] cold box: run ended: {err}");
@@ -869,8 +869,8 @@ fn lowmach_reacting_composition_buoyancy_key() {
     };
 
     // (a) gravity zero: the key builds nothing.
-    let a0 = run_case(&write_case("cbk_a0", &base), &args).expect("the box runs (absent)");
-    let b0 = run_case(&write_case("cbk_b0", &keyed), &args).expect("the box runs (key true)");
+    let a0 = crate::run_open_box_permissive(&write_case("cbk_a0", &base), &args).expect("the box runs (absent)");
+    let b0 = crate::run_open_box_permissive(&write_case("cbk_b0", &keyed), &args).expect("the box runs (key true)");
     let (ra, rb) = (readouts(&a0), readouts(&b0));
     assert!(!ra.is_empty());
     assert_eq!(ra.len(), rb.len());
@@ -880,8 +880,8 @@ fn lowmach_reacting_composition_buoyancy_key() {
     }
 
     // (b) gravity along the box.
-    let a = run_case(&write_case("cbk_a", &gx(&base)), &args).expect("the box runs under gravity (absent)");
-    let b = run_case(&write_case("cbk_b", &gx(&keyed)), &args).expect("the box runs under gravity (key true)");
+    let a = crate::run_open_box_permissive(&write_case("cbk_a", &gx(&base)), &args).expect("the box runs under gravity (absent)");
+    let b = crate::run_open_box_permissive(&write_case("cbk_b", &gx(&keyed)), &args).expect("the box runs under gravity (key true)");
     let (pa, pb) = (field(&a, "p"), field(&b, "p"));
     let d = (pb[1] - pb[0]) - (pa[1] - pa[0]);
     let y0 = h2_air();
@@ -908,4 +908,37 @@ fn lowmach_reacting_composition_buoyancy_key() {
     }
     assert!(sign_ok, "(b) d {d:e} and e {e:e} differ in sign");
     assert!(size_ok, "(b) d {d:e} is not e {e:e} to 5 %");
+}
+
+// ==========================================================================
+//  the_reacting_route_reserves_what_the_mixture_route_reserves
+// ==========================================================================
+
+/// **SPEC-LIT 133.11, 133.15 (D17-U03 D3, docs/17 A158).** One reserved list
+/// for both species routes: [`crate::reserved_species_names`] is
+/// `RESERVED_OUTPUT_NAMES` then `G`, `qr`, `phi`, and the reacting route
+/// refuses a species named like the radiation fields or the flux before a
+/// field is set up (the 0-D box with `OH` renamed).
+#[test]
+fn the_reacting_route_reserves_what_the_mixture_route_reserves() {
+    let names = crate::reserved_species_names();
+    let mut want: Vec<String> = crate::RESERVED_OUTPUT_NAMES.iter().map(|s| (*s).to_string()).collect();
+    want.extend(["G", "qr", "phi"].map(String::from));
+    assert_eq!(names, want);
+    assert!(names.iter().any(|n| n == "kl"), "kl stays reserved");
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let base = box_case(&chem_blocks(None), r#"{ "endTime": 1e-5, "deltaT": 1e-6 }"#);
+    for n in ["G", "qr", "phi"] {
+        let text = base.replace("\"OH\"", &format!("\"{n}\""));
+        assert_ne!(text, base, "the box names OH");
+        let path = write_case(&format!("u03_t5_{n}"), &text);
+        let err = run_case(&path, &["-endTime", "1e-5", "-deltaT", "1e-6"])
+            .map(drop)
+            .expect_err("a species named like a written field must be refused")
+            .to_string();
+        println!("  [133.11] species {n}: {err}");
+        assert!(err.contains(&format!("\"{n}\" is also the name of a field this run writes")), "{n}: {err}");
+    }
 }

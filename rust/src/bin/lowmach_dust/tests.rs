@@ -474,7 +474,7 @@ fn dust_case_equals_library() {
     let dt = f64::from(dt_s);
     const STEPS: usize = 20;
     let path = write_case("pair", &pair_box());
-    let end = run_case(&path, &["-endTime", "2e-3", "-deltaT", "1e-4", "-check", "1000"])
+    let end = crate::run_open_box_permissive(&path, &["-endTime", "2e-3", "-deltaT", "1e-4", "-check", "1000"])
         .expect("the box runs");
     let out = final_dir(&path);
 
@@ -653,7 +653,7 @@ fn dust_refusals_name_the_setting() {
     println!("  [157.4] decompose: refused: {err}");
     // (155.9): a step whose PREDICTED Co_f exceeds the 0.5 bound.
     let long = write_case("courant", &sst_box_case(""));
-    let err = run_case(&long, &["-endTime", "2e-2", "-deltaT", "1e-2"])
+    let err = crate::run_open_box_permissive(&long, &["-endTime", "2e-2", "-deltaT", "1e-2"])
         .map(drop)
         .expect_err("the long step must be refused")
         .to_string();

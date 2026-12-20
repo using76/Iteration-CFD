@@ -36,9 +36,7 @@ use ofgpu::{Error, Gpu};
 
 use super::{refuse_settings, CloudRunShape};
 use crate::common::{load_case, load_case_vented};
-use crate::lowmach_chem::tests::{
-    run_case as chem_run_case, write_case as chem_write_case, NUMERICS,
-};
+use crate::lowmach_chem::tests::{write_case as chem_write_case, NUMERICS};
 use crate::lowmach_parcels::tests::evap_case;
 use ofgpu::io::case_chem::LoweredCombustion;
 
@@ -490,7 +488,7 @@ fn no_cloud_no_change() {
         r#""match": "p", "solver": "PCG""#,
     );
     let path = chem_write_case("b_no_cloud", &text);
-    let end = chem_run_case(
+    let end = crate::run_open_box_permissive(
         &path,
         &["-endTime", "0.025", "-deltaT", "1e-3", "-check", "1000"],
     )
@@ -1681,8 +1679,8 @@ fn dust_b_hot_kernel_ignites() {
         ),
     );
     let args = ["-endTime", "2e-4", "-deltaT", "1e-5", "-check", "1000"];
-    let end_off = run_case(&control, &args).expect("the control box runs");
-    let end_on = run_case(&kernel, &args).expect("the kernel box runs");
+    let end_off = crate::run_open_box_permissive(&control, &args).expect("the control box runs");
+    let end_on = crate::run_open_box_permissive(&kernel, &args).expect("the kernel box runs");
     assert_eq!(end_off.steps, 20, "20 steps asked, {} run", end_off.steps);
     assert_eq!(end_on.steps, 20, "20 steps asked, {} run", end_on.steps);
     println!("  [159.12] steps: control {}, kernel {}", end_off.steps, end_on.steps);
@@ -1828,8 +1826,8 @@ fn dust_b_kernel_seeds_hot() {
         ),
     );
     let args = ["-endTime", "1e-5", "-deltaT", "1e-5", "-check", "1000"];
-    let end_off = run_case(&control, &args).expect("the control box runs");
-    let end_on = run_case(&kernel, &args).expect("the kernel box runs");
+    let end_off = crate::run_open_box_permissive(&control, &args).expect("the control box runs");
+    let end_on = crate::run_open_box_permissive(&kernel, &args).expect("the kernel box runs");
     assert_eq!(end_off.steps, 1, "1 step asked, {} run", end_off.steps);
     assert_eq!(end_on.steps, 1, "1 step asked, {} run", end_on.steps);
     let ce_off = end_off
@@ -1909,7 +1907,7 @@ fn dust_b_igniter_heats_its_cells() {
     );
     let case = write_case("b_igniter_on", &kernel_case("", &cloud));
     let args = ["-endTime", "1e-4", "-deltaT", "1e-5", "-check", "1000"];
-    let end = run_case(&case, &args).expect("the igniter box runs");
+    let end = crate::run_open_box_permissive(&case, &args).expect("the igniter box runs");
     assert_eq!(end.steps, 10, "10 steps asked, {} run", end.steps);
     println!("  [159.12] steps: {}", end.steps);
     let ce = end
@@ -1979,7 +1977,7 @@ fn dust_b_igniter_refuses_an_empty_selection() {
          \"power\": 1e9, \"duration\": 4.5e-5 }}"
     );
     let case = write_case("b_igniter_empty", &kernel_case("", &cloud));
-    let e = run_case(&case, &["-endTime", "1e-4", "-deltaT", "1e-5", "-check", "1000"])
+    let e = crate::run_open_box_permissive(&case, &["-endTime", "1e-4", "-deltaT", "1e-5", "-check", "1000"])
         .expect_err("the empty selection refuses the run")
         .to_string();
     assert!(e.contains("dust.cloud.igniter"), "{e}");
