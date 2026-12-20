@@ -413,7 +413,7 @@ solves k and epsilon on a frozen U and transports no scalar for them to diffuse 
         RasModel::RealizableKE => {
             let c = realizable_ke_coeffs(&cc)?;
             println!(
-                "nu = {} | realizableKE (SPEC-LIT S40): A0 {} C2 {} sigmak {} sigmaEps {}",
+                "nu = {} | realizableKE (SPEC-LIT §40): A0 {} C2 {} sigmak {} sigmaEps {}",
                 g(f64::from(cc.nu)),
                 g(f64::from(c.a0)),
                 g(f64::from(c.c2)),
@@ -433,7 +433,7 @@ epsilon bound - not nu_t",
         RasModel::RNGkEpsilon => {
             let c = rng_ke_coeffs(&cc)?;
             println!(
-                "nu = {} | RNGkEpsilon (SPEC-LIT S41): Cmu {} C1 {} C2 {} alphak {} \
+                "nu = {} | RNGkEpsilon (SPEC-LIT §41): Cmu {} C1 {} C2 {} alphak {} \
 alphaEps {} eta0 {} beta {}",
                 g(f64::from(cc.nu)),
                 g(f64::from(c.cmu)),
@@ -1510,5 +1510,28 @@ mod k_epsilon_tests {
         let mut zero = cc;
         zero.turb.n_non_orth_correctors = 0;
         assert!(common::refuse_non_orth_correctors_without_another_equation(&zero, "D").is_ok());
+    }
+
+    /// T-B2 (D17-U01b, SPEC-LIT 15.5): `kqRWallFunction` written on `nut` sets no nut wall function, so the
+    /// channel whose two `nutkWallFunction` walls are renamed to it is refused by name (R-U3).
+    #[test]
+    fn a_k_wall_function_name_on_nut_is_refused_by_name() {
+        if ofgpu::Gpu::new(0).is_err() {
+            return;
+        }
+        let case = channel("u01b_b2");
+        let p = case.join("0").join("nut");
+        let text = std::fs::read_to_string(&p).expect("0/nut");
+        assert_eq!(text.matches("nutkWallFunction").count(), 2, "{text}");
+        std::fs::write(&p, text.replace("nutkWallFunction", "kqRWallFunction")).expect("write 0/nut");
+        let o = parse(&argv(&[case.to_string_lossy().as_ref(), "-iters", "2", "-noWrite"]))
+            .expect("the command line must parse");
+        match run(&o) {
+            Err(Error::Refused(m)) => assert!(
+                m.contains("kqRWallFunction") && m.contains("nut: boundaryField/") && m.contains("nutkWallFunction"),
+                "{m}"
+            ),
+            other => panic!("kqRWallFunction on nut: expected Error::Refused, got {other:?}"),
+        }
     }
 }

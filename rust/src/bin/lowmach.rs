@@ -19,9 +19,19 @@
 //!   transient mode - both required together, absent means steady SIMPLE:
 //!   -endTime T        physical end time, seconds
 //!   -deltaT dt        time step, seconds
+//!                     (a steadyState case is promoted to Euler for every
+//!                     equation, turbulence included - SPEC-LIT §13.4)
 //!
 //!   -sealed           SPEC-LIT §25.2: p0(t) rises with the heat input in a
-//!                     closed compartment. Default is OPEN: p0 = const.
+//!                     closed compartment. Default is OPEN: p0 = const; an
+//!                     open transient run on a mesh with no pressure
+//!                     boundary is refused when it carries -heaterPower, a
+//!                     reacting chemistry block, a dust block, a T boundary
+//!                     that exchanges heat, a radiation block, parcels,
+//!                     species.sources or a thermostat (§25.2); a mesh with
+//!                     no pressure boundary whose velocity conditions
+//!                     prescribe a net flux, or leave a patch's flux open,
+//!                     is refused in every mode, -sealed too (§25.2, §5.5)
 //!   -p0 VALUE         the ambient/initial thermodynamic pressure, Pa
 //!                     (default 101325)
 //!   -heaterPower P    a uniform volumetric heat release of P watts spread
@@ -221,7 +231,7 @@ use ofgpu::field_setup::{
     validate_wall_rows, wall_coeffs_from_case,
     BcInputs, NutRoughness, WallFaces,
 };
-use ofgpu::io::case::{find_start_time, format_time_name, CaseControls};
+use ofgpu::io::case::{find_start_time, format_time_name, CaseControls, PressureReference};
 use ofgpu::io::fields::{read_scalar_field, read_vector_field, RawScalarField, RawVectorField};
 use ofgpu::io::case_json::{LoweredCase, LoweredMotion};
 use ofgpu::io::case_rad::{claim_s2s_walls, DriverEnclosure};
@@ -1152,6 +1162,19 @@ const RESERVED_OUTPUT_NAMES: [&str; 12] = [
     "U", "p", "T", "rho", "k", "epsilon", "omega", "nut", "nuTilda", "gamma", "ReThetat", "kl",
 ];
 
+/// SPEC-LIT §133.11, §133.15 (D17-U03 D3, docs/17 A158): the names a species
+/// may not take, for both species routes - [`RESERVED_OUTPUT_NAMES`], then
+/// `G` and `qr` (the radiation fields) and `phi` (the flux the checkpoint
+/// carries), in that order: the mixture route's list, now the reacting
+/// route's too. `kl` stays reserved although no model in this driver solves
+/// it today: a reservation costs nothing, and dropping it would accept a
+/// species the next model may need.
+fn reserved_species_names() -> Vec<String> {
+    let mut names: Vec<String> = RESERVED_OUTPUT_NAMES.iter().map(|s| (*s).to_string()).collect();
+    names.extend(["G".to_string(), "qr".to_string(), "phi".to_string()]);
+    names
+}
+
 /// SPEC-LIT §133.11: the species equations' controls, each by its own entry
 /// name (§13.4.1) on a copy of the turbulence controls `ScalarTransport`
 /// reads (`ofgpu-plume`'s `read_t_controls` is the pattern): `solvers` "Yi",
@@ -1804,6 +1827,269 @@ fn resolve_ddt(cc: &CaseControls, transient: bool) -> Result<DdtScheme> {
     Ok(ddt)
 }
 
+/// SPEC-LIT §13.4 (D17-U03 D1): the run's ddt for EVERY equation -
+/// [`resolve_ddt`]'s answer written into `cc.turb.ddt` and `cc.turb.steady`
+/// before the turbulence model is selected. Prints the promotion line once:
+/// [`lowmach_controls`]' own call then finds the scheme already in force.
+///
+/// Only the scheme is reconciled. Relaxation factors and every other
+/// read-time default stay as the case lowered them (docs/17 A141; the
+/// transient-relaxation defaults are an opt-in of their own).
+///
+/// Written only on a transient run: a steady run's `cc.turb` already holds
+/// the case's `steadyState`, and `-permissive`'s `steadyState` fallback for
+/// a transient case run without `-endTime` reaches the flow and energy as
+/// it always did while `cc.turb` keeps the case's scheme - today's run,
+/// bitwise (§13.4's escape hatch).
+fn reconcile_run_mode(cc: &mut CaseControls, transient: bool) -> Result<DdtScheme> {
+    let ddt = resolve_ddt(cc, transient)?;
+    if transient {
+        cc.turb.ddt = ddt;
+        cc.turb.steady = ddt.is_steady();
+    }
+    Ok(ddt)
+}
+
+/// What [`refuse_unposed_open_domain`] reads: the run mode, the domain
+/// kind, whether the pressure is pinned (no Dirichlet `p` anywhere,
+/// `Simple::pressure_is_pinned`) and the case's domain heat and mass
+/// channels (D17-U03's three, then T18-CHEM-02 D1's five).
+#[derive(Debug, Clone, Default)]
+struct OpenDomainShape {
+    transient: bool,
+    sealed: bool,
+    pinned: bool,
+    heater_power: Scalar,
+    reacting: bool,
+    dust: bool,
+    /// The first `T` patch that can exchange heat: (patch name, T type name).
+    t_patch: Option<(String, String)>,
+    /// A participating radiation block.
+    radiation: bool,
+    /// A parcels block.
+    parcels: bool,
+    /// `species.sources`' entries.
+    species_sources: usize,
+    /// A thermostat source.
+    thermostat: bool,
+}
+
+/// [`refuse_unposed_open_domain`]'s verdict, kept apart from the printing so
+/// a test can read which branch a shape takes.
+#[derive(Debug, Clone, PartialEq)]
+enum OpenDomainFinding {
+    /// Not a transient open run with a pinned pressure: nothing to say.
+    Posed,
+    /// A transient open run with a pinned pressure and no heat source: W-O1.
+    Warn,
+    /// ...and a heat source that does not integrate to zero: R-O1, naming it.
+    Unposed(String),
+}
+
+// The last verdict `run` reached on this thread: `contract::warned` is
+// test-only inside the library, so a test of this binary reads the branch
+// here instead (each test runs `run` on its own thread).
+#[cfg(test)]
+thread_local! {
+    static OPEN_DOMAIN_FINDING: std::cell::RefCell<Option<OpenDomainFinding>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests only (D17-U03): run the case at `path` with `args` and
+/// `-permissive`, for the tests whose closed box runs open and transient with
+/// a reacting or dust block - R-O1 refuses that run, and `-permissive` keeps
+/// it byte for byte. Holds `permissive_test_guard` for the run, turns the
+/// flag off after it, and asserts the run took R-O1's permissive branch.
+/// REVIEW-LATER: each caller should run `-sealed` (a numerics move).
+#[cfg(test)]
+fn run_open_box_permissive(path: &Path, args: &[&str]) -> Result<RunEnd> {
+    let _g = ofgpu::io::contract::permissive_test_guard();
+    let mut a = vec!["ofgpu-lowmach".to_string(), path.to_string_lossy().to_string()];
+    a.extend(args.iter().map(|s| (*s).to_string()));
+    a.push("-permissive".to_string());
+    OPEN_DOMAIN_FINDING.with(|f| *f.borrow_mut() = None);
+    let end = parse(&a).and_then(|o| run(&o));
+    ofgpu::io::contract::set_permissive(false);
+    let finding = OPEN_DOMAIN_FINDING.with(|f| f.borrow().clone());
+    // A run refused before the open-domain check never reaches it.
+    if finding.is_some() {
+        assert!(
+            matches!(finding, Some(OpenDomainFinding::Unposed(_))),
+            "a -permissive open box must take R-O1's permissive branch: {finding:?}"
+        );
+    }
+    end
+}
+
+fn classify_open_domain(shape: &OpenDomainShape) -> OpenDomainFinding {
+    if !shape.transient || shape.sealed || !shape.pinned {
+        return OpenDomainFinding::Posed;
+    }
+    let mut what: Vec<String> = Vec::new();
+    if shape.heater_power != 0.0 {
+        what.push(format!("-heaterPower {} W", g(f64::from(shape.heater_power))));
+    }
+    if shape.reacting {
+        what.push("reacting chemistry block".to_string());
+    }
+    if shape.dust {
+        what.push("dust block".to_string());
+    }
+    // T18-CHEM-02 D1 (a)-(e).
+    if let Some((patch, ty)) = &shape.t_patch {
+        what.push(format!("T boundary {patch} ({ty})"));
+    }
+    if shape.radiation {
+        what.push("radiation block".to_string());
+    }
+    if shape.parcels {
+        what.push("parcels block".to_string());
+    }
+    if shape.species_sources > 0 {
+        what.push(format!("species.sources ({} entries)", shape.species_sources));
+    }
+    if shape.thermostat {
+        what.push("thermostat source".to_string());
+    }
+    if what.is_empty() {
+        OpenDomainFinding::Warn
+    } else {
+        OpenDomainFinding::Unposed(what.join(", "))
+    }
+}
+
+/// SPEC-LIT §25.2 (D17-U03 D2, D bullet CHR-12b): refuse an open transient
+/// run whose pressure is pinned and whose case carries a heat source that
+/// cannot integrate to zero; warn once for any other open transient run
+/// with a pinned pressure. With no boundary flux the open constraint needs
+/// `∫Q dV = 0`; the sealed form's `dp0/dt = (γ−1)/V ∫Q dV` is the run that
+/// holds it. Steady runs are outside it (a steady closed box needs a sink to
+/// exist at all), and so is a non-reacting mixture (ideal-gas mixing at
+/// constant `p0` and `T` conserves volume). `-permissive` keeps today's run.
+///
+/// T18-CHEM-02 D1/D2: the heat or mass may come by any route whose domain
+/// integral is not zero by construction - a `T` boundary that can exchange
+/// heat (a type rule, [`t_heat_patch`]), a radiation block, parcels,
+/// `species.sources` or a thermostat - besides U03's heater, chemistry and
+/// dust.
+fn refuse_unposed_open_domain(shape: &OpenDomainShape) -> Result<()> {
+    let finding = classify_open_domain(shape);
+    #[cfg(test)]
+    OPEN_DOMAIN_FINDING.with(|f| *f.borrow_mut() = Some(finding.clone()));
+    match finding {
+        OpenDomainFinding::Posed => Ok(()),
+        OpenDomainFinding::Warn => {
+            ofgpu::io::contract::warn_once(
+                "open-domain-pinned-pressure",
+                "this transient run keeps p0 constant (an open domain) on a \
+                 mesh with no pressure boundary: any net heat or composition \
+                 change it carries has nowhere to go (SPEC-LIT §25.2); \
+                 -sealed lets p0 carry it",
+            );
+            Ok(())
+        }
+        OpenDomainFinding::Unposed(what) => ofgpu::io::contract::unsupported_note(
+            "domain (-sealed not given)",
+            "open, p0 = const, on a mesh with no pressure boundary",
+            &["-sealed"],
+            &format!(
+                "no patch of this mesh fixes the pressure, so no volume can \
+                 leave it, while this case's {what} adds heat or mass the \
+                 open constraint must carry out of the domain (SPEC-LIT \
+                 §25.2: with no boundary flux, dp0/dt = (γ−1)/V ∫Q dV) - an \
+                 open domain cannot hold it: the solver discards the mean \
+                 source every step and the gas loses mass that no face \
+                 carries out; run with -sealed, or give the pressure a \
+                 fixedValue patch"
+            ),
+            "the open run as before (p0 constant, the mean source discarded)",
+            (),
+        ),
+    }
+}
+
+/// SPEC-LIT §25.2 (T18-CHEM-02 D2): the first boundary patch of `T`, in mesh order, whose BcKind is not
+/// ZeroGradient, Symmetry, Empty or Cyclic - one built on `ofgpu::field_setup::faces_where`, which already skips the
+/// topology overrides - with its type name from `raw_t.spec(name)`.
+fn t_heat_patch(raw_t: &RawScalarField, hm: &HostMesh) -> Result<Option<(String, String)>> {
+    let flags = faces_where(raw_t, hm, |k| {
+        !matches!(k, BcKind::ZeroGradient | BcKind::Symmetry | BcKind::Empty | BcKind::Cyclic)
+    })?;
+    for p in &hm.patches {
+        if p.size > 0 && flags[p.start] {
+            let ty = raw_t.spec(&p.name)?.map(|s| s.type_name.clone()).unwrap_or_default();
+            return Ok(Some((p.name.clone(), ty)));
+        }
+    }
+    Ok(None)
+}
+
+/// What [`refuse_unbalanced_pinned_flux`] reads (T18-CHEM-02 ADDENDUM 2,
+/// A8): `boundary` is `Some` only when `pinned && !moving`.
+#[derive(Debug, Clone)]
+struct FluxShape {
+    pinned: bool,
+    moving: bool,
+    boundary: Option<ofgpu::simple::PinnedBoundary>,
+}
+
+// The R-O2 verdict `run` reached on this thread (the boundary it refused,
+// or `None` when it let the run go), read by this binary's tests as
+// `OPEN_DOMAIN_FINDING` is.
+#[cfg(test)]
+thread_local! {
+    static PINNED_FLUX_FINDING: std::cell::RefCell<Option<Option<ofgpu::simple::PinnedBoundary>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// R-O2 (T18-CHEM-02 D6-D13, SPEC-LIT §25.2, §5.5): checked before U03's
+/// [`refuse_unposed_open_domain`], in every run mode. A pinned, non-moving
+/// mesh whose boundary is `Open` (a face whose flux is the momentum
+/// predictor's) or `Unbalanced` (a prescribed net flux) has no low-Mach
+/// solution at constant `p0`, and `-sealed` is the same run (the sealed p0
+/// equation as built assumes `Phi_b = 0`). `-permissive` keeps today's run.
+fn refuse_unbalanced_pinned_flux(shape: &FluxShape) -> Result<()> {
+    use ofgpu::simple::PinnedBoundary as B;
+    let refused = match &shape.boundary {
+        Some(b @ (B::Open { .. } | B::Unbalanced { .. })) if shape.pinned && !shape.moving => Some(b.clone()),
+        _ => None,
+    };
+    #[cfg(test)]
+    PINNED_FLUX_FINDING.with(|f| *f.borrow_mut() = Some(refused.clone()));
+    let Some(b) = refused else {
+        return Ok(());
+    };
+    let Some(value) = b.value() else {
+        return Ok(());
+    };
+    let note = match &b {
+        B::Open { patch, .. } => format!(
+            "no patch of this mesh fixes the pressure, so the flux through {patch} is whatever the \
+             momentum predictor makes it and nothing balances it against the rest of the boundary: \
+             the low-Mach constraint has no solution (SPEC-LIT §25.2, §5.5), and the solver removes \
+             the difference every step as a uniform source in every cell, so mass is made or lost; \
+             -sealed does not help, because the sealed p0 equation as built assumes no boundary flux \
+             (Phi_b = 0); give {patch} a fixedValue pressure (an outlet), or a velocity condition \
+             that fixes or closes its flux"
+        ),
+        _ => "no patch of this mesh fixes the pressure, so the volume the velocity conditions put in \
+              cannot leave it: the low-Mach constraint has no solution (SPEC-LIT §25.2), and the \
+              solver removes it every step as a uniform sink, so the mass it carries is lost; -sealed \
+              does not help, because the sealed p0 equation as built assumes no boundary flux \
+              (Phi_b = 0); give the pressure a fixedValue patch, or balance the prescribed inflow \
+              and outflow"
+            .to_string(),
+    };
+    ofgpu::io::contract::unsupported_note(
+        "patches (no pressure boundary)",
+        &value,
+        &["a fixedValue pressure patch (an outlet)"],
+        &note,
+        "the run as before (the boundary imbalance removed as a uniform source every step)",
+        (),
+    )
+}
+
 /// SPEC-LIT §13.4 on the one algorithm entry this driver cannot honour.
 ///
 /// `ofgpu-lowmach` advances energy and the momentum/pressure system ONCE
@@ -2263,6 +2549,14 @@ fn run(o: &Options) -> Result<RunEnd> {
     // `ofgpu-buoyant`'s adoption of the same registry is the pattern this
     // follows: nothing below this line names a concrete model, so nothing
     // below it has to pin the case to k-epsilon to reach `epsilon` directly.
+    //
+    // SPEC-LIT §13.4 (D17-U03 D1, docs/17 A141): the run mode is settled
+    // BEFORE the model is selected, so the steady LES/DES guards, the built
+    // model and `lowmach_controls` all see the scheme this run integrates
+    // with - a steadyState case run with `-endTime` once advanced its flow
+    // and energy with Euler and its turbulence steady.
+    let transient = o.end_time > 0.0;
+    reconcile_run_mode(&mut cc, transient)?;
     let mut selection = select_turbulence_model(&cc)?;
     // "epsilon" for k-epsilon, "omega" for k-omega/SST, `None` for laminar
     // and LES, which solve no `k` equation and have no `0/` dissipation
@@ -2271,8 +2565,10 @@ fn run(o: &Options) -> Result<RunEnd> {
 
     let (fields, lowered) = load_initial_fields(&o.case_path, &hm, &selection)?;
     // SPEC-LIT §56.7 (T20-TRB-02a D6): SpalartAllmaras has no `k`, so a
-    // k-based nut wall function would keep the first cell's nu_t on the wall.
-    if selection.model == RasModel::SpalartAllmaras {
+    // k-based nut wall function would keep the first cell's nu_t on the wall;
+    // the same holds for its SA-background hybrid, HybridSa (D17-U01b,
+    // docs/17 B66, C117).
+    if matches!(selection.model, RasModel::SpalartAllmaras | RasModel::HybridSa) {
         let source = if lowered.is_some() {
             "ofgpu-lowmach: patches[] nut".to_string()
         } else {
@@ -2306,7 +2602,6 @@ fn run(o: &Options) -> Result<RunEnd> {
     // same check, and the one that forgot it would run a case whose entries
     // it had silently dropped.
 
-    let transient = o.end_time > 0.0;
     let dt: Scalar = if transient { o.delta_t as Scalar } else { 1.0 };
 
     // ---- ONE time step, for every equation ------------------------------
@@ -2491,7 +2786,8 @@ fn run(o: &Options) -> Result<RunEnd> {
     let chem_case: Option<ofgpu::io::case_chem::LoweredChem> =
         lowered.as_ref().and_then(|l| l.chem.clone());
     if let Some(ch) = &chem_case {
-        let reserved: Vec<String> = RESERVED_OUTPUT_NAMES.iter().map(|s| (*s).to_string()).collect();
+        // SPEC-LIT §133.11 (D17-U03 D3): the one list both routes reserve.
+        let reserved = reserved_species_names();
         lowmach_chem::refuse_settings(
             ch,
             &lowmach_chem::RunShape {
@@ -2514,10 +2810,10 @@ fn run(o: &Options) -> Result<RunEnd> {
             Some(mx) => {
                 let base = o.case_path.parent().unwrap_or_else(|| Path::new("."));
                 let masses = mx.molar_masses(base)?;
-                let mut reserved: Vec<String> = RESERVED_OUTPUT_NAMES.iter().map(|s| (*s).to_string()).collect();
                 // SPEC-LIT §133.15: the members share the checkpoint's
-                // namespace with U, p, phi, T and the turbulence fields.
-                reserved.extend(["G".to_string(), "qr".to_string(), "phi".to_string()]);
+                // namespace with U, p, phi, T and the turbulence fields
+                // (D17-U03 D3: the reacting route's list too).
+                let reserved = reserved_species_names();
                 lowmach_mix::refuse_settings(
                     &mx,
                     &lowmach_mix::MixRunShape {
@@ -2705,6 +3001,8 @@ fn run(o: &Options) -> Result<RunEnd> {
         gpu.write(&mut s.p_mut().f, &from_restart_scalars(&p.internal))?;
     }
     s.initialise(&gpu)?;
+    // SPEC-LIT §8.5 (D17-U01a, R-U2)
+    PressureReference::read(&cc.fv_solution)?.refuse_unhonoured(s.pressure_is_pinned(), s.reference_cell(), "p")?;
     if let Some(rd) = &restart_data {
         // `initialise` re-derives every boundary cell generically, which
         // assumes a cold start - see `ofgpu-buoyant`'s identical fix. The
@@ -2726,6 +3024,48 @@ fn run(o: &Options) -> Result<RunEnd> {
     } else {
         seed_phi_from_u(&gpu, &mesh, &mut s, &hm)?;
     }
+    // SPEC-LIT §25.2 (D17-U03 D2, R-O1 / W-O1): `pressure_is_pinned` is
+    // final here - initialise has read p's boundary kinds, and a restart
+    // overwrites values, never kinds.
+    //
+    // T18-CHEM-02 D9: R-O2 first (every run mode; the setup boundary values,
+    // read only on a pinned, non-moving mesh), then R-O1 with D1's channels,
+    // read only on the transient open pinned path, then W-O1.
+    let pinned = s.pressure_is_pinned();
+    let moving = lowered.as_ref().is_some_and(|l| l.motion.is_some()) || o.rigid_body.is_some();
+    refuse_unbalanced_pinned_flux(&FluxShape {
+        pinned,
+        moving,
+        boundary: if pinned && !moving { Some(ofgpu::simple::pinned_boundary(&gpu, &hm, s.u())?) } else { None },
+    })?;
+    let mut open_shape = OpenDomainShape {
+        transient,
+        sealed: o.sealed,
+        pinned,
+        heater_power: o.heater_power,
+        reacting: chem_case.is_some(),
+        dust: dust_case.is_some(),
+        ..OpenDomainShape::default()
+    };
+    if transient && !o.sealed && pinned {
+        open_shape.t_patch = t_heat_patch(&fields.t, &hm)?;
+        open_shape.radiation = match lowered.as_ref() {
+            Some(l) => l.radiation.is_some(),
+            None => ofgpu::io::case_rad::read_radiation_dir(&o.case_path)?.is_some(),
+        };
+        open_shape.parcels = parcels_case.is_some();
+        open_shape.species_sources = mix_case.as_ref().map_or(0, |(mx, _)| mx.sources.len());
+        // The thermostat is built further down, from the same `sources[]`
+        // (or `constant/fvSources`), where every `T` entry must be one.
+        let is_thermostat = |sp: &ofgpu::sources::SourceSpec| {
+            sp.field == "T" && matches!(sp.term, Some(ofgpu::sources::SourceTerm::Thermostat { .. }))
+        };
+        open_shape.thermostat = match lowered.as_ref() {
+            Some(l) => l.sources.iter().any(is_thermostat),
+            None => ofgpu::sources::read_sources(&o.case_path)?.iter().any(is_thermostat),
+        };
+    }
+    refuse_unposed_open_domain(&open_shape)?;
 
     // SPEC-LIT 105.12: the case's moving mesh, attached once U, p and phi are seated.
     let motion: Option<MeshMotion> = match lowered.as_ref() {
@@ -3328,6 +3668,37 @@ fn run(o: &Options) -> Result<RunEnd> {
                          meaningful",
                         spec.name
                     )));
+                }
+                // SPEC-LIT §35.1 (T20-THM-01): the gain below is the one
+                // gas's `rho(T_target) cp`, while the dust route's energy
+                // equation carries `dust.cp` and the BML density (§155,
+                // §157) and the mixture and reacting routes' (a cloud's
+                // included) the mixture's `rho cp` (§133.13, §133.11), so
+                // the stated `tau` would not be honoured: refused by name,
+                // `-permissive` keeping today's gain. A dust case is named
+                // first, as the brief's ADDENDUM 1 asks.
+                if dust_case.is_some() {
+                    ofgpu::io::contract::unsupported_note::<()>(
+                        &format!("source \"{}\" (a thermostat in a dust case)", spec.name),
+                        "thermostat",
+                        &[],
+                        "SPEC-LIT 35.1: the thermostat's gain is rho(T_target) cp of the case's one gas, while a dust case's energy \
+                         equation carries dust.cp and the burned/unburned density of dust.Wu and dust.Wb (SPEC-LIT 155, 157), so the \
+                         mean temperature would relax in tau x (rho cp)_dust / (rho(T_target) cp), not in the stated tau",
+                        "the one-gas gain rho(T_target) cp (the mean temperature then relaxes in a time other than tau)",
+                        (),
+                    )?;
+                } else if mix_case.is_some() || chem_case.is_some() {
+                    ofgpu::io::contract::unsupported_note::<()>(
+                        &format!("source \"{}\" (a thermostat in a species case)", spec.name),
+                        "thermostat",
+                        &[],
+                        "SPEC-LIT 35.1: the thermostat's gain is rho(T_target) cp of the case's one gas, while this case's energy \
+                         equation carries the mixture's rho cp (SPEC-LIT 133.13, 133.11), so the mean temperature would relax in \
+                         tau x (rho cp)_mixture / (rho(T_target) cp), not in the stated tau",
+                        "the one-gas gain rho(T_target) cp (the mean temperature then relaxes in a time other than tau)",
+                        (),
+                    )?;
                 }
                 let tau = match tau {
                     Some(t) => t,
@@ -6112,6 +6483,83 @@ mod lowmach_tests {
             .expect("lowmach_controls on a valid case")
     }
 
+    /// SPEC-LIT §34.1 (D17-U12 T2): the knob case's three-cell z extent,
+    /// written as a polyMesh and read back through `mesh.kind "polymesh"`
+    /// with `sideLo`/`sideHi` given `"kind": "empty"` (the cartesian route
+    /// already refuses an empty slot on a multi-cell axis at lowering), is
+    /// refused by name at the loader; `-permissive` loads it as declared.
+    #[test]
+    fn a_driver_refuses_a_multilayer_empty_mesh_by_name() {
+        let k = Knobs::default();
+        let (dir, _, lowered) = lower_knobs(&k, "u12_t2");
+        assert_eq!(lowered.block.z.n, 3, "the knob case is three cells in z");
+        let raw = lowered.build_raw_mesh().expect("the raw mesh");
+        ofgpu::io::polymesh::write_poly_mesh_raw(&dir.with_file_name("mesh").join("constant/polyMesh"), &raw)
+            .expect("the polyMesh writes");
+        let mesh_dir = dir.with_file_name("mesh").display().to_string().replace('\\', "/");
+        let text = knob_case_text(&k);
+        let cart = text.find("\"mesh\": {").expect("the mesh block");
+        let end = cart + text[cart..].find("\n  },").expect("the mesh block's end") + 4;
+        let text = format!(
+            "{}\"mesh\": {{ \"kind\": \"polymesh\", \"path\": \"{mesh_dir}\" }}{}",
+            &text[..cart],
+            &text[end..]
+        );
+        let side = text.find("\"match\": \"side.*\", \"kind\": \"wall\",").expect("the side rule");
+        let side_end = side + text[side..].find("\n    },").expect("the side rule's end");
+        let text = format!("{}\"match\": \"side.*\", \"kind\": \"empty\"{}", &text[..side], &text[side_end..]);
+        let case = dir.with_file_name("case_u12_empty.jsonc");
+        std::fs::write(&case, text).expect("write the case");
+
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
+        let e = common::load_case_with(&case, true).err().expect("a three-layer empty mesh must be refused");
+        assert!(matches!(e, Error::Refused(_)), "a refusal is its own variant: {e}");
+        let m = e.to_string();
+        for needle in ["sideLo, sideHi (type empty)", "SPEC-LIT §34.1", "+-phi/dz", "has 1 empty face(s)"] {
+            assert!(m.contains(needle), "{needle:?} not in {m}");
+        }
+        ofgpu::io::contract::set_permissive(true);
+        let loaded = common::load_case_with(&case, true);
+        ofgpu::io::contract::set_permissive(false);
+        let (hm, _, _) = loaded.expect("-permissive loads the patch as declared");
+        assert_eq!(hm.n_cells, 150);
+    }
+
+    /// SPEC-LIT §34.1 (D17-U12 T3): every shipped case with an `empty` patch
+    /// is one cell thick across it - each JSONC case lowered (the cht case
+    /// through its own lowering, region by region), and every mesh passes
+    /// `check_empty_directions`. `turekHron/{cfd1,fsi1}.jsonc` are skeletons
+    /// no driver reads (their header), in a format no reader takes yet, with
+    /// a mesh that is not shipped, so they are not here; neither is a polyMesh
+    /// under `cases/`, which is generated (.gitignore), not shipped.
+    #[test]
+    fn every_shipped_case_with_an_empty_patch_is_one_cell_thick() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cases");
+        let check = |what: &str, hm: &HostMesh| {
+            assert!(hm.patches.iter().any(|p| p.kind == ofgpu::PatchKind::Empty), "{what}: no empty patch");
+            assert_eq!(ofgpu::mesh::check_empty_directions(hm), Ok(()), "{what}");
+        };
+        for f in [
+            "channelDns180.jsonc", "channelDns395.jsonc", "channelDns590.jsonc",
+            "channelPeriodicFluxLowRe.jsonc", "channelPeriodicFluxWF.jsonc", "flatPlateLaminar.jsonc",
+            "t3aPlateGamma.jsonc", "t3aPlateLM.jsonc", "zpgPlateSA.jsonc", "zpgPlateSST.jsonc",
+        ] {
+            let l = read_case_jsonc(&root.join(f)).and_then(|c| c.lower()).unwrap_or_else(|e| panic!("{f}: {e}"));
+            check(f, &l.build_host_mesh().unwrap_or_else(|e| panic!("{f}: {e}")));
+        }
+        let cht = root.join("kaminskiPrakash.cht.jsonc");
+        let low = ofgpu::io::case_cht::read_cht_case(&cht)
+            .and_then(|c| c.lower_in(cht.parent()))
+            .expect("kaminskiPrakash.cht.jsonc lowers");
+        let empties: Vec<&HostMesh> =
+            low.meshes.iter().filter(|m| m.patches.iter().any(|p| p.kind == ofgpu::PatchKind::Empty)).collect();
+        assert!(!empties.is_empty(), "kaminskiPrakash: no region has an empty patch");
+        for hm in empties {
+            check("kaminskiPrakash.cht.jsonc", hm);
+        }
+    }
+
     // ----------------------------------------------------------------------
     //  Layer 1: each setting reaches the struct the solver is constructed
     //  from, by ITS OWN name
@@ -6313,6 +6761,9 @@ mod lowmach_tests {
             ..Knobs::default()
         };
         let (path, cc, lowered) = lower_knobs(&k, "outer");
+        // T18-CHEM-02: a strict refusal holds the -permissive guard.
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
         let e = lowmach_controls(&path, &cc, Some(&lowered), true, 0.001)
             .expect_err("nOuterCorrectors > 1 must be refused");
         let msg = format!("{e}");
@@ -8874,9 +9325,15 @@ mod lowmach_tests {
         std::fs::write(&path, &buoyant).expect("write case");
         let o = parse(&argv(&[path.to_string_lossy().as_ref(), "-iters", "3", "-check", "100"]))
             .expect("parse");
-        let e = match run(&o) {
-            Ok(_) => panic!("a buoyant kOmega2006 case must be refused"),
-            Err(e) => e.to_string(),
+        // T18-CHEM-02: a strict refusal, so it holds the -permissive guard
+        // (the open-box tests set the process-wide flag for their runs).
+        let e = {
+            let _g = ofgpu::io::contract::permissive_test_guard();
+            ofgpu::io::contract::set_permissive(false);
+            match run(&o) {
+                Ok(_) => panic!("a buoyant kOmega2006 case must be refused"),
+                Err(e) => e.to_string(),
+            }
         };
         println!("T-B5 R1: {e}");
         assert!(e.contains("kOmega2006") && e.contains("143.4") && e.contains("kOmegaSST"), "{e}");
@@ -8959,6 +9416,88 @@ mod lowmach_tests {
             Ok(_) => panic!("{tag}: the case must be refused"),
             Err(e) => e.to_string(),
         }
+    }
+
+    /// T-B5's case (D17-U01b): the knob duct as a SpalartAllmarasDDES hybrid under `"kind": "LES"` with the
+    /// standard wall treatment, Euler under PIMPLE, `div(phi,U)` Gauss linear, gravity 0.
+    const U01B_HYBRID_SA_DUCT: &str = r#"{
+  "name": "u01HybridSa",
+  "mesh": {
+    "kind": "cartesian",
+    "bounds": { "min": [0.0, 0.0, 0.0], "max": [0.4, 0.05, 0.05] },
+    "cells":  [10, 5, 3],
+    "boundaries": {
+      "xmin": "inlet", "xmax": "outlet",
+      "ymin": "wallLo", "ymax": "wallHi",
+      "zmin": "sideLo", "zmax": "sideHi"
+    }
+  },
+  "physics": {
+    "gravity": [0, 0, 0],
+    "fluid": { "nu": 1.5e-5, "Pr": 0.71, "Prt": 0.85, "TRef": 293.15 },
+    "buoyancy": "densityRatio"
+  },
+  "turbulence": {
+    "kind": "LES",
+    "model": "SpalartAllmarasDDES",
+    "wallFunctions": { "kappa": 0.41, "E": 9.8 },
+    "wallTreatment": "standard"
+  },
+  "patches": [
+    { "match": "inlet", "kind": "inlet",
+      "U": { "type": "fixedValue", "value": [3.0, 0, 0] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "fixedValue", "value": 293.15 },
+      "nuTilda": { "type": "fixedValue", "value": 4.5e-5 },
+      "nut": { "type": "calculated", "value": 0 } },
+    { "match": "outlet", "kind": "open",
+      "U": { "type": "inletOutlet", "inletValue": [0, 0, 0] },
+      "p": { "type": "fixedValue", "value": 0.0 },
+      "T": { "type": "inletOutlet", "inletValue": 293.15 },
+      "nuTilda": { "type": "zeroGradient" },
+      "nut": { "type": "calculated", "value": 0 } },
+    { "match": "side.*", "kind": "wall",
+      "U": { "type": "fixedValue", "value": [0, 0, 0] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "zeroGradient" } },
+    { "match": "wall.*", "kind": "wall",
+      "U": { "type": "fixedValue", "value": [0, 0, 0] },
+      "p": { "type": "zeroGradient" },
+      "T": { "type": "fixedValue", "value": 373.15 } }
+  ],
+  "initial": { "U": [3.0, 0, 0], "T": 293.15, "p": 0.0, "nuTilda": 4.5e-5, "nut": 0.0 },
+  "numerics": {
+    "algorithm": { "kind": "PIMPLE" },
+    "ddt": "Euler",
+    "div": { "default": "Gauss upwind", "div(phi,U)": "Gauss linear", "div(phi,T)": "bounded Gauss upwind",
+             "div(phi,nuTilda)": "bounded Gauss upwind" },
+    "grad": "Gauss linear",
+    "laplacian": { "snGrad": "corrected", "nonOrthogonalCorrectors": 0 },
+    "relaxation": { "U": 0.7, "p": 0.3, "T": 0.7 },
+    "solvers": [
+      { "match": "p", "solver": "PBiCGStab", "preconditioner": "DIC", "tolerance": 1e-9, "relTol": 0.01, "maxIter": 500 },
+      { "match": "U|T|nuTilda", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-9, "relTol": 0.0, "maxIter": 200 }
+    ]
+  },
+  "run": { "endTime": 0.002, "deltaT": 0.001 }
+}
+"#;
+
+    /// T-B5 (D17-U01b, SPEC-LIT 56.7, docs/17 C117): the JSONC lowering gives the hybrid the RAS nut rows, so its
+    /// standard walls are `nutkWallFunction`, which A154's refusal now names under the SA-background hybrid; the
+    /// `"lowRe"` variant runs.
+    #[test]
+    fn a_jsonc_hybrid_sa_with_a_k_based_nut_wall_is_refused() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let e = refusal_of(U01B_HYBRID_SA_DUCT, "u01b_b5_standard");
+        for needle in ["nutkWallFunction", "SpalartAllmaras", "nutLowReWallFunction"] {
+            assert!(e.contains(needle), "{needle}: {e}");
+        }
+        let lowre = U01B_HYBRID_SA_DUCT.replace(r#""wallTreatment": "standard""#, r#""wallTreatment": "lowRe""#);
+        assert_ne!(lowre, U01B_HYBRID_SA_DUCT);
+        run_case_text(&lowre, "u01b_b5_lowre", &["-endTime", "0.002", "-deltaT", "0.001"]);
     }
 
     /// T-B9 (T20-TRB-04b, SPEC-LIT 162.5): a JSONC kEqn duct runs 3 steps
@@ -9260,5 +9799,478 @@ mod lowmach_tests {
                 );
             }
         }
+    }
+
+    // ----------------------------------------------------------------------
+    //  D17-U03: one scheme per run (A141), the unposed open domain (CHR-12b)
+    // ----------------------------------------------------------------------
+
+    /// The written files of `root`'s `time` directory only.
+    fn u03_time_dir(out: Vec<(String, Vec<u8>)>, time: &str) -> Vec<(String, Vec<u8>)> {
+        let prefix = format!("{time}/");
+        out.into_iter().filter(|(n, _)| n.starts_with(&prefix)).collect()
+    }
+
+    /// T1 (D17-U03 D1, docs/17 A141, SPEC-LIT §13.4): a steadyState knob case
+    /// run with `-endTime` is the case that states Euler - every file of the
+    /// end-time directory byte-identical. Both state their relaxation factors
+    /// (the knob case always does); the algorithm kind moves with the ddt
+    /// (SPEC-LIT §31.3 refuses PIMPLE on a steadyState case at lowering).
+    #[test]
+    fn a_steady_case_run_with_end_time_is_the_case_that_states_euler() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let args = ["-endTime", "2e-3", "-deltaT", "1e-3", "-check", "100"];
+        let (_, steady) = run_knobs_at(&Knobs::default(), "u03_t1_ss", &args);
+        let (_, euler) =
+            run_knobs_at(&Knobs { ddt: "Euler", algo_kind: "PIMPLE", ..Knobs::default() }, "u03_t1_eu", &args);
+        let (steady, euler) = (u03_time_dir(steady, "0.002"), u03_time_dir(euler, "0.002"));
+        assert!(!euler.is_empty(), "the Euler run wrote no 0.002/");
+        let names = |v: &[(String, Vec<u8>)]| v.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&steady), names(&euler), "the two runs wrote different files");
+        let differ: Vec<&str> = steady
+            .iter()
+            .zip(&euler)
+            .filter(|(a, b)| a.1 != b.1)
+            .map(|(a, _)| a.0.as_str())
+            .collect();
+        assert!(
+            differ.is_empty(),
+            "a steadyState case run with -endTime must be the Euler case; differing: {differ:?}"
+        );
+    }
+
+    /// T2 (D17-U03 D1, SPEC-LIT §30.2): a steadyState LES case run with
+    /// `-endTime` runs Euler (two steps); the steady LES guard once refused it
+    /// on the case's scheme. Without `-endTime` the same case keeps that
+    /// refusal. The fixture's PIMPLE becomes SIMPLE with its ddt (§31.3).
+    #[test]
+    fn a_steady_les_case_run_with_end_time_runs() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let euler = les_case_text("Smagorinsky", false);
+        let text = euler
+            .replace("\"ddt\": \"Euler\"", "\"ddt\": \"steadyState\"")
+            .replace("\"kind\": \"PIMPLE\"", "\"kind\": \"SIMPLE\"");
+        assert_ne!(text, euler, "the fixture must carry its ddt");
+        let (_, end) = run_case_text_end(
+            &text,
+            "u03_t2_end",
+            &["-endTime", "2e-3", "-deltaT", "1e-3", "-check", "100"],
+        );
+        assert_eq!(end.steps, 2, "two Euler steps");
+        assert!(end.transient);
+
+        let path = scratch_dir("u03_t2_steady").join("case.jsonc");
+        std::fs::write(&path, &text).expect("write case");
+        let o = parse(&argv(&[path.to_string_lossy().as_ref(), "-iters", "2", "-check", "100"])).expect("parse");
+        let e = {
+            let _g = ofgpu::io::contract::permissive_test_guard();
+            ofgpu::io::contract::set_permissive(false);
+            match run(&o) {
+                Ok(_) => panic!("a steady LES without -endTime must stay refused"),
+                Err(e) => e.to_string(),
+            }
+        };
+        assert!(e.contains("ddtSchemes/default (under an LES model)"), "{e}");
+    }
+
+    /// T3 (D17-U03 D1, SPEC-LIT §13.4): `reconcile_run_mode` writes the run's
+    /// scheme into the turbulence controls; a steady run leaves the case's
+    /// steadyState alone; a transient case run steady gets `resolve_ddt`'s
+    /// §13.4 refusal, verbatim, and under `-permissive` its fallback with
+    /// `cc.turb` as before.
+    #[test]
+    fn reconcile_run_mode_writes_the_run_scheme_into_the_turbulence_controls() {
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
+
+        let (_, mut cc, _) = lower_knobs(&Knobs::default(), "u03_t3_a");
+        assert_eq!(cc.turb.ddt, DdtScheme::SteadyState);
+        assert_eq!(reconcile_run_mode(&mut cc, true).expect("promoted"), DdtScheme::Euler);
+        assert_eq!(cc.turb.ddt, DdtScheme::Euler);
+        assert!(!cc.turb.steady);
+
+        let (_, mut cc, _) = lower_knobs(&Knobs::default(), "u03_t3_b");
+        assert_eq!(reconcile_run_mode(&mut cc, false).expect("steady"), DdtScheme::SteadyState);
+        assert_eq!(cc.turb.ddt, DdtScheme::SteadyState);
+        assert!(cc.turb.steady);
+
+        let k = Knobs { ddt: "Euler", algo_kind: "PIMPLE", ..Knobs::default() };
+        let (_, mut cc, _) = lower_knobs(&k, "u03_t3_c");
+        let want = resolve_ddt(&cc, false).expect_err("§13.4").to_string();
+        let got = reconcile_run_mode(&mut cc, false).expect_err("Euler with no -endTime").to_string();
+        assert_eq!(got, want);
+        assert!(got.contains("ddtSchemes/default (numerics.ddt)") && got.contains("-endTime"), "{got}");
+        assert_eq!(cc.turb.ddt, DdtScheme::Euler, "a refusal changes nothing");
+        // -permissive: the steadyState fallback, and `cc.turb` as before.
+        ofgpu::io::contract::set_permissive(true);
+        let got = reconcile_run_mode(&mut cc, false);
+        ofgpu::io::contract::set_permissive(false);
+        assert_eq!(got.expect("-permissive"), DdtScheme::SteadyState);
+        assert_eq!(cc.turb.ddt, DdtScheme::Euler, "-permissive keeps the turbulence's scheme");
+        assert!(!cc.turb.steady);
+    }
+
+    /// The knob box (0.4 x 0.05 x 0.05 m) transient under Euler/PIMPLE with
+    /// every patch a still `wall`: zero-gradient `p` (so the pressure is
+    /// pinned) and adiabatic `T`, at rest.
+    fn u03_closed_box_text() -> String {
+        let base = knob_case_text(&Knobs { ddt: "Euler", algo_kind: "PIMPLE", ..Knobs::default() });
+        let (head, rest) = base.split_once("  \"patches\": [").expect("the knob case's patches");
+        let (_, tail) = rest.split_once("  \"initial\": {").expect("the knob case's initial block");
+        let text = format!(
+            "{head}  \"patches\": [\n    {{\n      \"match\": \".*\", \"kind\": \"wall\",\n      \
+             \"U\": {{ \"type\": \"fixedValue\", \"value\": [0, 0, 0] }},\n      \
+             \"p\": {{ \"type\": \"zeroGradient\" }},\n      \
+             \"T\": {{ \"type\": \"zeroGradient\" }}\n    }}\n  ],\n  \"initial\": {{{tail}"
+        );
+        text.replace("\"U\": [3.0, 0, 0], \"T\"", "\"U\": [0, 0, 0], \"T\"")
+    }
+
+    /// Run `text` with `args` and hand back how it ended and the verdict
+    /// `refuse_unposed_open_domain` reached on this thread.
+    fn u03_run(text: &str, tag: &str, args: &[&str]) -> (Result<RunEnd>, Option<OpenDomainFinding>) {
+        let path = scratch_dir(tag).join("case.jsonc");
+        std::fs::write(&path, text).expect("write case");
+        let mut a = vec![path.to_string_lossy().to_string()];
+        a.extend(args.iter().map(|s| (*s).to_string()));
+        let a: Vec<&str> = a.iter().map(String::as_str).collect();
+        OPEN_DOMAIN_FINDING.with(|f| *f.borrow_mut() = None);
+        let end = parse(&argv(&a)).and_then(|o| run(&o));
+        (end, OPEN_DOMAIN_FINDING.with(|f| f.borrow().clone()))
+    }
+
+    /// T4 (D17-U03 D2, D bullet CHR-12b, SPEC-LIT §25.2): the closed knob box
+    /// run open and transient with a heater is refused by name (R-O1); with
+    /// `-sealed` it runs and `p0` rises at `(γ−1)P/V` = 400 Pa/s; under
+    /// `-permissive` it runs as before; without a heater it runs with W-O1;
+    /// the knob case as shipped (an outlet) runs with neither.
+    #[test]
+    fn an_open_transient_closed_box_with_a_heat_source_is_refused() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
+        let closed = u03_closed_box_text();
+        let tr = ["-endTime", "2e-3", "-deltaT", "1e-3", "-check", "100"];
+        let with = |extra: &[&'static str]| tr.iter().chain(extra).copied().collect::<Vec<&str>>();
+
+        let (end, f) = u03_run(&closed, "u03_t4_heat", &with(&["-heaterPower", "1"]));
+        let e = end.expect_err("an open heated closed box must be refused");
+        assert!(matches!(e, Error::Refused(_)), "{e}");
+        let m = e.to_string();
+        println!("T4 R-O1: {m}");
+        for w in ["domain (-sealed not given)", "-sealed", "-heaterPower 1 W", "SPEC-LIT §25.2"] {
+            assert!(m.contains(w), "{w}: {m}");
+        }
+        assert_eq!(f, Some(OpenDomainFinding::Unposed("-heaterPower 1 W".to_string())));
+
+        // f64 only: in f32 the sealed closed knob box stops at step 0 on
+        // §93.6's Mach refusal (measured: M 4159.842 at cell 64), the
+        // SPEC-LIT 112.3 class; the 0.8 Pa rise would also sit at 1e-7 of p0.
+        #[cfg(not(feature = "single"))]
+        {
+            let (end, f) = u03_run(&closed, "u03_t4_sealed", &with(&["-heaterPower", "1", "-sealed"]));
+            let end = end.expect("the sealed heated box runs");
+            assert_eq!(f, Some(OpenDomainFinding::Posed));
+            let rate = (end.p0_end - 101_325.0) / end.t_end;
+            println!("T4 sealed: p0 {} Pa at t {} s, dp0/dt {rate} Pa/s (400 expected)", end.p0_end, end.t_end);
+            // SPEC-LIT §25.2's decisive test's own tolerance (energy.rs,
+            // sealed_box_p0_ramp_matches_the_analytic_rate): 1e-3 relative.
+            assert!((rate - 400.0).abs() < 1e-3 * 400.0, "dp0/dt {rate}");
+        }
+
+        ofgpu::io::contract::set_permissive(true);
+        let (end, f) = u03_run(&closed, "u03_t4_perm", &with(&["-heaterPower", "1", "-permissive"]));
+        ofgpu::io::contract::set_permissive(false);
+        end.expect("-permissive keeps the open run");
+        assert_eq!(f, Some(OpenDomainFinding::Unposed("-heaterPower 1 W".to_string())));
+
+        let (end, f) = u03_run(&closed, "u03_t4_cold", &tr);
+        end.expect("the closed box without a heat source runs");
+        assert_eq!(f, Some(OpenDomainFinding::Warn), "W-O1");
+
+        let shipped = knob_case_text(&Knobs { ddt: "Euler", algo_kind: "PIMPLE", ..Knobs::default() });
+        let (end, f) = u03_run(&shipped, "u03_t4_outlet", &with(&["-heaterPower", "1"]));
+        end.expect("the knob duct (an outlet) runs");
+        assert_eq!(f, Some(OpenDomainFinding::Posed));
+    }
+
+    /// U03's closed knob box with `wallLo`'s `T` a fixedValue 400 K (a rule
+    /// ahead of the catch-all: the first match wins), no heater.
+    fn chem02_hot_wall_box_text() -> String {
+        let closed = u03_closed_box_text();
+        let text = closed.replacen(
+            "  \"patches\": [\n",
+            "  \"patches\": [\n    {\n      \"match\": \"wallLo\", \"kind\": \"wall\",\n      \
+             \"U\": { \"type\": \"fixedValue\", \"value\": [0, 0, 0] },\n      \
+             \"p\": { \"type\": \"zeroGradient\" },\n      \
+             \"T\": { \"type\": \"fixedValue\", \"value\": 400 }\n    },\n",
+            1,
+        );
+        assert_ne!(text, closed, "the closed box's patches");
+        text
+    }
+
+    /// F1 (T18-CHEM-02 D1 (a), D2, SPEC-LIT §25.2): the closed knob box with
+    /// a heated wall, run open and transient, is refused by name (R-O1, the
+    /// `T` patch named); `-sealed` runs and `p0` rises; `-permissive` runs
+    /// on R-O1's permissive branch. Before CHEM-02 it ran with W-O1 only.
+    #[test]
+    fn an_open_transient_closed_box_with_a_heated_wall_is_refused() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
+        let hot = chem02_hot_wall_box_text();
+        let tr = ["-endTime", "2e-3", "-deltaT", "1e-3", "-check", "100"];
+        let with = |extra: &[&'static str]| tr.iter().chain(extra).copied().collect::<Vec<&str>>();
+        let item = "T boundary wallLo (fixedValue)".to_string();
+
+        let (end, f) = u03_run(&hot, "chem02_f1_open", &tr);
+        let e = end.expect_err("an open closed box with a heated wall must be refused");
+        assert!(matches!(e, Error::Refused(_)), "{e}");
+        let m = e.to_string();
+        println!("F1 R-O1: {m}");
+        for w in ["-sealed", "T boundary wallLo (fixedValue)", "SPEC-LIT §25.2", "adds heat or mass"] {
+            assert!(m.contains(w), "{w}: {m}");
+        }
+        assert_eq!(f, Some(OpenDomainFinding::Unposed(item.clone())));
+
+        let (end, f) = u03_run(&hot, "chem02_f1_sealed", &with(&["-sealed"]));
+        let end = end.expect("the sealed box with a heated wall runs");
+        assert_eq!(f, Some(OpenDomainFinding::Posed));
+        println!("F1 sealed: p0 {} Pa at t {} s", end.p0_end, end.t_end);
+        assert!(end.p0_end > 101_325.0, "the wall heats a sealed box: p0 {}", end.p0_end);
+
+        ofgpu::io::contract::set_permissive(true);
+        let (end, f) = u03_run(&hot, "chem02_f1_perm", &with(&["-permissive"]));
+        ofgpu::io::contract::set_permissive(false);
+        end.expect("-permissive keeps the open run");
+        assert_eq!(f, Some(OpenDomainFinding::Unposed(item)));
+    }
+
+    /// F2 (T18-CHEM-02 D1, section 4's order): each of D1's five channels
+    /// alone, on a transient open pinned shape, is refused naming its item;
+    /// all five name all five in order; sealed, steady or unpinned shapes
+    /// pass; a shape with none of them takes W-O1.
+    #[test]
+    fn refuse_unposed_open_domain_names_every_heat_channel() {
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
+        let open = OpenDomainShape { transient: true, pinned: true, ..OpenDomainShape::default() };
+        let rows: [(OpenDomainShape, &str); 5] = [
+            (
+                OpenDomainShape { t_patch: Some(("w".into(), "fixedValue".into())), ..open.clone() },
+                "T boundary w (fixedValue)",
+            ),
+            (OpenDomainShape { radiation: true, ..open.clone() }, "radiation block"),
+            (OpenDomainShape { parcels: true, ..open.clone() }, "parcels block"),
+            (OpenDomainShape { species_sources: 2, ..open.clone() }, "species.sources (2 entries)"),
+            (OpenDomainShape { thermostat: true, ..open.clone() }, "thermostat source"),
+        ];
+        for (shape, item) in &rows {
+            let e = refuse_unposed_open_domain(shape).expect_err(item).to_string();
+            assert!(e.contains(&format!("this case's {item} adds heat or mass")), "{item}: {e}");
+            assert!(e.contains("domain (-sealed not given)") && e.contains("SPEC-LIT §25.2"), "{e}");
+            for off in [
+                OpenDomainShape { sealed: true, ..shape.clone() },
+                OpenDomainShape { transient: false, ..shape.clone() },
+                OpenDomainShape { pinned: false, ..shape.clone() },
+            ] {
+                assert_eq!(classify_open_domain(&off), OpenDomainFinding::Posed, "{item}: {off:?}");
+                refuse_unposed_open_domain(&off).expect("posed");
+            }
+        }
+        let all = OpenDomainShape {
+            t_patch: Some(("w".into(), "fixedValue".into())),
+            radiation: true,
+            parcels: true,
+            species_sources: 2,
+            thermostat: true,
+            ..open.clone()
+        };
+        let want = rows.iter().map(|(_, i)| *i).collect::<Vec<_>>().join(", ");
+        assert_eq!(classify_open_domain(&all), OpenDomainFinding::Unposed(want.clone()));
+        let e = refuse_unposed_open_domain(&all).expect_err("all five").to_string();
+        assert!(e.contains(&want), "{e}");
+        // U03's three come first.
+        let u03 = OpenDomainShape { heater_power: 1.0, reacting: true, dust: true, ..all };
+        assert_eq!(
+            classify_open_domain(&u03),
+            OpenDomainFinding::Unposed(format!("-heaterPower 1 W, reacting chemistry block, dust block, {want}"))
+        );
+        assert_eq!(classify_open_domain(&open), OpenDomainFinding::Warn);
+        refuse_unposed_open_domain(&open).expect("W-O1 is a warning");
+    }
+
+    /// The knob case's outlet block, as `knob_case_text` writes it at the
+    /// default `t_amb`.
+    const KNOB_OUTLET: &str = "\"match\": \"outlet\", \"kind\": \"open\",\n      \
+        \"U\": { \"type\": \"inletOutlet\", \"inletValue\": [0, 0, 0] },\n      \
+        \"p\": { \"type\": \"fixedValue\", \"value\": 0.0 },\n      \
+        \"T\": { \"type\": \"inletOutlet\", \"inletValue\": 293.15 },\n      \
+        \"k\": { \"type\": \"zeroGradient\" },\n      \
+        \"epsilon\": { \"type\": \"zeroGradient\" },\n      \
+        \"nut\": { \"type\": \"calculated\", \"value\": 0 }";
+
+    /// The knob case (`k`) with its outlet block replaced by `outlet`.
+    fn chem02_knob_outlet(k: &Knobs, outlet: &str) -> String {
+        let base = knob_case_text(k);
+        assert!(base.contains(KNOB_OUTLET), "the knob case's outlet block");
+        base.replacen(KNOB_OUTLET, outlet, 1)
+    }
+
+    /// The outlet a still wall (`p` zeroGradient): pinned, with the inlet's
+    /// 3 x 0.05 x 0.05 = 7.5e-3 m3/s coming in and nowhere to go.
+    const WALL_OUTLET: &str = "\"match\": \"outlet\", \"kind\": \"wall\",\n      \
+        \"U\": { \"type\": \"fixedValue\", \"value\": [0, 0, 0] },\n      \
+        \"p\": { \"type\": \"zeroGradient\" },\n      \
+        \"T\": { \"type\": \"zeroGradient\" }";
+
+    /// Run `text` with `args`, handing back how it ended and the R-O2 and
+    /// R-O1 verdicts `run` reached on this thread.
+    fn chem02_run(
+        text: &str,
+        tag: &str,
+        args: &[&str],
+    ) -> (Result<RunEnd>, Option<Option<ofgpu::simple::PinnedBoundary>>, Option<OpenDomainFinding>) {
+        PINNED_FLUX_FINDING.with(|f| *f.borrow_mut() = None);
+        let (end, open) = u03_run(text, tag, args);
+        (end, PINNED_FLUX_FINDING.with(|f| f.borrow().clone()), open)
+    }
+
+    fn assert_ro2(end: Result<RunEnd>, words: &[&str]) {
+        let e = end.expect_err("R-O2 must refuse");
+        assert!(matches!(e, Error::Refused(_)), "{e}");
+        let m = e.to_string();
+        println!("F3 R-O2: {m}");
+        assert!(m.contains("patches (no pressure boundary)") && !m.contains("domain (-sealed not given)"), "{m}");
+        for w in words {
+            assert!(m.contains(w), "{w}: {m}");
+        }
+    }
+
+    /// F3 (T18-CHEM-02 D6-D9, D12): the knob case with its outlet a wall is
+    /// pinned with a net inflow - refused by R-O2 (not R-O1, though its
+    /// inlet's fixedValue T meets D2) transient open, `-sealed` and steady;
+    /// `-permissive` runs on both R-O2's and R-O1's permissive branches; the
+    /// outlet as a balancing fixedValue U runs `-sealed`; the outlet's `p`
+    /// alone made zeroGradient (U inletOutlet) is refused as Open.
+    #[test]
+    fn a_pinned_box_with_a_net_prescribed_inflow_is_refused() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
+        let tk = Knobs { ddt: "Euler", algo_kind: "PIMPLE", ..Knobs::default() };
+        let tr = ["-endTime", "2e-3", "-deltaT", "1e-3", "-check", "100"];
+        let with = |extra: &[&'static str]| tr.iter().chain(extra).copied().collect::<Vec<&str>>();
+        let unbalanced = ["a fixedValue pressure patch", "Phi_b = 0", "SPEC-LIT §25.2", "inlet", "net inflow"];
+
+        let closed_tr = chem02_knob_outlet(&tk, WALL_OUTLET);
+        let (end, f, o) = chem02_run(&closed_tr, "chem02_f3_a", &tr);
+        assert_ro2(end, &unbalanced);
+        assert!(matches!(f, Some(Some(ofgpu::simple::PinnedBoundary::Unbalanced { .. }))), "{f:?}");
+        assert_eq!(o, None, "R-O2 fires before R-O1 (D9)");
+
+        let (end, _, _) = chem02_run(&closed_tr, "chem02_f3_b", &with(&["-sealed"]));
+        assert_ro2(end, &unbalanced);
+
+        let closed_steady = chem02_knob_outlet(&Knobs::default(), WALL_OUTLET);
+        let (end, _, _) = chem02_run(&closed_steady, "chem02_f3_c", &["-iters", "3", "-check", "100"]);
+        assert_ro2(end, &unbalanced);
+
+        ofgpu::io::contract::set_permissive(true);
+        let (end, f, o) = chem02_run(&closed_tr, "chem02_f3_d", &with(&["-permissive"]));
+        ofgpu::io::contract::set_permissive(false);
+        end.expect("-permissive keeps the run");
+        assert!(matches!(f, Some(Some(ofgpu::simple::PinnedBoundary::Unbalanced { .. }))), "{f:?}");
+        assert!(matches!(o, Some(OpenDomainFinding::Unposed(_))), "D9: R-O1's own check after: {o:?}");
+
+        let balanced = chem02_knob_outlet(
+            &tk,
+            &KNOB_OUTLET
+                .replace("{ \"type\": \"inletOutlet\", \"inletValue\": [0, 0, 0] }", "{ \"type\": \"fixedValue\", \"value\": [3.0, 0, 0] }")
+                .replace("{ \"type\": \"fixedValue\", \"value\": 0.0 }", "{ \"type\": \"zeroGradient\" }"),
+        );
+        let (end, f, o) = chem02_run(&balanced, "chem02_f3_e", &with(&["-sealed"]));
+        end.expect("a balanced pinned duct runs -sealed");
+        assert_eq!(f, Some(None), "R-O2 lets it go");
+        assert_eq!(o, Some(OpenDomainFinding::Posed));
+
+        let zg = chem02_knob_outlet(
+            &tk,
+            &KNOB_OUTLET.replace("{ \"type\": \"fixedValue\", \"value\": 0.0 }", "{ \"type\": \"zeroGradient\" }"),
+        );
+        let (end, f, _) = chem02_run(&zg, "chem02_f3_f", &with(&["-sealed"]));
+        assert_ro2(end, &["outlet", "inletOutlet", "momentum predictor", "Phi_b = 0"]);
+        assert_eq!(
+            f,
+            Some(Some(ofgpu::simple::PinnedBoundary::Open { patch: "outlet".into(), kind: "inletOutlet" }))
+        );
+    }
+
+    /// F4 (T18-CHEM-02 D6-D8, D12, D13): R-O2's decision on its shape.
+    #[test]
+    fn refuse_unbalanced_pinned_flux_follows_d6_to_d8() {
+        use ofgpu::simple::{classify_pinned_boundary, PinnedBoundary as B};
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
+        // The 4³ generated plume: one inlet face (0, 0, 2), the whole +x
+        // outlet at the balancing 0.61 m/s times (1 + eps), the rest walls.
+        let hm = ofgpu::blockgen::build_case(ofgpu::blockgen::CaseKind::Plume, 4, 4, 4).expect("plume").0;
+        let classify = |eps: f64| {
+            let mut kinds = vec![BcKind::FixedValue as ofgpu::Label; hm.n_boundary_faces];
+            let mut ub = vec![ofgpu::Vec3::ZERO; hm.n_boundary_faces];
+            for p in &hm.patches {
+                let u = match p.name.as_str() {
+                    "inlet" => ofgpu::Vec3::new(0.0, 0.0, 2.0),
+                    "outlet" => ofgpu::Vec3::new((0.61 * (1.0 + eps)) as Scalar, 0.0, 0.0),
+                    _ => ofgpu::Vec3::ZERO,
+                };
+                for f in p.start..p.start + p.size {
+                    ub[f] = u;
+                    if p.kind == PatchKind::Empty {
+                        kinds[f] = BcKind::Empty as ofgpu::Label;
+                    }
+                }
+            }
+            classify_pinned_boundary(&hm, &kinds, &ub, &vec![false; hm.n_boundary_faces])
+        };
+        let shape = |b: B| FluxShape { pinned: true, moving: false, boundary: Some(b) };
+        let small = classify(1e-7);
+        assert!(matches!(small, B::Balanced { .. }), "|net|/scale 5e-8: {small:?}");
+        refuse_unbalanced_pinned_flux(&shape(small)).expect("balanced");
+        let big = classify(1e-5);
+        assert!(matches!(big, B::Unbalanced { .. }), "|net|/scale 5e-6: {big:?}");
+        let e = refuse_unbalanced_pinned_flux(&shape(big.clone())).expect_err("unbalanced").to_string();
+        assert!(e.contains("most of it through patch outlet") && e.contains("net outflow"), "{e}");
+        let inflow = B::Unbalanced { net: -2.0, gross: 2.0, scale: 2.0, patch: "inlet".into() };
+        let e = refuse_unbalanced_pinned_flux(&shape(inflow.clone())).expect_err("inflow").to_string();
+        for w in ["patches (no pressure boundary)", "net inflow", "inlet", "uniform sink", "SPEC-LIT §25.2"] {
+            assert!(e.contains(w), "{w}: {e}");
+        }
+        refuse_unbalanced_pinned_flux(&shape(B::Balanced { net: 0.0, gross: 0.0, scale: 0.0 })).expect("gross 0");
+        refuse_unbalanced_pinned_flux(&FluxShape { pinned: false, moving: false, boundary: None }).expect("not pinned");
+        refuse_unbalanced_pinned_flux(&FluxShape { pinned: false, moving: false, boundary: Some(inflow.clone()) })
+            .expect("not pinned, whatever the boundary");
+        refuse_unbalanced_pinned_flux(&FluxShape { pinned: true, moving: true, boundary: Some(inflow) })
+            .expect("moving");
+        let open = B::Open { patch: "outlet".into(), kind: "inletOutlet" };
+        let e = refuse_unbalanced_pinned_flux(&shape(open.clone())).expect_err("open").to_string();
+        for w in ["patch outlet: U inletOutlet", "momentum predictor", "SPEC-LIT §25.2, §5.5", "Phi_b = 0"] {
+            assert!(e.contains(w), "{w}: {e}");
+        }
+        refuse_unbalanced_pinned_flux(&FluxShape { pinned: true, moving: true, boundary: Some(open) })
+            .expect("open but moving");
+        refuse_unbalanced_pinned_flux(&shape(B::Adaptive { patch: "outlet".into(), kind: "matchedFlowRateOutletVelocity" }))
+            .expect("adaptive");
     }
 }

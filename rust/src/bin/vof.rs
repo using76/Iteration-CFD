@@ -84,7 +84,7 @@ use ofgpu::field_setup::{
     harvest_scalar_field, harvest_vector_field, setup_scalar_field, setup_scalar_field_with,
     setup_vector_field_with, validate_wall_rows, BcInputs, NutRoughness, PrghInputs, WallFaces,
 };
-use ofgpu::io::case::{find_start_time, format_time_name, LinearSolverKind};
+use ofgpu::io::case::{find_start_time, format_time_name, LinearSolverKind, PressureReference};
 use ofgpu::io::dict::FoamDict;
 use ofgpu::io::fields::{read_scalar_field, read_vector_field, RawScalarField};
 use ofgpu::io::polymesh::{build_host_mesh, read_poly_mesh};
@@ -377,6 +377,8 @@ fn run(o: &Options) -> Result<()> {
     // ---- mesh -------------------------------------------------------------
     let raw = read_poly_mesh(case)?;
     let hm = build_host_mesh(&raw)?;
+    // SPEC-LIT §34.1 (D17-U12 A2): an empty patch on a resolved direction.
+    common::refuse_multilayer_empty(&hm)?;
     hm.print_report();
     let m = GpuMesh::upload(&gpu, &hm)?;
     let mesh_hash = restart::mesh_hash(&hm);
@@ -797,6 +799,11 @@ fn run(o: &Options) -> Result<()> {
         vof.initialise_flux_from_velocity(&gpu)?;
     }
     vof.initialise(&gpu)?;
+    // SPEC-LIT §8.5 (D17-U01a, R-U2)
+    let fv_solution_path = case.join("system").join("fvSolution");
+    let fv_solution =
+        if fv_solution_path.exists() { FoamDict::read(&fv_solution_path)? } else { FoamDict::default() };
+    PressureReference::read(&fv_solution)?.refuse_unhonoured(vof.pressure_is_pinned(), vof.reference_cell(), "p_rgh")?;
 
     if let Some(rd) = &restart_data {
         // `initialise` re-derives every boundary cell generically
@@ -2466,5 +2473,67 @@ mod vof_tests {
         append_block(&ras, &lee());
         check("d", &ras, &[], &["phaseChangeModel", "RAS"]);
         check("e", &boiling_dam_break("leRe", &lee_block("350", "1e5", "1e9", "1e-4")), &[], &["rEvap", "deltaT"]);
+    }
+
+    /// T-A5 (D17-U01a, SPEC-LIT 8.5 and 20.5): the open dam break fixes p_rgh on its atmosphere, so a stated
+    /// reference is inert and accepted; the sealed copy pins p_rgh at cell 0, so `pRefCell 3` is refused, and so is
+    /// `pRefValue 0`, because the entry names p and p there is rho (g . x), not 0.
+    #[test]
+    fn a_pressure_reference_is_refused_only_where_p_rgh_is_pinned() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let edit = |case: &Path, file: &str, from: &str, to: &str| {
+            let p = case.join(file);
+            let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert!(text.contains(from), "{file} does not contain {from:?}");
+            std::fs::write(&p, text.replacen(from, to, 1)).expect("write the edited file");
+        };
+        let case_for = |tag: &str, sealed: bool, entries: &str| {
+            let case = dam_break(tag);
+            edit(
+                &case,
+                "system/fvSolution",
+                "    nNonOrthogonalCorrectors 0;\n",
+                &format!("    nNonOrthogonalCorrectors 0;\n{entries}"),
+            );
+            if sealed {
+                edit(
+                    &case,
+                    "0/p_rgh",
+                    "    atmosphere\n    {\n        type            fixedValue;\n        value           uniform 0;\n    }",
+                    "    atmosphere\n    {\n        type            zeroGradient;\n    }",
+                );
+                edit(
+                    &case,
+                    "0/U",
+                    "        type            pressureInletOutletVelocity;\n        value           uniform (0 0 0);",
+                    "        type            noSlip;",
+                );
+                edit(
+                    &case,
+                    "0/alpha.water",
+                    "        type            inletOutlet;\n        inletValue      uniform 0;\n        value           uniform 0;",
+                    "        type            zeroGradient;",
+                );
+            }
+            case
+        };
+        let go = |case: &Path| {
+            let c = case.to_string_lossy().to_string();
+            let o = parse(&argv(&[c.as_str(), "-endTime", "0.001", "-deltaT", "0.0005", "-noWrite"]))
+                .expect("the command line must parse");
+            run(&o).map(|_| ())
+        };
+        let stated = "    pRefCell 3;\n    pRefValue 1e5;\n";
+        go(&case_for("u01a_a5_open", false, stated)).expect("an unpinned run accepts the inert entries");
+        match go(&case_for("u01a_a5_sealed", true, stated)) {
+            Err(Error::Refused(m)) => assert!(m.contains("PIMPLE/pRefCell"), "{m}"),
+            other => panic!("sealed + pRefCell 3: expected Error::Refused, got {other:?}"),
+        }
+        match go(&case_for("u01a_a5_sealed0", true, "    pRefCell 0;\n    pRefValue 0;\n")) {
+            Err(Error::Refused(m)) => assert!(m.contains("PIMPLE/pRefValue") && m.contains("SPEC-LIT 20.5"), "{m}"),
+            other => panic!("sealed + pRefValue 0: expected Error::Refused, got {other:?}"),
+        }
     }
 }

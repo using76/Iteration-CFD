@@ -283,8 +283,8 @@ export const BINARIES: BinarySpec[] = [
   {
     name: 'ofgpu-plume',
     source: 'src/bin/plume.rs',
-    purpose: 'Buoyant plume solver: momentum, pressure, temperature and k-epsilon with buoyancy production, steady or transient.',
-    summary: 'Buoyant plume (U, p, T, k, epsilon) — OpenFOAM case directory.',
+    purpose: 'Frozen-flow plume: k-epsilon (kEpsilon, RNGkEpsilon, realizableKE) with buoyancy production and a transported temperature T on a fixed flux (phi from disk, else potential flow); U and p are not solved. Steady or transient.',
+    summary: 'Frozen-flow plume (k, epsilon, T; U held) — OpenFOAM case directory.',
     kind: 'solver',
     positionals: [{ name: 'caseDir', type: 'path', description: 'OpenFOAM case directory.' }],
     flags: [ITERS, FIXED_ITERS, CHECK, WRITE, NO_WRITE, GRAPH, END_TIME, DELTA_T, WRITE_INTERVAL, OUTER_ITERS, NO_POTENTIAL, INLET_PATCH, OUTLET_PATCH, PERMISSIVE],
@@ -305,8 +305,8 @@ export const BINARIES: BinarySpec[] = [
     positionals: [{ name: 'caseDir', type: 'path', description: 'OpenFOAM case directory.' }],
     flags: [
       ITERS, FIXED_ITERS, CHECK, WRITE, NO_WRITE, GRAPH, END_TIME, DELTA_T, WRITE_INTERVAL, OUTER_ITERS,
-      { name: '-nCorrectors', type: 'int', description: 'PISO/PIMPLE pressure correctors per outer iteration.' },
-      { name: '-backend', type: 'enum', values: ['auto', 'pbicgstab', 'fft', 'amgx'], default: 'auto', description: 'Pressure linear backend.' },
+      { name: '-nCorrectors', type: 'int', description: 'PIMPLE outer correctors per unit of work (default 2); overrides nOuterCorrectors.' },
+      { name: '-backend', type: 'enum', values: ['auto', 'pbicgstab', 'fft', 'amgx', 'gamg'], default: 'auto', description: 'Pressure linear backend.' },
       { name: '-probe', type: 'flag', description: 'Print per-layer probes.' },
       NO_POTENTIAL, INLET_PATCH, OUTLET_PATCH, OUTPUT_LIST, RESTART_WRITE, RESTART_FROM, PERMISSIVE,
     ],

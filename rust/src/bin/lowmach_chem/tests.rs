@@ -393,7 +393,7 @@ fn lowmach_reacting_case_equals_library() {
     let dt = f64::from(dt_s);
     let path = write_case("pair", &box_case(&chem_blocks(None), r#"{ "endTime": 2e-4, "deltaT": 1e-6 }"#));
     let end =
-        run_case(&path, &["-endTime", "2e-4", "-deltaT", "1e-6", "-check", "1000"]).expect("the reacting box runs");
+        crate::run_open_box_permissive(&path, &["-endTime", "2e-4", "-deltaT", "1e-6", "-check", "1000"]).expect("the reacting box runs");
     let out = final_dir(&path);
 
     // ---- the library path ------------------------------------------------
@@ -664,7 +664,7 @@ fn lowmach_reacting_refused_cell_is_named() {
         box_case(&chem_blocks(None), r#"{ "endTime": 1e-5, "deltaT": 1e-6 }"#)
             .replace(r#""T": 1400.0"#, r#""T": 150.0"#);
     let path = write_case("refused", &cold);
-    let err = run_case(&path, &["-endTime", "1e-5", "-deltaT", "1e-6"])
+    let err = crate::run_open_box_permissive(&path, &["-endTime", "1e-5", "-deltaT", "1e-6"])
         .expect_err("the cold box must be refused")
         .to_string();
     println!("  [133.11] cold box: run ended: {err}");
@@ -869,8 +869,8 @@ fn lowmach_reacting_composition_buoyancy_key() {
     };
 
     // (a) gravity zero: the key builds nothing.
-    let a0 = run_case(&write_case("cbk_a0", &base), &args).expect("the box runs (absent)");
-    let b0 = run_case(&write_case("cbk_b0", &keyed), &args).expect("the box runs (key true)");
+    let a0 = crate::run_open_box_permissive(&write_case("cbk_a0", &base), &args).expect("the box runs (absent)");
+    let b0 = crate::run_open_box_permissive(&write_case("cbk_b0", &keyed), &args).expect("the box runs (key true)");
     let (ra, rb) = (readouts(&a0), readouts(&b0));
     assert!(!ra.is_empty());
     assert_eq!(ra.len(), rb.len());
@@ -880,8 +880,8 @@ fn lowmach_reacting_composition_buoyancy_key() {
     }
 
     // (b) gravity along the box.
-    let a = run_case(&write_case("cbk_a", &gx(&base)), &args).expect("the box runs under gravity (absent)");
-    let b = run_case(&write_case("cbk_b", &gx(&keyed)), &args).expect("the box runs under gravity (key true)");
+    let a = crate::run_open_box_permissive(&write_case("cbk_a", &gx(&base)), &args).expect("the box runs under gravity (absent)");
+    let b = crate::run_open_box_permissive(&write_case("cbk_b", &gx(&keyed)), &args).expect("the box runs under gravity (key true)");
     let (pa, pb) = (field(&a, "p"), field(&b, "p"));
     let d = (pb[1] - pb[0]) - (pa[1] - pa[0]);
     let y0 = h2_air();
@@ -908,4 +908,180 @@ fn lowmach_reacting_composition_buoyancy_key() {
     }
     assert!(sign_ok, "(b) d {d:e} and e {e:e} differ in sign");
     assert!(size_ok, "(b) d {d:e} is not e {e:e} to 5 %");
+}
+
+// ==========================================================================
+//  the_reacting_route_reserves_what_the_mixture_route_reserves
+// ==========================================================================
+
+/// **SPEC-LIT 133.11, 133.15 (D17-U03 D3, docs/17 A158).** One reserved list
+/// for both species routes: [`crate::reserved_species_names`] is
+/// `RESERVED_OUTPUT_NAMES` then `G`, `qr`, `phi`, and the reacting route
+/// refuses a species named like the radiation fields or the flux before a
+/// field is set up (the 0-D box with `OH` renamed).
+#[test]
+fn the_reacting_route_reserves_what_the_mixture_route_reserves() {
+    let names = crate::reserved_species_names();
+    let mut want: Vec<String> = crate::RESERVED_OUTPUT_NAMES.iter().map(|s| (*s).to_string()).collect();
+    want.extend(["G", "qr", "phi"].map(String::from));
+    assert_eq!(names, want);
+    assert!(names.iter().any(|n| n == "kl"), "kl stays reserved");
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let base = box_case(&chem_blocks(None), r#"{ "endTime": 1e-5, "deltaT": 1e-6 }"#);
+    for n in ["G", "qr", "phi"] {
+        let text = base.replace("\"OH\"", &format!("\"{n}\""));
+        assert_ne!(text, base, "the box names OH");
+        let path = write_case(&format!("u03_t5_{n}"), &text);
+        let err = run_case(&path, &["-endTime", "1e-5", "-deltaT", "1e-6"])
+            .map(drop)
+            .expect_err("a species named like a written field must be refused")
+            .to_string();
+        println!("  [133.11] species {n}: {err}");
+        assert!(err.contains(&format!("\"{n}\" is also the name of a field this run writes")), "{n}: {err}");
+    }
+}
+
+// ==========================================================================
+//  SPEC-LIT §35.1 (T20-THM-01): a thermostat on the species, reacting,
+//  cloud and dust routes - the brief's probe box, shared by every module
+// ==========================================================================
+
+/// The thermostat box of T20-THM-01's probe: an open 4^3 box of 0.1 m,
+/// `xmax` an `open` outlet, walls elsewhere, at rest, `T` 340 K, a
+/// thermostat at 350 K with `tau` 0.02 s, Euler, 20 steps of 1e-3 s;
+/// `scalar` the solver entry the route's extra equations take (`Yi`, or
+/// `c` for a dust case), `tail` the blocks after `run` (with its leading
+/// comma; empty: the gas alone). Linear tolerance 1e-12 (1e-6 single).
+pub(crate) fn thermostat_box(scalar: &str, tail: &str) -> String {
+    let tol = if cfg!(feature = "single") { "1e-6" } else { "1e-12" };
+    let solver = |f: &str| {
+        let (s, pc) = if f == "p" { ("PCG", "DIC") } else { ("PBiCGStab", "diagonal") };
+        format!(r#"{{ "match": "{f}", "solver": "{s}", "preconditioner": "{pc}", "tolerance": {tol}, "relTol": 0.0, "maxIter": 1000 }}"#)
+    };
+    let solvers = ["p", "U", "T", scalar].map(solver).join(",\n      ");
+    format!(
+        r#"{{
+  "name": "thermostatBox",
+  "mesh": {{
+    "kind": "cartesian",
+    "bounds": {{ "min": [0, 0, 0], "max": [0.1, 0.1, 0.1] }},
+    "cells": [4, 4, 4],
+    "boundaries": {{ "xmin": "wallA", "xmax": "outlet", "ymin": "wallB", "ymax": "wallC", "zmin": "wallD", "zmax": "wallE" }}
+  }},
+  "physics": {{
+    "gravity": [0, 0, 0],
+    "fluid": {{ "nu": 1.5e-5, "Pr": 0.71, "Prt": 0.85, "TRef": 293.15 }},
+    "buoyancy": "densityRatio"
+  }},
+  "patches": [
+    {{ "match": "outlet", "kind": "open",
+      "U": {{ "type": "zeroGradient" }}, "p": {{ "type": "fixedValue", "value": 0.0 }},
+      "T": {{ "type": "inletOutlet", "inletValue": 340.0 }} }},
+    {{ "match": "wall.*", "kind": "wall",
+      "U": {{ "type": "fixedValue", "value": [0, 0, 0] }}, "p": {{ "type": "zeroGradient" }}, "T": {{ "type": "zeroGradient" }} }}
+  ],
+  "initial": {{ "U": [0, 0, 0], "T": 340.0, "p": 0.0 }},
+  "sources": [ {{ "type": "thermostat", "target": 350.0, "tau": 0.02 }} ],
+  "numerics": {{
+    "algorithm": {{ "kind": "PIMPLE", "correctors": 2 }},
+    "ddt": "Euler",
+    "div": {{ "default": "Gauss upwind", "div(phi,T)": "bounded Gauss upwind" }},
+    "grad": "Gauss linear",
+    "laplacian": {{ "snGrad": "corrected", "nonOrthogonalCorrectors": 0 }},
+    "relaxation": {{ "U": 1.0, "p": 1.0, "T": 1.0, "Yi": 1.0 }},
+    "solvers": [
+      {solvers}
+    ]
+  }},
+  "run": {{ "endTime": 0.02, "deltaT": 0.001 }}{tail}
+}}"#
+    )
+}
+
+/// Write `text` as `case.jsonc` in a fresh scratch dir, with copies of the
+/// named `cases/mech/` files under `mech/` (the box's chemistry block names
+/// them `mech/<file>`); its path.
+pub(crate) fn write_thermostat_box(tag: &str, text: &str, mech: &[&str]) -> PathBuf {
+    let dir = scratch_dir(tag);
+    if !mech.is_empty() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cases/mech");
+        std::fs::create_dir_all(dir.join("mech")).expect("mech dir");
+        for f in mech {
+            std::fs::copy(src.join(f), dir.join("mech").join(f))
+                .unwrap_or_else(|e| panic!("{f} does not copy out of cases/mech: {e}"));
+        }
+    }
+    let path = dir.join("case.jsonc");
+    std::fs::write(&path, text).expect("case");
+    path
+}
+
+/// The box run strictly (`permissive_test_guard` held, the flag off) with
+/// T20-THM-01's arguments: it must be refused, and the refusal must name
+/// the thermostat, `kind` ("species case" or "dust case"), SPEC-LIT 35.1
+/// and `-permissive`.
+pub(crate) fn assert_thermostat_refused(path: &Path, kind: &str) {
+    let _g = ofgpu::io::contract::permissive_test_guard();
+    ofgpu::io::contract::set_permissive(false);
+    let res = run_case(path, &["-endTime", "0.02", "-deltaT", "0.001", "-check", "100"]);
+    let err = match res {
+        Ok(end) => panic!(
+            "a thermostat in a {kind} must be refused: the run ran {} steps, T_end {}",
+            end.steps, end.t_mean
+        ),
+        Err(e) => e.to_string(),
+    };
+    for key in ["thermostat", kind, "35.1", "-permissive"] {
+        assert!(err.contains(key), "the refusal does not name {key:?}: {err}");
+    }
+    println!("  [35.1] refused: {err}");
+}
+
+/// The box run with `-permissive` (guard held, flag reset after), its final
+/// mean `T`, asserted within 5e-3 K of `host` (the brief's host model).
+pub(crate) fn permissive_thermostat_t(path: &Path, host: f64, what: &str) -> f64 {
+    let _g = ofgpu::io::contract::permissive_test_guard();
+    ofgpu::io::contract::set_permissive(true);
+    let res = run_case(path, &["-endTime", "0.02", "-deltaT", "0.001", "-check", "100", "-permissive"]);
+    ofgpu::io::contract::set_permissive(false);
+    thermostat_t_end(res, host, what)
+}
+
+/// The final mean `T` of a finished box run, within 5e-3 K of `host`.
+pub(crate) fn thermostat_t_end(res: Result<crate::RunEnd, Error>, host: f64, what: &str) -> f64 {
+    let end = res.unwrap_or_else(|e| panic!("{what}: the box must run: {e}"));
+    assert_eq!(end.steps, 20, "{what}: steps");
+    // The internal cells' arithmetic mean: every cell of the box is equal.
+    let mean = end.t_mean;
+    let err = (mean - host).abs();
+    println!("  [35.1] {what}: T_end {mean:.12} against the host's {host} (|diff| {err:.3e} K)");
+    assert!(err <= 5e-3, "{what}: T_end {mean} is {err:.3e} K from the host's {host}");
+    mean
+}
+
+/// **SPEC-LIT §35.1 (T20-THM-01 T2).** The brief's `chem` box - CH4-air
+/// products frozen at 340-350 K on the reacting route - with a thermostat
+/// is refused by name (before: it ran, tau_eff 21.182 ms against 20 ms).
+#[test]
+fn a_thermostat_in_a_reacting_case_is_refused() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let tail = r#",
+  "species": {
+    "names": ["CH4", "O2", "CO", "H2O", "CO2", "N2"],
+    "inert": "N2",
+    "transport": { "model": "lewis" },
+    "initial": { "CH4": 0.0, "O2": 0.0, "CO": 0.0, "H2O": 0.1239433974, "CO2": 0.1513916001 },
+    "patches": [ { "match": "outlet", "Y": {
+        "CH4": { "type": "inletOutlet", "inletValue": 0.0 }, "O2": { "type": "inletOutlet", "inletValue": 0.0 },
+        "CO": { "type": "inletOutlet", "inletValue": 0.0 }, "H2O": { "type": "inletOutlet", "inletValue": 0.1239433974 },
+        "CO2": { "type": "inletOutlet", "inletValue": 0.1513916001 } } } ]
+  },
+  "chemistry": { "mechanism": "mech/bfer2_phi1.ck", "thermo": "mech/tm4513_thermo.dat", "rtol": 1e-6, "atol": 1e-10 },
+  "combustion": { "model": "laminar" }"#;
+    let path = write_thermostat_box("thm_chem", &thermostat_box("Yi", tail), &["bfer2_phi1.ck", "tm4513_thermo.dat"]);
+    assert_thermostat_refused(&path, "species case");
 }

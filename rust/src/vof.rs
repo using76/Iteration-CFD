@@ -1566,6 +1566,10 @@ impl<'m> Vof<'m> {
     pub fn pressure_is_pinned(&self) -> bool {
         self.pinned
     }
+    /// The cell whose `p_rgh` is held at zero when the problem is pinned (SPEC-LIT §8.5).
+    pub fn reference_cell(&self) -> usize {
+        self.reference_cell
+    }
     /// SPEC-LIT 20.10: the p_rgh GAMG backend - `builds()`, `regathers()`,
     /// `build_secs()`, `regather_secs()`, `sizes()`, `summary()`,
     /// `run_controls()` - or `None` when the controls name no GAMG.

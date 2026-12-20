@@ -507,6 +507,23 @@ impl PressureBackend for PbicgstabBackend {
         // with the case's settings (SPEC-LIT 141.7); it used to be refused
         // here, naming AMGX.
         if self.wants_gamg() {
+            // R-S2 (T20-BUO-01a, SPEC-LIT 113.2, 141.7): `attach_gamg`
+            // starts with a host copy of the matrix, which a capture cannot
+            // hold; refused here, by name, before that copy.
+            if gpu.is_capturing() {
+                let what = if self.ctrl.solver == solver::LinearSolverKind::Gamg {
+                    "solver"
+                } else {
+                    "preconditioner"
+                };
+                return Err(Error::Config(format!(
+                    "PbicgstabBackend::solve was called inside a CUDA-graph capture with GAMG as \
+                     the {what}. The backend builds or re-checks the hierarchy from a host copy \
+                     of the matrix on every solve (SPEC-LIT 141.7), and a graph cannot record \
+                     that copy. Use preconditioner DILU for a captured solve - SPEC-LIT 113.2 \
+                     and SPEC-LIT 81.3"
+                )));
+            }
             self.attach_gamg(gpu, a)?;
         }
         let k = self
@@ -1792,5 +1809,59 @@ mod tests {
             assert_eq!(be.gamg_builds(), 0, "{kind:?}");
             assert!(be.gamg_sizes().is_none(), "{kind:?}");
         }
+    }
+
+    /// T-A3b (T20-BUO-01a, SPEC-LIT 113.2, 141.7): a GAMG request reads the
+    /// matrix back on every solve to build or re-check its hierarchy, so
+    /// inside a capture it is refused by name before that copy (R-S2); a
+    /// DILU backend still captures right after.
+    #[test]
+    fn a_gamg_request_is_refused_by_name_inside_a_capture() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+
+        let Some(sys) = build([6, 4, 3], Vec3::new(0.3, 0.3, 0.3), &[1], 7) else {
+            return;
+        };
+        let fixed = SolverControls {
+            max_iter: 5,
+            fixed_iters: true,
+            report_residuals: false,
+            ..SolverControls::default()
+        };
+        let msg = |what: &str| {
+            format!(
+                "PbicgstabBackend::solve was called inside a CUDA-graph capture with GAMG as the {what}. The backend builds or re-checks the hierarchy from a host copy of the matrix on every solve (SPEC-LIT 141.7), and a graph cannot record that copy. Use preconditioner DILU for a captured solve - SPEC-LIT 113.2 and SPEC-LIT 81.3"
+            )
+        };
+        for (solver_kind, precon, what) in [
+            (solver::LinearSolverKind::Gamg, solver::Preconditioner::Diagonal, "solver"),
+            (solver::LinearSolverKind::PBiCGStab, solver::Preconditioner::Gamg, "preconditioner"),
+        ] {
+            let mut be = PbicgstabBackend::new(SolverControls { solver: solver_kind, precon, ..fixed });
+            be.setup(&sys.gpu, &sys.hm, &sys.m, &sys.probe).expect("setup");
+            let mut psi: DevBuf<Scalar> = sys.gpu.zeros(sys.hm.n_cells).expect("psi");
+            be.solve(&sys.gpu, &mut psi, &sys.a, &sys.m).expect("a per-launch GAMG solve");
+            assert_eq!(be.gamg_builds(), 1, "{what}: a hierarchy is attached");
+            let err = sys
+                .gpu
+                .capture(|_| be.solve(&sys.gpu, &mut psi, &sys.a, &sys.m).map(|_| ()))
+                .err()
+                .expect("a GAMG solve inside a capture must be refused");
+            match err {
+                Error::Config(m) => assert_eq!(m, msg(what)),
+                other => panic!("{what}: expected Error::Config, got {other}"),
+            }
+        }
+
+        // Nothing left armed: a DILU backend captures on the same Gpu.
+        let mut be = PbicgstabBackend::new(SolverControls { precon: solver::Preconditioner::Dilu, ..fixed });
+        be.setup(&sys.gpu, &sys.hm, &sys.m, &sys.probe).expect("setup");
+        let mut psi: DevBuf<Scalar> = sys.gpu.zeros(sys.hm.n_cells).expect("psi");
+        let g = sys
+            .gpu
+            .capture(|_| be.solve(&sys.gpu, &mut psi, &sys.a, &sys.m).map(|_| ()))
+            .expect("a DILU capture after the refusals");
+        assert!(g.is_some(), "the DILU capture recorded nothing");
     }
 }

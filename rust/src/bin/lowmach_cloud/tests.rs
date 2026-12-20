@@ -36,9 +36,7 @@ use ofgpu::{Error, Gpu};
 
 use super::{refuse_settings, CloudRunShape};
 use crate::common::{load_case, load_case_vented};
-use crate::lowmach_chem::tests::{
-    run_case as chem_run_case, write_case as chem_write_case, NUMERICS,
-};
+use crate::lowmach_chem::tests::{write_case as chem_write_case, NUMERICS};
 use crate::lowmach_parcels::tests::evap_case;
 use ofgpu::io::case_chem::LoweredCombustion;
 
@@ -490,7 +488,7 @@ fn no_cloud_no_change() {
         r#""match": "p", "solver": "PCG""#,
     );
     let path = chem_write_case("b_no_cloud", &text);
-    let end = chem_run_case(
+    let end = crate::run_open_box_permissive(
         &path,
         &["-endTime", "0.025", "-deltaT", "1e-3", "-check", "1000"],
     )
@@ -1681,8 +1679,8 @@ fn dust_b_hot_kernel_ignites() {
         ),
     );
     let args = ["-endTime", "2e-4", "-deltaT", "1e-5", "-check", "1000"];
-    let end_off = run_case(&control, &args).expect("the control box runs");
-    let end_on = run_case(&kernel, &args).expect("the kernel box runs");
+    let end_off = crate::run_open_box_permissive(&control, &args).expect("the control box runs");
+    let end_on = crate::run_open_box_permissive(&kernel, &args).expect("the kernel box runs");
     assert_eq!(end_off.steps, 20, "20 steps asked, {} run", end_off.steps);
     assert_eq!(end_on.steps, 20, "20 steps asked, {} run", end_on.steps);
     println!("  [159.12] steps: control {}, kernel {}", end_off.steps, end_on.steps);
@@ -1828,8 +1826,8 @@ fn dust_b_kernel_seeds_hot() {
         ),
     );
     let args = ["-endTime", "1e-5", "-deltaT", "1e-5", "-check", "1000"];
-    let end_off = run_case(&control, &args).expect("the control box runs");
-    let end_on = run_case(&kernel, &args).expect("the kernel box runs");
+    let end_off = crate::run_open_box_permissive(&control, &args).expect("the control box runs");
+    let end_on = crate::run_open_box_permissive(&kernel, &args).expect("the kernel box runs");
     assert_eq!(end_off.steps, 1, "1 step asked, {} run", end_off.steps);
     assert_eq!(end_on.steps, 1, "1 step asked, {} run", end_on.steps);
     let ce_off = end_off
@@ -1909,7 +1907,7 @@ fn dust_b_igniter_heats_its_cells() {
     );
     let case = write_case("b_igniter_on", &kernel_case("", &cloud));
     let args = ["-endTime", "1e-4", "-deltaT", "1e-5", "-check", "1000"];
-    let end = run_case(&case, &args).expect("the igniter box runs");
+    let end = crate::run_open_box_permissive(&case, &args).expect("the igniter box runs");
     assert_eq!(end.steps, 10, "10 steps asked, {} run", end.steps);
     println!("  [159.12] steps: {}", end.steps);
     let ce = end
@@ -1979,7 +1977,7 @@ fn dust_b_igniter_refuses_an_empty_selection() {
          \"power\": 1e9, \"duration\": 4.5e-5 }}"
     );
     let case = write_case("b_igniter_empty", &kernel_case("", &cloud));
-    let e = run_case(&case, &["-endTime", "1e-4", "-deltaT", "1e-5", "-check", "1000"])
+    let e = crate::run_open_box_permissive(&case, &["-endTime", "1e-4", "-deltaT", "1e-5", "-check", "1000"])
         .expect_err("the empty selection refuses the run")
         .to_string();
     assert!(e.contains("dust.cloud.igniter"), "{e}");
@@ -2198,4 +2196,38 @@ fn dust_b_cloud_refuses_dom() {
     p1.radiation_p1 = true;
     refuse_settings(&p1).expect("a cloud beside P1 is the one coupling DST-18 runs");
     println!("  [159.13] P1 beside the cloud: taken");
+}
+
+/// **SPEC-LIT §35.1 (T20-THM-01 ADDENDUM 1, T7).** A thermostat in the
+/// brief's `cloud` box (an air-composition gas, 1e-6 kg/m3 of 1 um
+/// parcels) is refused through the reacting route's check, with the species
+/// text (before: it ran, tau_eff 19.969 ms against 20 ms).
+#[test]
+fn a_thermostat_in_a_cloud_case_is_refused() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    use crate::lowmach_chem::tests as thermo;
+    let tail = r#",
+  "species": {
+    "names": ["VOL", "O2", "H2O", "CO2", "N2"],
+    "inert": "N2",
+    "transport": { "model": "lewis", "Le": { "VOL": 2.0 } },
+    "initial": { "VOL": 0.0, "O2": 0.233, "H2O": 0.0, "CO2": 0.0 },
+    "patches": [ { "match": "outlet", "Y": {
+        "VOL": { "type": "inletOutlet", "inletValue": 0.0 }, "O2": { "type": "inletOutlet", "inletValue": 0.233 },
+        "H2O": { "type": "inletOutlet", "inletValue": 0.0 }, "CO2": { "type": "inletOutlet", "inletValue": 0.0 } } } ]
+  },
+  "chemistry": { "mechanism": "mech/volatile1.ck", "thermo": "mech/tm4513_thermo.dat", "rtol": 1e-6, "atol": 1e-10 },
+  "combustion": { "model": "laminar" },
+  "dust": { "cloud": {
+    "concentration": 1e-6, "diameter": 1e-6, "parcelsPerCell": 1,
+    "composition": { "moisture": 0.0, "volatile": 1.0, "char": 0.0, "ash": 0.0 },
+    "rhoP": 1500, "cpP": 1500, "emissivity": 0.9,
+    "devolatilisation": { "A": 1.5e7, "Ea": 7.4e4, "dH": 0.0 },
+    "igniter": { "point": [0.0375, 0.0375, 0.0375], "radius": 0.0021, "power": 1.0, "duration": 1e-6 }
+  } }"#;
+    let text = thermo::thermostat_box("Yi", tail);
+    let path = thermo::write_thermostat_box("thm_cloud", &text, &["volatile1.ck", "tm4513_thermo.dat"]);
+    thermo::assert_thermostat_refused(&path, "species case");
 }

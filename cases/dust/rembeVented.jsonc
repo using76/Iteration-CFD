@@ -21,7 +21,9 @@
 //     phi = 0.62, FSC with A = 0.4 and PrT = 0.28, the ignition's W0 and t0: the
 //     REMBE closed stage, cases/dust/rembeClosed.jsonc (H22's inputs; u' = 0.75 m/s
 //     and L = 0.1 m give k = 0.8438 m2/s2 and omega = 102.06 1/s); the compressible
-//     gas block is DST-10's dust box (SPEC-LIT 158.6, 158.9).
+//     gas block is DST-10's dust box (SPEC-LIT 158.6, 158.9). physics.fluid.Pr is
+//     the gas block's 0.71, the Pr every run of this file has used (D17-U12,
+//     SPEC-LIT 122.1: ofgpu-compressible refuses a second, different Pr).
 //   - combustion.tFlacc 0.15 s: the extended FSC of SPEC-LIT 158.7.
 //   - the solvers: PBiCGStab (DILU for p, diagonal for the rest) at 1e-13 absolute,
 //     relTol 0, maxIter 2000 - the DST-10/11 dust boxes' settings, under which the
@@ -57,7 +59,7 @@
   "mesh": { "kind": "polymesh", "path": "rembeVented.mesh" },
   "physics": {
     "gravity": [0, 0, 0],
-    "fluid": { "nu": 1.5e-5, "Pr": 0.7, "Prt": 0.28, "TRef": 273 },
+    "fluid": { "nu": 1.5e-5, "Pr": 0.71, "Prt": 0.28, "TRef": 273 },
     "buoyancy": "densityRatio",
     "compressible": { "gamma": 1.4, "W": 0.0289647, "Pr": 0.71,
       "viscosity": { "model": "sutherland", "As": 1.458e-6, "Ts": 110.4 },

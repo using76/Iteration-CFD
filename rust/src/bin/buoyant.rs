@@ -17,7 +17,9 @@
 //!   -write NAME       time directory to write into (default: from controlDict)
 //!   -noWrite          do not write fields; useful when timing
 //!   -graph            capture ONE unit of work as a CUDA graph and replay it;
-//!                     requires -fixedIters and -backend pbicgstab
+//!                     requires -fixedIters, -backend pbicgstab, and captured
+//!                     solvers that run no symmetry check (no PCG, no DIC
+//!                     preconditioner: use DILU)
 //!   -noPotential      do not solve for the starting flux; start from
 //!                     interpolate(U) & Sf instead
 //!   -inletPatch NAME  patch the flow enters through (default: inlet)
@@ -133,7 +135,7 @@ use ofgpu::field_setup::{
 };
 use ofgpu::io::case::{
     find_start_time, format_time_name, model_coeff, read_case_controls, CaseControls,
-    SolverControls, TurbulenceControls,
+    LinearSolverKind, Preconditioner, PressureReference, SolverControls, TurbulenceControls,
 };
 use ofgpu::io::dict::FoamDict;
 use ofgpu::io::fields::{
@@ -606,6 +608,106 @@ fn make_fixed(sc: &mut SolverControls, sweeps: Label) {
     sc.fixed_iters = true;
     sc.max_iter = sweeps;
     sc.report_residuals = false;
+}
+
+/// R-G1 (T20-BUO-01a, SPEC-LIT 113.2): `-graph` refused, before any field is
+/// set up or any step runs, when a solve the captured unit runs would read
+/// back to the host - which, inside the capture, fails with §81.3's generic
+/// `Gpu::download` text after the warm-up has already written.
+///
+/// `entries` are the captured solves by their `solvers/` entry, in the order
+/// the unit runs them. Each is checked solver first, then preconditioner,
+/// and the first hit is refused: `PCG` and `DIC` run the per-solve symmetry
+/// check (SPEC-LIT 8.2, 21), and on `p` - the one entry a hierarchy is
+/// served on (`PbicgstabBackend`, SPEC-LIT 141.7) - `GAMG` re-reads the
+/// matrix on the host every solve. GAMG on another entry is refused per
+/// launch by `solve_gamg`, so it is not this check's business.
+fn refuse_graph_symmetry(entries: &[(&str, &SolverControls)]) -> Result<()> {
+    for &(e, sc) in entries {
+        let gamg = e == "p";
+        let why = if sc.solver == LinearSolverKind::PCG {
+            format!("-graph: solvers/{e}/solver PCG checks that the matrix is symmetric before every solve with a device-to-host copy (SPEC-LIT 8.2), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/solver PBiCGStab, or run without -graph.")
+        } else if gamg && sc.solver == LinearSolverKind::Gamg {
+            format!("-graph: solvers/{e}/solver GAMG builds its hierarchy from a host copy of the pressure matrix on every solve (SPEC-LIT 141.7), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/solver PBiCGStab with preconditioner DILU, or run without -graph.")
+        } else if sc.precon == Preconditioner::Dic {
+            format!("-graph: solvers/{e}/preconditioner DIC checks that the matrix is symmetric before every solve with a device-to-host copy (SPEC-LIT 21), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/preconditioner DILU, the asymmetric form of the same factorisation, which runs no check, or run without -graph.")
+        } else if gamg && sc.precon == Preconditioner::Gamg {
+            format!("-graph: solvers/{e}/preconditioner GAMG builds its hierarchy from a host copy of the pressure matrix on every solve (SPEC-LIT 141.7), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/preconditioner DILU, or run without -graph.")
+        } else {
+            continue;
+        };
+        return Err(Error::Config(why));
+    }
+    Ok(())
+}
+
+/// The names one `residualControl` key stands for: itself, or each
+/// alternative of OpenFOAM's quoted `"(a|b|c)"` - the rule
+/// `ResidualControl::all_satisfied` matches by (`io::case`'s
+/// `alternation_matches`).
+fn residual_key_names(key: &str) -> Vec<&str> {
+    let p = key.trim_matches('"');
+    match p.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        Some(inner) => inner.split('|').collect(),
+        None => vec![p],
+    }
+}
+
+/// R-RC1/R-RC2 (T20-BUO-01b DB3, SPEC-LIT 13.4, 14): every `residualControl`
+/// key must name a field this run TESTS - `tested`, the names the steady
+/// run-level test reports, or in a transient run the PIMPLE correctors' `U`,
+/// `Ux`, `Uy`, `Uz` and `p`. A key with a name the run solves (`solved`) but
+/// does not test is R-RC2; else a key with no tested name is R-RC1; an
+/// alternative naming a field the run does not solve at all is inert, as
+/// OpenFOAM's regular expression would be.
+///
+/// `Ok(true)` when every key is tested under its own name. `Ok(false)` when a
+/// key was refused and `-permissive` keeps it: the caller then runs today's
+/// matching ([`Residuals::legacy_by_field`], the control unchanged in both the
+/// run and `Simple`), so the old run is kept bitwise (DRIVER NOTE).
+fn checked_residual_control(
+    rc: &ofgpu::io::case::ResidualControl,
+    transient: bool,
+    tested: &[&str],
+    solved: &[&str],
+) -> Result<bool> {
+    let fallback = if transient {
+        "the matching every run before took (the PIMPLE outer correctors test the entry against U, Ux, Uy, Uz and p, and nothing else tests it)"
+    } else {
+        "the matching every run before took (the run level tests the entry against U, p, k, epsilon or omega, and T, where k and epsilon carry SpalartAllmaras's nu~ residual or a laminar run's zeros, and the PIMPLE outer correctors against U, Ux, Uy, Uz and p)"
+    };
+    let mut honoured = true;
+    for (key, tol) in rc.iter() {
+        let names = residual_key_names(key);
+        let untested = names.iter().find(|n| solved.contains(n) && !tested.contains(n));
+        let note = match untested {
+            Some(n) if transient => format!("in a transient run ofgpu-buoyant tests residualControl inside the PIMPLE outer correctors, which report U, Ux, Uy, Uz and p, so \"{n}\" would never be tested (SPEC-LIT 14)"),
+            Some(n) => format!("a steady ofgpu-buoyant run solves \"{n}\" but reports no residual for it, so it would never be tested; it tests {} (SPEC-LIT 13.4, 14)", tested.join(", ")),
+            None if !names.iter().any(|n| tested.contains(n)) => format!("\"{key}\" names no field this ofgpu-buoyant run tests; it tests {} (SPEC-LIT 13.4, 14)", tested.join(", ")),
+            None => continue,
+        };
+        ofgpu::io::contract::unsupported_note("residualControl", &format!("{key} {tol:e}"), &[], &note, fallback, ())?;
+        honoured = false;
+    }
+    Ok(honoured)
+}
+
+/// The names a run TESTS (T20-BUO-01b DB1): a transient run the PIMPLE
+/// correctors' `U`, `Ux`, `Uy`, `Uz` and `p`; a steady one every name
+/// [`Residuals::by_field`] reports.
+fn tested_residual_names(transient: bool, m: ModelResiduals) -> Vec<&'static str> {
+    if transient {
+        return vec!["U", "Ux", "Uy", "Uz", "p"];
+    }
+    Residuals::default().by_field(m).into_iter().map(|(n, _)| n).collect()
+}
+
+/// The names a run SOLVES (T20-BUO-01b DB3): `U` and its components, `p`,
+/// `T`, and every field the model transports (SPEC-LIT 58.1).
+fn solved_residual_names(sel: &ofgpu::models::TurbulenceSelection) -> Vec<&'static str> {
+    let mut v = vec!["U", "Ux", "Uy", "Uz", "p", "T"];
+    v.extend_from_slice(sel.transported_fields());
+    v
 }
 
 // ==========================================================================
@@ -1209,13 +1311,38 @@ impl Residuals {
     }
 
     /// The same numbers, labelled with the field names a `residualControl`
-    /// dictionary uses.
+    /// dictionary uses - exactly the names a steady run tests (T20-BUO-01b
+    /// DB1/DB2, SPEC-LIT 13.4): `U`, `Ux`, `Uy`, `Uz`, `p`, `T`, then the
+    /// model's own, and nothing for a field the model does not solve.
     ///
     /// `U` carries the largest of its three components: the entry names the
     /// vector, so the vector is converged when all of it is. The NaN-safe
     /// fold for the same reason `worst` gives - a NaN component has to reach
     /// the control test, which fails it, not vanish on the way there.
-    fn by_field(&self) -> [(&'static str, Scalar); 5] {
+    fn by_field(&self, m: ModelResiduals) -> Vec<(&'static str, Scalar)> {
+        let mut v = vec![
+            ("U", self.u.iter().copied().fold(0.0 as Scalar, nan_propagating_max)),
+            ("Ux", self.u[0]),
+            ("Uy", self.u[1]),
+            ("Uz", self.u[2]),
+            ("p", self.p),
+            ("T", self.t),
+        ];
+        match m {
+            ModelResiduals::TwoEquation { dissipation } => v.extend([("k", self.k), (dissipation, self.eps)]),
+            // SA's one record fills both slots (it returns it twice); kEqn's
+            // `k` is the second of the pair `correct` returns, so `r.k`.
+            ModelResiduals::OneEquation { name } => v.push((name, self.k)),
+            ModelResiduals::None => {}
+        }
+        v
+    }
+
+    /// The matching every run before T20-BUO-01b took: `k` and `diss_name`
+    /// whatever the model, so SpalartAllmaras's `nu~` answered to both and a
+    /// laminar run's zeros to both. Kept for `-permissive` alone, where a
+    /// refused `residualControl` key keeps today's run bitwise.
+    fn legacy_by_field(&self) -> [(&'static str, Scalar); 5] {
         [
             ("U", self.u.iter().copied().fold(0.0 as Scalar, nan_propagating_max)),
             ("p", self.p),
@@ -1224,6 +1351,53 @@ impl Residuals {
             ("T", self.t),
         ]
     }
+}
+
+/// What a run's steady residual test reports, per model (T20-BUO-01b
+/// DB1/DB2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModelResiduals {
+    /// `("k", r.k)`, `(dissipation, r.eps)`.
+    TwoEquation { dissipation: &'static str },
+    /// `(name, r.k)`: SpalartAllmaras `nuTilda`, LES kEqn `k`.
+    OneEquation { name: &'static str },
+    /// Laminar and the algebraic LES models: nothing.
+    None,
+}
+
+impl ModelResiduals {
+    /// Exhaustive on purpose: a new model must say what it reports.
+    fn of(sel: &ofgpu::models::TurbulenceSelection) -> Self {
+        use ofgpu::models::LesModel;
+        match sel.model {
+            RasModel::Laminar => Self::None,
+            RasModel::KEpsilon | RasModel::LaunderSharmaKE | RasModel::RealizableKE | RasModel::RNGkEpsilon => {
+                Self::TwoEquation { dissipation: "epsilon" }
+            }
+            RasModel::KOmega
+            | RasModel::KOmega2006
+            | RasModel::KOmegaSST
+            | RasModel::KOmegaSstLM
+            | RasModel::KOmegaSstGamma
+            | RasModel::HybridSst => Self::TwoEquation { dissipation: "omega" },
+            RasModel::SpalartAllmaras | RasModel::HybridSa => Self::OneEquation { name: "nuTilda" },
+            RasModel::Les => match sel.les.map(|l| l.model) {
+                Some(LesModel::KEqn) => Self::OneEquation { name: "k" },
+                Some(LesModel::Smagorinsky | LesModel::Wale | LesModel::Deardorff | LesModel::Vreman | LesModel::Sigma)
+                | None => Self::None,
+            },
+        }
+    }
+}
+
+/// Which names the steady run-level test matches `residualControl` against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResidualMatching {
+    /// [`Residuals::by_field`]: every key was checked and is tested.
+    Named(ModelResiduals),
+    /// [`Residuals::legacy_by_field`]: a key was refused and `-permissive`
+    /// kept today's run (or `-fixedIters`, where no residual is read).
+    Legacy,
 }
 
 /// One pass: `n_correctors` SIMPLE iterations, then turbulence, then the
@@ -1394,6 +1568,9 @@ struct Schedule {
     /// `SIMPLE/residualControl`. Empty when the case gave none, in which case
     /// `convergence_tol` is what stops the run.
     residual_control: ofgpu::io::case::ResidualControl,
+    /// The names `residual_control` is matched against at the run level
+    /// (T20-BUO-01b).
+    residual_matching: ResidualMatching,
     /// Whether a residual was read back at all.
     ///
     /// `-fixedIters` leaves every residual at zero, and zero is below any
@@ -1594,7 +1771,10 @@ fn run_loop(
         let residual_test = if sched.residual_control.is_empty() {
             r.worst() < sched.convergence_tol
         } else {
-            sched.residual_control.all_satisfied(&r.by_field())
+            match sched.residual_matching {
+                ResidualMatching::Named(m) => sched.residual_control.all_satisfied(&r.by_field(m)),
+                ResidualMatching::Legacy => sched.residual_control.all_satisfied(&r.legacy_by_field()),
+            }
         };
         if checking && sched.residuals_read && step > 1 && residual_test {
             converged = true;
@@ -1861,6 +2041,8 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
 
     let raw_mesh = read_poly_mesh(&o.case_dir)?;
     let hm = build_host_mesh(&raw_mesh)?;
+    // SPEC-LIT §34.1 (D17-U12 A2): an empty patch on a resolved direction.
+    common::refuse_multilayer_empty(&hm)?;
     hm.print_report();
 
     let mesh = GpuMesh::upload(&gpu, &hm)?;
@@ -1957,6 +2139,28 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
         simple_ctrl.report_continuity = false;
     }
 
+    // R-FX (T20-BUO-01b ADDENDUM 1, SPEC-LIT 13.4; `ofgpu-plume`'s refusal
+    // word for word): `-fixedIters` reads no residual back, so a stated
+    // `residualControl` could never be tested - it used to be kept out of the
+    // solve and the stop while the Numerics block still printed it. Checked
+    // before the name checks below, which run only when residuals are read.
+    // `-permissive` keeps today's run: the control is not cleared.
+    if !cc.residual_control.is_empty() && (o.fixed_iters > 0 || o.graph) {
+        let flag = if o.fixed_iters > 0 { "-fixedIters" } else { "-graph" };
+        let list: Vec<String> =
+            cc.residual_control.iter().map(|(f, t)| format!("{f} {t:e}")).collect();
+        ofgpu::io::contract::unsupported_note(
+            "residualControl",
+            &list.join(", "),
+            &[],
+            &format!(
+                "{flag} leaves every initial residual at zero (SolverControls::report_residuals is off), so a residual test would be met on the second iteration of any run. Drop {flag}, or drop residualControl and stop on -iters"
+            ),
+            "no residual-based stopping - the run ends on -iters/-endTime",
+            (),
+        )?;
+    }
+
     // SPEC-LIT §30.2: the case's OWN `constant/momentumTransport` picks the
     // model - `RAS { model kOmegaSST; }` used to build standard k-epsilon
     // regardless, silently, which is the exact substitution §13.4 forbids.
@@ -1966,6 +2170,47 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
     // "epsilon" for k-epsilon, "omega" for k-omega/SST, `None` for a genuine
     // `simulationType laminar;` - which has neither.
     let diss_name: Option<&'static str> = selection.model.dissipation_field();
+
+    // R-G1 (T20-BUO-01a, SPEC-LIT 113.2): before any field is set up or any
+    // step runs, the solves the captured unit runs - p, U, k and the
+    // dissipation entry when the model transports them (SA's nuTilda takes
+    // the dissipation slot, SPEC-LIT 58.1), T - must read nothing back.
+    // `Phi` runs before the loop and is not captured.
+    if o.graph {
+        let transported = selection.transported_fields();
+        let mut entries: Vec<(&str, &SolverControls)> =
+            vec![("p", &simple_ctrl.p_solver), ("U", &simple_ctrl.momentum.u_solver)];
+        if transported.contains(&"k") {
+            entries.push(("k", &cc.turb.k_solver));
+        }
+        if let Some(d) = diss_name.or_else(|| transported.iter().copied().find(|n| *n == "nuTilda")) {
+            entries.push((d, &cc.turb.epsilon_solver));
+        }
+        entries.push(("T", &t_ctrl.k_solver));
+        refuse_graph_symmetry(&entries)?;
+    }
+
+    // R-RC1/R-RC2 (T20-BUO-01b DB3/DB4, SPEC-LIT 13.4, 14): every
+    // `residualControl` key must name a field this run tests, before any
+    // field is set up. Only when residuals are read (R-FX above answers for
+    // `-fixedIters`, where the matching is unobservable). A key refused and
+    // kept by `-permissive` keeps today's matching, so the old run is kept
+    // bitwise; the control reaches `Simple` and the schedule unchanged.
+    let residual_matching = {
+        let named = ModelResiduals::of(&selection);
+        let honoured = o.fixed_iters <= 0
+            && checked_residual_control(
+                &cc.residual_control,
+                transient,
+                &tested_residual_names(transient, named),
+                &solved_residual_names(&selection),
+            )?;
+        if honoured {
+            ResidualMatching::Named(named)
+        } else {
+            ResidualMatching::Legacy
+        }
+    };
 
     let t_coeffs = read_prandtl(&o.case_dir, &cc)?;
     let buoy: BuoyancyCoeffs = cc.buoyancy;
@@ -2286,6 +2531,8 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
         gpu.write(&mut s.p_mut().bf, &from_restart_scalars(&p.boundary))?;
     }
 
+    // SPEC-LIT §8.5 (D17-U01a, R-U2)
+    PressureReference::read(&cc.fv_solution)?.refuse_unhonoured(s.pressure_is_pinned(), s.reference_cell(), "p")?;
     if s.pressure_is_pinned() {
         println!(
             "the pressure has no fixedValue anywhere, so cell 0 is pinned to zero: \
@@ -2303,8 +2550,10 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
         }
     };
     // SPEC-LIT §56.7 (T20-TRB-02a D6): SpalartAllmaras has no `k`, so a
-    // k-based nut wall function would keep the first cell's nu_t on the wall.
-    if selection.model == RasModel::SpalartAllmaras {
+    // k-based nut wall function would keep the first cell's nu_t on the wall;
+    // the same holds for its SA-background hybrid, HybridSa (D17-U01b,
+    // docs/17 B66, C117).
+    if matches!(selection.model, RasModel::SpalartAllmaras | RasModel::HybridSa) {
         ofgpu::field_setup::refuse_sa_nut_wall_functions(
             raw_nut_for_walls.as_ref(),
             &t_dir.join("nut").display().to_string(),
@@ -2624,6 +2873,7 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
         check_every: o.check_every,
         convergence_tol: cc.turb.convergence_tol,
         residual_control: cc.residual_control.clone(),
+        residual_matching,
         residuals_read: o.fixed_iters <= 0,
         do_write: o.do_write,
         graph: o.graph,
@@ -3227,6 +3477,9 @@ mod buoyant_tests {
         if Gpu::new(0).is_err() {
             return;
         }
+        // T20-BUO-01b: serialised against the -permissive windows of
+        // a_control_naming_a_field_the_run_does_not_test_is_refused_by_name.
+        let _g = ofgpu::io::contract::permissive_test_guard();
 
         let cases: Vec<Knob> = vec![
             Knob {
@@ -3462,6 +3715,9 @@ mod buoyant_tests {
     /// models that DO have the term.
     #[test]
     fn a_buoyant_realizable_case_is_refused_by_name() {
+        // T20-BUO-01b: serialised against the -permissive windows of
+        // a_control_naming_a_field_the_run_does_not_test_is_refused_by_name.
+        let _g = ofgpu::io::contract::permissive_test_guard();
         let dir = scratch_dir("realizableBuoyant");
         let case = dir.join("case");
         write_case(&case, CaseKind::Plume, 4, 4, 4).expect("generate the plume case");
@@ -3501,6 +3757,9 @@ mod buoyant_tests {
         if Gpu::new(0).is_err() {
             return;
         }
+        // T20-BUO-01b: serialised against the -permissive windows of
+        // a_control_naming_a_field_the_run_does_not_test_is_refused_by_name.
+        let _g = ofgpu::io::contract::permissive_test_guard();
         let dir = scratch_dir("bousRefused");
         let case = dir.join("case");
         write_case(&case, CaseKind::Plume, 4, 4, 4).expect("generate the plume case");
@@ -3594,6 +3853,9 @@ mod buoyant_tests {
     /// name - every rule of the function, in its own order.
     #[test]
     fn an_enclosure_is_read_or_refused_by_name() {
+        // T20-BUO-01b: serialised against the -permissive windows of
+        // a_control_naming_a_field_the_run_does_not_test_is_refused_by_name.
+        let _g = ofgpu::io::contract::permissive_test_guard();
         let dir = scratch_dir("enclosureRead");
         std::fs::create_dir_all(dir.join("constant")).expect("mkdir");
         let rad = dir.join("constant").join("radiationProperties");
@@ -3874,6 +4136,9 @@ mod buoyant_tests {
         if Gpu::new(0).is_err() {
             return;
         }
+        // T20-BUO-01b: serialised against the -permissive windows of
+        // a_control_naming_a_field_the_run_does_not_test_is_refused_by_name.
+        let _g = ofgpu::io::contract::permissive_test_guard();
         let case = trb02_sa_plume("trb02_d2", false);
         let e = trb02_run(&case).expect_err("nutkWallFunction under SA must be refused").to_string();
         assert!(e.contains("nutkWallFunction") && e.contains("SpalartAllmaras"), "{e}");
@@ -3886,6 +4151,9 @@ mod buoyant_tests {
         if Gpu::new(0).is_err() {
             return;
         }
+        // T20-BUO-01b: serialised against the -permissive windows of
+        // a_control_naming_a_field_the_run_does_not_test_is_refused_by_name.
+        let _g = ofgpu::io::contract::permissive_test_guard();
         let case = trb02_sa_plume("trb02_d3", true);
         std::fs::remove_file(case.join("0").join("nuTilda")).expect("remove 0/nuTilda");
         let e = trb02_run(&case).expect_err("an SA case without 0/nuTilda must be refused").to_string();
@@ -3940,5 +4208,534 @@ mod buoyant_tests {
         println!("T-B10: written k max {max:e} at {}", last.display());
         assert!(k.iter().all(|v| v.is_finite()), "k {k:?}");
         assert!(max > 0.0 as Scalar, "k max {max:e}");
+    }
+
+    /// T-A4 (D17-U01a, SPEC-LIT 8.5): the generated closed cavity pins p at cell 0, so a stated
+    /// `pRefCell 3; pRefValue 1e5;` that would move that level is refused by name (R-U2); a reference that states
+    /// the solver's own level (`pRefCell 0; pRefValue 0;`) runs.
+    #[test]
+    fn a_pressure_reference_in_a_pinned_run_is_refused_by_name() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        // T20-BUO-01b: serialised against the -permissive windows of
+        // a_control_naming_a_field_the_run_does_not_test_is_refused_by_name.
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        let from = "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n}";
+        let mut cases = Vec::new();
+        for (tag, to) in [
+            ("u01a_a4_ref", "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n    pRefCell 3;\n    pRefValue 1e5;\n}"),
+            ("u01a_a4_own", "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n    pRefCell 0;\n    pRefValue 0;\n}"),
+        ] {
+            let case = scratch_dir(tag).join("case");
+            write_case(&case, CaseKind::Cavity, 8, 8, 1).expect("generate the cavity case");
+            apply(&case, &Knob { label: "SIMPLE pRef", file: "system/fvSolution", from, to, pre: NO_PRE }, true);
+            cases.push(case);
+        }
+        let e = trb02_run(&cases[0]).expect_err("pRefCell 3 in a pinned run must be refused");
+        assert!(matches!(e, Error::Refused(_)), "{e:?}");
+        let e = e.to_string();
+        assert!(e.contains("SIMPLE/pRefCell") && e.contains("\"3\"") && e.contains("cell 0"), "{e}");
+        trb02_run(&cases[1]).expect("pRefCell 0; pRefValue 0; states the solver's own level and runs");
+    }
+
+    /// T-B4 (D17-U01b, SPEC-LIT 56.7): the SA plume as a SpalartAllmarasDDES hybrid (Euler under PIMPLE,
+    /// `div(phi,U)` Gauss linear) gets A154's refusal for its generated `nutkWallFunction` walls; the same case with
+    /// `nutLowReWallFunction` runs.
+    #[test]
+    fn a_buoyant_hybrid_sa_with_a_k_based_nut_wall_is_refused() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        // T20-BUO-01b: serialised against the -permissive windows of
+        // a_control_naming_a_field_the_run_does_not_test_is_refused_by_name.
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        let mut cases = Vec::new();
+        for (tag, lowre) in [("u01b_b4_nutk", false), ("u01b_b4_lowre", true)] {
+            let case = trb02_sa_plume(tag, lowre);
+            for (file, from, to) in [
+                ("system/fvSchemes", "default         steadyState;", "default         Euler;"),
+                ("system/fvSchemes", "div(phi,U)       Gauss linearUpwind grad(U);", "div(phi,U)       Gauss linear;"),
+                ("system/controlDict", "deltaT          1;", "deltaT          0.01;"),
+                (
+                    "system/fvSolution",
+                    "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n}",
+                    "PIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n    nOuterCorrectors 1;\n    nCorrectors 2;\n}",
+                ),
+            ] {
+                apply(&case, &Knob { label: file, file, from, to, pre: NO_PRE }, true);
+            }
+            let mt = case.join("constant").join("momentumTransport");
+            let text = std::fs::read_to_string(&mt).expect("momentumTransport");
+            let head = text.split("simulationType").next().expect("a header");
+            std::fs::write(&mt, format!("{head}simulationType  LES;\n\nLES\n{{\n    model           SpalartAllmarasDDES;\n}}\n"))
+                .expect("write momentumTransport");
+            cases.push(case);
+        }
+        let e = trb02_run(&cases[0]).expect_err("nutkWallFunction under SpalartAllmarasDDES must be refused").to_string();
+        assert!(
+            e.contains("nutkWallFunction") && e.contains("SpalartAllmaras") && e.contains("nutLowReWallFunction"),
+            "{e}"
+        );
+        trb02_run(&cases[1]).expect("the hybrid with nutLowReWallFunction walls runs");
+    }
+
+    // ------------------------------------------------------------------
+    //  T20-BUO-01a: -graph and the solves a graph cannot hold
+    // ------------------------------------------------------------------
+
+    /// The generated plume's `p` block head, as `write_case` writes it.
+    const BUO01_P_BLOCK: &str =
+        "    p\n    {\n        solver          PBiCGStab;\n        preconditioner  DIC;\n";
+
+    /// The generated 8 x 8 x 8 plume with its `p` block head replaced by
+    /// `p_to` (when given) and `RAS/model` set to `model` (when given).
+    fn buo01_plume(tag: &str, p_to: Option<&str>, model: Option<&str>) -> PathBuf {
+        let case = scratch_dir(tag).join("case");
+        write_case(&case, CaseKind::Plume, 8, 8, 8).expect("generate the plume case");
+        if let Some(to) = p_to {
+            let fs = case.join("system").join("fvSolution");
+            let text = std::fs::read_to_string(&fs).expect("fvSolution");
+            assert_eq!(text.matches(BUO01_P_BLOCK).count(), 1, "the generated p block moved");
+            std::fs::write(&fs, text.replace(BUO01_P_BLOCK, to)).expect("write fvSolution");
+        }
+        if let Some(m) = model {
+            let mt = case.join("constant").join("momentumTransport");
+            let text = std::fs::read_to_string(&mt).expect("momentumTransport");
+            let from = "    model           kEpsilon;";
+            assert_eq!(text.matches(from).count(), 1, "the generated model line moved");
+            std::fs::write(&mt, text.replace(from, &format!("    model           {m};"))).expect("write");
+        }
+        case
+    }
+
+    fn buo01_run(case: &Path, extra: &[&str]) -> Result<()> {
+        let mut v = vec![case.to_string_lossy().to_string()];
+        v.extend(extra.iter().map(|s| (*s).to_string()));
+        let refs: Vec<&str> = v.iter().map(String::as_str).collect();
+        let o = parse(&argv(&refs))?;
+        run(&o).map(|_| ())
+    }
+
+    /// Every numeric time directory the run left, sorted by name.
+    fn buo01_times(case: &Path) -> Vec<String> {
+        let mut t: Vec<String> = std::fs::read_dir(case)
+            .expect("case dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.parse::<f64>().is_ok())
+            .collect();
+        t.sort();
+        t
+    }
+
+    fn buo01_rg1_solver(e: &str) -> String {
+        format!("-graph: solvers/{e}/solver PCG checks that the matrix is symmetric before every solve with a device-to-host copy (SPEC-LIT 8.2), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/solver PBiCGStab, or run without -graph.")
+    }
+
+    fn buo01_rg1_precon(e: &str) -> String {
+        format!("-graph: solvers/{e}/preconditioner DIC checks that the matrix is symmetric before every solve with a device-to-host copy (SPEC-LIT 21), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/preconditioner DILU, the asymmetric form of the same factorisation, which runs no check, or run without -graph.")
+    }
+
+    const BUO01_RG1_GAMG_SOLVER: &str = "-graph: solvers/p/solver GAMG builds its hierarchy from a host copy of the pressure matrix on every solve (SPEC-LIT 141.7), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/p/solver PBiCGStab with preconditioner DILU, or run without -graph.";
+    const BUO01_RG1_GAMG_PRECON: &str = "-graph: solvers/p/preconditioner GAMG builds its hierarchy from a host copy of the pressure matrix on every solve (SPEC-LIT 141.7), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/p/preconditioner DILU, or run without -graph.";
+
+    /// T-A1 (T20-BUO-01a, a guard): with `p` on DILU every captured solve
+    /// runs no symmetry check, and `-graph` replays the per-launch run byte
+    /// for byte - transient at two and one outer passes, steady, and once
+    /// under kOmegaSST.
+    #[test]
+    fn the_graph_replay_is_the_per_launch_run() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let dilu = "    p\n    {\n        solver          PBiCGStab;\n        preconditioner  DILU;\n";
+        let t = ["-endTime", "0.4", "-deltaT", "0.05"];
+        let modes: [(&str, Option<&str>, Vec<&str>, &str); 4] = [
+            ("t2", None, [&t[..], &["-outerIters", "2"][..]].concat(), "0.4"),
+            ("t1", None, [&t[..], &["-outerIters", "1"][..]].concat(), "0.4"),
+            ("s", None, vec!["-iters", "8"], "1"),
+            ("sst_t2", Some("kOmegaSST"), [&t[..], &["-outerIters", "2"][..]].concat(), "0.4"),
+        ];
+        for (tag, model, flags, last) in modes {
+            let mut written = Vec::new();
+            for graph in [false, true] {
+                let case = buo01_plume(&format!("buo01_ta1_{tag}_{graph}"), Some(dilu), model);
+                let mut args = flags.clone();
+                args.extend(["-fixedIters", "3", "-backend", "pbicgstab"]);
+                if graph {
+                    args.push("-graph");
+                }
+                buo01_run(&case, &args).unwrap_or_else(|e| panic!("{tag} graph {graph}: {e}"));
+                let w = written_state(&case.join(last));
+                assert!(w.iter().any(|(n, _)| n == "phi"), "{tag}: no phi in {last}/");
+                written.push(w);
+            }
+            assert!(written[0] == written[1], "{tag}: the graph replay differs from the per-launch run");
+            println!("T-A1 {tag}: {} files of {last}/ byte-identical", written[0].len());
+        }
+    }
+
+    /// T-A2 (T20-BUO-01a, R-G1; ADDENDUM 2's GAMG rows - the brief's
+    /// `graph_refuses_a_symmetry_checked_solve_by_name`, renamed): `-graph`
+    /// with a captured solve that reads back is refused by its entry's name
+    /// before any step, so no time directory but `0` is written.
+    #[test]
+    fn graph_refuses_a_solve_a_graph_cannot_hold_by_name() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let flags = [
+            "-endTime", "0.4", "-deltaT", "0.05", "-writeInterval", "0.05", "-fixedIters", "3", "-graph",
+            "-backend", "pbicgstab",
+        ];
+        let head = |s: &str, p: &str| format!("    p\n    {{\n        solver          {s};\n{p}");
+        let pre = |p: &str| format!("        preconditioner  {p};\n");
+        let rows: [(&str, Option<String>, String); 6] = [
+            ("a", None, buo01_rg1_precon("p")),
+            ("b", Some(head("PCG", &pre("diagonal"))), buo01_rg1_solver("p")),
+            ("d", Some(head("GAMG", "")), BUO01_RG1_GAMG_SOLVER.to_string()),
+            ("e", Some(head("PBiCGStab", &pre("GAMG"))), BUO01_RG1_GAMG_PRECON.to_string()),
+            ("f", Some(head("PCG", &pre("GAMG"))), buo01_rg1_solver("p")),
+            ("g", None, "-graph needs -backend pbicgstab".to_string()),
+        ];
+        for (row, p_to, want) in rows {
+            let case = buo01_plume(&format!("buo01_ta2_{row}"), p_to.as_deref(), None);
+            let mut args = flags.to_vec();
+            if row == "g" {
+                *args.last_mut().expect("flags") = "gamg";
+            }
+            let err = buo01_run(&case, &args).expect_err(&format!("row {row} must be refused"));
+            match (row, err) {
+                ("g", Error::Config(m)) => assert!(m.starts_with(&want), "row g: {m}"),
+                (_, Error::Config(m)) => assert_eq!(m, want, "row {row}"),
+                (_, other) => panic!("row {row}: expected Error::Config, got {other}"),
+            }
+            assert_eq!(buo01_times(&case), vec!["0".to_string()], "row {row} wrote a time directory");
+        }
+
+        // (c) host rows on the helper.
+        let sc = |solver: LinearSolverKind, precon: Preconditioner| SolverControls {
+            solver,
+            precon,
+            ..SolverControls::default()
+        };
+        let (pb, pcg, gamg) = (LinearSolverKind::PBiCGStab, LinearSolverKind::PCG, LinearSolverKind::Gamg);
+        let (diag, dic, gp) = (Preconditioner::Diagonal, Preconditioner::Dic, Preconditioner::Gamg);
+        let d = sc(pb, diag);
+        let msg = |e: Result<()>| match e {
+            Err(Error::Config(m)) => m,
+            other => panic!("expected Error::Config, got {other:?}"),
+        };
+        let t_dic = sc(pb, dic);
+        assert_eq!(
+            msg(refuse_graph_symmetry(&[("p", &d), ("U", &d), ("k", &d), ("epsilon", &d), ("T", &t_dic)])),
+            buo01_rg1_precon("T")
+        );
+        refuse_graph_symmetry(&[("p", &d), ("U", &d), ("k", &d), ("omega", &d), ("T", &d)]).expect("all diagonal");
+        let both = sc(pcg, dic);
+        assert_eq!(msg(refuse_graph_symmetry(&[("p", &d), ("nuTilda", &both)])), buo01_rg1_solver("nuTilda"));
+        let (pg_s, pg_p, pcg_g) = (sc(gamg, diag), sc(pb, gp), sc(pcg, gp));
+        assert_eq!(msg(refuse_graph_symmetry(&[("p", &pg_s)])), BUO01_RG1_GAMG_SOLVER);
+        assert_eq!(msg(refuse_graph_symmetry(&[("p", &pg_p)])), BUO01_RG1_GAMG_PRECON);
+        assert_eq!(msg(refuse_graph_symmetry(&[("p", &pcg_g)])), buo01_rg1_solver("p"));
+        refuse_graph_symmetry(&[("p", &d), ("U", &pg_s), ("T", &pg_p)]).expect("GAMG off p is not R-G1's");
+    }
+
+    // ------------------------------------------------------------------
+    //  T20-BUO-01b: residualControl names, and R-FX
+    // ------------------------------------------------------------------
+
+    /// Replace `from` (asserted present once) by `to` in `case/file`.
+    fn buo01b_edit(case: &Path, file: &str, from: &str, to: &str) {
+        let p = case.join(file);
+        let text = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{file}: {e}"));
+        assert_eq!(text.matches(from).count(), 1, "{file}: {from:?}");
+        std::fs::write(&p, text.replace(from, to)).unwrap_or_else(|e| panic!("{file}: {e}"));
+    }
+
+    /// The probe's fixtures (`buo01/make_cases*.py`) on the generated 8^3
+    /// plume: `kind` "ke" as generated (kEpsilon, gravity on), "sa"
+    /// `make_cases.py`'s `sa_case` (g 0, every `0/nut` patch `calculated`
+    /// 0, SpalartAllmaras), "lam" `simulationType laminar;`; with
+    /// `SIMPLE/residualControl { <rc> }` when given.
+    fn buo01b_case(tag: &str, kind: &str, rc: Option<&str>) -> PathBuf {
+        let case = buo01_plume(tag, None, (kind == "sa").then_some("SpalartAllmaras"));
+        if kind == "sa" {
+            buo01b_edit(&case, "constant/g", "(0 0 -9.81)", "(0 0 0)");
+            let p = case.join("0").join("nut");
+            let s = std::fs::read_to_string(&p).expect("0/nut");
+            let i = s.find("boundaryField").expect("0/nut boundaryField");
+            let body: String = ["ceiling", "floor", "inlet", "outlet", "wallXMin", "wallYMax", "wallYMin"]
+                .iter()
+                .map(|n| format!("    {n}\n    {{\n        type            calculated;\n        value           uniform 0;\n    }}\n"))
+                .collect();
+            std::fs::write(&p, format!("{}boundaryField\n{{\n{body}}}\n", &s[..i])).expect("write 0/nut");
+        }
+        if kind == "lam" {
+            buo01b_edit(&case, "constant/momentumTransport", "simulationType  RAS;", "simulationType  laminar;");
+        }
+        if let Some(body) = rc {
+            buo01b_edit(
+                &case,
+                "system/fvSolution",
+                "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n}",
+                &format!("SIMPLE\n{{\n    nNonOrthogonalCorrectors 0;\n    residualControl\n    {{\n        {body}\n    }}\n}}"),
+            );
+        }
+        case
+    }
+
+    /// `unsupported_note`'s assembled strict text (the caller holds
+    /// `permissive_test_guard` with the flag off).
+    fn buo01b_assembled(value: &str, note: &str, fallback: &str) -> String {
+        match ofgpu::io::contract::unsupported_note("residualControl", value, &[], note, fallback, ()) {
+            Err(Error::Refused(m)) => m,
+            other => panic!("expected the strict refusal, got {other:?}"),
+        }
+    }
+
+    const BUO01B_FALLBACK_STEADY: &str = "the matching every run before took (the run level tests the entry against U, p, k, epsilon or omega, and T, where k and epsilon carry SpalartAllmaras's nu~ residual or a laminar run's zeros, and the PIMPLE outer correctors against U, Ux, Uy, Uz and p)";
+    const BUO01B_FALLBACK_TRANSIENT: &str = "the matching every run before took (the PIMPLE outer correctors test the entry against U, Ux, Uy, Uz and p, and nothing else tests it)";
+
+    /// R-RC1: `value` as `{key} {tol:e}`, `tested` comma-separated.
+    fn buo01b_rrc1(value: &str, key: &str, tested: &str, transient: bool) -> String {
+        let fb = if transient { BUO01B_FALLBACK_TRANSIENT } else { BUO01B_FALLBACK_STEADY };
+        buo01b_assembled(
+            value,
+            &format!("\"{key}\" names no field this ofgpu-buoyant run tests; it tests {tested} (SPEC-LIT 13.4, 14)"),
+            fb,
+        )
+    }
+
+    /// R-RC2 in a transient run.
+    fn buo01b_rrc2(value: &str, name: &str) -> String {
+        buo01b_assembled(
+            value,
+            &format!("in a transient run ofgpu-buoyant tests residualControl inside the PIMPLE outer correctors, which report U, Ux, Uy, Uz and p, so \"{name}\" would never be tested (SPEC-LIT 14)"),
+            BUO01B_FALLBACK_TRANSIENT,
+        )
+    }
+
+    /// R-FX (ADDENDUM 1, `ofgpu-plume`'s text).
+    fn buo01b_rfx(value: &str) -> String {
+        buo01b_assembled(
+            value,
+            "-fixedIters leaves every initial residual at zero (SolverControls::report_residuals is off), so a residual test would be met on the second iteration of any run. Drop -fixedIters, or drop residualControl and stop on -iters",
+            "no residual-based stopping - the run ends on -iters/-endTime",
+        )
+    }
+
+    const BUO01B_STEADY: [&str; 6] = ["-iters", "300", "-check", "1", "-backend", "pbicgstab"];
+    const BUO01B_TRANSIENT: [&str; 6] = ["-endTime", "0.1", "-deltaT", "0.05", "-backend", "pbicgstab"];
+
+    /// A `-permissive` run, the flag off after (`contract::reset_warnings`
+    /// and `warned` are the library's `cfg(test)` helpers, out of a bin
+    /// test's reach).
+    fn buo01b_permissive(case: &Path, flags: &[&str]) -> Result<()> {
+        let mut args = flags.to_vec();
+        args.push("-permissive");
+        let r = buo01_run(case, &args);
+        ofgpu::io::contract::set_permissive(false);
+        r
+    }
+
+    /// The final directory's files, asserted non-empty.
+    fn buo01b_written(case: &Path, dir: &str) -> Vec<(String, String)> {
+        let w = written_state(&case.join(dir));
+        assert!(w.iter().any(|(n, _)| n == "U"), "{}: no U in {dir}/", case.display());
+        w
+    }
+
+    /// T-B1 (T20-BUO-01b DB2): SA's single residual is tested as `nuTilda`,
+    /// so `nuTilda 0.1` stops the steady run at unit 20 - its written fields
+    /// are the same case's run `-iters 20 -check 1` without a control.
+    #[test]
+    fn a_spalart_allmaras_case_is_stopped_by_its_nu_tilda_control() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        let rc = buo01b_case("buo01b_tb1_rc", "sa", Some("nuTilda 0.1;"));
+        buo01_run(&rc, &BUO01B_STEADY).expect("the SA run with nuTilda 0.1");
+        let twenty = buo01b_case("buo01b_tb1_20", "sa", None);
+        buo01_run(&twenty, &["-iters", "20", "-check", "1", "-backend", "pbicgstab"]).expect("SA -iters 20");
+        assert!(
+            buo01b_written(&rc, "1") == buo01b_written(&twenty, "1"),
+            "T-B1: the nuTilda 0.1 run did not stop at unit 20"
+        );
+    }
+
+    /// T-B2 (T20-BUO-01b DB3, ADDENDUM 1 AD3; DRIVER NOTE for -permissive):
+    /// a key naming a field the run does not test is refused by name (R-RC1,
+    /// R-RC2) before any step; under `-fixedIters` any control is R-FX
+    /// first; `-permissive` keeps today's run.
+    #[test]
+    fn a_control_naming_a_field_the_run_does_not_test_is_refused_by_name() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
+        let (ke_s, sa_s, lam_s) = (
+            "U, Ux, Uy, Uz, p, T, k, epsilon",
+            "U, Ux, Uy, Uz, p, T, nuTilda",
+            "U, Ux, Uy, Uz, p, T",
+        );
+        let fx_s = ["-iters", "8", "-check", "1", "-fixedIters", "3", "-backend", "pbicgstab"];
+        let fx_t = ["-endTime", "0.1", "-deltaT", "0.05", "-fixedIters", "3", "-backend", "pbicgstab"];
+        let rows: [(&str, &str, &str, &[&str], String); 8] = [
+            ("a", "sa", "k 0.1;", &BUO01B_STEADY, buo01b_rrc1("k 1e-1", "k", sa_s, false)),
+            ("b", "ke", "nuTilda 0.1;", &BUO01B_STEADY, buo01b_rrc1("nuTilda 1e-1", "nuTilda", ke_s, false)),
+            ("c", "lam", "k 0.1;", &BUO01B_STEADY, buo01b_rrc1("k 1e-1", "k", lam_s, false)),
+            ("d", "ke", "T 1e3;", &BUO01B_TRANSIENT, buo01b_rrc2("T 1e3", "T")),
+            ("e", "ke", "k 1e3;", &BUO01B_TRANSIENT, buo01b_rrc2("k 1e3", "k")),
+            ("f", "ke", "p 0.5;", &fx_s, buo01b_rfx("p 5e-1")),
+            ("g", "ke", "p 1e3;", &fx_t, buo01b_rfx("p 1e3")),
+            ("i", "ke", "nuTilda 0.1;", &fx_s, buo01b_rfx("nuTilda 1e-1")),
+        ];
+        for (row, kind, rc, flags, want) in rows {
+            let case = buo01b_case(&format!("buo01b_tb2_{row}"), kind, Some(rc));
+            match buo01_run(&case, flags) {
+                Err(Error::Refused(m)) => assert_eq!(m, want, "row {row}"),
+                other => panic!("row {row}: expected Error::Refused, got {other:?}"),
+            }
+            assert_eq!(buo01_times(&case), vec!["0".to_string()], "row {row} wrote a time directory");
+        }
+
+        // -permissive keeps today's run: (h) R-FX's steady row, the transient
+        // T row, SA's k (met by nu~ at unit 20) and laminar k (met by a zero at
+        // unit 2), each written byte-identical to its control twin.
+        let perm: [(&str, &str, &str, &[&str], &[&str], &str); 4] = [
+            ("h", "ke", "p 0.5;", &fx_s, &fx_s, "1"),
+            ("dT", "ke", "T 1e3;", &BUO01B_TRANSIENT, &BUO01B_TRANSIENT, "0.1"),
+            ("aSA", "sa", "k 0.1;", &BUO01B_STEADY, &["-iters", "20", "-check", "1", "-backend", "pbicgstab"], "1"),
+            ("cLAM", "lam", "k 0.1;", &BUO01B_STEADY, &["-iters", "2", "-check", "1", "-backend", "pbicgstab"], "1"),
+        ];
+        for (row, kind, rc, flags, twin_flags, dir) in perm {
+            let case = buo01b_case(&format!("buo01b_tb2_p{row}"), kind, Some(rc));
+            buo01b_permissive(&case, flags).unwrap_or_else(|e| panic!("row {row} -permissive: {e}"));
+            let twin = buo01b_case(&format!("buo01b_tb2_t{row}"), kind, None);
+            buo01_run(&twin, twin_flags).unwrap_or_else(|e| panic!("row {row} twin: {e}"));
+            assert!(
+                buo01b_written(&case, dir) == buo01b_written(&twin, dir),
+                "row {row}: -permissive did not keep today's run"
+            );
+        }
+    }
+
+    /// T-B3 (T20-BUO-01b, a guard): an honoured control moves nothing -
+    /// kEpsilon steady `epsilon 0.1` stops at unit 5 (the `-iters 5 -check 1`
+    /// run's fields), and transient `p 1e3` stops the PIMPLE correctors early
+    /// (its fields differ from the no-control run's).
+    #[test]
+    fn an_honoured_control_moves_nothing() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        let rc = buo01b_case("buo01b_tb3_eps", "ke", Some("epsilon 0.1;"));
+        buo01_run(&rc, &BUO01B_STEADY).expect("kEpsilon with epsilon 0.1");
+        let five = buo01b_case("buo01b_tb3_5", "ke", None);
+        buo01_run(&five, &["-iters", "5", "-check", "1", "-backend", "pbicgstab"]).expect("-iters 5");
+        assert!(buo01b_written(&rc, "1") == buo01b_written(&five, "1"), "epsilon 0.1 did not stop at unit 5");
+
+        let p = buo01b_case("buo01b_tb3_p", "ke", Some("p 1e3;"));
+        buo01_run(&p, &BUO01B_TRANSIENT).expect("transient p 1e3");
+        let none = buo01b_case("buo01b_tb3_none", "ke", None);
+        buo01_run(&none, &BUO01B_TRANSIENT).expect("transient, no control");
+        assert!(buo01b_written(&p, "0.1") != buo01b_written(&none, "0.1"), "p 1e3 was not honoured");
+    }
+
+    /// T-B4 (T20-BUO-01b DB1-DB3, host only): the names a run tests are the
+    /// names it reports, and `checked_residual_control` refuses exactly the
+    /// keys outside them.
+    #[test]
+    fn the_names_a_run_tests_are_the_names_it_reports() {
+        use ofgpu::models::TurbulenceSelection;
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
+        let sel = |m: RasModel| TurbulenceSelection { model: m, ..TurbulenceSelection::laminar() };
+        let fixed = ["U", "Ux", "Uy", "Uz", "p", "T"];
+
+        // by_field per model: the fixed six, then exactly the model's own.
+        for m in [
+            RasModel::Laminar,
+            RasModel::KEpsilon,
+            RasModel::LaunderSharmaKE,
+            RasModel::RealizableKE,
+            RasModel::RNGkEpsilon,
+            RasModel::KOmega,
+            RasModel::KOmega2006,
+            RasModel::KOmegaSST,
+            RasModel::KOmegaSstLM,
+            RasModel::KOmegaSstGamma,
+            RasModel::SpalartAllmaras,
+            RasModel::HybridSa,
+            RasModel::HybridSst,
+            RasModel::Les,
+        ] {
+            let s = sel(m);
+            let names: Vec<&str> = Residuals::default().by_field(ModelResiduals::of(&s)).iter().map(|(n, _)| *n).collect();
+            assert_eq!(names[..6], fixed, "{m:?}");
+            for n in &names[6..] {
+                assert!(s.transported_fields().contains(n), "{m:?} reports {n}, which it does not solve");
+            }
+            assert_eq!(names[6..].first().copied(), s.transported_fields().first().copied(), "{m:?}");
+        }
+        let sa = Residuals { k: 0.25, eps: 0.25, ..Residuals::default() }.by_field(ModelResiduals::of(&sel(RasModel::SpalartAllmaras)));
+        assert!(sa.iter().all(|(n, _)| *n != "k" && *n != "epsilon"), "SA reports k or epsilon: {sa:?}");
+        assert_eq!(sa.last(), Some(&("nuTilda", 0.25 as Scalar)));
+        let keqn = Residuals { k: 0.5, ..Residuals::default() }.by_field(ModelResiduals::OneEquation { name: "k" });
+        assert_eq!(keqn.last(), Some(&("k", 0.5 as Scalar)));
+
+        // checked_residual_control over mode x model x key.
+        let check = |transient: bool, m: RasModel, body: &str| {
+            let d = FoamDict::parse(&format!("SIMPLE\n{{\n    residualControl\n    {{\n        {body}\n    }}\n}}\n"), "fvSolution")
+                .expect("parse");
+            let rc = ofgpu::io::case::ResidualControl::read(&d);
+            assert!(!rc.is_empty(), "{body}");
+            let s = sel(m);
+            checked_residual_control(&rc, transient, &tested_residual_names(transient, ModelResiduals::of(&s)), &solved_residual_names(&s))
+        };
+        let refused = |r: Result<bool>| match r {
+            Err(Error::Refused(m)) => m,
+            other => panic!("expected R-RC1/R-RC2, got {other:?}"),
+        };
+        let (ke_s, sa_s, lam_s, tr) = (
+            "U, Ux, Uy, Uz, p, T, k, epsilon",
+            "U, Ux, Uy, Uz, p, T, nuTilda",
+            "U, Ux, Uy, Uz, p, T",
+            "U, Ux, Uy, Uz, p",
+        );
+        use RasModel::{KEpsilon as Ke, KOmegaSST as Sst, KOmegaSstLM as Lm, Laminar as Lam, SpalartAllmaras as Sa};
+        for (t, m, body) in [
+            (false, Sa, "\"(U|k|epsilon)\" 0.1;"),
+            (false, Sa, "nuTilda 0.1;"),
+            (false, Ke, "Ux 0.1;"),
+            (false, Sst, "omega 0.1;"),
+            (false, Ke, "\"(U|nuTilda)\" 1;"),
+            (true, Ke, "p 1e3;"),
+            (true, Ke, "Uz 1e3;"),
+            (false, Lam, "T 0.1;"),
+        ] {
+            assert!(check(t, m, body).expect(body), "{body} under {m:?}");
+        }
+        assert_eq!(refused(check(true, Ke, "\"(U|k|epsilon)\" 0.1;")), buo01b_rrc2("(U|k|epsilon) 1e-1", "k"));
+        assert_eq!(refused(check(false, Ke, "banana 0.1;")), buo01b_rrc1("banana 1e-1", "banana", ke_s, false));
+        assert_eq!(refused(check(false, Sa, "k 0.1;")), buo01b_rrc1("k 1e-1", "k", sa_s, false));
+        assert_eq!(refused(check(false, Lam, "k 0.1;")), buo01b_rrc1("k 1e-1", "k", lam_s, false));
+        assert_eq!(refused(check(true, Ke, "T 1e3;")), buo01b_rrc2("T 1e3", "T"));
+        assert_eq!(refused(check(true, Sst, "omega 1;")), buo01b_rrc2("omega 1e0", "omega"));
+        assert_eq!(refused(check(true, Ke, "nuTilda 0.1;")), buo01b_rrc1("nuTilda 1e-1", "nuTilda", tr, true));
+        let lm_s = "U, Ux, Uy, Uz, p, T, k, omega";
+        assert_eq!(
+            refused(check(false, Lm, "ReThetat 0.1;")),
+            buo01b_assembled(
+                "ReThetat 1e-1",
+                &format!("a steady ofgpu-buoyant run solves \"ReThetat\" but reports no residual for it, so it would never be tested; it tests {lm_s} (SPEC-LIT 13.4, 14)"),
+                BUO01B_FALLBACK_STEADY,
+            )
+        );
     }
 }

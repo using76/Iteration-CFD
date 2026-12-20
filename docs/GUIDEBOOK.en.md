@@ -766,7 +766,7 @@ field**.
 | `ofgpu-sa` | ν̃ — **U frozen** | directory |
 | `ofgpu-lowmach` | **U, p**, T, turbulence | directory / JSONC |
 | `ofgpu-buoyant` | **U, p**, T, buoyancy | directory |
-| `ofgpu-plume` | **U, p**, T, buoyant plume | directory |
+| `ofgpu-plume` | k, ε, T — **U frozen** (the flux is `phi` from disk, else potential flow); buoyancy enters only through k and ε production | directory |
 | `ofgpu-vof` | **U, p**, α — two-phase free surface, laminar or RAS (kEpsilon, realizableKE, kOmegaSST); with a `0/T` and each phase's `cp` and `kappa`, the mixture energy equation and thermal Marangoni (`dSigmaDT`, `T0`); cavitation (Kunz, Merkle, Schnerr-Sauer) with `phaseChangeModel`, and boiling and condensation (Lee) with the energy equation | directory |
 | `ofgpu-cht` | multi-region conduction + conjugate natural convection + thermal stress | JSONC |
 | `ofgpu-datacentre` | data-centre room (fans, tiles, humidity, metrics) | JSONC |
@@ -1495,6 +1495,24 @@ answer use `-restartFrom`; re-running the case starts from the initial fields in
 
 Intended (SPEC-LIT §13.4): there is no silent substitution. Pass `-permissive` to
 take documented defaults; it prints what it replaced with what.
+
+In a case whose pressure has no fixedValue boundary, pRefCell, pRefValue and pRefPoint in SIMPLE, PISO
+or PIMPLE are refused by name unless they state the solver's own level (p = 0 at cell 0); ofgpu-vof refuses every
+pRefValue there, because its solved field is p_rgh (SPEC-LIT §8.5).
+
+A k, epsilon or omega wall function (kqRWallFunction, epsilonWallFunction, omegaWallFunction,
+kLowReWallFunction) written on nut is refused by name, and so is a k-based nut wall function under an
+SA-background hybrid such as SpalartAllmarasDDES (SPEC-LIT §15.5, §56.7).
+
+A patch of type empty is accepted only where the mesh is one cell thick across it (2 empty faces on every cell,
+or 4 in 1-D); on a mesh more than one cell thick there, every solver but ofgpu-cht refuses it by name, as its faces
+contribute nothing and the first and last layers would see a gradient that is not there (SPEC-LIT §34.1).
+
+ofgpu-lowmach refuses by name an open (no -sealed) transient run on a mesh with no pressure boundary that
+carries a heater, chemistry, dust, a heated or cooled wall, radiation, parcels, a species source or a thermostat:
+with nowhere for the volume to go, use -sealed (p0 rising with the heat) (SPEC-LIT §25.2). A prescribed inflow on
+a mesh with no outlet (a net boundary flux), or an open patch whose flux no condition fixes, is refused in every
+mode, -sealed too: give it a fixedValue pressure patch (an outlet) (SPEC-LIT §25.2, §5.5).
 
 ### The non-orthogonality warning
 

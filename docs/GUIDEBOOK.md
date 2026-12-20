@@ -712,7 +712,7 @@ python tools\mesh\fluent_check.py tester_ours.msh tester_tet_geometry.json
 | `ofgpu-sa` | ν̃ — **U는 얼림** | 디렉터리 |
 | `ofgpu-lowmach` | **U, p**, T, 난류 | 디렉터리 / JSONC |
 | `ofgpu-buoyant` | **U, p**, T, 부력 | 디렉터리 |
-| `ofgpu-plume` | **U, p**, T, 부력 플룸 | 디렉터리 |
+| `ofgpu-plume` | k, ε, T — **U는 얼림** (흐름은 디스크의 `phi`, 없으면 퍼텐셜 유동), 부력은 k·ε의 생성항으로만 | 디렉터리 |
 | `ofgpu-vof` | **U, p**, α — 2상 자유표면, 층류 또는 RAS(kEpsilon, realizableKE, kOmegaSST); `0/T`와 각 상의 `cp`·`kappa`가 있으면 혼합물 에너지 방정식과 열 마랑고니(`dSigmaDT`, `T0`). `phaseChangeModel`로 공동 상변화(Kunz, Merkle, Schnerr-Sauer), 에너지 방정식과 함께 Lee 모델로 비등·응축 | 디렉터리 |
 | `ofgpu-cht` | 다영역 전도 + 켤레 자연대류 + 열응력 | JSONC |
 | `ofgpu-datacentre` | 데이터센터 룸(팬·타일·습공기·지표) | JSONC |
@@ -1413,6 +1413,24 @@ ofgpu-validate (f32)   1431 / 1655 checks passed in 95 sections (2026-10-20, 실
 
 의도된 동작입니다(SPEC-LIT §13.4) — 조용한 대체는 없습니다. 기본값으로
 넘어가려면 `-permissive`를 주십시오. 무엇을 무엇으로 대체했는지 출력합니다.
+
+압력에 fixedValue 경계가 없는 케이스에서 SIMPLE, PISO, PIMPLE의 pRefCell, pRefValue, pRefPoint는 솔버
+자신의 수준(셀 0에서 p = 0)을 적은 경우가 아니면 이름으로 거부됩니다. ofgpu-vof는 푸는 장이 p_rgh이므로 그때
+pRefValue를 모두 거부합니다(SPEC-LIT §8.5).
+
+nut에 적은 k, epsilon, omega 벽함수(kqRWallFunction, epsilonWallFunction, omegaWallFunction,
+kLowReWallFunction)는 이름으로 거부되며, SpalartAllmarasDDES 같은 SA 배경 하이브리드에서 k 기반 nut 벽함수도
+마찬가지입니다(SPEC-LIT §15.5, §56.7).
+
+empty 형식의 패치는 그 방향으로 격자가 한 셀 두께일 때만(모든 셀에 empty 면 2개, 1-D에서는 4개) 받아들입니다. 그 방향으로
+두 셀 이상인 격자에서는 ofgpu-cht를 뺀 모든 솔버가 이름으로 거부합니다. empty 면은 아무 기여도 하지 않아 첫 층과 마지막 층이 없는
+기울기를 보게 되기 때문입니다(SPEC-LIT §34.1).
+
+ofgpu-lowmach는 압력에 fixedValue 경계가 없는 격자에서 -sealed 없이(열린 도메인) 과도 실행하면서 히터, 화학,
+분진, 가열되거나 냉각되는 벽, 복사, 입자(parcels), 화학종 소스(species.sources)나 서모스탯을 가진 경우를 이름으로
+거부합니다. 부피가 빠져나갈 곳이 없으므로 열과 함께 p0가 오르는 -sealed를 쓰십시오(SPEC-LIT §25.2). 출구가 없는
+격자에 유입을 정한 경우(속도 조건이 정한 경계 유량의 합이 0이 아님)나 유량을 아무 조건도 정하지 않는 열린 패치는
+-sealed를 포함해 모든 실행 방식에서 거부합니다. 압력에 fixedValue 패치(출구)를 주십시오(SPEC-LIT §25.2, §5.5).
 
 ### 비직교 경고
 

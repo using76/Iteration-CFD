@@ -3568,6 +3568,27 @@ pub fn solve(
         ctrl.solver == LinearSolverKind::PCG || ctrl.precon == Preconditioner::Dic;
 
     if needs_symmetry {
+        // R-S1 (T20-BUO-01a, SPEC-LIT 113.2): the check below reads two
+        // scalars back, the third host round trip of a solve. Inside a
+        // capture it is refused here, by name, before anything launches.
+        if gpu.is_capturing() {
+            return Err(Error::Config(if ctrl.solver == LinearSolverKind::PCG {
+                "solver::solve was called inside a CUDA-graph capture with solver PCG. PCG \
+                 checks that the matrix is symmetric before every solve with a device-to-host \
+                 copy (SPEC-LIT 8.2), and a graph cannot record that copy or the decision the \
+                 host makes on it. Use solver PBiCGStab for a captured solve - SPEC-LIT 113.2 \
+                 and SPEC-LIT 81.3"
+                    .to_string()
+            } else {
+                "solver::solve was called inside a CUDA-graph capture with preconditioner DIC. \
+                 DIC checks that the matrix is symmetric before every solve with a \
+                 device-to-host copy (SPEC-LIT 21), and a graph cannot record that copy or the \
+                 decision the host makes on it. Use preconditioner DILU, the asymmetric form of \
+                 the same factorisation, which runs no check, for a captured solve - SPEC-LIT \
+                 113.2 and SPEC-LIT 81.3"
+                    .to_string()
+            }));
+        }
         let d = symmetry_defects(gpu, k, w, a, m)?;
         if !d.is_symmetric() {
             if ctrl.solver == LinearSolverKind::PCG {
@@ -5685,6 +5706,45 @@ mod tests {
             .capture(|_| solve_pbicgstab(&r.gpu, &r.k, &mut psi, &r.a, &r.m, &mut w, &fixed).map(|_| ()))
             .expect("a fixed-iteration capture after the refusals");
         assert!(g.is_some(), "the fixed-iteration capture after the refusals recorded nothing");
+    }
+
+    /// T-A3 (T20-BUO-01a, SPEC-LIT 113.2): `solve` with `PCG` or `DIC` runs a
+    /// symmetry check that reads two scalars back, so inside a capture it is
+    /// refused by name before anything launches (R-S1); DILU still captures
+    /// right after, and outside a capture the DIC solve still runs.
+    #[test]
+    fn a_symmetry_checked_solve_is_refused_by_name_inside_a_capture() {
+        let n = 29;
+        let Some(r) = rig(n, 606, true) else { return };
+        let mut psi: DevBuf<Scalar> = r.gpu.zeros(n).expect("psi");
+        let mut w = SolverWorkspace::for_mesh(&r.gpu, &r.m).expect("workspace");
+        let fixed = SolverControls { max_iter: 5, fixed_iters: true, report_residuals: false, ..tight() };
+        let dic = SolverControls { precon: Preconditioner::Dic, ..fixed };
+        let pcg = SolverControls { solver: LinearSolverKind::PCG, precon: Preconditioner::Diagonal, ..fixed };
+        let want_dic = "solver::solve was called inside a CUDA-graph capture with preconditioner DIC. DIC checks that the matrix is symmetric before every solve with a device-to-host copy (SPEC-LIT 21), and a graph cannot record that copy or the decision the host makes on it. Use preconditioner DILU, the asymmetric form of the same factorisation, which runs no check, for a captured solve - SPEC-LIT 113.2 and SPEC-LIT 81.3";
+        let want_pcg = "solver::solve was called inside a CUDA-graph capture with solver PCG. PCG checks that the matrix is symmetric before every solve with a device-to-host copy (SPEC-LIT 8.2), and a graph cannot record that copy or the decision the host makes on it. Use solver PBiCGStab for a captured solve - SPEC-LIT 113.2 and SPEC-LIT 81.3";
+        for (ctrl, want) in [(&dic, want_dic), (&pcg, want_pcg)] {
+            let err = r
+                .gpu
+                .capture(|_| solve(&r.gpu, &r.k, &mut psi, &r.a, &r.m, &mut w, ctrl).map(|_| ()))
+                .err()
+                .expect("a symmetry-checked solve inside a capture must be refused");
+            match err {
+                Error::Config(m) => assert_eq!(m, want),
+                other => panic!("expected Error::Config, got {other}"),
+            }
+        }
+
+        // Nothing left armed: DILU through `solve` captures on the same Gpu.
+        let dilu = SolverControls { precon: Preconditioner::Dilu, ..fixed };
+        let g = r
+            .gpu
+            .capture(|_| solve(&r.gpu, &r.k, &mut psi, &r.a, &r.m, &mut w, &dilu).map(|_| ()))
+            .expect("a DILU capture after the refusals");
+        assert!(g.is_some(), "the DILU capture after the refusals recorded nothing");
+
+        // Outside a capture the DIC solve still runs on the symmetric matrix.
+        solve(&r.gpu, &r.k, &mut psi, &r.a, &r.m, &mut w, &dic).expect("DIC outside a capture");
     }
 }
 

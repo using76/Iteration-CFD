@@ -882,6 +882,8 @@ fn the_refusal_is_measured_and_not_asserted() {
 /// `models/k_epsilon`'s runs the default, so no test in this crate had ever
 /// captured a `PCG` solve. This one does, and requires it to fail naming the
 /// call - so if the check ever moves onto the device, this test says so.
+/// Since T20-BUO-01a `solve` refuses it itself, by the setting's name, before
+/// the check's copy (R-S1, SPEC-LIT 113.2).
 ///
 /// The consequence for a case is concrete and worth stating plainly: choosing
 /// `PCG` in `fvSolution` costs that equation its CUDA graph, whatever
@@ -942,9 +944,14 @@ fn a_pcg_solve_is_not_capturable_and_says_which_call() {
             ),
             Err(e) => e.to_string(),
         };
+        // T20-BUO-01a: refused by name by `solve` itself (R-S1, SPEC-LIT
+        // 113.2) before the check's copy, rather than by the download guard.
+        let setting = if what == "PCG" { "solver PCG" } else { "preconditioner DIC" };
         assert!(
-            err.contains("Gpu::download"),
-            "{what} must be refused by the download guard, naming the call - \
+            err.contains("solver::solve was called inside a CUDA-graph capture")
+                && err.contains(setting)
+                && err.contains("SPEC-LIT 113.2"),
+            "{what} must be refused by name, naming the call and the setting - \
              got: {err}"
         );
     }

@@ -494,6 +494,12 @@ rAtU = 1 / (A_P - Σ_N a_N/V_P)          instead of 1/A_P
 Issa (1986). Transient, non-iterative: one momentum predictor followed by two
 or more pressure correctors, with `H` re-evaluated between correctors.
 
+### 5.5 A pinned pressure whose boundary cannot balance
+
+*(2026-12-21, T18-CHEM-02 ADDENDUM 2 with T20-BUO-02 §3.1, decided by recommendation)* Summing the pressure equation's source over the cells telescopes: `Σ_c Σ_f (±φ_f) = Σ_b φ_b`, the internal faces cancelling. A pressure with no Dirichlet face (`Simple::pressure_is_pinned`) owns none of the boundary flux, so its equation is solvable only if the flux the velocity conditions fix sums to zero; when it does not, `assemble_pressure`'s pinned branch (`smpSubScalar`) removes the mean of the source and the difference `Σ_b φ_b / n` appears as a uniform source (or sink) in every cell, every iteration. Volume, and the mass it carries, is then made or destroyed in the interior with no face carrying it, while the run converges and exits 0. The same holds for a face whose flux no condition fixes (`U` `zeroGradient` or `inletOutlet` with `p` `zeroGradient`): its flux is the momentum predictor's and nothing balances it against the rest of the boundary.
+
+`ofgpu::simple::pinned_boundary(gpu, hm, u)` measures it once, at setup, on the pinned path only (one download of `u.bc_kind` and `u.bf`), and `classify_pinned_boundary` (host) decides. Each face's `U` kind takes one of four roles: **skipped** (no flux by geometry) `Empty`, `Symmetry` (`slip` included), `Wedge`, `Cyclic` (`processor`, `cyclicAMI` included); **prescribed** `FixedValue` (walls, `noSlip`, the wall-velocity names and the inlet names that lower to it), `FlowRateInletVelocity`, `MovingWallVelocity`, `DirectionMixed`; **adaptive** (the setup value is a seed or a draw, refreshed while the run goes) every face in a rule range of `u.mapped`, `u.turbulent`, `u.synthetic` or `u.vof_rules`, and the kinds `outletMappedUniformInlet` and `matchedFlowRateOutletVelocity`; **open** every other kind (an unknown label too: refusing by name is the conservative default). Over the prescribed faces, in f64 and face order, `φ_b = U_b·S_f`, `net = Σφ_b` (outward positive), `gross = Σ|φ_b|` and `scale = Σ|U_b||S_f|`. The verdict, in this order: **Open** (the first open face in mesh order, naming its patch and kind), then **Adaptive** (the first adaptive face: the setup sum cannot decide it, so the run goes on as before), then **Unbalanced** when `scale > 0` and `|net| > PINNED_BALANCE_TOL · scale` (`PINNED_BALANCE_TOL = 1e-6`; the named patch is the one whose own prescribed net flux is largest in magnitude, the first in mesh order on a tie), else **Balanced**. The tolerance is taken against `scale`, not `gross`, because a tangential lid on a non-Cartesian mesh gives `|φ_b|` of round-off size on every face, so a `gross`-relative test would refuse a closed cavity on noise (`pinned_boundary_tests` L6: a unit lid plus 1e-12 of its normal, `|net|/scale` = 1e-12 while `|net|/gross` = 1); 1e-6 cannot be tripped by f32 rounding of a balanced case (the 4³ plume balanced at 0.61 m/s, `pinned_boundary_tests` L2: `|net|/scale` 1.6e-16 in f64 and 3.8e-8 in the single build), while a real imbalance is O(1). `PinnedBoundary::value()` is the value string every driver's refusal quotes: `a prescribed net {inflow|outflow} of {|net|:.6e} m3/s ({100|net|/gross:.3}% of the {gross:.6e} m3/s the velocity conditions prescribe), most of it through patch {patch}` and `patch {patch}: U {kind} leaves its face flux to the momentum predictor`. It is a setup-time check of the velocity boundary and changes no number; `ofgpu-lowmach` refuses Open and Unbalanced as R-O2 (§25.2).
+
 ---
 
 ## 6. Turbulence
@@ -773,6 +779,8 @@ rather than to discretisation error. This is the classic silent failure of FFT
 Poisson solvers.
 
 All-Neumann has a null space (the constant); zero the zero-wavenumber mode.
+
+*(2026-12-20, D17-U01a)* **A stated pressure reference, where the level is the solver's own.** When no boundary fixes the pressure level (`Simple::pressure_is_pinned`, `Vof::pressure_is_pinned`) the engine removes this null space itself: the solved field is held at 0 in cell `reference_cell()` (= 0) after every pressure solve. `pRefCell`, `pRefValue` and `pRefPoint` in `SIMPLE`, `PISO` or `PIMPLE` were read by no driver: with `pRefCell 3; pRefValue 1e5;` the pinned 8 x 8 x 1 cavity in ofgpu-buoyant and ofgpu-lowmach, and the sealed 20 x 30 x 1 dam break in ofgpu-vof, each exited 0 and wrote output byte-identical to the same case without the entries. `io::case::PressureReference::read` now reads the three (the later dictionary wins per entry, `AlgorithmControls::read`'s rule; a present and unreadable entry is `io::contract::unreadable`'s `Error::Config`), and `refuse_unhonoured`, called in ofgpu-buoyant, ofgpu-lowmach and ofgpu-vof once the pinned status is known (after `initialise`, before the first step), refuses by name in a pinned run, in this order, a `pRefCell` other than the reference cell, any `pRefPoint` (no point location is done) and a `pRefValue` other than 0. Where the solved field is `p` (ofgpu-buoyant, ofgpu-lowmach) `pRefCell 0` and `pRefValue 0` state exactly what the solver does and are accepted; where it is `p_rgh` (ofgpu-vof) `p` in that cell is `rho (g . x)` (§20.5), so every stated `pRefValue` is refused, 0 included. In an unpinned run all three are inert by their own definition and accepted. Out of reach: ofgpu-cht and ofgpu-datacentre read only their own JSONC formats, ofgpu-par solves no case pressure, ofgpu-compressible never pins (§124.4), the frozen-flow drivers solve no pressure, and a JSONC case has no such key (`JsonAlgorithm` denies unknown fields), so ofgpu-lowmach's JSONC route finds none. The refusal (R-U2, `unsupported_note`, `Error::Refused`) names `<dict>/<entry>` and the value as read (a number prints as the f64 it parsed, so `1e5` reads `100000`), offers `available: <reference cell>` for `pRefCell`, `available: 0` for a `p` driver's `pRefValue` and no menu otherwise; its note is "this run's {solved} has no fixedValue boundary, so the solver fixes its level itself: {solved} is 0 at cell {reference_cell} after every pressure solve (SPEC-LIT 8.5){vof}; ofgpu does not read a stated pressure reference. Remove the entry, or give {solved} a fixedValue boundary", `{vof}` empty for `p` and ", and p there is rho (g . x) of that cell, not a stated value (SPEC-LIT 20.5)" for `p_rgh`; `-permissive` substitutes "the solver's own level ({solved} = 0 at cell {reference_cell})", today's run. On the cavity its first line is `SIMPLE/pRefCell: "3" is not supported by ofgpu; available: 0`. Measured after: the three pinned legs with the entries are refused with nothing written (ofgpu-buoyant exit 1; ofgpu-lowmach exit 3, `run ended: refused | SIMPLE/pRefCell: "3" is not supported by ofgpu; available: 0 | exit code 3`; ofgpu-vof exit 1 on `PIMPLE/pRefCell`); under `-permissive` each prints two warnings (`pRefCell`, `pRefValue`) and writes output byte-identical to the case without the entries; the open dam break with the entries, whose `p_rgh` is fixed on the atmosphere, runs unchanged. Honouring a stated reference is not done (an opt-in candidate).
 
 ---
 
@@ -1328,6 +1336,8 @@ printed once per setting and falls back to a documented default. It exists so a
 case migrated from elsewhere can be run at all, and it must print what it
 substituted, every time, on stderr.
 
+*(2026-12-20, D17-U03, docs/17 A141)* **One scheme for every equation when `-endTime` promotes a steadyState case.** `ofgpu-lowmach` promotes a case's `steadyState` to `Euler` when `-endTime` is given, and prints it. The promotion reached the flow and energy controls but not `CaseControls::turb`, which the turbulence model is selected and built from, so a RAS case ran its turbulence steady inside a transient run and a steadyState LES or DES case given `-endTime` was refused by the steady guards of §30.2 and §57.10. `reconcile_run_mode` now writes the run's scheme into `cc.turb.ddt` and `cc.turb.steady` before `select_turbulence_model`; the promotion line prints once, and a transient case run without `-endTime` keeps its refusal (now raised before selection, same text), and under `-permissive` its `steadyState` fallback reaches the flow and energy while `cc.turb` keeps the case's scheme, as every permissive run before it did. Only the scheme is reconciled: relaxation factors and every other read-time default stay as the case lowered them. Proof: the knob duct as a steadyState case (SIMPLE) and as an Euler case (PIMPLE), relaxation factors stated alike, run with `-endTime 2e-3 -deltaT 1e-3`, write byte-identical files in `0.002/` (before the fix `T`, `U`, `epsilon`, `k`, `nut`, `p` and `rho` differed), and the steadyState Smagorinsky duct runs its two steps.
+
 #### 13.4.1 A setting must REACH the solver, and it must be shown to
 
 §13.4 above is about a setting the solver *cannot* honour. This subsection is
@@ -1439,7 +1449,7 @@ named `every_wired_setting_changes_what_the_run_writes`:
 | driver | case the pair is built on | settings turned |
 |---|---|---|
 | `ofgpu-lowmach` | generated JSONC text | 13 |
-| `ofgpu-plume` | `blockgen::write_case(Plume, 8×8×8)` | 11 |
+| `ofgpu-plume` | `blockgen::write_case(Plume, 8×8×8)` | 12 (the `controlDict/writePrecision` knob, T20-PLM-02) |
 | `ofgpu-buoyant` | `blockgen::write_case(Plume, 8×8×8)` | 17 |
 | `ofgpu-vof` | `blockgen::write_case(DamBreak, 20×30×1)` | 22 |
 | `ofgpu-k-epsilon` | `blockgen::write_case(Channel, 16×10×1)` | 11 |
@@ -1561,6 +1571,52 @@ same way rather than dropped:
   test would see is a hard zero and it would be met on the second iteration of
   any run. A setting that is read, stored and cannot be tested is the inert
   setting of §13.4.1, so the COMBINATION is refused by name.
+  *(2026-12-21, T20-BUO-01b)* `ofgpu-buoyant` refuses the same combination
+  with the same text (R-FX). Before, it kept the control out of the solve and
+  the stop and still printed it in the Numerics block as tested "(on the
+  INITIAL residual)": on the generated 8³ plume `p 0.5` under `-iters 8
+  -check 1 -fixedIters 3` and `p 1e3` under `-endTime 0.1 -deltaT 0.05
+  -fixedIters 3` wrote fields byte-identical to the no-control runs, while
+  their read-residual twins were honoured (the steady one stopped at unit 4,
+  the transient one wrote different fields). R-FX is checked first; the name
+  checks of R-RC1/R-RC2 below run only when residuals are read.
+  `-permissive` keeps the old run.
+* **`residualControl` names under `ofgpu-buoyant`** *(2026-12-21,
+  T20-BUO-01b)*. A key naming a field the run did not test was silently
+  ignored, matched against the wrong field, or met by a zero. Measured on the
+  generated 8³ plume (`-iters 300 -check 1`, `-backend pbicgstab`): under
+  SpalartAllmaras `nuTilda 0.1` never stopped the run (300 units: the residual
+  was reported as `k` and `epsilon`), while `k 0.1` stopped it at unit 20 on
+  `nu~`'s residual; under kEpsilon `nuTilda 0.1` ran 300 units silently; a
+  laminar `k 0.1` "converged" at unit 2 on a reported `k` of zero; in a
+  transient run (`-endTime 0.1 -deltaT 0.05`) `T 1e3` and `k 1e3` wrote
+  fields byte-identical to no control, because a transient run tests
+  `residualControl` only in the PIMPLE outer correctors (§14). What a run
+  TESTS: a steady run, at its run level, `U` (the worst component), `Ux`,
+  `Uy`, `Uz`, `p`, `T` and the model's own fields (k-epsilon family `k`,
+  `epsilon`; k-omega family, the transition and hybrid forms included, `k`,
+  `omega`; SpalartAllmaras and its hybrids `nuTilda`; LES kEqn `k`; laminar
+  and the algebraic LES nothing); a transient run `U`, `Ux`, `Uy`, `Uz` and
+  `p`. A key (or each alternative of `"(a|b)"`) naming a field the run solves
+  but does not test is refused (R-RC2); else a key naming no tested field is
+  refused (R-RC1); an alternative naming a field the run does not solve is
+  inert. Both through `unsupported_note`, before any field is set up:
+  R-RC1's note `"<key>" names no field this ofgpu-buoyant run tests; it tests
+  <tested> (SPEC-LIT 13.4, 14)`; R-RC2's `in a transient run ofgpu-buoyant
+  tests residualControl inside the PIMPLE outer correctors, which report U,
+  Ux, Uy, Uz and p, so "<name>" would never be tested (SPEC-LIT 14)` (in a
+  steady run, for a transition model's `gamma`/`ReThetat`: `a steady
+  ofgpu-buoyant run solves "<name>" but reports no residual for it, so it
+  would never be tested; it tests <tested> (SPEC-LIT 13.4, 14)`).
+  `-permissive` keeps the old run bitwise: the control reaches `Simple` and
+  the run unchanged and the run level matches it against the old names (`U`,
+  `p`, `k`, `epsilon` or `omega`, `T`, where `k` and `epsilon` carry
+  SpalartAllmaras's `nu~` residual or a laminar run's zeros). The printed
+  residual block keeps its `k`/`epsilon` labels (the studio's parser reads
+  that line). Tests: `a_spalart_allmaras_case_is_stopped_by_its_nu_tilda_control`,
+  `a_control_naming_a_field_the_run_does_not_test_is_refused_by_name`,
+  `an_honoured_control_moves_nothing`,
+  `the_names_a_run_tests_are_the_names_it_reports`.
 
 `ofgpu-vof` acquired five refusals of the ordinary "recognised, not
 implemented" kind at the same time, all of which used to parse and vanish:
@@ -1685,8 +1741,8 @@ that no reader asks for are listed as owed rather than hidden.
 
 | setting | honoured | aliases (same thing) | refused by name | `-permissive` runs | proof |
 |---|---|---|---|---|---|
-| `solvers/<var>/solver` (`src/io/case.rs`, `LinearSolverKind::from_name`) | `PBiCGStab`; `PCG` (symmetric matrices only, checked at solve time, §8.2); `GAMG` on a pressure equation solved by `PbicgstabBackend`, with the sub-entries of §141.7; `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `BiCGStab`, `PBiCCCG`, empty → PBiCGStab; `CG`, `PPCG` → PCG | `GAMG` where no hierarchy is built: every equation outside `PbicgstabBackend` (§141.7), refused by `solver::solve` naming `set_gamg` (§141.5); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `smoothSolver`, `PBiCG`, `PPCR`, anything else | PBiCGStab | `io::case::tests::an_unimplemented_solver_is_an_error_that_names_it`; `solver::tests::gamg_without_a_hierarchy_is_refused_by_name`; `pressure::tests::gamg_on_the_pressure_equation_is_served_with_a_hierarchy_of_its_matrix`; `tests/gamg_case.rs` (§141.7); the `solvers/p/solver` knob of `ofgpu-buoyant`'s pair test; `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, the `solvers/p_rgh/solver` knob of `ofgpu-vof`'s pair test, `tests/vof_gamg.rs` (§20.10) |
-| `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7); `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7); `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, `vof_tests::a_gamg_entry_on_u_is_a_named_error`, `tests/vof_gamg.rs` (§20.10) |
+| `solvers/<var>/solver` (`src/io/case.rs`, `LinearSolverKind::from_name`) | `PBiCGStab`; `PCG` (symmetric matrices only, checked at solve time, §8.2); `GAMG` on a pressure equation solved by `PbicgstabBackend`, with the sub-entries of §141.7; `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `BiCGStab`, `PBiCCCG`, empty → PBiCGStab; `CG`, `PPCG` → PCG | `GAMG` where no hierarchy is built: every equation outside `PbicgstabBackend` (§141.7), refused by `solver::solve` naming `set_gamg` (§141.5); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `smoothSolver`, `PBiCG`, `PPCR`, anything else; `PCG` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1) | PBiCGStab | `io::case::tests::an_unimplemented_solver_is_an_error_that_names_it`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::gamg_without_a_hierarchy_is_refused_by_name`; `pressure::tests::gamg_on_the_pressure_equation_is_served_with_a_hierarchy_of_its_matrix`; `tests/gamg_case.rs` (§141.7); the `solvers/p/solver` knob of `ofgpu-buoyant`'s pair test; `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, the `solvers/p_rgh/solver` knob of `ofgpu-vof`'s pair test, `tests/vof_gamg.rs` (§20.10) |
+| `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7); `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace; `DIC` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1) | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7); `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, `vof_tests::a_gamg_entry_on_u_is_a_named_error`, `tests/vof_gamg.rs` (§20.10) |
 | GAMG sub-entries `smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `cacheAgglomeration`, `precision`, `mergeLevels`, `agglomerator` (`src/io/case.rs`, `read_gamg_controls`; JSONC `numerics.solvers[].gamg`, §141.7, §141.12) | `Chebyshev`, `l1Jacobi`, `Jacobi`; whole-number counts (sweeps `>= 0` with a non-zero sum, the other two `>= 1`); a Switch; `precision` `native` or `single` (dictionary route only); `mergeLevels 1` | — | `GaussSeidel`, `DICGaussSeidel`, `symGaussSeidel`, `nonBlockingGaussSeidel`, `DIC`, `DILU`, `FDIC` and anything else as `smoother`; `mergeLevels` other than 1; every `agglomerator`; a malformed count or switch, a `precision` other than `native`/`single` (not downgradable); in JSONC `mergeLevels`/`agglomerator`/`precision` as unknown keys and a `gamg` block on a rule naming no GAMG | Chebyshev; `mergeLevels 1`; the native aggregation | `tests/gamg_case.rs`: `every_gamg_key_reaches_the_solve` (one §13.4.1 pair per key), `unsupported_gamg_values_are_refused_by_name_with_the_alternative`; `tests/amg_single.rs`: `the_gamg_precision_key_reaches_the_solve` (§141.12.1); `io::case_json::tests::a_jsonc_gamg_block_reaches_the_controls_and_its_refusals_name_the_key` |
 | CHT `numerics.solver`, `numerics.preconditioner` (`src/io/case_cht.rs`) | `PCG`, `PBiCGStab`; `DIC`, `DILU`, `diagonal`, `none` | none | `GAMG`, anything else | PCG; DIC | `io::case_cht::tests::a_preconditioner_of_none_lowers_to_none` — `none` lowered to Jacobi, **was silent**; `io::case_cht::tests::two_cases_differing_only_in_the_preconditioner_produce_different_output` |
 | `ddtSchemes/default` (`src/timescheme.rs`, `DdtScheme::parse`) | `steadyState`, `Euler`, `backward`, `CrankNicolson <θ>` with θ in (0, 1], `localEuler`; a `bounded` prefix is accepted and ignored (documented) | `euler`; `LocalEuler`; `CrankNicholson` | `CoEuler`, `SLTS`, bare `bounded` (recognised, not implemented); anything else; per equation: `CrankNicolson` under implicit relaxation, `localEuler`/`CrankNicolson` on `T`, a steady scheme under DES; `CrankNicolson` on the mass-weighted §86 equation, on a decomposed equation, and in a `RasCore` solve with a relaxation factor other than 1 (§13.1); `CrankNicolson` on `U` with a relaxation factor other than 1 at the solve, on a routed or decomposed momentum equation, or on a moving mesh (§13.1); in `ofgpu-vof` everything but `Euler` — an UNPARSEABLE name **was silent** there (folded into Euler) | Euler (OpenFOAM route, `read_fv_schemes`); the JSONC route's `numerics.ddt` refusal is NOT downgradable — a stated asymmetry | `timescheme::tests`; `io::case::tests::ddt_schemes_reaches_the_controls_in_full`; `vof::tests::a_ddt_scheme_that_is_not_euler_is_refused_by_name_even_when_unparseable`; `scalar_transport::tests::crank_nicolson_refusals_name_the_setting`; `momentum::tests::crank_nicolson_on_momentum_refuses_what_it_cannot_weight` |
@@ -1697,6 +1753,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `boundaryField/<patch>/type` (`src/field.rs`, `BcKind::from_name`) | `IMPLEMENTED_BC_NAMES` | `noSlip` → fixedValue (zero); `freestream`, `freestreamVelocity` → mixed; `slip`, `symmetryPlane` → symmetry; `wedge` → the rotational self-couple of §119.2, on a patch the mesh types `wedge` only; `cyclicSlip`, `processor` → cyclic; `cyclicAMI` → cyclic, its two patches imprinted conformal as the polyMesh is read (§120.13); `freestreamPressure` → inletOutlet; `uniformFixedGradient` → fixedGradient; `uniformFixedValue`, `fixedProfile` → fixedValue, `uniformInletOutlet` → inletOutlet, `uniformTotalPressure` → totalPressure, each reading its Function1 entry (§120.1); `compressible::alphatJayatillekeWallFunction` → thermalWallFunction (announced once, §29.3) | `outletInlet` (the reverse switch — **was silent**, mapped to inletOutlet), `nutkAtmRoughWallFunction`, anything else; permanently, with a reason (§120): `coded*`, `#codeStream`, `cyclicACMI`, `cyclicRepeatAMI`, `nonConformal*`, `v2WallFunction`, `fWallFunction`, `wave*` (not `waveTransmissive`), `activeBaffleVelocity`, `activePressureForceBaffleVelocity` (§158.8) | calculated (a fixed value at the file's `value`) | `field_setup::tests::every_bc_name_round_trips_to_the_condition_it_names`; `field::tests::cyclic_ami_is_the_conformal_cyclic_its_imprint_makes`; `field_setup::tests::nutk_atm_rough_wall_function_is_an_error_naming_the_two`; `field::tests::every_catalogue_name_has_a_status`; `field::tests::the_permanent_refusals_name_their_reason` |
 | `-output` (`src/io/output_plan.rs`, `parse_output_formats`); JSONC `output` block | `foam`, `vtu`, `nvdb`, `vdb`, `usda`; JSONC `vis` = `vdb`/`nvdb`, `exact` = `vtu`/`openfoam`/`foam`, precision `fp32`/`fp16` | `openfoam` → foam (JSONC) | anything else; a format in the wrong column (with a note) | NOT downgradable: `-output` is a plain error outside the contract — stated, not changed | `io::output_plan::tests::{a_format_from_the_wrong_column_is_refused_naming_the_right_one, an_unrecognised_format_names_that_sub_blocks_menu}` |
 | `controlDict/adjustTimeStep` | `yes` in `ofgpu-vof` only (with `maxCo`, `maxDeltaT`) | — | `yes` under every other driver | a fixed `deltaT` | `io::case::tests` (§20.2 row); `ofgpu-vof`'s pair test |
+| `controlDict/writePrecision`, `writeFormat`, `writeCompression` in `ofgpu-plume` (`src/bin/plume.rs`, `read_write_controls`, T20-PLM-02) | `writePrecision`: a whole number ≥ 1, absent 6, on `k`, `epsilon`, `T`, `nut`; `phi` stays at round-trip precision (17 in f64, *DESIGN*, `io::fields::PHI_PRECISION`); under `single` at most 9 digits print (§118.6). `writeFormat ascii`. `writeCompression` off (and its Switch spellings, `uncompressed`) | — | `writeFormat` other than `ascii` (R-W1); `writeCompression` on or `compressed` (R-W2), each **was silent**; a malformed `writePrecision` (R-W3) or `writeCompression` (R-W4), **was silent** | ASCII, uncompressed, 6 digits: today's bytes | `ofgpu-plume`'s `the_control_dict_write_keys_are_read_or_refused_by_name`, `the_written_fields_carry_the_stated_write_precision`, and the `controlDict/writePrecision` knob of its pair test |
 | `solvers/alpha.<phase1>/*` and `<algo>/nAlphaSubCycles`, `nAlphaCorr`, `MULESCorr`, `alphaApplyPrevCorr` in `ofgpu-vof` (`src/vof.rs`, T20-VOF-01) | `cAlpha`; `nAlphaSubCycles` (a prescribed count, 1 to `maxAlphaSubCycles`, guarded by `maxAlphaCo` at run time, §20.2); `nLimiterIter`; `nAlphaCorr 1`, `MULESCorr no`, `alphaApplyPrevCorr no` accepted as what the step does. Those three, like `Gauss linear` and a laminar `momentumTransport` below, are accepted only at the one value the step always takes, so they have no §13.4.1 pair: there is no second honoured value | `<algo>/cAlpha`, `<algo>/nAlphaLimiterIters`, `<algo>/nAlphaSubCycles`; a quoted pattern key (`"alpha.*"`) | every other entry and value (`solver`, `smoother`, `tolerance`, `nSweeps`, geometric-VOF keys, ...), each **was silent**; `nAlphaSubCycles` outside 1 to `maxAlphaSubCycles`, an unreadable count or switch, and the two spellings of one quantity disagreeing (`Error::Config`, not downgradable) | the explicit FCT step, the entry ignored | `vof::tests::{the_alpha_entries_the_step_cannot_honour_are_refused_by_name, the_alpha_entries_that_map_onto_the_step_are_honoured, a_prescribed_alpha_sub_cycle_count_is_taken_exactly_or_refused, c_alpha_is_read_from_the_algorithm_dictionary_the_case_wrote}`; the `nAlphaSubCycles` (both spellings), `nLimiterIter` and `solvers/alpha.water/cAlpha` knobs of `ofgpu-vof`'s pair test |
 | `divSchemes/div(phi,alpha…)`, `div(phirb,alpha…)` in `ofgpu-vof` (T20-VOF-01) | `Gauss linear` (the linear high-order face value of §20.2's FCT) | `divSchemes/default` when there is no entry; `div(T,alpha)` for `div(T,alpha.<phase1>)` | anything else (`Gauss vanLeer`, `Gauss interfaceCompression …`, `Gauss MPLIC`, `bounded Gauss …`), **was silent** | `Gauss linear` | `vof::tests::alpha_div_schemes_other_than_gauss_linear_are_refused_by_name` |
 | `momentumTransport` / `turbulenceProperties` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-01, T20-VOF-03) | the laminar spellings: `simulationType laminar` (model absent or `Stokes`); `RAS`/`RASModel` with the model absent, empty or `laminar`; and (§20.6, T20-VOF-03) `RAS`/`RASModel` with `kEpsilon`, `realizableKE` or `kOmegaSST` (and the registry's capitalised spellings), run in the mixture on `mu_eff = mu_mix + rho_mix nu_t`; `turbulence off` with one of the three runs laminar, bit for bit | `vof_tests::a_turbulent_dam_break_runs_with_each_of_the_three_models` (each closure against the laminar run of the same dam break) | every other RAS model (`RNGkEpsilon`, `kOmega`, `LaunderSharmaKE`, `SpalartAllmaras`, `kOmegaSSTLM`, `kOmegaSSTGamma`, ...) and every other `simulationType`, **was silent** (run laminar) before T20-VOF-01; under §20.6 also `adjustTimeStep yes`, `-maxCo`, `-restartWrite`/`-restartFrom`, a missing `0/k`, `0/<epsilon\|omega>` or `0/nut`, and an `endTime` that is not a whole number of `deltaT` (`Error::Config`, not downgradable) | laminar (the mixture viscosity alone) | `vof::tests::{momentum_transport_other_than_the_three_ras_models_is_refused_by_name, every_laminar_spelling_of_momentum_transport_is_accepted, the_ras_case_controls_follow_the_vof_case}`; `vof_tests::{a_turbulent_dam_break_runs_with_each_of_the_three_models, a_turbulent_run_refuses_what_it_cannot_honour}`; `tests/vof_ras.rs` (the §20.6 gate) |
@@ -1708,7 +1765,12 @@ that no reader asks for are listed as owed rather than hidden.
 
 **Owed, and listed so nobody rediscovers them.** (i) `controlDict/writeFormat`, `writeControl`,
 `writeInterval`, `purgeWrite` are read by no driver; the writer is ASCII at `writePrecision`, and
-`cases/plumeB` writes `writeFormat ascii`, which is what it gets. (ii) `solvers/<var>Final` and the
+`cases/plumeB` writes `writeFormat ascii`, which is what it gets. *(2026-12-20, T20-PLM-02) Correction: no
+driver read `writePrecision` either. Every OpenFOAM-format writer wrote volume fields at 6 significant
+digits and `phi` at round-trip precision (§118.6), ASCII and uncompressed, whatever `controlDict` stated
+(`rust/src/io/writer.rs` `FoamWriter`, `rust/src/bin/plume.rs` `FieldWriter`). `ofgpu-plume` honours
+`writePrecision` and refuses binary and compressed output by name since T20-PLM-02 (the row above);
+every other driver is owed the same (docs/17).* (ii) `solvers/<var>Final` and the
 smoothSolver sub-entries (`smoother`, `nSweeps`) are read by nobody, and so are OpenFOAM's GAMG entries
 outside §141.7's list (`nFinestSweeps`, `nVcycles`, `directSolveCoarsest`, `scaleCorrection`,
 `interpolateCorrection`, `processorAgglomerator`); the GAMG sub-entries §141.7 names are read, and
@@ -1774,7 +1836,10 @@ factors on the final pass too.
 **Convergence control.** `residualControl` gives a per-field tolerance; the
 outer loop stops when every named field's *initial* residual for that iteration
 is below its tolerance. Initial, not final — the final residual only says the
-linear solver worked.
+linear solver worked. *(2026-12-21, T20-BUO-01b)* In `ofgpu-buoyant` a
+transient run tests the PIMPLE loop's `U` and `p` (with `Ux`, `Uy`, `Uz`)
+only, and a steady run also tests `T` and the model's own fields at the run
+level; a key naming anything else is refused by name (§13.4).
 
 ---
 
@@ -1912,6 +1977,17 @@ pair: a case needs one, the shipped ones are `"kind": "wall"`, and its
 wall-function names on the two cyclic patches used to pin the seam cells as
 wall cells while the boundary kind stayed cyclic (§32.5.3.1, §143.5).
 Interface, wall and generic patches keep the per-field rule above unchanged.
+*(2026-12-21, T20-THM-01)* `NutRoughness::from_case` now takes the same
+order: it skips a patch `topology_override` fixes before reading its `nut`
+entry, and such faces keep `NutRoughness::none`'s smooth values, so a rough
+name on a topology patch needs no `Ks`, `z0` or valid `n`. Before, it was
+refused (measured: `ofgpu-k-epsilon` on a 20 x 10 x 1 channel with
+`nutkRoughWallFunction` and no `Ks` on its `empty` patches stopped with
+"field 'back': nutkRoughWallFunction needs a Ks entry and the patch has
+none", the message's backquotes dropped), while with `Ks` the same entry was
+already inert.
+
+*(2026-12-20, D17-U01b)* **A k, epsilon or omega wall-function name on `nut` is refused by name.** `kqRWallFunction`, `epsilonWallFunction`, `omegaWallFunction` and `kLowReWallFunction` written on `nut` set no nut wall function (the rule above: `nut`'s own type decides). Before, ofgpu-k-epsilon ran each on the generated 16 x 10 x 1 channel (both walls renamed) with exit 0 and no warning, and each run's `5/k`, `5/epsilon` and `5/nut` differed from the `nutkWallFunction` run's. `BcKind::from_name` now refuses the four on a field named `nut` (R-U3, `unsupported`, `Error::Refused`): `nut: boundaryField/<patch>/type: "<name>" is not supported by ofgpu; available: nutkWallFunction, nutUWallFunction, nutkRoughWallFunction, nutURoughWallFunction, nutkAtmRoughWallFunction, nutUBlendedWallFunction, nutLowReWallFunction` (`field::NUT_WALL_FUNCTION_NAMES`), and `-permissive` substitutes "<name> as every run before took it (a k, epsilon or omega wall condition, which sets no nut wall function; SPEC-LIT 15.5)", the kind the name always mapped to, so a permissive run is today's byte for byte (measured: one warning per wall patch, two on the channel, and output identical to before). On every other field - `k`, `epsilon`, `omega`, and `psi`, the field the §120 catalogue probes - the four names map as before. Every route reaches `from_name` (the dictionary setup, the JSONC lowering, `validate_wall_rows`, `WallFaces::from_case`), so the one arm refuses them all.
 
 ### 15.6 Constants must reach the wall functions
 
@@ -3700,6 +3776,12 @@ one for a constant `W`.
 
 *Test (decisive)*: a sealed box with a known heater power P raises p0 at
 exactly `dp0/dt = (γ−1) P / V` — analytic, no tolerance excuses.
+
+*(2026-12-20, D17-U03, D bullet CHR-12b, decided by recommendation)* **An open transient run on a mesh with no pressure boundary, carrying a heat source, is refused by name.** With no patch fixing the pressure (`Simple::pressure_is_pinned`), `Φ_b = 0`, so the open constraint `p0 = const` needs `∫Q dV = 0`; a heat source that does not integrate to zero cannot be held, the solver removes the mean source every step, and the run drifts (CHR-09's all-cyclic H2 box: 2 m/s after 200 steps, §133.11). `ofgpu-lowmach` (`refuse_unposed_open_domain`, called once `initialise` has read `p`'s boundary kinds) refuses a run when all hold: transient, open (no `-sealed`), pinned, and a domain heat source - `-heaterPower` other than 0, a reacting chemistry block or a dust block. The refusal (R-O1, `unsupported_note`, `Error::Refused`) is `domain (-sealed not given): "open, p0 = const, on a mesh with no pressure boundary" is not supported by ofgpu; available: -sealed` with the note "no patch of this mesh fixes the pressure, so no volume can leave it, while this case's {what} adds heat the open constraint must carry out of the domain (SPEC-LIT §25.2: with no boundary flux, dp0/dt = (γ−1)/V ∫Q dV) - an open domain cannot hold it, and the solver would discard the mean source every step and drift; run with -sealed, or give the pressure a fixedValue patch", `{what}` naming in this order whichever hold, joined by ", ": `-heaterPower {W} W`, `reacting chemistry block`, `dust block`; `-permissive` substitutes "the open run as before (p0 constant, the mean source discarded)", today's run byte for byte. Any other transient open run with a pinned pressure prints one warning (W-O1, `warn_once` key `open-domain-pinned-pressure`) and changes no number: "this transient run keeps p0 constant (an open domain) on a mesh with no pressure boundary: any net heat or composition change it carries has nowhere to go (SPEC-LIT §25.2); -sealed lets p0 carry it". Outside it: a steady run (a steady closed box needs a sink to exist at all; `cases/channelPeriodicWF.jsonc` runs steady with `-heaterPower -6` for exactly that) and a non-reacting mixture (ideal-gas mixing at constant `p0` and `T` conserves volume; the lock-exchange gates run such boxes). The numbers, on the closed knob box (0.4 x 0.05 x 0.05 m, `V` = 1e-3 m³, every patch a still adiabatic wall, γ = 1.4, `p0` = 101325 Pa) at `-heaterPower 1`: the open run would have to carry 2.819780762e-6 m³/s out of a box with no outlet; sealed, `dp0/dt` = 400 Pa/s, measured through the driver 399.99999999 Pa/s, `p0` = 101325.8 Pa at 2e-3 s.
+
+*(2026-12-21, T18-CHEM-02, docs/18 §8 item 7, decided by recommendation)* **R-O1 counts every channel whose domain integral is not zero by construction.** §25.1's `Q` has all its terms here, and the sealed ODE (133.22) also counts the molar change, so the heater, the chemistry and the dust are not the only routes. Added after them, in this order, each only when it holds: (a) a `T` boundary that can exchange heat, `T boundary {patch} ({type})` - a type rule (`t_heat_patch`, built on `field_setup::faces_where`, which skips the topology overrides): the first patch in mesh order whose `T` kind is not `zeroGradient`, `symmetry`, `empty` or `cyclic`; a `fixedValue` wall at the initial temperature, a `fixedGradient` of 0 and an inlet's `fixedValue` are refused too (false positives, accepted: `-sealed` is the closed domain's consistent mode and gives the same answer when `∫Q = 0`, and a type rule reads no values); an `s2s` enclosure's walls are `T` types, so (a) names it; (b) a `radiation` block (§137.8: `−∇·q_r` integrates to the walls' net radiative flux); (c) a `parcels` block (§137.10: the pool's heat and vapour enter `Q` and the molar sum); (d) a non-empty `species.sources`, `species.sources ({n} entries)` (§133.15: kg/s of a member into a box, a volume the open constraint must carry out); (e) a thermostat source (§35.1: a uniform `Q` that is zero only once `T_b` sits at its target; read from the case's `sources[]` or `constant/fvSources`, because the check runs before the thermostat is built). R-O1's note now reads "... while this case's {what} adds heat or mass the open constraint must carry out of the domain (SPEC-LIT §25.2: with no boundary flux, dp0/dt = (γ−1)/V ∫Q dV) - an open domain cannot hold it: the solver discards the mean source every step and the gas loses mass that no face carries out; run with -sealed, or give the pressure a fixedValue patch": with a PCG pressure the open run does not drift, it loses mass. Everything else in R-O1 and W-O1 is U03's; W-O1 now reaches only a run with no channel at all, and steady runs stay outside R-O1. The channels are read only on the transient open pinned path. Measured (the brief writer's probe, a 0.1 m cube, 8³ cells, walls on all six faces, `p` zeroGradient, laminar, `T0` 300 K, `p0` 101325 Pa, PCG + DIC on `p`, dt 1e-3 s, 50 steps unless named): r1 adiabatic, `-heaterPower 10`, open: discards −10.0003 W of target divergence every step, `p0` stays 101325, `T` 300 → 300.423 K (host isobaric 300.422715 K), mass −1.380e-3 relative with no face carrying mass (host `1 − T0/T` = 1.4071e-3); r2 the same `-sealed`: `dp0/dt` 4000 Pa/s = (γ−1)P/V, `p0` 101525 Pa at 0.05 s (host 101525.000), mass +1.4e-5 (the written `rho`'s six digits); r3 the x0 wall `T` fixedValue 400 K, no heater, open: wall heat input 4.10201 W, discarded −4.10354 W, `p0` 101325, mass −5.727e-4, M max 3.0e-6 - before T18-CHEM-02 it ran with W-O1 only; r4 the same `-sealed`: `dp0/dt` 1640.16 Pa/s (host (γ−1)·4.10201/V = 1640.804), `p0` 101408 Pa, mass +5.3e-6; r5/r6 all axes cyclic, `-heaterPower 10`, 200 steps: open discards −10.0003 W, mass −5.587e-3 (host 5.6164e-3); sealed `dp0/dt` 4000, `p0` 102125 Pa (host 102125.000); r7 adiabatic, no source: at rest to M 2.5e-19, discarded 2.0e-28 W (W-O1's class is harmless). The velocity is the same open and sealed (r3/r4 M max 2.97e-6/2.96e-6): with the mean removed the open target divergence is the sealed one's `(γ−1)/(γ p0)(Q − mean Q)`; what differs is `p0`, `T` and the mass. With PBiCGStab + DIC on `p` (tol 1e-13, `lowmach_chem`'s fixtures) a uniform source in a pinned box breaks the pressure solve on step 0, open and sealed alike (Mach guard at M 0.584 all-cyclic, 1.9e16 walled), a solver matter (a REVIEW-LATER of T18-CHEM-02), not this refusal's.
+
+*(2026-12-21, T18-CHEM-02 ADDENDUM 1 and 2, R-O2)* **A pinned mesh whose velocity conditions prescribe a net boundary flux, or leave a patch's flux open, is refused in every run mode, `-sealed` included.** The constraint's domain integral `∫∇·u dV = ∮u·n dA` cannot be met at constant `p0` by any mode as built: the sealed ODE as built assumes `Φ_b = 0` (`GasState::advance_p0`), so a sealed run is the open one. Measured and classified by §5.5's shared classifier (`ofgpu::simple::pinned_boundary`), called once after `initialise` and any restart read, only on a pinned mesh with no `motion` block and no `-rigidBody` (their boundary flux includes the mesh's own motion, §105, §161), and checked before R-O1: if it holds its text is the error (R-O1's remedy `-sealed` cannot cure it, while its remedy, a fixedValue pressure patch, unpins the mesh and removes R-O1 too), then R-O1, then W-O1. Under `-permissive` R-O2 prints its warning and the run goes on to R-O1's own check. R-O2 (`unsupported_note`) is `patches (no pressure boundary): "{PinnedBoundary::value()}" is not supported by ofgpu; available: a fixedValue pressure patch (an outlet)`, fallback "the run as before (the boundary imbalance removed as a uniform source every step)", with the Unbalanced note "no patch of this mesh fixes the pressure, so the volume the velocity conditions put in cannot leave it: the low-Mach constraint has no solution (SPEC-LIT §25.2), and the solver removes it every step as a uniform sink, so the mass it carries is lost; -sealed does not help, because the sealed p0 equation as built assumes no boundary flux (Phi_b = 0); give the pressure a fixedValue patch, or balance the prescribed inflow and outflow" and the Open note "no patch of this mesh fixes the pressure, so the flux through {patch} is whatever the momentum predictor makes it and nothing balances it against the rest of the boundary: the low-Mach constraint has no solution (SPEC-LIT §25.2, §5.5), and the solver removes the difference every step as a uniform source in every cell, so mass is made or lost; -sealed does not help, because the sealed p0 equation as built assumes no boundary flux (Phi_b = 0); give {patch} a fixedValue pressure (an outlet), or a velocity condition that fixes or closes its flux". A steady run is included, unlike R-O1, because no ordinary steady source absorbs a net inflow; the one exception, a heat sink tuned to exactly `−ρ0 c_p T0 Φ_in`, is refused too, and an outlet is its remedy. Measured (the cube above, x0 an inlet `U` (0.01, 0, 0), `T` fixedValue 300 K, so `Φ_in` = 1e-4 m³/s, PCG on `p`, 50 steps of 1e-3 s or 100 SIMPLE iterations; every run exits 0 with no warning before R-O2): n1 inflow, transient open: contErr 1.95313e-7 every step = `Φ_in`/512 cells (host 1.9531250e-7), net discrete mass-flux divergence −1.1766e-4 kg/s = `ρ0 Φ_in` (host 1.176604e-4 kg/s), `rho` and `p0` unchanged, so 0.5 % of the box's mass vanishes in 0.05 s; n2 the same `-sealed`: identical to n1 (`dp0/dt` 1.6e-11 Pa/s), where a sealed box that kept the inflow would rise at `γ p0 Φ_in/V` = 14185.5 Pa/s; n3 balanced (x1 a fixedValue `U` carrying the same flux out, still pinned): posed, contErr 1.9e-19; n4 an outlet with fixedValue `p` (not pinned): contErr 1.8e-19; n5 inflow + `-heaterPower 10`: both defects, net −1.1766e-4 kg/s and −9.9835 W discarded; n6 inflow steady: converges (|U| residual 4.5e-14) to contErr 1.95313e-7 per cell, a converged wrong answer; n7 balanced steady: posed; z1 x1 an opening of `U` zeroGradient and `p` zeroGradient: net −5.68522e-5 kg/s, 48.3 % of `ρ0 Φ_in` vanishing. The heat sink that would absorb n1 steady is −35.5099 W. Composition with R-O1: an inlet's fixedValue `T` is an (a) channel, so a transient open balanced pinned duct (n3's class) passes R-O2 and is refused by R-O1 (a false positive of the type rule); its remedy `-sealed` gives n3's answer, because the net `Φ_b` is 0 and the sealed ODE is then exact. Outside R-O2 (REVIEW-LATERs of T18-CHEM-02): an adaptive face (its setup value is a seed), a timed `U` (none in this driver at this commit), and a moving mesh.
 
 ### 25.3 Momentum and pressure
 
@@ -5572,6 +5654,8 @@ conditions, and the difference is worth enforcing rather than documenting:
 `wedge` is a third constraint kind; it needs a mesh that has wedge sides, and
 §119.3 holds its rules.
 
+*(2026-12-20, D17-U12, review-later-pending P357)* **An `empty` patch on a direction the mesh resolves is refused at every solver loader.** The JSONC cartesian route already refused `empty` on a multi-cell slot at lowering (the rule above), but a polyMesh (the dictionary route, or JSONC `mesh.kind "polymesh"` with an `empty` rule) reached the solver as declared. An empty face contributes nothing to any surface integral, so on a mesh more than one cell thick across it the Gauss gradient of a uniform field `phi` in the first and last layers is `+-phi/dz` (the cell's missing face flux `phi A` over `V = A dz`), which every model reading a gradient of k or omega (kOmega2006's cross-diffusion, SST's `CD_komega`) takes as real. The rule (`mesh::check_empty_directions`, pure, host): let `n_e(c)` be the number of faces of cell `c` on patches of kind `Empty`; a mesh with at least one empty face is accepted iff `n_e(c)` is the same for every cell and is 2 (one cell thick, 2-D) or 4 (1-D); the count it is held to is 2 when the most common nonzero count is at most 2, else 4. A multi-layer box with empty `zmin`/`zmax` has 1 in its end layers and 0 inside, and a box with one empty side has 1 everywhere: both refused. `common::refuse_multilayer_empty` calls it right after the host mesh exists in `load_case`, `load_case_with` and `load_case_vented` (both routes; not `load_case_reading`, the seam of ofgpu-sample and ofgpu-decompose) and in ofgpu-buoyant, ofgpu-k-omega, ofgpu-plume, ofgpu-sa and ofgpu-vof, which read their polyMesh themselves; no tool or gate. The refusal (R-E1, `unsupported_note`): setting `{patches} (type empty)`, value "a patch on a direction the mesh resolves (cell `{cell}` has `{count}` empty face(s), a one-cell-thick mesh has `{expected}` on every cell)", available "empty on a one-cell-thick direction", "symmetry", "slip or zeroGradient walls", note "an empty patch contributes nothing to any surface integral (SPEC-LIT §34.1), so on a mesh more than one cell thick across it the Gauss gradient of a uniform field is +-phi/dz in the first and last layers; make the mesh one cell thick there, or give the patch a kind that carries the faces", fallback "the empty patch as declared (its faces contribute nothing)" - so a `-permissive` run is the run it always was. The sweep (every solver driver's test binary, ofgpu-lowmach in two halves, and the integration tests that run a driver, with the loaders logging instead of refusing) found no test and no shipped case that the rule refuses, so no test moved to `-permissive`; the shipped cases with an empty patch (`channelDns180/395/590`, `channelPeriodicFluxLowRe`, `channelPeriodicFluxWF`, `flatPlateLaminar`, `t3aPlateGamma`, `t3aPlateLM`, `zpgPlateSA`, `zpgPlateSST` and the `kaminskiPrakash.cht` regions; no polyMesh under `cases/` is shipped) all pass. ofgpu-cht (no `-permissive`; its block route does not check the cell count) and ofgpu-datacentre (which writes `empty` only on a one-cell axis) are not covered.
+
 ### 34.2 More than one cyclic pair
 
 `BlockSpec` carries a single cyclic axis slot, so §31.1's pairing can be
@@ -5668,6 +5752,47 @@ NO thermostat is exactly the ill-posed case above. The reader should say so —
 a §13.4 warning naming the condition and the thermostat, not an error, since
 a transient run of such a domain is perfectly legitimate and it is only the
 steady solve that is singular.
+
+*(2026-12-21, T20-THM-01)* **A thermostat in a species or dust case is
+refused by name.** The gain above is the one gas's: `ofgpu-lowmach` builds it
+as `rho(T_target) cp` with `rho = p0 W_air/(R T_target)` and the case's one
+`cp`, on every route. The mixture route (§133.13-§133.14) solves `T` with the
+mixture's `rho` and, given `species.cp`, `cp_mix`; the reacting route (§133.11,
+a dust cloud's included, §159.10) with the mixture's `rho` and the thermo
+file's `cp`; the dust route (§155, §157) with `dust.cp` and the density of
+`dust.Wu`/`dust.Wb`. The mean temperature then relaxes in
+`tau (rho cp)_route / (rho(T_target) cp)`, not in the stated `tau`. Measured
+(T20-THM-01's probe, `ofgpu-lowmach` at `6b965dd`): an open 4³ box of 0.1 m at
+rest (`xmax` an `open` outlet, walls elsewhere), `T` 340 K, target 350 K,
+`tau` 0.02 s, Euler `dt` 1e-3 s, 20 steps; `T` stays uniform, and
+`tau_eff = -N dt / ln((T_t - T_N)/(T_t - T_0))`; the host model is one explicit
+step of `rho cp dT/dt = q` with the route's own capacity.
+
+| case | capacity the step used, J/(m³K) | `T_end` measured / host, K | `tau_eff`, ms (stated 20) |
+|---|---|---|---|
+| the gas alone (control) | 1043.8 | 346.345 / 346.3446908599588 | 19.871 (host 19.873) |
+| 30 % NH3 in air, one `cp` | 862.7 | 347.067 / 347.0667629752375 | 16.306 |
+| 30 % NH3 in air, `species.cp` | 1142.5 | 346.003 / 346.00309720747566 | 21.809 |
+| reacting route, CH4-air products frozen | 1110.0 | 346.110 | 21.182 |
+| dust, `dust.cp` 1000 | 1039.5 | 346.363 / 346.3628035052252 | 19.774 |
+| dust, `dust.cp` 1500 | 1560.9 | 344.866 / 344.86560636005146 | 29.998 |
+| a cloud, air-composition gas | 1048.1 | 346.327 | 19.969 |
+| JSONC parcels, no species | 1043.8 | 346.345 | 19.871 |
+
+The control's 0.6 % is the explicit step and `rho(T)/rho(T_target)` below the
+target, which §35.1's constant gain accepts by design. Honouring the stated
+`tau` on the other routes needs a capacity this section does not state (at
+`T_target`? the initial composition? every step?), so a `thermostat` source in
+a case with a `species`, `chemistry` or `dust` block (a cloud carries the
+first two) is refused in the thermostat branch through
+`contract::unsupported_note`: `source "<name>" (a thermostat in a species
+case): "thermostat" is not supported by ofgpu` (`... in a dust case` when the
+case has a dust block), the note naming this section and the route's capacity,
+and `-permissive` substitutes "the one-gas gain rho(T_target) cp (the mean
+temperature then relaxes in a time other than tau)", today's run byte for
+byte. An equal-W tracer without `species.cp` would relax at exactly `tau`, and
+it is refused too: deciding per case is a rule the user cannot see. JSONC
+parcels without species keep the thermostat, whose gas is the case's one gas.
 
 ### 35.2 What must hold
 
@@ -12132,6 +12257,8 @@ states what that means for the eddy viscosity: `nu_t/nu` between
 (56.1) against both. It is the only place in this section where a published
 number can be reproduced without a flow solve, and it pins `c_v1` and the
 whole of `f_v1` at one stroke.
+
+*(2026-12-20, D17-U01b, docs/17 B66, C117)* **A154's refusal covers the SA-background hybrid.** `HybridSa` (the DES97/DDES/IDDES family on the SA background, §57) computes `nu_t` from `nuTilda` with no `k` either, so ofgpu-sa, ofgpu-buoyant and ofgpu-lowmach now call `field_setup::refuse_sa_nut_wall_functions` for `RasModel::SpalartAllmaras | RasModel::HybridSa`, with A154's text unchanged and hard (`Error::Config`, no `-permissive`). Before, the generated 4 x 4 x 4 plume as a transient `SpalartAllmarasDDES` case (Euler under PIMPLE, `div(phi,U)` Gauss linear, gravity 0) with its generated `nutkWallFunction` walls ran 2 steps with exit 0 in ofgpu-sa and ofgpu-buoyant, and so did ofgpu-lowmach's JSONC duct under `"kind": "LES"` with `"wallTreatment": "standard"`, which lowers a hybrid's walls to the RAS `nutkWallFunction` rows (§162.7); each run's output differed from its `nutLowReWallFunction` / `"lowRe"` twin's. Measured after: the three are refused (exit 1) with nothing written and the twins write output byte-identical to before. ofgpu-lowmach's dictionary route builds no hybrid today - `Euler` is refused by its ddt reader and `steadyState` by §57.10's first guard - and the guard reads `fields.nut` on both routes, so it covers that route the day it opens. `HybridSst` is untouched (SST has a `k`).
 
 ### 56.8 What the case can say
 
@@ -22639,7 +22766,9 @@ does, on a matrix that is symmetric, so the refusal cannot be the asymmetry
 refusal wearing the wrong name. **The consequence for a case is concrete:
 choosing `PCG` in `fvSolution` costs that equation its CUDA graph, whatever
 `fixed_iters` says.** `cht.rs`'s own default controls select `PCG` + `DIC`, and
-its gate therefore runs `PBiCGStab` + `DILU`.
+its gate therefore runs `PBiCGStab` + `DILU`. *(2026-12-21, T20-BUO-01a)* `solve` now refuses
+such a solve itself, by the setting's name, before the check's copy (R-S1, §113.2), and the
+test asserts that text in place of the download guard's.
 
 **(c) `pressure/fft.rs` — a safety check that lives on the host.**
 `FftBackend::solve` **downloads** the matrix on every call — `upper` always,
@@ -36992,6 +37121,44 @@ instead. Outside a capture nothing changes. The proof is
 fixed-iteration solve on the same `Gpu` right after the refusals, to show that a
 refusal leaves nothing armed.
 
+*(2026-12-21, T20-BUO-01a)* **The symmetry check and the GAMG copy are round trips too.**
+`solve` checks the matrix before every `PCG` or `DIC` solve (§8.2, §21): `symmetry_defects`
+reduces on the device and copies two scalars back. Inside a capture that copy reached §81.3's
+generic `Gpu::download` refusal, which names neither the solve nor the setting. The same held
+for `PbicgstabBackend::solve` with GAMG as the solver or the preconditioner (§141.7): its
+`attach_gamg` starts with a host copy of the whole matrix on every solve. Both are now refused
+by name before anything launches, and only when `Gpu::is_capturing`; every other call is
+untouched. R-S1, in `solve`, is "solver::solve was called inside a CUDA-graph capture with solver
+PCG. PCG checks that the matrix is symmetric before every solve with a device-to-host copy
+(SPEC-LIT 8.2), and a graph cannot record that copy or the decision the host makes on it. Use
+solver PBiCGStab for a captured solve - SPEC-LIT 113.2 and SPEC-LIT 81.3", and, when the solver
+is not PCG, "solver::solve was called inside a CUDA-graph capture with preconditioner DIC. DIC
+checks that the matrix is symmetric before every solve with a device-to-host copy (SPEC-LIT 21),
+and a graph cannot record that copy or the decision the host makes on it. Use preconditioner
+DILU, the asymmetric form of the same factorisation, which runs no check, for a captured solve -
+SPEC-LIT 113.2 and SPEC-LIT 81.3". R-S2, in the backend, is "PbicgstabBackend::solve was called
+inside a CUDA-graph capture with GAMG as the {solver|preconditioner}. The backend builds or
+re-checks the hierarchy from a host copy of the matrix on every solve (SPEC-LIT 141.7), and a
+graph cannot record that copy. Use preconditioner DILU for a captured solve - SPEC-LIT 113.2 and
+SPEC-LIT 81.3". DILU and diagonal run no check and capture.
+
+`ofgpu-buoyant -graph` met it on every shipped and generated case, whose `p` says DIC: the run
+did its five warm-up units, wrote their `-writeInterval` directories, and failed at the capture
+with the generic text. Measured on the generated 8³ plume (`-fixedIters 3 -backend pbicgstab`;
+8 steps of 0.05 s at `-outerIters` 2 and 1, and steady `-iters 8`): `p` as PBiCGStab/DIC, PCG/DIC,
+PCG/diagonal, GAMG, PBiCGStab/GAMG and PCG/GAMG all failed so in every mode run; PBiCGStab/DILU
+and PBiCGStab/diagonal captured and wrote fields byte-identical to the per-launch run in all three
+modes, as did kOmegaSST and SpalartAllmaras (all three) and LES kEqn (transient) with `p` on DILU,
+and `cases/plumeB` (82,320 cells) on DILU, transient and steady. On the 8³ plume and on
+`cases/plumeB`, DIC and DILU per-launch wrote byte-identical fields; that is claimed for those two
+cases only. The driver now refuses before any field is set up (R-G1, its own text naming
+`solvers/<entry>`, for `p`, `U`, `k`, the dissipation entry or `nuTilda`, and `T`; GAMG on `p` only,
+the one entry a hierarchy is served on), so the library refusals are what other capturing callers
+meet. Tests: `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`,
+`pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture` (each captures DILU on the
+same `Gpu` right after), and `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name`
+and `the_graph_replay_is_the_per_launch_run`.
+
 ### 113.3 `checkInterval` — the case keyword, and the default
 
 `solvers/<var>/checkInterval N;` in `system/fvSolution` sets how many sweeps pass between
@@ -47322,6 +47489,8 @@ The oracle gives `mu(273.15) = 1.716079266245527e-05` and
 `mu(300) = 1.8460015185931457e-05` Pa s. `c_p(T)` from §100 is a coefficient change
 and is out of scope: v1 has constant `c_p`, as §26 does.
 
+*(2026-12-20, D17-U12, review-later-pending P414)* **The fluid block beside the gas, on the JSONC route.** Every JSONC case must state `physics.fluid { nu, Pr, Prt, TRef }` (no serde default), and before this `ofgpu-compressible` read none of it: `Pr_t` was always 0.85, a `physics.fluid.Pr` other than the gas's `Pr` and a `PrtModel` other than `constant` were dropped without a word, and `nu`/`TRef` were silently unused. Now the gas's `Pr_t` is `physics.fluid.Prt` (the gas block has no key for it; validated by `PerfectGas::validate`); a `physics.fluid.Pr` that differs from the Pr in force (`physics.compressible.Pr`, or 0.71 when absent) by more than `1e-12` relative is refused by name (R-P1: setting `physics.fluid.Pr`, the stated value, available the Pr in force, note "ofgpu-compressible's Prandtl number is physics.compressible.Pr (`{Pr}`[, the default when absent]) - the gas block's (SPEC-LIT §122.1); a second, different statement in physics.fluid would not be used; state one value, or state it in physics.compressible", `-permissive` keeping the Pr in force); a `PrtModel` other than `constant` is refused by name (R-P2: available `constant`, note "ofgpu-compressible's turbulent heat flux uses one constant Pr_t (physics.fluid.Prt, SPEC-LIT §122.1)", `-permissive` keeping the constant `Pr_t`); and one line after the gas banner (L-P1, §13.4.2) says "physics.fluid: nu `{nu}` and TRef `{TRef}` are not used by ofgpu-compressible - its viscosity is physics.compressible.viscosity (SPEC-LIT §122.6) and its temperatures are the case's fields; Prt `{Prt}` is the gas's Pr_t (SPEC-LIT §13.4.2)". The driver reads the case file again for the block in f64 (`gas_fluid`, called from `driver_controls`). `Pr_t` enters only (122.8)'s `kappa_eff` under Spalart-Allmaras (a dust run's conductivity is the dust model's own, §158.6), so `cases/compressibleTube.jsonc` and `cases/sodShockTube.jsonc` (both `Prt` 0.85) write what they wrote; `cases/dust/rembeVented.jsonc` states `physics.fluid.Pr` 0.71, the gas's, in place of 0.7, which no run used, and its `Prt` 0.28 becomes the gas's `Pr_t`, which its run never reads: `kOmegaSST` under a dust block attaches no Spalart-Allmaras model, so `apply_eddy_viscosity` returns at once, and its energy equation's conductivity is the dust model's `lambda = kappa + rho cp D_t`, `D_t` from `combustion.PrT` (§158.6). The dictionary route (`thermophysicalProperties`) is unchanged.
+
 ### 122.2 The gauge pressure, and why it is the f32 design
 
 *DESIGN* (docs/17 COMP decision 3, and docs/17 §5.1.5: "pressure-like unknowns are
@@ -47451,7 +47620,8 @@ and is only checked: §122.1's `1e-6` relative rule refuses a disagreeing value 
 (`physics.compressible.cp`), and `-permissive` warns and keeps the derived `c_p`.
 `Pr` defaults to 0.71. `viscosity` is `{ "model": "sutherland", "As", "Ts" }`, which
 is (122.6), or `{ "model": "const", "mu" }`. `pOperating` is §122.2's `p_op` in Pa,
-with no default. `Pr_t` is §122.1's 0.85, and neither route has a key for it. Every
+with no default. `Pr_t` is §122.1's 0.85, and neither route has a key for it (since
+D17-U12, 2026-12-20, the JSONC route takes it from `physics.fluid.Prt`, §122.1). Every
 object is `deny_unknown_fields`, so an unknown key is refused with its JSON path. Two
 patch kinds read a `freestream { U, p, T }`: `p` is gauge in the datum of the `p`
 field (§122.2) and `T` is in kelvin.
@@ -48442,6 +48612,8 @@ The box is closed, so a centre on a face of it is inside. A later region overrid
 **Measured** (2026-10-18, this tree, the RTX 5070 Ti shared with two other jobs): `ofgpu-compressible cases/sodShockTube.jsonc` prints `initial.regions[0]: 100 cells` and runs 176 steps with no bound, in 25.3 s (f64; final `M_max` 0.9918) and 39.3 s (f32; final `M_max` 0.9930).
 
 *(2026-12-20, T18-SOLV-06a)* With physics.compressible stated, every driver but ofgpu-compressible now refuses the case at load (§125.8.3), so a region can no longer reach a driver that ignores it.
+
+*(2026-12-20, D17-U01a; T18-SOLV-06a review, finding 3)* Correction to the refusal paragraph above: since §159.12 `JsonCase::lower` refuses a region on a case that states neither `physics.compressible` nor a `dust.cloud` (ofgpu-lowmach applies a cloud case's regions), as §125.8.3's D4 says; "any region on a case without `physics.compressible`" is no longer the whole rule.
 
 #### 125.8.2 The nozzle recipe: `cases/nozzle` (CMP-28)
 
@@ -52824,6 +52996,11 @@ with chemistry is refused by every driver. A reactor cell that the split
 step itself refuses ends the run naming the reactor, the count, the first
 cell and its status (CHR-13, §133.12); before, the cell's NaN surfaced later
 as a non-finite pressure residual.
+*(2026-12-21, T20-THM-01)* A `thermostat` source is refused by name on this
+route, a dust cloud's included (§35.1: its gain is the one gas's
+`rho(T_target) cp`, not the mixture's `rho cp`; `-permissive` keeps it).
+
+*(2026-12-20, D17-U03, docs/17 A158)* **One reserved list for both species routes.** The names a species may not take are `reserved_species_names()`: `RESERVED_OUTPUT_NAMES` (`U`, `p`, `T`, `rho` and every turbulence model's fields, `kl` included although no model here solves it - a reservation costs nothing, and dropping it would accept a species the next model may need), then `G`, `qr` and `phi`, in that order - the list the mixture route (§133.15) already reserved. The reacting route lacked `G`, `qr` and `phi`, so a species named like a radiation field or the flux would have shared its file name; it now refuses one with its existing text (`species.names: "qr" is also the name of a field this run writes`). No shipped species case names one.
 
 **What is not built, stated.** The dictionary route, Strang, `backward`, a
 restart of the mass fractions, EDM and PaSR (§134; EDC is wired, §134.8),
@@ -53152,6 +53329,9 @@ and positive; R18 `parcels` beside a mixture. In the driver
 (retired by §133.15); D4 a moving mesh (`motion`); D5 (retired by §133.14);
 D6 a member named like a field the run writes (`species.names`, `phi`
 included since §133.15); D7 and D8 are §133.15's.
+*(2026-12-21, T20-THM-01)* A `thermostat` source is refused by name on this
+route in the driver's thermostat branch (§35.1: its gain is the one gas's
+`rho(T_target) cp`, not the mixture's `rho cp`; `-permissive` keeps it).
 
 **The seams.** Composition buoyancy and per-member `cp` are §133.14's; volume sources, initial
 regions, time-varying inlets, steady runs and restarts are §133.15's; the
@@ -57042,6 +57222,7 @@ must close the view, `ambientTemperature` (§49.6) does it.
 | an enclosure where no face radiates | §98.7 row 14 |
 | `-restartFrom` with `radiationRelaxation < 1` | the relaxed irradiation `H_old` is not in the checkpoint |
 | `ofgpu-buoyant -graph` with an enclosure | the exchange reads back every iteration (§98.10) |
+| `ofgpu-buoyant -graph` with a captured solve on `PCG`, `DIC` or `GAMG` | the symmetry check, or the GAMG hierarchy's host copy, reads back every solve (§113.2) |
 | `ofgpu-buoyant` with `radiationModel P1` or `fvDOM` | `ofgpu-lowmach` runs a participating medium (§137.8) |
 
 `ofgpu-lowmach` keeps §137.8's refusals of a `motion` block and
@@ -60865,6 +61046,10 @@ is that of the §118.4-refined solve):
 
 The two builds coarsen `POI(16)` differently below 256 cells for the reason §141.3 gives for
 `POI(64)`: the f64 face coefficients differ in the last bits and move the tie-breaks.
+
+*(2026-12-21, T20-BUO-01a)* GAMG on the pressure equation re-reads the matrix on the host every
+solve, so a captured solve that names it is refused by name (R-S2, §113.2); `ofgpu-buoyant -graph`
+refuses it before the run (R-G1).
 
 ### 141.8 GAMG as a pressure backend: the kept aggregation, the re-gather, and the measurement (AMG-05)
 
@@ -66471,6 +66656,9 @@ loop and refused by name above `maxFlameCourant`; the measured one is printed at
 The driver writes `c`, `cbar` (155.2), `Ut`, `Cof`, `HRR` and `p0`, beside `T` and `rho`. A
 steady run, a ddt other than Euler, a checkpoint, a motion block and `-heaterPower` are refused
 by name.
+*(2026-12-21, T20-THM-01)* A `thermostat` source in a dust case is refused by name too, in the
+driver's thermostat branch (§35.1: its gain is the one gas's `rho(T_target) cp`, while this route
+carries `dust.cp` and the density of `dust.Wu`/`dust.Wb`; `-permissive` keeps it).
 
 **Tree against plan.** (1) The plan's row asks for "the 1-D tube run through the case" in the
 pair; a tube's flow solve is not inert, so the pair runs §133.11's two-cell box at rest. (2) The
@@ -67947,6 +68135,8 @@ stated): without the `species`, `chemistry` and `combustion` blocks; when any of
 `combustion.model`); beside a `parcels` block (one pool per run); beside a `radiation` block
 (DST-18 couples it); in a steady run; with a ddt other than Euler; with a checkpoint or restart;
 with a motion block or `-rigidBody`.
+*(2026-12-21, T20-THM-01)* A `thermostat` source beside a cloud is refused through the reacting
+route's check (§35.1, §133.11), with its species text.
 
 **The volatile pseudo-species** **[derived from (152.4)-(152.5) and (152.7)]**. The volatile matter
 is the dust's own fuel formula of §152.1 (corn starch, `C6H7.88O4.98`) as one gas species `VOL`. A
