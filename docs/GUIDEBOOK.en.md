@@ -1508,9 +1508,11 @@ A patch of type empty is accepted only where the mesh is one cell thick across i
 or 4 in 1-D); on a mesh more than one cell thick there, every solver but ofgpu-cht refuses it by name, as its faces
 contribute nothing and the first and last layers would see a gradient that is not there (SPEC-LIT §34.1).
 
-ofgpu-lowmach refuses by name a transient open run (no -sealed) on a mesh whose pressure has no fixedValue
-boundary when it carries -heaterPower, a reacting chemistry block or a dust block: with nowhere for the volume
-to go, only -sealed (p0 rising with the heat) can hold it (SPEC-LIT §25.2).
+ofgpu-lowmach refuses by name an open (no -sealed) transient run on a mesh with no pressure boundary that
+carries a heater, chemistry, dust, a heated or cooled wall, radiation, parcels, a species source or a thermostat:
+with nowhere for the volume to go, use -sealed (p0 rising with the heat) (SPEC-LIT §25.2). A prescribed inflow on
+a mesh with no outlet (a net boundary flux), or an open patch whose flux no condition fixes, is refused in every
+mode, -sealed too: give it a fixedValue pressure patch (an outlet) (SPEC-LIT §25.2, §5.5).
 
 ### The non-orthogonality warning
 
