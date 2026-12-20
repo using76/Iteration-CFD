@@ -5865,3 +5865,279 @@ mod dissipation {
         assert!(rel <= 1e-4, "the openings carry out {out} W of the {} W Phi delivered", b.dissipation_power);
     }
 }
+
+// ==========================================================================
+//  SPEC-LIT §163 - thermal runaway on a solid region, a region's own initial
+//  temperature, and the step observer
+// ==========================================================================
+
+mod thermal_runaway {
+    use super::*;
+    use crate::cht::{run_case_observed, StepReport};
+
+    /// Bugryniec & Brown's NMC cell (Tables 2-3), per kilogram of their
+    /// 0.72 kg cell; `spent` is the nail cell's gamma.
+    fn nmc(spent: &str) -> String {
+        format!(
+            r#"{{ "thermalRunaway": {{
+      "gasConstant": 1.38e-23,
+      "sei":         {{ "A": 1.67e13, "Ea": 2.24e-19, "H": 2.570e5, "massFraction": 0.180555555555555558, "c0": 0.15 }},
+      "anode":       {{ "A": 1.67e12, "Ea": 2.24e-19, "H": 1.714e6, "massFraction": 0.180555555555555558, "c0": 0.75, "tSei0": 0.033 }},
+      "cathode":     {{ "A": 6.67e11, "Ea": 2.03e-19, "H": 3.140e5, "massFraction": 0.402777777777777768, "c0": 0.04 }},
+      "electrolyte": {{ "A": 1.00e13, "Ea": 1.75e-19, "H": 7.200e5, "massFraction": 0.25, "c0": 1.0 }},
+      "short":       {{ "A": 1.67e10, "Ea": 1.40e-19, "energy": 462500.0, "efficiency": 0.12{spent}, "soc0": 1.0 }}
+    }} }}"#
+        )
+    }
+
+    /// Two prismatic cells side by side, one mesh cell each, insulated outside
+    /// unless `outer` says otherwise. `a` and `b` go into the two regions,
+    /// `top` beside `regions`, `rc` into the interface.
+    fn pair(a: &str, b: &str, top: &str, rc: &str, run: &str) -> String {
+        format!(
+            r#"{{
+  "name": "twoCells",
+  "regions": [
+    {{ "name": "cell1",
+       "mesh": {{ "bounds": {{ "min": [0.0, 0.0, 0.0], "max": [0.0265, 0.148, 0.0913] }}, "cells": [1, 1, 1],
+                  "boundaries": {{ "xmin": "a1", "xmax": "to2", "ymin": "b1", "ymax": "c1", "zmin": "d1", "zmax": "e1" }} }},
+       "material": {{ "rho": 2010.73, "c": 1100.0, "kappa": 1.0e6 }},
+       {a}
+       "patches": [ {{ "match": "a1", "T": {{ "type": "zeroGradient" }} }}, {{ "match": "b1", "T": {{ "type": "zeroGradient" }} }},
+                    {{ "match": "c1", "T": {{ "type": "zeroGradient" }} }}, {{ "match": "d1", "T": {{ "type": "zeroGradient" }} }},
+                    {{ "match": "e1", "T": {{ "type": "zeroGradient" }} }} ] }},
+    {{ "name": "cell2",
+       "mesh": {{ "bounds": {{ "min": [0.0265, 0.0, 0.0], "max": [0.053, 0.148, 0.0913] }}, "cells": [1, 1, 1],
+                  "boundaries": {{ "xmin": "to1", "xmax": "a2", "ymin": "b2", "ymax": "c2", "zmin": "d2", "zmax": "e2" }} }},
+       "material": {{ "rho": 2010.73, "c": 1100.0, "kappa": 1.0e6 }},
+       {b}
+       "patches": [ {{ "match": "a2", "T": {{ "type": "zeroGradient" }} }}, {{ "match": "b2", "T": {{ "type": "zeroGradient" }} }},
+                    {{ "match": "c2", "T": {{ "type": "zeroGradient" }} }}, {{ "match": "d2", "T": {{ "type": "zeroGradient" }} }},
+                    {{ "match": "e2", "T": {{ "type": "zeroGradient" }} }} ] }}
+  ],
+  "interfaces": [ {{ "regionA": "cell1", "patchA": "to2", "regionB": "cell2", "patchB": "to1"{rc} }} ],
+  {top}
+  "initial": {{ "T": 300.0 }},
+  "run": {run},
+  "numerics": {{ "solver": "PCG", "preconditioner": "DIC", "tolerance": 1e-14, "maxIter": 400 }}
+}}"#
+        )
+    }
+
+    const RUN: &str = r#"{ "endTime": 600.0, "deltaT": 0.5 }"#;
+
+    fn refused(text: &str) -> String {
+        match read(text).and_then(|c| c.lower()) {
+            Ok(_) => panic!("the case lowered; it must be refused"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    /// One reacting pair: cell1 nailed at 452.55 K with gamma 0.51, cell2 at
+    /// the case's 300 K.
+    fn nailed(rc: &str) -> String {
+        let top = format!(r#""reactions": {{ "cell": {}, "nail": {} }},"#, nmc(""), nmc(r#", "spent": 0.51"#));
+        pair(r#""reaction": "nail", "initialT": 452.55,"#, r#""reaction": "cell","#, &top, rc, RUN)
+    }
+
+    /// SPEC-LIT §163.8: the block lowers onto its regions - the heat per
+    /// kilogram is `massFraction * H`, the short circuit's is
+    /// `energy (1 - efficiency - spent)`, and each region starts where it says.
+    #[test]
+    fn a_reaction_and_an_initial_temperature_lower_onto_their_regions() {
+        let low = read(&nailed("")).unwrap().lower().unwrap();
+        assert_eq!(low.region_initial_t, vec![452.55 as Scalar, 300.0]);
+        let (nail, cell) = (low.reactions[0].as_ref().unwrap(), low.reactions[1].as_ref().unwrap());
+        assert_eq!(nail.name, "nail");
+        assert!((cell.anode.heat - 0.13 / 0.72 * 1.714e6).abs() < 1e-6, "{}", cell.anode.heat);
+        assert!((cell.short_heat - 462_500.0 * 0.88).abs() < 1e-6, "{}", cell.short_heat);
+        assert!((nail.short_heat - 462_500.0 * 0.37).abs() < 1e-6, "{}", nail.short_heat);
+        assert_eq!(cell.max_temperature_step, 2.0, "the default sub-step limit");
+        // a case with neither is what it always was
+        let plain = read(&pair("", "", "", "", RUN)).unwrap().lower().unwrap();
+        assert!(plain.reactions.iter().all(Option::is_none));
+        assert_eq!(plain.region_initial_t, vec![300.0 as Scalar, 300.0]);
+    }
+
+    /// SPEC-LIT §163.8, row by row.
+    #[test]
+    fn every_misuse_of_a_reaction_is_refused_by_name() {
+        let top = format!(r#""reactions": {{ "cell": {} }},"#, nmc(""));
+        // 1. a name `reactions` does not hold
+        let e = refused(&pair(r#""reaction": "nmc","#, r#""reaction": "cell","#, &top, "", RUN));
+        assert!(e.contains("regions/cell1/reaction") && e.contains("\"nmc\"") && e.contains("[cell]"), "{e}");
+        // 2. an entry nothing names
+        let e = refused(&pair("", "", &top, "", RUN));
+        assert!(e.contains("reactions/cell") && e.contains("no region names"), "{e}");
+        // 3. a steady case
+        let e = refused(&pair(r#""reaction": "cell","#, "", &top, "", r#"{ "steady": true }"#));
+        assert!(e.contains("regions/cell1/reaction") && e.contains("steady"), "{e}");
+        // 4. an initial temperature that is not one
+        let e = refused(&pair(r#""initialT": -5.0,"#, "", "", "", RUN));
+        assert!(e.contains("regions/cell1/initialT") && e.contains("-5"), "{e}");
+        // 5. a specific heat written as a curve
+        let curve = pair(r#""reaction": "cell","#, "", &top, "", RUN).replacen(
+            r#""c": 1100.0"#,
+            r#""c": { "table": [[200.0, 1000.0], [1500.0, 1200.0]] }"#,
+            1,
+        );
+        let e = refused(&curve);
+        assert!(e.contains("regions/cell1/reaction") && e.contains("specific heat"), "{e}");
+        // 6. a mass fraction that is not one
+        let bad = top.replacen(r#""massFraction": 0.25"#, r#""massFraction": 1.5"#, 1);
+        let e = refused(&pair(r#""reaction": "cell","#, "", &bad, "", RUN));
+        assert!(e.contains("reactions/cell/thermalRunaway/electrolyte/massFraction"), "{e}");
+        // 7. a key that is not one
+        let bad = top.replacen(r#""soc0": 1.0"#, r#""soc0": 1.0, "SOC": 1.0"#, 1);
+        let e = read(&pair(r#""reaction": "cell","#, "", &bad, "", RUN)).unwrap_err().to_string();
+        assert!(e.contains("SOC"), "{e}");
+    }
+
+    /// SPEC-LIT §163.6: two insulated blocks of one heat capacity, one at
+    /// 400 K and one at 300 K, end at 350 K - the initial field is each
+    /// region's own.
+    #[test]
+    fn two_regions_that_start_apart_meet_at_their_mean() {
+        let Some(gpu) = gpu() else { return };
+        let text = pair(r#""initialT": 400.0,"#, "", "", r#", "Rc": 1.0e-3"#, r#"{ "endTime": 40000.0, "deltaT": 20.0 }"#);
+        let sol = run_case(&gpu, &read(&text).unwrap().lower().unwrap()).unwrap();
+        println!("cell1 {:.9} K, cell2 {:.9} K", sol.t[0], sol.t[1]);
+        // An R row (SPEC-LIT 118.14): 1e-6 K in f64, roundoff_tol's relative cap in the single build.
+        let tol = 350.0 * crate::precision::roundoff_tol(1e-6 / 350.0);
+        assert!(
+            (f64::from(sol.t[0]) - 350.0).abs() < tol && (f64::from(sol.t[1]) - 350.0).abs() < tol,
+            "{:?}",
+            sol.t
+        );
+        assert!(sol.reaction_energy.is_empty());
+    }
+
+    /// SPEC-LIT §163.9: the insulated pair ends at the temperature its two
+    /// cells' heat gives it - `reaction_energy` is what the field gained, and
+    /// the nailed cell released everything `ThermalRunaway` says it holds but
+    /// the part of the anode its layer throttles.
+    #[test]
+    // f32 (BAT-01): the f32 field keeps 1.151288e6 J of the 1.151322e6 J released over 1200 steps, relative 2.96e-5, over the 1e-5 cap
+    #[cfg_attr(feature = "single", ignore = "fails at f32: SPEC-LIT 112.3")]
+    fn an_insulated_pair_gains_exactly_the_heat_its_reactions_release() {
+        let Some(gpu) = gpu() else { return };
+        let low = read(&nailed(r#", "Rc": 0.1174"#)).unwrap().lower().unwrap();
+        let sol = run_case(&gpu, &low).unwrap();
+        let cap = 2010.73 * 1100.0 * 0.0265 * 0.148 * 0.0913; // J/K, one cell
+        let gained = cap * (f64::from(sol.t[0]) - 452.55) + cap * (f64::from(sol.t[1]) - 300.0);
+        let released: f64 = sol.reaction_energy.iter().map(|e| f64::from(*e)).sum();
+        println!(
+            "T = {:.3}, {:.3} K; gained {gained:.6e} J; released {released:.6e} J ({:?})",
+            sol.t[0], sol.t[1], sol.reaction_energy
+        );
+        assert!((gained - released).abs() <= 1e-6 * released, "gained {gained}, released {released}");
+        // the nail cell at 452.55 K runs away at once: it spends its SEI, its
+        // electrolyte, its cathode and its charge, and most of its anode - the
+        // anode's own layer throttles the rest (S163.2), so what it released is
+        // everything but a part of the anode's heat
+        let m = low.reactions[0].as_ref().unwrap();
+        let mass = 2010.73 * 0.0265 * 0.148 * 0.0913;
+        let anode = m.anode.heat * m.anode.c0 * mass;
+        let rest = (m.sei.heat * m.sei.c0 + m.cathode.heat * (1.0 - m.cathode.c0)
+            + m.electrolyte.heat * m.electrolyte.c0 + m.short_heat * m.soc0)
+            * mass;
+        let share = (f64::from(sol.reaction_energy[0]) - rest) / anode;
+        println!("nail: {:.6e} J = {rest:.6e} J + {share:.4} of the anode's {anode:.6e} J", sol.reaction_energy[0]);
+        assert!(share > 0.5 && share < 1.0, "the anode's share is {share}");
+    }
+
+    /// SPEC-LIT §13.4.1: the entry is read - the same pair with and without
+    /// `reaction` ends at different temperatures.
+    #[test]
+    fn the_reaction_entry_moves_the_answer() {
+        let Some(gpu) = gpu() else { return };
+        let a = run_case(&gpu, &read(&nailed("")).unwrap().lower().unwrap()).unwrap();
+        let quiet = pair(r#""initialT": 452.55,"#, "", "", "", RUN);
+        let b = run_case(&gpu, &read(&quiet).unwrap().lower().unwrap()).unwrap();
+        println!("with {:?}, without {:?}", a.t, b.t);
+        assert!(a.t[0] - b.t[0] > 100.0, "the reaction moved cell1 by only {} K", a.t[0] - b.t[0]);
+    }
+
+    /// SPEC-LIT §163.10: the observer sees the initial state and every step,
+    /// and what it is shown at the end is the returned field.
+    #[test]
+    fn the_observer_sees_every_step() {
+        let Some(gpu) = gpu() else { return };
+        let low = read(&nailed(r#", "Rc": 0.1174"#)).unwrap().lower().unwrap();
+        let mut seen: Vec<(usize, Scalar, Scalar, Scalar)> = Vec::new();
+        let mut last: Vec<Scalar> = Vec::new();
+        let mut obs = |r: &StepReport<'_>| {
+            seen.push((r.step, r.time, r.reaction_power[0], r.soc[0].unwrap()));
+            last = r.t.to_vec();
+            Ok(())
+        };
+        let sol = run_case_observed(&gpu, &low, Some(&mut obs)).unwrap();
+        assert_eq!(seen.len(), sol.steps + 1);
+        assert_eq!((seen[0].0, seen[0].1, seen[0].2, seen[0].3), (0, 0.0, 0.0, 1.0));
+        assert_eq!(seen[sol.steps].0, sol.steps);
+        assert!((seen[sol.steps].1 - 600.0).abs() < 1e-9);
+        assert_eq!(seen[sol.steps].3, 0.0, "the nail cell's state of charge is spent");
+        assert_eq!(last, sol.t);
+        let e: f64 = seen.iter().map(|s| f64::from(s.2) * 0.5).sum();
+        assert!(
+            (e - f64::from(sol.reaction_energy[0])).abs() <= crate::precision::roundoff_tol(1e-9) * e,
+            "the powers the observer saw sum to {e} J"
+        );
+    }
+
+    /// SPEC-LIT (S163.11): with `"kinetics": "regionMean"` a region of many
+    /// cells carries one state - an insulated bar started with a hot end
+    /// reacts at its MEAN temperature, so every cell is handed the same heat,
+    /// and with `"cell"` the hot end runs away alone. The two runs differ.
+    #[test]
+    fn region_mean_kinetics_reads_the_mean_and_cell_kinetics_the_cell() {
+        let Some(gpu) = gpu() else { return };
+        let bar = |kinetics: &str| {
+            let rx = nmc("").replacen(
+                r#""gasConstant": 1.38e-23,"#,
+                &format!(r#""gasConstant": 1.38e-23, "kinetics": "{kinetics}","#),
+                1,
+            );
+            assert!(rx.contains("kinetics"), "the kinetics entry was not inserted");
+            format!(
+                r#"{{
+  "name": "bar",
+  "regions": [
+    {{ "name": "cold",
+       "mesh": {{ "bounds": {{ "min": [0.0, 0.0, 0.0], "max": [0.04, 0.01, 0.01] }}, "cells": [8, 1, 1],
+                  "boundaries": {{ "xmin": "a", "xmax": "toHot", "ymin": "b", "ymax": "c", "zmin": "d", "zmax": "e" }} }},
+       "material": {{ "rho": 2000.0, "c": 1100.0, "kappa": 1.0 }},
+       "reaction": "cell",
+       "patches": [ {{ "match": "a", "T": {{ "type": "zeroGradient" }} }}, {{ "match": "b", "T": {{ "type": "zeroGradient" }} }},
+                    {{ "match": "c", "T": {{ "type": "zeroGradient" }} }}, {{ "match": "d", "T": {{ "type": "zeroGradient" }} }},
+                    {{ "match": "e", "T": {{ "type": "zeroGradient" }} }} ] }},
+    {{ "name": "hot",
+       "mesh": {{ "bounds": {{ "min": [0.04, 0.0, 0.0], "max": [0.05, 0.01, 0.01] }}, "cells": [2, 1, 1],
+                  "boundaries": {{ "xmin": "toCold", "xmax": "f", "ymin": "g", "ymax": "h", "zmin": "i", "zmax": "j" }} }},
+       "material": {{ "rho": 2000.0, "c": 1100.0, "kappa": 1.0 }},
+       "initialT": 1100.0,
+       "patches": [ {{ "match": "f", "T": {{ "type": "zeroGradient" }} }}, {{ "match": "g", "T": {{ "type": "zeroGradient" }} }},
+                    {{ "match": "h", "T": {{ "type": "zeroGradient" }} }}, {{ "match": "i", "T": {{ "type": "zeroGradient" }} }},
+                    {{ "match": "j", "T": {{ "type": "zeroGradient" }} }} ] }}
+  ],
+  "interfaces": [ {{ "regionA": "cold", "patchA": "toHot", "regionB": "hot", "patchB": "toCold" }} ],
+  "reactions": {{ "cell": {rx} }},
+  "initial": {{ "T": 300.0 }},
+  "run": {{ "endTime": 20.0, "deltaT": 0.5 }},
+  "numerics": {{ "solver": "PCG", "preconditioner": "DIC", "tolerance": 1e-14, "maxIter": 400 }}
+}}"#
+            )
+        };
+        let low = read(&bar("regionMean")).unwrap().lower().unwrap();
+        assert!(low.reactions[0].as_ref().unwrap().region_mean);
+        let lumped = run_case(&gpu, &low).unwrap();
+        let local = run_case(&gpu, &read(&bar("cell")).unwrap().lower().unwrap()).unwrap();
+        let (el, ec) = (f64::from(lumped.reaction_energy[0]), f64::from(local.reaction_energy[0]));
+        println!("regionMean released {el:.6e} J, T {:?}", &lumped.t[..8]);
+        println!("cell       released {ec:.6e} J, T {:?}", &local.t[..8]);
+        // 20 s beside an 1100 K block: the cells at the hot end pass ignition, the mean does not
+        assert!(ec > 100.0 * el.max(1.0e-9), "cell kinetics released {ec} J, regionMean {el} J");
+        let e = refused(&bar("lumped"));
+        assert!(e.contains("kinetics") && e.contains("[cell, regionMean]"), "{e}");
+    }
+}

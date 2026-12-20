@@ -2352,7 +2352,31 @@ pub struct ChtSolution {
     /// solve assembled, at the returned `T` - every volumetric watt the domain
     /// received; zero when the case has no source.
     pub source_power: Scalar,
+    /// SPEC-LIT §163.7: one per region, the heat its reaction released over
+    /// the whole run, J; empty when no region reacts.
+    pub reaction_energy: Vec<Scalar>,
 }
+
+/// SPEC-LIT §163.10: what [`run_case_observed`] shows its observer after
+/// every time step, and once before the first with `step == 0`.
+pub struct StepReport<'a> {
+    /// Steps taken; 0 is the initial state.
+    pub step: usize,
+    /// s.
+    pub time: Scalar,
+    /// `[n_cells]` the temperature at `time`, in the concatenated numbering.
+    pub t: &'a [Scalar],
+    pub mesh: &'a ThermalMesh,
+    /// One per region, W: the reaction power of the step that ended at
+    /// `time`; empty when no region reacts, zeros at step 0.
+    pub reaction_power: &'a [Scalar],
+    /// One per region: the volume mean state of charge of a reacting region,
+    /// `None` on any other; empty when no region reacts.
+    pub soc: &'a [Option<Scalar>],
+}
+
+/// The observer of [`run_case_observed`].
+pub type StepObserver<'a> = dyn FnMut(&StepReport<'_>) -> Result<()> + 'a;
 
 impl ChtSolution {
     /// `(name, into_a, into_b)` for each declared interface, W.
@@ -2557,6 +2581,17 @@ fn refresh_faces(
 /// reader refuses a case in which one does not, so there is no default here
 /// to get wrong.
 pub fn run_case(gpu: &Gpu, case: &crate::io::case_cht::LoweredChtCase) -> Result<ChtSolution> {
+    run_case_observed(gpu, case, None)
+}
+
+/// [`run_case`], showing `observer` the field after every time step - SPEC-LIT
+/// §163.10. With `None`, and on a case with no reaction, it is `run_case` as
+/// it always was: nothing is downloaded between steps.
+pub fn run_case_observed(
+    gpu: &Gpu,
+    case: &crate::io::case_cht::LoweredChtCase,
+    mut observer: Option<&mut StepObserver<'_>>,
+) -> Result<ChtSolution> {
     use crate::io::case_cht::LoweredBc;
 
     // SPEC-LIT §60: a case with a fluid region belongs to
@@ -2665,7 +2700,8 @@ pub fn run_case(gpu: &Gpu, case: &crate::io::case_cht::LoweredChtCase) -> Result
                             bf,
                             c_b: cond.b_conductance[bf],
                             loss: *loss,
-                            t_star: case.initial_t,
+                            // SPEC-LIT §163.6: the region's own initial T.
+                            t_star: case.region_initial_t.get(*region).copied().unwrap_or(case.initial_t),
                         };
                         let (a, b, c) = face.triple();
                         fr[bf] = a;
@@ -2734,12 +2770,47 @@ pub fn run_case(gpu: &Gpu, case: &crate::io::case_cht::LoweredChtCase) -> Result
     let mut last_sp: Vec<Scalar> = vec![0.0 as Scalar; tm.host.n_cells];
 
     // ---- the initial field ----------------------------------------------
-    let t0 = vec![case.initial_t; tm.host.n_cells];
+    // SPEC-LIT §163.6: each region at its own initial temperature.
+    let mut t0 = vec![case.initial_t; tm.host.n_cells];
+    for (block, t) in tm.regions.iter().zip(&case.region_initial_t) {
+        for c in block.cells() {
+            t0[c] = *t;
+        }
+    }
     {
         let f = cht.field_mut();
         gpu.write(&mut f.f, &t0)?;
         gpu.write(&mut f.f0, &t0)?;
         gpu.write(&mut f.f00, &t0)?;
+    }
+
+    // ---- the reactions ---------------------------------------------------
+    // SPEC-LIT §163.7: `Some` exactly when a region reacts. `t_host` is the
+    // field at the head of the step, kept on the host only when a reaction or
+    // an observer reads it.
+    let mut reactions = reaction::CellReactions::build(&tm, &case.reactions, &case.materials)?;
+    let n_regions = tm.regions.len();
+    let mut reaction_power: Vec<Scalar> =
+        if reactions.is_some() { vec![0.0; n_regions] } else { Vec::new() };
+    let mut reaction_energy: Vec<Scalar> = reaction_power.clone();
+    let mut react_su: Vec<Scalar> = Vec::new();
+    let watched = reactions.is_some() || observer.is_some();
+    let mut t_host = t0;
+    let soc_of = |rx: &Option<reaction::CellReactions>| -> Vec<Option<Scalar>> {
+        match rx {
+            Some(rx) => (0..n_regions).map(|r| rx.region_soc(r, &tm.host.v)).collect(),
+            None => Vec::new(),
+        }
+    };
+    if let Some(obs) = observer.as_mut() {
+        obs(&StepReport {
+            step: 0,
+            time: 0.0,
+            t: &t_host,
+            mesh: &tm,
+            reaction_power: &reaction_power,
+            soc: &soc_of(&reactions),
+        })?;
     }
 
     // ---- the run ---------------------------------------------------------
@@ -2771,8 +2842,27 @@ pub fn run_case(gpu: &Gpu, case: &crate::io::case_cht::LoweredChtCase) -> Result
         // SPEC-LIT §100.11: a table in t at the step's end, where the implicit
         // step takes every other term; `None` on a steady case.
         let time = (!case.steady).then(|| (step + 1) as Scalar * dt);
+        // SPEC-LIT (S163.7): every reacting cell integrated adiabatically over
+        // this step from the field at its head; what it released enters the
+        // conduction step as `rho q/dt`, explicit.
+        if let Some(rx) = reactions.as_mut() {
+            react_su = vec![0.0 as Scalar; tm.host.n_cells];
+            reaction_power = rx.advance(&t_host, &tm.host.v, f64::from(dt), &mut react_su);
+            for (e, p) in reaction_energy.iter_mut().zip(&reaction_power) {
+                *e += *p * dt;
+            }
+            if !src_time && !src_t {
+                let su: Vec<Scalar> =
+                    sources.fixed().iter().zip(&react_su).map(|(a, b)| a + b).collect();
+                gpu.write(cht.source_mut(), &su)?;
+                last_su = su;
+            }
+        }
         if src_time && !src_t {
-            let (su, sp) = sources.evaluate(None, time)?;
+            let (mut su, sp) = sources.evaluate(None, time)?;
+            for (a, b) in su.iter_mut().zip(&react_su) {
+                *a += *b;
+            }
             gpu.write(cht.source_mut(), &su)?;
             last_su = su;
             last_sp = sp;
@@ -2796,7 +2886,10 @@ pub fn run_case(gpu: &Gpu, case: &crate::io::case_cht::LoweredChtCase) -> Result
                     }
                     // SPEC-LIT §100.12: the curve in T split about this pass's T.
                     if src_t {
-                        let (su, sp) = sources.evaluate(Some(&t), time)?;
+                        let (mut su, sp) = sources.evaluate(Some(&t), time)?;
+                        for (a, b) in su.iter_mut().zip(&react_su) {
+                            *a += *b;
+                        }
                         gpu.write(cht.source_mut(), &su)?;
                         cht.set_implicit_source(gpu, &sp)?;
                         last_su = su;
@@ -2836,6 +2929,21 @@ pub fn run_case(gpu: &Gpu, case: &crate::io::case_cht::LoweredChtCase) -> Result
         if !case.steady {
             cht.advance_time_step(gpu)?;
         }
+        // SPEC-LIT §163.10: the field this step ended at - the head of the
+        // next one, and what the observer is shown.
+        if watched {
+            t_host = gpu.download(&cht.field().f)?;
+            if let Some(obs) = observer.as_mut() {
+                obs(&StepReport {
+                    step: step + 1,
+                    time: time.unwrap_or(0.0),
+                    t: &t_host,
+                    mesh: &tm,
+                    reaction_power: &reaction_power,
+                    soc: &soc_of(&reactions),
+                })?;
+            }
+        }
     }
 
     let interface = cht.interface_flux(gpu)?;
@@ -2862,11 +2970,13 @@ pub fn run_case(gpu: &Gpu, case: &crate::io::case_cht::LoweredChtCase) -> Result
         external_residual,
         outer_changes,
         source_power,
+        reaction_energy,
     })
 }
 
 pub mod ambient;
 pub mod flow;
+pub mod reaction;
 pub mod volumetric;
 
 #[cfg(test)]

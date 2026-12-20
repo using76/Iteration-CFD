@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "iterations-battery": {
+      "command": "python",
+      "args": ["../battery_mcp.py"],
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "MCP_TOOL_TIMEOUT": "1800000"
+      }
+    }
+  }
+}
