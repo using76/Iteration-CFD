@@ -266,7 +266,7 @@
 | B61 | T20-TS-02 (`752babd`) `ofgpu-validate -sections 57` | 한 번에 9분이 넘어 (540 s 초과) 10분 규칙 아래 동일성 세트에 넣을 수 없다. TS-02는 돌리지 않았다 | REDUCED 변형을 만드는 단위 |
 | B62 | T20-VOF-01 (`8377121`) SPEC-LIT 기록 | §13.4.3의 knob 수는 `ofgpu-vof` (15 → 22)만 다시 셌고 다른 드라이버는 다시 세지 않았다. §120.14의 single 'before' channel 게이트 값은 이전 기록을 옮긴 것이고 변경 전 single 빌드로 다시 재지 않았다 | 다음에 §13.4.3이나 §120.14를 고치는 단위 |
 | B63 | T20-VOF-02 (brief) VER-15 | 비용으로 미룬 것 (하네스만): 3-D VER-15 (3-D 정지 방울 2σ/R, LeVeque 3-D 변형), 밀도비 변형 (1000:1, 같은 ν) | 사용자 요청 시 |
-| B64 | T20-VOF-02 (brief) VER-15 비용 | 모세관·방울 케이스의 비용은 p_rgh PCG+DIC가 정한다 (그 경로에 GAMG 없음) | T20-VOF-07 뒤 비용 사다리 단을 되돌린다 |
+| B64 | T20-VOF-02 (brief) VER-15 비용 | 모세관·방울 케이스의 비용은 p_rgh PCG+DIC가 정한다 (그 경로에 GAMG 없음). **해결 조건 충족 (2026-12-20, T20-VOF-07 `c827891`)**: `ofgpu-vof`의 p_rgh가 `solvers/p_rgh`에 적힌 GAMG를 자기 `GamgBackend`로 푼다 (SPEC-LIT 20.10). 비용 사다리 단은 아직 되돌리지 않았다 (§20.10 Not claimed). 4,096셀 이하의 게이트에서 `solver GAMG`는 PCG + DIC보다 걸음당 벽시간이 1.7~6.2배였고, PCG + GAMG 전처리는 0.82~1.03배였다 | T20-VOF-07 뒤 비용 사다리 단을 되돌린다 |
 | B65 | T20-VOF-02 (brief) VER-15 single 정지 방울 | A24처럼 발산할 것으로 본다. 그때까지 VER-15 방울의 single 열은 NaN이나 빈칸 | A24가 고쳐진 뒤. **해결 (2026-12-19, T20-VOF-02 `fde919e`)**: 예상과 달리 VER-15의 rho 1:1 방울은 single에서 발산하지 않고 f64와 약 1e-6까지 맞아 single 열이 채워졌다. A24를 section 11의 1000:1 방울로 좁혔다 |
 | B66 | T20-TRB-02 (brief) HybridSa | SA 배경 DES인 HybridSa는 transported_fields로 nuTilda를 받지만 SA nut 벽함수 거부가 덮지 않고, `driver_for(HybridSa)`는 `ofgpu-sa`만 이름 댄다. 그 nut 경로가 `update_nut`를 부르는지 확인하지 않았다 | T20-TRB-02 |
 | B67 | T20-SPC-02 (`d27759d`) 성분별 엔탈피 혼합선 | T11의 차가운 NH3 덕트 (NH3 자신의 cp) 실행 A가 성분별 엔탈피 혼합선을 3.95 K 빗나간다 (호스트 추정 4.4-4.5 K, 해상도와 무관; 결정 11, 출력만). (133.17)은 물리적 층류 확산의 엔탈피만 나르고 수치·난류 화학종 확산의 엔탈피는 나르지 않는다. 엔탈피 형 에너지 방정식이나 조립된 화학종 flux 위의 (133.17)은 수치 변경이다 | 수치 변경이라 opt-in (기본 꺼짐), 후보 단위 T20-SPC-07 |
@@ -307,6 +307,7 @@
 | B102 | T20-TRB-04 (brief) Sigma SVD 경로 | Sigma의 영 계열과 y^3 차수는 sqrt(eps) 바닥 (f64 약 1e-8, f32 2.4e-4)까지만 성립한다. Jacobi/SVD device 경로가 그 바닥을 없앤다 | 수치 변경이라 opt-in (기본 꺼짐), 사용자 결정 |
 | B103 | T20-TRB-04 (brief) LES 사후 검증 | 어떤 LES 모델도 사후 검증이 없다 (TGV Re 1600, 또는 축소 크기 감쇠 등방 난류 대 Comte-Bellot-Corrsin이 첫 후보) | docs/19 V&V 후보 |
 | B104 | T20-TRB-04 (brief) kEqn 재시작과 single | kEqn 재시작 정확성 (k의 이전 level을 지닌 .mcr)을 시험하지 않는다. single 빌드는 kEqn 드라이버 smoke와 LES 드라이버 diff -r을 돌리지 않는다 | T20-TRB-04 뒤 |
+| B105 | T20-VOF-07 (`c827891`) 밀봉 p_rgh 허용오차 | 밀봉된(pinned) p_rgh 계에 그 계가 수렴으로 닿는 잔차보다 낮은 허용오차를 주면 PCG + DIC가 그 아래에서 계속 반복하고, 답이 움직이는데 경고가 없다. Gate 87-W 상자(64 x 64, 40걸음)에서 1e-9, 1e-11, 1e-12의 답은 2e-14 안에서 같다. 1e-12는 last corrector 평균 126.72회 반복하지만, 1e-13은 640.40회 반복하고 p_rgh가 1.9183e-8, U가 1.5183e-7 떨어진다. 1e-14에서는 대부분 maxIter 20000에 멈추고 (평균 18102.70회) p_rgh가 2.0423e-1, U가 1.5008e-3 떨어진다 (SPEC-LIT 20.10). 게이트 G-B의 기준해는 그래서 1e-12로 돈다. 다른 Krylov와 전처리, 다른 드라이버의 밀봉 계는 재지 않았다 | 정체 멈춤이나 잔차의 영공간 사영은 수치 변경이라 opt-in (기본 꺼짐), 사용자 결정 |
 
 ## C. 모델·설계 선택 (권고대로 진행, 검토 대기)
 
@@ -481,7 +482,7 @@
 - VAL-12/VAL-14: README의 validate 집계(1021/1026, 2026-09-27 기준)가 낡았다. Gate 95-A는 행이 3개 늘었고 실패 행은 여전히 4개다. Gate 95-G의 ring 차수 행은 이제 통과한다 (nr 48→96에서 p = 0.926). **해결 (2026-10-20, VAL-82 `02201f2`)**: 두 README의 validate 집계는 이제 `tools/validate_record.py`가 `docs/validate-run/`의 실행 기록에서 생성하고 `check`가 붙잡아 두는 블록이며, f64는 필터 없는 실행 1회가 출력한 1634/1708 (95 section, MISSES 35, OPEN 37)이다.
 - DST-04: dust_progress가 공유 GPU에서 빌드마다 5~6분 걸린다 (계획 예산 8분). harness의 host 전송을 공유하면 빨라진다.
 - F32-07: validate의 `max_abs_diff`가 NaN을 버리므로, single에서 다른 행들도 NaN으로 통과하고 있을 수 있다. CHT의 영역별 잔차(`residual_ranged`, `region_met`)는 아직 좁혀진 float 장을 재서 single에서 float 하한에 머문다 (F32-13/14 몫). (2026-10-25, T18 계획 검토) 앞 절반은 이미 해결됐다: validate의 `max_abs_diff`, `max_abs_diff_vec3`, `max_abs_diff_tensor`가 `nan_max` (validate.rs 916-958행)로 NaN을 전파한다. CHT 영역별 잔차 부분은 열려 있고 docs/18의 T18-F32-01이 맡는다.
-- AMG-04b: PbicgstabBackend 밖의 방정식(ofgpu-vof p_rgh, 압축성 p, 에너지, 난류, U, dist_solve)에서 GAMG를 고르면 첫 solve에서야 내부 API(`set_gamg`) 이름으로 거부된다. reader 단계에서 방정식 이름으로 거부하는 편이 낫다.
+- AMG-04b: PbicgstabBackend 밖의 방정식(ofgpu-vof p_rgh, 압축성 p, 에너지, 난류, U, dist_solve)에서 GAMG를 고르면 첫 solve에서야 내부 API(`set_gamg`) 이름으로 거부된다. reader 단계에서 방정식 이름으로 거부하는 편이 낫다. **(2026-12-20, T20-VOF-07 `c827891`) `ofgpu-vof` 몫 해결**: p_rgh는 GAMG를 자기 `GamgBackend`로 풀고 (SPEC-LIT 20.10), U와 T가 GAMG를 solver나 preconditioner로 고르면 case를 읽을 때 `solvers/U/...`, `solvers/T/...` 이름으로 거부한다. 다른 드라이버의 압축성 p, 에너지, 난류, U와 dist_solve는 열려 있다.
 - AMX-02: 이 기계에는 AMGX_DLL/AMGX_DIR/PATH 설정이 없다. 모든 AMGX 실행은 다른 프로젝트(FDS_GPU_RUST_AmgX2)의 `amgxsh.dll`을 읽기 전용으로 썼다. 자체적으로 돌리려면 AMGX_DLL을 시스템에 설정하거나 DLL을 복사해야 한다.
 - BC-16: 어떤 드라이버도 `BcInputs::turbulent_inlet`을 넘기지 않아 turbulentInlet, turbulentDigitalFilterInlet, turbulentDFSEMInlet이 모두 이름으로 거부된다. transient 경로를 여는 드라이버 단위가 필요하다.
 - BC-16, BC-21: gui pick-list(registry)에 새 BC 이름 6개가 없다 (BC-22 몫). **해결 (2026-10-25, T18 계획 검토, docs/18 §3)**: BC-22 `7c0054f`가 gui catalogue를 solver가 생성하는 것으로 바꿨다. `gui/shared/src/bcCatalogue.data.ts`에 turbulentDFSEMInlet, turbulentDigitalFilterInlet (839, 847행), variableHeightFlowRate, variableHeightFlowRateInletVelocity, outletPhaseMeanVelocity, phaseHydrostaticPressure (890-914행)가 모두 있고, server registry/sync 테스트가 JSON과 맞춘다.
