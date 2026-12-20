@@ -84,7 +84,7 @@ use ofgpu::field_setup::{
     harvest_scalar_field, harvest_vector_field, setup_scalar_field, setup_scalar_field_with,
     setup_vector_field_with, validate_wall_rows, BcInputs, NutRoughness, PrghInputs, WallFaces,
 };
-use ofgpu::io::case::{find_start_time, format_time_name};
+use ofgpu::io::case::{find_start_time, format_time_name, LinearSolverKind};
 use ofgpu::io::dict::FoamDict;
 use ofgpu::io::fields::{read_scalar_field, read_vector_field, RawScalarField};
 use ofgpu::io::polymesh::{build_host_mesh, read_poly_mesh};
@@ -661,6 +661,20 @@ fn run(o: &Options) -> Result<()> {
     let mut raw_p = read_scalar_field(&dir.join("p_rgh"), hm.n_cells)?;
 
     let mut vof = Vof::new(&gpu, &hm, &m, props, ctrl)?;
+    if let Some(b) = vof.p_rgh_gamg() {
+        // SPEC-LIT 20.10: p_rgh's own GAMG backend.
+        let c = b.run_controls();
+        let role = match c.solver {
+            LinearSolverKind::Gamg => "solver",
+            LinearSolverKind::PCG => "preconditioner of PCG",
+            LinearSolverKind::PBiCGStab => "preconditioner of PBiCGStab",
+        };
+        println!(
+            "p_rgh: GAMG as the {role} on a hierarchy of its own, re-gathered on the kept aggregation while the \
+             matrix moves (cacheAgglomeration {}; SPEC-LIT 20.10, 141.8)",
+            if c.gamg.cache_agglomeration { "on" } else { "off" }
+        );
+    }
     if let Some(th) = thermal {
         vof.enable_energy(&gpu, th)?;
     }
@@ -1061,6 +1075,9 @@ fn run(o: &Options) -> Result<()> {
         sci(f64::from((v1 - v0) / v0.max(Scalar::MIN_POSITIVE)), 2)
     );
     println!("alpha in [{}, {}]", sci(f64::from(lo), 3), g(f64::from(hi)));
+    if let Some(b) = vof.p_rgh_gamg() {
+        println!("{}", b.summary());
+    }
 
     if o.do_write {
         write_time(
@@ -1610,6 +1627,27 @@ mod vof_tests {
                 to: "        tolerance       1e-02;\n        relTol          0.5;",
                 pre: NO_PRE,
             },
+            // SPEC-LIT 20.10 (T20-VOF-07): p_rgh by the native GAMG on a
+            // backend of its own. The p_rgh block comes before U's, and U
+            // takes `diagonal`, so the match is p_rgh's.
+            Knob {
+                label: "solvers/p_rgh/solver GAMG",
+                file: "system/fvSolution",
+                from: "        solver          PBiCGStab;\n        preconditioner  DIC;",
+                to: "        solver          GAMG;",
+                pre: NO_PRE,
+            },
+            Knob {
+                label: "solvers/p_rgh/smoother",
+                file: "system/fvSolution",
+                from: "        solver          GAMG;",
+                to: "        solver          GAMG;\n        smoother        l1Jacobi;",
+                pre: (
+                    "system/fvSolution",
+                    "        solver          PBiCGStab;\n        preconditioner  DIC;",
+                    "        solver          GAMG;",
+                ),
+            },
             // The whole algorithm dictionary under its OTHER legal name.
             // `AlgorithmControls::read` accepts all three; this module used
             // to look up the literal `PIMPLE/...` strings, so every entry
@@ -1938,6 +1976,25 @@ mod vof_tests {
         assert!(msg.contains("nCorrectors"), "must name what IS available: {msg}");
     }
 
+    /// SPEC-LIT 20.10: ofgpu-vof builds a GAMG hierarchy for p_rgh only, so
+    /// a U entry naming GAMG is refused when the case is read.
+    #[test]
+    fn a_gamg_entry_on_u_is_a_named_error() {
+        let msg = refusal(
+            Knob {
+                label: "solvers/U/preconditioner GAMG",
+                file: "system/fvSolution",
+                from: "        preconditioner  diagonal;",
+                to: "        preconditioner  GAMG;",
+                pre: NO_PRE,
+            },
+            "gamgU",
+        );
+        for w in ["solvers/U/preconditioner", "GAMG", "p_rgh"] {
+            assert!(msg.contains(w), "must contain {w:?}: {msg}");
+        }
+    }
+
     #[test]
     fn relaxing_the_pressure_is_a_named_error() {
         let msg = refusal(
@@ -2136,6 +2193,14 @@ mod vof_tests {
             &|c| std::fs::copy(c.join("0").join("T"), c.join("0").join("alphat")).map(|_| ()).expect("0/alphat"),
             &[],
             &["alphat"],
+        );
+        // SPEC-LIT 20.10: T naming GAMG is refused when the case is read.
+        let t_gamg = "solvers\n{\n    T\n    {\n        solver          GAMG;\n        tolerance       1e-08;\n        relTol          0;\n    }\n";
+        check(
+            "enRj",
+            &|c| edit(c, "system/fvSolution", "solvers\n{\n", t_gamg),
+            &[],
+            &["solvers/T/solver", "SPEC-LIT 20.10"],
         );
     }
 

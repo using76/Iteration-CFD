@@ -189,6 +189,7 @@ use crate::io::schemes::FvSchemes;
 use crate::ldu::GpuLduMatrix;
 use crate::ldu_ops::{self, LduKernels};
 use crate::mesh::{GpuMesh, HostMesh};
+use crate::pressure::{GamgBackend, PressureBackend, SystemProbe};
 use crate::contact_angle::{self, ContactAngleDevice, ContactAngleFaces};
 use crate::marangoni::{self, Marangoni, MarangoniModel};
 use crate::momentum::BuoyancyCoeffs;
@@ -470,8 +471,63 @@ impl VofControls {
                 self.u_relax
             )));
         }
+        refuse_gamg_controls(&self.u_solver, "u_solver")?;
         Ok(())
     }
+}
+
+/// SPEC-LIT 20.10: `c` names GAMG as its solver or as its preconditioner.
+pub(crate) fn names_gamg(c: &SolverControls) -> bool {
+    c.solver == crate::io::case::LinearSolverKind::Gamg || c.precon == crate::io::case::Preconditioner::Gamg
+}
+
+/// SPEC-LIT 20.10: the programmatic refusal of a `U` or `T` solve naming
+/// GAMG - `field` is `u_solver` or `t_solver`.
+fn refuse_gamg_controls(c: &SolverControls, field: &str) -> Result<()> {
+    let what = if c.solver == crate::io::case::LinearSolverKind::Gamg {
+        "solver"
+    } else if c.precon == crate::io::case::Preconditioner::Gamg {
+        "preconditioner"
+    } else {
+        return Ok(());
+    };
+    Err(Error::Config(format!(
+        "vof: {field} names GAMG as its {what}; ofgpu-vof builds a GAMG hierarchy for p_rgh only (SPEC-LIT 20.10)"
+    )))
+}
+
+/// SPEC-LIT 20.10 and 13.4: `solvers/<field>` naming GAMG, refused when the
+/// case is read; under `-permissive` the solver becomes PBiCGStab with the
+/// diagonal preconditioner (or the preconditioner alone becomes diagonal),
+/// the entry's tolerances kept.
+fn refuse_gamg_entry(c: SolverControls, field: &str) -> Result<SolverControls> {
+    use crate::io::case::{LinearSolverKind, Preconditioner};
+    let note = format!(
+        "ofgpu-vof builds a GAMG hierarchy for p_rgh only (SPEC-LIT 20.10): {field} carries a ddt term, is \
+         diagonally dominant, and is solved by PBiCGStab or PCG"
+    );
+    if c.solver == LinearSolverKind::Gamg {
+        let to = SolverControls { solver: LinearSolverKind::PBiCGStab, precon: Preconditioner::Diagonal, ..c };
+        return crate::io::contract::unsupported_note(
+            &format!("solvers/{field}/solver"),
+            "GAMG",
+            &["PBiCGStab", "PCG"],
+            &note,
+            "PBiCGStab with the diagonal preconditioner",
+            to,
+        );
+    }
+    if c.precon == Preconditioner::Gamg {
+        return crate::io::contract::unsupported_note(
+            &format!("solvers/{field}/preconditioner"),
+            "GAMG",
+            &["none", "diagonal", "DIC", "DILU"],
+            &note,
+            "diagonal (Jacobi)",
+            SolverControls { precon: Preconditioner::Diagonal, ..c },
+        );
+    }
+    Ok(c)
 }
 
 /// What one step cost and what it left behind.
@@ -1198,6 +1254,12 @@ pub struct Vof<'m> {
     /// SPEC-LIT 20.8: cavitation, when [`Self::enable_phase_change`] turned it on.
     phase_change: Option<VofPhaseChange>,
 
+    /// SPEC-LIT 20.10: the p_rgh solve's own GAMG backend (its hierarchy,
+    /// workspace and kernels), built by `new` iff `ctrl.p_solver` names GAMG
+    /// as the solver or the preconditioner. `None` issues exactly the solve
+    /// it always issued, on `ws`.
+    p_gamg: Option<GamgBackend>,
+
     pinned: bool,
     reference_cell: usize,
 }
@@ -1323,6 +1385,18 @@ impl<'m> Vof<'m> {
             1e-8
         };
 
+        // SPEC-LIT 20.10: p_rgh's own GAMG backend, only when its entry names
+        // GAMG. `resolve_controls` hands a GAMG-naming entry back as it
+        // stands, so the probe's cell count is all it reads. A backend of its
+        // own, not `ws`: a hierarchy there would precondition U as well.
+        let p_gamg = if names_gamg(&ctrl.p_solver) {
+            let mut b = GamgBackend::new(ctrl.p_solver);
+            b.setup(gpu, hm, m, &SystemProbe { n_cells: hm.n_cells, ..SystemProbe::default() })?;
+            Some(b)
+        } else {
+            None
+        };
+
         Ok(Self {
             m,
             props,
@@ -1399,6 +1473,7 @@ impl<'m> Vof<'m> {
             stress_live: false,
             energy: None,
             phase_change: None,
+            p_gamg,
 
             pinned: false,
             reference_cell: 0,
@@ -1490,6 +1565,12 @@ impl<'m> Vof<'m> {
     /// True when `p_rgh` has no `fixedValue` anywhere, so its level is ours.
     pub fn pressure_is_pinned(&self) -> bool {
         self.pinned
+    }
+    /// SPEC-LIT 20.10: the p_rgh GAMG backend - `builds()`, `regathers()`,
+    /// `build_secs()`, `regather_secs()`, `sizes()`, `summary()`,
+    /// `run_controls()` - or `None` when the controls name no GAMG.
+    pub fn p_rgh_gamg(&self) -> Option<&GamgBackend> {
+        self.p_gamg.as_ref()
     }
 
     // ---- setup ------------------------------------------------------------
@@ -3342,8 +3423,12 @@ impl<'m> Vof<'m> {
             for _ in 0..=self.ctrl.n_non_orth_correctors {
                 self.assemble_pressure(gpu)?;
                 {
-                    let Self { solk, p_rgh, a_p, ws, ctrl, .. } = self;
-                    p_perf = solver::solve(gpu, solk, &mut p_rgh.f, a_p, m, ws, &ctrl.p_solver)?;
+                    // SPEC-LIT 20.10: the backend when p_rgh names GAMG.
+                    let Self { p_gamg, solk, p_rgh, a_p, ws, ctrl, .. } = self;
+                    p_perf = match p_gamg.as_mut() {
+                        Some(b) => b.solve(gpu, &mut p_rgh.f, a_p, m)?,
+                        None => solver::solve(gpu, solk, &mut p_rgh.f, a_p, m, ws, &ctrl.p_solver)?,
+                    };
                 }
                 if self.pinned {
                     self.fix_pressure_level(gpu)?;
@@ -4759,6 +4844,7 @@ impl VofThermal {
         if let Some(model) = &self.marangoni {
             model.validate()?;
         }
+        refuse_gamg_controls(&self.t_solver, "t_solver")?;
         Ok(())
     }
 
@@ -4953,6 +5039,7 @@ impl VofThermal {
         if fvs.exists() {
             let d = FoamDict::read(&fvs)?;
             read_solver_controls(&mut th.t_solver, &d, "T")?;
+            th.t_solver = refuse_gamg_entry(th.t_solver, "T")?;
             // One energy solve per step and no outer iteration: an
             // under-relaxed transient has nothing to recover it.
             let r = crate::io::case::relaxation_factor(&d, "T", 1.0)?;
@@ -5291,6 +5378,8 @@ impl VofControls {
 
             read_solver_controls(&mut c.p_solver, &d, "p_rgh")?;
             read_solver_controls(&mut c.u_solver, &d, "U")?;
+            // SPEC-LIT 20.10: p_rgh is the one equation with a hierarchy.
+            c.u_solver = refuse_gamg_entry(c.u_solver, "U")?;
 
             // Whichever algorithm dictionary the case wrote, not the literal
             // `PIMPLE` spelling - SPEC-LIT §14, and the same reader every
@@ -8834,6 +8923,288 @@ mod tests {
         has(e, &["rEvap", "deltaT", "SPEC-LIT 20.9"], "(b)");
         let after = g.download(&vof.alpha().f)?;
         assert!(before.iter().zip(&after).all(|(x, y)| x.to_bits() == y.to_bits()), "(b) alpha moved");
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.10 (T20-VOF-07): the p_rgh solve by GAMG
+    // ----------------------------------------------------------------------
+
+    /// The generated p_rgh and U blocks, as `blockgen` writes them.
+    const P_RGH_BLOCK: &str = "        solver          PBiCGStab;\n        preconditioner  DIC;\n        tolerance       1e-09;\n        relTol          0.001;";
+    const U_BLOCK: &str = "        solver          PBiCGStab;\n        preconditioner  diagonal;";
+
+    /// L-G1 (host only): the p_rgh entry's GAMG keys reach the controls, and a
+    /// U or T entry naming GAMG is refused by name when the case is read.
+    #[test]
+    fn the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name() {
+        let _guard = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let dir = vof01_case("Gamg", line!());
+        let sol = dir.join("system").join("fvSolution");
+        let pristine = std::fs::read_to_string(&sol).expect("read fvSolution");
+
+        // (a) p_rgh by GAMG, every key read.
+        let gamg = "        solver          GAMG;\n        smoother        l1Jacobi;\n        nPreSweeps      1;\n        \
+                    nPostSweeps     1;\n        nCellsInCoarsestLevel 16;\n        cacheAgglomeration no;\n        \
+                    tolerance       1e-9;\n        relTol          0;";
+        vof01_edit(&dir, "system/fvSolution", &pristine, P_RGH_BLOCK, gamg);
+        let c = VofControls::from_case(&dir).expect("(a) p_rgh GAMG is honoured");
+        assert_eq!(c.p_solver.solver, LinearSolverKind::Gamg, "(a) solver");
+        assert_eq!(c.p_solver.gamg.cycle.hierarchy.smoother, crate::amg::SmootherKind::L1Jacobi, "(a) smoother");
+        assert_eq!((c.p_solver.gamg.cycle.n_pre, c.p_solver.gamg.cycle.n_post), (1, 1), "(a) sweeps");
+        assert_eq!(c.p_solver.gamg.cycle.hierarchy.n_cells_coarsest, 16, "(a) nCellsInCoarsestLevel");
+        assert!(!c.p_solver.gamg.cache_agglomeration, "(a) cacheAgglomeration");
+        assert!(names_gamg(&c.p_solver), "(a) names_gamg");
+        assert!(!names_gamg(&c.u_solver), "(a) U names no GAMG");
+
+        // (b) U by GAMG as the solver; (c) as the preconditioner.
+        let u_cases = [
+            ("        solver          GAMG;", "solvers/U/solver", Preconditioner::Diagonal),
+            ("        solver          PBiCGStab;\n        preconditioner  GAMG;", "solvers/U/preconditioner", Preconditioner::Diagonal),
+        ];
+        for (to, key, precon) in u_cases {
+            crate::io::contract::set_permissive(false);
+            vof01_edit(&dir, "system/fvSolution", &pristine, U_BLOCK, to);
+            let msg = VofControls::from_case(&dir).expect_err(&format!("{key} must be refused")).to_string();
+            for w in [key, "GAMG", "p_rgh", "SPEC-LIT 20.10", "-permissive"] {
+                assert!(msg.contains(w), "{key}: missing {w:?} in {msg}");
+            }
+            crate::io::contract::set_permissive(true);
+            let c = VofControls::from_case(&dir).expect("permissive substitutes");
+            crate::io::contract::set_permissive(false);
+            assert_eq!(c.u_solver.solver, LinearSolverKind::PBiCGStab, "{key}: permissive solver");
+            assert_eq!(c.u_solver.precon, precon, "{key}: permissive preconditioner");
+            assert_eq!(c.u_solver.tolerance, 1e-8 as Scalar, "{key}: tolerance kept");
+            assert_eq!(c.u_solver.max_iter, 200, "{key}: maxIter kept");
+        }
+        std::fs::write(&sol, &pristine).expect("restore fvSolution");
+
+        // (d) programmatic controls.
+        let gamg_solver = SolverControls { solver: LinearSolverKind::Gamg, ..SolverControls::default() };
+        let gamg_precon =
+            SolverControls { solver: LinearSolverKind::PCG, precon: Preconditioner::Gamg, ..SolverControls::default() };
+        for (u, what) in [(gamg_solver, "solver"), (gamg_precon, "preconditioner")] {
+            let msg = VofControls { u_solver: u, ..VofControls::default() }
+                .validate()
+                .expect_err(&format!("(d) u_solver GAMG as the {what}"))
+                .to_string();
+            for w in ["u_solver", "GAMG", what, "SPEC-LIT 20.10"] {
+                assert!(msg.contains(w), "(d) {what}: missing {w:?} in {msg}");
+            }
+            let th = VofThermal { t_solver: u, ..VofThermal::default() };
+            let msg = th.validate().expect_err(&format!("(e) t_solver GAMG as the {what}")).to_string();
+            for w in ["t_solver", "GAMG", what, "SPEC-LIT 20.10"] {
+                assert!(msg.contains(w), "(e) {what}: missing {w:?} in {msg}");
+            }
+        }
+        assert!(VofControls { p_solver: gamg_solver, ..VofControls::default() }.validate().is_ok(), "(d) p_rgh may");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // (e) T by GAMG, through VOF-04's reader.
+        let c = Vof04::new("GamgT", line!());
+        let t_entry = "solvers\n{\n    T\n    {\n        solver          GAMG;\n        tolerance       1e-8;\n        \
+                       relTol          0;\n    }\n";
+        assert!(c.sol.contains("solvers\n{\n"), "generator text drifted");
+        let sol_t = c.sol.replacen("solvers\n{\n", t_entry, 1);
+        c.write(&c.tp, &c.sch, &sol_t, Some(&c.t));
+        let props = VofProperties::from_case_with_energy(&c.dir).expect("props");
+        let msg = c.read(&props).expect_err("(e) solvers/T/solver GAMG").to_string();
+        for w in ["solvers/T/solver", "GAMG", "p_rgh", "SPEC-LIT 20.10"] {
+            assert!(msg.contains(w), "(e): missing {w:?} in {msg}");
+        }
+        let _ = std::fs::remove_dir_all(&c.dir);
+    }
+
+
+    /// A p_rgh (or U) control for L-G2/L-G3: `tol` relTol 0 in at most
+    /// `max_iter` in f64; under `single` the house single input, 1e-6 in at
+    /// most 100 sweeps (an input control, not a gate tolerance).
+    fn lg_ctrl(solver: LinearSolverKind, precon: Preconditioner, tol: f64, max_iter: Label) -> SolverControls {
+        let single = cfg!(feature = "single");
+        SolverControls {
+            solver,
+            precon,
+            tolerance: if single { 1e-6 } else { tol as Scalar },
+            rel_tol: 0.0,
+            max_iter: if single { 100 } else { max_iter },
+            check_interval: 1,
+            ..SolverControls::default()
+        }
+    }
+
+    /// L-G2's meshes: (i) the open tank of the Ritter test at 30 x 18 cells
+    /// (`a = 0.05`, `h = 5a/30`, the top open), (ii) a sealed unit square of
+    /// 32 x 32 cells.
+    fn lg_mesh(sealed: bool) -> HostMesh {
+        let w = PatchKind::Wall;
+        let e = PatchKind::Empty;
+        if sealed {
+            let h = 1.0 / 32.0 as Scalar;
+            boxed([32, 32, 1], Vec3::new(h, h, h), [w, w, w, w, e, e])
+        } else {
+            let h = 5.0 * 0.05 / 30.0 as Scalar;
+            boxed([30, 18, 1], Vec3::new(h, h, h), [w, w, w, PatchKind::Generic, e, e])
+        }
+    }
+
+    /// L-G2's fixtures, set up and initialised: water/air, `sigma` 0.0728,
+    /// `g = (0, -9.81, 0)`, three correctors, the U solve `tight()`. (i) the
+    /// water column `x < a, y < 2a`, `dt` 2e-4, `p_rgh` 0 on the top; (ii) a
+    /// disc of water of radius 0.15 at (0.5, 0.7), `dt` 2e-3, pinned.
+    fn lg_fixture<'m>(g: &Gpu, hm: &HostMesh, m: &'m GpuMesh, sealed: bool, p: SolverControls) -> Result<Vof<'m>> {
+        let props = VofProperties {
+            rho1: 998.2,
+            rho2: 1.2,
+            mu1: 1.002e-3,
+            mu2: 1.8e-5,
+            sigma: 0.0728,
+            g: Vec3::new(0.0, -9.81, 0.0),
+            c_alpha: 1.0,
+        };
+        let ctrl = VofControls {
+            delta_t: if sealed { 2e-3 } else { 2e-4 },
+            n_correctors: 3,
+            u_solver: lg_ctrl(LinearSolverKind::PBiCGStab, Preconditioner::Diagonal, 1e-12, 1000),
+            p_solver: p,
+            sn_grad: fv::SnGradScheme::Uncorrected,
+            ..VofControls::default()
+        };
+        let mut vof = Vof::new(g, hm, m, props, ctrl)?;
+        let a = 0.05 as Scalar;
+        let a0: Vec<Scalar> = (0..hm.n_cells)
+            .map(|c| {
+                let x = hm.c[c];
+                let wet = if sealed {
+                    (x - Vec3::new(0.5, 0.7, x.z)).mag() < 0.15
+                } else {
+                    x.x < a && x.y < 2.0 * a
+                };
+                if wet { 1.0 } else { 0.0 }
+            })
+            .collect();
+        g.write(&mut vof.alpha_mut().f, &a0)?;
+        set_scalar_bcs(g, vof.alpha_mut(), hm, &[None; 6])?;
+        let z = Some(Vec3::ZERO);
+        let top = if sealed { z } else { None };
+        set_velocity_bcs(g, vof.u_mut(), hm, &[z, z, z, top, None, None])?;
+        let p_top = if sealed { None } else { Some(0.0) };
+        set_scalar_bcs(g, vof.p_rgh_mut(), hm, &[None, None, None, p_top, None, None])?;
+        vof.initialise(g)?;
+        assert_eq!(vof.pressure_is_pinned(), sealed, "the fixture's pressure level");
+        Ok(vof)
+    }
+
+    /// One frozen solve of `vof.a_p` from a zero start, with fresh kernels and
+    /// workspace (`gamg` false) or a fresh `GamgBackend` set up as `Vof::new`
+    /// sets it up. The cell values come back in f64, less the value at the
+    /// reference cell when `p_rgh` is pinned.
+    fn lg_frozen(g: &Gpu, hm: &HostMesh, m: &GpuMesh, vof: &Vof<'_>, c: SolverControls, gamg: bool)
+        -> Result<(Vec<f64>, SolverPerformance)> {
+        use crate::pressure::{PressureBackend, SystemProbe};
+        let mut x: DevBuf<Scalar> = g.zeros(vof.p_rgh.f.len())?;
+        let perf = if gamg {
+            let mut b = GamgBackend::new(c);
+            b.setup(g, hm, m, &SystemProbe { n_cells: hm.n_cells, ..SystemProbe::default() })?;
+            b.solve(g, &mut x, &vof.a_p, m)?
+        } else {
+            let k = SolverKernels::new(g)?;
+            let mut w = SolverWorkspace::for_mesh(g, m)?;
+            solver::solve(g, &k, &mut x, &vof.a_p, m, &mut w, &c)?
+        };
+        let v = g.download(&x)?;
+        let r = if vof.pinned { f64::from(v[vof.reference_cell]) } else { 0.0 };
+        Ok(((0..hm.n_cells).map(|i| f64::from(v[i]) - r).collect(), perf))
+    }
+
+    /// L-G2 (GPU): the last assembled p_rgh system of each fixture, frozen,
+    /// solved by PCG + DIC (P), GAMG (G) and PCG + GAMG (Gp) at 1e-9 against
+    /// PCG + DIC at 1e-14 (R). Row L-G2a (class P, f64): GAMG lands as close
+    /// to R as P does, to a factor of ten; row D: every solve converged.
+    /// Under `single` the rows print and only D is asserted.
+    #[test]
+    fn a_frozen_p_rgh_system_is_solved_by_gamg_as_close_to_the_converged_answer_as_by_pcg() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let (pcg, dic, gm) = (LinearSolverKind::PCG, Preconditioner::Dic, LinearSolverKind::Gamg);
+        let p = lg_ctrl(pcg, dic, 1e-9, 2000);
+        for (sealed, name) in [(false, "(i) open tank"), (true, "(ii) sealed box")] {
+            let hm = lg_mesh(sealed);
+            let m = GpuMesh::upload(&g, &hm)?;
+            let mut vof = lg_fixture(&g, &hm, &m, sealed, p)?;
+            for _ in 0..5 {
+                vof.step(&g, vof.ctrl.delta_t)?;
+            }
+            let (xp, pp) = lg_frozen(&g, &hm, &m, &vof, p, false)?;
+            let (xg, pg) = lg_frozen(&g, &hm, &m, &vof, lg_ctrl(gm, Preconditioner::Diagonal, 1e-9, 2000), true)?;
+            let (xgp, pgp) = lg_frozen(&g, &hm, &m, &vof, lg_ctrl(pcg, Preconditioner::Gamg, 1e-9, 2000), true)?;
+            let (xr, pr) = lg_frozen(&g, &hm, &m, &vof, lg_ctrl(pcg, dic, 1e-14, 20000), false)?;
+            let s = xr.iter().fold(0.0_f64, |a, v| a.max(v.abs()));
+            let err = |x: &[f64]| x.iter().zip(&xr).fold(0.0_f64, |a, (u, v)| a.max((u - v).abs()));
+            let (ep, eg, egp) = (err(&xp), err(&xg), err(&xgp));
+            let bar = 10.0 * ep + crate::precision::roundoff_tol(1e-13) * s;
+            println!(
+                "[20.10] L-G2 {name}: s {s:.4e}, e_P {ep:.4e}, e_G {eg:.4e}, e_Gp {egp:.4e} (bar {bar:.4e}); \
+                 iterations P {}, G {} (cycles), Gp {}, R {}",
+                pp.n_iterations, pg.n_iterations, pgp.n_iterations, pr.n_iterations
+            );
+            for (run, perf) in [("P", pp), ("G", pg), ("Gp", pgp), ("R", pr)] {
+                assert!(perf.converged, "L-G2 {name} D: {run} did not converge: {perf:?}");
+            }
+            if cfg!(feature = "single") {
+                println!("[20.10] L-G2 {name}: single (printed, not gated)");
+                continue;
+            }
+            assert!(eg <= bar, "L-G2 {name} L-G2a: e_G {eg:e} > {bar:e}");
+            assert!(egp <= bar, "L-G2 {name} L-G2a: e_Gp {egp:e} > {bar:e}");
+        }
+        Ok(())
+    }
+
+    /// L-G3 (GPU), fixture (i), 5 steps x 3 correctors = 15 solves: PCG + DIC
+    /// builds no backend and leaves `ws` without a hierarchy; `solver GAMG`
+    /// builds once and re-gathers while the matrix moves with
+    /// `cacheAgglomeration` on, and builds at every solve with it off (the
+    /// pair test of `cacheAgglomeration`, SPEC-LIT 13.4.1). All rows D.
+    #[test]
+    fn the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = lg_mesh(false);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let steps = 5;
+        let run = |p: SolverControls| -> Result<Vof<'_>> {
+            let mut vof = lg_fixture(&g, &hm, &m, false, p)?;
+            for _ in 0..steps {
+                vof.step(&g, vof.ctrl.delta_t)?;
+            }
+            Ok(vof)
+        };
+        let vof = run(lg_ctrl(LinearSolverKind::PCG, Preconditioner::Dic, 1e-9, 2000))?;
+        assert!(vof.p_rgh_gamg().is_none(), "PCG + DIC built a GAMG backend");
+        assert!(vof.ws.gamg().is_none(), "PCG + DIC: the shared workspace holds a hierarchy");
+
+        let mut gamg = lg_ctrl(LinearSolverKind::Gamg, Preconditioner::Diagonal, 1e-9, 2000);
+        for cache in [true, false] {
+            gamg.gamg.cache_agglomeration = cache;
+            let vof = run(gamg)?;
+            let b = vof.p_rgh_gamg().expect("solver GAMG builds the p_rgh backend");
+            let (nb, nr) = (b.builds(), b.regathers());
+            let mean = |s: f64, n: usize| if n == 0 { 0.0 } else { 1e3 * s / n as f64 };
+            println!(
+                "[20.10] L-G3 cacheAgglomeration {}: builds {nb}, re-gathers {nr}, levels {:?}, mean build {:.3} ms, \
+                 mean re-gather {:.3} ms",
+                if cache { "on" } else { "off" },
+                b.sizes(),
+                mean(b.build_secs(), nb),
+                mean(b.regather_secs(), nr)
+            );
+            assert!(vof.ws.gamg().is_none(), "the shared workspace holds a hierarchy");
+            if cache {
+                assert_eq!(nb, 1, "cacheAgglomeration on: builds");
+                assert!((1..=14).contains(&nr), "cacheAgglomeration on: re-gathers {nr}");
+            } else {
+                assert_eq!((nb, nr), (15, 0), "cacheAgglomeration off: builds and re-gathers");
+            }
+        }
         Ok(())
     }
 }

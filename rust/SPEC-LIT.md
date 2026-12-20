@@ -1619,8 +1619,8 @@ that no reader asks for are listed as owed rather than hidden.
 
 | setting | honoured | aliases (same thing) | refused by name | `-permissive` runs | proof |
 |---|---|---|---|---|---|
-| `solvers/<var>/solver` (`src/io/case.rs`, `LinearSolverKind::from_name`) | `PBiCGStab`; `PCG` (symmetric matrices only, checked at solve time, §8.2); `GAMG` on a pressure equation solved by `PbicgstabBackend`, with the sub-entries of §141.7 | `BiCGStab`, `PBiCCCG`, empty → PBiCGStab; `CG`, `PPCG` → PCG | `GAMG` where no hierarchy is built: every equation outside `PbicgstabBackend` (§141.7), refused by `solver::solve` naming `set_gamg` (§141.5); `smoothSolver`, `PBiCG`, `PPCR`, anything else | PBiCGStab | `io::case::tests::an_unimplemented_solver_is_an_error_that_names_it`; `solver::tests::gamg_without_a_hierarchy_is_refused_by_name`; `pressure::tests::gamg_on_the_pressure_equation_is_served_with_a_hierarchy_of_its_matrix`; `tests/gamg_case.rs` (§141.7); the `solvers/p/solver` knob of `ofgpu-buoyant`'s pair test |
-| `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`), `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7) |
+| `solvers/<var>/solver` (`src/io/case.rs`, `LinearSolverKind::from_name`) | `PBiCGStab`; `PCG` (symmetric matrices only, checked at solve time, §8.2); `GAMG` on a pressure equation solved by `PbicgstabBackend`, with the sub-entries of §141.7; `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `BiCGStab`, `PBiCCCG`, empty → PBiCGStab; `CG`, `PPCG` → PCG | `GAMG` where no hierarchy is built: every equation outside `PbicgstabBackend` (§141.7), refused by `solver::solve` naming `set_gamg` (§141.5); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `smoothSolver`, `PBiCG`, `PPCR`, anything else | PBiCGStab | `io::case::tests::an_unimplemented_solver_is_an_error_that_names_it`; `solver::tests::gamg_without_a_hierarchy_is_refused_by_name`; `pressure::tests::gamg_on_the_pressure_equation_is_served_with_a_hierarchy_of_its_matrix`; `tests/gamg_case.rs` (§141.7); the `solvers/p/solver` knob of `ofgpu-buoyant`'s pair test; `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, the `solvers/p_rgh/solver` knob of `ofgpu-vof`'s pair test, `tests/vof_gamg.rs` (§20.10) |
+| `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7); `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7); `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, `vof_tests::a_gamg_entry_on_u_is_a_named_error`, `tests/vof_gamg.rs` (§20.10) |
 | GAMG sub-entries `smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `cacheAgglomeration`, `precision`, `mergeLevels`, `agglomerator` (`src/io/case.rs`, `read_gamg_controls`; JSONC `numerics.solvers[].gamg`, §141.7, §141.12) | `Chebyshev`, `l1Jacobi`, `Jacobi`; whole-number counts (sweeps `>= 0` with a non-zero sum, the other two `>= 1`); a Switch; `precision` `native` or `single` (dictionary route only); `mergeLevels 1` | — | `GaussSeidel`, `DICGaussSeidel`, `symGaussSeidel`, `nonBlockingGaussSeidel`, `DIC`, `DILU`, `FDIC` and anything else as `smoother`; `mergeLevels` other than 1; every `agglomerator`; a malformed count or switch, a `precision` other than `native`/`single` (not downgradable); in JSONC `mergeLevels`/`agglomerator`/`precision` as unknown keys and a `gamg` block on a rule naming no GAMG | Chebyshev; `mergeLevels 1`; the native aggregation | `tests/gamg_case.rs`: `every_gamg_key_reaches_the_solve` (one §13.4.1 pair per key), `unsupported_gamg_values_are_refused_by_name_with_the_alternative`; `tests/amg_single.rs`: `the_gamg_precision_key_reaches_the_solve` (§141.12.1); `io::case_json::tests::a_jsonc_gamg_block_reaches_the_controls_and_its_refusals_name_the_key` |
 | CHT `numerics.solver`, `numerics.preconditioner` (`src/io/case_cht.rs`) | `PCG`, `PBiCGStab`; `DIC`, `DILU`, `diagonal`, `none` | none | `GAMG`, anything else | PCG; DIC | `io::case_cht::tests::a_preconditioner_of_none_lowers_to_none` — `none` lowered to Jacobi, **was silent**; `io::case_cht::tests::two_cases_differing_only_in_the_preconditioner_produce_different_output` |
 | `ddtSchemes/default` (`src/timescheme.rs`, `DdtScheme::parse`) | `steadyState`, `Euler`, `backward`, `CrankNicolson <θ>` with θ in (0, 1], `localEuler`; a `bounded` prefix is accepted and ignored (documented) | `euler`; `LocalEuler`; `CrankNicholson` | `CoEuler`, `SLTS`, bare `bounded` (recognised, not implemented); anything else; per equation: `CrankNicolson` under implicit relaxation, `localEuler`/`CrankNicolson` on `T`, a steady scheme under DES; `CrankNicolson` on the mass-weighted §86 equation, on a decomposed equation, and in a `RasCore` solve with a relaxation factor other than 1 (§13.1); `CrankNicolson` on `U` with a relaxation factor other than 1 at the solve, on a routed or decomposed momentum equation, or on a moving mesh (§13.1); in `ofgpu-vof` everything but `Euler` — an UNPARSEABLE name **was silent** there (folded into Euler) | Euler (OpenFOAM route, `read_fv_schemes`); the JSONC route's `numerics.ddt` refusal is NOT downgradable — a stated asymmetry | `timescheme::tests`; `io::case::tests::ddt_schemes_reaches_the_controls_in_full`; `vof::tests::a_ddt_scheme_that_is_not_euler_is_refused_by_name_even_when_unparseable`; `scalar_transport::tests::crank_nicolson_refusals_name_the_setting`; `momentum::tests::crank_nicolson_on_momentum_refuses_what_it_cannot_weight` |
@@ -1636,6 +1636,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `momentumTransport` / `turbulenceProperties` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-01, T20-VOF-03) | the laminar spellings: `simulationType laminar` (model absent or `Stokes`); `RAS`/`RASModel` with the model absent, empty or `laminar`; and (§20.6, T20-VOF-03) `RAS`/`RASModel` with `kEpsilon`, `realizableKE` or `kOmegaSST` (and the registry's capitalised spellings), run in the mixture on `mu_eff = mu_mix + rho_mix nu_t`; `turbulence off` with one of the three runs laminar, bit for bit | `vof_tests::a_turbulent_dam_break_runs_with_each_of_the_three_models` (each closure against the laminar run of the same dam break) | every other RAS model (`RNGkEpsilon`, `kOmega`, `LaunderSharmaKE`, `SpalartAllmaras`, `kOmegaSSTLM`, `kOmegaSSTGamma`, ...) and every other `simulationType`, **was silent** (run laminar) before T20-VOF-01; under §20.6 also `adjustTimeStep yes`, `-maxCo`, `-restartWrite`/`-restartFrom`, a missing `0/k`, `0/<epsilon\|omega>` or `0/nut`, and an `endTime` that is not a whole number of `deltaT` (`Error::Config`, not downgradable) | laminar (the mixture viscosity alone) | `vof::tests::{momentum_transport_other_than_the_three_ras_models_is_refused_by_name, every_laminar_spelling_of_momentum_transport_is_accepted, the_ras_case_controls_follow_the_vof_case}`; `vof_tests::{a_turbulent_dam_break_runs_with_each_of_the_three_models, a_turbulent_run_refuses_what_it_cannot_honour}`; `tests/vof_ras.rs` (the §20.6 gate) |
 | `0/T`, `<phase>/cp` (`Cp`), `<phase>/kappa`, `Prt`, `dSigmaDT`, `T0`, `sigmaMin`, `divSchemes/div(rhoPhi,T)` (`div(phi,T)`), `gradSchemes/grad(T)`, `laplacianSchemes/laplacian(kappaEff,T)`, `solvers/T` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-04) | the mixture energy equation of §20.7, on iff the start-time directory has a `T`: each phase's `cp` and `kappa` (required, positive), `Prt` (default 0.85, under RAS), a non-zero `dSigmaDT` with its `T0` and `sigmaMin` turning §87's model on with the transported `T`, the three schemes and the solver; written `T` after every other field | `vof_tests::a_two_phase_energy_run_writes_t_and_each_entry_moves_the_answer` (`0/T`, `kappa`, `dSigmaDT`, `T0`, `div(rhoPhi,T)`, and the flow bit for bit without Marangoni); `vof_tests::a_turbulent_two_phase_energy_run_writes_t_and_reads_prt` (`Prt`) | a `bounded` prefix on `div(rhoPhi,T)`, a `relaxationFactors` entry for `T` other than 1 and `0/alphat` (through `unsupported_note`); without `T`, a `cp`, `Cp`, `kappa` or `Prt` (`unsupported_note`, naming `0/T`) and `dSigmaDT` (by name, naming §20.7), each **was silent** or refused for want of an energy equation before T20-VOF-04; a missing or non-positive `cp`/`kappa`, `cp` and `Cp` disagreeing, `Prt` not positive, `dSigmaDT` without `T0`, and `-restartWrite`/`-restartFrom` with `T` (`Error::Config`, not downgradable) | isothermal: the entry not read (`-permissive`). Honoured with no pair test: `solvers/T` and `laplacian(kappaEff,T)` (a solver tolerance does not move the answer, and on the fixtures' orthogonal meshes neither does the non-orthogonal correction), `grad(T)` (the fixtures' upwind convection and orthogonal meshes never read it); `sigmaMin` is paired by §87's own floor test `marangoni::tests::the_linear_closure_is_the_one_young_goldstein_and_block_assume`; `Cp` is a spelling of `cp`, held by `the_energy_entries_are_read_from_the_case` step (c) | `vof::tests::{the_energy_entries_are_read_from_the_case, the_energy_entries_that_cannot_be_honoured_are_refused_by_name, the_heat_capacity_flux_is_consistent_with_the_heat_capacity_it_advects, the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does}`; `vof_tests::a_two_phase_energy_run_refuses_what_it_cannot_honour`; `tests/vof_energy.rs` (the §20.7 gates) |
 | `phaseChangeModel`, `pSat`, `KunzCoeffs`, `MerkleCoeffs`, `SchnerrSauerCoeffs` (`UInf`, `tInf`, `n`, `Cc`, `Cv`), `LeeCoeffs` (`TSat`, `latentHeat`, `rEvap`, `rCond`), `phaseChangeTwoPhaseMixture` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-05, T20-VOF-06) | the three cavitation models of §20.8 (Kunz, Merkle, Schnerr-Sauer) through the mass-transfer hook: `pSat` and each model's coefficients, required and ranged as §20.8 states, Schnerr-Sauer's `Cc`/`Cv` defaulting to 1; the other models' Coeffs dictionaries ignored; Lee's thermal model of §20.9 with the energy equation, `LeeCoeffs`' four values required and ranged as §20.9 states | `vof_tests::a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer` (`phaseChangeModel`, `pSat`, `UInf`, `tInf`, `Cv`, `n`, and a zero-rate run byte-identical to the plain one; `Cc` against its own base with `pSat -1000`, where the dam break's air condenses, §20.8); `vof::tests::the_phase_change_entries_are_read_from_the_case`; `vof_tests::a_boiling_dam_break_runs_lee_and_each_entry_moves_the_answer` (`phaseChangeModel Lee`, `TSat`, `latentHeat`, `rEvap`, `rCond`, and Lee with zero rates byte-identical to the energy run); `vof::tests::the_lee_entries_are_read_from_the_case` | an unknown model (`unsupported`); `phaseChangeTwoPhaseMixture`, and without a model `pSat` or a Coeffs dictionary (`unsupported_note`), each **was silent** before T20-VOF-05; a missing or out-of-range value, `rho1 < rho2`, a sealed domain, a start-time `0/T`, RAS and `-restartWrite`/`-restartFrom` with a model (`Error::Config`, not downgradable); with Lee (§20.9) a missing `0/T`, the energy equation off in the library and `Co_lat >= 1` (`Error::Config`), `pSat` beside it and `LeeCoeffs` without a model (`unsupported_note`) | no phase change (`-permissive`) | `vof::tests::{the_phase_change_entries_are_read_from_the_case, the_phase_change_entries_that_cannot_be_honoured_are_refused_by_name, phase_change_refuses_a_sealed_domain_and_what_it_cannot_combine_with}`; `vof_tests::a_cavitating_run_refuses_what_it_cannot_honour`; `tests/vof_phase_change.rs` (the §20.8 gates); `vof::tests::{the_lee_entries_that_cannot_be_honoured_are_refused_by_name, lee_refuses_what_it_cannot_honour}`; `vof_tests::a_boiling_run_refuses_what_it_cannot_honour`; `tests/vof_stefan.rs` (the §20.9 gate) |
+| `solvers/p_rgh` GAMG keys in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-07) | `solver GAMG`, `preconditioner GAMG` (of PCG or PBiCGStab), and every §141.7 key (`smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `precision`, `mergeLevels`, `agglomerator`, read and refused by the shared reader exactly as §141.7 states), served by a `GamgBackend` of its own; `cacheAgglomeration` with `GamgBackend`'s meaning (§141.8: on, the aggregation kept and each new matrix re-gathered onto it; off, built at every solve) | `solver` and `smoother` by `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `solvers/p_rgh/solver GAMG` and `solvers/p_rgh/smoother` knobs); `cacheAgglomeration` by `vof::tests::the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves` (15 builds against 1); the others have no pair test here, because they are mapped by the shared reader, whose pairs are `tests/gamg_case.rs`'s (§141.7) | as §141.7; `solvers/U/solver`, `solvers/U/preconditioner`, `solvers/T/solver` and `solvers/T/preconditioner` naming GAMG (`unsupported_note`, naming p_rgh and SPEC-LIT 20.10), which before T20-VOF-07 failed at the first solve with `solve_gamg`'s internal-API message; a `u_solver` or `t_solver` naming GAMG in the library (`Error::Config` from `VofControls::validate` / `VofThermal::validate`) | `U`/`T`: PBiCGStab with the diagonal preconditioner for `solver GAMG`, the diagonal preconditioner for `preconditioner GAMG`, the entry's tolerances kept (`-permissive`) | `vof::tests::{the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name, the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves}`; `vof_tests::{a_gamg_entry_on_u_is_a_named_error, a_two_phase_energy_run_refuses_what_it_cannot_honour}`; `tests/vof_gamg.rs` (the §20.10 gates) |
 | polyMesh `boundary` `type` (`src/mesh.rs`, `PatchKind::from_type`) | `wall`, `empty`, `symmetry`, `cyclic`, `processor`, `patch` | `mappedWall` → wall; `symmetryPlane` → symmetry; `wedge` is its own kind (§119.1); `cyclicAMI`, `cyclicSlip` → cyclic; `processorCyclic` → processor; unknown → generic | none — a mesh's patch type is a fact about the mesh, not a setting; a `cyclicAMI` pair is imprinted into a conformal one by `io::polymesh` first (§120.13) | — | no test of its own: `from_type` is total, and `io::polymesh` refuses a `cyclic` without a `neighbourPatch` |
 | JSONC `motion` block (`src/io/case_json.rs`, `JsonMotion::lower`; §105.12) | `patches[]` rules `fixed`, `slide`, `move` with a `linear` or `sine` law, and `walls`, in `ofgpu-lowmach` on a transient laminar run | none | an unknown key; a law on `fixed`/`slide`; a `move` without one; a sine period that is not positive; a law that moves nothing; in `ofgpu-lowmach` a steady run, `-restartFrom`, `-restartWrite`, `-heaterPower`, `-sealed`, a turbulence model, `sources`, the `output` block, `-output` other than `foam`, a cyclic pair, a wall whose `U` is not a fixed value, a wall whose `U` value is not its law's velocity at `t = 0`, a moving fixed-velocity patch not in `walls`; the whole block in `ofgpu-k-epsilon`, `ofgpu-sample`, `ofgpu-decompose` | NOT downgradable | `io::case_json::tests::{a_motion_block_lowers_to_its_rule_table, a_motion_law_that_moves_nothing_or_has_no_period_is_refused_by_name, the_motion_reader_refuses_a_law_on_a_fixed_patch_and_a_move_without_one}`; `ofgpu-lowmach`'s `the_motion_block_is_refused_by_name_where_it_cannot_be_honoured` and `the_motion_block_changes_what_the_run_writes_and_the_stroke_follows_its_law` |
 
@@ -2153,6 +2154,8 @@ phi_g = -(g . x)_f (rho_N - rho_P) Delta_f |Sf| rAU_f  +  sigma-curvature term
 *Test*: a sealed tank of two stratified fluids at rest must stay at rest to
 round-off. That test fails immediately if `p_rgh` is not used, and it is the
 one test that proves this section is right.
+
+(2026-12-19, T20-VOF-07) The `p_rgh` solve may be GAMG: §20.10.
 
 ### 20.6 Turbulence in the mixture — RAS (T20-VOF-03)
 
@@ -2893,6 +2896,277 @@ phase change with RAS or a restart (refused); writing `mdot`; a GUI entry;
 `dSigmaDT` with Lee beyond running (no gate combines them). Gate ST runs
 `c_alpha = 1` on an interface that stays one cell wide in 1-D; it says nothing
 of compression where mixture is distributed through the cells (§20.8).
+
+### 20.10 The `p_rgh` solve by GAMG (T20-VOF-07)
+
+*Sources:* no new literature. The multigrid is §141's (Notay 2010; Stüben
+2001; Saad 2003, as §141 cites them), already in the tree; this section routes
+one equation to it. The citations are the supervisor's. No GPL-licensed source
+was consulted.
+
+**What serves it.** When `solvers/p_rgh` names GAMG - `solver GAMG`, or
+`solver PCG` / `PBiCGStab` with `preconditioner GAMG` - `Vof::new` builds a
+`pressure::GamgBackend` of its own (§141.8): `GamgBackend::new(p_solver)`,
+then `setup` with a probe that carries only the cell count, because
+`resolve_controls` hands a GAMG-naming entry back as it stands. The backend
+clones the host mesh and allocates its own `SolverKernels` and
+`SolverWorkspace`. In each corrector `step_impl` solves `p_rgh` through
+`backend.solve`, and through `solver::solve` on the shared workspace `ws`
+otherwise; the pinned source-mean subtraction in `assemble_pressure`,
+`fix_pressure_level` and the boundary update after each solve are where they
+were. A `p_rgh` entry naming no GAMG builds no backend, clones no mesh and
+issues the launches it issued before, in the same order (the proof below).
+`Vof::p_rgh_gamg` exposes the backend (`builds`, `regathers`, their seconds,
+`sizes`, `summary`, `run_controls`).
+
+Why not `PbicgstabBackend` (§141.7): the `p_rgh` matrix carries the step's
+mixture density and momentum diagonal through `rAU_f`, so it moves every step,
+and `PbicgstabBackend::attach_gamg` rebuilds the whole hierarchy - a host
+aggregation - on every matrix that is not bit for bit the last one.
+`GamgBackend` keeps the aggregation and re-gathers each new matrix onto it
+((141.14)-(141.16)). Why not the shared workspace: `ws` serves the `U` solve
+and the alpha Courant and pinned-mean reductions; a hierarchy attached there
+would be picked up by a `U` entry naming `preconditioner GAMG`, and `U`'s
+matrix would be preconditioned with `p_rgh`'s hierarchy without a word. There
+is no selector and no `-backend` flag: the case's entry decides, as every
+other `solvers/<var>` entry does.
+
+**The keys.** `smoother`, `nPreSweeps`, `nPostSweeps`,
+`nCellsInCoarsestLevel`, `maxLevels`, `precision`, `mergeLevels` and
+`agglomerator` are read and refused by the shared reader exactly as §141.7
+states. `cacheAgglomeration` (default on) has `GamgBackend`'s meaning
+(§141.8): on, the aggregation is kept and each new matrix is re-gathered onto
+it, a bit-for-bit repeat reused; off, a hierarchy is built at every solve.
+That is NOT §141.7's `PbicgstabBackend` meaning (keep only while the matrix is
+bit for bit the same). Within one `ofgpu-vof` step the correctors see one
+matrix (`rAU_f` is the momentum predictor's), so with the key on a run builds
+once and re-gathers once per later step; with it off it builds at every
+corrector. `solver PCG; preconditioner GAMG;` with `nPreSweeps != nPostSweeps`
+is refused by `solve_pcg` before any launch, as everywhere. The K-cycle and
+FCG stay unselectable from a case.
+
+**The pinned system.** A sealed domain (no Dirichlet on `p_rgh`) is singular.
+`assemble_pressure` already makes the right-hand side consistent by
+subtracting its mean, and `fix_pressure_level` re-levels after the solve;
+GAMG's coarsest level of a singular system is §141.4's projected, pinned
+Cholesky. Gate G-B and L-G2 (ii) run a pinned system.
+
+**`U` and `T` refuse GAMG.** `p_rgh` is the only `ofgpu-vof` equation with a
+hierarchy. `solvers/U/solver GAMG`, `solvers/U/preconditioner GAMG` and the
+same two for `solvers/T` are refused when the case is read
+(`VofControls::from_case`, `VofThermal::from_case`), through
+`unsupported_note` with the note "ofgpu-vof builds a GAMG hierarchy for p_rgh
+only (SPEC-LIT 20.10): U carries a ddt term, is diagonally dominant, and is
+solved by PBiCGStab or PCG" (`T` for `T`); `-permissive` runs PBiCGStab with
+the diagonal preconditioner for `solver GAMG` and the diagonal preconditioner
+for `preconditioner GAMG`, the entry's tolerances kept. Before T20-VOF-07 such
+an entry failed at the first solve with `solve_gamg`'s internal-API message.
+In the library `VofControls::validate` and `VofThermal::validate` refuse a
+`u_solver` or `t_solver` naming GAMG: "vof: u_solver names GAMG as its
+{solver|preconditioner}; ofgpu-vof builds a GAMG hierarchy for p_rgh only
+(SPEC-LIT 20.10)". §20.8 and §20.9 add no solved equation (`mdot` is
+pointwise, Lee's latent heat is a source in `T`'s own equation), and §20.8's
+`p_rgh` dilatation source changes the right-hand side, not the matrix.
+
+**The driver.** With the backend on, `ofgpu-vof` prints after `Vof::new`
+"p_rgh: GAMG as the {solver|preconditioner of PCG|preconditioner of
+PBiCGStab} on a hierarchy of its own, re-gathered on the kept aggregation
+while the matrix moves (cacheAgglomeration {on|off}; SPEC-LIT 20.10, 141.8)",
+and after the phase-fraction bounds at the end `GamgBackend::summary()`. The
+per-step report is unchanged; its `in N iters` is GAMG cycles under `solver
+GAMG` and Krylov iterations under `preconditioner GAMG`.
+
+**The gates** (`tests/vof_gamg.rs`, both builds, the public API). Each runs
+one fixture four times from the same initial state, differing only in
+`p_rgh`'s controls: P is PCG + DIC, G `solver GAMG` (default cycle: Chebyshev,
+V(2,2)), Gp PCG + `preconditioner GAMG`, each at `1e-11`, relTol 0, maxIter
+2000, and R is PCG + DIC at `1e-13` (`1e-12` on G-B), maxIter 20000; `U` and
+`T` are solved at `1e-14`. The brief's inputs, P, G and Gp at `1e-9` and R at
+`1e-13` in every gate, are the first run below; the inputs moved, the bar did
+not. After the last step, with R as the reference: `e^U = max|U_X - U_R| /
+max|U_R|`, `e^p = max|p_X - p_R| / (max p_R - min p_R)`, `e^alpha =
+max|alpha_X - alpha_R|`, `e^T` as `e^p`. Row A (class P, f64): `e_G <= 10 e_P
++ roundoff_tol(1e-12)` and the same for Gp, per field - GAMG at the case's
+tolerance lands as close to the converged answer as PCG at the same tolerance
+does, to a factor of ten (a factor set without a measurement). Row D (both
+builds): every run completes, every field is finite, G and Gp build once and
+re-gather at least once. G-A: the open-tank dam break, 30 x 18 cells over
+0.25 x 0.15 m, water in `x < 0.05, y < 0.1`, water/air, `sigma` 0.0728,
+`c_alpha` 1, `p_rgh` 0 on the top, `dt` 2e-4, three correctors, 25 steps.
+G-B: Gate 87-W's sealed box (64 x 64, rho 1000/1, mu 0.1/0.01, `sigma` 0.05,
+`g` 0, `c_alpha` 0, the tanh interface at `y = 0.5`, the Marangoni model with
+`dsigma/dT` 2e-4 on `T = x`), `dt` 1e-4, two correctors, 40 steps, pinned; P
+is PCG + DIC, not Gate 87-W's PBiCGStab + diagonal, which is fragile to
+ulp-level wall values (docs/17 A176). G-C: G-A with the energy equation
+(water 300 K, air 320 K, the top 320 K) and a prescribed `nu_t` of 1e-5 m^2/s
+through `step_with_nut`. G-D: G-A with Merkle cavitation (`pSat` 1000 on the
+gauge `p_rgh`, `UInf` 1, `tInf` 1e-3, `Cc` 1e-7, `Cv` 2e-11, §20.8 T-P1's
+wiring values).
+
+**Measured** (2026-12-20; one card, shared with other projects' processes, so
+the times are indicative). f64, as gated:
+
+| gate | field | `e_P` | `e_G` | `e_Gp` | bar `10 e_P + 1e-12` |
+|---|---|---|---|---|---|
+| G-A | U | 1.7707e-10 | 5.8958e-10 | 1.6516e-10 | 1.7717e-9 |
+| G-A | p_rgh | 7.2752e-12 | 6.3865e-12 | 6.8147e-12 | 7.3752e-11 |
+| G-A | alpha | 1.0101e-12 | 1.1365e-12 | 4.0745e-13 | 1.1101e-11 |
+| G-B | U | 1.1991e-13 | 5.4785e-13 | 9.3028e-14 | 2.1991e-12 |
+| G-B | p_rgh | 2.0894e-14 | 1.3476e-13 | 9.5393e-14 | 1.2089e-12 |
+| G-B | alpha | 0 | 0 | 0 | 1.0000e-12 |
+| G-C | U | 1.9531e-10 | 4.8546e-10 | 1.7623e-10 | 1.9541e-9 |
+| G-C | p_rgh | 7.7199e-12 | 6.8410e-12 | 1.0783e-11 | 7.8199e-11 |
+| G-C | alpha | 1.1877e-12 | 9.1027e-13 | 6.0058e-13 | 1.2877e-11 |
+| G-C | T | 3.7086e-10 | 4.3775e-10 | 1.3332e-10 | 3.7096e-9 |
+| G-D | U | 1.7568e-10 | 4.5879e-10 | 2.6481e-10 | 1.7578e-9 |
+| G-D | p_rgh | 1.0814e-11 | 1.1950e-11 | 5.3330e-12 | 1.0914e-10 |
+| G-D | alpha | 3.2341e-13 | 1.0337e-12 | 1.6942e-13 | 4.2341e-12 |
+
+Every Row A holds, the nearest G-A's `e_G^U` at 0.33 of its bar and every
+other at 0.26 or less; `cargo test --release --test vof_gamg` is 4 passed, and a
+second run printed every line but the wall times identically. On G-B, R at
+1e-12 and P at 1e-11 land on one answer (`e_P` at round-off), so its bar is the
+`1e-12` term and its Row A says GAMG at 1e-11 lands within it. Every Row D
+holds in every gate: all four runs complete with finite fields, and G and Gp
+build once and re-gather 24 times (G-A, G-C, G-D) or 39 times (G-B). G-D
+cavitates: `max|mdot|` is 3.3560e-2 kg/(m^3 s) in all four runs (and under
+`single`).
+
+**The first run** (the coder's, at the brief's inputs: P, G and Gp at 1e-9, R at
+1e-13 in every gate; two runs, the same rows), f64:
+
+| gate | field | `e_P` | `e_G` | `e_Gp` | bar `10 e_P + 1e-12` |
+|---|---|---|---|---|---|
+| G-A | U | 1.4585e-8 | 4.4152e-8 | 8.2581e-8 | 1.4585e-7 |
+| G-A | p_rgh | 4.3888e-10 | 2.5814e-10 | 8.4012e-10 | 4.3898e-9 |
+| G-A | alpha | 1.0163e-10 | 7.0893e-11 | 1.0783e-10 | 1.0173e-9 |
+| G-B | U | 1.5183e-7 | 1.5184e-7 | 1.5183e-7 | 1.5183e-6 |
+| G-B | p_rgh | 1.9183e-8 | 1.9185e-8 | 1.9185e-8 | 1.9183e-7 |
+| G-B | alpha | 7.7716e-16 | 7.7716e-16 | 7.7716e-16 | 1.0078e-12 |
+| G-C | U | 1.5992e-8 | 4.1850e-8 | 6.4329e-8 | 1.5992e-7 |
+| G-C | p_rgh | 4.7115e-10 | 3.1106e-10 | **1.2049e-8, MISSED** | 4.7125e-9 |
+| G-C | alpha | 5.4511e-11 | 6.8431e-11 | 4.1461e-11 | 5.4611e-10 |
+| G-C | T | 3.7882e-8 | 2.5488e-8 | 1.3917e-8 | 3.7882e-7 |
+| G-D | U | 1.4735e-8 | 3.1194e-8 | 7.9621e-8 | 1.4735e-7 |
+| G-D | p_rgh | 5.1507e-10 | 1.2883e-9 | 8.4431e-10 | 5.1517e-9 |
+| G-D | alpha | 3.6783e-11 | 5.7624e-11 | 9.3536e-11 | 3.6883e-10 |
+
+There every Row A held but G-C's `e_Gp^p_rgh`, 1.2049e-8 against 10 e_P +
+1e-12 = 4.7125e-9, printed `[20.10] MISSED`, and the f64 test failed after its
+last row (3 passed, 1 failed). The supervisor's review probes (a temporary copy
+of the gate taking the tolerances from the environment, and a temporary print
+of every `p_rgh` solve in `step_impl`, both removed, `src/vof.rs` restored byte
+for byte; the logs in the review's scratch folder):
+
+- the energy equation alone left every U, `p_rgh` and alpha row of G-A
+  unchanged to the printed digit, and the eddy viscosity alone reproduced the
+  miss to every digit (1.2049150590715673e-8), so the miss was the `nu_t`
+  path's, not `T`'s;
+- at 1e-9 the third corrector began below the tolerance and did no iteration
+  in 8, 7 and 17 of G-A's 25 steps (P, G, Gp) and 7, 4 and 11 of the `nu_t`
+  tank's, and at 1e-11 in none; `e_P` did not follow the tolerance there -
+  G-C's `e_P^p_rgh` was 4.7115e-10 at 1e-9 and 6.5265e-10 at 1e-10, then
+  7.7199e-12 at 1e-11 and 5.2143e-13 at 1e-12 - so at 1e-9 it measured which
+  correctors happened to iterate;
+- with P, G and Gp at 1e-10, 1e-11 and 1e-12 every Row A of G-A, G-C and G-D
+  held (G-C's `e_Gp^p_rgh` 1.5256e-10, 1.0783e-11 and 7.9298e-13 against
+  6.5275e-9, 7.8199e-11 and 6.2143e-12);
+- G-B's `e_P`, `e_G` and `e_Gp` were equal to five digits (U 1.5183e-7,
+  `p_rgh` 1.9183e-8) at 1e-9 and again at 1e-11, so they measured R's distance
+  from all three. With R at 1e-12 it took 126.72 iterations a last corrector
+  (640.40 at 1e-13) and P landed 2.0894e-14 from it in `p_rgh`; with R at
+  1e-14 most of its solves stopped at maxIter 20000 (18102.70 a last
+  corrector) and it landed 2.0423e-1 (`p_rgh`) and 1.5008e-3 (U) from the
+  other three. PCG + DIC on this pinned system iterates past the residual it
+  reaches by convergence somewhere between 1e-12 and 1e-13, and its answer
+  moves with the iterations spent there. That is a REVIEW-LATER item (docs/17
+  B105): a sealed `ofgpu-vof` case given a `p_rgh` tolerance below that level
+  gets a moved answer and no warning.
+
+The misses came from the brief's premises that `e_P` at 1e-9 measures how
+close PCG lands at that tolerance and that R at 1e-13 is the converged answer
+on every fixture. As SPC-04 (`9228ab7`), TRB-04a (`8713cf8`) and VOF-05
+(`cb7507b`) did, the inputs moved and the bar did not: 1e-11 is the first
+decade at which every corrector of every run iterated in the two tanks the
+per-solve print covered (G-A and the `nu_t` tank, whose `p_rgh` rows are
+G-C's), with R two decades below it on the tanks and one on G-B, the tightest
+decade at which R converges there. Why the `nu_t`
+tank's Gp landed 25.6 `e_P` away at 1e-9 while the plain tank's did not was not
+isolated.
+
+The cost lines, f64 (the last-corrector count is the one `p_rgh` solve
+`VofPerformance` reports, as a mean over the steps; it is not a step's cost,
+which the earlier correctors dominate - the review's per-solve print gave, over
+G-A's 25 steps at 1e-11, first, second and third corrector totals of
+1396/1012/326 iterations for P, 1443/724/95 cycles for G and 359/249/72 for Gp,
+so the cost is the wall time; then GAMG's mean re-gather and its levels):
+
+| gate | P | G | Gp | R |
+|---|---|---|---|---|
+| G-A | 13.04 it, 1.68e-2 s | 3.80 cycles, 3.25e-2 s, re-gather 0.894 ms, levels 540/136/35 | 2.88 it, 1.43e-2 s, 0.814 ms | 35.04 it, 2.18e-2 s |
+| G-B | 102.53 it, 3.36e-2 s | 146.00 cycles, 2.10e-1 s, 2.632 ms, levels 4096/1024/257/67/17 | 21.35 it, 3.46e-2 s, 2.044 ms | 126.72 it, 3.74e-2 s |
+| G-C | 21.24 it, 1.87e-2 s | 5.40 cycles, 3.18e-2 s, 0.977 ms, levels 540/136/35 | 3.92 it, 1.53e-2 s, 0.872 ms | 36.72 it, 2.28e-2 s |
+| G-D | 12.72 it, 1.69e-2 s | 3.64 cycles, 3.14e-2 s, 0.893 ms, levels 540/135/34 | 2.76 it, 1.46e-2 s, 0.925 ms | 35.24 it, 2.21e-2 s |
+
+The second run's counts were identical and its wall times within 9 % per step
+(the re-gathers within 33 %). The first run's cost lines read 0.28 to 1.04
+last-corrector iterations on the tanks, where the third corrector began at the
+1e-9 tolerance. G-B's band-mean `U_x` (Gate 87-W's quantity) is 2.368658e-8
+m/s in all four runs, at either set of inputs.
+
+Under `single` every solve runs at the house single input (1e-6 in at most 100
+sweeps), so P and R are the same run (`e_P` is 0 on every field) and Row A is
+printed, not gated: `e_G` and `e_Gp` are U 7.2816e-5 / 5.3088e-5, p_rgh 4.2673e-6 /
+4.4253e-6, alpha 3.5763e-7 / 1.4878e-7 (G-A); U 5.1928e-5 / 3.4875e-5,
+p_rgh 6.7646e-6 / 6.6698e-6, alpha 1.5087e-7 / 2.1607e-7, T 6.8662e-5 /
+6.1033e-5 (G-C); U 7.4983e-5 / 5.2565e-5, p_rgh 6.3190e-7 / 9.7945e-7, alpha
+4.7684e-7 / 4.7684e-7 (G-D). Every Row D holds (1 build, 24 re-gathers; the
+G-C levels 540/136/34, the G-D levels 540/136/35), the last corrector's mean
+iterations are 0.00 in every run, and the wall time is 5.4e-3 to 6.5e-3 s per
+step in every run. G-B is ignored under `single` (Gate 87-W's fixture: the
+alpha Courant number overflows in f32, VAL-81, §112.3), so `cargo test
+--features single --test vof_gamg` is 3 passed, 1 ignored.
+
+**The library tests.** `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`
+(host): a `p_rgh` entry with `solver GAMG; smoother l1Jacobi; nPreSweeps 1;
+nPostSweeps 1; nCellsInCoarsestLevel 16; cacheAgglomeration no;` reaches the
+controls; `U` naming GAMG as either is refused by name and substituted under
+`-permissive` with its tolerances kept; the programmatic `u_solver`/`t_solver`
+refusals; `solvers/T/solver GAMG` refused through VOF-04's reader.
+`vof::tests::a_frozen_p_rgh_system_is_solved_by_gamg_as_close_to_the_converged_answer_as_by_pcg`
+(the last assembled system of each fixture after 5 steps, solved from zero
+with fresh kernels and workspaces or a fresh backend; f64): (i) the open tank
+at 30 x 18, `s = max|x_R|` 9.7900e2, `e_P` 1.4582e-5, `e_G` 2.4734e-6, `e_Gp`
+2.7186e-6 against the bar 1.4582e-4, in 60 PCG, 57 GAMG cycles, 16 PCG + GAMG
+and 77 reference iterations; (ii) a sealed 32 x 32 box with a disc of water
+(pinned, compared less the reference cell), `s` 8.1272e3, `e_P` 5.5842e-6,
+`e_G` 3.4073e-5, `e_Gp` 4.8254e-6 against 5.5843e-5, in 89, 112, 21 and 112.
+`vof::tests::the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves`
+(fixture (i), 5 steps x 3 correctors): PCG + DIC builds no backend and leaves
+`ws` without a hierarchy; `solver GAMG` with `cacheAgglomeration` on builds 1
+and re-gathers 4 (levels 540/135/35, 2.872 ms a build, 1.041 ms a re-gather),
+off builds 15 and re-gathers 0 (2.383 ms a build); `ws` never holds one. Under `single`
+(every solve at 1e-6 in at most 100 sweeps, so P and R are one run) the three
+pass: L-G2 prints (i) `e_G` 3.9673e-3 and `e_Gp` 3.1738e-3 (`s` 9.7900e2;
+49, 30, 12 and 49 iterations) and (ii) 3.4542e-2 and 1.8481e-2 (`s` 8.1271e3;
+73, 55, 15 and 73), every solve converged; L-G3 builds 1 and re-gathers 4 with
+the key on, 15 and 0 with it off.
+
+**Unchanged, by proof** (f64, the V0 binaries against these): `ofgpu-validate
+-sections 11,63` ROWS IDENTICAL 126 and `-sections 98` ROWS IDENTICAL 144
+through `tools/f64_identity.py` (98 exits 1 on the same 5 VER-15 FAIL lines
+before and after); the generated 60 x 36 dam break to 0.02 s at a fixed step
+and under `-maxCo 0.5`, `diff -r` empty, the logs differing on the timing and
+path lines only; the `[20.6]`, `[20.7]`, `[20.8]` and `[20.9]` lines of
+`tests/vof_ras.rs`, `tests/vof_energy.rs`, `tests/vof_phase_change.rs` and
+`tests/vof_stefan.rs` textually identical. No `cuda/` file changed.
+
+**Not claimed.** No speed-up: the re-gather is a host operation on every new
+matrix (§141.8) and was measured here on meshes of at most 4,096 cells only,
+where G took 1.7 to 6.2 times P's wall time per step in every f64 gate (G-B
+the most) and Gp 0.82 to 1.03 times, in both runs. No selector
+and no `-backend` flag. No K-cycle or FCG. No GAMG for `U`, `T` or any §20.8 or
+§20.9 quantity. VER-15's cost ladder (docs/17 B64) was not re-run.
 
 ---
 
@@ -60348,7 +60622,9 @@ removed. Every other solve keeps §141.5's refusal naming `set_gamg`: a hierarch
 the pressure equation is solved by a `PbicgstabBackend` (the SIMPLE/PISO core of `src/simple.rs` with
 the backend a driver hands it, as `ofgpu-buoyant`, `ofgpu-lowmach` and `ofgpu-datacentre` do, the CHT
 flow of `src/cht/flow.rs`, and the ALE and Turek-Hron flows). `ofgpu-vof`'s `p_rgh`, the compressible pressure, the energy and turbulence equations and
-`dist_solve` do not build one. AMG-05 adds GAMG as a backend of its own.
+`dist_solve` do not build one. AMG-05 adds GAMG as a backend of its own. (2026-12-19, T20-VOF-07)
+`ofgpu-vof`'s `p_rgh` now builds one, through a `GamgBackend` of its own (§20.10); its `U` and `T` refuse
+GAMG when the case is read.
 
 Sources: no new literature. The key names are the case format's, as `fvSolution` files write them;
 what each key does here is the setting of §141.3 or §141.5 it is mapped onto, stated below. OpenFOAM's
@@ -60470,7 +60746,8 @@ reports is what a solve in a time loop costs: the matrix download, the re-gather
 `set-up` column (the `setup` call plus that time) beside the `solve` column. A third defaulted method,
 `run_summary`, gives `ofgpu-buoyant` the line it prints at the end of a run: aggregations built,
 re-gathers and the mean of each. `auto` still picks the fastest survivor by measurement only. No
-default moves: `-backend` is `auto` as before, and no backend is preferred by a rule.
+default moves: `-backend` is `auto` as before, and no backend is preferred by a rule. (2026-12-19,
+T20-VOF-07) `GamgBackend` also serves `ofgpu-vof`'s `p_rgh`, outside the selector (§20.10).
 
 #### 141.8.1 The gates
 
