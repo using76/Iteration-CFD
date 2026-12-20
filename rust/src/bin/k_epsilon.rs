@@ -413,7 +413,7 @@ solves k and epsilon on a frozen U and transports no scalar for them to diffuse 
         RasModel::RealizableKE => {
             let c = realizable_ke_coeffs(&cc)?;
             println!(
-                "nu = {} | realizableKE (SPEC-LIT S40): A0 {} C2 {} sigmak {} sigmaEps {}",
+                "nu = {} | realizableKE (SPEC-LIT §40): A0 {} C2 {} sigmak {} sigmaEps {}",
                 g(f64::from(cc.nu)),
                 g(f64::from(c.a0)),
                 g(f64::from(c.c2)),
@@ -433,7 +433,7 @@ epsilon bound - not nu_t",
         RasModel::RNGkEpsilon => {
             let c = rng_ke_coeffs(&cc)?;
             println!(
-                "nu = {} | RNGkEpsilon (SPEC-LIT S41): Cmu {} C1 {} C2 {} alphak {} \
+                "nu = {} | RNGkEpsilon (SPEC-LIT §41): Cmu {} C1 {} C2 {} alphak {} \
 alphaEps {} eta0 {} beta {}",
                 g(f64::from(cc.nu)),
                 g(f64::from(c.cmu)),

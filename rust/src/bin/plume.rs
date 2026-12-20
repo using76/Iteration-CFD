@@ -869,6 +869,15 @@ impl PlumeTurbulence<'_> {
             Self::Realizable(m) => m.convergence_measure(gpu),
         }
     }
+    /// The model's name as the case states it (kEpsilon, RNGkEpsilon,
+    /// realizableKE) - for the capture banners (docs/17 A149).
+    fn case_name(&self) -> &'static str {
+        match self {
+            Self::Standard(_) => RasModel::KEpsilon.name(),
+            Self::Rng(_) => RasModel::RNGkEpsilon.name(),
+            Self::Realizable(_) => RasModel::RealizableKE.name(),
+        }
+    }
 }
 
 /// The selected variant's coefficients. Only the selected one is read: each
@@ -944,7 +953,7 @@ impl PlumeCoeffs {
                 g(f64::from(c.sigma_eps))
             ),
             Self::Rng(c) => println!(
-                "nu = {} | RNGkEpsilon (SPEC-LIT S41): Cmu {} C1 {} C2 {} alphak {} \
+                "nu = {} | RNGkEpsilon (SPEC-LIT §41): Cmu {} C1 {} C2 {} alphak {} \
 alphaEps {} eta0 {} beta {}",
                 g(f64::from(nu)),
                 g(f64::from(c.cmu)),
@@ -956,7 +965,7 @@ alphaEps {} eta0 {} beta {}",
                 g(f64::from(c.beta))
             ),
             Self::Realizable(c) => println!(
-                "nu = {} | realizableKE (SPEC-LIT S40): A0 {} C2 {} sigmak {} sigmaEps {}",
+                "nu = {} | realizableKE (SPEC-LIT §40): A0 {} C2 {} sigmak {} sigmaEps {}",
                 g(f64::from(nu)),
                 g(f64::from(c.a0)),
                 g(f64::from(c.c2)),
@@ -1235,8 +1244,9 @@ fn run_graph(
     gpu.sync()?;
 
     println!(
-        "  captured one outer iteration (k-epsilon + T) in {} s; replaying it. \
+        "  captured one outer iteration ({} + T) in {} s; replaying it. \
          Residuals are not read back in this mode.",
+        model.case_name(),
         g(t_cap.elapsed().as_secs_f64())
     );
 
@@ -1324,9 +1334,10 @@ fn run_transient(
             gpu.sync()?;
 
             println!(
-                "  captured one time step ({} x [k-epsilon + T]) in {} s; replaying it. \
+                "  captured one time step ({} x [{} + T]) in {} s; replaying it. \
                  Residuals are not read back in this mode.",
                 tr.outer_iters,
+                model.case_name(),
                 g(t_cap.elapsed().as_secs_f64())
             );
 

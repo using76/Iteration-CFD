@@ -1703,7 +1703,8 @@ fn shrink_on(
                     ladder.push(e);
                     give_up = Some((
                         zero,
-                        "the applied displacement is zero at a layer point -                          a layer cell there would have a side face of zero area"
+                        "the applied displacement is zero at a layer point - \
+                         a layer cell there would have a side face of zero area"
                             .to_string(),
                     ));
                 } else if !thin.is_empty() {
@@ -3300,7 +3301,12 @@ fn attempt_on(
                 // REFUSED by name rather than reached as a panic.
                 if slot_of_point[u as usize] < 0 || slot_of_point[v as usize] < 0 {
                     return Err(Error::Mesh(format!(
-                        "layers: the edge of layer face {f} was cut at a point                          that is not a layer point - segment ({u}, {v}), points                          {:?} and {:?}. A layer patch coarser than the patch                          beside it is not supported in tranche 1 (SPEC-LIT                          §92.13); refine the layer patch to at least the level                          of its neighbour, or take the layers off it",
+                        "layers: the edge of layer face {f} was cut at a point \
+                         that is not a layer point - segment ({u}, {v}), points \
+                         {:?} and {:?}. A layer patch coarser than the patch \
+                         beside it is not supported in tranche 1 (SPEC-LIT \
+                         §92.13); refine the layer patch to at least the level \
+                         of its neighbour, or take the layers off it",
                         points[u as usize], points[v as usize]
                     )));
                 }

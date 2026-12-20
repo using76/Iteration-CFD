@@ -1103,7 +1103,7 @@ impl<'m> Momentum<'m> {
     pub fn set_relaxation(&mut self, alpha: Scalar) -> Result<()> {
         if !(alpha > 0.0 && alpha <= 1.0) {
             return Err(Error::Config(format!(
-                "momentum relaxation factor {alpha} is outside (0, 1]                  (SPEC-LIT §5.2)"
+                "momentum relaxation factor {alpha} is outside (0, 1] (SPEC-LIT §5.2)"
             )));
         }
         self.ctrl.u_relax = alpha;

@@ -682,7 +682,9 @@ def check_turb_spec(turb):
     if isinstance(l, bool) or not isinstance(l, (int, float)) or not math.isfinite(l) or not l > 0.0:
         raise Refused("CASE-TURB-SPEC", "turb mixing_length_m %r is not a finite real > 0" % (l,))
     if turb["model"] not in REGISTRY_MODELS:
-        raise Refused("CASE-MODEL", "model %r is not in the solver's registry" % (turb["model"],))
+        raise Refused("CASE-MODEL", "model %r is not in the solver's registry as quoted at 08e10bb"
+                      " (fixtures/case/sources_turb.json); re-pinning that quote is a docs/16 CAD-loop task"
+                      % (turb["model"],))
     if turb["model"] not in WRITER_MODELS:
         raise Refused("CASE-MODEL", "model %r is in the solver's registry, but this writer writes only"
                       " kOmegaSST" % (turb["model"],))

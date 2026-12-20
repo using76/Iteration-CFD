@@ -734,8 +734,14 @@ pub fn refuse_chemistry_case(source: &str) -> Error {
     ))
 }
 
+/// A refusal of `key`: a message that cites its own SPEC-LIT section keeps
+/// that one; any other takes [`TAG`] (one tag per message, docs/17 A159).
 fn refused(key: &str, msg: &str) -> Error {
-    Error::Refused(format!("{key}: {msg} {TAG}"))
+    if msg.contains("SPEC-LIT §") {
+        Error::Refused(format!("{key}: {msg}"))
+    } else {
+        Error::Refused(format!("{key}: {msg} {TAG}"))
+    }
 }
 
 fn keyed(key: &str, e: Error) -> Error {
@@ -2561,6 +2567,14 @@ mod tests {
         refuses(lb(SP, r#"{ "mechanism": "m", "thermo": "t", "integrator": "ros4" }"#, "", mix), "chemistry.integrator");
         refuses(lb(SP, r#"{ "mechanism": "m", "thermo": "t", "integrator": "euler" }"#, "", mix), "chemistry.integrator");
         refuses(lb(SP, r#"{ "mechanism": "m", "thermo": "t", "rtol": 0 }"#, "", mix), "chemistry.rtol");
+        {
+            // A message with no section of its own takes the tag (docs/17 A159).
+            let Err(Error::Refused(msg)) = lb(SP, r#"{ "mechanism": "m", "thermo": "t", "rtol": 0 }"#, "", mix)
+            else {
+                panic!("chemistry.rtol: expected a refusal")
+            };
+            assert!(msg.ends_with("(SPEC-LIT §137.2, §137.7)"), "{msg}");
+        }
         refuses(lb(SP, r#"{ "mechanism": "m", "thermo": "t", "atol": -1e-9 }"#, "", mix), "chemistry.atol");
         refuses(lb(SP, r#"{ "mechanism": "m", "thermo": "t", "splitting": "godunov" }"#, "", mix), "chemistry.splitting");
         // combustion against MixingRate (§134.1)
@@ -2777,6 +2791,13 @@ mod tests {
         let w = r#""AIR": 0.0289647 }"#;
         // R7-R9: species.W's entries.
         refuses13(mixed(w, r#""AIR": 0.0289647, "XE": 0.02 }"#), "species.W");
+        {
+            // One SPEC-LIT tag per message (docs/17 A159).
+            let Err(Error::Refused(msg)) = mixed(w, r#""AIR": 0.0289647, "XE": 0.02 }"#) else {
+                panic!("R7: expected a refusal")
+            };
+            assert_eq!(msg.matches("SPEC-LIT").count(), 1, "{msg}");
+        }
         refuses13(mixed(r#""NH3": 0.017031,"#, r#""NH3": 0.0,"#), "species.W");
         refuses13(mixed(r#""NH3": 0.017031,"#, r#""NH3": -1.0,"#), "species.W");
         refuses13(mixed(r#""NH3": 0.017031,"#, r#""NH3": 17.031,"#), "kg/mol");
@@ -2969,6 +2990,15 @@ mod tests {
             "species.cp",
         );
         refuses14(mixed2(inert, r#""inert": "AIR", "cp": { "NH3": 2093.4, "AIR": 1006, "XE": 158 },"#), "species.cp");
+        {
+            // One SPEC-LIT tag per message (docs/17 A159).
+            let Err(Error::Refused(msg)) =
+                mixed2(inert, r#""inert": "AIR", "cp": { "NH3": 2093.4, "AIR": 1006, "XE": 158 },"#)
+            else {
+                panic!("R20: expected a refusal")
+            };
+            assert_eq!(msg.matches("SPEC-LIT").count(), 1, "{msg}");
+        }
         refuses14(mixed2(inert, r#""inert": "AIR", "cp": { "NH3": 2093.4 },"#), "species.cp");
         refuses14(mixed2(inert, r#""inert": "AIR", "cp": { "NH3": 0, "AIR": 1006 },"#), "species.cp.NH3");
         refuses14(mixed2(inert, r#""inert": "AIR", "cp": { "NH3": -1.0, "AIR": 1006 },"#), "species.cp.NH3");
