@@ -1008,3 +1008,29 @@ fn a_floor_at_the_plane_counts_every_landing() {
         assert!(err <= 2e-3, "parcel {k}: x {x} against {wx}, error {err:.3e} m");
     }
 }
+
+/// **SPEC-LIT §35.1 (T20-THM-01 ADDENDUM 1, T8, a guard).** A thermostat
+/// beside inert JSONC parcels with no species (energy coupling off) keeps
+/// the one-gas gain, which is the gas's own: `T_end` the gas-only box's
+/// host value 346.3446908599588 K, before and after.
+#[test]
+fn a_thermostat_beside_inert_parcels_is_unchanged() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    use crate::lowmach_chem::tests as thermo;
+    let tail = r#",
+  "parcels": {
+    "capacity": 2048, "physics": "inert", "drag": "schillerNaumann", "wall": "remove",
+    "gravity": [0, 0, 0], "rhoLiquid": 1000.0, "muGas": 1.8e-5,
+    "coupling": { "momentum": "semiImplicit", "energy": "off", "mass": "none" },
+    "injectors": [ { "position": [0.0375, 0.0375, 0.0375], "axis": [1, 0, 0], "speed": 0.1, "diameter": 1e-4, "temperature": 340.0, "massFlow": 1e-6, "parcelsPerEvent": 2, "size": { "kind": "monodisperse" } } ]
+  }"#;
+    let path = thermo::write_thermostat_box("thm_parcels", &thermo::thermostat_box("Yi", tail), &[]);
+    let res = {
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
+        run_case(&path, &["-endTime", "0.02", "-deltaT", "0.001", "-check", "100"])
+    };
+    thermo::thermostat_t_end(res, 346.3446908599588, "parcels (inert, no species)");
+}

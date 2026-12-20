@@ -2197,3 +2197,37 @@ fn dust_b_cloud_refuses_dom() {
     refuse_settings(&p1).expect("a cloud beside P1 is the one coupling DST-18 runs");
     println!("  [159.13] P1 beside the cloud: taken");
 }
+
+/// **SPEC-LIT §35.1 (T20-THM-01 ADDENDUM 1, T7).** A thermostat in the
+/// brief's `cloud` box (an air-composition gas, 1e-6 kg/m3 of 1 um
+/// parcels) is refused through the reacting route's check, with the species
+/// text (before: it ran, tau_eff 19.969 ms against 20 ms).
+#[test]
+fn a_thermostat_in_a_cloud_case_is_refused() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    use crate::lowmach_chem::tests as thermo;
+    let tail = r#",
+  "species": {
+    "names": ["VOL", "O2", "H2O", "CO2", "N2"],
+    "inert": "N2",
+    "transport": { "model": "lewis", "Le": { "VOL": 2.0 } },
+    "initial": { "VOL": 0.0, "O2": 0.233, "H2O": 0.0, "CO2": 0.0 },
+    "patches": [ { "match": "outlet", "Y": {
+        "VOL": { "type": "inletOutlet", "inletValue": 0.0 }, "O2": { "type": "inletOutlet", "inletValue": 0.233 },
+        "H2O": { "type": "inletOutlet", "inletValue": 0.0 }, "CO2": { "type": "inletOutlet", "inletValue": 0.0 } } } ]
+  },
+  "chemistry": { "mechanism": "mech/volatile1.ck", "thermo": "mech/tm4513_thermo.dat", "rtol": 1e-6, "atol": 1e-10 },
+  "combustion": { "model": "laminar" },
+  "dust": { "cloud": {
+    "concentration": 1e-6, "diameter": 1e-6, "parcelsPerCell": 1,
+    "composition": { "moisture": 0.0, "volatile": 1.0, "char": 0.0, "ash": 0.0 },
+    "rhoP": 1500, "cpP": 1500, "emissivity": 0.9,
+    "devolatilisation": { "A": 1.5e7, "Ea": 7.4e4, "dH": 0.0 },
+    "igniter": { "point": [0.0375, 0.0375, 0.0375], "radius": 0.0021, "power": 1.0, "duration": 1e-6 }
+  } }"#;
+    let text = thermo::thermostat_box("Yi", tail);
+    let path = thermo::write_thermostat_box("thm_cloud", &text, &["volatile1.ck", "tm4513_thermo.dat"]);
+    thermo::assert_thermostat_refused(&path, "species case");
+}

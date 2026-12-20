@@ -6321,6 +6321,13 @@ impl NutRoughness {
         let mut par = vec![0.0 as Scalar; m.n_boundary_faces];
 
         for p in &m.patches {
+            // SPEC-LIT §15.5: the topology decides first - a patch the mesh
+            // fixes gets no `nut` wall face, so its entry is not read (a
+            // rough name there needs no `Ks`, `z0` or valid `n`) and its
+            // faces keep [`Self::none`]'s values.
+            if topology_override(p.kind).is_some() {
+                continue;
+            }
             let Some(spec) = raw.spec(&p.name)? else {
                 continue;
             };
@@ -7684,6 +7691,28 @@ mod tests {
         let err = NutRoughness::from_case(Some(&raw), &m).expect_err("Ks is missing");
         let msg = format!("{err}");
         assert!(msg.contains("Ks"), "error does not name the missing `Ks` entry: {msg}");
+    }
+
+    /// SPEC-LIT §15.5 (T20-THM-01): the topology decides first, so a rough
+    /// name on the `empty` patch `front` needs no `Ks` (nor `z0`, nor a
+    /// valid `n`): the face keeps [`NutRoughness::none`]'s values.
+    #[test]
+    fn a_rough_nut_name_on_an_empty_patch_needs_no_ks() {
+        let m = mesh();
+        let mut blended = spec("nutUBlendedWallFunction");
+        blended.extra.insert("n".into(), "0".into());
+        for s in [spec("nutkRoughWallFunction"), spec("nutkAtmRoughWallFunction"), blended] {
+            let name = s.type_name.clone();
+            let mut raw = scalar_field("front", s);
+            raw.boundary.insert("inlet".into(), spec("zeroGradient"));
+            let r = NutRoughness::from_case(Some(&raw), &m)
+                .unwrap_or_else(|e| panic!("{name} on an empty patch must build: {e}"));
+            assert_eq!(r.ks[1], 0.0, "{name}: ks");
+            assert_eq!(r.cs[1], 0.5, "{name}: cs");
+            assert!(!r.u_based[1], "{name}: u_based");
+            assert_eq!(r.family[1], NutFamily::Standard, "{name}: family");
+            assert_eq!(r.par[1], 0.0, "{name}: par");
+        }
     }
 
     /// `Ks` is read, and `Cs` defaults to `0.5` (SPEC-LIT §15.3's "uniform

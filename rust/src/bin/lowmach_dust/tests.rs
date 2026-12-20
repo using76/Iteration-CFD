@@ -761,3 +761,25 @@ fn dust_prescribed_ut_follows_the_law() {
         );
     }
 }
+
+/// **SPEC-LIT §35.1 (T20-THM-01 ADDENDUM 1, T6).** A thermostat in the
+/// brief's `dust_cp1500` box (TFC, prescribed `U_t`, ignition at 1 s, after
+/// the run) is refused by name (before: it ran, tau_eff 29.998 ms against
+/// 20 ms); `-permissive` keeps today's run, `T_end` the host model's
+/// 344.86560636005146 K.
+#[test]
+fn a_thermostat_in_a_dust_case_is_refused() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    use crate::lowmach_chem::tests as thermo;
+    let tail = r#",
+  "combustion": { "model": "TFC", "PrT": 0.7,
+    "prescribedUt": { "S0": 0.5, "alpha": 2.0, "beta": -0.5 },
+    "ignition": { "point": [0.05, 0.05, 0.05], "sigmaR": 2.1e-3, "W0": 1e4, "t0": 1.0 } },
+  "dust": { "thermo": "prescribed", "cp": 1500, "Wu": 0.029, "Wb": 0.029, "Tb": 2100, "SL": 0.5 }"#;
+    let path = thermo::write_thermostat_box("thm_dust", &thermo::thermostat_box("c", tail), &[]);
+    thermo::assert_thermostat_refused(&path, "dust case");
+    let path = thermo::write_thermostat_box("thm_dust_perm", &thermo::thermostat_box("c", tail), &[]);
+    thermo::permissive_thermostat_t(&path, 344.86560636005146, "dust_cp1500 -permissive");
+}

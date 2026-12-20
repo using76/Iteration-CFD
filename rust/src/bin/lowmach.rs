@@ -3669,6 +3669,37 @@ fn run(o: &Options) -> Result<RunEnd> {
                         spec.name
                     )));
                 }
+                // SPEC-LIT §35.1 (T20-THM-01): the gain below is the one
+                // gas's `rho(T_target) cp`, while the dust route's energy
+                // equation carries `dust.cp` and the BML density (§155,
+                // §157) and the mixture and reacting routes' (a cloud's
+                // included) the mixture's `rho cp` (§133.13, §133.11), so
+                // the stated `tau` would not be honoured: refused by name,
+                // `-permissive` keeping today's gain. A dust case is named
+                // first, as the brief's ADDENDUM 1 asks.
+                if dust_case.is_some() {
+                    ofgpu::io::contract::unsupported_note::<()>(
+                        &format!("source \"{}\" (a thermostat in a dust case)", spec.name),
+                        "thermostat",
+                        &[],
+                        "SPEC-LIT 35.1: the thermostat's gain is rho(T_target) cp of the case's one gas, while a dust case's energy \
+                         equation carries dust.cp and the burned/unburned density of dust.Wu and dust.Wb (SPEC-LIT 155, 157), so the \
+                         mean temperature would relax in tau x (rho cp)_dust / (rho(T_target) cp), not in the stated tau",
+                        "the one-gas gain rho(T_target) cp (the mean temperature then relaxes in a time other than tau)",
+                        (),
+                    )?;
+                } else if mix_case.is_some() || chem_case.is_some() {
+                    ofgpu::io::contract::unsupported_note::<()>(
+                        &format!("source \"{}\" (a thermostat in a species case)", spec.name),
+                        "thermostat",
+                        &[],
+                        "SPEC-LIT 35.1: the thermostat's gain is rho(T_target) cp of the case's one gas, while this case's energy \
+                         equation carries the mixture's rho cp (SPEC-LIT 133.13, 133.11), so the mean temperature would relax in \
+                         tau x (rho cp)_mixture / (rho(T_target) cp), not in the stated tau",
+                        "the one-gas gain rho(T_target) cp (the mean temperature then relaxes in a time other than tau)",
+                        (),
+                    )?;
+                }
                 let tau = match tau {
                     Some(t) => t,
                     None => {

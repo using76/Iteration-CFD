@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use ofgpu::{Error, Gpu};
 
-use crate::lowmach_chem::tests::{run_case, scratch_dir};
+use crate::lowmach_chem::tests::{self as thermo, run_case, scratch_dir};
 
 /// The universal gas constant the driver's gas carries, J/(mol K).
 const R_U: f64 = 8.314462618;
@@ -1590,4 +1590,55 @@ fn mixture_averaged_fluxes_sum_to_zero() {
     gate(closure <= c_tol, format!("(b) closure {closure:.3e} > {c_tol:e}"));
     gate(bounded, "(b) a Y outside [0, 1]".to_string());
     assert!(diff > 1e-4, "(c) the model changes NH3 by only {diff:.3e}");
+}
+
+// ==========================================================================
+//  SPEC-LIT §35.1: a thermostat in a species case (T20-THM-01)
+// ==========================================================================
+
+/// The brief's `mix_cp` species block: 30 % NH3 in air with `species.cp`.
+const THM_MIX_CP: &str = r#",
+  "species": { "names": ["NH3", "AIR"], "inert": "AIR",
+    "cp": { "NH3": 2093.4, "AIR": 1006 },
+    "W": { "NH3": 0.017031, "AIR": 0.0289647 },
+    "transport": { "D": { "NH3": 2.0e-5 } },
+    "initial": { "NH3": 0.3 },
+    "patches": [ { "match": "outlet", "Y": { "NH3": { "type": "inletOutlet", "inletValue": 0.3 } } } ] }"#;
+
+/// **SPEC-LIT §35.1 (T20-THM-01 T1).** A thermostat on the mixture route
+/// is refused by name (before: it ran, tau_eff 21.809 ms against 20 ms).
+#[test]
+fn a_thermostat_in_a_mixture_case_is_refused() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let path = thermo::write_thermostat_box("thm_mix", &thermo::thermostat_box("Yi", THM_MIX_CP), &[]);
+    thermo::assert_thermostat_refused(&path, "species case");
+}
+
+/// **SPEC-LIT §35.1 (T20-THM-01 T3).** `-permissive` keeps today's run:
+/// the one-gas gain, `T_end` the host model's 346.00309720747566 K.
+#[test]
+fn permissive_keeps_the_one_gas_gain() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let path = thermo::write_thermostat_box("thm_mix_perm", &thermo::thermostat_box("Yi", THM_MIX_CP), &[]);
+    thermo::permissive_thermostat_t(&path, 346.00309720747566, "mix_cp -permissive");
+}
+
+/// **SPEC-LIT §35.1 (T20-THM-01 T4).** The thermostat without species is
+/// untouched: `T_end` the host model's 346.3446908599588 K.
+#[test]
+fn the_thermostat_without_species_is_unchanged() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let path = thermo::write_thermostat_box("thm_air", &thermo::thermostat_box("Yi", ""), &[]);
+    let res = {
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
+        run_case(&path, &["-endTime", "0.02", "-deltaT", "0.001", "-check", "100"])
+    };
+    thermo::thermostat_t_end(res, 346.3446908599588, "air");
 }

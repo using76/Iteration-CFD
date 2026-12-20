@@ -1928,6 +1928,15 @@ pair: a case needs one, the shipped ones are `"kind": "wall"`, and its
 wall-function names on the two cyclic patches used to pin the seam cells as
 wall cells while the boundary kind stayed cyclic (§32.5.3.1, §143.5).
 Interface, wall and generic patches keep the per-field rule above unchanged.
+*(2026-12-21, T20-THM-01)* `NutRoughness::from_case` now takes the same
+order: it skips a patch `topology_override` fixes before reading its `nut`
+entry, and such faces keep `NutRoughness::none`'s smooth values, so a rough
+name on a topology patch needs no `Ks`, `z0` or valid `n`. Before, it was
+refused (measured: `ofgpu-k-epsilon` on a 20 x 10 x 1 channel with
+`nutkRoughWallFunction` and no `Ks` on its `empty` patches stopped with
+"field 'back': nutkRoughWallFunction needs a Ks entry and the patch has
+none", the message's backquotes dropped), while with `Ks` the same entry was
+already inert.
 
 *(2026-12-20, D17-U01b)* **A k, epsilon or omega wall-function name on `nut` is refused by name.** `kqRWallFunction`, `epsilonWallFunction`, `omegaWallFunction` and `kLowReWallFunction` written on `nut` set no nut wall function (the rule above: `nut`'s own type decides). Before, ofgpu-k-epsilon ran each on the generated 16 x 10 x 1 channel (both walls renamed) with exit 0 and no warning, and each run's `5/k`, `5/epsilon` and `5/nut` differed from the `nutkWallFunction` run's. `BcKind::from_name` now refuses the four on a field named `nut` (R-U3, `unsupported`, `Error::Refused`): `nut: boundaryField/<patch>/type: "<name>" is not supported by ofgpu; available: nutkWallFunction, nutUWallFunction, nutkRoughWallFunction, nutURoughWallFunction, nutkAtmRoughWallFunction, nutUBlendedWallFunction, nutLowReWallFunction` (`field::NUT_WALL_FUNCTION_NAMES`), and `-permissive` substitutes "<name> as every run before took it (a k, epsilon or omega wall condition, which sets no nut wall function; SPEC-LIT 15.5)", the kind the name always mapped to, so a permissive run is today's byte for byte (measured: one warning per wall patch, two on the channel, and output identical to before). On every other field - `k`, `epsilon`, `omega`, and `psi`, the field the §120 catalogue probes - the four names map as before. Every route reaches `from_name` (the dictionary setup, the JSONC lowering, `validate_wall_rows`, `WallFaces::from_case`), so the one arm refuses them all.
 
@@ -5694,6 +5703,47 @@ NO thermostat is exactly the ill-posed case above. The reader should say so —
 a §13.4 warning naming the condition and the thermostat, not an error, since
 a transient run of such a domain is perfectly legitimate and it is only the
 steady solve that is singular.
+
+*(2026-12-21, T20-THM-01)* **A thermostat in a species or dust case is
+refused by name.** The gain above is the one gas's: `ofgpu-lowmach` builds it
+as `rho(T_target) cp` with `rho = p0 W_air/(R T_target)` and the case's one
+`cp`, on every route. The mixture route (§133.13-§133.14) solves `T` with the
+mixture's `rho` and, given `species.cp`, `cp_mix`; the reacting route (§133.11,
+a dust cloud's included, §159.10) with the mixture's `rho` and the thermo
+file's `cp`; the dust route (§155, §157) with `dust.cp` and the density of
+`dust.Wu`/`dust.Wb`. The mean temperature then relaxes in
+`tau (rho cp)_route / (rho(T_target) cp)`, not in the stated `tau`. Measured
+(T20-THM-01's probe, `ofgpu-lowmach` at `6b965dd`): an open 4³ box of 0.1 m at
+rest (`xmax` an `open` outlet, walls elsewhere), `T` 340 K, target 350 K,
+`tau` 0.02 s, Euler `dt` 1e-3 s, 20 steps; `T` stays uniform, and
+`tau_eff = -N dt / ln((T_t - T_N)/(T_t - T_0))`; the host model is one explicit
+step of `rho cp dT/dt = q` with the route's own capacity.
+
+| case | capacity the step used, J/(m³K) | `T_end` measured / host, K | `tau_eff`, ms (stated 20) |
+|---|---|---|---|
+| the gas alone (control) | 1043.8 | 346.345 / 346.3446908599588 | 19.871 (host 19.873) |
+| 30 % NH3 in air, one `cp` | 862.7 | 347.067 / 347.0667629752375 | 16.306 |
+| 30 % NH3 in air, `species.cp` | 1142.5 | 346.003 / 346.00309720747566 | 21.809 |
+| reacting route, CH4-air products frozen | 1110.0 | 346.110 | 21.182 |
+| dust, `dust.cp` 1000 | 1039.5 | 346.363 / 346.3628035052252 | 19.774 |
+| dust, `dust.cp` 1500 | 1560.9 | 344.866 / 344.86560636005146 | 29.998 |
+| a cloud, air-composition gas | 1048.1 | 346.327 | 19.969 |
+| JSONC parcels, no species | 1043.8 | 346.345 | 19.871 |
+
+The control's 0.6 % is the explicit step and `rho(T)/rho(T_target)` below the
+target, which §35.1's constant gain accepts by design. Honouring the stated
+`tau` on the other routes needs a capacity this section does not state (at
+`T_target`? the initial composition? every step?), so a `thermostat` source in
+a case with a `species`, `chemistry` or `dust` block (a cloud carries the
+first two) is refused in the thermostat branch through
+`contract::unsupported_note`: `source "<name>" (a thermostat in a species
+case): "thermostat" is not supported by ofgpu` (`... in a dust case` when the
+case has a dust block), the note naming this section and the route's capacity,
+and `-permissive` substitutes "the one-gas gain rho(T_target) cp (the mean
+temperature then relaxes in a time other than tau)", today's run byte for
+byte. An equal-W tracer without `species.cp` would relax at exactly `tau`, and
+it is refused too: deciding per case is a rule the user cannot see. JSONC
+parcels without species keep the thermostat, whose gas is the case's one gas.
 
 ### 35.2 What must hold
 
@@ -52857,6 +52907,9 @@ with chemistry is refused by every driver. A reactor cell that the split
 step itself refuses ends the run naming the reactor, the count, the first
 cell and its status (CHR-13, §133.12); before, the cell's NaN surfaced later
 as a non-finite pressure residual.
+*(2026-12-21, T20-THM-01)* A `thermostat` source is refused by name on this
+route, a dust cloud's included (§35.1: its gain is the one gas's
+`rho(T_target) cp`, not the mixture's `rho cp`; `-permissive` keeps it).
 
 *(2026-12-20, D17-U03, docs/17 A158)* **One reserved list for both species routes.** The names a species may not take are `reserved_species_names()`: `RESERVED_OUTPUT_NAMES` (`U`, `p`, `T`, `rho` and every turbulence model's fields, `kl` included although no model here solves it - a reservation costs nothing, and dropping it would accept a species the next model may need), then `G`, `qr` and `phi`, in that order - the list the mixture route (§133.15) already reserved. The reacting route lacked `G`, `qr` and `phi`, so a species named like a radiation field or the flux would have shared its file name; it now refuses one with its existing text (`species.names: "qr" is also the name of a field this run writes`). No shipped species case names one.
 
@@ -53187,6 +53240,9 @@ and positive; R18 `parcels` beside a mixture. In the driver
 (retired by §133.15); D4 a moving mesh (`motion`); D5 (retired by §133.14);
 D6 a member named like a field the run writes (`species.names`, `phi`
 included since §133.15); D7 and D8 are §133.15's.
+*(2026-12-21, T20-THM-01)* A `thermostat` source is refused by name on this
+route in the driver's thermostat branch (§35.1: its gain is the one gas's
+`rho(T_target) cp`, not the mixture's `rho cp`; `-permissive` keeps it).
 
 **The seams.** Composition buoyancy and per-member `cp` are §133.14's; volume sources, initial
 regions, time-varying inlets, steady runs and restarts are §133.15's; the
@@ -66506,6 +66562,9 @@ loop and refused by name above `maxFlameCourant`; the measured one is printed at
 The driver writes `c`, `cbar` (155.2), `Ut`, `Cof`, `HRR` and `p0`, beside `T` and `rho`. A
 steady run, a ddt other than Euler, a checkpoint, a motion block and `-heaterPower` are refused
 by name.
+*(2026-12-21, T20-THM-01)* A `thermostat` source in a dust case is refused by name too, in the
+driver's thermostat branch (§35.1: its gain is the one gas's `rho(T_target) cp`, while this route
+carries `dust.cp` and the density of `dust.Wu`/`dust.Wb`; `-permissive` keeps it).
 
 **Tree against plan.** (1) The plan's row asks for "the 1-D tube run through the case" in the
 pair; a tube's flow solve is not inert, so the pair runs §133.11's two-cell box at rest. (2) The
@@ -67982,6 +68041,8 @@ stated): without the `species`, `chemistry` and `combustion` blocks; when any of
 `combustion.model`); beside a `parcels` block (one pool per run); beside a `radiation` block
 (DST-18 couples it); in a steady run; with a ddt other than Euler; with a checkpoint or restart;
 with a motion block or `-rigidBody`.
+*(2026-12-21, T20-THM-01)* A `thermostat` source beside a cloud is refused through the reacting
+route's check (§35.1, §133.11), with its species text.
 
 **The volatile pseudo-species** **[derived from (152.4)-(152.5) and (152.7)]**. The volatile matter
 is the dust's own fuel formula of §152.1 (corn starch, `C6H7.88O4.98`) as one gas species `VOL`. A
