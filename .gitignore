@@ -136,6 +136,11 @@ cases/nozzle/*
 !cases/nozzle/constant/
 !cases/nozzle/system/
 
+# -------------------------------------------------------------- docs/vv ----
+# docs/19 §7-2: the V&V portal is GENERATED from docs/vv/results and
+# docs/vv/formulas by `python -I tools/vv/site.py`; it is not tracked.
+docs/vv/site/
+
 # ------------------------------------------------------------- results -----
 *.png
 *.mp4

@@ -176,6 +176,9 @@ fetched(D-VAL-2 선례).
    바이너리는 수정하지 않는다. (b)의 훅은 만들지 않는다.
 2. **포털 = 형식만 가져와서 이 폴더에 따로 만든다.** 다른 세션의 코드·페이지는 복사하지 않고 데이터 형식(§8)만
    맞춘다. 위치 `docs/vv/` (수식 `docs/vv/formulas/`, 결과 `docs/vv/results/`, 페이지 `docs/vv/site/`).
+   (2026-12-20: `tools/vv/site.py`, V19-P (this commit) — Python 표준 라이브러리만, `docs/vv/site/`는 요청할 때 만들고
+   git에 넣지 않음, 수식은 KaTeX 0.19.1 (jsDelivr, SRI 고정)이고 오프라인이면 TeX 원문, `--check`가 §8 형식과
+   결과·수식 짝을 검사)
 3. (권장으로 결정) **validation 첫 축 = NASA TMR 확장** (공공영역, 2D, 132-Z의 SA/SST·키 경로 재사용, 10분 규칙에
    맞음). 두 번째 = NH3 부지 확산(firemodels/exp `LNG_Dispersion`·`Askervein_Hill`), 세 번째 = 데이터센터 열.
 4. (권장으로 결정) **지금 시작한다.** tranche 18 W1 은 10-25 이후 커밋이 없고 이 폴더에서 돌고 있는 작업이 없다.
