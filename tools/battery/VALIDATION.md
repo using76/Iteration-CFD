@@ -101,6 +101,38 @@ at −64 °C the nailed cell starts 243 K above the store, carrying about 89 K m
 `--trigger-rise 154` gives the T0 + 154 K start; on A-1 it moves T_cr by +18.6 K (−59.0 → −40.4 °C). PSEP's 18 K (§3.7, Table 3)
 is on the two-node A-2 (−56.9 → −38.9 °C), which module.py does not model, so this compares the size of the shift, not one variant.
 
+## CPU 3-D engine (BAT-03, 2026-12-21)
+
+`cpu3d.py` solves the same discrete problem as `ofgpu-cht` on a CPU (numpy/scipy, f64, sparse LU factorised once per run
+in place of PCG/DIC to 1e-9). Each pair below is the same case directory run with `--device gpu` and `--device cpu`
+(6 mm voxels, dt 0.5 s, regionMean kinetics, the presets' defaults; one output interval = one step = 0.5 s). Machine: one
+NVIDIA GeForce RTX 5070 Ti shared with other jobs, a 4-thread CPU; walls are indicative.
+
+| Gate | Case | Verdict GPU / CPU | 200 °C crossing per cell (s), GPU = CPU | Max crossing diff | Max peak diff | Max \|ΔT_mean\| over shared samples | Wall GPU / CPU |
+|---|---|---|---|---|---|---|---|
+| (a) | `check.py cpu3d`: NMC six-cell stack, +25 °C | propagated / propagated | 0.5, 245, 448.5, 636, 805, 957 (the published row) | 0 s | < 0.0001 K (history's 4 decimals) | 0.007 K (2,601 samples) | 4.5 s / 1.7 s |
+| (b) | `ilass_nmc`, T0 −30 °C, G* 1 | propagated / propagated | 0.5, 347, 672, 997, 1321.5, 1645 | 0 s | 0.0003 K | 0.638 K (4,600 samples; one sample, cell 5 at 1321.5 s, the step it runs away; 4 samples above 0.05 K) | 33.3 s / 19.2 s |
+| (b) | `ilass_nmc`, T0 −30 °C, G* 0.35 | arrested / arrested | 0.5, none, none, none, none, none | 0 s | 0.0001 K | 0.0004 K (30,001 samples) | 94.7 s / 144.2 s |
+| (b) | `psep_I1`, T0 −30 °C | propagated / propagated | 0.5, 206, 392.5, 578 | 0 s | 0.0000 K | 0.0008 K (2,467 samples) | 8.1 s / 5.1 s |
+| (c) | `find_module_threshold` 3d, `ilass_nmc`, 3 cells, window 1,000 s, bracket −110 / 0, tol 0.5 K | the same 10 runs and verdicts | T_cr −95.39 °C (arrested −95.82) on both | — | — | — | 57.0 s / 26.6 s |
+| (d) | 18650 pack 2 × 10 aligned NMC +20 °C, h 1.9 mm, 54,400 cells | 20/20 / 20/20 | 0.5, 37, 68.5, … 285 (all 20 equal) | 0 s | 0.0003 K | 0.016 K (1,201 samples); snapshot maps 0.016 K | 15.8 s / 31.7 s |
+
+The bus-bar calibration (`_calib`) gives the same conductivity on both to 2e-11 relative (85.0967805029509 against
+85.09678050142979 W/mK at G* 1), so the two engines see the same model. The one 0.64 K history sample is the step
+cell 5's mean goes from 116 °C to about 208 °C: both cross 200 °C in that step and agree again to 0.002 K one step later.
+It is the GPU's linear-solver tolerance, not the discretisation (traced 2026-12-21): the G* 1 case directory run to
+1,400 s on the GPU with `numerics.tolerance` 1e-13 in place of the written 1e-9 gives a history equal to the CPU
+engine's at every printed digit (2,801 time levels × 11 regions, max |ΔT_mean| < 0.0001 K), and the GPU at 1e-9 against
+the GPU at 1e-13 shows the same 0.638 K at 1321.5 s. At 1e-9 cell 5's mean is 0.003 K off one step before, and the
+runaway step, whose Arrhenius rates multiply a small difference in the starting temperature, makes it 0.64 K. Every
+gate holds.
+
+A full 3-D bisection, `module.py --preset ilass_nmc --engine 3d --threshold -120 20 --tol 0.5` (six cells, 15,000 s window,
+dt 0.5): the same 11 runs and verdicts on both, T_cr −112.89 °C (arrested at −113.16), 533 s on the GPU and 624 s on the
+CPU. A run that propagates stops early (2–18 s on the CPU); an arrested run solves the whole window, 106–155 s on the CPU
+against 110–122 s on the GPU. On this machine the CPU engine is faster than the GPU on the small module meshes and about
+twice slower on the 54,400-cell pack; a slower PC takes proportionally longer.
+
 ## What this does not show
 
 No venting, flame or radiation is modelled. The kinetics were calibrated at room temperature (ARC) and are not validated in

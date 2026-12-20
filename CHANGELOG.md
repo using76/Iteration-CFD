@@ -3,6 +3,24 @@
 All notable changes to meteor-cfd (`ofgpu`). The project is source-available under the
 Prosperity Public License 3.0.0; see `LICENSE` and `LICENSING.md`.
 
+## Unreleased
+
+### Added
+
+**3-D thermal runaway on a CPU** (BAT-03). `tools/battery/cpu3d.py` solves the same discrete problem as
+`ofgpu-cht` for the cases the course tools write - the same voxel mesh, face conductances (SPEC-LIT §46.4),
+contact coupling (§47.4), boundary rows (§98.1), implicit-Euler step and §163's reaction split - with one
+sparse LU factorisation (numpy and scipy, f64), takes the same command line and writes the same history,
+snapshot and field files, and refuses by name every case item it does not solve. A `device` setting (`auto`
+by default, `gpu`, `cpu`) picks the engine: `module.py --device`, `check.py solver --device`, and a `device`
+parameter on the MCP tools `verify_solver`, `run_pack`, `run_module` and `find_module_threshold`; `auto` takes
+the GPU when `ofgpu-cht` and an NVIDIA GPU are found, as before, and the CPU otherwise. Every 3-D result
+records the device it ran on. `check.py cpu3d` solves the six-cell stack on both and compares. Against the
+GPU on the same case directories: the six-cell NMC stack at +25 °C crosses 200 °C at 0.5, 245, 448.5, 636,
+805 and 957 s on both; three `module.py` cases, a short threshold bisection and the 2 × 10 18650 pack give
+the same verdicts, the same crossing times and peaks within 0.001 K (`tools/battery/VALIDATION.md`, "CPU 3-D
+engine (BAT-03)"). scipy is needed only for the CPU engine.
+
 ## 2.1.0 — 2026-12-21
 
 A release for a course. `ofgpu-cht` gains a lithium-ion thermal-runaway heat source (SPEC-LIT §163),

@@ -27,7 +27,8 @@ KIN_KO = {"regionMean": "셀 평균 온도로 반응", "cell": "격자 칸마다
 mcp = MCPServer("iterations-battery", instructions=(
     "리튬이온 배터리의 못 관통(내부 단락) 열폭주가 이웃 셀로 번지는지, 얼리면 멈추는지를 계산한다. "
     "1부(0-D, 수 초): 각형 셀을 겹친 모듈 — run_stack, find_critical_temperature. "
-    "2부(3-D, Iterations CFD GPU 솔버): 18650 원통 셀 팩 — create_pack → set_pack_conditions → run_pack → get_pack_results. "
+    "2부(3-D, Iterations CFD GPU 솔버 — GPU 가 없는 PC 에서는 같은 문제를 CPU 엔진이 푼다, device 매개변수): "
+    "18650 원통 셀 팩 — create_pack → set_pack_conditions → run_pack → get_pack_results. "
     "verify_solver 는 1부와 같은 문제를 3-D 솔버로 풀어 두 계산이 같은지 확인한다. "
     "조건(배열 · 화학계 · 온도)이 다르면 case 이름을 다르게 준다. 2부의 네 도구는 같은 case 이름을 쓴다. "
     "3부(논문 프리셋의 각형 모듈, 0-D 또는 3-D): run_module, find_module_threshold — 프리셋은 ilass_nmc, ilass_lfp, "
@@ -121,13 +122,16 @@ async def find_critical_temperature(case: str, chemistry: str = "NMC", n_cells: 
 
 
 @mcp.tool(structured_output=False)
-async def verify_solver(case: str, chemistry: str = "NMC", ambient_c: float = 25.0, n_cells: int = 6) -> str:
+async def verify_solver(case: str, chemistry: str = "NMC", ambient_c: float = 25.0, n_cells: int = 6,
+                        device: str = "auto") -> str:
     """[검증] run_stack 과 같은 적층 문제를 3-D 솔버(Iterations CFD · ofgpu-cht)로 풀어 0-D 계산과 견준다.
 
     셀 하나를 격자 한 칸짜리 영역으로 놓아 3-D 솔버가 0-D 모델과 같은 문제를 풀게 한다. 두 계산의 셀별 도달 시각이
     같으면 솔버의 반응 · 접촉 저항 · 방열 계산이 맞게 들어간 것이다. 그림: cases/<case>/verify.png
+      device  "auto"(기본: GPU 가 있으면 GPU, 없으면 CPU) · "gpu" · "cpu" (CPU 엔진 cpu3d.py, numpy/scipy)
     """
-    r = await run("verify_solver", "verify_solver", case, chemistry=chemistry, ambient_c=ambient_c, n_cells=n_cells)
+    r = await run("verify_solver", "verify_solver", case, chemistry=chemistry, ambient_c=ambient_c, n_cells=n_cells,
+                  device=device)
     rows = "\n".join(f"    {i + 1}번 셀   0-D {sec(a):>9}   3-D 솔버 {sec(b):>9}"
                      for i, (a, b) in enumerate(zip(r["t_reach_0d_s"], r["t_reach_cfd_s"])))
     if r["same_cells"] and r["max_diff_s"] is not None:
@@ -137,7 +141,7 @@ async def verify_solver(case: str, chemistry: str = "NMC", ambient_c: float = 25
     else:
         verdict = "두 계산에서 열폭주한 셀이 다릅니다 — 조건을 확인하세요"
     return (f"검증 완료: {case} · {r['chemistry']} {r['n_cells']}셀 적층 · 주변 {r['ambient_c']:+.1f} °C "
-            f"(솔버 {r['seconds']:.0f} 초 · {r['gpu']})\n"
+            f"(솔버 {r['seconds']:.0f} 초 · {r.get('device') or r['gpu']})\n"
             f"  끝 셀 도달: 0-D {sec(r['t_complete_0d_s'])} · 3-D 솔버 {sec(r['t_complete_cfd_s'])}\n"
             f"  {verdict}\n{rows}\n"
             f"  그림 {r['figure']}")
@@ -187,11 +191,15 @@ async def set_pack_conditions(case: str, chemistry: str = "NMC", ambient_c: floa
 
 
 @mcp.tool(structured_output=False)
-async def run_pack(case: str, ctx: Context) -> str:
-    """[2부 · 3-D ③] GPU 에서 팩의 열전도와 열폭주 반응을 시간에 따라 푼다(Iterations CFD · ofgpu-cht). 10초 ~ 1분 걸린다."""
-    log("run_pack", "start", case=case)
+async def run_pack(case: str, ctx: Context, device: str = "auto") -> str:
+    """[2부 · 3-D ③] 팩의 열전도와 열폭주 반응을 시간에 따라 푼다(Iterations CFD · ofgpu-cht). GPU 에서 10초 ~ 1분 걸린다.
+
+      device  "auto"(기본: NVIDIA GPU 가 있으면 GPU, 없으면 CPU) · "gpu" · "cpu" (CPU 엔진 cpu3d.py, numpy/scipy —
+              같은 문제를 같은 격자 · 같은 식으로 푼다. 기본 팩에서 GPU 의 약 두 배 시간)
+    """
+    log("run_pack", "start", case=case, args=dict(device=device))
     try:
-        c = await step("pack_command", case)
+        c = await step("pack_command", case, device=device)
         t0 = time.time()
         with open(c["log"], "w", encoding="utf-8") as fh:
             proc = await asyncio.create_subprocess_exec(*c["cmd"], cwd=c["cwd"], stdout=fh, stderr=asyncio.subprocess.STDOUT)
@@ -219,7 +227,8 @@ async def run_pack(case: str, ctx: Context) -> str:
                                               f"{t_now:,.0f}/{c['end_time_s']:,.0f} s · 열폭주 {len(hot)}/{c['n']} 셀")
                 except Exception:
                     pass
-        r = await step("finish_pack", case, seconds=time.time() - t0, gpu=c["gpu"], returncode=proc.returncode)
+        r = await step("finish_pack", case, seconds=time.time() - t0, gpu=c["gpu"], returncode=proc.returncode,
+                       device=c.get("device"))
     except ToolError as e:
         log("run_pack", "error", case=case, error=str(e))
         raise
@@ -229,7 +238,7 @@ async def run_pack(case: str, ctx: Context) -> str:
     log("run_pack", "end", case=case)
     tail = (f"전체 전파 {r['t_complete_s']:,.0f} s" if r["t_complete_s"] else f"전파 차단 — 열폭주 {r['reached']}/{r['n_cells']} 셀")
     return (f"해석 완료: {case} · {r['steps']:,} 걸음({r['t_sim_s']:,.0f} s) · 격자 {r['mesh_cells']:,} 칸 · "
-            f"{r['seconds']:.0f} 초 · {r['gpu']}\n"
+            f"{r['seconds']:.0f} 초 · {r.get('device') or r['gpu']}\n"
             f"  {tail} · 반응으로 나온 열 {r['energy_released_kJ']:,.0f} kJ")
 
 
@@ -269,6 +278,7 @@ MODULE_DOC = """
       trigger_cell    관통 셀 번호 (기본 1) · trigger_c 관통 셀 시작 온도 [°C] (기본 프리셋 179 / 112)
       trigger_rise_k  관통 셀을 T0 + 이 값 [K] 에서 시작 (PSEP 3.7 의 민감도)
       engine          "0d" (셀 하나 = 온도 하나, 수 초) 또는 "3d" (Iterations CFD · ofgpu-cht, 분 단위)
+      device          3d 를 풀 장치: "auto"(기본 — GPU 가 있으면 GPU, 없으면 CPU) · "gpu" · "cpu" (cpu3d.py, numpy/scipy)
       kinetics        3d 에서 "regionMean" (셀 평균 온도로 반응 = 1-노드) 또는 "cell" (격자 칸마다 반응)
       cell_size_mm    3d 격자 칸 크기 (기본 6 mm) · dt 시간 간격 [s] (기본 0.5)"""
 
@@ -291,19 +301,22 @@ async def run_module(case: str, preset: str = "ilass_nmc", T0_c: float = 25.0, G
                      h_dis: float | None = None, soc0: float | None = None, n_cells: int | None = None,
                      window_s: float | None = None, judge_c: float | None = None, trigger_cell: int | None = None,
                      trigger_c: float | None = None, trigger_rise_k: float | None = None, engine: str = "0d",
-                     kinetics: str | None = None, cell_size_mm: float | None = None, dt: float | None = None) -> str:
+                     kinetics: str | None = None, cell_size_mm: float | None = None, dt: float | None = None,
+                     device: str = "auto") -> str:
     """[3부] 논문(ILASS · PSEP)의 각형 셀 모듈 하나를 계산한다: 관통 셀에서 이웃 셀로 열폭주가 번지는지.
     결과: cases/<case>/summary.json (판정 · 셀별 200 °C 도달 시각 · 최고 온도) · history.csv · temperature.png
     """
     r = await run("run_module", "module_run", case, preset=preset, T0_c=T0_c, G_star=G_star, h_dis=h_dis, soc0=soc0,
                   n_cells=n_cells, window_s=window_s, judge_c=judge_c, trigger_cell=trigger_cell, trigger_c=trigger_c,
-                  trigger_rise_k=trigger_rise_k, engine=engine, kinetics=kinetics, cell_size_mm=cell_size_mm, dt=dt)
+                  trigger_rise_k=trigger_rise_k, engine=engine, kinetics=kinetics, cell_size_mm=cell_size_mm, dt=dt,
+                  device=device)
     cross = " · ".join(f"{k[4:].lstrip('0')}번 {sec(v)}" for k, v in r["t_cross_s"].items())
     peaks = " · ".join(f"{v:.0f}" for v in r["T_peak_C"].values())
     cal = r.get("calibration")
     extra = (f"\n  3-D 보정: 셀 사이 G {cal['G_measured_WK']:.5f} W/K (목표 {cal['G_target_WK']:.5f}, 차이 {100 * cal['error']:+.3f} %)"
              if cal else "")
-    return (f"계산 완료: {case} · {r['preset']} · {r['engine']} · 보관 {r['T0_C']:+.1f} °C · G* {r['G_star']:g} · "
+    dev = f" · {r['device']}" if r.get("device") else ""
+    return (f"계산 완료: {case} · {r['preset']} · {r['engine']}{dev} · 보관 {r['T0_C']:+.1f} °C · G* {r['G_star']:g} · "
             f"h {r['h_dis']:g} W/m²K ({r['wall_s']:.1f} 초)\n"
             f"  판정: {_verdict_ko(r['verdict'])} — {r['n_cells']} 셀 가운데 {r['reached']} 셀 열폭주 · 완료 {sec(r['t_complete_s'])}\n"
             f"  셀별 200 °C 도달: {cross}\n  셀별 최고 온도 [°C]: {peaks}\n"
@@ -318,16 +331,17 @@ async def find_module_threshold(case: str, preset: str = "ilass_nmc", lo_c: floa
                                 soc0: float | None = None, n_cells: int | None = None, window_s: float | None = None,
                                 judge_c: float | None = None, trigger_cell: int | None = None, trigger_c: float | None = None,
                                 trigger_rise_k: float | None = None, engine: str = "0d", kinetics: str | None = None,
-                                cell_size_mm: float | None = None, dt: float | None = None) -> str:
+                                cell_size_mm: float | None = None, dt: float | None = None, device: str = "auto") -> str:
     """[3부] 임계 보관 온도 T_cr 를 이분법으로 찾는다(두 논문의 정의: 전파가 아직 관측되는 가장 낮은 온도).
     lo_c 에서는 차단, hi_c 에서는 전파여야 한다. tol_k 까지 좁힌다. 결과: cases/<case>/threshold.json (계산마다 기록)
     """
     r = await run("find_module_threshold", "module_threshold", case, preset=preset, lo_c=lo_c, hi_c=hi_c, tol_k=tol_k,
                   G_star=G_star, h_dis=h_dis, soc0=soc0, n_cells=n_cells, window_s=window_s, judge_c=judge_c,
                   trigger_cell=trigger_cell, trigger_c=trigger_c, trigger_rise_k=trigger_rise_k, engine=engine,
-                  kinetics=kinetics, cell_size_mm=cell_size_mm, dt=dt)
+                  kinetics=kinetics, cell_size_mm=cell_size_mm, dt=dt, device=device)
     rows = "\n".join(f"    {t['T0_C']:+8.2f} °C  {_verdict_ko(t['verdict'])}" for t in r["runs"])
-    return (f"임계 온도 탐색 완료: {case} · {r['preset']} · {r['engine']} ({r['wall_s']:.0f} 초 · 계산 {r['n_runs']}회)\n"
+    dev = f" · {r['device']}" if r.get("device") else ""
+    return (f"임계 온도 탐색 완료: {case} · {r['preset']} · {r['engine']}{dev} ({r['wall_s']:.0f} 초 · 계산 {r['n_runs']}회)\n"
             f"  {r['T_propagates_C']:+.2f} °C 에서 전파 · {r['T_arrested_C']:+.2f} °C 에서 차단 → T_cr ≈ {r['T_cr_C']:+.2f} °C\n"
             f"  계산한 온도\n{rows}")
 

@@ -62,6 +62,35 @@ def find_solver():
                             "빌드했는지, 또는 OFGPU_BIN_DIR 가 실행 파일이 있는 폴더를 가리키는지 확인하세요.")
 
 
+DEVICES = ("auto", "gpu", "cpu")
+
+
+def solver_command(device="auto"):
+    """3-D 를 어느 엔진으로 풀지 정한다. (명령 앞부분 리스트, 쓰는 장치 이름, GPU 이름) 을 돌려준다.
+      gpu   ofgpu-cht (NVIDIA GPU). 실행 파일이나 GPU 가 없으면 이름을 대고 거절한다.
+      cpu   cpu3d.py — 같은 케이스 · 같은 출력의 CPU 엔진(numpy/scipy). scipy 가 없으면 'pip install scipy' 안내.
+      auto  (기본) ofgpu-cht 실행 파일이 있고 nvidia-smi 가 GPU 를 보이면 gpu, 아니면 cpu.
+    두 엔진 모두 '<case.cht.jsonc> -history ... -csv ... -snapshots ...' 의 같은 명령 줄을 받는다."""
+    dev = str(device or "auto").strip().lower()
+    if dev not in DEVICES:
+        raise ValueError(f"device 는 {', '.join(DEVICES)} 가운데 하나입니다 (받은 값: {device!r})")
+    if dev in ("auto", "gpu"):
+        try:
+            exe, gpu = find_solver()
+        except FileNotFoundError as e:
+            exe, gpu, why = None, "", str(e)
+        else:
+            why = "nvidia-smi 가 NVIDIA GPU 를 보이지 않습니다"
+        if exe is not None and gpu:
+            return [str(exe)], gpu, gpu
+        if dev == "gpu":
+            raise RuntimeError(f"device=\"gpu\" 로 3-D 를 GPU 에서 풀 수 없습니다: {why.rstrip('. ')}. "
+                               "device 를 \"auto\" 나 \"cpu\" 로 주면 CPU 엔진(cpu3d.py, numpy/scipy)이 같은 문제를 풉니다.")
+    import cpu3d
+    cpu3d.require_scipy()
+    return [sys.executable, str(pathlib.Path(__file__).resolve().parent / "cpu3d.py")], cpu3d.DEVICE_LABEL, ""
+
+
 # ------------------------------------------------------------------ 형상과 격자
 def centres(layout, rows, cols, pitch):
     """셀 축의 (x, y) [mm]. 번호는 아랫줄 왼쪽부터 1, 2, ... , 윗줄은 cols+1 부터."""
@@ -320,13 +349,14 @@ def write_stack_case(case_dir, chem="NMC", T0_C=25.0, n_cells=6, end_time=1500.0
 
 
 # ------------------------------------------------------------------ 실행과 결과
-def run_solver(case_path, snapshot_s=None, log=None):
-    """ofgpu-cht 를 돌린다. 결과: <이름>.history.csv, (선택) <이름>_snap/ , <이름>.log"""
+def run_solver(case_path, snapshot_s=None, log=None, device="auto"):
+    """ofgpu-cht (또는 device 에 따라 CPU 엔진 cpu3d.py) 를 돌린다. 결과: <이름>.history.csv, (선택) <이름>_snap/ , <이름>.log"""
     case_path = pathlib.Path(case_path)
-    exe, gpu = find_solver()
+    pre, label, gpu = solver_command(device)
+    print(f"3-D device: {label}", flush=True)
     stem = case_path.name.replace(".cht.jsonc", "")
     hist = case_path.with_name(stem + ".history.csv")
-    cmd = [str(exe), case_path.name, "-history", hist.name]
+    cmd = pre + [case_path.name, "-history", hist.name]
     if snapshot_s:
         cmd += ["-snapshots", stem + "_snap", "-snapshotInterval", str(snapshot_s)]
     logp = pathlib.Path(log) if log else case_path.with_name(stem + ".log")
@@ -336,8 +366,8 @@ def run_solver(case_path, snapshot_s=None, log=None):
     wall = time.time() - t0
     if rc != 0:
         tail = "".join(open(logp, encoding="utf-8", errors="replace").readlines()[-12:])
-        raise RuntimeError(f"ofgpu-cht 가 실패했습니다 (exit {rc}).\n{tail}")
-    return dict(history=str(hist), log=str(logp), wall_s=wall, gpu=gpu, solver=str(exe))
+        raise RuntimeError(f"{'ofgpu-cht' if gpu else 'cpu3d.py'} 가 실패했습니다 (exit {rc}).\n{tail}")
+    return dict(history=str(hist), log=str(logp), wall_s=wall, gpu=gpu, solver=pre[-1], device=label)
 
 
 def read_history(path):
@@ -354,7 +384,7 @@ def read_history(path):
     return t, names, arr("T_mean") - KELVIN, arr("T_max") - KELVIN, arr("reaction_W"), arr("soc")
 
 
-def summarize(case_path, judge_C=JUDGE_C):
+def summarize(case_path, judge_C=JUDGE_C, device=None):
     case_path = pathlib.Path(case_path)
     stem = case_path.name.replace(".cht.jsonc", "")
     meta = json.load(open(case_path.with_name(stem + ".meta.json"), encoding="utf-8"))
@@ -371,6 +401,7 @@ def summarize(case_path, judge_C=JUDGE_C):
                peak_local_C=float(Tx.max()), t_sim_s=float(t[-1]),
                energy_released_J=float(np.trapezoid(Q.sum(axis=0), t)) if hasattr(np, "trapezoid") else float(np.trapz(Q.sum(axis=0), t)))
     if len(done) == n and n > 1: out["interval_s"] = (max(done) - min(done)) / (n - 1)
+    if device: out["device"] = device                        # 3-D 를 푼 장치 (GPU 이름 또는 cpu (numpy/scipy))
     others = [out["peak_mean_C"][nm] for nm in names if nm != meta.get("nail", "cell01")]
     out["neighbour_rise_K"] = (max(others) - meta["T0_C"]) if (others and len(done) <= 1) else None
     json.dump(out, open(case_path.with_name(stem + ".summary.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
