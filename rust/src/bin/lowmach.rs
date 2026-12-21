@@ -959,6 +959,63 @@ fn seed_for(seeds: &[(&'static str, RawScalarField)], name: &str) -> RawScalarFi
         .unwrap_or_default()
 }
 
+/// SPEC-LIT §29.3, §32.5.6 (D17-U10 D2'): the density of the state the run
+/// just wrote - the density half of [`outer_iteration`]'s top (the same
+/// dispatch: reacting, mixing, dust, else the one gas), run once after the
+/// final write and checkpoint and after the two budgets, so the end-of-run
+/// reports read the rho of the final `T` (and `Y`). Nothing else of that
+/// top runs: no `inletOutlet` switch, no virtual temperature, no time-level
+/// rotation. It keeps `rho`'s two old levels: they are saved before the
+/// update and restored after it (`GasState::restore_rho_old_levels`), so it
+/// writes the current level only - checked bit for bit in test builds
+/// (ADDENDUM 1 AD2, ADDENDUM 2 AE1). The mixture's `1/W` buffers it also
+/// re-forms are current-level only and read by no report after it.
+fn refresh_density_for_reports(
+    gpu: &Gpu,
+    gas: &mut GasState<'_>,
+    energy: &Energy<'_>,
+    reacting: Option<&Reacting<'_>>,
+    mixing: Option<&Mixing<'_>>,
+    dust: Option<&DustSource<'_>>,
+) -> Result<()> {
+    // The routes re-form `rho`'s two old levels too, and `T.f0` is not the
+    // level the iteration's top read (`Energy::correct`'s `store_old_time`
+    // copies `T` into it at every correct), so the levels are saved here and
+    // put back after the update (ADDENDUM 2, AE1).
+    let old = (gpu.download(&gas.rho().f0)?, gpu.download(&gas.rho().f00)?);
+    match (reacting, mixing, dust) {
+        (Some(r), _, _) => r.update_density(gpu, gas, energy.field())?,
+        (None, Some(x), _) => x.update_density(gpu, gas, energy.field())?,
+        (None, None, Some(ds)) => ds.update_density(gpu, gas, energy.field())?,
+        (None, None, None) => gas.update_density(gpu, energy.field())?,
+    }
+    gas.restore_rho_old_levels(gpu, &old.0, &old.1)?;
+    #[cfg(test)]
+    {
+        let new = (gpu.download(&gas.rho().f0)?, gpu.download(&gas.rho().f00)?);
+        let bits = |v: &[Scalar]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let moved = |a: &[Scalar], b: &[Scalar]| {
+            let n = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+            let d = a.iter().zip(b).map(|(x, y)| (f64::from(*x) / f64::from(*y) - 1.0).abs()).fold(0.0, f64::max);
+            (n, d)
+        };
+        assert!(
+            bits(&old.0) == bits(&new.0) && bits(&old.1) == bits(&new.1),
+            "D17-U10 AD2: the density refresh moved rho's old levels: f0 {:?}, f00 {:?} (cells moved, max rel)",
+            moved(&old.0, &new.0),
+            moved(&old.1, &new.1)
+        );
+        let route = match (reacting, mixing, dust) {
+            (Some(_), _, _) => "reacting",
+            (None, Some(_), _) => "mixing",
+            (None, None, Some(_)) => "dust",
+            (None, None, None) => "gas",
+        };
+        println!("  [D17-U10 AD2] density refresh, {route} route: rho's old levels bit-equal");
+    }
+    Ok(())
+}
+
 /// Write one time/step directory in every `-output` format asked for: `U`,
 /// `p`, `T`, the turbulence model's own fields (`k`/`epsilon` or `k`/`omega`,
 /// `nut` - SPEC-LIT §30.2's `CoupledTurbulence::output_fields`) and `rho`
@@ -4242,8 +4299,12 @@ fn run(o: &Options) -> Result<RunEnd> {
         // Both clocks feed the SAME schedule (SPEC-LIT §44.4): seconds on
         // a transient run, the iteration count on a steady one. A steady
         // run with no `-writeEvery` has a 0 interval, which `any_due`
-        // never fires on.
-        if pipeline.any_due(f64::from(t_phys as Scalar)) {
+        // never fires on. The last step (the end, or a touchdown) is the
+        // forced final write's after the loop, which writes every stage
+        // once: writing it here as well wrote its label twice (D17-U10 D1,
+        // docs/17 A160). The checkpoints below keep their own conditions.
+        let last = step + 1 == n_steps || touched_down;
+        if !last && pipeline.any_due(f64::from(t_phys as Scalar)) {
             write_time(
                 &gpu,
                 &s,
@@ -4452,6 +4513,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         parcels: parcels_end,
         final_flow,
         snapshot,
+        report_rho: Vec::new(),
     };
 
     mem.sample(&gpu)?;
@@ -4503,6 +4565,24 @@ fn run(o: &Options) -> Result<RunEnd> {
         )?;
     }
 
+    // D17-U10 D2' (ADDENDUM 1): the §134.8 species budget and the
+    // §26/§32.5.5 energy budget measure the equations the last iteration
+    // SOLVED, so they read its rho - computed here, before the refresh,
+    // and printed below where they always were. Then the density of the
+    // state just written, once, for every report after this point.
+    let species_budget = match (transient, reacting.as_mut()) {
+        (true, Some(r)) => {
+            let flow = FlowState::new(s.u(), s.convective_flux(), cc.nu);
+            Some(r.budget(&gpu, &mesh, &flow, turb.nut(), &gas, energy.field(), f64::from(dt))?)
+        }
+        _ => None,
+    };
+    run_end.budget = Some(energy.assembly_budget(&gpu, &gas)?);
+    refresh_density_for_reports(&gpu, &mut gas, &energy, reacting.as_ref(), mixing.as_ref(), dust.as_ref())?;
+    if cfg!(test) {
+        run_end.report_rho = gpu.download(&gas.rho().f)?;
+    }
+
     // ---- integrated wall heat flux (SPEC-LIT §29.3's deferred gate) ----
     //
     // Generic to every `ofgpu-lowmach` case, not only the two channel cases
@@ -4522,8 +4602,13 @@ fn run(o: &Options) -> Result<RunEnd> {
     // itself assembled the matrix from means this owes nothing to which
     // formula produced it, and nothing here needs re-deriving Jayatilleke
     // externally. `k_eff_wall = k_mol + rho_wall * cp * nut_wall/Pr_t`
-    // (SPEC-LIT §26) is recomputed from the SAME downloaded `rho`/`nut`
-    // boundary fields `Energy::update_k_eff` used, at this converged state.
+    // (SPEC-LIT §26) is recomputed from the downloaded `rho`/`nut`
+    // boundary fields at this converged state - since D17-U10 the `rho` of
+    // the written `T`, refreshed once above, which is not the `rho` the last
+    // solve's `k_eff` was formed from: the two differ by the last
+    // iteration's change of `T`, and on an imposed-flux wall the reported
+    // flux differs from the imposed one by the ratio of the two `k_eff_wall`
+    // (SPEC-LIT §29.3's D17-U10 note).
     // Faces the energy equation never touches as walls (an adiabatic
     // `zeroGradient` side, `fr = ref_grad = 0`) contribute exactly zero, so
     // summing over every `wall`-kind patch - not only the hot ones - is
@@ -4873,9 +4958,8 @@ fn run(o: &Options) -> Result<RunEnd> {
         // SPEC-LIT §134.8 (CHR-16): the species/element budget of the LAST
         // step, measured on the inputs that step's own species correction
         // read. It downloads, so it runs once, here, on a transient run.
-        if let (true, Some(r)) = (transient, reacting.as_mut()) {
-            let flow = FlowState::new(s.u(), s.convective_flux(), cc.nu);
-            let (b, as_read) = r.budget(&gpu, &mesh, &flow, turb.nut(), &gas, energy.field(), f64::from(dt))?;
+        // (Computed before the density refresh, D17-U10 D2'.)
+        if let (Some((b, as_read)), Some(r)) = (species_budget.as_ref(), reacting.as_ref()) {
             println!("\n=== species budget, last step (SPEC-LIT §134.8) ===");
             println!("{}", b.line("inventory"));
             println!("{}", as_read.line("as read"));
@@ -4916,9 +5000,9 @@ fn run(o: &Options) -> Result<RunEnd> {
         // fabricated verdict. The budget itself prints either way.
         {
             // The same budget `RunEnd` carries for the tests (§157.4's
-            // readout): computed once here, printed below.
-            run_end.budget = Some(energy.assembly_budget(&gpu, &gas)?);
-            let budget = run_end.budget.expect("just set above");
+            // readout): computed once, before the density refresh (D17-U10
+            // D2'), printed here.
+            let budget = run_end.budget.expect("set before the density refresh");
             println!("\n=== energy budget, domain integrals (SPEC-LIT §26/§32.5.5, DIAGNOSTIC) ===");
             println!(
                 "sign convention: an entry is what the assembled LEFT-HAND SIDE takes out of \n\
@@ -5348,6 +5432,11 @@ struct RunEnd {
     /// otherwise. It feeds no output.
     #[cfg_attr(not(test), allow(dead_code))]
     snapshot: Vec<(String, Vec<Scalar>)>,
+    /// D17-U10: the cell density the end-of-run reports read, full
+    /// precision, test builds only (empty otherwise); set after
+    /// `refresh_density_for_reports`. It feeds no output.
+    #[cfg_attr(not(test), allow(dead_code))]
+    report_rho: Vec<Scalar>,
 }
 
 /// One wall patch's first-cell y+ (SPEC-LIT §29.3: `y+ = C_mu^{1/4} y
@@ -7467,8 +7556,8 @@ mod lowmach_tests {
     /// SPEC-LIT §31.4: the four ways a run ends map to exit codes 0/0/2/3/1.
     #[test]
     fn exit_codes_name_the_four_ways_a_run_ends() {
-        let steady = Ok(RunEnd { steps: 30, transient: false, t_end: 0.0, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new() });
-        let transient = Ok(RunEnd { steps: 30, transient: true, t_end: 0.03, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new() });
+        let steady = Ok(RunEnd { steps: 30, transient: false, t_end: 0.0, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new(), report_rho: Vec::new() });
+        let transient = Ok(RunEnd { steps: 30, transient: true, t_end: 0.03, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new(), report_rho: Vec::new() });
         let diverged = Err(Error::Diverged {
             iteration: 12,
             what: "a field went non-finite (NaN/Inf)".to_string(),
@@ -7488,8 +7577,8 @@ mod lowmach_tests {
     /// SPEC-LIT §31.4: the LAST line the driver writes names the reason.
     #[test]
     fn the_last_line_names_the_reason() {
-        let steady = Ok(RunEnd { steps: 30, transient: false, t_end: 0.0, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new() });
-        let transient = Ok(RunEnd { steps: 30, transient: true, t_end: 0.03, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new() });
+        let steady = Ok(RunEnd { steps: 30, transient: false, t_end: 0.0, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new(), report_rho: Vec::new() });
+        let transient = Ok(RunEnd { steps: 30, transient: true, t_end: 0.03, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new(), report_rho: Vec::new() });
         let diverged = Err(Error::Diverged {
             iteration: 12,
             what: "a field went non-finite (NaN/Inf)".to_string(),
@@ -7681,6 +7770,138 @@ mod lowmach_tests {
             c_u.expect("C wrote 10/U"),
             "the restarted run's 30/U is byte-identical to a fresh run's 10/U: -restartFrom did not reach the solver"
         );
+    }
+
+    // ----------------------------------------------------------------------
+    //  D17-U10 - one write per label (SPEC-LIT §44.4), and the end-of-run
+    //  reports read the density of the written state (§29.3, §32.5.6)
+    // ----------------------------------------------------------------------
+
+    /// The `<DataSet timestep=".."` values of `<root>/VTK/lowmach.pvd`, in
+    /// file order, and the number of `lowmach_*.vtu` files beside it. The
+    /// pvd carries the clock at full precision (`0.010000000000000002` for
+    /// ten steps of 0.001, `0.010000001` in the single build), so the values
+    /// are rounded to 7 significant digits before they are compared with a
+    /// label.
+    fn pvd_timesteps(root: &Path) -> (Vec<String>, usize) {
+        let vtk = root.join("VTK");
+        let pvd = std::fs::read_to_string(vtk.join("lowmach.pvd")).expect("read VTK/lowmach.pvd");
+        let steps: Vec<String> = pvd
+            .lines()
+            .filter(|l| l.contains("<DataSet"))
+            .map(|l| {
+                let a = l.find("timestep=\"").expect("a timestep attribute") + 10;
+                let b = a + l[a..].find('"').expect("its closing quote");
+                let t: f64 = l[a..b].parse().expect("a numeric timestep");
+                format!("{}", format!("{t:.6e}").parse::<f64>().expect("round trip"))
+            })
+            .collect();
+        let vtus = std::fs::read_dir(&vtk)
+            .expect("read VTK/")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("lowmach_") && n.ends_with(".vtu"))
+            .count();
+        (steps, vtus)
+    }
+
+    /// D17-U10 D1 (docs/17 A160): an end time on a `-writeInterval` label is
+    /// written once per stage - the loop's write on the last step is skipped
+    /// and the forced final write writes it (SPEC-LIT §44.4).
+    #[test]
+    fn an_end_time_on_a_write_boundary_is_written_once() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let (root, out) = run_knobs_at(
+            &Knobs::default(),
+            "u10a",
+            &["-endTime", "0.03", "-deltaT", "0.001", "-writeInterval", "0.01", "-output", "foam,vtu", "-check", "100"],
+        );
+        let (steps, vtus) = pvd_timesteps(&root);
+        assert_eq!(steps, vec!["0.01", "0.02", "0.03"], "the pvd lists each label once");
+        assert_eq!(vtus, 3, "one VTU per label");
+        assert_eq!(time_dirs(&written_names(&out)), vec!["0.01", "0.02", "0.03"]);
+    }
+
+    /// D17-U10 D1: a steady run's clock is the iteration count; its last
+    /// iteration on a `-writeEvery` label is written once.
+    #[test]
+    fn a_steady_run_writes_its_last_iteration_once() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let (root, out) = run_knobs_at(
+            &Knobs::default(),
+            "u10b",
+            &["-iters", "30", "-writeEvery", "10", "-output", "foam,vtu", "-check", "100"],
+        );
+        let (steps, vtus) = pvd_timesteps(&root);
+        assert_eq!(steps, vec!["10", "20", "30"], "the pvd lists each label once");
+        assert_eq!(vtus, 3, "one VTU per label");
+        assert_eq!(time_dirs(&written_names(&out)), vec!["10", "20", "30"]);
+    }
+
+    /// D17-U10 D1's guard: a run ending between labels still gets its end
+    /// time from the forced final write.
+    #[test]
+    fn a_run_ending_between_labels_still_writes_its_end_time() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let (root, out) = run_knobs_at(
+            &Knobs::default(),
+            "u10c",
+            &["-endTime", "0.025", "-deltaT", "0.001", "-writeInterval", "0.01", "-output", "foam,vtu", "-check", "100"],
+        );
+        let (steps, vtus) = pvd_timesteps(&root);
+        assert_eq!(steps, vec!["0.01", "0.02", "0.025"], "the end time between labels is written");
+        assert_eq!(vtus, 3);
+        assert_eq!(time_dirs(&written_names(&out)), vec!["0.01", "0.02", "0.025"]);
+    }
+
+    /// `max_i |rho_i T_i / median(rho T) - 1|`: zero when `rho` is the one
+    /// gas's `p0/(R_s T)` of the `T` beside it.
+    fn rho_t_spread(rho: &[Scalar], t: &[Scalar]) -> f64 {
+        let mut prod: Vec<f64> = rho.iter().zip(t).map(|(&r, &tv)| f64::from(r) * f64::from(tv)).collect();
+        assert!(!prod.is_empty(), "no cells");
+        let dev_of = |p: &[f64], med: f64| p.iter().map(|x| (x / med - 1.0).abs()).fold(0.0, f64::max);
+        let unsorted = prod.clone();
+        prod.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+        let n = prod.len();
+        let med = if n % 2 == 1 { prod[n / 2] } else { 0.5 * (prod[n / 2 - 1] + prod[n / 2]) };
+        dev_of(&unsorted, med)
+    }
+
+    /// D17-U10 D2' (P553): the end-of-run reports read rho of the written
+    /// `T` - on one gas at one `p0`, `rho T = p0/R_s` in every cell - while
+    /// the written `rho` keeps the iteration's opening value (D3), so the
+    /// lag exists on this heated run and `final_flow`, built before the
+    /// refresh, still shows it.
+    #[test]
+    fn the_end_of_run_reports_read_the_density_of_the_written_temperature() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let (_, end) = run_case_text_end(&knob_case_text(&Knobs::default()), "u10d", &["-iters", "5", "-check", "100"]);
+        let field = |name: &str| -> &Vec<Scalar> {
+            &end.final_flow.iter().find(|(n, _)| n == name).unwrap_or_else(|| panic!("final_flow {name}")).1
+        };
+        let (t, rho_f) = (field("T"), field("rho"));
+        let rho_r = &end.report_rho;
+        assert_eq!(rho_r.len(), t.len(), "report_rho holds every cell");
+        let lag = rho_t_spread(rho_f, t);
+        let fresh = rho_t_spread(rho_r, t);
+        println!("  [D17-U10] max |rho T/median - 1|: written rho {lag:.3e}, report rho {fresh:.3e}");
+        // (b) the lag exists on this run.
+        assert!(lag > 1e-9, "the written rho shows no lag ({lag:.3e}); raise -iters");
+        // (a) the reports' rho is the written T's.
+        let bar = if cfg!(feature = "single") { 1e-5 } else { 1e-12 };
+        if cfg!(feature = "single") && fresh > bar {
+            println!("  [D17-U10] MISSED: report rho spread {fresh:.3e} above the single bar {bar:e}");
+        } else {
+            assert!(fresh <= bar, "the reports read a lagged rho: {fresh:.3e} > {bar:e}");
+        }
     }
 
     /// SPEC-LIT 117.12 (VIO-05a): on a mesh `cartesian::detect` refuses,

@@ -961,6 +961,25 @@ impl<'m> GasState<'m> {
         self.p0 / (self.props.r_s() * t)
     }
 
+    /// Put back `rho`'s two old levels from host copies taken earlier - the
+    /// one use is `ofgpu-lowmach`'s end-of-run density refresh (D17-U10),
+    /// which saves them before an `update_density` and restores them after
+    /// it, so the refresh writes the current level only. A slice whose length
+    /// is not the level's is refused by name and nothing is written.
+    pub fn restore_rho_old_levels(&mut self, gpu: &Gpu, f0: &[Scalar], f00: &[Scalar]) -> Result<()> {
+        let (n0, n00) = (self.rho.f0.len(), self.rho.f00.len());
+        if f0.len() != n0 || f00.len() != n00 {
+            return Err(Error::Config(format!(
+                "GasState::restore_rho_old_levels: {} and {} values for rho's old levels \
+                 of {n0} and {n00} cells",
+                f0.len(),
+                f00.len()
+            )));
+        }
+        gpu.write(&mut self.rho.f0, f0)?;
+        gpu.write(&mut self.rho.f00, f00)
+    }
+
     /// Refresh `rho` (and its two old time levels) from `T` (and ITS two old
     /// time levels) at the `p0` each level held - SPEC-LIT S25: "rho lives on
     /// the device; update each outer iteration."
