@@ -1770,7 +1770,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `solvers/p_rgh` GAMG keys in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-07) | `solver GAMG`, `preconditioner GAMG` (of PCG or PBiCGStab), and every §141.7 key (`smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `precision`, `mergeLevels`, `agglomerator`, read and refused by the shared reader exactly as §141.7 states), served by a `GamgBackend` of its own; `cacheAgglomeration` with `GamgBackend`'s meaning (§141.8: on, the aggregation kept and each new matrix re-gathered onto it; off, built at every solve) | `solver` and `smoother` by `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `solvers/p_rgh/solver GAMG` and `solvers/p_rgh/smoother` knobs); `cacheAgglomeration` by `vof::tests::the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves` (15 builds against 1); the others have no pair test here, because they are mapped by the shared reader, whose pairs are `tests/gamg_case.rs`'s (§141.7) | as §141.7; `solvers/U/solver`, `solvers/U/preconditioner`, `solvers/T/solver` and `solvers/T/preconditioner` naming GAMG (`unsupported_note`, naming p_rgh and SPEC-LIT 20.10), which before T20-VOF-07 failed at the first solve with `solve_gamg`'s internal-API message; a `u_solver` or `t_solver` naming GAMG in the library (`Error::Config` from `VofControls::validate` / `VofThermal::validate`) | `U`/`T`: PBiCGStab with the diagonal preconditioner for `solver GAMG`, the diagonal preconditioner for `preconditioner GAMG`, the entry's tolerances kept (`-permissive`) | `vof::tests::{the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name, the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves}`; `vof_tests::{a_gamg_entry_on_u_is_a_named_error, a_two_phase_energy_run_refuses_what_it_cannot_honour}`; `tests/vof_gamg.rs` (the §20.10 gates) |
 | polyMesh `boundary` `type` (`src/mesh.rs`, `PatchKind::from_type`) | `wall`, `empty`, `symmetry`, `cyclic`, `processor`, `patch` | `mappedWall` → wall; `symmetryPlane` → symmetry; `wedge` is its own kind (§119.1); `cyclicAMI`, `cyclicSlip` → cyclic; `processorCyclic` → processor; unknown → generic | none — a mesh's patch type is a fact about the mesh, not a setting; a `cyclicAMI` pair is imprinted into a conformal one by `io::polymesh` first (§120.13) | — | no test of its own: `from_type` is total, and `io::polymesh` refuses a `cyclic` without a `neighbourPatch` |
 | JSONC `motion` block (`src/io/case_json.rs`, `JsonMotion::lower`; §105.12) | `patches[]` rules `fixed`, `slide`, `move` with a `linear` or `sine` law, and `walls`, in `ofgpu-lowmach` on a transient laminar run | none | an unknown key; a law on `fixed`/`slide`; a `move` without one; a sine period that is not positive; a law that moves nothing; in `ofgpu-lowmach` a steady run, `-restartFrom`, `-restartWrite`, `-heaterPower`, `-sealed`, a turbulence model, `sources`, the `output` block, `-output` other than `foam`, a cyclic pair, a wall whose `U` is not a fixed value, a wall whose `U` value is not its law's velocity at `t = 0`, a moving fixed-velocity patch not in `walls`; the whole block in `ofgpu-k-epsilon`, `ofgpu-sample`, `ofgpu-decompose` | NOT downgradable | `io::case_json::tests::{a_motion_block_lowers_to_its_rule_table, a_motion_law_that_moves_nothing_or_has_no_period_is_refused_by_name, the_motion_reader_refuses_a_law_on_a_fixed_patch_and_a_move_without_one}`; `ofgpu-lowmach`'s `the_motion_block_is_refused_by_name_where_it_cannot_be_honoured` and `the_motion_block_changes_what_the_run_writes_and_the_stroke_follows_its_law` |
-| everything a case states, in `ofgpu-par <case>`'s case mode (`src/bin/par.rs`, `unused_case_settings`, `unused_notice`, T20-PAR-03, §138.9) | the mesh: `constant/polyMesh`; JSONC `mesh` and `patches[]` `match`/`kind`; a static `dynamicMeshDict`; `radiationModel none`. `-backend pcg\|pbicgstab` selects the KRYLOV gate's solver | — | named in one notice on stderr (N1), every run; **was silent** (loaded and dropped, and `-check` claimed a laminar SIMPLE run): every other file directly in `system/` and `constant/`, every file in `0/`, every other JSONC block. Refused by name: `-solve simple -method all` (**was silent**: ran hilbert) or an unknown name (R4) | — (nothing is refused) | `tests/par_driver.rs` `par_case_mode_names_every_setting_it_does_not_use`, `par_backend_selects_the_krylov_gate`, `par_solve_simple_refuses_an_unknown_method_by_name` |
+| everything a case states, in `ofgpu-par <case>`'s case mode (`src/bin/par.rs`, `unused_case_settings`, `unused_notice` (in `src/bin/common/mod.rs` since T20-PAR-03b), T20-PAR-03, §138.9), and `ofgpu-decompose <case>` (T20-PAR-03b) | the mesh: `constant/polyMesh`; JSONC `mesh` and `patches[]` `match`/`kind`; a static `dynamicMeshDict`; `radiationModel none`. `-backend pcg\|pbicgstab` selects the KRYLOV gate's solver | — | named in one notice on stderr (N1), every run; **was silent** (loaded and dropped, and `-check` claimed a laminar SIMPLE run): every other file directly in `system/` and `constant/`, every file in `0/`, every other JSONC block. Refused by name: `-solve simple -method all` (**was silent**: ran hilbert) or an unknown name (R4) | — (nothing is refused) | `tests/par_driver.rs` `par_case_mode_names_every_setting_it_does_not_use`, `par_backend_selects_the_krylov_gate`, `par_solve_simple_refuses_an_unknown_method_by_name`, `decompose_names_every_setting_it_does_not_use` |
 
 **Owed, and listed so nobody rediscovers them.** (i) `controlDict/writeFormat`, `writeControl`,
 `writeInterval`, `purgeWrite` are read by no driver; the writer is ASCII at `writePrecision`, and
@@ -17032,6 +17032,10 @@ pair here is inverted relative to §13.4.1's usual one, and
 `a_decomposed_run_is_bitwise_the_undecomposed_run` asserts both halves: that
 `n_cut_faces > 0` and every part has a halo for every `P > 1` (so the setting
 cannot be silently inert), and that the field is bit-identical anyway.
+
+*(2026-12-21, T20-PAR-03b) A case given to `ofgpu-decompose` supplies its mesh
+only; every other setting it states is named in one notice on stderr each run
+(§138.9).*
 
 ---
 
@@ -58444,6 +58448,7 @@ T18-PAR-02 cite it):
 | `-solve simple`, the command line | `-n`, `-np`, `-method hilbert\|linear\|roundrobin`, `-quiet` | refused by name: `-method all` or any other value (R4, at parse) |
 | `-solve simple -fvSolution FILE` (**T18-PAR-02; not in the tree at T20-PAR-03**) | FILE's `solvers/p` entry, the one `io::case::read_solver_controls(.., "p")` resolves | named in N1 with T18-PAR-02's head: every other entry of FILE |
 | `-solve restart`, `-bench strong\|weak` | every flag they parse | none (an unknown option is refused at parse, as today) |
+| `ofgpu-decompose <case>` | as row 1's honoured set | as row 1's complement, named in N1d (T20-PAR-03b) |
 
 **The texts, verbatim.** `{case}` is `args.case.display()`.
 
@@ -58530,6 +58535,32 @@ controls in the same way (T20-PAR-03b). No gate's numerics moved. Nothing here
 runs over MPI or on more than one GPU (deferred by the user). Field files in
 time directories other than `0/` are not listed; `system/decomposeParDict` is
 read by no binary (`-np` and `-method` take the command line).
+
+*(2026-12-21, T20-PAR-03b) `UnusedGroup`, `stated_entries`,
+`unused_case_settings` and `unused_notice` (with their private helpers) now
+live in `src/bin/common/mod.rs`, bodies unchanged, and `ofgpu-par` calls them
+there. `ofgpu-decompose <case>` reads the case's mesh only and names the rest
+by the same rule (Table H's last row): after `load_case_reading` and
+`refuse_motion_block`, and before it opens the device (which it now opens
+after reading the case), it prints one notice N1d on stderr, `prog`
+`ofgpu-decompose`, `head` `{case}: ofgpu-decompose runs the sweep, reduction
+and Krylov gates of SPEC-LIT 71.8, 72.8 and 73.8 on the case's mesh with the
+gates' own systems and controls, and uses nothing else the case states
+(SPEC-LIT 138.9).` and `tail` `the gates run the same with or without them`.
+On the three-file case above it prints, exactly:*
+
+```text
+ofgpu-decompose: note: <case>: ofgpu-decompose runs the sweep, reduction and Krylov gates of SPEC-LIT 71.8, 72.8 and 73.8 on the case's mesh with the gates' own systems and controls, and uses nothing else the case states (SPEC-LIT 138.9). Not used:
+  system/decomposeParDict (method, numberOfSubdomains)
+  system/fvSolution (SIMPLE, solvers/U, solvers/p)
+  0/ (U)
+  (the gates run the same with or without them)
+```
+
+*Its stdout and exit code are unchanged; the reading seam lets the gas block
+through, so a gas case lists `physics` like any other block. Test:
+`tests/par_driver.rs` `decompose_names_every_setting_it_does_not_use` (GPU,
+both builds; `par_driver` 8 → 9 tests).*
 
 ---
 

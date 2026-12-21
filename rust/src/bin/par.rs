@@ -108,6 +108,7 @@ use ofgpu::{DevBuf, Error, Gpu, HostMesh, Label, Result, Scalar, Tensor, Vec3};
 use cudarc::driver::PushKernelArg;
 
 mod common;
+use common::first_word;
 mod par_bench;
 
 const USAGE: &str = "\
@@ -373,179 +374,12 @@ fn refuse_unconverted(case: &Path, backend: Option<&str>, graph: bool) -> Result
     Ok(())
 }
 
-/// The first whitespace-delimited word of `s`.
-fn first_word(s: &str) -> &str {
-    s.split_whitespace().next().unwrap_or("")
-}
-
 /// Does the parsed dictionary state `key` at all - as a leaf entry, or as a
 /// sub-dictionary? An EMPTY sub-dictionary parses to the marker key `key/`
 /// alone, which `has(key)` and `sub_keys` both skip; a non-empty one has
 /// `key/...` children.
 fn states_key(d: &FoamDict, key: &str) -> bool {
     d.has(key) || d.has(&format!("{key}/")) || !d.sub_keys(key).is_empty()
-}
-
-/// SPEC-LIT 138.9 (T20-PAR-03): one statement of a mode's input that the
-/// mode does not use. `label` names it ("system/fvSolution", "0/",
-/// "physics"); `entries` are its stated names, possibly empty.
-struct UnusedGroup {
-    label: String,
-    entries: Vec<String>,
-}
-
-impl UnusedGroup {
-    /// "label (e1, e2, ...)", or "label" when `entries` is empty.
-    fn line(&self) -> String {
-        if self.entries.is_empty() {
-            self.label.clone()
-        } else {
-            format!("{} ({})", self.label, self.entries.join(", "))
-        }
-    }
-}
-
-/// SPEC-LIT 138.9: a dictionary's stated entries, as N1 lists them:
-/// `d.sub_keys("")` without `FoamFile`, with `solvers` replaced by
-/// `solvers/<name>` for each of `d.sub_keys("solvers")`, byte-sorted.
-/// T18-PAR-02 reuses it on its `-fvSolution` file (contract C-H).
-fn stated_entries(d: &FoamDict) -> Vec<String> {
-    let mut out = Vec::new();
-    for k in d.sub_keys("") {
-        if k == "FoamFile" {
-            continue;
-        }
-        let solvers = if k == "solvers" { d.sub_keys("solvers") } else { Vec::new() };
-        if solvers.is_empty() {
-            out.push(k);
-        } else {
-            out.extend(solvers.into_iter().map(|n| format!("solvers/{n}")));
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// The regular files directly in `dir` whose names do not start with `.`,
-/// byte-sorted; none when `dir` is not a directory.
-fn regular_files(dir: &Path) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    if !dir.is_dir() {
-        return Ok(out);
-    }
-    for e in std::fs::read_dir(dir).path(dir)? {
-        let p = e.path(dir)?.path();
-        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if p.is_file() && !name.is_empty() && !name.starts_with('.') {
-            out.push(name);
-        }
-    }
-    out.sort();
-    Ok(out)
-}
-
-/// SPEC-LIT 138.9 (D2.3): the two statements the case mode honours
-/// trivially - a `dynamicMeshDict` naming no mesh motion (the mesh IS
-/// static) and a `radiationProperties` naming no model. Every other value
-/// of either is refused earlier by `refuse_unconverted` (SPEC-LIT 139.10).
-fn honoured_trivially(label: &str, d: &FoamDict) -> bool {
-    match label {
-        "constant/dynamicMeshDict" => {
-            matches!(first_word(d.get_or("dynamicFvMesh", "")), "" | "staticFvMesh")
-        }
-        "constant/radiationProperties" => {
-            matches!(first_word(d.get_or("radiationModel", "")), "" | "none")
-        }
-        _ => false,
-    }
-}
-
-/// The JSONC blocks N1 lists in this order when present; any other key the
-/// reader keeps follows, byte-sorted (SPEC-LIT 138.9, D2).
-const JSONC_ORDER: [&str; 8] =
-    ["physics", "turbulence", "patches", "initial", "numerics", "run", "output", "sources"];
-
-/// SPEC-LIT 138.9, Table H row 1: every group `case` states outside its mesh
-/// (D2), in N1's order. A directory: each regular file directly in
-/// `system/`, then in `constant/` (byte-sorted, dot-files skipped, the two
-/// trivially honoured statements skipped), then one `0/` group. A .json or
-/// .jsonc file (`common::is_json_case`): its blocks other than `$schema`,
-/// `name` and `mesh`, with `patches` listed by its rules' keys other than
-/// `match` and `kind`. The rule enumerates; it holds no list of file names.
-fn unused_case_settings(case: &Path) -> Result<Vec<UnusedGroup>> {
-    if common::is_json_case(case) {
-        return unused_jsonc_blocks(case);
-    }
-    let mut out = Vec::new();
-    for dir in ["system", "constant"] {
-        for name in regular_files(&case.join(dir))? {
-            let label = format!("{dir}/{name}");
-            let parsed = FoamDict::read(&case.join(dir).join(&name)).ok();
-            if parsed.as_ref().is_some_and(|d| honoured_trivially(&label, d)) {
-                continue;
-            }
-            let entries = parsed.map(|d| stated_entries(&d)).unwrap_or_default();
-            out.push(UnusedGroup { label, entries });
-        }
-    }
-    let zero = regular_files(&case.join("0"))?;
-    if !zero.is_empty() {
-        out.push(UnusedGroup { label: "0/".to_string(), entries: zero });
-    }
-    Ok(out)
-}
-
-/// The JSONC route of [`unused_case_settings`]: the case as the reader keeps
-/// it, serialised, so an optional block is listed exactly when it is stated
-/// (every optional block is `skip_serializing_if`).
-fn unused_jsonc_blocks(case: &Path) -> Result<Vec<UnusedGroup>> {
-    let jc = ofgpu::io::case_json::read_case_jsonc(case)?;
-    let v = serde_json::to_value(&jc)
-        .map_err(|e| Error::Config(format!("{}: {e}", case.display())))?;
-    let Some(obj) = v.as_object() else {
-        return Ok(Vec::new());
-    };
-    let mut keys: Vec<&str> = JSONC_ORDER.into_iter().filter(|k| obj.contains_key(*k)).collect();
-    let mut rest: Vec<&str> = obj
-        .keys()
-        .map(String::as_str)
-        .filter(|k| !JSONC_ORDER.contains(k) && !matches!(*k, "$schema" | "name" | "mesh"))
-        .collect();
-    rest.sort();
-    keys.extend(rest);
-    let mut out = Vec::new();
-    for k in keys {
-        if k == "patches" {
-            let mut fields: Vec<String> = obj[k]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|r| r.as_object())
-                .flat_map(|r| r.keys().cloned())
-                .filter(|f| f != "match" && f != "kind")
-                .collect();
-            fields.sort();
-            fields.dedup();
-            if !fields.is_empty() {
-                out.push(UnusedGroup { label: k.to_string(), entries: fields });
-            }
-        } else {
-            out.push(UnusedGroup { label: k.to_string(), entries: Vec::new() });
-        }
-    }
-    Ok(out)
-}
-
-/// SPEC-LIT 138.9, contract C-H: the notice N1, or `None` when `groups` is
-/// empty. The caller prints it with ONE `eprintln!`. `prog` is the binary's
-/// name ("ofgpu-par").
-fn unused_notice(prog: &str, head: &str, groups: &[UnusedGroup], tail: &str) -> Option<String> {
-    if groups.is_empty() {
-        return None;
-    }
-    let lines: Vec<String> = groups.iter().map(|g| format!("  {}", g.line())).collect();
-    Some(format!("{prog}: note: {head} Not used:\n{}\n  ({tail})", lines.join("\n")))
 }
 
 /// N1's tail in the case mode (SPEC-LIT 138.9).
@@ -1695,8 +1529,8 @@ fn run() -> Result<()> {
          the case states (SPEC-LIT 138.9).",
         args.case.display()
     );
-    let unused = unused_case_settings(&args.case)?;
-    if let Some(n) = unused_notice("ofgpu-par", &head, &unused, CASE_MODE_TAIL) {
+    let unused = common::unused_case_settings(&args.case)?;
+    if let Some(n) = common::unused_notice("ofgpu-par", &head, &unused, CASE_MODE_TAIL) {
         eprintln!("{n}");
     }
     let gates = krylov_gates(args.backend.as_deref());

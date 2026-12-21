@@ -13,7 +13,8 @@
 //! its gate lines and its refusals. The refusals run before any device is
 //! opened. The GPU test runs the threads transport on a reduced copy of
 //! `cases/plume.jsonc` and counts the gate lines, so a gate that stopped
-//! running would fail here as surely as a gate that failed.
+//! running would fail here as surely as a gate that failed. It also covers
+//! `ofgpu-decompose`'s SPEC-LIT 138.9 notice (T20-PAR-03b).
 //!
 //! Class D of docs/17 §5.1: exact bytes and exact counts.
 //!
@@ -544,4 +545,82 @@ fn par_solve_simple_refuses_an_unknown_method_by_name() {
         exe().args(["-solve", "simple", "-n", "4", "-np", "1", "-method", "metis"]),
         &["-method 'metis'", "known for -solve simple"],
     );
+}
+
+/// `ofgpu-decompose`, run as a child process like [`exe`].
+fn dec_exe() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_ofgpu-decompose"));
+    for var in ["PMI_RANK", "PMI_SIZE", "OFGPU_DEVICES"] {
+        c.env_remove(var);
+    }
+    c
+}
+
+/// SPEC-LIT 138.9's N1d (T20-PAR-03b): `ofgpu-decompose`'s notice for `case`,
+/// its group lines given.
+fn dec_notice_for(case: &Path, groups: &[&str]) -> String {
+    let lines: Vec<String> = groups.iter().map(|g| format!("  {g}")).collect();
+    format!(
+        "ofgpu-decompose: note: {}: ofgpu-decompose runs the sweep, reduction and Krylov gates \
+         of SPEC-LIT 71.8, 72.8 and 73.8 on the case's mesh with the gates' own systems and \
+         controls, and uses nothing else the case states (SPEC-LIT 138.9). Not used:\n{}\n  \
+         (the gates run the same with or without them)",
+        case.display(),
+        lines.join("\n")
+    )
+}
+
+/// Runs `ofgpu-decompose <case> -parts 2 -sweeps 2 -quiet`; asserts exit 0
+/// and the gates' verdict line, and returns stderr.
+fn dec_run(case: &Path) -> String {
+    let o = dec_exe()
+        .arg(case)
+        .args(["-parts", "2", "-sweeps", "2", "-quiet"])
+        .output()
+        .expect("run ofgpu-decompose");
+    let (out, err) = text(&o);
+    assert!(o.status.success(), "ofgpu-decompose failed:\n{out}\n{err}");
+    assert!(
+        out.contains("decompositions bitwise identical to the whole mesh"),
+        "no verdict line:\n{out}\n{err}"
+    );
+    err
+}
+
+/// SPEC-LIT 138.9 (T20-PAR-03b), contract C-H on `ofgpu-decompose <case>`:
+/// the case supplies its mesh only, and every other setting it states is
+/// named in ONE notice on stderr (N1d), stdout and the exit code unchanged.
+/// GPU: each run is `-parts 2 -sweeps 2 -quiet`.
+#[test]
+fn decompose_names_every_setting_it_does_not_use() {
+    let fv = "solvers\n{\n    p { solver PCG; preconditioner DIC; tolerance 1e-06; relTol 0; }\n    \
+              U { solver PBiCGStab; preconditioner diagonal; tolerance 1e-06; relTol 0; }\n}\n\
+              SIMPLE { nNonOrthogonalCorrectors 0; }\n";
+    let write = |d: &Path, rel: &str, body: &str| {
+        let p = d.join(rel);
+        std::fs::create_dir_all(p.parent().expect("a parent")).expect("mkdir");
+        std::fs::write(p, body).expect("write");
+    };
+
+    // (a) The exact text: T20-PAR-03 T1(a)'s three files on a mesh-only case.
+    let f = mesh_only_case("dec-r1");
+    write(&f, "system/fvSolution", fv);
+    write(&f, "system/decomposeParDict", "numberOfSubdomains 4;\nmethod scotch;\n");
+    write(&f, "0/U", "internalField uniform (0 0 0);\n");
+    let want = dec_notice_for(
+        &f,
+        &[
+            "system/decomposeParDict (method, numberOfSubdomains)",
+            "system/fvSolution (SIMPLE, solvers/U, solvers/p)",
+            "0/ (U)",
+        ],
+    );
+    assert_eq!(dec_run(&f), want + "\n");
+
+    // (b) The mesh-only case: nothing on stderr (the guard).
+    assert_eq!(dec_run(&mesh_only_case("dec-base")), "");
+
+    // (c) The small JSONC plume: one N1d with its six groups.
+    let p = small_plume("dec-jsonc");
+    assert_eq!(dec_run(&p), dec_notice_for(&p, &PLUME_GROUPS) + "\n");
 }

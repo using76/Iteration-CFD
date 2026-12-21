@@ -438,7 +438,7 @@ export const BINARIES: BinarySpec[] = [
     purpose: 'Partition a mesh (Hilbert, linear, round-robin) and verify partition-invariant reductions and distributed solves on one GPU.',
     summary: 'Mesh decomposition diagnostics.',
     kind: 'analysis',
-    positionals: [{ name: 'case', type: 'path', description: 'OpenFOAM case directory or .jsonc case.' }],
+    positionals: [{ name: 'case', type: 'path', description: 'OpenFOAM case directory or .jsonc case. Only its mesh is used; every other setting it states is named in a notice on stderr (SPEC-LIT 138.9).' }],
     flags: [
       { name: '-parts', type: 'list', default: '2,3,4', description: 'Part counts to try.' },
       { name: '-method', type: 'enum', values: ['hilbert', 'linear', 'roundrobin', 'all'], default: 'hilbert', description: 'Partitioner.' },
