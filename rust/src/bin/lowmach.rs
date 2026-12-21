@@ -4514,6 +4514,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         final_flow,
         snapshot,
         report_rho: Vec::new(),
+        report_wall_heat: Vec::new(),
     };
 
     mem.sample(&gpu)?;
@@ -4578,6 +4579,10 @@ fn run(o: &Options) -> Result<RunEnd> {
         _ => None,
     };
     run_end.budget = Some(energy.assembly_budget(&gpu, &gas)?);
+    // D17-U10b E1: the §29.3 heat-flux block multiplies its `k_eff,wall`
+    // into the boundary triple the last energy solve assembled, so it reads
+    // that solve's wall density, kept here before the refresh (§37.3).
+    let solve_rho_bf = gpu.download(&gas.rho().bf)?;
     refresh_density_for_reports(&gpu, &mut gas, &energy, reacting.as_ref(), mixing.as_ref(), dust.as_ref())?;
     if cfg!(test) {
         run_end.report_rho = gpu.download(&gas.rho().f)?;
@@ -4603,12 +4608,13 @@ fn run(o: &Options) -> Result<RunEnd> {
     // formula produced it, and nothing here needs re-deriving Jayatilleke
     // externally. `k_eff_wall = k_mol + rho_wall * cp * nut_wall/Pr_t`
     // (SPEC-LIT §26) is recomputed from the downloaded `rho`/`nut`
-    // boundary fields at this converged state - since D17-U10 the `rho` of
-    // the written `T`, refreshed once above, which is not the `rho` the last
-    // solve's `k_eff` was formed from: the two differ by the last
-    // iteration's change of `T`, and on an imposed-flux wall the reported
-    // flux differs from the imposed one by the ratio of the two `k_eff_wall`
-    // (SPEC-LIT §29.3's D17-U10 note).
+    // boundary fields at this converged state - the `rho` the last energy
+    // solve's `k_eff` was formed from (`solve_rho_bf`, kept before the
+    // D17-U10 refresh; D17-U10b E1), so an imposed flux reads back as
+    // itself. The diagnosed `T_w` below reads the same `rho`. The wall
+    // friction and forces after this block read the refreshed `rho_bf`
+    // (D17-U10b E3: the momentum matrix carries no density, so there `rho`
+    // only turns a kinematic stress or pressure into Pa).
     // Faces the energy equation never touches as walls (an adiabatic
     // `zeroGradient` side, `fr = ref_grad = 0`) contribute exactly zero, so
     // summing over every `wall`-kind patch - not only the hot ones - is
@@ -4701,7 +4707,7 @@ fn run(o: &Options) -> Result<RunEnd> {
                 let sn_grad =
                     frv * delta_coeffs * (f64::from(ref_value[bf]) - t_p) + (1.0 - frv) * f64::from(ref_grad[bf]);
                 let k_eff_wall = k_mol
-                    + f64::from(rho_bf[bf]) * cp * f64::from(nut_bf[bf]) / prt_at(nut_bf[bf]);
+                    + f64::from(solve_rho_bf[bf]) * cp * f64::from(nut_bf[bf]) / prt_at(nut_bf[bf]);
                 let area = f64::from(hm.b_mag_sf[bf]);
                 let q_face = k_eff_wall * sn_grad;
                 q_wall_w += q_face * area;
@@ -4742,7 +4748,7 @@ fn run(o: &Options) -> Result<RunEnd> {
                         wc.e,
                         jayatilleke_p(gas_props.pr, gas_props.pr_t),
                     ) as f64;
-                    let rho_c = f64::from(rho_bf[bf]);
+                    let rho_c = f64::from(solve_rho_bf[bf]);
                     if tp_plus > 0.0 && u_tau > 0.0 && rho_c > 0.0 {
                         let t_w = t_p + q_face * tp_plus / (rho_c * f64::from(gas_props.cp) * u_tau);
                         tw_sum += t_w * area;
@@ -4750,6 +4756,9 @@ fn run(o: &Options) -> Result<RunEnd> {
                         tw_sum += t_p * area;
                     }
                 }
+            }
+            if cfg!(test) {
+                run_end.report_wall_heat.push((patch.name.clone(), patch_q_sum, patch_area));
             }
             if patch.size > 0 && k_internal.is_some() {
                 yplus_by_patch.push(PatchYPlus {
@@ -5437,6 +5446,10 @@ struct RunEnd {
     /// `refresh_density_for_reports`. It feeds no output.
     #[cfg_attr(not(test), allow(dead_code))]
     report_rho: Vec<Scalar>,
+    /// D17-U10b: the §29.3 block's per-wall-patch `(name, heat W, area m2)`,
+    /// test builds only (empty otherwise). It feeds no output.
+    #[cfg_attr(not(test), allow(dead_code))]
+    report_wall_heat: Vec<(String, f64, f64)>,
 }
 
 /// One wall patch's first-cell y+ (SPEC-LIT §29.3: `y+ = C_mu^{1/4} y
@@ -7556,8 +7569,8 @@ mod lowmach_tests {
     /// SPEC-LIT §31.4: the four ways a run ends map to exit codes 0/0/2/3/1.
     #[test]
     fn exit_codes_name_the_four_ways_a_run_ends() {
-        let steady = Ok(RunEnd { steps: 30, transient: false, t_end: 0.0, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new(), report_rho: Vec::new() });
-        let transient = Ok(RunEnd { steps: 30, transient: true, t_end: 0.03, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new(), report_rho: Vec::new() });
+        let steady = Ok(RunEnd { steps: 30, transient: false, t_end: 0.0, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new(), report_rho: Vec::new(), report_wall_heat: Vec::new() });
+        let transient = Ok(RunEnd { steps: 30, transient: true, t_end: 0.03, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new(), report_rho: Vec::new(), report_wall_heat: Vec::new() });
         let diverged = Err(Error::Diverged {
             iteration: 12,
             what: "a field went non-finite (NaN/Inf)".to_string(),
@@ -7577,8 +7590,8 @@ mod lowmach_tests {
     /// SPEC-LIT §31.4: the LAST line the driver writes names the reason.
     #[test]
     fn the_last_line_names_the_reason() {
-        let steady = Ok(RunEnd { steps: 30, transient: false, t_end: 0.0, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new(), report_rho: Vec::new() });
-        let transient = Ok(RunEnd { steps: 30, transient: true, t_end: 0.03, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new(), report_rho: Vec::new() });
+        let steady = Ok(RunEnd { steps: 30, transient: false, t_end: 0.0, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new(), report_rho: Vec::new(), report_wall_heat: Vec::new() });
+        let transient = Ok(RunEnd { steps: 30, transient: true, t_end: 0.03, ux_mean: 0.0, t_mean: 0.0, p0_end: 101325.0, budget: None, final_state: Vec::new(), radiation: None, enclosure: None, parcels: None, final_flow: Vec::new(), snapshot: Vec::new(), report_rho: Vec::new(), report_wall_heat: Vec::new() });
         let diverged = Err(Error::Diverged {
             iteration: 12,
             what: "a field went non-finite (NaN/Inf)".to_string(),
@@ -7901,6 +7914,38 @@ mod lowmach_tests {
             println!("  [D17-U10] MISSED: report rho spread {fresh:.3e} above the single bar {bar:e}");
         } else {
             assert!(fresh <= bar, "the reports read a lagged rho: {fresh:.3e} > {bar:e}");
+        }
+    }
+
+    /// D17-U10b E1 (SPEC-LIT §29.3, §37.3): the heat-flux report reads the
+    /// matrix the last energy solve assembled, so a `fixedFluxTemperature`
+    /// wall reads back its own imposed `q` - on a heated run whose density
+    /// moved in its last solve (the refreshed rho would give another
+    /// `k_eff,wall`).
+    #[test]
+    fn an_imposed_wall_flux_reads_back_as_itself() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let q = 500.0f64;
+        let text = knob_case_text(&Knobs::default()).replace(
+            "\"T\": { \"type\": \"fixedValue\", \"value\": 373.15 }",
+            "\"T\": { \"type\": \"fixedFluxTemperature\", \"q\": 500.0 }",
+        );
+        assert!(text.contains("fixedFluxTemperature"), "knob_case_text's wall T line moved - fix the anchor");
+        let (_, end) = run_case_text_end(&text, "u10e", &["-iters", "5", "-check", "100"]);
+        let walls: Vec<&(String, f64, f64)> =
+            end.report_wall_heat.iter().filter(|(n, _, _)| n.starts_with("wall")).collect();
+        assert_eq!(walls.len(), 2, "wallLo and wallHi: {:?}", end.report_wall_heat);
+        let bar = if cfg!(feature = "single") { 1e-5 } else { 1e-12 };
+        for (name, heat, area) in walls {
+            let rel = (heat / area / q - 1.0).abs();
+            println!("  [D17-U10b] {name}: mean flux {:.15e} W/m2, |q/q_imposed - 1| = {rel:.3e}", heat / area);
+            if cfg!(feature = "single") && rel > bar {
+                println!("  [D17-U10b] MISSED: {name} reads {rel:.3e} off its imposed flux, above the single bar {bar:e}");
+            } else {
+                assert!(rel <= bar, "{name}: imposed {q} W/m2, reported {} W/m2 ({rel:.3e} > {bar:e})", heat / area);
+            }
         }
     }
 

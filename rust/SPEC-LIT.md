@@ -4361,6 +4361,13 @@ whose last iteration moved `T` the report no longer reads exactly the matrix
 W/m^2 (500 before) and §35.2's thermostat difference 0.0623374 W (0.0621777
 before). Recorded, not decided here (REVIEW-LATER): the block's `k_eff,wall`
 could read the solve's `rho`, as the two budgets of §32.5.6's note do.
+*(2026-12-21, D17-U10b)* Decided: the block's `k_eff,wall` and its diagnosed
+`T_w` read the wall `rho` the last energy solve used, kept before the refresh,
+so the imposed 500 W/m^2 reads back as 500 again and every line built from the
+wall heat (per-patch and total flux, `T_w`, §35.2's thermostat line, §32.5.5's
+comparison line) is what it was before D17-U10; §32.4's Nu line still moves
+through `T_b` and `rho(T_b)`, which are §32.2's state on the refreshed `rho`
+(test: `an_imposed_wall_flux_reads_back_as_itself`).
 
 ---
 
@@ -5569,6 +5576,14 @@ lines that set the measured wall heat beside another number move with it:
 writes the current level only. Test:
 `the_end_of_run_reports_read_the_density_of_the_written_temperature` (the
 report `rho T` within 1e-12 of its median; the written `rho` shows the lag).
+*(2026-12-21, D17-U10b)* §29.3's heat-flux block no longer reads the refreshed
+`rho`: it reads the wall `rho` the last energy solve used (§29.3's D17-U10b
+note), so §35.2's thermostat line and §32.5.5's comparison line no longer move.
+§32.5's friction and this subsection's forces keep the refreshed `rho`: the
+momentum matrix carries no density, so there `rho` only turns the kinematic
+stress (`rho (nu + nu_t)|dU_par| deltaCoeffs`, or `rho u_tau^2`) and the
+kinematic wall pressure into Pa, and the kinematic wall sink of §32.5.2
+divides it out again.
 
 ---
 
