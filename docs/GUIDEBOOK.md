@@ -722,6 +722,8 @@ python tools\mesh\fluent_check.py tester_ours.msh tester_tet_geometry.json
 
 physics.compressible을 적은 JSONC 케이스는 ofgpu-compressible에서만 돕니다. 다른 드라이버는 기체 법칙을 버리고 푸는 대신 이름으로 거부합니다(SPEC-LIT §125.8.3).
 
+`ofgpu-buoyant`(와 `ofgpu-lowmach`)는 압력에 `fixedValue` 패치가 하나도 없는 격자에서, 속도 조건이 정한 경계 유량의 합이 0이 아니거나(유입만 있고 출구가 없음) 유량을 아무 조건도 정하지 않는 열린 패치(U `zeroGradient`·`inletOutlet`)가 있으면 이름을 밝혀 거부합니다 — 출구에 `fixedValue` 압력을 주세요. `-permissive`는 지금까지의 실행을 그대로 둡니다.
+
 ### 어떤 모델이 어느 드라이버로 가는가
 
 모델 이름이 어느 바이너리에서 돌아가는지는 코드가 정합니다.
