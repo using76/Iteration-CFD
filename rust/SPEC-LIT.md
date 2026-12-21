@@ -70255,6 +70255,14 @@ observer's sum take `precision::roundoff_tol` there, their f64 bars unchanged.
 None of this compares a propagation time against a measurement: the paper validates the model against
 Feng et al.'s six-cell experiment, and that comparison is not repeated here.
 
+(BAT-03, 2026-12-21) `tools/battery/cpu3d.py` is a second, independent implementation of the same discrete
+problem on the CPU (numpy/scipy, f64, the conduction faces of §46.4, the contact coupling of §47.4, the
+boundary rows of §98.1, one implicit-Euler step solved by a sparse LU factorised once, and this section's
+reaction split, kinetics and corrections transcribed from `src/cht/reaction.rs`): on the six-cell NMC stack at
++25 °C it crosses 473.15 K at 0.5, 245, 448.5, 636, 805 and 957 s, the GPU's row exactly, with every
+region's peak equal to 0.01 K and `T_mean` within 0.007 K at every step, and its agreement on modules,
+a threshold bisection and the 18650 pack is in `tools/battery/VALIDATION.md` ("CPU 3-D engine (BAT-03)").
+
 ### 163.10 The history and the snapshots
 
 `cht::run_case_observed` is `run_case` with an observer called once before the first step and after every

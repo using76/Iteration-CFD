@@ -16,10 +16,11 @@ Claude Code 같은 AI 도구에 MCP 서버로 연결해 말로 조건을 주고 
 | `pack3d.py` | 3-D 18650 원통 셀 팩. 복셀 격자(셀마다 영역 하나)와 `ofgpu-cht` 케이스 파일을 쓰고, 솔버를 돌리고, 셀별 도달 시각을 정리합니다. 0-D 모델과 같은 적층 문제를 솔버용 케이스로 쓰는 `write_stack_case` 도 있습니다. |
 | `tr_pipeline.py` | 실습의 계산 단계(적층 계산 · 차단 온도 탐색 · 솔버 검증 · 팩 만들기 · 조건 · 실행 · 결과 그림). `python tr_pipeline.py <단계> <작업 폴더> <json 인자> <결과 json>` |
 | `module.py` | 논문(ILASS · PSEP) 프리셋의 각형 셀 모듈. 0-D 와 3-D(`ofgpu-cht`) 엔진, 임계 보관 온도 이분법. 아래 절 참고 |
+| `cpu3d.py` | 3-D 의 CPU 엔진(numpy/scipy). `ofgpu-cht` 와 같은 명령 줄 · 같은 케이스 · 같은 출력으로, 같은 이산 문제를 직접 풀이(LU)로 풉니다. NVIDIA GPU 가 없는 PC 에서 3-D 를 풀 때 씁니다. 아래 "3-D 를 CPU 로" 참고 |
 | `presets/` | `module.py` 의 프리셋 JSON. 값마다 출처(`source`) |
 | `VALIDATION.md` | `module.py` 로 두 논문의 수치를 다시 푼 결과(논문 · 우리 · 차이) |
 | `battery_mcp.py` | 위 단계를 도구 아홉 개로 내놓는 MCP 서버(stdio): `run_stack`, `find_critical_temperature`, `verify_solver`, `create_pack`, `set_pack_conditions`, `run_pack`, `get_pack_results`, `run_module`, `find_module_threshold` |
-| `check.py` | 환경 시험. `python check.py stack` (0-D) · `python check.py solver` (솔버로 같은 적층 문제를 풀어 0-D 와 견준다) |
+| `check.py` | 환경 시험. `python check.py stack` (0-D) · `python check.py solver [--device auto\|gpu\|cpu]` (3-D 로 같은 적층 문제를 풀어 0-D 와 견주고, 쓴 장치를 출력) · `python check.py cpu3d` (같은 문제를 CPU 엔진과 GPU 솔버로 풀어 셀별 도달 시각을 견준다. GPU 가 없으면 CPU 쪽만) |
 | `practice/` | 실습 폴더 틀: `CLAUDE.md`(AI 규칙) · `.mcp.json` · `.claude/settings.json` · `프롬프트_모음.md` · `설치확인.ps1` · `README.md` |
 
 Blender 로 팩의 온도를 그리는 `render_pack.py` 는 이 저장소에 넣지 않았습니다(Blender 의 `bpy` 를 씁니다). 실습에는 필요 없는 선택 도구로, 저장소 밖에 둡니다.
@@ -27,8 +28,10 @@ Blender 로 팩의 온도를 그리는 `render_pack.py` 는 이 저장소에 넣
 ## 준비
 
 - Python 3.10 이상: `pip install numpy matplotlib pillow mcp`
-- 3-D 부분(`pack3d.py`, `verify_solver`, 2부 도구)은 NVIDIA GPU 와 CUDA 가 필요합니다. 0-D 부분은 GPU 없이 됩니다.
-- 솔버 빌드 (저장소 루트에서):
+- scipy (3-D 를 CPU 로 풀 때만): `pip install scipy`
+- 3-D 부분(`pack3d.py`, `verify_solver`, 2부 도구, `module.py --engine 3d`)은 NVIDIA GPU 가 있으면 `ofgpu-cht` 로, 없으면 CPU 엔진
+  `cpu3d.py` 로 풉니다(아래 "3-D 를 CPU 로"). 0-D 부분은 GPU 없이 됩니다.
+- 솔버 빌드 (GPU 로 풀 때, 저장소 루트에서):
 
 ```
 cd rust && cargo build --release --bin ofgpu-cht
@@ -59,6 +62,31 @@ python tools/battery/pack3d.py work aligned NMC 20 600 1.9
 ```
 
 `work/aligned_h1.9/` 에 격자 · 케이스(`*.cht.jsonc`) · `history.csv` · `summary.json` 이 생깁니다. 격자를 키우면(예: 4.0) 빨라집니다.
+
+## 3-D 를 CPU 로 (`cpu3d.py`, `device`)
+
+NVIDIA GPU 가 없는 PC 에서도 3-D 가 됩니다. `cpu3d.py` 는 `ofgpu-cht` 와 같은 케이스 폴더(`*.cht.jsonc` + `mesh/`)를 읽어 같은 이산
+문제를 풉니다: 같은 복셀 격자, 같은 면 컨덕턴스(S46.4), 같은 접촉 저항 결합(S47.4), 같은 방열 조건(S98.1), 음해 오일러 한 걸음,
+같은 반응 적분과 순서(§163.7 · §163.11 · §163.12). 선형 계는 걸음마다 PCG 대신 한 번 분해한 LU 로 풉니다(f64). 결과 파일
+(`history.csv` · 스냅숏 · `-csv`)의 이름 · 열 · 단위가 같아서, 판정 · 그림 · 임계 온도 · MCP 의 글은 바뀌지 않습니다. 이 엔진이 풀지 않는
+항목(유체 영역, 곡선 물성, 열원, 복사, 응력, 축에 나란하지 않은 격자 등)이 케이스에 있으면 이름을 대고 거절합니다.
+
+어느 장치로 풀지는 `device` 로 정합니다: `auto`(기본 — `ofgpu-cht` 실행 파일이 있고 `nvidia-smi` 가 GPU 를 보이면 GPU, 아니면 CPU) ·
+`gpu`(GPU 가 없으면 이름을 대고 거절) · `cpu`. GPU 가 있는 PC 에서 `auto` 는 예전과 똑같이 돕니다. 3-D 결과 JSON 에는 쓴 장치가
+`"device"` 로 남습니다(GPU 이름 또는 `"cpu (numpy/scipy)"`).
+
+```
+python tools/battery/module.py --workdir work --preset ilass_nmc --T0 -30 --engine 3d --device cpu
+python tools/battery/check.py solver --device cpu
+python tools/battery/check.py cpu3d          # CPU 엔진과 GPU 솔버의 셀별 도달 시각 비교 (GPU 가 없으면 CPU 쪽만)
+python tools/battery/cpu3d.py <case.cht.jsonc> -history out.csv   # ofgpu-cht 와 같은 명령 줄
+```
+
+MCP 도구 `verify_solver` · `run_pack` · `run_module` · `find_module_threshold` 는 `device` 매개변수를 받습니다(기본 `auto`).
+
+걸리는 시간(이 PC: 4 스레드 CPU, RTX 5070 Ti 와 비교; `VALIDATION.md` 의 "CPU 3-D engine (BAT-03)"): 1부 검증(`check.py solver`) 약 2 초(GPU 4 초),
+3부 모듈 한 번 5 ~ 20 초(전파) · 약 2 ~ 2.5 분(차단 — 15,000 s 를 끝까지 푼다), 3부 3-D 임계 온도 이분법 약 10 분(GPU 약 9 분),
+2부 팩(5만 4천 칸, 600 s) 약 30 초(GPU 약 16 초). CPU 가 느린 PC 에서는 그만큼 더 걸립니다.
 
 ## 논문 프리셋의 각형 모듈 (`module.py`)
 
@@ -130,7 +158,11 @@ A1 은 ARC 와 맞는 전해질 A_ele = 2.98e9) · `bugryniec2026_nmc` · `bugry
 stack model (`tr0d.py`, the solver's own reaction equations and sub-step order, no GPU), a 3-D 18650 pack generator and runner for
 `ofgpu-cht` (`pack3d.py`), the course pipeline (`tr_pipeline.py`) and an MCP server (`battery_mcp.py`) that exposes it to an AI assistant
 such as Claude Code; `practice/` is the student folder template. Requirements: Python 3.10+, `pip install numpy matplotlib pillow mcp`,
-an NVIDIA GPU for the 3-D part, and `cd rust && cargo build --release --bin ofgpu-cht`. The reaction model is Bugryniec & Brown,
+and for the 3-D part either an NVIDIA GPU with `cd rust && cargo build --release --bin ofgpu-cht`, or `pip install scipy` for the
+CPU engine `cpu3d.py`, which reads the same case directory, solves the same discrete problem (direct LU, f64) and writes the same
+files; a `device` setting (`auto` default, `gpu`, `cpu`; `module.py --device`, `check.py solver --device`, and a `device` parameter
+on the MCP tools `verify_solver`, `run_pack`, `run_module`, `find_module_threshold`) picks it, and `auto` falls back to the CPU when
+no GPU is found. The reaction model is Bugryniec & Brown,
 J. Energy Storage 143 (2026) 119679; a few defaults (heat scale 1.085, radial conductivity 4 W/mK, h 17.70 W/m2K, contact 0.247 W/K)
 are course choices. Nothing here is validated against experiment; the results are model results. `module.py` re-solves the prismatic
 modules of two papers (ILASS-Korea manuscript; Oh et al., PSEP (2026) 110043) from `presets/*.json` (every number with its source) with

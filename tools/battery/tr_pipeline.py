@@ -176,9 +176,10 @@ def find_critical(ws, name, chemistry="NMC", n_cells=6):
     return out
 
 
-def verify_solver(ws, name, chemistry="NMC", ambient_c=25.0, n_cells=6, short_gate=None, soc_limiter=None):
+def verify_solver(ws, name, chemistry="NMC", ambient_c=25.0, n_cells=6, short_gate=None, soc_limiter=None, device="auto"):
     """같은 적층 문제를 3-D 솔버(ofgpu-cht)로 풀어 0-D 계산과 견준다. 셀 하나 = 영역 하나 = 격자 1칸.
-    short_gate = [Tg, w] (K) 와 soc_limiter = S0 를 주면 두 계산 모두 PSEP 의 보정(SPEC-LIT §163.12)을 켠다."""
+    short_gate = [Tg, w] (K) 와 soc_limiter = S0 를 주면 두 계산 모두 PSEP 의 보정(SPEC-LIT §163.12)을 켠다.
+    device = "auto" | "gpu" | "cpu" — 3-D 를 풀 장치 (pack3d.solver_command). GPU 가 없으면 auto 는 CPU 엔진을 쓴다."""
     d = case_dir(ws, name); chem = chem_of(chemistry); T0 = check_temp(ambient_c); n = int(n_cells)
     gate = tuple(short_gate) if short_gate is not None else None
     opt = {} if gate is None and soc_limiter is None else dict(gate=gate, soc_limiter=soc_limiter)
@@ -186,8 +187,11 @@ def verify_solver(ws, name, chemistry="NMC", ambient_c=25.0, n_cells=6, short_ga
     end = (o["t_complete_s"] + 300.0) if o["t_complete_s"] else 3000.0
     end = math.ceil(end / 100.0) * 100.0
     path, meta = pack3d.write_stack_case(d, chem, T0, n_cells=n, end_time=end, name="stack", **opt)
-    r = pack3d.run_solver(path)
-    s = pack3d.summarize(path)
+    try:
+        r = pack3d.run_solver(path, device=device)
+    except (ValueError, RuntimeError) as e:
+        raise Stop(str(e))
+    s = pack3d.summarize(path, device=r["device"])
     th, names, Tm, Tx, Q, soc = pack3d.read_history(d / "stack.history.csv")
     a, b = o["t_reach_s"], [s["t_reach_s"][k] for k in names]
     same = all((x is None) == (y is None) for x, y in zip(a, b))
@@ -207,7 +211,7 @@ def verify_solver(ws, name, chemistry="NMC", ambient_c=25.0, n_cells=6, short_ga
     out = dict(kind="verify", case=name, chemistry=chem, ambient_c=T0, n_cells=n, t_reach_0d_s=a, t_reach_cfd_s=b,
                t_complete_0d_s=o["t_complete_s"], t_complete_cfd_s=s["t_complete_s"], same_cells=same,
                max_diff_s=max(diffs) if diffs else None, peak_0d_C=o["T_max_C"], peak_cfd_C=[s["peak_mean_C"][k] for k in names],
-               dt=0.5, seconds=r["wall_s"], gpu=r["gpu"], figure=f"cases/{name}/verify.png", **opt)
+               dt=0.5, seconds=r["wall_s"], gpu=r["gpu"], device=r["device"], figure=f"cases/{name}/verify.png", **opt)
     jdump(d / "verify.json", out)
     return out
 
@@ -288,30 +292,34 @@ def set_pack_conditions(ws, name, chemistry="NMC", ambient_c=20.0, end_time_s=No
     return out
 
 
-def pack_command(ws, name):
+def pack_command(ws, name, device="auto"):
     """run_pack 이 띄울 명령. (명령 줄, 작업 폴더, history 경로, 끝 시각, 스냅숏 간격)"""
     d = case_dir(ws, name)
     if not (d / "pack_conditions.json").exists(): raise Stop(f"먼저 set_pack_conditions 로 '{name}' 의 조건을 넣으세요.")
     c = jload(d / "pack_conditions.json")
-    exe, gpu = pack3d.find_solver()
+    try:
+        pre, label, gpu = pack3d.solver_command(device)
+    except (ValueError, RuntimeError) as e:
+        raise Stop(str(e))
     snap = max(2.0, round(c["end_time_s"] / 600.0, 1))        # 스냅숏 간격: 2 초, 긴 해석은 600장이 되게
     if (d / "pack_snap").exists(): shutil.rmtree(d / "pack_snap")
-    cmd = [str(exe), "pack.cht.jsonc", "-history", "pack.history.csv", "-snapshots", "pack_snap", "-snapshotInterval", str(snap)]
+    cmd = pre + ["pack.cht.jsonc", "-history", "pack.history.csv", "-snapshots", "pack_snap", "-snapshotInterval", str(snap)]
     return dict(cmd=cmd, cwd=str(d), history=str(d / "pack.history.csv"), log=str(d / "pack.log"), end_time_s=c["end_time_s"],
-                snapshot_s=snap, gpu=gpu, n=len(jload(d / "pack.json")["regions"]))
+                snapshot_s=snap, gpu=gpu, device=label, n=len(jload(d / "pack.json")["regions"]))
 
 
-def finish_pack(ws, name, seconds, gpu, returncode):
+def finish_pack(ws, name, seconds, gpu, returncode, device=None):
     d = case_dir(ws, name)
     if returncode != 0:
         tail = ""
         try: tail = "".join(open(d / "pack.log", encoding="utf-8", errors="replace").readlines()[-10:])
         except OSError: pass
         raise Stop(f"솔버가 실패했습니다 (exit {returncode}).\n{tail}")
-    s = pack3d.summarize(d / "pack.cht.jsonc")
+    s = pack3d.summarize(d / "pack.cht.jsonc", device=device)
     out = dict(kind="run", case=name, seconds=seconds, gpu=gpu, steps=int(round(s["t_sim_s"] / s["dt"])), t_sim_s=s["t_sim_s"],
                mesh_cells=s["total_cells"], reached=s["reached"], n_cells=s["n_cells"], t_complete_s=s["t_complete_s"],
                energy_released_kJ=s["energy_released_J"] / 1000.0)
+    if device: out["device"] = device
     jdump(d / "pack_run.json", out)
     return out
 
@@ -442,10 +450,10 @@ def _gif(path, ts, maps, xs, ys, vmin, vmax, t_end):
 
 # ------------------------------------------------------------------ 3부: 논문 프리셋의 각형 모듈 (module.py)
 def _module_kw(T0_c=None, G_star=None, h_dis=None, soc0=None, n_cells=None, window_s=None, judge_c=None, trigger_cell=None,
-               trigger_c=None, trigger_rise_k=None, engine=None, kinetics=None, cell_size_mm=None, dt=None):
+               trigger_c=None, trigger_rise_k=None, engine=None, kinetics=None, cell_size_mm=None, dt=None, device=None):
     return dict(T0_C=T0_c, G_star=G_star, h_dis=h_dis, soc0=soc0, n_cells=n_cells, window_s=window_s, judge_C=judge_c,
                 trigger_cell=trigger_cell, T_trigger_C=trigger_c, trigger_rise_K=trigger_rise_k, engine=engine, kinetics=kinetics,
-                cell_size_mm=cell_size_mm, dt=dt)
+                cell_size_mm=cell_size_mm, dt=dt, device=device)
 
 
 def module_run(ws, name, preset="ilass_nmc", **kw):

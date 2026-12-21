@@ -12,6 +12,7 @@
 ## 준비물
 
 - Windows 10/11 (또는 Linux), **NVIDIA 그래픽 카드** (1부는 그래픽 카드 없이도 됩니다)
+- NVIDIA 그래픽 카드가 없는 PC 에서도 3-D(검증 · 2부 · 3부의 3d)가 CPU 로 됩니다(GPU 보다 느립니다). 이때는 `pip install scipy` 가 필요합니다.
 - Python 3.10 이상과 패키지: `pip install numpy matplotlib pillow mcp`
 - Claude Code: `npm install -g @anthropic-ai/claude-code` (Node.js 20 이상), 처음 실행할 때 로그인
 - 해석 프로그램 `ofgpu-cht`: 저장소에서 `cd rust && cargo build --release --bin ofgpu-cht` (자세한 것은 `../README.md`)
