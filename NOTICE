@@ -103,7 +103,7 @@ itoa                     1.0.18     MIT OR Apache-2.0
 jsonc-parser             0.33.1     MIT
 libloading               0.9.0      ISC
 memchr                   2.8.3      Unlicense OR MIT
-ofgpu                    2.1.0      see ../LICENSE
+ofgpu                    2.2.0      see ../LICENSE
 proc-macro2              1.0.107    MIT OR Apache-2.0
 quote                    1.0.47     MIT OR Apache-2.0
 ref-cast                 1.0.27     MIT OR Apache-2.0

@@ -3,23 +3,157 @@
 All notable changes to meteor-cfd (`ofgpu`). The project is source-available under the
 Prosperity Public License 3.0.0; see `LICENSE` and `LICENSING.md`.
 
-## Unreleased
+## 2.2.0 — 2026-12-21
+
+Two merges on top of 2.1.0. PR #5 (c52b8cb) brings BAT-03: the course's 3-D thermal-runaway runs also run
+on a CPU, so the whole course works on a PC without an NVIDIA GPU. PR #4 (3d32186) brings ten reviewed units
+of Tranche 20 and the D17 clean-up, each of which makes a solver refuse by name a setting it used to drop, or
+run wrongly, without a word - or honour one it ignored. The release commit changes only the version and this
+file.
+
+Measured on those commits' trees, one NVIDIA GeForce RTX 5070 Ti (sm_120, f64) and its 4-thread CPU, as the
+BAT-03 commit message and `tools/battery/VALIDATION.md` ("CPU 3-D engine (BAT-03)") record. Each row is the
+same case directory run with `--device gpu` and `--device cpu` (6 mm voxels, dt 0.5 s); the card was shared
+with other jobs, so the walls are indicative:
+
+| check | result, GPU against CPU |
+|---|---|
+| six-cell NMC stack at +25 °C (`check.py cpu3d`) | 200 °C crossings 0.5, 245, 448.5, 636, 805, 957 s on both; max \|ΔT_mean\| 0.007 K; 4.5 s / 1.7 s |
+| `ilass_nmc`, −30 °C, G* 1 | propagated on both, crossings 0.5, 347, 672, 997, 1321.5, 1645 s equal, peaks within 0.0003 K; max \|ΔT_mean\| 0.638 K at one sample, the step cell 5 runs away (below); 33.3 s / 19.2 s |
+| `ilass_nmc`, −30 °C, G* 0.35 | arrested on both; max \|ΔT\| 0.0004 K over 30,001 samples; 94.7 s / 144.2 s |
+| `psep_I1`, −30 °C | propagated on both, crossings 0.5, 206, 392.5, 578 s equal; max \|ΔT\| 0.0008 K; 8.1 s / 5.1 s |
+| `find_module_threshold`, 3-D, `ilass_nmc`, 3 cells, window 1,000 s | the same 10 runs and verdicts; T_cr −95.39 °C on both; 57.0 s / 26.6 s |
+| 18650 pack, 2 × 10 aligned NMC at +20 °C, 54,400 cells | 20 of 20 on both, all 20 crossings equal (last 285.0 s); max \|ΔT_mean\| 0.016 K; 15.8 s / 31.7 s |
+| full 3-D bisection, `ilass_nmc`, six cells, −120 / +20 °C, tol 0.5 K, 15,000 s window | the same 11 runs; T_cr −112.89 °C on both; 533 s / 624 s |
+| a two-region 3 × 2 × 2 block case (cell kinetics with the gate and the limiter, contact resistance, fixedValue, fixedFluxTemperature and externalConvection faces) at numerics tolerance 1e-14 | `-csv`, history and every snapshot **byte-identical** to `ofgpu-cht`'s |
+| a GPU user's runs (`auto` on the RTX 5070 Ti), BAT-03 against the tree before it | `diff -r` shows only the added `device` keys, wall-time fields and the new `3-D device:` stderr line |
+
+The one 0.638 K sample was traced to the GPU's linear-solver tolerance, not the discretisation: the same case
+directory run on the GPU at tolerance 1e-13 in place of the written 1e-9 gives a history equal to the CPU
+engine's at every printed digit (2,801 time levels × 11 regions), and the GPU at 1e-9 against the GPU at
+1e-13 shows the same 0.638 K.
 
 ### Added
 
 **3-D thermal runaway on a CPU** (BAT-03). `tools/battery/cpu3d.py` solves the same discrete problem as
 `ofgpu-cht` for the cases the course tools write - the same voxel mesh, face conductances (SPEC-LIT §46.4),
-contact coupling (§47.4), boundary rows (§98.1), implicit-Euler step and §163's reaction split - with one
-sparse LU factorisation (numpy and scipy, f64), takes the same command line and writes the same history,
-snapshot and field files, and refuses by name every case item it does not solve. A `device` setting (`auto`
-by default, `gpu`, `cpu`) picks the engine: `module.py --device`, `check.py solver --device`, and a `device`
-parameter on the MCP tools `verify_solver`, `run_pack`, `run_module` and `find_module_threshold`; `auto` takes
-the GPU when `ofgpu-cht` and an NVIDIA GPU are found, as before, and the CPU otherwise. Every 3-D result
-records the device it ran on. `check.py cpu3d` solves the six-cell stack on both and compares. Against the
-GPU on the same case directories: the six-cell NMC stack at +25 °C crosses 200 °C at 0.5, 245, 448.5, 636,
-805 and 957 s on both; three `module.py` cases, a short threshold bisection and the 2 × 10 18650 pack give
-the same verdicts, the same crossing times and peaks within 0.001 K (`tools/battery/VALIDATION.md`, "CPU 3-D
-engine (BAT-03)"). scipy is needed only for the CPU engine.
+contact coupling (§47.4), boundary rows (§98.1), implicit-Euler step and §163's reaction split, transcribed
+from `src/cht/reaction.rs` operation for operation - with one sparse LU factorisation per run (numpy and
+scipy, f64; COLAMD ordering, 1.2 s on the 54,400-cell pack), takes the same command line and writes the same
+history, snapshot and field files with the same names, columns and number formats, and refuses by name every
+case item it does not solve ("GPU 의 ofgpu-cht 로 푸세요", exit 1). A `device` setting (`auto` by default,
+`gpu`, `cpu`) picks the engine: `module.py --device`, `check.py solver --device`, and a `device` parameter on
+the MCP tools `verify_solver`, `run_pack`, `run_module` and `find_module_threshold` (still nine tools).
+`auto` takes the GPU when `ofgpu-cht` is found and `nvidia-smi` names an NVIDIA GPU, as before, and the CPU
+otherwise; `gpu` without either is refused, naming why. Every 3-D run prints `3-D device: <label>` and
+records `device` in its summary JSON. `check.py cpu3d` solves the six-cell stack on both and compares (the
+CPU half alone when no GPU is found). scipy is imported only when the CPU engine runs; without it the tools
+say `pip install scipy`.
+
+### Changed: settings refused by name, or honoured
+
+Every new refusal names the setting, the reason with its SPEC-LIT section and the alternative. Under
+`-permissive` each keeps the run every earlier version made, with one warning - except the CUDA-graph
+refusals (R-G1, R-S1, R-S2), hard errors, because those runs failed anyway. The numbers below are each unit's
+own measurements, as its commit message records them.
+
+- **ofgpu-plume honours `writePrecision`** on k, epsilon, T and nut (T20-PLM-02, d8ffbce). It wrote 6
+  significant digits whatever `controlDict` said: at `writePrecision 17` it wrote 0.0143789 where the field
+  held 0.014378895767619925. phi stays at 17 digits. `writeFormat binary` and a compressing `writeCompression`,
+  which ran as ASCII and uncompressed without a word, are refused by name, as is an unreadable
+  `writePrecision`.
+- **Texts corrected** (D17-U13, f471771): the relaxation and two automesher refusals lose their stray space
+  runs, ofgpu-plume's coefficient lines cite §40/§41 as ofgpu-k-epsilon's do and its `-graph` banners name the
+  case's model, the chemistry refusals carry one SPEC-LIT tag, and the CAD writer's model refusal names the
+  commit its registry quote is pinned to. No answer moves.
+- **A pressure reference that would move a pinned pressure's level** (`pRefCell`, `pRefValue`, `pRefPoint`)
+  is refused in ofgpu-buoyant, ofgpu-lowmach and ofgpu-vof (D17-U01a, 22bd03e). Each was dropped: with
+  `pRefCell 3; pRefValue 1e5;` the three drivers wrote output byte-identical to the case without them. In
+  ofgpu-vof every stated `pRefValue` is refused, 0 included, because p in the reference cell is rho g·x
+  there (§20.5).
+- **k, epsilon and omega wall functions named on nut** (`kqRWallFunction`, `epsilonWallFunction`,
+  `omegaWallFunction`, `kLowReWallFunction`), and a k-based nut wall under an SA-background hybrid such as
+  SpalartAllmarasDDES, are refused (D17-U01b, 5034f94). Each ran without a warning, and its k, epsilon and
+  nut differed from the `nutkWallFunction` run's.
+- **An empty patch on a direction more than one cell thick** is refused by every solver loader on the polyMesh
+  routes (D17-U12, d196ed7): it contributes nothing to any surface integral, so the Gauss gradient of a uniform
+  field was ±phi/dz in the first and last layers. ofgpu-compressible's JSONC route now honours
+  `physics.fluid.Prt`, refuses a second Pr and a `PrtModel` it does not run, and prints that `nu` and `TRef`
+  are unused.
+- **ofgpu-lowmach** (D17-U03, 35cfa7b): a steadyState case run with `-endTime` runs one time scheme for every
+  equation (the turbulence model was built on the case's steady scheme); an open transient run on a mesh with
+  no pressure boundary is refused when something adds heat or mass - the heater, chemistry or dust here, and
+  (T18-CHEM-02, 692da5b) a T boundary that exchanges heat, a radiation block, parcels, `species.sources` or a
+  thermostat - because the open constraint discards the mean source every step (§25.2); run `-sealed` or give
+  p a fixedValue patch. T18-CHEM-02 also refuses, in every mode, a pinned mesh whose velocity conditions
+  prescribe a net boundary flux or leave a patch's flux open (R-O2), which `-sealed` cannot fix. The reacting
+  route reserves the output names G, qr and phi as the mixture route does.
+- **A thermostat in a species, chemistry or dust case** is refused (T20-THM-01, 4b5d6e8): its gain is one
+  gas's rho(T_target) cp while those routes' energy equation carries another rho cp, so a stated 20 ms
+  relaxed in 16.3 ms (30 % NH3), 21.8 ms (the same with `species.cp`), 21.2 ms (the reacting route) and
+  30.0 ms (`dust.cp` 1500) against 19.9 ms for the gas alone. A rough nut name on a topology patch (empty,
+  symmetry, cyclic, wedge, processor) no longer needs `Ks`.
+- **ofgpu-buoyant `-graph`** with a captured solve on PCG, DIC or (on p) GAMG is refused before the run
+  (T20-BUO-01a, 4d8c620). Those solvers check the matrix with a device-to-host copy that a CUDA graph cannot
+  record, so the run used to write its five warm-up steps and then fail at the capture with a generic text.
+  `solver::solve` and the pressure backend now refuse those settings by name inside any capture (R-S1,
+  R-S2); PBiCGStab with DILU captures and replays byte-identical to the per-launch run.
+- **ofgpu-buoyant `residualControl`** (T20-BUO-01b, fc89803) tests each key under the name of the field the
+  run reports: steady U, Ux, Uy, Uz, p, T and the model's own fields (nuTilda under SpalartAllmaras),
+  transient U, Ux, Uy, Uz and p. Under SpalartAllmaras `nuTilda 0.1` never stopped a run (300 units) and
+  `k 0.1` stopped it on nu~'s residual; a laminar `k 0.1` "converged" at unit 2 on a k of zero. A key naming
+  a field the run does not test is refused (R-RC1, R-RC2), and so is any control with `-fixedIters`, which
+  used to be kept out of the solve while the run printed it (R-FX).
+
+### What moves for an existing case
+
+- An ofgpu-plume case that states a `writePrecision` other than 6 writes k, epsilon, T and nut at that
+  precision.
+- An ofgpu-buoyant run under SpalartAllmaras with `residualControl nuTilda` stops when it is met (at unit 20
+  for 0.1 on the generated 8³ plume); `Ux`, `Uy`, `Uz` keys are now tested on a steady run; under
+  SpalartAllmaras an OpenFOAM-template key such as `"(U|k|epsilon)"` is met on U alone, where nu~ also had to
+  pass.
+- ofgpu-buoyant `-graph` on every shipped buoyant case (p on PBiCGStab + DIC) stops before the run with R-G1,
+  where it failed at the capture after writing the warm-up steps; set p's preconditioner to DILU.
+- `cases/dust/rembeVented.jsonc` states the fluid Pr 0.71, the value every run of it used; nothing of its run
+  moves.
+- No other shipped case, documented command or test fixture meets a new refusal: each unit swept the tree
+  (no shipped case states a pressure reference, a thermostat beside species or dust, or a k/epsilon/omega wall
+  name on nut; no shipped JSONC case meets R-O2 transient or steady; no polyMesh is shipped under `cases/`).
+
+### Known limits, named
+
+- **The CPU engine solves what the course writes, nothing more:** solid conduction on axis-aligned hexahedral
+  voxels (an ascii polyMesh or a region's block), fixedValue, zeroGradient, fixedFluxTemperature and
+  externalConvection faces, contact resistances and the §163 reaction. A fluid region, a property curve, a
+  volumetric source, radiation, a non-hexahedral or binary mesh, a reaction on a steady run and `$schema` are
+  refused by name; use `ofgpu-cht`. Its time and memory beyond the 54,400-cell pack were not measured; on the
+  release machine it is faster than the GPU on the module meshes and about half as fast on the pack.
+- **scipy is needed for the CPU 3-D engine only** (`pip install scipy`); the 0-D tools and the GPU path do not
+  import it.
+- **`auto` picks the GPU only when `nvidia-smi` names one**, so a GPU PC without `nvidia-smi` on PATH runs the
+  CPU engine under `auto`; the `3-D device:` line shows which ran.
+- **At a runaway step the GPU at the cases' written tolerance 1e-9 is up to 0.64 K from an exact solve**
+  (above); a tighter tolerance would change the cases the tools write, and was left to the user.
+- Cell kinetics on the CPU engine is checked on the block case only, not through `module.py --kinetics cell`.
+- ofgpu-buoyant still prints SpalartAllmaras's single residual under the labels k and epsilon, and laminar
+  and algebraic-LES runs print zero columns there (docs/17 C230, the label half); a T or turbulence key still
+  blocks the PIMPLE outer correctors' early exit in a steady run (C234). R-G1 does not check a transition
+  model's gamma and ReThetat solver entries.
+- The empty-patch check does not run in ofgpu-cht or ofgpu-datacentre, which read their own case formats.
+- The prebuilt binaries link the Microsoft Visual C++ runtime (`VCRUNTIME140.dll`) dynamically and the zips do
+  not bundle it; a PC without the Visual C++ 2015–2022 Redistributable (x64) needs it installed. The sm_86
+  binaries were built but not run before release: the release machine has only an sm_120 card. Only NVIDIA
+  driver 610.88 was tested.
+- Every limit the 2.1.0 entry names still holds; in particular the 3-D module threshold is about 50 K colder
+  than the papers' one-node model and is not a prediction - on either engine.
+
+### Provenance
+
+No GPL-, LGPL- or AGPL-licensed source was consulted. No source file was added under `rust/`, so `NOTICE` and
+`PROVENANCE.md` still count 591. `tools/battery/cpu3d.py` transcribes this repository's own Rust and CUDA
+(`src/cht.rs`, `src/cht/reaction.rs`, `src/cht/ambient.rs`, `cuda/cht.cu`) and imports only numpy, scipy
+(BSD-3-Clause) and the standard library.
 
 ## 2.1.0 — 2026-12-21
 
