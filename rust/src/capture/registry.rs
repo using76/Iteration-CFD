@@ -217,6 +217,19 @@ pub const REGISTRY: &[(&str, Stance)] = &[
         Stance::Gate("the_solid_side_iteration_replays_bitwise"),
     ),
     (
+        "src/cht/reaction.rs",
+        Stance::Refused(
+            "the thermal-runaway source (SPEC-LIT 163.7) is host arithmetic \
+             at the head of a transient conduction step: the step's start \
+             temperature is DOWNLOADED, every reacting cell (or, under \
+             regionMean, its region) is integrated adiabatically on the host \
+             with a data-dependent sub-step count, and the heat goes back as \
+             the solid's source, between two corrections and never inside a \
+             captured region. Its `advance` launches no kernel. Alternative: \
+             the sub-stepped integration as a device kernel; not implemented",
+        ),
+    ),
+    (
         "src/compressible/mod.rs",
         Stance::Refused(
             "`Compressible::step` is the outer loop of SPEC-LIT 125.3, and its \

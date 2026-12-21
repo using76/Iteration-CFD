@@ -36441,7 +36441,7 @@ eight-decade solves). Its probe `gate_95a_probe_how_far_eight_decades_lands_from
 `#[cfg(not(feature = "single"))]` and a plain `#[ignore]` measurement, and moves neither count.
 
 Every other test in the failed and did-not-finish columns now carries
-`#[cfg_attr(feature = "single", ignore = "fails at f32: SPEC-LIT 112.3")]`: **255** library
+`#[cfg_attr(feature = "single", ignore = "fails at f32: SPEC-LIT 112.3")]`: **256** library
 tests and **9** binary tests. (F32-17 left 191; the 192nd is CHR-24's `io::case_rad::tests::field_file_lowers_and_refuses`, first compiled under single at lane M's W10 merge with main: it asserts the read emissivity 0.8 exactly, and the single build's reader gives 0.800000011920929, an exact-value test kept by F32-16's rule. VAL-81 (below) added 62 library and 2 binary tests, failures that no unit had run under the feature before.) So the second invocation of the house command reports
 1577 passed, 0 failed, 442 ignored for the library (1085 s; the 1577th is the counting
 test below) and 259 passed, 13 ignored for the binaries (0 failed unless the schema
@@ -36452,7 +36452,7 @@ does nothing without the feature: the f64 lists and results are the ones above.
 and holds them to the two bold numbers in this paragraph (it is itself one more library
 test, so the f64 build now lists 2020 and passes 2010). The library count was 432 when this
 paragraph was measured; a later section that adds such a test moves the bold number and says so
-where the test is described - §109.3 added six, §109.5 four, §109.6 four, §109.8 one, §95.11 four, §98 seven, §100 fifteen, §98.8 two, §100.12 seven, §100.13 three, §120.1 one, F32-16 (below) took 186 away, F32-17 (below) took 112 more, VAL-81 (below) added 62, and §20.7 (T20-VOF-04) one (Gate 87-W's fixture with the transported `T`, `the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does`, the attribute Gate 87-W's own test carries for VAL-81, on the same fixture; not run under `single`); the merge of lane G's W8 into lane M (2026-10-19) was recounted by this test and moved neither number, because F32-15 (§118.15) runs its four tests as `tests/f32_unfinished.rs` and changes no attribute. The binary count was 13 when this paragraph was measured; §105.16 added one (Gate
+where the test is described - §109.3 added six, §109.5 four, §109.6 four, §109.8 one, §95.11 four, §98 seven, §100 fifteen, §98.8 two, §100.12 seven, §100.13 three, §120.1 one, F32-16 (below) took 186 away, F32-17 (below) took 112 more, VAL-81 (below) added 62, §20.7 (T20-VOF-04) one (Gate 87-W's fixture with the transported `T`, `the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does`, the attribute Gate 87-W's own test carries for VAL-81, on the same fixture; not run under `single`), and §163.9 (BAT-01) one (`io::case_cht::tests::thermal_runaway::an_insulated_pair_gains_exactly_the_heat_its_reactions_release`: over 1200 steps the two cells' f32 temperatures keep 1.151288e6 J of the 1.151322e6 J their reactions released, relative 2.96e-5 against `roundoff_tol`'s 1e-5 cap; the step powers summed in f64 give 1.151322e6 J, 2.9e-7 from the run's f32 total, so the loss is the field's and not the ledger's); the merge of lane G's W8 into lane M (2026-10-19) was recounted by this test and moved neither number, because F32-15 (§118.15) runs its four tests as `tests/f32_unfinished.rs` and changes no attribute. The binary count was 13 when this paragraph was measured; §105.16 added one (Gate
 105-D's `ofgpu-lowmach` test), §105.17 one (Gate 105-E's), §105.18 one (the `backward`
 stroke's regression test) and §144.3 one (`ofgpu-validate`'s 10:1 cantilever mesh test, which first compiled under
 the feature there: its cubic-cell volume misses its `1e-6` relative bar by the f32 rounding of the points, `1.6e-5`). F32-17 (below) took eleven away and added one (`ofgpu-compressible`'s `every_knob_changes_the_run`). VAL-81 (below) added two (`ofgpu-buoyant`'s `buoyant_s2s_parallel_plates` and `ofgpu-compressible`'s `a_dust_sst_vent_case_hands_over`).
@@ -70325,3 +70325,276 @@ and `diff -r` is empty for zpgPlateSST, plume, the Smagorinsky, WALE and kEqn LE
 (`ofgpu-compressible`), the logs differing only on timing and path lines; no `.cu` file changed (SASS IDENTICAL 58 in f64 and 57 in single).
 
 **Not claimed.** D7's four; a rough LES wall model; the twin and channel numbers as results.
+
+---
+
+## 163. Thermal runaway of a lithium-ion cell as a source on a solid region - four Arrhenius reactions, the internal short circuit, a region's own initial temperature, and the step history
+
+### 163.0 What this section adds, and what it does not
+
+§46's conduction path takes a volumetric source that is a number, a falling curve in `T` or a table in `t`
+(§100.11-§100.12). None of them is a cell in thermal runaway: there the source RISES with temperature - which
+(S100.12) refuses - and depends on how much of each reactant the cell has already spent. This section adds that
+source to a solid region of a transient conduction case, with the progress variables held per thermal cell (or,
+§163.11, once per region), and the three things a propagation study needs beside it: a region that starts at its
+own temperature (the nailed cell), a line per region and time step, and the field at chosen times.
+
+It adds no gas phase, no venting, no flame and no radiation between cells: heat moves between cells by
+conduction through §47's interfaces only. Nothing here launches a kernel; the reaction is host arithmetic
+between two corrections, never inside a captured region.
+
+2026-12-20: this section landed on main (written as §162 on a work branch, renumbered §163 because §162 is the
+subgrid models) together with the course tools in `tools/battery` (`tr0d.py`, `pack3d.py`, `tr_pipeline.py`,
+`battery_mcp.py`), which write its cases and read its history.
+
+### 163.1-163.5 The model
+
+Written from P. J. Bugryniec and S. F. Brown, "Li-ion battery thermal runaway propagation prevention -
+predicting critical parameters considering uncertainty", *J. Energy Storage* 143 (2026) 119679,
+DOI 10.1016/j.est.2025.119679, read in the authors' open accepted manuscript
+(eprints.whiterose.ac.uk/id/eprint/235280), equations (4)-(16) and Tables 1-4. Per kilogram of the region's
+material, with `k_i = A_i exp(-E_i/(R T))` and every reaction of order one:
+
+```
+dc_sei/dt = -k_sei c_sei                                                            (S163.1)
+dc_ne/dt  = -k_ne c_ne exp(-t_sei/t_sei0),      dt_sei/dt = -dc_ne/dt               (S163.2)
+dc_pe/dt  = +k_pe c_pe (1 - c_pe)                                                   (S163.3)
+dc_ele/dt = -k_ele c_ele                                                            (S163.4)
+dSOC/dt   = -k_ec (1 - c_pe) c_ne  [SOC > 0]  +  (dc_pe/dt + dc_ne/dt) SOC          (S163.5)
+
+q = - x_ne H_sei dc_sei/dt - x_ne H_ne dc_ne/dt + x_pe H_pe dc_pe/dt - x_ele H_ele dc_ele/dt
+    - h_ec (1 - eta - gamma) dSOC/dt                                   [W/kg]       (S163.6)
+```
+
+`x_i` is kilograms of reactant per kilogram of the region's material, `H_i` the heat of reaction per kilogram
+of reactant, `h_ec` the cell's electrical energy per kilogram of the region's material, `eta` the fraction of
+it that leaves with the vented gas, and `gamma` the fraction already spent heating THIS cell before t = 0 -
+the paper's nail: it starts the nailed cell at `T_int + gamma H_ec/(C_p M)` and gives it `gamma = 0.51`, every
+other cell `gamma = 0`. SOC stops at 0. The source in the energy equation is `rho q`, W/m^3.
+
+The paper writes the model for a whole 0.72 kg cell with reactant masses in kilograms; dividing its masses
+and `H_ec` by the cell mass gives the entries below, and a region of any size and shape then releases the same
+heat per kilogram. That step is this section's and not the paper's: the paper's cell is one node.
+
+BAT-02 (2026-12-20): with the paper's `H_ec = 3600 C V` = 333,000 J, `C_p` = 1100 J/(kg K) and `M` = 0.72 kg, the
+start above is 25 + 214 = 239 °C at +25 °C. The papers state 179 °C there (Bugryniec & Brown's base case as
+Oh et al., PSEP (2026) 110043, §2.2 quotes it; ILASS and PSEP Table 1), which is `T_int + gamma H_ec/C_p` without
+`M`: 154 K, 122 kJ in the cell. The solver computes neither - the nailed region starts at the case's `initialT`.
+tools/battery computes the 179 °C form (tr0d.py's `T_trig_rise`, and module.py for a preset that fixes no start),
+its ILASS and PSEP presets fix 179 / 112 °C at every store as those papers do, and its VALIDATION.md records the
+difference.
+
+### 163.6 A region's own initial temperature
+
+`regions[i].initialT`, K, replaces `initial.T` on that region: its cells start there, a curve of the region is
+first read there, and a radiating face of the region is first linearised there. A case that states none is
+exactly what it was. It is a pure-conduction entry: the conjugate path (§59) is steady and reads `initial.T`
+alone, so a case with a fluid region that writes one is refused (§163.8 row 8).
+
+### 163.7 The split, and where the heat enters
+
+At the head of time step `n -> n+1` every reacting cell is integrated ADIABATICALLY over `Delta t` from its
+own `T_c^n`:
+
+```
+loop until Delta t is used:
+    k_i at the sub-step's T
+    c_sei -> c_sei exp(-k_sei h)
+    t_sei -> t_sei + min(c_ne, t_sei0 ln(1 + k_ne c_ne h/t_sei0 exp(-t_sei/t_sei0))),  c_ne falls by the same
+    c_pe  -> c_pe e^(k_pe h) / (1 - c_pe + c_pe e^(k_pe h))
+    c_ele -> c_ele exp(-k_ele h)
+    SOC   -> max(0, SOC exp(d c_pe - d c_ne) - k_ec (1 - <c_pe>)(<c_ne>) h)
+    dq = the five heats of (S163.6) from those differences;   T -> T + dq/c
+    a sub-step that would move T by more than maxTemperatureStep is retried with
+    h -> h max(0.1, 0.8 maxTemperatureStep/|dT|);  h doubles after a sub-step that moved T by less than half of it
+                                                                                    (S163.7)
+```
+
+Each variable moves by the closed form of its own equation at the sub-step's frozen temperature (the anode's
+with `c_ne` frozen, the short circuit's drain with the two concentrations at their sub-step means), so no
+reactant is spent twice, and the heat is formed from the DIFFERENCES - what a cell releases over a run is
+what its variables say it spent, to round-off, whatever the step. The step's heat `q_c` then enters the
+conduction step as an explicit source,
+
+```
+S_C,c  +=  rho q_c / Delta t                                                        (S163.8)
+```
+
+added to §100.11's array before the one `correct` of the step (or before every pass of §100.7's outer loop).
+For a constant `rho c` this is the implicit conduction step started from the temperature the reactions left:
+first-order operator splitting, reaction first. `c` is the region's number; a region whose `c` is a curve is
+refused (§163.8 row 5).
+
+**What the split cannot do.** A front can cross at most one cell per step, because a cell ignites from the
+field at the head of its step. On a mesh of spacing `h` the propagation inside a region is therefore bounded
+by `h/Delta t` and, under that bound, depends on `h` as every thin-front calculation on a coarse mesh does.
+`deltaT` and the mesh are the case's, and a study states both.
+
+### 163.8 The case entries and their refusals
+
+```jsonc
+"reactions": {
+  "cell": { "thermalRunaway": {
+      "gasConstant": 1.38e-23,                 // R, in the unit Ea is written per
+      "sei":         { "A": 1.67e13, "Ea": 2.24e-19, "H": 2.570e5, "massFraction": 0.1806, "c0": 0.15 },
+      "anode":       { "A": 1.67e12, "Ea": 2.24e-19, "H": 1.714e6, "massFraction": 0.1806, "c0": 0.75, "tSei0": 0.033 },
+      "cathode":     { "A": 6.67e11, "Ea": 2.03e-19, "H": 3.140e5, "massFraction": 0.4028, "c0": 0.04 },
+      "electrolyte": { "A": 1.00e13, "Ea": 1.75e-19, "H": 7.200e5, "massFraction": 0.25,   "c0": 1.0 },
+      "short":       { "A": 1.67e10, "Ea": 1.40e-19, "energy": 462500.0, "efficiency": 0.12, "soc0": 1.0 },
+      "maxTemperatureStep": 2.0,               // K; absent: 2
+      "kinetics": "cell"                       // or "regionMean" (S163.11); absent: "cell"
+  } }
+},
+"regions": [ { "name": "cell01", "reaction": "cell", "initialT": 452.55, ... } ]
+```
+
+`short.spent` is `gamma`, absent 0. Every other number is the case's and has no default.
+
+| # | what the case wrote | refused, naming |
+|---|---|---|
+| 1 | `reaction` naming no entry of `reactions` | the region's path, the name, and the names that exist |
+| 2 | a `reactions` entry no region names | the entry - a setting the solver would ignore (§13.4.1) |
+| 3 | `reaction` on a steady case | the region's path, and that the progress is integrated in time |
+| 4 | `reaction` on a fluid region | the region's path |
+| 5 | `reaction` on a region whose `c` is a curve in `T` | the region's path, and that the sub-steps divide by one number |
+| 6 | a number that is not positive (`gasConstant`, an `A`, an `Ea`, `tSei0`, `energy`, `maxTemperatureStep`), an `H` below zero, a `massFraction` outside (0, 1], a `c0`, `soc0`, `efficiency` or `spent` outside [0, 1], a cathode `c0` of 0 or 1, `efficiency + spent > 1` | the entry's path |
+| 7 | `initialT` that is not a positive finite number | the region's path and the number |
+| 8 | `initialT` on a case with a fluid region | the region's path |
+| 9 | `kinetics` that is neither `cell` nor `regionMean` | the entry's path and both words |
+
+### 163.9 What the tests hold it to
+
+`src/cht/reaction.rs`, host only: the rate (S163.6) at the paper's initial state and 400 K against the five
+terms written out from Table 2; an adiabatic cell started at 453.15 K spends its SEI, its electrolyte and
+its charge, converts its cathode, leaves under a tenth of its anode (the layer of (S163.2) throttles it, and
+`c_ne + t_sei` is what it was), and its temperature rises by exactly `q/c`, with the short circuit's heat
+equal to `h_ec(1 - eta)` to 1e-9 - the sub-steps' SOC differences telescope - at `Delta t` 5, 0.5 and 0.05 s;
+the time a cell at 380 K takes to cross
+473.15 K agrees across `Delta t` 1, 0.5 and 0.1 s to two steps and its final temperature to 1 K; a cell at
+213.15 K releases under 1 J/kg in an hour; three bad entries are refused by name.
+
+`src/io/case_cht/tests.rs`, `mod thermal_runaway`: the block lowers onto its regions; rows 1-3, 5-7 and 9 of
+§163.8 and an unknown key; two insulated blocks at 400 K and 300 K end at 350 K (§163.6); an insulated pair of
+reacting cells gains exactly `SUM reaction_energy` to 1e-6, and the nailed cell releases everything its entry
+holds but a part - under half - of the anode's heat; the same pair without `reaction` ends more than 100 K cooler (§13.4.1); the observer of §163.10
+sees `steps + 1` states and the powers it is shown sum to the run's energy; a bar beside an 1100 K block
+releases over a hundred times more heat in 20 s with `cell` kinetics than with `regionMean` (S163.11).
+Under `single` the pair's 1e-6 is the one row that does not hold, and that test carries §112.3's f32 attribute
+(BAT-01, 2026-12-20): over 1200 steps the f32 temperatures keep 1.151288e6 J of the 1.151322e6 J released,
+2.96e-5, while the step powers summed in f64 are 2.9e-7 from the run's own total. The 350 K meeting and the
+observer's sum take `precision::roundoff_tol` there, their f64 bars unchanged.
+
+None of this compares a propagation time against a measurement: the paper validates the model against
+Feng et al.'s six-cell experiment, and that comparison is not repeated here.
+
+(BAT-03, 2026-12-21) `tools/battery/cpu3d.py` is a second, independent implementation of the same discrete
+problem on the CPU (numpy/scipy, f64, the conduction faces of §46.4, the contact coupling of §47.4, the
+boundary rows of §98.1, one implicit-Euler step solved by a sparse LU factorised once, and this section's
+reaction split, kinetics and corrections transcribed from `src/cht/reaction.rs`): on the six-cell NMC stack at
++25 °C it crosses 473.15 K at 0.5, 245, 448.5, 636, 805 and 957 s, the GPU's row exactly, with every
+region's peak equal to 0.01 K and `T_mean` within 0.007 K at every step, and its agreement on modules,
+a threshold bisection and the 18650 pack is in `tools/battery/VALIDATION.md` ("CPU 3-D engine (BAT-03)").
+
+### 163.10 The history and the snapshots
+
+`cht::run_case_observed` is `run_case` with an observer called once before the first step and after every
+step with the field, each region's reaction power over the step (W) and its volume-mean SOC. With no observer
+and no reaction nothing is downloaded between steps and the run is `run_case` as it was. `ofgpu-cht` uses it
+for two options on a transient conduction case:
+
+* `-history <out.csv>` - `step,time,region,T_min,T_mean,T_max,reaction_W,soc`, one line per region and time
+  level, flushed every 50 levels so a run that is stopped keeps what it reached.
+* `-snapshots <dir> -snapshotInterval <seconds>` - `cells.csv` (`region,cell,x,y,z,V`) once, then
+  `T_NNNN.f32` (little-endian f32, `cells.csv`'s order) at t = 0 and at the first step at or past every
+  multiple of the interval, and `snapshots.csv` listing them.
+
+Both are refused on a steady case and on a case with a fluid region, which have one state to show. §44's
+`output` intervals stay refused on this driver (§47.14): these two options are the conduction transient's
+clock, and they write no VTU.
+
+### 163.11 `kinetics: regionMean` - one state for a region
+
+The paper's cell is one node: one temperature, one set of progress variables. A region meshed with many cells
+can carry the model two ways, and the case says which:
+
+```
+"cell"        every thermal cell integrates (S163.7) from its own T_c with its own variables
+"regionMean"  the region integrates (S163.7) ONCE from  <T> = SUM_c T_c V_c / SUM_c V_c,  with one set of
+              variables, and every cell of the region receives the same  rho q / Delta t          (S163.11)
+```
+
+They are different models and give different answers wherever a region is not isothermal. With `cell`, the
+part of a cell that touches a burning neighbour ignites by itself and a reaction front crosses the cell; with
+`regionMean` the cell ignites when its MEAN temperature has risen far enough, which is the lumped model's
+criterion on a body that conducts in three dimensions. A region of one thermal cell is the same under both.
+`regionMean` conserves what (S163.7) conserves: the heat handed to the region is `rho q` times its volume.
+
+### 163.12 Two opt-in corrections of the short circuit - a gate and a smooth limiter
+
+`No GPL-licensed source was consulted.` Written from H. Oh, J. T. Kim, D. H. Shin and J. H. Moon, "Cold storage of
+retired lithium-ion modules: what room-temperature calibration can and cannot establish about the threshold that
+stops thermal-runaway propagation", *Process Safety and Environmental Protection* (2026) 110043,
+DOI 10.1016/j.psep.2026.110043, read in its uncorrected proof: §2.2-§2.3, Eqs. (2)-(5) and Table 1. The paper
+publishes no code and none was consulted.
+
+The paper finds two things wrong with (S163.5) as Bugryniec & Brown write it. The short circuit has no activation
+condition, so an intact cell at +25 °C drains its charge and heats at 5.88 W (§2.3) - a separator that has not
+failed shorts nothing. And the hard `[SOC > 0]` is a discontinuity in the right-hand side. It corrects both, and
+a reaction entry of `reactions` may now say so:
+
+```
+dSOC/dt = -g(T) k_ec (1 - c_pe) c_ne L(SOC)  +  (dc_pe/dt + dc_ne/dt) SOC
+
+g(T)   = 1 / (1 + exp(-(T - Tg)/w))                       absent: g = 1           (S163.12)
+L(SOC) = S / (S + S0),   S = max(SOC, 0)                  absent: L = [SOC > 0]
+```
+
+`T` is the temperature the sub-step is taken at - the cell's own, or under `kinetics: regionMean` the region's
+volume mean. `Tg`, `w` and `S0` are the entry's. The heat stays (S163.6) with the corrected `dSOC/dt`. The
+paper gates every cell but the penetrated one: in a case that is the nailed region's own entry, which writes no
+gate. The paper's words are "the state-of-charge rate outside the penetrated cell is multiplied by a logistic gate"
+(§2.3); this section reads that as the depletion term and leaves `(dc_pe/dt + dc_ne/dt) SOC` ungated. With this
+reading tools/battery reproduces the paper's one-node thresholds I-1 and A-1 within 0.15 K (its VALIDATION.md). Table 1 gives `Tg = 130 °C`, `w = 2 K`, `S0 = 1e-3`. Its third change, the "ARC-consistent" electrolyte with
+`A_ele = 2.98e9 1/s`, is a number. `electrolyte.A` already expresses it.
+
+The sub-step of (S163.7) changes in the drain only. The gate multiplies `k_ec` at the sub-step's frozen `T`. With
+the limiter, the SOC update is taken implicit in `S`:
+
+```
+a h = g(T) k_ec (1 - <c_pe>) <c_ne> h          (the means of (S163.7), at the frozen T)
+s_e = SOC exp(d c_pe - d c_ne)
+SOC -> the non-negative root S1 of   S1 (S1 + S0) = s_e (S1 + S0) - a h S1                      (S163.13)
+```
+
+The quadratic has exactly one non-negative root, written in whichever of its two forms has no cancellation. It is
+0 only when `s_e` is, so SOC never goes below 0. The short circuit's heat is `h_ec (1 - eta - gamma)` times the
+sum of the sub-steps' SOC differences. That sum telescopes to `SOC_0 - SOC_end <= SOC_0`, so a cell still releases
+no more than it holds. As `S0 -> 0` the root tends to `max(s_e - a h, 0)`, the hard cut-off's update. The scheme is
+first order in the sub-step (`T` is frozen over it): in the test below each halving of `maxTemperatureStep` from
+4 K to 0.5 K cuts the error by 1.6 to 1.8 times. An entry
+that writes neither key takes the sub-step of (S163.7) operation for operation: the drain's rate constant is
+`k_ec` itself, not `k_ec` times 1.
+
+```jsonc
+"cell": { "thermalRunaway": { ...,
+    "shortCircuitGate": { "temperature": 403.15, "width": 2.0 },   // K, K; absent: no gate
+    "socLimiter": 1.0e-3                                          // S0; absent: the hard cut-off
+} }
+```
+
+| # | what the case wrote | refused, naming |
+|---|---|---|
+| 10 | a `shortCircuitGate/width` that is not a positive finite number | the entry's path and the number |
+| 11 | a `shortCircuitGate/temperature` that is not finite | the entry's path and the number |
+| 12 | a `socLimiter` that is not a positive finite number | the entry's path and the number |
+| 13 | a key inside `shortCircuitGate` other than `temperature` and `width`, or either one missing | the reader, naming the key |
+
+Tests (`src/cht/reaction.rs`, host): the gate is exactly 1/2 at `Tg`, rises through it and is below 1e-22 at
++25 °C for `Tg = 130 °C`. With the four decompositions frozen, the un-gated short at +25 °C releases the paper's
+5.88 W per 0.72 kg cell, and the gated cell releases in an hour no more than the gate times the un-gated rate at
+the hottest temperature it reached. The limited rate has no step at `SOC = 0` (the hard cut-off steps by the
+whole drain), and every root stays in `[0, s_e]`. Gated and limited, a cell from 453.15 K releases exactly what
+its variables say at `Delta t` 5, 0.5 and 0.05 s, with `SOC_end >= 0`. A cell from 390 K, stepped at
+`maxTemperatureStep` 4, 2, 1 and 0.5 K, crosses SOC 1/2 and 473.15 K no farther from the 1/32 K reference at each
+halving. `src/io/case_cht/tests.rs`: both keys lower onto the entry that writes them and not onto another, and rows
+10, 12 and 13 refuse by name. Row 11 is tested on the model: JSON writes no infinity.

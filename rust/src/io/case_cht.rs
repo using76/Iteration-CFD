@@ -81,6 +81,7 @@ use crate::io::polymesh::{build_host_mesh, read_poly_mesh, PolyMeshRaw};
 use crate::mesh::{HostMesh, PatchKind};
 use crate::momentum::BuoyancyForm;
 use crate::properties::{Piece, Property};
+use crate::cht::reaction::{ShortGate, Stage, ThermalRunaway};
 use crate::cht::volumetric::{LoweredSource, SourceLaw, TimeTable};
 use crate::sources::CellSelector;
 use crate::solid::{BondTreatment, Material, NotBuilt};
@@ -121,6 +122,12 @@ pub struct ChtCase {
     /// the solver would ignore, which is the §13.4.1 defect.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buoyancy: Option<ChtBuoyancy>,
+    /// SPEC-LIT §163: named reaction heat models a solid region may carry by
+    /// writing `"reaction": "<name>"`. An entry no region names is refused -
+    /// a setting the solver would ignore (§13.4.1). Empty on every case
+    /// written before §163.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reactions: BTreeMap<String, ChtReaction>,
     pub initial: ChtInitial,
     pub run: ChtRun,
     #[serde(default)]
@@ -193,6 +200,17 @@ pub struct ChtRegion {
     /// whose centroids they hold.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_boxes: Vec<ChtSourceBox>,
+    /// SPEC-LIT §163: the name of one entry of the case's `reactions` - the
+    /// heat this region's own material releases as it reacts, on every cell
+    /// of the region, each cell with its own progress. A solid region of a
+    /// transient case only (§163.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reaction: Option<String>,
+    /// SPEC-LIT §163.6: this region's own uniform initial temperature, K, in
+    /// place of `initial.T` - the cell a nail has already heated. A
+    /// pure-conduction case only (§163.8).
+    #[serde(rename = "initialT", default, skip_serializing_if = "Option::is_none")]
+    pub initial_t: Option<f64>,
     /// One rule per patch. Every patch must appear here or in an
     /// `interfaces` entry; see the module doc.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -387,6 +405,198 @@ pub struct ChtSourceBox {
     /// The closed box the covered cells' centroids fall in - §18's test.
     pub bounds: JsonBounds,
     pub source: ChtSource,
+}
+
+/// SPEC-LIT §163: one named reaction heat model, one key: `{ "thermalRunaway":
+/// .. }`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ChtReaction {
+    /// (S163.1)-(S163.6): four Arrhenius decomposition reactions and the
+    /// internal short circuit of a lithium-ion cell.
+    ThermalRunaway(ChtThermalRunaway),
+}
+
+/// SPEC-LIT (S163.1)-(S163.6) as a case writes it. Every number is the case's;
+/// nothing here has a default but the sub-step limit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ChtThermalRunaway {
+    /// `R` of `k = A exp(-Ea/(R T))`, in the unit `Ea` is written per: the
+    /// Boltzmann constant, J/K, for `Ea` in J per particle; 8.314 J/(mol K)
+    /// for `Ea` in J/mol.
+    pub gas_constant: f64,
+    /// SEI decomposition, (S163.1): `dc/dt = -k c`.
+    pub sei: ChtReactionStage,
+    /// Anode-electrolyte reaction, (S163.2): `dc/dt = -k c exp(-t_sei/tSei0)`,
+    /// `dt_sei/dt = +k c exp(-t_sei/tSei0)`.
+    pub anode: ChtAnodeStage,
+    /// Cathode decomposition, (S163.3): `dc/dt = +k c (1 - c)`.
+    pub cathode: ChtReactionStage,
+    /// Electrolyte decomposition, (S163.4): `dc/dt = -k c`.
+    pub electrolyte: ChtReactionStage,
+    /// The internal short circuit, (S163.5).
+    pub short: ChtShortCircuit,
+    /// The largest temperature change one adiabatic sub-step may make, K
+    /// (S163.7). Absent: 2 K.
+    #[serde(default = "default_max_temperature_step")]
+    pub max_temperature_step: f64,
+    /// (S163.11): `"cell"` - the default - every thermal cell reacts at its
+    /// own temperature with its own progress; `"regionMean"` - the region
+    /// carries ONE set of progress variables, advanced at its volume-mean
+    /// temperature, and its heat is spread evenly over its mass: a lumped
+    /// cell's chemistry on a conducting body. Anything else is refused
+    /// listing both.
+    #[serde(default = "default_kinetics")]
+    pub kinetics: String,
+    /// SPEC-LIT §163.12 (S163.12): the short circuit's drain is multiplied by
+    /// `1/(1 + exp(-(T - temperature)/width))` at the cell's temperature - a
+    /// short that needs the separator to fail first. Absent: no gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_circuit_gate: Option<ChtShortCircuitGate>,
+    /// SPEC-LIT §163.12 (S163.13): `S0` of the smooth limiter `S/(S + S0)`,
+    /// `S = max(SOC, 0)`, that replaces the hard `[SOC > 0]` on the drain.
+    /// Absent: the hard cut-off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soc_limiter: Option<f64>,
+}
+
+/// SPEC-LIT §163.12: the logistic gate on the short circuit's drain.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChtShortCircuitGate {
+    /// `Tg`, K: where the gate is one half.
+    pub temperature: f64,
+    /// `w`, K: the logistic scale, positive.
+    pub width: f64,
+}
+
+fn default_max_temperature_step() -> f64 {
+    2.0
+}
+
+fn default_kinetics() -> String {
+    "cell".to_string()
+}
+
+/// One Arrhenius reaction of §163.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ChtReactionStage {
+    /// Frequency factor, 1/s.
+    #[serde(rename = "A")]
+    pub a: f64,
+    /// Activation energy, in the unit `gasConstant` is written per.
+    #[serde(rename = "Ea")]
+    pub ea: f64,
+    /// Heat of reaction, J per kg of REACTANT.
+    #[serde(rename = "H")]
+    pub h: f64,
+    /// Kilograms of reactant per kilogram of the region's material.
+    pub mass_fraction: f64,
+    /// The progress variable at t = 0, in [0, 1].
+    pub c0: f64,
+}
+
+/// The anode reaction of §163, which also carries the SEI thickness scale.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ChtAnodeStage {
+    #[serde(rename = "A")]
+    pub a: f64,
+    #[serde(rename = "Ea")]
+    pub ea: f64,
+    #[serde(rename = "H")]
+    pub h: f64,
+    pub mass_fraction: f64,
+    pub c0: f64,
+    /// `t_sei,0` of (S163.2), which is also where `t_sei` starts.
+    pub t_sei0: f64,
+}
+
+/// The internal short circuit of (S163.5).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ChtShortCircuit {
+    /// Frequency factor, 1/s.
+    #[serde(rename = "A")]
+    pub a: f64,
+    #[serde(rename = "Ea")]
+    pub ea: f64,
+    /// The cell's electrical energy `h_ec`, J per kg of the region's material.
+    pub energy: f64,
+    /// `eta`: the fraction of `h_ec` that leaves with the vented gas and
+    /// heats nothing.
+    pub efficiency: f64,
+    /// `gamma`: the fraction of `h_ec` already spent raising this cell to its
+    /// `initialT` - the nail's local heating. Absent: 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub spent: f64,
+    /// State of charge at t = 0, in [0, 1].
+    pub soc0: f64,
+}
+
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
+}
+
+impl ChtThermalRunaway {
+    /// The lowered model, validated under `path` (§163.8).
+    pub fn lower(&self, name: &str, path: &str) -> Result<ThermalRunaway> {
+        let stage = |a: f64, ea: f64, h: f64, x: f64, c0: f64, what: &str| -> Result<Stage> {
+            if !(x > 0.0 && x <= 1.0) {
+                return Err(Error::Config(format!(
+                    "{path}/{what}/massFraction = {x} is not in (0, 1] - it is kilograms of \
+                     reactant per kilogram of the region's material (SPEC-LIT 163.8)"
+                )));
+            }
+            Ok(Stage { a, ea, heat: x * h, c0 })
+        };
+        let region_mean = match self.kinetics.as_str() {
+            "cell" => false,
+            "regionMean" => true,
+            other => {
+                return Err(Error::Config(format!(
+                    "{path}/kinetics: \"{other}\" is not one of [cell, regionMean] (SPEC-LIT 163.11)"
+                )))
+            }
+        };
+        let (s, n, p, e, sc) = (&self.sei, &self.anode, &self.cathode, &self.electrolyte, &self.short);
+        for (v, what) in [(sc.efficiency, "efficiency"), (sc.spent, "spent")] {
+            if !(0.0..=1.0).contains(&v) {
+                return Err(Error::Config(format!(
+                    "{path}/short/{what} = {v} is not in [0, 1] (SPEC-LIT 163.8)"
+                )));
+            }
+        }
+        let m = ThermalRunaway {
+            name: name.to_string(),
+            gas_constant: self.gas_constant,
+            sei: stage(s.a, s.ea, s.h, s.mass_fraction, s.c0, "sei")?,
+            anode: stage(n.a, n.ea, n.h, n.mass_fraction, n.c0, "anode")?,
+            t_sei0: n.t_sei0,
+            cathode: stage(p.a, p.ea, p.h, p.mass_fraction, p.c0, "cathode")?,
+            electrolyte: stage(e.a, e.ea, e.h, e.mass_fraction, e.c0, "electrolyte")?,
+            short_a: sc.a,
+            short_ea: sc.ea,
+            short_heat: sc.energy * (1.0 - sc.efficiency - sc.spent),
+            soc0: sc.soc0,
+            max_temperature_step: self.max_temperature_step,
+            region_mean,
+            short_gate: self
+                .short_circuit_gate
+                .map(|g| ShortGate { temperature: g.temperature, width: g.width }),
+            soc_limiter: self.soc_limiter,
+        };
+        if !(sc.energy > 0.0) || !sc.energy.is_finite() {
+            return Err(Error::Config(format!(
+                "{path}/short/energy = {} is not positive (SPEC-LIT 163.8)",
+                sc.energy
+            )));
+        }
+        m.validate(path)?;
+        Ok(m)
+    }
 }
 
 /// §100.1's three curve forms, one key each: `{ "table": .. }`,
@@ -666,9 +876,9 @@ pub struct ChtInterface {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ChtInitial {
-    /// Uniform initial temperature, K. Per-region initial fields are not
-    /// implemented; a case that needs one should say so and be told, rather
-    /// than have this reader guess.
+    /// Uniform initial temperature, K. A region of a pure-conduction case
+    /// may state its own uniform `initialT` instead (SPEC-LIT §163.6); an
+    /// initial FIELD inside a region is not implemented.
     #[serde(rename = "T")]
     pub t: f64,
 }
@@ -1219,6 +1429,12 @@ pub struct LoweredChtCase {
     /// SPEC-LIT §98.7: `Some` exactly when the case names an enclosure.
     pub radiation: Option<LoweredRadiation>,
     pub initial_t: Scalar,
+    /// `[n_regions]` SPEC-LIT §163.6: each region's own initial temperature -
+    /// its `initialT`, or `initial_t` when it states none.
+    pub region_initial_t: Vec<Scalar>,
+    /// `[n_regions]` SPEC-LIT §163: `Some` exactly on a solid region that
+    /// names a `reactions` entry.
+    pub reactions: Vec<Option<ThermalRunaway>>,
     pub steady: bool,
     pub end_time: Scalar,
     pub delta_t: Scalar,
@@ -1335,6 +1551,12 @@ impl ChtCase {
         let mut materials = Vec::new();
         let mut conduction_curves: Vec<Option<ConductionCurves>> = Vec::new();
         let t0 = self.initial.t as Scalar;
+        // SPEC-LIT §163: one entry per region, and which `reactions` entries
+        // some region named.
+        let mut region_initial_t: Vec<Scalar> = Vec::new();
+        let mut reactions: Vec<Option<ThermalRunaway>> = Vec::new();
+        let mut reaction_used: BTreeMap<&str, bool> =
+            self.reactions.keys().map(|k| (k.as_str(), false)).collect();
         let mut fluids: Vec<Option<FluidMaterial>> = Vec::new();
         let mut sources = Vec::new();
         let mut volumetric: Vec<LoweredSource> = Vec::new();
@@ -1370,6 +1592,21 @@ impl ChtCase {
         };
 
         for (i, r) in self.regions.iter().enumerate() {
+            // SPEC-LIT §163.6: this region's own initial temperature is what
+            // every curve of the region is first read at.
+            let t0 = match r.initial_t {
+                None => t0,
+                Some(t) => {
+                    if !(t > 0.0) || !t.is_finite() {
+                        return Err(Error::Config(format!(
+                            "regions/{}/initialT = {t} K is not a positive absolute temperature \
+                             (SPEC-LIT 163.8)",
+                            r.name
+                        )));
+                    }
+                    t as Scalar
+                }
+            };
             let kind = match r.kind.as_str() {
                 "solid" => RegionKind::Solid,
                 "fluid" => RegionKind::Fluid,
@@ -1701,6 +1938,49 @@ impl ChtCase {
             // region's own mesh. `region_names.len()` is this region's index.
             let (source_number, source_terms) =
                 lower_sources(r, region_names.len(), &mesh, t0, self.run.steady)?;
+            // SPEC-LIT §163.8: the region's reaction, by name.
+            let reaction = match &r.reaction {
+                None => None,
+                Some(name) => {
+                    let path = format!("regions/{}/reaction", r.name);
+                    let Some(doc) = self.reactions.get(name) else {
+                        let known: Vec<&str> = self.reactions.keys().map(String::as_str).collect();
+                        return Err(Error::Config(format!(
+                            "{path}: \"{name}\" is not an entry of `reactions`, which holds \
+                             [{}] (SPEC-LIT 163.8)",
+                            known.join(", ")
+                        )));
+                    };
+                    if kind == RegionKind::Fluid {
+                        return Err(Error::Config(format!(
+                            "{path}: a reaction on a fluid region - §163's source is the heat a \
+                             SOLID region's own material releases, and the conjugate path does \
+                             not carry it (SPEC-LIT 163.8)"
+                        )));
+                    }
+                    if self.run.steady {
+                        return Err(Error::Config(format!(
+                            "{path}: a reaction on a steady case - its progress is integrated in \
+                             time and a steady solve has none. Set run.steady to false and give \
+                             endTime/deltaT (SPEC-LIT 163.8)"
+                        )));
+                    }
+                    if curves.as_ref().is_some_and(|c| c.c.is_some()) {
+                        return Err(Error::Config(format!(
+                            "{path}: region '{}' writes its specific heat as a curve in T, and \
+                             the adiabatic sub-steps divide by one number (SPEC-LIT 163.8)",
+                            r.name
+                        )));
+                    }
+                    if let Some(u) = reaction_used.get_mut(name.as_str()) {
+                        *u = true;
+                    }
+                    let ChtReaction::ThermalRunaway(tr) = doc;
+                    Some(tr.lower(name, &format!("reactions/{name}/thermalRunaway"))?)
+                }
+            };
+            region_initial_t.push(t0);
+            reactions.push(reaction);
             region_names.push(r.name.clone());
             kinds.push(kind);
             meshes.push(mesh);
@@ -1725,6 +2005,25 @@ impl ChtCase {
             ));
         }
         let has_fluid = kinds.iter().any(|k| *k == RegionKind::Fluid);
+
+        // SPEC-LIT §163.8: an entry nothing names, and an `initialT` the
+        // conjugate path would not read.
+        if let Some((name, _)) = reaction_used.iter().find(|(_, used)| !**used) {
+            return Err(Error::Config(format!(
+                "reactions/{name}: no region names this entry in its `reaction` - a setting \
+                 the solver would ignore (SPEC-LIT 13.4.1; SPEC-LIT 163.8)"
+            )));
+        }
+        if has_fluid {
+            if let Some(r) = self.regions.iter().find(|r| r.initial_t.is_some()) {
+                return Err(Error::Config(format!(
+                    "regions/{}/initialT: a per-region initial temperature on a case with a \
+                     fluid region - the conjugate path is steady and starts every region at \
+                     initial.T (SPEC-LIT 163.8)",
+                    r.name
+                )));
+            }
+        }
 
         // SPEC-LIT §98.7 rows 11-13: the enclosure, read BEFORE the patch
         // rules - an `s2sWall` that states no emissivity takes its dictionary's.
@@ -2545,6 +2844,8 @@ impl ChtCase {
             patch_bcs,
             radiation,
             initial_t: self.initial.t as Scalar,
+            region_initial_t,
+            reactions,
             steady: self.run.steady,
             end_time,
             delta_t,
