@@ -782,6 +782,9 @@ All-Neumann has a null space (the constant); zero the zero-wavenumber mode.
 
 *(2026-12-20, D17-U01a)* **A stated pressure reference, where the level is the solver's own.** When no boundary fixes the pressure level (`Simple::pressure_is_pinned`, `Vof::pressure_is_pinned`) the engine removes this null space itself: the solved field is held at 0 in cell `reference_cell()` (= 0) after every pressure solve. `pRefCell`, `pRefValue` and `pRefPoint` in `SIMPLE`, `PISO` or `PIMPLE` were read by no driver: with `pRefCell 3; pRefValue 1e5;` the pinned 8 x 8 x 1 cavity in ofgpu-buoyant and ofgpu-lowmach, and the sealed 20 x 30 x 1 dam break in ofgpu-vof, each exited 0 and wrote output byte-identical to the same case without the entries. `io::case::PressureReference::read` now reads the three (the later dictionary wins per entry, `AlgorithmControls::read`'s rule; a present and unreadable entry is `io::contract::unreadable`'s `Error::Config`), and `refuse_unhonoured`, called in ofgpu-buoyant, ofgpu-lowmach and ofgpu-vof once the pinned status is known (after `initialise`, before the first step), refuses by name in a pinned run, in this order, a `pRefCell` other than the reference cell, any `pRefPoint` (no point location is done) and a `pRefValue` other than 0. Where the solved field is `p` (ofgpu-buoyant, ofgpu-lowmach) `pRefCell 0` and `pRefValue 0` state exactly what the solver does and are accepted; where it is `p_rgh` (ofgpu-vof) `p` in that cell is `rho (g . x)` (§20.5), so every stated `pRefValue` is refused, 0 included. In an unpinned run all three are inert by their own definition and accepted. Out of reach: ofgpu-cht and ofgpu-datacentre read only their own JSONC formats, ofgpu-par solves no case pressure, ofgpu-compressible never pins (§124.4), the frozen-flow drivers solve no pressure, and a JSONC case has no such key (`JsonAlgorithm` denies unknown fields), so ofgpu-lowmach's JSONC route finds none. The refusal (R-U2, `unsupported_note`, `Error::Refused`) names `<dict>/<entry>` and the value as read (a number prints as the f64 it parsed, so `1e5` reads `100000`), offers `available: <reference cell>` for `pRefCell`, `available: 0` for a `p` driver's `pRefValue` and no menu otherwise; its note is "this run's {solved} has no fixedValue boundary, so the solver fixes its level itself: {solved} is 0 at cell {reference_cell} after every pressure solve (SPEC-LIT 8.5){vof}; ofgpu does not read a stated pressure reference. Remove the entry, or give {solved} a fixedValue boundary", `{vof}` empty for `p` and ", and p there is rho (g . x) of that cell, not a stated value (SPEC-LIT 20.5)" for `p_rgh`; `-permissive` substitutes "the solver's own level ({solved} = 0 at cell {reference_cell})", today's run. On the cavity its first line is `SIMPLE/pRefCell: "3" is not supported by ofgpu; available: 0`. Measured after: the three pinned legs with the entries are refused with nothing written (ofgpu-buoyant exit 1; ofgpu-lowmach exit 3, `run ended: refused | SIMPLE/pRefCell: "3" is not supported by ofgpu; available: 0 | exit code 3`; ofgpu-vof exit 1 on `PIMPLE/pRefCell`); under `-permissive` each prints two warnings (`pRefCell`, `pRefValue`) and writes output byte-identical to the case without the entries; the open dam break with the entries, whose `p_rgh` is fixed on the atmosphere, runs unchanged. Honouring a stated reference is not done (an opt-in candidate).
 
+*(2026-12-21, T20-GAMG-01)* The cuFFT backend reads none of `solvers/p`, and a run that solves with it prints so
+under its backend line (§141.8.2).
+
 ---
 
 ## 9. Buoyancy
@@ -1455,6 +1458,11 @@ named `every_wired_setting_changes_what_the_run_writes`:
 | `ofgpu-k-epsilon` | `blockgen::write_case(Channel, 16×10×1)` | 11 |
 | `ofgpu-k-omega` | the same, with `RAS { model kOmega; }` | 11 |
 
+*(2026-12-21, T20-PAR-03) `ofgpu-par`'s case mode owes no such pair. It
+honours no setting of a case beyond its mesh and names every other in a
+notice (§138.9). The one flag that steers it, `-backend pcg|pbicgstab`, is
+shown by `par_backend_selects_the_krylov_gate`.*
+
 Each runs the driver's own `parse` + `run` — never a re-derivation of the
 control structs, which is exactly the shortcut that let five instances
 through — and compares every field file written.
@@ -1741,8 +1749,8 @@ that no reader asks for are listed as owed rather than hidden.
 
 | setting | honoured | aliases (same thing) | refused by name | `-permissive` runs | proof |
 |---|---|---|---|---|---|
-| `solvers/<var>/solver` (`src/io/case.rs`, `LinearSolverKind::from_name`) | `PBiCGStab`; `PCG` (symmetric matrices only, checked at solve time, §8.2); `GAMG` on a pressure equation solved by `PbicgstabBackend`, with the sub-entries of §141.7; `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `BiCGStab`, `PBiCCCG`, empty → PBiCGStab; `CG`, `PPCG` → PCG | `GAMG` where no hierarchy is built: every equation outside `PbicgstabBackend` (§141.7), refused by `solver::solve` naming `set_gamg` (§141.5); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `smoothSolver`, `PBiCG`, `PPCR`, anything else; `PCG` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1) | PBiCGStab | `io::case::tests::an_unimplemented_solver_is_an_error_that_names_it`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::gamg_without_a_hierarchy_is_refused_by_name`; `pressure::tests::gamg_on_the_pressure_equation_is_served_with_a_hierarchy_of_its_matrix`; `tests/gamg_case.rs` (§141.7); the `solvers/p/solver` knob of `ofgpu-buoyant`'s pair test; `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, the `solvers/p_rgh/solver` knob of `ofgpu-vof`'s pair test, `tests/vof_gamg.rs` (§20.10) |
-| `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7); `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace; `DIC` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1) | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7); `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, `vof_tests::a_gamg_entry_on_u_is_a_named_error`, `tests/vof_gamg.rs` (§20.10) |
+| `solvers/<var>/solver` (`src/io/case.rs`, `LinearSolverKind::from_name`) | `PBiCGStab`; `PCG` (symmetric matrices only, checked at solve time, §8.2); `GAMG` on a pressure equation solved by `PbicgstabBackend`, with the sub-entries of §141.7; `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`); under the GAMG pressure backend (`ofgpu-buoyant -backend gamg`, or `auto` when it picks GAMG) the stated `PBiCGStab` or `PCG` with the GAMG cycle as its preconditioner (§141.8.2); on the cuFFT and AMGX pressure backends the entry is not read, and the run prints so (N2, N3, §141.8.2) | `BiCGStab`, `PBiCCCG`, empty → PBiCGStab; `CG`, `PPCG` → PCG | `GAMG` where no hierarchy is built: every equation outside `PbicgstabBackend` (§141.7), refused by `solver::solve` naming `set_gamg` (§141.5); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `smoothSolver`, `PBiCG`, `PPCR`, anything else; `PCG` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1); `PCG` on the GAMG backend when its probe finds the system asymmetric or `nPreSweeps != nPostSweeps` (R-GM1, §141.8.2; `-permissive` → PBiCGStab) | PBiCGStab | `io::case::tests::an_unimplemented_solver_is_an_error_that_names_it`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::gamg_without_a_hierarchy_is_refused_by_name`; `pressure::tests::gamg_on_the_pressure_equation_is_served_with_a_hierarchy_of_its_matrix`; `tests/gamg_case.rs` (§141.7); the `solvers/p/solver` knob of `ofgpu-buoyant`'s pair test; `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, the `solvers/p_rgh/solver` knob of `ofgpu-vof`'s pair test, `tests/vof_gamg.rs` (§20.10); `tests/gamg_backend.rs::the_case_s_krylov_solver_runs_with_the_gamg_cycle`, `pressure::gamg::tests::a_pcg_entry_the_cycle_cannot_serve_is_refused_by_name` (§141.8.2) |
+| `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7); `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`); on the GAMG backend an entry naming no GAMG has its preconditioner replaced by the GAMG cycle, printed under the backend line (N1, §141.8.2) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace; `DIC` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1) | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7); `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, `vof_tests::a_gamg_entry_on_u_is_a_named_error`, `tests/vof_gamg.rs` (§20.10); `tests/gamg_backend.rs::the_case_s_krylov_solver_runs_with_the_gamg_cycle`, `pressure::tests::the_backends_say_what_they_run_in_place_of_the_entry` (§141.8.2) |
 | GAMG sub-entries `smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `cacheAgglomeration`, `precision`, `mergeLevels`, `agglomerator` (`src/io/case.rs`, `read_gamg_controls`; JSONC `numerics.solvers[].gamg`, §141.7, §141.12) | `Chebyshev`, `l1Jacobi`, `Jacobi`; whole-number counts (sweeps `>= 0` with a non-zero sum, the other two `>= 1`); a Switch; `precision` `native` or `single` (dictionary route only); `mergeLevels 1` | — | `GaussSeidel`, `DICGaussSeidel`, `symGaussSeidel`, `nonBlockingGaussSeidel`, `DIC`, `DILU`, `FDIC` and anything else as `smoother`; `mergeLevels` other than 1; every `agglomerator`; a malformed count or switch, a `precision` other than `native`/`single` (not downgradable); in JSONC `mergeLevels`/`agglomerator`/`precision` as unknown keys and a `gamg` block on a rule naming no GAMG | Chebyshev; `mergeLevels 1`; the native aggregation | `tests/gamg_case.rs`: `every_gamg_key_reaches_the_solve` (one §13.4.1 pair per key), `unsupported_gamg_values_are_refused_by_name_with_the_alternative`; `tests/amg_single.rs`: `the_gamg_precision_key_reaches_the_solve` (§141.12.1); `io::case_json::tests::a_jsonc_gamg_block_reaches_the_controls_and_its_refusals_name_the_key` |
 | CHT `numerics.solver`, `numerics.preconditioner` (`src/io/case_cht.rs`) | `PCG`, `PBiCGStab`; `DIC`, `DILU`, `diagonal`, `none` | none | `GAMG`, anything else | PCG; DIC | `io::case_cht::tests::a_preconditioner_of_none_lowers_to_none` — `none` lowered to Jacobi, **was silent**; `io::case_cht::tests::two_cases_differing_only_in_the_preconditioner_produce_different_output` |
 | `ddtSchemes/default` (`src/timescheme.rs`, `DdtScheme::parse`) | `steadyState`, `Euler`, `backward`, `CrankNicolson <θ>` with θ in (0, 1], `localEuler`; a `bounded` prefix is accepted and ignored (documented) | `euler`; `LocalEuler`; `CrankNicholson` | `CoEuler`, `SLTS`, bare `bounded` (recognised, not implemented); anything else; per equation: `CrankNicolson` under implicit relaxation, `localEuler`/`CrankNicolson` on `T`, a steady scheme under DES; `CrankNicolson` on the mass-weighted §86 equation, on a decomposed equation, and in a `RasCore` solve with a relaxation factor other than 1 (§13.1); `CrankNicolson` on `U` with a relaxation factor other than 1 at the solve, on a routed or decomposed momentum equation, or on a moving mesh (§13.1); in `ofgpu-vof` everything but `Euler` — an UNPARSEABLE name **was silent** there (folded into Euler) | Euler (OpenFOAM route, `read_fv_schemes`); the JSONC route's `numerics.ddt` refusal is NOT downgradable — a stated asymmetry | `timescheme::tests`; `io::case::tests::ddt_schemes_reaches_the_controls_in_full`; `vof::tests::a_ddt_scheme_that_is_not_euler_is_refused_by_name_even_when_unparseable`; `scalar_transport::tests::crank_nicolson_refusals_name_the_setting`; `momentum::tests::crank_nicolson_on_momentum_refuses_what_it_cannot_weight` |
@@ -1762,6 +1770,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `solvers/p_rgh` GAMG keys in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-07) | `solver GAMG`, `preconditioner GAMG` (of PCG or PBiCGStab), and every §141.7 key (`smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `precision`, `mergeLevels`, `agglomerator`, read and refused by the shared reader exactly as §141.7 states), served by a `GamgBackend` of its own; `cacheAgglomeration` with `GamgBackend`'s meaning (§141.8: on, the aggregation kept and each new matrix re-gathered onto it; off, built at every solve) | `solver` and `smoother` by `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `solvers/p_rgh/solver GAMG` and `solvers/p_rgh/smoother` knobs); `cacheAgglomeration` by `vof::tests::the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves` (15 builds against 1); the others have no pair test here, because they are mapped by the shared reader, whose pairs are `tests/gamg_case.rs`'s (§141.7) | as §141.7; `solvers/U/solver`, `solvers/U/preconditioner`, `solvers/T/solver` and `solvers/T/preconditioner` naming GAMG (`unsupported_note`, naming p_rgh and SPEC-LIT 20.10), which before T20-VOF-07 failed at the first solve with `solve_gamg`'s internal-API message; a `u_solver` or `t_solver` naming GAMG in the library (`Error::Config` from `VofControls::validate` / `VofThermal::validate`) | `U`/`T`: PBiCGStab with the diagonal preconditioner for `solver GAMG`, the diagonal preconditioner for `preconditioner GAMG`, the entry's tolerances kept (`-permissive`) | `vof::tests::{the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name, the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves}`; `vof_tests::{a_gamg_entry_on_u_is_a_named_error, a_two_phase_energy_run_refuses_what_it_cannot_honour}`; `tests/vof_gamg.rs` (the §20.10 gates) |
 | polyMesh `boundary` `type` (`src/mesh.rs`, `PatchKind::from_type`) | `wall`, `empty`, `symmetry`, `cyclic`, `processor`, `patch` | `mappedWall` → wall; `symmetryPlane` → symmetry; `wedge` is its own kind (§119.1); `cyclicAMI`, `cyclicSlip` → cyclic; `processorCyclic` → processor; unknown → generic | none — a mesh's patch type is a fact about the mesh, not a setting; a `cyclicAMI` pair is imprinted into a conformal one by `io::polymesh` first (§120.13) | — | no test of its own: `from_type` is total, and `io::polymesh` refuses a `cyclic` without a `neighbourPatch` |
 | JSONC `motion` block (`src/io/case_json.rs`, `JsonMotion::lower`; §105.12) | `patches[]` rules `fixed`, `slide`, `move` with a `linear` or `sine` law, and `walls`, in `ofgpu-lowmach` on a transient laminar run | none | an unknown key; a law on `fixed`/`slide`; a `move` without one; a sine period that is not positive; a law that moves nothing; in `ofgpu-lowmach` a steady run, `-restartFrom`, `-restartWrite`, `-heaterPower`, `-sealed`, a turbulence model, `sources`, the `output` block, `-output` other than `foam`, a cyclic pair, a wall whose `U` is not a fixed value, a wall whose `U` value is not its law's velocity at `t = 0`, a moving fixed-velocity patch not in `walls`; the whole block in `ofgpu-k-epsilon`, `ofgpu-sample`, `ofgpu-decompose` | NOT downgradable | `io::case_json::tests::{a_motion_block_lowers_to_its_rule_table, a_motion_law_that_moves_nothing_or_has_no_period_is_refused_by_name, the_motion_reader_refuses_a_law_on_a_fixed_patch_and_a_move_without_one}`; `ofgpu-lowmach`'s `the_motion_block_is_refused_by_name_where_it_cannot_be_honoured` and `the_motion_block_changes_what_the_run_writes_and_the_stroke_follows_its_law` |
+| everything a case states, in `ofgpu-par <case>`'s case mode (`src/bin/par.rs`, `unused_case_settings`, `unused_notice` (in `src/bin/common/mod.rs` since T20-PAR-03b), T20-PAR-03, §138.9), and `ofgpu-decompose <case>` (T20-PAR-03b) | the mesh: `constant/polyMesh`; JSONC `mesh` and `patches[]` `match`/`kind`; a static `dynamicMeshDict`; `radiationModel none`. `-backend pcg\|pbicgstab` selects the KRYLOV gate's solver | — | named in one notice on stderr (N1), every run; **was silent** (loaded and dropped, and `-check` claimed a laminar SIMPLE run): every other file directly in `system/` and `constant/`, every file in `0/`, every other JSONC block. Refused by name: `-solve simple -method all` (**was silent**: ran hilbert) or an unknown name (R4) | — (nothing is refused) | `tests/par_driver.rs` `par_case_mode_names_every_setting_it_does_not_use`, `par_backend_selects_the_krylov_gate`, `par_solve_simple_refuses_an_unknown_method_by_name`, `decompose_names_every_setting_it_does_not_use` |
 
 **Owed, and listed so nobody rediscovers them.** (i) `controlDict/writeFormat`, `writeControl`,
 `writeInterval`, `purgeWrite` are read by no driver; the writer is ASCII at `writePrecision`, and
@@ -17023,6 +17032,10 @@ pair here is inverted relative to §13.4.1's usual one, and
 `a_decomposed_run_is_bitwise_the_undecomposed_run` asserts both halves: that
 `n_cut_faces > 0` and every part has a halo for every `P > 1` (so the setting
 cannot be silently inert), and that the field is bit-identical anyway.
+
+*(2026-12-21, T20-PAR-03b) A case given to `ofgpu-decompose` supplies its mesh
+only; every other setting it states is named in one notice on stderr each run
+(§138.9).*
 
 ---
 
@@ -58292,6 +58305,263 @@ device. So nothing here runs over MPI (PAR-06), nothing runs on two devices
 gates the linear algebra of a decomposed solve. It does not yet run a flow
 solver decomposed (PAR-10c, §139).
 
+*(2026-12-21, T20-PAR-03) The case mode reads the case's mesh and nothing else.
+§138.9 lists what it honours and names the rest in one notice on stderr. The row
+gate above runs unchanged and names the case's unused settings on stderr
+(§138.9).*
+
+### 138.9 What the case mode reads, and the complement it names (T20-PAR-03)
+
+ORIGINAL: this project's own driver contract (§13.4), with no external source.
+It defines no equation. No GPL-licensed source was consulted. Written
+2026-12-21. `src/bin/par.rs` (`UnusedGroup`, `stated_entries`,
+`unused_case_settings`, `unused_notice`, `krylov_gates`) is the code and
+`tests/par_driver.rs` its test.
+
+**The defect, measured** (the HEAD binary of 2026-12-20, source-identical to
+`04b1c27`). `ofgpu-par <case>` loaded the case's controls with
+`common::load_case` and dropped them (`let (m, _cc, lowered) = ...`). The gates
+of §138.8 run their own systems with their own controls (`krylov_controls`:
+tolerance 1e-10 in f64, `max_iter` 600, `Diagonal`). Nothing said so:
+
+- **Dictionary route** (a generated 16×16×1 cavity, `-np 2 -method hilbert`).
+  Eight variants, each turning ONE thing, left stdout byte-identical once times
+  were masked: `solvers/p` → `PCG`, `tolerance 1e-03`, `relTol 0.5`,
+  `maxIter 5` (the KRYLOV lines still said "to 1e-10");
+  `relaxationFactors/fields/p` 0.9 with `nNonOrthogonalCorrectors 2` and a
+  `residualControl`; `div(phi,U)` → `Gauss upwind` with `laplacianSchemes`
+  `uncorrected`; `controlDict` `endTime 500`, `deltaT 0.25`; `nu` 1e-2 with
+  `RAS/model kOmegaSST`; `0/U`'s lid 1 → 5 m/s; an added
+  `system/decomposeParDict` (`numberOfSubdomains 4; method scotch;`); and
+  `-backend pcg` and `-backend pbicgstab`. `-sweeps 4` and a 16×17 mesh did
+  move stdout. `-alpha` is honoured in the code; the HALO gate prints only
+  counts, so its value never shows.
+- **JSONC route** (`cases/plume.jsonc` at 28×12×5). Five more settings left
+  stdout identical: `numerics.solvers` `p`, `numerics.relaxation`,
+  `physics.fluid.nu` ×1000, `turbulence.model` `kOmegaSST`, `initial.U`; and
+  `-backend pcg`.
+- **`-check` claimed a laminar SIMPLE run.** Of the 47 shipped cases (every
+  tracked `cases/**/*.jsonc` and six case directories), exactly 18 printed
+  "`ofgpu-par -check: <case> takes the decomposed laminar SIMPLE path (SPEC-LIT
+  139.10)`" and exited 0: the 16 JSONC cases `channelDns180`, `channelDns395`,
+  `channelDns590`, `channelPeriodicFluxLowRe`, `channelPeriodicFluxWF`,
+  `channelPeriodicWF`, `channelThermalWF`, `flatPlateLaminar`,
+  `pipeTurb2358`, `pipeTurb576`, `plume` (kEpsilon, buoyant), `plumeMcCaffrey`,
+  `t3aPlateGamma`, `t3aPlateLM`, `zpgPlateSA`, `zpgPlateSST`, and the
+  directories `cases/channel` and `cases/plumeB`. The generated kEpsilon
+  cavity printed the same sentence. The case mode takes no SIMPLE path at all.
+- **`-check` skipped the run's own value checks.** `-check -np 100000 -method
+  metis` exited 0 with the sentence; the run refuses both.
+- **`-solve simple -method all` ran Hilbert, silently** (`parse_solve` mapped
+  `all` → `hilbert`; `-n 8 -np 2 -method all` and `-method hilbert` printed the
+  same lines, times masked), and `-method metis` was refused only after the
+  serial cavity had run on the device.
+
+**The decisions** (taken by recommendation under the rule of 2026-12-20, that a
+stated setting silently not honoured is a defect):
+
+- **D1. The case mode honours the mesh, and only the mesh.** The gates are
+  §138.8's by design: synthetic systems on the case's geometry, compared bit
+  for bit with the whole mesh. Honouring the case's `solvers/p` would not make
+  the gate solve the case's pressure, and a case's `DIC` is block-local on a
+  rank (§138.6), which would break the bitwise KRYLOV gate.
+- **D2. What counts as stated** - a rule by construction, not a list of file
+  names, so a setting file ofgpu learns to read later is covered with no edit.
+  Dictionary route, in this order: (1) every regular file directly in
+  `system/`, then in `constant/`, each byte-sorted by name, names starting
+  with `.` skipped, subdirectories not entered (`constant/polyMesh` IS the
+  mesh); (2) each file's group carries its stated entries (`stated_entries`:
+  `sub_keys("")` without `FoamFile`, `solvers` replaced by `solvers/<name>`,
+  byte-sorted), or is the bare path when the file does not parse; (3) two
+  statements are honoured trivially and skipped - `constant/dynamicMeshDict`
+  stating no `dynamicFvMesh` or `staticFvMesh`, and
+  `constant/radiationProperties` stating no `radiationModel` or `none` (every
+  other value of either is refused earlier by §139.10); (4) one group `0/`
+  listing every regular file in `<case>/0/`, byte-sorted. JSONC route:
+  `serde_json::to_value(&read_case_jsonc(case)?)`'s top-level keys; `$schema`,
+  `name` and `mesh` are honoured; `physics`, `turbulence`, `patches`,
+  `initial`, `numerics`, `run`, `output`, `sources` are listed in this order
+  when present, then any other key byte-sorted; `patches` is listed with the
+  byte-sorted union of every rule's keys other than `match` and `kind`, and
+  only when that union is not empty. Optional blocks serialise only when
+  stated (`skip_serializing_if`), so presence is statement. The blocks the
+  loader refuses and `motion` never reach the list.
+- **D3. Where, and in what order**, all before any device is opened: (1)
+  `parse`; (2) `refuse_unbuilt_transport`; (3) `refuse_unconverted` (§139.10,
+  unchanged texts and order, `Error::Config`); (4) `common::load_case` (every
+  loader refusal keeps its text and order); (5) `refuse_motion_block`; (6) the
+  `-np` and `-method` value checks, unchanged, now for `-check` too; (7) the
+  notice N1; (8) `-check` prints C1 and returns, or the run opens the device.
+- **D4. `-backend pcg|pbicgstab` is honoured.** It selects the KRYLOV gate's
+  solver (`krylov_gates`): `pcg` runs PCG only, `pbicgstab` PBiCGStab only,
+  and without the flag both run, which is the run before this unit and the
+  default. The kept solver's lines are bit-identical to the no-flag run's.
+  USAGE's "default pbicgstab" was false (both ran) and is corrected, as is the
+  studio registry's default. `fft`, `cufft` and every other value keep
+  §139.10's refusals verbatim.
+- **D5 (ADDENDUM 1). Notice by default.** The case mode NAMES the settings it
+  does not use in one notice per run (N1, the whole list) and refuses nothing
+  new. Basis: the case mode is a mesh-only decomposition gate by design (D1);
+  the rule targets silence, and with C1's true sentence plus a notice printed
+  once on every run nothing is silent; refusing would flip the 18 shipped
+  `-check` runs to exit 1, change §138.8's row gate and refuse every studio
+  launch; and it matches T20-GAMG-01's "stated, inert, now printed". So
+  `ofgpu-par` gains no `-permissive` flag.
+- **D7. `-check` (C1)** runs D3 steps 1-7, then prints one stdout line naming
+  the KRYLOV solvers the run would use and the mesh's cell count. It opens no
+  device.
+- **D8. `-solve simple -method`** accepts `hilbert`, `linear`, `roundrobin`
+  only, checked in `parse_solve` (R4, `Error::Config`), before any device.
+  `-method hilbert` is the former `-method all` run byte for byte;
+  `-bench`'s `-method` check is the precedent. `-solve restart` takes no
+  `-method`, unchanged.
+- **D9. Not changed:** the gates, their systems and controls and every printed
+  gate line; `-solve restart`, `-bench`, `distflow`, every library file and
+  kernel; §139.10's list and its texts, including the closing clause "a
+  decomposed run takes the laminar incompressible SIMPLE path only";
+  `ofgpu-decompose`, which has the same defect (T20-PAR-03b).
+- **D10.** This subsection is the home, because the case mode is §138.8's
+  driver. (D6 of the brief, `-permissive`, was dropped by ADDENDUM 1.)
+
+**C-H, the honoured-entries contract** (T20-PAR-03 + ADDENDUM 1; T18-PAR-01 and
+T18-PAR-02 cite it):
+
+> **C-H (T20-PAR-03 + Addendum 1, SPEC-LIT §138.9).** In every `ofgpu-par` mode,
+> each input's statements are either in that mode's HONOURED set (Table H) or in
+> its complement.
+> - The complement of a case or a file input is named, entry by entry, in ONE
+>   notice (N1). It is printed once per run on stderr, after the mode's refusals
+>   and before any device is opened (`unused_notice`).
+> - The run is otherwise unchanged, and its exit code is the run's.
+> - Command-line values outside a mode's honoured set stay refused by name, as
+>   today (§139.10, §138.8, R4).
+> - A unit that makes a mode honour a statement moves exactly that statement
+>   from the complement to the honoured set of that row, and changes no other
+>   row.
+
+**Table H.**
+
+| mode / input | honoured | complement (named in N1 for an input; refused by name on the command line) |
+|---|---|---|
+| case mode, the case (`ofgpu-par <case>`) | dictionary: `constant/polyMesh/*`; `constant/dynamicMeshDict` with no `dynamicFvMesh` or `staticFvMesh`; `constant/radiationProperties` with no `radiationModel` or `none`. JSONC: `$schema`, `name`, `mesh`, every `patches[]` rule's `match` and `kind` | named in N1: dictionary: every other regular file directly in `system/` and `constant/` (with its stated entries), and every regular file in `0/`. JSONC: `physics`, `turbulence`, `patches` (its per-field keys), `initial`, `numerics`, `run`, `output`, `sources`, and any other block the reader keeps. It comes after §139.10's list and the loader's refusals, which keep their texts and order (D3) |
+| case mode, the command line | `-np`, `-comm threads`, `-method hilbert\|linear\|roundrobin\|all`, `-sweeps`, `-alpha`, `-quiet`, `-check`, `-backend pcg\|pbicgstab` (the KRYLOV gate's solver) | refused by name: `-graph`, `-backend fft\|cufft\|<other>` (§139.10, unchanged); `-comm mpi` and a PMI environment (§138.8) |
+| `-solve simple`, the command line | `-n`, `-np`, `-method hilbert\|linear\|roundrobin`, `-quiet` | refused by name: `-method all` or any other value (R4, at parse) |
+| `-solve simple -fvSolution FILE` (**T18-PAR-02; not in the tree at T20-PAR-03**) | FILE's `solvers/p` entry, the one `io::case::read_solver_controls(.., "p")` resolves | named in N1 with T18-PAR-02's head: every other entry of FILE |
+| `-solve restart`, `-bench strong\|weak` | every flag they parse | none (an unknown option is refused at parse, as today) |
+| `ofgpu-decompose <case>` | as row 1's honoured set | as row 1's complement, named in N1d (T20-PAR-03b) |
+
+**The texts, verbatim.** `{case}` is `args.case.display()`.
+
+- **N1** (stderr, ONE `eprintln!` per run at D3 step 7, under `-quiet` and on
+  `-check` runs too; never changes the exit code) is
+  `format!("{prog}: note: {head} Not used:\n{lines}\n  ({tail})")`, `lines`
+  each `"  " + g.line()` joined by `\n` (`g.line()` is `label (e1, e2, ...)`,
+  or `label` alone when the group has no entries). In the case mode `prog` is
+  `ofgpu-par`, `head` is `{case}: the case mode runs the MAP, HALO, REDUCTION
+  and KRYLOV gates of SPEC-LIT 138.8 on the case's mesh with the gates' own
+  systems and controls, and uses nothing else the case states (SPEC-LIT
+  138.9).` and `tail` is `the gates run the same with or without them;
+  ofgpu-par solves a flow decomposed only in -solve simple, the lid-driven
+  cavity of SPEC-LIT 139.4`. A mesh-only case plus `system/fvSolution`
+  (`solvers { p {...} U {...} } SIMPLE {...}`), `system/decomposeParDict`
+  and `0/U` prints, exactly:
+
+  ```text
+  ofgpu-par: note: <case>: the case mode runs the MAP, HALO, REDUCTION and KRYLOV gates of SPEC-LIT 138.8 on the case's mesh with the gates' own systems and controls, and uses nothing else the case states (SPEC-LIT 138.9). Not used:
+    system/decomposeParDict (method, numberOfSubdomains)
+    system/fvSolution (SIMPLE, solvers/U, solvers/p)
+    0/ (U)
+    (the gates run the same with or without them; ofgpu-par solves a flow decomposed only in -solve simple, the lid-driven cavity of SPEC-LIT 139.4)
+  ```
+
+- **C1** (the `-check` stdout line; `{names}` is `krylov_gates`' labels joined
+  by `, `, `{n}` the mesh's cell count): `ofgpu-par -check: {case}: the case
+  mode runs the MAP, HALO, REDUCTION and KRYLOV ({names}) gates of SPEC-LIT
+  138.8 on this mesh of {n} cells with the gates' own systems; it solves none
+  of the case's equations (SPEC-LIT 138.9)`
+- **R4** (`Error::Config`, `parse_solve`): `-method '{v}': known for -solve
+  simple: hilbert, linear, roundrobin (one partitioner per rank count,
+  SPEC-LIT 139.4)`
+
+**What must hold.** Class D: bytes and counts. `par_driver` went from 5 tests
+to 8.
+
+| test | what it asserts | failing first (the stubs: `unused_case_settings` empty, `krylov_gates` both, `-check`'s old sentence before the value checks, `parse_solve` unchanged) |
+|---|---|---|
+| `par_case_mode_names_every_setting_it_does_not_use` (host; every command `-check`) | (a) the three-file case above: exit 0, stdout C1 (`64 cells`, `PCG, PBiCGStab`), stderr exactly N1; (b) a mesh-only case (the generated cavity minus `system/`, `0/` and every file directly in `constant/`): C1, stderr empty; (c) one file on a fresh mesh-only case, five times (`system/fvSolution`, `system/controlDict`, `system/decomposeParDict`, `constant/momentumTransport`, `0/p`): exit 0, C1, one N1 whose only group line is the file's; (d) a static `dynamicMeshDict` and `radiationModel none`: stderr empty; (e) the generated cavity: one N1 with 6 groups, among them `constant/momentumTransport (RAS, simulationType)`, `constant/physicalProperties (nu, viscosityModel)` and `0/ (T, U, epsilon, k, nuTilda, nut, omega, p)`; (g) the plume at 28×12×5: C1 with `1680 cells`, N1's six groups `physics`, `turbulence`, `patches (T, U, epsilon, k, nut, omega, p)`, `initial`, `numerics`, `run`; (h) `-np 100000` refused naming `only 64 cells`, `-method metis` naming `'metis'`, neither stderr holding a notice | (a) failed: stdout was the old sentence, stderr empty; (b) and (h), measured by hand on the stub binary: the old sentence, and `-check -np 100000` and `-check -method metis` exited 0 |
+| `par_backend_selects_the_krylov_gate` (GPU, both builds; a mesh-only cavity 8×8×1, `-np 2 -method hilbert -quiet`) | no flag: 2 PCG and 2 PBiCGStab PASS lines; `-backend pcg`: 2 PCG, 0 PBiCGStab, its lines equal to the no-flag run's; `-backend pbicgstab` likewise; the verdict `PASS - 1 worlds, 2 rotations`; stderr empty; `-check -backend pcg` and `pbicgstab` print C1 naming that solver alone. Measured f64: PCG `[26, 26]` (whole mesh 26), PBiCGStab `[18, 18]` (18) | the `pcg` run printed 2 PBiCGStab lines |
+| `par_solve_simple_refuses_an_unknown_method_by_name` (host) | `-solve simple -n 4 -np 1 -method all` refused naming `-method 'all'`, `known for -solve simple`, `hilbert, linear, roundrobin`, `139.4`; `-method metis` naming `-method 'metis'` | `all` ran the cavity and exited 0; `metis` was refused only after the serial cavity |
+| `par_threads_gates_pass_on_a_small_plume` (moved) | every stdout assertion unchanged; stderr is exactly one N1 with the six JSONC groups | stderr was empty |
+| `par_check_refuses_every_unconverted_path_by_name` | unchanged: its turned sides are refused before the notice; its base sides exit 0 with the notice on stderr | passed |
+
+**The proof** (BEFORE: HEAD `4203d4f`'s release build; AFTER: this unit's).
+The brief's runner `run_proof_a1.sh` and checker `compare_proof_a1.py` printed
+`PROOF OK`, times and paths masked: B1 (the small plume, `-np 2,3 -method
+hilbert`), B1q (`-np 2 -quiet`) and B2 (a generated 16×16×1 cavity, `-np 2,3
+-method all`), the same commands both sides: stdout identical, BEFORE stderr
+empty, AFTER stderr exactly one N1 with 6 groups; B3/B3n (a mesh-only 16×16×1
+cavity, `-np 2,3,4 -quiet` and `-np 2`) and B5 (`-solve simple -n 16 -np 1,2`,
+`-solve restart -n 8 -np 1,2 -iters 1`): stdout and stderr identical; B4
+(`-backend pcg` and `pbicgstab`): B3n's BEFORE stdout with the other solver's
+7 lines removed (6 gate lines and its "whole mesh" line), stderr empty;
+`-check` on the full cavity: C1 (256 cells, both solvers) and one N1 with 6
+groups, on the mesh-only one: C1 and an empty stderr. `ofgpu-validate -sections
+1-10,13,16` BEFORE against AFTER: `ROWS IDENTICAL 359` (no library file moved).
+
+**The shipped cases** (`ofgpu-par <case> -check` over the 47, stdout and
+stderr apart). Every exit code is unchanged: the 29 refused before (dust,
+chemistry, the gas block, the CHT and dc formats, retired cases, missing
+meshes) are refused with byte-identical lines, because their refusal precedes
+the notice. Exactly the 18 lines above changed: each keeps exit 0, its stdout
+is C1 and its stderr one N1 - 7 groups for `channelDns180`, `channelDns395`,
+`channelDns590`, `channelPeriodicFluxLowRe`, `channelPeriodicFluxWF`,
+`channelPeriodicWF`, `pipeTurb2358`, `pipeTurb576` (`physics`, `turbulence`,
+`patches (...)`, `initial`, `numerics`, `run`, `sources`) and `cases/plumeB`
+(`controlDict`, `fvSchemes`, `fvSolution`, `constant/g`, `momentumTransport`,
+`physicalProperties`, `0/`); 6 for `channelThermalWF`, `plume`,
+`plumeMcCaffrey`, `t3aPlateGamma`, `t3aPlateLM`, `zpgPlateSA`, `zpgPlateSST`
+and `cases/channel` (its `fvSolution` line carries
+`solvers/"(U|k|epsilon|omega|nuTilda|T)"` with the quotes, as `FoamDict`
+keeps them); 5 for `flatPlateLaminar` (no `turbulence`). Every group line
+equals the one the brief derived independently of the Rust code.
+
+**Both builds.** `par_driver` runs 8 tests in f64 and under `--features
+single`, all passing. `par_backend_selects_the_krylov_gate` measured PCG
+`[16, 16]` (whole mesh 16) and PBiCGStab `[12, 12]` (12) under single, whose
+tolerance is 1e-5.
+
+**Not claimed.** `ofgpu-decompose <case>` reads the mesh and drops the
+controls in the same way (T20-PAR-03b). No gate's numerics moved. Nothing here
+runs over MPI or on more than one GPU (deferred by the user). Field files in
+time directories other than `0/` are not listed; `system/decomposeParDict` is
+read by no binary (`-np` and `-method` take the command line).
+
+*(2026-12-21, T20-PAR-03b) `UnusedGroup`, `stated_entries`,
+`unused_case_settings` and `unused_notice` (with their private helpers) now
+live in `src/bin/common/mod.rs`, bodies unchanged, and `ofgpu-par` calls them
+there. `ofgpu-decompose <case>` reads the case's mesh only and names the rest
+by the same rule (Table H's last row): after `load_case_reading` and
+`refuse_motion_block`, and before it opens the device (which it now opens
+after reading the case), it prints one notice N1d on stderr, `prog`
+`ofgpu-decompose`, `head` `{case}: ofgpu-decompose runs the sweep, reduction
+and Krylov gates of SPEC-LIT 71.8, 72.8 and 73.8 on the case's mesh with the
+gates' own systems and controls, and uses nothing else the case states
+(SPEC-LIT 138.9).` and `tail` `the gates run the same with or without them`.
+On the three-file case above it prints, exactly:*
+
+```text
+ofgpu-decompose: note: <case>: ofgpu-decompose runs the sweep, reduction and Krylov gates of SPEC-LIT 71.8, 72.8 and 73.8 on the case's mesh with the gates' own systems and controls, and uses nothing else the case states (SPEC-LIT 138.9). Not used:
+  system/decomposeParDict (method, numberOfSubdomains)
+  system/fvSolution (SIMPLE, solvers/U, solvers/p)
+  0/ (U)
+  (the gates run the same with or without them)
+```
+
+*Its stdout and exit code are unchanged; the reading seam lets the gas block
+through, so a gas case lists `physics` like any other block. Test:
+`tests/par_driver.rs` `decompose_names_every_setting_it_does_not_use` (GPU,
+both builds; `par_driver` 8 → 9 tests).*
+
 ---
 
 ## 139. Distributed flow — the flow solver on a part of a cut mesh
@@ -59678,6 +59948,15 @@ the case takes the decomposed laminar SIMPLE path, and exits: no GPU is
 opened. The JSONC route's blocks (parcels, chemistry, radiation, dust,
 vent, motion) are refused by `common::load_case` itself, exactly as they
 are for the run.
+
+*(2026-12-21, T20-PAR-03) Correction: the case mode never took the
+decomposed SIMPLE path. It runs §138.8's gates on the case's mesh and nothing
+else. Measured in §138.9: eight dictionary settings, five JSONC settings and
+`-backend pcg` left every printed line identical. `-check` now runs every
+check the run makes before it opens a device, prints §138.9's sentence, and
+names the case's unused settings on stderr. In the table above, `-backend
+pbicgstab` and `pcg` select the KRYLOV gate's solver (§138.9); the refusals
+are unchanged.*
 
 **The twins (run 2).** The gate's first misses lived in the face
 INTERPOLATION, not the matrix: on a part a processor face's field value is
@@ -61078,7 +61357,9 @@ builds a fresh one.
 it stands. Any other keeps its `tolerance`, `relTol`, `maxIter`, `minIter` and check interval and
 runs PCG with the GAMG cycle as its preconditioner when the probe finds the system symmetric and
 `nPreSweeps == nPostSweeps` (§141.5's condition for a symmetric cycle), and PBiCGStab with it
-otherwise, under the default settings of §141.7.
+otherwise, under the default settings of §141.7. *(2026-12-21, T20-GAMG-01)* An entry that names no GAMG keeps its
+own solver: the paragraph above replaced a PBiCGStab entry by PCG on a symmetric probe and a PCG entry by PBiCGStab
+otherwise, with no word; §141.8.2 gives the rule, the refusal and the printed line.
 
 **The measurement** (*DESIGN*). Two defaulted methods join the backend trait; the other backends keep
 their defaults, so their behaviour is unchanged. `set_agreement_trial`: the selector turns it on for a
@@ -61098,12 +61379,15 @@ T20-VOF-07) `GamgBackend` also serves `ofgpu-vof`'s `p_rgh`, outside the selecto
 
 | test (`tests/gamg_backend.rs` unless marked) | what | class |
 |---|---|---|
-| `a_regather_on_the_same_aggregation_is_the_fresh_build` | `POI(16)` of (141.5.5), `b = 1`, then the same matrix with its diagonal times 1.5, through one backend (`1e-8`, `relTol 0`): 1 build and 1 re-gather; the answer and the level sizes bit for bit a fresh backend's on the scaled matrix; the controls resolve to PCG with GAMG | P, D |
+| `a_regather_on_the_same_aggregation_is_the_fresh_build` | `POI(16)` of (141.5.5), `b = 1`, then the same matrix with its diagonal times 1.5, through one backend (`1e-8`, `relTol 0`): 1 build and 1 re-gather; the answer and the level sizes bit for bit a fresh backend's on the scaled matrix; the controls resolve to PCG with GAMG (the fixture's entry states PCG since T20-GAMG-01) | P, D |
 | `a_changed_coupling_is_regathered_onto_the_kept_aggregation` | `POI(16)`, then its face coefficients times `1 + x_f/16`: 1 build, 1 re-gather, the level sizes kept, both solves converged to `1e-8`; `cacheAgglomeration no` builds 2; the same matrix twice is 1 build and no re-gather | P, D |
 | `the_selector_measures_gamg_with_its_set_up` | `default_candidates` lists PBiCGStab, GAMG, cuFFT, AMGX; under a loose entry (`1e-3`, `relTol 0.1`) the GAMG row is applicable, timed, agrees to `1e-8` and carries a set-up time | D |
 | `the_backend_flag_takes_five_names_and_nothing_else` (`ofgpu-buoyant`) | `-backend GAMG` (any case) is the GAMG backend; `gamgx` is refused | D |
+| `the_case_s_krylov_solver_runs_with_the_gamg_cycle` (T20-GAMG-01 T-1) | an entry that names no GAMG keeps its solver and takes the GAMG cycle as its preconditioner; on `POI(16)` a `PBiCGStab` + `diagonal` entry solves bit for bit as `PBiCGStab` + `GAMG`, not as `PCG` + `GAMG`, and prints N1 (§141.8.2) | P, D |
+| `pressure::gamg::tests::a_pcg_entry_the_cycle_cannot_serve_is_refused_by_name` (library, T-2) | R-GM1 on an asymmetric probe and on `nPreSweeps 1`, `nPostSweeps 3`; PBiCGStab not refused; `-permissive` → PBiCGStab, warned (§141.8.2) | D |
+| `pressure::tests::the_backends_say_what_they_run_in_place_of_the_entry` (library, T-3) | N1, N2 and N3 verbatim; `PbicgstabBackend` says nothing (§141.8.2) | D |
 
-All three integration tests run in both builds. **Measured** (supervisor's runs, 2026-10-15; one card
+All four integration tests (three before T20-GAMG-01) run in both builds. **Measured** (supervisor's runs, 2026-10-15; one card
 shared with two other lanes, so the times move by up to 2x between runs; the gate is the
 agreement, the times are reported). `POI(16)`, f64 / `single`: the changed coupling takes 10, 10 /
 9, 11 iterations, the diagonal times 1.5 takes 3 / 3, and the selector's GAMG row agrees to 2.6e-15 /
@@ -61128,7 +61412,228 @@ the 1e-8 gate. With the case's own `relTol 0.01` the two runs differ by 1.4e-1 a
 the two solvers stop at different points of an unconverged SIMPLE iteration, which is the stopping
 rule's difference and not the backend's. The comparison ran in the f64 build; the single build's
 drivers were not run (`--features single` builds the library, and the three integration tests run
-there).
+there). *(2026-12-21, T20-GAMG-01)* The runs above (the `plume`/`gb_800000` table, the time loop and the 20-iteration
+comparison) stated `PBiCGStab` + `DIC` and ran PCG + GAMG, so they stand as records of PCG + GAMG; §141.8.2 re-ran the
+20-iteration comparison (`gb_800000` was not re-run).
+
+#### 141.8.2 The case's own solver on the GAMG backend (T20-GAMG-01)
+
+*(2026-12-21, T20-GAMG-01)* `No GPL-licensed source was consulted.` No new literature and no new numerics: PCG
+and PBiCGStab with the GAMG cycle as their preconditioner are §141.5's, gated in §141.5.1 and §141.7.1.
+
+**The defect.** The controls paragraph of §141.8 threw away the Krylov solver a `p` entry names whenever the entry
+names no GAMG. A `PBiCGStab` entry ran PCG + GAMG when the probe found the pressure system symmetric, which it did
+on every `ofgpu-buoyant` case measured (`cases/plumeB` and the generated plume both state `PBiCGStab` + `DIC`). A
+`PCG` entry ran PBiCGStab + GAMG when the probe found the system asymmetric or the cycle had `nPreSweeps !=
+nPostSweeps` (library only: no driver reaches it). Nothing was printed, and the Numerics block still printed the
+entry as written, against §13.4.2. Measured at `6b965dd` and again at `7685cf8` (f64, one card shared) on the
+generated 8³ plume (`ofgpu-generate-mesh plume <dir> 8 8 8`: 512 cells, kEpsilon, gravity on, `p` `PBiCGStab` +
+`DIC`, `tolerance 1e-8`, `relTol 0.01`, `maxIter 1000`), steady `-iters 20 -check 1`, the p iterations of each
+unit, with only the `p` entry's solver and preconditioner changed:
+
+| entry (`solvers/p`) | `-backend gamg`, before | `-backend gamg`, after | `-backend pbicgstab` |
+|---|---|---|---|
+| `PBiCGStab` + `DIC`, `+ diagonal`, `+ DILU` | 3 3 2 3 3 3 3 3 3 3 … | 2 2 1 2 2 2 2 2 2 2 … | 8 9 8 7 7 19 7 21 9 10 … (`DIC`) |
+| `PCG` + `DIC`, `+ diagonal` | 3 3 2 3 3 3 3 3 3 3 … | unchanged | 13 17 13 10 11 28 28 29 14 15 … (`DIC`) |
+| `PCG` + `GAMG` | 3 3 2 3 3 3 3 3 3 3 … | unchanged | the same as `-backend gamg` |
+| `PBiCGStab` + `GAMG` | 2 2 1 2 2 2 2 2 2 2 … | unchanged | the same as `-backend gamg` |
+| `solver GAMG` | 3 3 2 3 4 4 4 5 4 3 … | unchanged | the same as `-backend gamg` |
+
+Before this unit every PBiCGStab entry under `-backend gamg` took PCG + GAMG's sequence, not PBiCGStab + GAMG's,
+and the only backend line was `pressure backend: GAMG   (named on the command line, not measured)`. In the
+transient legs (`-endTime 0.2 -deltaT 0.05`) the last p line was `1.823e-01 (2)` for every PBiCGStab and PCG
+entry and for PCG + GAMG, and `1.824e-01 (1)` for PBiCGStab + GAMG.
+
+**A deterministic oracle.** `-backend auto` solves the boot iteration's matrix, assembled before any p solve and
+so the same for every entry, to `1e-14` from zero with each candidate, so the GAMG row's "agrees to" names the
+method. Before: on the 8³ plume 8.5e-16 for the `PBiCGStab` + `DIC`, `PCG` + `DIC` and `PCG` + `GAMG` entries,
+2.1e-15 for `PBiCGStab` + `GAMG` and 2.6e-15 for `solver GAMG`; on `cases/plumeB` (82,320 cells) 8.0e-15 for
+`PBiCGStab` + `DIC` and 1.2e-14 for `PBiCGStab` + `GAMG`. After: the `PBiCGStab` + `DIC` rows read 2.1e-15 and
+1.2e-14, the other rows unchanged. `auto`'s pick itself is a timing: one binary on one 8³ `PBiCGStab` + `DIC`
+case picked PBiCGStab in one run and GAMG ("1.1x faster than PBiCGStab") in another, so a default run of a
+PBiCGStab case could run PCG + GAMG too.
+
+**`cases/plumeB`, `-iters 5 -check 1 -backend gamg`** (p iterations): `PBiCGStab` + `DIC` 12 10 10 9 8 before and
+4 4 4 4 4 after; `PCG` + `DIC` 7 9 10 9 8; `PCG` + `GAMG` 8 9 9 9 9; `PBiCGStab` + `GAMG` 4 4 4 5 4;
+`-backend pbicgstab` with `PBiCGStab` + `DIC` 43 45 45 41 37.
+
+**The 20-iteration comparison of §141.8, re-run.** `cases/plumeB`, the `p` entry tightened to `tolerance 1e-12;
+relTol 0; maxIter 5000` in every arm (an input), `-iters 20 -check 1 -restartWrite 20`, the largest
+`max|diff| / max|field|` over `U`, `p`, `k`, `epsilon`, `nut`, `T` and `phi` of the restart state, gate 1e-8:
+
+| arm | runs | p iterations (first 5) | largest ratio vs `-backend pbicgstab` |
+|---|---|---|---|
+| `PBiCGStab` + `DIC`, `-backend pbicgstab` | PBiCGStab + DIC | 202 220 222 222 229 | — |
+| `PBiCGStab` + `DIC`, `-backend gamg`, before | PCG + GAMG | 48 50 50 50 50 | 1.177e-11 (`nut`) |
+| `PBiCGStab` + `DIC`, `-backend gamg`, after | PBiCGStab + GAMG | 30 30 33 33 34 | 1.351e-11 (`nut`) |
+| `PCG` + `GAMG`, `-backend gamg` | PCG + GAMG | 48 50 50 50 50 | 1.171e-11 (`nut`) |
+| `PBiCGStab` + `GAMG`, `-backend gamg` | PBiCGStab + GAMG | 30 30 33 33 34 | 1.343e-11 (`nut`) |
+
+Before, the `PBiCGStab` + `DIC` arm sat 7.40e-14 from the `PCG` + `GAMG` arm (the boot iterations differ, then
+the same method) and 9.86e-12 from the `PBiCGStab` + `GAMG` arm; after, 1.64e-13 from the `PBiCGStab` + `GAMG`
+arm and 9.88e-12 from the `PCG` + `GAMG` arm, all 20 of its p iteration counts equal to the `PBiCGStab` + `GAMG`
+arm's (30 30 33 33 34 31 34 32 31 31 32 29 32 31 29 31 30 31 29 29). §141.8's 8.4e-12 of October was PCG + GAMG
+too.
+
+**The GAMG keys beside an entry that names no GAMG.** `smoother l1Jacobi; nPreSweeps 1; nPostSweeps 3;` written
+beside `PBiCGStab` + `DIC` under `-backend gamg` wrote fields byte-identical to the entry without them, with no
+warning: §141.7's reader reads the keys only beside an entry that names GAMG. That stays (the driver's ruling of
+2026-12-20: stated, inert, and now said by N1 below; OpenFOAM likewise reads no GAMG key beside a non-GAMG solver).
+
+**Why no pair of driver runs proves the change bitwise.** `ofgpu-buoyant` runs one SIMPLE iteration with
+`PbicgstabBackend` and the entry as written before it picks the backend, so two entries that resolve to the same
+method start the GAMG loop from different states. The library test T-1 below is the bitwise proof; the driver
+proofs are the oracle, the iteration sequences and the ratios above.
+
+**The rule** (*DESIGN*; decisions taken by recommendation, 2026-12-20):
+
+- D1. An entry that names no GAMG keeps its solver (PBiCGStab or PCG) and every other field, and takes the GAMG
+  cycle as its preconditioner (`GamgBackend::resolve_controls`, which now returns a `Result`). Both combinations
+  exist and are gated (§141.5.1, §141.7.1); refusing PBiCGStab would refuse a setting that can be honoured.
+- D2. `-backend gamg` is a stated setting too (the command line names the GAMG cycle), so it keeps replacing the
+  entry's preconditioner, and the run says so in one line, N1 (§13.4.2). Refusing every non-GAMG preconditioner
+  under `-backend gamg` would refuse every shipped case.
+- D3. A PCG entry the cycle cannot serve is refused by name, R-GM1: the probe finds the system asymmetric (checked
+  first), or `nPreSweeps != nPostSweeps` (§141.5: PCG with an asymmetric cycle is refused by the solve).
+  `-permissive` substitutes PBiCGStab, the resolution this backend made before, with the house warning. Neither
+  condition is reachable from `ofgpu-buoyant` (its probe was symmetric on every case measured, and a non-GAMG
+  entry's GAMG keys are not read, so its cycle is V(2,2)): the refusal is a library contract, tested in the library.
+- D4. An entry that names GAMG (solver or preconditioner) is returned as it stands, so `ofgpu-vof`'s `p_rgh`
+  (§20.10) and every GAMG-naming `ofgpu-buoyant` case are unchanged.
+- D5. The line comes from a defaulted trait method, `PressureBackend::controls_note` (default `None`). `GamgBackend`
+  returns N1 when its entry names no GAMG and it runs the GAMG cycle. `ofgpu-buoyant`'s `pick_backend` prints it,
+  two spaces in, on its own line: under `pressure backend: … (named on the command line, not measured)`, and under
+  the decision table when `auto` chose a backend that returns one. No other driver builds a `GamgBackend` from a
+  non-GAMG entry.
+- D6. `-backend auto`'s GAMG candidate is the same `GamgBackend`, so its trial and, when chosen, its run use the
+  entry's solver. No selection rule changes.
+- D7. `tests/gamg_backend.rs`'s fixture states PCG, so its three tests resolve to PCG + GAMG exactly as before.
+- D8. Not changed: `PbicgstabBackend` and every other backend's solve; the boot iteration; the Numerics block
+  (`print_effective_settings`, a shared printer, which still prints the entry as written; N1 sits above it);
+  §141.7's reader; the selector; every kernel; `fn usage()`.
+
+R-GM1, in `resolve_controls`, for a PCG entry that names no GAMG:
+
+```
+crate::io::contract::unsupported_note(
+    "solvers/p/solver",
+    "PCG",
+    &["PBiCGStab"],
+    &format!("the GAMG backend runs the case's own solver with the GAMG cycle as its preconditioner (SPEC-LIT 141.8.2), and PCG needs a symmetric matrix and a symmetric cycle (SPEC-LIT 8.2, 141.5): {why}"),
+    "PBiCGStab with the GAMG cycle as its preconditioner",
+    LinearSolverKind::PBiCGStab,
+)?
+```
+
+with `{why}` = `the pressure system is not symmetric` when the probe says so, else `nPreSweeps {n_pre} and
+nPostSweeps {n_post} differ`. Strict: `Error::Refused` with `unsupported_note`'s text, whose first line is
+`solvers/p/solver: "PCG" is not supported by ofgpu; available: PBiCGStab`; `setup` calls `resolve_controls` first,
+so a refusal allocates nothing. `-permissive`: one warning (key `solvers/p/solver`) and the solver PBiCGStab.
+
+N1, from `note_for`:
+
+```
+solvers/p runs as {S} + GAMG on the GAMG backend: the GAMG cycle replaces the case's preconditioner {P} and runs on {G}{X}; the tolerance, relTol and maxIter are the case's (SPEC-LIT 141.8.2)
+```
+
+`{S}` is the solver run, `{P}` the entry's preconditioner. `{X}` is empty when the run keeps the entry's solver,
+else `; -permissive replaced the case's solver {CS}` with `{CS}` the entry's solver. `{G}` is `its default
+settings (a GAMG key is read only beside an entry that names GAMG, SPEC-LIT 141.7)` when the GAMG settings are
+`GamgControls::default()`, else `the GAMG settings the controls carry`. `None` for an entry that names GAMG, and
+before `setup`. On the shipped plume it reads `solvers/p runs as PBiCGStab + GAMG on the GAMG backend: the GAMG
+cycle replaces the case's preconditioner DIC and runs on its default settings (a GAMG key is read only beside an
+entry that names GAMG, SPEC-LIT 141.7); the tolerance, relTol and maxIter are the case's (SPEC-LIT 141.8.2)`.
+
+**The cuFFT and AMGX backends** (ADDENDUM 1). Neither reads `solvers/p`, while the Numerics block prints it.
+`ofgpu-buoyant` is the only driver that can select them (`-backend fft`, `-backend amgx` and `auto`'s candidate
+list); `ofgpu-par` refuses both by name (SPEC-LIT 139.10, exit 1), and otherwise `FftBackend` is built only by
+`ofgpu-validate`'s cuFFT gate and the tests, `AmgxBackend` only by `tests/amgx.rs` and the library tests, none of
+which reads a case's `p` entry. Measured, f64: the 8³ plume with the `p` stopping rule set to `tolerance 1e-3;
+relTol 0.5; maxIter 1` and to `tolerance 1e-12; relTol 0; maxIter 1000` (the solver kept `PBiCGStab` + `DIC`),
+steady `-iters 4 -check 1` and transient `-endTime 0.1 -deltaT 0.05`, and `cases/plumeB` as shipped `-iters 2`,
+each under both backends:
+
+| runs | exit | error line | time directories written |
+|---|---|---|---|
+| `-backend fft`: the four 8³ runs and `plumeB` | 1 | `error: -backend cuFFT cannot solve this system: the laplacian coefficient varies from face to face` | none |
+| `-backend amgx`: the four 8³ runs | 1 | `error: -backend AMGX cannot solve this system: feature 'amgx' not enabled (and 512 cells is below the 20000 an AMG setup needs to pay for itself)` | none |
+| `-backend amgx`: `plumeB` | 1 | `error: -backend AMGX cannot solve this system: feature 'amgx' not enabled` | none |
+
+Every run is refused before the time loop, whatever the entry's stopping rule; `auto` lists both as unavailable
+with the same reasons. On the cases tried (the generated 8³ plume at `-deltaT` 0.05, 1e-6, 1e-9 and 1e-12, and
+`cases/plumeB`), no SIMPLE pressure equation of `ofgpu-buoyant` was constant-coefficient, so `-backend fft` did not
+apply and was refused by name with that reason; this is measured on those cases only, not claimed in general. The
+release build has the `amgx` feature off and no AMGX library was configured, so AMGX was **not measured**; neither
+backend solves a pressure equation from any driver with the shipped build on the cases tried. What each runs, from
+the code: `FftBackend::new()` takes no controls and its `solve` is the direct solve of §8.5 - in f64 one transform
+pair per solve (`n_iterations 1`), under `single` the refinement of §118.12 run to the double floor (at most
+`IR_MAX_OUTER` = 12 steps); `AmgxBackend::new()` takes no controls and solves with `DEFAULT_CONFIG` (PCG
+preconditioned by one classical-AMG V-cycle, `main:tolerance=1e-12`, `main:norm=L2`,
+`main:convergence=RELATIVE_INI`, `main:max_iters=1000`), which `with_config` replaces programmatically only.
+
+Decisions (ADDENDUM 1, by recommendation): DA1, both backends always return a note, printed where `pick_backend`
+prints a chosen backend's note (no driver code beyond D5); DA2, the texts state the method and name every field of
+the entry they drop, and a `-fixedIters` count; DA3, AMGX's text names the default configuration's method and
+stopping rule only when the configuration is `DEFAULT_CONFIG`, any other being "the AMGX configuration it was
+given", and the test pins the default text's facts to `DEFAULT_CONFIG`'s keys; DA4, the cuFFT text follows the
+build through `cfg!(feature = "single")`; DA5, not changed: `applicable`, `why_not`, `setup` and `solve` of both
+backends, the selector, every driver, every kernel.
+
+N2 (`FftBackend::controls_note`):
+
+```
+solvers/p is not read on the cuFFT backend: it solves the pressure equation directly, {how}, so the case's solver, preconditioner, tolerance, relTol, maxIter, minIter and checkInterval, and a -fixedIters count, do not apply (SPEC-LIT 8.5, 141.8.2)
+```
+
+with `{how}` = `one transform pair per solve` in f64 and `with transform pairs refined in double to the residual
+floor, at most 12 per solve (SPEC-LIT 118.12)` under `single` (the 12 written from `crate::precision::IR_MAX_OUTER`).
+
+N3 (`amgx::amgx_note`, returned by both `AmgxBackend` impls, feature on and off), for `DEFAULT_CONFIG`:
+
+```
+solvers/p is not read on the AMGX backend: it runs AMGX's PCG preconditioned by one classical-AMG V-cycle, to an L2 residual 1e-12 times the initial one or 1000 iterations, its own configuration (SPEC-LIT 141.20), so the case's solver, preconditioner, tolerance, relTol, maxIter, minIter and checkInterval, and a -fixedIters count, do not apply (SPEC-LIT 141.8.2)
+```
+
+and for any other configuration:
+
+```
+solvers/p is not read on the AMGX backend: it runs the AMGX configuration it was given (SPEC-LIT 141.20), so the case's solver, preconditioner, tolerance, relTol, maxIter, minIter and checkInterval, and a -fixedIters count, do not apply (SPEC-LIT 141.8.2)
+```
+
+A run that solves with cuFFT or AMGX gains that one line; its fields do not move (no `solve`, `setup` or stopping
+rule changes). No such run was reachable with the shipped build on the cases tried, and every measured
+`-backend fft` and `-backend amgx` run above is refused before the loop exactly as before.
+
+**Tests.** Written first against a stub (`resolve_controls` returning `Ok` of the old resolution, the trait method
+defaulted and not overridden, `note_for` returning `None`, `amgx_note` an empty string), each failing on behaviour:
+
+| test | what | class | failing first |
+|---|---|---|---|
+| `tests/gamg_backend.rs::the_case_s_krylov_solver_runs_with_the_gamg_cycle` (T-1) | host: `resolve_controls` keeps PBiCGStab (`diagonal`, `DIC`) and PCG (`DIC`, `none`) and moves only the preconditioner to GAMG; GAMG-naming entries stand; PBiCGStab on an asymmetric probe is not refused. GPU, `POI(16)` of (141.5.5) from zero: the `PBiCGStab` + `diagonal` entry solves bit for bit as `PBiCGStab` + `GAMG` (iterations, final residual and answer), and its answer differs from `PCG` + `GAMG`'s; its note is N1 with `diagonal`, the other two notes `None` | P, D | `left: (PCG, Gamg), right: (PBiCGStab, Gamg)` on the first host row |
+| `pressure::gamg::tests::a_pcg_entry_the_cycle_cannot_serve_is_refused_by_name` (T-2, library) | `PCG` + `DIC` on an asymmetric probe is `Error::Refused` with R-GM1's first line, its note verbatim and `-permissive`; with `nPreSweeps 1`, `nPostSweeps 3` on a symmetric probe its text names them; `PBiCGStab` + `DIC` asymmetric is `Ok`; under `-permissive` the first row is PBiCGStab + GAMG and warned | D | `row 1: expected Error::Refused, got Ok(SolverControls { solver: PBiCGStab, … precon: Gamg, … })` |
+| `pressure::tests::the_backends_say_what_they_run_in_place_of_the_entry` (T-3, library) | `note_for` against N1's literals (the plume text; `-permissive`'s `{X}`; carried settings; `None` for a GAMG-naming entry and before `setup`); `FftBackend::new()`'s N2 by build; `AmgxBackend::new()`'s N3 with `DEFAULT_CONFIG` holding each fact the text states; `with_config(..)`'s other N3; `PbicgstabBackend`'s `None` | D | `left: None` where the plume's N1 was expected |
+
+On `POI(16)` T-1 measured 6 iterations for the `PBiCGStab` + `diagonal` entry and for `PBiCGStab` + `GAMG`, and 10
+for `PCG` + `GAMG`. The three existing tests of `tests/gamg_backend.rs` print the same `regather:` and `changed
+coupling:` lines before and after D7, and the selector table's GAMG row agrees to 2.6e-15 in both.
+
+**What did not move** (f64, the HEAD build against this unit's, `diff -r` of the written state): on the 8³ plume
+the `-backend gamg` steady and transient runs of the `PCG` + `DIC`, `PCG` + `diagonal`, `solver GAMG`,
+`PBiCGStab` + `GAMG` and `PCG` + `GAMG` entries, the `-fixedIters 3` runs of `PCG` + `DIC`, `PBiCGStab` + `GAMG`
+and `PCG` + `GAMG`, and every `-backend pbicgstab` run; on `cases/plumeB` the `-backend gamg` runs of `PCG` +
+`DIC`, `PBiCGStab` + `GAMG` and `PCG` + `GAMG` and the `-backend pbicgstab` run; the tight comparison's
+`-backend pbicgstab`, `PBiCGStab` + `GAMG` and `PCG` + `GAMG` restart states (`cmp`); the ADDENDUM 1 runs (the
+same output, exit 1 and no time directory, the cases byte-identical); `tests/vof_gamg.rs`'s rows. **Moved by
+design:** every `-backend gamg` run of a `PBiCGStab` entry naming no GAMG (`DIC`, `diagonal`, `DILU`, steady,
+transient and `-fixedIters`, and the `plumeB` and tight runs), as above, and N1 printed under the backend line of
+every `-backend gamg` run of an entry naming no GAMG (PCG ones too, whose fields do not move), and of an `auto` run
+that picked GAMG for one.
+
+**Not claimed:** a speed-up either way (on the shared card the tight `plumeB` comparison's time loop took 3.70 s
+with PBiCGStab + GAMG against 3.06 s with PCG + GAMG, and the `-iters 5` runs 0.46-0.47 s each); any case but the
+generated 8³ plume and `cases/plumeB`; PBiCGStab + GAMG's robustness on other buoyant cases; the single build's
+drivers (docs/17 B13); the unread GAMG keys (said in N1, not refused); any behaviour of a running cuFFT or AMGX
+pressure solve in `ofgpu-buoyant`.
 
 ### 141.9 GAMG in f32 (AMG-06a)
 
@@ -61664,6 +62169,9 @@ it runs on: an `sm_89`-only build fails on `sm_120` at `AMGX_matrix_create` with
 `rc = 6` (THRUST_FAILURE). The recipe is written and not re-run in this unit (docs/17
 A18). The gate below used the existing 2.5.0 build, `amgxsh.dll` of 135,625,728 bytes,
 MD5 `67ba838e20c3ed60fd738632b3e8ef68`.
+
+*(2026-12-21, T20-GAMG-01)* AMGX solves with its own configuration and reads none of `solvers/p`; the line N3
+says so (§141.8.2).
 
 #### 141.20.1 The gates
 

@@ -107,6 +107,10 @@
 //! and still refuses it if the probe says it cannot represent this system,
 //! because applicability is a hard constraint and not a preference.
 //!
+//! `-backend gamg`, and `auto` when it picks GAMG, keeps the solver the case's
+//! `solvers/p` names and replaces only its preconditioner with the GAMG cycle;
+//! the line under the backend line says so (SPEC-LIT 141.8.2).
+//!
 //! GAMG and AMGX re-use their set-up from one solve to the next and print
 //! what it cost at the end of the run. AMGX keeps its hierarchy structure
 //! and re-sets up only the coarse operators (SPEC-LIT 141.21); the
@@ -1995,6 +1999,9 @@ fn pick_backend(
         let (chosen, choice) =
             choose_pressure_backend(gpu, hm, mesh, s.pressure_matrix(), &probe, candidates)?;
         print!("{}", choice.report());
+        if let Some(n) = chosen.controls_note() {
+            println!("  {n}");
+        }
         return Ok(chosen);
     }
 
@@ -2018,6 +2025,9 @@ fn pick_backend(
 
     b.setup(gpu, hm, mesh, &probe)?;
     println!("pressure backend: {}   (named on the command line, not measured)", b.name());
+    if let Some(n) = b.controls_note() {
+        println!("  {n}");
+    }
     Ok(b)
 }
 

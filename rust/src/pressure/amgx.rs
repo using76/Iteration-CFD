@@ -146,6 +146,18 @@ pub const DEFAULT_CONFIG: &str = concat!(
     "amg:print_grid_stats=0",
 );
 
+/// SPEC-LIT §141.8.2 (T20-GAMG-01 ADDENDUM 1): the line N3 for an AMGX backend configured with `config`.
+pub(crate) fn amgx_note(config: &str) -> String {
+    let what = if config == DEFAULT_CONFIG {
+        "AMGX's PCG preconditioned by one classical-AMG V-cycle, to an L2 residual 1e-12 times the initial one or 1000 iterations, its own configuration"
+    } else {
+        "the AMGX configuration it was given"
+    };
+    format!(
+        "solvers/p is not read on the AMGX backend: it runs {what} (SPEC-LIT 141.20), so the case's solver, preconditioner, tolerance, relTol, maxIter, minIter and checkInterval, and a -fixedIters count, do not apply (SPEC-LIT 141.8.2)"
+    )
+}
+
 /// The key that keeps AMGX's hierarchy structure across solves (SPEC-LIT
 /// §141.21): `-1` reuses every level's coarsening, prolongation and
 /// restriction on `AMGX_solver_resetup`, and the Galerkin coarse operators
@@ -380,6 +392,10 @@ impl PressureBackend for AmgxBackend {
             "AMGX backend: the crate was built without the 'amgx' feature".into(),
         ))
     }
+
+    fn controls_note(&self) -> Option<String> {
+        Some(amgx_note(&self.config))
+    }
 }
 
 // ==========================================================================
@@ -454,6 +470,10 @@ impl PressureBackend for AmgxBackend {
 
     fn run_summary(&self) -> Option<String> {
         self.inner.as_ref().map(|s| s.summary())
+    }
+
+    fn controls_note(&self) -> Option<String> {
+        Some(amgx_note(&self.config))
     }
 }
 

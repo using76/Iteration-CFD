@@ -53,6 +53,11 @@
 //! they can be. A run that re-assembled would be testing a claim this section
 //! does not make.
 //!
+//! The case supplies the MESH and nothing else: the gates run their own
+//! systems and controls. Every other setting the case states is named once
+//! per run, in a notice on stderr, before the device is opened (SPEC-LIT
+//! 138.9, T20-PAR-03b).
+//!
 //! Provenance: ORIGINAL - the driver and its gate. No external source
 //! (`PROVENANCE.md`, `src/bin/*`). No GPL-licensed source was consulted.
 
@@ -547,11 +552,25 @@ impl DistRig {
 
 fn main() -> Result<()> {
     let args = parse()?;
-    let gpu = Gpu::new(0)?;
     // SPEC-LIT §125.8.3: this binary reads the case's mesh and runs none of
     // its physics, so the gas block is let through (the reading seam).
     let (m, _cc, _lowered) = common::load_case_reading(&args.case, false)?;
     common::refuse_motion_block(_lowered.as_ref(), "ofgpu-decompose")?;
+    // SPEC-LIT 138.9 (T20-PAR-03b, contract C-H): every setting the case
+    // states outside its mesh, named in ONE notice on stderr (N1d), after
+    // the case's refusals and before the device is opened.
+    let head = format!(
+        "{}: ofgpu-decompose runs the sweep, reduction and Krylov gates of SPEC-LIT 71.8, \
+         72.8 and 73.8 on the case's mesh with the gates' own systems and controls, and uses \
+         nothing else the case states (SPEC-LIT 138.9).",
+        args.case.display()
+    );
+    let unused = common::unused_case_settings(&args.case)?;
+    let tail = "the gates run the same with or without them";
+    if let Some(n) = common::unused_notice("ofgpu-decompose", &head, &unused, tail) {
+        eprintln!("{n}");
+    }
+    let gpu = Gpu::new(0)?;
 
     if !args.quiet {
         println!("case   : {}", args.case.display());

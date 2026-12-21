@@ -17,6 +17,7 @@
 //! ```text
 //! ofgpu-par <case> [-np 2,3,4] [-comm threads] [-method all]
 //!                  [-sweeps N] [-alpha A] [-quiet]
+//!                  [-backend pcg|pbicgstab] [-check]
 //! ofgpu-par -solve simple [-np 1,2,4] [-n N] [-method NAME] [-quiet]
 //! ofgpu-par -solve restart [-np 1,2,4] [-n N] [-iters K] [-dir DIR] [-quiet]
 //! ofgpu-par -bench strong|weak [-np 1,2,3,4] [-n N] [-warm W] [-iters K]
@@ -61,6 +62,12 @@
 //! * KRYLOV - `spmd_solve` PCG and PBiCGStab equal the whole mesh's solve in
 //!   every owned cell and stop on the same iteration.
 //!
+//! The case mode reads the case's MESH and nothing else. The gates run their
+//! own systems (§71.8's pinned Laplacian, §73.8's Poisson, fields of the
+//! global cell id) with their own controls. Every other setting the case
+//! states is named once per run, in a notice on stderr, before any device is
+//! opened (SPEC-LIT 138.9, T20-PAR-03).
+//!
 //! Every comparison is `to_bits()` equality, so "worst == 0" means no cell
 //! differs. The exit status is 0 only when every gate passes.
 //!
@@ -101,6 +108,7 @@ use ofgpu::{DevBuf, Error, Gpu, HostMesh, Label, Result, Scalar, Tensor, Vec3};
 use cudarc::driver::PushKernelArg;
 
 mod common;
+use common::first_word;
 mod par_bench;
 
 const USAGE: &str = "\
@@ -133,13 +141,14 @@ usage: ofgpu-par <case> [options]
                         efficiency is REFUSED when ranks > devices. Options:
                         -np 1,2,3,4 -n N -warm W -iters K -exchanges M
                         -method NAME -comm threads -json FILE -quiet
-  -check                load the case exactly as a run would and exit,
-                        saying it takes the decomposed laminar SIMPLE path;
-                        every unconverted path is refused by name
-                        (SPEC-LIT 139.10). No device is opened
-  -backend NAME         the pressure solver of the decomposed path
-                        (default pbicgstab; pcg also runs; anything else is
-                        refused by name, SPEC-LIT 139.10)
+  -check                run every check the run makes before it opens a
+                        device - SPEC-LIT 139.10's refusal list, the case
+                        loader's, the -np and -method values - say what the
+                        run does, name on stderr every setting of the case
+                        it does not use (SPEC-LIT 138.9), and exit
+  -backend NAME         the KRYLOV gate's solver: pcg or pbicgstab runs
+                        that one only (default: both); fft, cufft and any
+                        other value are refused by name (SPEC-LIT 139.10)
   -graph                capture the run in a CUDA graph - refused on the
                         decomposed path (SPEC-LIT 139.10)
 
@@ -168,7 +177,9 @@ struct Args {
     alpha: Scalar,
     quiet: bool,
     check: bool,
-    backend: String,
+    /// `-backend pcg|pbicgstab`: the KRYLOV gate's solver; `None` runs both
+    /// (SPEC-LIT 138.9, D4).
+    backend: Option<String>,
     graph: bool,
 }
 
@@ -186,7 +197,7 @@ fn parse(argv: &[String]) -> Result<Args> {
         alpha: 0.5,
         quiet: false,
         check: false,
-        backend: "pbicgstab".to_string(),
+        backend: None,
         graph: false,
     };
     let mut i = 1;
@@ -249,7 +260,7 @@ fn parse(argv: &[String]) -> Result<Args> {
                 i += 1;
             }
             "-backend" => {
-                a.backend = need(i)?;
+                a.backend = Some(need(i)?);
                 i += 2;
             }
             "-graph" => {
@@ -272,7 +283,7 @@ fn parse(argv: &[String]) -> Result<Args> {
 /// is a FILE - a JSONC case - only the flag checks run here: the JSONC
 /// route's blocks (parcels, chemistry, radiation, dust, vent, motion) are
 /// refused by [`common::load_case`] itself, exactly as they are for the run.
-fn refuse_unconverted(case: &Path, backend: &str, graph: bool) -> Result<()> {
+fn refuse_unconverted(case: &Path, backend: Option<&str>, graph: bool) -> Result<()> {
     let refused = |what: &str, name: &str| -> Error {
         Error::Config(format!(
             "{what}: refused - {name} is not converted to the decomposed path; \
@@ -281,9 +292,11 @@ fn refuse_unconverted(case: &Path, backend: &str, graph: bool) -> Result<()> {
         ))
     };
     match backend {
-        "pbicgstab" | "pcg" => {}
-        "fft" | "cufft" => return Err(refused(&format!("-backend {backend}"), "FFT backend")),
-        other => {
+        None | Some("pbicgstab" | "pcg") => {}
+        Some(backend @ ("fft" | "cufft")) => {
+            return Err(refused(&format!("-backend {backend}"), "FFT backend"))
+        }
+        Some(other) => {
             return Err(Error::Config(format!(
                 "-backend '{other}': refused - only pbicgstab and pcg run the decomposed \
                  path (SPEC-LIT 139.10)"
@@ -361,11 +374,6 @@ fn refuse_unconverted(case: &Path, backend: &str, graph: bool) -> Result<()> {
     Ok(())
 }
 
-/// The first whitespace-delimited word of `s`.
-fn first_word(s: &str) -> &str {
-    s.split_whitespace().next().unwrap_or("")
-}
-
 /// Does the parsed dictionary state `key` at all - as a leaf entry, or as a
 /// sub-dictionary? An EMPTY sub-dictionary parses to the marker key `key/`
 /// alone, which `has(key)` and `sub_keys` both skip; a non-empty one has
@@ -373,6 +381,11 @@ fn first_word(s: &str) -> &str {
 fn states_key(d: &FoamDict, key: &str) -> bool {
     d.has(key) || d.has(&format!("{key}/")) || !d.sub_keys(key).is_empty()
 }
+
+/// N1's tail in the case mode (SPEC-LIT 138.9).
+const CASE_MODE_TAIL: &str = "the gates run the same with or without them; ofgpu-par solves a \
+                              flow decomposed only in -solve simple, the lid-driven cavity of \
+                              SPEC-LIT 139.4";
 
 /// The options of `-solve simple`, SPEC-LIT 139.4's decomposed-cavity gate.
 /// No `<case>` is read; the mesh is `distflow::cavity_mesh(n)`.
@@ -422,12 +435,17 @@ fn parse_solve(argv: &[String]) -> Result<SolveArgs> {
                 i += 2;
             }
             "-method" => {
+                // SPEC-LIT 138.9 (D8, R4): one partitioner per rank count,
+                // named; `all` and any other value are refused here, before
+                // any device is opened.
                 let v = need(i)?;
-                a.methods = if v == "all" {
-                    vec!["hilbert".to_string()]
-                } else {
-                    vec![v]
-                };
+                if !matches!(v.as_str(), "hilbert" | "linear" | "roundrobin") {
+                    return Err(Error::Config(format!(
+                        "-method '{v}': known for -solve simple: hilbert, linear, roundrobin \
+                         (one partitioner per rank count, SPEC-LIT 139.4)"
+                    )));
+                }
+                a.methods = vec![v];
                 i += 2;
             }
             "-quiet" => {
@@ -727,6 +745,20 @@ const KRYLOV: [(LinearSolverKind, &str); 2] = [
     (LinearSolverKind::PBiCGStab, "PBiCGStab"),
 ];
 
+/// SPEC-LIT 138.9 (D4): the KRYLOV gate's solvers, in `KRYLOV`'s order.
+/// `None` -> both; `Some("pcg")` -> PCG; `Some("pbicgstab")` -> PBiCGStab.
+/// Called after `refuse_unconverted` has accepted the value.
+fn krylov_gates(backend: Option<&str>) -> Vec<(LinearSolverKind, &'static str)> {
+    KRYLOV
+        .into_iter()
+        .filter(|(kind, _)| match backend {
+            Some("pcg") => *kind == LinearSolverKind::PCG,
+            Some("pbicgstab") => *kind == LinearSolverKind::PBiCGStab,
+            _ => true,
+        })
+        .collect()
+}
+
 // ==========================================================================
 //  §71.8's sweep pipeline on one part (ofgpu-decompose's Rig)
 // ==========================================================================
@@ -820,7 +852,8 @@ struct Refs {
     hard: Vec<Scalar>,
     /// §72.8: exact sum and dot of (swept, V), then of (hard, V).
     reduced: [Scalar; 4],
-    /// §73.8: the whole mesh's answer and iteration count, per KRYLOV entry.
+    /// §73.8: the whole mesh's answer and iteration count, per entry of
+    /// `krylov_gates` (SPEC-LIT 138.9).
     krylov: Vec<(Vec<Scalar>, usize)>,
 }
 
@@ -857,7 +890,7 @@ fn references(gpu: &Gpu, m: &HostMesh, a_lap: &HostLduMatrix, a_spd: &HostLduMat
     let mut ex = HaloExchange::new(gpu, &one)?;
     let sys = DistSystem::split(gpu, &mut ex, m, &one, a_spd)?;
     let mut krylov = Vec::new();
-    for (kind, label) in KRYLOV {
+    for (kind, label) in krylov_gates(args.backend.as_deref()) {
         let ctrl = krylov_controls(kind);
         let mut w = DistWorkspace::new(gpu, &sys, DistReduce::Exact)?;
         let mut psi = vec![gpu.upload(&one.split_field(0, &psi_in)?)?];
@@ -1045,7 +1078,8 @@ fn rank_body(
 
         // ---- KRYLOV ---------------------------------------------------------
         let sys = DistSystem::split_one(&gpu, &mut halo, comm, m, &d, a_spd)?;
-        for ((kind, _), (want, _)) in KRYLOV.into_iter().zip(&refs.krylov) {
+        let gates = krylov_gates(args.backend.as_deref());
+        for ((kind, _), (want, _)) in gates.into_iter().zip(&refs.krylov) {
             let ctrl = krylov_controls(kind);
             let mut w = SpmdWorkspace::new(&gpu, comm, &sys, DistReduce::Exact)?;
             w.set_flag_vote(true);
@@ -1468,19 +1502,11 @@ fn run() -> Result<()> {
     }
     let args = parse(&argv)?;
     refuse_unbuilt_transport(&args.comm)?;
-    refuse_unconverted(&args.case, &args.backend, args.graph)?;
-    if args.check {
-        // The refusal list passed: load the case exactly as the run would,
-        // so the loader's own refusals fire here too, and say the case
-        // takes the decomposed path. No GPU is opened.
-        let (_m, _cc, lowered) = common::load_case(&args.case)?;
-        common::refuse_motion_block(lowered.as_ref(), "ofgpu-par")?;
-        println!(
-            "ofgpu-par -check: {} takes the decomposed laminar SIMPLE path (SPEC-LIT 139.10)",
-            args.case.display()
-        );
-        return Ok(());
-    }
+    refuse_unconverted(&args.case, args.backend.as_deref(), args.graph)?;
+    // SPEC-LIT 138.9 (D3): the case is loaded exactly as the run loads it,
+    // for `-check` too, so the loader's own refusals and the value checks
+    // below fire before any device is opened. The case mode uses the mesh
+    // only; the controls are named in N1 below.
     let (m, _cc, lowered) = common::load_case(&args.case)?;
     common::refuse_motion_block(lowered.as_ref(), "ofgpu-par")?;
     for &np in &args.nps {
@@ -1493,6 +1519,33 @@ fn run() -> Result<()> {
     }
     for name in &args.methods {
         method_named(name, &m, 1)?;
+    }
+    // SPEC-LIT 138.9 (D3 step 7, contract C-H): every setting the case
+    // states outside its mesh, named in ONE notice on stderr, after every
+    // refusal and before any device. The exit code is the run's.
+    let head = format!(
+        "{}: the case mode runs the MAP, HALO, REDUCTION and KRYLOV gates of SPEC-LIT 138.8 \
+         on the case's mesh with the gates' own systems and controls, and uses nothing else \
+         the case states (SPEC-LIT 138.9).",
+        args.case.display()
+    );
+    let unused = common::unused_case_settings(&args.case)?;
+    if let Some(n) = common::unused_notice("ofgpu-par", &head, &unused, CASE_MODE_TAIL) {
+        eprintln!("{n}");
+    }
+    let gates = krylov_gates(args.backend.as_deref());
+    if args.check {
+        // SPEC-LIT 138.9's C1: what the run does. No device is opened.
+        let names: Vec<&str> = gates.iter().map(|(_, label)| *label).collect();
+        println!(
+            "ofgpu-par -check: {}: the case mode runs the MAP, HALO, REDUCTION and KRYLOV ({}) \
+             gates of SPEC-LIT 138.8 on this mesh of {} cells with the gates' own systems; it \
+             solves none of the case's equations (SPEC-LIT 138.9)",
+            args.case.display(),
+            names.join(", "),
+            m.n_cells
+        );
+        return Ok(());
     }
 
     let placement = Placement::from_env(Gpu::device_count()?)?;
@@ -1565,7 +1618,7 @@ fn run() -> Result<()> {
                     np
                 );
                 let mut kry_ok = true;
-                for (k, (_, label)) in KRYLOV.iter().enumerate() {
+                for (k, (_, label)) in gates.iter().enumerate() {
                     let want_iters = refs.krylov[k].1;
                     let bad: usize = rot.iter().map(|r| r.krylov[k].0).sum();
                     let worst = rot.iter().map(|r| r.krylov[k].1).fold(0.0 as Scalar, Scalar::max);

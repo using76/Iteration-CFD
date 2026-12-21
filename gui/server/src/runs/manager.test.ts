@@ -143,6 +143,18 @@ describe('how a run ends', () => {
     expect(out.error).toBeNull()
   }, 15_000)
 
+  // T20-GUI-01: ofgpu-decompose's notice N1d (SPEC-LIT 138.9) and ofgpu-par's PASS verdict are not errors.
+  it('an exit-0 run whose log holds a notice and a PASS verdict ends done with no error', async () => {
+    const out = await endsWith([
+      { text: "ofgpu-decompose: note: cases/channel: ofgpu-decompose runs the sweep, reduction and Krylov gates of SPEC-LIT 71.8, 72.8 and 73.8 on the case's mesh with the gates' own systems and controls, and uses nothing else the case states (SPEC-LIT 138.9). Not used:", stream: 'stderr' },
+      { text: '  system/fvSolution (SIMPLE, solvers/U, solvers/p)', stream: 'stderr' },
+      { text: '  (the gates run the same with or without them)', stream: 'stderr' },
+      { text: "ofgpu-par: PASS - 2 worlds, 4 rotations, every gate bit for bit (worst == 0) with the whole mesh's iteration counts, 3.2 s" },
+    ], 0)
+    expect(out.status).toBe('done')
+    expect(out.error).toBeNull()
+  }, 15_000)
+
   it('a plain finished run is done and its snapshot carries no end word key at all', async () => {
     const out = await endsWith([{ text: '    400  epsilon res 3.612e-04 (14)  k res 2.081e-04 (9)' }], 0)
     expect(out.status).toBe('done')

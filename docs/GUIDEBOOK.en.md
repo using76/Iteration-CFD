@@ -863,6 +863,8 @@ error: cases/racecar_case\0 has no p field;
 
 `-output` is a list of **formats**, not of fields. `-output "U,p"` is rejected.
 
+`ofgpu-buoyant -backend gamg` (and a run where `auto` picks GAMG) keeps the solver the case's `solvers/p` names (PBiCGStab or PCG) with its tolerance, `relTol` and `maxIter`, and replaces only the preconditioner with the GAMG cycle; one line under the backend line says so. The GAMG settings (`smoother`, `nPreSweeps`, …) are read only from an entry that names GAMG as its solver or preconditioner, so any other entry runs the cycle on its defaults. PCG on a system that is not symmetric, or with `nPreSweeps` different from `nPostSweeps`, is refused by name; `-permissive` substitutes PBiCGStab with a warning (SPEC-LIT §141.8.2). `-backend fft` and `-backend amgx` read nothing of `solvers/p` (cuFFT solves directly, AMGX runs its own configuration); a run that solves with either says so under the backend line.
+
 ### Reading the residual line
 
 From `ofgpu-lowmach`:

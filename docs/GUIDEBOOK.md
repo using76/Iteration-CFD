@@ -803,6 +803,8 @@ error: cases/racecar_case\0 has no p field;
 
 `-output`은 **형식** 목록이지 필드 목록이 아닙니다. `-output "U,p"`는 거절됩니다.
 
+`ofgpu-buoyant -backend gamg`(그리고 `auto`가 GAMG를 고른 실행)는 케이스 `solvers/p`에 적힌 풀이법(PBiCGStab 또는 PCG)과 그 허용오차·`relTol`·`maxIter`를 그대로 쓰고, 전처리만 GAMG 사이클로 바꿉니다. 무엇을 바꿨는지 backend 줄 아래에 한 줄로 찍습니다. GAMG 설정(`smoother`, `nPreSweeps` 등)은 `solver`나 `preconditioner`에 GAMG를 적은 항목에서만 읽으므로, 다른 항목에서는 기본값으로 돕니다. 대칭이 아닌 계, 또는 `nPreSweeps`와 `nPostSweeps`가 다른 사이클에 PCG를 적으면 이름을 대고 거절하고, `-permissive`를 주면 PBiCGStab으로 바꾸고 경고합니다(SPEC-LIT §141.8.2). `-backend fft`와 `-backend amgx`는 `solvers/p`를 전혀 읽지 않습니다(cuFFT는 직접 풀이, AMGX는 자기 설정). 그렇게 푸는 실행은 그 사실을 backend 줄 아래에 찍습니다.
+
 ### 잔차 줄 읽기
 
 `ofgpu-lowmach` 기준:

@@ -438,7 +438,7 @@ export const BINARIES: BinarySpec[] = [
     purpose: 'Partition a mesh (Hilbert, linear, round-robin) and verify partition-invariant reductions and distributed solves on one GPU.',
     summary: 'Mesh decomposition diagnostics.',
     kind: 'analysis',
-    positionals: [{ name: 'case', type: 'path', description: 'OpenFOAM case directory or .jsonc case.' }],
+    positionals: [{ name: 'case', type: 'path', description: 'OpenFOAM case directory or .jsonc case. Only its mesh is used; every other setting it states is named in a notice on stderr (SPEC-LIT 138.9).' }],
     flags: [
       { name: '-parts', type: 'list', default: '2,3,4', description: 'Part counts to try.' },
       { name: '-method', type: 'enum', values: ['hilbert', 'linear', 'roundrobin', 'all'], default: 'hilbert', description: 'Partitioner.' },
@@ -457,10 +457,10 @@ export const BINARIES: BinarySpec[] = [
   {
     name: 'ofgpu-par',
     source: 'src/bin/par.rs',
-    purpose: 'Run the halo, reduction and Krylov gates SPMD, one rank per part on its own GPU handle, against the whole mesh bit for bit (SPEC-LIT 138.8).',
+    purpose: 'Run the halo, reduction and Krylov gates SPMD on a case\'s mesh, one rank per part on its own GPU handle, against the whole mesh bit for bit; the case\'s other settings are not used and are named in a notice (SPEC-LIT 138.8, 138.9).',
     summary: 'Parallel (SPMD) gate driver.',
     kind: 'analysis',
-    positionals: [{ name: 'case', type: 'path', description: 'OpenFOAM case directory or .jsonc case.' }],
+    positionals: [{ name: 'case', type: 'path', description: 'OpenFOAM case directory or .jsonc case. Only its mesh is used; every other setting it states is named in a notice on stderr (SPEC-LIT 138.9).' }],
     flags: [
       { name: '-np', type: 'list', default: '2,3,4', description: 'Ranks: a comma list of rank counts, one SPMD world per count (e.g. 2 or 2,3,4).' },
       { name: '-comm', type: 'enum', values: ['threads'], default: 'threads', description: 'Transport: threads, one process with one thread per rank. MPI is not offered: the driver refuses it until PAR-06 (deferred).' },
@@ -476,8 +476,8 @@ export const BINARIES: BinarySpec[] = [
       { name: '-warm', type: 'int', default: 2, description: '-bench warm-up steps before timing.' },
       { name: '-exchanges', type: 'int', default: 100, description: '-bench timed halo exchanges.' },
       { name: '-json', type: 'path', description: '-bench writes the measurements as JSON to this file.' },
-      { name: '-check', type: 'flag', description: 'Load the case exactly as a run would and exit, saying it takes the decomposed laminar SIMPLE path; every unconverted path is refused by name (SPEC-LIT 139.10). No device is opened.' },
-      { name: '-backend', type: 'enum', values: ['pbicgstab', 'pcg'], default: 'pbicgstab', description: 'Pressure solver of the decomposed path; anything else is refused by name (SPEC-LIT 139.10).' },
+      { name: '-check', type: 'flag', description: 'Run every check the run makes before it opens a device (the refusal list of SPEC-LIT 139.10, the case loader, -np and -method), say what the run does, and name the case\'s unused settings. No device is opened.' },
+      { name: '-backend', type: 'enum', values: ['pbicgstab', 'pcg'], description: 'The KRYLOV gate\'s solver: the one named runs alone; without the flag both PCG and PBiCGStab run. Anything else is refused by name (SPEC-LIT 139.10).' },
       { name: '-graph', type: 'flag', description: 'Capture the run in a CUDA graph; refused on the decomposed path (SPEC-LIT 139.10).' },
     ],
     accepts: ['foamDir', 'jsonc'],

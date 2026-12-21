@@ -75,8 +75,10 @@ fn poi(m: &HostMesh, s: Scalar, w: impl Fn(Scalar) -> Scalar) -> HostLduMatrix {
 }
 
 fn ctrl(tol: Scalar, rel: Scalar, cache: bool) -> SolverControls {
+    // PCG since T20-GAMG-01 (SPEC-LIT §141.8.2): the backend keeps the
+    // entry's solver, and these tests pin the re-gather of PCG + GAMG.
     let mut c = SolverControls {
-        solver: LinearSolverKind::PBiCGStab,
+        solver: LinearSolverKind::PCG,
         precon: Preconditioner::Diagonal,
         tolerance: tol,
         rel_tol: rel,
@@ -218,4 +220,64 @@ fn the_selector_measures_gamg_with_its_set_up() {
     assert!(choice.notes[row].starts_with("agrees to"), "{report}");
     assert!(choice.setup[row].is_some_and(|s| s > 0.0), "{report}");
     assert!(report.contains("set-up"), "{report}");
+}
+
+/// T20-GAMG-01 T-1 (SPEC-LIT §141.8.2): an entry that names no GAMG keeps
+/// its Krylov solver and takes the GAMG cycle as its preconditioner. On
+/// `POI(16)` a PBiCGStab + diagonal entry solves bit for bit as PBiCGStab +
+/// GAMG, not as PCG + GAMG, and says so in its note.
+#[test]
+fn the_case_s_krylov_solver_runs_with_the_gamg_cycle() {
+    use LinearSolverKind as K;
+    use Preconditioner as P;
+    let e = |s: K, p: P| SolverControls { solver: s, precon: p, ..ctrl(1e-8, 0.0, true) };
+    let r = |s: K, p: P, sym: bool| GamgBackend::resolve_controls(&e(s, p), sym).expect("resolve");
+    for (s, p) in [(K::PBiCGStab, P::Diagonal), (K::PBiCGStab, P::Dic)] {
+        assert_eq!((r(s, p, true).solver, r(s, p, true).precon), (K::PBiCGStab, P::Gamg));
+    }
+    for (s, p) in [(K::PCG, P::Dic), (K::PCG, P::None)] {
+        assert_eq!((r(s, p, true).solver, r(s, p, true).precon), (K::PCG, P::Gamg));
+    }
+    for (s, p) in [(K::PBiCGStab, P::Diagonal), (K::PBiCGStab, P::Dic), (K::PCG, P::Dic), (K::PCG, P::None)] {
+        assert_eq!(SolverControls { precon: p, ..r(s, p, true) }, e(s, p), "only the preconditioner moved");
+    }
+    for (s, p) in [(K::Gamg, P::Diagonal), (K::PCG, P::Gamg), (K::PBiCGStab, P::Gamg)] {
+        assert_eq!(r(s, p, true), e(s, p), "an entry naming GAMG stands");
+    }
+    let a = r(K::PBiCGStab, P::Dic, false);
+    assert_eq!((a.solver, a.precon), (K::PBiCGStab, P::Gamg));
+
+    let Some(sys) = Sys::new(16) else { return };
+    let a = poi(&sys.hm, 1.0, |_| 1.0);
+    let ga = a.upload(&sys.gpu).expect("matrix upload");
+    let solve = |c: SolverControls| {
+        let mut be = GamgBackend::new(c);
+        be.setup(&sys.gpu, &sys.hm, &sys.m, &symmetric()).expect("setup");
+        let mut x: DevBuf<Scalar> = sys.gpu.zeros(sys.hm.n_cells).expect("psi");
+        let perf = be.solve(&sys.gpu, &mut x, &ga, &sys.m).expect("solve");
+        (perf, bits(&sys.gpu.download(&x).expect("download")), be.controls_note())
+    };
+    let (x, y, z) = (
+        solve(e(K::PBiCGStab, P::Diagonal)),
+        solve(e(K::PBiCGStab, P::Gamg)),
+        solve(e(K::PCG, P::Gamg)),
+    );
+    println!(
+        "krylov kept: iterations X (PBiCGStab entry) {}, Y (PBiCGStab + GAMG) {}, Z (PCG + GAMG) {}",
+        x.0.n_iterations, y.0.n_iterations, z.0.n_iterations
+    );
+    assert_eq!(x.0.n_iterations, y.0.n_iterations);
+    assert_eq!(f64::from(x.0.final_residual).to_bits(), f64::from(y.0.final_residual).to_bits());
+    assert_eq!(x.1, y.1, "X runs PBiCGStab + GAMG");
+    assert_ne!(x.1, z.1, "X does not run PCG + GAMG");
+    assert_eq!(
+        x.2.as_deref(),
+        Some(
+            "solvers/p runs as PBiCGStab + GAMG on the GAMG backend: the GAMG cycle replaces the \
+             case's preconditioner diagonal and runs on its default settings (a GAMG key is read \
+             only beside an entry that names GAMG, SPEC-LIT 141.7); the tolerance, relTol and \
+             maxIter are the case's (SPEC-LIT 141.8.2)"
+        )
+    );
+    assert_eq!((y.2, z.2), (None, None));
 }
