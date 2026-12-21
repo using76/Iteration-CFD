@@ -1458,6 +1458,11 @@ named `every_wired_setting_changes_what_the_run_writes`:
 | `ofgpu-k-epsilon` | `blockgen::write_case(Channel, 16×10×1)` | 11 |
 | `ofgpu-k-omega` | the same, with `RAS { model kOmega; }` | 11 |
 
+*(2026-12-21, T20-PAR-03) `ofgpu-par`'s case mode owes no such pair. It
+honours no setting of a case beyond its mesh and names every other in a
+notice (§138.9). The one flag that steers it, `-backend pcg|pbicgstab`, is
+shown by `par_backend_selects_the_krylov_gate`.*
+
 Each runs the driver's own `parse` + `run` — never a re-derivation of the
 control structs, which is exactly the shortcut that let five instances
 through — and compares every field file written.
@@ -1765,6 +1770,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `solvers/p_rgh` GAMG keys in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-07) | `solver GAMG`, `preconditioner GAMG` (of PCG or PBiCGStab), and every §141.7 key (`smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `precision`, `mergeLevels`, `agglomerator`, read and refused by the shared reader exactly as §141.7 states), served by a `GamgBackend` of its own; `cacheAgglomeration` with `GamgBackend`'s meaning (§141.8: on, the aggregation kept and each new matrix re-gathered onto it; off, built at every solve) | `solver` and `smoother` by `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `solvers/p_rgh/solver GAMG` and `solvers/p_rgh/smoother` knobs); `cacheAgglomeration` by `vof::tests::the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves` (15 builds against 1); the others have no pair test here, because they are mapped by the shared reader, whose pairs are `tests/gamg_case.rs`'s (§141.7) | as §141.7; `solvers/U/solver`, `solvers/U/preconditioner`, `solvers/T/solver` and `solvers/T/preconditioner` naming GAMG (`unsupported_note`, naming p_rgh and SPEC-LIT 20.10), which before T20-VOF-07 failed at the first solve with `solve_gamg`'s internal-API message; a `u_solver` or `t_solver` naming GAMG in the library (`Error::Config` from `VofControls::validate` / `VofThermal::validate`) | `U`/`T`: PBiCGStab with the diagonal preconditioner for `solver GAMG`, the diagonal preconditioner for `preconditioner GAMG`, the entry's tolerances kept (`-permissive`) | `vof::tests::{the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name, the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves}`; `vof_tests::{a_gamg_entry_on_u_is_a_named_error, a_two_phase_energy_run_refuses_what_it_cannot_honour}`; `tests/vof_gamg.rs` (the §20.10 gates) |
 | polyMesh `boundary` `type` (`src/mesh.rs`, `PatchKind::from_type`) | `wall`, `empty`, `symmetry`, `cyclic`, `processor`, `patch` | `mappedWall` → wall; `symmetryPlane` → symmetry; `wedge` is its own kind (§119.1); `cyclicAMI`, `cyclicSlip` → cyclic; `processorCyclic` → processor; unknown → generic | none — a mesh's patch type is a fact about the mesh, not a setting; a `cyclicAMI` pair is imprinted into a conformal one by `io::polymesh` first (§120.13) | — | no test of its own: `from_type` is total, and `io::polymesh` refuses a `cyclic` without a `neighbourPatch` |
 | JSONC `motion` block (`src/io/case_json.rs`, `JsonMotion::lower`; §105.12) | `patches[]` rules `fixed`, `slide`, `move` with a `linear` or `sine` law, and `walls`, in `ofgpu-lowmach` on a transient laminar run | none | an unknown key; a law on `fixed`/`slide`; a `move` without one; a sine period that is not positive; a law that moves nothing; in `ofgpu-lowmach` a steady run, `-restartFrom`, `-restartWrite`, `-heaterPower`, `-sealed`, a turbulence model, `sources`, the `output` block, `-output` other than `foam`, a cyclic pair, a wall whose `U` is not a fixed value, a wall whose `U` value is not its law's velocity at `t = 0`, a moving fixed-velocity patch not in `walls`; the whole block in `ofgpu-k-epsilon`, `ofgpu-sample`, `ofgpu-decompose` | NOT downgradable | `io::case_json::tests::{a_motion_block_lowers_to_its_rule_table, a_motion_law_that_moves_nothing_or_has_no_period_is_refused_by_name, the_motion_reader_refuses_a_law_on_a_fixed_patch_and_a_move_without_one}`; `ofgpu-lowmach`'s `the_motion_block_is_refused_by_name_where_it_cannot_be_honoured` and `the_motion_block_changes_what_the_run_writes_and_the_stroke_follows_its_law` |
+| everything a case states, in `ofgpu-par <case>`'s case mode (`src/bin/par.rs`, `unused_case_settings`, `unused_notice`, T20-PAR-03, §138.9) | the mesh: `constant/polyMesh`; JSONC `mesh` and `patches[]` `match`/`kind`; a static `dynamicMeshDict`; `radiationModel none`. `-backend pcg\|pbicgstab` selects the KRYLOV gate's solver | — | named in one notice on stderr (N1), every run; **was silent** (loaded and dropped, and `-check` claimed a laminar SIMPLE run): every other file directly in `system/` and `constant/`, every file in `0/`, every other JSONC block. Refused by name: `-solve simple -method all` (**was silent**: ran hilbert) or an unknown name (R4) | — (nothing is refused) | `tests/par_driver.rs` `par_case_mode_names_every_setting_it_does_not_use`, `par_backend_selects_the_krylov_gate`, `par_solve_simple_refuses_an_unknown_method_by_name` |
 
 **Owed, and listed so nobody rediscovers them.** (i) `controlDict/writeFormat`, `writeControl`,
 `writeInterval`, `purgeWrite` are read by no driver; the writer is ASCII at `writePrecision`, and
@@ -58295,6 +58301,236 @@ device. So nothing here runs over MPI (PAR-06), nothing runs on two devices
 gates the linear algebra of a decomposed solve. It does not yet run a flow
 solver decomposed (PAR-10c, §139).
 
+*(2026-12-21, T20-PAR-03) The case mode reads the case's mesh and nothing else.
+§138.9 lists what it honours and names the rest in one notice on stderr. The row
+gate above runs unchanged and names the case's unused settings on stderr
+(§138.9).*
+
+### 138.9 What the case mode reads, and the complement it names (T20-PAR-03)
+
+ORIGINAL: this project's own driver contract (§13.4), with no external source.
+It defines no equation. No GPL-licensed source was consulted. Written
+2026-12-21. `src/bin/par.rs` (`UnusedGroup`, `stated_entries`,
+`unused_case_settings`, `unused_notice`, `krylov_gates`) is the code and
+`tests/par_driver.rs` its test.
+
+**The defect, measured** (the HEAD binary of 2026-12-20, source-identical to
+`04b1c27`). `ofgpu-par <case>` loaded the case's controls with
+`common::load_case` and dropped them (`let (m, _cc, lowered) = ...`). The gates
+of §138.8 run their own systems with their own controls (`krylov_controls`:
+tolerance 1e-10 in f64, `max_iter` 600, `Diagonal`). Nothing said so:
+
+- **Dictionary route** (a generated 16×16×1 cavity, `-np 2 -method hilbert`).
+  Eight variants, each turning ONE thing, left stdout byte-identical once times
+  were masked: `solvers/p` → `PCG`, `tolerance 1e-03`, `relTol 0.5`,
+  `maxIter 5` (the KRYLOV lines still said "to 1e-10");
+  `relaxationFactors/fields/p` 0.9 with `nNonOrthogonalCorrectors 2` and a
+  `residualControl`; `div(phi,U)` → `Gauss upwind` with `laplacianSchemes`
+  `uncorrected`; `controlDict` `endTime 500`, `deltaT 0.25`; `nu` 1e-2 with
+  `RAS/model kOmegaSST`; `0/U`'s lid 1 → 5 m/s; an added
+  `system/decomposeParDict` (`numberOfSubdomains 4; method scotch;`); and
+  `-backend pcg` and `-backend pbicgstab`. `-sweeps 4` and a 16×17 mesh did
+  move stdout. `-alpha` is honoured in the code; the HALO gate prints only
+  counts, so its value never shows.
+- **JSONC route** (`cases/plume.jsonc` at 28×12×5). Five more settings left
+  stdout identical: `numerics.solvers` `p`, `numerics.relaxation`,
+  `physics.fluid.nu` ×1000, `turbulence.model` `kOmegaSST`, `initial.U`; and
+  `-backend pcg`.
+- **`-check` claimed a laminar SIMPLE run.** Of the 47 shipped cases (every
+  tracked `cases/**/*.jsonc` and six case directories), exactly 18 printed
+  "`ofgpu-par -check: <case> takes the decomposed laminar SIMPLE path (SPEC-LIT
+  139.10)`" and exited 0: the 16 JSONC cases `channelDns180`, `channelDns395`,
+  `channelDns590`, `channelPeriodicFluxLowRe`, `channelPeriodicFluxWF`,
+  `channelPeriodicWF`, `channelThermalWF`, `flatPlateLaminar`,
+  `pipeTurb2358`, `pipeTurb576`, `plume` (kEpsilon, buoyant), `plumeMcCaffrey`,
+  `t3aPlateGamma`, `t3aPlateLM`, `zpgPlateSA`, `zpgPlateSST`, and the
+  directories `cases/channel` and `cases/plumeB`. The generated kEpsilon
+  cavity printed the same sentence. The case mode takes no SIMPLE path at all.
+- **`-check` skipped the run's own value checks.** `-check -np 100000 -method
+  metis` exited 0 with the sentence; the run refuses both.
+- **`-solve simple -method all` ran Hilbert, silently** (`parse_solve` mapped
+  `all` → `hilbert`; `-n 8 -np 2 -method all` and `-method hilbert` printed the
+  same lines, times masked), and `-method metis` was refused only after the
+  serial cavity had run on the device.
+
+**The decisions** (taken by recommendation under the rule of 2026-12-20, that a
+stated setting silently not honoured is a defect):
+
+- **D1. The case mode honours the mesh, and only the mesh.** The gates are
+  §138.8's by design: synthetic systems on the case's geometry, compared bit
+  for bit with the whole mesh. Honouring the case's `solvers/p` would not make
+  the gate solve the case's pressure, and a case's `DIC` is block-local on a
+  rank (§138.6), which would break the bitwise KRYLOV gate.
+- **D2. What counts as stated** - a rule by construction, not a list of file
+  names, so a setting file ofgpu learns to read later is covered with no edit.
+  Dictionary route, in this order: (1) every regular file directly in
+  `system/`, then in `constant/`, each byte-sorted by name, names starting
+  with `.` skipped, subdirectories not entered (`constant/polyMesh` IS the
+  mesh); (2) each file's group carries its stated entries (`stated_entries`:
+  `sub_keys("")` without `FoamFile`, `solvers` replaced by `solvers/<name>`,
+  byte-sorted), or is the bare path when the file does not parse; (3) two
+  statements are honoured trivially and skipped - `constant/dynamicMeshDict`
+  stating no `dynamicFvMesh` or `staticFvMesh`, and
+  `constant/radiationProperties` stating no `radiationModel` or `none` (every
+  other value of either is refused earlier by §139.10); (4) one group `0/`
+  listing every regular file in `<case>/0/`, byte-sorted. JSONC route:
+  `serde_json::to_value(&read_case_jsonc(case)?)`'s top-level keys; `$schema`,
+  `name` and `mesh` are honoured; `physics`, `turbulence`, `patches`,
+  `initial`, `numerics`, `run`, `output`, `sources` are listed in this order
+  when present, then any other key byte-sorted; `patches` is listed with the
+  byte-sorted union of every rule's keys other than `match` and `kind`, and
+  only when that union is not empty. Optional blocks serialise only when
+  stated (`skip_serializing_if`), so presence is statement. The blocks the
+  loader refuses and `motion` never reach the list.
+- **D3. Where, and in what order**, all before any device is opened: (1)
+  `parse`; (2) `refuse_unbuilt_transport`; (3) `refuse_unconverted` (§139.10,
+  unchanged texts and order, `Error::Config`); (4) `common::load_case` (every
+  loader refusal keeps its text and order); (5) `refuse_motion_block`; (6) the
+  `-np` and `-method` value checks, unchanged, now for `-check` too; (7) the
+  notice N1; (8) `-check` prints C1 and returns, or the run opens the device.
+- **D4. `-backend pcg|pbicgstab` is honoured.** It selects the KRYLOV gate's
+  solver (`krylov_gates`): `pcg` runs PCG only, `pbicgstab` PBiCGStab only,
+  and without the flag both run, which is the run before this unit and the
+  default. The kept solver's lines are bit-identical to the no-flag run's.
+  USAGE's "default pbicgstab" was false (both ran) and is corrected, as is the
+  studio registry's default. `fft`, `cufft` and every other value keep
+  §139.10's refusals verbatim.
+- **D5 (ADDENDUM 1). Notice by default.** The case mode NAMES the settings it
+  does not use in one notice per run (N1, the whole list) and refuses nothing
+  new. Basis: the case mode is a mesh-only decomposition gate by design (D1);
+  the rule targets silence, and with C1's true sentence plus a notice printed
+  once on every run nothing is silent; refusing would flip the 18 shipped
+  `-check` runs to exit 1, change §138.8's row gate and refuse every studio
+  launch; and it matches T20-GAMG-01's "stated, inert, now printed". So
+  `ofgpu-par` gains no `-permissive` flag.
+- **D7. `-check` (C1)** runs D3 steps 1-7, then prints one stdout line naming
+  the KRYLOV solvers the run would use and the mesh's cell count. It opens no
+  device.
+- **D8. `-solve simple -method`** accepts `hilbert`, `linear`, `roundrobin`
+  only, checked in `parse_solve` (R4, `Error::Config`), before any device.
+  `-method hilbert` is the former `-method all` run byte for byte;
+  `-bench`'s `-method` check is the precedent. `-solve restart` takes no
+  `-method`, unchanged.
+- **D9. Not changed:** the gates, their systems and controls and every printed
+  gate line; `-solve restart`, `-bench`, `distflow`, every library file and
+  kernel; §139.10's list and its texts, including the closing clause "a
+  decomposed run takes the laminar incompressible SIMPLE path only";
+  `ofgpu-decompose`, which has the same defect (T20-PAR-03b).
+- **D10.** This subsection is the home, because the case mode is §138.8's
+  driver. (D6 of the brief, `-permissive`, was dropped by ADDENDUM 1.)
+
+**C-H, the honoured-entries contract** (T20-PAR-03 + ADDENDUM 1; T18-PAR-01 and
+T18-PAR-02 cite it):
+
+> **C-H (T20-PAR-03 + Addendum 1, SPEC-LIT §138.9).** In every `ofgpu-par` mode,
+> each input's statements are either in that mode's HONOURED set (Table H) or in
+> its complement.
+> - The complement of a case or a file input is named, entry by entry, in ONE
+>   notice (N1). It is printed once per run on stderr, after the mode's refusals
+>   and before any device is opened (`unused_notice`).
+> - The run is otherwise unchanged, and its exit code is the run's.
+> - Command-line values outside a mode's honoured set stay refused by name, as
+>   today (§139.10, §138.8, R4).
+> - A unit that makes a mode honour a statement moves exactly that statement
+>   from the complement to the honoured set of that row, and changes no other
+>   row.
+
+**Table H.**
+
+| mode / input | honoured | complement (named in N1 for an input; refused by name on the command line) |
+|---|---|---|
+| case mode, the case (`ofgpu-par <case>`) | dictionary: `constant/polyMesh/*`; `constant/dynamicMeshDict` with no `dynamicFvMesh` or `staticFvMesh`; `constant/radiationProperties` with no `radiationModel` or `none`. JSONC: `$schema`, `name`, `mesh`, every `patches[]` rule's `match` and `kind` | named in N1: dictionary: every other regular file directly in `system/` and `constant/` (with its stated entries), and every regular file in `0/`. JSONC: `physics`, `turbulence`, `patches` (its per-field keys), `initial`, `numerics`, `run`, `output`, `sources`, and any other block the reader keeps. It comes after §139.10's list and the loader's refusals, which keep their texts and order (D3) |
+| case mode, the command line | `-np`, `-comm threads`, `-method hilbert\|linear\|roundrobin\|all`, `-sweeps`, `-alpha`, `-quiet`, `-check`, `-backend pcg\|pbicgstab` (the KRYLOV gate's solver) | refused by name: `-graph`, `-backend fft\|cufft\|<other>` (§139.10, unchanged); `-comm mpi` and a PMI environment (§138.8) |
+| `-solve simple`, the command line | `-n`, `-np`, `-method hilbert\|linear\|roundrobin`, `-quiet` | refused by name: `-method all` or any other value (R4, at parse) |
+| `-solve simple -fvSolution FILE` (**T18-PAR-02; not in the tree at T20-PAR-03**) | FILE's `solvers/p` entry, the one `io::case::read_solver_controls(.., "p")` resolves | named in N1 with T18-PAR-02's head: every other entry of FILE |
+| `-solve restart`, `-bench strong\|weak` | every flag they parse | none (an unknown option is refused at parse, as today) |
+
+**The texts, verbatim.** `{case}` is `args.case.display()`.
+
+- **N1** (stderr, ONE `eprintln!` per run at D3 step 7, under `-quiet` and on
+  `-check` runs too; never changes the exit code) is
+  `format!("{prog}: note: {head} Not used:\n{lines}\n  ({tail})")`, `lines`
+  each `"  " + g.line()` joined by `\n` (`g.line()` is `label (e1, e2, ...)`,
+  or `label` alone when the group has no entries). In the case mode `prog` is
+  `ofgpu-par`, `head` is `{case}: the case mode runs the MAP, HALO, REDUCTION
+  and KRYLOV gates of SPEC-LIT 138.8 on the case's mesh with the gates' own
+  systems and controls, and uses nothing else the case states (SPEC-LIT
+  138.9).` and `tail` is `the gates run the same with or without them;
+  ofgpu-par solves a flow decomposed only in -solve simple, the lid-driven
+  cavity of SPEC-LIT 139.4`. A mesh-only case plus `system/fvSolution`
+  (`solvers { p {...} U {...} } SIMPLE {...}`), `system/decomposeParDict`
+  and `0/U` prints, exactly:
+
+  ```text
+  ofgpu-par: note: <case>: the case mode runs the MAP, HALO, REDUCTION and KRYLOV gates of SPEC-LIT 138.8 on the case's mesh with the gates' own systems and controls, and uses nothing else the case states (SPEC-LIT 138.9). Not used:
+    system/decomposeParDict (method, numberOfSubdomains)
+    system/fvSolution (SIMPLE, solvers/U, solvers/p)
+    0/ (U)
+    (the gates run the same with or without them; ofgpu-par solves a flow decomposed only in -solve simple, the lid-driven cavity of SPEC-LIT 139.4)
+  ```
+
+- **C1** (the `-check` stdout line; `{names}` is `krylov_gates`' labels joined
+  by `, `, `{n}` the mesh's cell count): `ofgpu-par -check: {case}: the case
+  mode runs the MAP, HALO, REDUCTION and KRYLOV ({names}) gates of SPEC-LIT
+  138.8 on this mesh of {n} cells with the gates' own systems; it solves none
+  of the case's equations (SPEC-LIT 138.9)`
+- **R4** (`Error::Config`, `parse_solve`): `-method '{v}': known for -solve
+  simple: hilbert, linear, roundrobin (one partitioner per rank count,
+  SPEC-LIT 139.4)`
+
+**What must hold.** Class D: bytes and counts. `par_driver` went from 5 tests
+to 8.
+
+| test | what it asserts | failing first (the stubs: `unused_case_settings` empty, `krylov_gates` both, `-check`'s old sentence before the value checks, `parse_solve` unchanged) |
+|---|---|---|
+| `par_case_mode_names_every_setting_it_does_not_use` (host; every command `-check`) | (a) the three-file case above: exit 0, stdout C1 (`64 cells`, `PCG, PBiCGStab`), stderr exactly N1; (b) a mesh-only case (the generated cavity minus `system/`, `0/` and every file directly in `constant/`): C1, stderr empty; (c) one file on a fresh mesh-only case, five times (`system/fvSolution`, `system/controlDict`, `system/decomposeParDict`, `constant/momentumTransport`, `0/p`): exit 0, C1, one N1 whose only group line is the file's; (d) a static `dynamicMeshDict` and `radiationModel none`: stderr empty; (e) the generated cavity: one N1 with 6 groups, among them `constant/momentumTransport (RAS, simulationType)`, `constant/physicalProperties (nu, viscosityModel)` and `0/ (T, U, epsilon, k, nuTilda, nut, omega, p)`; (g) the plume at 28×12×5: C1 with `1680 cells`, N1's six groups `physics`, `turbulence`, `patches (T, U, epsilon, k, nut, omega, p)`, `initial`, `numerics`, `run`; (h) `-np 100000` refused naming `only 64 cells`, `-method metis` naming `'metis'`, neither stderr holding a notice | (a) failed: stdout was the old sentence, stderr empty; (b) and (h), measured by hand on the stub binary: the old sentence, and `-check -np 100000` and `-check -method metis` exited 0 |
+| `par_backend_selects_the_krylov_gate` (GPU, both builds; a mesh-only cavity 8×8×1, `-np 2 -method hilbert -quiet`) | no flag: 2 PCG and 2 PBiCGStab PASS lines; `-backend pcg`: 2 PCG, 0 PBiCGStab, its lines equal to the no-flag run's; `-backend pbicgstab` likewise; the verdict `PASS - 1 worlds, 2 rotations`; stderr empty; `-check -backend pcg` and `pbicgstab` print C1 naming that solver alone. Measured f64: PCG `[26, 26]` (whole mesh 26), PBiCGStab `[18, 18]` (18) | the `pcg` run printed 2 PBiCGStab lines |
+| `par_solve_simple_refuses_an_unknown_method_by_name` (host) | `-solve simple -n 4 -np 1 -method all` refused naming `-method 'all'`, `known for -solve simple`, `hilbert, linear, roundrobin`, `139.4`; `-method metis` naming `-method 'metis'` | `all` ran the cavity and exited 0; `metis` was refused only after the serial cavity |
+| `par_threads_gates_pass_on_a_small_plume` (moved) | every stdout assertion unchanged; stderr is exactly one N1 with the six JSONC groups | stderr was empty |
+| `par_check_refuses_every_unconverted_path_by_name` | unchanged: its turned sides are refused before the notice; its base sides exit 0 with the notice on stderr | passed |
+
+**The proof** (BEFORE: HEAD `4203d4f`'s release build; AFTER: this unit's).
+The brief's runner `run_proof_a1.sh` and checker `compare_proof_a1.py` printed
+`PROOF OK`, times and paths masked: B1 (the small plume, `-np 2,3 -method
+hilbert`), B1q (`-np 2 -quiet`) and B2 (a generated 16×16×1 cavity, `-np 2,3
+-method all`), the same commands both sides: stdout identical, BEFORE stderr
+empty, AFTER stderr exactly one N1 with 6 groups; B3/B3n (a mesh-only 16×16×1
+cavity, `-np 2,3,4 -quiet` and `-np 2`) and B5 (`-solve simple -n 16 -np 1,2`,
+`-solve restart -n 8 -np 1,2 -iters 1`): stdout and stderr identical; B4
+(`-backend pcg` and `pbicgstab`): B3n's BEFORE stdout with the other solver's
+7 lines removed (6 gate lines and its "whole mesh" line), stderr empty;
+`-check` on the full cavity: C1 (256 cells, both solvers) and one N1 with 6
+groups, on the mesh-only one: C1 and an empty stderr. `ofgpu-validate -sections
+1-10,13,16` BEFORE against AFTER: `ROWS IDENTICAL 359` (no library file moved).
+
+**The shipped cases** (`ofgpu-par <case> -check` over the 47, stdout and
+stderr apart). Every exit code is unchanged: the 29 refused before (dust,
+chemistry, the gas block, the CHT and dc formats, retired cases, missing
+meshes) are refused with byte-identical lines, because their refusal precedes
+the notice. Exactly the 18 lines above changed: each keeps exit 0, its stdout
+is C1 and its stderr one N1 - 7 groups for `channelDns180`, `channelDns395`,
+`channelDns590`, `channelPeriodicFluxLowRe`, `channelPeriodicFluxWF`,
+`channelPeriodicWF`, `pipeTurb2358`, `pipeTurb576` (`physics`, `turbulence`,
+`patches (...)`, `initial`, `numerics`, `run`, `sources`) and `cases/plumeB`
+(`controlDict`, `fvSchemes`, `fvSolution`, `constant/g`, `momentumTransport`,
+`physicalProperties`, `0/`); 6 for `channelThermalWF`, `plume`,
+`plumeMcCaffrey`, `t3aPlateGamma`, `t3aPlateLM`, `zpgPlateSA`, `zpgPlateSST`
+and `cases/channel` (its `fvSolution` line carries
+`solvers/"(U|k|epsilon|omega|nuTilda|T)"` with the quotes, as `FoamDict`
+keeps them); 5 for `flatPlateLaminar` (no `turbulence`). Every group line
+equals the one the brief derived independently of the Rust code.
+
+**Both builds.** `par_driver` runs 8 tests in f64 and under `--features
+single`, all passing. `par_backend_selects_the_krylov_gate` measured PCG
+`[16, 16]` (whole mesh 16) and PBiCGStab `[12, 12]` (12) under single, whose
+tolerance is 1e-5.
+
+**Not claimed.** `ofgpu-decompose <case>` reads the mesh and drops the
+controls in the same way (T20-PAR-03b). No gate's numerics moved. Nothing here
+runs over MPI or on more than one GPU (deferred by the user). Field files in
+time directories other than `0/` are not listed; `system/decomposeParDict` is
+read by no binary (`-np` and `-method` take the command line).
+
 ---
 
 ## 139. Distributed flow — the flow solver on a part of a cut mesh
@@ -59681,6 +59917,15 @@ the case takes the decomposed laminar SIMPLE path, and exits: no GPU is
 opened. The JSONC route's blocks (parcels, chemistry, radiation, dust,
 vent, motion) are refused by `common::load_case` itself, exactly as they
 are for the run.
+
+*(2026-12-21, T20-PAR-03) Correction: the case mode never took the
+decomposed SIMPLE path. It runs §138.8's gates on the case's mesh and nothing
+else. Measured in §138.9: eight dictionary settings, five JSONC settings and
+`-backend pcg` left every printed line identical. `-check` now runs every
+check the run makes before it opens a device, prints §138.9's sentence, and
+names the case's unused settings on stderr. In the table above, `-backend
+pbicgstab` and `pcg` select the KRYLOV gate's solver (§138.9); the refusals
+are unchanged.*
 
 **The twins (run 2).** The gate's first misses lived in the face
 INTERPOLATION, not the matrix: on a part a processor face's field value is

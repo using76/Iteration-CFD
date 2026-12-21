@@ -104,25 +104,23 @@ fn par_refuses_bad_options() {
 /// -comm threads`: 3 partitioners x (2 + 3 + 4) rotations = 27 rotations,
 /// each with a MAP, HALO and REDUCTION line and a PCG and PBiCGStab line,
 /// every one PASS, and the verdict PASS with exit status 0.
+///
+/// SPEC-LIT 138.9 (T20-PAR-03): the run names the case's unused settings in
+/// ONE notice on stderr - the six JSONC blocks - and its stdout is unchanged.
 #[test]
 fn par_threads_gates_pass_on_a_small_plume() {
-    let src = std::fs::read_to_string(plume()).expect("read cases/plume.jsonc");
-    let full = "\"cells\":  [98, 42, 20]";
-    assert_eq!(src.matches(full).count(), 1, "the plume case's cell line moved");
-    let small = src.replace(full, "\"cells\":  [28, 12, 5]");
-    let dir = std::env::temp_dir().join(format!("ofgpu-par-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let case = dir.join("plume_small.jsonc");
-    std::fs::write(&case, small).expect("write the case");
-
+    let case = small_plume("gates");
     let o = exe()
         .arg(&case)
         .args(["-np", "2,3,4", "-comm", "threads", "-quiet"])
         .output()
         .expect("run ofgpu-par");
-    let _ = std::fs::remove_dir_all(&dir);
+    if let Some(dir) = case.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
     let (out, err) = text(&o);
     assert!(o.status.success(), "ofgpu-par failed:\n{out}\n{err}");
+    assert_eq!(notice_groups(&err), PLUME_GROUPS, "the notice: {err}");
 
     let count = |gate: &str| {
         out.lines()
@@ -156,8 +154,94 @@ fn base_case(tag: &str) -> PathBuf {
     dir
 }
 
-/// `-check` accepts `dir`: exit 0 and the line saying the case takes the
-/// decomposed laminar SIMPLE path.
+/// SPEC-LIT 138.9 (T20-PAR-03): the generated cavity of [`base_case`] with
+/// `system/`, `0/` and every regular file directly in `constant/` removed -
+/// `constant/polyMesh/` alone, a case that states nothing but its mesh.
+fn mesh_only_case(tag: &str) -> PathBuf {
+    let dir = base_case(tag);
+    std::fs::remove_dir_all(dir.join("system")).expect("remove system/");
+    std::fs::remove_dir_all(dir.join("0")).expect("remove 0/");
+    for e in std::fs::read_dir(dir.join("constant")).expect("read constant/") {
+        let p = e.expect("constant/ entry").path();
+        if p.is_file() {
+            std::fs::remove_file(&p).expect("remove a constant/ file");
+        }
+    }
+    assert!(dir.join("constant/polyMesh/owner").is_file(), "the mesh is gone");
+    dir
+}
+
+/// `cases/plume.jsonc` at 28 x 12 x 5 cells, written to its own temp dir.
+fn small_plume(tag: &str) -> PathBuf {
+    let src = std::fs::read_to_string(plume()).expect("read cases/plume.jsonc");
+    let full = "\"cells\":  [98, 42, 20]";
+    assert_eq!(src.matches(full).count(), 1, "the plume case's cell line moved");
+    let small = src.replace(full, "\"cells\":  [28, 12, 5]");
+    let dir = std::env::temp_dir().join(format!("ofgpu-par-test-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let case = dir.join("plume_small.jsonc");
+    std::fs::write(&case, small).expect("write the case");
+    case
+}
+
+/// SPEC-LIT 138.9's C1: the `-check` stdout line for `case`.
+fn check_line(case: &Path, n: usize, names: &str) -> String {
+    format!(
+        "ofgpu-par -check: {}: the case mode runs the MAP, HALO, REDUCTION and KRYLOV ({names}) \
+         gates of SPEC-LIT 138.8 on this mesh of {n} cells with the gates' own systems; it solves \
+         none of the case's equations (SPEC-LIT 138.9)",
+        case.display()
+    )
+}
+
+/// SPEC-LIT 138.9's N1 for a case directory, its group lines given.
+fn notice_for(case: &Path, groups: &[&str]) -> String {
+    let lines: Vec<String> = groups.iter().map(|g| format!("  {g}")).collect();
+    format!(
+        "ofgpu-par: note: {}: the case mode runs the MAP, HALO, REDUCTION and KRYLOV gates of \
+         SPEC-LIT 138.8 on the case's mesh with the gates' own systems and controls, and uses \
+         nothing else the case states (SPEC-LIT 138.9). Not used:\n{}\n  (the gates run the same \
+         with or without them; ofgpu-par solves a flow decomposed only in -solve simple, the \
+         lid-driven cavity of SPEC-LIT 139.4)",
+        case.display(),
+        lines.join("\n")
+    )
+}
+
+/// The group lines of `err`, which must be exactly ONE N1 notice and nothing
+/// else (blank lines aside), each without its two leading spaces.
+fn notice_groups(err: &str) -> Vec<String> {
+    let lines: Vec<&str> = err.lines().filter(|l| !l.is_empty()).collect();
+    assert!(lines.len() >= 3, "not a notice: {err}");
+    assert!(
+        lines[0].starts_with("ofgpu-par: note: ") && lines[0].ends_with(" Not used:"),
+        "the notice's first line: {err}"
+    );
+    assert!(
+        lines[lines.len() - 1].starts_with("  (the gates run the same with or without them;"),
+        "the notice's last line: {err}"
+    );
+    assert_eq!(err.matches("Not used:").count(), 1, "one notice: {err}");
+    let body = &lines[1..lines.len() - 1];
+    for l in body {
+        assert!(l.starts_with("  ") && !l.starts_with("   "), "a group line: {l:?} in {err}");
+    }
+    body.iter().map(|l| l[2..].to_string()).collect()
+}
+
+/// The six groups a JSONC plume states outside its mesh (SPEC-LIT 138.9).
+const PLUME_GROUPS: [&str; 6] = [
+    "physics",
+    "turbulence",
+    "patches (T, U, epsilon, k, nut, omega, p)",
+    "initial",
+    "numerics",
+    "run",
+];
+
+/// `-check` accepts `dir`: exit 0 and its `-check:` line (SPEC-LIT 138.9's
+/// C1; a case's unused settings are named on stderr, which this ignores).
 fn accepted(cmd: &mut Command) {
     let o = cmd.output().expect("run ofgpu-par -check");
     let (out, err) = text(&o);
@@ -275,4 +359,189 @@ fn par_check_refuses_every_unconverted_path_by_name() {
     let d = base_case("graph");
     accepted(exe().arg(&d).arg("-check"));
     refused(exe().arg(&d).arg("-check").arg("-graph"), &["CUDA-graph capture", "139.10"]);
+}
+
+/// Runs `ofgpu-par <case> -check [extra]` and returns (exit 0?, stdout, stderr).
+fn check_run(case: &Path, extra: &[&str]) -> (bool, String, String) {
+    let o = exe().arg(case).arg("-check").args(extra).output().expect("run ofgpu-par -check");
+    let (out, err) = text(&o);
+    (o.status.success(), out, err)
+}
+
+/// SPEC-LIT 138.9 (T20-PAR-03, ADDENDUM 1), contract C-H on the case mode:
+/// every setting a case states outside its mesh is NAMED in one notice on
+/// stderr (N1), after every refusal and before any device; `-check` prints
+/// C1 and the exit code is the run's. Host only: every command is `-check`.
+#[test]
+fn par_case_mode_names_every_setting_it_does_not_use() {
+    let both = "PCG, PBiCGStab";
+    let fv = "solvers\n{\n    p { solver PCG; preconditioner DIC; tolerance 1e-06; relTol 0; }\n    \
+              U { solver PBiCGStab; preconditioner diagonal; tolerance 1e-06; relTol 0; }\n}\n\
+              SIMPLE { nNonOrthogonalCorrectors 0; }\n";
+    let dpd = "numberOfSubdomains 4;\nmethod scotch;\n";
+    let write = |d: &Path, rel: &str, body: &str| {
+        let p = d.join(rel);
+        std::fs::create_dir_all(p.parent().expect("a parent")).expect("mkdir");
+        std::fs::write(p, body).expect("write");
+    };
+
+    // (a) The exact text: three files on a mesh-only case.
+    let f = mesh_only_case("r1");
+    write(&f, "system/fvSolution", fv);
+    write(&f, "system/decomposeParDict", dpd);
+    write(&f, "0/U", "internalField uniform (0 0 0);\n");
+    let (ok, out, err) = check_run(&f, &[]);
+    assert!(ok, "refused:\n{out}\n{err}");
+    assert_eq!(out, check_line(&f, 64, both) + "\n");
+    let want = notice_for(
+        &f,
+        &[
+            "system/decomposeParDict (method, numberOfSubdomains)",
+            "system/fvSolution (SIMPLE, solvers/U, solvers/p)",
+            "0/ (U)",
+        ],
+    );
+    assert_eq!(err, want + "\n");
+
+    // (b) The mesh-only case: C1 and nothing on stderr.
+    let f0 = mesh_only_case("r1-base");
+    let (ok, out, err) = check_run(&f0, &[]);
+    assert!(ok, "refused:\n{out}\n{err}");
+    assert_eq!(out, check_line(&f0, 64, both) + "\n");
+    assert_eq!(err, "");
+
+    // (c) One file on a fresh mesh-only case, five times.
+    let rows = [
+        ("system/fvSolution", fv, "system/fvSolution (SIMPLE, solvers/U, solvers/p)"),
+        ("system/controlDict", "endTime 1;\ndeltaT 1;\n", "system/controlDict (deltaT, endTime)"),
+        ("system/decomposeParDict", dpd, "system/decomposeParDict (method, numberOfSubdomains)"),
+        ("constant/momentumTransport", "simulationType laminar;\n", "constant/momentumTransport (simulationType)"),
+        ("0/p", "internalField uniform 0;\n", "0/ (p)"),
+    ];
+    for (k, (rel, body, line)) in rows.into_iter().enumerate() {
+        let d = mesh_only_case(&format!("r1-c{k}"));
+        write(&d, rel, body);
+        let (ok, out, err) = check_run(&d, &[]);
+        assert!(ok, "{rel}: refused:\n{out}\n{err}");
+        assert_eq!(out, check_line(&d, 64, both) + "\n", "{rel}");
+        assert_eq!(notice_groups(&err), [line], "{rel}");
+    }
+
+    // (d) Honoured trivially: a static dynamicMeshDict, radiationModel none.
+    for (k, (rel, body)) in [
+        ("constant/dynamicMeshDict", "dynamicFvMesh staticFvMesh;\n"),
+        ("constant/radiationProperties", "radiationModel none;\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let d = mesh_only_case(&format!("r1-d{k}"));
+        write(&d, rel, body);
+        let (ok, out, err) = check_run(&d, &[]);
+        assert!(ok, "{rel}: refused:\n{out}\n{err}");
+        assert_eq!(out, check_line(&d, 64, both) + "\n", "{rel}");
+        assert_eq!(err, "", "{rel}");
+    }
+
+    // (e) The generated case: one notice, six groups.
+    let full = base_case("full");
+    let (ok, out, err) = check_run(&full, &[]);
+    assert!(ok, "refused:\n{out}\n{err}");
+    assert_eq!(out, check_line(&full, 64, both) + "\n");
+    let g = notice_groups(&err);
+    assert_eq!(g.len(), 6, "{err}");
+    for want in [
+        "constant/momentumTransport (RAS, simulationType)",
+        "constant/physicalProperties (nu, viscosityModel)",
+        "0/ (T, U, epsilon, k, nuTilda, nut, omega, p)",
+    ] {
+        assert!(g.iter().any(|l| l == want), "no `{want}`: {err}");
+    }
+    for head in ["system/controlDict (", "system/fvSchemes (", "system/fvSolution ("] {
+        assert!(g.iter().any(|l| l.starts_with(head)), "no `{head}`: {err}");
+    }
+    assert!(err.contains("solvers/p"), "{err}");
+
+    // (g) JSONC: the six blocks, never `mesh`.
+    let plume_case = small_plume("r1-jsonc");
+    let (ok, out, err) = check_run(&plume_case, &[]);
+    if let Some(dir) = plume_case.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    assert!(ok, "refused:\n{out}\n{err}");
+    assert_eq!(out, check_line(&plume_case, 1680, both) + "\n");
+    assert_eq!(notice_groups(&err), PLUME_GROUPS);
+
+    // (h) D3's order: the value checks run before the notice and refuse.
+    let err = refused(
+        exe().arg(&full).arg("-check").args(["-np", "100000"]),
+        &["-np 100000", "only 64 cells"],
+    );
+    assert!(!err.contains("Not used:") && !err.contains("138.9"), "{err}");
+    let err = refused(exe().arg(&full).arg("-check").args(["-method", "metis"]), &["'metis'"]);
+    assert!(!err.contains("Not used:") && !err.contains("138.9"), "{err}");
+}
+
+/// SPEC-LIT 138.9 (D4): `-backend pcg|pbicgstab` selects the KRYLOV gate's
+/// solver; without it both run. The kept solver's lines equal the no-flag
+/// run's, string for string. GPU, both builds.
+#[test]
+fn par_backend_selects_the_krylov_gate() {
+    let f0 = mesh_only_case("backend-run");
+    let run = |extra: &[&str]| -> String {
+        let o = exe()
+            .arg(&f0)
+            .args(["-np", "2", "-method", "hilbert", "-quiet"])
+            .args(extra)
+            .output()
+            .expect("run ofgpu-par");
+        let (out, err) = text(&o);
+        assert!(o.status.success(), "ofgpu-par {extra:?} failed:\n{out}\n{err}");
+        assert_eq!(err, "", "{extra:?}: stderr");
+        let last = out.lines().last().unwrap_or("");
+        assert!(last.starts_with("ofgpu-par: PASS - 1 worlds, 2 rotations"), "{extra:?}: {last}");
+        out
+    };
+    let lines = |out: &str, label: &str| -> Vec<String> {
+        out.lines()
+            .filter(|l| l.contains(&format!(" {label} PASS - ")))
+            .map(str::to_string)
+            .collect()
+    };
+    let both = run(&[]);
+    let (pcg, bicg) = (lines(&both, "PCG      "), lines(&both, "PBiCGStab"));
+    assert_eq!((pcg.len(), bicg.len()), (2, 2), "{both}");
+    for l in pcg.iter().chain(&bicg) {
+        println!("{l}");
+    }
+
+    let only_pcg = run(&["-backend", "pcg"]);
+    assert_eq!(lines(&only_pcg, "PBiCGStab").len(), 0, "{only_pcg}");
+    assert_eq!(lines(&only_pcg, "PCG      "), pcg, "{only_pcg}");
+
+    let only_bicg = run(&["-backend", "pbicgstab"]);
+    assert_eq!(lines(&only_bicg, "PCG      ").len(), 0, "{only_bicg}");
+    assert_eq!(lines(&only_bicg, "PBiCGStab"), bicg, "{only_bicg}");
+
+    for (flag, names) in [("pcg", "PCG"), ("pbicgstab", "PBiCGStab")] {
+        let (ok, out, err) = check_run(&f0, &["-backend", flag]);
+        assert!(ok, "refused:\n{out}\n{err}");
+        assert_eq!(out, check_line(&f0, 64, names) + "\n");
+        assert_eq!(err, "");
+    }
+}
+
+/// SPEC-LIT 138.9 (D8, R4): `-solve simple -method` takes hilbert, linear or
+/// roundrobin only; `all` and an unknown name are refused at parse, before
+/// any device. Host.
+#[test]
+fn par_solve_simple_refuses_an_unknown_method_by_name() {
+    refused(
+        exe().args(["-solve", "simple", "-n", "4", "-np", "1", "-method", "all"]),
+        &["-method 'all'", "known for -solve simple", "hilbert, linear, roundrobin", "139.4"],
+    );
+    refused(
+        exe().args(["-solve", "simple", "-n", "4", "-np", "1", "-method", "metis"]),
+        &["-method 'metis'", "known for -solve simple"],
+    );
 }
