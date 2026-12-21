@@ -776,7 +776,7 @@ If you want a velocity field, **pick one of the bold ones.**
 
 A JSONC case that states physics.compressible runs on ofgpu-compressible only: every other driver refuses it by name instead of solving it without its gas law (SPEC-LIT §125.8.3).
 
-`ofgpu-buoyant` (and `ofgpu-lowmach`) refuses by name a mesh with no `fixedValue` pressure patch whose velocity conditions prescribe a boundary flux that does not sum to zero (an inlet with no outlet), or that has an open patch whose flux no condition fixes (U `zeroGradient` or `inletOutlet`): give the outlet a `fixedValue` pressure. `-permissive` keeps today's run.
+`ofgpu-buoyant` (and `ofgpu-lowmach`, `ofgpu-vof`) refuses by name a mesh with no `fixedValue` pressure (`p_rgh` for `ofgpu-vof`) patch whose velocity conditions prescribe a boundary flux that does not sum to zero (an inlet with no outlet), or that has an open patch whose flux no condition fixes (U `zeroGradient` or `inletOutlet`): give the outlet a `fixedValue` pressure. `-permissive` keeps today's run.
 
 ### Which model goes to which driver
 

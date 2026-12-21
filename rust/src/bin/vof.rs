@@ -74,6 +74,21 @@
 //! rather than from the whole field is what makes it the SURGE front - the
 //! tongue running along the floor - rather than the outline of the collapsing
 //! bulk.
+//!
+//! # A `p_rgh` with no fixedValue anywhere
+//!
+//! A tank whose `p_rgh` has no Dirichlet patch is pinned, and its pressure
+//! equation then owns none of the boundary flux. When the velocity conditions
+//! prescribe a net inflow or outflow (an inlet under a closed top, R-V2) or
+//! leave a patch's flux to the momentum predictor (`U` `zeroGradient`,
+//! `inletOutlet` or `pressureInletOutletVelocity` there, R-V1), the
+//! difference is removed as a uniform source in every cell every step - the
+//! phase fraction is pushed past 1 or the other phase is destroyed - and the
+//! run used to finish silently. Both are refused by name at setup, before the
+//! first step or any write, from `ofgpu::simple::pinned_boundary`'s verdict
+//! (SPEC-LIT §5.5, §20.5); `-permissive` keeps today's run. A `p_rgh` that
+//! carries a VOF-family rule (`phaseHydrostaticPressure`) is not checked: its
+//! pinned state is re-decided from `alpha` every step.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -368,6 +383,41 @@ impl FloorRow {
 // ==========================================================================
 //  Driving
 // ==========================================================================
+
+/// SPEC-LIT §5.5, §20.5 (T20-VOF-12, R-V1/R-V2): `None` when p_rgh is not pinned or carries a VOF-family rule (D4).
+/// Ok for Balanced and Adaptive; Open -> R-V1, Unbalanced -> R-V2, through `unsupported_note`.
+fn refuse_unposed_pinned_tank(b: Option<&ofgpu::simple::PinnedBoundary>) -> Result<()> {
+    use ofgpu::simple::PinnedBoundary;
+    let Some(b) = b else {
+        return Ok(());
+    };
+    let Some(value) = b.value() else {
+        return Ok(());
+    };
+    let note = match b {
+        PinnedBoundary::Open { patch, .. } => format!(
+            "no patch of this mesh fixes p_rgh, so the flux through {patch} is whatever the momentum predictor \
+             makes it, nothing balances it against the rest of the boundary, and the difference appears or \
+             vanishes as a uniform source in every cell every step (SPEC-LIT §5.5, §20.5); give {patch} a \
+             fixedValue p_rgh (an atmosphere), or a velocity condition that fixes or closes its flux (fixedValue, \
+             a wall, slip)"
+        ),
+        _ => "no patch of this mesh fixes p_rgh, so the volume the velocity conditions put in cannot leave (or the \
+              volume they take out cannot be replaced): continuity has no solution, and the pressure equation \
+              removes the imbalance every step as a uniform sink (or source) in every cell - the phase fraction \
+              is pushed past 1 or the other phase is destroyed (SPEC-LIT §5.5, §20.5); give p_rgh a fixedValue \
+              patch (an atmosphere), or balance the prescribed inflow and outflow"
+            .to_string(),
+    };
+    ofgpu::io::contract::unsupported_note(
+        "patches (no pressure boundary)",
+        &value,
+        &["a fixedValue p_rgh patch (an atmosphere)"],
+        &note,
+        "the run as before (the boundary imbalance removed as a uniform source every step)",
+        (),
+    )
+}
 
 fn run(o: &Options) -> Result<()> {
     let case = o.case_dir.as_path();
@@ -837,6 +887,15 @@ fn run(o: &Options) -> Result<()> {
         let rho0 = find_restart_field(rd, "rho0")?;
         gpu.write(vof.rho_old_mut(), &from_restart_scalars(&rho0.internal))?;
     }
+
+    // SPEC-LIT §5.5, §20.5 (T20-VOF-12, R-V1/R-V2): a pinned p_rgh owns none
+    // of the boundary flux, so the velocity conditions must close it - checked
+    // after `initialise` and the restart overwrite, before the RAS build, the
+    // first step and any write. A p_rgh VOF-family rule re-decides the pinned
+    // state every step from alpha, so it is not decided here (D4).
+    let check = vof.pressure_is_pinned() && vof.p_rgh().vof_rules.is_empty();
+    let pinned_b = if check { Some(ofgpu::simple::pinned_boundary(&gpu, &hm, vof.u())?) } else { None };
+    refuse_unposed_pinned_tank(pinned_b.as_ref())?;
 
     // SPEC-LIT 20.6: the model, built and seeded the way ofgpu-buoyant
     // builds its own (§30.2), on the VOF flux. `raws` are the `0/`
@@ -2535,5 +2594,166 @@ mod vof_tests {
             Err(Error::Refused(m)) => assert!(m.contains("PIMPLE/pRefValue") && m.contains("SPEC-LIT 20.5"), "{m}"),
             other => panic!("sealed + pRefValue 0: expected Error::Refused, got {other:?}"),
         }
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT §5.5, §20.5 (T20-VOF-12): a pinned p_rgh's boundary
+    // ----------------------------------------------------------------------
+
+    const VOF12_UNBALANCED: &[&str] = &[
+        "patches (no pressure boundary)",
+        "net inflow",
+        "lowerWall",
+        "a fixedValue p_rgh patch (an atmosphere)",
+        "past 1",
+        "SPEC-LIT §5.5",
+    ];
+    const VOF12_OPEN: &[&str] =
+        &["atmosphere", "pressureInletOutletVelocity", "momentum predictor", "p_rgh", "SPEC-LIT §5.5"];
+
+    /// The refusal's text, or a panic naming `what`.
+    fn vof12_refused(r: Result<()>, what: &str) -> String {
+        match r {
+            Err(Error::Refused(m)) => m,
+            other => panic!("{what}: expected Error::Refused, got {other:?}"),
+        }
+    }
+
+    fn vof12_has_all(t: &str, want: &[&str], what: &str) {
+        for w in want {
+            assert!(t.contains(w), "{what}: the refusal does not name {w:?}:\n{t}");
+        }
+    }
+
+    /// T-V1 (T20-VOF-12 D2-D6): None, Balanced and Adaptive run; Unbalanced
+    /// is R-V2 and Open is R-V1, both by name.
+    #[test]
+    fn refuse_unposed_pinned_tank_follows_d2_to_d6() {
+        use ofgpu::simple::PinnedBoundary;
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive(), "the flag must be off here");
+        let p = |s: &str| s.to_string();
+        assert!(refuse_unposed_pinned_tank(None).is_ok());
+        let bal = PinnedBoundary::Balanced { net: 0.0, gross: 6.25e-5, scale: 6.25e-5 };
+        assert!(refuse_unposed_pinned_tank(Some(&bal)).is_ok());
+        let ada = PinnedBoundary::Adaptive { patch: p("lowerWall"), kind: "variableHeightFlowRateInletVelocity" };
+        assert!(refuse_unposed_pinned_tank(Some(&ada)).is_ok());
+
+        let unb = PinnedBoundary::Unbalanced { net: -3.125e-5, gross: 3.125e-5, scale: 3.125e-5, patch: p("lowerWall") };
+        let t = vof12_refused(refuse_unposed_pinned_tank(Some(&unb)), "Unbalanced");
+        vof12_has_all(&t, VOF12_UNBALANCED, "Unbalanced");
+
+        let open = PinnedBoundary::Open { patch: p("atmosphere"), kind: "pressureInletOutletVelocity" };
+        let t = vof12_refused(refuse_unposed_pinned_tank(Some(&open)), "Open");
+        vof12_has_all(&t, VOF12_OPEN, "Open");
+    }
+
+    const VOF12_ATM_U: &str =
+        "    atmosphere\n    {\n        type            pressureInletOutletVelocity;\n        value           uniform (0 0 0);\n    }";
+    const VOF12_ATM_ALPHA: &str =
+        "    atmosphere\n    {\n        type            inletOutlet;\n        inletValue      uniform 0;\n        value           uniform 0;\n    }";
+    const VOF12_ATM_P: &str = "    atmosphere\n    {\n        type            fixedValue;\n        value           uniform 0;\n    }";
+    const VOF12_ATM_ZG: &str = "    atmosphere\n    {\n        type            zeroGradient;\n    }";
+    const VOF12_LOWER_U: &str = "    lowerWall\n    {\n        type            noSlip;\n    }";
+    const VOF12_LOWER_ALPHA: &str = "    lowerWall\n    {\n        type            zeroGradient;\n    }";
+
+    /// The bottom made an inlet: a `patch`, U (0 0.05 0), alpha 1, so
+    /// Φ_in = 3.125e-5 m3/s over the 6.25e-4 m2 floor.
+    fn vof12_inlet(case: &Path) {
+        let b = "constant/polyMesh/boundary";
+        edit(case, b, "    lowerWall\n    {\n        type            wall;", "    lowerWall\n    {\n        type            patch;");
+        edit(case, "0/U", VOF12_LOWER_U, "    lowerWall\n    {\n        type            fixedValue;\n        value           uniform (0 0.05 0);\n    }");
+        edit(case, "0/alpha.water", VOF12_LOWER_ALPHA, "    lowerWall\n    {\n        type            fixedValue;\n        value           uniform 1;\n    }");
+    }
+
+    /// The atmosphere made a wall: U noSlip, alpha and p_rgh zeroGradient.
+    fn vof12_closed_top(case: &Path) {
+        let b = "constant/polyMesh/boundary";
+        edit(case, b, "    atmosphere\n    {\n        type            patch;", "    atmosphere\n    {\n        type            wall;");
+        edit(case, "0/U", VOF12_ATM_U, "    atmosphere\n    {\n        type            noSlip;\n    }");
+        edit(case, "0/alpha.water", VOF12_ATM_ALPHA, VOF12_ATM_ZG);
+        edit(case, "0/p_rgh", VOF12_ATM_P, VOF12_ATM_ZG);
+    }
+
+    /// The bin tests' own command line on `case`.
+    fn vof12_run(case: &Path) -> Result<()> {
+        let c = case.to_string_lossy().to_string();
+        let o = parse(&argv(&[c.as_str(), "-endTime", "0.004", "-deltaT", "0.0005", "-reportEvery", "1000"]))
+            .expect("the command line must parse");
+        run(&o)
+    }
+
+    /// T-V2 (T20-VOF-12 R-V2): an inlet and a closed top, so the inflow has
+    /// nowhere to go; refused before the first step, with nothing written.
+    #[test]
+    fn a_closed_tank_with_a_net_inflow_is_refused_before_any_step() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive());
+        let case = dam_break("vof12_closed");
+        vof12_inlet(&case);
+        vof12_closed_top(&case);
+        let t = vof12_refused(vof12_run(&case), "inlet + closed top");
+        vof12_has_all(&t, VOF12_UNBALANCED, "inlet + closed top");
+        assert!(written_time_dirs(&case).is_empty(), "a refused run wrote a time directory");
+    }
+
+    /// T-V3 (T20-VOF-12 R-V1): only the atmosphere's p_rgh made
+    /// zeroGradient, so its pressureInletOutletVelocity flux is the momentum
+    /// predictor's.
+    #[test]
+    fn a_dam_break_with_no_fixed_p_rgh_is_refused_naming_the_atmosphere() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive());
+        let case = dam_break("vof12_open0");
+        edit(&case, "0/p_rgh", VOF12_ATM_P, VOF12_ATM_ZG);
+        let t = vof12_refused(vof12_run(&case), "open top");
+        vof12_has_all(&t, &["atmosphere", "pressureInletOutletVelocity"], "open top");
+        assert!(written_time_dirs(&case).is_empty(), "a refused run wrote a time directory");
+    }
+
+    /// T-V4 (T20-VOF-12, the false-positive guard): (a) an inlet balanced by
+    /// a fixedValue (0 0.05 0) top is Balanced, and (b) a
+    /// variableHeightFlowRateInletVelocity inlet under a closed top is
+    /// Adaptive (D6); both still run and write.
+    #[test]
+    fn a_balanced_pinned_tank_and_an_adaptive_inflow_still_run() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive());
+
+        let a = dam_break("vof12_balanced");
+        vof12_inlet(&a);
+        edit(&a, "0/U", VOF12_ATM_U, "    atmosphere\n    {\n        type            fixedValue;\n        value           uniform (0 0.05 0);\n    }");
+        edit(&a, "0/alpha.water", VOF12_ATM_ALPHA, VOF12_ATM_ZG);
+        edit(&a, "0/p_rgh", VOF12_ATM_P, VOF12_ATM_ZG);
+        vof12_run(&a).unwrap_or_else(|e| panic!("(a) balanced: {e}"));
+        assert!(!written_time_dirs(&a).is_empty(), "(a) balanced: nothing written");
+
+        let b = dam_break("vof12_vhfr");
+        let bd = "constant/polyMesh/boundary";
+        edit(&b, bd, "    lowerWall\n    {\n        type            wall;", "    lowerWall\n    {\n        type            patch;");
+        edit(
+            &b,
+            "0/U",
+            VOF12_LOWER_U,
+            "    lowerWall\n    {\n        type            variableHeightFlowRateInletVelocity;\n        flowRate        3.125e-05;\n        alpha           alpha.water;\n        value           uniform (0 0 0);\n    }",
+        );
+        edit(
+            &b,
+            "0/alpha.water",
+            VOF12_LOWER_ALPHA,
+            "    lowerWall\n    {\n        type            variableHeightFlowRate;\n        lowerBound      0;\n        upperBound      1;\n        value           uniform 1;\n    }",
+        );
+        vof12_closed_top(&b);
+        vof12_run(&b).unwrap_or_else(|e| panic!("(b) adaptive: {e}"));
+        assert!(!written_time_dirs(&b).is_empty(), "(b) adaptive: nothing written");
     }
 }
