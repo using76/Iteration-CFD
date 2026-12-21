@@ -23,9 +23,11 @@
 //! time-loop solve's: download, re-gather and solve.
 //!
 //! The controls are the case's: a `p` entry that names GAMG is used as it
-//! stands; any other keeps its tolerance, `relTol`, iteration limits and
-//! check interval, and takes the GAMG cycle as the preconditioner of PCG
-//! on a symmetric system with a symmetric cycle, of PBiCGStab otherwise.
+//! stands; any other keeps its solver (PBiCGStab or PCG) and its tolerance,
+//! `relTol`, iteration limits and check interval, and takes the GAMG cycle
+//! as its preconditioner (SPEC-LIT §141.8.2). A PCG entry on an asymmetric
+//! system or cycle is refused by name, and `-permissive` runs it as
+//! PBiCGStab.
 //!
 //! Provenance: ORIGINAL - the backend's caching policy and controls
 //! mapping (*DESIGN*, SPEC-LIT §141.8) over the LITERATURE numerics of
@@ -90,20 +92,36 @@ impl GamgBackend {
         }
     }
 
-    /// SPEC-LIT §141.8: the case's entry if it names GAMG, else its
-    /// stopping rule with the GAMG cycle as the preconditioner of PCG
-    /// (symmetric system, `n_pre == n_post`) or of PBiCGStab.
-    pub fn resolve_controls(case: &SolverControls, symmetric: bool) -> SolverControls {
-        if case.solver == LinearSolverKind::Gamg || case.precon == Preconditioner::Gamg {
-            return *case;
+    /// SPEC-LIT §141.8.2 (T20-GAMG-01): the controls a solve runs with. An entry that names GAMG (solver or
+    /// preconditioner, §141.7) is returned as it stands. Any other keeps its solver and every other field and takes
+    /// the GAMG cycle as its preconditioner. A PCG entry the cycle cannot serve - the probe finds the system
+    /// asymmetric, or nPreSweeps != nPostSweeps (§141.5) - is refused by name (R-GM1); -permissive substitutes
+    /// PBiCGStab, the resolution this backend made before T20-GAMG-01.
+    pub fn resolve_controls(case: &SolverControls, symmetric: bool) -> Result<SolverControls> {
+        if names_gamg(case) {
+            return Ok(*case);
+        }
+        let run = SolverControls { precon: Preconditioner::Gamg, ..*case };
+        if case.solver != LinearSolverKind::PCG {
+            return Ok(run);
         }
         let cycle = &case.gamg.cycle;
-        let pcg = symmetric && cycle.n_pre == cycle.n_post;
-        SolverControls {
-            solver: if pcg { LinearSolverKind::PCG } else { LinearSolverKind::PBiCGStab },
-            precon: Preconditioner::Gamg,
-            ..*case
-        }
+        let why = if !symmetric {
+            "the pressure system is not symmetric".to_string()
+        } else if cycle.n_pre != cycle.n_post {
+            format!("nPreSweeps {} and nPostSweeps {} differ", cycle.n_pre, cycle.n_post)
+        } else {
+            return Ok(run);
+        };
+        let solver = crate::io::contract::unsupported_note(
+            "solvers/p/solver",
+            "PCG",
+            &["PBiCGStab"],
+            &format!("the GAMG backend runs the case's own solver with the GAMG cycle as its preconditioner (SPEC-LIT 141.8.2), and PCG needs a symmetric matrix and a symmetric cycle (SPEC-LIT 8.2, 141.5): {why}"),
+            "PBiCGStab with the GAMG cycle as its preconditioner",
+            LinearSolverKind::PBiCGStab,
+        )?;
+        Ok(SolverControls { solver, ..run })
     }
 
     /// The controls a solve runs with (after `setup`).
@@ -212,6 +230,34 @@ impl GamgBackend {
     }
 }
 
+/// N1 when `case` names no GAMG and `run` takes the GAMG cycle as its preconditioner; `None` otherwise (an entry
+/// that names GAMG, or a backend not yet set up, whose `run` is still the entry).
+pub(super) fn note_for(case: &SolverControls, run: &SolverControls) -> Option<String> {
+    if names_gamg(case) || run.precon != Preconditioner::Gamg {
+        return None;
+    }
+    let g = if run.gamg == crate::io::case::GamgControls::default() {
+        "its default settings (a GAMG key is read only beside an entry that names GAMG, SPEC-LIT 141.7)"
+    } else {
+        "the GAMG settings the controls carry"
+    };
+    let x = if run.solver == case.solver {
+        String::new()
+    } else {
+        format!("; -permissive replaced the case's solver {}", case.solver.name())
+    };
+    Some(format!(
+        "solvers/p runs as {} + GAMG on the GAMG backend: the GAMG cycle replaces the case's preconditioner {} and runs on {g}{x}; the tolerance, relTol and maxIter are the case's (SPEC-LIT 141.8.2)",
+        run.solver.name(),
+        case.precon.name()
+    ))
+}
+
+/// The entry names GAMG as its solver or its preconditioner (SPEC-LIT §141.7).
+fn names_gamg(c: &SolverControls) -> bool {
+    c.solver == LinearSolverKind::Gamg || c.precon == Preconditioner::Gamg
+}
+
 impl PressureBackend for GamgBackend {
     fn name(&self) -> &'static str {
         "GAMG"
@@ -230,7 +276,7 @@ impl PressureBackend for GamgBackend {
         m: &GpuMesh,
         probe: &SystemProbe,
     ) -> Result<()> {
-        self.run = Self::resolve_controls(&self.case, probe.symmetric);
+        self.run = Self::resolve_controls(&self.case, probe.symmetric)?;
         self.kernels = Some(SolverKernels::new(gpu)?);
         self.ws = Some(SolverWorkspace::for_mesh(gpu, m)?);
         self.mesh = Some(hm.clone());
@@ -276,6 +322,10 @@ impl PressureBackend for GamgBackend {
         Some(self.summary())
     }
 
+    fn controls_note(&self) -> Option<String> {
+        note_for(&self.case, &self.run)
+    }
+
     /// The workspace's refined solution (SPEC-LIT §118.4), as for
     /// PBiCGStab, unless the run is `fixed_iters` outside a trial.
     #[cfg(feature = "single")]
@@ -284,5 +334,60 @@ impl PressureBackend for GamgBackend {
             return None;
         }
         self.ws.as_ref()?.refined_solution()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::contract;
+
+    fn entry(solver: LinearSolverKind, precon: Preconditioner) -> SolverControls {
+        SolverControls { solver, precon, ..SolverControls::default() }
+    }
+
+    /// T20-GAMG-01 T-2 (SPEC-LIT §141.8.2, R-GM1): a PCG entry the GAMG
+    /// cycle cannot serve - an asymmetric system, or nPreSweeps !=
+    /// nPostSweeps - is refused by name; PBiCGStab is never refused; under
+    /// -permissive the PCG entry runs as PBiCGStab, with the warning.
+    #[test]
+    fn a_pcg_entry_the_cycle_cannot_serve_is_refused_by_name() {
+        let _g = contract::permissive_test_guard();
+        contract::set_permissive(false);
+        let pcg = entry(LinearSolverKind::PCG, Preconditioner::Dic);
+        let note = "the GAMG backend runs the case's own solver with the GAMG cycle as its \
+                    preconditioner (SPEC-LIT 141.8.2), and PCG needs a symmetric matrix and a \
+                    symmetric cycle (SPEC-LIT 8.2, 141.5): the pressure system is not symmetric";
+        match GamgBackend::resolve_controls(&pcg, false) {
+            Err(Error::Refused(m)) => {
+                assert!(
+                    m.contains("solvers/p/solver: \"PCG\" is not supported by ofgpu; available: PBiCGStab"),
+                    "{m}"
+                );
+                assert!(m.contains(note), "{m}");
+                assert!(m.contains("-permissive"), "{m}");
+            }
+            other => panic!("row 1: expected Error::Refused, got {other:?}"),
+        }
+        let mut uneven = pcg;
+        uneven.gamg.cycle.n_pre = 1;
+        uneven.gamg.cycle.n_post = 3;
+        match GamgBackend::resolve_controls(&uneven, true) {
+            Err(Error::Refused(m)) => {
+                assert!(m.contains("nPreSweeps 1 and nPostSweeps 3 differ"), "{m}")
+            }
+            other => panic!("row 2: expected Error::Refused, got {other:?}"),
+        }
+        let bicg = entry(LinearSolverKind::PBiCGStab, Preconditioner::Dic);
+        let r = GamgBackend::resolve_controls(&bicg, false).expect("PBiCGStab is not refused");
+        assert_eq!((r.solver, r.precon), (LinearSolverKind::PBiCGStab, Preconditioner::Gamg));
+
+        contract::reset_warnings();
+        contract::set_permissive(true);
+        let r = GamgBackend::resolve_controls(&pcg, false);
+        contract::set_permissive(false);
+        let c = r.expect("-permissive substitutes PBiCGStab");
+        assert_eq!((c.solver, c.precon), (LinearSolverKind::PBiCGStab, Preconditioner::Gamg));
+        assert!(contract::warned("solvers/p/solver"));
     }
 }

@@ -340,6 +340,14 @@ pub trait PressureBackend {
     fn run_summary(&self) -> Option<String> {
         None
     }
+
+    /// SPEC-LIT §141.8.2, §13.4.2: one line naming what this backend solves in
+    /// place of the case's own entry, when that differs from the entry as
+    /// written - the driver prints it under its backend line. Defaulted to
+    /// `None`: a backend that runs the entry as written says nothing.
+    fn controls_note(&self) -> Option<String> {
+        None
+    }
 }
 
 // ==========================================================================
@@ -1863,5 +1871,98 @@ mod tests {
             .capture(|_| be.solve(&sys.gpu, &mut psi, &sys.a, &sys.m).map(|_| ()))
             .expect("a DILU capture after the refusals");
         assert!(g.is_some(), "the DILU capture recorded nothing");
+    }
+
+    /// T20-GAMG-01 T-3 (SPEC-LIT §141.8.2, §13.4.2): each backend that does not
+    /// run `solvers/p` as written says what it runs instead - GAMG's N1 from
+    /// `note_for`, cuFFT's N2, AMGX's N3 - and PBiCGStab says nothing.
+    #[test]
+    fn the_backends_say_what_they_run_in_place_of_the_entry() {
+        use crate::pressure::gamg::note_for;
+        use solver::{LinearSolverKind as K, Preconditioner as P};
+        let e = |s: K, p: P| SolverControls { solver: s, precon: p, ..SolverControls::default() };
+        let gamg_of = |c: SolverControls| SolverControls { precon: P::Gamg, ..c };
+        let plume = e(K::PBiCGStab, P::Dic);
+        assert_eq!(
+            note_for(&plume, &gamg_of(plume)).as_deref(),
+            Some(
+                "solvers/p runs as PBiCGStab + GAMG on the GAMG backend: the GAMG cycle replaces the \
+                 case's preconditioner DIC and runs on its default settings (a GAMG key is read only \
+                 beside an entry that names GAMG, SPEC-LIT 141.7); the tolerance, relTol and maxIter \
+                 are the case's (SPEC-LIT 141.8.2)"
+            )
+        );
+        let pcg = e(K::PCG, P::Dic);
+        assert_eq!(
+            note_for(&pcg, &gamg_of(plume)).as_deref(),
+            Some(
+                "solvers/p runs as PBiCGStab + GAMG on the GAMG backend: the GAMG cycle replaces the \
+                 case's preconditioner DIC and runs on its default settings (a GAMG key is read only \
+                 beside an entry that names GAMG, SPEC-LIT 141.7); -permissive replaced the case's \
+                 solver PCG; the tolerance, relTol and maxIter are the case's (SPEC-LIT 141.8.2)"
+            )
+        );
+        let mut keyed = plume;
+        keyed.gamg.cycle.n_pre = 1;
+        assert_eq!(
+            note_for(&keyed, &gamg_of(keyed)).as_deref(),
+            Some(
+                "solvers/p runs as PBiCGStab + GAMG on the GAMG backend: the GAMG cycle replaces the \
+                 case's preconditioner DIC and runs on the GAMG settings the controls carry; the \
+                 tolerance, relTol and maxIter are the case's (SPEC-LIT 141.8.2)"
+            )
+        );
+        let named = e(K::PCG, P::Gamg);
+        assert_eq!(note_for(&named, &named), None, "an entry that names GAMG");
+        assert_eq!(note_for(&plume, &plume), None, "a backend not yet set up");
+
+        #[cfg(not(feature = "single"))]
+        let fft = "solvers/p is not read on the cuFFT backend: it solves the pressure equation \
+                   directly, one transform pair per solve, so the case's solver, preconditioner, \
+                   tolerance, relTol, maxIter, minIter and checkInterval, and a -fixedIters count, \
+                   do not apply (SPEC-LIT 8.5, 141.8.2)";
+        #[cfg(feature = "single")]
+        let fft = {
+            assert_eq!(crate::precision::IR_MAX_OUTER, 12);
+            "solvers/p is not read on the cuFFT backend: it solves the pressure equation \
+             directly, with transform pairs refined in double to the residual floor, at most 12 \
+             per solve (SPEC-LIT 118.12), so the case's solver, preconditioner, tolerance, \
+             relTol, maxIter, minIter and checkInterval, and a -fixedIters count, do not apply \
+             (SPEC-LIT 8.5, 141.8.2)"
+        };
+        assert_eq!(FftBackend::new().controls_note().as_deref(), Some(fft));
+
+        for key in [
+            "solver(main)=PCG",
+            "main:max_iters=1000",
+            "main:tolerance=1e-12",
+            "main:norm=L2",
+            "main:convergence=RELATIVE_INI",
+            "amg:algorithm=CLASSICAL",
+            "amg:cycle=V",
+            "amg:max_iters=1",
+        ] {
+            assert!(amgx::DEFAULT_CONFIG.contains(key), "DEFAULT_CONFIG lost {key}");
+        }
+        assert_eq!(
+            AmgxBackend::new().controls_note().as_deref(),
+            Some(
+                "solvers/p is not read on the AMGX backend: it runs AMGX's PCG preconditioned by one \
+                 classical-AMG V-cycle, to an L2 residual 1e-12 times the initial one or 1000 \
+                 iterations, its own configuration (SPEC-LIT 141.20), so the case's solver, \
+                 preconditioner, tolerance, relTol, maxIter, minIter and checkInterval, and a \
+                 -fixedIters count, do not apply (SPEC-LIT 141.8.2)"
+            )
+        );
+        assert_eq!(
+            AmgxBackend::with_config("config_version=2, solver(main)=FGMRES").controls_note().as_deref(),
+            Some(
+                "solvers/p is not read on the AMGX backend: it runs the AMGX configuration it was \
+                 given (SPEC-LIT 141.20), so the case's solver, preconditioner, tolerance, relTol, \
+                 maxIter, minIter and checkInterval, and a -fixedIters count, do not apply (SPEC-LIT \
+                 141.8.2)"
+            )
+        );
+        assert_eq!(PbicgstabBackend::new(SolverControls::default()).controls_note(), None);
     }
 }

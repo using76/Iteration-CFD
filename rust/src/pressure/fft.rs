@@ -1173,6 +1173,22 @@ impl PressureBackend for FftBackend {
     fn refined_solution(&self) -> Option<&DevBuf<f64>> {
         FftBackend::refined_solution(self)
     }
+
+    /// SPEC-LIT §141.8.2 (T20-GAMG-01 ADDENDUM 1): N2, the direct solve in
+    /// place of `solvers/p`, by build.
+    fn controls_note(&self) -> Option<String> {
+        let how = if cfg!(feature = "single") {
+            format!(
+                "with transform pairs refined in double to the residual floor, at most {} per solve (SPEC-LIT 118.12)",
+                crate::precision::IR_MAX_OUTER
+            )
+        } else {
+            "one transform pair per solve".to_string()
+        };
+        Some(format!(
+            "solvers/p is not read on the cuFFT backend: it solves the pressure equation directly, {how}, so the case's solver, preconditioner, tolerance, relTol, maxIter, minIter and checkInterval, and a -fixedIters count, do not apply (SPEC-LIT 8.5, 141.8.2)"
+        ))
+    }
 }
 
 impl FftBackend {

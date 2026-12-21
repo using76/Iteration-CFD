@@ -782,6 +782,9 @@ All-Neumann has a null space (the constant); zero the zero-wavenumber mode.
 
 *(2026-12-20, D17-U01a)* **A stated pressure reference, where the level is the solver's own.** When no boundary fixes the pressure level (`Simple::pressure_is_pinned`, `Vof::pressure_is_pinned`) the engine removes this null space itself: the solved field is held at 0 in cell `reference_cell()` (= 0) after every pressure solve. `pRefCell`, `pRefValue` and `pRefPoint` in `SIMPLE`, `PISO` or `PIMPLE` were read by no driver: with `pRefCell 3; pRefValue 1e5;` the pinned 8 x 8 x 1 cavity in ofgpu-buoyant and ofgpu-lowmach, and the sealed 20 x 30 x 1 dam break in ofgpu-vof, each exited 0 and wrote output byte-identical to the same case without the entries. `io::case::PressureReference::read` now reads the three (the later dictionary wins per entry, `AlgorithmControls::read`'s rule; a present and unreadable entry is `io::contract::unreadable`'s `Error::Config`), and `refuse_unhonoured`, called in ofgpu-buoyant, ofgpu-lowmach and ofgpu-vof once the pinned status is known (after `initialise`, before the first step), refuses by name in a pinned run, in this order, a `pRefCell` other than the reference cell, any `pRefPoint` (no point location is done) and a `pRefValue` other than 0. Where the solved field is `p` (ofgpu-buoyant, ofgpu-lowmach) `pRefCell 0` and `pRefValue 0` state exactly what the solver does and are accepted; where it is `p_rgh` (ofgpu-vof) `p` in that cell is `rho (g . x)` (§20.5), so every stated `pRefValue` is refused, 0 included. In an unpinned run all three are inert by their own definition and accepted. Out of reach: ofgpu-cht and ofgpu-datacentre read only their own JSONC formats, ofgpu-par solves no case pressure, ofgpu-compressible never pins (§124.4), the frozen-flow drivers solve no pressure, and a JSONC case has no such key (`JsonAlgorithm` denies unknown fields), so ofgpu-lowmach's JSONC route finds none. The refusal (R-U2, `unsupported_note`, `Error::Refused`) names `<dict>/<entry>` and the value as read (a number prints as the f64 it parsed, so `1e5` reads `100000`), offers `available: <reference cell>` for `pRefCell`, `available: 0` for a `p` driver's `pRefValue` and no menu otherwise; its note is "this run's {solved} has no fixedValue boundary, so the solver fixes its level itself: {solved} is 0 at cell {reference_cell} after every pressure solve (SPEC-LIT 8.5){vof}; ofgpu does not read a stated pressure reference. Remove the entry, or give {solved} a fixedValue boundary", `{vof}` empty for `p` and ", and p there is rho (g . x) of that cell, not a stated value (SPEC-LIT 20.5)" for `p_rgh`; `-permissive` substitutes "the solver's own level ({solved} = 0 at cell {reference_cell})", today's run. On the cavity its first line is `SIMPLE/pRefCell: "3" is not supported by ofgpu; available: 0`. Measured after: the three pinned legs with the entries are refused with nothing written (ofgpu-buoyant exit 1; ofgpu-lowmach exit 3, `run ended: refused | SIMPLE/pRefCell: "3" is not supported by ofgpu; available: 0 | exit code 3`; ofgpu-vof exit 1 on `PIMPLE/pRefCell`); under `-permissive` each prints two warnings (`pRefCell`, `pRefValue`) and writes output byte-identical to the case without the entries; the open dam break with the entries, whose `p_rgh` is fixed on the atmosphere, runs unchanged. Honouring a stated reference is not done (an opt-in candidate).
 
+*(2026-12-21, T20-GAMG-01)* The cuFFT backend reads none of `solvers/p`, and a run that solves with it prints so
+under its backend line (§141.8.2).
+
 ---
 
 ## 9. Buoyancy
@@ -1741,8 +1744,8 @@ that no reader asks for are listed as owed rather than hidden.
 
 | setting | honoured | aliases (same thing) | refused by name | `-permissive` runs | proof |
 |---|---|---|---|---|---|
-| `solvers/<var>/solver` (`src/io/case.rs`, `LinearSolverKind::from_name`) | `PBiCGStab`; `PCG` (symmetric matrices only, checked at solve time, §8.2); `GAMG` on a pressure equation solved by `PbicgstabBackend`, with the sub-entries of §141.7; `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `BiCGStab`, `PBiCCCG`, empty → PBiCGStab; `CG`, `PPCG` → PCG | `GAMG` where no hierarchy is built: every equation outside `PbicgstabBackend` (§141.7), refused by `solver::solve` naming `set_gamg` (§141.5); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `smoothSolver`, `PBiCG`, `PPCR`, anything else; `PCG` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1) | PBiCGStab | `io::case::tests::an_unimplemented_solver_is_an_error_that_names_it`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::gamg_without_a_hierarchy_is_refused_by_name`; `pressure::tests::gamg_on_the_pressure_equation_is_served_with_a_hierarchy_of_its_matrix`; `tests/gamg_case.rs` (§141.7); the `solvers/p/solver` knob of `ofgpu-buoyant`'s pair test; `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, the `solvers/p_rgh/solver` knob of `ofgpu-vof`'s pair test, `tests/vof_gamg.rs` (§20.10) |
-| `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7); `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace; `DIC` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1) | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7); `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, `vof_tests::a_gamg_entry_on_u_is_a_named_error`, `tests/vof_gamg.rs` (§20.10) |
+| `solvers/<var>/solver` (`src/io/case.rs`, `LinearSolverKind::from_name`) | `PBiCGStab`; `PCG` (symmetric matrices only, checked at solve time, §8.2); `GAMG` on a pressure equation solved by `PbicgstabBackend`, with the sub-entries of §141.7; `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`); under the GAMG pressure backend (`ofgpu-buoyant -backend gamg`, or `auto` when it picks GAMG) the stated `PBiCGStab` or `PCG` with the GAMG cycle as its preconditioner (§141.8.2); on the cuFFT and AMGX pressure backends the entry is not read, and the run prints so (N2, N3, §141.8.2) | `BiCGStab`, `PBiCCCG`, empty → PBiCGStab; `CG`, `PPCG` → PCG | `GAMG` where no hierarchy is built: every equation outside `PbicgstabBackend` (§141.7), refused by `solver::solve` naming `set_gamg` (§141.5); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `smoothSolver`, `PBiCG`, `PPCR`, anything else; `PCG` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1); `PCG` on the GAMG backend when its probe finds the system asymmetric or `nPreSweeps != nPostSweeps` (R-GM1, §141.8.2; `-permissive` → PBiCGStab) | PBiCGStab | `io::case::tests::an_unimplemented_solver_is_an_error_that_names_it`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::gamg_without_a_hierarchy_is_refused_by_name`; `pressure::tests::gamg_on_the_pressure_equation_is_served_with_a_hierarchy_of_its_matrix`; `tests/gamg_case.rs` (§141.7); the `solvers/p/solver` knob of `ofgpu-buoyant`'s pair test; `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, the `solvers/p_rgh/solver` knob of `ofgpu-vof`'s pair test, `tests/vof_gamg.rs` (§20.10); `tests/gamg_backend.rs::the_case_s_krylov_solver_runs_with_the_gamg_cycle`, `pressure::gamg::tests::a_pcg_entry_the_cycle_cannot_serve_is_refused_by_name` (§141.8.2) |
+| `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7); `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`); on the GAMG backend an entry naming no GAMG has its preconditioner replaced by the GAMG cycle, printed under the backend line (N1, §141.8.2) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace; `DIC` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1) | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7); `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, `vof_tests::a_gamg_entry_on_u_is_a_named_error`, `tests/vof_gamg.rs` (§20.10); `tests/gamg_backend.rs::the_case_s_krylov_solver_runs_with_the_gamg_cycle`, `pressure::tests::the_backends_say_what_they_run_in_place_of_the_entry` (§141.8.2) |
 | GAMG sub-entries `smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `cacheAgglomeration`, `precision`, `mergeLevels`, `agglomerator` (`src/io/case.rs`, `read_gamg_controls`; JSONC `numerics.solvers[].gamg`, §141.7, §141.12) | `Chebyshev`, `l1Jacobi`, `Jacobi`; whole-number counts (sweeps `>= 0` with a non-zero sum, the other two `>= 1`); a Switch; `precision` `native` or `single` (dictionary route only); `mergeLevels 1` | — | `GaussSeidel`, `DICGaussSeidel`, `symGaussSeidel`, `nonBlockingGaussSeidel`, `DIC`, `DILU`, `FDIC` and anything else as `smoother`; `mergeLevels` other than 1; every `agglomerator`; a malformed count or switch, a `precision` other than `native`/`single` (not downgradable); in JSONC `mergeLevels`/`agglomerator`/`precision` as unknown keys and a `gamg` block on a rule naming no GAMG | Chebyshev; `mergeLevels 1`; the native aggregation | `tests/gamg_case.rs`: `every_gamg_key_reaches_the_solve` (one §13.4.1 pair per key), `unsupported_gamg_values_are_refused_by_name_with_the_alternative`; `tests/amg_single.rs`: `the_gamg_precision_key_reaches_the_solve` (§141.12.1); `io::case_json::tests::a_jsonc_gamg_block_reaches_the_controls_and_its_refusals_name_the_key` |
 | CHT `numerics.solver`, `numerics.preconditioner` (`src/io/case_cht.rs`) | `PCG`, `PBiCGStab`; `DIC`, `DILU`, `diagonal`, `none` | none | `GAMG`, anything else | PCG; DIC | `io::case_cht::tests::a_preconditioner_of_none_lowers_to_none` — `none` lowered to Jacobi, **was silent**; `io::case_cht::tests::two_cases_differing_only_in_the_preconditioner_produce_different_output` |
 | `ddtSchemes/default` (`src/timescheme.rs`, `DdtScheme::parse`) | `steadyState`, `Euler`, `backward`, `CrankNicolson <θ>` with θ in (0, 1], `localEuler`; a `bounded` prefix is accepted and ignored (documented) | `euler`; `LocalEuler`; `CrankNicholson` | `CoEuler`, `SLTS`, bare `bounded` (recognised, not implemented); anything else; per equation: `CrankNicolson` under implicit relaxation, `localEuler`/`CrankNicolson` on `T`, a steady scheme under DES; `CrankNicolson` on the mass-weighted §86 equation, on a decomposed equation, and in a `RasCore` solve with a relaxation factor other than 1 (§13.1); `CrankNicolson` on `U` with a relaxation factor other than 1 at the solve, on a routed or decomposed momentum equation, or on a moving mesh (§13.1); in `ofgpu-vof` everything but `Euler` — an UNPARSEABLE name **was silent** there (folded into Euler) | Euler (OpenFOAM route, `read_fv_schemes`); the JSONC route's `numerics.ddt` refusal is NOT downgradable — a stated asymmetry | `timescheme::tests`; `io::case::tests::ddt_schemes_reaches_the_controls_in_full`; `vof::tests::a_ddt_scheme_that_is_not_euler_is_refused_by_name_even_when_unparseable`; `scalar_transport::tests::crank_nicolson_refusals_name_the_setting`; `momentum::tests::crank_nicolson_on_momentum_refuses_what_it_cannot_weight` |
@@ -61078,7 +61081,9 @@ builds a fresh one.
 it stands. Any other keeps its `tolerance`, `relTol`, `maxIter`, `minIter` and check interval and
 runs PCG with the GAMG cycle as its preconditioner when the probe finds the system symmetric and
 `nPreSweeps == nPostSweeps` (§141.5's condition for a symmetric cycle), and PBiCGStab with it
-otherwise, under the default settings of §141.7.
+otherwise, under the default settings of §141.7. *(2026-12-21, T20-GAMG-01)* An entry that names no GAMG keeps its
+own solver: the paragraph above replaced a PBiCGStab entry by PCG on a symmetric probe and a PCG entry by PBiCGStab
+otherwise, with no word; §141.8.2 gives the rule, the refusal and the printed line.
 
 **The measurement** (*DESIGN*). Two defaulted methods join the backend trait; the other backends keep
 their defaults, so their behaviour is unchanged. `set_agreement_trial`: the selector turns it on for a
@@ -61098,12 +61103,15 @@ T20-VOF-07) `GamgBackend` also serves `ofgpu-vof`'s `p_rgh`, outside the selecto
 
 | test (`tests/gamg_backend.rs` unless marked) | what | class |
 |---|---|---|
-| `a_regather_on_the_same_aggregation_is_the_fresh_build` | `POI(16)` of (141.5.5), `b = 1`, then the same matrix with its diagonal times 1.5, through one backend (`1e-8`, `relTol 0`): 1 build and 1 re-gather; the answer and the level sizes bit for bit a fresh backend's on the scaled matrix; the controls resolve to PCG with GAMG | P, D |
+| `a_regather_on_the_same_aggregation_is_the_fresh_build` | `POI(16)` of (141.5.5), `b = 1`, then the same matrix with its diagonal times 1.5, through one backend (`1e-8`, `relTol 0`): 1 build and 1 re-gather; the answer and the level sizes bit for bit a fresh backend's on the scaled matrix; the controls resolve to PCG with GAMG (the fixture's entry states PCG since T20-GAMG-01) | P, D |
 | `a_changed_coupling_is_regathered_onto_the_kept_aggregation` | `POI(16)`, then its face coefficients times `1 + x_f/16`: 1 build, 1 re-gather, the level sizes kept, both solves converged to `1e-8`; `cacheAgglomeration no` builds 2; the same matrix twice is 1 build and no re-gather | P, D |
 | `the_selector_measures_gamg_with_its_set_up` | `default_candidates` lists PBiCGStab, GAMG, cuFFT, AMGX; under a loose entry (`1e-3`, `relTol 0.1`) the GAMG row is applicable, timed, agrees to `1e-8` and carries a set-up time | D |
 | `the_backend_flag_takes_five_names_and_nothing_else` (`ofgpu-buoyant`) | `-backend GAMG` (any case) is the GAMG backend; `gamgx` is refused | D |
+| `the_case_s_krylov_solver_runs_with_the_gamg_cycle` (T20-GAMG-01 T-1) | an entry that names no GAMG keeps its solver and takes the GAMG cycle as its preconditioner; on `POI(16)` a `PBiCGStab` + `diagonal` entry solves bit for bit as `PBiCGStab` + `GAMG`, not as `PCG` + `GAMG`, and prints N1 (§141.8.2) | P, D |
+| `pressure::gamg::tests::a_pcg_entry_the_cycle_cannot_serve_is_refused_by_name` (library, T-2) | R-GM1 on an asymmetric probe and on `nPreSweeps 1`, `nPostSweeps 3`; PBiCGStab not refused; `-permissive` → PBiCGStab, warned (§141.8.2) | D |
+| `pressure::tests::the_backends_say_what_they_run_in_place_of_the_entry` (library, T-3) | N1, N2 and N3 verbatim; `PbicgstabBackend` says nothing (§141.8.2) | D |
 
-All three integration tests run in both builds. **Measured** (supervisor's runs, 2026-10-15; one card
+All four integration tests (three before T20-GAMG-01) run in both builds. **Measured** (supervisor's runs, 2026-10-15; one card
 shared with two other lanes, so the times move by up to 2x between runs; the gate is the
 agreement, the times are reported). `POI(16)`, f64 / `single`: the changed coupling takes 10, 10 /
 9, 11 iterations, the diagonal times 1.5 takes 3 / 3, and the selector's GAMG row agrees to 2.6e-15 /
@@ -61128,7 +61136,228 @@ the 1e-8 gate. With the case's own `relTol 0.01` the two runs differ by 1.4e-1 a
 the two solvers stop at different points of an unconverged SIMPLE iteration, which is the stopping
 rule's difference and not the backend's. The comparison ran in the f64 build; the single build's
 drivers were not run (`--features single` builds the library, and the three integration tests run
-there).
+there). *(2026-12-21, T20-GAMG-01)* The runs above (the `plume`/`gb_800000` table, the time loop and the 20-iteration
+comparison) stated `PBiCGStab` + `DIC` and ran PCG + GAMG, so they stand as records of PCG + GAMG; §141.8.2 re-ran the
+20-iteration comparison (`gb_800000` was not re-run).
+
+#### 141.8.2 The case's own solver on the GAMG backend (T20-GAMG-01)
+
+*(2026-12-21, T20-GAMG-01)* `No GPL-licensed source was consulted.` No new literature and no new numerics: PCG
+and PBiCGStab with the GAMG cycle as their preconditioner are §141.5's, gated in §141.5.1 and §141.7.1.
+
+**The defect.** The controls paragraph of §141.8 threw away the Krylov solver a `p` entry names whenever the entry
+names no GAMG. A `PBiCGStab` entry ran PCG + GAMG when the probe found the pressure system symmetric, which it did
+on every `ofgpu-buoyant` case measured (`cases/plumeB` and the generated plume both state `PBiCGStab` + `DIC`). A
+`PCG` entry ran PBiCGStab + GAMG when the probe found the system asymmetric or the cycle had `nPreSweeps !=
+nPostSweeps` (library only: no driver reaches it). Nothing was printed, and the Numerics block still printed the
+entry as written, against §13.4.2. Measured at `6b965dd` and again at `7685cf8` (f64, one card shared) on the
+generated 8³ plume (`ofgpu-generate-mesh plume <dir> 8 8 8`: 512 cells, kEpsilon, gravity on, `p` `PBiCGStab` +
+`DIC`, `tolerance 1e-8`, `relTol 0.01`, `maxIter 1000`), steady `-iters 20 -check 1`, the p iterations of each
+unit, with only the `p` entry's solver and preconditioner changed:
+
+| entry (`solvers/p`) | `-backend gamg`, before | `-backend gamg`, after | `-backend pbicgstab` |
+|---|---|---|---|
+| `PBiCGStab` + `DIC`, `+ diagonal`, `+ DILU` | 3 3 2 3 3 3 3 3 3 3 … | 2 2 1 2 2 2 2 2 2 2 … | 8 9 8 7 7 19 7 21 9 10 … (`DIC`) |
+| `PCG` + `DIC`, `+ diagonal` | 3 3 2 3 3 3 3 3 3 3 … | unchanged | 13 17 13 10 11 28 28 29 14 15 … (`DIC`) |
+| `PCG` + `GAMG` | 3 3 2 3 3 3 3 3 3 3 … | unchanged | the same as `-backend gamg` |
+| `PBiCGStab` + `GAMG` | 2 2 1 2 2 2 2 2 2 2 … | unchanged | the same as `-backend gamg` |
+| `solver GAMG` | 3 3 2 3 4 4 4 5 4 3 … | unchanged | the same as `-backend gamg` |
+
+Before this unit every PBiCGStab entry under `-backend gamg` took PCG + GAMG's sequence, not PBiCGStab + GAMG's,
+and the only backend line was `pressure backend: GAMG   (named on the command line, not measured)`. In the
+transient legs (`-endTime 0.2 -deltaT 0.05`) the last p line was `1.823e-01 (2)` for every PBiCGStab and PCG
+entry and for PCG + GAMG, and `1.824e-01 (1)` for PBiCGStab + GAMG.
+
+**A deterministic oracle.** `-backend auto` solves the boot iteration's matrix, assembled before any p solve and
+so the same for every entry, to `1e-14` from zero with each candidate, so the GAMG row's "agrees to" names the
+method. Before: on the 8³ plume 8.5e-16 for the `PBiCGStab` + `DIC`, `PCG` + `DIC` and `PCG` + `GAMG` entries,
+2.1e-15 for `PBiCGStab` + `GAMG` and 2.6e-15 for `solver GAMG`; on `cases/plumeB` (82,320 cells) 8.0e-15 for
+`PBiCGStab` + `DIC` and 1.2e-14 for `PBiCGStab` + `GAMG`. After: the `PBiCGStab` + `DIC` rows read 2.1e-15 and
+1.2e-14, the other rows unchanged. `auto`'s pick itself is a timing: one binary on one 8³ `PBiCGStab` + `DIC`
+case picked PBiCGStab in one run and GAMG ("1.1x faster than PBiCGStab") in another, so a default run of a
+PBiCGStab case could run PCG + GAMG too.
+
+**`cases/plumeB`, `-iters 5 -check 1 -backend gamg`** (p iterations): `PBiCGStab` + `DIC` 12 10 10 9 8 before and
+4 4 4 4 4 after; `PCG` + `DIC` 7 9 10 9 8; `PCG` + `GAMG` 8 9 9 9 9; `PBiCGStab` + `GAMG` 4 4 4 5 4;
+`-backend pbicgstab` with `PBiCGStab` + `DIC` 43 45 45 41 37.
+
+**The 20-iteration comparison of §141.8, re-run.** `cases/plumeB`, the `p` entry tightened to `tolerance 1e-12;
+relTol 0; maxIter 5000` in every arm (an input), `-iters 20 -check 1 -restartWrite 20`, the largest
+`max|diff| / max|field|` over `U`, `p`, `k`, `epsilon`, `nut`, `T` and `phi` of the restart state, gate 1e-8:
+
+| arm | runs | p iterations (first 5) | largest ratio vs `-backend pbicgstab` |
+|---|---|---|---|
+| `PBiCGStab` + `DIC`, `-backend pbicgstab` | PBiCGStab + DIC | 202 220 222 222 229 | — |
+| `PBiCGStab` + `DIC`, `-backend gamg`, before | PCG + GAMG | 48 50 50 50 50 | 1.177e-11 (`nut`) |
+| `PBiCGStab` + `DIC`, `-backend gamg`, after | PBiCGStab + GAMG | 30 30 33 33 34 | 1.351e-11 (`nut`) |
+| `PCG` + `GAMG`, `-backend gamg` | PCG + GAMG | 48 50 50 50 50 | 1.171e-11 (`nut`) |
+| `PBiCGStab` + `GAMG`, `-backend gamg` | PBiCGStab + GAMG | 30 30 33 33 34 | 1.343e-11 (`nut`) |
+
+Before, the `PBiCGStab` + `DIC` arm sat 7.40e-14 from the `PCG` + `GAMG` arm (the boot iterations differ, then
+the same method) and 9.86e-12 from the `PBiCGStab` + `GAMG` arm; after, 1.64e-13 from the `PBiCGStab` + `GAMG`
+arm and 9.88e-12 from the `PCG` + `GAMG` arm, all 20 of its p iteration counts equal to the `PBiCGStab` + `GAMG`
+arm's (30 30 33 33 34 31 34 32 31 31 32 29 32 31 29 31 30 31 29 29). §141.8's 8.4e-12 of October was PCG + GAMG
+too.
+
+**The GAMG keys beside an entry that names no GAMG.** `smoother l1Jacobi; nPreSweeps 1; nPostSweeps 3;` written
+beside `PBiCGStab` + `DIC` under `-backend gamg` wrote fields byte-identical to the entry without them, with no
+warning: §141.7's reader reads the keys only beside an entry that names GAMG. That stays (the driver's ruling of
+2026-12-20: stated, inert, and now said by N1 below; OpenFOAM likewise reads no GAMG key beside a non-GAMG solver).
+
+**Why no pair of driver runs proves the change bitwise.** `ofgpu-buoyant` runs one SIMPLE iteration with
+`PbicgstabBackend` and the entry as written before it picks the backend, so two entries that resolve to the same
+method start the GAMG loop from different states. The library test T-1 below is the bitwise proof; the driver
+proofs are the oracle, the iteration sequences and the ratios above.
+
+**The rule** (*DESIGN*; decisions taken by recommendation, 2026-12-20):
+
+- D1. An entry that names no GAMG keeps its solver (PBiCGStab or PCG) and every other field, and takes the GAMG
+  cycle as its preconditioner (`GamgBackend::resolve_controls`, which now returns a `Result`). Both combinations
+  exist and are gated (§141.5.1, §141.7.1); refusing PBiCGStab would refuse a setting that can be honoured.
+- D2. `-backend gamg` is a stated setting too (the command line names the GAMG cycle), so it keeps replacing the
+  entry's preconditioner, and the run says so in one line, N1 (§13.4.2). Refusing every non-GAMG preconditioner
+  under `-backend gamg` would refuse every shipped case.
+- D3. A PCG entry the cycle cannot serve is refused by name, R-GM1: the probe finds the system asymmetric (checked
+  first), or `nPreSweeps != nPostSweeps` (§141.5: PCG with an asymmetric cycle is refused by the solve).
+  `-permissive` substitutes PBiCGStab, the resolution this backend made before, with the house warning. Neither
+  condition is reachable from `ofgpu-buoyant` (its probe was symmetric on every case measured, and a non-GAMG
+  entry's GAMG keys are not read, so its cycle is V(2,2)): the refusal is a library contract, tested in the library.
+- D4. An entry that names GAMG (solver or preconditioner) is returned as it stands, so `ofgpu-vof`'s `p_rgh`
+  (§20.10) and every GAMG-naming `ofgpu-buoyant` case are unchanged.
+- D5. The line comes from a defaulted trait method, `PressureBackend::controls_note` (default `None`). `GamgBackend`
+  returns N1 when its entry names no GAMG and it runs the GAMG cycle. `ofgpu-buoyant`'s `pick_backend` prints it,
+  two spaces in, on its own line: under `pressure backend: … (named on the command line, not measured)`, and under
+  the decision table when `auto` chose a backend that returns one. No other driver builds a `GamgBackend` from a
+  non-GAMG entry.
+- D6. `-backend auto`'s GAMG candidate is the same `GamgBackend`, so its trial and, when chosen, its run use the
+  entry's solver. No selection rule changes.
+- D7. `tests/gamg_backend.rs`'s fixture states PCG, so its three tests resolve to PCG + GAMG exactly as before.
+- D8. Not changed: `PbicgstabBackend` and every other backend's solve; the boot iteration; the Numerics block
+  (`print_effective_settings`, a shared printer, which still prints the entry as written; N1 sits above it);
+  §141.7's reader; the selector; every kernel; `fn usage()`.
+
+R-GM1, in `resolve_controls`, for a PCG entry that names no GAMG:
+
+```
+crate::io::contract::unsupported_note(
+    "solvers/p/solver",
+    "PCG",
+    &["PBiCGStab"],
+    &format!("the GAMG backend runs the case's own solver with the GAMG cycle as its preconditioner (SPEC-LIT 141.8.2), and PCG needs a symmetric matrix and a symmetric cycle (SPEC-LIT 8.2, 141.5): {why}"),
+    "PBiCGStab with the GAMG cycle as its preconditioner",
+    LinearSolverKind::PBiCGStab,
+)?
+```
+
+with `{why}` = `the pressure system is not symmetric` when the probe says so, else `nPreSweeps {n_pre} and
+nPostSweeps {n_post} differ`. Strict: `Error::Refused` with `unsupported_note`'s text, whose first line is
+`solvers/p/solver: "PCG" is not supported by ofgpu; available: PBiCGStab`; `setup` calls `resolve_controls` first,
+so a refusal allocates nothing. `-permissive`: one warning (key `solvers/p/solver`) and the solver PBiCGStab.
+
+N1, from `note_for`:
+
+```
+solvers/p runs as {S} + GAMG on the GAMG backend: the GAMG cycle replaces the case's preconditioner {P} and runs on {G}{X}; the tolerance, relTol and maxIter are the case's (SPEC-LIT 141.8.2)
+```
+
+`{S}` is the solver run, `{P}` the entry's preconditioner. `{X}` is empty when the run keeps the entry's solver,
+else `; -permissive replaced the case's solver {CS}` with `{CS}` the entry's solver. `{G}` is `its default
+settings (a GAMG key is read only beside an entry that names GAMG, SPEC-LIT 141.7)` when the GAMG settings are
+`GamgControls::default()`, else `the GAMG settings the controls carry`. `None` for an entry that names GAMG, and
+before `setup`. On the shipped plume it reads `solvers/p runs as PBiCGStab + GAMG on the GAMG backend: the GAMG
+cycle replaces the case's preconditioner DIC and runs on its default settings (a GAMG key is read only beside an
+entry that names GAMG, SPEC-LIT 141.7); the tolerance, relTol and maxIter are the case's (SPEC-LIT 141.8.2)`.
+
+**The cuFFT and AMGX backends** (ADDENDUM 1). Neither reads `solvers/p`, while the Numerics block prints it.
+`ofgpu-buoyant` is the only driver that can select them (`-backend fft`, `-backend amgx` and `auto`'s candidate
+list); `ofgpu-par` refuses both by name (SPEC-LIT 139.10, exit 1), and otherwise `FftBackend` is built only by
+`ofgpu-validate`'s cuFFT gate and the tests, `AmgxBackend` only by `tests/amgx.rs` and the library tests, none of
+which reads a case's `p` entry. Measured, f64: the 8³ plume with the `p` stopping rule set to `tolerance 1e-3;
+relTol 0.5; maxIter 1` and to `tolerance 1e-12; relTol 0; maxIter 1000` (the solver kept `PBiCGStab` + `DIC`),
+steady `-iters 4 -check 1` and transient `-endTime 0.1 -deltaT 0.05`, and `cases/plumeB` as shipped `-iters 2`,
+each under both backends:
+
+| runs | exit | error line | time directories written |
+|---|---|---|---|
+| `-backend fft`: the four 8³ runs and `plumeB` | 1 | `error: -backend cuFFT cannot solve this system: the laplacian coefficient varies from face to face` | none |
+| `-backend amgx`: the four 8³ runs | 1 | `error: -backend AMGX cannot solve this system: feature 'amgx' not enabled (and 512 cells is below the 20000 an AMG setup needs to pay for itself)` | none |
+| `-backend amgx`: `plumeB` | 1 | `error: -backend AMGX cannot solve this system: feature 'amgx' not enabled` | none |
+
+Every run is refused before the time loop, whatever the entry's stopping rule; `auto` lists both as unavailable
+with the same reasons. On the cases tried (the generated 8³ plume at `-deltaT` 0.05, 1e-6, 1e-9 and 1e-12, and
+`cases/plumeB`), no SIMPLE pressure equation of `ofgpu-buoyant` was constant-coefficient, so `-backend fft` did not
+apply and was refused by name with that reason; this is measured on those cases only, not claimed in general. The
+release build has the `amgx` feature off and no AMGX library was configured, so AMGX was **not measured**; neither
+backend solves a pressure equation from any driver with the shipped build on the cases tried. What each runs, from
+the code: `FftBackend::new()` takes no controls and its `solve` is the direct solve of §8.5 - in f64 one transform
+pair per solve (`n_iterations 1`), under `single` the refinement of §118.12 run to the double floor (at most
+`IR_MAX_OUTER` = 12 steps); `AmgxBackend::new()` takes no controls and solves with `DEFAULT_CONFIG` (PCG
+preconditioned by one classical-AMG V-cycle, `main:tolerance=1e-12`, `main:norm=L2`,
+`main:convergence=RELATIVE_INI`, `main:max_iters=1000`), which `with_config` replaces programmatically only.
+
+Decisions (ADDENDUM 1, by recommendation): DA1, both backends always return a note, printed where `pick_backend`
+prints a chosen backend's note (no driver code beyond D5); DA2, the texts state the method and name every field of
+the entry they drop, and a `-fixedIters` count; DA3, AMGX's text names the default configuration's method and
+stopping rule only when the configuration is `DEFAULT_CONFIG`, any other being "the AMGX configuration it was
+given", and the test pins the default text's facts to `DEFAULT_CONFIG`'s keys; DA4, the cuFFT text follows the
+build through `cfg!(feature = "single")`; DA5, not changed: `applicable`, `why_not`, `setup` and `solve` of both
+backends, the selector, every driver, every kernel.
+
+N2 (`FftBackend::controls_note`):
+
+```
+solvers/p is not read on the cuFFT backend: it solves the pressure equation directly, {how}, so the case's solver, preconditioner, tolerance, relTol, maxIter, minIter and checkInterval, and a -fixedIters count, do not apply (SPEC-LIT 8.5, 141.8.2)
+```
+
+with `{how}` = `one transform pair per solve` in f64 and `with transform pairs refined in double to the residual
+floor, at most 12 per solve (SPEC-LIT 118.12)` under `single` (the 12 written from `crate::precision::IR_MAX_OUTER`).
+
+N3 (`amgx::amgx_note`, returned by both `AmgxBackend` impls, feature on and off), for `DEFAULT_CONFIG`:
+
+```
+solvers/p is not read on the AMGX backend: it runs AMGX's PCG preconditioned by one classical-AMG V-cycle, to an L2 residual 1e-12 times the initial one or 1000 iterations, its own configuration (SPEC-LIT 141.20), so the case's solver, preconditioner, tolerance, relTol, maxIter, minIter and checkInterval, and a -fixedIters count, do not apply (SPEC-LIT 141.8.2)
+```
+
+and for any other configuration:
+
+```
+solvers/p is not read on the AMGX backend: it runs the AMGX configuration it was given (SPEC-LIT 141.20), so the case's solver, preconditioner, tolerance, relTol, maxIter, minIter and checkInterval, and a -fixedIters count, do not apply (SPEC-LIT 141.8.2)
+```
+
+A run that solves with cuFFT or AMGX gains that one line; its fields do not move (no `solve`, `setup` or stopping
+rule changes). No such run was reachable with the shipped build on the cases tried, and every measured
+`-backend fft` and `-backend amgx` run above is refused before the loop exactly as before.
+
+**Tests.** Written first against a stub (`resolve_controls` returning `Ok` of the old resolution, the trait method
+defaulted and not overridden, `note_for` returning `None`, `amgx_note` an empty string), each failing on behaviour:
+
+| test | what | class | failing first |
+|---|---|---|---|
+| `tests/gamg_backend.rs::the_case_s_krylov_solver_runs_with_the_gamg_cycle` (T-1) | host: `resolve_controls` keeps PBiCGStab (`diagonal`, `DIC`) and PCG (`DIC`, `none`) and moves only the preconditioner to GAMG; GAMG-naming entries stand; PBiCGStab on an asymmetric probe is not refused. GPU, `POI(16)` of (141.5.5) from zero: the `PBiCGStab` + `diagonal` entry solves bit for bit as `PBiCGStab` + `GAMG` (iterations, final residual and answer), and its answer differs from `PCG` + `GAMG`'s; its note is N1 with `diagonal`, the other two notes `None` | P, D | `left: (PCG, Gamg), right: (PBiCGStab, Gamg)` on the first host row |
+| `pressure::gamg::tests::a_pcg_entry_the_cycle_cannot_serve_is_refused_by_name` (T-2, library) | `PCG` + `DIC` on an asymmetric probe is `Error::Refused` with R-GM1's first line, its note verbatim and `-permissive`; with `nPreSweeps 1`, `nPostSweeps 3` on a symmetric probe its text names them; `PBiCGStab` + `DIC` asymmetric is `Ok`; under `-permissive` the first row is PBiCGStab + GAMG and warned | D | `row 1: expected Error::Refused, got Ok(SolverControls { solver: PBiCGStab, … precon: Gamg, … })` |
+| `pressure::tests::the_backends_say_what_they_run_in_place_of_the_entry` (T-3, library) | `note_for` against N1's literals (the plume text; `-permissive`'s `{X}`; carried settings; `None` for a GAMG-naming entry and before `setup`); `FftBackend::new()`'s N2 by build; `AmgxBackend::new()`'s N3 with `DEFAULT_CONFIG` holding each fact the text states; `with_config(..)`'s other N3; `PbicgstabBackend`'s `None` | D | `left: None` where the plume's N1 was expected |
+
+On `POI(16)` T-1 measured 6 iterations for the `PBiCGStab` + `diagonal` entry and for `PBiCGStab` + `GAMG`, and 10
+for `PCG` + `GAMG`. The three existing tests of `tests/gamg_backend.rs` print the same `regather:` and `changed
+coupling:` lines before and after D7, and the selector table's GAMG row agrees to 2.6e-15 in both.
+
+**What did not move** (f64, the HEAD build against this unit's, `diff -r` of the written state): on the 8³ plume
+the `-backend gamg` steady and transient runs of the `PCG` + `DIC`, `PCG` + `diagonal`, `solver GAMG`,
+`PBiCGStab` + `GAMG` and `PCG` + `GAMG` entries, the `-fixedIters 3` runs of `PCG` + `DIC`, `PBiCGStab` + `GAMG`
+and `PCG` + `GAMG`, and every `-backend pbicgstab` run; on `cases/plumeB` the `-backend gamg` runs of `PCG` +
+`DIC`, `PBiCGStab` + `GAMG` and `PCG` + `GAMG` and the `-backend pbicgstab` run; the tight comparison's
+`-backend pbicgstab`, `PBiCGStab` + `GAMG` and `PCG` + `GAMG` restart states (`cmp`); the ADDENDUM 1 runs (the
+same output, exit 1 and no time directory, the cases byte-identical); `tests/vof_gamg.rs`'s rows. **Moved by
+design:** every `-backend gamg` run of a `PBiCGStab` entry naming no GAMG (`DIC`, `diagonal`, `DILU`, steady,
+transient and `-fixedIters`, and the `plumeB` and tight runs), as above, and N1 printed under the backend line of
+every `-backend gamg` run of an entry naming no GAMG (PCG ones too, whose fields do not move), and of an `auto` run
+that picked GAMG for one.
+
+**Not claimed:** a speed-up either way (on the shared card the tight `plumeB` comparison's time loop took 3.70 s
+with PBiCGStab + GAMG against 3.06 s with PCG + GAMG, and the `-iters 5` runs 0.46-0.47 s each); any case but the
+generated 8³ plume and `cases/plumeB`; PBiCGStab + GAMG's robustness on other buoyant cases; the single build's
+drivers (docs/17 B13); the unread GAMG keys (said in N1, not refused); any behaviour of a running cuFFT or AMGX
+pressure solve in `ofgpu-buoyant`.
 
 ### 141.9 GAMG in f32 (AMG-06a)
 
@@ -61664,6 +61893,9 @@ it runs on: an `sm_89`-only build fails on `sm_120` at `AMGX_matrix_create` with
 `rc = 6` (THRUST_FAILURE). The recipe is written and not re-run in this unit (docs/17
 A18). The gate below used the existing 2.5.0 build, `amgxsh.dll` of 135,625,728 bytes,
 MD5 `67ba838e20c3ed60fd738632b3e8ef68`.
+
+*(2026-12-21, T20-GAMG-01)* AMGX solves with its own configuration and reads none of `solvers/p`; the line N3
+says so (§141.8.2).
 
 #### 141.20.1 The gates
 
