@@ -218,3 +218,60 @@ describe('run ended line (lowmach.rs run_end_line)', () => {
     expect(classifyLine('error: boom', 'lowmach')).toEqual([{ kind: 'error', message: 'boom' }])
   })
 })
+
+// T20-GUI-01: an exit-0 line a driver prints with its own name in front is
+// not an error. Every fixture below is the driver's format string with its
+// values filled in; the Rust source is named on each line.
+describe('a passing run prints no error (T20-GUI-01)', () => {
+  const errors = (line: string) => classifyLine(line, 'none').filter((e) => e.kind === 'error')
+
+  it('T1: the notices N1 and N1d of SPEC-LIT 138.9 are not errors (common/mod.rs:817)', () => {
+    const n1 =
+      "ofgpu-par: note: cases/plume.jsonc: the case mode runs the MAP, HALO, REDUCTION and KRYLOV gates of SPEC-LIT 138.8 on the case's mesh with the gates' own systems and controls, and uses nothing else the case states (SPEC-LIT 138.9). Not used:"
+    const n1d =
+      "ofgpu-decompose: note: cases/channel: ofgpu-decompose runs the sweep, reduction and Krylov gates of SPEC-LIT 71.8, 72.8 and 73.8 on the case's mesh with the gates' own systems and controls, and uses nothing else the case states (SPEC-LIT 138.9). Not used:"
+    expect(errors(n1)).toEqual([])
+    expect(errors(n1d)).toEqual([])
+    expect(errors(n1d + '\r')).toEqual([])
+  })
+
+  it('T2: the PASS verdict is not an error, the FAIL verdict is (par.rs:1654, par.rs:1661)', () => {
+    expect(errors('ofgpu-par: PASS - 2 worlds, 4 rotations, every gate bit for bit (worst == 0) with the whole mesh\'s iteration counts, 3.2 s')).toEqual([])
+    expect(classifyLine('ofgpu-par: FAIL - 1 of 4 rotations failed a gate, 3.2 s', 'none')).toEqual([
+      { kind: 'error', message: 'FAIL - 1 of 4 rotations failed a gate, 3.2 s' },
+    ])
+  })
+
+  it('T3: every other exit-0 line of the survey is not an error', () => {
+    const lines = [
+      'ofgpu-automesher: checking layout cases/site/mesh/regions.json (SPEC-LIT §92.14.5, §97)', // automesher.rs:275
+      'ofgpu-automesher: checking cases/site (SPEC-LIT §92.14.5)', // automesher.rs:306
+      'ofgpu-automesher: dry run - the surface stages ran; meshing was not attempted.', // automesher.rs:351
+      'ofgpu-automesher: wrote cases/site/fluid/polyMesh (120345 cells, fluid)', // automesher.rs:417
+      'ofgpu-automesher: wrote cases/site/mesh/regions.json (3 regions, 2 interfaces)', // automesher.rs:424
+      'ofgpu-automesher: wrote cases/site/constant/polyMesh (120345 cells)', // automesher.rs:432
+      'ofgpu-automesher: wrote cases/site/site_summary.json', // automesher.rs:442
+      'ofgpu-automesher: total 12.3 s', // automesher.rs:443
+      'ofgpu-automesher: wrote cases/box/constant/polyMesh (5120 tetrahedra, 640 prisms; dihedral 12.3456 .. 150.1234 degrees)', // automesher.rs:507
+      "ofgpu-automesher: OFGPU_RUN_ID='a b' is not a run id (1 to 64 characters from [A-Za-z0-9._-]); the summary records run_id: null", // automesher/identity.rs:81
+      'ofgpu-compressible: 200 steps in 4.56 s', // compressible.rs:2067
+      'ofgpu-compressible: 350 iterations, residualControl met in 1.20 s', // compressible.rs:2067
+    ]
+    for (const line of lines) expect(errors(line), line).toEqual([])
+  })
+
+  it('T4: the failing-path lines are still errors', () => {
+    expect(classifyLine('ofgpu-vof: -endTime must be positive', 'vof')).toEqual([{ kind: 'error', message: '-endTime must be positive' }])
+    expect(classifyLine('error: no case directory given', 'kEpsilon')).toEqual([{ kind: 'error', message: 'no case directory given' }])
+    expect(classifyLine('ofgpu-par: decompose: a mesh cannot be cut into 0 parts', 'none')).toEqual([
+      { kind: 'error', message: 'decompose: a mesh cannot be cut into 0 parts' },
+    ])
+    expect(classifyLine('ofgpu-cht: no case directory given', 'cht')).toEqual([{ kind: 'error', message: 'no case directory given' }])
+    // a note, a verdict or a summary only in its own shape: the same words
+    // in a failing line stay an error
+    expect(errors('ofgpu-par: the note: field is missing')).toHaveLength(1)
+    expect(errors('ofgpu-vof: note: unexpected token')).toHaveLength(1)
+    expect(errors('ofgpu-compressible: cannot start its worker thread: 200 steps in 4.56 s')).toHaveLength(1)
+    expect(errors('ofgpu-vof: wrote nothing')).toHaveLength(1)
+  })
+})

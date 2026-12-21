@@ -112,7 +112,42 @@ const RE_CONVERGED = /^\s*converged(?::\s*(.*))?\s*$/
 // the second matched too and handed a .mcr file plus its trailing parenthesis
 // to the run manager as a results directory.
 const RE_WRITTEN = /^\s*written to\s+(.+?)\s*$/
+// `<prog>: <message>` is the shape a driver prints its parse errors and its
+// failures in (vof.rs:1255 `ofgpu-vof: {e}`, exit 2; par.rs:1670, cht.rs:136,
+// datacentre.rs:147, regions.rs:38, exit 1). The same prefix also starts lines
+// a run prints on its way to exit 0; those are listed below.
 const RE_ERROR = /^\s*(error|ofgpu-[\w-]+|benchmark aborted):\s*(.+)$/
+// T20-GUI-01: the lines a driver prints with its own name in front on a run
+// that can exit 0. Each is an informational line, not an error, so a passing
+// run does not end 'failed' (closeStatus fails an exit-0 run that carries an
+// error). A line here is left to the log as plain text (no ParsedLine kind).
+// Every entry is anchored to the driver's own fixed text from the line's start
+// (and to its end where the line ends in fixed text), so the same words inside
+// a failure message (`ofgpu-x: <error text>`) still make an error. A failing
+// run's own error line (`error: ...`, `ofgpu-x: {e}`, the FAIL verdict) is
+// never one of these.
+const PASSING_RUN_LINES: readonly RegExp[] = [
+  // SPEC-LIT 138.9 N1 / N1d: `{prog}: note: {head} Not used:` (bin/common/mod.rs:817
+  // unused_notice, printed by par.rs:1534 and decompose.rs:571 before the gates run)
+  /^\s*ofgpu-[\w-]+: note: .+ Not used:$/,
+  // ofgpu-par's PASS verdict (par.rs:1654); FAIL (par.rs:1661) exits 1 and stays an error
+  /^\s*ofgpu-par: PASS - /,
+  // ofgpu-automesher -check: `checking layout {}` (automesher.rs:275), `checking {}` (automesher.rs:306)
+  /^\s*ofgpu-automesher: checking .+ \(SPEC-LIT §92\.14\.5(?:, §97)?\)$/,
+  // ofgpu-automesher -dryRun (automesher.rs:351)
+  /^\s*ofgpu-automesher: dry run - the surface stages ran; meshing was not attempted\.$/,
+  // ofgpu-automesher: `wrote {}` with or without a parenthesised count
+  // (automesher.rs:417, 424, 432, 442, 492, 499, 507, 520)
+  /^\s*ofgpu-automesher: wrote \S/,
+  // ofgpu-automesher: `total {:.1} s` (automesher.rs:443, 521)
+  /^\s*ofgpu-automesher: total \d+\.\d s$/,
+  // ofgpu-automesher: a malformed OFGPU_RUN_ID is a warning, the run goes on
+  // (automesher/identity.rs:81, called from automesher.rs:256)
+  /^\s*ofgpu-automesher: OFGPU_RUN_ID='.*' is not a run id \(1 to 64 characters from \[A-Za-z0-9\._-\]\); the summary records run_id: null$/,
+  // ofgpu-compressible's closing line `{DRIVER}: {n} steps|iterations[, residualControl met] in {:.2} s`
+  // (compressible.rs:2067)
+  /^\s*ofgpu-compressible: \d+ (?:steps|iterations)(?:, residualControl met)? in \d+\.\d\d s$/,
+]
 const RE_NAN = /\*\*\* NaN\/Inf \*\*\*/
 const RE_ITERATING = /^\s*iterating (\d+) times/
 const RE_BANNER = /^ofgpu (\S+) \| (.+?) sm_(\d+) \| (\d+) MiB/
@@ -194,7 +229,10 @@ function parseCommon(line: string): ParsedLine | null {
   if (RE_NAN.test(line)) return { kind: 'diverged', raw: line }
   if ((m = line.match(RE_CONVERGED))) return { kind: 'converged', message: m[1] ?? '' }
   if ((m = line.match(RE_WRITTEN))) return { kind: 'written', dir: m[1] }
-  if ((m = line.match(RE_ERROR))) return { kind: 'error', message: m[2] }
+  if ((m = line.match(RE_ERROR))) {
+    if (PASSING_RUN_LINES.some((re) => re.test(line))) return null
+    return { kind: 'error', message: m[2] }
+  }
   if ((m = line.match(RE_ITERATING))) return { kind: 'iterating', total: Number(m[1]) }
   if ((m = line.match(RE_BANNER))) return { kind: 'banner', tag: m[1], device: m[2], memMB: Number(m[4]) }
   if ((m = line.match(RE_SUMMARY))) return { kind: 'summary', iterations: Number(m[1]), seconds: num(m[2]) }
