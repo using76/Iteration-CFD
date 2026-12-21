@@ -1,0 +1,4 @@
+이 저장소에는 논문 PDF가 들어 있지 않습니다.
+수업에서 쓰는 두 편은 강사에게 받아 이 폴더에 넣으세요.
+- ILASS 원고 (Oh 외, 2026): 260821_manuscript_ILASS.pdf — 이 수업의 기준 논문
+- PSEP 논문: Process Saf. Environ. Prot. (2026) 110043, doi 10.1016/j.psep.2026.110043
