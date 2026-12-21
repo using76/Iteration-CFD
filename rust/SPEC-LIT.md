@@ -4351,6 +4351,24 @@ residual or printed line changes. Gate: `tests/lowmach_yplus_json.rs` runs the
 shipped `cases/channelPeriodicFluxWF.jsonc` (20 iterations) as the binary and
 requires `%g` of each JSON value to equal the printed token on both walls.
 
+*(2026-12-21, D17-U10)* The integrated wall heat flux block's `k_eff_wall`
+reads the density of the written `T` (and `Y`): `ofgpu-lowmach` refreshes `rho`
+once after the final write and checkpoint, as §32.5.6's note says. That `rho`
+is not the one the last solve's `k_eff,wall` was formed from, so on a run
+whose last iteration moved `T` the report no longer reads exactly the matrix
+§37.3 says it reads: on `channelPeriodicFluxWF.jsonc -iters 200`, whose
+`fixedFluxTemperature` walls impose 500 W/m^2, the mean flux prints 500.025
+W/m^2 (500 before) and §35.2's thermostat difference 0.0623374 W (0.0621777
+before). Recorded, not decided here (REVIEW-LATER): the block's `k_eff,wall`
+could read the solve's `rho`, as the two budgets of §32.5.6's note do.
+*(2026-12-21, D17-U10b)* Decided: the block's `k_eff,wall` and its diagnosed
+`T_w` read the wall `rho` the last energy solve used, kept before the refresh,
+so the imposed 500 W/m^2 reads back as 500 again and every line built from the
+wall heat (per-patch and total flux, `T_w`, §35.2's thermostat line, §32.5.5's
+comparison line) is what it was before D17-U10; §32.4's Nu line still moves
+through `T_b` and `rho(T_b)`, which are §32.2's state on the refreshed `rho`
+(test: `an_imposed_wall_flux_reads_back_as_itself`).
+
 ---
 
 ## 30. The LES wall model, and turbulence selection in the coupled solvers
@@ -5533,6 +5551,39 @@ decision.
 | `flat_plate_cf` at the textbook transition | Blasius `1.328/sqrt(Re_L)` below `5e5`, Prandtl-Schlichting `0.455/(log10 Re_L)^2.58` from it up, exact as transcribed; `Re_L <= 0` or non-finite is `None`, the estimate SKIPPED |
 | the axis, when the run has none | each patch projects on its OWN mean traction direction, the line says `DEFAULT` and why, and no global axis is guessed (§32.5.1's rule, one level down) |
 | the printed block | `2 n_wall_patches + 3` lines after one blank — `=== wall forces` first, two lines per patch, one `total:`, one units disclosure — and no line matches a run-status pattern |
+
+*(2026-12-21, D17-U10, review-later-pending P553)* **The end-of-run reports read
+the density of the written state.** `ofgpu-lowmach` refreshes `rho` from `T`
+(and `Y`) only at the top of each outer iteration, ahead of the energy solve,
+so after the loop `rho` was that of the `T` before the last energy solve: on
+`channelThermalWF.jsonc -iters 30` the written `rho T` spread by 6.458e-4,
+where one gas at one `p0` makes it `p0/R_s` in every cell. The driver now runs
+the density half of the iteration's top once more (`refresh_density_for_reports`:
+the reacting, mixing, dust or one-gas `update_density`, nothing else) after
+the final write and checkpoint, so §29.3's wall heat flux, §32.2's bulk state
+and domain mass, §32.5's wall friction and this subsection's forces read
+`rho(T, Y)` of the final state. What does NOT move: every written field and
+checkpoint (the written `rho` keeps the iteration's opening value, a
+REVIEW-LATER decision), every line before §32.2's bulk-state header (which
+opens the reports; its `T_b`/`U_b` line reads `rho` and moves), §37.5's `Pr_t`
+lines, and the entries of the §26/§32.5.5 energy budget and the §134.8 species
+budget - both budgets measure the equations the last iteration SOLVED, so both
+are computed before the refresh and printed where they always were. The two
+lines that set the measured wall heat beside another number move with it:
+§35.2's thermostat line and §32.5.5's comparison line. The refresh keeps
+`rho`'s two old levels (saved before the update and restored after it,
+`GasState::restore_rho_old_levels`; asserted bit for bit in test builds), so it
+writes the current level only. Test:
+`the_end_of_run_reports_read_the_density_of_the_written_temperature` (the
+report `rho T` within 1e-12 of its median; the written `rho` shows the lag).
+*(2026-12-21, D17-U10b)* §29.3's heat-flux block no longer reads the refreshed
+`rho`: it reads the wall `rho` the last energy solve used (§29.3's D17-U10b
+note), so §35.2's thermostat line and §32.5.5's comparison line no longer move.
+§32.5's friction and this subsection's forces keep the refreshed `rho`: the
+momentum matrix carries no density, so there `rho` only turns the kinematic
+stress (`rho (nu + nu_t)|dU_par| deltaCoeffs`, or `rho u_tau^2`) and the
+kinematic wall pressure into Pa, and the kinematic wall sink of §32.5.2
+divides it out again.
 
 ---
 
@@ -7635,6 +7686,18 @@ sharing the last label. The disclosure line says `every N iterations`, never
 `every N s`. A transient run given `-writeEvery` is refused by name - it has a
 clock. The case route's `output.*.interval` keeps its meaning and its refusal
 and gains no iteration form here.
+
+*(2026-12-21, D17-U10, docs/17 A160)* `ofgpu-lowmach` broke the rule above: a
+label that both the schedule and the forced final write reached was written
+twice (`nh3PuffBox.jsonc -endTime 0.03 -deltaT 0.01 -writeInterval 0.01
+-output foam,vtu` listed `0.03` twice in `lowmach.pvd`, two byte-identical
+VTUs, two "written to" lines; a steady `-iters 4 -writeEvery 2` listed `4`
+twice). Its loop now skips the in-loop write on the last step (the end, or a
+`-rigidBody` touchdown), and the forced final write writes every stage once at
+that label, so the rule holds for it, steady and transient. The checkpoints
+keep their own conditions. Tests: `an_end_time_on_a_write_boundary_is_written_once`,
+`a_steady_run_writes_its_last_iteration_once`,
+`a_run_ending_between_labels_still_writes_its_end_time`.
 
 ### 44.5 `restart.keep` — retain N, delete older, and delete nothing else
 
