@@ -50,6 +50,7 @@ use crate::io::polymesh::PolyMeshRaw;
 use crate::io::regex::Regex;
 use crate::marangoni::MarangoniModel;
 use crate::tank_motion::{JsonTankMotion, TankMotionSpec};
+use crate::vof_interface_gravity::InterfaceGravity;
 use crate::mesh::HostMesh;
 use crate::timescheme::DdtScheme;
 use crate::vof::{PhaseChangeModel, VofControls, VofProperties, VofRas, VofThermal, VOF_RAS_MODELS};
@@ -80,6 +81,10 @@ pub struct JsonVof {
     /// The alpha step's settings (SPEC-LIT 20.1, 20.2); every entry optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alpha: Option<JsonVofAlpha>,
+    /// Where gravity's face force takes g . x: `mixture` (default), at the
+    /// face, or `sharp`, on the interface (SPEC-LIT 20.15).
+    #[serde(rename = "interfaceGravity", default, skip_serializing_if = "Option::is_none")]
+    pub interface_gravity: Option<String>,
     /// Thermal Marangoni (SPEC-LIT 20.7, 87); needs `initial.T`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marangoni: Option<JsonMarangoni>,
@@ -236,6 +241,8 @@ pub struct LoweredVof {
     pub n_alpha_limiter_iters: Option<Label>,
     pub max_alpha_co: Option<Scalar>,
     pub max_alpha_sub_cycles: Option<Label>,
+    /// SPEC-LIT 20.15, for [`VofControls`] too.
+    pub interface_gravity: InterfaceGravity,
     /// `Some` only for a non-zero `dSigmaDT`.
     pub marangoni: Option<MarangoniModel>,
     pub phase_change: Option<PhaseChangeModel>,
@@ -308,6 +315,10 @@ impl JsonVof {
             n_alpha_limiter_iters: alpha.and_then(|a| a.n_alpha_limiter_iters),
             max_alpha_co: alpha.and_then(|a| a.max_alpha_co).map(|v| v as Scalar),
             max_alpha_sub_cycles: alpha.and_then(|a| a.max_alpha_sub_cycles),
+            interface_gravity: match &self.interface_gravity {
+                Some(raw) => InterfaceGravity::parse("vof.interfaceGravity", raw)?,
+                None => InterfaceGravity::Mixture,
+            },
             marangoni: self.marangoni.as_ref().map(|m| m.lower(sigma, initial_t)).transpose()?.flatten(),
             phase_change: self.phase_change.as_ref().map(|p| p.lower(&self.phases, &props)).transpose()?,
             motion: self.motion.as_ref().map(|m| m.lower("vof.motion")).transpose()?,
@@ -1088,6 +1099,7 @@ pub fn vof_controls(l: &LoweredCase) -> Result<VofControls> {
         }
         c.n_alpha_sub_cycles = n;
     }
+    c.interface_gravity = v.interface_gravity;
     c.u_relax = l.relax_for("U", c.u_relax);
 
     c.div_scheme = conservative_div(l, "div(rhoPhi,U)", "div(phi,U)")?;
@@ -1338,7 +1350,7 @@ pub mod twin {
                  \"rCond\": 1e-4 }"
             }
             Group::G8 => {
-                ",\n    \"motion\": { \"centre\": [0.125, 0.01, 0], \"rampTime\": 0.002, \
+                ",\n    \"interfaceGravity\": \"sharp\", \"motion\": { \"centre\": [0.125, 0.01, 0], \"rampTime\": 0.002, \
                  \"translation\": { \"x\": [ { \"amplitude\": 0.0001, \"period\": 0.02, \"phase\": 90 } ] }, \
                  \"rotation\": { \"z\": [ { \"amplitude\": 3, \"period\": 0.2 }, { \"amplitude\": 1, \
                  \"period\": 0.15 } ] } }"
@@ -1569,6 +1581,7 @@ pub mod twin {
                 edit(sch, rho_u, &format!("{rho_u}\n    div(phi,alpha.water) Gauss THINC 2;"))?;
             }
             Group::G8 => {
+                edit(sol, "    nAlphaLimiterIters 2;", "    nAlphaLimiterIters 2;\n    interfaceGravity sharp;")?;
                 let p = dir.join(crate::tank_motion::TANK_MOTION_DICT);
                 std::fs::write(
                     &p,
@@ -1890,6 +1903,11 @@ mod tests {
             ("vof.alpha.nAlphaLimiterIters", one(G1, "/vof/alpha/nAlphaLimiterIters", json!(1), Moves("controls", "n_limiter_iters"))),
             ("vof.alpha.maxAlphaCo", one(G1, "/vof/alpha/maxAlphaCo", json!(0.2), Moves("controls", "max_alpha_co"))),
             ("vof.alpha.maxAlphaSubCycles", one(G1, "/vof/alpha/maxAlphaSubCycles", json!(20), Moves("controls", "max_sub_cycles"))),
+            ("vof.interfaceGravity", vec![
+                (G1, vec![("/vof/interfaceGravity", json!("sharp"))], Moves("controls", "interface_gravity")),
+                (G1, vec![("/vof/interfaceGravity", json!("mixture"))], Same),
+                (G1, vec![("/vof/interfaceGravity", json!("smooth"))], Noted("controls")),
+            ]),
             ("vof.marangoni.dSigmaDT", vec![
                 (G3, vec![("/vof/marangoni/dSigmaDT", json!(-1e-4))], Moves("thermal", "dsigma_dt")),
                 (G1, vec![("/vof/marangoni", json!({ "dSigmaDT": -1e-4, "T0": 300 }))], Noted("thermal")),

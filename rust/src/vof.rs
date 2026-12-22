@@ -213,6 +213,7 @@ use crate::contact_angle::{self, ContactAngleDevice, ContactAngleFaces};
 use crate::marangoni::{self, Marangoni, MarangoniModel};
 use crate::momentum::BuoyancyCoeffs;
 use crate::solver::{self, SolverKernels, SolverPerformance, SolverWorkspace};
+use crate::vof_interface_gravity::{self, InterfaceGravity};
 use crate::vof_thinc::{ThincControls, ThincGeometry, ThincSurface, ALPHA_DIV_MENU};
 use crate::tank_motion::FrameState;
 use crate::timescheme::{self, DdtCoeffs, DdtScheme, TimeKernels};
@@ -419,6 +420,10 @@ pub struct VofControls {
     /// ddtSchemes/default (SPEC-LIT 20.11): Euler or Backward on the momentum and energy equations. alpha is explicit
     /// either way.
     pub ddt: DdtScheme,
+
+    /// <algorithm>/interfaceGravity (SPEC-LIT 20.15): where gravity's face force takes `g . x`. `Mixture` is SPEC-LIT
+    /// 20.5's force, bit for bit.
+    pub interface_gravity: InterfaceGravity,
 }
 
 impl Default for VofControls {
@@ -447,6 +452,7 @@ impl Default for VofControls {
             force_split_double: false,
             n_outer_correctors: 1,
             ddt: DdtScheme::Euler,
+            interface_gravity: InterfaceGravity::Mixture,
         }
     }
 }
@@ -515,6 +521,13 @@ impl VofControls {
                 "vof: ddt = {:?}; ofgpu-vof assembles Euler and backward only (SPEC-LIT 20.11)",
                 self.ddt
             )));
+        }
+        if self.interface_gravity == InterfaceGravity::Sharp && self.force_split_double {
+            return Err(Error::Config(
+                "vof: interfaceGravity sharp with -forceSplitDouble: the flag forms SPEC-LIT 20.5's gravity in f64, \
+                 which the option replaces (SPEC-LIT 20.15); drop one of them"
+                    .into(),
+            ));
         }
         Ok(())
     }
@@ -1303,6 +1316,10 @@ pub struct Vof<'m> {
     /// SPEC-LIT 20.13: THINC, when [`Self::enable_thinc`] turned it on.
     thinc: Option<VofThinc>,
 
+    /// SPEC-LIT 20.15: gravity at the interface's potential, loaded by `new`
+    /// for `interface_gravity == Sharp` alone.
+    sharp_gravity: Option<VofSharpGravity>,
+
     /// SPEC-LIT 20.14: the tank's frame, `None` for a tank at rest.
     motion: Option<FrameState>,
     frame_force: Option<VofFrameForce>,
@@ -1353,6 +1370,39 @@ struct VofThinc {
     dcon: DevBuf<Scalar>,
     bhat: DevBuf<Scalar>,
     iface: DevBuf<Label>,
+}
+
+/// SPEC-LIT 20.15's kernels and buffers.
+struct VofSharpGravity {
+    potential_k: CudaFunction,
+    flux_k: CudaFunction,
+    flux_boundary_k: CudaFunction,
+    /// [`vof_interface_gravity::cell_widths`].
+    width: DevBuf<Vec3>,
+    /// `g . x` on each mixed cell's interface, and `alpha (1 - alpha)`; a
+    /// zero weight is a cell without one.
+    gh: DevBuf<Scalar>,
+    weight: DevBuf<Scalar>,
+}
+
+impl VofSharpGravity {
+    fn new(gpu: &Gpu, hm: &HostMesh) -> Result<Self> {
+        let ks = KernelSet::new(gpu, crate::kernels::VOF_INTERFACE_GRAVITY)?;
+        let n = hm.n_cells.max(1);
+        let mut width: Vec<Vec3> = vof_interface_gravity::cell_widths(hm)
+            .iter()
+            .map(|w| Vec3::new(w.x as Scalar, w.y as Scalar, w.z as Scalar))
+            .collect();
+        width.resize(n, Vec3::ZERO);
+        Ok(Self {
+            potential_k: ks.func("vofInterfacePotential")?,
+            flux_k: ks.func("vofSharpGravityFlux")?,
+            flux_boundary_k: ks.func("vofSharpGravityFluxBoundary")?,
+            width: gpu.upload(&width)?,
+            gh: gpu.zeros(n)?,
+            weight: gpu.zeros(n)?,
+        })
+    }
 }
 
 /// SPEC-LIT 20.14's rotating-frame face force, loaded and allocated by the
@@ -1586,6 +1636,11 @@ impl<'m> Vof<'m> {
             None
         };
 
+        let sharp_gravity = match ctrl.interface_gravity {
+            InterfaceGravity::Mixture => None,
+            InterfaceGravity::Sharp => Some(VofSharpGravity::new(gpu, hm)?),
+        };
+
         Ok(Self {
             m,
             props,
@@ -1663,6 +1718,7 @@ impl<'m> Vof<'m> {
             energy: None,
             phase_change: None,
             thinc: None,
+            sharp_gravity,
             motion: None,
             frame_force: None,
             tank_history: None,
@@ -3030,7 +3086,8 @@ impl<'m> Vof<'m> {
             )?;
         }
 
-        let g = self.gravity();
+        // SPEC-LIT 20.15: gravity is its own flux there, added below.
+        let g = if self.sharp_gravity.is_some() { Vec3::ZERO } else { self.gravity() };
         let sigma = self.props.sigma;
 
         // SPEC-LIT §87.2, §87.3: sigma(T), its face values, its gradient and
@@ -3060,6 +3117,7 @@ impl<'m> Vof<'m> {
                 g,
                 m,
             )?;
+            self.add_sharp_gravity(gpu)?;
             return self.add_frame_force(gpu);
         }
 
@@ -3106,7 +3164,112 @@ impl<'m> Vof<'m> {
             }
         }
 
+        self.add_sharp_gravity(gpu)?;
         self.add_frame_force(gpu)
+    }
+
+    /// SPEC-LIT 20.15: gravity's face force at the interface's potential,
+    /// added to `phib`. No-op without the option.
+    fn add_sharp_gravity(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.sharp_gravity.is_none() {
+            return Ok(());
+        }
+        self.update_interface_potential(gpu)?;
+        self.add_interface_gravity_flux(gpu)
+    }
+
+    /// (20.15e) from the current `alpha` and its gradient.
+    fn update_interface_potential(&mut self, gpu: &Gpu) -> Result<()> {
+        let g = self.gravity();
+        let Self { m, alpha, grad_alpha, eps_n, sharp_gravity, .. } = self;
+        let Some(d) = sharp_gravity.as_mut() else { return Ok(()) };
+        let n = m.n_cells;
+        if n == 0 {
+            return Ok(());
+        }
+        let cl = n as Label;
+        let eps_t = 1e-6 as Scalar;
+        unsafe {
+            gpu.stream()
+                .launch_builder(&d.potential_k)
+                .arg(&mut d.gh)
+                .arg(&mut d.weight)
+                .arg(&alpha.f)
+                .arg(&*grad_alpha)
+                .arg(&d.width)
+                .arg(&m.c)
+                .arg(&m.sf)
+                .arg(&m.owner)
+                .arg(&m.neighbour)
+                .arg(&m.cf_offset)
+                .arg(&m.cf_face)
+                .arg(&m.cf_own)
+                .arg(&m.b_sf)
+                .arg(&m.b_nbr_cell)
+                .arg(&m.bcf_offset)
+                .arg(&m.bcf_face)
+                .arg(&eps_t)
+                .arg(&*eps_n)
+                .arg(&g.x)
+                .arg(&g.y)
+                .arg(&g.z)
+                .arg(&cl)
+                .launch(cfg_for(n))?;
+        }
+        Ok(())
+    }
+
+    /// (20.15a) with (20.15f), from the potentials and the mixture's `rho`.
+    fn add_interface_gravity_flux(&mut self, gpu: &Gpu) -> Result<()> {
+        let g = self.gravity();
+        let Self { m, rho, sn_grad_rho, phib, u, sharp_gravity, .. } = self;
+        let Some(d) = sharp_gravity.as_ref() else { return Ok(()) };
+        let (nif, nbf) = (m.n_internal_faces, m.n_boundary_faces);
+        let (il, bl) = (nif as Label, nbf as Label);
+        if nif > 0 {
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&d.flux_k)
+                    .arg(&mut phib.f)
+                    .arg(&sn_grad_rho.f)
+                    .arg(&d.gh)
+                    .arg(&d.weight)
+                    .arg(&m.cf)
+                    .arg(&m.owner)
+                    .arg(&m.neighbour)
+                    .arg(&g.x)
+                    .arg(&g.y)
+                    .arg(&g.z)
+                    .arg(&il)
+                    .launch(cfg_for(nif))?;
+            }
+        }
+        if nbf > 0 {
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&d.flux_boundary_k)
+                    .arg(&mut phib.bf)
+                    .arg(&sn_grad_rho.bf)
+                    .arg(&rho.f)
+                    .arg(&d.gh)
+                    .arg(&d.weight)
+                    .arg(&m.b_cf)
+                    .arg(&m.b_delta_coeffs)
+                    .arg(&m.b_mag_sf)
+                    .arg(&m.b_face_cells)
+                    .arg(&m.b_nbr_cell)
+                    .arg(&m.b_nbr_face)
+                    .arg(&m.b_kind)
+                    .arg(&u.fr)
+                    .arg(&u.bc_kind)
+                    .arg(&g.x)
+                    .arg(&g.y)
+                    .arg(&g.z)
+                    .arg(&bl)
+                    .launch(cfg_for(nbf))?;
+            }
+        }
+        Ok(())
     }
 
     /// SPEC-LIT 20.14: the rotating-frame force `rho_f (f_rot . Sf)` from the
@@ -6262,6 +6425,7 @@ impl VofControls {
     /// <algo>/maxAlphaSubCycles          §20.2
     /// <algo>/nAlphaLimiterIters         §20.2 *DESIGN*, three
     /// <algo>/nAlphaSubCycles            §20.2 a prescribed count (T20-VOF-01)
+    /// <algo>/interfaceGravity           §20.15 mixture (default) / sharp
     /// solvers/alpha.<phase1>/nAlphaSubCycles, nLimiterIter   the same two
     /// solvers/alpha.<phase1>/nAlphaCorr, MULESCorr, alphaApplyPrevCorr
     ///                                   §20.2 1 / no / no only (and <algo>/...)
@@ -6331,6 +6495,10 @@ impl VofControls {
             c.max_sub_cycles = d.label(&format!("{dict}/maxAlphaSubCycles"), c.max_sub_cycles);
             c.n_limiter_iters = d.label(&format!("{dict}/nAlphaLimiterIters"), c.n_limiter_iters);
             read_alpha_entries(&mut c, &d, dict, &names[0])?;
+            let key = format!("{dict}/interfaceGravity");
+            if d.has(&key) {
+                c.interface_gravity = InterfaceGravity::parse(&key, d.get_or(&key, ""))?;
+            }
 
             // Through the pattern resolver, so `equations { ".*" 1; }` reaches
             // `U` (SPEC-LIT §13.4.1 and `relaxation_factor`'s own doc).
@@ -11064,6 +11232,246 @@ mod tests {
             assert!(d <= tol, "{name}: {a} against {b}");
         }
         assert!(row.liquid_mass_rate.is_none(), "no phase change, no rate");
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.15 (SLO-01b): gravity at the interface's potential
+    // ----------------------------------------------------------------------
+
+    fn sharp(vc: VofControls) -> VofControls {
+        VofControls { interface_gravity: InterfaceGravity::Sharp, ..vc }
+    }
+
+    /// The largest error of `got` over the largest value of `want`: asserted
+    /// in f64, printed as MISSED under `single`.
+    fn sharp_row(row: &str, got: &[f64], want: &[f64]) {
+        let tol = if cfg!(feature = "single") { 1e-4 } else { 1e-11 };
+        let scale = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let d = got.iter().zip(want).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())) / scale;
+        println!("[20.15] T2 {row}: {d:.3e} (tol {tol:.0e})");
+        assert!(scale > 0.0 && got.len() == want.len(), "{row}: nothing to compare");
+        if cfg!(feature = "single") && d > tol {
+            println!("[20.15] MISSED: T2 {row} single build: {d:.3e} > {tol:.0e}; cause: not isolated");
+        } else {
+            assert!(d <= tol, "T2 {row}: {d:e} > {tol:e}");
+        }
+    }
+
+    /// A sharp-gravity run on the skewed, non-uniform mesh with a random
+    /// `alpha`, two cells in seven pure, and a random gradient.
+    fn random_sharp<'m>(g: &Gpu, hm: &HostMesh, m: &'m GpuMesh, seed: u64) -> Result<(Vof<'m>, Vec<f64>, Vec<DVec3>)> {
+        let (mut props, vc) = advection_only(1.0);
+        (props.rho1, props.rho2, props.g) = (998.2, 1.2, Vec3::new(1.3, -9.81, 0.7));
+        let mut vof = Vof::new(g, hm, m, props, sharp(vc))?;
+        let mut seed = seed;
+        let alpha: Vec<Scalar> = (0..hm.n_cells)
+            .map(|c| if c % 7 < 2 { (c % 2) as Scalar } else { (0.5 + 0.5 * scatter(&mut seed)) as Scalar })
+            .collect();
+        let grad: Vec<Vec3> = (0..hm.n_cells)
+            .map(|_| Vec3::new(scatter(&mut seed) as Scalar, scatter(&mut seed) as Scalar, scatter(&mut seed) as Scalar))
+            .collect();
+        g.write(&mut vof.alpha.f, &alpha)?;
+        set_scalar_bcs(g, &mut vof.alpha, hm, &[None; 6])?;
+        set_scalar_bcs(g, &mut vof.p_rgh, hm, &[None; 6])?;
+        field_ops::correct_boundary_conditions(g, &vof.fldk, &mut vof.alpha, m)?;
+        vof.update_properties(g)?;
+        g.write(&mut vof.grad_alpha, &grad)?;
+        Ok((vof, widened(&alpha), grad.iter().map(|&v| widen(v)).collect()))
+    }
+
+    /// T2: the kernels against the f64 twin on a skewed, non-uniform mesh
+    /// with random fields; section 20.5's flux on the open boundary, and none
+    /// where the flux is prescribed.
+    #[test]
+    fn the_sharp_gravity_kernels_match_their_f64_twin() -> Result<()> {
+        use crate::vof_interface_gravity::{cell_widths, twin as ig};
+        let Some(g) = gpu() else { return Ok(()) };
+        let (_, hm) = jittered_raw(6, 0.25);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let (mut vof, a, grad) = random_sharp(&g, &hm, &m, 20261223)?;
+        let mut seed = 5u64;
+        let mut jumps = |n: usize| -> Vec<Scalar> { (0..n).map(|_| scatter(&mut seed) as Scalar).collect() };
+        let (jump, open) = (jumps(hm.n_internal_faces), jumps(hm.n_boundary_faces));
+        let fr: Vec<Scalar> = patch_of(&hm).iter().map(|&p| if p == 3 { 1.0 } else { 0.0 }).collect();
+        g.write(&mut vof.sn_grad_rho.f, &jump)?;
+        g.write(&mut vof.sn_grad_rho.bf, &open)?;
+        g.write(&mut vof.u.fr, &fr)?;
+        g.fill_zero(&mut vof.phib.f)?;
+        g.fill_zero(&mut vof.phib.bf)?;
+        vof.add_sharp_gravity(&g)?;
+        let (flux, b_flux) = (widened(&g.download(&vof.phib.f)?), widened(&g.download(&vof.phib.bf)?));
+
+        let x = hm.geom64();
+        let g64 = widen(vof.props.g);
+        let planes = ig::planes(&hm, &a, &grad, &cell_widths(&hm), f64::from(vof.eps_n));
+        let cells = ig::potentials(&hm, &a, &planes, g64);
+        let d = vof.sharp_gravity.as_ref().expect("the option loaded nothing");
+        let (gh, weight) = (widened(&g.download(&d.gh)?), widened(&g.download(&d.weight)?));
+        sharp_row("g . x_G of the cells", &gh, &cells.iter().map(|c| c.0).collect::<Vec<_>>());
+        sharp_row("weights", &weight, &cells.iter().map(|c| c.1).collect::<Vec<_>>());
+        let mut bare = 0;
+        let want: Vec<f64> = (0..hm.n_internal_faces)
+            .map(|f| {
+                let (p, n) = (cells[hm.owner[f] as usize], cells[hm.neighbour[f] as usize]);
+                bare += usize::from(p.1 + n.1 == 0.0);
+                -f64::from(jump[f]) * ig::face_potential(p, n, g64.dot(x.cf[f]))
+            })
+            .collect();
+        assert!(bare > 0 && bare < want.len() / 2, "{bare} of {} faces have no interface", want.len());
+        sharp_row("gravity flux", &flux, &want);
+        let want_b: Vec<f64> = (0..hm.n_boundary_faces)
+            .map(|f| if fr[f] >= 1.0 { 0.0 } else { -g64.dot(x.b_cf[f]) * f64::from(open[f]) })
+            .collect();
+        sharp_row("open boundary", &b_flux, &want_b);
+        Ok(())
+    }
+
+    /// SPEC-LIT 20.15's rest state: with one potential `c` on the interface
+    /// the force is the discrete gradient of `p_rgh = -c rho`, for any
+    /// `alpha` on any mesh, and `p = p_rgh + rho g . x` with the mixture's
+    /// density stays what an open face is given: no density by side.
+    #[test]
+    fn one_potential_is_balanced_by_minus_c_rho() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let (_, hm) = jittered_raw(6, 0.25);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let (mut vof, _, _) = random_sharp(&g, &hm, &m, 31)?;
+        let c = -7.5f64;
+        vof.update_body_force(&g)?;
+        let d = vof.sharp_gravity.as_mut().expect("on");
+        g.write(&mut d.gh, &vec![c as Scalar; hm.n_cells])?;
+        g.write(&mut d.weight, &vec![0.25 as Scalar; hm.n_cells])?;
+        g.fill_zero(&mut vof.phib.f)?;
+        g.fill_zero(&mut vof.phib.bf)?;
+        vof.add_interface_gravity_flux(&g)?;
+        let (flux, b_flux) = (widened(&g.download(&vof.phib.f)?), widened(&g.download(&vof.phib.bf)?));
+        let rho = widened(&g.download(&vof.rho.f)?);
+        let p: Vec<f64> = rho.iter().map(|r| -c * r).collect();
+        let x = hm.geom64();
+        let of_p: Vec<f64> = (0..hm.n_internal_faces)
+            .map(|f| {
+                f64::from(hm.delta_coeffs[f]) * (p[hm.neighbour[f] as usize] - p[hm.owner[f] as usize]) * x.sf[f].mag()
+            })
+            .collect();
+        sharp_row("one potential against -c rho", &flux, &of_p);
+        // An open face at the hydrostatic pressure rho_b (g . x_b - c) has the
+        // p_rgh of its cell, and neither force acts through it.
+        let (g64, rho_b) = (widen(vof.props.g), widened(&vof.boundary_density(&g)?));
+        let scale = p.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let off = (0..hm.n_boundary_faces).fold(0.0f64, |m, f| {
+            let gx = g64.dot(x.b_cf[f]);
+            let p_rgh = rho_b[f] * (gx - c) - rho_b[f] * gx;
+            m.max((p_rgh - p[hm.b_face_cells[f] as usize]).abs()).max(b_flux[f].abs())
+        });
+        assert!(off <= crate::precision::roundoff_tol(1e-10) * scale, "an open face is out of balance by {off:e}");
+        Ok(())
+    }
+
+    /// A box periodic in x is the same box shifted: the flux through the
+    /// couple is the one the same water gives an internal face.
+    #[test]
+    fn the_sharp_gravity_crosses_a_couple_as_it_crosses_a_face() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let (nx, ny) = (6usize, 5usize);
+        let axis = |n: usize| crate::blockgen::GradedAxis { lo: 0.0, hi: 0.1 * n as Scalar, n, ..Default::default() };
+        let mut spec = crate::blockgen::BlockSpec {
+            x: axis(nx),
+            y: axis(ny),
+            z: axis(1),
+            patch_type: WALLS_2D.map(String::from),
+            ..Default::default()
+        };
+        spec.set_cyclic_axis(0)?;
+        let hm = crate::blockgen::build_mesh(&spec)?;
+        let m = GpuMesh::upload(&g, &hm)?;
+        let (mut props, vc) = advection_only(1.0);
+        (props.rho1, props.rho2, props.g) = (998.2, 1.2, Vec3::new(0.0, -9.81, 0.0));
+        let mut seed = 77u64;
+        let field: Vec<f64> = (0..nx * ny).map(|_| 0.5 + 0.5 * scatter(&mut seed)).collect();
+        // The flux to +x out of column i, row j, of the field shifted by k.
+        let run = |k: usize| -> Result<Vec<f64>> {
+            let mut vof = Vof::new(&g, &hm, &m, props, sharp(vc))?;
+            let a: Vec<Scalar> = (0..nx * ny).map(|c| field[c / nx * nx + (c % nx + k) % nx] as Scalar).collect();
+            g.write(&mut vof.alpha_mut().f, &a)?;
+            set_scalar_bcs(&g, vof.alpha_mut(), &hm, &[None; 6])?;
+            set_scalar_bcs(&g, vof.p_rgh_mut(), &hm, &[None; 6])?;
+            let couple = PatchKind::Cyclic as Label;
+            let kind: Vec<Label> = hm
+                .b_kind
+                .iter()
+                .map(|&k| if k == couple { BcKind::Cyclic as Label } else { BcKind::ZeroGradient as Label })
+                .collect();
+            g.write(&mut vof.alpha.bc_kind, &kind)?;
+            g.write(&mut vof.p_rgh.bc_kind, &kind)?;
+            vof.initialise(&g)?;
+            vof.update_body_force(&g)?;
+            let (f, b) = (widened(&g.download(&vof.phib.f)?), widened(&g.download(&vof.phib.bf)?));
+            let mut out = vec![0.0; nx * ny];
+            for i in 0..hm.n_internal_faces {
+                let (o, n) = (hm.owner[i] as usize, hm.neighbour[i] as usize);
+                if n == o + 1 {
+                    out[o] = f[i];
+                }
+            }
+            for i in 0..hm.n_boundary_faces {
+                let (o, n) = (hm.b_face_cells[i] as usize, hm.b_nbr_cell[i]);
+                if n >= 0 && patch_of(&hm)[i] == 1 {
+                    out[o] = b[i];
+                    let back = (0..hm.n_boundary_faces).find(|&j| hm.b_face_cells[j] == n && hm.b_nbr_cell[j] == o as Label);
+                    let back = b[back.expect("the couple's other face")];
+                    assert!((back + b[i]).abs() <= crate::precision::roundoff_tol(1e-10) * 1e3, "{back:e} against {:e}", b[i]);
+                }
+            }
+            Ok(out)
+        };
+        let base = run(0)?;
+        let scale = base.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(scale > 0.0, "nothing crossed");
+        for k in 1..nx {
+            let other = run(k)?;
+            for c in 0..nx * ny {
+                let want = base[c / nx * nx + (c % nx + k) % nx];
+                let off = (other[c] - want).abs() / scale;
+                let tol = if cfg!(feature = "single") { 1e-4 } else { 1e-11 };
+                assert!(off <= tol, "shift {k}, cell {c}: {:e} against {want:e}", other[c]);
+            }
+        }
+        Ok(())
+    }
+
+    /// T3 and T5: `mixture` loads nothing, both spellings are read, and what
+    /// `sharp` cannot stand beside is refused by name.
+    #[test]
+    fn the_interface_gravity_key_is_read_and_refused_by_name() -> Result<()> {
+        use crate::io::contract::{permissive_test_guard, set_permissive};
+        let _guard = permissive_test_guard();
+        set_permissive(false);
+        let dir = vof01_case("InterfaceGravity", line!());
+        let sol = "system/fvSolution";
+        let text = std::fs::read_to_string(dir.join(sol)).expect("the generated file");
+        let c_alpha = "    cAlpha          1;\n";
+        let read = |word: &str| {
+            vof01_edit(&dir, sol, &text, c_alpha, &format!("{c_alpha}    interfaceGravity {word};\n"));
+            VofControls::from_case(&dir)
+        };
+        assert_eq!(VofControls::from_case(&dir)?.interface_gravity, InterfaceGravity::Mixture);
+        assert_eq!(read("mixture")?.interface_gravity, InterfaceGravity::Mixture);
+        assert_eq!(read("sharp")?.interface_gravity, InterfaceGravity::Sharp);
+        let e = read("smooth").expect_err("smooth").to_string();
+        for w in ["PIMPLE/interfaceGravity", "smooth", "mixture", "sharp", "20.15"] {
+            assert!(e.contains(w), "{e} does not name {w}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = blocked([4, 4, 1], 0.1, WALLS_2D).1;
+        let m = GpuMesh::upload(&g, &hm)?;
+        let (props, vc) = advection_only(1.0);
+        assert!(Vof::new(&g, &hm, &m, props, vc)?.sharp_gravity.is_none(), "the default loaded the option");
+        let split = VofControls { force_split_double: true, ..sharp(vc) };
+        let e = Vof::new(&g, &hm, &m, props, split).err().expect("split").to_string();
+        assert!(e.contains("interfaceGravity") && e.contains("-forceSplitDouble") && e.contains("20.15"), "{e}");
         Ok(())
     }
 }

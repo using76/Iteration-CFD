@@ -1782,6 +1782,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `divSchemes/div(phi,alpha…)`, `div(phirb,alpha…)` in `ofgpu-vof` (T20-VOF-01) | `Gauss linear` (the linear high-order face value of §20.2's FCT) | `divSchemes/default` when there is no entry; `div(T,alpha)` for `div(T,alpha.<phase1>)` | anything else (`Gauss vanLeer`, `Gauss interfaceCompression …`, `Gauss MPLIC`, `bounded Gauss …`), **was silent** | `Gauss linear` | `vof::tests::alpha_div_schemes_other_than_gauss_linear_are_refused_by_name` |
 | `divSchemes/div(phi,alpha…) Gauss THINC [beta]`, `Gauss THINCQQ [beta]` in `ofgpu-vof` (`src/vof_thinc.rs`, T20-VOF-10a, §20.13); JSONC the same keys of `numerics.div` | the plane and the quadratic surface, `beta` in [0.5, 5], 1.5 when absent, on a named `div(phi,alpha.<phase1>)` or `div(phi,alpha)` | — | a `beta` that does not read or is outside the range, or a word after it (not downgradable); THINC on `div(phirb,alpha…)` or on `divSchemes/default`; beside THINC, a named `div(phirb,alpha…)` and a `cAlpha` (both places, and JSONC `vof.alpha.cAlpha`), which are read as before without it | beside THINC the entry is ignored; elsewhere `Gauss linear` | `vof_tests::a_thinc_run_reads_its_scheme_and_moves_the_answer` (scheme, `beta`, surface); `vof_tests::a_thinc_run_refuses_what_it_cannot_honour`; `vof::tests::the_thinc_entries_are_read_and_refused_by_name`; `io::case_vof::tests::the_jsonc_thinc_keys_are_read_and_refused_by_name` |
 | `constant/tankMotionDict` (`centre`, `rampTime`, `translation`, `rotation`, `table`) and `-tankHistory` in `ofgpu-vof` (`src/tank_motion.rs`, SLO-01, §20.14); JSONC `vof.motion` | six coordinates of a rigid tank, each a sum of `{amplitude, period, phase}` under a ramp, or a table; `tankHistory.csv` with a motion or the flag | — | an unknown key, a period of 0 or less, a number that is not finite, a negative `rampTime`, both forms, neither form, a missing `centre`, a table that does not read or does not cover the run, a motion out of an `empty` plane, a rotation or a push along the couple with a cyclic patch, anything but an axial translation on a wedge; none downgradable. Before SLO-01 the file **was silent** (read by nothing) and the JSONC key unknown | — | `vof_tests::each_motion_entry_moves_the_answer_and_the_history_records_it` (each entry, and the table), `vof_tests::the_tank_history_flag_writes_the_file_alone`, `vof_tests::a_motion_the_run_cannot_honour_is_refused_before_a_step`; `tank_motion::tests` (every refusal, both routes); `io::case_vof::tests::every_vof_json_key_is_honoured_or_refused_by_name` |
+| `<algo>/interfaceGravity` in `ofgpu-vof` (`src/vof_interface_gravity.rs`, SLO-01b, §20.15); JSONC `vof.interfaceGravity` | `mixture` (default), `sharp` | — | any other word; `sharp` beside `-forceSplitDouble`, not downgradable. Before SLO-01b the entry **was silent** (read by nothing) and the JSONC key unknown | `mixture` | `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `PIMPLE/interfaceGravity` knob); `vof_tests::{the_interface_gravity_key_moves_the_answer_and_restarts, a_sharp_gravity_refuses_what_it_cannot_honour, a_sharp_gravity_runs_beside_every_other_option}`; `vof::tests::the_interface_gravity_key_is_read_and_refused_by_name`; `io::case_vof::tests::every_vof_json_key_is_honoured_or_refused_by_name` |
 | `momentumTransport` / `turbulenceProperties` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-01, T20-VOF-03) | the laminar spellings: `simulationType laminar` (model absent or `Stokes`); `RAS`/`RASModel` with the model absent, empty or `laminar`; and (§20.6, T20-VOF-03) `RAS`/`RASModel` with `kEpsilon`, `realizableKE` or `kOmegaSST` (and the registry's capitalised spellings), run in the mixture on `mu_eff = mu_mix + rho_mix nu_t`; `turbulence off` with one of the three runs laminar, bit for bit | `vof_tests::a_turbulent_dam_break_runs_with_each_of_the_three_models` (each closure against the laminar run of the same dam break) | every other RAS model (`RNGkEpsilon`, `kOmega`, `LaunderSharmaKE`, `SpalartAllmaras`, `kOmegaSSTLM`, `kOmegaSSTGamma`, ...) and every other `simulationType`, **was silent** (run laminar) before T20-VOF-01; under §20.6 also `adjustTimeStep yes`, `-maxCo`, `-restartWrite`/`-restartFrom`, a missing `0/k`, `0/<epsilon\|omega>` or `0/nut`, and an `endTime` that is not a whole number of `deltaT` (`Error::Config`, not downgradable) | laminar (the mixture viscosity alone) | `vof::tests::{momentum_transport_other_than_the_three_ras_models_is_refused_by_name, every_laminar_spelling_of_momentum_transport_is_accepted, the_ras_case_controls_follow_the_vof_case}`; `vof_tests::{a_turbulent_dam_break_runs_with_each_of_the_three_models, a_turbulent_run_refuses_what_it_cannot_honour}`; `tests/vof_ras.rs` (the §20.6 gate) |
 | `0/T`, `<phase>/cp` (`Cp`), `<phase>/kappa`, `Prt`, `dSigmaDT`, `T0`, `sigmaMin`, `divSchemes/div(rhoPhi,T)` (`div(phi,T)`), `gradSchemes/grad(T)`, `laplacianSchemes/laplacian(kappaEff,T)`, `solvers/T` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-04) | the mixture energy equation of §20.7, on iff the start-time directory has a `T`: each phase's `cp` and `kappa` (required, positive), `Prt` (default 0.85, under RAS), a non-zero `dSigmaDT` with its `T0` and `sigmaMin` turning §87's model on with the transported `T`, the three schemes and the solver; written `T` after every other field | `vof_tests::a_two_phase_energy_run_writes_t_and_each_entry_moves_the_answer` (`0/T`, `kappa`, `dSigmaDT`, `T0`, `div(rhoPhi,T)`, and the flow bit for bit without Marangoni); `vof_tests::a_turbulent_two_phase_energy_run_writes_t_and_reads_prt` (`Prt`) | a `bounded` prefix on `div(rhoPhi,T)`, a `relaxationFactors` entry for `T` other than 1 and `0/alphat` (through `unsupported_note`); without `T`, a `cp`, `Cp`, `kappa` or `Prt` (`unsupported_note`, naming `0/T`) and `dSigmaDT` (by name, naming §20.7), each **was silent** or refused for want of an energy equation before T20-VOF-04; a missing or non-positive `cp`/`kappa`, `cp` and `Cp` disagreeing, `Prt` not positive, `dSigmaDT` without `T0`, and `-restartWrite`/`-restartFrom` with `T` (`Error::Config`, not downgradable) | isothermal: the entry not read (`-permissive`). Honoured with no pair test: `solvers/T` and `laplacian(kappaEff,T)` (a solver tolerance does not move the answer, and on the fixtures' orthogonal meshes neither does the non-orthogonal correction), `grad(T)` (the fixtures' upwind convection and orthogonal meshes never read it); `sigmaMin` is paired by §87's own floor test `marangoni::tests::the_linear_closure_is_the_one_young_goldstein_and_block_assume`; `Cp` is a spelling of `cp`, held by `the_energy_entries_are_read_from_the_case` step (c) | `vof::tests::{the_energy_entries_are_read_from_the_case, the_energy_entries_that_cannot_be_honoured_are_refused_by_name, the_heat_capacity_flux_is_consistent_with_the_heat_capacity_it_advects, the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does}`; `vof_tests::a_two_phase_energy_run_refuses_what_it_cannot_honour`; `tests/vof_energy.rs` (the §20.7 gates) |
 | `phaseChangeModel`, `pSat`, `KunzCoeffs`, `MerkleCoeffs`, `SchnerrSauerCoeffs` (`UInf`, `tInf`, `n`, `Cc`, `Cv`), `LeeCoeffs` (`TSat`, `latentHeat`, `rEvap`, `rCond`), `phaseChangeTwoPhaseMixture` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-05, T20-VOF-06) | the three cavitation models of §20.8 (Kunz, Merkle, Schnerr-Sauer) through the mass-transfer hook: `pSat` and each model's coefficients, required and ranged as §20.8 states, Schnerr-Sauer's `Cc`/`Cv` defaulting to 1; the other models' Coeffs dictionaries ignored; Lee's thermal model of §20.9 with the energy equation, `LeeCoeffs`' four values required and ranged as §20.9 states | `vof_tests::a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer` (`phaseChangeModel`, `pSat`, `UInf`, `tInf`, `Cv`, `n`, and a zero-rate run byte-identical to the plain one; `Cc` against its own base with `pSat -1000`, where the dam break's air condenses, §20.8); `vof::tests::the_phase_change_entries_are_read_from_the_case`; `vof_tests::a_boiling_dam_break_runs_lee_and_each_entry_moves_the_answer` (`phaseChangeModel Lee`, `TSat`, `latentHeat`, `rEvap`, `rCond`, and Lee with zero rates byte-identical to the energy run); `vof::tests::the_lee_entries_are_read_from_the_case` | an unknown model (`unsupported`); `phaseChangeTwoPhaseMixture`, and without a model `pSat` or a Coeffs dictionary (`unsupported_note`), each **was silent** before T20-VOF-05; a missing or out-of-range value, `rho1 < rho2`, a sealed domain, a start-time `0/T`, RAS and `-restartWrite`/`-restartFrom` with a model (`Error::Config`, not downgradable); with Lee (§20.9) a missing `0/T`, the energy equation off in the library and `Co_lat >= 1` (`Error::Config`), `pSat` beside it and `LeeCoeffs` without a model (`unsupported_note`) | no phase change (`-permissive`) | `vof::tests::{the_phase_change_entries_are_read_from_the_case, the_phase_change_entries_that_cannot_be_honoured_are_refused_by_name, phase_change_refuses_a_sealed_domain_and_what_it_cannot_combine_with}`; `vof_tests::a_cavitating_run_refuses_what_it_cannot_honour`; `tests/vof_phase_change.rs` (the §20.8 gates); `vof::tests::{the_lee_entries_that_cannot_be_honoured_are_refused_by_name, lee_refuses_what_it_cannot_honour}`; `vof_tests::a_boiling_run_refuses_what_it_cannot_honour`; `tests/vof_stefan.rs` (the §20.9 gate) |
@@ -2351,6 +2352,8 @@ one test that proves this section is right.
 (2026-12-19, T20-VOF-07) The `p_rgh` solve may be GAMG: §20.10.
 
 (2026-12-21, T20-VOF-12) A tank with no fixed `p_rgh` must balance its prescribed boundary flux, or `ofgpu-vof` refuses it (§5.5); the sealed-tank test of this section has none.
+
+(2026-12-23, SLO-01b) The two terms balance on a face only if `(g . x)_f (rho_N - rho_P)` is a difference of a cell field, which it is not on a surface oblique to the mesh; an option takes `g . x` on the interface: §20.15.
 
 ### 20.6 Turbulence in the mixture — RAS (T20-VOF-03)
 
@@ -3685,6 +3688,7 @@ differ.
 | `vof.alpha.nAlphaLimiterIters` | Zalesak iterations | `PIMPLE/nAlphaLimiterIters` | honoured |
 | `vof.alpha.maxAlphaCo` | the sub-cycle Courant number | `PIMPLE/maxAlphaCo` | honoured |
 | `vof.alpha.maxAlphaSubCycles` | the sub-cycle ceiling | `PIMPLE/maxAlphaSubCycles` | honoured |
+| `vof.interfaceGravity` | `mixture` (default) or `sharp`: where gravity's face force takes `g . x`, at the face or on the interface (§20.15) | `<algorithm>/interfaceGravity` | honoured; anything else refused, `mixture` under `-permissive` |
 | `vof.marangoni.dSigmaDT` | §87.2's slope | `dSigmaDT` | honoured; the block without `initial.T` refused (P) |
 | `vof.marangoni.T0` | the temperature `sigma` is stated at | `T0` | honoured |
 | `vof.marangoni.sigmaMin` | the floor under sigma | `sigmaMin` | honoured |
@@ -4272,7 +4276,8 @@ not the frame's: the case with `g` tilted by hand and no motion gives the same
 1.5715 m/s bit for bit. It is what this solver makes at rest on a surface
 oblique to its mesh, §20.5's body force being the density's gradient on a face
 and `p_rgh`'s its linear one. S2's paraboloid is oblique likewise; its own
-cause was not separated. The water stays: 0.4 % of it is out of place in S1 and
+cause was not separated. (2026-12-23, SLO-01b: §20.15's option takes S1 to
+1.8e-2 and S2 to 0.471 m/s, and S3's errors to 3.1e-2 and 2.8e-2.) The water stays: 0.4 % of it is out of place in S1 and
 0.6 % in S2, against 9.8 % without the rotation. S2's centroid row does not
 tell the two apart, the settling being symmetric.
 
@@ -4300,6 +4305,300 @@ B105), met in f32 at everyday tolerances, and no part of the frame.
   correctors remove it, the predicted `U` carries a first-order error that
   grows with the distance from the origin of the mesh.
 - A rotation-corrected turbulence model.
+
+### 20.15 Gravity's face force at the interface's potential (SLO-01b)
+
+*Sources:* derived here. S. Popinet, *Annu. Rev. Fluid Mech.* 50 (2018) 49–75
+(gravity as an interfacial force), and R. Scardovelli, S. Zaleski, *J. Comput.
+Phys.* 164 (2000) 228–237 (the volume a plane cuts from a box, and its
+inverse); for the rejected form below V. Vukcevic, H. Jasak, I. Gatin,
+*Computers & Fluids* 153 (2017) 1–19, and P. Queutey, M. Visonneau, *Computers
+& Fluids* 36 (2007) 1481 (a density jump carried by the interface's own place):
+cited, **not read**. No GPL-licensed source was consulted.
+
+An option of `ofgpu-vof`, `interfaceGravity sharp`, off by default. Off,
+nothing of it is loaded, allocated or launched.
+
+**Why.** §20.5's face force is `-(g . x_f)(rho_N - rho_P) Delta_f |Sf|`, and
+`p_rgh` answers with `(p_N - p_P) Delta_f |Sf|`. The two balance only if
+`(g . x_f)(rho_N - rho_P)` is the difference of one cell field, so that its sum
+round every closed path of cells is zero. On a surface along the mesh `g . x_f`
+is one number over each row of faces that carry a jump, and it is. On an
+oblique surface the jump of one interface is spread over two or three rows of
+faces with different `g . x_f`, it is not, and what is left over accelerates
+the gas.
+
+**The force.** The mixture's jump stays on every face, and `g . x` is taken on
+the interface:
+
+```
+F_f = -(g . x_G)_f (rho_N - rho_P) Delta_f |Sf|                              (20.15a)
+```
+
+It replaces §20.5's gravity term; the capillary term is the same kernel
+launched with `g = 0`, §87's likewise. Three things follow, for any `alpha` and
+any mesh.
+
+* **At rest it is a discrete gradient.** Under gravity alone a surface at rest
+  is a plane of one value `C` of `g . x`. Then `F_f = -C (rho_N - rho_P)
+  Delta_f |Sf|`, which `p_rgh = -C rho` balances on every face to round-off.
+  What is left is only how well `(g . x_G)_f` finds `C`. §20.4's balanced
+  capillary force has this shape, with `sigma kappa` for the potential.
+* **A column keeps its total.** Along a column of cells whose surface has one
+  potential, `sum_f (g . x_G)(rho_N - rho_P) = C (rho_2 - rho_1)` however the
+  jump is spread. §20.5's sum is the same number on a sharp surface: with the
+  fraction `a` in one row from `x_b` to `x_b + h`, `(1 - a) g x_b + a g(x_b + h)
+  = g(x_b + a h)`. The option moves no weight, it only stops `g . x_f` from
+  differing between neighbouring columns.
+* **The origin is free.** A constant `k` added to `g . x` adds
+  `-k (rho_N - rho_P) Delta_f |Sf|`, a gradient: `p_rgh` changes by `-k rho` and
+  the velocity not at all.
+
+**The static pressure** is still `p = p_rgh + rho g . x` with the mixture's
+density, in §20.8's models and in the boundary conditions of §120.7: inserting
+it into the momentum equation leaves `(g . x_G - g . x) grad rho`, which is zero
+where `rho` is constant and, across the band, a pressure of `rho_1 |g| h` at
+most. So no density by side is needed anywhere, and the cavitation models run
+with the option (T4 checks `p` against the hydrostatic one,
+`one_potential_is_balanced_by_minus_c_rho` an open face).
+
+**The interface of a cell.** The gradients `g_c` of `alpha` are §20.1's. The
+normal's direction is their average over the cell, twice, and its neighbours,
+each neighbour with the part of its gradient that lies in the face between
+them, `k` that face's unit normal:
+
+```
+A v = 2 g_P + sum_f (I - k k^T) g_N,    A = 2 I + sum_f (I - k k^T)
+n = -v/|v|                                                                   (20.15b)
+```
+
+`A` is symmetric and at least `2 I`. A uniform field is returned as it is on
+any mesh. On a uniform square mesh the faces across `y` alone enter `v_x`, and
+`v_x = (2 g_P + g_S + g_N)_x/4` is the 3 x 3 stencil with the weights 1 2 1. A
+neighbour's `d alpha/dn` across the face it is seen through is left out because
+it is the difference that jumps there. `n` points out of the liquid. A cell has
+an interface iff `1e-6 < alpha < 1 - 1e-6` and `|v|` is above §20.1's epsilon.
+
+The cell is taken as the box of sides
+
+```
+w_i = 2 V/sum_f |Sf . e_i|                                                   (20.15c)
+```
+
+which are an axis-aligned box's own; for any other cell the box is an
+approximation, and so then is `D`, the distance from the centre to the plane
+`n . x = D` that leaves `alpha` of the box behind it.
+
+**The box's inverse.** Let `m_i = |n_i| w_i/sum_j |n_j| w_j`, ascending, and
+let `t` be the plane's depth from the corner it enters by, over `sum_j |n_j|
+w_j`: `t` runs from 0 to 1 and `D = (t - 1/2) sum_j |n_j| w_j`. The fraction
+behind it is the distribution of `sum m_i u_i`, `u_i` uniform on `[0, 1]`,
+
+```
+6 m1 m2 m3 a = t^3 - sum_i (t - m_i)_+^3 + sum_{i<j} (t - m_i - m_j)_+^3
+```
+
+which is odd about `t = 1/2`, so `a = min(alpha, 1 - alpha)` is inverted and
+the sign restored. With `m12 = m1 + m2` and `v = 6 m2 m3 a`:
+
+```
+v < m1^2                        t = (v m1)^(1/3)
+v < 3 m2 (m2 - m1) + m1^2       t = m1/2 + (v/3 - m1^2/12)^(1/2)
+m12 <= m3, 2 m3 a >= m12        t = m3 a + m12/2
+v >= V3, m3 < m12               t = 1/2 - 2 p^(1/2) sin(asin(q)/3)
+                                p = m1 m2 - (m12 - m3)^2/4
+                                q = (3/2) m3 (1/2 - a)(m1 m2/p)/p^(1/2)
+otherwise                       t = m12 - 2 p^(1/2) sin(asin(q)/3)
+                                p = 2 m1 m2,  q = (3/2)(m12/2 - m3 a)/p^(1/2)
+V3 = 3 m3 (m3 - m1) + m1^2 - (m3 - m2)^3/m1                                  (20.15d)
+```
+
+In the last two the cubic, written about `m12` and about `1/2`, has no square
+term: `tau^3 - 3 p tau = 2 q p^(3/2)`, and with `tau = -2 p^(1/2) sin b` it is
+`sin 3b = q`. The root wanted is the middle one, the one near 0. Written so,
+no branch subtracts numbers that cancel, and `m1` is taken as 0 under a
+rounding of the rest, where the cubics shrink to `t = m2`; a direction with no
+gradient (the empty one of a 2-D mesh) has `m = 0`.
+
+**The potential of a cell and of a face.** A cell with an interface takes the
+foot of the perpendicular from its centre on its own plane, and a face the mean
+of its two cells by weight:
+
+```
+h_c = g . (x_c + D_c n_c),   w_c = alpha_c (1 - alpha_c);   w_c = 0 without an interface   (20.15e)
+(g . x_G)_f = (w_P h_P + w_N h_N)/(w_P + w_N),   g . x_f where both weights are 0          (20.15f)
+```
+
+The foot is the point of the cell's surface nearest to where the cell's mass
+is; the crossing of the line `P N`, which a face would suggest, lies far away
+when the surface runs nearly along that line. The weight fades a cell out as
+its interface leaves it. On a cyclic face `h_N` is moved to `P`'s side by
+`g . (x_f - x_f')`, `f'` the couple's other face, and the jump is that of the
+two cells. Any other boundary face keeps §20.5's `-(g . x_f) d rho/dn |Sf|`
+where the flux is not prescribed (zero where `alpha` is zero-gradient), and
+nothing where it is.
+
+**The rest of the step.** Everything else is the mixture's: the density in the
+momentum equation, the mass flux, `rAU`, and `rho_f` in §20.14's `f_rot`.
+
+**Where the interface cuts a face's line** is not used by the force. The host
+function `twin::crossing` gives it, with its test and no kernel, for the
+evaporation at the surface that docs/21 plans (SLO-02): on a face between a
+cell of `alpha >= 1/2` and one below, with `d = x_N - x_P`,
+
+```
+from P's plane:  s = clamp(D_P/(n_P . d), 0, 1),       n = n_P
+from N's plane:  s = clamp(1 + D_N/(n_N . d), 0, 1),   n = n_N                (20.15g)
+```
+
+from the cell whose `alpha` is nearer 1/2; the mean of the two where neither is
+nearer; the other where the nearer one has no interface or holds the line in
+its plane (`|n . d| <= 1e-6 |d|`); `s = 1/2` and `d`'s direction where both have
+none.
+
+**The case.** `<algorithm>/interfaceGravity`, `mixture` (the default) or
+`sharp`; JSONC `vof.interfaceGravity` (§20.12). `-forceSplitDouble`, which forms
+§20.5's force another way, is refused by name beside it.
+
+**The tests.**
+
+| test | class | what it holds |
+|---|---|---|
+| `the_box_inversion_matches_brute_force` (`vof_interface_gravity::tests`, T1) | R | (20.15d) put back through nested Gauss quadrature of the chord between its kinks |
+| `the_crossing_is_where_the_plane_cuts_the_line`, `the_cell_widths_are_the_sides_of_a_box` | R | (20.15g) from either side, by hand; (20.15c) on a box |
+| `the_sharp_gravity_kernels_match_their_f64_twin` (`vof::tests`, T2) | R | the potential and the weight of every cell, the flux and the open boundary on a jittered mesh with random fields |
+| `one_potential_is_balanced_by_minus_c_rho` | R | with one potential `C` everywhere the flux is that of `p_rgh = -C rho` for a random `alpha` on the jittered mesh; an open face at the hydrostatic pressure, turned by the mixture's density, is in balance with its cell |
+| `the_sharp_gravity_crosses_a_couple_as_it_crosses_a_face` | R | a periodic box shifted by whole cells: the couple's flux is the internal one |
+| `the_interface_gravity_key_is_read_and_refused_by_name`, `the_interface_gravity_key_moves_the_answer_and_restarts`, `a_sharp_gravity_refuses_what_it_cannot_honour`, §20.12's group G8 (T3, T5) | D | `mixture` loads nothing and is the run without the key byte for byte; the restart; the refusals; the JSONC twin |
+| `a_sharp_gravity_runs_beside_every_other_option` | D | all eleven groups of §20.12 with the key, 8 steps each: an adaptive step, kEpsilon, kOmegaSST, Marangoni, Merkle, Lee, GAMG, backward with two outer passes, THINC, a moving tank; `alpha` in its bounds, the water kept |
+| `tests/vof_interface_gravity.rs` (T4, G1 to G5) | P | the table below, every case beside the same run without the key |
+
+**Measured** (§20.14's cases and settings; `p_rgh` at 1e-8 with a relative
+1e-3 in f64, at 1e-12 in T4, at 1e-5 under `single`).
+
+| row | bar | f64, sharp | f64, mixture | single, sharp | single, mixture |
+|---|---|---|---|---|---|
+| T1 worst volume of 19973 cuts | 1e-10 | 3.6e-16 | - | the same, host f64 | - |
+| T2 worst row | 1e-11; 1e-4 | 3.0e-16 | - | 1.4e-7 | - |
+| T4 max `\|U\|` after 1 s, nine fractions, m/s | 1e-8 | 1.8e-9 | 1.0e-9 | **1.6e-3 MISSED** | 1.7e-2 |
+| T4 `p` off the hydrostatic, of the head | 1e-9 | 4.3e-12 | 4.9e-12 | **3.6e-5 MISSED** | 4.9e-5 |
+| G1 slope 0.2, max `\|U\|`, m/s | 6.3e-2 | 1.82e-2 | 1.5715 | 1.98e-2 | 1.5729 |
+| G1 slope 0.2, centroid shift / L | 1e-3 | 2.94e-6 | 5.43e-5 | 3.18e-6 | 5.48e-5 |
+| G1 slope 0.03, max `\|U\|`, m/s | - | 1.65e-4 | 0.979 | 3.84e-3 | 0.981 |
+| G1 slope 0.5, max `\|U\|`, m/s | - | 2.63e-2 | 1.053 | 2.29e-2 | 1.053 |
+| G1 slope 1, max `\|U\|`, m/s | - | 2.56e-6 | 1.04e-6 | 1.41e-3 | 1.08e-3 |
+| G2 max `\|U\|`, m/s | 4.0e-2 | **0.4706 MISSED** | 0.8503 | **0.4703 MISSED** | 0.8500 |
+| G2 centroid shift / L | 1e-3 | 1.72e-5 | 1.63e-4 | 1.71e-5 | 1.63e-4 |
+| G3 S3, `dx` 2 cm, RMS / peak | 5e-2 | 3.081e-2 | 1.775e-2 | 3.038e-2 | 1.787e-2 |
+| the same, points above `mixture` | 1 | **1.31 MISSED** | - | **1.25 MISSED** | - |
+| G3 S3, `dx` 1 cm, RMS / peak | 5e-2 | 2.811e-2 | 1.751e-2 | 2.982e-2 | 1.678e-2 |
+| the same, points above `mixture` | 1 | **1.06 MISSED** | - | **1.30 MISSED** | - |
+| G3 S4, relative error of the period | 2e-2 | 1.55e-3 | 1.70e-3 | 1.29e-3 | 1.61e-3 |
+| G4 mechanical energy after five periods | - | -17.5 % | +135 % | -17.5 % | +137 % |
+| G4 centroid's swing, first and last half period, mm | - | 2.03, 1.84 | 2.03, 1.99 | 2.03, 1.84 | 2.03, 2.00 |
+| G5 front `x/a` at `T` 1, 2, 3 | - | 1.506, 2.631, 4.005 | 1.509, 2.647, 4.015 | the same | the same |
+| G5 volume lost | 1e-12; 1e-5 | 0 | 0 | 8.7e-8 | 1.7e-7 |
+
+In the water alone the speed left is 3.4e-4 m/s for G1's 0.2 (0.120 without the
+option) and 9.7e-2 m/s for G2 (0.177). On G2's paraboloid `g_eff . x` is not one
+number over the surface, the rotating frame's force being its own flux, so the
+option cannot hold it to round-off: `rho_f f_rot` is §20.14's, on the mixture's
+density. T4's two bars
+are f64's: under `single` a sealed box stops at the f32 floor (§20.14), and the
+option's worst fraction is ten times quieter than the default's.
+
+`cases/sloshingTank.jsonc` with the key and without it, f64, 916 steps against
+811, largest speed in m/s over all cells and over the water:
+
+| t, s | 0.5 | 1 | 1.5 | 2 | 2.25 | 2.5 | 2.75 | 3 |
+|---|---|---|---|---|---|---|---|---|
+| mixture, all | 0.388 | 0.761 | 0.817 | 0.955 | 0.852 | 1.298 | 1.164 | 1.395 |
+| sharp, all | 0.121 | 0.402 | 0.477 | 0.596 | 1.208 | 1.451 | 1.944 | 1.569 |
+| mixture, water | 0.064 | 0.236 | 0.449 | 0.526 | 0.713 | 0.521 | 0.915 | 0.313 |
+| sharp, water | 0.050 | 0.205 | 0.410 | 0.545 | 0.717 | 0.563 | 0.925 | 0.328 |
+
+The centroid follows the same path within 0.32 mm (0.06 mm RMS) of a travel of
+113 mm. The gas is quieter up to 2 s and faster from 2.25 s on, so the case is
+the more violent for the key by its largest speed, and ships without it.
+
+**What it is for.** A surface at rest or under a steady acceleration, oblique
+to the mesh, and a small wave whose amplitude must not be fed. The false flow at
+rest falls 86 times at the slope 0.2. The free wave loses 17.5 % of its energy
+in five periods and 9 % of its swing, where without the option the energy more
+than doubles. **What it costs.** A forced wave is followed less well, 3 % of its
+peak instead of 1.8 %, and the free wave is damped by nothing the case states.
+On a mesh whose surface lies along its rows and stays there the option has
+nothing to give.
+
+**The diffuse band.** The planes are cut as if the fraction were a sharp
+interface's. When the band spreads over cells it is not, and the feet of
+neighbouring cells no longer lie on one plane. The largest acceleration no
+`p_rgh` balances (least squares, a plane surface on a 2 cm mesh, 998.2 against
+1.2 kg/m3, `alpha = (1 + tanh(d/(b h)))/2` or exact fractions, m/s^2):
+
+| slope | exact: §20.5 | option | `b` 0.5: §20.5 | option | `b` 1: §20.5 | option | `b` 1.5: §20.5 | option |
+|---|---|---|---|---|---|---|---|---|
+| 0.03 | 5.588 | 0.001 | 0.278 | 0.210 | 0.094 | 0.142 | 0.049 | 0.091 |
+| 0.1 | 5.780 | 0.006 | 0.895 | 0.680 | 0.313 | 0.487 | 0.163 | 0.322 |
+| 0.2 | 5.082 | 0.034 | 1.559 | 1.056 | 0.574 | 0.865 | 0.316 | 0.634 |
+| 0.35 | 4.311 | 0.071 | 1.994 | 1.120 | 0.842 | 1.222 | 0.459 | 0.917 |
+| 0.5 | 2.693 | 0.120 | 1.883 | 1.051 | 0.890 | 1.264 | 0.555 | 0.963 |
+| 0.8 | 1.059 | 0.054 | 0.878 | 0.454 | 0.474 | 0.707 | 0.267 | 0.596 |
+| 1.0 | 0.000 | 0.000 | 0.000 | 0.225 | 0.000 | 0.190 | 0.000 | 0.197 |
+
+From a width of one cell on, the option is worse than §20.5's force. A run that
+smears its surface that far should keep the default.
+
+**Two forms measured and rejected** (2026-12-23, f64; both removed).
+
+*The crossing form.* The whole jump `rho_1 - rho_2` on the faces between a cell
+of `alpha >= 1/2` and one below, `g . x` where the interface cuts their line
+(20.15g), `p_rgh` measured from each cell's own phase. *The spread form.* The
+option with each cell's potential averaged over its face neighbours by one, two
+or three passes weighted by `(alpha(1 - alpha))^2`.
+
+| row | bar | §20.5 | crossing | spread, 1 / 2 / 3 passes | the option |
+|---|---|---|---|---|---|
+| G1 slope 0.2, max `\|U\|`, m/s | 6.3e-2 | 1.5715 | 7.08e-6 | 7.0e-2 / 4.5e-4 / 3.3e-4 | 1.82e-2 |
+| G2 max `\|U\|`, m/s | 4.0e-2 | 0.850 | 0.153 | - | 0.471 |
+| G3 S3 at 2 cm, RMS / peak | 5e-2 | 1.775e-2 | 0.165 | 0.453 / 0.660 / 0.586 | 3.081e-2 |
+| G3 S3 at 1 cm | 5e-2 | 1.751e-2 | 0.128 | - | 2.811e-2 |
+| G4 mechanical energy after five periods | - | +135 % | +287 % | - | -17.5 % |
+
+The crossing form, and the spread one from two passes on, hold a plane better
+than the option. Both feed a moving wave: the forced sway misses its bar by
+factors of 3 to 13. Where the free wave's
+energy goes, J/m, means over the first and over the last whole period:
+
+| part | §20.5 | crossing | the option |
+|---|---|---|---|
+| kinetic, gas | 4.28e-4, 8.84e-4 | 8.4e-5, 4.5e-4 | 7.1e-5, 6.1e-5 |
+| kinetic, water | 3.61e-2, 0.114 | 3.56e-2, 0.142 | 3.01e-2, 2.53e-2 |
+| potential | 3.03e-2, 2.97e-2 | 3.51e-2, 9.56e-2 | 2.99e-2, 2.51e-2 |
+
+Without the option the gain is all in the water's kinetic energy and the wave
+does not swing further; in the crossing form both halves grow, and the swing
+goes from 2.15 to 3.55 mm. **Why the crossing form gains is explained only in
+part.** Its growth depends neither on the correctors (3 or 8), nor on `p_rgh`'s
+relative tolerance, nor on the origin of `x`, nor on the time step (0.174 at a
+quarter of it), and is linear in the wave. A surface cell carries the mixture's
+mass there but all of one phase's pressure gradient or none; the option puts
+the jump where the mass is, and the gain is gone. But the spread form has that
+same jump and is fed more, so the mismatch is not the only way to do it, and
+the other was not found.
+
+**A planning rule failed, and the option was built.** Before the prototype the
+unit's plan was to stop if S3's error rose more than one percentage point above
+§20.5's. It rose 1.31 and 1.06. The unit stopped, and the supervisor chose to
+proceed, because the option meets the absolute bars of S3 and S4, cuts the
+false flow at rest 86 times and does not feed the free wave. No bar was moved:
+the row keeps its limit of 1 and prints MISSED, as G2 does.
+
+**Not claimed.** That a sloshing run is better for the option: S3 says it is
+followed less well, S4 that it gains no energy, and no measured wave was
+compared. Which part of the step takes the free wave's 17.5 %. A cell that is
+not a box: (20.15c) stands one for it. Surface tension, which is unchanged, and
+with it the currents §20.4 makes. More than 8 steps beside the other options.
 
 ---
 

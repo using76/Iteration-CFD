@@ -108,6 +108,7 @@ pub mod timescheme;
 pub mod turbulence;
 pub mod turek_hron;
 pub mod vof;
+pub mod vof_interface_gravity;
 pub mod vof_thinc;
 pub mod vv;
 pub mod walldistance;

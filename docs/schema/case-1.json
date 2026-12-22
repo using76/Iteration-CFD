@@ -4216,6 +4216,13 @@
             }
           ]
         },
+        "interfaceGravity": {
+          "description": "Where gravity's face force takes g . x: `mixture` (default), at the\nface, or `sharp`, on the interface (SPEC-LIT 20.15).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "marangoni": {
           "description": "Thermal Marangoni (SPEC-LIT 20.7, 87); needs `initial.T`.",
           "anyOf": [

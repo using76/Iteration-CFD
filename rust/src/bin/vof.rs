@@ -131,6 +131,7 @@ use ofgpu::tank_motion::{Pose, TankMotion, TankMotionSpec};
 use ofgpu::timescheme::DdtScheme;
 use ofgpu::turbulence::FlowState;
 use ofgpu::vof::{phase_names, PhaseChangeModel, Vof, VofControls, VofProperties, VofRas, VofThermal};
+use ofgpu::vof_interface_gravity::InterfaceGravity;
 use ofgpu::vof_thinc::{ThincControls, ThincGeometry};
 use ofgpu::types::to_dvec3;
 use ofgpu::{Error, Gpu, GpuMesh, HostMesh, Result, Scalar, Vec3};
@@ -734,6 +735,12 @@ fn run(o: &Options) -> Result<()> {
              reconstruction of the upwind cell (SPEC-LIT 20.13); cAlpha compression off",
             names[0],
             t.scheme_text()
+        );
+    }
+    if ctrl.interface_gravity == InterfaceGravity::Sharp {
+        println!(
+            "gravity: interfaceGravity sharp: the face force takes g . x on the interface of its two cells, not at the \
+             face (SPEC-LIT 20.15)"
         );
     }
     // SPEC-LIT §13.4.2: the numerics this run will actually use, per entry
@@ -1970,6 +1977,14 @@ mod vof_tests {
                 file: "system/fvSolution",
                 from: "    nAlphaLimiterIters 3;\n",
                 to: "    nAlphaLimiterIters 3;\n    nAlphaSubCycles 3;\n",
+                pre: NO_PRE,
+            },
+            // SPEC-LIT 20.15 (SLO-01b): gravity at the interface.
+            Knob {
+                label: "PIMPLE/interfaceGravity",
+                file: "system/fvSolution",
+                from: "    nAlphaLimiterIters 3;\n",
+                to: "    nAlphaLimiterIters 3;\n    interfaceGravity sharp;\n",
                 pre: NO_PRE,
             },
             // The alpha-dictionary spellings of two `<algo>` entries; the
@@ -3841,5 +3856,117 @@ mod vof_tests {
     #[test]
     fn the_moving_tank_twin_writes_the_same_bytes() {
         twin_gate(Group::G8);
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.15 (SLO-01b): gravity at the interface's potential
+    // ----------------------------------------------------------------------
+
+    fn sharp_dam_break(tag: &str) -> PathBuf {
+        let case = dam_break(tag);
+        edit(&case, "system/fvSolution", "    nCorrectors     3;", "    nCorrectors     3;\n    interfaceGravity sharp;");
+        case
+    }
+
+    /// T5: the key moves the answer and the banner says so, `mixture` is the
+    /// run without it, and a resumed run writes the straight run's bytes.
+    #[test]
+    fn the_interface_gravity_key_moves_the_answer_and_restarts() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let fields = |case: &Path| ["alpha.water", "U", "p_rgh"].map(|f| written(case, f).expect(f));
+        let banner = "gravity: interfaceGravity sharp";
+        let plain = dam_break("igPlain");
+        run_with(&plain, THINC_FLAGS).expect("the plain run");
+        let named = dam_break("igMixture");
+        edit(&named, "system/fvSolution", "    nCorrectors     3;", "    nCorrectors     3;\n    interfaceGravity mixture;");
+        run_with(&named, THINC_FLAGS).expect("mixture");
+        assert!(fields(&named) == fields(&plain), "mixture is not the run without the key");
+        let sharp = sharp_dam_break("igSharp");
+        let text = printed(&sharp);
+        assert!(text.contains(banner), "no banner line in:\n{text}");
+        for (f, (a, b)) in ["alpha.water", "U", "p_rgh"].iter().zip(fields(&sharp).iter().zip(&fields(&plain))) {
+            assert!(a != b, "{f}: sharp moved nothing");
+        }
+
+        let resumed = sharp_dam_break("igResumed");
+        run_with(&resumed, &["-endTime", "0.002", "-deltaT", "0.0005", "-reportEvery", "1000", "-restartWrite", "4"])
+            .expect("the first half");
+        let mcr = resumed.join("restart.mcr").to_string_lossy().to_string();
+        let mut flags = THINC_FLAGS.to_vec();
+        flags.extend(["-restartFrom", mcr.as_str()]);
+        run_with(&resumed, &flags).expect("the second half");
+        assert!(fields(&resumed) == fields(&sharp), "the resumed run differs from the straight one");
+    }
+
+    /// T5: what the option cannot stand beside is refused by name.
+    #[test]
+    fn a_sharp_gravity_refuses_what_it_cannot_honour() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive());
+        let check = |row: &str, case: &Path, flags: &[&str], wanted: &[&str]| {
+            let e = run_with(case, flags).err().unwrap_or_else(|| panic!("({row}) ran")).to_string();
+            for w in wanted.iter().chain(&["interfaceGravity", "20.15"]) {
+                assert!(e.contains(w), "({row}) {e} does not name {w}");
+            }
+        };
+        let word = sharp_dam_break("igWord");
+        edit(&word, "system/fvSolution", "interfaceGravity sharp;", "interfaceGravity smooth;");
+        check("word", &word, THINC_FLAGS, &["PIMPLE/interfaceGravity", "smooth", "mixture", "sharp"]);
+        let mut split = THINC_FLAGS.to_vec();
+        split.push("-forceSplitDouble");
+        check("split", &sharp_dam_break("igSplit"), &split, &["-forceSplitDouble"]);
+    }
+
+    /// Every group of 20.12's twins with the key on: a fixed and an adaptive
+    /// step, k-epsilon, kOmegaSST, Marangoni, Merkle, Lee, GAMG, backward,
+    /// THINC and a moving tank. Each runs, keeps alpha in its bounds and,
+    /// without a phase change, the water it began with.
+    #[test]
+    fn a_sharp_gravity_runs_beside_every_other_option() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let mut flags = STEP_FLAGS.to_vec();
+        flags.push("-tankHistory");
+        for g in Group::ALL {
+            let run = |key: &str| {
+                let dir = scratch_dir(&format!("ig_{g:?}_{key}"));
+                let mut v: Value = serde_json::from_str(&json_text(g)).expect("plain JSON");
+                v["vof"]["interfaceGravity"] = json!(key);
+                run_with(&json_case(&dir, &v.to_string()), &flags).unwrap_or_else(|e| panic!("{g:?} {key}: {e}"));
+                let out = dir.join("case_jsonc");
+                let last = std::fs::read_dir(&out)
+                    .expect("the output directory")
+                    .flatten()
+                    .filter_map(|e| e.file_name().to_string_lossy().parse::<f64>().ok().map(|t| (t, e.path())))
+                    .fold((0.0, PathBuf::new()), |m, e| if e.0 > m.0 { e } else { m })
+                    .1;
+                let read = |f: &str| written_internal(&last.join(f).to_string_lossy());
+                // The liquid volume, in full where the fields hold six digits.
+                let text = history(&out).expect("tankHistory.csv");
+                let water = |l: &str| l.split(',').nth(10).expect("a column").parse::<f64>().expect("a volume");
+                let kept = water(text.lines().last().expect("a row")) / water(text.lines().nth(1).expect("a row")) - 1.0;
+                (read("alpha.water"), read("p_rgh"), std::fs::read(last.join("U")).expect("U"), kept)
+            };
+            let (a, p, u, kept) = run("sharp");
+            let (_, _, u_mixture, plain) = run("mixture");
+            let (lo, hi) = a.iter().fold((f64::MAX, f64::MIN), |(l, h), &v| (l.min(v), h.max(v)));
+            println!(
+                "[20.15] beside {g:?}: alpha from {lo:.3e} to 1 {:+.3e}, water {kept:+.3e}, and {plain:+.3e} without the key",
+                hi - 1.0
+            );
+            let tol = ofgpu::precision::roundoff_tol(1e-9);
+            assert!(lo >= -tol && hi <= 1.0 + tol, "{g:?}: alpha left its bounds");
+            assert!(p.iter().all(|v| v.is_finite()), "{g:?}: p_rgh is not finite");
+            assert!(u != u_mixture, "{g:?}: the key moved nothing");
+            if !matches!(g, Group::G4c | Group::G4L) {
+                assert!(kept.abs() <= tol, "{g:?}: the water changed by {kept:e}");
+            }
+        }
     }
 }
