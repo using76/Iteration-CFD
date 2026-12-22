@@ -739,6 +739,11 @@
 | C290 | T18-GUI-12 (brief) | `driver_for(HybridSa)`는 ofgpu-sa만 이름 대지만 (bin/common/mod.rs:1124) build_coupled에 HybridSa 갈래가 있다 (models/registry.rs ~2600-2610). gui는 driver_for를 따른다 | T18-GUI-12 |
 | C291 | T18-GUI-12 (brief) | foamDir 경로: studio가 상 파일을 읽지 않아 vof가 짓는 모델이면 어떤 케이스에도 ofgpu-vof를 권한다 (case.ts ~482) | T18-GUI-12 |
 | C292 | D17-U17b (`da255b3`) | tuning manifest에 더 이상 실제 SURFACE-OPEN 형상이 없다: 세 selftest는 SURFACE-OPEN을 in-process stand-in으로만 쓰고, live CLI 경로 (campaign group 13, baseline group 9)는 그것을 만나지 않는다. 실제 열린 표면 fixture STL이 있으면 덮인다 | `da255b3` |
+| C293 | T20-VOF-09 (`a8adadc`) | ofgpu-vof의 JSONC에 적을 말이 없는 설정: `pressureInletOutletVelocity`, `fixedFluxPressure`, p_rgh 계열과 VOF 계열 경계, 접촉각, closure 필드의 `inletOutlet`, `momentumPredictor no`, solver `minIter`, `writeInterval`, `startTime`, 압력 기준, `RAS/turbulence off`. `output` 블록은 거부한다. 이 설정이 필요한 케이스는 디렉터리로 쓴다 | SPEC-LIT 20.12 |
+| C294 | T20-VOF-09 (`a8adadc`) | `gui/shared/src/registry.ts`가 ofgpu-vof의 케이스 인자를 아직 OpenFOAM 디렉터리로만 설명하고, studio가 이 드라이버에 JSONC를 권하지 않는다 | 코더 보고, 미수정 |
+| C295 | T20-VOF-09 (`a8adadc`) | `JsonCase::lower`가 `empty`, `symmetry` patch의 `p`를 `zeroGradient`로 둔다. vof 경로만 고쳤다. 계산은 mesh가 정하므로 다른 드라이버에서는 쓴 파일의 형식 이름만 달라질 수 있는데, 확인하지 않았다 | 코드 읽기, 미측정 |
+| C296 | T20-VOF-09 (`a8adadc`) | `ofgpu-generate-mesh damBreak`의 높이가 3 x 0.05 = 0.15000000000000002라서 0.15를 적은 JSONC 케이스와 mesh가 비트 단위로 같지 않다 | SPEC-LIT 20.12 |
+| C297 | T20-VOF-09 (`a8adadc`) | patch의 alpha가 [0, 1] 밖이면 JSONC 경로는 거부하지만 디렉터리 경로는 적은 그대로 받는다. 디렉터리 경로에도 같은 검사를 둘지는 정하지 않았다 | SPEC-LIT 20.12 |
 
 ## D. 연결·기능이 남은 것 (API만 있거나 후속 작업 필요)
 
@@ -934,7 +939,7 @@
 - T18-F32-02 brief 후속: docs/validate-run/과 생성 표 README.md:195, README.en.md:205, GUIDEBOOK.md:1230, GUIDEBOOK.en.md:1298이 다음 전체 validate 실행을 기록할 때까지 section 78의 'refused (the known A28)' 머리말을 지닌다.
 - D17-U35 brief 후속: cht.cu와 fan.cu 머리말이 FDS 소스 파일을 이름 대지 않는다 (주석을 고치면 cubin을 다시 지어서 두었다).
 - D17-U35 brief 후속: docs/_build_catalog.py를 다시 돌리면 청정실 주의가 지워진다.
-- D17-U35 brief 후속: cases/README.md의 JSONC adjustTimeStep 문단은 T20-VOF-09 뒤 확인한다.
+- D17-U35 brief 후속: cases/README.md의 JSONC adjustTimeStep 문단은 T20-VOF-09 뒤 확인한다. **해결 (2026-12-22, T20-VOF-09 `a8adadc`)**: 그 문단에 ofgpu-vof가 세 `run` 키를 지킨다는 날짜 붙은 문장을 더했다.
 
 ## E. 기존 gui 실패 (이번 트랜치가 원인 아님)
 
