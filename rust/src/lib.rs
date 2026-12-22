@@ -117,6 +117,7 @@ pub mod blockgen;
 pub mod io;
 pub mod reference;
 pub mod surface;
+pub mod tank_motion;
 pub mod tetmesh;
 
 /// The CUDA-graph capture gate of SPEC-LIT §81: every module that puts work

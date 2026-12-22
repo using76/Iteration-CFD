@@ -1781,6 +1781,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `solvers/alpha.<phase1>/*` and `<algo>/nAlphaSubCycles`, `nAlphaCorr`, `MULESCorr`, `alphaApplyPrevCorr` in `ofgpu-vof` (`src/vof.rs`, T20-VOF-01) | `cAlpha`; `nAlphaSubCycles` (a prescribed count, 1 to `maxAlphaSubCycles`, guarded by `maxAlphaCo` at run time, §20.2); `nLimiterIter`; `nAlphaCorr 1`, `MULESCorr no`, `alphaApplyPrevCorr no` accepted as what the step does. Those three, like `Gauss linear` and a laminar `momentumTransport` below, are accepted only at the one value the step always takes, so they have no §13.4.1 pair: there is no second honoured value | `<algo>/cAlpha`, `<algo>/nAlphaLimiterIters`, `<algo>/nAlphaSubCycles`; a quoted pattern key (`"alpha.*"`) | every other entry and value (`solver`, `smoother`, `tolerance`, `nSweeps`, geometric-VOF keys, ...), each **was silent**; `nAlphaSubCycles` outside 1 to `maxAlphaSubCycles`, an unreadable count or switch, and the two spellings of one quantity disagreeing (`Error::Config`, not downgradable) | the explicit FCT step, the entry ignored | `vof::tests::{the_alpha_entries_the_step_cannot_honour_are_refused_by_name, the_alpha_entries_that_map_onto_the_step_are_honoured, a_prescribed_alpha_sub_cycle_count_is_taken_exactly_or_refused, c_alpha_is_read_from_the_algorithm_dictionary_the_case_wrote}`; the `nAlphaSubCycles` (both spellings), `nLimiterIter` and `solvers/alpha.water/cAlpha` knobs of `ofgpu-vof`'s pair test |
 | `divSchemes/div(phi,alpha…)`, `div(phirb,alpha…)` in `ofgpu-vof` (T20-VOF-01) | `Gauss linear` (the linear high-order face value of §20.2's FCT) | `divSchemes/default` when there is no entry; `div(T,alpha)` for `div(T,alpha.<phase1>)` | anything else (`Gauss vanLeer`, `Gauss interfaceCompression …`, `Gauss MPLIC`, `bounded Gauss …`), **was silent** | `Gauss linear` | `vof::tests::alpha_div_schemes_other_than_gauss_linear_are_refused_by_name` |
 | `divSchemes/div(phi,alpha…) Gauss THINC [beta]`, `Gauss THINCQQ [beta]` in `ofgpu-vof` (`src/vof_thinc.rs`, T20-VOF-10a, §20.13); JSONC the same keys of `numerics.div` | the plane and the quadratic surface, `beta` in [0.5, 5], 1.5 when absent, on a named `div(phi,alpha.<phase1>)` or `div(phi,alpha)` | — | a `beta` that does not read or is outside the range, or a word after it (not downgradable); THINC on `div(phirb,alpha…)` or on `divSchemes/default`; beside THINC, a named `div(phirb,alpha…)` and a `cAlpha` (both places, and JSONC `vof.alpha.cAlpha`), which are read as before without it | beside THINC the entry is ignored; elsewhere `Gauss linear` | `vof_tests::a_thinc_run_reads_its_scheme_and_moves_the_answer` (scheme, `beta`, surface); `vof_tests::a_thinc_run_refuses_what_it_cannot_honour`; `vof::tests::the_thinc_entries_are_read_and_refused_by_name`; `io::case_vof::tests::the_jsonc_thinc_keys_are_read_and_refused_by_name` |
+| `constant/tankMotionDict` (`centre`, `rampTime`, `translation`, `rotation`, `table`) and `-tankHistory` in `ofgpu-vof` (`src/tank_motion.rs`, SLO-01, §20.14); JSONC `vof.motion` | six coordinates of a rigid tank, each a sum of `{amplitude, period, phase}` under a ramp, or a table; `tankHistory.csv` with a motion or the flag | — | an unknown key, a period of 0 or less, a number that is not finite, a negative `rampTime`, both forms, neither form, a missing `centre`, a table that does not read or does not cover the run, a motion out of an `empty` plane, a rotation or a push along the couple with a cyclic patch, anything but an axial translation on a wedge; none downgradable. Before SLO-01 the file **was silent** (read by nothing) and the JSONC key unknown | — | `vof_tests::each_motion_entry_moves_the_answer_and_the_history_records_it` (each entry, and the table), `vof_tests::the_tank_history_flag_writes_the_file_alone`, `vof_tests::a_motion_the_run_cannot_honour_is_refused_before_a_step`; `tank_motion::tests` (every refusal, both routes); `io::case_vof::tests::every_vof_json_key_is_honoured_or_refused_by_name` |
 | `momentumTransport` / `turbulenceProperties` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-01, T20-VOF-03) | the laminar spellings: `simulationType laminar` (model absent or `Stokes`); `RAS`/`RASModel` with the model absent, empty or `laminar`; and (§20.6, T20-VOF-03) `RAS`/`RASModel` with `kEpsilon`, `realizableKE` or `kOmegaSST` (and the registry's capitalised spellings), run in the mixture on `mu_eff = mu_mix + rho_mix nu_t`; `turbulence off` with one of the three runs laminar, bit for bit | `vof_tests::a_turbulent_dam_break_runs_with_each_of_the_three_models` (each closure against the laminar run of the same dam break) | every other RAS model (`RNGkEpsilon`, `kOmega`, `LaunderSharmaKE`, `SpalartAllmaras`, `kOmegaSSTLM`, `kOmegaSSTGamma`, ...) and every other `simulationType`, **was silent** (run laminar) before T20-VOF-01; under §20.6 also `adjustTimeStep yes`, `-maxCo`, `-restartWrite`/`-restartFrom`, a missing `0/k`, `0/<epsilon\|omega>` or `0/nut`, and an `endTime` that is not a whole number of `deltaT` (`Error::Config`, not downgradable) | laminar (the mixture viscosity alone) | `vof::tests::{momentum_transport_other_than_the_three_ras_models_is_refused_by_name, every_laminar_spelling_of_momentum_transport_is_accepted, the_ras_case_controls_follow_the_vof_case}`; `vof_tests::{a_turbulent_dam_break_runs_with_each_of_the_three_models, a_turbulent_run_refuses_what_it_cannot_honour}`; `tests/vof_ras.rs` (the §20.6 gate) |
 | `0/T`, `<phase>/cp` (`Cp`), `<phase>/kappa`, `Prt`, `dSigmaDT`, `T0`, `sigmaMin`, `divSchemes/div(rhoPhi,T)` (`div(phi,T)`), `gradSchemes/grad(T)`, `laplacianSchemes/laplacian(kappaEff,T)`, `solvers/T` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-04) | the mixture energy equation of §20.7, on iff the start-time directory has a `T`: each phase's `cp` and `kappa` (required, positive), `Prt` (default 0.85, under RAS), a non-zero `dSigmaDT` with its `T0` and `sigmaMin` turning §87's model on with the transported `T`, the three schemes and the solver; written `T` after every other field | `vof_tests::a_two_phase_energy_run_writes_t_and_each_entry_moves_the_answer` (`0/T`, `kappa`, `dSigmaDT`, `T0`, `div(rhoPhi,T)`, and the flow bit for bit without Marangoni); `vof_tests::a_turbulent_two_phase_energy_run_writes_t_and_reads_prt` (`Prt`) | a `bounded` prefix on `div(rhoPhi,T)`, a `relaxationFactors` entry for `T` other than 1 and `0/alphat` (through `unsupported_note`); without `T`, a `cp`, `Cp`, `kappa` or `Prt` (`unsupported_note`, naming `0/T`) and `dSigmaDT` (by name, naming §20.7), each **was silent** or refused for want of an energy equation before T20-VOF-04; a missing or non-positive `cp`/`kappa`, `cp` and `Cp` disagreeing, `Prt` not positive, `dSigmaDT` without `T0`, and `-restartWrite`/`-restartFrom` with `T` (`Error::Config`, not downgradable) | isothermal: the entry not read (`-permissive`). Honoured with no pair test: `solvers/T` and `laplacian(kappaEff,T)` (a solver tolerance does not move the answer, and on the fixtures' orthogonal meshes neither does the non-orthogonal correction), `grad(T)` (the fixtures' upwind convection and orthogonal meshes never read it); `sigmaMin` is paired by §87's own floor test `marangoni::tests::the_linear_closure_is_the_one_young_goldstein_and_block_assume`; `Cp` is a spelling of `cp`, held by `the_energy_entries_are_read_from_the_case` step (c) | `vof::tests::{the_energy_entries_are_read_from_the_case, the_energy_entries_that_cannot_be_honoured_are_refused_by_name, the_heat_capacity_flux_is_consistent_with_the_heat_capacity_it_advects, the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does}`; `vof_tests::a_two_phase_energy_run_refuses_what_it_cannot_honour`; `tests/vof_energy.rs` (the §20.7 gates) |
 | `phaseChangeModel`, `pSat`, `KunzCoeffs`, `MerkleCoeffs`, `SchnerrSauerCoeffs` (`UInf`, `tInf`, `n`, `Cc`, `Cv`), `LeeCoeffs` (`TSat`, `latentHeat`, `rEvap`, `rCond`), `phaseChangeTwoPhaseMixture` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-05, T20-VOF-06) | the three cavitation models of §20.8 (Kunz, Merkle, Schnerr-Sauer) through the mass-transfer hook: `pSat` and each model's coefficients, required and ranged as §20.8 states, Schnerr-Sauer's `Cc`/`Cv` defaulting to 1; the other models' Coeffs dictionaries ignored; Lee's thermal model of §20.9 with the energy equation, `LeeCoeffs`' four values required and ranged as §20.9 states | `vof_tests::a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer` (`phaseChangeModel`, `pSat`, `UInf`, `tInf`, `Cv`, `n`, and a zero-rate run byte-identical to the plain one; `Cc` against its own base with `pSat -1000`, where the dam break's air condenses, §20.8); `vof::tests::the_phase_change_entries_are_read_from_the_case`; `vof_tests::a_boiling_dam_break_runs_lee_and_each_entry_moves_the_answer` (`phaseChangeModel Lee`, `TSat`, `latentHeat`, `rEvap`, `rCond`, and Lee with zero rates byte-identical to the energy run); `vof::tests::the_lee_entries_are_read_from_the_case` | an unknown model (`unsupported`); `phaseChangeTwoPhaseMixture`, and without a model `pSat` or a Coeffs dictionary (`unsupported_note`), each **was silent** before T20-VOF-05; a missing or out-of-range value, `rho1 < rho2`, a sealed domain, a start-time `0/T`, RAS and `-restartWrite`/`-restartFrom` with a model (`Error::Config`, not downgradable); with Lee (§20.9) a missing `0/T`, the energy equation off in the library and `Co_lat >= 1` (`Error::Config`), `pSat` beside it and `LeeCoeffs` without a model (`unsupported_note`) | no phase change (`-permissive`) | `vof::tests::{the_phase_change_entries_are_read_from_the_case, the_phase_change_entries_that_cannot_be_honoured_are_refused_by_name, phase_change_refuses_a_sealed_domain_and_what_it_cannot_combine_with}`; `vof_tests::a_cavitating_run_refuses_what_it_cannot_honour`; `tests/vof_phase_change.rs` (the §20.8 gates); `vof::tests::{the_lee_entries_that_cannot_be_honoured_are_refused_by_name, lee_refuses_what_it_cannot_honour}`; `vof_tests::a_boiling_run_refuses_what_it_cannot_honour`; `tests/vof_stefan.rs` (the §20.9 gate) |
@@ -3698,6 +3699,11 @@ differ.
 | `vof.phaseChange.latentHeat` | Lee | `LeeCoeffs/latentHeat` | honoured |
 | `vof.phaseChange.rEvap` | Lee | `LeeCoeffs/rEvap` | honoured |
 | `vof.phaseChange.rCond` | Lee | `LeeCoeffs/rCond` | honoured |
+| `vof.motion.centre` | §20.14's rotation centre, m | `tankMotionDict` `centre` | honoured; missing with a rotation or a table refused |
+| `vof.motion.rampTime` | the start-up ramp, s | `rampTime` | honoured; negative, or beside a table, refused |
+| `vof.motion.translation` | `x`, `y`, `z`: lists of `{amplitude, period, phase}`, m, s, degrees | `translation` | honoured; out of an `empty` plane or along a cyclic couple refused |
+| `vof.motion.rotation` | the same, degrees | `rotation` | honoured; out of an `empty` plane or with a cyclic patch refused |
+| `vof.motion.table` | a file of rows `t tx ty tz rx ry rz` beside the case file | `table` | honoured; beside harmonics refused |
 | `turbulence.kind` | `RAS`; no block is laminar | `simulationType` | `LES` refused (P) |
 | `turbulence.model` | §20.6's three closures | `RAS/model` | honoured; any other refused (P) |
 | `turbulence.wallFunctions.kappa` | von Karman's constant | `RAS/kappa` | honoured |
@@ -4077,6 +4083,223 @@ measurement); THINC on boundary faces (they stay upwind); a candidate chosen
 by boundary variation, a least-squares Hessian, the full variance of a
 quadratic `P`; a normal from point neighbours; the constant-coefficient
 pressure split; a better curvature, which stays §20.4's.
+
+### 20.14 A tank in motion, solved in its own frame (SLO-01)
+
+*Sources:* G. K. Batchelor, *An Introduction to Fluid Dynamics* (1967) §3.2,
+the equation of motion relative to a moving frame; H. Goldstein, *Classical
+Mechanics*, the rate of change of a vector in a rotating frame; O. Kartuzova,
+M. Kassemi, AIAA SciTech 2024, NTRS 20230017517, eq. (10), the interfacial area
+per unit volume `|grad alpha|`; the linear potential theory of any water-waves
+text for the closed forms of the gates. Everything else is derived here. No
+GPL-licensed source was consulted.
+
+An option of `ofgpu-vof`: the tank surges, sways, heaves, rolls, pitches and
+yaws as a rigid body. The run is solved in the frame fixed to the tank, so the
+mesh does not move, a wall is `U = 0`, and the motion is a body force. Off,
+nothing of it is loaded, allocated or launched, and every run is bit for bit
+the one it was.
+
+**The frame.** `r = x - c` is the position from the rotation centre `c` in tank
+axes, and the point is at
+
+```
+X = X_c(t) + R(t) r,     X_c - c = s(t),     R = Rz(tz) Ry(ty) Rx(tx)
+```
+
+in the inertial axes, which are the mesh axes at zero angles. With `u = dr/dt`
+the relative velocity and `R^T R' = [W]x`, two derivatives give
+
+```
+R^T X'' = R^T s'' + Du/Dt + W' x r + W x (W x r) + 2 W x u
+```
+
+so the momentum equation of the relative velocity, in tank components, is
+
+```
+Du/Dt = -grad p/rho + viscous + g_eff + f_rot
+g_eff(t) = R^T (g - s''(t))                                          (20.14a)
+f_rot = - W' x r - W x (W x r) - 2 W x u                             (20.14b)
+W  = Rx^T Ry^T ez tz' + Rx^T ey ty' + ex tx'                         (20.14c)
+```
+
+`div u = 0` and the alpha equation are unchanged, a rigid motion having no
+dilatation, and the stress depends on the symmetric gradient, which a rigid
+rotation does not enter. `W'` is the exact time derivative of (20.14c): with
+`a, b` the roll and pitch angles, `Rx^T Ry^T ez = (-sin b, sin a cos b,
+cos a cos b)` and `Rx^T ey = (0, cos a, -sin a)` are differentiated by the
+chain rule (`FrameState::new`).
+
+**Where the two forces enter.** `g_eff` is uniform in space, so it REPLACES
+`g` everywhere the step reads it: `p_rgh = p - rho g_eff . x`, §20.5's face
+body force, `forceSplitDouble`'s, the pressure conditions of §120.7 and
+(120.14d), §20.8's static pressure and §87's flux. The case's own `g` is kept
+for the banner and `-surge`. `f_rot` is not a gradient; it is a second face
+flux,
+
+```
+F_f = rho_f f_rot(x_f, u_f) . Sf                                     (20.14d)
+```
+
+with `rho_f` and `u_f` the linear interpolates, `U` the current one, added to
+§20.5's face body force after either of its kernels, and to the force flux
+after `forceSplitDouble`'s kernel, which does not read that body force. On a
+boundary face it is `rho_b f_rot(x_f, U_b) . Sf`, and zero wherever the flux is
+prescribed (§20.5's test). Being a face flux, it is balanced by the pressure on
+the same faces. The Coriolis term is explicit and refreshed with the body
+force, once per outer pass. A step's frame is evaluated at the time the step
+ends at; `Vof` is given the state and never the time.
+
+**The motion.** Each of the six coordinates is
+
+```
+q(t) = ramp(t) sum_i A_i sin(2 pi t/T_i + phase_i)
+ramp = s^3 (10 - 15 s + 6 s^2),  s = t/rampTime;  1 with rampTime 0
+```
+
+with `q'` and `q''` by the product rule; or a column of a table, whose natural
+cubic spline gives `q`, `q'` and `q''`. A natural spline has `q'' = 0` at its
+two ends, so a table's first and last intervals do not carry its acceleration;
+start and end a table at rest. A run whose times leave the table is refused
+before its first step. Without a ramp a harmonic starts with whatever velocity
+it has at `t = 0`: the liquid starts at rest RELATIVE to the tank.
+
+**The case.** `constant/tankMotionDict`, or `vof.motion` in JSONC; both are
+read through one struct.
+
+```
+"motion": { "centre": [0.5, 0, 0], "rampTime": 1.2,
+            "translation": { "x": [ { "amplitude": 0.01, "period": 1.2, "phase": 0 } ] },
+            "rotation":    { "z": [ { "amplitude": 3, "period": 6 } ] } }
+"motion": { "centre": [0.5, 0, 0], "table": "motion.csv" }
+```
+
+```
+centre (0.5 0 0);  rampTime 1.2;
+translation { x ( { amplitude 0.01; period 1.2; phase 0; } ); }
+rotation    { z ( { amplitude 3; period 6; } ); }
+```
+
+Lengths are m, angles and phases DEGREES. A table has rows `t tx ty tz rx ry
+rz`, comma or white space between them, `#` starting a comment, and lies beside
+the file that names it. Refused by name, none downgradable: an unknown key; a
+period of 0 or less; a number that is not finite; a negative `rampTime`; a
+table beside harmonics or `rampTime`; neither; a missing `centre` with a
+rotation or a table; a table whose times do not increase or that has fewer than
+four rows; a directive or a variable in the dictionary. Held against the mesh:
+a motion that leaves the plane of an `empty` pair; a rotation with a cyclic
+patch, (20.14b) not being periodic, and a translation along the couple, `p_rgh`
+then jumping by `rho g_eff . L`; on a wedge, anything but a translation along
+its axis.
+
+**The history.** With a motion, or with `-tankHistory`, `ofgpu-vof` writes
+`tankHistory.csv` beside its time directories: the initial state, then one row
+per step.
+
+| column | |
+|---|---|
+| `t` | s |
+| `tx ty tz rx ry rz` | the tank's coordinates, m and degrees |
+| `geffx geffy geffz` | (20.14a), m/s^2, in tank axes |
+| `liquidVolume` | `sum_c alpha V`, m^3 |
+| `cx cy cz` | `sum_c alpha V x / sum_c alpha V`, m, in tank coordinates |
+| `interfaceArea` | `sum_c V \|grad alpha\|`, m^2, the Gauss linear gradient |
+| `liquidMassRate` | `sum_c V mdot`, kg/s, + for condensation; with §20.8 or §20.9 |
+
+The sums are taken on the device from the solver's fields, which they do not
+write. `-noWrite` suppresses the file. A resumed run appends to the file it
+finds, dropping the rows after the time it resumes from.
+
+**With the other options.** An adaptive step, a restart, outer correctors,
+backward, GAMG, THINC, the energy equation and the phase-change models read
+nothing of the frame but `g_eff`, and run as they are. So does RAS: the
+production is the strain's, `2 nu_t |S|^2`, and `S` is the same in both frames;
+a model's vorticity is the relative one, and none of the three is
+rotation-corrected.
+
+**The gates.** *The tilted plane* (S1): under a steady `a` along `x` the
+surface rests normal to `g_eff = (-a, -g)`, `y = h - (a/g)(x - L/2)`. *The
+paraboloid* (S2): at a steady `W` about the vertical, `u = 0` and `p =
+rho(W^2 rho^2/2 - g z)` give `z = z0 + W^2 rho^2/(2 g)`. *The sway* (S3): in a
+2-D tank with slip walls the relative flow has `u_n = 0` on the walls and a
+potential `phi = sum_n phi_n cos(k_n x) cosh(k_n y)/cosh(k_n h)`, `k_n = n
+pi/L`; the linearised surface conditions are `eta' = phi_y`, `phi' + g eta +
+s''(x - L/2) = 0`, and `x - L/2 = sum_n c_n cos(k_n x)`, so
+
+```
+c_n = (2 L/(n pi)^2) ((-1)^n - 1),     w_n^2 = g k_n tanh(k_n h)
+eta_n'' + w_n^2 eta_n = - k_n tanh(k_n h) c_n s''
+c_x - L/2 = (1/(L h)) sum_n eta_n c_n L/2                            (20.14e)
+```
+
+and for `s = A cos(w t)` from rest, `eta_n = k_n tanh(k_n h) c_n A w^2/(w_n^2 -
+w^2) (cos w t - cos w_n t)`. For `w -> 0` its forced part is `eta = -s'' (x -
+L/2)/g`, the tilted plane.
+
+**The tests.**
+
+| test | class | what it holds |
+|---|---|---|
+| `the_motion_and_its_derivatives_are_consistent` (`tank_motion::tests`, M1) | P | `q'`, `q''`, `W`, `W'` against differences; (20.14a) by matrices; a tabulated sine's `q''` within 1 % |
+| `the_motion_entries_are_read_and_refused_by_name`, `a_motion_table_is_read_and_refused_by_line`, `a_motion_the_mesh_cannot_carry_is_refused_by_name` (M2) | D | both routes to equal structs; every refusal |
+| `the_frame_force_kernels_match_their_f64_twin` (`vof::tests`, M3) | R | (20.14d), Euler, centrifugal, with Coriolis and all three, on a jittered mesh with random fields; exactly zero on a prescribed flux |
+| `a_frame_at_rest_is_the_run_without_one_bit_for_bit` (M4, M5) | D | a frame at rest against none, and a tank held at 10 degrees against the case with `g` turned by hand; plain, `forceSplitDouble`, Marangoni, Kunz and `prghPressure` runs |
+| `the_tank_measure_is_the_sum_of_the_fields_and_moves_nothing` | R, D | the history row against host sums |
+| `tests/vof_motion.rs` (S1 to S5) | P | the gates above; S1 again with `g` tilted by hand and no motion, equal bit for bit; the paraboloid again without the rotation, whose water must leave it five times as far |
+| `each_motion_entry_moves_the_answer_and_the_history_records_it`, `the_tank_history_flag_writes_the_file_alone`, `a_moving_tank_restarts_with_the_same_history`, `a_motion_the_run_cannot_honour_is_refused_before_a_step`, `the_moving_tank_twin_writes_the_same_bytes` (`ofgpu-vof`) | D | the entries, the file, the restart, the refusals, §20.12's group G8 |
+
+**Measured** (water and air in a closed box, `sigma = 0`, `cAlpha 1`; PCG and
+DIC, `p_rgh` at 1e-8 in f64 and 1e-5 under `single`).
+
+| row | bar | f64 | single |
+|---|---|---|---|
+| M1 worst of `q'`, `q''`, `W`, `W'` | 1e-6 | 2.4e-10 | the same, host f64 |
+| M1 the tabulated sine's `q''` | 1e-2 | 4.1e-5 | the same |
+| M3 worst face row | 1e-13; 1e-5 | 3.9e-16 | 1.8e-7 |
+| M4, M5, five variants | bit for bit | identical | identical |
+| S1 max `\|U\|` after 1 s, m/s | 6.3e-2 | **1.5715 MISSED** | **1.5729 MISSED** |
+| S1 centroid shift / L | 1e-3 | 5.43e-5 | 5.48e-5 |
+| S2 max `\|U\|` after 1 s, m/s | 4.0e-2 | **0.8503 MISSED** | **0.8500 MISSED** |
+| S2 centroid shift / L | 1e-3 | 1.63e-4 | 1.63e-4 |
+| S2 water out of place, with and without the rotation | - | 6.28e-3, 9.83e-2 | 6.28e-3, 9.84e-2 |
+| S3 RMS / peak, `dx` 2 cm and 1 cm | 5e-2 | 1.775e-2, 1.751e-2 | 1.787e-2, 1.678e-2 |
+| S4 relative error of the period | 2e-2 | 1.70e-3 | 1.61e-3 |
+| S5 relative error of the area | 5e-2 | 1.24e-2 | 1.24e-2 |
+
+The two misses are in the air: over the cells at least half water the largest
+speed is 0.120 (S1) and 0.177 m/s (S2), which is above the bar too. S1's is
+not the frame's: the case with `g` tilted by hand and no motion gives the same
+1.5715 m/s bit for bit. It is what this solver makes at rest on a surface
+oblique to its mesh, §20.5's body force being the density's gradient on a face
+and `p_rgh`'s its linear one. S2's paraboloid is oblique likewise; its own
+cause was not separated. The water stays: 0.4 % of it is out of place in S1 and
+0.6 % in S2, against 9.8 % without the rotation. S2's centroid row does not
+tell the two apart, the settling being symmetric.
+
+Under `single` the closed box needs `p_rgh`'s tolerance above the floor of an
+f32 residual. At 1e-8 with 1000 iterations S1 to S4 all stopped on an alpha
+Courant number above 60, and at 1e-6 with 100 S4 still did, while S3 gave 0.112
+at 2 cm; at 1e-5 all ran. It is §20.10's finding on a pinned system (docs/17
+B105), met in f32 at everyday tolerances, and no part of the frame.
+
+**Not claimed.**
+
+- Impact pressures: a slam's peak depends on the step, the mesh and the gas,
+  and none was measured. The gas is incompressible, so an air pocket has no
+  cushion and a sealed tank no ullage pressure.
+- A mesh that moves or deforms, a tank whose motion answers the liquid's load,
+  and forces and moments on the tank, which are not written.
+- The wall value of `p_rgh`. The momentum balance on a wall is `d p_rgh/dn =
+  rho f_rot . n - (g_eff . x) d rho/dn`; the patch is zero-gradient, as it is
+  for §20.5's body force, so `p_rgh.bf` is off by `rho f_rot . n d`, `d` the
+  distance from the cell to the face. No flux reads it.
+- An open top with `p_rgh` fixed at 0: with a moving `g_eff` that states
+  `p = rho g_eff . x` there, small for a gas, not zero.
+- Second order in time of the coupling. `p_rgh` at the start of a step belongs
+  to the last `g_eff` and the predictor meets it with the new one; the
+  correctors remove it, the predicted `U` carries a first-order error that
+  grows with the distance from the origin of the mesh.
+- A rotation-corrected turbulence model.
 
 ---
 

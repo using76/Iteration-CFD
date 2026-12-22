@@ -3870,6 +3870,115 @@
       },
       "additionalProperties": false
     },
+    "JsonTankAxes": {
+      "description": "One list of harmonics per axis; an absent axis does not move.",
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JsonTankHarmonic"
+          }
+        },
+        "y": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JsonTankHarmonic"
+          }
+        },
+        "z": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JsonTankHarmonic"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "JsonTankHarmonic": {
+      "description": "`amplitude sin(2 pi t/period + phase)`.",
+      "type": "object",
+      "properties": {
+        "amplitude": {
+          "description": "m for a translation, degrees for a rotation.",
+          "type": "number",
+          "format": "double"
+        },
+        "period": {
+          "description": "s, above zero.",
+          "type": "number",
+          "format": "double"
+        },
+        "phase": {
+          "description": "Degrees; default 0.",
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "amplitude",
+        "period"
+      ]
+    },
+    "JsonTankMotion": {
+      "description": "The motion of the tank (SPEC-LIT 20.14): `translation` and/or `rotation`\nas sums of harmonics, or `table`. `ofgpu-vof` solves in the frame fixed to\nthe tank, so the mesh does not move.",
+      "type": "object",
+      "properties": {
+        "centre": {
+          "description": "The centre of rotation, m, in the mesh's coordinates. Required with a\nrotation or a table.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "number",
+            "format": "double"
+          },
+          "maxItems": 3,
+          "minItems": 3
+        },
+        "rampTime": {
+          "description": "The harmonics grow from rest over this time, s; 0 (the default) for\nnone. Not beside a table.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "rotation": {
+          "description": "Angles about the inertial axes, DEGREES, applied about x, then y, then\nz.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonTankAxes"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "table": {
+          "description": "A file of rows `t tx ty tz rx ry rz` (s, m, degrees), beside the file\nthat names it; each column becomes a natural cubic spline.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "translation": {
+          "description": "Displacement of the centre along the inertial axes, m.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonTankAxes"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "JsonTurbulence": {
       "type": "object",
       "properties": {
@@ -4112,6 +4221,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/JsonMarangoni"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "motion": {
+          "description": "The tank's motion (SPEC-LIT 20.14); absent, the tank stands still.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonTankMotion"
             },
             {
               "type": "null"

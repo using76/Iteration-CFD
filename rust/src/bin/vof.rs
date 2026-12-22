@@ -26,6 +26,10 @@
 //!                     f32 round-off leaves at a large density jump such as
 //!                     water/air; a little slower. Off by default; no effect
 //!                     in the f64 build (SPEC-LIT 120.7)
+//!   -tankHistory      write <caseDir>/tankHistory.csv, one row per step: the
+//!                     tank's coordinates, g_eff, the liquid volume and its
+//!                     centroid, the interface area (SPEC-LIT 20.14). A case
+//!                     with a tank motion writes it without the flag
 //!   -permissive       SPEC-LIT 13.4's escape hatch
 //! ```
 //!
@@ -90,6 +94,14 @@
 //! carries a VOF-family rule (`phaseHydrostaticPressure`) is not checked: its
 //! pinned state is re-decided from `alpha` every step.
 //!
+//! # A moving tank
+//!
+//! `constant/tankMotionDict`, or `vof.motion` in JSONC, moves the tank as a
+//! rigid body (SPEC-LIT §20.14): six coordinates, each a sum of harmonics, or
+//! a table. The run is solved in the frame fixed to the tank, so the mesh
+//! stands still, a wall is `U = 0`, and the motion enters as the body force
+//! [`Vof::set_motion`] takes before every step, at the time the step ends.
+//!
 //! # A JSONC case
 //!
 //! A `.jsonc`/`.json` path is read by `ofgpu::io::case_vof` (SPEC-LIT §20.12),
@@ -97,6 +109,7 @@
 //! dictionary readers build; everything after those reads is one path. The
 //! run writes under `<stem>_jsonc/` beside the file.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -114,10 +127,12 @@ use ofgpu::io::fields::{read_scalar_field, read_vector_field, RawScalarField};
 use ofgpu::io::polymesh::{build_host_mesh, read_poly_mesh};
 use ofgpu::models::{build_coupled, CoupledTurbulence};
 use ofgpu::restart::{self, RestartData};
+use ofgpu::tank_motion::{Pose, TankMotion, TankMotionSpec};
 use ofgpu::timescheme::DdtScheme;
 use ofgpu::turbulence::FlowState;
 use ofgpu::vof::{phase_names, PhaseChangeModel, Vof, VofControls, VofProperties, VofRas, VofThermal};
 use ofgpu::vof_thinc::{ThincControls, ThincGeometry};
+use ofgpu::types::to_dvec3;
 use ofgpu::{Error, Gpu, GpuMesh, HostMesh, Result, Scalar, Vec3};
 
 #[path = "common/mod.rs"]
@@ -157,6 +172,8 @@ struct Options {
     report_every: u64,
     /// `-forceSplitDouble` - `VofControls::force_split_double`.
     force_split_double: bool,
+    /// `-tankHistory` - the history file without a motion too.
+    tank_history: bool,
 }
 
 fn usage() {
@@ -165,11 +182,13 @@ fn usage() {
          [-maxDeltaT dt]\n       \
          [-writeInterval W] [-noWrite] [-surge] [-a A] [-output LIST]\n       \
          [-restartWrite N] [-restartFrom FILE] [-reportEvery N]\n       \
-         [-forceSplitDouble]\n\
+         [-forceSplitDouble] [-tankHistory]\n\
          -forceSplitDouble: single build only - evaluate the VOF face pressure/gravity \
          force split in double precision, to cut the ~1e-5 m/s spurious velocity f32 \
          round-off leaves at a water/air density jump; a little slower. Off by default; \
          no effect in the f64 build.\n\
+         -tankHistory: write tankHistory.csv (g_eff, liquid volume and centroid, interface area \
+         per step); a case with a tank motion writes it without the flag (SPEC-LIT 20.14).\n\
          {}",
         ofgpu::io::contract::PERMISSIVE_USAGE
     );
@@ -210,6 +229,7 @@ fn parse(args: &[String]) -> Result<Options> {
         restart_from: None,
         report_every: 20,
         force_split_double: false,
+        tank_history: false,
     };
 
     let mut i = 2;
@@ -227,6 +247,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "-noWrite" => o.do_write = false,
             "-surge" => o.surge = true,
             "-forceSplitDouble" => o.force_split_double = true,
+            "-tankHistory" => o.tank_history = true,
             "-a" => o.column_width = parse_number("-a", &next_arg(args, &mut i)?)?,
             "-output" => o.output = parse_output_formats(&next_arg(args, &mut i)?)?,
             "-restartWrite" => {
@@ -608,6 +629,22 @@ fn run(o: &Options) -> Result<()> {
         0.0
     };
 
+    // SPEC-LIT 20.14: the tank's motion, held against the mesh and the
+    // run's times before a kernel launches.
+    let t_start = restart_data.as_ref().map_or(0.0, |d| d.time as Scalar);
+    let motion = match &source {
+        CaseSource::Dictionary => TankMotionSpec::from_case(case)?.map(|s| (s, case.join("constant"))),
+        CaseSource::Json { lowered: l, .. } => {
+            case_vof::vof_motion(l)?.map(|s| (s, case.parent().unwrap_or(Path::new(".")).to_path_buf()))
+        }
+    }
+    .map(|(s, dir)| TankMotion::new(&s, &dir))
+    .transpose()?;
+    if let Some(mo) = &motion {
+        mo.check_mesh(&hm)?;
+        mo.check_times(f64::from(t_start), f64::from(end_time))?;
+    }
+
     // SPEC-LIT 20.6 (T20-VOF-03): a RAS case runs its model in the mixture.
     // `None` for every laminar case, which then takes exactly the path it
     // always took. The models take deltaT once, at construction, and the
@@ -899,6 +936,14 @@ fn run(o: &Options) -> Result<()> {
         vof.enable_thinc(&gpu, &ThincGeometry::new(&raw, &hm)?, t)?;
     }
 
+    // SPEC-LIT 20.14: the frame of the initial state, before anything reads a
+    // gravity.
+    let g0 = to_dvec3(props.g);
+    if let Some(mo) = &motion {
+        println!("{}", mo.describe());
+        vof.set_motion(&gpu, mo.frame(f64::from(t_start), g0))?;
+    }
+
     // SPEC-LIT 120.14: this driver runs `Vof::refresh_vof_family` every
     // step, so it - and only it - honours the four VOF-family names, each
     // weighted by this case's own phase fraction. A case naming none of the
@@ -934,7 +979,7 @@ fn run(o: &Options) -> Result<()> {
             gpu.download(&u.bf)?
         };
         let rho_b = vof.boundary_density(&gpu)?;
-        let g = vof.properties().g;
+        let g = vof.gravity();
         setup_scalar_field_with(
             &gpu,
             vof.p_rgh_mut(),
@@ -1169,12 +1214,20 @@ fn run(o: &Options) -> Result<()> {
     let gmag = props.g.mag();
 
     // ---- the time loop ----------------------------------------------------
-    let mut t = restart_data.as_ref().map_or(0.0, |d| d.time as Scalar);
+    let mut t = t_start;
     let mut dt = ctrl.delta_t;
     let mut next_write = write_interval;
     let mut step = 0u64;
     let mut z_prev = 0.0 as Scalar;
     let mut t_prev = 0.0 as Scalar;
+
+    let mut history = if o.do_write && (motion.is_some() || o.tank_history) {
+        let mut h = TankHistory::open(out, restart_data.is_some().then_some(t), vof.phase_change_is_on())?;
+        h.row(&gpu, &mut vof, motion.as_ref(), t)?;
+        Some(h)
+    } else {
+        None
+    };
 
     let clock = Instant::now();
 
@@ -1182,6 +1235,10 @@ fn run(o: &Options) -> Result<()> {
         // Do not step past the end.
         if t + dt > end_time {
             dt = end_time - t;
+        }
+        // SPEC-LIT 20.14: the frame at the time this step ends.
+        if let Some(mo) = &motion {
+            vof.set_motion(&gpu, mo.frame(f64::from(t + dt), g0))?;
         }
 
         // SPEC-LIT 20.6's order under RAS: the step with nu_t^n, then the
@@ -1211,6 +1268,9 @@ fn run(o: &Options) -> Result<()> {
         };
         t += dt;
         step += 1;
+        if let Some(h) = history.as_mut() {
+            h.row(&gpu, &mut vof, motion.as_ref(), t)?;
+        }
 
         if let Some(f) = &floor {
             let a = gpu.download(&vof.alpha().f)?;
@@ -1335,6 +1395,75 @@ fn run(o: &Options) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// `<out>/tankHistory.csv` (SPEC-LIT 20.14): one row per step, the first the
+/// state the run starts from.
+struct TankHistory {
+    file: std::fs::File,
+    path: PathBuf,
+    /// A resumed run whose file already ends in the state it starts from.
+    skip_first: bool,
+}
+
+impl TankHistory {
+    /// A new file, or with `resume_at` the file as it stands, its rows after
+    /// that time dropped.
+    fn open(out: &Path, resume_at: Option<Scalar>, phase_change: bool) -> Result<Self> {
+        let path = out.join("tankHistory.csv");
+        let io = |source| Error::Io { path: path.display().to_string(), source };
+        let mut header = "t,tx,ty,tz,rx,ry,rz,geffx,geffy,geffz,liquidVolume,cx,cy,cz,interfaceArea".to_string();
+        if phase_change {
+            header.push_str(",liquidMassRate");
+        }
+        let mut text = format!("{header}\n");
+        let mut skip_first = false;
+        if let Some(t) = resume_at.filter(|_| path.exists()) {
+            let old = std::fs::read_to_string(&path).map_err(io)?;
+            let mut lines = old.lines();
+            if lines.next() != Some(header.as_str()) {
+                return Err(Error::Config(format!(
+                    "{}: its first line is not this run's \"{header}\", so a resumed run cannot append to it \
+                     (SPEC-LIT 20.14); move the file away",
+                    path.display()
+                )));
+            }
+            for row in lines {
+                let at = row.split(',').next().and_then(|w| w.parse::<Scalar>().ok());
+                let Some(at) = at.filter(|at| *at <= t) else { continue };
+                skip_first = at == t;
+                text.push_str(row);
+                text.push('\n');
+            }
+        }
+        std::fs::write(&path, text).map_err(io)?;
+        let file = std::fs::OpenOptions::new().append(true).open(&path).map_err(io)?;
+        println!("tank history: {} (SPEC-LIT 20.14)", path.display());
+        Ok(Self { file, path, skip_first })
+    }
+
+    fn row(&mut self, gpu: &Gpu, vof: &mut Vof<'_>, motion: Option<&TankMotion>, t: Scalar) -> Result<()> {
+        if std::mem::take(&mut self.skip_first) {
+            return Ok(());
+        }
+        let m = vof.tank_measure(gpu)?;
+        let pose = motion.map_or(Pose::default(), |mo| mo.pose(f64::from(t)));
+        let geff = vof.motion().map_or(to_dvec3(vof.gravity()), |s| s.g_eff);
+        let q = pose.q;
+        let mut v = vec![q[0], q[1], q[2], q[3].to_degrees(), q[4].to_degrees(), q[5].to_degrees()];
+        v.extend([geff.x, geff.y, geff.z, m.liquid_volume, m.centroid.x, m.centroid.y, m.centroid.z]);
+        v.push(m.interface_area);
+        v.extend(m.liquid_mass_rate);
+        // The shortest text that reads back as the same number.
+        let mut line = format!("{t}");
+        for x in v {
+            line.push_str(&format!(",{x:e}"));
+        }
+        line.push('\n');
+        self.file
+            .write_all(line.as_bytes())
+            .map_err(|source| Error::Io { path: self.path.display().to_string(), source })
+    }
 }
 
 /// Everything one restart interval needs: `alpha`, `U`, `p_rgh` and `phi`,
@@ -3537,5 +3666,180 @@ mod vof_tests {
     #[test]
     fn the_thinc_twin_writes_the_same_bytes() {
         twin_gate(Group::G7);
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.14 (SLO-01): the moving tank
+    // ----------------------------------------------------------------------
+
+    const MOTION: &str = "centre (0.125 0.01 0);\nrampTime 0.003;\n\
+        translation { x ( { amplitude 0.002; period 0.02; phase 30; } ); }\n\
+        rotation { z ( { amplitude 4; period 0.03; phase 20; } ); }\n";
+
+    fn moving_dam_break(tag: &str, motion: &str) -> PathBuf {
+        let case = dam_break(tag);
+        std::fs::write(case.join("constant").join("tankMotionDict"), motion).expect("write");
+        case
+    }
+
+    fn history(case: &Path) -> Option<String> {
+        std::fs::read_to_string(case.join("tankHistory.csv")).ok()
+    }
+
+    /// Every entry of the motion reaches the fields, a table included, and
+    /// the file has the stated columns, one row per step, and the motion the
+    /// case states.
+    #[test]
+    fn each_motion_entry_moves_the_answer_and_the_history_records_it() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let fields = |case: &Path| (written(case, "alpha.water").expect("alpha"), written(case, "U").expect("U"));
+        let run = |tag: &str, motion: &str| {
+            let case = moving_dam_break(tag, motion);
+            run_with(&case, THINC_FLAGS).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            case
+        };
+        let base = run("moBase", MOTION);
+        let still = dam_break("moStill");
+        run_with(&still, THINC_FLAGS).expect("the still run");
+        assert!(history(&still).is_none(), "a run without a motion wrote a history");
+        assert_ne!(fields(&base), fields(&still), "the motion moved nothing");
+        for (tag, from, to) in [
+            ("moCentre", "0.125 0.01 0", "0.0 0.05 0"),
+            ("moRamp", "rampTime 0.003", "rampTime 0.006"),
+            ("moAmp", "amplitude 0.002", "amplitude 0.004"),
+            ("moPeriod", "period 0.02;", "period 0.05;"),
+            ("moPhase", "phase 30", "phase 90"),
+            ("moAngle", "amplitude 4", "amplitude 2"),
+            ("moRollPeriod", "period 0.03", "period 0.06"),
+            ("moRollPhase", "phase 20", "phase 70"),
+        ] {
+            assert!(MOTION.contains(from), "{tag}");
+            assert_ne!(fields(&run(tag, &MOTION.replace(from, to))), fields(&base), "{tag} moved nothing");
+        }
+        let table = dam_break("moTable");
+        std::fs::write(table.join("constant").join("tankMotionDict"), "centre (0 0 0);\ntable \"roll.csv\";\n")
+            .expect("write");
+        let rows: String = (0..9).map(|i| format!("{} 0 0 0 0 0 {}\n", 1e-3 * i as f64, (i * i) as f64)).collect();
+        std::fs::write(table.join("constant").join("roll.csv"), rows).expect("write");
+        run_with(&table, THINC_FLAGS).expect("the table run");
+        assert_ne!(fields(&table), fields(&still), "the table moved nothing");
+
+        let text = history(&base).expect("the history");
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next(),
+            Some("t,tx,ty,tz,rx,ry,rz,geffx,geffy,geffz,liquidVolume,cx,cy,cz,interfaceArea"),
+            "the columns"
+        );
+        let rows: Vec<Vec<f64>> =
+            lines.map(|l| l.split(',').map(|w| w.parse().expect("a number")).collect()).collect();
+        assert_eq!(rows.len(), 9, "the initial state and one row per step");
+        let motion = TankMotion::new(&TankMotionSpec::from_dict_text(MOTION).expect("reads"), Path::new("."))
+            .expect("harmonics");
+        for (i, r) in rows.iter().enumerate() {
+            assert_eq!(r.len(), 15, "row {i}");
+            assert!((r[0] - 5e-4 * i as f64).abs() < 1e-8, "row {i} is at t = {}", r[0]);
+            let (p, f) = (motion.pose(r[0]), motion.frame(r[0], ofgpu::DVec3::new(0.0, -9.81, 0.0)));
+            let want = [p.q[0], p.q[1], p.q[2], 0.0, 0.0, p.q[5].to_degrees(), f.g_eff.x, f.g_eff.y, f.g_eff.z];
+            for (k, w) in want.iter().enumerate() {
+                assert!((r[k + 1] - w).abs() <= 1e-5 * w.abs().max(1e-3), "row {i} column {}: {} {w}", k + 1, r[k + 1]);
+            }
+            assert!(r[10] > 0.0 && r[14] > 0.0 && (0.0..0.25).contains(&r[11]) && (0.0..0.15).contains(&r[12]));
+        }
+        assert!(rows[0][11] != rows[8][11], "the centroid stood still");
+    }
+
+    /// `-tankHistory` writes the file for a tank at rest and moves no field;
+    /// `-noWrite` writes none; phase change adds its column.
+    #[test]
+    fn the_tank_history_flag_writes_the_file_alone() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let with_flag = |flag: &'static str| {
+            let mut f = THINC_FLAGS.to_vec();
+            f.push(flag);
+            f
+        };
+        let (a, b) = (dam_break("thiPlain"), dam_break("thiFlag"));
+        run_with(&a, THINC_FLAGS).expect("plain");
+        run_with(&b, &with_flag("-tankHistory")).expect("with the flag");
+        let (x, y) = (time_dir_bytes(&a), time_dir_bytes(&b));
+        assert!(!x.is_empty() && first_difference(&x, &y).is_none(), "{:?}", first_difference(&x, &y));
+        assert!(history(&a).is_none());
+        let text = history(&b).expect("the history");
+        assert_eq!(text.lines().count(), 10);
+        let second = text.lines().nth(2).expect("a row");
+        assert!(second.contains(",0e0,0e0,0e0,0e0,0e0,0e0,0e0,-9.8"), "{second}");
+
+        let quiet = moving_dam_break("thiQuiet", MOTION);
+        run_with(&quiet, &with_flag("-noWrite")).expect("-noWrite");
+        assert!(history(&quiet).is_none(), "-noWrite wrote a history");
+
+        let dir = scratch_dir("thiKunz");
+        let mut v: Value = serde_json::from_str(&json_text(Group::G4c)).expect("plain JSON");
+        v["vof"]["motion"] = json!({ "translation": { "x": [ { "amplitude": 0.001, "period": 0.02 } ] } });
+        run_with(&json_case(&dir, &v.to_string()), THINC_FLAGS).expect("cavitation in a moving tank");
+        let text = history(&dir.join("case_jsonc")).expect("the history");
+        assert!(text.lines().next().is_some_and(|l| l.ends_with(",interfaceArea,liquidMassRate")), "{text}");
+        assert!(text.lines().skip(1).all(|l| l.split(',').count() == 16), "{text}");
+    }
+
+    /// A run resumed half way writes the straight run's fields and history.
+    #[test]
+    fn a_moving_tank_restarts_with_the_same_history() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let straight = moving_dam_break("moS", MOTION);
+        run_with(&straight, THINC_FLAGS).expect("the straight run");
+        let resumed = moving_dam_break("moR", MOTION);
+        // One step past the checkpoint: its row is the one to drop.
+        run_with(&resumed, &["-endTime", "0.0025", "-deltaT", "0.0005", "-reportEvery", "1000", "-restartWrite", "4"])
+            .expect("the first part");
+        assert_eq!(history(&resumed).expect("a history").lines().count(), 7);
+        let mcr = resumed.join("restart.mcr").to_string_lossy().to_string();
+        let mut flags = THINC_FLAGS.to_vec();
+        flags.extend(["-restartFrom", mcr.as_str()]);
+        run_with(&resumed, &flags).expect("the second part");
+        for f in ["alpha.water", "U", "p_rgh"] {
+            assert!(written(&straight, f).is_some() && written(&straight, f) == written(&resumed, f), "{f} differs");
+        }
+        assert_eq!(history(&straight), history(&resumed), "the histories differ");
+
+        let p = resumed.join("tankHistory.csv");
+        std::fs::write(&p, "t,x\n0,1\n").expect("write");
+        let e = run_with(&resumed, &flags).expect_err("another file").to_string();
+        assert!(e.contains("tankHistory.csv") && e.contains("SPEC-LIT 20.14"), "{e}");
+    }
+
+    /// What the mesh or the table cannot carry is refused before a step.
+    #[test]
+    fn a_motion_the_run_cannot_honour_is_refused_before_a_step() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let refused = |tag: &str, motion: &str, wanted: &[&str]| {
+            let case = moving_dam_break(tag, motion);
+            std::fs::write(case.join("constant").join("m.csv"), "0 0 0 0 0 0 0\n1e-3 0 0 0 0 0 1\n2e-3 0 0 0 0 0 0\n3e-3 0 0 0 0 0 1\n")
+                .expect("write");
+            let e = run_with(&case, THINC_FLAGS).err().unwrap_or_else(|| panic!("{tag} ran")).to_string();
+            for w in wanted {
+                assert!(e.contains(w), "{tag}: {e} does not name {w}");
+            }
+            assert!(history(&case).is_none() && time_dir_bytes(&case).is_empty(), "{tag} wrote something");
+        };
+        refused("moZ", "translation { z ( { amplitude 1; period 1; } ); }", &["translation.z", "empty"]);
+        refused("moX", "centre (0 0 0); rotation { x ( { amplitude 1; period 1; } ); }", &["rotation.x", "empty"]);
+        refused("moT", "centre (0 0 0); table m.csv;", &["m.csv", "0 s to 0.003 s", "endTime 0.004"]);
+        refused("moK", "centre (0 0 0); tabel m.csv;", &["tabel", "tankMotionDict"]);
+    }
+
+    /// T-J8: the JSONC motion and its dictionary twin, byte for byte.
+    #[test]
+    fn the_moving_tank_twin_writes_the_same_bytes() {
+        twin_gate(Group::G8);
     }
 }

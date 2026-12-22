@@ -17,7 +17,8 @@
 //! [`vof_ras`], [`vof_phase_change`] and [`vof_fields`] are the twins of
 //! `VofProperties::from_case`, `VofControls::from_case`,
 //! `VofThermal::from_case`, `VofRas::from_case`,
-//! `PhaseChangeModel::from_case` and the `0/` reads. Every number is one
+//! `PhaseChangeModel::from_case` and the `0/` reads, and [`vof_motion`] of
+//! `TankMotionSpec::from_case` (§20.14). Every number is one
 //! `as Scalar` of the parsed f64, and a derived one is computed in `Scalar`
 //! in the dictionary reader's order, so the same decimal text gives the same
 //! `Scalar` on both routes and in both builds.
@@ -48,6 +49,7 @@ use crate::io::fields::{RawScalarField, RawVectorField};
 use crate::io::polymesh::PolyMeshRaw;
 use crate::io::regex::Regex;
 use crate::marangoni::MarangoniModel;
+use crate::tank_motion::{JsonTankMotion, TankMotionSpec};
 use crate::mesh::HostMesh;
 use crate::timescheme::DdtScheme;
 use crate::vof::{PhaseChangeModel, VofControls, VofProperties, VofRas, VofThermal, VOF_RAS_MODELS};
@@ -85,6 +87,9 @@ pub struct JsonVof {
     /// the liquid.
     #[serde(rename = "phaseChange", default, skip_serializing_if = "Option::is_none")]
     pub phase_change: Option<JsonPhaseChange>,
+    /// The tank's motion (SPEC-LIT 20.14); absent, the tank stands still.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<JsonTankMotion>,
 }
 
 /// One phase of the `vof` block: exactly one of `mu` and `nu`; `cp` and
@@ -234,6 +239,8 @@ pub struct LoweredVof {
     /// `Some` only for a non-zero `dSigmaDT`.
     pub marangoni: Option<MarangoniModel>,
     pub phase_change: Option<PhaseChangeModel>,
+    /// SPEC-LIT 20.14: the tank's motion, its table not yet read.
+    pub motion: Option<TankMotionSpec>,
     /// SPEC-LIT 20.13: the THINC spelling of `numerics.div`'s alpha entry,
     /// which [`lower_for_vof`] reads - the block does not hold it.
     pub thinc: Option<ThincControls>,
@@ -303,6 +310,7 @@ impl JsonVof {
             max_alpha_sub_cycles: alpha.and_then(|a| a.max_alpha_sub_cycles),
             marangoni: self.marangoni.as_ref().map(|m| m.lower(sigma, initial_t)).transpose()?.flatten(),
             phase_change: self.phase_change.as_ref().map(|p| p.lower(&self.phases, &props)).transpose()?,
+            motion: self.motion.as_ref().map(|m| m.lower("vof.motion")).transpose()?,
             thinc: None,
         })
     }
@@ -1164,6 +1172,11 @@ pub fn vof_thinc(l: &LoweredCase) -> Result<Option<ThincControls>> {
     Ok(block(l)?.thinc)
 }
 
+/// `vof.motion` (SPEC-LIT 20.14), the twin of `TankMotionSpec::from_case`.
+pub fn vof_motion(l: &LoweredCase) -> Result<Option<TankMotionSpec>> {
+    Ok(block(l)?.motion.clone())
+}
+
 /// The raw polyMesh of the case, for the SAME `build_host_mesh` the
 /// dictionary route calls: [`LoweredCase::build_raw_mesh`], and on a wedge
 /// (whose builder names its own patches) under the case's boundary names, as
@@ -1268,11 +1281,24 @@ pub mod twin {
         G6,
         /// THINC, with no compression coefficient on either side.
         G7,
+        /// A tank that sways and rolls (SPEC-LIT 20.14).
+        G8,
     }
 
     impl Group {
-        pub const ALL: [Self; 10] =
-            [Self::G1, Self::G1b, Self::G2, Self::G2w, Self::G3, Self::G4c, Self::G4L, Self::G5, Self::G6, Self::G7];
+        pub const ALL: [Self; 11] = [
+            Self::G1,
+            Self::G1b,
+            Self::G2,
+            Self::G2w,
+            Self::G3,
+            Self::G4c,
+            Self::G4L,
+            Self::G5,
+            Self::G6,
+            Self::G7,
+            Self::G8,
+        ];
 
         fn energy(self) -> bool {
             matches!(self, Self::G3 | Self::G4L)
@@ -1310,6 +1336,12 @@ pub mod twin {
             Group::G4L => {
                 ",\n    \"phaseChange\": { \"model\": \"Lee\", \"TSat\": 350, \"latentHeat\": 1e5, \"rEvap\": 1e-4, \
                  \"rCond\": 1e-4 }"
+            }
+            Group::G8 => {
+                ",\n    \"motion\": { \"centre\": [0.125, 0.01, 0], \"rampTime\": 0.002, \
+                 \"translation\": { \"x\": [ { \"amplitude\": 0.0001, \"period\": 0.02, \"phase\": 90 } ] }, \
+                 \"rotation\": { \"z\": [ { \"amplitude\": 3, \"period\": 0.2 }, { \"amplitude\": 1, \
+                 \"period\": 0.15 } ] } }"
             }
             _ => "",
         };
@@ -1536,6 +1568,16 @@ pub mod twin {
                 edit(sol, "    cAlpha          0.8;\n", "")?;
                 edit(sch, rho_u, &format!("{rho_u}\n    div(phi,alpha.water) Gauss THINC 2;"))?;
             }
+            Group::G8 => {
+                let p = dir.join(crate::tank_motion::TANK_MOTION_DICT);
+                std::fs::write(
+                    &p,
+                    "centre (0.125 0.01 0);\nrampTime 0.002;\ntranslation\n{\n    x ( { amplitude 0.0001; period \
+                     0.02; phase 90; } );\n}\nrotation\n{\n    z ( { amplitude 3; period 0.2; } { amplitude 1; \
+                     period 0.15; } );\n}\n",
+                )
+                .path(&p)?;
+            }
             Group::G1b => edit(cd, "deltaT          0.0005;", "deltaT          0.0005;\nadjustTimeStep  yes;\nmaxCo           0.5;")?,
             Group::G3 => append("dSigmaDT -5e-4;\nT0 350;\n")?,
             Group::G4c => append(
@@ -1625,6 +1667,7 @@ mod tests {
         put_ras(&mut s, &vof_ras(&l, &props, &ctrl)?);
         s.insert("phase_change", format!("{:?}", vof_phase_change(&l)?));
         s.insert("thinc", format!("{:?}", vof_thinc(&l)?));
+        s.insert("motion", format!("{:?}", vof_motion(&l)?));
         let f = vof_fields(&l, &hm)?;
         s.insert("alpha", format!("{:?}", f.alpha));
         s.insert("U", format!("{:?}", f.u));
@@ -1656,6 +1699,7 @@ mod tests {
         put_ras(&mut s, &ras);
         s.insert("phase_change", format!("{:?}", PhaseChangeModel::from_case(dir, &props)?));
         s.insert("thinc", format!("{:?}", ThincControls::from_case(dir, &names[0])?));
+        s.insert("motion", format!("{:?}", TankMotionSpec::from_case(dir)?));
         let scalar = |name: &str| read_scalar_field(&start.join(name), n);
         s.insert("alpha", format!("{:?}", scalar(&format!("alpha.{}", names[0]))?));
         s.insert("U", format!("{:?}", read_vector_field(&start.join("U"), n)?));
@@ -1870,6 +1914,17 @@ mod tests {
             ("vof.phaseChange.latentHeat", one(G4L, "/vof/phaseChange/latentHeat", json!(2e5), Moves("phase_change", "latent_heat"))),
             ("vof.phaseChange.rEvap", one(G4L, "/vof/phaseChange/rEvap", json!(2e-4), Moves("phase_change", "r_evap"))),
             ("vof.phaseChange.rCond", one(G4L, "/vof/phaseChange/rCond", json!(2e-4), Moves("phase_change", "r_cond"))),
+            ("vof.motion.centre", vec![
+                (G8, vec![("/vof/motion/centre", json!([0, 0, 0]))], Moves("motion", "centre")),
+                (G8, vec![("/vof/motion/centre", Value::Null)], Refused("vof.motion.centre")),
+            ]),
+            ("vof.motion.rampTime", one(G8, "/vof/motion/rampTime", json!(0.5), Moves("motion", "ramp_time"))),
+            ("vof.motion.translation", one(G8, "/vof/motion/translation/x/0/amplitude", json!(0.0002), Moves("motion", "dofs"))),
+            ("vof.motion.rotation", one(G8, "/vof/motion/rotation/z/1/period", json!(0.05), Moves("motion", "dofs"))),
+            ("vof.motion.table", vec![
+                (G1, vec![("/vof/motion", json!({ "centre": [0, 0, 0], "table": "motion.csv" }))], Moves("motion", "")),
+                (G8, vec![("/vof/motion/table", json!("motion.csv"))], Refused("vof.motion.table")),
+            ]),
             ("turbulence.kind", one(G2, "/turbulence/kind", json!("LES"), NotedAs("ras", "None"))),
             ("turbulence.model", vec![
                 (G2, vec![("/turbulence", sst())], Moves("ras", "selection")),
@@ -2111,8 +2166,10 @@ mod tests {
                     Err(e) => {
                         let e = e.to_string();
                         // `config`'s own texts carry no double space.
-                        let bad = !e.contains(k) || !e.contains(SECTION);
-                        bad.then(|| format!("{what}: does not name {k} and {SECTION}: {e}"))
+                        // The motion's keys are refused by its own section.
+                        let section = if k.starts_with("vof.motion") { "20.14" } else { SECTION };
+                        let bad = !e.contains(k) || !e.contains(section);
+                        bad.then(|| format!("{what}: does not name {k} and {section}: {e}"))
                     }
                 };
                 let base = snapshot(&base).unwrap_or_else(|e| panic!("{g:?}: {e}"));
@@ -2253,6 +2310,7 @@ mod tests {
                 || name.ends_with(".cht.jsonc")
                 || name.ends_with(".dc.jsonc")
                 || name == "damBreak.jsonc"
+                || name == "sloshingTank.jsonc"
             {
                 continue;
             }
@@ -2303,6 +2361,28 @@ mod tests {
         let gen = read_scalar_field(&dir.join("0").join("alpha.water"), hm.n_cells).expect("0/alpha.water");
         assert_eq!(f.alpha, gen, "the water column");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SPEC-LIT 20.14: the shipped sloshing tank lowers strictly, its motion
+    /// fits its mesh, and its roll is within 5 % of the first natural period.
+    #[test]
+    fn the_shipped_sloshing_tank_lowers_and_builds() {
+        use crate::tank_motion::{MotionSource, TankMotion};
+        let _g = permissive_test_guard();
+        set_permissive(false);
+        let case = crate::io::case_json::read_case_jsonc(&cases_dir().join("sloshingTank.jsonc")).expect("reads");
+        let l = lower_for_vof(&case).expect("lowers");
+        let ctrl = vof_controls(&l).expect("controls");
+        assert!(ctrl.adjust_time_step && vof_properties(&l).is_ok());
+        let hm = build_host_mesh(&vof_raw_mesh(&l).expect("mesh")).expect("host mesh");
+        let alpha = vof_fields(&l, &hm).expect("fields");
+        assert!(alpha.region_cells.iter().all(|n| *n > 0));
+        let spec = vof_motion(&l).expect("the block").expect("a motion");
+        TankMotion::new(&spec, &cases_dir()).and_then(|m| m.check_mesh(&hm)).expect("the mesh carries it");
+        let MotionSource::Harmonics { dofs, .. } = &spec.source else { panic!("harmonics") };
+        let k = std::f64::consts::PI / 1.0;
+        let natural = 2.0 * std::f64::consts::PI / (9.81 * k * (k * 0.5_f64).tanh()).sqrt();
+        assert!((dofs[5][0].period / natural - 1.0).abs() < 0.05, "{} against {natural}", dofs[5][0].period);
     }
 
     /// The raw mesh of a wedge case carries the case's own patch names, as

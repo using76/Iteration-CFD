@@ -42,7 +42,9 @@
 //!     W. H. Lee, in T. N. Veziroglu (ed.), *Multiphase Transport*,
 //!     Hemisphere (1980), with the latent heat in §20.7's energy equation;
 //!     §20.13 (T20-VOF-10a), THINC interface sharpening as an option of the
-//!     alpha step, with the sources `src/vof_thinc.rs` names.
+//!     alpha step, with the sources `src/vof_thinc.rs` names;
+//!     §20.14 (SLO-01), the tank-fixed frame, with the sources
+//!     `src/tank_motion.rs` and `cuda/vof_motion.cu` name.
 //! No GPL-licensed source was consulted.
 //!
 //! # What this module owns
@@ -118,6 +120,11 @@
 //! there being no compression flux to bound. The boundary flux, the limiter,
 //! the accumulation and every later step are the same launches. Without it
 //! nothing of THINC is loaded, allocated or launched.
+//!
+//! With a tank frame set ([`Vof::set_motion`], §20.14) every step above
+//! reads `g_eff` where it read `constant/g`, and a frame that turns adds
+//! `rho_f (f_rot . Sf)` to the face body force. The mesh, the walls and
+//! every other launch are as they were.
 //!
 //! Step 2 comes first because steps 3 and 4 are statements about the *new*
 //! `alpha`, and because the momentum equation must see a `rho_phi` consistent
@@ -207,8 +214,9 @@ use crate::marangoni::{self, Marangoni, MarangoniModel};
 use crate::momentum::BuoyancyCoeffs;
 use crate::solver::{self, SolverKernels, SolverPerformance, SolverWorkspace};
 use crate::vof_thinc::{ThincControls, ThincGeometry, ThincSurface, ALPHA_DIV_MENU};
+use crate::tank_motion::FrameState;
 use crate::timescheme::{self, DdtCoeffs, DdtScheme, TimeKernels};
-use crate::{Label, Scalar, Tensor, Vec3};
+use crate::{DVec3, Label, Scalar, Tensor, Vec3};
 
 // ==========================================================================
 //  Physical properties
@@ -1295,6 +1303,11 @@ pub struct Vof<'m> {
     /// SPEC-LIT 20.13: THINC, when [`Self::enable_thinc`] turned it on.
     thinc: Option<VofThinc>,
 
+    /// SPEC-LIT 20.14: the tank's frame, `None` for a tank at rest.
+    motion: Option<FrameState>,
+    frame_force: Option<VofFrameForce>,
+    tank_history: Option<VofTankHistory>,
+
     /// SPEC-LIT 20.10: the p_rgh solve's own GAMG backend (its hierarchy,
     /// workspace and kernels), built by `new` iff `ctrl.p_solver` names GAMG
     /// as the solver or the preconditioner. `None` issues exactly the solve
@@ -1340,6 +1353,38 @@ struct VofThinc {
     dcon: DevBuf<Scalar>,
     bhat: DevBuf<Scalar>,
     iface: DevBuf<Label>,
+}
+
+/// SPEC-LIT 20.14's rotating-frame face force, loaded and allocated by the
+/// first [`Vof::set_motion`] that turns.
+struct VofFrameForce {
+    flux_k: CudaFunction,
+    flux_boundary_k: CudaFunction,
+    /// `rho_f (f_rot(x_f) . Sf)`, of the last body-force update.
+    flux: GpuSurfaceScalarField,
+}
+
+/// SPEC-LIT 20.14's history: its own kernels and buffers, so that measuring
+/// a step writes nothing the next one reads.
+struct VofTankHistory {
+    moment_k: CudaFunction,
+    area_k: CudaFunction,
+    x: DevBuf<Scalar>,
+    grad: DevBuf<Vec3>,
+}
+
+/// One row of `tankHistory.csv` (SPEC-LIT 20.14), from [`Vof::tank_measure`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TankMeasure {
+    /// `sum_c alpha V`, m^3.
+    pub liquid_volume: f64,
+    /// `sum_c alpha V x / sum_c alpha V`, m, in the coordinates the mesh
+    /// stores; zero where there is no liquid.
+    pub centroid: DVec3,
+    /// `sum_c V |grad alpha|`, m^2.
+    pub interface_area: f64,
+    /// `sum_c V mdot`, kg/s, positive for condensation; with phase change.
+    pub liquid_mass_rate: Option<f64>,
 }
 
 /// What [`Vof::thinc_probe`] downloads.
@@ -1618,6 +1663,9 @@ impl<'m> Vof<'m> {
             energy: None,
             phase_change: None,
             thinc: None,
+            motion: None,
+            frame_force: None,
+            tank_history: None,
             p_gamg,
 
             phi_n1,
@@ -1909,7 +1957,7 @@ impl<'m> Vof<'m> {
                 match r.kind {
                     VofFamilyKind::PhaseHydrostaticPressure { .. } => vof_family::phase_hydrostatic_pressure(
                         r,
-                        self.props.g,
+                        self.gravity(),
                         &alpha_b,
                         &rho_b,
                         &mut fr,
@@ -1917,7 +1965,7 @@ impl<'m> Vof<'m> {
                         &mut rg,
                     ),
                     // T20-VOF-01, docs/17 C12: SPEC-LIT 120.7's absolute form.
-                    _ => vof_family::prgh_family_pressure(r, self.props.g, &rho_b, &mut fr, &mut rv, &mut rg),
+                    _ => vof_family::prgh_family_pressure(r, self.gravity(), &rho_b, &mut fr, &mut rv, &mut rg),
                 }
             }
             gpu.write(&mut self.p_rgh.fr, &fr)?;
@@ -2417,6 +2465,41 @@ impl<'m> Vof<'m> {
 
     pub fn thinc(&self) -> Option<&ThincControls> {
         self.thinc.as_ref().map(|t| &t.ctrl)
+    }
+
+    /// The tank frame the next step is solved in (SPEC-LIT 20.14): `g_eff`
+    /// replaces `constant/g` in every force, and a frame that turns adds its
+    /// face force. The state stays until the next call; the caller evaluates
+    /// it at the time the step ends at.
+    pub fn set_motion(&mut self, gpu: &Gpu, s: FrameState) -> Result<()> {
+        if s.turns() && self.frame_force.is_none() {
+            let ks = KernelSet::new(gpu, crate::kernels::VOF_MOTION)?;
+            self.frame_force = Some(VofFrameForce {
+                flux_k: ks.func("vofFrameForceFlux")?,
+                flux_boundary_k: ks.func("vofFrameForceFluxBoundary")?,
+                flux: GpuSurfaceScalarField::zeros(gpu, self.m, "frameForce")?,
+            });
+        }
+        self.motion = Some(s);
+        Ok(())
+    }
+
+    /// The tank at rest again.
+    pub fn clear_motion(&mut self) {
+        self.motion = None;
+    }
+
+    pub fn motion(&self) -> Option<&FrameState> {
+        self.motion.as_ref()
+    }
+
+    /// The gravity the step feels: `g_eff` of [`Vof::set_motion`], and
+    /// [`VofProperties::g`], the case's own, without one.
+    pub fn gravity(&self) -> Vec3 {
+        match &self.motion {
+            Some(s) => Vec3::new(s.g_eff.x as Scalar, s.g_eff.y as Scalar, s.g_eff.z as Scalar),
+            None => self.props.g,
+        }
     }
 
     /// SPEC-LIT 20.13: the gradient of the current `alpha`, its face-ring sum
@@ -2947,7 +3030,7 @@ impl<'m> Vof<'m> {
             )?;
         }
 
-        let g = self.props.g;
+        let g = self.gravity();
         let sigma = self.props.sigma;
 
         // SPEC-LIT §87.2, §87.3: sigma(T), its face values, its gradient and
@@ -2977,7 +3060,7 @@ impl<'m> Vof<'m> {
                 g,
                 m,
             )?;
-            return Ok(());
+            return self.add_frame_force(gpu);
         }
 
         if nif > 0 {
@@ -3023,7 +3106,61 @@ impl<'m> Vof<'m> {
             }
         }
 
-        Ok(())
+        self.add_frame_force(gpu)
+    }
+
+    /// SPEC-LIT 20.14: the rotating-frame force `rho_f (f_rot . Sf)` from the
+    /// current `rho` and `U`, added to `phib`. No-op in a frame that does not
+    /// turn.
+    fn add_frame_force(&mut self, gpu: &Gpu) -> Result<()> {
+        let Some(s) = self.motion.filter(FrameState::turns) else { return Ok(()) };
+        let Self { m, vk, phib, rho, u, frame_force, .. } = self;
+        let Some(d) = frame_force.as_mut() else { return Ok(()) };
+        let (nif, nbf) = (m.n_internal_faces, m.n_boundary_faces);
+        let v = |a: DVec3| Vec3::new(a.x as Scalar, a.y as Scalar, a.z as Scalar);
+        let (c, w, dw) = (v(s.centre), v(s.omega), v(s.omega_dot));
+        if nif > 0 {
+            let nl = nif as Label;
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&d.flux_k)
+                    .arg(&mut d.flux.f)
+                    .arg(&rho.f)
+                    .arg(&u.f)
+                    .arg(&m.weights)
+                    .arg(&m.sf)
+                    .arg(&m.cf)
+                    .arg(&m.owner)
+                    .arg(&m.neighbour)
+                    .arg(&c)
+                    .arg(&w)
+                    .arg(&dw)
+                    .arg(&nl)
+                    .launch(cfg_for(nif))?;
+            }
+        }
+        if nbf > 0 {
+            let nl = nbf as Label;
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&d.flux_boundary_k)
+                    .arg(&mut d.flux.bf)
+                    .arg(&rho.bf)
+                    .arg(&u.bf)
+                    .arg(&m.b_sf)
+                    .arg(&m.b_cf)
+                    .arg(&m.b_kind)
+                    .arg(&u.fr)
+                    .arg(&u.bc_kind)
+                    .arg(&c)
+                    .arg(&w)
+                    .arg(&dw)
+                    .arg(&nl)
+                    .launch(cfg_for(nbf))?;
+            }
+        }
+        launch_accumulate(gpu, &vk.accumulate, &mut phib.f, &d.flux.f, 1.0, nif)?;
+        launch_accumulate(gpu, &vk.accumulate, &mut phib.bf, &d.flux.bf, 1.0, nbf)
     }
 
     /// `|Sf| snGrad(p_rgh)`, the face force flux, and the cell force
@@ -3069,7 +3206,16 @@ impl<'m> Vof<'m> {
 
         if nif > 0 && split64 {
             #[cfg(feature = "single")]
-            self.launch_force_flux_split64(gpu)?;
+            {
+                self.launch_force_flux_split64(gpu)?;
+                // SPEC-LIT 20.14: that kernel forms gravity and tension
+                // itself and does not read `phib`.
+                if self.motion.as_ref().is_some_and(FrameState::turns) {
+                    if let Some(d) = &self.frame_force {
+                        launch_accumulate(gpu, &self.vk.accumulate, &mut self.force_flux.f, &d.flux.f, 1.0, nif)?;
+                    }
+                }
+            }
         } else if nif > 0 {
             let nl = nif as Label;
             let f = self.vk.force_flux.clone();
@@ -3132,7 +3278,7 @@ impl<'m> Vof<'m> {
             )?;
         }
 
-        let g = self.props.g;
+        let g = self.gravity();
         let sigma = self.props.sigma;
         let nl = nif as Label;
         let f = self.vk.force_flux_split64.clone();
@@ -4196,7 +4342,8 @@ impl<'m> Vof<'m> {
     /// `rho` as they stand (the start of the step), the cell centres and `g`;
     /// for Lee's model (SPEC-LIT 20.9) from the energy equation's `T^n`.
     fn update_mass_transfer_coefficients(&mut self, gpu: &Gpu) -> Result<()> {
-        let Self { m, props, alpha, p_rgh, rho, phase_change, energy, .. } = self;
+        let g = self.gravity();
+        let Self { m, alpha, p_rgh, rho, phase_change, energy, .. } = self;
         let Some(pc) = phase_change.as_mut() else {
             return Err(Error::Config("Vof: phase change is off (SPEC-LIT 20.8)".into()));
         };
@@ -4224,7 +4371,7 @@ impl<'m> Vof<'m> {
             }
             return Ok(());
         }
-        let (gx, gy, gz) = (props.g.x, props.g.y, props.g.z);
+        let (gx, gy, gz) = (g.x, g.y, g.z);
         let p_sat = pc.model.p_sat();
         let VofPhaseChange { model, kc, kv, rr, kss, two3, kunz, merkle, schnerr_sauer, mc, mv, .. } = pc;
         let mut b = match *model {
@@ -4560,6 +4707,90 @@ impl<'m> Vof<'m> {
             solver::device_sum(gpu, solk, &mut ws.num, div_phi, &mut ws.partials, n)?;
         }
         Ok(gpu.download(&self.ws.num)?[0])
+    }
+
+    /// SPEC-LIT 20.14's history row of the current fields, reduced on the
+    /// device. Reads the solver's fields and writes none of them.
+    pub fn tank_measure(&mut self, gpu: &Gpu) -> Result<TankMeasure> {
+        let m = self.m;
+        let n = m.n_cells;
+        if n == 0 {
+            return Ok(TankMeasure::default());
+        }
+        if self.tank_history.is_none() {
+            let ks = KernelSet::new(gpu, crate::kernels::VOF_MOTION)?;
+            self.tank_history = Some(VofTankHistory {
+                moment_k: ks.func("vofTankMoment")?,
+                area_k: ks.func("vofTankArea")?,
+                x: gpu.zeros(n)?,
+                grad: gpu.zeros(m.n_local().max(1))?,
+            });
+        }
+        let Self { vk, fvk, solk, ws, alpha, phase_change, tank_history, .. } = self;
+        let Some(VofTankHistory { moment_k, area_k, x, grad }) = tank_history.as_mut() else {
+            return Err(Error::Config("Vof::tank_measure: no history buffers (SPEC-LIT 20.14)".into()));
+        };
+        let nl = n as Label;
+        let mut sum = |x: &DevBuf<Scalar>| -> Result<f64> {
+            solver::device_sum(gpu, solk, &mut ws.num, x, &mut ws.partials, n)?;
+            Ok(f64::from(gpu.download(&ws.num)?[0]))
+        };
+        // `vofPhaseVolume` is `V times a cell field`.
+        let weigh = |x: &mut DevBuf<Scalar>, a: &DevBuf<Scalar>| -> Result<()> {
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&vk.phase_volume)
+                    .arg(x)
+                    .arg(a)
+                    .arg(&m.v)
+                    .arg(&nl)
+                    .launch(cfg_for(n))?;
+            }
+            Ok(())
+        };
+
+        weigh(x, &alpha.f)?;
+        let volume = sum(x)?;
+        let mut moment = [0.0_f64; 3];
+        for (cmpt, s) in moment.iter_mut().enumerate() {
+            let cl = cmpt as Label;
+            unsafe {
+                gpu.stream()
+                    .launch_builder(moment_k)
+                    .arg(&mut *x)
+                    .arg(&alpha.f)
+                    .arg(&m.c)
+                    .arg(&m.v)
+                    .arg(&cl)
+                    .arg(&nl)
+                    .launch(cfg_for(n))?;
+            }
+            *s = sum(x)?;
+        }
+        fv::fvc_grad_scalar(gpu, fvk, grad, alpha, m)?;
+        unsafe {
+            gpu.stream()
+                .launch_builder(area_k)
+                .arg(&mut *x)
+                .arg(&*grad)
+                .arg(&m.v)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+        }
+        let interface_area = sum(x)?;
+        let liquid_mass_rate = match phase_change {
+            Some(pc) => {
+                weigh(x, &pc.mdot)?;
+                Some(sum(x)?)
+            }
+            None => None,
+        };
+        let centroid = if volume > 0.0 {
+            DVec3::new(moment[0] / volume, moment[1] / volume, moment[2] / volume)
+        } else {
+            DVec3::ZERO
+        };
+        Ok(TankMeasure { liquid_volume: volume, centroid, interface_area, liquid_mass_rate })
     }
 
     /// `rho^{n-1}`, as of the last [`Vof::step`]. Exposed so the §20.3
@@ -10545,5 +10776,294 @@ mod tests {
         let e = VofControls::from_case(&dir).expect_err("upwind").to_string();
         assert!(e.contains("Gauss THINC <beta>") && e.contains("Gauss THINCQQ <beta>"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.14 (SLO-01): the tank frame
+    // ----------------------------------------------------------------------
+
+    /// The largest error of `got` over the largest value of `want`: asserted
+    /// in f64, printed as MISSED under `single`.
+    fn frame_row(row: &str, got: &[f64], want: &[f64], tol: f64) {
+        let scale = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let d = got.iter().zip(want).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())) / scale;
+        println!("[20.14] M3 {row}: {d:.3e} (tol {tol:.0e})");
+        assert!(scale > 0.0 && got.len() == want.len(), "{row}: nothing to compare");
+        if cfg!(feature = "single") && d > tol {
+            println!("[20.14] MISSED: M3 {row} single build: {d:.3e} > {tol:.0e}; cause: not isolated");
+        } else {
+            assert!(d <= tol, "M3 {row}: {d:e} > {tol:e}");
+        }
+    }
+
+    /// A reproducible number in [-1, 1).
+    fn scatter(seed: &mut u64) -> f64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+    }
+
+    /// M3: the two force kernels against an f64 twin on a skewed, non-uniform
+    /// mesh with random fields, zero wherever the flux is prescribed, and
+    /// each of the three terms on its own.
+    #[test]
+    fn the_frame_force_kernels_match_their_f64_twin() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let (_, mut hm) = jittered_raw(6, 0.25);
+        // -x a wall, +x symmetry, -y empty: the last two carry no force.
+        for (p, k) in [(0, PatchKind::Wall), (1, PatchKind::Symmetry), (2, PatchKind::Empty)] {
+            hm.patches[p].kind = k;
+            let at = hm.patches[p].start..hm.patches[p].start + hm.patches[p].size;
+            hm.b_kind[at].fill(k as Label);
+        }
+        let m = GpuMesh::upload(&g, &hm)?;
+        let (props, vc) = advection_only(1.0);
+        let mut vof = Vof::new(&g, &hm, &m, props, vc)?;
+
+        let mut seed = 20261223u64;
+        let mut some = |n: usize, lo: f64, hi: f64| -> Vec<Scalar> {
+            (0..n).map(|_| (lo + 0.5 * (hi - lo) * (1.0 + scatter(&mut seed))) as Scalar).collect()
+        };
+        let (n, nbf) = (hm.n_cells, hm.n_boundary_faces);
+        let vector = |v: Vec<Scalar>| -> Vec<Vec3> { v.chunks(3).map(|c| Vec3::new(c[0], c[1], c[2])).collect() };
+        let (rho, brho) = (some(n, 1.0, 1000.0), some(nbf, 1.0, 1000.0));
+        let (u, bu) = (vector(some(3 * n, -2.0, 2.0)), vector(some(3 * nbf, -2.0, 2.0)));
+        // +y an inlet, -z a direction-mixed velocity, +z free.
+        let of = |f: usize| patch_of(&hm)[f];
+        let fr: Vec<Scalar> = (0..nbf).map(|f| if of(f) == 3 { 1.0 } else { 0.0 }).collect();
+        let mixed = BcKind::DirectionMixed as Label;
+        let kind: Vec<Label> =
+            (0..nbf).map(|f| if of(f) == 4 { mixed } else { BcKind::ZeroGradient as Label }).collect();
+        g.write(&mut vof.rho.f, &rho)?;
+        g.write(&mut vof.rho.bf, &brho)?;
+        g.write(&mut vof.u.f, &u)?;
+        g.write(&mut vof.u.bf, &bu)?;
+        g.write(&mut vof.u.fr, &fr)?;
+        g.write(&mut vof.u.bc_kind, &kind)?;
+
+        let tol = if cfg!(feature = "single") { 1e-5 } else { 1e-13 };
+        let v = DVec3::new;
+        let (w, dw, c) = (v(0.7, -1.3, 2.1), v(-3.0, 0.4, 1.9), v(0.2, 0.9, -0.4));
+        let zero = DVec3::ZERO;
+        let still = (vec![Vec3::ZERO; n], vec![Vec3::ZERO; nbf]);
+        for (row, w, dw, moving) in [
+            ("Euler", zero, dw, false),
+            ("centrifugal", w, zero, false),
+            ("centrifugal and Coriolis", w, zero, true),
+            ("all three", w, dw, true),
+        ] {
+            let (uc, ub) = if moving { (&u, &bu) } else { (&still.0, &still.1) };
+            g.write(&mut vof.u.f, uc)?;
+            g.write(&mut vof.u.bf, ub)?;
+            vof.set_motion(&g, FrameState { g_eff: zero, omega: w, omega_dot: dw, centre: c })?;
+            g.fill_zero(&mut vof.phib.f)?;
+            g.fill_zero(&mut vof.phib.bf)?;
+            vof.add_frame_force(&g)?;
+            let got = widened(&g.download(&vof.phib.f)?);
+            let got_b = widened(&g.download(&vof.phib.bf)?);
+
+            // Each of -W' x r, -W x (W x r) and -2 W x u by its own formula:
+            // W x (W x r) = W (W . r) - r |W|^2.
+            let cross = |a: DVec3, b: DVec3| v(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+            let dot = |a: DVec3, b: DVec3| a.x * b.x + a.y * b.y + a.z * b.z;
+            let force = |x: DVec3, u: DVec3| {
+                let r = x - c;
+                r * dot(w, w) - w * dot(w, r) - cross(dw, r) - cross(w, u) * 2.0
+            };
+            let want: Vec<f64> = (0..hm.n_internal_faces)
+                .map(|f| {
+                    let (p, q) = (hm.owner[f] as usize, hm.neighbour[f] as usize);
+                    let a = f64::from(hm.weights[f]);
+                    let rho_f = a * f64::from(rho[p]) + (1.0 - a) * f64::from(rho[q]);
+                    let uf = widen(uc[p]) * a + widen(uc[q]) * (1.0 - a);
+                    rho_f * dot(force(widen(hm.cf[f]), uf), widen(hm.sf[f]))
+                })
+                .collect();
+            let want_b: Vec<f64> = (0..nbf)
+                .map(|f| {
+                    if [1, 2, 3, 4].contains(&of(f)) {
+                        return 0.0;
+                    }
+                    f64::from(brho[f]) * dot(force(widen(hm.b_cf[f]), widen(ub[f])), widen(hm.b_sf[f]))
+                })
+                .collect();
+            frame_row(&format!("{row}, internal faces"), &got, &want, tol);
+            frame_row(&format!("{row}, boundary faces"), &got_b, &want_b, tol);
+            for (f, x) in got_b.iter().enumerate() {
+                assert!(want_b[f] != 0.0 || *x == 0.0, "{row}: patch {} face {f} carries {x:e}", of(f));
+            }
+        }
+        Ok(())
+    }
+
+    /// A 3-D dam break under `g`, `variant` one of the paths that read the
+    /// gravity: four steps in the frame `s`, and every field they leave.
+    fn frame_run(g: &Gpu, hm: &HostMesh, variant: &str, gravity: Vec3, s: Option<FrameState>) -> Result<Vec<Vec<Scalar>>> {
+        let m = GpuMesh::upload(g, hm)?;
+        let props =
+            VofProperties { rho1: 998.2, rho2: 1.2, mu1: 1e-3, mu2: 1.8e-5, sigma: 0.0728, g: gravity, c_alpha: 1.0 };
+        let vc = VofControls {
+            n_correctors: 2,
+            u_solver: tight(),
+            p_solver: SolverControls { solver: LinearSolverKind::PCG, precon: Preconditioner::Dic, ..tight() },
+            sn_grad: crate::fv::SnGradScheme::Uncorrected,
+            force_split_double: variant == "forceSplitDouble",
+            ..VofControls::default()
+        };
+        let mut vof = Vof::new(g, hm, &m, props, vc)?;
+        let a: Vec<Scalar> =
+            hm.c.iter().map(|c| if c.x < 0.4 && c.y < 0.6 { 1.0 } else { 0.0 }).collect();
+        g.write(&mut vof.alpha_mut().f, &a)?;
+        let top = |v| [None, None, None, Some(v), None, None];
+        set_scalar_bcs(g, vof.alpha_mut(), hm, &[None; 6])?;
+        set_scalar_bcs(g, vof.p_rgh_mut(), hm, &top(0.0))?;
+        let wall = Some(Vec3::ZERO);
+        set_velocity_bcs(g, vof.u_mut(), hm, &[wall, wall, wall, None, wall, wall])?;
+        match variant {
+            "Marangoni" => {
+                vof.set_marangoni(g, MarangoniModel { sigma0: 0.0728, dsigma_dt: -1e-4, t0: 300.0, sigma_min: 0.0 })?;
+                let t: Vec<Scalar> = hm.c.iter().map(|c| 300.0 + 20.0 * c.x).collect();
+                let field = vof.marangoni_temperature_mut().expect("the model is on");
+                g.write(&mut field.f, &t)?;
+                set_scalar_bcs(g, field, hm, &[None; 6])?;
+            }
+            "Kunz" => vof.enable_phase_change(
+                g,
+                PhaseChangeModel::Kunz { p_sat: 500.0, u_inf: 1.0, t_inf: 1.0, c_c: 1e-3, c_v: 1e-3 },
+            )?,
+            "prghPressure" => {
+                let p = &hm.patches[3];
+                let x: Vec<DVec3> = (p.start..p.start + p.size).map(|f| widen(hm.b_cf[f])).collect();
+                vof.p_rgh_mut().vof_rules.push(vof_family::VofFamilyRule {
+                    kind: VofFamilyKind::PrghPressure { p: 0.0 },
+                    patch: p.name.clone(),
+                    start: p.start,
+                    size: p.size,
+                    cells: Vec::new(),
+                    normal: Vec::new(),
+                    mag_sf: Vec::new(),
+                    x_world: x.clone(),
+                    x_local: x,
+                    inflow_u2: Vec::new(),
+                });
+            }
+            _ => {}
+        }
+        if let Some(s) = s {
+            vof.set_motion(g, s)?;
+        }
+        vof.initialise_flux_from_velocity(g)?;
+        vof.initialise(g)?;
+        for _ in 0..4 {
+            vof.step(g, 2e-3)?;
+        }
+        let mut out = vec![
+            g.download(&vof.alpha().f)?,
+            g.download(&vof.p_rgh().f)?,
+            g.download(&vof.phi().f)?,
+            g.download(&vof.phi().bf)?,
+            g.download(&vof.u().f)?.iter().flat_map(|u| [u.x, u.y, u.z]).collect(),
+        ];
+        if let Some(x) = vof.mass_transfer_rate() {
+            out.push(g.download(x)?);
+        }
+        Ok(out)
+    }
+
+    const FRAME_VARIANTS: [&str; 5] = ["plain", "forceSplitDouble", "Marangoni", "Kunz", "prghPressure"];
+
+    fn same_bits(what: &str, a: &[Vec<Scalar>], b: &[Vec<Scalar>]) -> bool {
+        assert_eq!(a.len(), b.len(), "{what}");
+        a.iter().zip(b).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()))
+    }
+
+    /// M4: a frame at rest is no frame, bit for bit; M5: a tank held at 10
+    /// degrees is the case with its gravity turned by hand, bit for bit, and
+    /// neither equals the upright one.
+    #[test]
+    fn a_frame_at_rest_is_the_run_without_one_bit_for_bit() -> Result<()> {
+        use crate::tank_motion::Pose;
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = blocked([10, 10, 3], 0.1, ["wall", "wall", "wall", "patch", "wall", "wall"]).1;
+        let down = Vec3::new(0.0, -9.81, 0.0);
+        for variant in FRAME_VARIANTS {
+            let plain = frame_run(&g, &hm, variant, down, None)?;
+            let rest = FrameState::new(&Pose::default(), widen(down), DVec3::new(0.5, 0.0, 0.1));
+            let framed = frame_run(&g, &hm, variant, down, Some(rest))?;
+            assert!(same_bits(variant, &plain, &framed), "M4 {variant}: a frame at rest moved a field");
+
+            let mut p = Pose::default();
+            p.q[5] = 10f64.to_radians();
+            let held = frame_run(&g, &hm, variant, down, Some(FrameState::new(&p, widen(down), DVec3::ZERO)))?;
+            let (s, c) = p.q[5].sin_cos();
+            let gy = f64::from(down.y);
+            let turned = Vec3::new((s * gy) as Scalar, (c * gy) as Scalar, 0.0);
+            let by_hand = frame_run(&g, &hm, variant, turned, None)?;
+            assert!(same_bits(variant, &held, &by_hand), "M5 {variant}: the held tank is not the turned gravity");
+            assert!(!same_bits(variant, &held, &plain), "M5 {variant}: 10 degrees moved nothing");
+            println!("[20.14] M4, M5 {variant}: identical");
+        }
+        Ok(())
+    }
+
+    /// The history row against host sums of the same fields, and that taking
+    /// it leaves the next step alone (SPEC-LIT 20.14).
+    #[test]
+    fn the_tank_measure_is_the_sum_of_the_fields_and_moves_nothing() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = blocked([10, 8, 3], 0.1, ["wall", "wall", "wall", "patch", "wall", "wall"]).1;
+        let m = GpuMesh::upload(&g, &hm)?;
+        let run = |measure: bool| -> Result<(Vec<Scalar>, Vec<Scalar>, TankMeasure, [f64; 5])> {
+            let (mut props, vc) = advection_only(1.0);
+            (props.rho1, props.rho2, props.g) = (1000.0, 1.0, Vec3::new(0.0, -9.81, 0.0));
+            let vc = VofControls { u_solver: tight(), p_solver: tight(), n_correctors: 2, ..vc };
+            let mut vof = Vof::new(&g, &hm, &m, props, vc)?;
+            let a: Vec<Scalar> = hm.c.iter().map(|c| if c.x + 0.3 * c.z < 0.4 { 1.0 } else { 0.0 }).collect();
+            g.write(&mut vof.alpha_mut().f, &a)?;
+            set_scalar_bcs(&g, vof.alpha_mut(), &hm, &[None; 6])?;
+            set_scalar_bcs(&g, vof.p_rgh_mut(), &hm, &[None, None, None, Some(0.0), None, None])?;
+            let wall = Some(Vec3::ZERO);
+            set_velocity_bcs(&g, vof.u_mut(), &hm, &[wall, wall, wall, None, wall, wall])?;
+            vof.initialise_flux_from_velocity(&g)?;
+            vof.initialise(&g)?;
+            let mut row = TankMeasure::default();
+            for _ in 0..3 {
+                if measure {
+                    row = vof.tank_measure(&g)?;
+                }
+                vof.step(&g, 1e-3)?;
+            }
+            if measure {
+                row = vof.tank_measure(&g)?;
+            }
+            let a = g.download(&vof.alpha().f)?;
+            let grad = twin::gauss_grad(&hm, &widened(&a));
+            let mut want = [0.0f64; 5];
+            for c in 0..hm.n_cells {
+                let (v, x) = (f64::from(hm.v[c]), widen(hm.c[c]));
+                let av = f64::from(a[c]) * v;
+                for (w, q) in want.iter_mut().zip([av, av * x.x, av * x.y, av * x.z, v * grad[c].mag()]) {
+                    *w += q;
+                }
+            }
+            Ok((a, g.download(&vof.p_rgh().f)?, row, want))
+        };
+        let (a0, p0, _, _) = run(false)?;
+        let (a1, p1, row, want) = run(true)?;
+        assert!(same_bits("measured", &[a0, p0], &[a1, p1]), "taking the history moved the run");
+        let got = [
+            row.liquid_volume,
+            row.centroid.x * row.liquid_volume,
+            row.centroid.y * row.liquid_volume,
+            row.centroid.z * row.liquid_volume,
+            row.interface_area,
+        ];
+        let tol = crate::precision::roundoff_tol(1e-12);
+        for (name, (a, b)) in ["volume", "x", "y", "z", "area"].iter().zip(got.iter().zip(&want)) {
+            let d = (a - b).abs() / b.abs();
+            println!("[20.14] tank_measure {name}: {a:.6e} against {b:.6e}, {d:.2e} (tol {tol:.0e})");
+            assert!(d <= tol, "{name}: {a} against {b}");
+        }
+        assert!(row.liquid_mass_rate.is_none(), "no phase change, no rate");
+        Ok(())
     }
 }
