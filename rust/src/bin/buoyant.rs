@@ -1434,9 +1434,11 @@ impl ModelResiduals {
         use ofgpu::models::LesModel;
         match sel.model {
             RasModel::Laminar => Self::None,
-            RasModel::KEpsilon | RasModel::LaunderSharmaKE | RasModel::RealizableKE | RasModel::RNGkEpsilon => {
-                Self::TwoEquation { dissipation: "epsilon" }
-            }
+            RasModel::KEpsilon
+            | RasModel::BuoyantKEpsilon
+            | RasModel::LaunderSharmaKE
+            | RasModel::RealizableKE
+            | RasModel::RNGkEpsilon => Self::TwoEquation { dissipation: "epsilon" },
             RasModel::KOmega
             | RasModel::KOmega2006
             | RasModel::KOmegaSST
@@ -4742,6 +4744,7 @@ mod buoyant_tests {
         for m in [
             RasModel::Laminar,
             RasModel::KEpsilon,
+            RasModel::BuoyantKEpsilon,
             RasModel::LaunderSharmaKE,
             RasModel::RealizableKE,
             RasModel::RNGkEpsilon,

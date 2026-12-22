@@ -88,6 +88,12 @@ pub enum RasModel {
     /// `lowRe`'s "no wall model, the mesh resolves it" requires and neither
     /// `KEpsilon` nor `KOmega`/`KOmegaSST` can provide.
     LaunderSharmaKE,
+    /// §6.1's k-epsilon with §17's buoyancy production `G_b`, stated by name
+    /// - SPEC-LIT §165.1. The same solver, coefficients and kernels as
+    /// [`Self::KEpsilon`] in a case with gravity; refused in one without
+    /// ([`refuse_buoyant_k_epsilon_without_gravity`]). A variant rather than
+    /// an alias, so a driver that forms no `G_b` refuses it.
+    BuoyantKEpsilon,
     /// Shih, Liou, Shabbir, Yang & Zhu's realizable k-epsilon - SPEC-LIT
     /// §40. §6.1's two equations with `C_mu` a FIELD, the `epsilon`
     /// production written `C_1 S eps`, and the sink denominator
@@ -171,6 +177,7 @@ impl RasModel {
         match self {
             Self::Laminar => "laminar",
             Self::KEpsilon => "kEpsilon",
+            Self::BuoyantKEpsilon => "buoyantKEpsilon",
             Self::LaunderSharmaKE => "LaunderSharmaKE",
             Self::RealizableKE => "realizableKE",
             Self::RNGkEpsilon => "RNGkEpsilon",
@@ -201,6 +208,7 @@ impl RasModel {
         match self {
             Self::Laminar => None,
             Self::KEpsilon => Some("epsilon"),
+            Self::BuoyantKEpsilon => Some("epsilon"),
             Self::LaunderSharmaKE => Some("epsilon"),
             // Both variants transport the same two fields §6.1 does, under
             // the same two names - which is the whole reason they are cheap.
@@ -251,6 +259,7 @@ impl RasModel {
         match self {
             Self::Laminar | Self::Les => &[],
             Self::KEpsilon
+            | Self::BuoyantKEpsilon
             | Self::LaunderSharmaKE
             | Self::RealizableKE
             | Self::RNGkEpsilon => &["k", "epsilon"],
@@ -277,6 +286,7 @@ const REGISTRY: &[(&str, RasModel)] = &[
     ("laminar", RasModel::Laminar),
     ("kEpsilon", RasModel::KEpsilon),
     ("KEpsilon", RasModel::KEpsilon),
+    ("buoyantKEpsilon", RasModel::BuoyantKEpsilon),
     ("LaunderSharmaKE", RasModel::LaunderSharmaKE),
     ("realizableKE", RasModel::RealizableKE),
     ("RealizableKE", RasModel::RealizableKE),
@@ -437,6 +447,7 @@ const HYBRID_DELTA_NAMES: &[(&str, HybridDelta)] = &[
 pub fn available_models() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = vec![
         "kEpsilon",
+        "buoyantKEpsilon",
         "LaunderSharmaKE",
         "realizableKE",
         "RNGkEpsilon",
@@ -2026,6 +2037,45 @@ pub fn buoyancy_settings(c: &CaseControls) -> Option<BuoyancySettings> {
 }
 
 // ==========================================================================
+//  §6.1's six constants, and §165's name for the model that carries §17
+// ==========================================================================
+
+/// SPEC-LIT §6.1's six constants from the case, for `kEpsilon`,
+/// `buoyantKEpsilon` and `LaunderSharmaKE` (§33 keeps §6.1's own), in the
+/// coupled drivers and in `ofgpu-plume`.
+pub fn k_epsilon_coeffs(cc: &CaseControls) -> KEpsilonCoeffs {
+    let d = KEpsilonCoeffs::default();
+    KEpsilonCoeffs {
+        cmu: model_coeff(cc, "Cmu", d.cmu),
+        c1: model_coeff(cc, "C1", d.c1),
+        c2: model_coeff(cc, "C2", d.c2),
+        c3: model_coeff(cc, "C3", d.c3),
+        sigmak: model_coeff(cc, "sigmak", d.sigmak),
+        sigma_eps: model_coeff(cc, "sigmaEps", d.sigma_eps),
+    }
+}
+
+/// SPEC-LIT §165.1: `buoyantKEpsilon` promises §17's `G_b`, which a case
+/// without gravity cannot form, so it is refused there by name.
+/// [`refuse_realizable_ke_buoyancy`] with the condition reversed.
+pub fn refuse_buoyant_k_epsilon_without_gravity(c: &CaseControls) -> Result<()> {
+    if c.buoyancy.is_active() {
+        return Ok(());
+    }
+    unsupported_note::<()>(
+        "momentumTransport/RAS/model (`buoyantKEpsilon` in a case without gravity)",
+        "buoyantKEpsilon",
+        &["kEpsilon"],
+        "SPEC-LIT 165.1: buoyantKEpsilon is kEpsilon with section 17's buoyancy \
+         production G_b, which is identically zero without gravity - the name \
+         would promise a term this run cannot form. Write kEpsilon, or give the \
+         case gravity",
+        "nothing - a buoyantKEpsilon run without gravity is refused",
+        (),
+    )
+}
+
+// ==========================================================================
 //  §40 / §41 - the coefficients of the two k-epsilon variants, and the
 //  entries each of them does NOT read
 // ==========================================================================
@@ -2391,21 +2441,34 @@ pub fn build_coupled<'m>(
         RasModel::Laminar => Ok(Box::new(CoupledLaminar::new(gpu, mesh)?)),
 
         RasModel::KEpsilon => {
-            let d = KEpsilonCoeffs::default();
-            let coeffs = KEpsilonCoeffs {
-                cmu: model_coeff(cc, "Cmu", d.cmu),
-                c1: model_coeff(cc, "C1", d.c1),
-                c2: model_coeff(cc, "C2", d.c2),
-                c3: model_coeff(cc, "C3", d.c3),
-                sigmak: model_coeff(cc, "sigmak", d.sigmak),
-                sigma_eps: model_coeff(cc, "sigmaEps", d.sigma_eps),
-            };
+            let coeffs = k_epsilon_coeffs(cc);
             let mut model =
                 KEpsilon::new(gpu, hm, mesh, coeffs, cc.turb, wall, wall_faces, roughness)?;
             if !selection.active {
                 model.freeze_nut(gpu)?;
             }
             Ok(Box::new(CoupledKEpsilon::new(model, buoy)))
+        }
+
+        // SPEC-LIT §165: kEpsilon's model and `G_b`, under its own name. R1
+        // makes `buoy` `Some` here, or `-permissive` continues as kEpsilon
+        // without gravity.
+        RasModel::BuoyantKEpsilon => {
+            refuse_buoyant_k_epsilon_without_gravity(cc)?;
+            let mut model = KEpsilon::new(
+                gpu,
+                hm,
+                mesh,
+                k_epsilon_coeffs(cc),
+                cc.turb,
+                wall,
+                wall_faces,
+                roughness,
+            )?;
+            if !selection.active {
+                model.freeze_nut(gpu)?;
+            }
+            Ok(Box::new(CoupledKEpsilon::new(model, buoy).named("buoyantKEpsilon")))
         }
 
         // SPEC-LIT §33: the coefficients are §6.1's own, unchanged -
@@ -2417,15 +2480,7 @@ pub fn build_coupled<'m>(
         // lowRe` will find them already empty by construction (`lowRe`
         // pins no wall-function BcKind on either field).
         RasModel::LaunderSharmaKE => {
-            let d = KEpsilonCoeffs::default();
-            let coeffs = KEpsilonCoeffs {
-                cmu: model_coeff(cc, "Cmu", d.cmu),
-                c1: model_coeff(cc, "C1", d.c1),
-                c2: model_coeff(cc, "C2", d.c2),
-                c3: model_coeff(cc, "C3", d.c3),
-                sigmak: model_coeff(cc, "sigmak", d.sigmak),
-                sigma_eps: model_coeff(cc, "sigmaEps", d.sigma_eps),
-            };
+            let coeffs = k_epsilon_coeffs(cc);
             let mut model =
                 LaunderSharmaKE::new(gpu, hm, mesh, coeffs, cc.turb, wall, wall_faces, roughness)?;
             if !selection.active {
@@ -4961,6 +5016,317 @@ mod tests {
             assert!(moved > 0, "{key} is read and reaches nothing (SPEC-LIT 13.4.1)");
         }
         Ok(())
+    }
+
+    /// T-B1 to T-B5 (T20-TRB-06a, SPEC-LIT §165): `buoyantKEpsilon` is
+    /// kEpsilon with §17's `G_b`, by name.
+    mod buoyant_ke {
+        use super::*;
+        use crate::field::{BcKind, GpuScalarField};
+        use crate::field_setup::{NutRoughness, WallFaces};
+        use crate::mesh::GpuMesh;
+        use crate::models::coupled::ThermalCtx;
+        use crate::models::sas::fixture::{decay_controls, Flow};
+        use crate::momentum::BuoyancyForm;
+
+        /// T-B2's and T-B3's stable layer: `N^2 = beta |g| dT/dz = 1`.
+        const G: Vec3 = Vec3 { x: 0.0, y: 0.0, z: -8.0 };
+        const BETA: Scalar = 0.125;
+        const PRT: Scalar = 0.85;
+        const K0: Scalar = 1e-2;
+        const E0: Scalar = 2e-2;
+
+        /// A 2x2x4 box of unit cells, every patch a plain `patch`.
+        fn unit_cells() -> Result<HostMesh> {
+            use crate::blockgen::{build_mesh, BlockSpec, GradedAxis};
+            let ax = |n: usize| GradedAxis { lo: 0.0, hi: n as Scalar, n, expansion: 1.0, two_sided: false };
+            build_mesh(&BlockSpec {
+                x: ax(2),
+                y: ax(2),
+                z: ax(4),
+                patch_type: ["patch"; 6].map(String::from),
+                ..Default::default()
+            })
+        }
+
+        /// The frozen state a run is built on.
+        #[derive(Clone, Copy)]
+        struct State {
+            u: fn(Vec3) -> Vec3,
+            t: fn(Vec3) -> Scalar,
+            k: fn(Vec3) -> Scalar,
+            e: fn(Vec3) -> Scalar,
+        }
+        /// F-S: at rest, `T` rising with height, uniform `k` and `epsilon`.
+        const STABLE: State =
+            State { u: |_| Vec3::ZERO, t: |p| 300.0 + p.z, k: |_| K0, e: |_| E0 };
+        /// F-U: sheared, `T` falling with height, so `G_b > 0` in both
+        /// equations and Henkes' `C_3` is neither 0 nor 1.
+        const UNSTABLE: State = State {
+            u: |p| {
+                let pi = std::f64::consts::PI as Scalar;
+                Vec3::new(0.5 + 0.3 * p.z, 0.1 * (pi * p.x).sin(), 0.2 * (pi * p.y).sin())
+            },
+            t: |p| 300.0 - 2.0 * p.z,
+            k: |p| 0.01 * (1.0 + 0.5 * p.z),
+            e: |p| 0.003 * (1.0 + 0.3 * p.x),
+        };
+
+        /// What a march leaves behind.
+        struct End {
+            name: String,
+            k: Vec<Scalar>,
+            e: Vec<Scalar>,
+            /// `nu_t` in the cells, then on the boundary faces.
+            nut: Vec<Scalar>,
+        }
+
+        /// `steps` calls of `correct` on the model `build_coupled` boxes for
+        /// `ras`, from `s`, with the case's gravity `g`.
+        fn march(gpu: &Gpu, ras: &str, s: State, g: Vec3, dt: Scalar, steps: usize) -> Result<End> {
+            let hm = unit_cells()?;
+            let mesh = GpuMesh::upload(gpu, &hm)?;
+            let mut cc = case(&format!("RAS {{ {ras} }}"));
+            cc.buoyancy.g = g;
+            cc.turb = decay_controls(dt);
+            let selection = select_turbulence_model(&cc)?;
+            let mut m = build_coupled(
+                gpu,
+                &hm,
+                &mesh,
+                &cc,
+                &selection,
+                &WallFaces::none(hm.n_boundary_faces),
+                &NutRoughness::none(hm.n_boundary_faces),
+            )?;
+            let cells = |f: fn(Vec3) -> Scalar| hm.c[..hm.n_cells].iter().map(|&p| f(p)).collect::<Vec<_>>();
+            for (name, f) in m.output_fields_mut() {
+                match name {
+                    "k" => gpu.write(&mut f.f, &cells(s.k))?,
+                    "epsilon" => gpu.write(&mut f.f, &cells(s.e))?,
+                    _ => {}
+                }
+            }
+            let flow = Flow::new(gpu, &hm, &mesh, &s.u)?;
+            let mut t = GpuScalarField::zeros(gpu, &mesh, "T")?;
+            let faces: Vec<Scalar> = hm.b_cf.iter().map(|&p| (s.t)(p)).collect();
+            gpu.write(&mut t.f, &cells(s.t))?;
+            gpu.write(&mut t.bf, &faces)?;
+            gpu.write(&mut t.ref_value, &faces)?;
+            gpu.write(&mut t.fr, &vec![1.0 as Scalar; faces.len()])?;
+            gpu.write(&mut t.bc_kind, &vec![BcKind::FixedValue as Label; faces.len()])?;
+            let thermal =
+                ThermalCtx { t: &t, g, prt: PRT, form: BuoyancyForm::Boussinesq { beta: BETA } };
+
+            m.initialise(gpu, &flow.state())?;
+            for _ in 0..steps {
+                m.correct(gpu, &flow.state(), Some(&thermal))?;
+            }
+            gpu.sync()?;
+            let field = |want: &str| {
+                let f = m.output_fields().into_iter().find(|(n, _)| *n == want);
+                f.unwrap_or_else(|| panic!("no {want}")).1
+            };
+            let mut nut = gpu.download(&field("nut").f)?;
+            nut.extend(gpu.download(&field("nut").bf)?);
+            Ok(End {
+                name: m.name().to_string(),
+                k: gpu.download(&field("k").f)?,
+                e: gpu.download(&field("epsilon").f)?,
+                nut,
+            })
+        }
+
+        /// T-B1: in a case with gravity the two names are one model, bit for
+        /// bit, on a stable and on an unstable sheared layer.
+        #[test]
+        fn buoyant_k_epsilon_is_k_epsilon_with_gravity() -> Result<()> {
+            let Some(gpu) = gpu() else {
+                return Ok(());
+            };
+            let bits = |v: &[Scalar]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            for (what, s) in [("F-S", STABLE), ("F-U", UNSTABLE)] {
+                let a = march(&gpu, "model kEpsilon;", s, G, 0.01, 20)?;
+                let b = march(&gpu, "model buoyantKEpsilon;", s, G, 0.01, 20)?;
+                assert_eq!((a.name.as_str(), b.name.as_str()), ("kEpsilon", "buoyantKEpsilon"));
+                for (f, x, y) in [("k", &a.k, &b.k), ("epsilon", &a.e, &b.e), ("nut", &a.nut, &b.nut)] {
+                    assert_eq!(bits(x), bits(y), "{what}: {f} is not kEpsilon's");
+                    assert!(x.iter().all(|v| v.is_finite()), "{what}: {f}");
+                }
+                // The identity says something only where G_b acts.
+                let still = march(&gpu, "model kEpsilon;", s, Vec3::ZERO, 0.01, 20)?;
+                assert_ne!(bits(&a.k), bits(&still.k), "{what}: G_b did not reach k");
+                println!("T-B1 {what}: k, epsilon and nut identical in {} cells, {} faces",
+                    a.k.len(), a.nut.len() - a.k.len());
+            }
+            Ok(())
+        }
+
+        /// SPEC-LIT §165.2's `a` and `tau*` at `N^2 = 1`.
+        fn stratified(c2: f64) -> (f64, f64) {
+            let (cmu, prt) = (0.09, 0.85);
+            (((c2 - 1.0) * cmu / prt).sqrt(), ((c2 - 1.0) * prt / cmu).sqrt())
+        }
+        /// (165.2) and (165.3): `tau` and `k` at `t`.
+        fn closed_form(c2: f64, t: f64) -> (f64, f64) {
+            let (k0, tau0) = (1e-2, 0.5);
+            let (a, star) = stratified(c2);
+            let th0 = (tau0 / star).atanh();
+            let th = a * t + th0;
+            let k = k0 * (th0.sinh() / th.sinh()).powf(1.0 / (c2 - 1.0)) * (th0.cosh() / th.cosh());
+            (star * th.tanh(), k)
+        }
+        /// §6.1 and §17 as they are discretised: epsilon first, then `k`,
+        /// Patankar's splits, `nu_t` from the last step.
+        fn recurrence(c2: f64, dt: f64, steps: usize) -> (f64, f64) {
+            let (cmu, prt, nut_max) = (0.09, 0.85, 1e8 * 1e-3);
+            let (mut k, mut e) = (1e-2, 2e-2);
+            for _ in 0..steps {
+                let nut = f64::min(cmu * k * k / e, nut_max);
+                let e1 = (e / dt) / (1.0 / dt + c2 * e / k);
+                k = (k / dt) / (1.0 / dt + e1 / k + nut / (prt * k));
+                e = e1;
+            }
+            (k, e)
+        }
+        /// The worst relative error of any cell against `want`.
+        fn worst(v: impl Iterator<Item = f64>, want: f64) -> f64 {
+            v.map(|x| (x / want - 1.0).abs()).fold(0.0, f64::max)
+        }
+        fn taus(r: &End) -> impl Iterator<Item = f64> + '_ {
+            r.k.iter().zip(&r.e).map(|(&k, &e)| f64::from(k) / f64::from(e))
+        }
+
+        /// T-B2: decay in a stable layer against the discrete recurrence and
+        /// against (165.2)-(165.3), with `C2` stated the dictionary's way.
+        #[test]
+        fn stratified_decay_matches_its_closed_form() -> Result<()> {
+            let Some(gpu) = gpu() else {
+                return Ok(());
+            };
+            assert!((stratified(1.92).1 - 2.9477).abs() < 5e-5, "(165.4)");
+            let rec_tol = if cfg!(feature = "single") { 1e-4 } else { 1e-12 };
+            for (c2, ras) in [
+                (1.92, "model buoyantKEpsilon;"),
+                (1.80, "model buoyantKEpsilon; buoyantKEpsilonCoeffs { C2 1.8; }"),
+            ] {
+                let (tau_x, k_x) = closed_form(c2, 5.0);
+                let mut err = Vec::new();
+                for (dt, steps, tau_bar, k_bar) in [(0.01, 500, 7e-3, 0.10), (0.005, 1000, 3.5e-3, 0.05)] {
+                    let r = march(&gpu, ras, STABLE, G, dt as Scalar, steps)?;
+                    let (k_r, e_r) = recurrence(c2, dt, steps);
+                    let rk = worst(r.k.iter().map(|&v| f64::from(v)), k_r);
+                    let re = worst(r.e.iter().map(|&v| f64::from(v)), e_r);
+                    let et = worst(taus(&r), tau_x);
+                    let ek = worst(r.k.iter().map(|&v| f64::from(v)), k_x);
+                    println!(
+                        "T-B2 C2 {c2} dt {dt}: recurrence k {rk:.3e} eps {re:.3e} (bar {rec_tol:.0e}) | \
+                         tau(5) {:.15e} exact {tau_x:.15e} rel {et:.4e} (bar {tau_bar:e}) | \
+                         k(5) {:.15e} exact {k_x:.15e} rel {ek:.4e} (bar {k_bar:e})",
+                        f64::from(r.k[0]) / f64::from(r.e[0]),
+                        f64::from(r.k[0]),
+                    );
+                    assert!(rk <= rec_tol && re <= rec_tol, "C2 {c2} dt {dt}: k {rk:e} eps {re:e}");
+                    assert!(et <= tau_bar && ek <= k_bar, "C2 {c2} dt {dt}: tau {et:e} k {ek:e}");
+                    err.push((et, ek));
+                }
+                let (ot, ok) = ((err[0].0 / err[1].0).log2(), (err[0].1 / err[1].1).log2());
+                println!("T-B2 C2 {c2}: observed order tau {ot:.4} k {ok:.4}");
+                for o in [ot, ok] {
+                    assert!((0.9..=1.1).contains(&o), "C2 {c2}: order {o}");
+                }
+            }
+            Ok(())
+        }
+
+        /// T-B3, T-B2's pair: without gravity `tau = tau0 + (C2 - 1) t`.
+        #[test]
+        fn without_gravity_kepsilon_decays_unstratified() -> Result<()> {
+            let Some(gpu) = gpu() else {
+                return Ok(());
+            };
+            let free = march(&gpu, "model kEpsilon;", STABLE, Vec3::ZERO, 0.01, 500)?;
+            let held = march(&gpu, "model buoyantKEpsilon;", STABLE, G, 0.01, 500)?;
+            let err = worst(taus(&free), 0.5 + 0.92 * 5.0);
+            let first = |r: &End| f64::from(r.k[0]) / f64::from(r.e[0]);
+            let apart = 1.0 - first(&held) / first(&free);
+            println!(
+                "T-B3: tau(5) {:.15e} against 5.1, rel {err:.4e} (bar 6e-3); the stratified run is {:.2} % below it",
+                first(&free),
+                100.0 * apart
+            );
+            assert!(err <= 6e-3, "tau(5) is {err:e} off");
+            assert!(apart > 0.30, "the two runs are {apart} apart");
+            Ok(())
+        }
+
+        /// T-B4: R1, exact, and only without gravity.
+        #[test]
+        fn buoyant_k_epsilon_refusals() -> Result<()> {
+            let Some(gpu) = gpu() else {
+                return Ok(());
+            };
+            let _g = crate::io::contract::permissive_test_guard();
+            crate::io::contract::set_permissive(false);
+            let e = match march(&gpu, "model buoyantKEpsilon;", STABLE, Vec3::ZERO, 0.01, 1) {
+                Ok(_) => panic!("buoyantKEpsilon ran without gravity"),
+                Err(e) => e.to_string(),
+            };
+            println!("R1: {e}");
+            for w in [
+                "momentumTransport/RAS/model (`buoyantKEpsilon` in a case without gravity)",
+                "SPEC-LIT 165.1: buoyantKEpsilon is kEpsilon with section 17's buoyancy production G_b, \
+                 which is identically zero without gravity - the name would promise a term this run \
+                 cannot form. Write kEpsilon, or give the case gravity",
+            ] {
+                assert!(e.contains(w), "{w:?} is not in: {e}");
+            }
+            let mut cc = case("RAS { model buoyantKEpsilon; }");
+            cc.buoyancy.g = G;
+            assert!(refuse_buoyant_k_epsilon_without_gravity(&cc).is_ok());
+            Ok(())
+        }
+
+        /// T-B5: the name, its fields, the menu, the mixing rate and the six
+        /// coefficients.
+        #[test]
+        fn the_name_selects_the_variant_and_its_coefficients() {
+            let s = select_turbulence_model(&case("RAS { model buoyantKEpsilon; }")).expect("selects");
+            assert_eq!(s.model, RasModel::BuoyantKEpsilon);
+            assert!(s.active);
+            assert_eq!(s.model.name(), "buoyantKEpsilon");
+            assert_eq!(s.model.dissipation_field(), Some("epsilon"));
+            assert_eq!(s.model.transported_fields(), &["k", "epsilon"]);
+            assert!(available_models().contains(&"buoyantKEpsilon"));
+            use crate::io::case_chem::MixingKind;
+            assert_eq!(MixingKind::of_model(None, Some("buoyantKEpsilon")), Some(MixingKind::Epsilon));
+
+            let cc = &case(
+                "RAS { model kEpsilon; kEpsilonCoeffs { Cmu 0.08; C1 1.5; C2 1.8; C3 0.1; sigmak 1.1; \
+                 sigmaEps 1.2; } }",
+            );
+            // The block the three call sites carried inline.
+            let inline = || {
+                let d = KEpsilonCoeffs::default();
+                KEpsilonCoeffs {
+                    cmu: model_coeff(cc, "Cmu", d.cmu),
+                    c1: model_coeff(cc, "C1", d.c1),
+                    c2: model_coeff(cc, "C2", d.c2),
+                    c3: model_coeff(cc, "C3", d.c3),
+                    sigmak: model_coeff(cc, "sigmak", d.sigmak),
+                    sigma_eps: model_coeff(cc, "sigmaEps", d.sigma_eps),
+                }
+            };
+            let got = k_epsilon_coeffs(cc);
+            assert_eq!(got, inline());
+            let six = |c: KEpsilonCoeffs| [c.cmu, c.c1, c.c2, c.c3, c.sigmak, c.sigma_eps];
+            assert_eq!(six(got), [0.08, 1.5, 1.8, 0.1, 1.1, 1.2] as [Scalar; 6]);
+
+            let c = k_epsilon_coeffs(&case(
+                "RAS { model buoyantKEpsilon; buoyantKEpsilonCoeffs { C1 1.6; } }",
+            ));
+            assert_eq!(c, KEpsilonCoeffs { c1: 1.6, ..KEpsilonCoeffs::default() });
+        }
     }
 
     /// SPEC-LIT §30.2's LES requirement, landed: the coupled solvers must

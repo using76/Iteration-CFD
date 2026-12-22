@@ -8844,6 +8844,7 @@ mod lowmach_tests {
             assert!(refuse_rigid_body_combinations(&o, None, model, &hm).is_ok(), "{} must run", model.name());
         }
         for model in [
+            RasModel::BuoyantKEpsilon,
             RasModel::LaunderSharmaKE,
             RasModel::KOmega2006,
             RasModel::KOmegaSstLM,
@@ -10045,6 +10046,7 @@ mod lowmach_tests {
             RasModel::Laminar,
             RasModel::Les,
             RasModel::KEpsilon,
+            RasModel::BuoyantKEpsilon,
             RasModel::LaunderSharmaKE,
             RasModel::RealizableKE,
             RasModel::RNGkEpsilon,

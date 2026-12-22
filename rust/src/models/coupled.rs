@@ -288,6 +288,7 @@ pub trait CoupledTurbulence {
 pub struct CoupledKEpsilon<'m> {
     model: KEpsilon<'m>,
     buoy: Option<BuoyancySettings>,
+    name: &'static str,
 }
 
 impl<'m> CoupledKEpsilon<'m> {
@@ -296,7 +297,14 @@ impl<'m> CoupledKEpsilon<'m> {
     /// never switched on, which is what an isothermal or zero-`g` case wants
     /// - no gradient computed and multiplied by zero every iteration.
     pub fn new(model: KEpsilon<'m>, buoy: Option<BuoyancySettings>) -> Self {
-        Self { model, buoy }
+        Self { model, buoy, name: "kEpsilon" }
+    }
+
+    /// The same model under the name the case wrote - `buoyantKEpsilon`,
+    /// SPEC-LIT §165.1. Only [`CoupledTurbulence::name`] reads it.
+    pub fn named(mut self, name: &'static str) -> Self {
+        self.name = name;
+        self
     }
 
     pub fn model(&self) -> &KEpsilon<'m> {
@@ -331,7 +339,7 @@ impl<'m> CoupledTurbulence for CoupledKEpsilon<'m> {
         self.model.nut()
     }
     fn name(&self) -> &str {
-        "kEpsilon"
+        self.name
     }
     fn output_fields(&self) -> Vec<(&'static str, &GpuScalarField)> {
         self.model.named_fields()

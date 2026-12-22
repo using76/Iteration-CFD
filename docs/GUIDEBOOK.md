@@ -734,6 +734,7 @@ physics.compressible을 적은 JSONC 케이스는 ofgpu-compressible에서만 �
 | 모델 | 드라이버 |
 |---|---|
 | `kEpsilon`, `RealizableKE`, `RNGkEpsilon` | `ofgpu-k-epsilon` |
+| `buoyantKEpsilon` | `ofgpu-buoyant`, `ofgpu-lowmach` 또는 `ofgpu-plume` (중력이 있을 때만) |
 | `LaunderSharmaKE` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 | `kOmega` | `ofgpu-k-omega` |
 | `kOmega2006` | `ofgpu-lowmach` 또는 `ofgpu-buoyant`(중력 0) |
@@ -752,6 +753,11 @@ physics.compressible을 적은 JSONC 케이스는 ofgpu-compressible에서만 �
 받습니다. `build_coupled`는 모델을 만들기 전에 벽 거리를 계산하지만
 `ofgpu-k-omega`는 전혀 계산하지 않으므로, SST는 `ofgpu-buoyant`와
 `ofgpu-lowmach`를 통해서만 도달합니다.
+
+`buoyantKEpsilon`(SPEC-LIT §165)은 `kEpsilon`에 SPEC-LIT §17의 부력 생성항을 더한
+모델로, 중력이 있는 케이스에서 `kEpsilon`이 이 세 드라이버에서 푸는 것과 비트까지
+같습니다. 그 항이 꼭 있어야 하는 케이스에 쓰십시오. 중력이 없는 케이스와
+`ofgpu-k-epsilon`을 포함한 나머지 드라이버는 이 이름을 거부합니다.
 
 `kOmegaSSTSAS`(SPEC-LIT §164)는 SST의 omega 방정식에 Menter & Egorov(2010)의
 스케일 적응 원천항을 더한 모델입니다. 벽 거리가 필요한 것도 SST와 같아서 같은 두

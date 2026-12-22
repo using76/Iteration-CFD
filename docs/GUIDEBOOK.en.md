@@ -788,6 +788,7 @@ The code decides which binary a model name means. `driver_for` in
 | Model | Driver |
 |---|---|
 | `kEpsilon`, `RealizableKE`, `RNGkEpsilon` | `ofgpu-k-epsilon` |
+| `buoyantKEpsilon` | `ofgpu-buoyant`, `ofgpu-lowmach` or `ofgpu-plume` (with gravity only) |
 | `LaunderSharmaKE` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 | `kOmega` | `ofgpu-k-omega` |
 | `kOmega2006` | `ofgpu-lowmach` or `ofgpu-buoyant` (gravity 0) |
@@ -807,6 +808,11 @@ distance (SPEC-LIT §6.6). `KOmegaSst::new` takes it as a required argument,
 `build_coupled` computes it before constructing the model, and
 `ofgpu-k-omega` never computes one — so SST is reachable only through
 `ofgpu-buoyant` and `ofgpu-lowmach`.
+
+`buoyantKEpsilon` (SPEC-LIT §165) is `kEpsilon` with the buoyancy production of
+SPEC-LIT §17, bit for bit what `kEpsilon` runs in these three drivers when the
+case has gravity. Write it when the case must have that term: it is refused by
+name without gravity and in every other driver, `ofgpu-k-epsilon` included.
 
 `kOmegaSSTSAS` (SPEC-LIT §164) is SST with Menter & Egorov's (2010)
 scale-adaptive source in the omega equation. It needs the wall distance as SST

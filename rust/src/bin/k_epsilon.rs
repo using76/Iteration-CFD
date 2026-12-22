@@ -1512,6 +1512,26 @@ mod k_epsilon_tests {
         assert!(common::refuse_non_orth_correctors_without_another_equation(&zero, "D").is_ok());
     }
 
+    /// T-B4 (T20-TRB-06a, SPEC-LIT 165.1): this driver forms no G_b, so the
+    /// name that promises it is refused with the three drivers that do.
+    #[test]
+    fn buoyant_k_epsilon_is_refused_by_name() {
+        if ofgpu::Gpu::new(0).is_err() {
+            return;
+        }
+        let case = channel("trb06_name");
+        let p = case.join("constant").join("momentumTransport");
+        let text = std::fs::read_to_string(&p).expect("constant/momentumTransport");
+        assert_eq!(text.matches("kEpsilon;").count(), 1, "{text}");
+        std::fs::write(&p, text.replace("kEpsilon;", "buoyantKEpsilon;")).expect("write");
+        let o = parse(&argv(&[case.to_string_lossy().as_ref(), "-iters", "2", "-noWrite"]))
+            .expect("the command line must parse");
+        let e = run(&o).expect_err("buoyantKEpsilon must be refused").to_string();
+        for w in ["buoyantKEpsilon", "ofgpu-buoyant", "ofgpu-lowmach", "ofgpu-plume"] {
+            assert!(e.contains(w), "{w} is not in: {e}");
+        }
+    }
+
     /// T-B2 (D17-U01b, SPEC-LIT 15.5): `kqRWallFunction` written on `nut` sets no nut wall function, so the
     /// channel whose two `nutkWallFunction` walls are renamed to it is refused by name (R-U3).
     #[test]

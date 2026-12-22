@@ -1770,6 +1770,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `divSchemes/<key>` (`src/io/schemes.rs`, `parse_div`) | the fifteen names of `DIV_AVAILABLE`, `Gauss` integration only, `bounded` prefix honoured (refused in `ofgpu-vof`, §20.3); coefficients `limitedLinear`/`Sweby <β>` in [1, 2] (§7), `Gamma <β_m>` in [0.1, 0.5] (§11.6), `blended`/`linearUpwindBlended <γ>` in [0, 1] (§11.5); `linearUpwind grad(U)`'s trailing word is accepted and ignored (DESIGN, the field's own `gradSchemes` entry is used) | case variants (`quick`, `vanleer`, `minmod`, `superbee`, `muscl`, `gamma`, `sweby`) | the nineteen names of `DIV_KNOWN_UNIMPLEMENTED` (recognised, not implemented) and anything else; a non-`Gauss` integration; a missing coefficient; a coefficient outside its range — **was silent** (clamped in `fv.rs` with no message) | `Gauss upwind`; for a coefficient, the clamped value | `io::schemes::tests` (`every_limiter_of_section_7_is_reachable_by_name`, `an_unimplemented_scheme_is_an_error_naming_it_and_the_menu`, `a_scheme_coefficient_outside_its_range_is_refused_by_name`, `permissive_takes_the_clamped_coefficient`); every driver's `divSchemes` knobs |
 | `gradSchemes`, `snGradSchemes`, `laplacianSchemes`, `interpolationSchemes` | `GRAD_AVAILABLE` (Gauss linear, leastSquares, cell/faceLimited with Barth–Jespersen or Venkatakrishnan); `SNGRAD_AVAILABLE` (corrected, skewCorrected, uncorrected, limited <α>); `Gauss linear <snGrad>`; `linear` | `orthogonal` → uncorrected; bare `cellLimited` = Barth–Jespersen (DESIGN) | `GRAD_KNOWN_UNIMPLEMENTED`, `SNGRAD_KNOWN_UNIMPLEMENTED`, a non-`linear` laplacian interpolation, anything else | `Gauss linear`; `corrected`; `linear` | `io::schemes::tests::{grad_schemes_parse, sn_grad_schemes_parse, laplacian_yields_its_sn_grad_half, interpolation_is_read_rather_than_discarded}` |
 | `momentumTransport/simulationType`, `RAS/model`, `LES/model`, `DES/model`, `delta` (`src/models/registry.rs`) | `laminar`, `RAS`, `LES`, `DES`/`DDES`/`IDDES`; the models of `REGISTRY`, `HYBRID_REGISTRY`, `LES_REGISTRY`; the deltas of `DELTA_NAMES` and `HYBRID_DELTA_NAMES` | `RASModel`; case variants of every model name (`KEpsilon`, `RNGKEpsilon`, `KOmegaSST`, `SpalartAllmarras`, `smagorinsky`, `Wale`) | `kEpsilonPhitF`, `v2f`, `LRR`, `SSG` (each with its reason; `kOmegaSSTSAS` left this list for `REGISTRY` on 2026-12-22, §164); `FSAS` under `kOmegaSSTSAS` (§164.3); `kEqn`, `dynamicKEqn`, `dynamicLagrangian`, `DeardorffDiffStress`, `Vreman`; an LES model under `RAS`, a hybrid model whose `simulationType` disagrees, a stray `LES {}`/`RAS {}` block; a delta not in the list; anything else | laminar (`nu_t = 0`) | `models::registry::tests` (seventy-five); every driver's `RAS/model` knob |
+| `RAS/model buoyantKEpsilon`, and `Cmu`, `C1`, `C2`, `C3`, `sigmak`, `sigmaEps` in `buoyantKEpsilonCoeffs` or `RAS` (`src/models/registry.rs`, `k_epsilon_coeffs`; T20-TRB-06a, §165.1) | the name in a case with gravity, in `ofgpu-buoyant`, `ofgpu-lowmach` and `ofgpu-plume`; the six numbers as under `kEpsilon` | — | the name in a case without gravity (R1), under `-rigidBody` and in every other driver | R1: kEpsilon, which is what is built, under its own name | `models::registry::tests::buoyant_ke` (the identity, R1, `C1` read; `C2` on k and epsilon); `ofgpu-plume`'s `buoyant_k_epsilon_is_k_epsilon_with_gravity_and_refused_without_it` |
 | `RAS/zeta2`, `sigmaPhi`, `C`, `Cs` under `kOmegaSSTSAS`, or in `kOmegaSSTSASCoeffs` (`src/models/registry.rs`, `sas_coeffs`; T20-TRB-05, §164.3) | finite numbers: `zeta2`, `C`, `Cs` `>= 0`, `sigmaPhi > 0` | — | anything outside those ranges; `FSAS` | not downgradable but for `FSAS`: the entry is not read | `models::registry::tests::every_sas_coefficient_reaches_the_source` (one §13.4.1 pair per key, on `Q_SAS`); `models::sas::tests::homogeneous_shear_reaches_the_closed_form_equilibrium` (c) (`Cs` on `nu_t`) |
 | `RAS/wallTreatment` (`src/io/case.rs`, `WallTreatment::from_name`) | `standard`, `spalding`, `rough`, `lowRe` (with `LaunderSharmaKE` only, §33; with `SpalartAllmaras` too since 2026-12-19, T20-TRB-02a, §56.7) | empty → standard | `rough` under LES; `lowRe` under any other model; anything else | standard | `io::case::tests` (§29, §33 rows); the wall-treatment knobs of the drivers that own one |
 | `boundaryField/<patch>/type` (`src/field.rs`, `BcKind::from_name`) | `IMPLEMENTED_BC_NAMES` | `noSlip` → fixedValue (zero); `freestream`, `freestreamVelocity` → mixed; `slip`, `symmetryPlane` → symmetry; `wedge` → the rotational self-couple of §119.2, on a patch the mesh types `wedge` only; `cyclicSlip`, `processor` → cyclic; `cyclicAMI` → cyclic, its two patches imprinted conformal as the polyMesh is read (§120.13); `freestreamPressure` → inletOutlet; `uniformFixedGradient` → fixedGradient; `uniformFixedValue`, `fixedProfile` → fixedValue, `uniformInletOutlet` → inletOutlet, `uniformTotalPressure` → totalPressure, each reading its Function1 entry (§120.1); `compressible::alphatJayatillekeWallFunction` → thermalWallFunction (announced once, §29.3) | `outletInlet` (the reverse switch — **was silent**, mapped to inletOutlet), `nutkAtmRoughWallFunction`, anything else; permanently, with a reason (§120): `coded*`, `#codeStream`, `cyclicACMI`, `cyclicRepeatAMI`, `nonConformal*`, `v2WallFunction`, `fWallFunction`, `wave*` (not `waveTransmissive`), `activeBaffleVelocity`, `activePressureForceBaffleVelocity` (§158.8) | calculated (a fixed value at the file's `value`) | `field_setup::tests::every_bc_name_round_trips_to_the_condition_it_names`; `field::tests::cyclic_ami_is_the_conformal_cyclic_its_imprint_makes`; `field_setup::tests::nutk_atm_rough_wall_function_is_an_error_naming_the_two`; `field::tests::every_catalogue_name_has_a_status`; `field::tests::the_permanent_refusals_name_their_reason` |
@@ -2133,6 +2134,10 @@ default to the Henkes form and let the case override with a constant.
 
 The unstable branch (`G_b > 0`) should be included in both equations; the
 stable branch is often included in `k` only. State which is implemented.
+
+*(2026-12-22, T20-TRB-06a)* The name `buoyantKEpsilon` (§165.1) selects this
+term explicitly: kEpsilon with `G_b`, refused in a case without gravity. §165.2
+holds the stable branch to a closed form.
 
 ---
 
@@ -4975,6 +4980,8 @@ by the registry from the case. Requirements that come with it:
   not claimed (§162.6).
   *(2026-12-22, T20-TRB-05)* `kOmegaSSTSAS` (§164) is reached through
   `build_coupled` as SST is, with SST's wall distance and SST's `G_b`.
+  *(2026-12-22, T20-TRB-06a)* `buoyantKEpsilon` (§165) is kEpsilon with that
+  `G_b` by name, here and in `ofgpu-plume`; without gravity it is refused.
 - An LES in the coupled solvers uses the §16 delta machinery, with van
   Driest damping fed by the wall distance where the delta spec asks for it.
 - `simulationType LES` with a `RAS { model ...; }` block present (or vice
@@ -71630,3 +71637,111 @@ unsteadiness.
 * The source beside a transition model or a hybrid length scale, in the rho-weighted form, or on a decomposed mesh.
 * The source with buoyancy, beyond SST's `G_b` being carried unchanged.
 * `Q_SAS` as an output field, and JSONC keys for its coefficients.
+
+---
+
+## 165. buoyantKEpsilon — k-epsilon with section 17's buoyancy production, by name (T20-TRB-06a, `src/models/registry.rs`)
+
+*(2026-12-22.)* `buoyantKEpsilon` is §6.1's standard k-epsilon (Launder & Spalding 1974) with §17's buoyancy production
+`G_b` (Rodi 1987; Henkes, van der Vlugt & Hoogendoorn 1991). It adds no term, no coefficient and no kernel: it is what
+`kEpsilon` already runs in the three buoyant drivers when the case has gravity. The name lets a case state that the
+term is part of its closure, and be refused where the term cannot exist.
+
+### 165.1 The name
+
+```
+RAS { model buoyantKEpsilon;  buoyantKEpsilonCoeffs { Cmu 0.09; C1 1.44; C2 1.92; C3 0; sigmak 1; sigmaEps 1.3; } }
+```
+
+* **The term.** `G_b` in the form the case's buoyancy selects: §17's density-ratio form or §121.6's Boussinesq form.
+  `C_3` is Henkes' unless `C3Buoyancy` states a constant. The unstable branch enters both equations, the stable branch
+  k only.
+* **Coefficients.** kEpsilon's six, from `buoyantKEpsilonCoeffs { }` or directly from `RAS`, through the reader
+  `kEpsilon`, `LaunderSharmaKE` and `ofgpu-plume` share (`k_epsilon_coeffs`). As for `kEpsilon`, a key nobody reads is
+  not refused.
+* **Drivers.** `ofgpu-buoyant` and `ofgpu-lowmach` through `build_coupled`, and `ofgpu-plume`, each only in a case with
+  gravity. `ofgpu-k-epsilon`, `ofgpu-k-omega`, `ofgpu-sa`, `ofgpu-vof`, `ofgpu-compressible` and `ofgpu-datacentre`
+  refuse it, and so does `ofgpu-lowmach -rigidBody` (§161.16: not one of the verified models). A driver that points
+  elsewhere says `ofgpu-buoyant, ofgpu-lowmach or ofgpu-plume (with gravity; SPEC-LIT 165.1)`.
+* **A variant, not an alias.** *DESIGN.* An alias row for `kEpsilon` would have been accepted by `ofgpu-k-epsilon`, which
+  forms no `G_b`: §13.4's substitution. As a variant of its own it makes every driver decide.
+* **`wallTreatment lowRe`** is refused as for `kEpsilon`: it is a high-Reynolds closure. Its mixing rate is
+  `epsilon/k`, and its fields are `k`, `epsilon` and `nut`.
+
+**R1, without gravity.** `G_b` is then identically zero, so the name would promise a term the run cannot form. Refused by
+name, before the model is built:
+
+> setting: ``momentumTransport/RAS/model (`buoyantKEpsilon` in a case without gravity)``; menu: `kEpsilon`; reason:
+> `SPEC-LIT 165.1: buoyantKEpsilon is kEpsilon with section 17's buoyancy production G_b, which is identically zero
+> without gravity - the name would promise a term this run cannot form. Write kEpsilon, or give the case gravity`;
+> fallback: `nothing - a buoyantKEpsilon run without gravity is refused`
+
+The definition is an identity and T-B1 below is its proof. It makes no claim about any other code's model of that name.
+No capture gate is added: the variant launches exactly the kernels of `kEpsilon`, whose §81 gate
+(`a_fixed_iteration_correct_captures_into_a_cuda_graph`) stands for both. That gate's case has no gravity, so the
+launches of `G_b` are not in it, under either name.
+
+### 165.2 Buoyancy-damped decay in a stable stratification
+
+Homogeneous turbulence at rest (`G = 0`, `div U = 0`) in a layer whose temperature rises with height at a constant rate,
+with §121.6's form and `N^2 = beta |g| dT/dz`. `G_b < 0`, so it is in the k equation alone:
+
+```
+G_b     = beta nu_t (g . grad T)/Pr_t = -nu_t N^2/Pr_t
+dk/dt   = -eps - C_mu (k^2/eps) N^2/Pr_t             d eps/dt = -C_2 eps^2/k
+
+d tau/dt = (C_2 - 1) - (C_mu N^2/Pr_t) tau^2,   tau = k/eps                                        (165.1)
+tau(t)   = tau* tanh(th),   th = a t + atanh(tau0/tau*)
+           tau* = sqrt((C_2 - 1) Pr_t/(C_mu N^2)),   a = sqrt((C_2 - 1) C_mu N^2/Pr_t)             (165.2)
+k(t)     = k0 (sinh th0/sinh th)^(1/(C_2 - 1)) (cosh th0/cosh th),   th0 = th(0)                   (165.3)
+N tau*   = sqrt((C_2 - 1) Pr_t/C_mu) = 2.9477 at the defaults                                      (165.4)
+```
+
+(165.1) is the quotient rule on `k/eps`: `d tau/dt = (dk/dt)/eps - k (d eps/dt)/eps^2`. It is a Riccati equation with
+constant coefficients, whose solution from `tau0 < tau*` is (165.2). (165.3) integrates
+`d ln k/dt = -1/tau - (C_mu N^2/Pr_t) tau`, where `1/(a tau*) = 1/(C_2 - 1)` and `C_mu N^2 tau*/(Pr_t a) = 1`.
+Without gravity the last term is absent and `tau = tau0 + (C_2 - 1) t`.
+
+The solver's own scheme on this problem (§6.1's order of work, Patankar's splits, implicit Euler) is
+
+```
+nut_n   = min(C_mu k_n^2/e_n, nutMax)
+e_{n+1} = (e_n/dt)/(1/dt + C_2 e_n/k_n)
+k_{n+1} = (k_n/dt)/(1/dt + e_{n+1}/k_n + nut_n N^2/(Pr_t k_n))
+```
+
+which is first order in `dt`; the device is held to it and to (165.2)-(165.3) separately.
+
+The fixture is a 2x2x4 box of unit cells, `T = 300 + z`, `g = (0, 0, -8)`, `beta = 0.125` (so `N^2 = 1` exactly in
+binary), `Pr_t = 0.85`, `nu = 1e-3`, `k0 = 1e-2`, `eps0 = 2e-2`, to `t = 5` s. The tests are in
+`models::registry::tests::buoyant_ke`.
+
+| | Check | Class | Bar | Measured |
+|---|---|---|---|---|
+| T-B1 | `buoyantKEpsilon` is `kEpsilon` with gravity: 20 corrections on the stable layer and on an unstable sheared one (`T = 300 - 2z`, Henkes' `C_3` between 0 and 1); k, epsilon and `nu_t`, cells and boundary faces; the same start without gravity ends on another k | D | bit for bit | holds in both builds |
+| T-B2 (a) | every cell's k and epsilon at 5 s against the recurrence, `C_2` 1.92 and 1.80 (stated in `buoyantKEpsilonCoeffs`), `dt` 0.01 and 0.005 | R | 1e-12 in f64, 1e-4 under `single`, relative | f64 k 9.3e-15, epsilon 5.7e-15; single k 1.9e-6, epsilon 1.3e-6 (worst of the four runs) |
+| T-B2 (b) | `tau(5)` and `k(5)` against (165.2)-(165.3) | closed form | tau 7e-3 and 3.5e-3, k 0.10 and 0.05, at `dt` 0.01 and 0.005; order in [0.9, 1.1] | below |
+| T-B3 | `kEpsilon` without gravity: `tau(5)` against `tau0 + (C_2 - 1) t = 5.1`, `dt` 0.01; more than 30 % above T-B2's | closed form | 6e-3 | 4.829e-3 in both builds; the stratified run is 45.73 % below it |
+| T-B4 | R1's text; `ofgpu-plume`'s R1 and its `turbulence off`; `ofgpu-k-epsilon`; `-rigidBody` | refusal | | holds |
+| T-B5 | the name selects the variant, its fields, its menu entry and its mixing rate; the six coefficients are the ones the call sites read inline; `buoyantKEpsilonCoeffs { C1 1.6; }` reaches `C_1` | D | | holds in both builds |
+
+T-B2 (b), relative errors at 5 s:
+
+| `C_2` | exact tau, k | build | tau, dt 0.01 / 0.005 | k, dt 0.01 / 0.005 | order tau / k |
+|---|---|---|---|---|---|
+| 1.92 | 2.7686816, 1.7216202e-4 | f64 | 4.508e-3 / 2.275e-3 | 6.931e-2 / 3.465e-2 | 0.987 / 1.000 |
+| 1.92 | | single | 4.509e-3 / 2.275e-3 | 6.931e-2 / 3.465e-2 | 0.987 / 1.000 |
+| 1.80 | 2.5490562, 1.4846149e-4 | f64 | 5.444e-3 / 2.750e-3 | 7.802e-2 / 3.897e-2 | 0.985 / 1.002 |
+| 1.80 | | single | 5.445e-3 / 2.749e-3 | 7.802e-2 / 3.896e-2 | 0.986 / 1.002 |
+
+At driver level (2026-12-22, f64), `cases/plumeB` in `ofgpu-buoyant` (5 iterations) and `ofgpu-plume` (50), and
+`cases/plume.jsonc` in `ofgpu-lowmach` (20), run under both names: every field file is byte-identical, and what differs
+is the name itself, in the case, in the `turbulence model` lines and in `ofgpu-lowmach`'s `yPlus.json`.
+
+### 165.3 Not claimed
+
+* Measured stratified-flow data: T-B2 holds the scheme to the model's own closed form and nothing more.
+* The stable branch in the epsilon equation: off, and no case can switch it on.
+* A k-omega analogue of (165.1)-(165.4).
+* `ofgpu-plume` beyond the identity with `kEpsilon`.
+* JSONC `physics.turbulence.coeffs` under this name: still refused (§134.8).
