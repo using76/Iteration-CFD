@@ -150,6 +150,13 @@ pub struct JsonCase {
     /// refuses the case by name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vent: Option<crate::dust::vent::JsonVent>,
+    /// SPEC-LIT §20.12: the two phases of an `ofgpu-vof` case
+    /// (`crate::io::case_vof`). Absent (the default) is every case this
+    /// reader has ever built; present, it lowers to [`LoweredCase::vof`] and
+    /// every driver but `ofgpu-vof` refuses the case by name. In such a case
+    /// `initial.p`, `patches[].p` and a region's `p` are `p_rgh`, in Pa.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vof: Option<crate::io::case_vof::JsonVof>,
     /// SPEC-LIT §158.10: the directory of the case FILE, which a relative
     /// `mesh.path` resolves against. Set by [`read_case_jsonc`]; `None` from
     /// [`read_case_jsonc_str`] and never serialised.
@@ -1132,6 +1139,11 @@ pub struct JsonPatchRule {
     /// states, required there and refused on every other kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freestream: Option<JsonFreestream>,
+    /// SPEC-LIT §20.12: phase 1's volume fraction, in a case with a `vof`
+    /// block only. Absent, a wall takes `zeroGradient` and an `open` rule
+    /// `inletOutlet` at 0; an `inlet` rule must state it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<ScalarBc>,
 }
 
 // ---- initial -----------------------------------------------------------
@@ -1168,17 +1180,23 @@ pub struct JsonInitial {
     /// kOmegaSSTLM's transported Re_theta_t (SPEC-LIT 89.1); from the free stream's Tu (89.2).
     #[serde(rename = "ReThetat", default, skip_serializing_if = "Option::is_none")]
     pub re_thetat: Option<f64>,
-    /// SPEC-LIT 125.8.1: `initial.regions`, the boxes that override `U`, `p`
-    /// and/or `T` in the cells whose centre lies in them. Only
-    /// `ofgpu-compressible` applies them, and [`JsonCase::lower`] refuses
-    /// them on a case without `physics.compressible`. Absent means uniform.
+    /// Phase 1's volume fraction, in [0, 1] (SPEC-LIT 20.12): required with a
+    /// `vof` block and refused without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<f64>,
+    /// SPEC-LIT 125.8.1: `initial.regions`, the boxes that override `U`, `p`,
+    /// `T` and/or `alpha` in the cells whose centre lies in them.
+    /// `ofgpu-compressible` applies them (`physics.compressible`),
+    /// `ofgpu-lowmach` on a case with a `dust.cloud`, `ofgpu-vof` on one with
+    /// a `vof` block; [`JsonCase::lower`] refuses them on any other case.
+    /// Absent means uniform.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regions: Vec<JsonInitialRegion>,
 }
 
 /// One `initial.regions` entry (SPEC-LIT 125.8.1): a box of cell centres,
 /// each stated field overriding the uniform `initial` value in the cells
-/// whose centre falls inside it. Only `ofgpu-compressible` applies a region.
+/// whose centre falls inside it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JsonInitialRegion {
@@ -1196,6 +1214,10 @@ pub struct JsonInitialRegion {
     /// one to override.
     #[serde(rename = "T", default, skip_serializing_if = "Option::is_none")]
     pub t: Option<f64>,
+    /// Phase 1's volume fraction in the region's cells, in [0, 1]
+    /// (SPEC-LIT 20.12); absent keeps `initial.alpha`. Needs a `vof` block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<f64>,
 }
 
 // ---- numerics ------------------------------------------------------------
@@ -1362,22 +1384,26 @@ pub struct JsonRun {
     /// The time step. Honoured; `-deltaT` on the command line overrides it.
     #[serde(rename = "deltaT")]
     pub delta_t: f64,
-    /// `false` (the default) is honoured, because a fixed step is what every
-    /// driver that reads a JSONC case does.
+    /// `false` (the default) is a fixed step, which every driver honours.
     ///
-    /// `true` is a SPEC-LIT S13.4 ERROR naming the alternatives: no such
-    /// driver adjusts its own step. `ofgpu-vof` is the one adaptive loop in
-    /// this crate (`controlDict` `adjustTimeStep` + `maxCo`, or `-maxCo`) and
-    /// it takes an OpenFOAM case directory. `-permissive` substitutes a fixed
-    /// step of `deltaT` and says so.
+    /// `true` is honoured by `ofgpu-vof` alone (SPEC-LIT 20.12), the one
+    /// adaptive loop in this crate, which reads `adjustTimeStep`, `maxCo` and
+    /// `maxDeltaT` here. Any other driver answers with a SPEC-LIT S13.4 ERROR
+    /// naming the alternatives; `-permissive` there substitutes a fixed step
+    /// of `deltaT` and says so.
     #[serde(rename = "adjustTimeStep", default)]
     pub adjust_time_step: bool,
-    /// The Courant ceiling an adaptive step would hold. A SPEC-LIT S13.4
-    /// ERROR whenever present, for the same reason as `adjustTimeStep`: it
-    /// only means anything to a loop that adjusts its step, and no driver
-    /// reading this format has one.
+    /// The Courant ceiling an adaptive step holds. A SPEC-LIT S13.4 ERROR in
+    /// every driver but `ofgpu-vof`, for the same reason as
+    /// `adjustTimeStep`: it only means anything to a loop that adjusts its
+    /// step.
     #[serde(rename = "maxCo", default, skip_serializing_if = "Option::is_none")]
     pub max_co: Option<f64>,
+    /// The largest `deltaT` an adaptive step may rise to, s (SPEC-LIT 20.12):
+    /// `ofgpu-vof` only, refused elsewhere as `maxCo` is. Absent is no
+    /// ceiling.
+    #[serde(rename = "maxDeltaT", default, skip_serializing_if = "Option::is_none")]
+    pub max_delta_t: Option<f64>,
 }
 
 // ---- output ----------------------------------------------------------
@@ -1723,6 +1749,8 @@ pub struct RunControl {
     /// apart - SPEC-LIT §13.4. Collapsing them with `unwrap_or(0.0)` is what
     /// this field used to do, and it was read by nobody at all.
     pub max_co: Option<Scalar>,
+    /// `run.maxDeltaT` (SPEC-LIT 20.12), an `Option` for the same reason.
+    pub max_delta_t: Option<Scalar>,
 }
 
 /// A window region, resolved to cell indices against the block's own node
@@ -1942,6 +1970,12 @@ pub struct LoweredCase {
     /// SPEC-LIT §158.8: the `vent` block, lowered onto the one-domain vent's
     /// spec. `None` for every case without the block.
     pub vent: Option<crate::dust::vent::VentSpec>,
+    /// SPEC-LIT §20.12: the `vof` block, lowered. `None` for every case
+    /// without the block.
+    pub vof: Option<crate::io::case_vof::LoweredVof>,
+    /// SPEC-LIT §20.12: `alpha.<phase1>`; `Some` exactly when [`Self::vof`]
+    /// is.
+    pub alpha_field: Option<LoweredScalarField>,
     /// SPEC-LIT 125.8.1: `initial.regions`, in file order - a later entry
     /// overrides an earlier one where their boxes overlap. Empty for every
     /// case without the block.
@@ -1966,6 +2000,8 @@ pub struct LoweredInitialRegion {
     pub u: Option<[f64; 3]>,
     pub p: Option<f64>,
     pub t: Option<f64>,
+    /// Phase 1's fraction (SPEC-LIT 20.12), in a case with a `vof` block.
+    pub alpha: Option<f64>,
 }
 
 impl LoweredCase {
@@ -2033,6 +2069,20 @@ impl LoweredCase {
             Some(_) => Err(Error::Refused(
                 "physics.compressible: the gas block is run by ofgpu-compressible only; \
                  this driver would ignore it (SPEC-LIT §122.6, §125.8.3)"
+                    .into(),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// SPEC-LIT §20.12: a driver's refusal of a case that states the `vof`
+    /// block. Only `ofgpu-vof` solves two phases; `Ok` for every case without
+    /// the block.
+    pub fn refuse_vof(&self) -> Result<()> {
+        match self.vof {
+            Some(_) => Err(Error::Refused(
+                "vof: the vof block is run by ofgpu-vof (SPEC-LIT 20.12); this driver solves \
+                 one phase"
                     .into(),
             )),
             None => Ok(()),
@@ -2179,6 +2229,18 @@ impl LoweredCase {
         solver_for(&self.solvers, var)
     }
 
+    /// [`Self::solver_for`] with the pattern of the rule that governs `var`,
+    /// and `None` where no rule matches - for a driver whose refusal has to
+    /// name the rule (SPEC-LIT 20.12).
+    pub fn solver_rule_for(&self, var: &str) -> Result<Option<(String, SolverControls)>> {
+        for rule in &self.solvers {
+            if Regex::new(&rule.pattern).map_err(Error::Config)?.is_match(var) {
+                return Ok(Some((rule.pattern.clone(), self.solver_for(var)?)));
+            }
+        }
+        Ok(None)
+    }
+
     /// `numerics.relaxation`'s entry for `var`, or `fallback`.
     ///
     /// By the field's OWN name, for the same reason [`Self::solver_for`] is:
@@ -2278,6 +2340,43 @@ LES {{ model {model}; }}
         p: &mut crate::io::fields::RawScalarField,
         t: &mut crate::io::fields::RawScalarField,
     ) -> Result<Vec<usize>> {
+        self.for_each_region_cell(hm, |r, c| {
+            set_region_flow(r, c, u, p);
+            if let Some(v) = r.t {
+                t.internal[c] = v as Scalar;
+            }
+        })
+    }
+
+    /// [`Self::apply_initial_regions`] for a two-phase case (SPEC-LIT
+    /// 20.12): the same cells, `alpha` too, and `T` only where the case has
+    /// one.
+    pub fn apply_initial_regions_with_alpha(
+        &self,
+        hm: &crate::mesh::HostMesh,
+        u: &mut crate::io::fields::RawVectorField,
+        p: &mut crate::io::fields::RawScalarField,
+        mut t: Option<&mut crate::io::fields::RawScalarField>,
+        alpha: &mut crate::io::fields::RawScalarField,
+    ) -> Result<Vec<usize>> {
+        self.for_each_region_cell(hm, |r, c| {
+            set_region_flow(r, c, u, p);
+            if let (Some(v), Some(t)) = (r.t, t.as_mut()) {
+                t.internal[c] = v as Scalar;
+            }
+            if let Some(v) = r.alpha {
+                alpha.internal[c] = v as Scalar;
+            }
+        })
+    }
+
+    /// The one cell test of `initial.regions`: `set(region, cell)` for every
+    /// selected cell, in region order, and the count each region selected.
+    fn for_each_region_cell(
+        &self,
+        hm: &crate::mesh::HostMesh,
+        mut set: impl FnMut(&LoweredInitialRegion, usize),
+    ) -> Result<Vec<usize>> {
         let mut counts = Vec::with_capacity(self.initial_regions.len());
         for (i, r) in self.initial_regions.iter().enumerate() {
             let mut n = 0usize;
@@ -2287,15 +2386,7 @@ LES {{ model {model}; }}
                 if (0..3).any(|k| r.min[k] > xr[k] || xr[k] > r.max[k]) {
                     continue;
                 }
-                if let Some(v) = r.u {
-                    u.internal[c] = Vec3::new(v[0] as Scalar, v[1] as Scalar, v[2] as Scalar);
-                }
-                if let Some(v) = r.p {
-                    p.internal[c] = v as Scalar;
-                }
-                if let Some(v) = r.t {
-                    t.internal[c] = v as Scalar;
-                }
+                set(r, c);
                 n += 1;
             }
             if n == 0 {
@@ -2306,6 +2397,21 @@ LES {{ model {model}; }}
             counts.push(n);
         }
         Ok(counts)
+    }
+}
+
+/// A region's `U` and `p` in cell `c`.
+fn set_region_flow(
+    r: &LoweredInitialRegion,
+    c: usize,
+    u: &mut crate::io::fields::RawVectorField,
+    p: &mut crate::io::fields::RawScalarField,
+) {
+    if let Some(v) = r.u {
+        u.internal[c] = to_vec3(v);
+    }
+    if let Some(v) = r.p {
+        p.internal[c] = v as Scalar;
     }
 }
 
@@ -2471,6 +2577,9 @@ fn validate_constraint_rules(patches: &[JsonPatchRule]) -> Result<()> {
         }
         if rule.t.is_some() {
             return Err(reject("T"));
+        }
+        if rule.alpha.is_some() {
+            return Err(reject("alpha"));
         }
         if rule.turbulence.is_some() {
             return Err(reject("turbulence"));
@@ -3497,7 +3606,7 @@ fn validate_fixed_profile_rules(patches: &[JsonPatchRule]) -> Result<()> {
                 profile,
             )?;
         }
-        for (bc, field) in [(&rule.p, "p"), (&rule.t, "T")] {
+        for (bc, field) in [(&rule.p, "p"), (&rule.t, "T"), (&rule.alpha, "alpha")] {
             if let Some(ScalarBc::FixedProfile { direction, profile, .. }) = bc {
                 check_fixed_profile_scalar(
                     &format!("patches: rule \"{}\" {field}", rule.pattern),
@@ -3582,6 +3691,82 @@ fn t_spec_for(
             unreachable!("freestream_spec answers the compressible presets")
         }
     }
+}
+
+/// `alpha.<phase1>` at one resolved rule (SPEC-LIT 20.12): the rule's own
+/// `alpha` if given; otherwise `zeroGradient` on a wall (the ninety-degree
+/// contact angle of SPEC-LIT 20.4) and `inletOutlet` at 0 on an `open`
+/// boundary, so only phase 2 is drawn back in. An `inlet` states which phase
+/// enters, so one without `alpha` is an error naming the rule.
+fn alpha_spec_for(rule: &JsonPatchRule) -> Result<PatchFieldSpec> {
+    let refuse = |why: &str| {
+        Err(Error::Config(format!("patches[\"{}\"].alpha: {why} (SPEC-LIT 20.12)", rule.pattern)))
+    };
+    match &rule.alpha {
+        Some(ScalarBc::ThermalWallFunction { .. } | ScalarBc::FixedFluxTemperature { .. }) => {
+            return refuse("a temperature condition on a phase fraction; use fixedValue, inletOutlet, zeroGradient or fixedProfile");
+        }
+        Some(bc) => return Ok(scalar_bc_spec(bc)),
+        None => {}
+    }
+    match rule.kind {
+        PatchPresetKind::Wall => Ok(spec("zeroGradient")),
+        PatchPresetKind::Open => Ok(scalar_bc_spec(&ScalarBc::InletOutlet { inlet_value: 0.0 })),
+        PatchPresetKind::Inlet => {
+            refuse("missing; the rule's kind is \"inlet\", and an inlet must say which phase enters")
+        }
+        // As in `u_spec_for`: a placeholder the mesh's topology overrides.
+        PatchPresetKind::Empty | PatchPresetKind::Symmetry | PatchPresetKind::Wedge => {
+            Ok(spec(patch_class(rule.kind)))
+        }
+        PatchPresetKind::Farfield | PatchPresetKind::SupersonicInlet => {
+            refuse("the compressible presets state no phase fraction")
+        }
+    }
+}
+
+/// SPEC-LIT 20.12: a phase fraction needs a `vof` block, and a `vof` block
+/// its initial one; every stated fraction is in [0, 1].
+fn validate_alpha_keys(case: &JsonCase) -> Result<()> {
+    let refuse = |key: String, why: &str| Err(Error::Config(format!("{key}: {why} (SPEC-LIT 20.12)")));
+    let regions = case.initial.regions.iter().enumerate();
+    if case.vof.is_none() {
+        let why = "a phase fraction in a case without a vof block, which no equation would read";
+        if case.initial.alpha.is_some() {
+            return refuse("initial.alpha".into(), why);
+        }
+        if let Some(r) = case.patches.iter().find(|r| r.alpha.is_some()) {
+            return refuse(format!("patches[\"{}\"].alpha", r.pattern), why);
+        }
+        if let Some((i, _)) = regions.clone().find(|(_, r)| r.alpha.is_some()) {
+            return refuse(format!("initial.regions[{i}].alpha"), why);
+        }
+        return Ok(());
+    }
+    let Some(a) = case.initial.alpha else {
+        return refuse("initial.alpha".into(), "missing; a case with a vof block starts from a stated phase fraction");
+    };
+    let bad = |a: f64| !(0.0..=1.0).contains(&a);
+    if bad(a) {
+        return refuse("initial.alpha".into(), &format!("{a} is not a phase fraction in [0, 1]"));
+    }
+    for (i, r) in regions {
+        if let Some(a) = r.alpha.filter(|a| bad(*a)) {
+            return refuse(format!("initial.regions[{i}].alpha"), &format!("{a} is not a phase fraction in [0, 1]"));
+        }
+    }
+    for r in &case.patches {
+        let stated: Vec<f64> = match &r.alpha {
+            Some(ScalarBc::FixedValue { value }) => vec![*value],
+            Some(ScalarBc::InletOutlet { inlet_value }) => vec![*inlet_value],
+            Some(ScalarBc::FixedProfile { profile, .. }) => profile.iter().map(|p| p[1]).collect(),
+            _ => continue,
+        };
+        if let Some(a) = stated.into_iter().find(|a| bad(*a)) {
+            return refuse(format!("patches[\"{}\"].alpha", r.pattern), &format!("{a} is not a phase fraction in [0, 1]"));
+        }
+    }
+    Ok(())
 }
 
 fn turb_bc_spec(bc: &TurbBc) -> PatchFieldSpec {
@@ -4097,6 +4282,7 @@ impl JsonCase {
             delta_t: self.run.delta_t as Scalar,
             adjust_time_step: self.run.adjust_time_step,
             max_co: self.run.max_co.map(|v| v as Scalar),
+            max_delta_t: self.run.max_delta_t.map(|v| v as Scalar),
         };
 
         // ---- fields ---------------------------------------------------
@@ -4105,6 +4291,10 @@ impl JsonCase {
         let compressible = self.physics.compressible.as_ref().map(|c| c.gas()).transpose()?;
         validate_freestream_rules(&self.patches, compressible.as_ref(), self.initial.t)?;
         validate_fixed_profile_rules(&self.patches)?;
+
+        // SPEC-LIT §20.12: the two-phase block and the fraction's keys.
+        let vof = self.vof.as_ref().map(|v| v.lower(&self.physics, self.initial.t)).transpose()?;
+        validate_alpha_keys(self)?;
 
         // ---- SPEC-LIT 125.8.1: initial.regions --------------------------
         // Lowered here, BEFORE any field, so a case that names a region it
@@ -4115,9 +4305,9 @@ impl JsonCase {
         // without `initial.T` has already been refused above.
         let mut initial_regions: Vec<LoweredInitialRegion> = Vec::with_capacity(self.initial.regions.len());
         for (i, r) in self.initial.regions.iter().enumerate() {
-            if r.u.is_none() && r.p.is_none() && r.t.is_none() {
+            if r.u.is_none() && r.p.is_none() && r.t.is_none() && r.alpha.is_none() {
                 return Err(Error::Config(format!(
-                    "initial.regions[{i}]: the box states none of U, p or T - a region that \
+                    "initial.regions[{i}]: the box states none of U, p, T or alpha - a region that \
                      overrides nothing is not a setting (SPEC-LIT 125.8.1)"
                 )));
             }
@@ -4151,6 +4341,7 @@ impl JsonCase {
                 u: r.u,
                 p: r.p,
                 t: r.t,
+                alpha: r.alpha,
             });
         }
         // The driver gate, after each stated region has been checked to
@@ -4158,13 +4349,16 @@ impl JsonCase {
         // applies regions, so any other driver must not lower a case that
         // names one - a run would silently ignore it. SPEC-LIT 159.12: the
         // exception is a case that states a dust.cloud - `ofgpu-lowmach`
-        // applies its regions as the hot kernel that lights the cloud.
+        // applies its regions as the hot kernel that lights the cloud. SPEC-LIT
+        // 20.12: and a case with a `vof` block, whose regions `ofgpu-vof`
+        // applies.
         let cloud_stated = self.dust.as_ref().and_then(|d| d.cloud.as_ref()).is_some();
-        if !initial_regions.is_empty() && compressible.is_none() && !cloud_stated {
+        if !initial_regions.is_empty() && compressible.is_none() && !cloud_stated && vof.is_none() {
             return Err(Error::Config(
                 "initial.regions: only ofgpu-compressible applies regions - the case must \
                  state physics.compressible for its gas law to carry them (SPEC-LIT 125.8.1); \
-                 ofgpu-lowmach applies them to a case that states a dust.cloud (SPEC-LIT 159.12)."
+                 ofgpu-lowmach applies them to a case that states a dust.cloud (SPEC-LIT 159.12), \
+                 and ofgpu-vof to a case that states a vof block (SPEC-LIT 20.12)."
                     .to_string(),
             ));
         }
@@ -4240,6 +4434,24 @@ impl JsonCase {
             internal_uniform: t as Scalar,
             boundary: t_boundary,
         });
+
+        // SPEC-LIT §20.12: phase 1's fraction, on the same patches.
+        let alpha_field = match (&vof, self.initial.alpha) {
+            (Some(v), Some(a)) => {
+                let mut boundary = BTreeMap::new();
+                for name in &names {
+                    let rule = resolve_patch_rule(&self.patches, name)?;
+                    boundary.insert(name.clone(), alpha_spec_for(rule)?);
+                }
+                Some(LoweredScalarField {
+                    name: format!("alpha.{}", v.names[0]),
+                    dimensions: "[0 0 0 0 0 0 0]".to_string(),
+                    internal_uniform: a as Scalar,
+                    boundary,
+                })
+            }
+            _ => None,
+        };
 
         // ---- turbulence closure fields ---------------------------------
         // Dimensions match what `crate::field_setup`'s own drivers write
@@ -4569,6 +4781,8 @@ impl JsonCase {
             dust,
             cloud,
             vent,
+            vof,
+            alpha_field,
             initial_regions,
             poly_mesh,
         })
@@ -6380,6 +6594,7 @@ mod tests {
                 ks: None,
                 cs: None,
                 freestream: None,
+                alpha: None,
             },
             JsonPatchRule {
                 pattern: ".*".to_string(),
@@ -6399,6 +6614,7 @@ mod tests {
                 ks: None,
                 cs: None,
                 freestream: None,
+                alpha: None,
             },
         ];
 
@@ -8079,6 +8295,7 @@ mod tests {
                 u: None,
                 p: Some(-90000.0),
                 t: Some(278.69221457362016),
+                alpha: None,
             },
             LoweredInitialRegion {
                 min: [0.75, -1.0, -1.0],
@@ -8086,6 +8303,7 @@ mod tests {
                 u: Some([1.0, 0.0, 0.0]),
                 p: Some(-1.0),
                 t: None,
+                alpha: None,
             },
         ];
         let mut u = l.u_field.to_raw(hm.n_cells);
@@ -8116,7 +8334,7 @@ mod tests {
 
         // A box off the mesh is refused by name.
         l.initial_regions
-            .push(LoweredInitialRegion { min: [2.0; 3], max: [3.0; 3], u: None, p: Some(-1.0), t: None });
+            .push(LoweredInitialRegion { min: [2.0; 3], max: [3.0; 3], u: None, p: Some(-1.0), t: None, alpha: None });
         let e = l
             .apply_initial_regions(&hm, &mut u, &mut p, &mut t)
             .expect_err("the off-mesh box")
@@ -8343,5 +8561,41 @@ mod tests {
         let e = trb02_lower(&lm).err().expect("the inlet without ReThetat is refused").to_string();
         assert!(e.contains("has no \"ReThetat\" condition"), "{e}");
         assert!(e.contains("initial.ReThetat is given"), "{e}");
+    }
+
+    /// L-J5 (T20-VOF-09, SPEC-LIT 20.12): the two-phase keys are in the
+    /// schema, all optional - no definition's `required` list moved.
+    #[test]
+    fn the_vof_keys_are_in_the_schema_and_no_required_list_moved() {
+        let s: serde_json::Value = serde_json::from_str(&emit_schema()).expect("the schema is JSON");
+        let defs = s.get("$defs").or_else(|| s.get("definitions")).expect("definitions");
+        for d in ["JsonVof", "JsonVofPhase", "JsonVofAlpha", "JsonMarangoni", "JsonPhaseChange"] {
+            assert!(defs.get(d).is_some(), "no definition {d}");
+        }
+        assert!(s["properties"].get("vof").is_some(), "no vof at the root");
+        for (d, p) in [
+            ("JsonPatchRule", "alpha"),
+            ("JsonInitial", "alpha"),
+            ("JsonInitialRegion", "alpha"),
+            ("JsonRun", "maxDeltaT"),
+        ] {
+            assert!(defs[d]["properties"].get(p).is_some(), "{d} has no {p}");
+        }
+        // The lists of the schema shipped before the two-phase keys.
+        for (d, required) in [
+            ("", &["name", "mesh", "physics", "patches", "initial", "numerics", "run"][..]),
+            ("JsonPhysics", &["gravity", "fluid", "buoyancy"]),
+            ("JsonFluid", &["nu", "Pr", "Prt", "TRef"]),
+            ("JsonPatchRule", &["match", "kind"]),
+            ("JsonInitial", &["U", "p"]),
+            ("JsonInitialRegion", &["box"]),
+            ("JsonRun", &["endTime", "deltaT"]),
+            ("JsonNumerics", &["algorithm", "ddt", "div", "grad", "laplacian", "solvers"]),
+            ("JsonAlgorithm", &["kind"]),
+            ("JsonSolverRule", &["match", "solver", "preconditioner", "tolerance"]),
+        ] {
+            let of = if d.is_empty() { &s["required"] } else { &defs[d]["required"] };
+            assert_eq!(*of, serde_json::json!(required), "{d}: its required list moved");
+        }
     }
 }

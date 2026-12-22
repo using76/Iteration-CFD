@@ -146,7 +146,7 @@ cd cases
 
 ## JSONC 케이스 (`*.jsonc`)
 
-`ofgpu-lowmach`와 `ofgpu-k-epsilon`은 OpenFOAM 케이스 디렉터리 대신 주석과
+`ofgpu-lowmach`, `ofgpu-k-epsilon`, `ofgpu-compressible`, `ofgpu-vof`는 OpenFOAM 케이스 디렉터리 대신 주석과
 trailing comma를 허용하는 JSON 파일 하나로도 케이스를 읽습니다
 (`docs/05-io-redesign.md` §4.1; 스키마는 `docs/schema/case-1.json`,
 `ofgpu::io::case_json::emit_schema`로 자동 생성). 디렉터리 대신 `.jsonc`/`.json`
@@ -158,6 +158,7 @@ trailing comma를 허용하는 JSON 파일 하나로도 케이스를 읽습니�
 실패합니다. `ofgpu-plume`, `ofgpu-k-omega`, `ofgpu-vof`도 마찬가지로 디렉터리
 전용입니다. 문서가 실제와 어긋난 것 자체가 SPEC-LIT §13.4.1이 말하는 결함의
 문서 쪽 절반이라 여기 남겨 둡니다.
+*(2026-12-22)* T20-VOF-09부터 `ofgpu-vof`는 JSONC도 읽습니다(SPEC-LIT §20.12).
 
 **JSONC 케이스가 이름은 대지만 어떤 드라이버도 구현하지 않는 블록**
 (SPEC-LIT §13.4.2): `output` 블록 전체, `run.adjustTimeStep: true`,
@@ -166,6 +167,8 @@ trailing comma를 허용하는 JSON 파일 하나로도 케이스를 읽습니�
 스텝을 조절하는 `ofgpu-vof`)을 이름으로 밝힙니다. `-permissive`는 무엇으로
 대체했는지 출력하고 계속 진행합니다. `run.endTime`/`run.deltaT`와
 `adjustTimeStep: false`는 그대로 지켜집니다.
+*(2026-12-22)* `ofgpu-vof`는 자신의 JSONC 케이스에서 `run.adjustTimeStep`, `run.maxCo`,
+`run.maxDeltaT`를 지키고 `output` 블록은 거부합니다(SPEC-LIT §20.12).
 
 `mesh.grading` — 축별 격자 조밀화(선택). 기본은 균일 격자이며, 이 키가 아예
 없거나 축 항목이 비어 있으면 이전과 **비트 단위로 동일한** 메쉬가 나옵니다.
@@ -302,6 +305,7 @@ Neumann이 되어 더하는 상수만큼 부정확해지는데(§8.5가 압력�
 | `pipeTurb2358.jsonc` | `ofgpu-lowmach` | **SPEC-LIT §143.5** — 위와 같은 관, Re_tau = 2358, g_z = 163.567108 m/s2, level 1. 실측(level 2, 80 000 반복): U_b 30.005245, f 0.0181678, Prandtl +0.84 %, Blasius +1.84 %(둘 다 밴드 안), 로그법칙 1.230(**MISSES**), 중심 결손 -18.39 %(**MISSES**, 모델의 중심 와점성 때문, §114.3); oracle과 4e-6 이내 |
 | `compressibleTube.jsonc` | `ofgpu-compressible` | **SPEC-LIT §125.8** — `ofgpu-compressible` 드라이버 시험(src/bin/compressible.rs, CMP-15)이 돌리는 50셀 관을 스튜디오의 압축성 템플릿으로 둔 것(docs/17 CMP-29). 길이 1 m, 단면 한 셀; 공기(`physics.compressible`: gamma 1.4, W 0.0289647 kg/mol, Sutherland 점성, pOperating 1e5 Pa — p는 그 둘레의 게이지 압력) 300 K, 50 m/s, 320 K 고정속도 입구, 고정 p 출구, 대칭 측면; 과도 Euler 1e-5 s 세 걸음. **충격파관이 아닙니다**: JSONC `initial`은 균일하여 Sod의 불연속을 적을 수 없고, Sod 게이트는 `ofgpu-validate`의 몫(docs/17 CMP-19)입니다. **미검증**: 스모크 케이스이며 어떤 게이트도 그 값을 읽지 않습니다 |
 | `sodShockTube.jsonc` | `ofgpu-compressible` | **SPEC-LIT §125.8.1** — Sod 충격파관(Sod 1978)을 JSONC `initial.regions`로 적은 케이스(docs/17 CMP-28). Gate CMP-SOD(§127.6.1)와 같은 200셀 관, 공기 mu 0, p_op = p_L = 1e5 Pa; 오른쪽 절반(x >= 0.5)은 p -90000, T 278.69 K. 게이트의 PIMPLE leg(외부 5회, p 비완화, van Leer)로 176 스텝에 t = 6.3246e-4 s까지. 게이트가 아니며 정해와 비교하는 시험은 없습니다. 실측: f64 25.3 s, f32 39.3 s, bound 없음 |
+| `damBreak.jsonc` | `ofgpu-vof` | **SPEC-LIT §20.12** — 두 상(물/공기) 댐 붕괴의 JSONC 케이스: `ofgpu-generate-mesh damBreak <dir> 60 36 1`이 디렉터리로 쓰는 케이스와 같은 유체·수치 설정이다. 0.25 x 0.15 m 수조 왼쪽 아래의 0.05 x 0.1 m 물기둥을 `initial.regions[].alpha`로 적었다. `p`는 `p_rgh`(Pa)이다. 대기 경계의 속도는 `inletOutlet`이다(생성기는 `pressureInletOutletVelocity`를 쓴다). 게이트가 아니라 예제다. |
 | `nh3PuffBox.jsonc` | `ofgpu-lowmach` | **SPEC-LIT §133.13** — 비반응 화학종 혼합물(T20-SPC-01)의 예제: 2 x 1 x 1 m 상자(`cells [40, 20, 20]`)에 공기가 `airInlet`(x 최소면)으로 0.5 m/s 들어오고, 바닥의 0.2 m 정사각 창 `nh3Inlet`(4 x 4 칸)으로 순수 NH3가 0.1 m/s 들어옵니다. `species` 블록에 `chemistry`/`combustion` 블록이 없으므로 반응 없는 가변밀도 혼합물로 돕니다: NH3를 풀고 AIR는 `1 - 합`으로 닫으며, 밀도는 (133.19)-(133.20)의 혼합물 상태방정식입니다. `W`(kg/mol)는 NH3 0.017031(표준 원자량 N 14.007, H 1.008)과 AIR 0.0289647(드라이버 기본 기체), `D_NH3` 2.0e-5 m2/s는 **인용값이 아닌 예시 크기**이고(T20-SPC-06), `cp`는 `species.cp`로 구성원마다 줍니다(NH3 2093.4 J/(kg K)는 NIST-JANAF 표 H-083의 Cp°(298.15 K) 35.652 J/(K mol)를 위의 `W`로 나눈 값, AIR 1006은 드라이버 기본값, SPEC-LIT §133.14). 케이스가 등온이므로 이 실행에서 `cp`는 결과를 바꾸지 않고 키를 보여 줍니다. 중력 `[0, 0, -9.81]`이 켜져 있고 체적력이 혼합물 밀도(§133.14의 가상 온도)를 읽으므로 암모니아가 떠오릅니다. `endTime` 4 s, `deltaT` 0.01 s. **시연이며 검증된 확산 케이스가 아닙니다** |
 | `nh3LeakBox.jsonc` | `ofgpu-lowmach` | **SPEC-LIT §133.15** — 비반응 혼합물의 체적 원천·초기 영역·시간 변화 유입구(T20-SPC-03) 예제: `nh3PuffBox.jsonc`와 같은 상자·공기 흐름·`W`·`D_NH3`·`cp`·중력에, 바닥 창 `nh3Inlet`의 NH3를 `uniformFixedValue` 표 `[[0, 1], [2, 1], [2.1, 0]]`로 주어 2 s 동안 순수 암모니아를 내보낸 뒤 공기로 바꾸고(시간에 따라 바뀌는 것은 `Y`뿐이며 창의 `U`는 0.1 m/s 그대로), `species.sources`로 상자 `[0.4, 0.4, 0]`-`[0.6, 0.6, 0.1]`(32칸, 4.0e-3 m3)에 NH3 1.0e-3 kg/s(0.25 kg/(m3 s))를 넣고, `species.regions`로 `[1.2, 0.2, 0]`-`[1.6, 0.8, 0.3]`에 NH3 0.02의 초기 구름을 둡니다. 원천이 더한 기체는 (133.33)-(133.35)대로 출구로 나갑니다. 정상상태 실행(`-iters`)은 창의 표를 `fixedValue`로 바꿔야 합니다(D7). `endTime` 4 s, `deltaT` 0.01 s, 전체 400 스텝(`-endTime 4 -deltaT 0.01`)이 11.1 s(f64, RTX 5070 Ti). **시연이며 검증된 확산 케이스가 아닙니다** |
 | `nozzle/` | `ofgpu-compressible` | **SPEC-LIT §125.8.2** — Gate CMP-NOZ의 아음속 덕트(§127.5.2)를 OpenFOAM 케이스 디렉터리로 둔 레시피(docs/17 CMP-28). polyMesh는 `nozzle_duct(&DuctSpec::default())`에 시험으로 고정. p_b/p_t1 = 0.95, localEuler maxCo 1, 15000 반복. 게이트는 M(x) 기준을 미달합니다(6.001e-3 대 0.005). 실측: f64 463 s, bound 없음; 실행법은 `cases/nozzle/README.md` |

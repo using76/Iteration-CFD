@@ -246,7 +246,7 @@ impl Default for VofProperties {
 }
 
 impl VofProperties {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if !(self.rho1 > 0.0) || !(self.rho2 > 0.0) {
             return Err(Error::Config(format!(
                 "vof: rho1 = {} and rho2 = {}; a mixture density \
@@ -431,7 +431,7 @@ impl Default for VofControls {
 }
 
 impl VofControls {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if !(self.delta_t > 0.0) || !self.delta_t.is_finite() {
             return Err(Error::Config(format!(
                 "vof: deltaT = {}; a VOF run is transient and needs a finite \
@@ -4867,7 +4867,7 @@ fn one_spelling<T: PartialEq + Copy>(a: AlphaEntry<T>, b: AlphaEntry<T>) -> Resu
 
 /// The registry's spellings of the three closures `ofgpu-vof` runs in the
 /// mixture (SPEC-LIT 20.6).
-const VOF_RAS_MODELS: [&str; 6] = ["kEpsilon", "KEpsilon", "realizableKE", "RealizableKE", "kOmegaSST", "KOmegaSST"];
+pub(crate) const VOF_RAS_MODELS: [&str; 6] = ["kEpsilon", "KEpsilon", "realizableKE", "RealizableKE", "kOmegaSST", "KOmegaSST"];
 
 /// The case's `constant/momentumTransport` (or `turbulenceProperties`, the
 /// first that exists), with its file name; `None` when it has neither.
@@ -5143,6 +5143,18 @@ impl VofRas {
             );
             return Ok(None);
         }
+        // Before `read_case_controls`, whose own reader refuses the entry for
+        // the drivers that have no adaptive step.
+        Self::refuse_adaptive_step(&model, ctrl)?;
+        let cc = crate::io::case::read_case_controls(case_dir)?;
+        let diss = if model.contains("Omega") { "omega" } else { "epsilon" };
+        let k_relax = crate::io::case::relaxation_factor(&cc.fv_solution, "k", 1.0)?;
+        let eps_relax = crate::io::case::relaxation_factor(&cc.fv_solution, diss, 1.0)?;
+        Self::from_controls(cc, &model, k_relax, eps_relax, props, ctrl).map(Some)
+    }
+
+    /// The models take deltaT once, at construction (SPEC-LIT 20.6).
+    fn refuse_adaptive_step(model: &str, ctrl: &VofControls) -> Result<()> {
         if ctrl.adjust_time_step {
             return Err(Error::Config(format!(
                 "system/controlDict adjustTimeStep yes: a turbulent ofgpu-vof run ({model}) steps at \
@@ -5150,18 +5162,32 @@ impl VofRas {
                  (SPEC-LIT 20.6). Write adjustTimeStep no, or run the case laminar"
             )));
         }
+        Ok(())
+    }
 
+    /// The controls of `model` (one of [`VOF_RAS_MODELS`]) from a case's
+    /// [`CaseControls`](crate::io::case::CaseControls), whichever format they
+    /// were read from (SPEC-LIT 20.12): SPEC-LIT 20.6's overrides, the
+    /// relaxation of k (`k_relax`) and of the dissipation field
+    /// (`eps_relax`), and the closure check.
+    pub fn from_controls(
+        mut cc: crate::io::case::CaseControls,
+        model: &str,
+        k_relax: Scalar,
+        eps_relax: Scalar,
+        props: &VofProperties,
+        ctrl: &VofControls,
+    ) -> Result<Self> {
+        Self::refuse_adaptive_step(model, ctrl)?;
         let nu = props.mu1 / props.rho1;
-        let diss = if model.contains("Omega") { "omega" } else { "epsilon" };
-        let mut cc = crate::io::case::read_case_controls(case_dir)?;
         cc.nu = nu;
         cc.buoyancy.g = Vec3::ZERO;
         cc.turb.delta_t = ctrl.delta_t;
         cc.turb.ddt = crate::timescheme::DdtScheme::Euler;
         cc.turb.steady = false;
         cc.p_solver = ctrl.p_solver;
-        cc.turb.k_relax = crate::io::case::relaxation_factor(&cc.fv_solution, "k", 1.0)?;
-        cc.turb.eps_relax = crate::io::case::relaxation_factor(&cc.fv_solution, diss, 1.0)?;
+        cc.turb.k_relax = k_relax;
+        cc.turb.eps_relax = eps_relax;
 
         let selection = crate::models::select_turbulence_model(&cc)?;
         use crate::models::RasModel;
@@ -5169,13 +5195,13 @@ impl VofRas {
             || !matches!(selection.model, RasModel::KEpsilon | RasModel::RealizableKE | RasModel::KOmegaSST)
         {
             return Err(Error::Config(format!(
-                "constant/{nm}: {model} selected {} (active {}), which is not one of the closures \
+                "turbulence model {model} selected {} (active {}), which is not one of the closures \
                  ofgpu-vof runs (kEpsilon, realizableKE, kOmegaSST; SPEC-LIT 20.6)",
                 selection.model.name(),
                 selection.active
             )));
         }
-        Ok(Some(Self { cc, selection, nu }))
+        Ok(Self { cc, selection, nu })
     }
 
     /// "epsilon" or "omega".

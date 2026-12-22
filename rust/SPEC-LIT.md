@@ -1554,8 +1554,8 @@ So, format-wide:
 | setting | treatment |
 |---|---|
 | `output` (all three sub-blocks) | **refused**; the message names `-output`, `-writeInterval`, `-restartWrite N`, `-restartFrom FILE` |
-| `run.adjustTimeStep: true` | **refused**; names `-deltaT`, and `ofgpu-vof` as the one adaptive loop in this crate |
-| `run.maxCo` | **refused**, whenever present, for the same reason |
+| `run.adjustTimeStep: true` | **refused**; names `-deltaT`, and `ofgpu-vof` as the one adaptive loop in this crate; honoured by `ofgpu-vof` itself (§20.12) |
+| `run.maxCo`, `run.maxDeltaT` | **refused**, whenever present, for the same reason; honoured by `ofgpu-vof` (§20.12) |
 | `run.adjustTimeStep: false` | honoured — it is what every driver does |
 | `run.endTime`, `run.deltaT` | honoured: both readers turn them into `TurbulenceControls::n_outer_iterations`/`delta_t`. `ofgpu-lowmach` takes its run MODE from `-endTime`/`-deltaT` instead and prints which of the two is in force |
 | `controlDict/adjustTimeStep yes` (OpenFOAM) | **refused** in `read_control_dict`, which covers every driver that goes through it |
@@ -1647,6 +1647,10 @@ anything but laminar (the solver has no turbulence closure), the
 alpha `divSchemes` entry other than `Gauss linear` (§13.4.4, §20.2).
 *(2026-12-19, T20-VOF-08)* `backward` and `nOuterCorrectors > 1` are now
 honoured (§20.11); the other refusals stand.
+*(2026-12-22, T20-VOF-09)* `ofgpu-vof` reads JSONC cases (§20.12). Of the
+format's required fields it has no equation for `physics.fluid.nu`, `Pr` and
+`TRef` (nor `Prt` without `initial.T`); refusing them would refuse every JSONC
+case, so they get one printed line at start-up.
 
 #### 13.4.3 Refreshing what the defect already published
 
@@ -1775,6 +1779,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `phaseChangeModel`, `pSat`, `KunzCoeffs`, `MerkleCoeffs`, `SchnerrSauerCoeffs` (`UInf`, `tInf`, `n`, `Cc`, `Cv`), `LeeCoeffs` (`TSat`, `latentHeat`, `rEvap`, `rCond`), `phaseChangeTwoPhaseMixture` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-05, T20-VOF-06) | the three cavitation models of §20.8 (Kunz, Merkle, Schnerr-Sauer) through the mass-transfer hook: `pSat` and each model's coefficients, required and ranged as §20.8 states, Schnerr-Sauer's `Cc`/`Cv` defaulting to 1; the other models' Coeffs dictionaries ignored; Lee's thermal model of §20.9 with the energy equation, `LeeCoeffs`' four values required and ranged as §20.9 states | `vof_tests::a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer` (`phaseChangeModel`, `pSat`, `UInf`, `tInf`, `Cv`, `n`, and a zero-rate run byte-identical to the plain one; `Cc` against its own base with `pSat -1000`, where the dam break's air condenses, §20.8); `vof::tests::the_phase_change_entries_are_read_from_the_case`; `vof_tests::a_boiling_dam_break_runs_lee_and_each_entry_moves_the_answer` (`phaseChangeModel Lee`, `TSat`, `latentHeat`, `rEvap`, `rCond`, and Lee with zero rates byte-identical to the energy run); `vof::tests::the_lee_entries_are_read_from_the_case` | an unknown model (`unsupported`); `phaseChangeTwoPhaseMixture`, and without a model `pSat` or a Coeffs dictionary (`unsupported_note`), each **was silent** before T20-VOF-05; a missing or out-of-range value, `rho1 < rho2`, a sealed domain, a start-time `0/T`, RAS and `-restartWrite`/`-restartFrom` with a model (`Error::Config`, not downgradable); with Lee (§20.9) a missing `0/T`, the energy equation off in the library and `Co_lat >= 1` (`Error::Config`), `pSat` beside it and `LeeCoeffs` without a model (`unsupported_note`) | no phase change (`-permissive`) | `vof::tests::{the_phase_change_entries_are_read_from_the_case, the_phase_change_entries_that_cannot_be_honoured_are_refused_by_name, phase_change_refuses_a_sealed_domain_and_what_it_cannot_combine_with}`; `vof_tests::a_cavitating_run_refuses_what_it_cannot_honour`; `tests/vof_phase_change.rs` (the §20.8 gates); `vof::tests::{the_lee_entries_that_cannot_be_honoured_are_refused_by_name, lee_refuses_what_it_cannot_honour}`; `vof_tests::a_boiling_run_refuses_what_it_cannot_honour`; `tests/vof_stefan.rs` (the §20.9 gate) |
 | `solvers/p_rgh` GAMG keys in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-07) | `solver GAMG`, `preconditioner GAMG` (of PCG or PBiCGStab), and every §141.7 key (`smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `precision`, `mergeLevels`, `agglomerator`, read and refused by the shared reader exactly as §141.7 states), served by a `GamgBackend` of its own; `cacheAgglomeration` with `GamgBackend`'s meaning (§141.8: on, the aggregation kept and each new matrix re-gathered onto it; off, built at every solve) | `solver` and `smoother` by `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `solvers/p_rgh/solver GAMG` and `solvers/p_rgh/smoother` knobs); `cacheAgglomeration` by `vof::tests::the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves` (15 builds against 1); the others have no pair test here, because they are mapped by the shared reader, whose pairs are `tests/gamg_case.rs`'s (§141.7) | as §141.7; `solvers/U/solver`, `solvers/U/preconditioner`, `solvers/T/solver` and `solvers/T/preconditioner` naming GAMG (`unsupported_note`, naming p_rgh and SPEC-LIT 20.10), which before T20-VOF-07 failed at the first solve with `solve_gamg`'s internal-API message; a `u_solver` or `t_solver` naming GAMG in the library (`Error::Config` from `VofControls::validate` / `VofThermal::validate`) | `U`/`T`: PBiCGStab with the diagonal preconditioner for `solver GAMG`, the diagonal preconditioner for `preconditioner GAMG`, the entry's tolerances kept (`-permissive`) | `vof::tests::{the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name, the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves}`; `vof_tests::{a_gamg_entry_on_u_is_a_named_error, a_two_phase_energy_run_refuses_what_it_cannot_honour}`; `tests/vof_gamg.rs` (the §20.10 gates) |
 | `PIMPLE/nOuterCorrectors` and `ddtSchemes/default backward` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-08) | `nOuterCorrectors` 1 to 1024, the passes of §20.11's outer loop; `backward` (a `bounded` prefix read as the scheme): BDF2 on `U` and `T` with the BDF2 mass flux, `alpha` explicit, step 1 Euler | — | `nOuterCorrectors` 0 or above 1024 (`VofControls::validate`); `CoEuler`, `CrankNicolson <θ>`, `steadyState`, `localEuler` and any unparseable name (`unsupported`, menu `Euler`, `backward`); with `backward`: `-restartWrite`/`-restartFrom` and a `phaseChangeModel` (§20.8, §20.9), in the driver and in `Vof::enable_phase_change`; a step ratio above `1 + sqrt(2)` (`Vof::step`) | the scheme refusal: `Euler`; the count and the `backward` refusals are not downgradable | `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `PIMPLE/nOuterCorrectors` and `ddtSchemes/default` knobs); `vof_tests::{a_ddt_scheme_other_than_euler_is_a_named_error, a_zero_outer_corrector_count_is_a_named_error, a_backward_run_refuses_a_checkpoint_by_name, a_backward_run_refuses_phase_change_by_name, a_backward_outer_loop_dam_break_runs_and_reports_its_passes}`; `vof::tests::{a_ddt_scheme_other_than_euler_or_backward_is_refused_by_name_even_when_unparseable, phase_change_refuses_backward}`; `tests/vof_pimple.rs` (the §20.11 gates) |
+| the JSONC route of `ofgpu-vof` (`src/io/case_vof.rs`, `src/bin/vof.rs`, T20-VOF-09) | every key of §20.12's table marked honoured | the pairs of §20.12's table | every other key of the format, by its JSONC path (§20.12) | as §20.12 marks them, (P) | `io::case_vof::tests::every_vof_json_key_is_honoured_or_refused_by_name` (a pair or a refusal per key); `vof_tests::the_jsonc_<group>_case_writes_what_its_dictionary_twin_writes` (nine groups, byte for byte) |
 | polyMesh `boundary` `type` (`src/mesh.rs`, `PatchKind::from_type`) | `wall`, `empty`, `symmetry`, `cyclic`, `processor`, `patch` | `mappedWall` → wall; `symmetryPlane` → symmetry; `wedge` is its own kind (§119.1); `cyclicAMI`, `cyclicSlip` → cyclic; `processorCyclic` → processor; unknown → generic | none — a mesh's patch type is a fact about the mesh, not a setting; a `cyclicAMI` pair is imprinted into a conformal one by `io::polymesh` first (§120.13) | — | no test of its own: `from_type` is total, and `io::polymesh` refuses a `cyclic` without a `neighbourPatch` |
 | JSONC `motion` block (`src/io/case_json.rs`, `JsonMotion::lower`; §105.12) | `patches[]` rules `fixed`, `slide`, `move` with a `linear` or `sine` law, and `walls`, in `ofgpu-lowmach` on a transient laminar run | none | an unknown key; a law on `fixed`/`slide`; a `move` without one; a sine period that is not positive; a law that moves nothing; in `ofgpu-lowmach` a steady run, `-restartFrom`, `-restartWrite`, `-heaterPower`, `-sealed`, a turbulence model, `sources`, the `output` block, `-output` other than `foam`, a cyclic pair, a wall whose `U` is not a fixed value, a wall whose `U` value is not its law's velocity at `t = 0`, a moving fixed-velocity patch not in `walls`; the whole block in `ofgpu-k-epsilon`, `ofgpu-sample`, `ofgpu-decompose` | NOT downgradable | `io::case_json::tests::{a_motion_block_lowers_to_its_rule_table, a_motion_law_that_moves_nothing_or_has_no_period_is_refused_by_name, the_motion_reader_refuses_a_law_on_a_fixed_patch_and_a_move_without_one}`; `ofgpu-lowmach`'s `the_motion_block_is_refused_by_name_where_it_cannot_be_honoured` and `the_motion_block_changes_what_the_run_writes_and_the_stroke_follows_its_law` |
 | everything a case states, in `ofgpu-par <case>`'s case mode (`src/bin/par.rs`, `unused_case_settings`, `unused_notice` (in `src/bin/common/mod.rs` since T20-PAR-03b), T20-PAR-03, §138.9), and `ofgpu-decompose <case>` (T20-PAR-03b) | the mesh: `constant/polyMesh`; JSONC `mesh` and `patches[]` `match`/`kind`; a static `dynamicMeshDict`; `radiationModel none`. `-backend pcg\|pbicgstab` selects the KRYLOV gate's solver | — | named in one notice on stderr (N1), every run; **was silent** (loaded and dropped, and `-check` claimed a laminar SIMPLE run): every other file directly in `system/` and `constant/`, every file in `0/`, every other JSONC block. Refused by name: `-solve simple -method all` (**was silent**: ran hilbert) or an unknown name (R4) | — (nothing is refused) | `tests/par_driver.rs` `par_case_mode_names_every_setting_it_does_not_use`, `par_backend_selects_the_krylov_gate`, `par_solve_simple_refuses_an_unknown_method_by_name`, `decompose_names_every_setting_it_does_not_use` |
@@ -3578,6 +3583,260 @@ runs (it does not contract there, above); monotone BDF2 at a high density
 ratio; pressure relaxation or a residual exit inside the loop; `<var>Final`
 solver entries; backward on the turbulence models or with mass transfer; a
 backward restart.
+
+### 20.12 The JSONC route of ofgpu-vof (T20-VOF-09)
+
+*Sources:* this section's own design; `docs/05-io-redesign.md` §4.1 for the
+JSONC format and its one-lowering rule. It adds no equation. No GPL-licensed
+source was consulted.
+
+`ofgpu-vof` takes a `.jsonc`/`.json` file as well as a case directory. The
+file is the format of `docs/schema/case-1.json` with one new block, `vof`, and
+four new optional keys: `patches[].alpha`, `initial.alpha`,
+`initial.regions[].alpha` and `run.maxDeltaT`. `cases/damBreak.jsonc` is the
+shipped example.
+
+**One back end, two front ends (D1).** `case_vof::lower_for_vof` judges the
+case as stated, then lowers it through `JsonCase::lower` like every JSONC
+case; `vof_properties`, `vof_controls`, `vof_thermal`, `vof_ras`,
+`vof_phase_change` and `vof_fields` then build the SAME values the dictionary
+readers of §20.1-§20.11 build (`VofProperties`, `VofControls`, `VofThermal`,
+`VofRas`, `PhaseChangeModel`, the raw `0/` fields). The driver's `run()` has
+one two-armed match per reader, whose dictionary arm is the expression it
+always had; everything after the readers is one path, the checks of §5.5
+(R-V1, R-V2) and the command-line refusals of §20.6-§20.11 included.
+
+**The mesh (D6).** `LoweredCase::build_raw_mesh`, then the `build_host_mesh`
+the dictionary route calls on `read_poly_mesh`'s output; the points are f64 in
+both builds (§118.2). On a wedge the raw patches take the case's boundary
+names, which the wedge builder does not know.
+
+**Numbers (D9).** Both readers parse decimal text with Rust's correctly
+rounded `f64` parser and convert it by one `as Scalar`; a derived value is
+formed in `Scalar` in the dictionary reader's order (`mu = rho nu`). So the
+same text gives the same `Scalar` in both builds, which is what lets the twin
+gates below be bitwise.
+
+**Defaults (D10).** An omitted key takes what the dictionary route takes for
+the missing entry: `VofControls::default()`, `cAlpha 1`, Schnerr-Sauer's `Cc`
+and `Cv` 1, `sigmaMin 0`, `SolverControls::default()` for an equation no rule
+matches, and one PISO corrector (`AlgorithmControls::default()`).
+
+**The output (D7).** A run of `<stem>.jsonc` writes its time directories, its
+checkpoint and its `-output` files under `<stem>_jsonc/` beside the file, and
+nothing else. It starts at time 0. The write interval is `-writeInterval`,
+else the end time. `-restartFrom FILE` takes its path as given.
+
+**The keys.** Every key of the format, what this driver makes of it and the
+dictionary entry that says the same. "(P)": refused through
+`contract::unsupported_note`, as the dictionary route refuses the same
+setting, so `-permissive` downgrades both alike; every other refusal is not
+downgradable. Each names its JSONC path and this section. The table is
+test L-J2's: the test reads the first column and fails when its own rows
+differ.
+
+| JSONC key | in `ofgpu-vof` | the dictionary twin | |
+|---|---|---|---|
+| `$schema` | an editor's pointer | - | accepted, read by nobody |
+| `name` | metadata | - | accepted, read by nobody |
+| `mesh.*` | the mesh, as every JSONC driver lowers it | `constant/polyMesh` | honoured |
+| `physics.gravity` | `g` | `constant/g` | honoured |
+| `physics.buoyancy` | `densityRatio`: `rho(alpha) g`, §20.5 (one meaning) | - | `boussinesq` refused |
+| `physics.fluid.nu` | required by the format | - | accepted, read by nobody; the start-up line says so (§13.4.2) |
+| `physics.fluid.Pr` | required by the format | - | accepted, read by nobody; the same line |
+| `physics.fluid.TRef` | required by the format | - | accepted, read by nobody; the same line |
+| `physics.fluid.Prt` | `Pr_t` of §20.7, with `initial.T` | `Prt` | honoured; without `initial.T` it joins the line |
+| `physics.fluid.PrtModel` | - | - | refused |
+| `physics.fluid.rheology` | - | `viscosityModel` | refused |
+| `physics.fluid.beta` | - | - | refused |
+| `physics.compressible` | - | - | refused (`ofgpu-compressible` runs it) |
+| `vof` | the block | - | required |
+| `vof.phases` | exactly two, phase 1 first | `phases (a b);` | honoured; any other count refused |
+| `vof.phases[].name` | phase name; phase 1's names `alpha.<name>` | `phases` | honoured; empty, repeated, with a space or a slash refused |
+| `vof.phases[].rho` | density | `<phase>/rho` | honoured; `<= 0` refused |
+| `vof.phases[].mu` | dynamic viscosity | `<phase>/mu` | honoured; beside `nu` refused |
+| `vof.phases[].nu` | kinematic viscosity, `mu = rho nu` | `<phase>/nu` | honoured; neither `mu` nor `nu` refused |
+| `vof.phases[].cp` | specific heat | `<phase>/cp` | honoured with `initial.T` (then required); without it refused (P) |
+| `vof.phases[].kappa` | conductivity | `<phase>/kappa` | as `cp` |
+| `vof.sigma` | surface tension | `sigma` | honoured; negative refused |
+| `vof.alpha.cAlpha` | §20.1's compression | `PIMPLE/cAlpha` | honoured |
+| `vof.alpha.nAlphaSubCycles` | a prescribed sub-cycle count | `PIMPLE/nAlphaSubCycles` | honoured; outside 1 to `maxAlphaSubCycles` refused |
+| `vof.alpha.nAlphaLimiterIters` | Zalesak iterations | `PIMPLE/nAlphaLimiterIters` | honoured |
+| `vof.alpha.maxAlphaCo` | the sub-cycle Courant number | `PIMPLE/maxAlphaCo` | honoured |
+| `vof.alpha.maxAlphaSubCycles` | the sub-cycle ceiling | `PIMPLE/maxAlphaSubCycles` | honoured |
+| `vof.marangoni.dSigmaDT` | §87.2's slope | `dSigmaDT` | honoured; the block without `initial.T` refused (P) |
+| `vof.marangoni.T0` | the temperature `sigma` is stated at | `T0` | honoured |
+| `vof.marangoni.sigmaMin` | the floor under sigma | `sigmaMin` | honoured |
+| `vof.phaseChange.model` | `Kunz`, `Merkle`, `SchnerrSauer` (§20.8), `Lee` (§20.9) | `phaseChangeModel` | honoured; a cavitation model with `initial.T`, Lee without it, and any with RAS or `backward` refused |
+| `vof.phaseChange.pSat` | saturation pressure | `pSat` | honoured |
+| `vof.phaseChange.UInf` | Kunz, Merkle | `<model>Coeffs/UInf` | honoured, ranged as §20.8 |
+| `vof.phaseChange.tInf` | Kunz, Merkle | `<model>Coeffs/tInf` | honoured |
+| `vof.phaseChange.Cc` | condensation | `<model>Coeffs/Cc` | honoured |
+| `vof.phaseChange.Cv` | vaporisation | `<model>Coeffs/Cv` | honoured |
+| `vof.phaseChange.n` | SchnerrSauer | `SchnerrSauerCoeffs/n` | honoured |
+| `vof.phaseChange.TSat` | Lee | `LeeCoeffs/TSat` | honoured |
+| `vof.phaseChange.latentHeat` | Lee | `LeeCoeffs/latentHeat` | honoured |
+| `vof.phaseChange.rEvap` | Lee | `LeeCoeffs/rEvap` | honoured |
+| `vof.phaseChange.rCond` | Lee | `LeeCoeffs/rCond` | honoured |
+| `turbulence.kind` | `RAS`; no block is laminar | `simulationType` | `LES` refused (P) |
+| `turbulence.model` | §20.6's three closures | `RAS/model` | honoured; any other refused (P) |
+| `turbulence.wallFunctions.kappa` | von Karman's constant | `RAS/kappa` | honoured |
+| `turbulence.wallFunctions.E` | the log law's `E` | `RAS/E` | honoured |
+| `turbulence.wallTreatment` | the walls' default row, §29.1 | the `0/` types | honoured |
+| `turbulence.coeffs` | kEpsilon only | `RAS/kEpsilonCoeffs` | honoured; `Cmu` reaches the wall functions too (§15.6) |
+| `patches[].match` | which patches a rule governs | - | honoured |
+| `patches[].kind` | the preset of each field, below | the `0/` types | honoured; `farfield`, `supersonicInlet` refused |
+| `patches[].U` | velocity condition | `0/U` | honoured |
+| `patches[].p` | `p_rgh`'s condition, Pa | `0/p_rgh` | honoured |
+| `patches[].T` | temperature condition | `0/T` | honoured; without `initial.T` refused |
+| `patches[].alpha` | phase 1's fraction, every stated value in [0, 1] | `0/alpha.<phase1>` | honoured; a value outside refused |
+| `patches[].k` | `k` | `0/k` | honoured under RAS; without it refused |
+| `patches[].epsilon` | `epsilon` | `0/epsilon` | honoured under the k-epsilon closures; else refused |
+| `patches[].omega` | `omega` | `0/omega` | honoured under kOmegaSST; else refused |
+| `patches[].nut` | `nut` | `0/nut` | honoured under RAS; without it refused |
+| `patches[].treatment` | this wall's row, §29.1 | the `0/` types | honoured; where no closure field or `T` reads it refused |
+| `patches[].Ks` | sand-grain height | `0/nut`'s `Ks` | honoured on a `rough` wall under RAS; else refused |
+| `patches[].Cs` | roughness constant | `0/nut`'s `Cs` | as `Ks` |
+| `patches[].nuTilda` | - | - | refused |
+| `patches[].gamma` | - | - | refused |
+| `patches[].ReThetat` | - | - | refused |
+| `patches[].turbulence` | - | - | refused |
+| `patches[].freestream` | - | - | refused |
+| `initial.U` | start velocity | `0/U` | honoured |
+| `initial.p` | start `p_rgh`, Pa | `0/p_rgh` | honoured |
+| `initial.alpha` | start fraction, in [0, 1]; required | `0/alpha.<phase1>` | honoured |
+| `initial.T` | turns §20.7 on | `0/T` | honoured |
+| `initial.k` | `k`, required under RAS | `0/k` | honoured; without RAS refused |
+| `initial.epsilon` | `epsilon`, required under its closures | `0/epsilon` | honoured; else refused |
+| `initial.omega` | `omega`, required under kOmegaSST | `0/omega` | honoured; else refused |
+| `initial.nut` | `nut`, required under RAS | `0/nut` | honoured; without RAS refused |
+| `initial.nuTilda` | - | - | refused |
+| `initial.gamma` | - | - | refused |
+| `initial.ReThetat` | - | - | refused |
+| `initial.regions[].box` | §125.8.1's cell-centre box | the `0/` lists | honoured |
+| `initial.regions[].U` | velocity there | `0/U` | honoured |
+| `initial.regions[].p` | `p_rgh` there | `0/p_rgh` | honoured |
+| `initial.regions[].T` | temperature there | `0/T` | honoured |
+| `initial.regions[].alpha` | fraction there, in [0, 1] | `0/alpha.<phase1>` | honoured |
+| `numerics.algorithm.kind` | `PISO`, `PIMPLE` (one meaning) | the algorithm dictionary's name | `SIMPLE` refused |
+| `numerics.algorithm.correctors` | PISO correctors | `nCorrectors` | honoured; 0 refused |
+| `numerics.algorithm.outerCorrectors` | §20.11's passes | `nOuterCorrectors` | honoured; outside 1 to 1024 refused |
+| `numerics.ddt` | `Euler`, `backward` | `ddtSchemes/default` | honoured; any other refused (P) |
+| `numerics.div.default` | what an unnamed entry below falls back to; required | `divSchemes/default` | honoured |
+| `numerics.div.div(rhoPhi,U)` | `U`'s convection, else `div(phi,U)` | the same key | honoured; `bounded` refused (P); the second spelling beside the first refused |
+| `numerics.div.div(phi,alpha), div(phirb,alpha)` | §20.2's face value, also `alpha.<phase1>` | the same keys | `Gauss linear` accepted (one meaning), any other refused (P) |
+| `numerics.div.div(rhoPhi,T)` | `T`'s convection, else `div(phi,T)` | the same key | honoured; `bounded` refused (P); without `initial.T` refused |
+| `numerics.div.div(phi,k), div(phi,epsilon\|omega)` | the closure's convection | the same keys | honoured under RAS; else refused |
+| `numerics.div.<other>` | - | - | refused |
+| `numerics.grad` | every gradient of the run | `gradSchemes/default` | honoured |
+| `numerics.laplacian.snGrad` | every laplacian's correction | `laplacianSchemes/default` | honoured |
+| `numerics.laplacian.nonOrthogonalCorrectors` | extra pressure passes | `nNonOrthogonalCorrectors` | honoured |
+| `numerics.relaxation.U` | `U`'s relaxation (§20.11's D4) | `relaxationFactors/equations/U` | honoured, in (0, 1] |
+| `numerics.relaxation.T` | 1 only | `relaxationFactors/equations/T` | 1 accepted, any other refused (P) |
+| `numerics.relaxation.k, epsilon\|omega` | the closure's relaxation | `relaxationFactors/equations/k`, ... | honoured under RAS; else refused |
+| `numerics.relaxation.p_rgh` | - | `relaxationFactors/fields/p_rgh` | refused (P) |
+| `numerics.relaxation.<other>` | - | - | refused |
+| `numerics.solvers[] (p_rgh)` | `p_rgh`'s solver, GAMG too (§20.10) | `solvers/p_rgh` | honoured; a rule that governs no equation of the run refused |
+| `numerics.solvers[].gamg` | §141.7's keys | the GAMG sub-entries | honoured |
+| `numerics.solvers[] (U)` | `U`'s solver | `solvers/U` | honoured; GAMG refused (P) |
+| `numerics.solvers[] (T)` | `T`'s solver | `solvers/T` | honoured with `initial.T`; GAMG refused (P) |
+| `numerics.solvers[] (k, epsilon\|omega)` | the closure's solvers | `solvers/k`, ... | honoured under RAS |
+| `run.endTime` | the end time; `-endTime` wins | `endTime` | honoured; `<= 0` refused |
+| `run.deltaT` | the step; `-deltaT` wins | `deltaT` | honoured; `<= 0` refused |
+| `run.adjustTimeStep` | the adaptive step | `adjustTimeStep` | honoured; `true` under RAS refused |
+| `run.maxCo` | its Courant ceiling; `-maxCo` wins | `maxCo` | honoured |
+| `run.maxDeltaT` | its step ceiling; `-maxDeltaT` wins | `maxDeltaT` | honoured |
+| `output` | - | - | refused (use `-output`, `-writeInterval`, `-restartWrite`) |
+| `sources` | - | - | refused |
+| `motion` | - | - | refused (§105.12's text; T-J11) |
+| `parcels` | - | - | refused |
+| `species` | - | - | refused |
+| `chemistry` | - | - | refused |
+| `combustion` | - | - | refused |
+| `radiation` | - | - | refused |
+| `dust` | - | - | refused |
+| `vent` | - | - | refused |
+
+`p` is `p_rgh` (§20.5): the format requires `initial.p`, and its meaning is
+already the driver's (`ofgpu-compressible` reads it against `pOperating`).
+
+**The fraction by preset (D11).** A rule without `alpha`: `wall` gives
+`zeroGradient` (the ninety-degree angle of §39.6), `open` gives `inletOutlet`
+at 0, `empty`/`symmetry`/`wedge` their constraint; an `inlet` must state it.
+`fixedValue`, `inletOutlet`, `zeroGradient` and `fixedProfile` are taken, the
+two temperature conditions refused. `initial.regions` is accepted beside a
+`vof` block as the third exception of §125.8.1.
+
+**Where the two routes differ, on purpose.**
+
+- A JSONC `numerics.div.default` is required and cannot say `none`, so the
+  alpha entries are judged only where they are NAMED; the dictionary route
+  judges `divSchemes/default` as their fallback too.
+- The momentum predictor is on: the format has no `momentumPredictor`.
+- There is no JSONC spelling of `RAS/turbulence off`; leave the block out.
+- The JSONC route refuses a `div`, `relaxation` or `solvers` entry no equation
+  of the run reads, and a closure field of another model. The dictionary route
+  ignores the same entry.
+- The JSONC route refuses a start or patch fraction outside [0, 1]; the
+  dictionary route takes the number as written.
+- `VofRas::from_case` keeps its detection of the model; the overrides, the
+  selection and the closure check are `VofRas::from_controls`, which both
+  routes call.
+
+**Other drivers (D13).** `LoweredCase::refuse_vof` refuses the block by name
+in `common::load_case_inner`, ahead of §125.8.3's gas refusal, which stays
+last; `run.maxDeltaT` is refused where `run.maxCo` is. `ofgpu-vof` does not
+load through that seam: its own route refuses `physics.compressible`, so
+§125.8.3's text never answers there.
+
+**The tests.** `io::case_vof::tests` (host, both builds):
+
+| test | class | what it holds |
+|---|---|---|
+| `each_group_lowers_to_what_the_dictionary_route_reads` (L-J1) | D | for the nine groups below, every value above, the start fields and the read-back polyMesh are equal in `Debug` text on the two routes |
+| `every_vof_json_key_is_honoured_or_refused_by_name` (L-J2) | D, refusals | the 119 keys of the table: a second legal value moves the field it should, a refused one names its key and this section, a (P) one leaves under `-permissive` what the dictionary route leaves |
+| `the_alpha_field_and_the_regions_lower_by_preset` (L-J3) | D | the presets, the refusals, and the 80 cells of the column |
+| `a_case_without_the_new_keys_lowers_exactly_as_before` (L-J4) | D | the shipped cases |
+| `the_shipped_dam_break_lowers_and_builds` (L-J6) | D | `cases/damBreak.jsonc` gives the generator's properties, controls and water column |
+| `a_wedge_case_keeps_its_boundary_names` | D | the wedge's patch names |
+| `io::case_json::tests::the_vof_keys_are_in_the_schema_and_no_required_list_moved` (L-J5) | D | the schema |
+
+`ofgpu-vof`'s own (`vof_tests`, f64): T-J1 to T-J9,
+`the_jsonc_<group>_case_writes_what_its_dictionary_twin_writes`, run the two
+routes of a group with the same flags and compare every written file byte for
+byte. G1 is the base (every `vof.alpha` entry off its default, air by `nu`,
+`linearUpwind`, `U` relaxed by 0.9, a fixed step); each other group is G1 with
+one feature and must also write something G1 does not: G1b the adaptive step,
+G2 kEpsilon, G2w kOmegaSST, G3 the energy equation with Marangoni, G4c Merkle,
+G4L Lee, G5 `p_rgh` by GAMG, G6 two outer passes with `backward`. A twin is
+the generated damBreak at 20 x 30 with the group's dictionary edits, on the
+JSONC case's polyMesh (the generator computes a height of
+0.15000000000000002). Three of its edits are JSONC's own spellings: the
+atmosphere's `U` is `inletOutlet`, its closure fields are `zeroGradient`, and
+a `noSlip` wall states its zero `value`.
+
+**Measured** (2026-12-22, f64). L-J1: nine groups identical. L-J2: 119 keys,
+189 checks. T-J1 to T-J9: every written file identical, 6 in G1, G1b, G4c, G5
+and G6, 8 in G3 and G4L, 12 in G2 and G2w. T-J10: 15 settings refused on both
+routes, each by its own key; and a wall rule without `T` in an energy case,
+which the lowering makes `thermalWallFunction`, runs on both routes and writes
+8 identical files. T-J11: the blocks other drivers run, refused before anything
+is written, and the `vof` text at the four shared loaders, ahead of the gas
+block's. T-J12: nothing beside the case file but `case_jsonc/`, and a resumed
+run writes the twin's last time directory.
+`a_closed_jsonc_tank_with_a_net_inflow_is_refused_before_any_step`: §5.5's
+R-V2 and R-V1 answer a JSONC case too. Three differences between the routes
+turned up while the tests were written, each repaired on the JSONC side: an
+`empty` patch's `p` was lowered `zeroGradient` (the written `p_rgh` named it),
+a stated `Cmu` did not reach the wall functions (§15.6), and `maxDeltaT` did
+not reach the closure's unused local-time-step record.
+
+**Not claimed.** JSONC spellings of `pressureInletOutletVelocity`,
+`fixedFluxPressure`, the `p_rgh` pressure family (§120.7), the VOF-family
+conditions (§120.14), the contact angles (§39), `inletOutlet` on a closure
+field, `momentumPredictor no`, a solver's `minIter`, `writeInterval` and
+`startTime` in `run`, a pressure reference, and `RAS/turbulence off`; the
+`output` block in this driver; the driver's twin gates in the `single` build.
 
 ---
 
@@ -48948,6 +49207,8 @@ The box is closed, so a centre on a face of it is inside. A later region overrid
 
 *(2026-12-20, D17-U01a; T18-SOLV-06a review, finding 3)* Correction to the refusal paragraph above: since §159.12 `JsonCase::lower` refuses a region on a case that states neither `physics.compressible` nor a `dust.cloud` (ofgpu-lowmach applies a cloud case's regions), as §125.8.3's D4 says; "any region on a case without `physics.compressible`" is no longer the whole rule.
 
+*(2026-12-22, T20-VOF-09)* A third exception: a case with a `vof` block, whose regions `ofgpu-vof` applies, `alpha` among them (§20.12). A region must state one of `U`, `p`, `T` or `alpha`.
+
 #### 125.8.2 The nozzle recipe: `cases/nozzle` (CMP-28)
 
 `No GPL-licensed source was consulted.` A JSONC mesh is a box, so Gate CMP-NOZ's duct (§127.5.2) ships as an OpenFOAM case directory. Its `constant/polyMesh` is what `write_poly_mesh_raw` writes for `nozzle_duct(&DuctSpec::default())`: 200 cells, patches `inlet`, `outlet`, `walls` and `frontAndBack`. The test `the_shipped_nozzle_case_is_the_generated_one` pins it to that builder, and with `OFGPU_WRITE_NOZZLE_CASE=1` the same test rewrites it. The case is the gate's subsonic regime: air with `mu = 0` and `p_op = 1e5` Pa, a `totalPressure` inlet (`p0 = 0` gauge, so `p_t1 = p_op`) with `totalTemperature` `T0 = 300` K, a fixed outlet `p = -5000` Pa (`p_b/p_t1 = 0.95`), and `symmetry` walls. It starts at rest at `T = 300` K, with a gauge `p` of `-25 (2i + 1)/2` Pa in cell `i`: the gate's linear start, taken at each cell's axial midpoint (ORIGINAL). It runs the gate's controls: `localEuler` at `maxCo 1`, one outer corrector, van Leer on the three convections, relaxation `p` 0.3, `U` 0.7 and `T` 0.7, and 15000 iterations. `cases/nozzle/README.md` is the recipe. The gate MISSES its `M(x)` bar on this duct (§127.6.5), and the case reproduces that run; it does not claim a pass.
@@ -49008,7 +49269,7 @@ Failing first, with `refuse_compressible` returning `Ok(())` and `load_case_read
 
 **Proof** (f64, the `1b0fd27` binaries against these, the GPU shared): `ofgpu-par -check` as in the table above; `ofgpu-lowmach cases/compressibleTube.jsonc` exits 3 with `error: ` + R1 on stderr and the last stdout line `run ended: refused | ` + R1 + ` | exit code 3`; `ofgpu-k-epsilon cases/compressibleTube.jsonc` exits 1 with `error: ` + R1 (the `1b0fd27` binaries stop on the tube as written too, for other reasons: `ofgpu-lowmach` exits 3 refusing `numerics.ddt` `Euler` because no `-endTime` was given, and `ofgpu-k-epsilon` exits 1 because the case has no `initial.k`; given `-endTime 3e-5 -deltaT 1e-5`, the `1b0fd27` `ofgpu-lowmach` runs the tube 3 steps and exits 0 with the gas law dropped, and this build refuses it with R1, exit 3; measured in review); `ofgpu-lowmach plume.jsonc -iters 20` and `ofgpu-compressible compressibleTube.jsonc` write the same bits (`diff -r` of `plume_jsonc/` and `compressibleTube_jsonc/` empty, the logs differing only on their timing line); `ofgpu-decompose compressibleTube.jsonc -parts 2 -sweeps 2 -quiet` exits 0 in both with the same verdict lines, the log differing only on timing lines. No kernel is touched.
 
-Not claimed: the dictionary route (D5); `ofgpu-vof`'s JSONC route (T20-VOF-09, later).
+Not claimed: the dictionary route (D5). *(2026-12-22, T20-VOF-09)* `ofgpu-vof`'s JSONC route (§20.12) refuses the block itself, by its own text; it does not load through this seam. Through the seam a case stating both a `vof` block and the gas block is refused by `refuse_vof`, which runs just before R1.
 
 ---
 

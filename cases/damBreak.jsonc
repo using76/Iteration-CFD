@@ -1,0 +1,73 @@
+// SPEC-LIT 20.12 - the two-phase dam break in one JSONC file: the case
+// `ofgpu-generate-mesh damBreak <dir> 60 36 1` writes as a directory, a
+// 0.05 x 0.1 m column of water released in a 0.25 x 0.15 m tank (Martin &
+// Moyce 1952's geometry, a = 0.05 m).
+//
+// Run: ofgpu-vof cases/damBreak.jsonc -writeInterval 0.05
+// The run writes under cases/damBreak_jsonc/.
+//
+// `p` here IS p_rgh, in Pa (SPEC-LIT 20.5): the pressure less rho g.x.
+//
+// Two things differ from the generated directory. The atmosphere's velocity
+// is `inletOutlet` at zero, the `open` preset, where the generator writes
+// `pressureInletOutletVelocity`, which JSONC does not have. And the tank's
+// height is the stated 0.15 m, where the generator computes 3 x 0.05 =
+// 0.15000000000000002, so the two meshes agree to round-off, not bit for bit.
+{
+  "$schema": "../docs/schema/case-1.json",
+  "name": "damBreak",
+  "mesh": {
+    "kind": "cartesian",
+    "bounds": { "min": [0, 0, 0], "max": [0.25, 0.15, 0.0025] },
+    "cells": [60, 36, 1],
+    "boundaries": {
+      "xmin": "leftWall", "xmax": "rightWall",
+      "ymin": "lowerWall", "ymax": "atmosphere",
+      "zmin": "back", "zmax": "front"
+    }
+  },
+  "physics": {
+    "gravity": [0, -9.81, 0],
+    // The format requires these four; ofgpu-vof reads none of them in an
+    // isothermal case, and says so when it starts. The two fluids are below.
+    "fluid": { "nu": 1.0e-6, "Pr": 0.71, "Prt": 0.85, "TRef": 293.15 },
+    "buoyancy": "densityRatio"
+  },
+  "vof": {
+    // Phase 1, the one `alpha` counts, comes first.
+    "phases": [
+      { "name": "water", "rho": 998.2, "mu": 1.002e-3 },
+      { "name": "air", "rho": 1.2, "mu": 1.8e-5 }
+    ],
+    "sigma": 0.0728,
+    "alpha": { "cAlpha": 1, "maxAlphaCo": 0.5, "maxAlphaSubCycles": 100, "nAlphaLimiterIters": 3 }
+  },
+  "patches": [
+    { "match": "(back|front)", "kind": "empty" },
+    { "match": "atmosphere", "kind": "open", "p": { "type": "fixedValue", "value": 0 } },
+    { "match": ".*", "kind": "wall" }
+  ],
+  "initial": {
+    "U": [0, 0, 0], "p": 0, "alpha": 0,
+    "regions": [
+      { "box": { "min": [0, 0, -1], "max": [0.05, 0.1, 1] }, "alpha": 1 }
+    ]
+  },
+  "numerics": {
+    "algorithm": { "kind": "PIMPLE", "correctors": 3 },
+    "ddt": "Euler",
+    "div": {
+      "default": "Gauss upwind",
+      // The mass flux of the mixture carries U (SPEC-LIT 20.3).
+      "div(rhoPhi,U)": "Gauss upwind"
+    },
+    "grad": "Gauss linear",
+    "laplacian": { "snGrad": "uncorrected", "nonOrthogonalCorrectors": 0 },
+    "relaxation": { "U": 1 },
+    "solvers": [
+      { "match": "p_rgh", "solver": "PBiCGStab", "preconditioner": "DIC", "tolerance": 1e-9, "relTol": 0.001, "maxIter": 2000 },
+      { "match": "U", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-8, "relTol": 0, "maxIter": 200 }
+    ]
+  },
+  "run": { "endTime": 0.5, "deltaT": 0.0002, "maxDeltaT": 0.001 }
+}

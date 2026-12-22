@@ -767,7 +767,7 @@ field**.
 | `ofgpu-lowmach` | **U, p**, T, turbulence | directory / JSONC |
 | `ofgpu-buoyant` | **U, p**, T, buoyancy | directory |
 | `ofgpu-plume` | k, ε, T — **U frozen** (the flux is `phi` from disk, else potential flow); buoyancy enters only through k and ε production | directory |
-| `ofgpu-vof` | **U, p**, α — two-phase free surface, laminar or RAS (kEpsilon, realizableKE, kOmegaSST); with a `0/T` and each phase's `cp` and `kappa`, the mixture energy equation and thermal Marangoni (`dSigmaDT`, `T0`); cavitation (Kunz, Merkle, Schnerr-Sauer) with `phaseChangeModel`, and boiling and condensation (Lee) with the energy equation; PIMPLE outer correctors (nOuterCorrectors) and the backward time scheme (on a falling 1000:1 water disc the outer loop did not converge at Δt 2e-3 s and its contraction improves like Δt²; keep the default 1 unless the step is small, SPEC-LIT 20.11) | directory |
+| `ofgpu-vof` | **U, p**, α — two-phase free surface, laminar or RAS (kEpsilon, realizableKE, kOmegaSST); with a `0/T` and each phase's `cp` and `kappa`, the mixture energy equation and thermal Marangoni (`dSigmaDT`, `T0`); cavitation (Kunz, Merkle, Schnerr-Sauer) with `phaseChangeModel`, and boiling and condensation (Lee) with the energy equation; PIMPLE outer correctors (nOuterCorrectors) and the backward time scheme (on a falling 1000:1 water disc the outer loop did not converge at Δt 2e-3 s and its contraction improves like Δt²; keep the default 1 unless the step is small, SPEC-LIT 20.11) | directory / JSONC |
 | `ofgpu-cht` | multi-region conduction + conjugate natural convection + thermal stress | JSONC |
 | `ofgpu-datacentre` | data-centre room (fans, tiles, humidity, metrics) | JSONC |
 | `ofgpu-compressible` | **U, p, T** — compressible, all speeds (SPEC-LIT §122-§127) | directory / JSONC |
@@ -777,6 +777,8 @@ If you want a velocity field, **pick one of the bold ones.**
 A JSONC case that states physics.compressible runs on ofgpu-compressible only: every other driver refuses it by name instead of solving it without its gas law (SPEC-LIT §125.8.3).
 
 `ofgpu-buoyant` (and `ofgpu-lowmach`, `ofgpu-vof`) refuses by name a mesh with no `fixedValue` pressure (`p_rgh` for `ofgpu-vof`) patch whose velocity conditions prescribe a boundary flux that does not sum to zero (an inlet with no outlet), or that has an open patch whose flux no condition fixes (U `zeroGradient` or `inletOutlet`): give the outlet a `fixedValue` pressure. `-permissive` keeps today's run.
+
+A JSONC case of `ofgpu-vof` states its two phases in a `vof` block: `phases` (the first is the one `alpha` counts), `sigma`, and optionally `alpha`, `marangoni` and `phaseChange`. The starting phase fraction is `initial.alpha` with `initial.regions[].alpha`, and `run.maxDeltaT` caps the adaptive step. In this driver `p` is `p_rgh`, in Pa. Results go to `<file name>_jsonc/`. A key the run does not read is refused by name. The example is `cases/damBreak.jsonc`; the key table is SPEC-LIT §20.12.
 
 ### Which model goes to which driver
 

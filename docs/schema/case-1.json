@@ -149,6 +149,17 @@
           "type": "null"
         }
       ]
+    },
+    "vof": {
+      "description": "SPEC-LIT §20.12: the two phases of an `ofgpu-vof` case\n(`crate::io::case_vof`). Absent (the default) is every case this\nreader has ever built; present, it lowers to [`LoweredCase::vof`] and\nevery driver but `ofgpu-vof` refuses the case by name. In such a case\n`initial.p`, `patches[].p` and a region's `p` are `p_rgh`, in Pa.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/JsonVof"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "additionalProperties": false,
@@ -1488,6 +1499,14 @@
           "maxItems": 3,
           "minItems": 3
         },
+        "alpha": {
+          "description": "Phase 1's volume fraction, in [0, 1] (SPEC-LIT 20.12): required with a\n`vof` block and refused without one.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "epsilon": {
           "type": [
             "number",
@@ -1538,7 +1557,7 @@
           "format": "double"
         },
         "regions": {
-          "description": "SPEC-LIT 125.8.1: `initial.regions`, the boxes that override `U`, `p`\nand/or `T` in the cells whose centre lies in them. Only\n`ofgpu-compressible` applies them, and [`JsonCase::lower`] refuses\nthem on a case without `physics.compressible`. Absent means uniform.",
+          "description": "SPEC-LIT 125.8.1: `initial.regions`, the boxes that override `U`, `p`,\n`T` and/or `alpha` in the cells whose centre lies in them.\n`ofgpu-compressible` applies them (`physics.compressible`),\n`ofgpu-lowmach` on a case with a `dust.cloud`, `ofgpu-vof` on one with\na `vof` block; [`JsonCase::lower`] refuses them on any other case.\nAbsent means uniform.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/JsonInitialRegion"
@@ -1552,7 +1571,7 @@
       ]
     },
     "JsonInitialRegion": {
-      "description": "One `initial.regions` entry (SPEC-LIT 125.8.1): a box of cell centres,\neach stated field overriding the uniform `initial` value in the cells\nwhose centre falls inside it. Only `ofgpu-compressible` applies a region.",
+      "description": "One `initial.regions` entry (SPEC-LIT 125.8.1): a box of cell centres,\neach stated field overriding the uniform `initial` value in the cells\nwhose centre falls inside it.",
       "type": "object",
       "properties": {
         "T": {
@@ -1575,6 +1594,14 @@
           },
           "maxItems": 3,
           "minItems": 3
+        },
+        "alpha": {
+          "description": "Phase 1's volume fraction in the region's cells, in [0, 1]\n(SPEC-LIT 20.12); absent keeps `initial.alpha`. Needs a `vof` block.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
         },
         "box": {
           "description": "The cell-centre box, in mesh coordinates, closed on both ends.",
@@ -1983,6 +2010,35 @@
         }
       },
       "additionalProperties": false
+    },
+    "JsonMarangoni": {
+      "description": "`vof.marangoni`: a surface tension linear in the transported `T`\n(SPEC-LIT 87.2). `vof.sigma` is the tension at `T0`.",
+      "type": "object",
+      "properties": {
+        "T0": {
+          "description": "The temperature `vof.sigma` is stated at, K.",
+          "type": "number",
+          "format": "double"
+        },
+        "dSigmaDT": {
+          "description": "d sigma / dT, N/(m K); 0 leaves the model off.",
+          "type": "number",
+          "format": "double"
+        },
+        "sigmaMin": {
+          "description": "The floor under sigma, N/m; default 0.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "dSigmaDT",
+        "T0"
+      ]
     },
     "JsonMesh": {
       "type": "object",
@@ -2495,6 +2551,17 @@
             }
           ]
         },
+        "alpha": {
+          "description": "SPEC-LIT §20.12: phase 1's volume fraction, in a case with a `vof`\nblock only. Absent, a wall takes `zeroGradient` and an `open` rule\n`inletOutlet` at 0; an `inlet` rule must state it.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScalarBc"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "epsilon": {
           "anyOf": [
             {
@@ -2631,6 +2698,167 @@
       "required": [
         "intensity",
         "mixingLength"
+      ]
+    },
+    "JsonPhaseChange": {
+      "description": "`vof.phaseChange`: one mass-transfer model with its coefficients, by\ntheir dictionary spellings. Kunz, Merkle and SchnerrSauer are the\ncavitation models of SPEC-LIT 20.8 (no `initial.T`); Lee is SPEC-LIT\n20.9's thermal model (needs `initial.T`).",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "Cc": {
+              "type": "number",
+              "format": "double"
+            },
+            "Cv": {
+              "type": "number",
+              "format": "double"
+            },
+            "UInf": {
+              "type": "number",
+              "format": "double"
+            },
+            "model": {
+              "type": "string",
+              "const": "Kunz"
+            },
+            "pSat": {
+              "description": "Saturation pressure, Pa, in the level of `p`.",
+              "type": "number",
+              "format": "double"
+            },
+            "tInf": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model",
+            "pSat",
+            "UInf",
+            "tInf",
+            "Cc",
+            "Cv"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Cc": {
+              "type": "number",
+              "format": "double"
+            },
+            "Cv": {
+              "type": "number",
+              "format": "double"
+            },
+            "UInf": {
+              "type": "number",
+              "format": "double"
+            },
+            "model": {
+              "type": "string",
+              "const": "Merkle"
+            },
+            "pSat": {
+              "description": "Saturation pressure, Pa, in the level of `p`.",
+              "type": "number",
+              "format": "double"
+            },
+            "tInf": {
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model",
+            "pSat",
+            "UInf",
+            "tInf",
+            "Cc",
+            "Cv"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "Cc": {
+              "description": "Default 1.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "Cv": {
+              "description": "Default 1.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "model": {
+              "type": "string",
+              "const": "SchnerrSauer"
+            },
+            "n": {
+              "description": "Bubbles per m3 of liquid.",
+              "type": "number",
+              "format": "double"
+            },
+            "pSat": {
+              "description": "Saturation pressure, Pa, in the level of `p`.",
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model",
+            "pSat",
+            "n"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "TSat": {
+              "description": "Saturation temperature, K.",
+              "type": "number",
+              "format": "double"
+            },
+            "latentHeat": {
+              "description": "J/kg.",
+              "type": "number",
+              "format": "double"
+            },
+            "model": {
+              "type": "string",
+              "const": "Lee"
+            },
+            "rCond": {
+              "description": "1/s.",
+              "type": "number",
+              "format": "double"
+            },
+            "rEvap": {
+              "description": "1/s.",
+              "type": "number",
+              "format": "double"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model",
+            "TSat",
+            "latentHeat",
+            "rEvap",
+            "rCond"
+          ]
+        }
       ]
     },
     "JsonPhysics": {
@@ -3149,7 +3377,7 @@
       "type": "object",
       "properties": {
         "adjustTimeStep": {
-          "description": "`false` (the default) is honoured, because a fixed step is what every\ndriver that reads a JSONC case does.\n\n`true` is a SPEC-LIT S13.4 ERROR naming the alternatives: no such\ndriver adjusts its own step. `ofgpu-vof` is the one adaptive loop in\nthis crate (`controlDict` `adjustTimeStep` + `maxCo`, or `-maxCo`) and\nit takes an OpenFOAM case directory. `-permissive` substitutes a fixed\nstep of `deltaT` and says so.",
+          "description": "`false` (the default) is a fixed step, which every driver honours.\n\n`true` is honoured by `ofgpu-vof` alone (SPEC-LIT 20.12), the one\nadaptive loop in this crate, which reads `adjustTimeStep`, `maxCo` and\n`maxDeltaT` here. Any other driver answers with a SPEC-LIT S13.4 ERROR\nnaming the alternatives; `-permissive` there substitutes a fixed step\nof `deltaT` and says so.",
           "type": "boolean",
           "default": false
         },
@@ -3164,7 +3392,15 @@
           "format": "double"
         },
         "maxCo": {
-          "description": "The Courant ceiling an adaptive step would hold. A SPEC-LIT S13.4\nERROR whenever present, for the same reason as `adjustTimeStep`: it\nonly means anything to a loop that adjusts its step, and no driver\nreading this format has one.",
+          "description": "The Courant ceiling an adaptive step holds. A SPEC-LIT S13.4 ERROR in\nevery driver but `ofgpu-vof`, for the same reason as\n`adjustTimeStep`: it only means anything to a loop that adjusts its\nstep.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "maxDeltaT": {
+          "description": "The largest `deltaT` an adaptive step may rise to, s (SPEC-LIT 20.12):\n`ofgpu-vof` only, refused elsewhere as `maxCo` is. Absent is no\nceiling.",
           "type": [
             "number",
             "null"
@@ -3854,6 +4090,161 @@
       "additionalProperties": false,
       "required": [
         "format"
+      ]
+    },
+    "JsonVof": {
+      "description": "The `vof` block (SPEC-LIT 20.12): the two phases of an `ofgpu-vof` case,\nthe surface tension and the settings of the alpha step. `ofgpu-vof` runs\nit; every other driver refuses the case by name.",
+      "type": "object",
+      "properties": {
+        "alpha": {
+          "description": "The alpha step's settings (SPEC-LIT 20.1, 20.2); every entry optional.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonVofAlpha"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "marangoni": {
+          "description": "Thermal Marangoni (SPEC-LIT 20.7, 87); needs `initial.T`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonMarangoni"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "phaseChange": {
+          "description": "Mass transfer between the phases (SPEC-LIT 20.8, 20.9); phase 1 is\nthe liquid.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonPhaseChange"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "phases": {
+          "description": "Exactly two; the first is phase 1, the one `alpha` counts.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JsonVofPhase"
+          }
+        },
+        "sigma": {
+          "description": "Surface tension, N/m (SPEC-LIT 20.4); 0 for none.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "phases",
+        "sigma"
+      ]
+    },
+    "JsonVofAlpha": {
+      "description": "`vof.alpha`: the alpha step's settings, by their dictionary spellings.",
+      "type": "object",
+      "properties": {
+        "cAlpha": {
+          "description": "Interface compression (SPEC-LIT 20.1); default 1.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "maxAlphaCo": {
+          "description": "The Courant number of one sub-cycle, in (0, 1]; default 0.5.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "maxAlphaSubCycles": {
+          "description": "The sub-cycle ceiling, at least 1; default 100.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "nAlphaLimiterIters": {
+          "description": "Zalesak limiter iterations (SPEC-LIT 20.2); default 3.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        },
+        "nAlphaSubCycles": {
+          "description": "A prescribed sub-cycle count, 1 to `maxAlphaSubCycles`; absent, the\ncount follows from `maxAlphaCo` (SPEC-LIT 20.2).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int32"
+        }
+      },
+      "additionalProperties": false
+    },
+    "JsonVofPhase": {
+      "description": "One phase of the `vof` block: exactly one of `mu` and `nu`; `cp` and\n`kappa` with `initial.T` only, and then required.",
+      "type": "object",
+      "properties": {
+        "cp": {
+          "description": "Specific heat, J/(kg K).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "kappa": {
+          "description": "Thermal conductivity, W/(m K).",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "mu": {
+          "description": "Dynamic viscosity, Pa s.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "name": {
+          "description": "Phase 1's name also names the fraction field, `alpha.<name>`.",
+          "type": "string"
+        },
+        "nu": {
+          "description": "Kinematic viscosity, m2/s; `mu = rho nu` with this phase's `rho`.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "rho": {
+          "description": "Density, kg/m3.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "rho"
       ]
     },
     "JsonWallFunctions": {
