@@ -748,6 +748,10 @@
 | C298 | T20-TRB-05 (`c6efc7a`) | `sasDivGradU`가 cyclic 면에서 짝 셀이 아니라 owner 셀의 grad U를 쓴다. 주기 경계 옆 두 층의 U''가 내부만큼 정확하지 않다 | 수치 변경이라 opt-in 후보. SPEC-LIT 164.2 |
 | C299 | T20-TRB-05 (`c6efc7a`) | R1은 `set_sas`에서만 검사한다. API로 SAS를 먼저 붙이고 DES, LM, Gamma를 나중에 붙이면 거부되지 않는다 (케이스로는 만들 수 없다) | `set_des`, `set_transition`, `set_gamma_transition`에도 같은 검사 |
 | C300 | T20-TRB-05 (`c6efc7a`) | `Q_SAS`를 쓰는 출력 필드가 없고, SAS 계수 네 개를 JSONC에 적을 말이 없다 | 계수는 T20-TRB-06b |
+| C301 | T20-TRB-06a (`0154e10`) | `ofgpu-plume -graph`의 capture 배너가 buoyantKEpsilon 케이스에서도 kEpsilon으로 찍힌다 (`PlumeCoeffs::Standard`가 이름을 갖고 있지 않다). 표시만 다르고 계산은 같다 | `bin/plume.rs` `case_name` |
+| C302 | T20-TRB-06a (`0154e10`) | k-epsilon의 capture gate는 중력 없이 돌아서 G_b의 kernel 호출은 어느 이름으로도 gate에 잡히지 않는다 | SPEC-LIT 165.1 |
+| C303 | T20-TRB-06a (`0154e10`) | `-permissive`에서는 중력 없는 buoyantKEpsilon이 경고 뒤 G_b 없이 돌고, 이름은 buoyantKEpsilon으로 남는다. 경고문은 '거부한다'고 적는다 (realizableKE의 거부와 같은 모양) | `refuse_buoyant_k_epsilon_without_gravity` |
+| C304 | T20-TRB-06a (`0154e10`) | `tools/cad/case_writer.py`가 `08e10bb` 때의 모델 목록을 써서 buoyantKEpsilon과 kOmegaSSTSAS를 'not in the solver's registry'로 거부한다 | brief E8. 목록과 selftest를 함께 고쳐야 한다 |
 
 ## D. 연결·기능이 남은 것 (API만 있거나 후속 작업 필요)
 
