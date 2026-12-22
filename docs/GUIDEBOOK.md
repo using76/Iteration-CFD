@@ -713,7 +713,7 @@ python tools\mesh\fluent_check.py tester_ours.msh tester_tet_geometry.json
 | `ofgpu-lowmach` | **U, p**, T, 난류 | 디렉터리 / JSONC |
 | `ofgpu-buoyant` | **U, p**, T, 부력 | 디렉터리 |
 | `ofgpu-plume` | k, ε, T — **U는 얼림** (흐름은 디스크의 `phi`, 없으면 퍼텐셜 유동), 부력은 k·ε의 생성항으로만 | 디렉터리 |
-| `ofgpu-vof` | **U, p**, α — 2상 자유표면, 층류 또는 RAS(kEpsilon, realizableKE, kOmegaSST); `0/T`와 각 상의 `cp`·`kappa`가 있으면 혼합물 에너지 방정식과 열 마랑고니(`dSigmaDT`, `T0`). `phaseChangeModel`로 공동 상변화(Kunz, Merkle, Schnerr-Sauer), 에너지 방정식과 함께 Lee 모델로 비등·응축 | 디렉터리 |
+| `ofgpu-vof` | **U, p**, α — 2상 자유표면, 층류 또는 RAS(kEpsilon, realizableKE, kOmegaSST); `0/T`와 각 상의 `cp`·`kappa`가 있으면 혼합물 에너지 방정식과 열 마랑고니(`dSigmaDT`, `T0`). `phaseChangeModel`로 공동 상변화(Kunz, Merkle, Schnerr-Sauer), 에너지 방정식과 함께 Lee 모델로 비등·응축; PIMPLE 바깥 반복(nOuterCorrectors)과 backward 시간 기법 (밀도비 1000:1로 낙하하는 물 원판에서 Δt 2e-3 s일 때 바깥 반복이 수렴하지 않았고, 수렴비는 Δt²에 비례해 좋아진다. 시간 간격이 작지 않으면 기본값 1을 쓴다, SPEC-LIT 20.11) | 디렉터리 |
 | `ofgpu-cht` | 다영역 전도 + 켤레 자연대류 + 열응력 | JSONC |
 | `ofgpu-datacentre` | 데이터센터 룸(팬·타일·습공기·지표) | JSONC |
 | `ofgpu-compressible` | **U, p, T** — 압축성, 전속도(SPEC-LIT §122-§127) | 디렉터리 / JSONC |

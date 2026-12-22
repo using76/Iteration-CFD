@@ -105,6 +105,7 @@ use ofgpu::io::fields::{read_scalar_field, read_vector_field, RawScalarField};
 use ofgpu::io::polymesh::{build_host_mesh, read_poly_mesh};
 use ofgpu::models::{build_coupled, CoupledTurbulence};
 use ofgpu::restart::{self, RestartData};
+use ofgpu::timescheme::DdtScheme;
 use ofgpu::turbulence::FlowState;
 use ofgpu::vof::{phase_names, PhaseChangeModel, Vof, VofControls, VofProperties, VofRas, VofThermal};
 use ofgpu::{Error, Gpu, GpuMesh, HostMesh, Result, Scalar, Vec3};
@@ -575,6 +576,17 @@ fn run(o: &Options) -> Result<()> {
         ctrl.n_non_orth_correctors,
         if ctrl.momentum_predictor { "on" } else { "off" }
     );
+    if ctrl.n_outer_correctors > 1 {
+        // SPEC-LIT 20.11 (D10): the outer loop, when the case asks for one.
+        println!(
+            "PIMPLE: {} outer correctors around the alpha step, the properties,{} the momentum predictor \
+             and the PISO correctors; alpha advected by the mean of the last step's and the last pass's flux \
+             after the first; U relaxed by {} on all but the last (SPEC-LIT 20.11)",
+            ctrl.n_outer_correctors,
+            if t_present { " the energy equation," } else { "" },
+            g(f64::from(ctrl.u_relax))
+        );
+    }
     if ctrl.n_alpha_sub_cycles > 0 {
         // T20-VOF-01, SPEC-LIT §20.2: a prescribed count, maxAlphaCo its guard.
         println!(
@@ -599,9 +611,17 @@ fn run(o: &Options) -> Result<()> {
     // and by that entry's own key. Everything but the first line here was
     // read by nobody before this sweep - see `VofControls::from_case`.
     println!(
-        "div(rhoPhi,U) {} (unbounded - SPEC-LIT §20.3) | ddt Euler | grad(U) {} | \
+        "div(rhoPhi,U) {} (unbounded - SPEC-LIT §20.3) | ddt {} | grad(U) {} | \
          grad(p_rgh) {} | grad({alpha_key}) {} | laplacian snGrad {} | relax U {}",
         ctrl.div_scheme.describe(),
+        // SPEC-LIT 20.11 (D7, D10): what backward covers, and what it does not.
+        match ctrl.ddt {
+            DdtScheme::Backward => format!(
+                "backward (BDF2 on U and T with the BDF2 mass flux; alpha explicit; step 1 Euler; SPEC-LIT 20.11{})",
+                if ras.is_some() { "; the turbulence models stay Euler" } else { "" }
+            ),
+            _ => "Euler".to_string(),
+        },
         ctrl.grad_u.describe(),
         ctrl.grad_p.describe(),
         ctrl.grad_alpha.describe(),
@@ -651,6 +671,22 @@ fn run(o: &Options) -> Result<()> {
             }
         }
     }
+    // SPEC-LIT 20.11 (D8): backward differences against U^{n-1} and the last
+    // deltaT, neither of which the checkpoint carries.
+    if ctrl.ddt == DdtScheme::Backward {
+        for (flag, set) in [
+            ("-restartWrite", o.restart_write.is_some()),
+            ("-restartFrom", o.restart_from.is_some()),
+        ] {
+            if set {
+                return Err(Error::Config(format!(
+                    "{flag}: the .mcr checkpoint carries neither U at the previous time level nor the last \
+                     deltaT, which ddtSchemes/default backward differences against, so a backward run cannot be \
+                     written to or resumed from one (SPEC-LIT 20.11)"
+                )));
+            }
+        }
+    }
     if let Some(th) = &thermal {
         println!("{}", th.describe(&names));
     }
@@ -663,6 +699,13 @@ fn run(o: &Options) -> Result<()> {
     let phase_change = PhaseChangeModel::from_case(case, &props)?;
     if let Some(pc) = &phase_change {
         let name = pc.name();
+        // SPEC-LIT 20.11 (D9, B8): the BDF2 mass flux carries no source term.
+        if ctrl.ddt == DdtScheme::Backward {
+            return Err(Error::Config(format!(
+                "phaseChangeModel {name}: a mass-transfer model with ddtSchemes/default backward is not \
+                 assembled - the BDF2 mass flux of SPEC-LIT 20.11 carries no source term; use Euler"
+            )));
+        }
         let is_lee = matches!(pc, PhaseChangeModel::Lee { .. });
         if is_lee && thermal.is_none() {
             return Err(Error::Config(format!(
@@ -1080,7 +1123,7 @@ fn run(o: &Options) -> Result<()> {
             };
             println!(
                 "step {step:>5}  t = {:>10}  dt {:>10}  alphaCo {:>8}  x{} sub  p_rgh {} -> {} in {} \
-                 iters  continuity {}  alpha [{}, {}]{turb_res}{t_range}{mdot_range}",
+                 iters{outer}  continuity {}  alpha [{}, {}]{turb_res}{t_range}{mdot_range}",
                 g(f64::from(t)),
                 g(f64::from(dt)),
                 g(f64::from(perf.alpha_courant)),
@@ -1090,7 +1133,9 @@ fn run(o: &Options) -> Result<()> {
                 perf.p_rgh.n_iterations,
                 sci(f64::from(perf.continuity_error), 2),
                 sci(f64::from(lo), 2),
-                g(f64::from(hi))
+                g(f64::from(hi)),
+                // SPEC-LIT 20.11 (D10): only when the loop takes more than one pass.
+                outer = if perf.n_outer > 1 { format!(" x{} outer", perf.n_outer) } else { String::new() },
             );
         }
 
@@ -1714,6 +1759,21 @@ mod vof_tests {
                     "        solver          GAMG;",
                 ),
             },
+            // SPEC-LIT 20.11 (T20-VOF-08): the outer loop and backward.
+            Knob {
+                label: "PIMPLE/nOuterCorrectors",
+                file: "system/fvSolution",
+                from: "    nCorrectors     3;",
+                to: "    nCorrectors     3;\n    nOuterCorrectors 2;",
+                pre: NO_PRE,
+            },
+            Knob {
+                label: "ddtSchemes/default",
+                file: "system/fvSchemes",
+                from: "ddtSchemes\n{\n    default         Euler;\n}",
+                to: "ddtSchemes\n{\n    default         backward;\n}",
+                pre: NO_PRE,
+            },
             // The whole algorithm dictionary under its OTHER legal name.
             // `AlgorithmControls::read` accepts all three; this module used
             // to look up the literal `PIMPLE/...` strings, so every entry
@@ -2017,29 +2077,109 @@ mod vof_tests {
                 label: "ddtSchemes/default",
                 file: "system/fvSchemes",
                 from: "ddtSchemes\n{\n    default         Euler;\n}",
-                to: "ddtSchemes\n{\n    default         backward;\n}",
+                to: "ddtSchemes\n{\n    default         CrankNicolson 0.9;\n}",
                 pre: NO_PRE,
             },
             "ddt",
         );
         assert!(msg.contains("ddtSchemes"), "must name the entry: {msg}");
         assert!(msg.contains("Euler"), "must name what IS available: {msg}");
+        assert!(msg.contains("backward"), "must name what IS available: {msg}");
     }
 
+    /// SPEC-LIT 20.11: the outer loop takes 1 to 1024 passes.
     #[test]
-    fn more_than_one_outer_corrector_is_a_named_error() {
+    fn a_zero_outer_corrector_count_is_a_named_error() {
         let msg = refusal(
             Knob {
                 label: "PIMPLE/nOuterCorrectors",
                 file: "system/fvSolution",
                 from: "    nCorrectors     3;",
-                to: "    nCorrectors     3;\n    nOuterCorrectors 2;",
+                to: "    nCorrectors     3;\n    nOuterCorrectors 0;",
                 pre: NO_PRE,
             },
             "outer",
         );
         assert!(msg.contains("nOuterCorrectors"), "must name the entry: {msg}");
-        assert!(msg.contains("nCorrectors"), "must name what IS available: {msg}");
+    }
+
+    /// `case` with `default backward;` in `ddtSchemes`.
+    fn backward(case: &Path) {
+        edit(case, "system/fvSchemes", "ddtSchemes\n{\n    default         Euler;\n}", "ddtSchemes\n{\n    default         backward;\n}");
+    }
+
+    /// SPEC-LIT 20.11 (D8): the checkpoint carries neither `U^{n-1}` nor the
+    /// last deltaT, so a backward run is neither written to nor resumed from
+    /// one.
+    #[test]
+    fn a_backward_run_refuses_a_checkpoint_by_name() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        // A real checkpoint, from an Euler run of the same case: the
+        // driver reads `-restartFrom` before the case.
+        let euler = dam_break("bwCk");
+        let o = parse(&argv(&[euler.to_string_lossy().as_ref(), "-endTime", "0.0005", "-deltaT", "0.0005", "-restartWrite", "1"]))
+            .expect("the command line parses");
+        run(&o).expect("the Euler run writes its checkpoint");
+        let mcr = euler.join("restart.mcr");
+        assert!(mcr.exists(), "no checkpoint at {}", mcr.display());
+        let mcr = mcr.to_string_lossy().to_string();
+        for (tag, flag, value) in [("bwRw", "-restartWrite", "1"), ("bwRf", "-restartFrom", mcr.as_str())] {
+            let case = dam_break(tag);
+            backward(&case);
+            let o = parse(&argv(&[case.to_string_lossy().as_ref(), "-endTime", "0.001", "-deltaT", "0.0005", flag, value]))
+                .expect("the command line parses");
+            let msg = run(&o).expect_err("a backward checkpoint must be refused").to_string();
+            for w in [flag, "backward", "SPEC-LIT 20.11"] {
+                assert!(msg.contains(w), "{flag}: must contain {w:?}: {msg}");
+            }
+        }
+    }
+
+    /// SPEC-LIT 20.11 (D9, B8): a mass-transfer model under backward.
+    #[test]
+    fn a_backward_run_refuses_phase_change_by_name() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let case = cavitating_dam_break("bwPc", &merkle());
+        backward(&case);
+        let o = parse(&argv(&[case.to_string_lossy().as_ref(), "-endTime", "0.001", "-deltaT", "0.0005"]))
+            .expect("the command line parses");
+        let msg = run(&o).expect_err("phase change under backward must be refused").to_string();
+        for w in ["phaseChangeModel", "backward"] {
+            assert!(msg.contains(w), "must contain {w:?}: {msg}");
+        }
+    }
+
+    /// SPEC-LIT 20.11: the damBreak with backward and two outer passes runs,
+    /// and writes finite U, alpha and p_rgh.
+    #[test]
+    fn a_backward_outer_loop_dam_break_runs_and_reports_its_passes() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let case = dam_break("bwOuter");
+        backward(&case);
+        edit(&case, "system/fvSolution", "    nCorrectors     3;", "    nCorrectors     3;\n    nOuterCorrectors 2;");
+        let o = parse(&argv(&[case.to_string_lossy().as_ref(), "-endTime", "0.002", "-deltaT", "0.0005"]))
+            .expect("the command line parses");
+        run(&o).expect("a backward outer-loop dam break runs");
+        let out = written_time_dirs(&case);
+        for f in ["U", "alpha.water", "p_rgh"] {
+            let (name, text) = out
+                .iter()
+                .find(|(n, _)| n.split_once('/').map(|(_, r)| r) == Some(f))
+                .unwrap_or_else(|| panic!("{f} was not written: {:?}", out.iter().map(|x| &x.0).collect::<Vec<_>>()));
+            let body = text.split("internalField").nth(1).unwrap_or("");
+            for tok in body.split(|c: char| c.is_whitespace() || "();".contains(c)) {
+                if let Ok(v) = tok.parse::<f64>() {
+                    assert!(v.is_finite(), "{name}: {v}");
+                }
+                assert!(!tok.eq_ignore_ascii_case("nan") && !tok.eq_ignore_ascii_case("inf"), "{name}: {tok}");
+            }
+        }
     }
 
     /// SPEC-LIT 20.10: ofgpu-vof builds a GAMG hierarchy for p_rgh only, so

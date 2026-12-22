@@ -767,7 +767,7 @@ field**.
 | `ofgpu-lowmach` | **U, p**, T, turbulence | directory / JSONC |
 | `ofgpu-buoyant` | **U, p**, T, buoyancy | directory |
 | `ofgpu-plume` | k, ε, T — **U frozen** (the flux is `phi` from disk, else potential flow); buoyancy enters only through k and ε production | directory |
-| `ofgpu-vof` | **U, p**, α — two-phase free surface, laminar or RAS (kEpsilon, realizableKE, kOmegaSST); with a `0/T` and each phase's `cp` and `kappa`, the mixture energy equation and thermal Marangoni (`dSigmaDT`, `T0`); cavitation (Kunz, Merkle, Schnerr-Sauer) with `phaseChangeModel`, and boiling and condensation (Lee) with the energy equation | directory |
+| `ofgpu-vof` | **U, p**, α — two-phase free surface, laminar or RAS (kEpsilon, realizableKE, kOmegaSST); with a `0/T` and each phase's `cp` and `kappa`, the mixture energy equation and thermal Marangoni (`dSigmaDT`, `T0`); cavitation (Kunz, Merkle, Schnerr-Sauer) with `phaseChangeModel`, and boiling and condensation (Lee) with the energy equation; PIMPLE outer correctors (nOuterCorrectors) and the backward time scheme (on a falling 1000:1 water disc the outer loop did not converge at Δt 2e-3 s and its contraction improves like Δt²; keep the default 1 unless the step is small, SPEC-LIT 20.11) | directory |
 | `ofgpu-cht` | multi-region conduction + conjugate natural convection + thermal stress | JSONC |
 | `ofgpu-datacentre` | data-centre room (fans, tiles, humidity, metrics) | JSONC |
 | `ofgpu-compressible` | **U, p, T** — compressible, all speeds (SPEC-LIT §122-§127) | directory / JSONC |

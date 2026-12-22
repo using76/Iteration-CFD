@@ -194,6 +194,7 @@ use crate::contact_angle::{self, ContactAngleDevice, ContactAngleFaces};
 use crate::marangoni::{self, Marangoni, MarangoniModel};
 use crate::momentum::BuoyancyCoeffs;
 use crate::solver::{self, SolverKernels, SolverPerformance, SolverWorkspace};
+use crate::timescheme::{self, DdtCoeffs, DdtScheme, TimeKernels};
 use crate::{Label, Scalar, Tensor, Vec3};
 
 // ==========================================================================
@@ -389,6 +390,14 @@ pub struct VofControls {
     /// before any f32 rounding at a large density jump. Off by default; the
     /// f64 build ignores it, and so does a run with the Marangoni model on.
     pub force_split_double: bool,
+
+    /// PIMPLE/nOuterCorrectors (SPEC-LIT 20.11): passes of alpha + properties + energy + momentum + PISO per step,
+    /// 1 to 1024. 1 is the step of SPEC-LIT 20.1-20.7 bit for bit.
+    pub n_outer_correctors: Label,
+
+    /// ddtSchemes/default (SPEC-LIT 20.11): Euler or Backward on the momentum and energy equations. alpha is explicit
+    /// either way.
+    pub ddt: DdtScheme,
 }
 
 impl Default for VofControls {
@@ -415,6 +424,8 @@ impl Default for VofControls {
             max_delta_t: Scalar::INFINITY,
             report_continuity: true,
             force_split_double: false,
+            n_outer_correctors: 1,
+            ddt: DdtScheme::Euler,
         }
     }
 }
@@ -472,6 +483,18 @@ impl VofControls {
             )));
         }
         refuse_gamg_controls(&self.u_solver, "u_solver")?;
+        if !(1..=1024).contains(&self.n_outer_correctors) {
+            return Err(Error::Config(format!(
+                "vof: nOuterCorrectors = {}; the outer loop takes 1 to 1024 passes per step (SPEC-LIT 20.11)",
+                self.n_outer_correctors
+            )));
+        }
+        if !matches!(self.ddt, DdtScheme::Euler | DdtScheme::Backward) {
+            return Err(Error::Config(format!(
+                "vof: ddt = {:?}; ofgpu-vof assembles Euler and backward only (SPEC-LIT 20.11)",
+                self.ddt
+            )));
+        }
         Ok(())
     }
 }
@@ -544,6 +567,8 @@ pub struct VofPerformance {
     /// SPEC-LIT 20.7: the energy solve of this step, `None` when the energy
     /// equation is off.
     pub energy: Option<SolverPerformance>,
+    /// Outer passes this step took (SPEC-LIT 20.11).
+    pub n_outer: Label,
 }
 
 // ==========================================================================
@@ -1260,8 +1285,52 @@ pub struct Vof<'m> {
     /// it always issued, on `ws`.
     p_gamg: Option<GamgBackend>,
 
+    // ---- outer correctors and backward (SPEC-LIT 20.11) --------------------
+    /// `phi^{n-1}`, taken once per step, for the trapezoidal alpha flux of
+    /// the passes after the first. Allocated by `new` only when
+    /// `n_outer_correctors > 1`.
+    phi_n1: Option<GpuSurfaceScalarField>,
+    /// The BDF2 levels and the BDF2-consistent mass flux, allocated by `new`
+    /// only under `ddt == Backward`.
+    bdf2: Option<VofBdf2>,
+    /// Steps taken since `new`; the backward step 0 is Euler.
+    steps_taken: u64,
+    /// The previous step's deltaT, 0 before the first step.
+    dt_old: Scalar,
+
     pinned: bool,
     reference_cell: usize,
+}
+
+/// SPEC-LIT 20.11's backward buffers: `rho^{n-2}`, the previous step's mass
+/// flux, the convecting combination of the two, the step's coefficients and
+/// the time kernels; with the energy equation on, the same three for `rho cp`.
+struct VofBdf2 {
+    tk: TimeKernels,
+    /// This step's `DdtScheme::Backward.coeffs(dt, dt_old, steps_taken)`.
+    coeffs: DdtCoeffs,
+    rho00: DevBuf<Scalar>,
+    rho_phi_old: GpuSurfaceScalarField,
+    rho_phi_conv: GpuSurfaceScalarField,
+    energy: Option<VofBdf2Energy>,
+}
+
+/// SPEC-LIT 20.11: `rho_cp^{n-2}`, the previous step's heat-capacity flux and
+/// the convecting combination, allocated by `enable_energy` under backward.
+struct VofBdf2Energy {
+    rho_cp00: DevBuf<Scalar>,
+    rho_cp_phi_old: GpuSurfaceScalarField,
+    rho_cp_phi_conv: GpuSurfaceScalarField,
+}
+
+impl VofBdf2Energy {
+    fn new(gpu: &Gpu, m: &GpuMesh) -> Result<Self> {
+        Ok(Self {
+            rho_cp00: gpu.zeros(m.n_cells.max(1))?,
+            rho_cp_phi_old: GpuSurfaceScalarField::zeros(gpu, m, "rhoCpPhi_0")?,
+            rho_cp_phi_conv: GpuSurfaceScalarField::zeros(gpu, m, "rhoCpPhiBdf2")?,
+        })
+    }
 }
 
 /// SPEC-LIT 20.6's buffers: `mu_eff = mu + rho nu_t` and the transpose half
@@ -1397,6 +1466,25 @@ impl<'m> Vof<'m> {
             None
         };
 
+        // SPEC-LIT 20.11: nothing for one Euler pass (D11).
+        let phi_n1 = if ctrl.n_outer_correctors > 1 {
+            Some(GpuSurfaceScalarField::zeros(gpu, m, "phi_0")?)
+        } else {
+            None
+        };
+        let bdf2 = if ctrl.ddt == DdtScheme::Backward {
+            Some(VofBdf2 {
+                tk: TimeKernels::new(gpu)?,
+                coeffs: DdtCoeffs::ZERO,
+                rho00: gpu.zeros(one(n))?,
+                rho_phi_old: GpuSurfaceScalarField::zeros(gpu, m, "rhoPhi_0")?,
+                rho_phi_conv: GpuSurfaceScalarField::zeros(gpu, m, "rhoPhiBdf2")?,
+                energy: None,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
             m,
             props,
@@ -1474,6 +1562,11 @@ impl<'m> Vof<'m> {
             energy: None,
             phase_change: None,
             p_gamg,
+
+            phi_n1,
+            bdf2,
+            steps_taken: 0,
+            dt_old: 0.0,
 
             pinned: false,
             reference_cell: 0,
@@ -1575,6 +1668,25 @@ impl<'m> Vof<'m> {
     /// `run_controls()` - or `None` when the controls name no GAMG.
     pub fn p_rgh_gamg(&self) -> Option<&GamgBackend> {
         self.p_gamg.as_ref()
+    }
+
+    /// Steps taken since `new` (SPEC-LIT 20.11: the backward step 0 is Euler).
+    pub fn steps_taken(&self) -> u64 {
+        self.steps_taken
+    }
+
+    /// The previous step's deltaT, 0 before the first step.
+    pub fn previous_delta_t(&self) -> Scalar {
+        self.dt_old
+    }
+
+    /// The flux the momentum equation convects with: rho_phi under Euler and at the first backward step, the BDF2
+    /// combination of SPEC-LIT 20.11 after.
+    pub fn convecting_mass_flux(&self) -> &GpuSurfaceScalarField {
+        match &self.bdf2 {
+            Some(b) => &b.rho_phi_conv,
+            None => &self.rho_phi,
+        }
     }
 
     // ---- setup ------------------------------------------------------------
@@ -2372,6 +2484,14 @@ impl<'m> Vof<'m> {
     ///
     /// Returns the sub-cycle count and the Courant number that chose it.
     pub fn solve_alpha(&mut self, gpu: &Gpu, dt: Scalar) -> Result<(Label, Scalar)> {
+        self.solve_alpha_pass(gpu, dt, true)
+    }
+
+    /// [`Self::solve_alpha`] for one outer pass (SPEC-LIT 20.11, B3): with
+    /// `refresh_mass_transfer` false the mass-transfer coefficients stay
+    /// those the step's first pass took from its start state; the rate is
+    /// still re-accumulated from 0 and applied in every sub-cycle.
+    fn solve_alpha_pass(&mut self, gpu: &Gpu, dt: Scalar, refresh_mass_transfer: bool) -> Result<(Label, Scalar)> {
         let m = self.m;
         let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
         if n == 0 {
@@ -2381,7 +2501,9 @@ impl<'m> Vof<'m> {
         // SPEC-LIT 20.8 (D1): mc and mv frozen at the step's start, before the
         // Courant number that reads them; the step's rate accumulates from 0.
         if self.phase_change.is_some() {
-            self.update_mass_transfer_coefficients(gpu)?;
+            if refresh_mass_transfer {
+                self.update_mass_transfer_coefficients(gpu)?;
+            }
             if let Some(pc) = self.phase_change.as_mut() {
                 gpu.fill_zero(&mut pc.mdot)?;
             }
@@ -2856,21 +2978,30 @@ impl<'m> Vof<'m> {
                 fv::fvc_grad_scalar_scheme(gpu, fvk, grad_u_mag, u_mag, m, ctrl.grad_u)?;
             }
 
-            let Self { fvk, w, bw, u_mag, grad_u_mag, rho_phi, .. } = self;
+            // SPEC-LIT 20.11 (D6): under backward, the BDF2 mass flux.
+            let Self { fvk, w, bw, u_mag, grad_u_mag, rho_phi, bdf2, .. } = self;
+            let flux = match bdf2.as_ref() {
+                Some(b) => &b.rho_phi_conv,
+                None => &*rho_phi,
+            };
             fv::div_scheme_weights(
                 gpu,
                 fvk,
                 Some(w),
                 Some(bw),
                 scheme,
-                rho_phi,
+                flux,
                 u_mag,
                 Some(grad_u_mag),
                 m,
             )
         } else {
-            let Self { fvk, w, bw, u_mag, rho_phi, .. } = self;
-            fv::div_scheme_weights(gpu, fvk, Some(w), Some(bw), scheme, rho_phi, u_mag, None, m)
+            let Self { fvk, w, bw, u_mag, rho_phi, bdf2, .. } = self;
+            let flux = match bdf2.as_ref() {
+                Some(b) => &b.rho_phi_conv,
+                None => &*rho_phi,
+            };
+            fv::div_scheme_weights(gpu, fvk, Some(w), Some(bw), scheme, flux, u_mag, None, m)
         }
     }
 
@@ -2883,7 +3014,10 @@ impl<'m> Vof<'m> {
     /// with `force` held back until the solve, because `H` is defined without
     /// it (§5.1) and folding it in would put a cell-centred body force on the
     /// faces.
-    fn assemble_component(&mut self, gpu: &Gpu, dt: Scalar, cmpt: Label) -> Result<()> {
+    ///
+    /// `relax` is the factor this pass applies (SPEC-LIT 20.11, D4); `1.0`
+    /// applies none.
+    fn assemble_component(&mut self, gpu: &Gpu, dt: Scalar, cmpt: Label, relax: Scalar) -> Result<()> {
         let m = self.m;
         let n = m.n_cells;
         let r_dt = 1.0 / dt;
@@ -2893,10 +3027,17 @@ impl<'m> Vof<'m> {
 
         // §3.3 with rho/rho0: the conservative-form time derivative
         // d(rho U)/dt. `fvDdtEulerRho` has been in cuda/fv.cu, tested, since
-        // the operators were written; this is its first caller.
+        // the operators were written; this is its first caller. Under
+        // backward (SPEC-LIT 20.11, D5) the same derivative to second order,
+        // each level with its own density, on the step's coefficients.
         {
-            let Self { fvk, a, uc, rho, rho0, .. } = self;
-            fv::fvm_ddt_euler(gpu, fvk, a, m, Some(&rho.f), Some(rho0), &uc.f0, r_dt, 1.0)?;
+            let Self { fvk, a, uc, rho, rho0, bdf2, .. } = self;
+            match bdf2.as_ref() {
+                None => fv::fvm_ddt_euler(gpu, fvk, a, m, Some(&rho.f), Some(rho0), &uc.f0, r_dt, 1.0)?,
+                Some(b) => {
+                    timescheme::fvm_ddt_rho(gpu, &b.tk, a, m, &rho.f, rho0, &b.rho00, &uc.f0, &uc.f00, b.coeffs, 1.0)?
+                }
+            }
         }
 
         // The convecting flux is the MASS flux (§20.3), not `phi`.
@@ -2912,10 +3053,16 @@ impl<'m> Vof<'m> {
         // would cancel the `ddt` term's own density weight and leave the
         // equation neither in conservative nor in non-conservative form.
         // `the_mass_flux_is_consistent_with_the_density_it_advects` measures
-        // the identity this rests on.
+        // the identity this rests on. Under backward the flux is SPEC-LIT
+        // 20.11's BDF2 combination, the one whose face sum is the other half
+        // of the BDF2 derivative (D6).
         {
-            let Self { fvk, a, uc, rho_phi, w, bw, .. } = self;
-            fv::fvm_div_gauss(gpu, fvk, a, m, rho_phi, w, bw, uc, 1.0)?;
+            let Self { fvk, a, uc, rho_phi, w, bw, bdf2, .. } = self;
+            let flux = match bdf2.as_ref() {
+                Some(b) => &b.rho_phi_conv,
+                None => &*rho_phi,
+            };
+            fv::fvm_div_gauss(gpu, fvk, a, m, flux, w, bw, uc, 1.0)?;
         }
 
         let scheme = self.ctrl.div_scheme;
@@ -2924,8 +3071,12 @@ impl<'m> Vof<'m> {
                 let Self { fvk, grad_uc, uc, ctrl, .. } = self;
                 fv::fvc_grad_scalar_scheme(gpu, fvk, grad_uc, uc, m, ctrl.grad_u)?;
             }
-            let Self { fvk, a, grad_uc, rho_phi, .. } = self;
-            fv::fvm_div_correction(gpu, fvk, a, m, rho_phi, grad_uc, scheme, 1.0)?;
+            let Self { fvk, a, grad_uc, rho_phi, bdf2, .. } = self;
+            let flux = match bdf2.as_ref() {
+                Some(b) => &b.rho_phi_conv,
+                None => &*rho_phi,
+            };
+            fv::fvm_div_correction(gpu, fvk, a, m, flux, grad_uc, scheme, 1.0)?;
         }
 
         {
@@ -2990,8 +3141,8 @@ impl<'m> Vof<'m> {
             fv::fvm_su(gpu, fvk, a, m, &d.scratch, 1.0)?;
         }
 
-        if self.ctrl.u_relax < 1.0 {
-            let alpha = self.ctrl.u_relax;
+        if relax < 1.0 {
+            let alpha = relax;
             let Self { lduk, a, uc, .. } = self;
             ldu_ops::relax(gpu, lduk, a, m, &uc.f, alpha)?;
         }
@@ -3003,8 +3154,8 @@ impl<'m> Vof<'m> {
     }
 
     /// Assemble the three component systems, and solve them if the predictor
-    /// is on.
-    fn momentum_predictor(&mut self, gpu: &Gpu, dt: Scalar) -> Result<[SolverPerformance; 3]> {
+    /// is on. `relax` is passed to [`Self::assemble_component`].
+    fn momentum_predictor(&mut self, gpu: &Gpu, dt: Scalar, relax: Scalar) -> Result<[SolverPerformance; 3]> {
         let m = self.m;
         let n = m.n_cells;
         let mut perf = [SolverPerformance::default(); 3];
@@ -3015,7 +3166,7 @@ impl<'m> Vof<'m> {
         self.update_div_weights(gpu)?;
 
         for c in 0..3 {
-            self.assemble_component(gpu, dt, c as Label)?;
+            self.assemble_component(gpu, dt, c as Label, relax)?;
         }
 
         if !self.ctrl.momentum_predictor {
@@ -3371,16 +3522,27 @@ impl<'m> Vof<'m> {
             }
         }
 
+        // SPEC-LIT 20.11 (D5): variable-step BDF2 is zero-stable only for a
+        // step ratio below 1 + sqrt(2) (Grigorieff 1983); refused before any
+        // field moves.
+        if self.bdf2.is_some() && self.steps_taken > 0 && self.dt_old > 0.0 {
+            let r = dt / self.dt_old;
+            if r > 1.0 + Scalar::sqrt(2.0) {
+                return Err(Error::Config(format!(
+                    "Vof::step: deltaT {dt} after {} is a step ratio of {r}; variable-step backward is \
+                     zero-stable only below 1 + sqrt(2) = 2.414 (Grigorieff 1983, SPEC-LIT 20.11)",
+                    self.dt_old
+                )));
+            }
+        }
+
         // The old levels this step differences against, taken BEFORE anything
-        // moves: U^{n-1} for the momentum ddt, rho^{n-1} for the same ddt's
-        // density weight.
-        field_ops::store_old_time_vector(gpu, &self.fldk, &mut self.u)?;
-        field_ops::store_old_time(gpu, &self.fldk, &mut self.alpha)?;
-        field_ops::copy_field(gpu, &self.fldk, &mut self.rho0, &self.rho.f, n)?;
-        // SPEC-LIT 20.7: T^{n-1}, and rho_cp at the alpha this step starts from.
-        if let Some(e) = self.energy.as_mut() {
-            field_ops::store_old_time(gpu, &self.fldk, &mut e.t)?;
-            field_ops::copy_field(gpu, &self.fldk, &mut e.rho_cp0, &e.rho_cp.f, n)?;
+        // moves (SPEC-LIT 20.11's rotation under backward), and phi^{n-1} for
+        // the outer passes.
+        self.begin_step_levels(gpu)?;
+        let (dt_old, steps_taken) = (self.dt_old, self.steps_taken);
+        if let Some(b) = self.bdf2.as_mut() {
+            b.coeffs = DdtScheme::Backward.coeffs(dt, dt_old, steps_taken)?;
         }
 
         // inletOutlet switches on the sign of the face flux, so the fractions
@@ -3399,28 +3561,86 @@ impl<'m> Vof<'m> {
         field_ops::correct_boundary_conditions_vector(gpu, &self.fldk, &mut self.u, m)?;
         field_ops::correct_boundary_conditions(gpu, &self.fldk, &mut self.p_rgh, m)?;
 
+        // SPEC-LIT 20.11 (D2): the outer loop. One pass is the step of
+        // §20.1-§20.7, launch for launch; every pass re-solves alpha from
+        // alpha^{n-1}, the properties, the energy and the momentum on the
+        // last pass's flux and velocity, and the last pass is unrelaxed (D4).
+        let n_outer = self.ctrl.n_outer_correctors.max(1);
+        let (mut n_sub, mut co) = (1, 0.0);
+        let mut energy_perf = None;
+        let mut u_perf = [SolverPerformance::default(); 3];
+        let mut p_perf = SolverPerformance::default();
+        for pass in 1..=n_outer {
+            // D3: the trapezoidal alpha flux after the first pass.
+            if pass >= 2 {
+                self.outer_alpha_flux(gpu)?;
+            }
+            (n_sub, co) = self.pass(gpu, dt, nut, pass, n_outer, &mut energy_perf, &mut u_perf, &mut p_perf)?;
+        }
+
+        let continuity_error = if self.ctrl.report_continuity {
+            self.continuity_error(gpu)?
+        } else {
+            0.0
+        };
+        self.steps_taken += 1;
+        self.dt_old = dt;
+
+        Ok(VofPerformance {
+            u: u_perf,
+            p_rgh: p_perf,
+            n_sub_cycles: n_sub,
+            alpha_courant: co,
+            continuity_error,
+            energy: energy_perf,
+            n_outer,
+        })
+    }
+
+    /// One outer pass of [`Self::step_impl`] (SPEC-LIT 20.11, D2 (b)-(f)):
+    /// alpha (B3: the mass-transfer coefficients refreshed on pass 1 only),
+    /// the properties, the eddy viscosity, `rho_phi` and under backward its
+    /// BDF2 combination, the energy, the forces, the momentum predictor with
+    /// D4's relaxation, and the PISO correctors.
+    #[allow(clippy::too_many_arguments)]
+    fn pass(
+        &mut self,
+        gpu: &Gpu,
+        dt: Scalar,
+        nut: Option<&GpuScalarField>,
+        pass: Label,
+        n_outer: Label,
+        energy_perf: &mut Option<SolverPerformance>,
+        u_perf: &mut [SolverPerformance; 3],
+        p_perf: &mut SolverPerformance,
+    ) -> Result<(Label, Scalar)> {
+        let m = self.m;
+
         // §20.1 to §20.3.
-        let (n_sub, co) = self.solve_alpha(gpu, dt)?;
+        let (n_sub, co) = self.solve_alpha_pass(gpu, dt, pass == 1)?;
         self.update_properties(gpu)?;
         // SPEC-LIT 20.6: mu_eff and the transpose stress, from nu_t^n.
         if let Some(nut) = nut {
             self.update_eddy_viscosity(gpu, nut)?;
         }
         self.update_rho_phi(gpu)?;
+        // SPEC-LIT 20.11 (D6): a no-op under Euler.
+        self.form_convecting_flux(gpu, dt)?;
 
         // SPEC-LIT 20.7: T on this step's alpha and flux, before the
         // Marangoni force reads it (the explicit coupling of §87.4).
-        let energy_perf = if self.energy.is_some() { Some(self.solve_energy(gpu, dt, nut)?) } else { None };
+        *energy_perf = if self.energy.is_some() { Some(self.solve_energy(gpu, dt, nut)?) } else { None };
 
         // §20.4 and §20.5.
         self.update_body_force(gpu)?;
         self.update_force(gpu)?;
 
-        // §3, §5.1.
-        let u_perf = self.momentum_predictor(gpu, dt)?;
+        // §3, §5.1. D4: one pass keeps relaxationFactors/equations/U as it
+        // always did; with more, every pass but the last is relaxed (§14).
+        let relax = if n_outer == 1 || pass < n_outer { self.ctrl.u_relax } else { 1.0 };
+        *u_perf = self.momentum_predictor(gpu, dt, relax)?;
 
         // §5.4.
-        let mut p_perf = SolverPerformance::default();
         for _ in 0..self.ctrl.n_correctors {
             self.rhie_chow(gpu)?;
 
@@ -3429,7 +3649,7 @@ impl<'m> Vof<'m> {
                 {
                     // SPEC-LIT 20.10: the backend when p_rgh names GAMG.
                     let Self { p_gamg, solk, p_rgh, a_p, ws, ctrl, .. } = self;
-                    p_perf = match p_gamg.as_mut() {
+                    *p_perf = match p_gamg.as_mut() {
                         Some(b) => b.solve(gpu, &mut p_rgh.f, a_p, m)?,
                         None => solver::solve(gpu, solk, &mut p_rgh.f, a_p, m, ws, &ctrl.p_solver)?,
                     };
@@ -3443,21 +3663,139 @@ impl<'m> Vof<'m> {
             self.update_force(gpu)?;
             self.correct_flux_and_velocity(gpu)?;
         }
+        Ok((n_sub, co))
+    }
 
-        let continuity_error = if self.ctrl.report_continuity {
-            self.continuity_error(gpu)?
-        } else {
-            0.0
+    /// SPEC-LIT 20.11 (D2 step 1, D5): the old levels, once per step.
+    ///
+    /// Euler: `U^{n-1}`, `alpha^{n-1}`, `rho^{n-1}` (and `T^{n-1}`,
+    /// `rho_cp^{n-1}`), today's launches in today's order. Backward: at the
+    /// first step both old levels seeded from the current fields, after it
+    /// the rotation `q^{n-2} <- q^{n-1} <- q` and the previous step's mass
+    /// (and heat-capacity) flux kept; `alpha` keeps its one level (explicit).
+    /// With more than one pass, `phi^{n-1}` is kept too.
+    fn begin_step_levels(&mut self, gpu: &Gpu) -> Result<()> {
+        let m = self.m;
+        let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
+        let first = self.steps_taken == 0;
+        let Self { fldk, u, alpha, rho, rho0, rho_phi, energy, bdf2, phi, phi_n1, .. } = self;
+        match bdf2.as_mut() {
+            None => {
+                field_ops::store_old_time_vector(gpu, fldk, u)?;
+                field_ops::store_old_time(gpu, fldk, alpha)?;
+                field_ops::copy_field(gpu, fldk, rho0, &rho.f, n)?;
+                // SPEC-LIT 20.7: T^{n-1}, and rho_cp at the alpha this step starts from.
+                if let Some(e) = energy.as_mut() {
+                    field_ops::store_old_time(gpu, fldk, &mut e.t)?;
+                    field_ops::copy_field(gpu, fldk, &mut e.rho_cp0, &e.rho_cp.f, n)?;
+                }
+            }
+            Some(b) => {
+                if first {
+                    field_ops::seed_old_time_vector(gpu, fldk, u)?;
+                    field_ops::copy_field(gpu, fldk, &mut b.rho00, &rho.f, n)?;
+                } else {
+                    field_ops::advance_time_levels_vector(gpu, fldk, u)?;
+                    field_ops::copy_field(gpu, fldk, &mut b.rho00, rho0, n)?;
+                    field_ops::copy_field(gpu, fldk, &mut b.rho_phi_old.f, &rho_phi.f, nif)?;
+                    field_ops::copy_field(gpu, fldk, &mut b.rho_phi_old.bf, &rho_phi.bf, nbf)?;
+                }
+                field_ops::copy_field(gpu, fldk, rho0, &rho.f, n)?;
+                field_ops::store_old_time(gpu, fldk, alpha)?;
+                if let Some(e) = energy.as_mut() {
+                    let be = b.energy.as_mut().expect("enable_energy allocates the backward energy levels");
+                    if first {
+                        field_ops::seed_old_time(gpu, fldk, &mut e.t)?;
+                        field_ops::copy_field(gpu, fldk, &mut be.rho_cp00, &e.rho_cp.f, n)?;
+                    } else {
+                        field_ops::advance_time_levels(gpu, fldk, &mut e.t)?;
+                        field_ops::copy_field(gpu, fldk, &mut be.rho_cp00, &e.rho_cp0, n)?;
+                        field_ops::copy_field(gpu, fldk, &mut be.rho_cp_phi_old.f, &e.rho_cp_phi.f, nif)?;
+                        field_ops::copy_field(gpu, fldk, &mut be.rho_cp_phi_old.bf, &e.rho_cp_phi.bf, nbf)?;
+                    }
+                    field_ops::copy_field(gpu, fldk, &mut e.rho_cp0, &e.rho_cp.f, n)?;
+                }
+            }
+        }
+        if let Some(p) = phi_n1.as_mut() {
+            field_ops::copy_field(gpu, fldk, &mut p.f, &phi.f, nif)?;
+            field_ops::copy_field(gpu, fldk, &mut p.bf, &phi.bf, nbf)?;
+        }
+        Ok(())
+    }
+
+    /// SPEC-LIT 20.11 (D3): a pass after the first starts `alpha` again from
+    /// `alpha^{n-1}` (cells) and advects it with the trapezoidal flux
+    /// `phi <- (phi^{n-1} + phi^(k-1))/2`, formed in place on internal and
+    /// boundary faces (Rhie-Chow rebuilds `phi` from `HbyA` without reading
+    /// it, so nothing is lost).
+    fn outer_alpha_flux(&mut self, gpu: &Gpu) -> Result<()> {
+        let m = self.m;
+        let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
+        let Self { fldk, vk, alpha, phi, phi_n1, .. } = self;
+        let Some(p) = phi_n1.as_ref() else {
+            return Err(Error::Config(
+                "Vof: an outer pass after the first needs phi^{n-1}, which Vof::new allocates only for \
+                 nOuterCorrectors > 1 (SPEC-LIT 20.11)"
+                    .into(),
+            ));
         };
+        field_ops::copy_field(gpu, fldk, &mut alpha.f, &alpha.f0, n)?;
+        field_ops::scale_field(gpu, fldk, &mut phi.f, 0.5, nif)?;
+        launch_accumulate(gpu, &vk.accumulate, &mut phi.f, &p.f, 0.5, nif)?;
+        field_ops::scale_field(gpu, fldk, &mut phi.bf, 0.5, nbf)?;
+        launch_accumulate(gpu, &vk.accumulate, &mut phi.bf, &p.bf, 0.5, nbf)
+    }
 
-        Ok(VofPerformance {
-            u: u_perf,
-            p_rgh: p_perf,
-            n_sub_cycles: n_sub,
-            alpha_courant: co,
-            continuity_error,
-            energy: energy_perf,
-        })
+    /// `out = w_n cur + w_o old` on internal and boundary faces, with
+    /// `w_n = (1 + 2r)/(1 + r)`, `w_o = -r/(1 + r)`, `r = dt/dt_old` - or
+    /// `out = cur` at the first step (SPEC-LIT 20.11, D6). No new kernel.
+    #[allow(clippy::too_many_arguments)]
+    fn bdf2_flux(
+        gpu: &Gpu,
+        fldk: &FieldKernels,
+        acc: &CudaFunction,
+        m: &GpuMesh,
+        out: &mut GpuSurfaceScalarField,
+        cur: &GpuSurfaceScalarField,
+        old: &GpuSurfaceScalarField,
+        dt: Scalar,
+        dt_old: Scalar,
+        steps_taken: u64,
+    ) -> Result<()> {
+        let (nif, nbf) = (m.n_internal_faces, m.n_boundary_faces);
+        field_ops::copy_field(gpu, fldk, &mut out.f, &cur.f, nif)?;
+        field_ops::copy_field(gpu, fldk, &mut out.bf, &cur.bf, nbf)?;
+        if steps_taken == 0 {
+            return Ok(());
+        }
+        let r = dt / dt_old;
+        let (w_n, w_o) = ((1.0 + 2.0 * r) / (1.0 + r), -r / (1.0 + r));
+        field_ops::scale_field(gpu, fldk, &mut out.f, w_n, nif)?;
+        launch_accumulate(gpu, acc, &mut out.f, &old.f, w_o, nif)?;
+        field_ops::scale_field(gpu, fldk, &mut out.bf, w_n, nbf)?;
+        launch_accumulate(gpu, acc, &mut out.bf, &old.bf, w_o, nbf)
+    }
+
+    /// SPEC-LIT 20.11 (D6): under backward, `rho_phi* = w_n rho_phi^n +
+    /// w_o rho_phi^{n-1}`, the flux whose face sum is the other half of the
+    /// BDF2 derivative of `rho`; a no-op under Euler.
+    fn form_convecting_flux(&mut self, gpu: &Gpu, dt: Scalar) -> Result<()> {
+        let (dt_old, steps, m) = (self.dt_old, self.steps_taken, self.m);
+        let Self { fldk, vk, rho_phi, bdf2, .. } = self;
+        let Some(b) = bdf2.as_mut() else { return Ok(()) };
+        Self::bdf2_flux(gpu, fldk, &vk.accumulate, m, &mut b.rho_phi_conv, rho_phi, &b.rho_phi_old, dt, dt_old, steps)
+    }
+
+    /// SPEC-LIT 20.11 (D6) for the energy equation: `rho_cp_phi*` from
+    /// `rho_cp_phi`, after [`Self::update_energy_properties`]; a no-op under
+    /// Euler or with the energy off.
+    fn form_energy_convecting_flux(&mut self, gpu: &Gpu, dt: Scalar) -> Result<()> {
+        let (dt_old, steps, m) = (self.dt_old, self.steps_taken, self.m);
+        let Self { fldk, vk, energy, bdf2, .. } = self;
+        let (Some(b), Some(e)) = (bdf2.as_mut(), energy.as_ref()) else { return Ok(()) };
+        let be = b.energy.as_mut().expect("enable_energy allocates the backward energy levels");
+        Self::bdf2_flux(gpu, fldk, &vk.accumulate, m, &mut be.rho_cp_phi_conv, &e.rho_cp_phi, &be.rho_cp_phi_old, dt, dt_old, steps)
     }
 
     /// SPEC-LIT 20.6, steps 1-4: `mu_eff = mu + rho nu_t` on cells and
@@ -3525,6 +3863,10 @@ impl<'m> Vof<'m> {
         }
         thermal.validate()?;
         self.energy = Some(VofEnergy::new(gpu, self.m, thermal, &self.props)?);
+        // SPEC-LIT 20.11 (D5): the energy's backward levels.
+        if let Some(b) = self.bdf2.as_mut() {
+            b.energy = Some(VofBdf2Energy::new(gpu, self.m)?);
+        }
         if let Some(model) = thermal.marangoni {
             self.set_marangoni(gpu, model)?;
         }
@@ -3556,6 +3898,14 @@ impl<'m> Vof<'m> {
             )));
         }
         model.validate()?;
+        // SPEC-LIT 20.11 (D9, B8): the BDF2 mass flux has no source term.
+        if self.bdf2.is_some() {
+            return Err(Error::Config(format!(
+                "Vof::enable_phase_change: phaseChangeModel {}: a mass-transfer model with ddtSchemes/default \
+                 backward is not assembled - the BDF2 mass flux of SPEC-LIT 20.11 carries no source term; use Euler",
+                model.name()
+            )));
+        }
         // SPEC-LIT 20.9: Lee's model needs the energy equation; the
         // cavitation models of 20.8 refuse it.
         let is_lee = matches!(model, PhaseChangeModel::Lee { .. });
@@ -3786,11 +4136,26 @@ impl<'m> Vof<'m> {
 
         // 1-4: rho_cp, kth (and its turbulent part), kth_f |Sf|, rho_cp_phi.
         self.update_energy_properties(gpu, nut)?;
+        // SPEC-LIT 20.11 (D5, D6): under backward the BDF2 coefficients of
+        // this step and the heat-capacity flux that carries them; nothing
+        // under Euler.
+        self.form_energy_convecting_flux(gpu, dt)?;
+        let coeffs = match self.bdf2 {
+            Some(_) => Some(DdtScheme::Backward.coeffs(dt, self.dt_old, self.steps_taken)?),
+            None => None,
+        };
 
         let perf = {
-            let Self { fvk, fldk, lduk, solk, energy, phase_change, .. } = self;
+            let Self { fvk, fldk, lduk, solk, energy, phase_change, bdf2, .. } = self;
             let e = energy.as_mut().expect("checked above");
             let th = e.th;
+            let (flux, b2) = match bdf2.as_ref() {
+                Some(b) => {
+                    let be = b.energy.as_ref().expect("enable_energy allocates the backward energy levels");
+                    (&be.rho_cp_phi_conv, Some((b, be)))
+                }
+                None => (&e.rho_cp_phi, None),
+            };
 
             // 5.
             field_ops::correct_boundary_conditions(gpu, fldk, &mut e.t, m)?;
@@ -3798,15 +4163,20 @@ impl<'m> Vof<'m> {
                 fv::fvc_grad_scalar_scheme(gpu, fvk, &mut e.grad_t, &e.t, m, th.grad_t)?;
             }
             let grad = if th.div_scheme.needs_gradient() { Some(&e.grad_t) } else { None };
-            fv::div_scheme_weights(gpu, fvk, Some(&mut e.w), Some(&mut e.bw), th.div_scheme, &e.rho_cp_phi, &e.t, grad, m)?;
+            fv::div_scheme_weights(gpu, fvk, Some(&mut e.w), Some(&mut e.bw), th.div_scheme, flux, &e.t, grad, m)?;
 
             // 6. No bounded correction: §20.3's identity makes the face sum of
             // rho_cp_phi the other half of d(rho_cp T)/dt (SPEC-LIT 20.7).
             e.a.zero(gpu)?;
-            fv::fvm_ddt_euler(gpu, fvk, &mut e.a, m, Some(&e.rho_cp.f), Some(&e.rho_cp0), &e.t.f0, 1.0 / dt, 1.0)?;
-            fv::fvm_div_gauss(gpu, fvk, &mut e.a, m, &e.rho_cp_phi, &e.w, &e.bw, &e.t, 1.0)?;
+            match (b2, coeffs) {
+                (Some((b, be)), Some(c)) => timescheme::fvm_ddt_rho(
+                    gpu, &b.tk, &mut e.a, m, &e.rho_cp.f, &e.rho_cp0, &be.rho_cp00, &e.t.f0, &e.t.f00, c, 1.0,
+                )?,
+                _ => fv::fvm_ddt_euler(gpu, fvk, &mut e.a, m, Some(&e.rho_cp.f), Some(&e.rho_cp0), &e.t.f0, 1.0 / dt, 1.0)?,
+            }
+            fv::fvm_div_gauss(gpu, fvk, &mut e.a, m, flux, &e.w, &e.bw, &e.t, 1.0)?;
             if th.div_scheme.correction().is_some() {
-                fv::fvm_div_correction(gpu, fvk, &mut e.a, m, &e.rho_cp_phi, &e.grad_t, th.div_scheme, 1.0)?;
+                fv::fvm_div_correction(gpu, fvk, &mut e.a, m, flux, &e.grad_t, th.div_scheme, 1.0)?;
             }
             fv::fvm_laplacian(gpu, fvk, &mut e.a, m, &e.kth_mag_sf.f, &e.kth_mag_sf.bf, &e.t, -1.0)?;
             if th.sn_grad.applies() {
@@ -5393,20 +5763,11 @@ impl VofControls {
             c.n_non_orth_correctors = algo.n_non_orth_correctors as Label;
             c.momentum_predictor = algo.momentum_predictor;
 
-            // SPEC-LIT §13.4, "recognised, not implemented". §20's step is
-            // PISO: one alpha sub-cycle sequence, one momentum predictor and
-            // `nCorrectors` pressure correctors, with no outer
-            // re-linearisation. `nOuterCorrectors > 1` asks for a loop that
-            // does not exist here.
-            if algo.n_outer_correctors > 1 {
-                crate::io::contract::unsupported(
-                    &format!("{}/nOuterCorrectors", algo.dict),
-                    &algo.n_outer_correctors.to_string(),
-                    &["1"],
-                    "one outer corrector - ofgpu-vof's step is PISO, and nCorrectors is the corrector count it does have",
-                    (),
-                )?;
-            }
+            // SPEC-LIT 20.11: the outer loop around the alpha step, the
+            // properties, the energy, the momentum predictor and the PISO
+            // correctors. 0 and more than 1024 reach `validate`, which
+            // refuses them by name.
+            c.n_outer_correctors = Label::try_from(algo.n_outer_correctors).unwrap_or(Label::MAX);
 
             // The alpha-equation entries live in the same dictionary. Looked
             // up under whichever one carried the rest, falling back to
@@ -5433,7 +5794,7 @@ impl VofControls {
                         &key,
                         d.get_or(&key, "").trim(),
                         &[],
-                        "ofgpu-vof's step is PISO (SPEC-LIT §5.4): the pressure correction is applied whole, so there is no under-relaxation of p_rgh to set. relaxationFactors/equations/U is the one relaxation this loop has",
+                        "ofgpu-vof applies the p_rgh correction whole in every PISO corrector, also inside its outer loop (SPEC-LIT 20.11): there is no under-relaxation of p_rgh to set. relaxationFactors/equations/U is the one relaxation this loop has",
                         "no pressure relaxation - the correction is applied whole",
                         (),
                     )?;
@@ -5450,7 +5811,7 @@ impl VofControls {
                     "residualControl",
                     &list.join(", "),
                     &[],
-                    "ofgpu-vof marches to -endTime and has no outer loop for a residual test to stop; ofgpu-buoyant, ofgpu-plume, ofgpu-k-epsilon and ofgpu-k-omega do honour it",
+                    "ofgpu-vof runs nOuterCorrectors passes every step and marches to -endTime; it does not stop the outer loop on a residual (SPEC-LIT 20.11). ofgpu-buoyant, ofgpu-plume, ofgpu-k-epsilon and ofgpu-k-omega do honour it",
                     "no residual-based stopping - the run ends on -endTime",
                     (),
                 )?;
@@ -5513,24 +5874,24 @@ impl VofControls {
             // ran its laplacians uncorrected and said nothing.
             c.sn_grad = crate::io::case::resolve_sn_grad(&s, "laplacian(muEff,U)")?;
 
-            // SPEC-LIT §13.4 and §3.3. `fvm_ddt_euler` is the only time
-            // derivative §20 assembles, and `assemble_component`'s density
-            // weighting is written for it specifically: `backward` would need
-            // a second old-time level of `rho U`, which this module does not
-            // keep, and `steadyState` would drop the term a moving interface
-            // is entirely made of.
+            // SPEC-LIT §13.4, §3.3 and 20.11. Euler, and backward on the
+            // momentum and energy equations with the BDF2 mass flux (alpha
+            // stays explicit); `steadyState` would drop the term a moving
+            // interface is entirely made of, and the theta and local-step
+            // schemes are not assembled here.
             let raw = s.dict().get_or("ddtSchemes/default", "Euler");
-            match crate::timescheme::DdtScheme::parse(raw) {
-                Ok(crate::timescheme::DdtScheme::Euler) => {}
-                // `backward` parses and is refused; `CoEuler`, a typo, or
-                // any name `parse` rejects used to fold into Euler with no
-                // message - the silent substitution SPEC-LIT §13.4 forbids.
+            match DdtScheme::parse(raw) {
+                Ok(DdtScheme::Euler) => {}
+                Ok(DdtScheme::Backward) => c.ddt = DdtScheme::Backward,
+                // `CoEuler`, a typo, or any name `parse` rejects used to fold
+                // into Euler with no message - the silent substitution
+                // SPEC-LIT §13.4 forbids.
                 Ok(_) | Err(_) => {
                     crate::io::contract::unsupported(
                         "ddtSchemes/default",
                         raw.trim(),
-                        &["Euler"],
-                        "Euler - the only time derivative SPEC-LIT §20 assembles",
+                        &["Euler", "backward"],
+                        "Euler or backward - the two time derivatives SPEC-LIT 20.11 assembles; alpha is explicit under both",
                         (),
                     )?;
                 }
@@ -5624,12 +5985,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// SPEC-LIT §13.4 and §3.3. `ofgpu-vof` assembles exactly one time
-    /// derivative (`fvm_ddt_euler`), so every other `ddtSchemes/default` is a
-    /// refusal - including a name `DdtScheme::parse` cannot read, which the
-    /// old `unwrap_or(Euler)` fold silently turned into Euler with no message.
+    /// SPEC-LIT §13.4, §3.3 and 20.11. `ofgpu-vof` assembles two time
+    /// derivatives (Euler, and backward on momentum and energy), so every
+    /// other `ddtSchemes/default` is a refusal - including a name
+    /// `DdtScheme::parse` cannot read, which the old `unwrap_or(Euler)` fold
+    /// silently turned into Euler with no message. And `PIMPLE/nOuterCorrectors`
+    /// reaches the controls, 0 refused by name.
     #[test]
-    fn a_ddt_scheme_that_is_not_euler_is_refused_by_name_even_when_unparseable() {
+    fn a_ddt_scheme_other_than_euler_or_backward_is_refused_by_name_even_when_unparseable() {
         use std::fs;
         let _guard = crate::io::contract::permissive_test_guard();
         crate::io::contract::set_permissive(false);
@@ -5647,11 +6010,13 @@ mod tests {
             "the generated DamBreak case parses as written"
         );
 
+        assert_eq!(VofControls::from_case(&dir).expect("pristine").ddt, DdtScheme::Euler, "the pristine case");
+
         let file = dir.join("system").join("fvSchemes");
         let pristine = fs::read_to_string(&file).expect("read fvSchemes");
         let from = "    default         Euler;";
         assert!(pristine.contains(from), "generator text drifted: missing {from}");
-        for name in ["CoEuler", "Eulerr", "backward"] {
+        for name in ["CoEuler", "Eulerr", "CrankNicolson 0.9", "steadyState", "localEuler"] {
             fs::write(
                 &file,
                 pristine.replacen(from, &format!("    default         {name};"), 1),
@@ -5662,8 +6027,27 @@ mod tests {
             let msg = e.to_string();
             assert!(msg.contains("ddtSchemes/default"), "{msg}");
             assert!(msg.contains(name), "{msg}");
+            assert!(msg.contains("Euler") && msg.contains("backward"), "{msg}");
             assert!(msg.contains("-permissive"), "{msg}");
         }
+        for name in ["backward", "bounded backward"] {
+            fs::write(&file, pristine.replacen(from, &format!("    default         {name};"), 1))
+                .expect("rewrite fvSchemes");
+            let c = VofControls::from_case(&dir).unwrap_or_else(|e| panic!("{name} is assembled: {e}"));
+            assert_eq!(c.ddt, DdtScheme::Backward, "{name}");
+        }
+        fs::write(&file, &pristine).expect("restore fvSchemes");
+
+        // SPEC-LIT 20.11: the outer-corrector count reaches the controls.
+        let fvs = dir.join("system").join("fvSolution");
+        let sol = fs::read_to_string(&fvs).expect("read fvSolution");
+        let at = "    nCorrectors     3;";
+        assert!(sol.contains(at), "generator text drifted: missing {at}");
+        fs::write(&fvs, sol.replacen(at, &format!("{at}\n    nOuterCorrectors 3;"), 1)).expect("write");
+        assert_eq!(VofControls::from_case(&dir).expect("3 passes").n_outer_correctors, 3);
+        fs::write(&fvs, sol.replacen(at, &format!("{at}\n    nOuterCorrectors 0;"), 1)).expect("write");
+        let msg = VofControls::from_case(&dir).expect_err("0 passes").to_string();
+        assert!(msg.contains("nOuterCorrectors") && msg.contains("SPEC-LIT 20.11"), "{msg}");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -7955,6 +8339,186 @@ mod tests {
             } else {
                 panic!("a uniform T moved by {d:e} relative through one energy solve");
             }
+        }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.11 (T20-VOF-08): outer correctors and backward
+    // ----------------------------------------------------------------------
+
+    /// `max_c |(a_n q^n + a_0 q^{n-1} + a_00 q^{n-2}) V + Σ_f flux|` over the
+    /// cells, and `max_c |a_n q^n V|`, in f64.
+    fn bdf2_residual(hm: &HostMesh, c: DdtCoeffs, q: [&[Scalar]; 3], f: &[Scalar], bf: &[Scalar]) -> (f64, f64) {
+        let mut div = vec![0.0_f64; hm.n_cells];
+        for i in 0..hm.n_internal_faces {
+            div[hm.owner[i] as usize] += f64::from(f[i]);
+            div[hm.neighbour[i] as usize] -= f64::from(f[i]);
+        }
+        for b in 0..hm.n_boundary_faces {
+            if hm.b_kind[b] != PatchKind::Empty as Label {
+                div[hm.b_face_cells[b] as usize] += f64::from(bf[b]);
+            }
+        }
+        let (an, a0, a00) = (f64::from(c.a_n), f64::from(c.a_0), f64::from(c.a_00));
+        let (mut worst, mut top) = (0.0_f64, 0.0_f64);
+        for k in 0..hm.n_cells {
+            let v = f64::from(hm.v[k]);
+            let ddt = (an * f64::from(q[0][k]) + a0 * f64::from(q[1][k]) + a00 * f64::from(q[2][k])) * v;
+            worst = worst.max((ddt + div[k]).abs());
+            top = top.max((an * f64::from(q[0][k]) * v).abs());
+        }
+        (worst, top)
+    }
+
+    /// **L-B1.** `(a_n rho^n + a_0 rho^{n-1} + a_00 rho^{n-2}) V + Σ_f rho_phi*
+    /// = 0` to round-off at a variable step (r = 1.5), and the same sum with
+    /// `rho_phi^n` is not (the control); the same two rows for `rho cp`. The
+    /// fixture of `the_mass_flux_is_consistent_with_the_density_it_advects`,
+    /// with the energy on, three steps driven by hand.
+    #[test]
+    fn the_bdf2_mass_flux_is_consistent_with_the_density_it_advects() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let nx = 40usize;
+        let h = 1.0 / nx as Scalar;
+        let w = PatchKind::Wall;
+        let hm = boxed([nx, nx, 1], Vec3::new(h, h, h), [w, w, w, w, PatchKind::Empty, PatchKind::Empty]);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let props = VofProperties { rho1: 1000.0, rho2: 1.0, mu1: 0.0, mu2: 0.0, sigma: 0.0, g: Vec3::ZERO, c_alpha: 1.0 };
+        let ctrl = VofControls {
+            max_alpha_co: 0.5,
+            report_continuity: false,
+            ddt: DdtScheme::Backward,
+            ..VofControls::default()
+        };
+        let mut vof = Vof::new(&g, &hm, &m, props, ctrl)?;
+        vof.enable_energy(
+            &g,
+            VofThermal { cp1: 4180.0, cp2: 1000.0, kappa1: 0.6, kappa2: 0.026, t_solver: tight(), ..VofThermal::default() },
+        )?;
+        let a: Vec<Scalar> = (0..hm.n_cells)
+            .map(|c| {
+                let d = hm.c[c] - Vec3::new(0.5, 0.7, 0.0);
+                if (d.x * d.x + d.y * d.y).sqrt() < 0.15 {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        g.write(&mut vof.alpha_mut().f, &a)?;
+        set_scalar_bcs(&g, vof.alpha_mut(), &hm, &[None; 6])?;
+        {
+            let t = vof.temperature_mut().expect("enable_energy allocates T");
+            g.write(&mut t.f, &vec![300.0 as Scalar; hm.n_cells])?;
+            set_scalar_bcs(&g, t, &hm, &[None; 6])?;
+        }
+        let rot = |p: Vec3| Vec3::new(-(p.y - 0.5), p.x - 0.5, 0.0);
+        write_analytic_flux(&g, vof.phi_mut(), &hm, rot)?;
+        vof.initialise(&g)?;
+
+        // Three steps, as `step` takes its levels and fluxes: dt_old = 1e-3
+        // twice, then dt = 1.5e-3 (r = 1.5).
+        for dt in [1e-3 as Scalar, 1e-3, 1.5e-3] {
+            vof.begin_step_levels(&g)?;
+            vof.solve_alpha(&g, dt)?;
+            vof.update_properties(&g)?;
+            vof.update_rho_phi(&g)?;
+            vof.form_convecting_flux(&g, dt)?;
+            vof.update_energy_properties(&g, None)?;
+            vof.form_energy_convecting_flux(&g, dt)?;
+            if vof.steps_taken == 2 {
+                break;
+            }
+            vof.steps_taken += 1;
+            vof.dt_old = dt;
+        }
+        let (dt, dt_old) = (1.5e-3 as Scalar, 1e-3 as Scalar);
+        let c = DdtScheme::Backward.coeffs(dt, dt_old, 2)?;
+        let n = hm.n_cells;
+        let b = vof.bdf2.as_ref().expect("L-B1: backward allocates its levels");
+        let be = b.energy.as_ref().expect("L-B1: enable_energy under backward allocates the energy levels");
+        let e = vof.energy.as_ref().expect("on");
+        let dl = |x: &DevBuf<Scalar>| -> Result<Vec<Scalar>> { Ok(g.download(x)?[..n].to_vec()) };
+        let (rho, rho0, rho00) = (dl(&vof.rho.f)?, dl(&vof.rho0)?, dl(&b.rho00)?);
+        let (rc, rc0, rc00) = (dl(&e.rho_cp.f)?, dl(&e.rho_cp0)?, dl(&be.rho_cp00)?);
+        let flux = |s: &GpuSurfaceScalarField| -> Result<(Vec<Scalar>, Vec<Scalar>)> { Ok((g.download(&s.f)?, g.download(&s.bf)?)) };
+        let rows = [
+            ("rho", [&rho[..], &rho0[..], &rho00[..]], flux(&b.rho_phi_conv)?, flux(&vof.rho_phi)?),
+            ("rho_cp", [&rc[..], &rc0[..], &rc00[..]], flux(&be.rho_cp_phi_conv)?, flux(&e.rho_cp_phi)?),
+        ];
+        let tol = crate::precision::roundoff_tol(1e-10);
+        // Every number is printed first; a miss of R then fails the test in
+        // f64. The control lands MISSED in both builds with its numbers
+        // (CODER-RULES 8, the driver's decision of 2026-12-21).
+        let mut missed = Vec::new();
+        for (what, q, star, plain) in rows {
+            let (r, top) = bdf2_residual(&hm, c, q, &star.0, &star.1);
+            let (d, _) = bdf2_residual(&hm, c, q, &plain.0, &plain.1);
+            let scale = top.max(1.0);
+            println!("[20.11] L-B1 {what}: R = {r:.4e} (tol {:e}), control D = {d:.4e} (>= {:e})", tol * scale, 1e-3 * scale);
+            if !(d >= 1e-3 * scale) {
+                println!(
+                    "[20.11] MISSED: L-B1 {what} control: {d:e} < {:e}; cause: not isolated - the fixture's flux is a \
+                     prescribed steady rotation, so only alpha moves the flux between steps; D is {:.1e} of the \
+                     scale, R {:.1e}",
+                    1e-3 * scale,
+                    d / scale,
+                    r / scale
+                );
+            }
+            if r > tol * scale {
+                if cfg!(feature = "single") {
+                    println!("[20.11] MISSED: L-B1 {what} single build: {r:e} > {:e}; cause: not isolated", tol * scale);
+                } else {
+                    println!("[20.11] MISSED: L-B1 {what}: {r:e} > {:e}", tol * scale);
+                    missed.push(format!("{what} R {r:e} > {:e}", tol * scale));
+                }
+            }
+        }
+        assert!(missed.is_empty(), "[20.11] L-B1 missed: {missed:?}");
+        Ok(())
+    }
+
+    /// **L-B2.** One Euler pass allocates nothing new; three passes allocate
+    /// `phi_n1` only, backward `bdf2` only.
+    #[test]
+    fn outer_passes_and_backward_allocate_nothing_when_off() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = pc_tank(PatchKind::Generic);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let props = VofProperties { rho1: 1000.0, rho2: 1.0, ..VofProperties::default() };
+        let mut vof = Vof::new(&g, &hm, &m, props, pc_controls())?;
+        set_scalar_bcs(&g, vof.alpha_mut(), &hm, &[None; 6])?;
+        set_velocity_bcs(&g, vof.u_mut(), &hm, &[Some(Vec3::ZERO), Some(Vec3::ZERO), Some(Vec3::ZERO), None, None, None])?;
+        set_scalar_bcs(&g, vof.p_rgh_mut(), &hm, &[None, None, None, Some(0.0), None, None])?;
+        vof.initialise(&g)?;
+        let perf = vof.step(&g, 1e-3)?;
+        assert!(vof.phi_n1.is_none() && vof.bdf2.is_none(), "one Euler pass allocated something");
+        assert_eq!(perf.n_outer, 1);
+        let three = VofControls { n_outer_correctors: 3, ..pc_controls() };
+        let v = Vof::new(&g, &hm, &m, props, three)?;
+        assert!(v.phi_n1.is_some() && v.bdf2.is_none(), "three Euler passes: phi_n1 only");
+        let back = VofControls { ddt: DdtScheme::Backward, ..pc_controls() };
+        let v = Vof::new(&g, &hm, &m, props, back)?;
+        assert!(v.phi_n1.is_none() && v.bdf2.is_some(), "one backward pass: bdf2 only");
+        Ok(())
+    }
+
+    /// SPEC-LIT 20.11 (B8): a mass-transfer model under backward is refused
+    /// by name where both are known.
+    #[test]
+    fn phase_change_refuses_backward() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = pc_tank(PatchKind::Generic);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let props = VofProperties { rho1: 1000.0, rho2: 1.0, ..VofProperties::default() };
+        let back = VofControls { ddt: DdtScheme::Backward, ..pc_controls() };
+        let merkle = PhaseChangeModel::Merkle { p_sat: 1e5, u_inf: 1.0, t_inf: 1.0, c_c: 0.05, c_v: 5e-5 };
+        let mut vof = Vof::new(&g, &hm, &m, props, back)?;
+        let msg = vof.enable_phase_change(&g, merkle).expect_err("backward with Merkle").to_string();
+        for w in ["phaseChangeModel", "backward", "SPEC-LIT 20.11"] {
+            assert!(msg.contains(w), "missing {w:?} in {msg}");
         }
         Ok(())
     }
