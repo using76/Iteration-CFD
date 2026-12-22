@@ -8848,6 +8848,7 @@ mod lowmach_tests {
             RasModel::KOmega2006,
             RasModel::KOmegaSstLM,
             RasModel::KOmegaSstGamma,
+            RasModel::KOmegaSstSas,
             RasModel::SpalartAllmaras,
             RasModel::HybridSa,
             RasModel::HybridSst,
@@ -10053,6 +10054,7 @@ mod lowmach_tests {
             RasModel::HybridSst,
             RasModel::KOmegaSstLM,
             RasModel::KOmegaSstGamma,
+            RasModel::KOmegaSstSas,
             RasModel::SpalartAllmaras,
             RasModel::HybridSa,
         ];

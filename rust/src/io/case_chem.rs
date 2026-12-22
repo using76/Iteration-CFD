@@ -694,7 +694,7 @@ impl MixingKind {
             return Some(Self::Strain);
         }
         let Some(name) = model else { return Some(Self::None) };
-        const MODELS: [RasModel; 11] = [
+        const MODELS: [RasModel; 12] = [
             RasModel::Laminar,
             RasModel::KEpsilon,
             RasModel::LaunderSharmaKE,
@@ -705,6 +705,7 @@ impl MixingKind {
             RasModel::KOmegaSST,
             RasModel::KOmegaSstLM,
             RasModel::KOmegaSstGamma,
+            RasModel::KOmegaSstSas,
             RasModel::SpalartAllmaras,
         ];
         let m = MODELS.iter().find(|m| m.name() == name)?;

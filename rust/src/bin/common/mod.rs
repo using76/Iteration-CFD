@@ -1329,7 +1329,8 @@ pub fn driver_for(m: RasModel) -> &'static str {
         // SST is built only where SPEC-LIT 6.6's wall distance is computed:
         // `KOmegaSst::new` takes it and checks its length, `build_coupled`
         // computes it, and `ofgpu-k-omega` does neither.
-        RasModel::KOmegaSST => "ofgpu-buoyant or ofgpu-lowmach",
+        // The scale-adaptive SST (SPEC-LIT 164.3) needs the same distance.
+        RasModel::KOmegaSST | RasModel::KOmegaSstSas => "ofgpu-buoyant or ofgpu-lowmach",
         // SPEC-LIT S88/S89: the transition model is `kOmegaSST` with two more
         // equations bolted on, and it is reachable exactly where SST is
         // reachable through `build_coupled`. NOT `ofgpu-k-omega`: SST needs
@@ -1669,6 +1670,7 @@ mod tests {
         // And the same answer the transitional models get: one route, three.
         assert_eq!(d, driver_for(RasModel::KOmegaSstLM));
         assert_eq!(d, driver_for(RasModel::KOmegaSstGamma));
+        assert_eq!(d, driver_for(RasModel::KOmegaSstSas));
     }
 
     /// T-E1 (T20-TRB-02a D9): kOmegaSSTGamma's banner is today's line byte

@@ -359,6 +359,11 @@ pub struct KOmegaSst<'m> {
     /// constructed.
     gm: Option<crate::models::menter_gamma::MenterGamma>,
 
+    /// SPEC-LIT §164: Menter & Egorov's scale-adaptive source, when the case
+    /// asked for one. `None` is one failed `if let` in the omega equation's
+    /// assembly and nothing else, as for the three attachments above.
+    sas: Option<crate::models::sas::SasSource>,
+
     /// SPEC-LIT §156: what [`KOmegaSst::correct_rho`] reads. Nothing else
     /// does, so the kinematic [`KOmegaSst::correct`] is unmoved whatever it
     /// holds.
@@ -448,6 +453,7 @@ impl<'m> KOmegaSst<'m> {
             des: None,
             lm: None,
             gm: None,
+            sas: None,
             grad_frob: gpu.zeros(nroom)?,
             rho_opts: RhoSstOptions::default(),
             cont_ddt: gpu.zeros(nc)?,
@@ -660,6 +666,68 @@ impl<'m> KOmegaSst<'m> {
     #[must_use]
     pub fn des(&self) -> Option<&crate::models::des::DesLengthScale> {
         self.des.as_ref()
+    }
+
+    /// Attach §164's scale-adaptive source. `None` (the default) leaves this
+    /// plain SST, bit for bit.
+    ///
+    /// Refused beside a hybrid length scale or a transition model: no
+    /// published form combines them (§164.3). Refused too when a coefficient,
+    /// or this model's own `beta/beta* - gamma`, makes the source undefined.
+    pub fn set_sas(&mut self, sas: Option<crate::models::sas::SasSource>) -> Result<()> {
+        if let Some(x) = &sas {
+            let beside = if self.des.is_some() {
+                Some("a hybrid length scale (SPEC-LIT 57)")
+            } else if self.lm.is_some() {
+                Some("the Langtry-Menter transition model (SPEC-LIT 88)")
+            } else if self.gm.is_some() {
+                Some("the gamma transition model (SPEC-LIT 90)")
+            } else {
+                None
+            };
+            if let Some(what) = beside {
+                return Err(Error::Config(format!(
+                    "kOmegaSSTSAS: the scale-adaptive source (SPEC-LIT 164) cannot be \
+                     attached beside {what}"
+                )));
+            }
+            x.coeffs().check(&self.coeffs)?;
+        }
+        self.sas = sas;
+        Ok(())
+    }
+
+    /// §164's source, if one is attached.
+    #[must_use]
+    pub fn sas(&self) -> Option<&crate::models::sas::SasSource> {
+        self.sas.as_ref()
+    }
+
+    pub fn sas_mut(&mut self) -> Option<&mut crate::models::sas::SasSource> {
+        self.sas.as_mut()
+    }
+
+    // The per-cell inputs of §164's source, for the tests that evaluate its
+    // host twin on them.
+    #[cfg(test)]
+    pub(crate) fn s(&self) -> &DevBuf<Scalar> {
+        &self.s
+    }
+    #[cfg(test)]
+    pub(crate) fn grad_k(&self) -> &DevBuf<Vec3> {
+        &self.grad_k
+    }
+    #[cfg(test)]
+    pub(crate) fn grad_omega(&self) -> &DevBuf<Vec3> {
+        &self.grad_omega
+    }
+    #[cfg(test)]
+    pub(crate) fn beta_b(&self) -> &DevBuf<Scalar> {
+        &self.beta_b
+    }
+    #[cfg(test)]
+    pub(crate) fn gamma_b(&self) -> &DevBuf<Scalar> {
+        &self.gamma_b
     }
 
     /// Replace the computed `F_1` with a constant, or `None` to compute it.
@@ -955,8 +1023,8 @@ impl<'m> KOmegaSst<'m> {
     /// With every density `1`, `phi_volume` the same flux and the default
     /// [`RhoSstOptions`], this is [`KOmegaSst::correct`] bit for bit.
     ///
-    /// Refused by name: buoyancy production, a hybrid length scale and the
-    /// two transition models (each is a kinematic stamp this form does not
+    /// Refused by name: buoyancy production, a hybrid length scale, the two
+    /// transition models and the scale-adaptive source (each is a kinematic stamp this form does not
     /// weight), and `localEuler` (refused by `Ddt::add_rho`, §86.7).
     pub fn correct_rho(
         &mut self,
@@ -982,6 +1050,9 @@ impl<'m> KOmegaSst<'m> {
         }
         if self.gm.is_some() {
             return refuse("the gamma transition model (SPEC-LIT 90)");
+        }
+        if self.sas.is_some() {
+            return refuse("the scale-adaptive source (SPEC-LIT 164)");
         }
         // SPEC-LIT 139.6 (PAR-12): `rho` and the mass flux have no halo - the
         // exchange moves scalars and labels, not the density triple or the
@@ -1178,6 +1249,27 @@ impl<'m> KOmegaSst<'m> {
                 &self.gamma_b,
                 nut_min,
                 stable,
+                n,
+            )?;
+        }
+
+        // §164.2: `+ Q_SAS` where it is positive, ACCUMULATED into the same
+        // `su`, from the start-of-step values `sst_omega_sources` read. A
+        // wall-adjacent row is replaced afterwards, this source with it.
+        // With none attached this is one failed `if let`.
+        if let Some(sas) = &mut self.sas {
+            sas.update_u2(gpu, self.core.mesh, &self.core.grad_u)?;
+            sas.add_source(
+                gpu,
+                &mut self.core.su,
+                &self.k.f,
+                &self.omega.f,
+                &self.grad_k,
+                &self.grad_omega,
+                &self.s,
+                &self.beta_b,
+                &self.gamma_b,
+                c.beta_star,
                 n,
             )?;
         }
@@ -1490,7 +1582,8 @@ impl<'m> KOmegaSst<'m> {
     ///
     /// Refused ([`Error::Config`], starting `distflow: `, `Some` only, before
     /// delegating to [`RasCore::set_exchange`]) when an `f1` override, a
-    /// hybrid length scale or either transition model is attached: each
+    /// hybrid length scale, either transition model or the scale-adaptive
+    /// source is attached: each
     /// stamps fields or sources this core's seams do not carry across the
     /// cut. The rest of the refusal table is [`RasCore::set_exchange`]'s.
     pub fn set_exchange(
@@ -1503,11 +1596,13 @@ impl<'m> KOmegaSst<'m> {
             && (self.f1_override.is_some()
                 || self.des.is_some()
                 || self.lm.is_some()
-                || self.gm.is_some())
+                || self.gm.is_some()
+                || self.sas.is_some())
         {
             return Err(Error::Config(
                 "distflow: a decomposed KOmegaSst with an f1 override, a \
-                 hybrid length scale or a transition model attached is not \
+                 hybrid length scale, a transition model or the \
+                 scale-adaptive source (SPEC-LIT 164) attached is not \
                  routed by PAR-12 - detach it and set the exchange, or run \
                  the model serial"
                     .to_string(),

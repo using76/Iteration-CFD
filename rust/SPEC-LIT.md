@@ -607,6 +607,9 @@ The ρ-weighted (conservative, variable-density) form of this model, with SST-su
 is §156 (DST-05). It is opt-in: `KOmegaSst::correct_rho` reaches it and nothing existing calls
 that, so every case above runs the kinematic form unchanged.
 
+*(2026-12-22, T20-TRB-05: SST-SAS adds §164's source to the omega equation above, by name only; this section is
+unchanged.)*
+
 ### 6.4 Wall functions
 
 **Launder & Spalding (1974) §on wall treatment; Spalding, *J. Appl. Mech.* 28
@@ -1766,7 +1769,8 @@ that no reader asks for are listed as owed rather than hidden.
 | `ddtSchemes/default` (`src/timescheme.rs`, `DdtScheme::parse`) | `steadyState`, `Euler`, `backward`, `CrankNicolson <θ>` with θ in (0, 1], `localEuler`; a `bounded` prefix is accepted and ignored (documented) | `euler`; `LocalEuler`; `CrankNicholson` | `CoEuler`, `SLTS`, bare `bounded` (recognised, not implemented); anything else; per equation: `CrankNicolson` under implicit relaxation, `localEuler`/`CrankNicolson` on `T`, a steady scheme under DES; `CrankNicolson` on the mass-weighted §86 equation, on a decomposed equation, and in a `RasCore` solve with a relaxation factor other than 1 (§13.1); `CrankNicolson` on `U` with a relaxation factor other than 1 at the solve, on a routed or decomposed momentum equation, or on a moving mesh (§13.1); in `ofgpu-vof` everything but `Euler` and `backward` (§20.11) — an UNPARSEABLE name **was silent** there (folded into Euler) | Euler (OpenFOAM route, `read_fv_schemes`); the JSONC route's `numerics.ddt` refusal is NOT downgradable — a stated asymmetry | `timescheme::tests`; `io::case::tests::ddt_schemes_reaches_the_controls_in_full`; `vof::tests::a_ddt_scheme_other_than_euler_or_backward_is_refused_by_name_even_when_unparseable`; `scalar_transport::tests::crank_nicolson_refusals_name_the_setting`; `momentum::tests::crank_nicolson_on_momentum_refuses_what_it_cannot_weight` |
 | `divSchemes/<key>` (`src/io/schemes.rs`, `parse_div`) | the fifteen names of `DIV_AVAILABLE`, `Gauss` integration only, `bounded` prefix honoured (refused in `ofgpu-vof`, §20.3); coefficients `limitedLinear`/`Sweby <β>` in [1, 2] (§7), `Gamma <β_m>` in [0.1, 0.5] (§11.6), `blended`/`linearUpwindBlended <γ>` in [0, 1] (§11.5); `linearUpwind grad(U)`'s trailing word is accepted and ignored (DESIGN, the field's own `gradSchemes` entry is used) | case variants (`quick`, `vanleer`, `minmod`, `superbee`, `muscl`, `gamma`, `sweby`) | the nineteen names of `DIV_KNOWN_UNIMPLEMENTED` (recognised, not implemented) and anything else; a non-`Gauss` integration; a missing coefficient; a coefficient outside its range — **was silent** (clamped in `fv.rs` with no message) | `Gauss upwind`; for a coefficient, the clamped value | `io::schemes::tests` (`every_limiter_of_section_7_is_reachable_by_name`, `an_unimplemented_scheme_is_an_error_naming_it_and_the_menu`, `a_scheme_coefficient_outside_its_range_is_refused_by_name`, `permissive_takes_the_clamped_coefficient`); every driver's `divSchemes` knobs |
 | `gradSchemes`, `snGradSchemes`, `laplacianSchemes`, `interpolationSchemes` | `GRAD_AVAILABLE` (Gauss linear, leastSquares, cell/faceLimited with Barth–Jespersen or Venkatakrishnan); `SNGRAD_AVAILABLE` (corrected, skewCorrected, uncorrected, limited <α>); `Gauss linear <snGrad>`; `linear` | `orthogonal` → uncorrected; bare `cellLimited` = Barth–Jespersen (DESIGN) | `GRAD_KNOWN_UNIMPLEMENTED`, `SNGRAD_KNOWN_UNIMPLEMENTED`, a non-`linear` laplacian interpolation, anything else | `Gauss linear`; `corrected`; `linear` | `io::schemes::tests::{grad_schemes_parse, sn_grad_schemes_parse, laplacian_yields_its_sn_grad_half, interpolation_is_read_rather_than_discarded}` |
-| `momentumTransport/simulationType`, `RAS/model`, `LES/model`, `DES/model`, `delta` (`src/models/registry.rs`) | `laminar`, `RAS`, `LES`, `DES`/`DDES`/`IDDES`; the models of `REGISTRY`, `HYBRID_REGISTRY`, `LES_REGISTRY`; the deltas of `DELTA_NAMES` and `HYBRID_DELTA_NAMES` | `RASModel`; case variants of every model name (`KEpsilon`, `RNGKEpsilon`, `KOmegaSST`, `SpalartAllmarras`, `smagorinsky`, `Wale`) | `kOmegaSSTSAS`, `kEpsilonPhitF`, `v2f`, `LRR`, `SSG` (each with its reason); `kEqn`, `dynamicKEqn`, `dynamicLagrangian`, `DeardorffDiffStress`, `Vreman`; an LES model under `RAS`, a hybrid model whose `simulationType` disagrees, a stray `LES {}`/`RAS {}` block; a delta not in the list; anything else | laminar (`nu_t = 0`) | `models::registry::tests` (seventy-five); every driver's `RAS/model` knob |
+| `momentumTransport/simulationType`, `RAS/model`, `LES/model`, `DES/model`, `delta` (`src/models/registry.rs`) | `laminar`, `RAS`, `LES`, `DES`/`DDES`/`IDDES`; the models of `REGISTRY`, `HYBRID_REGISTRY`, `LES_REGISTRY`; the deltas of `DELTA_NAMES` and `HYBRID_DELTA_NAMES` | `RASModel`; case variants of every model name (`KEpsilon`, `RNGKEpsilon`, `KOmegaSST`, `SpalartAllmarras`, `smagorinsky`, `Wale`) | `kEpsilonPhitF`, `v2f`, `LRR`, `SSG` (each with its reason; `kOmegaSSTSAS` left this list for `REGISTRY` on 2026-12-22, §164); `FSAS` under `kOmegaSSTSAS` (§164.3); `kEqn`, `dynamicKEqn`, `dynamicLagrangian`, `DeardorffDiffStress`, `Vreman`; an LES model under `RAS`, a hybrid model whose `simulationType` disagrees, a stray `LES {}`/`RAS {}` block; a delta not in the list; anything else | laminar (`nu_t = 0`) | `models::registry::tests` (seventy-five); every driver's `RAS/model` knob |
+| `RAS/zeta2`, `sigmaPhi`, `C`, `Cs` under `kOmegaSSTSAS`, or in `kOmegaSSTSASCoeffs` (`src/models/registry.rs`, `sas_coeffs`; T20-TRB-05, §164.3) | finite numbers: `zeta2`, `C`, `Cs` `>= 0`, `sigmaPhi > 0` | — | anything outside those ranges; `FSAS` | not downgradable but for `FSAS`: the entry is not read | `models::registry::tests::every_sas_coefficient_reaches_the_source` (one §13.4.1 pair per key, on `Q_SAS`); `models::sas::tests::homogeneous_shear_reaches_the_closed_form_equilibrium` (c) (`Cs` on `nu_t`) |
 | `RAS/wallTreatment` (`src/io/case.rs`, `WallTreatment::from_name`) | `standard`, `spalding`, `rough`, `lowRe` (with `LaunderSharmaKE` only, §33; with `SpalartAllmaras` too since 2026-12-19, T20-TRB-02a, §56.7) | empty → standard | `rough` under LES; `lowRe` under any other model; anything else | standard | `io::case::tests` (§29, §33 rows); the wall-treatment knobs of the drivers that own one |
 | `boundaryField/<patch>/type` (`src/field.rs`, `BcKind::from_name`) | `IMPLEMENTED_BC_NAMES` | `noSlip` → fixedValue (zero); `freestream`, `freestreamVelocity` → mixed; `slip`, `symmetryPlane` → symmetry; `wedge` → the rotational self-couple of §119.2, on a patch the mesh types `wedge` only; `cyclicSlip`, `processor` → cyclic; `cyclicAMI` → cyclic, its two patches imprinted conformal as the polyMesh is read (§120.13); `freestreamPressure` → inletOutlet; `uniformFixedGradient` → fixedGradient; `uniformFixedValue`, `fixedProfile` → fixedValue, `uniformInletOutlet` → inletOutlet, `uniformTotalPressure` → totalPressure, each reading its Function1 entry (§120.1); `compressible::alphatJayatillekeWallFunction` → thermalWallFunction (announced once, §29.3) | `outletInlet` (the reverse switch — **was silent**, mapped to inletOutlet), `nutkAtmRoughWallFunction`, anything else; permanently, with a reason (§120): `coded*`, `#codeStream`, `cyclicACMI`, `cyclicRepeatAMI`, `nonConformal*`, `v2WallFunction`, `fWallFunction`, `wave*` (not `waveTransmissive`), `activeBaffleVelocity`, `activePressureForceBaffleVelocity` (§158.8) | calculated (a fixed value at the file's `value`) | `field_setup::tests::every_bc_name_round_trips_to_the_condition_it_names`; `field::tests::cyclic_ami_is_the_conformal_cyclic_its_imprint_makes`; `field_setup::tests::nutk_atm_rough_wall_function_is_an_error_naming_the_two`; `field::tests::every_catalogue_name_has_a_status`; `field::tests::the_permanent_refusals_name_their_reason` |
 | `-output` (`src/io/output_plan.rs`, `parse_output_formats`); JSONC `output` block | `foam`, `vtu`, `nvdb`, `vdb`, `usda`; JSONC `vis` = `vdb`/`nvdb`, `exact` = `vtu`/`openfoam`/`foam`, precision `fp32`/`fp16` | `openfoam` → foam (JSONC) | anything else; a format in the wrong column (with a note) | NOT downgradable: `-output` is a plain error outside the contract — stated, not changed | `io::output_plan::tests::{a_format_from_the_wrong_column_is_refused_naming_the_right_one, an_unrecognised_format_names_that_sub_blocks_menu}` |
@@ -4969,6 +4973,8 @@ by the registry from the case. Requirements that come with it:
   compression and dissipation only, the buoyant force acting through the
   resolved momentum equation as for the algebraic models; a subgrid G_b is
   not claimed (§162.6).
+  *(2026-12-22, T20-TRB-05)* `kOmegaSSTSAS` (§164) is reached through
+  `build_coupled` as SST is, with SST's wall distance and SST's `G_b`.
 - An LES in the coupled solvers uses the §16 delta machinery, with van
   Driest damping fed by the wall distance where the delta spec asks for it.
 - `simulationType LES` with a `RAS { model ...; }` block present (or vice
@@ -13823,7 +13829,7 @@ is the difference between a dead end and a decision:
 | Name | What the refusal now says |
 |---|---|
 | `kOmegaSSTLM` | S58.3 |
-| `kOmegaSSTSAS` | a scale-adaptive model, not a hybrid with a grid-dependent switch: it reads the von Karman length scale from the second velocity derivative. `kOmegaSSTDDES`/`kOmegaSSTIDDES` are the grid-switched hybrids ofgpu has |
+| `kOmegaSSTSAS` *(2026-12-22, T20-TRB-05: implemented, moved to `REGISTRY`; §164)* | a scale-adaptive model, not a hybrid with a grid-dependent switch: it reads the von Karman length scale from the second velocity derivative. `kOmegaSSTDDES`/`kOmegaSSTIDDES` are the grid-switched hybrids ofgpu has |
 | `kEpsilonPhitF`, `v2f` | four equations with an elliptic relaxation whose wall boundary condition couples two of them; `LaunderSharmaKE` is the low-Reynolds model ofgpu has (S33) |
 | `LRR`, `SSG` | Reynolds-stress transport: six coupled equations and a redistribution model, not an eddy-viscosity closure. Nothing here is close |
 
@@ -13946,7 +13952,7 @@ name Langtry & Menter (2009), Menter et al. (2015) and the specific way
 |---|---|
 | every name removed from a refusal list is in a registry | and reachable: selecting it returns the model it names |
 | every name in a registry is in the matching `available_*()` menu | and vice versa - the drift the lists' own doc comments warn about |
-| every name still in a refusal list is NOT in any registry | `kOmegaSSTLM`, `kOmegaSSTSAS`, `kEpsilonPhitF`, `v2f`, `LRR`, `SSG` |
+| every name still in a refusal list is NOT in any registry | `kOmegaSSTLM`, `kOmegaSSTSAS` *(2026-12-22, T20-TRB-05: in `REGISTRY` since §164)*, `kEpsilonPhitF`, `v2f`, `LRR`, `SSG` |
 | every still-refused name's message | names an alternative that IS implemented, or says plainly that none is close |
 | `dissipation_from_model("SpalartAllmaras")` | `Some("nuTilda")`, and `Some("omega")` for `kOmegaSSTDDES`, and unchanged for every name that already answered |
 | `RasModel::transported_fields()` | `[]`, `["k","epsilon"]`, `["k","omega"]`, `["nuTilda"]` per model; `dissipation_field()` unchanged and `None` for SA |
@@ -71455,3 +71461,172 @@ its variables say at `Delta t` 5, 0.5 and 0.05 s, with `SOC_end >= 0`. A cell fr
 `maxTemperatureStep` 4, 2, 1 and 0.5 K, crosses SOC 1/2 and 473.15 K no farther from the 1/32 K reference at each
 halving. `src/io/case_cht/tests.rs`: both keys lower onto the entry that writes them and not onto another, and rows
 10, 12 and 13 refuse by name. Row 11 is tested on the model: JSON writes no infinity.
+
+---
+
+## 164. Scale-adaptive SST (kOmegaSSTSAS) — Menter & Egorov's Q_SAS on the device (T20-TRB-05, `src/models/sas.rs`, `cuda/sas.cu`)
+
+*(2026-12-22.)* `kOmegaSSTSAS` is §6.3's k-omega SST with one more source, `Q_SAS`, in the omega equation. The source
+is built from the von Karman length scale, which reads the second velocity derivative, so the model lowers its eddy
+viscosity where the resolved flow carries a scale of its own. Unlike §57's hybrids it does not switch on the grid; the
+grid enters only as the lower limit of `L_vK`. SST and every model built on it are unmoved: the source is an
+attachment, and with none attached the correction launches what it launched before.
+
+### 164.1 The model
+
+F. R. Menter and Y. Egorov, "The scale-adaptive simulation method for unsteady turbulent flow predictions. Part 1:
+Theory and model description", *Flow Turbul. Combust.* 85 (2010) 113-138, doi:10.1007/s10494-010-9264-5; Y. Egorov,
+F. R. Menter, R. Lechner and D. Cokljat, Part 2, *ibid.* 139-165; Y. Egorov and F. R. Menter in *Advances in Hybrid
+RANS-LES Modelling*, NNFM 97, Springer (2008).
+
+**All three are cited, not read.** The 2010 paper is paywalled (2026-12-22: Springer serves the abstract and a
+preview). The form below and the four constants are the T20-TRB-05 contract's transcription of the published form (its
+decision D2); no symbol or digit was checked on the paper's page.
+
+Divided by the density, the omega equation of §6.3 gains `+ Q_SAS`:
+
+```
+Q_SAS = max( T1 - T2 , 0 )                                                          (164.1)
+T1    = zeta2 kappa S^2 (L / L_vK)^2
+T2    = C (2 k / sigma_Phi) max( |grad omega|^2 / omega^2 , |grad k|^2 / k^2 )
+
+L     = sqrt(k) / ( c_mu^(1/4) omega ),          c_mu = beta*                       (164.2)
+
+L_vK  = max( kappa S / |U''| ,  C_s sqrt( kappa zeta2 / (beta/c_mu - gamma) ) Delta )   (164.3)
+
+|U''| = sqrt( sum_i ( sum_k d2 U_i / dx_k dx_k )^2 ) = | laplacian(U) |              (164.4)
+S     = sqrt( 2 S_ij S_ij )        Delta = V^(1/3)
+```
+
+| symbol | default | key | |
+|---|---|---|---|
+| `zeta2` | 3.51 | `zeta2` | |
+| `sigma_Phi` | 2/3 | `sigmaPhi` | stored as the rational |
+| `C` | 2 | `C` | |
+| `C_s` | 0.11 | `Cs` | |
+| `kappa` | the case's wall `kappa` | none | §15.6: one constant, one value |
+| `beta`, `gamma` | SST's F1-blended fields | SST's | per cell, the omega equation's own; `gamma` is the paper's alpha |
+| `c_mu` | SST's `beta*` | `betaStar` | |
+
+**No F_SAS factor.** A later restatement multiplies `T1` by a calibration factor. The form transcribed here has none,
+so none is built, and a case that writes `FSAS` is refused (R3).
+
+### 164.2 Discretisation and order of work
+
+* **`|U''|`** (`sasDivGradU`) is the Gauss divergence of the face-interpolated cell `grad U`, §33.1's formulation. An
+  internal face takes `w g_P + (1 - w) g_N` with the mesh's weights. A boundary face takes its owner cell's tensor
+  (§33.1's zero-gradient extrapolation; a cyclic face too), and an `empty` face adds nothing. With
+  `g_ij = dU_j/dx_i`, `lap_j = (sum_f sum_i Sf_i g_ij)/V`: the divergence runs over the first index. No boundary
+  condition of `U` is read beyond what `grad U` already holds, and there is no separate non-orthogonal correction.
+  * It is exact for a quadratic `U` on a uniform orthogonal mesh only in cells at least two layers from every boundary
+    (T-S4). Nearer a boundary it is not.
+  * Its stencil is two cells wide, so it does not see an odd-even oscillation of `U`. The compact face-difference
+    laplacian is the alternative and is not built.
+* **`Delta = V^(1/3)`** is computed once on the host at construction. On a mesh one cell deep with `empty` ends it
+  contains the arbitrary depth, and so does `L_vK`'s lower limit.
+* **Order.** In `KOmegaSst::correct_impl` the source is added to the omega equation's `su` after `sstOmegaSources` and
+  the buoyancy production. Every input is the start-of-step value those read: `k` and `omega` before their solves,
+  `S`, the gradients and the blended `beta` and `gamma` from `update_blending`. In a wall-adjacent cell the near-wall
+  relation then replaces the whole row, this source with it, as it does the production.
+* **Guards** (`sasSource`). `omega <= 0` gives no source. `S = 0` or `|U''| = 0` gives `T1 = 0` (the second is
+  `L_vK = infinity`). `k <= 0` drops the `grad k` branch. With `S > 0` and `|U''| > 0`, `L_vK >= kappa S/|U''| > 0`
+  even at `C_s = 0`. `Q_SAS` is written every call and added only where positive.
+
+### 164.3 The case
+
+```
+RAS { model kOmegaSSTSAS;  kOmegaSSTSASCoeffs { zeta2 3.51; sigmaPhi 0.6666666666666666; C 2; Cs 0.11; } }
+```
+
+The four keys and SST's twelve are read from `kOmegaSSTSASCoeffs { }` or directly from `RAS`; an absent one keeps its
+default. The `0/` set is SST's: `k`, `omega`, `nut`. In JSONC, `turbulence.model` takes the name; the coefficients
+have no JSONC spelling yet.
+
+* **Drivers.** `ofgpu-lowmach` (dictionary and JSONC) and `ofgpu-buoyant`, through `build_coupled`, for SST's reason:
+  the wall distance (§6.6). Every other driver refuses the name. `-rigidBody` refuses it with
+  §161.16's text: it is not one of the verified models.
+* **A steady run is not refused.** It is SST plus a source; no resolved content is claimed for it.
+* **Buoyancy** is SST's own `G_b` (§17, §30.2), unchanged. It has not been validated with this source.
+
+Refused by name:
+
+| | what | text |
+|---|---|---|
+| R1 | the source attached to an SST model that carries another attachment (API only: no case can say it) | `kOmegaSSTSAS: the scale-adaptive source (SPEC-LIT 164) cannot be attached beside {a hybrid length scale (SPEC-LIT 57), the Langtry-Menter transition model (SPEC-LIT 88), the gamma transition model (SPEC-LIT 90)}` |
+| R2 | the rho-weighted form (§156), and a decomposed run (§139.6), with the source attached | each form's existing refusal, naming `the scale-adaptive source (SPEC-LIT 164)` |
+| R3 | `FSAS` | `the scale-adaptive source as built here (SPEC-LIT 164.1, Menter & Egorov 2010) has no F_SAS factor - the first term's coefficient is zeta2 (default 3.51). A later restatement's F_SAS is not built` |
+| | a negative `zeta2`, `C` or `Cs`; `sigmaPhi <= 0`; a value that is not finite; `beta/betaStar - gamma <= 0` for either SST set (the blend is linear in F1, so both sets positive is every cell positive) | `kOmegaSSTSASCoeffs: <key> = <value> <reason> (SPEC-LIT 164.3)` |
+
+`zeta2 = 0` is legal: `T1` and so `Q_SAS` are then zero.
+
+### 164.4 What must hold
+
+In a homogeneous shear with `den = beta/beta* - gamma` the two equations balance at
+
+```
+omega* = S / sqrt(beta*)                                                            (164.5)
+k*     = den S^2 L_vK^2 / (zeta2 kappa sqrt(beta*))
+nu_t*  = k*/omega* = den S L_vK^2 / (zeta2 kappa)
+       = (C_s Delta)^2 S                     when L_vK is at its lower limit          (164.6)
+```
+
+which is Smagorinsky's viscosity with the constant `C_s`: the limit is what stops `nu_t` falling below a subgrid value.
+In an equilibrium log layer `L = L_vK = kappa y` and `T1/T2 = zeta2 sigma_Phi sqrt(beta*)/(2 C kappa) = 0.428 < 1`, so
+`Q_SAS = 0` and the layer is left to SST.
+
+`tol` is 1e-13 in f64 and 1e-5 under `single`. `A` is the sum of the absolute terms.
+
+| | Check | Class | Measured |
+|---|---|---|---|
+| T-S1 | the host twin: the log layer, the limiter 0.250374 Delta (F1 = 1) and 0.190466 Delta (F1 = 0), exact zeros, the coefficient refusals | closed form, 1e-14 | holds in both builds |
+| T-S2 | both kernels against the twin per cell, 4^3, jittered 8^3 and graded 20:1 in y, every branch taken, the rerun bit for bit; worst `\|d\|/(tol(\|v\| + A))` for `\|U''\|` and `Q_SAS` | R | f64: 7.3e-4 and 6.7e-4 (4^3), 1.9e-3 and 1.1e-3 (jittered), 1.2e-3 and 9.1e-4 (graded). single: 2.5e-3 and 2.2e-2, 7.6e-3 and 2.0e-2, 4.4e-3 and 2.4e-2. `Q_SAS > 0` in 53, 64 and 69 % of the cells; `L_vK` at its lower limit in 2, 3 and 20 cells |
+| T-S3 | SAS is SST bit for bit at `zeta2 = 0` (5 corrections) and in a decay with `S = 0` (200 steps, F1 = 1 and 0); at the defaults omega differs | D | holds in both builds |
+| T-S4 | `\|U''\| = 3.4` for `U = (1.5 y^2, 0.7 x z, -0.8 z^2)` in the 64 cells two layers in from every face of an 8^3 box; a divergence over the wrong index gives 1.6, a Frobenius norm 3.68 | R | 4.9e-15 in f64 and 1.4e-7 under single, 1.5e-3 and 3.3e-4 of `tol A`; up to 1.91 off in the other cells (recorded, not a gate) |
+| T-S5 | (164.5)-(164.6) after 250 steps at `dt = 1` from `10 k*`, `omega*/2`; bar 1e-10 in f64, 1e-4 under `single`; SST alone grows from the same start | closed form | worst of k, omega and `nu_t` over five cases (`L_vK` at its limit and at twice it, F1 = 1 and 0, and `C_s = 0.22`): 4.4e-15 in f64, 3.3e-6 under single. The SST pair: k passes `100 k*` at step 9 and is `2.6e7 k*` at step 250 in f64; under single its step-250 row is MISSED, below |
+| T-S6 | `capture::gates::the_sas_correction_replays_bitwise` | D | 3 replays bit for bit, `Q_SAS > 0` in 34 of 64 cells, both builds |
+| T-S7 | R1 per attachment, R2 twice, R3 | refusal | holds in both builds |
+| T-S8 | the name selects the model, the lists do not overlap, and each of the four keys at 1.25 times its default moves `Q_SAS` in the model a case builds (§13.4.1) | D | 36, 36, 34 and 3 cells for `zeta2`, `sigmaPhi`, `C` and `Cs`, both builds |
+
+T-S5 steps at `dt = 1`. The contract's 0-D model of the scheme parks in a cycle at `dt = 2` and above.
+
+**MISSED under single: plain SST still grown at step 250.** The bar is `k > 100 k*`; measured, `k = 4.5e-7 k*`. The
+run's own log: k passes `100 k*` at step 9 and reaches about `2.6e7 k*`, which is also f64's value at step 250. The omega
+solves of steps 121 to 123 do not converge within the build's 100 sweeps, and the one at step 123 leaves omega at 2547
+times `omega*`; k falls from `1.7e7 k*` to `1.2e4 k*` in that step. SAS with its own computed `|U''|`, which a linear shear
+makes zero up to rounding, follows plain SST through the same numbers, so the source is not part of it. The row is
+printed and does not fail; T-S5's five SAS cases hold in both builds.
+
+The velocity amplitudes of T-S2 are 0.1, -1.7, 0.9, -0.7 and 0.2 where the contract suggested 1, 1, 0.3, 0.2 and 1:
+in a host model of the three meshes those left no cell at `L_vK`'s lower limit, and the coverage lines ask for one.
+
+### 164.5 Recorded, not gated
+
+2026-12-22, f64. Two copies of `cases/plumeB` (local, 82320 cells) that differ in the model alone, `ofgpu-buoyant
+-iters 100`: `ddtSchemes default Euler`, `deltaT 0.01`, and a `PIMPLE` block (one outer corrector stated, two run:
+the driver's own default overrides it), because `ofgpu-buoyant` refuses the case's `SIMPLE` beside a transient
+`ddt`. Written fields:
+
+| | kOmegaSST | kOmegaSSTSAS |
+|---|---|---|
+| `nut` min / mean / max | 3.60053e-4 / 4.764987e-3 / 1.62960e-2 | 3.57493e-4 / 4.743787e-3 / 1.55181e-2 |
+| `k` min / mean / max | 9.93173e-3 / 1.377076e-2 / 1.62831e-1 | 9.93177e-3 / 1.369008e-2 / 1.41197e-1 |
+| `omega` min / mean / max | 2.32254 / 3.078462 / 13.0286 | 2.32232 / 3.138256 / 16.4099 |
+| last residuals Ux, Uy, Uz, p | 5.035e-3, 1.046e-2, 6.920e-3, 2.913e-3 | 5.034e-3, 1.046e-2, 6.935e-3, 2.874e-3 |
+| last residuals k, omega, T | 1.496e-2, 2.410e-3, 5.578e-3 | 1.478e-2, 2.720e-3, 5.607e-3 |
+| wall time of the loop | 13.3 s | 13.4 s |
+
+Every value is finite. `mean(nut_SAS)/mean(nut_SST) = 0.995551`; `max|nut_SAS - nut_SST|/max nut_SST = 0.370681`.
+The GPU was shared with another program, so the two times are not a cost measurement. One hundred steps of 0.01 s from
+a steady case's starting fields show that the model runs and that the source acts; they show nothing about resolved
+unsteadiness.
+
+### 164.6 Not claimed
+
+* Any validation: no bluff body, backstep or channel has been run against data. T-S5 checks the algebra of the source
+  and nothing more.
+* Resolved unsteadiness: §164.5 is a smoke test.
+* F_SAS; the compact laplacian for `|U''|`; a `Delta` for meshes one cell deep; the other cell's gradient across a
+  cyclic face.
+* The source beside a transition model or a hybrid length scale, in the rho-weighted form, or on a decomposed mesh.
+* The source with buoyancy, beyond SST's `G_b` being carried unchanged.
+* `Q_SAS` as an output field, and JSONC keys for its coefficients.

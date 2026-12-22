@@ -793,6 +793,7 @@ The code decides which binary a model name means. `driver_for` in
 | `kOmega2006` | `ofgpu-lowmach` or `ofgpu-buoyant` (gravity 0) |
 | LES (Smagorinsky, WALE, Deardorff, Vreman, Sigma, kEqn) | ofgpu-buoyant or ofgpu-lowmach |
 | `kOmegaSST` | `ofgpu-buoyant` or `ofgpu-lowmach` |
+| `kOmegaSSTSAS` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 | `kOmegaSSTLM`, `kOmegaSSTGamma` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 
 The last row is not `ofgpu-k-omega` for a reason: both models are SST with
@@ -806,6 +807,14 @@ distance (SPEC-LIT §6.6). `KOmegaSst::new` takes it as a required argument,
 `build_coupled` computes it before constructing the model, and
 `ofgpu-k-omega` never computes one — so SST is reachable only through
 `ofgpu-buoyant` and `ofgpu-lowmach`.
+
+`kOmegaSSTSAS` (SPEC-LIT §164) is SST with Menter & Egorov's (2010)
+scale-adaptive source in the omega equation. It needs the wall distance as SST
+does, so it runs in the same two drivers; `ofgpu-lowmach -rigidBody` and every
+other driver refuse it by name. Its coefficients are `zeta2`, `sigmaPhi`, `C`
+and `Cs` in `kOmegaSSTSASCoeffs`; there is no F_SAS factor, so `FSAS` is
+refused. The paper is paywalled and was not read: the form and the constants
+are a transcription. It has not been validated against experiment or DNS yet.
 
 `kOmega2006` (Wilcox 2006, SPEC-LIT §143.3-§143.4) is likewise built only
 through `build_coupled`, so it runs in `ofgpu-lowmach` and `ofgpu-buoyant`.

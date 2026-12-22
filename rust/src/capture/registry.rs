@@ -387,6 +387,10 @@ pub const REGISTRY: &[(&str, Stance)] = &[
         Stance::Gate("the_gamma_transition_correction_replays_bitwise"),
     ),
     (
+        "src/models/sas.rs",
+        Stance::Gate("the_sas_correction_replays_bitwise"),
+    ),
+    (
         "src/models/spalart_allmaras.rs",
         Stance::Gate("the_spalart_allmaras_correction_replays_bitwise"),
     ),

@@ -61,6 +61,7 @@ use crate::models::des::{DesBranch, DesCoeffs, HybridBackground, HybridDelta};
 use crate::models::les::{Les, LesCoeffs, LesModel};
 use crate::models::les_keqn::LesKEqn;
 use crate::models::menter_gamma::{GammaControls, GammaCoeffs, MenterGamma};
+use crate::models::sas::{SasCoeffs, SasSource};
 use crate::models::spalart_allmaras::{SaCoeffs, SaVariant};
 use crate::models::transition::{LangtryMenter, LmCoeffs, LmControls};
 use crate::models::{
@@ -128,6 +129,12 @@ pub enum RasModel {
     /// `RasModel::KOmegaSST` would run a transitional case fully turbulent
     /// from the leading edge and say nothing.
     KOmegaSstGamma,
+    /// Menter & Egorov's scale-adaptive SST - SPEC-LIT §164: §6.3's two
+    /// equations with the source `Q_SAS`, built from the von Karman length
+    /// scale, in the omega equation. No extra field and no grid-dependent
+    /// switch. A separate variant so that a driver which matched
+    /// `RasModel::KOmegaSST` cannot run the case without the source.
+    KOmegaSstSas,
     /// Spalart-Allmaras - SPEC-LIT §56. ONE transport equation, for `nuTilda`,
     /// which is not a dissipation rate and not an eddy viscosity; and no wall
     /// function at all, because `nu~ = 0` is an exact Dirichlet condition.
@@ -172,6 +179,7 @@ impl RasModel {
             Self::KOmegaSST => "kOmegaSST",
             Self::KOmegaSstLM => "kOmegaSSTLM",
             Self::KOmegaSstGamma => "kOmegaSSTGamma",
+            Self::KOmegaSstSas => "kOmegaSSTSAS",
             Self::SpalartAllmaras => "SpalartAllmaras",
             // The branch is on `TurbulenceSelection::des`; a bare
             // `RasModel` cannot name it, and `TurbulenceSelection::describe`
@@ -201,6 +209,7 @@ impl RasModel {
             Self::KOmega => Some("omega"),
             Self::KOmega2006 => Some("omega"),
             Self::KOmegaSST => Some("omega"),
+            Self::KOmegaSstSas => Some("omega"),
             // The transition model transports FOUR fields and `omega` is
             // still the dissipation variable among them - `gamma` and
             // `ReThetat` are neither dissipations nor working viscosities,
@@ -245,7 +254,11 @@ impl RasModel {
             | Self::LaunderSharmaKE
             | Self::RealizableKE
             | Self::RNGkEpsilon => &["k", "epsilon"],
-            Self::KOmega | Self::KOmega2006 | Self::KOmegaSST | Self::HybridSst => &["k", "omega"],
+            Self::KOmega
+            | Self::KOmega2006
+            | Self::KOmegaSST
+            | Self::KOmegaSstSas
+            | Self::HybridSst => &["k", "omega"],
             // SPEC-LIT §89.1. The order is the order they are solved in.
             Self::KOmegaSstLM => &["k", "omega", "gamma", "ReThetat"],
             // SPEC-LIT §91.1. Same rule, one field fewer.
@@ -276,6 +289,7 @@ const REGISTRY: &[(&str, RasModel)] = &[
     ("kOmegaSST", RasModel::KOmegaSST),
     ("kOmegaSSTLM", RasModel::KOmegaSstLM),
     ("kOmegaSSTGamma", RasModel::KOmegaSstGamma),
+    ("kOmegaSSTSAS", RasModel::KOmegaSstSas),
     ("KOmegaSST", RasModel::KOmegaSST),
     ("SpalartAllmaras", RasModel::SpalartAllmaras),
     ("SpalartAllmarras", RasModel::SpalartAllmaras),
@@ -308,13 +322,7 @@ const RECOGNISED_NOT_IMPLEMENTED: &[(&str, &str)] = &[
     // list, refusing with the reason its predecessor's Galilean defect made
     // it the better model; it is now in REGISTRY beside that predecessor,
     // and §91.3 records where the refusal's three claims moved.
-    (
-        "kOmegaSSTSAS",
-        "a scale-adaptive model, which reads the von Karman length scale from \
-         the SECOND velocity derivative rather than switching on the grid. \
-         ofgpu's grid-switched hybrids are kOmegaSSTDDES and kOmegaSSTIDDES \
-         (SPEC-LIT 57)",
-    ),
+    // `kOmegaSSTSAS` followed it into REGISTRY with §164 (T20-TRB-05).
     (
         "kEpsilonPhitF",
         "four equations with an elliptic relaxation whose wall boundary \
@@ -437,6 +445,7 @@ pub fn available_models() -> Vec<&'static str> {
         "kOmegaSST",
         "kOmegaSSTLM",
         "kOmegaSSTGamma",
+        "kOmegaSSTSAS",
         "SpalartAllmaras",
         "laminar",
     ];
@@ -2250,6 +2259,91 @@ pub fn refuse_k_omega_2006_buoyancy(c: &CaseControls) -> Result<()> {
     )
 }
 
+// ==========================================================================
+//  §6.3's twelve constants, and §164's four
+// ==========================================================================
+
+/// SPEC-LIT §6.3's twelve constants from the case, for every model that runs
+/// on the SST background.
+fn k_omega_sst_coeffs(cc: &CaseControls) -> KOmegaSstCoeffs {
+    let d = KOmegaSstCoeffs::default();
+    KOmegaSstCoeffs {
+        sigma_k1: model_coeff(cc, "sigmaK1", d.sigma_k1),
+        sigma_w1: model_coeff(cc, "sigmaOmega1", d.sigma_w1),
+        beta_1: model_coeff(cc, "beta1", d.beta_1),
+        gamma_1: model_coeff(cc, "gamma1", d.gamma_1),
+        sigma_k2: model_coeff(cc, "sigmaK2", d.sigma_k2),
+        sigma_w2: model_coeff(cc, "sigmaOmega2", d.sigma_w2),
+        beta_2: model_coeff(cc, "beta2", d.beta_2),
+        gamma_2: model_coeff(cc, "gamma2", d.gamma_2),
+        beta_star: model_coeff(cc, "betaStar", d.beta_star),
+        a1: model_coeff(cc, "a1", d.a1),
+        b1: model_coeff(cc, "b1", d.b1),
+        c1: model_coeff(cc, "c1", d.c1),
+    }
+}
+
+/// Every `RAS { ... }` key `kOmegaSSTSAS` READS - SPEC-LIT §164.3. The SST
+/// constants still reach the two equations; the last four are §164's.
+const SAS_KEYS: &[&str] = &[
+    "model",
+    "turbulence",
+    "printCoeffs",
+    "sigmaK1", "sigmaOmega1", "beta1", "gamma1",
+    "sigmaK2", "sigmaOmega2", "beta2", "gamma2",
+    "betaStar", "a1", "b1", "c1", "nutMaxCoeff",
+    "zeta2", "sigmaPhi", "C", "Cs",
+];
+
+/// SPEC-LIT §164.3: the one key a SAS case might carry that this form of the
+/// model has nothing to read it into.
+const SAS_INERT: &[(&str, &str)] = &[(
+    "FSAS",
+    "the scale-adaptive source as built here (SPEC-LIT 164.1, Menter & Egorov 2010) has no \
+     F_SAS factor - the first term's coefficient is zeta2 (default 3.51). A later \
+     restatement's F_SAS is not built",
+)];
+
+/// SPEC-LIT §164.3: `zeta2`, `sigmaPhi`, `C` and `Cs` from the case, after
+/// refusing `FSAS` by name. [`KOmegaSst::set_sas`] checks the values.
+pub fn sas_coeffs(c: &CaseControls) -> Result<SasCoeffs> {
+    refuse_inert_coefficients(c, "kOmegaSSTSAS", SAS_KEYS, SAS_INERT)?;
+    let d = SasCoeffs::default();
+    Ok(SasCoeffs {
+        zeta2: model_coeff(c, "zeta2", d.zeta2),
+        sigma_phi: model_coeff(c, "sigmaPhi", d.sigma_phi),
+        c: model_coeff(c, "C", d.c),
+        cs: model_coeff(c, "Cs", d.cs),
+    })
+}
+
+/// [`build_coupled`]'s `kOmegaSSTSAS` model before it is boxed, so a test can
+/// read `Q_SAS` off exactly what a case builds. kappa is the wall functions'
+/// (SPEC-LIT §15.6): there is no SAS-specific one.
+fn build_k_omega_sst_sas<'m>(
+    gpu: &Gpu,
+    hm: &HostMesh,
+    mesh: &'m GpuMesh,
+    cc: &CaseControls,
+    wall_faces: &WallFaces,
+    roughness: &NutRoughness,
+) -> Result<KOmegaSst<'m>> {
+    let wall = wall_coeffs_from_case(&cc.wall);
+    let wd = crate::walldistance::wall_distance(
+        gpu,
+        hm,
+        mesh,
+        &cc.p_solver,
+        cc.turb.n_non_orth_correctors,
+    )?;
+    let coeffs = k_omega_sst_coeffs(cc);
+    let sas = sas_coeffs(cc)?;
+    let mut model =
+        KOmegaSst::new(gpu, hm, mesh, coeffs, cc.turb, wall, wall_faces, &wd.y.f, roughness)?;
+    model.set_sas(Some(SasSource::new(gpu, hm, mesh, sas, wall.kappa)?))?;
+    Ok(model)
+}
+
 /// Build the turbulence closure a coupled solver (`ofgpu-buoyant`,
 /// `ofgpu-lowmach`) drives, from the case's own `constant/momentumTransport` -
 /// SPEC-LIT §30.2.
@@ -2406,24 +2500,20 @@ pub fn build_coupled<'m>(
                 cc.turb.n_non_orth_correctors,
             )?;
 
-            let d = KOmegaSstCoeffs::default();
-            let coeffs = KOmegaSstCoeffs {
-                sigma_k1: model_coeff(cc, "sigmaK1", d.sigma_k1),
-                sigma_w1: model_coeff(cc, "sigmaOmega1", d.sigma_w1),
-                beta_1: model_coeff(cc, "beta1", d.beta_1),
-                gamma_1: model_coeff(cc, "gamma1", d.gamma_1),
-                sigma_k2: model_coeff(cc, "sigmaK2", d.sigma_k2),
-                sigma_w2: model_coeff(cc, "sigmaOmega2", d.sigma_w2),
-                beta_2: model_coeff(cc, "beta2", d.beta_2),
-                gamma_2: model_coeff(cc, "gamma2", d.gamma_2),
-                beta_star: model_coeff(cc, "betaStar", d.beta_star),
-                a1: model_coeff(cc, "a1", d.a1),
-                b1: model_coeff(cc, "b1", d.b1),
-                c1: model_coeff(cc, "c1", d.c1),
-            };
+            let coeffs = k_omega_sst_coeffs(cc);
             let mut model = KOmegaSst::new(
                 gpu, hm, mesh, coeffs, cc.turb, wall, wall_faces, &wd.y.f, roughness,
             )?;
+            if !selection.active {
+                model.freeze_nut(gpu)?;
+            }
+            Ok(Box::new(CoupledKOmegaSst::new(model, buoy)))
+        }
+
+        // SPEC-LIT §164. The same SST above with `Q_SAS` in its omega
+        // equation; buoyancy is SST's own G_b, unchanged.
+        RasModel::KOmegaSstSas => {
+            let mut model = build_k_omega_sst_sas(gpu, hm, mesh, cc, wall_faces, roughness)?;
             if !selection.active {
                 model.freeze_nut(gpu)?;
             }
@@ -2457,21 +2547,7 @@ pub fn build_coupled<'m>(
                 cc.turb.n_non_orth_correctors,
             )?;
 
-            let d = KOmegaSstCoeffs::default();
-            let coeffs = KOmegaSstCoeffs {
-                sigma_k1: model_coeff(cc, "sigmaK1", d.sigma_k1),
-                sigma_w1: model_coeff(cc, "sigmaOmega1", d.sigma_w1),
-                beta_1: model_coeff(cc, "beta1", d.beta_1),
-                gamma_1: model_coeff(cc, "gamma1", d.gamma_1),
-                sigma_k2: model_coeff(cc, "sigmaK2", d.sigma_k2),
-                sigma_w2: model_coeff(cc, "sigmaOmega2", d.sigma_w2),
-                beta_2: model_coeff(cc, "beta2", d.beta_2),
-                gamma_2: model_coeff(cc, "gamma2", d.gamma_2),
-                beta_star: model_coeff(cc, "betaStar", d.beta_star),
-                a1: model_coeff(cc, "a1", d.a1),
-                b1: model_coeff(cc, "b1", d.b1),
-                c1: model_coeff(cc, "c1", d.c1),
-            };
+            let coeffs = k_omega_sst_coeffs(cc);
             let mut model = KOmegaSst::new(
                 gpu, hm, mesh, coeffs, cc.turb, wall, wall_faces, &wd.y.f, roughness,
             )?;
@@ -2510,21 +2586,7 @@ pub fn build_coupled<'m>(
                 cc.turb.n_non_orth_correctors,
             )?;
 
-            let d = KOmegaSstCoeffs::default();
-            let coeffs = KOmegaSstCoeffs {
-                sigma_k1: model_coeff(cc, "sigmaK1", d.sigma_k1),
-                sigma_w1: model_coeff(cc, "sigmaOmega1", d.sigma_w1),
-                beta_1: model_coeff(cc, "beta1", d.beta_1),
-                gamma_1: model_coeff(cc, "gamma1", d.gamma_1),
-                sigma_k2: model_coeff(cc, "sigmaK2", d.sigma_k2),
-                sigma_w2: model_coeff(cc, "sigmaOmega2", d.sigma_w2),
-                beta_2: model_coeff(cc, "beta2", d.beta_2),
-                gamma_2: model_coeff(cc, "gamma2", d.gamma_2),
-                beta_star: model_coeff(cc, "betaStar", d.beta_star),
-                a1: model_coeff(cc, "a1", d.a1),
-                b1: model_coeff(cc, "b1", d.b1),
-                c1: model_coeff(cc, "c1", d.c1),
-            };
+            let coeffs = k_omega_sst_coeffs(cc);
             let mut model = KOmegaSst::new(
                 gpu, hm, mesh, coeffs, cc.turb, wall, wall_faces, &wd.y.f, roughness,
             )?;
@@ -2618,21 +2680,7 @@ pub fn build_coupled<'m>(
                     Ok(Box::new(CoupledSpalartAllmaras::new(model)))
                 }
                 HybridBackground::Sst => {
-                    let d = KOmegaSstCoeffs::default();
-                    let coeffs = KOmegaSstCoeffs {
-                        sigma_k1: model_coeff(cc, "sigmaK1", d.sigma_k1),
-                        sigma_w1: model_coeff(cc, "sigmaOmega1", d.sigma_w1),
-                        beta_1: model_coeff(cc, "beta1", d.beta_1),
-                        gamma_1: model_coeff(cc, "gamma1", d.gamma_1),
-                        sigma_k2: model_coeff(cc, "sigmaK2", d.sigma_k2),
-                        sigma_w2: model_coeff(cc, "sigmaOmega2", d.sigma_w2),
-                        beta_2: model_coeff(cc, "beta2", d.beta_2),
-                        gamma_2: model_coeff(cc, "gamma2", d.gamma_2),
-                        beta_star: model_coeff(cc, "betaStar", d.beta_star),
-                        a1: model_coeff(cc, "a1", d.a1),
-                        b1: model_coeff(cc, "b1", d.b1),
-                        c1: model_coeff(cc, "c1", d.c1),
-                    };
+                    let coeffs = k_omega_sst_coeffs(cc);
                     let mut model = KOmegaSst::new(
                         gpu, hm, mesh, coeffs, cc.turb, wall, wall_faces, &wd.y.f,
                         roughness,
@@ -4772,6 +4820,7 @@ mod tests {
             ("RAS { model kOmegaSST; }", "kOmegaSST"),
             ("RAS { model kOmega2006; }", "kOmega2006"),
             ("RAS { model KOmega2006; }", "kOmega2006"),
+            ("RAS { model kOmegaSSTSAS; }", "kOmegaSSTSAS"),
         ] {
             let mut cc = case(src);
             // `case` carries Earth gravity (`BuoyancyCoeffs::default()`), and
@@ -4790,6 +4839,127 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    /// T-S8 (SPEC-LIT §164.3, §58.5): `kOmegaSSTSAS` left the refusal list
+    /// for the registry and the menu, and `FSAS` is refused by name (R3).
+    #[test]
+    fn the_scale_adaptive_model_now_selects_a_model() {
+        let _g = crate::io::contract::permissive_test_guard();
+        crate::io::contract::set_permissive(false);
+        let s = select_turbulence_model(&case("RAS { model kOmegaSSTSAS; }"))
+            .expect("kOmegaSSTSAS is implemented - SPEC-LIT 164");
+        assert_eq!(s.model, RasModel::KOmegaSstSas);
+        assert_eq!(s.model.name(), "kOmegaSSTSAS");
+        assert_eq!(s.model.transported_fields(), &["k", "omega"]);
+        assert_eq!(s.model.dissipation_field(), Some("omega"));
+        assert!(RECOGNISED_NOT_IMPLEMENTED.iter().all(|(n, _)| *n != "kOmegaSSTSAS"));
+        assert!(available_models().contains(&"kOmegaSSTSAS"));
+        // §134.1: the mixing rate a chemistry case is given.
+        use crate::io::case_chem::MixingKind;
+        assert_eq!(MixingKind::of_model(None, Some("kOmegaSSTSAS")), Some(MixingKind::Omega));
+
+        for src in [
+            "RAS { model kOmegaSSTSAS; kOmegaSSTSASCoeffs { FSAS 1.25; } }",
+            "RAS { model kOmegaSSTSAS; FSAS 1.25; }",
+        ] {
+            let e = sas_coeffs(&case(src)).expect_err("FSAS must be refused").to_string();
+            println!("R3: {e}");
+            assert!(e.contains("FSAS") && e.contains("164") && e.contains("zeta2"), "{e}");
+        }
+    }
+
+    /// T-S8: the twelve `model_coeff` calls `build_coupled` made inline are
+    /// the twelve [`k_omega_sst_coeffs`] makes, key for key.
+    #[test]
+    fn the_sst_coefficients_are_the_twelve_the_arms_read_inline() {
+        let cc = case(
+            "RAS { model kOmegaSST; kOmegaSSTCoeffs { sigmaK1 0.81; sigmaOmega1 0.52; beta1 0.071; \
+             gamma1 0.53; sigmaK2 1.03; sigmaOmega2 0.84; beta2 0.081; gamma2 0.41; betaStar 0.091; \
+             a1 0.32; b1 1.1; c1 9.0; } }",
+        );
+        let cc = &cc;
+        let inline = || {
+            let d = KOmegaSstCoeffs::default();
+            let coeffs = KOmegaSstCoeffs {
+                sigma_k1: model_coeff(cc, "sigmaK1", d.sigma_k1),
+                sigma_w1: model_coeff(cc, "sigmaOmega1", d.sigma_w1),
+                beta_1: model_coeff(cc, "beta1", d.beta_1),
+                gamma_1: model_coeff(cc, "gamma1", d.gamma_1),
+                sigma_k2: model_coeff(cc, "sigmaK2", d.sigma_k2),
+                sigma_w2: model_coeff(cc, "sigmaOmega2", d.sigma_w2),
+                beta_2: model_coeff(cc, "beta2", d.beta_2),
+                gamma_2: model_coeff(cc, "gamma2", d.gamma_2),
+                beta_star: model_coeff(cc, "betaStar", d.beta_star),
+                a1: model_coeff(cc, "a1", d.a1),
+                b1: model_coeff(cc, "b1", d.b1),
+                c1: model_coeff(cc, "c1", d.c1),
+            };
+            coeffs
+        };
+        let got = k_omega_sst_coeffs(cc);
+        assert_eq!(got, inline());
+        let (d, bits) = (KOmegaSstCoeffs::default(), |c: &KOmegaSstCoeffs| {
+            [
+                c.sigma_k1, c.sigma_w1, c.beta_1, c.gamma_1, c.sigma_k2, c.sigma_w2, c.beta_2,
+                c.gamma_2, c.beta_star, c.a1, c.b1, c.c1,
+            ]
+        });
+        assert!(bits(&got).iter().zip(bits(&d)).all(|(a, b)| *a != b), "every key must be read");
+    }
+
+    /// T-S8, SPEC-LIT §13.4.1: each of §164's four keys, at 1.25 times its
+    /// default, changes `Q_SAS` in the model `build_coupled` boxes.
+    #[test]
+    fn every_sas_coefficient_reaches_the_source() -> Result<()> {
+        use crate::models::sas::{fixture, twin};
+        let Some(gpu) = gpu() else {
+            return Ok(());
+        };
+        let hm = fixture::block([4, 4, 4], 1.0)?;
+        let mesh = crate::mesh::GpuMesh::upload(&gpu, &hm)?;
+        let flow = fixture::Flow::new(&gpu, &hm, &mesh, &fixture::u_of)?;
+        let no_walls = crate::field_setup::WallFaces::none(hm.n_boundary_faces);
+        let smooth = crate::field_setup::NutRoughness::none(hm.n_boundary_faces);
+        // (Q_SAS per cell, cells with Q_SAS > 0 on L_vK's lower limit)
+        let run = |entry: &str| -> Result<(Vec<Scalar>, usize)> {
+            let mut cc =
+                case(&format!("RAS {{ model kOmegaSSTSAS; kOmegaSSTSASCoeffs {{ {entry} }} }}"));
+            cc.turb = fixture::decay_controls(1e-3);
+            let mut m = build_k_omega_sst_sas(&gpu, &hm, &mesh, &cc, &no_walls, &smooth)?;
+            m.force_f1(Some(0.3));
+            fixture::write_state(&gpu, &hm, &mut m)?;
+            m.initialise(&gpu, &flow.state())?;
+            m.correct(&gpu, &flow.state())?;
+            gpu.sync()?;
+            let sas = m.sas().expect("attached");
+            let (q, u2, s) = (gpu.download(sas.q())?, gpu.download(sas.u2())?, gpu.download(m.s())?);
+            let (d, bb, gb) =
+                (gpu.download(sas.delta())?, gpu.download(m.beta_b())?, gpu.download(m.gamma_b())?);
+            let f = f64::from;
+            let c = sas.coeffs();
+            let limited = (0..hm.n_cells)
+                .filter(|&i| {
+                    let lm = twin::l_min(
+                        f(c.cs), f(sas.kappa()), f(c.zeta2), f(bb[i]), f(gb[i]),
+                        f(m.coeffs().beta_star), f(d[i]),
+                    );
+                    q[i] > 0.0 && lm > f(sas.kappa()) * f(s[i]) / f(u2[i])
+                })
+                .count();
+            Ok((q, limited))
+        };
+        let (base, limited) = run("")?;
+        println!("T-S8: {limited} cells with Q_SAS > 0 on the limiter branch at the defaults");
+        assert!(limited > 0, "Cs needs a cell on the limiter branch");
+        let d = SasCoeffs::default();
+        for (key, v) in [("zeta2", d.zeta2), ("sigmaPhi", d.sigma_phi), ("C", d.c), ("Cs", d.cs)] {
+            let (q, _) = run(&format!("{key} {};", 1.25 * f64::from(v)))?;
+            let moved = q.iter().zip(&base).filter(|(a, b)| a != b).count();
+            println!("T-S8: {key} at 1.25 times its default moves Q_SAS in {moved} cells");
+            assert!(moved > 0, "{key} is read and reaches nothing (SPEC-LIT 13.4.1)");
+        }
         Ok(())
     }
 

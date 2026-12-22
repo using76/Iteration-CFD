@@ -1442,6 +1442,7 @@ impl ModelResiduals {
             | RasModel::KOmegaSST
             | RasModel::KOmegaSstLM
             | RasModel::KOmegaSstGamma
+            | RasModel::KOmegaSstSas
             | RasModel::HybridSst => Self::TwoEquation { dissipation: "omega" },
             RasModel::SpalartAllmaras | RasModel::HybridSa => Self::OneEquation { name: "nuTilda" },
             RasModel::Les => match sel.les.map(|l| l.model) {
@@ -4749,6 +4750,7 @@ mod buoyant_tests {
             RasModel::KOmegaSST,
             RasModel::KOmegaSstLM,
             RasModel::KOmegaSstGamma,
+            RasModel::KOmegaSstSas,
             RasModel::SpalartAllmaras,
             RasModel::HybridSa,
             RasModel::HybridSst,
