@@ -3874,7 +3874,7 @@
       "type": "object",
       "properties": {
         "coeffs": {
-          "description": "SPEC-LIT §134.8 (CHR-16): a RAS model's coefficients by their\nOpenFOAM names, lowered into `RAS/<model>Coeffs/<name>`, which\n`model_coeff` reads; kEpsilon only (Cmu, C1, C2, C3, sigmak,\nsigmaEps).",
+          "description": "SPEC-LIT §165.4: a model's coefficients by their dictionary names,\nlowered to where the dictionary route reads them; the keys per model\nare `models::registry::JSON_COEFF_KEYS` (kEpsilon's six since §134.8,\nand every RAS and LES model since T20-TRB-06b).",
           "type": "object",
           "additionalProperties": {
             "type": "number",

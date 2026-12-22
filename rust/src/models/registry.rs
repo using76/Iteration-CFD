@@ -2246,6 +2246,19 @@ pub fn refuse_realizable_ke_buoyancy(c: &CaseControls) -> Result<()> {
     )
 }
 
+/// SPEC-LIT §6.2's five constants from the case, for [`build_coupled`]'s
+/// `kOmega`.
+pub fn k_omega_coeffs(cc: &CaseControls) -> KOmegaCoeffs {
+    let d = KOmegaCoeffs::default();
+    KOmegaCoeffs {
+        beta_star: model_coeff(cc, "betaStar", d.beta_star),
+        beta: model_coeff(cc, "beta", d.beta),
+        gamma: model_coeff(cc, "gamma", d.gamma),
+        alpha_k: model_coeff(cc, "alphaK", d.alpha_k),
+        alpha_omega: model_coeff(cc, "alphaOmega", d.alpha_omega),
+    }
+}
+
 // ==========================================================================
 //  §143.4 - Wilcox 2006's coefficients, and the 1988 entry it does NOT read
 // ==========================================================================
@@ -2365,6 +2378,136 @@ pub fn sas_coeffs(c: &CaseControls) -> Result<SasCoeffs> {
         c: model_coeff(c, "C", d.c),
         cs: model_coeff(c, "Cs", d.cs),
     })
+}
+
+// ==========================================================================
+//  §165.4 - the coefficient names a JSONC case may write, per model
+// ==========================================================================
+
+/// Which of JSONC's two `turbulence.kind`s a row of [`JSON_COEFF_KEYS`] is
+/// for: `REGISTRY`'s models or `LES_REGISTRY`'s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsonModelKind {
+    Ras,
+    Les,
+}
+
+/// SPEC-LIT §15.6's shared constants. The dictionary route writes these into
+/// the wall functions as well as the model and JSONC's `coeffs` does not, so
+/// no row below has one, but for kEpsilon's `Cmu`, which predates the table.
+pub(crate) const WALL_SHARED_KEYS: [&str; 4] = ["Cmu", "beta1", "kappa", "E"];
+
+/// SPEC-LIT §165.4: what `physics.turbulence.coeffs` may state, by kind and
+/// canonical model name. Each row is that model's dictionary reader's keys
+/// (the `*_KEYS` lists above, and the readers that list theirs inline) without
+/// [`WALL_SHARED_KEYS`], the controls (`nutMaxCoeff`, `nReThetaSweeps`), the
+/// words (`variant`, ...) and the keys the reader takes and the model has no
+/// term for: LaunderSharmaKE's `C3` (§33.1 has no dilatation) and
+/// `C3Buoyancy` under kOmega, kOmegaSST and kOmegaSSTSAS (§17's omega term has
+/// no `C_3`). `C3Buoyancy` is added where §17's `G_b` enters an epsilon
+/// equation. It is here, beside the lists it is derived from, and
+/// `json_coeff_keys_follow_the_readers` holds it to them.
+pub(crate) const JSON_COEFF_KEYS: &[(JsonModelKind, &str, &[&str])] = &[
+    (
+        JsonModelKind::Ras,
+        "kEpsilon",
+        &["Cmu", "C1", "C2", "C3", "sigmak", "sigmaEps", "C3Buoyancy"],
+    ),
+    (
+        JsonModelKind::Ras,
+        "buoyantKEpsilon",
+        &["C1", "C2", "C3", "sigmak", "sigmaEps", "C3Buoyancy"],
+    ),
+    (
+        JsonModelKind::Ras,
+        "LaunderSharmaKE",
+        &["C1", "C2", "sigmak", "sigmaEps", "C3Buoyancy"],
+    ),
+    (JsonModelKind::Ras, "realizableKE", &["A0", "C2", "sigmak", "sigmaEps"]),
+    (
+        JsonModelKind::Ras,
+        "RNGkEpsilon",
+        &["C1", "C2", "C3", "alphak", "alphaEps", "eta0", "beta", "C3Buoyancy"],
+    ),
+    (JsonModelKind::Ras, "kOmega", &["betaStar", "beta", "gamma", "alphaK", "alphaOmega"]),
+    (
+        JsonModelKind::Ras,
+        "kOmega2006",
+        &["betaStar", "beta0", "gamma", "alphaK", "alphaOmega", "sigmaDo", "Clim"],
+    ),
+    (
+        JsonModelKind::Ras,
+        "kOmegaSST",
+        &[
+            "sigmaK1", "sigmaOmega1", "gamma1", "sigmaK2", "sigmaOmega2", "beta2", "gamma2",
+            "betaStar", "a1", "b1", "c1",
+        ],
+    ),
+    (
+        JsonModelKind::Ras,
+        "kOmegaSSTSAS",
+        &[
+            "sigmaK1", "sigmaOmega1", "gamma1", "sigmaK2", "sigmaOmega2", "beta2", "gamma2",
+            "betaStar", "a1", "b1", "c1", "zeta2", "sigmaPhi", "C", "Cs",
+        ],
+    ),
+    (
+        JsonModelKind::Ras,
+        "kOmegaSSTLM",
+        &[
+            "sigmaK1", "sigmaOmega1", "gamma1", "sigmaK2", "sigmaOmega2", "beta2", "gamma2",
+            "betaStar", "a1", "b1", "c1", "ca1", "ca2", "ce1", "ce2", "cThetat", "s1", "sigmaf",
+            "sigmaThetat", "gammaMin", "gammaMax", "ReThetatMin",
+        ],
+    ),
+    (
+        JsonModelKind::Ras,
+        "kOmegaSSTGamma",
+        &[
+            "sigmaK1", "sigmaOmega1", "gamma1", "sigmaK2", "sigmaOmega2", "beta2", "gamma2",
+            "betaStar", "a1", "b1", "c1", "Flength", "ce2", "ca2", "sigmaGamma", "CTU1", "CTU2",
+            "CTU3", "CPG1", "CPG2", "CPG3", "CPG1lim", "CPG2lim", "ReThetacLim", "Ck", "Csep",
+            "gammaMin", "gammaMax",
+        ],
+    ),
+    (
+        JsonModelKind::Ras,
+        "SpalartAllmaras",
+        &[
+            "Cb1", "Cb2", "Cv1", "Cv2", "Cv3", "Cw2", "Cw3", "Ct3", "Ct4", "Cn1", "sigmaNut",
+            "rlim",
+        ],
+    ),
+    (JsonModelKind::Les, "Smagorinsky", &["Cs"]),
+    (JsonModelKind::Les, "WALE", &["Cw"]),
+    (JsonModelKind::Les, "Deardorff", &["Ck", "Cd"]),
+    (JsonModelKind::Les, "Vreman", &["Cv"]),
+    (JsonModelKind::Les, "Sigma", &["Csigma"]),
+    (JsonModelKind::Les, "kEqn", &["Ck", "Ce"]),
+];
+
+/// The [`JSON_COEFF_KEYS`] row `name` selects under `kind`, with the canonical
+/// name: an alias of a registry (`KEpsilon`, `smagorinsky`) takes the row of
+/// the model it selects. `None` for `laminar`, a hybrid (whose `DES { }` block
+/// is the dictionary format's) and a name outside the registries.
+pub(crate) fn json_coeff_keys(
+    kind: JsonModelKind,
+    name: &str,
+) -> Option<(&'static str, &'static [&'static str])> {
+    fn same<M: PartialEq>(table: &[(&str, M)], a: &str, b: &str) -> bool {
+        let of = |n: &str| table.iter().find(|(s, _)| *s == n).map(|(_, m)| m);
+        of(a).is_some() && of(a) == of(b)
+    }
+    JSON_COEFF_KEYS
+        .iter()
+        .find(|(k, canonical, _)| {
+            *k == kind
+                && match kind {
+                    JsonModelKind::Ras => same(REGISTRY, name, canonical),
+                    JsonModelKind::Les => same(LES_REGISTRY, name, canonical),
+                }
+        })
+        .map(|(_, canonical, keys)| (*canonical, *keys))
 }
 
 /// [`build_coupled`]'s `kOmegaSSTSAS` model before it is boxed, so a test can
@@ -2517,14 +2660,7 @@ pub fn build_coupled<'m>(
         }
 
         RasModel::KOmega => {
-            let d = KOmegaCoeffs::default();
-            let coeffs = KOmegaCoeffs {
-                beta_star: model_coeff(cc, "betaStar", d.beta_star),
-                beta: model_coeff(cc, "beta", d.beta),
-                gamma: model_coeff(cc, "gamma", d.gamma),
-                alpha_k: model_coeff(cc, "alphaK", d.alpha_k),
-                alpha_omega: model_coeff(cc, "alphaOmega", d.alpha_omega),
-            };
+            let coeffs = k_omega_coeffs(cc);
             let mut model =
                 KOmega::new(gpu, hm, mesh, coeffs, cc.turb, wall, wall_faces, roughness)?;
             if !selection.active {
@@ -5326,6 +5462,513 @@ mod tests {
                 "RAS { model buoyantKEpsilon; buoyantKEpsilonCoeffs { C1 1.6; } }",
             ));
             assert_eq!(c, KEpsilonCoeffs { c1: 1.6, ..KEpsilonCoeffs::default() });
+        }
+    }
+
+    /// T-C1, T-C4 and T-C6 (T20-TRB-06b, SPEC-LIT §165.4): the coefficients a
+    /// JSONC case states reach the fields the dictionary route fills.
+    mod json_coeffs {
+        use super::*;
+        use crate::field::{BcKind, GpuScalarField};
+        use crate::field_setup::{NutRoughness, WallFaces};
+        use crate::io::case_json::read_case_jsonc_str;
+        use crate::mesh::{GpuMesh, PatchKind};
+        use crate::models::coupled::ThermalCtx;
+        use crate::models::sas::fixture::{decay_controls, Flow};
+        use crate::momentum::BuoyancyForm;
+
+        const BETA: Scalar = 0.125;
+        const G: Vec3 = Vec3 { x: 0.0, y: -8.0, z: 0.0 };
+
+        /// Each key's default, from the readers' own `Default`s. `C3Buoyancy`
+        /// has none that can be written: absent means Henkes.
+        fn defaults(model: &str) -> Vec<(&'static str, Scalar)> {
+            let sst = || {
+                let d = KOmegaSstCoeffs::default();
+                vec![
+                    ("sigmaK1", d.sigma_k1), ("sigmaOmega1", d.sigma_w1), ("gamma1", d.gamma_1),
+                    ("sigmaK2", d.sigma_k2), ("sigmaOmega2", d.sigma_w2), ("beta2", d.beta_2),
+                    ("gamma2", d.gamma_2), ("betaStar", d.beta_star), ("a1", d.a1), ("b1", d.b1),
+                    ("c1", d.c1),
+                ]
+            };
+            let les = LesCoeffs::default();
+            match model {
+                "kEpsilon" | "buoyantKEpsilon" | "LaunderSharmaKE" => {
+                    let d = KEpsilonCoeffs::default();
+                    let mut v = vec![
+                        ("C1", d.c1), ("C2", d.c2), ("sigmak", d.sigmak), ("sigmaEps", d.sigma_eps),
+                    ];
+                    if model != "LaunderSharmaKE" {
+                        v.push(("C3", d.c3));
+                    }
+                    if model == "kEpsilon" {
+                        v.push(("Cmu", d.cmu));
+                    }
+                    v
+                }
+                "realizableKE" => {
+                    let d = RealizableKeCoeffs::default();
+                    vec![("A0", d.a0), ("C2", d.c2), ("sigmak", d.sigmak), ("sigmaEps", d.sigma_eps)]
+                }
+                "RNGkEpsilon" => {
+                    let d = RngKeCoeffs::default();
+                    vec![
+                        ("C1", d.c1), ("C2", d.c2), ("C3", d.c3), ("alphak", d.alpha_k),
+                        ("alphaEps", d.alpha_eps), ("eta0", d.eta0), ("beta", d.beta),
+                    ]
+                }
+                "kOmega" => {
+                    let d = KOmegaCoeffs::default();
+                    vec![
+                        ("betaStar", d.beta_star), ("beta", d.beta), ("gamma", d.gamma),
+                        ("alphaK", d.alpha_k), ("alphaOmega", d.alpha_omega),
+                    ]
+                }
+                "kOmega2006" => {
+                    let d = KOmega2006Coeffs::default();
+                    vec![
+                        ("betaStar", d.beta_star), ("beta0", d.beta_0), ("gamma", d.gamma),
+                        ("alphaK", d.sigma_k), ("alphaOmega", d.sigma_w), ("sigmaDo", d.sigma_do),
+                        ("Clim", d.c_lim),
+                    ]
+                }
+                "kOmegaSST" => sst(),
+                "kOmegaSSTSAS" => {
+                    let d = SasCoeffs::default();
+                    let own = [("zeta2", d.zeta2), ("sigmaPhi", d.sigma_phi), ("C", d.c), ("Cs", d.cs)];
+                    sst().into_iter().chain(own).collect()
+                }
+                "kOmegaSSTLM" => {
+                    let d = LmCoeffs::default();
+                    let own = [
+                        ("ca1", d.ca1), ("ca2", d.ca2), ("ce1", d.ce1), ("ce2", d.ce2), ("cThetat", d.ctt),
+                        ("s1", d.s1), ("sigmaf", d.sigma_f), ("sigmaThetat", d.sigma_tt),
+                        ("gammaMin", d.gamma_min), ("gammaMax", d.gamma_max),
+                        ("ReThetatMin", d.re_thetat_min),
+                    ];
+                    sst().into_iter().chain(own).collect()
+                }
+                "kOmegaSSTGamma" => {
+                    let d = GammaCoeffs::default();
+                    let own = [
+                        ("Flength", d.f_length), ("ce2", d.ce2), ("ca2", d.ca2),
+                        ("sigmaGamma", d.sigma_gamma), ("CTU1", d.c_tu1), ("CTU2", d.c_tu2),
+                        ("CTU3", d.c_tu3), ("CPG1", d.c_pg1), ("CPG2", d.c_pg2), ("CPG3", d.c_pg3),
+                        ("CPG1lim", d.c_pg1_lim), ("CPG2lim", d.c_pg2_lim),
+                        ("ReThetacLim", d.re_thetac_lim), ("Ck", d.c_k), ("Csep", d.c_sep),
+                        ("gammaMin", d.gamma_min), ("gammaMax", d.gamma_max),
+                    ];
+                    sst().into_iter().chain(own).collect()
+                }
+                "SpalartAllmaras" => {
+                    let d = SaCoeffs::default();
+                    vec![
+                        ("Cb1", d.cb1), ("Cb2", d.cb2), ("Cv1", d.cv1), ("Cv2", d.cv2), ("Cv3", d.cv3),
+                        ("Cw2", d.cw2), ("Cw3", d.cw3), ("Ct3", d.ct3), ("Ct4", d.ct4), ("Cn1", d.cn1),
+                        ("sigmaNut", d.sigma), ("rlim", d.rlim),
+                    ]
+                }
+                "Smagorinsky" => vec![("Cs", les.cs)],
+                "WALE" => vec![("Cw", les.cw)],
+                "Deardorff" => vec![("Ck", les.cd), ("Cd", les.cd)],
+                "Vreman" => vec![("Cv", les.cv)],
+                "Sigma" => vec![("Csigma", les.csigma)],
+                "kEqn" => vec![("Ck", les.ck), ("Ce", les.ce)],
+                other => panic!("no defaults for {other}"),
+            }
+        }
+
+        /// What a JSONC case of this model with these coefficients lowers to,
+        /// gravity and §121.6's form on when `buoyant`.
+        fn json_controls(
+            kind: JsonModelKind,
+            model: &str,
+            coeffs: &[(&str, f64)],
+            buoyant: bool,
+        ) -> Result<CaseControls> {
+            let kind = if kind == JsonModelKind::Les { "LES" } else { "RAS" };
+            let coeffs: Vec<String> = coeffs.iter().map(|(k, v)| format!("\"{k}\": {v}")).collect();
+            let g = if buoyant { G.y } else { 0.0 };
+            let text = format!(
+                r#"{{
+                    "name": "coeffs",
+                    "mesh": {{
+                        "kind": "cartesian", "bounds": {{ "min": [0,0,0], "max": [1,1,1] }}, "cells": [4,4,4],
+                        "boundaries": {{ "xmin": "xa", "xmax": "xb", "ymin": "ya", "ymax": "yb", "zmin": "za", "zmax": "zb" }}
+                    }},
+                    "physics": {{
+                        "gravity": [0, {g}, 0],
+                        "fluid": {{ "nu": 1e-3, "Pr": 0.71, "Prt": 0.85, "TRef": 300, "beta": {BETA} }},
+                        "buoyancy": "boussinesq"
+                    }},
+                    "turbulence": {{
+                        "kind": "{kind}", "model": "{model}", "wallFunctions": {{ "kappa": 0.41, "E": 9.8 }},
+                        "coeffs": {{ {} }}
+                    }},
+                    "patches": [ {{ "match": ".*", "kind": "wall" }} ],
+                    "initial": {{ "U": [0,0,0], "p": 0.0, "nut": 0.0 }},
+                    "numerics": {{
+                        "algorithm": {{ "kind": "PIMPLE" }}, "ddt": "Euler", "div": {{ "default": "Gauss upwind" }},
+                        "grad": "Gauss linear", "laplacian": {{ "snGrad": "corrected", "nonOrthogonalCorrectors": 0 }},
+                        "solvers": []
+                    }},
+                    "run": {{ "endTime": 1.0, "deltaT": 0.1 }}
+                }}"#,
+                coeffs.join(", ")
+            );
+            Ok(read_case_jsonc_str(&text, "coeffs.jsonc")?.lower()?.to_case_controls())
+        }
+
+        /// The models that carry §17's `G_b`: these run with gravity.
+        fn carries_g_b(model: &str) -> bool {
+            matches!(
+                model,
+                "kEpsilon" | "buoyantKEpsilon" | "LaunderSharmaKE" | "RNGkEpsilon" | "kOmega" | "kOmegaSST"
+                    | "kOmegaSSTSAS"
+            )
+        }
+
+        /// Every coefficient the dictionary route reads for `model`, through
+        /// the readers `build_coupled` calls.
+        fn dictionary_view(cc: &CaseControls, model: &str) -> Result<String> {
+            let sel = select_turbulence_model(cc)?;
+            let mut v = match model {
+                "kEpsilon" | "buoyantKEpsilon" | "LaunderSharmaKE" => format!("{:?}", k_epsilon_coeffs(cc)),
+                "realizableKE" => format!("{:?}", realizable_ke_coeffs(cc)?),
+                "RNGkEpsilon" => format!("{:?}", rng_ke_coeffs(cc)?),
+                "kOmega" => format!("{:?}", k_omega_coeffs(cc)),
+                "kOmega2006" => format!("{:?}", k_omega_2006_coeffs(cc)?),
+                "kOmegaSST" => format!("{:?}", k_omega_sst_coeffs(cc)),
+                "kOmegaSSTSAS" => format!("{:?} {:?}", k_omega_sst_coeffs(cc), sas_coeffs(cc)?),
+                "kOmegaSSTLM" => {
+                    format!("{:?} {:?}", k_omega_sst_coeffs(cc), sel.transition.expect("LM record").coeffs)
+                }
+                "kOmegaSSTGamma" => {
+                    let own = sel.gamma_transition.expect("gamma record").coeffs;
+                    format!("{:?} {own:?}", k_omega_sst_coeffs(cc))
+                }
+                "SpalartAllmaras" => format!("{:?}", sa_coeffs(cc)?),
+                _ => format!("{:?}", sel.les.expect("LES record").coeffs),
+            };
+            v.push_str(&format!(" {:?}", buoyancy_settings(cc)));
+            Ok(v)
+        }
+
+        /// T-C1: a key stated in JSONC changes what the dictionary route
+        /// reads, and to exactly what the same key written in a
+        /// `momentumTransport` file gives. Every key of the table; and under
+        /// every alias of a row's model, that row's first key.
+        #[test]
+        fn every_json_coefficient_reaches_the_dictionary_field() {
+            let ras = REGISTRY.iter().map(|(n, _)| (JsonModelKind::Ras, *n));
+            let les = LES_REGISTRY.iter().map(|(n, _)| (JsonModelKind::Les, *n));
+            let spellings: Vec<_> = ras.chain(les).collect();
+            let (mut total, mut aliases) = (0, Vec::new());
+            for &(kind, model, keys) in JSON_COEFF_KEYS {
+                let g = carries_g_b(model);
+                let plain = json_controls(kind, model, &[], g).unwrap_or_else(|e| panic!("{model}: {e}"));
+                let base = dictionary_view(&plain, model).unwrap_or_else(|e| panic!("{model}: {e}"));
+                let defs = defaults(model);
+                for &key in keys {
+                    let v = match defs.iter().find(|(k, _)| *k == key) {
+                        Some((_, d)) if *d != 0.0 => 1.25 * f64::from(*d) + 0.01,
+                        _ => 0.37,
+                    };
+                    let cc = json_controls(kind, model, &[(key, v)], g)
+                        .unwrap_or_else(|e| panic!("{model} {key} = {v}: {e}"));
+                    let got = dictionary_view(&cc, model).unwrap_or_else(|e| panic!("{model} {key}: {e}"));
+                    assert_ne!(got, base, "{model} {key} = {v} reaches nothing (SPEC-LIT 13.4.1)");
+                    let hand = match (kind, model) {
+                        (JsonModelKind::Les, _) => {
+                            format!("simulationType LES; LES {{ model {model}; {model}Coeffs {{ {key} {v}; }} }}")
+                        }
+                        (_, "SpalartAllmaras" | "kOmegaSSTLM" | "kOmegaSSTGamma") => {
+                            format!("simulationType RAS; RAS {{ model {model}; {key} {v}; }}")
+                        }
+                        _ => format!("simulationType RAS; RAS {{ model {model}; {model}Coeffs {{ {key} {v}; }} }}"),
+                    };
+                    let mut dict = case(&hand);
+                    (dict.buoyancy, dict.turb) = (cc.buoyancy, cc.turb);
+                    let want = dictionary_view(&dict, model).unwrap_or_else(|e| panic!("{hand}: {e}"));
+                    assert_eq!(got, want, "{model} {key} = {v}");
+                }
+                for &(k, alias) in &spellings {
+                    if k != kind || alias == model || json_coeff_keys(k, alias).map(|r| r.0) != Some(model) {
+                        continue;
+                    }
+                    let view = |name: &str| {
+                        let cc = json_controls(kind, name, &[(keys[0], 0.37)], g)?;
+                        dictionary_view(&cc, model)
+                    };
+                    let got = view(alias).unwrap_or_else(|e| panic!("{alias} {}: {e}", keys[0]));
+                    assert_eq!(got, view(model).expect("the canonical name"), "{alias} {}", keys[0]);
+                    assert_ne!(got, base, "{alias} {} reaches nothing (SPEC-LIT 13.4.1)", keys[0]);
+                    aliases.push(alias);
+                }
+                println!("T-C1 {model}: {} keys", keys.len());
+                total += keys.len();
+            }
+            assert!(!aliases.is_empty());
+            println!("T-C1: {} aliases {aliases:?}", aliases.len());
+            println!("T-C1: {total} keys in {} rows", JSON_COEFF_KEYS.len());
+        }
+
+        /// A sheared 8x8x1 box over a wall, `empty` in z, and the state a run
+        /// on it starts from. The velocity is not solenoidal, so the Favre
+        /// dilatation terms act. `deep` makes it 8x8x4 with plain z patches and
+        /// `w = 0.5 z`: Sigma's `nu_t` is zero in any two-dimensional flow.
+        struct Box2 {
+            hm: HostMesh,
+            mesh: GpuMesh,
+            flow: Flow,
+            t: GpuScalarField,
+        }
+        impl Box2 {
+            fn new(gpu: &Gpu, deep: bool) -> Result<Self> {
+                use crate::blockgen::{build_mesh, BlockSpec, GradedAxis};
+                let ax = |n: usize| GradedAxis { lo: 0.0, hi: 1.0, n, expansion: 1.0, two_sided: false };
+                let ends = if deep { "patch" } else { "empty" };
+                let hm = build_mesh(&BlockSpec {
+                    x: ax(8),
+                    y: ax(8),
+                    z: ax(if deep { 4 } else { 1 }),
+                    patch_type: ["patch", "patch", "wall", "patch", ends, ends].map(String::from),
+                    ..Default::default()
+                })?;
+                let mesh = GpuMesh::upload(gpu, &hm)?;
+                let u = |p: Vec3| {
+                    let pi = std::f64::consts::PI as Scalar;
+                    let w = if deep { 0.5 * p.z } else { 0.0 };
+                    Vec3::new(4.0 * p.y * (1.0 + 0.2 * p.x), 0.3 * (pi * p.x).sin(), w)
+                };
+                let flow = Flow::new(gpu, &hm, &mesh, &u)?;
+                let mut t = GpuScalarField::zeros(gpu, &mesh, "T")?;
+                fix(gpu, &hm, &mut t, |p| 300.0 - 2.0 * p.y)?;
+                Ok(Self { hm, mesh, flow, t })
+            }
+        }
+
+        /// `at` in the cells, and as `fixedValue` on every face but `empty`'s.
+        fn fix(gpu: &Gpu, hm: &HostMesh, f: &mut GpuScalarField, at: fn(Vec3) -> Scalar) -> Result<()> {
+            let b: Vec<Scalar> = hm.b_cf.iter().map(|&p| at(p)).collect();
+            let kind = |&k: &Label| {
+                (if k == PatchKind::Empty as Label { BcKind::Empty } else { BcKind::FixedValue }) as Label
+            };
+            gpu.write(&mut f.f, &hm.c[..hm.n_cells].iter().map(|&p| at(p)).collect::<Vec<_>>())?;
+            gpu.write(&mut f.bf, &b)?;
+            gpu.write(&mut f.ref_value, &b)?;
+            gpu.write(&mut f.fr, &vec![1.0 as Scalar; b.len()])?;
+            gpu.write(&mut f.bc_kind, &hm.b_kind.iter().map(kind).collect::<Vec<_>>())
+        }
+
+        /// Three corrections of `m` from the fixture's state; every field it
+        /// owns, cells and boundary faces, `nut` last.
+        fn drive(
+            gpu: &Gpu,
+            b: &Box2,
+            m: &mut dyn CoupledTurbulence,
+            buoyant: bool,
+        ) -> Result<Vec<(&'static str, Vec<Scalar>)>> {
+            for (name, f) in m.output_fields_mut() {
+                let at: fn(Vec3) -> Scalar = match name {
+                    "k" => |p| 0.01 * (1.0 + p.y),
+                    "epsilon" => |p| 0.002 * (1.0 + p.x),
+                    "omega" => |p| 2.0 * (1.0 + p.y * p.y),
+                    "nuTilda" => |p| 1e-4 * (1.0 + p.y),
+                    "gamma" => |p| 0.4 + 0.3 * p.y,
+                    "ReThetat" => |p| 200.0 * (1.0 + 0.3 * p.x),
+                    "nut" => continue,
+                    other => panic!("no initial state for {other}"),
+                };
+                fix(gpu, &b.hm, f, at)?;
+            }
+            let thermal =
+                ThermalCtx { t: &b.t, g: G, prt: 0.85, form: BuoyancyForm::Boussinesq { beta: BETA } };
+            m.initialise(gpu, &b.flow.state())?;
+            for _ in 0..3 {
+                m.correct(gpu, &b.flow.state(), buoyant.then_some(&thermal))?;
+            }
+            gpu.sync()?;
+            let mut out = Vec::new();
+            for (name, f) in m.output_fields() {
+                let mut v = gpu.download(&f.f)?;
+                v.extend(gpu.download(&f.bf)?);
+                assert!(v.iter().all(|x| x.is_finite()), "{}: {name}", m.name());
+                out.push((name, v));
+            }
+            out.sort_by_key(|(n, _)| *n == "nut");
+            Ok(out)
+        }
+
+        /// T-C4: on the device, every coefficient stated at its default is the
+        /// run that states none, bit for bit; one key per model moves `nu_t`;
+        /// and what each other key does on this fixture is printed.
+        #[test]
+        fn json_coefficients_on_the_device() -> Result<()> {
+            let Some(gpu) = gpu() else {
+                return Ok(());
+            };
+            let boxes = [Box2::new(&gpu, false)?, Box2::new(&gpu, true)?];
+            let controls = |kind, model: &str, coeffs: &[(&str, f64)], g| -> Result<CaseControls> {
+                let mut cc = json_controls(kind, model, coeffs, g)?;
+                cc.turb = decay_controls(if kind == JsonModelKind::Les { 1e-3 } else { 1e-2 });
+                Ok(cc)
+            };
+            let bits = |r: &[(&str, Vec<Scalar>)]| -> Vec<(String, Vec<_>)> {
+                r.iter().map(|(n, v)| (n.to_string(), v.iter().map(|x| x.to_bits()).collect())).collect()
+            };
+            for &(kind, model, keys) in JSON_COEFF_KEYS {
+                let g = carries_g_b(model);
+                let b = &boxes[usize::from(model == "Sigma")];
+                let none = WallFaces::none(b.hm.n_boundary_faces);
+                let smooth = NutRoughness::none(b.hm.n_boundary_faces);
+                let run = |coeffs: &[(&str, f64)]| {
+                    let cc = controls(kind, model, coeffs, g)?;
+                    let sel = select_turbulence_model(&cc)?;
+                    let mut m = build_coupled(&gpu, &b.hm, &b.mesh, &cc, &sel, &none, &smooth)?;
+                    assert_eq!(m.name(), model);
+                    drive(&gpu, b, m.as_mut(), g)
+                };
+                let base = run(&[])?;
+                // Deardorff's two names are one coefficient (RC5).
+                let sets: Vec<Vec<(&str, f64)>> = {
+                    let all: Vec<_> =
+                        defaults(model).iter().map(|(k, d)| (*k, format!("{d}").parse().expect("f64"))).collect();
+                    if model == "Deardorff" { all.iter().map(|&x| vec![x]).collect() } else { vec![all] }
+                };
+                for set in &sets {
+                    assert_eq!(bits(&run(set)?), bits(&base), "{model}: {set:?} are the defaults");
+                }
+                println!("T-C4 (a) {model}: {} fields bit for bit at the stated defaults", base.len());
+
+                let listed = match model {
+                    "buoyantKEpsilon" => "C3Buoyancy",
+                    "kEpsilon" | "LaunderSharmaKE" | "realizableKE" | "RNGkEpsilon" => "C2",
+                    "kOmega" => "beta",
+                    "kOmega2006" => "beta0",
+                    "kOmegaSSTSAS" => "zeta2",
+                    "kOmegaSST" | "kOmegaSSTLM" | "kOmegaSSTGamma" => "betaStar",
+                    "SpalartAllmaras" => "Cb1",
+                    "kEqn" => "Ce",
+                    _ => keys[0],
+                };
+                assert!(keys.contains(&listed));
+                if model == "kOmegaSSTSAS" {
+                    let cc = controls(kind, model, &[], g)?;
+                    let sst = build_k_omega_sst_sas(&gpu, &b.hm, &b.mesh, &cc, &none, &smooth)?;
+                    let mut m = CoupledKOmegaSst::new(sst, buoyancy_settings(&cc));
+                    drive(&gpu, b, &mut m, g)?;
+                    let q = gpu.download(m.model().sas().expect("attached").q())?;
+                    println!("T-C4 {model}: Q_SAS > 0 in {} of {} cells", q.iter().filter(|q| **q > 0.0).count(), q.len());
+                }
+                for &key in keys {
+                    let v = match defaults(model).iter().find(|(k, _)| *k == key) {
+                        Some((_, d)) if *d != 0.0 => 1.25 * f64::from(*d),
+                        Some(_) => 0.37,
+                        None => 1.0,
+                    };
+                    let got = run(&[(key, v)])?;
+                    let n = b.hm.n_cells;
+                    let dnut = got[got.len() - 1].1[..n]
+                        .iter()
+                        .zip(&base[base.len() - 1].1[..n])
+                        .map(|(x, y)| f64::from((x - y).abs()))
+                        .fold(0.0, f64::max);
+                    let moved: Vec<&str> =
+                        got.iter().zip(&base).filter(|(x, y)| x.1 != y.1).map(|(x, _)| x.0).collect();
+                    let what = if moved.is_empty() { "not moved on this fixture".to_string() } else {
+                        format!("moved ({})", moved.join(", "))
+                    };
+                    let class = if key == listed { "(b)" } else { "(c)" };
+                    println!("T-C4 {class} {model} {key} = {v}: {what}, max |d nut| {dnut:.3e}");
+                    assert!(key != listed || dnut > 0.0, "{model} {key} = {v} did not move nu_t");
+                }
+            }
+            Ok(())
+        }
+
+        /// T-C6: each row is its reader's keys and nothing else, but for the
+        /// five classes SPEC-LIT §165.4 leaves out.
+        #[test]
+        fn json_coeff_keys_follow_the_readers() {
+            const KE: &[&str] = &["Cmu", "C1", "C2", "C3", "sigmak", "sigmaEps"];
+            const KW: &[&str] = &["betaStar", "beta", "gamma", "alphaK", "alphaOmega"];
+            const SST: &[&str] = &[
+                "sigmaK1", "sigmaOmega1", "beta1", "gamma1", "sigmaK2", "sigmaOmega2", "beta2", "gamma2",
+                "betaStar", "a1", "b1", "c1",
+            ];
+            const CONTROLS: &[&str] = &["nutMaxCoeff", "kMin", "nReThetaSweeps"];
+            const WORDS: &[&str] = &["variant", "model", "turbulence", "printCoeffs"];
+            // Read by the dictionary reader, with no term in the model.
+            let no_term = |model: &str| -> &[&str] {
+                match model {
+                    "LaunderSharmaKE" => &["C3"],
+                    "kOmega" | "kOmegaSST" | "kOmegaSSTSAS" => &["C3Buoyancy"],
+                    _ => &[],
+                }
+            };
+            type Row = (&'static [&'static str], &'static [(&'static str, &'static str)]);
+            for &(kind, model, keys) in JSON_COEFF_KEYS {
+                let (read, inert): Row = match model {
+                    "kEpsilon" | "buoyantKEpsilon" | "LaunderSharmaKE" => (KE, &[]),
+                    "realizableKE" => (REALIZABLE_KE_KEYS, REALIZABLE_KE_INERT),
+                    "RNGkEpsilon" => (RNG_KE_KEYS, RNG_KE_INERT),
+                    "kOmega" => (KW, &[]),
+                    "kOmega2006" => (KOMEGA_2006_KEYS, KOMEGA_2006_INERT),
+                    "kOmegaSST" => (SST, &[]),
+                    "kOmegaSSTSAS" => (SAS_KEYS, SAS_INERT),
+                    "kOmegaSSTLM" => (LM_KEYS, LM_INERT),
+                    "kOmegaSSTGamma" => (GAMMA_KEYS, GAMMA_INERT),
+                    "SpalartAllmaras" => (SA_KEYS, SA_INERT),
+                    "Smagorinsky" => (&["Cs"], &[]),
+                    "WALE" => (&["Cw"], &[]),
+                    "Deardorff" => (&["Ck", "Cd"], &[]),
+                    "Vreman" => (&["Cv"], VREMAN_FOREIGN),
+                    "Sigma" => (&["Csigma"], SIGMA_FOREIGN),
+                    "kEqn" => (&["Ck", "Ce"], KEQN_FOREIGN),
+                    other => panic!("no reader for {other}"),
+                };
+                // `buoyancy_settings` reads `C3Buoyancy` for every model with G_b.
+                let read: Vec<&str> =
+                    read.iter().copied().chain(carries_g_b(model).then_some("C3Buoyancy")).collect();
+                for key in keys {
+                    assert!(read.contains(key), "{model}: nobody reads {key}");
+                    assert!(inert.iter().all(|(k, _)| k != key), "{model} refuses {key}");
+                }
+                let left: Vec<&str> = read.iter().copied().filter(|k| !keys.contains(k)).collect();
+                for key in &left {
+                    assert!(
+                        WALL_SHARED_KEYS.contains(key)
+                            || CONTROLS.contains(key)
+                            || WORDS.contains(key)
+                            || no_term(model).contains(key),
+                        "{model}: {key} is read and is not in the row"
+                    );
+                }
+                assert!(no_term(model).iter().all(|k| left.contains(k)), "{model}: {:?}", no_term(model));
+                let mut want: Vec<&str> = defaults(model).iter().map(|(k, _)| *k).collect();
+                want.extend(keys.contains(&"C3Buoyancy").then_some("C3Buoyancy"));
+                want.sort_unstable();
+                let mut have = keys.to_vec();
+                have.sort_unstable();
+                assert_eq!(have, want, "{model}: this module's defaults");
+                assert_eq!(json_coeff_keys(kind, model), Some((model, keys)));
+                println!("T-C6 {model}: {} keys, left out {left:?}", keys.len());
+            }
+            // Every registry spelling but laminar's has a row, its model's.
+            for (name, m) in REGISTRY {
+                let row = json_coeff_keys(JsonModelKind::Ras, name).map(|(c, _)| c);
+                assert_eq!(row, (*m != RasModel::Laminar).then_some(m.name()), "{name}");
+            }
+            for (name, _) in LES_REGISTRY {
+                assert!(json_coeff_keys(JsonModelKind::Les, name).is_some(), "{name}");
+            }
+            for (name, _, _) in HYBRID_REGISTRY {
+                for kind in [JsonModelKind::Ras, JsonModelKind::Les] {
+                    assert_eq!(json_coeff_keys(kind, name), None, "{name}");
+                }
+            }
         }
     }
 

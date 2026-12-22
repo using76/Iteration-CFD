@@ -1771,6 +1771,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `gradSchemes`, `snGradSchemes`, `laplacianSchemes`, `interpolationSchemes` | `GRAD_AVAILABLE` (Gauss linear, leastSquares, cell/faceLimited with Barth–Jespersen or Venkatakrishnan); `SNGRAD_AVAILABLE` (corrected, skewCorrected, uncorrected, limited <α>); `Gauss linear <snGrad>`; `linear` | `orthogonal` → uncorrected; bare `cellLimited` = Barth–Jespersen (DESIGN) | `GRAD_KNOWN_UNIMPLEMENTED`, `SNGRAD_KNOWN_UNIMPLEMENTED`, a non-`linear` laplacian interpolation, anything else | `Gauss linear`; `corrected`; `linear` | `io::schemes::tests::{grad_schemes_parse, sn_grad_schemes_parse, laplacian_yields_its_sn_grad_half, interpolation_is_read_rather_than_discarded}` |
 | `momentumTransport/simulationType`, `RAS/model`, `LES/model`, `DES/model`, `delta` (`src/models/registry.rs`) | `laminar`, `RAS`, `LES`, `DES`/`DDES`/`IDDES`; the models of `REGISTRY`, `HYBRID_REGISTRY`, `LES_REGISTRY`; the deltas of `DELTA_NAMES` and `HYBRID_DELTA_NAMES` | `RASModel`; case variants of every model name (`KEpsilon`, `RNGKEpsilon`, `KOmegaSST`, `SpalartAllmarras`, `smagorinsky`, `Wale`) | `kEpsilonPhitF`, `v2f`, `LRR`, `SSG` (each with its reason; `kOmegaSSTSAS` left this list for `REGISTRY` on 2026-12-22, §164); `FSAS` under `kOmegaSSTSAS` (§164.3); `kEqn`, `dynamicKEqn`, `dynamicLagrangian`, `DeardorffDiffStress`, `Vreman`; an LES model under `RAS`, a hybrid model whose `simulationType` disagrees, a stray `LES {}`/`RAS {}` block; a delta not in the list; anything else | laminar (`nu_t = 0`) | `models::registry::tests` (seventy-five); every driver's `RAS/model` knob |
 | `RAS/model buoyantKEpsilon`, and `Cmu`, `C1`, `C2`, `C3`, `sigmak`, `sigmaEps` in `buoyantKEpsilonCoeffs` or `RAS` (`src/models/registry.rs`, `k_epsilon_coeffs`; T20-TRB-06a, §165.1) | the name in a case with gravity, in `ofgpu-buoyant`, `ofgpu-lowmach` and `ofgpu-plume`; the six numbers as under `kEpsilon` | — | the name in a case without gravity (R1), under `-rigidBody` and in every other driver | R1: kEpsilon, which is what is built, under its own name | `models::registry::tests::buoyant_ke` (the identity, R1, `C1` read; `C2` on k and epsilon); `ofgpu-plume`'s `buoyant_k_epsilon_is_k_epsilon_with_gravity_and_refused_without_it` |
+| JSONC `physics.turbulence.coeffs` (`src/io/case_json.rs`, `lower_turbulence_coeffs`; the keys per model are `src/models/registry.rs`, `JSON_COEFF_KEYS`; T20-TRB-06b, §165.4) | finite numbers under the keys of the model's row in §165.4's table, for every RAS and LES model; lowered to where the dictionary route reads each | the registries' aliases of a model name; `Cd` for Deardorff's `Ck` | coefficients under `laminar`, a hybrid or an unknown name (RC1); a key outside the row (RC2); `Cmu`, `beta1`, `kappa`, `E` (RC3; `Cmu` is taken under `kEpsilon`); a value that is not finite (RC4); `Ck` beside `Cd` (RC5) | nothing: not downgradable | `models::registry::tests::json_coeffs::every_json_coefficient_reaches_the_dictionary_field` (one §13.4.1 pair per key, on the struct the model is built from); `json_coefficients_on_the_device` (one pair per model, on `nu_t`); `io::case_json::tests::json_coefficient_refusals` |
 | `RAS/zeta2`, `sigmaPhi`, `C`, `Cs` under `kOmegaSSTSAS`, or in `kOmegaSSTSASCoeffs` (`src/models/registry.rs`, `sas_coeffs`; T20-TRB-05, §164.3) | finite numbers: `zeta2`, `C`, `Cs` `>= 0`, `sigmaPhi > 0` | — | anything outside those ranges; `FSAS` | not downgradable but for `FSAS`: the entry is not read | `models::registry::tests::every_sas_coefficient_reaches_the_source` (one §13.4.1 pair per key, on `Q_SAS`); `models::sas::tests::homogeneous_shear_reaches_the_closed_form_equilibrium` (c) (`Cs` on `nu_t`) |
 | `RAS/wallTreatment` (`src/io/case.rs`, `WallTreatment::from_name`) | `standard`, `spalding`, `rough`, `lowRe` (with `LaunderSharmaKE` only, §33; with `SpalartAllmaras` too since 2026-12-19, T20-TRB-02a, §56.7) | empty → standard | `rough` under LES; `lowRe` under any other model; anything else | standard | `io::case::tests` (§29, §33 rows); the wall-treatment knobs of the drivers that own one |
 | `boundaryField/<patch>/type` (`src/field.rs`, `BcKind::from_name`) | `IMPLEMENTED_BC_NAMES` | `noSlip` → fixedValue (zero); `freestream`, `freestreamVelocity` → mixed; `slip`, `symmetryPlane` → symmetry; `wedge` → the rotational self-couple of §119.2, on a patch the mesh types `wedge` only; `cyclicSlip`, `processor` → cyclic; `cyclicAMI` → cyclic, its two patches imprinted conformal as the polyMesh is read (§120.13); `freestreamPressure` → inletOutlet; `uniformFixedGradient` → fixedGradient; `uniformFixedValue`, `fixedProfile` → fixedValue, `uniformInletOutlet` → inletOutlet, `uniformTotalPressure` → totalPressure, each reading its Function1 entry (§120.1); `compressible::alphatJayatillekeWallFunction` → thermalWallFunction (announced once, §29.3) | `outletInlet` (the reverse switch — **was silent**, mapped to inletOutlet), `nutkAtmRoughWallFunction`, anything else; permanently, with a reason (§120): `coded*`, `#codeStream`, `cyclicACMI`, `cyclicRepeatAMI`, `nonConformal*`, `v2WallFunction`, `fWallFunction`, `wave*` (not `waveTransmissive`), `activeBaffleVelocity`, `activePressureForceBaffleVelocity` (§158.8) | calculated (a fixed value at the file's `value`) | `field_setup::tests::every_bc_name_round_trips_to_the_condition_it_names`; `field::tests::cyclic_ami_is_the_conformal_cyclic_its_imprint_makes`; `field_setup::tests::nutk_atm_rough_wall_function_is_an_error_naming_the_two`; `field::tests::every_catalogue_name_has_a_status`; `field::tests::the_permanent_refusals_name_their_reason` |
@@ -55646,6 +55647,10 @@ zmin patches: they are radial steps of one inlet. The REDUCED run is
 recorded and replayed — CHR-13's pattern (§133.12): a run changes DATA, not
 code.
 
+*(2026-12-22, T20-TRB-06b)* "kEpsilon only" is no longer so: `turbulence.coeffs`
+takes every model's coefficients, §165.4. kEpsilon's six lower to the same text
+as before.
+
 **(b) The step**, decided by recommendation. EDC's (134.10) mean rate at the
 step's opening state is each solved species' explicit source for the step,
 
@@ -71067,7 +71072,8 @@ G = nu_t P (the RAS core's production);  C_s,eq = C_k^{3/4} / C_e^{1/4}         
 
 No a-posteriori LES case (a decaying-HIT or Taylor-Green run) for either model; Vreman's per-direction
 `Delta_m`; a Sigma path through an SVD on the device; a subgrid buoyancy term; dynamic procedures
-(`dynamicKEqn`, `dynamicLagrangian`); a JSONC `coeffs` route for LES. The papers' own pages were not read
+(`dynamicKEqn`, `dynamicLagrangian`); a JSONC `coeffs` route for LES *(2026-12-22, T20-TRB-06b: built since,
+§165.4)*. The papers' own pages were not read
 (§162 header). For kEqn (§162.4-§162.5): an a-posteriori LES case; a subgrid `G_b`; a restart of `k` (no test
 reads one back); kEqn in any driver but
 `ofgpu-lowmach` and `ofgpu-buoyant`; `C_k` and `C_e` against the papers' own pages; the smoke runs above as
@@ -71547,7 +71553,8 @@ RAS { model kOmegaSSTSAS;  kOmegaSSTSASCoeffs { zeta2 3.51; sigmaPhi 0.666666666
 
 The four keys and SST's twelve are read from `kOmegaSSTSASCoeffs { }` or directly from `RAS`; an absent one keeps its
 default. The `0/` set is SST's: `k`, `omega`, `nut`. In JSONC, `turbulence.model` takes the name; the coefficients
-have no JSONC spelling yet.
+have no JSONC spelling yet. *(2026-12-22, T20-TRB-06b: they have one, `turbulence.coeffs`, §165.4: the four, and SST's
+but `beta1`.)*
 
 * **Drivers.** `ofgpu-lowmach` (dictionary and JSONC) and `ofgpu-buoyant`, through `build_coupled`, for SST's reason:
   the wall distance (§6.6). Every other driver refuses the name. `-rigidBody` refuses it with
@@ -71640,7 +71647,7 @@ unsteadiness.
 
 ---
 
-## 165. buoyantKEpsilon — k-epsilon with section 17's buoyancy production, by name (T20-TRB-06a, `src/models/registry.rs`)
+## 165. buoyantKEpsilon — k-epsilon with section 17's buoyancy production, by name; and JSONC coefficients for every model (T20-TRB-06, `src/models/registry.rs`, `src/io/case_json.rs`)
 
 *(2026-12-22.)* `buoyantKEpsilon` is §6.1's standard k-epsilon (Launder & Spalding 1974) with §17's buoyancy production
 `G_b` (Rodi 1987; Henkes, van der Vlugt & Hoogendoorn 1991). It adds no term, no coefficient and no kernel: it is what
@@ -71744,4 +71751,142 @@ is the name itself, in the case, in the `turbulence model` lines and in `ofgpu-l
 * The stable branch in the epsilon equation: off, and no case can switch it on.
 * A k-omega analogue of (165.1)-(165.4).
 * `ofgpu-plume` beyond the identity with `kEpsilon`.
-* JSONC `physics.turbulence.coeffs` under this name: still refused (§134.8).
+* JSONC `physics.turbulence.coeffs` under this name: still refused (§134.8). *(2026-12-22, T20-TRB-06b: accepted since,
+  §165.4.)*
+
+### 165.4 JSONC coefficients
+
+*(2026-12-22, T20-TRB-06b.)* `physics.turbulence.coeffs` states a model's coefficients by their dictionary names. Until
+this unit it was accepted under RAS `kEpsilon` only (§134.8). It is now accepted for every RAS and LES model the format
+can select whose coefficients the dictionary route reads:
+
+```jsonc
+"turbulence": { "kind": "RAS", "model": "kOmegaSST", "wallFunctions": { "kappa": 0.41, "E": 9.8 },
+                "coeffs": { "betaStar": 0.09, "a1": 0.31 } }
+```
+
+| kind | model | keys |
+|---|---|---|
+| RAS | `kEpsilon` | `Cmu` `C1` `C2` `C3` `sigmak` `sigmaEps` `C3Buoyancy` |
+| RAS | `buoyantKEpsilon` | `C1` `C2` `C3` `sigmak` `sigmaEps` `C3Buoyancy` |
+| RAS | `LaunderSharmaKE` | `C1` `C2` `sigmak` `sigmaEps` `C3Buoyancy` |
+| RAS | `realizableKE` | `A0` `C2` `sigmak` `sigmaEps` |
+| RAS | `RNGkEpsilon` | `C1` `C2` `C3` `alphak` `alphaEps` `eta0` `beta` `C3Buoyancy` |
+| RAS | `kOmega` | `betaStar` `beta` `gamma` `alphaK` `alphaOmega` |
+| RAS | `kOmega2006` | `betaStar` `beta0` `gamma` `alphaK` `alphaOmega` `sigmaDo` `Clim` |
+| RAS | `kOmegaSST` | `sigmaK1` `sigmaOmega1` `gamma1` `sigmaK2` `sigmaOmega2` `beta2` `gamma2` `betaStar` `a1` `b1` `c1` |
+| RAS | `kOmegaSSTSAS` | `kOmegaSST`'s, and `zeta2` `sigmaPhi` `C` `Cs` |
+| RAS | `kOmegaSSTLM` | `kOmegaSST`'s, and `ca1` `ca2` `ce1` `ce2` `cThetat` `s1` `sigmaf` `sigmaThetat` `gammaMin` `gammaMax` `ReThetatMin` |
+| RAS | `kOmegaSSTGamma` | `kOmegaSST`'s, and `Flength` `ce2` `ca2` `sigmaGamma` `CTU1` `CTU2` `CTU3` `CPG1` `CPG2` `CPG3` `CPG1lim` `CPG2lim` `ReThetacLim` `Ck` `Csep` `gammaMin` `gammaMax` |
+| RAS | `SpalartAllmaras` | `Cb1` `Cb2` `Cv1` `Cv2` `Cv3` `Cw2` `Cw3` `Ct3` `Ct4` `Cn1` `sigmaNut` `rlim` |
+| LES | `Smagorinsky`; `WALE`; `Vreman`; `Sigma` | `Cs`; `Cw`; `Cv`; `Csigma` |
+| LES | `Deardorff` | `Ck` or `Cd`, two names of one coefficient |
+| LES | `kEqn` | `Ck` `Ce` |
+
+A registry alias (`KEpsilon`, `smagorinsky`) takes the row of the model it selects.
+
+* **A row is its reader's keys, without five classes:** the constants the wall functions share (§15.6: `Cmu`, `beta1`,
+  `kappa`, `E`), which the dictionary route writes into the wall functions as well as the model and `coeffs` does not,
+  so stating one would give the model and its wall two values; the controls (`nutMaxCoeff`, `nReThetaSweeps`); the words
+  (`variant`, `model`, `turbulence`, `printCoeffs`); the keys the model refuses (§40.6); and the keys the reader takes
+  and the model has no term for, below. `kEpsilon`'s `Cmu` is the one exception. It predates the table and lowers as it
+  did, to the model alone.
+* **Read, with no term to act in.** `C3` under `LaunderSharmaKE` (§33.1 has no dilatation), and `C3Buoyancy` under
+  `kOmega`, `kOmegaSST` and `kOmegaSSTSAS` (§17's omega term is `(gamma/nu_t) G_b`, without `C_3`). The dictionary route
+  reads these four and says nothing. A new route must not accept a value it throws away (§13.4, §40.6), so here they are
+  outside the rows and RC2 refuses them.
+* **`C3Buoyancy`** is in the rows of the models whose epsilon equation carries §17's `G_b`: `kEpsilon`,
+  `buoyantKEpsilon`, `LaunderSharmaKE` and `RNGkEpsilon`. As in the dictionary route it is read only in a case with
+  gravity.
+* **Placement.** The reader lowers a stated key to where the dictionary route reads it: `RAS { <model>Coeffs { } }`;
+  `RAS { }` itself for `SpalartAllmaras`, `kOmegaSSTLM` and `kOmegaSSTGamma`, whose readers look nowhere else (their SST
+  keys are found there too); `LES { <model>Coeffs { } }`. The value is written in its shortest round-trip form. A case
+  that states none lowers exactly as before.
+* **Where the table lives.** *DESIGN.* `JSON_COEFF_KEYS` is in `src/models/registry.rs`, beside the key lists it is
+  derived from, and `src/io/case_json.rs` calls it. The case reader so depends on the registry, as it already did for
+  the hybrids' names; a second copy in the reader would be a list that drifts.
+
+The refusals, all at lowering, each naming the setting (RC4 is §134.8's, with this section's number):
+
+> **RC1** `turbulence.coeffs: coefficients are stated for the {RAS|LES} model "{name}", which has none this format
+> carries - laminar, a hybrid (whose DES block is the dictionary format's) or a name outside the registries (SPEC-LIT
+> §165.4)`
+>
+> **RC2** `turbulence.coeffs: "{key}" is not one of the {model} coefficients this format carries ({the row's keys})
+> (SPEC-LIT §165.4)`
+>
+> **RC3** `turbulence.coeffs: "{key}" under "{name}" is shared with the wall functions (SPEC-LIT 15.6), and this format
+> does not carry it to them - {instead} (SPEC-LIT §165.4)`, where `{instead}` is `set it in turbulence.wallFunctions`
+> for `kappa` and `E`, and `state it in a dictionary-format case, or leave the default` for `Cmu` and `beta1`
+>
+> **RC4** `turbulence.coeffs: {key} = {value} is not a finite coefficient (SPEC-LIT §165.4)`
+>
+> **RC5** `turbulence.coeffs: "Ck" and "Cd" name the same Deardorff coefficient; state one (SPEC-LIT §165.4)`. The
+> dictionary route takes `Ck` and says nothing; a new route has no reason to inherit that.
+
+### 165.5 What must hold
+
+The tests are in `models::registry::tests::json_coeffs` (T-C1, T-C4, T-C6) and `io::case_json::tests`.
+
+| | Check | Class | Measured |
+|---|---|---|---|
+| T-C1 | every key of the table, stated alone in a JSONC case at a value other than its default (`1.25 v + 0.01`, or 0.37): the coefficients the dictionary route's readers return differ from the case without it, and equal those of the same key written by hand in a `momentumTransport` file. Under every alias of a row's model, the row's first key gives what it gives under the canonical name | D | 138 keys in 18 rows and 9 aliases, in both builds |
+| T-C2 | the texts synthesised before this unit are byte-identical: `kEpsilon` with `C1` and `Cmu`; an LES case without coefficients; a RAS case without coefficients has no dictionary | D | holds |
+| T-C3 | RC1 to RC5, whole texts; `kEpsilon`'s `Cmu` is accepted | refusal | holds |
+| T-C4 (a) | on the device, every key at its stated default against the run that states none: every field of the model, cells and boundary faces | D | bit for bit in all 18 rows, in both builds |
+| T-C4 (b) | one key per model at 1.25 times its default (`C3Buoyancy` at 1 against Henkes) moves `nu_t` | §13.4.1 pair | below |
+| T-C4 (c) | every other key, the same way: recorded, not asserted | record | below |
+| T-C5 | `model_coeff` reads the lowered value, under `kEpsilon` and `kOmegaSST` | D | holds |
+| T-C6 | every key of a row is one its reader reads and none it refuses, and every key the reader reads and the row lacks is in one of §165.4's classes, the keys without a term listed per model; every alias finds its row, `laminar` and the hybrids none | D | holds |
+
+**One device pair per key is not asserted.** *DESIGN.* Several coefficients act only in a regime a small fixture does
+not reach (SST's `c1` limiter, SA's `Ct3` and `Ct4` under `noft2`, the `CPG` limits). T-C1 proves for every key that
+JSONC fills the field the dictionary route fills; T-C4 proves on the device that each model runs from it.
+
+T-C4's fixture: 8x8x1 cells of a unit box, `empty` in z, a wall at `ymin` with no wall function,
+`U = (4y(1 + 0.2x), 0.3 sin(pi x), 0)` frozen, `nu = 1e-3`, three corrections (Euler, `dt` 1e-2, or 1e-3 for LES); with
+`g = (0, -8, 0)`, §121.6's form at `beta = 0.125` and `T = 300 - 2y` for the models that carry §17's `G_b`: the four
+whose row has `C3Buoyancy`, and `kOmega`, `kOmegaSST` and `kOmegaSSTSAS`. `Sigma`
+alone runs on 8x8x4 cells with plain z patches and `w = 0.5 z`: its `nu_t` is zero in any two-dimensional flow. The
+source `Q_SAS` is positive in 48 of the 64 cells. Two entries for one model separated by `/` are f64 and `single`; the
+columns of (c) are f64's.
+
+| model | (b) key | max change of `nu_t`, m^2/s | (c) moves `nu_t` | (c) moves another field only | (c) not moved on this fixture |
+|---|---|---|---|---|---|
+| `kEpsilon` | `C2` | 5.756e-5 / 5.756e-5 | `Cmu` `C1` `C3` `sigmak` `sigmaEps` `C3Buoyancy` | — | — |
+| `buoyantKEpsilon` | `C3Buoyancy` | 1.125e-3 / 1.125e-3 | `C1` `C2` `C3` `sigmak` `sigmaEps` | — | — |
+| `LaunderSharmaKE` | `C2` | 6.067e-5 / 6.065e-5 | `C1` `sigmak` `sigmaEps` `C3Buoyancy` | — | — |
+| `realizableKE` | `C2` | 5.724e-7 / 5.726e-7 | `A0` `sigmak` `sigmaEps` | — | — |
+| `RNGkEpsilon` | `C2` | 3.266e-5 / 3.266e-5 | `C1` `C3` `alphak` `alphaEps` `eta0` `beta` `C3Buoyancy` | — | — |
+| `kOmega` | `beta` | 1.973e-5 / 1.973e-5 | `betaStar` `gamma` `alphaK` `alphaOmega` | — | — |
+| `kOmega2006` | `beta0` | 4.950e-8 / 4.936e-8 | `betaStar` `gamma` `alphaK` `alphaOmega` `sigmaDo` `Clim` | — | — |
+| `kOmegaSST` | `betaStar` | 1.188e-3 / 1.188e-3 | `sigmaK1` `sigmaOmega1` `gamma1` `sigmaK2` `sigmaOmega2` `beta2` `gamma2` `a1` `b1` | — | `c1` |
+| `kOmegaSSTSAS` | `zeta2` | 1.216e-6 / 1.216e-6 | `sigmaK1` `sigmaOmega1` `gamma1` `sigmaK2` `sigmaOmega2` `beta2` `gamma2` `betaStar` `a1` `b1` `sigmaPhi` `C` | — | `c1` `Cs` |
+| `kOmegaSSTLM` | `betaStar` | 1.245e-3 / 1.245e-3 | `sigmaK1` `sigmaOmega1` `gamma1` `sigmaK2` `sigmaOmega2` `beta2` `gamma2` `a1` `b1` `ca1` `ca2` `ce1` `ce2` `cThetat` `s1` `sigmaf` `sigmaThetat` | `gammaMax` | `c1` `gammaMin` `ReThetatMin` |
+| `kOmegaSSTGamma` | `betaStar` | 1.244e-3 / 1.244e-3 | `sigmaK1` `sigmaOmega1` `gamma1` `sigmaK2` `sigmaOmega2` `beta2` `gamma2` `a1` `b1` `Flength` `sigmaGamma` `CTU1` `CTU2` `CTU3` `CPG1` `ReThetacLim` `Ck` `Csep` `gammaMax` | `ce2` `ca2` | `c1` `CPG2` `CPG3` `CPG1lim` `CPG2lim` `gammaMin` |
+| `SpalartAllmaras` | `Cb1` | 1.738e-10 / 1.737e-10 | `Cb2` `Cv1` `Cw2` `Cw3` `sigmaNut` | — | `Cv2` `Cv3` `Ct3` `Ct4` `Cn1` `rlim` |
+| `Smagorinsky` | `Cs` | 5.024e-3 / 5.024e-3 | — | — | — |
+| `WALE` | `Cw` | 1.031e-3 / 1.031e-3 | — | — | — |
+| `Deardorff` | `Ck` | 1.279e-4 / 1.279e-4 | `Cd` | — | — |
+| `Vreman` | `Cv` | 9.679e-4 / 9.679e-4 | — | — | — |
+| `Sigma` | `Csigma` | 9.781e-4 / 9.781e-4 | — | — | — |
+| `kEqn` | `Ce` | 7.663e-7 / 7.665e-7 | `Ck` | — | — |
+
+Of the 138 keys, 117 move `nu_t` in f64, 3 another field only and 18 nothing. Under `single` the same keys move nothing, and
+`ce2` and `ca2` of `kOmegaSSTGamma` with them; `cThetat` of `kOmegaSSTLM` and `CTU2`, `CTU3` and `CPG1` of
+`kOmegaSSTGamma`, whose f64 change of `nu_t` is at most 7e-12, move the transition fields only.
+
+At driver level (2026-12-22, f64), `cases/zpgPlateSST.jsonc` in `ofgpu-lowmach` (20 iterations): with
+`"coeffs": { "betaStar": 0.09, "a1": 0.31 }` every file written is byte-identical to the run without; with
+`"betaStar": 0.1` the fields differ.
+
+### 165.6 Not claimed
+
+* **The four shared constants.** `kEpsilon`'s `Cmu` reaches the model and not the wall functions' `C_mu`; `kappa` and
+  `E` in `turbulence.wallFunctions` reach the wall functions and not `SpalartAllmaras`' own `kappa`; `Cmu` and `beta1`
+  of the other models have no JSONC spelling. The dictionary route carries each to both (§15.6).
+* The hybrids' coefficients (their `DES { }` block is the dictionary format's), `kOmegaSSTLM`'s `nReThetaSweeps`,
+  `nutMaxCoeff`, and `SpalartAllmaras`' `variant`.
+* A device pair for a key T-C4 (c) lists as not moved.
+* A refusal in the dictionary route of the four keys without a term (§165.4). It still reads them and says nothing; by
+  §40.6 it owes one.
