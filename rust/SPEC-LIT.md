@@ -1780,6 +1780,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `controlDict/writePrecision`, `writeFormat`, `writeCompression` in `ofgpu-plume` (`src/bin/plume.rs`, `read_write_controls`, T20-PLM-02) | `writePrecision`: a whole number ≥ 1, absent 6, on `k`, `epsilon`, `T`, `nut`; `phi` stays at round-trip precision (17 in f64, *DESIGN*, `io::fields::PHI_PRECISION`); under `single` at most 9 digits print (§118.6). `writeFormat ascii`. `writeCompression` off (and its Switch spellings, `uncompressed`) | — | `writeFormat` other than `ascii` (R-W1); `writeCompression` on or `compressed` (R-W2), each **was silent**; a malformed `writePrecision` (R-W3) or `writeCompression` (R-W4), **was silent** | ASCII, uncompressed, 6 digits: today's bytes | `ofgpu-plume`'s `the_control_dict_write_keys_are_read_or_refused_by_name`, `the_written_fields_carry_the_stated_write_precision`, and the `controlDict/writePrecision` knob of its pair test |
 | `solvers/alpha.<phase1>/*` and `<algo>/nAlphaSubCycles`, `nAlphaCorr`, `MULESCorr`, `alphaApplyPrevCorr` in `ofgpu-vof` (`src/vof.rs`, T20-VOF-01) | `cAlpha`; `nAlphaSubCycles` (a prescribed count, 1 to `maxAlphaSubCycles`, guarded by `maxAlphaCo` at run time, §20.2); `nLimiterIter`; `nAlphaCorr 1`, `MULESCorr no`, `alphaApplyPrevCorr no` accepted as what the step does. Those three, like `Gauss linear` and a laminar `momentumTransport` below, are accepted only at the one value the step always takes, so they have no §13.4.1 pair: there is no second honoured value | `<algo>/cAlpha`, `<algo>/nAlphaLimiterIters`, `<algo>/nAlphaSubCycles`; a quoted pattern key (`"alpha.*"`) | every other entry and value (`solver`, `smoother`, `tolerance`, `nSweeps`, geometric-VOF keys, ...), each **was silent**; `nAlphaSubCycles` outside 1 to `maxAlphaSubCycles`, an unreadable count or switch, and the two spellings of one quantity disagreeing (`Error::Config`, not downgradable) | the explicit FCT step, the entry ignored | `vof::tests::{the_alpha_entries_the_step_cannot_honour_are_refused_by_name, the_alpha_entries_that_map_onto_the_step_are_honoured, a_prescribed_alpha_sub_cycle_count_is_taken_exactly_or_refused, c_alpha_is_read_from_the_algorithm_dictionary_the_case_wrote}`; the `nAlphaSubCycles` (both spellings), `nLimiterIter` and `solvers/alpha.water/cAlpha` knobs of `ofgpu-vof`'s pair test |
 | `divSchemes/div(phi,alpha…)`, `div(phirb,alpha…)` in `ofgpu-vof` (T20-VOF-01) | `Gauss linear` (the linear high-order face value of §20.2's FCT) | `divSchemes/default` when there is no entry; `div(T,alpha)` for `div(T,alpha.<phase1>)` | anything else (`Gauss vanLeer`, `Gauss interfaceCompression …`, `Gauss MPLIC`, `bounded Gauss …`), **was silent** | `Gauss linear` | `vof::tests::alpha_div_schemes_other_than_gauss_linear_are_refused_by_name` |
+| `divSchemes/div(phi,alpha…) Gauss THINC [beta]`, `Gauss THINCQQ [beta]` in `ofgpu-vof` (`src/vof_thinc.rs`, T20-VOF-10a, §20.13); JSONC the same keys of `numerics.div` | the plane and the quadratic surface, `beta` in [0.5, 5], 1.5 when absent, on a named `div(phi,alpha.<phase1>)` or `div(phi,alpha)` | — | a `beta` that does not read or is outside the range, or a word after it (not downgradable); THINC on `div(phirb,alpha…)` or on `divSchemes/default`; beside THINC, a named `div(phirb,alpha…)` and a `cAlpha` (both places, and JSONC `vof.alpha.cAlpha`), which are read as before without it | beside THINC the entry is ignored; elsewhere `Gauss linear` | `vof_tests::a_thinc_run_reads_its_scheme_and_moves_the_answer` (scheme, `beta`, surface); `vof_tests::a_thinc_run_refuses_what_it_cannot_honour`; `vof::tests::the_thinc_entries_are_read_and_refused_by_name`; `io::case_vof::tests::the_jsonc_thinc_keys_are_read_and_refused_by_name` |
 | `momentumTransport` / `turbulenceProperties` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-01, T20-VOF-03) | the laminar spellings: `simulationType laminar` (model absent or `Stokes`); `RAS`/`RASModel` with the model absent, empty or `laminar`; and (§20.6, T20-VOF-03) `RAS`/`RASModel` with `kEpsilon`, `realizableKE` or `kOmegaSST` (and the registry's capitalised spellings), run in the mixture on `mu_eff = mu_mix + rho_mix nu_t`; `turbulence off` with one of the three runs laminar, bit for bit | `vof_tests::a_turbulent_dam_break_runs_with_each_of_the_three_models` (each closure against the laminar run of the same dam break) | every other RAS model (`RNGkEpsilon`, `kOmega`, `LaunderSharmaKE`, `SpalartAllmaras`, `kOmegaSSTLM`, `kOmegaSSTGamma`, ...) and every other `simulationType`, **was silent** (run laminar) before T20-VOF-01; under §20.6 also `adjustTimeStep yes`, `-maxCo`, `-restartWrite`/`-restartFrom`, a missing `0/k`, `0/<epsilon\|omega>` or `0/nut`, and an `endTime` that is not a whole number of `deltaT` (`Error::Config`, not downgradable) | laminar (the mixture viscosity alone) | `vof::tests::{momentum_transport_other_than_the_three_ras_models_is_refused_by_name, every_laminar_spelling_of_momentum_transport_is_accepted, the_ras_case_controls_follow_the_vof_case}`; `vof_tests::{a_turbulent_dam_break_runs_with_each_of_the_three_models, a_turbulent_run_refuses_what_it_cannot_honour}`; `tests/vof_ras.rs` (the §20.6 gate) |
 | `0/T`, `<phase>/cp` (`Cp`), `<phase>/kappa`, `Prt`, `dSigmaDT`, `T0`, `sigmaMin`, `divSchemes/div(rhoPhi,T)` (`div(phi,T)`), `gradSchemes/grad(T)`, `laplacianSchemes/laplacian(kappaEff,T)`, `solvers/T` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-04) | the mixture energy equation of §20.7, on iff the start-time directory has a `T`: each phase's `cp` and `kappa` (required, positive), `Prt` (default 0.85, under RAS), a non-zero `dSigmaDT` with its `T0` and `sigmaMin` turning §87's model on with the transported `T`, the three schemes and the solver; written `T` after every other field | `vof_tests::a_two_phase_energy_run_writes_t_and_each_entry_moves_the_answer` (`0/T`, `kappa`, `dSigmaDT`, `T0`, `div(rhoPhi,T)`, and the flow bit for bit without Marangoni); `vof_tests::a_turbulent_two_phase_energy_run_writes_t_and_reads_prt` (`Prt`) | a `bounded` prefix on `div(rhoPhi,T)`, a `relaxationFactors` entry for `T` other than 1 and `0/alphat` (through `unsupported_note`); without `T`, a `cp`, `Cp`, `kappa` or `Prt` (`unsupported_note`, naming `0/T`) and `dSigmaDT` (by name, naming §20.7), each **was silent** or refused for want of an energy equation before T20-VOF-04; a missing or non-positive `cp`/`kappa`, `cp` and `Cp` disagreeing, `Prt` not positive, `dSigmaDT` without `T0`, and `-restartWrite`/`-restartFrom` with `T` (`Error::Config`, not downgradable) | isothermal: the entry not read (`-permissive`). Honoured with no pair test: `solvers/T` and `laplacian(kappaEff,T)` (a solver tolerance does not move the answer, and on the fixtures' orthogonal meshes neither does the non-orthogonal correction), `grad(T)` (the fixtures' upwind convection and orthogonal meshes never read it); `sigmaMin` is paired by §87's own floor test `marangoni::tests::the_linear_closure_is_the_one_young_goldstein_and_block_assume`; `Cp` is a spelling of `cp`, held by `the_energy_entries_are_read_from_the_case` step (c) | `vof::tests::{the_energy_entries_are_read_from_the_case, the_energy_entries_that_cannot_be_honoured_are_refused_by_name, the_heat_capacity_flux_is_consistent_with_the_heat_capacity_it_advects, the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does}`; `vof_tests::a_two_phase_energy_run_refuses_what_it_cannot_honour`; `tests/vof_energy.rs` (the §20.7 gates) |
 | `phaseChangeModel`, `pSat`, `KunzCoeffs`, `MerkleCoeffs`, `SchnerrSauerCoeffs` (`UInf`, `tInf`, `n`, `Cc`, `Cv`), `LeeCoeffs` (`TSat`, `latentHeat`, `rEvap`, `rCond`), `phaseChangeTwoPhaseMixture` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-05, T20-VOF-06) | the three cavitation models of §20.8 (Kunz, Merkle, Schnerr-Sauer) through the mass-transfer hook: `pSat` and each model's coefficients, required and ranged as §20.8 states, Schnerr-Sauer's `Cc`/`Cv` defaulting to 1; the other models' Coeffs dictionaries ignored; Lee's thermal model of §20.9 with the energy equation, `LeeCoeffs`' four values required and ranged as §20.9 states | `vof_tests::a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer` (`phaseChangeModel`, `pSat`, `UInf`, `tInf`, `Cv`, `n`, and a zero-rate run byte-identical to the plain one; `Cc` against its own base with `pSat -1000`, where the dam break's air condenses, §20.8); `vof::tests::the_phase_change_entries_are_read_from_the_case`; `vof_tests::a_boiling_dam_break_runs_lee_and_each_entry_moves_the_answer` (`phaseChangeModel Lee`, `TSat`, `latentHeat`, `rEvap`, `rCond`, and Lee with zero rates byte-identical to the energy run); `vof::tests::the_lee_entries_are_read_from_the_case` | an unknown model (`unsupported`); `phaseChangeTwoPhaseMixture`, and without a model `pSat` or a Coeffs dictionary (`unsupported_note`), each **was silent** before T20-VOF-05; a missing or out-of-range value, `rho1 < rho2`, a sealed domain, a start-time `0/T`, RAS and `-restartWrite`/`-restartFrom` with a model (`Error::Config`, not downgradable); with Lee (§20.9) a missing `0/T`, the energy equation off in the library and `Co_lat >= 1` (`Error::Config`), `pSat` beside it and `LeeCoeffs` without a model (`unsupported_note`) | no phase change (`-permissive`) | `vof::tests::{the_phase_change_entries_are_read_from_the_case, the_phase_change_entries_that_cannot_be_honoured_are_refused_by_name, phase_change_refuses_a_sealed_domain_and_what_it_cannot_combine_with}`; `vof_tests::a_cavitating_run_refuses_what_it_cannot_honour`; `tests/vof_phase_change.rs` (the §20.8 gates); `vof::tests::{the_lee_entries_that_cannot_be_honoured_are_refused_by_name, lee_refuses_what_it_cannot_honour}`; `vof_tests::a_boiling_run_refuses_what_it_cannot_honour`; `tests/vof_stefan.rs` (the §20.9 gate) |
@@ -2231,6 +2232,9 @@ phi_r  = c_alpha |phi_f / |Sf|| * (n_f . Sf)
 enhances it. `eps` is a small fraction of `1/(mean cell size)` — a
 dimensional stabilisation, not a fudge; state its value.
 
+*(2026-12-22, T20-VOF-10a)* Under THINC, §20.13, the compression term is not
+formed.
+
 ### 20.2 Bounded solution of the alpha equation — FCT limiting
 
 **Zalesak, *J. Comput. Phys.* 31 (1979) 335–362.**
@@ -2273,6 +2277,9 @@ linear` is the one alpha `divSchemes` entry (`div(phi,alpha…)`,
 `div(phirb,alpha…)`) that maps onto the step; compression is set by
 `cAlpha` (§20.1), not by a scheme.
 
+*(2026-12-22, T20-VOF-10a)* The high-order flux of step 2 may be THINC's,
+§20.13, named on `div(phi,alpha…)`; the limiter is unchanged.
+
 ### 20.3 Mixture properties
 
 ```
@@ -2289,6 +2296,9 @@ velocity.
 *(2026-12-19, T20-VOF-08)* Under `ddtSchemes/default backward` the identity is
 §20.11's D6: the BDF2 derivative of `rho` meets the starred flux
 `w_n rho_phi^n + w_o rho_phi^{n-1}`.
+
+*(2026-12-22, T20-VOF-10a)* THINC's flux enters `alpha_phi`, so this identity
+holds unchanged; §20.13's L-T5 and L-T6 measure it.
 
 ### 20.4 Surface tension — continuum surface force
 
@@ -3669,7 +3679,7 @@ differ.
 | `vof.phases[].cp` | specific heat | `<phase>/cp` | honoured with `initial.T` (then required); without it refused (P) |
 | `vof.phases[].kappa` | conductivity | `<phase>/kappa` | as `cp` |
 | `vof.sigma` | surface tension | `sigma` | honoured; negative refused |
-| `vof.alpha.cAlpha` | §20.1's compression | `PIMPLE/cAlpha` | honoured |
+| `vof.alpha.cAlpha` | §20.1's compression | `PIMPLE/cAlpha` | honoured; beside THINC refused (P), §20.13 |
 | `vof.alpha.nAlphaSubCycles` | a prescribed sub-cycle count | `PIMPLE/nAlphaSubCycles` | honoured; outside 1 to `maxAlphaSubCycles` refused |
 | `vof.alpha.nAlphaLimiterIters` | Zalesak iterations | `PIMPLE/nAlphaLimiterIters` | honoured |
 | `vof.alpha.maxAlphaCo` | the sub-cycle Courant number | `PIMPLE/maxAlphaCo` | honoured |
@@ -3734,7 +3744,7 @@ differ.
 | `numerics.ddt` | `Euler`, `backward` | `ddtSchemes/default` | honoured; any other refused (P) |
 | `numerics.div.default` | what an unnamed entry below falls back to; required | `divSchemes/default` | honoured |
 | `numerics.div.div(rhoPhi,U)` | `U`'s convection, else `div(phi,U)` | the same key | honoured; `bounded` refused (P); the second spelling beside the first refused |
-| `numerics.div.div(phi,alpha), div(phirb,alpha)` | §20.2's face value, also `alpha.<phase1>` | the same keys | `Gauss linear` accepted (one meaning), any other refused (P) |
+| `numerics.div.div(phi,alpha), div(phirb,alpha)` | §20.2's face value, also `alpha.<phase1>` | the same keys | `Gauss linear` accepted (one meaning); on `div(phi,alpha)` also §20.13's THINC, beside which `div(phirb,alpha)` is refused (P); any other refused (P) |
 | `numerics.div.div(rhoPhi,T)` | `T`'s convection, else `div(phi,T)` | the same key | honoured; `bounded` refused (P); without `initial.T` refused |
 | `numerics.div.div(phi,k), div(phi,epsilon\|omega)` | the closure's convection | the same keys | honoured under RAS; else refused |
 | `numerics.div.<other>` | - | - | refused |
@@ -3841,12 +3851,232 @@ turned up while the tests were written, each repaired on the JSONC side: an
 a stated `Cmu` did not reach the wall functions (§15.6), and `maxDeltaT` did
 not reach the closure's unused local-time-step record.
 
+*(2026-12-22, T20-VOF-10a)* A tenth group, G7, is G1 with
+`div(phi,alpha.water) Gauss THINC 2` and no `cAlpha`: L-J1 takes it too, and
+`the_thinc_twin_writes_the_same_bytes` is its driver gate.
+
 **Not claimed.** JSONC spellings of `pressureInletOutletVelocity`,
 `fixedFluxPressure`, the `p_rgh` pressure family (§120.7), the VOF-family
 conditions (§120.14), the contact angles (§39), `inletOutlet` on a closure
 field, `momentumPredictor no`, a solver's `minIter`, `writeInterval` and
 `startTime` in `run`, a pressure reference, and `RAS/turbulence off`; the
 `output` block in this driver; the driver's twin gates in the `single` build.
+
+### 20.13 THINC interface sharpening on polyhedral cells (T20-VOF-10a)
+
+*Sources:* B. Xie, F. Xiao, "Toward efficient and accurate interface capturing
+on arbitrary hybrid unstructured grids: the THINC method with quadratic surface
+representation and Gaussian quadrature", *J. Comput. Phys.* (2017), cited, not
+read: the tanh profile, the quadratic surface, the cell average as the
+constraint and the face average as the flux value. Y.-L. Yoo, "Moment-based
+approximation of cell and face integrals in THINC/QQ reconstruction on
+unstructured grids", arXiv 2609.38215 (2026), equations only: the closed forms
+of both averages (its equations 2, 7 and 8). Informed by a review of CaNS-Fizzy
+v2.0.0's README and docs/INFO_INPUT.md (MIT); no source file read. No
+GPL-licensed source was consulted.
+
+An option of §20.2's step 2: the high-order face value is the face average of
+a hyperbolic-tangent reconstruction of the upwind cell instead of the linear
+interpolate plus §20.1's compression. Off, nothing of it is loaded, allocated
+or launched, and every run is bit for bit the one it was.
+
+**Which of CaNS-Fizzy's three features this is.** docs/20's row names three.
+
+| feature | what its README and INFO_INPUT say | what this tree had | what was done |
+|---|---|---|---|
+| THINC sharpening | `ifc_reconstruction thinc`, `vof_thinc_beta`: a tanh profile for the algebraic phase fraction | the linear face value and `cAlpha` compression inside Zalesak's limiter (§20.1, §20.2) | built, as this option |
+| momentum carried by the phase's mass flux | momentum and scalars go with the mass fluxes of the phase indicator (`ifc_transport one-step`) | the same thing already: §20.3 builds `rho_phi` from the accumulated limited `alpha` flux, and U, T and §20.11's BDF2 flux use it. Fizzy's other form, `sweeps`, belongs to a direction-split advection | no option; the property is measured under THINC, below |
+| balanced capillary splitting | a constant-coefficient pressure split that carries the capillary force, so that an FFT solves a variable-density Poisson equation | the variable-coefficient `p_rgh` equation (§20.5, §20.10), and §20.4's force under the same face difference as `p_rgh`, which is what balances | not built: the split serves a solver this tree does not need |
+
+**The moments.** Once, on the host, in f64 in both builds, from the raw
+polyMesh (§49.3's pattern), with `xi = x - x_c` and `eta = x - x_f`:
+
+```
+s_c = (1/V_c) int_c xi dV        M_c = (1/V_c) int_c xi xi^T dV
+s_f = (1/A_f) int_f eta dA       M_f = (1/A_f) int_f eta eta^T dA
+```
+
+A face is the fan of triangles about its vertex average that gives §2.1's `Sf`
+and `Cf`, and `A_f` is that fan's area (`|Sf|` on a planar face), so `s_f = 0`.
+A cell is the pyramids of §2.2 from the mean of its face centres, each split
+into tetrahedra about the face centre `x_f`: they sum to the mesh's own `V_c`,
+on a warped face too, where a split about the vertex average would not. A
+simplex of size `S` with vertices `v_1..v_k`, whose sum is `w`, adds
+`S/(k(k+1)) (sum_i v_i v_i^T + w w^T)`: `A/12` for a triangle, `V/20` for a
+tetrahedron. The vertices are taken relative to `x_c` or `x_f` first. A raw
+mesh whose volumes, area vectors or centres are not the solver mesh's to 1e-9
+relative is refused.
+
+**Per sub-cycle, per cell.** `g_c` is §20.2's gradient of `alpha`
+(`gradSchemes/grad(alpha.<phase1>)`), `eps_n` §20.1's `eps`, `eps_T = 1e-6`:
+
+```
+interface cell:  eps_T <= alpha_c <= 1 - eps_T   and   |g_c| > eps_n
+r_c    = g_c + sum over the face neighbours of g
+n_c    = r_c/|r_c|     (g_c/|g_c| where |r_c| <= eps_n)
+K_c    = 0                                                       THINC
+K_c    = sym( (1/V_c) sum_f (+-S_f) (x) n_f )                    THINCQQ, internal faces
+         n_f = g_f/(|g_f| + eps_n),   g_f = w_f g_P + (1 - w_f) g_N
+h_c    = sqrt(12 n_c^T (M_c - s_c s_c^T) n_c),   bhat_c = beta/h_c
+K_c   <- K_c min(1, c_K/(h_c ||K_c||_F)),        c_K = 1/4
+P_c(x) = n_c . xi + (1/2) xi^T K_c xi
+H_c(x) = (1/2)(1 + tanh(bhat_c P_c(x) + D_c))
+m_c    = n_c . s_c + (1/2) K_c : M_c
+D_c    = sqrt(1 + pi beta^2/24) atanh(2 alpha_c - 1) - bhat_c m_c
+```
+
+`h_c` is the cell's extent along `n_c`: a box's side along its axis, and the
+side of a square for every direction in its plane. So the variance of
+`bhat_c P_c` over the cell is `beta^2/12` for any cell and orientation.
+
+**Per internal face**, from the upwind cell `u` (the owner where
+`phi_f >= 0`), with `xi_f = x_f - x_u`:
+
+```
+g    = n_u + K_u xi_f
+m_f  = n_u . xi_f + (1/2) xi_f^T K_u xi_f + g . s_f + (1/2) K_u : M_f
+v_f  = g^T (M_f - s_f s_f^T) g
+q_f  = (1/2)(1 + tanh( (bhat_u m_f + D_u)/sqrt(1 + (pi/2) bhat_u^2 v_f) ))
+q_f  = alpha_u                       where u is not an interface cell
+phi_L = phi_f alpha_u,   A_f = phi_f q_f - phi_L
+```
+
+*Where the closed forms come from.* The mean of `tanh(z)` over a `z` spread
+with mean `m` and variance `v` is replaced by `tanh(m/sqrt(1 + (pi/2) v))`: the
+spread is taken as Gaussian and `tanh` as the error function with its slope at
+0, whose Gaussian mean is exact. Over the cell `m = bhat_c m_c + D_c`,
+`v = beta^2/12`, and the mean must be `2 alpha_c - 1`: that is `D_c`. Over the
+face it is `q_f`. No quadrature and no iteration.
+
+*DESIGN*, each with its basis. The numbers are a separate f64 host twin's, E1
+after the case on VER-15's Zalesak (Z, N = 50/100/200) and Rider-Kothe
+(RK, N = 64/128/256) meshes, `beta = 1.5`. The twin reproduces the default's
+measured E1 to five digits at N = 50, 100 and 64.
+
+1. `v` keeps the linear part of `P` about the evaluation centre. The dropped
+   terms need third and fourth moments and are of relative order
+   `(h ||K||)^2`, at most 1/16 under the limiter.
+2. `K_c` is the Gauss gradient of the face unit normals, the field whose
+   divergence is §20.4's curvature (`tr K_c = -kappa_c` before the limiter),
+   not a least-squares Hessian.
+3. The limiter `c_K = 1/4`, a constant and not a key. RK at N = 128 with the
+   cell's own gradient as the normal: 2.2469e-2 without it, 2.0875e-2 at 1,
+   1.4020e-2 at 1/4, 9.0823e-3 for the plane. In a thin filament a gradient of
+   normals reaches `h ||K||` of order 1 and displaces the surface. The twin
+   limited by the spectral norm of `K`; the step limits by the Frobenius norm,
+   which is the larger, so it limits at least as much.
+4. The normal is the face-ring sum. With the cell's own gradient RK stops
+   converging (9.0823e-3 at N = 128, 1.4052e-2 at 256); with the ring it gives
+   7.0803e-3 and 2.2031e-3.
+5. No candidate is chosen by boundary variation: §20.2's limiter stays the
+   bounding step, and a cell that is not an interface cell keeps its upwind
+   value.
+
+| the twin's E1 | Z 50 | Z 100 | Z 200 | RK 64 | RK 128 | RK 256 |
+|---|---|---|---|---|---|---|
+| default, `cAlpha 1` | 3.5354e-2 | 7.4628e-3 | 3.3198e-3 | 4.7258e-2 | 3.3911e-2 | 3.2839e-2 |
+| THINC | 1.4254e-2 | 5.3989e-3 | 3.3119e-3 | 3.5876e-2 | 7.0803e-3 | 2.2031e-3 |
+| THINCQQ | 1.2275e-2 | 4.9273e-3 | 3.2790e-3 | 3.3891e-2 | 6.6541e-3 | 2.1026e-3 |
+
+(The default's N = 200 and 256 are VER-15's measured values.) `beta` runs over
+[0.5, 5], default 1.5: in the twin 2.5 and 3.5 sharpen the disc at N = 50 but
+2.5 no longer converges by N = 100, and 1.0 is diffusive.
+
+**Where it sits.** In every sub-cycle, after the boundary conditions of
+`alpha`: the gradient, `vofThincRing`, `vofThincCell`, `vofThincFlux`, then the
+boundary flux every alpha step uses (upwind, no antidiffusive part). The face
+normal of §20.1 and the compression flux are not formed. From the low-order
+update on, §20.8's source and §20.2's limiter included, the step is the one it
+was. `Co_alpha` loses its factor `1 + c_alpha`, there being no compression flux
+to bound: `Co_alpha = max(Co) dt`. The surface-tension force forms its own face
+normal and is unchanged, and so is the start-up flux. The step keeps nothing
+from one call to the next, so a checkpoint needs nothing new. It runs beside
+the RAS models, the energy equation, mass transfer, the GAMG `p_rgh` solve,
+outer passes and `backward`, and contact angles (which act on the force).
+
+**The case.** `Gauss THINC`, `Gauss THINC <beta>`, `Gauss THINCQQ` or
+`Gauss THINCQQ <beta>` on a named `div(phi,alpha.<phase1>)` or `div(phi,alpha)`
+in `divSchemes` (JSONC: the same keys of `numerics.div`). A `beta` that does
+not read or lies outside [0.5, 5], or a word after it, is an error naming the
+entry. THINC on `divSchemes/default` is refused as every other non-linear
+default is: it is the momentum's fallback too. Beside THINC a named
+`div(phirb,alpha...)` and a `cAlpha` (JSONC `vof.alpha.cAlpha`) would reach
+nothing, so each is refused by name through `contract::unsupported_note`;
+`-permissive` ignores it. Without THINC both are read as before.
+
+**The mass flux.** THINC's flux enters the limiter and then `alpha_phi`, so
+§20.3's identity holds as before. What it buys: carry a drop of density
+`rho_1` in a stream `U = U_0` with `g = 0` and `sigma = 0`. Every interpolate
+of `U` is `U_0` and its laplacian vanishes, so the momentum predictor's
+residual at `U_0` is `U_0 [(rho - rho_0)V/dt + sum_f rho_phi_f]`, which the
+identity makes zero; `phiHbyA = U_0 . Sf` has no divergence, `p_rgh` stays
+uniform and `U_0` stays the solution. A mass flux from a re-interpolated `rho`
+leaves a residual of order `(rho_1 - rho_2)|U_0| V/h` in the interface cells.
+
+**The section.** `ofgpu-validate` section 100, VER-15-VOF10, runs VER-15's four
+cases, rows and bands through VER-15's own code with the option on: the two
+advection cases under `Gauss THINC 1.5` and again under `Gauss THINCQQ 1.5`,
+the capillary wave and the static drop under `Gauss THINC 1.5`. It has its own
+gate and writes `docs/vv/results/VER-15-VOF10.json`. It is a section and not a
+flag of section 98 because the result document's columns are the two builds,
+one section reports one verdict, and `VER-15.json` must not move.
+
+**The tests.**
+
+| test | class | what it holds |
+|---|---|---|
+| `the_thinc_kernels_match_their_f64_twin` (`vof::tests`, L-T1) | R | gradient, ring, `n`, `K`, `D` and `q_f` from both sides against `vof_thinc::twin`, on a uniform 2-D block and a jittered 3-D one, over the cells with `1/(1 - Q^2) + 1/(h\|r\|) + 1/(h\|g\|) <= 1e4`, `Q = 2 alpha - 1` |
+| `the_thinc_geometry_has_the_moments_of_its_cells_and_faces` (`vof_thinc::tests`, L-T2) | P | a graded box against `h^2/12`, a tetrahedron against `3/80` and `-1/80`, the volume of a jittered block, another mesh's polyMesh refused |
+| `the_qmms_closed_forms_hold` (`vof_thinc::tests`, L-T3) | P | `bhat` and `D` of a square cell, a face of zero variance, and the closure against the quadrature of `H`: within 6e-3 at `beta` 1.5 and 3e-3 at 1 |
+| `a_thinc_alpha_step_stays_bounded_and_conserves_the_phase` (L-T4) | R | Rider-Kothe to t = 1 on 64 x 64, both surfaces; one sub-cycle where the default takes more |
+| `the_mass_flux_is_consistent_with_the_density_it_advects_under_thinc` (L-T5) | R | §20.3's identity, both surfaces |
+| `a_dense_drop_carried_by_a_uniform_stream_leaves_the_stream_uniform` (L-T6) | R, P | the drop above at 1000:1, default and THINC, against a re-interpolated mass flux |
+| `the_thinc_entries_are_read_and_refused_by_name` (L-T7) | D | the dictionary entries |
+| `the_jsonc_thinc_keys_are_read_and_refused_by_name` (`io::case_vof::tests`, L-J7) | D | the JSONC keys |
+| `a_thinc_run_reads_its_scheme_and_moves_the_answer`, `a_thinc_run_refuses_what_it_cannot_honour`, `a_thinc_run_restarts_bit_for_bit`, `the_thinc_twin_writes_the_same_bytes` (`ofgpu-vof`) | D | scheme, `beta` and surface each move the written `alpha`; the refusals; a restart; §20.12's group G7, both routes |
+| `the_variants_are_spelled_once`, `the_variant_document_has_its_own_id` (`ofgpu-validate`) | D | section 100's configurations and document, and VER-15's document byte for byte as it was |
+
+**Measured** (2026-12-22; f64, RTX 5070 Ti). Section 100 beside section 98,
+whose own numbers did not move:
+
+| E1 after the case | Z 50 | Z 100 | Z 200 | order | RK 64 | RK 128 | RK 256 | order |
+|---|---|---|---|---|---|---|---|---|
+| section 98, default | 3.5354e-2 | 7.4628e-3 | 3.3198e-3 | 1.169 | 4.7258e-2 | 3.3918e-2 | 3.2839e-2 | 0.047 MISSED |
+| THINC | 1.4254e-2 | 5.3989e-3 | 3.3119e-3 | 0.705 | 3.5876e-2 | 7.0803e-3 | 2.2031e-3 | 1.684 MISSED |
+| THINCQQ | 1.2292e-2 | 4.9275e-3 | 3.2789e-3 | 0.588 MISSED | 3.3968e-2 | 6.6302e-3 | 2.0654e-3 | 1.683 MISSED |
+
+THINC reproduces the twin to its five digits and THINCQQ to 1.8 % (the twin
+limits `K` by its spectral norm). The band is [0.7, 1.5]; the two Rider-Kothe
+orders miss it from above. Every bound and phase-volume row is met, with one
+sub-cycle where the default takes two.
+
+| THINC on the full step | N = 16 | 32 | 64 | order |
+|---|---|---|---|---|
+| capillary wave, RMS error | 1.8869e-1 | 9.5519e-2 | 5.0472e-2 | 0.920 |
+| the same, default | 1.0468e-1 | 7.4947e-2 | 7.1769e-2 | 0.063 MISSED |
+| static drop, `dp/(sigma/R)` | 0.8909 MISSED | 0.8814 MISSED | 0.8957 MISSED | - |
+| the same, default | 0.8301 MISSED | 0.8044 MISSED | 0.8409 MISSED | - |
+| static drop, Ca | 8.2658e-4 | 5.7717e-4 | 3.2932e-4 | 0.810 |
+| the same, default | 8.5708e-4 | 2.5886e-3 | 4.1711e-3 | -0.688 |
+
+On the two coarser wave meshes THINC's error is larger than the default's; at
+N = 64 it is smaller. Under single the section misses the same six
+rows, and every number of both tables agrees to 5e-4 relative.
+
+L-T1: in f64 every row is at most 0.001 of its tolerance; under single the `D`
+row MISSES 1e-5 on both fixtures and both surfaces (1.290e-5 and 1.44e-5),
+the rest are met. L-T3 (c): 4.9905e-3 and 2.2980e-3. L-T5: 1.7e-16 (single
+1.0e-7). L-T6, `max |U - U0|/|U0|`: 6.1e-15 default, 7.3e-15 THINC (single
+3.0e-6, 3.8e-6); mass residual with the solver's flux 8.0e-16 and 7.1e-16,
+with a re-interpolated density 4.793e-1 and 2.860e-1. The drop's tanh tail
+touches the inlet side, so its phase-volume row is the balance with the
+boundary flux: 5.1e-17 and 5.8e-17.
+
+**Not claimed.** An order of convergence for THINC (section 100's rows are the
+measurement); THINC on boundary faces (they stay upwind); a candidate chosen
+by boundary variation, a least-squares Hessian, the full variance of a
+quadratic `P`; a normal from point neighbours; the constant-coefficient
+pressure split; a better curvature, which stays §20.4's.
 
 ---
 

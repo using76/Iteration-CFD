@@ -117,6 +117,7 @@ use ofgpu::restart::{self, RestartData};
 use ofgpu::timescheme::DdtScheme;
 use ofgpu::turbulence::FlowState;
 use ofgpu::vof::{phase_names, PhaseChangeModel, Vof, VofControls, VofProperties, VofRas, VofThermal};
+use ofgpu::vof_thinc::{ThincControls, ThincGeometry};
 use ofgpu::{Error, Gpu, GpuMesh, HostMesh, Result, Scalar, Vec3};
 
 #[path = "common/mod.rs"]
@@ -546,6 +547,11 @@ fn run(o: &Options) -> Result<()> {
         CaseSource::Dictionary => VofControls::from_case(case)?,
         CaseSource::Json { lowered: l, .. } => case_vof::vof_controls(l)?,
     };
+    // SPEC-LIT 20.13: THINC, when the case names it on its alpha flux.
+    let thinc = match &source {
+        CaseSource::Dictionary => ThincControls::from_case(case, &names[0])?,
+        CaseSource::Json { lowered: l, .. } => case_vof::vof_thinc(l)?,
+    };
 
     // A JSONC case has no controlDict: its end time is `run.endTime`, and the
     // write interval, which it cannot state, falls back to the end time.
@@ -683,6 +689,14 @@ fn run(o: &Options) -> Result<()> {
             ctrl.max_sub_cycles,
             ctrl.n_limiter_iters,
             g(f64::from(props.c_alpha))
+        );
+    }
+    if let Some(t) = &thinc {
+        println!(
+            "  THINC: div(phi,alpha.{}) {}: the alpha step's high-order face value is the face average of a tanh \
+             reconstruction of the upwind cell (SPEC-LIT 20.13); cAlpha compression off",
+            names[0],
+            t.scheme_text()
         );
     }
     // SPEC-LIT §13.4.2: the numerics this run will actually use, per entry
@@ -880,6 +894,9 @@ fn run(o: &Options) -> Result<()> {
     }
     if let Some(pc) = phase_change {
         vof.enable_phase_change(&gpu, pc)?;
+    }
+    if let Some(t) = thinc {
+        vof.enable_thinc(&gpu, &ThincGeometry::new(&raw, &hm)?, t)?;
     }
 
     // SPEC-LIT 120.14: this driver runs `Vof::refresh_vof_family` every
@@ -3410,5 +3427,115 @@ mod vof_tests {
         let case = json_case(&dir, &mutate(&base_json(), &[("/patches/1", open)]));
         let t = vof12_refused(run_with(&case, TWIN_FLAGS), "a JSONC tank with no fixed p");
         vof12_has_all(&t, &["atmosphere", "inletOutlet", "momentum predictor"], "a JSONC tank with no fixed p");
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.13 (T20-VOF-10a): THINC
+    // ----------------------------------------------------------------------
+
+    const THINC_FLAGS: &[&str] = &["-endTime", "0.004", "-deltaT", "0.0005", "-reportEvery", "1000"];
+
+    /// `dam_break` with `scheme` on `div(phi,alpha.water)` and no `cAlpha`.
+    fn thinc_dam_break(tag: &str, scheme: &str) -> PathBuf {
+        let case = dam_break(tag);
+        let rho_u = "    div(rhoPhi,U)    Gauss upwind;\n";
+        edit(&case, "system/fvSchemes", rho_u, &format!("{rho_u}    div(phi,alpha.water) {scheme};\n"));
+        edit(&case, "system/fvSolution", "    cAlpha          1;\n", "");
+        case
+    }
+
+    /// What `ofgpu-vof` prints for `case`: this test binary again, on the one
+    /// test that finds the case in the environment and runs it.
+    fn printed(case: &Path) -> String {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", "vof_tests::a_thinc_run_reads_its_scheme_and_moves_the_answer", "--nocapture"])
+            .env("OFGPU_TEST_THINC_CASE", case)
+            .output()
+            .expect("the child runs");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    /// T-T1: the scheme, its beta and its surface each reach the fields, and
+    /// the banner says so; a run without THINC says nothing.
+    #[test]
+    fn a_thinc_run_reads_its_scheme_and_moves_the_answer() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        if let Some(case) = std::env::var_os("OFGPU_TEST_THINC_CASE") {
+            run_with(Path::new(&case), THINC_FLAGS).expect("the case runs");
+            return;
+        }
+        let alpha = |case: &Path| written(case, "alpha.water").expect("the run wrote alpha.water");
+        let line = "THINC: div(phi,alpha.water) Gauss THINC 1.5: the alpha step's high-order face value is the face \
+                    average of a tanh reconstruction of the upwind cell (SPEC-LIT 20.13); cAlpha compression off";
+
+        let plain = dam_break("thPlain");
+        let text = printed(&plain);
+        assert!(!text.contains("THINC"), "(e) a plain run prints a THINC line:\n{text}");
+
+        let a = thinc_dam_break("thA", "Gauss THINC 1.5");
+        let text = printed(&a);
+        assert!(text.contains(line), "(d) no banner line in:\n{text}");
+        assert_ne!(alpha(&a), alpha(&plain), "(a) THINC wrote what the compression writes");
+
+        let b = thinc_dam_break("thB", "Gauss THINC 2.5");
+        run_with(&b, THINC_FLAGS).expect("(b) runs");
+        assert_ne!(alpha(&b), alpha(&a), "(b) beta moved nothing");
+        let c = thinc_dam_break("thC", "Gauss THINCQQ 1.5");
+        run_with(&c, THINC_FLAGS).expect("(c) runs");
+        assert_ne!(alpha(&c), alpha(&a), "(c) the quadratic surface moved nothing");
+    }
+
+    /// T-T2: what a THINC run cannot honour is refused by name.
+    #[test]
+    fn a_thinc_run_refuses_what_it_cannot_honour() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive());
+        let check = |row: &str, case: &Path, wanted: &[&str]| {
+            let e = run_with(case, THINC_FLAGS).err().unwrap_or_else(|| panic!("({row}) ran")).to_string();
+            for w in wanted {
+                assert!(e.contains(w), "({row}) {e} does not name {w}");
+            }
+        };
+        let kept = thinc_dam_break("thKept", "Gauss THINC 1.5");
+        edit(&kept, "system/fvSolution", "    nCorrectors     3;", "    nCorrectors     3;\n    cAlpha          1;");
+        check("a", &kept, &["cAlpha", "SPEC-LIT 20.13"]);
+        let phirb = thinc_dam_break("thPhirb", "Gauss THINC 1.5;\n    div(phirb,alpha.water) Gauss linear");
+        check("b", &phirb, &["div(phirb,alpha.water)", "SPEC-LIT 20.13"]);
+        check("c", &thinc_dam_break("thBeta", "Gauss THINC 9"), &["beta", "div(phi,alpha.water)"]);
+    }
+
+    /// T-T3: THINC keeps nothing across a step, so a run resumed from a
+    /// checkpoint writes the straight run's bytes.
+    #[test]
+    fn a_thinc_run_restarts_bit_for_bit() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let straight = thinc_dam_break("thS", "Gauss THINC 1.5");
+        run_with(&straight, THINC_FLAGS).expect("the straight run");
+        let resumed = thinc_dam_break("thR", "Gauss THINC 1.5");
+        run_with(&resumed, &["-endTime", "0.002", "-deltaT", "0.0005", "-reportEvery", "1000", "-restartWrite", "4"])
+            .expect("the first half");
+        let mcr = resumed.join("restart.mcr").to_string_lossy().to_string();
+        let mut flags = THINC_FLAGS.to_vec();
+        flags.extend(["-restartFrom", mcr.as_str()]);
+        run_with(&resumed, &flags).expect("the second half");
+        for f in ["alpha.water", "U", "p_rgh"] {
+            let (s, r) = (written(&straight, f), written(&resumed, f));
+            assert!(s.is_some(), "{f} was not written");
+            assert!(s == r, "{f}: the resumed run differs from the straight one");
+        }
+    }
+
+    /// T-J7: G7's JSONC case and its dictionary twin, byte for byte.
+    #[test]
+    fn the_thinc_twin_writes_the_same_bytes() {
+        twin_gate(Group::G7);
     }
 }

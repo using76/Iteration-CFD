@@ -1,0 +1,188 @@
+{
+  "id": "VER-15-VOF10",
+  "title": "VER-15-VOF10: THINC 계면 선명화를 켠 VER-15 (Zalesak, Rider-Kothe, 감쇠 모세관파, 정지 액적)",
+  "intro": "VER-15의 네 시험을 같은 격자, 같은 판정 폭으로, T20-VOF-10의 선택 옵션을 켠 채 다시 잰다. 옵션은 기본으로 꺼져 있으며 VER-15의 결과는 바뀌지 않는다. 옵션은 alpha 단계의 고차 면값을 선형 보간과 계면 압축 대신 풍상 셀의 쌍곡탄젠트 재구성을 면에서 평균한 값으로 바꾼다(THINC, SPEC-LIT 20.13). Zalesak 제한자는 그대로다. 이류 시험 두 가지는 평면(THINC)과 이차 곡면(THINCQQ)으로 각각 재고, 모세관파와 정지 액적은 THINC으로 잰다. 표면장력의 곡률 계산은 VER-15와 같다.",
+  "equations": [
+    {
+      "env": "equation",
+      "tex": "H_c(\\mathbf{x}) = \\tfrac{1}{2}\\left[1 + \\tanh\\left(\\hat\\beta_c P_c(\\mathbf{x}) + D_c\\right)\\right], \\quad P_c(\\mathbf{x}) = \\mathbf{n}_c \\cdot \\boldsymbol{\\xi} + \\tfrac{1}{2} \\boldsymbol{\\xi}^T K_c \\boldsymbol{\\xi}, \\quad \\boldsymbol{\\xi} = \\mathbf{x} - \\mathbf{x}_c"
+    },
+    {
+      "env": "equation",
+      "tex": "\\mathbf{s}_c = \\frac{1}{V_c} \\int_c \\boldsymbol{\\xi} \\, dV, \\quad M_c = \\frac{1}{V_c} \\int_c \\boldsymbol{\\xi} \\boldsymbol{\\xi}^T dV, \\quad \\mathbf{s}_f = \\frac{1}{A_f} \\int_f \\boldsymbol{\\eta} \\, dA, \\quad M_f = \\frac{1}{A_f} \\int_f \\boldsymbol{\\eta} \\boldsymbol{\\eta}^T dA, \\quad \\boldsymbol{\\eta} = \\mathbf{x} - \\mathbf{x}_f"
+    },
+    {
+      "env": "equation",
+      "tex": "\\mathbf{n}_c = \\frac{\\mathbf{r}_c}{|\\mathbf{r}_c|}, \\quad \\mathbf{r}_c = \\mathbf{g}_c + \\sum_{f} \\mathbf{g}_{N(f)}, \\quad \\mathbf{g} = \\nabla \\alpha"
+    },
+    {
+      "env": "equation",
+      "tex": "h_c = \\sqrt{12\\, \\mathbf{n}_c^T (M_c - \\mathbf{s}_c \\mathbf{s}_c^T) \\mathbf{n}_c}, \\quad \\hat\\beta_c = \\frac{\\beta}{h_c}"
+    },
+    {
+      "env": "equation",
+      "tex": "K_c = \\operatorname{sym}\\left(\\frac{1}{V_c} \\sum_f \\pm \\mathbf{S}_f \\otimes \\mathbf{n}_f\\right) \\min\\left(1, \\frac{c_K}{h_c \\|K_c\\|_F}\\right) \\quad (\\text{THINCQQ}), \\quad K_c = 0 \\quad (\\text{THINC})"
+    },
+    {
+      "env": "equation",
+      "tex": "D_c = \\sqrt{1 + \\frac{\\pi \\beta^2}{24}} \\, \\operatorname{atanh}(2 \\alpha_c - 1) - \\hat\\beta_c \\left(\\mathbf{n}_c \\cdot \\mathbf{s}_c + \\tfrac{1}{2} K_c : M_c\\right)"
+    },
+    {
+      "env": "equation",
+      "tex": "q_f = \\frac{1}{2}\\left[1 + \\tanh\\left(\\frac{\\hat\\beta_u m_f + D_u}{\\sqrt{1 + \\frac{\\pi}{2} \\hat\\beta_u^2 v_f}}\\right)\\right], \\quad v_f = \\mathbf{g}_u^T (M_f - \\mathbf{s}_f \\mathbf{s}_f^T) \\mathbf{g}_u, \\quad \\mathbf{g}_u = \\mathbf{n}_u + K_u \\boldsymbol{\\xi}_f"
+    },
+    {
+      "env": "equation",
+      "tex": "m_f = \\mathbf{n}_u \\cdot \\boldsymbol{\\xi}_f + \\tfrac{1}{2} \\boldsymbol{\\xi}_f^T K_u \\boldsymbol{\\xi}_f + \\mathbf{g}_u \\cdot \\mathbf{s}_f + \\tfrac{1}{2} K_u : M_f, \\quad \\boldsymbol{\\xi}_f = \\mathbf{x}_f - \\mathbf{x}_u"
+    },
+    {
+      "env": "equation",
+      "tex": "\\phi_L = \\phi_f \\alpha_u, \\quad A_f = \\phi_f q_f - \\phi_L"
+    },
+    {
+      "env": "equation",
+      "tex": "p = \\log_2\\left(\\frac{E_{N/2}}{E_N}\\right)"
+    }
+  ],
+  "parameters": {
+    "beta": 1.5,
+    "c_K": 0.25,
+    "eps_T": 1e-06,
+    "zalesak_R": 0.15,
+    "zalesak_centre_x": 0.5,
+    "zalesak_centre_y": 0.75,
+    "zalesak_slot_width": 0.05,
+    "zalesak_slot_top": 0.85,
+    "zalesak_omega": 1.0,
+    "zalesak_N": [
+      50,
+      100,
+      200
+    ],
+    "zalesak_steps_per_N": 20,
+    "rk_R": 0.15,
+    "rk_T": 8.0,
+    "rk_N": [
+      64,
+      128,
+      256
+    ],
+    "rk_steps_per_N": 40,
+    "advection_max_alpha_co": 0.5,
+    "advection_n_limiter_iters": 3,
+    "cw_lambda": 1.0,
+    "cw_La": 3000.0,
+    "cw_rho": 1.0,
+    "cw_sigma": 1.0,
+    "cw_mu": 0.018257418583505537,
+    "cw_a0": 0.01,
+    "cw_omega0": 11.136655993663416,
+    "cw_t_omega0_end": 25.0,
+    "cw_samples": 250,
+    "cw_sample_dt": 0.008979356106258328,
+    "cw_N": [
+      16,
+      32,
+      64
+    ],
+    "cw_steps_per_sample": [
+      3,
+      9,
+      24
+    ],
+    "drop_R": 0.25,
+    "drop_La": 12000.0,
+    "drop_rho": 1.0,
+    "drop_sigma": 1.0,
+    "drop_mu": 0.006454972243679028,
+    "drop_t_end": 0.5,
+    "drop_N": [
+      16,
+      32,
+      64
+    ],
+    "drop_steps": [
+      200,
+      500,
+      1300
+    ],
+    "drop_history_samples": 100,
+    "brackbill_dt_factor": 0.5,
+    "subsamples": 64,
+    "order_p_f": 1.0,
+    "order_band": [
+      0.7,
+      1.5
+    ],
+    "drop_jump_tol": 0.1,
+    "drop_ca_tol": 0.01,
+    "drop_growth_tol": 0.05,
+    "bounds_tol": 1e-12,
+    "advection_volume_tol": 1e-09,
+    "full_step_volume_tol": 1e-12,
+    "weideman_N": 32,
+    "rung": 0
+  },
+  "sources": [
+    {
+      "cite": "B. Xie, F. Xiao, Toward efficient and accurate interface capturing on arbitrary hybrid unstructured grids: the THINC method with quadratic surface representation and Gaussian quadrature, J. Comput. Phys. (2017) - the tanh profile, the quadratic surface, the cell-average constraint and the face average (cited, not read)",
+      "doi_or_url": "none (cited, not read)"
+    },
+    {
+      "cite": "Y.-L. Yoo, Moment-based approximation of cell and face integrals in THINC/QQ reconstruction on unstructured grids (2026) - the closed forms of the cell and face averages (equations only)",
+      "doi_or_url": "https://arxiv.org/abs/2609.38215"
+    },
+    {
+      "cite": "S. T. Zalesak, J. Comput. Phys. 31 (1979) 335-362 - the slotted disc and flux-corrected transport",
+      "doi_or_url": "10.1016/0021-9991(79)90051-2"
+    },
+    {
+      "cite": "W. J. Rider, D. B. Kothe, J. Comput. Phys. 141 (1998) 112-152 - the reversed vortex and the E1 norm",
+      "doi_or_url": "10.1006/jcph.1998.5906"
+    },
+    {
+      "cite": "A. Prosperetti, Phys. Fluids 24 (1981) 1217-1223 - the closed form of the damped capillary wave",
+      "doi_or_url": "10.1063/1.863522"
+    },
+    {
+      "cite": "S. Popinet, J. Comput. Phys. 228 (2009) 5838-5866 - the capillary-wave setup (La 3000), the RMS norm, the static droplet La 12000",
+      "doi_or_url": "10.1016/j.jcp.2009.04.042"
+    },
+    {
+      "cite": "J. U. Brackbill, D. B. Kothe, C. Zemach, J. Comput. Phys. 100 (1992) 335-354 - CSF and the capillary time-step limit",
+      "doi_or_url": "10.1016/0021-9991(92)90240-Y"
+    },
+    {
+      "cite": "M. M. Francois et al., J. Comput. Phys. 213 (2006) 141-173 - the static drop and balanced force",
+      "doi_or_url": "10.1016/j.jcp.2005.08.004"
+    },
+    {
+      "cite": "S. J. Cummins, M. M. Francois, D. B. Kothe, Comput. Struct. 83 (2005) 425-434 - the non-convergence of VOF curvature",
+      "doi_or_url": "10.1016/j.compstruc.2004.08.017"
+    },
+    {
+      "cite": "B. Lafaurie et al., J. Comput. Phys. 113 (1994) 134-147 - the spurious-current Ca scale",
+      "doi_or_url": "10.1006/jcph.1994.1123"
+    },
+    {
+      "cite": "S. S. Deshpande, L. Anumolu, M. F. Trujillo, Comput. Sci. Discov. 5 (2012) 014016 - algebraic-VOF behaviour on these tests",
+      "doi_or_url": "10.1088/1749-4699/5/1/014016"
+    },
+    {
+      "cite": "J. A. C. Weideman, SIAM J. Numer. Anal. 31 (1994) 1497-1518 - the Faddeeva approximation",
+      "doi_or_url": "10.1137/0731077"
+    },
+    {
+      "cite": "I. O. Kerner, Numer. Math. 8 (1966) 290-294 - simultaneous root iteration",
+      "doi_or_url": "10.1007/BF02162564"
+    },
+    {
+      "cite": "P. J. Roache, J. Fluids Eng. 124 (2002) 4-10 - the known-zero-limit order (docs/17 A137)",
+      "doi_or_url": "10.1115/1.1436090"
+    },
+    {
+      "cite": "docs/19-vv-plan.md 4.1, 4.3, 7-1, 8 - the REDUCED levels, the VER-15 row, the harness level, the result format",
+      "doi_or_url": "docs/19-vv-plan.md"
+    }
+  ]
+}

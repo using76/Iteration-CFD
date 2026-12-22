@@ -51,6 +51,7 @@ use crate::marangoni::MarangoniModel;
 use crate::mesh::HostMesh;
 use crate::timescheme::DdtScheme;
 use crate::vof::{PhaseChangeModel, VofControls, VofProperties, VofRas, VofThermal, VOF_RAS_MODELS};
+use crate::vof_thinc::{ThincControls, ALPHA_DIV_MENU, THINC_NOTE};
 use crate::{Label, Scalar, Vec3};
 
 /// The section every refusal of this route names.
@@ -233,6 +234,9 @@ pub struct LoweredVof {
     /// `Some` only for a non-zero `dSigmaDT`.
     pub marangoni: Option<MarangoniModel>,
     pub phase_change: Option<PhaseChangeModel>,
+    /// SPEC-LIT 20.13: the THINC spelling of `numerics.div`'s alpha entry,
+    /// which [`lower_for_vof`] reads - the block does not hold it.
+    pub thinc: Option<ThincControls>,
 }
 
 impl JsonVof {
@@ -299,6 +303,7 @@ impl JsonVof {
             max_alpha_sub_cycles: alpha.and_then(|a| a.max_alpha_sub_cycles),
             marangoni: self.marangoni.as_ref().map(|m| m.lower(sigma, initial_t)).transpose()?.flatten(),
             phase_change: self.phase_change.as_ref().map(|p| p.lower(&self.phases, &props)).transpose()?,
+            thinc: None,
         })
     }
 }
@@ -458,7 +463,20 @@ impl JsonPhaseChange {
 /// other drivers run are refused by the first; `LoweredCase`'s own refusers
 /// stay as the backstop.
 pub fn lower_for_vof(json: &JsonCase) -> Result<LoweredCase> {
-    let l = refuse_for_vof(json)?.lower()?;
+    let mut c = refuse_for_vof(json)?;
+    let alpha = Equations::of(&c).alpha;
+    let thinc = stated_thinc(&c, alpha.trim_start_matches("alpha."))?;
+    if thinc.is_some() {
+        // THINC is the alpha step's scheme and none of the convection schemes
+        // the shared lowering parses.
+        for key in alpha_div_keys("phi", &alpha).iter().chain(&alpha_div_keys("phirb", &alpha)) {
+            c.numerics.div.remove(key);
+        }
+    }
+    let mut l = c.lower()?;
+    if let Some(v) = &mut l.vof {
+        v.thinc = thinc;
+    }
     l.refuse_parcels()?;
     l.refuse_chemistry()?;
     l.refuse_radiation()?;
@@ -792,17 +810,29 @@ fn first_stated(c: &JsonCase, keys: &[String]) -> Option<String> {
     keys.iter().find(|k| c.numerics.div.contains_key(*k)).cloned()
 }
 
+/// The two spellings of the alpha flux `t`'s `numerics.div` key.
+fn alpha_div_keys(t: &str, alpha: &str) -> Vec<String> {
+    vec![format!("div({t},{alpha})"), format!("div({t},alpha)")]
+}
+
+/// The THINC scheme this case names for its alpha flux (SPEC-LIT 20.13).
+fn stated_thinc(c: &JsonCase, phase1: &str) -> Result<Option<ThincControls>> {
+    let Some(key) = first_stated(c, &alpha_div_keys("phi", &format!("alpha.{phase1}"))) else { return Ok(None) };
+    ThincControls::parse_entry(&c.numerics.div[&key], &format!("numerics.div.{key}")).transpose()
+}
+
 /// `numerics.div`: the entries this run reads, and the refusal of any other.
-/// An alpha entry is judged here (SPEC-LIT 20.2: `Gauss linear` only); a
-/// `default` is not, because the format requires one and it cannot say
-/// `none`.
+/// An alpha entry is judged here (SPEC-LIT 20.2's `Gauss linear`, or SPEC-LIT
+/// 20.13's THINC on the phi one, beside which neither spelling of the
+/// compression reaches anything); a `default` is not, because the format
+/// requires one and it cannot say `none`.
 fn refuse_div(c: &JsonCase, run: &Equations) -> Result<()> {
     let s = |k: &str| k.to_string();
     let alpha = &run.alpha;
     let mut pairs = vec![
         vec![s("div(rhoPhi,U)"), s("div(phi,U)")],
-        vec![format!("div(phi,{alpha})"), s("div(phi,alpha)")],
-        vec![format!("div(phirb,{alpha})"), s("div(phirb,alpha)")],
+        alpha_div_keys("phi", alpha),
+        alpha_div_keys("phirb", alpha),
     ];
     if run.energy {
         pairs.push(vec![s("div(rhoPhi,T)"), s("div(phi,T)")]);
@@ -823,13 +853,24 @@ fn refuse_div(c: &JsonCase, run: &Equations) -> Result<()> {
             ));
         }
     }
-    for key in read[1..3].iter().flatten() {
+    if stated_thinc(c, alpha.trim_start_matches("alpha."))?.is_some() {
+        if let Some(key) = &read[2] {
+            unsupported_note(&format!("numerics.div.{key}"), c.numerics.div[key].trim(), &[], THINC_NOTE, "ignored", ())?;
+        }
+        if let Some(v) = c.vof.as_ref().and_then(|v| v.alpha.as_ref()).and_then(|a| a.c_alpha) {
+            unsupported_note("vof.alpha.cAlpha", &v.to_string(), &[], THINC_NOTE, "ignored", ())?;
+        }
+        return Ok(());
+    }
+    let menus: [&[&str]; 2] = [&ALPHA_DIV_MENU, &["Gauss linear"]];
+    for (key, menu) in read[1..3].iter().zip(menus) {
+        let Some(key) = key else { continue };
         let raw = c.numerics.div[key].trim();
         if raw.split_whitespace().collect::<Vec<_>>() != ["Gauss", "linear"] {
             unsupported_note(
                 &format!("numerics.div.{key}"),
                 raw,
-                &["Gauss linear"],
+                menu,
                 &format!(
                     "the alpha step is the FCT of SPEC-LIT 20.2: a linear high-order face value plus cAlpha \
                      compression, limited by Zalesak's limiter. Compression is set by vof.alpha.cAlpha, not by the \
@@ -1117,6 +1158,12 @@ pub fn vof_phase_change(l: &LoweredCase) -> Result<Option<PhaseChangeModel>> {
     Ok(block(l)?.phase_change)
 }
 
+/// The THINC controls `numerics.div` states, what
+/// `ThincControls::from_case` reads from `divSchemes` (SPEC-LIT 20.13).
+pub fn vof_thinc(l: &LoweredCase) -> Result<Option<ThincControls>> {
+    Ok(block(l)?.thinc)
+}
+
 /// The raw polyMesh of the case, for the SAME `build_host_mesh` the
 /// dictionary route calls: [`LoweredCase::build_raw_mesh`], and on a wedge
 /// (whose builder names its own patches) under the case's boundary names, as
@@ -1219,11 +1266,13 @@ pub mod twin {
         G5,
         /// Two outer passes with backward.
         G6,
+        /// THINC, with no compression coefficient on either side.
+        G7,
     }
 
     impl Group {
-        pub const ALL: [Self; 9] =
-            [Self::G1, Self::G1b, Self::G2, Self::G2w, Self::G3, Self::G4c, Self::G4L, Self::G5, Self::G6];
+        pub const ALL: [Self; 10] =
+            [Self::G1, Self::G1b, Self::G2, Self::G2w, Self::G3, Self::G4c, Self::G4L, Self::G5, Self::G6, Self::G7];
 
         fn energy(self) -> bool {
             matches!(self, Self::G3 | Self::G4L)
@@ -1304,6 +1353,11 @@ pub mod twin {
         } else {
             r#""solver": "PBiCGStab", "preconditioner": "DIC""#
         };
+        let (c_alpha, div_alpha) = if g == Group::G7 {
+            ("", ", \"div(phi,alpha.water)\": \"Gauss THINC 2\"")
+        } else {
+            ("\"cAlpha\": 0.8, ", "")
+        };
         let adaptive = if g == Group::G1b { ", \"adjustTimeStep\": true, \"maxCo\": 0.5" } else { "" };
         format!(
             r#"{{
@@ -1329,7 +1383,7 @@ pub mod twin {
     ],
     "sigma": 0.0728,
     "alpha": {{
-      "cAlpha": 0.8, "nAlphaSubCycles": 2, "nAlphaLimiterIters": 2,
+      {c_alpha}"nAlphaSubCycles": 2, "nAlphaLimiterIters": 2,
       "maxAlphaCo": 0.4, "maxAlphaSubCycles": 50
     }}{block}
   }},
@@ -1351,7 +1405,7 @@ pub mod twin {
     "ddt": "{ddt}",
     "div": {{
       "default": "Gauss upwind",
-      "div(rhoPhi,U)": "Gauss linearUpwind grad(U)"{div_t}{div_ras}
+      "div(rhoPhi,U)": "Gauss linearUpwind grad(U)"{div_alpha}{div_t}{div_ras}
     }},
     "grad": "Gauss linear",
     "laplacian": {{ "snGrad": "uncorrected", "nonOrthogonalCorrectors": 0 }},
@@ -1478,6 +1532,10 @@ pub mod twin {
         }
         match g {
             Group::G1 | Group::G2 | Group::G2w => {}
+            Group::G7 => {
+                edit(sol, "    cAlpha          0.8;\n", "")?;
+                edit(sch, rho_u, &format!("{rho_u}\n    div(phi,alpha.water) Gauss THINC 2;"))?;
+            }
             Group::G1b => edit(cd, "deltaT          0.0005;", "deltaT          0.0005;\nadjustTimeStep  yes;\nmaxCo           0.5;")?,
             Group::G3 => append("dSigmaDT -5e-4;\nT0 350;\n")?,
             Group::G4c => append(
@@ -1566,6 +1624,7 @@ mod tests {
         s.insert("thermal", format!("{:?}", vof_thermal(&l, &props)?));
         put_ras(&mut s, &vof_ras(&l, &props, &ctrl)?);
         s.insert("phase_change", format!("{:?}", vof_phase_change(&l)?));
+        s.insert("thinc", format!("{:?}", vof_thinc(&l)?));
         let f = vof_fields(&l, &hm)?;
         s.insert("alpha", format!("{:?}", f.alpha));
         s.insert("U", format!("{:?}", f.u));
@@ -1596,6 +1655,7 @@ mod tests {
         let ras = VofRas::from_case(dir, &props, &ctrl)?;
         put_ras(&mut s, &ras);
         s.insert("phase_change", format!("{:?}", PhaseChangeModel::from_case(dir, &props)?));
+        s.insert("thinc", format!("{:?}", ThincControls::from_case(dir, &names[0])?));
         let scalar = |name: &str| read_scalar_field(&start.join(name), n);
         s.insert("alpha", format!("{:?}", scalar(&format!("alpha.{}", names[0]))?));
         s.insert("U", format!("{:?}", read_vector_field(&start.join("U"), n)?));
@@ -2273,5 +2333,66 @@ mod tests {
         assert_eq!(names(&hm), names(&l.build_host_mesh().expect("the lowered mesh")));
         assert!(hm.wedge.is_some(), "the wedge is not derived");
         vof_fields(&l, &hm).expect("fields");
+    }
+
+    /// L-J7: the JSONC spellings of SPEC-LIT 20.13, read and refused by their
+    /// keys.
+    #[test]
+    fn the_jsonc_thinc_keys_are_read_and_refused_by_name() {
+        use crate::vof_thinc::ThincSurface;
+        let _g = permissive_test_guard();
+        set_permissive(false);
+        let div = |entries: &[(&str, &str)]| {
+            let mut v = json!({ "default": "Gauss upwind", "div(rhoPhi,U)": "Gauss linearUpwind grad(U)" });
+            for (k, to) in entries {
+                v[*k] = json!(to);
+            }
+            v
+        };
+        let read = |entries: &[(&str, &str)], c_alpha: Value| -> Result<Option<ThincControls>> {
+            vof_thinc(&lower_text(&with(
+                &base_json(),
+                &[("/numerics/div", div(entries)), ("/vof/alpha/cAlpha", c_alpha)],
+            ))?)
+        };
+        let thinc = |beta: Scalar, surface| Some(ThincControls { beta, surface });
+        let key = "div(phi,alpha.water)";
+
+        assert_eq!(read(&[], json!(0.8)).expect("no THINC"), None);
+        assert_eq!(read(&[(key, "Gauss linear")], json!(0.8)).expect("Gauss linear"), None);
+        assert_eq!(read(&[(key, "Gauss THINC")], Value::Null).expect("THINC"), thinc(1.5, ThincSurface::Linear));
+        assert_eq!(
+            read(&[("div(phi,alpha)", "Gauss THINCQQ 2")], Value::Null).expect("THINCQQ"),
+            thinc(2.0, ThincSurface::Quadratic)
+        );
+        let path = "numerics.div.div(phi,alpha.water)";
+        let phirb = "div(phirb,alpha.water)";
+        for (entries, c_alpha, wanted) in [
+            (vec![(key, "Gauss THINC 0.3")], Value::Null, vec!["beta = 0.3", path, "SPEC-LIT 20.13"]),
+            (vec![(key, "Gauss THINC abc")], Value::Null, vec!["beta", path, "SPEC-LIT 20.13"]),
+            (vec![(key, "Gauss THINC 1.5 extra")], Value::Null, vec![path, "SPEC-LIT 20.13"]),
+            (vec![(key, "Gauss THINC")], json!(0.8), vec!["vof.alpha.cAlpha", "SPEC-LIT 20.13"]),
+            (
+                vec![(key, "Gauss THINC"), (phirb, "Gauss linear")],
+                Value::Null,
+                vec!["numerics.div.div(phirb,alpha.water)", "SPEC-LIT 20.13"],
+            ),
+            (vec![(key, "Gauss upwind")], Value::Null, vec![path, "Gauss THINC <beta>", "Gauss THINCQQ <beta>"]),
+            (vec![(phirb, "Gauss THINC 1.5")], Value::Null, vec!["numerics.div.div(phirb,alpha.water)", "Gauss linear"]),
+        ] {
+            let e = read(&entries, c_alpha).expect_err(&format!("{entries:?}")).to_string();
+            for w in wanted {
+                assert!(e.contains(w), "{entries:?}: {e} does not name {w}");
+            }
+        }
+        // The default is not the alpha entry, whatever it spells.
+        let default = with(&base_json(), &[("/numerics/div/default", json!("Gauss THINC 1.5"))]);
+        assert!(!matches!(lower_text(&default).and_then(|l| vof_thinc(&l)), Ok(Some(_))), "a default turned THINC on");
+
+        set_permissive(true);
+        let both = [(key, "Gauss THINC"), (phirb, "Gauss linear")];
+        let on = read(&both, json!(0.8)).expect("-permissive ignores what THINC does not read");
+        set_permissive(false);
+        assert_eq!(on, thinc(1.5, ThincSurface::Linear));
     }
 }

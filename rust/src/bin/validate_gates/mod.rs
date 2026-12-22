@@ -207,7 +207,9 @@ pub(crate) mod ver02;
 /// N = 50/100/200 and 64/128/256), the damped capillary wave against
 /// Prosperetti's (1981) closed form evaluated live (N = 16/32/64 per
 /// wavelength) and the static drop (N = 16/32/64), with the result document
-/// of docs/19 8 and an exact other-engine merge.
+/// of docs/19 8 and an exact other-engine merge. Its variants run the same
+/// cases with opt-in options of the alpha step on (VER-15-VOF10, SPEC-LIT
+/// §20.13), each a section with a document of its own.
 pub(crate) mod ver15;
 
 /// docs/19 4.3, Gate VER-18 (SPEC-LIT §133.16): species transport through

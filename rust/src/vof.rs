@@ -40,7 +40,9 @@
 //!     ICMF-2001; Patankar (1980) §4.2 for the pointwise-implicit source;
 //!     §20.9 (T20-VOF-06), thermal phase change through the same hook:
 //!     W. H. Lee, in T. N. Veziroglu (ed.), *Multiphase Transport*,
-//!     Hemisphere (1980), with the latent heat in §20.7's energy equation.
+//!     Hemisphere (1980), with the latent heat in §20.7's energy equation;
+//!     §20.13 (T20-VOF-10a), THINC interface sharpening as an option of the
+//!     alpha step, with the sources `src/vof_thinc.rs` names.
 //! No GPL-licensed source was consulted.
 //!
 //! # What this module owns
@@ -106,6 +108,16 @@
 //! energy solve adds the explicit latent source `V mdot (L + (cp1 - cp2)
 //! T_sat)` with the step's `mdot`. The cavitation models refuse the energy
 //! equation, so the latent source is Lee's alone.
+//!
+//! With THINC on ([`Vof::enable_thinc`], §20.13) step 2 takes its high-order
+//! face value from the face average of a tanh reconstruction of the upwind
+//! cell instead of §20.1's linear interpolate plus compression: each
+//! sub-cycle builds the gradient, `vofThincRing`, `vofThincCell` and
+//! `vofThincFlux` where it built the face normal, the compression flux and
+//! `vofAlphaFlux`, and the step's Courant number loses its `1 + c_alpha`,
+//! there being no compression flux to bound. The boundary flux, the limiter,
+//! the accumulation and every later step are the same launches. Without it
+//! nothing of THINC is loaded, allocated or launched.
 //!
 //! Step 2 comes first because steps 3 and 4 are statements about the *new*
 //! `alpha`, and because the momentum equation must see a `rho_phi` consistent
@@ -194,6 +206,7 @@ use crate::contact_angle::{self, ContactAngleDevice, ContactAngleFaces};
 use crate::marangoni::{self, Marangoni, MarangoniModel};
 use crate::momentum::BuoyancyCoeffs;
 use crate::solver::{self, SolverKernels, SolverPerformance, SolverWorkspace};
+use crate::vof_thinc::{ThincControls, ThincGeometry, ThincSurface, ALPHA_DIV_MENU};
 use crate::timescheme::{self, DdtCoeffs, DdtScheme, TimeKernels};
 use crate::{Label, Scalar, Tensor, Vec3};
 
@@ -1279,6 +1292,9 @@ pub struct Vof<'m> {
     /// SPEC-LIT 20.8: cavitation, when [`Self::enable_phase_change`] turned it on.
     phase_change: Option<VofPhaseChange>,
 
+    /// SPEC-LIT 20.13: THINC, when [`Self::enable_thinc`] turned it on.
+    thinc: Option<VofThinc>,
+
     /// SPEC-LIT 20.10: the p_rgh solve's own GAMG backend (its hierarchy,
     /// workspace and kernels), built by `new` iff `ctrl.p_solver` names GAMG
     /// as the solver or the preconditioner. `None` issues exactly the solve
@@ -1300,6 +1316,46 @@ pub struct Vof<'m> {
 
     pinned: bool,
     reference_cell: usize,
+}
+
+/// SPEC-LIT 20.13's buffers and kernels, loaded and allocated by
+/// [`Vof::enable_thinc`] alone.
+struct VofThinc {
+    ctrl: ThincControls,
+    ring_k: CudaFunction,
+    cell_k: CudaFunction,
+    flux_k: CudaFunction,
+
+    // The moments of ThincGeometry; six numbers per M.
+    s_c: DevBuf<Vec3>,
+    m_c: DevBuf<Scalar>,
+    /// Internal faces, then boundary faces; `vofThincFlux` reads the first.
+    s_f: DevBuf<Vec3>,
+    m_f: DevBuf<Scalar>,
+
+    // One sub-cycle's reconstruction.
+    ring: DevBuf<Vec3>,
+    nrm: DevBuf<Vec3>,
+    kq: DevBuf<Scalar>,
+    dcon: DevBuf<Scalar>,
+    bhat: DevBuf<Scalar>,
+    iface: DevBuf<Label>,
+}
+
+/// What [`Vof::thinc_probe`] downloads.
+#[doc(hidden)]
+pub struct ThincProbe {
+    pub grad: Vec<Vec3>,
+    pub ring: Vec<Vec3>,
+    pub iface: Vec<Label>,
+    pub n: Vec<Vec3>,
+    pub k: Vec<[Scalar; 6]>,
+    pub d: Vec<Scalar>,
+    pub bhat: Vec<Scalar>,
+    /// `q_f` from the owner (`phi > 0`) and from the neighbour (`phi < 0`),
+    /// internal faces.
+    pub q_owner: Vec<Scalar>,
+    pub q_neighbour: Vec<Scalar>,
 }
 
 /// SPEC-LIT 20.11's backward buffers: `rho^{n-2}`, the previous step's mass
@@ -1561,6 +1617,7 @@ impl<'m> Vof<'m> {
             stress_live: false,
             energy: None,
             phase_change: None,
+            thinc: None,
             p_gamg,
 
             phi_n1,
@@ -2302,6 +2359,169 @@ impl<'m> Vof<'m> {
         Ok(())
     }
 
+    /// Turn THINC on (SPEC-LIT 20.13): the alpha step's high-order face value
+    /// becomes the face average of the upwind cell's reconstruction. Call
+    /// after [`Vof::new`] and before [`Vof::initialise`].
+    pub fn enable_thinc(&mut self, gpu: &Gpu, geom: &ThincGeometry, ctrl: ThincControls) -> Result<()> {
+        ctrl.validate()?;
+        if self.thinc.is_some() {
+            return Err(Error::Config("Vof::enable_thinc: called twice (SPEC-LIT 20.13)".into()));
+        }
+        let m = self.m;
+        let (n, nf) = (m.n_cells, m.n_internal_faces + m.n_boundary_faces);
+        if geom.n_cells() != n || geom.n_faces() != nf {
+            return Err(Error::Config(format!(
+                "Vof::enable_thinc: the moments of a mesh with ({}, {}) cells/faces on one with ({n}, {nf}) (SPEC-LIT \
+                 20.13)",
+                geom.n_cells(),
+                geom.n_faces()
+            )));
+        }
+        // f64 to `Scalar` once, here.
+        let split = |k: usize, of: &dyn Fn(usize) -> (crate::DVec3, [f64; 6])| {
+            let (mut s, mut t) = (Vec::with_capacity(k), Vec::with_capacity(6 * k));
+            for i in 0..k {
+                let (a, b) = of(i);
+                s.push(Vec3::new(a.x as Scalar, a.y as Scalar, a.z as Scalar));
+                t.extend(b.map(|x| x as Scalar));
+            }
+            (s, t)
+        };
+        let (s_c, m_c) = split(n, &|c| geom.cell(c));
+        let (s_f, m_f) = split(nf, &|f| geom.face(f));
+
+        let ks = KernelSet::new(gpu, crate::kernels::VOF_THINC)?;
+        let one = n.max(1);
+        self.thinc = Some(VofThinc {
+            ctrl,
+            ring_k: ks.func("vofThincRing")?,
+            cell_k: ks.func("vofThincCell")?,
+            flux_k: ks.func("vofThincFlux")?,
+            s_c: gpu.upload(&s_c)?,
+            m_c: gpu.upload(&m_c)?,
+            s_f: gpu.upload(&s_f)?,
+            m_f: gpu.upload(&m_f)?,
+            ring: gpu.zeros(one)?,
+            nrm: gpu.zeros(one)?,
+            kq: gpu.zeros(6 * one)?,
+            dcon: gpu.zeros(one)?,
+            bhat: gpu.zeros(one)?,
+            iface: gpu.zeros(one)?,
+        });
+        Ok(())
+    }
+
+    pub fn thinc_is_on(&self) -> bool {
+        self.thinc.is_some()
+    }
+
+    pub fn thinc(&self) -> Option<&ThincControls> {
+        self.thinc.as_ref().map(|t| &t.ctrl)
+    }
+
+    /// SPEC-LIT 20.13: the gradient of the current `alpha`, its face-ring sum
+    /// and every cell's reconstruction. No-op without THINC.
+    fn reconstruct_thinc(&mut self, gpu: &Gpu) -> Result<()> {
+        let m = self.m;
+        let n = m.n_cells;
+        let Self { fvk, grad_alpha, alpha, ctrl, thinc, eps_n, .. } = self;
+        let Some(t) = thinc.as_mut().filter(|_| n > 0) else { return Ok(()) };
+        fv::fvc_grad_scalar_scheme(gpu, fvk, grad_alpha, alpha, m, ctrl.grad_alpha)?;
+
+        let nl = n as Label;
+        let eps_t = 1e-6 as Scalar;
+        let c_k = ThincControls::CURVATURE_LIMIT;
+        let quadratic: Label = if t.ctrl.surface == ThincSurface::Quadratic { 1 } else { 0 };
+        unsafe {
+            gpu.stream()
+                .launch_builder(&t.ring_k)
+                .arg(&mut t.ring)
+                .arg(&*grad_alpha)
+                .arg(&m.owner)
+                .arg(&m.neighbour)
+                .arg(&m.cf_offset)
+                .arg(&m.cf_face)
+                .arg(&m.cf_own)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+            gpu.stream()
+                .launch_builder(&t.cell_k)
+                .arg(&mut t.nrm)
+                .arg(&mut t.kq)
+                .arg(&mut t.dcon)
+                .arg(&mut t.bhat)
+                .arg(&mut t.iface)
+                .arg(&alpha.f)
+                .arg(&*grad_alpha)
+                .arg(&t.ring)
+                .arg(&m.weights)
+                .arg(&m.sf)
+                .arg(&m.owner)
+                .arg(&m.neighbour)
+                .arg(&m.cf_offset)
+                .arg(&m.cf_face)
+                .arg(&m.cf_own)
+                .arg(&m.v)
+                .arg(&t.s_c)
+                .arg(&t.m_c)
+                .arg(&t.ctrl.beta)
+                .arg(&eps_t)
+                .arg(&*eps_n)
+                .arg(&c_k)
+                .arg(&quadratic)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+        }
+        Ok(())
+    }
+
+    /// Zalesak steps 1 to 3 under THINC: `phi_L` as always, `phi_H` the flux
+    /// of the upwind cell's face average (SPEC-LIT 20.13); the boundary flux
+    /// is the one every alpha step uses.
+    fn build_thinc_fluxes(&mut self, gpu: &Gpu) -> Result<()> {
+        self.reconstruct_thinc(gpu)?;
+        let m = self.m;
+        if let Some(t) = &self.thinc {
+            launch_thinc_flux(gpu, t, &mut self.phi_l, &mut self.anti, &self.alpha.f, &self.phi.f, m)?;
+        }
+        self.build_alpha_boundary_flux(gpu)
+    }
+
+    /// The reconstruction of the current `alpha`, and every internal face's
+    /// average from both of its cells. A test hook: it leaves `phi` and the
+    /// step's fluxes alone.
+    #[doc(hidden)]
+    pub fn thinc_probe(&mut self, gpu: &Gpu) -> Result<ThincProbe> {
+        let m = self.m;
+        field_ops::correct_boundary_conditions(gpu, &self.fldk, &mut self.alpha, m)?;
+        self.reconstruct_thinc(gpu)?;
+        let Some(t) = &self.thinc else {
+            return Err(Error::Config("Vof::thinc_probe without enable_thinc (SPEC-LIT 20.13)".into()));
+        };
+        let mag = gpu.download(&m.mag_sf)?;
+        let from = |sign: Scalar| -> Result<Vec<Scalar>> {
+            let phi: Vec<Scalar> = mag.iter().map(|&a| sign * a).collect();
+            let phi = gpu.upload(&phi)?;
+            let mut lo: DevBuf<Scalar> = gpu.zeros(mag.len())?;
+            let mut anti: DevBuf<Scalar> = gpu.zeros(mag.len())?;
+            launch_thinc_flux(gpu, t, &mut lo, &mut anti, &self.alpha.f, &phi, m)?;
+            let (lo, anti) = (gpu.download(&lo)?, gpu.download(&anti)?);
+            Ok(lo.iter().zip(&anti).zip(&mag).map(|((l, a), s)| (l + a) / (sign * s)).collect())
+        };
+        let (q_owner, q_neighbour) = (from(1.0)?, from(-1.0)?);
+        Ok(ThincProbe {
+            grad: gpu.download(&self.grad_alpha)?,
+            ring: gpu.download(&t.ring)?,
+            iface: gpu.download(&t.iface)?,
+            n: gpu.download(&t.nrm)?,
+            k: gpu.download(&t.kq)?.chunks_exact(6).map(|c| std::array::from_fn(|i| c[i])).collect(),
+            d: gpu.download(&t.dcon)?,
+            bhat: gpu.download(&t.bhat)?,
+            q_owner,
+            q_neighbour,
+        })
+    }
+
     /// Zalesak steps 1 to 3: `phi_L`, and `A = phi_H - phi_L`.
     fn build_alpha_fluxes(&mut self, gpu: &Gpu) -> Result<()> {
         let m = self.m;
@@ -2325,7 +2545,12 @@ impl<'m> Vof<'m> {
                     .launch(cfg_for(nif))?;
             }
         }
+        self.build_alpha_boundary_flux(gpu)
+    }
 
+    /// The boundary half of `phi_L`: upwind, with no antidiffusive part.
+    fn build_alpha_boundary_flux(&mut self, gpu: &Gpu) -> Result<()> {
+        let m = self.m;
         let nbf = m.n_boundary_faces;
         if nbf > 0 {
             let nl = nbf as Label;
@@ -2435,7 +2660,13 @@ impl<'m> Vof<'m> {
 
         // The compression flux is bounded by c_alpha times the advective one
         // (|n_f·Sf| <= |Sf|), so this never underestimates the total.
-        let co = co_rate * dt * (1.0 + self.props.c_alpha);
+        // THINC forms no compression flux (SPEC-LIT 20.13), so its step is
+        // bounded by the advective one alone.
+        let co = if self.thinc.is_some() {
+            co_rate * dt
+        } else {
+            co_rate * dt * (1.0 + self.props.c_alpha)
+        };
 
         if !co.is_finite() {
             return Err(Error::Config(format!(
@@ -2519,12 +2750,17 @@ impl<'m> Vof<'m> {
         for _ in 0..n_sub {
             field_ops::correct_boundary_conditions(gpu, &self.fldk, &mut self.alpha, m)?;
 
-            // §20.1: the compression direction, from the interface normal.
-            self.update_face_normal(gpu)?;
-            self.update_compression_flux(gpu)?;
+            if self.thinc.is_some() {
+                // SPEC-LIT 20.13: §20.2 steps 1-3 on the reconstruction.
+                self.build_thinc_fluxes(gpu)?;
+            } else {
+                // §20.1: the compression direction, from the interface normal.
+                self.update_face_normal(gpu)?;
+                self.update_compression_flux(gpu)?;
 
-            // §20.2 steps 1-3.
-            self.build_alpha_fluxes(gpu)?;
+                // §20.2 steps 1-3.
+                self.build_alpha_fluxes(gpu)?;
+            }
 
             // The flux that will be applied, before any correction: the
             // low-order one.
@@ -4435,6 +4671,45 @@ fn launch_rho_phi(
     Ok(())
 }
 
+/// `vofThincFlux` over the internal faces, on the flux `phi` it is given.
+fn launch_thinc_flux(
+    gpu: &Gpu,
+    t: &VofThinc,
+    phi_l: &mut DevBuf<Scalar>,
+    anti: &mut DevBuf<Scalar>,
+    alpha: &DevBuf<Scalar>,
+    phi: &DevBuf<Scalar>,
+    m: &GpuMesh,
+) -> Result<()> {
+    let nif = m.n_internal_faces;
+    if nif == 0 {
+        return Ok(());
+    }
+    let nl = nif as Label;
+    unsafe {
+        gpu.stream()
+            .launch_builder(&t.flux_k)
+            .arg(phi_l)
+            .arg(anti)
+            .arg(alpha)
+            .arg(phi)
+            .arg(&t.nrm)
+            .arg(&t.kq)
+            .arg(&t.dcon)
+            .arg(&t.bhat)
+            .arg(&t.iface)
+            .arg(&m.c)
+            .arg(&m.cf)
+            .arg(&t.s_f)
+            .arg(&t.m_f)
+            .arg(&m.owner)
+            .arg(&m.neighbour)
+            .arg(&nl)
+            .launch(cfg_for(nif))?;
+    }
+    Ok(())
+}
+
 fn launch_accumulate(
     gpu: &Gpu,
     k: &CudaFunction,
@@ -4813,7 +5088,7 @@ fn sub_cycle_count_error(key: &str, n: Label, max: Label) -> Error {
 
 /// One alpha entry as the case wrote it: the full key, the raw text and
 /// the value it reads as (T20-VOF-01).
-type AlphaEntry<T> = Option<(String, String, T)>;
+pub(crate) type AlphaEntry<T> = Option<(String, String, T)>;
 
 /// A count at `key`: absent is `None`; a token that is not a whole number
 /// goes through [`crate::io::contract::unreadable`] (absent under
@@ -4863,6 +5138,37 @@ fn one_spelling<T: PartialEq + Copy>(a: AlphaEntry<T>, b: AlphaEntry<T>) -> Resu
         (Some(x), _) => Ok(Some(x)),
         (None, y) => Ok(y),
     }
+}
+
+/// §20.1's `c_alpha`, the one reader of both its places. `<algo>/cAlpha` is
+/// where this crate writes it - whichever algorithm dictionary the case
+/// wrote, `PIMPLE` when none (T20-VOF-01: it used to be the literal `PIMPLE`
+/// only); `solvers/alpha.<phase1>/cAlpha` is where OpenFOAM's own cases put
+/// it. Both are accepted, and two different values are refused.
+pub(crate) fn c_alpha_entry(d: &FoamDict, phase1: &str) -> Result<AlphaEntry<Scalar>> {
+    let algo = crate::io::case::AlgorithmControls::read(d);
+    let dict = if algo.dict.is_empty() { "PIMPLE" } else { algo.dict };
+    let from_solver = match d.resolve("solvers", &format!("alpha.{phase1}"))? {
+        Some(k) => alpha_scalar(d, &format!("solvers/{k}/cAlpha"))?,
+        None => None,
+    };
+    let from_algo = alpha_scalar(d, &format!("{dict}/cAlpha"))?;
+    one_spelling(from_solver, from_algo)
+}
+
+/// The `divSchemes` entry a case names for the alpha flux `t` (`phi` or
+/// `phirb`): `div(t,alpha.<phase1>)`, else `div(t,alpha)`, as its key and its
+/// text. `divSchemes/default` is not one.
+pub(crate) fn named_alpha_div(d: &FoamDict, t: &str, phase1: &str) -> Result<Option<(String, String)>> {
+    let found = match d.resolve("divSchemes", &format!("div({t},alpha.{phase1})"))? {
+        Some(k) => Some(k),
+        None => d.resolve("divSchemes", &format!("div({t},alpha)"))?,
+    };
+    Ok(found.map(|k| {
+        let key = format!("divSchemes/{k}");
+        let raw = d.get_or(&key, "").trim().to_string();
+        (key, raw)
+    }))
 }
 
 /// The registry's spellings of the three closures `ofgpu-vof` runs in the
@@ -5050,22 +5356,25 @@ const ALPHA_ENTRIES: [&str; 6] = [
 
 /// T20-VOF-01, SPEC-LIT 13.4 and 20.2: `div(phi,alpha...)` and
 /// `div(phirb,alpha...)`. The alpha step's high-order face value is linear
-/// for both the convective and the compression term, so `Gauss linear` is
-/// the one value that maps; anything else is refused by name. Looked up as
-/// `div(T,alpha.<phase1>)`, then `div(T,alpha)`, then `divSchemes/default`
-/// unless that is `none` or empty; no entry at all is accepted.
+/// for both the convective and the compression term, so `Gauss linear` maps;
+/// on a named `div(phi,alpha...)` the THINC spellings of SPEC-LIT 20.13 do
+/// too, which [`ThincControls::from_case`] reads. Anything else is refused by
+/// name. Looked up as `div(T,alpha.<phase1>)`, then `div(T,alpha)`, then
+/// `divSchemes/default` unless that is `none` or empty; no entry at all is
+/// accepted.
 fn check_alpha_div_schemes(s: &FvSchemes, phase1: &str) -> Result<()> {
     let d = s.dict();
     for t in ["phi", "phirb"] {
-        let full = format!("div({t},alpha.{phase1})");
-        let found = match d.resolve("divSchemes", &full)? {
-            Some(k) => Some(k),
-            None => d.resolve("divSchemes", &format!("div({t},alpha)"))?,
-        };
-        let (setting, raw) = match found {
-            Some(k) => {
-                let key = format!("divSchemes/{k}");
-                let raw = d.get_or(&key, "").trim().to_string();
+        let mut menu: &[&str] = &["Gauss linear"];
+        let (setting, raw) = match named_alpha_div(d, t, phase1)? {
+            Some((key, raw)) => {
+                if t == "phi" {
+                    if let Some(r) = ThincControls::parse_entry(&raw, &key) {
+                        r?;
+                        continue;
+                    }
+                    menu = &ALPHA_DIV_MENU;
+                }
                 (key, raw)
             }
             None => {
@@ -5073,14 +5382,14 @@ fn check_alpha_div_schemes(s: &FvSchemes, phase1: &str) -> Result<()> {
                 if dflt.is_empty() || dflt == "none" {
                     continue;
                 }
-                (format!("divSchemes/default (read for {full})"), dflt.to_string())
+                (format!("divSchemes/default (read for div({t},alpha.{phase1}))"), dflt.to_string())
             }
         };
         if raw.split_whitespace().collect::<Vec<_>>() != ["Gauss", "linear"] {
             crate::io::contract::unsupported_note(
                 &setting,
                 &raw,
-                &["Gauss linear"],
+                menu,
                 "the alpha step is the FCT of SPEC-LIT 20.2: a linear high-order face value plus cAlpha \
                  compression, limited by Zalesak's limiter. Compression is set by cAlpha, not by the scheme",
                 "Gauss linear (SPEC-LIT 20.2's FCT)",
@@ -5669,23 +5978,10 @@ impl VofProperties {
         // `constant/g`, through the reader that already knows both spellings.
         c.g = BuoyancyCoeffs::from_case(case_dir)?.g;
 
-        // §20.1's c_alpha. `<algo>/cAlpha` is where this crate writes it -
-        // whichever algorithm dictionary the case wrote, `PIMPLE` when none
-        // (T20-VOF-01: it used to be the literal `PIMPLE` only);
-        // `solvers/alpha.<phase1>/cAlpha` is where OpenFOAM's own cases put
-        // it. Both are accepted, and two different values are refused.
+        // §20.1's c_alpha.
         let fvs = case_dir.join("system").join("fvSolution");
         if fvs.exists() {
-            let d = FoamDict::read(&fvs)?;
-            let algo = crate::io::case::AlgorithmControls::read(&d);
-            let dict = if algo.dict.is_empty() { "PIMPLE" } else { algo.dict };
-            let alpha_key = format!("alpha.{}", names[0]);
-            let from_solver = match d.resolve("solvers", &alpha_key)? {
-                Some(k) => alpha_scalar(&d, &format!("solvers/{k}/cAlpha"))?,
-                None => None,
-            };
-            let from_algo = alpha_scalar(&d, &format!("{dict}/cAlpha"))?;
-            if let Some((_, _, v)) = one_spelling(from_solver, from_algo)? {
+            if let Some((_, _, v)) = c_alpha_entry(&FoamDict::read(&fvs)?, &names[0])? {
                 c.c_alpha = v;
             }
         }
@@ -5740,6 +6036,7 @@ impl VofControls {
     ///                                   §20.2 1 / no / no only (and <algo>/...)
     /// solvers/alpha.<phase1>/<other>    refused by name (T20-VOF-01)
     /// divSchemes/div(phi,alpha...), div(phirb,alpha...)   §20.2 Gauss linear only
+    ///                                   (div(phi,alpha...) also THINC, §20.13)
     /// ddtSchemes/default                §3.3  Euler, and only Euler
     /// divSchemes/div(rhoPhi,U)          §20.3 the MASS flux, not phi
     /// gradSchemes/grad(U)               §12.1 the momentum gradient
@@ -9800,5 +10097,453 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.13 (T20-VOF-10a): THINC
+    // ----------------------------------------------------------------------
+
+    use crate::io::polymesh::PolyMeshRaw;
+    use crate::vof_thinc::fixtures::{blocked, jittered_raw};
+    use crate::vof_thinc::twin;
+    use crate::DVec3;
+
+    const WALLS_2D: [&str; 6] = ["wall", "wall", "wall", "wall", "empty", "empty"];
+    const THINC15: ThincControls = ThincControls { beta: 1.5, surface: ThincSurface::Linear };
+    const THINCQQ15: ThincControls = ThincControls { beta: 1.5, surface: ThincSurface::Quadratic };
+
+    fn enable(vof: &mut Vof<'_>, g: &Gpu, (raw, hm): &(PolyMeshRaw, HostMesh), t: ThincControls) -> Result<()> {
+        vof.enable_thinc(g, &ThincGeometry::new(raw, hm)?, t)
+    }
+
+    fn widen(v: Vec3) -> DVec3 {
+        DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z))
+    }
+
+    /// A round-off row: asserted in f64, printed as MISSED under `single`.
+    fn thinc_row(test: &str, row: &str, d: f64, tol: f64) {
+        println!("[20.13] {test} {row}: {d:.3e} (tol {tol:.1e}, |d|/tol {:.3})", d / tol);
+        if d <= tol {
+            return;
+        }
+        if cfg!(feature = "single") {
+            println!("[20.13] MISSED: {test} {row} single build: {d:.3e} > {tol:.1e}; cause: not isolated");
+        } else {
+            panic!("{test} {row}: {d:e} > {tol:e}");
+        }
+    }
+
+    /// L-T1: the kernels against the f64 twin on a uniform 2-D block and on
+    /// a jittered 3-D one, over the cells whose reconstruction is not itself
+    /// ill-conditioned (`atanh` near +-1, a vanishing normal).
+    #[test]
+    fn the_thinc_kernels_match_their_f64_twin() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let tol = crate::precision::roundoff_tol;
+        let fixtures = [
+            ("uniform 2-D", blocked([16, 16, 1], 1.0 / 16.0, WALLS_2D), 1.0 / 16.0, 0.5 / 16.0),
+            ("jittered 3-D", jittered_raw(8, 0.25), 1.0 / 8.0, 0.5),
+        ];
+        for (name, mesh, h, z0) in &fixtures {
+            let hm = &mesh.1;
+            let (h, geo) = (*h, ThincGeometry::new(&mesh.0, hm)?);
+            let x = hm.geom64();
+            let m = GpuMesh::upload(&g, hm)?;
+            let x0 = DVec3::new(0.5, 0.5, *z0);
+            let alpha: Vec<Scalar> =
+                x.c.iter().map(|&c| (0.5 * (1.0 + ((0.3 - (c - x0).mag()) / (0.6 * h)).tanh())) as Scalar).collect();
+            let a: Vec<f64> = alpha.iter().map(|&v| f64::from(v)).collect();
+            for ctrl in [THINC15, THINCQQ15] {
+                let test = format!("L-T1 {name} {}", ctrl.scheme_text());
+                let (props, vc) = advection_only(1.0);
+                let mut vof = Vof::new(&g, hm, &m, props, vc)?;
+                enable(&mut vof, &g, mesh, ctrl)?;
+                g.write(&mut vof.alpha_mut().f, &alpha)?;
+                set_scalar_bcs(&g, vof.alpha_mut(), hm, &[None; 6])?;
+                let eps_n = f64::from(vof.eps_n);
+                let dev = vof.thinc_probe(&g)?;
+
+                let grad = twin::gauss_grad(hm, &a);
+                let ring = twin::ring_sum(hm, &grad);
+                let k_raw = twin::curvature_tensors(hm, &grad, eps_n);
+                let recon: Vec<twin::CellRecon> = (0..hm.n_cells)
+                    .map(|c| {
+                        let (s, mm) = geo.cell(c);
+                        twin::reconstruct(a[c], grad[c], ring[c], k_raw[c], s, mm, ctrl, eps_n)
+                    })
+                    .collect();
+
+                let off = |d: &[Vec3], t: &[DVec3]| {
+                    d.iter().zip(t).fold(0.0f64, |w, (p, q)| w.max((widen(*p) - *q).mag() * h))
+                };
+                thinc_row(&test, "gradient", off(&dev.grad, &grad), tol(1e-12));
+                thinc_row(&test, "ring", off(&dev.ring, &ring), tol(1e-12));
+
+                let extent = |c: usize| {
+                    let (s, mm) = geo.cell(c);
+                    twin::extent(recon[c].n, s, &mm)
+                };
+                let good: Vec<bool> = (0..hm.n_cells)
+                    .map(|c| {
+                        let q = 2.0 * a[c] - 1.0;
+                        recon[c].iface && {
+                            let hc = extent(c);
+                            1.0 / (1.0 - q * q) + 1.0 / (hc * ring[c].mag()) + 1.0 / (hc * grad[c].mag()) <= 1e4
+                        }
+                    })
+                    .collect();
+                let (mut dn, mut dk, mut dd, mut df) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+                for c in 0..hm.n_cells {
+                    // Outside the set a cell sits on the interface test's edge.
+                    if !good[c] {
+                        continue;
+                    }
+                    let r = &recon[c];
+                    df += usize::from(dev.iface[c] != 1);
+                    dn = dn.max((widen(dev.n[c]) - r.n).mag());
+                    let hc = extent(c);
+                    for i in 0..6 {
+                        dk = dk.max(hc * (f64::from(dev.k[c][i]) - r.k[i]).abs());
+                    }
+                    dd = dd.max((f64::from(dev.d[c]) - r.d).abs() / (1.0 + r.d.abs()));
+                }
+                let away = (0..hm.n_cells).filter(|&c| !good[c] && (dev.iface[c] == 1) != recon[c].iface).count();
+                let (mut dq, mut faces) = (0.0f64, 0usize);
+                for f in 0..hm.n_internal_faces {
+                    let (s, mf) = geo.face(f);
+                    for (u, q) in [(hm.owner[f], dev.q_owner[f]), (hm.neighbour[f], dev.q_neighbour[f])] {
+                        let u = u as usize;
+                        if good[u] {
+                            let t = twin::face_average(&recon[u], a[u], x.c[u], x.cf[f], s, mf);
+                            dq = dq.max((f64::from(q) - t).abs());
+                            faces += 1;
+                        }
+                    }
+                }
+                let n_good = good.iter().filter(|&&b| b).count();
+                println!(
+                    "[20.13] {test}: {} cells, {} interface, {n_good} well-conditioned, {faces} face sides of {}; \
+                     {away} interface flags differ outside the set",
+                    hm.n_cells,
+                    recon.iter().filter(|r| r.iface).count(),
+                    2 * hm.n_internal_faces
+                );
+                assert!(n_good > 0 && faces > 0, "{test}: nothing was compared");
+                assert_eq!(df, 0, "{test}: interface flags differ");
+                thinc_row(&test, "normal", dn, tol(1e-11));
+                thinc_row(&test, "h K", dk, tol(1e-11));
+                thinc_row(&test, "D", dd, tol(1e-10));
+                thinc_row(&test, "face average", dq, tol(1e-10));
+                if ctrl.surface == ThincSurface::Quadratic {
+                    assert!(recon.iter().any(|r| r.k.iter().any(|&k| k != 0.0)), "{test}: K is zero everywhere");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// L-T4: Rider and Kothe's vortex to t = 1 stays in [0, 1] and keeps the
+    /// phase volume, on one sub-cycle per step where the default takes two.
+    #[test]
+    fn a_thinc_alpha_step_stays_bounded_and_conserves_the_phase() -> Result<()> {
+        use std::f64::consts::PI;
+        let Some(g) = gpu() else { return Ok(()) };
+        let n = 64usize;
+        let h = 1.0 / n as f64;
+        let mesh = blocked([n, n, 1], h as Scalar, ["patch", "patch", "patch", "patch", "empty", "empty"]);
+        let hm = &mesh.1;
+        let m = GpuMesh::upload(&g, hm)?;
+        let x = hm.geom64();
+        // The stream function at a face's two ends, so every cell's net flux
+        // is zero to round-off.
+        let psi = |x: f64, y: f64| ((PI * x).sin() * (PI * y).sin()).powi(2) / PI;
+        let snap = |v: f64| (v * n as f64).round() / n as f64;
+        let flux = |s: DVec3, c: DVec3| -> Scalar {
+            let (nx, ny) = (s.x / s.mag(), s.y / s.mag());
+            let a = psi(snap(c.x + 0.5 * h * ny), snap(c.y - 0.5 * h * nx));
+            let b = psi(snap(c.x - 0.5 * h * ny), snap(c.y + 0.5 * h * nx));
+            (h * (a - b)) as Scalar
+        };
+        let phi: Vec<Scalar> = (0..hm.n_internal_faces).map(|f| flux(x.sf[f], x.cf[f])).collect();
+        let bphi: Vec<Scalar> = (0..hm.n_boundary_faces)
+            .map(|b| if hm.b_kind[b] == PatchKind::Empty as Label { 0.0 } else { flux(x.b_sf[b], x.b_cf[b]) })
+            .collect();
+        let dt = (8.0 / (40.0 * n as f64)) as Scalar;
+        let tol = crate::precision::roundoff_tol(1e-12);
+
+        for thinc in [None, Some(THINC15), Some(THINCQQ15)] {
+            let (props, vc) = advection_only(1.0);
+            let mut vof = Vof::new(&g, hm, &m, props, vc)?;
+            if let Some(t) = thinc {
+                enable(&mut vof, &g, &mesh, t)?;
+            }
+            let a = radial_alpha(hm, Vec3::new(0.5, 0.75, 0.0), 0.15, (1.5 * h) as Scalar, true);
+            g.write(&mut vof.alpha_mut().f, &a)?;
+            set_scalar_bcs(&g, vof.alpha_mut(), hm, &[None; 6])?;
+            g.write(&mut vof.phi_mut().f, &phi)?;
+            g.write(&mut vof.phi_mut().bf, &bphi)?;
+            vof.initialise(&g)?;
+            let v0 = f64::from(vof.phase_volume(&g)?);
+            let mut subs = 0;
+            // The default takes part for its sub-cycle count alone.
+            let steps = if thinc.is_some() { 320 } else { 1 };
+            for _ in 0..steps {
+                subs = subs.max(vof.solve_alpha(&g, dt)?.0);
+            }
+            let (lo, hi) = vof.alpha_bounds(&g)?;
+            let v1 = f64::from(vof.phase_volume(&g)?);
+            let Some(t) = thinc else {
+                println!("[20.13] L-T4 default: {subs} sub-cycles");
+                assert!(subs > 1, "the default took {subs} sub-cycle(s), so THINC's count shows nothing");
+                continue;
+            };
+            let test = format!("L-T4 {}", t.scheme_text());
+            println!("[20.13] {test}: alpha in [{lo:e}, 1 + {:e}], {subs} sub-cycle(s)", hi - 1.0);
+            thinc_row(&test, "-min(alpha)", f64::from(-lo), tol);
+            thinc_row(&test, "max(alpha) - 1", f64::from(hi) - 1.0, tol);
+            thinc_row(&test, "phase volume", ((v1 - v0) / v0).abs(), tol);
+            assert_eq!(subs, 1, "{test}: sub-cycles");
+        }
+        Ok(())
+    }
+
+    /// `max_c |(rho_c - rho0_c) V/dt + sum_f (+-) F_f|` in f64 for the face
+    /// mass flux `(F, F_boundary)`, and the largest term of it.
+    fn mass_residual(
+        hm: &HostMesh,
+        (rho, rho0): (&[Scalar], &[Scalar]),
+        dt: f64,
+        (flux, b_flux): (&[f64], &[f64]),
+    ) -> (f64, f64) {
+        let mut div = vec![0.0f64; hm.n_cells];
+        for (f, &q) in flux.iter().enumerate() {
+            div[hm.owner[f] as usize] += q;
+            div[hm.neighbour[f] as usize] -= q;
+        }
+        for (b, &q) in b_flux.iter().enumerate() {
+            if hm.b_kind[b] != PatchKind::Empty as Label {
+                div[hm.b_face_cells[b] as usize] += q;
+            }
+        }
+        let x = hm.geom64();
+        (0..hm.n_cells).fold((0.0f64, 0.0f64), |(w, s), c| {
+            let ddt = (f64::from(rho[c]) - f64::from(rho0[c])) * x.v[c] / dt;
+            (w.max((ddt + div[c]).abs()), s.max(ddt.abs().max(div[c].abs())))
+        })
+    }
+
+    fn widened(v: &[Scalar]) -> Vec<f64> {
+        v.iter().map(|&x| f64::from(x)).collect()
+    }
+
+    /// L-T5: `the_mass_flux_is_consistent_with_the_density_it_advects` with
+    /// THINC on: SPEC-LIT 20.3's identity belongs to the limited flux, not to
+    /// where its high-order part comes from.
+    #[test]
+    fn the_mass_flux_is_consistent_with_the_density_it_advects_under_thinc() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let nx = 40usize;
+        let h = 1.0 / nx as Scalar;
+        let mesh = blocked([nx, nx, 1], h, WALLS_2D);
+        let hm = &mesh.1;
+        let m = GpuMesh::upload(&g, hm)?;
+        for t in [THINC15, THINCQQ15] {
+            let (props, vc) = advection_only(1.0);
+            let mut vof = Vof::new(&g, hm, &m, VofProperties { rho1: 1000.0, ..props }, vc)?;
+            enable(&mut vof, &g, &mesh, t)?;
+            let a: Vec<Scalar> = hm
+                .c
+                .iter()
+                .map(|&c| if (c.x - 0.5).hypot(c.y - 0.7) < 0.15 { 1.0 } else { 0.0 })
+                .collect();
+            g.write(&mut vof.alpha_mut().f, &a)?;
+            set_scalar_bcs(&g, vof.alpha_mut(), hm, &[None; 6])?;
+            write_analytic_flux(&g, vof.phi_mut(), hm, |p| Vec3::new(-(p.y - 0.5), p.x - 0.5, 0.0))?;
+            vof.initialise(&g)?;
+
+            let dt = 0.2 * h;
+            let before = g.download(&vof.rho().f)?;
+            vof.solve_alpha(&g, dt)?;
+            vof.update_properties(&g)?;
+            vof.update_rho_phi(&g)?;
+            let after = g.download(&vof.rho().f)?;
+            let (f, b) = (widened(&g.download(&vof.rho_phi().f)?), widened(&g.download(&vof.rho_phi().bf)?));
+            let (worst, scale) = mass_residual(hm, (&after, &before), f64::from(dt), (&f, &b));
+            assert!(scale > 0.0, "nothing moved, so nothing was tested");
+            let tol = crate::precision::roundoff_tol(1e-10) * scale.max(1.0);
+            println!("[20.13] L-T5 {}: residual scale {scale:e}", t.scheme_text());
+            thinc_row(&format!("L-T5 {}", t.scheme_text()), "d(rho)/dt + div(rho phi)", worst, tol);
+        }
+        Ok(())
+    }
+
+    /// L-T6: a drop a thousand times as dense as the stream that carries it
+    /// leaves the stream uniform (SPEC-LIT 20.13), with and without THINC; a
+    /// mass flux re-interpolated from the density would not.
+    #[test]
+    fn a_dense_drop_carried_by_a_uniform_stream_leaves_the_stream_uniform() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let nx = 32usize;
+        let h = 1.0 / nx as Scalar;
+        let mesh = blocked([nx, nx, 1], h, WALLS_2D);
+        let hm = &mesh.1;
+        let m = GpuMesh::upload(&g, hm)?;
+        let x = hm.geom64();
+        let u0 = Vec3::new(1.0, 0.0, 0.0);
+        let dt = 0.25 * h;
+        for thinc in [None, Some(THINC15)] {
+            let test = format!("L-T6 {}", thinc.map_or("default".to_string(), |t| t.scheme_text()));
+            let props = VofProperties {
+                rho1: 1000.0,
+                rho2: 1.0,
+                mu1: 1e-3,
+                mu2: 1e-5,
+                sigma: 0.0,
+                g: Vec3::ZERO,
+                c_alpha: 1.0,
+            };
+            let vc = VofControls {
+                n_correctors: 2,
+                u_solver: tight(),
+                p_solver: SolverControls {
+                    solver: LinearSolverKind::PCG,
+                    precon: Preconditioner::Dic,
+                    ..tight()
+                },
+                sn_grad: crate::fv::SnGradScheme::Uncorrected,
+                report_continuity: true,
+                ..VofControls::default()
+            };
+            let mut vof = Vof::new(&g, hm, &m, props, vc)?;
+            if let Some(t) = thinc {
+                enable(&mut vof, &g, &mesh, t)?;
+            }
+            let a = radial_alpha(hm, Vec3::new(0.3, 0.5, 0.0), 0.15, 1.5 * h, true);
+            g.write(&mut vof.alpha_mut().f, &a)?;
+            set_scalar_bcs(&g, vof.alpha_mut(), hm, &[None; 6])?;
+            set_scalar_bcs(&g, vof.p_rgh_mut(), hm, &[None; 6])?;
+            g.write(&mut vof.u_mut().f, &vec![u0; hm.n_cells])?;
+            set_velocity_bcs(&g, vof.u_mut(), hm, &[Some(u0); 6])?;
+            vof.initialise_flux_from_velocity(&g)?;
+            vof.initialise(&g)?;
+            assert!(vof.pressure_is_pinned(), "{test}: p_rgh is pinned");
+
+            let v0 = f64::from(vof.phase_volume(&g)?);
+            // The drop's profile reaches the inlet side, whose zero-gradient
+            // alpha carries a little phase 1 in: what crossed the boundary is
+            // counted, so the row is the scheme's own balance.
+            let mut out = 0.0f64;
+            for _ in 0..40 {
+                vof.step(&g, dt)?;
+                out += f64::from(dt) * widened(&g.download(&vof.alpha_phi().bf)?).iter().sum::<f64>();
+            }
+            let v1 = f64::from(vof.phase_volume(&g)?);
+
+            let u = g.download(&vof.u().f)?;
+            let du = u.iter().fold(0.0f64, |w, &v| w.max((widen(v) - widen(u0)).mag()));
+            let p = widened(&g.download(&vof.p_rgh().f)?);
+            let mean = p.iter().sum::<f64>() / p.len() as f64;
+            let dp = p.iter().fold(0.0f64, |w, v| w.max((v - mean).abs()));
+            println!(
+                "[20.13] {test}: max |U - U0| {du:.3e}, max |p_rgh - mean| {dp:.3e}, volume change {:.3e}, through the \
+                 boundary {:.3e}",
+                (v1 - v0) / v0,
+                out / v0
+            );
+
+            let (rho, rho0) = (g.download(&vof.rho().f)?, g.download(vof.rho_old())?);
+            let phi = widened(&g.download(&vof.phi().f)?);
+            let b_phi = widened(&g.download(&vof.phi().bf)?);
+            let r = |c: Label| f64::from(rho[c as usize]);
+            let f: Vec<f64> = (0..hm.n_internal_faces)
+                .map(|f| (x.weights[f] * r(hm.owner[f]) + (1.0 - x.weights[f]) * r(hm.neighbour[f])) * phi[f])
+                .collect();
+            let b: Vec<f64> = b_phi.iter().zip(&hm.b_face_cells).map(|(q, &c)| r(c) * q).collect();
+            let (again, _) = mass_residual(hm, (&rho, &rho0), f64::from(dt), (&f, &b));
+            let (f, b) = (widened(&g.download(&vof.rho_phi().f)?), widened(&g.download(&vof.rho_phi().bf)?));
+            let (own, _) = mass_residual(hm, (&rho, &rho0), f64::from(dt), (&f, &b));
+            println!(
+                "[20.13] {test}: mass residual {own:.3e} with rho_phi, {again:.3e} with the density re-interpolated \
+                 (ratio {:.3e})",
+                again / own
+            );
+
+            thinc_row(&test, "max |U - U0|/|U0|", du, crate::precision::roundoff_tol(1e-9));
+            thinc_row(&test, "phase volume balance", ((v1 - v0 + out) / v0).abs(), crate::precision::roundoff_tol(1e-12));
+            assert!(again >= 1e3 * own, "[20.13] MISSED: {test}: the re-interpolated residual {again:e} against {own:e}");
+        }
+        Ok(())
+    }
+
+    /// L-T7: the THINC entries of a dictionary case, read and refused by
+    /// name (SPEC-LIT 13.4, 20.13).
+    #[test]
+    fn the_thinc_entries_are_read_and_refused_by_name() {
+        use crate::io::contract::{permissive_test_guard, set_permissive};
+        let _guard = permissive_test_guard();
+        set_permissive(false);
+        let dir = vof01_case("Thinc", line!());
+        let (sch, sol) = ("system/fvSchemes", "system/fvSolution");
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).expect("the generated file");
+        let (schemes, solution) = (read(sch), read(sol));
+        let pristine = VofControls::from_case(&dir).expect("the generated case reads");
+        assert_eq!(ThincControls::from_case(&dir, "water").expect("pristine"), None);
+
+        let rho_u = "    div(rhoPhi,U)    Gauss upwind;\n";
+        let name = |entries: &str| vof01_edit(&dir, sch, &schemes, rho_u, &format!("{rho_u}{entries}\n"));
+        let c_alpha = |keep: bool| {
+            let to = if keep { "    cAlpha          1;\n" } else { "" };
+            vof01_edit(&dir, sol, &solution, "    cAlpha          1;\n", to);
+        };
+        let from = || ThincControls::from_case(&dir, "water");
+        let refused = |entries: &str, wanted: &[&str]| {
+            name(entries);
+            let e = from().expect_err(entries).to_string();
+            for w in wanted {
+                assert!(e.contains(w), "{entries}: {e} does not name {w}");
+            }
+            assert!(!e.lines().any(|l| l.trim().contains("  ")), "{entries}: a double space in {e}");
+        };
+
+        c_alpha(false);
+        name("    div(phi,alpha.water) Gauss THINC;");
+        assert_eq!(from().expect("THINC"), Some(THINC15));
+        let with = VofControls::from_case(&dir).expect("THINC is a scheme the alpha entry takes");
+        assert_eq!(format!("{with:?}"), format!("{pristine:?}"), "THINC changed a VofControls entry");
+        name("    div(phi,alpha) Gauss THINCQQ 2;");
+        assert_eq!(from().expect("THINCQQ"), Some(ThincControls { beta: 2.0, surface: ThincSurface::Quadratic }));
+
+        let key = "div(phi,alpha.water)";
+        refused("    div(phi,alpha.water) Gauss THINC 0.3;", &["beta = 0.3", key, "SPEC-LIT 20.13"]);
+        refused("    div(phi,alpha.water) Gauss THINC abc;", &["beta", key, "SPEC-LIT 20.13"]);
+        refused("    div(phi,alpha.water) Gauss THINC nan;", &["beta", key]);
+        refused("    div(phi,alpha.water) Gauss THINC 1.5 extra;", &[key]);
+
+        let phirb = "    div(phi,alpha.water) Gauss THINC;\n    div(phirb,alpha.water) Gauss linear;";
+        refused(phirb, &["div(phirb,alpha.water)", "SPEC-LIT 20.13"]);
+        set_permissive(true);
+        assert_eq!(from().expect("permissive"), Some(THINC15));
+        set_permissive(false);
+
+        c_alpha(true);
+        refused("    div(phi,alpha.water) Gauss THINC;", &["cAlpha", "SPEC-LIT 20.13"]);
+        set_permissive(true);
+        assert_eq!(from().expect("permissive"), Some(THINC15));
+        set_permissive(false);
+
+        let default = "    default         none;";
+        let at = schemes.find("divSchemes").expect("divSchemes");
+        let (head, tail) = schemes.split_at(at);
+        assert!(tail.contains(default), "generator text drifted: {tail}");
+        std::fs::write(dir.join(sch), format!("{head}{}", tail.replacen(default, "    default         Gauss THINC 1.5;", 1)))
+            .expect("rewrite");
+        let e = VofControls::from_case(&dir).expect_err("THINC as the default").to_string();
+        assert!(e.contains("divSchemes/default"), "{e}");
+        assert_eq!(from().expect("the default is not the alpha entry"), None);
+
+        name("    div(phi,alpha.water) Gauss upwind;");
+        let e = VofControls::from_case(&dir).expect_err("upwind").to_string();
+        assert!(e.contains("Gauss THINC <beta>") && e.contains("Gauss THINCQQ <beta>"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

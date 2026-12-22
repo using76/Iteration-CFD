@@ -4319,6 +4319,14 @@ fn run(c: &mut Checks) -> Result<()> {
     c.ran("check_ver18", r)?;
     c.leave_gate();
     }
+    // docs/20 W5 - VER-15-VOF10: VER-15's cases with T20-VOF-10's options on
+    // (opt-in, default off), in src/bin/validate_gates/ver15.rs.
+    if c.section("VER-15-VOF10: VER-15's VOF verification with the opt-in options of T20-VOF-10 on (docs/20 W5, default off)") {
+    c.enter_gate(validate_gates::ver15::GATE_VOF10);
+    let r = validate_gates::ver15::check_ver15_variant(c, &gpu, &validate_gates::ver15::VOF10);
+    c.ran("check_ver15_variant", r)?;
+    c.leave_gate();
+    }
 
     Ok(())
 }
