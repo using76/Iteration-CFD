@@ -184,6 +184,9 @@ fn load_case_inner(
         if !allow_vent {
             lowered.refuse_vent()?;
         }
+        // SPEC-LIT §20.12: a two-phase case is run by ofgpu-vof, which does
+        // not load through here.
+        lowered.refuse_vof()?;
         // SPEC-LIT §125.8.3: the gas block is refused the same way, last, so
         // every refusal above keeps its text - ofgpu-compressible runs it,
         // and ofgpu-sample/ofgpu-decompose only read the case.
@@ -569,9 +572,9 @@ pub fn apply_jsonc_transition_controls(
 // SPEC-LIT S44 built the three missing pieces - `FieldSelection`,
 // `Precision` on both volume writers, `restart::Checkpoints` - and then wired
 // the whole block through `ofgpu::io::output_plan`. What is left here is the
-// `run` half, which is a different claim: no driver reading this format
-// adjusts its own time step, and `ofgpu-vof` (the one that does) takes an
-// OpenFOAM case directory.
+// `run` half, which is a different claim: no driver that calls this adjusts
+// its own time step, and `ofgpu-vof` (the one that does) reads the three
+// `run` keys from its own JSONC cases without it (SPEC-LIT 20.12).
 
 /// Refuse the case-format blocks no driver in this crate reads.
 ///
@@ -584,7 +587,7 @@ pub fn apply_jsonc_transition_controls(
 ///
 /// * `run.adjustTimeStep: true` -> `-deltaT` for a fixed step, `ofgpu-vof`
 ///   for the one adaptive loop this crate has
-/// * `run.maxCo` -> the same
+/// * `run.maxCo`, `run.maxDeltaT` -> the same
 ///
 /// **The `output` block is no longer here.** SPEC-LIT S44 implemented it;
 /// [`output_plan`] resolves it and `ofgpu::io::output_plan` carries its own
@@ -603,7 +606,7 @@ pub fn refuse_unimplemented_blocks(json: Option<&LoweredCase>) -> Result<()> {
             "run.adjustTimeStep",
             "true",
             &["false"],
-            "no driver that reads a JSONC case adjusts its own time step; the step is run.deltaT, or -deltaT on the command line. ofgpu-vof is the one adaptive loop in this crate (-maxCo, or controlDict/adjustTimeStep + maxCo) and it takes an OpenFOAM case directory",
+            "this driver does not adjust its own time step; the step is run.deltaT, or -deltaT on the command line. ofgpu-vof is the one adaptive loop in this crate (-maxCo, or controlDict/adjustTimeStep + maxCo) and it reads run.adjustTimeStep, run.maxCo and run.maxDeltaT from its own JSONC cases (SPEC-LIT 20.12)",
             "a fixed time step of run.deltaT",
             (),
         )?;
@@ -614,7 +617,18 @@ pub fn refuse_unimplemented_blocks(json: Option<&LoweredCase>) -> Result<()> {
             "run.maxCo",
             &g(f64::from(co)),
             &[],
-            "run.maxCo only means anything to a loop that adjusts its step, and no driver that reads a JSONC case has one - see run.adjustTimeStep",
+            "run.maxCo only means anything to a loop that adjusts its step, and of the drivers that read a JSONC case only ofgpu-vof has one (SPEC-LIT 20.12) - see run.adjustTimeStep",
+            "a fixed time step of run.deltaT",
+            (),
+        )?;
+    }
+
+    if let Some(dt) = l.run.max_delta_t {
+        ofgpu::io::contract::unsupported_note(
+            "run.maxDeltaT",
+            &g(f64::from(dt)),
+            &[],
+            "run.maxDeltaT only means anything to a loop that adjusts its step, and of the drivers that read a JSONC case only ofgpu-vof has one (SPEC-LIT 20.12) - see run.adjustTimeStep",
             "a fixed time step of run.deltaT",
             (),
         )?;
@@ -1315,7 +1329,8 @@ pub fn driver_for(m: RasModel) -> &'static str {
         // SST is built only where SPEC-LIT 6.6's wall distance is computed:
         // `KOmegaSst::new` takes it and checks its length, `build_coupled`
         // computes it, and `ofgpu-k-omega` does neither.
-        RasModel::KOmegaSST => "ofgpu-buoyant or ofgpu-lowmach",
+        // The scale-adaptive SST (SPEC-LIT 164.3) needs the same distance.
+        RasModel::KOmegaSST | RasModel::KOmegaSstSas => "ofgpu-buoyant or ofgpu-lowmach",
         // SPEC-LIT S88/S89: the transition model is `kOmegaSST` with two more
         // equations bolted on, and it is reachable exactly where SST is
         // reachable through `build_coupled`. NOT `ofgpu-k-omega`: SST needs
@@ -1655,6 +1670,7 @@ mod tests {
         // And the same answer the transitional models get: one route, three.
         assert_eq!(d, driver_for(RasModel::KOmegaSstLM));
         assert_eq!(d, driver_for(RasModel::KOmegaSstGamma));
+        assert_eq!(d, driver_for(RasModel::KOmegaSstSas));
     }
 
     /// T-E1 (T20-TRB-02a D9): kOmegaSSTGamma's banner is today's line byte

@@ -77,6 +77,7 @@ pub mod case_parcels;
 pub mod case_chem;
 pub mod case_rad;
 pub mod case_dust;
+pub mod case_vof;
 pub mod decomposed;
 
 pub use writer::{

@@ -118,6 +118,18 @@
 //! hierarchy every solve instead, which is what that saving is measured
 //! against.
 //!
+//! # A pressure with no fixedValue anywhere
+//!
+//! A case whose `p` has no Dirichlet patch is pinned at cell 0, and its
+//! pressure equation then owns none of the boundary flux. When the velocity
+//! conditions prescribe a net inflow or outflow (an inlet and no outlet,
+//! R-B2) or leave a patch's flux to the momentum predictor (`U`
+//! `zeroGradient` or `inletOutlet` there, R-B1), the difference is removed as
+//! a uniform source in every cell and the run used to finish silently. Both
+//! are refused by name at setup, before the coupled system is solved or
+//! anything is written, from `ofgpu::simple::pinned_boundary`'s verdict
+//! (SPEC-LIT §5.5); `-permissive` keeps today's run.
+//!
 //! Provenance: ORIGINAL driver code over LITERATURE numerics. The equations it
 //! assembles live in the library modules it calls, each cited there and in
 //! SPEC-LIT.md; this file is argument parsing, case loading, the coupled
@@ -157,7 +169,7 @@ use ofgpu::pressure::{
     PressureBackend, SystemProbe,
 };
 use ofgpu::scalar_transport::{weighted_stats, ScalarTransport, ScalarTransportCoeffs};
-use ofgpu::simple::{nan_propagating_max, Simple, SimpleControls};
+use ofgpu::simple::{nan_propagating_max, PinnedBoundary, Simple, SimpleControls};
 use ofgpu::{Error, Gpu, GpuMesh, Graph, HostMesh, Label, Result, Scalar, Vec3};
 
 #[path = "common/mod.rs"]
@@ -645,6 +657,41 @@ fn refuse_graph_symmetry(entries: &[(&str, &SolverControls)]) -> Result<()> {
     Ok(())
 }
 
+/// SPEC-LIT §5.5 (T20-BUO-02, R-B1/R-B2): `None` when the pressure is not pinned. Ok for Balanced and Adaptive;
+/// Open -> R-B1, Unbalanced -> R-B2, through `unsupported_note` (`-permissive` keeps today's run).
+fn refuse_unposed_pinned_boundary(b: Option<&PinnedBoundary>) -> Result<()> {
+    let Some(b) = b else {
+        return Ok(());
+    };
+    let Some(value) = b.value() else {
+        return Ok(());
+    };
+    let note = match b {
+        PinnedBoundary::Open { patch, .. } => format!(
+            "no patch of this mesh fixes the pressure, so the pressure equation fixes only its gradients and \
+             removes the mean of its source: the flux through {patch} is whatever the momentum predictor makes \
+             it, nothing balances it against the rest of the boundary, and the difference appears or vanishes \
+             as a uniform source in every cell (SPEC-LIT §5.5); give {patch} a fixedValue pressure (an outlet), \
+             or a velocity condition that fixes or closes its flux (fixedValue, flowRateInletVelocity, a wall, \
+             slip)"
+        ),
+        _ => "no patch of this mesh fixes the pressure, so the volume the velocity conditions put in cannot \
+              leave (or the volume they take out cannot be replaced): continuity has no solution, and the \
+              pressure equation removes the imbalance every iteration as a uniform sink (or source) in every \
+              cell (SPEC-LIT §5.5); give the pressure a fixedValue patch, or balance the prescribed inflow and \
+              outflow"
+            .to_string(),
+    };
+    ofgpu::io::contract::unsupported_note(
+        "patches (no pressure boundary)",
+        &value,
+        &["a fixedValue pressure patch (an outlet)"],
+        &note,
+        "the run as before (the boundary imbalance removed as a uniform source every iteration)",
+        (),
+    )
+}
+
 /// The names one `residualControl` key stands for: itself, or each
 /// alternative of OpenFOAM's quoted `"(a|b|c)"` - the rule
 /// `ResidualControl::all_satisfied` matches by (`io::case`'s
@@ -1007,28 +1054,40 @@ fn print_layers(l: &Layers, up: Vec3) {
 /// beautiful field with no stratification in it is the exact failure this
 /// driver exists to catch, and a reader skimming a log will not notice a quiet
 /// number.
-fn print_verdict(l: &Layers) {
+///
+/// As lines (no trailing newline). Positive contrast: one line that states
+/// only what `-probe` measured (T20-BUO-02 ADDENDUM 1); otherwise the loud
+/// block, unchanged.
+fn verdict_lines(l: &Layers) -> Vec<String> {
     if l.contrast() > 0.0 {
-        println!(
-            "  the upper third is {} K hotter than the lower third: the hot gas rose, \
-             spread under the ceiling, and left the bottom of the room near ambient.",
-            g(f64::from(l.contrast()))
-        );
-        return;
+        return vec![format!(
+            "  the upper third is {} K hotter than the lower third ({} K against {} K).",
+            g(f64::from(l.contrast())),
+            g(f64::from(l.upper)),
+            g(f64::from(l.lower))
+        )];
     }
 
     let rule = "!".repeat(74);
-    println!("{rule}");
-    println!(
-        "!!  BUOYANCY IS NOT WORKING. The upper third is {} K, the lower third {} K:",
-        g(f64::from(l.upper)),
-        g(f64::from(l.lower))
-    );
-    println!("!!  the hot gas has not risen, so nothing in this run is a plume.");
-    println!("!!  Check the sign of constant/g, TRef in physicalProperties, that the T");
-    println!("!!  field really is hotter at the inlet than the ambient - and that the");
-    println!("!!  run was long enough for the plume to cross the room in the first place.");
-    println!("{rule}");
+    vec![
+        rule.clone(),
+        format!(
+            "!!  BUOYANCY IS NOT WORKING. The upper third is {} K, the lower third {} K:",
+            g(f64::from(l.upper)),
+            g(f64::from(l.lower))
+        ),
+        "!!  the hot gas has not risen, so nothing in this run is a plume.".to_string(),
+        "!!  Check the sign of constant/g, TRef in physicalProperties, that the T".to_string(),
+        "!!  field really is hotter at the inlet than the ambient - and that the".to_string(),
+        "!!  run was long enough for the plume to cross the room in the first place.".to_string(),
+        rule,
+    ]
+}
+
+fn print_verdict(l: &Layers) {
+    for line in verdict_lines(l) {
+        println!("{line}");
+    }
 }
 
 // ==========================================================================
@@ -1383,6 +1442,7 @@ impl ModelResiduals {
             | RasModel::KOmegaSST
             | RasModel::KOmegaSstLM
             | RasModel::KOmegaSstGamma
+            | RasModel::KOmegaSstSas
             | RasModel::HybridSst => Self::TwoEquation { dissipation: "omega" },
             RasModel::SpalartAllmaras | RasModel::HybridSa => Self::OneEquation { name: "nuTilda" },
             RasModel::Les => match sel.les.map(|l| l.model) {
@@ -2549,6 +2609,16 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
              only its GRADIENTS mean anything in what follows"
         );
     }
+    // SPEC-LIT §5.5 (T20-BUO-02, R-B1/R-B2): a pinned pressure owns none of
+    // the boundary flux, so the velocity conditions must close it - checked
+    // after `initialise` and the restart overwrite and before the turbulence
+    // build, the coupled solve and any write (only the starting flux is solved).
+    let pinned_b = if s.pressure_is_pinned() {
+        Some(ofgpu::simple::pinned_boundary(&gpu, &hm, s.u())?)
+    } else {
+        None
+    };
+    refuse_unposed_pinned_boundary(pinned_b.as_ref())?;
 
     // SPEC-LIT 15.5: nut's own patch types decide nu_t's wall treatment.
     let raw_nut_for_walls = {
@@ -4680,6 +4750,7 @@ mod buoyant_tests {
             RasModel::KOmegaSST,
             RasModel::KOmegaSstLM,
             RasModel::KOmegaSstGamma,
+            RasModel::KOmegaSstSas,
             RasModel::SpalartAllmaras,
             RasModel::HybridSa,
             RasModel::HybridSst,
@@ -4747,5 +4818,328 @@ mod buoyant_tests {
                 BUO01B_FALLBACK_STEADY,
             )
         );
+    }
+
+    // ----------------------------------------------------------------------
+    //  T20-BUO-02: a pinned pressure whose boundary cannot balance (SPEC-LIT
+    //  §5.5), and the closing verdict (ADDENDUM 1)
+    // ----------------------------------------------------------------------
+
+    /// `name`'s block in a `0/` file (`\n    name\n    {` .. `\n    }`), as a
+    /// byte range; panics when the generator no longer writes it.
+    fn buo02_block(text: &str, name: &str) -> (usize, usize) {
+        let key = format!("\n    {name}\n    {{");
+        let s = text.find(&key).unwrap_or_else(|| panic!("no {name} block in\n{text}"));
+        let e = s + text[s..].find("\n    }").expect("block end") + "\n    }".len();
+        (s, e)
+    }
+
+    /// Every `0/` file's `outlet` block body becomes `body(file name, file text)`.
+    fn buo02_outlet_bodies(case: &Path, body: impl Fn(&str, &str) -> String) {
+        for e in std::fs::read_dir(case.join("0")).expect("0/").flatten() {
+            let p = e.path();
+            let f = e.file_name().to_string_lossy().to_string();
+            let t = std::fs::read_to_string(&p).expect("0/ file");
+            let (s, end) = buo02_block(&t, "outlet");
+            let nb = body(&f, &t);
+            let new = format!("{}\n    outlet\n    {{\n{nb}    }}{}", &t[..s], &t[end..]);
+            std::fs::write(&p, new).expect("write 0/ file");
+        }
+    }
+
+    /// The outlet made a wall: `type patch` -> `wall` in polyMesh/boundary,
+    /// and every `0/` file's outlet block replaced by its `ceiling` block.
+    fn closed_outlet(case: &Path) {
+        apply(
+            case,
+            &Knob {
+                label: "outlet -> wall",
+                file: "constant/polyMesh/boundary",
+                from: "    outlet\n    {\n        type            patch;",
+                to: "    outlet\n    {\n        type            wall;",
+                pre: NO_PRE,
+            },
+            true,
+        );
+        buo02_outlet_bodies(case, |_, t| {
+            let (s, e) = buo02_block(t, "ceiling");
+            let blk = &t[s..e];
+            let inner = &blk[blk.find('{').expect("{") + 1..blk.rfind('}').expect("}")];
+            inner.trim_start_matches('\n').trim_end_matches(' ').to_string()
+        });
+    }
+
+    /// Only `0/p`'s outlet fixedValue 0 -> zeroGradient (U stays inletOutlet).
+    fn open_outlet(case: &Path) {
+        apply(
+            case,
+            &Knob {
+                label: "p outlet -> zeroGradient",
+                file: "0/p",
+                from: "    outlet\n    {\n        type            fixedValue;\n        value           uniform 0;\n    }",
+                to: "    outlet\n    {\n        type            zeroGradient;\n    }",
+                pre: NO_PRE,
+            },
+            true,
+        );
+    }
+
+    /// The outlet's `U` body `u_body`, `nut` calculated 0, every other
+    /// field zeroGradient: pinned, with the velocity conditions closing it.
+    fn buo02_outlet_u(case: &Path, u_body: &str) {
+        buo02_outlet_bodies(case, |f, _| match f {
+            "U" => u_body.to_string(),
+            "nut" => "        type            calculated;\n        value           uniform 0;\n".to_string(),
+            _ => "        type            zeroGradient;\n".to_string(),
+        });
+    }
+
+    /// `0/U`'s outlet -> fixedValue (u 0 0), the others as `buo02_outlet_u`.
+    fn balanced_outlet(case: &Path, u: f64) {
+        buo02_outlet_u(
+            case,
+            &format!("        type            fixedValue;\n        value           uniform ({u} 0 0);\n"),
+        );
+    }
+
+    /// `0/U`'s outlet -> matchedFlowRateOutletVelocity (inletPatch inlet).
+    fn matched_outlet(case: &Path) {
+        buo02_outlet_u(
+            case,
+            "        type            matchedFlowRateOutletVelocity;\n        inletPatch      inlet;\n        value           uniform (0 0 0);\n",
+        );
+    }
+
+    /// `fvSolution`'s `p` and `Phi` PBiCGStab -> PCG.
+    fn pcg_on_p(case: &Path) {
+        for (label, from, to) in [
+            ("p PCG", "\n    p\n    {\n        solver          PBiCGStab;", "\n    p\n    {\n        solver          PCG;"),
+            ("Phi PCG", "\n    Phi\n    {\n        solver          PBiCGStab;", "\n    Phi\n    {\n        solver          PCG;"),
+        ] {
+            apply(case, &Knob { label, file: "system/fvSolution", from, to, pre: NO_PRE }, true);
+        }
+    }
+
+    /// steadyState -> Euler, and the SIMPLE dictionary -> PIMPLE (a
+    /// transient run refuses a SIMPLE dictionary by name).
+    fn transient(case: &Path) {
+        apply(
+            case,
+            &Knob {
+                label: "Euler",
+                file: "system/fvSchemes",
+                from: "default         steadyState;",
+                to: "default         Euler;",
+                pre: NO_PRE,
+            },
+            true,
+        );
+        apply(
+            case,
+            &Knob {
+                label: "PIMPLE",
+                file: "system/fvSolution",
+                from: "SIMPLE\n{\n    nNonOrthogonalCorrectors 0;\n}",
+                to: "PIMPLE\n{\n    nOuterCorrectors 2;\n    nCorrectors 2;\n    nNonOrthogonalCorrectors 0;\n}",
+                pre: NO_PRE,
+            },
+            true,
+        );
+    }
+
+    /// A refusal's text, or a panic naming what came back instead.
+    fn buo02_refused(r: Result<()>, what: &str) -> String {
+        match r {
+            Err(Error::Refused(m)) => m,
+            other => panic!("{what}: expected Error::Refused, got {other:?}"),
+        }
+    }
+
+    fn buo02_has_all(text: &str, want: &[&str], what: &str) {
+        for w in want {
+            assert!(text.contains(w), "{what}: {w:?} missing from\n{text}");
+        }
+    }
+
+    const BUO02_UNBALANCED: &[&str] = &[
+        "patches (no pressure boundary)",
+        "net inflow",
+        "inlet",
+        "a fixedValue pressure patch (an outlet)",
+        "uniform sink",
+        "SPEC-LIT §5.5",
+    ];
+    const BUO02_OPEN: &[&str] = &["outlet", "inletOutlet", "momentum predictor", "SPEC-LIT §5.5"];
+
+    /// T-P1 (T20-BUO-02 D1-D5): None, Balanced and Adaptive run; Unbalanced
+    /// is R-B2 and Open is R-B1, both by name.
+    #[test]
+    fn refuse_unposed_pinned_boundary_follows_d1_to_d5() {
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive(), "the flag must be off here (D9)");
+        let p = |s: &str| s.to_string();
+        assert!(refuse_unposed_pinned_boundary(None).is_ok());
+        let bal = PinnedBoundary::Balanced { net: 1e-12, gross: 22.8, scale: 22.8 };
+        assert!(refuse_unposed_pinned_boundary(Some(&bal)).is_ok());
+        let ada = PinnedBoundary::Adaptive { patch: p("outlet"), kind: "matchedFlowRateOutletVelocity" };
+        assert!(refuse_unposed_pinned_boundary(Some(&ada)).is_ok());
+
+        let unb = PinnedBoundary::Unbalanced { net: -11.4192, gross: 11.4192, scale: 11.4192, patch: p("inlet") };
+        let t = buo02_refused(refuse_unposed_pinned_boundary(Some(&unb)), "Unbalanced");
+        buo02_has_all(&t, BUO02_UNBALANCED, "Unbalanced");
+
+        let open = PinnedBoundary::Open { patch: p("outlet"), kind: "inletOutlet" };
+        let t = buo02_refused(refuse_unposed_pinned_boundary(Some(&open)), "Open");
+        buo02_has_all(&t, BUO02_OPEN, "Open");
+
+        let out = PinnedBoundary::Unbalanced { net: 3.0, gross: 9.0, scale: 9.0, patch: p("exhaust") };
+        let t = buo02_refused(refuse_unposed_pinned_boundary(Some(&out)), "net outflow");
+        buo02_has_all(&t, &["net outflow", "exhaust"], "net outflow");
+    }
+
+    const BUO02_STEADY: &[&str] = &["-iters", "2", "-check", "100", "-backend", "pbicgstab"];
+    const BUO02_TRANSIENT: &[&str] = &["-endTime", "0.02", "-deltaT", "0.01", "-backend", "pbicgstab"];
+
+    /// A fresh 4³ plume (`write_case(Plume, 4, 4, 4)`) with `edit` applied.
+    fn buo02_case(tag: &str, edit: impl Fn(&Path)) -> PathBuf {
+        let case = scratch_dir(tag).join("case");
+        write_case(&case, CaseKind::Plume, 4, 4, 4).expect("generate the 4^3 plume");
+        edit(&case);
+        case
+    }
+
+    /// `parse` + `run` on `case` with `flags`.
+    fn buo02_run(case: &Path, flags: &[&str]) -> Result<()> {
+        let c = case.to_string_lossy().to_string();
+        let mut a: Vec<&str> = vec![c.as_str()];
+        a.extend_from_slice(flags);
+        run(&parse(&argv(&a)).expect("the command line must parse"))
+    }
+
+    /// The case directory's entries, sorted.
+    fn buo02_entries(case: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(case)
+            .expect("case dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Steady and transient copies of `edit`'s case are each refused with
+    /// `want`, and neither writes anything.
+    fn buo02_refused_both_ways(tag: &str, edit: impl Fn(&Path), want: &[&str]) {
+        for (mode, flags) in [("steady", BUO02_STEADY), ("transient", BUO02_TRANSIENT)] {
+            let case = buo02_case(&format!("{tag}_{mode}"), |c| {
+                edit(c);
+                if mode == "transient" {
+                    transient(c);
+                }
+            });
+            let t = buo02_refused(buo02_run(&case, flags), &format!("{tag} {mode}"));
+            buo02_has_all(&t, want, &format!("{tag} {mode}"));
+            assert_eq!(buo02_entries(&case), ["0", "constant", "system"], "{tag} {mode}: a refused run wrote");
+        }
+    }
+
+    /// T-P2 (T20-BUO-02 R-B2): the outlet made a wall, so the inlet's
+    /// 11.4192 m3/s has nowhere to go; refused steady and transient, before
+    /// any solve and with nothing written.
+    #[test]
+    fn a_pinned_plume_with_a_net_inflow_is_refused_before_any_solve() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        // Serialised against BUO-01b's -permissive windows (D9: the flag
+        // is never set here).
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive());
+        let edit = |c: &Path| {
+            closed_outlet(c);
+            pcg_on_p(c);
+        };
+        buo02_refused_both_ways("buo02_closed", edit, BUO02_UNBALANCED);
+    }
+
+    /// T-P3 (T20-BUO-02 R-B1): only `0/p`'s outlet made zeroGradient, so
+    /// the outlet's inletOutlet flux is the momentum predictor's.
+    #[test]
+    fn a_pinned_plume_with_an_open_outlet_is_refused() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive());
+        let edit = |c: &Path| {
+            open_outlet(c);
+            pcg_on_p(c);
+        };
+        buo02_refused_both_ways("buo02_pinout", edit, BUO02_OPEN);
+    }
+
+    /// T-P4 (T20-BUO-02, the false-positive guard): a balancing fixedValue
+    /// outlet (0.61 m/s over 18.72 m2) and a matched one both still run.
+    #[test]
+    fn a_balanced_or_matched_pinned_plume_still_runs() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive());
+        for (tag, matched) in [("buo02_balanced", false), ("buo02_matched", true)] {
+            let case = buo02_case(tag, |c| {
+                if matched {
+                    matched_outlet(c);
+                } else {
+                    balanced_outlet(c, 0.61);
+                }
+                pcg_on_p(c);
+            });
+            buo02_run(&case, BUO02_STEADY).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            assert!(!written_state(&case.join("1")).is_empty(), "{tag}: 1/ not written");
+        }
+    }
+
+    /// T20-BUO-02 ADDENDUM 1 (B4): a positive contrast is stated as measured
+    /// - the contrast and the two levels - and nothing about the ceiling or
+    /// ambient; the loud block for a contrast <= 0 is unchanged.
+    #[test]
+    fn the_verdict_states_only_what_was_measured() {
+        let layers = |upper: Scalar, lower: Scalar| Layers { upper, lower, lower_top: 1.0625, upper_bottom: 1.9375 };
+        // (a) b3, (b) b1 and b5.
+        for (upper, lower) in [(1172.7185809, 1172.7), (1172.15, 1172.12), (499.856, 331.082)] {
+            let l = layers(upper, lower);
+            let got = verdict_lines(&l);
+            let want = format!(
+                "  the upper third is {} K hotter than the lower third ({} K against {} K).",
+                g(f64::from(l.contrast())),
+                g(f64::from(l.upper)),
+                g(f64::from(l.lower))
+            );
+            assert_eq!(got, vec![want], "{upper} / {lower}");
+            let joined = got.join("\n");
+            assert!(!joined.contains("near ambient") && !joined.contains("spread under the ceiling"), "{joined}");
+        }
+        // (c) b6 and b18 (contrast exactly 0): the 7 lines, as before.
+        for (upper, lower) in [(293.153, 296.866), (1173.15, 1173.15)] {
+            let l = layers(upper, lower);
+            let got = verdict_lines(&l);
+            let rule = "!".repeat(74);
+            let want = vec![
+                rule.clone(),
+                format!(
+                    "!!  BUOYANCY IS NOT WORKING. The upper third is {} K, the lower third {} K:",
+                    g(f64::from(l.upper)),
+                    g(f64::from(l.lower))
+                ),
+                "!!  the hot gas has not risen, so nothing in this run is a plume.".to_string(),
+                "!!  Check the sign of constant/g, TRef in physicalProperties, that the T".to_string(),
+                "!!  field really is hotter at the inlet than the ambient - and that the".to_string(),
+                "!!  run was long enough for the plume to cross the room in the first place.".to_string(),
+                rule,
+            ];
+            assert_eq!(got, want, "{upper} / {lower}");
+        }
     }
 }

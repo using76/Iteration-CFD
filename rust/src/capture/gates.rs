@@ -357,6 +357,46 @@ fn the_sst_correction_replays_bitwise() {
     println!("  k-omega SST: {report}");
 }
 
+/// `SPEC-LIT` 164: the scale-adaptive source on SST, on T-S2's sheared
+/// fields - `Quiet` has no strain, so no source.
+#[test]
+fn the_sas_correction_replays_bitwise() {
+    use crate::models::sas::fixture;
+    let Some(gpu) = gpu() else { return };
+    let hm = fixture::block([4, 4, 4], 1.0).expect("block");
+    let mesh = GpuMesh::upload(&gpu, &hm).expect("mesh");
+    let shear = fixture::Flow::new(&gpu, &hm, &mesh, &fixture::u_of).expect("flow");
+    let flow = shear.state();
+    let active = std::cell::Cell::new(0usize);
+
+    let report = capture_replays_bitwise(
+        &gpu,
+        "kOmegaSSTSAS (SPEC-LIT 164)",
+        || {
+            let mut m =
+                fixture::model(&gpu, &hm, &mesh, fixed(1e-3), 0.3, Some(Default::default()))?;
+            fixture::write_state(&gpu, &hm, &mut m)?;
+            m.initialise(&gpu, &flow)?;
+            Ok(m)
+        },
+        |m| m.correct(&gpu, &flow).map(|_| ()),
+        |m| {
+            let sas = m.sas().expect("attached");
+            active.set(gpu.download(sas.q())?.iter().filter(|&&q| q > 0.0).count());
+            Ok(vec![
+                field(&gpu, "k", m.k())?,
+                field(&gpu, "omega", m.omega())?,
+                field(&gpu, "nut", m.nut())?,
+                buf(&gpu, "u2", sas.u2())?,
+                buf(&gpu, "Q_SAS", sas.q())?,
+            ])
+        },
+    )
+    .expect("SPEC-LIT 81.7: kOmegaSSTSAS must capture and replay bitwise");
+    println!("  kOmegaSSTSAS: {report}; Q_SAS > 0 in {} of {} cells", active.get(), hm.n_cells);
+    assert!(active.get() > 0, "the gate must replay a source that is on");
+}
+
 /// `SPEC-LIT` 56: Spalart-Allmaras.
 #[test]
 fn the_spalart_allmaras_correction_replays_bitwise() {

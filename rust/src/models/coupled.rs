@@ -821,6 +821,9 @@ impl<'m> CoupledTurbulence for CoupledKOmegaSst<'m> {
             // line as well. The pure-SST answer is unchanged, which is what
             // keeps 30.3's selection test reading what it always read.
             "kOmegaSSTGamma"
+        } else if self.model.sas().is_some() {
+            // SPEC-LIT 164.3.
+            "kOmegaSSTSAS"
         } else {
             "kOmegaSST"
         }

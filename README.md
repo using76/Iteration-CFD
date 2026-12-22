@@ -146,7 +146,7 @@ claude mcp add ofgpu -- node mcp\server.mjs
 |---|---|
 | 이산화 | Gauss linear·upwind·linearUpwind·cubic·QUICK·Gamma·blended, TVD 제한자 6종, Green–Gauss·최소제곱 기울기와 제한자(Barth–Jespersen, Venkatakrishnan), 과이완 비직교 보정, steadyState·Euler·BDF2·국소 시간전진 |
 | 압력–속도 | SIMPLE, SIMPLEC, PISO, PIMPLE. Rhie–Chow 보간이며 체적력은 셀 값을 보간하지 않고 면에서 직접 처리 |
-| 난류 | RANS: 표준·realizable·RNG k-ε, Wilcox k-ω, Menter SST, Launder–Sharma 저Re, Spalart-Allmaras(4변종). LES: Smagorinsky, WALE, Deardorff, Vreman, Sigma, kEqn. 하이브리드: DES97·DDES·IDDES. 천이: k-ω SST-LM, k-ω SST-γ(Menter 2015, Galilean 불변). 벽 처리: 표준·연속 벽함수, `lowRe` 적분, Jayatilleke 열 벽함수, 거칠기 |
+| 난류 | RANS: 표준·realizable·RNG k-ε, Wilcox k-ω, Menter SST, SST-SAS(Menter & Egorov 2010), Launder–Sharma 저Re, Spalart-Allmaras(4변종). LES: Smagorinsky, WALE, Deardorff, Vreman, Sigma, kEqn. 하이브리드: DES97·DDES·IDDES. 천이: k-ω SST-LM, k-ω SST-γ(Menter 2015, Galilean 불변). 벽 처리: 표준·연속 벽함수, `lowRe` 적분, Jayatilleke 열 벽함수, 거칠기 |
 | 다상·수송 | VOF(계면 압축, Zalesak FCT, CSF 표면장력, 정적·이력·동적 접촉각), 다성분 화학종, 일반화 뉴턴 점성 6종, Darcy–Forchheimer 다공성, 비Boussinesq 부력 |
 | 켤레 열전달 | 고체 영역, 접촉저항, 조화평균 계면 전도도, 유입구 하나와 유출구 하나까지의 유체 영역. `ofgpu-cht`에는 리튬이온 셀의 열폭주 반응 발열원이 있습니다(SPEC-LIT §163, 실습 도구는 `tools/battery`) |
 | 환기·데이터센터 | 팬 성능곡선(AMCA 210 보정), 다공성 점프, 습공기(Hyland–Wexler), RCI·RTI·SHI·RHI 지표 |

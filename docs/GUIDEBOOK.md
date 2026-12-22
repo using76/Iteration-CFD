@@ -713,7 +713,7 @@ python tools\mesh\fluent_check.py tester_ours.msh tester_tet_geometry.json
 | `ofgpu-lowmach` | **U, p**, T, 난류 | 디렉터리 / JSONC |
 | `ofgpu-buoyant` | **U, p**, T, 부력 | 디렉터리 |
 | `ofgpu-plume` | k, ε, T — **U는 얼림** (흐름은 디스크의 `phi`, 없으면 퍼텐셜 유동), 부력은 k·ε의 생성항으로만 | 디렉터리 |
-| `ofgpu-vof` | **U, p**, α — 2상 자유표면, 층류 또는 RAS(kEpsilon, realizableKE, kOmegaSST); `0/T`와 각 상의 `cp`·`kappa`가 있으면 혼합물 에너지 방정식과 열 마랑고니(`dSigmaDT`, `T0`). `phaseChangeModel`로 공동 상변화(Kunz, Merkle, Schnerr-Sauer), 에너지 방정식과 함께 Lee 모델로 비등·응축 | 디렉터리 |
+| `ofgpu-vof` | **U, p**, α — 2상 자유표면, 층류 또는 RAS(kEpsilon, realizableKE, kOmegaSST); `0/T`와 각 상의 `cp`·`kappa`가 있으면 혼합물 에너지 방정식과 열 마랑고니(`dSigmaDT`, `T0`). `phaseChangeModel`로 공동 상변화(Kunz, Merkle, Schnerr-Sauer), 에너지 방정식과 함께 Lee 모델로 비등·응축; PIMPLE 바깥 반복(nOuterCorrectors)과 backward 시간 기법 (밀도비 1000:1로 낙하하는 물 원판에서 Δt 2e-3 s일 때 바깥 반복이 수렴하지 않았고, 수렴비는 Δt²에 비례해 좋아진다. 시간 간격이 작지 않으면 기본값 1을 쓴다, SPEC-LIT 20.11) | 디렉터리 / JSONC |
 | `ofgpu-cht` | 다영역 전도 + 켤레 자연대류 + 열응력 | JSONC |
 | `ofgpu-datacentre` | 데이터센터 룸(팬·타일·습공기·지표) | JSONC |
 | `ofgpu-compressible` | **U, p, T** — 압축성, 전속도(SPEC-LIT §122-§127) | 디렉터리 / JSONC |
@@ -721,6 +721,10 @@ python tools\mesh\fluent_check.py tester_ours.msh tester_tet_geometry.json
 속도장이 필요하면 **굵게 표시된 것 중에서 고르십시오.**
 
 physics.compressible을 적은 JSONC 케이스는 ofgpu-compressible에서만 돕니다. 다른 드라이버는 기체 법칙을 버리고 푸는 대신 이름으로 거부합니다(SPEC-LIT §125.8.3).
+
+`ofgpu-buoyant`(와 `ofgpu-lowmach`, `ofgpu-vof`)는 압력(`ofgpu-vof`는 `p_rgh`)에 `fixedValue` 패치가 하나도 없는 격자에서, 속도 조건이 정한 경계 유량의 합이 0이 아니거나(유입만 있고 출구가 없음) 유량을 아무 조건도 정하지 않는 열린 패치(U `zeroGradient`·`inletOutlet`)가 있으면 이름을 밝혀 거부합니다 — 출구에 `fixedValue` 압력을 주세요. `-permissive`는 지금까지의 실행을 그대로 둡니다.
+
+`ofgpu-vof`의 JSONC 케이스는 두 상을 `vof` 블록에 적습니다: `phases`(첫째가 `alpha`가 세는 상), `sigma`, 선택으로 `alpha`·`marangoni`·`phaseChange`. 초기 상 분율은 `initial.alpha`와 `initial.regions[].alpha`, 적응 시간 간격의 상한은 `run.maxDeltaT`입니다. 이 드라이버에서 `p`는 `p_rgh`(Pa)입니다. 결과는 `<파일 이름>_jsonc/`에 쓰입니다. 이 실행이 읽지 않는 키는 이름으로 거부합니다. 예제는 `cases/damBreak.jsonc`, 키 표는 SPEC-LIT §20.12입니다.
 
 ### 어떤 모델이 어느 드라이버로 가는가
 
@@ -735,6 +739,7 @@ physics.compressible을 적은 JSONC 케이스는 ofgpu-compressible에서만 �
 | `kOmega2006` | `ofgpu-lowmach` 또는 `ofgpu-buoyant`(중력 0) |
 | LES (Smagorinsky, WALE, Deardorff, Vreman, Sigma, kEqn) | ofgpu-buoyant 또는 ofgpu-lowmach |
 | `kOmegaSST` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
+| `kOmegaSSTSAS` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 | `kOmegaSSTLM`, `kOmegaSSTGamma` | `ofgpu-buoyant` 또는 `ofgpu-lowmach` |
 
 마지막 행이 `ofgpu-k-omega`가 아닌 이유: 이 모델들은 SST에 방정식을 더 얹은
@@ -747,6 +752,13 @@ physics.compressible을 적은 JSONC 케이스는 ofgpu-compressible에서만 �
 받습니다. `build_coupled`는 모델을 만들기 전에 벽 거리를 계산하지만
 `ofgpu-k-omega`는 전혀 계산하지 않으므로, SST는 `ofgpu-buoyant`와
 `ofgpu-lowmach`를 통해서만 도달합니다.
+
+`kOmegaSSTSAS`(SPEC-LIT §164)는 SST의 omega 방정식에 Menter & Egorov(2010)의
+스케일 적응 원천항을 더한 모델입니다. 벽 거리가 필요한 것도 SST와 같아서 같은 두
+드라이버에서 돌고, `ofgpu-lowmach -rigidBody`와 나머지 드라이버는 이름으로
+거부합니다. 계수는 `kOmegaSSTSASCoeffs`의 `zeta2`, `sigmaPhi`, `C`, `Cs`이며
+F_SAS 계수는 없으므로 `FSAS`를 적으면 거부됩니다. 논문은 유료라 읽지 못했고 식과
+상수는 옮겨 적은 것입니다. 실험이나 DNS와 비교한 검증은 아직 없습니다.
 
 `kOmega2006`(Wilcox 2006, SPEC-LIT §143.3-§143.4)도 `build_coupled`를 통해서만
 만들어지므로 `ofgpu-lowmach`와 `ofgpu-buoyant`에서 돌아갑니다. `ofgpu-k-omega`는

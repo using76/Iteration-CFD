@@ -52,6 +52,7 @@ pub mod les;
 pub mod les_keqn;
 pub mod menter_gamma;
 pub mod registry;
+pub mod sas;
 pub mod spalart_allmaras;
 pub mod transition;
 
@@ -70,6 +71,7 @@ pub use k_omega_sst::{KOmegaSst, KOmegaSstCoeffs};
 pub use les::{Les, LesCoeffs, LesModel};
 pub use les_keqn::LesKEqn;
 pub use menter_gamma::{GammaCoeffs, GammaControls, MenterGamma};
+pub use sas::{SasCoeffs, SasSource};
 pub use spalart_allmaras::{SaCoeffs, SaVariant, SpalartAllmaras};
 pub use transition::{LangtryMenter, LmCoeffs, LmControls};
 pub use registry::{

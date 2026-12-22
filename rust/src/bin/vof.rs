@@ -74,6 +74,28 @@
 //! rather than from the whole field is what makes it the SURGE front - the
 //! tongue running along the floor - rather than the outline of the collapsing
 //! bulk.
+//!
+//! # A `p_rgh` with no fixedValue anywhere
+//!
+//! A tank whose `p_rgh` has no Dirichlet patch is pinned, and its pressure
+//! equation then owns none of the boundary flux. When the velocity conditions
+//! prescribe a net inflow or outflow (an inlet under a closed top, R-V2) or
+//! leave a patch's flux to the momentum predictor (`U` `zeroGradient`,
+//! `inletOutlet` or `pressureInletOutletVelocity` there, R-V1), the
+//! difference is removed as a uniform source in every cell every step - the
+//! phase fraction is pushed past 1 or the other phase is destroyed - and the
+//! run used to finish silently. Both are refused by name at setup, before the
+//! first step or any write, from `ofgpu::simple::pinned_boundary`'s verdict
+//! (SPEC-LIT §5.5, §20.5); `-permissive` keeps today's run. A `p_rgh` that
+//! carries a VOF-family rule (`phaseHydrostaticPressure`) is not checked: its
+//! pinned state is re-decided from `alpha` every step.
+//!
+//! # A JSONC case
+//!
+//! A `.jsonc`/`.json` path is read by `ofgpu::io::case_vof` (SPEC-LIT §20.12),
+//! which builds the same properties, controls, models and start fields the
+//! dictionary readers build; everything after those reads is one path. The
+//! run writes under `<stem>_jsonc/` beside the file.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -85,11 +107,14 @@ use ofgpu::field_setup::{
     setup_vector_field_with, validate_wall_rows, BcInputs, NutRoughness, PrghInputs, WallFaces,
 };
 use ofgpu::io::case::{find_start_time, format_time_name, LinearSolverKind, PressureReference};
+use ofgpu::io::case_json::{read_case_jsonc, LoweredCase};
+use ofgpu::io::case_vof;
 use ofgpu::io::dict::FoamDict;
 use ofgpu::io::fields::{read_scalar_field, read_vector_field, RawScalarField};
 use ofgpu::io::polymesh::{build_host_mesh, read_poly_mesh};
 use ofgpu::models::{build_coupled, CoupledTurbulence};
 use ofgpu::restart::{self, RestartData};
+use ofgpu::timescheme::DdtScheme;
 use ofgpu::turbulence::FlowState;
 use ofgpu::vof::{phase_names, PhaseChangeModel, Vof, VofControls, VofProperties, VofRas, VofThermal};
 use ofgpu::{Error, Gpu, GpuMesh, HostMesh, Result, Scalar, Vec3};
@@ -135,7 +160,7 @@ struct Options {
 
 fn usage() {
     eprintln!(
-        "usage: ofgpu-vof <caseDir> [-endTime T] [-deltaT dt] [-maxCo C] \
+        "usage: ofgpu-vof <caseDir | case.jsonc> [-endTime T] [-deltaT dt] [-maxCo C] \
          [-maxDeltaT dt]\n       \
          [-writeInterval W] [-noWrite] [-surge] [-a A] [-output LIST]\n       \
          [-restartWrite N] [-restartFrom FILE] [-reportEvery N]\n       \
@@ -369,13 +394,94 @@ impl FloorRow {
 //  Driving
 // ==========================================================================
 
+/// SPEC-LIT §5.5, §20.5 (T20-VOF-12, R-V1/R-V2): `None` when p_rgh is not pinned or carries a VOF-family rule (D4).
+/// Ok for Balanced and Adaptive; Open -> R-V1, Unbalanced -> R-V2, through `unsupported_note`.
+fn refuse_unposed_pinned_tank(b: Option<&ofgpu::simple::PinnedBoundary>) -> Result<()> {
+    use ofgpu::simple::PinnedBoundary;
+    let Some(b) = b else {
+        return Ok(());
+    };
+    let Some(value) = b.value() else {
+        return Ok(());
+    };
+    let note = match b {
+        PinnedBoundary::Open { patch, .. } => format!(
+            "no patch of this mesh fixes p_rgh, so the flux through {patch} is whatever the momentum predictor \
+             makes it, nothing balances it against the rest of the boundary, and the difference appears or \
+             vanishes as a uniform source in every cell every step (SPEC-LIT §5.5, §20.5); give {patch} a \
+             fixedValue p_rgh (an atmosphere), or a velocity condition that fixes or closes its flux (fixedValue, \
+             a wall, slip)"
+        ),
+        _ => "no patch of this mesh fixes p_rgh, so the volume the velocity conditions put in cannot leave (or the \
+              volume they take out cannot be replaced): continuity has no solution, and the pressure equation \
+              removes the imbalance every step as a uniform sink (or source) in every cell - the phase fraction \
+              is pushed past 1 or the other phase is destroyed (SPEC-LIT §5.5, §20.5); give p_rgh a fixedValue \
+              patch (an atmosphere), or balance the prescribed inflow and outflow"
+            .to_string(),
+    };
+    ofgpu::io::contract::unsupported_note(
+        "patches (no pressure boundary)",
+        &value,
+        &["a fixedValue p_rgh patch (an atmosphere)"],
+        &note,
+        "the run as before (the boundary imbalance removed as a uniform source every step)",
+        (),
+    )
+}
+
+/// Where the case comes from (SPEC-LIT §20.12): an OpenFOAM case directory,
+/// or a lowered JSONC file with the directory its run writes under.
+enum CaseSource {
+    Dictionary,
+    Json { lowered: Box<LoweredCase>, out: PathBuf },
+}
+
+impl CaseSource {
+    /// Read, judge and lower a JSONC case, and make its output directory.
+    /// Nothing is read of a case directory here; `run` reads it.
+    fn open(case: &Path) -> Result<Self> {
+        if !common::is_json_case(case) {
+            return Ok(Self::Dictionary);
+        }
+        let lowered = case_vof::lower_for_vof(&read_case_jsonc(case)?)?;
+        common::refuse_motion_block(Some(&lowered), "ofgpu-vof")?;
+        let out = common::json_case_output_dir(case);
+        std::fs::create_dir_all(&out)
+            .map_err(|e| Error::Io { path: out.display().to_string(), source: e })?;
+        Ok(Self::Json { lowered: Box::new(lowered), out })
+    }
+
+    /// SPEC-LIT §13.4.2: which file runs, and the required `physics.fluid`
+    /// keys this driver has no equation for.
+    fn print_banner(&self, case: &Path) {
+        let Self::Json { lowered, out } = self else { return };
+        println!("case: {} (JSONC, SPEC-LIT 20.12); writing under {}", case.display(), out.display());
+        println!(
+            "    physics.fluid         {} are not read by ofgpu-vof: each phase states its own rho and mu|nu in \
+             vof.phases, and the mixture has no single Pr (SPEC-LIT 20.12)",
+            if lowered.t_field.is_some() { "nu, Pr and TRef" } else { "nu, Pr, Prt and TRef" }
+        );
+    }
+}
+
 fn run(o: &Options) -> Result<()> {
     let case = o.case_dir.as_path();
+    let source = CaseSource::open(case)?;
     let gpu = Gpu::new(0)?;
     println!("{}", device_banner(&gpu, "vof")?);
+    source.print_banner(case);
+    // Every path this run writes is under `out`; only the dictionary route
+    // reads under `case`.
+    let out = match &source {
+        CaseSource::Dictionary => case,
+        CaseSource::Json { out, .. } => out.as_path(),
+    };
 
     // ---- mesh -------------------------------------------------------------
-    let raw = read_poly_mesh(case)?;
+    let raw = match &source {
+        CaseSource::Dictionary => read_poly_mesh(case)?,
+        CaseSource::Json { lowered: l, .. } => case_vof::vof_raw_mesh(l)?,
+    };
     let hm = build_host_mesh(&raw)?;
     // SPEC-LIT §34.1 (D17-U12 A2): an empty patch on a resolved direction.
     common::refuse_multilayer_empty(&hm)?;
@@ -412,24 +518,41 @@ fn run(o: &Options) -> Result<()> {
     let (output, cart, volume) = common::command_line_volume(&raw, &hm, &o.output, o.do_write)?;
 
     // ---- the case ---------------------------------------------------------
-    let names = phase_names(case)?;
+    let names = match &source {
+        CaseSource::Dictionary => phase_names(case)?,
+        CaseSource::Json { lowered: l, .. } => case_vof::phase_names(l)?,
+    };
     // SPEC-LIT 20.7 (T20-VOF-04): the energy equation is on iff the
     // start-time directory has a `T`; then `dSigmaDT` is `VofThermal`'s to
     // read. The probe does not fail: a case without a start time fails
     // where it always failed, below.
-    let t_present = find_start_time(case).map(|s| case.join(s).join("T").exists()).unwrap_or(false);
-    let props = if t_present {
-        VofProperties::from_case_with_energy(case)?
-    } else {
-        VofProperties::from_case(case)?
+    let t_present = match &source {
+        CaseSource::Dictionary => {
+            find_start_time(case).map(|s| case.join(s).join("T").exists()).unwrap_or(false)
+        }
+        CaseSource::Json { lowered: l, .. } => l.t_field.is_some(),
     };
-    let mut ctrl = VofControls::from_case(case)?;
+    let props = match &source {
+        CaseSource::Dictionary => {
+            if t_present {
+                VofProperties::from_case_with_energy(case)?
+            } else {
+                VofProperties::from_case(case)?
+            }
+        }
+        CaseSource::Json { lowered: l, .. } => case_vof::vof_properties(l)?,
+    };
+    let mut ctrl = match &source {
+        CaseSource::Dictionary => VofControls::from_case(case)?,
+        CaseSource::Json { lowered: l, .. } => case_vof::vof_controls(l)?,
+    };
 
+    // A JSONC case has no controlDict: its end time is `run.endTime`, and the
+    // write interval, which it cannot state, falls back to the end time.
     let control_dict = case.join("system").join("controlDict");
-    let cd = if control_dict.exists() {
-        FoamDict::read(&control_dict)?
-    } else {
-        FoamDict::default()
+    let cd = match &source {
+        CaseSource::Dictionary if control_dict.exists() => FoamDict::read(&control_dict)?,
+        _ => FoamDict::default(),
     };
 
     if o.delta_t > 0.0 {
@@ -445,7 +568,10 @@ fn run(o: &Options) -> Result<()> {
     let end_time = if o.end_time > 0.0 {
         o.end_time as Scalar
     } else {
-        cd.scalar("endTime", 1.0)
+        match &source {
+            CaseSource::Dictionary => cd.scalar("endTime", 1.0),
+            CaseSource::Json { lowered: l, .. } => l.run.end_time,
+        }
     };
     let write_interval = if o.write_interval > 0.0 {
         o.write_interval as Scalar
@@ -481,7 +607,10 @@ fn run(o: &Options) -> Result<()> {
     // always took. The models take deltaT once, at construction, and the
     // checkpoint carries no turbulence field, so what would change either
     // under a running model is refused here, before a kernel launches.
-    let ras = VofRas::from_case(case, &props, &ctrl)?;
+    let ras = match &source {
+        CaseSource::Dictionary => VofRas::from_case(case, &props, &ctrl)?,
+        CaseSource::Json { lowered: l, .. } => case_vof::vof_ras(l, &props, &ctrl)?,
+    };
     if let Some(r) = &ras {
         let model = r.selection.model.name();
         if o.max_co > 0.0 {
@@ -525,6 +654,17 @@ fn run(o: &Options) -> Result<()> {
         ctrl.n_non_orth_correctors,
         if ctrl.momentum_predictor { "on" } else { "off" }
     );
+    if ctrl.n_outer_correctors > 1 {
+        // SPEC-LIT 20.11 (D10): the outer loop, when the case asks for one.
+        println!(
+            "PIMPLE: {} outer correctors around the alpha step, the properties,{} the momentum predictor \
+             and the PISO correctors; alpha advected by the mean of the last step's and the last pass's flux \
+             after the first; U relaxed by {} on all but the last (SPEC-LIT 20.11)",
+            ctrl.n_outer_correctors,
+            if t_present { " the energy equation," } else { "" },
+            g(f64::from(ctrl.u_relax))
+        );
+    }
     if ctrl.n_alpha_sub_cycles > 0 {
         // T20-VOF-01, SPEC-LIT §20.2: a prescribed count, maxAlphaCo its guard.
         println!(
@@ -549,9 +689,17 @@ fn run(o: &Options) -> Result<()> {
     // and by that entry's own key. Everything but the first line here was
     // read by nobody before this sweep - see `VofControls::from_case`.
     println!(
-        "div(rhoPhi,U) {} (unbounded - SPEC-LIT §20.3) | ddt Euler | grad(U) {} | \
+        "div(rhoPhi,U) {} (unbounded - SPEC-LIT §20.3) | ddt {} | grad(U) {} | \
          grad(p_rgh) {} | grad({alpha_key}) {} | laplacian snGrad {} | relax U {}",
         ctrl.div_scheme.describe(),
+        // SPEC-LIT 20.11 (D7, D10): what backward covers, and what it does not.
+        match ctrl.ddt {
+            DdtScheme::Backward => format!(
+                "backward (BDF2 on U and T with the BDF2 mass flux; alpha explicit; step 1 Euler; SPEC-LIT 20.11{})",
+                if ras.is_some() { "; the turbulence models stay Euler" } else { "" }
+            ),
+            _ => "Euler".to_string(),
+        },
         ctrl.grad_u.describe(),
         ctrl.grad_p.describe(),
         ctrl.grad_alpha.describe(),
@@ -579,7 +727,12 @@ fn run(o: &Options) -> Result<()> {
     }
 
     // ---- fields -----------------------------------------------------------
-    let start = find_start_time(case)?;
+    // A JSONC case has no start directory: it starts at time 0, and the
+    // messages below that name `<start>/T` are answered by its own refusals.
+    let start = match &source {
+        CaseSource::Dictionary => find_start_time(case)?,
+        CaseSource::Json { .. } => "0".to_string(),
+    };
     let dir = case.join(&start);
     let alpha_name = format!("alpha.{}", names[0]);
 
@@ -587,7 +740,10 @@ fn run(o: &Options) -> Result<()> {
     // Marangoni model from the case. `None` for a case without `T`, which
     // then takes exactly the path it always took. The checkpoint carries no
     // `T`, so a restart is refused before a kernel launches.
-    let thermal = VofThermal::from_case(case, &props, &dir)?;
+    let thermal = match &source {
+        CaseSource::Dictionary => VofThermal::from_case(case, &props, &dir)?,
+        CaseSource::Json { lowered: l, .. } => case_vof::vof_thermal(l, &props)?,
+    };
     if thermal.is_some() {
         for (flag, set) in [
             ("-restartWrite", o.restart_write.is_some()),
@@ -601,6 +757,22 @@ fn run(o: &Options) -> Result<()> {
             }
         }
     }
+    // SPEC-LIT 20.11 (D8): backward differences against U^{n-1} and the last
+    // deltaT, neither of which the checkpoint carries.
+    if ctrl.ddt == DdtScheme::Backward {
+        for (flag, set) in [
+            ("-restartWrite", o.restart_write.is_some()),
+            ("-restartFrom", o.restart_from.is_some()),
+        ] {
+            if set {
+                return Err(Error::Config(format!(
+                    "{flag}: the .mcr checkpoint carries neither U at the previous time level nor the last \
+                     deltaT, which ddtSchemes/default backward differences against, so a backward run cannot be \
+                     written to or resumed from one (SPEC-LIT 20.11)"
+                )));
+            }
+        }
+    }
     if let Some(th) = &thermal {
         println!("{}", th.describe(&names));
     }
@@ -610,9 +782,19 @@ fn run(o: &Options) -> Result<()> {
     // took. Refused beside a start-time `T`, a RAS model and a checkpoint.
     // SPEC-LIT 20.9: Lee's thermal model through the same hook needs the
     // start-time `T` instead; the RAS and checkpoint refusals cover it.
-    let phase_change = PhaseChangeModel::from_case(case, &props)?;
+    let phase_change = match &source {
+        CaseSource::Dictionary => PhaseChangeModel::from_case(case, &props)?,
+        CaseSource::Json { lowered: l, .. } => case_vof::vof_phase_change(l)?,
+    };
     if let Some(pc) = &phase_change {
         let name = pc.name();
+        // SPEC-LIT 20.11 (D9, B8): the BDF2 mass flux carries no source term.
+        if ctrl.ddt == DdtScheme::Backward {
+            return Err(Error::Config(format!(
+                "phaseChangeModel {name}: a mass-transfer model with ddtSchemes/default backward is not \
+                 assembled - the BDF2 mass flux of SPEC-LIT 20.11 carries no source term; use Euler"
+            )));
+        }
         let is_lee = matches!(pc, PhaseChangeModel::Lee { .. });
         if is_lee && thermal.is_none() {
             return Err(Error::Config(format!(
@@ -648,19 +830,35 @@ fn run(o: &Options) -> Result<()> {
         println!("{}", pc.describe(&names, &props));
     }
 
-    let alpha_path = dir.join(&alpha_name);
-    if !alpha_path.exists() {
-        return Err(Error::Config(format!(
-            "{}: no phase fraction field. This solver expects \"{alpha_name}\", \
-             named for the first entry of `phases` in \
-             constant/transportProperties.",
-            alpha_path.display()
-        )));
-    }
-
-    let mut raw_alpha = read_scalar_field(&alpha_path, hm.n_cells)?;
-    let mut raw_u = read_vector_field(&dir.join("U"), hm.n_cells)?;
-    let mut raw_p = read_scalar_field(&dir.join("p_rgh"), hm.n_cells)?;
+    // `json_t` and `json_turb` are the JSONC case's `T` and closure fields,
+    // which the dictionary route reads where it needs them, below.
+    let (mut raw_alpha, mut raw_u, mut raw_p, json_t, json_turb) = match &source {
+        CaseSource::Dictionary => {
+            let alpha_path = dir.join(&alpha_name);
+            if !alpha_path.exists() {
+                return Err(Error::Config(format!(
+                    "{}: no phase fraction field. This solver expects \"{alpha_name}\", \
+                     named for the first entry of `phases` in \
+                     constant/transportProperties.",
+                    alpha_path.display()
+                )));
+            }
+            (
+                read_scalar_field(&alpha_path, hm.n_cells)?,
+                read_vector_field(&dir.join("U"), hm.n_cells)?,
+                read_scalar_field(&dir.join("p_rgh"), hm.n_cells)?,
+                None,
+                None,
+            )
+        }
+        CaseSource::Json { lowered: l, .. } => {
+            let f = case_vof::vof_fields(l, &hm)?;
+            for (i, n) in f.region_cells.iter().enumerate() {
+                println!("initial.regions[{i}]: {n} cells (SPEC-LIT 125.8.1, 20.12)");
+            }
+            (f.alpha, f.u, f.p_rgh, f.t, f.turb)
+        }
+    };
 
     let mut vof = Vof::new(&gpu, &hm, &m, props, ctrl)?;
     if let Some(b) = vof.p_rgh_gamg() {
@@ -743,7 +941,10 @@ fn run(o: &Options) -> Result<()> {
     // `write_time` harvests into.
     let mut raw_t = match vof.temperature_mut() {
         Some(t) => {
-            let raw = read_scalar_field(&dir.join("T"), hm.n_cells)?;
+            let raw = match json_t {
+                Some(raw) => raw,
+                None => read_scalar_field(&dir.join("T"), hm.n_cells)?,
+            };
             setup_scalar_field_with(&gpu, t, &raw, &hm, BcInputs::default())?;
             Some(raw)
         }
@@ -801,8 +1002,11 @@ fn run(o: &Options) -> Result<()> {
     vof.initialise(&gpu)?;
     // SPEC-LIT §8.5 (D17-U01a, R-U2)
     let fv_solution_path = case.join("system").join("fvSolution");
-    let fv_solution =
-        if fv_solution_path.exists() { FoamDict::read(&fv_solution_path)? } else { FoamDict::default() };
+    let fv_solution = match &source {
+        CaseSource::Dictionary if fv_solution_path.exists() => FoamDict::read(&fv_solution_path)?,
+        // A JSONC case states no pressure reference.
+        _ => FoamDict::default(),
+    };
     PressureReference::read(&fv_solution)?.refuse_unhonoured(vof.pressure_is_pinned(), vof.reference_cell(), "p_rgh")?;
 
     if let Some(rd) = &restart_data {
@@ -838,26 +1042,42 @@ fn run(o: &Options) -> Result<()> {
         gpu.write(vof.rho_old_mut(), &from_restart_scalars(&rho0.internal))?;
     }
 
+    // SPEC-LIT §5.5, §20.5 (T20-VOF-12, R-V1/R-V2): a pinned p_rgh owns none
+    // of the boundary flux, so the velocity conditions must close it - checked
+    // after `initialise` and the restart overwrite, before the RAS build, the
+    // first step and any write. A p_rgh VOF-family rule re-decides the pinned
+    // state every step from alpha, so it is not decided here (D4).
+    let check = vof.pressure_is_pinned() && vof.p_rgh().vof_rules.is_empty();
+    let pinned_b = if check { Some(ofgpu::simple::pinned_boundary(&gpu, &hm, vof.u())?) } else { None };
+    refuse_unposed_pinned_tank(pinned_b.as_ref())?;
+
     // SPEC-LIT 20.6: the model, built and seeded the way ofgpu-buoyant
     // builds its own (§30.2), on the VOF flux. `raws` are the `0/`
     // templates `write_time` harvests into, in the order they are written.
     let mut turb: Option<(Box<dyn CoupledTurbulence + '_>, Vec<(&'static str, RawScalarField)>)> = None;
     if let Some(r) = &ras {
         let diss = r.dissipation();
-        for f in ["k", diss, "nut"] {
-            let p = dir.join(f);
-            if !p.exists() {
-                return Err(Error::Config(format!(
-                    "{}: no {f} field. A turbulent ofgpu-vof run ({}) needs k, {diss} and nut at \
-                     the start time; nut's patch types are its wall treatment (SPEC-LIT 15.5, 20.6)",
-                    p.display(),
-                    r.selection.model.name()
-                )));
+        let [mut raw_k, mut raw_diss, mut raw_nut] = match json_turb {
+            Some(raws) => raws,
+            None => {
+                for f in ["k", diss, "nut"] {
+                    let p = dir.join(f);
+                    if !p.exists() {
+                        return Err(Error::Config(format!(
+                            "{}: no {f} field. A turbulent ofgpu-vof run ({}) needs k, {diss} and nut at \
+                             the start time; nut's patch types are its wall treatment (SPEC-LIT 15.5, 20.6)",
+                            p.display(),
+                            r.selection.model.name()
+                        )));
+                    }
+                }
+                [
+                    read_scalar_field(&dir.join("k"), hm.n_cells)?,
+                    read_scalar_field(&dir.join(diss), hm.n_cells)?,
+                    read_scalar_field(&dir.join("nut"), hm.n_cells)?,
+                ]
             }
-        }
-        let mut raw_k = read_scalar_field(&dir.join("k"), hm.n_cells)?;
-        let mut raw_diss = read_scalar_field(&dir.join(diss), hm.n_cells)?;
-        let mut raw_nut = read_scalar_field(&dir.join("nut"), hm.n_cells)?;
+        };
         {
             let (eps_slot, omega_slot) = if diss == "omega" {
                 (None, Some(&mut raw_diss))
@@ -1021,7 +1241,7 @@ fn run(o: &Options) -> Result<()> {
             };
             println!(
                 "step {step:>5}  t = {:>10}  dt {:>10}  alphaCo {:>8}  x{} sub  p_rgh {} -> {} in {} \
-                 iters  continuity {}  alpha [{}, {}]{turb_res}{t_range}{mdot_range}",
+                 iters{outer}  continuity {}  alpha [{}, {}]{turb_res}{t_range}{mdot_range}",
                 g(f64::from(t)),
                 g(f64::from(dt)),
                 g(f64::from(perf.alpha_courant)),
@@ -1031,7 +1251,9 @@ fn run(o: &Options) -> Result<()> {
                 perf.p_rgh.n_iterations,
                 sci(f64::from(perf.continuity_error), 2),
                 sci(f64::from(lo), 2),
-                g(f64::from(hi))
+                g(f64::from(hi)),
+                // SPEC-LIT 20.11 (D10): only when the loop takes more than one pass.
+                outer = if perf.n_outer > 1 { format!(" x{} outer", perf.n_outer) } else { String::new() },
             );
         }
 
@@ -1049,7 +1271,7 @@ fn run(o: &Options) -> Result<()> {
 
         if o.do_write && t + 1e-12 >= next_write {
             write_time(
-                &gpu, &vof, &hm, case, t, &output, cart.as_ref(), volume.as_ref(), &alpha_name,
+                &gpu, &vof, &hm, out, t, &output, cart.as_ref(), volume.as_ref(), &alpha_name,
                 &mut raw_alpha, &mut raw_u, &mut raw_p,
                 turb.as_mut().map(|(t, raws)| (&**t, raws)),
                 raw_t.as_mut(),
@@ -1059,7 +1281,7 @@ fn run(o: &Options) -> Result<()> {
 
         if let Some(interval) = o.restart_write {
             if step % interval == 0 {
-                write_restart_checkpoint(&gpu, &vof, &hm, case, mesh_hash, t, &alpha_name)?;
+                write_restart_checkpoint(&gpu, &vof, &hm, out, mesh_hash, t, &alpha_name)?;
             }
         }
 
@@ -1088,7 +1310,7 @@ fn run(o: &Options) -> Result<()> {
 
     if o.do_write {
         write_time(
-            &gpu, &vof, &hm, case, t, &output, cart.as_ref(), volume.as_ref(), &alpha_name,
+            &gpu, &vof, &hm, out, t, &output, cart.as_ref(), volume.as_ref(), &alpha_name,
             &mut raw_alpha, &mut raw_u, &mut raw_p,
             turb.as_mut().map(|(t, raws)| (&**t, raws)),
             raw_t.as_mut(),
@@ -1655,6 +1877,21 @@ mod vof_tests {
                     "        solver          GAMG;",
                 ),
             },
+            // SPEC-LIT 20.11 (T20-VOF-08): the outer loop and backward.
+            Knob {
+                label: "PIMPLE/nOuterCorrectors",
+                file: "system/fvSolution",
+                from: "    nCorrectors     3;",
+                to: "    nCorrectors     3;\n    nOuterCorrectors 2;",
+                pre: NO_PRE,
+            },
+            Knob {
+                label: "ddtSchemes/default",
+                file: "system/fvSchemes",
+                from: "ddtSchemes\n{\n    default         Euler;\n}",
+                to: "ddtSchemes\n{\n    default         backward;\n}",
+                pre: NO_PRE,
+            },
             // The whole algorithm dictionary under its OTHER legal name.
             // `AlgorithmControls::read` accepts all three; this module used
             // to look up the literal `PIMPLE/...` strings, so every entry
@@ -1958,29 +2195,109 @@ mod vof_tests {
                 label: "ddtSchemes/default",
                 file: "system/fvSchemes",
                 from: "ddtSchemes\n{\n    default         Euler;\n}",
-                to: "ddtSchemes\n{\n    default         backward;\n}",
+                to: "ddtSchemes\n{\n    default         CrankNicolson 0.9;\n}",
                 pre: NO_PRE,
             },
             "ddt",
         );
         assert!(msg.contains("ddtSchemes"), "must name the entry: {msg}");
         assert!(msg.contains("Euler"), "must name what IS available: {msg}");
+        assert!(msg.contains("backward"), "must name what IS available: {msg}");
     }
 
+    /// SPEC-LIT 20.11: the outer loop takes 1 to 1024 passes.
     #[test]
-    fn more_than_one_outer_corrector_is_a_named_error() {
+    fn a_zero_outer_corrector_count_is_a_named_error() {
         let msg = refusal(
             Knob {
                 label: "PIMPLE/nOuterCorrectors",
                 file: "system/fvSolution",
                 from: "    nCorrectors     3;",
-                to: "    nCorrectors     3;\n    nOuterCorrectors 2;",
+                to: "    nCorrectors     3;\n    nOuterCorrectors 0;",
                 pre: NO_PRE,
             },
             "outer",
         );
         assert!(msg.contains("nOuterCorrectors"), "must name the entry: {msg}");
-        assert!(msg.contains("nCorrectors"), "must name what IS available: {msg}");
+    }
+
+    /// `case` with `default backward;` in `ddtSchemes`.
+    fn backward(case: &Path) {
+        edit(case, "system/fvSchemes", "ddtSchemes\n{\n    default         Euler;\n}", "ddtSchemes\n{\n    default         backward;\n}");
+    }
+
+    /// SPEC-LIT 20.11 (D8): the checkpoint carries neither `U^{n-1}` nor the
+    /// last deltaT, so a backward run is neither written to nor resumed from
+    /// one.
+    #[test]
+    fn a_backward_run_refuses_a_checkpoint_by_name() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        // A real checkpoint, from an Euler run of the same case: the
+        // driver reads `-restartFrom` before the case.
+        let euler = dam_break("bwCk");
+        let o = parse(&argv(&[euler.to_string_lossy().as_ref(), "-endTime", "0.0005", "-deltaT", "0.0005", "-restartWrite", "1"]))
+            .expect("the command line parses");
+        run(&o).expect("the Euler run writes its checkpoint");
+        let mcr = euler.join("restart.mcr");
+        assert!(mcr.exists(), "no checkpoint at {}", mcr.display());
+        let mcr = mcr.to_string_lossy().to_string();
+        for (tag, flag, value) in [("bwRw", "-restartWrite", "1"), ("bwRf", "-restartFrom", mcr.as_str())] {
+            let case = dam_break(tag);
+            backward(&case);
+            let o = parse(&argv(&[case.to_string_lossy().as_ref(), "-endTime", "0.001", "-deltaT", "0.0005", flag, value]))
+                .expect("the command line parses");
+            let msg = run(&o).expect_err("a backward checkpoint must be refused").to_string();
+            for w in [flag, "backward", "SPEC-LIT 20.11"] {
+                assert!(msg.contains(w), "{flag}: must contain {w:?}: {msg}");
+            }
+        }
+    }
+
+    /// SPEC-LIT 20.11 (D9, B8): a mass-transfer model under backward.
+    #[test]
+    fn a_backward_run_refuses_phase_change_by_name() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let case = cavitating_dam_break("bwPc", &merkle());
+        backward(&case);
+        let o = parse(&argv(&[case.to_string_lossy().as_ref(), "-endTime", "0.001", "-deltaT", "0.0005"]))
+            .expect("the command line parses");
+        let msg = run(&o).expect_err("phase change under backward must be refused").to_string();
+        for w in ["phaseChangeModel", "backward"] {
+            assert!(msg.contains(w), "must contain {w:?}: {msg}");
+        }
+    }
+
+    /// SPEC-LIT 20.11: the damBreak with backward and two outer passes runs,
+    /// and writes finite U, alpha and p_rgh.
+    #[test]
+    fn a_backward_outer_loop_dam_break_runs_and_reports_its_passes() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let case = dam_break("bwOuter");
+        backward(&case);
+        edit(&case, "system/fvSolution", "    nCorrectors     3;", "    nCorrectors     3;\n    nOuterCorrectors 2;");
+        let o = parse(&argv(&[case.to_string_lossy().as_ref(), "-endTime", "0.002", "-deltaT", "0.0005"]))
+            .expect("the command line parses");
+        run(&o).expect("a backward outer-loop dam break runs");
+        let out = written_time_dirs(&case);
+        for f in ["U", "alpha.water", "p_rgh"] {
+            let (name, text) = out
+                .iter()
+                .find(|(n, _)| n.split_once('/').map(|(_, r)| r) == Some(f))
+                .unwrap_or_else(|| panic!("{f} was not written: {:?}", out.iter().map(|x| &x.0).collect::<Vec<_>>()));
+            let body = text.split("internalField").nth(1).unwrap_or("");
+            for tok in body.split(|c: char| c.is_whitespace() || "();".contains(c)) {
+                if let Ok(v) = tok.parse::<f64>() {
+                    assert!(v.is_finite(), "{name}: {v}");
+                }
+                assert!(!tok.eq_ignore_ascii_case("nan") && !tok.eq_ignore_ascii_case("inf"), "{name}: {tok}");
+            }
+        }
     }
 
     /// SPEC-LIT 20.10: ofgpu-vof builds a GAMG hierarchy for p_rgh only, so
@@ -2535,5 +2852,563 @@ mod vof_tests {
             Err(Error::Refused(m)) => assert!(m.contains("PIMPLE/pRefValue") && m.contains("SPEC-LIT 20.5"), "{m}"),
             other => panic!("sealed + pRefValue 0: expected Error::Refused, got {other:?}"),
         }
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT §5.5, §20.5 (T20-VOF-12): a pinned p_rgh's boundary
+    // ----------------------------------------------------------------------
+
+    const VOF12_UNBALANCED: &[&str] = &[
+        "patches (no pressure boundary)",
+        "net inflow",
+        "lowerWall",
+        "a fixedValue p_rgh patch (an atmosphere)",
+        "past 1",
+        "SPEC-LIT §5.5",
+    ];
+    const VOF12_OPEN: &[&str] =
+        &["atmosphere", "pressureInletOutletVelocity", "momentum predictor", "p_rgh", "SPEC-LIT §5.5"];
+
+    /// The refusal's text, or a panic naming `what`.
+    fn vof12_refused(r: Result<()>, what: &str) -> String {
+        match r {
+            Err(Error::Refused(m)) => m,
+            other => panic!("{what}: expected Error::Refused, got {other:?}"),
+        }
+    }
+
+    fn vof12_has_all(t: &str, want: &[&str], what: &str) {
+        for w in want {
+            assert!(t.contains(w), "{what}: the refusal does not name {w:?}:\n{t}");
+        }
+    }
+
+    /// T-V1 (T20-VOF-12 D2-D6): None, Balanced and Adaptive run; Unbalanced
+    /// is R-V2 and Open is R-V1, both by name.
+    #[test]
+    fn refuse_unposed_pinned_tank_follows_d2_to_d6() {
+        use ofgpu::simple::PinnedBoundary;
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive(), "the flag must be off here");
+        let p = |s: &str| s.to_string();
+        assert!(refuse_unposed_pinned_tank(None).is_ok());
+        let bal = PinnedBoundary::Balanced { net: 0.0, gross: 6.25e-5, scale: 6.25e-5 };
+        assert!(refuse_unposed_pinned_tank(Some(&bal)).is_ok());
+        let ada = PinnedBoundary::Adaptive { patch: p("lowerWall"), kind: "variableHeightFlowRateInletVelocity" };
+        assert!(refuse_unposed_pinned_tank(Some(&ada)).is_ok());
+
+        let unb = PinnedBoundary::Unbalanced { net: -3.125e-5, gross: 3.125e-5, scale: 3.125e-5, patch: p("lowerWall") };
+        let t = vof12_refused(refuse_unposed_pinned_tank(Some(&unb)), "Unbalanced");
+        vof12_has_all(&t, VOF12_UNBALANCED, "Unbalanced");
+
+        let open = PinnedBoundary::Open { patch: p("atmosphere"), kind: "pressureInletOutletVelocity" };
+        let t = vof12_refused(refuse_unposed_pinned_tank(Some(&open)), "Open");
+        vof12_has_all(&t, VOF12_OPEN, "Open");
+    }
+
+    const VOF12_ATM_U: &str =
+        "    atmosphere\n    {\n        type            pressureInletOutletVelocity;\n        value           uniform (0 0 0);\n    }";
+    const VOF12_ATM_ALPHA: &str =
+        "    atmosphere\n    {\n        type            inletOutlet;\n        inletValue      uniform 0;\n        value           uniform 0;\n    }";
+    const VOF12_ATM_P: &str = "    atmosphere\n    {\n        type            fixedValue;\n        value           uniform 0;\n    }";
+    const VOF12_ATM_ZG: &str = "    atmosphere\n    {\n        type            zeroGradient;\n    }";
+    const VOF12_LOWER_U: &str = "    lowerWall\n    {\n        type            noSlip;\n    }";
+    const VOF12_LOWER_ALPHA: &str = "    lowerWall\n    {\n        type            zeroGradient;\n    }";
+
+    /// The bottom made an inlet: a `patch`, U (0 0.05 0), alpha 1, so
+    /// Φ_in = 3.125e-5 m3/s over the 6.25e-4 m2 floor.
+    fn vof12_inlet(case: &Path) {
+        let b = "constant/polyMesh/boundary";
+        edit(case, b, "    lowerWall\n    {\n        type            wall;", "    lowerWall\n    {\n        type            patch;");
+        edit(case, "0/U", VOF12_LOWER_U, "    lowerWall\n    {\n        type            fixedValue;\n        value           uniform (0 0.05 0);\n    }");
+        edit(case, "0/alpha.water", VOF12_LOWER_ALPHA, "    lowerWall\n    {\n        type            fixedValue;\n        value           uniform 1;\n    }");
+    }
+
+    /// The atmosphere made a wall: U noSlip, alpha and p_rgh zeroGradient.
+    fn vof12_closed_top(case: &Path) {
+        let b = "constant/polyMesh/boundary";
+        edit(case, b, "    atmosphere\n    {\n        type            patch;", "    atmosphere\n    {\n        type            wall;");
+        edit(case, "0/U", VOF12_ATM_U, "    atmosphere\n    {\n        type            noSlip;\n    }");
+        edit(case, "0/alpha.water", VOF12_ATM_ALPHA, VOF12_ATM_ZG);
+        edit(case, "0/p_rgh", VOF12_ATM_P, VOF12_ATM_ZG);
+    }
+
+    /// The bin tests' own command line on `case`.
+    fn vof12_run(case: &Path) -> Result<()> {
+        let c = case.to_string_lossy().to_string();
+        let o = parse(&argv(&[c.as_str(), "-endTime", "0.004", "-deltaT", "0.0005", "-reportEvery", "1000"]))
+            .expect("the command line must parse");
+        run(&o)
+    }
+
+    /// T-V2 (T20-VOF-12 R-V2): an inlet and a closed top, so the inflow has
+    /// nowhere to go; refused before the first step, with nothing written.
+    #[test]
+    fn a_closed_tank_with_a_net_inflow_is_refused_before_any_step() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive());
+        let case = dam_break("vof12_closed");
+        vof12_inlet(&case);
+        vof12_closed_top(&case);
+        let t = vof12_refused(vof12_run(&case), "inlet + closed top");
+        vof12_has_all(&t, VOF12_UNBALANCED, "inlet + closed top");
+        assert!(written_time_dirs(&case).is_empty(), "a refused run wrote a time directory");
+    }
+
+    /// T-V3 (T20-VOF-12 R-V1): only the atmosphere's p_rgh made
+    /// zeroGradient, so its pressureInletOutletVelocity flux is the momentum
+    /// predictor's.
+    #[test]
+    fn a_dam_break_with_no_fixed_p_rgh_is_refused_naming_the_atmosphere() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive());
+        let case = dam_break("vof12_open0");
+        edit(&case, "0/p_rgh", VOF12_ATM_P, VOF12_ATM_ZG);
+        let t = vof12_refused(vof12_run(&case), "open top");
+        vof12_has_all(&t, &["atmosphere", "pressureInletOutletVelocity"], "open top");
+        assert!(written_time_dirs(&case).is_empty(), "a refused run wrote a time directory");
+    }
+
+    /// T-V4 (T20-VOF-12, the false-positive guard): (a) an inlet balanced by
+    /// a fixedValue (0 0.05 0) top is Balanced, and (b) a
+    /// variableHeightFlowRateInletVelocity inlet under a closed top is
+    /// Adaptive (D6); both still run and write.
+    #[test]
+    fn a_balanced_pinned_tank_and_an_adaptive_inflow_still_run() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive());
+
+        let a = dam_break("vof12_balanced");
+        vof12_inlet(&a);
+        edit(&a, "0/U", VOF12_ATM_U, "    atmosphere\n    {\n        type            fixedValue;\n        value           uniform (0 0.05 0);\n    }");
+        edit(&a, "0/alpha.water", VOF12_ATM_ALPHA, VOF12_ATM_ZG);
+        edit(&a, "0/p_rgh", VOF12_ATM_P, VOF12_ATM_ZG);
+        vof12_run(&a).unwrap_or_else(|e| panic!("(a) balanced: {e}"));
+        assert!(!written_time_dirs(&a).is_empty(), "(a) balanced: nothing written");
+
+        let b = dam_break("vof12_vhfr");
+        let bd = "constant/polyMesh/boundary";
+        edit(&b, bd, "    lowerWall\n    {\n        type            wall;", "    lowerWall\n    {\n        type            patch;");
+        edit(
+            &b,
+            "0/U",
+            VOF12_LOWER_U,
+            "    lowerWall\n    {\n        type            variableHeightFlowRateInletVelocity;\n        flowRate        3.125e-05;\n        alpha           alpha.water;\n        value           uniform (0 0 0);\n    }",
+        );
+        edit(
+            &b,
+            "0/alpha.water",
+            VOF12_LOWER_ALPHA,
+            "    lowerWall\n    {\n        type            variableHeightFlowRate;\n        lowerBound      0;\n        upperBound      1;\n        value           uniform 1;\n    }",
+        );
+        vof12_closed_top(&b);
+        vof12_run(&b).unwrap_or_else(|e| panic!("(b) adaptive: {e}"));
+        assert!(!written_time_dirs(&b).is_empty(), "(b) adaptive: nothing written");
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.12 (T20-VOF-09): the JSONC route
+    // ----------------------------------------------------------------------
+
+    use ofgpu::io::case_vof::twin::{base_json, json_text, write_dictionary_twin, Group};
+    use serde_json::{json, Value};
+
+    /// Every file under every time directory of `root` but `0`, as bytes.
+    /// `written_time_dirs` skips what is not text, and a skipped file cannot
+    /// differ.
+    fn time_dir_bytes(root: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if !e.path().is_dir() || !name.parse::<f64>().is_ok_and(|t| t != 0.0) {
+                continue;
+            }
+            for f in std::fs::read_dir(e.path()).expect("a time directory").flatten() {
+                let bytes = std::fs::read(f.path()).expect("a written file");
+                out.push((format!("{name}/{}", f.file_name().to_string_lossy()), bytes));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// The first file and line in which two runs differ.
+    fn first_difference(a: &[(String, Vec<u8>)], b: &[(String, Vec<u8>)]) -> Option<String> {
+        let names = |v: &[(String, Vec<u8>)]| v.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
+        if names(a) != names(b) {
+            return Some(format!("the files: {:?} against {:?}", names(a), names(b)));
+        }
+        let (x, y) = a.iter().zip(b).find(|(x, y)| x.1 != y.1)?;
+        let (tx, ty) = (String::from_utf8_lossy(&x.1), String::from_utf8_lossy(&y.1));
+        let line = tx.lines().zip(ty.lines()).position(|(p, q)| p != q).unwrap_or(0);
+        let at = |t: &str| t.lines().nth(line).unwrap_or("<end>").to_string();
+        Some(format!("{} line {}: {:?} against {:?}", x.0, line + 1, at(&tx), at(&ty)))
+    }
+
+    /// `text` as `<dir>/case.jsonc`.
+    fn json_case(dir: &Path, text: &str) -> PathBuf {
+        let p = dir.join("case.jsonc");
+        std::fs::write(&p, text).expect("write the JSONC case");
+        p
+    }
+
+    fn run_with(case: &Path, flags: &[&str]) -> Result<()> {
+        let c = case.to_string_lossy().to_string();
+        let mut v = vec![c.as_str()];
+        v.extend_from_slice(flags);
+        run(&parse(&argv(&v)).expect("the command line must parse"))
+    }
+
+    const TWIN_FLAGS: &[&str] = &["-writeInterval", "0.002", "-reportEvery", "1000"];
+    const STEP_FLAGS: &[&str] =
+        &["-writeInterval", "0.002", "-reportEvery", "1000", "-endTime", "0.004", "-deltaT", "0.0005"];
+
+    /// Both routes of `g`, run with the same flags and compared byte for
+    /// byte; a group other than G1 must also write something else than G1.
+    fn twin_gate(g: Group) {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let dir = scratch_dir(&format!("j9_{g:?}"));
+        let flags = if matches!(g, Group::G1 | Group::G1b) { TWIN_FLAGS } else { STEP_FLAGS };
+        let case = json_case(&dir, &json_text(g));
+        let twin = dir.join("twin");
+        write_dictionary_twin(g, &twin).unwrap_or_else(|e| panic!("{g:?}: the twin: {e}"));
+        run_with(&case, flags).unwrap_or_else(|e| panic!("{g:?}: the JSONC run: {e}"));
+        run_with(&twin, flags).unwrap_or_else(|e| panic!("{g:?}: the dictionary run: {e}"));
+        let (j, d) = (time_dir_bytes(&dir.join("case_jsonc")), time_dir_bytes(&twin));
+        assert!(!j.is_empty(), "{g:?}: the JSONC run wrote nothing");
+        if let Some(at) = first_difference(&j, &d) {
+            panic!("{g:?}: JSONC against dictionary, {at}; both kept in {}", dir.display());
+        }
+        println!("[20.12] twin {g:?}: {} files identical", j.len());
+        if g != Group::G1 {
+            let base = scratch_dir(&format!("j9_{g:?}_base"));
+            let case = json_case(&base, &base_json());
+            run_with(&case, flags).expect("the base run");
+            let b = time_dir_bytes(&base.join("case_jsonc"));
+            // On the files G1 writes too: T or k alone would differ by name.
+            let u = |v: &[(String, Vec<u8>)]| {
+                v.iter().filter(|(n, _)| b.iter().any(|(m, _)| m == n)).cloned().collect::<Vec<_>>()
+            };
+            assert!(first_difference(&u(&j), &b).is_some(), "{g:?}: the group's settings moved no field of G1's");
+        }
+    }
+
+    #[test]
+    fn the_jsonc_g1_case_writes_what_its_dictionary_twin_writes() {
+        twin_gate(Group::G1);
+    }
+
+    #[test]
+    fn the_jsonc_g1b_case_writes_what_its_dictionary_twin_writes() {
+        twin_gate(Group::G1b);
+    }
+
+    #[test]
+    fn the_jsonc_g2_case_writes_what_its_dictionary_twin_writes() {
+        twin_gate(Group::G2);
+    }
+
+    #[test]
+    fn the_jsonc_g2w_case_writes_what_its_dictionary_twin_writes() {
+        twin_gate(Group::G2w);
+    }
+
+    #[test]
+    fn the_jsonc_g3_case_writes_what_its_dictionary_twin_writes() {
+        twin_gate(Group::G3);
+    }
+
+    #[test]
+    fn the_jsonc_g4c_case_writes_what_its_dictionary_twin_writes() {
+        twin_gate(Group::G4c);
+    }
+
+    #[test]
+    fn the_jsonc_g4l_case_writes_what_its_dictionary_twin_writes() {
+        twin_gate(Group::G4L);
+    }
+
+    #[test]
+    fn the_jsonc_g5_case_writes_what_its_dictionary_twin_writes() {
+        twin_gate(Group::G5);
+    }
+
+    #[test]
+    fn the_jsonc_g6_case_writes_what_its_dictionary_twin_writes() {
+        twin_gate(Group::G6);
+    }
+
+    /// `text` with each pointer set, or removed by `null`.
+    fn mutate(text: &str, edits: &[(&str, Value)]) -> String {
+        let mut v: Value = serde_json::from_str(text).expect("the group text is plain JSON");
+        for (ptr, to) in edits {
+            let (parent, leaf) = ptr.rsplit_once('/').expect("a pointer");
+            let at = v.pointer_mut(parent).unwrap_or_else(|| panic!("no {parent}"));
+            if to.is_null() {
+                at.as_object_mut().expect("an object").remove(leaf);
+            } else if let Some(a) = at.as_array_mut() {
+                a[leaf.parse::<usize>().expect("an index")] = to.clone();
+            } else {
+                at[leaf] = to.clone();
+            }
+        }
+        v.to_string()
+    }
+
+    /// The text of a run that must be refused.
+    fn refused(case: &Path, flags: &[&str], what: &str) -> String {
+        match run_with(case, flags) {
+            Err(e) => e.to_string(),
+            Ok(()) => panic!("{what}: accepted"),
+        }
+    }
+
+    /// T-J10: what the dictionary route refuses, the JSONC route refuses,
+    /// each by its own key.
+    #[test]
+    fn the_jsonc_route_refuses_what_the_dictionary_route_refuses() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive());
+        let tp = "constant/transportProperties";
+        let (sol, sch, cd) = ("system/fvSolution", "system/fvSchemes", "system/controlDict");
+        let append = |c: &Path, file: &str, block: &str| {
+            let p = c.join(file);
+            let text = std::fs::read_to_string(&p).expect("read");
+            std::fs::write(&p, format!("{text}\n{block}")).expect("write");
+        };
+        let merkle_json = json!({ "model": "Merkle", "pSat": 1000, "UInf": 1, "tInf": 0.001, "Cc": 1e-7, "Cv": 2e-11 });
+        let lee_json = json!({ "model": "Lee", "TSat": 350, "latentHeat": 1e5, "rEvap": 1e-4, "rCond": 1e-4 });
+        let div = |k: &str, v: &str| json!({ "default": "Gauss upwind", k: v });
+        let rho_u = "div(rhoPhi,U)    Gauss linearUpwind grad(U);";
+        type Edit<'a> = Box<dyn Fn(&Path) + 'a>;
+        let e = |file: &'static str, from: &'static str, to: &'static str| -> Edit<'static> {
+            Box::new(move |c: &Path| edit(c, file, from, to))
+        };
+        let none = || -> Edit<'static> { Box::new(|_: &Path| {}) };
+        #[rustfmt::skip]
+        let rows: Vec<(&str, Group, Vec<(&str, Value)>, &[&str], &str, Edit<'_>, &str)> = vec![
+            // name, group, JSONC edits, flags, JSONC key, dictionary edit, dictionary entry
+            ("1 cavitation with T", Group::G3, vec![("/vof/phaseChange", merkle_json)], &[],
+                "vof.phaseChange", Box::new(|c| append(c, tp, &merkle())), "phaseChangeModel"),
+            ("2 cavitation with RAS", Group::G2, vec![("/vof/phaseChange", json!({ "model": "Merkle", "pSat": 1000, "UInf": 1, "tInf": 0.001, "Cc": 1e-7, "Cv": 2e-11 }))], &[],
+                "vof.phaseChange", Box::new(|c| append(c, tp, &merkle())), "phaseChangeModel"),
+            ("3 cavitation with a checkpoint", Group::G4c, vec![], &["-restartWrite", "4"],
+                "-restartWrite", none(), "-restartWrite"),
+            ("4 Lee without T", Group::G1, vec![("/vof/phaseChange", lee_json)], &[],
+                "vof.phaseChange", Box::new(|c| append(c, tp, &lee())), "phaseChangeModel Lee"),
+            ("5 backward with phase change", Group::G4c, vec![("/numerics/ddt", json!("backward"))], &[],
+                "numerics.ddt", Box::new(|c| backward(c)), "ddtSchemes/default"),
+            ("6 RAS with adjustTimeStep", Group::G2, vec![("/run/adjustTimeStep", json!(true)), ("/run/maxCo", json!(0.5))], &[],
+                "run.adjustTimeStep", e(cd, "deltaT          0.0005;", "deltaT          0.0005;\nadjustTimeStep yes;\nmaxCo 0.5;"), "adjustTimeStep"),
+            ("7 GAMG on U", Group::G1, vec![("/numerics/solvers/1/solver", json!("GAMG"))], &[],
+                "numerics.solvers[\"U\"]", e(sol, "    U\n    {\n        solver          PBiCGStab;", "    U\n    {\n        solver          GAMG;"), "solvers/U/solver"),
+            ("8 no outer pass", Group::G1, vec![("/numerics/algorithm/outerCorrectors", json!(0))], &[],
+                "numerics.algorithm.outerCorrectors", e(sol, "    nCorrectors     2;", "    nCorrectors     2;\n    nOuterCorrectors 0;"), "nOuterCorrectors"),
+            ("9 CrankNicolson", Group::G1, vec![("/numerics/ddt", json!("CrankNicolson 0.9"))], &[],
+                "numerics.ddt", e(sch, "default         Euler;", "default         CrankNicolson 0.9;"), "ddtSchemes/default"),
+            ("10 an alpha scheme", Group::G1, vec![("/numerics/div", div("div(phi,alpha)", "Gauss vanLeer"))], &[],
+                "numerics.div.div(phi,alpha)", e(sch, rho_u, "div(rhoPhi,U)    Gauss linear;\n    div(phi,alpha)  Gauss vanLeer;"), "divSchemes/div(phi,alpha)"),
+            ("11 a bounded div", Group::G1, vec![("/numerics/div", div("div(rhoPhi,U)", "bounded Gauss upwind"))], &[],
+                "numerics.div.div(rhoPhi,U)", e(sch, rho_u, "div(rhoPhi,U)    bounded Gauss upwind;"), "divSchemes/div(rhoPhi,U)"),
+            ("12 p_rgh relaxed", Group::G1, vec![("/numerics/relaxation", json!({ "p_rgh": 0.7 }))], &[],
+                "numerics.relaxation.p_rgh", e(sol, "        U               0.9;", "        U               0.9;\n        p_rgh           0.7;"), "relaxationFactors/equations/p_rgh"),
+            ("14 rho 0", Group::G1, vec![("/vof/phases/1/rho", json!(0))], &[],
+                "vof.phases[1].rho", e(tp, "[1 -3 0 0 0 0 0] 1.2;", "[1 -3 0 0 0 0 0] 0;"), "air/rho"),
+            ("15 sigma -1", Group::G1, vec![("/vof/sigma", json!(-1))], &[],
+                "vof.sigma", e(tp, "[1 0 -2 0 0 0 0] 0.0728;", "[1 0 -2 0 0 0 0] -1;"), "sigma"),
+        ];
+        let mut n = 0;
+        for (i, (what, g, edits, flags, key, prep, entry)) in rows.iter().enumerate() {
+            let dir = scratch_dir(&format!("j10_{i}"));
+            let case = json_case(&dir, &mutate(&json_text(*g), edits));
+            let twin = dir.join("twin");
+            write_dictionary_twin(*g, &twin).expect("the twin");
+            prep(&twin);
+            let j = refused(&case, flags, &format!("{what}, JSONC"));
+            assert!(j.contains(key), "{what}, JSONC: does not name {key}: {j}");
+            let d = refused(&twin, flags, &format!("{what}, dictionary"));
+            assert!(d.contains(entry), "{what}, dictionary: does not name {entry}: {d}");
+            assert!(time_dir_bytes(&dir.join("case_jsonc")).is_empty(), "{what}: a refused JSONC run wrote");
+            n += 1;
+        }
+        // 13: energy with -restartFrom. The checkpoint is read before the
+        // case, so it has to be a real one of the same mesh.
+        let dir = scratch_dir("j10_13");
+        let g1 = json_case(&dir, &base_json());
+        run_with(&g1, &["-endTime", "0.0005", "-restartWrite", "1"]).expect("the checkpoint's run");
+        let mcr = dir.join("case_jsonc").join("restart.mcr");
+        let mcr = mcr.to_string_lossy().to_string();
+        let case = json_case(&dir, &json_text(Group::G3));
+        let twin = dir.join("twin");
+        write_dictionary_twin(Group::G3, &twin).expect("the twin");
+        for (route, c) in [("JSONC", &case), ("dictionary", &twin)] {
+            let t = refused(c, &["-restartFrom", &mcr], &format!("13 energy with -restartFrom, {route}"));
+            assert!(t.contains("-restartFrom") && t.contains("SPEC-LIT 20.7"), "13, {route}: {t}");
+        }
+        println!("[20.12] T-J10 {} refusals on both routes", n + 1);
+
+        // The parity row: a wall rule that states no T gives
+        // thermalWallFunction; whatever that does, both routes do it.
+        let dir = scratch_dir("j10_tw");
+        let case = json_case(&dir, &mutate(&json_text(Group::G3), &[("/patches/3/T", Value::Null)]));
+        let twin = dir.join("twin");
+        write_dictionary_twin(Group::G3, &twin).expect("the twin");
+        for w in ["lowerWall", "rightWall"] {
+            edit(
+                &twin,
+                "0/T",
+                &format!("    {w}\n    {{\n        type            zeroGradient;"),
+                &format!("    {w}\n    {{\n        type            thermalWallFunction;"),
+            );
+        }
+        match (run_with(&case, TWIN_FLAGS), run_with(&twin, TWIN_FLAGS)) {
+            (Ok(()), Ok(())) => {
+                let (j, d) = (time_dir_bytes(&dir.join("case_jsonc")), time_dir_bytes(&twin));
+                assert_eq!(first_difference(&j, &d), None, "thermalWallFunction");
+                println!("[20.12] T-J10 thermalWallFunction on T: both routes run, {} files identical", j.len());
+            }
+            (Err(j), Err(d)) => {
+                let (j, d) = (j.to_string(), d.to_string());
+                assert!(j.contains("thermalWallFunction") && d.contains("thermalWallFunction"), "{j}\n{d}");
+                println!("[20.12] T-J10 thermalWallFunction on T: both routes refuse: {j}");
+            }
+            (j, d) => panic!("thermalWallFunction: JSONC {j:?}, dictionary {d:?}"),
+        }
+    }
+
+    /// T-J11: what only a JSONC case can state, refused by its key before
+    /// anything is written, and the shared loaders' refusal of a `vof` block.
+    #[test]
+    fn the_jsonc_only_refusals_name_their_key() {
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive());
+        let gas = json!({ "gamma": 1.4, "W": 0.029, "viscosity": { "model": "const", "mu": 0 }, "pOperating": 1e5 });
+        #[rustfmt::skip]
+        let rows: Vec<(&str, Vec<(&str, Value)>)> = vec![
+            ("vof", vec![("/vof", Value::Null), ("/initial/alpha", Value::Null), ("/initial/regions", Value::Null)]),
+            ("output", vec![("/output", json!({ "exact": { "format": "vtu" } }))]),
+            ("sources", vec![("/sources", json!([{ "type": "momentumSource", "field": "U", "bodyForce": [1, 0, 0] }]))]),
+            ("motion", vec![("/motion", json!({ "patches": [ { "patch": "leftWall", "rule": "fixed" } ] }))]),
+            ("parcels", vec![("/parcels", json!({ "capacity": 10, "injectors": [] }))]),
+            ("species", vec![("/species", json!({ "names": ["O2", "N2"] }))]),
+            ("chemistry", vec![("/chemistry", json!({ "mechanism": "a.ck", "thermo": "b.dat" }))]),
+            ("combustion", vec![("/combustion", json!({ "model": "laminar" }))]),
+            ("radiation", vec![("/radiation", json!({ "model": "P1" }))]),
+            ("dust", vec![("/dust", json!({ "thermo": "formula", "phi": 0.62 }))]),
+            ("vent", vec![("/vent", json!({ "normal": [1, 0, 0], "pStat": 5000 }))]),
+            ("physics.compressible", vec![("/physics/compressible", gas.clone())]),
+            ("numerics.solvers", vec![("/numerics/solvers/0/match", json!("p"))]),
+            ("numerics.div.div(phi,Y)", vec![("/numerics/div", json!({ "default": "Gauss upwind", "div(phi,Y)": "Gauss upwind" }))]),
+        ];
+        for (key, edits) in &rows {
+            let dir = scratch_dir("j11");
+            let case = json_case(&dir, &mutate(&base_json(), edits));
+            let t = refused(&case, TWIN_FLAGS, key);
+            assert!(t.starts_with(key), "{key}: {t}");
+            assert!(t.contains("20.12") || *key == "motion", "{key}: {t}");
+            let left: Vec<_> = std::fs::read_dir(&dir).expect("scratch").flatten().map(|e| e.file_name()).collect();
+            assert_eq!(left, ["case.jsonc"], "{key}: a refused run left something behind");
+        }
+
+        // The other drivers' seam: the vof text answers, ahead of the gas
+        // block's (SPEC-LIT 125.8.3 keeps that one last).
+        let dir = scratch_dir("j11_seam");
+        for (what, text) in [
+            ("a vof case", base_json()),
+            ("a vof case with a gas block", mutate(&json_text(Group::G3), &[("/physics/compressible", gas)])),
+        ] {
+            let case = json_case(&dir, &text);
+            for (loader, r) in [
+                ("load_case", common::load_case(&case)),
+                ("load_case_with", common::load_case_with(&case, true)),
+                ("load_case_vented", common::load_case_vented(&case)),
+                ("load_case_reading", common::load_case_reading(&case, true)),
+            ] {
+                let t = r.err().unwrap_or_else(|| panic!("{loader} took {what}")).to_string();
+                assert_eq!(
+                    t, "vof: the vof block is run by ofgpu-vof (SPEC-LIT 20.12); this driver solves one phase",
+                    "{loader}, {what}"
+                );
+            }
+        }
+    }
+
+    /// T-J12 (D): a JSONC run writes under `<stem>_jsonc/` only, and resumes
+    /// from its own checkpoint as its twin does.
+    #[test]
+    fn a_jsonc_run_writes_only_under_its_output_directory() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let dir = scratch_dir("j12");
+        let case = json_case(&dir, &base_json());
+        let twin = scratch_dir("j12_twin").join("twin");
+        write_dictionary_twin(Group::G1, &twin).expect("the twin");
+        let mut w = TWIN_FLAGS.to_vec();
+        w.extend(["-restartWrite", "4"]);
+        let half = [w.as_slice(), &["-endTime", "0.002"]].concat();
+        run_with(&case, &half).expect("the JSONC run to its checkpoint");
+        run_with(&twin, &half).expect("the twin's run to its checkpoint");
+        let mut left: Vec<_> = std::fs::read_dir(&dir).expect("scratch").flatten().map(|e| e.file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["case.jsonc", "case_jsonc"], "written beside the case file");
+        let ck = |root: &Path| root.join("restart.mcr").to_string_lossy().to_string();
+        let out = dir.join("case_jsonc");
+        assert!(out.join("restart.mcr").exists(), "no checkpoint under case_jsonc/");
+        for (c, mcr) in [(&case, ck(&out)), (&twin, ck(&twin))] {
+            run_with(c, &["-restartFrom", &mcr, "-reportEvery", "1000", "-writeInterval", "1"]).expect("the resumed run");
+        }
+        let last = |root: &Path| {
+            let mut v = time_dir_bytes(root);
+            v.retain(|(n, _)| n.starts_with("0.004/"));
+            v
+        };
+        let (j, d) = (last(&out), last(&twin));
+        assert!(!j.is_empty(), "the resumed run wrote no 0.004/");
+        assert_eq!(first_difference(&j, &d), None, "the resumed runs");
+        println!("[20.12] T-J12 resumed: {} files identical", j.len());
+    }
+
+    /// T-V2's JSONC twin (T20-VOF-12 R-V2): the check runs on the lowered
+    /// case too, before a step or a write.
+    #[test]
+    fn a_closed_jsonc_tank_with_a_net_inflow_is_refused_before_any_step() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        assert!(!ofgpu::io::contract::permissive());
+        let inlet = json!({
+            "match": "lowerWall", "kind": "inlet",
+            "U": { "type": "fixedValue", "value": [0, 0.05, 0] }, "alpha": { "type": "fixedValue", "value": 1 }
+        });
+        let dir = scratch_dir("j12_closed");
+        // The atmosphere's rule becomes the inlet's, so `.*` makes the top a
+        // wall.
+        let case = json_case(&dir, &mutate(&base_json(), &[("/patches/1", inlet)]));
+        let t = vof12_refused(run_with(&case, TWIN_FLAGS), "a JSONC inlet under a closed top");
+        vof12_has_all(&t, VOF12_UNBALANCED, "a JSONC inlet under a closed top");
+        assert!(time_dir_bytes(&dir.join("case_jsonc")).is_empty(), "a refused run wrote a time directory");
+
+        // R-V1: an open top whose p_rgh nothing fixes.
+        let dir = scratch_dir("j12_open");
+        let open = json!({ "match": "atmosphere", "kind": "open" });
+        let case = json_case(&dir, &mutate(&base_json(), &[("/patches/1", open)]));
+        let t = vof12_refused(run_with(&case, TWIN_FLAGS), "a JSONC tank with no fixed p");
+        vof12_has_all(&t, &["atmosphere", "inletOutlet", "momentum predictor"], "a JSONC tank with no fixed p");
     }
 }

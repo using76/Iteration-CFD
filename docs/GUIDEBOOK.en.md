@@ -767,7 +767,7 @@ field**.
 | `ofgpu-lowmach` | **U, p**, T, turbulence | directory / JSONC |
 | `ofgpu-buoyant` | **U, p**, T, buoyancy | directory |
 | `ofgpu-plume` | k, ε, T — **U frozen** (the flux is `phi` from disk, else potential flow); buoyancy enters only through k and ε production | directory |
-| `ofgpu-vof` | **U, p**, α — two-phase free surface, laminar or RAS (kEpsilon, realizableKE, kOmegaSST); with a `0/T` and each phase's `cp` and `kappa`, the mixture energy equation and thermal Marangoni (`dSigmaDT`, `T0`); cavitation (Kunz, Merkle, Schnerr-Sauer) with `phaseChangeModel`, and boiling and condensation (Lee) with the energy equation | directory |
+| `ofgpu-vof` | **U, p**, α — two-phase free surface, laminar or RAS (kEpsilon, realizableKE, kOmegaSST); with a `0/T` and each phase's `cp` and `kappa`, the mixture energy equation and thermal Marangoni (`dSigmaDT`, `T0`); cavitation (Kunz, Merkle, Schnerr-Sauer) with `phaseChangeModel`, and boiling and condensation (Lee) with the energy equation; PIMPLE outer correctors (nOuterCorrectors) and the backward time scheme (on a falling 1000:1 water disc the outer loop did not converge at Δt 2e-3 s and its contraction improves like Δt²; keep the default 1 unless the step is small, SPEC-LIT 20.11) | directory / JSONC |
 | `ofgpu-cht` | multi-region conduction + conjugate natural convection + thermal stress | JSONC |
 | `ofgpu-datacentre` | data-centre room (fans, tiles, humidity, metrics) | JSONC |
 | `ofgpu-compressible` | **U, p, T** — compressible, all speeds (SPEC-LIT §122-§127) | directory / JSONC |
@@ -775,6 +775,10 @@ field**.
 If you want a velocity field, **pick one of the bold ones.**
 
 A JSONC case that states physics.compressible runs on ofgpu-compressible only: every other driver refuses it by name instead of solving it without its gas law (SPEC-LIT §125.8.3).
+
+`ofgpu-buoyant` (and `ofgpu-lowmach`, `ofgpu-vof`) refuses by name a mesh with no `fixedValue` pressure (`p_rgh` for `ofgpu-vof`) patch whose velocity conditions prescribe a boundary flux that does not sum to zero (an inlet with no outlet), or that has an open patch whose flux no condition fixes (U `zeroGradient` or `inletOutlet`): give the outlet a `fixedValue` pressure. `-permissive` keeps today's run.
+
+A JSONC case of `ofgpu-vof` states its two phases in a `vof` block: `phases` (the first is the one `alpha` counts), `sigma`, and optionally `alpha`, `marangoni` and `phaseChange`. The starting phase fraction is `initial.alpha` with `initial.regions[].alpha`, and `run.maxDeltaT` caps the adaptive step. In this driver `p` is `p_rgh`, in Pa. Results go to `<file name>_jsonc/`. A key the run does not read is refused by name. The example is `cases/damBreak.jsonc`; the key table is SPEC-LIT §20.12.
 
 ### Which model goes to which driver
 
@@ -789,6 +793,7 @@ The code decides which binary a model name means. `driver_for` in
 | `kOmega2006` | `ofgpu-lowmach` or `ofgpu-buoyant` (gravity 0) |
 | LES (Smagorinsky, WALE, Deardorff, Vreman, Sigma, kEqn) | ofgpu-buoyant or ofgpu-lowmach |
 | `kOmegaSST` | `ofgpu-buoyant` or `ofgpu-lowmach` |
+| `kOmegaSSTSAS` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 | `kOmegaSSTLM`, `kOmegaSSTGamma` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 
 The last row is not `ofgpu-k-omega` for a reason: both models are SST with
@@ -802,6 +807,14 @@ distance (SPEC-LIT §6.6). `KOmegaSst::new` takes it as a required argument,
 `build_coupled` computes it before constructing the model, and
 `ofgpu-k-omega` never computes one — so SST is reachable only through
 `ofgpu-buoyant` and `ofgpu-lowmach`.
+
+`kOmegaSSTSAS` (SPEC-LIT §164) is SST with Menter & Egorov's (2010)
+scale-adaptive source in the omega equation. It needs the wall distance as SST
+does, so it runs in the same two drivers; `ofgpu-lowmach -rigidBody` and every
+other driver refuse it by name. Its coefficients are `zeta2`, `sigmaPhi`, `C`
+and `Cs` in `kOmegaSSTSASCoeffs`; there is no F_SAS factor, so `FSAS` is
+refused. The paper is paywalled and was not read: the form and the constants
+are a transcription. It has not been validated against experiment or DNS yet.
 
 `kOmega2006` (Wilcox 2006, SPEC-LIT §143.3-§143.4) is likewise built only
 through `build_coupled`, so it runs in `ofgpu-lowmach` and `ofgpu-buoyant`.
