@@ -366,7 +366,7 @@
 | B111 | T20-TRB-05 (brief) SAS U'' | SAS U''를 Gauss의 Gauss로 만든다: 두 셀 stencil과 owner 외삽이라 균일 메시에서 경계로부터 두 층 이상에서만 정확하다. compact Laplacian이 opt-in 후보 | 수치 변경이라 opt-in (기본 꺼짐; D17-U31) |
 | B112 | T20-TRB-05 (brief) F_SAS | F_SAS limiter를 만들지 않았다 (FSAS는 이름으로 거부) | opt-in 모델 계수 (D17-U31) |
 | B113 | T20-TRB-05 (brief) SAS 검증 | **(2026-12-22, T20-TRB-05 (`c6efc7a`))**: 모델이 들어갔고 이 행은 그대로 열려 있다. steady SAS는 거부하지 않는다 (SPEC-LIT 164.3). 원래 내용: SAS에 검증 케이스가 없고 (기록한 plumeB transient뿐), 부력 SAS는 검증되지 않았으며 steady SAS는 거부되지 않는다 | TRB-05 뒤 검증 케이스, steady SAS는 이름으로 거부 (D17-U20) |
-| B114 | T20-TRB-05/06 (brief) JSONC 계수 이름 | JSONC coeffs가 벽 공유 이름 (kEpsilon 밖의 Cmu, beta1, kappa, E), nutMaxCoeff, LM의 nReThetaSweeps, SA의 variant를 지니지 않는다 **해결 (2026-12-20, D17-U36, 이름으로 거부)**: JSONC `turbulence.coeffs`는 RAS kEpsilon의 여섯 계수 (Cmu, C1, C2, C3, sigmak, sigmaEps)만 받고, 다른 모델에 적은 계수와 그 밖의 이름은 `turbulence.coeffs`를 이름 대며 거부된다 (SPEC-LIT 134.8). 그래서 kEpsilon 밖의 Cmu, beta1, kappa, E, nutMaxCoeff, LM의 nReThetaSweeps, SA의 variant는 말없이 빠지지 않는다. T20-TRB-06b brief의 E2도 계수를 넓히면서 이들을 계속 받지 않는다. kEpsilon의 Cmu가 벽함수에 가지 않는 것은 pending l.397의 항목으로 따로 남는다. | T20-TRB-06 |
+| B114 | T20-TRB-05/06 (brief) JSONC 계수 이름 | **갱신 (2026-12-22, T20-TRB-06b (`52cba42`))**: `coeffs`가 이제 DES 계열과 laminar를 뺀 모든 RAS, LES 모델에서 받아들여진다 (SPEC-LIT 165.4). 이 행의 이름들은 여전히 이름으로 거부된다. 원래 내용: JSONC coeffs가 벽 공유 이름 (kEpsilon 밖의 Cmu, beta1, kappa, E), nutMaxCoeff, LM의 nReThetaSweeps, SA의 variant를 지니지 않는다 **해결 (2026-12-20, D17-U36, 이름으로 거부)**: JSONC `turbulence.coeffs`는 RAS kEpsilon의 여섯 계수 (Cmu, C1, C2, C3, sigmak, sigmaEps)만 받고, 다른 모델에 적은 계수와 그 밖의 이름은 `turbulence.coeffs`를 이름 대며 거부된다 (SPEC-LIT 134.8). 그래서 kEpsilon 밖의 Cmu, beta1, kappa, E, nutMaxCoeff, LM의 nReThetaSweeps, SA의 variant는 말없이 빠지지 않는다. T20-TRB-06b brief의 E2도 계수를 넓히면서 이들을 계속 받지 않는다. kEpsilon의 Cmu가 벽함수에 가지 않는 것은 pending l.397의 항목으로 따로 남는다. | T20-TRB-06 |
 | B115 | T20-VOF-09 (brief) VOF 지역 원점 | bin/vof.rs:379가 메시를 `build_host_mesh` (전역 원점)로 만들고 load_case 드라이버는 `build_host_mesh_local` (common/mod.rs:178, SPEC-LIT 118.7)을 쓴다 (at 539374e). 원점에서 먼 VOF 케이스는 지역 원점 없이 돈다. VOF-09는 동일성을 위해 지닌다 | 모든 VOF 실행의 반올림이 바뀌므로 opt-in (D17-U30) |
 | B116 | T20-SPC-04 (`9228ab7`) single lock exchange | single n = 32 lock exchange가 점대칭이 아니고 재현된다 (Fr_l 0.532606 대 Fr_d 0.444218). single Fr_l 격자 연구가 진동한다 | 원인 분리 probe 하나 (p 풀이 대 이류; D17-U37) |
 | B117 | T20-SPC-04 (`9228ab7`) VER-18 Part A 레벨 | Part A 레벨을 N_d 2/4/8로 줄였다: f64 400셀 실행 하나가 412 s였고 1e-13의 PCG+DIC p 풀이가 비용을 정한다 | 긴 슬롯에서 전체 레벨 한 번 (D17-U39) |
@@ -747,11 +747,15 @@
 | C297 | T20-VOF-09 (`a8adadc`) | patch의 alpha가 [0, 1] 밖이면 JSONC 경로는 거부하지만 디렉터리 경로는 적은 그대로 받는다. 디렉터리 경로에도 같은 검사를 둘지는 정하지 않았다 | SPEC-LIT 20.12 |
 | C298 | T20-TRB-05 (`c6efc7a`) | `sasDivGradU`가 cyclic 면에서 짝 셀이 아니라 owner 셀의 grad U를 쓴다. 주기 경계 옆 두 층의 U''가 내부만큼 정확하지 않다 | 수치 변경이라 opt-in 후보. SPEC-LIT 164.2 |
 | C299 | T20-TRB-05 (`c6efc7a`) | R1은 `set_sas`에서만 검사한다. API로 SAS를 먼저 붙이고 DES, LM, Gamma를 나중에 붙이면 거부되지 않는다 (케이스로는 만들 수 없다) | `set_des`, `set_transition`, `set_gamma_transition`에도 같은 검사 |
-| C300 | T20-TRB-05 (`c6efc7a`) | `Q_SAS`를 쓰는 출력 필드가 없고, SAS 계수 네 개를 JSONC에 적을 말이 없다 | 계수는 T20-TRB-06b |
+| C300 | T20-TRB-05 (`c6efc7a`) | **부분 해결 (2026-12-22, T20-TRB-06b (`52cba42`))**: SAS 계수 네 개를 JSONC에 적을 수 있다. `Q_SAS` 출력 필드는 아직 없다. 원래 내용: `Q_SAS`를 쓰는 출력 필드가 없고, SAS 계수 네 개를 JSONC에 적을 말이 없다 | 계수는 T20-TRB-06b |
 | C301 | T20-TRB-06a (`0154e10`) | `ofgpu-plume -graph`의 capture 배너가 buoyantKEpsilon 케이스에서도 kEpsilon으로 찍힌다 (`PlumeCoeffs::Standard`가 이름을 갖고 있지 않다). 표시만 다르고 계산은 같다 | `bin/plume.rs` `case_name` |
 | C302 | T20-TRB-06a (`0154e10`) | k-epsilon의 capture gate는 중력 없이 돌아서 G_b의 kernel 호출은 어느 이름으로도 gate에 잡히지 않는다 | SPEC-LIT 165.1 |
 | C303 | T20-TRB-06a (`0154e10`) | `-permissive`에서는 중력 없는 buoyantKEpsilon이 경고 뒤 G_b 없이 돌고, 이름은 buoyantKEpsilon으로 남는다. 경고문은 '거부한다'고 적는다 (realizableKE의 거부와 같은 모양) | `refuse_buoyant_k_epsilon_without_gravity` |
 | C304 | T20-TRB-06a (`0154e10`) | `tools/cad/case_writer.py`가 `08e10bb` 때의 모델 목록을 써서 buoyantKEpsilon과 kOmegaSSTSAS를 'not in the solver's registry'로 거부한다 | brief E8. 목록과 selftest를 함께 고쳐야 한다 |
+| C305 | T20-TRB-06b (`52cba42`) | 사전 형식 경로는 LaunderSharmaKE의 `C3`와 kOmega, kOmegaSST, kOmegaSSTSAS의 `C3Buoyancy`를 읽고 말없이 버린다 (모델에 그 항이 없다). JSONC는 거부한다 | 사전 경로에도 이름으로 거부가 필요하다. SPEC-LIT 40.6, 165.6 |
+| C306 | T20-TRB-06b (`52cba42`) | SpalartAllmaras의 `kappa`를 거부하는 문구가 `turbulence.wallFunctions`에 적으라고 하지만, 그 값은 벽함수에만 가고 모델의 kappa는 0.41로 남는다 | A187과 같은 부류. SPEC-LIT 165.6 |
+| C307 | T20-TRB-06b (`52cba42`) | 중력이 없는 케이스의 `C3Buoyancy`는 두 경로 모두 받기만 하고 읽지 않는다 | `buoyancy_settings` |
+| C308 | T20-TRB-06b (`52cba42`) | SPEC-LIT 13.4.4의 `RAS/model` 행이 kEqn과 Vreman을 아직 거부 목록에 적고 있다 (T20-TRB-04a/b 때 들어갔다) | 문서만 |
 
 ## D. 연결·기능이 남은 것 (API만 있거나 후속 작업 필요)
 
@@ -895,7 +899,7 @@
 - T20-SPC-06 brief 후속: 층류 확산계수 hook은 분해 (exchange/halo) 실행에서 거부된다. **해결 (2026-12-20, D17-U36, 이름으로 거부)**: `ScalarTransport::use_laminar_diffusivity`는 decomposed 실행 (exchange가 있는 것)에서 'distflow: use_laminar_diffusivity on a decomposed ScalarTransport ...'로 거부한다 (SPEC-LIT 133.17). multi-GPU를 다시 열 때 다시 본다.
 - T20-SPC-06 brief 후속: D_km을 출력 field로 쓰지 않는다.
 - T20-TRB-03 brief 후속: `ofgpu-k-omega`는 여전히 1988 kOmega만 만든다. kOmega2006은 `build_coupled` 드라이버로만 돈다. **해결 (2026-12-20, D17-U36, 이름으로 거부)**: `ofgpu-k-omega`는 1988 `KOmega`만 만들고, kOmega2006을 적은 케이스는 그것을 돌리는 드라이버 (`ofgpu-lowmach` 등)를 들어 이름으로 거부한다 (SPEC-LIT 143.4, 시험 `a_k_omega_2006_case_is_refused_with_the_driver_that_runs_it`).
-- T20-TRB-03·TRB-04 brief 후속: JSONC `physics.turbulence.coeffs`는 kOmega2006과 LES 모델에 거부된 채로 남는다 (T20-TRB-06 범위).
+- T20-TRB-03·TRB-04 brief 후속: **해결 (2026-12-22, T20-TRB-06b (`52cba42`))**: 두 쪽 모두 받는다 (SPEC-LIT 165.4). 원래 내용: JSONC `physics.turbulence.coeffs`는 kOmega2006과 LES 모델에 거부된 채로 남는다 (T20-TRB-06 범위).
 - T20-TRB-03·TRB-04 brief 후속: `tools/cad/case_writer.py` (~542)의 유효 모델 이름 목록에 kOmega2006과 LES 모델이 없고 "SpalartAllmarras" alias가 있다. **(2026-12-20, T20-TRB-05/06 brief)** REGISTRY_MODELS가 08e10bb에 고정되어 (l.541-543, 단언 l.1641) TRB-03b/05/06a 뒤 CASE-MODEL 글 (l.684-685)과 selftest 예 (l.1843 kOmegaSSTSAS)가 등록된 이름을 'not in the solver's registry'라 부른다. 다시 고정하는 것은 docs/16 CAD 루프의 일 (멈춤)이다 (D17-U13). **해결 (2026-12-20, D17-U13 `f471771`)**: CASE-MODEL 글이 "model %r is not in the solver's registry as quoted at 08e10bb (fixtures/case/sources_turb.json); re-pinning that quote is a docs/16 CAD-loop task"로 고정을 밝힌다. REGISTRY_MODELS 고정은 그대로 (docs/16). 'SpalartAllmarras'는 registry 자신의 alias이고 LES 이름은 RAS 목록에 속하지 않는다 (T20-TRB-06 E8).
 - T20-TRB-04 brief 후속: dynamicKEqn, dynamicLagrangian, DeardorffDiffStress는 인식만 하고 만들지 않은 채로 남는다. **해결 (2026-12-20, D17-U36, 이름으로 거부)**: 세 이름은 `models/registry.rs`의 `LES_RECOGNISED_NOT_IMPLEMENTED`에 있어 이름으로 거부되고, SPEC-LIT 162.6 (Not claimed)이 동적 절차를 만들지 않은 것으로 적는다.
 - T20-TRB-04 brief 후속: GUIDEBOOK의 모델→드라이버 표는 `driver_for`를 "exactly" 적는다고 하지만 kOmegaSST, SA, hybrid, (04a 전) LES가 없다.
