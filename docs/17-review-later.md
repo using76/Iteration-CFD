@@ -247,6 +247,7 @@
 | A227 | T18-GUI-12 (brief) | BC-22 `guiBoundary.test`: `TURB_BC`에 wernerWengleWallFunction이 없다 (at 6b965dd) | gui 버그. T18-GUI-12 D6이 해결 예정 | T18-GUI-12 |
 | A228 | T20-VOF-08 (`f266ba9`) | ofgpu-vof의 바깥 반복 (`nOuterCorrectors > 1`)이 밀도비 1000:1로 낙하하는 물 원판에서 dt 2e-3에 수렴하지 않는다 (P-O1 MISSED, 양쪽 빌드) | L_12 1.1837 (Euler), 0.82164 (backward), 기준 L_12 <= 1e-6 L_1. 결함이 아니라 D3 고정점 반복의 성질: pass 사이에 남는 상태가 없고, pass당 비가 g/10에서 0.35, g/100에서 0.021, rho2 = 10에서 0.19, rho2 = 100에서 약 0.002이며 dt^2로 준다 (dt 5e-4 0.85, 1e-4 0.065, 2e-5 0.003). alpha 재이송을 늦추거나 완화하는 것은 수치 변경이라 opt-in 후보, 사용자 결정. 기본값 1은 영향이 없다 | SPEC-LIT 20.11, `f266ba9` |
 | A229 | T20-VOF-08 (`f266ba9`) | L-B1의 대조 두 행 (양쪽 빌드)과 single의 P-T T 차수 4행, O의 T 차이, P-O2 alpha 범위 (7개 중 5개)가 MISSED | L-B1 대조 1.2863e-3 (기준 1.6667e-2), 5.3806 (기준 69.667): 흐름이 정해진 정상 회전이라 alpha만 flux를 바꾼다. R은 7.6e-15로 성립한다. single: T 차수 −0.0624, −1.0589, −0.0426, 0.4561 (T = 300 + cos, 300에서 f32 간격 3.05e-5), O의 T 3.0518e-5 (기준 1e-5), alpha −3.73e-9 ~ 1 + 1.19e-6 (기준 1e-9). 원인은 분리하지 않았다. f64는 P-T, P-O2가 모두 성립한다 | SPEC-LIT 20.11, `f266ba9` |
+| A230 | T20-TRB-05 (`c6efc7a`) | single에서 plain SST가 균질 전단 (T-S5의 짝, dt 1, nu_t 상한 1e8)에서 무너져 250 step의 k > 100 k* 행이 MISSED (4.5e-7 k*) | omega solve가 step 121-123에서 100 sweep 안에 수렴하지 않고, step 123 뒤 omega가 2547 omega*, k가 1.7e7에서 1.2e4 k*로 떨어진다. f64는 2.6e7 k*를 유지한다. SAS 원천과 무관하다 (계산된 U''를 쓰는 SAS도 같은 수). SPEC-LIT 164.4 |
 
 ## B. 측정·검증을 미룬 것 (10분 규칙 또는 하드웨어)
 
@@ -364,7 +365,7 @@
 | B110 | T20-TRB-03b (`82be69c`) buoyant kOmega2006 | kOmega2006을 중력 (0 0 0)으로 쓴 `ofgpu-buoyant` 실행이 없다. 사전 경로는 registry의 build_coupled 시험으로만 덮이는데 brief의 D8은 그 드라이버를 이름 댄다 | 짧은 smoke (D17-U16) |
 | B111 | T20-TRB-05 (brief) SAS U'' | SAS U''를 Gauss의 Gauss로 만든다: 두 셀 stencil과 owner 외삽이라 균일 메시에서 경계로부터 두 층 이상에서만 정확하다. compact Laplacian이 opt-in 후보 | 수치 변경이라 opt-in (기본 꺼짐; D17-U31) |
 | B112 | T20-TRB-05 (brief) F_SAS | F_SAS limiter를 만들지 않았다 (FSAS는 이름으로 거부) | opt-in 모델 계수 (D17-U31) |
-| B113 | T20-TRB-05 (brief) SAS 검증 | SAS에 검증 케이스가 없고 (기록한 plumeB transient뿐), 부력 SAS는 검증되지 않았으며 steady SAS는 거부되지 않는다 | TRB-05 뒤 검증 케이스, steady SAS는 이름으로 거부 (D17-U20) |
+| B113 | T20-TRB-05 (brief) SAS 검증 | **(2026-12-22, T20-TRB-05 (`c6efc7a`))**: 모델이 들어갔고 이 행은 그대로 열려 있다. steady SAS는 거부하지 않는다 (SPEC-LIT 164.3). 원래 내용: SAS에 검증 케이스가 없고 (기록한 plumeB transient뿐), 부력 SAS는 검증되지 않았으며 steady SAS는 거부되지 않는다 | TRB-05 뒤 검증 케이스, steady SAS는 이름으로 거부 (D17-U20) |
 | B114 | T20-TRB-05/06 (brief) JSONC 계수 이름 | JSONC coeffs가 벽 공유 이름 (kEpsilon 밖의 Cmu, beta1, kappa, E), nutMaxCoeff, LM의 nReThetaSweeps, SA의 variant를 지니지 않는다 **해결 (2026-12-20, D17-U36, 이름으로 거부)**: JSONC `turbulence.coeffs`는 RAS kEpsilon의 여섯 계수 (Cmu, C1, C2, C3, sigmak, sigmaEps)만 받고, 다른 모델에 적은 계수와 그 밖의 이름은 `turbulence.coeffs`를 이름 대며 거부된다 (SPEC-LIT 134.8). 그래서 kEpsilon 밖의 Cmu, beta1, kappa, E, nutMaxCoeff, LM의 nReThetaSweeps, SA의 variant는 말없이 빠지지 않는다. T20-TRB-06b brief의 E2도 계수를 넓히면서 이들을 계속 받지 않는다. kEpsilon의 Cmu가 벽함수에 가지 않는 것은 pending l.397의 항목으로 따로 남는다. | T20-TRB-06 |
 | B115 | T20-VOF-09 (brief) VOF 지역 원점 | bin/vof.rs:379가 메시를 `build_host_mesh` (전역 원점)로 만들고 load_case 드라이버는 `build_host_mesh_local` (common/mod.rs:178, SPEC-LIT 118.7)을 쓴다 (at 539374e). 원점에서 먼 VOF 케이스는 지역 원점 없이 돈다. VOF-09는 동일성을 위해 지닌다 | 모든 VOF 실행의 반올림이 바뀌므로 opt-in (D17-U30) |
 | B116 | T20-SPC-04 (`9228ab7`) single lock exchange | single n = 32 lock exchange가 점대칭이 아니고 재현된다 (Fr_l 0.532606 대 Fr_d 0.444218). single Fr_l 격자 연구가 진동한다 | 원인 분리 probe 하나 (p 풀이 대 이류; D17-U37) |
@@ -596,7 +597,7 @@
 | C147 | T20-VOF-05 (brief) | src/vof.rs:1232 `refresh_vof_family`가 걸음마다 `pinned`를 다시 정한다 (at 539374e): VOF 계열 p_rgh가 실행 중에 pinned/unpinned를 바꿀 수 있다. 지금은 해가 없고 p_rgh 원천은 다시 검사해야 한다 **해결 (2026-12-20, D17-U36, 권고대로 유지)**: `refresh_vof_family`가 걸음마다 `pinned`를 다시 정하는 것은 그대로 둔다. 상변화가 켜져 있으면 `step_impl`이 그 갱신 바로 뒤에 `refuse_sealed_phase_change`로 밀봉 영역을 다시 거부한다 (T20 VOF-05 `cb7507b`, SPEC-LIT 20.8). p_rgh에 다른 원천을 더하는 단위는 같은 검사를 둔다. | T20-VOF-05 |
 | C148 | T20-VOF-05 (brief) | cuda/vof.cu:1152-1185 `vofCourant`의 반합은 solenoidal flux에서만 유출 flux와 같다 (at 539374e). 발산이 있으면 유출 Courant 수를 dtau*D/2만큼 낮게 잡는다 (저차 overshoot dtau\|D\|). VOF-05 D3이 보정한다 **해결 (2026-12-20, T20 VOF-05 `cb7507b`)**: sub-cycle 수가 `vofCourant`와 그 축약 사이에서 팽창 Courant 수 `Co_pc`를 함께 받아 `max(Co_adv, Co_pc)`로 정해지므로 (`vofPcCourant`, SPEC-LIT 20.8 "The sub-cycle count"), 발산하는 flux에서 반합이 유출 Courant 수를 낮게 잡는 몫을 이것이 맡는다. `n_sub`, `nAlphaSubCycles`, `maxAlphaSubCycles`와 적응 걸음도 이 값을 지킨다. | T20-VOF-05 |
 | C149 | T20-VOF-05 (brief) | 갑자기 출발한 비압축 기둥은 가속 압력 rho(D/dt)L^2/2를 지닌다 (Merkle 게이트 L = 1e-3에서 6.4e4 Pa, host 모델). 압력에 기대는 물질 전달 게이트는 짧은 기둥이 필요하다 **해결 (2026-12-20, D17-U36, 권고대로 유지)**: 기록으로 둔다. SPEC-LIT 20.8의 column 게이트가 기둥의 가속 압력 `rho (dD/dt + D^2)(L^2 - x^2)/2`를 적고, 그 때문에 기둥을 짧게 잡았다 (L = 1e-4 m, 최대 99 Pa). 압력에 기대는 물질 전달 게이트는 짧은 기둥을 쓴다. | T20-VOF-05 |
-| C150 | T20-TRB-05 (brief) | SAS 선택: kappa = 벽 kappa, L_min의 혼합 beta/gamma, Delta = V^(1/3) (2-D 케이스의 깊이 포함), U'' 꼴. T20-TRB-05 뒤 확인 | T20-TRB-05 |
+| C150 | T20-TRB-05 (brief) | **확인 (2026-12-22, T20-TRB-05 (`c6efc7a`))**: 네 선택 모두 적힌 대로 들어갔다 (SPEC-LIT 164.1-164.2). 논문은 유료라 읽지 못했으므로 식과 상수 3.51, 2/3, 2, 0.11은 brief의 옮겨 적기이고, 논문을 읽어 다르면 고치는 것은 사용자 결정이다. 원래 내용: SAS 선택: kappa = 벽 kappa, L_min의 혼합 beta/gamma, Delta = V^(1/3) (2-D 케이스의 깊이 포함), U'' 꼴. T20-TRB-05 뒤 확인 | T20-TRB-05 |
 | C151 | T20-TRB-06 (brief) | buoyantKEpsilon은 kEpsilon + §17 G_b이고, 중력이 없으면 거부되며, 사전 buoyantKEpsilonCoeffs를 읽고, 다른 코드의 같은 이름 모델에 대해 주장하지 않는다. T20-TRB-06a 뒤 확인 | T20-TRB-06 |
 | C152 | T20-TRB-05 (brief) 조건부 | Menter & Egorov 2010이 brief 작성자에게 유료라 D2는 그 옮겨 적기다. TRB-05 coder가 논문을 읽지 못하면 'cited, not read'로 적고 D2를 review에서 확인한다 | T20-TRB-05 |
 | C153 | T20-VOF-08 (brief) | **부분 해결 (2026-12-22, T20-VOF-08 `f266ba9`)**: 반으로 준다는 유도값을 쟀다. Kunz 응축 column (P-MT K3')에서 질량 항등식 잔차 비 (3 pass / 1 pass)는 f64 0.4902, single 0.4441이다. VOF-06의 열용량 지연과 암시적 물질 전달은 열려 있다. 원래 내용: VOF-08은 물질 전달 계수를 걸음마다 얼린다 (pass 1이 계산하고 pass 2부터 다시 쓰며, mdot와 원천은 pass마다 alpha^n에서 다시 만든다). 암시적 물질 전달은 opt-in이 된다. 유도값 (재지 않음): 바깥 고정점에서 질량 항등식 지연이 V(1−rho2/rho1)(mdot^n−mdot^(n−1))/2로 반이 되고 VOF-06의 열용량 지연도 같이 준다. T20-VOF-08 뒤 확인 | T20-VOF-08 |
@@ -744,6 +745,9 @@
 | C295 | T20-VOF-09 (`a8adadc`) | `JsonCase::lower`가 `empty`, `symmetry` patch의 `p`를 `zeroGradient`로 둔다. vof 경로만 고쳤다. 계산은 mesh가 정하므로 다른 드라이버에서는 쓴 파일의 형식 이름만 달라질 수 있는데, 확인하지 않았다 | 코드 읽기, 미측정 |
 | C296 | T20-VOF-09 (`a8adadc`) | `ofgpu-generate-mesh damBreak`의 높이가 3 x 0.05 = 0.15000000000000002라서 0.15를 적은 JSONC 케이스와 mesh가 비트 단위로 같지 않다 | SPEC-LIT 20.12 |
 | C297 | T20-VOF-09 (`a8adadc`) | patch의 alpha가 [0, 1] 밖이면 JSONC 경로는 거부하지만 디렉터리 경로는 적은 그대로 받는다. 디렉터리 경로에도 같은 검사를 둘지는 정하지 않았다 | SPEC-LIT 20.12 |
+| C298 | T20-TRB-05 (`c6efc7a`) | `sasDivGradU`가 cyclic 면에서 짝 셀이 아니라 owner 셀의 grad U를 쓴다. 주기 경계 옆 두 층의 U''가 내부만큼 정확하지 않다 | 수치 변경이라 opt-in 후보. SPEC-LIT 164.2 |
+| C299 | T20-TRB-05 (`c6efc7a`) | R1은 `set_sas`에서만 검사한다. API로 SAS를 먼저 붙이고 DES, LM, Gamma를 나중에 붙이면 거부되지 않는다 (케이스로는 만들 수 없다) | `set_des`, `set_transition`, `set_gamma_transition`에도 같은 검사 |
+| C300 | T20-TRB-05 (`c6efc7a`) | `Q_SAS`를 쓰는 출력 필드가 없고, SAS 계수 네 개를 JSONC에 적을 말이 없다 | 계수는 T20-TRB-06b |
 
 ## D. 연결·기능이 남은 것 (API만 있거나 후속 작업 필요)
 
