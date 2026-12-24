@@ -100,6 +100,14 @@ fn describe(case: &Case) {
              kappa {:?} W/(m K); the surface's thermal layer from its age, {} s at the start",
             q.latent, q.t_sat, q.cp, q.kappa, q.initial_age
         );
+        println!(
+            "  renewal of the surface by eddies below the cell: {}",
+            if q.renewal {
+                "smallEddy (Lamont and Scott). The mass still grows with the mesh when the surface breaks, and waves that do not break get 16 to 23 % too much"
+            } else {
+                "none. When the surface breaks the mass is too low and depends on the mesh; vof.phaseChange.renewal \"smallEddy\" adds them"
+            }
+        );
         let walls: Vec<String> = (0..6)
             .filter_map(|s| match q.sides[s] {
                 Thermal::Insulated => None,
@@ -246,7 +254,7 @@ fn run(args: &[String]) -> Result<()> {
             q.by_heat
         );
         println!(
-            "  the surface's layer is {:.2} s old in the mean; warmest liquid {:+.3} K from saturation; the vapour left out of the flow \
+            "  the surface passes the heat of a layer {:.3} s old; warmest liquid {:+.3} K from saturation; the vapour left out of the flow \
              would leave the surface at {:.1e} m/s at most",
             q.age, q.warmest, q.left_out
         );

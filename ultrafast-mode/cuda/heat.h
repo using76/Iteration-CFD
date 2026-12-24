@@ -22,6 +22,17 @@ FN float agedBy(float tau, float b, float dt) {
     return tau * expf(-x) + dt * f;
 }
 
+// The square root of tau whose inverse is the mean of tau^(-1/2) over such a
+// step, for steps in which a fast renewal reaches its balance: from the
+// integral of dt/sqrt(tau), y = sqrt(2 b tau) and 1 - y1^2 = (1 - y0^2) e^-x.
+// Short steps, and compression, take the mean of the ends.
+FN float meanRoot(float t0, float t1, float b, float dt) {
+    const float r0 = sqrtf(t0), r1 = sqrtf(t1), x = b * dt; // half of agedBy's
+    if (x < 1e-2f) return 0.5f * (r0 + r1);
+    const float w = sqrtf(2.f * b);
+    return x / (w * (log1pf(w * (r1 - r0) / (1.f + w * r0)) + x));
+}
+
 // The distance over which the mean of a layer of depth L conducts to the
 // surface; r is sqrt(tau). L/2 for a layer far thicker than L.
 FN float layerDistance(float L, float a, float r) {
@@ -106,6 +117,38 @@ FN float layerShare(const Column &c, int ph, int id, float r, float dt, float &A
     // A film too thin to hold its heat for a step gives a quarter of it.
     return fminf(G.kd[ph] * dt * A / (layerDistance(L, G.kd[ph], r) * c.V), 0.25f);
 }
+
+// Mean of the layer's profile over the depth L, of the value far below.
+FN float layerMean(float L, float a, float r) { return layerDistance(L, a, r) / (1.7724538509f * (sqrtf(a) * r)); }
+
+// ---- renewal by the eddies below the cell (THEORY.md 9.4) -----------------
+
+// |vorticity|^2 in the cell q of liquid at `at`. A component is taken on the
+// cell's edges along it, from the four velocities round each, where the four
+// cells that meet there are all liquid; nothing comes from cut cells, whose
+// jump in velocity is not vorticity. A potential flow gives 0 on any slope.
+FN float vorticity2(const float *a, const int at[3], int q) {
+    const Level &l = G.L[0];
+    float sum = 0.f;
+    for (int m = G.three ? 0 : 2; m < 3; m++) {
+        const int e = m == 0 ? 1 : 0, o = m == 2 ? 1 : 2;
+        float w2 = 0.f, n = 0.f;
+        for (int s = 0; s < 4; s++) {
+            const int se = s & 1, so = s >> 1;
+            if (at[e] + se < 1 || at[e] + se >= l.n[e] || at[o] + so < 1 || at[o] + so >= l.n[o]) continue; // on a wall
+            const int c = q + se * l.s[e] + so * l.s[o], w = c - l.s[e], u = c - l.s[o]; // the edge at c's low corner
+            const float whole = 1.f - MIXED_EPS;
+            if (a[c] < whole || a[w] < whole || a[u] < whole || a[w - l.s[o]] < whole) continue;
+            w2 += sq((G.U[o][c] - G.U[o][w]) * G.rh[e] - (G.U[e][c] - G.U[e][u]) * G.rh[o]);
+            n += 1.f;
+        }
+        if (n > 0.f) sum += w2 / n;
+    }
+    return sum;
+}
+
+// b_t = 0.08 pi sqrt(eps/nu), eps = (C Delta)^2 |w|^3.
+FN float renewal(float w2) { return G.renew * sqrtf(w2 * sqrtf(w2)); }
 
 // ---- transport of a phase's heat (THEORY.md 9.1) ---------------------------
 

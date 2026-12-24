@@ -18,7 +18,9 @@ use crate::{Error, Result};
 pub const HEADER: &str = "t,tx,ty,tz,rx,ry,rz,geffx,geffy,geffz,liquidVolume,cx,cy,cz,interfaceArea";
 
 /// What a case with phase change adds: `ofgpu-vof`'s columns with InterfaceHeat
-/// (rust/SPEC-LIT.md 20.16), then the mean age of the surface's layer, s.
+/// (rust/SPEC-LIT.md 20.16), then `meanLayerAge`, s: the age at which the
+/// whole surface would pass the heat it passes, (sum A / sum A tau^-1/2)^2. The
+/// area's mean would be ruled by still places that pass next to none.
 /// `liquidMassRate` is the liquid's own change: below 0 it evaporates.
 pub const HEAT_HEADER: &str = ",liquidMassRate,evaporatedMass,liquidHeat,vapourHeat,interfaceAreaLinks,meanHTC,borPerDay,meanLayerAge";
 

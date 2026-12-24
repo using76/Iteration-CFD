@@ -59,6 +59,7 @@ struct Ctl {
     double evaporated, heat[2], area, age, warm_max, content[2], left_out, out, out_step;
     // The books (THEORY.md 9.5): what the liquid's volume and each phase's heat
     // must be, what is to be mended in the next step, what was so far.
+    double r_mean; // of the pressure's first residual, in a sealed tank
     double volume0, due[2], mend_volume, mend_heat[2], mended_volume, mended_heat[2];
     long long owed, side[2]; // 2^-50 cells; heat out through the sides, 2^-36 K cells
 };
@@ -88,6 +89,8 @@ struct Globals {
     unsigned long long handle[4];
     // Phase change alone: null and 0 without it. Index 0 the liquid, 1 the gas.
     int heat;
+    int balance;           // the tank has walls all round: take the mean off the residual
+    float renew;           // 0.08 pi C Delta/sqrt(nu), THEORY.md 9.4; 0: no eddies below the cell
     float kd[2];           // k/(rho cp), m2/s
     float vol[2];          // liquid evaporated by the heat of 1 K in a cell of the phase, cells
     int tbc[6];            // T on a side: 0 no flux, 1 held, 2 a heat flux, 3 the gas that enters

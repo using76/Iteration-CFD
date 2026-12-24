@@ -307,7 +307,7 @@ extern "C" __global__ void pressureSetup() {
     CELL
     __shared__ double sm[BX * BY / 32];
     const Level &l = G.L[0];
-    double rr = 0.0, bb = 0.0;
+    double rr = 0.0, bb = 0.0, sum = 0.0;
     if (i < l.n[0] && j < l.n[1] && k < l.n[2]) {
         const int id = i + l.s[1] * j + l.s[2] * k, cc[3] = {i, j, k};
         const Ctl &c = *G.ctl;
@@ -327,12 +327,28 @@ extern "C" __global__ void pressureSetup() {
         l.r[id] = r;
         rr = (double)r * r;
         bb = (double)b * b;
+        sum = r;
     }
     const double s = blockReduce(rr, sm, Add());
     if (threadIdx.x + threadIdx.y == 0) G.part[blockId()] = s;
     __syncthreads();
     const double q = blockReduce(bb, sm, Add());
     if (threadIdx.x + threadIdx.y == 0) G.part[blockId() + gridDim.x * gridDim.y * gridDim.z] = q;
+    if (!G.balance) return;
+    __syncthreads();
+    const double m = blockReduce(sum, sm, Add());
+    if (threadIdx.x + threadIdx.y == 0) G.part[blockId() + 2 * gridDim.x * gridDim.y * gridDim.z] = m;
+}
+
+// In a sealed tank the pressure is known but for a constant, and the residual's
+// mean is rounding that no pressure can take away. With phase change the loop
+// goes on below its tolerance, where that is most of the residual: the
+// direction becomes a constant, its step t.r / t.At a number divided by
+// nothing, and the pressure jumps.
+extern "C" __global__ void balance() {
+    CELL
+    const Level &l = G.L[0];
+    if (i < l.n[0] && j < l.n[1] && k < l.n[2]) l.r[i + l.s[1] * j + l.s[2] * k] -= (float)G.ctl->r_mean;
 }
 
 extern "C" __global__ void coarsen(int lev) { // coefficients of level lev from lev - 1
@@ -467,9 +483,9 @@ enum { R_SETUP, R_RZ, R_PAP, R_RR, R_COURANT };
 extern "C" __global__ void reduceParts(int what, int n) {
     __shared__ double sm[8];
     const int id = threadIdx.x + BX * threadIdx.y;
-    double v[2] = {0.0, 0.0};
-    const int two = what == R_SETUP || what == R_COURANT;
-    for (int w = 0; w <= two; w++) {
+    double v[3] = {0.0, 0.0, 0.0};
+    const int more = what == R_SETUP ? 1 + G.balance : what == R_COURANT;
+    for (int w = 0; w <= more; w++) {
         for (int m = id; m < n; m += 256) v[w] = what == R_COURANT ? fmax(v[w], G.part[m + w * n]) : v[w] + G.part[m + w * n];
         v[w] = what == R_COURANT ? blockReduce(v[w], sm, Max()) : blockReduce(v[w], sm, Add());
         __syncthreads();
@@ -481,7 +497,8 @@ extern "C" __global__ void reduceParts(int what, int n) {
         // THEORY.md 5.4: r is h^2/kick times a divergence
         const double a = G.tol_abs * G.hmin * G.hmin / (c.kick * fmax(c.dt, 1e-30));
         c.tol2 = fmax(G.tol_rel * G.tol_rel * v[1], a * a * G.L[0].cells);
-        c.rr = c.rr0 = v[0];
+        c.r_mean = v[2] / G.L[0].cells;
+        c.rr = c.rr0 = v[0] = fmax(v[0] - v[2] * c.r_mean, 0.0);
         c.it = 0;
         c.rz = 0.0;
         // Evaporation lowers a surface at rest by less than the tolerance sees,
@@ -760,8 +777,8 @@ FN bool surfaceIn(const Frac &f, const int cc[3], int id, float &A, unsigned sho
 FN float cellU(int d, int id) { return d == 2 && !G.three ? 0.f : 0.5f * (G.U[d][id] + G.U[d][id + G.L[0].s[d]]); }
 
 // -n . grad u . n in the first whole cell of liquid under the surface; 0 when
-// there is none within three cells.
-FN float strainUnder(const Frac &f, const int cc[3], int id, int d, int sg) {
+// there is none within three cells. bt: the renewal by smaller eddies there.
+FN float strainUnder(const Frac &f, const int cc[3], int id, int d, int sg, float &bt) {
     const Level &l = G.L[0];
     const int nd = G.three ? 3 : 2;
     int q = id, x = cc[d];
@@ -778,6 +795,7 @@ FN float strainUnder(const Frac &f, const int cc[3], int id, int d, int sg) {
     for (int e = 0; e < 3; e++) { n[e] *= G.rh[e]; len += n[e] * n[e]; }
     int at[3] = {cc[0], cc[1], cc[2]};
     at[d] = x;
+    if (G.renew > 0.f || bt < 0.f) bt = renewal(vorticity2(f.a, at, q));
     float b = 0.f;
     for (int e = 0; e < nd; e++) {
         b -= n[e] * n[e] * ((G.U[e][q + l.s[e]] - G.U[e][q]) * G.rh[e]);
@@ -883,9 +901,51 @@ extern "C" __global__ void surfaceAge() {
     const float u[3] = {cellU(0, q), cellU(1, q), cellU(2, q)};
     G.area[id] = A;
     G.face[id] = face;
-    const float t0 = broughtAge(cc, id, d, u, dt), t1 = agedBy(t0, strainUnder(f, cc, id, d, sg), dt);
+    float bt = 0.f; // stays with no liquid to take it from
+    const float b = strainUnder(f, cc, id, d, sg, bt);
+    const float t0 = broughtAge(cc, id, d, u, dt), t1 = agedBy(t0, b + bt, dt);
     G.tau[1][id] = t1;
-    G.phi[id] = 0.5f * (sqrtf(t0) + sqrtf(t1)); // free since the predictor
+    G.phi[id] = bt > 0.f ? meanRoot(t0, t1, b + bt, dt) : 0.5f * (sqrtf(t0) + sqrtf(t1)); // free since the predictor
+}
+
+// At the start, for a surface that has an age already (after surfaceAge with a
+// step of 0): the temperatures stated are those far from the surface, and the
+// cells hold the layer's deficit. Each column takes the mean of its depth and
+// the cells beyond it that of theirs; a cell in several columns their mean.
+extern "C" __global__ void layerStart(int ph) {
+    CELL
+    if (!INSIDE(G.L[0])) return;
+    const Level &l = G.L[0];
+    const int id = i + l.s[1] * j + l.s[2] * k, cc[3] = {i, j, k};
+    if (!(G.area[id] > 0.f)) return;
+    const unsigned short face = G.face[id];
+    const int d = faceDir(face), sg = faceSign(face), in = ph ? sg : -sg;
+    const float *__restrict__ a = G.a[0];
+    const Column c = column(a, ph, id, cc[d], d, sg, [](int, float) {});
+    if (!(c.V > 0.f) || !(c.S > 0.f)) return;
+    const float r = G.phi[id], w = 2.f * sqrtf(G.kd[ph]) * r;
+    float z = c.V * fmaxf(c.P, 1.f) / c.S, whole = z * layerMean(z, G.kd[ph], r);
+    auto give = [&](int q, float m) {
+        atomicAdd(G.rate[0] + q, (int)lrintf(m * 1048576.f));
+        atomicAdd(G.rate[1] + q, 1);
+    };
+    int last = id;
+    column(a, ph, id, cc[d], d, sg, [&](int q, float) { give(q, whole / z); last = q; });
+    const float step = G.h[d] * faceCos(face);
+    int x = cc[d] + (last - id) / l.s[d];
+    for (last += in * l.s[d], x += in; x >= 0 && x < l.n[d] && z < 4.f * w && share(ph, a[last]) >= 1.f - MIXED_EPS; last += in * l.s[d], x += in) {
+        const float z1 = z + step, below = z1 * layerMean(z1, G.kd[ph], r);
+        give(last, fminf((below - whole) / step, 1.f));
+        z = z1;
+        whole = below;
+    }
+}
+extern "C" __global__ void layerStartEnd(int ph) {
+    CELL
+    if (!INSIDE(G.L[0])) return;
+    const int id = i + G.L[0].s[1] * j + G.L[0].s[2] * k;
+    if (const int n = G.rate[1][id]) G.th[0][ph][id] *= (float)G.rate[0][id] / (1048576.f * (float)n);
+    G.rate[0][id] = G.rate[1][id] = 0;
 }
 
 extern "C" __global__ void surfaceHeat() {
@@ -948,7 +1008,7 @@ extern "C" __global__ void exchangeHeat() {
             m += H * G.vol[ph];
         }
         v[2] = fixed28(A * G.hmin);
-        v[3] = fixed28(A * G.hmin * G.tau[1][id]);
+        v[3] = fixed28(A * G.hmin / fmaxf(r, 1e-6f));
         v[4] = A > 0.f ? fixed28(fabsf(m) * (G.rho1 / G.rho2) / (A * dt)) : 0;
         atomicAdd((unsigned long long *)G.owed[1] + id, (unsigned long long)fixed50(m));
     }
@@ -1049,7 +1109,8 @@ extern "C" __global__ void heatEnd(int n) {
         c.mend_heat[ph] = s[ph] != 0.0 ? fmin(fmax(lack / s[ph], -0.5), 0.5) : 0.0;
     }
     c.area = s[H_AREA];
-    c.age = s[H_AREA] > 0.0 ? s[H_AGE] / s[H_AREA] : 0.0;
+    // The age at which the whole surface would pass the same heat.
+    c.age = s[H_AGE] > 0.0 ? s[H_AREA] / s[H_AGE] * (s[H_AREA] / s[H_AGE]) : 0.0;
     c.left_out = fmax(c.left_out, s[H_SPEED]);
     c.warm_max = s[H_WARM];
     c.owed = sm[H_OWED];
@@ -1204,6 +1265,24 @@ extern "C" __global__ void normalTest(float *out) {
     planeNormal(frac(G.a[0]), i, j, k, n);
     for (int d = 0; d < 3; d++) out[3 * (i + l.n[0] * (j + l.n[1] * k)) + d] = n[d];
 }
+// Test entry: area, b_t, tau, b of the surface's cells, and whether there is
+// liquid under them to take b_t from; packed.
+extern "C" __global__ void renewTest(float *out) {
+    CELL
+    const Level &l = G.L[0];
+    if (!INSIDE(l)) return;
+    const int id = i + l.s[1] * j + l.s[2] * k, cc[3] = {i, j, k};
+    const long long at = i + (long long)l.n[0] * (j + (long long)l.n[1] * k), n = l.cells;
+    const float A = G.area[id];
+    float bt = -1.f, b = 0.f;
+    if (A > 0.f) b = strainUnder(frac(G.a[0]), cc, id, faceDir(G.face[id]), faceSign(G.face[id]), bt);
+    out[at] = A;
+    out[n + at] = fmaxf(bt, 0.f);
+    out[4 * n + at] = bt < 0.f ? 0.f : 1.f;
+    out[2 * n + at] = G.tau[0][id];
+    out[3 * n + at] = b;
+}
+
 // Test entry: the layer's distance and age, of L, a, sqrt(tau), tau, b, dt.
 extern "C" __global__ void lawTest(const float *in, float *out, int n) {
     const int m = blockIdx.x * blockDim.x + threadIdx.x;

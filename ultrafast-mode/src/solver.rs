@@ -25,6 +25,8 @@ const BATCH_S: f64 = 0.2;
 const BLOCK: [u32; 3] = [32, 8, 1];
 /// From this size down the V-cycle runs inside one kernel.
 const TAIL_CELLS: usize = 4096;
+/// Constant of the dissipation below the cell, (EDDY Delta)^2 |vorticity|^3.
+const EDDY: f64 = 0.17;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -235,7 +237,7 @@ impl Solver {
             }
             _ => Vec::new(),
         };
-        let doubles = gpu.zeros::<f64>(2 * parts as usize + table.len())?;
+        let doubles = gpu.zeros::<f64>(3 * parts as usize + table.len())?;
         // the sums a block, the history's six or phase change's eleven, then
         // what is owed
         let owed_at = up(11 * parts as usize, 32);
@@ -279,6 +281,7 @@ impl Solver {
         g.visc_dt = if nu > 0.0 { 0.225 / (nu * lap) } else { 1e30 };
         if let Some(q) = &case.heat {
             g.heat = 1;
+            g.balance = i32::from(!g.side[..2 * dims].contains(&OPEN));
             let [a, b, c, d, e, f, i, j, k, l] = heat_fields.map(|p| p + base);
             (g.th, g.th0, g.tau, g.area, g.rate) = ([[a, b], [c, d]], e, [f, i], j, [k, l]);
             g.face = shorts.at;
@@ -288,6 +291,10 @@ impl Solver {
             let cap: [f64; 2] = std::array::from_fn(|p| case.rho[p] * q.cp[p]);
             let kd: [f64; 2] = std::array::from_fn(|p| q.kappa[p] / cap[p]);
             g.kd = kd.map(|v| v as f32);
+            if q.renewal {
+                let size = h.iter().product::<f64>().cbrt();
+                g.renew = (0.08 * std::f64::consts::PI * EDDY * size / (case.mu[0] / case.rho[0]).sqrt()) as f32;
+            }
             g.vol = cap.map(|c| (c / (case.rho[0] * q.latent)) as f32);
             for (s, t) in q.sides.iter().enumerate() {
                 (g.tbc[s], g.tval[s]) = match t {
@@ -307,7 +314,7 @@ impl Solver {
         // Faster than sound in air no incompressible gas is worth a number.
         g.u_bound = 340.0;
         if let Some(m) = &case.motion {
-            g.mot.table = doubles.at + 16 * parts as u64;
+            g.mot.table = doubles.at + 24 * parts as u64;
             match &m.path {
                 Path6::Harmonics { ramp, dofs } => {
                     g.mot.kind = 1;
@@ -336,6 +343,9 @@ impl Solver {
         };
 
         let mut step = vec![k("stepBegin", one, one, &[])?, on("interfacePotential", &[])?, onf("predictor", &[])?, on("pressureSetup", &[])?, reduce(0)?];
+        if g.balance == 1 {
+            step.push(on("balance", &[])?);
+        }
         for v in 1..lev.len() {
             step.push(k("coarsen", lfaces(v), BLOCK, &[Arg::I(v as i32)])?);
             step.push(k("coarsenDiagonal", lgrid(v), BLOCK, &[Arg::I(v as i32)])?);
@@ -395,7 +405,7 @@ impl Solver {
         c.batch_max = 16;
         ctl.write(&gpu, &[c])?;
         if !table.is_empty() {
-            let mut all = vec![0.0; 2 * parts as usize];
+            let mut all = vec![0.0; 3 * parts as usize];
             all.extend(&table);
             doubles.write(&gpu, &all)?;
         }
@@ -492,8 +502,8 @@ impl Solver {
         self.push_globals()
     }
 
-    /// Sets each phase's temperature above saturation (cells, x fastest) and
-    /// gives any surface the case's age. After `set_fractions`: the books of
+    /// Sets each phase's temperature above saturation (cells, x fastest), far
+    /// from the surface, and gives any surface the case's age and its layer. After `set_fractions`: the books of
     /// volume and heat start here.
     pub fn set_superheats(&mut self, th: [&[f32]; 2]) -> Result<()> {
         let n = self.case.cells;
@@ -517,13 +527,33 @@ impl Solver {
             }
             c.content[ph] = a.iter().zip(&v).map(|(a, t)| part(*a) * f64::from(*t)).sum();
         }
-        c.due = c.content;
         let age = self.case.heat.as_ref().map_or(0.0, |q| q.initial_age);
         self.put(self.g.tau[0], &vec![age as f32; self.padded()])?;
         // The age above is written in every block, so every block has to be
         // gone through once before it may sleep.
         self.awake.write(&self.gpu, &vec![1; self.awake.len])?;
         c.age = age;
+        if age > 0.0 {
+            // A step of no length finds the surface; then the cells near it
+            // get what an old layer has left them.
+            let dt = std::mem::replace(&mut c.dt, 0.0);
+            self.write_control(&c)?;
+            let grid = [n[0].div_ceil(32) as u32, n[1].div_ceil(8) as u32, n[2] as u32];
+            self.launch("surfaceAge", grid, [32, 8, 1], &[])?;
+            for ph in 0..2 {
+                for name in ["layerStart", "layerStartEnd"] {
+                    self.launch(name, grid, [32, 8, 1], &[Arg::I(ph)])?;
+                }
+            }
+            c.dt = dt;
+            let a = self.field(self.g.a[0])?;
+            for ph in 0..2 {
+                let v = self.field(self.g.th[0][ph])?;
+                self.put(self.g.th[1][ph], &v)?;
+                c.content[ph] = a.iter().zip(&v).map(|(a, t)| f64::from(if ph == 0 { *a } else { 1.0 - *a }) * f64::from(*t)).sum();
+            }
+        }
+        c.due = c.content;
         self.write_control(&c)
     }
 
@@ -674,6 +704,18 @@ impl Solver {
     pub fn put_field(&self, at: Ptr, v: &[f32]) -> Result<()> {
         assert_eq!(v.len(), self.padded());
         self.put(at, v)
+    }
+
+    /// Of every cell, x fastest: the surface's area (1/m), the renewal by
+    /// smaller eddies (1/s), the age (s), the strain (1/s), and 1 where there
+    /// is liquid to take them from. For the tests.
+    pub fn surface(&self) -> Result<Vec<[f64; 5]>> {
+        let n = self.case.cells;
+        let cells: usize = n.iter().product();
+        let out = self.gpu.zeros::<f32>(5 * cells)?;
+        self.launch("renewTest", [n[0].div_ceil(32) as u32, n[1].div_ceil(8) as u32, n[2] as u32], BLOCK, &[Arg::P(out.at)])?;
+        let v = out.read(&self.gpu)?;
+        Ok((0..cells).map(|c| std::array::from_fn(|m| f64::from(v[c + m * cells]))).collect())
     }
 
     pub fn parts(&self) -> i32 {

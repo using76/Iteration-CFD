@@ -391,7 +391,39 @@ liquid passes what it owes to the neighbour with most.
 `b = -n . grad u . n` is taken in the first whole cell of liquid under the
 surface. The age comes from the point the surface was at one step before:
 linear weights along the surface, and across it whatever surface lay within two
-cells. Surface with none near it is new, `tau = 0`. `initialAge` sets the start.
+cells. Surface with none near it is new, `tau = 0`.
+
+**An age at the start.** `initialAge` is the layer's age at `t = 0`, and the
+temperatures the case states are those far from the surface. The cells start with
+what such a layer has left: a column (9.3) the mean of `erf` over its depth, so
+that the first step's flux is `k th / sqrt(pi a tau)`, and the whole cells beyond
+it the means over their own depths.
+
+**Eddies below the cell**, `renewal` `"smallEddy"` (default `"none"`). The
+smallest eddies renew the surface fastest, and no mesh here carries them. Lamont
+and Scott (AIChE J. 16 (1970) 513) give the transfer velocity they make,
+`k_L = 0.4 (a/nu)^(1/2) (eps nu)^(1/4)`. A layer under a steady strain `b_t` has
+`tau = 1/(2 b_t)` and passes `k_L = sqrt(a/(pi tau))`; the two are the same for
+
+    b_t = 0.08 pi sqrt(eps/nu),   dtau/dt = 1 - 2 (b + b_t) tau
+
+Both phases use the one age. `eps` is the dissipation below the cell,
+`(C Delta)^2 |w|^3` with `w` the vorticity, `C = 0.17`,
+`Delta = (hx hy hz)^(1/3)` (Mansour, Ferziger and Reynolds 1978: Smagorinsky's
+form on the vorticity, equal to it in isotropic turbulence, zero in a potential
+flow). `w` is taken in the first whole cell of liquid under the surface, on those
+of its edges round which all four cells are liquid. Surface with no whole liquid
+within three cells gets `b_t = 0`. A renewal can reach its balance within a step,
+so the mean of `tau^(-1/2)` over it is integrated: with `y = sqrt(2 b tau)`,
+
+    int dt/sqrt(tau) = sqrt(2/b) (ln((1 + y1)/(1 + y0)) + b dt)
+
+The constant 0.4 is not settled. Measured values are quoted as 0.17 to 0.63
+(Katul et al., Water Resour. Res. 54 (2018), on Tokoro et al. 2008 and Vachon et
+al. 2010) and 0.419 +- 0.130 in the field (Zappa et al. 2007, as cited by Esters
+et al. 2016); Wang et al. (J. Geophys. Res. Oceans 120 (2015)) find that it
+depends on the Reynolds number. In a violent run the mass is proportional to it.
+These are read from abstracts and citations, not from the papers in full.
 
 ### 9.5 The books
 
@@ -401,7 +433,13 @@ the flow's own errors are not small against that: the drift of the volume
 pressure solve, which counts such a step as converged, lifted the surface again.
 So:
 
-- a step has at least one iteration of the pressure;
+- a step has at least one iteration of the pressure. In a tank with walls all
+  round the pressure is known but for a constant, and the mean of the residual is
+  rounding that no pressure removes. Below the tolerance it is most of the
+  residual, the search direction becomes a constant and its step a number over
+  nothing: the pressure jumped by its whole range, and 6 of 60 sealed tanks at
+  rest on 5 and 2 mm cells began to move, one until it diverged. So the mean is
+  taken off first; none of the 60 moves now (at most 9e-5 m/s in the test's 30);
 - after each step the liquid's volume is compared with what it should be (the
   start less what evaporated and what left), and the difference is taken from
   the surface cells in the next, in proportion to their area;
@@ -410,8 +448,12 @@ So:
 This makes the ledger close; **it is a correction, not a proof that the
 transport is exact.** What it took back is measured in every run of the tests:
 at most 2.9e-5 of the liquid's volume, and of the heat given 1e-4 to 4e-4 at
-rest, 2e-3 to 9e-3 when sloshing (falling with the cell). The cause of the last
-is not found; the bound of 9.1 and cells nearly empty are the likely ones.
+rest, 2e-3 to 9e-3 when sloshing (falling with the cell and the step). Of the
+last, 72 to 98 % (default step) is what the bound of 9.1 cuts off, counted cell by cell (57 to 85 % at a
+quarter of the step). The likely reason, not tested apart: in the middle of a substep a cell's dilatation takes heat out at the temperature of
+the substep's start, which leaves a cell nearly empty hotter than its neighbours
+until the next sweep puts it back. The bound cuts that off, and the books return
+it to the columns at the surface, where it was lost.
 
 Sums are 64-bit integers, 2^-28 K cells for what cells hold: 1e8 cells of 300 K
 above saturation is about their limit.
@@ -421,18 +463,8 @@ above saturation is about their limit.
 - **The vapour's volume.** Vapour is not put into the flow. The largest speed
   this neglects, `m''/rho_v`, is printed at the end. A sealed tank is thus held
   at constant pressure with its vapour drawn off: no pressure rise.
-- **Turbulence** under the surface. It thins the layer; the age only knows the
-  strain that the mesh carries. **So in a violent motion the mass depends on the
-  cell.** Nitrogen in a sealed tank of 1.2 x 0.8 x 0.8 m, half full, 2 K above
-  saturation, rolling 4 degrees at its first period and swayed by 30 mm, 8 s,
-  mass over that at rest: 1.27, 1.98 and 3.2 on cells of 50, 25 and 12.5 mm;
-  hydrogen 1.30, 1.80 and 3.0. The area accounts for 1.5, 1.9 and 2.4 of the
-  flat one at the end, the rest is the age: its mean falls from 40 to 4 to
-  1.4 s, as finer cells carry smaller eddies.
-- **The heat an old layer has already given.** `initialAge` ages the layer, but
-  the cells start at the temperatures the case states, without the deficit
-  `2 sqrt(a tau/pi) th` of that layer. After 5 s at an age of 5 s the mass is
-  4.6 to 5.1 % high on 10 mm cells and 0.5 to 0.9 % on 50 mm.
+- **A mass that does not depend on the cell when the surface breaks.** Neither
+  `renewal` gives one: 9.8.
 - **Kinetics.** `Tanasawa` and `Schrage` are refused by name: `ofgpu-vof` has
   them. For nitrogen at 1 atm their resistance is far below the layer's.
 - `T_sat` is one number: no change with pressure or depth.
@@ -453,6 +485,14 @@ maxCo. "Half space" is `2 k th sqrt(t/(pi a))/L`.
 | H3 age under steady and oscillating strain, slopes 0, 1/2, 1 | 2 % | 0.12 % |
 | H4 mass against the liquid's volume; heat given against enthalpy | 1e-3; 1e-4 | 2.7e-4; 6.9e-5 (see 9.5) |
 | wall held 1 K warmer, against the half space; wall with a flux | 1 % | 0.17 %; 2e-6 |
+| K3 b_t in a shear and in Taylor and Green's eddies, slopes 0 and 1/2, against the value by hand | 2 % | 0.24 % |
+| K4 a layer 5 s old at the start, 5 s, three liquids, liquid and gas superheated, 50 to 10 mm | 2 % | 0.54 % |
+| the same on 5 mm | 2 % | **2.7 % MISSED**, nitrogen's gas; the others at most 2.0 % |
+
+The 2.7 % is not the start (0.3 % after half a second) but, as it grows with age and with smaller cells, a layer that gets thicker than the cell, here `2 sqrt(a tau)` = 7.6 mm: probably because the column's cells all
+give the same share, which flattens their profile and draws too much from below. It
+levels off near 5 % (10 s on 2.5 mm cells). It needs a layer older than about
+`h^2/(4 a)`, 4 s for the gas on 5 mm cells and 70 s for liquid nitrogen.
 
 At 30 degrees the 1.3 % is the area of the planes, 0.987 of the true one.
 
@@ -470,15 +510,72 @@ At rest within 0.85 % (bar 3 %); at resonance within 4.8 % of the finest (bar
 10 %). The resonant mass still rises with the mesh, because finer cells carry
 more strain; the ratio is not converged.
 
-H6, no bar, a demonstration: 20 x 15 x 12 m, 9 m deep, sealed, rolling 5 degrees
-at its first period (3.956 s), 100 mm cells (3.6 million), ten periods: 40 s of
-wall time on a shared card, 10.45 kg, 1.25 of the half space's at rest. **Not a
-boil-off rate**: see 9.6. The mean age there, 121 s after 40 s, shows the law
-in converging flow, where `tau` grows exponentially; those places pass next to
-no heat.
+Speed, the column of V7, best of eight runs by turns on an idle card: 1200 steps
+a second without phase change, 951 with it and 946 with `smallEddy` at maxCo 0.4
+(21 % fewer), 621, 495 and 494 at maxCo 2 (20 and 21 % fewer; bar 25 %).
 
-Speed, the column of V7: 19 to 20 % fewer steps a second with phase change (bar
-25 %), measured by turns on a card shared with other runs.
+### 9.8 What a violent run is worth
+
+K1: a sealed tank of 1.2 x 0.8 x 0.8 m, half full, 2 K above saturation, rolling
+4 degrees at 1.403 s and swayed by 30 mm at 1.1 s, 8 s. The surface breaks. Mass
+over that at rest:
+
+| cells along x | nitrogen, none | smallEddy | hydrogen, none | smallEddy |
+|---|---|---|---|---|
+| 24 | 1.29 | 6.99 | 1.34 | 7.15 |
+| 48 | 2.01 | 9.15 | 1.77 | 8.99 |
+| 96 | 3.30 | 13.0 | 3.02 | 12.4 |
+| 144 | 4.69 | 16.7 | 4.43 | 15.1 |
+
+The bar was 25 % between neighbours and 40 % over all: **MISSED**, with
+`smallEddy` by 31, 42 and 28 % and by 139 % for nitrogen. It is less than with
+`none` (55, 65 and 42 %; 263 %), and it is not convergence. What moves, from 24 to
+144 cells, nitrogen, 4 to 8 s, with `smallEddy`:
+
+- **The surface**, 1.66 to 3.25 of the flat one. Without surface tension nothing
+  stops drops and bubbles from breaking down to the cell. The part of the surface
+  with no whole cell of liquid under it, which gets no `b_t`, grows from 24 to
+  34 %.
+- **`eps`** under the surface, 7.2e-4 to 7.3e-3 m2/s3, 1.79 times in
+  `eps^(1/4)`. The flow itself agrees: the run on 96 cells, averaged onto 48,
+  has the 48-cell run's `eps` (0.0010 under the surface), and averaged onto 24
+  the 24-cell run's (0.0002). But the estimate from the cell's own scale is
+  higher on every finer mesh, so these cells are not yet in the range of scales
+  where it would be the same.
+
+K2: with the wave of H5, which does not break and should have no eddies,
+`smallEddy` evaporates 15.7, 21.5, 23.1 and 17.9 % more than `none` on 25 to 200
+cells (bar 5 %): **MISSED**. The vorticity is the scheme's own. It is largest
+beside the cut cells, 1.2 to 3.2 1/s, falls over some 10 to 20 mm below them, and is
+15 to 25 % lower at a quarter of the step; a true wave of this size has it
+only in a layer of a fraction of a millimetre. Sampling a few cells deeper was not
+tried: by these profiles it would help on coarse cells and little on 1 mm ones. In a linear flow
+without vorticity the formula itself gives 1e-8 (K3).
+
+**Hence `none` is the default**: it is the better of the two where the
+surface holds together, and too low, by an unknown factor, where it breaks. `smallEddy` is a second estimate.
+The two together say how much of an answer is the model.
+
+H6, no bar: a tank of 20 x 15 x 12 m, 9 m deep, sealed, rolling 5 degrees at its
+first period (3.956 s), ten periods, mass over a half space's at rest (8.38 kg):
+
+| cells | none | smallEddy | surface over the flat one | wall time |
+|---|---|---|---|---|
+| 200 mm, 0.45 million | 1.21 | 9.09 | 1.04 | 1.4 s |
+| 100 mm, 3.6 million | 1.25 | 8.51 | 1.08 | 22 s |
+| 67 mm, 12 million | 1.38 | 8.27 | 1.10 | 127 to 133 s |
+
+Here the surface hardly breaks, and `smallEddy` stays within 10 %. That is
+no proof of its level: K2's vorticity is in it, and the constant of 9.4 is open by a
+factor of two either way. **Not a boil-off rate.** In three of the six
+runs the mass differs from the liquid's loss of volume by more than H4's 1e-3
+(1.8e-3, 3.3e-3 and 1.9e-2 on 200 mm): about 1e-7 of the liquid's volume, probably
+the drift of the last step, which only the next would mend; not checked.
+
+What would be tried next: the same dissipation as an eddy viscosity in the
+momentum, so that vorticity does not pile up at the cell and `eps` can settle;
+surface tension, or a smallest drop, so that the area can; and the source of the
+vorticity beside the cut cells.
 
 ## 10. Known limits
 

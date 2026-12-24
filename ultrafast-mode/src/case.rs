@@ -48,6 +48,8 @@ pub struct Heat {
     pub latent: f64,
     /// Age of the surface's thermal layer at the start, s.
     pub initial_age: f64,
+    /// Do the eddies below the cell renew the surface (THEORY.md 9.4)?
+    pub renewal: bool,
     /// `initial.T`, where no region states another.
     pub start: f64,
     pub sides: [Thermal; 6],
@@ -309,13 +311,16 @@ impl Case {
 
         let heat = match change {
             None => None,
-            Some((t_sat, latent, initial_age)) => {
+            Some((t_sat, latent, initial_age, renewal)) => {
                 if rho[0] < rho[1] {
                     return fail("vof.phaseChange (model InterfaceHeat): phase 1 is the liquid and the denser one");
                 }
                 let Some(start) = start else {
                     return fail("vof.phaseChange (model InterfaceHeat): needs the temperature the case starts from, initial.T");
                 };
+                if renewal && mu[0] == 0.0 {
+                    return fail("vof.phaseChange.renewal: \"smallEddy\" needs a viscosity of the liquid; or state \"none\"");
+                }
                 if regions.iter().filter_map(|r| r.t).chain([start]).any(|t| !(t.is_finite() && t > 0.0)) {
                     return fail("initial.T: a temperature is above zero, K");
                 }
@@ -324,7 +329,7 @@ impl Case {
                      pressure and its vapour drawn off (the largest speed this leaves out is printed at the end)"
                         .to_string(),
                 );
-                Some(Heat { cp, kappa, t_sat, latent, initial_age, start, sides: walls })
+                Some(Heat { cp, kappa, t_sat, latent, initial_age, renewal, start, sides: walls })
             }
         };
 
@@ -455,7 +460,7 @@ impl Case {
 
 /// `vof.phaseChange` as `ofgpu-vof` spells it: saturation temperature, latent
 /// heat, and the layer's age at the start.
-fn read_change(vof: &Block) -> Result<Option<(f64, f64, f64)>> {
+fn read_change(vof: &Block) -> Result<Option<(f64, f64, f64, bool)>> {
     if !vof.map.contains_key("phaseChange") {
         return Ok(None);
     }
@@ -472,7 +477,7 @@ fn read_change(vof: &Block) -> Result<Option<(f64, f64, f64)>> {
     }
     let unread = "kinetics none does not read it";
     b.only(
-        &["model", "TSat", "latentHeat", "kinetics", "layer", "initialAge"],
+        &["model", "TSat", "latentHeat", "kinetics", "layer", "initialAge", "renewal"],
         &[("sigma", unread), ("molarMass", unread), ("pRef", unread)],
     )?;
     if let Some(l) = b.get::<String>("layer")?.filter(|l| l != "age") {
@@ -482,7 +487,12 @@ fn read_change(vof: &Block) -> Result<Option<(f64, f64, f64)>> {
     if !(age.is_finite() && age >= 0.0) {
         return fail(format!("vof.phaseChange.initialAge: {age}; an age is not negative, s"));
     }
-    Ok(Some((b.above_zero("TSat")?, b.above_zero("latentHeat")?, age)))
+    let renewal = match b.get::<String>("renewal")?.as_deref() {
+        Some("smallEddy") => true,
+        None | Some("none") => false,
+        Some(r) => return fail(format!("vof.phaseChange.renewal: \"{r}\"; ofgpu-ultrafast knows \"smallEddy\" and \"none\"")),
+    };
+    Ok(Some((b.above_zero("TSat")?, b.above_zero("latentHeat")?, age, renewal)))
 }
 
 /// `T` of a patch rule; without one a wall is insulated and an open side lets

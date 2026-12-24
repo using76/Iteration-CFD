@@ -17,7 +17,7 @@ formulas.
 |---|---|---|
 | `cuda/common.h` | original | the structs shared with the host; the grouping of cells of THEORY.md 5.2; reductions |
 | `cuda/plic.h` | literature | Scardovelli and Zaleski 2000 (the problem); the forward volume derived in THEORY.md 3.2; the inverse from `rust/SPEC-LIT.md` (20.15d); Aulisa et al. 2007 and Youngs' differences as described there (the normal) |
-| `cuda/heat.h` | original, literature | the law of the layer, its age and the columns derived in THEORY.md 9 from the heat equation; the limited slope from van Leer 1977 |
+| `cuda/heat.h` | original, literature | the law of the layer, its age and the columns derived in THEORY.md 9 from the heat equation; the limited slope from van Leer 1977; the renewal from Lamont and Scott 1970 and the dissipation from the vorticity from Mansour, Ferziger and Reynolds 1978 (THEORY.md 9.4) |
 | `cuda/transport.h` | literature | Weymouth and Yue 2010; Rudman 1998; Arrufat et al. 2021; van Leer 1977 |
 | `cuda/pressure.h` | literature, original | Tatebe 1993 (multigrid as the preconditioner); aggregation and the coarse coefficients of THEORY.md 5.2, the weights of 5.3 |
 | `cuda/uf.cu` | literature, original | THEORY.md 3 to 9; `poseAt` and `frameAt` carried over from `rust/src/tank_motion.rs` (`rust/SPEC-LIT.md` 20.14); conditional nodes from NVIDIA's CUDA documentation |

@@ -229,10 +229,10 @@ pub fn column(scale: usize, end: f64) -> Case {
 }
 
 /// The same with phase change; the liquid's superheat is the caller's to set.
-pub fn heated_column(scale: usize, end: f64) -> Case {
+pub fn heated_column(scale: usize, end: f64, renewal: &str) -> Case {
     let mut t = column_tank(scale, end);
     t.phase = [r#", "cp": 4182, "kappa": 0.6"#.into(), r#", "cp": 1005, "kappa": 0.026"#.into()];
-    t.vof += r#", "phaseChange": { "model": "InterfaceHeat", "TSat": 350, "latentHeat": 2.26e6 }"#;
+    t.vof += &format!(r#", "phaseChange": {{ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 2.26e6, "renewal": "{renewal}" }}"#);
     t.t = Some(350.0);
     t.case()
 }

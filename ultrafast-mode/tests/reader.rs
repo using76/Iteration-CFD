@@ -159,6 +159,9 @@ fn phase_change_is_read() {
     assert_eq!((q.t_sat, q.latent, q.initial_age, q.start), (350.0, 2.26e6, 4.0, 350.0));
     assert_eq!((q.cp, q.kappa), ([4182.0, 1005.0], [0.6, 0.026]));
     assert_eq!((&q.sides[0], &q.sides[3]), (&Thermal::Insulated, &Thermal::Inflow(350.0)));
+    assert!(!q.renewal, "none is the default");
+    let c2 = Case::parse(&hot("\"TSat\": 350", "\"TSat\": 350, \"renewal\": \"smallEddy\"").unwrap(), Path::new(".")).unwrap();
+    assert!(c2.heat.unwrap().renewal);
     let [liquid, gas] = c.superheats();
     assert_eq!((liquid[0], gas[0], liquid[50 * 39], gas[50 * 39]), (2.0, 0.0, 0.0, 0.0));
     for (t, want) in [
@@ -180,6 +183,7 @@ fn phase_change_it_cannot_do_is_refused_by_name() {
         ("\"TSat\": 350", "\"TSat\": 350, \"kinetics\": \"Tanasawa\"", "Tanasawa"),
         ("\"TSat\": 350", "\"TSat\": 350, \"layer\": \"cell\"", "layer"),
         ("\"TSat\": 350", "\"TSat\": 350, \"initialAge\": -1", "initialAge"),
+        ("\"TSat\": 350", "\"TSat\": 350, \"renewal\": \"surfaceDivergence\"", "renewal"),
         ("\"TSat\": 350,", "", "TSat"),
         ("\"latentHeat\": 2.26e6", "\"latentHeat\": 0", "latentHeat"),
         ("\"cp\": 4182, ", "", "cp"),

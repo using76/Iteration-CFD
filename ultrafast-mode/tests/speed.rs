@@ -69,25 +69,27 @@ fn h7_speed_with_phase_change() {
     let mut g = Gate::new("H7");
     let end = 0.3;
     for co in [0.4, Options::default().max_co] {
-        let mut best = [0.0f64; 2];
-        let mut memory = [0.0f64; 2];
+        let what = ["without phase change", "renewal none", "renewal smallEddy"];
+        let mut best = [0.0f64; 3];
         for _ in 0..8 {
-            for heat in [false, true] {
-                let case = if heat { heated_column(1, end) } else { column(1, end) };
+            for (m, best) in best.iter_mut().enumerate() {
+                let case = if m > 0 { heated_column(1, end, ["", "none", "smallEddy"][m]) } else { column(1, end) };
                 let cells = case.cells.iter().product::<usize>();
                 let mut s = Solver::new(case, Options { max_co: co, ..Options::default() }).unwrap();
-                if heat {
+                if m > 0 {
                     s.set_superheats([&vec![2.0; cells], &vec![0.0; cells]]).unwrap();
                 }
                 let t = Instant::now();
                 s.run_to(end, &mut |_| Ok(())).unwrap();
-                let rate = s.totals.steps as f64 / t.elapsed().as_secs_f64();
-                best[usize::from(heat)] = best[usize::from(heat)].max(rate);
-                memory[usize::from(heat)] = s.memory() as f64 / cells as f64;
+                *best = best.max(s.totals.steps as f64 / t.elapsed().as_secs_f64());
             }
         }
-        g.note(&format!("maxCo {co}: {:.0} steps/s without phase change, {:.0} with it; {:.0} and {:.0} bytes a cell", best[0], best[1], memory[0], memory[1]));
-        g.below(&format!("maxCo {co}: slower by"), 1.0 - best[1] / best[0], 0.25);
+        for m in 0..3 {
+            g.note(&format!("maxCo {co}, {}: {:.0} steps/s", what[m], best[m]));
+        }
+        for m in 1..3 {
+            g.below(&format!("maxCo {co}, {}: slower by", what[m]), 1.0 - best[m] / best[0], 0.25);
+        }
     }
     g.judge(&[]);
 }
