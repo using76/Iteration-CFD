@@ -1,0 +1,236 @@
+// meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.)
+// Source-available, not Open Source. Teaching and academic research are
+// free; commercial and non-academic research require a licence.
+// Enquiries: simul@msimul.com
+// See LICENSE at the repository root.
+// Provenance: see PROVENANCE.md. No GPL-licensed source was consulted.
+
+//! `ofgpu-ultrafast <case.jsonc> [options]`
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use ofgpu_ultrafast::case::{Case, Side};
+use ofgpu_ultrafast::history::{columns, History};
+use ofgpu_ultrafast::output::Writer;
+use ofgpu_ultrafast::solver::{Options, Solver};
+use ofgpu_ultrafast::{fail, Error, Result};
+
+const USAGE: &str = "usage: ofgpu-ultrafast <case.jsonc> [options]
+  -cells nx ny nz   another mesh for the same box
+  -coarsen N        1/N of the case's cells along each axis
+  -maxCo C          largest Courant number of a flow step (default 2)
+  -endTime T        s, instead of run.endTime
+  -out DIR          where the results go (default: <case>_ultrafast beside the case)
+  -write DT         write the fields every DT s (default: at the end alone)
+  -noWrite          write nothing
+  -reportEvery N    a line every N steps (default 100)
+  -check            read the case, print it, stop
+  -noGraph          launch the kernels one by one (slow; for tests)";
+
+struct Cli {
+    case: PathBuf,
+    cells: Option<[usize; 3]>,
+    coarsen: usize,
+    end: Option<f64>,
+    out: Option<PathBuf>,
+    write: Option<f64>,
+    no_write: bool,
+    every: i64,
+    check: bool,
+    o: Options,
+}
+
+fn parse(args: &[String]) -> Result<Cli> {
+    let mut c = Cli {
+        case: PathBuf::new(), cells: None, coarsen: 1, end: None, out: None, write: None, no_write: false, every: 100,
+        check: false, o: Options::default(),
+    };
+    let mut it = args.iter();
+    fn next<'a, T: std::str::FromStr>(it: &mut impl Iterator<Item = &'a String>, opt: &str) -> Result<T> {
+        let w = it.next().ok_or_else(|| Error(format!("{opt} needs a value\n{USAGE}")))?;
+        w.parse().map_err(|_| Error(format!("{opt}: \"{w}\" is not a value it takes")))
+    }
+    let positive = |v: f64, opt: &str| if v.is_finite() && v > 0.0 { Ok(v) } else { fail(format!("{opt}: {v} is not above zero")) };
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-cells" => c.cells = Some([next(&mut it, a)?, next(&mut it, a)?, next(&mut it, a)?]),
+            "-coarsen" => c.coarsen = next::<usize>(&mut it, a)?.max(1),
+            "-maxCo" => c.o.max_co = positive(next(&mut it, a)?, a)?,
+            "-endTime" => c.end = Some(positive(next(&mut it, a)?, a)?),
+            "-out" => c.out = Some(next(&mut it, a)?),
+            "-write" => c.write = Some(positive(next(&mut it, a)?, a)?),
+            "-noWrite" => c.no_write = true,
+            "-reportEvery" => c.every = next::<i64>(&mut it, a)?.max(1),
+            "-check" => c.check = true,
+            "-noGraph" => c.o.graph = false,
+            _ if a.starts_with('-') => return fail(format!("{a}: no such option\n{USAGE}")),
+            _ if c.case.as_os_str().is_empty() => c.case = a.into(),
+            _ => return fail(format!("{a}: a second case\n{USAGE}")),
+        }
+    }
+    if c.case.as_os_str().is_empty() {
+        return fail(USAGE);
+    }
+    if c.cells.is_some() && c.coarsen > 1 {
+        return fail("-cells beside -coarsen: state the mesh once");
+    }
+    Ok(c)
+}
+
+fn describe(case: &Case) {
+    let ([nx, ny, nz], h) = (case.cells, case.spacing());
+    println!("case {}: {nx} x {ny} x {nz} cells of {:.4} x {:.4} x {:.4} mm{}", case.name, 1e3 * h[0], 1e3 * h[1], 1e3 * h[2], if case.two_d() { ", 2-D" } else { "" });
+    for i in 0..2 {
+        println!("  {}: rho {} kg/m3, mu {} Pa s", case.phases[i], case.rho[i], case.mu[i]);
+    }
+    let names = ["x-", "x+", "y-", "y+", "z-", "z+"];
+    let sides: Vec<String> = (0..6)
+        .map(|s| match case.sides[s] {
+            Side::Wall => format!("{} wall", names[s]),
+            Side::Open(p) => format!("{} open at {p} Pa", names[s]),
+            Side::Empty => format!("{} empty", names[s]),
+        })
+        .collect();
+    println!("  sides: {}", sides.join(", "));
+    if let Some(m) = &case.motion {
+        println!("  {}", m.describe());
+    }
+    for n in &case.notes {
+        println!("  note: {n}");
+    }
+}
+
+fn run(args: &[String]) -> Result<()> {
+    let cli = parse(args)?;
+    let mut case = Case::read(&cli.case)?;
+    if let Some(c) = cli.cells {
+        case.set_cells(c)?;
+    } else if cli.coarsen > 1 {
+        case.set_cells(case.cells.map(|n| n.div_ceil(cli.coarsen)))?;
+    }
+    if let Some(t) = cli.end {
+        case.end_time = t;
+    }
+    if let Some(m) = &case.motion {
+        m.check_end(case.end_time)?;
+    }
+    describe(&case);
+    if cli.check {
+        println!("the case can be run");
+        return Ok(());
+    }
+    let out = cli.out.clone().unwrap_or_else(|| {
+        let stem = cli.case.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        cli.case.with_file_name(format!("{stem}_ultrafast"))
+    });
+    let setup = Instant::now();
+    let mut s = Solver::new(case, cli.o)?;
+    let cells: usize = s.case.cells.iter().product();
+    println!(
+        "device memory {:.0} MB, {:.0} bytes a cell; {} levels; {} nodes in the graph; set up in {:.2} s",
+        s.memory() as f64 / 1e6,
+        s.memory() as f64 / cells as f64,
+        s.g.nlev,
+        s.nodes(),
+        setup.elapsed().as_secs_f64()
+    );
+    let (mut history, mut writer) = (None, None);
+    if !cli.no_write {
+        std::fs::create_dir_all(&out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
+        history = Some(History::create(&out)?);
+        writer = Some(Writer::new(&s, &out)?);
+    }
+    let end = s.case.end_time;
+    let case = s.case.clone();
+    let first = s.initial_row()?;
+    let v0 = columns(&case, &first)[10];
+    if let Some(h) = &mut history {
+        h.row(&columns(&case, &first))?;
+    }
+    if let (Some(w), Some(_)) = (&mut writer, cli.write) {
+        w.write(&s, 0.0)?;
+    }
+
+    let clock = Instant::now();
+    let (mut worst, mut fastest, mut volume, mut gone, mut co) = (0.0f64, 0.0f64, v0, 0.0f64, 0.0f64);
+    let cell = case.spacing().iter().product::<f64>();
+    let mut n_write = 0u64;
+    loop {
+        n_write += 1;
+        let stop = cli.write.map_or(end, |d| (d * n_write as f64).min(end));
+        let stop = if end - stop < 1e-9 * end { end } else { stop };
+        s.run_to(stop, &mut |r| {
+            let v = columns(&case, r);
+            if let Some(h) = &mut history {
+                h.row(&v)?;
+            }
+            (volume, gone) = (v[10], r.v[24] * cell);
+            worst = worst.max(r.v[21]);
+            fastest = fastest.max(r.v[18]);
+            co = co.max(r.v[19]);
+            if r.v[22] as i64 % cli.every == 0 || v[0] >= end {
+                println!(
+                    "step {:>6}  t {:.5}  dt {:.3e}  Co {:.2}  pressure {:>2} iterations, dt div u {:.1e}  max |U| {:.3}  volume {:+.1e}",
+                    r.v[22], v[0], r.v[15], r.v[19], r.v[16], r.v[17], r.v[18], v[10] / v0 - 1.0
+                );
+            }
+            Ok(())
+        })?;
+        if let Some(w) = &mut writer {
+            if cli.write.is_some() || stop >= end {
+                w.write(&s, stop)?;
+            }
+        }
+        if stop >= end {
+            break;
+        }
+    }
+    let wall = clock.elapsed().as_secs_f64();
+    if let Some(h) = history {
+        h.close()?;
+    }
+    if let Some(w) = writer {
+        w.finish()?;
+        println!("results in {}", out.display());
+    }
+    let t = s.totals;
+    println!(
+        "{} steps to t = {end} s in {wall:.3} s: {:.1} steps/s, {:.3e} cell updates/s",
+        t.steps,
+        t.steps as f64 / wall,
+        t.steps as f64 * cells as f64 / wall
+    );
+    println!(
+        "pressure: {:.2} iterations a step, at most {}; {} steps short of the tolerance",
+        t.iterations as f64 / t.steps.max(1) as f64,
+        t.most_iterations,
+        t.unconverged
+    );
+    println!(
+        "transport: at most {} substeps in a step, Courant number at most {co:.2}; max |U| {fastest:.3} m/s",
+        2 * t.most_pairs
+    );
+    println!(
+        "liquid volume: {:.2e} of it left through the open side, drift {:+.2e} beyond that; alpha at most {worst:.1e} outside [0, 1]; \
+         nothing was clipped",
+        gone / v0,
+        (volume + gone) / v0 - 1.0
+    );
+    if t.launches > 0 {
+        println!("{} launches", t.launches);
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("ofgpu-ultrafast: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

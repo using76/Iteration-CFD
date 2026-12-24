@@ -1,0 +1,163 @@
+// meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.)
+// Source-available, not Open Source. Teaching and academic research are
+// free; commercial and non-academic research require a licence.
+// Enquiries: simul@msimul.com
+// See LICENSE at the repository root.
+// Provenance: see PROVENANCE.md. No GPL-licensed source was consulted.
+
+//! The structs `cuda/common.h` shares with the host, field for field.
+//! `Solver::new` compares their sizes with the device's.
+
+pub const WALL: i32 = 0;
+pub const OPEN: i32 = 1;
+pub const NONE: i32 = 2;
+pub const C_STEP: usize = 0;
+pub const C_PCG: usize = 1;
+pub const C_PAIR: usize = 2;
+pub const MAX_LEVELS: usize = 16;
+pub const MAX_HARMONICS: usize = 8;
+
+pub type Ptr = u64;
+
+/// Every struct here is plain numbers; all zero bits is a value of each.
+pub trait Pod: Copy {
+    fn zeroed() -> Self {
+        // SAFETY: see the trait's contract.
+        unsafe { std::mem::zeroed() }
+    }
+}
+macro_rules! pod { ($($t:ty),*) => { $(impl Pod for $t {})* } }
+pod!(u8, i32, i64, u64, f32, f64, Level, Motion, Ctl, Row, Globals);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Level {
+    pub n: [i32; 3],
+    pub s: [i32; 3],
+    pub mid: [i32; 3],
+    pub sh: [i32; 3],
+    pub co: [i32; 3],
+    pub cells: i32,
+    pub b: [Ptr; 3],
+    pub di: Ptr,
+    pub r: Ptr,
+    pub x: Ptr,
+    pub t: Ptr,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Motion {
+    pub kind: i32,
+    pub rows: i32,
+    pub count: [i32; 6],
+    pub ramp: f64,
+    pub amp: [[f64; MAX_HARMONICS]; 6],
+    pub period: [[f64; MAX_HARMONICS]; 6],
+    pub phase: [[f64; MAX_HARMONICS]; 6],
+    pub table: Ptr,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Ctl {
+    pub t: f64,
+    pub t_stop: f64,
+    pub t_end: f64,
+    pub dt: f64,
+    pub dt_prev: f64,
+    pub kick: f64,
+    pub dt_free: f64,
+    pub geff: [f64; 3],
+    pub om: [f64; 3],
+    pub omd: [f64; 3],
+    pub pose: [f64; 6],
+    pub rz: f64,
+    pub rz_old: f64,
+    pub rr: f64,
+    pub rr0: f64,
+    pub tol2: f64,
+    pub u_sum: f64,
+    pub u_max: f64,
+    pub step: i64,
+    pub iters: i64,
+    pub sums: [i64; 8],
+    pub fg: [f32; 3],
+    pub fw: [f32; 3],
+    pub fwd: [f32; 3],
+    pub phi0: f32,
+    pub fkick: f32,
+    pub alpha: f32,
+    pub beta: f32,
+    pub lam: f32,
+    pub cond: [i32; 4],
+    pub hold: i32,
+    pub diverged: i32,
+    pub n_batch: i32,
+    pub batch_max: i32,
+    pub pairs: i32,
+    pub npairs: i32,
+    pub it: i32,
+    pub it_peak: i32,
+    pub unconverged: i32,
+    pub warm: i32,
+    pub pairs_peak: i32,
+    pub pad: i32,
+}
+
+/// See `writeRow` in cuda/uf.cu for the columns.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Row {
+    pub v: [f64; 25],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Globals {
+    pub l: [Level; MAX_LEVELS],
+    pub nlev: i32,
+    pub tail: i32,
+    pub three: i32,
+    pub side: [i32; 6],
+    pub it_max: i32,
+    pub h: [f32; 3],
+    pub rh: [f32; 3],
+    pub w: [f32; 3],
+    pub hmin: f32,
+    pub rho1: f32,
+    pub rho2: f32,
+    pub mu1: f32,
+    pub mu2: f32,
+    pub pfix: [f32; 6],
+    pub rc: [f32; 3],
+    pub xref: [f32; 3],
+    pub xmid: [f32; 3],
+    pub grav: [f64; 3],
+    pub centre: [f64; 3],
+    pub mid: [f64; 3],
+    pub rref: [f64; 3],
+    pub max_co: f64,
+    pub wave_h: f64,
+    pub visc_dt: f64,
+    pub motion_dt: f64,
+    pub dt_max: f64,
+    pub tol_rel: f64,
+    pub tol_abs: f64,
+    pub u_bound: f64,
+    pub mot: Motion,
+    pub a: [Ptr; 2],
+    pub q: [[Ptr; 3]; 2],
+    pub u: [Ptr; 3],
+    pub f: Ptr,
+    pub phi: Ptr,
+    pub p: Ptr,
+    pub pd: Ptr,
+    pub ap: Ptr,
+    pub c: Ptr,
+    pub part: Ptr,
+    pub ipart: Ptr,
+    pub ctl: Ptr,
+    pub ring: Ptr,
+    pub handle: [u64; 4],
+}
