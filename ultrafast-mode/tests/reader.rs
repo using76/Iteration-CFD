@@ -159,9 +159,14 @@ fn phase_change_is_read() {
     assert_eq!((q.t_sat, q.latent, q.initial_age, q.start), (350.0, 2.26e6, 4.0, 350.0));
     assert_eq!((q.cp, q.kappa), ([4182.0, 1005.0], [0.6, 0.026]));
     assert_eq!((&q.sides[0], &q.sides[3]), (&Thermal::Insulated, &Thermal::Inflow(350.0)));
-    assert!(!q.renewal, "none is the default");
-    let c2 = Case::parse(&hot("\"TSat\": 350", "\"TSat\": 350, \"renewal\": \"smallEddy\"").unwrap(), Path::new(".")).unwrap();
+    assert!(q.renewal, "breaking is the default");
+    let c2 = Case::parse(&hot("\"TSat\": 350", "\"TSat\": 350, \"renewal\": \"breaking\"").unwrap(), Path::new(".")).unwrap();
     assert!(c2.heat.unwrap().renewal);
+    let c3 = Case::parse(&hot("\"TSat\": 350", "\"TSat\": 350, \"renewal\": \"none\"").unwrap(), Path::new(".")).unwrap();
+    assert!(!c3.heat.unwrap().renewal);
+    // without gravity or the liquid's viscosity the default is "none"
+    let c4 = Case::parse(&hot("\"mu\": 1.002e-3", "\"mu\": 0").unwrap(), Path::new(".")).unwrap();
+    assert!(!c4.heat.unwrap().renewal && c4.notes.iter().any(|n| n.contains("viscosity")));
     let [liquid, gas] = c.superheats();
     assert_eq!((liquid[0], gas[0], liquid[50 * 39], gas[50 * 39]), (2.0, 0.0, 0.0, 0.0));
     for (t, want) in [
@@ -183,7 +188,7 @@ fn phase_change_it_cannot_do_is_refused_by_name() {
         ("\"TSat\": 350", "\"TSat\": 350, \"kinetics\": \"Tanasawa\"", "Tanasawa"),
         ("\"TSat\": 350", "\"TSat\": 350, \"layer\": \"cell\"", "layer"),
         ("\"TSat\": 350", "\"TSat\": 350, \"initialAge\": -1", "initialAge"),
-        ("\"TSat\": 350", "\"TSat\": 350, \"renewal\": \"surfaceDivergence\"", "renewal"),
+        ("\"TSat\": 350", "\"TSat\": 350, \"renewal\": \"smallEddy\"", "smallEddy"),
         ("\"TSat\": 350,", "", "TSat"),
         ("\"latentHeat\": 2.26e6", "\"latentHeat\": 0", "latentHeat"),
         ("\"cp\": 4182, ", "", "cp"),
@@ -217,14 +222,14 @@ fn the_program_writes_the_heat() {
         assert!(text.contains(word), "no \"{word}\" in\n{text}");
     }
     let theirs = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../rust/src/bin/vof.rs")).unwrap();
-    let (shared, age) = HEAT_HEADER.rsplit_once(',').unwrap();
-    assert_eq!(age, "meanLayerAge");
+    let (shared, ours) = HEAT_HEADER.split_once(",meanLayerAge").unwrap();
+    assert_eq!(ours, ",energyLoss,breakingLoss,renewalVelocity");
     let shared = shared.strip_prefix(",liquidMassRate").unwrap();
     assert!(theirs.contains(&format!("\"{shared}\"")) && theirs.contains("liquidMassRate"), "ofgpu-vof's columns have changed");
     let h = std::fs::read_to_string(dir.join("tankHistory.csv")).unwrap();
     assert_eq!(h.lines().next(), Some(format!("{HEADER}{HEAT_HEADER}").as_str()));
     let last: Vec<f64> = h.lines().last().unwrap().split(',').map(|w| w.parse().unwrap()).collect();
-    assert_eq!(last.len(), 23);
+    assert_eq!(last.len(), 26);
     assert!(last[15] < 0.0 && last[16] > 0.0 && last[17] > 0.0 && last[20] > 0.0 && last[21] > 0.0 && last[22] > 0.0, "{last:?}");
     // the temperature is the last of the file's fields
     let name = std::fs::read_to_string(&case).unwrap().split("\"name\": \"").nth(1).unwrap().split('"').next().unwrap().to_string();

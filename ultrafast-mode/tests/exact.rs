@@ -17,10 +17,10 @@ use ofgpu_ultrafast::solver::Options;
 
 /// A column off the middle in x and in z, in a tank that rolls, pitches and
 /// sways. `s` mirrors x and z.
-fn tank(n: [usize; 3], s: [f64; 2], open: bool) -> (Case, Vec<f32>) {
+fn tank(n: [usize; 3], s: [f64; 2], open: bool, hot: bool) -> (Case, Vec<f32>) {
     let size = [n[0] as f64 / 32.0, n[1] as f64 / 32.0, n[2] as f64 / 32.0];
-    let t = Tank {
-        size, cells: n, open, two_d: false, end: 0.6,
+    let mut t = Tank {
+        size, cells: n, open, two_d: false, end: if hot { 2.5 } else { 0.6 },
         vof: format!(
             r#", "motion": {{ "centre": [{}, 0, {}], "rampTime": 0.1,
                "translation": {{ "x": [ {{ "amplitude": {}, "period": 0.7 }} ], "z": [ {{ "amplitude": {}, "period": 0.9 }} ] }},
@@ -29,6 +29,11 @@ fn tank(n: [usize; 3], s: [f64; 2], open: bool) -> (Case, Vec<f32>) {
         ),
         ..Tank::default()
     };
+    if hot {
+        t.phase = [r#", "cp": 4182, "kappa": 0.6"#.into(), r#", "cp": 1005, "kappa": 0.026"#.into()];
+        t.vof += r#", "phaseChange": { "model": "InterfaceHeat", "TSat": 350, "latentHeat": 2.26e6, "renewal": "breaking" }"#;
+        t.t = Some(352.0);
+    }
     let a = common::below(n, [1.0 / 32.0; 3], |x, z| {
         // the function is mirrored about the middle, exactly on this mesh
         let (x, z) = (if s[0] < 0.0 { size[0] - x } else { x }, if s[1] < 0.0 { size[2] - z } else { z });
@@ -72,7 +77,7 @@ fn v6_exactness() {
     let o = Options::default();
     for (n, open) in [([48, 40, 24], true), ([45, 33, 27], false)] {
         let go = |s: [f64; 2], graph: bool| {
-            let (c, a) = tank(n, s, open);
+            let (c, a) = tank(n, s, open, false);
             run(c, Options { graph, ..o }, Some(&a))
         };
         let first = go([1.0, 1.0], true);
@@ -93,4 +98,33 @@ fn v6_exactness() {
     g.below(&format!("sloshingTank, -noGraph: largest difference{}", if same { ", every bit equal" } else { ", BITS DIFFER" }), d, 0.0);
     assert!(same);
     g.judge(&[]);
+}
+
+/// The same with phase change, for longer than a natural period, so that the
+/// surface breaks and is renewed by it.
+#[test]
+fn v6_exactness_of_evaporation() {
+    let mut g = Gate::new("V6");
+    for (n, open) in [([48, 40, 24], true), ([45, 33, 27], false)] {
+        let go = |s: [f64; 2], graph: bool| {
+            let (c, a) = tank(n, s, open, true);
+            run(c, Options { graph, ..Options::default() }, Some(&a))
+        };
+        let first = go([1.0, 1.0], true);
+        let end = first.raw[first.raw.len() - 1].v;
+        assert!(end[43] > 0.0 && end[25] > 0.0, "nothing broke or evaporated: {end:?}");
+        g.note(&format!("{n:?}: {} steps, the surface broke for {:.2} s", first.raw.len() - 1, end[43]));
+        for (name, s, graph) in [("mirrored in x", [-1.0, 1.0], true), ("mirrored in z", [1.0, -1.0], true), ("again", [1.0, 1.0], true), ("-noGraph", [1.0, 1.0], false)] {
+            let r = go(s, graph);
+            let (mut d, same) = differ(&first, &r, [s[0] < 0.0, s[1] < 0.0]);
+            for (x, y) in first.raw.iter().zip(&r.raw) {
+                d = (24..44).fold(d, |d, c| d.max((x.v[c] - y.v[c]).abs()));
+            }
+            g.below(&format!("{n:?}, {name}: largest difference of fields and history{}", if same { ", every bit equal" } else { ", BITS DIFFER" }), d, 0.0);
+        }
+    }
+    // The age is brought from a place whose rounding is not its mirror image's
+    // (THEORY.md 10); the flow alone is exact.
+    let known = ["[48, 40, 24]", "[45, 33, 27]"].map(|n| ["x", "z"].map(|d| format!("{n}, mirrored in {d}: largest difference of fields and history, BITS DIFFER")));
+    g.judge(&known.iter().flatten().map(String::as_str).collect::<Vec<_>>());
 }

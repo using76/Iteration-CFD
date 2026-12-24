@@ -17,7 +17,7 @@ formulas.
 |---|---|---|
 | `cuda/common.h` | original | the structs shared with the host; the grouping of cells of THEORY.md 5.2; reductions |
 | `cuda/plic.h` | literature | Scardovelli and Zaleski 2000 (the problem); the forward volume derived in THEORY.md 3.2; the inverse from `rust/SPEC-LIT.md` (20.15d); Aulisa et al. 2007 and Youngs' differences as described there (the normal) |
-| `cuda/heat.h` | original, literature | the law of the layer, its age and the columns derived in THEORY.md 9 from the heat equation; the limited slope from van Leer 1977; the renewal from Lamont and Scott 1970 and the dissipation from the vorticity from Mansour, Ferziger and Reynolds 1978 (THEORY.md 9.4) |
+| `cuda/heat.h` | original, literature | the law of the layer, its age and the columns derived in THEORY.md 9 from the heat equation; the limited slope from van Leer 1977; the renewal where the surface breaks from Lamont and Scott 1970, with the loss of energy that `cuda/uf.cu` sums and the share kept by a wave set from the experiments in Arndt's thesis of 2011 (THEORY.md 9.4) |
 | `cuda/transport.h` | literature | Weymouth and Yue 2010; Rudman 1998; Arrufat et al. 2021; van Leer 1977 |
 | `cuda/pressure.h` | literature, original | Tatebe 1993 (multigrid as the preconditioner); aggregation and the coarse coefficients of THEORY.md 5.2, the weights of 5.3 |
 | `cuda/uf.cu` | literature, original | THEORY.md 3 to 9; the last acceleration in the predictor as in Goda 1979 and Guermond, Minev and Shen 2006, carried and taken back as derived in THEORY.md 3.4; `poseAt` and `frameAt` carried over from `rust/src/tank_motion.rs` (`rust/SPEC-LIT.md` 20.14); conditional nodes from NVIDIA's CUDA documentation |
@@ -34,7 +34,8 @@ formulas.
 | `src/solver.rs` | original | THEORY.md 5.2, 6, 8 and 9 |
 | `build.rs` | carried over | the pattern of `rust/build.rs` |
 | `tests/common/mod.rs`, `tests/compare.rs`, `tests/exact.rs`, `tests/plane.rs`, `tests/pressure.rs`, `tests/reader.rs`, `tests/speed.rs` | original | |
-| `tests/heat.rs` | original | exact solutions of THEORY.md 9; the tank and nitrogen's values of `rust/tests/vof_interface_heat.rs` (E6, E8) |
+| `tests/heat.rs` | original | exact solutions of THEORY.md 9, among them a strained layer followed on a linear standing wave (W3, 9.7); the tank and nitrogen's values of `rust/tests/vof_interface_heat.rs` (E6, E8) |
+| `tests/breaking.rs` | original, literature | tanks after the experiments of Moran et al. 1994, Lacapere et al. 2007 and Arndt 2011, with the figures that Arndt's thesis tabulates (THEORY.md 9.4); the first two were not read |
 | `tests/flow.rs` | literature | Lamb, *Hydrodynamics*, art. 231 (two layers); Landau and Lifshitz, *Fluid Mechanics*, sections 24 and 25 (the damping) |
 | `tests/sealed.rs` | original | tanks at rest drawn at random, and moving tanks of cryogenic liquids |
 | `tests/vortex.rs` | literature, original | Taylor and Green's vortex; Saint-Venant's torsion constant of a square bar (the liquid in a box that turns); a pair of vortices |

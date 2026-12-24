@@ -62,9 +62,19 @@ struct Ctl {
     double p_level; // of the last step's pressure, in a sealed tank
     double volume0, due[2], mend_volume, mend_heat[2], mended_volume, mended_heat[2];
     long long owed, side[2]; // 2^-50 cells; heat out through the sides, 2^-36 K cells
+    // The liquid's mechanical energy (THEORY.md 9.4): over the cells, 2^-30, its
+    // kinetic energy and the power of the frame's forces on it before and after
+    // the transport; then per kg.
+    long long energy, power[2];
+    double kinetic, half_work;              // of the step before
+    double kinetic_mean, loss_mean, breaking; // over a natural period, m2/s2 and W/kg; what of the loss is breaking
+    double lost, broke;                     // since the start: J/kg, and seconds in which the surface broke
+    double depth;                           // what conduction may have made of the sum of A sqrt(tau), cells/m s^(1/2): the heat the layer lacks
+    float too_old, spare;                   // by what the ages are to be multiplied, for the books of that heat
+    float b_break, exchange;                // the renewal by breaking, 1/s; the share of the surface that exchanges heat
 };
 
-struct Row { double v[40]; };
+struct Row { double v[44]; };
 
 struct Globals {
     Level L[MAX_LEVELS];
@@ -90,7 +100,8 @@ struct Globals {
     // Phase change alone: null and 0 without it. Index 0 the liquid, 1 the gas.
     int heat;
     int sealed;            // the tank has walls all round: its pressure is known but for a constant
-    float renew;           // 0.08 pi C Delta/sqrt(nu), THEORY.md 9.4; 0: no eddies below the cell
+    float renew;           // 0.08 pi/sqrt(nu), THEORY.md 9.4; 0: breaking does not renew the surface
+    double w1, still;      // first natural frequency, 1/s, 0 without one; area of the still surface, 1/m of a cell
     float kd[2];           // k/(rho cp), m2/s
     float vol[2];          // liquid evaporated by the heat of 1 K in a cell of the phase, cells
     int tbc[6];            // T on a side: 0 no flux, 1 held, 2 a heat flux, 3 the gas that enters

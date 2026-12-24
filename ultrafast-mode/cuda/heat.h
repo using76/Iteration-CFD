@@ -108,47 +108,19 @@ template <class E> FN Column column(const float *a, int ph, int id, int x, int d
 }
 
 // The share of its heat that every cell of the column gives to the surface of
-// cell id in this step (THEORY.md 9.3), and the surface, 1/m.
+// cell id in this step (THEORY.md 9.3), and the surface, 1/m. Of a surface that
+// breaks only `exchange` passes heat (9.4); the books keep the whole of it.
 FN float layerShare(const Column &c, int ph, int id, float r, float dt, float &A) {
     const float k = c.P > 1.f ? 1.f / c.P : 1.f; // one surface a column, however many cells touch it
     A = G.area[id] * k;
     if (!(c.V > 0.f) || !(c.S > 0.f)) return 0.f;
     const float L = c.V / (c.S * k);
     // A film too thin to hold its heat for a step gives a quarter of it.
-    return fminf(G.kd[ph] * dt * A / (layerDistance(L, G.kd[ph], r) * c.V), 0.25f);
+    return fminf(G.kd[ph] * dt * (A * G.ctl->exchange) / (layerDistance(L, G.kd[ph], r) * c.V), 0.25f);
 }
 
 // Mean of the layer's profile over the depth L, of the value far below.
 FN float layerMean(float L, float a, float r) { return layerDistance(L, a, r) / (1.7724538509f * (sqrtf(a) * r)); }
-
-// ---- renewal by the eddies below the cell (THEORY.md 9.4) -----------------
-
-// |vorticity|^2 in the cell q of liquid at `at`. A component is taken on the
-// cell's edges along it, from the four velocities round each, where the four
-// cells that meet there are all liquid; nothing comes from cut cells, whose
-// jump in velocity is not vorticity. A potential flow gives 0 on any slope.
-FN float vorticity2(const float *a, const int at[3], int q) {
-    const Level &l = G.L[0];
-    float sum = 0.f;
-    for (int m = G.three ? 0 : 2; m < 3; m++) {
-        const int e = m == 0 ? 1 : 0, o = m == 2 ? 1 : 2;
-        float w2 = 0.f, n = 0.f;
-        for (int s = 0; s < 4; s++) {
-            const int se = s & 1, so = s >> 1;
-            if (at[e] + se < 1 || at[e] + se >= l.n[e] || at[o] + so < 1 || at[o] + so >= l.n[o]) continue; // on a wall
-            const int c = q + se * l.s[e] + so * l.s[o], w = c - l.s[e], u = c - l.s[o]; // the edge at c's low corner
-            const float whole = 1.f - MIXED_EPS;
-            if (a[c] < whole || a[w] < whole || a[u] < whole || a[w - l.s[o]] < whole) continue;
-            w2 += sq((G.U[o][c] - G.U[o][w]) * G.rh[e] - (G.U[e][c] - G.U[e][u]) * G.rh[o]);
-            n += 1.f;
-        }
-        if (n > 0.f) sum += w2 / n;
-    }
-    return sum;
-}
-
-// b_t = 0.08 pi sqrt(eps/nu), eps = (C Delta)^2 |w|^3.
-FN float renewal(float w2) { return G.renew * sqrtf(w2 * sqrtf(w2)); }
 
 // ---- transport of a phase's heat (THEORY.md 9.1) ---------------------------
 

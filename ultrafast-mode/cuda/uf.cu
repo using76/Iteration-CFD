@@ -119,14 +119,19 @@ extern "C" __global__ void batchBegin() {
     setCond(C_STEP, !c.hold && !c.diverged && c.t < c.t_stop);
 }
 
-extern "C" __global__ void stepBegin() {
-    Ctl &c = *G.ctl;
-    frameAt(c.t, c);
+// The frame as the cells read it.
+FN void narrow(Ctl &c) {
     for (int d = 0; d < 3; d++) {
         c.fg[d] = (float)c.geff[d];
         c.fw[d] = (float)c.om[d];
         c.fwd[d] = (float)c.omd[d];
     }
+}
+
+extern "C" __global__ void stepBegin() {
+    Ctl &c = *G.ctl;
+    frameAt(c.t, c);
+    narrow(c);
     const double g = sqrt(c.geff[0] * c.geff[0] + c.geff[1] * c.geff[1] + c.geff[2] * c.geff[2]);
     // THEORY.md 6.2: the Courant number, the shortest surface wave, viscosity,
     // the motion; growth by at most 1.25 a step.
@@ -514,6 +519,11 @@ extern "C" __global__ void reduceParts(int what, int n) {
         v[w] = most ? blockReduce(v[w], sm, Max()) : blockReduce(v[w], sm, Add());
         __syncthreads();
     }
+    long long power = 0;
+    if (what == R_COURANT && G.heat) {
+        for (int m = id; m < n; m += 256) power += G.ipart[m];
+        power = blockReduce(power, (long long *)sm, Add());
+    }
     if (id) return;
     Ctl &c = *G.ctl;
     switch (what) {
@@ -552,6 +562,7 @@ extern "C" __global__ void reduceParts(int what, int n) {
             c.rr = v[2] * sq(G.hmin) * sq(G.hmin) / (c.kick * c.kick);
             c.unconverged += stopped || c.rr > 4.0 * c.tol2;
         }
+        c.power[0] = power;
         c.u_sum = v[0];
         c.u_max = v[1];
         if (!(v[1] < G.u_bound)) c.diverged = 1; // THEORY.md 6.4
@@ -630,12 +641,33 @@ extern "C" __global__ void project() {
     }
 }
 
+FN float cellU(int d, int id) { return d == 2 && !G.three ? 0.f : 0.5f * (G.U[d][id] + G.U[d][id + G.L[0].s[d]]); }
+
+// Power of the frame's forces on the liquid of a cell (THEORY.md 9.4), 2^-30 of
+// a cell's volume times m2/s3: of the frame in `fg`, `fw` and `fwd` and of the
+// velocity of the last projection. A whole number: a mirrored tank has the same.
+FN long long powerOf(int id, const int cc[3]) {
+    const float al = G.a[0][id];
+    if (!(al > 0.f)) return 0;
+    const Ctl &c = *G.ctl;
+    float r[3], s[3], p[3];
+    for (int e = 0; e < 3; e++) r[e] = centreOf(e, cc[e]) - G.rc[e];
+    for (int e = 0; e < 3; e++) { const int m = (e + 1) % 3, o = (e + 2) % 3; s[e] = c.fw[m] * r[o] - c.fw[o] * r[m]; }
+    for (int e = 0; e < 3; e++) {
+        const int m = (e + 1) % 3, o = (e + 2) % 3;
+        const float turn = (c.fw[m] * s[o] - c.fw[o] * s[m]) + (c.fwd[m] * r[o] - c.fwd[o] * r[m]);
+        p[e] = cellU(e, id) * (c.fg[e] - turn);
+    }
+    return llrintf(al * add3(p[0], p[1], p[2]) * 1073741824.f);
+}
+
 extern "C" __global__ void courant() {
     CELL
     __shared__ double space[BX * BY / 32];
     float *sm = (float *)space;
     const Level &l = G.L[0];
     float sum = 0.f, most = 0.f;
+    long long power = 0;
     double left = 0.0;
     if (INSIDE(l)) {
         const int id = i + l.s[1] * j + l.s[2] * k;
@@ -656,6 +688,7 @@ extern "C" __global__ void courant() {
         if (G.sealed) G.p[id] -= (float)G.ctl->p_level; // for the next step
         left = add3(dv[0], dv[1], dv[2]);
         left *= left;
+        if (G.heat) power = powerOf(id, cc);
     }
     const float a = blockReduce(sum, sm, Max());
     if (threadIdx.x + threadIdx.y == 0) G.part[blockId()] = a;
@@ -665,6 +698,10 @@ extern "C" __global__ void courant() {
     __syncthreads();
     const double q = blockReduce(left, space, Add());
     if (threadIdx.x + threadIdx.y == 0) G.part[blockId() + 2 * gridDim.x * gridDim.y * gridDim.z] = q;
+    if (!G.heat) return;
+    __syncthreads();
+    const long long w = blockReduce(power, (long long *)space, Add());
+    if (threadIdx.x + threadIdx.y == 0) G.ipart[blockId()] = w;
 }
 
 // ==========================================================================
@@ -865,43 +902,6 @@ FN bool surfaceIn(const Frac &f, const int cc[3], int id, float &A, unsigned sho
     return A > 0.f;
 }
 
-// Mean velocity of a cell.
-FN float cellU(int d, int id) { return d == 2 && !G.three ? 0.f : 0.5f * (G.U[d][id] + G.U[d][id + G.L[0].s[d]]); }
-
-// -n . grad u . n in the first whole cell of liquid under the surface; 0 when
-// there is none within three cells. bt: the renewal by smaller eddies there.
-FN float strainUnder(const Frac &f, const int cc[3], int id, int d, int sg, float &bt) {
-    const Level &l = G.L[0];
-    const int nd = G.three ? 3 : 2;
-    int q = id, x = cc[d];
-    bool whole = false;
-    for (int m = 0; m < 3 && !whole; m++) {
-        q -= sg * l.s[d];
-        x -= sg;
-        if (x < 0 || x >= l.n[d]) return 0.f;
-        whole = f.a[q] >= 1.f - MIXED_EPS;
-    }
-    if (!whole) return 0.f;
-    float n[3], len = 0.f;
-    planeNormal(f, cc[0], cc[1], cc[2], n);
-    for (int e = 0; e < 3; e++) { n[e] *= G.rh[e]; len += n[e] * n[e]; }
-    int at[3] = {cc[0], cc[1], cc[2]};
-    at[d] = x;
-    if (G.renew > 0.f || bt < 0.f) bt = renewal(vorticity2(f.a, at, q));
-    float b = 0.f;
-    for (int e = 0; e < nd; e++) {
-        b -= n[e] * n[e] * ((G.U[e][q + l.s[e]] - G.U[e][q]) * G.rh[e]);
-        for (int o = 0; o < nd; o++) { // du_e/dx_o between cells of liquid
-            if (o == e || n[e] * n[o] == 0.f) continue;
-            const bool lo = at[o] > 0 && f.a[q - l.s[o]] > 0.5f, hi = at[o] < l.n[o] - 1 && f.a[q + l.s[o]] > 0.5f;
-            if (!lo && !hi) continue;
-            const float uh = cellU(e, hi ? q + l.s[o] : q), ul = cellU(e, lo ? q - l.s[o] : q);
-            b -= n[e] * n[o] * ((uh - ul) * (lo && hi ? 0.5f * G.rh[o] : G.rh[o]));
-        }
-    }
-    return b / len;
-}
-
 // The age the surface brings along: the mean of the ages round the point it
 // came from, along the surface with the weights of linear interpolation, and
 // across it from wherever the old surface was. A surface without one near it
@@ -993,11 +993,12 @@ extern "C" __global__ void surfaceAge() {
     const float u[3] = {cellU(0, q), cellU(1, q), cellU(2, q)};
     G.area[id] = A;
     G.face[id] = face;
-    float bt = 0.f; // stays with no liquid to take it from
-    const float b = strainUnder(f, cc, id, d, sg, bt);
-    const float t0 = broughtAge(cc, id, d, u, dt), t1 = agedBy(t0, b + bt, dt);
+    // Breaking renews every piece of the surface alike. The strain of the
+    // resolved flow is left out: a wave's comes to nothing, and what the mesh
+    // shows of it does not (THEORY.md 9.4).
+    const float b = G.ctl->b_break, t0 = broughtAge(cc, id, d, u, dt) * G.ctl->too_old, t1 = agedBy(t0, b, dt);
     G.tau[1][id] = t1;
-    G.phi[id] = bt > 0.f ? meanRoot(t0, t1, b + bt, dt) : 0.5f * (sqrtf(t0) + sqrtf(t1)); // free since the predictor
+    G.phi[id] = b > 0.f ? meanRoot(t0, t1, b, dt) : 0.5f * (sqrtf(t0) + sqrtf(t1)); // free since the predictor
 }
 
 // At the start, for a surface that has an age already (after surfaceAge with a
@@ -1040,6 +1041,33 @@ extern "C" __global__ void layerStartEnd(int ph) {
     G.rate[0][id] = G.rate[1][id] = 0;
 }
 
+// From the column's mean the law takes the liquid far below to be mean /
+// layerMean from saturation. In a wave the transport spreads the layer over
+// more cells than the column has, which so looks too warm. No liquid far below
+// is further from saturation than the furthest cell met on the way down past
+// the layer, so the share is cut to what that allows (THEORY.md 9.3).
+FN float asFarAllows(const Column &c, int ph, int id, int x, int d, int sg, float r) {
+    if (!(c.V > 0.f) || !(c.S > 0.f)) return 1.f;
+    const Level &l = G.L[0];
+    const float *__restrict__ th = G.th[0][ph], *__restrict__ a = G.a[0];
+    const int in = ph ? sg : -sg;
+    float H = 0.f, far = 0.f;
+    int q = id;
+    column(a, ph, id, x, d, sg, [&](int m, float s) { H += s * th[m]; far = fmaxf(far, fabsf(th[m])); q = m; });
+    float z = c.V * fmaxf(c.P, 1.f) / c.S; // the column's depth, as in layerShare
+    const float mean = fabsf(H) / c.V, most = mean / layerMean(z, G.kd[ph], r);
+    const float step = G.h[d] * faceCos(G.face[id]), past = 8.f * sqrtf(G.kd[ph]) * r; // erf(4) is 1
+    int y = x + (q - id) / l.s[d];
+    // Two cells at least: the first may hold some of what was spread.
+    for (int m = 0; m < 2 || z < past; m++, z += step) {
+        q += in * l.s[d];
+        y += in;
+        if (m == 12 || y < 0 || y >= l.n[d] || share(ph, a[q]) < 1.f - MIXED_EPS) return 1.f; // nothing to judge by
+        far = fmaxf(far, fabsf(th[q]));
+    }
+    return most > far ? far / most : 1.f;
+}
+
 extern "C" __global__ void surfaceHeat() {
     CELL
     if (!INSIDE(G.L[0]) || !G.awake[blockId()]) return;
@@ -1052,7 +1080,7 @@ extern "C" __global__ void surfaceHeat() {
     for (int ph = 0; ph < 2; ph++) {
         float A;
         const Column c = column(G.a[0], ph, id, cc[d], d, sg, [](int, float) {});
-        const int e = (int)lrintf(layerShare(c, ph, id, r, dt, A) * 1073741824.f);
+        const int e = (int)lrintf(layerShare(c, ph, id, r, dt, A) * asFarAllows(c, ph, id, cc[d], d, sg, r) * 1073741824.f);
         column(G.a[0], ph, id, cc[d], d, sg, [&](int q, float) { atomicAdd(G.rate[ph] + q, e); wake(q); });
     }
 }
@@ -1066,21 +1094,21 @@ FN float given(int r) { return -expm1f(-(float)r * 9.31322575e-10f); }
 FN float kept(int ph, float t) { return ph ? 1.f : fmaxf(1.f - G.vol[0] * t, 0.f); }
 
 // Sums first, then the largest: see blockReduceAll.
-enum { H_LIQUID, H_GAS, H_AREA, H_AGE, H_CARRIED1, H_CARRIED2, H_CONTENT1, H_CONTENT2, H_OWED, H_SPEED, H_WARM, H_PARTS };
+enum { H_LIQUID, H_GAS, H_AREA, H_AGE, H_DEPTH, H_CARRIED1, H_CARRIED2, H_CONTENT1, H_CONTENT2, H_OWED, H_SPEED, H_WARM, H_PARTS };
 
 // The heat that the cells of a surface cell's columns give it, made into
 // liquid to evaporate. The cells themselves change in `evaporate`.
 extern "C" __global__ void exchangeHeat() {
     CELL
-    __shared__ long long sm[5 * BX * BY / 32];
+    __shared__ long long sm[6 * BX * BY / 32];
     const Level &l = G.L[0];
     const int n = gridDim.x * gridDim.y * gridDim.z, id = i + l.s[1] * j + l.s[2] * k, cc[3] = {i, j, k};
-    const int at[5] = {H_LIQUID, H_GAS, H_AREA, H_AGE, H_SPEED}, thread = threadIdx.x + BX * threadIdx.y;
+    const int at[6] = {H_LIQUID, H_GAS, H_AREA, H_AGE, H_DEPTH, H_SPEED}, thread = threadIdx.x + BX * threadIdx.y;
     if (!G.awake[blockId()]) {
-        if (thread < 5) G.ipart[blockId() + at[thread] * n] = 0;
+        if (thread < 6) G.ipart[blockId() + at[thread] * n] = 0;
         return;
     }
-    long long v[5] = {0, 0, 0, 0, 0};
+    long long v[6] = {0, 0, 0, 0, 0, 0};
     if (INSIDE(l) && G.area[id] > 0.f) {
         const float *__restrict__ a = G.a[0];
         const float dt = (float)G.ctl->dt, r = G.phi[id];
@@ -1089,7 +1117,7 @@ extern "C" __global__ void exchangeHeat() {
         float m = 0.f, A = 0.f;
         for (int ph = 0; ph < 2; ph++) {
             const Column c = column(a, ph, id, cc[d], d, sg, [](int, float) {});
-            const float e = (float)(int)lrintf(layerShare(c, ph, id, r, dt, A) * 1073741824.f);
+            const float e = (float)(int)lrintf(layerShare(c, ph, id, r, dt, A) * asFarAllows(c, ph, id, cc[d], d, sg, r) * 1073741824.f);
             float H = 0.f;
             const float *__restrict__ th = G.th[0][ph];
             column(a, ph, id, cc[d], d, sg, [&](int q, float s) {
@@ -1101,11 +1129,12 @@ extern "C" __global__ void exchangeHeat() {
         }
         v[2] = fixed28(A * G.hmin);
         v[3] = fixed28(A * G.hmin / fmaxf(r, 1e-6f));
-        v[4] = A > 0.f ? fixed28(fabsf(m) * (G.rho1 / G.rho2) / (A * dt)) : 0;
+        v[4] = fixed28(A * G.hmin * sqrtf(G.tau[1][id]));
+        v[5] = A > 0.f ? fixed28(fabsf(m) * (G.rho1 / G.rho2) / (A * dt)) : 0;
         atomicAdd((unsigned long long *)G.owed[1] + id, (unsigned long long)fixed50(m));
     }
-    blockReduceAll(v, 4, 5, sm);
-    if (thread < 5) G.ipart[blockId() + at[thread] * n] = v[0];
+    blockReduceAll(v, 5, 6, sm);
+    if (thread < 6) G.ipart[blockId() + at[thread] * n] = v[0];
 }
 
 // The cells give their heat, and the liquid owed leaves them as far as the
@@ -1188,6 +1217,7 @@ extern "C" __global__ void heatEnd(int n) {
     for (int w = 0; w < H_PARTS; w++) s[w] = (double)sm[w] / (w <= H_GAS || w == H_CARRIED1 || w == H_CARRIED2 ? 17592186044416.0 : 268435456.0);
     s[H_AREA] /= G.hmin;
     s[H_AGE] /= G.hmin;
+    s[H_DEPTH] /= G.hmin;
     Ctl &c = *G.ctl;
     for (int ph = 0; ph < 2; ph++) {
         c.heat[ph] = s[ph] + s[H_CARRIED1 + ph];
@@ -1203,9 +1233,17 @@ extern "C" __global__ void heatEnd(int n) {
     c.area = s[H_AREA];
     // The age at which the whole surface would pass the same heat.
     c.age = s[H_AGE] > 0.0 ? s[H_AREA] / s[H_AGE] * (s[H_AREA] / s[H_AGE]) : 0.0;
+    // The heat the layer lacks came by conduction (THEORY.md 9.5): what the
+    // cells' area makes beyond all that was ever conducted comes off all ages
+    // alike.
+    const double most = c.depth > 0.0 ? c.depth + 0.5 * c.dt * s[H_AGE] : s[H_DEPTH];
+    c.too_old = s[H_DEPTH] > most ? (float)((most / s[H_DEPTH]) * (most / s[H_DEPTH])) : 1.f;
+    c.depth = most;
     c.left_out = fmax(c.left_out, s[H_SPEED]);
     c.warm_max = s[H_WARM];
     c.owed = sm[H_OWED];
+    frameAt(c.t + c.dt, c); // for the power in `tankSums`
+    narrow(c);
     const double out = c.evaporated - (double)c.owed / 1125899906842624.0;
     c.out_step = out - c.out;
     c.out = out;
@@ -1215,11 +1253,16 @@ extern "C" __global__ void heatEnd(int n) {
 //  History (rust/SPEC-LIT.md 20.14): sums in fixed point, exact in any order
 // ==========================================================================
 
+// With phase change also what the liquid's mechanical energy is made of
+// (THEORY.md 9.4): integers, so that a mirrored tank gives the same.
+enum { M_KINETIC = 6, M_POWER, M_ALL };
+FN int sumsOf() { return G.heat ? M_ALL : M_KINETIC; }
+
 extern "C" __global__ void tankSums() {
     CELL
     __shared__ long long sm[BX * BY / 32];
     const Level &l = G.L[0];
-    long long v[6] = {0, 0, 0, 0, 0, 0};
+    long long v[M_ALL] = {0, 0, 0, 0, 0, 0, 0, 0};
     if (INSIDE(l)) {
         const Frac f = frac(G.a[0]);
         const float al = f.at(i, j, k);
@@ -1234,10 +1277,17 @@ extern "C" __global__ void tankSums() {
         v[4] = llrintf(sqrtf(add3(gx * gx, gy * gy, gz * gz)) * G.hmin * 1048576.f); // 2^20
         // how far outside [0, 1] the fraction is, 2^-40
         v[5] = llrintf(fmaxf(fmaxf(-al, al - 1.f), 0.f) * 1.099511627776e12f);
+        if (G.heat && al > 0.f) {
+            const int id = i + l.s[1] * j + l.s[2] * k;
+            const float u[3] = {cellU(0, id), cellU(1, id), cellU(2, id)};
+            v[M_KINETIC] = llrintf(al * (0.5f * add3(u[0] * u[0], u[1] * u[1], u[2] * u[2])) * 1073741824.f); // 2^30
+            const int cc[3] = {i, j, k};
+            v[M_POWER] = powerOf(id, cc);
+        }
     }
     const int n = gridDim.x * gridDim.y * gridDim.z;
-    for (int w = 0; w < 6; w++) {
-        const long long s = w < 5 ? blockReduce(v[w], sm, Add()) : blockReduce(v[w], sm, Max());
+    for (int w = 0; w < sumsOf(); w++) {
+        const long long s = w != 5 ? blockReduce(v[w], sm, Add()) : blockReduce(v[w], sm, Max());
         if (threadIdx.x + threadIdx.y == 0) G.ipart[blockId() + w * n] = s;
         __syncthreads();
     }
@@ -1277,6 +1327,47 @@ FN void writeRow(Ctl &c, Row &r) {
     r.v[37] = c.content[1];
     r.v[38] = c.mended_volume;
     r.v[39] = c.mended_heat[0];
+    r.v[40] = c.loss_mean;
+    r.v[41] = c.breaking;
+    r.v[42] = c.lost;
+    r.v[43] = c.broke;
+}
+
+// The share of its energy a wave that does not break may lose in a radian.
+// Chosen from published measurements, THEORY.md 9.4; not to be fitted.
+constexpr double KEPT_LOSS = 0.03;
+// Below this share of g/w1, the speed of a wave as steep as waves get, the
+// liquid is at rest and what it loses is rounding (the bar of the tanks at rest).
+constexpr double AT_REST = 1e-3;
+
+// What the liquid lost of its mechanical energy in the step, and how much of
+// that is breaking (THEORY.md 9.4). The velocity u stands between the steps'
+// ends, so the kick at the step's start works half on the velocity before it
+// and half on u; `power` is that of the forces of either end on u.
+FN void breaking(Ctl &c, double t0) {
+    const double v = (double)c.sums[0] / 16777216.0, unit = 1.0 / 1073741824.0;
+    if (!(v > 0.0)) return;
+    const double k = (double)c.energy * unit / v;
+    const double loss = c.step > 1 ? (c.half_work + 0.5 * c.dt * ((double)c.power[0] * unit / v)) - (k - c.kinetic) : 0.0; // before the first there was no velocity
+    c.kinetic = k;
+    c.half_work = 0.5 * c.dt * ((double)c.power[1] * unit / v);
+    c.lost += loss;
+    const double part = -expm1(-c.dt * G.w1 / 6.283185307179586); // a memory of one natural period
+    c.loss_mean += (loss / c.dt - c.loss_mean) * part;
+    c.kinetic_mean += (k - c.kinetic_mean) * part;
+    // A wave that keeps its shape loses little of its energy, twice the kinetic.
+    // Before a whole period there is no mean to judge by.
+    const double slow = AT_REST * sqrt((G.grav[0] * G.grav[0] + G.grav[2] * G.grav[2]) + G.grav[1] * G.grav[1]) / G.w1;
+    const bool known = c.t * G.w1 > 6.283185307179586 && 2.0 * c.kinetic_mean > slow * slow;
+    c.breaking = known ? fmax(0.0, c.loss_mean - KEPT_LOSS * G.w1 * (2.0 * c.kinetic_mean)) : 0.0;
+    if (c.breaking > 0.0) c.broke += c.t - t0;
+    if (G.renew > 0.f && c.breaking > 0.0) {
+        c.b_break = G.renew * (float)sqrt(c.breaking);
+        c.exchange = (float)(1.0 - c.breaking / c.loss_mean * (1.0 - fmin(1.0, c.area > 0.0 ? G.still / c.area : 1.0)));
+    } else {
+        c.b_break = 0.f;
+        c.exchange = 1.f;
+    }
 }
 
 // End of a step (or, with `initial`, the row of the state the run starts in).
@@ -1284,11 +1375,11 @@ extern "C" __global__ void stepEnd(int n, int initial) {
     __shared__ long long sm[8];
     const int id = threadIdx.x + BX * threadIdx.y;
     Ctl &c = *G.ctl;
-    for (int w = 0; w < 6; w++) {
+    for (int w = 0; w < sumsOf(); w++) {
         long long v = 0;
-        for (int m = id; m < n; m += 256) v = w < 5 ? v + G.ipart[m + w * n] : max(v, G.ipart[m + w * n]);
-        v = w < 5 ? blockReduce(v, sm, Add()) : blockReduce(v, sm, Max());
-        if (id == 0) c.sums[w] = v;
+        for (int m = id; m < n; m += 256) v = w != 5 ? v + G.ipart[m + w * n] : max(v, G.ipart[m + w * n]);
+        v = w != 5 ? blockReduce(v, sm, Add()) : blockReduce(v, sm, Max());
+        if (id == 0) (w < M_KINETIC ? c.sums[w] : w == M_KINETIC ? c.energy : c.power[1]) = v;
         __syncthreads();
     }
     if (id) return;
@@ -1300,10 +1391,12 @@ extern "C" __global__ void stepEnd(int n, int initial) {
             c.mend_volume = c.area > 0.0 ? over / c.area : 0.0;
             c.mended_volume += over;
         }
+        const double t0 = c.t;
         c.t += c.dt;
         if (fabs(c.t_stop - c.t) < 1e-9 * fmax(1.0, fabs(c.t_stop))) c.t = c.t_stop;
         c.dt_prev = c.dt;
         c.step++;
+        if (G.heat && G.w1 > 0.0) breaking(c, t0);
     }
     frameAt(c.t, c); // the row states the frame at its own time
     writeRow(c, G.ring[initial ? 0 : c.n_batch]);
@@ -1357,22 +1450,15 @@ extern "C" __global__ void normalTest(float *out) {
     planeNormal(frac(G.a[0]), i, j, k, n);
     for (int d = 0; d < 3; d++) out[3 * (i + l.n[0] * (j + l.n[1] * k)) + d] = n[d];
 }
-// Test entry: area, b_t, tau, b of the surface's cells, and whether there is
-// liquid under them to take b_t from; packed.
-extern "C" __global__ void renewTest(float *out) {
+// Test entry: area and age of the surface's cells, packed.
+extern "C" __global__ void surfaceTest(float *out) {
     CELL
     const Level &l = G.L[0];
     if (!INSIDE(l)) return;
-    const int id = i + l.s[1] * j + l.s[2] * k, cc[3] = {i, j, k};
+    const int id = i + l.s[1] * j + l.s[2] * k;
     const long long at = i + (long long)l.n[0] * (j + (long long)l.n[1] * k), n = l.cells;
-    const float A = G.area[id];
-    float bt = -1.f, b = 0.f;
-    if (A > 0.f) b = strainUnder(frac(G.a[0]), cc, id, faceDir(G.face[id]), faceSign(G.face[id]), bt);
-    out[at] = A;
-    out[n + at] = fmaxf(bt, 0.f);
-    out[4 * n + at] = bt < 0.f ? 0.f : 1.f;
-    out[2 * n + at] = G.tau[0][id];
-    out[3 * n + at] = b;
+    out[at] = G.area[id];
+    out[n + at] = G.tau[0][id];
 }
 
 // Test entry: the layer's distance and age, of L, a, sqrt(tau), tau, b, dt.

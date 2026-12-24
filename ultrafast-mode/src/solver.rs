@@ -25,8 +25,6 @@ const BATCH_S: f64 = 0.2;
 const BLOCK: [u32; 3] = [32, 8, 1];
 /// From this size down the V-cycle runs inside one kernel.
 const TAIL_CELLS: usize = 4096;
-/// Constant of the dissipation below the cell, (EDDY Delta)^2 |vorticity|^3.
-const EDDY: f64 = 0.17;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -239,9 +237,9 @@ impl Solver {
             _ => Vec::new(),
         };
         let doubles = gpu.zeros::<f64>(4 * parts as usize + table.len())?;
-        // the sums a block, the history's six or phase change's eleven, then
+        // the sums a block, the history's eight or phase change's twelve, then
         // what is owed
-        let owed_at = up(11 * parts as usize, 32);
+        let owed_at = up(12 * parts as usize, 32);
         let longs = gpu.zeros::<i64>(if case.heat.is_some() { owed_at + 2 * full } else { 6 * parts as usize })?;
         let ctl = gpu.zeros::<Ctl>(1)?;
         let ring = gpu.zeros::<Row>(RING)?;
@@ -293,8 +291,7 @@ impl Solver {
             let kd: [f64; 2] = std::array::from_fn(|p| q.kappa[p] / cap[p]);
             g.kd = kd.map(|v| v as f32);
             if q.renewal {
-                let size = h.iter().product::<f64>().cbrt();
-                g.renew = (0.08 * std::f64::consts::PI * EDDY * size / (case.mu[0] / case.rho[0]).sqrt()) as f32;
+                g.renew = (0.08 * std::f64::consts::PI / (case.mu[0] / case.rho[0]).sqrt()) as f32;
             }
             g.vol = cap.map(|c| (c / (case.rho[0] * q.latent)) as f32);
             for (s, t) in q.sides.iter().enumerate() {
@@ -401,6 +398,7 @@ impl Solver {
         let mut c = Ctl::zeroed();
         c.t_end = case.end_time;
         c.batch_max = 16;
+        (c.exchange, c.too_old) = (1.0, 1.0);
         ctl.write(&gpu, &[c])?;
         if !table.is_empty() {
             let mut all = vec![0.0; 4 * parts as usize];
@@ -497,6 +495,8 @@ impl Solver {
         let h = self.case.spacing();
         self.g.xref = std::array::from_fn(|d| if count > 0 { (0.5 * sum[d] as f64 / count as f64 * h[d]) as f32 } else { 0.0 });
         self.put(self.g.a[0], &v)?;
+        let volume = a.iter().map(|a| f64::from(*a)).sum::<f64>() * h.iter().product::<f64>();
+        (self.g.w1, self.g.still) = self.case.still(volume);
         self.push_globals()
     }
 
@@ -704,14 +704,13 @@ impl Solver {
         self.put(at, v)
     }
 
-    /// Of every cell, x fastest: the surface's area (1/m), the renewal by
-    /// smaller eddies (1/s), the age (s), the strain (1/s), and 1 where there
-    /// is liquid to take them from. For the tests.
-    pub fn surface(&self) -> Result<Vec<[f64; 5]>> {
+    /// Of every cell, x fastest: the surface's area (1/m) and its age (s).
+    /// For the tests.
+    pub fn surface(&self) -> Result<Vec<[f64; 2]>> {
         let n = self.case.cells;
         let cells: usize = n.iter().product();
-        let out = self.gpu.zeros::<f32>(5 * cells)?;
-        self.launch("renewTest", [n[0].div_ceil(32) as u32, n[1].div_ceil(8) as u32, n[2] as u32], BLOCK, &[Arg::P(out.at)])?;
+        let out = self.gpu.zeros::<f32>(2 * cells)?;
+        self.launch("surfaceTest", [n[0].div_ceil(32) as u32, n[1].div_ceil(8) as u32, n[2] as u32], BLOCK, &[Arg::P(out.at)])?;
         let v = out.read(&self.gpu)?;
         Ok((0..cells).map(|c| std::array::from_fn(|m| f64::from(v[c + m * cells]))).collect())
     }

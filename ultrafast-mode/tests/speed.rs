@@ -69,11 +69,11 @@ fn h7_speed_with_phase_change() {
     let mut g = Gate::new("H7");
     let end = 0.3;
     for co in [0.4, Options::default().max_co] {
-        let what = ["without phase change", "renewal none", "renewal smallEddy"];
+        let what = ["without phase change", "renewal none", "renewal breaking"];
         let mut best = [0.0f64; 3];
         for _ in 0..8 {
             for (m, best) in best.iter_mut().enumerate() {
-                let case = if m > 0 { heated_column(1, end, ["", "none", "smallEddy"][m]) } else { column(1, end) };
+                let case = if m > 0 { heated_column(1, end, ["", "none", "breaking"][m]) } else { column(1, end) };
                 let cells = case.cells.iter().product::<usize>();
                 let mut s = Solver::new(case, Options { max_co: co, ..Options::default() }).unwrap();
                 if m > 0 {

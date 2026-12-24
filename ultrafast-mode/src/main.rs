@@ -101,11 +101,13 @@ fn describe(case: &Case) {
             q.latent, q.t_sat, q.cp, q.kappa, q.initial_age
         );
         println!(
-            "  renewal of the surface by eddies below the cell: {}",
+            "  renewal of the surface where it breaks: {}",
             if q.renewal {
-                "smallEddy (Lamont and Scott). The mass still grows with the mesh when the surface breaks, and waves that do not break get 15 to 25 % too much"
+                "breaking, from the energy the liquid loses (Lamont and Scott). A wave that does not break gets none. Within about a factor \
+                 of two of experiments on chaotic waves; too low for a surface that breaks weakly"
             } else {
-                "none. When the surface breaks the mass is too low and depends on the mesh; vof.phaseChange.renewal \"smallEddy\" adds them"
+                "none. If the surface breaks up the mass is far too low and depends on the mesh (in one tank 1.4 to 2.5 times that at rest on \
+                 24 to 144 cells, where the other gives 19 to 24); vof.phaseChange.renewal \"breaking\", the default, is for that"
             }
         );
         let walls: Vec<String> = (0..6)
@@ -258,6 +260,14 @@ fn run(args: &[String]) -> Result<()> {
              would leave the surface at {:.1e} m/s at most",
             q.age, q.warmest, q.left_out
         );
+        if q.broke > 0.0 {
+            println!("  the surface broke, for {:.2} s of {end} s; at the end the liquid loses {:.2e} W/kg, {:.2e} of it by breaking", q.broke, q.loss, q.breaking);
+        } else {
+            println!("  the surface did not break");
+        }
+        if gone > 0.0 {
+            println!("  liquid left through the open side: the kinetic energy per kg it had beyond the mean is counted as lost, and so may count as breaking");
+        }
     }
     if t.launches > 0 {
         println!("{} launches", t.launches);

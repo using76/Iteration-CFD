@@ -13,21 +13,12 @@ mod common;
 
 use std::f64::consts::PI;
 
-use common::{below, Gate, Tank, G};
+use common::{below, tank_of, with_renewal, Fluid, Gate, Tank, CP, FLUIDS, G, HOT, KAPPA, LATENT, RHO, T_SAT};
 use ofgpu_ultrafast::abi::Ctl;
 use ofgpu_ultrafast::case::Case;
 use ofgpu_ultrafast::history::{columns, heat_columns, HeatRow};
 use ofgpu_ultrafast::program::Arg;
 use ofgpu_ultrafast::solver::{Options, Solver};
-
-/// Nitrogen at 1 atm (rust/tests/vof_interface_heat.rs): cp, kappa, and the
-/// latent heat.
-const CP: [f64; 2] = [2041.0, 1124.0];
-const KAPPA: [f64; 2] = [0.146, 0.0075];
-const RHO: [f64; 2] = [806.1, 4.612];
-const LATENT: f64 = 1.992e5;
-const T_SAT: f64 = 77.355;
-const HOT: f64 = 2.0;
 
 fn nitrogen(size: [f64; 3], cells: [usize; 3], end: f64) -> Tank {
     Tank {
@@ -50,11 +41,6 @@ struct Ran {
     rows: Vec<[f64; 15]>,
     heat: Vec<HeatRow>,
     solver: Solver,
-}
-
-fn with_renewal(mut c: Case, on: bool) -> Case {
-    c.heat.as_mut().expect("a case with phase change").renewal = on;
-    c
 }
 
 /// Runs the liquid of `alpha` at `th` above saturation, the gas at saturation.
@@ -149,6 +135,79 @@ fn first_mode(l: f64, d: f64) -> f64 {
     (G * k * (k * d).tanh()).sqrt()
 }
 
+/// The mass that the standing wave of a run evaporates over that at rest, by the
+/// law of THEORY.md 9.2 alone: a piece of the surface stretched to s times its
+/// length at the start has `s^2 tau` = the integral of `s^2 dt`. 400 pieces go
+/// with the first mode of linear theory, its height from the run's centroid, in
+/// a tank `l` wide and `d` deep. Gives the largest height too, m.
+fn strained(rows: &[[f64; 15]], l: f64, d: f64) -> (f64, f64) {
+    let k = PI / l;
+    let (t, b): (Vec<f64>, Vec<f64>) = rows.iter().map(|r| (r[0], -(r[11] - 0.5 * l) * k * k * l * d / 2.0)).unzip();
+    let end = t[t.len() - 1];
+    let steps = (end / (2.0 * PI / first_mode(l, d)) * 400.0) as usize;
+    let dt = end / steps as f64;
+    let mut at = 0;
+    let height: Vec<f64> = (0..=steps)
+        .map(|m| {
+            let now = dt * m as f64;
+            while at + 2 < t.len() && t[at + 1] < now {
+                at += 1;
+            }
+            b[at] + (b[at + 1] - b[at]) * (now - t[at]) / (t[at + 1] - t[at])
+        })
+        .collect();
+    let n = 400;
+    let mut x: Vec<f64> = (0..=n).map(|i| l * i as f64 / n as f64).collect();
+    let (mut s2, mut sum) = (vec![0.0f64; n], 0.0);
+    for m in 0..steps {
+        let (b0, b1) = (height[m], height[m + 1]);
+        for i in 0..n {
+            let s = (x[i + 1] - x[i]).hypot(b0 * ((k * x[i + 1]).cos() - (k * x[i]).cos())) * n as f64 / l;
+            let next = s2[i] + s * s * dt;
+            sum += 2.0 * (next.sqrt() - s2[i].sqrt()) / n as f64;
+            s2[i] = next;
+        }
+        let u = |x: f64, b: f64| -(b1 - b0) / dt * (k * (b * (k * x).cos() + d)).cosh() / (k * d).sinh() * (k * x).sin();
+        for x in &mut x[1..n] {
+            *x += dt * u(*x + 0.5 * dt * u(*x, b0), 0.5 * (b0 + b1));
+        }
+    }
+    (sum / (2.0 * end.sqrt()), height.iter().fold(0.0, |m, b| b.abs().max(m)))
+}
+
+/// W3: a wave that does not break strains the layer to and fro and gives it
+/// back.
+#[test]
+fn w3_a_wave_that_does_not_break() {
+    let mut g = Gate::new("W3");
+    let (w, depth) = (0.2, 0.12);
+    let period = 2.0 * PI / first_mode(w, depth);
+    let time = 20.0 * period;
+    for nx in [25usize, 50, 100] {
+        let n = [nx, nx, 1];
+        let mut rest = 0.0;
+        for mm in [0.0, 1.0, 4.0] {
+            let mut t = nitrogen([w, w, 0.01], n, time);
+            if mm > 0.0 {
+                t.vof += &format!(r#", "motion": {{ "centre": [0,0,0], "rampTime": {}, "translation": {{ "x": [ {{ "amplitude": {}, "period": {} }} ] }} }}"#, 2.0 * period, 1e-3 * mm, period / 0.8);
+            }
+            let h = t.case().spacing();
+            let r = go(t.case(), Options::default(), &below(n, h, |_, _| depth), HOT);
+            let mass = r.last().evaporated;
+            r.ledger(&mut g, &format!("{nx} cells, sway of {mm} mm"));
+            if mm == 0.0 {
+                rest = mass;
+                g.below(&format!("{nx} cells at rest: |mass / half space - 1|"), (mass / (half_space(time) * w * 0.01) - 1.0).abs(), 0.02);
+                continue;
+            }
+            let (exact, high) = strained(&r.rows, w, depth);
+            g.note(&format!("{nx} cells, wave of {:.1} mm: mass over rest {:.3}, exact {exact:.3}; broke for {} s", 1e3 * high, mass / rest, r.last().broke));
+            g.below(&format!("{nx} cells, sway of {mm} mm: mass over rest against the exact"), (mass / rest / exact - 1.0).abs(), 0.05);
+        }
+    }
+    g.judge(&[]);
+}
+
 #[test]
 fn h5_at_rest_and_at_resonance() {
     let mut g = Gate::new("H5");
@@ -160,7 +219,7 @@ fn h5_at_rest_and_at_resonance() {
         let n = [nx, 4 * nx / 5, 1];
         let size = [w, 0.16, 0.01];
         let whole = half_space(time) * size[0] * size[2];
-        let mut pair = [0.0; 2];
+        let (mut pair, mut exact) = ([0.0; 2], 0.0);
         for (m, what) in ["at rest", "at resonance"].into_iter().enumerate() {
             let mut t = nitrogen(size, n, time);
             t.open = true;
@@ -168,11 +227,11 @@ fn h5_at_rest_and_at_resonance() {
                 t.vof += &format!(r#", "motion": {{ "centre": [0,0,0], "translation": {{ "x": [ {{ "amplitude": 2e-3, "period": {period}, "phase": 90 }} ] }} }}"#);
             }
             let h = t.case().spacing();
-            if m == 1 { // K2: a wave that does not break has no eddies
-                let small = go(with_renewal(t.case(), true), Options::default(), &below(n, h, |_, _| depth), HOT).last().evaporated;
+            if m == 1 { // K2: a wave that does not break gets no renewal
+                let breaking = go(with_renewal(t.case(), true), Options::default(), &below(n, h, |_, _| depth), HOT).last().evaporated;
                 let none = go(with_renewal(t.case(), false), Options::default(), &below(n, h, |_, _| depth), HOT).last().evaporated;
-                g.note(&format!("K2 {nx} cells: smallEddy {small:.4e} kg, none {none:.4e}"));
-                g.below(&format!("K2 {nx} cells: smallEddy against none"), (small / none - 1.0).abs(), 0.05);
+                g.note(&format!("K2 {nx} cells: breaking {breaking:.4e} kg, none {none:.4e}"));
+                g.below(&format!("K2 {nx} cells: breaking against none"), (breaking / none - 1.0).abs(), 0.05);
             }
             let r = go(with_renewal(t.case(), false), Options::default(), &below(n, h, |_, _| depth), HOT);
             let q = r.last();
@@ -186,16 +245,18 @@ fn h5_at_rest_and_at_resonance() {
                 g.below(&format!("{nx} cells at rest: |mass / half space - 1|"), (q.evaporated / whole - 1.0).abs(), 0.03);
             }
             r.ledger(&mut g, &format!("{nx} cells {what}"));
+            if m == 1 {
+                exact = strained(&r.rows, w, depth).0;
+            }
         }
-        g.note(&format!("{nx} cells: resonance over rest {:.3}", pair[1] / pair[0]));
+        g.note(&format!("{nx} cells: resonance over rest {:.3}, exact {exact:.3}", pair[1] / pair[0]));
+        g.below(&format!("{nx} cells: resonance over rest against the exact"), (pair[1] / pair[0] / exact - 1.0).abs(), 0.05);
         masses.push(pair[1]);
     }
     for (nx, m) in [25, 50, 100].into_iter().zip(&masses) {
         g.below(&format!("{nx} cells at resonance against 200"), (m / masses[3] - 1.0).abs(), 0.10);
     }
-    // The flow makes vorticity of its own at the surface: THEORY.md 9.4.
-    let known = [25, 50, 100, 200].map(|n| format!("K2 {n} cells: smallEddy against none"));
-    g.judge(&known.iter().map(String::as_str).collect::<Vec<_>>());
+    g.judge(&[]);
 }
 
 /// A run in which the test sets the velocity: the transport and the heat
@@ -204,6 +265,8 @@ struct Driven {
     s: Solver,
     n: [usize; 3],
     h: f64,
+    /// The renewal every step is given, 1/s.
+    renew: f32,
 }
 
 impl Driven {
@@ -211,7 +274,7 @@ impl Driven {
         let mut s = Solver::new(nitrogen(n.map(|v| v as f64 * h), n, 1.0).case(), Options::default()).unwrap();
         s.set_fractions(alpha).unwrap();
         s.set_superheats([&vec![th as f32; alpha.len()], &vec![0.0; alpha.len()]]).unwrap();
-        Self { s, n, h }
+        Self { s, n, h, renew: 0.0 }
     }
     /// Puts `u(d, x, y)` on the faces; gives each cell's sum of |u|/h.
     fn freeze(&self, u: impl Fn(usize, f64, f64) -> f64) -> Vec<f64> {
@@ -248,6 +311,9 @@ impl Driven {
         let pairs = (dt * sums.iter().fold(0.0f64, |m, v| m.max(*v))).ceil().max(1.0) as usize;
         let mut c = s.control().unwrap();
         (c.dt, c.lam) = (dt, (dt / (2 * pairs) as f64) as f32);
+        // The surface's area stays, whatever `renew` does: no budget of the
+        // layer's heat (THEORY.md 9.5) can be kept of that.
+        (c.depth, c.too_old, c.b_break) = (0.0, 1.0, self.renew);
         s.write_control(&c).unwrap();
         let grid = |a: usize| [(n[0] + a).div_ceil(32) as u32, (n[1] + a).div_ceil(8) as u32, 1];
         for _ in 0..pairs {
@@ -344,7 +410,7 @@ fn h3_the_law_on_the_device() {
 }
 
 #[test]
-fn h3_the_age_under_strain() {
+fn h3_the_age_under_renewal() {
     let mut g = Gate::new("H3");
     let (n, h) = ([24, 48, 1], 0.01);
     for (what, slope) in [("level", 0.0f64), ("slope 1/2", 0.5), ("slope 1", 1.0)] {
@@ -364,7 +430,8 @@ fn h3_the_age_under_strain() {
                     tau = tau * (-x * e).exp() + if x == 0.0 { e } else { -(-x * e).exp_m1() / x };
                 }
                 let s = b(t + 0.5 * dt);
-                // -b along the normal, +b along the surface
+                d.renew = s as f32;
+                // a flow of that strain: -b along the normal, +b along the surface
                 d.step(dt, |c, x, y| {
                     let (a, q) = (x * nx + (y - 0.0034) * ny, x * ny - (y - 0.0034) * nx);
                     s * (q * [ny, -nx][c] - a * [nx, ny][c])
@@ -515,7 +582,7 @@ fn h6_a_tank_of_a_ships_size() {
                 r#", "motion": {{ "centre": [10, 7.5, 6], "rampTime": {period}, "rotation": {{ "x": [ {{ "amplitude": 5, "period": {period} }} ] }} }}"#
             );
             let clock = std::time::Instant::now();
-            let what = format!("{:.0} mm, {}", 200.0 / m as f64, if on { "smallEddy" } else { "none" });
+            let what = format!("{:.0} mm, {}", 200.0 / m as f64, if on { "breaking" } else { "none" });
             let r = go(with_renewal(t.case(), on), Options::default(), &below(n, [0.2 / m as f64; 3], |_, _| depth), HOT);
             let wall = clock.elapsed().as_secs_f64();
             let (q, s) = (r.last(), &r.solver.totals);
@@ -526,6 +593,17 @@ fn h6_a_tank_of_a_ships_size() {
                 n.iter().product::<usize>(), s.steps, q.evaporated, q.evaporated / still, q.evaporated / time, area / 240.0, q.age, q.left_out
             ));
             r.ledger(&mut g, &what);
+            // The books of a step are mended in the next, so each step's own
+            // drift of the volume stands in them: over all steps after a period.
+            let gap = |i: usize| RHO[0] * (r.rows[0][10] - r.rows[i][10]) - r.heat[i].evaporated;
+            let late: Vec<usize> = (1..r.rows.len()).filter(|i| r.rows[*i][0] > period).collect();
+            let mut off: Vec<f64> = late.iter().map(|i| (gap(*i) / r.heat[*i].evaporated).abs()).collect();
+            off.sort_by(f64::total_cmp);
+            let mean = late.iter().map(|i| gap(*i)).sum::<f64>() / late.len() as f64 / q.evaporated;
+            g.note(&format!(
+                "{what}: mass against the volume over the steps: median {:.1e}, nine tenths below {:.1e}, largest {:.1e}; mean with its sign {mean:.1e} of the end's mass",
+                off[off.len() / 2], off[off.len() * 9 / 10], off[off.len() - 1]
+            ));
         }
     }
 }
@@ -555,80 +633,6 @@ fn walls_give_their_heat() {
     g.judge(&[]);
 }
 
-/// K3: the dissipation below the cell and the renewal it makes, in flows whose
-/// vorticity is known, under a level and a tilted surface: a shear, eddies
-/// (Taylor and Green's), and a potential flow, which has none.
-#[test]
-fn k3_the_renewal_in_a_known_flow() {
-    let mut g = Gate::new("K3");
-    let (n, h) = ([64usize, 48, 1], 0.01f64);
-    let nu = 1.6e-4 / RHO[0];
-    let rate = |w: f64| {
-        let eps = (0.17 * h).powi(2) * w.abs().powi(3); // cubes: Delta is h
-        0.08 * PI * (eps / nu).sqrt()
-    };
-    let (u0, k) = (0.3, 2.0 * PI / 0.32);
-    type Flow = Box<dyn Fn(usize, f64, f64) -> f64>;
-    type Vorticity = Box<dyn Fn(f64, f64) -> f64>;
-    let flows: [(&str, Flow, Vorticity); 3] = [
-        ("shear", Box::new(|d, _, y| if d == 0 { 5.0 * y } else { 0.0 }), Box::new(|_, _| 5.0)),
-        (
-            "eddies",
-            Box::new(move |d, x, y| u0 * if d == 0 { (k * x).sin() * (k * y).cos() } else { -(k * x).cos() * (k * y).sin() }),
-            Box::new(move |x, y| 2.0 * u0 * k * (k * x).sin() * (k * y).sin()),
-        ),
-        ("potential", Box::new(|d, x, y| if d == 0 { 3.0 * x + 2.0 * y } else { 2.0 * x - 3.0 * y }), Box::new(|_, _| 0.0)),
-    ];
-    for slope in [0.0, 0.5] {
-        for (name, u, w) in &flows {
-            let alpha = below(n, [h; 3], |x, _| 0.2434 + slope * (x - 0.32));
-            let mut size = nitrogen(n.map(|v| v as f64 * h), n, 1.0);
-            size.vof = size.vof.replace("\"model\"", "\"renewal\": \"smallEddy\", \"model\"");
-            let mut s = Solver::new(size.case(), Options::default()).unwrap();
-            s.set_fractions(&alpha).unwrap();
-            s.set_superheats([&vec![2.0; alpha.len()], &vec![0.0; alpha.len()]]).unwrap();
-            let d = Driven { s, n, h };
-            d.freeze(u);
-            d.s.launch("surfaceAge", [2, 6, 1], [32, 8, 1], &[]).unwrap();
-            let q = d.s.surface().unwrap();
-            // Compared as means over the surface: the eddies' vorticity has
-            // zeros, where a relative error says nothing.
-            let (mut got, mut want, mut most) = (0.0, 0.0, 0.0f64);
-            for j in 1..n[1] - 1 {
-                for i in 2..n[0] - 2 {
-                    let [area, bt, ..] = q[i + n[0] * j];
-                    if area <= 0.0 {
-                        continue;
-                    }
-                    // the first whole cell under it, as the kernel finds it
-                    let under = (1..4).find(|m| alpha[i + n[0] * (j - m)] >= 1.0 - 1e-6).unwrap();
-                    let (x, y) = ((i as f64 - 31.5) * h, ((j - under) as f64 - 23.5) * h);
-                    // the mean of |w|^2 over the edges with liquid all round
-                    let whole = |a: usize, b: usize| alpha[a + n[0] * b] >= 1.0 - 1e-6;
-                    let (mut w2, mut c) = (0.0, 0.0f64);
-                    for (se, so) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                        let (a, b) = (i + se, j - under + so);
-                        if whole(a, b) && whole(a - 1, b) && whole(a, b - 1) && whole(a - 1, b - 1) {
-                            w2 += w(x + (se as f64 - 0.5) * h, y + (so as f64 - 0.5) * h).powi(2);
-                            c += 1.0;
-                        }
-                    }
-                    let by_hand = if c > 0.0 { rate((w2 / c).sqrt()) } else { 0.0 };
-                    got += area * bt;
-                    want += area * by_hand;
-                    most = most.max(bt);
-                }
-            }
-            if *name == "potential" {
-                g.below(&format!("slope {slope}, {name}: largest b_t, 1/s, where a shear of 5 1/s has {:.2}", rate(5.0)), most, 1e-3);
-            } else {
-                g.below(&format!("slope {slope}, {name}: b_t against the value by hand ({want:.4e})"), (got / want - 1.0).abs(), 0.02);
-            }
-        }
-    }
-    g.judge(&[]);
-}
-
 /// Mass a level surface evaporates from t = 0 to `time` if its layer is `age`
 /// old at the start, kg/m2.
 fn aged(f: &Fluid, d: [f64; 2], age: f64, time: f64) -> f64 {
@@ -638,34 +642,6 @@ fn aged(f: &Fluid, d: [f64; 2], age: f64, time: f64) -> f64 {
             2.0 * f.kappa[i] * d[i] / f.latent * ((time + age).sqrt() - age.sqrt()) / (PI * a).sqrt()
         })
         .sum()
-}
-
-struct Fluid {
-    name: &'static str,
-    rho: [f64; 2],
-    mu: [f64; 2],
-    cp: [f64; 2],
-    kappa: [f64; 2],
-    t_sat: f64,
-    latent: f64,
-}
-
-/// Nitrogen, hydrogen and carbon dioxide: round values of the liquid and its
-/// vapour near 1 atm (carbon dioxide near 0.7 MPa).
-const FLUIDS: [Fluid; 3] = [
-    Fluid { name: "LN2", rho: RHO, mu: [1.6e-4, 5.4e-6], cp: CP, kappa: KAPPA, t_sat: T_SAT, latent: LATENT },
-    Fluid { name: "LH2", rho: [70.85, 1.338], mu: [1.32e-5, 1.1e-6], cp: [9700.0, 12000.0], kappa: [0.1035, 0.0169], t_sat: 20.3, latent: 4.46e5 },
-    Fluid { name: "LCO2", rho: [1155.0, 18.0], mu: [2.2e-4, 1.13e-5], cp: [1970.0, 950.0], kappa: [0.172, 0.0122], t_sat: 223.0, latent: 3.39e5 },
-];
-
-fn tank_of(f: &Fluid, size: [f64; 3], cells: [usize; 3], end: f64, more: &str) -> Tank {
-    Tank {
-        size, cells, end, two_d: cells[2] == 1, rho: f.rho, mu: f.mu,
-        phase: std::array::from_fn(|i| format!(r#", "cp": {}, "kappa": {}"#, f.cp[i], f.kappa[i])),
-        vof: format!(r#", "phaseChange": {{ "model": "InterfaceHeat", "TSat": {}, "latentHeat": {}{more} }}"#, f.t_sat, f.latent),
-        t: Some(f.t_sat),
-        ..Tank::default()
-    }
 }
 
 /// K4: a surface whose layer is 5 s old at the start, liquid and gas.
@@ -680,7 +656,7 @@ fn k4_a_layer_with_an_age() {
                 let half = (0.08 / h).ceil().max(6.0) as usize;
                 let n = [8, 2 * half, 1];
                 let size = n.map(|v| v as f64 * h);
-                let c = tank_of(f, size, n, time, r#", "initialAge": 5, "renewal": "smallEddy""#).case();
+                let c = tank_of(f, size, n, time, r#", "initialAge": 5, "renewal": "breaking""#).case();
                 let mut s = Solver::new(c, Options::default()).unwrap();
                 let a = below(n, [h; 3], |_, _| (half as f64 + 0.37) * h);
                 s.set_fractions(&a).unwrap();
@@ -696,91 +672,6 @@ fn k4_a_layer_with_an_age() {
     }
     // A gas layer of 8 mm on cells of 5: THEORY.md 9.7.
     g.judge(&["LN2 5 mm, gas 20 K from saturation: |mass / exact - 1|"]);
-}
-
-/// K1: a sealed tank whose surface breaks. The mass over that at rest, and
-/// what makes it: the surface, the renewal under it, and how much of the
-/// surface has no whole cell of liquid to sample.
-#[test]
-fn k1_a_surface_that_breaks() {
-    let mut g = Gate::new("K1");
-    let known = k1(&mut g, &[24, 48, 96]);
-    g.judge(&known.iter().map(String::as_str).collect::<Vec<_>>());
-}
-
-#[test]
-#[ignore = "recorded run: 144 cells too"]
-fn k1_on_a_finer_mesh() {
-    let mut g = Gate::new("K1");
-    k1(&mut g, &[24, 48, 96, 144]);
-}
-
-/// Gives back the rows, all of which are known to miss with the finest mesh.
-fn k1(g: &mut Gate, meshes: &[usize]) -> Vec<String> {
-    let mut rows = Vec::new();
-    for f in &FLUIDS[..2] {
-        for on in [true, false] {
-            let mut ratios = Vec::new();
-            for &nx in meshes {
-                let n = [nx, nx * 2 / 3, nx * 2 / 3];
-                let mut mass = [0.0; 2];
-                for (m, mass) in mass.iter_mut().enumerate() {
-                    let mut t = tank_of(f, [1.2, 0.8, 0.8], n, 8.0, "");
-                    if m == 1 {
-                        t.vof += r#", "motion": { "centre": [0.6, 0, 0.4], "rampTime": 1, "translation": { "z": [ { "amplitude": 0.03, "period": 1.1 } ] },
-                            "rotation": { "z": [ { "amplitude": 4, "period": 1.403 } ] } }"#;
-                    }
-                    let mut s = Solver::new(with_renewal(t.case(), on), Options::default()).unwrap();
-                    let a = below(n, [1.2 / nx as f64; 3], |_, _| 0.4);
-                    s.set_fractions(&a).unwrap();
-                    s.set_superheats([&vec![HOT as f32; a.len()], &vec![0.0; a.len()]]).unwrap();
-                    if m == 0 {
-                        *mass = s.run_to(8.0, &mut |_| Ok(())).unwrap().evaporated;
-                        continue;
-                    }
-                    let (mut area, mut inverse, mut eps, mut bare, mut wet) = (0.0, 0.0, 0.0, 0.0, 0.0);
-                    let nu = f.mu[0] / f.rho[0];
-                    for i in 1..=16 {
-                        let c = s.run_to(0.5 * i as f64, &mut |_| Ok(())).unwrap();
-                        *mass = c.evaporated;
-                        if i < 8 {
-                            continue;
-                        }
-                        inverse += c.age.powf(-0.5) * c.area;
-                        for q in s.surface().unwrap() {
-                            let [a, bt, _, _, sampled] = q;
-                            area += a;
-                            if sampled > 0.0 { // eps^(1/4), as it enters the flux
-                                eps += a * ((bt / (0.08 * PI)).powi(2) * nu).powf(0.25);
-                                wet += a;
-                            } else {
-                                bare += a;
-                            }
-                        }
-                    }
-                    let flat = 9.0 * nx as f64 / 1.2 * (n[0] * n[2]) as f64;
-                    g.note(&format!(
-                        "{} {nx} cells, {}, from 4 to 8 s: area {:.3} of the flat one, age {:.4} s, eps {:.2e} m2/s3 under the surface, {:.0} % of the surface without liquid to sample",
-                        f.name, if on { "smallEddy" } else { "none" }, area / flat, (area / inverse).powi(2), (eps / f64::max(wet, 1e-30)).powi(4), 100.0 * bare / area
-                    ));
-                }
-                g.note(&format!("{} {nx} cells, {}: sloshing over rest {:.3}", f.name, if on { "smallEddy" } else { "none" }, mass[1] / mass[0]));
-                ratios.push(mass[1] / mass[0]);
-            }
-            if on {
-                for (r, m) in ratios.windows(2).zip(meshes.windows(2)) {
-                    let what = format!("{}: {} against {} cells", f.name, m[0], m[1]);
-                    g.below(&what, (r[1] / r[0] - 1.0).abs(), 0.25);
-                    rows.push(what);
-                }
-                let (lo, hi) = ratios.iter().fold((f64::MAX, 0.0f64), |m, r| (m.0.min(*r), m.1.max(*r)));
-                let what = format!("{}: all meshes", f.name);
-                g.below(&what, hi / lo - 1.0, 0.40);
-                rows.push(what);
-            }
-        }
-    }
-    rows
 }
 
 /// A sealed tank at rest on small cells, where a step evaporates less than the
@@ -813,9 +704,9 @@ fn a_sealed_tank_at_rest_stays_at_rest() {
     g.judge(&[]);
 }
 
-/// H1 again with the renewal by small eddies: at rest there are none.
+/// H1 again with the renewal by breaking: at rest there is none.
 #[test]
-fn k4_no_eddies_at_rest() {
+fn k4_nothing_breaks_at_rest() {
     let mut g = Gate::new("K4");
     for (deg, mm) in [(0.0f64, 50), (0.0, 10), (10.0, 20), (30.0, 10)] {
         let h = 1e-3 * mm as f64;
@@ -825,8 +716,8 @@ fn k4_no_eddies_at_rest() {
         let a = below(n, [h; 3], |x, _| 0.49 * size[1] + s * (x - 0.5 * size[0]));
         let [on, off] = [true, false].map(|on| go(with_renewal(t.case(), on), Options::default(), &a, HOT).last().evaporated);
         let exact = half_space(2.6) * size[0] * size[2] / deg.to_radians().cos();
-        g.note(&format!("{deg} degrees, {mm} mm: smallEddy over none {:.5}", on / off));
-        g.below(&format!("{deg} degrees, {mm} mm, smallEddy: |mass / half space - 1|"), (on / exact - 1.0).abs(), if deg > 0.0 { 0.03 } else { 0.02 });
+        g.note(&format!("{deg} degrees, {mm} mm: breaking over none {:.5}", on / off));
+        g.below(&format!("{deg} degrees, {mm} mm, breaking: |mass / half space - 1|"), (on / exact - 1.0).abs(), if deg > 0.0 { 0.03 } else { 0.02 });
     }
     g.judge(&[]);
 }

@@ -22,7 +22,11 @@ pub const HEADER: &str = "t,tx,ty,tz,rx,ry,rz,geffx,geffy,geffz,liquidVolume,cx,
 /// whole surface would pass the heat it passes, (sum A / sum A tau^-1/2)^2. The
 /// area's mean would be ruled by still places that pass next to none.
 /// `liquidMassRate` is the liquid's own change: below 0 it evaporates.
-pub const HEAT_HEADER: &str = ",liquidMassRate,evaporatedMass,liquidHeat,vapourHeat,interfaceAreaLinks,meanHTC,borPerDay,meanLayerAge";
+/// Then (THEORY.md 9.4) what the liquid loses of its mechanical energy and how
+/// much of that is breaking, W/kg, means over a natural period; and the
+/// velocity at which the liquid renews its surface, `q / (rho cp dT)` over the
+/// area at rest, m/s, dT the mean superheat of the liquid.
+pub const HEAT_HEADER: &str = ",liquidMassRate,evaporatedMass,liquidHeat,vapourHeat,interfaceAreaLinks,meanHTC,borPerDay,meanLayerAge,energyLoss,breakingLoss,renewalVelocity";
 
 /// The figures of phase change in a row, SI: rates over the step, masses since
 /// the start.
@@ -51,6 +55,16 @@ pub struct HeatRow {
     /// What the flow's rounding and the pressure's residual made of liquid,
     /// taken back at the surface so far: m3, and J of the liquid's heat.
     pub mended: [f64; 2],
+    /// Mechanical energy the liquid loses and the part that is breaking, W/kg,
+    /// means over a natural period.
+    pub loss: f64,
+    pub breaking: f64,
+    /// All it lost since the start, J/kg.
+    pub lost: f64,
+    /// How long the surface has been breaking, s.
+    pub broke: f64,
+    /// `None` without a superheat or a surface at rest.
+    pub renewal: Option<f64>,
 }
 
 /// `None` in a case without phase change. `liquid0` is the volume the run
@@ -63,6 +77,7 @@ pub fn heat_columns(case: &Case, r: &Row, liquid0: f64) -> Option<HeatRow> {
     let per = |v: f64| if dt > 0.0 { v / dt } else { 0.0 };
     let (rate, area, mean) = (per(r.v[26] * kg), r.v[29] * cell, r.v[30]);
     let liquid_heat = per(r.v[27] * cap[0]);
+    let (_, still) = case.still(liquid0);
     Some(HeatRow {
         liquid_mass_rate: -rate,
         evaporated: r.v[25] * kg,
@@ -78,6 +93,11 @@ pub fn heat_columns(case: &Case, r: &Row, liquid0: f64) -> Option<HeatRow> {
         warmest: r.v[35],
         content: std::array::from_fn(|i| r.v[36 + i] * cap[i]),
         mended: [r.v[38] * cell, r.v[39] * cap[0]],
+        loss: r.v[40],
+        breaking: r.v[41],
+        lost: r.v[42],
+        broke: r.v[43],
+        renewal: (mean.abs() >= 1e-6 && still > 0.0).then(|| per(r.v[27]) / (still * mean)),
     })
 }
 
@@ -118,9 +138,10 @@ impl History {
         }
         if let Some(q) = heat {
             let htc = q.htc.map(|v| format!("{v:e}")).unwrap_or_default();
+            let k = q.renewal.map(|v| format!("{v:e}")).unwrap_or_default();
             line.push_str(&format!(
-                ",{:e},{:e},{:e},{:e},{:e},{htc},{:e},{:e}",
-                q.liquid_mass_rate, q.evaporated, q.liquid_heat, q.vapour_heat, q.area, q.bor, q.age
+                ",{:e},{:e},{:e},{:e},{:e},{htc},{:e},{:e},{:e},{:e},{k}",
+                q.liquid_mass_rate, q.evaporated, q.liquid_heat, q.vapour_heat, q.area, q.bor, q.age, q.loss, q.breaking
             ));
         }
         line.push('\n');

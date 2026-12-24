@@ -48,7 +48,7 @@ pub struct Heat {
     pub latent: f64,
     /// Age of the surface's thermal layer at the start, s.
     pub initial_age: f64,
-    /// Do the eddies below the cell renew the surface (THEORY.md 9.4)?
+    /// Does the breaking of the surface renew it (THEORY.md 9.4)?
     pub renewal: bool,
     /// `initial.T`, where no region states another.
     pub start: f64,
@@ -318,12 +318,17 @@ impl Case {
                 let Some(start) = start else {
                     return fail("vof.phaseChange (model InterfaceHeat): needs the temperature the case starts from, initial.T");
                 };
-                if renewal && mu[0] == 0.0 {
-                    return fail("vof.phaseChange.renewal: \"smallEddy\" needs a viscosity of the liquid; or state \"none\"");
+                let able = mu[0] > 0.0 && gravity != [0.0; 3];
+                if renewal == Some(true) && !able {
+                    return fail("vof.phaseChange.renewal: \"breaking\" needs gravity and a viscosity of the liquid; or state \"none\"");
                 }
                 if regions.iter().filter_map(|r| r.t).chain([start]).any(|t| !(t.is_finite() && t > 0.0)) {
                     return fail("initial.T: a temperature is above zero, K");
                 }
+                if renewal.is_none() && !able {
+                    notes.push("vof.phaseChange.renewal is \"none\" here: \"breaking\", the default, needs gravity and a viscosity of the liquid".to_string());
+                }
+                let renewal = renewal.unwrap_or(able);
                 notes.push(
                     "the vapour that evaporation makes is not put into the flow: a tank with walls all round is held at constant \
                      pressure and its vapour drawn off (the largest speed this leaves out is printed at the end)"
@@ -361,6 +366,25 @@ impl Case {
 
     pub fn two_d(&self) -> bool {
         self.sides[4] == Side::Empty
+    }
+
+    /// The first natural frequency of `volume` m3 of liquid at rest, along the
+    /// longest horizontal side, 1/s, and its surface, 1/m of a cell. 0 without
+    /// gravity, liquid or gas.
+    pub fn still(&self, volume: f64) -> (f64, f64) {
+        let size: [f64; 3] = std::array::from_fn(|d| self.max[d] - self.min[d]);
+        let g = self.gravity.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let up = (0..3).fold(0, |m, d| if self.gravity[d].abs() > self.gravity[m].abs() { d } else { m });
+        let level = (0..3).filter(|d| *d != up && !(*d == 2 && self.two_d()));
+        let (long, whole) = (level.fold(0.0, |m, d| size[d].max(m)), size.iter().product::<f64>());
+        let depth = volume / (whole / size[up]);
+        if !(g > 0.0 && depth > 0.0 && depth < size[up]) {
+            return (0.0, 0.0);
+        }
+        let k = std::f64::consts::PI / long;
+        // a level surface across a box that stands aslant
+        let area = whole / size[up] * g / self.gravity[up].abs();
+        ((g * k * (k * depth).tanh()).sqrt(), area / self.spacing().iter().product::<f64>())
     }
 
     /// Another mesh for the same box.
@@ -458,9 +482,12 @@ impl Case {
     }
 }
 
+/// `TSat`, the latent heat, the layer's age at the start, and the renewal if stated.
+type Change = (f64, f64, f64, Option<bool>);
+
 /// `vof.phaseChange` as `ofgpu-vof` spells it: saturation temperature, latent
 /// heat, and the layer's age at the start.
-fn read_change(vof: &Block) -> Result<Option<(f64, f64, f64, bool)>> {
+fn read_change(vof: &Block) -> Result<Option<Change>> {
     if !vof.map.contains_key("phaseChange") {
         return Ok(None);
     }
@@ -488,9 +515,10 @@ fn read_change(vof: &Block) -> Result<Option<(f64, f64, f64, bool)>> {
         return fail(format!("vof.phaseChange.initialAge: {age}; an age is not negative, s"));
     }
     let renewal = match b.get::<String>("renewal")?.as_deref() {
-        Some("smallEddy") => true,
-        None | Some("none") => false,
-        Some(r) => return fail(format!("vof.phaseChange.renewal: \"{r}\"; ofgpu-ultrafast knows \"smallEddy\" and \"none\"")),
+        None => None,
+        Some("breaking") => Some(true),
+        Some("none") => Some(false),
+        Some(r) => return fail(format!("vof.phaseChange.renewal: \"{r}\"; ofgpu-ultrafast knows \"breaking\" and \"none\"")),
     };
     Ok(Some((b.above_zero("TSat")?, b.above_zero("latentHeat")?, age, renewal)))
 }

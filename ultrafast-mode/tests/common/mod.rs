@@ -104,6 +104,9 @@ pub fn run(case: Case, o: Options, alpha: Option<&[f32]>) -> Run {
     let mut s = Solver::new(case, o).expect("the solver starts");
     if let Some(a) = alpha {
         s.set_fractions(a).expect("the fractions");
+        if s.case.heat.is_some() {
+            s.set_superheats([&vec![HOT as f32; a.len()], &vec![0.0; a.len()]]).expect("the temperatures");
+        }
     }
     let case = s.case.clone();
     let first = s.initial_row().expect("the first row");
@@ -250,4 +253,48 @@ fn column_tank(scale: usize, end: f64) -> Tank {
             .into(),
         ..Tank::default()
     }
+}
+
+/// Nitrogen at 1 atm (rust/tests/vof_interface_heat.rs): cp, kappa, and the
+/// latent heat.
+pub const CP: [f64; 2] = [2041.0, 1124.0];
+pub const KAPPA: [f64; 2] = [0.146, 0.0075];
+pub const RHO: [f64; 2] = [806.1, 4.612];
+pub const LATENT: f64 = 1.992e5;
+pub const T_SAT: f64 = 77.355;
+pub const HOT: f64 = 2.0;
+
+
+pub struct Fluid {
+    pub name: &'static str,
+    pub rho: [f64; 2],
+    pub mu: [f64; 2],
+    pub cp: [f64; 2],
+    pub kappa: [f64; 2],
+    pub t_sat: f64,
+    pub latent: f64,
+}
+
+/// Nitrogen, hydrogen and carbon dioxide: round values of the liquid and its
+/// vapour near 1 atm (carbon dioxide near 0.7 MPa).
+pub const FLUIDS: [Fluid; 3] = [
+    Fluid { name: "LN2", rho: RHO, mu: [1.6e-4, 5.4e-6], cp: CP, kappa: KAPPA, t_sat: T_SAT, latent: LATENT },
+    Fluid { name: "LH2", rho: [70.85, 1.338], mu: [1.32e-5, 1.1e-6], cp: [9700.0, 12000.0], kappa: [0.1035, 0.0169], t_sat: 20.3, latent: 4.46e5 },
+    Fluid { name: "LCO2", rho: [1155.0, 18.0], mu: [2.2e-4, 1.13e-5], cp: [1970.0, 950.0], kappa: [0.172, 0.0122], t_sat: 223.0, latent: 3.39e5 },
+];
+
+
+pub fn tank_of(f: &Fluid, size: [f64; 3], cells: [usize; 3], end: f64, more: &str) -> Tank {
+    Tank {
+        size, cells, end, two_d: cells[2] == 1, rho: f.rho, mu: f.mu,
+        phase: std::array::from_fn(|i| format!(r#", "cp": {}, "kappa": {}"#, f.cp[i], f.kappa[i])),
+        vof: format!(r#", "phaseChange": {{ "model": "InterfaceHeat", "TSat": {}, "latentHeat": {}{more} }}"#, f.t_sat, f.latent),
+        t: Some(f.t_sat),
+        ..Tank::default()
+    }
+}
+
+pub fn with_renewal(mut c: Case, on: bool) -> Case {
+    c.heat.as_mut().expect("a case with phase change").renewal = on;
+    c
 }

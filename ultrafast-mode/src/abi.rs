@@ -121,13 +121,27 @@ pub struct Ctl {
     pub mended_heat: [f64; 2],
     pub owed: i64,
     pub side: [i64; 2],
+    pub energy: i64,
+    pub power: [i64; 2],
+    pub kinetic: f64,
+    pub half_work: f64,
+    pub kinetic_mean: f64,
+    pub loss_mean: f64,
+    pub breaking: f64,
+    pub lost: f64,
+    pub broke: f64,
+    pub depth: f64,
+    pub too_old: f32,
+    pub spare: f32,
+    pub b_break: f32,
+    pub exchange: f32,
 }
 
 /// See `writeRow` in cuda/uf.cu for the columns.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Row {
-    pub v: [f64; 40],
+    pub v: [f64; 44],
 }
 
 #[repr(C)]
@@ -181,6 +195,8 @@ pub struct Globals {
     pub heat: i32,
     pub sealed: i32,
     pub renew: f32,
+    pub w1: f64,
+    pub still: f64,
     pub kd: [f32; 2],
     pub vol: [f32; 2],
     pub tbc: [i32; 6],
