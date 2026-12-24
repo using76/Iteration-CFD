@@ -2015,9 +2015,12 @@ impl<'m> Vof<'m> {
         }
         if self.energy.is_some() {
             self.update_energy_properties(gpu, None)?;
-            let Self { fldk, energy, .. } = self;
+            let Self { fvk, fldk, energy, phase_change, alpha, ctrl, eps_n, .. } = self;
             let e = energy.as_mut().expect("checked above");
             field_ops::copy_field(gpu, fldk, &mut e.rho_cp0, &e.rho_cp.f, m.n_cells)?;
+            if let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) {
+                h.begin_step(gpu, fvk, fldk, m, &e.t, alpha, ctrl.grad_alpha, *eps_n)?;
+            }
             self.copy_temperature_to_marangoni(gpu)?;
         }
 
@@ -4353,7 +4356,7 @@ impl<'m> Vof<'m> {
         let m = self.m;
         let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
         let first = self.steps_taken == 0;
-        let Self { fldk, u, alpha, rho, rho0, rho_phi, energy, bdf2, phi, phi_n1, phase_change, .. } = self;
+        let Self { fvk, fldk, u, alpha, rho, rho0, rho_phi, energy, bdf2, phi, phi_n1, phase_change, ctrl, eps_n, .. } = self;
         match bdf2.as_mut() {
             None => {
                 field_ops::store_old_time_vector(gpu, fldk, u)?;
@@ -4363,9 +4366,9 @@ impl<'m> Vof<'m> {
                 if let Some(e) = energy.as_mut() {
                     field_ops::store_old_time(gpu, fldk, &mut e.t)?;
                     field_ops::copy_field(gpu, fldk, &mut e.rho_cp0, &e.rho_cp.f, n)?;
-                }
-                if let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) {
-                    h.begin_step(gpu, fldk, n)?;
+                    if let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) {
+                        h.begin_step(gpu, fvk, fldk, m, &e.t, alpha, ctrl.grad_alpha, *eps_n)?;
+                    }
                 }
             }
             Some(b) => {
@@ -4596,6 +4599,21 @@ impl<'m> Vof<'m> {
             return Err(Error::Config(format!("Vof::enable_phase_change: {}", phase_change_energy_refusal(&model))));
         }
         let thermal = self.energy.as_ref().map(|e| &e.th);
+        // SPEC-LIT 20.16: each phase's temperature is carried by the model's
+        // own limited profile, so another scheme would be read and not used.
+        if let (PhaseChangeModel::InterfaceHeat { .. }, Some(th)) = (&model, thermal) {
+            if th.div_scheme != fv::DivScheme::Upwind {
+                crate::io::contract::unsupported_note(
+                    "divSchemes/div(rhoPhi,T) (else div(phi,T), else default)",
+                    &th.div_scheme.describe(),
+                    &["Gauss upwind"],
+                    "phaseChangeModel InterfaceHeat carries each phase's temperature by its own limited scheme, \
+                     whose implicit part is upwind (SPEC-LIT 20.16)",
+                    "that scheme",
+                    (),
+                )?;
+            }
+        }
         self.phase_change = Some(VofPhaseChange::new(gpu, self.m, model, &self.props, thermal)?);
         Ok(())
     }
@@ -4633,9 +4651,10 @@ impl<'m> Vof<'m> {
         h.measure(gpu, solk, ws, m, &alpha.f, liquid).map(Some)
     }
 
-    /// `T - T_sat` of the cells as the last energy solve left it (SPEC-LIT
-    /// 20.16), with the digits `T` rounds away.
-    pub fn superheat(&self) -> Option<&DevBuf<Scalar>> {
+    /// `T - T_sat` of the liquid and of the gas as the last energy solve left
+    /// them (SPEC-LIT 20.16), with the digits `T` rounds away. A cell without
+    /// the phase has no such temperature; its entry says nothing.
+    pub fn superheat(&self) -> Option<&[DevBuf<Scalar>; 2]> {
         self.phase_change.as_ref()?.heat.as_ref().map(InterfaceHeat::superheat)
     }
 
@@ -4894,28 +4913,17 @@ impl<'m> Vof<'m> {
             None => None,
         };
 
+        // SPEC-LIT 20.16: InterfaceHeat has a temperature for each phase.
+        if self.phase_change.as_ref().is_some_and(|pc| pc.heat.is_some()) {
+            let perf = self.solve_phase_energies(gpu, dt, nut)?;
+            self.copy_temperature_to_marangoni(gpu)?;
+            return Ok(perf);
+        }
+
         let perf = {
-            let Self { fvk, fldk, lduk, solk, energy, phase_change, bdf2, alpha, ctrl, eps_n, .. } = self;
+            let Self { fvk, fldk, lduk, solk, energy, phase_change, bdf2, .. } = self;
             let e = energy.as_mut().expect("checked above");
             let th = e.th;
-            // SPEC-LIT 20.16: the links take the crossing faces out of the
-            // conduction and the convection below, which are then written for
-            // T - T_sat.
-            if let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) {
-                h.shift(gpu, m, &mut e.t)?;
-                h.link(
-                    gpu,
-                    fvk,
-                    m,
-                    alpha,
-                    ctrl.grad_alpha,
-                    *eps_n,
-                    &e.t.f,
-                    nut.map(|n| &n.f),
-                    &mut e.kth_mag_sf,
-                    &mut e.rho_cp_phi,
-                )?;
-            }
             let (flux, b2) = match bdf2.as_ref() {
                 Some(b) => {
                     let be = b.energy.as_ref().expect("enable_energy allocates the backward energy levels");
@@ -4965,17 +4973,8 @@ impl<'m> Vof<'m> {
             if let Some(pc) = phase_change.as_ref().filter(|pc| matches!(pc.model, PhaseChangeModel::Lee { .. })) {
                 fv::fvm_su(gpu, fvk, &mut e.a, m, &pc.mdot, pc.latent)?;
             }
-            // SPEC-LIT 20.16: the links' rows.
-            let mut heat = phase_change.as_mut().and_then(|pc| pc.heat.as_mut());
-            if let Some(h) = heat.as_mut() {
-                h.rows(gpu, m, &mut e.a)?;
-            }
             ldu_ops::add_boundary_contributions(gpu, lduk, &mut e.a, m)?;
             let perf = solver::solve(gpu, solk, &mut e.t.f, &e.a, m, &mut e.ws, &th.t_solver)?;
-            if let Some(h) = heat.as_mut() {
-                h.unshift(gpu, m, &mut e.t)?;
-                h.find(gpu, m, dt)?;
-            }
             field_ops::correct_boundary_conditions(gpu, fldk, &mut e.t, m)?;
             perf
         };
@@ -4983,6 +4982,68 @@ impl<'m> Vof<'m> {
         // 7.
         self.copy_temperature_to_marangoni(gpu)?;
         Ok(perf)
+    }
+
+    /// SPEC-LIT 20.16: `T - T_sat` of the liquid, then of the gas, each on the
+    /// cells that hold it, carried by its own flux and conducted to the
+    /// interface; then the mixture's `T` and the mass the heat found makes. `T`
+    /// lends each phase its boundary conditions, its schemes and its solver.
+    /// The performance returned is the worse of the two solves.
+    fn solve_phase_energies(&mut self, gpu: &Gpu, dt: Scalar, nut: Option<&GpuScalarField>) -> Result<SolverPerformance> {
+        let m = self.m;
+        let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
+        let Self { vk, fvk, fldk, lduk, solk, energy, phase_change, alpha, phi, alpha_phi_sum, ctrl, eps_n, .. } = self;
+        let e = energy.as_mut().expect("InterfaceHeat needs the energy equation");
+        let VofPhaseChange { heat, mdot, .. } = phase_change.as_mut().expect("the caller checked");
+        let h = heat.as_mut().expect("the caller checked");
+        let (th, rc) = (e.th, [e.rc1, e.rc2]);
+
+        h.link(gpu, fvk, m, alpha, ctrl.grad_alpha, *eps_n, nut.map(|n| &n.f))?;
+        let [liquid, gas] = &mut h.rc;
+        launch_mixture(gpu, &vk.mixture, liquid, gas, &alpha.f, rc[0], 0.0, 0.0, rc[1], n)?;
+        let [liquid, gas] = &mut h.rc0;
+        launch_mixture(gpu, &vk.mixture, liquid, gas, &alpha.f0, rc[0], 0.0, 0.0, rc[1], n)?;
+        h.shift_boundary(gpu, m, &e.t)?;
+        std::mem::swap(&mut h.th_ref, &mut e.t.ref_value);
+
+        let mut worst: Option<SolverPerformance> = None;
+        for k in 0..2 {
+            // rho_k cp_k times alpha_phi, or phi - alpha_phi.
+            let of = |phase: usize| if phase == k { rc[k] } else { 0.0 };
+            launch_rho_phi(gpu, &vk.rho_phi, &mut h.flux.f, &phi.f, &alpha_phi_sum.f, of(0), of(1), nif)?;
+            launch_rho_phi(gpu, &vk.rho_phi, &mut h.flux.bf, &phi.bf, &alpha_phi_sum.bf, of(0), of(1), nbf)?;
+            h.phase_faces(gpu, m, k, alpha, mdot, nut, dt, rc[k])?;
+
+            std::mem::swap(&mut h.th[k], &mut e.t.f);
+            field_ops::correct_boundary_conditions(gpu, fldk, &mut e.t, m)?;
+            fv::div_scheme_weights(gpu, fvk, Some(&mut e.w), Some(&mut e.bw), fv::DivScheme::Upwind, &h.flux, &e.t, None, m)?;
+            e.a.zero(gpu)?;
+            fv::fvm_ddt_euler(gpu, fvk, &mut e.a, m, Some(&h.rc[k]), Some(&h.rc0[k]), &h.th0[k], 1.0 / dt, 1.0)?;
+            fv::fvm_div_gauss(gpu, fvk, &mut e.a, m, &h.flux, &e.w, &e.bw, &e.t, 1.0)?;
+            fv::fvm_laplacian(gpu, fvk, &mut e.a, m, &h.k_mag_sf.f, &h.k_mag_sf.bf, &e.t, -1.0)?;
+            if th.sn_grad.applies() {
+                fv::fvc_grad_scalar_scheme(gpu, fvk, &mut e.grad_t, &e.t, m, th.grad_t)?;
+                let (f, bf) = (&h.k_mag_sf.f, &h.k_mag_sf.bf);
+                fv::fvm_laplacian_non_orth_correction(gpu, fvk, &mut e.a, m, f, bf, &e.t, &e.grad_t, th.sn_grad, -1.0)?;
+            }
+            fv::fvm_laplacian(gpu, fvk, &mut e.a, m, &h.tie.f, &h.tie.bf, &e.t, -1.0)?;
+            ldu_ops::add_boundary_contributions(gpu, lduk, &mut e.a, m)?;
+            h.rows(gpu, m, k, &alpha.f, mdot, &mut e.a, rc[k] / dt)?;
+            let p = solver::solve(gpu, solk, &mut e.t.f, &e.a, m, &mut e.ws, &th.t_solver)?;
+            std::mem::swap(&mut h.th[k], &mut e.t.f);
+            worst = Some(worst.map_or(p, |w| SolverPerformance {
+                initial_residual: w.initial_residual.max(p.initial_residual),
+                final_residual: w.final_residual.max(p.final_residual),
+                n_iterations: w.n_iterations.max(p.n_iterations),
+                converged: w.converged && p.converged,
+            }));
+        }
+
+        std::mem::swap(&mut h.th_ref, &mut e.t.ref_value);
+        h.find(gpu, m, &alpha.f, dt)?;
+        h.write(gpu, m, &mut e.t)?;
+        field_ops::correct_boundary_conditions(gpu, fldk, &mut e.t, m)?;
+        Ok(worst.expect("two solves"))
     }
 
     /// SPEC-LIT 20.7, steps 1-4 of a solve: `rho_cp` and `kth` from the

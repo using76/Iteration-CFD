@@ -18,15 +18,19 @@
       the Schrage flux
   No GPL-licensed source was consulted.
 
-  Temperatures are measured from T_sat: th = T - T_sat. Masses are kg, + for
-  evaporation. Gather only: a face reads its two cells, a cell sums over its
-  own faces in the mesh's fixed CSR order. No atomic, no reduction. Loaded by
-  Vof::enable_phase_change for InterfaceHeat alone.
+  Each phase has its own temperature, measured from T_sat: th[0] of the liquid
+  and th[1] of the gas, on every cell that holds the phase (SLO-02b). A cell is
+  a majority cell of the phase whose fraction is the larger, the liquid at
+  1/2. Masses are kg, + for evaporation. Gather only: a face reads its two
+  cells, a cell sums over its own faces in the mesh's fixed CSR order. No
+  atomic, no reduction. Loaded by Vof::enable_phase_change for InterfaceHeat
+  alone.
 
   The links of a face (one array each on the internal and the boundary faces;
   for a boundary face P is its cell and N the couple's other one):
       side      1: P is liquid; -1: N is; 0: the interface does not cross
-      aP, aN    W/K to the interface from P and from N
+      s         where the interface cuts the line from P to N, in [0, 1]
+      aP, aN    W/K to the interface from P and from N, each from its own phase
       across    W/K from P to N past it (0 with kinetics none)
       area      |Sf| |n . e|, m^2
       ref       the temperature the kinetics pull T_G to, from T_sat, K
@@ -77,10 +81,12 @@ OFGPU_DEV void ihCrossing
     n = mkvec(r*d.x, r*d.y, r*d.z);
 }
 
-struct IhLink { oflabel side; ofscalar aP, aN, across, area, ref; };
+struct IhLink { oflabel side; ofscalar s, aP, aN, across, area, ref; };
 
-//- The conductances of one crossing face. hi is Tanasawa's h_i; for
-//  Schrage flux = L K p_ref/sqrt(T_sat) and B = L M/R (20.16g).
+//- The conductances of one crossing face (20.16a): a majority cell and what
+//  lies past the face are one volume, whose mean stands (s + 1/2)/2 |d| from
+//  the surface. hi is Tanasawa's h_i; for Schrage flux = L K p_ref/sqrt(T_sat)
+//  and B = L M/R (20.16i).
 OFGPU_DEV IhLink ihLink
 (
     ofscalar alP, ofscalar alN,
@@ -91,7 +97,7 @@ OFGPU_DEV IhLink ihLink
 )
 {
     IhLink l;
-    l.side = 0; l.aP = 0; l.aN = 0; l.across = 0; l.area = 0; l.ref = 0;
+    l.side = 0; l.s = 0; l.aP = 0; l.aN = 0; l.across = 0; l.area = 0; l.ref = 0;
     const bool liqP = alP >= (ofscalar)0.5;
     if (liqP == (alN >= (ofscalar)0.5)) return l;
 
@@ -99,11 +105,12 @@ OFGPU_DEV IhLink ihLink
     ofscalar s;
     ofvec3 n;
     ihCrossing(s, n, alP, alN, nP, dP, nN, dN, d, magD, atFace);
-    const ofscalar least = (ofscalar)1e-3;
-    const ofscalar gP = kP*magS/(ofmax_(s, least)*magD);
-    const ofscalar gN = kN*magS/(ofmax_((ofscalar)1 - s, least)*magD);
+    const ofscalar half = (ofscalar)0.5;
+    const ofscalar gP = kP*magS/(half*(s + half)*magD);
+    const ofscalar gN = kN*magS/(half*((ofscalar)1 - s + half)*magD);
 
     l.side = liqP ? 1 : -1;
+    l.s = s;
     l.area = ihAbs(dot3(n, S));
     if (kinetics == IH_NONE) { l.aP = gP; l.aN = gN; return l; }
 
@@ -150,31 +157,37 @@ OFGPU_DEV ofscalar ihConductivity
     return useNut ? k + (liq ? t1 : t2)*nut[c] : k;
 }
 
+//- T - T_sat of the phase cell c is a majority cell of.
+OFGPU_DEV ofscalar ihOwn
+(
+    const ofscalar* __restrict__ alpha, const ofscalar* __restrict__ thL, const ofscalar* __restrict__ thG, oflabel c
+)
+{
+    return alpha[c] >= (ofscalar)0.5 ? thL[c] : thG[c];
+}
+
 
 // ==========================================================================
-//  (20.16b), (20.16c) - the links, and what they take out of the energy
-//  equation's own coefficients: the face's laplacian coefficient becomes
-//  `across`, and its heat-capacity flux, which carries T_sat, th = 0, is 0
+//  (20.16a), (20.16b) - the links
 // ==========================================================================
 extern "C" __global__ void vofIhLinks
 (
     oflabel* __restrict__ side,
+    ofscalar* __restrict__ s,
     ofscalar* __restrict__ aP,
     ofscalar* __restrict__ aN,
     ofscalar* __restrict__ across,
     ofscalar* __restrict__ area,
     ofscalar* __restrict__ ref,
-    ofscalar* __restrict__ kMagSf,
-    ofscalar* __restrict__ rhoCpPhi,
     const ofscalar* __restrict__ alpha,
-    const ofscalar* __restrict__ th,
+    const ofscalar* __restrict__ thL,
+    const ofscalar* __restrict__ thG,
     const ofvec3* __restrict__ normal,
     const ofscalar* __restrict__ dist,
     const ofscalar* __restrict__ nut,
     const ofvec3* __restrict__ C,
     const ofvec3* __restrict__ Sf,
     const ofscalar* __restrict__ weights,
-    const ofscalar* __restrict__ deltaCoeffs,
     const oflabel* __restrict__ owner,
     const oflabel* __restrict__ neighbour,
     ofscalar k1, ofscalar k2, ofscalar t1, ofscalar t2,
@@ -194,28 +207,25 @@ extern "C" __global__ void vofIhLinks
         mkvec(y.x - x.x, y.y - x.y, y.z - x.z), Sf[f], (ofscalar)1 - weights[f],
         ihConductivity(alpha[P], k1, k2, t1, t2, nut, P, useNut),
         ihConductivity(alpha[N], k1, k2, t1, t2, nut, N, useNut),
-        th[P], th[N], kinetics, hi, flux, B, Tsat
+        ihOwn(alpha, thL, thG, P), ihOwn(alpha, thL, thG, N), kinetics, hi, flux, B, Tsat
     );
-    side[f] = l.side;
+    side[f] = l.side; s[f] = l.s;
     aP[f] = l.aP; aN[f] = l.aN; across[f] = l.across; area[f] = l.area; ref[f] = l.ref;
-    if (l.side == 0) return;
-    kMagSf[f] = l.across/deltaCoeffs[f];
-    rhoCpPhi[f] = 0;
 }
 
 //- The same through a couple. Every other boundary face has no link.
 extern "C" __global__ void vofIhLinksBoundary
 (
     oflabel* __restrict__ side,
+    ofscalar* __restrict__ s,
     ofscalar* __restrict__ aP,
     ofscalar* __restrict__ aN,
     ofscalar* __restrict__ across,
     ofscalar* __restrict__ area,
     ofscalar* __restrict__ ref,
-    ofscalar* __restrict__ kMagSf,
-    ofscalar* __restrict__ rhoCpPhi,
     const ofscalar* __restrict__ alpha,
-    const ofscalar* __restrict__ th,
+    const ofscalar* __restrict__ thL,
+    const ofscalar* __restrict__ thG,
     const ofvec3* __restrict__ normal,
     const ofscalar* __restrict__ dist,
     const ofscalar* __restrict__ nut,
@@ -223,7 +233,6 @@ extern "C" __global__ void vofIhLinksBoundary
     const ofvec3* __restrict__ bSf,
     const ofvec3* __restrict__ bCf,
     const ofscalar* __restrict__ bWeights,
-    const ofscalar* __restrict__ bDeltaCoeffs,
     const oflabel* __restrict__ bFaceCells,
     const oflabel* __restrict__ bNbrCell,
     const oflabel* __restrict__ bNbrFace,
@@ -236,7 +245,7 @@ extern "C" __global__ void vofIhLinksBoundary
     const oflabel i = OFGPU_TID;
     if (i >= n) return;
 
-    side[i] = 0;
+    side[i] = 0; s[i] = 0;
     aP[i] = 0; aN[i] = 0; across[i] = 0; area[i] = 0; ref[i] = 0;
     const oflabel P = bFaceCells[i], N = bNbrCell[i], j = bNbrFace[i];
     if (N < 0 || j < 0) return;
@@ -249,22 +258,37 @@ extern "C" __global__ void vofIhLinksBoundary
         bSf[i], (ofscalar)1 - bWeights[i],
         ihConductivity(alpha[P], k1, k2, t1, t2, nut, P, useNut),
         ihConductivity(alpha[N], k1, k2, t1, t2, nut, N, useNut),
-        th[P], th[N], kinetics, hi, flux, B, Tsat
+        ihOwn(alpha, thL, thG, P), ihOwn(alpha, thL, thG, N), kinetics, hi, flux, B, Tsat
     );
-    if (l.side == 0) return;
-    side[i] = l.side;
+    side[i] = l.side; s[i] = l.s;
     aP[i] = l.aP; aN[i] = l.aN; across[i] = l.across; area[i] = l.area; ref[i] = l.ref;
-    kMagSf[i] = l.across/bDeltaCoeffs[i];
-    rhoCpPhi[i] = 0;
 }
 
 
 // ==========================================================================
-//  T measured from T_sat, and back
+//  T measured from T_sat, for each phase, and back
 // ==========================================================================
 
-//- th = T - T_sat, but th stays where T is still what it was written as:
-//  T_sat + th rounds, and a slow warming would be lost in it under single.
+//- Where T is not what the last solve wrote, a caller wrote it: both phases
+//  take it. Elsewhere th keeps the digits T_sat + th rounds away.
+extern "C" __global__ void vofIhRead
+(
+    ofscalar* __restrict__ thL,
+    ofscalar* __restrict__ thG,
+    ofscalar* __restrict__ written,
+    const ofscalar* __restrict__ T,
+    ofscalar Tsat,
+    oflabel n
+)
+{
+    const oflabel c = OFGPU_TID;
+    if (c >= n || T[c] == written[c]) return;
+    thL[c] = T[c] - Tsat;
+    thG[c] = thL[c];
+    written[c] = T[c];
+}
+
+//- th = T - T_sat, of the boundary's reference values.
 extern "C" __global__ void vofIhShift
 (
     ofscalar* __restrict__ th,
@@ -273,73 +297,367 @@ extern "C" __global__ void vofIhShift
     oflabel n
 )
 {
-    const oflabel c = OFGPU_TID;
-    if (c >= n) return;
-    if (T[c] != Tsat + th[c]) th[c] = T[c] - Tsat;
+    const oflabel i = OFGPU_TID;
+    if (i >= n) return;
+    th[i] = T[i] - Tsat;
 }
 
-extern "C" __global__ void vofIhUnshift
+//- (20.16g): the mixture's T, by the heat capacities the two phases hold.
+extern "C" __global__ void vofIhWrite
 (
     ofscalar* __restrict__ T,
-    const ofscalar* __restrict__ th,
+    ofscalar* __restrict__ written,
+    const ofscalar* __restrict__ thL,
+    const ofscalar* __restrict__ thG,
+    const ofscalar* __restrict__ rcL,
+    const ofscalar* __restrict__ rcG,
     ofscalar Tsat,
     oflabel n
 )
 {
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
-    T[c] = Tsat + th[c];
+    T[c] = Tsat + (rcL[c]*thL[c] + rcG[c]*thG[c])/(rcL[c] + rcG[c]);
+    written[c] = T[c];
 }
 
 
 // ==========================================================================
-//  (20.16d) - the links' rows: diag_c += sum_f a, source_c += sum_f a ref
+//  (20.16e) - the conduction of one phase. Between two of its majority cells
+//  its own; on a face with a minority cell, a tie that makes the two cells one
+//  temperature: by the smaller of what they hold and, between a minority cell
+//  and a majority one, by the mass phase change takes out of the first. What
+//  changes phase leaves at T_sat, so its superheat stays behind, and a cell
+//  that is nearly emptied cannot hold it.
+// ==========================================================================
+#define IH_TIE 100
+
+//- Is cell c a majority cell of the phase?
+OFGPU_DEV bool ihMajority(const ofscalar* __restrict__ alpha, oflabel c, oflabel gas)
+{
+    return (alpha[c] >= (ofscalar)0.5) != (gas != 0);
+}
+
+//- What cell c gives up of the phase by phase change, kg/s.
+OFGPU_DEV ofscalar ihLeaving(const ofscalar* __restrict__ mdot, const ofscalar* __restrict__ V, oflabel c, oflabel gas)
+{
+    return V[c]*ofmax_(gas ? mdot[c] : -mdot[c], (ofscalar)0);
+}
+
+//- The tie of P and N, W/K, `g` the conductance of the face.
+OFGPU_DEV ofscalar ihTie
+(
+    ofscalar g, const ofscalar* __restrict__ alpha,
+    const ofscalar* __restrict__ mdot, const ofscalar* __restrict__ V, ofscalar cp,
+    oflabel P, oflabel N, oflabel gas
+)
+{
+    const ofscalar p = gas ? (ofscalar)1 - alpha[P] : alpha[P], q = gas ? (ofscalar)1 - alpha[N] : alpha[N];
+    const bool hP = ihMajority(alpha, P, gas), hN = ihMajority(alpha, N, gas);
+    const ofscalar v = ofmin_(p, q);
+    return IH_TIE*((v > (ofscalar)1e-9 ? g*v : 0) + (hP != hN ? cp*ihLeaving(mdot, V, hP ? N : P, gas) : 0));
+}
+
+extern "C" __global__ void vofIhConduction
+(
+    ofscalar* __restrict__ kMagSf,
+    ofscalar* __restrict__ tie,
+    const ofscalar* __restrict__ alpha,
+    const ofscalar* __restrict__ nut,
+    const ofscalar* __restrict__ mdot,
+    const ofscalar* __restrict__ V,
+    const ofscalar* __restrict__ magSf,
+    const ofscalar* __restrict__ weights,
+    const ofscalar* __restrict__ deltaCoeffs,
+    const oflabel* __restrict__ owner,
+    const oflabel* __restrict__ neighbour,
+    ofscalar cp, ofscalar k, ofscalar t,
+    oflabel useNut, oflabel gas,
+    oflabel n
+)
+{
+    const oflabel f = OFGPU_TID;
+    if (f >= n) return;
+    const oflabel P = owner[f], N = neighbour[f];
+    const ofscalar g = magSf[f]*(useNut ? k + t*(weights[f]*nut[P] + ((ofscalar)1 - weights[f])*nut[N]) : k);
+    const bool both = ihMajority(alpha, P, gas) && ihMajority(alpha, N, gas);
+    kMagSf[f] = both ? g : 0;
+    tie[f] = both ? 0 : ihTie(g*deltaCoeffs[f], alpha, mdot, V, cp, P, N, gas)/deltaCoeffs[f];
+}
+
+//- The same through a couple; a patch conducts to the majority phase of its
+//  cell alone. What a minority cell loses through it leaves therefore at the
+//  cell's own th and not at the patch's: its flux goes from bflux to bout,
+//  which vofIhRows adds to the diagonal. nut is the boundary's own.
+extern "C" __global__ void vofIhConductionBoundary
+(
+    ofscalar* __restrict__ kMagSf,
+    ofscalar* __restrict__ tie,
+    ofscalar* __restrict__ bflux,
+    ofscalar* __restrict__ bout,
+    const ofscalar* __restrict__ alpha,
+    const ofscalar* __restrict__ bnut,
+    const ofscalar* __restrict__ mdot,
+    const ofscalar* __restrict__ V,
+    const ofscalar* __restrict__ bMagSf,
+    const ofscalar* __restrict__ bDeltaCoeffs,
+    const oflabel* __restrict__ bFaceCells,
+    const oflabel* __restrict__ bNbrCell,
+    ofscalar cp, ofscalar k, ofscalar t,
+    oflabel useNut, oflabel gas,
+    oflabel n
+)
+{
+    const oflabel i = OFGPU_TID;
+    if (i >= n) return;
+    const oflabel P = bFaceCells[i], N = bNbrCell[i];
+    const ofscalar g = bMagSf[i]*(useNut ? k + t*bnut[i] : k);
+    const bool both = ihMajority(alpha, P, gas) && (N < 0 || ihMajority(alpha, N, gas));
+    const bool out = N < 0 && !both && bflux[i] > 0;
+    bout[i] = out ? bflux[i] : 0;
+    if (out) bflux[i] = 0;
+    kMagSf[i] = both ? g : 0;
+    tie[i] = both || N < 0 ? 0 : ihTie(g*bDeltaCoeffs[i], alpha, mdot, V, cp, P, N, gas)/bDeltaCoeffs[i];
+}
+
+
+// ==========================================================================
+//  (20.16c), (20.16d) - the limited part of a phase's convection, explicit,
+//  on the state the step starts from
+//
+//  A cell's line through face g goes on through the face opposite, `opp`.
+//  Face ids: g < nIf internal, nIf + i the boundary face i, -1 none.
+// ==========================================================================
+struct IhLines
+{
+    const oflabel *owner, *neighbour, *bFaceCells, *bNbrCell, *bNbrFace, *opp, *bOpp, *side, *bSide;
+    const ofscalar *s, *bs, *weights, *bWeights, *len, *bLen;
+    oflabel nIf;
+};
+
+//- Does the interface cross face g?
+OFGPU_DEV bool ihCrosses(const IhLines& m, oflabel g)
+{
+    return g < m.nIf ? m.side[g] != 0 : m.bSide[g - m.nIf] != 0;
+}
+
+//- From cell c's centre to face g along its line.
+OFGPU_DEV ofscalar ihToFace(const IhLines& m, oflabel c, oflabel g)
+{
+    if (g >= m.nIf)
+    {
+        const oflabel i = g - m.nIf;
+        return m.bNbrCell[i] < 0 ? m.bLen[i] : ((ofscalar)1 - m.bWeights[i])*m.bLen[i];
+    }
+    return (m.owner[g] == c ? (ofscalar)1 - m.weights[g] : m.weights[g])*m.len[g];
+}
+
+//- From cell c's centre to where its own phase ends towards g: the interface
+//  if it crosses the face, the face otherwise.
+OFGPU_DEV ofscalar ihToEnd(const IhLines& m, oflabel c, oflabel g)
+{
+    if (!ihCrosses(m, g)) return ihToFace(m, c, g);
+    if (g >= m.nIf) return m.bs[g - m.nIf]*m.bLen[g - m.nIf];
+    return (m.owner[g] == c ? m.s[g] : (ofscalar)1 - m.s[g])*m.len[g];
+}
+
+OFGPU_DEV oflabel ihOpposite(const IhLines& m, oflabel c, oflabel g)
+{
+    if (g >= m.nIf) return m.bOpp[g - m.nIf];
+    return m.opp[2*g + (m.owner[g] == c ? 0 : 1)];
+}
+
+//- How far towards g the mean of cell c's volume stands from its centre.
+OFGPU_DEV ofscalar ihMean(const IhLines& m, oflabel c, oflabel g)
+{
+    const oflabel o = ihOpposite(m, c, g);
+    if (!ihCrosses(m, g) && (o < 0 || !ihCrosses(m, o))) return 0;
+    return (ofscalar)0.5*(ihToEnd(m, c, g) - (o < 0 ? ihToFace(m, c, g) : ihToEnd(m, c, o)));
+}
+
+//- The slope of th from the mean of cell c, `x` towards g of its centre,
+//  through g: to th = 0 on the interface, or to the mean of the cell across.
+//  False where there is neither.
+OFGPU_DEV bool ihSlope(ofscalar& slope, const IhLines& m, const ofscalar* __restrict__ th, oflabel c, oflabel g, ofscalar x)
+{
+    if (ihCrosses(m, g))
+    {
+        slope = -th[c]/ofmax_(ihToEnd(m, c, g) - x, (ofscalar)1e-3*ihToFace(m, c, g));
+        return true;
+    }
+    oflabel a, h = g;
+    ofscalar len;
+    if (g < m.nIf)
+    {
+        a = m.owner[g] == c ? m.neighbour[g] : m.owner[g];
+        len = m.len[g];
+    }
+    else
+    {
+        const oflabel i = g - m.nIf;
+        a = m.bNbrCell[i];
+        if (a < 0) return false;
+        h = m.nIf + m.bNbrFace[i];
+        len = m.bLen[i];
+    }
+    slope = (th[a] - th[c])/(len - ihMean(m, a, h) - x);
+    return true;
+}
+
+//- The part of F th, out of cell c through g, that implicit upwind leaves out:
+//  the donor's profile, van Leer's monotonised central slope, taken half the
+//  step's travel past the face, for upwind is first order in time as well.
+OFGPU_DEV ofscalar ihLimited
+(
+    const IhLines& m, const ofscalar* __restrict__ th, const ofscalar* __restrict__ alpha,
+    ofscalar F, ofscalar travel, ofscalar magS, ofscalar V, oflabel c, oflabel g, oflabel gas
+)
+{
+    // Beyond the surface the phase has no profile of its own.
+    if (!ihMajority(alpha, c, gas)) return 0;
+    const oflabel o = ihOpposite(m, c, g);
+    if (o < 0) return 0;
+    const ofscalar x = ihMean(m, c, g);
+    ofscalar on, back;
+    if (!ihSlope(on, m, th, c, g, x) || !ihSlope(back, m, th, c, o, -x)) return 0;
+    back = -back;
+    if (on*back <= 0) return 0;
+    const ofscalar least = ofmin_((ofscalar)2*ofmin_(ihAbs(on), ihAbs(back)), (ofscalar)0.5*ihAbs(on + back));
+    const ofscalar at = ihToFace(m, c, g) - x + (ofscalar)0.5*ofmin_(travel, V/magS);
+    const ofscalar d = (on > 0 ? least : -least)*at, most = ihAbs(th[c]);
+    return F*(d > most ? most : (d < -most ? -most : d));
+}
+
+extern "C" __global__ void vofIhLimited
+(
+    ofscalar* __restrict__ corr,
+    const ofscalar* __restrict__ flux,
+    const ofscalar* __restrict__ bflux,
+    const ofscalar* __restrict__ th0,
+    const ofscalar* __restrict__ alpha0,
+    const oflabel* __restrict__ side, const ofscalar* __restrict__ s,
+    const oflabel* __restrict__ bSide, const ofscalar* __restrict__ bs,
+    const ofscalar* __restrict__ len, const ofscalar* __restrict__ bLen,
+    const oflabel* __restrict__ opp, const oflabel* __restrict__ bOpp,
+    const ofscalar* __restrict__ weights, const ofscalar* __restrict__ bWeights,
+    const ofscalar* __restrict__ magSf, const ofscalar* __restrict__ bMagSf,
+    const ofscalar* __restrict__ V,
+    const oflabel* __restrict__ owner, const oflabel* __restrict__ neighbour,
+    const oflabel* __restrict__ bFaceCells, const oflabel* __restrict__ bNbrCell, const oflabel* __restrict__ bNbrFace,
+    ofscalar dtByRc, oflabel gas,
+    oflabel nIf, oflabel n
+)
+{
+    // corr holds the internal faces, then the boundary's.
+    const oflabel j = OFGPU_TID;
+    if (j >= n) return;
+    corr[j] = 0;
+    const IhLines m =
+    {
+        owner, neighbour, bFaceCells, bNbrCell, bNbrFace, opp, bOpp, side, bSide, s, bs, weights, bWeights, len, bLen, nIf
+    };
+    const bool inside = j < nIf;
+    const oflabel i = j - nIf;
+    if (!inside && bNbrCell[i] < 0) return;
+    const ofscalar F = inside ? flux[j] : bflux[i];
+    if (F == 0) return;
+    const ofscalar magS = inside ? magSf[j] : bMagSf[i];
+    const oflabel c = inside ? (F > 0 ? owner[j] : neighbour[j]) : (F > 0 ? bFaceCells[i] : bNbrCell[i]);
+    const oflabel g = inside || F > 0 ? j : nIf + bNbrFace[i];
+    corr[j] = ihLimited(m, th0, alpha0, F, ihAbs(F)*dtByRc/magS, magS, V[c], c, g, gas);
+}
+
+
+// ==========================================================================
+//  (20.16f) - what the interface and the limited fluxes add to the rows of one
+//  phase, once the matrix is whole
+//
+//      diag_c   += sum_f (a + across) + sum_f bout_f + gives_c
+//      source_c += sum_f (a ref + across th_other) - sum_f (+-corr_f)
+//
+//  gives: a minority cell without a majority one beside it, spray or a last
+//  film, has no tie to leave its superheat by. What it loses by phase change,
+//  cp m, gives that superheat to the interface. So does the row of a cell
+//  without the phase, which a full cell's rho cp V/dt holds near th = 0: what
+//  heat its last fluxes left there is not lost.
 // ==========================================================================
 extern "C" __global__ void vofIhRows
 (
     ofscalar* __restrict__ diag,
     ofscalar* __restrict__ source,
+    ofscalar* __restrict__ gives,
+    const ofscalar* __restrict__ mdot,
+    const ofscalar* __restrict__ alpha,
+    const ofscalar* __restrict__ other,
+    const ofscalar* __restrict__ corr,
+    const ofscalar* __restrict__ bout,
     const ofscalar* __restrict__ aP,
     const ofscalar* __restrict__ aN,
+    const ofscalar* __restrict__ across,
     const ofscalar* __restrict__ ref,
     const ofscalar* __restrict__ baP,
+    const ofscalar* __restrict__ bacross,
     const ofscalar* __restrict__ bref,
+    const ofscalar* __restrict__ V,
+    const oflabel* __restrict__ owner,
+    const oflabel* __restrict__ neighbour,
+    const oflabel* __restrict__ bNbrCell,
     const oflabel* __restrict__ cfOffset,
     const oflabel* __restrict__ cfFace,
     const oflabel* __restrict__ cfOwn,
     const oflabel* __restrict__ bcfOffset,
     const oflabel* __restrict__ bcfFace,
-    oflabel n
+    ofscalar cp, ofscalar rcByDt, ofscalar none, oflabel gas,
+    oflabel nIf, oflabel n
 )
 {
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
 
+    // The phase's majority cells alone reach the interface with it.
+    const bool own = ihMajority(alpha, c, gas);
+    bool alone = !own;
     ofscalar a = 0, b = 0;
     for (oflabel j = cfOffset[c]; j < cfOffset[c + 1]; ++j)
     {
         const oflabel f = cfFace[j];
-        const ofscalar g = cfOwn[j] ? aP[f] : aN[f];
-        a += g;
+        const bool P = cfOwn[j] != 0;
+        b -= P ? corr[f] : -corr[f];
+        const oflabel o = P ? neighbour[f] : owner[f];
+        if (ihMajority(alpha, o, gas)) alone = false;
+        if (!own) continue;
+        const ofscalar g = P ? aP[f] : aN[f];
+        a += g + across[f];
         b += g*ref[f];
+        if (across[f] > 0) b += across[f]*other[o];
     }
     for (oflabel j = bcfOffset[c]; j < bcfOffset[c + 1]; ++j)
     {
         const oflabel i = bcfFace[j];
-        a += baP[i];
+        a += bout[i];
+        b -= corr[nIf + i];
+        const oflabel o = bNbrCell[i];
+        if (o >= 0 && ihMajority(alpha, o, gas)) alone = false;
+        if (!own) continue;
+        a += baP[i] + bacross[i];
         b += baP[i]*bref[i];
+        if (bacross[i] > 0) b += bacross[i]*other[o];
     }
-    diag[c] += a;
+    gives[c] = alone ? cp*ihLeaving(mdot, V, c, gas) : 0;
+    diag[c] += a + gives[c];
     source[c] += b;
+    const ofscalar whole = rcByDt*V[c];
+    if (diag[c] < none*whole) { diag[c] += whole; gives[c] += whole; }
 }
 
 
 // ==========================================================================
-//  (20.16e) - the heat each crossing face used, as a mass, on the cell that
+//  (20.16h) - the heat each crossing face used, as a mass, on the cell that
 //  gives it first: the gas side of an evaporating face, the liquid side of a
 //  condensing one
 //
-//      found_c = sum_f (aP (th_P - ref) + aN (th_N - ref)) dt/L
+//      Q_f     = aP (th_P - ref) + aN (th_N - ref)
+//      found_c = (sum_f Q_f + sum_k gives_k th_k) dt/L,
 //      pend_c  = left_c + found_c
 // ==========================================================================
 extern "C" __global__ void vofIhFound
@@ -347,7 +665,10 @@ extern "C" __global__ void vofIhFound
     ofscalar* __restrict__ pend,
     ofscalar* __restrict__ found,
     const ofscalar* __restrict__ left,
-    const ofscalar* __restrict__ th,
+    const ofscalar* __restrict__ thL,
+    const ofscalar* __restrict__ thG,
+    const ofscalar* __restrict__ givesL,
+    const ofscalar* __restrict__ givesG,
     const oflabel* __restrict__ side,
     const ofscalar* __restrict__ aP,
     const ofscalar* __restrict__ aN,
@@ -371,12 +692,13 @@ extern "C" __global__ void vofIhFound
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
 
-    ofscalar q = 0;
+    ofscalar q = givesL[c]*thL[c] + givesG[c]*thG[c];
     for (oflabel j = cfOffset[c]; j < cfOffset[c + 1]; ++j)
     {
         const oflabel f = cfFace[j];
         if (side[f] == 0) continue;
-        const ofscalar Q = aP[f]*(th[owner[f]] - ref[f]) + aN[f]*(th[neighbour[f]] - ref[f]);
+        const ofscalar Q = aP[f]*((side[f] > 0 ? thL : thG)[owner[f]] - ref[f])
+            + aN[f]*((side[f] > 0 ? thG : thL)[neighbour[f]] - ref[f]);
         const bool liquid = cfOwn[j] ? side[f] > 0 : side[f] < 0;
         if ((Q > 0) != liquid) q += Q;
     }
@@ -384,16 +706,58 @@ extern "C" __global__ void vofIhFound
     {
         const oflabel i = bcfFace[j];
         if (bside[i] == 0) continue;
-        const ofscalar Q = baP[i]*(th[c] - bref[i]) + baN[i]*(th[bNbrCell[i]] - bref[i]);
+        const ofscalar Q = baP[i]*((bside[i] > 0 ? thL : thG)[c] - bref[i])
+            + baN[i]*((bside[i] > 0 ? thG : thL)[bNbrCell[i]] - bref[i]);
         if ((Q > 0) != (bside[i] > 0)) q += Q;
     }
     found[c] = q*dtByL;
     pend[c] = left[c] + found[c];
 }
 
+//- The heat that passes the interface without changing phase: the gas took
+//  across (th_G - th_L) of the liquid's new th, the liquid gave across (th_L -
+//  th_G) of the gas's old one. The liquid takes what is between them.
+extern "C" __global__ void vofIhSettle
+(
+    ofscalar* __restrict__ thL,
+    const ofscalar* __restrict__ thG,
+    const ofscalar* __restrict__ thG0,
+    const ofscalar* __restrict__ rcL,
+    const ofscalar* __restrict__ V,
+    const ofscalar* __restrict__ alpha,
+    const ofscalar* __restrict__ across,
+    const ofscalar* __restrict__ bacross,
+    const oflabel* __restrict__ owner,
+    const oflabel* __restrict__ neighbour,
+    const oflabel* __restrict__ bNbrCell,
+    const oflabel* __restrict__ cfOffset,
+    const oflabel* __restrict__ cfFace,
+    const oflabel* __restrict__ cfOwn,
+    const oflabel* __restrict__ bcfOffset,
+    const oflabel* __restrict__ bcfFace,
+    ofscalar dt,
+    oflabel n
+)
+{
+    const oflabel c = OFGPU_TID;
+    if (c >= n || alpha[c] < (ofscalar)0.5) return;
+    ofscalar q = 0;
+    for (oflabel j = cfOffset[c]; j < cfOffset[c + 1]; ++j)
+    {
+        const oflabel f = cfFace[j], o = cfOwn[j] ? neighbour[f] : owner[f];
+        if (across[f] > 0) q += across[f]*(thG[o] - thG0[o]);
+    }
+    for (oflabel j = bcfOffset[c]; j < bcfOffset[c + 1]; ++j)
+    {
+        const oflabel i = bcfFace[j], o = bNbrCell[i];
+        if (bacross[i] > 0) q += bacross[i]*(thG[o] - thG0[o]);
+    }
+    thL[c] += q*dt/(rcL[c]*V[c]);
+}
+
 
 // ==========================================================================
-//  (20.16f) - what a cell cannot give or take goes through its crossing
+//  (20.16j) - what a cell cannot give or take goes through its crossing
 //  faces to the other side, by their areas
 // ==========================================================================
 
@@ -542,7 +906,7 @@ extern "C" __global__ void vofIhSource
 
 
 // ==========================================================================
-//  The history's sums (20.16h), per cell: the heat that reaches the interface
+//  The history's sums (20.16k), per cell: the heat that reaches the interface
 //  from this side of it, on its liquid and on its gas cells, and the area,
 //  counted once, on the liquid ones
 // ==========================================================================
@@ -551,7 +915,10 @@ extern "C" __global__ void vofIhMeasure
     ofscalar* __restrict__ fromLiquid,
     ofscalar* __restrict__ fromGas,
     ofscalar* __restrict__ cellArea,
-    const ofscalar* __restrict__ th,
+    const ofscalar* __restrict__ thL,
+    const ofscalar* __restrict__ thG,
+    const ofscalar* __restrict__ givesL,
+    const ofscalar* __restrict__ givesG,
     const oflabel* __restrict__ side,
     const ofscalar* __restrict__ aP,
     const ofscalar* __restrict__ aN,
@@ -577,21 +944,23 @@ extern "C" __global__ void vofIhMeasure
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
 
-    ofscalar ql = 0, qg = 0, A = 0;
+    ofscalar ql = givesL[c]*thL[c], qg = givesG[c]*thG[c], A = 0;
     for (oflabel j = cfOffset[c]; j < cfOffset[c + 1]; ++j)
     {
         const oflabel f = cfFace[j];
         if (side[f] == 0) continue;
         const bool own = cfOwn[j] != 0;
-        const ofscalar q = (own ? aP[f] : aN[f])*(th[c] - ref[f])
-            + across[f]*(th[c] - th[own ? neighbour[f] : owner[f]]);
-        if (own ? side[f] > 0 : side[f] < 0) { ql += q; A += area[f]; } else { qg += q; }
+        const bool liquid = own ? side[f] > 0 : side[f] < 0;
+        const ofscalar th = (liquid ? thL : thG)[c], past = (liquid ? thG : thL)[own ? neighbour[f] : owner[f]];
+        const ofscalar q = (own ? aP[f] : aN[f])*(th - ref[f]) + across[f]*(th - past);
+        if (liquid) { ql += q; A += area[f]; } else { qg += q; }
     }
     for (oflabel j = bcfOffset[c]; j < bcfOffset[c + 1]; ++j)
     {
         const oflabel i = bcfFace[j];
         if (bside[i] == 0) continue;
-        const ofscalar q = baP[i]*(th[c] - bref[i]) + bacross[i]*(th[c] - th[bNbrCell[i]]);
+        const ofscalar th = (bside[i] > 0 ? thL : thG)[c], past = (bside[i] > 0 ? thG : thL)[bNbrCell[i]];
+        const ofscalar q = baP[i]*(th - bref[i]) + bacross[i]*(th - past);
         if (bside[i] > 0) { ql += q; A += barea[i]; } else { qg += q; }
     }
     fromLiquid[c] = ql;
@@ -599,7 +968,7 @@ extern "C" __global__ void vofIhMeasure
     cellArea[c] = A;
 }
 
-//- x = V alpha th, for the mean superheat of the liquid.
+//- x = V alpha th[0], for the mean superheat of the liquid.
 extern "C" __global__ void vofIhLiquidHeat
 (
     ofscalar* __restrict__ x,

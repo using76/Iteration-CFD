@@ -9,12 +9,13 @@
 //! (SLO-02, SPEC-LIT §20.16): `phaseChangeModel InterfaceHeat`.
 //!
 //! A face between a cell of `alpha >= 1/2` and one below conducts from each
-//! side to the interface, over the distance to where §20.15's plane cuts the
-//! face's line, and the heat that arrives there makes the mass. This module
-//! holds the kinetics, the device state with its launches, the ledger (heat
-//! used against mass applied and mass still owed) and an f64 host twin of
-//! `cuda/vof_interface_heat.cu`. [`crate::vof::Vof`] calls it from §20.8's
-//! hook and from the energy solve, for this model alone.
+//! side to the interface, where §20.15's plane cuts the face's line, and the
+//! heat that arrives there makes the mass. Each phase has its own temperature
+//! (SLO-02b), carried by its own flux. This module holds the kinetics, the
+//! device state with its launches, the ledger (heat used against mass applied
+//! and mass still owed) and an f64 host twin of `cuda/vof_interface_heat.cu`.
+//! [`crate::vof::Vof`] calls it from §20.8's hook and from the energy solve,
+//! for this model alone.
 //!
 //! Written from:
 //!   ofgpu `SPEC-LIT.md` §20.16, which derives every expression here, §20.15
@@ -34,7 +35,7 @@ use crate::ldu::GpuLduMatrix;
 use crate::mesh::GpuMesh;
 use crate::solver::{self, SolverKernels, SolverWorkspace};
 use crate::vof::{VofProperties, VofThermal};
-use crate::{Label, Scalar, Vec3};
+use crate::{DVec3, Label, Scalar, Vec3};
 
 /// The universal gas constant, J/(mol K) (2019 SI, exact to the digits here).
 pub const R_GAS: f64 = 8.314_462_618;
@@ -75,7 +76,7 @@ impl Kinetics {
     }
 }
 
-/// The kinetics as the kernels take them (20.16g): which, Tanasawa's `h_i`
+/// The kinetics as the kernels take them (20.16i): which, Tanasawa's `h_i`
 /// in W/(m^2 K), and Schrage's `L K p_ref/sqrt(T_sat)` in W/m^2 and `L M/R`
 /// in K.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -110,6 +111,7 @@ impl KineticConstants {
 /// The links of one set of faces (`cuda/vof_interface_heat.cu`'s header).
 struct Faces {
     side: DevBuf<Label>,
+    s: DevBuf<Scalar>,
     a_p: DevBuf<Scalar>,
     a_n: DevBuf<Scalar>,
     across: DevBuf<Scalar>,
@@ -122,6 +124,7 @@ impl Faces {
         let n = n.max(1);
         Ok(Self {
             side: gpu.zeros(n)?,
+            s: gpu.zeros(n)?,
             a_p: gpu.zeros(n)?,
             a_n: gpu.zeros(n)?,
             across: gpu.zeros(n)?,
@@ -162,7 +165,7 @@ pub struct HeatMeasure {
     pub vapour_heat: f64,
     /// `sum_f |Sf| |n . e|` over the crossing faces, m^2.
     pub area: f64,
-    /// `sum alpha V (T - T_sat) / sum alpha V`, K.
+    /// `sum alpha V th / sum alpha V` of the liquid's own `th`, K.
     pub mean_superheat: f64,
 }
 
@@ -173,6 +176,7 @@ pub(crate) struct InterfaceHeat {
     latent: Scalar,
     rho1: Scalar,
     k: [Scalar; 2],
+    cp: [Scalar; 2],
     /// `rho cp / Prt` of each phase.
     kt: [Scalar; 2],
     kinetic: KineticConstants,
@@ -180,10 +184,15 @@ pub(crate) struct InterfaceHeat {
     planes_k: CudaFunction,
     links_k: CudaFunction,
     links_boundary_k: CudaFunction,
+    read_k: CudaFunction,
     shift_k: CudaFunction,
-    unshift_k: CudaFunction,
+    write_k: CudaFunction,
+    conduction_k: CudaFunction,
+    conduction_boundary_k: CudaFunction,
+    limited_k: CudaFunction,
     rows_k: CudaFunction,
     found_k: CudaFunction,
+    settle_k: CudaFunction,
     keep_k: CudaFunction,
     spill_k: CudaFunction,
     courant_k: CudaFunction,
@@ -195,14 +204,41 @@ pub(crate) struct InterfaceHeat {
     grad: DevBuf<Vec3>,
     normal: DevBuf<Vec3>,
     dist: DevBuf<Scalar>,
+    /// The links of the last solve's `alpha`, and those of the `alpha` its
+    /// step started from, of which only the place is read.
     faces: Faces,
     b_faces: Faces,
+    faces0: Faces,
+    b_faces0: Faces,
+    /// The mesh's lines ([`Self::lines`]): the length of each face's, and the
+    /// face opposite to it in each of its cells.
+    len: DevBuf<Scalar>,
+    b_len: DevBuf<Scalar>,
+    opp: DevBuf<Label>,
+    b_opp: DevBuf<Label>,
 
-    /// `T - T_sat` of the cells, now and at the step's start, and of the
-    /// boundary's reference values. They keep the digits `T_sat + th` drops.
-    th: DevBuf<Scalar>,
-    th0: DevBuf<Scalar>,
-    th_ref: DevBuf<Scalar>,
+    /// `T - T_sat` of the liquid and of the gas, now and at the step's start,
+    /// and of the boundary's reference values. They keep the digits
+    /// `T_sat + th` drops. `written` is the `T` they last gave.
+    pub(crate) th: [DevBuf<Scalar>; 2],
+    pub(crate) th0: [DevBuf<Scalar>; 2],
+    pub(crate) th_ref: DevBuf<Scalar>,
+    written: DevBuf<Scalar>,
+
+    /// `v_k rho_k cp_k` of each phase, now and at the step's start.
+    pub(crate) rc: [DevBuf<Scalar>; 2],
+    pub(crate) rc0: [DevBuf<Scalar>; 2],
+    /// Of the phase being solved: its heat-capacity flux, its conduction and
+    /// the ties of (20.16e), and the limited part of its convection.
+    pub(crate) flux: GpuSurfaceScalarField,
+    pub(crate) k_mag_sf: GpuSurfaceScalarField,
+    pub(crate) tie: GpuSurfaceScalarField,
+    corr: DevBuf<Scalar>,
+    /// The boundary's flux out of the cells that hold less than half of the
+    /// phase, which leaves at the cell's `th` whatever the patch holds.
+    b_out: DevBuf<Scalar>,
+    /// (20.16f): `cp m`, W/K, where what changes phase gives its superheat up.
+    gives: [DevBuf<Scalar>; 2],
 
     /// kg per cell, + for evaporation: owed at the start of the next step;
     /// what this step's alpha solve is asked for; of that, what it has not
@@ -231,21 +267,29 @@ impl InterfaceHeat {
     ) -> Result<Self> {
         let g = KernelSet::new(gpu, crate::kernels::VOF_INTERFACE_GRAVITY)?;
         let k = KernelSet::new(gpu, crate::kernels::VOF_INTERFACE_HEAT)?;
-        let (n, nl, nbf) = (m.n_cells.max(1), m.n_local().max(1), m.n_boundary_faces.max(1));
+        let (n, nl, nif, nbf) = (m.n_cells.max(1), m.n_local().max(1), m.n_internal_faces, m.n_boundary_faces.max(1));
+        let two = |n: usize| -> Result<[DevBuf<Scalar>; 2]> { Ok([gpu.zeros(n)?, gpu.zeros(n)?]) };
+        let (len, b_len, opp, b_opp) = Self::lines(gpu, m)?;
         Ok(Self {
             t_sat,
             latent,
             rho1: props.rho1,
             k: [th.kappa1, th.kappa2],
+            cp: [th.cp1, th.cp2],
             kt: [props.rho1 * th.cp1 / th.prt, props.rho2 * th.cp2 / th.prt],
             kinetic: KineticConstants::new(kinetics, f64::from(t_sat), f64::from(latent), f64::from(props.rho2)),
             planes_k: g.func("vofInterfacePlanes")?,
             links_k: k.func("vofIhLinks")?,
             links_boundary_k: k.func("vofIhLinksBoundary")?,
+            read_k: k.func("vofIhRead")?,
             shift_k: k.func("vofIhShift")?,
-            unshift_k: k.func("vofIhUnshift")?,
+            write_k: k.func("vofIhWrite")?,
+            conduction_k: k.func("vofIhConduction")?,
+            conduction_boundary_k: k.func("vofIhConductionBoundary")?,
+            limited_k: k.func("vofIhLimited")?,
             rows_k: k.func("vofIhRows")?,
             found_k: k.func("vofIhFound")?,
+            settle_k: k.func("vofIhSettle")?,
             keep_k: k.func("vofIhKeep")?,
             spill_k: k.func("vofIhSpill")?,
             courant_k: k.func("vofIhCourant")?,
@@ -256,11 +300,26 @@ impl InterfaceHeat {
             grad: gpu.zeros(nl)?,
             normal: gpu.zeros(nl)?,
             dist: gpu.zeros(nl)?,
-            faces: Faces::new(gpu, m.n_internal_faces)?,
+            faces: Faces::new(gpu, nif)?,
             b_faces: Faces::new(gpu, nbf)?,
-            th: gpu.zeros(nl)?,
-            th0: gpu.zeros(nl)?,
+            faces0: Faces::new(gpu, nif)?,
+            b_faces0: Faces::new(gpu, nbf)?,
+            len: gpu.upload(&len)?,
+            b_len: gpu.upload(&b_len)?,
+            opp: gpu.upload(&opp)?,
+            b_opp: gpu.upload(&b_opp)?,
+            th: two(nl)?,
+            th0: two(nl)?,
             th_ref: gpu.zeros(nbf)?,
+            written: gpu.zeros(nl)?,
+            rc: two(nl)?,
+            rc0: two(nl)?,
+            flux: GpuSurfaceScalarField::zeros(gpu, m, "phaseRhoCpPhi")?,
+            k_mag_sf: GpuSurfaceScalarField::zeros(gpu, m, "phaseKappaMagSf")?,
+            tie: GpuSurfaceScalarField::zeros(gpu, m, "phaseTie")?,
+            corr: gpu.zeros(nif + nbf)?,
+            b_out: gpu.zeros(nbf)?,
+            gives: two(nl)?,
             pend: gpu.zeros(nl)?,
             want: gpu.zeros(nl)?,
             left: gpu.zeros(nl)?,
@@ -299,12 +358,94 @@ impl InterfaceHeat {
         Ok(s)
     }
 
-    /// The top of a step: `th^{n-1}`.
-    pub(crate) fn begin_step(&mut self, gpu: &Gpu, fldk: &FieldKernels, n: usize) -> Result<()> {
-        field_ops::copy_field(gpu, fldk, &mut self.th0, &self.th, n)
+    /// The lines of the mesh, on the host: the distance between the centres of
+    /// each face's cells (from the centre to the face where there is but one)
+    /// and, for each cell of a face, the face opposite to it there, or -1: the
+    /// one whose direction from the centre is nearest to the reverse, if it is
+    /// within 37 degrees of it. A hexahedron has one for every face, a
+    /// tetrahedron none. Faces are numbered as in `cuda/vof_interface_heat.cu`.
+    #[allow(clippy::type_complexity)]
+    fn lines(gpu: &Gpu, m: &GpuMesh) -> Result<(Vec<Scalar>, Vec<Scalar>, Vec<Label>, Vec<Label>)> {
+        let (nif, nbf) = (m.n_internal_faces, m.n_boundary_faces);
+        let v = |v: Vec3| DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z));
+        let (c, own, nei) = (gpu.download(&m.c)?, gpu.download(&m.owner)?, gpu.download(&m.neighbour)?);
+        let (cells, b_cf) = (gpu.download(&m.b_face_cells)?, gpu.download(&m.b_cf)?);
+        let (nbr, mate) = (gpu.download(&m.b_nbr_cell)?, gpu.download(&m.b_nbr_face)?);
+        let mut around: Vec<Vec<(usize, DVec3)>> = vec![Vec::new(); m.n_cells];
+        let (mut len, mut b_len) = (vec![0.0; nif.max(1)], vec![0.0; nbf.max(1)]);
+        for f in 0..nif {
+            let (p, n) = (own[f] as usize, nei[f] as usize);
+            let d = v(c[n]) - v(c[p]);
+            len[f] = d.mag() as Scalar;
+            around[p].push((f, d));
+            around[n].push((f, DVec3::ZERO - d));
+        }
+        for i in 0..nbf {
+            let p = cells[i] as usize;
+            let mut d = v(b_cf[i]) - v(c[p]);
+            if let (Ok(n), Ok(j)) = (usize::try_from(nbr[i]), usize::try_from(mate[i])) {
+                d = d + v(c[n]) - v(b_cf[j]);
+            }
+            b_len[i] = d.mag() as Scalar;
+            around[p].push((nif + i, d));
+        }
+        let (mut opp, mut b_opp) = (vec![-1; (2 * nif).max(1)], vec![-1; nbf.max(1)]);
+        for (cell, faces) in around.iter().enumerate() {
+            for &(g, d) in faces {
+                let cos = |&(_, e): &(usize, DVec3)| d.dot(e) / (d.mag() * e.mag());
+                let Some(o) = faces.iter().min_by(|a, b| cos(a).total_cmp(&cos(b))).filter(|o| cos(o) < -0.8) else {
+                    continue;
+                };
+                let slot = match g.checked_sub(nif) {
+                    Some(i) => &mut b_opp[i],
+                    None => &mut opp[2 * g + usize::from(own[g] as usize != cell)],
+                };
+                *slot = o.0 as Label;
+            }
+        }
+        Ok((len, b_len, opp, b_opp))
     }
 
-    /// (20.16f): what each cell is asked for, from what is owed, `alpha` as
+    /// The top of a step, or `Vof::initialise`: both phases take `T` where a
+    /// caller wrote it, `th^{n-1}`, and the interface in `alpha^{n-1}`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn begin_step(
+        &mut self,
+        gpu: &Gpu,
+        fvk: &FvKernels,
+        fldk: &FieldKernels,
+        m: &GpuMesh,
+        t: &GpuScalarField,
+        alpha: &GpuScalarField,
+        grad: GradScheme,
+        eps_n: Scalar,
+    ) -> Result<()> {
+        let n = m.n_cells;
+        let nl = n as Label;
+        let [th_l, th_g] = &mut self.th;
+        unsafe {
+            gpu.stream()
+                .launch_builder(&self.read_k)
+                .arg(th_l)
+                .arg(th_g)
+                .arg(&mut self.written)
+                .arg(&t.f)
+                .arg(&self.t_sat)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+        }
+        for (old, now) in self.th0.iter_mut().zip(&self.th) {
+            field_ops::copy_field(gpu, fldk, old, now, n)?;
+        }
+        std::mem::swap(&mut self.faces, &mut self.faces0);
+        std::mem::swap(&mut self.b_faces, &mut self.b_faces0);
+        self.link(gpu, fvk, m, alpha, grad, eps_n, None)?;
+        std::mem::swap(&mut self.faces, &mut self.faces0);
+        std::mem::swap(&mut self.b_faces, &mut self.b_faces0);
+        Ok(())
+    }
+
+    /// (20.16j): what each cell is asked for, from what is owed, `alpha` as
     /// the step finds it and the links of the solve that found it.
     pub(crate) fn share_out(&mut self, gpu: &Gpu, m: &GpuMesh, alpha: &DevBuf<Scalar>) -> Result<()> {
         let n = m.n_cells;
@@ -411,10 +552,8 @@ impl InterfaceHeat {
         Ok(())
     }
 
-    /// (20.16a) to (20.16c): the planes of `alpha`, then the links of every
-    /// face, which take the crossing faces out of the energy equation's own
-    /// conduction (`k_mag_sf`, left with the part that passes the interface)
-    /// and convection (`rho_cp_phi`). `th` is `T - T_sat` ([`Self::shift`]).
+    /// (20.16a), (20.16b): the planes of `alpha`, then the links of every face,
+    /// at the temperatures the step starts from.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn link(
         &mut self,
@@ -424,10 +563,7 @@ impl InterfaceHeat {
         alpha: &GpuScalarField,
         grad: GradScheme,
         eps_n: Scalar,
-        th: &DevBuf<Scalar>,
         nut: Option<&DevBuf<Scalar>>,
-        k_mag_sf: &mut GpuSurfaceScalarField,
-        rho_cp_phi: &mut GpuSurfaceScalarField,
     ) -> Result<()> {
         let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
         fv::fvc_grad_scalar_scheme(gpu, fvk, &mut self.grad, alpha, m, grad)?;
@@ -466,22 +602,21 @@ impl InterfaceHeat {
                 gpu.stream()
                     .launch_builder(&self.links_k)
                     .arg(&mut o.side)
+                    .arg(&mut o.s)
                     .arg(&mut o.a_p)
                     .arg(&mut o.a_n)
                     .arg(&mut o.across)
                     .arg(&mut o.area)
                     .arg(&mut o.reference)
-                    .arg(&mut k_mag_sf.f)
-                    .arg(&mut rho_cp_phi.f)
                     .arg(&alpha.f)
-                    .arg(th)
+                    .arg(&self.th0[0])
+                    .arg(&self.th0[1])
                     .arg(&self.normal)
                     .arg(&self.dist)
                     .arg(nut)
                     .arg(&m.c)
                     .arg(&m.sf)
                     .arg(&m.weights)
-                    .arg(&m.delta_coeffs)
                     .arg(&m.owner)
                     .arg(&m.neighbour)
                     .arg(&k1)
@@ -504,15 +639,15 @@ impl InterfaceHeat {
                 gpu.stream()
                     .launch_builder(&self.links_boundary_k)
                     .arg(&mut o.side)
+                    .arg(&mut o.s)
                     .arg(&mut o.a_p)
                     .arg(&mut o.a_n)
                     .arg(&mut o.across)
                     .arg(&mut o.area)
                     .arg(&mut o.reference)
-                    .arg(&mut k_mag_sf.bf)
-                    .arg(&mut rho_cp_phi.bf)
                     .arg(&alpha.f)
-                    .arg(th)
+                    .arg(&self.th0[0])
+                    .arg(&self.th0[1])
                     .arg(&self.normal)
                     .arg(&self.dist)
                     .arg(nut)
@@ -520,7 +655,6 @@ impl InterfaceHeat {
                     .arg(&m.b_sf)
                     .arg(&m.b_cf)
                     .arg(&m.b_weights)
-                    .arg(&m.b_delta_coeffs)
                     .arg(&m.b_face_cells)
                     .arg(&m.b_nbr_cell)
                     .arg(&m.b_nbr_face)
@@ -541,68 +675,216 @@ impl InterfaceHeat {
         Ok(())
     }
 
-    fn launch_shift(gpu: &Gpu, f: &CudaFunction, a: &mut DevBuf<Scalar>, b: &DevBuf<Scalar>, t: Scalar, n: usize) -> Result<()> {
-        if n == 0 {
+    /// `T - T_sat` of the boundary's reference values, which stand in for
+    /// `T`'s own while the phases are solved.
+    pub(crate) fn shift_boundary(&mut self, gpu: &Gpu, m: &GpuMesh, t: &GpuScalarField) -> Result<()> {
+        let nbf = m.n_boundary_faces;
+        if nbf == 0 {
             return Ok(());
         }
-        let nl = n as Label;
+        let nl = nbf as Label;
         unsafe {
-            gpu.stream().launch_builder(f).arg(a).arg(b).arg(&t).arg(&nl).launch(cfg_for(n))?;
+            gpu.stream()
+                .launch_builder(&self.shift_k)
+                .arg(&mut self.th_ref)
+                .arg(&t.ref_value)
+                .arg(&self.t_sat)
+                .arg(&nl)
+                .launch(cfg_for(nbf))?;
         }
         Ok(())
     }
 
-    /// `T` becomes `T - T_sat` in `t`'s cells, old cells and reference
-    /// values, until [`Self::unshift`].
-    pub(crate) fn shift(&mut self, gpu: &Gpu, m: &GpuMesh, t: &mut GpuScalarField) -> Result<()> {
-        let (n, nbf) = (m.n_cells, m.n_boundary_faces);
-        Self::launch_shift(gpu, &self.shift_k, &mut self.th, &t.f, self.t_sat, n)?;
-        Self::launch_shift(gpu, &self.shift_k, &mut self.th0, &t.f0, self.t_sat, n)?;
-        Self::launch_shift(gpu, &self.shift_k, &mut self.th_ref, &t.ref_value, self.t_sat, nbf)?;
-        self.swap(t);
-        Ok(())
-    }
-
-    fn swap(&mut self, t: &mut GpuScalarField) {
-        std::mem::swap(&mut self.th, &mut t.f);
-        std::mem::swap(&mut self.th0, &mut t.f0);
-        std::mem::swap(&mut self.th_ref, &mut t.ref_value);
-    }
-
-    /// `T = T_sat + th` in the cells; the caller evaluates the faces.
-    pub(crate) fn unshift(&mut self, gpu: &Gpu, m: &GpuMesh, t: &mut GpuScalarField) -> Result<()> {
-        self.swap(t);
-        Self::launch_shift(gpu, &self.unshift_k, &mut t.f, &self.th, self.t_sat, m.n_cells)
-    }
-
-    /// (20.16d): the links' part of every row.
-    pub(crate) fn rows(&self, gpu: &Gpu, m: &GpuMesh, a: &mut GpuLduMatrix) -> Result<()> {
+    /// (20.16g): the mixture's `T` in the cells; the caller evaluates the
+    /// faces.
+    pub(crate) fn write(&mut self, gpu: &Gpu, m: &GpuMesh, t: &mut GpuScalarField) -> Result<()> {
         let n = m.n_cells;
         let nl = n as Label;
         unsafe {
             gpu.stream()
-                .launch_builder(&self.rows_k)
-                .arg(&mut a.diag)
-                .arg(&mut a.source)
-                .arg(&self.faces.a_p)
-                .arg(&self.faces.a_n)
-                .arg(&self.faces.reference)
-                .arg(&self.b_faces.a_p)
-                .arg(&self.b_faces.reference)
-                .arg(&m.cf_offset)
-                .arg(&m.cf_face)
-                .arg(&m.cf_own)
-                .arg(&m.bcf_offset)
-                .arg(&m.bcf_face)
+                .launch_builder(&self.write_k)
+                .arg(&mut t.f)
+                .arg(&mut self.written)
+                .arg(&self.th[0])
+                .arg(&self.th[1])
+                .arg(&self.rc[0])
+                .arg(&self.rc[1])
+                .arg(&self.t_sat)
                 .arg(&nl)
                 .launch(cfg_for(n))?;
         }
         Ok(())
     }
 
-    /// (20.16e), after [`Self::unshift`]: what the solved `th` gave the
-    /// interface, owed to the next step.
-    pub(crate) fn find(&mut self, gpu: &Gpu, m: &GpuMesh, dt: Scalar) -> Result<()> {
+    /// (20.16c) to (20.16e) for `phase`, 0 the liquid and 1 the gas: its
+    /// conduction, its ties and, from [`Self::flux`], the limited part of its
+    /// convection and what it carries out of its minority cells through the
+    /// patches, which leaves the flux for [`Self::rows`]. `mdot` is the step's, + for condensation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn phase_faces(
+        &mut self,
+        gpu: &Gpu,
+        m: &GpuMesh,
+        phase: usize,
+        alpha: &GpuScalarField,
+        mdot: &DevBuf<Scalar>,
+        nut: Option<&GpuScalarField>,
+        dt: Scalar,
+        rho_cp: Scalar,
+    ) -> Result<()> {
+        let (nif, nbf) = (m.n_internal_faces, m.n_boundary_faces);
+        let (il, bl, all) = (nif as Label, nbf as Label, (nif + nbf) as Label);
+        let (cp, k, t) = (self.cp[phase], self.k[phase], self.kt[phase]);
+        let (gas, use_nut) = (phase as Label, Label::from(nut.is_some()));
+        if nif > 0 {
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&self.conduction_k)
+                    .arg(&mut self.k_mag_sf.f)
+                    .arg(&mut self.tie.f)
+                    .arg(&alpha.f)
+                    .arg(nut.map_or(&self.dist, |n| &n.f))
+                    .arg(mdot)
+                    .arg(&m.v)
+                    .arg(&m.mag_sf)
+                    .arg(&m.weights)
+                    .arg(&m.delta_coeffs)
+                    .arg(&m.owner)
+                    .arg(&m.neighbour)
+                    .arg(&cp)
+                    .arg(&k)
+                    .arg(&t)
+                    .arg(&use_nut)
+                    .arg(&gas)
+                    .arg(&il)
+                    .launch(cfg_for(nif))?;
+            }
+        }
+        if nbf > 0 {
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&self.conduction_boundary_k)
+                    .arg(&mut self.k_mag_sf.bf)
+                    .arg(&mut self.tie.bf)
+                    .arg(&mut self.flux.bf)
+                    .arg(&mut self.b_out)
+                    .arg(&alpha.f)
+                    .arg(nut.map_or(&self.dist, |n| &n.bf))
+                    .arg(mdot)
+                    .arg(&m.v)
+                    .arg(&m.b_mag_sf)
+                    .arg(&m.b_delta_coeffs)
+                    .arg(&m.b_face_cells)
+                    .arg(&m.b_nbr_cell)
+                    .arg(&cp)
+                    .arg(&k)
+                    .arg(&t)
+                    .arg(&use_nut)
+                    .arg(&gas)
+                    .arg(&bl)
+                    .launch(cfg_for(nbf))?;
+            }
+        }
+        if nif + nbf > 0 {
+            let dt_by_rc = dt / rho_cp;
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&self.limited_k)
+                    .arg(&mut self.corr)
+                    .arg(&self.flux.f)
+                    .arg(&self.flux.bf)
+                    .arg(&self.th0[phase])
+                    .arg(&alpha.f0)
+                    .arg(&self.faces0.side)
+                    .arg(&self.faces0.s)
+                    .arg(&self.b_faces0.side)
+                    .arg(&self.b_faces0.s)
+                    .arg(&self.len)
+                    .arg(&self.b_len)
+                    .arg(&self.opp)
+                    .arg(&self.b_opp)
+                    .arg(&m.weights)
+                    .arg(&m.b_weights)
+                    .arg(&m.mag_sf)
+                    .arg(&m.b_mag_sf)
+                    .arg(&m.v)
+                    .arg(&m.owner)
+                    .arg(&m.neighbour)
+                    .arg(&m.b_face_cells)
+                    .arg(&m.b_nbr_cell)
+                    .arg(&m.b_nbr_face)
+                    .arg(&dt_by_rc)
+                    .arg(&gas)
+                    .arg(&il)
+                    .arg(&all)
+                    .launch(cfg_for(nif + nbf))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// (20.16f): the interface's part of every row of `phase` and its limited
+    /// fluxes, on the whole matrix, its boundary folded in. The liquid's solve
+    /// sees the gas of the step's start, the gas's the liquid just solved.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rows(
+        &mut self,
+        gpu: &Gpu,
+        m: &GpuMesh,
+        phase: usize,
+        alpha: &DevBuf<Scalar>,
+        mdot: &DevBuf<Scalar>,
+        a: &mut GpuLduMatrix,
+        rc_by_dt: Scalar,
+    ) -> Result<()> {
+        let n = m.n_cells;
+        let (nl, il, gas) = (n as Label, m.n_internal_faces as Label, phase as Label);
+        let other = if phase == 0 { &self.th0[1] } else { &self.th[0] };
+        // Under this share of a full cell a row is only what rounding left.
+        let none = 50.0 * Scalar::EPSILON;
+        let (f, b) = (&self.faces, &self.b_faces);
+        unsafe {
+            gpu.stream()
+                .launch_builder(&self.rows_k)
+                .arg(&mut a.diag)
+                .arg(&mut a.source)
+                .arg(&mut self.gives[phase])
+                .arg(mdot)
+                .arg(alpha)
+                .arg(other)
+                .arg(&self.corr)
+                .arg(&self.b_out)
+                .arg(&f.a_p)
+                .arg(&f.a_n)
+                .arg(&f.across)
+                .arg(&f.reference)
+                .arg(&b.a_p)
+                .arg(&b.across)
+                .arg(&b.reference)
+                .arg(&m.v)
+                .arg(&m.owner)
+                .arg(&m.neighbour)
+                .arg(&m.b_nbr_cell)
+                .arg(&m.cf_offset)
+                .arg(&m.cf_face)
+                .arg(&m.cf_own)
+                .arg(&m.bcf_offset)
+                .arg(&m.bcf_face)
+                .arg(&self.cp[phase])
+                .arg(&rc_by_dt)
+                .arg(&none)
+                .arg(&gas)
+                .arg(&il)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+        }
+        Ok(())
+    }
+
+    /// (20.16h): what the two solves gave the interface, owed to the next
+    /// step; then, with a kinetic resistance, the liquid is settled with the
+    /// gas for the heat that passed between them.
+    pub(crate) fn find(&mut self, gpu: &Gpu, m: &GpuMesh, alpha: &DevBuf<Scalar>, dt: Scalar) -> Result<()> {
         let n = m.n_cells;
         let nl = n as Label;
         let by = dt / self.latent;
@@ -613,7 +895,10 @@ impl InterfaceHeat {
                 .arg(&mut self.pend)
                 .arg(&mut self.found)
                 .arg(&self.left)
-                .arg(&self.th)
+                .arg(&self.th[0])
+                .arg(&self.th[1])
+                .arg(&self.gives[0])
+                .arg(&self.gives[1])
                 .arg(&f.side)
                 .arg(&f.a_p)
                 .arg(&f.a_n)
@@ -631,6 +916,33 @@ impl InterfaceHeat {
                 .arg(&m.bcf_offset)
                 .arg(&m.bcf_face)
                 .arg(&by)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+        }
+        if self.kinetic.kind == 0 {
+            return Ok(());
+        }
+        let [liquid, gas] = &mut self.th;
+        unsafe {
+            gpu.stream()
+                .launch_builder(&self.settle_k)
+                .arg(liquid)
+                .arg(&*gas)
+                .arg(&self.th0[1])
+                .arg(&self.rc[0])
+                .arg(&m.v)
+                .arg(alpha)
+                .arg(&f.across)
+                .arg(&b.across)
+                .arg(&m.owner)
+                .arg(&m.neighbour)
+                .arg(&m.b_nbr_cell)
+                .arg(&m.cf_offset)
+                .arg(&m.cf_face)
+                .arg(&m.cf_own)
+                .arg(&m.bcf_offset)
+                .arg(&m.bcf_face)
+                .arg(&dt)
                 .arg(&nl)
                 .launch(cfg_for(n))?;
         }
@@ -681,7 +993,10 @@ impl InterfaceHeat {
                 .arg(&mut *ql)
                 .arg(&mut *qv)
                 .arg(&mut *area)
-                .arg(&self.th)
+                .arg(&self.th[0])
+                .arg(&self.th[1])
+                .arg(&self.gives[0])
+                .arg(&self.gives[1])
                 .arg(&f.side)
                 .arg(&f.a_p)
                 .arg(&f.a_n)
@@ -718,7 +1033,7 @@ impl InterfaceHeat {
                 .launch_builder(&self.liquid_heat_k)
                 .arg(&mut *ql)
                 .arg(alpha)
-                .arg(&self.th)
+                .arg(&self.th[0])
                 .arg(&m.v)
                 .arg(&nl)
                 .launch(cfg_for(n))?;
@@ -729,8 +1044,8 @@ impl InterfaceHeat {
         Ok(out)
     }
 
-    /// `T - T_sat` of the cells, from the last solve.
-    pub(crate) fn superheat(&self) -> &DevBuf<Scalar> {
+    /// `T - T_sat` of the liquid and of the gas, from the last solve.
+    pub(crate) fn superheat(&self) -> &[DevBuf<Scalar>; 2] {
         &self.th
     }
 
@@ -770,7 +1085,8 @@ pub mod twin {
     use crate::DVec3;
 
     /// One crossing face between `P` and `N`, `d` apart: the liquid fraction,
-    /// `T - T_sat` and conductivity of both (20.16b), (20.16c), (20.16g).
+    /// and `T - T_sat` and conductivity of the phase of each (20.16a), (20.16b),
+    /// (20.16i).
     #[allow(clippy::too_many_arguments)]
     pub fn link(
         alpha: [f64; 2],
@@ -791,7 +1107,7 @@ pub mod twin {
             s = at_face;
         }
         let liquid = alpha[0] >= 0.5;
-        let g = |k: f64, s: f64| k * s_f.mag() / (s.max(1e-3) * d.mag());
+        let g = |k: f64, s: f64| k * s_f.mag() / (0.5 * (s + 0.5) * d.mag());
         let (gp, gn) = (g(k[0], s), g(k[1], 1.0 - s));
         let area = n.dot(s_f).abs();
         let side = if liquid { 1 } else { -1 };
@@ -875,16 +1191,64 @@ pub mod twin {
         out
     }
 
-    /// (20.16e): the mass each cell finds in `dt`.
-    pub fn found(hm: &HostMesh, l: &[Vec<Link>; 2], th: &[f64], dt_by_l: f64) -> Vec<f64> {
+    /// (20.16f): `cp m` of the liquid and of the gas, W/K, on the cells that
+    /// hold less than half of the phase and touch none that holds more; `m`,
+    /// kg/s, is what a cell evaporates.
+    pub fn gives(hm: &HostMesh, alpha: &[f64], m: &[f64], cp: [f64; 2]) -> [Vec<f64>; 2] {
+        let liquid = |c: usize| alpha[c] >= 0.5;
+        // Has the cell a liquid, a gas neighbour?
+        let mut near = vec![[false; 2]; hm.n_cells];
+        for f in 0..hm.n_internal_faces {
+            let (p, n) = (hm.owner[f] as usize, hm.neighbour[f] as usize);
+            near[p][usize::from(!liquid(n))] = true;
+            near[n][usize::from(!liquid(p))] = true;
+        }
+        for i in 0..hm.n_boundary_faces {
+            if let Ok(n) = usize::try_from(hm.b_nbr_cell[i]) {
+                near[hm.b_face_cells[i] as usize][usize::from(!liquid(n))] = true;
+            }
+        }
+        let of = |k: usize, sign: f64| {
+            (0..hm.n_cells)
+                .map(|c| if liquid(c) == (k == 0) || near[c][k] { 0.0 } else { cp[k] * (sign * m[c]).max(0.0) })
+                .collect()
+        };
+        [of(0, 1.0), of(1, -1.0)]
+    }
+
+    /// (20.16h): what a liquid cell's `T - T_sat` gains after the two solves,
+    /// `gas` now and at the step's start; `rc` its `alpha rho cp`.
+    pub fn settled(hm: &HostMesh, l: &[Vec<Link>; 2], gas: [&[f64]; 2], rc: &[f64], dt: f64) -> Vec<f64> {
+        let v = hm.geom64().v;
         faces(hm, l)
             .iter()
             .enumerate()
             .map(|(c, fs)| {
-                fs.iter()
+                let liquid = fs.iter().filter(|(k, own, _)| (k.side > 0) == *own);
+                liquid.map(|&(k, _, o)| k.across * (gas[0][o] - gas[1][o])).sum::<f64>() * dt / (rc[c] * v[c]).max(1e-300)
+            })
+            .collect()
+    }
+
+    /// (20.16h): the mass each cell finds in `dt`, from `T - T_sat` of the
+    /// liquid, before it is [`settled`], and of the gas and from [`gives`].
+    pub fn found(
+        hm: &HostMesh,
+        l: &[Vec<Link>; 2],
+        th: [&[f64]; 2],
+        gives: &[Vec<f64>; 2],
+        dt_by_l: f64,
+    ) -> Vec<f64> {
+        faces(hm, l)
+            .iter()
+            .enumerate()
+            .map(|(c, fs)| {
+                let crossed: f64 = fs
+                    .iter()
                     .map(|&(k, own, other)| {
                         let (p, n) = if own { (c, other) } else { (other, c) };
-                        let q = k.a_p * (th[p] - k.reference) + k.a_n * (th[n] - k.reference);
+                        let ((x, a), (y, b)) = if k.side > 0 { ((p, k.a_p), (n, k.a_n)) } else { ((n, k.a_n), (p, k.a_p)) };
+                        let q = a * (th[0][x] - k.reference) + b * (th[1][y] - k.reference);
                         let liquid = (k.side > 0) == own;
                         if (q > 0.0) != liquid {
                             q * dt_by_l
@@ -892,12 +1256,13 @@ pub mod twin {
                             0.0
                         }
                     })
-                    .sum()
+                    .sum();
+                crossed + (gives[0][c] * th[0][c] + gives[1][c] * th[1][c]) * dt_by_l
             })
             .collect()
     }
 
-    /// (20.16f): what each cell is asked for out of what is owed.
+    /// (20.16j): what each cell is asked for out of what is owed.
     pub fn share_out(hm: &HostMesh, l: &[Vec<Link>; 2], pend: &[f64], alpha: &[f64], rho1: f64) -> Vec<f64> {
         let fs = faces(hm, l);
         let v = hm.geom64().v;

@@ -1401,7 +1401,7 @@ fn run(o: &Options) -> Result<()> {
             sci(k.pending_mass, 2)
         );
         // Superheat in the bulk is not converted: there is no nucleation.
-        let (a, th) = (gpu.download(&vof.alpha().f)?, vof.superheat().map(|b| gpu.download(b)).transpose()?);
+        let (a, th) = (gpu.download(&vof.alpha().f)?, vof.superheat().map(|[liquid, _]| gpu.download(liquid)).transpose()?);
         let liquid = a.iter().zip(th.iter().flatten()).take(hm.n_cells).filter(|(a, _)| **a >= 0.5);
         let most = liquid.map(|(_, th)| f64::from(*th)).fold(f64::NEG_INFINITY, f64::max);
         println!("largest T - TSat in a cell of liquid: {} K", g(most));
@@ -3111,6 +3111,9 @@ mod vof_tests {
         let upside = with("ihRm", "");
         edit(&upside, "constant/transportProperties", "(water air)", "(air water)");
         assert!(run_case(&upside, &[]).is_err(), "(m) the gas listed as the liquid must be refused");
+        let central = with("ihRn", "");
+        edit(&central, "system/fvSchemes", RHO_T, "div(rhoPhi,T)    Gauss linear;");
+        check("n", &central, &[], &["div(rhoPhi,T)", "SPEC-LIT 20.16"]);
     }
 
     /// T-A5 (D17-U01a, SPEC-LIT 8.5 and 20.5): the open dam break fixes p_rgh on its atmosphere, so a stated
