@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::time::Instant;
 
 use crate::abi::*;
-use crate::case::{Case, Side};
+use crate::case::{Case, Side, Thermal};
 use crate::gpu::{Buf, Event, Gpu, Pinned};
 use crate::motion::Path6;
 use crate::program::{walk, Arg, Graph, Kernel, Op};
@@ -81,6 +81,8 @@ pub struct Solver {
     _bytes: Buf<u8>,
     _doubles: Buf<f64>,
     _longs: Buf<i64>,
+    _shorts: Buf<u16>,
+    awake: Buf<i32>,
     ctl: Buf<Ctl>,
     _ring: Buf<Row>,
     pub gpu: Gpu,
@@ -197,6 +199,11 @@ impl Solver {
         g.p = take(full);
         g.pd = take(full);
         g.ap = take(full);
+        // Phase change alone; `rate` is of integers as wide.
+        let mut heat_fields = [0u64; 10];
+        if case.heat.is_some() {
+            heat_fields = std::array::from_fn(|_| take(full));
+        }
         let floats = gpu.zeros::<f32>(used)?;
         let base = floats.at;
         for l in &mut lev {
@@ -214,6 +221,8 @@ impl Solver {
         }
         let bytes = gpu.zeros::<u8>(full)?;
         g.c = bytes.at;
+        let awake = gpu.zeros::<i32>(case.cells[0].div_ceil(32) * case.cells[1].div_ceil(8) * case.cells[2])?;
+        let shorts = gpu.zeros::<u16>(if case.heat.is_some() { full } else { 0 })?;
 
         let grid = |n: [usize; 3]| [n[0].div_ceil(32) as u32, n[1].div_ceil(8) as u32, n[2] as u32];
         let cells = grid(n);
@@ -227,7 +236,10 @@ impl Solver {
             _ => Vec::new(),
         };
         let doubles = gpu.zeros::<f64>(2 * parts as usize + table.len())?;
-        let longs = gpu.zeros::<i64>(6 * parts as usize)?;
+        // the sums a block, the history's six or phase change's eleven, then
+        // what is owed
+        let owed_at = up(11 * parts as usize, 32);
+        let longs = gpu.zeros::<i64>(if case.heat.is_some() { owed_at + 2 * full } else { 6 * parts as usize })?;
         let ctl = gpu.zeros::<Ctl>(1)?;
         let ring = gpu.zeros::<Row>(RING)?;
         (g.part, g.ipart, g.ctl, g.ring) = (doubles.at, longs.at, ctl.at, ring.at);
@@ -265,6 +277,30 @@ impl Solver {
         let lap: f64 = h[..dims].iter().map(|v| 1.0 / (v * v)).sum();
         let nu = worst_viscosity(case.rho, case.mu);
         g.visc_dt = if nu > 0.0 { 0.225 / (nu * lap) } else { 1e30 };
+        if let Some(q) = &case.heat {
+            g.heat = 1;
+            let [a, b, c, d, e, f, i, j, k, l] = heat_fields.map(|p| p + base);
+            (g.th, g.th0, g.tau, g.area, g.rate) = ([[a, b], [c, d]], e, [f, i], j, [k, l]);
+            g.face = shorts.at;
+            g.awake = awake.at;
+            g.grid = [cells[0] as i32, cells[1] as i32];
+            g.owed = [0, 1].map(|m| longs.at + 8 * (owed_at + m * full) as u64);
+            let cap: [f64; 2] = std::array::from_fn(|p| case.rho[p] * q.cp[p]);
+            let kd: [f64; 2] = std::array::from_fn(|p| q.kappa[p] / cap[p]);
+            g.kd = kd.map(|v| v as f32);
+            g.vol = cap.map(|c| (c / (case.rho[0] * q.latent)) as f32);
+            for (s, t) in q.sides.iter().enumerate() {
+                (g.tbc[s], g.tval[s]) = match t {
+                    Thermal::Insulated => (0, [0.0; 2]),
+                    Thermal::Held(t) => (1, [(t - q.t_sat) as f32; 2]),
+                    Thermal::Flux(w) => (2, cap.map(|c| (w / c) as f32)),
+                    Thermal::Inflow(t) => (3, [(t - q.t_sat) as f32; 2]),
+                };
+            }
+            // conduction between cells is explicit: stable to 1/2, a side held
+            // at a temperature counts twice
+            g.visc_dt = g.visc_dt.min(0.25 / (kd[0].max(kd[1]) * lap));
+        }
         g.motion_dt = case.motion.as_ref().map_or(1e30, |m| m.step());
         g.dt_max = o.max_dt;
         (g.tol_rel, g.tol_abs) = (o.tol_rel, o.tol_abs);
@@ -324,11 +360,22 @@ impl Solver {
         for (m, d) in order.iter().enumerate() {
             let src = Arg::I(m as i32 % 2);
             pair.push(onf("liquidFlux", &[Arg::I(*d), src, Arg::I(i32::from(m % dims == 0))])?);
-            pair.push(onf("transport", &[Arg::I(*d), src])?);
+            pair.push(if case.heat.is_some() {
+                onf("transportHeat", &[Arg::I(*d), src, Arg::I(i32::from(m % dims == 0))])?
+            } else {
+                onf("transport", &[Arg::I(*d), src])?
+            });
         }
         pair.push(k("pairEnd", one, one, &[])?);
         let row = |initial: i32| k("stepEnd", one, BLOCK, &[Arg::I(parts), Arg::I(initial)]);
-        step.extend([Op::While(C_PAIR, pair), on("tankSums", &[])?, row(0)?]);
+        step.push(Op::While(C_PAIR, pair));
+        if case.heat.is_some() {
+            for name in ["surfaceAge", "surfaceHeat", "exchangeHeat", "evaporate"] {
+                step.push(on(name, &[])?);
+            }
+            step.push(k("heatEnd", one, BLOCK, &[Arg::I(parts)])?);
+        }
+        step.extend([on("tankSums", &[])?, row(0)?]);
         let ops = vec![k("batchBegin", one, one, &[])?, Op::While(C_STEP, step)];
         let first_row = vec![on("tankSums", &[])?, row(1)?];
 
@@ -356,17 +403,21 @@ impl Solver {
         let mut s = Self {
             ops, first_row, graph, slots: [slot()?, slot()?], totals: Totals::default(), parts,
             batch: if cells_all < 8_000_000 { 16 } else { 4 },
-            floats, _bytes: bytes, _doubles: doubles, _longs: longs, ctl, _ring: ring, gpu, g, case,
+            floats, _bytes: bytes, _doubles: doubles, _longs: longs, _shorts: shorts, awake, ctl, _ring: ring, gpu, g, case,
         };
         let a = s.case.fractions();
         s.set_fractions(&a)?;
         s.set_velocity(s.case.velocity)?;
+        if s.case.heat.is_some() {
+            let th = s.case.superheats();
+            s.set_superheats([&th[0], &th[1]])?;
+        }
         Ok(s)
     }
 
     /// Bytes on the device.
     pub fn memory(&self) -> usize {
-        self.floats.len * 4 + self._bytes.len + self._doubles.len * 8 + self._longs.len * 8
+        self.floats.len * 4 + self._bytes.len + self._doubles.len * 8 + self._longs.len * 8 + self._shorts.len * 2
     }
 
     fn padded(&self) -> usize {
@@ -439,6 +490,41 @@ impl Solver {
         self.g.xref = std::array::from_fn(|d| if count > 0 { (0.5 * sum[d] as f64 / count as f64 * h[d]) as f32 } else { 0.0 });
         self.put(self.g.a[0], &v)?;
         self.push_globals()
+    }
+
+    /// Sets each phase's temperature above saturation (cells, x fastest) and
+    /// gives any surface the case's age. After `set_fractions`: the books of
+    /// volume and heat start here.
+    pub fn set_superheats(&mut self, th: [&[f32]; 2]) -> Result<()> {
+        let n = self.case.cells;
+        let mut c = self.control()?;
+        for (ph, th) in th.iter().enumerate() {
+            assert_eq!(th.len(), n.iter().product::<usize>());
+            let mut v = vec![0.0f32; self.padded()];
+            for k in 0..n[2] {
+                for j in 0..n[1] {
+                    let from = n[0] * (j + n[1] * k);
+                    let at = self.index(0, j, k);
+                    v[at..at + n[0]].copy_from_slice(&th[from..from + n[0]]);
+                }
+            }
+            self.put(self.g.th[0][ph], &v)?;
+            self.put(self.g.th[1][ph], &v)?;
+            let a = self.field(self.g.a[0])?;
+            let part = |a: f32| f64::from(if ph == 0 { a } else { 1.0 - a });
+            if ph == 0 {
+                c.volume0 = a.iter().map(|a| (f64::from(*a) * 16777216.0).round_ties_even()).sum::<f64>() / 16777216.0;
+            }
+            c.content[ph] = a.iter().zip(&v).map(|(a, t)| part(*a) * f64::from(*t)).sum();
+        }
+        c.due = c.content;
+        let age = self.case.heat.as_ref().map_or(0.0, |q| q.initial_age);
+        self.put(self.g.tau[0], &vec![age as f32; self.padded()])?;
+        // The age above is written in every block, so every block has to be
+        // gone through once before it may sleep.
+        self.awake.write(&self.gpu, &vec![1; self.awake.len])?;
+        c.age = age;
+        self.write_control(&c)
     }
 
     pub fn push_globals(&self) -> Result<()> {

@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use ofgpu_ultrafast::case::{Case, Side};
-use ofgpu_ultrafast::history::{columns, History};
+use ofgpu_ultrafast::case::{Case, Side, Thermal};
+use ofgpu_ultrafast::history::{columns, heat_columns, HeatRow, History};
 use ofgpu_ultrafast::output::Writer;
 use ofgpu_ultrafast::solver::{Options, Solver};
 use ofgpu_ultrafast::{fail, Error, Result};
@@ -94,6 +94,22 @@ fn describe(case: &Case) {
         })
         .collect();
     println!("  sides: {}", sides.join(", "));
+    if let Some(q) = &case.heat {
+        println!(
+            "  phase change: the heat that reaches the surface over the latent heat {} J/kg, saturation at {} K; cp {:?} J/(kg K), \
+             kappa {:?} W/(m K); the surface's thermal layer from its age, {} s at the start",
+            q.latent, q.t_sat, q.cp, q.kappa, q.initial_age
+        );
+        let walls: Vec<String> = (0..6)
+            .filter_map(|s| match q.sides[s] {
+                Thermal::Insulated => None,
+                Thermal::Held(t) => Some(format!("{} held at {t} K", names[s])),
+                Thermal::Flux(q) => Some(format!("{} {q} W/m2 into the tank", names[s])),
+                Thermal::Inflow(t) => Some(format!("{} lets in gas of {t} K", names[s])),
+            })
+            .collect();
+        println!("  heat through the sides: {}", if walls.is_empty() { "none".into() } else { walls.join(", ") });
+    }
     if let Some(m) = &case.motion {
         println!("  {}", m.describe());
     }
@@ -139,7 +155,7 @@ fn run(args: &[String]) -> Result<()> {
     let (mut history, mut writer) = (None, None);
     if !cli.no_write {
         std::fs::create_dir_all(&out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
-        history = Some(History::create(&out)?);
+        history = Some(History::create(&out, s.case.heat.is_some())?);
         writer = Some(Writer::new(&s, &out)?);
     }
     let end = s.case.end_time;
@@ -147,7 +163,7 @@ fn run(args: &[String]) -> Result<()> {
     let first = s.initial_row()?;
     let v0 = columns(&case, &first)[10];
     if let Some(h) = &mut history {
-        h.row(&columns(&case, &first))?;
+        h.row(&columns(&case, &first), heat_columns(&case, &first, v0))?;
     }
     if let (Some(w), Some(_)) = (&mut writer, cli.write) {
         w.write(&s, 0.0)?;
@@ -157,6 +173,7 @@ fn run(args: &[String]) -> Result<()> {
     let (mut worst, mut fastest, mut volume, mut gone, mut co) = (0.0f64, 0.0f64, v0, 0.0f64, 0.0f64);
     let cell = case.spacing().iter().product::<f64>();
     let mut n_write = 0u64;
+    let mut heat: Option<HeatRow> = None;
     loop {
         n_write += 1;
         let stop = cli.write.map_or(end, |d| (d * n_write as f64).min(end));
@@ -164,8 +181,9 @@ fn run(args: &[String]) -> Result<()> {
         s.run_to(stop, &mut |r| {
             let v = columns(&case, r);
             if let Some(h) = &mut history {
-                h.row(&v)?;
+                h.row(&v, heat_columns(&case, r, v0))?;
             }
+            heat = heat_columns(&case, r, v0);
             (volume, gone) = (v[10], r.v[24] * cell);
             worst = worst.max(r.v[21]);
             fastest = fastest.max(r.v[18]);
@@ -216,8 +234,23 @@ fn run(args: &[String]) -> Result<()> {
         "liquid volume: {:.2e} of it left through the open side, drift {:+.2e} beyond that; alpha at most {worst:.1e} outside [0, 1]; \
          nothing was clipped",
         gone / v0,
-        (volume + gone) / v0 - 1.0
+        (volume + gone + heat.map_or(0.0, |q| q.evaporated / case.rho[0])) / v0 - 1.0
     );
+    if let Some(q) = heat {
+        println!(
+            "evaporated: {:.4e} kg, {:.3} % of the liquid a day on average; {:.1e} kg more is owed and not yet out of the volume; the \
+             heat over the latent heat is {:.4e} kg",
+            q.evaporated,
+            100.0 * 86400.0 * q.evaporated / (case.rho[0] * v0 * end),
+            q.owed,
+            q.by_heat
+        );
+        println!(
+            "  the surface's layer is {:.2} s old in the mean; warmest liquid {:+.3} K from saturation; the vapour left out of the flow \
+             would leave the surface at {:.1e} m/s at most",
+            q.age, q.warmest, q.left_out
+        );
+    }
     if t.launches > 0 {
         println!("{} launches", t.launches);
     }

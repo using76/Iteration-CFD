@@ -54,9 +54,16 @@ struct Ctl {
     int cond[4];
     int hold, diverged, n_batch, batch_max, pairs, npairs, it, it_peak, unconverged, warm;
     int pairs_peak, pad;
+    // Phase change (THEORY.md 9), 0 without it. Volumes in cells of liquid,
+    // heats of the last step in K cells, areas in cells/m.
+    double evaporated, heat[2], area, age, warm_max, content[2], left_out, out, out_step;
+    // The books (THEORY.md 9.5): what the liquid's volume and each phase's heat
+    // must be, what is to be mended in the next step, what was so far.
+    double volume0, due[2], mend_volume, mend_heat[2], mended_volume, mended_heat[2];
+    long long owed, side[2]; // 2^-50 cells; heat out through the sides, 2^-36 K cells
 };
 
-struct Row { double v[25]; };
+struct Row { double v[40]; };
 
 struct Globals {
     Level L[MAX_LEVELS];
@@ -79,6 +86,19 @@ struct Globals {
     Ctl *ctl;
     Row *ring;
     unsigned long long handle[4];
+    // Phase change alone: null and 0 without it. Index 0 the liquid, 1 the gas.
+    int heat;
+    float kd[2];           // k/(rho cp), m2/s
+    float vol[2];          // liquid evaporated by the heat of 1 K in a cell of the phase, cells
+    int tbc[6];            // T on a side: 0 no flux, 1 held, 2 a heat flux, 3 the gas that enters
+    float tval[6][2];      // K above saturation, or K m/s for either phase
+    float *th[2][2], *th0; // [buffer][phase], K above saturation; the substep's start
+    float *tau[2];         // age of the surface in the cell, s; below 0: no surface
+    float *area;           // the surface's, 1/m of the cell's volume
+    unsigned short *face;  // its direction: see packFace
+    int *awake, grid[2];   // a block of cells: is anything of this in it
+    int *rate[2];          // share of its heat a cell gives in the step, 2^-30
+    long long *owed[2];    // liquid to evaporate, 2^-50 cells: left over, and new
 };
 
 extern __constant__ Globals G;

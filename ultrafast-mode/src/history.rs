@@ -17,6 +17,68 @@ use crate::{Error, Result};
 
 pub const HEADER: &str = "t,tx,ty,tz,rx,ry,rz,geffx,geffy,geffz,liquidVolume,cx,cy,cz,interfaceArea";
 
+/// What a case with phase change adds: `ofgpu-vof`'s columns with InterfaceHeat
+/// (rust/SPEC-LIT.md 20.16), then the mean age of the surface's layer, s.
+/// `liquidMassRate` is the liquid's own change: below 0 it evaporates.
+pub const HEAT_HEADER: &str = ",liquidMassRate,evaporatedMass,liquidHeat,vapourHeat,interfaceAreaLinks,meanHTC,borPerDay,meanLayerAge";
+
+/// The figures of phase change in a row, SI: rates over the step, masses since
+/// the start.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeatRow {
+    pub liquid_mass_rate: f64,
+    /// Out of the liquid's volume.
+    pub evaporated: f64,
+    pub liquid_heat: f64,
+    pub vapour_heat: f64,
+    pub area: f64,
+    /// `None` without a superheat or a surface.
+    pub htc: Option<f64>,
+    pub bor: f64,
+    pub age: f64,
+    /// The heat that reached the surface over the latent heat, kg.
+    pub by_heat: f64,
+    /// Not yet out of the liquid's volume, kg.
+    pub owed: f64,
+    /// Largest speed of the vapour that is not in the flow, so far, m/s.
+    pub left_out: f64,
+    /// Largest superheat in a cell of liquid, K.
+    pub warmest: f64,
+    /// J above saturation that each phase holds.
+    pub content: [f64; 2],
+    /// What the flow's rounding and the pressure's residual made of liquid,
+    /// taken back at the surface so far: m3, and J of the liquid's heat.
+    pub mended: [f64; 2],
+}
+
+/// `None` in a case without phase change. `liquid0` is the volume the run
+/// started with, m3.
+pub fn heat_columns(case: &Case, r: &Row, liquid0: f64) -> Option<HeatRow> {
+    let q = case.heat.as_ref()?;
+    let cell: f64 = case.spacing().iter().product();
+    let (kg, dt) = (case.rho[0] * cell, r.v[15]);
+    let cap: [f64; 2] = std::array::from_fn(|i| case.rho[i] * q.cp[i] * cell);
+    let per = |v: f64| if dt > 0.0 { v / dt } else { 0.0 };
+    let (rate, area, mean) = (per(r.v[26] * kg), r.v[29] * cell, r.v[30]);
+    let liquid_heat = per(r.v[27] * cap[0]);
+    Some(HeatRow {
+        liquid_mass_rate: -rate,
+        evaporated: r.v[25] * kg,
+        liquid_heat,
+        vapour_heat: per(r.v[28] * cap[1]),
+        area,
+        htc: (mean.abs() >= 1e-6 && area > 0.0).then(|| liquid_heat / (area * mean)),
+        bor: 100.0 * 86400.0 * rate / (case.rho[0] * liquid0),
+        age: r.v[33],
+        by_heat: r.v[31] * kg,
+        owed: r.v[32] * kg,
+        left_out: r.v[34],
+        warmest: r.v[35],
+        content: std::array::from_fn(|i| r.v[36 + i] * cap[i]),
+        mended: [r.v[38] * cell, r.v[39] * cap[0]],
+    })
+}
+
 /// A device row in the file's units: t s; m and degrees; m/s^2; m^3; m; m^2.
 pub fn columns(case: &Case, r: &Row) -> [f64; 15] {
     let h = case.spacing();
@@ -40,17 +102,24 @@ pub fn columns(case: &Case, r: &Row) -> [f64; 15] {
 pub struct History(std::io::BufWriter<std::fs::File>);
 
 impl History {
-    pub fn create(dir: &Path) -> Result<Self> {
+    pub fn create(dir: &Path, heat: bool) -> Result<Self> {
         let p = dir.join("tankHistory.csv");
         let f = std::fs::File::create(&p).map_err(|e| Error(format!("{}: {e}", p.display())))?;
         let mut w = std::io::BufWriter::new(f);
-        writeln!(w, "{HEADER}").map_err(|e| Error(e.to_string()))?;
+        writeln!(w, "{HEADER}{}", if heat { HEAT_HEADER } else { "" }).map_err(|e| Error(e.to_string()))?;
         Ok(Self(w))
     }
-    pub fn row(&mut self, v: &[f64; 15]) -> Result<()> {
+    pub fn row(&mut self, v: &[f64; 15], heat: Option<HeatRow>) -> Result<()> {
         let mut line = format!("{}", v[0]);
         for x in &v[1..] {
             line.push_str(&format!(",{x:e}"));
+        }
+        if let Some(q) = heat {
+            let htc = q.htc.map(|v| format!("{v:e}")).unwrap_or_default();
+            line.push_str(&format!(
+                ",{:e},{:e},{:e},{:e},{:e},{htc},{:e},{:e}",
+                q.liquid_mass_rate, q.evaporated, q.liquid_heat, q.vapour_heat, q.area, q.bor, q.age
+            ));
         }
         line.push('\n');
         self.0.write_all(line.as_bytes()).map_err(|e| Error(e.to_string()))

@@ -36,11 +36,10 @@ pub struct Writer {
 
 impl Writer {
     pub fn new(s: &Solver, dir: &Path) -> Result<Self> {
-        let n: usize = s.case.cells.iter().product();
         let (jobs, inbox) = sync_channel::<(f64, Stage)>(2);
         let (back, free) = sync_channel(2);
         for _ in 0..2 {
-            back.send(Stage { buf: s.gpu.zeros(5 * n)?, ready: Event::new()? }).expect("room for two");
+            back.send(Stage { buf: s.gpu.zeros(values(&s.case))?, ready: Event::new()? }).expect("room for two");
         }
         let (ctx, case, dir) = (s.gpu.ctx.clone(), s.case.clone(), dir.to_path_buf());
         let thread = std::thread::spawn(move || -> Result<()> {
@@ -48,17 +47,21 @@ impl Writer {
             let mut stream = std::ptr::null_mut();
             // SAFETY: a stream of this thread's own.
             ok(unsafe { sys::cuStreamCreate(&mut stream, 0) }, "cuStreamCreate")?;
-            let mut host = Pinned::<f32>::new(5 * n)?;
+            let mut host = Pinned::<f32>::new(values(&case))?;
             let copied = Event::new()?;
             let mut times: Vec<(f64, String)> = Vec::new();
             for (t, stage) in inbox {
                 stage.ready.hold(stream)?;
-                host.copy_from(stage.buf.at, 5 * n, stream)?;
+                host.copy_from(stage.buf.at, values(&case), stream)?;
                 copied.record(stream)?;
                 copied.wait()?;
                 // The solver may be gone already, having nothing more to write.
                 let _ = back.send(stage);
                 let file = format!("{}_{:04}.vti", case.name, times.len());
+                if let Some(q) = &case.heat {
+                    let n = 5 * (values(&case) / 6);
+                    host.slice_mut()[n..].iter_mut().for_each(|t| *t = (f64::from(*t) + q.t_sat) as f32);
+                }
                 write_vti(&dir.join(&file), &case, host.slice())?;
                 times.push((t, file));
                 write_pvd(&dir.join(format!("{}.pvd", case.name)), &times)?;
@@ -98,7 +101,12 @@ impl Writer {
     }
 }
 
-/// `v`: alpha, then U by cell, then p_rgh, x fastest.
+/// Values of a file: alpha, U, p_rgh, and T with phase change.
+fn values(case: &Case) -> usize {
+    case.cells.iter().product::<usize>() * if case.heat.is_some() { 6 } else { 5 }
+}
+
+/// `v`: alpha, then U by cell, then p_rgh and T, x fastest.
 fn write_vti(path: &PathBuf, case: &Case, v: &[f32]) -> Result<()> {
     let [nx, ny, nz] = case.cells;
     let n = nx * ny * nz;
@@ -111,7 +119,10 @@ fn write_vti(path: &PathBuf, case: &Case, v: &[f32]) -> Result<()> {
         o[0], o[1], o[2], h[0], h[1], h[2], case.phases[0]
     );
     let alpha = format!("alpha.{}", case.phases[0]);
-    let arrays = [(alpha.as_str(), 1, 0..n), ("U", 3, n..4 * n), ("p_rgh", 1, 4 * n..5 * n)];
+    let mut arrays = vec![(alpha.as_str(), 1, 0..n), ("U", 3, n..4 * n), ("p_rgh", 1, 4 * n..5 * n)];
+    if case.heat.is_some() {
+        arrays.push(("T", 1, 5 * n..6 * n));
+    }
     let mut offset = 0;
     for (name, comps, r) in &arrays {
         head.push_str(&format!(

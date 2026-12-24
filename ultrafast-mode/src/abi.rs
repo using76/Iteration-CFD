@@ -27,7 +27,7 @@ pub trait Pod: Copy {
     }
 }
 macro_rules! pod { ($($t:ty),*) => { $(impl Pod for $t {})* } }
-pod!(u8, i32, i64, u64, f32, f64, Level, Motion, Ctl, Row, Globals);
+pod!(u8, u16, i32, i64, u64, f32, f64, Level, Motion, Ctl, Row, Globals);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -103,13 +103,30 @@ pub struct Ctl {
     pub warm: i32,
     pub pairs_peak: i32,
     pub pad: i32,
+    pub evaporated: f64,
+    pub heat: [f64; 2],
+    pub area: f64,
+    pub age: f64,
+    pub warm_max: f64,
+    pub content: [f64; 2],
+    pub left_out: f64,
+    pub out: f64,
+    pub out_step: f64,
+    pub volume0: f64,
+    pub due: [f64; 2],
+    pub mend_volume: f64,
+    pub mend_heat: [f64; 2],
+    pub mended_volume: f64,
+    pub mended_heat: [f64; 2],
+    pub owed: i64,
+    pub side: [i64; 2],
 }
 
 /// See `writeRow` in cuda/uf.cu for the columns.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Row {
-    pub v: [f64; 25],
+    pub v: [f64; 40],
 }
 
 #[repr(C)]
@@ -160,4 +177,18 @@ pub struct Globals {
     pub ctl: Ptr,
     pub ring: Ptr,
     pub handle: [u64; 4],
+    pub heat: i32,
+    pub kd: [f32; 2],
+    pub vol: [f32; 2],
+    pub tbc: [i32; 6],
+    pub tval: [[f32; 2]; 6],
+    pub th: [[Ptr; 2]; 2],
+    pub th0: Ptr,
+    pub tau: [Ptr; 2],
+    pub area: Ptr,
+    pub face: Ptr,
+    pub awake: Ptr,
+    pub grid: [i32; 2],
+    pub rate: [Ptr; 2],
+    pub owed: [Ptr; 2],
 }

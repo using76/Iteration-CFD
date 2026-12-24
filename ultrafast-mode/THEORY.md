@@ -21,6 +21,7 @@ the distance from the rotation centre. The pose is three translations and three
 angles, `R = Rz Ry Rx`, from harmonics under a smooth ramp or from a natural
 cubic spline through a table: rust/SPEC-LIT.md 20.14, whose conventions and
 formulas `frameAt` keeps. Surface tension is **not** applied; the run says so.
+Temperature and evaporation, for a case that asks for them, are section 9.
 
 ## 2. Mesh
 
@@ -226,7 +227,7 @@ root mean square of `dt div u` is below 5e-6, or the residual is below 1e-5 of
 the right-hand side. The first is what matters: with section 3.2 the volume
 changes by the sum of `c dt div u`, and what the solve leaves is also what
 disturbs a surface at rest. At 1e-5 and 2e-5 one row of V1 (3-D, 30 degrees)
-goes over its bar.
+goes over its bar. With phase change a step has one iteration at least (9.5).
 
 ## 6. Time
 
@@ -308,11 +309,180 @@ small one. On the finest level: 2 fractions, 2 x 3
 transported velocities, the projected velocity (3), flux, potential, pressure,
 search direction, its product, 3 coefficients, inverse diagonal, residual, 2
 work arrays, in f32, and one byte for `c`; the coarse levels add a seventh of
-their part.
+their part. Phase change adds 58 bytes a cell: 5 temperatures, 2 ages, the area
+and 2 shares in 4 bytes, the liquid owed twice in 8, the direction in 2 (206
+against 129 with the padding of 400,000 cells). Blocks of cells without a
+surface skip its kernels.
 
-## 9. Known limits
+## 9. Evaporation
 
-- No surface tension, turbulence, heat or phase change. Laminar walls: the
+With `vof.phaseChange`, model `InterfaceHeat`. The surface is at `T_sat`. Each
+phase has its own `th = T - T_sat`, carried by its own volume, and the heat that
+reaches the surface evaporates liquid, `m'' = q''/L`. In a cryogenic tank the
+layer in the liquid that decides `q''` is 0.1 to 1 mm thick, and cells are 5 to
+100 mm. So the layer is not resolved: its exact solution is used, with an age
+that each piece of surface carries. A case without phase change runs none of
+this and writes the same bytes as before.
+
+### 9.1 Temperature
+
+`th` moves in the split sweeps of section 3 with the volumes `F` (liquid) and
+`u - F` (gas), so a phase's heat goes where its volume goes. The value taken
+along is the donor's plus a limited slope (van Leer 1977); beside the surface
+the slope is the minmod of the difference to the neighbour and that to the
+surface's 0. The dilatation of a sweep belongs to one phase of a cell (section
+3.1) and comes and goes at the temperature of the substep's start, so over the
+sweeps it adds no heat. The result stays between the values that met in the
+cell; without that bound a cell nearly emptied divides rounding by nothing.
+Conduction inside a phase is explicit, in the same sweeps, over the smaller of
+the two cells' shares. Its limit on the step is `0.25/(kappa sum_d 1/h_d^2)`.
+Walls: no flux, a held temperature over half a cell, or a flux.
+
+### 9.2 The law of the layer
+
+Near a surface under a flow that stretches it at the rate `b`, with `z` the
+depth, the normal velocity is `-b z` in the liquid's frame of the surface and
+
+    dth/dt - b z dth/dz = a d2th/dz2,    th(0) = 0,  th(inf) = th_inf
+
+has the solution `th_inf erf(z / (2 sqrt(a tau)))` for any `b(t)`, if
+
+    dtau/dt = 1 - 2 b tau
+
+(put it in: the terms in `z erf'` cancel). For constant `b` over a step this is
+`tau1 = tau0 e^(-x) + dt (1 - e^(-x))/x`, `x = 2 b dt`. The flux is
+`k th_inf / sqrt(pi a tau)`. A cell knows not `th_inf` but the mean over a depth
+`L`, in which the layer lies. The mean of `erf` gives, with
+`xi = L / (2 sqrt(a tau))`,
+
+    q'' = k th_mean / D,   D = sqrt(pi a tau) (erf xi - (1 - e^(-xi^2)) / (xi sqrt pi))
+
+`D` is `sqrt(pi a tau)` for a layer thin against `L`, and `L/2` for one much
+thicker, the ordinary conduction of a resolved cell: the law needs no switch
+between the two. Below `xi = 0.3` a series replaces the difference of nearly
+equal numbers. `1/sqrt(tau)` is singular at a new surface; the step uses the
+mean of `sqrt(tau)` at its two ends, which is exact for `b = 0`:
+`int dt/sqrt(tau) = 2 (sqrt tau1 - sqrt tau0)`. On the device `D` is within
+3.5e-7 and one step of `tau` within 2.4e-7 of f64.
+
+### 9.3 Where the heat is taken from
+
+A cut cell may hold a sliver. Its temperature says little and it cannot give a
+step's heat. So the heat comes from the column through the surface cell along
+the largest component of the normal, from the far end of the surface to the
+first whole cell. With `V` the column's volume and `S` its surface, `L = V/S`,
+and every cell of the column gives the same share of its heat,
+
+    e = a dt S / (D V)
+
+A cell in several columns gives `1 - exp(-sum e)`, and each surface cell gets
+its `e / sum e` of that, so what is given is what arrives. Evaporating liquid
+leaves its own cell at that cell's temperature. The column keeps this part of
+its heat, and the heat the liquid takes along is handed to the surface: without
+this, a cell being emptied keeps its superheat in ever less liquid.
+
+One step at rest often evaporates less than the last digit of `alpha`. The
+liquid due is therefore a 64-bit integer (2^-50 of a cell) in each cell, taken
+from `alpha` as far as `alpha` can show it; the rest waits. A cell without
+liquid passes what it owes to the neighbour with most.
+
+### 9.4 The age
+
+`b = -n . grad u . n` is taken in the first whole cell of liquid under the
+surface. The age comes from the point the surface was at one step before:
+linear weights along the surface, and across it whatever surface lay within two
+cells. Surface with none near it is new, `tau = 0`. `initialAge` sets the start.
+
+### 9.5 The books
+
+Evaporation lowers the level by about 1e-4 of the depth in the cases below, and
+the flow's own errors are not small against that: the drift of the volume
+(section 10) was 20 to 57 % of the evaporated volume in tanks at rest, and the
+pressure solve, which counts such a step as converged, lifted the surface again.
+So:
+
+- a step has at least one iteration of the pressure;
+- after each step the liquid's volume is compared with what it should be (the
+  start less what evaporated and what left), and the difference is taken from
+  the surface cells in the next, in proportion to their area;
+- the same for each phase's heat, in the shares of 9.3.
+
+This makes the ledger close; **it is a correction, not a proof that the
+transport is exact.** What it took back is measured in every run of the tests:
+at most 2.9e-5 of the liquid's volume, and of the heat given 1e-4 to 4e-4 at
+rest, 2e-3 to 9e-3 when sloshing (falling with the cell). The cause of the last
+is not found; the bound of 9.1 and cells nearly empty are the likely ones.
+
+Sums are 64-bit integers, 2^-28 K cells for what cells hold: 1e8 cells of 300 K
+above saturation is about their limit.
+
+### 9.6 What is left out
+
+- **The vapour's volume.** Vapour is not put into the flow. The largest speed
+  this neglects, `m''/rho_v`, is printed at the end. A sealed tank is thus held
+  at constant pressure with its vapour drawn off: no pressure rise.
+- **Turbulence** under the surface. It thins the layer; the age only knows the
+  strain that the mesh carries. **So in a violent motion the mass depends on the
+  cell.** Nitrogen in a sealed tank of 1.2 x 0.8 x 0.8 m, half full, 2 K above
+  saturation, rolling 4 degrees at its first period and swayed by 30 mm, 8 s,
+  mass over that at rest: 1.27, 1.98 and 3.2 on cells of 50, 25 and 12.5 mm;
+  hydrogen 1.30, 1.80 and 3.0. The area accounts for 1.5, 1.9 and 2.4 of the
+  flat one at the end, the rest is the age: its mean falls from 40 to 4 to
+  1.4 s, as finer cells carry smaller eddies.
+- **The heat an old layer has already given.** `initialAge` ages the layer, but
+  the cells start at the temperatures the case states, without the deficit
+  `2 sqrt(a tau/pi) th` of that layer. After 5 s at an age of 5 s the mass is
+  4.6 to 5.1 % high on 10 mm cells and 0.5 to 0.9 % on 50 mm.
+- **Kinetics.** `Tanasawa` and `Schrage` are refused by name: `ofgpu-vof` has
+  them. For nitrogen at 1 atm their resistance is far below the layer's.
+- `T_sat` is one number: no change with pressure or depth.
+
+### 9.7 Measured
+
+Nitrogen 2 K above saturation (values of rust/SPEC-LIT.md 20.16), f32, default
+maxCo. "Half space" is `2 k th sqrt(t/(pi a))/L`.
+
+| gate | bar | largest |
+|---|---|---|
+| H1 level surface at 0, 0.1, 0.5, 0.9 of a cell, 50 to 5 mm, 2.6 s, against the half space | 2 % | 0.07 % |
+| the same, 2 mm | 5 % | 0.48 % |
+| spread over the four places | 1 % | 0.30 % |
+| H1 tilted 10 and 30 degrees, 50 to 2 mm, 2-D and 3-D, by the true area | 3 % | 0.20 %, 1.3 % |
+| H2 a column carried bodily, 5 to 20 mm, up to 30 mm and 20 mm/s | 3 % | 0.69 % |
+| H2 a uniform temperature in a sloshing tank, K | 1e-5 | 2.6e-6 |
+| H3 age under steady and oscillating strain, slopes 0, 1/2, 1 | 2 % | 0.12 % |
+| H4 mass against the liquid's volume; heat given against enthalpy | 1e-3; 1e-4 | 2.7e-4; 6.9e-5 (see 9.5) |
+| wall held 1 K warmer, against the half space; wall with a flux | 1 % | 0.17 %; 2e-6 |
+
+At 30 degrees the 1.3 % is the area of the planes, 0.987 of the true one.
+
+H5, the tank of 20.16's E6, 0.2 m wide, five periods, kg on 0.01 m of depth
+(half space 1.805e-5):
+
+| cells across | at rest | at resonance | ratio |
+|---|---|---|---|
+| 25 | 1.8053e-5 | 1.8748e-5 | 1.039 |
+| 50 | 1.8059e-5 | 1.8899e-5 | 1.047 |
+| 100 | 1.8086e-5 | 1.9156e-5 | 1.059 |
+| 200 | 1.8205e-5 | 1.9691e-5 | 1.082 |
+
+At rest within 0.85 % (bar 3 %); at resonance within 4.8 % of the finest (bar
+10 %). The resonant mass still rises with the mesh, because finer cells carry
+more strain; the ratio is not converged.
+
+H6, no bar, a demonstration: 20 x 15 x 12 m, 9 m deep, sealed, rolling 5 degrees
+at its first period (3.956 s), 100 mm cells (3.6 million), ten periods: 40 s of
+wall time on a shared card, 10.45 kg, 1.25 of the half space's at rest. **Not a
+boil-off rate**: see 9.6. The mean age there, 121 s after 40 s, shows the law
+in converging flow, where `tau` grows exponentially; those places pass next to
+no heat.
+
+Speed, the column of V7: 19 to 20 % fewer steps a second with phase change (bar
+25 %), measured by turns on a card shared with other runs.
+
+## 10. Known limits
+
+- No surface tension or turbulence. Phase change as in 9.6. Laminar walls: the
   boundary layer of water in a tank is thinner than a cell, so its friction and
   the damping it gives are not resolved. V2 loses 0.3 % over five periods where
   the laminar layers would take 1.0 %.

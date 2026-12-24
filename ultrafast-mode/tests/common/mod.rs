@@ -30,6 +30,11 @@ pub struct Tank {
     /// More JSON inside `vof`.
     pub vof: String,
     pub regions: String,
+    /// More JSON inside each phase, and `initial.T`: a case with phase change.
+    pub phase: [String; 2],
+    pub t: Option<f64>,
+    /// More JSON for the wall at the lowest x.
+    pub first_wall: String,
 }
 
 impl Default for Tank {
@@ -37,6 +42,7 @@ impl Default for Tank {
         Self {
             size: [1.0, 0.8, 0.02], cells: [50, 40, 1], open: false, two_d: true, rho: [998.2, 1.2], mu: [1.002e-3, 1.8e-5],
             gravity: [0.0, -G, 0.0], end: 1.0, vof: String::new(), regions: String::new(),
+            phase: Default::default(), t: None, first_wall: String::new(),
         }
     }
 }
@@ -49,13 +55,13 @@ impl Tank {
             "mesh": {{ "kind": "cartesian", "bounds": {{ "min": [0,0,0], "max": [{a},{b},{c}] }}, "cells": [{nx},{ny},{nz}],
               "boundaries": {{ "xmin": "x0", "xmax": "x1", "ymin": "y0", "ymax": "top", "zmin": "z0", "zmax": "z1" }} }},
             "physics": {{ "gravity": {:?}, "buoyancy": "densityRatio" }},
-            "vof": {{ "phases": [ {{ "name": "water", "rho": {}, "mu": {} }}, {{ "name": "air", "rho": {}, "mu": {} }} ], "sigma": 0 {} }},
-            "patches": [ {{ "match": "z.", "kind": "{}" }}, {{ "match": "top", {} }}, {{ "match": ".*", "kind": "wall" }} ],
-            "initial": {{ "U": [0,0,0], "p": 0, "alpha": 0, "regions": [{}] }}, "run": {{ "endTime": {} }} }}"#,
-            self.gravity, self.rho[0], self.mu[0], self.rho[1], self.mu[1], self.vof,
-            if self.two_d { "empty" } else { "wall" },
+            "vof": {{ "phases": [ {{ "name": "water", "rho": {}, "mu": {}{} }}, {{ "name": "air", "rho": {}, "mu": {}{} }} ], "sigma": 0 {} }},
+            "patches": [ {{ "match": "x0", "kind": "wall"{} }}, {{ "match": "z.", "kind": "{}" }}, {{ "match": "top", {} }}, {{ "match": ".*", "kind": "wall" }} ],
+            "initial": {{ "U": [0,0,0], "p": 0, "alpha": 0{}, "regions": [{}] }}, "run": {{ "endTime": {} }} }}"#,
+            self.gravity, self.rho[0], self.mu[0], self.phase[0], self.rho[1], self.mu[1], self.phase[1], self.vof,
+            self.first_wall, if self.two_d { "empty" } else { "wall" },
             if self.open { r#""kind": "open", "p": { "type": "fixedValue", "value": 0 }"# } else { r#""kind": "wall""# },
-            self.regions, self.end
+            self.t.map(|t| format!(", \"T\": {t}")).unwrap_or_default(), self.regions, self.end
         );
         Case::parse(&text, Path::new(".")).expect("the test's case")
     }
@@ -219,6 +225,19 @@ pub fn sloshing(cells: [usize; 3]) -> Case {
 /// A column in the corner of a rolling tank half a metre deep, over a layer of
 /// water on the floor: the speed case, `scale` times 100 x 80 x 50 cells.
 pub fn column(scale: usize, end: f64) -> Case {
+    column_tank(scale, end).case()
+}
+
+/// The same with phase change; the liquid's superheat is the caller's to set.
+pub fn heated_column(scale: usize, end: f64) -> Case {
+    let mut t = column_tank(scale, end);
+    t.phase = [r#", "cp": 4182, "kappa": 0.6"#.into(), r#", "cp": 1005, "kappa": 0.026"#.into()];
+    t.vof += r#", "phaseChange": { "model": "InterfaceHeat", "TSat": 350, "latentHeat": 2.26e6 }"#;
+    t.t = Some(350.0);
+    t.case()
+}
+
+fn column_tank(scale: usize, end: f64) -> Tank {
     Tank {
         size: [1.0, 0.8, 0.5],
         cells: [100 * scale, 80 * scale, 50 * scale],
@@ -231,5 +250,4 @@ pub fn column(scale: usize, end: f64) -> Case {
             .into(),
         ..Tank::default()
     }
-    .case()
 }

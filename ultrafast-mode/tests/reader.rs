@@ -11,8 +11,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ofgpu_ultrafast::case::{Case, Side};
-use ofgpu_ultrafast::history::HEADER;
+use ofgpu_ultrafast::case::{Case, Side, Thermal};
+use ofgpu_ultrafast::history::{HEADER, HEAT_HEADER};
 
 fn shipped(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../cases").join(name)
@@ -132,4 +132,101 @@ fn options_it_does_not_know_are_refused() {
     }
     let (ok, text) = program(&[case, "-check"]);
     assert!(ok && text.contains("can be run") && !text.contains("steps/s"));
+}
+
+/// The shipped sloshing case, water 2 K above saturation under vapour at it,
+/// with one piece of its text replaced.
+fn hot(from: &str, to: &str) -> Result<String, String> {
+    let mut text = std::fs::read_to_string(shipped("sloshingTank.jsonc")).unwrap();
+    for (a, b) in [
+        ("\"motion\": {", "\"phaseChange\": { \"model\": \"InterfaceHeat\", \"TSat\": 350, \"latentHeat\": 2.26e6 }, \"motion\": {"),
+        ("\"rho\": 998.2,", "\"rho\": 998.2, \"cp\": 4182, \"kappa\": 0.6,"),
+        ("\"rho\": 1.2,", "\"rho\": 1.2, \"cp\": 1005, \"kappa\": 0.026,"),
+        ("\"alpha\": 0,", "\"alpha\": 0, \"T\": 350,"),
+        ("\"alpha\": 1", "\"alpha\": 1, \"T\": 352"),
+        (from, to),
+    ] {
+        assert!(text.contains(a), "no {a} in the case");
+        text = text.replacen(a, b, 1);
+    }
+    Case::parse(&text, Path::new(".")).map(|_| text).map_err(|e| e.0)
+}
+
+#[test]
+fn phase_change_is_read() {
+    let c = Case::parse(&hot("\"TSat\": 350", "\"TSat\": 350, \"kinetics\": \"none\", \"initialAge\": 4, \"layer\": \"age\"").unwrap(), Path::new(".")).unwrap();
+    let q = c.heat.as_ref().unwrap();
+    assert_eq!((q.t_sat, q.latent, q.initial_age, q.start), (350.0, 2.26e6, 4.0, 350.0));
+    assert_eq!((q.cp, q.kappa), ([4182.0, 1005.0], [0.6, 0.026]));
+    assert_eq!((&q.sides[0], &q.sides[3]), (&Thermal::Insulated, &Thermal::Inflow(350.0)));
+    let [liquid, gas] = c.superheats();
+    assert_eq!((liquid[0], gas[0], liquid[50 * 39], gas[50 * 39]), (2.0, 0.0, 0.0, 0.0));
+    for (t, want) in [
+        ("{ \"type\": \"zeroGradient\" }", Thermal::Insulated),
+        ("{ \"type\": \"fixedValue\", \"value\": 360 }", Thermal::Held(360.0)),
+        ("{ \"type\": \"fixedFluxTemperature\", \"q\": 50 }", Thermal::Flux(50.0)),
+    ] {
+        let c = Case::parse(&hot("\"kind\": \"wall\"", &format!("\"kind\": \"wall\", \"T\": {t}")).unwrap(), Path::new(".")).unwrap();
+        assert_eq!(c.heat.unwrap().sides[0], want);
+    }
+}
+
+#[test]
+fn phase_change_it_cannot_do_is_refused_by_name() {
+    let wall = |t: &str| format!("\"kind\": \"wall\", \"T\": {t}");
+    for (from, to, name) in [
+        ("\"InterfaceHeat\"", "\"Lee\"", "Lee"),
+        ("\"TSat\": 350", "\"TSat\": 350, \"kinetics\": \"Schrage\"", "Schrage"),
+        ("\"TSat\": 350", "\"TSat\": 350, \"kinetics\": \"Tanasawa\"", "Tanasawa"),
+        ("\"TSat\": 350", "\"TSat\": 350, \"layer\": \"cell\"", "layer"),
+        ("\"TSat\": 350", "\"TSat\": 350, \"initialAge\": -1", "initialAge"),
+        ("\"TSat\": 350,", "", "TSat"),
+        ("\"latentHeat\": 2.26e6", "\"latentHeat\": 0", "latentHeat"),
+        ("\"cp\": 4182, ", "", "cp"),
+        ("\"kappa\": 0.026,", "", "kappa"),
+        ("\"T\": 350,", "", "initial.T"),
+        ("\"T\": 352", "\"T\": -1", "initial.T"),
+        ("\"rho\": 998.2", "\"rho\": 0.5", "denser"),
+        ("\"kind\": \"wall\"", &wall("{ \"type\": \"codedFixedValue\" }"), "codedFixedValue"),
+        ("\"kind\": \"wall\"", &wall("{ \"type\": \"fixedValue\" }"), "value"),
+        ("\"kind\": \"wall\"", &wall("{ \"type\": \"zeroGradient\", \"q\": 1 }"), "q"),
+    ] {
+        match hot(from, to) {
+            Ok(_) => panic!("{to}: taken"),
+            Err(e) => assert!(e.contains(name), "{to}: the message does not name {name}: {e}"),
+        }
+    }
+    // Without phase change a temperature has nothing to act on.
+    let e = with("\"alpha\": 0,", "\"alpha\": 0, \"T\": 350,").unwrap_err();
+    assert!(e.contains("T"), "{e}");
+}
+
+#[test]
+fn the_program_writes_the_heat() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("hot");
+    std::fs::create_dir_all(&dir).unwrap();
+    let case = dir.join("hot.jsonc");
+    std::fs::write(&case, hot("\"TSat\"", "\"TSat\"").unwrap()).unwrap();
+    let (ok, text) = program(&[case.to_str().unwrap(), "-endTime", "0.5", "-out", dir.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    for word in ["not put into the flow", "evaporated", "% of the liquid a day", "the vapour left out of the flow"] {
+        assert!(text.contains(word), "no \"{word}\" in\n{text}");
+    }
+    let theirs = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../rust/src/bin/vof.rs")).unwrap();
+    let (shared, age) = HEAT_HEADER.rsplit_once(',').unwrap();
+    assert_eq!(age, "meanLayerAge");
+    let shared = shared.strip_prefix(",liquidMassRate").unwrap();
+    assert!(theirs.contains(&format!("\"{shared}\"")) && theirs.contains("liquidMassRate"), "ofgpu-vof's columns have changed");
+    let h = std::fs::read_to_string(dir.join("tankHistory.csv")).unwrap();
+    assert_eq!(h.lines().next(), Some(format!("{HEADER}{HEAT_HEADER}").as_str()));
+    let last: Vec<f64> = h.lines().last().unwrap().split(',').map(|w| w.parse().unwrap()).collect();
+    assert_eq!(last.len(), 23);
+    assert!(last[15] < 0.0 && last[16] > 0.0 && last[17] > 0.0 && last[20] > 0.0 && last[21] > 0.0 && last[22] > 0.0, "{last:?}");
+    // the temperature is the last of the file's fields
+    let name = std::fs::read_to_string(&case).unwrap().split("\"name\": \"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    let v = std::fs::read(dir.join(format!("{name}_0000.vti"))).unwrap();
+    let end = v.windows(16).rposition(|w| w == b"\n</AppendedData>").unwrap();
+    let t: Vec<f32> = v[end - 8000..end].chunks(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    assert_eq!(t.len(), 2000);
+    assert!((t[0] - 352.0).abs() < 1e-3 && (t[1999] - 350.0).abs() < 1e-3, "{} {}", t[0], t[1999]);
 }

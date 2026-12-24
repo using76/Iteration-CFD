@@ -28,11 +28,37 @@ pub enum Side {
     Empty,
 }
 
+/// `T` on a side, SI.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Thermal {
+    Insulated,
+    Held(f64),
+    /// W/m2 into the tank.
+    Flux(f64),
+    /// What flows in has this temperature, what flows out its own.
+    Inflow(f64),
+}
+
+/// `vof.phaseChange` with model InterfaceHeat, and what it needs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Heat {
+    pub cp: [f64; 2],
+    pub kappa: [f64; 2],
+    pub t_sat: f64,
+    pub latent: f64,
+    /// Age of the surface's thermal layer at the start, s.
+    pub initial_age: f64,
+    /// `initial.T`, where no region states another.
+    pub start: f64,
+    pub sides: [Thermal; 6],
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Region {
     pub min: [f64; 3],
     pub max: [f64; 3],
-    pub alpha: f64,
+    pub alpha: Option<f64>,
+    pub t: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +77,7 @@ pub struct Case {
     /// The fraction outside every region; a later region covers an earlier.
     pub alpha: f64,
     pub regions: Vec<Region>,
+    pub heat: Option<Heat>,
     pub end_time: f64,
     pub notes: Vec<String>,
 }
@@ -125,7 +152,7 @@ impl<'a> Block<'a> {
             return fail(format!(
                 "{}: {}",
                 self.key(k),
-                known.unwrap_or("not a key this solver knows; ofgpu-ultrafast solves two phases in a box without heat, turbulence or phase change")
+                known.unwrap_or("not a key this solver knows; ofgpu-ultrafast solves two phases in a box")
             ));
         }
         Ok(())
@@ -139,6 +166,10 @@ impl<'a> Block<'a> {
     fn need<T: for<'d> Deserialize<'d>>(&self, k: &str) -> Result<T> {
         self.get(k)?.ok_or_else(|| Error(format!("{}: missing", self.key(k))))
     }
+    fn above_zero(&self, k: &str) -> Result<f64> {
+        let v: f64 = self.need(k)?;
+        if v.is_finite() && v > 0.0 { Ok(v) } else { fail(format!("{}: {v}; it is above zero", self.key(k))) }
+    }
     fn block(&self, k: &str) -> Result<Block<'a>> {
         match self.map.get(k) {
             Some(v) => Block::new(&self.key(k), v),
@@ -147,7 +178,8 @@ impl<'a> Block<'a> {
     }
 }
 
-const HEAT: &str = "ofgpu-ultrafast solves no energy equation yet (unit UF-02); ofgpu-vof runs it";
+const HEAT: &str = "ofgpu-ultrafast solves a temperature with vof.phaseChange's model InterfaceHeat alone, and this case has none; ofgpu-vof runs it";
+const MARANGONI: &str = "ofgpu-ultrafast has no surface tension; ofgpu-vof runs it";
 const TURB: &str = "ofgpu-ultrafast has no turbulence model; ofgpu-vof runs it";
 
 impl Case {
@@ -191,8 +223,6 @@ impl Case {
         let cells: [usize; 3] = mesh.need("cells")?;
         check_box(min, max, cells)?;
 
-        let sides = read_sides(&top, &mesh)?;
-
         let physics = top.block("physics")?;
         physics.only(&["gravity", "fluid", "buoyancy"], &[("compressible", "ofgpu-ultrafast is incompressible; ofgpu-compressible runs it")])?;
         let gravity: [f64; 3] = physics.need("gravity")?;
@@ -209,8 +239,8 @@ impl Case {
 
         let vof = top.block("vof")?;
         vof.only(
-            &["phases", "sigma", "alpha", "interfaceGravity", "motion"],
-            &[("phaseChange", HEAT), ("marangoni", HEAT)],
+            &["phases", "sigma", "alpha", "interfaceGravity", "motion", "phaseChange"],
+            &[("marangoni", MARANGONI)],
         )?;
         let sigma: f64 = vof.get("sigma")?.unwrap_or(0.0);
         if !(sigma.is_finite() && sigma >= 0.0) {
@@ -219,6 +249,13 @@ impl Case {
         if sigma != 0.0 {
             notes.push(format!("vof.sigma = {sigma} N/m is NOT applied: this solver has no surface tension force yet"));
         }
+        let init = top.block("initial")?;
+        let change = read_change(&vof)?;
+        let hot = change.is_some();
+        let start: Option<f64> = if hot { init.get("T")? } else { None };
+        let (sides, walls) = read_sides(&top, &mesh, start)?;
+        let (mut cp, mut kappa) = ([0.0; 2], [0.0; 2]);
+
         let phases = vof.map.get("phases").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
         if phases.len() != 2 {
             return fail(format!("vof.phases: names {} phase(s); this is a two-phase solver", phases.len()));
@@ -227,7 +264,11 @@ impl Case {
         let (mut rho, mut mu) = ([0.0; 2], [0.0; 2]);
         for (i, p) in phases.iter().enumerate() {
             let p = Block::new(&format!("vof.phases[{i}]"), p)?;
-            p.only(&["name", "rho", "mu", "nu"], &[("cp", HEAT), ("kappa", HEAT)])?;
+            let read = ["name", "rho", "mu", "nu", "cp", "kappa"];
+            p.only(&read[..if hot { 6 } else { 4 }], &[("cp", HEAT), ("kappa", HEAT)])?;
+            if hot {
+                (cp[i], kappa[i]) = (p.above_zero("cp")?, p.above_zero("kappa")?);
+            }
             names[i] = p.need("name")?;
             rho[i] = p.need("rho")?;
             mu[i] = match (p.get::<f64>("mu")?, p.get::<f64>("nu")?) {
@@ -240,9 +281,9 @@ impl Case {
             }
         }
 
-        let init = top.block("initial")?;
+        let read = ["U", "p", "alpha", "regions", "T"];
         init.only(
-            &["U", "p", "alpha", "regions"],
+            &read[..if hot { 5 } else { 4 }],
             &[("T", HEAT), ("k", TURB), ("epsilon", TURB), ("omega", TURB), ("nut", TURB)],
         )?;
         let velocity: [f64; 3] = init.get("U")?.unwrap_or_default();
@@ -250,18 +291,42 @@ impl Case {
         let mut regions = Vec::new();
         for (i, r) in init.map.get("regions").and_then(Value::as_array).into_iter().flatten().enumerate() {
             let r = Block::new(&format!("initial.regions[{i}]"), r)?;
-            r.only(&["box", "alpha", "p"], &[("U", "ofgpu-ultrafast starts from one velocity, initial.U"), ("T", HEAT)])?;
+            let read = ["box", "alpha", "p", "T"];
+            r.only(&read[..if hot { 4 } else { 3 }], &[("U", "ofgpu-ultrafast starts from one velocity, initial.U"), ("T", HEAT)])?;
             let b = r.block("box")?;
             b.only(&["min", "max"], &[])?;
-            let Some(alpha) = r.get("alpha")? else { continue };
-            regions.push(Region { min: b.need("min")?, max: b.need("max")?, alpha });
+            let (alpha, t) = (r.get("alpha")?, r.get("T")?);
+            if alpha.is_some() || t.is_some() {
+                regions.push(Region { min: b.need("min")?, max: b.need("max")?, alpha, t });
+            }
         }
         if regions.len() > 64 {
             return fail("initial.regions: more than 64");
         }
-        if regions.iter().map(|r| r.alpha).chain([alpha]).any(|a| !(0.0..=1.0).contains(&a)) {
+        if regions.iter().filter_map(|r| r.alpha).chain([alpha]).any(|a| !(0.0..=1.0).contains(&a)) {
             return fail("initial.alpha: a volume fraction is between 0 and 1");
         }
+
+        let heat = match change {
+            None => None,
+            Some((t_sat, latent, initial_age)) => {
+                if rho[0] < rho[1] {
+                    return fail("vof.phaseChange (model InterfaceHeat): phase 1 is the liquid and the denser one");
+                }
+                let Some(start) = start else {
+                    return fail("vof.phaseChange (model InterfaceHeat): needs the temperature the case starts from, initial.T");
+                };
+                if regions.iter().filter_map(|r| r.t).chain([start]).any(|t| !(t.is_finite() && t > 0.0)) {
+                    return fail("initial.T: a temperature is above zero, K");
+                }
+                notes.push(
+                    "the vapour that evaporation makes is not put into the flow: a tank with walls all round is held at constant \
+                     pressure and its vapour drawn off (the largest speed this leaves out is printed at the end)"
+                        .to_string(),
+                );
+                Some(Heat { cp, kappa, t_sat, latent, initial_age, start, sides: walls })
+            }
+        };
 
         let run = top.block("run")?;
         let end_time: f64 = run.need("endTime")?;
@@ -281,7 +346,7 @@ impl Case {
         }
         Ok(Self {
             name: top.need("name")?,
-            cells, min, max, sides, gravity, phases: names, rho, mu, motion, velocity, alpha, regions, end_time, notes,
+            cells, min, max, sides, gravity, phases: names, rho, mu, motion, velocity, alpha, regions, heat, end_time, notes,
         })
     }
 
@@ -306,6 +371,42 @@ impl Case {
     /// The volume fraction of every cell, x fastest: each region covers its
     /// exact share of a cell it cuts.
     pub fn fractions(&self) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.cells.iter().product());
+        self.each_piece(|c, v, held| {
+            if out.len() == c {
+                out.push(0.0f64);
+            }
+            out[c] += v * self.stated(held, |r| r.alpha).unwrap_or(self.alpha);
+        });
+        out.into_iter().map(|a| a as f32).collect()
+    }
+
+    /// The temperature above saturation of each phase in every cell, the mean
+    /// over what the cell holds of it.
+    pub fn superheats(&self) -> [Vec<f32>; 2] {
+        let Some(h) = &self.heat else { return Default::default() };
+        let n: usize = self.cells.iter().product();
+        // content and volume of each phase
+        let mut sums = vec![[0.0f64; 4]; n];
+        self.each_piece(|c, v, held| {
+            let a = self.stated(held, |r| r.alpha).unwrap_or(self.alpha);
+            let t = self.stated(held, |r| r.t).unwrap_or(h.start) - h.t_sat;
+            for (ph, a) in [a, 1.0 - a].into_iter().enumerate() {
+                sums[c][ph] += v * a * t;
+                sums[c][2 + ph] += v * a;
+            }
+        });
+        std::array::from_fn(|ph| sums.iter().map(|s| if s[2 + ph] > 0.0 { (s[ph] / s[2 + ph]) as f32 } else { 0.0 }).collect())
+    }
+
+    /// The value of the last region of `held` that states one.
+    fn stated(&self, held: u64, of: impl Fn(&Region) -> Option<f64>) -> Option<f64> {
+        self.regions.iter().enumerate().rev().filter(|(n, _)| held >> n & 1 == 1).find_map(|(_, r)| of(r))
+    }
+
+    /// Calls `f(cell, share of the cell, regions that hold it)` for the pieces
+    /// the regions' edges cut every cell into, x fastest.
+    fn each_piece(&self, mut f: impl FnMut(usize, f64, u64)) {
         let h = self.spacing();
         // Per axis and cell, the cell's pieces between the regions' edges:
         // the length as a share of the cell, and which regions hold it.
@@ -334,26 +435,75 @@ impl Case {
                 })
                 .collect()
         });
-        let mut out = Vec::with_capacity(self.cells.iter().product());
+        let mut c = 0;
         for pz in &pieces[2] {
             for py in &pieces[1] {
                 for px in &pieces[0] {
-                    let mut a = 0.0;
                     for (lz, mz) in pz {
                         for (ly, my) in py {
                             for (lx, mx) in px {
-                                let held = mx & my & mz;
-                                let v = if held == 0 { self.alpha } else { self.regions[63 - held.leading_zeros() as usize].alpha };
-                                a += lx * ly * lz * v;
+                                f(c, lx * ly * lz, mx & my & mz);
                             }
                         }
                     }
-                    out.push(a as f32);
+                    c += 1;
                 }
             }
         }
-        out
     }
+}
+
+/// `vof.phaseChange` as `ofgpu-vof` spells it: saturation temperature, latent
+/// heat, and the layer's age at the start.
+fn read_change(vof: &Block) -> Result<Option<(f64, f64, f64)>> {
+    if !vof.map.contains_key("phaseChange") {
+        return Ok(None);
+    }
+    let b = vof.block("phaseChange")?;
+    let model: String = b.need("model")?;
+    if model != "InterfaceHeat" {
+        return fail(format!("vof.phaseChange.model: \"{model}\"; ofgpu-ultrafast knows \"InterfaceHeat\" alone, ofgpu-vof the others"));
+    }
+    let kinetics: String = b.get("kinetics")?.unwrap_or_else(|| "none".into());
+    if kinetics != "none" {
+        return fail(format!(
+            "vof.phaseChange.kinetics: \"{kinetics}\"; ofgpu-ultrafast holds the surface at TSat (\"none\"); ofgpu-vof has the others"
+        ));
+    }
+    let unread = "kinetics none does not read it";
+    b.only(
+        &["model", "TSat", "latentHeat", "kinetics", "layer", "initialAge"],
+        &[("sigma", unread), ("molarMass", unread), ("pRef", unread)],
+    )?;
+    if let Some(l) = b.get::<String>("layer")?.filter(|l| l != "age") {
+        return fail(format!("vof.phaseChange.layer: \"{l}\"; ofgpu-ultrafast's surface layer is \"age\" always"));
+    }
+    let age: f64 = b.get("initialAge")?.unwrap_or(0.0);
+    if !(age.is_finite() && age >= 0.0) {
+        return fail(format!("vof.phaseChange.initialAge: {age}; an age is not negative, s"));
+    }
+    Ok(Some((b.above_zero("TSat")?, b.above_zero("latentHeat")?, age)))
+}
+
+/// `T` of a patch rule; without one a wall is insulated and an open side lets
+/// gas of the start's temperature in.
+fn read_thermal(r: &Block, kind: Side, start: f64) -> Result<Thermal> {
+    if !r.map.contains_key("T") {
+        return Ok(if let Side::Open(_) = kind { Thermal::Inflow(start) } else { Thermal::Insulated });
+    }
+    let b = r.block("T")?;
+    let t: String = b.need("type")?;
+    let (keys, v): (&[&str], _) = match t.as_str() {
+        "zeroGradient" => (&["type"], Thermal::Insulated),
+        "fixedValue" => (&["type", "value"], Thermal::Held(b.above_zero("value")?)),
+        "fixedFluxTemperature" => (&["type", "q"], Thermal::Flux(b.need("q")?)),
+        "inletOutlet" => (&["type", "inletValue"], Thermal::Inflow(b.above_zero("inletValue")?)),
+        _ => {
+            return fail(format!("{}.type: \"{t}\"; ofgpu-ultrafast knows zeroGradient, fixedValue, fixedFluxTemperature and inletOutlet", b.at))
+        }
+    };
+    b.only(keys, &[])?;
+    Ok(v)
 }
 
 fn check_box(min: [f64; 3], max: [f64; 3], cells: [usize; 3]) -> Result<()> {
@@ -368,12 +518,15 @@ fn check_box(min: [f64; 3], max: [f64; 3], cells: [usize; 3]) -> Result<()> {
 
 /// The six sides from `mesh.boundaries` and the first rule of `patches` whose
 /// pattern matches the whole name, in the file's order.
-fn read_sides(top: &Block, mesh: &Block) -> Result<[Side; 6]> {
+///
+/// `start` is `initial.T` of a case with phase change, and `T` is read then.
+fn read_sides(top: &Block, mesh: &Block, start: Option<f64>) -> Result<([Side; 6], [Thermal; 6])> {
     let names = mesh.block("boundaries")?;
     let keys = ["xmin", "xmax", "ymin", "ymax", "zmin", "zmax"];
     names.only(&keys, &[])?;
     let rules = top.map.get("patches").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
     let mut sides = [Side::Wall; 6];
+    let mut walls = [Thermal::Insulated; 6];
     for (s, key) in keys.iter().enumerate() {
         let name: String = names.need(key)?;
         let mut found = None;
@@ -388,7 +541,8 @@ fn read_sides(top: &Block, mesh: &Block) -> Result<[Side; 6]> {
         let at = format!("patches[\"{}\"]", r.need::<String>("match")?);
         let r = Block { at, map: r.map };
         let kind: String = r.need("kind")?;
-        r.only(&["match", "kind", "p"], &[("T", HEAT), ("U", "a wall stands still in the tank's frame, and an open side lets the gas in as the pressure asks; no velocity is prescribed")])?;
+        let read = ["match", "kind", "p", "T"];
+        r.only(&read[..if start.is_some() { 4 } else { 3 }], &[("T", HEAT), ("U", "a wall stands still in the tank's frame, and an open side lets the gas in as the pressure asks; no velocity is prescribed")])?;
         sides[s] = match kind.as_str() {
             "wall" => Side::Wall,
             "empty" => Side::Empty,
@@ -402,11 +556,14 @@ fn read_sides(top: &Block, mesh: &Block) -> Result<[Side; 6]> {
             }
             k => return fail(format!("{}.kind: \"{k}\"; ofgpu-ultrafast knows wall, open and empty", r.at)),
         };
+        if let Some(t) = start {
+            walls[s] = read_thermal(&r, sides[s], t)?;
+        }
     }
     let empty: Vec<usize> = (0..6).filter(|s| sides[*s] == Side::Empty).collect();
     let nz: [usize; 3] = mesh.need("cells")?;
     if !(empty.is_empty() || empty == [4, 5] && nz[2] == 1) {
         return fail("patches: \"empty\" is for both z sides of a mesh one cell deep");
     }
-    Ok(sides)
+    Ok((sides, walls))
 }
