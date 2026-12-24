@@ -19,7 +19,8 @@
 
   Gather only: a cell sums over its own faces in the mesh's fixed CSR order,
   and a face reads its two cells. No atomic, no reduction. Loaded by Vof::new
-  with interfaceGravity sharp alone. A FIELD's bc_kind is asked only against
+  with interfaceGravity sharp, and by section 20.16's InterfaceHeat for
+  vofInterfacePlanes (SLO-02), and by nothing else. A FIELD's bc_kind is asked only against
   OFGPU_BC_DIRECTION_MIXED; every OFPATCH_* is asked of the mesh's b_kind.
 \*---------------------------------------------------------------------------*/
 #include "ofgpu_device.cuh"
@@ -104,23 +105,22 @@ OFGPU_DEV ofscalar boxDistance(ofscalar alpha, const ofvec3& n, const ofvec3& w)
 }
 
 
-//- gh: g . x at the foot of the perpendicular from the centre of a mixed cell
-//  on its own interface plane; weight: alpha (1 - alpha), 0 marking a cell
-//  without an interface.
+//- The interface plane of a cell, n . (x - C) = D with n out of the liquid;
+//  false, and nothing written, for a cell without an interface.
 //
 //  The normal is the gradient averaged over the cell (twice) and its
 //  neighbours, each with the part of its gradient that lies in the face
 //  between them: A v = 2 g_P + sum_f (I - k k^T) g_N, A = 2 I + sum_f (I -
 //  k k^T). On a uniform square mesh that is the 3 x 3 stencil with weights
 //  1 2 1.
-extern "C" __global__ void vofInterfacePotential
+OFGPU_DEV bool cellPlane
 (
-    ofscalar* __restrict__ gh,
-    ofscalar* __restrict__ weight,
+    ofvec3& n,
+    ofscalar& D,
+    oflabel c,
     const ofscalar* __restrict__ alpha,
     const ofvec3* __restrict__ gradAlpha,
     const ofvec3* __restrict__ width,
-    const ofvec3* __restrict__ C,
     const ofvec3* __restrict__ Sf,
     const oflabel* __restrict__ owner,
     const oflabel* __restrict__ neighbour,
@@ -132,20 +132,11 @@ extern "C" __global__ void vofInterfacePotential
     const oflabel* __restrict__ bcfOffset,
     const oflabel* __restrict__ bcfFace,
     ofscalar epsT,
-    ofscalar epsN,
-    ofscalar gx,
-    ofscalar gy,
-    ofscalar gz,
-    oflabel nCells
+    ofscalar epsN
 )
 {
-    const oflabel c = OFGPU_TID;
-    if (c >= nCells) return;
-
-    gh[c] = 0;
-    weight[c] = 0;
     const ofscalar al = alpha[c];
-    if (!(al > epsT && al < (ofscalar)1 - epsT)) return;
+    if (!(al > epsT && al < (ofscalar)1 - epsT)) return false;
 
     ofscalar xx = 2, yy = 2, zz = 2, xy = 0, xz = 0, yz = 0;
     ofvec3 r = gradAlpha[c];
@@ -194,14 +185,94 @@ extern "C" __global__ void vofInterfacePotential
         rd*(cxz*r.x + cyz*r.y + czz*r.z)
     );
     const ofscalar mag = sqrt(dot3(v, v));
-    if (!(mag > epsN)) return;
+    if (!(mag > epsN)) return false;
 
     const ofscalar m = (ofscalar)-1/mag;
-    const ofvec3 n = mkvec(m*v.x, m*v.y, m*v.z);
-    const ofscalar D = boxDistance(al, n, width[c]);
+    n = mkvec(m*v.x, m*v.y, m*v.z);
+    D = boxDistance(al, n, width[c]);
+    return true;
+}
+
+
+//- gh: g . x at the foot of the perpendicular from the centre of a mixed cell
+//  on its own interface plane; weight: alpha (1 - alpha), 0 marking a cell
+//  without an interface.
+extern "C" __global__ void vofInterfacePotential
+(
+    ofscalar* __restrict__ gh,
+    ofscalar* __restrict__ weight,
+    const ofscalar* __restrict__ alpha,
+    const ofvec3* __restrict__ gradAlpha,
+    const ofvec3* __restrict__ width,
+    const ofvec3* __restrict__ C,
+    const ofvec3* __restrict__ Sf,
+    const oflabel* __restrict__ owner,
+    const oflabel* __restrict__ neighbour,
+    const oflabel* __restrict__ cfOffset,
+    const oflabel* __restrict__ cfFace,
+    const oflabel* __restrict__ cfOwn,
+    const ofvec3* __restrict__ bSf,
+    const oflabel* __restrict__ bNbrCell,
+    const oflabel* __restrict__ bcfOffset,
+    const oflabel* __restrict__ bcfFace,
+    ofscalar epsT,
+    ofscalar epsN,
+    ofscalar gx,
+    ofscalar gy,
+    ofscalar gz,
+    oflabel nCells
+)
+{
+    const oflabel c = OFGPU_TID;
+    if (c >= nCells) return;
+
+    gh[c] = 0;
+    weight[c] = 0;
+    ofvec3 n;
+    ofscalar D;
+    if (!cellPlane(n, D, c, alpha, gradAlpha, width, Sf, owner, neighbour, cfOffset, cfFace, cfOwn,
+        bSf, bNbrCell, bcfOffset, bcfFace, epsT, epsN)) return;
+
+    const ofscalar al = alpha[c];
     const ofvec3 x = C[c];
     gh[c] = gx*(x.x + D*n.x) + gy*(x.y + D*n.y) + gz*(x.z + D*n.z);
     weight[c] = al*((ofscalar)1 - al);
+}
+
+
+//- The planes themselves, for a caller that needs more than gravity's
+//  potential of them (SPEC-LIT 20.16); normal 0 marks a cell without one.
+extern "C" __global__ void vofInterfacePlanes
+(
+    ofvec3* __restrict__ normal,
+    ofscalar* __restrict__ dist,
+    const ofscalar* __restrict__ alpha,
+    const ofvec3* __restrict__ gradAlpha,
+    const ofvec3* __restrict__ width,
+    const ofvec3* __restrict__ Sf,
+    const oflabel* __restrict__ owner,
+    const oflabel* __restrict__ neighbour,
+    const oflabel* __restrict__ cfOffset,
+    const oflabel* __restrict__ cfFace,
+    const oflabel* __restrict__ cfOwn,
+    const ofvec3* __restrict__ bSf,
+    const oflabel* __restrict__ bNbrCell,
+    const oflabel* __restrict__ bcfOffset,
+    const oflabel* __restrict__ bcfFace,
+    ofscalar epsT,
+    ofscalar epsN,
+    oflabel nCells
+)
+{
+    const oflabel c = OFGPU_TID;
+    if (c >= nCells) return;
+
+    ofvec3 n;
+    ofscalar D;
+    const bool has = cellPlane(n, D, c, alpha, gradAlpha, width, Sf, owner, neighbour, cfOffset,
+        cfFace, cfOwn, bSf, bNbrCell, bcfOffset, bcfFace, epsT, epsN);
+    normal[c] = has ? n : mkvec(0, 0, 0);
+    dist[c] = has ? D : (ofscalar)0;
 }
 
 

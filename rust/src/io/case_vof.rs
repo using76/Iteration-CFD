@@ -51,6 +51,7 @@ use crate::io::regex::Regex;
 use crate::marangoni::MarangoniModel;
 use crate::tank_motion::{JsonTankMotion, TankMotionSpec};
 use crate::vof_interface_gravity::InterfaceGravity;
+use crate::vof_interface_heat::Kinetics;
 use crate::mesh::HostMesh;
 use crate::timescheme::DdtScheme;
 use crate::vof::{PhaseChangeModel, VofControls, VofProperties, VofRas, VofThermal, VOF_RAS_MODELS};
@@ -88,7 +89,7 @@ pub struct JsonVof {
     /// Thermal Marangoni (SPEC-LIT 20.7, 87); needs `initial.T`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marangoni: Option<JsonMarangoni>,
-    /// Mass transfer between the phases (SPEC-LIT 20.8, 20.9); phase 1 is
+    /// Mass transfer between the phases (SPEC-LIT 20.8, 20.9, 20.16); phase 1 is
     /// the liquid.
     #[serde(rename = "phaseChange", default, skip_serializing_if = "Option::is_none")]
     pub phase_change: Option<JsonPhaseChange>,
@@ -161,7 +162,7 @@ pub struct JsonMarangoni {
 /// `vof.phaseChange`: one mass-transfer model with its coefficients, by
 /// their dictionary spellings. Kunz, Merkle and SchnerrSauer are the
 /// cavitation models of SPEC-LIT 20.8 (no `initial.T`); Lee is SPEC-LIT
-/// 20.9's thermal model (needs `initial.T`).
+/// 20.9's thermal model and InterfaceHeat 20.16's (both need `initial.T`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "model", deny_unknown_fields)]
 pub enum JsonPhaseChange {
@@ -217,6 +218,30 @@ pub enum JsonPhaseChange {
         /// 1/s.
         #[serde(rename = "rCond")]
         r_cond: f64,
+    },
+    /// The heat conducted to the interface over the latent heat.
+    InterfaceHeat {
+        /// Saturation temperature, K.
+        #[serde(rename = "TSat")]
+        t_sat: f64,
+        /// J/kg.
+        #[serde(rename = "latentHeat")]
+        latent_heat: f64,
+        /// `none` (the default: the interface at `TSat`), `Tanasawa` or
+        /// `Schrage`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kinetics: Option<String>,
+        /// Accommodation coefficient, above 0 and at most 1; with `Tanasawa`
+        /// and `Schrage`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sigma: Option<f64>,
+        /// kg/mol; with `Tanasawa` and `Schrage`.
+        #[serde(rename = "molarMass", default, skip_serializing_if = "Option::is_none")]
+        molar_mass: Option<f64>,
+        /// The vapour's pressure, Pa, whose saturation temperature is `TSat`;
+        /// with `Schrage`.
+        #[serde(rename = "pRef", default, skip_serializing_if = "Option::is_none")]
+        p_ref: Option<f64>,
     },
 }
 
@@ -457,6 +482,13 @@ impl JsonPhaseChange {
                 r_evap: s(r_evap),
                 r_cond: s(r_cond),
             },
+            Self::InterfaceHeat { t_sat, latent_heat, ref kinetics, sigma, molar_mass, p_ref } => {
+                PhaseChangeModel::InterfaceHeat {
+                    t_sat: s(t_sat),
+                    latent_heat: s(latent_heat),
+                    kinetics: lower_kinetics(kinetics.as_deref(), [sigma, molar_mass, p_ref])?,
+                }
+            }
         };
         let key = format!("vof.phaseChange (model {})", model.name());
         if props.rho1 < props.rho2 {
@@ -954,15 +986,50 @@ fn refuse_solver_rules(c: &JsonCase, run: &Equations) -> Result<()> {
     Ok(())
 }
 
+/// `vof.phaseChange.kinetics` with its `sigma`, `molarMass` and `pRef`: each
+/// required by the kinetics that read it and refused beside the others.
+fn lower_kinetics(name: Option<&str>, given: [Option<f64>; 3]) -> Result<Kinetics> {
+    let keys = ["sigma", "molarMass", "pRef"];
+    let need = |i: usize| -> Result<Scalar> {
+        given[i].map(|v| v as Scalar).ok_or_else(|| {
+            let of = name.unwrap_or("none");
+            config(&format!("vof.phaseChange.{}", keys[i]), format!("missing; kinetics {of} needs it (SPEC-LIT 20.16)"))
+        })
+    };
+    let kinetics = match name.unwrap_or("none").trim() {
+        "none" => Kinetics::Equilibrium,
+        "Tanasawa" => Kinetics::Tanasawa { sigma: need(0)?, molar_mass: need(1)? },
+        "Schrage" => Kinetics::Schrage { sigma: need(0)?, molar_mass: need(1)?, p_ref: need(2)? },
+        other => {
+            return crate::io::contract::unsupported(
+                "vof.phaseChange.kinetics",
+                other,
+                &Kinetics::MENU,
+                "none - the interface at TSat (SPEC-LIT 20.12)",
+                Kinetics::Equilibrium,
+            )
+        }
+    };
+    if let Some(key) = kinetics.unread().iter().find(|k| keys.iter().zip(given).any(|(n, v)| n == *k && v.is_some())) {
+        return Err(config(
+            &format!("vof.phaseChange.{key}"),
+            format!("kinetics {} does not read it (SPEC-LIT 20.16)", kinetics.name()),
+        ));
+    }
+    Ok(kinetics)
+}
+
 /// What a mass-transfer model cannot run beside (SPEC-LIT 20.8, 20.9,
-/// 20.11).
+/// 20.11, 20.16).
 fn refuse_beside_phase_change(pc: &JsonPhaseChange, run: &Equations, ddt: Option<DdtScheme>) -> Result<()> {
     let name = match pc {
         JsonPhaseChange::Kunz { .. } => "Kunz",
         JsonPhaseChange::Merkle { .. } => "Merkle",
         JsonPhaseChange::SchnerrSauer { .. } => "SchnerrSauer",
         JsonPhaseChange::Lee { .. } => "Lee",
+        JsonPhaseChange::InterfaceHeat { .. } => "InterfaceHeat",
     };
+    let thermal = matches!(name, "Lee" | "InterfaceHeat");
     let key = format!("vof.phaseChange (model {name})");
     if ddt == Some(DdtScheme::Backward) {
         return Err(config(
@@ -970,10 +1037,14 @@ fn refuse_beside_phase_change(pc: &JsonPhaseChange, run: &Equations, ddt: Option
             "with numerics.ddt backward: the BDF2 mass flux of SPEC-LIT 20.11 carries no source term; use Euler",
         ));
     }
-    if name == "Lee" && !run.energy {
-        return Err(config(&key, "needs the energy equation, and the case states no initial.T (SPEC-LIT 20.9)"));
+    if thermal && !run.energy {
+        let sec = if name == "Lee" { "20.9" } else { "20.16" };
+        return Err(config(
+            &key,
+            format!("needs the energy equation, and the case states no initial.T (SPEC-LIT {sec})"),
+        ));
     }
-    if name != "Lee" && run.energy {
+    if !thermal && run.energy {
         return Err(config(
             &key,
             "with initial.T: the cavitation models of SPEC-LIT 20.8 carry no latent heat, and the energy equation \
@@ -1287,6 +1358,9 @@ pub mod twin {
         G4c,
         /// Lee's thermal model.
         G4L,
+        /// The heat at the interface, with Schrage's kinetics (SPEC-LIT
+        /// 20.16).
+        G4H,
         /// `p_rgh` by GAMG.
         G5,
         /// Two outer passes with backward.
@@ -1298,7 +1372,7 @@ pub mod twin {
     }
 
     impl Group {
-        pub const ALL: [Self; 11] = [
+        pub const ALL: [Self; 12] = [
             Self::G1,
             Self::G1b,
             Self::G2,
@@ -1306,6 +1380,7 @@ pub mod twin {
             Self::G3,
             Self::G4c,
             Self::G4L,
+            Self::G4H,
             Self::G5,
             Self::G6,
             Self::G7,
@@ -1313,7 +1388,7 @@ pub mod twin {
         ];
 
         fn energy(self) -> bool {
-            matches!(self, Self::G3 | Self::G4L)
+            matches!(self, Self::G3 | Self::G4L | Self::G4H)
         }
 
         /// The model, its dissipation field, that field's dimensions, start
@@ -1348,6 +1423,10 @@ pub mod twin {
             Group::G4L => {
                 ",\n    \"phaseChange\": { \"model\": \"Lee\", \"TSat\": 350, \"latentHeat\": 1e5, \"rEvap\": 1e-4, \
                  \"rCond\": 1e-4 }"
+            }
+            Group::G4H => {
+                ",\n    \"phaseChange\": { \"model\": \"InterfaceHeat\", \"TSat\": 350, \"latentHeat\": 3e6, \
+                 \"kinetics\": \"Schrage\", \"sigma\": 0.5, \"molarMass\": 0.02, \"pRef\": 1e5 }"
             }
             Group::G8 => {
                 ",\n    \"interfaceGravity\": \"sharp\", \"motion\": { \"centre\": [0.125, 0.01, 0], \"rampTime\": 0.002, \
@@ -1600,6 +1679,10 @@ pub mod twin {
             Group::G4L => append(
                 "phaseChangeModel Lee;\nLeeCoeffs\n{\n    TSat 350;\n    latentHeat 1e5;\n    rEvap 1e-4;\n    rCond \
                  1e-4;\n}\n",
+            )?,
+            Group::G4H => append(
+                "phaseChangeModel InterfaceHeat;\nInterfaceHeatCoeffs\n{\n    TSat 350;\n    latentHeat 3e6;\n    \
+                 kinetics Schrage;\n    sigma 0.5;\n    molarMass 0.02;\n    pRef 1e5;\n}\n",
             )?,
             Group::G5 => edit(
                 sol,
@@ -1932,6 +2015,23 @@ mod tests {
             ("vof.phaseChange.latentHeat", one(G4L, "/vof/phaseChange/latentHeat", json!(2e5), Moves("phase_change", "latent_heat"))),
             ("vof.phaseChange.rEvap", one(G4L, "/vof/phaseChange/rEvap", json!(2e-4), Moves("phase_change", "r_evap"))),
             ("vof.phaseChange.rCond", one(G4L, "/vof/phaseChange/rCond", json!(2e-4), Moves("phase_change", "r_cond"))),
+            ("vof.phaseChange.kinetics", vec![
+                (G4H, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6 }))], Moves("phase_change", "kinetics")),
+                (G4H, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6, "kinetics": "Hertz" }))],
+                    NotedAs("phase_change", "Some(InterfaceHeat { t_sat: 350.0, latent_heat: 3000000.0, kinetics: Equilibrium })")),
+                (G4H, vec![("/vof/phaseChange/kinetics", json!("Tanasawa"))], Refused("vof.phaseChange.pRef")),
+                (G1, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6 }))], Refused("vof.phaseChange (model InterfaceHeat)")),
+            ]),
+            ("vof.phaseChange.sigma", vec![
+                (G4H, vec![("/vof/phaseChange/sigma", json!(0.4))], Moves("phase_change", "sigma")),
+                (G4H, vec![("/vof/phaseChange/sigma", json!(1.5))], Refused("vof.phaseChange (model InterfaceHeat)")),
+                (G4H, vec![("/vof/phaseChange/sigma", Value::Null)], Refused("vof.phaseChange.sigma")),
+            ]),
+            ("vof.phaseChange.molarMass", vec![
+                (G4H, vec![("/vof/phaseChange/molarMass", json!(0.028))], Moves("phase_change", "molar_mass")),
+                (G4H, vec![("/vof/phaseChange/molarMass", json!(28))], Refused("InterfaceHeatCoeffs/molarMass")),
+            ]),
+            ("vof.phaseChange.pRef", one(G4H, "/vof/phaseChange/pRef", json!(2e5), Moves("phase_change", "p_ref"))),
             ("vof.motion.centre", vec![
                 (G8, vec![("/vof/motion/centre", json!([0, 0, 0]))], Moves("motion", "centre")),
                 (G8, vec![("/vof/motion/centre", Value::Null)], Refused("vof.motion.centre")),

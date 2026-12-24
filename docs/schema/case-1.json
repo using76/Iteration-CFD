@@ -2701,7 +2701,7 @@
       ]
     },
     "JsonPhaseChange": {
-      "description": "`vof.phaseChange`: one mass-transfer model with its coefficients, by\ntheir dictionary spellings. Kunz, Merkle and SchnerrSauer are the\ncavitation models of SPEC-LIT 20.8 (no `initial.T`); Lee is SPEC-LIT\n20.9's thermal model (needs `initial.T`).",
+      "description": "`vof.phaseChange`: one mass-transfer model with its coefficients, by\ntheir dictionary spellings. Kunz, Merkle and SchnerrSauer are the\ncavitation models of SPEC-LIT 20.8 (no `initial.T`); Lee is SPEC-LIT\n20.9's thermal model and InterfaceHeat 20.16's (both need `initial.T`).",
       "oneOf": [
         {
           "type": "object",
@@ -2857,6 +2857,63 @@
             "latentHeat",
             "rEvap",
             "rCond"
+          ]
+        },
+        {
+          "description": "The heat conducted to the interface over the latent heat.",
+          "type": "object",
+          "properties": {
+            "TSat": {
+              "description": "Saturation temperature, K.",
+              "type": "number",
+              "format": "double"
+            },
+            "kinetics": {
+              "description": "`none` (the default: the interface at `TSat`), `Tanasawa` or\n`Schrage`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "latentHeat": {
+              "description": "J/kg.",
+              "type": "number",
+              "format": "double"
+            },
+            "model": {
+              "type": "string",
+              "const": "InterfaceHeat"
+            },
+            "molarMass": {
+              "description": "kg/mol; with `Tanasawa` and `Schrage`.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "pRef": {
+              "description": "The vapour's pressure, Pa, whose saturation temperature is `TSat`;\nwith `Schrage`.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "sigma": {
+              "description": "Accommodation coefficient, above 0 and at most 1; with `Tanasawa`\nand `Schrage`.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model",
+            "TSat",
+            "latentHeat"
           ]
         }
       ]
@@ -4246,7 +4303,7 @@
           ]
         },
         "phaseChange": {
-          "description": "Mass transfer between the phases (SPEC-LIT 20.8, 20.9); phase 1 is\nthe liquid.",
+          "description": "Mass transfer between the phases (SPEC-LIT 20.8, 20.9, 20.16); phase 1 is\nthe liquid.",
           "anyOf": [
             {
               "$ref": "#/$defs/JsonPhaseChange"

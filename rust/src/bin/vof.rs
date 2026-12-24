@@ -838,7 +838,7 @@ fn run(o: &Options) -> Result<()> {
     // SPEC-LIT 20.8: cavitation as a mass-transfer hook. `None` for a case
     // without `phaseChangeModel`, which then takes exactly the path it always
     // took. Refused beside a start-time `T`, a RAS model and a checkpoint.
-    // SPEC-LIT 20.9: Lee's thermal model through the same hook needs the
+    // SPEC-LIT 20.9, 20.16: the thermal models through the same hook need the
     // start-time `T` instead; the RAS and checkpoint refusals cover it.
     let phase_change = match &source {
         CaseSource::Dictionary => PhaseChangeModel::from_case(case, &props)?,
@@ -853,13 +853,13 @@ fn run(o: &Options) -> Result<()> {
                  assembled - the BDF2 mass flux of SPEC-LIT 20.11 carries no source term; use Euler"
             )));
         }
-        let is_lee = matches!(pc, PhaseChangeModel::Lee { .. });
-        if is_lee && thermal.is_none() {
+        if pc.is_thermal() && thermal.is_none() {
             return Err(Error::Config(format!(
-                "phaseChangeModel Lee needs the energy equation, and {start}/T does not exist (SPEC-LIT 20.9)"
+                "phaseChangeModel {name} needs the energy equation, and {start}/T does not exist (SPEC-LIT {})",
+                pc.section()
             )));
         }
-        if !is_lee && thermal.is_some() {
+        if !pc.is_thermal() && thermal.is_some() {
             return Err(Error::Config(format!(
                 "phaseChangeModel {name} with a start-time T: the cavitation models of SPEC-LIT 20.8 carry no \
                  latent heat, and the energy equation of SPEC-LIT 20.7 would read the mass exchange as sensible \
@@ -1228,8 +1228,11 @@ fn run(o: &Options) -> Result<()> {
     let mut z_prev = 0.0 as Scalar;
     let mut t_prev = 0.0 as Scalar;
 
+    // SPEC-LIT 20.16: the liquid the run starts with, for the boil-off rate.
+    let liquid0 = f64::from(v0) * f64::from(props.rho1);
     let mut history = if o.do_write && (motion.is_some() || o.tank_history) {
-        let mut h = TankHistory::open(out, restart_data.is_some().then_some(t), vof.phase_change_is_on())?;
+        let resume = restart_data.is_some().then_some(t);
+        let mut h = TankHistory::open(out, resume, vof.phase_change_is_on(), vof.superheat().map(|_| liquid0))?;
         h.row(&gpu, &mut vof, motion.as_ref(), t)?;
         Some(h)
     } else {
@@ -1388,6 +1391,21 @@ fn run(o: &Options) -> Result<()> {
         sci(f64::from((v1 - v0) / v0.max(Scalar::MIN_POSITIVE)), 2)
     );
     println!("alpha in [{}, {}]", sci(f64::from(lo), 3), g(f64::from(hi)));
+    if let Some(k) = vof.interface_heat(&gpu)? {
+        let days = f64::from(t - t_start) / 86400.0;
+        println!(
+            "evaporated {} kg of {} kg of liquid, {} % a day on average; {} kg owed to the next step (SPEC-LIT 20.16)",
+            sci(k.evaporated_mass, 6),
+            sci(liquid0, 6),
+            g(100.0 * k.evaporated_mass / liquid0 / days),
+            sci(k.pending_mass, 2)
+        );
+        // Superheat in the bulk is not converted: there is no nucleation.
+        let (a, th) = (gpu.download(&vof.alpha().f)?, vof.superheat().map(|b| gpu.download(b)).transpose()?);
+        let liquid = a.iter().zip(th.iter().flatten()).take(hm.n_cells).filter(|(a, _)| **a >= 0.5);
+        let most = liquid.map(|(_, th)| f64::from(*th)).fold(f64::NEG_INFINITY, f64::max);
+        println!("largest T - TSat in a cell of liquid: {} K", g(most));
+    }
     if let Some(b) = vof.p_rgh_gamg() {
         println!("{}", b.summary());
     }
@@ -1411,17 +1429,23 @@ struct TankHistory {
     path: PathBuf,
     /// A resumed run whose file already ends in the state it starts from.
     skip_first: bool,
+    /// SPEC-LIT 20.16's columns: the liquid at the start, kg, and the time
+    /// and the evaporated mass of the row before.
+    heat: Option<(f64, f64, f64)>,
 }
 
 impl TankHistory {
     /// A new file, or with `resume_at` the file as it stands, its rows after
-    /// that time dropped.
-    fn open(out: &Path, resume_at: Option<Scalar>, phase_change: bool) -> Result<Self> {
+    /// that time dropped. `liquid0` is given with InterfaceHeat alone.
+    fn open(out: &Path, resume_at: Option<Scalar>, phase_change: bool, liquid0: Option<f64>) -> Result<Self> {
         let path = out.join("tankHistory.csv");
         let io = |source| Error::Io { path: path.display().to_string(), source };
         let mut header = "t,tx,ty,tz,rx,ry,rz,geffx,geffy,geffz,liquidVolume,cx,cy,cz,interfaceArea".to_string();
         if phase_change {
             header.push_str(",liquidMassRate");
+        }
+        if liquid0.is_some() {
+            header.push_str(",evaporatedMass,liquidHeat,vapourHeat,interfaceAreaLinks,meanHTC,borPerDay");
         }
         let mut text = format!("{header}\n");
         let mut skip_first = false;
@@ -1446,7 +1470,7 @@ impl TankHistory {
         std::fs::write(&path, text).map_err(io)?;
         let file = std::fs::OpenOptions::new().append(true).open(&path).map_err(io)?;
         println!("tank history: {} (SPEC-LIT 20.14)", path.display());
-        Ok(Self { file, path, skip_first })
+        Ok(Self { file, path, skip_first, heat: liquid0.map(|l| (l, 0.0, 0.0)) })
     }
 
     fn row(&mut self, gpu: &Gpu, vof: &mut Vof<'_>, motion: Option<&TankMotion>, t: Scalar) -> Result<()> {
@@ -1465,6 +1489,25 @@ impl TankHistory {
         let mut line = format!("{t}");
         for x in v {
             line.push_str(&format!(",{x:e}"));
+        }
+        if let (Some((liquid0, t0, m0)), Some(k)) = (self.heat, vof.interface_heat(gpu)?) {
+            let t = f64::from(t);
+            // Without a superheat or a surface there is no coefficient.
+            let htc = if k.mean_superheat.abs() < 1e-6 || k.area <= 0.0 {
+                String::new()
+            } else {
+                format!("{:e}", k.liquid_heat / (k.area * k.mean_superheat))
+            };
+            let rate = if t > t0 { (k.evaporated_mass - m0) / (t - t0) } else { 0.0 };
+            line.push_str(&format!(
+                ",{:e},{:e},{:e},{:e},{htc},{:e}",
+                k.evaporated_mass,
+                k.liquid_heat,
+                k.vapour_heat,
+                k.area,
+                100.0 * 86400.0 * rate / liquid0
+            ));
+            self.heat = Some((liquid0, t, k.evaporated_mass));
         }
         line.push('\n');
         self.file
@@ -2953,6 +2996,123 @@ mod vof_tests {
         check("e", &boiling_dam_break("leRe", &lee_block("350", "1e5", "1e9", "1e-4")), &[], &["rEvap", "deltaT"]);
     }
 
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.16 (SLO-02): the heat at the interface
+    // ----------------------------------------------------------------------
+
+    /// An `InterfaceHeatCoeffs` case block, `more` its other entries; a
+    /// wiring fixture as [`lee_block`] is.
+    fn interface_heat(more: &str) -> String {
+        format!("phaseChangeModel InterfaceHeat;\nInterfaceHeatCoeffs\n{{\n    TSat 350;\n    latentHeat 1e5;\n{more}}}\n")
+    }
+
+    /// **SPEC-LIT 20.16 and 13.4.1's pairs**: the model and each of its
+    /// entries move what the run writes, a run without it writes none of its
+    /// columns, and the columns say what the fields do.
+    #[test]
+    fn an_interface_heat_run_reads_its_entries_and_moves_the_answer() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let ran = |tag: &str, block: &str| -> PathBuf {
+            let case = boiling_dam_break(tag, block);
+            run_case(&case, &["-tankHistory"]).unwrap_or_else(|e| panic!("({tag}) {e}"));
+            case
+        };
+        let fields = |c: &Path| (written(c, "alpha.water").expect("alpha.water"), written(c, "T").expect("T"));
+        let schrage = |sigma: &str, w: &str, p: &str| {
+            interface_heat(&format!("    kinetics Schrage;\n    sigma {sigma};\n    molarMass {w};\n    pRef {p};\n"))
+        };
+        let plain = ran("ihP", "");
+        let runs = [
+            ("ihA", interface_heat("")),
+            ("ihT", interface_heat("").replace("TSat 350", "TSat 360")),
+            ("ihL", interface_heat("").replace("1e5", "2e5")),
+            ("ihK", interface_heat("    kinetics Tanasawa;\n    sigma 0.5;\n    molarMass 0.02;\n")),
+            ("ihS", schrage("0.5", "0.02", "1e5")),
+            ("ihS1", schrage("0.25", "0.02", "1e5")),
+            ("ihS2", schrage("0.5", "0.04", "1e5")),
+            ("ihS3", schrage("0.5", "0.02", "2e5")),
+        ];
+        let mut seen = vec![("plain", fields(&plain))];
+        for (tag, block) in &runs {
+            let f = fields(&ran(tag, block));
+            for (other, g) in &seen {
+                assert!(f.0 != g.0 && f.1 != g.1, "({tag}) writes the alpha.water or the T of {other}");
+            }
+            seen.push((tag, f));
+        }
+        // `none` spelt out is the default.
+        assert_eq!(fields(&ran("ihN", &interface_heat("    kinetics none;\n"))), seen[1].1, "kinetics none");
+
+        let table = |c: &Path| -> (Vec<String>, Vec<Vec<Option<f64>>>) {
+            let text = std::fs::read_to_string(c.join("tankHistory.csv")).expect("tankHistory.csv");
+            let mut lines = text.lines().map(|l| l.split(',').map(String::from).collect::<Vec<_>>());
+            let head = lines.next().expect("a header");
+            (head, lines.map(|l| l.iter().map(|w| w.parse().ok()).collect()).collect())
+        };
+        let (head, _) = table(&plain);
+        assert_eq!(head.last().map(String::as_str), Some("interfaceArea"), "a run without the model has its columns");
+        let (head, rows) = table(&ran("ihH", &interface_heat("")));
+        assert_eq!(head[15..], ["liquidMassRate", "evaporatedMass", "liquidHeat", "vapourHeat", "interfaceAreaLinks", "meanHTC", "borPerDay"]);
+        let at = |r: &Vec<Option<f64>>, k: &str| r[head.iter().position(|h| h == k).expect("a column")];
+        let mut mass = 0.0;
+        for w in rows.windows(2) {
+            assert_eq!(w[1].len(), head.len());
+            let dt = at(&w[1], "t").expect("t") - at(&w[0], "t").expect("t");
+            mass -= dt * at(&w[1], "liquidMassRate").expect("a rate");
+            let (e0, e1) = (at(&w[0], "evaporatedMass").expect("kg"), at(&w[1], "evaporatedMass").expect("kg"));
+            let tol = if cfg!(feature = "single") { 1e-4 } else { 1e-10 };
+            assert!((e1 - mass).abs() <= tol * mass.abs(), "evaporatedMass {e1:e} against the rate's {mass:e}");
+            let liquid = 1000.0 * at(&rows[0], "liquidVolume").expect("m3");
+            let bor = 100.0 * 86400.0 * (e1 - e0) / dt / liquid;
+            let got = at(&w[1], "borPerDay").expect("a rate");
+            assert!((got - bor).abs() <= 0.05 * bor.abs(), "borPerDay {got:e} against {bor:e}");
+        }
+        let last = rows.last().expect("rows");
+        assert!(mass != 0.0 && at(last, "interfaceAreaLinks").expect("m2") > 0.0);
+        assert!(at(last, "liquidHeat").expect("W") != 0.0 && at(last, "vapourHeat").expect("W") != 0.0);
+    }
+
+    /// SPEC-LIT 20.16: what the model cannot honour, refused by name.
+    #[test]
+    fn an_interface_heat_run_refuses_what_it_cannot_honour() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let check = |tag: &str, case: &Path, extra: &[&str], wants: &[&str]| {
+            let e = run_case(case, extra).err().unwrap_or_else(|| panic!("({tag}) must be refused")).to_string();
+            for w in wants {
+                assert!(e.contains(w), "({tag}): missing {w:?} in {e}");
+            }
+        };
+        let with = |tag: &str, more: &str| boiling_dam_break(tag, &interface_heat(more));
+        check("a", &cavitating_dam_break("ihRa", &interface_heat("")), &[], &["InterfaceHeat", "/T", "SPEC-LIT 20.16"]);
+        let swap = |tag: &str, from: &str, to: &str| boiling_dam_break(tag, &interface_heat("").replace(from, to));
+        check("b", &swap("ihRb", "    TSat 350;\n", ""), &[], &["InterfaceHeatCoeffs/TSat"]);
+        check("c", &swap("ihRc", "1e5", "0"), &[], &["InterfaceHeatCoeffs/latentHeat"]);
+        check("d", &with("ihRd", ""), &["-restartWrite", "2"], &["-restartWrite"]);
+        let tanasawa = |s: &str, w: &str| format!("    kinetics Tanasawa;\n    sigma {s};\n    molarMass {w};\n");
+        check("e", &with("ihRe", &tanasawa("0", "0.02")), &[], &["InterfaceHeatCoeffs/sigma"]);
+        check("f", &with("ihRf", &tanasawa("1.1", "0.02")), &[], &["InterfaceHeatCoeffs/sigma", "at most 1"]);
+        check("g", &with("ihRg", &tanasawa("0.5", "28")), &[], &["InterfaceHeatCoeffs/molarMass", "g/mol"]);
+        check("h", &with("ihRh", "    kinetics Hertz;\n"), &[], &["kinetics", "Hertz", "Schrage"]);
+        check("i", &with("ihRi", "    sigma 0.5;\n"), &[], &["InterfaceHeatCoeffs/sigma", "does not read"]);
+        let ras = ras_dam_break("ihRj", "kEpsilon");
+        add_energy(&ras);
+        append_block(&ras, &interface_heat(""));
+        check("j", &ras, &[], &["phaseChangeModel", "RAS"]);
+        let stray = energy_dam_break("ihRk");
+        append_block(&stray, "InterfaceHeatCoeffs\n{\n    TSat 350;\n}\n");
+        check("k", &stray, &[], &["InterfaceHeatCoeffs", "20.16"]);
+        let backwards = with("ihRl", "");
+        edit(&backwards, "system/fvSchemes", "Euler", "backward");
+        check("l", &backwards, &[], &["backward"]);
+        let upside = with("ihRm", "");
+        edit(&upside, "constant/transportProperties", "(water air)", "(air water)");
+        assert!(run_case(&upside, &[]).is_err(), "(m) the gas listed as the liquid must be refused");
+    }
+
     /// T-A5 (D17-U01a, SPEC-LIT 8.5 and 20.5): the open dam break fixes p_rgh on its atmosphere, so a stated
     /// reference is inert and accepted; the sealed copy pins p_rgh at cell 0, so `pRefCell 3` is refused, and so is
     /// `pRefValue 0`, because the entry names p and p there is rho (g . x), not 0.
@@ -3301,6 +3461,11 @@ mod vof_tests {
     }
 
     #[test]
+    fn the_jsonc_g4_interface_heat_case_writes_what_its_dictionary_twin_writes() {
+        twin_gate(Group::G4H);
+    }
+
+    #[test]
     fn the_jsonc_g5_case_writes_what_its_dictionary_twin_writes() {
         twin_gate(Group::G5);
     }
@@ -3371,6 +3536,10 @@ mod vof_tests {
                 "-restartWrite", none(), "-restartWrite"),
             ("4 Lee without T", Group::G1, vec![("/vof/phaseChange", lee_json)], &[],
                 "vof.phaseChange", Box::new(|c| append(c, tp, &lee())), "phaseChangeModel Lee"),
+            ("4b InterfaceHeat without T", Group::G1, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 1e5 }))], &[],
+                "vof.phaseChange", Box::new(|c| append(c, tp, &interface_heat(""))), "phaseChangeModel InterfaceHeat"),
+            ("4c a sigma over 1", Group::G4H, vec![("/vof/phaseChange/sigma", json!(1.5))], &[],
+                "InterfaceHeatCoeffs/sigma", e(tp, "sigma 0.5;", "sigma 1.5;"), "InterfaceHeatCoeffs/sigma"),
             ("5 backward with phase change", Group::G4c, vec![("/numerics/ddt", json!("backward"))], &[],
                 "numerics.ddt", Box::new(|c| backward(c)), "ddtSchemes/default"),
             ("6 RAS with adjustTimeStep", Group::G2, vec![("/run/adjustTimeStep", json!(true)), ("/run/maxCo", json!(0.5))], &[],
@@ -3964,7 +4133,7 @@ mod vof_tests {
             assert!(lo >= -tol && hi <= 1.0 + tol, "{g:?}: alpha left its bounds");
             assert!(p.iter().all(|v| v.is_finite()), "{g:?}: p_rgh is not finite");
             assert!(u != u_mixture, "{g:?}: the key moved nothing");
-            if !matches!(g, Group::G4c | Group::G4L) {
+            if !matches!(g, Group::G4c | Group::G4L | Group::G4H) {
                 assert!(kept.abs() <= tol, "{g:?}: the water changed by {kept:e}");
             }
         }

@@ -214,6 +214,7 @@ use crate::marangoni::{self, Marangoni, MarangoniModel};
 use crate::momentum::BuoyancyCoeffs;
 use crate::solver::{self, SolverKernels, SolverPerformance, SolverWorkspace};
 use crate::vof_interface_gravity::{self, InterfaceGravity};
+use crate::vof_interface_heat::{HeatMeasure, InterfaceHeat, Kinetics, Link};
 use crate::vof_thinc::{ThincControls, ThincGeometry, ThincSurface, ALPHA_DIV_MENU};
 use crate::tank_motion::FrameState;
 use crate::timescheme::{self, DdtCoeffs, DdtScheme, TimeKernels};
@@ -671,29 +672,40 @@ pub enum PhaseChangeModel {
     SchnerrSauer { p_sat: Scalar, n: Scalar, c_c: Scalar, c_v: Scalar },
     /// Lee (1980): relaxation toward T_sat. Case: LeeCoeffs. Requires the energy equation (SPEC-LIT 20.9).
     Lee { t_sat: Scalar, latent_heat: Scalar, r_evap: Scalar, r_cond: Scalar },
+    /// The heat that reaches the interface over the latent heat. Case: InterfaceHeatCoeffs. Requires the energy
+    /// equation (SPEC-LIT 20.16).
+    InterfaceHeat { t_sat: Scalar, latent_heat: Scalar, kinetics: Kinetics },
 }
 
-/// The case spellings `phaseChangeModel` takes (SPEC-LIT 20.8, 20.9).
-const PHASE_CHANGE_MENU: [&str; 5] = ["none", "Kunz", "Merkle", "SchnerrSauer", "Lee"];
+/// The case spellings `phaseChangeModel` takes (SPEC-LIT 20.8, 20.9, 20.16).
+const PHASE_CHANGE_MENU: [&str; 6] = ["none", "Kunz", "Merkle", "SchnerrSauer", "Lee", "InterfaceHeat"];
 
 impl PhaseChangeModel {
-    /// "Kunz" | "Merkle" | "SchnerrSauer" | "Lee" (the case spelling).
+    /// "Kunz" | "Merkle" | "SchnerrSauer" | "Lee" | "InterfaceHeat" (the case spelling).
     pub fn name(&self) -> &'static str {
         match self {
             Self::Kunz { .. } => "Kunz",
             Self::Merkle { .. } => "Merkle",
             Self::SchnerrSauer { .. } => "SchnerrSauer",
             Self::Lee { .. } => "Lee",
+            Self::InterfaceHeat { .. } => "InterfaceHeat",
         }
     }
 
     /// The SPEC-LIT section that states the model: 20.8 for cavitation,
-    /// 20.9 for Lee's thermal model.
-    fn section(&self) -> &'static str {
+    /// 20.9 for Lee's thermal model, 20.16 for the heat at the interface.
+    pub fn section(&self) -> &'static str {
         match self {
             Self::Lee { .. } => "20.9",
+            Self::InterfaceHeat { .. } => "20.16",
             _ => "20.8",
         }
+    }
+
+    /// Whether the temperature drives the model: it then needs the energy
+    /// equation, which a cavitation model refuses.
+    pub fn is_thermal(&self) -> bool {
+        matches!(self, Self::Lee { .. } | Self::InterfaceHeat { .. })
     }
 
     /// `pSat`, Pa, in the pressure level of `p_rgh + rho g.x`; Lee's model
@@ -701,18 +713,19 @@ impl PhaseChangeModel {
     fn p_sat(&self) -> Scalar {
         match *self {
             Self::Kunz { p_sat, .. } | Self::Merkle { p_sat, .. } | Self::SchnerrSauer { p_sat, .. } => p_sat,
-            Self::Lee { .. } => 0.0,
+            Self::Lee { .. } | Self::InterfaceHeat { .. } => 0.0,
         }
     }
 
     /// Every entry as (case path, value, range): `pSat` finite (`None`),
     /// `UInf`, `tInf` and `n` above zero (`Some(true)`), `Cc` and `Cv` at
     /// least zero (`Some(false)`); Lee's `TSat` and `latentHeat` above zero,
-    /// `rEvap` and `rCond` at least zero, and no `pSat`.
+    /// `rEvap` and `rCond` at least zero, and no `pSat`; InterfaceHeat's
+    /// numbers above zero, and [`Self::validate`] asks more of two of them.
     fn entries(&self) -> Vec<(String, Scalar, Option<bool>)> {
         let d = format!("{}Coeffs", self.name());
         let mut v = match self {
-            Self::Lee { .. } => Vec::new(),
+            Self::Lee { .. } | Self::InterfaceHeat { .. } => Vec::new(),
             _ => vec![("pSat".to_string(), self.p_sat(), None)],
         };
         match *self {
@@ -733,6 +746,17 @@ impl PhaseChangeModel {
                 v.push((format!("{d}/rEvap"), r_evap, Some(false)));
                 v.push((format!("{d}/rCond"), r_cond, Some(false)));
             }
+            Self::InterfaceHeat { t_sat, latent_heat, kinetics } => {
+                v.push((format!("{d}/TSat"), t_sat, Some(true)));
+                v.push((format!("{d}/latentHeat"), latent_heat, Some(true)));
+                if let Kinetics::Tanasawa { sigma, molar_mass } | Kinetics::Schrage { sigma, molar_mass, .. } = kinetics {
+                    v.push((format!("{d}/sigma"), sigma, Some(true)));
+                    v.push((format!("{d}/molarMass"), molar_mass, Some(true)));
+                }
+                if let Kinetics::Schrage { p_ref, .. } = kinetics {
+                    v.push((format!("{d}/pRef"), p_ref, Some(true)));
+                }
+            }
         }
         v
     }
@@ -742,6 +766,21 @@ impl PhaseChangeModel {
     pub fn validate(&self) -> Result<()> {
         for (key, v, range) in self.entries() {
             if let Some(want) = range_error(v, range) {
+                return Err(Error::Config(format!(
+                    "phaseChangeModel {}: {key} = {v}; it must be {want} (SPEC-LIT {})",
+                    self.name(),
+                    self.section()
+                )));
+            }
+            // SPEC-LIT 20.16: at most 1, and kg/mol, not g/mol.
+            let most = if key.ends_with("/sigma") {
+                Some("above zero and at most 1")
+            } else if key.ends_with("/molarMass") {
+                Some("above zero and at most 1 kg/mol (it is stated in kg/mol, not g/mol)")
+            } else {
+                None
+            };
+            if let Some(want) = most.filter(|_| v > 1.0) {
                 return Err(Error::Config(format!(
                     "phaseChangeModel {}: {key} = {v}; it must be {want} (SPEC-LIT {})",
                     self.name(),
@@ -789,13 +828,17 @@ impl PhaseChangeModel {
 
         let word = first_word(&d, "phaseChangeModel");
         if word.is_empty() || word == "none" {
-            let stray = ["pSat", "KunzCoeffs", "MerkleCoeffs", "SchnerrSauerCoeffs", "LeeCoeffs"]
+            let stray = ["pSat", "KunzCoeffs", "MerkleCoeffs", "SchnerrSauerCoeffs", "LeeCoeffs", "InterfaceHeatCoeffs"]
                 .into_iter()
                 .find(|k| d.has(k) || d.dict_exists(k));
             let Some(key) = stray else { return Ok(None) };
             let note = if key == "LeeCoeffs" {
                 "LeeCoeffs is read only by Lee's model of SPEC-LIT 20.9, which runs when phaseChangeModel \
                  names it; this case names none"
+                    .to_string()
+            } else if key == "InterfaceHeatCoeffs" {
+                "InterfaceHeatCoeffs is read only by the model of SPEC-LIT 20.16, which runs when \
+                 phaseChangeModel names InterfaceHeat; this case names none"
                     .to_string()
             } else {
                 format!(
@@ -812,7 +855,11 @@ impl PhaseChangeModel {
                 None,
             );
         }
-        let sec = if word == "Lee" { "20.9" } else { "20.8" };
+        let sec = match word.as_str() {
+            "Lee" => "20.9",
+            "InterfaceHeat" => "20.16",
+            _ => "20.8",
+        };
 
         // The number at `key`, its last token: `None` range finite,
         // `Some(true)` above zero, `Some(false)` at least zero; a missing key
@@ -861,6 +908,42 @@ impl PhaseChangeModel {
                 r_evap: number("LeeCoeffs/rEvap", Some(false), None)?,
                 r_cond: number("LeeCoeffs/rCond", Some(false), None)?,
             },
+            "InterfaceHeat" => {
+                let kinetics = first_word(&d, "InterfaceHeatCoeffs/kinetics");
+                let sigma = || number("InterfaceHeatCoeffs/sigma", Some(true), None);
+                let molar_mass = || number("InterfaceHeatCoeffs/molarMass", Some(true), None);
+                let kinetics = match kinetics.as_str() {
+                    "" | "none" => Kinetics::Equilibrium,
+                    "Tanasawa" => Kinetics::Tanasawa { sigma: sigma()?, molar_mass: molar_mass()? },
+                    "Schrage" => Kinetics::Schrage {
+                        sigma: sigma()?,
+                        molar_mass: molar_mass()?,
+                        p_ref: number("InterfaceHeatCoeffs/pRef", Some(true), None)?,
+                    },
+                    other => unsupported(
+                        &format!("constant/{nm}: InterfaceHeatCoeffs/kinetics"),
+                        other,
+                        &Kinetics::MENU,
+                        "none - the interface at TSat",
+                        Kinetics::Equilibrium,
+                    )?,
+                };
+                if let Some(key) = kinetics.unread().iter().find(|k| d.has(&format!("InterfaceHeatCoeffs/{k}"))) {
+                    crate::io::contract::unsupported_note(
+                        &format!("constant/{nm}: InterfaceHeatCoeffs/{key}"),
+                        d.get_or(&format!("InterfaceHeatCoeffs/{key}"), "").trim(),
+                        &[],
+                        &format!("kinetics {} does not read {key} (SPEC-LIT 20.16)", kinetics.name()),
+                        "ignored",
+                        (),
+                    )?;
+                }
+                Self::InterfaceHeat {
+                    t_sat: number("InterfaceHeatCoeffs/TSat", Some(true), None)?,
+                    latent_heat: number("InterfaceHeatCoeffs/latentHeat", Some(true), None)?,
+                    kinetics,
+                }
+            }
             other => {
                 return unsupported(
                     &format!("constant/{nm}: phaseChangeModel"),
@@ -881,14 +964,19 @@ impl PhaseChangeModel {
             )));
         }
         model.validate()?;
-        if let Self::Lee { .. } = model {
+        if model.is_thermal() {
             if d.has("pSat") {
                 return crate::io::contract::unsupported_note(
                     &format!("constant/{nm}: pSat"),
                     d.get_or("pSat", "").trim(),
                     &[],
-                    "pSat is read only by the cavitation models of SPEC-LIT 20.8; Lee's model reads \
-                     LeeCoeffs/TSat (SPEC-LIT 20.9)",
+                    if word == "Lee" {
+                        "pSat is read only by the cavitation models of SPEC-LIT 20.8; Lee's model reads \
+                         LeeCoeffs/TSat (SPEC-LIT 20.9)"
+                    } else {
+                        "pSat is read only by the cavitation models of SPEC-LIT 20.8; InterfaceHeat reads \
+                         InterfaceHeatCoeffs/TSat (SPEC-LIT 20.16)"
+                    },
                     "ignored",
                     Some(model),
                 );
@@ -905,6 +993,23 @@ impl PhaseChangeModel {
                 "phase change (SPEC-LIT 20.9): Lee | TSat {t_sat} K, latentHeat {latent_heat} J/kg, rEvap {r_evap} \
                  1/s, rCond {r_cond} 1/s | {} is the liquid (rho {}), {} its vapour (rho {}): an alpha source in \
                  the sub-cycle, the p_rgh dilatation and the latent heat in the energy equation",
+                names[0], props.rho1, names[1], props.rho2
+            );
+        }
+        if let Self::InterfaceHeat { t_sat, latent_heat, kinetics } = *self {
+            let k = match kinetics {
+                Kinetics::Equilibrium => "kinetics none".to_string(),
+                Kinetics::Tanasawa { sigma, molar_mass } => {
+                    format!("kinetics Tanasawa, sigma {sigma}, molarMass {molar_mass} kg/mol")
+                }
+                Kinetics::Schrage { sigma, molar_mass, p_ref } => {
+                    format!("kinetics Schrage, sigma {sigma}, molarMass {molar_mass} kg/mol, pRef {p_ref} Pa")
+                }
+            };
+            return format!(
+                "phase change (SPEC-LIT 20.16): InterfaceHeat | TSat {t_sat} K, latentHeat {latent_heat} J/kg, {k} | {} \
+                 is the liquid (rho {}), {} its vapour (rho {}): the heat conducted to the interface from both \
+                 sides, over the latent heat; superheat in the bulk is not converted",
                 names[0], props.rho1, names[1], props.rho2
             );
         }
@@ -955,6 +1060,13 @@ fn lee_energy_refusal() -> String {
         .to_string()
 }
 
+/// SPEC-LIT 20.16: InterfaceHeat without the energy equation.
+fn interface_heat_energy_refusal() -> String {
+    "Vof::enable_phase_change: InterfaceHeat evaporates by the heat conducted to the interface, so it needs the \
+     energy equation of SPEC-LIT 20.7 (a case's 0/T): call enable_energy first (SPEC-LIT 20.16)"
+        .to_string()
+}
+
 /// SPEC-LIT 20.8's state: the model, its host constants, its kernels and
 /// three cell buffers. Allocated by [`Vof::enable_phase_change`], which is the
 /// only place `cuda/vof_phase_change.cu` is loaded, so a run without phase
@@ -998,6 +1110,8 @@ struct VofPhaseChange {
     mc: DevBuf<Scalar>,
     mv: DevBuf<Scalar>,
     mdot: DevBuf<Scalar>,
+    /// SPEC-LIT 20.16's state, for InterfaceHeat alone.
+    heat: Option<InterfaceHeat>,
 }
 
 impl VofPhaseChange {
@@ -1038,7 +1152,15 @@ impl VofPhaseChange {
                 latent = latent_heat + (th.cp1 - th.cp2) * t_sat;
                 k_lat = (r_evap / th.cp1).max(r_cond / th.cp2) * latent_heat / t_sat;
             }
+            PhaseChangeModel::InterfaceHeat { .. } => {}
         }
+        let heat = match model {
+            PhaseChangeModel::InterfaceHeat { t_sat, latent_heat, kinetics } => {
+                let th = thermal.ok_or_else(|| Error::Config(interface_heat_energy_refusal()))?;
+                Some(InterfaceHeat::new(gpu, m, props, th, t_sat, latent_heat, kinetics)?)
+            }
+            _ => None,
+        };
         let n = m.n_local().max(1);
         Ok(Self {
             model,
@@ -1063,6 +1185,7 @@ impl VofPhaseChange {
             mc: gpu.zeros(n)?,
             mv: gpu.zeros(n)?,
             mdot: gpu.zeros(n)?,
+            heat,
         })
     }
 }
@@ -2789,7 +2912,7 @@ impl<'m> Vof<'m> {
             }
         }
         // SPEC-LIT 20.8 (D3): the transfer term's own rate.
-        self.phase_change_courant(gpu)?;
+        self.phase_change_courant(gpu, dt)?;
 
         {
             let Self { solk, ws, co_cell, .. } = self;
@@ -2874,8 +2997,12 @@ impl<'m> Vof<'m> {
             if refresh_mass_transfer {
                 self.update_mass_transfer_coefficients(gpu)?;
             }
-            if let Some(pc) = self.phase_change.as_mut() {
+            let Self { fldk, phase_change, .. } = self;
+            if let Some(pc) = phase_change.as_mut() {
                 gpu.fill_zero(&mut pc.mdot)?;
+                if let Some(h) = pc.heat.as_mut() {
+                    h.begin_pass(gpu, fldk, n)?;
+                }
             }
         }
 
@@ -2886,7 +3013,7 @@ impl<'m> Vof<'m> {
         gpu.fill_zero(&mut self.alpha_phi_sum.f)?;
         gpu.fill_zero(&mut self.alpha_phi_sum.bf)?;
 
-        for _ in 0..n_sub {
+        for i_sub in 0..n_sub {
             field_ops::correct_boundary_conditions(gpu, &self.fldk, &mut self.alpha, m)?;
 
             if self.thinc.is_some() {
@@ -2911,7 +3038,7 @@ impl<'m> Vof<'m> {
 
             // SPEC-LIT 20.8 (D2): the mass-transfer source, on the low-order
             // value, so the limiter's room is measured after it.
-            self.phase_change_source(gpu, dtau, weight)?;
+            self.phase_change_source(gpu, dtau, weight, n_sub - i_sub, dt)?;
 
             // §20.2 steps 5-7, iterated. Each pass measures the room the
             // previous one left and adds as much of what remains as fits.
@@ -4123,6 +4250,9 @@ impl<'m> Vof<'m> {
             (n_sub, co) = self.pass(gpu, dt, nut, pass, n_outer, &mut energy_perf, &mut u_perf, &mut p_perf)?;
         }
 
+        // SPEC-LIT 20.16: the step's mass and heat into the ledger.
+        self.close_interface_heat(gpu, dt)?;
+
         let continuity_error = if self.ctrl.report_continuity {
             self.continuity_error(gpu)?
         } else {
@@ -4223,7 +4353,7 @@ impl<'m> Vof<'m> {
         let m = self.m;
         let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
         let first = self.steps_taken == 0;
-        let Self { fldk, u, alpha, rho, rho0, rho_phi, energy, bdf2, phi, phi_n1, .. } = self;
+        let Self { fldk, u, alpha, rho, rho0, rho_phi, energy, bdf2, phi, phi_n1, phase_change, .. } = self;
         match bdf2.as_mut() {
             None => {
                 field_ops::store_old_time_vector(gpu, fldk, u)?;
@@ -4233,6 +4363,9 @@ impl<'m> Vof<'m> {
                 if let Some(e) = energy.as_mut() {
                     field_ops::store_old_time(gpu, fldk, &mut e.t)?;
                     field_ops::copy_field(gpu, fldk, &mut e.rho_cp0, &e.rho_cp.f, n)?;
+                }
+                if let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) {
+                    h.begin_step(gpu, fldk, n)?;
                 }
             }
             Some(b) => {
@@ -4451,13 +4584,15 @@ impl<'m> Vof<'m> {
                 model.name()
             )));
         }
-        // SPEC-LIT 20.9: Lee's model needs the energy equation; the
-        // cavitation models of 20.8 refuse it.
-        let is_lee = matches!(model, PhaseChangeModel::Lee { .. });
-        if is_lee && self.energy.is_none() {
-            return Err(Error::Config(lee_energy_refusal()));
+        // SPEC-LIT 20.9, 20.16: the thermal models need the energy equation;
+        // the cavitation models of 20.8 refuse it.
+        if model.is_thermal() && self.energy.is_none() {
+            return Err(Error::Config(match model {
+                PhaseChangeModel::InterfaceHeat { .. } => interface_heat_energy_refusal(),
+                _ => lee_energy_refusal(),
+            }));
         }
-        if !is_lee && self.energy.is_some() {
+        if !model.is_thermal() && self.energy.is_some() {
             return Err(Error::Config(format!("Vof::enable_phase_change: {}", phase_change_energy_refusal(&model))));
         }
         let thermal = self.energy.as_ref().map(|e| &e.th);
@@ -4484,6 +4619,57 @@ impl<'m> Vof<'m> {
     /// (mc, mv) of the last solve_alpha, frozen at its start (D1).
     pub fn mass_transfer_coefficients(&self) -> Option<(&DevBuf<Scalar>, &DevBuf<Scalar>)> {
         self.phase_change.as_ref().map(|pc| (&pc.mc, &pc.mv))
+    }
+
+    /// SPEC-LIT 20.16's ledger and the interface's last solve; `None` without
+    /// InterfaceHeat. Reads the solver's fields and writes none of them.
+    pub fn interface_heat(&mut self, gpu: &Gpu) -> Result<Option<HeatMeasure>> {
+        if self.phase_change.as_ref().is_none_or(|pc| pc.heat.is_none()) {
+            return Ok(None);
+        }
+        let liquid = f64::from(self.phase_volume(gpu)?);
+        let Self { m, solk, ws, alpha, phase_change, .. } = self;
+        let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) else { return Ok(None) };
+        h.measure(gpu, solk, ws, m, &alpha.f, liquid).map(Some)
+    }
+
+    /// `T - T_sat` of the cells as the last energy solve left it (SPEC-LIT
+    /// 20.16), with the digits `T` rounds away.
+    pub fn superheat(&self) -> Option<&DevBuf<Scalar>> {
+        self.phase_change.as_ref()?.heat.as_ref().map(InterfaceHeat::superheat)
+    }
+
+    /// The mass each cell still owes, kg, + for evaporation (SPEC-LIT 20.16).
+    pub fn pending_mass(&self) -> Option<&DevBuf<Scalar>> {
+        self.phase_change.as_ref()?.heat.as_ref().map(InterfaceHeat::pending)
+    }
+
+    /// The links of the last energy solve (SPEC-LIT 20.16): the internal
+    /// faces, then the boundary's.
+    pub fn interface_links(&self, gpu: &Gpu) -> Result<Option<[Vec<Link>; 2]>> {
+        let Some(h) = self.phase_change.as_ref().and_then(|pc| pc.heat.as_ref()) else { return Ok(None) };
+        h.links(gpu, self.m).map(Some)
+    }
+
+    /// The end of a step for SPEC-LIT 20.16's ledger; a no-op for any other
+    /// model.
+    fn close_interface_heat(&mut self, gpu: &Gpu, dt: Scalar) -> Result<()> {
+        let Self { m, vk, solk, ws, div_phi, phase_change, .. } = self;
+        let Some(pc) = phase_change.as_mut() else { return Ok(()) };
+        let Some(h) = pc.heat.as_mut() else { return Ok(()) };
+        let n = m.n_cells;
+        let nl = n as Label;
+        // `vofPhaseVolume` is `V times a cell field`.
+        unsafe {
+            gpu.stream()
+                .launch_builder(&vk.phase_volume)
+                .arg(&mut *div_phi)
+                .arg(&pc.mdot)
+                .arg(&m.v)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+        }
+        h.close_step(gpu, solk, ws, div_phi, dt, n)
     }
 
     /// D4: incompressible phases that change volume need a fixed `p_rgh`
@@ -4514,6 +4700,11 @@ impl<'m> Vof<'m> {
         if n == 0 {
             return Ok(());
         }
+        // SPEC-LIT 20.16: no coefficients, but the mass the last energy solve
+        // left owing, shared out on the alpha the step starts from.
+        if let Some(h) = pc.heat.as_mut() {
+            return h.share_out(gpu, m, &alpha.f);
+        }
         let nl = n as Label;
         // SPEC-LIT 20.9: Lee's model reads T^n, the energy equation's cells
         // (at the top of solve_alpha the energy solve has not run yet).
@@ -4541,7 +4732,9 @@ impl<'m> Vof<'m> {
             PhaseChangeModel::Kunz { .. } => gpu.stream().launch_builder(kunz),
             PhaseChangeModel::Merkle { .. } => gpu.stream().launch_builder(merkle),
             PhaseChangeModel::SchnerrSauer { .. } => gpu.stream().launch_builder(schnerr_sauer),
-            PhaseChangeModel::Lee { .. } => unreachable!("Lee's model launched above"),
+            PhaseChangeModel::Lee { .. } | PhaseChangeModel::InterfaceHeat { .. } => {
+                unreachable!("the thermal models returned above")
+            }
         };
         b.arg(mc).arg(mv).arg(&alpha.f).arg(&p_rgh.f).arg(&rho.f).arg(&m.c);
         b.arg(&gx).arg(&gy).arg(&gz).arg(&p_sat);
@@ -4563,9 +4756,15 @@ impl<'m> Vof<'m> {
 
     /// D3: `co = max(co, |m| kpc)` per cell, between `vofCourant` and the
     /// reduction. A no-op with phase change off.
-    fn phase_change_courant(&mut self, gpu: &Gpu) -> Result<()> {
-        let Self { m, alpha, co_cell, phase_change, .. } = self;
+    fn phase_change_courant(&mut self, gpu: &Gpu, dt: Scalar) -> Result<()> {
+        let Self { m, alpha, co_cell, phase_change, thinc, .. } = self;
         let Some(pc) = phase_change.as_ref() else { return Ok(()) };
+        if let Some(h) = &pc.heat {
+            // The (1 + c_alpha) of kpc cancels the one alpha_sub_cycles
+            // multiplies by, which it does not under THINC.
+            let k = if thinc.is_some() { pc.k_dil } else { pc.kpc };
+            return h.courant(gpu, m, co_cell, &alpha.f, k / dt);
+        }
         let n = m.n_cells;
         let nl = n as Label;
         unsafe {
@@ -4584,9 +4783,13 @@ impl<'m> Vof<'m> {
 
     /// D2: one sub-cycle's pointwise-implicit alpha source, after the
     /// low-order update and before the limiter. A no-op with phase change off.
-    fn phase_change_source(&mut self, gpu: &Gpu, dtau: Scalar, weight: Scalar) -> Result<()> {
+    /// `to_go` counts the step's sub-cycles left, this one included.
+    fn phase_change_source(&mut self, gpu: &Gpu, dtau: Scalar, weight: Scalar, to_go: Label, dt: Scalar) -> Result<()> {
         let Self { m, alpha, phase_change, .. } = self;
         let Some(pc) = phase_change.as_mut() else { return Ok(()) };
+        if let Some(h) = pc.heat.as_mut() {
+            return h.source(gpu, m, &mut alpha.f, &mut pc.mdot, to_go, dt);
+        }
         let n = m.n_cells;
         let nl = n as Label;
         let VofPhaseChange { source, mdot, mc, mv, inv_rho1, .. } = pc;
@@ -4692,9 +4895,27 @@ impl<'m> Vof<'m> {
         };
 
         let perf = {
-            let Self { fvk, fldk, lduk, solk, energy, phase_change, bdf2, .. } = self;
+            let Self { fvk, fldk, lduk, solk, energy, phase_change, bdf2, alpha, ctrl, eps_n, .. } = self;
             let e = energy.as_mut().expect("checked above");
             let th = e.th;
+            // SPEC-LIT 20.16: the links take the crossing faces out of the
+            // conduction and the convection below, which are then written for
+            // T - T_sat.
+            if let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) {
+                h.shift(gpu, m, &mut e.t)?;
+                h.link(
+                    gpu,
+                    fvk,
+                    m,
+                    alpha,
+                    ctrl.grad_alpha,
+                    *eps_n,
+                    &e.t.f,
+                    nut.map(|n| &n.f),
+                    &mut e.kth_mag_sf,
+                    &mut e.rho_cp_phi,
+                )?;
+            }
             let (flux, b2) = match bdf2.as_ref() {
                 Some(b) => {
                     let be = b.energy.as_ref().expect("enable_energy allocates the backward energy levels");
@@ -4744,8 +4965,17 @@ impl<'m> Vof<'m> {
             if let Some(pc) = phase_change.as_ref().filter(|pc| matches!(pc.model, PhaseChangeModel::Lee { .. })) {
                 fv::fvm_su(gpu, fvk, &mut e.a, m, &pc.mdot, pc.latent)?;
             }
+            // SPEC-LIT 20.16: the links' rows.
+            let mut heat = phase_change.as_mut().and_then(|pc| pc.heat.as_mut());
+            if let Some(h) = heat.as_mut() {
+                h.rows(gpu, m, &mut e.a)?;
+            }
             ldu_ops::add_boundary_contributions(gpu, lduk, &mut e.a, m)?;
             let perf = solver::solve(gpu, solk, &mut e.t.f, &e.a, m, &mut e.ws, &th.t_solver)?;
+            if let Some(h) = heat.as_mut() {
+                h.unshift(gpu, m, &mut e.t)?;
+                h.find(gpu, m, dt)?;
+            }
             field_ops::correct_boundary_conditions(gpu, fldk, &mut e.t, m)?;
             perf
         };
@@ -9664,7 +9894,7 @@ mod tests {
                 let mv = if dp < 0.0 { w(c_v) * k * (a * (av * av)).cbrt() } else { 0.0 };
                 (mc, mv)
             }
-            PhaseChangeModel::Lee { .. } => unreachable!("L-P2 runs the cavitation models"),
+            PhaseChangeModel::Lee { .. } | PhaseChangeModel::InterfaceHeat { .. } => unreachable!("L-P2 runs the cavitation models"),
         }
     }
 

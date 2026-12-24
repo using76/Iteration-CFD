@@ -574,6 +574,7 @@ pub const REGISTRY: &[(&str, Stance)] = &[
              fixed step",
         ),
     ),
+    ("src/vof_interface_heat.rs", Stance::Via("src/vof.rs")),
     (
         "src/vv/rans1d.rs",
         Stance::Outside(
