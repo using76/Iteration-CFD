@@ -159,7 +159,7 @@ fn split_sweeps_carry_a_ball_round() {
         for (m, d) in [0, 1, 1, 0].into_iter().enumerate() {
             let src = Arg::I(m as i32 % 2);
             s.launch("liquidFlux", grid, [32, 8, 1], &[Arg::I(d), src, Arg::I(i32::from(m % 2 == 0))]).unwrap();
-            s.launch("transport", grid, [32, 8, 1], &[Arg::I(d), src]).unwrap();
+            s.launch("transport", grid, [32, 8, 1], &[Arg::I(d), src, Arg::I(0)]).unwrap();
         }
     }
     let end = s.packed(&s.field(s.g.a[0]).unwrap());

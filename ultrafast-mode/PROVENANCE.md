@@ -20,7 +20,7 @@ formulas.
 | `cuda/heat.h` | original, literature | the law of the layer, its age and the columns derived in THEORY.md 9 from the heat equation; the limited slope from van Leer 1977; the renewal from Lamont and Scott 1970 and the dissipation from the vorticity from Mansour, Ferziger and Reynolds 1978 (THEORY.md 9.4) |
 | `cuda/transport.h` | literature | Weymouth and Yue 2010; Rudman 1998; Arrufat et al. 2021; van Leer 1977 |
 | `cuda/pressure.h` | literature, original | Tatebe 1993 (multigrid as the preconditioner); aggregation and the coarse coefficients of THEORY.md 5.2, the weights of 5.3 |
-| `cuda/uf.cu` | literature, original | THEORY.md 3 to 9; `poseAt` and `frameAt` carried over from `rust/src/tank_motion.rs` (`rust/SPEC-LIT.md` 20.14); conditional nodes from NVIDIA's CUDA documentation |
+| `cuda/uf.cu` | literature, original | THEORY.md 3 to 9; the last acceleration in the predictor as in Goda 1979 and Guermond, Minev and Shen 2006, carried and taken back as derived in THEORY.md 3.4; `poseAt` and `frameAt` carried over from `rust/src/tank_motion.rs` (`rust/SPEC-LIT.md` 20.14); conditional nodes from NVIDIA's CUDA documentation |
 | `src/abi.rs` | original | the host's side of `cuda/common.h` |
 | `src/case.rs` | carried over, format | this repository's JSONC case format (`docs/schema/case-1.json`); the rules for patches and refusals as in `rust/src/io/case_json.rs`, written anew for the keys used here |
 | `src/gpu.rs` | original | the CUDA driver API |
@@ -36,4 +36,5 @@ formulas.
 | `tests/common/mod.rs`, `tests/compare.rs`, `tests/exact.rs`, `tests/plane.rs`, `tests/pressure.rs`, `tests/reader.rs`, `tests/speed.rs` | original | |
 | `tests/heat.rs` | original | exact solutions of THEORY.md 9; the tank and nitrogen's values of `rust/tests/vof_interface_heat.rs` (E6, E8) |
 | `tests/flow.rs` | literature | Lamb, *Hydrodynamics*, art. 231 (two layers); Landau and Lifshitz, *Fluid Mechanics*, sections 24 and 25 (the damping) |
+| `tests/vortex.rs` | literature, original | Taylor and Green's vortex; Saint-Venant's torsion constant of a square bar (the liquid in a box that turns); a pair of vortices |
 | `tests/data/*.csv` | original | results of this repository's `ofgpu-vof`; each file states the commit, the case and the options |

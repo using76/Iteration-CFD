@@ -103,7 +103,7 @@ fn describe(case: &Case) {
         println!(
             "  renewal of the surface by eddies below the cell: {}",
             if q.renewal {
-                "smallEddy (Lamont and Scott). The mass still grows with the mesh when the surface breaks, and waves that do not break get 16 to 23 % too much"
+                "smallEddy (Lamont and Scott). The mass still grows with the mesh when the surface breaks, and waves that do not break get 15 to 25 % too much"
             } else {
                 "none. When the surface breaks the mass is too low and depends on the mesh; vof.phaseChange.renewal \"smallEddy\" adds them"
             }

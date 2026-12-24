@@ -254,7 +254,7 @@ impl Driven {
             for (m, d) in [0, 1, 1, 0].into_iter().enumerate() {
                 let (src, first) = (Arg::I(m as i32 % 2), Arg::I(i32::from(m % 2 == 0)));
                 s.launch("liquidFlux", grid(1), [32, 8, 1], &[Arg::I(d), src, first]).unwrap();
-                s.launch("transportHeat", grid(1), [32, 8, 1], &[Arg::I(d), src, first]).unwrap();
+                s.launch("transportHeat", grid(1), [32, 8, 1], &[Arg::I(d), src, first, Arg::I(0)]).unwrap();
             }
         }
         self.edit(s.g.a[0], |i, j, v| fill(i, j).unwrap_or(v));

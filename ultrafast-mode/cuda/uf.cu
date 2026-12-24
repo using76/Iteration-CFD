@@ -218,6 +218,16 @@ FN float cellMu(float al) { return G.mu2 + (G.mu1 - G.mu2) * al; }
 FN float cellRho(float al) { return G.rho2 + (G.rho1 - G.rho2) * al; }
 FN bool isMixed(float al) { return al > MIXED_EPS && al < 1.f - MIXED_EPS; }
 
+// What the last projection added to the liquid's velocity, for half a step
+// (`lent`, below), in arrays that are free from one pressure loop to the next.
+#define NOT_LIQUID 1e30f
+FN float *halfStep(int e) { return e == 0 ? G.L[0].x : e == 1 ? G.L[0].t : G.Ap; }
+// In a tank that moves, the velocity at the end of the step, for the Coriolis
+// force of the next kick: the mean of the last velocity and of what the last
+// acceleration would make of the next. The transported one alone feeds a
+// turning flow (THEORY.md 4.2). Free from the pressure loop to the next setup.
+FN float *midKick(int e) { return e == 0 ? G.L[0].r : e == 1 ? G.L[0].di : G.pd; }
+
 extern "C" __global__ void predictor() {
     CELL
     const Level &l = G.L[0];
@@ -256,9 +266,10 @@ extern "C" __global__ void predictor() {
         }
         // Euler and Coriolis; the centrifugal force is in the potential
         const int p = (e + 1) % 3, q = (e + 2) % 3;
-        auto at4 = [&](int d) { // the d velocity at this face
+        const bool first = !(c.dt_prev > 0.0); // no step before to have left it
+        auto at4 = [&](int d) { // the d velocity at this face in the middle of the kick
             if (d == 2 && !G.three) return 0.f;
-            const float *v = G.q[0][d];
+            const float *v = first ? G.q[0][d] : midKick(d);
             return 0.25f * ((v[P] + v[P + l.s[d]]) + (v[N] + v[N + l.s[d]]));
         };
         const bool turns = c.fw[0] != 0.f || c.fw[1] != 0.f || c.fw[2] != 0.f || c.fwd[0] != 0.f || c.fwd[1] != 0.f || c.fwd[2] != 0.f;
@@ -533,6 +544,29 @@ extern "C" __global__ void reduceParts(int what, int n) {
     }
 }
 
+// The velocity that the liquid's acceleration adds in half a step, on the low
+// e-face of a cell, times the liquid's share of the face's mass (THEORY.md
+// 3.4). `project` leaves it where the liquid has half the face; next to that it
+// is the mean of the neighbours that have it, so that the liquid's velocity
+// goes on past the surface, whichever way that moves; gas has none.
+FN float lent(float af, const int cc[3], int e, int id) { // af: the liquid's share of the face
+    const Level &l = G.L[0];
+    if (af <= MIXED_EPS) return 0.f;
+    const float *__restrict__ w = halfStep(e);
+    float v = w[id];
+    if (v == NOT_LIQUID) {
+        float sum[3] = {0.f, 0.f, 0.f}, n = 0.f;
+        for (int o = 0; o < 3; o++) {
+            const float lo = cc[o] > 0 ? w[id - l.s[o]] : NOT_LIQUID, hi = cc[o] < l.n[o] - 1 ? w[id + l.s[o]] : NOT_LIQUID;
+            sum[o] = (lo != NOT_LIQUID ? lo : 0.f) + (hi != NOT_LIQUID ? hi : 0.f);
+            n += (float)(lo != NOT_LIQUID) + (float)(hi != NOT_LIQUID);
+        }
+        if (n == 0.f) return 0.f;
+        v = add3(sum[0], sum[1], sum[2]) / n;
+    }
+    return v * (af * G.rho1 / cellRho(af));
+}
+
 // The projected velocity, which carries everything through the step, and the
 // transported one, which starts from it.
 extern "C" __global__ void project() {
@@ -548,7 +582,8 @@ extern "C" __global__ void project() {
         for (int o = 0; o < 3; o++) if (o != e && cc[o] >= l.n[o]) in = false;
         if (!in) continue;
         const int se = l.s[e], ne = l.n[e];
-        float lo, hi;
+        float lo, hi, *half = halfStep(e);
+        half[id] = NOT_LIQUID;
         if (cc[e] == 0) {
             if (G.side[2 * e] == WALL) { G.q[0][e][id] = G.U[e][id] = 0.f; continue; }
             hi = p[id];
@@ -563,7 +598,15 @@ extern "C" __global__ void project() {
             hi = p[id];
         }
         const float u = G.q[1][e][id] - (c.fkick / (G.hmin * G.hmin)) * G.h[e] * (l.b[e][id] * (hi - lo));
-        G.q[0][e][id] = u;
+        float w = 0.f;
+        if (cc[e] > 0 && cc[e] < ne) {
+            const float af = 0.5f * (G.a[0][id - se] + G.a[0][id]);
+            if (af >= 0.5f) {
+                half[id] = w = (float)(0.5 * c.dt / c.kick) * (u - G.q[0][e][id]);
+                w *= af * G.rho1 / cellRho(af);
+            }
+        }
+        G.q[0][e][id] = u + w;
         G.U[e][id] = u;
     }
 }
@@ -576,7 +619,11 @@ extern "C" __global__ void courant() {
     if (INSIDE(l)) {
         const int id = i + l.s[1] * j + l.s[2] * k;
         float s[3] = {0.f, 0.f, 0.f};
+        const int cc[3] = {i, j, k};
         for (int d = 0; d < (G.three ? 3 : 2); d++) {
+            // what `project` could not lend: next to the liquid
+            const float af = cc[d] > 0 ? 0.5f * (G.a[0][id - l.s[d]] + G.a[0][id]) : 0.f;
+            if (af > MIXED_EPS && af < 0.5f) G.q[0][d][id] = G.U[d][id] + lent(af, cc, d, id);
             const float m = fmaxf(fabsf(G.U[d][id]), fabsf(G.U[d][id + l.s[d]]));
             s[d] = m * G.rh[d];
             most = m > most ? m : most;
@@ -633,22 +680,26 @@ extern "C" __global__ void liquidFlux(int d, int src, int first) {
 }
 
 // One sweep; with HEAT the phases' temperatures go along with their volumes.
-template <bool HEAT> FN void sweep(int d, int src, int first) {
+template <bool HEAT> FN void sweep(int d, int src, int first, int last) {
     CELL
     const Level &l = G.L[0];
     const int nd = G.three ? 3 : 2, cc[3] = {i, j, k};
     if (i > l.n[0] || j > l.n[1] || k > (G.three ? l.n[2] : 0)) return;
     const int id = i + l.s[1] * j + l.s[2] * k, sd = l.s[d], n = l.n[d];
     const float *__restrict__ a = G.a[src], *__restrict__ F = G.F, *__restrict__ U = G.U[d];
+    const unsigned char *__restrict__ whole = G.c;
     const float lam = G.ctl->lam * G.rh[d];
-    auto next = [&](int c) { // the fraction after this sweep
-        const float Fl = F[c], Fh = F[c + sd];
-        if (!G.c[c]) return a[c] - (Fh - Fl);
-        return 1.f - ((1.f - a[c]) - ((U[c + sd] * lam - Fh) - (U[c] * lam - Fl)));
+    const bool back = last && G.ctl->pairs == 1; // the step's last sweep: what was lent comes back
+    struct Next { float a, added; }; // the fraction after this sweep, and the mass its dilatation adds
+    auto after = [&](int c) {
+        const float Fl = F[c], Fh = F[c + sd], ul = U[c] * lam, uh = U[c + sd] * lam;
+        if (!whole[c]) return Next{a[c] - (Fh - Fl), (uh - ul) * G.rho2};
+        return Next{1.f - ((1.f - a[c]) - ((uh - Fh) - (ul - Fl))), (uh - ul) * G.rho1};
     };
     const bool cell = i < l.n[0] && j < l.n[1] && k < l.n[2];
-    float an = 0.f;
-    if (cell) G.a[1 - src][id] = an = next(id);
+    const Next own = cell ? after(id) : Next{0.f, 0.f};
+    const float an = own.a;
+    if (cell) G.a[1 - src][id] = an;
     if (HEAT && cell) {
         const int big = G.c[id] ? 0 : 1; // the phase that takes the dilatation
         if (first) G.th0[id] = G.th[src][big][id];
@@ -674,10 +725,12 @@ template <bool HEAT> FN void sweep(int d, int src, int first) {
         const int se = l.s[e], at = cc[e], ne = l.n[e];
         if ((at == 0 && G.side[2 * e] == WALL) || (at == ne && G.side[2 * e + 1] == WALL)) {
             G.q[1 - src][e][id] = 0.f;
+            if (back) midKick(e)[id] = 0.f;
             continue;
         }
         const int P = at > 0 ? id - se : id, N = at < ne ? id : id - se;
-        const float aN = N == id ? an : next(N), aP = P == id ? an : next(P);
+        const Next nN = N == id ? own : after(N), nP = P == id ? own : after(P);
+        const float aN = nN.a, aP = nP.a;
         const float rho = cellRho(0.5f * (aP + aN));
         float ml = 0.f, mh = 0.f;
         if (e == d) {
@@ -710,12 +763,23 @@ template <bool HEAT> FN void sweep(int d, int src, int first) {
             fh = mh * (f - v0);
         }
         r = fh - fl;
-        G.q[1 - src][e][id] = v0 - r / rho;
+        // The mass added has the mean of the velocities before and after the
+        // sweep: second order, where the first alone feeds a vortex (THEORY.md 3.3).
+        float v1 = v0 - r / (rho - 0.25f * (nP.added + nN.added));
+        if (back) {
+            const bool inner = at > 0 && at < ne;
+            if (inner) v1 -= lent(0.5f * (aP + aN), cc, e, id);
+            if (G.mot.kind) {
+                const float w = halfStep(e)[id];
+                midKick(e)[id] = w == NOT_LIQUID ? v1 : 0.5f * (G.U[e][id] + v1) + w;
+            }
+        }
+        G.q[1 - src][e][id] = v1;
     }
 }
 
-extern "C" __global__ void transport(int d, int src) { sweep<false>(d, src, 0); }
-extern "C" __global__ void transportHeat(int d, int src, int first) { sweep<true>(d, src, first); }
+extern "C" __global__ void transport(int d, int src, int last) { sweep<false>(d, src, 0, last); }
+extern "C" __global__ void transportHeat(int d, int src, int first, int last) { sweep<true>(d, src, first, last); }
 
 extern "C" __global__ void pairEnd() { setCond(C_PAIR, --G.ctl->pairs > 0); }
 

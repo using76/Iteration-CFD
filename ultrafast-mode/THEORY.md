@@ -113,11 +113,60 @@ a density jump (Rudman, Int. J. Numer. Meth. Fluids 28 (1998) 357; Arrufat et
 al., Computers & Fluids 215 (2021) 104785). With it the sweep is written for the
 velocity:
 
-    u <- u - (m_hi (u_hi - u) - m_lo (u_lo - u)) / m_new
+    u <- u - (m_hi (u_hi - u) - m_lo (u_lo - u)) / (m_new - s/2)
 
-`m_new` has the density after the sweep. The face value is the donor's, plus
+`m_new` has the density after the sweep and `s` is the mass that the terms with
+`c` of section 3.2 (and the gas's own) add in this sweep, the dilatation of one
+direction, which the other directions take back. That mass has to be given a
+velocity. With the velocity before the sweep (no `s/2`), which is what stood
+here first, the splitting has an error of first order, `dt^2/2 (dU_d/dx_d)
+U_d du/dx_d`, and a vortex in a box gained 2.7 % of energy in 5 s once the error
+of 3.4 no longer hid it. With the mean of the velocities before and after it is
+of second order. At Courant numbers up to 1/2 the new velocity is still a mean
+of the old ones and of the face values, with weights that are not negative.
+
+The face value is the donor's, plus
 `(1 - Co)/2` of a slope limited as in van Leer (J. Comput. Phys. 23 (1977) 276),
 the monotonised central one: second order where the velocity is smooth.
+
+### 3.4 The acceleration goes along
+
+The velocity that is carried must not be the projected one alone. A particle on
+a curved path turns because the pressure pushes it all the time. If the momentum
+is carried straight on for a whole step and the pressure turns it afterwards,
+the projection takes away `(dt grad p/rho)^2/2` of energy a step: first order in
+the step, and in a steady vortex it adds up. So half of the step's push comes
+before the transport and half after it, as in Strang's splitting:
+
+    q = U + dt/2 A,   transport of q with U over dt,   q <- q - dt/2 A,   kick
+
+`A` is the acceleration of the last kick, all of it: pressure, gravity at the
+interface, Coriolis, viscosity, `(U - q)/kick` as `project` finds it. What is
+lent comes back whole, so nothing is counted twice. Where nothing is carried the
+two cancel and the step is the leapfrog of section 6 exactly: V2, a low wave,
+keeps its period to 1e-5 and its damping to 0.05 %. `U`, free of divergence, is what carries, as before. Half of `dt`, not
+of the kick `(dt_old + dt)/2`, because it is the transport over `dt` that is
+centred so; the two are the same while the step is constant. That the old
+pressure belongs in the predictor and only its change in the projection is the
+known way to second order (Goda, J. Comput. Phys. 30 (1979) 76; Guermond, Minev
+and Shen, Comput. Methods Appl. Mech. Engrg. 195 (2006) 6011); here the
+transport alone needs it, since the kick is centred already.
+
+**At the surface** the gas's acceleration is up to `rho1/rho2` times the
+liquid's, and a face can change hands within the step. Only the liquid lends:
+
+- faces with at least half liquid keep their own `A`;
+- the faces next to them take the mean of those neighbours' `A`, so the liquid's
+  acceleration goes on past the surface by one face;
+- what is lent is `dt/2 A` times the liquid's share of the face's mass, with the
+  fractions before the transport, and what comes back has the share after it.
+
+A face that turns from gas to liquid so gives back what the liquid that came in
+had been lent, and never sees the gas's acceleration; nothing is multiplied by
+the ratio of the densities. The simpler form, only faces between two whole
+cells of liquid, was tried first and is wrong: liquid that ran into a face of
+gas kept what it had been lent. That pushed the front of a collapsing column
+forward by 2.2 % and V4 missed its bar (6.5 of 5 %).
 
 ## 4. Forces
 
@@ -162,6 +211,15 @@ it to rounding, and loses no wave accuracy to the best of the others.
 
 `-W' x r - 2 W x u` at the faces, `u` the mean of the four neighbours of the
 other components. The centrifugal force is in the potential.
+
+The kick goes from the middle of one step to the middle of the next, and `u` has
+to belong to the time between them. The transported velocity `q` alone is half a
+kick too old, and then the Coriolis force does work: in a closed square box that
+turns at one turn a second the energy of the liquid, which should be constant,
+grew to 9.5 times in 20 turns with the transport used before 3.4, and with that of 3.4,
+which loses less, the run diverged after 6. So `u = (U + q)/2 + dt/2 A`: the mean of the last
+velocity and of what the last acceleration would make of the next. Where the
+liquid has less than half the face `u = q`.
 
 ### 4.3 Viscosity
 
@@ -238,11 +296,32 @@ Leapfrog. With the fraction at `t_n` and the velocity half a step behind:
 1. frame, step and the interface's potential at `t_n`;
 2. kick by `(dt_old + dt)/2`: forces and viscosity;
 3. projection: `U`, free of divergence, at the middle of the step to come;
-4. the fraction and the momentum move over `dt` with `U` (section 3).
+4. the liquid is lent half a step's acceleration (3.4);
+5. the fraction and the momentum move over `dt` with `U` (section 3);
+6. what was lent comes back.
 
 Position and velocity are staggered in time, so the wave's exchange of energy is
 symplectic: no damping and a phase error of second order, at one pressure solve
-a step.
+a step. What the liquid carries along is of second order too since 4 and 6 were
+added. Energy left, without gravity, in liquid of nitrogen's viscosity on 64
+cells, after 1 s:
+
+| maxCo | 2-D vortex, before | now | 3-D vortices, before | now |
+|---|---|---|---|---|
+| 2 | 0.8791 | 0.9949 | 0.8407 | 0.9595 |
+| 1 | 0.9388 | 0.9986 | 0.8976 | 0.9597 |
+| 0.5 | 0.9679 | 0.9994 | 0.9286 | 0.9589 |
+| 0.25 | 0.9836 | 0.9996 | 0.9429 | 0.9583 |
+
+The first is Taylor and Green's vortex, 1 m/s in a box of 1 m, whose exact decay
+is 1e-5; what is left is the limiter's. The 3-D flow is not steady: it breaks up
+into smaller eddies, and the 4 % is what the mesh takes from those.
+
+A pair of vortices of 0.3 m/s under a surface keeps 80 % over 20 turnovers at
+maxCo 2 (35 % before) and 72 % at 0.5 (52 %), and never has more than at the start,
+the waves' energy counted. In a box that is set turning the energy is within
+0.2 % of the exact one after the start and 3.2 to 3.5 % lower 20 turns later. No row of
+W1 and W2 gains energy.
 
 ### 6.2 The step's length
 
@@ -268,8 +347,8 @@ the bound of 3.1 always.
 
 `maxCo 2`. V1, V2 and V3 pass at 2 and at 0.5, and V3 passes at 3 and 4 as well,
 where other limits of 6.2 set most steps. On the collapsing column the path of
-the centroid moves away from that of the small step by 0.06, 0.11 and 0.16 % of
-its excursion at 1, 1.5 and 2 (3.2 million cells). The gain in wall time from 2
+the centroid moves away from that of a step at maxCo 0.25 by 0.07, 0.15 and 0.28 %
+of its excursion at 1, 1.5 and 2 (3.2 million cells; 0.10, 0.17 and 0.28 % before 3.4). The gain in wall time from 2
 to 3 is small, because the substeps grow with the step: hence 2.
 
 ### 6.4 When a run has diverged
@@ -309,7 +388,8 @@ small one. On the finest level: 2 fractions, 2 x 3
 transported velocities, the projected velocity (3), flux, potential, pressure,
 search direction, its product, 3 coefficients, inverse diagonal, residual, 2
 work arrays, in f32, and one byte for `c`; the coarse levels add a seventh of
-their part. Phase change adds 58 bytes a cell: 5 temperatures, 2 ages, the area
+their part. What 3.4 and 4.2 keep over the transport lies in arrays the pressure
+does not need until the next solve. Phase change adds 58 bytes a cell: 5 temperatures, 2 ages, the area
 and 2 shares in 4 bytes, the liquid owed twice in 8, the direction in 2 (206
 against 129 with the padding of 400,000 cells). Blocks of cells without a
 surface skip its kernels.
@@ -501,18 +581,24 @@ H5, the tank of 20.16's E6, 0.2 m wide, five periods, kg on 0.01 m of depth
 
 | cells across | at rest | at resonance | ratio |
 |---|---|---|---|
-| 25 | 1.8053e-5 | 1.8748e-5 | 1.039 |
-| 50 | 1.8059e-5 | 1.8899e-5 | 1.047 |
-| 100 | 1.8086e-5 | 1.9156e-5 | 1.059 |
-| 200 | 1.8205e-5 | 1.9691e-5 | 1.082 |
+| 25 | 1.8053e-5 | 1.8730e-5 | 1.037 |
+| 50 | 1.8059e-5 | 1.8882e-5 | 1.046 |
+| 100 | 1.8085e-5 | 1.9166e-5 | 1.060 |
+| 200 | 1.8205e-5 | 1.9734e-5 | 1.084 |
 
-At rest within 0.85 % (bar 3 %); at resonance within 4.8 % of the finest (bar
+At rest within 0.85 % (bar 3 %); at resonance within 5.1 % of the finest (bar
 10 %). The resonant mass still rises with the mesh, because finer cells carry
 more strain; the ratio is not converged.
 
-Speed, the column of V7, best of eight runs by turns on an idle card: 1200 steps
-a second without phase change, 951 with it and 946 with `smallEddy` at maxCo 0.4
-(21 % fewer), 621, 495 and 494 at maxCo 2 (20 and 21 % fewer; bar 25 %).
+Speed, the column of V7 on an idle card: 1164 steps
+a second without phase change, 969 with it and 965 with `smallEddy` at maxCo 0.4
+(17 % fewer), 608, 516 and 514 at maxCo 2 (15 % fewer; bar 25 %).
+
+What 3.3 and 3.4 added costs, without phase change, by turns on an idle card
+against the program before them (medians of six pairs; the bar was 3 %):
+400,000 cells 2.1 % at maxCo 0.4 and 1.8 % at 2; 3.2 million cells **3.6 % MISSED**
+at 0.4, and 2.1 % at 2. With phase change the 400,000 cells run 2 to 5 % faster than
+before.
 
 ### 9.8 What a violent run is worth
 
@@ -522,30 +608,32 @@ over that at rest:
 
 | cells along x | nitrogen, none | smallEddy | hydrogen, none | smallEddy |
 |---|---|---|---|---|
-| 24 | 1.29 | 6.99 | 1.34 | 7.15 |
-| 48 | 2.01 | 9.15 | 1.77 | 8.99 |
-| 96 | 3.30 | 13.0 | 3.02 | 12.4 |
-| 144 | 4.69 | 16.7 | 4.43 | 15.1 |
+| 24 | 1.44 | 6.61 | 1.27 | 6.94 |
+| 48 | 1.92 | 9.03 | 1.72 | 8.86 |
+| 96 | 3.12 | 12.7 | 3.01 | 12.1 |
+| 144 | 4.52 | 16.4 | 4.33 | 15.1 |
 
 The bar was 25 % between neighbours and 40 % over all: **MISSED**, with
-`smallEddy` by 31, 42 and 28 % and by 139 % for nitrogen. It is less than with
-`none` (55, 65 and 42 %; 263 %), and it is not convergence. What moves, from 24 to
+`smallEddy` by 37, 40 and 29 % and by 147 % for nitrogen. It is less than with
+`none` over all (33, 63 and 45 %; 214 %), and it is not convergence. What moves, from 24 to
 144 cells, nitrogen, 4 to 8 s, with `smallEddy`:
 
-- **The surface**, 1.66 to 3.25 of the flat one. Without surface tension nothing
+- **The surface**, 1.66 to 3.22 of the flat one. Without surface tension nothing
   stops drops and bubbles from breaking down to the cell. The part of the surface
-  with no whole cell of liquid under it, which gets no `b_t`, grows from 24 to
+  with no whole cell of liquid under it, which gets no `b_t`, grows from 26 to
   34 %.
-- **`eps`** under the surface, 7.2e-4 to 7.3e-3 m2/s3, 1.79 times in
-  `eps^(1/4)`. The flow itself agrees: the run on 96 cells, averaged onto 48,
+- **`eps`** under the surface, 5.7e-4 to 6.9e-3 m2/s3, 1.86 times in
+  `eps^(1/4)`. The flow itself agrees (seen before 3.4 was added): the run on 96 cells, averaged onto 48,
   has the 48-cell run's `eps` (0.0010 under the surface), and averaged onto 24
   the 24-cell run's (0.0002). But the estimate from the cell's own scale is
   higher on every finer mesh, so these cells are not yet in the range of scales
   where it would be the same.
 
 K2: with the wave of H5, which does not break and should have no eddies,
-`smallEddy` evaporates 15.7, 21.5, 23.1 and 17.9 % more than `none` on 25 to 200
-cells (bar 5 %): **MISSED**. The vorticity is the scheme's own. It is largest
+`smallEddy` evaporates 14.7, 21.2, 25.0 and 20.9 % more than `none` on 25 to 200
+cells (bar 5 %): **MISSED**. The vorticity is the scheme's own, and the
+transport of 3.4 does not remove it (15.7, 21.5, 23.1 and 17.9 % before; the
+rest of this paragraph was measured then). It is largest
 beside the cut cells, 1.2 to 3.2 1/s, falls over some 10 to 20 mm below them, and is
 15 to 25 % lower at a quarter of the step; a true wave of this size has it
 only in a layer of a fraction of a millimetre. Sampling a few cells deeper was not
@@ -561,21 +649,51 @@ first period (3.956 s), ten periods, mass over a half space's at rest (8.38 kg):
 
 | cells | none | smallEddy | surface over the flat one | wall time |
 |---|---|---|---|---|
-| 200 mm, 0.45 million | 1.21 | 9.09 | 1.04 | 1.4 s |
-| 100 mm, 3.6 million | 1.25 | 8.51 | 1.08 | 22 s |
-| 67 mm, 12 million | 1.38 | 8.27 | 1.10 | 127 to 133 s |
+| 200 mm, 0.45 million | 1.33 | 9.32 | 1.04 | 1.5 s |
+| 100 mm, 3.6 million | 1.24 | 8.15 | 1.06 | 21 s |
+| 67 mm, 12 million | 1.31 | 8.51 | 1.09 | 117 to 118 s |
 
-Here the surface hardly breaks, and `smallEddy` stays within 10 %. That is
+Here the surface hardly breaks, and `smallEddy` stays within 15 %. That is
 no proof of its level: K2's vorticity is in it, and the constant of 9.4 is open by a
-factor of two either way. **Not a boil-off rate.** In three of the six
+factor of two either way. **Not a boil-off rate.** In four of the six
 runs the mass differs from the liquid's loss of volume by more than H4's 1e-3
-(1.8e-3, 3.3e-3 and 1.9e-2 on 200 mm): about 1e-7 of the liquid's volume, probably
-the drift of the last step, which only the next would mend; not checked.
+(1.3e-3 to 9.2e-3): about 1e-7 of the liquid's volume, probably the drift of the
+last step, which only the next would mend; not checked. On 200 mm with `none`
+the enthalpy is off by 1.15e-4 of the heat (bar 1e-4). Both are read at the last
+step, and they scatter: over the second half of that run the enthalpy is over its
+bar in 42 % of the steps (40 % before 3.4, whose last step happened to pass).
+The mass is not scatter alone: on 100 mm its median error was 7.1e-3 before 3.4
+and is 2.0e-2 now with `none`, 1.2e-3 and 3.5e-3 with `smallEddy`.
 
-What would be tried next: the same dissipation as an eddy viscosity in the
-momentum, so that vorticity does not pile up at the cell and `eps` can settle;
-surface tension, or a smallest drop, so that the area can; and the source of the
-vorticity beside the cut cells.
+**Where the energy goes.** The renewal could take `eps` not from the vorticity
+but from the energy the scheme itself loses, if that settled. It was counted in
+the tank of K1, nitrogen, `none`, 4 to 8 s, cell by cell and sweep by sweep,
+before 3.4 and with it:
+
+| cells along x | 24 | 48 | 96 | 144 | settles |
+|---|---|---|---|---|---|
+| all the liquid loses, W/kg, before | 0.363 | 0.406 | 0.422 | 0.430 | yes |
+| now | 0.352 | 0.395 | 0.414 | 0.428 | yes |
+| lost in the first 25 mm under the cut cells, W/kg, before | 0.22 | 0.42 | 0.40 | 0.42 | from 48 |
+| now | 0.27 | 0.38 | 0.41 | 0.42 | from 48 |
+| lost in a surface cell, mean of `eps^(1/4)`, W/kg, before | 0.29 | 0.37 | 0.50 | 0.59 | no |
+| now | 0.30 | 0.36 | 0.50 | 0.60 | no |
+| surface, of the flat one, cell by cell, before | 1.71 | 2.00 | 2.74 | 3.31 | no |
+| now | 1.68 | 2.07 | 2.77 | 3.29 | no |
+| of the liquid averaged onto 25 mm, before | | 1.75 | 1.81 | 1.76 | yes |
+| now | | 1.79 | 1.82 | 1.74 | yes |
+| of the liquid averaged onto 50 mm, before | 1.48 | 1.44 | 1.40 | 1.35 | nearly |
+| now | 1.48 | 1.45 | 1.40 | 1.35 | nearly |
+
+So the total settles, but the loss in the surface cells and the area do not, and
+the area alone would miss K1's bar. **A renewal from the loss at the surface was
+therefore not built.** The new transport changes this table little: in a tank as
+violent as this the loss is of the breaking, not of the step. What is wanted is a
+law that uses the numbers that settle: the area at a fixed length and the loss
+of the liquid as a whole.
+
+What would be tried next: that; surface tension, or a smallest drop, so that the
+area can settle; and the source of the vorticity beside the cut cells.
 
 ## 10. Known limits
 
@@ -586,10 +704,10 @@ vorticity beside the cut cells.
 - The force of 4.1 is exact for a surface at rest but is not the gradient of a
   discrete energy, and the scheme damps next to nothing, so rounding and the
   solve's residual grow slowly into short waves on a tilted surface. V1 asks for
-  200 steps. Over 2000 steps (90 s) in the 3-D tank of V1 the largest speed over
-  `sqrt(g h)` was 7e-5 level, 2e-4 at 10 degrees, 6e-3 at 20 and 1.4e-2 at 30;
-  over 270 s at 30 degrees it levelled off at 2.5e-2, with the fractions moved
-  by 0.06 of a cell. A smaller step or tolerance does not change it.
+  200 steps. Over 90 s (some 3600 steps) in the 3-D tank of V1 the largest speed over
+  `sqrt(g h)` is 1.6e-4 level, 1.8e-3 at 10 degrees, 7e-3 at 20 and 2.3e-2 at 30,
+  and 3.9e-2 over 270 s at 30 degrees (1.7e-4, 2.3e-3, 8e-3, 2.6e-2 and 2.8e-2
+  before 3.4). A smaller step or tolerance does not change it (tried before 3.4).
 - Volume drifts by about 1e-8 a step in a tank at rest (2e-5 after 2000).
 - A sheet or drop thinner than about two cells has no proper normal; it moves
   as pieces.

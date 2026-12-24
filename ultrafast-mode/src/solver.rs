@@ -368,12 +368,12 @@ impl Solver {
         let order: &[i32] = if three { &[0, 1, 2, 2, 1, 0] } else { &[0, 1, 1, 0] };
         let mut pair = Vec::new();
         for (m, d) in order.iter().enumerate() {
-            let src = Arg::I(m as i32 % 2);
+            let (src, last) = (Arg::I(m as i32 % 2), Arg::I(i32::from(m + 1 == order.len())));
             pair.push(onf("liquidFlux", &[Arg::I(*d), src, Arg::I(i32::from(m % dims == 0))])?);
             pair.push(if case.heat.is_some() {
-                onf("transportHeat", &[Arg::I(*d), src, Arg::I(i32::from(m % dims == 0))])?
+                onf("transportHeat", &[Arg::I(*d), src, Arg::I(i32::from(m % dims == 0)), last])?
             } else {
-                onf("transport", &[Arg::I(*d), src])?
+                onf("transport", &[Arg::I(*d), src, last])?
             });
         }
         pair.push(k("pairEnd", one, one, &[])?);
