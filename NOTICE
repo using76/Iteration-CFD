@@ -56,6 +56,10 @@ appears in data files. meteor-cfd links against no part of OpenFOAM, contains
 no OpenFOAM source, and is neither derived from nor affiliated with OpenFOAM,
 the OpenFOAM Foundation, or OpenCFD Ltd.
 
+`ultrafast-mode/` is a second solver, a cargo workspace of its own. Its files carry the
+same two lines, `ultrafast-mode/THEORY.md` states and cites every formula, and
+`ultrafast-mode/PROVENANCE.md` classifies every file.
+
 `rust/PROVENANCE.md` is the per-file record. `LICENSING.md` records what was
 removed from this repository's history, and why.
 
