@@ -4663,6 +4663,26 @@ impl<'m> Vof<'m> {
         self.phase_change.as_ref()?.heat.as_ref().map(InterfaceHeat::pending)
     }
 
+    /// What a checkpoint keeps of InterfaceHeat (SPEC-LIT 20.16), one value a
+    /// cell: `T - T_sat` of the liquid and of the gas, the `T` they last gave
+    /// and the mass owed, kg; then the ledger's two totals, the evaporated
+    /// mass and the heat over `L`, kg.
+    pub fn heat_state(&self) -> Option<([&DevBuf<Scalar>; 4], [f64; 2])> {
+        self.phase_change.as_ref()?.heat.as_ref().map(InterfaceHeat::kept)
+    }
+
+    /// Put [`Self::heat_state`] back, after [`Self::initialise`] and with
+    /// `alpha`'s cells and faces the checkpoint's: the crossing faces and
+    /// their areas are recomputed from it.
+    pub fn restore_heat_state(&mut self, gpu: &Gpu, fields: [&[Scalar]; 4], totals: [f64; 2]) -> Result<()> {
+        let Self { m, fvk, phase_change, alpha, ctrl, eps_n, .. } = self;
+        let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) else {
+            return Err(Error::Config("Vof::restore_heat_state: phaseChangeModel InterfaceHeat is not on".into()));
+        };
+        h.restore(gpu, fields, totals)?;
+        h.link(gpu, fvk, m, alpha, ctrl.grad_alpha, *eps_n, None)
+    }
+
     /// The links of the last energy solve (SPEC-LIT 20.16): the internal
     /// faces, then the boundary's.
     pub fn interface_links(&self, gpu: &Gpu) -> Result<Option<[Vec<Link>; 2]>> {
@@ -6107,10 +6127,9 @@ impl VofRas {
     /// alone). A model [`VofProperties::from_case`] refused and `-permissive`
     /// let through is `None` too: it runs laminar, as the refusal says.
     ///
-    /// Under RAS: `controlDict adjustTimeStep yes` is a hard error (the
-    /// models take deltaT once, at construction); otherwise
-    /// `read_case_controls`, unchanged, with the overrides of SPEC-LIT 20.6 -
-    /// phase 1's `nu`, no gravity, this run's fixed Euler deltaT, the
+    /// Under RAS: `read_case_controls`, which here lets `adjustTimeStep yes`
+    /// through, with the overrides of SPEC-LIT 20.6 -
+    /// phase 1's `nu`, no gravity, Euler at this run's first deltaT, the
     /// pressure solver for the SST wall distance, and a relaxation of 1 for
     /// k and the dissipation field unless the case names its own.
     ///
@@ -6137,26 +6156,11 @@ impl VofRas {
             );
             return Ok(None);
         }
-        // Before `read_case_controls`, whose own reader refuses the entry for
-        // the drivers that have no adaptive step.
-        Self::refuse_adaptive_step(&model, ctrl)?;
-        let cc = crate::io::case::read_case_controls(case_dir)?;
+        let cc = crate::io::case::read_adaptive_case_controls(case_dir)?;
         let diss = if model.contains("Omega") { "omega" } else { "epsilon" };
         let k_relax = crate::io::case::relaxation_factor(&cc.fv_solution, "k", 1.0)?;
         let eps_relax = crate::io::case::relaxation_factor(&cc.fv_solution, diss, 1.0)?;
         Self::from_controls(cc, &model, k_relax, eps_relax, props, ctrl).map(Some)
-    }
-
-    /// The models take deltaT once, at construction (SPEC-LIT 20.6).
-    fn refuse_adaptive_step(model: &str, ctrl: &VofControls) -> Result<()> {
-        if ctrl.adjust_time_step {
-            return Err(Error::Config(format!(
-                "system/controlDict adjustTimeStep yes: a turbulent ofgpu-vof run ({model}) steps at \
-                 a fixed deltaT, because the RAS models take deltaT once, at construction \
-                 (SPEC-LIT 20.6). Write adjustTimeStep no, or run the case laminar"
-            )));
-        }
-        Ok(())
     }
 
     /// The controls of `model` (one of [`VOF_RAS_MODELS`]) from a case's
@@ -6172,7 +6176,6 @@ impl VofRas {
         props: &VofProperties,
         ctrl: &VofControls,
     ) -> Result<Self> {
-        Self::refuse_adaptive_step(model, ctrl)?;
         let nu = props.mu1 / props.rho1;
         cc.nu = nu;
         cc.buoyancy.g = Vec3::ZERO;
@@ -6198,21 +6201,44 @@ impl VofRas {
         Ok(Self { cc, selection, nu })
     }
 
+    /// SPEC-LIT 20.6: the flux of a run with `phase_change` diverges by the
+    /// volume the interface makes, which is no dilatation of the turbulence.
+    /// The models' sources are told to see none, and a convection entry that
+    /// is not `bounded` is refused, since it would make k and the dissipation
+    /// field out of that divergence.
+    pub fn beside_phase_change(&mut self, phase_change: &PhaseChangeModel) -> Result<()> {
+        let turb = &mut self.cc.turb;
+        turb.ignore_dilatation = true;
+        for (field, conv) in [("k", turb.k_conv()), (self.selection.model.dissipation_field().unwrap_or("epsilon"), turb.eps_conv())] {
+            if !conv.bounded {
+                return Err(Error::Config(format!(
+                    "div(phi,{field}) {scheme}: with phaseChangeModel {pc} the flux diverges where the liquid changes \
+                     phase, and without `bounded` that divergence creates or destroys {field} there (SPEC-LIT 20.6); \
+                     write div(phi,{field}) bounded {scheme}",
+                    scheme = conv.scheme.describe(),
+                    pc = phase_change.name(),
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// "epsilon" or "omega".
     pub fn dissipation(&self) -> &'static str {
         self.selection.model.dissipation_field().unwrap_or("epsilon")
     }
 
     /// One banner line: the model, the section, the viscosity it runs on,
-    /// the `nu` its transport sees, and the fixed step.
-    pub fn describe(&self) -> String {
+    /// the `nu` its transport sees, and the step it starts at.
+    pub fn describe(&self, adaptive: bool) -> String {
         format!(
             "turbulence: {} (SPEC-LIT 20.6): mu_eff = mu_mix + rho_mix nu_t; k and {} transported \
              kinematically on phi with nu = mu1/rho1 = {} (phase 1's, in the molecular terms and the \
-             wall functions), no buoyancy production; fixed deltaT {}",
+             wall functions), no buoyancy production; {} deltaT {}",
             self.selection.describe(),
             self.dissipation(),
             self.nu,
+            if adaptive { "adaptive, first" } else { "fixed" },
             self.cc.turb.delta_t
         )
     }
@@ -9009,8 +9035,19 @@ mod tests {
         std::fs::write(&cd, format!("{cd0}\nadjustTimeStep yes;\nmaxCo 0.5;\n")).expect("controlDict");
         let props_g = VofProperties::from_case(&dir).expect("props g");
         let ctrl_g = VofControls::from_case(&dir).expect("ctrl g");
-        let e = VofRas::from_case(&dir, &props_g, &ctrl_g).err().expect("g must be refused").to_string();
-        assert!(e.contains("adjustTimeStep") && e.contains("SPEC-LIT 20.6"), "g: {e}");
+        let mut r = VofRas::from_case(&dir, &props_g, &ctrl_g).expect("g").expect("g is RAS");
+        assert_eq!((r.cc.turb.delta_t, r.cc.turb.ddt), (ctrl_g.delta_t, crate::timescheme::DdtScheme::Euler));
+
+        // (h) SPEC-LIT 20.6: beside phase change both entries must be bounded.
+        let lee = PhaseChangeModel::Lee { t_sat: 373.0, latent_heat: 2e6, r_evap: 1.0, r_cond: 1.0 };
+        let e = r.beside_phase_change(&lee).err().expect("h must be refused").to_string();
+        assert!(e.contains("div(phi,k) bounded Gauss upwind") && e.contains("Lee"), "h: {e}");
+        r.cc.turb.bounded_convection = true;
+        let e = r.beside_phase_change(&lee).err().expect("h must be refused").to_string();
+        assert!(e.contains("div(phi,omega) bounded Gauss upwind"), "h: {e}");
+        r.cc.turb.eps_bounded_convection = true;
+        r.beside_phase_change(&lee).expect("h, both bounded");
+        assert!(r.cc.turb.ignore_dilatation);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

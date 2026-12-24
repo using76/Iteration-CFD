@@ -250,6 +250,17 @@ pub trait CoupledTurbulence {
     /// exists and what each arm carries.
     fn mixing_rate(&self) -> MixingRate<'_>;
 
+    /// The deltaT of the next [`Self::correct`], for a run whose step changes
+    /// (SPEC-LIT 20.6). The default REFUSES by name: a model that has not
+    /// been given a way to take a new step runs at the one it was built with.
+    fn set_delta_t(&mut self, _delta_t: Scalar) -> Result<()> {
+        Err(crate::error::Error::Refused(format!(
+            "{}: this model takes deltaT once, at construction; an adaptive step (SPEC-LIT 20.6) \
+             needs kEpsilon, realizableKE or kOmegaSST",
+            self.name()
+        )))
+    }
+
     /// The rho-weighted form's settings (SPEC-LIT §156.3, §156.4). The
     /// default REFUSES by name: §156's form is the SST's alone, and a model
     /// that has no `correct_rho` has no settings for it to read.
@@ -333,6 +344,10 @@ impl<'m> CoupledTurbulence for CoupledKEpsilon<'m> {
             }
             _ => self.model.correct(gpu, flow),
         }
+    }
+
+    fn set_delta_t(&mut self, delta_t: Scalar) -> Result<()> {
+        self.model.core_mut().set_delta_t(delta_t)
     }
 
     fn nut(&self) -> &GpuScalarField {
@@ -467,6 +482,10 @@ impl<'m> CoupledTurbulence for CoupledRealizableKe<'m> {
         _thermal: Option<&ThermalCtx>,
     ) -> Result<(SolverPerformance, SolverPerformance)> {
         self.model.correct(gpu, flow)
+    }
+
+    fn set_delta_t(&mut self, delta_t: Scalar) -> Result<()> {
+        self.model.core_mut().set_delta_t(delta_t)
     }
 
     fn nut(&self) -> &GpuScalarField {
@@ -808,6 +827,10 @@ impl<'m> CoupledTurbulence for CoupledKOmegaSst<'m> {
             }
             _ => self.model.correct(gpu, flow),
         }
+    }
+
+    fn set_delta_t(&mut self, delta_t: Scalar) -> Result<()> {
+        self.model.core_mut().set_delta_t(delta_t)
     }
 
     fn nut(&self) -> &GpuScalarField {

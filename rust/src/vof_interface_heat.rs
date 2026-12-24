@@ -445,6 +445,24 @@ impl InterfaceHeat {
         Ok(())
     }
 
+    /// What a checkpoint keeps: `th` of the liquid and of the gas, the `T`
+    /// they last gave, the mass owed; and the ledger's two totals.
+    pub(crate) fn kept(&self) -> ([&DevBuf<Scalar>; 4], [f64; 2]) {
+        let [liquid, gas] = &self.th;
+        ([liquid, gas, &self.written, &self.pend], [self.evaporated_mass, self.heat_mass])
+    }
+
+    /// [`Self::kept`], put back. The caller follows with [`Self::link`], which
+    /// finds the sides and the areas the next step shares the mass out by.
+    pub(crate) fn restore(&mut self, gpu: &Gpu, fields: [&[Scalar]; 4], totals: [f64; 2]) -> Result<()> {
+        let [liquid, gas] = &mut self.th;
+        for (to, from) in [liquid, gas, &mut self.written, &mut self.pend].into_iter().zip(fields) {
+            gpu.write(to, from)?;
+        }
+        [self.evaporated_mass, self.heat_mass] = totals;
+        Ok(())
+    }
+
     /// (20.16j): what each cell is asked for, from what is owed, `alpha` as
     /// the step finds it and the links of the solve that found it.
     pub(crate) fn share_out(&mut self, gpu: &Gpu, m: &GpuMesh, alpha: &DevBuf<Scalar>) -> Result<()> {

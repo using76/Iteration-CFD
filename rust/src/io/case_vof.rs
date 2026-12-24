@@ -602,13 +602,6 @@ pub fn refuse_for_vof(json: &JsonCase) -> Result<JsonCase> {
             return Err(config(key, format!("{v}; a two-phase run is transient and needs it above zero")));
         }
     }
-    if run.ras.is_some() && r.adjust_time_step {
-        return Err(config(
-            "run.adjustTimeStep",
-            "true with a turbulence block: the RAS models take deltaT once, at construction, so a turbulent \
-             ofgpu-vof run steps at a fixed deltaT (SPEC-LIT 20.6); write false, or run the case laminar",
-        ));
-    }
     if let Some(pc) = &vof.phase_change {
         refuse_beside_phase_change(pc, &run, ddt)?;
     }
@@ -1049,13 +1042,6 @@ fn refuse_beside_phase_change(pc: &JsonPhaseChange, run: &Equations, ddt: Option
             &key,
             "with initial.T: the cavitation models of SPEC-LIT 20.8 carry no latent heat, and the energy equation \
              of SPEC-LIT 20.7 would read the mass exchange as sensible heat; run without initial.T",
-        ));
-    }
-    if run.ras.is_some() {
-        return Err(config(
-            &key,
-            "with a turbulence block: no gate covers the RAS models in a dilating mixture flux (SPEC-LIT 20.8); run \
-             laminar",
         ));
     }
     Ok(())
@@ -2232,7 +2218,7 @@ mod tests {
             ]),
             ("run.adjustTimeStep", vec![
                 (G1, vec![("/run/adjustTimeStep", json!(true))], Moves("controls", "adjust_time_step")),
-                (G2, vec![("/run/adjustTimeStep", json!(true))], Refused("run.adjustTimeStep")),
+                (G2, vec![("/run/adjustTimeStep", json!(true))], Moves("controls", "adjust_time_step")),
             ]),
             ("run.maxCo", one(G1b, "/run/maxCo", json!(0.02), Moves("controls", "max_co"))),
             ("run.maxDeltaT", one(G1b, "/run/maxDeltaT", json!(0.0006), Moves("controls", "max_delta_t"))),

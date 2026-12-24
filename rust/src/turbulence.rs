@@ -154,6 +154,7 @@ pub struct TurbKernels {
 
     abs_diff: CudaFunction,
     strain_rate: CudaFunction,
+    deviatoric: CudaFunction,
     /// SPEC-LIT §56.2 - the other two invariants of `grad U`. `Omega` is what
     /// Spalart-Allmaras is calibrated on; `F` is what the DES-family
     /// shielding functions read. Neither is `S` and neither is the other.
@@ -208,6 +209,7 @@ impl TurbKernels {
 
             abs_diff: k.func("turbAbsDiff")?,
             strain_rate: k.func("turbStrainRateMag")?,
+            deviatoric: k.func("turbDeviatoric")?,
             vorticity: k.func("turbVorticityMag")?,
             grad_frobenius: k.func("turbGradFrobenius")?,
 
@@ -1537,6 +1539,18 @@ pub fn strain_rate_mag(
     Ok(())
 }
 
+/// `grad U - tr(grad U)/3 I`, in place - SPEC-LIT 20.6.
+fn deviatoric(gpu: &Gpu, kern: &TurbKernels, grad_u: &mut DevBuf<Tensor>, n: usize) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    let nl = n as Label;
+    unsafe {
+        gpu.stream().launch_builder(&kern.deviatoric).arg(grad_u).arg(&nl).launch(cfg_for(n))?;
+    }
+    Ok(())
+}
+
 /// `sqrt(2 |skew(grad U)|²)`, the vorticity magnitude - SPEC-LIT §56.2.
 ///
 /// **Not** [`strain_rate_mag`], and the difference is not a factor: in a pure
@@ -1919,6 +1933,27 @@ impl<'m> RasCore<'m> {
         self.step_opened = true;
     }
 
+    /// SPEC-LIT 20.6: the deltaT of the next step to open. The first opening
+    /// does not advance the counter, so before it the counter takes the step
+    /// itself. Euler alone: its row reads this deltaT and nothing older.
+    /// Host-only.
+    pub fn set_delta_t(&mut self, dt: Scalar) -> Result<()> {
+        if self.ddt.scheme != DdtScheme::Euler {
+            return Err(Error::Config(format!(
+                "RasCore::set_delta_t: ddt {:?}; a turbulence model changes its step under Euler alone (SPEC-LIT 20.6)",
+                self.ddt.scheme
+            )));
+        }
+        if !(dt.is_finite() && dt > 0.0) {
+            return Err(Error::Config(format!("RasCore::set_delta_t: deltaT = {dt}; it has to be finite and positive")));
+        }
+        self.ctrl.delta_t = dt;
+        if !self.step_opened {
+            self.ddt.state.dt = dt;
+        }
+        Ok(())
+    }
+
     /// SPEC-LIT 105.17 (T20-TS-02): the next [`Self::open_time_step`] is a
     /// first step again - the counter returns to 0 at the current `dt` and
     /// no step counts as opened. Host-only.
@@ -1976,12 +2011,20 @@ impl<'m> RasCore<'m> {
     /// `G` uses the `nu_t` of the *previous* outer iteration, which is the
     /// standard segregated lag: the production a cell sees is the one implied
     /// by the eddy viscosity the momentum equation was solved with.
+    ///
+    /// Under [`TurbulenceControls::ignore_dilatation`] (SPEC-LIT 20.6) the
+    /// first is made deviatoric and the last stays the zero it was built as.
     pub fn update_flow_derived(&mut self, gpu: &Gpu, flow: &FlowState) -> Result<()> {
         let n = self.mesh.n_cells;
 
         crate::fv::fvc_grad_vector(gpu, &self.fv, &mut self.grad_u, flow.u, self.mesh)?;
+        if self.ctrl.ignore_dilatation {
+            deviatoric(gpu, &self.turb, &mut self.grad_u, n)?;
+        }
         crate::fv::turbulence_production(gpu, &self.fv, &mut self.g, &self.nut.f, &self.grad_u, n)?;
-        fvc_div_surface(gpu, &self.fv, &mut self.div_u, flow.phi, self.mesh)?;
+        if !self.ctrl.ignore_dilatation {
+            fvc_div_surface(gpu, &self.fv, &mut self.div_u, flow.phi, self.mesh)?;
+        }
 
         Ok(())
     }
