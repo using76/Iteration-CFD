@@ -36,5 +36,6 @@ formulas.
 | `tests/common/mod.rs`, `tests/compare.rs`, `tests/exact.rs`, `tests/plane.rs`, `tests/pressure.rs`, `tests/reader.rs`, `tests/speed.rs` | original | |
 | `tests/heat.rs` | original | exact solutions of THEORY.md 9; the tank and nitrogen's values of `rust/tests/vof_interface_heat.rs` (E6, E8) |
 | `tests/flow.rs` | literature | Lamb, *Hydrodynamics*, art. 231 (two layers); Landau and Lifshitz, *Fluid Mechanics*, sections 24 and 25 (the damping) |
+| `tests/sealed.rs` | original | tanks at rest drawn at random, and moving tanks of cryogenic liquids |
 | `tests/vortex.rs` | literature, original | Taylor and Green's vortex; Saint-Venant's torsion constant of a square bar (the liquid in a box that turns); a pair of vortices |
 | `tests/data/*.csv` | original | results of this repository's `ofgpu-vof`; each file states the commit, the case and the options |

@@ -287,6 +287,72 @@ changes by the sum of `c dt div u`, and what the solve leaves is also what
 disturbs a surface at rest. At 1e-5 and 2e-5 one row of V1 (3-D, 30 degrees)
 goes over its bar. With phase change a step has one iteration at least (9.5).
 
+The loop's own residual is not the last word, because it does not see what
+rounding does to `p`. After the projection `div U` is summed anew from the
+velocity that goes on. That is the `dt div u` a run prints, and a step counts as
+short of the tolerance if the loop stopped above it or if the velocity has more
+than twice as much. The sum joins a reduction that is there already: no launch.
+
+### 5.5 A tank with walls all round
+
+Its pressure is known but for a constant, and in f32 the constant matters. The
+coefficients are `1/rho`, so in the gas they are some 200 times the liquid's. A
+gas at the level `P` leaves an error of `eps P/rho2` in `A p`; the level is
+arbitrary, and nothing kept it from being as large as the liquid's pressure.
+Then the error can pass the tolerance many times over, conjugate gradients
+chase it, `t . A t` comes out as rounding, and the loop stalls or jumps. A tank
+of liquid oxygen at rest, 48 x 154 x 48 cells, diverged within 200 steps,
+where a cube did not; an open top holds the gas at 0 and hid it.
+
+Three things, no launch more:
+
+1. `A` times a vector is the sum of the faces' `b (v - v_neighbour)`, not `D v`
+   less the neighbours' part. A constant then costs nothing beyond the rounding
+   of the stored numbers; a face gives its two cells the same amount, so the
+   residual's sum stays 0; and it is the difference that the projection takes.
+   Every tank has this form.
+2. The V-cycle's answer is moved so that its mean, weighted by the diagonal, is
+   0. The weight is the gas's for nearly all of it. It is done on the finest of
+   the small levels, inside their one kernel. The step of conjugate gradients
+   does not change, as the residual's sum is 0.
+3. The same mean of `p` is taken off `p` once a step, on the way through the
+   reductions of the setup and of the Courant number.
+
+What each is worth, `dt div u` as the velocity has it (tolerance 5e-6, or 1e-5
+of the right-hand side) and the change of the volume:
+
+| moving tank | before | 1 alone | 2 alone | 1 and 2 | all |
+|---|---|---|---|---|---|
+| oxygen, 24 x 77 x 24, largest | diverges | 12 | 2.9e-4 | 2.8e-5 | 7.9e-6 |
+| volume | | 3e-3 | 2.8e-4 | 1.5e-6 | 1.8e-6 |
+| oxygen, 48 x 154 x 48, largest | diverges | 2.1 | 4.0e-4 | 4.4e-5 | 8.8e-6 |
+| volume | | 1.4e-3 | 2.0e-4 | 1.1e-6 | 1.3e-6 |
+| nitrogen, 72 x 111 x 72, largest | 9.5e-6 | 4.2e-5 | 1.8e-5 | 8.1e-5 | 9.4e-6 |
+| volume | 2.1e-5 | 1.0e-6 | 3.2e-5 | 8.3e-7 | 8.5e-7 |
+
+1 and 3 without 2 still diverge. Taking the mean off the residual, which 9.5 did
+before for phase change alone, stops the tanks at rest but not the moving ones
+(up to 1611 of 2272 steps short, 3.8 % of the liquid lost), and is no longer
+needed. The coarsest level was not to blame: it is one cell in these tanks, and
+adds no constant.
+
+P1: 227 tanks at rest for 200 steps, sealed and open, plane and not, 16 to 200
+cells a side, sides up to 8 : 1, cells of 0.5 to 200 mm, gas of 1.2 to 45 kg/m3,
+upright and at 10 and 30 degrees, with and without phase change. No step is short
+of the tolerance. The largest speed is 7.2e-4 of `sqrt(g H)` (bar 1e-3) in the
+176 whose surface stays two cells clear of the floor and the top. In 51 it meets
+one of them, and there it is up to 4.2e-2, **MISSED**: that is the surface's
+normal and not the pressure (section 10).
+
+P2: eleven moving tanks, sealed, 24 to 96 cells wide, among them two that break
+their surface and one at maxCo 0.5, 1 and 2: no step short of the tolerance, the
+volume at the end within 6.1e-6 (bar 1e-5).
+
+Speed against the version before, by turns: open tanks 0 to 1.2 % slower, sealed
+ones 2.2 to 2.9 %. In the tank of K1 the mass over rest is within 4 % of what 9.8
+tabulates (measured before this section), as far as two runs of such a tank
+differ.
+
 ## 6. Time
 
 ### 6.1 The step
@@ -362,13 +428,13 @@ Fields are f32. Times, poses, reductions and the step's length are f64. The
 history's sums are 64-bit integers of the fraction times 2^24, so they do not
 depend on the order of adding. Conjugate gradients in f32 stop
 gaining at a point that depends on the mesh: the residual they carry along keeps
-falling while the true one does not. With one density and a smooth solution the
-true residual, taken in f64, levels off at 3e-5, 6e-5 and 1.3e-4 of the
-right-hand side on 64^3, 100x81x50 and 128^3, so on the last a tolerance of 1e-4
-is not met (V0 shows the row as MISSED); the exact solution rounded to f32 has
-4e-5 there, so it is the summing of `p`, not its storage, that costs most. With
-two fluids the row is met. In a run every step starts from the true residual, so
-this does not add up over steps.
+falling while the true one does not. With one density and a smooth solution on
+128^3 the true residual, taken in f64, levels off at 1.04e-4 of the right-hand
+side with an open top and 1.15e-4 in a sealed box (1.27e-4 and 1.39e-4 before
+5.5), against a tolerance of 1e-4 and a bar of 1.05e-4: V0 shows the second as
+MISSED. The exact solution rounded to f32 has 4e-5 there, so it is the summing of
+`p`, not its storage, that costs most. With two fluids the row is met. In a run
+every step starts from the true residual, so this does not add up over steps.
 
 ## 8. On the GPU
 
@@ -513,13 +579,11 @@ the flow's own errors are not small against that: the drift of the volume
 pressure solve, which counts such a step as converged, lifted the surface again.
 So:
 
-- a step has at least one iteration of the pressure. In a tank with walls all
-  round the pressure is known but for a constant, and the mean of the residual is
-  rounding that no pressure removes. Below the tolerance it is most of the
-  residual, the search direction becomes a constant and its step a number over
-  nothing: the pressure jumped by its whole range, and 6 of 60 sealed tanks at
-  rest on 5 and 2 mm cells began to move, one until it diverged. So the mean is
-  taken off first; none of the 60 moves now (at most 9e-5 m/s in the test's 30);
+- a step has at least one iteration of the pressure. Below the tolerance most of
+  the residual was rounding of the gas's pressure, whose level is free in a tank
+  with walls all round: the pressure jumped by its whole range, and 6 of 60 sealed
+  tanks at rest on 5 and 2 mm cells began to move, one until it diverged. 5.5
+  mends the cause (at most 8e-5 m/s in the test's 30 now);
 - after each step the liquid's volume is compared with what it should be (the
   start less what evaporated and what left), and the difference is taken from
   the surface cells in the next, in proportion to their area;
@@ -649,21 +713,18 @@ first period (3.956 s), ten periods, mass over a half space's at rest (8.38 kg):
 
 | cells | none | smallEddy | surface over the flat one | wall time |
 |---|---|---|---|---|
-| 200 mm, 0.45 million | 1.33 | 9.32 | 1.04 | 1.5 s |
-| 100 mm, 3.6 million | 1.24 | 8.15 | 1.06 | 21 s |
-| 67 mm, 12 million | 1.31 | 8.51 | 1.09 | 117 to 118 s |
+| 200 mm, 0.45 million | 1.34 | 9.34 | 1.04 | 1.4 s |
+| 100 mm, 3.6 million | 1.25 | 8.17 | 1.06 | 20 s |
+| 67 mm, 12 million | 1.32 | 8.61 | 1.09 | 115 to 116 s |
 
 Here the surface hardly breaks, and `smallEddy` stays within 15 %. That is
 no proof of its level: K2's vorticity is in it, and the constant of 9.4 is open by a
-factor of two either way. **Not a boil-off rate.** In four of the six
-runs the mass differs from the liquid's loss of volume by more than H4's 1e-3
-(1.3e-3 to 9.2e-3): about 1e-7 of the liquid's volume, probably the drift of the
-last step, which only the next would mend; not checked. On 200 mm with `none`
-the enthalpy is off by 1.15e-4 of the heat (bar 1e-4). Both are read at the last
-step, and they scatter: over the second half of that run the enthalpy is over its
-bar in 42 % of the steps (40 % before 3.4, whose last step happened to pass).
-The mass is not scatter alone: on 100 mm its median error was 7.1e-3 before 3.4
-and is 2.0e-2 now with `none`, 1.2e-3 and 3.5e-3 with `smallEddy`.
+factor of two either way. **Not a boil-off rate.** In all six runs
+the books close at the last step: the mass against the liquid's loss of volume
+within 6.8e-4 (H4's bar 1e-3), the enthalpy within 5.0e-5 of the heat (bar 1e-4).
+Before 5.5 four of them missed the first bar by up to 19 times and one the
+second, for which no cause was known. Only the last step was read again, not how
+the error scatters over the run.
 
 **Where the energy goes.** The renewal could take `eps` not from the vorticity
 but from the energy the scheme itself loses, if that settled. It was counted in
@@ -708,6 +769,11 @@ area can settle; and the source of the vorticity beside the cut cells.
   `sqrt(g h)` is 1.6e-4 level, 1.8e-3 at 10 degrees, 7e-3 at 20 and 2.3e-2 at 30,
   and 3.9e-2 over 270 s at 30 degrees (1.7e-4, 2.3e-3, 8e-3, 2.6e-2 and 2.8e-2
   before 3.4). A smaller step or tolerance does not change it (tried before 3.4).
+- Where a slanted surface meets the floor or the top, or comes within two cells of
+  it, the cells beyond that wall are taken as copies of the last ones. The normal
+  there is wrong, and so is the potential of 4.1: a tank tilted by 10 degrees
+  keeps ripples of 1 to 4 % of `sqrt(g H)` at that edge (P1, 5.5). Older than 5.5
+  and the same to four digits before it.
 - Volume drifts by about 1e-8 a step in a tank at rest (2e-5 after 2000).
 - A sheet or drop thinner than about two cells has no proper normal; it moves
   as pieces.

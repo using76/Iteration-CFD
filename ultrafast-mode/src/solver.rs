@@ -55,7 +55,8 @@ pub struct Totals {
     pub iterations: i64,
     pub most_iterations: i32,
     pub most_pairs: i32,
-    /// Steps whose pressure stopped at the iteration limit or stalled.
+    /// Steps whose pressure stalled, stopped at the iteration limit, or left
+    /// more than twice the tolerance in the velocity.
     pub unconverged: i32,
     pub batches: u64,
     /// `-noGraph` alone counts them one by one.
@@ -237,7 +238,7 @@ impl Solver {
             }
             _ => Vec::new(),
         };
-        let doubles = gpu.zeros::<f64>(3 * parts as usize + table.len())?;
+        let doubles = gpu.zeros::<f64>(4 * parts as usize + table.len())?;
         // the sums a block, the history's six or phase change's eleven, then
         // what is owed
         let owed_at = up(11 * parts as usize, 32);
@@ -279,9 +280,9 @@ impl Solver {
         let lap: f64 = h[..dims].iter().map(|v| 1.0 / (v * v)).sum();
         let nu = worst_viscosity(case.rho, case.mu);
         g.visc_dt = if nu > 0.0 { 0.225 / (nu * lap) } else { 1e30 };
+        g.sealed = i32::from(!g.side[..2 * dims].contains(&OPEN));
         if let Some(q) = &case.heat {
             g.heat = 1;
-            g.balance = i32::from(!g.side[..2 * dims].contains(&OPEN));
             let [a, b, c, d, e, f, i, j, k, l] = heat_fields.map(|p| p + base);
             (g.th, g.th0, g.tau, g.area, g.rate) = ([[a, b], [c, d]], e, [f, i], j, [k, l]);
             g.face = shorts.at;
@@ -314,7 +315,7 @@ impl Solver {
         // Faster than sound in air no incompressible gas is worth a number.
         g.u_bound = 340.0;
         if let Some(m) = &case.motion {
-            g.mot.table = doubles.at + 24 * parts as u64;
+            g.mot.table = doubles.at + 32 * parts as u64;
             match &m.path {
                 Path6::Harmonics { ramp, dofs } => {
                     g.mot.kind = 1;
@@ -343,9 +344,6 @@ impl Solver {
         };
 
         let mut step = vec![k("stepBegin", one, one, &[])?, on("interfacePotential", &[])?, onf("predictor", &[])?, on("pressureSetup", &[])?, reduce(0)?];
-        if g.balance == 1 {
-            step.push(on("balance", &[])?);
-        }
         for v in 1..lev.len() {
             step.push(k("coarsen", lfaces(v), BLOCK, &[Arg::I(v as i32)])?);
             step.push(k("coarsenDiagonal", lgrid(v), BLOCK, &[Arg::I(v as i32)])?);
@@ -405,7 +403,7 @@ impl Solver {
         c.batch_max = 16;
         ctl.write(&gpu, &[c])?;
         if !table.is_empty() {
-            let mut all = vec![0.0; 3 * parts as usize];
+            let mut all = vec![0.0; 4 * parts as usize];
             all.extend(&table);
             doubles.write(&gpu, &all)?;
         }

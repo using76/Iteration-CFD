@@ -134,10 +134,10 @@ fn v0_the_pressure_solve() {
             }
         }
     }
-    // Known misses, one density at 128^3: the residual the loop carries along
-    // reaches 1e-4 and the true one stays at 1.3e-4, at any tolerance (1e-3 to
-    // 1e-6 tried), because p is added up in f32 (THEORY.md 7).
-    g.judge(&["ratio 1, plane, open top: residual in f64", "ratio 1, plane, closed: residual in f64"]);
+    // A known miss, one density at 128^3: the residual the loop carries along
+    // reaches 1e-4 and the true one stays at 1.15e-4, because p is added up in
+    // f32 (THEORY.md 7).
+    g.judge(&["ratio 1, plane, closed: residual in f64"]);
 }
 
 #[test]

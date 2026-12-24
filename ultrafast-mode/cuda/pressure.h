@@ -31,6 +31,15 @@ template <class V> FN float neighbours(const Level &l, int c, int i, int j, int 
         s += (k > 0 ? l.b[2][c] * val(c - l.s[2]) : 0.f) + (k < l.n[2] - 1 ? l.b[2][c + l.s[2]] * val(c + l.s[2]) : 0.f);
     return s;
 }
+// A times the vector at c, whose value there is v, by the differences over the
+// faces: a constant added to the vector then takes no digits from the answer.
+template <class V> FN float outflow(const Level &l, int c, int i, int j, int k, float v, V val) {
+    const int y = l.s[1], z = l.s[2];
+    float s = l.b[0][c] * (v - (i > 0 ? val(c - 1) : 0.f)) + l.b[0][c + 1] * (v - (i < l.n[0] - 1 ? val(c + 1) : 0.f));
+    s += l.b[1][c] * (v - (j > 0 ? val(c - y) : 0.f)) + l.b[1][c + y] * (v - (j < l.n[1] - 1 ? val(c + y) : 0.f));
+    if (G.three) s += l.b[2][c] * (v - (k > 0 ? val(c - z) : 0.f)) + l.b[2][c + z] * (v - (k < l.n[2] - 1 ? val(c + z) : 0.f));
+    return s;
+}
 FN float diagonal(const Level &l, int c) {
     float s = (l.b[0][c] + l.b[0][c + 1]) + (l.b[1][c] + l.b[1][c + l.s[1]]);
     if (G.three) s += l.b[2][c] + l.b[2][c + l.s[2]];

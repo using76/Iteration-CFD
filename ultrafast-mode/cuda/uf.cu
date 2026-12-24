@@ -313,12 +313,14 @@ FN float openPressure(const Ctl &c, int d, bool high, int i, int j, int k, float
     return G.pfix[2 * d + high] + (G.rho2 - rho) * g - rho * (centrifugal(c, x) - c.phi0);
 }
 
-// Diagonal, right-hand side and first residual; b.b beside r.r.
+// Diagonal, right-hand side and first residual; b.b beside r.r. In a sealed
+// tank the level of the pressure too, its mean by the diagonal's weight: that
+// is the gas's, whose faces have the largest coefficients.
 extern "C" __global__ void pressureSetup() {
     CELL
     __shared__ double sm[BX * BY / 32];
     const Level &l = G.L[0];
-    double rr = 0.0, bb = 0.0, sum = 0.0;
+    double rr = 0.0, bb = 0.0, dp = 0.0, dd = 0.0;
     if (i < l.n[0] && j < l.n[1] && k < l.n[2]) {
         const int id = i + l.s[1] * j + l.s[2] * k, cc[3] = {i, j, k};
         const Ctl &c = *G.ctl;
@@ -334,32 +336,26 @@ extern "C" __global__ void pressureSetup() {
         }
         const float b = wall - (G.hmin * G.hmin / c.fkick) * add3(dv[0], dv[1], dv[2]);
         const float *__restrict__ p = G.p;
-        const float r = (b - D * p[id]) + neighbours(l, id, i, j, k, [&](int m) { return p[m]; });
+        const float r = b - outflow(l, id, i, j, k, p[id], [&](int m) { return p[m]; });
         l.r[id] = r;
         rr = (double)r * r;
         bb = (double)b * b;
-        sum = r;
+        dp = (double)D * p[id];
+        dd = D;
     }
     const double s = blockReduce(rr, sm, Add());
     if (threadIdx.x + threadIdx.y == 0) G.part[blockId()] = s;
     __syncthreads();
     const double q = blockReduce(bb, sm, Add());
     if (threadIdx.x + threadIdx.y == 0) G.part[blockId() + gridDim.x * gridDim.y * gridDim.z] = q;
-    if (!G.balance) return;
+    if (!G.sealed) return;
     __syncthreads();
-    const double m = blockReduce(sum, sm, Add());
-    if (threadIdx.x + threadIdx.y == 0) G.part[blockId() + 2 * gridDim.x * gridDim.y * gridDim.z] = m;
-}
-
-// In a sealed tank the pressure is known but for a constant, and the residual's
-// mean is rounding that no pressure can take away. With phase change the loop
-// goes on below its tolerance, where that is most of the residual: the
-// direction becomes a constant, its step t.r / t.At a number divided by
-// nothing, and the pressure jumps.
-extern "C" __global__ void balance() {
-    CELL
-    const Level &l = G.L[0];
-    if (i < l.n[0] && j < l.n[1] && k < l.n[2]) l.r[i + l.s[1] * j + l.s[2] * k] -= (float)G.ctl->r_mean;
+    const int n = gridDim.x * gridDim.y * gridDim.z;
+    const double u = blockReduce(dp, sm, Add());
+    if (threadIdx.x + threadIdx.y == 0) G.part[blockId() + 2 * n] = u;
+    __syncthreads();
+    const double v = blockReduce(dd, sm, Add());
+    if (threadIdx.x + threadIdx.y == 0) G.part[blockId() + 3 * n] = v;
 }
 
 extern "C" __global__ void coarsen(int lev) { // coefficients of level lev from lev - 1
@@ -444,6 +440,22 @@ extern "C" __global__ void tail() {
         EACH(l, upCell(l, m, i, j, k))
         EACH(l, upLastCell(l, i, j, k))
     }
+    // In a sealed tank any constant may be added to the answer. The one that
+    // leaves the gas at 0 is the one that costs no digits: the gas's
+    // coefficients are the largest, and they multiply it (THEORY.md 5.5).
+    if (G.sealed) {
+        __shared__ double sm[16];
+        const Level &l = G.L[G.tail];
+        double a = 0.0, b = 0.0;
+        EACH(l, { const int c = i + l.s[1] * j + l.s[2] * k; const double D = diagonal(l, c); a += D * l.x[c]; b += D; })
+        a = blockReduce(a, sm, Add());
+        __syncthreads();
+        b = blockReduce(b, sm, Add());
+        if (threadIdx.x == 0) sm[0] = a / b;
+        __syncthreads();
+        const float m = (float)sm[0];
+        EACH(l, l.x[i + l.s[1] * j + l.s[2] * k] -= m)
+    }
 #undef EACH
 }
 
@@ -461,7 +473,7 @@ extern "C" __global__ void cgDirection() { // t = z + beta d, A t, t.A t
         const float beta = G.ctl->beta;
         const float *__restrict__ z = l.x, *__restrict__ d = G.pd;
         const float t = z[id] + beta * d[id];
-        const float A = diagonal(l, id) * t - neighbours(l, id, i, j, k, [&](int m) { return z[m] + beta * d[m]; });
+        const float A = outflow(l, id, i, j, k, t, [&](int m) { return z[m] + beta * d[m]; });
         l.t[id] = t;
         G.Ap[id] = A;
         v = (double)t * A;
@@ -494,11 +506,12 @@ enum { R_SETUP, R_RZ, R_PAP, R_RR, R_COURANT };
 extern "C" __global__ void reduceParts(int what, int n) {
     __shared__ double sm[8];
     const int id = threadIdx.x + BX * threadIdx.y;
-    double v[3] = {0.0, 0.0, 0.0};
-    const int more = what == R_SETUP ? 1 + G.balance : what == R_COURANT;
+    double v[4] = {0.0, 0.0, 0.0, 0.0};
+    const int more = what == R_SETUP ? (G.sealed ? 3 : 1) : what == R_COURANT ? 2 : 0;
     for (int w = 0; w <= more; w++) {
-        for (int m = id; m < n; m += 256) v[w] = what == R_COURANT ? fmax(v[w], G.part[m + w * n]) : v[w] + G.part[m + w * n];
-        v[w] = what == R_COURANT ? blockReduce(v[w], sm, Max()) : blockReduce(v[w], sm, Add());
+        const bool most = what == R_COURANT && w < 2;
+        for (int m = id; m < n; m += 256) v[w] = most ? fmax(v[w], G.part[m + w * n]) : v[w] + G.part[m + w * n];
+        v[w] = most ? blockReduce(v[w], sm, Max()) : blockReduce(v[w], sm, Add());
         __syncthreads();
     }
     if (id) return;
@@ -508,8 +521,8 @@ extern "C" __global__ void reduceParts(int what, int n) {
         // THEORY.md 5.4: r is h^2/kick times a divergence
         const double a = G.tol_abs * G.hmin * G.hmin / (c.kick * fmax(c.dt, 1e-30));
         c.tol2 = fmax(G.tol_rel * G.tol_rel * v[1], a * a * G.L[0].cells);
-        c.r_mean = v[2] / G.L[0].cells;
-        c.rr = c.rr0 = v[0] = fmax(v[0] - v[2] * c.r_mean, 0.0);
+        c.p_level = G.sealed ? v[2] / v[3] : 0.0;
+        c.rr = c.rr0 = v[0];
         c.it = 0;
         c.rz = 0.0;
         // Evaporation lowers a surface at rest by less than the tolerance sees,
@@ -532,7 +545,13 @@ extern "C" __global__ void reduceParts(int what, int n) {
     case R_COURANT:
         c.iters += c.it;
         c.it_peak = max(c.it_peak, c.it);
-        c.unconverged += c.rr > c.tol2;
+        // What the loop carries as its residual leaves out what rounding does to
+        // the pressure; the velocity that comes out of it does not.
+        {
+            const bool stopped = c.rr > c.tol2;
+            c.rr = v[2] * sq(G.hmin) * sq(G.hmin) / (c.kick * c.kick);
+            c.unconverged += stopped || c.rr > 4.0 * c.tol2;
+        }
         c.u_sum = v[0];
         c.u_max = v[1];
         if (!(v[1] < G.u_bound)) c.diverged = 1; // THEORY.md 6.4
@@ -613,14 +632,17 @@ extern "C" __global__ void project() {
 
 extern "C" __global__ void courant() {
     CELL
-    __shared__ float sm[BX * BY / 32];
+    __shared__ double space[BX * BY / 32];
+    float *sm = (float *)space;
     const Level &l = G.L[0];
     float sum = 0.f, most = 0.f;
+    double left = 0.0;
     if (INSIDE(l)) {
         const int id = i + l.s[1] * j + l.s[2] * k;
-        float s[3] = {0.f, 0.f, 0.f};
+        float s[3] = {0.f, 0.f, 0.f}, dv[3] = {0.f, 0.f, 0.f};
         const int cc[3] = {i, j, k};
         for (int d = 0; d < (G.three ? 3 : 2); d++) {
+            dv[d] = (G.U[d][id + l.s[d]] - G.U[d][id]) * G.rh[d];
             // what `project` could not lend: next to the liquid
             const float af = cc[d] > 0 ? 0.5f * (G.a[0][id - l.s[d]] + G.a[0][id]) : 0.f;
             if (af > MIXED_EPS && af < 0.5f) G.q[0][d][id] = G.U[d][id] + lent(af, cc, d, id);
@@ -631,12 +653,18 @@ extern "C" __global__ void courant() {
         }
         sum = add3(s[0], s[1], s[2]);
         if (!(sum < 1e30f)) sum = 1e30f;
+        if (G.sealed) G.p[id] -= (float)G.ctl->p_level; // for the next step
+        left = add3(dv[0], dv[1], dv[2]);
+        left *= left;
     }
     const float a = blockReduce(sum, sm, Max());
     if (threadIdx.x + threadIdx.y == 0) G.part[blockId()] = a;
     __syncthreads();
     const float b = blockReduce(most, sm, Max());
     if (threadIdx.x + threadIdx.y == 0) G.part[blockId() + gridDim.x * gridDim.y * gridDim.z] = b;
+    __syncthreads();
+    const double q = blockReduce(left, space, Add());
+    if (threadIdx.x + threadIdx.y == 0) G.part[blockId() + 2 * gridDim.x * gridDim.y * gridDim.z] = q;
 }
 
 // ==========================================================================
