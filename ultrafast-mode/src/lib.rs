@@ -16,6 +16,7 @@ pub mod gas;
 pub mod gpu;
 pub mod history;
 pub mod loads;
+pub mod map;
 pub mod motion;
 pub mod output;
 pub mod program;

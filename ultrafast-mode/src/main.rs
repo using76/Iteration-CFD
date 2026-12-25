@@ -18,12 +18,13 @@ use ofgpu_ultrafast::history::{boiled, skin_columns, columns, gas_columns, heat_
 use ofgpu_ultrafast::loads::{Reader, Record};
 use ofgpu_ultrafast::output::Writer;
 use ofgpu_ultrafast::saturation::{Fluid, Phase, FLUIDS};
-use ofgpu_ultrafast::solver::{Options, Solver};
+use ofgpu_ultrafast::solver::{check, Options, Solver};
 use ofgpu_ultrafast::verify::{self, Ask, Ran};
-use ofgpu_ultrafast::{fail, Error, Result};
+use ofgpu_ultrafast::{fail, map, Error, Result};
 
 const USAGE: &str = "usage: ofgpu-ultrafast <case.jsonc> [options]
        ofgpu-ultrafast verify <case.jsonc> ...   (what it takes: ofgpu-ultrafast verify)
+       ofgpu-ultrafast map <case.jsonc> ...      (the case over ranges of values: ofgpu-ultrafast map)
        ofgpu-ultrafast fluid [<name> <Pa>]       (a fluid at saturation, as JSON; alone, the fluids)
   -cells nx ny nz   another mesh for the same box
   -coarsen N        1/N of the case's cells along each axis
@@ -33,7 +34,8 @@ const USAGE: &str = "usage: ofgpu-ultrafast <case.jsonc> [options]
   -write DT         write the fields every DT s (default: at the end alone)
   -noWrite          write nothing
   -reportEvery N    a line every N steps (default 100)
-  -check            read the case, print it, stop
+  -check            read the case, print it, say whether it can be run, stop;
+                    needs no card
   -noGraph          launch the kernels one by one (slow; for tests)";
 
 struct Cli {
@@ -224,6 +226,7 @@ fn run(cli: &Cli) -> Result<Ran> {
     }
     describe(&case);
     if cli.check {
+        check(&case)?;
         println!("the case can be run");
         return Ok(Ran::default());
     }
@@ -430,6 +433,12 @@ fn main() -> ExitCode {
         match verify::command(&args[1..], &plain) {
             Ok(true) => Ok(()),
             Ok(false) => fail("the comparison is not whole; the report says why"),
+            Err(e) => Err(e),
+        }
+    } else if args.first().is_some_and(|a| a == "map") {
+        match map::command(&args[1..], &plain) {
+            Ok(true) => Ok(()),
+            Ok(false) => fail("the map is not whole; map.csv says which rows are missing, failed or could not be checked"),
             Err(e) => Err(e),
         }
     } else if args.first().is_some_and(|a| a == "fluid") {

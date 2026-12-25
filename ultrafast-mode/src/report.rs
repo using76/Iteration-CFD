@@ -24,7 +24,7 @@ pub enum Lang {
 
 impl Lang {
     /// One of two texts, Korean first; every text here is a pair of them.
-    fn of<T>(self, [ko, en]: [T; 2]) -> T {
+    pub(crate) fn of<T>(self, [ko, en]: [T; 2]) -> T {
         if self == Self::Ko { ko } else { en }
     }
 }
@@ -143,7 +143,7 @@ pub fn day(seconds: u64) -> String {
 }
 
 /// Four significant digits.
-fn figure(v: f64) -> String {
+pub(crate) fn figure(v: f64) -> String {
     if v == 0.0 || !v.is_finite() {
         return format!("{v}");
     }

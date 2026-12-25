@@ -31,7 +31,7 @@ target/release/ofgpu-ultrafast ../cases/sloshingTank.jsonc
 | `-write DT` | DT초마다 필드 저장 (기본: 마지막 한 번). 끝에서 한 스텝 안에 드는 저장은 끝의 저장과 합침 |
 | `-noWrite` | 아무것도 저장하지 않음 |
 | `-reportEvery N` | N스텝마다 한 줄 출력 |
-| `-check` | 케이스만 읽어 보고 끝냄 |
+| `-check` | 케이스를 읽어 보이고, 돌릴 수 있는지 말하고 끝냄. 그래픽카드가 없어도 됨. 시작할 때 거절하는 것(칸막이로 나뉜 탱크, 가득 찬 탱크, 그 깊이의 포화 온도보다 뜨거운 액체, 벽에서 먼 압력 점)도 여기서 같은 말로 거절함 |
 | `-noGraph` | 커널을 하나씩 실행 (느림, 시험용) |
 
 결과는 두 가지입니다(`vof.loads`와 `vof.pressurePoints`를 적으면 아래 "탱크가 받는 힘"의 두 파일이 더해집니다).
@@ -444,6 +444,90 @@ target/release/ofgpu-ultrafast verify <케이스.jsonc> -fine
 - 두 키를 켜도 느려지는 것을 찾지 못했습니다. 39만 셀에서 짝지어 44번 재니 중앙값이 0.97~1.04배였습니다. 다른 프로그램이
   카드를 함께 써서 한 쌍씩은 크게 흔들립니다.
 
+## 여러 조건을 한 번에: 지도
+
+채운 높이, 롤의 주기와 크기처럼 여러 값을 바꾸어 가며 모두 돌리고, 조건마다 한 줄인 표를 만듭니다.
+
+```
+target/release/ofgpu-ultrafast map <케이스.jsonc> -over fill=0.2:0.9:0.1 -over roll.period=6:14:1 -over roll.amplitude=2,4,8
+```
+
+| 옵션 | 뜻 |
+|---|---|
+| `-over 무엇=처음:끝:간격` 또는 `=값,값,...` | 바꿀 값. 여러 번 적으면 모든 조합(10,000개까지) |
+| `-cells nx ny nz`, `-endTime T`, `-maxCo C` | 모든 조건에 똑같이 |
+| `-out 폴더` | 결과 폴더 (기본: 케이스 옆 `<케이스>_map`) |
+| `-beside N` | 카드에서 나란히 돌릴 수 (기본 8). 카드 메모리가 모자라면 스스로 줄임 |
+| `-histories` | 조건마다 케이스, `tankHistory.csv`, 힘 파일을 `runs/<조건>/`에 남김 |
+| `-verify N` | 중요한 N개를 다시 확인: 가장 큰 것, 가운데 것, 부서지기 직전에 가장 가까운 것, 그다음부터 큰 순서 |
+| `-with <ofgpu-vof>` 또는 `-fine` | 무엇으로 확인할지. `-fine`은 격자 점검이며 검증이 아님 |
+| `-accurateCase 파일` | `ofgpu-vof`가 읽을 같은 탱크의 케이스. 바꾼 값을 여기에도 넣음 |
+| `-lang ko` 또는 `en` | `map.md`의 말 (기본 ko) |
+| `-check` | 몇 개인지, 하나하나 돌릴 수 있는지 보고 끝냄. 그래픽카드가 없어도 됨 |
+
+바꿀 수 있는 값은 다음과 같습니다.
+
+- `fill`: 처음에 액체가 채우는 몫, 0과 1 사이. 원통과 구에서는 부피의 몫입니다. 케이스의 `initial.alpha`가 0이고 `alpha` 1인
+  상자 하나가 탱크를 바닥부터 덮어야 하며, 그 윗면을 옮깁니다. 그 높이에 맞추어 적은 온도 상자도 함께 옮깁니다.
+- `surge`, `sway`, `heave`, `roll`, `pitch`, `yaw`에 `.period`(s)나 `.amplitude`(m, 회전은 도). x를 배의 길이 방향으로 봅니다.
+  2차원 케이스에서는 배를 가로로 자른 단면으로 봅니다. 케이스에 그 움직임의 조화 성분이 하나 있어야 합니다.
+- 케이스 안의 다른 숫자는 파일에서의 자리로 적습니다: `vof.pressure`, `vof.motion.rotation.z[1].phase`.
+
+끝난 조건마다 한 줄이 나오고 남은 시간을 알려 줍니다. **Ctrl-C를 누르면 끝난 조건은 남고**, 같은 명령을 다시 내리면 나머지만
+돌립니다. 케이스 파일의 바이트, 프로그램, 셀, 끝나는 시각이 같고 값이 같은 조건만 다시 씁니다(`map.jsonl`).
+
+`map.csv`는 조건마다 한 줄입니다. 그 조건에 없는 값은 비어 있습니다.
+
+| 열 | 단위 | 뜻 |
+|---|---|---|
+| `run`, 바꾼 값들 | | 차례와 값 |
+| `trust` | | 증발량을 믿을 수 있으면 `yes`, 아니면 `no`, 풀지 못했으면 `failed` |
+| `warnings` | | 믿을 수 없는 까닭, `;`로 이어 적음(아래) |
+| `naturalPeriod` | s | 탱크의 긴 쪽으로 출렁이는 고유 주기. 짧은 쪽의 것은 이보다 짧음 |
+| `time`, `steps` | s | 푼 시간과 스텝 수 |
+| `evaporatedMass`, `meanRate` | kg, kg/s | 증발한 양과 평균 속도 |
+| `peakRate`, `peakRateAt` | kg/s, s | 고유 주기 하나에 걸친 평균의 최댓값과 그 구간이 끝나는 때 |
+| `borPerDay` | %/일 | 처음 액체에 대한 하루 비율. 압력이 일정한 탱크는 증발량, 배기가 있는 밀폐 탱크는 내보낸 양에서. 배기가 없으면 비어 있음 |
+| `ventedMass`, `pressureEnd` | kg, Pa | 밀폐 탱크에서 내보낸 양과 끝의 압력 |
+| `largestAreaRatio` | | 가장 넓었던 수면 / 멈춘 수면 |
+| `brokenShare` | | 수면이 부서져 있던 시간의 비율 |
+| `largestForce`, `largestForceAt`, `largestMoment`, `largestMomentAt` | N, s, N m, s | `vof.loads`가 있을 때 탱크 전체의 힘과 모멘트의 최댓값과 그때 |
+| `forceBalance` | | 그 힘이 맞는지 보는 값, 고유 주기 하나 동안 가장 나쁜 것 |
+| `error` | | 풀지 못한 까닭 |
+| `checkedBy`, `checkedTo` | s | `-verify`가 쓴 것(`ofgpu-vof` 또는 `fine`)과 비교한 시간 |
+| `checkedMass`, `otherMass`, `massApart` | kg, kg | 그때까지의 증발량, 상대의 것, 차이 / 상대의 것 |
+| `pathApart`, `verdict` | | 무게중심 경로 차이의 RMS / 최대 이동, `verify.csv`의 판정 |
+
+| `warnings` | 뜻 |
+|---|---|
+| `surfaceBroke` | 수면이 부서짐. 증발량은 잘해야 두 배 안팎 |
+| `closedAndBoiling` | 밀폐 탱크의 압력이 오르며 벽에서 끓음 |
+| `underFivePeriods` | 고유 주기의 다섯 배보다 짧게 돌렸거나 고유 주기가 없음 |
+| `liquidTooWarm` | 액체가 그 깊이의 포화 온도보다 `bulkSuperheat` 넘게 뜨거워짐 |
+| `spilled` | 액체가 열린 쪽으로 0.1 % 넘게 나감 |
+| `pressureShort` | 압력을 정해진 오차까지 풀지 못한 스텝이 있음 |
+
+- `map.md`에는 가장 나쁜 조건, 두 값씩 짝지은 표, 확인한 결과, 이 숫자로 말할 수 없는 것이 있습니다.
+- **`borPerDay`를 항해의 증발률로 인용하지 마십시오.** 짧은 운동의 평균을 하루로 늘린 것이고, 시작 온도와 경계층의 나이에 매여 있습니다.
+- 충격 압력의 봉우리는 셀에 따라 달라지므로 지도에 넣지 않습니다.
+- `ofgpu-vof`는 처음 액체를 셀 단위로 채웁니다. `-with`로 확인하려면 액체의 높이가 셀 경계에 오는 `fill`을 고르십시오. 셀 안에 걸리면
+  시작하는 부피가 달라 판정을 내지 않습니다(세로 16셀이면 1/16의 배수).
+- `ofgpu-vof`가 못 푸는 케이스(밀폐 탱크, 벽의 열, 부력)는 `-with`가 처음부터 거절합니다. `-fine`을 쓰십시오.
+
+한 시간에 푸는 조건 수입니다(조건마다 10 s, 힘은 빼고, 12조건을 RTX 5070 Ti 한 장에서). 카드를 다른 계산과 함께 쓸 때 재어 값이
+흔들립니다. 첫 세 줄은 카드가 한가할 때, 마지막 줄은 다른 계산이 95 %를 쓰고 있을 때의 값입니다.
+
+| 탱크, 셀 | 하나씩 따로 실행 | 넷을 따로 나란히 | 지도, 하나씩 | 지도, 여덟 나란히 |
+|---|---|---|---|---|
+| 상자 24×16×16 | 4,900 | 7,900 | 9,500 | 11,400 |
+| 상자 64×40×40 (10만) | 1,500 | 4,200 | 4,300 | 6,500 |
+| 상자 48×32×32 | 2,500 | 5,600 | 5,500 | 6,300 |
+| 원통 48×32×32, 붐비는 카드 | 400 | 900 | 470 | 670 |
+
+따로 실행하면 시작에만 0.5~1 s(둥근 탱크는 0.8~1.9 s)가 들고, 지도 안에서는 0.06 s(둥근 탱크는 채운 높이가 바뀔 때만 0.5 s 안팎)입니다.
+여덟은 넷과 비교하면 작은 격자에서 비슷하고(17 % 느린 것에서 44 % 빠른 것까지), 10만 셀에서는 잴 때마다 3분의 1쯤, 또는 그보다 더 빨랐습니다. 다른 계산이 카드를 다 쓰고 있을 때는
+따로 실행한 넷이 지도보다 빠를 수 있습니다.
+
 ## 속도와 정확도
 
 2026-12-25, RTX 5070 Ti(Windows 11), 다른 해석이 돌지 않을 때 잰 값입니다.
@@ -506,7 +590,8 @@ target/release/ofgpu-ultrafast verify <케이스.jsonc> -fine
 ## 시험
 
 ```
-cargo test -- --nocapture                                            # 약 5~12분
+cargo test --release -- --nocapture                                  # 카드를 혼자 쓸 때 약 10분, 함께 쓰면 40분까지
+cargo test --release --test map -- --ignored --nocapture             # 한 시간에 몇 조건을 푸는지, 카드를 혼자 쓸 때
 cargo test --release --test speed -- --ignored --nocapture           # 속도, 카드를 혼자 쓸 때
 cargo test --release --test tank -- --ignored --nocapture            # 둥근 탱크 200개와 촘촘한 파도, 약 4분
 UF_SPHERIC10=<푼 폴더> cargo test --release --test loads -- --ignored --nocapture   # 잰 충격 압력(자료는 spheric-sph.org에서 받음), 약 2.5분

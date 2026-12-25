@@ -572,6 +572,20 @@ impl Case {
         ((g * k * (k * depth).tanh()).sqrt(), area / self.spacing().iter().product::<f64>())
     }
 
+    /// Which axis the gravity lies along, if along one, downwards.
+    pub fn up(&self) -> Option<usize> {
+        let up = (0..3).find(|d| self.gravity[*d] < 0.0)?;
+        (0..3).all(|d| d == up || self.gravity[d] == 0.0).then_some(up)
+    }
+
+    /// The height, along `up`, of a level surface with `share` of the tank below it.
+    pub fn filled(&self, up: usize, share: f64) -> f64 {
+        match &self.tank {
+            Some(t) => t.filled(up, share, self.min, self.max),
+            None => self.min[up] + share * (self.max[up] - self.min[up]),
+        }
+    }
+
     /// Another mesh for the same box.
     pub fn set_cells(&mut self, cells: [usize; 3]) -> Result<()> {
         if self.two_d() && cells[2] != 1 {

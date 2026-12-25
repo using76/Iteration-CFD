@@ -359,6 +359,8 @@ fn worst_viscosity(rho: [f64; 2], mu: [f64; 2]) -> f64 {
     worst
 }
 
+const FULL: &str = "vof.gasSpace: the tank is full; there is no gas to hold the pressure";
+
 /// The density at which the gas of a closed tank starts: that of its pressure
 /// and of the mean temperature of what the cells hold.
 fn gas_density(case: &Case, shaped: Option<&Shaped>, l: &Level, pad: [usize; 3]) -> Result<Option<f64>> {
@@ -375,13 +377,62 @@ fn gas_density(case: &Case, shaped: Option<&Shaped>, l: &Level, pad: [usize; 3])
             }
         }
     }
-    // a tank all full is refused when the run starts; a test sets its own
-    g.law.density(g.pressure, q.t_sat + if room > 0.0 { heat / room } else { 0.0 }).map(Some)
+    if room < 1.0 {
+        return fail(FULL);
+    }
+    g.law.density(g.pressure, q.t_sat + heat / room).map(Some)
 }
 
-impl Solver {
-    pub fn new(mut case: Case, o: Options) -> Result<Self> {
-        let gpu = Gpu::new(case.tank.is_some(), case.gas.is_some())?;
+/// Boiling has the vapour go to a gas, and the liquid near saturation at its
+/// depth (THEORY.md 17.5).
+fn may_boil(case: &Case, shaped: Option<&Shaped>, l: &Level, pad: [usize; 3]) -> Result<()> {
+    let Some(b) = case.heat.as_ref().and_then(|q| q.boiling.as_ref()) else { return Ok(()) };
+    let (f, warm, h, n) = (case.fractions(), &case.superheats()[0], case.spacing(), case.cells);
+    let at = |c: usize| [c % n[0], c / n[0] % n[1], c / n[0] / n[1]];
+    let cap = |c: usize| {
+        let [i, j, k] = at(c);
+        shaped.map_or(1.0, |s| s.cap[i + pad[0] + l.s[1] as usize * (j + pad[1]) + l.s[2] as usize * (k + pad[2])])
+    };
+    let a: Vec<f32> = f.iter().enumerate().map(|(c, a)| a * cap(c)).collect();
+    let gas: f64 = f.iter().enumerate().map(|(c, a)| f64::from((1.0 - a) * cap(c))).sum();
+    if gas < 1.0 {
+        return fail("vof.phaseChange.boiling: the tank is full; there is no gas for the vapour to go to");
+    }
+    let g = case.gravity.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let up = |c: usize| -> f64 { (0..3).map(|d| -case.gravity[d] / g * (case.min[d] + (at(c)[d] as f64 + 0.5) * h[d])).sum() };
+    let wet = |c: &usize| a[*c] > 0.5;
+    let top = (0..a.len()).filter(wet).map(up).fold(f64::NEG_INFINITY, f64::max);
+    let most = (0..a.len()).filter(wet).map(|c| (f64::from(warm[c]) - b.t_sat(b.pressure + case.rho[0] * g * (top - up(c))), top - up(c))).fold((0.0, 0.0), |m, v| if v.0 > m.0 { v } else { m });
+    if most.0 > b.bulk + 1e-3 {
+        return fail(format!(
+            "initial.T: {:.3} m below the surface there is liquid {:.3} K above saturation at its depth, more than vof.phaseChange.bulkSuperheat ({} K): \
+             it would boil by itself, which is not solved",
+            most.1, most.0, b.bulk
+        ));
+    }
+    Ok(())
+}
+
+/// The device's mesh of a case and the shape of its tank on it, worked out on
+/// the host.
+struct Start {
+    n: [usize; 3],
+    pad: [usize; 3],
+    low: [f64; 3],
+    high: [f64; 3],
+    w: [f64; 3],
+    lev: Vec<Level>,
+    /// Values of one padded field.
+    full: usize,
+    shaped: Option<Shaped>,
+    rooms: usize,
+    /// The density the gas of a closed tank starts at.
+    gas: Option<f64>,
+}
+
+impl Start {
+    /// Refuses what a run cannot start from.
+    fn of(case: &Case) -> Result<Self> {
         let h = case.spacing();
         // Closed cells round every wall of a tank that is not its box: a side
         // is then a wall like any other (THEORY.md 12.2).
@@ -393,12 +444,63 @@ impl Solver {
         let three = !case.two_d();
         let dims = if three { 3 } else { 2 };
         let hmin = h[..dims].iter().fold(f64::INFINITY, |m, v| m.min(*v));
-        let mut g = Globals::zeroed();
         let mut w = [0.0f64; 3];
         for d in 0..dims {
             w[d] = (hmin / h[d]).powi(2);
         }
-        let mut lev = levels(n, w, three);
+        let lev = levels(n, w, three);
+        let full = field_size(&lev[0], three);
+        // A tank that is not its box (THEORY.md 12).
+        let shaped = case.tank.as_ref().map(|t| Shaped::new(case, t, (low, high, n), &lev[0], full));
+        let [rooms, shut] = shaped.as_ref().map_or([1, 0], |t| t.rooms(&lev[0], &case.sides));
+        if rooms > 1 && shut > 0 && case.gas.is_some() {
+            return fail(format!(
+                "vof.tank.baffles: part the closed tank into {rooms} rooms that share no opening, and vof.gasSpace is one gas at one pressure; \
+                 a hole in the plate, of a cell or more, joins them"
+            ));
+        }
+        if rooms > 1 && shut > 0 {
+            return fail(format!(
+                "vof.tank.baffles: part the tank into {rooms} rooms that share no opening, {shut} of them closed all round, and the pressure is \
+                 solved as that of one room; a hole in the plate, of a cell or more, joins them"
+            ));
+        }
+        let gas = gas_density(case, shaped.as_ref(), &lev[0], pad)?;
+        may_boil(case, shaped.as_ref(), &lev[0], pad)?;
+        Ok(Self { n, pad, low, high, w, lev, full, shaped, rooms, gas })
+    }
+
+    /// The faces and points of the walls that the loads need (THEORY.md 18).
+    fn loads(&self, case: &Case) -> Result<Option<Map>> {
+        if case.loads.is_none() && case.probes.is_empty() {
+            return Ok(None);
+        }
+        let mid = std::array::from_fn(|d| 0.5 * (self.low[d] + self.high[d]));
+        let shaped = self.shaped.as_ref().map(|t| Openings { open: &t.open, cap: &t.cap, plated: &t.plated, slot: &t.slot, cuts: t.cuts });
+        Map::new(case, &self.lev[0], self.n, self.pad, mid, shaped).map(Some)
+    }
+}
+
+fn field_size(l: &Level, three: bool) -> usize {
+    l.s[2] as usize * if three { l.n[2] as usize + 1 } else { 1 }
+}
+
+/// What a run refuses as it starts, found without a card.
+pub fn check(case: &Case) -> Result<()> {
+    Start::of(case)?.loads(case).map(drop)
+}
+
+impl Solver {
+    pub fn new(mut case: Case, o: Options) -> Result<Self> {
+        let start = Start::of(&case)?;
+        let loads = start.loads(&case)?;
+        let Start { n, pad, low, high, w, mut lev, full, shaped, rooms, gas } = start;
+        let gpu = Gpu::new(case.tank.is_some(), case.gas.is_some())?;
+        let h = case.spacing();
+        let three = !case.two_d();
+        let dims = if three { 3 } else { 2 };
+        let hmin = h[..dims].iter().fold(f64::INFINITY, |m, v| m.min(*v));
+        let mut g = Globals::zeroed();
 
         // One pool for every f32 field, each on a 256-byte line.
         let mut used = 0usize;
@@ -407,10 +509,8 @@ impl Solver {
             used += up(len, 64);
             at as u64 * 4
         };
-        let size = |l: &Level| l.s[2] as usize * if three { l.n[2] as usize + 1 } else { 1 };
-        let full = size(&lev[0]);
         for l in &mut lev {
-            let z = size(l);
+            let z = field_size(l, three);
             for d in 0..dims {
                 l.b[d] = take(z);
             }
@@ -438,23 +538,8 @@ impl Solver {
         if case.heat.is_some() {
             heat_fields = std::array::from_fn(|_| take(full));
         }
-        // A tank that is not its box (THEORY.md 12).
-        let shaped = case.tank.as_ref().map(|t| Shaped::new(&case, t, (low, high, n), &lev[0], full));
-        let [rooms, shut] = shaped.as_ref().map_or([1, 0], |t| t.rooms(&lev[0], &case.sides));
-        if rooms > 1 && shut > 0 && case.gas.is_some() {
-            return fail(format!(
-                "vof.tank.baffles: part the closed tank into {rooms} rooms that share no opening, and vof.gasSpace is one gas at one pressure; \
-                 a hole in the plate, of a cell or more, joins them"
-            ));
-        }
-        if rooms > 1 && shut > 0 {
-            return fail(format!(
-                "vof.tank.baffles: part the tank into {rooms} rooms that share no opening, {shut} of them closed all round, and the pressure is \
-                 solved as that of one room; a hole in the plate, of a cell or more, joins them"
-            ));
-        }
         let space = shaped.as_ref().map_or(n.iter().product::<usize>() as f64, |t| t.cap.iter().map(|v| f64::from(*v)).sum());
-        if let Some(rho) = gas_density(&case, shaped.as_ref(), &lev[0], pad)? {
+        if let Some(rho) = gas {
             case.rho[1] = rho; // what the flow and the heat reckon with from here on
         }
         // A closed tank (THEORY.md 14).
@@ -531,13 +616,6 @@ impl Solver {
             }
         }
         // What the fluid does to the walls (THEORY.md 18).
-        let loads = if case.loads.is_some() || !case.probes.is_empty() {
-            let mid = std::array::from_fn(|d| 0.5 * (low[d] + high[d]));
-            let shaped = shaped.as_ref().map(|t| Openings { open: &t.open, cap: &t.cap, plated: &t.plated, slot: &t.slot, cuts: t.cuts });
-            Some(Map::new(&case, &lev[0], n, pad, mid, shaped)?)
-        } else {
-            None
-        };
         let blocks_of = n[0].div_ceil(32) * n[1].div_ceil(8) * n[2];
         let of = |len: &dyn Fn(&Map) -> usize| loads.as_ref().map_or(0, len);
         let load_faces = gpu.zeros::<Face>(of(&|m| m.faces.len()))?;
@@ -851,36 +929,8 @@ impl Solver {
         if s.case.heat.is_some() {
             let th = s.case.superheats();
             s.set_superheats([&th[0], &th[1]])?;
-            s.may_boil(&th[0])?;
         }
         Ok(s)
-    }
-
-    /// Boiling has the vapour go to a gas, and the liquid near saturation at its
-    /// depth (THEORY.md 17.5).
-    fn may_boil(&self, warm: &[f32]) -> Result<()> {
-        let Some(b) = self.case.heat.as_ref().and_then(|q| q.boiling.as_ref()) else { return Ok(()) };
-        let (a, h, n) = (self.packed(&self.parts_of(0)?), self.case.spacing(), self.case.cells);
-        let gas: f64 = self.packed(&self.parts_of(1)?).iter().map(|v| f64::from(*v)).sum();
-        if gas < 1.0 {
-            return fail("vof.phaseChange.boiling: the tank is full; there is no gas for the vapour to go to");
-        }
-        let g = self.case.gravity.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let up = |c: usize| -> f64 {
-            let at = [c % n[0], c / n[0] % n[1], c / n[0] / n[1]];
-            (0..3).map(|d| -self.case.gravity[d] / g * (self.case.min[d] + (at[d] as f64 + 0.5) * h[d])).sum()
-        };
-        let wet = |c: &usize| a[*c] > 0.5;
-        let top = (0..a.len()).filter(wet).map(up).fold(f64::NEG_INFINITY, f64::max);
-        let most = (0..a.len()).filter(wet).map(|c| (f64::from(warm[c]) - b.t_sat(b.pressure + self.case.rho[0] * g * (top - up(c))), top - up(c))).fold((0.0, 0.0), |m, v| if v.0 > m.0 { v } else { m });
-        if most.0 > b.bulk + 1e-3 {
-            return fail(format!(
-                "initial.T: {:.3} m below the surface there is liquid {:.3} K above saturation at its depth, more than vof.phaseChange.bulkSuperheat ({} K): \
-                 it would boil by itself, which is not solved",
-                most.1, most.0, b.bulk
-            ));
-        }
-        Ok(())
     }
 
     /// The curve of boiling as the device has it, for gates: of every superheat,
@@ -1105,7 +1155,7 @@ impl Solver {
         let (g, s) = (&self.g, self.case.gas.as_ref().expect("a closed tank"));
         let room = g.space - c.volume0;
         if room < 1.0 {
-            return fail("vof.gasSpace: the tank is full; there is no gas to hold the pressure");
+            return fail(FULL);
         }
         let mean = c.content[1] / room;
         let t = g.t_start + mean;

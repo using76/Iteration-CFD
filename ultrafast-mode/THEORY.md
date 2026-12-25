@@ -2016,3 +2016,84 @@ taken in two series on an open and a held box while other programs used the card
 Single pairs scatter, the middle half of one series from 0.64 to 1.43. Twenty launches more of `loadFluid`, the one kernel that reads every
 cell, took 0.03 ms each of a step of some 4 ms. Without the keys the step has the same kernels as before; eight pairs
 against that version gave 1.00.
+
+## 19. A map of many voyages
+
+`map` (`src/map.rs`) solves a case at every combination of ranges of its numbers. No equation is added: a row is a run of the case
+with its numbers changed in the JSON, and gives the same bytes as that case run by itself (M1).
+
+### 19.1 Side by side
+
+What a run costs beyond its steps, one of 48 x 32 x 32 cells on a quiet card:
+
+| | a process of its own | in the map |
+|---|---|---|
+| CUDA and its context | 0.2 to 0.4 s | once |
+| the kernels, the memory, the fields | 0.05 s | 0.05 s |
+| a tank that is not its box: its shares, on the host | 0.07 s | 0.07 s |
+| its first natural frequency and its surface at rest, on the host, twice | 0.3 to 0.5 s | once for each fill |
+| 10 s of a voyage in a box, 350 steps | 0.25 s | 0.25 s |
+
+So the runs share one process and one context. Each has a stream, a copy of the kernels' module (its constants are the run's) and
+a graph of its own, and a thread of the host that sleeps while the card works. What is asked of the tank's shape alone (`Tank::still`,
+`Tank::filled`) is kept for the process. Side by side the runs fill the gaps that the short kernels of a small mesh leave.
+
+Rows an hour, 12 runs of 10 s each, on an RTX 5070 Ti that other work shared (no window long enough to measure all of it on
+a card at rest; the load is what the card showed just before, where it was read):
+
+| tank, cells, load | processes 1 / 2 / 4 | map 1 / 2 / 4 / 8 |
+|---|---|---|
+| box 24 x 16 x 16, 0 to 10 % | 4908 / 5148 / 7909 | 9526 / 12367 / 13584 / 11377 |
+| box 48 x 32 x 32, light | 2542 / 3857 / 5566 | 5542 / 6195 / 6164 / 6338 |
+| box 64 x 40 x 40, light | 1545 / 3144 / 4242 | 4293 / 5444 / 4913 / 6513 |
+| box 48 x 32 x 32, 95 % | 1149 / - / 3492 | 2203 / 2421 / 2497 / 2682 |
+| cylinder 48 x 32 x 32, 90 to 98 % | 398 / - / 906 | 471 / 587 / 817 / 674 |
+
+Again by the gate's own runs (M3: a rolling box, 9 s, the card shared), map 1 / 2 / 4 / 8 and one process after another:
+24 x 16 x 16 cells, 6394 / 7211 / 7273 / 7476 and 1863; 48 x 32 x 32, 3635 / 4579 / 4964 / 5115 and 1623; 64 x 40 x 40,
+2449 / 3015 / 2871 / 3959 and 1788.
+
+One process with 8 side by side is the default. Up to 48 x 32 x 32 cells 8 were between 17 % slower and 44 % faster than 4, in the
+middle 3 % faster; on 64 x 40 x 40 they were 33 % to 46 % faster every time. Against one process after another that is 2.2 to 4.2 times on a
+lightly loaded or shared card. On a card that is full of other work four processes got 1.3 to 1.4 times the rows of the map, probably
+since the card is shared out by process; the map is not made for that.
+
+A run for which there is no room on the card beside the others is put back, and one fewer goes on.
+
+### 19.2 The figures
+
+- `fill` is a share of the tank's volume; its height is found by halving with the quadrature of 12.1, and written into the case with nine
+  digits as the top of the liquid's box.
+- `meanRate` is the mass that left the liquid over the time of the run. `borPerDay` is 100 x 86400 s times that rate over the mass at
+  the start; in a closed tank with a vent it is of what the vent let out, and in one without there is none.
+- `peakRate` is the largest of (m(t) - m(t - T))/T over all rows t >= T, T the first natural period (that of the longer way), m straight between rows. The rate of a
+  single step is no figure: it carries the rounding of the volume.
+- `largestAreaRatio` is the largest area through which heat passes (9.2) over the area at rest; without phase change the
+  area of the gradient of the fraction.
+- `brokenShare` is the time for which 9.4 finds breaking over the time of the run.
+- `largestForce`, `largestMoment` and `forceBalance` are those of 18; no peak of a pressure, which has no limit as the cells shrink (18.3).
+
+`trust` is `no` where one of these holds: the surface broke (9.4: a factor of two at best); a closed tank boiled at its walls while
+its pressure rose (17.4); the run is shorter than five natural periods; liquid passed saturation at its depth by more than
+`bulkSuperheat` (17.5); more than 0.1 % of the liquid spilled; a step ended short of the pressure's tolerance. It speaks of the evaporation.
+A `yes` says that none of these was seen, not that the figure was compared with an experiment.
+
+### 19.3 Which rows are checked
+
+By the figure the map is about, `borPerDay`, else `evaporatedMass`, else `largestForce`, else `largestAreaRatio`: the largest, the middle one of
+the order, then the row nearest to breaking, then the next largest. Nearest to breaking is the row with the largest `largestAreaRatio` among
+those that did not break; where all broke, the one that broke for the shortest time.
+
+### 19.4 What a start refuses
+
+A start's refusals that need no card stand before the card is touched (`solver::check`), and `-check` gives them: rooms that
+share no opening (12.6), a tank with no gas for its pressure or its vapour, liquid too warm at its depth (17.5), a pressure point far from any wall.
+
+### 19.5 Measured
+
+| gate | result |
+|---|---|
+| M1, 24 combinations on 24 x 16 x 16 cells against 24 cases written by hand: `tankHistory.csv` and `tankLoads.csv` | every byte |
+| M1, the figures of the rows worked out again from those files | mass, steps equal; the others to 1e-9, `borPerDay` 1e-4 (the density's digits in the test) |
+| M2, killed after some rows, a line cut short put at the journal's end, started again: `map.csv`, `map.md` | every byte |
+| `fill` 0.15, 0.5, 0.85 of a box and of a cylinder with round heads, against the closed forms | 7.9e-5 of the tank at most (a box: exact) |

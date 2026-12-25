@@ -110,17 +110,17 @@ fn parse(args: &[String]) -> Result<Cli> {
 }
 
 /// FNV-1a, 64 bits: tells one file from another, no more.
-fn mark(bytes: &[u8]) -> String {
+pub(crate) fn mark(bytes: &[u8]) -> String {
     format!("{:016x}", bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)))
 }
 
-fn read(p: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read(p: &Path) -> Result<Vec<u8>> {
     std::fs::read(p).map_err(|e| Error(format!("{}: {e}", p.display())))
 }
-fn write(p: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write(p: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::write(p, bytes).map_err(|e| Error(format!("{}: {e}", p.display())))
 }
-fn make_dir(p: &Path) -> Result<()> {
+pub(crate) fn make_dir(p: &Path) -> Result<()> {
     std::fs::create_dir_all(p).map_err(|e| Error(format!("{}: {e}", p.display())))
 }
 
@@ -138,6 +138,37 @@ fn version(p: &Path) -> Result<String> {
 fn knows_renewal(p: &Path) -> Result<bool> {
     let name = b"breakingLoss";
     Ok(read(p)?.windows(name.len()).any(|w| w == name))
+}
+
+/// Refuses what `ofgpu-vof` has no law for; `own`: it has a case of its own for
+/// the same tank.
+pub(crate) fn comparable(case: &Case, own: bool) -> Result<()> {
+    if case.gas.is_some() {
+        return fail(
+            "vof.gasSpace: ofgpu-vof holds the pressure of a tank constant and cannot follow this one, whose gas has a pressure of its own; \
+             -fine compares this case with this solver's own run on finer cells",
+        );
+    }
+    if crate::wall::with_history(case) {
+        return fail(
+            "patches: ofgpu-vof does not know externalConvection, \"layer\" and \"wall\" in T, or boiling at a wall, and solves another problem; -fine compares this \
+             case with this solver's own run on finer cells",
+        );
+    }
+    if case.expansion.is_some() {
+        return fail(
+            "vof.buoyancy: ofgpu-vof has no buoyancy inside a phase and solves another problem; -fine compares this case with this solver's \
+             own run on finer cells",
+        );
+    }
+    if case.tank.is_some() && !own {
+        return fail(
+            "ofgpu-vof does not know vof.tank, so it cannot read this case. Give it a case of its own for the same tank, on a mesh whose \
+             cells the wall cuts, with -accurateCase <file> (ofgpu-generate-mesh -cutcell makes such a mesh), or use -fine, which shows \
+             how far the answer depends on the cells",
+        );
+    }
+    Ok(())
 }
 
 /// Runs the command; `true` if the two runs were compared as far as was asked.
@@ -174,30 +205,8 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
             return Ok(false);
         }
     };
-    if case.gas.is_some() && cli.with.is_some() {
-        return fail(
-            "vof.gasSpace: ofgpu-vof holds the pressure of a tank constant and cannot follow this one, whose gas has a pressure of its own; \
-             -fine compares this case with this solver's own run on finer cells",
-        );
-    }
-    if crate::wall::with_history(&case) && cli.with.is_some() {
-        return fail(
-            "patches: ofgpu-vof does not know externalConvection, \"layer\" and \"wall\" in T, or boiling at a wall, and solves another problem; -fine compares this \
-             case with this solver's own run on finer cells",
-        );
-    }
-    if case.expansion.is_some() && cli.with.is_some() {
-        return fail(
-            "vof.buoyancy: ofgpu-vof has no buoyancy inside a phase and solves another problem; -fine compares this case with this solver's \
-             own run on finer cells",
-        );
-    }
-    if case.tank.is_some() && cli.with.is_some() && theirs.is_none() {
-        return fail(
-            "ofgpu-vof does not know vof.tank, so it cannot read this case. Give it a case of its own for the same tank, on a mesh whose \
-             cells the wall cuts, with -accurateCase <file> (ofgpu-generate-mesh -cutcell makes such a mesh), or use -fine, which shows \
-             how far the answer depends on the cells",
-        );
+    if cli.with.is_some() {
+        comparable(&case, theirs.is_some())?;
     }
     let until = cli.until.unwrap_or(case.end_time);
     let run = |cells: [usize; 3], name: &str, title: [&'static str; 2]| -> Result<Side> {
@@ -255,7 +264,7 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
     Ok(r.whole())
 }
 
-fn parse_case(bytes: &[u8]) -> Result<Value> {
+pub(crate) fn parse_case(bytes: &[u8]) -> Result<Value> {
     serde_json::from_str(&strip_jsonc(&String::from_utf8_lossy(bytes))).map_err(|e| Error(format!("the case is not JSONC: {e}")))
 }
 
@@ -344,7 +353,7 @@ fn mesh_in_files(dir: &Path) -> Result<(usize, String)> {
     Ok((last + 1, format!("{} {}", mark(&owner), mark(&read(&at.join("points"))?))))
 }
 
-static STOP: AtomicBool = AtomicBool::new(false);
+pub(crate) static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_interrupt(_: i32) {
     STOP.store(true, Ordering::SeqCst);
 }
@@ -353,6 +362,17 @@ extern "C" {
     fn signal(which: i32, handler: usize) -> usize;
 }
 const SIGINT: i32 = 2;
+
+/// From here on Ctrl-C sets [`STOP`], once; a second one ends the program.
+pub(crate) fn listen() {
+    STOP.store(false, Ordering::SeqCst);
+    // SAFETY: the handler only stores to an atomic.
+    unsafe { signal(SIGINT, on_interrupt as extern "C" fn(i32) as usize) };
+}
+pub(crate) fn deaf() {
+    // SAFETY: 0 is the default action, SIG_DFL.
+    unsafe { signal(SIGINT, 0) };
+}
 
 /// Runs `ofgpu-vof` on the case, or takes over a finished run of the same case
 /// by the same program from the same folder.
@@ -410,9 +430,7 @@ fn accurate(cli: &Cli, renewal: Option<bool>, bytes: &[u8], solver: &Path, versi
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error(format!("{}: {e}", solver.display())))?;
-    STOP.store(false, Ordering::SeqCst);
-    // SAFETY: the handler only stores to an atomic.
-    unsafe { signal(SIGINT, on_interrupt as extern "C" fn(i32) as usize) };
+    listen();
     let clock = Instant::now();
     let (send, lines) = channel::<String>();
     let from = child.stdout.take().expect("piped");
@@ -450,8 +468,7 @@ fn accurate(cli: &Cli, renewal: Option<bool>, bytes: &[u8], solver: &Path, versi
         }
     }
     let status = child.wait().map_err(|e| Error(e.to_string()))?;
-    // SAFETY: 0 is the default action, SIG_DFL.
-    unsafe { signal(SIGINT, 0) };
+    deaf();
     side.whole = clock.elapsed().as_secs_f64();
     let complaints = complaints.join().unwrap_or_default();
     let _ = write!(log, "{complaints}").and_then(|()| log.flush());
@@ -543,7 +560,7 @@ impl Progress {
     }
 }
 
-fn clock(s: f64) -> String {
+pub(crate) fn clock(s: f64) -> String {
     match s {
         s if s < 90.0 => format!("{s:.0} s"),
         s if s < 5400.0 => format!("{:.0} min", s / 60.0),

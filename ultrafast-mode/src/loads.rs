@@ -527,17 +527,22 @@ impl Record {
         Ok(())
     }
 
+    /// The largest force and moment so far, and how the force balances over
+    /// the natural period of `liquid` m3; `None` without `vof.loads`.
+    pub fn most(&self, case: &Case, liquid: f64) -> Option<(Peak, Peak, Balance)> {
+        let w = case.still(liquid).0;
+        let window = if w > 0.0 { 2.0 * std::f64::consts::PI / w } else { f64::INFINITY };
+        self.has[0].then(|| (self.force, self.moment, balance(&self.rows, window)))
+    }
+
     /// Closes the files; the lines that a run ends with.
     pub fn finish(mut self, case: &Case, liquid: f64) -> Result<Vec<String>> {
         for w in [&mut self.forces, &mut self.pressures].into_iter().flatten() {
             w.flush().map_err(|e| Error(e.to_string()))?;
         }
         let mut out = Vec::new();
-        if self.has[0] {
-            let (f, m) = (self.force, self.moment);
+        if let Some((f, m, b)) = self.most(case, liquid) {
             out.push(format!("loads: largest force {:.4e} N at {:.4} s; largest moment {:.4e} N m at {:.4} s; by gauge pressure, against the gas's", f.value, f.t, m.value, m.t));
-            let w = case.still(liquid).0;
-            let b = balance(&self.rows, if w > 0.0 { 2.0 * std::f64::consts::PI / w } else { f64::INFINITY });
             let window = if b.window.is_finite() && b.worst.t > 0.0 {
                 format!("{:.2e} at most over a natural period of {:.4} s, the one that ends at {:.4} s; ", b.worst.value, b.window, b.worst.t)
             } else {

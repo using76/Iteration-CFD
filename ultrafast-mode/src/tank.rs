@@ -16,7 +16,8 @@
 //!     pressure from the kinetic energy of the open part of a cell
 //! No GPL-licensed source was consulted.
 
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::case::Thermal;
 use crate::{fail, Result};
@@ -69,6 +70,14 @@ pub enum Shape {
     /// A cylinder with heads that bulge by `depth`: 0 flat, the radius
     /// hemispheres. A sphere has no cylinder between its heads.
     Round { axis: usize, radius: f64, half: f64, depth: f64 },
+}
+
+/// What was worked out before in this program for the same question: the runs
+/// of a map ask the same of the same tank over and over, a fifth of a second
+/// each time. Those that ask at once wait for the one that works it out.
+fn once(asked: String, work: impl FnOnce() -> (f64, f64)) -> (f64, f64) {
+    static KNOWN: LazyLock<Mutex<HashMap<String, (f64, f64)>>> = LazyLock::new(Default::default);
+    *KNOWN.lock().unwrap_or_else(|e| e.into_inner()).entry(asked).or_insert_with(work)
 }
 
 /// A volume and what `Case::still` says of it.
@@ -309,6 +318,22 @@ impl Tank {
         points(100).map(|a| self.section(up, lo + a * (y - lo), min, max)).sum::<f64>() / 200.0 * (y - lo)
     }
 
+    /// How high `volume` m3 stands, by `rounds` halvings.
+    fn level_of(&self, up: usize, volume: f64, min: [f64; 3], max: [f64; 3], rounds: usize) -> f64 {
+        let mut level = self.span(up, min, max);
+        for _ in 0..rounds {
+            let mid = 0.5 * (level.0 + level.1);
+            if self.up_to(up, mid, min, max) < volume { level.0 = mid } else { level.1 = mid }
+        }
+        0.5 * (level.0 + level.1)
+    }
+
+    /// Where the liquid stands that fills `share` of the tank.
+    pub fn filled(&self, up: usize, share: f64, min: [f64; 3], max: [f64; 3]) -> f64 {
+        let asked = format!("filled {:?}", (&self.shape, self.centre, up, share.to_bits(), min, max));
+        once(asked, || (self.level_of(up, share * self.up_to(up, max[up], min, max), min, max, 40), 0.0)).0
+    }
+
     fn span(&self, up: usize, min: [f64; 3], max: [f64; 3]) -> (f64, f64) {
         let e = self.extent();
         ((self.centre[up] - e[up]).max(min[up]), (self.centre[up] + e[up]).min(max[up]))
@@ -317,16 +342,17 @@ impl Tank {
     /// First natural frequency (1/s, for gravity `g`) of `volume` m3 of liquid
     /// at rest and the area of its surface, m2; zeros without a free surface.
     pub fn still(&self, up: usize, volume: f64, g: f64, min: [f64; 3], max: [f64; 3], two_d: bool) -> (f64, f64) {
-        let (lo, hi) = self.span(up, min, max);
+        // the wall's temperature moves nothing here
+        let asked = format!("{:?}", (&self.shape, self.centre, &self.plates, up, volume.to_bits(), g, min, max, two_d));
+        once(asked, || self.at_rest(up, volume, g, min, max, two_d))
+    }
+
+    fn at_rest(&self, up: usize, volume: f64, g: f64, min: [f64; 3], max: [f64; 3], two_d: bool) -> (f64, f64) {
+        let (_, hi) = self.span(up, min, max);
         if !(volume > 0.0 && volume < 0.999_99 * self.up_to(up, hi, min, max)) {
             return (0.0, 0.0);
         }
-        let mut level = (lo, hi);
-        for _ in 0..30 {
-            let mid = 0.5 * (level.0 + level.1);
-            if self.up_to(up, mid, min, max) < volume { level.0 = mid } else { level.1 = mid }
-        }
-        let level = 0.5 * (level.0 + level.1);
+        let level = self.level_of(up, volume, min, max, 30);
         let area = self.section(up, level, min, max);
         ((g * self.first_mode(up, level, min, max, two_d)).sqrt(), area)
     }
