@@ -937,6 +937,8 @@ For a box-shaped tank in motion, scan the conditions with `ofgpu-ultrafast` (`ul
 
 A liquefied gas can be given by its name and pressure instead of its properties: `"vof": { "fluid": "nitrogen", "pressure": 101325, "phaseChange": { "model": "InterfaceHeat" } }`. The names are `nitrogen`, `parahydrogen`, `normalHydrogen`, `carbonDioxide`, `methane` and `oxygen`; the pressure is absolute, in Pa. A number the case states goes before the table's, and the start of the run prints where each one comes from. The range is the triple point to 0.9 of the critical temperature. For now `ofgpu-ultrafast` alone reads the name; `verify` writes the numbers out for `ofgpu-vof`. Example: `ultrafast-mode/cases/nitrogenTank.jsonc`; sources and errors: `ultrafast-mode/THEORY.md`, section 13.
 
+`ofgpu-ultrafast fluid nitrogen 101325` prints the numbers alone. In the studio's tank form you choose the fluid and its absolute pressure (bar) and see the boiling point, latent heat and densities at once; the case gets the numbers, so both programs read it.
+
 ```
 cd ultrafast-mode
 cargo build --release

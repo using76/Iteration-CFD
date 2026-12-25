@@ -874,6 +874,8 @@ error: solution diverged (NaN/Inf)
 
 액화가스는 물성을 적는 대신 이름과 압력으로 정할 수 있습니다: `"vof": { "fluid": "nitrogen", "pressure": 101325, "phaseChange": { "model": "InterfaceHeat" } }`. 이름은 `nitrogen`, `parahydrogen`, `normalHydrogen`, `carbonDioxide`, `methane`, `oxygen`이고 압력은 절대 압력(Pa)입니다. 케이스에 직접 적은 값이 먼저이며, 시작할 때 값마다 표에서 왔는지 케이스에서 왔는지 출력합니다. 삼중점부터 임계 온도의 0.9배까지만 됩니다. 지금은 `ofgpu-ultrafast`만 이 이름을 읽고, `verify`가 숫자로 풀어 `ofgpu-vof`에 넘깁니다. 예제는 `ultrafast-mode/cases/nitrogenTank.jsonc`, 출처와 오차는 `ultrafast-mode/THEORY.md` 13장에 있습니다.
 
+값만 보려면 `ofgpu-ultrafast fluid nitrogen 101325`를 실행하십시오. 스튜디오의 탱크 화면에서는 유체와 절대 압력(bar)을 고르면 끓는점, 증발열, 밀도가 바로 나오고, 케이스에는 숫자로 적혀 두 프로그램이 모두 읽습니다.
+
 ```
 cd ultrafast-mode
 cargo build --release
