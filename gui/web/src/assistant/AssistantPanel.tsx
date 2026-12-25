@@ -1,5 +1,6 @@
 import { useCallback, useState } from 'react'
-import { useT } from '../app/hooks'
+import { sessionTitle } from '@cfd/shared'
+import { useLocale, useT } from '../app/hooks'
 import { Icon } from '../components/common/Icon'
 import { useContextMenu } from '../components/common/Menu'
 import { useSessionStore } from '../state/sessionStore'
@@ -12,6 +13,7 @@ import { QuickActions } from './QuickActions'
 
 export function AssistantPanel() {
   const t = useT()
+  const locale = useLocale()
   const connection = useSessionStore((s) => s.connection)
   const llm = useSessionStore((s) => s.hello?.llm ?? null)
   const title = useSessionStore((s) => s.session?.title ?? null)
@@ -57,8 +59,8 @@ export function AssistantPanel() {
           </button>
         </div>
         <div className="assistant-sub">
-          <span className="truncate" title={title ?? ''}>
-            {title ? title : t('assistant.subtitle')}
+          <span className="truncate" title={title ? sessionTitle(locale, title) : ''}>
+            {title ? sessionTitle(locale, title) : t('assistant.subtitle')}
           </span>
           <span className={`assistant-status ${status}`} data-testid="assistant-status">
             <span className={`dot ${status === 'online' ? 'dot-ok' : status === 'demo' ? 'dot-warn' : 'dot-danger'}`} /> {statusText}

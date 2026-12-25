@@ -405,3 +405,59 @@ describe('a polymesh case (SPEC-LIT §158.10)', () => {
     expect((own.data as { summary: Record<string, unknown> }).summary).toMatchObject({ meshKind: 'cartesian', meshPath: null })
   })
 })
+
+describe('the mesh of a polymesh case is read (T18-GUI-05)', () => {
+  const RULES = [{ match: '^in$', kind: 'inlet', U: { type: 'fixedValue', value: [1, 0, 0] } }, { match: '^out$', kind: 'open' }]
+  let n = 0
+  /** The errors case_validate gives for a case with these patch rules on a mesh with these patches, but for the schema's. */
+  async function check(rules: unknown[], patches: string | null): Promise<{ dir: string; rel: string; errors: Array<{ pointer: string; message: string }> }> {
+    const id = `polymesh${n++}`
+    const rel = `cases/${id}.jsonc`
+    const json = parseJsoncText(await fsp.readFile(path.join(ws.root, 'cases/plume.jsonc'), 'utf8'), [], { allowTrailingComma: true }) as Record<string, unknown>
+    const text = JSON.stringify({ ...json, mesh: { kind: 'polymesh', path: `${id}.mesh` }, patches: rules })
+    await fsp.writeFile(path.join(ws.root, rel), text)
+    if (patches !== null) {
+      const dir = path.join(ws.root, 'cases', `${id}.mesh`, 'constant', 'polyMesh')
+      await fsp.mkdir(dir, { recursive: true })
+      await fsp.writeFile(path.join(dir, 'points'), '0()')
+      await fsp.writeFile(path.join(dir, 'boundary'), patches)
+    }
+    return { dir: `cases/${id}.mesh`, rel, errors: (await validateCaseText(text, rel, ws.root)).errors }
+  }
+  const boundary = (...list: Array<[string, string]>) => `FoamFile { version 2.0; format ascii; class polyBoundaryMesh; object boundary; }\n${list.length}\n(\n${list.map(([name, body], i) => `${name} { ${body} nFaces ${i + 4}; startFace ${10 + i}; }`).join('\n')}\n)\n`
+
+  it('a case whose rules govern every patch passes, and case_read lists the patches', async () => {
+    const r = await check(RULES, boundary(['in', 'type patch;'], ['out', 'type patch;']))
+    expect(r.errors).toEqual([])
+    const read = await runTool('case_read', { path: r.rel }, ctx())
+    expect((read.data as { summary: unknown }).summary).toMatchObject({ meshKind: 'polymesh', meshPatches: [{ name: 'in', type: 'patch', nFaces: 4 }, { name: 'out', type: 'patch', nFaces: 5 }] })
+  })
+
+  it('no polyMesh where mesh.path leads', async () => {
+    const { dir, rel, errors } = await check(RULES, null)
+    expect(errors).toEqual([{ pointer: '/mesh/path', message: `cannot find a polyMesh under '${dir}'. Tried: ${dir}/constant/polyMesh/points, ${dir}/polyMesh/points, ${dir}/points (SPEC-LIT §158.10)` }])
+    const read = await runTool('case_read', { path: rel }, ctx())
+    expect((read.data as { summary: { meshPatches: unknown; meshError: string } }).summary).toMatchObject({ meshPatches: null, meshError: expect.stringContaining('cannot find a polyMesh') })
+  })
+
+  it('a cyclic patch in the file', async () => {
+    const { dir, errors } = await check(RULES, boundary(['in', 'type patch;'], ['out', 'type cyclic; neighbourPatch in;']))
+    expect(errors).toEqual([{ pointer: '/mesh/path', message: `${dir}: patch "out" is cyclic in the file - no \`patches\` rule can say cyclic, so a cyclic polyMesh is not read (SPEC-LIT §158.10)` }])
+  })
+
+  it('a patch that a wedge rule governs', async () => {
+    const { errors } = await check([...RULES, { match: 'side.*', kind: 'wedge' }], boundary(['in', 'type patch;'], ['side1', 'type wedge;']))
+    expect(errors).toEqual([{ pointer: '/patches/2', message: 'rule "side.*" has kind "wedge" and governs polyMesh patch "side1" - a wedge rule is for mesh.wedge\'s mesh, and a polyMesh has no wedge sides to state (SPEC-LIT §158.10)' }])
+  })
+
+  it('a patch that no rule governs, unless a rule\'s pattern cannot be read here', async () => {
+    const mesh = boundary(['in', 'type patch;'], ['floor', 'type wall;'])
+    expect((await check(RULES, mesh)).errors).toEqual([{ pointer: '/patches', message: 'no rule matches boundary patch "floor" - every case should end with a catch-all, e.g. { "match": ".*", "kind": "wall" }' }])
+    expect((await check([...RULES, { match: 'floor(', kind: 'wall' }], mesh)).errors).toEqual([])
+  })
+
+  it('the words are the solver\'s own', async () => {
+    const rs = (await fsp.readFile(path.join(REPO_ROOT, 'rust/src/io/case_json.rs'), 'utf8') + (await fsp.readFile(path.join(REPO_ROOT, 'rust/src/io/polymesh.rs'), 'utf8'))).replace(/\\\r?\n\s*/g, '').replace(/\\"/g, '"')
+    for (const words of ['is cyclic in the file - no `patches` rule can say cyclic, so a cyclic polyMesh is not read', 'has kind "wedge" and governs polyMesh patch', '- a wedge rule is for mesh.wedge\'s mesh, and a polyMesh has no wedge sides to state', 'no rule matches boundary patch "{name}" - every case should end with a catch-all, e.g. {{ "match": ".*", "kind": "wall" }}', 'cannot find a polyMesh under']) expect(rs).toContain(words)
+  })
+})

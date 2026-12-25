@@ -1,64 +1,38 @@
 // Field dropdown (with component sub-choice), tool buttons, representation
-import type { ReactElement } from 'react'
 // presets and the settings gear.
+import type { ReactElement } from 'react'
 import { t, type FieldComponent, type FieldInfo, type Locale } from '@cfd/shared'
 import type { ViewerTool } from '../controller/model'
 import { IconPan, IconRotate, IconSection, IconSelect, IconSettings, IconZoom } from './icons'
 
 export type RepresentationPreset = 'surface' | 'surfaceEdges' | 'surfaceStreamlines' | 'wireframe' | 'slice' | 'iso' | 'outline' | 'points'
 
-export const REPRESENTATION_PRESETS: { key: RepresentationPreset; label: string }[] = [
-  { key: 'surface', label: 'Surface' },
-  { key: 'surfaceEdges', label: 'Surface + Edges' },
-  { key: 'surfaceStreamlines', label: 'Surface + Streamlines' },
-  { key: 'wireframe', label: 'Wireframe' },
-  { key: 'slice', label: 'Slice' },
-  { key: 'iso', label: 'Iso-surface' },
-  { key: 'outline', label: 'Outline' },
-  { key: 'points', label: 'Points' },
-]
+export const REPRESENTATION_PRESETS: readonly RepresentationPreset[] = ['surface', 'surfaceEdges', 'surfaceStreamlines', 'wireframe', 'slice', 'iso', 'outline', 'points']
 
-const FIELD_LABELS: Record<string, string> = {
-  U: 'Velocity',
-  p: 'Pressure',
-  p_rgh: 'Pressure (p_rgh)',
-  T: 'Temperature',
-  k: 'Turbulent kinetic energy',
-  epsilon: 'Dissipation rate',
-  omega: 'Specific dissipation',
-  nut: 'Turbulent viscosity',
-  nuTilda: 'nuTilda',
-  rho: 'Density',
-  alpha: 'Phase fraction',
-}
-
-const COMPONENTS: { c: FieldComponent; label: string }[] = [
-  { c: 'magnitude', label: 'Magnitude' },
-  { c: 'x', label: 'X' },
-  { c: 'y', label: 'Y' },
-  { c: 'z', label: 'Z' },
-]
+const NAMED_FIELDS = ['U', 'p', 'p_rgh', 'T', 'k', 'epsilon', 'omega', 'nut', 'rho', 'alpha'] as const
+const COMPONENTS: FieldComponent[] = ['magnitude', 'x', 'y', 'z']
 
 export function fieldOptionValue(name: string, component: FieldComponent | null): string {
   return `${name}|${component ?? ''}`
 }
 
-export function fieldOptions(fields: FieldInfo[]): { value: string; label: string }[] {
+export function fieldOptions(locale: Locale, fields: FieldInfo[]): { value: string; label: string }[] {
   const out: { value: string; label: string }[] = []
   for (const f of fields) {
-    const base = FIELD_LABELS[f.name] ?? f.name
-    if (f.components === 3) for (const { c, label } of COMPONENTS) out.push({ value: fieldOptionValue(f.name, c), label: `${base} ${label}` })
-    else out.push({ value: fieldOptionValue(f.name, null), label: base === f.name ? base : `${base} (${f.name})` })
+    const named = NAMED_FIELDS.find((n) => n === f.name)
+    const base = named ? t(locale, `viewer.field.${named}`) : f.name
+    if (f.components === 3) for (const c of COMPONENTS) out.push({ value: fieldOptionValue(f.name, c), label: `${base} ${c === 'magnitude' ? t(locale, 'viewer.magnitude') : c.toUpperCase()}` })
+    else out.push({ value: fieldOptionValue(f.name, null), label: base === f.name || base.endsWith(`(${f.name})`) ? base : `${base} (${f.name})` })
   }
   return out
 }
 
-const TOOLS: { tool: ViewerTool; title: string; Icon: (p: { size?: number }) => ReactElement }[] = [
-  { tool: 'select', title: 'Select / probe', Icon: IconSelect },
-  { tool: 'pan', title: 'Pan', Icon: IconPan },
-  { tool: 'rotate', title: 'Rotate', Icon: IconRotate },
-  { tool: 'zoom', title: 'Zoom', Icon: IconZoom },
-  { tool: 'section', title: 'Section (clip box)', Icon: IconSection },
+const TOOLS: { tool: ViewerTool; Icon: (p: { size?: number }) => ReactElement }[] = [
+  { tool: 'select', Icon: IconSelect },
+  { tool: 'pan', Icon: IconPan },
+  { tool: 'rotate', Icon: IconRotate },
+  { tool: 'zoom', Icon: IconZoom },
+  { tool: 'section', Icon: IconSection },
 ]
 
 export interface ToolbarProps {
@@ -76,7 +50,7 @@ export interface ToolbarProps {
 }
 
 export function Toolbar(p: ToolbarProps) {
-  const options = fieldOptions(p.fields)
+  const options = fieldOptions(p.locale, p.fields)
   return (
     <div className="v3d-toolbar" data-testid="viewer-toolbar">
       <select
@@ -98,8 +72,8 @@ export function Toolbar(p: ToolbarProps) {
       </select>
       <div className="spacer" />
       <div className="v3d-tools" role="toolbar">
-        {TOOLS.map(({ tool, title, Icon }) => (
-          <button key={tool} className={p.tool === tool ? 'active' : ''} title={title} onClick={() => p.onTool(tool)} data-tool={tool}>
+        {TOOLS.map(({ tool, Icon }) => (
+          <button key={tool} className={p.tool === tool ? 'active' : ''} title={t(p.locale, `viewer.tool.${tool}`)} onClick={() => p.onTool(tool)} data-tool={tool}>
             <Icon size={16} />
           </button>
         ))}
@@ -107,8 +81,8 @@ export function Toolbar(p: ToolbarProps) {
       <div className="spacer" />
       <select className="v3d-select rep" title={t(p.locale, 'viewer.representation')} value={p.representation} disabled={p.disabled} onChange={(e) => p.onRepresentation(e.target.value as RepresentationPreset)}>
         {REPRESENTATION_PRESETS.map((r) => (
-          <option key={r.key} value={r.key}>
-            {r.label}
+          <option key={r} value={r}>
+            {t(p.locale, `viewer.rep.${r}`)}
           </option>
         ))}
       </select>

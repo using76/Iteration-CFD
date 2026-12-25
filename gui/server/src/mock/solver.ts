@@ -7,9 +7,10 @@ import path from 'node:path'
 import { parse as parseJsoncText } from 'jsonc-parser'
 import { driversFor, getModel, isJsonCase, jsonCaseOutputDir, type CaseFormat } from '@cfd/shared'
 import { cartesianToPolyMesh, type CartesianGrid, type CartesianSpec } from '../formats/cartesian.js'
-import { extractCartesianSpec, readCaseJsonc } from '../formats/casejsonc.js'
+import { extractCartesianSpec, parseJsonc, readCaseJsonc } from '../formats/casejsonc.js'
 import { formatTimeName } from '../formats/foam.js'
 import { detectLattice, readPolyMesh, type PolyMesh } from '../formats/polymesh.js'
+import { polymeshPathOf } from '../tools/polymeshCase.js'
 import { writePvd, type PvdEntry } from '../formats/pvd.js'
 import { writeVtuFromPolyMesh, writeVtuPoints } from '../formats/vtu.js'
 import type { MockArgs } from './args.js'
@@ -57,6 +58,7 @@ const DEFAULT_MODEL: Record<string, string> = {
   'ofgpu-lowmach': 'kEpsilon',
   'ofgpu-datacentre': 'kEpsilon',
   'ofgpu-cht': 'laminar',
+  'ofgpu-compressible': 'laminar',
   'ofgpu-ultrafast': 'laminar',
   'ofgpu-ultrafast-verify': 'laminar',
 }
@@ -121,6 +123,30 @@ function specFromGrid(grid: CartesianGrid, patches: PatchDesc[]): CartesianSpec 
     cyclic: [],
     patchTypes: Object.fromEntries(patches.map((p) => [p.name, p.type])),
   }
+}
+
+/** The mesh of a mesh.kind "polymesh" case, from the case file's folder; null for every other case, and where it cannot be read. */
+async function polymeshOf(text: string, caseAbs: string): Promise<PolyMesh | null> {
+  const meshPath = polymeshPathOf(parseJsonc(text).json)
+  if (meshPath === null) return null
+  for (const sub of ['constant/polyMesh', 'polyMesh', '.']) {
+    try {
+      return await readPolyMesh(path.join(path.resolve(path.dirname(caseAbs), meshPath), sub))
+    } catch {
+      // the next of the solver's three places
+    }
+  }
+  return null
+}
+
+function pointBounds(m: PolyMesh): { min: [number, number, number]; max: [number, number, number] } {
+  const min: [number, number, number] = [Infinity, Infinity, Infinity]
+  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity]
+  for (let i = 0; i < m.points.length; i++) {
+    min[i % 3] = Math.min(min[i % 3], m.points[i])
+    max[i % 3] = Math.max(max[i % 3], m.points[i])
+  }
+  return { min, max }
 }
 
 const DEFAULT_PATCHES: PatchDesc[] = [
@@ -232,13 +258,25 @@ async function loadCase(binary: string, casePath: string, env: SolverEnv): Promi
       name = fb.name
       output = fb.output
     }
-    const grid = spec ? gridFor(spec) : uniformGrid([0, 0, 0], [2, 1, 1], [40, 20, 20])
-    const patches = spec ? boxPatches(spec) : DEFAULT_PATCHES
+    let grid = spec ? gridFor(spec) : uniformGrid([0, 0, 0], [2, 1, 1], [40, 20, 20])
+    let patches = spec ? boxPatches(spec) : DEFAULT_PATCHES
+    // mesh.kind "polymesh": the box of the mesh's own points, and its own patches.
+    let polyMesh: PolyMesh | null = null
+    const poly = await polymeshOf(text, caseAbs)
+    if (poly) {
+      const b = pointBounds(poly)
+      const lattice = detectLattice(poly)
+      grid = lattice ?? uniformGrid(b.min, b.max, [40, 20, 20])
+      polyMesh = lattice ? poly : null
+      spec = null
+      patches = poly.boundary.map((p) => ({ name: p.name, type: p.type }))
+    }
     return {
       ...base,
       name: name ?? path.basename(casePath, path.extname(casePath)),
       grid,
       spec: spec ?? specFromGrid(grid, patches),
+      polyMesh,
       patches,
       model: model ?? DEFAULT_MODEL[binary] ?? 'kEpsilon',
       run,
@@ -312,6 +350,8 @@ function fieldSet(names: string[], f: AnalyticFields): FieldWrite[] {
         return { name, data: f.nuTilda, components: 1 }
       case 'T':
         return { name, data: f.T, components: 1 }
+      case 'Mach':
+        return { name, data: Float32Array.from({ length: f.p.length }, (_, i) => Math.hypot(f.U[3 * i], f.U[3 * i + 1], f.U[3 * i + 2]) / 340), components: 1 }
       case 'alpha.water':
         return { name, data: f.alpha, components: 1 }
       default:
@@ -529,6 +569,8 @@ function resultFields(binary: string, model: string): string[] {
       return ['nuTilda', 'nut']
     case 'ofgpu-vof':
       return ['U', 'p_rgh', 'alpha.water']
+    case 'ofgpu-compressible':
+      return ['U', 'p', 'T', 'Mach']
     default:
       return ['U', 'p', 'T', 'k', model.startsWith('kOmega') ? 'omega' : 'epsilon', 'nut']
   }
@@ -558,6 +600,10 @@ function steadyLine(
     case 'ofgpu-sa': {
       const nt = r(it, 0.6)
       return { text: `${it7}  nuTilda res ${sci(nt)} (${n(it)})  max dnuTilda/nuTilda ${sci(change)}`, worst: nt }
+    }
+    case 'ofgpu-compressible': {
+      const [u, p, h] = [r(it, 0.5), r(it, 0.8), r(it, 0.6)]
+      return { text: `step ${it} outer 1 (final): Ux ${sci(u)} Uy ${sci(u / 2)} Uz ${sci(u / 3)} p ${sci(p)} h0 ${sci(h)} mass ${sci(1e-9)} M_max 0.8000 M_mean 0.4000`, worst: Math.max(u, p, h) }
     }
     case 'ofgpu-plume': {
       const e = r(it, 0.8)

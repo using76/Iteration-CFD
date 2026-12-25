@@ -2,8 +2,8 @@
 // No GPL-licensed source was consulted.
 // docs/17 STU-13 gates of point location on a polyMesh: on the mixed unit cube every one of
 // 10,000 random interior points lands in the cell a brute-force half-space oracle names,
-// points outside the cube are MISSes, and a warped or non-convex cell answers labelled
-// 'nearest-centre'.
+// points outside the cube are MISSes, and a warped or non-convex cell is tested by its tetrahedra
+// (T18-GUI-09): 'nearest-centre' is left for a point in no cell.
 import { describe, expect, it } from 'vitest'
 import { MIX_CELLS, buildMesh, mixedCube, newell, type V3 } from './fixtures/mixedCube.js'
 import { buildCellLocator, locatePoint } from './pointLocate.js'
@@ -73,15 +73,19 @@ function warpedHex(top: V3): PolyMesh {
 }
 
 /** One cell with planar faces that is not convex: the L of (0,0) (2,0) (2,1) (1,1) (1,2) (0,2) extruded over z in [0, 1]. */
-function lPrism(): PolyMesh {
-  const ring: Array<[number, number]> = [[0, 0], [2, 0], [2, 1], [1, 1], [1, 2], [0, 2]]
+const lPrism = (): PolyMesh => prism([[0, 0], [2, 0], [2, 1], [1, 1], [1, 2], [0, 2]])
+
+/** One cell: a counter-clockwise ring extruded over z in [0, 1]. */
+function prism(ring: Array<[number, number]>): PolyMesh {
+  const n = ring.length
+  const index = ring.map((_, i) => i)
   const pts: V3[] = [...ring.map(([x, y]): V3 => [x, y, 0]), ...ring.map(([x, y]): V3 => [x, y, 1])]
-  const faces: number[][] = [[0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 11]]
+  const faces: number[][] = [index, index.map((i) => i + n)]
   const dirs: V3[] = [[0, 0, -1], [0, 0, 1]]
-  for (let k = 0; k < 6; k++) {
+  for (let k = 0; k < n; k++) {
     const a = ring[k]
-    const b = ring[(k + 1) % 6]
-    faces.push([k, (k + 1) % 6, 6 + ((k + 1) % 6), 6 + k])
+    const b = ring[(k + 1) % n]
+    faces.push([k, (k + 1) % n, n + ((k + 1) % n), n + k])
     // The outward normal of the edge a -> b of a counter-clockwise ring is (dy, -dx).
     dirs.push([b[1] - a[1], -(b[0] - a[0]), 0])
   }
@@ -160,11 +164,13 @@ describe('point location with many buckets', () => {
   })
 })
 
-describe('warped and non-convex cells answer labelled nearest-centre', () => {
-  it('a hex with a lifted corner is not convex; a point in it is labelled nearest-centre', () => {
+describe('warped and non-convex cells', () => {
+  it('a hex with a lifted corner is not convex; a point in it is found, one over it is not', () => {
     const loc = buildCellLocator(warpedHex([1, 1, 1.2]))
     expect([...loc.convex]).toEqual([0])
-    expect(locatePoint(loc, [0.5, 0.5, 0.5])).toMatchObject({ cell: 0, method: 'nearest-centre' })
+    expect(locatePoint(loc, [0.5, 0.5, 0.5])).toMatchObject({ cell: 0, method: 'contains' })
+    expect(locatePoint(loc, [0.95, 0.95, 1.15])).toMatchObject({ cell: 0, method: 'contains' })
+    expect(locatePoint(loc, [0.2, 0.2, 1.1])).toMatchObject({ cell: 0, method: 'nearest-centre' })
     expect(locatePoint(loc, [0.5, 0.5, 1.3])).toBeNull()
     // The same cell with the corner in place is a convex cube.
     const flat = buildCellLocator(warpedHex([1, 1, 1]))
@@ -172,12 +178,35 @@ describe('warped and non-convex cells answer labelled nearest-centre', () => {
     expect(locatePoint(flat, [0.5, 0.5, 0.5])).toMatchObject({ cell: 0, method: 'contains' })
   })
 
-  it('an L prism has planar faces but is not convex: inside it, and in its notch, the answer says nearest-centre', () => {
+  it('an L prism has planar faces but is not convex: inside for its three quarters, outside in its notch', () => {
     const loc = buildCellLocator(lPrism())
     expect([...loc.convex]).toEqual([0])
-    expect(locatePoint(loc, [0.5, 0.5, 0.5])).toMatchObject({ cell: 0, method: 'nearest-centre' })
-    // The notch is outside the cell but inside its box: no exact test exists, so the label carries the doubt.
+    const r = rng(9)
+    for (let i = 0; i < 2_000; i++) {
+      const x: V3 = [2 * r(), 2 * r(), r()]
+      expect(locatePoint(loc, x)?.method, String(x)).toBe(x[0] > 1 && x[1] > 1 ? 'nearest-centre' : 'contains')
+    }
     expect(locatePoint(loc, [1.5, 1.5, 0.5])).toMatchObject({ cell: 0, method: 'nearest-centre' })
     expect(locatePoint(loc, [2.5, 0.5, 0.5])).toBeNull()
+  })
+
+  it('a U prism, which its centre does not see whole, is counted right too', () => {
+    const loc = buildCellLocator(prism([[0, 0], [3, 0], [3, 3], [2, 3], [2, 1], [1, 1], [1, 3], [0, 3]]))
+    const r = rng(11)
+    for (let i = 0; i < 2_000; i++) {
+      const x: V3 = [3 * r(), 3 * r(), r()]
+      expect(locatePoint(loc, x)?.method, String(x)).toBe(x[0] > 1 && x[0] < 2 && x[1] > 1 ? 'nearest-centre' : 'contains')
+    }
+  })
+
+  it('a hex whose top is split into four faces with the middle point pulled in, as snapping leaves it, is found; far from the origin too', () => {
+    for (const far of [0, 4e5]) {
+      const pts = ([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0], [0, 0, 1], [0.5, 0, 1], [1, 0, 1], [1, 0.5, 1], [1, 1, 1], [0.5, 1, 1], [0, 1, 1], [0, 0.5, 1], [0.5, 0.5, 0.8]] as V3[]).map(([x, y, z]): V3 => [x + far, y, z])
+      const loc = buildCellLocator(buildMesh(pts, [[[0, 3, 2, 1], [4, 5, 12, 11], [5, 6, 7, 12], [12, 7, 8, 9], [11, 12, 9, 10], [0, 1, 6, 5, 4], [1, 2, 8, 7, 6], [2, 3, 10, 9, 8], [3, 0, 4, 11, 10]]]))
+      expect([...loc.convex]).toEqual([0])
+      expect(locatePoint(loc, [far + 0.5, 0.5, 0.75])).toMatchObject({ cell: 0, method: 'contains' })
+      expect(locatePoint(loc, [far + 0.05, 0.05, 0.95])).toMatchObject({ cell: 0, method: 'contains' })
+      expect(locatePoint(loc, [far + 0.5, 0.5, 0.9])).toMatchObject({ cell: 0, method: 'nearest-centre' })
+    }
   })
 })

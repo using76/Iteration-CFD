@@ -22,6 +22,7 @@ import {
   type ViewerResult,
   type ViewerState,
 } from '@cfd/shared'
+import { defaultFieldOf } from '@cfd/shared'
 import { DatasetLoader, LoadError, scopedKey, type LoadedDataset, type LoaderOptions } from '../data/DatasetLoader'
 import type { DatasetTransport } from '../data/transport'
 import { colormapTable, effectiveRange, type ColorTable } from '../gpu/colormaps'
@@ -66,9 +67,9 @@ export interface ProbeHit {
   /** Cell centre when known; see centerFor(). */
   center: [number, number, number] | null
   /**
-   * How a world point found the cell, when the server located it (docs/17 STU-13): 'contains' when a
-   * convex cell holds the point exactly, 'nearest-centre' when only warped or non-convex cells could
-   * and the nearest centre among them answers. Absent for a pixel pick or a lattice lookup.
+   * How a world point found the cell, when the server located it (docs/17 STU-13): 'contains' when the
+   * cell holds the point, 'nearest-centre' when no cell does and the nearest centre of a warped or
+   * non-convex cell whose box holds it answers. Absent for a pixel pick or a lattice lookup.
    */
   located?: 'contains' | 'nearest-centre'
 }
@@ -382,7 +383,7 @@ export class ViewerController {
       this.streams.clear()
       this.timeIndex = this.resolveTime(cmd.timeIndex ?? 'last')
       this.display.patches = this.defaultPatches()
-      const wanted = cmd.field ?? 'U'
+      const wanted = cmd.field ?? defaultFieldOf(ds.manifest.fields.map((f) => f.name))
       const info = this.findField(wanted) ?? ds.manifest.fields[0] ?? null
       this.field = info ? selectionFor(info) : null
       const fallbackNote =

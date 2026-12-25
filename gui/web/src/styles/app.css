@@ -212,7 +212,7 @@ a { color: var(--accent); }
 .run-row.active { background: var(--accent-soft); }
 .run-row-head { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); font-weight: 600; }
 .run-row-meta { display: flex; gap: 10px; font-size: var(--fs-xs); color: var(--fg-muted); font-family: var(--font-mono); }
-.run-row-actions { display: flex; gap: 4px; }
+.run-row-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 .par-report { padding-top: 4px; font-size: var(--fs-xs); cursor: default; }
 .par-report-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-weight: 600; }
 .par-report-meta { color: var(--fg-muted); font-family: var(--font-mono); }

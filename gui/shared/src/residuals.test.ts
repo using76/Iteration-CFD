@@ -306,3 +306,27 @@ describe('vof with more than one outer pass (vof.rs, SPEC-LIT 20.11)', () => {
     expect(out[0]).toMatchObject({ kind: 'residual', rec: { iter: 12, fields: { p_rgh: 1.2e-3, continuity: 3.4e-9 } } })
   })
 })
+
+describe('compressible (rust/src/compressible/mod.rs OuterReport::line)', () => {
+  // Captured from cases/compressibleTube.jsonc -iters 40.
+  const LOG = `step 1 outer 1 (final): Ux 1.000e0 Uy 1.000e0 Uz 1.000e0 p 1.000e0 h0 1.000e0 mass 2.271e-17 M_max 0.1440 M_mean 0.1440
+step 10 outer 1 (final): Ux 4.103e-2 Uy 6.003e-2 Uz 6.847e-2 p 3.233e-2 h0 1.007e-1 mass 4.879e-17 M_max 0.1440 M_mean 0.1438
+step 40 outer 1 (final): Ux 1.181e-2 Uy 1.490e-2 Uz 1.882e-2 p 1.109e-2 h0 1.825e-2 mass 5.834e-17 M_max 0.1440 M_mean 0.1431
+    final state written at 0.0004 to cases\\compressibleTube_jsonc
+ofgpu-compressible: 40 steps in 0.58 s`
+
+  it('keeps the Mach numbers apart from the residuals', () => {
+    const out = LOG.split('\n').flatMap((l) => classifyLine(l, 'compressible'))
+    expect(out.map((o) => o.kind)).toEqual(['residual', 'metric', 'residual', 'metric', 'residual', 'metric', 'written'])
+    expect(out[2]).toMatchObject({ rec: { iter: 10, fields: { Ux: 4.103e-2, Uy: 6.003e-2, Uz: 6.847e-2, U: 6.847e-2, p: 3.233e-2, h0: 0.1007, continuity: 4.879e-17 } } })
+    expect(out[3]).toMatchObject({ rec: { iter: 10, metrics: { M_max: 0.144, M_mean: 0.1438 } } })
+    expect(out[6]).toEqual({ kind: 'written', dir: 'cases\\compressibleTube_jsonc' })
+  })
+
+  it('takes the model, the clipped cells and the end of a steady run', () => {
+    const out = classifyLine('step 7 outer 2: Ux 1.000e-1 Uy NaN Uz 1.000e-1 p 1.000e0 h0 1.000e0 mass 1.000e-9 M_max 2.0000 M_mean 1.5000 nuTilda 3.000e-4 BOUNDS 12 (T 12, p_abs 0, rho 0)', 'compressible')
+    expect(out[0]).toMatchObject({ rec: { iter: 7, fields: { nuTilda: 3e-4, U: NaN } } })
+    expect(out[1]).toMatchObject({ rec: { metrics: { M_max: 2, M_mean: 1.5, clippedCells: 12 } } })
+    expect(classifyLine('ofgpu-compressible: 350 iterations, residualControl met in 1.20 s', 'compressible')).toEqual([{ kind: 'converged', message: 'residualControl met' }])
+  })
+})

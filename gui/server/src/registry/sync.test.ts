@@ -404,6 +404,13 @@ describe('models and drivers <-> the solver\'s registries', () => {
     for (const m of MODELS) expect([m.name, [...m.drivers].sort()]).toEqual([m.name, BINARIES.filter((b) => b.kind === 'solver' && b.builds.includes(m.name)).map((b) => b.name).sort()])
   })
 
+  it('a default field of the viewer is one that its driver writes and no other driver names', () => {
+    const src = (b: { source: string }) => fs.readFileSync(path.join(REPO_ROOT, 'rust', b.source), 'utf8')
+    const solvers = BINARIES.filter((b) => b.kind === 'solver' && !b.root)
+    for (const b of solvers.filter((x) => x.defaultField)) expect(solvers.filter((x) => src(x).includes(`"${b.defaultField}"`)).map((x) => x.name)).toEqual([b.name])
+    expect(BINARIES.filter((b) => b.defaultField).map((b) => [b.name, b.defaultField])).toEqual([['ofgpu-compressible', 'Mach']])
+  })
+
   it('G8 GAMG is offered, for the drivers whose pressure solve takes it', () => {
     expect(PICK_LISTS.linearSolvers).toContain('GAMG')
     expect(PICK_LISTS.preconditioners).toContain('GAMG')

@@ -113,4 +113,43 @@ describe('streamlines on a polyhedral polyMesh (SPEC-LIT 148.3)', () => {
     expect(t.refusedSeeds).toEqual([0])
     expect([...t.offsets]).toEqual([0, 0])
   })
+
+  /** Boxes [x0, x1] x [y0, y1] x [0, 1] as cells, points shared by position unless a box has its own `skin`. */
+  const boxes = (list: Array<[number, number, number, number, number?]>) => {
+    const pts: V3[] = []
+    const at = new Map<string, number>()
+    const id = (x: number, y: number, z: number, skin: number): number => {
+      const k = [x, y, z, skin].join()
+      if (!at.has(k)) at.set(k, pts.push([x, y, z]) - 1)
+      return at.get(k)!
+    }
+    const cells = list.map(([x0, x1, y0, y1, skin = 0]) => {
+      const v = [[x0, y0, 0], [x1, y0, 0], [x1, y1, 0], [x0, y1, 0], [x0, y0, 1], [x1, y0, 1], [x1, y1, 1], [x0, y1, 1]].map(([x, y, z]) => id(x, y, z, skin))
+      return [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]].map((f) => f.map((i) => v[i]))
+    })
+    return buildMesh(pts, cells)
+  }
+  const along = (mesh: ReturnType<typeof boxes>, seed: number[], step: number) => {
+    const U = new Float64Array(3 * mesh.nCells)
+    for (let c = 0; c < mesh.nCells; c++) U[3 * c] = 1
+    const r = polyStreamlines(buildStreamMesh(mesh), U, seed, { direction: 'forward', step })
+    return { ends: r.ends, last: r.points[r.points.length - 3] }
+  }
+  const uChannel = (gap: number) => boxes([[0, 1, 0, 1], [1, 1 + gap, 0, 1], [1 + gap, 2 + gap, 0, 1], [0, 1, 1, 2], [1 + gap, 2 + gap, 1, 2]])
+
+  it('a line across the mouth of a U goes on in the other arm when the gap is under a step, and ends at a wider one (T18-GUI-09)', () => {
+    // From 0.8 the step ends at 1.1, in the gap: the point one step beyond the wall is in the other arm.
+    const over = along(uChannel(0.2), [0.5, 1.5, 0.5], 0.3)
+    expect(over.ends).toMatchObject({ boundary: 1, lost: 0 })
+    expect(over.last).toBeCloseTo(2.2, 9)
+    const wide = along(uChannel(0.5), [0.5, 1.5, 0.5], 0.3)
+    expect(wide.ends).toMatchObject({ boundary: 1, lost: 0 })
+    expect(wide.last).toBeCloseTo(1, 9)
+  })
+
+  it('a line ends at a plate without thickness, with the mesh on both of its sides', () => {
+    const plate = along(boxes([[0, 1, 0, 1, 1], [1, 2, 0, 1, 2]]), [0.5, 0.5, 0.5], 0.3)
+    expect(plate.ends).toMatchObject({ boundary: 1 })
+    expect(plate.last).toBeCloseTo(1, 9)
+  })
 })

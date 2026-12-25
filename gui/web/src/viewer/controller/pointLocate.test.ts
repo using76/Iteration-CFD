@@ -26,7 +26,7 @@ vi.mock('../../api/rest', () => ({ api: { geometrySave: vi.fn(), geometryEdit: v
 const POLY_PATH = 'cases/warped-sphere'
 const BOUNDS = { min: [-1, -1, -1] as [number, number, number], max: [1, 1, 1] as [number, number, number] }
 
-/** A server that locates in [-1, 1]^3: x >= 0 is convex cell 2, x < 0 the nearest centre of warped cell 5, outside a miss. */
+/** A server that locates in [-1, 1]^3: x >= 0 is cell 2, x < 0 in no cell but nearest to the centre of cell 5, outside a miss. */
 class LocateTransport implements DatasetTransport {
   readonly calls: Array<[number, number, number]> = []
   fail: string | null = null
@@ -162,9 +162,9 @@ describe('probe {point} on a polyMesh with no lattice', () => {
     const base = { kind: 'cell' as const, id: 5, center: [-0.25, 0.5, 0.75] as [number, number, number], value: 1.5, field: 'U', patch: null }
     const near = renderToStaticMarkup(InspectorView({ locale: 'en', selection: { ...base, located: 'nearest-centre' } }))
     expect(near).toContain('data-testid="inspector-located"')
-    expect(near).toContain('nearest centre (warped or non-convex cell)')
+    expect(near).toContain('in no cell (the one with the nearest centre)')
     const exact = renderToStaticMarkup(InspectorView({ locale: 'en', selection: { ...base, located: 'contains' } }))
-    expect(exact).toContain('in the cell (convex, exact)')
+    expect(exact).toContain('in the cell')
     expect(renderToStaticMarkup(InspectorView({ locale: 'en', selection: base }))).not.toContain('inspector-located')
   })
 })

@@ -87,11 +87,11 @@ function namedItems(json: Json, mesh: Json | null): Json[] {
   return out
 }
 
-/** The solver's patch test (io/case_json.rs resolve_patch_rule): an unanchored regex match; a pattern JS refuses matches nothing. */
+/** The solver's patch test (io/regex.rs is_match): the pattern matches the whole name; one JS refuses matches nothing. */
 function ruleMatches(rule: unknown, name: string): boolean {
   if (!isObj(rule) || typeof rule.match !== 'string') return false
   try {
-    return new RegExp(rule.match).test(name)
+    return new RegExp(`^(?:${rule.match})$`).test(name)
   } catch {
     return false
   }

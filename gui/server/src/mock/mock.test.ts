@@ -7,7 +7,9 @@ import { parseMockArgs, UsageError } from './args.js'
 import { g, sci } from './format.js'
 import { presetSpec, faceCount, foamPatchesFor, bcContext } from './mesh.js'
 import { analyticFields, uniformGrid } from './fields.js'
-import { readVtuInfo } from '../formats/vtu.js'
+import { buildMesh, type V3 } from '../formats/fixtures/mixedCube.js'
+import { writePolyMesh } from '../formats/polymesh.js'
+import { readVtuArray, readVtuInfo } from '../formats/vtu.js'
 import { makeRegionCase } from '../datasets/fixtures/makeCase.js'
 import { runMockSolver, type SolverIo } from './solver.js'
 
@@ -208,6 +210,33 @@ describe('demo ofgpu-ultrafast (GUI-02)', () => {
       expect(verify.events.at(-1)).toEqual({ kind: 'written', dir: path.join(root, 'tank_verify') })
       expect(await fs.readFile(path.join(root, 'tank_verify', 'verify.md'), 'utf8')).toMatch(/no verdict/)
       expect((await run('ofgpu-ultrafast-verify', [])).code).toBe(1)
+    } finally {
+      await fs.rm(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('demo runs on a polyMesh and with a gas (T18-GUI-05, 08)', () => {
+  it('a mesh.kind "polymesh" case runs in the box of its mesh, and the gas solver prints the lines its style reads', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'mock-pm-'))
+    try {
+      const pts: V3[] = [[3, 0, 0], [5, 0, 0], [5, 0.5, 0], [3, 0.5, 0], [3, 0, 7], [5, 0, 7], [5, 0.5, 8], [3, 0.5, 7]]
+      await writePolyMesh(path.join(root, 'a.mesh', 'constant', 'polyMesh'), buildMesh(pts, [[[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]]]))
+      await fs.writeFile(path.join(root, 'a.jsonc'), JSON.stringify({ name: 'a', mesh: { kind: 'polymesh', path: 'a.mesh' }, run: { endTime: 40, deltaT: 1 }, patches: [{ match: '.*', kind: 'wall' }] }))
+      const lines: string[] = []
+      const io: SolverIo = { out: (l) => lines.push(l), err: (l) => lines.push(l) }
+      expect(await runMockSolver(parseMockArgs('ofgpu-compressible', [path.join(root, 'a.jsonc'), '-output', 'foam,vtu']), io, { speed: 1000, fail: false, workspace: null })).toBe(0)
+      const vtk = path.join(root, 'a_jsonc', 'VTK')
+      const info = await readVtuInfo(path.join(vtk, (await fs.readdir(vtk)).find((f) => f.endsWith('.vtu'))!))
+      const xyz = Array.from((await readVtuArray(info, 'Points', 'Points')) as Float64Array)
+      const axis = (a: number) => xyz.filter((_, i) => i % 3 === a)
+      // The file's faces are proxies that stick out a little past the box.
+      const box = [0, 1, 2].map((a) => axis(a).reduce(([lo, hi], v) => [Math.min(lo, v), Math.max(hi, v)], [Infinity, -Infinity]))
+      ;[[3, 5], [0, 0.5], [0, 8]].forEach((want, a) => want.forEach((v, k) => expect(Math.abs(box[a][k] - v), `axis ${a}`).toBeLessThan(0.1)))
+      const parsed = lines.flatMap((l) => classifyLine(l, 'compressible'))
+      expect(parsed.filter((p) => p.kind === 'metric').length).toBeGreaterThan(1)
+      expect(parsed.filter((p) => p.kind === 'residual').length).toBeGreaterThan(1)
+      expect(await fs.readdir(path.join(root, 'a_jsonc', '40'))).toContain('Mach')
     } finally {
       await fs.rm(root, { recursive: true, force: true })
     }

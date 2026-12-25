@@ -4,7 +4,8 @@
 // reconstructed at the mesh points as in §148.2, interpolated linearly in the tetrahedra
 // (centroid, face centre, one face edge) of §148.6, and integrated by classical RK4 in arc length.
 // The tracer walks from tetrahedron to tetrahedron along each straight segment, crossing polyMesh
-// faces into the neighbour cell, and a line ends where its segment leaves through a boundary face.
+// faces into the neighbour cell, and a line ends where its segment leaves through a boundary face,
+// unless it is back in the mesh within one step (a chord over a concave edge or a narrow gap).
 import { buildCellLocator, type CellLocator } from './pointLocate.js'
 import { buildIsoMesh, reconstructPointValues, type IsoMesh } from './polyiso.js'
 import type { PolyMesh } from './polymesh.js'
@@ -310,9 +311,28 @@ class Tracer {
 
   /**
    * Walks the segment p -> x from tet t, which holds p (148.10). Returns the tet holding x, or the
-   * point where the segment leaves the domain through a boundary face, or 'lost'.
+   * point where the segment leaves the domain through a boundary face. Where the walk itself fails
+   * (a tetrahedron without volume) the tet that holds x is looked up; 'lost' when there is none.
    */
   walk(t: Tet, p: ArrayLike<number>, x: ArrayLike<number>): { inside: true; tet: Tet } | { inside: false; tet: Tet; exit: Float64Array } | 'lost' {
+    const w = this.walkTets(t, p, x)
+    if (w !== 'lost') return w
+    const tet = this.locate([x[0], x[1], x[2]])
+    return tet ? { inside: true, tet } : 'lost'
+  }
+
+  /**
+   * The tet that holds x, for a segment that left the mesh at `exit` on its way to x; null when x is
+   * outside, or when the mesh goes on right behind the face: that face is a plate without thickness,
+   * and no line passes it.
+   */
+  reenter(exit: ArrayLike<number>, x: ArrayLike<number>): Tet | null {
+    const at = (s: number): [number, number, number] => [exit[0] + s * (x[0] - exit[0]), exit[1] + s * (x[1] - exit[1]), exit[2] + s * (x[2] - exit[2])]
+    const tet = this.locate(at(1))
+    return tet && !this.locate(at(1e-6)) ? tet : null
+  }
+
+  private walkTets(t: Tet, p: ArrayLike<number>, x: ArrayLike<number>): { inside: true; tet: Tet } | { inside: false; tet: Tet; exit: Float64Array } | 'lost' {
     const { lp, lx } = this
     let cur = t
     let entry = -1
@@ -436,8 +456,8 @@ function trace(tracer: Tracer, seedTet: Tet, seed: readonly [number, number, num
     for (let i = 0; i < 3; i++) y[i] = p[i] + c * k[i]
     const w = tracer.walk(tet, p, y)
     if (w === 'lost') return 'lost'
-    if (!w.inside) return 'out'
-    return dir(w.tet, y, into)
+    const t = w.inside ? w.tet : tracer.reenter(w.exit, y)
+    return t ? dir(t, y, into) : 'out'
   }
   const speed0 = dir(tet, p, k1)
   out.push(p[0], p[1], p[2], speed0 < 0 ? Math.max(0, tracer.velocity(tet, p, u)) : speed0)
@@ -485,13 +505,25 @@ function trace(tracer: Tracer, seedTet: Tet, seed: readonly [number, number, num
       ends.lost++
       return out
     }
-    const q = w.inside ? target : w.exit
-    const sq = tracer.velocity(w.tet, q, u)
+    let q = w.inside ? target : w.exit
+    let next: Tet | null = w.inside ? w.tet : null
+    if (!w.inside) {
+      // Back in the mesh at the step's end, or one step beyond the face it left through?
+      const d = Math.hypot(target[0] - p[0], target[1] - p[1], target[2] - p[2])
+      const beyond = Float64Array.from(w.exit, (v, i) => v + (h / d) * (target[i] - p[i]))
+      for (const x of [target, beyond]) {
+        next = tracer.reenter(w.exit, x)
+        if (!next) continue
+        q = x
+        break
+      }
+    }
+    const sq = tracer.velocity(next ?? w.tet, q, u)
     out.push(q[0], q[1], q[2], sq < 0 ? 0 : sq)
     length += Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2])
     p.set(q)
-    tet = w.tet
-    if (!w.inside) {
+    tet = next ?? w.tet
+    if (!next) {
       ends.boundary++
       return out
     }

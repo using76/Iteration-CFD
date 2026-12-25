@@ -138,9 +138,8 @@ export interface ViewerNote {
 
 /**
  * The cell of a polyMesh that holds a point (docs/17 STU-13). `cell` null: no cell does (outside
- * the mesh, or in a hole). `method` 'contains': a convex cell with planar faces, tested exactly by
- * its faces' half-spaces. 'nearest-centre': only warped or non-convex cells' boxes hold the point,
- * and the one with the nearest centre answers, labelled so.
+ * the mesh, or in a hole). `method` 'contains': the point lies in the cell. 'nearest-centre': it lies in
+ * no cell, but in the box of a warped or non-convex one, and the nearest centre answers, labelled so.
  */
 export interface PointLocateInfo {
   point: [number, number, number]

@@ -3,15 +3,16 @@
 // docs/17 STU-13: the dataset service locates a world point in a polyMesh's cells in its worker
 // pool. On the sphere-in-box lattice (456 convex hexes) every point lands in the hex whose centre
 // is within half a cell on each axis, and a point in the sphere's hole is a miss. On the warped
-// sphere-in-box (no lattice, no convex cell) every answer is labelled 'nearest-centre' and names
-// the nearest centre among the cells whose box holds the point.
+// sphere-in-box (no lattice, no convex cell) the cell is the one whose surface surrounds the point
+// (its solid angle, counted here apart from the program's tetrahedra); 'nearest-centre' is left for
+// a point that no cell surrounds (T18-GUI-09).
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { loadConfig } from '../../config.js'
 import { buildCellLocator } from '../../formats/pointLocate.js'
-import { polyMeshCellCenters, readPolyMesh, type PolyMesh } from '../../formats/polymesh.js'
+import { faceGeometry, polyMeshCellCenters, readPolyMesh, type PolyMesh } from '../../formats/polymesh.js'
 import { makeSphereInBox } from '../fixtures/makeSphereInBox.js'
 import { createDatasetService, type DatasetServiceHandle } from '../service.js'
 
@@ -111,29 +112,45 @@ describe('the dataset service locates a point in a polyMesh', () => {
     expect((await service.locate(latticeId, [1.5, 0, 0])).cell).toBeNull()
   })
 
-  test('warped: every answer is labelled nearest-centre and names the nearest centre among the boxes holding the point', async () => {
-    const centres = polyMeshCellCenters(warpedMesh)
+  test('warped: a point is in the cell whose surface surrounds it, and only one in no cell gets the nearest centre', async () => {
     const box = cellBoxes(warpedMesh)
-    const r = rng(29)
-    let labelled = 0
-    for (let n = 0; n < 300; n++) {
-      const x: V3 = [2 * r() - 1, 2 * r() - 1, 2 * r() - 1]
-      let want: number | null = null
-      let best = Infinity
-      for (let c = 0; c < warpedMesh.nCells; c++) {
-        if (![0, 1, 2].every((a) => x[a] >= box[6 * c + a] && x[a] <= box[6 * c + 3 + a])) continue
-        const d = (centres[3 * c] - x[0]) ** 2 + (centres[3 * c + 1] - x[1]) ** 2 + (centres[3 * c + 2] - x[2]) ** 2
-        if (d < best) {
-          best = d
-          want = c
+    const { points, faceOffsets, faceIndices } = warpedMesh
+    const g = new Float64Array(6)
+    // The solid angle of cell c's surface seen from x, over 4 pi, each face as the triangles about its centroid.
+    const turns = (c: number, x: V3): number => {
+      let omega = 0
+      for (let f = 0; f < warpedMesh.nFaces; f++) {
+        const sign = warpedMesh.owner[f] === c ? 1 : f < warpedMesh.nInternalFaces && warpedMesh.neighbour[f] === c ? -1 : 0
+        if (sign === 0) continue
+        faceGeometry(warpedMesh, f, g, 0)
+        const n = faceOffsets[f + 1] - faceOffsets[f]
+        const at = (i: number): V3 => [0, 1, 2].map((a) => points[3 * faceIndices[faceOffsets[f] + (i % n)] + a] - x[a]) as V3
+        const p = [0, 1, 2].map((a) => g[a] - x[a]) as V3
+        const dot = (u: V3, v: V3) => u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+        for (let i = 0; i < n; i++) {
+          const [q, r] = [at(i), at(i + 1)]
+          const [lp, lq, lr] = [Math.hypot(...p), Math.hypot(...q), Math.hypot(...r)]
+          const det = p[0] * (q[1] * r[2] - q[2] * r[1]) + p[1] * (q[2] * r[0] - q[0] * r[2]) + p[2] * (q[0] * r[1] - q[1] * r[0])
+          omega += sign * 2 * Math.atan2(det, lp * lq * lr + dot(p, q) * lr + dot(p, r) * lq + dot(q, r) * lp)
         }
       }
-      const got = await service.locate(warpedId, x)
-      expect(got.cell).toBe(want)
-      expect(got.method).toBe(want === null ? null : 'nearest-centre')
-      if (want !== null) labelled++
+      return Math.round(omega / (4 * Math.PI))
     }
-    expect(labelled).toBeGreaterThan(250)
+    const r = rng(29)
+    let inside = 0
+    for (let n = 0; n < 300; n++) {
+      const x: V3 = [2 * r() - 1, 2 * r() - 1, 2 * r() - 1]
+      const near = Array.from({ length: warpedMesh.nCells }, (_, c) => c).filter((c) => [0, 1, 2].every((a) => x[a] >= box[6 * c + a] && x[a] <= box[6 * c + 3 + a]))
+      const want = near.find((c) => turns(c, x) === 1)
+      const got = await service.locate(warpedId, x)
+      if (want === undefined) {
+        expect(got.method).toBe(near.length ? 'nearest-centre' : null)
+        continue
+      }
+      inside++
+      expect(got).toMatchObject({ cell: want, method: 'contains' })
+    }
+    expect(inside).toBeGreaterThan(200)
     expect((await service.locate(warpedId, [0.01, 0.02, 0.03])).cell).toBeNull()
   })
 

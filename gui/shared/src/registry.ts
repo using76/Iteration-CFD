@@ -50,7 +50,7 @@ export interface BinarySpec {
   accepts: CaseFormat[]
   /** Turbulence models this driver can construct. */
   builds: string[]
-  residualStyle: 'kEpsilon' | 'kOmega' | 'sa' | 'plume' | 'buoyant' | 'lowmach' | 'vof' | 'ultrafast' | 'datacentre' | 'generic' | 'cht' | 'none'
+  residualStyle: 'kEpsilon' | 'kOmega' | 'sa' | 'plume' | 'buoyant' | 'lowmach' | 'vof' | 'ultrafast' | 'datacentre' | 'compressible' | 'generic' | 'cht' | 'none'
   /** `json` is set only where the driver writes a JSON document of its own; absent means it writes none. */
   writes: { formats: OutputFormat[]; restart: boolean; csv: boolean; json?: boolean }
   longRunning: boolean
@@ -90,6 +90,8 @@ export interface BinarySpec {
   caseBlock?: string
   /** Models it builds only in a case that holds the named block (ofgpu-compressible: kOmegaSST beside `dust`, SPEC-LIT §158.6). */
   buildsWith?: Record<string, string[]>
+  /** The field its results are coloured by when they are opened (absent: the velocity). It has to be one that no other driver writes. */
+  defaultField?: string
   /** The pressure equation it takes GAMG on, in a case's `solvers` (absent: it refuses GAMG or cannot be asked for it). */
   gamg?: 'p' | 'p_rgh'
   /** The Cargo package folder, from the repository root, when it is not rust/. Its target/release is searched for the program. */
@@ -508,7 +510,8 @@ export const BINARIES: BinarySpec[] = [
     accepts: ['jsonc', 'foamDir'],
     builds: ['laminar', 'SpalartAllmaras'],
     buildsWith: { dust: ['kOmegaSST'] },
-    residualStyle: 'generic',
+    residualStyle: 'compressible',
+    defaultField: 'Mach',
     writes: { formats: ['foam', 'vtu', 'nvdb', 'vdb', 'usda'], restart: false, csv: false },
     longRunning: true,
     gpu: true,
@@ -1032,6 +1035,11 @@ export function driversFor(model: string | null, format: CaseFormat, compressibl
     out.push(b.name)
   }
   return out
+}
+
+/** The field a result opens coloured by when none is asked for: its driver's own (`defaultField`), known by the field being there; else U. */
+export function defaultFieldOf(fields: readonly string[]): string {
+  return BINARIES.find((b) => b.defaultField !== undefined && fields.includes(b.defaultField))?.defaultField ?? 'U'
 }
 
 /** The top-level blocks a parsed JSONC case holds (null counts as absent). */

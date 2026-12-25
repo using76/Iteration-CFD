@@ -1,9 +1,10 @@
 // The whole "3D Viewer" tab: toolbar, canvas, legend, overlays.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { t, type CameraPreset, type ColormapName, type FieldComponent, type ViewerCommand, type ViewerState, type ViewId } from '@cfd/shared'
-import { demoDatasetPath, getViewerController, type ViewerOverlayInfo } from '../api/viewerApi'
+import { t, type CameraPreset, type ColormapName, type FieldComponent, type RunInfo, type ViewerCommand, type ViewerState, type ViewId } from '@cfd/shared'
+import { demoDatasetPath, getViewerController } from '../api/viewerApi'
 import { fieldTitle, type ViewerController } from '../controller/ViewerController'
 import type { LayerEntry, ViewerTool } from '../controller/model'
+import { runOfDataset } from '../datasetRun'
 import { assertLittleEndian } from '../data/DatasetLoader'
 import { selectionOfProbe, useUiStore } from '../../state/uiStore'
 import { ThreeSceneView } from '../engine/ThreeSceneView'
@@ -18,9 +19,9 @@ import { Toolbar, fieldOptionValue, type RepresentationPreset } from './Toolbar'
 import './viewer.css'
 
 export interface Viewer3DProps {
-  overlay: ViewerOverlayInfo | null
+  /** Every run known, so that the results on the screen can be named with their own. */
+  runs: Record<string, RunInfo>
   locale: 'ko' | 'en'
-  onOpenResiduals?: () => void
   /** Which viewport half this instance drives; 'A' is the original singleton. */
   view?: ViewId
 }
@@ -35,7 +36,7 @@ function isErrorMessage(m: string | null): boolean {
   return !!m && /^(NO_[A-Z_]+|LOAD_FAILED|INVALID|INTERNAL|TIMEOUT|NOT_A_VECTOR_FIELD): /.test(m)
 }
 
-export function Viewer3D({ overlay, locale, view: viewId = 'A' }: Viewer3DProps) {
+export function Viewer3D({ runs, locale, view: viewId = 'A' }: Viewer3DProps) {
   const controller = useMemo(() => getViewerController(viewId), [viewId])
   const state = useViewerState(controller)
   const showAxes = useUiStore((s) => s.showAxes)
@@ -103,7 +104,7 @@ export function Viewer3D({ overlay, locale, view: viewId = 'A' }: Viewer3DProps)
   }, [controller])
 
   // Overlay text is shared with screenshots.
-  const lines = useMemo(() => overlayLines(locale, overlay, manifest), [locale, overlay, manifest])
+  const lines = useMemo(() => overlayLines(locale, manifest, manifest && runOfDataset(runs, manifest.path)), [locale, runs, manifest])
   useEffect(() => {
     controller.setOverlayTextProvider(() => lines.map(([k, v]) => `${k}: ${v}`))
   }, [controller, lines])
@@ -155,7 +156,7 @@ export function Viewer3D({ overlay, locale, view: viewId = 'A' }: Viewer3DProps)
       return
     }
     const value = hit.value === null ? '' : ` ${controller.field ? fieldTitle(controller.field) : ''} = ${Number(hit.value.toPrecision(4))}`
-    setTip({ x: e.clientX - rect.left, y: e.clientY - rect.top, text: `cell ${hit.cell}${value}` })
+    setTip({ x: e.clientX - rect.left, y: e.clientY - rect.top, text: `${t(locale, 'viewer.cells')} ${hit.cell}${value}` })
   }
 
   const screenshot = async () => {
@@ -206,8 +207,8 @@ export function Viewer3D({ overlay, locale, view: viewId = 'A' }: Viewer3DProps)
         <OverlayInfo lines={lines} />
         {legend && showColorBars && <Legend legend={legend} />}
         {manifest && <DomainCard locale={locale} manifest={manifest} projection={state.camera.projection} hiddenPatches={state.patches?.hidden ?? []} onToggleProjection={() => void run({ type: 'setCamera', preset: null, position: null, target: null, projection: state.camera.projection === 'perspective' ? 'orthographic' : 'perspective' })} />}
-        {manifest && manifest.times.length > 1 && state.time && <TimeScrubber times={manifest.times} index={state.time.index} onChange={(i) => void run({ type: 'setTime', index: i })} />}
-        <LayerPanel layers={layers} onToggle={(id, v) => controller.setLayerVisible(id, v)} onRemove={(id) => void run({ type: 'remove', id })} clip={clipUi} onClipChange={applyClip} />
+        {manifest && manifest.times.length > 1 && state.time && <TimeScrubber locale={locale} times={manifest.times} index={state.time.index} onChange={(i) => void run({ type: 'setTime', index: i })} />}
+        <LayerPanel locale={locale} layers={layers} onToggle={(id, v) => controller.setLayerVisible(id, v)} onRemove={(id) => void run({ type: 'remove', id })} clip={clipUi} onClipChange={applyClip} />
         {tip && (
           <div className="v3d-tip" style={{ left: tip.x, top: tip.y }}>
             {tip.text}
@@ -225,6 +226,7 @@ export function Viewer3D({ overlay, locale, view: viewId = 'A' }: Viewer3DProps)
         )}
         {settingsOpen && (
           <SettingsPopover
+            locale={locale}
             display={controller.display}
             field={controller.field}
             range={state.range}

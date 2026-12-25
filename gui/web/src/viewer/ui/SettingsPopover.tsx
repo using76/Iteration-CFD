@@ -1,9 +1,10 @@
 // Gear popover: colormap, range lock, log, shading, quality, opacity,
 // slice interpolation, projection, camera presets, screenshot.
-import { ColormapNameSchema, type CameraPreset, type ColormapName } from '@cfd/shared'
+import { ColormapNameSchema, t, type CameraPreset, type ColormapName, type Locale } from '@cfd/shared'
 import type { DisplaySettings, FieldSelection, QualityLevel, Shading } from '../controller/model'
 
 export interface SettingsProps {
+  locale: Locale
   display: DisplaySettings
   field: FieldSelection | null
   range: [number, number] | null
@@ -35,12 +36,13 @@ function Seg<T extends string>({ value, options, onChange }: { value: T; options
 }
 
 export function SettingsPopover(p: SettingsProps) {
+  const w = (key: 'colormap' | 'range' | 'auto' | 'global' | 'lock' | 'log' | 'shading' | 'pbr' | 'flat' | 'quality' | 'low' | 'medium' | 'high' | 'opacity' | 'smooth' | 'projection' | 'iso' | 'fit' | 'screenshot') => t(p.locale, `viewer.set.${key}`)
   const rangeMode = p.field?.rangeMode ?? 'auto'
   const lock = p.field?.lockedRange ?? p.range ?? [0, 1]
   return (
     <div className="v3d-settings" data-testid="viewer-settings" onMouseDown={(e) => e.stopPropagation()}>
       <div className="row">
-        <label>Colormap</label>
+        <label>{w('colormap')}</label>
         <select value={p.display.colormap} onChange={(e) => p.onColormap(e.target.value as ColormapName)}>
           {ColormapNameSchema.options.map((n) => (
             <option key={n} value={n}>
@@ -50,8 +52,8 @@ export function SettingsPopover(p: SettingsProps) {
         </select>
       </div>
       <div className="row">
-        <label>Range</label>
-        <Seg value={rangeMode} options={[{ v: 'auto', label: 'Auto' }, { v: 'global', label: 'Global' }, { v: 'locked', label: 'Lock' }]} onChange={(m) => p.onRange(m === 'locked' ? [lock[0], lock[1]] : m)} />
+        <label>{w('range')}</label>
+        <Seg value={rangeMode} options={[{ v: 'auto', label: w('auto') }, { v: 'global', label: w('global') }, { v: 'locked', label: w('lock') }]} onChange={(m) => p.onRange(m === 'locked' ? [lock[0], lock[1]] : m)} />
       </div>
       {rangeMode === 'locked' && (
         <div className="row">
@@ -61,40 +63,40 @@ export function SettingsPopover(p: SettingsProps) {
         </div>
       )}
       <div className="row">
-        <label>Log scale</label>
+        <label>{w('log')}</label>
         <input type="checkbox" checked={p.field?.log ?? false} onChange={(e) => p.onLog(e.target.checked)} disabled={!p.field} />
       </div>
       <div className="row">
-        <label>Shading</label>
-        <Seg value={p.display.shading} options={[{ v: 'pbr', label: 'PBR' }, { v: 'flat', label: 'Flat' }]} onChange={p.onShading} />
+        <label>{w('shading')}</label>
+        <Seg value={p.display.shading} options={[{ v: 'pbr', label: w('pbr') }, { v: 'flat', label: w('flat') }]} onChange={p.onShading} />
       </div>
       <div className="row">
-        <label>Quality</label>
-        <Seg value={p.display.quality} options={[{ v: 'low', label: 'Low' }, { v: 'medium', label: 'Med' }, { v: 'high', label: 'High' }]} onChange={p.onQuality} />
+        <label>{w('quality')}</label>
+        <Seg value={p.display.quality} options={[{ v: 'low', label: w('low') }, { v: 'medium', label: w('medium') }, { v: 'high', label: w('high') }]} onChange={p.onQuality} />
       </div>
       <div className="row">
-        <label>Opacity</label>
+        <label>{w('opacity')}</label>
         <input type="range" min={0.05} max={1} step={0.05} value={p.display.opacity} onChange={(e) => p.onOpacity(Number(e.target.value))} />
       </div>
       <div className="row">
-        <label>Smooth slices</label>
+        <label>{w('smooth')}</label>
         <input type="checkbox" checked={p.display.interpolate} onChange={(e) => p.onInterpolate(e.target.checked)} />
       </div>
       <hr />
       <div className="row">
-        <label>Projection</label>
-        <Seg value={p.projection} options={[{ v: 'perspective', label: 'Perspective' }, { v: 'orthographic', label: 'Ortho' }]} onChange={p.onProjection} />
+        <label>{w('projection')}</label>
+        <Seg value={p.projection} options={[{ v: 'perspective', label: t(p.locale, 'viewer.perspective') }, { v: 'orthographic', label: t(p.locale, 'viewer.orthographic') }]} onChange={p.onProjection} />
       </div>
       <div className="presets">
         {PRESETS.map((c) => (
           <button key={c} onClick={() => p.onPreset(c)}>
-            {c}
+            {c === 'iso' || c === 'fit' ? w(c) : c}
           </button>
         ))}
       </div>
       <hr />
       <button className="wide" onClick={p.onScreenshot}>
-        Screenshot (PNG)
+        {w('screenshot')}
       </button>
     </div>
   )

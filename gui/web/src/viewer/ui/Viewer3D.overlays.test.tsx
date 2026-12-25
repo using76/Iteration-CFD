@@ -70,7 +70,7 @@ const { controller } = vi.hoisted(() => {
 vi.mock('../api/viewerApi', () => ({ getViewerController: () => controller, demoDatasetPath: () => null }))
 vi.mock('../engine/ThreeSceneView', () => ({ ThreeSceneView: { create: vi.fn() } }))
 
-const render = (): string => renderToStaticMarkup(<Viewer3D overlay={null} locale="en" />)
+const render = (): string => renderToStaticMarkup(<Viewer3D runs={{}} locale="en" />)
 
 describe('Viewer3D overlays (STU-02)', () => {
   beforeEach(() => {

@@ -23,7 +23,7 @@
 .v3d-card.pointer { pointer-events: auto; }
 .v3d-overlay { top: 12px; left: 14px; font-size: var(--fs-md); background: transparent; border: none; box-shadow: none; padding: 0; text-shadow: 0 0 6px var(--bg-panel), 0 0 2px var(--bg-panel); }
 .v3d-overlay .k { color: var(--fg-muted); }
-.v3d-domain { right: 14px; bottom: 14px; }
+.v3d-domain { right: 14px; bottom: 14px; max-width: max(200px, calc(50% - 188px)); }
 .v3d-domain .toggle { pointer-events: auto; cursor: pointer; color: var(--accent); }
 .v3d-badge { position: absolute; top: 10px; right: 12px; font-size: var(--fs-xs); padding: 2px 8px; border-radius: 999px; background: var(--bg-overlay); border: 1px solid var(--border); color: var(--fg-muted); letter-spacing: .02em; }
 .v3d-badge.gpu { color: var(--success); border-color: var(--success); }

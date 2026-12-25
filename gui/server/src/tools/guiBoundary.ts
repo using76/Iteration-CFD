@@ -7,8 +7,8 @@
 // never reaches the window.
 //
 // A case's `patches[]` is an ORDERED rule list, first match wins, and the
-// solver matches `match` as an unanchored regex (rust/src/io/case_json.rs
-// resolve_patch_rule). A patch whose rule is its own (`match` is its name)
+// solver matches `match` against the whole patch name (rust/src/io/regex.rs
+// is_match). A patch whose rule is its own (`match` is its name)
 // has that rule edited key by key; any other patch gets a rule of its own,
 // inserted just before the rule that governs it today and copied from it, so
 // no other patch changes the rule it resolves to.
@@ -24,8 +24,9 @@ import { describeBcType, getModel, IMPLEMENTED_BC_TYPES, isJsonCase, PATCH_FIELD
 import { parseJsonc } from '../formats/casejsonc.js'
 import { parseBoundaryText } from '../formats/polymesh.js'
 import { caseEdit, isToolResult, previewCaseEdit, type CaseEdit, type CaseEditInput } from './case.js'
-import { fail, okResult, type ToolContext, type ToolResult } from './context.js'
+import { errorMessage, fail, okResult, type ToolContext, type ToolResult } from './context.js'
 import { resolveTool } from './paths.js'
+import { polymeshPathOf, readCaseBoundary, ruleMatches } from './polymeshCase.js'
 import { refuseCaseEdit } from './writeGuards.js'
 
 type SetPatchCmd = Extract<UiCommand, { type: 'set_patch' }>
@@ -96,16 +97,6 @@ function sameJson(a: unknown, b: unknown): boolean {
 
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-/** The solver's test: an unanchored regex match; a pattern JS refuses matches nothing here. */
-function ruleMatches(rule: unknown, name: string): boolean {
-  if (!isObj(rule) || typeof rule.match !== 'string') return false
-  try {
-    return new RegExp(rule.match).test(name)
-  } catch {
-    return false
-  }
 }
 
 /** The set_patch command stands in for case_edit; null for every other command. */
@@ -212,11 +203,11 @@ function refusal(code: string, message: string, extra: Json = {}): { refusal: To
   return { refusal: { ...r, data: { ...(r.data as Json), ...extra } } }
 }
 
-/** Why the Boundary editor cannot open this case (SPEC-LIT §158.10): its patches are
- *  the polyMesh's at mesh.path, which a .jsonc alone does not carry. Null otherwise. Pure. */
-export function polymeshRefusal(json: unknown, relPath: string): string | null {
+/** Why set_patch cannot edit this case (SPEC-LIT §158.10): its patches are the polyMesh's
+ *  at mesh.path, which a .jsonc alone does not carry. Null otherwise. Pure. */
+function polymeshRefusal(json: unknown, relPath: string): string | null {
   if (!(isObj(json) && isObj(json.mesh) && json.mesh.kind === 'polymesh')) return null
-  return `${relPath} is a polymesh case (mesh.kind "polymesh"): its patches are the polyMesh's at mesh.path, which the Boundary editor does not read; edit its patches[] rules with case_edit`
+  return `${relPath} is a polymesh case (mesh.kind "polymesh"): its patches are the polyMesh's at mesh.path, which the Boundary editor lists read-only; edit its patches[] rules with case_edit`
 }
 
 export interface SetPatchPlan {
@@ -357,9 +348,7 @@ export function planSetPatch(cmd: SetPatchCmd, text: string, relPath: string): S
     const shadowedBy = governing >= 0 && governing < own ? String((rules![governing] as Json).match) : null
     return { input: { path: relPath, edits, dryRun: false }, rule: own, inserted: false, shadowedBy }
   }
-  const esc = escapeRegex(name)
-  const bare = names.filter((n) => n !== name).some((n) => new RegExp(esc).test(n)) ? `^${esc}$` : esc
-  const rule: Json = { match: bare }
+  const rule: Json = { match: escapeRegex(name) }
   for (const k of RULE_KEYS) if (t[k] !== undefined) rule[k] = t[k]
   if (!rules) return { input: { path: relPath, edits: [{ pointer: '/patches', op: 'set', valueJson: JSON.stringify([rule]) }], dryRun: false }, rule: 0, inserted: true, shadowedBy: null }
   const at = governing >= 0 ? governing : rules.length
@@ -479,7 +468,7 @@ function orderFields(names: Iterable<string>): string[] {
 }
 
 /** A .jsonc case's Boundary editor table: every patch name, the rule that governs it (first match wins), its kind, preset and conditions, and the presets set_patch accepts for it.
- *  When the case is meshed, `meshed` is its polyMesh boundary: each patch gets its face count, and a mesh patch the case does not name is listed after them with no presets (set_patch would refuse it NO_PATCH). Pure. */
+ *  When the case is meshed, `meshed` is its polyMesh boundary: each patch gets its face count, and a mesh patch the case does not name is listed after them with no presets (set_patch would refuse it NO_PATCH). A polymesh case names none and is not editable. Pure. */
 export function boundaryTable(json: unknown, relPath: string, meshed: { dir: string; patches: Array<{ name: string; nFaces: number }> } | null = null): BoundaryTable {
   const obj: Json = isObj(json) ? json : {}
   const mesh: Json = isObj(obj.mesh) ? obj.mesh : {}
@@ -500,7 +489,7 @@ export function boundaryTable(json: unknown, relPath: string, meshed: { dir: str
   const used = new Set<string>(['U', 'p'])
   if (isObj(obj.initial) && obj.initial.T != null) used.add('T')
   for (const r of patches) for (const f of Object.keys(r.fields)) used.add(f)
-  return { path: relPath, format: 'jsonc', editable: true, meshDir: meshed?.dir ?? null, fields: orderFields(used), patches, conditionTypes: jsoncConditionTypes() }
+  return { path: relPath, format: 'jsonc', editable: mesh.kind !== 'polymesh', meshDir: meshed?.dir ?? null, fields: orderFields(used), patches, conditionTypes: jsoncConditionTypes() }
 }
 
 type FoamEntry = { key: string; quoted: boolean; body: string }
@@ -635,8 +624,15 @@ export async function readBoundaryTable(casePath: string, ctx: ToolContext): Pro
   if (!isJsonCase(rel)) return fail('NOT_A_CASE', `${rel} is neither a .jsonc case nor a case directory`)
   const { json, errors } = parseJsonc(await fsp.readFile(abs, 'utf8'))
   if (errors.length || !isObj(json)) return fail('INVALID', `${rel} does not parse as JSONC (${errors[0]?.message ?? 'not an object'})`)
-  const meshKind = polymeshRefusal(json, rel)
-  if (meshKind !== null) return fail('MESH_KIND', meshKind)
+  // The patches of a polymesh case are those of the mesh it reads.
+  const meshPath = polymeshPathOf(json)
+  if (meshPath !== null) {
+    try {
+      return okResult(boundaryTable(json, rel, await readCaseBoundary(meshPath, rel, ctx.workspaceRoot)))
+    } catch (err) {
+      return fail('NO_MESH', `${rel}, mesh.path: ${errorMessage(err)}`)
+    }
+  }
   // Meshed: the polyMesh the case's mesh is written into (datasets.discover resolves a JSONC case to it).
   let meshed: { dir: string; patches: Array<{ name: string; nFaces: number }> } | null = null
   try {

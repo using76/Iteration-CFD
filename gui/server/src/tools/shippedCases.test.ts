@@ -52,8 +52,11 @@ describe('the shipped cases and the studio\'s check', () => {
     }
     it(f, async () => {
       const report = await validateCaseText(text, `cases/${f}`, REPO_ROOT)
-      expect(report.errors).toEqual([])
       const json = parse(text, [], { allowTrailingComma: true }) as Record<string, unknown>
+      // A case on a polyMesh is shipped without its mesh, and is refused for that alone until the mesh is made.
+      const mesh = json.mesh as { kind?: string; path?: string } | undefined
+      const noMesh = mesh?.kind === 'polymesh' && !fs.existsSync(path.join(CASES, path.dirname(f), mesh.path!))
+      expect(report.errors).toEqual(noMesh ? [{ pointer: '/mesh/path', message: expect.stringContaining('cannot find a polyMesh under') }] : [])
       const want = expected(json, report.model)
       expect(report.suggestedDrivers).toEqual(expect.arrayContaining(want))
       if (want[0] !== 'ofgpu-lowmach') expect(report.suggestedDrivers).toEqual(want)

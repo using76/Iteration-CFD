@@ -351,7 +351,7 @@ export function BoundaryEditorView(p: BoundaryEditorViewProps): ReactElement {
             ×
           </button>
         </div>
-        {table && !editable ? <div className="bnd-banner muted">{t('boundary.readOnly')}</div> : null}
+        {table && !editable ? <div className="bnd-banner muted">{table.format === 'jsonc' ? t('boundary.readOnlyMesh', { dir: table.meshDir ?? '' }) : t('boundary.readOnly')}</div> : null}
         {table?.meshDir && editable ? <div className="bnd-banner muted">{t('boundary.meshed', { dir: table.meshDir })}</div> : null}
         {p.loading && !table ? (
           <div className="empty-note">{t('boundary.loading')}</div>

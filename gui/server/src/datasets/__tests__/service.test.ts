@@ -360,3 +360,16 @@ describe('a case whose cell spacing the preview cannot read', () => {
     expect(m.warnings[0].ko).toContain('y 방향의 칸 간격')
   })
 })
+
+describe('the results of a case on a polyMesh', () => {
+  test('are drawn on the mesh that the case names', async () => {
+    await fs.mkdir(path.join(workspace, 'cases', 'pm_jsonc', '1'), { recursive: true })
+    await fs.copyFile(path.join(workspace, 'foamCase', '0', 'p'), path.join(workspace, 'cases', 'pm_jsonc', '1', 'p'))
+    await fs.writeFile(path.join(workspace, 'cases', 'pm.jsonc'), JSON.stringify({ name: 'pm', mesh: { kind: 'polymesh', path: '../foamCase' }, patches: [] }))
+    const foam = await service.whenReady((await service.open('foamCase')).datasetId)
+    const m = await service.whenReady((await service.open('cases/pm_jsonc')).datasetId)
+    expect(m).toMatchObject({ source: 'polymesh', geometryFidelity: 'exact', cellCount: foam.cellCount, warnings: [] })
+    expect(m.surface.patches.map((p) => p.name)).toEqual(foam.surface.patches.map((p) => p.name))
+    expect((await service.discover('cases/pm.jsonc')).cellCount).toBe(foam.cellCount)
+  })
+})

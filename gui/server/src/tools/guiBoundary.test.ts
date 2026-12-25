@@ -11,7 +11,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import type { BetaMessage, BetaRawMessageStreamEvent } from '@anthropic-ai/sdk/resources/beta/messages/messages'
-import { IMPLEMENTED_BC_TYPES, PATCH_FIELDS, type SessionSettings, type UiCommand, type UiState } from '@cfd/shared'
+import { IMPLEMENTED_BC_TYPES, PATCH_FIELDS, type BoundaryTable, type SessionSettings, type UiCommand, type UiState } from '@cfd/shared'
 import { findNodeAtLocation, parse, parseTree } from 'jsonc-parser'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { LlmClient } from '../agent/llm.js'
@@ -210,7 +210,14 @@ describe('set_patch refusals', () => {
     expect((await runTool('gui_control', setPatch({ patch: 'floor', kind: 'symmetry' }), c)).error?.code).toBe('NO_CASE')
   })
 
-  it('a polymesh case is MESH_KIND for set_patch and for the Boundary table, and is untouched', async () => {
+  it('a rule governs the patches whose whole name its pattern matches, as in rust/src/io/regex.rs', () => {
+    const mesh = { boundaries: { xmin: 'inlet', xmax: 'inletSide', ymin: 'wallA', ymax: 'wallA', zmin: 'wallA', zmax: 'wallA' } }
+    const table = boundaryTable({ mesh, patches: [{ match: 'let', kind: 'open' }, { match: 'inlet', kind: 'inlet' }, { match: 'wall|x', kind: 'open' }, { match: '.*', kind: 'wall' }] }, 'cases/x.jsonc')
+    expect(table.patches.map((p) => [p.name, p.rule])).toEqual([['inlet', 1], ['inletSide', 3], ['wallA', 3]])
+    expect(fs.readFileSync(path.join(REPO_ROOT, 'rust/src/io/regex.rs'), 'utf8')).toContain('&mut |end| end == t.len()')
+  })
+
+  it('a polymesh case is MESH_KIND for set_patch and untouched; the Boundary table lists the patches of its mesh, read-only (T18-GUI-05)', async () => {
     const { c } = await openCopy('pm')
     const json = parse(plumeText, [], { allowTrailingComma: true }) as { mesh: unknown }
     json.mesh = { kind: 'polymesh', path: 'plume.mesh' }
@@ -224,7 +231,15 @@ describe('set_patch refusals', () => {
     expect(r.error?.message).toContain('polymesh')
     expect(r.error?.message).toContain('mesh.path')
     expect(await fsp.readFile(abs, 'utf8')).toBe(text)
-    expect((await readBoundaryTable(rel, c)).error?.code).toBe('MESH_KIND')
+    expect((await readBoundaryTable(rel, c)).error).toMatchObject({ code: 'NO_MESH', message: expect.stringContaining("cannot find a polyMesh under 'cases/plume.mesh'") })
+    const mesh = path.join(ws.root, 'cases', 'plume.mesh', 'constant', 'polyMesh')
+    await fsp.mkdir(mesh, { recursive: true })
+    await fsp.writeFile(path.join(mesh, 'points'), '0()')
+    await fsp.writeFile(path.join(mesh, 'boundary'), '2 ( inlet { type patch; nFaces 6; startFace 40; } hull { type wall; nFaces 90; startFace 46; } )')
+    const table = (await readBoundaryTable(rel, c)).data as BoundaryTable
+    expect(table).toMatchObject({ format: 'jsonc', editable: false, meshDir: 'cases/plume.mesh' })
+    expect(table.patches.map((p) => [p.name, p.nFaces, p.kind, p.match, p.presets])).toEqual([['inlet', 6, 'inlet', 'inlet', []], ['hull', 90, 'wall', '.*', []]])
+    expect(table.patches[0].fields.U).toBeDefined()
   })
 
   it("the refusals answer from gui_control's veto, before any approval card", async () => {

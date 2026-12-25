@@ -9,6 +9,18 @@ function headless() {
   return new ViewerController({ transport, createCompute: (provider) => new InlineCompute(provider), requireMount: false, loader: { pollMs: 1, sleep: async () => {} } })
 }
 
+describe('the field a result opens with', () => {
+  it('is Mach where there is one, the asked one before it, and the velocity otherwise', async () => {
+    const open = async (field: string | null, mach: boolean) => {
+      const ds = buildSyntheticChannel({ dims: [24, 12, 8] })
+      if (mach) ds.manifest.fields.find((f) => f.name === 'k')!.name = 'Mach'
+      const c = new ViewerController({ transport: new SyntheticTransport([ds]), createCompute: (provider) => new InlineCompute(provider), requireMount: false, loader: { pollMs: 1, sleep: async () => {} } })
+      return (await c.execute({ type: 'load', path: SYNTHETIC_CHANNEL_PATH, timeIndex: null, field })).state?.field
+    }
+    expect([await open(null, true), await open('p', true), await open(null, false)]).toEqual(['Mach', 'p', 'U'])
+  })
+})
+
 describe('a tank inside its block (GUI-03)', () => {
   const tank = () => {
     const ds = buildSyntheticChannel({ dims: [24, 12, 8] })

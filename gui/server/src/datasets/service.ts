@@ -5,12 +5,14 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { CutPlaneSpec, DatasetOpenResponse, DatasetProgress, DatasetSource, DatasetStage, FieldComponent, FieldTimeInfo, GeometryFidelity, IsoSurfaceInfo, IsoSurfaceSpec, PlaneCutInfo, PointLocateInfo, RegionEntry, ResultsResponse, StreamlineInfo, StreamlineSpec, ViewerDataset, ViewerNote } from '@cfd/shared'
+import { defaultFieldOf } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
 import { BOX_FACES, buildCartesianGrid, cartesianBoundarySurface, cartesianCellCenters, type CartesianGrid, type CartesianSpec } from '../formats/cartesian.js'
 import { readCaseJsonc, unreadGrading, type CaseJsoncInfo } from '../formats/casejsonc.js'
 import type { SurfaceGeometry } from '../formats/geometry.js'
 import { readOwnerHeaderNote } from '../formats/polymesh.js'
 import { discoverRegions } from '../formats/regions.js'
+import { findCasePolyMesh, polymeshPathOf } from '../tools/polymeshCase.js'
 import { listTimeDirs, parseTimeName, resolveResultRoot, type ResultRoot } from '../formats/results.js'
 import { readPvd } from '../formats/pvd.js'
 import { readVtuInfo } from '../formats/vtu.js'
@@ -171,7 +173,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       if (uneven.length) note(`${uneven.join(', ')} 방향의 칸 간격(mesh.grading)을 읽지 못해 고른 간격으로 그렸습니다. 실제 격자와 다를 수 있습니다.`, `the cell spacing the case states along ${uneven.join(', ')} (mesh.grading) could not be read: the cells are drawn evenly spaced there, which may not be the real mesh`)
       return { geometry: { source: 'cartesian', fidelity: uneven.length ? 'proxy' : 'exact', grid, cellCount, pointCount: null, cellCenters: null }, surface, warnings }
     }
-    if (caseInfo && !caseInfo.mesh) note(`${path.basename(root.caseJsoncAbs ?? '')}의 mesh는 직교 격자가 아니어서 모양을 결과 파일에서 읽었습니다.`, `${path.basename(root.caseJsoncAbs ?? '')}: mesh block is not a cartesian mesh; geometry taken from the results`)
+    if (caseInfo && !caseInfo.mesh && !(root.polyMeshDirAbs && polymeshPathOf(caseInfo.json) !== null)) note(`${path.basename(root.caseJsoncAbs ?? '')}의 mesh는 직교 격자가 아니어서 모양을 결과 파일에서 읽었습니다.`, `${path.basename(root.caseJsoncAbs ?? '')}: mesh block is not a cartesian mesh; geometry taken from the results`)
     if (root.polyMeshDirAbs) {
       const r = await pool.run({ op: 'polyMesh', dir: root.polyMeshDirAbs })
       if (r.lattice) return { geometry: { source: 'polymesh', fidelity: 'exact', grid: r.lattice, cellCount: r.nCells, pointCount: r.nPoints, cellCenters: r.cellCenters }, surface: r.surface, warnings }
@@ -298,7 +300,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       const idx = m.times.findIndex((t) => t.label === entry.root.timeDir)
       if (idx >= 0) timeIndex = idx
     }
-    const wanted = opts.preferField ?? 'U'
+    const wanted = opts.preferField ?? defaultFieldOf(m.fields.map((f) => f.name))
     const has = (name: string): boolean => m.fields.some((f) => f.name === name && f.perTime.some((p) => p.timeIndex === timeIndex))
     const field = has(wanted) ? wanted : (m.fields.find((f) => f.perTime.some((p) => p.timeIndex === timeIndex))?.name ?? null)
     return field ? { field, timeIndex } : null
@@ -536,8 +538,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
 
   async function open(relPath: string, opts: { timeIndex?: number | 'last'; preferField?: string | null; region?: string | null; viaRegion?: boolean } = {}): Promise<DatasetOpenResponse> {
     const resolved = resolveInWorkspace(config.workspaceRoot, relPath, { mustExist: true })
-    const root = await resolveResultRoot(resolved.abs)
-    const caseInfo = root.caseJsoncAbs ? await readCaseJsonc(root.caseJsoncAbs, toWorkspaceRel(config.workspaceRoot, root.caseJsoncAbs)) : null
+    const { root, caseInfo } = await rootOf(resolved.abs)
     // A multi-region root is never opened as one stitched series (two meshes
     // are not two time steps): `open {region}` picks that region, and a
     // region-less open of a root (case or directory, NOT an explicit VTU/PVD
@@ -670,6 +671,17 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
     return computeFieldStats({ field, time: manifest.times[timeIndex].label, data: f32(buf), components: info.components, component: component as StatComponent, cellCenters, region })
   }
 
+  /** A result root with its case. The mesh of a mesh.kind "polymesh" case is the one it names: its results carry none (SPEC-LIT §158.10). */
+  async function rootOf(abs: string): Promise<{ root: ResultRoot; caseInfo: CaseJsoncInfo | null }> {
+    const root = await resolveResultRoot(abs)
+    if (!root.caseJsoncAbs) return { root, caseInfo: null }
+    const caseRel = toWorkspaceRel(config.workspaceRoot, root.caseJsoncAbs)
+    const caseInfo = await readCaseJsonc(root.caseJsoncAbs, caseRel)
+    const meshPath = root.polyMeshDirAbs ? null : polymeshPathOf(caseInfo.json)
+    const found = meshPath === null ? null : await findCasePolyMesh(meshPath, caseRel, config.workspaceRoot).catch(() => null)
+    return { root: found?.abs ? { ...root, polyMeshDirAbs: found.abs, hasPolyMesh: true } : root, caseInfo }
+  }
+
   async function cellCountOf(root: ResultRoot, caseInfo: CaseJsoncInfo | null): Promise<number | null> {
     if (caseInfo?.mesh && !root.vtk.some((v) => v.kind === 'vti')) return caseInfo.mesh.cells[0] * caseInfo.mesh.cells[1] * caseInfo.mesh.cells[2]
     if (root.polyMeshDirAbs) {
@@ -692,8 +704,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
 
   async function discover(relRoot: string): Promise<ResultsResponse> {
     const resolved = resolveInWorkspace(config.workspaceRoot, relRoot, { mustExist: true })
-    const root = await resolveResultRoot(resolved.abs)
-    const caseInfo = root.caseJsoncAbs ? await readCaseJsonc(root.caseJsoncAbs, toWorkspaceRel(config.workspaceRoot, root.caseJsoncAbs)) : null
+    const { root, caseInfo } = await rootOf(resolved.abs)
     const dirs = await listTimeDirs(root.rootAbs)
     // Paths come back ABSOLUTE from the discovery; a response speaks
     // workspace-relative everywhere.

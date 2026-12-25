@@ -17,6 +17,7 @@ export type ResidualStyle =
   | 'vof'
   | 'ultrafast'
   | 'datacentre'
+  | 'compressible'
   | 'generic'
   | 'cht'
   | 'none'
@@ -189,6 +190,15 @@ const RE_ULTRAFAST = new RegExp(
 const RE_ULTRAFAST_RESULTS = /^results in (.+?)\s*$/
 const RE_ULTRAFAST_REPORT = /^report in (.+?)[\\/]verify\.md(?: and .*)?$/
 
+// ofgpu-compressible (rust/src/compressible/mod.rs OuterReport::line): the residuals each solve started from, the mass
+// left over and the Mach numbers; nuTilda with Spalart-Allmaras, BOUNDS when cells were clipped.
+const RE_COMPRESSIBLE = new RegExp(
+  String.raw`^step (\d+) outer \d+(?: \(final\))?: Ux (${NUM}) Uy (${NUM}) Uz (${NUM}) p (${NUM}) h0 (${NUM}) mass (${NUM}) M_max (${NUM}) M_mean (${NUM})(?: nuTilda (${NUM}))?(?: BOUNDS (\d+) )?`,
+)
+// "    final state written at {t} to {dir}" and "ofgpu-compressible: {n} iterations, residualControl met in {} s" (bin/compressible.rs)
+const RE_COMPRESSIBLE_WRITTEN = /^\s*final state written at \S+ to (.+?)\s*$/
+const RE_COMPRESSIBLE_MET = /^ofgpu-compressible: \d+ \w+, (residualControl met) in /
+
 // datacentre: "  iter {n:5}  fan1: Q = 0.1234 m^3/s, dp = 12.3 Pa  |  fan2: ..."
 const RE_DC_HEAD = /^\s*iter\s+(\d+)\s+(.*)$/
 const RE_DC_FAN = new RegExp(String.raw`([\w.-]+): Q = (${NUM}) m\^3/s, dp = (${NUM}) Pa`, 'g')
@@ -339,6 +349,25 @@ function parseUltrafast(line: string): ParsedLine[] {
   ]
 }
 
+function parseCompressible(line: string): ParsedLine[] {
+  const dir = line.match(RE_COMPRESSIBLE_WRITTEN)
+  if (dir) return [{ kind: 'written', dir: dir[1] }]
+  const met = line.match(RE_COMPRESSIBLE_MET)
+  if (met) return [{ kind: 'converged', message: met[1] }]
+  const m = line.match(RE_COMPRESSIBLE)
+  if (!m) return []
+  const iter = Number(m[1])
+  const [Ux, Uy, Uz] = [num(m[2]), num(m[3]), num(m[4])]
+  const fields: Record<string, number> = { Ux, Uy, Uz, U: Math.max(Ux, Uy, Uz), p: num(m[5]), h0: num(m[6]), continuity: num(m[7]) }
+  if (m[10] !== undefined) fields.nuTilda = num(m[10])
+  const metrics: Record<string, number> = { M_max: num(m[8]), M_mean: num(m[9]) }
+  if (m[11] !== undefined) metrics.clippedCells = Number(m[11])
+  return [
+    { kind: 'residual', rec: { iter, time: null, wall: null, fields, solverIters: null }, raw: line },
+    { kind: 'metric', rec: { iter, time: null, metrics }, raw: line },
+  ]
+}
+
 function parseDatacentre(line: string): ParsedLine | null {
   const m = line.match(RE_DC_HEAD)
   if (!m) return null
@@ -480,6 +509,8 @@ export class LogLineParser {
       case 'ultrafast':
         // The raw line: |U| keeps its bars.
         return parseUltrafast(line)
+      case 'compressible':
+        return parseCompressible(line)
       case 'datacentre': {
         const d = parseDatacentre(s)
         return d ? [d] : []

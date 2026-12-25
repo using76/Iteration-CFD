@@ -228,6 +228,16 @@ describe('BoundaryEditor', () => {
     expect(formatCondition(undefined)).toBe('')
   })
 
+  it('a polymesh case is read-only in its own words, in both languages (T18-GUI-05)', () => {
+    const table: BoundaryTable = { ...FOAM, path: 'cases/pm.jsonc', format: 'jsonc', meshDir: 'cases/pm.mesh' }
+    for (const [locale, words] of [['ko', '이 케이스는 격자를 cases/pm.mesh에서 읽습니다'], ['en', 'This case reads its mesh from cases/pm.mesh']] as const) {
+      const html = renderToStaticMarkup(<BoundaryEditorView {...props(table, { locale })} />)
+      expect(html).toContain(words)
+      expect(html).not.toContain('OpenFOAM')
+      expect(html).not.toMatch(/<input|<select/)
+    }
+  })
+
   it('a foam case directory is listed read-only, and a refusal shows in the status line', () => {
     const html = renderToStaticMarkup(<BoundaryEditorView {...props(FOAM)} />)
     expect(html).toContain('read-only here')
