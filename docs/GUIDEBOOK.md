@@ -872,6 +872,8 @@ error: solution diverged (NaN/Inf)
 
 흔들리는 상자형 탱크는 `ofgpu-ultrafast`(`ultrafast-mode/`)로 조건 여럿을 먼저 훑고, 고른 조건만 `ofgpu-vof`로 확인하십시오. 두 프로그램은 같은 케이스 파일을 읽습니다.
 
+액화가스는 물성을 적는 대신 이름과 압력으로 정할 수 있습니다: `"vof": { "fluid": "nitrogen", "pressure": 101325, "phaseChange": { "model": "InterfaceHeat" } }`. 이름은 `nitrogen`, `parahydrogen`, `normalHydrogen`, `carbonDioxide`, `methane`, `oxygen`이고 압력은 절대 압력(Pa)입니다. 케이스에 직접 적은 값이 먼저이며, 시작할 때 값마다 표에서 왔는지 케이스에서 왔는지 출력합니다. 삼중점부터 임계 온도의 0.9배까지만 됩니다. 지금은 `ofgpu-ultrafast`만 이 이름을 읽고, `verify`가 숫자로 풀어 `ofgpu-vof`에 넘깁니다. 예제는 `ultrafast-mode/cases/nitrogenTank.jsonc`, 출처와 오차는 `ultrafast-mode/THEORY.md` 13장에 있습니다.
+
 ```
 cd ultrafast-mode
 cargo build --release

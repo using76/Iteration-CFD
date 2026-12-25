@@ -935,6 +935,8 @@ convergence suffers, raise the non-orthogonal corrector count in `fvSolution`.
 
 For a box-shaped tank in motion, scan the conditions with `ofgpu-ultrafast` (`ultrafast-mode/`) and check the ones you pick with `ofgpu-vof`. Both read the same case file.
 
+A liquefied gas can be given by its name and pressure instead of its properties: `"vof": { "fluid": "nitrogen", "pressure": 101325, "phaseChange": { "model": "InterfaceHeat" } }`. The names are `nitrogen`, `parahydrogen`, `normalHydrogen`, `carbonDioxide`, `methane` and `oxygen`; the pressure is absolute, in Pa. A number the case states goes before the table's, and the start of the run prints where each one comes from. The range is the triple point to 0.9 of the critical temperature. For now `ofgpu-ultrafast` alone reads the name; `verify` writes the numbers out for `ofgpu-vof`. Example: `ultrafast-mode/cases/nitrogenTank.jsonc`; sources and errors: `ultrafast-mode/THEORY.md`, section 13.
+
 ```
 cd ultrafast-mode
 cargo build --release
