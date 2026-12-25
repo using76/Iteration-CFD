@@ -512,6 +512,7 @@ impl VofControls {
             )));
         }
         refuse_gamg_controls(&self.u_solver, "u_solver")?;
+        check_cartesian_mg(self.p_solver, "p_rgh")?;
         if !(1..=1024).contains(&self.n_outer_correctors) {
             return Err(Error::Config(format!(
                 "vof: nOuterCorrectors = {}; the outer loop takes 1 to 1024 passes per step (SPEC-LIT 20.11)",
@@ -543,6 +544,11 @@ pub(crate) fn names_gamg(c: &SolverControls) -> bool {
 /// SPEC-LIT 20.10: the programmatic refusal of a `U` or `T` solve naming
 /// GAMG - `field` is `u_solver` or `t_solver`.
 fn refuse_gamg_controls(c: &SolverControls, field: &str) -> Result<()> {
+    if c.precon == crate::io::case::Preconditioner::CartesianMg {
+        return Err(Error::Config(format!(
+            "vof: {field} names cartesianMG as its preconditioner; ofgpu-vof builds it for p_rgh only (SPEC-LIT 20.18)"
+        )));
+    }
     let what = if c.solver == crate::io::case::LinearSolverKind::Gamg {
         "solver"
     } else if c.precon == crate::io::case::Preconditioner::Gamg {
@@ -553,6 +559,24 @@ fn refuse_gamg_controls(c: &SolverControls, field: &str) -> Result<()> {
     Err(Error::Config(format!(
         "vof: {field} names GAMG as its {what}; ofgpu-vof builds a GAMG hierarchy for p_rgh only (SPEC-LIT 20.10)"
     )))
+}
+
+/// SPEC-LIT 20.18 and 13.4: `cartesianMG` preconditions PCG and nothing else;
+/// under `-permissive` the solver becomes PCG.
+pub(crate) fn check_cartesian_mg(c: SolverControls, field: &str) -> Result<SolverControls> {
+    use crate::io::case::{LinearSolverKind, Preconditioner};
+    if c.precon != Preconditioner::CartesianMg || c.solver == LinearSolverKind::PCG {
+        return Ok(c);
+    }
+    crate::io::contract::unsupported_note(
+        &format!("solvers/{field}/solver"),
+        c.solver.name(),
+        &["PCG"],
+        "preconditioner cartesianMG goes with solver PCG alone (SPEC-LIT 20.18); GAMG, DIC and DILU precondition the \
+         others",
+        "PCG",
+        SolverControls { solver: LinearSolverKind::PCG, ..c },
+    )
 }
 
 /// SPEC-LIT 20.10 and 13.4: `solvers/<field>` naming GAMG, refused when the
@@ -1796,6 +1820,13 @@ impl<'m> Vof<'m> {
             None
         };
 
+        // SPEC-LIT 20.18: the box's levels in the shared workspace. `U` and
+        // `T` cannot reach them: `validate` refuses the name on either.
+        let mut ws = SolverWorkspace::for_mesh(gpu, m)?;
+        if ctrl.p_solver.precon == crate::io::case::Preconditioner::CartesianMg {
+            ws.set_cartesian_mg(crate::cartesian_mg::CartesianMg::new(gpu, hm)?)?;
+        }
+
         // SPEC-LIT 20.11: nothing for one Euler pass (D11).
         let phi_n1 = if ctrl.n_outer_correctors > 1 {
             Some(GpuSurfaceScalarField::zeros(gpu, m, "phi_0")?)
@@ -1871,7 +1902,7 @@ impl<'m> Vof<'m> {
 
             a: GpuLduMatrix::new(gpu, m)?,
             a_p: GpuLduMatrix::new(gpu, m)?,
-            ws: SolverWorkspace::for_mesh(gpu, m)?,
+            ws,
             uc: GpuScalarField::zeros(gpu, m, "Ucmpt")?,
             u_mag: GpuScalarField::zeros(gpu, m, "magU")?,
             grad_u_mag: gpu.zeros(one(n))?,
@@ -2008,6 +2039,10 @@ impl<'m> Vof<'m> {
     /// `run_controls()` - or `None` when the controls name no GAMG.
     pub fn p_rgh_gamg(&self) -> Option<&GamgBackend> {
         self.p_gamg.as_ref()
+    }
+    /// SPEC-LIT 20.18: the levels of `preconditioner cartesianMG`, if named.
+    pub fn p_rgh_cartesian_mg(&self) -> Option<&crate::cartesian_mg::CartesianMg> {
+        self.ws.cartesian_mg()
     }
 
     /// Steps taken since `new` (SPEC-LIT 20.11: the backward step 0 is Euler).
@@ -4418,6 +4453,18 @@ impl<'m> Vof<'m> {
                         Some(b) => b.solve(gpu, &mut p_rgh.f, a_p, m)?,
                         None => solver::solve(gpu, solk, &mut p_rgh.f, a_p, m, ws, &ctrl.p_solver)?,
                     };
+                    let c = &ctrl.p_solver;
+                    if c.precon == crate::io::case::Preconditioner::CartesianMg && !p_perf.converged && !c.fixed_iters {
+                        crate::io::contract::warn_once(
+                            "vof/p_rgh/cartesianMG",
+                            &format!(
+                                "p_rgh: a solve with preconditioner cartesianMG stopped short of its tolerance after {} \
+                                 iterations, at {:.2e} from {:.2e}; preconditioner DIC may get further (SPEC-LIT 20.18). \
+                                 Said once a run",
+                                p_perf.n_iterations, p_perf.final_residual, p_perf.initial_residual
+                            ),
+                        );
+                    }
                 }
                 if self.pinned {
                     self.fix_pressure_level(gpu)?;
@@ -6377,6 +6424,11 @@ impl VofRas {
         cc.turb.ddt = crate::timescheme::DdtScheme::Euler;
         cc.turb.steady = false;
         cc.p_solver = ctrl.p_solver;
+        // SPEC-LIT 20.18: the levels are `p_rgh`'s; the wall distance's own
+        // Poisson equation, solved with these controls, takes DIC.
+        if cc.p_solver.precon == crate::io::case::Preconditioner::CartesianMg {
+            cc.p_solver.precon = crate::io::case::Preconditioner::Dic;
+        }
         cc.turb.k_relax = k_relax;
         cc.turb.eps_relax = eps_relax;
 
@@ -6980,6 +7032,7 @@ impl VofControls {
             let d = FoamDict::read(&fvs)?;
 
             read_solver_controls(&mut c.p_solver, &d, "p_rgh")?;
+            c.p_solver = check_cartesian_mg(c.p_solver, "p_rgh")?;
             read_solver_controls(&mut c.u_solver, &d, "U")?;
             // SPEC-LIT 20.10: p_rgh is the one equation with a hierarchy.
             c.u_solver = refuse_gamg_entry(c.u_solver, "U")?;

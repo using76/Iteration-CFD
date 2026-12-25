@@ -80,6 +80,7 @@ pub mod restart;
 pub mod rigid_body;
 pub mod rheology;
 pub mod cht;
+pub mod cartesian_mg;
 pub mod chem;
 pub mod dust;
 pub mod compressible;

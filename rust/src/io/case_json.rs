@@ -1265,6 +1265,9 @@ pub struct JsonSolverRule {
     #[serde(rename = "match")]
     pub pattern: String,
     pub solver: String,
+    /// `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on the pressure (SPEC-LIT
+    /// 141.7); `cartesianMG` on `p_rgh` of `ofgpu-vof` with solver `PCG`, on a
+    /// mesh that is a full box of cells (SPEC-LIT 20.18).
     pub preconditioner: String,
     pub tolerance: f64,
     /// `SolverControls::default`'s own `0.0` (no relative tolerance) when
@@ -4076,7 +4079,7 @@ fn solver_for(solvers: &[JsonSolverRule], var: &str) -> Result<SolverControls> {
         }
         let mut sc = SolverControls::default();
         sc.solver = LinearSolverKind::from_name(&rule.solver)?;
-        sc.precon = Preconditioner::from_name(&rule.preconditioner)?;
+        sc.precon = Preconditioner::from_name_for(&rule.preconditioner, var)?;
         sc.tolerance = rule.tolerance as Scalar;
         sc.rel_tol = rule.rel_tol as Scalar;
         sc.max_iter = rule.max_iter;

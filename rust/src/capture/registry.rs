@@ -130,6 +130,7 @@ pub const REGISTRY: &[(&str, Stance)] = &[
         "src/amg/smooth.rs",
         Stance::Gate("smoothers_replay_under_capture"),
     ),
+    ("src/cartesian_mg.rs", Stance::Via("src/vof.rs")),
     (
         "src/chem/device.rs",
         Stance::Gate("chem_device_replays_under_capture"),

@@ -898,6 +898,14 @@ fn run(o: &Options) -> Result<()> {
             if c.gamg.cache_agglomeration { "on" } else { "off" }
         );
     }
+    if let Some(g) = vof.p_rgh_cartesian_mg() {
+        let [nx, ny, nz] = g.sides()[0];
+        println!(
+            "p_rgh: cartesianMG as the preconditioner of PCG, a box of {nx} x {ny} x {nz} cells in {} levels \
+             (SPEC-LIT 20.18, 141.13)",
+            g.sides().len()
+        );
+    }
     if let Some(th) = thermal {
         vof.enable_energy(&gpu, th)?;
     }
@@ -2286,6 +2294,14 @@ mod vof_tests {
                 file: "system/fvSolution",
                 from: "        solver          PBiCGStab;\n        preconditioner  DIC;",
                 to: "        solver          GAMG;",
+                pre: NO_PRE,
+            },
+            // SPEC-LIT 20.18 (SPD-01): the V-cycle of a Cartesian box.
+            Knob {
+                label: "solvers/p_rgh/preconditioner cartesianMG",
+                file: "system/fvSolution",
+                from: "        solver          PBiCGStab;\n        preconditioner  DIC;",
+                to: "        solver          PCG;\n        preconditioner  cartesianMG;",
                 pre: NO_PRE,
             },
             Knob {

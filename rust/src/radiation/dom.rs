@@ -1046,6 +1046,13 @@ impl DomSolve {
                         .into(),
                 ));
             }
+            Preconditioner::CartesianMg => {
+                return Err(Error::Config(
+                    "DomSolve: preconditioner cartesianMG is ofgpu-vof's p_rgh's \
+                     alone (SPEC-LIT 20.18); use diagonal or DILU"
+                        .into(),
+                ));
+            }
             Preconditioner::None | Preconditioner::Diagonal | Preconditioner::Dilu => {}
         }
         if !ctrl.tol.is_finite() || ctrl.tol <= 0.0 {

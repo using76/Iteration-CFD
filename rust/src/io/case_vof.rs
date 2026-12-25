@@ -1159,7 +1159,7 @@ fn solver_of(l: &LoweredCase, field: &str) -> Result<SolverControls> {
         return Ok(SolverControls::default());
     };
     if field == "p_rgh" {
-        return Ok(c);
+        return crate::vof::check_cartesian_mg(c, field);
     }
     let note = format!(
         "ofgpu-vof builds a GAMG hierarchy for p_rgh only (SPEC-LIT 20.10): {field} carries a ddt term, is \
@@ -2295,6 +2295,7 @@ mod tests {
             ("numerics.solvers[] (p_rgh)", vec![
                 (G1, vec![("/numerics/solvers/0/tolerance", json!(1e-6))], Moves("controls", "p_solver")),
                 (G1, vec![("/numerics/solvers/0", rule("p_rgh", "GAMG", "diagonal"))], Moves("controls", "p_solver")),
+                (G1, vec![("/numerics/solvers/0", rule("p_rgh", "PCG", "cartesianMG"))], Moves("controls", "p_solver")),
                 (G1, vec![("/numerics/solvers/0/match", json!("p"))], Refused("numerics.solvers[\"p\"]")),
             ]),
             ("numerics.solvers[].gamg", one(G5, "/numerics/solvers/0/gamg", json!({ "nPreSweeps": 1 }), Moves("controls", "p_solver"))),

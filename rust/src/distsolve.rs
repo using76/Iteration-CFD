@@ -663,8 +663,21 @@ impl DistWorkspace {
             // is another hierarchy (SPEC-LIT §141.11); in one process it is
             // refused anyway, below.
             Preconditioner::Gamg => false,
+            // Refused below: it needs the whole box in one part.
+            Preconditioner::CartesianMg => false,
         };
         reduction_ok && precon_ok
+    }
+
+    /// `cartesianMG` on a decomposed solve (SPEC-LIT 141.13).
+    pub(crate) fn refuse_cartesian_mg() -> Result<Preconditioner> {
+        crate::io::contract::unsupported(
+            "solvers/<var>/preconditioner",
+            Preconditioner::CartesianMg.name(),
+            &["none", "diagonal", "DIC", "DILU"],
+            "diagonal (Jacobi): cartesianMG needs the whole box on one device (SPEC-LIT 141.13)",
+            Preconditioner::Diagonal,
+        )
     }
 
     /// Which preconditioner a solve will really run, under the SPEC-LIT §13.4
@@ -698,6 +711,7 @@ impl DistWorkspace {
                  every part and has no cycle",
                 Preconditioner::Diagonal,
             ),
+            Preconditioner::CartesianMg => Self::refuse_cartesian_mg(),
         }
     }
 

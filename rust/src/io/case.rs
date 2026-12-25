@@ -63,6 +63,10 @@ pub enum Preconditioner {
     /// without one refuses the request by name, as `DIC` without a
     /// colouring does.
     Gamg = 4,
+    /// The geometric V-cycle of a Cartesian box (SPEC-LIT 141.13), attached
+    /// with `SolverWorkspace::set_cartesian_mg`. `ofgpu-vof` builds it for
+    /// `p_rgh` with `solver PCG`; nothing else takes it.
+    CartesianMg = 5,
 }
 
 impl Preconditioner {
@@ -87,6 +91,16 @@ impl Preconditioner {
             // equation with the settings of SPEC-LIT 141.7.
             "GAMG" => Ok(Preconditioner::Gamg),
 
+            // SPEC-LIT 20.18: known, and `ofgpu-vof`'s pressure only.
+            "cartesianMG" => unsupported_note(
+                "solvers/<var>/preconditioner",
+                s,
+                &["none", "diagonal", "DIC", "DILU", "GAMG (pressure equation only)"],
+                "cartesianMG preconditions PCG on p_rgh of ofgpu-vof only (SPEC-LIT 20.18)",
+                "diagonal (Jacobi)",
+                Preconditioner::Diagonal,
+            ),
+
             // Recognised, not implemented, and anything unrecognised: both
             // are errors naming the setting (SPEC-LIT 13.4), and both are
             // downgraded by -permissive.
@@ -108,7 +122,17 @@ impl Preconditioner {
             Preconditioner::Dic => "DIC",
             Preconditioner::Dilu => "DILU",
             Preconditioner::Gamg => "GAMG",
+            Preconditioner::CartesianMg => "cartesianMG",
         }
+    }
+
+    /// [`Self::from_name`] for the equation `var`: `p_rgh`, which `ofgpu-vof`
+    /// alone solves, also takes `cartesianMG` (SPEC-LIT 20.18).
+    pub fn from_name_for(s: &str, var: &str) -> Result<Preconditioner> {
+        if s == "cartesianMG" && var == "p_rgh" {
+            return Ok(Preconditioner::CartesianMg);
+        }
+        Self::from_name(s)
     }
 }
 
@@ -1630,7 +1654,7 @@ pub fn read_solver_controls(
     };
     if let Some(raw) = fv_solution.get(&pc_key) {
         if let Some(tok) = raw.split_whitespace().next() {
-            sc.precon = Preconditioner::from_name(tok)?;
+            sc.precon = Preconditioner::from_name_for(tok, var)?;
         }
     }
 

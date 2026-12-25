@@ -405,6 +405,11 @@ pub struct SolverWorkspace {
     /// colouring is. `None` in every workspace [`Self::new`] builds.
     pub gamg: Option<crate::amg::Gamg>,
 
+    /// The levels of a Cartesian box (`SPEC-LIT` 141.13), attached by
+    /// [`SolverWorkspace::set_cartesian_mg`] and `None` in every workspace
+    /// [`Self::new`] builds.
+    pub(crate) cartesian: Option<crate::cartesian_mg::CartesianMg>,
+
     // ---- reduction scratch -----------------------------------------------
     /// The per-block partials every stage-one reduction writes and every
     /// stage-two combine reads: `Acc` in BOTH builds - f64, so the f32
@@ -547,6 +552,7 @@ impl SolverWorkspace {
             r_diag: gpu.zeros(n_local)?,
             multicolour: None,
             gamg: None,
+            cartesian: None,
 
             partials: gpu.zeros(MAX_REDUCE_BLOCKS)?,
             partials_b: gpu.zeros(MAX_REDUCE_BLOCKS)?,
@@ -610,6 +616,26 @@ impl SolverWorkspace {
         }
         self.gamg = Some(g);
         Ok(())
+    }
+
+    /// Attach the levels of a Cartesian box (SPEC-LIT 141.13), of this
+    /// workspace's size.
+    pub fn set_cartesian_mg(&mut self, g: crate::cartesian_mg::CartesianMg) -> Result<()> {
+        if g.n_cells() != self.n {
+            return Err(Error::Config(format!(
+                "set_cartesian_mg: the levels were built for {} cells but this \
+                 workspace holds {} cells; a mismatch of cells is refused",
+                g.n_cells(),
+                self.n
+            )));
+        }
+        self.cartesian = Some(g);
+        Ok(())
+    }
+
+    /// The attached Cartesian levels, if any.
+    pub fn cartesian_mg(&self) -> Option<&crate::cartesian_mg::CartesianMg> {
+        self.cartesian.as_ref()
     }
 
     /// The attached GAMG hierarchy, if any.
@@ -1441,6 +1467,21 @@ pub fn effective_preconditioner(
                 )
             }
         }
+        Preconditioner::CartesianMg => {
+            if w.cartesian.is_some() {
+                Ok(requested)
+            } else {
+                crate::io::contract::unsupported(
+                    "solvers/<var>/preconditioner",
+                    requested.name(),
+                    &["none", "diagonal", "DIC", "DILU"],
+                    "diagonal (Jacobi): this solver workspace has no Cartesian \
+                     levels attached; ofgpu-vof builds them for p_rgh alone \
+                     (SPEC-LIT 20.18)",
+                    Preconditioner::Diagonal,
+                )
+            }
+        }
         Preconditioner::Gamg => {
             if w.gamg.is_some() {
                 Ok(requested)
@@ -1474,6 +1515,16 @@ pub fn build_preconditioner(
     let n = a.n_cells;
     if n == 0 || precon == Preconditioner::None {
         return Ok(());
+    }
+
+    // Every other method comes here; PCG runs it in the box's order
+    // (`cartesian_mg::pcg`) before it would.
+    if precon == Preconditioner::CartesianMg {
+        return Err(Error::Config(
+            "preconditioner cartesianMG goes with solver PCG alone (SPEC-LIT \
+             141.13); use solver PCG, or preconditioner GAMG, DIC or DILU"
+                .to_string(),
+        ));
     }
 
     if precon == Preconditioner::Diagonal {
@@ -1573,6 +1624,11 @@ pub(crate) fn precondition_parts(
             vec_copy(gpu, k, y, x, n)?;
             mc.apply(gpu, y, r_diag, a, m)
         }
+
+        // `build_preconditioner` refused it.
+        Preconditioner::CartesianMg => Err(Error::Config(
+            "precondition: cartesianMG goes with solver PCG alone (SPEC-LIT 141.13)".to_string(),
+        )),
 
         // Only distributed code reaches this function: the SPMD solvers
         // apply `amg::DistGamg` before it and the in-process ones refuse
@@ -1689,7 +1745,7 @@ pub fn device_norm_factor(
 /// is today's with `b` in the place of `&a.source`, so the SPEC-LIT §118.4
 /// refinement can normalise the scaled correction system (whose `b` is
 /// `btilde`, not `source`) without a second copy of the arithmetic.
-fn device_norm_factor_rhs(
+pub(crate) fn device_norm_factor_rhs(
     gpu: &Gpu,
     k: &SolverKernels,
     w: &mut SolverWorkspace,
@@ -1950,6 +2006,20 @@ pub(crate) fn read_flag(
     done.record(gpu.stream())?;
     done.synchronize()?;
     Ok(host.as_slice()?.first().copied().unwrap_or(0) != 0)
+}
+
+/// The first half of [`read_flag`] on the workspace's own flag: the copy is
+/// under way, and more work may be launched before [`wait_flag`].
+pub(crate) fn copy_flag(gpu: &Gpu, w: &mut SolverWorkspace) -> Result<()> {
+    gpu.stream().memcpy_dtoh(&w.flag, &mut w.flag_host)?;
+    w.flag_event.record(gpu.stream())?;
+    Ok(())
+}
+
+/// The second half: waits for that copy alone.
+pub(crate) fn wait_flag(w: &SolverWorkspace) -> Result<bool> {
+    w.flag_event.synchronize()?;
+    Ok(w.flag_host.as_slice()?.first().copied().unwrap_or(0) != 0)
 }
 
 pub(crate) fn check_workspace(w: &SolverWorkspace, n: usize) -> Result<()> {
@@ -2318,6 +2388,9 @@ pub fn solve_pcg(
     w: &mut SolverWorkspace,
     ctrl: &SolverControls,
 ) -> Result<SolverPerformance> {
+    if let Some(mg) = w.cartesian.as_mut() {
+        mg.new_matrix();
+    }
     pcg_float(gpu, k, psi, &a.source, a, m, w, ctrl)
 }
 
@@ -2338,6 +2411,10 @@ pub fn solve_pcg(
 ) -> Result<SolverPerformance> {
     if let Some(i) = w.ir.as_mut() {
         i.outer_steps = 0;
+    }
+    // The refinement's inner solves share one matrix, gathered once.
+    if let Some(mg) = w.cartesian.as_mut() {
+        mg.new_matrix();
     }
     if ctrl.fixed_iters || a.n_cells == 0 {
         return pcg_float(gpu, k, psi, &a.source, a, m, w, ctrl);
@@ -2380,6 +2457,9 @@ fn pcg_float(
 
     let precon = effective_preconditioner(ctrl.precon, w)?;
     refuse_variable_preconditioner(w, precon, "solve_pcg")?;
+    if precon == Preconditioner::CartesianMg {
+        return crate::cartesian_mg::pcg(gpu, k, psi, b, a, m, w, ctrl);
+    }
 
     // A V-cycle with nPreSweeps != nPostSweeps is not a symmetric
     // operator, and PCG needs one (SPEC-LIT 141.5) - refused before any
@@ -3496,7 +3576,7 @@ pub fn join3(
 /// Costs one extra matrix product per solve, and nothing at all when the
 /// residuals are not wanted.
 #[allow(clippy::too_many_arguments)]
-fn finish_solve(
+pub(crate) fn finish_solve(
     gpu: &Gpu,
     k: &SolverKernels,
     psi: &mut DevBuf<Scalar>,
