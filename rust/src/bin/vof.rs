@@ -138,6 +138,7 @@ use ofgpu::timescheme::DdtScheme;
 use ofgpu::turbulence::FlowState;
 use ofgpu::vof::{phase_names, PhaseChangeModel, Vof, VofControls, VofProperties, VofRas, VofThermal};
 use ofgpu::vof_interface_gravity::InterfaceGravity;
+use ofgpu::vof_interface_layer::{Dissipation, SurfaceLayer};
 use ofgpu::vof_thinc::{ThincControls, ThincGeometry};
 use ofgpu::types::to_dvec3;
 use ofgpu::{Error, Gpu, GpuMesh, GpuScalarField, HostMesh, Result, Scalar, Vec3};
@@ -464,7 +465,7 @@ fn refuse_unposed_pinned_tank(b: Option<&ofgpu::simple::PinnedBoundary>) -> Resu
 /// or a lowered JSONC file with the directory its run writes under.
 enum CaseSource {
     Dictionary,
-    Json { lowered: Box<LoweredCase>, out: PathBuf },
+    Json { lowered: Box<LoweredCase>, out: PathBuf, walls: Option<String> },
 }
 
 impl CaseSource {
@@ -474,24 +475,29 @@ impl CaseSource {
         if !common::is_json_case(case) {
             return Ok(Self::Dictionary);
         }
-        let lowered = case_vof::lower_for_vof(&read_case_jsonc(case)?)?;
+        let json = read_case_jsonc(case)?;
+        let lowered = case_vof::lower_for_vof(&json)?;
+        let walls = case_vof::walls_without_t(&json, &lowered)?;
         common::refuse_motion_block(Some(&lowered), "ofgpu-vof")?;
         let out = common::json_case_output_dir(case);
         std::fs::create_dir_all(&out)
             .map_err(|e| Error::Io { path: out.display().to_string(), source: e })?;
-        Ok(Self::Json { lowered: Box::new(lowered), out })
+        Ok(Self::Json { lowered: Box::new(lowered), out, walls })
     }
 
     /// SPEC-LIT §13.4.2: which file runs, and the required `physics.fluid`
     /// keys this driver has no equation for.
     fn print_banner(&self, case: &Path) {
-        let Self::Json { lowered, out } = self else { return };
+        let Self::Json { lowered, out, walls } = self else { return };
         println!("case: {} (JSONC, SPEC-LIT 20.12); writing under {}", case.display(), out.display());
         println!(
             "    physics.fluid         {} are not read by ofgpu-vof: each phase states its own rho and mu|nu in \
              vof.phases, and the mixture has no single Pr (SPEC-LIT 20.12)",
             if lowered.t_field.is_some() { "nu, Pr and TRef" } else { "nu, Pr, Prt and TRef" }
         );
+        if let Some(walls) = walls {
+            println!("{walls}");
+        }
     }
 }
 
@@ -1071,7 +1077,15 @@ fn run(o: &Options) -> Result<()> {
             let kept = HEAT_FIELDS.map(|f| find_restart_field(rd, f).map(|f| from_restart_scalars(&f.internal)));
             let [liquid, gas, written, owed] = kept;
             let [evaporated, used, ..] = Ledger::of(rd).unwrap_or_default().0;
-            vof.restore_heat_state(&gpu, [&liquid?, &gas?, &written?, &owed?], [evaporated, used])?;
+            let age = match vof.layer_age() {
+                Some(_) => Some((
+                    from_restart_scalars(&find_restart_field(rd, LAYER_AGE)?.internal),
+                    find_restart_field(rd, LAYER_BUDGET)?.internal[0],
+                )),
+                None => None,
+            };
+            let age = age.as_ref().map(|(age, budget)| (&age[..], *budget));
+            vof.restore_heat_state(&gpu, [&liquid?, &gas?, &written?, &owed?], [evaporated, used], age)?;
         }
     }
 
@@ -1213,7 +1227,8 @@ fn run(o: &Options) -> Result<()> {
     let mut history = if o.do_write && (motion.is_some() || o.tank_history) {
         let resume = restart_data.is_some().then_some(t);
         let heat = vof.superheat().map(|_| (liquid0, f64::from(t), evaporated0));
-        let mut h = TankHistory::open(out, resume, vof.phase_change_is_on(), heat)?;
+        let aged = vof.layer_age().is_some();
+        let mut h = TankHistory::open(out, resume, vof.phase_change_is_on(), heat, aged)?;
         h.row(&gpu, &mut vof, motion.as_ref(), t)?;
         Some(h)
     } else {
@@ -1240,6 +1255,21 @@ fn run(o: &Options) -> Result<()> {
         let perf = match turb.as_mut() {
             None => vof.step(&gpu, dt)?,
             Some((model, _)) => {
+                if vof.layer_age().is_some() {
+                    let of = |n: &str| model.output_fields().into_iter().find(|(name, _)| *name == n).map(|(_, f)| &f.f);
+                    let eps = match (of("epsilon"), of("k"), of("omega")) {
+                        (Some(e), ..) => Dissipation::Epsilon(e),
+                        (None, Some(k), Some(omega)) => Dissipation::Omega { k, omega },
+                        _ => {
+                            return Err(Error::Config(
+                                "InterfaceHeatCoeffs/layer age: the turbulence model has no epsilon and no omega \
+                                 (SPEC-LIT 20.17)"
+                                    .into(),
+                            ))
+                        }
+                    };
+                    vof.set_surface_dissipation(&gpu, eps)?;
+                }
                 let perf = vof.step_with_nut(&gpu, dt, model.nut())?;
                 let fk = turb_fk.as_ref().expect("built with the model");
                 for (name, f) in model.output_fields_mut() {
@@ -1398,6 +1428,12 @@ fn run(o: &Options) -> Result<()> {
         let liquid = a.iter().zip(th.iter().flatten()).take(hm.n_cells).filter(|(a, _)| **a >= 0.5);
         let most = liquid.map(|(_, th)| f64::from(*th)).fold(f64::NEG_INFINITY, f64::max);
         println!("largest T - TSat in a cell of liquid: {} K", g(most));
+        if let Some(share) = vof.layer_unseen_share(&gpu)? {
+            println!(
+                "surface with no liquid near enough to give its strain, taken as 0: {} % (SPEC-LIT 20.17)",
+                g(100.0 * share)
+            );
+        }
     }
     if let Some(b) = vof.p_rgh_gamg() {
         println!("{}", b.summary());
@@ -1425,6 +1461,8 @@ struct TankHistory {
     /// SPEC-LIT 20.16's columns: the liquid at the start, kg, and the time
     /// and the evaporated mass of the row before.
     heat: Option<(f64, f64, f64)>,
+    /// SPEC-LIT 20.17's column.
+    aged: bool,
 }
 
 impl TankHistory {
@@ -1435,6 +1473,7 @@ impl TankHistory {
         resume_at: Option<Scalar>,
         phase_change: bool,
         heat: Option<(f64, f64, f64)>,
+        aged: bool,
     ) -> Result<Self> {
         let path = out.join("tankHistory.csv");
         let io = |source| Error::Io { path: path.display().to_string(), source };
@@ -1444,6 +1483,9 @@ impl TankHistory {
         }
         if heat.is_some() {
             header.push_str(",evaporatedMass,liquidHeat,vapourHeat,interfaceAreaLinks,meanHTC,borPerDay");
+        }
+        if aged {
+            header.push_str(",meanLayerAge");
         }
         let mut text = format!("{header}\n");
         let mut skip_first = false;
@@ -1468,7 +1510,7 @@ impl TankHistory {
         std::fs::write(&path, text).map_err(io)?;
         let file = std::fs::OpenOptions::new().append(true).open(&path).map_err(io)?;
         println!("tank history: {} (SPEC-LIT 20.14)", path.display());
-        Ok(Self { file, path, skip_first, heat })
+        Ok(Self { file, path, skip_first, heat, aged })
     }
 
     fn row(&mut self, gpu: &Gpu, vof: &mut Vof<'_>, motion: Option<&TankMotion>, t: Scalar) -> Result<()> {
@@ -1505,6 +1547,10 @@ impl TankHistory {
                 k.area,
                 100.0 * 86400.0 * rate / liquid0
             ));
+            if self.aged {
+                line.push(',');
+                line.push_str(&k.mean_age.map_or(String::new(), |a| format!("{a:e}")));
+            }
             self.heat = Some((liquid0, t, k.evaporated_mass));
         }
         line.push('\n');
@@ -1516,6 +1562,11 @@ impl TankHistory {
 
 /// [`Vof::heat_state`]'s four fields in a checkpoint (SPEC-LIT 20.16).
 const HEAT_FIELDS: [&str; 4] = ["superheatLiquid", "superheatGas", "superheatT", "massOwed"];
+
+/// [`Vof::layer_age`] in a checkpoint (SPEC-LIT 20.17).
+const LAYER_AGE: &str = "layerAge";
+/// [`Vof::layer_budget`] beside it.
+const LAYER_BUDGET: &str = "layerBudget";
 
 /// A checkpoint of a run with a phase change model has a field of this name
 /// and the model's, holding [`Ledger`]; one of a turbulent run names its
@@ -1577,8 +1628,11 @@ fn refuse_foreign_checkpoint(
     let mut needs: Vec<String> = Vec::new();
     needs.extend(energy.then(|| "T".to_string()));
     needs.extend(pc.map(|name| format!("{PHASE_CHANGE_TAG}{name}")));
-    if matches!(phase_change, Some(PhaseChangeModel::InterfaceHeat { .. })) {
+    if let Some(PhaseChangeModel::InterfaceHeat { layer, .. }) = phase_change {
         needs.extend(HEAT_FIELDS.map(String::from));
+        if matches!(layer, SurfaceLayer::Age { .. }) {
+            needs.extend([LAYER_AGE, LAYER_BUDGET].map(String::from));
+        }
     }
     if let (Some(r), Some(model)) = (ras, model) {
         needs.extend(["k".to_string(), r.dissipation().to_string(), nut_field(model)]);
@@ -1659,6 +1713,11 @@ fn write_restart_checkpoint(
         for (name, f) in HEAT_FIELDS.iter().zip(fields) {
             data.fields.push(restart_scalar(name, &gpu.download(f)?, &no_faces));
         }
+    }
+    if let Some(age) = vof.layer_age() {
+        data.fields.push(restart_scalar(LAYER_AGE, &gpu.download(age)?, &no_faces));
+        let budget = vof.layer_budget(gpu)?.expect("an age has a budget");
+        data.fields.push(restart_numbers(LAYER_BUDGET.to_string(), &[budget], hm));
     }
     if let Some((model, selected)) = more.turb {
         for (name, f) in model.output_fields() {
@@ -3172,6 +3231,8 @@ mod vof_tests {
             ("ihS1", schrage("0.25", "0.02", "1e5")),
             ("ihS2", schrage("0.5", "0.04", "1e5")),
             ("ihS3", schrage("0.5", "0.02", "2e5")),
+            ("ihG", interface_heat("    layer age;\n")),
+            ("ihG1", interface_heat("    layer age;\n    initialAge 5;\n")),
         ];
         let mut seen = vec![("plain", fields(&plain))];
         for (tag, block) in &runs {
@@ -3183,6 +3244,7 @@ mod vof_tests {
         }
         // `none` spelt out is the default.
         assert_eq!(fields(&ran("ihN", &interface_heat("    kinetics none;\n"))), seen[1].1, "kinetics none");
+        assert_eq!(fields(&ran("ihN1", &interface_heat("    layer none;\n"))), seen[1].1, "layer none");
 
         let table = |c: &Path| -> (Vec<String>, Vec<Vec<Option<f64>>>) {
             let text = std::fs::read_to_string(c.join("tankHistory.csv")).expect("tankHistory.csv");
@@ -3194,6 +3256,15 @@ mod vof_tests {
         assert_eq!(head.last().map(String::as_str), Some("interfaceArea"), "a run without the model has its columns");
         let (head, rows) = table(&ran("ihH", &interface_heat("")));
         assert_eq!(head[15..], ["liquidMassRate", "evaporatedMass", "liquidHeat", "vapourHeat", "interfaceAreaLinks", "meanHTC", "borPerDay"]);
+        // SPEC-LIT 20.17's column, and only with its key.
+        let (aged, ages) = table(&ran("ihH1", &interface_heat("    layer age;\n    initialAge 5;\n")));
+        assert_eq!(aged[..aged.len() - 1], head[..]);
+        assert_eq!(aged.last().map(String::as_str), Some("meanLayerAge"));
+        assert_eq!(ages[0].last(), Some(&None), "no step has found a surface yet");
+        for r in &ages[1..] {
+            let age = r.last().copied().flatten().expect("an age");
+            assert!(age > 0.0 && age < 6.0, "meanLayerAge {age}");
+        }
         let at = |r: &Vec<Option<f64>>, k: &str| r[head.iter().position(|h| h == k).expect("a column")];
         let mut mass = 0.0;
         for w in rows.windows(2) {
@@ -3236,6 +3307,9 @@ mod vof_tests {
         check("g", &with("ihRg", &tanasawa("0.5", "28")), &[], &["InterfaceHeatCoeffs/molarMass", "g/mol"]);
         check("h", &with("ihRh", "    kinetics Hertz;\n"), &[], &["kinetics", "Hertz", "Schrage"]);
         check("i", &with("ihRi", "    sigma 0.5;\n"), &[], &["InterfaceHeatCoeffs/sigma", "does not read"]);
+        check("o", &with("ihRo", "    layer thin;\n"), &[], &["layer", "thin", "age"]);
+        check("p", &with("ihRp", "    initialAge 5;\n"), &[], &["InterfaceHeatCoeffs/initialAge", "20.17"]);
+        check("q", &with("ihRq", "    layer age;\n    initialAge -1;\n"), &[], &["InterfaceHeatCoeffs/initialAge"]);
         let ras = ras_dam_break("ihRj", "kEpsilon");
         add_energy(&ras);
         append_block(&ras, &interface_heat(""));
@@ -4328,6 +4402,12 @@ mod vof_tests {
             ("InterfaceHeat", boiling_dam_break(&t("Ih"), &interface_heat("")), vec![]),
             ("InterfaceHeat, Schrage, realizableKE", turbulent("Rk", "realizableKE", true, &interface_heat(SCHRAGE)), vec![]),
             ("InterfaceHeat, kOmegaSST, motion, THINC", full, vec![]),
+            ("InterfaceHeat by its age", boiling_dam_break(&t("Ag"), &interface_heat("    layer age;\n    initialAge 5;\n")), vec![]),
+            (
+                "InterfaceHeat by its age, kOmegaSST",
+                turbulent("As", "kOmegaSST", true, &interface_heat("    layer age;\n    initialAge 5;\n")),
+                vec![],
+            ),
             ("adaptive, sharp gravity", sharp_dam_break(&t("Ad")), co.clone()),
             ("adaptive, Lee, kOmegaSST", turbulent("Al", "kOmegaSST", true, &lee()), co),
             ("JSONC, InterfaceHeat, Schrage", json, vec![]),
@@ -4443,6 +4523,8 @@ mod vof_tests {
             restart::write_restart(&p, &less).expect("write");
             refused(f, &heat(), &p, &[&format!("no field named \"{f}\"")]);
         }
+        let aged = boiling_dam_break("rfAge", &interface_heat("    layer age;\n"));
+        refused("the age", &aged, &whole, &["no field named \"layerAge\""]);
     }
 
     /// **R6.** 20.16's E6 tank at resonance on 50 x 40 cells, one natural
@@ -4456,7 +4538,7 @@ mod vof_tests {
         }
         let k = std::f64::consts::PI / 0.2;
         let period = 2.0 * std::f64::consts::PI / (9.81 * k * (k * 0.1).tanh()).sqrt();
-        for turbulent in [false, true] {
+        for (turbulent, layer) in [(false, "none"), (true, "none"), (false, "age"), (true, "age")] {
             let mut v: Value = serde_json::from_str(&json_text(Group::G4H)).expect("plain JSON");
             v["mesh"]["bounds"] = json!({ "min": [0, 0, 0], "max": [0.2, 0.16, 0.01] });
             v["mesh"]["cells"] = json!([50, 40, 1]);
@@ -4465,7 +4547,7 @@ mod vof_tests {
                 { "name": "air", "rho": 4.612, "mu": 5.4e-6, "cp": 1124, "kappa": 0.0075 }
             ]);
             v["vof"]["sigma"] = json!(8.9e-3);
-            v["vof"]["phaseChange"] = json!({ "model": "InterfaceHeat", "TSat": 77.355, "latentHeat": 1.992e5 });
+            v["vof"]["phaseChange"] = json!({ "model": "InterfaceHeat", "TSat": 77.355, "latentHeat": 1.992e5, "layer": layer });
             v["vof"]["motion"] = json!({ "centre": [0, 0, 0], "rampTime": 0,
                 "translation": { "x": [ { "amplitude": 2e-3, "period": period, "phase": 90 } ] } });
             v["initial"]["T"] = json!(77.355);
@@ -4495,7 +4577,7 @@ mod vof_tests {
                     "tolerance": 1e-10, "relTol": 0, "maxIter": 400 }));
             }
             v["numerics"]["solvers"] = json!(solvers);
-            let dir = scratch_dir(&format!("r6_{turbulent}"));
+            let dir = scratch_dir(&format!("r6_{turbulent}_{layer}"));
             let case = json_case(&dir, &v.to_string());
             let end = format!("{period}");
             let clock = std::time::Instant::now();
@@ -4505,7 +4587,7 @@ mod vof_tests {
             let at = text.lines().next().expect("a head").split(',').position(|c| c == "evaporatedMass").expect("a column");
             let mass: f64 = text.lines().last().expect("a row").split(',').nth(at).expect("a mass").parse().expect("a number");
             println!(
-                "[20.16] R6 {}: evaporated {mass:.4e} kg in one period of {period:.4} s, {} steps, {:.0} s",
+                "[20.16] R6 {}, layer {layer}: evaporated {mass:.4e} kg in one period of {period:.4} s, {} steps, {:.0} s",
                 if turbulent { "kOmegaSST" } else { "laminar" },
                 text.lines().count() - 2,
                 clock.elapsed().as_secs_f64()

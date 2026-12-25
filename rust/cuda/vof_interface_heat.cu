@@ -81,19 +81,42 @@ OFGPU_DEV void ihCrossing
     n = mkvec(r*d.x, r*d.y, r*d.z);
 }
 
+//- (20.17b): the distance over which the mean of a layer of the phase, L deep
+//  along the face's line, conducts to the surface there; c = |n . e| and w =
+//  sqrt(a tau). L/2 for a layer far thicker than the depth. The series is
+//  that of the bracket, whose two terms cancel for a small xi.
+OFGPU_DEV ofscalar ihLayer(ofscalar L, ofscalar c, ofscalar w)
+{
+    const ofscalar x = L*c/((ofscalar)2*w), y = x*x;
+    if (!(x >= (ofscalar)0.5))
+    {
+        static const double a[10] =
+        {
+            1.0, -1.0/6, 1.0/30, -1.0/168, 1.0/1080, -1.0/7920, 1.0/65520, -1.0/604800, 1.0/6168960, -1.0/68947200
+        };
+        ofscalar sum = (ofscalar)a[9];
+        for (int i = 8; i >= 0; --i) sum = sum*y + (ofscalar)a[i];
+        return (ofscalar)0.5*L*sum;
+    }
+    const ofscalar rootPi = (ofscalar)1.7724538509055160273;
+    return rootPi*w/c*(erf(x) + expm1(-y)/(x*rootPi));
+}
+
 struct IhLink { oflabel side; ofscalar s, aP, aN, across, area, ref; };
 
 //- The conductances of one crossing face (20.16a): a majority cell and what
 //  lies past the face are one volume, whose mean stands (s + 1/2)/2 |d| from
 //  the surface. hi is Tanasawa's h_i; for Schrage flux = L K p_ref/sqrt(T_sat)
-//  and B = L M/R (20.16i).
+//  and B = L M/R (20.16i). With `layer` the distance is (20.17b)'s: rP, rN
+//  the root of each cell's age and aL, aG that of each phase's diffusivity.
 OFGPU_DEV IhLink ihLink
 (
     ofscalar alP, ofscalar alN,
     const ofvec3& nP, ofscalar dP, const ofvec3& nN, ofscalar dN,
     const ofvec3& d, const ofvec3& S, ofscalar atFace,
     ofscalar kP, ofscalar kN, ofscalar thP, ofscalar thN,
-    oflabel kinetics, ofscalar hi, ofscalar flux, ofscalar B, ofscalar Tsat
+    oflabel kinetics, ofscalar hi, ofscalar flux, ofscalar B, ofscalar Tsat,
+    oflabel layer, ofscalar rP, ofscalar rN, ofscalar aL, ofscalar aG
 )
 {
     IhLink l;
@@ -106,8 +129,15 @@ OFGPU_DEV IhLink ihLink
     ofvec3 n;
     ihCrossing(s, n, alP, alN, nP, dP, nN, dN, d, magD, atFace);
     const ofscalar half = (ofscalar)0.5;
-    const ofscalar gP = kP*magS/(half*(s + half)*magD);
-    const ofscalar gN = kN*magS/(half*((ofscalar)1 - s + half)*magD);
+    ofscalar gP = kP*magS/(half*(s + half)*magD);
+    ofscalar gN = kN*magS/(half*((ofscalar)1 - s + half)*magD);
+    if (layer)
+    {
+        // The liquid's cell of the face is one of the surface's (20.17d).
+        const ofscalar r = liqP ? rP : rN, c = ihAbs(dot3(n, d))/magD;
+        gP = kP*magS/ihLayer((s + half)*magD, c, (liqP ? aL : aG)*r);
+        gN = kN*magS/ihLayer(((ofscalar)1 - s + half)*magD, c, (liqP ? aG : aL)*r);
+    }
 
     l.side = liqP ? 1 : -1;
     l.s = s;
@@ -193,6 +223,7 @@ extern "C" __global__ void vofIhLinks
     ofscalar k1, ofscalar k2, ofscalar t1, ofscalar t2,
     oflabel useNut,
     oflabel kinetics, ofscalar hi, ofscalar flux, ofscalar B, ofscalar Tsat,
+    oflabel layer, const ofscalar* __restrict__ root, ofscalar aL, ofscalar aG,
     oflabel n
 )
 {
@@ -207,7 +238,8 @@ extern "C" __global__ void vofIhLinks
         mkvec(y.x - x.x, y.y - x.y, y.z - x.z), Sf[f], (ofscalar)1 - weights[f],
         ihConductivity(alpha[P], k1, k2, t1, t2, nut, P, useNut),
         ihConductivity(alpha[N], k1, k2, t1, t2, nut, N, useNut),
-        ihOwn(alpha, thL, thG, P), ihOwn(alpha, thL, thG, N), kinetics, hi, flux, B, Tsat
+        ihOwn(alpha, thL, thG, P), ihOwn(alpha, thL, thG, N), kinetics, hi, flux, B, Tsat,
+        layer, root[P], root[N], aL, aG
     );
     side[f] = l.side; s[f] = l.s;
     aP[f] = l.aP; aN[f] = l.aN; across[f] = l.across; area[f] = l.area; ref[f] = l.ref;
@@ -239,6 +271,7 @@ extern "C" __global__ void vofIhLinksBoundary
     ofscalar k1, ofscalar k2, ofscalar t1, ofscalar t2,
     oflabel useNut,
     oflabel kinetics, ofscalar hi, ofscalar flux, ofscalar B, ofscalar Tsat,
+    oflabel layer, const ofscalar* __restrict__ root, ofscalar aL, ofscalar aG,
     oflabel n
 )
 {
@@ -258,7 +291,8 @@ extern "C" __global__ void vofIhLinksBoundary
         bSf[i], (ofscalar)1 - bWeights[i],
         ihConductivity(alpha[P], k1, k2, t1, t2, nut, P, useNut),
         ihConductivity(alpha[N], k1, k2, t1, t2, nut, N, useNut),
-        ihOwn(alpha, thL, thG, P), ihOwn(alpha, thL, thG, N), kinetics, hi, flux, B, Tsat
+        ihOwn(alpha, thL, thG, P), ihOwn(alpha, thL, thG, N), kinetics, hi, flux, B, Tsat,
+        layer, root[P], root[N], aL, aG
     );
     side[i] = l.side; s[i] = l.s;
     aP[i] = l.aP; aN[i] = l.aN; across[i] = l.across; area[i] = l.area; ref[i] = l.ref;

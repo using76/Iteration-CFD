@@ -2532,6 +2532,7 @@
           ]
         },
         "T": {
+          "description": "`T`'s own condition. A `wall` without one takes its wall treatment's `thermalWallFunction`, which in a\nlaminar run holds it at the temperature it starts with; an insulated wall states `zeroGradient`.",
           "anyOf": [
             {
               "$ref": "#/$defs/ScalarBc"
@@ -2868,6 +2869,14 @@
               "type": "number",
               "format": "double"
             },
+            "initialAge": {
+              "description": "s, at least 0 (the default): the layer's age at a first start; with\n`layer` `age`.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
             "kinetics": {
               "description": "`none` (the default: the interface at `TSat`), `Tanasawa` or\n`Schrage`.",
               "type": [
@@ -2879,6 +2888,13 @@
               "description": "J/kg.",
               "type": "number",
               "format": "double"
+            },
+            "layer": {
+              "description": "How the surface's thermal layer is found: `none` (the default) by\nthe cells, `age` by its law, on cells of any size (SPEC-LIT 20.17).",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "model": {
               "type": "string",

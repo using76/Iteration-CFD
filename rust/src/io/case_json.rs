@@ -1095,6 +1095,8 @@ pub struct JsonPatchRule {
     pub u: Option<VectorBc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p: Option<ScalarBc>,
+    /// `T`'s own condition. A `wall` without one takes its wall treatment's `thermalWallFunction`, which in a
+    /// laminar run holds it at the temperature it starts with; an insulated wall states `zeroGradient`.
     #[serde(rename = "T", default, skip_serializing_if = "Option::is_none")]
     pub t: Option<ScalarBc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

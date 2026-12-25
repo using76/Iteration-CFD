@@ -35,6 +35,7 @@ use ofgpu::timescheme::DdtScheme;
 use ofgpu::turbulence::FlowState;
 use ofgpu::vof::{PhaseChangeModel, Vof, VofControls, VofProperties, VofThermal};
 use ofgpu::vof_interface_heat::Kinetics;
+use ofgpu::vof_interface_layer::SurfaceLayer;
 use ofgpu::{fv, Gpu, GpuMesh, GpuScalarField, HostMesh, Result, Scalar, Vec3};
 
 const SINGLE: bool = cfg!(feature = "single");
@@ -154,7 +155,7 @@ fn column<'m>(gpu: &Gpu, hm: &HostMesh, m: &'m GpuMesh, heat: bool, hot: f64, ka
     vof.enable_phase_change(
         gpu,
         if heat {
-            PhaseChangeModel::InterfaceHeat { t_sat, latent_heat, kinetics: Kinetics::Equilibrium }
+            PhaseChangeModel::InterfaceHeat { t_sat, latent_heat, kinetics: Kinetics::Equilibrium, layer: SurfaceLayer::Resolved }
         } else {
             PhaseChangeModel::Lee { t_sat, latent_heat, r_evap: 268.0, r_cond: 268.0 }
         },

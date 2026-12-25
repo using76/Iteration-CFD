@@ -52,6 +52,7 @@ use crate::marangoni::MarangoniModel;
 use crate::tank_motion::{JsonTankMotion, TankMotionSpec};
 use crate::vof_interface_gravity::InterfaceGravity;
 use crate::vof_interface_heat::Kinetics;
+use crate::vof_interface_layer::SurfaceLayer;
 use crate::mesh::HostMesh;
 use crate::timescheme::DdtScheme;
 use crate::vof::{PhaseChangeModel, VofControls, VofProperties, VofRas, VofThermal, VOF_RAS_MODELS};
@@ -242,6 +243,14 @@ pub enum JsonPhaseChange {
         /// with `Schrage`.
         #[serde(rename = "pRef", default, skip_serializing_if = "Option::is_none")]
         p_ref: Option<f64>,
+        /// How the surface's thermal layer is found: `none` (the default) by
+        /// the cells, `age` by its law, on cells of any size (SPEC-LIT 20.17).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
+        /// s, at least 0 (the default): the layer's age at a first start; with
+        /// `layer` `age`.
+        #[serde(rename = "initialAge", default, skip_serializing_if = "Option::is_none")]
+        initial_age: Option<f64>,
     },
 }
 
@@ -482,11 +491,12 @@ impl JsonPhaseChange {
                 r_evap: s(r_evap),
                 r_cond: s(r_cond),
             },
-            Self::InterfaceHeat { t_sat, latent_heat, ref kinetics, sigma, molar_mass, p_ref } => {
+            Self::InterfaceHeat { t_sat, latent_heat, ref kinetics, sigma, molar_mass, p_ref, ref layer, initial_age } => {
                 PhaseChangeModel::InterfaceHeat {
                     t_sat: s(t_sat),
                     latent_heat: s(latent_heat),
                     kinetics: lower_kinetics(kinetics.as_deref(), [sigma, molar_mass, p_ref])?,
+                    layer: lower_layer(layer.as_deref(), initial_age)?,
                 }
             }
         };
@@ -535,6 +545,28 @@ pub fn lower_for_vof(json: &JsonCase) -> Result<LoweredCase> {
     l.refuse_vent()?;
     l.refuse_compressible()?;
     Ok(l)
+}
+
+/// The start of a phase-change run names the walls whose rule states no `T`
+/// (SPEC-LIT 20.16): the lowering makes them `thermalWallFunction`, which in a
+/// laminar run is a wall held at the temperature it starts with.
+pub fn walls_without_t(json: &JsonCase, lowered: &LoweredCase) -> Result<Option<String>> {
+    let Some(t) = lowered.t_field.as_ref().filter(|_| json.vof.as_ref().is_some_and(|v| v.phase_change.is_some())) else {
+        return Ok(None);
+    };
+    let mut walls = Vec::new();
+    for (name, spec) in &t.boundary {
+        if spec.type_name == "thermalWallFunction" && resolve_patch_rule(&json.patches, name)?.t.is_none() {
+            walls.push(name.as_str());
+        }
+    }
+    Ok((!walls.is_empty()).then(|| {
+        format!(
+            "walls whose rule in patches states no \"T\": {}. Each is held at the temperature it starts with, and heat \
+             flows in or out through it; an insulated wall needs \"T\": {{ \"type\": \"zeroGradient\" }} (SPEC-LIT 20.16)",
+            walls.join(", ")
+        )
+    }))
 }
 
 /// Refuse by its JSONC path what an `ofgpu-vof` run cannot honour, and give
@@ -1010,6 +1042,27 @@ fn lower_kinetics(name: Option<&str>, given: [Option<f64>; 3]) -> Result<Kinetic
         ));
     }
     Ok(kinetics)
+}
+
+/// `vof.phaseChange.layer` with its `initialAge`, which `none` refuses.
+fn lower_layer(name: Option<&str>, initial: Option<f64>) -> Result<SurfaceLayer> {
+    let layer = match name.unwrap_or("none").trim() {
+        "none" => SurfaceLayer::Resolved,
+        "age" => SurfaceLayer::Age { initial: initial.unwrap_or(0.0) as Scalar },
+        other => {
+            return crate::io::contract::unsupported(
+                "vof.phaseChange.layer",
+                other,
+                &SurfaceLayer::MENU,
+                "none - the surface's thermal layer by the cells (SPEC-LIT 20.12)",
+                SurfaceLayer::Resolved,
+            )
+        }
+    };
+    if layer == SurfaceLayer::Resolved && initial.is_some() {
+        return Err(config("vof.phaseChange.initialAge", "layer none does not read it (SPEC-LIT 20.17)"));
+    }
+    Ok(layer)
 }
 
 /// What a mass-transfer model cannot run beside (SPEC-LIT 20.8, 20.9,
@@ -2004,9 +2057,19 @@ mod tests {
             ("vof.phaseChange.kinetics", vec![
                 (G4H, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6 }))], Moves("phase_change", "kinetics")),
                 (G4H, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6, "kinetics": "Hertz" }))],
-                    NotedAs("phase_change", "Some(InterfaceHeat { t_sat: 350.0, latent_heat: 3000000.0, kinetics: Equilibrium })")),
+                    NotedAs("phase_change", "Some(InterfaceHeat { t_sat: 350.0, latent_heat: 3000000.0, kinetics: Equilibrium, layer: Resolved })")),
                 (G4H, vec![("/vof/phaseChange/kinetics", json!("Tanasawa"))], Refused("vof.phaseChange.pRef")),
                 (G1, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6 }))], Refused("vof.phaseChange (model InterfaceHeat)")),
+            ]),
+            ("vof.phaseChange.layer", vec![
+                (G4H, vec![("/vof/phaseChange/layer", json!("age"))], Moves("phase_change", "layer")),
+                (G4H, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6, "layer": "thin" }))],
+                    NotedAs("phase_change", "Some(InterfaceHeat { t_sat: 350.0, latent_heat: 3000000.0, kinetics: Equilibrium, layer: Resolved })")),
+            ]),
+            ("vof.phaseChange.initialAge", vec![
+                (G4H, vec![("/vof/phaseChange/layer", json!("age")), ("/vof/phaseChange/initialAge", json!(5))], Moves("phase_change", "layer")),
+                (G4H, vec![("/vof/phaseChange/initialAge", json!(5))], Refused("vof.phaseChange.initialAge")),
+                (G4H, vec![("/vof/phaseChange/layer", json!("age")), ("/vof/phaseChange/initialAge", json!(-1))], Refused("InterfaceHeatCoeffs/initialAge")),
             ]),
             ("vof.phaseChange.sigma", vec![
                 (G4H, vec![("/vof/phaseChange/sigma", json!(0.4))], Moves("phase_change", "sigma")),

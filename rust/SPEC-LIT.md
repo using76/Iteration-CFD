@@ -1787,6 +1787,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `0/T`, `<phase>/cp` (`Cp`), `<phase>/kappa`, `Prt`, `dSigmaDT`, `T0`, `sigmaMin`, `divSchemes/div(rhoPhi,T)` (`div(phi,T)`), `gradSchemes/grad(T)`, `laplacianSchemes/laplacian(kappaEff,T)`, `solvers/T` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-04) | the mixture energy equation of §20.7, on iff the start-time directory has a `T`: each phase's `cp` and `kappa` (required, positive), `Prt` (default 0.85, under RAS), a non-zero `dSigmaDT` with its `T0` and `sigmaMin` turning §87's model on with the transported `T`, the three schemes and the solver; written `T` after every other field | `vof_tests::a_two_phase_energy_run_writes_t_and_each_entry_moves_the_answer` (`0/T`, `kappa`, `dSigmaDT`, `T0`, `div(rhoPhi,T)`, and the flow bit for bit without Marangoni); `vof_tests::a_turbulent_two_phase_energy_run_writes_t_and_reads_prt` (`Prt`) | a `bounded` prefix on `div(rhoPhi,T)`, a `relaxationFactors` entry for `T` other than 1 and `0/alphat` (through `unsupported_note`); without `T`, a `cp`, `Cp`, `kappa` or `Prt` (`unsupported_note`, naming `0/T`) and `dSigmaDT` (by name, naming §20.7), each **was silent** or refused for want of an energy equation before T20-VOF-04; a missing or non-positive `cp`/`kappa`, `cp` and `Cp` disagreeing, `Prt` not positive, `dSigmaDT` without `T0`, and a checkpoint without `T` (`Error::Config`, not downgradable) | isothermal: the entry not read (`-permissive`). Honoured with no pair test: `solvers/T` and `laplacian(kappaEff,T)` (a solver tolerance does not move the answer, and on the fixtures' orthogonal meshes neither does the non-orthogonal correction), `grad(T)` (the fixtures' upwind convection and orthogonal meshes never read it); `sigmaMin` is paired by §87's own floor test `marangoni::tests::the_linear_closure_is_the_one_young_goldstein_and_block_assume`; `Cp` is a spelling of `cp`, held by `the_energy_entries_are_read_from_the_case` step (c) | `vof::tests::{the_energy_entries_are_read_from_the_case, the_energy_entries_that_cannot_be_honoured_are_refused_by_name, the_heat_capacity_flux_is_consistent_with_the_heat_capacity_it_advects, the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does}`; `vof_tests::a_two_phase_energy_run_refuses_what_it_cannot_honour`; `tests/vof_energy.rs` (the §20.7 gates) |
 | `phaseChangeModel`, `pSat`, `KunzCoeffs`, `MerkleCoeffs`, `SchnerrSauerCoeffs` (`UInf`, `tInf`, `n`, `Cc`, `Cv`), `LeeCoeffs` (`TSat`, `latentHeat`, `rEvap`, `rCond`), `phaseChangeTwoPhaseMixture` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-05, T20-VOF-06) | the three cavitation models of §20.8 (Kunz, Merkle, Schnerr-Sauer) through the mass-transfer hook: `pSat` and each model's coefficients, required and ranged as §20.8 states, Schnerr-Sauer's `Cc`/`Cv` defaulting to 1; the other models' Coeffs dictionaries ignored; Lee's thermal model of §20.9 with the energy equation, `LeeCoeffs`' four values required and ranged as §20.9 states | `vof_tests::a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer` (`phaseChangeModel`, `pSat`, `UInf`, `tInf`, `Cv`, `n`, and a zero-rate run byte-identical to the plain one; `Cc` against its own base with `pSat -1000`, where the dam break's air condenses, §20.8); `vof::tests::the_phase_change_entries_are_read_from_the_case`; `vof_tests::a_boiling_dam_break_runs_lee_and_each_entry_moves_the_answer` (`phaseChangeModel Lee`, `TSat`, `latentHeat`, `rEvap`, `rCond`, and Lee with zero rates byte-identical to the energy run); `vof::tests::the_lee_entries_are_read_from_the_case` | an unknown model (`unsupported`); `phaseChangeTwoPhaseMixture`, and without a model `pSat` or a Coeffs dictionary (`unsupported_note`), each **was silent** before T20-VOF-05; a missing or out-of-range value, `rho1 < rho2`, a sealed domain, a start-time `0/T`, RAS without `bounded` convection (§20.6) and a checkpoint of another model or of none (`Error::Config`, not downgradable); with Lee (§20.9) a missing `0/T`, the energy equation off in the library and `Co_lat >= 1` (`Error::Config`), `pSat` beside it and `LeeCoeffs` without a model (`unsupported_note`) | no phase change (`-permissive`) | `vof::tests::{the_phase_change_entries_are_read_from_the_case, the_phase_change_entries_that_cannot_be_honoured_are_refused_by_name, phase_change_refuses_a_sealed_domain_and_what_it_cannot_combine_with}`; `vof_tests::a_cavitating_run_refuses_what_it_cannot_honour`; `tests/vof_phase_change.rs` (the §20.8 gates); `vof::tests::{the_lee_entries_that_cannot_be_honoured_are_refused_by_name, lee_refuses_what_it_cannot_honour}`; `vof_tests::a_boiling_run_refuses_what_it_cannot_honour`; `tests/vof_stefan.rs` (the §20.9 gate) |
 | `phaseChangeModel InterfaceHeat`, `InterfaceHeatCoeffs` (`TSat`, `latentHeat`, `kinetics`, `sigma`, `molarMass`, `pRef`) in `ofgpu-vof` (`src/vof_interface_heat.rs`, SLO-02, §20.16); JSONC `vof.phaseChange` | the heat at the interface over the latent heat; `kinetics` `none` (default), `Tanasawa` with `sigma` and `molarMass`, `Schrage` with `pRef` as well | `vof_tests::an_interface_heat_run_reads_its_entries_and_moves_the_answer` (every entry moves `alpha.water` and `T`; the history's columns against the fields); §20.12's group G4H | what Lee's model refuses (no energy equation, a sealed domain, RAS without `bounded` convection, `backward`, another model's checkpoint, `rho1 < rho2`, `pSat`); a missing or out-of-range value; an unknown `kinetics` (`unsupported`); an entry the kinetics does not read, `InterfaceHeatCoeffs` without a model and, since SLO-02b, a `div(rhoPhi,T)` other than `Gauss upwind` (`unsupported_note`). Before SLO-02 the model was refused as unknown | `none` (`-permissive`) | `vof_tests::an_interface_heat_run_refuses_what_it_cannot_honour`; `tests/vof_interface_heat.rs` (the §20.16 gates) |
+| `layer`, `initialAge` in `InterfaceHeatCoeffs` (`src/vof_interface_layer.rs`, SLO-06, §20.17); JSONC `vof.phaseChange` | how the surface's thermal layer is found: `none` (default) by the cells, `age` by its law; `initialAge` the layer's age at a first start, s | `vof_tests::an_interface_heat_run_reads_its_entries_and_moves_the_answer` (both move `alpha.water` and `T`; `meanLayerAge` in the history with `age` alone); §20.12's group G4H | an unknown `layer` (`unsupported`); `initialAge` below 0, or beside `none` (`unsupported_note`); a checkpoint without `layerAge`; a turbulence model without `epsilon` and `omega` | `none` (`-permissive`) | `vof_tests::an_interface_heat_run_refuses_what_it_cannot_honour`; `tests/vof_interface_layer.rs` (the §20.17 gates) |
 | `solvers/p_rgh` GAMG keys in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-07) | `solver GAMG`, `preconditioner GAMG` (of PCG or PBiCGStab), and every §141.7 key (`smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `precision`, `mergeLevels`, `agglomerator`, read and refused by the shared reader exactly as §141.7 states), served by a `GamgBackend` of its own; `cacheAgglomeration` with `GamgBackend`'s meaning (§141.8: on, the aggregation kept and each new matrix re-gathered onto it; off, built at every solve) | `solver` and `smoother` by `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `solvers/p_rgh/solver GAMG` and `solvers/p_rgh/smoother` knobs); `cacheAgglomeration` by `vof::tests::the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves` (15 builds against 1); the others have no pair test here, because they are mapped by the shared reader, whose pairs are `tests/gamg_case.rs`'s (§141.7) | as §141.7; `solvers/U/solver`, `solvers/U/preconditioner`, `solvers/T/solver` and `solvers/T/preconditioner` naming GAMG (`unsupported_note`, naming p_rgh and SPEC-LIT 20.10), which before T20-VOF-07 failed at the first solve with `solve_gamg`'s internal-API message; a `u_solver` or `t_solver` naming GAMG in the library (`Error::Config` from `VofControls::validate` / `VofThermal::validate`) | `U`/`T`: PBiCGStab with the diagonal preconditioner for `solver GAMG`, the diagonal preconditioner for `preconditioner GAMG`, the entry's tolerances kept (`-permissive`) | `vof::tests::{the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name, the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves}`; `vof_tests::{a_gamg_entry_on_u_is_a_named_error, a_two_phase_energy_run_refuses_what_it_cannot_honour}`; `tests/vof_gamg.rs` (the §20.10 gates) |
 | `PIMPLE/nOuterCorrectors` and `ddtSchemes/default backward` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-08) | `nOuterCorrectors` 1 to 1024, the passes of §20.11's outer loop; `backward` (a `bounded` prefix read as the scheme): BDF2 on `U` and `T` with the BDF2 mass flux, `alpha` explicit, step 1 Euler | — | `nOuterCorrectors` 0 or above 1024 (`VofControls::validate`); `CoEuler`, `CrankNicolson <θ>`, `steadyState`, `localEuler` and any unparseable name (`unsupported`, menu `Euler`, `backward`); with `backward`: `-restartWrite`/`-restartFrom` and a `phaseChangeModel` (§20.8, §20.9), in the driver and in `Vof::enable_phase_change`; a step ratio above `1 + sqrt(2)` (`Vof::step`) | the scheme refusal: `Euler`; the count and the `backward` refusals are not downgradable | `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `PIMPLE/nOuterCorrectors` and `ddtSchemes/default` knobs); `vof_tests::{a_ddt_scheme_other_than_euler_is_a_named_error, a_zero_outer_corrector_count_is_a_named_error, a_backward_run_refuses_a_checkpoint_by_name, a_backward_run_refuses_phase_change_by_name, a_backward_outer_loop_dam_break_runs_and_reports_its_passes}`; `vof::tests::{a_ddt_scheme_other_than_euler_or_backward_is_refused_by_name_even_when_unparseable, phase_change_refuses_backward}`; `tests/vof_pimple.rs` (the §20.11 gates) |
 | the JSONC route of `ofgpu-vof` (`src/io/case_vof.rs`, `src/bin/vof.rs`, T20-VOF-09) | every key of §20.12's table marked honoured | the pairs of §20.12's table | every other key of the format, by its JSONC path (§20.12) | as §20.12 marks them, (P) | `io::case_vof::tests::every_vof_json_key_is_honoured_or_refused_by_name` (a pair or a refusal per key); `vof_tests::the_jsonc_<group>_case_writes_what_its_dictionary_twin_writes` (nine groups, byte for byte) |
@@ -2458,7 +2459,7 @@ every run (`alpha`, `U`, `p_rgh`, `phi`, `alphaPhi`, `rhoPhi`, `rho0`), what the
 case has of these: `T`, cells and faces; `phaseChangeModel <name>`, whose first
 four numbers are the mass evaporated, the heat used over `L`, the liquid at the
 start of the first run and that start's time; `superheatLiquid`, `superheatGas`,
-`superheatT` and `massOwed` of §20.16; `k`, `epsilon` or `omega`, and `nut
+`superheatT` and `massOwed` of §20.16 and, with `layer age`, `layerAge` and `layerBudget` of §20.17; `k`, `epsilon` or `omega`, and `nut
 <closure>`, cells and faces; and `deltaT`, the step an adaptive run takes next.
 `-restartFrom` puts them back, `nut` after the model has been initialised, and
 finds the interface of §20.16 again from `alpha`'s cells and faces. The resumed
@@ -3780,6 +3781,8 @@ differ.
 | `vof.phaseChange.rEvap` | Lee | `LeeCoeffs/rEvap` | honoured |
 | `vof.phaseChange.rCond` | Lee | `LeeCoeffs/rCond` | honoured |
 | `vof.phaseChange.kinetics` | InterfaceHeat (§20.16): `none` (default), `Tanasawa` or `Schrage` | `InterfaceHeatCoeffs/kinetics` | honoured; anything else refused, `none` under `-permissive` |
+| `vof.phaseChange.layer` | InterfaceHeat (§20.17): `none` (default) or `age` | `InterfaceHeatCoeffs/layer` | honoured; anything else refused, `none` under `-permissive` |
+| `vof.phaseChange.initialAge` | `layer age`: the layer's age at a first start, s, 0 (default) or more | `InterfaceHeatCoeffs/initialAge` | honoured; negative, or given to `none`, refused |
 | `vof.phaseChange.sigma` | Tanasawa, Schrage: the accommodation coefficient, above 0 and at most 1 | `InterfaceHeatCoeffs/sigma` | honoured; missing, or given to `none`, refused |
 | `vof.phaseChange.molarMass` | Tanasawa, Schrage: kg/mol, at most 1 | `InterfaceHeatCoeffs/molarMass` | honoured; missing, or given to `none`, refused |
 | `vof.phaseChange.pRef` | Schrage: the vapour's pressure, Pa, saturated at `TSat` | `InterfaceHeatCoeffs/pRef` | honoured; missing, or given to the others, refused |
@@ -4696,6 +4699,11 @@ to the surface from both sides over the latent heat. It has no coefficient to
 calibrate, where Lee's `r` (§20.9) is one. With any other model, or none,
 nothing of it is loaded, allocated or launched.
 
+**An insulated wall must be stated.** A JSONC `wall` without a `T` becomes a
+`thermalWallFunction`, which in a laminar run holds the wall at the temperature it
+starts with and lets heat in; with `vof.phaseChange` the start of a run names every
+such wall. It asks for `"T": { "type": "zeroGradient" }`.
+
 **The links of a crossing face.** A face crosses the interface when one of its
 cells has `alpha >= 1/2` and the other does not. `d` is the line between the
 two centres, of which `s d` lies on `P`'s side of the surface, and `n` the
@@ -5054,13 +5062,15 @@ run with this scheme.
 
 **At ship scale** the layer is as thin, 1 mm after 3 s and 5 mm after a minute, and a
 tank's cells are centimetres: a run of this model there does not resolve it
-and gives too little. A model of the unresolved layer is SLO-06's subject.
+and gives too little. `layer age` (§20.17) puts the layer's law in place of the
+cells it would need.
 
 **With RAS** (SLO-03) the conductivities of (20.16a) and of both phases' own
 equations carry `nu_t`. An eddy cannot cross the surface, and `nu_t` ought to
 fall to zero there; no closure of §20.6 makes it. On a mesh coarser than the
 surface's own layer the heat, and so the mass, is then too large, where a
-laminar run's is too small. That too is SLO-06's subject.
+laminar run's is too small. With `layer age` (§20.17) the crossing faces conduct
+by the molecular conductivity alone, and the eddies strain the layer instead.
 
 **Not claimed.** A boil-off rate of any tank. A carried column that also shears,
 mixes or splashes: E8 is a body motion. The limited profile on a mesh other than
@@ -5068,6 +5078,321 @@ hexahedra. The model on a non-orthogonal or strongly graded mesh, or on a wedge.
 A turbulent rate: RAS runs, with the error above. Nucleate boiling, a wall's contact line, `T_sat` that
 follows the pressure, vapour mixed with another gas. Under `single` a rate so small that a cell's mass per step is
 below `alpha`'s last digit is applied late, not lost.
+
+
+### 20.17 The surface's thermal layer by its age (SLO-06)
+
+*Sources:* derived here. The constant of the turbulent part: J. C. Lamont, D. S.
+Scott, *AIChE J.* 16 (1970) 513, cited, **not read**; the constant 0.4 is taken
+from ISIJ International 64 (2024) 1, eq. (5), which was read and which states it
+of them. No GPL-licensed source was consulted.
+
+`InterfaceHeatCoeffs { layer age; }`, or JSONC's `vof.phaseChange.layer`, for
+cells wider than the thermal layer under an evaporating surface. `none`, the
+default, is §20.16: no buffer of this section is allocated, no kernel of it is
+loaded or launched, and a run writes the bytes it wrote.
+
+**The law.** Let `z` be the depth under the surface and let the flow near it be
+that of a strain, `w = -b z` towards the surface with `b` the divergence of the
+velocity along it, `b = -n . grad u . n`. The heat equation is `th_t - b z th_z =
+a th_zz`. Put `th = th_inf erf(z/l)`, `l = l(t)`, and `y = z/l`. Then `th_t =
+-(l'/l) y th'`, `b z th_z = b y th'` and `th'' = -2 y th'`, so that `-l'/l - b =
+-2 a/l^2`, or `(l^2)' = 4 a - 2 b l^2`. With `l = 2 (a tau)^(1/2)`
+
+```
+d tau/dt = 1 - 2 b tau                                                       (20.17a)
+```
+
+for any `b(t)`. `tau` is the layer's **age**: the time since the surface was made,
+at `b = 0`; it is less where the surface stretches (`b > 0`) and more where it
+shrinks. It holds no diffusivity. `b` is one number on both sides of a surface,
+since the velocity along it is, and so one age serves the liquid and the gas,
+each with its own `a_i = k_i/(rho_i cp_i)`.
+
+**The distance.** (20.16a) conducts from the mean of what lies between the cell's
+inner face and the surface. That is a depth `L = (s_i + 1/2) |d|` along the face's
+line, `s_i |d|` the side's share of it, and `L |n . e|` along the normal. The mean
+of `erf(z/l)` over that depth is
+
+```
+G(xi) = erf(xi) - (1 - exp(-xi^2))/(xi pi^(1/2)),   xi = L |n . e|/(2 (a_i tau)^(1/2))
+```
+
+and its slope at the surface `1/(pi a_i tau)^(1/2)`. The conductance that turns
+the one into the other through the projected area `|Sf| |n . e|` is `k_i |Sf|/D_i`,
+
+```
+D_i = G(xi) (pi a_i tau)^(1/2)/|n . e|                                       (20.17b)
+```
+
+in place of `L/2`. For a small `xi` it is `L/2 (1 - xi^2/6 + xi^4/30 - ...)`: a mesh
+that resolves the layer gets §20.16's distance, and nothing is switched. The
+kernel takes the series, `sum (-1)^n xi^(2n)/((n + 1)! (2 n + 1))` to ten terms,
+below `xi = 1/2`, where the two terms of `G` cancel, and (20.17b) above. A step
+conducts by `tau^(1/2) = (tau_0^(1/2) + tau_1^(1/2))/2`, `tau_0` and `tau_1` the ages at
+its two ends: the exact mean of `tau^(-1/2)` at `b = 0`, from an age of 0 too.
+
+**The age of a cell.** It is a field of the cells near the surface; elsewhere a
+cell knows none (the field is below 0). In each step, after the `alpha` solve:
+
+1. *Carried.* What a layer lacks of its far heat goes with `tau^(1/2)`, so a
+   cell's root is the mean of the roots in the liquid it holds: what stays of its
+   own and what its faces bring, by §20.3's limited flux `F` summed over the
+   sub-cycles,
+
+   ```
+   tau_c^(1/2) = (w_c (tau_c^0)^(1/2) + sum_in |F| dt tau_up^(1/2))/(w_c + sum_in |F| dt)
+   w_c   = max(alpha^0 V - sum_out F dt, 0)                                  (20.17c)
+   ```
+
+   over those that know an age. It is a mean: an age that is uniform stays so (it
+   is computed about the first of its terms, so to the last bit but for the sum of
+   steps), and none outside the ages around it appears at any Courant number. A
+   step whose interface Courant number is above 1 is carried in as many parts, 16
+   at most, so that an age does not fall behind its surface.
+2. *Aged.* The surface's cells are those of `alpha >= 1/2` with a crossing face.
+   There (20.17a) is integrated exactly over the step for a constant `b`,
+
+   ```
+   tau_1 = tau_0 e^(-x) + dt (1 - e^(-x))/x,   x = 2 b dt                    (20.17d)
+   ```
+
+   It is held under 1e12 s, since in a flow that converges for ever it grows
+   without a limit. **A surface that knows no age is new, `tau_0 = 0`**: one opened
+   by a splash or a bubble, further than two cells from any other.
+3. *Held to its budget*: below, (20.17h).
+4. *Spread.* Two layers of cells on both sides take the mean, by the faces'
+   areas and of the roots, of the neighbours that know one. So a surface that
+   moves into a cell finds the age of the surface it is.
+
+Every outer pass starts from the age at the step's start.
+
+**`b` from the liquid.** In a cut cell the velocity is the mixture's and carries
+the gas's. So `b` is taken from the first cell, from the surface inwards along
+`-n` and at most five cells deep, that has `alpha >= 0.999` with all its neighbours,
+
+```
+b = -(1/V) sum_f (n . Sf) (n . (u_f - u_c))                                  (20.17e)
+```
+
+`u_f` linear, `n` the surface cell's own plane (§20.15) or, without one, that across
+its crossing faces. Of a patch's `u_f - u_c` only the part across the patch
+counts: **the shear beside a wall is the wall's layer and not the surface's.** With
+a no-slip wall's own velocity, `n` oblique, a wall cell of 50 mm found `b = -10` to
+`-20` 1/s for as long as the liquid ran up the wall, and its age grew without end.
+Where there is no such cell, a thin film or spray, `b = 0`; the
+run's last lines print the share of the surface, over the steps, of which this is
+so.
+
+**The budget.** The missing heat of the surface is `S = sum A tau^(1/2)` times a
+constant. Strain changes `A` by `e^(int b)` and `tau^(1/2)` by `e^(-int b)`: it moves
+missing heat and makes none. Conduction alone makes it, so that over any run
+
+```
+S_1 <= P_1,   P_1 = P_0 + sum A ((tau_0 + dt)^(1/2) - tau_0^(1/2))            (20.17h)
+```
+
+`P` begins as the first step's `S`. The mesh does not know this: its area is that of
+the cells' planes and `b` is taken one cell or more below them, where a wave is
+already weaker; in the tank below `b` finds about 60 % of the area's change
+before the surface breaks. So in each step the gains of `tau^(1/2)` where `b < 0`,
+over `(tau_0 + dt)^(1/2)`, are granted all by the one part, 0 to 1, for which `S_1`
+keeps to `P_1`. A surface that is not compressed is never touched. A cell of the
+surface where liquid enters through a patch adds its own `A tau^(1/2)` to `P`, since
+that liquid brings a layer the budget cannot know. The part is one number for the
+whole surface: it is a bound on a sum and says nothing of where the excess arose.
+`S` may well be less than `P`, and is when surface closes on itself.
+
+**Turbulence.** Lamont and Scott give the transfer coefficient of a surface over
+small eddies as `k_L = 0.4 (a/nu)^(1/2) (nu eps)^(1/4)`. A steady (20.17a) has `tau =
+1/(2 b)`, and so `k_L = (a/(pi tau))^(1/2) = (2 a b/pi)^(1/2)`. The two are equal for
+
+```
+b_t = 0.08 pi (eps/nu)^(1/2) = 0.2513 (eps/nu)^(1/2)                         (20.17f)
+```
+
+With a RAS closure it is added to `b`, from the same cell, `nu` the liquid's; `eps`
+is the closure's field at the step's start, or `0.09 k omega`. The crossing faces
+then conduct by the **molecular** `k_i` alone; the phases' own equations keep
+`rho_k cp_k nu_t/Pr_t`. This is not `b_t` calibrated on anything here, and the
+closure's `eps` at a free surface is not that of a measured one.
+
+**At the start.** With `initialAge` above 0, s, the case's `T` is what is found far
+from the surface. At a first start each cell's `th_i` is multiplied by the mean of
+`erf(z/(2 (a_i tau)^(1/2)))` over its own depths under the nearest surface: `z_c -+
+W/2`, `W = (sum_i (n_i w_i)^2)^(1/2)` with `w` the cell's box, or in a cut cell from 0
+to `W` times the phase's fraction. `T` follows by (20.16g). It is done on the host, once.
+
+**Checkpoint and history.** `layerAge` and `P`, `layerBudget`, are kept with §20.6's
+fields and put back, bit for bit; a case with `layer age` refuses a checkpoint
+without them, and one without the key passes them by. `tankHistory.csv` has one more column,
+
+```
+meanLayerAge = (sum A/sum A tau^(-1/2))^2,   s                               (20.17g)
+```
+
+over the crossing faces' projected areas: the age whose flux is the surface's
+mean. It is empty before the first step.
+
+**Tests** (`tests/vof_interface_layer.rs`). G1 asserts under f64; the rest print,
+and print MISSED where they miss.
+
+| test | build | checks |
+|---|---|---|
+| `g1_the_kernels_follow_the_twin` | both | the kernels launched on scattered inputs against the f64 twin; the twin's distance against midpoints of the profile |
+| `g2_the_strain_of_a_surface_and_its_age` | both | a level and an oblique plane in a plane and an axisymmetric strain, steady and `3 sin(w t)`, against (20.17a) by Runge and Kutta |
+| `g3_a_carried_surface_keeps_its_age` | both | a plane carried 20 cells at Courant numbers 0.4 to 7, of one age and with a younger stripe |
+| `g4_a_half_space_on_any_cell`, its `_with_thinc`, `g4_a_layer_that_is_there_at_the_start` | both | §20.16's E8 column on 20 to 5 mm |
+| `g4_a_half_space_on_cells_of_the_layers_size` | both, `#[ignore]` | the same on 2 and 1 mm |
+| `g5_a_tank_on_two_coarse_meshes`; `g5_a_tank_on_three_meshes` | both; f64, `#[ignore]` | §20.16's E6 tank |
+| `g6_what_blowing_does_to_the_law`, `g7_the_flux_under_a_uniform_dissipation` | both | E1 and E2, no bar; (20.17f) |
+| `g8_strain_makes_no_missing_heat` | both | a tank driven until its surface breaks: `S` against (20.17h), with the test's own areas; asserted |
+| `g9_a_wave_that_does_not_break` | f64, `#[ignore]` | waves of 5 and 20 mm for 20 periods against an ideal wave's strain; G5 prints the same row |
+| `vof_tests::a_resumed_run_is_the_straight_one`, `a_checkpoint_of_another_run_is_refused_by_name` | both | the age in a checkpoint, laminar and with kOmegaSST |
+
+**Measured** (2026-12-25, f64 / single). Rows that miss are marked.
+
+| gate | what | f64 | single | bar |
+|---|---|---|---|---|
+| G1 | conductances of 681 crossing faces, `xi` 2.6e-5 to 2.9e3, against the twin | 1.3e-15 | 3.9e-6 | 1e-12 / 1e-5 |
+| G1 | the carrying; the spread; the strain; the age | 4.1e-15; 2.2e-15; 1.1e-16; 2.6e-16 | 2.7e-6; 5.5e-7; 4.6e-8; 1.1e-7 | the same |
+| G1 | what a cell makes, holds and gains; the budget and its part | 5.8e-16; 2.2e-16 | 1.8e-7; 1.8e-7 | the same |
+| G1 | the twin's distance against midpoints of the profile | 3.0e-6 | 3.0e-6 | 1e-5 |
+| G2 | level, plane and axisymmetric: `b`; the age | 3.0e-15; 5.9e-5 | 2.2e-7; 5.9e-5 | 1 % |
+| G2 | slope 0.5, all eight: `b` of the plane as the test states it | 0.3 to 1.1 % | the same | 3 % |
+| G2 | slope 0.5, plane, steady: `b`; age | 2.1; 1.1 % | the same | 3 % |
+| G2 | the same, `3 sin(w t)` | 2.7; 3.9 % | the same | 3 %, age **MISSED** |
+| G2 | slope 0.5, plane, THINC, steady | 0.8; 0.4 % | the same | 3 % |
+| G2 | the same, `3 sin(w t)` | 60; 51 % | the same | 3 %, both **MISSED** |
+| G2 | slope 0.5, axisymmetric, steady | 9.3; 7.2 % | the same | 3 %, both **MISSED** |
+| G2 | the same, `3 sin(w t)` | 8.9; 11 % | the same | 3 %, both **MISSED** |
+| G2 | slope 0.5, axisymmetric, THINC, steady | 2.4; 1.9 % | the same | 3 % |
+| G2 | the same, `3 sin(w t)` | 2.2; 19 % | the same | 3 %, age **MISSED** |
+| G3 | one age, or a younger stripe's range, four Courant numbers | 3.2e-15 | 2.7e-7 | 1e-12 / 1e-6 |
+| G8 | `S/P - 1` at its largest after 1 s; at the end, 3 s | 2.5 %; below 0 | 2.5 %; below 0 | 5 % |
+| G7 | flux under `eps` uniform, W/m2, of 1857.6 by hand | 1842.5 (0.81 %) | 1845.2 (0.67 %) | 2 % |
+
+G4, of the half space, and in brackets without the key; f64 / single where both ran.
+"Carried" is 10 mm across the cells:
+
+| cells | at rest | carried, compression | carried, THINC | bar |
+|---|---|---|---|---|
+| 20 mm | 1.010 / 1.010 (0.043) | 1.011 / 1.013 (0.055) | 1.025 / 1.025 (0.056) | 3 % |
+| 10 mm | 1.008 / 1.008 (0.080) | 1.030 / 1.031, single **MISSED** (0.092) | 1.016 / 1.016 (0.092) | 3 % |
+| 5 mm | 1.003 / 1.003 (0.143) | 1.032 / 1.033 **MISSED** (0.181) | 1.026 / 1.026 (0.180) | 3 % |
+| 2 mm | 1.012 (0.582) | 1.068 (0.466) | 1.072 (0.476) | 13 % |
+| 1 mm | 1.021 (0.590) | 1.121 (0.766) | 1.129 (0.778) | 13 % |
+| 5 s old, 20 mm | 0.980 / 0.981 | 0.991 / 0.995 | 1.017 / 1.018 | 3 % |
+| 5 s old, 10 mm | 0.999 / 0.999 | 1.074 / 1.076 **MISSED** | 1.037 / 1.038 **MISSED** | 3 % |
+| 5 s old, 5 mm | 1.016 / 1.016 | 1.080 / 1.081 **MISSED** | 1.075 / 1.076 **MISSED** | 3 % |
+| 5 s old, 2 mm | 0.983 / 0.983 | 1.209 / 1.210 **MISSED** | 1.234 / 1.235 **MISSED** | 3 % |
+
+The column 5 s old started from an age of 0 in its place evaporates 2.93 times
+as much.
+
+**What the misses are.** *G2.* On the plane as the test states it `b` is within 1.2 %
+on every row. What grows is the plane's own shape: transported obliquely through
+the mesh for 400 steps, `alpha` no longer has the plane's normal, and `b` turns with
+twice that angle. Under `3 sin(w t)` the age multiplies an error of `b` by
+`e^(-2 int b dt)`, 6.8 here over the half period in which `b < 0`. THINC in 2-D loses the plane altogether where the strain
+reverses. *G4.* The columns that start with a layer 5 s old have a gas
+layer of 5 mm, partly on the mesh: at rest they are within 2 %, and carried the
+convection spreads it, the more the finer the cells, as it does at 1 and 2 mm above.
+
+**G5: at rest and at resonance.** §20.16's E6, nitrogen 2 K above `T_sat` in 0.2 m,
+five natural periods, f64, kg per 0.01 m of depth; the half space gives 1.805e-5:
+
+| cells | at rest, of the half space | at resonance, kg | resonance over rest | an ideal wave's | `b`, 1/s | age at the end, s |
+|---|---|---|---|---|---|---|
+| 25 x 20 | 1.017 | 1.901e-5 | 1.035 | 1.023 | 1.40 (1.64) | 2.53 |
+| 50 x 40 | 1.002 | 1.920e-5 | 1.062 | 1.026 | 1.73 (1.72) | 2.32 |
+| 100 x 80 | 1.007 | 2.026e-5 | 1.115 **MISSED** | 1.027 | 2.00 (1.75) | 1.83 |
+
+At rest the bar is 3 %. At resonance the two coarser are 6.2 and 5.2 % from the
+finest, of 10 %. In single the two coarser meshes give 1.004 and 1.012 at rest and
+1.890e-5 and 1.934e-5 at resonance.
+
+`b` is the root mean square over the surface and the run; beside it that of the
+first mode's own, `k A' cos(k x)` with `A` from the centroid. Without the key the two
+finer meshes gave 0.21 and 0.41 of the half space at rest.
+
+**G9: a wave that does not break.** An ideal standing wave strains its layer to and
+fro and gives it back. A piece of surface stretched by `s` since the start has, by
+(20.17a), `tau = int s^2 dt/s^2`; 400 pieces are followed in the potential flow of
+the wave that the run makes, and the mass over that at rest follows. The bar is 5 %
+off it, for G5 too, which is the same matter: **what G5 gives over rest on the finer
+meshes is for the most part an error, not a wave's doing.** 0.12 m deep, 0.8 of the
+first mode's frequency, 20 periods, f64. First runs of `ofgpu-vof` with a ramp of
+two periods, measured once, with two other laws beside this one: the law before
+(20.17h), and this one with `b = 0`:
+
+| wave, cells | ideal | this law | before (20.17h) | `b = 0` |
+|---|---|---|---|---|
+| 5 mm, 25 | 1.001 | 1.049 | 1.004 | 1.039 |
+| 5 mm, 50 | 1.001 | 1.104 **MISSED** | 1.057 **MISSED** | 1.096 **MISSED** |
+| 20 mm, 25 | 1.012 | 1.082 **MISSED** | 0.990 | 1.055 |
+| 20 mm, 50 | 1.013 | 1.206 **MISSED** | 1.006 | 1.141 **MISSED** |
+
+`g9`, without the ramp: 4.3 mm, 1.100 on 25 and 1.137 on 50 cells of an ideal 1.001;
+17 mm, 1.063 and 1.114 of 1.008 and 1.009; all four **MISSED**. So this law gives a gentle
+wave 5 to 19 % too much, more on finer cells. The larger part is there with `b = 0`,
+the age then exact (10.36 s) and the area within 1 %: it is not the law's but, as in G4's carried
+columns, that of the heat, whose layer the transport spreads while the surface moves
+through the cells. The rest is `b`'s. The law before was nearer because two
+errors cancelled: its ages ran to 25 and 250 s in a run of 10 s.
+
+**A tank that breaks its surface.** Nitrogen 2 K above `T_sat`, 0.4 m deep, 1.2 x
+1.2 x 0.8 m with an open top, swayed 0.03 m in 1.1 s and rolled 4 degrees in 1.403 s; `S/P` with the cells' areas
+and ages at every step, at its largest after the first second and at the end:
+
+| cells | law | largest | end | age, s | kg |
+|---|---|---|---|---|---|
+| 24 x 24 x 16 | before | 2.8e3 | 2.7e3 | 1.0e3 | 1.22e-2 |
+| 24 x 24 x 16 | this | 1.016 | 0.61 | 3.0 | 2.36e-2 |
+| 48 x 48 x 32 | this | 1.003 | 0.41 | 1.6 | 3.29e-2 |
+| 24 x 24 x 16 | `b = 0` | 1.40 | 1.14 | 7.7 | 1.87e-2 |
+
+Before, the walls' shear had made cells beside them tens of thousands of seconds
+old within 3.5 s, and means of `tau`, not of its root, handed that age on. **The mass
+is not converged**, 1.4 times as much on half the cell, and nothing here says which is
+right: at rest it is 1.51e-2.
+
+**With kOmegaSST.** §20.6's R6, the same tank on 50 x 40 cells for one period:
+
+| kg in one period | `layer none` | `layer age` |
+|---|---|---|
+| laminar | 8.35e-7 | 8.14e-6 |
+| kOmegaSST | 6.23e-6 | 8.26e-6 |
+
+A half space at rest gives 8.07e-6 in that time. By the cells the closure's
+conductivity decided the rate, 7.5 times the laminar one; by its age the closure
+adds 1.5 %.
+
+**What the law leaves out** (G6).
+
+- *Blowing.* What evaporates crosses the layer. Of a similarity solution at rest the
+  flux is `exp(-e^2)/(1 -+ erf(e))` of the law's, `e pi^(1/2) = Ja exp(-e^2)/(1 -+ erf(e))`,
+  `Ja = cp_i dT/L`: +1.3 % for liquid nitrogen 2 K above `T_sat`, and **-25 % for its
+  gas 100 K above**, where the law's rate is too large. Neither is corrected. E1 and
+  E2 resolve their layers and do not feel the law.
+- *A surface that breaks up.* (20.17a) makes a new surface at every tear, and what
+  tears is what the mesh carries; the missing heat of surface that closes on itself is
+  lost. (20.17h) bounds `S` from above and not from below, so that `S/P` falls once
+  the surface breaks and the mass grows with the mesh, as in the table above.
+- *A wall's contact line*, where the layer is not one of a strained plane.
+- *`b` on a staircase*: one cell or more under the surface, so waves shorter than a
+  few cells strain it by less than they do.
+- *Layers thicker than the cell's depth*, and heat that reaches the layer from
+  elsewhere: the law knows one age and one far temperature, the cell's.
+
+**What it costs.** 400,000 cells (100 x 80 x 50, the tank above, 120 steps, history on),
+f64, RTX 5070 Ti, the best of five: 82.8 ms a step without the key, 82.8 for the
+program before this section and 83.4 with it, whose pressure solves differ. Over the
+first 40 steps, before (20.17h) was in, 89.3 without and 93.3 with. No transfer is
+added to a step.
+
+**Not claimed.** A boil-off rate of any tank. The rate under a closure: `b_t` is
+Lamont and Scott's, for the `eps` of a closure that does not know the surface.
 
 ---
 

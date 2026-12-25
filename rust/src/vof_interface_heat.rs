@@ -35,6 +35,7 @@ use crate::ldu::GpuLduMatrix;
 use crate::mesh::GpuMesh;
 use crate::solver::{self, SolverKernels, SolverWorkspace};
 use crate::vof::{VofProperties, VofThermal};
+use crate::vof_interface_layer::{first_layer, FirstSurface, Layer, LayerStep, SurfaceLayer};
 use crate::{DVec3, Label, Scalar, Vec3};
 
 /// The universal gas constant, J/(mol K) (2019 SI, exact to the digits here).
@@ -167,6 +168,9 @@ pub struct HeatMeasure {
     pub area: f64,
     /// `sum alpha V th / sum alpha V` of the liquid's own `th`, K.
     pub mean_superheat: f64,
+    /// s, the age that gives the area's mean flux; with `layer age` alone,
+    /// and where there is a surface.
+    pub mean_age: Option<f64>,
 }
 
 /// §20.16's state. Allocated, and its kernels loaded, by
@@ -179,6 +183,7 @@ pub(crate) struct InterfaceHeat {
     cp: [Scalar; 2],
     /// `rho cp / Prt` of each phase.
     kt: [Scalar; 2],
+    rho_cp: [Scalar; 2],
     kinetic: KineticConstants,
 
     planes_k: CudaFunction,
@@ -252,6 +257,9 @@ pub(crate) struct InterfaceHeat {
 
     heat_mass: f64,
     evaporated_mass: f64,
+
+    /// §20.17's state, for `layer age` alone.
+    pub(crate) layer: Option<Layer>,
 }
 
 impl InterfaceHeat {
@@ -264,12 +272,20 @@ impl InterfaceHeat {
         t_sat: Scalar,
         latent: Scalar,
         kinetics: Kinetics,
+        layer: SurfaceLayer,
     ) -> Result<Self> {
         let g = KernelSet::new(gpu, crate::kernels::VOF_INTERFACE_GRAVITY)?;
         let k = KernelSet::new(gpu, crate::kernels::VOF_INTERFACE_HEAT)?;
         let (n, nl, nif, nbf) = (m.n_cells.max(1), m.n_local().max(1), m.n_internal_faces, m.n_boundary_faces.max(1));
         let two = |n: usize| -> Result<[DevBuf<Scalar>; 2]> { Ok([gpu.zeros(n)?, gpu.zeros(n)?]) };
         let (len, b_len, opp, b_opp) = Self::lines(gpu, m)?;
+        let layer = match layer {
+            SurfaceLayer::Resolved => None,
+            SurfaceLayer::Age { initial } => {
+                let a = [th.kappa1 / (props.rho1 * th.cp1), th.kappa2 / (props.rho2 * th.cp2)];
+                Some(Layer::new(gpu, m, initial, a, props.mu1 / props.rho1)?)
+            }
+        };
         Ok(Self {
             t_sat,
             latent,
@@ -277,6 +293,7 @@ impl InterfaceHeat {
             k: [th.kappa1, th.kappa2],
             cp: [th.cp1, th.cp2],
             kt: [props.rho1 * th.cp1 / th.prt, props.rho2 * th.cp2 / th.prt],
+            rho_cp: [props.rho1 * th.cp1, props.rho2 * th.cp2],
             kinetic: KineticConstants::new(kinetics, f64::from(t_sat), f64::from(latent), f64::from(props.rho2)),
             planes_k: g.func("vofInterfacePlanes")?,
             links_k: k.func("vofIhLinks")?,
@@ -328,6 +345,7 @@ impl InterfaceHeat {
             sums: [gpu.zeros(n)?, gpu.zeros(n)?, gpu.zeros(n)?],
             heat_mass: 0.0,
             evaporated_mass: 0.0,
+            layer,
         })
     }
 
@@ -439,10 +457,71 @@ impl InterfaceHeat {
         }
         std::mem::swap(&mut self.faces, &mut self.faces0);
         std::mem::swap(&mut self.b_faces, &mut self.b_faces0);
-        self.link(gpu, fvk, m, alpha, grad, eps_n, None)?;
+        self.link(gpu, fvk, m, alpha, grad, eps_n, None, None)?;
         std::mem::swap(&mut self.faces, &mut self.faces0);
         std::mem::swap(&mut self.b_faces, &mut self.b_faces0);
+        if let Some(l) = self.layer.as_mut() {
+            field_ops::copy_field(gpu, fldk, &mut l.age0, &l.age, n)?;
+            l.begin_step();
+        }
         Ok(())
+    }
+
+    /// SPEC-LIT 20.17: the temperatures under a layer of `initialAge`, at a
+    /// first start, on the planes [`Self::begin_step`] left; and `T` of them.
+    /// Nothing without an age. The caller evaluates `T`'s faces.
+    pub(crate) fn seed_layer(&mut self, gpu: &Gpu, m: &GpuMesh, t: &mut GpuScalarField, alpha: &DevBuf<Scalar>) -> Result<bool> {
+        let Some(l) = self.layer.as_ref().filter(|l| l.initial > 0.0) else { return Ok(false) };
+        let n = m.n_cells;
+        let wide = |b: &DevBuf<Vec3>| -> Result<Vec<DVec3>> {
+            let v = |v: &Vec3| DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z));
+            Ok(gpu.download(b)?.iter().take(n).map(v).collect())
+        };
+        let (c, normal, dist) = (wide(&m.c)?, wide(&self.normal)?, gpu.download(&self.dist)?);
+        let a: Vec<f64> = gpu.download(alpha)?.iter().take(n).map(|a| f64::from(*a)).collect();
+        let plane = |c: usize| twin::Plane { n: normal[c], dist: f64::from(dist[c]) };
+        let mut points = Vec::new();
+        let mut cut = |p: usize, o: usize, d: DVec3, at: f64| {
+            let (x, y) = (plane(p), plane(o));
+            if let Some((s, n)) = twin::crossing(a[p], a[o], &x, &y, d) {
+                let s = if x.n.mag() == 0.0 && y.n.mag() == 0.0 { at } else { s };
+                points.push((p, c[p] + d * s, n));
+            }
+        };
+        let (own, nei, w) = (gpu.download(&m.owner)?, gpu.download(&m.neighbour)?, gpu.download(&m.weights)?);
+        let pairs: Vec<[usize; 2]> = (0..m.n_internal_faces).map(|f| [own[f] as usize, nei[f] as usize]).collect();
+        for (&[p, o], w) in pairs.iter().zip(&w) {
+            cut(p, o, c[o] - c[p], 1.0 - f64::from(*w));
+        }
+        let (cells, nbr, mate) = (gpu.download(&m.b_face_cells)?, gpu.download(&m.b_nbr_cell)?, gpu.download(&m.b_nbr_face)?);
+        let (b_cf, b_w) = (gpu.download(&m.b_cf)?, gpu.download(&m.b_weights)?);
+        let v = |v: Vec3| DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z));
+        for i in 0..m.n_boundary_faces {
+            let p = cells[i] as usize;
+            if let (Ok(o), Ok(j)) = (usize::try_from(nbr[i]), usize::try_from(mate[i])) {
+                cut(p, o, v(b_cf[i]) - c[p] + c[o] - v(b_cf[j]), 1.0 - f64::from(b_w[i]));
+            }
+        }
+        let g = FirstSurface { c, width: wide(&self.width)?, alpha: a, points, pairs };
+        let share = first_layer(&g, l.root_a.map(|r| 2.0 * f64::from(r) * f64::from(l.initial).sqrt()));
+
+        let mut now = [gpu.download(&self.th[0])?, gpu.download(&self.th[1])?];
+        let mut tt = gpu.download(&t.f)?;
+        for c in 0..n {
+            for (th, share) in now.iter_mut().zip(&share) {
+                th[c] = (f64::from(th[c]) * share[c]) as Scalar;
+            }
+            let hold = [g.alpha[c] * f64::from(self.rho_cp[0]), (1.0 - g.alpha[c]) * f64::from(self.rho_cp[1])];
+            let mixed = (hold[0] * f64::from(now[0][c]) + hold[1] * f64::from(now[1][c])) / (hold[0] + hold[1]);
+            tt[c] = (f64::from(self.t_sat) + mixed) as Scalar;
+        }
+        for (k, th) in now.iter().enumerate() {
+            gpu.write(&mut self.th[k], th)?;
+            gpu.write(&mut self.th0[k], th)?;
+        }
+        gpu.write(&mut t.f, &tt)?;
+        gpu.write(&mut self.written, &tt)?;
+        Ok(true)
     }
 
     /// What a checkpoint keeps: `th` of the liquid and of the gas, the `T`
@@ -460,6 +539,15 @@ impl InterfaceHeat {
             gpu.write(to, from)?;
         }
         [self.evaporated_mass, self.heat_mass] = totals;
+        Ok(())
+    }
+
+    /// The `T` the phases last gave, for one `initialise` has written over
+    /// ([`Self::seed_layer`]); nothing without that.
+    pub(crate) fn unseed(&self, gpu: &Gpu, fldk: &FieldKernels, m: &GpuMesh, t: &mut GpuScalarField) -> Result<()> {
+        if self.layer.as_ref().is_some_and(|l| l.initial > 0.0) {
+            field_ops::copy_field(gpu, fldk, &mut t.f, &self.written, m.n_cells)?;
+        }
         Ok(())
     }
 
@@ -571,7 +659,8 @@ impl InterfaceHeat {
     }
 
     /// (20.16a), (20.16b): the planes of `alpha`, then the links of every face,
-    /// at the temperatures the step starts from.
+    /// at the temperatures the step starts from. With §20.17's age and a
+    /// `step`, the age goes with it first and the links conduct by it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn link(
         &mut self,
@@ -582,6 +671,7 @@ impl InterfaceHeat {
         grad: GradScheme,
         eps_n: Scalar,
         nut: Option<&DevBuf<Scalar>>,
+        step: Option<LayerStep<'_>>,
     ) -> Result<()> {
         let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
         fv::fvc_grad_scalar_scheme(gpu, fvk, &mut self.grad, alpha, m, grad)?;
@@ -610,6 +700,17 @@ impl InterfaceHeat {
                 .launch(cfg_for(n))?;
         }
         let ([k1, k2], [t1, t2]) = (self.k, self.kt);
+        let layered = match (self.layer.as_mut(), step) {
+            (Some(l), Some(s)) => {
+                l.advance(gpu, m, alpha, &self.normal, s, &mut self.sums)?;
+                true
+            }
+            _ => false,
+        };
+        let (layer, nowhere) = (Label::from(layered), &self.dist);
+        let (root, [a1, a2]) = self.layer.as_ref().filter(|_| layered).map_or((nowhere, [0.0; 2]), |l| (&l.root, l.root_a));
+        // SPEC-LIT 20.17: at the surface the molecular conductivity alone.
+        let nut = nut.filter(|_| self.layer.is_none());
         let use_nut = Label::from(nut.is_some());
         let nut = nut.unwrap_or(&self.dist);
         let c = self.kinetic;
@@ -647,6 +748,10 @@ impl InterfaceHeat {
                     .arg(&flux)
                     .arg(&b)
                     .arg(&self.t_sat)
+                    .arg(&layer)
+                    .arg(root)
+                    .arg(&a1)
+                    .arg(&a2)
                     .arg(&il)
                     .launch(cfg_for(nif))?;
             }
@@ -686,6 +791,10 @@ impl InterfaceHeat {
                     .arg(&flux)
                     .arg(&b)
                     .arg(&self.t_sat)
+                    .arg(&layer)
+                    .arg(root)
+                    .arg(&a1)
+                    .arg(&a2)
                     .arg(&bl)
                     .launch(cfg_for(nbf))?;
             }
@@ -1043,9 +1152,24 @@ impl InterfaceHeat {
             pending_mass: total(gpu, k, ws, &self.pend, n)?,
             liquid_heat: total(gpu, k, ws, ql, n)?,
             vapour_heat: total(gpu, k, ws, qv, n)?,
-            area: total(gpu, k, ws, area, n)?,
+            area: 0.0,
             mean_superheat: 0.0,
+            mean_age: None,
         };
+        match self.layer.as_mut() {
+            None => out.area = total(gpu, k, ws, area, n)?,
+            Some(l) => {
+                solver::device_sum(gpu, k, &mut ws.num, area, &mut ws.partials, n)?;
+                l.put(gpu, &ws.num, 0)?;
+                l.by_root(gpu, ql, area, n)?;
+                solver::device_sum(gpu, k, &mut ws.num, ql, &mut ws.partials, n)?;
+                l.put(gpu, &ws.num, 1)?;
+                let [area, by_root] = l.read_pair(gpu)?;
+                out.area = area;
+                // A new surface has no age and an endless sum: 0.
+                out.mean_age = (area > 0.0).then(|| (area / by_root).powi(2));
+            }
+        }
         unsafe {
             gpu.stream()
                 .launch_builder(&self.liquid_heat_k)
@@ -1060,6 +1184,16 @@ impl InterfaceHeat {
             out.mean_superheat = total(gpu, k, ws, ql, n)? / liquid;
         }
         Ok(out)
+    }
+
+    /// Of the steps each cell was the surface's in this run, all together, the
+    /// share in which no liquid was near enough to give `b`; `None` without
+    /// an age.
+    pub(crate) fn still_share(&self, gpu: &Gpu, k: &SolverKernels, ws: &mut SolverWorkspace, n: usize) -> Result<Option<f64>> {
+        let Some(l) = &self.layer else { return Ok(None) };
+        let [seen, still] = l.counts();
+        let seen = total(gpu, k, ws, seen, n)?;
+        Ok(Some(if seen > 0.0 { total(gpu, k, ws, still, n)? / seen } else { 0.0 }))
     }
 
     /// `T - T_sat` of the liquid and of the gas, from the last solve.
@@ -1099,12 +1233,13 @@ impl InterfaceHeat {
 pub mod twin {
     use super::{KineticConstants, Link};
     use crate::mesh::HostMesh;
-    use crate::vof_interface_gravity::twin::{crossing, Plane};
+    use crate::vof_interface_layer::twin as layer;
+    pub use crate::vof_interface_gravity::twin::{crossing, Plane};
     use crate::DVec3;
 
     /// One crossing face between `P` and `N`, `d` apart: the liquid fraction,
     /// and `T - T_sat` and conductivity of the phase of each (20.16a), (20.16b),
-    /// (20.16i).
+    /// (20.16i). `w`: (20.17b)'s `sqrt(a tau)` of the phase of each.
     #[allow(clippy::too_many_arguments)]
     pub fn link(
         alpha: [f64; 2],
@@ -1116,6 +1251,7 @@ pub mod twin {
         th: [f64; 2],
         c: &KineticConstants,
         t_sat: f64,
+        w: Option<[f64; 2]>,
     ) -> Link {
         let Some((mut s, n)) = crossing(alpha[0], alpha[1], planes[0], planes[1], d) else {
             return Link::default();
@@ -1125,8 +1261,13 @@ pub mod twin {
             s = at_face;
         }
         let liquid = alpha[0] >= 0.5;
-        let g = |k: f64, s: f64| k * s_f.mag() / (0.5 * (s + 0.5) * d.mag());
-        let (gp, gn) = (g(k[0], s), g(k[1], 1.0 - s));
+        let cos = n.dot(d).abs() / d.mag();
+        let far = |s: f64, w: Option<f64>| {
+            let l = (s + 0.5) * d.mag();
+            w.map_or(0.5 * l, |w| layer::distance(l, cos, w))
+        };
+        let g = |k: f64, s: f64, w: Option<f64>| k * s_f.mag() / far(s, w);
+        let (gp, gn) = (g(k[0], s, w.map(|w| w[0])), g(k[1], 1.0 - s, w.map(|w| w[1])));
         let area = n.dot(s_f).abs();
         let side = if liquid { 1 } else { -1 };
         if c.kind == 0 {
@@ -1171,9 +1312,30 @@ pub mod twin {
         c: &KineticConstants,
         t_sat: f64,
     ) -> [Vec<Link>; 2] {
+        links_by_age(hm, alpha, planes, k, th, c, t_sat, None)
+    }
+
+    /// [`links`] by (20.17b), where given the root of each cell's age and that
+    /// of the two diffusivities.
+    #[allow(clippy::too_many_arguments)]
+    pub fn links_by_age(
+        hm: &HostMesh,
+        alpha: &[f64],
+        planes: &[Plane],
+        k: &[f64],
+        th: &[f64],
+        c: &KineticConstants,
+        t_sat: f64,
+        age: Option<(&[f64], [f64; 2])>,
+    ) -> [Vec<Link>; 2] {
         let x = hm.geom64();
         let one = |p: usize, n: usize, d: DVec3, s: DVec3, at: f64| {
-            link([alpha[p], alpha[n]], [&planes[p], &planes[n]], d, s, at, [k[p], k[n]], [th[p], th[n]], c, t_sat)
+            let liquid = alpha[p] >= 0.5;
+            let w = age.map(|(root, a)| {
+                let r = root[if liquid { p } else { n }];
+                if liquid { [a[0] * r, a[1] * r] } else { [a[1] * r, a[0] * r] }
+            });
+            link([alpha[p], alpha[n]], [&planes[p], &planes[n]], d, s, at, [k[p], k[n]], [th[p], th[n]], c, t_sat, w)
         };
         let internal = (0..hm.n_internal_faces)
             .map(|f| {
