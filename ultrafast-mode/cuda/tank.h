@@ -31,9 +31,10 @@ FN int largest(const float n[3]) {
 // 0..hi - lo.
 #define LINES 6
 struct Columns { float lo[LINES * LINES], hi[LINES * LINES], nd, weight, all; };
-// a and b close in on what is in the tank first, so that the columns see a
-// corner however small.
-FN void columnsOf(const float n[3], const float m[3], float w, float a[3], float b[3], Columns &c) {
+// f(m, lo, hi) of every column m, in the order of the sums; `of` takes nd and
+// weight. a and b close in on what is in the tank first, so that the columns
+// see a corner however small.
+template <class C, class F> FN void eachColumn(const float n[3], const float m[3], float w, float a[3], float b[3], C &of, const F &f) {
     float least[3];
     for (int e = 0; e < 3; e++) least[e] = fminf(m[e] * a[e], m[e] * b[e]);
     for (int e = 0; e < 3; e++) {
@@ -44,9 +45,8 @@ FN void columnsOf(const float n[3], const float m[3], float w, float a[3], float
     const int d = largest(n), p = (d + 1) % 3, q = (d + 2) % 3;
     const float sg = n[d] > 0.f ? 1.f : -1.f, nd = fabsf(n[d]), md = m[d] * sg;
     const float from = sg > 0.f ? a[d] : -b[d], to = sg > 0.f ? b[d] : -a[d];
-    c.weight = (b[p] - a[p]) * (b[q] - a[q]) / (float)(LINES * LINES);
-    c.nd = nd;
-    c.all = 0.f;
+    of.weight = (b[p] - a[p]) * (b[q] - a[q]) / (float)(LINES * LINES);
+    of.nd = nd;
     for (int v = 0; v < LINES; v++)
         for (int u = 0; u < LINES; u++) {
             const float x = a[p] + (b[p] - a[p]) * ((float)u + 0.5f) / LINES, y = a[q] + (b[q] - a[q]) * ((float)v + 0.5f) / LINES;
@@ -56,11 +56,27 @@ FN void columnsOf(const float n[3], const float m[3], float w, float a[3], float
             else if (md < -1e-6f) lo = fmaxf(lo, r / md);
             else if (r < 0.f) hi = lo;
             hi = fmaxf(hi, lo);
-            const float slope = (n[p] * x + n[q] * y) / nd;
-            c.lo[u + LINES * v] = lo + slope;
-            c.hi[u + LINES * v] = hi + slope;
-            c.all += (hi - lo) * c.weight;
+            f(u + LINES * v, lo, hi, (n[p] * x + n[q] * y) / nd);
         }
+}
+FN void columnsOf(const float n[3], const float m[3], float w, float a[3], float b[3], Columns &c) {
+    c.all = 0.f;
+    eachColumn(n, m, w, a, b, c, [&](int m, float lo, float hi, float slope) {
+        c.lo[m] = lo + slope;
+        c.hi[m] = hi + slope;
+        c.all += (hi - lo) * c.weight;
+    });
+}
+// The part of them below the plane, -1 where there is none: `liquidIn` over
+// `all` with no column kept.
+FN float wetPart(const Plane &p, const float m[3], float w, float a[3], float b[3]) {
+    struct { float nd, weight; } c = {1.f, 0.f};
+    float all = 0.f, v = 0.f;
+    eachColumn(p.n, m, w, a, b, c, [&](int, float lo, float hi, float slope) {
+        v += fmaxf(fminf(p.t / c.nd, hi + slope) - (lo + slope), 0.f);
+        all += (hi - lo) * c.weight;
+    });
+    return all > 0.f ? v * c.weight / all : -1.f;
 }
 // Liquid in the columns, and how fast it grows with t.
 FN float liquidIn(const Columns &c, float t, float &rate) {
@@ -80,12 +96,9 @@ FN bool hasWall(const Wall &w) { return w.m[0] != 0.f || w.m[1] != 0.f || w.m[2]
 // The liquid's share of a cell's open part below the plane.
 FN float shareBelow(const Wall &w, const Plane &p) {
     if (!hasWall(w)) return cutVolume(fabsf(p.n[0]), fabsf(p.n[1]), fabsf(p.n[2]), p.t + 0.5f);
-    Columns c;
     float a[3] = {-0.5f, -0.5f, -0.5f}, b[3] = {0.5f, 0.5f, 0.5f};
-    columnsOf(p.n, w.m, w.w, a, b, c);
-    if (!(c.all > 0.f)) return p.t > 0.f ? 1.f : 0.f;
-    float rate;
-    return liquidIn(c, p.t, rate) / c.all;
+    const float s = wetPart(p, w.m, w.w, a, b);
+    return s >= 0.f ? s : p.t > 0.f ? 1.f : 0.f;
 }
 // The t that leaves the share `al` of the open part below the plane; false
 // where the columns see nothing of the tank.
@@ -123,23 +136,20 @@ FN float shareOfSlab(const Wall &wall, const Plane &p, int d, bool hi, float w) 
     }
     float a[3] = {-0.5f, -0.5f, -0.5f}, b[3] = {0.5f, 0.5f, 0.5f};
     if (hi) a[d] = 0.5f - w; else b[d] = w - 0.5f;
-    Columns c;
-    columnsOf(p.n, wall.m, wall.w, a, b, c);
-    float rate;
-    return c.all > 0.f ? liquidIn(c, p.t, rate) / c.all : -1.f;
+    return wetPart(p, wall.m, wall.w, a, b);
 }
 
 // Where the plane's level does not change when it is turned and the liquid
 // below it kept: the middle of the columns it cuts. False if it cuts none.
 FN bool pivotOf(const Wall &w, const Plane &pl, float mid[3]) {
     float a[3] = {-0.5f, -0.5f, -0.5f}, b[3] = {0.5f, 0.5f, 0.5f};
-    Columns c;
-    columnsOf(pl.n, w.m, w.w, a, b, c);
+    struct { float nd, weight; } c = {1.f, 0.f};
     const int d = largest(pl.n), p = (d + 1) % 3, q = (d + 2) % 3;
-    const float s = pl.t / c.nd;
     int u = 0, v = 0, cut = 0;
-    for (int m = 0; m < LINES * LINES; m++)
-        if (s > c.lo[m] && s < c.hi[m]) { u += 2 * (m % LINES) + 1; v += 2 * (m / LINES) + 1; cut++; }
+    eachColumn(pl.n, w.m, w.w, a, b, c, [&](int m, float lo, float hi, float slope) {
+        const float s = pl.t / c.nd;
+        if (s > lo + slope && s < hi + slope) { u += 2 * (m % LINES) + 1; v += 2 * (m / LINES) + 1; cut++; }
+    });
     if (!cut) return false;
     mid[p] = a[p] + (b[p] - a[p]) * (float)u / (float)(2 * LINES * cut);
     mid[q] = a[q] + (b[q] - a[q]) * (float)v / (float)(2 * LINES * cut);
@@ -197,6 +207,10 @@ FN void keepPlane(int dst, int slot, const Plane &p) {
     q[3] = p.t;
 }
 
+// 0 for the wall's cells in the tank, 1 and 2 beyond it, -1 for the whole ones
+// next to those and 9 for all else.
+FN int layerOf(int slot) { return slot < 0 ? (rimOf(slot) >= 0 ? -1 : 9) : slot < G.opens ? 0 : slot < G.second ? 1 : 2; }
+
 // Does a cell that a wall cuts know where the surface is? A trace of liquid or
 // of gas in it, left by a flux, says only that the plane touches the corner of
 // what is open there, and would bend the surface towards that.
@@ -231,13 +245,13 @@ FN bool facesUp(const float n[3]) {
 
 // How far a neighbour o cells off lies at the same height: 1 at it, 0 above
 // and below; 1 for all where nothing is known of the height.
-FN float levelWith(const int o[3]) {
+FN float levelWith(const int o[3], const float g[3]) { // g: Ctl::geff
     float up = 0.f, oo = 0.f, gg = 0.f;
     for (int e = 0; e < 3; e++) {
-        const float x = (float)o[e] * G.h[e], g = (float)G.ctl->geff[e];
-        up += x * g;
+        const float x = (float)o[e] * G.h[e];
+        up += x * g[e];
         oo += x * x;
-        gg += g * g;
+        gg += g[e] * g[e];
     }
     return gg > 0.f ? sq(sq(1.f - up * up / (oo * gg))) : 1.f;
 }
@@ -282,13 +296,84 @@ FN void wallNormal(const Renewing &f, int i, int j, int k, int shut, float n[3])
     n[d] = sg / s;
 }
 
+// Of the nine cells a places along x from one of the wall's list: 1 if none
+// holds liquid, 2 if none holds gas. The fractions are as `Renewing` has them.
+FN int phasesAt(const Wall &w, int dst, int a) {
+    const float *__restrict__ now = G.a[dst], *__restrict__ old = G.a[1 - dst];
+    const Level &l = G.L[0];
+    const int k = w.id / l.s[2], j = (w.id - k * l.s[2]) / l.s[1], i = min(max(w.id - k * l.s[2] - j * l.s[1] + a, 0), l.n[0] - 1);
+    float least = 1.f, most = 0.f;
+    for (int c = -1; c <= 1; c++)
+        for (int b = -1; b <= 1; b++) {
+            const int q = i + l.s[1] * min(max(j + b, 0), l.n[1] - 1) + l.s[2] * min(max(k + c, 0), l.n[2] - 1);
+            const float v = (w.listed >> (13 + a + 3 * b + 9 * c) & 1 ? old : now)[q];
+            least = fminf(least, v);
+            most = fmaxf(most, v);
+        }
+    return (most <= MIXED_EPS) | (least >= 1.f - MIXED_EPS) << 1;
+}
+// Is a cell like all 27 round it? Most of the list is, far from the surface.
+FN bool isLone(float own, int phases) { return !isMixed(own) && (own <= MIXED_EPS ? phases & 1 : phases & 2); }
+
+// Before `continueSurface`: the normals that it asks for, each found once - of
+// the wall's cells in the tank, left where their planes go, and of the whole
+// ones next to the list, with their planes - and the list of the cells that
+// have a surface near them; the others are done here. The order of that list is
+// not always the same, and nothing depends on it.
+extern "C" __global__ void rimPlanes(int dst, int fill) {
+    const int m = blockIdx.x * blockDim.x + threadIdx.x, rim = m - G.opens, slot = m - 32 * ((G.opens + G.rims + 31) / 32);
+    if (slot >= 0) {
+        if (fill) return; // then all are
+        // The list goes along x, so most cells have those beside them from the
+        // threads beside their own.
+        bool busy = false;
+        const bool one = slot < G.walls;
+        Wall w = {};
+        w.id = -9;
+        if (one) w = G.wall[slot];
+        const int lane = threadIdx.x & 31, mine = one ? phasesAt(w, dst, 0) : 0;
+        const int lowId = __shfl_up_sync(0xffffffffu, w.id, 1), highId = __shfl_down_sync(0xffffffffu, w.id, 1);
+        int low = __shfl_up_sync(0xffffffffu, mine, 1), high = __shfl_down_sync(0xffffffffu, mine, 1);
+        if (one) {
+            const float own = w.layer ? G.a[1 - dst][w.id] : G.real[dst][w.id];
+            if (lane == 0 || lowId != w.id - 1) low = phasesAt(w, dst, -1);
+            if (lane == 31 || highId != w.id + 1) high = phasesAt(w, dst, 1);
+            busy = !isLone(own, low & mine & high);
+            if (!busy) {
+                G.a[dst][w.id] = own > 0.5f ? 1.f : 0.f;
+                keepPlane(dst, slot, {{0.f, 0.f, 0.f}, 0.f});
+            }
+        }
+        // the row's busy cells take places next to each other
+        const unsigned row = __ballot_sync(0xffffffffu, busy);
+        if (!row) return;
+        int from = 0;
+        if (__ffs(row) - 1 == lane) from = atomicAdd(&G.ctl->busy, __popc(row));
+        from = __shfl_sync(0xffffffffu, from, __ffs(row) - 1);
+        if (busy) G.busy[from + __popc(row & ((1u << lane) - 1))] = slot;
+        return;
+    }
+    const Level &l = G.L[0];
+    if (rim >= G.rims) return;
+    const int id = rim < 0 ? G.wall[m].id : G.rim[rim];
+    const float al = rim < 0 ? G.real[dst][id] : G.a[dst][id];
+    if (!isMixed(al)) return;
+    const int k = id / l.s[2], j = (id - k * l.s[2]) / l.s[1], i = id - k * l.s[2] - j * l.s[1];
+    const Renewing f = {G.a[dst], G.a[1 - dst], {l.n[0], l.n[1], l.n[2]}, {1, l.s[1], l.s[2]}};
+    float n[3], *q = rim < 0 ? G.plane[dst] + 4 * m : G.rimPlane + 4 * rim;
+    wallNormal(f, i, j, k, rim < 0 ? G.wall[m].shut : 0, n);
+    for (int e = 0; e < 3; e++) q[e] = n[e];
+    if (rim >= 0) q[3] = cutPlane(fabsf(n[0]), fabsf(n[1]), fabsf(n[2]), al) - 0.5f;
+}
+
 // The fraction of every cell of the wall's list after a sweep. With `fill`, at
 // the start, the fractions of whole cells are stated for the case's mesh: the
 // liquid that the open parts have is what lies below, and the closed cells the
 // device has round that mesh take what continues it, in some rounds.
 extern "C" __global__ void continueSurface(int dst, int fill) {
-    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot >= G.walls) return;
+    const int m = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= (fill ? G.walls : G.ctl->busy)) return;
+    const int slot = fill ? m : G.busy[m];
     const Wall w = G.wall[slot];
     const Level &l = G.L[0];
     const int id = w.id, k = id / l.s[2], j = (id - k * l.s[2]) / l.s[1], i = id - k * l.s[2] - j * l.s[1];
@@ -309,16 +394,29 @@ extern "C" __global__ void continueSurface(int dst, int fill) {
         return;
     }
     const float al = open ? G.real[dst][id] : 0.f;
-    // Most of the wall is far from the surface.
-    bool lone = true;
+    const float *__restrict__ now = G.a[dst], *__restrict__ old = G.a[src], *__restrict__ real = G.real[dst], *__restrict__ cap = G.cap;
+    const int *__restrict__ slots = G.slot;
     const float own = open ? al : f[id];
-    for (int c = -1; c <= 1 && lone; c++)
-        for (int b = -1; b <= 1; b++)
-            for (int a = -1; a <= 1; a++) {
-                const float v = f.at(i + a, j + b, k + c);
-                if (own <= MIXED_EPS ? v > MIXED_EPS : v < 1.f - MIXED_EPS) lone = false;
-            }
-    if (lone && !isMixed(own)) {
+    // All that is asked of the 27 cells is read at once: one after the other
+    // would take most of the time.
+    int at[27], sq[27];
+    float there[27];
+    int in = 0; // those in the mesh
+    for (int m = 0; m < 27; m++) {
+        const int o[3] = {m % 3 - 1, m / 3 % 3 - 1, m / 9 - 1};
+        bool inside = true;
+        at[m] = 0;
+        for (int e = 0; e < 3; e++) {
+            const int x = cc[e] + o[e], y = min(max(x, 0), l.n[e] - 1);
+            inside &= x == y;
+            at[m] += l.s[e] * y;
+        }
+        in |= (int)inside << m;
+        sq[m] = slots[at[m]];
+        const float n = now[at[m]], p = old[at[m]];
+        there[m] = sq[m] >= 0 ? p : n;
+    }
+    if (fill && isLone(own, phasesAt(w, dst, -1) & phasesAt(w, dst, 0) & phasesAt(w, dst, 1))) {
         G.a[dst][id] = own > 0.5f ? 1.f : 0.f;
         keepPlane(dst, slot, p);
         return;
@@ -326,38 +424,34 @@ extern "C" __global__ void continueSurface(int dst, int fill) {
     // The planes of the neighbours that have a surface, continued to here; the
     // nearer and the wider open the more.
     float sum = 0.f, wet = 0.f, all = 0.f, n[3] = {0.f, 0.f, 0.f}, t = 0.f;
-    for (int c = -1; c <= 1; c++)
-        for (int b = -1; b <= 1; b++)
-            for (int a = -1; a <= 1; a++) {
-                const int o[3] = {a, b, c}, at[3] = {i + a, j + b, k + c};
-                bool in = a || b || c;
-                for (int e = 0; e < 3; e++) {
-                    in &= at[e] >= 0 && at[e] < l.n[e];
-                    in &= !(o[e] && (w.shut >> (2 * e + (o[e] > 0)) & 1));
-                }
-                if (!in) continue;
-                const int q = at[0] + l.s[1] * at[1] + l.s[2] * at[2], sq = G.slot[q];
-                const int layer = sq >= 0 ? G.wall[sq].layer : isWhole(sq) ? -1 : 9;
-                if (layer > 2 || (layer >= w.layer && !(open && layer == 0))) continue;
-                const float g = (layer > 0 ? 0.1f : G.cap[q]) / (float)(a * a + b * b + c * c);
-                const float v = layer == 0 && !fill ? G.real[dst][q] : f[q];
-                const float same = levelWith(o);
-                all += same * g;
-                wet += same * g * v;
-                Plane u;
-                if (layer < 0) {
-                    if (!isMixed(v)) continue;
-                    wallNormal(f, at[0], at[1], at[2], 0, u.n);
-                    u.t = cutPlane(fabsf(u.n[0]), fabsf(u.n[1]), fabsf(u.n[2]), v) - 0.5f;
-                } else {
-                    if (layer == 0 && !knows(v)) continue;
-                    u = planeAt(src, sq);
-                    if (!isPlane(u)) continue;
-                }
-                sum += g;
-                for (int e = 0; e < 3; e++) n[e] += g * u.n[e];
-                t += g * (u.t + add3(u.n[0] * a, u.n[1] * b, u.n[2] * c));
-            }
+    unsigned planes = 0;
+    const float pull[3] = {(float)G.ctl->geff[0], (float)G.ctl->geff[1], (float)G.ctl->geff[2]};
+    float g[27], held[27];
+    for (int m = 0; m < 27; m++) { g[m] = cap[at[m]]; held[m] = real[at[m]]; }
+    for (int m = 0; m < 27; m++) {
+        const int o[3] = {m % 3 - 1, m / 3 % 3 - 1, m / 9 - 1};
+        const int far = o[0] * o[0] + o[1] * o[1] + o[2] * o[2];
+        bool asked = m != 13 && (in >> m & 1);
+        for (int e = 0; e < 3; e++) asked &= !(o[e] && (w.shut >> (2 * e + (o[e] > 0)) & 1));
+        const int layer = layerOf(sq[m]);
+        asked &= layer <= 2 && (layer < w.layer || (open && layer == 0));
+        if (!asked) continue;
+        g[m] = (layer > 0 ? 0.1f : g[m]) / (float)far;
+        if (layer == 0 && !fill) there[m] = held[m];
+        const float same = levelWith(o, pull);
+        all += same * g[m];
+        wet += same * g[m] * there[m];
+        if (layer < 0 ? isMixed(there[m]) : layer > 0 || knows(there[m])) planes |= 1u << m;
+    }
+    for (; planes; planes &= planes - 1) {
+        const int m = __ffs(planes) - 1;
+        const float *q = sq[m] < 0 ? G.rimPlane + 4 * rimOf(sq[m]) : G.plane[src] + 4 * sq[m];
+        const Plane u = {{q[0], q[1], q[2]}, q[3]};
+        if (!isPlane(u)) continue;
+        sum += g[m];
+        for (int e = 0; e < 3; e++) n[e] += g[m] * u.n[e];
+        t += g[m] * (u.t + add3(u.n[0] * (m % 3 - 1), u.n[1] * (m / 3 % 3 - 1), u.n[2] * (m / 9 - 1)));
+    }
     const float len = add3(fabsf(n[0]), fabsf(n[1]), fabsf(n[2]));
     Plane x = {{0.f, 0.f, 0.f}, 0.f};
     if (sum > 0.f && len > 0.1f * sum) x = {{n[0] / len, n[1] / len, n[2] / len}, t / len};
@@ -365,20 +459,16 @@ extern "C" __global__ void continueSurface(int dst, int fill) {
     // a box, where the surface is far from level: a plane there leaves films
     // beside the wall. A surface near its rest needs the plane to stay so, under
     // a roof it touches, and so does every cell next to a slanted wall.
-    if (w.layer == 1 && !fill) {
+    if (w.layer == 1 && !fill && isPlane(x) && !facesUp(x.n)) {
         int best = 4, whole = -1;
         bool cut = false;
-        for (int c = -1; c <= 1; c++)
-            for (int b = -1; b <= 1; b++)
-                for (int a = -1; a <= 1; a++) {
-                    const int at[3] = {i + a, j + b, k + c}, far = a * a + b * b + c * c;
-                    if (at[0] < 0 || at[1] < 0 || at[2] < 0 || at[0] >= l.n[0] || at[1] >= l.n[1] || at[2] >= l.n[2]) continue;
-                    const int q = at[0] + l.s[1] * at[1] + l.s[2] * at[2], sq = G.slot[q];
-                    if (G.cap[q] == 0.f) continue;
-                    cut |= sq >= 0 && hasWall(G.wall[sq]);
-                    if (far < best) { best = far; whole = q; }
-                }
-        if (whole >= 0 && !cut && isPlane(x) && !facesUp(x.n)) {
+        for (int m = 0; m < 27; m++) {
+            const int a = m % 3 - 1, b = m / 3 % 3 - 1, c = m / 9 - 1, far = a * a + b * b + c * c;
+            if (!(in >> m & 1) || cap[at[m]] == 0.f) continue;
+            cut |= sq[m] >= 0 && sq[m] < G.cuts;
+            if (far < best) { best = far; whole = at[m]; }
+        }
+        if (whole >= 0 && !cut) {
             G.a[dst][id] = G.real[dst][whole];
             keepPlane(dst, slot, p);
             return;
@@ -389,7 +479,7 @@ extern "C" __global__ void continueSurface(int dst, int fill) {
     // own height. The majority of all is the gas where the tank widens upwards.
     float v = open ? (hasWall(w) ? (al > 0.5f ? 1.f : 0.f) : al) : all > 0.f && wet > 0.5f * all ? 1.f : 0.f;
     if (open && (hasWall(w) ? knows(al) : isMixed(al))) {
-        wallNormal(f, i, j, k, w.shut, p.n);
+        p = planeAt(dst, slot);
         p.t = planeAt(src, slot).t;
         if (planeFor(w, al, p)) {
             v = cutVolume(fabsf(p.n[0]), fabsf(p.n[1]), fabsf(p.n[2]), p.t + 0.5f);

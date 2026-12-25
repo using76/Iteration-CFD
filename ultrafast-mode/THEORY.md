@@ -1068,6 +1068,12 @@ of its volume that lies in the tank and every face the share A of its area
   a cell whose volume is below half the mean opening of its faces along any
   direction borrows the difference from its neighbours. The Courant sum
   of such a cell is at most twice that of a whole one with the same velocity.
+  In a cell that the wall cuts the sum is that of half of what crosses its faces,
+  (|U_lo| + |U_hi|)/2 along each axis over V, and not of the larger face: the two
+  openings differ, and the larger face counts up to twice what passes through. A
+  cell without divergence takes in as much as it gives, which is that half, so the
+  bound of 3.2 is on this very number. Nothing is clipped. Whole cells and the box
+  keep the sum of 3.1.
   What is lent is a strip of the neighbour, so the openings across it go with it;
   without that a narrow column of liquid would stand on a cell wider than itself
   and swing by itself. Volume is moved between neighbours and none is made: the
@@ -1159,10 +1165,22 @@ exponential of its rate. The wetted wall of the history is the sum of the wall's
 area in a cell times alpha.
 
 **On the GPU.** `cuda/uf.cu` is compiled twice, and a box uses the build that knows no
-shares. In the other a whole cell with no cut or closed one within three along each axis
-takes the box's path without reading them. The work on a cell's columns is in kernels over
-the list of the wall's cells alone (`cutWet`, `cutFlux`, `continueSurface`), which leave what they find where the
-kernel over all cells reads it: in one kernel they took three times the registers, and fewer blocks ran at once.
+shares. In the other the kernels over all cells are the box's own, and pass over the
+cells that need more. Those are done from lists, made once at the start:
+
+- `near`: for the predictor and for the sweep along each axis, the cells for which that
+  kernel reads a share other than 1 (`predictorNear`, `transportNear`, `transportHeatNear`),
+  with the closed faces beside each as bits.
+- the wall's cells, the cut ones first (`cutWet`, `cutFlux`), then those of one and of two
+  layers beyond the wall (`continueSurface`).
+- after each sweep, those of the wall's cells that have a surface within one cell
+  (`rimPlanes`), appended by an atomic counter. A tenth to a quarter of them have. The order
+  of this list changes from run to run, and no result depends on it.
+- the whole cells next to the wall's, whose planes several cells of the wall ask for: each is
+  found once.
+
+These lists are short, so what takes the time is not arithmetic but one load that waits for
+another. The kernels over them read all they may need first and ask questions afterwards.
 
 ### 12.4 The first mode
 
@@ -1192,21 +1210,26 @@ height of the tank, r its radius.
 | S3 first frequency over the exact one, 32 across: vertical, lying cylinder, sphere | 2 % | 0.001, 0.001, 0.07 % |
 | S3 the same by 12.4 | 2 % | 0.05, 0.04, 0.08 % |
 | S4 a vertical cylinder that sways, 0.7 and 1.4 of the first frequency | 5 % | 4.2, 2.9 % |
-| S5 20 violent sealed runs: volume; steps short of the tolerance | 1e-5; 0 | 8.3e-6; 0 |
-| S5 energy above that at the start, of rho g r V | 0 | none; at most 2.0e-3 below it |
-| S5 energy gained within sqrt(r/g)/5 | 1e-3 | **2.5e-3: missed** |
+| S5 20 violent sealed runs: volume; steps short of the tolerance | 1e-5; 0 | 2.2e-6; 0 |
+| S5 energy above that at the start, of rho g r V | 0 | none; at least 2.4e-3 below it |
+| S5 energy gained within sqrt(r/g)/5 | 1e-3 | **3.6e-3: missed** |
 | S6 volume through a plate from wall to wall | 1e-6 | 4.6e-7 |
 | S6 first frequency with a plate over half the depth, 32 and 64 cells | 3 % | 1.0, 0.5 % |
 | S7 evaporation at rest, vertical cylinder and sphere, 10, 50, 90 % full | 1 % | 0.24 % |
 | S7 a wave of 5 and 20 mm in the first mode, 24, 32, 48 cells across | 5 % | 3.5 % |
-| S7 the same, 64 cells | 5 % | 5 mm: 1.6 %; 20 mm: **7.8 % (nitrogen), 11.8 % (hydrogen): missed** |
+| S7 the same, 64 cells | 5 % | 5 mm: 1.6 %; 20 mm: **9.4 % (nitrogen), 12.1 % (hydrogen): missed** |
 | S8 a box by this path, to 1 s: centroid, mass | 1e-3 | 1.2e-5, 4e-6 |
 | S8 to 4 s, after it breaks | 2e-2 | 5.1e-3, **3.8e-2: missed** |
 
 S2: what is left comes from cells with a trace of one phase where the surface lies on a face
 of the mesh or meets the wall in a thin wedge: about a thousandth is where a cell begins to
 have a plane of its own, and it goes over that bound and back. S5: the gain is that of single
-samples between losses; no run ends with more than it had.
+samples between losses; no run ends with more than it had. It was 2.5e-3 with the shorter steps of
+the Courant sum that took the larger face of a cut cell, and the 20 mm of S7 on 64 cells 7.8 and 11.8 %.
+
+The volume over a long run: ten of the tanks of S5, all shaken, five times as long, 800 to 1600 steps.
+At the end it had changed by 6e-8 to 1.0e-5. In seven it goes to and fro and stays under 4e-6; in three it
+grows with the steps, by up to 8e-9 a step.
 
 S7, the wave: by 9.2 an element of the surface stretched by J passes sqrt(mean J^2) times what
 one at rest does. For y = a J1(k r)/J1(k R) cos(angle) cos(w t), k R = 1.8412, the mass over rest is
@@ -1235,15 +1258,24 @@ hydrogen, 1 m across, hemispheres, half full, roll 3 degrees and sway 20 mm for 
 The two begin 0.33 mm apart in y, for the meshes cut the first surface differently: that is the difference along y.
 0.08 s of solving, 34 steps, against 241 s and 500 steps. The two take the layer from the same law.
 
-**Speed.** A cylinder that fills its box against the box, moved alike, by turns, best of four, with
-two other solvers on the card. Bar 1.3 a step: **missed.**
+**Speed.** A cylinder that fills its box against the box, moved alike, by turns, best of four, three
+times over with nothing else on the card; the three agree to 0.5 %. Bar 1.3 a step: **missed on the
+small mesh, and by a little on the large one without phase change.**
 
-| cells | steps, box and cylinder | a step, ms | ratio | with phase change |
+| cells | phase change | steps, box and cylinder | a step, ms | ratio |
 |---|---|---|---|---|
-| 409,600 | 69, 90 to 1.5 s | 3.05, 6.81 | 2.2 | 2.4 |
-| 3,276,800 | 54, 93 to 0.75 s | 23.0, 34.0 | 1.5 | 1.5 |
+| 409,600 | no | 69, 78 to 1.5 s | 1.77, 3.07 | **1.73** |
+| 409,600 | yes | 69, 70 | 1.95, 3.21 | **1.65** |
+| 3,276,800 | no | 54, 67 to 0.75 s | 12.7, 16.9 | **1.33** |
+| 3,276,800 | yes | 51, 50 | 13.6, 17.5 | 1.29 |
 
-The ratio on the large mesh was between 0.9 and 2.2 from run to run, as others used the card. On the
-small one the time is that of `continueSurface`, 0.09 ms after every sweep. The steps are shorter for
-drops that fall along the wall. The shares take 41 to 57 bytes a cell of the box more. A box
+What is left, microseconds a sweep on the small and the large mesh: `continueSurface` 38 and 45,
+`cutFlux` 22 and 26, `rimPlanes` 16 and 41, `transportNear` 13 and 96. They come 13 to 15 times a step.
+On the small mesh each lasts little longer than a few loads that wait for each other, so a shorter
+list does not help it, and the ratio falls as the mesh grows.
+
+**Steps.** A dozen cells beside the wall set the step: cut cells of gas, or with a trace of liquid,
+behind a drop that slides along the wall. On the large mesh the largest sum of 3.1 was 480 to 814 1/s there, the
+tenth 182 to 233, the hundredth 100; in the box the largest is 130. By the sum of 12.1 the cylinder needs 78 and 67
+steps where it needed 90 and 93. The shares take 45 to 65 bytes a cell of the box more. A box
 without `vof.tank` costs what it did, and ten such cases gave the same bytes as before.

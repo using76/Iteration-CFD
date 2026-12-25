@@ -70,7 +70,8 @@ struct Ctl {
     double kinetic_mean, loss_mean, breaking; // over a natural period, m2/s2 and W/kg; what of the loss is breaking
     double lost, broke;                     // since the start: J/kg, and seconds in which the surface broke
     double depth;                           // what conduction may have made of the sum of A sqrt(tau), cells/m s^(1/2): the heat the layer lacks
-    float too_old, spare;                   // by what the ages are to be multiplied, for the books of that heat
+    int busy;                               // cells of the wall's list with a surface near, after this sweep
+    float too_old;                          // by what the ages are to be multiplied, for the books of that heat
     float b_break, exchange;                // the renewal by breaking, 1/s; the share of the surface that exchanges heat
 };
 
@@ -80,7 +81,7 @@ struct Row { double v[45]; };
 // (THEORY.md 12.2): the tank is where m.x < w, x in cells from the centre.
 struct Wall {
     float m[3], w, area; // the wall's area, 1/m of the cell's volume
-    int id;
+    int id, listed;      // of the 27 cells round it those in the list, a bit each
     short layer, shut;   // 0 in the tank, 1 and 2 beyond it; plates at its faces, two bits an axis
 };
 
@@ -125,10 +126,18 @@ struct Globals {
     // A tank that is not its box (THEORY.md 12): null and 0 without one.
     float *open[3], *cap;  // share of a face that is open; volume of a cell that is
     float *real[2];        // the liquid's share of `cap`; `a` is then that of the whole cell below the surface's plane
-    int *slot;             // a cell's place in `wall`; -1 a whole cell, -2 solid far from the tank, FAR a whole one far from it all
+    int *slot;             // a cell's place in `wall`; -2 solid far from the tank; else a whole cell: see WHOLE
     Wall *wall;
     float *plane[2];
+    float *rimPlane;       // of the whole cells next to the wall's, that of the last sweep, where they are mixed
+    int *rim;              // those cells
+    int *busy;             // places in `wall`: the first Ctl::busy have a surface near
+    int *near;             // the cells whose shares are read, two values each: see `Near`
     int walls, wbc;        // the wall's T as `tbc`
+    int cuts;              // the first of `wall` are the cells that a slanted wall cuts
+    int opens, second;     // of `wall`, the first beyond the tank and the first of layer 2
+    int rims;              // the length of `rim`
+    int nears[5];          // where the parts of `near` begin, of the sweeps along x, y, z and the predictor
     float wval[2];
     int pad[3], user[3];   // the case's mesh in the device's, which has closed cells round every wall
 };
@@ -140,18 +149,27 @@ constexpr bool SHAPED = true;
 #else
 constexpr bool SHAPED = false;
 #endif
-// No cell within three along each axis is a wall's or outside: every share a
-// kernel would read for this one is 1, and is not read.
-constexpr int FAR = -3;
+// `slot` of a whole cell is WHOLE less four bits and 16 times one more than its
+// place in `rim`, which only those next to the wall's have. A bit for each
+// kernel that reads a share other than 1 for it: the sweeps along x, y, z and
+// the predictor.
+constexpr int WHOLE = -8, FORCES = 3;
+FN bool isWhole(int slot) { return slot <= WHOLE; }
+FN bool isClear(int kernel, int slot) { return slot <= WHOLE && !((WHOLE - slot) >> kernel & 1); }
+FN int rimOf(int slot) { return slot <= WHOLE ? ((WHOLE - slot) >> 4) - 1 : -1; }
 // The openings, all 1 in a box.
 FN float openAt(int d, int id) { if constexpr (SHAPED) return G.open[d][id]; else return 1.f; }
 FN float capAt(int id) { if constexpr (SHAPED) return G.cap[id]; else return 1.f; }
-FN bool isFar(int id) { if constexpr (SHAPED) return G.slot[id] == FAR; else return true; }
-FN bool isWhole(int slot) { return slot == -1 || slot == FAR; }
 // The liquid's share of what is open of each cell.
 FN const float *liquid(int s) { if constexpr (SHAPED) return G.real[s]; else return G.a[s]; }
 
 FN float sq(float x) { return x * x; }
+// a/b with b neither 0 nor infinite. The device divides 0 by a slow way round,
+// and beside a wall most of what is divided is 0.
+FN float over(float a, float b) {
+    if (a == 0.f) return 0.f;
+    return a / b;
+}
 FN float add3(float a, float b, float c) { return (a + c) + b; } // symmetric under reversal
 
 // First child of coarse index I: pairs from both ends, and for an odd count a

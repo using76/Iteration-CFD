@@ -23,6 +23,7 @@ __constant__ Globals G;
     const int i = blockIdx.x * BX + threadIdx.x;      \
     const int j = blockIdx.y * BY + threadIdx.y;      \
     const int k = blockIdx.z;
+FN int threadId() { return blockIdx.x * blockDim.x + threadIdx.x; } // over a list
 
 extern "C" __global__ void abiSizes(int *out) {
     out[0] = sizeof(Level); out[1] = sizeof(Motion); out[2] = sizeof(Ctl); out[3] = sizeof(Row); out[4] = sizeof(Globals);
@@ -298,7 +299,7 @@ FN float cellRho(float al) { return G.rho2 + (G.rho1 - G.rho2) * al; }
 // Does a slanted wall cut the cell? One that only touches a wall is a whole one.
 FN bool isCut(int id) {
     const int slot = G.slot[id];
-    return slot >= 0 && hasWall(G.wall[slot]);
+    return slot >= 0 && slot < G.cuts;
 }
 // Liquid's share of what is open of the face between P and N, by the planes of
 // those that are the wall's. Between two traces of one phase it is no more than
@@ -346,56 +347,76 @@ FN float *midKick(int e) { return e == 0 ? G.L[0].r : e == 1 ? G.L[0].di : G.pd;
 // div(mu (grad u + grad u^T)) beside a wall that is not a side of the box: the
 // stress through the open share of the faces of the volume W, and on the rest
 // that of a wall half the volume's width away (THEORY.md 12.3).
-FN float shapedViscosity(const float *a, int e, const int cc[3], int id, int P, int N, int nd, bool far) {
+FN float shapedViscosity(const float *a, int e, const int cc[3], int id, int P, int N, int nd) {
     const Level &l = G.L[0];
-    const float *u = G.q[0][e], u0 = u[id], aP = a[P], aN = a[N], cP = far ? 1.f : G.cap[P], cN = far ? 1.f : G.cap[N], W = 0.5f * (cP + cN);
+    const float *u = G.q[0][e], u0 = u[id], aP = a[P], aN = a[N], cP = G.cap[P], cN = G.cap[N], W = 0.5f * (cP + cN);
     const int se = l.s[e];
     float s = (2.f * G.rh[e] * G.rh[e]) * (cellMu(aN) * cN * (u[id + se] - u0) - cellMu(aP) * cP * (u0 - u[id - se]));
     for (int d = 0; d < nd; d++) {
         if (d == e) continue;
         const int sd = l.s[d];
         const float *v = G.q[0][d], *o = G.open[d];
-        const float al = far ? 1.f : 0.5f * (o[P] + o[N]), ah = far ? 1.f : 0.5f * (o[P + sd] + o[N + sd]);
+        const float al = 0.5f * (o[P] + o[N]), ah = 0.5f * (o[P + sd] + o[N + sd]);
         float lo = 0.f, hi = 0.f;
-        if (al > 0.f && cc[d] > 0) lo = edgeMu(aP, aN, a[P - sd], a[N - sd]) * ((u0 - (far || G.open[e][id - sd] > 0.f ? u[id - sd] : -u0)) * G.rh[d] + (v[N] - v[P]) * G.rh[e]);
-        if (ah > 0.f && cc[d] < l.n[d] - 1) hi = edgeMu(aP, aN, a[P + sd], a[N + sd]) * (((far || G.open[e][id + sd] > 0.f ? u[id + sd] : -u0) - u0) * G.rh[d] + (v[N + sd] - v[P + sd]) * G.rh[e]);
-        s += G.rh[d] * ((hi * ah - lo * al) - (0.5f * (cellMu(aP) + cellMu(aN))) * (2.f * u0 * G.rh[d]) * fabsf(ah - al) / fmaxf(W, 0.5f));
+        if (al > 0.f && cc[d] > 0) lo = edgeMu(aP, aN, a[P - sd], a[N - sd]) * ((u0 - (G.open[e][id - sd] > 0.f ? u[id - sd] : -u0)) * G.rh[d] + (v[N] - v[P]) * G.rh[e]);
+        if (ah > 0.f && cc[d] < l.n[d] - 1) hi = edgeMu(aP, aN, a[P + sd], a[N + sd]) * (((G.open[e][id + sd] > 0.f ? u[id + sd] : -u0) - u0) * G.rh[d] + (v[N + sd] - v[P + sd]) * G.rh[e]);
+        s += G.rh[d] * ((hi * ah - lo * al) - over((0.5f * (cellMu(aP) + cellMu(aN))) * (2.f * u0 * G.rh[d]) * fabsf(ah - al), fmaxf(W, 0.5f)));
     }
-    return s / W;
+    return over(s, W);
 }
 
 // The work on a cell's own columns is done by kernels over the wall's list, and
 // left where the kernel over all cells reads it: together the two would need
 // three times the registers, and fewer blocks would run at a time.
 //
-// f(face, P, N) for the faces across e of the cut cell of this thread; the one
-// between two cut cells is the upper's. Beyond the mesh there is cell -1.
-template <class F> FN void cutFaces(int e, const F &f) {
-    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
-    if (slot >= G.walls || G.wall[slot].layer || !hasWall(G.wall[slot])) return;
+// f(face, P, N) for the lower or upper face across e of a cut cell; the one
+// between two cut cells is the upper's. Beyond the mesh there is cell -1. A
+// thread does one face: two would take it twice as long, and there are few.
+template <class F> FN void cutFaces(int slot, bool upper, int e, const F &f) {
     const Level &l = G.L[0];
     const int id = G.wall[slot].id, s = l.s[e], k = id / l.s[2], j = (id - k * l.s[2]) / l.s[1];
     const int at = e == 0 ? id - k * l.s[2] - j * l.s[1] : e == 1 ? j : k;
-    f(id, at > 0 ? id - s : -1, id);
-    if (at == l.n[e] - 1) f(id + s, id, -1);
+    if (!upper) f(id, at > 0 ? id - s : -1, id);
+    else if (at == l.n[e] - 1) f(id + s, id, -1);
     else if (!isCut(id + s)) f(id + s, id, id + s);
 }
-// The liquid's share of those faces, into the matrix that the predictor renews.
+// The liquid's share of those faces, where the predictor will put its velocity.
 extern "C" __global__ void cutWet() {
+    if (!G.cuts) return;
     const float *__restrict__ a = liquid(0);
-    for (int e = 0; e < (G.three ? 3 : 2); e++)
-        cutFaces(e, [&](int id, int P, int N) { if (P >= 0 && N >= 0 && a[P] != a[N]) G.L[0].b[e][id] = wetShare(0, e, P, N, 0.5f * (a[P] + a[N])); });
+    const int part = threadId() / G.cuts, e = part / 2;
+    if (e >= (G.three ? 3 : 2)) return;
+    cutFaces(threadId() % G.cuts, part & 1, e, [&](int id, int P, int N) {
+        if (P >= 0 && N >= 0 && G.open[e][id] > 0.f && a[P] != a[N]) G.q[1][e][id] = wetShare(0, e, P, N, 0.5f * (a[P] + a[N]));
+    });
 }
 
-extern "C" __global__ void predictor() {
-    CELL
+// The cells near a wall have kernels of their own, over a list, and the kernel
+// over all cells is the box's: together, most rows of 32 cells would go through
+// both. In the list a cell's index, and a bit for each face across e that is
+// closed at one of the places -2, -1, 1, 2 along another axis d.
+FN int bitOf(int e, int d, int o) { return 4 * (2 * e + (d == (e + 1) % 3 ? 0 : 1)) + (o < 0 ? o + 2 : o + 1); }
+#define NEAR_CELL(entry)                                                                      \
+    const int id_ = G.near[2 * (entry)], k = id_ / G.L[0].s[2],                               \
+              j = (id_ - k * G.L[0].s[2]) / G.L[0].s[1], i = id_ - k * G.L[0].s[2] - j * G.L[0].s[1];
+// The entry of this thread for a sweep along `kernel` or the predictor; -1 none.
+FN int nearEntry(int kernel) {
+    const int m = G.nears[kernel] + threadId();
+    return m < G.nears[kernel + 1] ? m : -1;
+}
+FN int placeOf(int i, int j, int k) {
+    const Level &l = G.L[0];
+    if (i > l.n[0] || j > l.n[1] || k > (G.three ? l.n[2] : 0)) return -2;
+    return G.slot[i + l.s[1] * j + l.s[2] * k];
+}
+// With `far` no share is read.
+template <bool far> FN void predict(int i, int j, int k) {
     const Level &l = G.L[0];
     const int nd = G.three ? 3 : 2, cc[3] = {i, j, k};
     if (i > l.n[0] || j > l.n[1] || k > (G.three ? l.n[2] : 0)) return;
     const int id = i + l.s[1] * j + l.s[2] * k;
     const float *__restrict__ a = liquid(0);
     const Ctl &c = *G.ctl;
-    const bool far = isFar(id); // no share to read
     for (int e = 0; e < nd; e++) {
         bool in = true;
         for (int o = 0; o < 3; o++) if (o != e && cc[o] >= l.n[o]) in = false;
@@ -410,27 +431,33 @@ extern "C" __global__ void predictor() {
         }
         const int P = at > 0 ? id - se : id, N = at < ne ? id : id - se;
         const float aP = a[P], aN = a[N];
-        const float beta = 1.f / cellRho(far ? 0.5f * (aP + aN) : ofFace(aP, aN, P, N)), grip = far ? 1.f : gripOf(e, id, P, N);
-        const float wet = far ? 0.f : G.L[0].b[e][id]; // cutWet's, beside a cut cell
+        const float beta = 1.f / cellRho(far ? 0.5f * (aP + aN) : ofFace(aP, aN, P, N));
+        [[maybe_unused]] const float grip = far ? 1.f : gripOf(e, id, P, N), wet = far ? 0.f : G.q[1][e][id]; // cutWet's, beside a cut cell
         G.L[0].b[e][id] = G.w[e] * (edge == OPEN ? 2.f * beta : beta);
-        if constexpr (SHAPED) G.L[0].b[e][id] *= far ? 1.f : grip * G.open[e][id];
+        if constexpr (!far) G.L[0].b[e][id] *= grip * G.open[e][id];
         float x[3];
         for (int o = 0; o < 3; o++) x[o] = centreOf(o, cc[o]);
         x[e] = (float)(at - 0.5f * ne) * G.h[e];
         float acc = 0.f;
         // the density's jump at the potential of the interface
-        if (edge < 0 && aP != aN) {
+        if constexpr (!far) {
+            // No branch: beside a wall nearly every row of cells has one cell
+            // for each, and a load waited for in each.
+            const float wP = isMixed(aP) ? aP * (1.f - aP) : 0.f, wN = isMixed(aN) ? aN * (1.f - aN) : 0.f, hP = G.phi[P], hN = G.phi[N];
+            const float here = potentialAt(c, x) - c.phi0, mean = ((wP > 0.f ? wP * hP : 0.f) + (wN > 0.f ? wN * hN : 0.f)) / (wP + wN);
+            const float phi = wP + wN > 0.f ? mean : here;
+            // One step at either cell's own potential, from its share of
+            // liquid to the face's: the force then does the work that the
+            // liquid through the face needs (THEORY.md 12.2).
+            const float cut = (wP > 0.f ? hP : phi) * (wet - aP) + (wN > 0.f ? hN : phi) * (aN - wet);
+            const float jump = (int)isCut(P) | (int)isCut(N) ? cut : phi * (aN - aP), a1 = acc - (jump * (G.rho1 - G.rho2)) * (beta * G.rh[e]);
+            acc = edge < 0 && aP != aN ? a1 : acc;
+        } else if (edge < 0 && aP != aN) {
             const float wP = isMixed(aP) ? aP * (1.f - aP) : 0.f, wN = isMixed(aN) ? aN * (1.f - aN) : 0.f;
             float phi;
             if (wP + wN > 0.f) phi = ((wP > 0.f ? wP * G.phi[P] : 0.f) + (wN > 0.f ? wN * G.phi[N] : 0.f)) / (wP + wN);
             else phi = potentialAt(c, x) - c.phi0;
-            float jump = phi * (aN - aP);
-            if constexpr (SHAPED) if (!far && (isCut(P) || isCut(N))) {
-                // One step at either cell's own potential, from its share of
-                // liquid to the face's: the force then does the work that the
-                // liquid through the face needs (THEORY.md 12.2).
-                jump = (wP > 0.f ? G.phi[P] : phi) * (wet - aP) + (wN > 0.f ? G.phi[N] : phi) * (aN - wet);
-            }
+            const float jump = phi * (aN - aP);
             acc -= (jump * (G.rho1 - G.rho2)) * (beta * G.rh[e]);
         }
         // Euler and Coriolis; the centrifugal force is in the potential
@@ -439,10 +466,10 @@ extern "C" __global__ void predictor() {
         auto at4 = [&](int d) { // the d velocity at this face in the middle of the kick
             if (d == 2 && !G.three) return 0.f;
             const float *v = first ? G.q[0][d] : midKick(d);
-            if constexpr (SHAPED) if (!far) { // through the faces, over what the cells hold: no work done, as in a box
+            if constexpr (!far) { // through the faces, over what the cells hold: no work done, as in a box
                 const int s = l.s[d];
                 auto w = [&](int m) { return first ? v[m] * G.open[d][m] : v[m]; };
-                return 0.25f * ((w(P) + w(P + s)) / G.cap[P] + (w(N) + w(N + s)) / G.cap[N]);
+                return 0.25f * (over(w(P) + w(P + s), G.cap[P]) + over(w(N) + w(N + s), G.cap[N]));
             }
             return 0.25f * ((v[P] + v[P + l.s[d]]) + (v[N] + v[N + l.s[d]]));
         };
@@ -451,11 +478,11 @@ extern "C" __global__ void predictor() {
             acc -= c.fwd[p] * (x[q] - G.rc[q]) - c.fwd[q] * (x[p] - G.rc[p]);
             acc -= 2.f * (c.fw[p] * at4(q) - c.fw[q] * at4(p));
         }
-        if constexpr (SHAPED) acc *= grip;
+        if constexpr (!far) acc *= grip;
         // div(mu (grad u + grad u^T))
         const float u0 = u[id];
         float visc = 0.f;
-        if constexpr (SHAPED) { if (edge < 0) visc = shapedViscosity(a, e, cc, id, P, N, nd, far); }
+        if constexpr (!far) { if (edge < 0) visc = shapedViscosity(a, e, cc, id, P, N, nd); }
         else if (edge < 0) {
             visc = (2.f * G.rh[e] * G.rh[e]) * (cellMu(aN) * (u[id + se] - u0) - cellMu(aP) * (u0 - u[id - se]));
             for (int d = 0; d < nd; d++) {
@@ -478,6 +505,17 @@ extern "C" __global__ void predictor() {
         }
         G.q[1][e][id] = u0 + c.fkick * (acc + visc * beta);
     }
+}
+extern "C" __global__ void predictor() {
+    CELL
+    if constexpr (SHAPED) if (!isClear(FORCES, placeOf(i, j, k))) return; // predictorNear's
+    predict<true>(i, j, k);
+}
+extern "C" __global__ void predictorNear() {
+    const int m = nearEntry(FORCES);
+    if (m < 0) return;
+    NEAR_CELL(m)
+    predict<false>(i, j, k);
 }
 
 // Pressure less rho (potential - phi0) on an open side: the atmosphere there
@@ -866,7 +904,10 @@ extern "C" __global__ void courant() {
                 if (af > MIXED_EPS && af < 0.5f) G.q[0][d][id] = G.U[d][id] / o + lent(af, cc, d, id);
                 const float q = G.open[d][id + l.s[d]];
                 v = fmaxf(o > 0.f ? fabsf(G.U[d][id]) / o : 0.f, q > 0.f ? fabsf(G.U[d][id + l.s[d]]) / q : 0.f);
-                m = G.cap[id] > 0.f ? m / G.cap[id] : 0.f;
+                // Of a cut cell what passes through it, half of what crosses its
+                // faces: the bound of THEORY.md 3.2 is on that, and behind a
+                // slanted wall the larger face alone is up to twice as much.
+                if (G.cap[id] < 1.f) m = G.cap[id] > 0.f ? 0.5f * (fabsf(G.U[d][id]) + fabsf(G.U[d][id + l.s[d]])) / G.cap[id] : 0.f;
             } else {
                 af = cc[d] > 0 ? 0.5f * (G.a[0][id - l.s[d]] + G.a[0][id]) : 0.f;
                 if (af > MIXED_EPS && af < 0.5f) G.q[0][d][id] = G.U[d][id] + lent(af, cc, d, id);
@@ -935,7 +976,9 @@ FN float fromWallCell(int src, int from, int to, float al, const float n[3], int
 
 extern "C" __global__ void cutFlux(int d, int src) {
     const Level &l = G.L[0];
-    cutFaces(d, [&](int id, int P, int N) {
+    if (threadId() == 0) G.ctl->busy = 0; // for the kernels after this sweep
+    if (threadId() >= 2 * G.cuts) return;
+    cutFaces(threadId() % G.cuts, threadId() >= G.cuts, d, [&](int id, int P, int N) {
         const float lam = G.U[d][id] * (G.ctl->lam * G.rh[d]), w = fabsf(lam);
         const bool hi = lam > 0.f; // the donor's high face
         const int from = hi ? P : N;
@@ -970,7 +1013,7 @@ extern "C" __global__ void liquidFlux(int d, int src, int first) {
             const int from = hi ? id - l.s[d] : id;
             const float al = liquid(src)[from], w = fabsf(lam);
             if (al >= 1.f - MIXED_EPS) F = w;
-            else if (SHAPED && al > MIXED_EPS && !isFar(id) && ((at > 0 && isCut(id - l.s[d])) || (at < l.n[d] && isCut(id)))) F = G.F[id]; // cutFlux's
+            else if (SHAPED && al > MIXED_EPS && ((at > 0 && isCut(id - l.s[d])) || (at < l.n[d] && isCut(id)))) F = G.F[id]; // cutFlux's
             else if (al > MIXED_EPS) {
                 float n[3];
                 planeNormal(frac(a), cc[0], cc[1], cc[2], n);
@@ -987,8 +1030,7 @@ extern "C" __global__ void liquidFlux(int d, int src, int first) {
 }
 
 // One sweep; with HEAT the phases' temperatures go along with their volumes.
-template <bool HEAT> FN void sweep(int d, int src, int first, int last) {
-    CELL
+template <bool HEAT, bool far> FN void sweep(int i, int j, int k, int d, int src, int first, int last, int shut = 0) {
     const Level &l = G.L[0];
     const int nd = G.three ? 3 : 2, cc[3] = {i, j, k};
     if (i > l.n[0] || j > l.n[1] || k > (G.three ? l.n[2] : 0)) return;
@@ -997,16 +1039,17 @@ template <bool HEAT> FN void sweep(int d, int src, int first, int last) {
     const unsigned char *__restrict__ whole = G.c;
     const float lam = G.ctl->lam * G.rh[d];
     const bool back = last && G.ctl->pairs == 1; // the step's last sweep: what was lent comes back
-    const int slot = SHAPED ? G.slot[id] : FAR;
-    const bool far = slot == FAR; // no share to read
     struct Next { float a, added; }; // the fraction after this sweep, and the mass its dilatation adds
     auto after = [&](int c) {
         const float Fl = F[c], Fh = F[c + sd], ul = U[c] * lam, uh = U[c + sd] * lam;
-        if constexpr (SHAPED) if (!far) {
-            const float v = G.cap[c];
+        if constexpr (!far) {
+            // Near a wall all is read before the first question is asked: a
+            // row of cells there gives every answer, and waits for each load.
+            const float v = G.cap[c], ac = a[c];
+            const bool w = whole[c];
             if (v == 0.f) return Next{0.f, 0.f};
-            if (!whole[c]) return Next{a[c] - (Fh - Fl) / v, (uh - ul) * G.rho2};
-            return Next{1.f - ((1.f - a[c]) - ((uh - Fh) - (ul - Fl)) / v), (uh - ul) * G.rho1};
+            const float part = over(w ? (uh - Fh) - (ul - Fl) : Fh - Fl, v);
+            return Next{w ? 1.f - ((1.f - ac) - part) : ac - part, (uh - ul) * (w ? G.rho1 : G.rho2)};
         }
         if (!whole[c]) return Next{a[c] - (Fh - Fl), (uh - ul) * G.rho2};
         return Next{1.f - ((1.f - a[c]) - ((uh - Fh) - (ul - Fl))), (uh - ul) * G.rho1};
@@ -1017,15 +1060,15 @@ template <bool HEAT> FN void sweep(int d, int src, int first, int last) {
     if constexpr (SHAPED) {
         if (cell) {
             G.real[1 - src][id] = an;
-            if (isWhole(slot)) G.a[1 - src][id] = an; // the wall's: continueSurface
+            if (far || G.slot[id] < 0) G.a[1 - src][id] = an; // the wall's: continueSurface
         }
     } else if (cell) G.a[1 - src][id] = an;
-    if (HEAT && cell && capAt(id) > 0.f) {
+    if (HEAT && cell && (far || capAt(id) > 0.f)) {
         const int big = G.c[id] ? 0 : 1; // the phase that takes the dilatation
         if (first) G.th0[id] = G.th[src][big][id];
         const float ul = U[id] * lam, uh = U[id + sd] * lam;
         for (int ph = 0; ph < 2; ph++) {
-            const float v1 = share(ph, an) * capAt(id), fl = ph ? ul - F[id] : F[id], fh = ph ? uh - F[id + sd] : F[id + sd];
+            const float v1 = share(ph, an) * (far ? 1.f : capAt(id)), fl = ph ? ul - F[id] : F[id], fh = ph ? uh - F[id + sd] : F[id + sd];
             if (v1 <= 1e-7f && fl == 0.f && fh == 0.f) continue; // none of it here
             const float *__restrict__ th = G.th[src][ph];
             for (int m = 0; m < 2; m++) { // out through an open side
@@ -1043,6 +1086,10 @@ template <bool HEAT> FN void sweep(int d, int src, int first, int last) {
         for (int o = 0; o < 3; o++) if (o != e && cc[o] >= l.n[o]) in = false;
         if (!in) continue;
         const int se = l.s[e], at = cc[e], ne = l.n[e];
+        const float *__restrict__ q = G.q[src][e];
+        const int x = cc[d], top = e == d ? n : n - 1;
+        [[maybe_unused]] float held[5]; // the velocities -2..2 places along d
+        if constexpr (!far) for (int o = -2; o <= 2; o++) held[o + 2] = q[x + o >= 0 && x + o <= top ? id + o * sd : id];
         if ((at == 0 && G.side[2 * e] == WALL) || (at == ne && G.side[2 * e + 1] == WALL) || (!far && openAt(e, id) == 0.f)) {
             G.q[1 - src][e][id] = 0.f;
             if (back) midKick(e)[id] = 0.f;
@@ -1063,20 +1110,18 @@ template <bool HEAT> FN void sweep(int d, int src, int first, int last) {
             ml = 0.5f * (massFlux(F, U, P, lam) + massFlux(F, U, N, lam));
             mh = 0.5f * (massFlux(F, U, P + sd, lam) + massFlux(F, U, N + sd, lam));
         }
-        const float *__restrict__ q = G.q[src][e];
-        const int x = cc[d], top = e == d ? n : n - 1;
         auto val = [&](int o) { // the velocity o places along d; beyond a wall it turns round
             const int y = x + o;
-            if constexpr (SHAPED) if (!far) {
+            if constexpr (!far) {
                 // A closed face has no velocity along the wall to give: the
                 // one next to it goes on.
                 if (e != d && y >= 0 && y <= top) {
-                    const int s = o > 0 ? sd : -sd;
-                    if (G.open[e][id + s] == 0.f) return q[id];
-                    return G.open[e][id + o * sd] == 0.f ? q[id + s] : q[id + o * sd];
+                    const int s = o > 0 ? 1 : -1;
+                    if (shut >> bitOf(e, d, s) & 1) return held[2];
+                    return shut >> bitOf(e, d, o) & 1 ? held[2 + s] : held[2 + o];
                 }
             }
-            if (y >= 0 && y <= top) return q[id + o * sd];
+            if (y >= 0 && y <= top) return far ? q[id + o * sd] : held[2 + o];
             if (e == d) return q[id + ((y < 0 ? 0 : top) - x) * sd];
             const int m = y < 0 ? -1 - y : 2 * top + 1 - y;
             if (G.side[2 * d + (y > 0)] == OPEN || m < 0 || m > top) return 0.f;
@@ -1113,8 +1158,28 @@ template <bool HEAT> FN void sweep(int d, int src, int first, int last) {
     }
 }
 
-extern "C" __global__ void transport(int d, int src, int last) { sweep<false>(d, src, 0, last); }
-extern "C" __global__ void transportHeat(int d, int src, int first, int last) { sweep<true>(d, src, first, last); }
+extern "C" __global__ void transport(int d, int src, int last) {
+    CELL
+    if constexpr (SHAPED) if (!isClear(d, placeOf(i, j, k))) return; // transportNear's
+    sweep<false, true>(i, j, k, d, src, 0, last);
+}
+extern "C" __global__ void transportHeat(int d, int src, int first, int last) {
+    CELL
+    if constexpr (SHAPED) if (!isClear(d, placeOf(i, j, k))) return;
+    sweep<true, true>(i, j, k, d, src, first, last);
+}
+extern "C" __global__ void transportNear(int d, int src, int last) {
+    const int m = nearEntry(d);
+    if (m < 0) return;
+    NEAR_CELL(m)
+    sweep<false, false>(i, j, k, d, src, 0, last, G.near[2 * m + 1]);
+}
+extern "C" __global__ void transportHeatNear(int d, int src, int first, int last) {
+    const int m = nearEntry(d);
+    if (m < 0) return;
+    NEAR_CELL(m)
+    sweep<true, false>(i, j, k, d, src, first, last, G.near[2 * m + 1]);
+}
 
 // Heat through the wall of a tank that is not its box, over the step
 // (THEORY.md 12.3): a wall of a stated T conducts over half the depth of what

@@ -26,6 +26,10 @@ const BATCH_S: f64 = 0.2;
 const BLOCK: [u32; 3] = [32, 8, 1];
 /// Of the kernels over the wall's list.
 const LIST: [u32; 3] = [128, 1, 1];
+/// The grid of a kernel over a list.
+fn over(cells: i32) -> [u32; 3] {
+    [(cells as u32).div_ceil(LIST[0]).max(1), 1, 1]
+}
 /// From this size down the V-cycle runs inside one kernel.
 const TAIL_CELLS: usize = 4096;
 
@@ -90,6 +94,7 @@ pub struct Solver {
     _shorts: Buf<u16>,
     _slots: Buf<i32>,
     _walls: Buf<Wall>,
+    _near: Buf<i32>,
     awake: Buf<i32>,
     ctl: Buf<Ctl>,
     _ring: Buf<Row>,
@@ -142,8 +147,8 @@ fn levels(n: [usize; 3], w: [f64; 3], three: bool) -> Vec<Level> {
     }
 }
 
-/// `slot` of a cell with no wall near, as in cuda/common.h.
-const FAR: i32 = -3;
+/// Code of `slot` for a whole cell, as in cuda/common.h.
+const WHOLE: i32 = -8;
 
 /// The openings of a tank that is not its box, as the device has them.
 struct Shaped {
@@ -151,6 +156,12 @@ struct Shaped {
     cap: Vec<f32>,
     slot: Vec<i32>,
     walls: Vec<Wall>,
+    cuts: i32,
+    opens: i32,
+    second: i32,
+    rim: Vec<i32>,
+    near: Vec<i32>,
+    nears: [i32; 5],
     counted: f64,
 }
 
@@ -159,7 +170,7 @@ impl Shaped {
         let o = t.open(low, high, n, case.two_d(), true);
         let at = |i: usize, j: usize, k: usize| i + l.s[1] as usize * j + l.s[2] as usize * k;
         let wall: [bool; 6] = std::array::from_fn(|s| case.sides[s] == Side::Wall);
-        let mut s = Self { open: std::array::from_fn(|_| vec![0.0; full]), cap: vec![0.0; full], slot: vec![-2; full], walls: Vec::new(), counted: 0.0 };
+        let mut s = Self { open: std::array::from_fn(|_| vec![0.0; full]), cap: vec![0.0; full], slot: vec![-2; full], walls: Vec::new(), cuts: 0, opens: 0, second: 0, rim: Vec::new(), near: Vec::new(), nears: [0; 5], counted: 0.0 };
         let mut from = 0;
         for k in 0..=n[2] {
             for j in 0..=n[1] {
@@ -180,26 +191,96 @@ impl Shaped {
                 }
             }
         }
-        for w in o.wall_cells(case.spacing(), wall) {
+        // Those that a slanted wall cuts come first (Globals::cuts).
+        let mut cells = o.wall_cells(case.spacing(), wall);
+        cells.sort_by_key(|w| (w.layer, w.m == [0.0; 3]));
+        s.cuts = cells.iter().filter(|w| w.m != [0.0; 3]).count() as i32;
+        (s.opens, s.second) = (cells.iter().filter(|w| w.layer == 0).count() as i32, cells.iter().filter(|w| w.layer < 2).count() as i32);
+        for w in cells {
             let id = at(w.at[0], w.at[1], w.at[2]);
             s.slot[id] = s.walls.len() as i32;
-            s.walls.push(Wall { m: w.m.map(|v| v as f32), w: w.w as f32, area: w.area as f32, id: id as i32, layer: w.layer as i16, shut: w.shut as i16 });
+            let listed = 0;
+            s.walls.push(Wall { listed, m: w.m.map(|v| v as f32), w: w.w as f32, area: w.area as f32, id: id as i32, layer: w.layer as i16, shut: w.shut as i16 });
         }
-        // Whole cells with none but whole ones within three along each axis:
-        // the kernels read no share for them (FAR in cuda/common.h).
-        let mut near: Vec<bool> = s.slot.iter().map(|v| *v != -1).collect();
-        for d in 0..if case.two_d() { 2 } else { 3 } {
-            let from = near.clone();
-            for k in 0..n[2] {
-                for j in 0..n[1] {
-                    for i in 0..n[0] {
-                        let (c, p, step) = (at(i, j, k), [i, j, k][d], l.s[d] as usize);
-                        near[c] = p < 3 || p + 3 >= n[d] || (c - 3 * step..=c + 3 * step).step_by(step).any(|q| from[q]);
+        for w in &mut s.walls {
+            let (c, strides) = (w.id as usize, l.s.map(|v| v as usize));
+            let at = [c % strides[1], c % strides[2] / strides[1], c / strides[2]];
+            for m in 0..27 {
+                let o = [m % 3, m / 3 % 3, m / 9];
+                let q: usize = (0..3).map(|e| (at[e] + o[e]).saturating_sub(1).min(n[e] - 1) * strides[e]).sum();
+                w.listed |= i32::from(s.slot[q] >= 0) << m;
+            }
+        }
+        // Whole cells: which are next to one of the list, and which kernels
+        // read a share other than 1 for them (WHOLE in cuda/common.h).
+        let dims = if case.two_d() { 2 } else { 3 };
+        let stride = l.s.map(|v| v as usize);
+        let clear = |s: &Self, c: usize, p: [usize; 3], d: usize| {
+            let one = |e: usize, q: usize| q >= full || s.open[e][q] == 1.0;
+            let below = |e: usize| if p[e] > 0 { c - stride[e] } else { c };
+            (0..dims).all(|e| one(e, c) && s.cap[below(e)] == 1.0) && (0..dims).all(|e| {
+                if d < 3 {
+                    // the sweep: is any face beside this one closed
+                    return e == d || [-2i64, -1, 1, 2].iter().all(|o| {
+                        let to = p[d] as i64 + o;
+                        to < 0 || to >= n[d] as i64 || s.open[e][(c as i64 + o * stride[d] as i64) as usize] > 0.0
+                    });
+                }
+                (0..dims).filter(|o| *o != e).all(|o| {
+                    let (lo, hi) = (below(e), c + stride[o]);
+                    one(o, lo) && one(o, lo + stride[o]) && one(o, hi)
+                        && (p[o] == 0 || s.open[e][c - stride[o]] > 0.0) && (p[o] + 1 == n[o] || s.open[e][hi] > 0.0)
+                })
+            })
+        };
+        let whole: Vec<bool> = s.slot.iter().map(|v| *v == -1).collect();
+        for k in 0..n[2] {
+            for j in 0..n[1] {
+                for i in 0..n[0] {
+                    let (c, p) = (at(i, j, k), [i, j, k]);
+                    if !whole[c] {
+                        continue;
                     }
+                    let bits: i32 = (0..4).map(|m| i32::from(!clear(&s, c, p, m)) << m).sum();
+                    let r = |d: usize| p[d].saturating_sub(1)..=(p[d] + 1).min(n[d] - 1);
+                    let rim = r(2).any(|k| r(1).any(|j| r(0).any(|i| !whole[at(i, j, k)])));
+                    if rim {
+                        s.rim.push(c as i32);
+                    }
+                    s.slot[c] = WHOLE - bits - if rim { 16 * s.rim.len() as i32 } else { 0 };
                 }
             }
         }
-        s.slot.iter_mut().zip(near).filter(|(_, near)| !near).for_each(|(v, _)| *v = FAR);
+        // For each of those kernels the cells it reads shares for: of the others
+        // those that have an open face or are the upper side of a cell in the
+        // tank; what it would write in the rest is 0 and stays so. With each the
+        // closed faces beside its own (bitOf in cuda/uf.cu).
+        let shut = |s: &Self, c: usize| {
+            let mut bits = 0;
+            for e in 0..3 {
+                for d in (0..3).filter(|d| *d != e) {
+                    for (b, o) in [-2, -1, 1, 2].into_iter().enumerate() {
+                        let q = (c as i64 + o * l.s[d] as i64) as usize;
+                        bits |= i32::from(q >= full || s.open[e][q] == 0.0) << (4 * (2 * e + usize::from(d != (e + 1) % 3)) + b);
+                    }
+                }
+            }
+            bits
+        };
+        for kernel in 0..4 {
+            for c in 0..full {
+                let reads = if s.slot[c] <= WHOLE {
+                    (WHOLE - s.slot[c]) >> kernel & 1 == 1
+                } else {
+                    s.cap[c] > 0.0 || s.open.iter().any(|o| o[c] > 0.0) || stride.iter().any(|v| c >= *v && s.cap[c - v] > 0.0)
+                };
+                if reads {
+                    let bits = shut(&s, c);
+                    s.near.extend([c as i32, bits]);
+                }
+            }
+            s.nears[kernel + 1] = s.near.len() as i32 / 2;
+        }
         s
     }
 }
@@ -283,9 +364,9 @@ impl Solver {
         }
         // A tank that is not its box (THEORY.md 12).
         let shaped = case.tank.as_ref().map(|t| Shaped::new(&case, t, (low, high, n), &lev[0], full));
-        let mut tank_fields = [0u64; 8];
+        let mut tank_fields = [0u64; 9];
         if let Some(t) = &shaped {
-            tank_fields = std::array::from_fn(|i| take(if i < 6 { full } else { 4 * t.walls.len() }));
+            tank_fields = std::array::from_fn(|i| take(if i < 6 { full } else { 4 * if i < 8 { t.walls.len() } else { t.rim.len() } }));
         }
         let floats = gpu.zeros::<f32>(used)?;
         let base = floats.at;
@@ -307,12 +388,17 @@ impl Solver {
         let awake = gpu.zeros::<i32>(n[0].div_ceil(32) * n[1].div_ceil(8) * n[2])?;
         g.counted = n.iter().product::<usize>() as f64;
         let slots = gpu.zeros::<i32>(if shaped.is_some() { full } else { 0 })?;
+        let near = gpu.zeros::<i32>(shaped.as_ref().map_or(0, |t| t.near.len() + t.rim.len() + t.walls.len()))?;
         let walls = gpu.zeros::<Wall>(shaped.as_ref().map_or(0, |t| t.walls.len()))?;
         if let Some(t) = &shaped {
-            let [a, b, c, d, e, f, p, q] = tank_fields.map(|p| p + base);
-            (g.open, g.cap, g.real, g.plane) = ([a, b, c], d, [e, f], [p, q]);
+            let [a, b, c, d, e, f, p, q, r] = tank_fields.map(|p| p + base);
+            (g.open, g.cap, g.real, g.plane, g.rim_plane) = ([a, b, c], d, [e, f], [p, q], r);
             slots.write(&gpu, &t.slot)?;
             walls.write(&gpu, &t.walls)?;
+            near.write(&gpu, &[&t.near[..], &t.rim].concat())?;
+            (g.near, g.rim) = (near.at, near.at + 4 * t.near.len() as u64);
+            g.busy = g.rim + 4 * t.rim.len() as u64;
+            (g.nears, g.cuts, g.opens, g.second, g.rims) = (t.nears, t.cuts, t.opens, t.second, t.rim.len() as i32);
             (g.slot, g.wall, g.walls, g.counted) = (slots.at, walls.at, t.walls.len() as i32, t.counted);
         }
         let shorts = gpu.zeros::<u16>(if case.heat.is_some() { full } else { 0 })?;
@@ -447,12 +533,17 @@ impl Solver {
             grid([m[0] + 1, m[1] + 1, if three { m[2] + 1 } else { 1 }])
         };
 
-        let list = [(g.walls as u32).div_ceil(LIST[0]), 1, 1];
+        let list = over(g.walls);
+        let along = |kernel: usize| over(g.nears[kernel + 1] - g.nears[kernel]);
         let mut step = vec![k("stepBegin", one, one, &[])?, on("interfacePotential", &[])?];
         if shaped.is_some() {
-            step.push(k("cutWet", list, LIST, &[])?);
+            step.push(k("cutWet", over(2 * dims as i32 * g.cuts), LIST, &[])?);
         }
-        step.extend([onf("predictor", &[])?, on("pressureSetup", &[])?, reduce(0)?]);
+        step.push(onf("predictor", &[])?);
+        if shaped.is_some() {
+            step.push(k("predictorNear", along(3), LIST, &[])?);
+        }
+        step.extend([on("pressureSetup", &[])?, reduce(0)?]);
         for v in 1..lev.len() {
             step.push(k("coarsen", lfaces(v), BLOCK, &[Arg::I(v as i32)])?);
             step.push(k("coarsenDiagonal", lgrid(v), BLOCK, &[Arg::I(v as i32)])?);
@@ -477,16 +568,25 @@ impl Solver {
         for (m, d) in order.iter().enumerate() {
             let (src, last) = (Arg::I(m as i32 % 2), Arg::I(i32::from(m + 1 == order.len())));
             if shaped.is_some() {
-                pair.push(k("cutFlux", list, LIST, &[Arg::I(*d), src])?);
+                pair.push(k("cutFlux", over(2 * g.cuts), LIST, &[Arg::I(*d), src])?);
             }
             pair.push(onf("liquidFlux", &[Arg::I(*d), src, Arg::I(i32::from(m % dims == 0))])?);
-            pair.push(if case.heat.is_some() {
-                onf("transportHeat", &[Arg::I(*d), src, Arg::I(i32::from(m % dims == 0)), last])?
+            let first = Arg::I(i32::from(m % dims == 0));
+            if case.heat.is_some() {
+                pair.push(onf("transportHeat", &[Arg::I(*d), src, first, last])?);
+                if shaped.is_some() {
+                    pair.push(k("transportHeatNear", along(*d as usize), LIST, &[Arg::I(*d), src, first, last])?);
+                }
             } else {
-                onf("transport", &[Arg::I(*d), src, last])?
-            });
+                pair.push(onf("transport", &[Arg::I(*d), src, last])?);
+                if shaped.is_some() {
+                    pair.push(k("transportNear", along(*d as usize), LIST, &[Arg::I(*d), src, last])?);
+                }
+            }
             if shaped.is_some() {
-                pair.push(k("continueSurface", list, LIST, &[Arg::I(1 - m as i32 % 2), Arg::I(0)])?);
+                let dst = Arg::I(1 - m as i32 % 2);
+                pair.push(k("rimPlanes", over(up((g.opens + g.rims) as usize, 32) as i32 + g.walls), LIST, &[dst, Arg::I(0)])?);
+                pair.push(k("continueSurface", list, LIST, &[dst, Arg::I(0)])?);
             }
         }
         pair.push(k("pairEnd", one, one, &[])?);
@@ -530,7 +630,7 @@ impl Solver {
         let mut s = Self {
             ops, first_row, graph, slots: [slot()?, slot()?], totals: Totals::default(), parts, pad,
             batch: if cells_all < 8_000_000 { 16 } else { 4 },
-            floats, _bytes: bytes, _doubles: doubles, _longs: longs, _shorts: shorts, _slots: slots, _walls: walls, awake, ctl, _ring: ring, gpu, g, case,
+            floats, _bytes: bytes, _doubles: doubles, _longs: longs, _shorts: shorts, _slots: slots, _walls: walls, _near: near, awake, ctl, _ring: ring, gpu, g, case,
         };
         if let Some(t) = &shaped {
             for d in 0..3 {
@@ -550,12 +650,12 @@ impl Solver {
 
     /// Bytes on the device.
     pub fn memory(&self) -> usize {
-        self.floats.len * 4 + self._bytes.len + self._doubles.len * 8 + self._longs.len * 8 + self._shorts.len * 2 + self._slots.len * 4 + self._walls.len * size_of::<Wall>()
+        self.floats.len * 4 + self._bytes.len + self._doubles.len * 8 + self._longs.len * 8 + self._shorts.len * 2 + self._slots.len * 4 + self._walls.len * size_of::<Wall>() + self._near.len * 4
     }
 
     /// Bytes of that which a tank that is not its box needs more than the box.
     pub fn tank_memory(&self) -> usize {
-        if self.g.walls == 0 { 0 } else { 28 * self.padded() + self._walls.len * (size_of::<Wall>() + 32) }
+        if self.g.walls == 0 { 0 } else { 28 * self.padded() + self._walls.len * (size_of::<Wall>() + 32) + self._near.len * 4 + self.g.rims as usize * 16 }
     }
 
     /// The liquid in every cell, in cells, padded.
@@ -656,12 +756,20 @@ impl Solver {
         let mut volume = a.iter().map(|a| f64::from(*a)).sum::<f64>();
         if self.case.tank.is_some() {
             // `a` is of whole cells; the device takes what the tank has of them.
-            for at in [self.g.a[1], self.g.real[0], self.g.real[1]] {
+            self.put(self.g.a[1], &v)?;
+            for (v, cap) in v.iter_mut().zip(self.field(self.g.cap)?) {
+                if cap == 0.0 {
+                    *v = 0.0;
+                }
+            }
+            for at in [self.g.real[0], self.g.real[1]] {
                 self.put(at, &v)?;
             }
             self.push_globals()?;
             for round in 0..32 {
-                self.launch("continueSurface", [(self.g.walls as u32).div_ceil(LIST[0]), 1, 1], LIST, &[Arg::I(1 - round % 2), Arg::I(1)])?;
+                let dst = Arg::I(1 - round % 2);
+                self.launch("rimPlanes", over(self.g.opens + self.g.rims), LIST, &[dst, Arg::I(1)])?;
+                self.launch("continueSurface", over(self.g.walls), LIST, &[dst, Arg::I(1)])?;
             }
             volume = self.liquid()?.iter().sum();
         }
