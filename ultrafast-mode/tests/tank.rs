@@ -419,14 +419,16 @@ fn s5_violent_and_sealed() {
 #[test]
 fn s6_baffles() {
     let mut g = Gate::new("S6");
-    // a wall from side to side, 0.3 m of liquid on one side and 0.5 on the other, in a tank that rolls
+    // a wall from side to side but for a cell under the roof, in the gas (a tank
+    // of two rooms is refused, THEORY.md 12.6), other levels on its two sides, in a tank that rolls;
+    // so low and slow that no liquid comes to the gap, for what goes through it has crossed
     let (size, cells) = ([1.0, 0.8, 0.5], [40, 32, 20]);
     let h = 0.025;
-    for (what, tank, level) in [
-        ("a box", r#""shape": "box", "baffles": [ { "normal": "x", "at": 0.5 } ]"#, [0.3, 0.5]),
-        ("a cylinder along x", r#""shape": "cylinder", "axis": "x", "radius": 0.25, "length": 1, "baffles": [ { "normal": "x", "at": 0.5 } ]"#, [0.35, 0.45]),
+    for (what, tank, level, roll) in [
+        ("a box", r#""shape": "box", "baffles": [ { "normal": "x", "at": 0.5, "max": [1, 0.775, 1] } ]"#, [0.2, 0.4], 6),
+        ("a cylinder along x", r#""shape": "cylinder", "axis": "x", "radius": 0.25, "length": 1, "baffles": [ { "normal": "x", "at": 0.5, "max": [1, 0.625, 1] } ]"#, [0.3, 0.4], 2),
     ] {
-        let motion = r#", "motion": { "centre": [0.5, 0, 0.25], "rampTime": 0.5, "rotation": { "z": [ { "amplitude": 6, "period": 1.2 } ] } }"#;
+        let motion = format!(r#", "motion": {{ "centre": [0.5, 0, 0.25], "rampTime": 0.5, "rotation": {{ "z": [ {{ "amplitude": {roll}, "period": 1.2 }} ] }} }}"#);
         let case = Tank { size, cells, two_d: false, end: 3.0, vof: format!(r#", "tank": {{ {tank} }}{motion}"#), ..Tank::default() }.case();
         let a = below(cells, [h; 3], |x, _| level[usize::from(x > 0.5)]);
         let mut s = Solver::new(case, Options::default()).unwrap();
@@ -444,11 +446,20 @@ fn s6_baffles() {
             }
             v
         };
+        assert_eq!(s.rooms, 1);
         let before = part(&s);
-        let mut most = 0.0f64;
-        s.run_to(3.0, &mut |r| { most = most.max(r.v[18]); Ok(()) }).unwrap();
+        let (mut most, mut wet) = (0.0f64, 0.0f64);
+        // the liquid beside the gap, the only way across, every 0.01 s
+        let gap = if what == "a box" { 31 } else { 25 };
+        for q in 1..=300 {
+            s.run_to(0.01 * f64::from(q), &mut |r| { most = most.max(r.v[18]); Ok(()) }).unwrap();
+            let a = s.field(s.g.real[0]).unwrap();
+            for k in 0..cells[2] {
+                wet = (19..21).fold(wet, |m, i| m.max(f64::from(a[s.index(i, gap, k)])));
+            }
+        }
         let after = part(&s);
-        g.note(&format!("{what}: speed at most {most:.2} m/s"));
+        g.note(&format!("{what}: speed at most {most:.2} m/s; liquid in a cell beside the gap at most {wet:.3}"));
         g.below(&format!("{what}, split by a plate: volume that crossed"), (0..2).fold(0.0, |m, i| m.max((after[i] / before[i] - 1.0).abs())), 1e-6);
     }
     // a plate on the floor at the middle, half as high as the liquid is deep:

@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 use ofgpu_ultrafast::case::{nine_digits, Behind, Case, Side, Skin, Thermal};
 use ofgpu_ultrafast::history::{boiled, skin_columns, columns, gas_columns, heat_columns, HeatRow, History};
+use ofgpu_ultrafast::loads::{Reader, Record};
 use ofgpu_ultrafast::output::Writer;
 use ofgpu_ultrafast::saturation::{Fluid, Phase, FLUIDS};
 use ofgpu_ultrafast::solver::{Options, Solver};
@@ -243,13 +244,6 @@ fn run(cli: &Cli) -> Result<Ran> {
     );
     if s.case.tank.is_some() {
         println!("  {:.0} MB of it for the tank's shape: the open shares of the cells and faces and the surface at the wall", s.tank_memory() as f64 / 1e6);
-        if s.rooms > 1 {
-            println!(
-                "  warning: the plates part it into {} rooms that share no opening. The pressure is solved as that of one room: steps may stop short of \
-                 its tolerance (told at the end) where a room alone would not. A hole in the plate joins them",
-                s.rooms
-            );
-        }
     }
     let (mut history, mut writer) = (None, None);
     if !cli.no_write {
@@ -257,6 +251,9 @@ fn run(cli: &Cli) -> Result<Ran> {
         history = Some(History::create(&out, &s.case)?);
         writer = Some(Writer::new(&s, &out)?);
     }
+    let mut loads = s.loads.as_ref().map(|m| Ok((Reader::new(&s.case), Record::create((!cli.no_write).then_some(&out), &s.case, m)?))).transpose()?;
+    let mid = s.g.mid;
+    let map = s.loads.clone();
     let end = s.case.end_time;
     let case = s.case.clone();
     let first = s.initial_row()?;
@@ -282,7 +279,10 @@ fn run(cli: &Cli) -> Result<Ran> {
         // A write less than a step from the end is the end's: a sliver of a step
         // would divide the rounding of the liquid by next to nothing (THEORY.md 6.2).
         let stop = if end - stop < (1e-9 * end).max(last.v[15]) { end } else { stop };
-        s.run_to(stop, &mut |r| {
+        s.run_with(stop, &mut |r, of| {
+            if let (Some((reader, record)), Some(map)) = (&mut loads, &map) {
+                record.row(&reader.row(&case, map, mid, of))?;
+            }
             let v = columns(&case, r);
             if let Some(h) = &mut history {
                 h.row(&case, r, v0)?;
@@ -404,6 +404,11 @@ fn run(cli: &Cli) -> Result<Ran> {
         }
         if gone > 0.0 {
             println!("  liquid left through the open side: the kinetic energy per kg it had beyond the mean is counted as lost, and so may count as breaking");
+        }
+    }
+    if let Some((_, record)) = loads {
+        for line in record.finish(&case, v0)? {
+            println!("{line}");
         }
     }
     if t.launches > 0 {

@@ -7,8 +7,8 @@
 
 //! The gates of a tank that plates part into rooms (THEORY.md 12.6): R1, the
 //! closed tank that diverged; R2, plates, holes and shapes at random, the rooms
-//! counted here from the geometry; R3, a sealed tank of two rooms whose pressure
-//! is held, against one room alone. And R4, no sliver of a step at the end; and
+//! counted here from the geometry; R3, two rooms at a pressure that is
+//! held, refused too. And R4, no sliver of a step at the end; and
 //! what is said of `T` in a case without phase change.
 
 mod common;
@@ -16,7 +16,7 @@ mod common;
 use std::path::Path;
 use std::process::Command;
 
-use common::Gate;
+use common::Tank;
 use ofgpu_ultrafast::case::Case;
 use ofgpu_ultrafast::history::gas_columns;
 use ofgpu_ultrafast::solver::{Options, Solver};
@@ -170,83 +170,39 @@ fn r2_the_rooms_of_random_tanks() {
         let mut t = Parted { size, cells: n, tank: format!(r#"{tank}, "baffles": [{}] }}"#, plates.join(", ")), motion: String::new(), space: true, level: 0.45 * size[2], end: 0.1 };
         let closed = t.solver();
         t.space = false;
-        let rooms = t.solver().unwrap_or_else(|e| panic!("{e}\n{}", t.tank)).rooms;
-        assert_eq!(rooms, want, "tank {m}, {n:?}: {}", t.tank);
-        match closed {
+        for solver in [closed, t.solver()] { match solver {
             Ok(s) => { assert!(want == 1 && s.rooms == 1, "{}", t.tank); joined += 1 }
             Err(e) => { assert!(want > 1 && e.contains(&format!("{want} rooms")), "{e}\n{}", t.tank); refused += 1 }
-        }
+        } }
     }
     println!("{refused} tanks refused, {joined} with one room");
-    assert!(refused > 12 && joined > 12);
+    assert!(refused > 24 && joined > 24);
 }
 
-/// Volume and centre of the liquid between two heights of y, in cells.
-fn half(s: &Solver, n: [usize; 3], from: usize, to: usize) -> [f64; 3] {
-    let a = s.liquid().unwrap();
-    let mut v = [0.0; 3];
-    for k in 0..n[2] {
-        for j in from..to {
-            for i in 0..n[0] {
-                let q = a[s.index(i, j, k)];
-                v = [v[0] + q, v[1] + q * (j - from) as f64, v[2] + q * k as f64];
-            }
-        }
-    }
-    [v[0], v[1] / v[0], v[2] / v[0]]
-}
-
-/// The pressure held: each room of a parted box is to do what it does alone.
+/// The pressure held: a parted tank is refused as a closed one is, and a gap of
+/// a cell joins its rooms. A third and two thirds, both open above, run: each
+/// has a side that holds its level.
 #[test]
 fn r3_two_rooms_at_one_pressure() {
-    let mut g = Gate::new("R3");
-    let end = 8.0;
-    let sway = r#""motion": { "centre": [0, 0, 0], "rampTime": 1, "translation": { "y": [ { "amplitude": 0.02, "period": 1.13 } ] } },"#;
-    let n = [8, 48, 24];
-    for (what, at, level) in [("halves", 24, 0.31), ("a third and two", 16, 0.31), ("nearly full", 24, 0.55)] {
-        let h = 0.025;
-        let make = |cells: [usize; 3], plate: &str| Parted {
-            size: cells.map(|n| n as f64 * h), cells, tank: format!(r#"{{ "shape": "box", "baffles": [{plate}] }}"#), motion: sway.into(), space: false, level, end,
-        };
-        let mut both = make(n, &format!(r#"{{ "normal": "y", "at": {} }}"#, at as f64 * h)).solver().unwrap();
-        assert_eq!(both.rooms, 2);
-        let mut alone = [at, n[1] - at].map(|w| make([n[0], w, n[2]], "").solver().unwrap());
-        let start = [half(&both, n, 0, at), half(&both, n, at, n[1])];
-        // How far a room alone gets from itself on steps a tenth shorter.
-        let mut other = [at, n[1] - at].map(|w| {
-            let c = Case::parse(&make([n[0], w, n[2]], "").text(), Path::new(".")).unwrap();
-            Solver::new(c, Options { max_co: 0.9 * Options::default().max_co, ..Options::default() }).unwrap()
-        });
-        let mut own = 0.0f64;
-        let (mut apart, mut moved, mut lost) = (0.0f64, 0.0f64, 0.0f64);
-        for q in 1..=32 {
-            let t = end * q as f64 / 32.0;
-            both.run_to(t, &mut |_| Ok(())).unwrap();
-            for (m, s) in alone.iter_mut().enumerate() {
-                s.run_to(t, &mut |_| Ok(())).unwrap();
-                let w = [at, n[1] - at][m];
-                let (a, b) = (half(&both, n, [0, at][m], [at, n[1]][m]), half(s, [n[0], w, n[2]], 0, w));
-                other[m].run_to(t, &mut |_| Ok(())).unwrap();
-                let o = half(&other[m], [n[0], w, n[2]], 0, w);
-                own = own.max((o[1] - b[1]).hypot(o[2] - b[2]));
-                apart = apart.max((a[1] - b[1]).hypot(a[2] - b[2]));
-                moved = moved.max((b[1] - start[m][1]).hypot(b[2] - start[m][2]));
-                lost = lost.max((a[0] / b[0] - 1.0).abs());
-            }
-        }
-        let c = both.control().unwrap();
-        g.note(&format!("{what}: centre moves {moved:.3} cells; {} steps short of the tolerance; largest speed {:.3} m/s; the rooms alone {:?} short, {:.1e} of the way apart by the step alone", both.totals.unconverged, c.u_max, alone.each_ref().map(|s| s.totals.unconverged), own / moved));
-        g.below(&format!("{what}: steps short of the tolerance"), f64::from(both.totals.unconverged), 0.0);
-        g.below(&format!("{what}: centre against the room alone, over its way"), apart / moved, 5e-2);
-        g.below(&format!("{what}: liquid of a room against the room alone"), lost, 1e-5);
+    // on a mesh one cell thick, its two sides empty
+    let flat = Tank { vof: r#", "tank": { "shape": "box", "baffles": [ { "normal": "x", "at": 0.5 } ] }"#.into(), ..Tank::default() }.case();
+    let e = Solver::new(flat, Options::default()).map(|_| ()).expect_err("two rooms").to_string();
+    assert!(e.contains("2 of them closed"), "{e}");
+    for at in [0.4, 0.6] {
+        let mut t = Parted { size: [0.2, 1.2, 0.6], cells: [8, 48, 24], tank: String::new(), motion: String::new(), space: false, level: 0.31, end: 0.2 };
+        let plate = |more: &str| format!(r#"{{ "shape": "box", "baffles": [ {{ "normal": "y", "at": {at}{more} }} ] }}"#);
+        t.tank = plate("");
+        let e = t.solver().map(|_| ()).expect_err("two rooms");
+        println!("{e}");
+        assert!(e.contains("vof.tank.baffles") && e.contains("2 rooms") && e.contains("2 of them closed"), "{e}");
+        t.tank = plate(r#", "max": [9, 9, 0.575]"#);
+        assert_eq!(t.solver().unwrap().rooms, 1);
+        t.tank = plate("");
+        let open = t.text().replace(r#""patches": ["#, r#""patches": [ { "match": "z1", "kind": "open", "p": { "type": "fixedValue", "value": 0 } },"#).replace(r#""phaseChange": { "model": "InterfaceHeat" },"#, "").replace(r#""T": 77.354995, "#, "").replace(r#", "T": 78.354995"#, "");
+        let mut s = Solver::new(Case::parse(&open, Path::new(".")).unwrap(), Options::default()).unwrap();
+        s.run_to(0.2, &mut |_| Ok(())).unwrap();
+        assert_eq!((s.rooms, s.totals.unconverged), (2, 0));
     }
-    // THEORY.md 12.6: one level of the pressure is taken off two rooms.
-    g.judge(&[
-        "a third and two: steps short of the tolerance",
-        "a third and two: centre against the room alone, over its way",
-        "a third and two: liquid of a room against the room alone",
-        "nearly full: centre against the room alone, over its way",
-    ]);
 }
 
 /// Writing times that do not go into the end leave no sliver of a step.

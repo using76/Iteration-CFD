@@ -85,6 +85,16 @@ struct Outside { // what a patch has behind it: the wall held, a flux q, or a fi
 // cell it comes off, and the one whose gas the vapour joins (THEORY.md 17.3).
 struct Steam { long long y; int to, out; };
 
+// What the fluid does to the tank (THEORY.md 18). An opening `lo` and `hi` of the
+// cell's sides along d and the share `cap` of it that is in the tank: the wall
+// has what they leave, and a face alone is the side less its own share.
+struct Face {
+    int id;          // the cell; -1: none, to fill a block
+    short d, open;   // the axis; not a wall but an open side
+    float lo, hi, cap, n[3];
+};
+struct Point { int id; float x[3], n[3]; }; // from the box's centre
+
 struct Ctl {
     double t, t_stop, t_end, dt, dt_prev, kick, dt_free;
     double geff[3], om[3], omd[3], pose[6];
@@ -213,6 +223,14 @@ struct Globals {
     Steam *steam;          // one for each of `skin`
     float boil_p0, boil_dp, boil_x0, boil_dx;
     float p_gas, bulk;     // Pa, of a tank whose gas has no pressure of its own; K, how far the liquid may be above saturation at its depth
+    // Loads (THEORY.md 18); 0 without vof.loads and vof.pressurePoints.
+    Face *load_face;
+    Point *load_point;
+    double *load_part, *load_sum, *load_ring; // of the blocks, the patches and the steps of a batch
+    float *load_phi;       // the surface's potential, `phi` where that is still there
+    int *load_first;       // the first block of each patch
+    int load_faces, load_patches, load_points, load_len, load_blocks; // the last: of all cells
+    float load_area[3];    // of a cell's side across each axis, m2
 };
 
 extern __constant__ Globals G;

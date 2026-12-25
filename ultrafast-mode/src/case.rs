@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 use crate::boiling::Boiling;
 use crate::gas::{GasSpace, Law};
 use crate::motion::{JsonMotion, TankMotion};
+use crate::loads::{Loads, Probe};
 use crate::regex::Regex;
 use crate::saturation::{Fluid, Saturated};
 use crate::tank::{Hole, Plate, Shape, Tank};
@@ -194,6 +195,8 @@ pub struct Case {
     pub gas: Option<GasSpace>,
     /// `vof.tank`; without it the tank is the box.
     pub tank: Option<Tank>,
+    pub loads: Option<Loads>,
+    pub probes: Vec<Probe>,
     /// Walls of a case with phase change whose rule states no `T`: insulated
     /// here, held at their starting temperature by `ofgpu-vof`.
     pub silent: Vec<String>,
@@ -362,7 +365,7 @@ impl Case {
 
         let vof = top.block("vof")?;
         vof.only(
-            &["phases", "sigma", "alpha", "interfaceGravity", "motion", "phaseChange", "tank", "gasSpace", "buoyancy"],
+            &["phases", "sigma", "alpha", "interfaceGravity", "motion", "phaseChange", "tank", "gasSpace", "buoyancy", "loads", "pressurePoints"],
             &[("marangoni", MARANGONI)],
         )?;
         let sigma: f64 = vof.get("sigma")?.unwrap_or(0.0);
@@ -518,10 +521,12 @@ impl Case {
         if sides[4] == Side::Empty && (gravity[2] != 0.0 || velocity[2] != 0.0) {
             return fail("physics.gravity or initial.U: a z component leaves the plane of a 2-D case");
         }
-        Ok(Self {
+        let mut case = Self {
             name: top.need("name")?,
-            cells, min, max, sides, side_names, gravity, fluid, phases: names, rho, mu, motion, velocity, alpha, regions, heat, expansion, gas, tank, silent, end_time, notes,
-        })
+            cells, min, max, sides, side_names, gravity, fluid, phases: names, rho, mu, motion, velocity, alpha, regions, heat, expansion, gas, tank, loads: None, probes: Vec::new(), silent, end_time, notes,
+        };
+        read_loads(&vof, &mut case)?;
+        Ok(case)
     }
 
     pub fn spacing(&self) -> [f64; 3] {
@@ -890,6 +895,52 @@ fn read_tank(vof: &Block, (min, max, cells): ([f64; 3], [f64; 3], [usize; 3]), t
         notes.push("vof.tank.T holds for the whole wall of the tank, also where the tank meets a side of the box; T of those sides is not read".to_string());
     }
     Ok(Some(t))
+}
+
+/// `vof.loads` and `vof.pressurePoints` (THEORY.md 18).
+fn read_loads(vof: &Block, case: &mut Case) -> Result<()> {
+    let place = |b: &Block, k: &str| -> Result<[f64; 3]> {
+        let v: [f64; 3] = b.need(k)?;
+        if v.iter().all(|v| v.is_finite()) { Ok(v) } else { fail(format!("{}: {v:?}; a point, m", b.key(k))) }
+    };
+    if vof.map.contains_key("loads") {
+        let b = vof.block("loads")?;
+        b.only(&["about", "patches"], &[])?;
+        let mid = std::array::from_fn(|d| 0.5 * (case.min[d] + case.max[d]));
+        let about = if b.map.contains_key("about") { place(&b, "about")? } else { case.motion.as_ref().map_or(mid, |m| m.centre) };
+        let known = crate::loads::names(case);
+        let patches = match b.map.get("patches") {
+            None => None,
+            Some(Value::String(s)) if s == "all" => None,
+            Some(_) => {
+                let list: Vec<String> = b.need("patches")?;
+                if let Some(n) = list.iter().find(|n| !known.contains(n)) {
+                    return fail(format!("vof.loads.patches: \"{n}\" is no wall of this tank; its walls are {}", known.join(", ")));
+                }
+                Some(list)
+            }
+        };
+        case.loads = Some(Loads { about, patches });
+    }
+    if let Some(v) = vof.map.get("pressurePoints") {
+        let Some(list) = v.as_array() else { return fail("vof.pressurePoints: a list of { \"name\", \"position\" }") };
+        if list.is_empty() || list.len() > 64 {
+            return fail(format!("vof.pressurePoints: {} points; 1 to 64", list.len()));
+        }
+        for (i, p) in list.iter().enumerate() {
+            let p = Block::new(&format!("vof.pressurePoints[{i}]"), p)?;
+            p.only(&["name", "position"], &[])?;
+            let name: String = p.need("name")?;
+            if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                return fail(format!("{}: \"{name}\"; letters, digits and _, for it names a column", p.key("name")));
+            }
+            if case.probes.iter().any(|o| o.name == name) {
+                return fail(format!("{}: \"{name}\" is there twice", p.key("name")));
+            }
+            case.probes.push(Probe { name, position: place(&p, "position")? });
+        }
+    }
+    Ok(())
 }
 
 /// `T` of a patch rule; without one a wall is insulated and an open side lets

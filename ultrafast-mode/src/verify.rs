@@ -261,7 +261,8 @@ fn parse_case(bytes: &[u8]) -> Result<Value> {
 
 /// The case as `ofgpu-vof` is to read it: the same bytes, unless its mesh is
 /// another, it names a fluid, whose numbers are written out for a program that
-/// does not know the name, it names a motion table beside itself, it has the
+/// does not know the name, it asks for the loads on the tank, which that program
+/// does not give, it names a motion table beside itself, it has the
 /// layer's law, or a wall states no `T` where heat is solved: `ofgpu-vof` would hold it at its
 /// starting temperature, and is told the insulated wall that this solver takes
 /// it for. A mesh from files is named by its whole path.
@@ -280,6 +281,11 @@ fn copy_for(cli: &Cli, renewal: Option<bool>, bytes: &[u8]) -> Result<(Vec<u8>, 
     }
     if v["vof"].as_object_mut().map_or(Ok(None), write_numbers)?.is_some() {
         same = false;
+    }
+    if let Some(vof) = v["vof"].as_object_mut() {
+        for own in ["loads", "pressurePoints"] {
+            same &= vof.remove(own).is_none();
+        }
     }
     let beside = |name: &str| {
         let p = cli.accurate_case.as_ref().unwrap_or(&cli.case).parent().unwrap_or(Path::new("")).join(name);

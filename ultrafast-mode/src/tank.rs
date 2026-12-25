@@ -102,6 +102,8 @@ pub struct Open {
     area: Vec<f64>,
     /// Faces that a plate closes for the surface's normals, one bit an axis.
     plate: Vec<u8>,
+    /// What plates close: the face by the cell above it, its axis, the share, the plate.
+    pub plated: Vec<(usize, usize, f64, usize)>,
     /// Borrowed volume that no neighbour had, and the volume so moved, cells.
     pub missing: f64,
     pub moved: f64,
@@ -519,7 +521,8 @@ impl Tank {
         let shell: [Vec<f64>; 3] = std::array::from_fn(|d| all.iter().map(|v| v[d]).collect());
         let mut face = shell.clone();
         let mut plate = vec![0u8; size];
-        for p in &self.plates {
+        let mut plated = Vec::new();
+        for (which, p) in self.plates.iter().enumerate() {
             let d = p.normal;
             if !(min[d]..=max[d]).contains(&p.at) {
                 continue;
@@ -541,6 +544,9 @@ impl Tank {
                         }
                     }
                     let part = f64::from(covered) / if f == 2 && two_d { 32.0 } else { 1024.0 };
+                    if part * face[d][c] > 0.0 {
+                        plated.push((c, d, part * face[d][c], which));
+                    }
                     face[d][c] *= 1.0 - part;
                     if part > 0.5 {
                         plate[c] |= 1 << d;
@@ -548,7 +554,7 @@ impl Tank {
                 }
             }
         }
-        let mut o = Open { n, dims, capacity: volume.clone(), volume, face, shell, area: vec![0.0; size], plate, missing: 0.0, moved: 0.0 };
+        let mut o = Open { n, dims, capacity: volume.clone(), volume, face, shell, area: vec![0.0; size], plate, plated, missing: 0.0, moved: 0.0 };
         // The wall is what the openings of opposite faces differ by. A flat
         // head stands square to the shell, and each has its own.
         let flat = matches!(self.shape, Shape::Round { depth, .. } if depth == 0.0) || matches!(self.shape, Shape::Box { .. });
@@ -615,6 +621,9 @@ impl Open {
                 }
             }
         }
+        // beside a closed cell the solid is the tank's wall
+        let has = &self.capacity;
+        self.plated.retain(|(c, d, ..)| *c >= s[*d] && has[*c] > 0.0 && has[*c - s[*d]] > 0.0);
     }
 
     /// The small-cell rule (THEORY.md 12.1). Every round asks and gives at

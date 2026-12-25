@@ -526,6 +526,13 @@ extern "C" __global__ void predictorNear() {
     predict<false>(i, j, k);
 }
 
+// Density a cell has lost by its temperature, kg/m3 (THEORY.md 15).
+FN float lighterBy(int id) {
+    if (!(G.expand[1] > 0.f)) return 0.f;
+    const float al = liquid(0)[id];
+    return (al > 0.f ? al * G.rho1 * G.expand[0] * (G.th[0][0][id] - G.level[0]) : 0.f)
+         + (al < 1.f ? (1.f - al) * G.rho2 * G.expand[1] * (G.th[0][1][id] - G.level[1]) : 0.f);
+}
 // Buoyancy inside each phase (THEORY.md 15): the frame's acceleration at the
 // face times what the phases there weigh less by their temperature, over the
 // density of the flow. After the predictor, and launched with vof.buoyancy alone.
@@ -542,11 +549,6 @@ extern "C" __global__ void buoyancy() {
     const int id = i + l.s[1] * j + l.s[2] * k;
     const float *__restrict__ a = liquid(0);
     const Ctl &c = *G.ctl;
-    auto lighter = [&](int q) { // density lost in a cell, kg/m3
-        const float al = a[q];
-        return (al > 0.f ? al * G.rho1 * G.expand[0] * (G.th[0][0][q] - G.level[0]) : 0.f)
-             + (al < 1.f ? (1.f - al) * G.rho2 * G.expand[1] * (G.th[0][1][q] - G.level[1]) : 0.f);
-    };
     for (int e = 0; e < nd; e++) {
         bool in = true;
         for (int o = 0; o < 3; o++) if (o != e && cc[o] >= l.n[o]) in = false;
@@ -555,7 +557,7 @@ extern "C" __global__ void buoyancy() {
         const int P = id - se;
         float r[3];
         for (int o = 0; o < 3; o++) r[o] = (o == e ? (float)(at - 0.5f * l.n[e]) * G.h[e] : centreOf(o, cc[o])) - G.rc[o];
-        G.q[1][e][id] -= c.fkick * gripOf(e, id, P, id) * frameForce(c, e, r) * (ofFace(lighter(P), lighter(id), P, id) / cellRho(ofFace(a[P], a[id], P, id)));
+        G.q[1][e][id] -= c.fkick * gripOf(e, id, P, id) * frameForce(c, e, r) * (ofFace(lighterBy(P), lighterBy(id), P, id) / cellRho(ofFace(a[P], a[id], P, id)));
     }
 }
 
@@ -2205,6 +2207,12 @@ extern "C" __global__ void stepEnd(int n, int initial) {
         setCond(C_STEP, !c.diverged && c.t < c.t_stop && c.n_batch < c.batch_max);
     }
 }
+
+// ==========================================================================
+//  Loads on the tank
+// ==========================================================================
+
+#include "loads.h"
 
 // ==========================================================================
 //  Output: cell-centred copies, so that the run goes on while they travel

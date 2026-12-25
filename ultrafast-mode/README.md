@@ -34,7 +34,7 @@ target/release/ofgpu-ultrafast ../cases/sloshingTank.jsonc
 | `-check` | 케이스만 읽어 보고 끝냄 |
 | `-noGraph` | 커널을 하나씩 실행 (느림, 시험용) |
 
-결과는 두 가지입니다.
+결과는 두 가지입니다(`vof.loads`와 `vof.pressurePoints`를 적으면 아래 "탱크가 받는 힘"의 두 파일이 더해집니다).
 
 - `tankHistory.csv`: 탱크 자세, 유효 중력, 물의 부피와 무게중심, 계면 넓이.
   `ofgpu-vof -tankHistory`와 열이 같습니다. 증발을 켜면 `ofgpu-vof`의 증발 열 뒤에
@@ -113,7 +113,7 @@ target/release/ofgpu-ultrafast verify <케이스.jsonc> -fine
 | `shape` | `cylinder`, `sphere`, `box`(칸막이만 넣을 때) |
 | `axis`, `centre`, `radius`, `length` | 원통의 축과 중심, 반지름, 경판을 뺀 몸통 길이. 구는 `centre`와 `radius`만. `centre`를 빼면 상자의 중심 |
 | `heads` | `flat`(기본), `hemisphere`, `{ "ellipsoid": 깊이 }` |
-| `baffles` | 두께 없는 칸막이. `normal`에 수직이고 `at`에 놓입니다. `min`과 `max`로 범위를, `holes`로 구멍(원 또는 `min`·`max` 네모)을 줍니다. 구멍 없이 탱크를 완전히 나누면 `vof.gasSpace`가 있는 탱크는 거절하고, 없는 탱크는 경고한 뒤 계산합니다. 이때 결과를 믿지 마십시오 |
+| `baffles` | 두께 없는 칸막이. `normal`에 수직이고 `at`에 놓입니다. `min`과 `max`로 범위를, `holes`로 구멍(원 또는 `min`·`max` 네모)을 줍니다. 구멍 없이 탱크를 완전히 나누면 거절합니다. 한 셀 이상의 구멍이나 틈을 내면 됩니다. 나뉜 칸마다 열린 면이 있는 탱크만 그대로 계산합니다 |
 | `T` | 증발을 켰을 때 탱크 벽의 온도 조건. 없으면 단열 |
 
 - 칸막이는 가장 가까운 격자 면으로 옮겨집니다. 얼마나 옮겼는지 실행할 때 출력합니다.
@@ -374,6 +374,76 @@ target/release/ofgpu-ultrafast verify <케이스.jsonc> -fine
   안전밸브가 압력을 붙잡으면 24셀과 48셀의 차이가 1~5 %입니다.
 - 끓는 동안에는 한 스텝이 더 걸립니다. 벽이 2.8 K 뜨거운 수소 탱크에서 31 % 늘었습니다.
 
+## 탱크가 받는 힘
+
+액체와 기체가 탱크 벽을 미는 힘과 모멘트, 벽 위 점의 압력을 스텝마다 저장합니다. 적지 않으면 계산도 파일도 예전과
+한 바이트도 다르지 않습니다.
+
+```
+"loads": { "about": [0.5, 0, 0.2], "patches": ["left", "right"] },
+"pressurePoints": [ { "name": "sensor1", "position": [0, 0.09, 0.2] } ]
+```
+
+| 항목 | 뜻 | 기본값 |
+|---|---|---|
+| `vof.loads.about` | 모멘트를 재는 점, m, 탱크 축 | 움직임의 `centre`, 없으면 상자의 중심 |
+| `vof.loads.patches` | 따로 적을 벽 이름의 목록 또는 `"all"`. 상자는 면의 이름, 원통과 구는 `tank` 하나, 칸막이는 적은 차례대로 `baffle0`, `baffle1` … | `"all"` |
+| `vof.pressurePoints[].name` | 열 이름에 붙는 이름. 글자, 숫자, `_`. 겹치면 거절 | 꼭 적음 |
+| `vof.pressurePoints[].position` | 벽 위의 점, m. 가장 가까운 벽에서 한 셀 넘게 떨어지면 거절. 1~64개 | 꼭 적음 |
+
+`-out` 폴더의 `tankLoads.csv`, 스텝마다 한 줄. `t`는 그 스텝이 시작하는 시각입니다.
+
+| 열 | 단위 | 뜻 |
+|---|---|---|
+| `t` | s | 시각 |
+| `Fx` `Fy` `Fz` | N | 탱크가 받는 힘, 압력과 마찰을 합한 것, 탱크 축 |
+| `Mx` `My` `Mz` | N m | 그 모멘트, `about` 기준 |
+| `frictionFx`…`frictionFz`, `frictionMx`…`frictionMz` | N, N m | 그 가운데 마찰의 몫 |
+| `groundFx` `groundFy` `groundFz` | N | 같은 힘을 땅에 고정된 축으로 |
+| `balanceFx` `balanceFy` `balanceFz` | N | 유체의 무게, 탱크의 가속, 운동량의 변화에서 거꾸로 셈한 힘. 처음에 속도가 있으면 첫 줄은 비어 있음 |
+| `gasPressureLeftOut` | Pa | 밀폐 탱크에서만. 힘에서 빼 둔 기체의 절대 압력 |
+| 위의 `Fx`…`frictionMz` 열두 개에 `_벽이름` | N, N m | 그 벽이 받는 몫. 칸막이는 두 면의 차이 |
+
+`tankPressures.csv`, 스텝마다 한 줄.
+
+| 열 | 단위 | 뜻 |
+|---|---|---|
+| `t`, `dt` | s | 시각과 그 스텝의 길이 |
+| `pGauge_이름` | Pa | 기체 압력을 뺀 게이지 압력 |
+| `pAbsolute_이름` | Pa | 밀폐 탱크에서만. 절대 압력 |
+
+힘은 모두 게이지 압력으로 잰 것입니다. 열린 면이 있으면 그 압력, 없으면 기체만 든 셀의 평균 압력이 0입니다. 밀폐 탱크의
+벽 하나가 받는 전체 힘을 알려면 `gasPressureLeftOut`에 그 벽의 넓이를 곱해 더하십시오.
+
+끝나면 다음 줄을 출력합니다.
+
+| 줄 | 뜻 |
+|---|---|
+| `loads: largest force … N at … s; largest moment … N m at … s; …` | 가장 큰 힘과 모멘트, 그 시각 |
+| `forceBalance: … at most over a natural period of … s, the one that ends at … s; … over the run; …` | 벽에서 더한 힘과 `balance` 열의 차이를 고유 주기 하나 동안 평균한 것을 평균 힘으로 나눈 값, 가장 나쁜 구간과 계산 전체. 0.01 아래가 정상 |
+| `pressure 이름: largest … Pa at … s, above half of it for N step(s), … s; K peak(s), the highest tenth … Pa in the mean` | 가장 큰 압력과 시각, 그 절반을 넘긴 채 이어진 스텝 수와 시간, 봉우리 수, 높은 쪽 10분의 1의 평균 |
+
+| 확인한 것 | 기준 | 결과 |
+|---|---|---|
+| 멈춘 상자의 힘과 모멘트, 무게와 비교 | 0.0001 % | 0.00003 % |
+| 멈춘 원통(둥근 경판) | 0.0001 % | 0.00012 %로 조금 **미달** |
+| 멈춘 상자 벽 위 점의 압력 | 0.001 % | 0.0002 % |
+| 작게 흔든 탱크의 힘, 액체와 기체 두 층의 선형 이론과 비교, 고유 진동수의 0.6 · 1.2 · 1.4배 | 5 %, 0.05 rad | 최대 2.7 %, 0.038 rad (50셀), 1.2 %, 0.012 rad (100셀) |
+| 같은 시험의 모멘트 | 5 %, 0.05 rad | 최대 2.1 %, 0.014 rad (50셀), 0.7 %, 0.004 rad (100셀) |
+| 거칠게 흔든 구의 중심과 원통의 축에 대한 압력의 모멘트(0이어야 함), 힘 × 반지름과 비교, 24셀 | 0.2 % | 0.075 %, 0.066 % |
+| 거칠게 흔든 세 탱크의 `forceBalance` | 1 % | 최대 0.95 % |
+| 잰 충격 압력(SPHERIC 10번), 처음 네 봉우리, 세 격자 | 표준 편차 두 배 이내 | 열둘 가운데 넷 **미달** |
+
+- **충격 압력의 봉우리 값을 인용하지 마십시오.** 셀을 잘게 나눌수록 커집니다(48, 96, 192셀에서 첫 봉우리 3.3, 7.5,
+  10.4 kPa, 잰 값 3.7 ± 0.7). 갇힌 기체의 쿠션과 물속의 소리가 모형에 없습니다. 절반을 넘긴 스텝이 한둘이면 그 값은 파도가
+  아니라 스텝의 것입니다. 첫 충격 동안 더한 압력은 잰 값의 0.89~1.06배입니다.
+- 벽 마찰은 셀이 분해하는 만큼만 있어 실제보다 작습니다.
+- 둥근 벽에서는 팔 길이를 셀의 중심에서 잽니다. 셀 하나로는 셀 반 개까지 틀리지만 더하면 상쇄되어, 모멘트의 오차는
+  힘 × 반지름의 0.03~0.16 %입니다(지름 48~16셀).
+- `ofgpu-vof`는 두 키를 모릅니다. `verify`는 그 사본에서 두 키를 뺍니다.
+- 두 키를 켜도 느려지는 것을 찾지 못했습니다. 39만 셀에서 짝지어 44번 재니 중앙값이 0.97~1.04배였습니다. 다른 프로그램이
+  카드를 함께 써서 한 쌍씩은 크게 흔들립니다.
+
 ## 속도와 정확도
 
 2026-12-25, RTX 5070 Ti(Windows 11), 다른 해석이 돌지 않을 때 잰 값입니다.
@@ -420,7 +490,7 @@ target/release/ofgpu-ultrafast verify <케이스.jsonc> -fine
 - **표면장력을 계산하지 않습니다.** 케이스에 값이 있어도 적용하지 않고, 실행할 때 그렇게 알립니다.
 - 난류가 없습니다. 열은 증발을 켠 케이스에서만 풉니다.
 - 벽 마찰에 의한 감쇠를 분해하지 못합니다. 오래 흔들린 뒤 잦아드는 속도는 실제보다 느릴 수 있습니다.
-- 공기를 압축되지 않는 것으로 봅니다. 물이 벽을 때리는 순간의 충격 압력에 쓰지 마십시오.
+- 공기를 압축되지 않는 것으로 봅니다. 물이 벽을 때리는 순간의 압력은 셀과 스텝에 따라 달라지므로 인용하지 마십시오.
 - 탱크는 상자, 원통(경판 포함), 구만 됩니다. 펌프와 배관, 그 밖의 모양은 읽을 때 거절합니다.
 - 상자 탱크에서 기운 수면이 천장에 닿으면 멈춰 있어야 할 물에 √(gH)의 1.5~4.4 %만큼 헛속도가 생깁니다.
   `"tank": { "shape": "box" }`를 적으면 0.1 % 아래로 줄어듭니다.
@@ -439,5 +509,6 @@ target/release/ofgpu-ultrafast verify <케이스.jsonc> -fine
 cargo test -- --nocapture                                            # 약 5~12분
 cargo test --release --test speed -- --ignored --nocapture           # 속도, 카드를 혼자 쓸 때
 cargo test --release --test tank -- --ignored --nocapture            # 둥근 탱크 200개와 촘촘한 파도, 약 4분
+UF_SPHERIC10=<푼 폴더> cargo test --release --test loads -- --ignored --nocapture   # 잰 충격 압력(자료는 spheric-sph.org에서 받음), 약 2.5분
 cargo test --release --test heat -- --ignored --nocapture            # 선박 크기 탱크와 부서지는 수면, 약 10분
 ```

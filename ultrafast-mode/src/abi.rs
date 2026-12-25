@@ -30,7 +30,7 @@ pub trait Pod: Copy {
     }
 }
 macro_rules! pod { ($($t:ty),*) => { $(impl Pod for $t {})* } }
-pod!(u8, u16, i32, i64, u64, f32, f64, Level, Motion, Gas, Ctl, Row, Globals, Wall, Skin, Steam);
+pod!(u8, u16, i32, i64, u64, f32, f64, Level, Motion, Gas, Ctl, Row, Globals, Wall, Skin, Steam, Face, Point);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -212,6 +212,26 @@ pub struct Skin {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
+pub struct Face {
+    pub id: i32,
+    pub d: i16,
+    pub open: i16,
+    pub lo: f32,
+    pub hi: f32,
+    pub cap: f32,
+    pub n: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Point {
+    pub id: i32,
+    pub x: [f32; 3],
+    pub n: [f32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct Steam {
     pub y: i64,
     pub to: i32,
@@ -357,4 +377,17 @@ pub struct Globals {
     pub boil_dx: f32,
     pub p_gas: f32,
     pub bulk: f32,
+    pub load_face: Ptr,
+    pub load_point: Ptr,
+    pub load_part: Ptr,
+    pub load_sum: Ptr,
+    pub load_ring: Ptr,
+    pub load_phi: Ptr,
+    pub load_first: Ptr,
+    pub load_faces: i32,
+    pub load_patches: i32,
+    pub load_points: i32,
+    pub load_len: i32,
+    pub load_blocks: i32,
+    pub load_area: [f32; 3],
 }

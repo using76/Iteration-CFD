@@ -9,11 +9,13 @@
 //! that queues batches of steps without waiting for the one that runs.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::abi::*;
 use crate::case::{Case, Side, Thermal};
 use crate::gpu::{Buf, Event, Gpu, Pinned};
+use crate::loads::{Map, Openings};
 use crate::motion::Path6;
 use crate::tank::Tank;
 use crate::program::{walk, Arg, Graph, Kernel, Op};
@@ -69,9 +71,13 @@ pub struct Totals {
     pub launches: u64,
 }
 
+/// What takes the rows of a run, and beside each that of its loads.
+pub type Sink<'a> = &'a mut dyn FnMut(&Row, &[f64]) -> Result<()>;
+
 struct Slot {
     ctl: Pinned<Ctl>,
     rows: Pinned<Row>,
+    loads: Pinned<f64>,
     done: Event,
 }
 
@@ -85,6 +91,8 @@ pub struct Solver {
     pub totals: Totals,
     /// Parts of the tank that no opening joins.
     pub rooms: usize,
+    /// With `vof.loads` or `vof.pressurePoints`: what its rows hold.
+    pub loads: Option<Arc<Map>>,
     parts: i32,
     batch: i32,
     /// Closed cells the device has before the case's mesh, along each axis.
@@ -103,6 +111,11 @@ pub struct Solver {
     _gains: Buf<i64>,
     _boil: Buf<f32>,
     _steam: Buf<Steam>,
+    _faces: Buf<Face>,
+    _points: Buf<Point>,
+    _first: Buf<i32>,
+    _load_sums: Buf<f64>,
+    load_ring: Buf<f64>,
     awake: Buf<i32>,
     ctl: Buf<Ctl>,
     _ring: Buf<Row>,
@@ -163,6 +176,8 @@ struct Shaped {
     open: [Vec<f32>; 3],
     cap: Vec<f32>,
     slot: Vec<i32>,
+    /// `Open::plated` on the device's mesh.
+    plated: Vec<(usize, usize, f64, usize)>,
     walls: Vec<Wall>,
     cuts: i32,
     opens: i32,
@@ -174,36 +189,42 @@ struct Shaped {
 }
 
 impl Shaped {
-    /// How many parts of the tank no opening joins, with liquid in them or not.
-    fn rooms(&self, l: &Level) -> usize {
+    /// How many parts of the tank no opening joins, with liquid in them or not;
+    /// and how many of them have no open side.
+    fn rooms(&self, l: &Level, sides: &[Side; 6]) -> [usize; 2] {
         let mut seen: Vec<bool> = self.cap.iter().map(|c| *c <= 0.0).collect();
-        let (mut rooms, mut next) = (0, Vec::new());
+        let shares = |c: usize| self.cap.get(c).is_some_and(|v| *v > 0.0);
+        let (mut rooms, mut shut, mut next) = (0, 0, Vec::new());
         for from in 0..seen.len() {
             if std::mem::replace(&mut seen[from], true) {
                 continue;
             }
             rooms += 1;
+            let mut out = false;
             next.push(from);
             while let Some(c) = next.pop() {
                 for d in 0..3 {
                     let s = l.s[d] as usize;
                     // through the low face of the cell, and of the one after it
-                    for (face, to) in [(c, c.wrapping_sub(s)), (c + s, c + s)] {
-                        if to < seen.len() && self.open[d][face] > 0.0 && !std::mem::replace(&mut seen[to], true) {
+                    for (side, (face, to)) in [(c, c.wrapping_sub(s)), (c + s, c + s)].into_iter().enumerate() {
+                        let open = self.open[d].get(face).is_some_and(|v| *v > 0.0);
+                        out |= open && !shares(to) && matches!(sides[2 * d + side], Side::Open(_));
+                        if to < seen.len() && open && !std::mem::replace(&mut seen[to], true) {
                             next.push(to);
                         }
                     }
                 }
             }
+            shut += usize::from(!out);
         }
-        rooms
+        [rooms, shut]
     }
 
     fn new(case: &Case, t: &Tank, (low, high, n): ([f64; 3], [f64; 3], [usize; 3]), l: &Level, full: usize) -> Self {
         let o = t.open(low, high, n, case.two_d(), true);
         let at = |i: usize, j: usize, k: usize| i + l.s[1] as usize * j + l.s[2] as usize * k;
         let wall: [bool; 6] = std::array::from_fn(|s| case.sides[s] == Side::Wall);
-        let mut s = Self { open: std::array::from_fn(|_| vec![0.0; full]), cap: vec![0.0; full], slot: vec![-2; full], walls: Vec::new(), cuts: 0, opens: 0, second: 0, rim: Vec::new(), near: Vec::new(), nears: [0; 5], counted: 0.0 };
+        let mut s = Self { open: std::array::from_fn(|_| vec![0.0; full]), cap: vec![0.0; full], slot: vec![-2; full], plated: Vec::new(), walls: Vec::new(), cuts: 0, opens: 0, second: 0, rim: Vec::new(), near: Vec::new(), nears: [0; 5], counted: 0.0 };
         let mut from = 0;
         for k in 0..=n[2] {
             for j in 0..=n[1] {
@@ -224,6 +245,8 @@ impl Shaped {
                 }
             }
         }
+        let row = [n[0] + 1, (n[0] + 1) * (n[1] + 1)];
+        s.plated = o.plated.iter().map(|(c, d, share, plate)| (at(c % row[0], c % row[1] / row[0], c / row[1]), *d, *share, *plate)).collect();
         // Those that a slanted wall cuts come first (Globals::cuts).
         let mut cells = o.wall_cells(case.spacing(), wall);
         cells.sort_by_key(|w| (w.layer, w.m == [0.0; 3]));
@@ -417,11 +440,17 @@ impl Solver {
         }
         // A tank that is not its box (THEORY.md 12).
         let shaped = case.tank.as_ref().map(|t| Shaped::new(&case, t, (low, high, n), &lev[0], full));
-        let rooms = shaped.as_ref().map_or(1, |t| t.rooms(&lev[0]));
-        if case.gas.is_some() && rooms > 1 {
+        let [rooms, shut] = shaped.as_ref().map_or([1, 0], |t| t.rooms(&lev[0], &case.sides));
+        if rooms > 1 && shut > 0 && case.gas.is_some() {
             return fail(format!(
                 "vof.tank.baffles: part the closed tank into {rooms} rooms that share no opening, and vof.gasSpace is one gas at one pressure; \
                  a hole in the plate, of a cell or more, joins them"
+            ));
+        }
+        if rooms > 1 && shut > 0 {
+            return fail(format!(
+                "vof.tank.baffles: part the tank into {rooms} rooms that share no opening, {shut} of them closed all round, and the pressure is \
+                 solved as that of one room; a hole in the plate, of a cell or more, joins them"
             ));
         }
         let space = shaped.as_ref().map_or(n.iter().product::<usize>() as f64, |t| t.cap.iter().map(|v| f64::from(*v)).sum());
@@ -430,6 +459,7 @@ impl Solver {
         }
         // A closed tank (THEORY.md 14).
         let gas_fields: [u64; 3] = if case.gas.is_some() { std::array::from_fn(|_| take(full)) } else { [0; 3] };
+        let load_field = if case.gas.is_some() && (case.loads.is_some() || !case.probes.is_empty()) { take(full) } else { 0 };
         let mut tank_fields = [0u64; 9];
         if let Some(t) = &shaped {
             tank_fields = std::array::from_fn(|i| take(if i < 6 { full } else { 4 * if i < 8 { t.walls.len() } else { t.rim.len() } }));
@@ -499,6 +529,33 @@ impl Solver {
                 (g.boil_p0, g.boil_dp, g.boil_x0, g.boil_dx) = (b.p0 as f32, b.dp as f32, b.x0 as f32, b.dx as f32);
                 (g.p_gas, g.bulk) = (b.pressure as f32, b.bulk as f32);
             }
+        }
+        // What the fluid does to the walls (THEORY.md 18).
+        let loads = if case.loads.is_some() || !case.probes.is_empty() {
+            let mid = std::array::from_fn(|d| 0.5 * (low[d] + high[d]));
+            let shaped = shaped.as_ref().map(|t| Openings { open: &t.open, cap: &t.cap, plated: &t.plated, slot: &t.slot, cuts: t.cuts });
+            Some(Map::new(&case, &lev[0], n, pad, mid, shaped)?)
+        } else {
+            None
+        };
+        let blocks_of = n[0].div_ceil(32) * n[1].div_ceil(8) * n[2];
+        let of = |len: &dyn Fn(&Map) -> usize| loads.as_ref().map_or(0, len);
+        let load_faces = gpu.zeros::<Face>(of(&|m| m.faces.len()))?;
+        let points = gpu.zeros::<Point>(of(&|m| m.points.len()))?;
+        let first = gpu.zeros::<i32>(of(&|m| m.first.len()))?;
+        let load_sums = gpu.zeros::<f64>(of(&|m| 11 * blocks_of + 12 * (m.faces.len() / 256 + m.patches())))?;
+        let load_ring = gpu.zeros::<f64>(of(&|m| RING * m.len()))?;
+        if let Some(m) = &loads {
+            load_faces.write(&gpu, &m.faces)?;
+            points.write(&gpu, &m.points)?;
+            first.write(&gpu, &m.first)?;
+            (g.load_face, g.load_point, g.load_first) = (load_faces.at, points.at, first.at);
+            (g.load_part, g.load_ring) = (load_sums.at, load_ring.at);
+            g.load_sum = g.load_part + 8 * (11 * blocks_of + 12 * (m.faces.len() / 256)) as u64;
+            (g.load_faces, g.load_patches, g.load_points) = (m.faces.len() as i32, m.patches() as i32, m.points.len() as i32);
+            (g.load_len, g.load_blocks) = (m.len() as i32, blocks_of as i32);
+            g.load_phi = if case.gas.is_some() { base + load_field } else { g.phi };
+            g.load_area = h.map(|v| (h.iter().product::<f64>() / v) as f32);
         }
         let shorts = gpu.zeros::<u16>(if case.heat.is_some() { full } else { 0 })?;
 
@@ -674,6 +731,9 @@ impl Solver {
         if case.expansion.is_some() {
             step.push(onf("buoyancy", &[])?);
         }
+        if loads.is_some() && case.gas.is_some() {
+            step.push(on("loadPotential", &[])?);
+        }
         step.extend([on("pressureSetup", &[])?, reduce(0)?]);
         for v in 1..lev.len() {
             step.push(k("coarsen", lfaces(v), BLOCK, &[Arg::I(v as i32)])?);
@@ -692,6 +752,12 @@ impl Solver {
         }
         cg.extend([reduce(1)?, on("cgDirection", &[])?, reduce(2)?, on("cgUpdate", &[])?, reduce(3)?]);
         step.extend([Op::While(C_PCG, cg), onf("project", &[])?, on("courant", &[])?, reduce(4)?]);
+        if let Some(m) = &loads {
+            step.push(on("loadFluid", &[])?);
+            step.push(k("loadFaces", [(m.faces.len() / 256) as u32, 1, 1], BLOCK, &[])?);
+            step.push(k("loadPatches", [m.patches() as u32, 1, 1], BLOCK, &[])?);
+            step.push(k("loadRow", one, BLOCK, &[])?);
+        }
         // Two substeps, the second with the directions in the other order, so
         // that the pair is symmetric and the fields end where they began.
         let order: &[i32] = if three { &[0, 1, 2, 2, 1, 0] } else { &[0, 1, 1, 0] };
@@ -756,7 +822,7 @@ impl Solver {
         }
 
         let graph = if o.graph { Some(Graph::new(&gpu, &ops, &mut g.handle)?) } else { None };
-        let slot = || -> Result<Slot> { Ok(Slot { ctl: Pinned::new(1)?, rows: Pinned::new(RING)?, done: Event::new()? }) };
+        let slot = || -> Result<Slot> { Ok(Slot { ctl: Pinned::new(1)?, rows: Pinned::new(RING)?, loads: Pinned::new(load_ring.len.max(1))?, done: Event::new()? }) };
         let mut c = Ctl::zeroed();
         c.t_end = case.end_time;
         c.batch_max = 16;
@@ -769,9 +835,9 @@ impl Solver {
         }
         let cells_all: usize = n.iter().product();
         let mut s = Self {
-            ops, first_row, graph, slots: [slot()?, slot()?], totals: Totals::default(), rooms, parts, pad,
+            ops, first_row, graph, slots: [slot()?, slot()?], totals: Totals::default(), rooms, loads: loads.map(Arc::new), parts, pad,
             batch: if cells_all < 8_000_000 { 16 } else { 4 },
-            floats, _bytes: bytes, _doubles: doubles, _longs: longs, _shorts: shorts, _slots: slots, _walls: walls, _near: near, skins: skin_list, _skin_cells: skin_cells, _gains: gains, _boil: boil, _steam: steam, awake, ctl, _ring: ring, gpu, g, case,
+            floats, _bytes: bytes, _doubles: doubles, _longs: longs, _shorts: shorts, _slots: slots, _walls: walls, _near: near, skins: skin_list, _skin_cells: skin_cells, _gains: gains, _boil: boil, _steam: steam, _faces: load_faces, _points: points, _first: first, _load_sums: load_sums, load_ring, awake, ctl, _ring: ring, gpu, g, case,
         };
         if let Some(t) = &shaped {
             for d in 0..3 {
@@ -829,12 +895,17 @@ impl Solver {
 
     /// Bytes on the device.
     pub fn memory(&self) -> usize {
-        self.floats.len * 4 + self._bytes.len + self._doubles.len * 8 + self._longs.len * 8 + self._shorts.len * 2 + self._slots.len * 4 + self._walls.len * size_of::<Wall>() + self._near.len * 4 + self.skin_memory()
+        self.floats.len * 4 + self._bytes.len + self._doubles.len * 8 + self._longs.len * 8 + self._shorts.len * 2 + self._slots.len * 4 + self._walls.len * size_of::<Wall>() + self._near.len * 4 + self.skin_memory() + self.load_memory()
     }
 
     /// Bytes of that which walls with a history need.
     pub fn skin_memory(&self) -> usize {
         self.skins.len * size_of::<Skin>() + self._skin_cells.len * 4 + self._gains.len * 8 + self._boil.len * 4 + self._steam.len * size_of::<Steam>()
+    }
+
+    /// Bytes of that which the loads need, but for a closed tank's one field.
+    pub fn load_memory(&self) -> usize {
+        self._faces.len * size_of::<Face>() + self._points.len * size_of::<Point>() + self._first.len * 4 + (self._load_sums.len + self.load_ring.len) * 8
     }
 
     /// The walls with a history, as they are now.
@@ -1098,6 +1169,12 @@ impl Solver {
     /// goes to `sink`. The device always has a batch to go on with while the
     /// host reads the one before.
     pub fn run_to(&mut self, stop: f64, sink: &mut dyn FnMut(&Row) -> Result<()>) -> Result<Ctl> {
+        self.run_with(stop, &mut |r, _| sink(r))
+    }
+
+    /// The same with the step's loads as the device has them (`loads::Reader`);
+    /// empty without `vof.loads` and `vof.pressurePoints`.
+    pub fn run_with(&mut self, stop: f64, sink: Sink) -> Result<Ctl> {
         self.gpu.ctx.bind_to_thread().map_err(|e| Error(format!("{e:?}")))?;
         let mut c = self.control()?;
         c.t_stop = stop;
@@ -1108,6 +1185,7 @@ impl Solver {
         let (mut queued, mut read) = (0u64, 0u64);
         let mut finished = false;
         let mut last = c;
+        let len_of = self.loads.as_ref().map_or(0, |m| m.len());
         let mut clock = Instant::now();
         while !finished || read < queued {
             while !finished && queued < read + 2 {
@@ -1119,6 +1197,9 @@ impl Solver {
                 let s = &mut self.slots[queued as usize % 2];
                 s.ctl.copy_from(self.ctl.at, 1, self.gpu.stream)?;
                 s.rows.copy_from(self._ring.at, RING, self.gpu.stream)?;
+                if len_of > 0 {
+                    s.loads.copy_from(self.load_ring.at, RING * len_of, self.gpu.stream)?;
+                }
                 s.done.record(self.gpu.stream)?;
                 queued += 1;
             }
@@ -1126,8 +1207,8 @@ impl Solver {
             s.done.wait()?;
             read += 1;
             last = s.ctl.slice()[0];
-            for r in &s.rows.slice()[..last.n_batch as usize] {
-                sink(r)?;
+            for (m, r) in s.rows.slice()[..last.n_batch as usize].iter().enumerate() {
+                sink(r, &s.loads.slice()[m * len_of..(m + 1) * len_of])?;
             }
             // Windows stops a program that holds the card for seconds, and the
             // screen waits meanwhile: batches of about a fifth of a second.
@@ -1142,13 +1223,15 @@ impl Solver {
         self.finish(&last)
     }
 
-    fn walk_to(&mut self, sink: &mut dyn FnMut(&Row) -> Result<()>) -> Result<Ctl> {
+    fn walk_to(&mut self, sink: Sink) -> Result<Ctl> {
+        let len = self.loads.as_ref().map_or(0, |m| m.len());
         let launches = RefCell::new(0u64);
         loop {
             walk(&self.gpu, &self.ops, &|i| self.cond(i), &mut launches.borrow_mut())?;
             let c = self.control()?;
-            for r in &self._ring.read(&self.gpu)?[..c.n_batch as usize] {
-                sink(r)?;
+            let loads = self.load_ring.read(&self.gpu)?;
+            for (m, r) in self._ring.read(&self.gpu)?[..c.n_batch as usize].iter().enumerate() {
+                sink(r, &loads[m * len..(m + 1) * len])?;
             }
             self.totals.batches += 1;
             if c.diverged != 0 || c.t >= c.t_stop {

@@ -19,6 +19,7 @@ formulas.
 | `cuda/plic.h` | literature | Scardovelli and Zaleski 2000 (the problem); the forward volume derived in THEORY.md 3.2; the inverse from `rust/SPEC-LIT.md` (20.15d); Aulisa et al. 2007 and Youngs' differences as described there (the normal) |
 | `cuda/heat.h` | original, literature | the law of the layer, its age and the columns derived in THEORY.md 9 from the heat equation; the limited slope from van Leer 1977; the renewal where the surface breaks from Lamont and Scott 1970, with the loss of energy that `cuda/uf.cu` sums and the share kept by a wave set from the experiments in Arndt's thesis of 2011 (THEORY.md 9.4) |
 | `cuda/wall.h` | original | THEORY.md 16: the slab beside a wall by its modes, their lumps, the wetting and the wall's own heat, derived there from the heat equation; no source consulted |
+| `cuda/loads.h`, `src/loads.rs` | original | THEORY.md 18: the pressure at the walls as the scheme itself has it, the balance of momentum in a moving frame, a textbook law; no source consulted |
 | `cuda/transport.h` | literature | Weymouth and Yue 2010; Rudman 1998; Arrufat et al. 2021; van Leer 1977 |
 | `cuda/pressure.h` | literature, original | Tatebe 1993 (multigrid as the preconditioner); aggregation and the coarse coefficients of THEORY.md 5.2, the weights of 5.3 |
 | `cuda/tank.h` | original | the surface at a slanted wall, derived in THEORY.md 12.2 |
@@ -53,7 +54,8 @@ formulas.
 | `tests/tank.rs` | original, literature | closed forms of volumes and surfaces; the zeros of J1' and the mechanical analogy of a cylinder as in Ibrahim, *Liquid Sloshing Dynamics*, 2005; the first modes of a lying cylinder and a sphere half full as known from McIver 1989, the paper not opened, each found again by the eigenproblem of THEORY.md 12.4; the plate's frequency solved here, not taken from Evans and McIver 1987 |
 | `tests/saturation.rs` | original, literature | points of NIST's Chemistry WebBook (SRD 69), read 2026-12-25; check values and table rows of the papers of THEORY.md 13.3 |
 | `tests/verify.rs`, `tests/stand_in/vof.rs` | original | the figures of a report worked out again from THEORY.md 11.1 alone; a stand-in for `ofgpu-vof` |
-| `tests/rooms.rs` | original | rooms counted in the test by joining cells; each room against itself alone |
+| `tests/rooms.rs` | original | rooms counted in the test by joining cells |
+| `tests/loads.rs` | original, data not included | hydrostatics; linear theory of a swayed rectangular tank of two layers by its modes, a textbook result worked out anew in the test; SPHERIC benchmark 10 (Souto-Iglesias, Botia-Vera), description and data opened at https://www.spheric-sph.org/tests/test-10, no licence stated, read from a folder of the user's; the papers it names were not opened |
 | `tests/boiling.rs` | literature, original | the correlations of `src/boiling.rs` written out again from the same two sources; the curves and measured points of figures 2.2 and 2.3 of NBS Technical Note 317, read off the scan to some 5 %; the cooling wall integrated in the test |
 | `tests/wall.rs` | original | exact solutions of the heat equation (a slab between a film and a cold wall, a half space under a wall of fixed temperature or of finite heat), known textbook results worked out anew in the test; erfc from its series and continued fraction |
 | `tests/vortex.rs` | literature, original | Taylor and Green's vortex; Saint-Venant's torsion constant of a square bar (the liquid in a box that turns); a pair of vortices |

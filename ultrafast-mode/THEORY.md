@@ -1328,21 +1328,19 @@ it makes (14.2). The pressure has a constant of its own in each room, and the vo
 **A closed tank (`vof.gasSpace`) of more than one room is refused.** A lying cylinder with a plate along it came to
 3.5e11 Pa after 0.6 s on 30 x 20 x 20 cells, and ran through on 45 x 30 x 30.
 
-**A tank whose pressure is held runs, with a warning: it is right only by luck.** Without a source each room's volume
-does balance; the level does not. `tests/rooms.rs`, a box swayed for 8 s, each room against itself alone:
+**A tank whose pressure is held is refused too**, unless each of its rooms has an open side, which sets that room's
+level. Without a source each room's volume does balance; the level does not. Before the refusal a box parted into a
+third and two thirds, swayed for 8 s, was compared with each room alone: 48 steps stopped short of the tolerance,
+where the rooms alone had none, and 1.2e-4 of a room's liquid had gone to the other. Two halves came out right to
+3e-7, by luck.
 
-| rooms | steps short of the tolerance, together / alone | liquid of a room | centre, over its way | the same for a step a tenth shorter |
-|---|---|---|---|---|
-| two halves, half full | 0 / 0 | 3.0e-7 | 0.2 % | 0.7 % |
-| a third and two thirds | **48** / 0 | **1.2e-4** | **9.0 %** | 7.6 % |
-| two halves, nearly full | 0 / 0 | 8.2e-6 | **21 %** | 13 % |
-| bar | 0 | 1e-5 | 5 % | - |
-
-The bold ones are missed. The last column is how far a room alone gets from itself, so the centres
-say little by themselves; the steps and the liquid do.
+A hole or a gap of one cell in the plate joins the rooms. S6 of `tests/tank.rs`, whose plates were whole, has such a
+gap under the roof, in the gas, and lower levels and a slower roll that keep the liquid away from it; its bar is the
+old one, 1e-6 of the volume, met with 8.0e-7. With liquid at the gap (the old levels in a lying cylinder) 0.4 % went
+through it, as it should.
 
 R2: 60 boxes, spheres and cylinders with plates and holes at random; the rooms are those of a count worked out in the
-test, and the refusal comes exactly when there is more than one (28 and 32).
+test, and the refusal comes exactly when there is more than one (28 and 32), with the pressure held or not.
 
 ## 13. Fluids by name
 
@@ -1913,3 +1911,108 @@ Speed, 393 thousand cells, another program on the card throughout: without the k
 before, both ways. With it, in a hydrogen tank whose walls start 2.8 K above, a step takes 31 % longer. The burst of
 vapour needs up to 24 substeps of the transport in place of 4; with walls near saturation the two
 could not be told apart.
+
+## 18. Loads on the tank
+
+`vof.loads` and `vof.pressurePoints`. Everything is summed on the device, and a row a step goes into a ring of its own
+beside the history's. Without the keys no kernel is launched and every byte is the same.
+
+### 18.1 The time of a row
+
+The pressure that a step solves for belongs to the surface, the frame and the pose at the step's start (6.1), so `t` is
+that time and `dt` the length of the step that follows. Velocities are those the projection has just left.
+
+### 18.2 The pressure at a wall
+
+The solver's p lacks the weight: the total pressure is P = p + rho (Phi - Phi0), with Phi the potential of gravity and
+of the frame's acceleration and spin. In a cell with a surface P is known on the surface, p + rho phi_i.
+
+**Flat walls, the sides of a box and plates.** From the cell's middle P goes to the wall's face with its gradient: the
+potential's, that of the Euler and Coriolis forces (4.2), and -rho Du/Dt from the change that the last kick made. The
+speed along the normal falls to nothing at the wall, so half of that part counts. In a cell with a surface the weight is
+the liquid's below the surface and the gas's above, a mean over the face.
+
+**Walls that cut cells.** The force of a cell on the wall along d is A [a_lo P_lo - a_hi P_hi + cap (dP/dx)_forces h], a
+the closed shares of its two sides, cap the open part of its volume. P at the two sides is what the predictor and the
+projection took it for, the density of the surface's force included. Then the sum over the cells is exactly what the
+fluid's momentum did not get, and nothing is lost at the wall. With a straight line from the cell's middle in its place
+the balance of 18.4 was off by 3.6 % in a round tank, falling only with the cell's size; it is now 0.7 %.
+
+**Plates.** The load is the difference of the two faces, by plate.
+
+**Moments** are the sum of r x f with r from `about`. In a cut cell r goes to the cell's middle, not to the wall in it.
+For one cell the arm is up to half a cell off, of either sign; in the sum these cancel. About the centre of a sphere, and about
+a cylinder's axis, the pressure has no moment at all: what is found in violent rolling is, rms, 0.03 to 0.16 % of the mean force times the
+radius, on 48 to 16 cells across.
+
+**Friction** is the stress that the predictor itself uses at the wall, 2 mu u/h. The layer at a wall is thinner than a
+cell in any tank of use, so this is too small, and **no figure for the friction in a real tank**.
+
+**Gauge.** The level is the mean pressure on the open sides; without one, the mean over the cells of gas alone; in a tank
+quite full, the mean over all cells. In a closed tank the gas's pressure pushes on all walls alike, sums to nothing on a
+whole tank, and is left out by patch too; the column `gasPressureLeftOut` has it, to add it times a patch's area.
+
+### 18.3 The impact of a wave
+
+**The pressure of an impact depends on the step and on the cells.** A crest that meets a wall loses its speed within a step,
+and the pressure is its momentum over that time; on finer cells the crest is sharper and the peak higher, without a limit. What
+holds is the impulse. The model has neither of the two things that bound the peak in a tank: **a pocket of gas that is
+pressed together, and sound in the liquid**. The end of a run therefore tells for each point how many steps in a row were above
+half of the largest value: with one or two the figure is the step's, not the wave's.
+
+### 18.4 The force against the momentum
+
+A check that needs no other program. In the tank's axes, with m the mass, S its first moment, M the momentum:
+
+    F = m g_eff - om' x S - om x (om x S) - 2 om x M - dM/dt - what leaves through open sides
+
+The left side is summed over walls, the right over cells. `forceBalance` is the largest size of the mean of the
+difference over a window of one natural period, over the mean size of F in the run; then the same for the run as one
+window. Single steps differ by more, since the transport moves momentum between the two times of a step.
+
+### 18.5 Measured
+
+`tests/loads.rs`.
+
+| gate | bar | largest |
+|---|---|---|
+| L1, box at rest, closed or open, level on a face or in a cell: force and moment against the weight | 1e-6 | 2.9e-7 |
+| L1, lying cylinder with round heads, with a plate and without | 1e-6 | **1.2e-6, missed** |
+| L1, pressure at points of a box | 1e-5 | 2.3e-6 |
+| L2, box that stands 15 degrees aslant, box that speeds up at 2 m/s2: force | 1e-4 | 2.9e-8 |
+| L2, pressure at a point of the wall | 0.5 % | 0.06 % |
+| L3, sway of 2 mm at 0.6, 1.2 and 1.4 of the first frequency against linear theory of the two layers: size of the force, phase | 5 %, 0.05 rad | 50 cells: 0.01, 1.9, 2.7 %, at most 0.038 rad; 100: 0.03, 0.7, 1.2 %, 0.012 rad |
+| L3, moment of the same about a point off the middle | 5 %, 0.05 rad | 50 cells: 0.02, 1.6, 2.1 %, at most 0.014 rad; 100: 0.03, 0.5, 0.7 %, 0.004 rad |
+| L4, `forceBalance` in a box, a round tank, a box with a plate, rolling 8 degrees | 1 % | 0.95 %, 0.66 %, 0.63 % |
+| L9, moment of the pressure about the centre of a sphere and about a cylinder's axis, rolling in two axes, 24 cells: rms over the mean force times the radius | 0.2 % | 0.075 %, 0.066 % |
+| L6, the graph against the kernels one by one; the history with the keys and without | every bit | met |
+
+L1: the loads follow 18.4 to 1e-7. The rest is the motion of the resting liquid in f32, 1e-6 of g; it stays there, 6e-7
+after 20 s.
+
+L3: with rho1, h of the liquid and rho2, H - h of the gas, a mode k is b'' = -k (rho1 - rho2) (g b + c x'') / (rho1 coth(k h) +
+rho2 coth(k (H - h))). The gas counts. At 1.4 the waves' push and the ground's nearly cancel, what is left is 0.09 of the force
+of the liquid frozen, and a theory of the liquid alone is 9 % off there. The first reference of this gate was that one, and missed
+the bar by it (11 and 9.9 %): the fault was the reference's, not the solver's.
+
+L5, SPHERIC benchmark 10, lateral impact of water (A. Souto-Iglesias, E. Botia-Vera; https://www.spheric-sph.org/tests/test-10):
+a tank of 0.9 m rolling at 0.85 of the first period, the first four peaks at one sensor in 102 runs. The archive can be
+downloaded by all and states no licence, so nothing of it is in this repository; `UF_SPHERIC10` tells the test
+where it is. Five runs on each mesh, maxCo 0.5 to 2, mean and deviation, kPa:
+
+| peak | measured | 48 cells | 96 | 192 |
+|---|---|---|---|---|
+| 1 | 3.71 +- 0.73 | 3.29 +- 0.03 | **7.49 +- 0.91** | **10.4 +- 0.9** |
+| 2 | 4.82 +- 1.50 | 4.82 +- 0.32 | 7.81 +- 3.31 | 7.20 +- 5.98 |
+| 3 | 4.69 +- 1.71 | 5.06 +- 1.35 | 6.77 +- 3.79 | **10.1 +- 11.1** |
+| 4 | 4.64 +- 1.32 | **8.02 +- 2.17** | 3.54 +- 1.03 | 6.70 +- 7.04 |
+
+The bold ones are more than two measured deviations off: **missed**. The 48 cells are no better: a coarse mesh blunts the
+peak, and it grows with the cells as 18.3 says. The pressure summed over the first impact (2.3 to 2.6 s) is 1.05 to 1.06, 1.05 to 1.06 and
+0.89 to 0.95 of the measured. **Do not quote a peak pressure from this solver.**
+
+Speed, 393 thousand cells, bar 5 %: **no difference could be found** with the keys on, in 44 pairs of runs with and without them,
+taken in two series on an open and a held box while other programs used the card. The medians of the pairs were 0.97 to 1.04.
+Single pairs scatter, the middle half of one series from 0.64 to 1.43. Twenty launches more of `loadFluid`, the one kernel that reads every
+cell, took 0.03 ms each of a step of some 4 ms. Without the keys the step has the same kernels as before; eight pairs
+against that version gave 1.00.
