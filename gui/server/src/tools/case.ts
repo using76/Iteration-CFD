@@ -4,7 +4,7 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { applyEdits, findNodeAtLocation, modify, parseTree, type JSONPath, type Node } from 'jsonc-parser'
-import { driversFor, getModel, isJsonCase, isTankNamed, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, withTankNumbers, type CaseFormat, type Problem, type TankSaturated } from '@cfd/shared'
+import { caseSides, driversFor, getModel, isJsonCase, isTankNamed, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, tankGasFaults, withTankNumbers, type CaseFormat, type Problem, type TankSaturated } from '@cfd/shared'
 import { z } from 'zod'
 import { caseInfoFromText, type CaseJsoncInfo } from '../formats/casejsonc.js'
 import { getOptionalSchema, schemaFileFor, type CaseSchemaFile } from '../registry/schema.js'
@@ -12,7 +12,7 @@ import { errorMessage, fail, okResult, type ToolContext, type ToolDef, type Tool
 import { unifiedDiff } from './diff.js'
 import { resolveTool } from './paths.js'
 import { compressibleTemperatureChecks, polymeshFileChecks, polymeshPathOf, readCaseBoundary } from './polymeshCase.js'
-import { caseFluid, tankFluidProgram } from './tankFluid.js'
+import { caseFluid, tankFluidProgram, tankFluidRanges } from './tankFluid.js'
 import { refuseCaseEdit } from './writeGuards.js'
 
 export const CASE_TEXT_CAP = 32 * 1024
@@ -398,15 +398,57 @@ function jsoncDrivers(info: CaseJsoncInfo): string[] {
  * not have (ultrafast-mode/README.md). Such a case is right for the fast solver and refused by ofgpu-vof, so the
  * schema's complaint becomes a warning. A key the schema learns is no complaint any more and needs nothing here.
  */
-const ULTRAFAST_KEYS: ReadonlySet<string> = new Set(['/vof/tank', '/vof/phaseChange/renewal', '/vof/fluid', '/vof/pressure'])
+const ULTRAFAST_KEYS: ReadonlySet<string> = new Set(['/vof/tank', '/vof/fluid', '/vof/pressure', '/vof/gasSpace', '/vof/buoyancy', '/vof/phases/0/beta', '/vof/phases/1/beta'])
+
+/** What the schema asks for and ofgpu-ultrafast has no use for: a case only it runs may leave them out. */
+const FAST_UNREAD: ReadonlySet<string> = new Set(['/numerics', '/physics/fluid', '/run/deltaT'])
+
+/** ofgpu-ultrafast's words for the one strain that ofgpu-vof has and it has not (ultrafast-mode/src/case.rs). */
+const NO_STRAIN = `"resolved"; ofgpu-ultrafast knows "none" alone: its layer is not thinned by the strain of the cells' velocity. ofgpu-vof has "resolved"`
+/**
+ * What the thin layer's keys say to each program (SPEC-LIT 20.12, 20.17; ultrafast-mode/src/case.rs `read_change`):
+ * ofgpu-ultrafast's layer is "age" always and its strain "none"; ofgpu-vof's is "none" unless stated, and "none" reads
+ * none of the three. `not`: the programs that refuse the case for it.
+ */
+function layerChecks(json: unknown): { errors: PointerError[]; warnings: PointerError[]; not: string[] } {
+  const out = { errors: [] as PointerError[], warnings: [] as PointerError[], not: [] as string[] }
+  const at = '/vof/phaseChange'
+  const doc = isObject(json) ? json : {}
+  const change = isObject(doc.vof) && isObject(doc.vof.phaseChange) ? doc.vof.phaseChange : null
+  if (change?.model !== 'InterfaceHeat') return out
+  const stated = ['initialAge', 'strain', 'renewal'].filter((k) => change[k] !== undefined && change[k] !== null)
+  const known = (key: string, program: string, names: string[]) => {
+    const v = change[key]
+    if (typeof v === 'string' && !names.includes(v)) out.errors.push({ pointer: `${at}/${key}`, message: `"${v}"; ${program} knows ${names.map((n) => `"${n}"`).join(' and ')}` })
+  }
+  known('renewal', 'ofgpu-ultrafast', ['breaking', 'none'])
+  known('strain', 'ofgpu-vof', ['none', 'resolved'])
+  if (change.layer === 'none') out.errors.push(...stated.map((k) => ({ pointer: `${at}/${k}`, message: 'layer none does not read it (SPEC-LIT 20.17)' })))
+  else if (change.layer === undefined && stated.length) {
+    out.not.push('ofgpu-vof')
+    out.warnings.push(...stated.filter((k) => !(k === 'strain' && change.strain === 'resolved')).map((k) => ({ pointer: `${at}/${k}`, message: 'ofgpu-vof refuses it unless vof.phaseChange.layer is "age"; ofgpu-ultrafast, whose layer is "age" always, reads it' })))
+  }
+  if (change.strain === 'resolved') {
+    out.not.push('ofgpu-ultrafast', 'ofgpu-ultrafast-verify')
+    // Without "layer": "age" ofgpu-vof refuses the key as well: no program is left.
+    if (change.layer !== 'none') out[change.layer === undefined ? 'errors' : 'warnings'].push({ pointer: `${at}/strain`, message: NO_STRAIN + (change.layer === undefined ? ' beside "layer": "age"' : '') })
+  }
+  const turbulence = isObject(doc.turbulence) ? doc.turbulence : {}
+  const closure = typeof turbulence.model === 'string' && turbulence.model !== 'laminar'
+  if (closure && change.layer === 'age') {
+    if (change.renewal === 'breaking') out.errors.push({ pointer: `${at}/renewal`, message: '"breaking" cannot be here: with a turbulence closure the surface is renewed by the closure\'s own dissipation; state "none" or leave it out' })
+    else if (change.renewal === undefined) out.warnings.push({ pointer: `${at}/renewal`, message: 'with a turbulence closure ofgpu-vof takes "none" for it: a breaking surface is not renewed by this law' })
+  }
+  return out
+}
 
 function withoutKeys(json: unknown, pointers: string[]): unknown {
   const copy = structuredClone(json)
   for (const p of pointers) {
     const keys = pointerToPath(p)
     const last = keys.pop()!
-    const parent = keys.reduce<unknown>((v, k) => (isObject(v) ? v[k] : undefined), copy)
-    if (isObject(parent)) delete parent[last]
+    const parent = keys.reduce<unknown>((v, k) => (v !== null && typeof v === 'object' ? (v as Record<string, unknown>)[k] : undefined), copy)
+    if (parent !== null && typeof parent === 'object') delete (parent as Record<string, unknown>)[last]
   }
   return copy
 }
@@ -435,7 +477,7 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   const complaints = info.json === null || parseErrors.length ? [] : validate(judged)
   const fastOnly = complaints.filter((e, i) => ULTRAFAST_KEYS.has(e.pointer) && complaints.findIndex((o) => o.pointer === e.pointer) === i)
   // One such key makes the whole optional block fail its `anyOf`, with complaints of their own: the rest is judged without the keys.
-  const schemaErrors = fastOnly.length ? validate(withoutKeys(judged, fastOnly.map((e) => e.pointer))) : complaints
+  const schemaErrors: PointerError[] = fastOnly.length ? validate(withoutKeys(judged, fastOnly.map((e) => e.pointer))).filter((e) => !(FAST_UNREAD.has(e.pointer) && e.message.startsWith('must have required property'))) : complaints
   const sem = info.json === null ? { errors: [], warnings: [] } : semanticChecks(info.json)
   if (fluid?.fault) sem.errors.push({ pointer: fluid.fault.pointer, message: fluid.fault.words.en })
   const phases = named ? (info.json as { vof: { phases?: unknown } }).vof.phases : undefined
@@ -449,9 +491,20 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   }
   const sigma = named ? (info.json as { vof: { sigma?: unknown } }).vof.sigma : undefined
   if (typeof sigma === 'number' && !(sigma >= 0)) sem.errors.push({ pointer: '/vof/sigma', message: `${sigma}; a surface tension is not negative` })
+  // The gas of the tank, buoyancy and the layer. A fluid that is wrong itself is told alone, as the program does.
+  if (!parseErrors.length && isObject(info.json) && isObject(info.json.vof) && !fluid?.fault) {
+    const vof = info.json.vof
+    const highest = named ? ((await tankFluidRanges(tankFluidProgram()))?.find((r) => r.name === vof.fluid)?.pressure[1] ?? null) : null
+    const open = (caseSides(info.json) ?? []).some((s) => s.kind !== 'wall' && s.kind !== 'empty')
+    sem.errors.push(...tankGasFaults(info.json, named ? { name: String(vof.fluid), pressure: Number(vof.pressure), highest } : null, open))
+  }
+  const layer = layerChecks(info.json)
+  sem.errors.push(...layer.errors)
+  sem.warnings.push(...layer.warnings)
+  if (fastOnly.length) for (const w of layer.warnings.filter((w) => w.message === NO_STRAIN)) sem.errors.push({ pointer: w.pointer, message: `${w.message}, and ${fastOnly[0].pointer.slice(1).replaceAll('/', '.')} is read by ofgpu-ultrafast alone: no program runs the two together` })
   if (fluid?.unasked) sem.warnings.push({ pointer: '/vof/fluid', message: 'not checked at this pressure: the table is in ofgpu-ultrafast, which is not built on this machine or is older than its command "fluid"' })
   if (!parseErrors.length) sem.errors.push(...(await polymeshFileChecks(info.json, relPath, workspaceRoot)), ...(await compressibleTemperatureChecks(info.json, relPath, workspaceRoot)))
-  const warnings = [...sem.warnings, ...fastOnly.map((e) => ({ pointer: e.pointer, message: 'only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it' }))]
+  const warnings = [...sem.warnings, ...fastOnly.filter((e) => !sem.errors.some((o) => o.pointer === e.pointer)).map((e) => ({ pointer: e.pointer, message: 'only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it' }))]
   // The cht and data-centre schemas are generated by the solver; while the workspace has
   // none, say so once so a green structural report is not mistaken for full coverage.
   if (file !== 'case-1.json' && info.json !== null && getOptionalSchema(file) === null) {
@@ -460,7 +513,7 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   if (fluidMovesSolid(info)) warnings.push({ pointer: '/regions', message: 'a fluid region beside a solid with a mechanics block: no program here couples a flow to a bending solid yet, and ofgpu-cht refuses the case' })
   const errors = [...parseErrors, ...schemaErrors, ...sem.errors]
   const format: CaseFormat = 'jsonc'
-  const suggestedDrivers = jsoncDrivers(info).filter((d) => fastOnly.length === 0 || d !== 'ofgpu-vof')
+  const suggestedDrivers = jsoncDrivers(info).filter((d) => (fastOnly.length === 0 || d !== 'ofgpu-vof') && !layer.not.includes(d))
   const problems = [...toProblems(relPath, text, 'schema', 'error', [...parseErrors, ...schemaErrors]), ...toProblems(relPath, text, 'semantic', 'error', sem.errors), ...toProblems(relPath, text, 'semantic', 'warning', warnings)]
   return { ok: errors.length === 0, format, errors, warnings, suggestedDrivers, problems, model: info.model }
 }

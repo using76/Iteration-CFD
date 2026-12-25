@@ -1,13 +1,13 @@
 // The tank tab (GUI-02): the form says what a tank is before it says what a solver needs, the plots draw
 // the numbers of the table, and a result carries its state and the program's own warnings.
-import { newTankForm, parseTankHistory, tankVolume, ViewerCommandSchema, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, type TankForm, type TankSaturated, type TankResult, type TankResultsReply } from '@cfd/shared'
+import { newTankForm, parseTankHistory, tankBoilOff, tankVolume, ViewerCommandSchema, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, type TankForm, type TankSaturated, type TankResult, type TankResultsReply } from '@cfd/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { tx, type UiKey } from '../i18n/extra'
 import type { Translate } from '../app/hooks'
 import { TankDrawing } from './TankDrawing'
 import { TankFormView, wallTime, type TankFluids } from './TankFormView'
-import { strokes, ticks } from './TankPlot'
+import { range, strokes, tickLabels, ticks } from './TankPlot'
 import { evaporation, plotLines, TankResultsView, TankVerifyView } from './TankResultsView'
 import { keepsTank, tankViewCommands } from './tankView'
 import { tankProgress, tankRunArgs } from './tankRun'
@@ -25,8 +25,12 @@ const CSV = [
 ].join('\n')
 const h = parseTankHistory(CSV)!
 const result = (c: Partial<TankResult> = {}): TankResult => ({
-  kind: 'fast', dir: 'cases/a_ultrafast', source: 'cases/a_ultrafast/tankHistory.csv', history: { ...h, total: h.rows.length } as TankResult['history'], reached: 1, endTime: 1, state: 'whole', runId: null, stale: false, said: [], broke: false, liquidMass: 400, viewer: null, ...c,
+  kind: 'fast', dir: 'cases/a_ultrafast', source: 'cases/a_ultrafast/tankHistory.csv', history: { ...h, total: h.rows.length } as TankResult['history'], reached: 1, endTime: 1, state: 'whole', runId: null, stale: false, said: [], broke: false, liquidMass: 400, viewer: null, boilOff: null, ...c,
 })
+const withBoilOff = (c: Partial<TankResult> = {}): TankResult => {
+  const r = result(c)
+  return { ...r, boilOff: tankBoilOff(r) }
+}
 const reply = (results: TankResult[], c: Partial<TankResultsReply> = {}): TankResultsReply => ({ path: 'cases/a.jsonc', axes: [0, 1, 2], flat: false, liquid: 'water', shaped: false, plates: [], results, verify: null, ...c })
 const show = (data: TankResultsReply, t = ko, other: TankResultsReply | null = null) => renderToStaticMarkup(<TankResultsView data={data} other={other} t={t} onOpenFile={() => {}} onView={() => {}} />)
 
@@ -41,6 +45,19 @@ describe('the tank form', () => {
       for (const word of ['표면장력', '위상', '점도', '열전도도', '온도층', 'renewal', 'alpha', 'sigma']) expect(front).not.toContain(word)
       expect(text(html)).toContain('표면장력')
     }
+  })
+
+  it('the gas: held or closed, a vent in bar, buoyancy and its number, in both languages', () => {
+    const closed = withTankClosed(form, true)
+    const own = { ...withTankFluid(form, 'LH2'), evaporation: withTankEvaporation(withTankFluid(form, 'LH2'), true).evaporation }
+    expect(render(form)).toContain('data-testid="tank-gas"')
+    expect(render(form)).not.toContain('data-testid="tank-vent"')
+    const html = render({ ...closed, closed: { ...closed.closed!, vent: 150000 }, buoyancy: true })
+    expect(html).toMatch(/data-testid="tank-vent"[^>]*value="1.5"/)
+    expect(html).toMatch(/data-testid="tank-gas-start"[^>]*value="1.01325"/)
+    expect(html).toContain('data-testid="tank-beta"')
+    expect(text(html)).toContain('빠른 계산만 풉니다')
+    expect(text(render({ ...withTankClosed(own, true), buoyancy: true }, en))).not.toMatch(/[가-힣]|tank\.[a-z]/)
   })
 
   it('says how much liquid is in it, from its shape', () => {
@@ -98,6 +115,22 @@ describe('the fluid and its pressure (GUI-04)', () => {
     expect(text(card(f, table(), en))).not.toMatch(/[가-힣]|tank\.[a-z]/)
   })
 
+  it('C387: the rows of the table that missed their bar are named beside the fluid', () => {
+    const of = (name: TankSaturated['name']) => text(card({ ...f, fluid: { ...f.fluid!, name } }, table()))
+    expect(of('nitrogen')).not.toContain('기준(3 %)')
+    for (const name of ['parahydrogen', 'normalHydrogen', 'methane', 'carbonDioxide'] as const) expect(of(name)).toContain('기준(3 %)')
+  })
+
+  it('a closed tank of a table fluid starts at the pressure of the fluid', () => {
+    const html = card({ ...withTankClosed(f, true), buoyancy: true }, table())
+    expect(html).not.toContain('tank-fluid-missed')
+    const all = renderToStaticMarkup(<TankFormView form={{ ...withTankClosed(f, true), buoyancy: true }} isNew t={ko} onChange={() => {}} fluids={table()} />)
+    expect(all).toMatch(/data-testid="tank-gas-start">3 bar/)
+    expect(text(all)).toContain('비워 두면 물성표의 값')
+    expect(text(all)).toContain('계산하는 동안 압력을 따라 바뀝니다')
+    expect(text(all)).not.toContain('계산하는 동안 바뀌지 않습니다')
+  })
+
   it('without the program: the round numbers, and that there is no pressure to set', () => {
     const html = card(newTankForm())
     expect(listed(html)).toEqual(['LN2', 'LH2', 'LCO2', 'water', 'custom'])
@@ -136,6 +169,9 @@ describe('the buttons', () => {
     // The accurate program evaporates only where the vapour can leave.
     expect(tankRunArgs('verify', { ...f, top: 'closed' }, 30, 'ko')[0]).toEqual({ flag: '-fine', value: true })
     expect(tankRunArgs('verify', { ...withTankEvaporation(f, false), top: 'closed' }, 30, 'ko')[0]).toEqual({ flag: '-with', value: 'ofgpu-vof' })
+    // Nor a closed tank or buoyancy, whatever the top.
+    expect(tankRunArgs('verify', withTankClosed(f, true), 30, 'ko')[0]).toEqual({ flag: '-fine', value: true })
+    expect(tankRunArgs('verify', { ...f, buoyancy: true }, 30, 'ko')[0]).toEqual({ flag: '-fine', value: true })
     expect(tankRunArgs('verify', withTankShape(f, { shape: 'sphere' }), 30, 'en')).toEqual([{ flag: '-fine', value: true }, { flag: '-lang', value: 'en' }])
   })
   it('time left from the share done; the check from its own line', () => {
@@ -199,12 +235,14 @@ describe('the results', () => {
   })
 
   it('evaporation: kg as in the table, its mean an hour, percent of the first liquid a day', () => {
-    expect(evaporation(result())).toEqual({ mass: 0.00125, perHour: 4.5, perDay: (100 * 0.00125 / 400) * 86400 })
-    expect(evaporation(result({ liquidMass: null }))!.perDay).toBeNull()
-    const html = text(show(reply([result()])))
+    expect(evaporation(result())).toEqual({ mass: 0.00125, perHour: 4.5 })
+    expect(withBoilOff().boilOff!.perDay).toBeCloseTo((100 * 0.00125 / 400) * 86400, 9)
+    expect(withBoilOff({ liquidMass: null }).boilOff).toBeNull()
+    const html = text(show(reply([withBoilOff()])))
+    expect(html).toContain('27 %')
     expect(html).toContain('0.00125 kg')
     expect(html).toContain('4.5 kg/h')
-    expect(html).toContain('이 움직임과 이 시간에만 해당')
+    expect(html).toContain('1초 계산을 하루로 늘린 값입니다. 이 움직임과 이만큼 지난 온도층에만 맞습니다. 실제 배의 하루 증발률(BOR)이 아닙니다.')
     expect(html).toContain('cases/a_ultrafast/tankHistory.csv')
   })
 
@@ -217,7 +255,9 @@ describe('the results', () => {
     expect(html).toContain('tank-stale')
     expect(html).toContain('tank-broke')
     expect(html).toContain('the surface broke at 0.7 s')
-    expect(text(html)).toContain('정확한 계산에는 부서지는 수면의 증발 법칙이 없어')
+    // Both programs renew the layer where the surface breaks now: either is marked by its own run.
+    expect(html.match(/data-testid="tank-broke"/g)).toHaveLength(1)
+    expect(show(reply([result({ kind: 'accurate', broke: true })]))).toContain('tank-broke')
   })
 
   it('two programs and another tank over each other: colours by program, dashes for the other tank, named', () => {
@@ -243,6 +283,35 @@ describe('the results', () => {
     expect(html.match(/믿어도 됩니다/g)).toHaveLength(1)
     expect(html).toContain('<table')
     expect(html).toContain('이 검증 뒤에')
+  })
+
+  it('a closed tank: pressure, saturation, temperatures, vented gas, and the boil-off with its words beside it', () => {
+    const head = 't,liquidVolume,interfaceArea,evaporatedMass,borPerDay,breakingLoss,p0,TSat,gasMass,gasTemperature,liquidTemperature,ventedMass,ventRate,owedMass'
+    const at = (end: string) => parseTankHistory(`${head}\n0,0.5,1,0,0,0,101325,77.355,2,78,77.4,0,0,0\n10,0.5,1,0.4,9,1e-3,150000,80.94,2.1,79,77.9,${end},0\n`)!
+    const of = (end: string, broke: boolean) => withBoilOff({ history: { ...at(end), total: 2 } as TankResult['history'], reached: 10, endTime: 10, broke })
+    const html = show(reply([of('0.2,0.03', true)]))
+    const words = text(html)
+    for (const w of ['1.01325 → 1.5 bar', '77.355 → 80.94 K', '78 → 79 K', '77.4 → 77.9 K', '0.2 kg', '432 %', '10초 계산을 하루로 늘린 값', '이만큼 지난 온도층에만', 'BOR)이 아닙니다', '칸 크기와 시간 간격에 따라서도']) expect(words).toContain(w)
+    // The words are in the page itself, in the same box as the figure.
+    const box = /<div class="tank-boiloff".*?<\/div>/.exec(html)![0]
+    expect(text(box)).toMatch(/432 %.*10초 계산/)
+    for (const id of ['p0', 'tsat', 'gasT', 'liquidT', 'vented', 'ventRate']) expect(html).toContain(`tank-plot-${id}"`)
+    expect(html).not.toContain('tank-plot-bor"')
+    const e = text(show(reply([of('0.2,0.03', true)]), en))
+    expect(e).toMatch(/432 % A run of 10 s stretched to a day\. It holds for this motion and this age of the warm layer alone\. It is not a ship&#x27;s daily boil-off rate \(BOR\)\. The surface broke, so it depends strongly on the cells and the time step too\./)
+    expect(e).not.toMatch(/[가-힣]/)
+    // Nothing let out: no figure at all.
+    const shut = show(reply([of('0,0', false)]))
+    expect(shut).not.toContain('tank-boiloff')
+    expect(text(shut)).toContain('내보낸 기체 없음')
+  })
+
+  it('C388: the ticks of a narrow range do not read the same', () => {
+    expect(tickLabels([1.01325, 1.013255, 1.01326])).toEqual(['1.01325', '1.013255', '1.01326'])
+    expect(tickLabels(ticks(0, 1, 4))).toEqual(['0', '0.5', '1'])
+    // The last digits of a quantity that stands still are not blown up to the height of the plot.
+    const still = range([{ name: 'a', kind: 'fast', other: false, x: [0, 1], y: [1, 1 + 2e-9] }], 'y')!
+    expect(still[1] - still[0]).toBeCloseTo(0.1, 6)
   })
 
   it('ticks are round and inside', () => {

@@ -238,6 +238,10 @@ describe('runs', () => {
     const done = applyEvent(s, FRAMES['run.exit'], NOW).state
     expect(done.runs.r_1.status).toBe('done')
     expect(done.outputs.at(-1)?.text).toContain('done')
+    // C388: a tank's run ends in the language of the screen, not of the hour it was started in.
+    const tank = { ...(FRAMES['run.exit'] as Extract<ServerMsg, { t: 'run.exit' }>) }
+    tank.run = { ...tank.run, binary: 'ofgpu-ultrafast', label: 'Fast: a.jsonc' }
+    expect(applyEvent(s, tank, NOW, 'ko').state.outputs.at(-1)?.text).toMatch(/^빠르게: a\.jsonc \[r_1\] 완료/)
   })
 
   it('run.log dedupes by seq and keeps a bounded ring', () => {

@@ -114,3 +114,26 @@ describe('the edits of a form', () => {
     expect(() => tankEdits({ name: 'x' }, newTankForm())).toThrow(/no vof block/)
   })
 })
+
+describe('a level inside a cell', () => {
+  const note = (f: TankForm) => tankNotes(f).find((n) => n.code === 'levelCells' || n.code === 'levelMiddle')
+  const box = (level: number, up: number): TankForm => ({ ...newTankForm(), shape: 'box', size: [1, 1, 1], cells: [25, 25, up], level, top: 'open' })
+
+  it('says why the two programs differ and names a height on a cell face, which silences it', () => {
+    for (const [level, up, want] of [[0.51, 25, '0.52'], [0.5, 25, '0.52'], [0.005, 25, '0.04'], [0.995, 25, '0.96'], [0.5, 999, '0.500501'], [0.34, 3, '0.333333']] as const) {
+      const n = note(box(level, up))
+      expect(n, `${level} of ${up}`).toBeDefined()
+      expect(n!.ko).toContain(`높이를 ${want} m`)
+      expect(n!.ko).toContain('칸을 통째로')
+      expect(n!.en).toContain(`level of ${want} m`)
+      expect(n!.en).toContain('whole cells')
+      expect(note(box(Number(want), up)), want).toBeUndefined()
+    }
+  })
+
+  it('stays away where only the fast program runs, and where the level is on a face', () => {
+    expect(note(box(0.52, 25))).toBeUndefined()
+    expect(note({ ...box(0.51, 25), top: 'closed' })).toBeUndefined()
+    expect(note({ ...box(0.51, 25), shape: 'cylinder' })).toBeUndefined()
+  })
+})

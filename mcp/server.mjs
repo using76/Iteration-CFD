@@ -79,11 +79,14 @@ const SOLVERS = {
   buoyant: { name: 'ofgpu-buoyant', formats: ['dir'], options: { ...TURB, ...TIME, ...OUTPUT }, about: 'buoyant flow, every turbulence model' },
   compressible: { name: 'ofgpu-compressible', formats: ['dir', 'jsonc'], options: { iterations: '-iters', checkEvery: '-reportEvery', writeInterval: '-writeInterval', ...OUTPUT }, about: 'all-speed gas flow; the case states the gas (physics.compressible)' },
   vof: { name: 'ofgpu-vof', formats: ['dir', 'jsonc'], options: { ...TIME, maxCo: '-maxCo', checkEvery: '-reportEvery', tankHistory: '-tankHistory', ...OUTPUT }, about: 'liquid and gas with a free surface, sloshing in a moving tank, evaporation' },
-  ultrafast: { name: 'ofgpu-ultrafast', formats: ['jsonc'], options: { endTime: '-endTime', writeInterval: '-write', maxCo: '-maxCo', checkEvery: '-reportEvery', cells: '-cells' }, about: 'the same vof case fast and in single precision, for screening; it also takes a cryogen by name (`vof.fluid`, see ofgpu_fluid)' },
+  ultrafast: { name: 'ofgpu-ultrafast', formats: ['jsonc'], options: { endTime: '-endTime', writeInterval: '-write', maxCo: '-maxCo', checkEvery: '-reportEvery', cells: '-cells' }, about: 'the same vof case fast and in single precision, for screening; it also takes a cryogen by name (`vof.fluid`, see ofgpu_fluid), and it alone closes a tank (`vof.gasSpace`: pressure from the heat, `vent.setPressure` in Pa absolute) and has buoyancy (`vof.buoyancy`)' },
   plume: { name: 'ofgpu-plume', formats: ['dir'], options: { ...TURB, ...TIME }, about: 'temperature and k-epsilon with buoyancy on a frozen velocity field' },
   cht: { name: 'ofgpu-cht', formats: ['jsonc'], options: {}, about: 'conjugate heat transfer (a regions case)' },
   datacentre: { name: 'ofgpu-datacentre', formats: ['jsonc'], options: {}, about: 'data-centre room airflow (a room case)' },
 }
+
+/** Stands wherever a run with evaporation can be read. */
+const BOIL_OFF = "Whenever you give a boil-off a day, say the length of the run with it and that it holds for this motion and this age of the warm layer alone, and, where the surface broke, that it depends on the cells and the time step; it is never a ship's daily boil-off rate (BOR)."
 
 /** The fluids `ofgpu-ultrafast fluid` knows; gui/server/src/registry/sync.test.ts holds this to the program. */
 const FLUIDS = ['nitrogen', 'parahydrogen', 'normalHydrogen', 'carbonDioxide', 'methane', 'oxygen']
@@ -214,6 +217,7 @@ function reportOf(label, r, lines = LOG_TAIL_LINES) {
   if (body) parts.push('', body)
   const e = tail(r.err, 20)
   if (e) parts.push('', 'stderr:', e)
+  if (/boil-off|evaporated|borPerDay|증발/i.test(body)) parts.push('', BOIL_OFF)
   return { text: parts.join('\n'), isError: r.killed || (r.code !== 0 && r.code !== null) }
 }
 
@@ -312,7 +316,8 @@ const TOOLS = [
     name: 'ofgpu_solve',
     title: 'Run a solver',
     description:
-      'Run one of the GPU-resident solvers on a case directory or a *.jsonc case, and return the tail of its log: residuals or step lines, the wall time, and where the results were written. The whole time-integration loop stays on the device, so a 2-million-cell steady RANS case is seconds to a minute, not hours. `k-epsilon`, `k-omega`, `sa` and `plume` run on a velocity field they never touch: what comes back is the initial U. A case that needs a velocity field must use `lowmach`, `buoyant`, `compressible`, `vof` or `ultrafast`. A liquid with a free surface (dam break, a sloshing tank, evaporation) is a *.jsonc with a `vof` block: `ultrafast` answers in seconds to minutes, `vof` is the accurate one; check the first with ofgpu_verify. Options a solver does not have are refused by name.',
+      'Run one of the GPU-resident solvers on a case directory or a *.jsonc case, and return the tail of its log: residuals or step lines, the wall time, and where the results were written. The whole time-integration loop stays on the device, so a 2-million-cell steady RANS case is seconds to a minute, not hours. `k-epsilon`, `k-omega`, `sa` and `plume` run on a velocity field they never touch: what comes back is the initial U. A case that needs a velocity field must use `lowmach`, `buoyant`, `compressible`, `vof` or `ultrafast`. A liquid with a free surface (dam break, a sloshing tank, evaporation) is a *.jsonc with a `vof` block: `ultrafast` answers in seconds to minutes, `vof` is the accurate one; check the first with ofgpu_verify. Options a solver does not have are refused by name. '
+      + BOIL_OFF,
     inputSchema: {
       type: 'object',
       properties: {
@@ -343,7 +348,8 @@ const TOOLS = [
     name: 'ofgpu_verify',
     title: 'Check the fast sloshing solver',
     description:
-      'Run `ultrafast` on a two-phase *.jsonc case and compare it with `vof`, the accurate solver, on the same case (`against: "vof"`: minutes to hours), or with itself on cells of 1/1.5 the size (`against: "finerCells"`: a mesh check, not a second opinion). Returns the report with its verdict: centroid path, liquid volume, interface area and evaporated mass, each with both values and the difference; it is also written to <case>_verify/verify.md with verify.csv. An exit code of 1 means that the comparison is not whole (a run stopped, or the two are not of the same problem) and the report says why. Agreement of the two programs is not agreement with an experiment.',
+      'Run `ultrafast` on a two-phase *.jsonc case and compare it with `vof`, the accurate solver, on the same case (`against: "vof"`: minutes to hours), or with itself on cells of 1/1.5 the size (`against: "finerCells"`: a mesh check, not a second opinion). Returns the report with its verdict: centroid path, liquid volume, interface area and evaporated mass, each with both values and the difference; it is also written to <case>_verify/verify.md with verify.csv. An exit code of 1 means that the comparison is not whole (a run stopped, or the two are not of the same problem) and the report says why. Agreement of the two programs is not agreement with an experiment. Once the surface breaks, the evaporated mass is judged at the end alone, by 25 %: both renew the surface by one law, so agreement there is that law stated twice. A case with `vof.gasSpace` (a closed tank) or `vof.buoyancy` takes `finerCells` alone: `vof` has neither. '
+      + BOIL_OFF,
     inputSchema: {
       type: 'object',
       properties: {

@@ -3,6 +3,7 @@
 // What the server answers about a tank (GUI-02): its form, and the results of its runs on disk.
 import type { Vec3 } from './viewerCommands'
 import type { TankForm, TankHistory, TankNote } from './tank'
+import type { TankBoilOff } from './tankGas'
 import type { TankFluidRange, TankSaturated, TankWords } from './tankFluid'
 
 /** The program's own `-check` of the saved file; `ran` false says why there was none. */
@@ -64,6 +65,8 @@ export interface TankResult {
   broke: boolean | null
   /** Liquid at the start by the table's volume and the case's density, kg; null when the case states none. */
   liquidMass: number | null
+  /** The liquid lost as a rate a day, with the words that must stand beside it; null when none was, or it cannot be said. */
+  boilOff: TankBoilOff | null
   /** Something the 3-D viewer opens, or null. */
   viewer: string | null
 }

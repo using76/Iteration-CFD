@@ -202,7 +202,7 @@ export interface IsoSurfaceInfo {
   cells: BlobRef
   /** Triangles of each value, in the order of `values`. */
   valueCounts: number[]
-  /** Total area (f64). */
+  /** Total area (f64) of the iso-surface; a liquid (`alpha.*`) also has triangles on the mesh's sides that close it, not counted here. */
   area: number
   /** Mesh points whose least-squares stencil never had full rank (their value is a weighted mean). */
   fallbackPoints: number

@@ -133,7 +133,8 @@ command line and runs nothing.
 `ultrafast`로 여러 조건을 몇 초씩 돌려 보고, 고른 조건은 `ofgpu_verify`로 확인하십시오.
 `against: "vof"`는 정확한 솔버를 함께 돌리므로 몇 분에서 몇 시간이 걸립니다. 시간 제한은
 `OFGPU_MCP_TIMEOUT_S`입니다. 보고서는 케이스 옆의 `<케이스>_verify/verify.md`에도 남습니다.
-두 솔버가 맞는다는 것이 실험과 맞는다는 뜻은 아닙니다.
+두 솔버가 맞는다는 것이 실험과 맞는다는 뜻은 아닙니다. 수면이 부서지면 증발량은 끝나는 시각의 값만으로 25 % 안인지
+판정합니다. 부서진 수면의 법칙이 두 솔버에서 같으므로, 이때 맞는 것은 같은 법칙을 두 번 셈한 것입니다.
 
 액화가스는 케이스에 이름과 절대압력(Pa)만 적어도 됩니다. `"fluid": "nitrogen", "pressure": 101325`를 `vof`에
 넣으면 `ultrafast`와 `ofgpu_verify`가 두 상의 값을 표에서 채웁니다. `vof`만 돌리려면 값을 숫자로 적어야 합니다.
@@ -141,6 +142,16 @@ command line and runs nothing.
 
 `ofgpu_fluid` gives a cryogen's numbers at a pressure. A case may name the fluid (`vof.fluid`, `vof.pressure`)
 for `ultrafast` and `ofgpu_verify`; `vof` on its own needs the numbers.
+
+밀폐 탱크(`vof.gasSpace`)와 부력(`vof.buoyancy`)은 `ultrafast`만 풉니다. 밀폐 탱크는 들어온 열로 기체 압력이
+오르고, `"vent": {"setPressure": 150000}`(절대압력, Pa)을 적으면 그 압력에서 기체를 내보냅니다. 확인은
+`against: "finerCells"`로만 할 수 있고, 이것은 칸 크기를 보는 검사이지 다른 솔버의 확인이 아닙니다.
+하루 증발률은 몇 초의 계산을 하루로 늘린 값입니다. 그 움직임과 그만큼 지난 온도층에만 맞고, 수면이 부서지면
+칸 크기와 시간 간격에 따라서도 달라집니다. 선박의 BOR로 쓰지 마십시오.
+
+`ultrafast` alone runs a closed tank (`vof.gasSpace`, with an optional `vent`) and buoyancy (`vof.buoyancy`);
+check them with `against: "finerCells"`. A boil-off a day is a run of seconds stretched to a day: it holds for that
+motion and that age of the warm layer alone and is not a ship's BOR.
 
 ---
 

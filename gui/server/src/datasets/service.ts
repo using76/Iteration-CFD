@@ -433,7 +433,8 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       const cellValues = new Float64Array(n)
       if (info.components === 1) for (let c = 0; c < n; c++) cellValues[c] = data[c]
       else for (let c = 0; c < n; c++) cellValues[c] = Math.hypot(data[3 * c], data[3 * c + 1], data[3 * c + 2])
-      const r = await pool.run({ op: 'polyIso', dir, cellValues, values })
+      // A liquid is a body: closed where it meets the mesh's sides, as the block's iso-surface is in the viewer.
+      const r = await pool.run({ op: 'polyIso', dir, cellValues, values, closed: spec.field.startsWith('alpha.') })
       const triangleCount = r.cells.length
       await blobs.put(id, `${key}.positions`, r.positions)
       await blobs.put(id, `${key}.normals`, r.normals)

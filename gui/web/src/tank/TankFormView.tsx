@@ -3,7 +3,7 @@
 // The tank form: a function of the form's value, in the words of the person who
 // carries the liquid. The solver's own terms are under "자세히".
 import {
-  barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankResonances, tankVolume, tankWords, withTankEvaporation, withTankFluid, withTankShape,
+  barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankResonances, tankStatesName, tankVolume, tankWords, withTankClosed, withTankEvaporation, withTankFluid, withTankShape,
   type TankBaffle, type TankCryogen, type TankFluid, type TankFluidId, type TankFluidRange, type TankForm, type TankMove, type TankPhase, type TankWall, type TankWords,
 } from '@cfd/shared'
 import { memo, useDeferredValue, type ReactNode } from 'react'
@@ -216,7 +216,8 @@ function FluidRows({ form: f, t, onChange, fluids }: TankFormViewProps) {
           <dd>{shown(f.liquid.rho)} / {shown(f.gas.rho)} kg/m³</dd>
         </dl>
       ) : null}
-      {sat ? <p className="tank-hint">{t('tank.source', { src: t('tank.src.table', { bar: barOf(sat.pressure) }) })}</p> : held && isRound(held) ? <p className="tank-hint">{t('tank.source', { src: t(`tank.src.${held}`) })}</p> : null}
+      {sat ? <p className="tank-hint">{t('tank.source', { src: t(f.closed ? 'tank.src.tableClosed' : 'tank.src.table', { bar: barOf(sat.pressure) }) })}</p> : held && isRound(held) ? <p className="tank-hint">{t('tank.source', { src: t(`tank.src.${held}`) })}</p> : null}
+      {sat && TANK_FLUID_MISSED[sat.name] ? <p className="tank-hint" data-testid="tank-fluid-missed">{tankWords(TANK_FLUID_MISSED[sat.name]!, locale)}.</p> : null}
       {own.length ? <p className="tank-hint" data-testid="tank-own-numbers">{t('tank.ownNumbers', { what: own.map((k) => t(OWN_LABEL[k as keyof typeof OWN_LABEL])).join(', ') })}</p> : null}
       {held && held in TANK_ALIAS ? <p className="tank-hint" data-testid="tank-no-pressure">{t(table ? 'tank.roundHint' : 'tank.noPressure')}</p> : null}
     </>
@@ -378,7 +379,48 @@ export function HeatCard({ form: f, t, onChange }: TankFormViewProps) {
           </Row>
         </>
       ) : null}
+      <GasRows form={f} t={t} onChange={onChange} />
     </Card>
+  )
+}
+
+/** The gas above the liquid: its pressure held, or a closed tank with or without a vent; and whether what is warm rises. */
+function GasRows({ form: f, t, onChange }: Omit<TankFormViewProps, 'isNew'>) {
+  const g = f.closed
+  const start = tankGasStart(f)
+  const cannot = f.evaporation === null && tankFluidOf(f) === 'water'
+  // The name gives the pressure and how the liquid expands; without it both are the user's to say.
+  const byName = tankStatesName(f)
+  return (
+    <>
+      <Row label={t('tank.gasPressure')} hint={t(g ? 'tank.gasClosedHint' : 'tank.gasHeldHint')}>
+        <Choice id="tank-gas" label={t('tank.gasPressure')} value={g ? 'closed' : 'held'} options={[{ value: 'held', label: t('tank.gasHeld') }, { value: 'closed', label: t('tank.gasClosed'), disabled: cannot }]} onChange={(v) => onChange(withTankClosed(f, v === 'closed'))} />
+      </Row>
+      {g ? (
+        <>
+          {byName || (g.pressure === null && f.fluid) ? (
+            <Row label={t('tank.gasStart')} hint={t('tank.gasStartHint')}>
+              <b data-testid="tank-gas-start">{start === null ? '?' : barOf(start)} bar</b>
+            </Row>
+          ) : (
+            <Row label={t('tank.gasStart')}>
+              <Num id="tank-gas-start" empty value={g.pressure === null ? null : barOf(g.pressure, 9)} unit="bar" onChange={(v) => (v === null || v > 0) && onChange({ ...f, closed: { ...g, pressure: v === null ? null : paOf(v) } })} />
+            </Row>
+          )}
+          <Row label={t('tank.vent')} hint={t('tank.ventHint')}>
+            <Num id="tank-vent" empty value={g.vent === null ? null : barOf(g.vent, 9)} unit="bar" onChange={(v) => (v === null || v > 0) && onChange({ ...f, closed: { ...g, vent: v === null ? null : paOf(v) } })} />
+          </Row>
+        </>
+      ) : null}
+      <Row label={t('tank.buoyancy')} hint={t('tank.buoyancyHint')}>
+        <Choice id="tank-buoyancy" label={t('tank.buoyancy')} value={f.buoyancy ? 'on' : 'off'} options={[{ value: 'off', label: t('tank.buoyancyOff') }, { value: 'on', label: t('tank.buoyancyOn'), disabled: cannot }]} onChange={(v) => onChange({ ...(v === 'on' && !f.evaporation ? withTankEvaporation(f, true) : f), buoyancy: v === 'on', ...(v === 'on' ? {} : { beta: null }) })} />
+      </Row>
+      {f.buoyancy ? (
+        <Row label={t('tank.beta')} hint={byName ? t('tank.betaTable') : undefined}>
+          <Num id="tank-beta" empty value={f.beta} unit="1/K" onChange={(v) => (v === null || v >= 0) && onChange({ ...f, beta: v })} />
+        </Row>
+      ) : null}
+    </>
   )
 }
 
@@ -466,12 +508,14 @@ export function DetailsCard({ form: f, t, onChange }: TankFormViewProps) {
               <Num value={q.layerAge} unit="s" onChange={(v) => v !== null && v >= 0 && onChange({ ...f, evaporation: { ...q, layerAge: v } })} />
             </Row>
           ) : null}
-          <Row label={t('tank.renewal')}>
-            <Pick
-              label={t('tank.renewal')} value={q.renewal ?? 'default'} options={[{ value: 'default', label: t('tank.renewalDefault') }, { value: 'breaking', label: t('tank.renewalOn') }, { value: 'none', label: t('tank.renewalOff') }]}
-              onChange={(v) => onChange({ ...f, evaporation: { ...q, renewal: v === 'default' ? null : v } })}
-            />
-          </Row>
+          {q.layer === 'age' ? (
+            <Row label={t('tank.renewal')}>
+              <Pick
+                label={t('tank.renewal')} value={q.renewal ?? 'default'} options={[{ value: 'default', label: t('tank.renewalDefault') }, { value: 'breaking', label: t('tank.renewalOn') }, { value: 'none', label: t('tank.renewalOff') }]}
+                onChange={(v) => onChange({ ...f, evaporation: { ...q, renewal: v === 'default' ? null : v } })}
+              />
+            </Row>
+          ) : null}
         </>
       ) : null}
       {m ? (

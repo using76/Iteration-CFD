@@ -10,8 +10,8 @@ import { createHash } from 'node:crypto'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import {
-  barOf, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankExtent, TankFormSchema, tankFluidOf, tankLevelAt, tankNotes, tankRunWords, tankSummary, thinTankHistory,
-  paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWords, Vec3Schema, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, type RunInfo, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
+  barOf, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankExtent, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
+  paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWords, Vec3Schema, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, type RunInfo, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
 } from '@cfd/shared'
 import { applyEdits, modify } from 'jsonc-parser'
 import { z } from 'zod'
@@ -88,7 +88,7 @@ export function checkTank(abs: string, ctx: ToolContext): Promise<TankCheck> {
 }
 
 /** A place in the file that holds a number of the fluid. */
-const TABLE_EDIT = /^\/vof(\/(phases|sigma|fluid|pressure|phaseChange\/(TSat|latentHeat)).*)?$/
+const TABLE_EDIT = /^\/vof(\/(phases|sigma|fluid|pressure|gasSpace|buoyancy|phaseChange\/(TSat|latentHeat)).*)?$/
 
 export interface TankSave {
   path: string
@@ -119,7 +119,8 @@ export async function saveTank(input: TankSave, ctx: ToolContext): Promise<ToolR
   const line = form.fluid && !form.fluid.named && tankFluidOf(form) === form.fluid.name ? form.fluid : null
   if (input.create) {
     const schema = path.relative(path.dirname(abs), path.join(ctx.workspaceRoot, 'docs', 'schema', 'case-1.json')).split(path.sep).join('/')
-    after = withFluidLine(newTankCase(form, schema), line)
+    after = newTankCase(form, schema)
+    if (!isTankNamed(parseJsonc(after).json)) after = withFluidLine(after, line)
   } else {
     before = await fsp.readFile(abs, 'utf8')
     if (input.baseHash !== null && sha1(before) !== input.baseHash) return fail('CONFLICT', `${rel} was changed since the form was opened: open it again`)
@@ -128,7 +129,7 @@ export async function saveTank(input: TankSave, ctx: ToolContext): Promise<ToolR
     edits = tankEdits(had.json, form, had.table)
     after = applyTankEdits(before, edits)
     // The line goes with the numbers: written with a fluid's, taken away with one, and left alone where nothing of the fluid changed.
-    if (line || had.read.form.fluid || edits.some((e) => TABLE_EDIT.test(pointer(e)))) after = withFluidLine(after, line)
+    if (line || had.read.form.fluid || edits.some((e) => TABLE_EDIT.test(pointer(e)))) after = withFluidLine(after, isTankNamed(parseJsonc(after).json) ? null : line)
   }
   if (after !== before) {
     await writeWorkspaceFile(ctx.workspaceRoot, { path: rel, content: after, baseHash: input.create ? null : sha1(before) })
@@ -144,7 +145,7 @@ export async function saveTank(input: TankSave, ctx: ToolContext): Promise<ToolR
 // Results
 // ---------------------------------------------------------------------------
 
-const SAID = /evaporated|surface|liquid volume|liquid left|note:|NOT applied|^\s*warning/i
+const SAID = /evaporated|surface|liquid volume|liquid left|boil-off:|vent:|note:|NOT applied|^\s*warning/i
 
 /** The newest run that wrote into `dir`. */
 function runOf(dir: string, ctx: ToolContext): RunInfo | null {
@@ -166,12 +167,14 @@ async function result(kind: TankResultKind, dir: string, ctx: ToolContext, opts:
   const breaking = whole.columns.indexOf('breakingLoss')
   const volume = whole.rows[0][whole.columns.indexOf('liquidVolume')]
   const names = await fsp.readdir(path.join(ctx.workspaceRoot, dir)).catch(() => [] as string[])
+  // Both programs count the heat a breaking surface let through under this name.
+  const broke = words.broke ?? (breaking >= 0 ? whole.rows.some((v) => (v[breaking] ?? 0) > 0) : null)
+  const liquidMass = opts.rho !== null && volume != null ? volume * opts.rho : null
   return {
     kind, dir, source: `${dir}/tankHistory.csv`, history: thinTankHistory(whole, TANK_PLOT_ROWS), reached, endTime,
     state: live ? 'running' : endTime !== null && reached < endTime * (1 - 1e-6) ? 'stopped' : 'whole',
     runId: run?.id ?? null, stale: opts.caseTime > (run ? Date.parse(run.startedAt) : (await fsp.stat(file)).mtimeMs), said: words.said,
-    broke: words.broke ?? (kind === 'fast' && breaking >= 0 ? whole.rows.some((v) => (v[breaking] ?? 0) > 0) : null),
-    liquidMass: opts.rho !== null && volume != null ? volume * opts.rho : null,
+    broke, liquidMass, boilOff: tankBoilOff({ history: whole, reached, liquidMass, broke }),
     viewer: names.some((n) => n.endsWith('.pvd')) ? `${dir}/${names.find((n) => n.endsWith('.pvd'))}` : names.some((n) => /^\d/.test(n)) ? dir : null,
   }
 }
@@ -250,7 +253,11 @@ const SetSchema = z.object({
   cylinderAxis: z.enum(['along', 'across', 'up']).nullable().describe('along or across: lying; up: standing'),
   radius_m: n, length_m: n.describe('Cylinder: straight part without the heads'), headDepth_m: n.describe('0 flat, the radius = half a sphere'),
   baffles: TankFormSchema.shape.baffles.nullable().describe('All the plates (replaces those there); [] = none'),
-  top: z.enum(['closed', 'open']).nullable().describe('open lets the vapour out; ofgpu-vof refuses evaporation in a closed tank, ofgpu-ultrafast takes both'),
+  top: z.enum(['closed', 'open']).nullable().describe('open lets the vapour out; ofgpu-vof refuses evaporation under a closed top, ofgpu-ultrafast takes both, and holds the pressure unless closed is true'),
+  closed: z.boolean().nullable().describe('true: the tank is closed and its gas has a pressure of its own, which rises with the heat that comes in; switches evaporation on and shuts the top. false: the pressure is held (the start). ofgpu-ultrafast alone'),
+  vent_bar: n.describe('Closed tank: the vent lets gas out above this ABSOLUTE pressure, bar, and holds it there; 0 = no vent'),
+  buoyancy: z.boolean().nullable().describe('Warm liquid and gas rise; needs evaporation. ofgpu-ultrafast alone'),
+  beta_per_K: n.describe("For buoyancy in a fluid with numbers of its own: how much the liquid expands with heat, 1/K. A fluid by name has it in the table"),
   fillPercent: n.describe("Liquid, percent of the tank's volume"), level_m: n.describe('or its height above the lowest point'),
   cellSize_m: n.describe('Side of a cell; 40 to 80 cells across the tank are a fair start'),
   evaporation: z.boolean().nullable(),
@@ -290,6 +297,10 @@ export function changeTank(form: TankForm, c: Partial<z.infer<typeof SetSchema>>
   if (c.fillPercent != null) f = { ...f, level: tankLevelAt(f, c.fillPercent / 100) }
   if (c.level_m != null) f = { ...f, level: c.level_m }
   if (c.evaporation != null && c.evaporation !== (f.evaporation !== null)) f = withTankEvaporation(f, c.evaporation)
+  if (c.closed != null) f = withTankClosed(f, c.closed)
+  if (f.closed && c.vent_bar != null) f = { ...f, closed: { ...f.closed, vent: c.vent_bar > 0 ? paOf(c.vent_bar) : null } }
+  if (c.buoyancy != null) f = { ...(c.buoyancy && !f.evaporation ? withTankEvaporation(f, true) : f), buoyancy: c.buoyancy, ...(c.buoyancy ? {} : { beta: null }) }
+  if (f.buoyancy && c.beta_per_K != null) f = { ...f, beta: c.beta_per_K }
   if (f.evaporation && c.liquidT_K) f = { ...f, evaporation: { ...f.evaporation!, liquidT: c.liquidT_K } }
   if (f.evaporation && c.gasT_K) f = { ...f, evaporation: { ...f.evaporation!, gasT: c.gasT_K } }
   if (c.wall) f = { ...f, wall: c.wall === 'insulated' ? { kind: 'insulated' } : c.wall === 'temperature' ? { kind: 'temperature', T: c.wallValue ?? f.evaporation?.boilingT ?? 293.15 } : { kind: 'flux', q: c.wallValue ?? 0 } }
@@ -307,7 +318,7 @@ export function changeTank(form: TankForm, c: Partial<z.infer<typeof SetSchema>>
 export const tankSet: ToolDef<typeof SetSchema> = {
   name: 'tank_set',
   description:
-    'Make a sloshing tank or change one, in plain terms instead of JSON: fluid by name and absolute pressure (nitrogen, para- or normal hydrogen, carbon dioxide, methane, oxygen; or water), shape and size, percent full, motion (roll, pitch, sway, surge, heave by amplitude and period), evaporation, walls, cell size, end time. null leaves a thing as it is (a new tank starts as 2 x 1 x 1 m, half full of liquid nitrogen, rolling 3 degrees every 2 s, evaporation on). The file keeps its comments and unknown keys, is checked by the schema and by ofgpu-ultrafast -check, and the answer has the form as written with its notes: pass the warnings on. Then run it: run_start ofgpu-ultrafast (fast, seconds), ofgpu-vof (accurate, minutes to hours; not for round tanks or baffles) or ofgpu-ultrafast-verify with -with ofgpu-vof (-fine for round tanks and baffles).',
+    'Make a sloshing tank or change one, in plain terms instead of JSON: fluid by name and absolute pressure (nitrogen, para- or normal hydrogen, carbon dioxide, methane, oxygen; or water), shape and size, percent full, motion (roll, pitch, sway, surge, heave by amplitude and period), evaporation, a closed tank whose pressure rises, with a vent, buoyancy, walls, cell size, end time. null leaves a thing as it is (a new tank starts as 2 x 1 x 1 m, half full of liquid nitrogen, rolling 3 degrees every 2 s, evaporation on). The file keeps its comments and unknown keys, is checked by the schema and by ofgpu-ultrafast -check, and the answer has the form as written with its notes: pass the warnings on. Then run it: run_start ofgpu-ultrafast (fast, seconds), ofgpu-vof (accurate, minutes to hours; not for round tanks, baffles, a closed tank or buoyancy) or ofgpu-ultrafast-verify with -with ofgpu-vof (-fine for round tanks, baffles, a closed tank and buoyancy: a check of the cells, not a second opinion).',
   schema: SetSchema,
   async run(input, ctx) {
     let form = newTankForm()
@@ -324,7 +335,14 @@ export const tankSet: ToolDef<typeof SetSchema> = {
     // A new tank holds liquid nitrogen, from the table where there is one.
     const asked = await askedFluid(form, input.create && input.fluid === null && input.pressure_bar === null ? { fluid: 'LN2', pressure_bar: null } : input, ctx)
     if ('refused' in asked) return fail('INVALID', asked.refused)
-    return saveTank({ path: input.path, form: changeTank(form, input, asked.table), baseHash, create: input.create }, ctx)
+    // The form offers neither for water; here the switch would quietly fill the tank with liquid nitrogen.
+    if ((input.evaporation || input.closed || input.buoyancy) && (input.fluid === 'water' || (!input.create && input.fluid === null && tankFluidOf(form) === 'water'))) {
+      return fail('INVALID', tankWords({ en: 'the water of the tank form has no evaporation, and without it no closed tank and no buoyancy: name a cryogen as fluid', ko: '탱크 설정의 물에는 증발이 없어 밀폐 탱크와 부력도 쓸 수 없습니다. 액화가스를 고르세요' }, ctx.settings.locale))
+    }
+    const next = changeTank(form, input, asked.table)
+    if (input.writeNumbers && (next.closed || next.buoyancy) && next.fluid) return fail('INVALID', 'a closed tank or buoyancy takes its fluid by name: the table at every pressure, and how the liquid expands, are in ofgpu-ultrafast alone, which is also the only program that runs it')
+    if (input.vent_bar && !next.closed) return fail('INVALID', 'vent_bar is the vent of a closed tank: state closed true with it')
+    return saveTank({ path: input.path, form: next, baseHash, create: input.create }, ctx)
   },
 }
 
@@ -363,20 +381,28 @@ function digest(r: TankResult): Record<string, unknown> {
     return v?.length ? { first: v[0], min: Math.min(...v), max: Math.max(...v), last: v.at(-1) } : null
   }
   const mass = col('evaporatedMass')?.at(-1) ?? null
+  const bar = span('p0')
+  const { boilOff } = r
   return {
     program: r.kind === 'fast' ? 'ofgpu-ultrafast' : 'ofgpu-vof', source: r.source, state: r.state, reachedTime_s: r.reached, endTime_s: r.endTime, rows: r.history.total, caseChangedSince: r.stale,
     centroid_m: { cx: span('cx'), cy: span('cy'), cz: span('cz') }, interfaceArea_m2: span('interfaceArea'),
     evaporatedMass_kg: mass, meanEvaporation_kg_per_h: mass !== null && r.reached > 0 ? Number(((mass / r.reached) * 3600).toPrecision(6)) : null,
+    ...(bar ? {
+      gasPressure_bar: Object.fromEntries(Object.entries(bar).map(([k, v]) => [k, barOf(v!)])), saturation_K: span('TSat'), gasTemperature_K: span('gasTemperature'), liquidTemperature_K: span('liquidTemperature'),
+      ventedMass_kg: col('ventedMass')?.at(-1) ?? null, ventRate_kg_per_s: span('ventRate'),
+    } : {}),
+    // The number and its caveat are one value: neither can be read without the other.
+    boilOff: boilOff && `${Number(boilOff.perDay.toPrecision(3))} % of the starting liquid a day (${boilOff.of === 'vented' ? 'gas the vent let out' : 'evaporated at a held pressure'}, ${Number(boilOff.kg.toPrecision(4))} kg in ${Number(boilOff.seconds.toPrecision(4))} s). ${boilOff.caveat.en}`,
     surfaceBroke: r.broke, programSaid: r.said, runId: r.runId, viewer: r.viewer,
   }
 }
 
-const WARN_BOR = 'evaporation figures hold for this motion and this time only and must not be given as the boil-off rate of a ship'
+const WARN_BOR = 'evaporation, vented mass and boil-off hold for this motion, this length of run and this age of the warm layer only and must not be given as the boil-off rate of a ship: whenever you say one, say the length of the run and its caveat in the same sentence or the next'
 
 export const tankResultsTool: ToolDef<typeof ReadSchema> = {
   name: 'tank_results',
   description:
-    "What the runs of a sloshing tank gave: for the fast and the accurate program the path of the liquid's centre of mass, the surface area, the evaporated mass and its mean rate, whether the run came to its end, whether the surface broke, and the program's own remarks; and the verdict and text of verify.md when the two were compared. Each number names its file. Explain with these numbers and pass on programSaid, state, caseChangedSince and the caution.",
+    "What the runs of a sloshing tank gave: for the fast and the accurate program the path of the liquid's centre of mass, the surface area, the evaporated mass and its mean rate, in a closed tank the gas pressure, saturation, temperatures and the vented mass, the boil-off a day with its caveat, whether the run came to its end, whether the surface broke, and the program's own remarks; and the verdict and text of verify.md when the two were compared. Each number names its file. Explain with these numbers and pass on programSaid, state, caseChangedSince and the caution.",
   schema: ReadSchema,
   async run(input, ctx) {
     const r = await tankResults(input.path, ctx)
@@ -387,7 +413,7 @@ export const tankResultsTool: ToolDef<typeof ReadSchema> = {
     return okResult({
       path: d.path, runs: d.results.map(digest),
       verify: d.verify && { source: d.verify.source, verdict: d.verify.verdict, caseChangedSince: d.verify.stale, report: d.verify.markdown.slice(0, 12_000) },
-      caution: `${WARN_BOR}.${broke ? ' The surface broke in the fast run: ofgpu-vof has no law for a breaking surface and its evaporated mass there depends on the cells; that of ofgpu-ultrafast is within about a factor of two.' : ''}`,
+      caution: `${WARN_BOR}.${broke ? ' The surface broke in a run marked surfaceBroke: its evaporation depends on the cells and the time step, is good to a factor of two at best and may be ten times too low where the surface breaks weakly, in either program.' : ''}`,
     })
   },
 }

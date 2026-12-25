@@ -2,7 +2,9 @@
 // side effect (viewer commands, subscriptions, file reloads) is returned as
 // an Effect for the WebSocket client to execute, which keeps this file
 // testable with recorded frames.
-import { toolPolicy, type LogLine, type MetricRecord, type PendingApproval, type ResidualRecord, type ServerMsg, type SessionState, type ToolCallRecord, type UiBlock, type UiMessage } from '@cfd/shared'
+import { runName } from '../app/runName'
+import { tx, type UiKey } from '../i18n/extra'
+import { toolPolicy, type Locale, type LogLine, type MetricRecord, type PendingApproval, type ResidualRecord, type ServerMsg, type SessionState, type ToolCallRecord, type UiBlock, type UiMessage } from '@cfd/shared'
 import { EMPTY_TURN, LOG_RING, METRIC_RING, OUTPUT_RING, RESIDUAL_RING, emptyRunData, problemKey, type Effect, type OutputEntry, type RunData, type SessionData } from './types'
 
 export interface ApplyResult {
@@ -154,7 +156,7 @@ function resolveApprovals(approvals: PendingApproval[], toolUseIds: string[]): P
   return out
 }
 
-export function applyEvent(state: SessionData, msg: ServerMsg, now: number = Date.now()): ApplyResult {
+export function applyEvent(state: SessionData, msg: ServerMsg, now: number = Date.now(), locale: Locale = 'en'): ApplyResult {
   switch (msg.t) {
     case 'hello': {
       const runs: Record<string, typeof msg.runs[number]> = { ...state.runs }
@@ -339,7 +341,7 @@ export function applyEvent(state: SessionData, msg: ServerMsg, now: number = Dat
     }
     case 'run.exit': {
       const r = msg.run
-      const text = `${r.label ?? r.binary} [${r.id}] ${r.status}${r.exitCode !== null ? ` (exit ${r.exitCode})` : ''}${r.error ? `: ${r.error}` : ''}`
+      const text = `${runName(r, locale)} [${r.id}] ${locale === 'en' ? r.status : tx(locale, `run.${r.status}` as UiKey)}${r.exitCode !== null ? ` (exit ${r.exitCode})` : ''}${r.error ? `: ${r.error}` : ''}`
       const level = r.status === 'done' ? 'info' : r.status === 'killed' ? 'warning' : 'error'
       const next = addOutput({ ...state, runs: { ...state.runs, [r.id]: r } }, { level, text, ts: now, origin: 'client' })
       return { state: next, effects: NO_EFFECTS }
@@ -385,7 +387,7 @@ export function applyEvent(state: SessionData, msg: ServerMsg, now: number = Dat
  * run.residual / run.metric / run.log frames for one run (a replay burst)
  * are coalesced into a single ring append so a 50k replay costs one copy.
  */
-export function applyEvents(state: SessionData, msgs: ServerMsg[], now: number = Date.now()): ApplyResult {
+export function applyEvents(state: SessionData, msgs: ServerMsg[], now: number = Date.now(), locale: Locale = 'en'): ApplyResult {
   let s = state
   const effects: Effect[] = []
   let i = 0
@@ -403,7 +405,7 @@ export function applyEvents(state: SessionData, msgs: ServerMsg[], now: number =
         continue
       }
     }
-    const r = applyEvent(s, m, now)
+    const r = applyEvent(s, m, now, locale)
     s = r.state
     if (r.effects.length) effects.push(...r.effects)
     i++

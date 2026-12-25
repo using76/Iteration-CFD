@@ -88,7 +88,9 @@ describe('a case that names its fluid', () => {
     const doc = byName()
     const f = read(doc, N2)
     expect(tankEdits(doc, { ...f, endTime: 3 }, N2)).toEqual([{ path: ['run', 'endTime'], value: 3 }])
-    expect(tankEdits(doc, withTankSaturated(f, N2_3), N2)).toEqual([{ path: ['vof', 'pressure'], value: 300000 }, { path: ['initial', 'T'], value: 87.907263 }, { path: ['initial', 'regions', 0, 'T'], value: 88.907263 }, { path: ['patches', 0, 'T', 'inletValue'], value: 87.907263 }].sort((a, b) => order(a) - order(b)))
+    expect(tankEdits(doc, withTankSaturated(f, N2_3), N2)).toEqual([{ path: ['vof', 'pressure'], value: 300000 }, { path: ['initial', 'T'], value: 87.907263 }, { path: ['initial', 'regions', 0, 'T'], value: 88.907263 }, { path: ['patches', 0, 'T', 'inletValue'], value: 87.907263 },
+      // C388: the two of physics.fluid that the file states follow its fluid.
+      { path: ['physics', 'fluid', 'nu'], value: 1.45597579847e-7 }, { path: ['physics', 'fluid', 'TRef'], value: 87.9072631 }].sort((a, b) => order(a) - order(b)))
     const co2 = apply(doc, tankEdits(doc, withTankSaturated(f, CO2), N2))
     expect(co2.vof).toEqual({ ...doc.vof, fluid: 'carbonDioxide', pressure: 700000 })
     expect(read(co2, CO2)).toEqual(withTankSaturated(f, CO2))

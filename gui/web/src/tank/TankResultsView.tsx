@@ -2,7 +2,7 @@
 // No GPL-licensed source was consulted.
 // What the runs of a tank gave, each number with the table it is from, whether
 // that run came to its end, and what the program itself said of it.
-import type { TankPlate, TankResult, TankResultsReply, TankVerify } from '@cfd/shared'
+import { barOf, type TankPlate, type TankResult, type TankResultsReply, type TankVerify } from '@cfd/shared'
 import { basename, type Translate } from '../app/hooks'
 import { Markdown } from '../assistant/Markdown'
 import { Icon } from '../components/common/Icon'
@@ -29,18 +29,55 @@ export function column(r: TankResult, name: string, factor = 1): Array<number | 
 
 const last = (v: Array<number | null> | null): number | null => v?.at(-1) ?? null
 
-/** Evaporated mass at the last row, its mean per hour, and percent of the first liquid a day. */
-export function evaporation(r: TankResult): { mass: number; perHour: number; perDay: number | null } | null {
+/** Evaporated mass at the last row and its mean per hour. */
+export function evaporation(r: TankResult): { mass: number; perHour: number } | null {
   const mass = last(column(r, 'evaporatedMass'))
   if (mass === null || !(r.reached > 0)) return null
-  return { mass, perHour: (mass / r.reached) * 3600, perDay: r.liquidMass ? ((100 * mass) / r.liquidMass / r.reached) * 86400 : null }
+  return { mass, perHour: (mass / r.reached) * 3600 }
+}
+
+/** What a closed tank's gas did, from the first row to the last. */
+function GasFacts({ r, t }: { r: TankResult; t: Translate }) {
+  const p = column(r, 'p0', 1e-5)
+  if (!p) return null
+  const span = (v: Array<number | null> | null, digits: number) => (v ? `${shown(v[0] ?? NaN, digits)} → ${shown(last(v) ?? NaN, digits)}` : '?')
+  const vented = last(column(r, 'ventedMass'))
+  return (
+    <dl className="tank-facts" data-testid="tank-gas-facts">
+      <dt>{t('tank.gasPressure')}</dt>
+      <dd data-testid="tank-p0">{span(p, 6)} bar</dd>
+      <dt>{t('tank.saturation')}</dt>
+      <dd>{span(column(r, 'TSat'), 5)} K</dd>
+      <dt>{t('tank.gasTemperature')}</dt>
+      <dd>{span(column(r, 'gasTemperature'), 5)} K</dd>
+      <dt>{t('tank.liquidTemperature')}</dt>
+      <dd>{span(column(r, 'liquidTemperature'), 5)} K</dd>
+      <dt>{t('tank.vented')}</dt>
+      <dd data-testid="tank-vented">{vented ? `${shown(vented)} kg` : t('tank.ventedNone')}</dd>
+    </dl>
+  )
+}
+
+/** The boil-off a day. The words beside it are part of it: a run of some seconds is no ship's daily rate. */
+function BoilOff({ r, t }: { r: TankResult; t: Translate }) {
+  const q = r.boilOff
+  if (!q) return null
+  return (
+    <div className="tank-boiloff" data-testid="tank-boiloff">
+      <dl className="tank-facts">
+        <dt>{t(q.of === 'vented' ? 'tank.borVented' : 'tank.bor')}</dt>
+        <dd>{shown(q.perDay, 3)} %</dd>
+      </dl>
+      <p data-testid="tank-bor-note">{/[가-힣]/.test(t('tank.bor')) ? q.caveat.ko : q.caveat.en}</p>
+    </div>
+  )
 }
 
 export function lineName(s: ShownResult, t: Translate): string {
   return `${t(s.result.kind === 'fast' ? 'tank.fast' : 'tank.accurate')}${s.other ? ` (${s.name})` : ''}`
 }
 
-function RunSummary({ s, fastBroke, t, onOpenFile, onView }: { s: ShownResult; fastBroke: boolean; t: Translate; onOpenFile(path: string): void; onView(s: ShownResult): void }) {
+function RunSummary({ s, t, onOpenFile, onView }: { s: ShownResult; t: Translate; onOpenFile(path: string): void; onView(s: ShownResult): void }) {
   const r = s.result
   const e = evaporation(r)
   const time = { t: shown(r.reached), end: r.endTime === null ? '?' : shown(r.endTime) }
@@ -59,16 +96,10 @@ function RunSummary({ s, fastBroke, t, onOpenFile, onView }: { s: ShownResult; f
             <dd data-testid="tank-evaporated">{shown(e.mass)} kg</dd>
             <dt>{t('tank.perHour')}</dt>
             <dd>{shown(e.perHour)} kg/h</dd>
-            {e.perDay === null ? null : (
-              <>
-                <dt>{t('tank.bor')}</dt>
-                <dd>{shown(e.perDay, 3)} %</dd>
-              </>
-            )}
           </dl>
-          <p className="tank-hint" data-testid="tank-bor-note">{t('tank.borNote')}</p>
+          <GasFacts r={r} t={t} />
+          <BoilOff r={r} t={t} />
           {r.broke ? <div className="notice-card warning" data-testid="tank-broke">{t('tank.broke')}</div> : null}
-          {r.kind === 'accurate' && fastBroke ? <div className="notice-card warning">{t('tank.brokeAccurate')}</div> : null}
         </>
       ) : null}
       {r.said.length ? (
@@ -108,6 +139,7 @@ export function plotLines(shownResults: ShownResult[], y: (s: ShownResult) => Ar
 export function TankPlots({ results, flat, t }: { results: ShownResult[]; flat: boolean; t: Translate }) {
   const time = `${t('tank.time')}, s`
   const centre = (axis: 0 | 1 | 2) => (s: ShownResult) => column(s.result, C[s.axes[axis]])
+  const own = (name: string, factor = 1) => plotLines(results, (s) => column(s.result, name, factor), t)
   const rate = plotLines(results, (s) => column(s.result, 'liquidMassRate', -3600), t)
   return (
     <>
@@ -120,7 +152,14 @@ export function TankPlots({ results, flat, t }: { results: ShownResult[]; flat: 
         <TankPlot id="area" title={t('tank.area')} unit="m²" xLabel={time} lines={plotLines(results, (s) => column(s.result, 'interfaceArea'), t)} />
         <TankPlot id="mass" title={t('tank.evaporated')} unit="kg" xLabel={time} lines={plotLines(results, (s) => column(s.result, 'evaporatedMass'), t)} />
         <TankPlot id="rate" title={t('tank.rate')} unit="kg/h" xLabel={time} lines={rate} />
-        <TankPlot id="bor" title={t('tank.borPlot')} unit="%" xLabel={time} lines={plotLines(results, (s) => column(s.result, 'borPerDay'), t)} />
+        {/* What a closed tank loses is what its vent lets out: the evaporation there is no boil-off. */}
+        <TankPlot id="bor" title={t('tank.borPlot')} unit="%" xLabel={time} lines={plotLines(results, (s) => (column(s.result, 'p0') ? null : column(s.result, 'borPerDay')), t)} />
+        <TankPlot id="p0" title={t('tank.gasPressure')} unit="bar" xLabel={time} lines={own('p0', 1e-5)} />
+        <TankPlot id="tsat" title={t('tank.saturation')} unit="K" xLabel={time} lines={own('TSat')} />
+        <TankPlot id="gasT" title={t('tank.gasTemperature')} unit="K" xLabel={time} lines={own('gasTemperature')} />
+        <TankPlot id="liquidT" title={t('tank.liquidTemperature')} unit="K" xLabel={time} lines={own('liquidTemperature')} />
+        <TankPlot id="vented" title={t('tank.vented')} unit="kg" xLabel={time} lines={own('ventedMass')} />
+        <TankPlot id="ventRate" title={t('tank.ventRate')} unit="kg/h" xLabel={time} lines={own('ventRate', 3600)} />
       </div>
     </>
   )
@@ -141,12 +180,11 @@ export interface TankResultsViewProps {
 export function TankResultsView({ data, other, t, going, onOpenFile, onView }: TankResultsViewProps) {
   const all = [...named(data, data.results, false), ...(other ? named(other, other.results, true) : [])]
   if (!all.length) return <p className="tank-empty" data-testid="tank-none">{t(going ? 'tank.waiting' : 'tank.none')}</p>
-  const broke = (s: ShownResult) => all.some((x) => x.other === s.other && x.result.kind === 'fast' && x.result.broke === true)
   return (
     <div data-testid="tank-results">
       <div className="tank-cards">
         {all.map((s) => (
-          <RunSummary key={s.result.dir} s={s} fastBroke={broke(s)} t={t} onOpenFile={onOpenFile} onView={onView} />
+          <RunSummary key={s.result.dir} s={s} t={t} onOpenFile={onOpenFile} onView={onView} />
         ))}
       </div>
       <TankPlots results={all} flat={data.flat} t={t} />

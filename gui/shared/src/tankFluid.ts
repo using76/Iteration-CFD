@@ -57,6 +57,14 @@ const cut = (v: number, up: boolean): number => {
 /** A range of pressure in bar, rounded inwards: both ends are in it. */
 export const barRange = ([low, high]: readonly [number, number]): [number, number] => [cut(low / 1e5, true), cut(high / 1e5, false)]
 
+/** Where the table missed its own bar of 3 % against NIST's web book (ultrafast-mode/THEORY.md 13.4). */
+export const TANK_FLUID_MISSED: Partial<Record<TankCryogen, TankWords>> = {
+  parahydrogen: { ko: '이 표의 수소는 끈끈한 정도가 기준(3 %)에 못 미칩니다. NIST 값과 액체는 3.2 %, 증기는 10.7 %까지 다릅니다', en: "The viscosity of hydrogen misses the table's bar of 3 %: up to 3.2 % from NIST in the liquid and 10.7 % in the vapour" },
+  normalHydrogen: { ko: '이 표의 노멀 수소는 끈끈한 정도(액체 3.2 %, 증기 10.7 %까지)와 표면장력(21 %까지)이 NIST 값과 기준(3 %)보다 더 다릅니다', en: "Viscosity (up to 3.2 % in the liquid, 10.7 % in the vapour) and surface tension (up to 21 %) of normal hydrogen miss the table's bar of 3 % against NIST" },
+  methane: { ko: '이 표의 메탄은 끈끈한 정도가 기준(3 %)에 못 미칩니다. NIST 값과 8.4 %까지 다릅니다', en: "The viscosity of methane misses the table's bar of 3 %: up to 8.4 % from NIST" },
+  carbonDioxide: { ko: '이 표의 이산화탄소는 표면장력이 기준(3 %)에 못 미칩니다. NIST 값과 4.0 %까지 다릅니다', en: "The surface tension of carbon dioxide misses the table's bar of 3 %: up to 4.0 % from NIST" },
+}
+
 export const TANK_FLUID_KO: Record<TankCryogen, string> = { nitrogen: '질소', parahydrogen: '파라수소', normalHydrogen: '노멀 수소', carbonDioxide: '이산화탄소', methane: '메탄', oxygen: '산소' }
 
 /** A refusal of the program in both languages: its own words, and the same said in Korean with its numbers. Words not known here stay as they are. */

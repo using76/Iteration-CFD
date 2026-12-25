@@ -52,7 +52,7 @@ afterAll(async () => {
   await ws.cleanup()
 })
 
-const set = (over: Record<string, unknown>) => ({ path: 'cases/t.jsonc', create: true, fluid: null, pressure_bar: null, writeNumbers: null, shape: null, flat: null, size_m: null, cylinderAxis: null, radius_m: null, length_m: null, headDepth_m: null, baffles: null, top: null, fillPercent: null, level_m: null, cellSize_m: null, evaporation: null, liquidT_K: null, gasT_K: null, wall: null, wallValue: null, motion: null, ramp_s: null, pivotHeight_m: null, endTime_s: null, ...over })
+const set = (over: Record<string, unknown>) => ({ path: 'cases/t.jsonc', create: true, fluid: null, pressure_bar: null, writeNumbers: null, shape: null, flat: null, size_m: null, cylinderAxis: null, radius_m: null, length_m: null, headDepth_m: null, baffles: null, top: null, closed: null, vent_bar: null, buoyancy: null, beta_per_K: null, fillPercent: null, level_m: null, cellSize_m: null, evaporation: null, liquidT_K: null, gasT_K: null, wall: null, wallValue: null, motion: null, ramp_s: null, pivotHeight_m: null, endTime_s: null, ...over })
 const vofOf = (t: string) => (parseJsonc(t).json as { vof: Record<string, unknown> }).vof
 const file = (name: string) => fsp.readFile(path.join(ws.root, 'cases', name), 'utf8')
 
@@ -184,7 +184,7 @@ describe.skipIf(!knows)('with the program', () => {
     const r = (await readTank('cases/own.jsonc', ctx)).data as TankCaseReply
     expect([r.form!.fluid, r.summary!.fluid]).toEqual([null, 'custom'])
     const saved = (await saveTank({ path: 'cases/own.jsonc', form: { ...r.form!, liquid: { ...r.form!.liquid, rho: 790 } }, baseHash: r.hash, create: false }, ctx)).data as TankSaveReply
-    expect(saved.edited).toEqual(['/vof/phases/0/rho'])
+    expect(saved.edited).toEqual(['/physics/fluid/nu', '/vof/phases/0/rho'])
     expect(await file('own.jsonc')).not.toContain('Tank fluid')
     const claim = await caseFluid(text, parseJsonc(text).json, EXE)
     const lie: TankSaturated = { ...claim.table!, liquid: { ...claim.table!.liquid, rho: 1 } }

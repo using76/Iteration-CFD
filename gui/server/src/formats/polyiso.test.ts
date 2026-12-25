@@ -116,6 +116,40 @@ describe('iso-surfaces of a cell field on a polyMesh', () => {
     expect(Math.abs(r.areas[2] - planeCubeArea(-0.3)) / planeCubeArea(-0.3)).toBeLessThanOrEqual(1e-9)
   })
 
+  it('a closed body: capped at the mesh sides, watertight, with the volume above the plane, its normals inward and the surface area unchanged', () => {
+    // The part of the unit cube with 2x + (1 - y) + 0.5z <= t, by inclusion and exclusion over the corners.
+    const under = (t: number): number => {
+      let v = 0
+      for (const [a, i] of [[0, 1], [2, -1]]) for (const [b, j] of [[0, 1], [1, -1]]) for (const [c, k] of [[0, 1], [0.5, -1]]) v += i * j * k * Math.max(t - a - b - c, 0) ** 3
+      return v / 6
+    }
+    for (const level of [0.3, -0.8, -2]) {
+      const open = isoSurface(iso, cellValues, [level])
+      const r = isoSurface(iso, cellValues, [level], undefined, true)
+      const edges = new Map<string, number>()
+      const at = (n: number): string => [0, 1, 2].map((k) => Math.round(r.triPositions[n + k] * 1e9)).join()
+      let volume = 0
+      for (let i = 0; i < r.triCells.length; i++) {
+        const [a, b, c] = [9 * i, 9 * i + 3, 9 * i + 6]
+        const P = r.triPositions
+        // A point times the inward normal times the area, summed, is minus three volumes.
+        volume -= (P[a] * (P[b + 1] * P[c + 2] - P[b + 2] * P[c + 1]) + P[a + 1] * (P[b + 2] * P[c] - P[b] * P[c + 2]) + P[a + 2] * (P[b] * P[c + 1] - P[b + 1] * P[c])) / 6
+        const corners = [at(a), at(b), at(c)]
+        if (new Set(corners).size < 3) continue
+        for (let k = 0; k < 3; k++) {
+          const [p, q] = [corners[k], corners[(k + 1) % 3]]
+          const key = p < q ? `${p} ${q}` : `${q} ${p}`
+          edges.set(key, (edges.get(key) ?? 0) + (p < q ? 1 : -1))
+        }
+      }
+      expect(Math.abs(volume - (1 - under(level + 1)))).toBeLessThan(1e-9)
+      expect([...edges.values()].filter((n) => n !== 0)).toEqual([])
+      expect(r.area).toBe(open.area)
+      expect(r.valueCounts).toEqual([r.triCells.length])
+      expect(r.triCells.length).toBeGreaterThan(open.triCells.length)
+    }
+  })
+
   it('a stretched hex block (cells 1000:1, and graded 1.5 from 1e-5) is reconstructed exactly with no fallback', () => {
     // Columns scaled to unit length: anisotropy alone does not read as a flat stencil.
     for (const [dz, grade] of [[1e-3 / 6, 1], [1e-5, 1.5]]) {

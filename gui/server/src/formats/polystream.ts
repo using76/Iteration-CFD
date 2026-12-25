@@ -6,6 +6,8 @@
 // The tracer walks from tetrahedron to tetrahedron along each straight segment, crossing polyMesh
 // faces into the neighbour cell, and a line ends where its segment leaves through a boundary face,
 // unless it is back in the mesh within one step (a chord over a concave edge or a narrow gap).
+// So a line can cross a solid wall that is thinner than one step (half a cell unless `step` is
+// given) and go on behind it: at a baffle or a thin plate give a step shorter than the wall.
 import { buildCellLocator, type CellLocator } from './pointLocate.js'
 import { buildIsoMesh, reconstructPointValues, type IsoMesh } from './polyiso.js'
 import type { PolyMesh } from './polymesh.js'

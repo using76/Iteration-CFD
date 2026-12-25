@@ -4,6 +4,7 @@
 import { create } from 'zustand'
 import type { Problem, RunInfo, ServerMsg, SessionState } from '@cfd/shared'
 import { applyEvents } from './applyEvent'
+import { useUiStore } from './uiStore'
 import { initialSessionData, type Effect, type OutputEntry, type RunData, type SessionData } from './types'
 
 export type ConnectionStatus = 'connecting' | 'online' | 'offline'
@@ -32,7 +33,7 @@ export const useSessionStore = create<SessionStore>()((set, get) => ({
   lastUserText: null,
   dispatch(msgs) {
     const s = get()
-    const { state, effects } = applyEvents(s, msgs)
+    const { state, effects } = applyEvents(s, msgs, Date.now(), useUiStore.getState().locale)
     if (state !== s) set(state)
     return effects
   },

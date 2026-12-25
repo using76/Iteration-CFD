@@ -373,10 +373,12 @@ function lsqPointValue(A: Float64Array, b: Float64Array, n: number): number | nu
  * tets (centroid, face centre, a, b), with the cell value at the centroid, the mean of the face's
  * point values at its centre and the reconstructed point values at a and b. A value >= the iso
  * value is on the + side. `pointValues` defaults to reconstructPointValues(iso, cellValues).
+ * `closed`: the + side is a body, so the part of each boundary face that lies in it is added, with its
+ * normal into the mesh; `areas` and `area` stay those of the iso-surface alone.
  */
-export function isoSurface(iso: IsoMesh, cellValues: ArrayLike<number>, isoValues: readonly number[], pointValues?: PointValues): PolyIso {
+export function isoSurface(iso: IsoMesh, cellValues: ArrayLike<number>, isoValues: readonly number[], pointValues?: PointValues, closed = false): PolyIso {
   const { mesh, faceCentres, centroids, cellFaceOffsets, cellFaces } = iso
-  const { points, faceOffsets, faceIndices, nCells, nFaces } = mesh
+  const { points, faceOffsets, faceIndices, nCells, nFaces, nInternalFaces } = mesh
   const pv = pointValues ?? reconstructPointValues(iso, cellValues)
   const phi = pv.values
   const faceValues = new Float64Array(nFaces)
@@ -465,19 +467,39 @@ export function isoSurface(iso: IsoMesh, cellValues: ArrayLike<number>, isoValue
           if (!Number.isFinite(V[2]) || !Number.isFinite(V[3])) continue
           let plus = 0
           for (let i = 0; i < 4; i++) if (V[i] >= level) plus++
-          if (plus === 0 || plus === 4) continue
+          const side = closed && f >= nInternalFaces
+          if (plus === 0 || (plus === 4 && !side)) continue
           X[6] = points[3 * a]
           X[7] = points[3 * a + 1]
           X[8] = points[3 * a + 2]
           X[9] = points[3 * bb]
           X[10] = points[3 * bb + 1]
           X[11] = points[3 * bb + 2]
-          contourTet(level, plus)
+          if (plus < 4) contourTet(level, plus)
+          if (side) cap(level)
         }
       }
     }
     valueCounts.push(cells.length - start)
     areas.push(areaNow)
+  }
+
+  /** The part of the tet's boundary triangle (corners 1, 2, 3) on the + side, cut at the crossings contourTet makes. */
+  function cap(level: number): void {
+    let n = 0
+    for (let i = 1; i < 4; i++) {
+      const j = (i % 3) + 1
+      if (V[i] >= level) {
+        q.set(X.subarray(3 * i, 3 * i + 3), 3 * n++)
+        if (V[j] < level) crossing(i, j, n++, level)
+      } else if (V[j] >= level) crossing(j, i, n++, level)
+    }
+    dirx = X[0] - X[3]
+    diry = X[1] - X[4]
+    dirz = X[2] - X[5]
+    const area = areaNow
+    for (let k = 2; k < n; k++) emit(0, k - 1, k)
+    areaNow = area
   }
 
   function contourTet(level: number, plus: number): void {

@@ -75,9 +75,13 @@ describe('a tank read and written back', () => {
     expect(after).toContain('// mine')
     expect(after).toContain('// Degrees and seconds, about +z.')
     expect(form(after)).toEqual({ ...hot, wall: { kind: 'insulated' } })
-    // And off again: nothing of it is left behind.
+    // C388: physics.fluid names the same liquid as the phases.
+    expect((json(after) as { physics: { fluid: object } }).physics.fluid).toMatchObject({ nu: Number((hot.liquid.mu / hot.liquid.rho).toPrecision(12)), TRef: 77.355 })
+    // And off again: nothing of it is left behind; the viscosity is now the one of the form's water.
     const off = applyTankEdits(after, tankEdits(json(after), withTankFluid({ ...withTankEvaporation(hot, false), wall: { kind: 'unstated' } }, 'water')))
-    expect(json(off)).toEqual(json(text))
+    const was = json(text) as { physics: { fluid: { nu: number } } }
+    was.physics.fluid.nu = 1.00380685233e-6
+    expect(json(off)).toEqual(was)
   })
 
   it('walls that state no T are named, and a save writes what they are', () => {
@@ -155,7 +159,7 @@ describe('twenty random tanks', () => {
 })
 
 describe('the tank tools', () => {
-  const set = (over: Record<string, unknown>) => ({ path: 'cases/mine.jsonc', create: true, fluid: null, pressure_bar: null, writeNumbers: null, shape: null, flat: null, size_m: null, cylinderAxis: null, radius_m: null, length_m: null, headDepth_m: null, baffles: null, top: null, fillPercent: null, level_m: null, cellSize_m: null, evaporation: null, liquidT_K: null, gasT_K: null, wall: null, wallValue: null, motion: null, ramp_s: null, pivotHeight_m: null, endTime_s: null, ...over })
+  const set = (over: Record<string, unknown>) => ({ path: 'cases/mine.jsonc', create: true, fluid: null, pressure_bar: null, writeNumbers: null, shape: null, flat: null, size_m: null, cylinderAxis: null, radius_m: null, length_m: null, headDepth_m: null, baffles: null, top: null, closed: null, vent_bar: null, buoyancy: null, beta_per_K: null, fillPercent: null, level_m: null, cellSize_m: null, evaporation: null, liquidT_K: null, gasT_K: null, wall: null, wallValue: null, motion: null, ramp_s: null, pivotHeight_m: null, endTime_s: null, ...over })
 
   it('tank_set makes a tank from plain words, tank_read shows it, a second tank_set changes it', async () => {
     const made = await runTool('tank_set', set({ fluid: 'LH2', shape: 'cylinder', cylinderAxis: 'along', radius_m: 2, length_m: 6, headDepth_m: 2, fillPercent: 80, cellSize_m: 0.2, motion: [{ move: 'roll', amplitude: 8, period_s: 9, phase_deg: 0 }] }), ctx)
@@ -195,7 +199,7 @@ describe('the tank tools', () => {
     const d = r.data as { runs: Array<Record<string, unknown>>; caution: string }
     expect(d.runs[0]).toMatchObject({ program: 'ofgpu-ultrafast', source: 'cases/sloshingTank_ultrafast/tankHistory.csv', state: 'stopped', reachedTime_s: 1.5, endTime_s: 3, evaporatedMass_kg: 1.25e-3, meanEvaporation_kg_per_h: 3, surfaceBroke: true })
     expect(d.runs[0].centroid_m).toMatchObject({ cx: { first: 0.5, min: 0.49, max: 0.51, last: 0.49 } })
-    expect(d.caution).toMatch(/must not be given as the boil-off rate.*surface broke/)
+    expect(d.caution).toMatch(/must not be given as the boil-off rate.*surface broke/i)
     const later = new Date(Date.now() + 5000)
     await fsp.utimes(path.join(ws.root, 'cases', 'sloshingTank.jsonc'), later, later)
     expect(((await runTool('tank_results', { path: 'cases/sloshingTank.jsonc' }, ctx)).data as { runs: Array<Record<string, unknown>> }).runs[0].caseChangedSince).toBe(true)

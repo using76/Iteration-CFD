@@ -30,7 +30,16 @@ export function ticks(lo: number, hi: number, n: number): number[] {
   return out
 }
 
-function range(lines: readonly PlotLine[], key: 'x' | 'y'): [number, number] | null {
+/** The ticks as text: as many digits as it takes that no two read the same. */
+export function tickLabels(v: readonly number[]): string[] {
+  for (let digits = 5; digits < 12; digits++) {
+    const out = v.map((x) => shown(x, digits))
+    if (new Set(out).size === out.length) return out
+  }
+  return v.map(String)
+}
+
+export function range(lines: readonly PlotLine[], key: 'x' | 'y'): [number, number] | null {
   let [lo, hi] = [Infinity, -Infinity]
   for (const l of lines)
     for (const v of l[key]) {
@@ -39,7 +48,8 @@ function range(lines: readonly PlotLine[], key: 'x' | 'y'): [number, number] | n
       if (v > hi) hi = v
     }
   if (lo > hi) return null
-  if (lo === hi) {
+  // A quantity that only the last digits of the table move is a level line, not a storm.
+  if (hi - lo <= 1e-6 * Math.max(Math.abs(lo), Math.abs(hi))) {
     const d = Math.abs(lo) * 0.05 || 1
     return [lo - d, hi + d]
   }
@@ -74,6 +84,8 @@ export function TankPlot({ id, title, unit, xLabel, lines, note, path }: { id: s
   const X = (v: number) => PAD.left + ((v - xr[0]) / (xr[1] - xr[0])) * (W - PAD.left - PAD.right)
   const Y = (v: number) => H - PAD.bottom - ((v - yr[0]) / (yr[1] - yr[0])) * (H - PAD.top - PAD.bottom)
   const read = hover === null || path ? [] : lines.map((l) => ({ l, i: nearest(l.x, hover) })).filter(({ l, i }) => l.y[i] !== null && l.x[i] !== null)
+  const [xt, yt] = [ticks(xr[0], xr[1], 6), ticks(yr[0], yr[1], 4)]
+  const [xs, ys] = [tickLabels(xt), tickLabels(yt)]
   const cls = (l: PlotLine) => `tank-line ${l.kind}${l.other ? ' other' : ''}`
   return (
     <figure className="tank-plot" data-testid={`tank-plot-${id}`}>
@@ -91,14 +103,14 @@ export function TankPlot({ id, title, unit, xLabel, lines, note, path }: { id: s
           }}
           onMouseLeave={() => setHover(null)}
         >
-          {ticks(yr[0], yr[1], 4).map((v) => (
+          {yt.map((v, i) => (
             <g key={v}>
               <line className="tank-grid" x1={PAD.left} x2={W - PAD.right} y1={Y(v)} y2={Y(v)} />
-              <text className="tank-tick" x={PAD.left - 6} y={Y(v) + 4} textAnchor="end">{shown(v, 5)}</text>
+              <text className="tank-tick" x={PAD.left - 6} y={Y(v) + 4} textAnchor="end">{ys[i]}</text>
             </g>
           ))}
-          {ticks(xr[0], xr[1], 6).map((v) => (
-            <text key={v} className="tank-tick" x={X(v)} y={H - PAD.bottom + 15} textAnchor="middle">{shown(v, 5)}</text>
+          {xt.map((v, i) => (
+            <text key={v} className="tank-tick" x={X(v)} y={H - PAD.bottom + 15} textAnchor="middle">{xs[i]}</text>
           ))}
           <text className="tank-tick" x={(PAD.left + W - PAD.right) / 2} y={H - 3} textAnchor="middle">{xLabel}</text>
           {lines.map((l) => strokes(l, X, Y).map((points, i) => <polyline key={`${l.name}${i}`} className={cls(l)} points={points} />))}

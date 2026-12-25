@@ -23,7 +23,7 @@ export type WorkerTask =
   | { op: 'vtuPointData'; path: string; name: string }
   | { op: 'polyCut'; dir: string; origin: [number, number, number]; normal: [number, number, number] }
   | { op: 'locate'; dir: string; point: [number, number, number] }
-  | { op: 'polyIso'; dir: string; cellValues: Float64Array; values: number[] }
+  | { op: 'polyIso'; dir: string; cellValues: Float64Array; values: number[]; closed: boolean }
   | { op: 'polyStream'; dir: string; cellU: Float64Array; seeds: number[]; direction: StreamDirection; maxLength: number | null }
 
 export interface FoamFieldResult {
@@ -233,7 +233,7 @@ export async function runTask(task: WorkerTask): Promise<WorkerResult> {
     case 'polyIso': {
       const iso = await isoMeshFor(task.dir)
       if (task.cellValues.length !== iso.mesh.nCells) throw new Error(`polyIso: ${task.cellValues.length} cell values for ${iso.mesh.nCells} cells`)
-      const r = isoSurface(iso, task.cellValues, task.values)
+      const r = isoSurface(iso, task.cellValues, task.values, undefined, task.closed)
       return {
         op: 'polyIso',
         positions: Float32Array.from(r.triPositions),
