@@ -132,6 +132,14 @@ fn version(p: &Path) -> Result<String> {
     Ok(format!("{} ({:.1} MB{day})", mark(&bytes), bytes.len() as f64 / 1e6))
 }
 
+/// Whether this build of `ofgpu-vof` knows the law of a breaking surface: the
+/// name of its column is then in the program's text. Asked before the run, for
+/// a build without the law refuses `renewal`, and one with it has a default.
+fn knows_renewal(p: &Path) -> Result<bool> {
+    let name = b"breakingLoss";
+    Ok(read(p)?.windows(name.len()).any(|w| w == name))
+}
+
 /// Runs the command; `true` if the two runs were compared as far as was asked.
 pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<bool> {
     let cli = parse(args)?;
@@ -215,7 +223,8 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
             if let Some(t) = spill {
                 println!("liquid leaves the tank at t = {t} s: the accurate run goes no further");
             }
-            accurate(&cli, theirs.as_deref().unwrap_or(&bytes), path, version, spill.map_or(until, |t| t.min(until)), &out)?
+            let renewal = if knows_renewal(path)? { case.heat.as_ref().map(|q| q.renewal) } else { None };
+            accurate(&cli, renewal, theirs.as_deref().unwrap_or(&bytes), path, version, spill.map_or(until, |t| t.min(until)), &out)?
         }
     };
 
@@ -246,12 +255,16 @@ fn parse_case(bytes: &[u8]) -> Result<Value> {
 
 /// The case as `ofgpu-vof` is to read it: the same bytes, unless its mesh is
 /// another, it names a fluid, whose numbers are written out for a program that
-/// does not know the name, it names a motion table beside itself, it states
-/// `renewal`, which is this solver's own key and would be refused there, or a
-/// wall states no `T` where heat is solved: `ofgpu-vof` would hold it at its
+/// does not know the name, it names a motion table beside itself, it has the
+/// layer's law, or a wall states no `T` where heat is solved: `ofgpu-vof` would hold it at its
 /// starting temperature, and is told the insulated wall that this solver takes
 /// it for. A mesh from files is named by its whole path.
-fn copy_for(cli: &Cli, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+///
+/// `renewal` is the value this solver uses, where `ofgpu-vof` knows the key. It
+/// reads it beside `"layer": "age"` alone and refuses it elsewhere; beside a
+/// turbulence model it refuses "breaking", and its history then says that it
+/// had no such law.
+fn copy_for(cli: &Cli, renewal: Option<bool>, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut v = parse_case(bytes)?;
     let mut table = Vec::new();
     let mut same = true;
@@ -276,8 +289,21 @@ fn copy_for(cli: &Cli, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         v["mesh"]["path"] = json!(beside(name)?);
         same = false;
     }
-    if v["vof"]["phaseChange"].as_object_mut().is_some_and(|p| p.remove("renewal").is_some()) {
-        same = false;
+    let closure = v.get("turbulence").is_some();
+    if let Some(p) = v["vof"]["phaseChange"].as_object_mut() {
+        if p.get("strain").is_some_and(|s| s != "none") {
+            return fail(format!("vof.phaseChange.strain: {}; ofgpu-ultrafast has no such law, and the two would solve different problems; state \"none\"", p["strain"]));
+        }
+        let before = p.clone();
+        if renewal.is_none() || p.get("layer").is_none_or(|l| l != "age") {
+            p.remove("renewal");
+            p.remove("strain");
+        } else if renewal == Some(true) && closure {
+            p.remove("renewal");
+        } else {
+            p.insert("renewal".into(), json!(if renewal == Some(true) { "breaking" } else { "none" }));
+        }
+        same &= *p == before;
     }
     if v["vof"]["phaseChange"].is_object() {
         // A side has the first rule that matches it, so one that opens never
@@ -318,10 +344,10 @@ const SIGINT: i32 = 2;
 
 /// Runs `ofgpu-vof` on the case, or takes over a finished run of the same case
 /// by the same program from the same folder.
-fn accurate(cli: &Cli, bytes: &[u8], solver: &Path, version: &str, until: f64, out: &Path) -> Result<Side> {
+fn accurate(cli: &Cli, renewal: Option<bool>, bytes: &[u8], solver: &Path, version: &str, until: f64, out: &Path) -> Result<Side> {
     let dir = out.join("accurate");
     make_dir(&dir)?;
-    let (text, table) = copy_for(cli, bytes)?;
+    let (text, table) = copy_for(cli, renewal, bytes)?;
     let mesh = parse_case(&text)?["mesh"].take();
     let (cells, count, files) = match mesh["path"].as_str() {
         Some(dir) => {
@@ -536,20 +562,32 @@ mod tests {
     fn the_copy_is_the_same_bytes_unless_it_must_not_be() {
         let mut cli = parse(&["-with", "x", "a/case.jsonc"].map(String::from)).unwrap();
         let text = br#"{ "mesh": { "cells": [4, 4, 1] }, /* a remark */ "vof": {} }"#;
-        assert_eq!(copy_for(&cli, text).unwrap().0, text);
-        // The keys of ofgpu-vof's own go on, this solver's alone does not.
-        let heat = br#"{ "vof": { "phaseChange": { "layer": "age", "initialAge": 5, "renewal": "none" } } }"#;
-        let copy = parse_case(&copy_for(&cli, heat).unwrap().0).unwrap();
-        assert_eq!(copy["vof"]["phaseChange"], json!({ "layer": "age", "initialAge": 5 }));
+        assert_eq!(copy_for(&cli, Some(true), text).unwrap().0, text);
+        // The value this solver uses is stated, where the other one reads it.
+        let of = |renewal, s: &str| copy_for(&cli, renewal, s.as_bytes()).map(|c| (parse_case(&c.0).unwrap()["vof"]["phaseChange"].take(), c.0 == s.as_bytes()));
+        let aged = r#"{ "vof": { "phaseChange": { "layer": "age", "initialAge": 5 } } }"#;
+        let none = r#"{ "vof": { "phaseChange": { "layer": "age", "strain": "none", "renewal": "none" } } }"#;
+        assert_eq!(of(Some(true), aged).unwrap(), (json!({ "layer": "age", "initialAge": 5, "renewal": "breaking" }), false));
+        assert_eq!(of(Some(false), aged).unwrap().0["renewal"], "none");
+        assert!(of(Some(false), none).unwrap().1, "it states what is used: the same bytes");
+        assert_eq!(of(Some(true), none).unwrap().0["renewal"], "breaking");
+        // A build that does not know the keys, a case without the layer, a closure.
+        assert_eq!(of(None, none).unwrap().0, json!({ "layer": "age" }));
+        assert!(of(None, aged).unwrap().1);
+        assert_eq!(of(Some(false), &none.replace("\"layer\": \"age\", ", "")).unwrap().0, json!({}));
+        let closed = |s: &str| s.replacen('{', r#"{ "turbulence": { "model": "SST" },"#, 1);
+        assert!(of(Some(true), &closed(aged)).unwrap().1);
+        assert_eq!(of(Some(false), &closed(aged)).unwrap().0["renewal"], "none");
+        assert!(of(Some(true), &none.replace("\"strain\": \"none\"", "\"strain\": \"resolved\"")).unwrap_err().to_string().contains("strain"));
         // A fluid's name becomes its numbers, and the case's own stay.
         let named = br#"{ "vof": { "fluid": "nitrogen", "pressure": 101325, "sigma": 0, "phaseChange": { "model": "InterfaceHeat", "TSat": 77.4 } } }"#;
-        let copy = parse_case(&copy_for(&cli, named).unwrap().0).unwrap()["vof"].take();
+        let copy = parse_case(&copy_for(&cli, None, named).unwrap().0).unwrap()["vof"].take();
         assert!(copy.get("fluid").is_none() && copy.get("pressure").is_none());
         assert_eq!((&copy["sigma"], &copy["phaseChange"]["TSat"]), (&json!(0), &json!(77.4)));
         for i in 0..2 {
             assert_eq!(copy["phases"][i].as_object().unwrap().len(), 5, "{copy}");
         }
         cli.accurate = Some([8, 8, 1]);
-        assert_eq!(parse_case(&copy_for(&cli, text).unwrap().0).unwrap()["mesh"]["cells"], json!([8, 8, 1]));
+        assert_eq!(parse_case(&copy_for(&cli, None, text).unwrap().0).unwrap()["mesh"]["cells"], json!([8, 8, 1]));
     }
 }

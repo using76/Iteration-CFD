@@ -85,8 +85,23 @@ enum Verdict {
     TooSmall,
     /// The second run cannot resolve it, so it does not judge the first.
     NoMeasure,
-    /// The first run solved by a law that the second does not have.
+    /// One of the runs had a law that the other had not.
     OtherModel,
+    /// After the surface broke, by the end alone: within [`BROKEN`] or not.
+    Near,
+    Far,
+}
+
+/// How far apart the evaporated masses may be at the end once a surface broke,
+/// where both runs have the law for it: THEORY.md 11.2.
+const BROKEN: f64 = 0.25;
+
+/// A surface that broke while heat crossed it.
+struct Broke {
+    /// When, in either run that has a law for it, s.
+    from: [Option<f64>; 2],
+    /// Both runs have the law.
+    alike: bool,
 }
 
 impl Verdict {
@@ -98,6 +113,8 @@ impl Verdict {
             Self::TooSmall => "tooSmall",
             Self::NoMeasure => "noMeasure",
             Self::OtherModel => "otherModel",
+            Self::Near => "agreesAtEnd",
+            Self::Far => "partsAtEnd",
         }
     }
 }
@@ -165,6 +182,11 @@ pub fn refused(l: Lang, case: &Path, version: &str, why: &Error) -> String {
     ])
 }
 
+/// The difference at the end as a share of the second run's figure.
+fn at_end(d: &Diff) -> f64 {
+    (d.value[0] - d.value[1]).abs() / d.scale
+}
+
 impl Report {
     /// Were the two runs alike, and compared as far as was asked or as makes
     /// sense?
@@ -177,7 +199,12 @@ impl Report {
         match d {
             _ if !self.whole() => Verdict::Withheld,
             d if d.still => Verdict::TooSmall,
-            d if matches!(d.what, What::Mass | What::Rate) && self.broke().is_some() => Verdict::OtherModel,
+            // The mean rate is the mass at the end over the time: one verdict.
+            d if matches!(d.what, What::Mass | What::Rate) && self.broke().is_some() => match self.broke() {
+                Some(b) if !b.alike => Verdict::OtherModel,
+                _ if at_end(d) <= BROKEN => Verdict::Near,
+                _ => Verdict::Far,
+            },
             d if matches!(d.what, What::Mass | What::Rate) && self.unresolved().is_some() => Verdict::NoMeasure,
             d if d.parted.is_some() => Verdict::Parts,
             _ => Verdict::Agrees,
@@ -191,11 +218,18 @@ impl Report {
         self.fine || self.other.table.as_ref().is_some_and(|t| t.has("meanLayerAge").is_some())
     }
 
-    /// When the surface first broke in the fast run, if its heat then came by
-    /// `renewal`, which `ofgpu-vof` does not have.
-    fn broke(&self) -> Option<f64> {
-        let (q, c) = (self.case.heat.as_ref()?, self.compared.as_ref()?);
-        self.fast.table.as_ref().filter(|_| q.renewal && !self.fine)?.starts("breakingLoss", c.t)
+    /// Whether the second run has the law of a breaking surface: `ofgpu-vof`
+    /// writes the loss by breaking with it alone.
+    fn renewal_law(&self) -> bool {
+        self.fine || self.other.table.as_ref().is_some_and(|t| t.has("breakingLoss").is_some())
+    }
+
+    /// Whether a surface broke in a run whose heat then came by `renewal`.
+    fn broke(&self) -> Option<Broke> {
+        let (q, c) = (self.case.heat.as_ref().filter(|_| !self.fine)?, self.compared.as_ref()?);
+        let starts = |s: &Side| s.table.as_ref().and_then(|t| t.starts("breakingLoss", c.t));
+        let from = [starts(&self.fast).filter(|_| q.renewal), starts(&self.other)];
+        from.iter().any(Option::is_some).then(|| Broke { from, alike: q.renewal && self.renewal_law() })
     }
 
     /// The thickness that a layer of heat in the liquid has at the end, and
@@ -227,7 +261,7 @@ impl Report {
             ["벽 마찰은 셀이 분해하는 만큼만 있습니다. 벽 경계층은 대개 셀보다 얇습니다.", "Wall friction as far as the cells resolve it; the layer at a wall is mostly thinner than a cell."],
         ];
         let renewal = self.case.heat.as_ref().is_some_and(|q| q.renewal);
-        v.push(if renewal && !self.fine {
+        v.push(if renewal && !self.renewal_law() {
             ["난류 모형이 없습니다. 셀보다 작은 소용돌이는 흐름에 없고, 열에는 수면이 부서질 때만, 빠른 솔버에만 있습니다(`renewal`).", "No turbulence model: eddies below the cell are not in the flow, and in the heat only where the surface breaks and in the fast solver alone (`renewal`)."]
         } else if renewal {
             ["난류 모형이 없습니다. 셀보다 작은 소용돌이는 흐름에 없고, 열에는 수면이 부서질 때만 문헌의 식으로 들어갑니다(`renewal`).", "No turbulence model: eddies below the cell are not in the flow, and in the heat only where the surface breaks, by a law of the literature (`renewal`)."]
@@ -244,6 +278,9 @@ impl Report {
         }
         if self.case.heat.is_some() && self.layer_law() && !self.fine {
             v.push(["표면 온도층을 둘 다 같은 법칙으로 구합니다. 법칙이 틀리면 함께 틀립니다.", "Both take the surface's thermal layer from the same law; where it is wrong, both are."]);
+        }
+        if renewal && self.renewal_law() && !self.fine {
+            v.push(["부서진 수면이 새 액체로 바뀌는 몫(`renewal`)도 둘 다 같은 법칙으로 구합니다. 부서진 뒤에 증발량이 맞아도 한 법칙을 두 프로그램이 같게 셈했다는 뜻이고, 잰 증발량과 맞는다는 뜻이 아닙니다.", "Both take what a breaking surface renews (`renewal`) from the same law too: masses that agree after it breaks show one law stated twice, not a measured rate."]);
         }
         if self.fine {
             v.push(["나머지 가정과 수치 기법도 모두 같습니다. 같은 솔버이기 때문입니다.", "Every other assumption and the whole method: it is the same solver."]);
@@ -265,7 +302,7 @@ impl Report {
         }
         if self.case.heat.is_some() {
             v.push(["증발한 기체의 부피는 정확한 솔버의 흐름에만 들어갑니다.", "The volume of the vapour is in the accurate solver's flow alone."]);
-            if self.case.heat.as_ref().is_some_and(|q| q.renewal) {
+            if self.case.heat.as_ref().is_some_and(|q| q.renewal) && !self.renewal_law() {
                 v.push(["수면이 부서질 때 새 액체로 바뀌는 몫(`renewal`)은 빠른 솔버에만 있습니다. 부서진 뒤의 증발량 차이는 모형의 차이입니다.", "What a breaking surface renews (`renewal`) is in the fast solver alone: once it breaks, a difference in evaporated mass is one of models."]);
             }
             if !self.layer_law() {
@@ -289,9 +326,11 @@ impl Report {
     }
 
     fn say(&self, d: &Diff, t: f64, end: &End) -> String {
-        let (l, most, t) = (self.lang, percent(d.largest), figure(t));
+        let (l, most, t, bar) = (self.lang, percent(d.largest), figure(t), 100.0 * BROKEN);
         match (self.verdict(d), d.parted) {
             (Verdict::OtherModel, _) => l.of([format!("판정 안 함, 모형이 다름(최대 {most} 차이)"), format!("not judged: the models differ (up to {most} apart)")]),
+            (Verdict::Near, _) => l.of([format!("부서진 뒤라 끝의 값으로 판정: {} 차이로 일치(기준 {bar} %)", percent(at_end(d))), format!("judged at the end, as it broke: agrees within {} (bar {bar} %)", percent(at_end(d)))]),
+            (Verdict::Far, _) => l.of([format!("부서진 뒤라 끝의 값으로 판정: **{} 차이로 갈라짐**(기준 {bar} %)", percent(at_end(d))), format!("judged at the end, as it broke: **parts, {} apart** (bar {bar} %)", percent(at_end(d)))]),
             (Verdict::NoMeasure, _) => l.of([format!("판정 안 함, 정확한 솔버가 온도층을 못 풂(최대 {most} 차이)"), format!("not judged: the accurate run does not resolve the layer (up to {most} apart)")]),
             (Verdict::Withheld, _) => l.of([format!("판정 보류. {t} s까지 최대 {most} 차이"), format!("no verdict; up to {most} apart by {t} s")]),
             (Verdict::TooSmall, _) => l.of([format!("거의 움직이지 않아 판정 안 함(최대 {most})"), format!("hardly moves, not judged (at most {most})")]),
@@ -400,11 +439,33 @@ impl Report {
                 format!("Not compared, columns that only one of the histories has: {names}."),
             ]));
         }
-        if let Some(from) = self.broke() {
+        if let Some(Broke { from, alike: true }) = self.broke() {
+            let bar = 100.0 * BROKEN;
+            // A single step of it counts as a beginning, so how long it lasted is said as well.
+            let [a, b] = [(&self.fast, from[0]), (&self.other, from[1])].map(|(s, f)| match f {
+                None => l.of(["부서지지 않음", "it did not"]).to_string(),
+                Some(f) => {
+                    let (f, long) = (figure(f), figure(s.table.as_ref().map_or(0.0, |t| t.lasts("breakingLoss", c.t))));
+                    l.of([format!("{f} s부터 모두 합쳐 {long} s 동안"), format!("from {f} s on, for {long} s in all")])
+                }
+            });
+            out.push(l.of([
+                format!("**수면이 부서져서 증발량은 {t} s의 값만으로, 기준 {bar} %로 판정합니다.** 부서진 때: {one}는 {a}, {two}는 {b}. 그 뒤의 증발은 대부분 부서짐에서 오므로 이 시간이 다른 만큼 증발량이 벌어지고, 짧게 돌릴수록 크게 벌어집니다. 두 솔버가 같은 법칙(`renewal`)을 쓰므로 맞아도 한 법칙을 두 번 셈한 것이고, 잰 증발량으로 확인된 것이 아닙니다."),
+                format!("**The surface broke, so the evaporated mass is judged at {t} s alone, by a bar of {bar} %.** It broke: {one} {a}; {two} {b}. Most of what evaporates afterwards comes of the breaking, so the masses part by as much as these times do, the more the shorter the run. Both solvers use one law (`renewal`): agreement is that law stated twice, not a measured rate."),
+            ]));
+        }
+        if let Some(Broke { from: [None, Some(from)], alike: false }) = self.broke() {
             let from = figure(from);
             out.push(l.of([
-                format!("**증발량은 판정하지 않습니다. 두 솔버의 모형이 다릅니다.** 수면이 {from} s에 부서지기 시작했습니다. 빠른 솔버에는 부서진 수면이 새 액체로 바뀌는 법칙(`renewal`)이 있고 {two}에는 없습니다. 차이가 커도 빠른 솔버의 잘못이라는 뜻이 아니고, 작아도 옳다는 뜻이 아닙니다. 움직임은 비교할 수 있습니다."),
-                format!("**The evaporated mass is not judged: the models differ.** The surface began to break at {from} s. The fast solver has a law for what a breaking surface renews (`renewal`) and the {two} has none. A large difference does not make the fast solver wrong, nor a small one right. The motion is compared."),
+                format!("**증발량은 판정하지 않습니다. 두 솔버의 모형이 다릅니다.** {two}에서는 {from} s부터 부서진 수면이 새 액체로 바뀌는 법칙(`renewal`)이 증발에 들어가고 {one}에서는 꺼져 있습니다. 움직임은 비교할 수 있습니다."),
+                format!("**The evaporated mass is not judged: the models differ.** From {from} s on the {two} has a law for what a breaking surface renews (`renewal`), and in the {one} it is off. The motion is compared."),
+            ]));
+        }
+        if let Some(Broke { from: [Some(from), _], alike: false }) = self.broke() {
+            let from = figure(from);
+            out.push(l.of([
+                format!("**증발량은 판정하지 않습니다. 두 솔버의 모형이 다릅니다.** 수면이 {from} s에 부서지기 시작했습니다. 빠른 솔버에는 부서진 수면이 새 액체로 바뀌는 법칙(`renewal`)이 있고 이 {two}의 계산에는 없습니다. 차이가 커도 빠른 솔버의 잘못이라는 뜻이 아니고, 작아도 옳다는 뜻이 아닙니다. 움직임은 비교할 수 있습니다."),
+                format!("**The evaporated mass is not judged: the models differ.** The surface began to break at {from} s. The fast solver has a law for what a breaking surface renews (`renewal`) and this run of the {two} has none. A large difference does not make the fast solver wrong, nor a small one right. The motion is compared."),
             ]));
         }
         if let Some([thick, cell]) = self.unresolved() {
@@ -444,6 +505,7 @@ impl Report {
             let t = figure(c.t);
             let judged: Vec<_> = c.rows.iter().map(|d| (d, self.verdict(d))).collect();
             let of = |v: Verdict| judged.iter().filter(|j| j.1 == v).map(|j| self.name(j.0.what).split(',').next().unwrap_or("")).collect::<Vec<_>>();
+            let (near, far) = (of(Verdict::Near), of(Verdict::Far));
             let (agree, part, not) = (of(Verdict::Agrees), of(Verdict::Parts), [of(Verdict::NoMeasure), of(Verdict::OtherModel)].concat());
             let bar = 100.0 * PARTED;
             put(&if !self.whole() {
@@ -455,6 +517,13 @@ impl Report {
                 }
                 if !part.is_empty() {
                     line += &l.of([format!(" 갈라짐: {}.", part.join(", ")), format!(" Parted: {}.", part.join("; "))]);
+                }
+                let end = 100.0 * BROKEN;
+                if !near.is_empty() {
+                    line += &l.of([format!(" 부서진 뒤 끝의 값이 {end} % 이내: {}.", near.join(", ")), format!(" At the end, after it broke, within {end} %: {}.", near.join("; "))]);
+                }
+                if !far.is_empty() {
+                    line += &l.of([format!(" 부서진 뒤 끝의 값이 {end} % 넘게 다름: {}.", far.join(", ")), format!(" At the end, after it broke, over {end} % apart: {}.", far.join("; "))]);
                 }
                 if !not.is_empty() {
                     line += &l.of([format!(" 판정 안 함: {}.", not.join(", ")), format!(" Not judged: {}.", not.join("; "))]);

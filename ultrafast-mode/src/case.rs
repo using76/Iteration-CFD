@@ -639,7 +639,7 @@ fn read_change(vof: &Block) -> Result<Option<Change>> {
     }
     let unread = "kinetics none does not read it";
     b.only(
-        &["model", "TSat", "latentHeat", "kinetics", "layer", "initialAge", "renewal"],
+        &["model", "TSat", "latentHeat", "kinetics", "layer", "initialAge", "renewal", "strain"],
         &[("sigma", unread), ("molarMass", unread), ("pRef", unread)],
     )?;
     if let Some(l) = b.get::<String>("layer")?.filter(|l| l != "age") {
@@ -648,6 +648,12 @@ fn read_change(vof: &Block) -> Result<Option<Change>> {
     let age: f64 = b.get("initialAge")?.unwrap_or(0.0);
     if !(age.is_finite() && age >= 0.0) {
         return fail(format!("vof.phaseChange.initialAge: {age}; an age is not negative, s"));
+    }
+    if let Some(s) = b.get::<String>("strain")?.filter(|s| s != "none") {
+        return fail(format!(
+            "vof.phaseChange.strain: \"{s}\"; ofgpu-ultrafast knows \"none\" alone: its layer is not thinned by the strain of the cells' velocity. \
+             ofgpu-vof has \"resolved\""
+        ));
     }
     let renewal = match b.get::<String>("renewal")?.as_deref() {
         None => None,

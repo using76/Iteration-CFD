@@ -962,13 +962,15 @@ A verdict is withheld from everything where the second run stopped, died or did 
 itself `ofgpu-vof`, a history is damaged or short, the starts differ by over 1 % of the
 excursion or 1e-3 of the volume, or the tanks were not moved alike. A column that one
 history alone has is "not compared", never a zero: `energyLoss`, `breakingLoss` and
-`renewalVelocity` always.
+`renewalVelocity` where `ofgpu-vof` has no law for a breaking surface.
 
 The evaporated mass and its rate are not judged in two cases more:
 
 - **The surface broke** in the fast run (`breakingLoss` above 0 by `T`) with
-  `"breaking"` on. That law (9.4) is in this solver alone, so the difference is one of
-  models. The motion is judged.
+  `"breaking"` on, and the accurate run has no such law: its history has no
+  `breakingLoss`. So with a build older than the law, without `"layer": "age"`, or beside a
+  turbulence model. Or the law is off here and the surface broke by it there. The
+  difference is one of models. The motion is judged.
 - **The accurate run does not resolve the layer.** Without a law for the layer
   `ofgpu-vof` finds the heat by its cells. For a column of nitrogen at rest it then gives,
   of a half space's mass (rust/SPEC-LIT.md 20.16; the layer is `sqrt(pi a t)`, 0.86 mm there):
@@ -994,6 +996,20 @@ This solver gives 0.996 on 4 x 60. While the layer is still young no mesh holds 
 so on 5.3 cells the two are at one time 6.4 % of the end's mass apart, from 5 ms on past 5 %, and
 the verdict is that they part, though the masses at the end differ by 0.5 %; on 11 they agree within 3.4 %.
 
+**After the surface broke, with the law in both.** `ofgpu-vof` has the law of 9.4 beside
+`"layer": "age"` (rust/SPEC-LIT.md 20.17), and the copy it gets states the `renewal` that
+this solver uses; a build that has no `breakingLoss` in its text does not know the key and is
+not given it. The mass, and with it the mean rate, is then judged by its difference at `T` alone, against 25 %
+of `ofgpu-vof`'s (the bar of 9.8's K1) and not 5 % at all times: once a surface breaks two runs part by
+chance, and most of the mass comes after it breaks, so it is off by as much as the
+times in which it breaks are. The report gives when it first broke in either run, one step
+counted, and for how long in all. In `verify.csv` the verdicts are `agreesAtEnd` and `partsAtEnd`.
+Agreement here is one law stated twice. It says that two programs work it out alike on
+two flows, not that the law is right: 9.8 has what it is worth against measurements.
+
+`strain` `"resolved"`, a layer thinned by the strain of the cells' velocity, is in
+`ofgpu-vof` alone and refused by name; `"none"` is taken.
+
 **A wall without `T`.** Here it is insulated. `ofgpu-vof` makes it a wall function, which in
 a laminar run holds the wall at the temperature it starts with, so that heat comes in as
 the liquid cools: one file, two problems. In the copy that `ofgpu-vof` gets, every `wall` rule
@@ -1008,7 +1024,7 @@ On these, agreement says nothing. The report's list is `Report::shared` in
 friction as far as the cells resolve it; no turbulence model; and with phase change
 constant pressure, one saturation temperature at the surface, constant properties, and
 nothing for the weak turbulence under waves that hold. Where both take the layer from its law,
-that too.
+that too, and the law of a breaking surface likewise.
 
 ### 11.4 Reusing a run
 
@@ -1016,7 +1032,7 @@ A finished accurate run is used again if `ofgpu-vof`'s file, the case's bytes, t
 it was given, the motion table and the history it wrote all have the same hash, and it
 went as far as is asked. A run that died or was stopped is not kept. The copy differs
 from the case by `-accurateCells`, by the full path of a motion table, by the `T` of
-walls that state none (11.2), by the full path of a mesh in files, whose hash is asked too, and by `renewal`, which `ofgpu-vof` does not know and would refuse.
+walls that state none (11.2), by the full path of a mesh in files, whose hash is asked too, and by `renewal` (11.2).
 
 ### 11.5 Measured
 
@@ -1030,6 +1046,19 @@ walls that state none (11.2), by the full path of a mesh in files, whose hash is
 | K1's tank open at the top, with phase change, until it spills at 2.1 s | 0.22 (to 8 s) | 16 | 0.85 %; mass not judged: 50 mm cells |
 | the same, 2.4 m tall, until 4.7 s | 0.16 | 106 | parts at 3.9 s, up to 9.4 %; mass not judged: it breaks at 3.9 s |
 
+With the law of a breaking surface in both (`"layer": "age"`, nitrogen, 1.2 x 0.8 m, 0.4 m deep,
+open at the top, 50 mm cells; other programs on the card and the processor):
+
+| motion | to, s | this solver, s | `ofgpu-vof`, s | broke: this solver; `ofgpu-vof` | mass at the end |
+|---|---|---|---|---|---|
+| K1's, 3.2 m tall, until it spills | 6.3 | 0.55 | 772 | from 3.9 s for 2.3 s; from 3.7 s for 2.5 s | 11 % less, agrees |
+| 6 degrees at 1.4 s, 2.4 m tall | 8 | 0.35 | 667 | from 3.1 s for 1.0 s; from 6.0 s for 2.0 s | 52 % less, **parts** |
+| the same | 5 | 0.15 | 354 | from 3.1 s, briefly; not at all | 9 % more, agrees |
+
+The second hardly breaks, and whether it does is decided by little: this solver has a short
+break at 3.1 s and none that lasts before 7 s, `ofgpu-vof` one that lasts from 6 s. For such a motion
+neither mass at 8 s is to be quoted.
+
 After a surface breaks the motion is chaotic, and two runs part whichever is better: `-fine` on
 K1's tank without phase change parts as well, at 3.8 s.
 
@@ -1037,7 +1066,7 @@ Gates, `tests/verify.rs`: V1, every figure of a report again from the two files 
 follows 11.1 alone, within 1e-6. V3, a centroid shifted by 3 %, histories cut in three ways, another version,
 a solver that exits with 1 at once and half way, another program, another motion: none
 passes as agreement. The mass against a run without a law, with one, on thin cells, and after the
-surface broke. Walls without `T`, as the other program was given them. V4, a plain run writes the same bytes as before `verify` was added.
+surface broke, with the law there and without. Walls without `T`, as the other program was given them. V4, a plain run writes the same bytes as before `verify` was added.
 
 ## 12. Tanks that are not boxes
 

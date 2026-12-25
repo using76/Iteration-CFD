@@ -36,6 +36,18 @@ fn stand_in() -> &'static Path {
     })
 }
 
+/// The same as a build that knows the law of a breaking surface: `verify` finds
+/// the name of its column in the program.
+fn newer_stand_in() -> &'static Path {
+    static DONE: OnceLock<PathBuf> = OnceLock::new();
+    DONE.get_or_init(|| {
+        let exe = stand_in().with_file_name("newer.exe");
+        let program = [&std::fs::read(stand_in()).unwrap()[..], b"breakingLoss"].concat();
+        std::fs::write(&exe, program).unwrap();
+        exe
+    })
+}
+
 /// A small tank of nitrogen that evaporates, open at the top.
 fn nitrogen(dir: &Path) -> PathBuf {
     let p = dir.join("nitrogen.jsonc");
@@ -361,11 +373,12 @@ fn the_mass_is_judged_only_against_a_run_that_can_tell() {
     }
     assert!(verify(&case, "1", &place("judge_law"), &law, "", &en).md.contains("from the same law"));
 
-    // A surface that breaks: the law for that is here alone. The motion is judged.
+    // A surface that breaks, against a run without the law for it. The motion is judged.
     let out = place("breaks");
     let calm = std::fs::read_to_string(&case).unwrap();
     let wild = calm.replace("\"open\", \"p\": { \"type\": \"fixedValue\", \"value\": 0 }", "\"wall\"")
-        .replace("\"amplitude\": 2,", "\"amplitude\": 6,");
+        .replace("\"amplitude\": 2,", "\"amplitude\": 6,")
+        .replace("\"TSat\"", "\"layer\": \"age\", \"TSat\"");
     let case = out.join("wild.jsonc");
     std::fs::write(&case, &wild).unwrap();
     let good = plain(&case, "4", "2", &out.join("good"));
@@ -377,15 +390,46 @@ fn the_mass_is_judged_only_against_a_run_that_can_tell() {
     }
     // Compared up to a time before it breaks, the same case is judged.
     assert_eq!(mass(&verify(&case, "1", &place("breaks_later"), &law, "", &en)), "agrees");
-    // Without the law here nothing sets the two apart, and the key that
-    // ofgpu-vof does not know does not reach it.
+    let copy = |dir: &Path| {
+        let text = std::fs::read_to_string(dir.join("accurate/case.jsonc")).unwrap();
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()["vof"]["phaseChange"]["renewal"].clone()
+    };
+    // A build that does not know the key is not given it.
+    assert_eq!(copy(&out.with_file_name("breaks_law")), serde_json::Value::Null);
+
+    // With one law in both, the end alone is judged, by 25 % of the other's.
+    let newer = newer_stand_in();
+    let from = |r: &Outcome| r.md.contains("It broke: fast solver from ") && r.md.contains("one law (`renewal`)") && r.md.contains("one law stated twice, not a measured rate");
+    for (f, said) in [(1.0, "agreesAtEnd"), (0.82, "agreesAtEnd"), (1.3, "agreesAtEnd"), (0.78, "partsAtEnd"), (1.4, "partsAtEnd")] {
+        let to = place("breaks_both");
+        let r = verify_by(newer, &case, "4", &to, &edit(&good, "evaporatedMass", |_, m| f * m), "", &en);
+        assert!(r.whole && mass(&r) == said && from(&r) && !r.md.contains("the models differ"), "{f}\n{}", r.md);
+        assert_eq!(copy(&to), "breaking");
+    }
+    // When it began, in each; a surface that did not break over there too.
+    let late = edit(&good, "breakingLoss", |t, e| if t < 3.5 { 0.0 } else { e });
+    let r = verify_by(newer, &case, "4", &place("breaks_late"), &late, "", &en);
+    assert!(mass(&r) == "agreesAtEnd" && r.md.contains("; accurate solver from 3.5"), "{}", r.md);
+    let r = verify_by(newer, &case, "4", &place("breaks_never"), &edit(&good, "breakingLoss", |_, _| 0.0), "", &en);
+    assert!(mass(&r) == "agreesAtEnd" && r.md.contains("; accurate solver it did not"), "{}", r.md);
+    // A build that knows it, on a case where it has none (a closure).
+    let r = verify_by(newer, &case, "4", &place("breaks_closure"), &law, "", &en);
+    assert_eq!(mass(&r), "otherModel");
+
+    // Without the law here nothing sets the two apart, and both are told so.
     let none = out.join("none.jsonc");
-    std::fs::write(&none, wild.replace("\"TSat\"", "\"renewal\": \"none\", \"TSat\"")).unwrap();
-    let good = plain(&none, "4", "2", &out.join("none"));
+    std::fs::write(&none, wild.replace("\"TSat\"", "\"renewal\": \"none\", \"strain\": \"none\", \"TSat\"")).unwrap();
+    let theirs = plain(&none, "4", "2", &out.join("none"));
     let to = place("breaks_none");
-    let r = verify(&none, "4", &to, &without(&good, &OURS), "", &en);
+    let r = verify_by(newer, &none, "4", &to, &without(&theirs, &OURS), "", &en);
     assert!(r.whole && mass(&r) == "agrees" && !r.md.contains("the models differ"), "{}", r.md);
-    assert!(!std::fs::read_to_string(to.join("accurate/case.jsonc")).unwrap().contains("renewal"));
+    assert_eq!(copy(&to), "none");
+    let to = place("breaks_none_old");
+    assert_eq!(mass(&verify(&none, "4", &to, &without(&theirs, &OURS), "", &en)), "agrees");
+    assert_eq!(copy(&to), serde_json::Value::Null);
+    // One that broke by the law all the same is another model.
+    let r = verify_by(newer, &none, "4", &place("breaks_there"), &good, "", &en);
+    assert!(mass(&r) == "otherModel" && r.md.contains("in the fast solver it is off"), "{}", r.md);
 }
 
 #[test]

@@ -162,7 +162,7 @@ fn phase_change_is_read() {
     assert!(q.renewal, "breaking is the default");
     let c2 = Case::parse(&hot("\"TSat\": 350", "\"TSat\": 350, \"renewal\": \"breaking\"").unwrap(), Path::new(".")).unwrap();
     assert!(c2.heat.unwrap().renewal);
-    let c3 = Case::parse(&hot("\"TSat\": 350", "\"TSat\": 350, \"renewal\": \"none\"").unwrap(), Path::new(".")).unwrap();
+    let c3 = Case::parse(&hot("\"TSat\": 350", "\"TSat\": 350, \"renewal\": \"none\", \"strain\": \"none\"").unwrap(), Path::new(".")).unwrap();
     assert!(!c3.heat.unwrap().renewal);
     // without gravity or the liquid's viscosity the default is "none"
     let c4 = Case::parse(&hot("\"mu\": 1.002e-3", "\"mu\": 0").unwrap(), Path::new(".")).unwrap();
@@ -189,6 +189,7 @@ fn phase_change_it_cannot_do_is_refused_by_name() {
         ("\"TSat\": 350", "\"TSat\": 350, \"layer\": \"cell\"", "layer"),
         ("\"TSat\": 350", "\"TSat\": 350, \"initialAge\": -1", "initialAge"),
         ("\"TSat\": 350", "\"TSat\": 350, \"renewal\": \"smallEddy\"", "smallEddy"),
+        ("\"TSat\": 350", "\"TSat\": 350, \"strain\": \"resolved\"", "vof.phaseChange.strain"),
         ("\"TSat\": 350,", "", "TSat"),
         ("\"latentHeat\": 2.26e6", "\"latentHeat\": 0", "latentHeat"),
         ("\"cp\": 4182, ", "", "cp"),

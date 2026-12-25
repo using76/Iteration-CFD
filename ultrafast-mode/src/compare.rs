@@ -104,6 +104,13 @@ impl Table {
         self.rows.iter().take_while(|r| r[0] <= until * (1.0 + 1e-6)).find(|r| r[c] > 0.0).map(|r| r[0])
     }
 
+    /// For how long up to `until` a column was above zero, s: each row's value
+    /// is that of the step that ends there.
+    pub fn lasts(&self, name: &str, until: f64) -> f64 {
+        let Some(c) = self.has(name) else { return 0.0 };
+        self.rows.windows(2).take_while(|r| r[1][0] <= until * (1.0 + 1e-6)).filter(|r| r[1][c] > 0.0).map(|r| r[1][0] - r[0][0]).sum()
+    }
+
     /// First time that more than [`SPILL`] of the liquid is gone, what
     /// evaporated not counted.
     pub fn spills(&self, rho: f64) -> Option<f64> {
