@@ -12,6 +12,7 @@ import path from 'node:path'
 import {
   barOf, tankHitTime, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankColumnPlaces, tankExtent, tankForceBalance, tankPeriods, tankPlaceHasHeight, tankPointOn, tankWallPlaces, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
   paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, WALL_U_START, withBoilingDefault, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankHistory, type TankHitRule, type TankImpact, type TankWallPlace, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
+  TANK_MG, tankTakesMg, withTankPreconditioner, withTankPressure,
 } from '@cfd/shared'
 import { applyEdits, modify } from 'jsonc-parser'
 import { z } from 'zod'
@@ -331,6 +332,7 @@ const SetSchema = z.object({
     )
     .nullable()
     .describe('Points of the walls whose pressure is written at every step (tankPressures.csv); all of them, 64 at most (replaces those there); [] = none. The largest value where a wave hits grows as the cells shrink: never give it as a design figure'),
+  pressureSolver: z.enum(['cartesianMG', 'DIC']).nullable().describe("How ofgpu-vof solves the pressure. null: as it is; a box without plates made here has cartesianMG, the same answer to the case's tolerance in a fraction of the time. A round tank or one with plates takes DIC alone"),
   endTime_s: n,
 })
 
@@ -399,6 +401,8 @@ export function changeTank(form: TankForm, c: Partial<z.infer<typeof SetSchema>>
   if (c.pressurePoints) f = { ...f, points: c.pressurePoints.map((p) => ({ name: p.name, at: placeOf(f, p) ?? [0, 0, 0] })) }
   if (c.endTime_s) f = { ...f, endTime: c.endTime_s }
   f = c.boiling != null ? withTankBoiling(f, c.boiling && !tankBoilingBar(f)) : withBoilingDefault(form, f, fresh)
+  f = withTankPressure(fresh ? null : form, f)
+  if (c.pressureSolver) f = withTankPreconditioner(f, c.pressureSolver)
   if (f.evaporation?.boiling && c.bulkSuperheat_K != null) f = { ...f, evaporation: { ...f.evaporation, bulkSuperheat: c.bulkSuperheat_K > 0 ? c.bulkSuperheat_K : null } }
   return f
 }
@@ -445,6 +449,8 @@ export const tankSet: ToolDef<typeof SetSchema> = {
     if (input.wallStartT_K && !('own' in next.wall && next.wall.own)) return fail('INVALID', 'wallStartT_K needs wallHeatCapacity_J_per_m2K: a wall without a heat of its own has no temperature to start from')
     if (input.wallLayer && !('layer' in next.wall)) return fail('INVALID', 'wallLayer is for a wall held at a temperature, for wall "outside", or for one with wallHeatCapacity_J_per_m2K: elsewhere the stated heat goes in whatever the layer')
     if (input.writeNumbers && (next.closed || next.buoyancy) && next.fluid) return fail('INVALID', 'a closed tank or buoyancy takes its fluid by name: the table at every pressure, and how the liquid expands, are in ofgpu-ultrafast alone, which is also the only program that runs it')
+    if (input.pressureSolver && !next.pressureSolver) return fail('INVALID', "the file solves p_rgh by an entry of its own kind (another solver than PCG, or one entry for several fields): change numerics.solvers with case_edit")
+    if (input.pressureSolver === TANK_MG && !tankTakesMg(next)) return fail('INVALID', 'cartesianMG needs a mesh that is a full box of cells: a round tank, or one with plates, takes DIC')
     if (input.vent_bar && !next.closed) return fail('INVALID', 'vent_bar is the vent of a closed tank: state closed true with it')
     if (input.momentsAbout_m && !next.loads) return fail('INVALID', 'momentsAbout_m belongs to loads: state loads true with it')
     const lost = input.pressurePoints?.find((p) => !placeOf(next, p))

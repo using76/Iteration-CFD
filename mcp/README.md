@@ -178,6 +178,13 @@ points of its walls to `tankPressures.csv`, both at every step. `ultrafast` alon
 run `vof` on its own (`ofgpu_verify` does so by itself). The largest pressure where a wave hits grows as the cells shrink: it
 is no design figure and must not be quoted.
 
+칸막이 없는 상자 탱크라면 `vof`의 압력 풀이에 `"solver": "PCG", "preconditioner": "cartesianMG"`를 적으십시오
+(`numerics.solvers`의 `p_rgh`). `DIC`와 허용 오차 안에서 같은 답을 훨씬 빨리 냅니다. 상자가 아닌 격자에서는
+거절하므로 `DIC`를 씁니다.
+
+On a box without plates give `p_rgh` in `numerics.solvers` `"solver": "PCG", "preconditioner": "cartesianMG"`: `vof` then gives
+the answer of `DIC`, to the stated tolerance, much sooner. Any other mesh is refused; it takes `DIC`.
+
 ---
 
 ## 5. 해 보기 / A first conversation

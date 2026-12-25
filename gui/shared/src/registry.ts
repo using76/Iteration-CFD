@@ -94,6 +94,8 @@ export interface BinarySpec {
   defaultField?: string
   /** The pressure equation it takes GAMG on, in a case's `solvers` (absent: it refuses GAMG or cannot be asked for it). */
   gamg?: 'p' | 'p_rgh'
+  /** The pressure equation it takes `preconditioner cartesianMG` on, with PCG, on a full box of cells (SPEC-LIT 20.18). */
+  cartesianMG?: 'p_rgh'
   /** The Cargo package folder, from the repository root, when it is not rust/. Its target/release is searched for the program. */
   root?: string
   /** The program's file name when it is not `name` (a second entry of one program). */
@@ -375,6 +377,7 @@ export const BINARIES: BinarySpec[] = [
     builds: ['laminar', 'kEpsilon', 'realizableKE', 'kOmegaSST'],
     caseBlock: 'vof',
     gamg: 'p_rgh',
+    cartesianMG: 'p_rgh',
     residualStyle: 'vof',
     writes: { formats: ['foam', 'vtu', 'nvdb', 'vdb', 'usda'], restart: true, csv: true },
     longRunning: true,
@@ -995,7 +998,8 @@ export const PICK_LISTS = {
   sceneFormats: ['usda'],
   // GAMG is for the pressure equation of the drivers marked `gamg` in BINARIES alone.
   linearSolvers: ['PBiCGStab', 'PCG', 'GAMG'],
-  preconditioners: ['diagonal', 'DIC', 'DILU', 'Jacobi', 'GAMG', 'none'],
+  // cartesianMG likewise, of the drivers marked `cartesianMG`.
+  preconditioners: ['diagonal', 'DIC', 'DILU', 'Jacobi', 'GAMG', 'cartesianMG', 'none'],
   divSchemes: ['Gauss upwind', 'Gauss linear', 'Gauss linearUpwind grad(U)', 'Gauss cubic', 'Gauss QUICK', 'Gauss Gamma', 'Gauss limitedLinear 1', 'Gauss vanLeer', 'Gauss Minmod', 'bounded Gauss upwind'],
 }
 

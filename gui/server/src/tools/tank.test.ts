@@ -2,7 +2,7 @@
 // No GPL-licensed source was consulted.
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { newTankCase, newTankForm, readTankForm, tankCellsFor, tankEdits, tankExtent, tankLevelAt, tankNotes, withTankEvaporation, withTankFluid, withTankShape, TANK_FLUIDS, TANK_MOVES, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
+import { newTankCase, newTankForm, readTankForm, tankCellsFor, tankEdits, tankExtent, tankLevelAt, tankNotes, withTankEvaporation, withTankFluid, withTankPressure, withTankShape, TANK_FLUIDS, TANK_MOVES, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fakeDatasets, fakeHub, fakeRuns, makeWorkspace, type TempWorkspace } from '../agent/test-fakes.js'
 import { parseJsonc } from '../formats/casejsonc.js'
@@ -126,7 +126,7 @@ function randomTank(seed: number): TankForm {
   const moves = { surge: [], sway: [], heave: [], roll: [], pitch: [], yaw: [] } as NonNullable<TankForm['motion']>['moves']
   for (const m of flat ? (['sway', 'heave', 'roll'] as const) : TANK_MOVES) for (let i = d.pick([0, 0, 1, 2]); i > 0; i--) moves[m].push({ amplitude: d.in(0.05, 4), period: d.in(1, 15), phase: d.pick([0, 90]) })
   f.motion = Object.values(moves).some((m) => m.length) ? { pivot: [0, d.pick([0, 1.5]), d.in(-5, 5)], ramp: d.pick([0, 3]), table: null, moves } : null
-  return { ...f, endTime: d.in(1, 60) }
+  return withTankPressure(null, { ...f, endTime: d.in(1, 60) })
 }
 
 const built = findBinary({ binDir: null, workspaceRoot: REPO_ROOT }, 'ofgpu-ultrafast', 'single') !== null
@@ -159,7 +159,7 @@ describe('twenty random tanks', () => {
 })
 
 describe('the tank tools', () => {
-  const set = (over: Record<string, unknown>) => ({ path: 'cases/mine.jsonc', create: true, fluid: null, pressure_bar: null, writeNumbers: null, shape: null, flat: null, size_m: null, cylinderAxis: null, radius_m: null, length_m: null, headDepth_m: null, baffles: null, top: null, closed: null, vent_bar: null, buoyancy: null, beta_per_K: null, fillPercent: null, level_m: null, cellSize_m: null, evaporation: null, liquidT_K: null, gasT_K: null, wall: null, wallValue: null, wallU_W_per_m2K: null, outsideT_K: null, wallHeatCapacity_J_per_m2K: null, wallStartT_K: null, wallLayer: null, boiling: null, bulkSuperheat_K: null, motion: null, ramp_s: null, pivotHeight_m: null, endTime_s: null, loads: null, momentsAbout_m: null, pressurePoints: null, ...over })
+  const set = (over: Record<string, unknown>) => ({ path: 'cases/mine.jsonc', create: true, fluid: null, pressure_bar: null, writeNumbers: null, shape: null, flat: null, size_m: null, cylinderAxis: null, radius_m: null, length_m: null, headDepth_m: null, baffles: null, top: null, closed: null, vent_bar: null, buoyancy: null, beta_per_K: null, fillPercent: null, level_m: null, cellSize_m: null, evaporation: null, liquidT_K: null, gasT_K: null, wall: null, wallValue: null, wallU_W_per_m2K: null, outsideT_K: null, wallHeatCapacity_J_per_m2K: null, wallStartT_K: null, wallLayer: null, boiling: null, bulkSuperheat_K: null, motion: null, ramp_s: null, pivotHeight_m: null, endTime_s: null, loads: null, momentsAbout_m: null, pressurePoints: null, pressureSolver: null, ...over })
 
   it('tank_set makes a tank from plain words, tank_read shows it, a second tank_set changes it', async () => {
     const made = await runTool('tank_set', set({ fluid: 'LH2', shape: 'cylinder', cylinderAxis: 'along', radius_m: 2, length_m: 6, headDepth_m: 2, fillPercent: 80, cellSize_m: 0.2, motion: [{ move: 'roll', amplitude: 8, period_s: 9, phase_deg: 0 }] }), ctx)

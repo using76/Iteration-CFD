@@ -3,7 +3,7 @@
 // The tank form: a function of the form's value, in the words of the person who
 // carries the liquid. The solver's own terms are under "자세히".
 import {
-  barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
+  tankNoteText, tankTime, tankTimeRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
   type TankBaffle, type TankCryogen, type TankFluid, type TankFluidId, type TankFluidRange, type TankForm, type TankMove, type TankPhase, type TankWall, type TankWallPlace, type TankWords,
 } from '@cfd/shared'
 import { memo, useDeferredValue, useState, type ReactNode } from 'react'
@@ -35,11 +35,7 @@ export interface TankFluids {
 }
 
 /** "약 12초", "약 3분": a wall time in the words of the page. */
-export function wallTime(seconds: number, locale: 'ko' | 'en'): string {
-  const [v, ko, en] = seconds < 90 ? [seconds, '초', 's'] : seconds < 5400 ? [seconds / 60, '분', 'min'] : seconds < 172800 ? [seconds / 3600, '시간', 'h'] : [seconds / 86400, '일', 'days']
-  const n = v < 1 ? '<1' : v < 10 ? shown(v, 2) : String(Math.round(v))
-  return locale === 'ko' ? `${n}${ko}` : `${n} ${en}`
-}
+export const wallTime = tankTime
 
 const localeOf = (t: Translate): 'ko' | 'en' => (/[가-힣]/.test(t('tank.new')) ? 'ko' : 'en')
 
@@ -567,7 +563,21 @@ export function LoadsCard({ form: f, t, onChange }: TankFormViewProps) {
 export function estimateText(f: TankForm, t: Translate): string {
   const cost = tankCost(f)
   const locale = localeOf(t)
-  return `${t('tank.fast')} ${wallTime(cost.fast, locale)}${!tankNeedsFast(f) ? `, ${t('tank.accurate')} ${wallTime(cost.accurate, locale)}` : ''}`
+  return `${t('tank.fast')} ${wallTime(cost.fast, locale)}${!tankNeedsFast(f) ? `, ${t('tank.accurate')} ${tankTimeRange(cost.accurate, locale)}` : ''}`
+}
+
+/** Beside "Accurate" of a tank in a file: the same answer sooner, for one press. */
+export function FasterCard({ notes, t, disabled, onPress }: { notes: TankNote[]; t: Translate; disabled: boolean; onPress(): void }) {
+  const n = notes.find((q) => q.code === 'pressureFaster')
+  return n ? (
+    <div className="notice-card info" data-testid="tank-faster">
+      <Icon name="zap" size={14} />
+      <span className="grow">{tankNoteText(n, localeOf(t))}</span>
+      <button className="btn btn-sm" disabled={disabled} data-testid="tank-pressure-mg" onClick={onPress}>
+        {t('tank.pressureMg')}
+      </button>
+    </div>
+  ) : null
 }
 
 export function RunCard({ form: f, t, onChange }: TankFormViewProps) {

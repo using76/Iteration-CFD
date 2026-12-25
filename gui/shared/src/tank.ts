@@ -16,6 +16,8 @@ import { z } from 'zod'
 import type { Locale } from './i18n'
 import { barOf, OFGPU_VOF_READS_FLUID, tankPhaseNames, TankSaturatedSchema, withTankNumbers, type TankCryogen, type TankSaturated } from './tankFluid'
 import { isNum, isObj, obj, type Json } from './tankJson'
+import { newTankPressure, readTankPressure, TANK_PRESSURE, tankPressureOffer, tankPressureRule, tankTakesMg, withTankPreconditioner } from './tankPressure'
+import { TANK_BUSY, TANK_SPEED, tankStepTime } from './tankSpeed'
 import { BULK_SUPERHEAT, tankBoilingBar, tankTooWarm } from './tankBoiling'
 import { isPointName, TANK_MAX_POINTS, tankMayShut, tankPointNear, tankPointOn, tankPointPlace, tankShutPlates } from './tankLoads'
 import { isWallFastOnly, isWallHistory, tankWallLimits } from './tankWalls'
@@ -133,6 +135,14 @@ export const TankFormSchema = z.object({
     .describe('Points of the walls whose pressure is written at every step (vof.pressurePoints; ofgpu-ultrafast alone)'),
   endTime: z.number().positive().describe('s'),
   accurateStep: z.number().positive().nullable().describe('Longest time step of ofgpu-vof, s; null = the file states none'),
+  pressureSolver: z
+    .object({
+      preconditioner: z.string().describe('cartesianMG on a box without plates, the same answer in a fraction of the time; DIC on any tank'),
+      own: z.boolean().describe('The entry is as the form writes it, so the form changes it with the shape'),
+    })
+    .nullable()
+    .default(null)
+    .describe('How ofgpu-vof solves the pressure (numerics.solvers, p_rgh); null = the file has no entry of its own for it'),
 })
 export type TankForm = z.infer<typeof TankFormSchema>
 export type TankPhase = TankForm['liquid']
@@ -554,12 +564,13 @@ export interface TankCost {
   cells: number
   /** Wall time, s: an estimate from the speeds below, not a promise. */
   fast: number
-  accurate: number
+  /** On a card that has nothing else to do, and on one that other programs keep busy. */
+  accurate: { quiet: number; busy: number }
 }
 
 /**
  * Measured on one RTX 5070 Ti (ultrafast-mode/README.md): the fast solver makes 605 steps/s on 0.4 million cells and 89
- * on 3.2 million, ofgpu-vof 5.8 and 0.7. The step of a run is guessed: the liquid is taken to move at half of
+ * on 3.2 million; ofgpu-vof's speeds are in tankSpeed.ts. The step of a run is guessed: the liquid is taken to move at half of
  * sqrt(g x level), and the steps are held as each program holds them (Courant number 2 and a fortieth of the shortest
  * period; 0.4 and the longest step the case allows). Boiling made a step 31 % longer in the one tank measured
  * (THEORY.md 17.6: hydrogen, 393 thousand cells, walls 2.8 K above boiling); near boiling it costs nothing that shows.
@@ -570,8 +581,25 @@ export function tankCost(f: TankForm): TankCost {
   const u = 0.5 * Math.sqrt(G * Math.max(f.level ?? tankExtent(f)[2] / 2, 1e-3))
   const shortest = f.motion ? Math.min(Infinity, ...TANK_MOVES.flatMap((m) => f.motion!.moves[m].map((q) => q.period))) : Infinity
   const fastSteps = f.endTime / Math.min((2 * h) / u, shortest / 40)
+  const accurate = (load: number) => TANK_SPEED.round + slowSteps * tankStepTime(cells, f.evaporation !== null, f.pressureSolver?.preconditioner ?? 'DIC', load)
   const slowSteps = f.endTime / Math.min((0.4 * h) / u, f.accurateStep ?? Infinity)
-  return { cells, fast: 0.5 + fastSteps * (3e-4 + cells / 2.7e8) * (f.evaporation?.boiling ? 1.31 : 1), accurate: 2 + slowSteps * (0.033 + cells / 2.6e6) }
+  return { cells, fast: 0.5 + fastSteps * (3e-4 + cells / 2.7e8) * (f.evaporation?.boiling ? 1.31 : 1), accurate: { quiet: accurate(0), busy: accurate(TANK_BUSY) } }
+}
+
+/** Seconds in the unit a person would take: "28초", "12분". */
+export function tankTime(seconds: number, locale: Locale): string {
+  const [v, unit] = tankTimeUnit(seconds, locale)
+  return `${v}${locale === 'ko' ? '' : ' '}${unit}`
+}
+function tankTimeUnit(seconds: number, locale: Locale): [string, string] {
+  const [v, ko, en] = seconds < 90 ? [seconds, '초', 's'] : seconds < 5400 ? [seconds / 60, '분', 'min'] : seconds < 172800 ? [seconds / 3600, '시간', 'h'] : [seconds / 86400, '일', 'days']
+  return [v < 1 ? '<1' : v < 10 ? String(Number(v.toPrecision(2))) : String(Math.round(v)), locale === 'ko' ? ko : en]
+}
+/** "12~40분", "50초~3분". */
+export function tankTimeRange(c: { quiet: number; busy: number }, locale: Locale): string {
+  const [a, b] = [tankTimeUnit(c.quiet, locale), tankTimeUnit(c.busy, locale)]
+  if (a[1] !== b[1]) return `${tankTime(c.quiet, locale)}~${tankTime(c.busy, locale)}`
+  return a[0] === b[0] ? tankTime(c.busy, locale) : `${a[0]}~${b[0]}${locale === 'ko' ? '' : ' '}${b[1]}`
 }
 
 /** The longest step to allow ofgpu-vof on this mesh: half of what a long wave needs to cross a cell. */
@@ -672,7 +700,7 @@ export function readTankForm(source: unknown, table: TankSaturated | null = null
     flat, shape, size: box, axis: 'along', radius: Math.min(box[1], box[2]) / 2, length: box[0], headDepth: 0,
     baffles: [], top: 'closed', level: null, cells: ship(cells), liquid, gas,
     sigma: isNum(vof.sigma) ? vof.sigma : 0,
-    fluid: null, evaporation: null, closed: null, buoyancy: false, beta: null, wall: { kind: 'unstated' }, motion: null, loads: null, points: [], endTime: 1,
+    fluid: null, evaporation: null, closed: null, buoyancy: false, beta: null, wall: { kind: 'unstated' }, motion: null, loads: null, points: [], endTime: 1, pressureSolver: readTankPressure(json),
     accurateStep: isNum(obj(json.run).maxDeltaT) ? (obj(json.run).maxDeltaT as number) : null,
   }
   if (t && shape !== 'box') {
@@ -1032,6 +1060,8 @@ export function tankEdits(json: unknown, form: TankForm, table: TankSaturated | 
   const before = written(r, was, 'before')
   const after = written(f, names, was ? 'after' : 'anew')
   difference(before, after, [], out)
+  const solver = tankPressureRule(json)
+  if (solver !== null && r.pressureSolver && f.pressureSolver && f.pressureSolver.preconditioner !== r.pressureSolver.preconditioner) out.push({ path: ['numerics', 'solvers', solver, 'preconditioner'], value: f.pressureSolver.preconditioner })
   // An array the file does not have is written whole: there is no second phase to set before there is a first.
   const inPhases = (e: TankEdit) => e.path[0] === 'vof' && e.path[1] === 'phases'
   if (obj(source.vof).phases === undefined && out.some(inPhases)) out = [...out.filter((e) => !inPhases(e)), { path: ['vof', 'phases'], value: clean(obj(after.vof).phases) }]
@@ -1056,7 +1086,7 @@ export function newTankForm(): TankForm {
     name: 'tank', flat: false, shape: 'box', size: [2, 1, 1], axis: 'along', radius: 0.5, length: 1, headDepth: 0.25, baffles: [], top: 'open', level: 0.5, cells: [80, 40, 40],
     liquid: { ...q.liquid }, gas: { ...q.gas }, sigma: q.sigma, fluid: null, evaporation: null, closed: null, buoyancy: false, beta: null, wall: { kind: 'insulated' },
     motion: { pivot: [0, 0, 0], ramp: 2, table: null, moves: { ...noMoves(), roll: [{ amplitude: 3, period: 2, phase: 0 }] } },
-    loads: { about: null, patches: null }, points: [], endTime: 10, accurateStep: null,
+    loads: { about: null, patches: null }, points: [], endTime: 10, accurateStep: null, pressureSolver: newTankPressure(),
   }
   return { ...withTankEvaporation(f, true), accurateStep: tankAccurateStep(f) }
 }
@@ -1087,7 +1117,7 @@ export function newTankCase(form: TankForm, schemaPath = '../docs/schema/case-1.
       laplacian: { snGrad: 'uncorrected', nonOrthogonalCorrectors: 0 },
       relaxation: { U: 1 },
       solvers: [
-        { match: 'p_rgh', solver: 'PCG', preconditioner: 'DIC', tolerance: 1e-8, relTol: 0.001, maxIter: 2000 },
+        { match: 'p_rgh', solver: 'PCG', preconditioner: tankTakesMg(f) ? (f.pressureSolver ?? newTankPressure()).preconditioner : 'DIC', ...TANK_PRESSURE },
         { match: 'U', solver: 'PBiCGStab', preconditioner: 'diagonal', tolerance: 1e-8, relTol: 0, maxIter: 200 },
         ...(f.evaporation ? [{ match: 'T', solver: 'PBiCGStab', preconditioner: 'diagonal', tolerance: 1e-10, relTol: 0, maxIter: 500 }] : []),
       ],
@@ -1199,6 +1229,13 @@ export function tankNotes(f: TankForm): TankNote[] {
     add('warning', 'resonance', `${ko} 주기 ${short(r.period)} s가 액체의 고유 주기 ${short(r.own)} s와 20 % 안으로 가깝습니다. 출렁임이 크게 자랄 수 있습니다.`, `The ${en} period, ${short(r.period)} s, is within 20 % of the liquid's own, ${short(r.own)} s: the sloshing can grow large.`)
   }
   if (f.motion?.table) add('info', 'table', '표로 준 움직임은 고유 주기와 견주지 않습니다.', "A motion from a table is not compared with the liquid's own period.")
+  const offer = tankPressureOffer(f)
+  if (offer === 'cartesianMG' && !tankNeedsFast(f)) {
+    const [now, then] = [tankCost(f).accurate, tankCost(withTankPreconditioner(f, offer)).accurate]
+    const [ko, en] = (['ko', 'en'] as const).map((l) => [now, then].map((c) => tankTimeRange(c, l)))
+    add('info', 'pressureFaster', `이 탱크는 칸막이 없는 상자라 압력을 더 빨리 푸는 방법(cartesianMG)을 쓸 수 있습니다. "정확하게"의 예상 시간: ${ko[0]} → ${ko[1]}. 답은 파일에 적힌 허용 오차 안에서 같고, 파일에서 한 단어만 바뀝니다.`, `This tank is a box without plates, so its pressure can be solved in a faster way (cartesianMG). The time told for "Accurate" goes from ${en[0]} to ${en[1]}, and the answer is the same to the tolerance in the file. One word of the file changes.`)
+  }
+  if (offer === 'DIC') add('warning', 'pressureUnfit', '파일에 적힌 압력 풀이 방법(cartesianMG)은 칸막이 없는 상자 탱크에만 맞습니다. 이 모양에서는 ofgpu-vof가 받지 않으니 DIC로 바꾸세요. "빠르게"는 이 값을 읽지 않습니다.', 'The way the file solves the pressure (cartesianMG) fits a box without plates alone. In this shape ofgpu-vof refuses it: change it to DIC. "Fast" does not read it.')
   if (tankNamedBar(f)) add('info', 'named', '이 파일은 유체를 이름과 압력으로 적었습니다(vof.fluid). 빠른 계산과 검증은 그대로 됩니다. 정확한 계산만 따로 하려면 숫자로 바꿔 써야 합니다.', 'This file states its fluid by name and pressure (vof.fluid). The fast run and the check take it as it is; the accurate program on its own needs the numbers written out.')
   if (f.baffles.length) add('info', 'platesPeriod', '고유 주기는 칸막이가 없는 탱크의 값입니다.', "The liquid's own period is that of the tank without its baffles.")
   if (gas) add('info', 'closed', '밀폐 탱크는 빠른 계산만 풉니다. 정확한 계산은 기체 압력이 일정하다고 보기 때문입니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program runs a closed tank: the accurate one holds the pressure of the gas. The check compares the fast program with itself on finer cells: a test of the cells, not a second opinion.')
@@ -1262,7 +1299,7 @@ export function tankSummary(f: TankForm): Record<string, unknown> {
     fillPercentOfVolume: filled === null ? null : Number(((100 * filled) / whole).toPrecision(4)), liquidMass_kg: filled === null ? null : Number((filled * f.liquid.rho).toPrecision(5)),
     cells: cost.cells, cellSize_m: tankCellSize(f).map((v) => Number(v.toPrecision(4))),
     ownPeriod_s: { along: own.along && Number(own.along.toPrecision(4)), across: own.across && Number(own.across.toPrecision(4)) },
-    estimatedWallTime_s: { fast: Number(cost.fast.toPrecision(2)), accurate: tankNeedsFast(f) ? null : Number(cost.accurate.toPrecision(2)), note: 'rough estimate, from speeds measured on an RTX 5070 Ti' },
+    estimatedWallTime_s: { fast: Number(cost.fast.toPrecision(2)), accurate: tankNeedsFast(f) ? null : { onAQuietCard: Number(cost.accurate.quiet.toPrecision(2)), onABusyCard: Number(cost.accurate.busy.toPrecision(2)) }, pressureSolver: f.pressureSolver?.preconditioner ?? null, note: 'rough estimates, from speeds measured on an RTX 5070 Ti; accurate: the two ends of a range, say both' },
     fluid: tankFluidOf(f) ?? 'custom', ...(f.fluid && tankFluidOf(f) === f.fluid.name ? { pressure_bar: barOf(f.fluid.pressure), boilingT_K: f.fluid.TSat, fluidByNameInCase: f.fluid.named, numbersNotOfTheTable: tankOwnNumbers(f) } : {}),
     gasPressure: f.closed ? { closed: true, start_bar: tankGasStart(f) && barOf(tankGasStart(f)!), vent_bar: f.closed.vent && barOf(f.closed.vent) } : 'held', buoyancy: f.buoyancy, wallBoiling: f.evaporation?.boiling ? { computed: true, liquidMayBeAboveBoiling_K: f.evaporation.bulkSuperheat ?? BULK_SUPERHEAT } : { computed: false, cannotBecause: tankBoilingBar(f) }, onlyFastSolver: tankAccurateBar(f),
     loads: f.loads ? { computed: true, momentsAbout_m: f.loads.about ?? f.motion?.pivot ?? [0, 0, tidy(tankExtent(f)[2] / 2)] } : { computed: false }, pressurePoints: f.points,

@@ -422,6 +422,12 @@ describe('models and drivers <-> the solver\'s registries', () => {
     expect(BINARIES.filter((b) => b.defaultField).map((b) => [b.name, b.defaultField])).toEqual([['ofgpu-compressible', 'Mach']])
   })
 
+  it('GUI-09 cartesianMG is offered, for the driver that builds it', () => {
+    expect(PICK_LISTS.preconditioners).toContain('cartesianMG')
+    const takes = BINARIES.filter((b) => b.kind === 'solver' && !b.root && /p_rgh: cartesianMG as/.test(bin(path.basename(b.source)))).map((b) => `${b.name} p_rgh`)
+    expect(BINARIES.filter((b) => b.cartesianMG).map((b) => `${b.name} ${b.cartesianMG}`)).toEqual(takes)
+  })
+
   it('G8 GAMG is offered, for the drivers whose pressure solve takes it', () => {
     expect(PICK_LISTS.linearSolvers).toContain('GAMG')
     expect(PICK_LISTS.preconditioners).toContain('GAMG')

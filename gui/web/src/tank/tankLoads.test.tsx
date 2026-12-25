@@ -1,13 +1,13 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
 // GUI-08: the force on the tank and the pressure points in the form, the drawing and the results.
-import { newTankForm, newTankPoint, withTankShape, type TankForm, type TankLoads, type TankPressure, type TankResult, type TankResultsReply } from '@cfd/shared'
+import { newTankForm, newTankPoint, tankNotes, withTankShape, type TankForm, type TankLoads, type TankPressure, type TankResult, type TankResultsReply } from '@cfd/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { tx, type UiKey } from '../i18n/extra'
 import type { Translate } from '../app/hooks'
 import { TankDrawing } from './TankDrawing'
-import { TankFormView } from './TankFormView'
+import { FasterCard, TankFormView } from './TankFormView'
 import { range, ticks } from './TankPlot'
 import { TankResultsView } from './TankResultsView'
 
@@ -57,6 +57,17 @@ describe('the form', () => {
     const two = renderToStaticMarkup(<TankDrawing form={{ ...f, points: [{ name: 'P1', at: [0, 0.5, 0] }, { name: 'P2', at: [0, -0.5, 0] }] }} t={ko} />)
     expect(two).toContain('>P1, P2<')
     expect([two.match(/>P1</g)?.length, two.match(/>P2</g)?.length]).toEqual([1, 1])
+  })
+})
+
+describe('GUI-09: the faster way to solve the pressure', () => {
+  const card = (f: TankForm, t = ko) => renderToStaticMarkup(<FasterCard notes={tankNotes(f)} t={t} disabled={false} onPress={() => {}} />)
+  const f = { ...newTankForm(), pressureSolver: { preconditioner: 'DIC', own: true } }
+  it('is offered for a box with DIC with what it gains, in both languages, and for no other tank', () => {
+    expect(text(card(f))).toMatch(/예상 시간: .+ → .+더 빠르게 바꾸기/)
+    expect(text(card(f, en))).toMatch(/goes from .+ to .+Make it faster/)
+    expect(text(card(f, en))).not.toMatch(plain)
+    for (const g of [newTankForm(), withTankShape(f, { shape: 'sphere' })]) expect(card(g)).toBe('')
   })
 })
 

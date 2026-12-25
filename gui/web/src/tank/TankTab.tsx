@@ -3,7 +3,7 @@
 // The tank tab (GUI-02): set a tank up, run it fast or accurately, check one
 // against the other, and see what came out. The server reads and writes the case
 // file and the tables; the runs are the run manager's, as the assistant's are.
-import { newTankForm, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankSaturated, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
+import { newTankForm, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MG, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { basename, useLocale, useNow, useT, type Translate } from '../app/hooks'
 import { tankRunLabel } from '../app/runName'
@@ -17,7 +17,7 @@ import { useUiStore } from '../state/uiStore'
 import { Num, Row } from './fields'
 import { TankDrawing } from './TankDrawing'
 import { latest } from './tankFluids'
-import { estimateText, TankFormView, wallTime, type TankFluids } from './TankFormView'
+import { estimateText, FasterCard, TankFormView, wallTime, type TankFluids } from './TankFormView'
 import { TankResultsView, TankVerifyView } from './TankResultsView'
 import { showTank } from './tankView'
 import { TANK_BINARIES, tankProgress, tankRunArgs, type TankAction } from './tankRun'
@@ -79,7 +79,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
   const [frames, setFrames] = useState(30)
   const [boilingSet, setBoilingSet] = useState(false)
   const change = (next: TankForm) => {
-    const kept = form ? withBoilingDefault(form, next, !path) : next
+    const kept = withTankPressure(path ? (reply?.form ?? null) : null, form ? withBoilingDefault(form, next, !path) : next)
     if (kept.evaporation?.boiling !== form?.evaporation?.boiling) setBoilingSet(kept.evaporation?.boiling === true && !next.evaporation?.boiling)
     setForm(kept)
   }
@@ -186,15 +186,15 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
   const sessionId = useSessionStore((s) => s.currentSessionId)
 
   /** Write the form; the path it is in, or null when it could not be written. */
-  const save = async (): Promise<TankSaveReply | string | null> => {
-    if (!form) return null
-    if (path && !dirty) return path
-    const target = path || `cases/${form.name.trim().replace(/[^\p{L}\p{N}_-]+/gu, '_') || 'tank'}.jsonc`
+  const save = async (now: TankForm | null = form): Promise<TankSaveReply | string | null> => {
+    if (!now) return null
+    if (path && !dirty && now === form) return path
+    const target = path || `cases/${now.name.trim().replace(/[^\p{L}\p{N}_-]+/gu, '_') || 'tank'}.jsonc`
     setBusy(true)
     try {
-      const r = await api.tankSave({ path: target, form, baseHash: reply?.hash ?? null, create: !path })
+      const r = await api.tankSave({ path: target, form: now, baseHash: reply?.hash ?? null, create: !path })
       setReply(r)
-      setForm(r.form ?? form)
+      setForm(r.form ?? now)
       setSaved(r)
       setError(null)
       return r
@@ -213,6 +213,13 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
     useUiStore.getState().openTankTab(at)
     useUiStore.getState().closeTab('tank:')
     useUiStore.getState().activateTab(`tank:${at}`)
+  }
+  /** One press: into the file at once, or among changes that are not saved yet. */
+  const faster = () => {
+    if (!form) return
+    const next = withTankPreconditioner(form, TANK_MG)
+    if (path && !dirty) void save(next)
+    else setForm(next)
   }
   const start = async (action: TankAction) => {
     const r = await save()
@@ -288,13 +295,18 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
             <aside className="tank-aside">
               <TankDrawing form={form} t={t} />
               <div className="tank-notes" data-testid="tank-notes">
-                {notes.map((n) => (
+                {notes.filter((n) => n.code !== 'pressureFaster').map((n) => (
                   <div key={n.code + n.en} className={`notice-card ${n.level === 'info' ? 'info' : n.level}`} data-code={n.code}>
                     <Icon name={n.level === 'info' ? 'info' : 'warning'} size={14} />
                     <span className="grow">{tankNoteText(n, locale)}</span>
                     {n.code === 'named' && form.fluid ? (
                       <button className="btn btn-sm" data-testid="tank-write-numbers" onClick={() => setForm({ ...form, fluid: { ...form.fluid!, named: false } })}>
                         {t('tank.writeNumbers')}
+                      </button>
+                    ) : null}
+                    {n.code === 'pressureUnfit' ? (
+                      <button className="btn btn-sm" data-testid="tank-pressure-dic" onClick={() => setForm(withTankPreconditioner(form, 'DIC'))}>
+                        {t('tank.pressureDic')}
                       </button>
                     ) : null}
                     {n.code === 'plateDivides' ? (
@@ -321,6 +333,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
                 {button('accurate', 'play', t('tank.accurate'), t('tank.accurateHint'), bar ? t(({ shape: 'tank.noShape', sealed: 'tank.noSealed', closed: 'tank.noClosed', buoyancy: 'tank.noBuoyancy', walls: 'tank.noWalls' } as const)[bar]) : byName ? t('tank.needNumbers') : hasAccurate ? null : t('tank.notBuilt', { name: 'ofgpu-vof' }))}
                 {button('verify', 'validate', t('tank.check'), t(bar ? 'tank.checkFineHint' : 'tank.checkHint'), !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : !bar && !hasAccurate ? t('tank.notBuilt', { name: 'ofgpu-vof' }) : null)}
               </div>
+              <FasterCard notes={notes} t={t} disabled={busy || going.length > 0} onPress={faster} />
               <p className="tank-hint">{t('tank.estimate')}: {estimateText(form, t)}. {t('tank.estimateNote')}</p>
               {path && dirty ? <p className="tank-hint">{t('tank.unsaved')}</p> : null}
               {saved && !dirty && saved.hash === reply?.hash ? (

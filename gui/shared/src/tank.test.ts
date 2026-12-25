@@ -79,8 +79,8 @@ describe('the tank form: fluids and times', () => {
   it('the estimated times are those measured, within a factor of two', () => {
     // cases/sloshingTank.jsonc: 25 s in ofgpu-vof for 3 s of motion.
     const f = round({ flat: true, size: [0.02, 1, 0.8], level: 0.5, cells: [1, 50, 40], endTime: 3, accurateStep: 0.004 })
-    expect(tankCost(f).accurate / 25).toBeGreaterThan(0.5)
-    expect(tankCost(f).accurate / 25).toBeLessThan(2)
+    const { quiet, busy } = tankCost({ ...f, evaporation: null, pressureSolver: { preconditioner: 'DIC', own: true } }).accurate
+    expect([quiet < 2 * 25, busy > 25 / 2]).toEqual([true, true])
     expect(tankCost(f).fast).toBeLessThan(2)
   })
 })
