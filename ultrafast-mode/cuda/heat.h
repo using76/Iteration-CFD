@@ -11,6 +11,7 @@
 // (J. Comput. Phys. 23 (1977) 276).
 // No GPL-licensed source was consulted.
 #pragma once
+#include "gas.h"
 #include "transport.h"
 
 // ---- the law of the layer (THEORY.md 9.2) --------------------------------
@@ -124,7 +125,7 @@ FN float layerShare(const Column &c, int ph, int id, float r, float dt, float &A
     if (!(c.V > 0.f) || !(c.S > 0.f)) return 0.f;
     const float L = c.V / (c.S * k);
     // A film too thin to hold its heat for a step gives a quarter of it.
-    return fminf(G.kd[ph] * dt * (A * G.ctl->exchange) / (layerDistance(L, G.kd[ph], r) * c.V), 0.25f);
+    return fminf(kdOf(ph) * dt * (A * G.ctl->exchange) / (layerDistance(L, kdOf(ph), r) * c.V), 0.25f);
 }
 
 // Mean of the layer's profile over the depth L, of the value far below.
@@ -144,7 +145,7 @@ FN float carried(const float *th, const float *a, int ph, int lo, int x, int n, 
     const int D = fwd ? lo : lo + sd, xd = fwd ? x : x + 1, o = fwd ? sd : -sd, e = fwd ? 1 : -1;
     if (xd < 0 || xd >= n) { // what comes in from outside
         const int side = 2 * d + (xd >= n);
-        return G.tbc[side] == 1 || G.tbc[side] == 3 ? G.tval[side][ph] : th[fwd ? lo + sd : lo];
+        return G.tbc[side] == 1 || G.tbc[side] == 3 ? wallT(ph, G.tval[side][ph]) : th[fwd ? lo + sd : lo];
     }
     const float t = th[D], v = share(ph, a[D]) * capAt(D);
     const float co = v > 0.f ? fminf(1.f, fabsf(f) / v) : 1.f;
@@ -153,8 +154,8 @@ FN float carried(const float *th, const float *a, int ph, int lo, int x, int n, 
     const bool u = shareIn(ph, a, D - o) > MIXED_EPS, w = shareIn(ph, a, D + o) > MIXED_EPS;
     float s; // half the slope towards the face
     if (u && w) s = 0.5f * limited(t - th[D - o], th[D + o] - t);
-    else if (w) s = minmod(th[D + o] - t, t);  // the surface is behind: 0 there
-    else if (u) s = minmod(t - th[D - o], -t); // the surface is ahead
+    else if (w) s = minmod(th[D + o] - t, aboveSurface(ph, t)); // the surface is behind: saturation there
+    else if (u) s = minmod(t - th[D - o], -aboveSurface(ph, t)); // the surface is ahead
     else s = 0.f;
     return t + (1.f - co) * s;
 }
@@ -168,17 +169,18 @@ FN void bookOut(int ph, double q) {
 // the two faces, v1 its share after it, dil what the sweep's dilatation gave
 // it, at the temperature t0 of the substep's start: over the sweeps the
 // dilatations add up to nothing, and so does their heat. Conduction along d
-// over the substep goes with it: it reads the same line of cells.
+// over the substep goes with it: it reads the same line of cells. `made` is the
+// vapour the surface puts here, which comes at saturation (THEORY.md 14.2).
 FN float sweptHeat(const float *th, const float *a, int ph, int id, int x, int n, int sd, int d, float fl, float fh, float v1,
-                   float dil, float t0) {
+                   float dil, float t0, float made = 0.f) {
     const float t = th[id];
     if (!(v1 > 1e-9f)) return t;
     // Most cells lie in liquid or gas of one temperature.
-    if (x > 1 && x < n - 2 && t0 == t && th[id - sd] == t && th[id + sd] == t && th[id - 2 * sd] == t && th[id + 2 * sd] == t) return t;
+    if ((!CLOSED || made == 0.f) && x > 1 && x < n - 2 && t0 == t && th[id - sd] == t && th[id + sd] == t && th[id - 2 * sd] == t && th[id + 2 * sd] == t) return t;
     const float v0 = share(ph, a[id]);
-    float lo = fminf(t, 0.f), hi = fmaxf(t, 0.f), r = 0.f, wall = 0.f;
+    float lo = fminf(t, surfaceT(ph)), hi = fmaxf(t, surfaceT(ph)), r = 0.f, wall = 0.f;
     auto seen = [&](float q) { lo = fminf(lo, q); hi = fmaxf(hi, q); };
-    const float g = G.kd[ph] * G.ctl->lam * G.rh[d] * G.rh[d];
+    const float g = kdOf(ph) * G.ctl->lam * G.rh[d] * G.rh[d];
     float gain[2] = {0.f, 0.f};
     for (int m = 0; m < 2; m++) {
         const int side = 2 * d + m;
@@ -191,7 +193,7 @@ FN float sweptHeat(const float *th, const float *a, int ph, int id, int x, int n
                 gain[m] = g * b * (th[q] - t);
             }
         } else if (G.tbc[side] == 1 || G.tbc[side] == 2) {
-            const float w = v0 * (G.tbc[side] == 1 ? 2.f * g * (G.tval[side][ph] - t) : G.ctl->lam * G.rh[d] * G.tval[side][ph]);
+            const float w = v0 * (G.tbc[side] == 1 ? 2.f * g * (wallT(ph, G.tval[side][ph]) - t) : G.ctl->lam * G.rh[d] * wallFlux(ph, G.tval[side][ph]));
             bookOut(ph, -(double)w);
             wall += w;
         }
@@ -199,6 +201,7 @@ FN float sweptHeat(const float *th, const float *a, int ph, int id, int x, int n
     if (fh != 0.f) { const float q = carried(th, a, ph, id, x, n, sd, d, fh); seen(q); r = fh * (q - t); }
     if (fl != 0.f) { const float q = carried(th, a, ph, id - sd, x - 1, n, sd, d, fl); seen(q); r -= fl * (q - t); }
     if (dil != 0.f) { seen(t0); r -= dil * (t0 - t); }
+    if constexpr (CLOSED) r += made * aboveSurface(ph, t);
     // Outside the range of what met only in a cell nearly empty.
     return fminf(fmaxf(t + ((gain[0] + gain[1]) - r) / v1, lo), hi) + wall / v1;
 }

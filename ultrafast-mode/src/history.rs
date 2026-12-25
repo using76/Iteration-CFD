@@ -28,6 +28,19 @@ pub const HEADER: &str = "t,tx,ty,tz,rx,ry,rz,geffx,geffy,geffz,liquidVolume,cx,
 /// area at rest, m/s, dT the mean superheat of the liquid.
 pub const HEAT_HEADER: &str = ",liquidMassRate,evaporatedMass,liquidHeat,vapourHeat,interfaceAreaLinks,meanHTC,borPerDay,meanLayerAge,energyLoss,breakingLoss,renewalVelocity";
 
+/// What a case with `vof.gasSpace` adds after them (THEORY.md 14): the gas's
+/// pressure, Pa; saturation at it, K; the gas's mass, kg, and mean temperature,
+/// K; the liquid's, K; what the vent let out, kg since the start and kg/s; and
+/// the liquid whose latent heat is paid but which has not left the volume yet
+/// (below 0: vapour that has not come into it), kg. Without that last one the
+/// energy of the tank does not add up from the file.
+pub const GAS_HEADER: &str = ",p0,TSat,gasMass,gasTemperature,liquidTemperature,ventedMass,ventRate,owedMass";
+pub fn gas_columns(case: &Case, r: &Row) -> Option<[f64; 8]> {
+    case.gas.as_ref()?;
+    let cell: f64 = case.spacing().iter().product();
+    Some([r.v[45], r.v[46], r.v[47] * cell, r.v[48], r.v[46] + r.v[30], r.v[49] * cell, r.v[50] * cell, r.v[32] * cell * case.rho[0]])
+}
+
 /// The figures of phase change in a row, SI: rates over the step, masses since
 /// the start.
 #[derive(Debug, Clone, Copy, Default)]
@@ -134,14 +147,18 @@ pub fn wetted_wall(case: &Case, r: &Row) -> Option<f64> {
 pub struct History(std::io::BufWriter<std::fs::File>);
 
 impl History {
-    pub fn create(dir: &Path, heat: bool, tank: bool) -> Result<Self> {
+    pub fn create(dir: &Path, case: &Case) -> Result<Self> {
         let p = dir.join("tankHistory.csv");
         let f = std::fs::File::create(&p).map_err(|e| Error(format!("{}: {e}", p.display())))?;
         let mut w = std::io::BufWriter::new(f);
-        writeln!(w, "{HEADER}{}{}", if heat { HEAT_HEADER } else { "" }, if tank { TANK_HEADER } else { "" }).map_err(|e| Error(e.to_string()))?;
+        let on = |yes: bool, h: &'static str| if yes { h } else { "" };
+        let (heat, gas, tank) = (on(case.heat.is_some(), HEAT_HEADER), on(case.gas.is_some(), GAS_HEADER), on(case.tank.is_some(), TANK_HEADER));
+        writeln!(w, "{HEADER}{heat}{gas}{tank}").map_err(|e| Error(e.to_string()))?;
         Ok(Self(w))
     }
-    pub fn row(&mut self, v: &[f64; 15], heat: Option<HeatRow>, wetted: Option<f64>) -> Result<()> {
+    /// `liquid0` is the volume the run started with, m3.
+    pub fn row(&mut self, case: &Case, r: &Row, liquid0: f64) -> Result<()> {
+        let (v, heat, wetted) = (columns(case, r), heat_columns(case, r, liquid0), wetted_wall(case, r));
         let mut line = format!("{}", v[0]);
         for x in &v[1..] {
             line.push_str(&format!(",{x:e}"));
@@ -153,6 +170,9 @@ impl History {
                 ",{:e},{:e},{:e},{:e},{:e},{htc},{:e},{:e},{:e},{:e},{k}",
                 q.liquid_mass_rate, q.evaporated, q.liquid_heat, q.vapour_heat, q.area, q.bor, q.age, q.loss, q.breaking
             ));
+        }
+        for x in gas_columns(case, r).iter().flatten() {
+            line.push_str(&format!(",{x:e}"));
         }
         if let Some(a) = wetted {
             line.push_str(&format!(",{a:e}"));

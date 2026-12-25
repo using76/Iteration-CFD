@@ -205,7 +205,7 @@ fn the_papers_own_values() {
     // parahydrogen has, and R more where the molecules turn freely.
     let r = |f: Fluid| 8.3145 / f.molar_mass();
     for (f, t, cp) in [(Nitrogen, 300.0, 3.5), (Parahydrogen, 21.0, 2.5), (Oxygen, 200.0, 3.5)] {
-        let v = f.vapour(101325.0, t).unwrap();
+        let v = f.gas(t, 1e-6); // thin enough to be an ideal gas
         g.below(&format!("{} ideal cp over R at {t} K from {cp}, %", f.name()), 100.0 * (v.cp / r(f) / cp - 1.0).abs(), 0.5);
     }
     // The vapour is that of saturation where the two meet.
@@ -213,6 +213,7 @@ fn the_papers_own_values() {
         let s = f.at_temperature(f.temperatures().0).unwrap();
         let v = f.vapour(s.p, s.t).unwrap();
         g.below(&format!("{} vapour's density at saturation, relative", f.name()), (v.rho / s.vapour.rho - 1.0).abs(), 1e-9);
+        g.below(&format!("{} vapour's cp at saturation, relative", f.name()), (v.cp / s.vapour.cp - 1.0).abs(), 1e-7);
     }
     g.judge(&[]);
 }

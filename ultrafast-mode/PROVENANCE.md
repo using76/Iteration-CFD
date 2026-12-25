@@ -25,6 +25,7 @@ formulas.
 | `src/abi.rs` | original | the host's side of `cuda/common.h` |
 | `src/case.rs` | carried over, format | this repository's JSONC case format (`docs/schema/case-1.json`); the rules for patches and refusals as in `rust/src/io/case_json.rs`, written anew for the keys used here |
 | `src/compare.rs` | original | the differences of two histories, THEORY.md 11 |
+| `src/gas.rs`, `cuda/gas.h` | original | THEORY.md 14: a closed tank's gas from the equations of `src/saturation.rs`; Clausius and Clapeyron's relation as textbook knowledge |
 | `src/gpu.rs` | original | the CUDA driver API |
 | `src/history.rs` | carried over | the columns of `ofgpu-vof -tankHistory` (`rust/src/bin/vof.rs`, `rust/SPEC-LIT.md` 20.14 and 20.16) |
 | `src/lib.rs` | original | |
@@ -37,12 +38,13 @@ formulas.
 | `src/solver.rs` | original | THEORY.md 5.2, 6, 8 and 9 |
 | `src/tank.rs` | original, literature | THEORY.md 12: the shapes and their shares by Gauss's quadrature; open shares after Hirt and Sicilian 1985 and Johansen and Colella 1998, as known methods, the papers not opened; the small-cell rule designed here; the first mode by inverse iteration with conjugate gradients and Jacobi's rotations, textbook methods |
 | `src/saturation.rs` | literature, original | THEORY.md 13.3: published equations of state, transport equations and surface tensions, each named with its paper, table and range at the head of the file, coefficients typed from the papers opened, two of them corrected by the same papers' tables; the solution for saturation and three fits of surface tension are this file's own. No code or data of CoolProp or REFPROP |
-| `cases/nitrogenTank.jsonc` | original | |
+| `cases/nitrogenTank.jsonc`, `cases/sealedNitrogenTank.jsonc` | original | |
 | `src/verify.rs` | original, literature | THEORY.md 11; the options and lines of `ofgpu-vof` (`rust/src/bin/vof.rs`); FNV-1a, the hash of Fowler, Noll and Vo, from its published definition; `signal` of the C standard |
-| `build.rs` | carried over | the pattern of `rust/build.rs`; `cuda/uf.cu` is compiled twice, for a box and for a tank with a shape |
+| `build.rs` | carried over | the pattern of `rust/build.rs`; `cuda/uf.cu` is compiled four times, for a box and for a tank with a shape, each open or closed |
 | `tests/common/mod.rs`, `tests/compare.rs`, `tests/exact.rs`, `tests/plane.rs`, `tests/pressure.rs`, `tests/reader.rs`, `tests/speed.rs` | original | |
 | `tests/heat.rs` | original | exact solutions of THEORY.md 9, among them a strained layer followed on a linear standing wave (W3, 9.7); the tank and nitrogen's values of `rust/tests/vof_interface_heat.rs` (E6, E8) |
 | `tests/breaking.rs` | original, literature | tanks after the experiments of Moran et al. 1994, Lacapere et al. 2007 and Arndt 2011, with the figures that Arndt's thesis tabulates (THEORY.md 9.4); the first two were not read |
+| `tests/closed.rs` | original | balances of mass and energy worked out in the test; the half space under a surface whose temperature is a ramp or a sine, textbook solutions of conduction |
 | `tests/flow.rs` | literature | Lamb, *Hydrodynamics*, art. 231 (two layers); Landau and Lifshitz, *Fluid Mechanics*, sections 24 and 25 (the damping) |
 | `tests/sealed.rs` | original | tanks at rest drawn at random, and moving tanks of cryogenic liquids |
 | `tests/tank.rs` | original, literature | closed forms of volumes and surfaces; the zeros of J1' and the mechanical analogy of a cylinder as in Ibrahim, *Liquid Sloshing Dynamics*, 2005; the first modes of a lying cylinder and a sphere half full as known from McIver 1989, the paper not opened, each found again by the eigenproblem of THEORY.md 12.4; the plate's frequency solved here, not taken from Evans and McIver 1987 |

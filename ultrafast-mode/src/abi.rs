@@ -27,7 +27,7 @@ pub trait Pod: Copy {
     }
 }
 macro_rules! pod { ($($t:ty),*) => { $(impl Pod for $t {})* } }
-pod!(u8, u16, i32, i64, u64, f32, f64, Level, Motion, Ctl, Row, Globals, Wall);
+pod!(u8, u16, i32, i64, u64, f32, f64, Level, Motion, Gas, Ctl, Row, Globals, Wall);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -56,6 +56,34 @@ pub struct Motion {
     pub period: [[f64; MAX_HARMONICS]; 6],
     pub phase: [[f64; MAX_HARMONICS]; 6],
     pub table: Ptr,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Gas {
+    pub p: f64,
+    pub rho: f64,
+    pub mass: f64,
+    pub energy: f64,
+    pub t: f64,
+    pub t_sat: f64,
+    pub enthalpy: f64,
+    pub mean: f64,
+    pub side: f64,
+    pub exact: [f64; 2],
+    pub made: f64,
+    pub left: f64,
+    pub vented: f64,
+    pub vent: f64,
+    pub surf: [f32; 2],
+    pub moved: [f32; 2],
+    pub off: f32,
+    pub thin: f32,
+    pub kd: f32,
+    pub vol: [f32; 2],
+    pub flow: f32,
+    pub sink: f32,
+    pub pad: f32,
 }
 
 #[repr(C)]
@@ -135,13 +163,14 @@ pub struct Ctl {
     pub too_old: f32,
     pub b_break: f32,
     pub exchange: f32,
+    pub gas: Gas,
 }
 
 /// See `writeRow` in cuda/uf.cu for the columns.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Row {
-    pub v: [f64; 45],
+    pub v: [f64; 53],
 }
 
 #[repr(C)]
@@ -243,4 +272,21 @@ pub struct Globals {
     pub wval: [f32; 2],
     pub pad: [i32; 3],
     pub user: [i32; 3],
+    pub law: Ptr,
+    pub law_p0: f64,
+    pub law_dp: f64,
+    pub law_drho: f64,
+    pub p_low: f64,
+    pub p_high: f64,
+    pub t_start: f64,
+    pub latent: f64,
+    pub rho_l: f64,
+    pub rho_g: f64,
+    pub cp_g: f64,
+    pub cv_g: f64,
+    pub space: f64,
+    pub lap: f64,
+    pub src: Ptr,
+    pub made: Ptr,
+    pub gas_age: [Ptr; 2],
 }

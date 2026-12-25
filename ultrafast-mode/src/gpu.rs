@@ -20,6 +20,9 @@ use crate::{Error, Result};
 pub static CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uf.cubin"));
 /// The same kernels for a tank that is not its box.
 pub static CUBIN_TANK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uf_tank.cubin"));
+/// Both for a closed tank.
+pub static CUBIN_CLOSED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uf_closed.cubin"));
+pub static CUBIN_TANK_CLOSED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uf_tank_closed.cubin"));
 
 pub(crate) fn ok(r: sys::CUresult, what: &str) -> Result<()> {
     if r == sys::CUresult::CUDA_SUCCESS {
@@ -41,12 +44,18 @@ unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
 impl Gpu {
-    /// `shaped`: the kernels for a tank that is not its box.
-    pub fn new(shaped: bool) -> Result<Self> {
+    /// `shaped`: the kernels for a tank that is not its box; `closed`: for one
+    /// whose gas has a pressure of its own.
+    pub fn new(shaped: bool, closed: bool) -> Result<Self> {
         let ctx = CudaContext::new(0).map_err(|e| Error(format!("no CUDA device: {e:?}")))?;
         let mut stream = std::ptr::null_mut();
         let mut module = std::ptr::null_mut();
-        let kernels = if shaped { CUBIN_TANK } else { CUBIN };
+        let kernels = match (shaped, closed) {
+            (false, false) => CUBIN,
+            (true, false) => CUBIN_TANK,
+            (false, true) => CUBIN_CLOSED,
+            (true, true) => CUBIN_TANK_CLOSED,
+        };
         // SAFETY: plain driver calls on out-parameters that outlive them.
         unsafe {
             ok(sys::cuStreamCreate(&mut stream, 0), "cuStreamCreate")?;

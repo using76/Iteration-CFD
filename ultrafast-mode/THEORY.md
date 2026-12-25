@@ -681,7 +681,7 @@ above saturation is about their limit.
 
 ### 9.6 What is left out
 
-- **The vapour's volume.** Vapour is not put into the flow. The largest speed
+- **The vapour's volume**, without `vof.gasSpace` (14). Vapour is not put into the flow. The largest speed
   this neglects, `m''/rho_v`, is printed at the end. A sealed tank is thus held
   at constant pressure with its vapour drawn off: no pressure rise.
 - **Turbulence that is not of breaking.** A planar wave's measured `k`, a renewal
@@ -694,7 +694,7 @@ above saturation is about their limit.
   a loss and may count as breaking. A run in which liquid left says so.
 - **Kinetics.** `Tanasawa` and `Schrage` are refused by name: `ofgpu-vof` has
   them. For nitrogen at 1 atm their resistance is far below the layer's.
-- `T_sat` is one number: no change with pressure or depth.
+- `T_sat` is one number: no change with depth, nor with pressure but in a closed tank (14).
 
 ### 9.7 Measured
 
@@ -1310,8 +1310,8 @@ the ideal gas's part cancels. The saturation temperature is Newton's method on l
 Clapeyron's slope. No curve is fitted to saturation, so p, the densities and the latent heat agree
 with one another.
 
-`Fluid::vapour(p, T)` gives the vapour above saturation to 300 K: rho by the equation, cp of the
-ideal gas, mu and kappa of the dilute gas. The flow does not use it yet.
+`Fluid::vapour(p, T)` gives the vapour above saturation to 300 K: rho and cp by the equation,
+mu and kappa of the dilute gas. The flow does not use it; a closed tank's gas has its own law (14.1).
 
 ### 13.3 Sources
 
@@ -1377,3 +1377,113 @@ tension, and the vapour's viscosity hardly moves a tank.
 F6: the nitrogen (1 atm), parahydrogen (1 atm) and carbon dioxide (223 K) typed into the tests before
 there was a table differ from it by 4.4 % at most: kappa of the vapour, nitrogen +4.4 %, carbon dioxide
 +4.2 %; mu of liquid carbon dioxide -4.3 %; kappa of liquid hydrogen +2.8 %; every other by 1.7 % or less.
+
+## 14. A closed tank
+
+`vof.gasSpace` closes the tank: every side is a wall, and the gas has a pressure of its own that
+follows from its mass and heat. Without the key nothing of this is compiled into the kernels that
+run (`CLOSED_TANK`, `build.rs`), and the results are the same to the byte.
+
+### 14.1 The gas
+
+One density `rho = m/V` and one pressure for the whole gas space, `V` what the liquid leaves of the
+tank. An ideal gas with a constant `Z0` is not enough. Fixed at the lower pressure and followed along
+saturation it is off by 24 % for parahydrogen from 1 to 5 bar, 16 % for carbon dioxide from 5.2 to
+20 bar, 10, 8 and 8 % for nitrogen, methane and oxygen from 1 to 5 bar. So
+
+    p = A(rho) + S(rho) T,    u = cv T + E(rho),    dE/drho = A/rho^2
+
+with `A` and `S` from the fluid's equation (13.2): the straight line through saturation and through
+1.2 of its temperature, at 257 densities. `E` is not a choice, it follows from `p`. `cv` is one
+number, that of the saturated vapour at the start. The line is off by 0.07 to 0.31 % between its ends
+over the ranges above. A second table over `ln p`, 65 nodes, has `T_sat`, the latent heat and the
+enthalpy of the saturated vapour; read by cubics it is off by 5e-5 K at most.
+
+A case without `vof.fluid` states the pressure in `vof.gasSpace.pressure`. Its gas keeps the
+`p/(rho T)` of the vapour it states, and saturation follows Clausius and Clapeyron with one latent
+heat, from 0.8 to 1.2 of `TSat`.
+
+Once a step, in f64 on the device, with `dm` the mass that left the liquid's volume, `y` that volume
+and `Q` the heat that the gas's cells took up:
+
+    m += dm,    U += Q + dm h_v(p) - p y,    T = (U/m - E)/cv,    p = A + S T
+
+so mass and energy are kept by the books, not by a correction. The cells hold the gas's temperature
+less one number for all of it: compression warms all the gas alike, and a millionth of a kelvin a
+step would be lost in f32. The difference between the cells' mean and the books goes into that number
+and is printed (1.7e-2 J of some 2000 J in the example).
+
+A run stops by name when the pressure leaves the tables: below the triple point's or above that of
+0.9 Tc.
+
+### 14.2 The volume of the vapour
+
+    div u = (rho_l/rho - 1) y''' where vapour is made,    div u = -K in the gas
+
+`y'''` is the volume of liquid that evaporates there, per time and volume. It is put into the surface
+cell, or the next one outwards if that cell is mostly liquid. `K` is one number, over the cells more
+than half gas by their gas. It is the sum of the first over the volume of the second, both summed as
+integers, so the right-hand side adds up to 0 by construction; what rounding leaves is printed (8e-8
+of what the surface makes).
+
+What is owed (9.5) has given up its latent heat and is still in the volume, or the other way round
+when vapour condenses. It belongs to neither phase; the column `owedMass` has it. In the first
+step of a condensing case it is all of the heat, 5 % of what 10 s exchange.
+
+The liquid's volume carries one step's f32 rounding, some 1e-8 of it, which the next step mends. The
+liquid weighs some 45 to 175 times the gas, so against the gas's mass that is up to 2.1e-5. A tank
+held at constant pressure has the same rounding.
+
+### 14.3 The layer under a surface whose temperature moves
+
+What the layer lacks of heat goes as `E = dT sqrt(tau)`, `dT` from the surface to far below. It obeys
+`dE/dt = dT/(2 sqrt(tau)) - b E`, `b` the renewal of 9.4, so that
+
+    d tau/dt = 1 - 2 b tau - 2 tau (d dT/dt)/dT
+
+A step of the program does the last term first: `tau <- tau (dT_before/dT_after)^2`. `dT` is read
+where the layer has ended, two to twelve cells below the surface cell's column. The gas's layer has
+an age of its own, for its temperature moves by another amount.
+
+- A step at the start is exact.
+- A ramp from zero gives `tau = t/3` and `sqrt(3)/2` of the exact `2 k c sqrt(t/(pi a))`: 13.4 % low,
+  against 50 % low with the age alone.
+- A sine gives, by the law itself in its first half period, 0.73 of the exact amplitude and leads the
+  temperature by 22 degrees, not 45. The law has one number for the layer's past, and a sine needs more.
+- Where `dT` changes its sign a new layer begins, of age 0. What the old one lacked stays in the cells;
+  no heat is made or lost by the change.
+
+That last rule has a price where the cells are finer than the layer. There they still hold the old
+layer, which the new age of 0 then conducts far too fast: with cells of 0.4 mm the heat jumps to 13
+times the exact amplitude after each change of sign and stays more than 15 % above it for some 50
+steps of 1.25 ms.
+The mean over a period hides that (0.88 of the exact amplitude). With cells of 5 mm there is no
+jump. The heat stays conserved.
+
+### 14.4 Measured
+
+`tests/closed.rs`.
+
+| gate | bar | largest |
+|---|---|---|
+| P1 gas alone, heated through a wall, against the balance: nitrogen, parahydrogen, carbon dioxide | 0.5 % of p | 0.17 % |
+| P2 mass at the end over the gas's: at rest, violent, domed cylinder, condensing | 1e-6 | 2.7e-8, **4.3e-6, 1.3e-6**, 1.5e-7 |
+| P2 mass at any step | 1e-6 | **7.5e-6, 2.1e-5, 8.2e-6, 1.3e-5** |
+| P2 energy over the heat exchanged, with `owedMass` | 1 % | 0.09, 0.08, 0.17, 0.41 % |
+| P2 the same of the two phases alone | 1 % | 0.12, 0.08, 0.18, **5.0 %** |
+| P3 end state from 2 K (hydrogen 1 K) above and 2 K below saturation, five cases | 1 % of p | 0.011 % |
+| P5 ramp of 10 s, against the law's own -13.4 % | 1 % | 0.4 % |
+| P5 ramp against the exact heat, 5 and 0.4 mm | 2 % | **13.0, 13.2 %** |
+| P5 sine of 10 s, amplitude, 5 and 0.4 mm | 15 % | **25 %**, 12 % |
+| P5 the same, peak | 15 % | 5 %, **13 times the exact** |
+| P7 graph against `-noGraph` | the bits | the same |
+| P7 ten cases without the key against the build before | the bytes | the same |
+| P8 a step of 0.39 M cells over one with an open top | 5 % | **8 %** |
+
+The bold ones are missed. Of the 8 %, 3 are the closed box's own (5.5), without `gasSpace`.
+
+### 14.5 What is left out
+
+The flow keeps the gas's density of the start for its inertia. The liquid's density and heat capacity
+stay those of the start. The gas has one density: no layers of warm gas on cold. No vent and no
+buoyancy yet. `ofgpu-vof` holds the pressure constant, so `verify` compares such a case with `-fine` only.

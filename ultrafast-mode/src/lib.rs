@@ -11,6 +11,7 @@
 pub mod abi;
 pub mod case;
 pub mod compare;
+pub mod gas;
 pub mod gpu;
 pub mod history;
 pub mod motion;

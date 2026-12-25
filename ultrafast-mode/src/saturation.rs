@@ -93,6 +93,18 @@ pub struct Phase {
     pub kappa: f64,
 }
 
+/// A gas by its temperature and density.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Gas {
+    /// Pa.
+    pub p: f64,
+    /// dp/dT at constant density, Pa/K.
+    pub slope: f64,
+    /// J/(kg K).
+    pub cv: f64,
+    pub cp: f64,
+}
+
 /// Liquid and vapour in equilibrium. SI; the molar mass in kg/mol.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Saturated {
@@ -807,8 +819,8 @@ impl Fluid {
     }
 
     /// The vapour at a pressure and a temperature not below saturation: the
-    /// density of the equation, and the heat capacity, viscosity and thermal
-    /// conductivity of the dilute gas. To 300 K.
+    /// density and the heat capacity of the equation, and the viscosity and
+    /// thermal conductivity of the dilute gas. To 300 K.
     pub fn vapour(self, p: f64, t: f64) -> Result<Phase, String> {
         let cold = self.t_sat(p)?;
         if !(t >= cold * (1.0 - 1e-9) && t <= 300.0) {
@@ -816,7 +828,16 @@ impl Fluid {
         }
         let e = self.equation();
         let (mu, kappa) = self.transport(t, 0.0, 0.0);
-        Ok(Phase { rho: e.density(t, p, p / (e.r * t)), mu, cp: e.cp_ideal(t), kappa })
+        let rho = e.density(t, p, p / (e.r * t));
+        Ok(Phase { rho, mu, cp: e.state(t, rho).cp, kappa })
+    }
+
+    /// The gas of one phase at a temperature, K, and a density, kg/m3, below
+    /// that of its saturated vapour, where there is one.
+    pub fn gas(self, t: f64, rho: f64) -> Gas {
+        let e = self.equation();
+        let s = e.state(t, rho);
+        Gas { p: s.p, slope: rho * e.r * s.heating, cv: s.cv, cp: s.cp }
     }
 
     /// Viscosity, Pa s, and thermal conductivity, W/(m K), at a temperature

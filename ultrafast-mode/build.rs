@@ -66,9 +66,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
 
     // Once for a tank that is its box and once for one that is not, whose
-    // openings the first then does not pay for (cuda/tank.h). Side by side.
+    // openings the first then does not pay for (cuda/tank.h); and both again for
+    // a closed tank (cuda/gas.h). Two at a time.
     std::thread::scope(|s| {
-        let compile = |name: &str, define: Option<&str>| {
+        let compile = |name: &str, define: &[&str]| {
             let cubin = out_dir.join(name);
             // -fmad=false: a contracted a*b + c*d rounds its two halves differently,
             // and a mirrored case would no longer give the mirrored bits.
@@ -88,8 +89,12 @@ fn main() {
                 println!("cargo:warning=nvcc: {line}");
             }
         };
-        let shaped = s.spawn(move || compile("uf_tank.cubin", Some("-DSHAPED_TANK")));
-        compile("uf.cubin", None);
+        let shaped = s.spawn(move || {
+            compile("uf_tank.cubin", &["-DSHAPED_TANK"]);
+            compile("uf_tank_closed.cubin", &["-DSHAPED_TANK", "-DCLOSED_TANK"]);
+        });
+        compile("uf.cubin", &[]);
+        compile("uf_closed.cubin", &["-DCLOSED_TANK"]);
         shaped.join().expect("nvcc failed on the kernels of a shaped tank");
     });
 }

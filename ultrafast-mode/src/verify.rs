@@ -166,6 +166,12 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
             return Ok(false);
         }
     };
+    if case.gas.is_some() && cli.with.is_some() {
+        return fail(
+            "vof.gasSpace: ofgpu-vof holds the pressure of a tank constant and cannot follow this one, whose gas has a pressure of its own; \
+             -fine compares this case with this solver's own run on finer cells",
+        );
+    }
     if case.tank.is_some() && cli.with.is_some() && theirs.is_none() {
         return fail(
             "ofgpu-vof does not know vof.tank, so it cannot read this case. Give it a case of its own for the same tank, on a mesh whose \

@@ -303,9 +303,29 @@ fn worst_viscosity(rho: [f64; 2], mu: [f64; 2]) -> f64 {
     worst
 }
 
+/// The density at which the gas of a closed tank starts: that of its pressure
+/// and of the mean temperature of what the cells hold.
+fn gas_density(case: &Case, shaped: Option<&Shaped>, l: &Level, pad: [usize; 3]) -> Result<Option<f64>> {
+    let (Some(g), Some(q)) = (&case.gas, &case.heat) else { return Ok(None) };
+    let (a, th, n) = (case.fractions(), &case.superheats()[1], case.cells);
+    let (mut heat, mut room) = (0.0, 0.0);
+    for k in 0..n[2] {
+        for j in 0..n[1] {
+            for i in 0..n[0] {
+                let c = i + n[0] * (j + n[1] * k);
+                let cap = shaped.map_or(1.0, |s| s.cap[i + pad[0] + l.s[1] as usize * (j + pad[1]) + l.s[2] as usize * (k + pad[2])]);
+                let v = f64::from((1.0 - a[c]) * cap);
+                (heat, room) = (heat + v * f64::from(th[c]), room + v);
+            }
+        }
+    }
+    // a tank all full is refused when the run starts; a test sets its own
+    g.law.density(g.pressure, q.t_sat + if room > 0.0 { heat / room } else { 0.0 }).map(Some)
+}
+
 impl Solver {
-    pub fn new(case: Case, o: Options) -> Result<Self> {
-        let gpu = Gpu::new(case.tank.is_some())?;
+    pub fn new(mut case: Case, o: Options) -> Result<Self> {
+        let gpu = Gpu::new(case.tank.is_some(), case.gas.is_some())?;
         let h = case.spacing();
         // Closed cells round every wall of a tank that is not its box: a side
         // is then a wall like any other (THEORY.md 12.2).
@@ -364,6 +384,12 @@ impl Solver {
         }
         // A tank that is not its box (THEORY.md 12).
         let shaped = case.tank.as_ref().map(|t| Shaped::new(&case, t, (low, high, n), &lev[0], full));
+        let space = shaped.as_ref().map_or(n.iter().product::<usize>() as f64, |t| t.cap.iter().map(|v| f64::from(*v)).sum());
+        if let Some(rho) = gas_density(&case, shaped.as_ref(), &lev[0], pad)? {
+            case.rho[1] = rho; // what the flow and the heat reckon with from here on
+        }
+        // A closed tank (THEORY.md 14).
+        let gas_fields: [u64; 3] = if case.gas.is_some() { std::array::from_fn(|_| take(full)) } else { [0; 3] };
         let mut tank_fields = [0u64; 9];
         if let Some(t) = &shaped {
             tank_fields = std::array::from_fn(|i| take(if i < 6 { full } else { 4 * if i < 8 { t.walls.len() } else { t.rim.len() } }));
@@ -414,11 +440,13 @@ impl Solver {
             }
             _ => Vec::new(),
         };
-        let doubles = gpu.zeros::<f64>(4 * parts as usize + table.len())?;
-        // the sums a block, the history's eight or phase change's twelve, then
-        // what is owed
-        let owed_at = up(12 * parts as usize, 32);
-        let longs = gpu.zeros::<i64>(if case.heat.is_some() { owed_at + 2 * full } else { 9 * parts as usize })?;
+        let law: Vec<f64> = case.gas.iter().flat_map(|g| g.law.nodes()).collect();
+        let doubles = gpu.zeros::<f64>(4 * parts as usize + table.len() + law.len())?;
+        // the sums a block, the history's nine or phase change's fifteen, then
+        // what is owed, and in a closed tank the vapour made
+        let owed_at = up(15 * parts as usize, 32);
+        let kept = if case.gas.is_some() { 3 } else { 2 };
+        let longs = gpu.zeros::<i64>(if case.heat.is_some() { owed_at + kept * full } else { 9 * parts as usize })?;
         let ctl = gpu.zeros::<Ctl>(1)?;
         let ring = gpu.zeros::<Row>(RING)?;
         (g.part, g.ipart, g.ctl, g.ring) = (doubles.at, longs.at, ctl.at, ring.at);
@@ -485,6 +513,15 @@ impl Solver {
             // conduction between cells is explicit: stable to 1/2, a side held
             // at a temperature counts twice
             g.visc_dt = g.visc_dt.min(0.25 / (kd[0].max(kd[1]) * lap));
+            if let Some(s) = &case.gas {
+                g.law = doubles.at + 8 * (4 * parts as usize + table.len()) as u64;
+                (g.law_p0, g.law_dp, g.law_drho, (g.p_low, g.p_high)) = (s.law.p0, s.law.dp, s.law.drho, s.law.range);
+                (g.t_start, g.latent, g.rho_l, g.rho_g, g.cp_g, g.cv_g) = (q.t_sat, q.latent, case.rho[0], case.rho[1], q.cp[1], s.law.cv);
+                (g.space, g.lap) = (space, lap);
+                g.src = base + gas_fields[0];
+                g.gas_age = [base + gas_fields[1], base + gas_fields[2]];
+                g.made = longs.at + 8 * (owed_at + 2 * full) as u64;
+            }
         }
         if let (Some(t), Some(q)) = (&case.tank, &case.heat) {
             for s in 0..6 {
@@ -621,9 +658,9 @@ impl Solver {
         c.batch_max = 16;
         (c.exchange, c.too_old) = (1.0, 1.0);
         ctl.write(&gpu, &[c])?;
-        if !table.is_empty() {
+        if !table.is_empty() || !law.is_empty() {
             let mut all = vec![0.0; 4 * parts as usize];
-            all.extend(&table);
+            all.extend(table.iter().chain(&law));
             doubles.write(&gpu, &all)?;
         }
         let cells_all: usize = n.iter().product();
@@ -808,6 +845,10 @@ impl Solver {
         // gone through once before it may sleep.
         self.awake.write(&self.gpu, &vec![1; self.awake.len])?;
         c.age = age;
+        if self.case.gas.is_some() {
+            self.put(self.g.gas_age[0], &vec![age as f32; self.padded()])?;
+            self.start_gas(&mut c)?;
+        }
         if age > 0.0 {
             // A step of no length finds the surface; then the cells near it
             // get what an old layer has left them.
@@ -829,7 +870,30 @@ impl Solver {
             }
         }
         c.due = c.content;
+        if self.case.gas.is_some() {
+            self.start_gas(&mut c)?;
+        }
         self.write_control(&c)
+    }
+
+    /// The gas of a closed tank, from what its cells hold and the pressure the
+    /// case starts at.
+    fn start_gas(&self, c: &mut Ctl) -> Result<()> {
+        let (g, s) = (&self.g, self.case.gas.as_ref().expect("a closed tank"));
+        let room = g.space - c.volume0;
+        if room < 1.0 {
+            return fail("vof.gasSpace: the tank is full; there is no gas to hold the pressure");
+        }
+        let mean = c.content[1] / room;
+        let t = g.t_start + mean;
+        let rho = s.law.density(s.pressure, t)?;
+        let thin = g.rho_g / rho;
+        c.gas = Gas {
+            p: s.pressure, rho, mass: rho * room, energy: rho * room * s.law.energy(rho, t), t, mean, enthalpy: s.law.enthalpy(s.pressure),
+            thin: thin as f32, kd: g.kd[1] * thin as f32, vol: [g.vol[0], g.vol[1] / thin as f32],
+            ..Gas::zeroed()
+        };
+        Ok(())
     }
 
     pub fn push_globals(&self) -> Result<()> {
@@ -946,6 +1010,14 @@ impl Solver {
         let t = &mut self.totals;
         (t.steps, t.iterations, t.most_iterations) = (c.step, c.iters, c.it_peak);
         (t.most_pairs, t.unconverged) = (c.pairs_peak, c.unconverged);
+        if let (2 | 3, Some(g)) = (c.diverged, &self.case.gas) {
+            let low = c.diverged == 2;
+            return fail(format!(
+                "the pressure of the gas space passed {} at t = {:.6} s: {:.1} Pa, and the tables end at {:.1} Pa, {}",
+                if low { "below what there are properties for" } else { "above what there are properties for" },
+                c.t, c.gas.p, if low { g.law.range.0 } else { g.law.range.1 }, g.law.bounds[usize::from(!low)]
+            ));
+        }
         if c.diverged != 0 {
             return fail(format!(
                 "the run diverged at t = {:.6} s, step {}: a speed of {:.3e} m/s, above the speed of sound in air, where an \

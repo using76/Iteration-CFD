@@ -44,6 +44,25 @@ struct Motion {
     double *table; // t[rows], then y[rows], m[rows] for each coordinate
 };
 
+// The gas of a closed tank (THEORY.md 14), 0 without vof.gasSpace. SI; `mass`
+// and `energy` for a cell's volume of 1 m3. Temperatures but `t` from the
+// saturation the run starts at.
+struct Gas {
+    double p, rho, mass, energy, t, t_sat;
+    double enthalpy;       // of the saturated vapour at p, J/kg
+    double mean;           // of what the gas's cells hold, less `off`
+    double side;           // what of Ctl::side[1] is in `energy`
+    double exact[2];       // `surf`
+    double made, left;     // the volume the surface makes, cells/s; the largest sum of all sources over that
+    double vented, vent;   // since the start, and in the last step, as `mass`
+    float surf[2], moved[2]; // the surface's T as each phase's cells count it, and its change in the last step
+    float off;             // the gas's cells hold T less this
+    float thin;            // density at the start over the density
+    float kd, vol[2];      // as those of Globals, now
+    float flow, sink;      // the divergence of a cell a volume 1 of whose liquid became vapour in the last step; and of the gas, 1/s
+    float pad;
+};
+
 struct Ctl {
     double t, t_stop, t_end, dt, dt_prev, kick, dt_free;
     double geff[3], om[3], omd[3], pose[6];
@@ -73,9 +92,10 @@ struct Ctl {
     int busy;                               // cells of the wall's list with a surface near, after this sweep
     float too_old;                          // by what the ages are to be multiplied, for the books of that heat
     float b_break, exchange;                // the renewal by breaking, 1/s; the share of the surface that exchanges heat
+    Gas gas;
 };
 
-struct Row { double v[45]; };
+struct Row { double v[53]; };
 
 // A cell that a wall cuts or a plate touches, or a closed one next to those
 // (THEORY.md 12.2): the tank is where m.x < w, x in cells from the centre.
@@ -140,6 +160,15 @@ struct Globals {
     int nears[5];          // where the parts of `near` begin, of the sweeps along x, y, z and the predictor
     float wval[2];
     int pad[3], user[3];   // the case's mesh in the device's, which has closed cells round every wall
+    // A closed tank (THEORY.md 14): null and 0 without vof.gasSpace.
+    double *law;           // gas.rs's tables
+    double law_p0, law_dp, law_drho, p_low, p_high;
+    double t_start, latent, rho_l, rho_g, cp_g, cv_g; // T_sat, latent heat and densities at the start
+    double space;          // all of the tank, cells
+    double lap;            // sum of 1/h2 that bounds a step of conduction
+    float *src;            // liquid that became vapour in the last step, cells, where the vapour goes
+    long long *made;       // the same as it is gathered, 2^-50
+    float *age[2];         // of the gas's layer; `tau` is the liquid's
 };
 
 extern __constant__ Globals G;
@@ -148,6 +177,11 @@ extern __constant__ Globals G;
 constexpr bool SHAPED = true;
 #else
 constexpr bool SHAPED = false;
+#endif
+#ifdef CLOSED_TANK
+constexpr bool CLOSED = true;
+#else
+constexpr bool CLOSED = false;
 #endif
 // `slot` of a whole cell is WHOLE less four bits and 16 times one more than its
 // place in `rim`, which only those next to the wall's have. A bit for each

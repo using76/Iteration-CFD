@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 use ofgpu_ultrafast::case::{nine_digits, Case, Side, Thermal};
-use ofgpu_ultrafast::history::{columns, heat_columns, wetted_wall, HeatRow, History};
+use ofgpu_ultrafast::history::{columns, gas_columns, heat_columns, HeatRow, History};
 use ofgpu_ultrafast::output::Writer;
 use ofgpu_ultrafast::saturation::{Fluid, Phase, FLUIDS};
 use ofgpu_ultrafast::solver::{Options, Solver};
@@ -224,7 +224,7 @@ fn run(cli: &Cli) -> Result<Ran> {
     let (mut history, mut writer) = (None, None);
     if !cli.no_write {
         std::fs::create_dir_all(&out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
-        history = Some(History::create(&out, s.case.heat.is_some(), s.case.tank.is_some())?);
+        history = Some(History::create(&out, &s.case)?);
         writer = Some(Writer::new(&s, &out)?);
     }
     let end = s.case.end_time;
@@ -232,7 +232,7 @@ fn run(cli: &Cli) -> Result<Ran> {
     let first = s.initial_row()?;
     let v0 = columns(&case, &first)[10];
     if let Some(h) = &mut history {
-        h.row(&columns(&case, &first), heat_columns(&case, &first, v0), wetted_wall(&case, &first))?;
+        h.row(&case, &first, v0)?;
     }
     if let (Some(w), Some(_)) = (&mut writer, cli.write) {
         w.write(&s, 0.0)?;
@@ -243,6 +243,7 @@ fn run(cli: &Cli) -> Result<Ran> {
     let cell = case.spacing().iter().product::<f64>();
     let mut n_write = 0u64;
     let mut heat: Option<HeatRow> = None;
+    let mut last = first;
     loop {
         n_write += 1;
         let stop = cli.write.map_or(end, |d| (d * n_write as f64).min(end));
@@ -250,9 +251,10 @@ fn run(cli: &Cli) -> Result<Ran> {
         s.run_to(stop, &mut |r| {
             let v = columns(&case, r);
             if let Some(h) = &mut history {
-                h.row(&v, heat_columns(&case, r, v0), wetted_wall(&case, r))?;
+                h.row(&case, r, v0)?;
             }
             heat = heat_columns(&case, r, v0);
+            last = *r;
             (volume, gone) = (v[10], r.v[24] * cell);
             worst = worst.max(r.v[21]);
             fastest = fastest.max(r.v[18]);
@@ -310,15 +312,26 @@ fn run(cli: &Cli) -> Result<Ran> {
             "evaporated: {:.4e} kg, {:.3} % of the liquid a day on average; {:.1e} kg more is owed and not yet out of the volume; the \
              heat over the latent heat is {:.4e} kg",
             q.evaporated,
-            100.0 * 86400.0 * q.evaporated / (case.rho[0] * v0 * end),
+            if v0 > 0.0 { 100.0 * 86400.0 * q.evaporated / (case.rho[0] * v0 * end) } else { 0.0 },
             q.owed,
             q.by_heat
         );
         println!(
-            "  the surface passes the heat of a layer {:.3} s old; warmest liquid {:+.3} K from saturation; the vapour left out of the flow \
-             would leave the surface at {:.1e} m/s at most",
-            q.age, q.warmest, q.left_out
+            "  the surface passes the heat of a layer {:.3} s old; warmest liquid {:+.3} K from saturation; the vapour {} the surface at \
+             {:.1e} m/s at most",
+            q.age, q.warmest, if case.gas.is_some() { "left" } else { "left out of the flow would leave" }, q.left_out
         );
+        if let (Some([p, t_sat, mass, t, ..]), Some([p0, sat0, mass0, ..])) = (gas_columns(&case, &last), gas_columns(&case, &first)) {
+            println!(
+                "gas space: {p0:.1} Pa at the start, {p:.1} at the end; saturation {sat0:.4} and {t_sat:.4} K; {mass0:.5e} and {mass:.5e} kg \
+                 of gas, at {t:.4} K in the mean"
+            );
+            println!(
+                "  the volumes made and given way to add up to {:.1e} of what the surface makes, at most; the gas's cells missed {:.2e} J in \
+                 all, set right in all of the gas",
+                last.v[51], last.v[52] * case.rho[1] * case.heat.as_ref().map_or(0.0, |q| q.cp[1]) * cell
+            );
+        }
         if q.broke > 0.0 {
             println!("  the surface broke, for {:.2} s of {end} s; at the end the liquid loses {:.2e} W/kg, {:.2e} of it by breaking", q.broke, q.loss, q.breaking);
         } else {

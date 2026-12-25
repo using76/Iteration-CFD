@@ -14,6 +14,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::gas::{GasSpace, Law};
 use crate::motion::{JsonMotion, TankMotion};
 use crate::regex::Regex;
 use crate::saturation::{Fluid, Saturated};
@@ -153,6 +154,8 @@ pub struct Case {
     pub alpha: f64,
     pub regions: Vec<Region>,
     pub heat: Option<Heat>,
+    /// `vof.gasSpace`; without it the pressure is held.
+    pub gas: Option<GasSpace>,
     /// `vof.tank`; without it the tank is the box.
     pub tank: Option<Tank>,
     /// Walls of a case with phase change whose rule states no `T`: insulated
@@ -320,7 +323,7 @@ impl Case {
 
         let vof = top.block("vof")?;
         vof.only(
-            &["phases", "sigma", "alpha", "interfaceGravity", "motion", "phaseChange", "tank"],
+            &["phases", "sigma", "alpha", "interfaceGravity", "motion", "phaseChange", "tank", "gasSpace"],
             &[("marangoni", MARANGONI)],
         )?;
         let sigma: f64 = vof.get("sigma")?.unwrap_or(0.0);
@@ -408,11 +411,13 @@ impl Case {
                     notes.push("vof.phaseChange.renewal is \"none\" here: \"breaking\", the default, needs gravity and a viscosity of the liquid".to_string());
                 }
                 let renewal = renewal.unwrap_or(able);
-                notes.push(
-                    "the vapour that evaporation makes is not put into the flow: a tank with walls all round is held at constant \
-                     pressure and its vapour drawn off (the largest speed this leaves out is printed at the end)"
+                if !vof.map.contains_key("gasSpace") {
+                    notes.push(
+                        "the vapour that evaporation makes is not put into the flow: a tank with walls all round is held at constant \
+                         pressure and its vapour drawn off (the largest speed this leaves out is printed at the end); vof.gasSpace closes the tank"
                         .to_string(),
-                );
+                    );
+                }
                 if vof.map.contains_key("tank") {
                     silent.clear(); // vof.tank.T is the wall's
                 } else if !silent.is_empty() {
@@ -426,6 +431,8 @@ impl Case {
             }
         };
 
+        let mut heat = heat;
+        let gas = read_gas(&vof, &sides, fluid.as_ref(), rho[1], &mut heat, &mut notes)?;
         let tank = read_tank(&vof, (min, max, cells), sides[4] == Side::Empty, hot, &mut notes)?;
         let run = top.block("run")?;
         let end_time: f64 = run.need("endTime")?;
@@ -445,7 +452,7 @@ impl Case {
         }
         Ok(Self {
             name: top.need("name")?,
-            cells, min, max, sides, gravity, fluid, phases: names, rho, mu, motion, velocity, alpha, regions, heat, tank, silent, end_time, notes,
+            cells, min, max, sides, gravity, fluid, phases: names, rho, mu, motion, velocity, alpha, regions, heat, gas, tank, silent, end_time, notes,
         })
     }
 
@@ -629,6 +636,49 @@ fn read_change(vof: &Block) -> Result<Option<Change>> {
         Some(r) => return fail(format!("vof.phaseChange.renewal: \"{r}\"; ofgpu-ultrafast knows \"breaking\" and \"none\"")),
     };
     Ok(Some((b.above_zero("TSat")?, b.above_zero("latentHeat")?, age, renewal)))
+}
+
+/// `vof.gasSpace`: the tank is closed and its gas has a pressure of its own.
+/// The saturation the case starts at is then that of the gas's tables.
+fn read_gas(vof: &Block, sides: &[Side; 6], fluid: Option<&Named>, rho: f64, heat: &mut Option<Heat>, notes: &mut Vec<String>) -> Result<Option<GasSpace>> {
+    if !vof.map.contains_key("gasSpace") {
+        return Ok(None);
+    }
+    let b = vof.block("gasSpace")?;
+    b.only(&["pressure"], &[])?;
+    let Some(q) = heat else {
+        return fail("vof.gasSpace: the pressure of a closed tank follows from its heat; it needs vof.phaseChange, model InterfaceHeat");
+    };
+    if sides.iter().any(|s| matches!(s, Side::Open(_))) {
+        return fail("vof.gasSpace: the tank is closed, and patches opens a side of it; make every side a wall");
+    }
+    let (pressure, law) = match fluid {
+        Some(f) => {
+            if b.map.contains_key("pressure") {
+                return fail("vof.gasSpace.pressure: vof.pressure states it, for the fluid named beside it");
+            }
+            if let Some((key, ..)) = f.values.iter().find(|(k, _, _, own)| *own && ["vof.phases[1].rho", "vof.phaseChange.TSat", "vof.phaseChange.latentHeat"].contains(&k.as_str())) {
+                return fail(format!("{key}: vof.gasSpace takes it from the table of {}, at every pressure; leave it out", f.fluid.name()));
+            }
+            (f.pressure, Law::of(f.fluid, f.pressure)?)
+        }
+        None => {
+            let p = b.above_zero("pressure")?;
+            notes.push(
+                "vof.gasSpace without vof.fluid: the gas keeps the p/(rho T) of the vapour the case states, taken as saturated at the pressure it \
+                 starts at, and saturation follows Clausius and Clapeyron with one latent heat"
+                    .to_string(),
+            );
+            (p, Law::stated(p, rho, q.t_sat, q.latent, q.cp[1])?)
+        }
+    };
+    (q.t_sat, q.latent) = (law.t_sat(pressure), law.latent(pressure));
+    notes.push(
+        "vof.gasSpace: the density of the vapour above is that of saturation; the gas starts with the density of its pressure and mean temperature. \
+         The flow keeps that density for the gas's inertia; its mass, its heat and the volume the vapour makes go by the density of the time"
+            .to_string(),
+    );
+    Ok(Some(GasSpace { pressure, law }))
 }
 
 /// `vof.tank`: the tank's shape inside the box, its plates, and `T` of its wall.
