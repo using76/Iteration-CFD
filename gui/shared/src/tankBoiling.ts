@@ -36,7 +36,7 @@ export function withoutBoiling(json: unknown): unknown {
 
 /**
  * What ofgpu-ultrafast refuses of boiling when it reads the case, without the key in front. What needs the mesh, a full
- * tank, liquid too warm at its depth and a closed tank in rooms, neither this nor `-check` says: the run does as it starts.
+ * tank, liquid too warm at its depth and a tank in rooms, is not here: the form tells what it can of it.
  */
 export function tankBoilingFaults(json: unknown): TankGasFault[] {
   const q = change(json)

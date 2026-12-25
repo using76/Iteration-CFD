@@ -161,11 +161,11 @@ describe('the warnings', () => {
     expect(codes(still(hot, { evaporation: { ...still(hot).evaporation!, liquidT: T + 5 } }))).not.toContain('tooWarm')
   })
 
-  it('a plate without a hole: refused in a closed tank, a warning where the pressure is held', () => {
+  it('a plate without a hole: refused in a closed tank and under a held pressure alike (UF-08), but for an open top above it', () => {
     const plate = { normal: 'across' as const, at: 0, min: null, max: null, holes: [] }
     const f = still({ kind: 'insulated' }, { baffles: [plate] })
     const level = (g: TankForm) => tankNotes(g).find((n) => n.code === 'plateDivides')?.level
-    expect([level(withTankClosed(f, true)), level(f), level({ ...f, baffles: [{ ...plate, holes: [{ centre: [0, 0, 0.2], radius: 0.1 }] }] })]).toEqual(['error', 'warning', undefined])
+    expect([level(withTankClosed(f, true)), level({ ...f, top: 'closed' }), level(f), level({ ...f, top: 'closed', baffles: [{ ...plate, holes: [{ centre: [0, 0, 0.2], radius: 0.1 }] }] })]).toEqual(['error', 'error', undefined, undefined])
   })
 })
 

@@ -10,13 +10,15 @@ import { createHash } from 'node:crypto'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import {
-  barOf, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankExtent, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
-  paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, WALL_U_START, withBoilingDefault, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
+  barOf, tankHitTime, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankColumnPlaces, tankExtent, tankForceBalance, tankPeriods, tankPlaceHasHeight, tankPointOn, tankWallPlaces, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
+  paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, WALL_U_START, withBoilingDefault, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankHistory, type TankHitRule, type TankImpact, type TankWallPlace, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
 } from '@cfd/shared'
 import { applyEdits, modify } from 'jsonc-parser'
 import { z } from 'zod'
 import { scrubbedEnv } from '../env.js'
 import { parseJsonc } from '../formats/casejsonc.js'
+import { accurateOutput } from '../formats/tankCopy.js'
+import { readLoads, readPressures } from '../formats/tankTables.js'
 import { findBinary } from '../runs/dispatch.js'
 import { writeWorkspaceFile } from '../workspace/fs.js'
 import { broadcastProblems, compactArrays, validateCaseText } from './case.js'
@@ -145,19 +147,32 @@ export async function saveTank(input: TankSave, ctx: ToolContext): Promise<ToolR
 // Results
 // ---------------------------------------------------------------------------
 
-const SAID = /evaporated|surface|liquid volume|liquid left|boil-off:|vent:|note:|NOT applied|^\s*warning/i
+const SAID = /^\s*loads: |forceBalance:|evaporated|surface|liquid volume|liquid left|boil-off:|vent:|note:|NOT applied|^\s*warning/i
 
 /** The newest run that wrote into `dir`. */
 function runOf(dir: string, ctx: ToolContext): RunInfo | null {
   return ctx.runs.list().filter((r) => r.outputRoot === dir).sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1))[0] ?? null
 }
 
-async function result(kind: TankResultKind, dir: string, ctx: ToolContext, opts: { endTime: number | null; rho: number | null; caseTime: number; run: RunInfo | null }): Promise<TankResult | null> {
+/** Tables read last: a finished run's is asked for again and again, and one of a hundred thousand rows takes a while to read. */
+const histories = new Map<string, { stamp: string; table: TankHistory }>()
+async function historyOf(file: string): Promise<TankHistory | null> {
+  const s = await fsp.stat(file).catch(() => null)
+  if (!s) return null
+  const stamp = `${s.size} ${s.mtimeMs}`
+  const old = histories.get(file)
+  if (old?.stamp === stamp) return old.table
+  const table = parseTankHistory(await fsp.readFile(file, 'utf8'))
+  histories.delete(file)
+  histories.set(file, { stamp, table })
+  if (histories.size > 8) histories.delete(histories.keys().next().value!)
+  return table
+}
+
+async function result(kind: TankResultKind, dir: string, ctx: ToolContext, opts: { endTime: number | null; rho: number | null; caseTime: number; run: RunInfo | null; period: number | null; short: number | null; places: ReturnType<typeof tankColumnPlaces> }): Promise<TankResult | null> {
   const file = path.join(ctx.workspaceRoot, dir, 'tankHistory.csv')
-  const text = await fsp.readFile(file, 'utf8').catch(() => null)
-  if (text === null) return null
-  const whole = parseTankHistory(text)
-  if (!whole.rows.length) return null
+  const whole = await historyOf(file)
+  if (!whole?.rows.length) return null
   const { run } = opts
   const reached = whole.rows.at(-1)![0] ?? 0
   const endTime = run?.endTime ?? opts.endTime
@@ -174,8 +189,34 @@ async function result(kind: TankResultKind, dir: string, ctx: ToolContext, opts:
     kind, dir, source: `${dir}/tankHistory.csv`, history: thinTankHistory(whole, TANK_PLOT_ROWS), reached, endTime,
     state: live ? 'running' : endTime !== null && reached < endTime * (1 - 1e-6) ? 'stopped' : 'whole',
     runId: run?.id ?? null, stale: opts.caseTime > (run ? Date.parse(run.startedAt) : (await fsp.stat(file)).mtimeMs), said: words.said,
-    broke, liquidMass, walls: tankWallHeat(whole), boilOff: tankBoilOff({ history: whole, reached, liquidMass, broke }),
+    broke, liquidMass, ...(await loadsOf(dir, ctx, { whole, breaking, live, since: run ? Date.parse(run.startedAt) : null, log, period: opts.period, short: opts.short, places: opts.places })), walls: tankWallHeat(whole), boilOff: tankBoilOff({ history: whole, reached, liquidMass, broke }),
     viewer: names.some((n) => n.endsWith('.pvd')) ? `${dir}/${names.find((n) => n.endsWith('.pvd'))}` : names.some((n) => /^\d/.test(n)) ? dir : null,
+  }
+}
+
+/** What the run wrote of the forces and pressures; a table that an earlier run left there is not this one's. */
+async function loadsOf(dir: string, ctx: ToolContext, q: { whole: TankHistory; breaking: number; live: boolean; since: number | null; log: string[]; period: number | null; short: number | null; places: ReturnType<typeof tankColumnPlaces> }): Promise<Pick<TankResult, 'loads' | 'pressures'>> {
+  const folder = path.join(ctx.workspaceRoot, dir)
+  const time = (name: string) => fsp.stat(path.join(folder, name)).then((s) => s.mtimeMs, () => null)
+  const history = (await time('tankHistory.csv')) ?? 0
+  const own = async (name: string) => {
+    const at = await time(name)
+    // The files of a run end together; while it goes on each is written as its own lines fill.
+    return at !== null && (q.live ? q.since === null || at >= q.since - 2000 : history - at < 2000)
+  }
+  const [forces, points] = await Promise.all([own('tankLoads.csv'), own('tankPressures.csv')])
+  const [a, b] = await Promise.all([forces ? readLoads(path.join(folder, 'tankLoads.csv')) : null, points ? readPressures(path.join(folder, 'tankPressures.csv')) : null])
+  const said = tankForceBalance(q.log)
+  const table = said || !a ? null : a.balance(q.period)
+  // Rows in which the breaking of the surface took energy from the liquid.
+  const times = q.breaking < 0 ? [] : q.whole.rows.filter((r) => (r[q.breaking] ?? 0) > 0).map((r) => r[0] ?? 0)
+  // The row of the history that is nearest to a time.
+  const near = (at: number) => q.breaking >= 0 && (q.whole.rows.reduce((m, r) => (Math.abs((r[0] ?? 0) - at) < Math.abs((m[0] ?? 0) - at) ? r : m), q.whole.rows[0])[q.breaking] ?? 0) > 0
+  const rule: TankHitRule = { short: q.short, broke: (from, to) => times.some((t) => t >= from && t <= to) || near((from + to) / 2) }
+  const hits = a?.hits(rule)
+  return {
+    loads: a && { source: `${dir}/tankLoads.csv`, ...a.loads, force: { ...a.loads.force, impact: hits!.force }, moment: { ...a.loads.moment, impact: hits!.moment }, balance: said ?? (table && { ...table, window: table.worst === null ? null : q.period, by: 'table' }), walls: a.loads.walls.map((w, i) => ({ ...w, impact: hits!.walls[i], ...(q.places.get(w.name) ?? { place: null, plate: null }) })) },
+    pressures: b && { source: `${dir}/tankPressures.csv`, rows: b.rows, points: b.points(rule) },
   }
 }
 
@@ -208,8 +249,10 @@ export async function tankResults(input: string, ctx: ToolContext): Promise<Tool
   const rho = typeof stated === 'number' ? stated : null
   const endTime = typeof json?.run?.endTime === 'number' ? json.run.endTime : null
   const stem = r.path.rel.replace(/\.jsonc$/i, '')
-  const own = async (kind: TankResultKind, dir: string) => result(kind, dir, ctx, { endTime, rho, caseTime, run: runOf(dir, ctx) })
-  const results = (await Promise.all([own('fast', `${stem}_ultrafast`), own('accurate', `${stem}_jsonc`)])).filter((x) => x !== null)
+  const periods = read.ok ? tankPeriods(read.form) : { along: null, across: null }
+  const loads = { period: Math.max(periods.along ?? 0, periods.across ?? 0) || null, short: read.ok ? tankHitTime(read.form) : null, places: tankColumnPlaces(json, read.ok ? read.frame.axes : [0, 1, 2]) }
+  const own = async (kind: TankResultKind, dir: string) => result(kind, dir, ctx, { endTime, rho, caseTime, run: runOf(dir, ctx), ...loads })
+  const results = (await Promise.all([own('fast', `${stem}_ultrafast`), own('accurate', await accurateOutput(ctx.workspaceRoot, r.path.rel))])).filter((x) => x !== null)
 
   const dir = `${stem}_verify`
   const source = `${dir}/verify.md`
@@ -217,7 +260,7 @@ export async function tankResults(input: string, ctx: ToolContext): Promise<Tool
   let verify: TankVerify | null = null
   if (markdown !== null) {
     const run = runOf(dir, ctx)
-    const at = { endTime: null, rho, caseTime, run: null }
+    const at = { endTime: null, rho, caseTime, run: null, ...loads }
     // An earlier comparison of the other kind may have left its folder: the report names its own two tables.
     const second = markdown.includes('fine/tankHistory.csv') ? result('fast', `${dir}/fine`, ctx, at) : result('accurate', `${dir}/accurate/case_jsonc`, ctx, at)
     const runs = (await Promise.all([result('fast', `${dir}/fast`, ctx, at), second])).filter((x) => x !== null)
@@ -235,7 +278,7 @@ const ReadSchema = z.object({ path: z.string().describe('Workspace-relative .jso
 export const tankRead: ToolDef<typeof ReadSchema> = {
   name: 'tank_read',
   description:
-    "Read a sloshing tank (a .jsonc case with a vof block) in plain terms: shape and sizes, liquid level, fluids, motion, evaporation, walls (also heat from outside, and a heat of their own), cells. Also computed: volume and mass of the liquid, percent full, the liquid's own first period along and across the ship, estimated run times, and notes (a motion within 20 % of the own period, walls the two programs read differently, what the accurate program cannot run, walls whose heat comes out too small because boiling or rising liquid is not in the program). Lengths are along the ship, across it and up, from the middle of the tank's floor. A case the form cannot show comes back with form null and the reason: use case_read and case_edit there.",
+    "Read a sloshing tank (a .jsonc case with a vof block) in plain terms: shape and sizes, liquid level, fluids, motion, evaporation, walls (also heat from outside, and a heat of their own), cells. Also computed: volume and mass of the liquid, percent full, the liquid's own first period along and across the ship, estimated run times, whether the force on the tank is computed and the pressure points, and notes (a plate without a hole that parts the tank into closed rooms, which the program refuses, a motion within 20 % of the own period, walls the two programs read differently, what the accurate program cannot run, walls whose heat comes out too small because boiling or rising liquid is not in the program). Lengths are along the ship, across it and up, from the middle of the tank's floor. A case the form cannot show comes back with form null and the reason: use case_read and case_edit there.",
   schema: ReadSchema,
   run: (input, ctx) => readTank(input.path, ctx),
 }
@@ -274,6 +317,20 @@ const SetSchema = z.object({
   motion: z.array(z.object({ move: z.enum(['surge', 'sway', 'heave', 'roll', 'pitch', 'yaw']), amplitude: z.number().describe('To either side; m, or degrees for roll, pitch, yaw'), period_s: z.number(), phase_deg: z.number() })).nullable().describe('All the motion (replaces what is there); [] = the tank stands still'),
   ramp_s: n.describe('The motion grows from rest over this time; one period is usual'),
   pivotHeight_m: n.describe("Height of the turning point above the tank's floor; below it is negative"),
+  loads: z.boolean().nullable().describe('The force and the moment of the liquid and gas on the tank, each wall and each plate, at every step (tankLoads.csv; ofgpu-ultrafast alone; costs nothing that shows). A new tank has it'),
+  momentsAbout_m: z.tuple([z.number(), z.number(), z.number()]).nullable().describe("With loads: the point the moments are about, [along, across, up] from the middle of the tank's floor; null = as it is, at first where the tank turns, or its middle"),
+  pressurePoints: z
+    .array(
+      z.object({
+        name: z.string().describe('Letters, digits and _, no spaces'),
+        wall: z.enum(['fore', 'aft', 'port', 'starboard', 'floor', 'top', 'plate']).nullable().describe('The wall it is on; null = at_m says where'),
+        plate: z.number().int().nullable().describe('With wall plate: which of baffles, from 1; below zero (-1) = its fore, port or lower side'),
+        height_m: z.number().nullable().describe("Above the tank's floor; not for floor and top"),
+        at_m: z.tuple([z.number(), z.number(), z.number()]).nullable().describe("Or the place itself, [along, across, up] from the middle of the tank's floor. More than a cell from a wall is refused"),
+      }),
+    )
+    .nullable()
+    .describe('Points of the walls whose pressure is written at every step (tankPressures.csv); all of them, 64 at most (replaces those there); [] = none. The largest value where a wave hits grows as the cells shrink: never give it as a design figure'),
   endTime_s: n,
 })
 
@@ -289,6 +346,15 @@ async function askedFluid(form: TankForm, c: Pick<z.infer<typeof SetSchema>, 'fl
   if (at) return 'table' in at ? at : { refused: tankWords(at.words, ctx.settings.locale) }
   if (c.pressure_bar === null && given in TANK_ALIAS) return { table: null }
   return say(`${name}${c.pressure_bar === null ? '' : ` at ${c.pressure_bar} bar`} needs ofgpu-ultrafast, which is not built on this machine or is older than its command "fluid"; without it there are LN2, LH2, LCO2 and water in round numbers, at no other pressure`, `${name}의 값은 ofgpu-ultrafast가 알려 주는데 이 컴퓨터에 없거나 이 기능이 없는 옛 판입니다. 없이는 LN2, LH2, LCO2, 물의 어림값만 쓸 수 있고 압력은 바꿀 수 없습니다`)
+}
+
+/** Where a point the agent named is, or null: it says too little, or a wall this tank has not. */
+function placeOf(f: TankForm, p: NonNullable<z.infer<typeof SetSchema>['pressurePoints']>[number]): [number, number, number] | null {
+  if (p.at_m) return p.at_m
+  if (!p.wall || (p.wall === 'plate' && !p.plate)) return null
+  const w = (p.wall === 'plate' ? `plate${Math.abs(p.plate!) - 1}${p.plate! < 0 ? '-' : '+'}` : p.wall) as TankWallPlace
+  if (!tankWallPlaces(f).includes(w) || (p.height_m === null && tankPlaceHasHeight(f, w))) return null
+  return tankPointOn(f, w, p.height_m ?? 0)
 }
 
 /** The form with what the agent stated; null leaves a thing as it is. `table`: the numbers of the fluid it named. */
@@ -328,6 +394,9 @@ export function changeTank(form: TankForm, c: Partial<z.infer<typeof SetSchema>>
   }
   if (f.motion && c.ramp_s != null) f = { ...f, motion: { ...f.motion!, ramp: c.ramp_s } }
   if (f.motion && c.pivotHeight_m != null) f = { ...f, motion: { ...f.motion!, pivot: [f.motion!.pivot[0], f.motion!.pivot[1], c.pivotHeight_m] } }
+  if (c.loads != null && c.loads !== (f.loads !== null)) f = { ...f, loads: c.loads ? { about: null, patches: null } : null }
+  if (f.loads && c.momentsAbout_m) f = { ...f, loads: { ...f.loads, about: c.momentsAbout_m } }
+  if (c.pressurePoints) f = { ...f, points: c.pressurePoints.map((p) => ({ name: p.name, at: placeOf(f, p) ?? [0, 0, 0] })) }
   if (c.endTime_s) f = { ...f, endTime: c.endTime_s }
   f = c.boiling != null ? withTankBoiling(f, c.boiling && !tankBoilingBar(f)) : withBoilingDefault(form, f, fresh)
   if (f.evaporation?.boiling && c.bulkSuperheat_K != null) f = { ...f, evaporation: { ...f.evaporation, bulkSuperheat: c.bulkSuperheat_K > 0 ? c.bulkSuperheat_K : null } }
@@ -343,7 +412,7 @@ const NO_BOILING = {
 export const tankSet: ToolDef<typeof SetSchema> = {
   name: 'tank_set',
   description:
-    'Make a sloshing tank or change one, in plain terms instead of JSON: fluid by name and absolute pressure (nitrogen, para- or normal hydrogen, carbon dioxide, methane, oxygen; or water), shape and size, percent full, motion (roll, pitch, sway, surge, heave by amplitude and period), evaporation, a closed tank whose pressure rises, with a vent, buoyancy, walls (insulated, held at a temperature, a stated flux, or heat from outside through insulation, with a heat of their own), boiling at them, cell size, end time. null leaves a thing as it is (a new tank starts as 2 x 1 x 1 m, half full of liquid nitrogen, rolling 3 degrees every 2 s, evaporation on). The file keeps its comments and unknown keys, is checked by the schema and by ofgpu-ultrafast -check, and the answer has the form as written with its notes: pass the warnings on. Then run it: run_start ofgpu-ultrafast (fast, seconds), ofgpu-vof (accurate, minutes to hours; not for round tanks, baffles, a closed tank, buoyancy, boiling or walls with an outside, a heat or a layer of their own) or ofgpu-ultrafast-verify with -with ofgpu-vof (-fine for those: a check of the cells, not a second opinion).',
+    'Make a sloshing tank or change one, in plain terms instead of JSON: fluid by name and absolute pressure (nitrogen, para- or normal hydrogen, carbon dioxide, methane, oxygen; or water), shape and size, percent full, motion (roll, pitch, sway, surge, heave by amplitude and period), evaporation, a closed tank whose pressure rises, with a vent, buoyancy, walls (insulated, held at a temperature, a stated flux, or heat from outside through insulation, with a heat of their own), boiling at them, the force on the tank and pressure points on its walls, cell size, end time. null leaves a thing as it is (a new tank starts as 2 x 1 x 1 m, half full of liquid nitrogen, rolling 3 degrees every 2 s, evaporation on). The file keeps its comments and unknown keys, is checked by the schema and by ofgpu-ultrafast -check, and the answer has the form as written with its notes: pass the warnings on. Then run it: run_start ofgpu-ultrafast (fast, seconds), ofgpu-vof (accurate, minutes to hours; not for round tanks, baffles, a closed tank, buoyancy, boiling or walls with an outside, a heat or a layer of their own) or ofgpu-ultrafast-verify with -with ofgpu-vof (-fine for those: a check of the cells, not a second opinion).',
   schema: SetSchema,
   async run(input, ctx) {
     let form = newTankForm()
@@ -377,6 +446,9 @@ export const tankSet: ToolDef<typeof SetSchema> = {
     if (input.wallLayer && !('layer' in next.wall)) return fail('INVALID', 'wallLayer is for a wall held at a temperature, for wall "outside", or for one with wallHeatCapacity_J_per_m2K: elsewhere the stated heat goes in whatever the layer')
     if (input.writeNumbers && (next.closed || next.buoyancy) && next.fluid) return fail('INVALID', 'a closed tank or buoyancy takes its fluid by name: the table at every pressure, and how the liquid expands, are in ofgpu-ultrafast alone, which is also the only program that runs it')
     if (input.vent_bar && !next.closed) return fail('INVALID', 'vent_bar is the vent of a closed tank: state closed true with it')
+    if (input.momentsAbout_m && !next.loads) return fail('INVALID', 'momentsAbout_m belongs to loads: state loads true with it')
+    const lost = input.pressurePoints?.find((p) => !placeOf(next, p))
+    if (lost) return fail('INVALID', `the pressure point "${lost.name}" has no place: state at_m, or a wall of this tank (${tankWallPlaces(next).map((w) => w.replace(/^plate(\d+)([-+])$/, (_, i, s) => `plate ${s === '-' ? '-' : ''}${Number(i) + 1}`)).join(', ')}) and height_m`)
     const saved = await saveTank({ path: input.path, form: next, baseHash, create: input.create }, ctx)
     if (!saved.ok || input.boiling !== null || !next.evaporation?.boiling || form.evaporation?.boiling) return saved
     return { ...saved, data: { ...(saved.data as TankSaveReply), boilingSwitchedOn: 'the wall is now hot enough for liquid to boil at it, so boiling at the walls was switched on; boiling false leaves it out. Tell the user' } }
@@ -437,7 +509,36 @@ function digest(r: TankResult): Record<string, unknown> {
     ...(walls?.boiled !== undefined ? { boiledAtWalls_kg: walls.boiled, boiledShareOfEvaporated: mass !== null && mass > 0 && walls.boiled <= mass ? Number((walls.boiled / mass).toPrecision(4)) : null, boilingCaution: BOILING_CAUTION } : {}),
     // The number and its caveat are one value: neither can be read without the other.
     boilOff: boilOff && `${Number(boilOff.perDay.toPrecision(3))} % of the starting liquid a day (${boilOff.of === 'vented' ? 'gas the vent let out' : 'evaporated at a held pressure'}, ${Number(boilOff.kg.toPrecision(4))} kg in ${Number(boilOff.seconds.toPrecision(4))} s). ${boilOff.caveat.en}`,
+    ...digestLoads(r),
     surfaceBroke: r.broke, programSaid: r.said, runId: r.runId, viewer: r.viewer,
+  }
+}
+
+const PEAK_CAUTION = 'largest_Pa of a point with waveHit is no design figure: where a wave hits a wall the value grows as the cells shrink, for the gas pressed together under the crest and the sound in the liquid that bound it in a tank are not in the program. Do not quote it; give meanOfHighestTenth_Pa and impulse_Pa_s, and say that these too are of this mesh'
+const HIT_CAUTION = 'a largest force or moment with a waveHit is no design figure: a wave hit a wall then, and the value may grow as the cells shrink. Do not quote it; look at the curve and at finer cells'
+const NO_PERIOD = "waveHit unknown: no period of the tank or of its motion can be had from the case, so a hit cannot be told from the swell; treat the value as a hit and say so"
+/** Whether a largest value is a wave's hit, for the agent. */
+const hitOf = (x: TankImpact): boolean | 'unknown' => (x === 'noPeriod' ? 'unknown' : x !== null)
+const FRICTION_CAUTION = 'friction at the walls is by the cells alone and too small in a real tank: give no figure of it'
+
+/** The forces and pressures of a run, by the file's own axes. */
+function digestLoads(r: TankResult): Record<string, unknown> {
+  const { loads: q, pressures: p } = r
+  const forces = q ? [q.force, q.moment, ...q.walls].map((x) => x.impact) : []
+  const say = (v: number) => `${Number((100 * v).toPrecision(2))} %`
+  return {
+    ...(q ? {
+      loads: {
+        source: q.source, largestForce_N: q.force.value, atTime_s: q.force.t, waveHit: hitOf(q.force.impact), itsPartsOnXYZ_N: q.force.parts, largestMoment_Nm: q.moment.value, momentAtTime_s: q.moment.t, momentWaveHit: hitOf(q.moment.impact),
+        largestByWall_N: Object.fromEntries(q.walls.map((w) => [w.name, { wall: w.place === 'plate' ? `plate ${w.plate}` : w.place, waveHit: hitOf(w.impact), onXYZ: w.force.map((c) => c.v.reduce((m, v) => (Math.abs(v) > Math.abs(m) ? v : m), 0)) }])),
+        ...(forces.some((x) => x) ? { hitCaution: forces.includes('noPeriod') ? `${HIT_CAUTION}. ${NO_PERIOD}` : HIT_CAUTION } : {}),
+        note: 'by gauge pressure: the pressure of the gas on both sides of the wall is left out',
+        ...(q.gasLeftOut ? { gasPressureLeftOut_Pa: { ...q.gasLeftOut, note: 'a closed tank: for the whole force on one wall add this absolute pressure, less that outside, times the area of the wall' } } : {}),
+        forcesAddUp: q.balance && `${Math.max(q.balance.worst ?? 0, q.balance.run) < 0.01 ? 'yes' : 'NO: say so with the figures'}: the walls' force and the liquid's weight and motion differ by ${say(q.balance.worst ?? q.balance.run)}${q.balance.worst === null ? ' over the run' : ` at most over one own period, ${say(q.balance.run)} over the run`} (below 1 % is right)`,
+        frictionCaution: FRICTION_CAUTION,
+      },
+    } : {}),
+    ...(p ? { pressurePoints: { source: p.source, gauge: true, points: p.points.map((x) => ({ name: x.name, largest_Pa: x.largest.value, atTime_s: x.largest.t, waveHit: hitOf(x.impact), stepsAboveHalfOfIt: x.steps, peaks: x.peaks, meanOfHighestTenth_Pa: x.tenth, impulse_Pa_s: x.impulse, impulseOver_s: x.impulseLasts })), ...(p.points.some((x) => x.impact) ? { peakCaution: p.points.some((x) => x.impact === 'noPeriod') ? `${PEAK_CAUTION}. ${NO_PERIOD}` : PEAK_CAUTION } : {}) } } : {}),
   }
 }
 
@@ -446,7 +547,7 @@ const WARN_BOR = 'evaporation, vented mass and boil-off hold for this motion, th
 export const tankResultsTool: ToolDef<typeof ReadSchema> = {
   name: 'tank_results',
   description:
-    "What the runs of a sloshing tank gave: for the fast and the accurate program the path of the liquid's centre of mass, the surface area, the evaporated mass and its mean rate, in a closed tank the gas pressure, saturation, temperatures and the vented mass, the boil-off a day with its caveat, where walls pass heat that heat, their temperature and what of it came from outside, what boiled at them, whether the run came to its end, whether the surface broke, and the program's own remarks; and the verdict and text of verify.md when the two were compared. Each number names its file. Explain with these numbers and pass on programSaid, state, caseChangedSince and the caution.",
+    "What the runs of a sloshing tank gave: for the fast and the accurate program the path of the liquid's centre of mass, the surface area, the evaporated mass and its mean rate, in a closed tank the gas pressure, saturation, temperatures and the vented mass, the boil-off a day with its caveat, where walls pass heat that heat, their temperature and what of it came from outside, what boiled at them, the largest force and moment on the tank with their times and whether the forces add up, the pressure at the points of the case with the words that must go with a wave's hit, whether the run came to its end, whether the surface broke, and the program's own remarks; and the verdict and text of verify.md when the two were compared. Each number names its file. Explain with these numbers and pass on programSaid, state, caseChangedSince and the caution.",
   schema: ReadSchema,
   async run(input, ctx) {
     const r = await tankResults(input.path, ctx)

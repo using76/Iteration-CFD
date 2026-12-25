@@ -25,7 +25,7 @@ const CSV = [
 ].join('\n')
 const h = parseTankHistory(CSV)!
 const result = (c: Partial<TankResult> = {}): TankResult => ({
-  kind: 'fast', dir: 'cases/a_ultrafast', source: 'cases/a_ultrafast/tankHistory.csv', history: { ...h, total: h.rows.length } as TankResult['history'], reached: 1, endTime: 1, state: 'whole', runId: null, stale: false, said: [], broke: false, liquidMass: 400, viewer: null, boilOff: null, walls: null, ...c,
+  kind: 'fast', dir: 'cases/a_ultrafast', source: 'cases/a_ultrafast/tankHistory.csv', history: { ...h, total: h.rows.length } as TankResult['history'], reached: 1, endTime: 1, state: 'whole', runId: null, stale: false, said: [], broke: false, liquidMass: 400, viewer: null, boilOff: null, walls: null, loads: null, pressures: null, ...c,
 })
 const withBoilOff = (c: Partial<TankResult> = {}): TankResult => {
   const r = result(c)

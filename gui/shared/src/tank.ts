@@ -17,6 +17,7 @@ import type { Locale } from './i18n'
 import { barOf, OFGPU_VOF_READS_FLUID, tankPhaseNames, TankSaturatedSchema, withTankNumbers, type TankCryogen, type TankSaturated } from './tankFluid'
 import { isNum, isObj, obj, type Json } from './tankJson'
 import { BULK_SUPERHEAT, tankBoilingBar, tankTooWarm } from './tankBoiling'
+import { isPointName, TANK_MAX_POINTS, tankMayShut, tankPointNear, tankPointOn, tankPointPlace, tankShutPlates } from './tankLoads'
 import { isWallFastOnly, isWallHistory, tankWallLimits } from './tankWalls'
 
 type Vec3 = [number, number, number]
@@ -118,6 +119,18 @@ export const TankFormSchema = z.object({
       moves: z.object({ surge: z.array(HarmonicSchema), sway: z.array(HarmonicSchema), heave: z.array(HarmonicSchema), roll: z.array(HarmonicSchema), pitch: z.array(HarmonicSchema), yaw: z.array(HarmonicSchema) }),
     })
     .nullable(),
+  loads: z
+    .object({
+      about: vec3.nullable().describe('The point the moments are about [along, across, up] from the middle of the floor, m; null = where the tank turns, or its middle'),
+      patches: z.array(z.string()).nullable().describe("Walls with columns of their own, by the program's names; null = all"),
+    })
+    .nullable()
+    .default(null)
+    .describe('The force and the moment on the tank at every step (vof.loads; ofgpu-ultrafast alone); null = not asked for'),
+  points: z
+    .array(z.object({ name: z.string().describe('Letters, digits and _'), at: vec3.describe('On a wall [along, across, up] from the middle of the floor, m') }))
+    .default([])
+    .describe('Points of the walls whose pressure is written at every step (vof.pressurePoints; ofgpu-ultrafast alone)'),
   endTime: z.number().positive().describe('s'),
   accurateStep: z.number().positive().nullable().describe('Longest time step of ofgpu-vof, s; null = the file states none'),
 })
@@ -316,7 +329,7 @@ export function tankCellsFor(f: TankForm, size: number): Vec3 {
   return tankExtent(f).map((e, i) => (f.flat && i === 0 ? 1 : Math.min(Math.max(Math.round(e / size), 2), 2048))) as Vec3
 }
 
-/** Another shape or size with the cells about as large, the tank as full, and the plates and the turning point where they were. */
+/** Another shape or size with the cells about as large, the tank as full, the plates and the turning point where they were, and the pressure points on the walls they were on. */
 export function withTankShape(f: TankForm, change: Partial<Pick<TankForm, 'shape' | 'size' | 'axis' | 'radius' | 'length' | 'headDepth' | 'flat'>>): TankForm {
   const cell = tankCellSize(f)
   const size = Math.min(...cell.filter((v, i) => v > 0 && !(f.flat && i === 0)))
@@ -328,7 +341,12 @@ export function withTankShape(f: TankForm, change: Partial<Pick<TankForm, 'shape
   now.forEach((v, i) => {
     if (v === was[i] && f.flat === g.flat) cells[i] = f.cells[i]
   })
-  return { ...g, cells, level: share === null ? null : f.shape === 'box' && g.shape === 'box' && was[2] === now[2] ? f.level : tankLevelAt(g, share) }
+  const moved = { ...g, cells }
+  const points = f.points.map((p) => {
+    const w = tankPointPlace(f, p.at)
+    return w ? { ...p, at: tankPointOn(moved, w, p.at[2], p.at) } : p
+  })
+  return { ...moved, points, level: share === null ? null : f.shape === 'box' && g.shape === 'box' && was[2] === now[2] ? f.level : tankLevelAt(g, share) }
 }
 
 // ---------------------------------------------------------------------------
@@ -338,7 +356,7 @@ export function withTankShape(f: TankForm, change: Partial<Pick<TankForm, 'shape
 const G = 9.81
 
 /** Inside half-length of the tank along axis `d` (0..2) on the line through x (from the tank's centre), or below 0. */
-function halfAlong(f: TankForm, d: number, x: readonly number[]): number {
+export function tankHalfAlong(f: TankForm, d: number, x: readonly number[]): number {
   const c = round(f)
   const e = tankExtent(f)
   if (!c) return x.every((v, i) => i === d || Math.abs(v) <= e[i] / 2) ? e[d] / 2 : -1
@@ -356,7 +374,7 @@ function halfAlong(f: TankForm, d: number, x: readonly number[]): number {
 
 /** Half the tank's width along `d` (0 along the ship, 1 across) at `level` m above its lowest point, in its middle; 0 outside. */
 export function tankHalfWidth(f: TankForm, d: 0 | 1, level: number): number {
-  return Math.max(halfAlong(f, d, [0, 0, level - tankExtent(f)[2] / 2]), 0)
+  return Math.max(tankHalfAlong(f, d, [0, 0, level - tankExtent(f)[2] / 2]), 0)
 }
 
 /**
@@ -390,7 +408,7 @@ function firstWave(f: TankForm, d: 0 | 1, level: number): number {
       for (let b = 0; b < (q === face ? 1 : m); b++) {
         x[p] = at(ijk[p] + (p === face ? 0 : (a + 0.5) / m), p)
         x[q] = at(ijk[q] + (q === face ? 0 : (b + 0.5) / m), q)
-        const half = halfAlong(f, line, x)
+        const half = tankHalfAlong(f, line, x)
         if (half > 0) sum += Math.max(Math.min(lo + h[line], half) - Math.max(lo, -half), 0) / h[line]
       }
     return sum / (face === null || face === line ? m * m : m)
@@ -604,7 +622,7 @@ export function caseSides(json: Json): CaseSide[] | null {
   return out
 }
 
-export type TankRead = { ok: true; form: TankForm; frame: TankFrame } | { ok: false; code: 'noVof' | 'mesh' | 'gravity' | 'phases' | 'sides' | 'evaporation' | 'tank' | 'motion' | 'run' | 'fluid' | 'gas'; reason: string }
+export type TankRead = { ok: true; form: TankForm; frame: TankFrame } | { ok: false; code: 'noVof' | 'mesh' | 'gravity' | 'phases' | 'sides' | 'evaporation' | 'tank' | 'motion' | 'run' | 'fluid' | 'gas' | 'loads'; reason: string }
 
 const no = (code: Extract<TankRead, { ok: false }>['code'], reason: string): TankRead => ({ ok: false, code, reason })
 
@@ -654,7 +672,7 @@ export function readTankForm(source: unknown, table: TankSaturated | null = null
     flat, shape, size: box, axis: 'along', radius: Math.min(box[1], box[2]) / 2, length: box[0], headDepth: 0,
     baffles: [], top: 'closed', level: null, cells: ship(cells), liquid, gas,
     sigma: isNum(vof.sigma) ? vof.sigma : 0,
-    fluid: null, evaporation: null, closed: null, buoyancy: false, beta: null, wall: { kind: 'unstated' }, motion: null, endTime: 1,
+    fluid: null, evaporation: null, closed: null, buoyancy: false, beta: null, wall: { kind: 'unstated' }, motion: null, loads: null, points: [], endTime: 1,
     accurateStep: isNum(obj(json.run).maxDeltaT) ? (obj(json.run).maxDeltaT as number) : null,
   }
   if (t && shape !== 'box') {
@@ -750,6 +768,17 @@ export function readTankForm(source: unknown, table: TankSaturated | null = null
       }
     }
     form.motion = { pivot: centre, ramp: isNum(m.rampTime) ? m.rampTime : 0, table: typeof m.table === 'string' ? m.table : null, moves }
+  }
+  if (vof.loads !== undefined) {
+    const q = vof.loads
+    const patches = isObj(q) && q.patches !== 'all' ? q.patches : undefined
+    if (!isObj(q) || (q.about !== undefined && !isVec(q.about)) || (patches !== undefined && !(Array.isArray(patches) && patches.every((p) => typeof p === 'string')))) return no('loads', 'vof.loads is not a point "about" and a list of walls "patches"')
+    form.loads = { about: isVec(q.about) ? rel(q.about) : null, patches: (patches as string[] | undefined) ?? null }
+  }
+  if (vof.pressurePoints !== undefined) {
+    const points = list(vof.pressurePoints).map(obj)
+    if (!points.length || points.some((p) => typeof p.name !== 'string' || !isVec(p.position))) return no('loads', 'vof.pressurePoints is not a list of points with a name and a position')
+    form.points = points.map((p) => ({ name: p.name as string, at: rel(p.position as Vec3) }))
   }
   const end = obj(json.run).endTime
   if (!isNum(end) || !(end > 0)) return no('run', 'run.endTime is not stated')
@@ -888,6 +917,10 @@ function overlay(f: TankForm, json: Json | null, frame: TankFrame, topAsRead: Ta
     ]
   }
 
+  // A wall that a change of the tank took away cannot have columns any more.
+  const wallNames = [...(f.shape === 'box' ? SIDES.filter((_, i) => !(flat && i >= 4) && !(f.top === 'open' && i === 2 * axes[2] + 1)).map((s) => names[s]) : ['tank']), ...f.baffles.map((_, i) => `baffle${i}`)]
+  const loadPatches = f.loads?.patches?.length ? ((q) => (q.length ? q : null))(f.loads.patches.filter((p) => wallNames.includes(p))) : f.loads?.patches
+
   const initial: Json = { T: heat ? heat.gasT : undefined }
   if (f.level !== null) {
     const old = obj(obj(list(obj(json?.initial).regions)[0]).box)
@@ -921,6 +954,8 @@ function overlay(f: TankForm, json: Json | null, frame: TankFrame, topAsRead: Ta
       gasSpace: f.closed ? { pressure: named ? undefined : (tankGasStart(f) ?? undefined), vent: f.closed.vent === null ? undefined : { setPressure: f.closed.vent } } : undefined,
       buoyancy: f.buoyancy || undefined,
       tank,
+      loads: f.loads ? { about: f.loads.about ? abs(f.loads.about) : undefined, patches: loadPatches ?? undefined } : undefined,
+      pressurePoints: f.points.length ? f.points.map((p) => ({ name: p.name, position: abs(p.at) })) : undefined,
     },
     patches,
     initial,
@@ -1021,7 +1056,7 @@ export function newTankForm(): TankForm {
     name: 'tank', flat: false, shape: 'box', size: [2, 1, 1], axis: 'along', radius: 0.5, length: 1, headDepth: 0.25, baffles: [], top: 'open', level: 0.5, cells: [80, 40, 40],
     liquid: { ...q.liquid }, gas: { ...q.gas }, sigma: q.sigma, fluid: null, evaporation: null, closed: null, buoyancy: false, beta: null, wall: { kind: 'insulated' },
     motion: { pivot: [0, 0, 0], ramp: 2, table: null, moves: { ...noMoves(), roll: [{ amplitude: 3, period: 2, phase: 0 }] } },
-    endTime: 10, accurateStep: null,
+    loads: { about: null, patches: null }, points: [], endTime: 10, accurateStep: null,
   }
   return { ...withTankEvaporation(f, true), accurateStep: tankAccurateStep(f) }
 }
@@ -1142,10 +1177,21 @@ export function tankNotes(f: TankForm): TankNote[] {
     if (TANK_MOVES.some((m) => f.motion!.moves[m].length > TANK_MAX_HARMONICS)) add('error', 'harmonics', `한 방향에 겹칠 수 있는 움직임은 ${TANK_MAX_HARMONICS}개까지입니다.`, `One direction takes ${TANK_MAX_HARMONICS} harmonics.`)
     if (f.flat && (['surge', 'pitch', 'yaw'] as const).some((m) => f.motion!.moves[m].length)) add('error', 'flatMotion', '단면으로 풀 때는 좌우 이동, 위아래 이동, 롤만 줄 수 있습니다.', 'A slice takes sway, heave and roll only.')
   }
-  // One room of the pressure for two: a closed tank is refused as the run starts, a held one runs on (THEORY.md 12.6).
-  const parted = f.baffles.some((b) => !b.holes.length && b.min === null && b.max === null)
-  if (parted && gas) add('error', 'plateDivides', '구멍 없는 칸막이가 밀폐 탱크를 두 방으로 나눕니다. 프로그램은 기체 압력을 하나로 보기 때문에 이런 탱크를 계산하지 않습니다. 칸막이에 칸 하나보다 큰 구멍을 내거나 크기를 줄이세요.', 'A plate without a hole parts the closed tank into rooms. The program knows one gas at one pressure and does not run such a tank. Give the plate a hole larger than a cell, or make it smaller.')
-  if (parted && !gas) add('warning', 'plateDivides', '구멍 없는 칸막이가 탱크를 두 방으로 나눕니다. 프로그램은 압력을 한 방처럼 풀기 때문에 액체의 움직임과 양이 틀릴 수 있습니다. 칸막이에 칸 하나보다 큰 구멍을 내거나 방마다 따로 계산하세요.', 'A plate without a hole parts the tank into rooms. The pressure is solved as that of one room, so the motion and the amount of the liquid may come out wrong. Give the plate a hole larger than a cell, or run each room by itself.')
+  // The pressure is solved as that of one room: the program refuses rooms unless each has an open side (THEORY.md 12.6).
+  if (tankShutPlates(f).length) {
+    if (gas) add('error', 'plateDivides', '구멍 없는 칸막이가 밀폐 탱크를 두 방으로 나눕니다. 프로그램은 기체 압력을 하나로 보기 때문에 이런 탱크를 계산하지 않습니다. 칸막이에 칸 하나보다 큰 구멍을 내거나 크기를 줄이세요.', 'A plate without a hole parts the closed tank into rooms. The program knows one gas at one pressure and does not run such a tank. Give the plate a hole larger than a cell, or make it smaller.')
+    else add('error', 'plateDivides', '구멍 없는 칸막이가 탱크를 서로 통하지 않는 방으로 나누고, 그 가운데 사방이 막힌 방이 있습니다. 프로그램은 압력을 한 방처럼 풀기 때문에 이런 탱크를 계산하지 않습니다. 칸막이에 칸 하나보다 큰 구멍을 내면 방이 이어집니다. 세운 칸막이라면 탱크 위를 열어도 됩니다.', 'A plate parts the tank into rooms that share no opening, one or more of them closed all round. The pressure is solved as that of one room, so the program does not run it. A hole in the plate, of a cell or more, joins them; with upright plates an open top does too.')
+  }
+  else if (tankMayShut(f)) add('warning', 'plateDivides', '구멍 없는 칸막이가 둥근 탱크를 서로 통하지 않는 방으로 나눕니다. 방마다 열린 위쪽에 닿는지는 칸에 달려 있고, 닿지 않는 방이 있으면 프로그램이 계산을 시작하지 않습니다. 칸막이에 칸 하나보다 큰 구멍을 내면 방이 이어집니다.', 'A plate without a hole parts the round tank into rooms that share no opening. Whether each of them reaches the open top depends on the cells; where one does not, the program refuses the tank as it starts. A hole in the plate, of a cell or more, joins them.')
+  if (f.points.length > TANK_MAX_POINTS) add('error', 'pointMany', `압력을 재는 점은 ${TANK_MAX_POINTS}개까지입니다.`, `The program takes ${TANK_MAX_POINTS} pressure points.`)
+  f.points.forEach((p, i) => {
+    if (!isPointName(p.name)) add('error', 'pointName', `압력을 재는 점 ${i + 1}: 이름은 띄어쓰기 없이 글자, 숫자, 밑줄(_)로 적으세요.`, `Pressure point ${i + 1}: its name takes letters, digits and _, without spaces.`)
+    else if (f.points.findIndex((o) => o.name === p.name) < i) add('error', 'pointTwice', `압력을 재는 점 두 개의 이름이 같습니다: "${p.name}". 이름은 서로 달라야 합니다.`, `The name "${p.name}" is given to two pressure points.`)
+    if (!ext.every((v) => v > 0) || f.cells.some((n) => !(n > 0))) return
+    const q = tankPointNear(f, p.at)
+    if (q.is === 'far') add('error', 'pointFar', `압력을 재는 점 "${p.name}"의 자리가 가장 가까운 벽에서 ${short(q.distance)} m 떨어져 있습니다. 한 칸(${short(q.limit)} m)보다 멀면 계산하지 않습니다. 압력은 벽에서만 나오니 벽을 골라 놓으세요.`, `The pressure point "${p.name}" is ${short(q.distance)} m from the nearest wall, more than a cell (${short(q.limit)} m), and the program refuses it: the pressure is given at the walls. Choose a wall for it.`)
+    else if (q.is === 'maybe') add('warning', 'pointFar', `압력을 재는 점 "${p.name}"의 자리가 벽에서 ${short(q.distance)} m 떨어져 있어 한 칸(${short(q.limit)} m)보다 멉니다. 프로그램이 받지 않을 수 있습니다. 벽을 골라 놓으세요.`, `The pressure point "${p.name}" is ${short(q.distance)} m from the wall, more than a cell (${short(q.limit)} m): the program may refuse it. Choose a wall for it.`)
+  })
   if (out.some((n) => n.level === 'error')) return out
 
   for (const r of tankResonances(f).filter((r) => r.near)) {
@@ -1219,6 +1265,7 @@ export function tankSummary(f: TankForm): Record<string, unknown> {
     estimatedWallTime_s: { fast: Number(cost.fast.toPrecision(2)), accurate: tankNeedsFast(f) ? null : Number(cost.accurate.toPrecision(2)), note: 'rough estimate, from speeds measured on an RTX 5070 Ti' },
     fluid: tankFluidOf(f) ?? 'custom', ...(f.fluid && tankFluidOf(f) === f.fluid.name ? { pressure_bar: barOf(f.fluid.pressure), boilingT_K: f.fluid.TSat, fluidByNameInCase: f.fluid.named, numbersNotOfTheTable: tankOwnNumbers(f) } : {}),
     gasPressure: f.closed ? { closed: true, start_bar: tankGasStart(f) && barOf(tankGasStart(f)!), vent_bar: f.closed.vent && barOf(f.closed.vent) } : 'held', buoyancy: f.buoyancy, wallBoiling: f.evaporation?.boiling ? { computed: true, liquidMayBeAboveBoiling_K: f.evaporation.bulkSuperheat ?? BULK_SUPERHEAT } : { computed: false, cannotBecause: tankBoilingBar(f) }, onlyFastSolver: tankAccurateBar(f),
+    loads: f.loads ? { computed: true, momentsAbout_m: f.loads.about ?? f.motion?.pivot ?? [0, 0, tidy(tankExtent(f)[2] / 2)] } : { computed: false }, pressurePoints: f.points,
   }
 }
 
@@ -1268,7 +1315,7 @@ export function thinTankHistory(h: TankHistory, max: number, keep: readonly stri
 
 /** The lines of a run's log that a reader of its numbers must see, as the program wrote them. */
 export function tankRunWords(log: readonly string[]): { said: string[]; broke: boolean | null } {
-  const said = log.map((l) => l.trim()).filter((l) => /^(evaporated:? |liquid volume: |the surface (broke|did not break|passes)|liquid left through|boil-off: |vent: |note: )/.test(l) || /\bNOT applied\b/.test(l) || /^warning/i.test(l))
+  const said = log.map((l) => l.trim()).filter((l) => /^(evaporated:? |liquid volume: |the surface (broke|did not break|passes)|liquid left through|boil-off: |vent: |note: |loads: |forceBalance: )/.test(l) || /\bNOT applied\b/.test(l) || /^warning/i.test(l))
   const broke = said.some((l) => l.startsWith('the surface broke')) ? true : said.some((l) => l.startsWith('the surface did not break')) ? false : null
   return { said: [...new Set(said)].slice(0, 40), broke }
 }

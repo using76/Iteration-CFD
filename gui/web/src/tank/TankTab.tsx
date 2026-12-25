@@ -3,7 +3,7 @@
 // The tank tab (GUI-02): set a tank up, run it fast or accurately, check one
 // against the other, and see what came out. The server reads and writes the case
 // file and the tables; the runs are the run manager's, as the assistant's are.
-import { newTankForm, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankSaturated, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
+import { newTankForm, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankSaturated, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { basename, useLocale, useNow, useT, type Translate } from '../app/hooks'
 import { tankRunLabel } from '../app/runName'
@@ -295,6 +295,11 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
                     {n.code === 'named' && form.fluid ? (
                       <button className="btn btn-sm" data-testid="tank-write-numbers" onClick={() => setForm({ ...form, fluid: { ...form.fluid!, named: false } })}>
                         {t('tank.writeNumbers')}
+                      </button>
+                    ) : null}
+                    {n.code === 'plateDivides' ? (
+                      <button className="btn btn-sm" data-testid="tank-make-holes" onClick={() => setForm(withTankHoles(form))}>
+                        {t('tank.load.hole')}
                       </button>
                     ) : null}
                   </div>

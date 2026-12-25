@@ -74,22 +74,28 @@ describe('case_validate', () => {
   it.skipIf(!knows)("refuses what ofgpu-ultrafast refuses of a wall, in its words, on the box's sides and round the tank, and takes what it takes", async () => {
     const missed: string[] = []
     let refused = 0
-    for (const where of ['patches', 'tank'] as const) for (const [i, [name, wall]] of WALLS.entries()) {
-      if (where === 'patches' && name.endsWith('plain')) continue
-      const t = made(wall, where)
-      const file = path.join(ws.root, 'cases', `w_${where}_${i}.jsonc`)
-      await fsp.writeFile(file, t)
-      const said = await checkTank(file, ctx)
-      const mine = (await validateCaseText(t, 'cases/w.jsonc', ws.root)).errors
-      const line = said.lines.map((l) => l.replace(/^ofgpu-ultrafast: /, '')).find((l) => /^(vof|patches)[.[]/.test(l)) ?? ''
-      if ((mine.length === 0) !== said.ok) missed.push(`${where} ${name}: program ${said.ok ? 'takes it' : `says ${said.lines.join(' | ')}`}; mine ${JSON.stringify(mine)}`)
-      // A plain wall of the box is the schema's.
-      if (said.ok || !line || (where === 'patches' && /plain|no layer/.test(name))) continue
-      refused++
-      const [key, words] = [line.slice(0, line.indexOf(': ')), line.slice(line.indexOf(': ') + 2)]
-      const pointer = `/${key.replace(/^patches\["[^"]*"\]/, 'patches.0').replaceAll('.', '/')}`
-      if (!mine.some((e) => e.pointer === pointer && e.message === words)) missed.push(`${where} ${name}: program "${pointer}: ${words}"; mine ${JSON.stringify(mine)}`)
+    const left = (['patches', 'tank'] as const).flatMap((where) => WALLS.map(([name, wall], i) => ({ where, name, wall, i })))
+    // Four at a time: one after another they take minutes on a busy machine.
+    const ask = async () => {
+      for (let q = left.shift(); q; q = left.shift()) {
+        const { where, name, wall, i } = q
+        if (where === 'patches' && name.endsWith('plain')) continue
+        const t = made(wall, where)
+        const file = path.join(ws.root, 'cases', `w_${where}_${i}.jsonc`)
+        await fsp.writeFile(file, t)
+        const said = await checkTank(file, ctx)
+        const mine = (await validateCaseText(t, 'cases/w.jsonc', ws.root)).errors
+        const line = said.lines.map((l) => l.replace(/^ofgpu-ultrafast: /, '')).find((l) => /^(vof|patches)[.[]/.test(l)) ?? ''
+        if ((mine.length === 0) !== said.ok) missed.push(`${where} ${name}: program ${said.ok ? 'takes it' : `says ${said.lines.join(' | ')}`}; mine ${JSON.stringify(mine)}`)
+        // A plain wall of the box is the schema's.
+        if (said.ok || !line || (where === 'patches' && /plain|no layer/.test(name))) continue
+        refused++
+        const [key, words] = [line.slice(0, line.indexOf(': ')), line.slice(line.indexOf(': ') + 2)]
+        const pointer = `/${key.replace(/^patches\["[^"]*"\]/, 'patches.0').replaceAll('.', '/')}`
+        if (!mine.some((e) => e.pointer === pointer && e.message === words)) missed.push(`${where} ${name}: program "${pointer}: ${words}"; mine ${JSON.stringify(mine)}`)
+      }
     }
+    await Promise.all(Array.from({ length: 4 }, ask))
     expect(missed).toEqual([])
     expect(refused).toBeGreaterThan(40)
   }, 240_000)

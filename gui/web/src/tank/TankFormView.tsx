@@ -3,8 +3,8 @@
 // The tank form: a function of the form's value, in the words of the person who
 // carries the liquid. The solver's own terms are under "자세히".
 import {
-  barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
-  type TankBaffle, type TankCryogen, type TankFluid, type TankFluidId, type TankFluidRange, type TankForm, type TankMove, type TankPhase, type TankWall, type TankWords,
+  barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
+  type TankBaffle, type TankCryogen, type TankFluid, type TankFluidId, type TankFluidRange, type TankForm, type TankMove, type TankPhase, type TankWall, type TankWallPlace, type TankWords,
 } from '@cfd/shared'
 import { memo, useDeferredValue, useState, type ReactNode } from 'react'
 import type { Translate } from '../app/hooks'
@@ -483,6 +483,86 @@ function GasRows({ form: f, t, onChange }: Omit<TankFormViewProps, 'isNew'>) {
   )
 }
 
+/** A wall in the reader's words; a side of a plate by the way the plate stands. */
+export function placeName(f: TankForm, w: TankWallPlace, t: Translate): string {
+  const plate = /^plate(\d+)([-+])$/.exec(w)
+  return plate ? t(`tank.load.plate${f.baffles[Number(plate[1])].normal}${plate[2] as '-' | '+'}`, { n: Number(plate[1]) + 1 }) : t(`tank.load.${w as 'fore'}`)
+}
+
+/** Whether the force on the tank is written, and the points of the walls whose pressure is. */
+export function LoadsCard({ form: f, t, onChange }: TankFormViewProps) {
+  // The wall last chosen for a point: on an edge two walls have the same place, and the list must not jump between them.
+  const [chosen, setChosen] = useState<Record<number, TankWallPlace | null>>({})
+  const places = tankWallPlaces(f)
+  const set = (i: number, c: Partial<TankForm['points'][number]>) => onChange({ ...f, points: f.points.map((p, k) => (k === i ? { ...p, ...c } : p)) })
+  return (
+    <Card id="loads" title={t('tank.load.card')}>
+      <Row label={t('tank.load.on')} hint={t('tank.load.hint')}>
+        <Choice id="tank-loads" label={t('tank.load.on')} value={f.loads ? 'on' : 'off'} options={[{ value: 'off', label: t('tank.load.off') }, { value: 'on', label: t('tank.load.yes') }]} onChange={(v) => (v === 'on') !== (f.loads !== null) && onChange({ ...f, loads: v === 'on' ? { about: null, patches: null } : null })} />
+      </Row>
+      <p className="tank-label">
+        {t('tank.load.points')} <small>{t('tank.load.pointsHint')}</small>
+      </p>
+      {f.points.map((p, i) => {
+        const was = chosen[i]
+        const same = (w: TankWallPlace) => tankPointOn(f, w, p.at[2], p.at).every((v, k) => Math.abs(v - p.at[k]) < 1e-9)
+        const w = was && places.includes(was) && same(was) ? was : tankPointPlace(f, p.at)
+        return (
+          <div className="tank-item" key={i} data-testid={`tank-point-${i}`}>
+            <b>{p.name}</b>
+            <button
+              type="button" className="icon-btn" title={t('common.close')}
+              onClick={() => {
+                setChosen({})
+                onChange({ ...f, points: f.points.filter((_, k) => k !== i) })
+              }}
+            >
+              <Icon name="trash" size={13} />
+            </button>
+            <Row label={t('tank.load.name')}>
+              <input type="text" className="tank-text" value={p.name} aria-label={t('tank.load.name')} data-testid={`tank-point-name-${i}`} onChange={(e) => set(i, { name: e.target.value })} />
+            </Row>
+            <Row label={t('tank.load.wall')}>
+              <Pick
+                id={`tank-point-wall-${i}`} label={t('tank.load.wall')} value={w ?? 'own'}
+                options={[...places.map((x) => ({ value: x as TankWallPlace | 'own', label: placeName(f, x, t) })), ...(w ? [] : [{ value: 'own' as const, label: t('tank.load.own'), disabled: true }])]}
+                onChange={(x) => {
+                  if (x === 'own') return
+                  setChosen({ ...chosen, [i]: x })
+                  set(i, { at: tankPointOn(f, x, p.at[2]) })
+                }}
+              />
+            </Row>
+            {w && tankPlaceHasHeight(f, w) ? (
+              <Row label={t('tank.load.height')}>
+                <Num
+                  id={`tank-point-height-${i}`} value={p.at[2]} unit="m"
+                  onChange={(v) => {
+                    if (v === null || v < 0) return
+                    setChosen({ ...chosen, [i]: w })
+                    set(i, { at: tankPointOn(f, w, v, p.at) })
+                  }}
+                />
+              </Row>
+            ) : null}
+            <details open={!w}>
+              <summary>{t('tank.load.xyz')}</summary>
+              {([0, 1, 2] as const).filter((d) => !(f.flat && d === 0)).map((d) => (
+                <Row key={d} label={t(`tank.load.${(['along', 'across', 'up'] as const)[d]}`)}>
+                  <Num id={`tank-point-${i}-${d}`} value={p.at[d]} unit="m" onChange={(v) => v !== null && set(i, { at: p.at.map((x, k) => (k === d ? v : x)) as [number, number, number] })} />
+                </Row>
+              ))}
+            </details>
+          </div>
+        )
+      })}
+      <button type="button" className="btn btn-sm" data-testid="tank-add-point" disabled={f.points.length >= TANK_MAX_POINTS} onClick={() => onChange({ ...f, points: [...f.points, newTankPoint(f)] })}>
+        <Icon name="plus" size={12} /> {t('tank.load.add')}
+      </button>
+    </Card>
+  )
+}
+
 /** "빠르게 12초, 정확하게 25분"; without the second for a tank the accurate program does not know. */
 export function estimateText(f: TankForm, t: Translate): string {
   const cost = tankCost(f)
@@ -622,6 +702,20 @@ export function DetailsCard({ form: f, t, onChange }: TankFormViewProps) {
           </Row>
         </>
       ) : null}
+      {f.loads ? (
+        <>
+          <Row label={t('tank.load.about')} hint={t('tank.load.aboutHint')}>
+            <Choice id="tank-about" label={t('tank.load.about')} value={f.loads.about ? 'own' : 'usual'} options={[{ value: 'usual', label: t('tank.load.aboutUsual') }, { value: 'own', label: t('tank.load.aboutOwn') }]} onChange={(v) => onChange({ ...f, loads: { ...f.loads!, about: v === 'own' ? (f.loads!.about ?? f.motion?.pivot ?? [0, 0, tankExtent(f)[2] / 2]) : null } })} />
+          </Row>
+          {f.loads.about
+            ? ([0, 1, 2] as const).filter((d) => !(f.flat && d === 0)).map((d) => (
+                <Row key={`about${d}`} label={`${t('tank.load.about')}: ${t(`tank.load.${(['along', 'across', 'up'] as const)[d]}`)}`}>
+                  <Num id={`tank-about-${d}`} value={f.loads!.about![d]} unit="m" onChange={(v) => v !== null && onChange({ ...f, loads: { ...f.loads!, about: f.loads!.about!.map((x, k) => (k === d ? v : x)) as [number, number, number] } })} />
+                </Row>
+              ))
+            : null}
+        </>
+      ) : null}
       {([0, 1, 2] as const).filter((i) => !(f.flat && i === 0)).map((i) => (
         <Row key={i} label={`${t('tank.cells')}: ${t(i === 0 ? 'tank.length' : i === 1 ? 'tank.width' : 'tank.height')}`}>
           <Num value={f.cells[i]} unit="" step="1" onChange={(v) => v !== null && Number.isInteger(v) && v > 0 && onChange({ ...f, cells: f.cells.map((n, k) => (k === i ? v : n)) as TankForm['cells'] })} />
@@ -641,6 +735,7 @@ export function TankFormView(p: TankFormViewProps) {
       <FillCard {...p} />
       <MotionCard {...p} />
       <HeatCard {...p} />
+      <LoadsCard {...p} />
       <RunCard {...p} />
       <DetailsCard {...p} />
     </div>

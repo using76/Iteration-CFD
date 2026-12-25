@@ -7,11 +7,12 @@
 // running run when launch throws (launch() below).
 import path from 'node:path'
 import readline from 'node:readline'
-import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, tankBoilingKeys, tankGasOf, tankWallKeys, jsonCaseOutputDir, LogLineParser, OFGPU_VOF_READS_FLUID, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunStatus } from '@cfd/shared'
+import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, tankBoilingKeys, tankGasOf, tankLoadKeys, tankWallKeys, jsonCaseOutputDir, LogLineParser, OFGPU_VOF_READS_FLUID, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunStatus } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
 import { createGpuMonitor, type GpuMonitor } from '../gpu/index.js'
 import { silentLogger, type Logger } from '../log.js'
 import { readCaseJsonc } from '../formats/casejsonc.js'
+import { tankCopyOf, writeTankCopy } from '../formats/tankCopy.js'
 import { resolveInWorkspace } from '../workspace/paths.js'
 import { availableBinaries as detectBinaries, buildArgv, dispatch, killTree, readsNoCase, runHeaderLine, type DispatchOptions, type SpawnedRun } from './dispatch.js'
 import { collectRunProvenance } from './provenance.js'
@@ -39,6 +40,8 @@ interface LiveRun {
   waiters: Set<() => void>
   exited: (() => void) | null
   usesGpu: boolean
+  /** The program gets a copy of the case without the keys of ofgpu-ultrafast that ask for output alone. */
+  copies: boolean
 }
 
 export interface RunManagerDeps {
@@ -120,6 +123,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
       waiters: new Set(),
       exited: null,
       usesGpu: false,
+      copies: false,
     })
     const n = Number(/^r_(\d+)$/.exec(info.id)?.[1] ?? 0)
     if (n > counter) counter = n
@@ -216,9 +220,12 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
         return
       }
       const precision = r.info.precision ?? DEFAULT_RUN_PRECISION
-      const spawned = spawnRun({ config, binary: r.info.binary, argv: buildArgv({ casePath: r.info.casePath, positionals: r.positionals, args: r.args }, r.info.binary), cwd: config.workspaceRoot, precision })
+      // Written now and not when the run was asked for: like any run it takes the case as it is when its turn comes.
+      const given = r.copies ? await writeTankCopy(config.workspaceRoot, r.info.casePath!) : r.info.casePath
+      const spawned = spawnRun({ config, binary: r.info.binary, argv: buildArgv({ casePath: given, positionals: r.positionals, args: r.args }, r.info.binary), cwd: config.workspaceRoot, precision })
       // The run header (F32-19), before the child's first line: which build this run is.
       if (!getBinary(r.info.binary)?.pipeline) appendLines(r, [{ text: runHeaderLine(r.info.binary, precision, spawned.mode === 'real' ? (spawned.argv[0] ?? null) : null), stream: 'system' }])
+      if (r.copies) appendLines(r, [{ text: `studio: ${given} is ${r.info.casePath} without vof.loads and vof.pressurePoints, which ofgpu-vof does not know; the results are beside it`, stream: 'system' }])
       r.proc = spawned
       r.info.argv = spawned.argv
       r.info.mode = spawned.mode
@@ -347,9 +354,9 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
   }
 
   /** What ofgpu-vof cannot run, alone or as the second program of a check: said here, before a run is made of it, with what to do. */
-  async function refuseForVof(binary: string, casePath: string | null, args: StartRunOptions['args']): Promise<void> {
+  async function refuseForVof(binary: string, casePath: string | null, args: StartRunOptions['args']): Promise<{ copies: boolean }> {
     const alone = binary === 'ofgpu-vof'
-    if (!(alone || (binary === 'ofgpu-ultrafast-verify' && args.some((a) => a.flag === '-with'))) || !casePath || !isJsonCase(casePath)) return
+    if (!(alone || (binary === 'ofgpu-ultrafast-verify' && args.some((a) => a.flag === '-with'))) || !casePath || !isJsonCase(casePath)) return { copies: false }
     const { json } = await readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath)
     const FAST_ALONE = 'Run ofgpu-ultrafast, and check it with ofgpu-ultrafast-verify and -fine: the same program on finer cells, a test of the cells and not a second opinion.'
     const gas = tankGasOf(json)
@@ -359,6 +366,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     const [boiling] = tankBoilingKeys(json)
     if (boiling) throw new RunRequestError(400, `${casePath} states boiling at the walls (${boiling}), which ofgpu-ultrafast alone knows. ${FAST_ALONE}`)
     if (alone && !OFGPU_VOF_READS_FLUID && isTankNamed(json)) throw new RunRequestError(400, `${casePath} names its fluid (vof.fluid), which ofgpu-vof does not read. Either compare the two programs with ofgpu-ultrafast-verify and -with ofgpu-vof, which hands ofgpu-vof the numbers, or write the numbers into the case first: "숫자로 바꿔 쓰기" / "Write the numbers" in its tank tab, or tank_set with writeNumbers true.`)
+    return { copies: alone && tankLoadKeys(json).length > 0 }
   }
 
   /** The physical time a transient case ends at, for the progress of its run: the option's, else the case's; null when neither says. */
@@ -413,8 +421,9 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
 
     async start(opts) {
       if (closing) throw new RunRequestError(503, 'the server is shutting down')
-      const { spec, casePath, outputRoot, precision, args } = validate(opts)
-      await refuseForVof(spec.name, casePath, args)
+      const { spec, casePath, outputRoot: usual, precision, args } = validate(opts)
+      const { copies } = await refuseForVof(spec.name, casePath, args)
+      const outputRoot = copies ? tankCopyOf(casePath!).dir : usual
       const id = `r_${++counter}`
       // A mesh run a client started without saying so is still a mesh run:
       // the label is how a client tells mesh runs from solver runs.
@@ -473,6 +482,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
         waiters: new Set(),
         exited: null,
         usesGpu: spec.gpu,
+        copies,
       }
       runs.set(id, r)
       emit({ type: 'started', run: snapshot(r) })

@@ -160,18 +160,20 @@ describe('case_validate', () => {
     }
   })
 
-  it.skipIf(!knows)('three refusals need the mesh: `-check` takes the case and the run says them as it starts', async () => {
-    const rows: Array<[string, (d: Doc) => void, RegExp]> = [
-      ['warm liquid', (d) => void ((d.initial.regions as T[])[0].T = 24), /^initial\.T: 0\.000 m below the surface there is liquid 3\.77\d K above saturation/],
-      ['full', both((d) => delete d.vof.gasSpace, (d) => void ((d.initial.regions as T[])[0].box = { min: [-9, -9, -9], max: [9, 9, 9] })), /^vof\.phaseChange\.boiling: the tank is full/],
-      ['rooms', both(inTank(plain[1]), (d) => void ((d.vof.tank as T).baffles = [{ normal: 'x', at: 0.6 }])), /^vof\.tank\.baffles: part the closed tank into 2 rooms/],
+  it.skipIf(!knows)('three refusals need the mesh, and the program says them with `-check` or, before UF-09, as the run starts; two of them are told here', async () => {
+    const rows: Array<[string, (d: Doc) => void, RegExp, string | null]> = [
+      ['warm liquid', (d) => void ((d.initial.regions as T[])[0].T = 24), /^initial\.T: 0\.000 m below the surface there is liquid 3\.77\d K above saturation/, '/initial/T'],
+      ['full', both((d) => delete d.vof.gasSpace, (d) => void ((d.initial.regions as T[])[0].box = { min: [-9, -9, -9], max: [9, 9, 9] })), /^vof\.phaseChange\.boiling: the tank is full/, null],
+      ['rooms', both(inTank(plain[1]), (d) => void ((d.vof.tank as T).baffles = [{ normal: 'x', at: 0.6 }])), /^vof\.tank\.baffles: part the closed tank into 2 rooms/, '/vof/tank/baffles'],
     ]
-    for (const [name, f, words] of rows) {
+    for (const [name, f, words, pointer] of rows) {
       const file = path.join(ws.root, 'cases', 'mesh.jsonc')
       await fsp.writeFile(file, made(f))
-      expect(await check(file), name).toBeNull()
-      const ran = spawnSync(EXE!, [file, '-endTime', '0.01', '-noWrite'], { encoding: 'utf8' })
-      expect([name, ran.status, ran.stderr.replace(/^ofgpu-ultrafast: /, '')]).toEqual([name, 1, expect.stringMatching(words)])
+      const said = (await check(file)) ?? spawnSync(EXE!, [file, '-endTime', '0.01', '-noWrite'], { encoding: 'utf8' }).stderr.trim().split('\n').at(-1)!.replace(/^ofgpu-ultrafast: /, '')
+      expect([name, said]).toEqual([name, expect.stringMatching(words)])
+      const { errors } = await validateCaseText(await fsp.readFile(file, 'utf8'), 'cases/mesh.jsonc', ws.root)
+      expect([name, errors.map((e) => e.pointer)]).toEqual([name, pointer ? [pointer] : []])
+      if (name === 'warm liquid') expect(said).toBe(`initial.T: ${errors[0].message}`)
     }
   }, 60_000)
 })

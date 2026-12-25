@@ -2,8 +2,8 @@
 // and named directories, VTK files.
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { jsonCaseOutputDir } from '@cfd/shared'
 import { readFoamFieldHeader } from './foam.js'
+import { accurateOutput } from './tankCopy.js'
 
 export interface TimeDirInfo {
   /** Directory name as on disk ("0", "0.5", "1e-05", "4000", "results"). */
@@ -221,7 +221,7 @@ export async function resolveResultRoot(absPath: string): Promise<ResultRoot> {
   if (st.isDirectory()) return classifyDir(absPath)
   const ext = path.extname(absPath).toLowerCase()
   if (ext === '.jsonc' || ext === '.json') {
-    const rootAbs = jsonCaseOutputDir(absPath)
+    const rootAbs = path.normalize(await accurateOutput('', absPath))
     const [vtk, polyMeshDir] = await Promise.all([listVtk(rootAbs), findPolyMeshDir(rootAbs)])
     return { kind: 'jsoncCase', rootAbs, caseJsoncAbs: absPath, timeDir: null, vtk, vtkFile: null, polyMeshDirAbs: polyMeshDir, hasPolyMesh: polyMeshDir !== null }
   }

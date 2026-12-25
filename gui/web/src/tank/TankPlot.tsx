@@ -27,7 +27,8 @@ export function ticks(lo: number, hi: number, n: number): number[] {
   const step = [1, 2, 5, 10].map((m) => m * p).find((s) => s >= raw * 0.999)!
   const out: number[] = []
   for (let i = Math.ceil(lo / step - 1e-9); i * step <= hi + 1e-9 * step; i++) out.push(Number((i * step).toPrecision(12)))
-  return out
+  // One tick alone gives no scale.
+  return out.length < 2 && n < 32 ? ticks(lo, hi, 2 * n) : out
 }
 
 /** The ticks as text: as many digits as it takes that no two read the same. */
@@ -39,7 +40,7 @@ export function tickLabels(v: readonly number[]): string[] {
   return v.map(String)
 }
 
-export function range(lines: readonly PlotLine[], key: 'x' | 'y'): [number, number] | null {
+export function range(lines: readonly PlotLine[], key: 'x' | 'y', span = 0): [number, number] | null {
   let [lo, hi] = [Infinity, -Infinity]
   for (const l of lines)
     for (const v of l[key]) {
@@ -48,6 +49,7 @@ export function range(lines: readonly PlotLine[], key: 'x' | 'y'): [number, numb
       if (v > hi) hi = v
     }
   if (lo > hi) return null
+  if (hi - lo < span) return [(lo + hi - span) / 2, (lo + hi + span) / 2]
   // A quantity that only the last digits of the table move is a level line, not a storm.
   if (hi - lo <= 1e-6 * Math.max(Math.abs(lo), Math.abs(hi))) {
     const d = Math.abs(lo) * 0.05 || 1
@@ -77,9 +79,9 @@ const nearest = (xs: readonly (number | null)[], x: number): number => {
   return best
 }
 
-export function TankPlot({ id, title, unit, xLabel, lines, note, path }: { id: string; title: string; unit: string; xLabel: string; lines: PlotLine[]; note?: string; /** A path and no curve over time: the hover would not know which passage is meant. */ path?: boolean }) {
+export function TankPlot({ id, title, unit, xLabel, lines, note, path, span }: { id: string; title: string; unit: string; xLabel: string; lines: PlotLine[]; note?: string; /** A path and no curve over time: the hover would not know which passage is meant. */ path?: boolean; /** The least the upright axis covers: what is small beside it looks small. */ span?: number }) {
   const [hover, setHover] = useState<number | null>(null)
-  const [xr, yr] = [range(lines, 'x'), range(lines, 'y')]
+  const [xr, yr] = [range(lines, 'x'), range(lines, 'y', span)]
   if (!xr || !yr) return null
   const X = (v: number) => PAD.left + ((v - xr[0]) / (xr[1] - xr[0])) * (W - PAD.left - PAD.right)
   const Y = (v: number) => H - PAD.bottom - ((v - yr[0]) / (yr[1] - yr[0])) * (H - PAD.top - PAD.bottom)

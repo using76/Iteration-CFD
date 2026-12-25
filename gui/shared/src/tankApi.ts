@@ -5,6 +5,7 @@ import type { Vec3 } from './viewerCommands'
 import type { TankForm, TankHistory, TankNote } from './tank'
 import type { TankBoilOff } from './tankGas'
 import type { TankWallHeat } from './tankWalls'
+import type { TankLoads, TankPressures } from './tankLoads'
 import type { TankFluidRange, TankSaturated, TankWords } from './tankFluid'
 
 /** The program's own `-check` of the saved file; `ran` false says why there was none. */
@@ -70,6 +71,9 @@ export interface TankResult {
   boilOff: TankBoilOff | null
   /** The heat of walls that have a history, over the run; null when the case has none. */
   walls: TankWallHeat | null
+  /** The force on the tank and its walls, and the pressure at the points of the case; null when the run was not asked for them. */
+  loads: TankLoads | null
+  pressures: TankPressures | null
   /** Something the 3-D viewer opens, or null. */
   viewer: string | null
 }

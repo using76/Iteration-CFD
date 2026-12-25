@@ -63,6 +63,10 @@
 .tank-open { stroke: var(--bg-panel); stroke-width: 3; stroke-dasharray: 4 4; }
 .tank-liquid { fill: var(--tank-liquid); }
 .tank-plate { stroke: var(--fg); stroke-width: 1.6; }
+.tank-dot { fill: var(--tank-accurate); stroke: var(--bg-panel); stroke-width: 1; }
+.tank-view .tank-dot-name { fill: var(--fg); font-size: 10px; }
+.tank-loads { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 6px; }
+.tank-loads h4 { margin: 6px 0 0; font-size: var(--fs-md); }
 .tank-runbar { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--accent-soft); font-size: var(--fs-sm); }
 .tank-runbar .progress { flex: 1; min-width: 60px; }
 .tank-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-bottom: 12px; }

@@ -53,6 +53,18 @@ function View({ f, d, title }: { f: TankForm; d: 0 | 1; title: string }) {
           hi = Math.min(hi, b.max?.[2] ?? hi)
           return hi > lo ? line(at(b.at, lo), at(b.at, hi), String(i)) : null
         })}
+        {f.points.map((p, i) => {
+          const [x, y] = at(p.at[d], p.at[2]).split(',').map(Number)
+          const right = p.at[d] > 0
+          // Points that this view shows at one place are named together, by the first of them.
+          const here = f.points.filter((o) => at(o.at[d], o.at[2]) === at(p.at[d], p.at[2]))
+          return (
+            <g key={`p${i}`} data-testid={`tank-dot-${d}-${i}`}>
+              <circle className="tank-dot" cx={x} cy={y} r={3.5} />
+              {f.points.length <= 6 && here[0] === p ? <text className="tank-dot-name" x={x + (right ? -7 : 7)} y={y - 5} textAnchor={right ? 'end' : 'start'}>{here.map((o) => o.name).join(', ')}</text> : null}
+            </g>
+          )
+        })}
         <text x="112" y="162" textAnchor="middle">{`${shown(w)} m`}</text>
         <text x={112 - (w / 2) * scale - 4} y={145 - (h * scale) / 2} textAnchor="end" className="tank-side">{`${shown(h)} m`}</text>
       </svg>

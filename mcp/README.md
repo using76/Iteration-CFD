@@ -168,6 +168,16 @@ wall. `"boiling": "poolBoiling"` in `vof.phaseChange` boils liquid at walls hot 
 heat may be wrong by a factor of two or three. In a closed tank whose pressure rises, the boiled mass (`wallBoiled`) and
 the pressure depend on the cells: check with `finerCells` before you use a figure.
 
+탱크가 받는 힘은 `"loads": {}`을 `vof`에 넣으면 `tankLoads.csv`에, 벽 위 점의 압력은
+`"pressurePoints": [{"name": "P1", "position": [0, 0.3, 0.4]}]`을 넣으면 `tankPressures.csv`에 스텝마다 적힙니다.
+`ultrafast`만 아는 항목이라 `vof`를 따로 돌리려면 두 항목을 빼야 합니다. `ofgpu_verify`는 알아서 뺍니다.
+파도가 부딪히는 순간의 가장 큰 압력은 칸을 잘게 나눌수록 커지므로 설계 값으로 쓰거나 인용하지 마십시오.
+
+`"loads": {}` in `vof` writes the force and the moment on the tank to `tankLoads.csv`, and `pressurePoints` the pressure at
+points of its walls to `tankPressures.csv`, both at every step. `ultrafast` alone knows the two keys: take them out before you
+run `vof` on its own (`ofgpu_verify` does so by itself). The largest pressure where a wave hits grows as the cells shrink: it
+is no design figure and must not be quoted.
+
 ---
 
 ## 5. 해 보기 / A first conversation
