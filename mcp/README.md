@@ -104,6 +104,7 @@ stdio로 JSON-RPC를 주고받는 표준 MCP 서버입니다. 실행 명령은
 | `ofgpu_generate_mesh` | 바로 돌릴 수 있는 케이스 생성. `stl`을 주면 컷셀로 형상을 파냅니다 | |
 | `ofgpu_solve` | 솔버 11종 중 하나 실행, 잔차나 스텝 로그의 끝부분을 돌려줍니다 | |
 | `ofgpu_verify` | 빠른 출렁임 솔버(`ultrafast`)의 답을 정확한 솔버(`vof`)나 더 잘게 나눈 격자와 비교하고 판정이 든 보고서를 돌려줍니다 | |
+| `ofgpu_fluid` | 액화가스(질소·수소·이산화탄소·메탄·산소)와 그 증기가 그 절대압력에서 갖는 끓는점·증발잠열·밀도·점도 등. GPU를 쓰지 않습니다 | ○ |
 | `ofgpu_validate` | 검증 스위트 실행 (인위해법·해석해·공개 벤치마크) | ○ |
 | `ofgpu_read_case_file` | 케이스 파일 한 개 읽기 (최대 400줄) | ○ |
 
@@ -133,6 +134,13 @@ command line and runs nothing.
 `against: "vof"`는 정확한 솔버를 함께 돌리므로 몇 분에서 몇 시간이 걸립니다. 시간 제한은
 `OFGPU_MCP_TIMEOUT_S`입니다. 보고서는 케이스 옆의 `<케이스>_verify/verify.md`에도 남습니다.
 두 솔버가 맞는다는 것이 실험과 맞는다는 뜻은 아닙니다.
+
+액화가스는 케이스에 이름과 절대압력(Pa)만 적어도 됩니다. `"fluid": "nitrogen", "pressure": 101325`를 `vof`에
+넣으면 `ultrafast`와 `ofgpu_verify`가 두 상의 값을 표에서 채웁니다. `vof`만 돌리려면 값을 숫자로 적어야 합니다.
+그 숫자는 `ofgpu_fluid`가 알려 줍니다.
+
+`ofgpu_fluid` gives a cryogen's numbers at a pressure. A case may name the fluid (`vof.fluid`, `vof.pressure`)
+for `ultrafast` and `ofgpu_verify`; `vof` on its own needs the numbers.
 
 ---
 

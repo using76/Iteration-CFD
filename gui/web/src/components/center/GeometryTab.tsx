@@ -40,6 +40,8 @@ export function GeometryTab({ path, active }: { path: string; active: boolean })
   const t = useT()
   const mountRef = useRef<HTMLDivElement | null>(null)
   const refsRef = useRef<SceneRefs | null>(null)
+  /** The file the camera was last set for. */
+  const fittedRef = useRef<string | null>(null)
   const activeRef = useRef(active)
   activeRef.current = active
   // The studio state this tab edits — part visibility, selection, renames and
@@ -126,7 +128,8 @@ export function GeometryTab({ path, active }: { path: string; active: boolean })
       for (const h of refs.helpers) refs.scene.remove(h)
       refs.helpers = []
     }
-    const fitCamera = (info: GeometryInfo) => {
+    // A shape read again after its file changed is looked at from where the user stands.
+    const fitCamera = (info: GeometryInfo, first: boolean) => {
       const refs = refsRef.current
       if (!refs) return
       const min = new THREE.Vector3(...info.bounds.min)
@@ -138,9 +141,9 @@ export function GeometryTab({ path, active }: { path: string; active: boolean })
       const dir = new THREE.Vector3(1, -0.8, 0.75).normalize()
       refs.camera.near = radius / 500
       refs.camera.far = radius * 200
-      refs.camera.position.copy(center).add(dir.multiplyScalar(radius * 2.6))
+      if (first) refs.camera.position.copy(center).add(dir.multiplyScalar(radius * 2.6))
       refs.camera.updateProjectionMatrix()
-      refs.controls.target.copy(center)
+      if (first) refs.controls.target.copy(center)
       refs.controls.update()
       const gridSize = Math.max(size.x, size.y, radius) * 3
       // GridHelper is born in the XZ plane; the ground here is the XY plane.
@@ -177,11 +180,13 @@ export function GeometryTab({ path, active }: { path: string; active: boolean })
         // The composed studio matrix is pushed by the sync effect below; three
         // must not overwrite it from the identity position/quaternion/scale.
         mesh.matrixAutoUpdate = false
+        const first = fittedRef.current !== path
+        fittedRef.current = path
         clearScene()
         refs.mesh = mesh
         refs.materials = materials
         refs.scene.add(mesh)
-        fitCamera(info)
+        fitCamera(info, first)
       } catch (err) {
         if (!cancelled) useGeometryStore.getState().setError(path, err instanceof Error ? err.message : String(err))
       }

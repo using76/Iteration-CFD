@@ -1000,6 +1000,7 @@ export const REST = {
   tank: '/api/tank',
   /** GET ?path=: the results beside that case (tankHistory.csv of each run, verify.md). */
   tankResults: '/api/tank/results',
+  tankFluid: '/api/tank/fluid',
   fsTree: '/api/fs/tree',
   fsFile: '/api/fs/file',
   fsSearch: '/api/fs/search',

@@ -1,12 +1,12 @@
 // The tank tab (GUI-02): the form says what a tank is before it says what a solver needs, the plots draw
 // the numbers of the table, and a result carries its state and the program's own warnings.
-import { newTankForm, parseTankHistory, tankVolume, ViewerCommandSchema, withTankEvaporation, withTankFluid, withTankShape, type TankForm, type TankResult, type TankResultsReply } from '@cfd/shared'
+import { newTankForm, parseTankHistory, tankVolume, ViewerCommandSchema, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, type TankForm, type TankSaturated, type TankResult, type TankResultsReply } from '@cfd/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { tx, type UiKey } from '../i18n/extra'
 import type { Translate } from '../app/hooks'
 import { TankDrawing } from './TankDrawing'
-import { TankFormView, wallTime } from './TankFormView'
+import { TankFormView, wallTime, type TankFluids } from './TankFormView'
 import { strokes, ticks } from './TankPlot'
 import { evaporation, plotLines, TankResultsView, TankVerifyView } from './TankResultsView'
 import { keepsTank, tankViewCommands } from './tankView'
@@ -77,6 +77,54 @@ describe('the tank form', () => {
   })
 })
 
+describe('the fluid and its pressure (GUI-04)', () => {
+  /** As `ofgpu-ultrafast fluid nitrogen 300000` printed it. */
+  const N2: TankSaturated = { TSat: 87.9072631, latentHeat: 183961.86, liquid: { cp: 2117.58557, kappa: 0.123929018, mu: 0.000110029794, rho: 755.711696 }, molarMass: 0.02801348, name: 'nitrogen', pressure: 300000, sigma: 0.00656557023, vapour: { cp: 1233.53355, kappa: 0.00855527138, mu: 6.30085462e-6, rho: 12.6702524 } }
+  const ranges = (['nitrogen', 'parahydrogen', 'normalHydrogen', 'carbonDioxide', 'methane', 'oxygen'] as const).map((name) => ({ name, pressure: name === 'carbonDioxide' ? ([517964.46, 3537589] as [number, number]) : ([12519.78, 1792757.7] as [number, number]), temperature: [60, 100] as [number, number] }))
+  const table = (ask: TankFluids['ask'] = null): TankFluids => ({ ranges, ask, onAsk: () => {}, onDrop: () => {} })
+  const card = (f: TankForm, fluids?: TankFluids, t = ko) => {
+    const html = renderToStaticMarkup(<TankFormView form={f} isNew t={t} onChange={() => {}} fluids={fluids} />)
+    return html.slice(html.indexOf('data-testid="tank-card-fill"'), html.indexOf('data-testid="tank-card-motion"'))
+  }
+  const listed = (html: string) => [...html.slice(html.indexOf('tank-fluid'), html.indexOf('</select>')).matchAll(/<option value="([^"]+)"/g)].map((m) => m[1])
+  const f = withTankSaturated(newTankForm(), N2)
+
+  it('six cryogens, water and own numbers, with the pressure and what it makes of the liquid', () => {
+    const html = card(f, table())
+    expect(listed(html)).toEqual(['nitrogen', 'parahydrogen', 'normalHydrogen', 'carbonDioxide', 'methane', 'oxygen', 'water', 'custom'])
+    expect(html).toMatch(/data-testid="tank-pressure"[^>]*value="3"/)
+    const words = text(html)
+    for (const w of ['87.907 K (-185.2 °C)', '184 kJ/kg', '755.7 / 12.67 kg/m³', '0.126~17.9 bar', '3 bar에서']) expect(words).toContain(w)
+    expect(text(card(f, table(), en))).not.toMatch(/[가-힣]|tank\.[a-z]/)
+  })
+
+  it('without the program: the round numbers, and that there is no pressure to set', () => {
+    const html = card(newTankForm())
+    expect(listed(html)).toEqual(['LN2', 'LH2', 'LCO2', 'water', 'custom'])
+    expect(html).not.toContain('data-testid="tank-pressure"')
+    expect(text(html)).toContain('압력은 여기서 정할 수 없습니다')
+  })
+
+  it('a case with the round numbers keeps them, by their name, beside the table', () => {
+    const html = card(newTankForm(), table())
+    expect(listed(html)).toEqual(['nitrogen', 'parahydrogen', 'normalHydrogen', 'carbonDioxide', 'methane', 'oxygen', 'LN2', 'water', 'custom'])
+    expect(text(html)).toContain('액화질소 (LN2), 어림값')
+  })
+
+  it('a refused pressure stays in its box with the words, and what the tank still holds', () => {
+    const html = card(f, table({ name: 'carbonDioxide', pressure: 400000, words: { ko: '이산화탄소 4 bar: 액체가 없습니다', en: 'no liquid' } }))
+    expect(html).toMatch(/data-testid="tank-pressure"[^>]*value="4"/)
+    expect(text(html)).toContain('이산화탄소 4 bar: 액체가 없습니다. 탱크는 아직 액화질소 (LN2), 3 bar의 값입니다.')
+    expect(text(card(f, table({ name: 'carbonDioxide', pressure: 400000, words: { ko: 'x', en: 'no liquid' } }), en))).toContain('no liquid. The tank still has')
+  })
+
+  it('numbers stated beside the name are told', () => {
+    const named = { ...f, sigma: 0, liquid: { ...f.liquid, rho: 700 }, fluid: { ...f.fluid!, named: true } }
+    expect(text(card(named, table()))).toContain('이 파일에 적힌 값을 쓰는 것: 액체 밀도, 표면장력')
+    expect(text(card(f, table()))).not.toContain('이 파일에 적힌 값')
+  })
+})
+
 describe('the buttons', () => {
   const form = newTankForm()
   it('command lines: pictures at equal steps, the check against the accurate program or, for a round tank, finer cells', () => {
@@ -118,6 +166,10 @@ describe('the 3-D view', () => {
       { type: 'setRepresentation', mode: 'surface', opacity: 0 },
       { type: 'addPlate', id: 'tank-baffle-1', ...plate, label: 'Baffle 1' },
     ])
+    // C378: the liquid lets a plate that stands in it be seen; without plates it is solid.
+    const liquid = (c: ReturnType<typeof tankViewCommands>) => c.find((x) => 'id' in x && x.id === 'tank-liquid') as { opacity?: number }
+    expect(liquid(cmds).opacity).toBeLessThan(0.7)
+    expect(liquid(tankViewCommands({ ...shaped, plates: [] }, en)).opacity).toBeUndefined()
     // ofgpu-vof runs a plain box alone.
     expect(tankViewCommands({ ...shaped, result: result({ kind: 'accurate', viewer: 'cases/a_jsonc' }) }, en)).toHaveLength(3)
     expect(tankViewCommands({ ...shaped, flat: true }, en).map((c) => c.type)).toEqual(['load', 'addPlate'])

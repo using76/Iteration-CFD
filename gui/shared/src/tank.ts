@@ -14,6 +14,7 @@
 // in no edit, so a file read and written back keeps every byte.
 import { z } from 'zod'
 import type { Locale } from './i18n'
+import { barOf, OFGPU_VOF_READS_FLUID, tankPhaseNames, TankSaturatedSchema, withTankNumbers, type TankCryogen, type TankSaturated } from './tankFluid'
 
 type Vec3 = [number, number, number]
 const vec3 = z.tuple([z.number(), z.number(), z.number()])
@@ -71,6 +72,10 @@ export const TankFormSchema = z.object({
   liquid: PhaseSchema,
   gas: PhaseSchema,
   sigma: z.number().nonnegative().describe('Surface tension, N/m; ofgpu-vof alone applies it'),
+  fluid: TankSaturatedSchema.extend({ named: z.boolean().describe('The case states vof.fluid and vof.pressure, which ofgpu-ultrafast alone reads; false = the numbers, for both programs') })
+    .nullable()
+    .default(null)
+    .describe('The table the numbers above are from; null = none'),
   evaporation: z
     .object({
       boilingT: z.number().positive().describe('Temperature the surface is held at, K'),
@@ -122,8 +127,11 @@ export interface TankFluid {
   source: string
 }
 
+/** What may be told apart in the form: a fluid of the table, one of the round ones below, or neither. */
+export type TankFluidId = TankCryogen | TankFluid['id']
+
 const CRYO_SOURCE = 'ultrafast-mode/tests/common/mod.rs, FLUIDS: round values near 1 atm (carbon dioxide near 0.7 MPa)'
-/** The two programs have no list of fluids of their own yet (`vof.fluid`), so the numbers are those of the repository's own cases and tests. */
+/** Water, and the round numbers of the repository's own cases and tests: cryogens on a machine without ofgpu-ultrafast, which has the table (tankFluid.ts), and in cases written before it. */
 export const TANK_FLUIDS: readonly TankFluid[] = [
   { id: 'LN2', liquid: { name: 'liquidNitrogen', rho: 806.1, mu: 1.6e-4, cp: 2041, kappa: 0.146 }, gas: { name: 'nitrogenGas', rho: 4.612, mu: 5.4e-6, cp: 1124, kappa: 0.0075 }, sigma: 8.9e-3, boiling: { T: 77.355, latentHeat: 1.992e5 }, source: `${CRYO_SOURCE}; surface tension from rust/tests/shared/vof_heat_cases.rs` },
   { id: 'LH2', liquid: { name: 'liquidHydrogen', rho: 70.85, mu: 1.32e-5, cp: 9700, kappa: 0.1035 }, gas: { name: 'hydrogenGas', rho: 1.338, mu: 1.1e-6, cp: 12000, kappa: 0.0169 }, sigma: 0, boiling: { T: 20.3, latentHeat: 4.46e5 }, source: `${CRYO_SOURCE}; no surface tension there, so none is set` },
@@ -131,26 +139,71 @@ export const TANK_FLUIDS: readonly TankFluid[] = [
   { id: 'water', liquid: { name: 'water', rho: 998.2, mu: 1.002e-3, cp: null, kappa: null }, gas: { name: 'air', rho: 1.2, mu: 1.8e-5, cp: null, kappa: null }, sigma: 0.0728, boiling: null, source: 'cases/sloshingTank.jsonc: water and air at 20 degrees C' },
 ]
 
-/** The fluid whose numbers the form has, or null: numbers of the user's own. */
-export function tankFluidOf(f: TankForm): TankFluid['id'] | null {
+type Side = 'liquid' | 'gas'
+const TABLE_SIDE = { liquid: 'liquid', gas: 'vapour' } as const
+/** The numbers of the form that are not the table's: `liquid.rho`, `sigma`, `evaporation.boilingT`, ... */
+export function tankOwnNumbers(f: TankForm): string[] {
+  const t = f.fluid
+  if (!t) return []
+  const keys = f.evaporation ? (['rho', 'mu', 'cp', 'kappa'] as const) : (['rho', 'mu'] as const)
+  const own = (['liquid', 'gas'] as Side[]).flatMap((s) => keys.filter((k) => f[s][k] !== t[TABLE_SIDE[s]][k]).map((k) => `${s}.${k}`))
+  if (f.sigma !== t.sigma) own.push('sigma')
+  if (f.evaporation && f.evaporation.boilingT !== t.TSat) own.push('evaporation.boilingT')
+  if (f.evaporation && f.evaporation.latentHeat !== t.latentHeat) own.push('evaporation.latentHeat')
+  return own
+}
+
+/** The fluid whose numbers the form has, or null: numbers of the user's own. A case that names its fluid holds that one, whatever numbers it states beside the name. */
+export function tankFluidOf(f: TankForm): TankFluidId | null {
+  if (f.fluid && (f.fluid.named || !tankOwnNumbers(f).length)) return f.fluid.name
   const same = (a: TankPhase, b: TankPhase) => a.rho === b.rho && a.mu === b.mu && (!f.evaporation || (a.cp === b.cp && a.kappa === b.kappa))
   return TANK_FLUIDS.find((q) => same(f.liquid, q.liquid) && same(f.gas, q.gas) && (!f.evaporation || (q.boiling?.T === f.evaporation.boilingT && q.boiling.latentHeat === f.evaporation.latentHeat)))?.id ?? null
 }
 
-/** The form with another fluid's numbers. The start: the liquid 1 K above boiling, the gas at boiling. */
+/** The form with water or another fluid's round numbers. The start: the liquid 1 K above boiling, the gas at boiling. */
 export function withTankFluid(f: TankForm, id: TankFluid['id']): TankForm {
   const q = TANK_FLUIDS.find((x) => x.id === id)!
   const heat = f.evaporation && q.boiling ? { ...f.evaporation, boilingT: q.boiling.T, latentHeat: q.boiling.latentHeat, liquidT: tidy(q.boiling.T + 1), gasT: q.boiling.T } : null
-  return { ...f, liquid: { ...q.liquid }, gas: { ...q.gas }, sigma: q.sigma, evaporation: heat }
+  return { ...f, liquid: { ...q.liquid }, gas: { ...q.gas }, sigma: q.sigma, evaporation: heat, fluid: null }
 }
 
-/** Evaporation switched on or off with the fluid's own numbers; null when the numbers are the user's and name no boiling point. */
+const kelvin = (v: number): number => Number(v.toFixed(6))
+
+/**
+ * The form with a fluid of the table. Another pressure of the same fluid keeps how far liquid and gas were from boiling,
+ * and in a case that names its fluid the numbers it states itself; another fluid starts 1 K above boiling with the gas at it.
+ */
+export function withTankSaturated(f: TankForm, t: TankSaturated): TankForm {
+  const [liquidName, gasName] = tankPhaseNames(t.name)
+  const old = tankFluidOf(f) === t.name ? f.fluid : null
+  const own = new Set(old?.named ? tankOwnNumbers(f) : [])
+  const phase = (s: Side, name: string): TankPhase => {
+    const [p, q] = [f[s], t[TABLE_SIDE[s]]]
+    const pick = (k: keyof typeof q) => (own.has(`${s}.${k}`) ? p[k] : q[k])
+    return { name: old ? p.name : name, rho: pick('rho')!, mu: pick('mu')!, cp: pick('cp'), kappa: pick('kappa') }
+  }
+  const heat = f.evaporation
+  const boilingT = heat && own.has('evaporation.boilingT') ? heat.boilingT : t.TSat
+  return {
+    ...f, liquid: phase('liquid', liquidName), gas: phase('gas', gasName), sigma: own.has('sigma') ? f.sigma : t.sigma,
+    evaporation: heat && {
+      ...heat, boilingT, latentHeat: own.has('evaporation.latentHeat') ? heat.latentHeat : t.latentHeat,
+      liquidT: kelvin(boilingT + (old ? heat.liquidT - heat.boilingT : 1)), gasT: kelvin(boilingT + (old ? heat.gasT - heat.boilingT : 0)),
+    },
+    fluid: { ...t, named: f.fluid?.named ?? false },
+  }
+}
+
+/** Evaporation switched on or off with the fluid's own numbers; numbers of the user's that name no boiling point give way to liquid nitrogen's. */
 export function withTankEvaporation(f: TankForm, on: boolean): TankForm {
   if (!on) return { ...f, evaporation: null }
+  const wall: TankWall = f.wall.kind === 'unstated' ? { kind: 'insulated' } : f.wall
+  const start = (T: number, latentHeat: number): TankForm['evaporation'] => ({ boilingT: T, latentHeat, liquidT: kelvin(T + 1), gasT: kelvin(T), layer: 'age', layerAge: 0, renewal: null })
+  const t = f.fluid
+  if (t) return { ...f, wall, liquid: { ...f.liquid, cp: f.liquid.cp ?? t.liquid.cp, kappa: f.liquid.kappa ?? t.liquid.kappa }, gas: { ...f.gas, cp: f.gas.cp ?? t.vapour.cp, kappa: f.gas.kappa ?? t.vapour.kappa }, evaporation: start(t.TSat, t.latentHeat) }
   const q = TANK_FLUIDS.find((x) => x.id === tankFluidOf({ ...f, evaporation: null }))
   if (!q?.boiling) return withTankEvaporation(withTankFluid({ ...f, evaporation: null }, 'LN2'), true)
-  const wall: TankWall = f.wall.kind === 'unstated' ? { kind: 'insulated' } : f.wall
-  return { ...f, wall, liquid: { ...q.liquid, name: f.liquid.name }, gas: { ...q.gas, name: f.gas.name }, evaporation: { boilingT: q.boiling.T, latentHeat: q.boiling.latentHeat, liquidT: tidy(q.boiling.T + 1), gasT: q.boiling.T, layer: 'age', layerAge: 0, renewal: null } }
+  return { ...f, wall, liquid: { ...q.liquid, name: f.liquid.name }, gas: { ...q.gas, name: f.gas.name }, evaporation: start(q.boiling.T, q.boiling.latentHeat) }
 }
 
 // ---------------------------------------------------------------------------
@@ -507,12 +560,19 @@ function caseSides(json: Json): CaseSide[] | null {
   return out
 }
 
-export type TankRead = { ok: true; form: TankForm; frame: TankFrame } | { ok: false; code: 'noVof' | 'mesh' | 'gravity' | 'phases' | 'sides' | 'evaporation' | 'tank' | 'motion' | 'run'; reason: string }
+export type TankRead = { ok: true; form: TankForm; frame: TankFrame } | { ok: false; code: 'noVof' | 'mesh' | 'gravity' | 'phases' | 'sides' | 'evaporation' | 'tank' | 'motion' | 'run' | 'fluid'; reason: string }
 
 const no = (code: Extract<TankRead, { ok: false }>['code'], reason: string): TankRead => ({ ok: false, code, reason })
 
-/** Read a case into the form, or say in a sentence why the form cannot show it (the file itself is then the way to edit it). */
-export function readTankForm(json: unknown): TankRead {
+/** The case states its fluid by name (`vof.fluid`), or tries to. */
+export const isTankNamed = (json: unknown): boolean => isObj(json) && isObj(json.vof) && (json.vof.fluid !== undefined || json.vof.pressure !== undefined)
+
+/** Read a case into the form, `table` being that of the fluid it says it holds (tankFluidClaim), or say in a sentence why the form cannot show it (the file itself is then the way to edit it). */
+export function readTankForm(source: unknown, table: TankSaturated | null = null): TankRead {
+  // A case that names its fluid is read with the table's numbers in it; one with numbers is that fluid's when they are the same.
+  const named = isTankNamed(source)
+  if (named && !table) return no('fluid', 'the case names its fluid (vof.fluid), and its numbers are not known here')
+  const json = named ? withTankNumbers(source, table!) : source
   if (!isObj(json) || !isObj(json.vof)) return no('noVof', 'the case has no vof block: it is not a tank with a liquid and a gas')
   const mesh = obj(json.mesh)
   const bounds = obj(mesh.bounds)
@@ -550,7 +610,7 @@ export function readTankForm(json: unknown): TankRead {
     flat, shape, size: box, axis: 'along', radius: Math.min(box[1], box[2]) / 2, length: box[0], headDepth: 0,
     baffles: [], top: 'closed', level: null, cells: ship(cells), liquid, gas,
     sigma: isNum(vof.sigma) ? vof.sigma : 0,
-    evaporation: null, wall: { kind: 'unstated' }, motion: null, endTime: 1,
+    fluid: null, evaporation: null, wall: { kind: 'unstated' }, motion: null, endTime: 1,
     accurateStep: isNum(obj(json.run).maxDeltaT) ? (obj(json.run).maxDeltaT as number) : null,
   }
   if (t && shape !== 'box') {
@@ -634,6 +694,7 @@ export function readTankForm(json: unknown): TankRead {
   const end = obj(json.run).endTime
   if (!isNum(end) || !(end > 0)) return no('run', 'run.endTime is not stated')
   form.endTime = end
+  if (table && (named || !tankOwnNumbers({ ...form, fluid: { ...table, named } }).length)) form.fluid = { ...table, named }
   return { ok: true, form, frame: { axes, flat } }
 }
 
@@ -772,6 +833,8 @@ function overlay(f: TankForm, json: Json | null, frame: TankFrame, topAsRead: Ta
     name: f.name,
     mesh: { bounds: { min: back(corner), max: back(corner.map((v, i) => v + ext[i])) }, cells: back(f.cells) },
     vof: {
+      fluid: f.fluid?.named ? f.fluid.name : undefined,
+      pressure: f.fluid?.named ? f.fluid.pressure : undefined,
       phases: [phase(f.liquid, 0), phase(f.gas, 1)],
       sigma: f.sigma,
       motion: motion ?? undefined,
@@ -810,16 +873,52 @@ function difference(a: unknown, b: unknown, path: Array<string | number>, out: T
   } else if (JSON.stringify(clean(a)) !== JSON.stringify(clean(b))) out.push({ path, value: clean(b) })
 }
 
+/**
+ * What a case that names its fluid states itself: without the numbers that come from the table. `before` is the file as it
+ * is, by what it states; after a change a number equal to the table's is left to the name, unless the file states it already.
+ */
+function withoutTable(o: Json, source: Json, fluid: TankForm['fluid'], before: boolean): Json {
+  if (!fluid?.named) return o
+  const vof = obj(o.vof)
+  const own = obj(source.vof)
+  const drop = (to: Json, from: Json, key: string, value: unknown) => {
+    if (before ? from[key] === undefined : to[key] === value && from[key] !== value) delete to[key]
+  }
+  tankPhaseNames(fluid.name).forEach((name, i) => {
+    const [to, from] = [obj(list(vof.phases)[i]), obj(list(own.phases)[i])]
+    for (const [key, value] of Object.entries({ name, ...[fluid.liquid, fluid.vapour][i] })) drop(to, from, key, value)
+  })
+  drop(vof, own, 'sigma', fluid.sigma)
+  if (isObj(vof.phaseChange)) {
+    drop(vof.phaseChange, obj(own.phaseChange), 'TSat', fluid.TSat)
+    drop(vof.phaseChange, obj(own.phaseChange), 'latentHeat', fluid.latentHeat)
+  }
+  return o
+}
+
 /** The edits that bring a case to the form; none when nothing was changed. Throws when the form cannot show the case. */
-export function tankEdits(json: unknown, form: TankForm): TankEdit[] {
-  const read = readTankForm(json)
+export function tankEdits(json: unknown, form: TankForm, table: TankSaturated | null = null): TankEdit[] {
+  const read = readTankForm(json, table)
   if (!read.ok) throw new Error(read.reason)
-  const out: TankEdit[] = []
-  const before = overlay(read.form, json as Json, read.frame, read.form.top)
+  let out: TankEdit[] = []
+  const source = json as Json
+  const full = read.form.fluid?.named ? withTankNumbers(source, read.form.fluid) : source
   const f = { ...form, flat: read.form.flat }
-  difference(before, overlay(f, json as Json, read.frame, read.form.top), [], out)
+  const before = withoutTable(overlay(read.form, full, read.frame, read.form.top), source, read.form.fluid, true)
+  const after = withoutTable(overlay(f, full, read.frame, read.form.top), source, f.fluid, false)
+  difference(before, after, [], out)
+  // An array the file does not have is written whole: there is no second phase to set before there is a first.
+  const inPhases = (e: TankEdit) => e.path[0] === 'vof' && e.path[1] === 'phases'
+  if (obj(source.vof).phases === undefined && out.some(inPhases)) out = [...out.filter((e) => !inPhases(e)), { path: ['vof', 'phases'], value: clean(obj(after.vof).phases) }]
+  // An open side of the file with no temperature gets all of it, not the vapour's number alone; one with a condition of its own keeps it.
+  out = out.flatMap((e) => {
+    if (e.path[0] !== 'patches' || e.path[3] !== 'inletValue') return [e]
+    const [T, next] = [source, after].map((o) => obj(list(o.patches)[e.path[1] as number]).T)
+    if (T === undefined) return [{ path: e.path.slice(0, 3), value: clean(next) }]
+    return obj(T).type === 'inletOutlet' ? [e] : []
+  })
   // A form that is saved with evaporation states the walls: without T one program insulates them and the other holds them.
-  if (out.length && f.evaporation && f.wall.kind === 'unstated') return tankEdits(json, { ...form, wall: { kind: 'insulated' } })
+  if (out.length && f.evaporation && f.wall.kind === 'unstated') return tankEdits(json, { ...form, wall: { kind: 'insulated' } }, table)
   return out
 }
 
@@ -828,7 +927,7 @@ export function newTankForm(): TankForm {
   const q = TANK_FLUIDS[0]
   const f: TankForm = {
     name: 'tank', flat: false, shape: 'box', size: [2, 1, 1], axis: 'along', radius: 0.5, length: 1, headDepth: 0.25, baffles: [], top: 'open', level: 0.5, cells: [80, 40, 40],
-    liquid: { ...q.liquid }, gas: { ...q.gas }, sigma: q.sigma, evaporation: null, wall: { kind: 'insulated' },
+    liquid: { ...q.liquid }, gas: { ...q.gas }, sigma: q.sigma, fluid: null, evaporation: null, wall: { kind: 'insulated' },
     motion: { pivot: [0, 0, 0], ramp: 2, table: null, moves: { ...noMoves(), roll: [{ amplitude: 3, period: 2, phase: 0 }] } },
     endTime: 10, accurateStep: null,
   }
@@ -841,7 +940,8 @@ export function newTankCase(form: TankForm, schemaPath = '../docs/schema/case-1.
   const frame: TankFrame = { axes: f.flat ? [2, 0, 1] : [0, 1, 2], flat: f.flat }
   const o = clean(overlay(f, null, frame, null)) as Record<string, Json>
   const step = f.accurateStep ?? tankAccurateStep(f)
-  const fluid = TANK_FLUIDS.find((q) => q.id === tankFluidOf(f))
+  const id = tankFluidOf(f)
+  const source = id && id === f.fluid?.name ? `${id} at ${f.fluid.pressure} Pa, absolute, at saturation (ofgpu-ultrafast fluid)` : (TANK_FLUIDS.find((q) => q.id === id)?.source ?? "the user's own")
   const json: Json = {
     $schema: schemaPath,
     name: f.name,
@@ -869,7 +969,7 @@ export function newTankCase(form: TankForm, schemaPath = '../docs/schema/case-1.
     `// ${f.name}: a tank made with the studio's tank form.`,
     '// Fast: ofgpu-ultrafast. Accurate: ofgpu-vof (not with vof.tank, which it does not know).',
     `// ${f.flat ? 'A slice across the ship: x is across, y is up, z is the thickness of the slice.' : 'x is along the ship, y across it, z up.'}`,
-    `// The fluids' numbers: ${fluid ? fluid.source : "the user's own"}.`,
+    `// The fluids' numbers: ${source}.`,
   ]
   return `${head.join('\n')}\n${pretty(json, '')}\n`
 }
@@ -941,6 +1041,7 @@ export function tankNotes(f: TankForm): TankNote[] {
     add('warning', 'resonance', `${ko} 주기 ${short(r.period)} s가 액체의 고유 주기 ${short(r.own)} s와 20 % 안으로 가깝습니다. 출렁임이 크게 자랄 수 있습니다.`, `The ${en} period, ${short(r.period)} s, is within 20 % of the liquid's own, ${short(r.own)} s: the sloshing can grow large.`)
   }
   if (f.motion?.table) add('info', 'table', '표로 준 움직임은 고유 주기와 견주지 않습니다.', "A motion from a table is not compared with the liquid's own period.")
+  if (tankNamedBar(f)) add('info', 'named', '이 파일은 유체를 이름과 압력으로 적었습니다(vof.fluid). 빠른 계산과 검증은 그대로 됩니다. 정확한 계산만 따로 하려면 숫자로 바꿔 써야 합니다.', 'This file states its fluid by name and pressure (vof.fluid). The fast run and the check take it as it is; the accurate program on its own needs the numbers written out.')
   if (f.baffles.length) add('info', 'platesPeriod', '고유 주기는 칸막이가 없는 탱크의 값입니다.', "The liquid's own period is that of the tank without its baffles.")
   if (tankAccurateBar(f) === 'sealed') add('info', 'sealed', '위가 막힌 탱크의 증발은 빠른 계산만 풉니다. 정확한 계산은 증기가 빠져나갈 곳이 있어야 합니다. 정확한 계산과 견주려면 "탱크 위"를 열림으로 바꾸세요.', 'Only the fast program evaporates in a closed tank: the accurate one needs a way out for the vapour. To compare with it, open the top of the tank.')
   if (tankAccurateBar(f) === 'shape') add('info', 'shape', '정확한 계산 프로그램은 이 탱크 모양이나 칸막이를 모릅니다. 빠른 계산만 됩니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다.', 'The accurate program does not know this shape or these baffles: only the fast one runs it, and is checked against itself on finer cells.')
@@ -958,6 +1059,9 @@ export function tankNotes(f: TankForm): TankNote[] {
 
 /** ofgpu-vof does not know vof.tank, so a tank that needs it runs in the fast program alone. */
 export const tankNeedsFast = (f: TankForm): boolean => tankAccurateBar(f) !== null
+
+/** ofgpu-vof does not read a fluid's name: started on its own it needs the numbers; `verify` writes them out for it. */
+export const tankNamedBar = (f: TankForm): boolean => !OFGPU_VOF_READS_FLUID && f.fluid !== null && f.fluid.named
 
 /** Why ofgpu-vof refuses this tank: it reads no vof.tank, and evaporates only where a side lets the vapour out. */
 export function tankAccurateBar(f: TankForm): 'shape' | 'sealed' | null {
@@ -977,7 +1081,7 @@ export function tankSummary(f: TankForm): Record<string, unknown> {
     cells: cost.cells, cellSize_m: tankCellSize(f).map((v) => Number(v.toPrecision(4))),
     ownPeriod_s: { along: own.along && Number(own.along.toPrecision(4)), across: own.across && Number(own.across.toPrecision(4)) },
     estimatedWallTime_s: { fast: Number(cost.fast.toPrecision(2)), accurate: tankNeedsFast(f) ? null : Number(cost.accurate.toPrecision(2)), note: 'rough estimate, from speeds measured on an RTX 5070 Ti' },
-    fluid: tankFluidOf(f) ?? 'custom',
+    fluid: tankFluidOf(f) ?? 'custom', ...(f.fluid && tankFluidOf(f) === f.fluid.name ? { pressure_bar: barOf(f.fluid.pressure), boilingT_K: f.fluid.TSat, fluidByNameInCase: f.fluid.named, numbersNotOfTheTable: tankOwnNumbers(f) } : {}),
   }
 }
 

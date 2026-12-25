@@ -76,9 +76,9 @@ export function visibleBounds(manifest: ViewerDataset, positions: ArrayLike<numb
   return seen ? { min: [...min], max: [...max] } : copyOfBounds(manifest)
 }
 
-/** The manifest patches the visible list does not show, in manifest order. */
+/** The manifest patches the visible list does not show, in manifest order; one without a face has nothing to show or hide. */
 export function hiddenPatches(manifest: ViewerDataset, visible: string[] | 'all'): string[] {
   if (visible === 'all') return []
   const shown = new Set(visible)
-  return manifest.surface.patches.filter((p) => !shown.has(p.name)).map((p) => p.name)
+  return manifest.surface.patches.filter((p) => p.triCount > 0 && !shown.has(p.name)).map((p) => p.name)
 }

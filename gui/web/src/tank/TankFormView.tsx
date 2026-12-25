@@ -3,8 +3,8 @@
 // The tank form: a function of the form's value, in the words of the person who
 // carries the liquid. The solver's own terms are under "자세히".
 import {
-  TANK_FLUIDS, TANK_MOVES, tankAccurateStep, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankLevelAt, tankNeedsFast, tankPeriods, tankResonances, tankVolume, withTankEvaporation, withTankFluid, withTankShape,
-  type TankBaffle, type TankFluid, type TankForm, type TankMove, type TankPhase, type TankWall,
+  barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankResonances, tankVolume, tankWords, withTankEvaporation, withTankFluid, withTankShape,
+  type TankBaffle, type TankCryogen, type TankFluid, type TankFluidId, type TankFluidRange, type TankForm, type TankMove, type TankPhase, type TankWall, type TankWords,
 } from '@cfd/shared'
 import { memo, useDeferredValue, type ReactNode } from 'react'
 import type { Translate } from '../app/hooks'
@@ -18,6 +18,18 @@ export interface TankFormViewProps {
   isNew: boolean
   t: Translate
   onChange(form: TankForm): void
+  /** The fast program's table of fluids; none = no such program here, and then the round numbers without a pressure. */
+  fluids?: TankFluids
+}
+
+export interface TankFluids {
+  /** Null: no program on this machine that has the table. */
+  ranges: TankFluidRange[] | null
+  /** A fluid and pressure asked for that the form does not hold: still on its way, or refused with these words. */
+  ask: { name: TankCryogen; pressure: number; words: TankWords | null } | null
+  onAsk(name: TankCryogen, pressure: number): void
+  /** Another choice was made: an open question is no longer wanted. */
+  onDrop(): void
 }
 
 /** "약 12초", "약 3분": a wall time in the words of the page. */
@@ -151,21 +163,74 @@ export function ShapeCard({ form: f, isNew, t, onChange }: TankFormViewProps) {
   )
 }
 
-export function FillCard({ form: f, t, onChange }: TankFormViewProps) {
+const isRound = (id: string): id is TankFluid['id'] => TANK_FLUIDS.some((q) => q.id === id)
+const isCryogen = (id: string | null): id is TankCryogen => (TANK_CRYOGENS as readonly (string | null)[]).includes(id)
+const OWN_LABEL = { 'liquid.rho': 'tank.ownLiquidRho', 'gas.rho': 'tank.ownGasRho', 'liquid.mu': 'tank.ownLiquidMu', 'gas.mu': 'tank.ownGasMu', 'liquid.cp': 'tank.ownLiquidCp', 'gas.cp': 'tank.ownGasCp', 'liquid.kappa': 'tank.ownLiquidKappa', 'gas.kappa': 'tank.ownGasKappa', sigma: 'tank.sigma', 'evaporation.boilingT': 'tank.boilingT', 'evaporation.latentHeat': 'tank.latent' } as const satisfies Record<string, UiKey>
+
+/** What is in the tank, at what pressure, and what that makes of it. */
+function FluidRows({ form: f, t, onChange, fluids }: TankFormViewProps) {
+  const locale = localeOf(t)
+  const ask = fluids?.ask ?? null
+  const held = tankFluidOf(f)
+  const shownId = ask?.name ?? held
+  const table = fluids?.ranges ?? null
+  // With the table a cryogen's round numbers are offered only where the case has them; without it they are all there is.
+  const round = TANK_FLUIDS.map((q) => q.id).filter((id) => !table || id === 'water' || id === shownId)
+  const options: Array<{ value: TankFluidId | 'custom'; label: string; disabled?: boolean }> = [
+    ...(table ? TANK_CRYOGENS.filter((n) => table.some((r) => r.name === n)).map((n) => ({ value: n, label: t(`tank.${n}`) })) : isCryogen(shownId) ? [{ value: shownId, label: t(`tank.${shownId}`) }] : []),
+    ...round.map((id) => ({ value: id, label: table && id !== 'water' ? t('tank.round', { name: t(`tank.${id}`) }) : t(`tank.${id}`) })),
+    { value: 'custom', label: t('tank.custom'), disabled: f.fluid === null },
+  ]
+  const own = f.fluid?.named ? tankOwnNumbers(f) : []
+  const range = isCryogen(shownId) ? table?.find((r) => r.name === shownId) : undefined
+  const sat = isCryogen(held) ? f.fluid : null
+  return (
+    <>
+      <Row label={t('tank.fluid')}>
+        <Pick
+          id="tank-fluid" label={t('tank.fluid')} value={shownId ?? 'custom'} options={options}
+          onChange={(id) => {
+            if (isCryogen(id)) return fluids?.onAsk(id, TANK_START_PRESSURE[id])
+            fluids?.onDrop()
+            onChange(id === 'custom' ? { ...f, fluid: null } : withTankFluid(f, id))
+          }}
+        />
+      </Row>
+      {isCryogen(shownId) && table ? (
+        <Row label={t('tank.pressure')} hint={range ? t('tank.pressureHint', { low: barRange(range.pressure)[0], high: barRange(range.pressure)[1] }) : undefined}>
+          <Num id="tank-pressure" value={barOf(ask?.pressure ?? f.fluid?.pressure ?? TANK_START_PRESSURE[shownId], 9)} unit="bar" onChange={(v) => v !== null && v > 0 && fluids?.onAsk(shownId, paOf(v))} />
+        </Row>
+      ) : null}
+      {ask?.words ? (
+        <p className="tank-bad" role="alert" data-testid="tank-fluid-said">
+          {tankWords(ask.words, locale)}. {sat ? t('tank.stillAt', { fluid: t(`tank.${sat.name}`), bar: barOf(sat.pressure) }) : null}
+        </p>
+      ) : null}
+      {sat ? (
+        <dl className="tank-facts" data-testid="tank-saturation">
+          <dt>{t('tank.boils')}</dt>
+          <dd data-testid="tank-boils">{shown(sat.TSat, 5)} K ({shown(sat.TSat - 273.15, 4)} °C)</dd>
+          <dt>{t('tank.latent')}</dt>
+          <dd>{shown(sat.latentHeat / 1000)} kJ/kg</dd>
+          <dt>{t('tank.densities')}</dt>
+          <dd>{shown(f.liquid.rho)} / {shown(f.gas.rho)} kg/m³</dd>
+        </dl>
+      ) : null}
+      {sat ? <p className="tank-hint">{t('tank.source', { src: t('tank.src.table', { bar: barOf(sat.pressure) }) })}</p> : held && isRound(held) ? <p className="tank-hint">{t('tank.source', { src: t(`tank.src.${held}`) })}</p> : null}
+      {own.length ? <p className="tank-hint" data-testid="tank-own-numbers">{t('tank.ownNumbers', { what: own.map((k) => t(OWN_LABEL[k as keyof typeof OWN_LABEL])).join(', ') })}</p> : null}
+      {held && held in TANK_ALIAS ? <p className="tank-hint" data-testid="tank-no-pressure">{t(table ? 'tank.roundHint' : 'tank.noPressure')}</p> : null}
+    </>
+  )
+}
+
+export function FillCard(p: TankFormViewProps) {
+  const { form: f, t, onChange } = p
   const whole = tankVolume(f, tankExtent(f)[2])
   const filled = f.level === null ? null : tankVolume(f, f.level)
   const share = filled === null ? null : (100 * filled) / whole
-  const fluid = tankFluidOf(f)
   return (
     <Card id="fill" title={t('tank.fill')}>
-      <Row label={t('tank.fluid')}>
-        <Pick
-          id="tank-fluid" label={t('tank.fluid')} value={fluid ?? 'custom'}
-          options={[...TANK_FLUIDS.map((q) => ({ value: q.id as TankFluid['id'] | 'custom', label: t(`tank.${q.id}`) })), { value: 'custom', label: t('tank.custom'), disabled: true }]}
-          onChange={(id) => id !== 'custom' && onChange(withTankFluid(f, id))}
-        />
-      </Row>
-      {fluid ? <p className="tank-hint">{t('tank.source', { src: t(`tank.src.${fluid}`) })}</p> : null}
+      <FluidRows {...p} />
       {f.level === null || share === null || filled === null ? (
         <>
           <p className="tank-hint">{t('tank.levelOther')}</p>

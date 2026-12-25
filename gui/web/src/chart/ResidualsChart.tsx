@@ -4,7 +4,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import uPlot from 'uplot'
 import 'uplot/dist/uPlot.min.css'
-import { formatDuration, useDismiss, useNow, useT } from '../app/hooks'
+import { formatDuration, useDismiss, useLocale, useNow, useT } from '../app/hooks'
+import { runName } from '../app/runName'
 import { api } from '../api/rest'
 import { Icon } from '../components/common/Icon'
 import { pickActiveRun, selectRunData, sortRuns, useSessionStore } from '../state/sessionStore'
@@ -47,6 +48,7 @@ export interface ResidualsChartProps {
 
 export function ResidualsChart({ runId: runIdProp, compareRunId: compareRunIdProp = null, active = true, compact = false, chart = 'residuals' }: ResidualsChartProps) {
   const t = useT()
+  const locale = useLocale()
   // Compare overlay and CSV export stay residuals-only; everything else is the same uPlot path.
   const metrics = chart !== 'residuals'
   const compareRunId = metrics ? null : compareRunIdProp
@@ -220,7 +222,7 @@ export function ResidualsChart({ runId: runIdProp, compareRunId: compareRunIdPro
         </span>
         {run ? (
           <span className="faint truncate mono" style={{ fontSize: 'var(--fs-xs)' }}>
-            {run.label ?? run.binary} · {run.targetIter ? `${run.iter.toLocaleString()} / ${run.targetIter.toLocaleString()}` : run.iter.toLocaleString()}
+            {runName(run, locale)} · {run.targetIter ? `${run.iter.toLocaleString()} / ${run.targetIter.toLocaleString()}` : run.iter.toLocaleString()}
             {running ? ` · ${formatDuration(now - Date.parse(run.startedAt))}` : ''}
             {/* F32-19: the build this run used; runs from before the field ran double. */}
             {` · ${run.precision ?? 'double'}`}
@@ -297,7 +299,7 @@ export function ResidualsChart({ runId: runIdProp, compareRunId: compareRunIdPro
               {!runId ? <option value="">—</option> : null}
               {runList.map((r) => (
                 <option key={r.id} value={r.id}>
-                  {r.label ?? r.binary} ({r.status})
+                  {runName(r, locale)} ({r.status})
                 </option>
               ))}
             </select>
@@ -318,7 +320,7 @@ export function ResidualsChart({ runId: runIdProp, compareRunId: compareRunIdPro
                 .filter((r) => r.id !== runId)
                 .map((r) => (
                   <option key={r.id} value={r.id}>
-                    {r.label ?? r.binary} ({r.status})
+                    {runName(r, locale)} ({r.status})
                   </option>
                 ))}
             </select>

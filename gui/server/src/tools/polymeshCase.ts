@@ -96,3 +96,36 @@ export async function polymeshFileChecks(json: unknown, caseRel: string, workspa
   }
   return errors
 }
+
+/** Conditions on T that ofgpu-compressible rewrites at no iteration, and so refuses (rust/src/bin/compressible.rs, SPEC-LIT §126.7). */
+const MOVING_T: ReadonlySet<unknown> = new Set(['thermalWallFunction', 'fixedFluxTemperature', 'inletOutlet', 'fixedProfile'])
+
+/**
+ * A case with physics.compressible goes to ofgpu-compressible alone, which takes no condition on T that moves with the
+ * flow. A wall without a T gets one (thermalWallFunction, unless the wall treatment is lowRe), and so does an open side
+ * (inletOutlet): the solver's lowering, `t_spec_for` in rust/src/io/case_json.rs. One error for each such rule.
+ */
+export async function compressibleTemperatureChecks(json: unknown, caseRel: string, workspaceRoot: string): Promise<Array<{ pointer: string; message: string }>> {
+  if (!isObj(json) || !isObj(json.physics) || !isObj(json.physics.compressible) || !Array.isArray(json.patches)) return []
+  const meshPath = polymeshPathOf(json)
+  const mesh = isObj(json.mesh) ? json.mesh : {}
+  // A mesh that cannot be read is polymeshFileChecks' to report.
+  const names =
+    meshPath !== null
+      ? await readCaseBoundary(meshPath, caseRel, workspaceRoot).then((b) => b.patches.map((p) => p.name), () => [])
+      : [...Object.values(isObj(mesh.boundaries) ? mesh.boundaries : {}), ...(Array.isArray(mesh.regions) ? mesh.regions.map((r) => (isObj(r) ? r.name : null)) : [])].filter((n): n is string => typeof n === 'string')
+  const rules: unknown[] = json.patches
+  const treatment = isObj(json.turbulence) ? json.turbulence.wallTreatment : undefined
+  const errors = new Map<number, { pointer: string; message: string }>()
+  for (const name of names) {
+    const i = rules.findIndex((r) => ruleMatches(r, name))
+    const rule = rules[i]
+    if (!isObj(rule) || errors.has(i)) continue
+    const stated = isObj(rule.T) ? rule.T.type : undefined
+    const type = stated ?? (rule.kind === 'wall' && (rule.treatment ?? treatment) !== 'lowRe' ? 'thermalWallFunction' : rule.kind === 'open' ? 'inletOutlet' : undefined)
+    if (!MOVING_T.has(type)) continue
+    const how = stated === undefined ? `kind "${String(rule.kind)}" states no T and gets ${String(type)}` : `T is ${String(type)}`
+    errors.set(i, { pointer: stated === undefined ? `/patches/${i}` : `/patches/${i}/T`, message: `patch "${name}": ${how}, which ofgpu-compressible refuses (SPEC-LIT §126.7); state T as zeroGradient (insulated) or fixedValue` })
+  }
+  return [...errors.values()]
+}

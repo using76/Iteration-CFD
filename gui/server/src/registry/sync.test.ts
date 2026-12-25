@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { BC_CATALOGUE, BINARIES, BINARY_NAMES, checkArgValue, getBinary, getModel, MESH_KINDS, MESH_PRESETS, MODELS, PICK_LISTS, PIPELINES, toolPolicy, type BinarySpec } from '@cfd/shared'
+import { BC_CATALOGUE, BINARIES, BINARY_NAMES, checkArgValue, getBinary, getModel, MESH_KINDS, MESH_PRESETS, MODELS, PICK_LISTS, PIPELINES, TANK_CRYOGENS, toolPolicy, type BinarySpec } from '@cfd/shared'
 import { REPO_ROOT } from '../runs/test-helpers.js'
 
 const RUST = path.join(REPO_ROOT, 'rust')
@@ -91,6 +91,17 @@ describe('registry <-> rust sources', () => {
       const tokens = [...flagTokens(usage)].filter((t) => t.length > 2)
       for (const t of tokens) expect(b.flags.map((f) => f.name), `${b.name}: ${t} documented but not in the registry`).toContain(t)
     }
+  })
+
+  it('knows the fluids of ofgpu-ultrafast by the names it has, in its order, and its command (GUI-04)', () => {
+    const src = read(path.join(REPO_ROOT, 'ultrafast-mode', 'src', 'saturation.rs'))
+    const body = /pub fn name\(self\) -> &'static str \{([\s\S]*?)\n {4}\}/.exec(src)![1]
+    const names = [...body.matchAll(/=> "(\w+)"/g)].map((m) => m[1])
+    expect([...TANK_CRYOGENS]).toEqual(names)
+    expect(read(path.join(REPO_ROOT, 'mcp/server.mjs'))).toContain(`const FLUIDS = [${names.map((n) => `'${n}'`).join(', ')}]`)
+    expect(read(path.join(REPO_ROOT, 'ultrafast-mode', 'src', 'main.rs'))).toMatch(/fn fluid\(args/)
+    const purpose = getBinary('ofgpu-ultrafast')!.purpose
+    for (const w of [...names, 'vof.fluid', 'vof.pressure', 'ofgpu-ultrafast fluid']) expect(purpose).toContain(w)
   })
 
   it('names every model somewhere in rust/src', () => {

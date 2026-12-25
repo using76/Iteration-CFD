@@ -290,7 +290,7 @@ describe('prompt', () => {
     expect(STATIC_SYSTEM).not.toMatch(/only ofgpu-compressible runs it, laminar only/)
     expect(STATIC_SYSTEM).toMatch(/SpalartAllmaras \(with initial nuTilda and nut\)/)
     expect(STATIC_SYSTEM).toMatch(/GAMG .*: ofgpu-buoyant p, ofgpu-vof p_rgh, ofgpu-lowmach p/)
-    for (const w of ['InterfaceHeat', 'tankHistory.csv', 'ofgpu-ultrafast-verify', 'verify.md', 'vof.tank', 'marangoni']) expect(STATIC_SYSTEM).toContain(w)
+    for (const w of ['InterfaceHeat', 'tankHistory.csv', 'ofgpu-ultrafast-verify', 'verify.md', 'vof.tank', 'marangoni', 'vof.fluid', 'vof.pressure', 'tank_fluid', 'normalHydrogen', 'writeNumbers']) expect(STATIC_SYSTEM).toContain(w)
     expect(STATIC_SYSTEM).toMatch(/and the optional species, chemistry, combustion, radiation, parcels, dust, vent and vof blocks/)
   })
 

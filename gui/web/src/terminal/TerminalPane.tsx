@@ -6,7 +6,8 @@ import { FitAddon } from '@xterm/addon-fit'
 import { SearchAddon } from '@xterm/addon-search'
 import '@xterm/xterm/css/xterm.css'
 import type { LogLine } from '@cfd/shared'
-import { useT } from '../app/hooks'
+import { useLocale, useT } from '../app/hooks'
+import { runName } from '../app/runName'
 import { Icon } from '../components/common/Icon'
 import { runStatusPill, statusKey } from '../components/side/RunsPane'
 import { pickActiveRun, sortRuns, useSessionStore } from '../state/sessionStore'
@@ -29,6 +30,7 @@ function themeFor(dark: boolean): NonNullable<ConstructorParameters<typeof Termi
 
 export function TerminalPane({ visible }: { visible: boolean }) {
   const t = useT()
+  const locale = useLocale()
   const runs = useSessionStore((s) => s.runs)
   const runData = useSessionStore((s) => s.runData)
   const theme = useUiStore((s) => s.theme)
@@ -109,7 +111,7 @@ export function TerminalPane({ visible }: { visible: boolean }) {
           <button key={r.id} className={`terminal-tab${current?.id === r.id ? ' active' : ''}`} onClick={() => setTerminalRun(r.id)} title={r.argv.join(' ')} data-testid="terminal-tab">
             <span className={`dot ${runStatusPill(r.status).replace('pill-', 'dot-').replace('dot-muted', '')}`} />
             <span className="truncate" style={{ maxWidth: 160 }}>
-              {r.label ?? r.binary}
+              {runName(r, locale)}
             </span>
             <span className="faint">{t(statusKey(r.status))}</span>
           </button>

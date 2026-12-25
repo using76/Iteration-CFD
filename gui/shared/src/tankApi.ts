@@ -3,6 +3,7 @@
 // What the server answers about a tank (GUI-02): its form, and the results of its runs on disk.
 import type { Vec3 } from './viewerCommands'
 import type { TankForm, TankHistory, TankNote } from './tank'
+import type { TankFluidRange, TankSaturated, TankWords } from './tankFluid'
 
 /** The program's own `-check` of the saved file; `ran` false says why there was none. */
 export interface TankCheck {
@@ -17,6 +18,8 @@ export interface TankCaseReply {
   form: TankForm | null
   /** Why the form cannot show this case; the file itself is then the way to edit it. */
   reason: string | null
+  /** The same in Korean, where the reason is the fluid the case names. */
+  reasonKo: string | null
   notes: TankNote[]
   summary: Record<string, unknown> | null
   /** Programs built on this machine. */
@@ -30,6 +33,13 @@ export interface TankSaveReply extends TankCaseReply {
   edited: string[]
   schemaErrors: Array<{ pointer: string; message: string }>
   check: TankCheck
+}
+
+/** The fluid table (GUI-04): the fluids, and one of them at the pressure asked for or the program's refusal. All null: no program here that knows them. */
+export interface TankFluidReply {
+  ranges: TankFluidRange[] | null
+  table: TankSaturated | null
+  words: TankWords | null
 }
 
 export type TankResultKind = 'fast' | 'accurate'

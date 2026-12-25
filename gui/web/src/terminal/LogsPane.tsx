@@ -3,7 +3,8 @@
 // state the screen shows.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { LogLine } from '@cfd/shared'
-import { useT } from '../app/hooks'
+import { useLocale, useT } from '../app/hooks'
+import { runName } from '../app/runName'
 import { pickActiveRun, selectRunData, sortRuns, useSessionStore } from '../state/sessionStore'
 import { useUiStore, type LogFilter, type LogStream } from '../state/uiStore'
 import { useLogsReveal } from './logsReveal'
@@ -20,6 +21,7 @@ export function filterLogLines(logs: LogLine[], f: LogFilter): LogLine[] {
 
 export function LogsPane() {
   const t = useT()
+  const locale = useLocale()
   const runs = useSessionStore((s) => s.runs)
   const terminalRunId = useUiStore((s) => s.terminalRunId)
   const setTerminalRun = useUiStore((s) => s.setTerminalRun)
@@ -79,7 +81,7 @@ export function LogsPane() {
           {!current ? <option value="">—</option> : null}
           {list.map((r) => (
             <option key={r.id} value={r.id}>
-              {r.label ?? r.binary}
+              {runName(r, locale)}
             </option>
           ))}
         </select>

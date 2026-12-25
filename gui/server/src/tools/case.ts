@@ -4,14 +4,15 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { applyEdits, findNodeAtLocation, modify, parseTree, type JSONPath, type Node } from 'jsonc-parser'
-import { driversFor, getModel, isJsonCase, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, type CaseFormat, type Problem } from '@cfd/shared'
+import { driversFor, getModel, isJsonCase, isTankNamed, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, withTankNumbers, type CaseFormat, type Problem, type TankSaturated } from '@cfd/shared'
 import { z } from 'zod'
 import { caseInfoFromText, type CaseJsoncInfo } from '../formats/casejsonc.js'
 import { getOptionalSchema, schemaFileFor, type CaseSchemaFile } from '../registry/schema.js'
 import { errorMessage, fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
 import { unifiedDiff } from './diff.js'
 import { resolveTool } from './paths.js'
-import { polymeshFileChecks, polymeshPathOf, readCaseBoundary } from './polymeshCase.js'
+import { compressibleTemperatureChecks, polymeshFileChecks, polymeshPathOf, readCaseBoundary } from './polymeshCase.js'
+import { caseFluid, tankFluidProgram } from './tankFluid.js'
 import { refuseCaseEdit } from './writeGuards.js'
 
 export const CASE_TEXT_CAP = 32 * 1024
@@ -397,7 +398,7 @@ function jsoncDrivers(info: CaseJsoncInfo): string[] {
  * not have (ultrafast-mode/README.md). Such a case is right for the fast solver and refused by ofgpu-vof, so the
  * schema's complaint becomes a warning. A key the schema learns is no complaint any more and needs nothing here.
  */
-const ULTRAFAST_KEYS: ReadonlySet<string> = new Set(['/vof/tank', '/vof/phaseChange/renewal'])
+const ULTRAFAST_KEYS: ReadonlySet<string> = new Set(['/vof/tank', '/vof/phaseChange/renewal', '/vof/fluid', '/vof/pressure'])
 
 function withoutKeys(json: unknown, pointers: string[]): unknown {
   const copy = structuredClone(json)
@@ -410,17 +411,46 @@ function withoutKeys(json: unknown, pointers: string[]): unknown {
   return copy
 }
 
+/** Numbers for a case whose fluid the program could not give: they fill the places the schema wants filled, and are shown to nobody. */
+const ANY_SIDE = { rho: 1, mu: 1, cp: 1, kappa: 1 }
+const ANY_FLUID: TankSaturated = { name: 'nitrogen', pressure: 1, TSat: 1, latentHeat: 1, sigma: 0, molarMass: 1, liquid: ANY_SIDE, vapour: ANY_SIDE }
+
+/** The case with the numbers of the fluid it names, and the two keys still in it. */
+function withFluid(json: unknown, table: TankSaturated | null): unknown {
+  const own = (json as { vof: Record<string, unknown> }).vof
+  const full = withTankNumbers(json, table ?? ANY_FLUID) as { vof: Record<string, unknown> }
+  for (const key of ['fluid', 'pressure']) if (own[key] !== undefined) full.vof[key] = own[key]
+  return full
+}
+
 export async function validateCaseText(text: string, relPath: string, workspaceRoot: string): Promise<ValidationReport> {
   const info = caseInfoFromText(text, relPath)
   const file = schemaFileFor(relPath)
   const parseErrors: PointerError[] = info.errors.map((e) => ({ pointer: '/', message: `parse error at line ${e.line}:${e.col}: ${e.message}` }))
   const validate = await loadSchemaValidator(workspaceRoot, file)
-  const complaints = info.json === null || parseErrors.length ? [] : validate(info.json)
+  // A fluid by its name gives the numbers the schema asks for: the rest of the case is judged with them in it.
+  const named = info.json !== null && !parseErrors.length && isTankNamed(info.json)
+  const fluid = named ? await caseFluid(text, info.json, tankFluidProgram()) : null
+  const judged = fluid ? withFluid(info.json, fluid.table) : info.json
+  const complaints = info.json === null || parseErrors.length ? [] : validate(judged)
   const fastOnly = complaints.filter((e, i) => ULTRAFAST_KEYS.has(e.pointer) && complaints.findIndex((o) => o.pointer === e.pointer) === i)
   // One such key makes the whole optional block fail its `anyOf`, with complaints of their own: the rest is judged without the keys.
-  const schemaErrors = fastOnly.length ? validate(withoutKeys(info.json, fastOnly.map((e) => e.pointer))) : complaints
+  const schemaErrors = fastOnly.length ? validate(withoutKeys(judged, fastOnly.map((e) => e.pointer))) : complaints
   const sem = info.json === null ? { errors: [], warnings: [] } : semanticChecks(info.json)
-  if (!parseErrors.length) sem.errors.push(...(await polymeshFileChecks(info.json, relPath, workspaceRoot)))
+  if (fluid?.fault) sem.errors.push({ pointer: fluid.fault.pointer, message: fluid.fault.words.en })
+  const phases = named ? (info.json as { vof: { phases?: unknown } }).vof.phases : undefined
+  if (Array.isArray(phases) && phases.length !== 2) sem.errors.push({ pointer: '/vof/phases', message: `names ${phases.length} phase(s); this is a two-phase solver` })
+  // The table fills in what a phase does not state; what it does state is used as it is.
+  if (fluid?.table && Array.isArray(phases)) {
+    phases.forEach((p: unknown, i) => {
+      const { rho, mu } = (typeof p === 'object' && p !== null ? p : {}) as { rho?: unknown; mu?: unknown }
+      if ((typeof rho === 'number' && !(rho > 0)) || (typeof mu === 'number' && !(mu >= 0))) sem.errors.push({ pointer: `/vof/phases/${i}`, message: 'a density is above zero and a viscosity not below it' })
+    })
+  }
+  const sigma = named ? (info.json as { vof: { sigma?: unknown } }).vof.sigma : undefined
+  if (typeof sigma === 'number' && !(sigma >= 0)) sem.errors.push({ pointer: '/vof/sigma', message: `${sigma}; a surface tension is not negative` })
+  if (fluid?.unasked) sem.warnings.push({ pointer: '/vof/fluid', message: 'not checked at this pressure: the table is in ofgpu-ultrafast, which is not built on this machine or is older than its command "fluid"' })
+  if (!parseErrors.length) sem.errors.push(...(await polymeshFileChecks(info.json, relPath, workspaceRoot)), ...(await compressibleTemperatureChecks(info.json, relPath, workspaceRoot)))
   const warnings = [...sem.warnings, ...fastOnly.map((e) => ({ pointer: e.pointer, message: 'only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it' }))]
   // The cht and data-centre schemas are generated by the solver; while the workspace has
   // none, say so once so a green structural report is not mistaken for full coverage.

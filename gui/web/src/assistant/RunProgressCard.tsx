@@ -1,4 +1,5 @@
-import { formatDuration, useNow, useT } from '../app/hooks'
+import { formatDuration, useLocale, useNow, useT } from '../app/hooks'
+import { runName } from '../app/runName'
 import { formatResidual, leadingField } from '../chart/series'
 import { Icon } from '../components/common/Icon'
 import { runElapsedMs, runStatusPill, statusKey, viewerPathFor } from '../components/side/RunsPane'
@@ -8,6 +9,7 @@ import { actions } from '../ws/actions'
 
 export function RunProgressCard({ runId }: { runId: string }) {
   const t = useT()
+  const locale = useLocale()
   const run = useSessionStore((s) => s.runs[runId])
   const openResidualsTab = useUiStore((s) => s.openResidualsTab)
   const live = run?.status === 'running' || run?.status === 'queued'
@@ -19,7 +21,7 @@ export function RunProgressCard({ runId }: { runId: string }) {
   const pct = iterPct ?? timePct
   const residual = leadingField(run.lastResidual)
   const isMesh = run.binary === 'ofgpu-generate-mesh'
-  const title = live ? (isMesh ? `${t('task.mesh')}...` : t('run.running')) : (run.label ?? run.binary)
+  const title = live ? (isMesh ? `${t('task.mesh')}...` : t('run.running')) : runName(run, locale)
   const counter = run.targetIter ? `${run.iter.toLocaleString()} / ${run.targetIter.toLocaleString()}` : run.endTime && run.time !== null ? `t = ${run.time} / ${run.endTime} s` : run.iter ? `${run.iter.toLocaleString()} ${t('run.iterations')}` : ''
   const viewerPath = viewerPathFor(run)
 

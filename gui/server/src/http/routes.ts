@@ -19,7 +19,7 @@ import { geometryEdit, geometryImportStep } from '../tools/geomTool.js'
 import { geometryStlBoolean } from '../tools/geometryBoolean.js'
 import { readBoundaryTable, setPatchAt } from '../tools/guiBoundary.js'
 import { validateCaseBuffer } from '../tools/guiCase.js'
-import { readTank, saveTank, tankResults } from '../tools/tank.js'
+import { readTank, saveTank, tankFluidReply, tankResults } from '../tools/tank.js'
 import type { ToolContext, ToolResult } from '../tools/context.js'
 import type { CaseSchema } from '../registry/schema.js'
 import { readCaseJsonc } from '../formats/casejsonc.js'
@@ -259,6 +259,12 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): Router {
     const r = await saveTank(await rc.json(TankSaveSchema), httpToolContext(deps, root))
     if (!r.ok) throw toolHttpError(r)
     return r.data
+  })
+  // The fast program's fluid table (GUI-04): `name` and `pressure` (Pa, absolute) for one fluid, neither for the list.
+  router.get('/api/tank/fluid', ({ query }) => {
+    const [name, pressure] = [query.get('name'), query.get('pressure')]
+    if ((name === null) !== (pressure === null) || (pressure !== null && !Number.isFinite(Number(pressure)))) throw new HttpError(400, 'name and pressure (Pa, a number) go together')
+    return tankFluidReply(name, pressure === null ? null : Number(pressure), httpToolContext(deps, root))
   })
   router.get('/api/tank/results', async ({ query }) => {
     const p = query.get('path')

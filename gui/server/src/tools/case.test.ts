@@ -135,6 +135,31 @@ describe('a two-phase case (GUI-02)', () => {
     expect(ras.suggestedDrivers).toEqual(['ofgpu-vof'])
   })
 
+  it('a condition on T that ofgpu-compressible refuses is an error, stated or not (C382)', async () => {
+    const text = await fsp.readFile(path.join(REPO_ROOT, 'cases', 'compressibleTube.jsonc'), 'utf8')
+    const at = async (edit: (rules: Array<Record<string, unknown>>, json: Record<string, unknown>) => void) => {
+      const json = parseJsoncText(text) as unknown as Record<string, unknown> & { patches: Array<Record<string, unknown>> }
+      edit(json.patches, json)
+      return (await validateCaseText(JSON.stringify(json), 'cases/x.jsonc', REPO_ROOT)).errors.map((e) => e.pointer)
+    }
+    expect(await at(() => {})).toEqual([])
+    const wall = (T?: unknown) => at((r) => { r[2] = { match: r[2].match, kind: 'wall', ...(T ? { T } : {}) } })
+    expect(await wall()).toEqual(['/patches/2'])
+    expect(await wall({ type: 'zeroGradient' })).toEqual([])
+    expect(await wall({ type: 'fixedValue', value: 300 })).toEqual([])
+    expect(await wall({ type: 'thermalWallFunction', value: 300 })).toEqual(['/patches/2/T'])
+    expect(await at((r) => { delete r[1].T })).toEqual(['/patches/1'])
+    expect(await at((r) => { r[1].T = { type: 'inletOutlet', inletValue: 300 } })).toEqual(['/patches/1/T'])
+    // The laminar ones above were refused or run by the program; the wall treatments are read from its lowering.
+    const resolved = (treatment: unknown, own: object) => at((r, json) => { r[2] = { match: r[2].match, kind: 'wall', ...own }; json.turbulence = { kind: 'RAS', model: 'kOmegaSST', wallFunctions: { kappa: 0.41, E: 9.8 }, wallTreatment: treatment }; Object.assign(json.initial as object, { k: 1, omega: 100 }) })
+    expect(await resolved('lowRe', {})).toEqual([])
+    expect(await resolved('standard', { treatment: 'lowRe' })).toEqual([])
+    expect(await resolved('lowRe', { treatment: 'standard' })).toEqual(['/patches/2'])
+    // A wall rule that governs no patch does no harm, and only a case with physics.compressible goes to that program.
+    expect(await at((r) => { r.push({ match: '.*', kind: 'wall' }) })).toEqual([])
+    expect(await at((r, json) => { r[2] = { match: r[2].match, kind: 'wall' }; delete (json.physics as Record<string, unknown>).compressible })).toEqual([])
+  })
+
   it('a key only the fast solver reads is a warning and leaves the fast solver alone', async () => {
     const json = parseJsoncText(await sloshing()) as unknown as { vof: Record<string, unknown> }
     json.vof.tank = { shape: 'sphere', radius: 0.2 }

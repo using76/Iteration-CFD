@@ -10,8 +10,8 @@ import { createHash } from 'node:crypto'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import {
-  isJsonCase, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankExtent, TankFormSchema, tankLevelAt, tankNotes, tankRunWords, tankSummary, thinTankHistory,
-  Vec3Schema, withTankEvaporation, withTankFluid, withTankShape, type RunInfo, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
+  barOf, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankExtent, TankFormSchema, tankFluidOf, tankLevelAt, tankNotes, tankRunWords, tankSummary, thinTankHistory,
+  paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWords, Vec3Schema, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, type RunInfo, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
 } from '@cfd/shared'
 import { applyEdits, modify } from 'jsonc-parser'
 import { z } from 'zod'
@@ -22,6 +22,7 @@ import { writeWorkspaceFile } from '../workspace/fs.js'
 import { broadcastProblems, compactArrays, validateCaseText } from './case.js'
 import { errorMessage, fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
 import { resolveTool } from './paths.js'
+import { caseFluid, tankFluidAt, tankFluidRanges, withFluidLine } from './tankFluid.js'
 
 const FORMATTING = { insertSpaces: true, tabSize: 2, eol: '\n' }
 /** Rows of a table that go to a plot. */
@@ -40,22 +41,43 @@ function built(ctx: ToolContext): { fast: boolean; accurate: boolean } {
   return { fast: findBinary(ctx.config, 'ofgpu-ultrafast', 'single') !== null, accurate: findBinary(ctx.config, 'ofgpu-vof') !== null }
 }
 
-function reply(rel: string, text: string, ctx: ToolContext): TankCaseReply {
+const fastProgram = (ctx: ToolContext) => findBinary(ctx.config, 'ofgpu-ultrafast', 'single')
+const NO_TABLE: TankWords = {
+  en: 'the case names its fluid (vof.fluid); its numbers come from ofgpu-ultrafast, which is not built on this machine, or is older than its command "fluid"',
+  ko: '이 케이스는 유체를 이름으로 적었습니다(vof.fluid). 그 값은 ofgpu-ultrafast가 알려 주는데, 이 컴퓨터에 그 프로그램이 없거나 이 기능이 없는 옛 판입니다',
+}
+
+/** The case as the form reads it, with the numbers of a fluid it names; `fluidless` words say why those are missing. */
+async function readCase(text: string, ctx: ToolContext) {
   const { json, errors } = parseJsonc(text)
-  const read = errors.length ? { ok: false as const, reason: `the file is not JSON: line ${errors[0].line}, ${errors[0].message}` } : readTankForm(json)
-  return { path: rel, hash: sha1(text), form: read.ok ? read.form : null, reason: read.ok ? null : read.reason, notes: read.ok ? tankNotes(read.form) : [], summary: read.ok ? tankSummary(read.form) : null, ...built(ctx) }
+  if (errors.length) return { json, table: null, read: { ok: false as const, reason: `the file is not JSON: line ${errors[0].line}, ${errors[0].message}` }, words: null }
+  const { table, fault } = await caseFluid(text, json, fastProgram(ctx))
+  const words = !isTankNamed(json) || table ? null : fault ? { en: `${fault.pointer.slice(1).replace('/', '.')}: ${fault.words.en}`, ko: `${fault.pointer.slice(1).replace('/', '.')}: ${fault.words.ko}` } : NO_TABLE
+  return { json, table, read: words ? { ok: false as const, reason: words.en } : readTankForm(json, table), words }
+}
+
+async function reply(rel: string, text: string, ctx: ToolContext): Promise<TankCaseReply> {
+  const { read, words } = await readCase(text, ctx)
+  return { path: rel, hash: sha1(text), form: read.ok ? read.form : null, reason: read.ok ? null : read.reason, reasonKo: words?.ko ?? null, notes: read.ok ? tankNotes(read.form) : [], summary: read.ok ? tankSummary(read.form) : null, ...built(ctx) }
 }
 
 export async function readTank(input: string, ctx: ToolContext): Promise<ToolResult> {
   const r = resolveTool(ctx.workspaceRoot, input, { mustExist: true })
   if (!r.ok) return r.result
   if (!isJsonCase(r.path.rel)) return fail('NOT_A_CASE', `${r.path.rel} is not a .jsonc case`)
-  return okResult(reply(r.path.rel, await fsp.readFile(r.path.abs, 'utf8'), ctx))
+  return okResult(await reply(r.path.rel, await fsp.readFile(r.path.abs, 'utf8'), ctx))
+}
+
+/** The fluids of the table with their pressures, or one of them at a pressure. */
+export async function tankFluidReply(name: string | null, pressure: number | null, ctx: ToolContext): Promise<TankFluidReply> {
+  const ranges = await tankFluidRanges(fastProgram(ctx))
+  const at = name === null || pressure === null ? null : await tankFluidAt(fastProgram(ctx), name, pressure)
+  return { ranges, table: at && 'table' in at ? at.table : null, words: at && 'words' in at ? at.words : null }
 }
 
 /** `ofgpu-ultrafast <case> -check`: it reads the file and says what it read; no GPU is used. */
 export function checkTank(abs: string, ctx: ToolContext): Promise<TankCheck> {
-  const exe = findBinary(ctx.config, 'ofgpu-ultrafast', 'single')
+  const exe = fastProgram(ctx)
   if (!exe) return Promise.resolve({ ran: false, ok: false, lines: ['ofgpu-ultrafast is not built on this machine, so the file was checked against the schema alone'] })
   return new Promise((resolve) => {
     execFile(exe, [abs, '-check'], { cwd: ctx.workspaceRoot, timeout: 60_000, windowsHide: true, env: scrubbedEnv(process.env), maxBuffer: 1 << 22 }, (err, stdout, stderr) => {
@@ -64,6 +86,9 @@ export function checkTank(abs: string, ctx: ToolContext): Promise<TankCheck> {
     })
   })
 }
+
+/** A place in the file that holds a number of the fluid. */
+const TABLE_EDIT = /^\/vof(\/(phases|sigma|fluid|pressure|phaseChange\/(TSat|latentHeat)).*)?$/
 
 export interface TankSave {
   path: string
@@ -86,18 +111,24 @@ export async function saveTank(input: TankSave, ctx: ToolContext): Promise<ToolR
   let before = ''
   let after: string
   let edits: TankEdit[] = []
+  // The numbers beside a fluid's name are the program's, not the caller's.
+  const claimed = input.form.fluid
+  const at = claimed && (await tankFluidAt(fastProgram(ctx), claimed.name, claimed.pressure))
+  if (at && 'words' in at) return fail('INVALID', tankWords(at.words, ctx.settings.locale))
+  const form: TankForm = claimed && at ? { ...input.form, fluid: { ...at.table, named: claimed.named } } : input.form
+  const line = form.fluid && !form.fluid.named && tankFluidOf(form) === form.fluid.name ? form.fluid : null
   if (input.create) {
     const schema = path.relative(path.dirname(abs), path.join(ctx.workspaceRoot, 'docs', 'schema', 'case-1.json')).split(path.sep).join('/')
-    after = newTankCase(input.form, schema)
+    after = withFluidLine(newTankCase(form, schema), line)
   } else {
     before = await fsp.readFile(abs, 'utf8')
     if (input.baseHash !== null && sha1(before) !== input.baseHash) return fail('CONFLICT', `${rel} was changed since the form was opened: open it again`)
-    try {
-      edits = tankEdits(parseJsonc(before).json, input.form)
-    } catch (err) {
-      return fail('INVALID', `the form cannot edit ${rel}: ${errorMessage(err)}`)
-    }
+    const had = await readCase(before, ctx)
+    if (!had.read.ok) return fail('INVALID', `the form cannot edit ${rel}: ${had.read.reason}`)
+    edits = tankEdits(had.json, form, had.table)
     after = applyTankEdits(before, edits)
+    // The line goes with the numbers: written with a fluid's, taken away with one, and left alone where nothing of the fluid changed.
+    if (line || had.read.form.fluid || edits.some((e) => TABLE_EDIT.test(pointer(e)))) after = withFluidLine(after, line)
   }
   if (after !== before) {
     await writeWorkspaceFile(ctx.workspaceRoot, { path: rel, content: after, baseHash: input.create ? null : sha1(before) })
@@ -105,7 +136,7 @@ export async function saveTank(input: TankSave, ctx: ToolContext): Promise<ToolR
   }
   const report = await validateCaseText(after, rel, ctx.workspaceRoot)
   broadcastProblems(ctx, rel, report.problems)
-  const out: TankSaveReply = { ...reply(rel, after, ctx), created: input.create, edited: edits.map(pointer), schemaErrors: report.errors, check: await checkTank(abs, ctx) }
+  const out: TankSaveReply = { ...(await reply(rel, after, ctx)), created: input.create, edited: edits.map(pointer), schemaErrors: report.errors, check: await checkTank(abs, ctx) }
   return okResult(out, { diff: { path: rel, before, after, applied: true } })
 }
 
@@ -164,10 +195,12 @@ export async function tankResults(input: string, ctx: ToolContext): Promise<Tool
   if (!r.ok) return r.result
   if (!isJsonCase(r.path.rel)) return fail('NOT_A_CASE', `${r.path.rel} is not a .jsonc case`)
   const caseTime = (await fsp.stat(r.path.abs)).mtimeMs
-  const json = parseJsonc(await fsp.readFile(r.path.abs, 'utf8')).json as { run?: { endTime?: unknown }; vof?: { phases?: Array<{ rho?: unknown; name?: unknown }>; tank?: { baffles?: unknown } } } | null
-  const read = readTankForm(json)
-  const stated = json?.vof?.phases?.[0]?.rho
-  const named = json?.vof?.phases?.[0]?.name
+  const text = await fsp.readFile(r.path.abs, 'utf8')
+  const { read, json: whole } = await readCase(text, ctx)
+  const json = whole as { run?: { endTime?: unknown }; vof?: { phases?: Array<{ rho?: unknown; name?: unknown }>; tank?: { baffles?: unknown } } } | null
+  // A case that names its fluid states no density itself.
+  const stated = read.ok ? read.form.liquid.rho : json?.vof?.phases?.[0]?.rho
+  const named = read.ok ? read.form.liquid.name : json?.vof?.phases?.[0]?.name
   const liquid = typeof named === 'string' ? named : null
   const rho = typeof stated === 'number' ? stated : null
   const endTime = typeof json?.run?.endTime === 'number' ? json.run.endTime : null
@@ -208,7 +241,9 @@ const n = z.number().nullable()
 const SetSchema = z.object({
   path: z.string().describe('Workspace-relative .jsonc file, e.g. cases/myTank.jsonc'),
   create: z.boolean().describe('true: make a new tank there; false: change the tank in the file, which keeps its comments'),
-  fluid: z.enum(['LN2', 'LH2', 'LCO2', 'water']).nullable().describe("Liquid and its gas with the numbers of the repository's tests"),
+  fluid: z.enum([...TANK_CRYOGENS, 'LN2', 'LH2', 'LCO2', 'water']).nullable().describe("Liquid and its vapour, with the numbers of ofgpu-ultrafast's table at the tank's pressure. LN2 = nitrogen, LH2 = parahydrogen (stored liquid hydrogen), LCO2 = carbonDioxide; without pressure_bar at 1.01325 bar, carbon dioxide at 7 bar"),
+  pressure_bar: n.describe('ABSOLUTE pressure of the tank, bar (gauge + 1.013): it sets the boiling point and every number of the two phases. Carbon dioxide has no liquid under 5.18 bar'),
+  writeNumbers: z.boolean().nullable().describe('true: a case that names its fluid (vof.fluid) gets the numbers instead, so that ofgpu-vof runs it too'),
   shape: z.enum(['box', 'cylinder', 'sphere']).nullable(),
   flat: z.boolean().nullable().describe('New tank only: true = a 2-D slice across the ship (seconds instead of minutes)'),
   size_m: z.tuple([z.number(), z.number(), z.number()]).nullable().describe('Box: [length along the ship, width, height] inside'),
@@ -227,10 +262,26 @@ const SetSchema = z.object({
   endTime_s: n,
 })
 
-/** The form with what the agent stated; null leaves a thing as it is. */
-export function changeTank(form: TankForm, c: Partial<z.infer<typeof SetSchema>>): TankForm {
+/** The fluid the agent asked for, from the program; without it the round numbers of the three short names. */
+async function askedFluid(form: TankForm, c: Pick<z.infer<typeof SetSchema>, 'fluid' | 'pressure_bar'>, ctx: ToolContext): Promise<{ table: TankSaturated | null } | { refused: string }> {
+  if (c.fluid === null && c.pressure_bar === null) return { table: null }
+  const say = (en: string, ko: string) => ({ refused: tankWords({ en, ko }, ctx.settings.locale) })
+  const given = c.fluid ?? tankFluidOf(form)
+  if (given === null) return say("pressure_bar needs the fluid's name: this tank has numbers of its own", '이 탱크는 직접 정한 값을 씁니다. 압력을 정하려면 유체 이름도 필요합니다')
+  if (given === 'water') return c.pressure_bar === null ? { table: null } : say('water has no pressure to set here', '물에는 압력을 정하지 않습니다')
+  const name: TankCryogen = given in TANK_ALIAS ? TANK_ALIAS[given as keyof typeof TANK_ALIAS] : (given as TankCryogen)
+  const at = await tankFluidAt(fastProgram(ctx), name, c.pressure_bar === null ? TANK_START_PRESSURE[name] : paOf(c.pressure_bar))
+  if (at) return 'table' in at ? at : { refused: tankWords(at.words, ctx.settings.locale) }
+  if (c.pressure_bar === null && given in TANK_ALIAS) return { table: null }
+  return say(`${name}${c.pressure_bar === null ? '' : ` at ${c.pressure_bar} bar`} needs ofgpu-ultrafast, which is not built on this machine or is older than its command "fluid"; without it there are LN2, LH2, LCO2 and water in round numbers, at no other pressure`, `${name}의 값은 ofgpu-ultrafast가 알려 주는데 이 컴퓨터에 없거나 이 기능이 없는 옛 판입니다. 없이는 LN2, LH2, LCO2, 물의 어림값만 쓸 수 있고 압력은 바꿀 수 없습니다`)
+}
+
+/** The form with what the agent stated; null leaves a thing as it is. `table`: the numbers of the fluid it named. */
+export function changeTank(form: TankForm, c: Partial<z.infer<typeof SetSchema>>, table: TankSaturated | null = null): TankForm {
   let f = form
-  if (c.fluid) f = withTankFluid(f, c.fluid)
+  if (table) f = withTankSaturated(f, table)
+  else if (c.fluid === 'LN2' || c.fluid === 'LH2' || c.fluid === 'LCO2' || c.fluid === 'water') f = withTankFluid(f, c.fluid)
+  if (c.writeNumbers && f.fluid) f = { ...f, fluid: { ...f.fluid, named: false } }
   const shape = { ...(c.shape && { shape: c.shape }), ...(c.size_m && { size: c.size_m }), ...(c.cylinderAxis && { axis: c.cylinderAxis }), ...(c.radius_m && { radius: c.radius_m }), ...(c.length_m && { length: c.length_m }), ...(c.headDepth_m != null && { headDepth: c.headDepth_m }), ...(c.flat != null && { flat: c.flat }) }
   if (Object.keys(shape).length) f = withTankShape(f, shape)
   if (c.cellSize_m) f = { ...f, cells: tankCellsFor(f, c.cellSize_m) }
@@ -256,7 +307,7 @@ export function changeTank(form: TankForm, c: Partial<z.infer<typeof SetSchema>>
 export const tankSet: ToolDef<typeof SetSchema> = {
   name: 'tank_set',
   description:
-    'Make a sloshing tank or change one, in plain terms instead of JSON: fluid (liquid nitrogen, hydrogen, carbon dioxide, water), shape and size, percent full, motion (roll, pitch, sway, surge, heave by amplitude and period), evaporation, walls, cell size, end time. null leaves a thing as it is (a new tank starts as 2 x 1 x 1 m, half full of liquid nitrogen, rolling 3 degrees every 2 s, evaporation on). The file keeps its comments and unknown keys, is checked by the schema and by ofgpu-ultrafast -check, and the answer has the form as written with its notes: pass the warnings on. Then run it: run_start ofgpu-ultrafast (fast, seconds), ofgpu-vof (accurate, minutes to hours; not for round tanks or baffles) or ofgpu-ultrafast-verify with -with ofgpu-vof (-fine for round tanks and baffles).',
+    'Make a sloshing tank or change one, in plain terms instead of JSON: fluid by name and absolute pressure (nitrogen, para- or normal hydrogen, carbon dioxide, methane, oxygen; or water), shape and size, percent full, motion (roll, pitch, sway, surge, heave by amplitude and period), evaporation, walls, cell size, end time. null leaves a thing as it is (a new tank starts as 2 x 1 x 1 m, half full of liquid nitrogen, rolling 3 degrees every 2 s, evaporation on). The file keeps its comments and unknown keys, is checked by the schema and by ofgpu-ultrafast -check, and the answer has the form as written with its notes: pass the warnings on. Then run it: run_start ofgpu-ultrafast (fast, seconds), ofgpu-vof (accurate, minutes to hours; not for round tanks or baffles) or ofgpu-ultrafast-verify with -with ofgpu-vof (-fine for round tanks and baffles).',
   schema: SetSchema,
   async run(input, ctx) {
     let form = newTankForm()
@@ -270,9 +321,36 @@ export const tankSet: ToolDef<typeof SetSchema> = {
       form = had.form
       baseHash = had.hash
     } else form = { ...form, name: path.basename(input.path).replace(/\.jsonc$/i, '') || 'tank' }
-    return saveTank({ path: input.path, form: changeTank(form, input), baseHash, create: input.create }, ctx)
+    // A new tank holds liquid nitrogen, from the table where there is one.
+    const asked = await askedFluid(form, input.create && input.fluid === null && input.pressure_bar === null ? { fluid: 'LN2', pressure_bar: null } : input, ctx)
+    if ('refused' in asked) return fail('INVALID', asked.refused)
+    return saveTank({ path: input.path, form: changeTank(form, input, asked.table), baseHash, create: input.create }, ctx)
   },
 }
+
+const FluidSchema = z.object({
+  fluid: z.enum([...TANK_CRYOGENS, 'LN2', 'LH2', 'LCO2']).nullable().describe('null = the list of fluids with their ranges of pressure and temperature'),
+  pressure_bar: n.describe("ABSOLUTE pressure, bar; null = the fluid's usual one (1.01325, carbon dioxide 7)"),
+})
+
+export const tankFluidTool: ToolDef<typeof FluidSchema> = {
+  name: 'tank_fluid',
+  description:
+    'A liquefied gas and its vapour at saturation at an absolute pressure, from the table of ofgpu-ultrafast (its command `fluid`; no GPU): boiling temperature, latent heat, density, viscosity, specific heat and conductivity of both, surface tension. Without a name: the fluids and the pressures each has a liquid at. Use it to answer such questions; tank_set takes the same names and pressure.',
+  schema: FluidSchema,
+  async run(input, ctx) {
+    if (input.fluid === null) {
+      const { ranges } = await tankFluidReply(null, null, ctx)
+      return ranges ? okResult({ fluids: ranges, units: 'Pa absolute, K' }) : fail('NOT_BUILT', NO_PROGRAM)
+    }
+    const name: TankCryogen = input.fluid in TANK_ALIAS ? TANK_ALIAS[input.fluid as keyof typeof TANK_ALIAS] : (input.fluid as TankCryogen)
+    const at = await tankFluidReply(name, input.pressure_bar === null ? TANK_START_PRESSURE[name] : paOf(input.pressure_bar), ctx)
+    if (at.words) return fail('INVALID', tankWords(at.words, ctx.settings.locale))
+    if (!at.table) return fail('NOT_BUILT', NO_PROGRAM)
+    return okResult({ ...at.table, pressure_bar: barOf(at.table.pressure), units: 'SI: Pa, K, J/kg, N/m, kg/mol; rho kg/m3, mu Pa s, cp J/(kg K), kappa W/(m K)', source: `ofgpu-ultrafast fluid ${name} ${at.table.pressure}` })
+  },
+}
+const NO_PROGRAM = 'the table is in ofgpu-ultrafast, which is not built on this machine or is older than its command "fluid"'
 
 /** What a table says, for a reader without a plot: every number is a cell of the table or one step of arithmetic from two of them. */
 function digest(r: TankResult): Record<string, unknown> {

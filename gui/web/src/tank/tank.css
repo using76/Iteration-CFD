@@ -35,6 +35,7 @@
 .tank-choice button:disabled { opacity: 0.4; }
 .tank-tab :is(button, input, select, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .tank-hint { color: var(--fg-muted); font-size: var(--fs-xs); margin: 4px 0; overflow-wrap: anywhere; }
+.tank-bad { color: var(--danger); font-size: var(--fs-sm); margin: 4px 0; overflow-wrap: anywhere; }
 .tank-item { position: relative; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 8px 10px; margin: 6px 0; background: var(--bg-panel-alt); }
 .tank-item .tank-unit { min-width: 56px; }
 .tank-item > .icon-btn { position: absolute; right: 6px; top: 6px; }

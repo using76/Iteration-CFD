@@ -3,9 +3,10 @@
 // The tank tab (GUI-02): set a tank up, run it fast or accurately, check one
 // against the other, and see what came out. The server reads and writes the case
 // file and the tables; the runs are the run manager's, as the assistant's are.
-import { newTankForm, tankAccurateBar, tankNotes, tankNoteText, type RunInfo, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
+import { newTankForm, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withTankSaturated, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { basename, useLocale, useNow, useT, type Translate } from '../app/hooks'
+import { tankRunLabel } from '../app/runName'
 import { api } from '../api/rest'
 import { runElapsedMs } from '../components/side/RunsPane'
 import { Icon } from '../components/common/Icon'
@@ -15,7 +16,8 @@ import { useSessionStore } from '../state/sessionStore'
 import { useUiStore } from '../state/uiStore'
 import { Num, Row } from './fields'
 import { TankDrawing } from './TankDrawing'
-import { estimateText, TankFormView, wallTime } from './TankFormView'
+import { latest } from './tankFluids'
+import { estimateText, TankFormView, wallTime, type TankFluids } from './TankFormView'
 import { TankResultsView, TankVerifyView } from './TankResultsView'
 import { showTank } from './tankView'
 import { TANK_BINARIES, tankProgress, tankRunArgs, type TankAction } from './tankRun'
@@ -59,6 +61,8 @@ function RunBar({ run, t }: { run: RunInfo; t: Translate }) {
 
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
+const NO_ANSWER = { ko: '물성표를 읽지 못했습니다. 다시 해 보거나 다른 값을 고르세요.', en: 'The table could not be read. Try again, or choose another value.' }
+
 type Section = 'setup' | 'results' | 'verify'
 /** What a new tank's tab leaves to the tab of its file. */
 const handover = new Map<string, { saved: TankSaveReply; section: Section }>()
@@ -81,17 +85,62 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
   const dirtyRef = useRef(dirty)
   dirtyRef.current = dirty
 
+  // The fluid table: the fluids once, then one of them at a pressure while it is typed.
+  const [ranges, setRanges] = useState<TankFluidRange[] | null>(null)
+  const [ask, setAsk] = useState<TankFluids['ask']>(null)
+  const asker = useMemo(
+    () =>
+      latest(
+        (q: { name: TankCryogen; pressure: number }) => api.tankFluid(q),
+        (q, a) => {
+          if (a?.table) {
+            const { table } = a
+            setForm((f) => f && withTankSaturated(f, table))
+            setAsk(null)
+          } else setAsk({ ...q, words: a?.words ?? NO_ANSWER })
+        },
+      ),
+    [],
+  )
+  const forget = useCallback(() => {
+    asker.drop()
+    setAsk(null)
+  }, [asker])
+  useEffect(() => {
+    let on = true
+    // A new tank starts with liquid nitrogen from the table, where there is one and nothing else was chosen meanwhile.
+    void api.tankFluid(path ? null : { name: 'nitrogen', pressure: TANK_START_PRESSURE.nitrogen }).then((r) => {
+      if (!on) return
+      setRanges(r.ranges)
+      const { table } = r
+      if (table) setForm((f) => (f && tankFluidOf(f) === 'LN2' ? withTankSaturated(f, table) : f))
+    }).catch(() => undefined)
+    return () => {
+      on = false
+      asker.drop()
+    }
+  }, [path, asker])
+  const fluids: TankFluids = {
+    ranges, ask,
+    onAsk: (name, pressure) => {
+      setAsk({ name, pressure, words: null })
+      asker.ask({ name, pressure })
+    },
+    onDrop: forget,
+  }
+
   const load = useCallback(async () => {
     if (!path) return
     try {
       const r = await api.tank(path)
+      forget()
       setReply(r)
       setForm(r.form)
       setError(null)
     } catch (err) {
       setError(message(err))
     }
-  }, [path])
+  }, [path, forget])
   const loadResults = useCallback(async () => {
     if (path) setResults(await api.tankResults(path).catch(() => null))
   }, [path])
@@ -165,7 +214,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
     const at = typeof r === 'string' ? r : r.path
     let to: Section = action === 'verify' ? 'verify' : 'results'
     try {
-      await api.startRun({ binary: TANK_BINARIES[action], casePath: at, args: tankRunArgs(action, form, frames, locale), label: `${t(action === 'verify' ? 'tank.check' : action === 'fast' ? 'tank.fast' : 'tank.accurate')}: ${basename(at)}`, sessionId })
+      await api.startRun({ binary: TANK_BINARIES[action], casePath: at, args: tankRunArgs(action, form, frames, locale), label: tankRunLabel(TANK_BINARIES[action], basename(at), locale), sessionId })
       setSection(to)
     } catch (err) {
       to = 'setup'
@@ -178,10 +227,11 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
   const notes = useMemo(() => (settled ? tankNotes(settled) : []), [settled])
   const wrong = notes.some((n) => n.level === 'error')
   const bar = form && tankAccurateBar(form)
+  const byName = form !== null && tankNamedBar(form)
   // A new tank asks nothing of the server until it is saved: the run itself then says what is not built.
   const [hasFast, hasAccurate] = [reply?.fast ?? true, reply?.accurate ?? true]
   const button = (action: TankAction, icon: 'zap' | 'validate' | 'play', label: string, hint: string, blocked: string | null) => (
-    <button className={`btn${action === 'fast' ? ' btn-primary' : ''}`} disabled={busy || wrong || !form || blocked !== null || going.length > 0} title={blocked ?? hint} onClick={() => void start(action)} data-testid={`tank-run-${action}`}>
+    <button className={`btn${action === 'fast' ? ' btn-primary' : ''}`} disabled={busy || wrong || ask !== null || !form || blocked !== null || going.length > 0} title={blocked ?? hint} onClick={() => void start(action)} data-testid={`tank-run-${action}`}>
       <Icon name={icon} size={13} /> {label}
     </button>
   )
@@ -228,7 +278,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
           results ? <TankVerifyView data={results} t={t} going={going.some((r) => r.binary === TANK_BINARIES.verify)} onOpenFile={(p) => useUiStore.getState().openFile(p)} /> : <p className="tank-empty">{t('tank.noVerify')}</p>
         ) : form ? (
           <div className="tank-setup">
-            <TankFormView form={form} isNew={!path} t={t} onChange={setForm} />
+            <TankFormView form={form} isNew={!path} t={t} fluids={fluids} onChange={setForm} />
             <aside className="tank-aside">
               <TankDrawing form={form} t={t} />
               <div className="tank-notes" data-testid="tank-notes">
@@ -236,6 +286,11 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
                   <div key={n.code + n.en} className={`notice-card ${n.level === 'info' ? 'info' : n.level}`} data-code={n.code}>
                     <Icon name={n.level === 'info' ? 'info' : 'warning'} size={14} />
                     <span className="grow">{tankNoteText(n, locale)}</span>
+                    {n.code === 'named' && form.fluid ? (
+                      <button className="btn btn-sm" data-testid="tank-write-numbers" onClick={() => setForm({ ...form, fluid: { ...form.fluid!, named: false } })}>
+                        {t('tank.writeNumbers')}
+                      </button>
+                    ) : null}
                   </div>
                 ))}
               </div>
@@ -248,11 +303,11 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
                 <Num id="tank-frames" value={frames} unit="" step="1" onChange={(v) => v !== null && Number.isInteger(v) && v >= 0 && v <= 500 && setFrames(v)} />
               </Row>
               <div className="tank-actions">
-                <button className="btn" disabled={busy || wrong || !dirty} onClick={() => void save().then((r) => r && settle(r, 'setup'))} data-testid="tank-save">
+                <button className="btn" disabled={busy || wrong || ask !== null || !dirty} onClick={() => void save().then((r) => r && settle(r, 'setup'))} data-testid="tank-save">
                   <Icon name="check" size={13} /> {t(path ? 'tank.save' : 'tank.create')}
                 </button>
                 {button('fast', 'zap', t('tank.fast'), t('tank.fastHint'), hasFast ? null : t('tank.notBuilt', { name: 'ofgpu-ultrafast' }))}
-                {button('accurate', 'play', t('tank.accurate'), t('tank.accurateHint'), bar ? t(bar === 'shape' ? 'tank.noShape' : 'tank.noSealed') : hasAccurate ? null : t('tank.notBuilt', { name: 'ofgpu-vof' }))}
+                {button('accurate', 'play', t('tank.accurate'), t('tank.accurateHint'), bar ? t(bar === 'shape' ? 'tank.noShape' : 'tank.noSealed') : byName ? t('tank.needNumbers') : hasAccurate ? null : t('tank.notBuilt', { name: 'ofgpu-vof' }))}
                 {button('verify', 'validate', t('tank.check'), t(bar ? 'tank.checkFineHint' : 'tank.checkHint'), !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : !bar && !hasAccurate ? t('tank.notBuilt', { name: 'ofgpu-vof' }) : null)}
               </div>
               <p className="tank-hint">{t('tank.estimate')}: {estimateText(form, t)}. {t('tank.estimateNote')}</p>
@@ -280,7 +335,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
         ) : reply ? (
           <div className="notice-card warning" data-testid="tank-cannot">
             <span className="grow">
-              {t('tank.cannot')} ({reply.reason})
+              {t('tank.cannot')} ({(locale === 'ko' ? reply.reasonKo : null) ?? reply.reason})
             </span>
           </div>
         ) : error ? null : (

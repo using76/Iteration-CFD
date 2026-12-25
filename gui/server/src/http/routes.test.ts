@@ -336,6 +336,10 @@ describe('api routes', () => {
     expect((await get('/api/tank?path=../x.jsonc')).status).toBe(403)
     expect((await get('/api/tank?path=cases/none.jsonc')).status).toBe(404)
     expect((await get('/api/tank')).status).toBe(400)
+    // GUI-04: this workspace has no ofgpu-ultrafast, so there is no table; half a question is refused.
+    expect(await json('/api/tank/fluid')).toEqual({ ranges: null, table: null, words: null })
+    expect(await json('/api/tank/fluid?name=nitrogen&pressure=101325')).toMatchObject({ table: null })
+    for (const q of ['name=nitrogen', 'pressure=1', 'name=nitrogen&pressure=x']) expect((await get(`/api/tank/fluid?${q}`)).status, q).toBe(400)
   })
 
   it('geometry_tool_routes', async () => {

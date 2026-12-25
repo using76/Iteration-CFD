@@ -62,7 +62,7 @@ child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initia
 
 const list = await call('tools/list', {})
 const names = (list.result?.tools ?? []).map((t) => t.name)
-check('tools/list', names.length === 7 && names.includes('ofgpu_verify'), names.join(', '))
+check('tools/list', names.length === 8 && names.includes('ofgpu_verify') && names.includes('ofgpu_fluid'), names.join(', '))
 check('every tool has a schema', (list.result?.tools ?? []).every((t) => t.inputSchema?.type === 'object'))
 
 const cases = await call('tools/call', { name: 'ofgpu_list_cases', arguments: {} })
@@ -86,10 +86,14 @@ for (const [name, args, want] of [
   ['ofgpu_solve', { solver: 'buoyant', casePath: tank }, 'refused: buoyant reads an OpenFOAM case directory only'],
   ['ofgpu_verify', { casePath: tank, against: 'vof', until: 0.2, lang: 'en' }, `$ ofgpu-ultrafast verify ${tank} -with ofgpu-vof -until 0.2 -lang en`],
   ['ofgpu_verify', { casePath: tank, against: 'finerCells' }, `$ ofgpu-ultrafast verify ${tank} -fine`],
+  ['ofgpu_fluid', { fluid: 'nitrogen', pressureBar: 3 }, '$ ofgpu-ultrafast fluid nitrogen 300000'],
+  ['ofgpu_fluid', { fluid: 'carbonDioxide' }, '$ ofgpu-ultrafast fluid carbonDioxide 700000'],
+  ['ofgpu_fluid', {}, '$ ofgpu-ultrafast fluid'],
+  ['ofgpu_fluid', { fluid: 'propane' }, 'refused: unknown fluid propane'],
   ['ofgpu_verify', { casePath: tank, against: 'C:/other.exe' }, 'refused: against must be vof or finerCells'],
 ]) {
   const got = await line(name, args)
-  check(`${name} ${args.solver ?? args.against}`, want.startsWith('refused') ? got.startsWith(want) : got === want, got)
+  check(`${name} ${args.solver ?? args.against ?? args.fluid ?? ''}`, want.startsWith('refused') ? got.startsWith(want) : got === want, got)
 }
 
 const missing = await call('tools/call', { name: 'nope', arguments: {} })

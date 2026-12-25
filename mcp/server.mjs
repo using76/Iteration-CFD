@@ -79,11 +79,14 @@ const SOLVERS = {
   buoyant: { name: 'ofgpu-buoyant', formats: ['dir'], options: { ...TURB, ...TIME, ...OUTPUT }, about: 'buoyant flow, every turbulence model' },
   compressible: { name: 'ofgpu-compressible', formats: ['dir', 'jsonc'], options: { iterations: '-iters', checkEvery: '-reportEvery', writeInterval: '-writeInterval', ...OUTPUT }, about: 'all-speed gas flow; the case states the gas (physics.compressible)' },
   vof: { name: 'ofgpu-vof', formats: ['dir', 'jsonc'], options: { ...TIME, maxCo: '-maxCo', checkEvery: '-reportEvery', tankHistory: '-tankHistory', ...OUTPUT }, about: 'liquid and gas with a free surface, sloshing in a moving tank, evaporation' },
-  ultrafast: { name: 'ofgpu-ultrafast', formats: ['jsonc'], options: { endTime: '-endTime', writeInterval: '-write', maxCo: '-maxCo', checkEvery: '-reportEvery', cells: '-cells' }, about: 'the same vof case fast and in single precision, for screening' },
+  ultrafast: { name: 'ofgpu-ultrafast', formats: ['jsonc'], options: { endTime: '-endTime', writeInterval: '-write', maxCo: '-maxCo', checkEvery: '-reportEvery', cells: '-cells' }, about: 'the same vof case fast and in single precision, for screening; it also takes a cryogen by name (`vof.fluid`, see ofgpu_fluid)' },
   plume: { name: 'ofgpu-plume', formats: ['dir'], options: { ...TURB, ...TIME }, about: 'temperature and k-epsilon with buoyancy on a frozen velocity field' },
   cht: { name: 'ofgpu-cht', formats: ['jsonc'], options: {}, about: 'conjugate heat transfer (a regions case)' },
   datacentre: { name: 'ofgpu-datacentre', formats: ['jsonc'], options: {}, about: 'data-centre room airflow (a room case)' },
 }
+
+/** The fluids `ofgpu-ultrafast fluid` knows; gui/server/src/registry/sync.test.ts holds this to the program. */
+const FLUIDS = ['nitrogen', 'parahydrogen', 'normalHydrogen', 'carbonDioxide', 'methane', 'oxygen']
 
 const MESH_PRESETS = ['channel', 'cavity', 'step', 'big', 'plume', 'room', 'damBreak', 'plate']
 
@@ -364,6 +367,31 @@ const TOOLS = [
       // The one place a program's path is an argument: this file finds it, no caller writes it.
       if (args.against === 'vof') argv[argv.indexOf('-with') + 1] = binary('ofgpu-vof')
       return reportOf(label, await runBinary('ofgpu-ultrafast', argv), 160)
+    },
+  },
+  {
+    name: 'ofgpu_fluid',
+    title: 'A liquefied gas at a pressure',
+    description:
+      "The numbers of a liquefied gas and its vapour at saturation, from the table of `ultrafast` (its command `fluid`; no GPU, 0.05 s): TSat, latentHeat, sigma, molarMass (kg/mol) and rho, mu, cp, kappa of both phases, SI, as JSON. Without a fluid: the list with each one's range of pressure and temperature. A case may name them instead of its numbers, for `ultrafast` and ofgpu_verify: `\"vof\": { \"fluid\": \"nitrogen\", \"pressure\": 101325, ... }`; `vof` does not read those two keys and needs the numbers.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fluid: { type: 'string', enum: FLUIDS, description: 'parahydrogen is stored liquid hydrogen, normalHydrogen the just liquefied one.' },
+        pressureBar: { type: 'number', exclusiveMinimum: 0, description: 'ABSOLUTE pressure of the tank in bar (gauge + 1.013). Default 1.01325, carbonDioxide 7: it has no liquid under 5.18.' },
+        commandOnly: { type: 'boolean', description: 'Return the command line and run nothing.' },
+      },
+      additionalProperties: false,
+    },
+    readOnly: true,
+    async run(args) {
+      if (args.fluid === undefined && args.pressureBar !== undefined) throw new ToolError(`pressureBar needs a fluid; one of ${FLUIDS.join(', ')}`)
+      if (args.fluid !== undefined && !FLUIDS.includes(args.fluid)) throw new ToolError(`unknown fluid ${args.fluid}; one of ${FLUIDS.join(', ')}`)
+      const pa = Number(((args.pressureBar ?? (args.fluid === 'carbonDioxide' ? 7 : 1.01325)) * 1e5).toPrecision(12))
+      const argv = ['fluid', ...(args.fluid === undefined ? [] : [args.fluid, String(pa)])]
+      const label = `ofgpu-ultrafast ${argv.join(' ')}`
+      if (args.commandOnly) return { text: `$ ${label}`, isError: false }
+      return reportOf(label, await runBinary('ofgpu-ultrafast', argv, 60))
     },
   },
   {

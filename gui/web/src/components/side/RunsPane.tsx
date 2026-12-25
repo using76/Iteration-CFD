@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 import { parseParReport, type RunInfo } from '@cfd/shared'
 import { formatDuration, useLocale, useNow, useT } from '../../app/hooks'
+import { runName } from '../../app/runName'
 import { pickActiveRun, selectRunData, sortRuns, useSessionStore } from '../../state/sessionStore'
 import { useUiStore } from '../../state/uiStore'
 import { actions } from '../../ws/actions'
@@ -76,7 +77,7 @@ export function RunsPane() {
           <div className="run-row-head">
             <span className={`pill ${runStatusPill(r.status)}`}>{t(statusKey(r.status))}</span>
             <span className="truncate" title={r.argv.join(' ')}>
-              {r.label ?? r.binary}
+              {runName(r, locale)}
             </span>
           </div>
           <div className="run-row-meta">

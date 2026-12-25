@@ -7,7 +7,7 @@
 // running run when launch throws (launch() below).
 import path from 'node:path'
 import readline from 'node:readline'
-import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, jsonCaseOutputDir, LogLineParser, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunStatus } from '@cfd/shared'
+import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, jsonCaseOutputDir, LogLineParser, OFGPU_VOF_READS_FLUID, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunStatus } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
 import { createGpuMonitor, type GpuMonitor } from '../gpu/index.js'
 import { silentLogger, type Logger } from '../log.js'
@@ -346,6 +346,13 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     }
   }
 
+  /** ofgpu-vof does not read a fluid's name: said here, before a run is made of it, with what to do. */
+  async function refuseNamedFluid(binary: string, casePath: string | null): Promise<void> {
+    if (OFGPU_VOF_READS_FLUID || binary !== 'ofgpu-vof' || !casePath || !isJsonCase(casePath)) return
+    const { json } = await readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath)
+    if (isTankNamed(json)) throw new RunRequestError(400, `${casePath} names its fluid (vof.fluid), which ofgpu-vof does not read. Either compare the two programs with ofgpu-ultrafast-verify and -with ofgpu-vof, which hands ofgpu-vof the numbers, or write the numbers into the case first: "숫자로 바꿔 쓰기" / "Write the numbers" in its tank tab, or tank_set with writeNumbers true.`)
+  }
+
   /** The physical time a transient case ends at, for the progress of its run: the option's, else the case's; null when neither says. */
   async function endTimeOf(casePath: string | null, args: StartRunOptions['args']): Promise<number | null> {
     const stated = args.find((a) => a.flag === '-endTime' || a.flag === '-until')?.value
@@ -399,6 +406,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     async start(opts) {
       if (closing) throw new RunRequestError(503, 'the server is shutting down')
       const { spec, casePath, outputRoot, precision, args } = validate(opts)
+      await refuseNamedFluid(spec.name, casePath)
       const id = `r_${++counter}`
       // A mesh run a client started without saying so is still a mesh run:
       // the label is how a client tells mesh runs from solver runs.

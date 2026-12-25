@@ -1,5 +1,5 @@
 // Thin fetch wrappers over the REST routes in shared/protocol.ts.
-import { REST, type RunPrecision, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply, type BoundaryTable, type FsFileResponse, type FsSearchHit, type FsTreeNode, type GeometryInfo, type GeometryOpenResponse, type GeometrySaveRequest, type LlmSettingsPatch, type LlmStateView, type RunInfo, type SessionState, type SessionSummary } from '@cfd/shared'
+import { REST, type RunPrecision, type TankCaseReply, TankFluidReply, type TankForm, type TankResultsReply, type TankSaveReply, type BoundaryTable, type FsFileResponse, type FsSearchHit, type FsTreeNode, type GeometryInfo, type GeometryOpenResponse, type GeometrySaveRequest, type LlmSettingsPatch, type LlmStateView, type RunInfo, type SessionState, type SessionSummary } from '@cfd/shared'
 import type { BinarySpec, MeshPreset, ModelSpec, UiCommand } from '@cfd/shared'
 
 export class ApiError extends Error {
@@ -143,6 +143,7 @@ export const api = {
   startRun: (body: { binary: string; casePath: string; args: Array<{ flag: string; value: string | number | boolean | null }>; label: string | null; sessionId: string | null; precision?: RunPrecision }) => request<RunInfo>('POST', REST.runs, { ...body, positionals: [] }),
   runLog: (id: string, grep: string, max = 500) => request<{ lines: Array<{ text: string }> }>('GET', withQuery(`${REST.runs}/${encodeURIComponent(id)}/log`, { grep, max })),
   tank: (path: string) => request<TankCaseReply>('GET', withQuery(REST.tank, { path })),
+  tankFluid: (of: { name: string; pressure: number } | null) => request<TankFluidReply>('GET', of ? withQuery(REST.tankFluid, { name: of.name, pressure: String(of.pressure) }) : REST.tankFluid),
   tankSave: (body: { path: string; form: TankForm; baseHash: string | null; create: boolean }) => request<TankSaveReply>('POST', REST.tank, body),
   tankResults: (path: string) => request<TankResultsReply>('GET', withQuery(REST.tankResults, { path })),
   runs: () => request<RunInfo[]>('GET', REST.runs),
