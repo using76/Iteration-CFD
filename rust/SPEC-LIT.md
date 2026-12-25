@@ -5203,6 +5203,28 @@ that liquid brings a layer the budget cannot know. The part is one number for th
 whole surface: it is a bound on a sum and says nothing of where the excess arose.
 `S` may well be less than `P`, and is when surface closes on itself.
 
+**No more than the far temperature allows.** (20.17b) reads the side's mean `th` as
+`th_inf G`, `G = D |n . e|/(pi a tau)^(1/2)` the mean of `erf(z/l)` over the depth, so
+that the flux is `k th_inf/(pi a tau)^(1/2)`. When a surface moves through the cells
+the transport spreads the layer over more of them than the side has; its mean is
+then more than `th_inf G`, as if the phase far away were further from saturation than
+any of it is, and the flux too large. So, of each side of a crossing face,
+
+```
+th_inf = the th furthest from 0 of the surface's cell and of those met on the
+         way into the phase, along the normal from cell to cell               (20.17i)
+1/D   -> 1/D min(1, G_0 th_inf/th_0)                                          (20.17j)
+```
+
+The way goes on for two cells at least and until it is `8 (a tau)^(1/2)` deep, where
+`erf` is 1; if a patch, the other phase or a thirteenth cell comes first, or `th_inf`
+and `th_0` differ in sign, nothing is cut. `th_0` and `G_0` are those of the step's
+start, `th_0` the mean of the phase in the face's two cells. It is the conductance
+that is cut, so the solve stays implicit and the books are §20.16's. Mean and `G`
+are of the same instant, so a first step, of `tau_0 = 0`, `G_0 = 1` and `th_0 =
+th_inf`, is not cut; what lags is the excess, by one step. Heat is not made or lost:
+what is not conducted stays in the cells.
+
 **Turbulence.** Lamont and Scott give the transfer coefficient of a surface over
 small eddies as `k_L = 0.4 (a/nu)^(1/2) (nu eps)^(1/4)`. A steady (20.17a) has `tau =
 1/(2 b)`, and so `k_L = (a/(pi tau))^(1/2) = (2 a b/pi)^(1/2)`. The two are equal for
@@ -5254,7 +5276,8 @@ and print MISSED where they miss.
 
 | gate | what | f64 | single | bar |
 |---|---|---|---|---|
-| G1 | conductances of 681 crossing faces, `xi` 2.6e-5 to 2.9e3, against the twin | 1.3e-15 | 3.9e-6 | 1e-12 / 1e-5 |
+| G1 | conductances of 681 crossing faces, cut by scattered far temperatures, `xi` 2.6e-5 to 2.9e3, against the twin | 9.2e-15 | 9.9e-6 | 1e-12 / 1e-5 |
+| G1 | the temperature far from the surface | 0 | 0 | the same |
 | G1 | the carrying; the spread; the strain; the age | 4.1e-15; 2.2e-15; 1.1e-16; 2.6e-16 | 2.7e-6; 5.5e-7; 4.6e-8; 1.1e-7 | the same |
 | G1 | what a cell makes, holds and gains; the budget and its part | 5.8e-16; 2.2e-16 | 1.8e-7; 1.8e-7 | the same |
 | G1 | the twin's distance against midpoints of the profile | 3.0e-6 | 3.0e-6 | 1e-5 |
@@ -5270,24 +5293,27 @@ and print MISSED where they miss.
 | G2 | the same, `3 sin(w t)` | 2.2; 19 % | the same | 3 %, age **MISSED** |
 | G3 | one age, or a younger stripe's range, four Courant numbers | 3.2e-15 | 2.7e-7 | 1e-12 / 1e-6 |
 | G8 | `S/P - 1` at its largest after 1 s; at the end, 3 s | 2.5 %; below 0 | 2.5 %; below 0 | 5 % |
-| G7 | flux under `eps` uniform, W/m2, of 1857.6 by hand | 1842.5 (0.81 %) | 1845.2 (0.67 %) | 2 % |
+| G7 | flux under `eps` uniform, W/m2, of 1857.6 by hand | 1841.2 (0.88 %) | 1844.0 (0.73 %) | 2 % |
 
 G4, of the half space, and in brackets without the key; f64 / single where both ran.
 "Carried" is 10 mm across the cells:
 
 | cells | at rest | carried, compression | carried, THINC | bar |
 |---|---|---|---|---|
-| 20 mm | 1.010 / 1.010 (0.043) | 1.011 / 1.013 (0.055) | 1.025 / 1.025 (0.056) | 3 % |
-| 10 mm | 1.008 / 1.008 (0.080) | 1.030 / 1.031, single **MISSED** (0.092) | 1.016 / 1.016 (0.092) | 3 % |
-| 5 mm | 1.003 / 1.003 (0.143) | 1.032 / 1.033 **MISSED** (0.181) | 1.026 / 1.026 (0.180) | 3 % |
-| 2 mm | 1.012 (0.582) | 1.068 (0.466) | 1.072 (0.476) | 13 % |
-| 1 mm | 1.021 (0.590) | 1.121 (0.766) | 1.129 (0.778) | 13 % |
-| 5 s old, 20 mm | 0.980 / 0.981 | 0.991 / 0.995 | 1.017 / 1.018 | 3 % |
-| 5 s old, 10 mm | 0.999 / 0.999 | 1.074 / 1.076 **MISSED** | 1.037 / 1.038 **MISSED** | 3 % |
-| 5 s old, 5 mm | 1.016 / 1.016 | 1.080 / 1.081 **MISSED** | 1.075 / 1.076 **MISSED** | 3 % |
-| 5 s old, 2 mm | 0.983 / 0.983 | 1.209 / 1.210 **MISSED** | 1.234 / 1.235 **MISSED** | 3 % |
+| 20 mm | 1.009 / 1.010 (0.043) | 1.010 / 1.011 (0.055) | 1.023 / 1.023 (0.056) | 3 % |
+| 10 mm | 1.007 / 1.007 (0.080) | 1.025 / 1.026 (0.092) | 1.010 / 1.010 (0.092) | 3 % |
+| 5 mm | 1.001 / 1.001 (0.143) | 1.019 / 1.020 (0.181) | 1.010 / 1.011 (0.180) | 3 % |
+| 2 mm | 1.000 (0.582) | 1.011 (0.466) | 1.011 (0.476) | 13 % |
+| 1 mm | 0.998 (0.590) | 1.028 (0.766) | 1.023 (0.778) | 13 % |
+| 5 s old, 20 mm | 0.975 / 0.976 | 0.977 / 0.981 | 1.002 / 1.002 | 3 % |
+| 5 s old, 10 mm | 0.994 / 0.995 | 1.054 / 1.056 **MISSED** | 1.012 / 1.012 | 3 % |
+| 5 s old, 5 mm | 1.012 / 1.012 | 1.030 / 1.031 **MISSED** | 1.021 / 1.022 | 3 % |
+| 5 s old, 2 mm | 0.982 / 0.982 | 1.042 / 1.042 **MISSED** | 1.050 / 1.050 **MISSED** | 3 % |
 
-The column 5 s old started from an age of 0 in its place evaporates 2.93 times
+Without (20.17j) the 1 mm rows carried gave 1.121 and 1.129, those 5 s old on 2 mm
+1.209 and 1.234. At rest it takes up to 0.5 % from the rows on 20 to 5 mm and 2.3 % at 1 mm.
+
+The column 5 s old started from an age of 0 in its place evaporates 2.90 times
 as much.
 
 **What the misses are.** *G2.* On the plane as the test states it `b` is within 1.2 %
@@ -5295,22 +5321,23 @@ on every row. What grows is the plane's own shape: transported obliquely through
 the mesh for 400 steps, `alpha` no longer has the plane's normal, and `b` turns with
 twice that angle. Under `3 sin(w t)` the age multiplies an error of `b` by
 `e^(-2 int b dt)`, 6.8 here over the half period in which `b < 0`. THINC in 2-D loses the plane altogether where the strain
-reverses. *G4.* The columns that start with a layer 5 s old have a gas
-layer of 5 mm, partly on the mesh: at rest they are within 2 %, and carried the
-convection spreads it, the more the finer the cells, as it does at 1 and 2 mm above.
+reverses. *G4.* A gas layer of 5 mm carried
+across the cells is spread by the convection; until (20.17j) the rows from 5 s old
+were up to 23 % off. What is left on the compression's row of 10 mm is not explained.
 
 **G5: at rest and at resonance.** §20.16's E6, nitrogen 2 K above `T_sat` in 0.2 m,
 five natural periods, f64, kg per 0.01 m of depth; the half space gives 1.805e-5:
 
 | cells | at rest, of the half space | at resonance, kg | resonance over rest | an ideal wave's | `b`, 1/s | age at the end, s |
 |---|---|---|---|---|---|---|
-| 25 x 20 | 1.017 | 1.901e-5 | 1.035 | 1.023 | 1.40 (1.64) | 2.53 |
-| 50 x 40 | 1.002 | 1.920e-5 | 1.062 | 1.026 | 1.73 (1.72) | 2.32 |
-| 100 x 80 | 1.007 | 2.026e-5 | 1.115 **MISSED** | 1.027 | 2.00 (1.75) | 1.83 |
+| 25 x 20 | 1.015 | 1.870e-5 | 1.021 | 1.023 | 1.40 (1.64) | 2.53 |
+| 50 x 40 | 1.000 | 1.857e-5 | 1.029 | 1.026 | 1.73 (1.72) | 2.32 |
+| 100 x 80 | 1.000 | 1.886e-5 | 1.045 | 1.027 | 2.00 (1.75) | 1.83 |
 
-At rest the bar is 3 %. At resonance the two coarser are 6.2 and 5.2 % from the
-finest, of 10 %. In single the two coarser meshes give 1.004 and 1.012 at rest and
-1.890e-5 and 1.934e-5 at resonance.
+At rest the bar is 3 %. At resonance the two coarser are 0.8 and 1.5 % from the
+finest, of 10 %; without (20.17j) the three gave 1.035, 1.062 and 1.115 over rest. In
+single the two coarser meshes give 1.002 and 1.007 at rest and 1.858e-5 and 1.868e-5
+at resonance.
 
 `b` is the root mean square over the surface and the run; beside it that of the
 first mode's own, `k A' cos(k x)` with `A` from the centroid. Without the key the two
@@ -5320,26 +5347,35 @@ finer meshes gave 0.21 and 0.41 of the half space at rest.
 fro and gives it back. A piece of surface stretched by `s` since the start has, by
 (20.17a), `tau = int s^2 dt/s^2`; 400 pieces are followed in the potential flow of
 the wave that the run makes, and the mass over that at rest follows. The bar is 5 %
-off it, for G5 too, which is the same matter: **what G5 gives over rest on the finer
-meshes is for the most part an error, not a wave's doing.** 0.12 m deep, 0.8 of the
-first mode's frequency, 20 periods, f64. First runs of `ofgpu-vof` with a ramp of
-two periods, measured once, with two other laws beside this one: the law before
-(20.17h), and this one with `b = 0`:
+off it, for G5 too. 0.12 m deep, 0.8 of the
+first mode's frequency, 20 periods, f64. Runs of `ofgpu-vof` with a ramp of
+two periods, measured once; beside them the law without (20.17j), and this one with
+`b = 0`:
 
-| wave, cells | ideal | this law | before (20.17h) | `b = 0` |
+| liquid, wave, cells | ideal | this law | without (20.17j) | this, `b = 0` |
 |---|---|---|---|---|
-| 5 mm, 25 | 1.001 | 1.049 | 1.004 | 1.039 |
-| 5 mm, 50 | 1.001 | 1.104 **MISSED** | 1.057 **MISSED** | 1.096 **MISSED** |
-| 20 mm, 25 | 1.012 | 1.082 **MISSED** | 0.990 | 1.055 |
-| 20 mm, 50 | 1.013 | 1.206 **MISSED** | 1.006 | 1.141 **MISSED** |
+| nitrogen, 5 mm, 25 | 1.001 | 1.003 | 1.049 | |
+| nitrogen, 5 mm, 50 | 1.001 | 0.996 | 1.104 **MISSED** | 0.988 |
+| nitrogen, 20 mm, 25 | 1.012 | 1.026 | 1.082 **MISSED** | 0.998 |
+| nitrogen, 20 mm, 50 | 1.013 | 1.071 **MISSED** | 1.206 **MISSED** | 1.002 |
+| nitrogen, 20 mm, 100 | 1.013 | 1.246 **MISSED** | not run | 1.006 |
+| hydrogen, 22 mm, 50 | 1.015 | 1.091 **MISSED** | not run | 1.000 |
+| carbon dioxide, 21 mm, 50 | 1.014 | 1.081 **MISSED** | not run | 1.001 |
 
-`g9`, without the ramp: 4.3 mm, 1.100 on 25 and 1.137 on 50 cells of an ideal 1.001;
-17 mm, 1.063 and 1.114 of 1.008 and 1.009; all four **MISSED**. So this law gives a gentle
-wave 5 to 19 % too much, more on finer cells. The larger part is there with `b = 0`,
-the age then exact (10.36 s) and the area within 1 %: it is not the law's but, as in G4's carried
-columns, that of the heat, whose layer the transport spreads while the surface moves
-through the cells. The rest is `b`'s. The law before was nearer because two
-errors cancelled: its ages ran to 25 and 250 s in a run of 10 s.
+`g9`, without the ramp: 4.3 mm, 1.052 (**MISSED**, 5.2 %) on 25 and 1.047 on 50
+cells of an ideal 1.001; 17 mm, 1.012 and 1.022 of 1.008 and 1.009.
+
+**Where the excess was, and what is left.** Followed step by step on the 20 mm wave,
+50 cells, before (20.17j): the surface cells' `th` was 1.22 times `th_inf G` in the
+mean over the area, which made 13 of the 21 % too much; the ages made 7. (20.17j)
+takes the first part away: with `b = 0` every wave is 0.7 to 1.5 % under the ideal
+one, on 100 cells too. **What is left is `b`'s alone, and it grows as the cells
+shrink**: 3, 7 and 24 % of the mass on 25, 50 and 100 cells of the 20 mm wave,
+whose surface is then 10.9, 8.2 and 4.4 s old by (20.17g) after 10.4 s. An ideal
+wave gives back what it strains; `b` as read here does not, and the finer mesh reads
+more of it (G5: 1.40, 1.73, 2.00 1/s). Do not refine a gentle wave to better its
+mass. What would mend it is a stretch taken from the surface itself, or one that
+cancels over a wave, in place of a cell's `n . grad u . n`; neither is tried.
 
 **A tank that breaks its surface.** Nitrogen 2 K above `T_sat`, 0.4 m deep, 1.2 x
 1.2 x 0.8 m with an open top, swayed 0.03 m in 1.1 s and rolled 4 degrees in 1.403 s; `S/P` with the cells' areas
@@ -5348,9 +5384,11 @@ and ages at every step, at its largest after the first second and at the end:
 | cells | law | largest | end | age, s | kg |
 |---|---|---|---|---|---|
 | 24 x 24 x 16 | before | 2.8e3 | 2.7e3 | 1.0e3 | 1.22e-2 |
-| 24 x 24 x 16 | this | 1.016 | 0.61 | 3.0 | 2.36e-2 |
-| 48 x 48 x 32 | this | 1.003 | 0.41 | 1.6 | 3.29e-2 |
-| 24 x 24 x 16 | `b = 0` | 1.40 | 1.14 | 7.7 | 1.87e-2 |
+| 24 x 24 x 16 | without (20.17j) | 1.016 | 0.61 | 3.0 | 2.36e-2 |
+| 24 x 24 x 16 | this | 1.016 | 0.63 | 3.4 | 2.33e-2 |
+| 48 x 48 x 32 | without (20.17j) | 1.003 | 0.41 | 1.6 | 3.29e-2 |
+| 48 x 48 x 32 | this | 1.003 | 0.45 | 1.5 | 3.21e-2 |
+| 24 x 24 x 16 | `b = 0`, without (20.17j) | 1.40 | 1.14 | 7.7 | 1.87e-2 |
 
 Before, the walls' shear had made cells beside them tens of thousands of seconds
 old within 3.5 s, and means of `tau`, not of its root, handed that age on. **The mass
@@ -5361,12 +5399,12 @@ right: at rest it is 1.51e-2.
 
 | kg in one period | `layer none` | `layer age` |
 |---|---|---|
-| laminar | 8.35e-7 | 8.14e-6 |
-| kOmegaSST | 6.23e-6 | 8.26e-6 |
+| laminar | 8.35e-7 | 8.10e-6 |
+| kOmegaSST | 6.23e-6 | 8.20e-6 |
 
 A half space at rest gives 8.07e-6 in that time. By the cells the closure's
 conductivity decided the rate, 7.5 times the laminar one; by its age the closure
-adds 1.5 %.
+adds 1.4 %.
 
 **What the law leaves out** (G6).
 
@@ -5383,13 +5421,14 @@ adds 1.5 %.
 - *`b` on a staircase*: one cell or more under the surface, so waves shorter than a
   few cells strain it by less than they do.
 - *Layers thicker than the cell's depth*, and heat that reaches the layer from
-  elsewhere: the law knows one age and one far temperature, the cell's.
+  elsewhere: the law knows one age and one far temperature.
 
 **What it costs.** 400,000 cells (100 x 80 x 50, the tank above, 120 steps, history on),
 f64, RTX 5070 Ti, the best of five: 82.8 ms a step without the key, 82.8 for the
-program before this section and 83.4 with it, whose pressure solves differ. Over the
-first 40 steps, before (20.17h) was in, 89.3 without and 93.3 with. No transfer is
-added to a step.
+program before this section and 83.4 with it without (20.17j), whose pressure solves
+differ. (20.17i) and (20.17j) add 1.7 %, 83.9 to 85.3 ms, the best of eleven by turns
+on a card in use by others, where one run differs from the next by more than that.
+No transfer is added to a step.
 
 **Not claimed.** A boil-off rate of any tank. The rate under a closure: `b_t` is
 Lamont and Scott's, for the `eps` of a closure that does not know the surface.

@@ -703,12 +703,14 @@ impl InterfaceHeat {
         let layered = match (self.layer.as_mut(), step) {
             (Some(l), Some(s)) => {
                 l.advance(gpu, m, alpha, &self.normal, s, &mut self.sums)?;
+                l.look_far(gpu, m, &alpha.f, &self.normal, &self.th0)?;
                 true
             }
             _ => false,
         };
         let (layer, nowhere) = (Label::from(layered), &self.dist);
         let (root, [a1, a2]) = self.layer.as_ref().filter(|_| layered).map_or((nowhere, [0.0; 2]), |l| (&l.root, l.root_a));
+        let (far, start) = self.layer.as_ref().filter(|_| layered).map_or((nowhere, nowhere), |l| (&l.far, &l.start));
         // SPEC-LIT 20.17: at the surface the molecular conductivity alone.
         let nut = nut.filter(|_| self.layer.is_none());
         let use_nut = Label::from(nut.is_some());
@@ -752,6 +754,8 @@ impl InterfaceHeat {
                     .arg(root)
                     .arg(&a1)
                     .arg(&a2)
+                    .arg(far)
+                    .arg(start)
                     .arg(&il)
                     .launch(cfg_for(nif))?;
             }
@@ -795,6 +799,8 @@ impl InterfaceHeat {
                     .arg(root)
                     .arg(&a1)
                     .arg(&a2)
+                    .arg(far)
+                    .arg(start)
                     .arg(&bl)
                     .launch(cfg_for(nbf))?;
             }
@@ -1237,9 +1243,31 @@ pub mod twin {
     pub use crate::vof_interface_gravity::twin::{crossing, Plane};
     use crate::DVec3;
 
+    /// One side of a face by its layer ([`link`]).
+    #[derive(Clone, Copy)]
+    pub struct Law {
+        pub w: f64,
+        pub w0: f64,
+        pub mean: f64,
+        pub far: Option<f64>,
+    }
+
+    /// What [`links_by_age`] reads of the layer, per cell: the root of the age
+    /// a step conducts by and at its start, (20.17i)'s temperature, and the
+    /// liquid's and the gas's `T - T_sat`; and the roots of the diffusivities.
+    pub struct Ages<'a> {
+        pub root: &'a [f64],
+        pub root0: &'a [f64],
+        pub far: &'a [Option<f64>],
+        pub th: [&'a [f64]; 2],
+        pub root_a: [f64; 2],
+    }
+
     /// One crossing face between `P` and `N`, `d` apart: the liquid fraction,
     /// and `T - T_sat` and conductivity of the phase of each (20.16a), (20.16b),
-    /// (20.16i). `w`: (20.17b)'s `sqrt(a tau)` of the phase of each.
+    /// (20.16i). `w`: (20.17b)'s `sqrt(a tau)` of the phase of each, and what
+    /// (20.17j) reads of it, `sqrt(a tau)` at the step's start, the mean of the
+    /// side and the temperature far from the surface.
     #[allow(clippy::too_many_arguments)]
     pub fn link(
         alpha: [f64; 2],
@@ -1251,7 +1279,7 @@ pub mod twin {
         th: [f64; 2],
         c: &KineticConstants,
         t_sat: f64,
-        w: Option<[f64; 2]>,
+        w: Option<[Law; 2]>,
     ) -> Link {
         let Some((mut s, n)) = crossing(alpha[0], alpha[1], planes[0], planes[1], d) else {
             return Link::default();
@@ -1262,11 +1290,11 @@ pub mod twin {
         }
         let liquid = alpha[0] >= 0.5;
         let cos = n.dot(d).abs() / d.mag();
-        let far = |s: f64, w: Option<f64>| {
+        let g = |k: f64, s: f64, w: Option<Law>| {
             let l = (s + 0.5) * d.mag();
-            w.map_or(0.5 * l, |w| layer::distance(l, cos, w))
+            let part = w.map_or(2.0 / l, |w| layer::cut(l, cos, w.w0, w.mean, w.far) / layer::distance(l, cos, w.w));
+            k * s_f.mag() * part
         };
-        let g = |k: f64, s: f64, w: Option<f64>| k * s_f.mag() / far(s, w);
         let (gp, gn) = (g(k[0], s, w.map(|w| w[0])), g(k[1], 1.0 - s, w.map(|w| w[1])));
         let area = n.dot(s_f).abs();
         let side = if liquid { 1 } else { -1 };
@@ -1315,8 +1343,7 @@ pub mod twin {
         links_by_age(hm, alpha, planes, k, th, c, t_sat, None)
     }
 
-    /// [`links`] by (20.17b), where given the root of each cell's age and that
-    /// of the two diffusivities.
+    /// [`links`] by (20.17b) and (20.17j), where the layer is given.
     #[allow(clippy::too_many_arguments)]
     pub fn links_by_age(
         hm: &HostMesh,
@@ -1326,14 +1353,21 @@ pub mod twin {
         th: &[f64],
         c: &KineticConstants,
         t_sat: f64,
-        age: Option<(&[f64], [f64; 2])>,
+        age: Option<Ages<'_>>,
     ) -> [Vec<Link>; 2] {
         let x = hm.geom64();
         let one = |p: usize, n: usize, d: DVec3, s: DVec3, at: f64| {
             let liquid = alpha[p] >= 0.5;
-            let w = age.map(|(root, a)| {
-                let r = root[if liquid { p } else { n }];
-                if liquid { [a[0] * r, a[1] * r] } else { [a[1] * r, a[0] * r] }
+            let w = age.as_ref().map(|q| {
+                let l = if liquid { p } else { n };
+                [p, n].map(|c| {
+                    // The phase of that side, and what each of the two cells holds of it.
+                    let i = usize::from(alpha[c] < 0.5);
+                    let v = [p, n].map(|c| if i == 0 { alpha[c] } else { 1.0 - alpha[c] });
+                    let (a, th) = (q.root_a[i], q.th[i]);
+                    let mean = (v[0] * th[p] + v[1] * th[n]) / (v[0] + v[1]);
+                    Law { w: a * q.root[l], w0: a * q.root0[l], mean, far: q.far[c] }
+                })
             });
             link([alpha[p], alpha[n]], [&planes[p], &planes[n]], d, s, at, [k[p], k[n]], [th[p], th[n]], c, t_sat, w)
         };

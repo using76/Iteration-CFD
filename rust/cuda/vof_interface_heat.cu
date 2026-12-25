@@ -102,6 +102,31 @@ OFGPU_DEV ofscalar ihLayer(ofscalar L, ofscalar c, ofscalar w)
     return rootPi*w/c*(erf(x) + expm1(-y)/(x*rootPi));
 }
 
+//- What the law knows of a side: its liquid's or gas's mean in the face's two
+//  cells, which are one volume, at the step's start; the temperature far from
+//  the surface (0: not known); sqrt(a tau) at the step's start.
+struct IhFar { ofscalar mean, far, w0; };
+
+OFGPU_DEV IhFar ihFar(ofscalar vP, ofscalar tP, ofscalar vN, ofscalar tN, ofscalar far, ofscalar w0)
+{
+    IhFar q;
+    q.mean = (vP*tP + vN*tN)/(vP + vN);
+    q.far = far;
+    q.w0 = w0;
+    return q;
+}
+
+//- (20.17j): the part of the conductance that keeps a side to the law's flux
+//  for the far temperature: the mean the law has at the step's start over the
+//  one that is there, 1 at most.
+OFGPU_DEV ofscalar ihCut(const IhFar& q, ofscalar L, ofscalar c)
+{
+    if (!(q.mean*q.far > 0)) return 1;
+    const ofscalar rootPi = (ofscalar)1.7724538509055160273;
+    const ofscalar G = q.w0 > 0 ? ihLayer(L, c, q.w0)*c/(rootPi*q.w0) : (ofscalar)1;
+    return ofmin_(G*q.far/q.mean, (ofscalar)1);
+}
+
 struct IhLink { oflabel side; ofscalar s, aP, aN, across, area, ref; };
 
 //- The conductances of one crossing face (20.16a): a majority cell and what
@@ -116,7 +141,8 @@ OFGPU_DEV IhLink ihLink
     const ofvec3& d, const ofvec3& S, ofscalar atFace,
     ofscalar kP, ofscalar kN, ofscalar thP, ofscalar thN,
     oflabel kinetics, ofscalar hi, ofscalar flux, ofscalar B, ofscalar Tsat,
-    oflabel layer, ofscalar rP, ofscalar rN, ofscalar aL, ofscalar aG
+    oflabel layer, ofscalar rP, ofscalar rN, ofscalar aL, ofscalar aG,
+    const IhFar& liquid, const IhFar& gas
 )
 {
     IhLink l;
@@ -135,8 +161,9 @@ OFGPU_DEV IhLink ihLink
     {
         // The liquid's cell of the face is one of the surface's (20.17d).
         const ofscalar r = liqP ? rP : rN, c = ihAbs(dot3(n, d))/magD;
-        gP = kP*magS/ihLayer((s + half)*magD, c, (liqP ? aL : aG)*r);
-        gN = kN*magS/ihLayer(((ofscalar)1 - s + half)*magD, c, (liqP ? aG : aL)*r);
+        const ofscalar lP = (s + half)*magD, lN = ((ofscalar)1 - s + half)*magD;
+        gP = kP*magS/ihLayer(lP, c, (liqP ? aL : aG)*r)*ihCut(liqP ? liquid : gas, lP, c);
+        gN = kN*magS/ihLayer(lN, c, (liqP ? aG : aL)*r)*ihCut(liqP ? gas : liquid, lN, c);
     }
 
     l.side = liqP ? 1 : -1;
@@ -173,6 +200,25 @@ OFGPU_DEV IhLink ihLink
     l.aN = gN*gi*r;
     l.across = gP*gN*r;
     return l;
+}
+
+//- Both sides of the face of P and N, for ihCut. `far` and `start`, the
+//  root of the age at the step's start, are of the cells; the age is that of
+//  the liquid's cell for both.
+OFGPU_DEV void ihSides
+(
+    IhFar& liquid, IhFar& gas,
+    const ofscalar* __restrict__ alpha, const ofscalar* __restrict__ thL, const ofscalar* __restrict__ thG,
+    const ofscalar* __restrict__ far, const ofscalar* __restrict__ start,
+    ofscalar aL, ofscalar aG, oflabel P, oflabel N
+)
+{
+    const bool liqP = alpha[P] >= (ofscalar)0.5;
+    const oflabel l = liqP ? P : N, g = liqP ? N : P;
+    const ofscalar r0 = start[l];
+    const ofscalar vP = alpha[P], vN = alpha[N];
+    liquid = ihFar(vP, thL[P], vN, thL[N], far[l], aL*r0);
+    gas = ihFar((ofscalar)1 - vP, thG[P], (ofscalar)1 - vN, thG[N], far[g], aG*r0);
 }
 
 //- The conductivity of cell c's own phase, with rho cp nu_t/Prt of it.
@@ -224,6 +270,7 @@ extern "C" __global__ void vofIhLinks
     oflabel useNut,
     oflabel kinetics, ofscalar hi, ofscalar flux, ofscalar B, ofscalar Tsat,
     oflabel layer, const ofscalar* __restrict__ root, ofscalar aL, ofscalar aG,
+    const ofscalar* __restrict__ far, const ofscalar* __restrict__ start,
     oflabel n
 )
 {
@@ -232,6 +279,9 @@ extern "C" __global__ void vofIhLinks
 
     const oflabel P = owner[f], N = neighbour[f];
     const ofvec3 x = C[P], y = C[N];
+    IhFar liquid = { 0, 0, 0 }, gas = { 0, 0, 0 };
+    if (layer && (alpha[P] >= (ofscalar)0.5) != (alpha[N] >= (ofscalar)0.5))
+        ihSides(liquid, gas, alpha, thL, thG, far, start, aL, aG, P, N);
     const IhLink l = ihLink
     (
         alpha[P], alpha[N], normal[P], dist[P], normal[N], dist[N],
@@ -239,7 +289,7 @@ extern "C" __global__ void vofIhLinks
         ihConductivity(alpha[P], k1, k2, t1, t2, nut, P, useNut),
         ihConductivity(alpha[N], k1, k2, t1, t2, nut, N, useNut),
         ihOwn(alpha, thL, thG, P), ihOwn(alpha, thL, thG, N), kinetics, hi, flux, B, Tsat,
-        layer, root[P], root[N], aL, aG
+        layer, root[P], root[N], aL, aG, liquid, gas
     );
     side[f] = l.side; s[f] = l.s;
     aP[f] = l.aP; aN[f] = l.aN; across[f] = l.across; area[f] = l.area; ref[f] = l.ref;
@@ -272,6 +322,7 @@ extern "C" __global__ void vofIhLinksBoundary
     oflabel useNut,
     oflabel kinetics, ofscalar hi, ofscalar flux, ofscalar B, ofscalar Tsat,
     oflabel layer, const ofscalar* __restrict__ root, ofscalar aL, ofscalar aG,
+    const ofscalar* __restrict__ far, const ofscalar* __restrict__ start,
     oflabel n
 )
 {
@@ -284,6 +335,9 @@ extern "C" __global__ void vofIhLinksBoundary
     if (N < 0 || j < 0) return;
 
     const ofvec3 x = C[P], y = C[N], p = bCf[i], q = bCf[j];
+    IhFar liquid = { 0, 0, 0 }, gas = { 0, 0, 0 };
+    if (layer && (alpha[P] >= (ofscalar)0.5) != (alpha[N] >= (ofscalar)0.5))
+        ihSides(liquid, gas, alpha, thL, thG, far, start, aL, aG, P, N);
     const IhLink l = ihLink
     (
         alpha[P], alpha[N], normal[P], dist[P], normal[N], dist[N],
@@ -292,7 +346,7 @@ extern "C" __global__ void vofIhLinksBoundary
         ihConductivity(alpha[P], k1, k2, t1, t2, nut, P, useNut),
         ihConductivity(alpha[N], k1, k2, t1, t2, nut, N, useNut),
         ihOwn(alpha, thL, thG, P), ihOwn(alpha, thL, thG, N), kinetics, hi, flux, B, Tsat,
-        layer, root[P], root[N], aL, aG
+        layer, root[P], root[N], aL, aG, liquid, gas
     );
     side[i] = l.side; s[i] = l.s;
     aP[i] = l.aP; aN[i] = l.aN; across[i] = l.across; area[i] = l.area; ref[i] = l.ref;

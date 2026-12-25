@@ -82,6 +82,7 @@ pub(crate) struct Layer {
     grant_k: CudaFunction,
     by_root_k: CudaFunction,
     pair_k: CudaFunction,
+    far_k: CudaFunction,
 
     /// The age now and at the step's start.
     pub age: DevBuf<Scalar>,
@@ -90,7 +91,11 @@ pub(crate) struct Layer {
     /// `(sqrt(tau0) + sqrt(tau1))/2` over the last step, and `b`, on the
     /// surface's cells.
     pub root: DevBuf<Scalar>,
+    /// The root of the age at the step's start.
+    pub start: DevBuf<Scalar>,
     pub strain: DevBuf<Scalar>,
+    /// (20.17i), of the cells with a crossing face.
+    pub far: DevBuf<Scalar>,
     turbulent: DevBuf<Scalar>,
     /// `turbulent` is that of the step to come.
     told: bool,
@@ -128,13 +133,16 @@ impl Layer {
             grant_k: k.func("vofIlGrant")?,
             by_root_k: k.func("vofIlByRoot")?,
             pair_k: k.func("vofIlPair")?,
+            far_k: k.func("vofIlFar")?,
             // The first step finds the surface; until then every cell knows
             // the age it would have there.
             age: gpu.upload(&vec![initial; nl])?,
             age0: gpu.upload(&vec![initial; nl])?,
             tmp: gpu.zeros(nl)?,
             root: gpu.zeros(nl)?,
+            start: gpu.zeros(nl)?,
             strain: gpu.zeros(nl)?,
+            far: gpu.zeros(nl)?,
             turbulent: gpu.zeros(nl)?,
             told: false,
             seen: gpu.zeros(nl)?,
@@ -243,6 +251,7 @@ impl Layer {
                 .launch_builder(&self.surface_k)
                 .arg(&mut self.tmp)
                 .arg(&mut self.root)
+                .arg(&mut self.start)
                 .arg(&mut self.strain)
                 .arg(&mut self.seen)
                 .arg(&mut self.still)
@@ -325,6 +334,47 @@ impl Layer {
             std::mem::swap(&mut self.age, &mut self.tmp);
         }
         std::mem::swap(&mut self.age, &mut self.tmp);
+        Ok(())
+    }
+
+    /// (20.17i): how far from saturation each phase is beyond the layer, from
+    /// `th`, the liquid's and the gas's `T - T_sat`. After [`Self::advance`].
+    pub(crate) fn look_far(
+        &mut self,
+        gpu: &Gpu,
+        m: &GpuMesh,
+        alpha: &DevBuf<Scalar>,
+        normal: &DevBuf<Vec3>,
+        th: &[DevBuf<Scalar>; 2],
+    ) -> Result<()> {
+        let nl = m.n_cells as Label;
+        unsafe {
+            gpu.stream()
+                .launch_builder(&self.far_k)
+                .arg(&mut self.far)
+                .arg(&th[0])
+                .arg(&th[1])
+                .arg(alpha)
+                .arg(&self.age)
+                .arg(normal)
+                .arg(&m.c)
+                .arg(&m.sf)
+                .arg(&m.b_sf)
+                .arg(&m.b_cf)
+                .arg(&m.owner)
+                .arg(&m.neighbour)
+                .arg(&m.b_nbr_cell)
+                .arg(&m.b_nbr_face)
+                .arg(&m.cf_offset)
+                .arg(&m.cf_face)
+                .arg(&m.cf_own)
+                .arg(&m.bcf_offset)
+                .arg(&m.bcf_face)
+                .arg(&self.root_a[0])
+                .arg(&self.root_a[1])
+                .arg(&nl)
+                .launch(cfg_for(m.n_cells))?;
+        }
         Ok(())
     }
 
@@ -449,6 +499,15 @@ pub mod twin {
         2.0 / std::f64::consts::PI.sqrt() * x * (-x * x).exp() * sum
     }
 
+    /// (20.17j): the part of a side's conductance the far temperature leaves,
+    /// `mean` that of the side's volume and `w0` its `sqrt(a tau)`, both at the
+    /// step's start.
+    pub fn cut(l: f64, c: f64, w0: f64, mean: f64, far: Option<f64>) -> f64 {
+        let Some(far) = far.filter(|f| f * mean > 0.0) else { return 1.0 };
+        let g = if w0 > 0.0 { distance(l, c, w0) * c / (std::f64::consts::PI.sqrt() * w0) } else { 1.0 };
+        (g * far / mean).min(1.0)
+    }
+
     /// (20.17b): the distance over which the mean of a layer `l` deep along
     /// the face's line conducts to the surface, `c = |n . e|`, `w = sqrt(a tau)`.
     pub fn distance(l: f64, c: f64, w: f64) -> f64 {
@@ -553,6 +612,58 @@ pub mod twin {
             .collect()
     }
 
+    /// The surface's normal out of the liquid in a cell with a crossing face.
+    fn out_of(s: &[Vec<Side>], alpha: &[f64], normal: &[DVec3], c: usize) -> Option<DVec3> {
+        let liquid = alpha[c] >= 0.5;
+        let crossing = || s[c].iter().filter(|s| s.to.is_some_and(|n| (alpha[n] >= 0.5) != liquid));
+        crossing().next()?;
+        let mut n = normal[c];
+        if n.mag() == 0.0 {
+            n = crossing().fold(DVec3::ZERO, |a, s| a + normal[s.to.expect("crossed")] * s.s.mag());
+        }
+        if n.mag() == 0.0 {
+            n = crossing().fold(DVec3::ZERO, |a, s| if liquid { a + s.s } else { a - s.s });
+        }
+        Some(n / n.mag().max(1e-300))
+    }
+
+    /// (20.17i) of cell `c`: `th` the liquid's and the gas's `T - T_sat`,
+    /// `root_a` the roots of their diffusivities.
+    #[allow(clippy::too_many_arguments)]
+    pub fn far(
+        hm: &HostMesh,
+        s: &[Vec<Side>],
+        alpha: &[f64],
+        normal: &[DVec3],
+        age: &[Option<f64>],
+        th: [&[f64]; 2],
+        root_a: [f64; 2],
+        c: usize,
+    ) -> Option<f64> {
+        let x = hm.geom64();
+        let n = out_of(s, alpha, normal, c)?;
+        let gas = usize::from(alpha[c] < 0.5);
+        let inwards = if gas == 0 { -n } else { n };
+        let ended = 8.0 * root_a[gas] * age[c]?.sqrt();
+        let (mut a, mut deep, mut most) = (c, 0.0, th[gas][c]);
+        for step in 1..=12 {
+            let ways = s[a].iter().map(|side| {
+                let d = if side.to.is_some() { side.d } else { x.b_cf[side.face.1] - x.c[a] };
+                (inwards.dot(d) / d.mag(), inwards.dot(d), side.to)
+            });
+            let (_, by, to) = ways.fold((0.0, 0.0, None), |m, w| if w.0 > m.0 { w } else { m });
+            a = to.filter(|&o| usize::from(alpha[o] < 0.5) == gas)?;
+            deep += by;
+            if th[gas][a].abs() > f64::abs(most) {
+                most = th[gas][a];
+            }
+            if step >= 2 && deep >= ended {
+                return Some(most);
+            }
+        }
+        None
+    }
+
     /// Of a cell of the surface: `b` and whether there was liquid to find it.
     pub fn strain(
         hm: &HostMesh,
@@ -563,18 +674,10 @@ pub mod twin {
         bu: &[DVec3],
         c: usize,
     ) -> Option<(f64, bool)> {
-        let crossing = || s[c].iter().filter(|s| s.to.is_some_and(|n| alpha[n] < 0.5));
-        if alpha[c] < 0.5 || crossing().next().is_none() {
+        if alpha[c] < 0.5 {
             return None;
         }
-        let mut n = normal[c];
-        if n.mag() == 0.0 {
-            n = crossing().fold(DVec3::ZERO, |a, s| a + normal[s.to.expect("crossed")] * s.s.mag());
-        }
-        if n.mag() == 0.0 {
-            n = crossing().fold(DVec3::ZERO, |a, s| a + s.s);
-        }
-        n = n / n.mag().max(1e-300);
+        let n = out_of(s, alpha, normal, c)?;
         let full = |c: usize| alpha[c] >= 0.999;
         let whole = |c: usize| full(c) && s[c].iter().all(|s| s.to.is_none_or(full));
         let mut a = c;

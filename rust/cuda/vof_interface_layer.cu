@@ -155,27 +155,27 @@ extern "C" __global__ void vofIlCarry
 //  adds to it, what it is without the gain of b < 0, and that gain.
 // ==========================================================================
 
-//- Is c a cell of the surface? n: its normal out of the liquid, its own
-//  plane's, else that of the planes across its crossing faces, else the
+//- Has c a crossing face? n: the surface's normal there out of the liquid, its
+//  own plane's, else that of the planes across its crossing faces, else the
 //  faces' own.
-OFGPU_DEV bool ilSurface
+OFGPU_DEV bool ilCrossed
 (
     ofvec3& n, const IlFaces& m, oflabel c,
     const ofscalar* __restrict__ alpha, const ofvec3* __restrict__ normal,
     const ofvec3* __restrict__ Sf, const ofvec3* __restrict__ bSf
 )
 {
-    if (!(alpha[c] >= (ofscalar)0.5)) return false;
+    const bool liquid = alpha[c] >= (ofscalar)0.5;
     bool found = false;
     ofvec3 across = mkvec(0, 0, 0), out = mkvec(0, 0, 0);
     const oflabel nf = ilCount(m, c);
     for (oflabel j = 0; j < nf; ++j)
     {
         const IlFace g = ilFace(m, c, j);
-        if (g.N < 0 || alpha[g.N] >= (ofscalar)0.5) continue;
+        if (g.N < 0 || (alpha[g.N] >= (ofscalar)0.5) == liquid) continue;
         found = true;
         ofvec3 S = g.inside ? Sf[g.f] : bSf[g.f];
-        if (!g.own) S = mkvec(-S.x, -S.y, -S.z);
+        if (g.own != liquid) S = mkvec(-S.x, -S.y, -S.z);
         const ofscalar q = sqrt(dot3(S, S));
         const ofvec3 p = normal[g.N];
         across.x += q*p.x; across.y += q*p.y; across.z += q*p.z;
@@ -188,6 +188,17 @@ OFGPU_DEV bool ilSurface
     const ofscalar q = sqrt(dot3(n, n));
     if (q > 0) { n.x /= q; n.y /= q; n.z /= q; }
     return true;
+}
+
+//- Is c a cell of the surface?
+OFGPU_DEV bool ilSurface
+(
+    ofvec3& n, const IlFaces& m, oflabel c,
+    const ofscalar* __restrict__ alpha, const ofvec3* __restrict__ normal,
+    const ofvec3* __restrict__ Sf, const ofvec3* __restrict__ bSf
+)
+{
+    return alpha[c] >= (ofscalar)0.5 && ilCrossed(n, m, c, alpha, normal, Sf, bSf);
 }
 
 //- The normal ihCrossing takes on the line d from the liquid's cell c to N.
@@ -242,6 +253,7 @@ extern "C" __global__ void vofIlSurface
 (
     ofscalar* __restrict__ age,
     ofscalar* __restrict__ root,
+    ofscalar* __restrict__ start,
     ofscalar* __restrict__ strain,
     ofscalar* __restrict__ seen,
     ofscalar* __restrict__ still,
@@ -279,7 +291,7 @@ extern "C" __global__ void vofIlSurface
     const oflabel c = OFGPU_TID;
     if (c >= nCells) return;
     const IlFaces m = { owner, neighbour, bNbrCell, cfOffset, cfFace, cfOwn, bcfOffset, bcfFace };
-    age[c] = -1; root[c] = 0; strain[c] = 0;
+    age[c] = -1; root[c] = 0; start[c] = 0; strain[c] = 0;
     made[c] = 0; held[c] = 0; gain[c] = 0;
     ofvec3 n = mkvec(0, 0, 0);
     if (!ilSurface(n, m, c, alpha, normal, Sf, bSf)) return;
@@ -349,6 +361,7 @@ extern "C" __global__ void vofIlSurface
     age[c] = t1;
     const ofscalar r0 = sqrt(t0), r1 = sqrt(t1), still1 = sqrt(t0 + dt);
     root[c] = (ofscalar)0.5*(r0 + r1);
+    start[c] = r0;
 
     ofscalar area = 0;
     bool enters = false;
@@ -496,4 +509,76 @@ extern "C" __global__ void vofIlPair
 )
 {
     if (OFGPU_TID == 0) out[i] = x[0];
+}
+
+
+// ==========================================================================
+//  (20.17i) - the temperature far from the surface, of each cell with a
+//  crossing face and of the phase it is a majority cell of: that furthest from
+//  saturation of its own and of the cells met going into the phase, two at
+//  least and on to where the layer has ended. 0: a patch, the other phase or
+//  the end of the search came first.
+// ==========================================================================
+#define IL_REACH 12
+//- 2*4: erf(4) is 1 to 1.6e-8.
+#define IL_ENDED ((ofscalar)8)
+extern "C" __global__ void vofIlFar
+(
+    ofscalar* __restrict__ far,
+    const ofscalar* __restrict__ thL,
+    const ofscalar* __restrict__ thG,
+    const ofscalar* __restrict__ alpha,
+    const ofscalar* __restrict__ age,
+    const ofvec3* __restrict__ normal,
+    const ofvec3* __restrict__ C,
+    const ofvec3* __restrict__ Sf,
+    const ofvec3* __restrict__ bSf,
+    const ofvec3* __restrict__ bCf,
+    const oflabel* __restrict__ owner,
+    const oflabel* __restrict__ neighbour,
+    const oflabel* __restrict__ bNbrCell,
+    const oflabel* __restrict__ bNbrFace,
+    const oflabel* __restrict__ cfOffset,
+    const oflabel* __restrict__ cfFace,
+    const oflabel* __restrict__ cfOwn,
+    const oflabel* __restrict__ bcfOffset,
+    const oflabel* __restrict__ bcfFace,
+    ofscalar aL, ofscalar aG,
+    oflabel n
+)
+{
+    const oflabel c = OFGPU_TID;
+    if (c >= n) return;
+    far[c] = 0;
+    const IlFaces m = { owner, neighbour, bNbrCell, cfOffset, cfFace, cfOwn, bcfOffset, bcfFace };
+    ofvec3 to;
+    if (!(age[c] >= 0) || !ilCrossed(to, m, c, alpha, normal, Sf, bSf)) return;
+    const bool liquid = alpha[c] >= (ofscalar)0.5;
+    const ofscalar* th = liquid ? thL : thG;
+    if (liquid) to = mkvec(-to.x, -to.y, -to.z);
+    const ofscalar ended = IL_ENDED*(liquid ? aL : aG)*sqrt(age[c]);
+
+    ofscalar most = th[c], deep = 0;
+    oflabel a = c;
+    for (int step = 1; step <= IL_REACH; ++step)
+    {
+        oflabel next = -1;
+        ofscalar best = 0, by = 0;
+        const oflabel nf = ilCount(m, a);
+        for (oflabel j = 0; j < nf; ++j)
+        {
+            const IlFace g = ilFace(m, a, j);
+            ofvec3 d;
+            if (g.N >= 0) d = ilLine(g, a, C, bCf, bNbrFace);
+            else { const ofvec3 p = bCf[g.f], x = C[a]; d = mkvec(p.x - x.x, p.y - x.y, p.z - x.z); }
+            const ofscalar q = dot3(to, d), cosine = q/sqrt(dot3(d, d));
+            if (cosine > best) { best = cosine; by = q; next = g.N; }
+        }
+        if (next < 0 || (alpha[next] >= (ofscalar)0.5) != liquid) return;
+        a = next;
+        deep += by;
+        const ofscalar t = th[a];
+        if (t*t > most*most) most = t;
+        if (step >= 2 && deep >= ended) { far[c] = most; return; }
+    }
 }

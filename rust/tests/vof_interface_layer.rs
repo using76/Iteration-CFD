@@ -135,10 +135,18 @@ fn g1_the_kernels_follow_the_twin() -> Result<()> {
     let kc: Vec<f64> = alpha.iter().map(|a| if *a >= 0.5 { k[0] } else { k[1] }).collect();
     let still = vec![0.0; n];
     let c0 = KineticConstants::default();
-    let want = twin::links_by_age(&hm, &alpha, &planes, &kc, &still, &c0, 300.0, Some((&sqrt_age, a)));
+    // Every other cell has an age that began at 0; both signs of T - T_sat.
+    let root0: Vec<f64> = (0..n).map(|c| if c % 2 == 0 { sqrt_age[c] } else { 0.0 }).collect();
+    let warm = [held(random(n, &|x| 3.0 * x - 0.5)), held(random(n, &|x| 30.0 * x - 10.0))];
+    let beyond = held(random(n, &|x| if x < 0.3 { 0.0 } else { 3.0 * x - 0.5 }));
+    let far: Vec<Option<f64>> = beyond.iter().map(|v| (*v != 0.0).then_some(*v)).collect();
+    let ages = twin::Ages { root: &sqrt_age, root0: &root0, far: &far, th: [&warm[0], &warm[1]], root_a: a };
+    let want = twin::links_by_age(&hm, &alpha, &planes, &kc, &still, &c0, 300.0, Some(ages));
     let heat = KernelSet::new(&gpu, ofgpu::kernels::VOF_INTERFACE_HEAT)?;
     let (d_alpha, d_normal, d_dist) = (gpu.upload(&slim(&alpha))?, gpu.upload(&normal)?, gpu.upload(&slim(&dist))?);
     let (d_root, d_zero) = (gpu.upload(&slim(&sqrt_age))?, gpu.zeros::<Scalar>(n)?);
+    let d_warm = [gpu.upload(&slim(&warm[0]))?, gpu.upload(&slim(&warm[1]))?];
+    let (d_beyond, d_start) = (gpu.upload(&slim(&beyond))?, gpu.upload(&slim(&root0))?);
     let (k1, k2, a1, a2) = (k[0] as Scalar, k[1] as Scalar, a[0] as Scalar, a[1] as Scalar);
     let (none, one, zero) = (0 as Label, 1 as Label, 0.0 as Scalar);
     let (mut worst, mut count) = (0.0f64, [0; 2]);
@@ -155,14 +163,14 @@ fn g1_the_kernels_follow_the_twin() -> Result<()> {
         for o in &mut out {
             b.arg(o);
         }
-        b.arg(&d_alpha).arg(&d_zero).arg(&d_zero).arg(&d_normal).arg(&d_dist).arg(&d_zero).arg(&m.c);
+        b.arg(&d_alpha).arg(&d_warm[0]).arg(&d_warm[1]).arg(&d_normal).arg(&d_dist).arg(&d_zero).arg(&m.c);
         if kind == 0 {
             b.arg(&m.sf).arg(&m.weights).arg(&m.owner).arg(&m.neighbour);
         } else {
             b.arg(&m.b_sf).arg(&m.b_cf).arg(&m.b_weights).arg(&m.b_face_cells).arg(&m.b_nbr_cell).arg(&m.b_nbr_face);
         }
         b.arg(&k1).arg(&k2).arg(&zero).arg(&zero).arg(&none).arg(&none).arg(&zero).arg(&zero).arg(&zero).arg(&zero);
-        b.arg(&one).arg(&d_root).arg(&a1).arg(&a2).arg([&il, &bl][kind]);
+        b.arg(&one).arg(&d_root).arg(&a1).arg(&a2).arg(&d_beyond).arg(&d_start).arg([&il, &bl][kind]);
         unsafe { b.launch(cfg_for(len))? };
         let (s, ap, an) = (gpu.download(&side)?, gpu.download(&out[1])?, gpu.download(&out[2])?);
         for (i, w) in want[kind].iter().enumerate() {
@@ -235,12 +243,13 @@ fn g1_the_kernels_follow_the_twin() -> Result<()> {
     let (d_u, d_bu, extra) = (gpu.upload(&u)?, gpu.upload(&bu)?, held(random(n, &|x| 100.0 * x)));
     let d_extra = gpu.upload(&slim(&extra))?;
     let (mut root_, mut strain, mut seen, mut lone) = (gpu.zeros::<Scalar>(n)?, gpu.zeros::<Scalar>(n)?, gpu.zeros::<Scalar>(n)?, gpu.zeros::<Scalar>(n)?);
+    let mut start = gpu.zeros::<Scalar>(n)?;
     let surface = layer.func("vofIlSurface")?;
     let dt = w64(1e-3 as Scalar);
     let (d, with) = (dt as Scalar, 1 as Label);
     let mut sums = [gpu.zeros::<Scalar>(n)?, gpu.zeros::<Scalar>(n)?, gpu.zeros::<Scalar>(n)?];
     let mut b = gpu.stream().launch_builder(&surface);
-    b.arg(&mut got).arg(&mut root_).arg(&mut strain).arg(&mut seen).arg(&mut lone);
+    b.arg(&mut got).arg(&mut root_).arg(&mut start).arg(&mut strain).arg(&mut seen).arg(&mut lone);
     for s in &mut sums {
         b.arg(s);
     }
@@ -250,6 +259,7 @@ fn g1_the_kernels_follow_the_twin() -> Result<()> {
     b.arg(&m.cf_offset).arg(&m.cf_face).arg(&m.cf_own).arg(&m.bcf_offset).arg(&m.bcf_face).arg(&d).arg(&with).arg(&nl);
     unsafe { b.launch(cfg_for(n))? };
     let (got_age, got_b, got_r) = (wide(&gpu, &got, n)?, wide(&gpu, &strain, n)?, wide(&gpu, &root_, n)?);
+    let got_start = wide(&gpu, &start, n)?;
     let (got_seen, got_lone) = (wide(&gpu, &seen, n)?, wide(&gpu, &lone, n)?);
     let (us, bus) = (wide3(&u), wide3(&bu));
     let normals: Vec<DVec3> = planes.iter().map(|p| p.n).collect();
@@ -272,12 +282,13 @@ fn g1_the_kernels_follow_the_twin() -> Result<()> {
         let t1 = law::aged(t0, got_b[c], dt);
         most[1] = most[1].max(off(got_age[c], t1, 1e-300));
         most[2] = most[2].max(off(got_r[c], 0.5 * (t0.sqrt() + t1.sqrt()), 1e-300));
+        most[2] = most[2].max(off(got_start[c], t0.sqrt(), 1e-300));
     }
     println!("[20.17] G1: {} cells of the surface with liquid near, {} without", counts[0], counts[1]);
     assert!(counts[0] > 40 && counts[1] > 5);
     ok &= row("G1", "the strain, of U/h", most[0], bar);
     ok &= row("G1", "the age by the law", most[1], bar);
-    ok &= row("G1", "the root of the age over the step", most[2], bar);
+    ok &= row("G1", "the root of the age over the step and at its start", most[2], bar);
 
     // --- the budget ---
     let sums = [wide(&gpu, &sums[0], n)?, wide(&gpu, &sums[1], n)?, wide(&gpu, &sums[2], n)?];
@@ -321,6 +332,22 @@ fn g1_the_kernels_follow_the_twin() -> Result<()> {
     }
     assert!(parts[0] == 1.0 && parts[1] == 1.0 && parts[2] > 0.49 && parts[2] < 0.51 && parts[3] == 0.0, "{parts:?}");
     ok &= row("G1", "the budget and the part of the gain it grants", worst, bar);
+
+    // --- the temperature far from the surface ---
+    let look = layer.func("vofIlFar")?;
+    let mut b = gpu.stream().launch_builder(&look);
+    b.arg(&mut got).arg(&d_warm[0]).arg(&d_warm[1]).arg(&d_alpha).arg(&d_age).arg(&d_normal).arg(&m.c).arg(&m.sf).arg(&m.b_sf);
+    b.arg(&m.b_cf).arg(&m.owner).arg(&m.neighbour).arg(&m.b_nbr_cell).arg(&m.b_nbr_face).arg(&m.cf_offset).arg(&m.cf_face);
+    b.arg(&m.cf_own).arg(&m.bcf_offset).arg(&m.bcf_face).arg(&a1).arg(&a2).arg(&nl);
+    unsafe { b.launch(cfg_for(n))? };
+    let ages = known(&age);
+    let want: Vec<f64> = (0..n)
+        .map(|c| law::far(&hm, &sides, &alpha, &normals, &ages, [&warm[0], &warm[1]], a, c).unwrap_or(0.0))
+        .collect();
+    let found = [true, false].map(|l| (0..n).filter(|&c| want[c] != 0.0 && (alpha[c] >= 0.5) == l).count());
+    println!("[20.17] G1: a temperature far from the surface for {found:?} cells of the liquid and the gas");
+    assert!(found[0] > 5 && found[1] > 5, "{found:?}");
+    ok &= row("G1", "the temperature far from the surface", gap(&wide(&gpu, &got, n)?, &want), bar);
 
     let spread = layer.func("vofIlSpread")?;
     let mut b = gpu.stream().launch_builder(&spread);
