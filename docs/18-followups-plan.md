@@ -277,20 +277,22 @@ What tranche 18 adds:
 
 ### 6.1 Summary
 
+Marks of 2026-12-25 (tranche 20). T18-CHEM-02 (`692da5b`) came later and has no row.
+
 | id | what is TRUE after it | closes | size | coder | deps |
 |---|---|---|---|---|---|
-| T18-GUI-01 | Mesh dialog text fields can be cleared (`-check` goes away); studio offers the `plate` preset | D:328, D:350 (D:359) | S | glm | — |
-| T18-GUI-02 | `set_patch` writes several fields in one edit | D:330 | S | glm | — |
-| T18-GUI-03 | the web Boundary editor edits fixedProfile (direction, origin, profile) | D:408 | S | glm | — |
-| T18-GUI-04 | studio launches `ofgpu-par -solve` / `-bench` modes; the dead preview flag is gone | D:409, D:410 | S | glm | — |
-| T18-GUI-06 | the studio prompt and case-block list match case-1.json (dust, vent, initial.regions, parcels, EDC/EDM/PaSR) | D:376, D:399 | S | glm | — |
-| T18-GUI-07 | every autonomy rule and remedy id has an explanation template (templates.json re-dumped from explain.py: R-SNAP, R-ECON, RM-SNAP-TAU, RM-TE added) | D:337 | S | glm | — |
-| T18-TOOL-02 | `validate_record.py selftest` renders two blocks into one text and checks it | D:417 | S | glm | — |
-| T18-TOOL-01 | one command re-anchors the dc.seed capabilities and their gold copies from their probe symbols | D:414 | S | glm | — |
-| T18-TEST-01 | schema-writing tests write atomically (no race); two single-build test warnings gone | D:386, D:402 | S | glm | TOOL-01 |
+| T18-GUI-01 | **DONE `da4c349`.** Mesh dialog text fields can be cleared (`-check` goes away); studio offers the `plate` preset | D:328, D:350 (D:359) | S | glm | — |
+| T18-GUI-02 | **DONE `da4c349`.** `set_patch` writes several fields in one edit | D:330 | S | glm | — |
+| T18-GUI-03 | **DONE `da4c349`.** the web Boundary editor edits fixedProfile (direction, origin, profile) | D:408 | S | glm | — |
+| T18-GUI-04 | **DONE `da4c349`.** studio launches `ofgpu-par -solve` / `-bench` modes; the dead preview flag is gone | D:409, D:410 | S | glm | — |
+| T18-GUI-06 | **DONE `da4c349`.** the studio prompt and case-block list match case-1.json (dust, vent, initial.regions, parcels, EDC/EDM/PaSR) | D:376, D:399 | S | glm | — |
+| T18-GUI-07 | **DONE `da4c349`.** every autonomy rule and remedy id has an explanation template (templates.json re-dumped from explain.py: R-SNAP, R-ECON, RM-SNAP-TAU, RM-TE added) | D:337 | S | glm | — |
+| T18-TOOL-02 | **DONE `d052645`.** `validate_record.py selftest` renders two blocks into one text and checks it | D:417 | S | glm | — |
+| T18-TOOL-01 | **NOT NEEDED since `da4c349`: the anchors name a function, not a line.** one command re-anchors the dc.seed capabilities and their gold copies from their probe symbols | D:414 | S | glm | — |
+| T18-TEST-01 | **DONE `c4b9e5b`.** schema-writing tests write atomically (no race); two single-build test warnings gone | D:386, D:402 | S | glm | TOOL-01 |
 | T18-DOC-02 | SPEC-LIT §109 sits in number order | D:401 | S | glm | — |
 | T18-VAL-02 | single verdict lines follow their rows' class; the gate registry comment is true; the pipe note's verdict word is lower case | D:351, D:368, D:415 | S | glm | TOOL-01 |
-| T18-SOLV-06 | every non-compressible driver refuses `physics.compressible`/`initial.regions`; GAMG on an unsupported equation is refused at read time | D:341, D:371 | M | glm | TOOL-01 |
+| T18-SOLV-06 | **HALF DONE `04b1c27` (06a, the `physics.compressible` refusal).** every non-compressible driver refuses `physics.compressible`/`initial.regions`; GAMG on an unsupported equation is refused at read time | D:341, D:371 | M | glm | TOOL-01 |
 | T18-PAR-01 | a failed SPMD halo build fails on every rank at once; `ofgpu-par` prints per-rank residuals; `-quiet` is quiet | D:326, D:327 (solver), D:395 | M | glm | TOOL-01 |
 | T18-SOLV-07 | cases select FCG, the K-cycle and the f32 hierarchy copy (JSONC `gamg.precision`) | D:325 (part), D:353 | M | glm | TOOL-01 |
 | T18-SOLV-01 | transient lowmach/buoyant run turbulentInlet, the digital-filter and DFSEM inlets, and cyclic jumps | D:318 (part), D:343 (D:320) | M | glm | W2 |
@@ -300,16 +302,16 @@ What tranche 18 adds:
 | T18-SOLV-05 | ofgpu-buoyant writes yPlus.json from the shared y+ helper | D:323 | M | glm | — |
 | T18-F32-01 | CHT region residuals are formed in f64 under single | D:340 (rest) | S | glm | — |
 | T18-SOLV-08 | SA's conservative correction calls one RasCore entry instead of copying it | D:364 | S | glm | — |
-| T18-SOLV-09 | ofgpu-compressible runs a JSONC Spalart-Allmaras case (`initial.nuTilda`) | D:365 | M | glm | SOLV-08 |
+| T18-SOLV-09 | **DONE (found done on 2026-12-25, docs/23 §6).** ofgpu-compressible runs a JSONC Spalart-Allmaras case (`initial.nuTilda`) | D:365 | M | glm | SOLV-08 |
 | T18-MESH-01 | JSONC cartesian axes can be graded in segments | D:334 | M | glm | — |
 | T18-CHEM-01 | ofgpu-lowmach reads parcels from `constant/cloudProperties` | D:379a | M | glm | — |
-| T18-GUI-05 | polymesh .jsonc cases list their patches read-only; the gui checks the file-level refusals; the mock sizes its box from the mesh | D:411, D:412, D:413 | M | glm | — |
-| T18-GUI-08 | compressible runs plot Mach monitors apart from residuals; results open coloured by Mach | D:360 | M | glm | — |
+| T18-GUI-05 | **DONE `97acb8d`.** polymesh .jsonc cases list their patches read-only; the gui checks the file-level refusals; the mock sizes its box from the mesh | D:411, D:412, D:413 | M | glm | — |
+| T18-GUI-08 | **DONE `97acb8d`.** compressible runs plot Mach monitors apart from residuals; results open coloured by Mach | D:360 | M | glm | — |
 | T18-GUI-11 | the run panel shows ofgpu-par's per-rank residuals | D:327 (gui) | S | glm | PAR-01 |
 | T18-VAL-01 | every validate row carries a precision class; worst-of folds propagate NaN | D:352 | M | glm | VAL-02 |
 | T18-PAR-02 | ofgpu-par preconditions with the distributed GAMG when the case asks for GAMG | D:325 (part) | M | glm | SOLV-07, PAR-01 |
-| T18-GUI-09 | probes locate points in non-convex cells; streamlines survive an exit and re-entry | D:331, D:349 | M | glm | — |
-| T18-GUI-10 | an open tab reloads an overwritten boolean result; the automesher stage counters show | D:332, D:367 | S | glm | — |
+| T18-GUI-09 | **DONE `97acb8d`.** probes locate points in non-convex cells; streamlines survive an exit and re-entry | D:331, D:349 | M | glm | — |
+| T18-GUI-10 | **DONE `da4c349`.** an open tab reloads an overwritten boolean result; the automesher stage counters show | D:332, D:367 | S | glm | — |
 | T18-DUST-01 | dust_progress shares its host transfers and runs faster, with the same asserts | D:339 | S | glm | — |
 | T18-DOC-01 | README and GUIDEBOOK prose match the tree (limits, Gate 78-D, validate siblings) | D:333, D:390, D:416 | M | **opus-only** | all others |
 
