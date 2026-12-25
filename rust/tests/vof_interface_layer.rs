@@ -36,7 +36,7 @@ use ofgpu::field::GpuScalarField;
 use ofgpu::vof::{Vof, VofProperties};
 use ofgpu::vof_interface_gravity::{cell_widths, twin as plane, InterfaceGravity};
 use ofgpu::vof_interface_heat::{twin, KineticConstants};
-use ofgpu::vof_interface_layer::{twin as law, Dissipation, SurfaceLayer};
+use ofgpu::vof_interface_layer::{at_rest, twin as law, Dissipation, Energy, Renewal, Strain, SurfaceLayer};
 use ofgpu::{DVec3, Gpu, GpuMesh, HostMesh, Label, Result, Scalar, Vec3};
 
 #[path = "shared/vof_heat_cases.rs"]
@@ -58,7 +58,12 @@ fn row(gate: &str, what: &str, v: f64, tol: f64) -> bool {
 }
 
 fn aged(initial: f64) -> SurfaceLayer {
-    SurfaceLayer::Age { initial: initial as Scalar }
+    SurfaceLayer::Age { initial: initial as Scalar, strain: Strain::None, renewal: None }
+}
+
+/// With the strain of the cells' velocity and nothing below the mesh.
+fn strained(initial: f64) -> SurfaceLayer {
+    SurfaceLayer::Age { initial: initial as Scalar, strain: Strain::Resolved, renewal: Some(Renewal::None) }
 }
 
 fn slim(v: &[f64]) -> Vec<Scalar> {
@@ -77,7 +82,7 @@ fn set_age(gpu: &Gpu, vof: &mut Vof<'_>, of: impl Fn(usize) -> f64) -> Result<()
         kept.push(gpu.download(f)?);
     }
     let age: Vec<Scalar> = (0..kept[0].len()).map(|c| of(c) as Scalar).collect();
-    vof.restore_heat_state(gpu, [&kept[0], &kept[1], &kept[2], &kept[3]], totals, Some((&age, -1.0)))
+    vof.restore_heat_state(gpu, [&kept[0], &kept[1], &kept[2], &kept[3]], totals, Some((&age, -1.0, None)))
 }
 
 /// `a` against `b`, relative to `b` or to `least`.
@@ -149,6 +154,9 @@ fn g1_the_kernels_follow_the_twin() -> Result<()> {
     let (d_beyond, d_start) = (gpu.upload(&slim(&beyond))?, gpu.upload(&slim(&root0))?);
     let (k1, k2, a1, a2) = (k[0] as Scalar, k[1] as Scalar, a[0] as Scalar, a[1] as Scalar);
     let (none, one, zero) = (0 as Label, 1 as Label, 0.0 as Scalar);
+    // (20.17l): a part of the surface passes heat, and its area stays whole.
+    let share = 0.75;
+    let d_share = gpu.upload(&Energy { share, ..Energy::default() }.numbers())?;
     let (mut worst, mut count) = (0.0f64, [0; 2]);
     let mut range = [f64::MAX, 0.0f64];
     for (kind, len) in [nif, nbf].into_iter().enumerate() {
@@ -170,16 +178,17 @@ fn g1_the_kernels_follow_the_twin() -> Result<()> {
             b.arg(&m.b_sf).arg(&m.b_cf).arg(&m.b_weights).arg(&m.b_face_cells).arg(&m.b_nbr_cell).arg(&m.b_nbr_face);
         }
         b.arg(&k1).arg(&k2).arg(&zero).arg(&zero).arg(&none).arg(&none).arg(&zero).arg(&zero).arg(&zero).arg(&zero);
-        b.arg(&one).arg(&d_root).arg(&a1).arg(&a2).arg(&d_beyond).arg(&d_start).arg([&il, &bl][kind]);
+        b.arg(&one).arg(&d_root).arg(&a1).arg(&a2).arg(&d_beyond).arg(&d_start).arg(&d_share).arg([&il, &bl][kind]);
         unsafe { b.launch(cfg_for(len))? };
         let (s, ap, an) = (gpu.download(&side)?, gpu.download(&out[1])?, gpu.download(&out[2])?);
+        let area = gpu.download(&out[4])?;
         for (i, w) in want[kind].iter().enumerate() {
             assert_eq!(s[i], w.side);
             if w.side == 0 {
                 continue;
             }
             count[kind] += 1;
-            for (g, w) in [(w64(ap[i]), w.a_p), (w64(an[i]), w.a_n)] {
+            for (g, w) in [(w64(ap[i]), share * w.a_p), (w64(an[i]), share * w.a_n), (w64(area[i]), w.area)] {
                 worst = worst.max(off(g, w, 1e-300));
             }
             let (p, o) = if kind == 0 { (hm.owner[i], hm.neighbour[i]) } else { (hm.b_face_cells[i], hm.b_nbr_cell[i]) };
@@ -246,72 +255,110 @@ fn g1_the_kernels_follow_the_twin() -> Result<()> {
     let mut start = gpu.zeros::<Scalar>(n)?;
     let surface = layer.func("vofIlSurface")?;
     let dt = w64(1e-3 as Scalar);
-    let (d, with) = (dt as Scalar, 1 as Label);
-    let mut sums = [gpu.zeros::<Scalar>(n)?, gpu.zeros::<Scalar>(n)?, gpu.zeros::<Scalar>(n)?];
-    let mut b = gpu.stream().launch_builder(&surface);
-    b.arg(&mut got).arg(&mut root_).arg(&mut start).arg(&mut strain).arg(&mut seen).arg(&mut lone);
-    for s in &mut sums {
-        b.arg(s);
-    }
-    b.arg(&d_age).arg(&d_alpha);
-    b.arg(&d_normal).arg(&d_u).arg(&d_bu).arg(&d_bf).arg(&d_extra).arg(&m.c).arg(&m.v).arg(&m.sf).arg(&m.b_sf).arg(&m.b_cf);
-    b.arg(&m.weights).arg(&m.b_weights).arg(&m.owner).arg(&m.neighbour).arg(&m.b_nbr_cell).arg(&m.b_nbr_face);
-    b.arg(&m.cf_offset).arg(&m.cf_face).arg(&m.cf_own).arg(&m.bcf_offset).arg(&m.bcf_face).arg(&d).arg(&with).arg(&nl);
-    unsafe { b.launch(cfg_for(n))? };
-    let (got_age, got_b, got_r) = (wide(&gpu, &got, n)?, wide(&gpu, &strain, n)?, wide(&gpu, &root_, n)?);
-    let got_start = wide(&gpu, &start, n)?;
-    let (got_seen, got_lone) = (wide(&gpu, &seen, n)?, wide(&gpu, &lone, n)?);
+    let d = dt as Scalar;
     let (us, bus) = (wide3(&u), wide3(&bu));
     let normals: Vec<DVec3> = planes.iter().map(|p| p.n).collect();
-    let (mut most, mut counts) = ([0.0f64; 3], [0usize; 2]);
-    // b is a sum of terms this large, which may cancel.
-    let scale = 1.0 / 1e-3;
-    for c in 0..n {
-        let Some((b, whole)) = law::strain(&hm, &sides, &alpha, &normals, &us, &bus, c) else {
-            assert!(got_age[c] == -1.0 && got_r[c] == 0.0 && got_b[c] == 0.0 && got_seen[c] == 0.0, "cell {c}");
-            continue;
-        };
-        counts[usize::from(!whole)] += 1;
-        assert!(got_seen[c] == 1.0 && got_lone[c] == f64::from(u8::from(!whole)), "cell {c}");
-        // The deepest cell is not the surface's; its eddies' strain is within
-        // the range of `extra`, and equal for one: found by difference.
-        let eddies = if whole { extra.iter().map(|e| (e, (got_b[c] - b - e).abs())).min_by(|a, b| a.1.total_cmp(&b.1)).expect("cells").0 } else { &0.0 };
-        let b = b + eddies;
-        most[0] = most[0].max((got_b[c] - b).abs() / scale);
-        let t0 = age[c].max(0.0);
-        let t1 = law::aged(t0, got_b[c], dt);
-        most[1] = most[1].max(off(got_age[c], t1, 1e-300));
-        most[2] = most[2].max(off(got_r[c], 0.5 * (t0.sqrt() + t1.sqrt()), 1e-300));
-        most[2] = most[2].max(off(got_start[c], t0.sqrt(), 1e-300));
-    }
-    println!("[20.17] G1: {} cells of the surface with liquid near, {} without", counts[0], counts[1]);
-    assert!(counts[0] > 40 && counts[1] > 5);
-    ok &= row("G1", "the strain, of U/h", most[0], bar);
-    ok &= row("G1", "the age by the law", most[1], bar);
-    ok &= row("G1", "the root of the age over the step and at its start", most[2], bar);
-
-    // --- the budget ---
-    let sums = [wide(&gpu, &sums[0], n)?, wide(&gpu, &sums[1], n)?, wide(&gpu, &sums[2], n)?];
-    let mut worst = 0.0f64;
-    let flat = x.v[0].powf(2.0 / 3.0);
-    for c in 0..n {
-        let of = if got_age[c] < 0.0 { 0.0 } else { law::area(&sides, &alpha, &planes, c) };
-        let (r0, r1, by) = (age[c].max(0.0).sqrt(), got_age[c].max(0.0).sqrt(), (age[c].max(0.0) + dt).sqrt());
-        let enters = sides[c].iter().zip(&flux[c]).any(|(s, f)| s.to.is_none() && *f < 0.0);
-        let want = [of * (by - r0) + if enters { of * r1 } else { 0.0 }, of * r1.min(by), of * (r1 - by).max(0.0)];
-        for (s, w) in sums.iter().zip(want) {
-            worst = worst.max(off(s[c], w, flat * by));
+    let mut sums = [gpu.zeros::<Scalar>(n)?, gpu.zeros::<Scalar>(n)?, gpu.zeros::<Scalar>(n)?];
+    let mut whole_area = gpu.zeros::<Scalar>(n)?;
+    let (mut got_age, mut got_r) = (Vec::new(), Vec::new());
+    // (20.17e) with a closure's strain, last for what follows; with the renewal; and without (20.17e).
+    let ways = [(0, 0, 0.0), (0, 0, 7.0), (0, 0, 3e3), (0, 1, 0.0), (1, 0, 40.0), (1, 1, 0.0)];
+    for (resolved, with, renewal) in ways {
+        let d_energy = gpu.upload(&Energy { renewal, share: 1.0, ..Energy::default() }.numbers())?;
+        gpu.fill_zero(&mut seen)?;
+        gpu.fill_zero(&mut lone)?;
+        let (resolved_, with_) = (resolved as Label, with as Label);
+        let mut b = gpu.stream().launch_builder(&surface);
+        b.arg(&mut got).arg(&mut root_).arg(&mut start).arg(&mut strain).arg(&mut seen).arg(&mut lone);
+        for s in &mut sums {
+            b.arg(s);
         }
+        b.arg(&mut whole_area).arg(&d_energy).arg(&d_age).arg(&d_alpha);
+        b.arg(&d_normal).arg(&d_u).arg(&d_bu).arg(&d_bf).arg(&d_extra).arg(&m.c).arg(&m.v).arg(&m.sf).arg(&m.b_sf).arg(&m.b_cf);
+        b.arg(&m.weights).arg(&m.b_weights).arg(&m.owner).arg(&m.neighbour).arg(&m.b_nbr_cell).arg(&m.b_nbr_face);
+        b.arg(&m.cf_offset).arg(&m.cf_face).arg(&m.cf_own).arg(&m.bcf_offset).arg(&m.bcf_face).arg(&d);
+        b.arg(&resolved_).arg(&with_).arg(&nl);
+        unsafe { b.launch(cfg_for(n))? };
+        let name = format!(
+            "strain {}{}{}",
+            if resolved == 1 { "resolved" } else { "none" },
+            if with == 1 { ", a closure" } else { "" },
+            if renewal > 0.0 { format!(", b_t {renewal} 1/s") } else { String::new() }
+        );
+        let looks = resolved == 1 || with == 1;
+        got_age = wide(&gpu, &got, n)?;
+        got_r = wide(&gpu, &root_, n)?;
+        let (got_b, got_start) = (wide(&gpu, &strain, n)?, wide(&gpu, &start, n)?);
+        let (got_seen, got_lone) = (wide(&gpu, &seen, n)?, wide(&gpu, &lone, n)?);
+        let (mut most, mut counts) = ([0.0f64; 3], [0usize; 2]);
+        // b is a sum of terms this large, which may cancel.
+        let scale = 1.0 / 1e-3;
+        for c in 0..n {
+            let Some((b, whole)) = law::strain(&hm, &sides, &alpha, &normals, &us, &bus, c) else {
+                assert!(got_age[c] == -1.0 && got_r[c] == 0.0 && got_b[c] == 0.0 && got_seen[c] == 0.0, "cell {c}");
+                continue;
+            };
+            counts[usize::from(!whole)] += 1;
+            let count = |is: bool| f64::from(u8::from(looks && is));
+            assert!(got_seen[c] == count(true) && got_lone[c] == count(!whole), "cell {c}");
+            let b = if resolved == 1 { b } else { 0.0 } + renewal;
+            // The deepest cell is not the surface's; its eddies' strain is within
+            // the range of `extra`, and equal for one: found by difference.
+            let eddies = if whole && with == 1 {
+                extra.iter().map(|e| (e, (got_b[c] - b - e).abs())).min_by(|a, b| a.1.total_cmp(&b.1)).expect("cells").0
+            } else {
+                &0.0
+            };
+            let b = b + eddies;
+            most[0] = most[0].max((got_b[c] - b).abs() / scale);
+            let t0 = age[c].max(0.0);
+            let t1 = law::aged(t0, got_b[c], dt);
+            most[1] = most[1].max(off(got_age[c], t1, 1e-300));
+            let half = 0.5 * (t0.sqrt() + t1.sqrt());
+            if resolved == 1 && renewal == 0.0 || got_b[c] <= 0.0 {
+                most[2] = most[2].max(off(got_r[c], half, 1e-300));
+            } else {
+                let exact = law::mean_root(t0, got_b[c], dt);
+                assert!((got_r[c] / exact - 1.0).abs() < 1e-5, "cell {c}: {} against {exact}", got_r[c]);
+            }
+            most[2] = most[2].max(off(got_start[c], t0.sqrt(), 1e-300));
+        }
+        println!("[20.17] G1 {name}: {} cells of the surface with liquid near, {} without", counts[0], counts[1]);
+        assert!(counts[0] > 40 && counts[1] > 5);
+        ok &= row("G1", &format!("{name}: the strain, of U/h"), most[0], bar);
+        ok &= row("G1", &format!("{name}: the age by the law"), most[1], bar);
+        ok &= row("G1", &format!("{name}: the root of the age over the step and at its start"), most[2], bar);
+
+        // --- the budget ---
+        let sums = [wide(&gpu, &sums[0], n)?, wide(&gpu, &sums[1], n)?, wide(&gpu, &sums[2], n)?, wide(&gpu, &whole_area, n)?];
+        let mut worst = 0.0f64;
+        let flat = x.v[0].powf(2.0 / 3.0);
+        for c in 0..n {
+            let of = if got_age[c] < 0.0 { 0.0 } else { law::area(&sides, &alpha, &planes, c) };
+            let (r0, r1, by) = (age[c].max(0.0).sqrt(), got_age[c].max(0.0).sqrt(), (age[c].max(0.0) + dt).sqrt());
+            let enters = sides[c].iter().zip(&flux[c]).any(|(s, f)| s.to.is_none() && *f < 0.0);
+            let brings = if enters { of * r1 } else { 0.0 };
+            let want = if resolved == 1 {
+                [of * (by - r0) + brings, of * r1.min(by), of * (r1 - by).max(0.0), of]
+            } else {
+                let conducts = if of > 0.0 { of * 0.5 * dt / got_r[c] } else { 0.0 };
+                [conducts + brings, of * r1, 0.0, of]
+            };
+            for (i, (s, w)) in sums.iter().zip(want).enumerate() {
+                worst = worst.max(off(s[c], w, if i == 3 { flat } else { flat * by }));
+            }
+        }
+        ok &= row("G1", &format!("{name}: what a cell makes, holds, gains and has of area"), worst, bar);
     }
-    ok &= row("G1", "what a cell makes, holds and gains", worst, bar);
     let (budget, grant) = (layer.func("vofIlBudget")?, layer.func("vofIlGrant")?);
     let (mut worst, mut parts) = (0.0f64, Vec::new());
+    let one = |v: f64| gpu.upload(&[v as Scalar]);
     for (start, made, held, gain) in [(-1.0, 0.1, 2.0, 0.5), (2.0, 0.1, 1.9, 0.2), (2.0, 0.1, 1.9, 0.4), (2.0, 0.1, 2.2, 0.4)] {
-        let one = |v: f64| gpu.upload(&[v as Scalar]);
         let (mut out, mut part) = (gpu.zeros::<f64>(1)?, gpu.zeros::<Scalar>(1)?);
         let (b0, a, h, g) = (gpu.upload(&[start])?, one(made)?, one(held)?, one(gain)?);
         let mut b = gpu.stream().launch_builder(&budget);
-        b.arg(&mut out).arg(&mut part).arg(&b0).arg(&a).arg(&h).arg(&g);
+        let (mut e, w, resolved) = (gpu.upload(&Energy::default().numbers())?, one(1.0)?, 1 as Label);
+        b.arg(&mut out).arg(&mut part).arg(&mut e).arg(&b0).arg(&a).arg(&h).arg(&g).arg(&w).arg(&resolved);
         unsafe { b.launch(cfg_for(1))? };
         let v = |x: f64| w64(x as Scalar);
         let (want, of) = law::granted((start >= 0.0).then_some(start), [v(made), v(held), v(gain)]);
@@ -320,7 +367,7 @@ fn g1_the_kernels_follow_the_twin() -> Result<()> {
         parts.push(q);
         let (mut t, mut r) = (gpu.upload(&slim(&got_age))?, gpu.upload(&slim(&got_r))?);
         let mut b = gpu.stream().launch_builder(&grant);
-        b.arg(&mut t).arg(&mut r).arg(&d_age).arg(&part).arg(&d).arg(&nl);
+        b.arg(&mut t).arg(&mut r).arg(&d_age).arg(&part).arg(&d).arg(&resolved).arg(&nl);
         unsafe { b.launch(cfg_for(n))? };
         let (t, r) = (wide(&gpu, &t, n)?, wide(&gpu, &r, n)?);
         for c in (0..n).filter(|&c| got_age[c] >= 0.0) {
@@ -332,6 +379,111 @@ fn g1_the_kernels_follow_the_twin() -> Result<()> {
     }
     assert!(parts[0] == 1.0 && parts[1] == 1.0 && parts[2] > 0.49 && parts[2] < 0.51 && parts[3] == 0.0, "{parts:?}");
     ok &= row("G1", "the budget and the part of the gain it grants", worst, bar);
+
+    // Without (20.17e) one factor holds the whole sum; and the share (20.17l).
+    let mut worst = 0.0f64;
+    for (start, made, held, area, breaking) in [(-1.0, 0.1, 2.0, 3.0, 0.0), (2.0, 0.1, 2.0, 3.0, 0.4), (2.0, 0.1, 2.4, 1.0, 0.4)] {
+        let (mut out, mut part) = (gpu.zeros::<f64>(1)?, gpu.zeros::<Scalar>(1)?);
+        let state = Energy { loss: 0.5, breaking, level: 1.5, share: 1.0, ..Energy::default() };
+        let (mut e, w, resolved) = (gpu.upload(&state.numbers())?, one(area)?, 0 as Label);
+        let (b0, a, h, g) = (gpu.upload(&[start])?, one(made)?, one(held)?, one(0.0)?);
+        let mut b = gpu.stream().launch_builder(&budget);
+        b.arg(&mut out).arg(&mut part).arg(&mut e).arg(&b0).arg(&a).arg(&h).arg(&g).arg(&w).arg(&resolved);
+        unsafe { b.launch(cfg_for(1))? };
+        let v = |x: f64| w64(x as Scalar);
+        let most = if start < 0.0 { v(held) } else { start + v(made) };
+        let q = (most / v(held)).min(1.0);
+        worst = worst.max(off(gpu.download(&out)?[0], most, 0.0)).max(off(w64(gpu.download(&part)?[0]), q, 0.0));
+        let state = Energy { share: law::share(&state, v(area)), ..state };
+        for (g, w) in gpu.download(&e)?.iter().zip(state.numbers()) {
+            worst = worst.max(off(*g, w, 1e-300));
+        }
+        let (mut t, mut r) = (gpu.upload(&slim(&got_age))?, gpu.upload(&slim(&got_r))?);
+        let mut b = gpu.stream().launch_builder(&grant);
+        b.arg(&mut t).arg(&mut r).arg(&d_age).arg(&part).arg(&d).arg(&resolved).arg(&nl);
+        unsafe { b.launch(cfg_for(n))? };
+        let (t, r) = (wide(&gpu, &t, n)?, wide(&gpu, &r, n)?);
+        for c in (0..n).filter(|&c| got_age[c] >= 0.0) {
+            worst = worst.max(off(t[c], q * q * got_age[c], 1e-300)).max(off(r[c], got_r[c], 1e-300));
+        }
+    }
+    ok &= row("G1", "the budget of the whole sum, and the share of the surface", worst, bar);
+
+    // --- the liquid's energy ---
+    let (weigh, breaking) = (layer.func("vofIlEnergy")?, layer.func("vofIlBreaking")?);
+    let widths: Vec<DVec3> = cell_widths(&hm);
+    let place = layer.func("vofIlOffset")?;
+    let (d_width, mut worst) = (gpu.upload(&thin(&widths))?, 0.0f64);
+    let mut d_offset = [gpu.zeros::<Vec3>(n)?, gpu.zeros::<Vec3>(n)?];
+    let mut offset = [Vec::new(), Vec::new()];
+    for (i, (a, d_a)) in [(&alpha0, &d_alpha0), (&alpha, &d_alpha)].into_iter().enumerate() {
+        let mut b = gpu.stream().launch_builder(&place);
+        b.arg(&mut d_offset[i]).arg(d_a).arg(&d_normal).arg(&d_width).arg(&m.v).arg(&nl);
+        unsafe { b.launch(cfg_for(n))? };
+        offset[i] = wide3(&gpu.download(&d_offset[i])?);
+        for c in 0..n {
+            let (q, w) = (a[c] * w64(hm.v[c]), widths[c]);
+            worst = worst.max((offset[i][c] - law::offset(a[c], normals[c], w) * q).mag() / (w64(hm.v[c]) * w.mag()));
+        }
+    }
+    ok &= row("G1", "where the liquid of a cell is", worst, bar);
+    // Liquid as deep as 0.3 of a box 3 high has its centre 1.05 under the box's.
+    assert_eq!(law::offset(0.3, DVec3::new(0.0, 1.0, 0.0), DVec3::new(1.0, 3.0, 2.0)).y as f32, -1.05);
+    let still = vec![Vec3::ZERO; n];
+    let (g, centre, w, dw) =
+        (DVec3::new(0.3, -9.6, 0.4), DVec3::new(0.1, 0.2, -0.3), DVec3::new(0.5, -0.2, 0.9), DVec3::new(2.0, 1.0, -3.0));
+    let nu = 2e-7;
+    let mut worst = 0.0f64;
+    // Before a period; a surface that breaks; one that keeps its energy; one at rest.
+    for (what, time, loss, u0) in [("new", 0.0, 0.0, &u), ("breaking", 9.0, 40.0, &u), ("whole", 9.0, -40.0, &u), ("at rest", 9.0, 1e-9, &still)] {
+        let kinetic = if what == "at rest" { 1e-12 } else { 0.1 };
+        let state = Energy { time, loss, kinetic, share: 1.0, mode: 5.0, level: 1.0, ..Energy::default() };
+        let (mut e, d_u0) = (gpu.upload(&state.numbers())?, gpu.upload(u0)?);
+        let (blocks, step) = (ofgpu::solver::reduce_partitions(n), 1e-2f64);
+        let mut parts = gpu.zeros::<f64>(7 * blocks)?;
+        let block = |k: usize| cudarc::driver::LaunchConfig {
+            grid_dim: (k as u32, 1, 1),
+            block_dim: (ofgpu::device::BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = gpu.stream().launch_builder(&weigh);
+        b.arg(&mut parts).arg(&d_alpha0).arg(&d_alpha).arg(&d_u0).arg(&d_u0).arg(&d_f).arg(&d_bf).arg(&d_offset[0]).arg(&d_offset[1]).arg(&m.c).arg(&m.v);
+        b.arg(&m.cf).arg(&m.b_cf).arg(&m.cf_offset).arg(&m.cf_face).arg(&m.cf_own).arg(&m.bcf_offset).arg(&m.bcf_face).arg(&step);
+        for v in [&g, &centre, &w, &dw] {
+            b.arg(&v.x).arg(&v.y).arg(&v.z);
+        }
+        b.arg(&nl);
+        unsafe { b.launch(block(blocks))? };
+        let (np, size, renew) = (blocks as Label, 9.81f64, 0.08 * PI / f64::sqrt(nu));
+        let mut b = gpu.stream().launch_builder(&breaking);
+        b.arg(&mut e).arg(&parts).arg(&np).arg(&step).arg(&size).arg(&renew);
+        unsafe { b.launch(block(1))? };
+        let cross = |a: DVec3, b: DVec3| DVec3::new(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+        let mut sum = [0.0f64; 7];
+        for c in 0..n {
+            let (r, v) = (fat(&hm.c[c]) - centre, fat(&u0[c]));
+            let f = g - cross(dw, r) - cross(w, cross(w, r));
+            for (i, a) in [&alpha0, &alpha].into_iter().enumerate() {
+                let q = a[c] * w64(hm.v[c]);
+                sum[i] += q;
+                sum[2 + i] += 0.5 * q * v.dot(v);
+                sum[4 + i] += q * v.dot(f);
+            }
+            sum[6] += f.dot(offset[1][c] - offset[0][c]);
+            for (s, flux) in sides[c].iter().zip(&flux[c]) {
+                let at = if s.face.0 { fat(&hm.cf[s.face.1]) } else { fat(&hm.b_cf[s.face.1]) };
+                sum[6] += step * flux * f.dot(at - fat(&hm.c[c]));
+            }
+        }
+        let want = law::broken(&state, sum, step, size, nu);
+        let got = Energy::of(&gpu.download(&e)?.try_into().expect("ten numbers"));
+        println!("[20.17] G1 {what}: {got:?}");
+        assert!((got.breaking > 0.0) == (what == "breaking"), "{what}: {got:?}");
+        for (g, w) in got.numbers().iter().zip(want.numbers()) {
+            worst = worst.max(off(*g, w, 1e-12));
+        }
+    }
+    ok &= row("G1", "what the liquid loses, and b_t", worst, bar);
 
     // --- the temperature far from the surface ---
     let look = layer.func("vofIlFar")?;
@@ -425,7 +577,7 @@ fn open_box(n: [usize; 3], size: [f64; 3], flat: bool) -> Setup {
         n,
         sides: ["open", "open", "open", "open", z, z],
         held: [None; 6],
-        layer: aged(0.0),
+        layer: strained(0.0),
         // Far from the gas's density and with nothing to evaporate.
         props: VofProperties { rho1: 1000.0, ..stefan_setup(1).props },
         ..stefan_setup(1)
@@ -712,15 +864,16 @@ fn tank_on(gpu: &Gpu, gate: &str, meshes: &[usize], depth: f64, periods: usize, 
             let motion = sway(amplitude, period / ratio)?;
             vof.set_motion(gpu, motion.frame(0.0, g))?;
             let dt = time / steps as f64;
-            let (mut b2, mut nb, mut area, mut seen, mut path) = (0.0, 0.0, 0.0, 0.0, Vec::new());
+            let (mut area, mut seen, mut path, mut hardest) = (0.0, 0.0, Vec::new(), 0.0f64);
             for i in 1..=steps {
                 vof.set_motion(gpu, motion.frame(i as f64 * dt, g))?;
                 vof.step(gpu, dt as Scalar)?;
                 path.push(vof.tank_measure(gpu)?.centroid.x);
                 if i % (steps / 100) == 0 {
-                    for b in wide(gpu, vof.layer_strain().expect("on"), hm.n_cells)?.iter().filter(|b| **b != 0.0) {
-                        b2 += b * b;
-                        nb += 1.0;
+                    // The share of its energy the wave loses in a radian.
+                    let e = vof.liquid_energy(gpu)?.expect("on");
+                    if amplitude > 0.0 && e.time > period {
+                        hardest = hardest.max(e.loss / (2.0 * e.mode * e.kinetic));
                     }
                     area += vof.interface_heat(gpu)?.expect("on").area;
                     seen += 1.0;
@@ -732,17 +885,17 @@ fn tank_on(gpu: &Gpu, gate: &str, meshes: &[usize], depth: f64, periods: usize, 
             let to_a = PI * PI * depth / (2.0 * width);
             let rate2: f64 = path.windows(2).map(|w| ((w[1] - w[0]) * to_a / dt).powi(2)).sum::<f64>() / path.len() as f64;
             println!(
-                "[20.17] {gate} {nx} x {} {state}: {:.4e} kg, {:.4} of the half space; b {:.3} 1/s root mean square, the \
-                 first mode's {:.3}; mean area {:.4} of the level one; age {:.3} s at the end; {:.2} % of the surface \
-                 without b; {:.0} s",
+                "[20.17] {gate} {nx} x {} {state}: {:.4e} kg, {:.4} of the half space; the first mode strains it at \
+                 {:.3} 1/s root mean square; mean area {:.4} of the level one; age {:.3} s at the end; loses {:.2} % of its \
+                 energy in a radian at most, breaks for {:.2} s; {:.0} s",
                 4 * nx / 5,
                 kept.heat_mass,
                 kept.heat_mass / half,
-                f64::sqrt(b2 / f64::max(nb, 1.0)),
                 k * (0.5 * rate2).sqrt(),
                 area / seen / (width * 0.01),
                 kept.mean_age.unwrap_or(f64::NAN),
-                100.0 * vof.layer_unseen_share(gpu)?.expect("on"),
+                100.0 * hardest,
+                vof.liquid_energy(gpu)?.expect("on").broke,
                 clock.elapsed().as_secs_f64()
             );
             masses.push(kept.heat_mass);
@@ -779,6 +932,98 @@ fn g5_a_tank_on_two_coarse_meshes() -> Result<()> {
 fn g5_a_tank_on_three_meshes() -> Result<()> {
     let Ok(gpu) = Gpu::new(0) else { return Ok(()) };
     tank_on(&gpu, "G5", &[25, 50, 100], 0.1, 5, 1.0, &[2e-3])
+}
+
+/// The energy of a kilogram of the liquid, from the test's own sums: that of
+/// the level surface's rise `a cos(k x)` and the kinetic one.
+fn wave_energy(gpu: &Gpu, vof: &mut Vof<'_>, hm: &HostMesh, width: f64, depth: f64) -> Result<(f64, f64)> {
+    let a = (vof.tank_measure(gpu)?.centroid.x - 0.5 * width) * PI * PI * depth / (2.0 * width);
+    let (alpha, u) = (wide(gpu, &vof.alpha().f, hm.n_cells)?, gpu.download(&vof.u().f)?);
+    let fat = |v: &Vec3| DVec3::new(w64(v.x), w64(v.y), w64(v.z));
+    let (mut k, mut v) = (0.0, 0.0);
+    for c in 0..hm.n_cells {
+        let (q, u) = (alpha[c] * w64(hm.v[c]), fat(&u[c]));
+        k += 0.5 * q * u.dot(u);
+        v += q;
+    }
+    Ok((G * a * a / (4.0 * depth) + k / v, a))
+}
+
+/// **G10.** The liquid's energy closes: a standing wave let go from rest
+/// between smooth walls loses, by (20.17k)'s sums, what its own height and
+/// speed say it lost; a level liquid loses nothing; and neither breaks.
+#[test]
+fn g10_the_energy_a_wave_loses() -> Result<()> {
+    let Ok(gpu) = Gpu::new(0) else { return Ok(()) };
+    let (width, depth) = (0.2, 0.1);
+    let (k, wn, _) = mode(1, width, depth);
+    let n = 50;
+    let mut s = Setup { layer: aged(0.0), ..nitrogen([n, 4 * n / 5, 1], width, InterfaceGravity::Mixture) };
+    s.sides = ["symmetry", "symmetry", "symmetry", s.sides[3], s.sides[4], s.sides[5]];
+    s.props.sigma = 0.0;
+    // Damped by its viscosity and not by the scheme's: 2 nu k^2 = 0.12 1/s.
+    s.props.mu1 = (2.5e-4 * w64(s.props.rho1)) as Scalar;
+    let nu = w64(s.props.mu1) / w64(s.props.rho1);
+    let mesh = s.mesh()?;
+    let hm = &mesh.1;
+    let m = GpuMesh::upload(&gpu, hm)?;
+    let (periods, steps) = (4, 1600);
+    let dt = f64::from(periods) * 2.0 * PI / wn / f64::from(steps);
+    for height in [0.0, 5e-3] {
+        let alpha = below(hm, s.n, s.size, 1, |_, x| depth + height * (k * x).cos());
+        let mut vof = s.build(&gpu, &mesh, &m, &alpha, &vec![0.0; hm.n_cells])?;
+        let (first, a) = wave_energy(&gpu, &mut vof, hm, width, depth)?;
+        for _ in 0..steps {
+            vof.step(&gpu, dt as Scalar)?;
+        }
+        let (last, _) = wave_energy(&gpu, &mut vof, hm, width, depth)?;
+        let e = vof.liquid_energy(&gpu)?.expect("on");
+        println!(
+            "[20.17] G10 a wave of {:.2} mm: {first:.4e} J/kg, {last:.4e} after {periods} periods; lost {:.4e} by the sums; \
+             by 4 nu k^2 alone {:.4e} would be left; first mode {:.4} 1/s of {wn:.4}, level {:.4e} m^2; broke {} s",
+            1e3 * a, e.lost, first * (-4.0 * nu * k * k * f64::from(steps) * dt).exp(), e.mode, e.level, e.broke
+        );
+        assert!((e.mode / wn - 1.0).abs() < 1e-4 && (e.level / (width * s.size[2]) - 1.0).abs() < 1e-5, "{e:?}");
+        assert_eq!(e.broke, 0.0);
+        if height > 0.0 {
+            row("G10", "what the wave lost, off its own decay", (e.lost / (first - last) - 1.0).abs(), 5e-2);
+        } else {
+            // Of the wave's energy, which is 1e-6 of g depth.
+            row("G10", "what a level liquid lost, of g times its depth", e.lost.abs() / (G * depth), 1e-9);
+        }
+    }
+    Ok(())
+}
+
+/// The liquid at rest in a box, whatever way is up, against `g k tanh(k h)`.
+#[test]
+fn the_first_mode_of_a_liquid_at_rest() {
+    let (n, size) = ([12usize, 8, 10], [1.2, 0.8, 0.5]);
+    let h: Vec<f64> = (0..3).map(|d| size[d] / n[d] as f64).collect();
+    let at = |i: usize| [i % n[0], i / n[0] % n[1], i / n[0] / n[1]];
+    let all = 0..n[0] * n[1] * n[2];
+    let of = |i: usize, d: usize| (at(i)[d] as f64 + 0.5) * h[d];
+    let c: Vec<DVec3> = all.clone().map(|i| DVec3::new(of(i, 0), of(i, 1), of(i, 2))).collect();
+    let (w, v) = (vec![DVec3::new(h[0], h[1], h[2]); c.len()], vec![h[0] * h[1] * h[2]; c.len()]);
+    // Up, the depth there and the longest side of the level.
+    for (g, depth, area, long) in [
+        (DVec3::new(0.0, -9.81, 0.0), 0.4, 0.6, 1.2),
+        (DVec3::new(0.0, 0.0, 9.81), 0.123, 0.96, 1.2),
+        (DVec3::new(-9.81, 0.0, 0.0), 0.9, 0.4, 0.8),
+    ] {
+        let (mode, level) = at_rest(&c, &w, &v, g, depth * area);
+        let k = PI / long;
+        let want = (9.81 * k * (k * depth).tanh()).sqrt();
+        assert!((mode / want - 1.0).abs() < 1e-9 && (level / area - 1.0).abs() < 1e-9, "{mode} of {want}, {level} of {area}");
+        // A level between two rows, whose heights are the build's rounded ones.
+        let near = |a: &[DVec3]| -> Vec<DVec3> { a.iter().map(|q| DVec3::new(f64::from(q.x as f32), f64::from(q.y as f32), f64::from(q.z as f32))).collect() };
+        for by in [-1e-7, 0.0, 1e-7] {
+            let (mode, level) = at_rest(&near(&c), &near(&w), &v, g, depth * area * (1.0 + by));
+            assert!((mode / want - 1.0).abs() < 1e-5 && (level / area - 1.0).abs() < 1e-5, "{mode} of {want}, {level} of {area}");
+        }
+    }
+    assert_eq!(at_rest(&c, &w, &v, DVec3::ZERO, 0.1), (0.0, 0.0));
+    assert_eq!(at_rest(&c, &w, &v, DVec3::new(0.0, -9.81, 0.0), 0.48), (0.0, 0.0));
 }
 
 /// **G9.** Waves of 5 and 20 mm, too low to break, for twenty periods.
@@ -867,7 +1112,7 @@ fn g7_the_flux_under_a_uniform_dissipation() -> Result<()> {
     s.sides = ["symmetry", "symmetry", "wall", "open", "empty", "empty"];
     s.held[2] = Some(hot);
     s.props.sigma = 0.0;
-    s.layer = aged(0.0);
+    s.layer = SurfaceLayer::Age { initial: 0.0, strain: Strain::None, renewal: Some(Renewal::None) };
     let mesh = s.mesh()?;
     let hm = &mesh.1;
     let m = GpuMesh::upload(&gpu, hm)?;
@@ -922,37 +1167,42 @@ fn planes_of(hm: &HostMesh, alpha: &[f64]) -> Vec<plane::Plane> {
 }
 
 /// **G8.** Strain moves a layer's missing heat about and makes none; conduction
-/// alone does. So `S = sum A sqrt(tau)` is at most its start and `int sum A
+/// alone does, with the resolved strain and without. So `S = sum A sqrt(tau)` is at most its start and `int sum A
 /// d sqrt(tau)`, that of `b = 0`. A tank 1.2 m wide, driven at its first mode
 /// until its surface breaks; the areas and the budget are the test's own.
 #[test]
 fn g8_strain_makes_no_missing_heat() -> Result<()> {
     let Ok(gpu) = Gpu::new(0) else { return Ok(()) };
+    missing_heat(&gpu, "strain resolved, renewal none", strained(0.0), 5e-2)?;
+    missing_heat(&gpu, "strain none, renewal breaking", aged(0.0), 1e-1)
+}
+
+fn missing_heat(gpu: &Gpu, name: &str, layer: SurfaceLayer, bar: f64) -> Result<()> {
     let (width, depth, hot, nx) = (1.2, 0.4, 2.0, 24);
     let (_, wn, _) = mode(1, width, depth);
     let period = 2.0 * PI / wn;
     let s = Setup {
-        layer: aged(0.0),
+        layer,
         size: [width, width, width / nx as f64],
         ..nitrogen([nx, nx, 1], width, InterfaceGravity::Mixture)
     };
     let mesh = s.mesh()?;
     let hm = &mesh.1;
-    let m = GpuMesh::upload(&gpu, hm)?;
+    let m = GpuMesh::upload(gpu, hm)?;
     let alpha = below(hm, s.n, s.size, 1, |_, _| depth);
     let th: Vec<f64> = alpha.iter().map(|a| if *a > 0.0 { hot } else { 0.0 }).collect();
-    let mut vof = s.build(&gpu, &mesh, &m, &alpha, &th)?;
+    let mut vof = s.build(gpu, &mesh, &m, &alpha, &th)?;
     let (motion, g) = (sway(0.05, period)?, DVec3::new(0.0, -G, 0.0));
-    vof.set_motion(&gpu, motion.frame(0.0, g))?;
+    vof.set_motion(gpu, motion.frame(0.0, g))?;
     let sides = law::sides(hm);
     let (dt, steps) = (0.003, 1000);
     let (mut made, mut worst, mut last, mut wide_most, mut oldest) = (0.0f64, 0.0f64, 0.0, 0.0f64, 0.0f64);
     for i in 1..=steps {
         let t = f64::from(i) * dt;
-        vof.set_motion(&gpu, motion.frame(t, g))?;
-        vof.step(&gpu, dt as Scalar)?;
-        let a = wide(&gpu, &vof.alpha().f, hm.n_cells)?;
-        let age = wide(&gpu, vof.layer_age().expect("on"), hm.n_cells)?;
+        vof.set_motion(gpu, motion.frame(t, g))?;
+        vof.step(gpu, dt as Scalar)?;
+        let a = wide(gpu, &vof.alpha().f, hm.n_cells)?;
+        let age = wide(gpu, vof.layer_age().expect("on"), hm.n_cells)?;
         let planes = planes_of(hm, &a);
         let (mut has, mut area) = (0.0, 0.0);
         for c in (0..hm.n_cells).filter(|&c| a[c] >= 0.5 && age[c] >= 0.0) {
@@ -971,15 +1221,19 @@ fn g8_strain_makes_no_missing_heat() -> Result<()> {
         }
         if i % (steps / 5) == 0 {
             println!(
-                "[20.17] G8 t {t:.2} s: sum A sqrt(tau) {has:.4e}, by conduction {made:.4e} m^2 s^(1/2), ratio {last:.3}; \
+                "[20.17] G8 {name}, t {t:.2} s: sum A sqrt(tau) {has:.4e}, by conduction {made:.4e} m^2 s^(1/2), ratio {last:.3}; \
                  area {:.3} of the level one; oldest so far {oldest:.3e} s",
                 area / (width * s.size[2])
             );
         }
     }
-    println!("[20.17] G8: the surface has grown to {wide_most:.3} of the level one; {:.4e} kg", vof.interface_heat(&gpu)?.expect("on").heat_mass);
-    row("G8", "sum A sqrt(tau) over its budget, at its largest after 1 s", (worst - 1.0).max(0.0), 5e-2);
-    row("G8", "the same at the end", (last - 1.0).max(0.0), 5e-2);
-    assert!(worst < 1.05, "strain has made missing heat: {worst:.3} of what conduction makes");
+    let kept = vof.interface_heat(gpu)?.expect("on");
+    println!(
+        "[20.17] G8 {name}: the surface has grown to {wide_most:.3} of the level one; {:.4e} kg; {:?}",
+        kept.heat_mass, kept.energy
+    );
+    row("G8", &format!("{name}: sum A sqrt(tau) over its budget, at its largest after 1 s"), (worst - 1.0).max(0.0), bar);
+    row("G8", &format!("{name}: the same at the end"), (last - 1.0).max(0.0), bar);
+    assert!(worst < 1.0 + bar, "strain has made missing heat: {worst:.3} of what conduction makes");
     Ok(())
 }

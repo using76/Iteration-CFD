@@ -2916,6 +2916,13 @@
               ],
               "format": "double"
             },
+            "renewal": {
+              "description": "With `layer` `age`: `breaking` (the default) renews a surface that\nbreaks, from the energy the liquid loses; `none` does not. Without\ngravity, a viscosity of the liquid, or beside a turbulence closure\nit is `none` (SPEC-LIT 20.17).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "sigma": {
               "description": "Accommodation coefficient, above 0 and at most 1; with `Tanasawa`\nand `Schrage`.",
               "type": [
@@ -2923,6 +2930,13 @@
                 "null"
               ],
               "format": "double"
+            },
+            "strain": {
+              "description": "With `layer` `age`: `resolved` strains the layer by the velocity on\nthe cells; `none` (the default) leaves that out, since a wave gives\nback what it strains.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "additionalProperties": false,

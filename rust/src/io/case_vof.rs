@@ -52,7 +52,7 @@ use crate::marangoni::MarangoniModel;
 use crate::tank_motion::{JsonTankMotion, TankMotionSpec};
 use crate::vof_interface_gravity::InterfaceGravity;
 use crate::vof_interface_heat::Kinetics;
-use crate::vof_interface_layer::SurfaceLayer;
+use crate::vof_interface_layer::{Renewal, Strain, SurfaceLayer};
 use crate::mesh::HostMesh;
 use crate::timescheme::DdtScheme;
 use crate::vof::{PhaseChangeModel, VofControls, VofProperties, VofRas, VofThermal, VOF_RAS_MODELS};
@@ -251,6 +251,17 @@ pub enum JsonPhaseChange {
         /// `layer` `age`.
         #[serde(rename = "initialAge", default, skip_serializing_if = "Option::is_none")]
         initial_age: Option<f64>,
+        /// With `layer` `age`: `resolved` strains the layer by the velocity on
+        /// the cells; `none` (the default) leaves that out, since a wave gives
+        /// back what it strains.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strain: Option<String>,
+        /// With `layer` `age`: `breaking` (the default) renews a surface that
+        /// breaks, from the energy the liquid loses; `none` does not. Without
+        /// gravity, a viscosity of the liquid, or beside a turbulence closure
+        /// it is `none` (SPEC-LIT 20.17).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renewal: Option<String>,
     },
 }
 
@@ -491,12 +502,12 @@ impl JsonPhaseChange {
                 r_evap: s(r_evap),
                 r_cond: s(r_cond),
             },
-            Self::InterfaceHeat { t_sat, latent_heat, ref kinetics, sigma, molar_mass, p_ref, ref layer, initial_age } => {
+            Self::InterfaceHeat { t_sat, latent_heat, ref kinetics, sigma, molar_mass, p_ref, ref layer, initial_age, ref strain, ref renewal } => {
                 PhaseChangeModel::InterfaceHeat {
                     t_sat: s(t_sat),
                     latent_heat: s(latent_heat),
                     kinetics: lower_kinetics(kinetics.as_deref(), [sigma, molar_mass, p_ref])?,
-                    layer: lower_layer(layer.as_deref(), initial_age)?,
+                    layer: lower_layer(layer.as_deref(), initial_age, [strain.as_deref(), renewal.as_deref()])?,
                 }
             }
         };
@@ -1044,25 +1055,43 @@ fn lower_kinetics(name: Option<&str>, given: [Option<f64>; 3]) -> Result<Kinetic
     Ok(kinetics)
 }
 
-/// `vof.phaseChange.layer` with its `initialAge`, which `none` refuses.
-fn lower_layer(name: Option<&str>, initial: Option<f64>) -> Result<SurfaceLayer> {
-    let layer = match name.unwrap_or("none").trim() {
-        "none" => SurfaceLayer::Resolved,
-        "age" => SurfaceLayer::Age { initial: initial.unwrap_or(0.0) as Scalar },
-        other => {
-            return crate::io::contract::unsupported(
-                "vof.phaseChange.layer",
-                other,
-                &SurfaceLayer::MENU,
-                "none - the surface's thermal layer by the cells (SPEC-LIT 20.12)",
-                SurfaceLayer::Resolved,
-            )
-        }
+/// `vof.phaseChange.layer` with its `initialAge`, `strain` and `renewal`, which
+/// `none` refuses.
+fn lower_layer(name: Option<&str>, initial: Option<f64>, [strain, renewal]: [Option<&str>; 2]) -> Result<SurfaceLayer> {
+    use crate::io::contract::unsupported;
+    let by_cells = match name.unwrap_or("none").trim() {
+        "none" => true,
+        "age" => false,
+        other => unsupported(
+            "vof.phaseChange.layer",
+            other,
+            &SurfaceLayer::MENU,
+            "none - the surface's thermal layer by the cells (SPEC-LIT 20.12)",
+            true,
+        )?,
     };
-    if layer == SurfaceLayer::Resolved && initial.is_some() {
-        return Err(config("vof.phaseChange.initialAge", "layer none does not read it (SPEC-LIT 20.17)"));
+    if by_cells {
+        let stated = [("initialAge", initial.is_some()), ("strain", strain.is_some()), ("renewal", renewal.is_some())];
+        if let Some((key, _)) = stated.iter().find(|(_, is)| *is) {
+            return Err(config(&format!("vof.phaseChange.{key}"), "layer none does not read it (SPEC-LIT 20.17)"));
+        }
+        return Ok(SurfaceLayer::Resolved);
     }
-    Ok(layer)
+    let strain = match strain.map(str::trim) {
+        None => Strain::default(),
+        Some(w) => match Strain::named(w) {
+            Some(s) => s,
+            None => unsupported("vof.phaseChange.strain", w, &Strain::MENU, "none (SPEC-LIT 20.12, 20.17)", Strain::default())?,
+        },
+    };
+    let renewal = match renewal.map(str::trim) {
+        None => None,
+        Some(w) => match Renewal::named(w) {
+            Some(r) => Some(r),
+            None => unsupported("vof.phaseChange.renewal", w, &Renewal::MENU, "the default (SPEC-LIT 20.12, 20.17)", None)?,
+        },
+    };
+    Ok(SurfaceLayer::Age { initial: initial.unwrap_or(0.0) as Scalar, strain, renewal })
 }
 
 /// What a mass-transfer model cannot run beside (SPEC-LIT 20.8, 20.9,
@@ -2070,6 +2099,18 @@ mod tests {
                 (G4H, vec![("/vof/phaseChange/layer", json!("age")), ("/vof/phaseChange/initialAge", json!(5))], Moves("phase_change", "layer")),
                 (G4H, vec![("/vof/phaseChange/initialAge", json!(5))], Refused("vof.phaseChange.initialAge")),
                 (G4H, vec![("/vof/phaseChange/layer", json!("age")), ("/vof/phaseChange/initialAge", json!(-1))], Refused("InterfaceHeatCoeffs/initialAge")),
+            ]),
+            ("vof.phaseChange.strain", vec![
+                (G4H, vec![("/vof/phaseChange/layer", json!("age")), ("/vof/phaseChange/strain", json!("resolved"))], Moves("phase_change", "layer")),
+                (G4H, vec![("/vof/phaseChange/strain", json!("resolved"))], Refused("vof.phaseChange.strain")),
+                (G4H, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6, "layer": "age", "strain": "cells" }))],
+                    NotedAs("phase_change", "Some(InterfaceHeat { t_sat: 350.0, latent_heat: 3000000.0, kinetics: Equilibrium, layer: Age { initial: 0.0, strain: None, renewal: None } })")),
+            ]),
+            ("vof.phaseChange.renewal", vec![
+                (G4H, vec![("/vof/phaseChange/layer", json!("age")), ("/vof/phaseChange/renewal", json!("none"))], Moves("phase_change", "layer")),
+                (G4H, vec![("/vof/phaseChange/renewal", json!("breaking"))], Refused("vof.phaseChange.renewal")),
+                (G4H, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6, "layer": "age", "renewal": "waves" }))],
+                    NotedAs("phase_change", "Some(InterfaceHeat { t_sat: 350.0, latent_heat: 3000000.0, kinetics: Equilibrium, layer: Age { initial: 0.0, strain: None, renewal: None } })")),
             ]),
             ("vof.phaseChange.sigma", vec![
                 (G4H, vec![("/vof/phaseChange/sigma", json!(0.4))], Moves("phase_change", "sigma")),

@@ -35,7 +35,7 @@ use crate::ldu::GpuLduMatrix;
 use crate::mesh::GpuMesh;
 use crate::solver::{self, SolverKernels, SolverWorkspace};
 use crate::vof::{VofProperties, VofThermal};
-use crate::vof_interface_layer::{first_layer, FirstSurface, Layer, LayerStep, SurfaceLayer};
+use crate::vof_interface_layer::{at_rest, first_layer, Energy, FirstSurface, Layer, LayerStep, Renewal, Strain, SurfaceLayer};
 use crate::{DVec3, Label, Scalar, Vec3};
 
 /// The universal gas constant, J/(mol K) (2019 SI, exact to the digits here).
@@ -171,6 +171,9 @@ pub struct HeatMeasure {
     /// s, the age that gives the area's mean flux; with `layer age` alone,
     /// and where there is a surface.
     pub mean_age: Option<f64>,
+    /// What the liquid loses of its mechanical energy, with `renewal breaking`
+    /// alone (SPEC-LIT 20.17).
+    pub energy: Option<Energy>,
 }
 
 /// §20.16's state. Allocated, and its kernels loaded, by
@@ -260,6 +263,7 @@ pub(crate) struct InterfaceHeat {
 
     /// §20.17's state, for `layer age` alone.
     pub(crate) layer: Option<Layer>,
+    none: DevBuf<f64>,
 }
 
 impl InterfaceHeat {
@@ -281,9 +285,10 @@ impl InterfaceHeat {
         let (len, b_len, opp, b_opp) = Self::lines(gpu, m)?;
         let layer = match layer {
             SurfaceLayer::Resolved => None,
-            SurfaceLayer::Age { initial } => {
+            SurfaceLayer::Age { initial, strain, renewal } => {
+                let does = [strain == Strain::Resolved, renewal == Some(Renewal::Breaking)];
                 let a = [th.kappa1 / (props.rho1 * th.cp1), th.kappa2 / (props.rho2 * th.cp2)];
-                Some(Layer::new(gpu, m, initial, a, props.mu1 / props.rho1)?)
+                Some(Layer::new(gpu, m, initial, does, a, props.mu1 / props.rho1)?)
             }
         };
         Ok(Self {
@@ -346,6 +351,7 @@ impl InterfaceHeat {
             heat_mass: 0.0,
             evaporated_mass: 0.0,
             layer,
+            none: gpu.zeros(1)?,
         })
     }
 
@@ -374,6 +380,29 @@ impl InterfaceHeat {
             *s = Vec3::new(w(v, s.x), w(v, s.y), w(v, s.z));
         }
         Ok(s)
+    }
+
+    /// SPEC-LIT 20.17: the liquid at rest, before the first step of a run whose
+    /// surface may break, from `alpha` as it starts. On the host, once.
+    pub(crate) fn find_rest(&mut self, gpu: &Gpu, m: &GpuMesh, alpha: &DevBuf<Scalar>, g: DVec3) -> Result<()> {
+        let Some(l) = self.layer.as_mut().filter(|l| l.needs_rest()) else { return Ok(()) };
+        let wide = |v: &Vec3| DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z));
+        let n = m.n_cells;
+        let c: Vec<DVec3> = gpu.download(&m.c)?.iter().take(n).map(wide).collect();
+        let w: Vec<DVec3> = Self::widths(gpu, m)?.iter().take(n).map(wide).collect();
+        let v: Vec<f64> = gpu.download(&m.v)?.iter().take(n).map(|v| f64::from(*v)).collect();
+        let volume = gpu.download(alpha)?.iter().zip(&v).map(|(a, v)| f64::from(*a) * v).sum();
+        let (mode, level) = at_rest(&c, &w, &v, g, volume);
+        l.set_energy(gpu, &Energy { share: 1.0, mode, level, ..Energy::default() })
+    }
+
+    /// SPEC-LIT 20.17: [`Layer::place`] at the end of a step, on the planes its
+    /// last energy solve left.
+    pub(crate) fn place_liquid(&mut self, gpu: &Gpu, m: &GpuMesh, alpha: &DevBuf<Scalar>) -> Result<()> {
+        match self.layer.as_mut() {
+            Some(l) => l.place(gpu, m, [alpha, &m.v], [&self.normal, &self.width], true),
+            None => Ok(()),
+        }
     }
 
     /// The lines of the mesh, on the host: the distance between the centres of
@@ -463,6 +492,7 @@ impl InterfaceHeat {
         if let Some(l) = self.layer.as_mut() {
             field_ops::copy_field(gpu, fldk, &mut l.age0, &l.age, n)?;
             l.begin_step();
+            l.place(gpu, m, [&alpha.f, &m.v], [&self.normal, &self.width], false)?;
         }
         Ok(())
     }
@@ -710,6 +740,8 @@ impl InterfaceHeat {
         };
         let (layer, nowhere) = (Label::from(layered), &self.dist);
         let (root, [a1, a2]) = self.layer.as_ref().filter(|_| layered).map_or((nowhere, [0.0; 2]), |l| (&l.root, l.root_a));
+        // Read with a layer alone; without one any f64 buffer does.
+        let energy = self.layer.as_ref().map_or(&self.none, |l| &l.energy);
         let (far, start) = self.layer.as_ref().filter(|_| layered).map_or((nowhere, nowhere), |l| (&l.far, &l.start));
         // SPEC-LIT 20.17: at the surface the molecular conductivity alone.
         let nut = nut.filter(|_| self.layer.is_none());
@@ -756,6 +788,7 @@ impl InterfaceHeat {
                     .arg(&a2)
                     .arg(far)
                     .arg(start)
+                    .arg(energy)
                     .arg(&il)
                     .launch(cfg_for(nif))?;
             }
@@ -801,6 +834,7 @@ impl InterfaceHeat {
                     .arg(&a2)
                     .arg(far)
                     .arg(start)
+                    .arg(energy)
                     .arg(&bl)
                     .launch(cfg_for(nbf))?;
             }
@@ -1161,6 +1195,7 @@ impl InterfaceHeat {
             area: 0.0,
             mean_superheat: 0.0,
             mean_age: None,
+            energy: None,
         };
         match self.layer.as_mut() {
             None => out.area = total(gpu, k, ws, area, n)?,
@@ -1170,7 +1205,8 @@ impl InterfaceHeat {
                 l.by_root(gpu, ql, area, n)?;
                 solver::device_sum(gpu, k, &mut ws.num, ql, &mut ws.partials, n)?;
                 l.put(gpu, &ws.num, 1)?;
-                let [area, by_root] = l.read_pair(gpu)?;
+                let ([area, by_root], energy) = l.read_pair(gpu)?;
+                out.energy = l.breaking.then_some(energy);
                 out.area = area;
                 // A new surface has no age and an endless sum: 0.
                 out.mean_age = (area > 0.0).then(|| (area / by_root).powi(2));
@@ -1199,6 +1235,9 @@ impl InterfaceHeat {
         let Some(l) = &self.layer else { return Ok(None) };
         let [seen, still] = l.counts();
         let seen = total(gpu, k, ws, seen, n)?;
+        if seen == 0.0 && !l.strained() {
+            return Ok(None);
+        }
         Ok(Some(if seen > 0.0 { total(gpu, k, ws, still, n)? / seen } else { 0.0 }))
     }
 

@@ -215,7 +215,7 @@ use crate::momentum::BuoyancyCoeffs;
 use crate::solver::{self, SolverKernels, SolverPerformance, SolverWorkspace};
 use crate::vof_interface_gravity::{self, InterfaceGravity};
 use crate::vof_interface_heat::{HeatMeasure, InterfaceHeat, Kinetics, Link};
-use crate::vof_interface_layer::{Dissipation, LayerStep, SurfaceLayer};
+use crate::vof_interface_layer::{Dissipation, Energy, LayerStep, Renewal, Strain, SurfaceLayer};
 use crate::vof_thinc::{ThincControls, ThincGeometry, ThincSurface, ALPHA_DIV_MENU};
 use crate::tank_motion::FrameState;
 use crate::timescheme::{self, DdtCoeffs, DdtScheme, TimeKernels};
@@ -757,7 +757,7 @@ impl PhaseChangeModel {
                 if let Kinetics::Schrage { p_ref, .. } = kinetics {
                     v.push((format!("{d}/pRef"), p_ref, Some(true)));
                 }
-                if let SurfaceLayer::Age { initial } = layer {
+                if let SurfaceLayer::Age { initial, .. } = layer {
                     v.push((format!("{d}/initialAge"), initial, Some(false)));
                 }
             }
@@ -942,10 +942,22 @@ impl PhaseChangeModel {
                         (),
                     )?;
                 }
-                let layer = match first_word(&d, "InterfaceHeatCoeffs/layer").as_str() {
-                    "age" => {
-                        SurfaceLayer::Age { initial: number("InterfaceHeatCoeffs/initialAge", Some(false), Some(0.0))? }
+                let choice = |key: &str, menu: &[&str], default: &str| -> Result<Option<String>> {
+                    let word = first_word(&d, &format!("InterfaceHeatCoeffs/{key}"));
+                    if word.is_empty() || menu.contains(&word.as_str()) {
+                        return Ok(Some(word).filter(|w| !w.is_empty()));
                     }
+                    unsupported(&format!("constant/{nm}: InterfaceHeatCoeffs/{key}"), &word, menu, default, None)
+                };
+                let layer = match first_word(&d, "InterfaceHeatCoeffs/layer").as_str() {
+                    "age" => SurfaceLayer::Age {
+                        initial: number("InterfaceHeatCoeffs/initialAge", Some(false), Some(0.0))?,
+                        strain: choice("strain", &Strain::MENU, "none (SPEC-LIT 20.17)")?
+                            .and_then(|w| Strain::named(&w))
+                            .unwrap_or_default(),
+                        renewal: choice("renewal", &Renewal::MENU, "the default (SPEC-LIT 20.17)")?
+                            .and_then(|w| Renewal::named(&w)),
+                    },
                     word => {
                         if !matches!(word, "" | "none") {
                             unsupported(
@@ -956,15 +968,18 @@ impl PhaseChangeModel {
                                 (),
                             )?;
                         }
-                        if d.has("InterfaceHeatCoeffs/initialAge") {
-                            crate::io::contract::unsupported_note(
-                                &format!("constant/{nm}: InterfaceHeatCoeffs/initialAge"),
-                                d.get_or("InterfaceHeatCoeffs/initialAge", "").trim(),
-                                &[],
-                                "only layer age reads initialAge (SPEC-LIT 20.17)",
-                                "ignored",
-                                (),
-                            )?;
+                        for key in ["initialAge", "strain", "renewal"] {
+                            let key = format!("InterfaceHeatCoeffs/{key}");
+                            if d.has(&key) {
+                                crate::io::contract::unsupported_note(
+                                    &format!("constant/{nm}: {key}"),
+                                    d.get_or(&key, "").trim(),
+                                    &[],
+                                    "only layer age reads it (SPEC-LIT 20.17)",
+                                    "ignored",
+                                    (),
+                                )?;
+                            }
                         }
                         SurfaceLayer::Resolved
                     }
@@ -1040,8 +1055,11 @@ impl PhaseChangeModel {
             };
             let layer = match layer {
                 SurfaceLayer::Resolved => String::new(),
-                SurfaceLayer::Age { initial } => format!(
-                    "; the thermal layer of the surface by its age (SPEC-LIT 20.17), {initial} s at the start"
+                SurfaceLayer::Age { initial, strain, renewal } => format!(
+                    "; the thermal layer of the surface by its age (SPEC-LIT 20.17), {initial} s at the start, strain \
+                     {}, renewal {}",
+                    strain.name(),
+                    renewal.unwrap_or(Renewal::Breaking).name()
                 ),
             };
             return format!(
@@ -4266,6 +4284,13 @@ impl<'m> Vof<'m> {
                         .into(),
                 ));
             }
+            if nut.is_some() && l.breaking {
+                return Err(Error::Config(
+                    "Vof::step_with_nut: InterfaceHeatCoeffs/renewal breaking beside an eddy viscosity: the closure's \
+                     own dissipation renews the surface; settle the choice with SurfaceLayer::settled (SPEC-LIT 20.17)"
+                        .into(),
+                ));
+            }
         }
 
         // The old levels this step differences against, taken BEFORE anything
@@ -4309,6 +4334,11 @@ impl<'m> Vof<'m> {
             }
             (n_sub, co) = self.pass(gpu, dt, nut, pass, n_outer, &mut energy_perf, &mut u_perf, &mut p_perf)?;
         }
+
+        // SPEC-LIT 20.17: after the last corrector, with the velocity and the
+        // fraction of either end of the step, the liquid's flux through it and
+        // the force it was solved with.
+        self.weigh_liquid(gpu, dt)?;
 
         // SPEC-LIT 20.16: the step's mass and heat into the ledger.
         self.close_interface_heat(gpu, dt)?;
@@ -4618,7 +4648,7 @@ impl<'m> Vof<'m> {
     /// when called twice, when `rho1 < rho2` (phase 1 must be the liquid),
     /// when `model.validate()` fails, and with the energy equation on for a
     /// cavitation model; naming SPEC-LIT 20.9 for Lee's model without it.
-    pub fn enable_phase_change(&mut self, gpu: &Gpu, model: PhaseChangeModel) -> Result<()> {
+    pub fn enable_phase_change(&mut self, gpu: &Gpu, mut model: PhaseChangeModel) -> Result<()> {
         if let Some(pc) = &self.phase_change {
             return Err(Error::Config(format!(
                 "Vof::enable_phase_change: phase change ({}) is already on (SPEC-LIT 20.8)",
@@ -4670,6 +4700,9 @@ impl<'m> Vof<'m> {
                     (),
                 )?;
             }
+        }
+        if let PhaseChangeModel::InterfaceHeat { layer, .. } = &mut model {
+            *layer = layer.settled(&self.props, false)?.0;
         }
         self.phase_change = Some(VofPhaseChange::new(gpu, self.m, model, &self.props, thermal)?);
         Ok(())
@@ -4734,6 +4767,18 @@ impl<'m> Vof<'m> {
         self.phase_change.as_ref().and_then(|pc| pc.heat.as_ref()?.layer.as_ref()).map(|l| l.budget(gpu)).transpose()
     }
 
+    /// `rho cp` of the liquid, J/(m^3 K), with the energy equation on.
+    pub fn liquid_heat_capacity(&self) -> Option<f64> {
+        self.energy.as_ref().map(|e| f64::from(self.props.rho1) * f64::from(e.th.cp1))
+    }
+
+    /// What the liquid loses of its mechanical energy (SPEC-LIT 20.17), with
+    /// `renewal breaking` alone; kept by a checkpoint.
+    pub fn liquid_energy(&self, gpu: &Gpu) -> Result<Option<Energy>> {
+        let l = self.phase_change.as_ref().and_then(|pc| pc.heat.as_ref()?.layer.as_ref());
+        l.filter(|l| l.breaking).map(|l| l.energy(gpu)).transpose()
+    }
+
     /// The rate `b` the last step strained the surface at, 1/s, on the
     /// liquid's cells of the surface, 0 elsewhere (SPEC-LIT 20.17).
     pub fn layer_strain(&self) -> Option<&DevBuf<Scalar>> {
@@ -4786,14 +4831,15 @@ impl<'m> Vof<'m> {
 
     /// Put [`Self::heat_state`] back, after [`Self::initialise`] and with
     /// `alpha`'s cells and faces the checkpoint's: the crossing faces and
-    /// their areas are recomputed from it. `age` is [`Self::layer_age`] and
-    /// [`Self::layer_budget`], read with `layer age` alone.
+    /// their areas are recomputed from it. `age` is [`Self::layer_age`],
+    /// [`Self::layer_budget`] and [`Self::liquid_energy`], read with `layer
+    /// age` alone.
     pub fn restore_heat_state(
         &mut self,
         gpu: &Gpu,
         fields: [&[Scalar]; 4],
         totals: [f64; 2],
-        age: Option<(&[Scalar], f64)>,
+        age: Option<(&[Scalar], f64, Option<Energy>)>,
     ) -> Result<()> {
         let Self { m, fvk, fldk, energy, phase_change, alpha, ctrl, eps_n, .. } = self;
         let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) else {
@@ -4801,11 +4847,14 @@ impl<'m> Vof<'m> {
         };
         h.restore(gpu, fields, totals)?;
         if let Some(l) = h.layer.as_mut() {
-            let Some((age, budget)) = age else {
+            let Some((age, budget, energy)) = age else {
                 return Err(Error::Config("Vof::restore_heat_state: layer age needs the layer's age (SPEC-LIT 20.17)".into()));
             };
             gpu.write(&mut l.age, age)?;
             l.set_budget(gpu, budget)?;
+            if let Some(e) = energy {
+                l.set_energy(gpu, &e)?;
+            }
         }
         if let Some(e) = energy.as_mut() {
             h.unseed(gpu, fldk, m, &mut e.t)?;
@@ -4818,6 +4867,20 @@ impl<'m> Vof<'m> {
     pub fn interface_links(&self, gpu: &Gpu) -> Result<Option<[Vec<Link>; 2]>> {
         let Some(h) = self.phase_change.as_ref().and_then(|pc| pc.heat.as_ref()) else { return Ok(None) };
         h.links(gpu, self.m).map(Some)
+    }
+
+    /// SPEC-LIT 20.17: the energy the liquid lost in this step, on the device;
+    /// a no-op without `renewal breaking`.
+    fn weigh_liquid(&mut self, gpu: &Gpu, dt: Scalar) -> Result<()> {
+        let v = |a: Vec3| DVec3::new(f64::from(a.x), f64::from(a.y), f64::from(a.z));
+        let Self { m, props, motion, alpha, alpha_phi_sum, u, phase_change, .. } = self;
+        let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) else { return Ok(()) };
+        let g = v(props.g);
+        h.find_rest(gpu, m, &alpha.f0, g)?;
+        h.place_liquid(gpu, m, &alpha.f)?;
+        let Some(l) = h.layer.as_mut() else { return Ok(()) };
+        let still = FrameState { g_eff: g, omega: DVec3::ZERO, omega_dot: DVec3::ZERO, centre: DVec3::ZERO };
+        l.weigh(gpu, m, alpha, alpha_phi_sum, u, g, motion.as_ref().unwrap_or(&still), dt)
     }
 
     /// The end of a step for SPEC-LIT 20.16's ledger; a no-op for any other

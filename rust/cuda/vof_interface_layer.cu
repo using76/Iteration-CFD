@@ -16,8 +16,9 @@
   No GPL-licensed source was consulted.
 
   An age below 0 marks a cell that knows none. Gather only: a cell sums over
-  its own faces in the mesh's fixed CSR order. No atomic, no reduction. Loaded
-  by Vof::enable_phase_change for `layer age` alone.
+  its own faces in the mesh's fixed CSR order. No atomic; the reductions are the
+  liquid's energy, in f64 in both builds and in a fixed order. Loaded by
+  Vof::enable_phase_change for `layer age` alone.
 \*---------------------------------------------------------------------------*/
 #include "ofgpu_device.cuh"
 
@@ -28,6 +29,14 @@
 //- In converging flow the age grows without limit; the distance (20.17b) has
 //  long been the resolved cell's by then.
 #define IL_OLDEST ((ofscalar)1e12)
+
+//- The state of the liquid's energy, f64 (src/vof_interface_layer.rs, `Energy`):
+//  means over a natural period of the loss, W/kg, and of the kinetic energy,
+//  J/kg; the time they run over, s; the whole loss, J/kg; how long the surface
+//  has been breaking, s; the breaking part of the loss, W/kg; b_t, 1/s; the
+//  share of the surface that passes heat; the first natural frequency, 1/s, and
+//  the surface, m2, of the liquid at rest.
+enum { IL_LOSS, IL_KINETIC, IL_TIME, IL_LOST, IL_BROKE, IL_BREAKING, IL_RENEWAL, IL_SHARE, IL_MODE, IL_LEVEL, IL_STATE };
 
 //- The faces of cell c, internal then boundary, by one index.
 struct IlFaces
@@ -249,6 +258,20 @@ OFGPU_DEV ofvec3 ilLine
     return d;
 }
 
+//- The root of the age a step's links conduct by, dt/int dt/sqrt(tau): the
+//  halved sum of its ends at b = 0, exactly. With y = sqrt(2 b tau) the integral
+//  is sqrt(2/b) atanh(D), D = (y1 - y0)/(1 - y0 y1), which is, without a
+//  difference, D = (1 - e)/(y1 + y0 e), e = exp(-2 b dt). Near D = 1 it is taken
+//  as ln((1 + y1)/(1 + y0)) + b dt.
+OFGPU_DEV ofscalar ilRoot(ofscalar r0, ofscalar r1, ofscalar b, ofscalar dt)
+{
+    if (!(b > 0)) return (ofscalar)0.5*(r0 + r1);
+    const ofscalar q = sqrt((ofscalar)2*b), x = (ofscalar)2*b*dt;
+    const ofscalar D = -expm1(-x)/(q*(r1 + r0*exp(-x)));
+    const ofscalar s = D < (ofscalar)0.5 ? atanh(D) : log(((ofscalar)1 + q*r1)/((ofscalar)1 + q*r0)) + b*dt;
+    return dt/(sqrt((ofscalar)2/b)*s);
+}
+
 extern "C" __global__ void vofIlSurface
 (
     ofscalar* __restrict__ age,
@@ -260,6 +283,8 @@ extern "C" __global__ void vofIlSurface
     ofscalar* __restrict__ made,
     ofscalar* __restrict__ held,
     ofscalar* __restrict__ gain,
+    ofscalar* __restrict__ whole,
+    const double* __restrict__ energy,
     const ofscalar* __restrict__ carried,
     const ofscalar* __restrict__ alpha,
     const ofvec3* __restrict__ normal,
@@ -284,6 +309,7 @@ extern "C" __global__ void vofIlSurface
     const oflabel* __restrict__ bcfOffset,
     const oflabel* __restrict__ bcfFace,
     ofscalar dt,
+    oflabel resolved,
     oflabel useTurbulent,
     oflabel nCells
 )
@@ -292,17 +318,19 @@ extern "C" __global__ void vofIlSurface
     if (c >= nCells) return;
     const IlFaces m = { owner, neighbour, bNbrCell, cfOffset, cfFace, cfOwn, bcfOffset, bcfFace };
     age[c] = -1; root[c] = 0; start[c] = 0; strain[c] = 0;
-    made[c] = 0; held[c] = 0; gain[c] = 0;
+    made[c] = 0; held[c] = 0; gain[c] = 0; whole[c] = 0;
     ofvec3 n = mkvec(0, 0, 0);
     if (!ilSurface(n, m, c, alpha, normal, Sf, bSf)) return;
 
     // Inwards, against n, to the first cell whose neighbours are all liquid.
+    // Without the strain and without a closure nothing is read there.
+    const bool looks = resolved || useTurbulent;
     oflabel a = c;
-    bool whole = false;
-    for (int step = 0; ; ++step)
+    bool found = false;
+    for (int step = 0; looks; ++step)
     {
-        whole = ilLiquid(m, a, alpha);
-        if (whole || step == IL_DEPTH) break;
+        found = ilLiquid(m, a, alpha);
+        if (found || step == IL_DEPTH) break;
         oflabel next = -1;
         ofscalar most = 0;
         const oflabel nf = ilCount(m, a);
@@ -322,7 +350,7 @@ extern "C" __global__ void vofIlSurface
     // patch's velocity the part across it alone: the shear beside a wall is
     // the wall's layer, not the surface's.
     ofscalar b = 0;
-    if (whole)
+    if (found && resolved)
     {
         const oflabel nf = ilCount(m, a);
         const ofscalar ua = dot3(n, U[a]);
@@ -347,11 +375,14 @@ extern "C" __global__ void vofIlSurface
             s -= S*u;
         }
         b = s/V[a];
-        if (useTurbulent) b += turbulent[a];
     }
+    if (found && useTurbulent) b += turbulent[a];
+    // (20.17k): of a surface that breaks, all of it.
+    const ofscalar renewal = (ofscalar)energy[IL_RENEWAL];
+    if (renewal > 0) b += renewal;
     strain[c] = b;
-    seen[c] += 1;
-    if (!whole) still[c] += 1;
+    if (looks) seen[c] += 1;
+    if (looks && !found) still[c] += 1;
 
     // A surface without a known age is new.
     const ofscalar t0 = carried[c] >= 0 ? carried[c] : (ofscalar)0;
@@ -360,7 +391,7 @@ extern "C" __global__ void vofIlSurface
     const ofscalar t1 = ofmin_(t0*exp(-x) + dt*f, IL_OLDEST);
     age[c] = t1;
     const ofscalar r0 = sqrt(t0), r1 = sqrt(t1), still1 = sqrt(t0 + dt);
-    root[c] = (ofscalar)0.5*(r0 + r1);
+    root[c] = resolved && !(renewal > 0) ? (ofscalar)0.5*(r0 + r1) : ilRoot(r0, r1, b, dt);
     start[c] = r0;
 
     ofscalar area = 0;
@@ -375,6 +406,14 @@ extern "C" __global__ void vofIlSurface
         const ofscalar q = dot3(p, g.inside ? Sf[g.f] : bSf[g.f]);
         area += q < 0 ? -q : q;
     }
+    whole[c] = area;
+    if (!resolved)
+    {
+        // Nothing is gained: what conducts makes it, over the whole area.
+        held[c] = area*r1;
+        made[c] = area*(ofscalar)0.5*dt/root[c] + (enters ? area*r1 : (ofscalar)0);
+        return;
+    }
     gain[c] = r1 > still1 ? area*(r1 - still1) : (ofscalar)0;
     held[c] = area*ofmin_(r1, still1);
     // Liquid that enters through a patch brings a layer of its own.
@@ -384,24 +423,33 @@ extern "C" __global__ void vofIlSurface
 
 // ==========================================================================
 //  (20.17h) - sum A sqrt(tau) may be what conduction has made of it: the part
-//  of the gain that keeps to that, and the budget after the step. budget0
-//  below 0: a first step, whose layer is the budget.
+//  of the gain that keeps to that, or without the resolved strain that of the
+//  whole sum; and the budget after the step. budget0 below 0: a first step,
+//  whose layer is the budget. Then the share of the surface, of area `whole`,
+//  that passes heat (20.17l).
 // ==========================================================================
 extern "C" __global__ void vofIlBudget
 (
     double* __restrict__ budget,
     ofscalar* __restrict__ part,
+    double* __restrict__ energy,
     const double* __restrict__ budget0,
     const ofscalar* __restrict__ made,
     const ofscalar* __restrict__ held,
-    const ofscalar* __restrict__ gain
+    const ofscalar* __restrict__ gain,
+    const ofscalar* __restrict__ whole,
+    oflabel resolved
 )
 {
     if (OFGPU_TID != 0) return;
+    const double breaks = energy[IL_BREAKING], area = whole[0];
+    energy[IL_SHARE] = breaks > 0 && area > energy[IL_LEVEL]
+        ? 1.0 - breaks/energy[IL_LOSS]*(1.0 - energy[IL_LEVEL]/area) : 1.0;
     const double has = held[0], more = gain[0];
     const double b = budget0[0] < 0 ? has + more : budget0[0] + made[0];
     const double room = b - has;
     budget[0] = b;
+    if (!resolved) { part[0] = has > b ? (ofscalar)(b/has) : (ofscalar)1; return; }
     part[0] = room >= more ? (ofscalar)1 : (room > 0 ? (ofscalar)(room/more) : (ofscalar)0);
 }
 
@@ -412,6 +460,7 @@ extern "C" __global__ void vofIlGrant
     const ofscalar* __restrict__ carried,
     const ofscalar* __restrict__ part,
     ofscalar dt,
+    oflabel resolved,
     oflabel n
 )
 {
@@ -419,6 +468,7 @@ extern "C" __global__ void vofIlGrant
     if (c >= n) return;
     const ofscalar q = part[0];
     if (q >= 1 || !(age[c] >= 0)) return;
+    if (!resolved) { age[c] *= q*q; return; }
     const ofscalar t0 = carried[c] >= 0 ? carried[c] : (ofscalar)0;
     const ofscalar still1 = sqrt(t0 + dt), r1 = sqrt(age[c]);
     if (!(r1 > still1)) return;
@@ -503,12 +553,183 @@ extern "C" __global__ void vofIlByRoot
 
 extern "C" __global__ void vofIlPair
 (
-    ofscalar* __restrict__ out,
+    double* __restrict__ out,
     const ofscalar* __restrict__ x,
+    const double* __restrict__ energy,
     oflabel i
 )
 {
-    if (OFGPU_TID == 0) out[i] = x[0];
+    if (OFGPU_TID != 0) return;
+    out[i] = x[0];
+    for (int j = 0; j < IL_STATE; ++j) out[2 + j] = energy[j];
+}
+
+
+// ==========================================================================
+//  (20.17k) - what the liquid loses of its mechanical energy in a step: its
+//  volume, kinetic energy and the power of the frame's forces on it with the
+//  fraction and the velocity of the step's start and of its end, and the work
+//  of those forces along the liquid's way through the faces, all with the one
+//  force the step was solved with. Then the state.
+// ==========================================================================
+
+//- What the liquid of a cell weighs off its centre, V alpha times the way from
+//  there to the liquid's own: a slab as thick as the box is wide along its
+//  normal, sqrt(sum (n_i w_i)^2), filled from the far side. n is out of the
+//  liquid. Exact for a surface along the box's sides.
+extern "C" __global__ void vofIlOffset
+(
+    ofvec3* __restrict__ out,
+    const ofscalar* __restrict__ alpha,
+    const ofvec3* __restrict__ normal,
+    const ofvec3* __restrict__ width,
+    const ofscalar* __restrict__ V,
+    oflabel n
+)
+{
+    const oflabel c = OFGPU_TID;
+    if (c >= n) return;
+    out[c] = mkvec(0, 0, 0);
+    const ofscalar a = alpha[c];
+    if (!(a > 0) || !(a < 1)) return;
+    const ofvec3 p = normal[c], w = width[c];
+    const ofvec3 q = mkvec(p.x*w.x*w.x, p.y*w.y*w.y, p.z*w.z*w.z);
+    const ofscalar deep = sqrt(dot3(q, p));
+    if (!(deep > 0)) return;
+    const ofscalar by = -(ofscalar)0.5*V[c]*a*((ofscalar)1 - a)/deep;
+    out[c] = mkvec(by*q.x, by*q.y, by*q.z);
+}
+
+//- Volume, energy and power, at the start and at the end; the work.
+#define IL_SUMS 7
+
+//- The sum of v over a block of 256, by halves.
+OFGPU_DEV double ilBlockSum(double* sm, double v)
+{
+    const int t = threadIdx.x;
+    sm[t] = v;
+    __syncthreads();
+    for (int s = blockDim.x/2; s > 0; s /= 2)
+    {
+        if (t < s) sm[t] += sm[t + s];
+        __syncthreads();
+    }
+    const double all = sm[0];
+    __syncthreads();
+    return all;
+}
+
+extern "C" __global__ void vofIlEnergy
+(
+    double* __restrict__ parts,
+    const ofscalar* __restrict__ alpha0,
+    const ofscalar* __restrict__ alpha,
+    const ofvec3* __restrict__ U0,
+    const ofvec3* __restrict__ U,
+    const ofscalar* __restrict__ alphaPhi,
+    const ofscalar* __restrict__ bAlphaPhi,
+    const ofvec3* __restrict__ offset0,
+    const ofvec3* __restrict__ offset,
+    const ofvec3* __restrict__ C,
+    const ofscalar* __restrict__ V,
+    const ofvec3* __restrict__ Cf,
+    const ofvec3* __restrict__ bCf,
+    const oflabel* __restrict__ cfOffset,
+    const oflabel* __restrict__ cfFace,
+    const oflabel* __restrict__ cfOwn,
+    const oflabel* __restrict__ bcfOffset,
+    const oflabel* __restrict__ bcfFace,
+    double dt,
+    double gx, double gy, double gz,
+    double cx, double cy, double cz,
+    double wx, double wy, double wz,
+    double ex, double ey, double ez,
+    oflabel n
+)
+{
+    __shared__ double sm[256];
+    double v[IL_SUMS] = { 0, 0, 0, 0, 0, 0, 0 };
+    for (oflabel c = OFGPU_TID; c < n; c += (oflabel)gridDim.x*(oflabel)blockDim.x)
+    {
+        // g - W' x r - W x (W x r); Coriolis' force does no work.
+        const ofvec3 p = C[c];
+        const double x = p.x - cx, y = p.y - cy, z = p.z - cz;
+        const double sx = wy*z - wz*y, sy = wz*x - wx*z, sz = wx*y - wy*x;
+        const double fx = gx - (ey*z - ez*y) - (wy*sz - wz*sy);
+        const double fy = gy - (ez*x - ex*z) - (wz*sx - wx*sz);
+        const double fz = gz - (ex*y - ey*x) - (wx*sy - wy*sx);
+        for (int e = 0; e < 2; ++e)
+        {
+            const double a = (double)(e ? alpha[c] : alpha0[c])*V[c];
+            if (!(a > 0)) continue;
+            const ofvec3 u = e ? U[c] : U0[c];
+            const double ux = u.x, uy = u.y, uz = u.z;
+            v[e] += a;
+            v[2 + e] += a*0.5*(ux*ux + uy*uy + uz*uz);
+            v[4 + e] += a*(ux*fx + uy*fy + uz*fz);
+        }
+        // The way of the liquid: within the cell, and from cell to cell, of
+        // which each counts that between its centre and the face.
+        const ofvec3 o0 = offset0[c], o1 = offset[c];
+        v[6] += ((double)o1.x - o0.x)*fx + ((double)o1.y - o0.y)*fy + ((double)o1.z - o0.z)*fz;
+        const oflabel ni = cfOffset[c + 1] - cfOffset[c], nb = bcfOffset[c + 1] - bcfOffset[c];
+        for (oflabel j = 0; j < ni + nb; ++j)
+        {
+            const bool in = j < ni;
+            const oflabel f = in ? cfFace[cfOffset[c] + j] : bcfFace[bcfOffset[c] + j - ni];
+            const double F = in ? (cfOwn[cfOffset[c] + j] ? alphaPhi[f] : -alphaPhi[f]) : bAlphaPhi[f];
+            if (F == 0) continue;
+            const ofvec3 q = in ? Cf[f] : bCf[f];
+            v[6] += dt*F*(((double)q.x - p.x)*fx + ((double)q.y - p.y)*fy + ((double)q.z - p.z)*fz);
+        }
+    }
+    for (int i = 0; i < IL_SUMS; ++i)
+    {
+        const double s = ilBlockSum(sm, v[i]);
+        if (threadIdx.x == 0) parts[i*gridDim.x + blockIdx.x] = s;
+    }
+}
+
+//- The share of its energy a wave that does not break may lose in a radian;
+//  chosen from published measurements, not to be fitted.
+#define IL_KEPT 0.03
+//- Below this share of g/w1 the liquid is at rest and its loss is rounding.
+#define IL_AT_REST 1e-3
+
+//- renew: 0.08 pi/sqrt(nu).
+extern "C" __global__ void vofIlBreaking
+(
+    double* __restrict__ energy,
+    const double* __restrict__ parts,
+    oflabel nParts,
+    double dt, double g, double renew
+)
+{
+    __shared__ double sm[256];
+    double v[IL_SUMS];
+    for (int i = 0; i < IL_SUMS; ++i)
+    {
+        double s = 0;
+        for (oflabel j = threadIdx.x; j < nParts; j += (oflabel)blockDim.x) s += parts[i*nParts + j];
+        v[i] = ilBlockSum(sm, s);
+    }
+    if (threadIdx.x != 0 || !(v[0] > 0) || !(v[1] > 0)) return;
+
+    const double tau = 6.283185307179586, w = energy[IL_MODE];
+    const double k = v[3]/v[1], loss = v[6]/v[0] + 0.5*dt*(v[5]/v[1] - v[4]/v[0]) - (k - v[2]/v[0]);
+    const double part = -expm1(-dt*w/tau);
+    energy[IL_TIME] += dt;
+    energy[IL_LOST] += loss;
+    energy[IL_LOSS] += (loss/dt - energy[IL_LOSS])*part;
+    energy[IL_KINETIC] += (k - energy[IL_KINETIC])*part;
+    // Before a whole period there is no mean to judge by.
+    const double twice = 2.0*energy[IL_KINETIC];
+    const bool known = energy[IL_TIME]*w > tau && twice > (IL_AT_REST*g/w)*(IL_AT_REST*g/w);
+    const double over = energy[IL_LOSS] - IL_KEPT*w*twice;
+    const double breaks = known && over > 0 ? over : 0.0;
+    energy[IL_BREAKING] = breaks;
+    energy[IL_RENEWAL] = renew*sqrt(breaks);
+    if (breaks > 0) energy[IL_BROKE] += dt;
 }
 
 

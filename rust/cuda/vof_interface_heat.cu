@@ -202,6 +202,15 @@ OFGPU_DEV IhLink ihLink
     return l;
 }
 
+//- (20.17l): the part of the surface that passes heat, IL_SHARE of
+//  cuda/vof_interface_layer.cu. The surface's area stays whole.
+#define IH_SHARE 7
+OFGPU_DEV void ihShare(IhLink& l, double share)
+{
+    const ofscalar q = (ofscalar)share;
+    l.aP *= q; l.aN *= q; l.across *= q;
+}
+
 //- Both sides of the face of P and N, for ihCut. `far` and `start`, the
 //  root of the age at the step's start, are of the cells; the age is that of
 //  the liquid's cell for both.
@@ -271,6 +280,7 @@ extern "C" __global__ void vofIhLinks
     oflabel kinetics, ofscalar hi, ofscalar flux, ofscalar B, ofscalar Tsat,
     oflabel layer, const ofscalar* __restrict__ root, ofscalar aL, ofscalar aG,
     const ofscalar* __restrict__ far, const ofscalar* __restrict__ start,
+    const double* __restrict__ energy,
     oflabel n
 )
 {
@@ -282,7 +292,7 @@ extern "C" __global__ void vofIhLinks
     IhFar liquid = { 0, 0, 0 }, gas = { 0, 0, 0 };
     if (layer && (alpha[P] >= (ofscalar)0.5) != (alpha[N] >= (ofscalar)0.5))
         ihSides(liquid, gas, alpha, thL, thG, far, start, aL, aG, P, N);
-    const IhLink l = ihLink
+    IhLink l = ihLink
     (
         alpha[P], alpha[N], normal[P], dist[P], normal[N], dist[N],
         mkvec(y.x - x.x, y.y - x.y, y.z - x.z), Sf[f], (ofscalar)1 - weights[f],
@@ -291,6 +301,7 @@ extern "C" __global__ void vofIhLinks
         ihOwn(alpha, thL, thG, P), ihOwn(alpha, thL, thG, N), kinetics, hi, flux, B, Tsat,
         layer, root[P], root[N], aL, aG, liquid, gas
     );
+    if (layer) ihShare(l, energy[IH_SHARE]);
     side[f] = l.side; s[f] = l.s;
     aP[f] = l.aP; aN[f] = l.aN; across[f] = l.across; area[f] = l.area; ref[f] = l.ref;
 }
@@ -323,6 +334,7 @@ extern "C" __global__ void vofIhLinksBoundary
     oflabel kinetics, ofscalar hi, ofscalar flux, ofscalar B, ofscalar Tsat,
     oflabel layer, const ofscalar* __restrict__ root, ofscalar aL, ofscalar aG,
     const ofscalar* __restrict__ far, const ofscalar* __restrict__ start,
+    const double* __restrict__ energy,
     oflabel n
 )
 {
@@ -338,7 +350,7 @@ extern "C" __global__ void vofIhLinksBoundary
     IhFar liquid = { 0, 0, 0 }, gas = { 0, 0, 0 };
     if (layer && (alpha[P] >= (ofscalar)0.5) != (alpha[N] >= (ofscalar)0.5))
         ihSides(liquid, gas, alpha, thL, thG, far, start, aL, aG, P, N);
-    const IhLink l = ihLink
+    IhLink l = ihLink
     (
         alpha[P], alpha[N], normal[P], dist[P], normal[N], dist[N],
         mkvec(p.x - x.x + y.x - q.x, p.y - x.y + y.y - q.y, p.z - x.z + y.z - q.z),
@@ -348,6 +360,7 @@ extern "C" __global__ void vofIhLinksBoundary
         ihOwn(alpha, thL, thG, P), ihOwn(alpha, thL, thG, N), kinetics, hi, flux, B, Tsat,
         layer, root[P], root[N], aL, aG, liquid, gas
     );
+    if (layer) ihShare(l, energy[IH_SHARE]);
     side[i] = l.side; s[i] = l.s;
     aP[i] = l.aP; aN[i] = l.aN; across[i] = l.across; area[i] = l.area; ref[i] = l.ref;
 }

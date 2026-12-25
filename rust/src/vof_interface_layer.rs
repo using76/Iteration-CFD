@@ -9,7 +9,8 @@
 //!
 //! The layer under a surface strained at the rate `b` keeps the profile
 //! `erf(z/(2 sqrt(a tau)))` with `d tau/dt = 1 - 2 b tau`. This module holds
-//! the case's choice, the device state of the age with its launches
+//! the case's choice, the device state of the age and of the liquid's energy,
+//! whose loss tells a surface that breaks, with their launches
 //! (`cuda/vof_interface_layer.cu`), the layer an `initialAge` starts with, and
 //! an f64 host twin. [`crate::vof_interface_heat`] owns the state and conducts
 //! by it.
@@ -23,10 +24,12 @@
 use cudarc::driver::{CudaFunction, PushKernelArg};
 
 use crate::device::{cfg_for, DevBuf, Gpu, KernelSet};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::field::{GpuScalarField, GpuSurfaceScalarField, GpuVectorField};
 use crate::mesh::GpuMesh;
 use crate::solver::{self, SolverKernels, SolverWorkspace};
+use crate::tank_motion::FrameState;
+use crate::vof::VofProperties;
 use crate::{DVec3, Label, Scalar, Vec3};
 
 /// `InterfaceHeatCoeffs/layer`: how the surface's thermal layer is found.
@@ -36,12 +39,80 @@ pub enum SurfaceLayer {
     #[default]
     Resolved,
     /// By its law (SPEC-LIT 20.17); `initial` its age at a first start, s.
-    Age { initial: Scalar },
+    /// `renewal` is `None` where the case states none: [`Self::settled`].
+    Age { initial: Scalar, strain: Strain, renewal: Option<Renewal> },
+}
+
+/// `InterfaceHeatCoeffs/strain`: the strain the velocity on the cells has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Strain {
+    /// Left out: a wave gives back what it strains.
+    #[default]
+    None,
+    /// (20.17e), with the budget (20.17h) on what it gains.
+    Resolved,
+}
+
+/// `InterfaceHeatCoeffs/renewal`: what renews the surface below the mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renewal {
+    None,
+    /// (20.17k), from the energy the liquid loses.
+    Breaking,
+}
+
+impl Strain {
+    pub const MENU: [&'static str; 2] = ["none", "resolved"];
+
+    pub fn named(word: &str) -> Option<Self> {
+        [Self::None, Self::Resolved].into_iter().zip(Self::MENU).find(|(_, w)| *w == word).map(|(s, _)| s)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::MENU[self as usize]
+    }
+}
+
+impl Renewal {
+    pub const MENU: [&'static str; 2] = ["none", "breaking"];
+
+    pub fn named(word: &str) -> Option<Self> {
+        [Self::None, Self::Breaking].into_iter().zip(Self::MENU).find(|(_, w)| *w == word).map(|(s, _)| s)
+    }
+
+    pub fn name(self) -> &'static str {
+        Self::MENU[self as usize]
+    }
 }
 
 impl SurfaceLayer {
     /// The case spellings.
     pub const MENU: [&'static str; 2] = ["none", "age"];
+
+    /// The choice with its `renewal` settled for a run of `props`, with a
+    /// turbulence closure or without: `breaking` unless the case states
+    /// another, or `none`, with what to tell the user, where that cannot be.
+    /// There a stated `breaking` is an `Error::Config`.
+    pub fn settled(self, props: &VofProperties, closure: bool) -> Result<(Self, Option<String>)> {
+        let Self::Age { initial, strain, renewal } = self else { return Ok((self, None)) };
+        let g = props.g;
+        let able = g.x * g.x + g.y * g.y + g.z * g.z > 0.0 && props.mu1 > 0.0;
+        let why = match (closure, able) {
+            (true, _) => "with a turbulence closure the surface is renewed by the closure's own dissipation",
+            (false, false) => "\"breaking\", the default, needs gravity and a viscosity of the liquid",
+            (false, true) => "",
+        };
+        if renewal == Some(Renewal::Breaking) && !why.is_empty() {
+            return Err(Error::Config(format!(
+                "InterfaceHeatCoeffs/renewal (JSONC vof.phaseChange.renewal): \"breaking\" cannot be here: {why}; \
+                 state \"none\" or leave it out (SPEC-LIT 20.17)"
+            )));
+        }
+        let note = (renewal.is_none() && !why.is_empty())
+            .then(|| format!("InterfaceHeatCoeffs/renewal is \"none\" here: {why} (SPEC-LIT 20.17)"));
+        let settled = renewal.unwrap_or(if why.is_empty() { Renewal::Breaking } else { Renewal::None });
+        Ok((Self::Age { initial, strain, renewal: Some(settled) }, note))
+    }
 }
 
 /// What a closure knows of the dissipation `eps`, m^2/s^3.
@@ -61,8 +132,110 @@ pub(crate) struct LayerStep<'a> {
     pub sum: (&'a SolverKernels, &'a mut SolverWorkspace),
 }
 
+/// What the liquid loses of its mechanical energy and what of that is breaking
+/// (SPEC-LIT 20.17), after a step.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Energy {
+    /// Means over a natural period: the loss, W/kg, and the kinetic energy,
+    /// J/kg.
+    pub loss: f64,
+    pub kinetic: f64,
+    /// s since the first start.
+    pub time: f64,
+    /// All that was lost since, J/kg, and how long the surface broke, s.
+    pub lost: f64,
+    pub broke: f64,
+    /// The part of `loss` that is breaking, W/kg.
+    pub breaking: f64,
+    /// `b_t`, 1/s, of the step to come.
+    pub renewal: f64,
+    /// The share of the surface that passed heat in the last step.
+    pub share: f64,
+    /// Of the liquid at rest at the first start: its first natural frequency,
+    /// 1/s (0: it has none), and its surface, m^2.
+    pub mode: f64,
+    pub level: f64,
+}
+
+impl Energy {
+    /// Numbers of a checkpoint.
+    pub const LEN: usize = 10;
+
+    /// In the order of `cuda/vof_interface_layer.cu`.
+    pub fn numbers(&self) -> [f64; Self::LEN] {
+        [
+            self.loss, self.kinetic, self.time, self.lost, self.broke, self.breaking, self.renewal, self.share, self.mode,
+            self.level,
+        ]
+    }
+
+    pub fn of(v: &[f64; Self::LEN]) -> Self {
+        let [loss, kinetic, time, lost, broke, breaking, renewal, share, mode, level] = *v;
+        Self { loss, kinetic, time, lost, broke, breaking, renewal, share, mode, level }
+    }
+}
+
+/// The first natural frequency, 1/s, along the longest horizontal side, and the
+/// surface, m^2, of `volume` of liquid at rest in cells of centres `c`, boxes
+/// `w` and volumes `v` under the gravity `g`: `w^2 = g k tanh(k h)`, `k = pi/L`,
+/// `L` the longest side of the level where the liquid ends and `h` its volume
+/// over that level's area. A side one cell wide has no wave. Zeros without a
+/// level or a wave.
+pub fn at_rest(c: &[DVec3], w: &[DVec3], v: &[f64], g: DVec3, volume: f64) -> (f64, f64) {
+    let of = |a: DVec3, i: usize| [a.x, a.y, a.z][i];
+    let size = g.mag();
+    let up = (0..3).fold(0, |m, i| if of(g, i).abs() > of(g, m).abs() { i } else { m });
+    // Heights against gravity.
+    let sign = -of(g, up).signum();
+    let cells: Vec<(f64, f64, f64)> = (0..v.len())
+        .filter(|&i| of(w[i], up) > 0.0)
+        .map(|i| (sign * of(c[i], up) - 0.5 * of(w[i], up), of(w[i], up), v[i]))
+        .collect();
+    let below = |z: f64| cells.iter().map(|(lo, h, v)| v * ((z - lo) / h).clamp(0.0, 1.0)).sum::<f64>();
+    let (lo, hi) = cells.iter().fold((f64::MAX, f64::MIN), |(a, b), (lo, h, _)| (a.min(*lo), b.max(lo + h)));
+    if !(size > 0.0 && volume > 0.0 && volume < below(hi) * (1.0 - 1e-6)) {
+        return (0.0, 0.0);
+    }
+    let (mut a, mut b) = (lo, hi);
+    for _ in 0..100 {
+        let mid = 0.5 * (a + b);
+        if below(mid) < volume {
+            a = mid;
+        } else {
+            b = mid;
+        }
+    }
+    // The cells the level lies in, the lower ones where it is between two rows.
+    // A row's heights differ by their rounding, in `single` by 1e-7 of the tank's.
+    let at = |i: usize| {
+        let h = of(w[i], up);
+        let z = b - (sign * of(c[i], up) - 0.5 * h);
+        h > 0.0 && z > 1e-3 * h && z <= (1.0 + 1e-3) * h
+    };
+    let here: Vec<usize> = (0..v.len()).filter(|&i| at(i)).collect();
+    let area = here.iter().map(|&i| v[i] / of(w[i], up)).sum::<f64>();
+    let long = (0..3)
+        .filter(|&d| d != up)
+        .map(|d| {
+            let (lo, hi, wide) = here.iter().fold((f64::MAX, f64::MIN, 0.0f64), |(a, b, m), &i| {
+                let (x, h) = (of(c[i], d), of(w[i], d));
+                (a.min(x - 0.5 * h), b.max(x + 0.5 * h), m.max(h))
+            });
+            if hi - lo > 1.5 * wide { hi - lo } else { 0.0 }
+        })
+        .fold(0.0, f64::max);
+    if !(area > 0.0 && long > 0.0) {
+        return (0.0, 0.0);
+    }
+    let k = std::f64::consts::PI / long;
+    ((size * k * (k * volume / area).tanh()).sqrt(), area * size / of(g, up).abs())
+}
+
 /// Parts of a step the age is carried in, at most.
 const MOST_ROUNDS: Scalar = 16.0;
+
+/// Volume, kinetic energy and power, at a step's start and its end; the work.
+const ENERGY_SUMS: usize = 7;
 
 /// §20.17's state. `cuda/vof_interface_layer.cu`'s header says what an age
 /// below 0 is.
@@ -73,6 +246,10 @@ pub(crate) struct Layer {
     pub root_a: [Scalar; 2],
     /// The liquid's, m^2/s.
     nu: Scalar,
+    /// 1 with the strain of the cells' velocity.
+    resolved: Label,
+    /// Whether a surface that breaks is renewed.
+    pub breaking: bool,
 
     carry_k: CudaFunction,
     surface_k: CudaFunction,
@@ -83,6 +260,9 @@ pub(crate) struct Layer {
     by_root_k: CudaFunction,
     pair_k: CudaFunction,
     far_k: CudaFunction,
+    offset_k: CudaFunction,
+    energy_k: CudaFunction,
+    breaking_k: CudaFunction,
 
     /// The age now and at the step's start.
     pub age: DevBuf<Scalar>,
@@ -103,7 +283,16 @@ pub(crate) struct Layer {
     /// liquid near enough to give `b`.
     seen: DevBuf<Scalar>,
     still: DevBuf<Scalar>,
-    pair: DevBuf<Scalar>,
+    /// What a history row reads: two sums and [`Energy`].
+    pair: DevBuf<f64>,
+    /// [`Energy`]; zeros and a share of 1 without the renewal.
+    pub energy: DevBuf<f64>,
+    parts: DevBuf<f64>,
+    /// What the liquid of each cell weighs off the cell's centre, m^4, at the
+    /// step's start and at its end; empty without the renewal.
+    offset: [DevBuf<Vec3>; 2],
+    /// The liquid at rest is found.
+    at_rest: bool,
     /// What `sum A sqrt(tau)` may be, m^2 s^(1/2): its start and what
     /// conduction has added since; now and at the step's start. Below 0: not
     /// known yet.
@@ -111,6 +300,7 @@ pub(crate) struct Layer {
     budget0: DevBuf<f64>,
     /// The sums of a step over the surface, and the part of the gain granted.
     sums: [DevBuf<Scalar>; 3],
+    whole: DevBuf<Scalar>,
     part: DevBuf<Scalar>,
     /// Into how many parts the carrying is cut, from the alpha solve's
     /// Courant number.
@@ -118,13 +308,23 @@ pub(crate) struct Layer {
 }
 
 impl Layer {
-    pub(crate) fn new(gpu: &Gpu, m: &GpuMesh, initial: Scalar, diffusivity: [Scalar; 2], nu: Scalar) -> Result<Self> {
+    pub(crate) fn new(
+        gpu: &Gpu,
+        m: &GpuMesh,
+        initial: Scalar,
+        [strain, breaking]: [bool; 2],
+        diffusivity: [Scalar; 2],
+        nu: Scalar,
+    ) -> Result<Self> {
         let k = KernelSet::new(gpu, crate::kernels::VOF_INTERFACE_LAYER)?;
         let nl = m.n_local().max(1);
+        let no = if breaking { nl } else { 1 };
         Ok(Self {
             initial,
             root_a: diffusivity.map(Scalar::sqrt),
             nu,
+            resolved: Label::from(strain),
+            breaking,
             carry_k: k.func("vofIlCarry")?,
             surface_k: k.func("vofIlSurface")?,
             spread_k: k.func("vofIlSpread")?,
@@ -134,6 +334,9 @@ impl Layer {
             by_root_k: k.func("vofIlByRoot")?,
             pair_k: k.func("vofIlPair")?,
             far_k: k.func("vofIlFar")?,
+            offset_k: k.func("vofIlOffset")?,
+            energy_k: k.func("vofIlEnergy")?,
+            breaking_k: k.func("vofIlBreaking")?,
             // The first step finds the surface; until then every cell knows
             // the age it would have there.
             age: gpu.upload(&vec![initial; nl])?,
@@ -147,10 +350,15 @@ impl Layer {
             told: false,
             seen: gpu.zeros(nl)?,
             still: gpu.zeros(nl)?,
-            pair: gpu.zeros(2)?,
+            pair: gpu.zeros(2 + Energy::LEN)?,
+            energy: gpu.upload(&Energy { share: 1.0, ..Energy::default() }.numbers())?,
+            parts: gpu.zeros(ENERGY_SUMS * solver::reduce_partitions(m.n_cells))?,
+            offset: [gpu.zeros(no)?, gpu.zeros(no)?],
+            at_rest: false,
             budget: gpu.upload(&[-1.0])?,
             budget0: gpu.upload(&[-1.0])?,
             sums: [gpu.zeros(1)?, gpu.zeros(1)?, gpu.zeros(1)?],
+            whole: gpu.zeros(1)?,
             part: gpu.zeros(1)?,
             rounds: 1,
         })
@@ -168,6 +376,123 @@ impl Layer {
 
     pub(crate) fn set_budget(&mut self, gpu: &Gpu, budget: f64) -> Result<()> {
         gpu.write(&mut self.budget, &[budget])
+    }
+
+    /// [`Energy`] for a checkpoint, and back.
+    pub(crate) fn energy(&self, gpu: &Gpu) -> Result<Energy> {
+        let v = gpu.download(&self.energy)?;
+        Ok(Energy::of(&std::array::from_fn(|i| v[i])))
+    }
+
+    pub(crate) fn set_energy(&mut self, gpu: &Gpu, e: &Energy) -> Result<()> {
+        self.at_rest = true;
+        gpu.write(&mut self.energy, &e.numbers())
+    }
+
+    /// Whether [`Self::weigh`] still needs [`Self::set_energy`]'s last two.
+    pub(crate) fn needs_rest(&self) -> bool {
+        self.breaking && !self.at_rest
+    }
+
+    /// Where the liquid of each cell is, at a step's start or its `end`, from
+    /// the planes of `alpha`. No-op without the renewal.
+    pub(crate) fn place(
+        &mut self,
+        gpu: &Gpu,
+        m: &GpuMesh,
+        [alpha, v]: [&DevBuf<Scalar>; 2],
+        [normal, width]: [&DevBuf<Vec3>; 2],
+        end: bool,
+    ) -> Result<()> {
+        if !self.breaking || m.n_cells == 0 {
+            return Ok(());
+        }
+        let nl = m.n_cells as Label;
+        unsafe {
+            gpu.stream()
+                .launch_builder(&self.offset_k)
+                .arg(&mut self.offset[usize::from(end)])
+                .arg(alpha)
+                .arg(normal)
+                .arg(width)
+                .arg(v)
+                .arg(&nl)
+                .launch(cfg_for(m.n_cells))?;
+        }
+        Ok(())
+    }
+
+    /// (20.17k): what the step that ends has taken from the liquid's energy,
+    /// and from it `b_t` of the next. `g` is the case's gravity, `frame` what
+    /// the step was solved in. No-op without the renewal.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn weigh(
+        &mut self,
+        gpu: &Gpu,
+        m: &GpuMesh,
+        alpha: &GpuScalarField,
+        alpha_phi: &GpuSurfaceScalarField,
+        u: &GpuVectorField,
+        g: DVec3,
+        frame: &FrameState,
+        dt: Scalar,
+    ) -> Result<()> {
+        if !self.breaking || m.n_cells == 0 {
+            return Ok(());
+        }
+        let n = m.n_cells;
+        let (nl, dt) = (n as Label, f64::from(dt));
+        let (cfg, parts) = solver::reduce_geometry(n);
+        let (np, size) = (parts as Label, g.mag());
+        let renew = 0.08 * std::f64::consts::PI / f64::from(self.nu).sqrt();
+        let (f, c, w, e) = (frame.g_eff, frame.centre, frame.omega, frame.omega_dot);
+        unsafe {
+            gpu.stream()
+                .launch_builder(&self.energy_k)
+                .arg(&mut self.parts)
+                .arg(&alpha.f0)
+                .arg(&alpha.f)
+                .arg(&u.f0)
+                .arg(&u.f)
+                .arg(&alpha_phi.f)
+                .arg(&alpha_phi.bf)
+                .arg(&self.offset[0])
+                .arg(&self.offset[1])
+                .arg(&m.c)
+                .arg(&m.v)
+                .arg(&m.cf)
+                .arg(&m.b_cf)
+                .arg(&m.cf_offset)
+                .arg(&m.cf_face)
+                .arg(&m.cf_own)
+                .arg(&m.bcf_offset)
+                .arg(&m.bcf_face)
+                .arg(&dt)
+                .arg(&f.x)
+                .arg(&f.y)
+                .arg(&f.z)
+                .arg(&c.x)
+                .arg(&c.y)
+                .arg(&c.z)
+                .arg(&w.x)
+                .arg(&w.y)
+                .arg(&w.z)
+                .arg(&e.x)
+                .arg(&e.y)
+                .arg(&e.z)
+                .arg(&nl)
+                .launch(cfg)?;
+            gpu.stream()
+                .launch_builder(&self.breaking_k)
+                .arg(&mut self.energy)
+                .arg(&self.parts)
+                .arg(&np)
+                .arg(&dt)
+                .arg(&size)
+                .arg(&renew)
+                .launch(solver::one_block())?;
+        }
+        Ok(())
     }
 
     /// The alpha solve's Courant number over the whole step.
@@ -258,6 +583,8 @@ impl Layer {
                 .arg(&mut *made)
                 .arg(&mut *held)
                 .arg(&mut *gain)
+                .arg(&mut self.far)
+                .arg(&self.energy)
                 .arg(&self.age)
                 .arg(&alpha.f)
                 .arg(normal)
@@ -282,6 +609,7 @@ impl Layer {
                 .arg(&m.bcf_offset)
                 .arg(&m.bcf_face)
                 .arg(&s.dt)
+                .arg(&self.resolved)
                 .arg(&turbulent)
                 .arg(&nl)
                 .launch(cfg_for(n))?;
@@ -290,16 +618,23 @@ impl Layer {
         for (one, of) in self.sums.iter_mut().zip([&*made, &*held, &*gain]) {
             solver::device_sum(gpu, solk, one, of, &mut ws.partials, n)?;
         }
+        if self.breaking {
+            // The cells' areas, in a buffer `look_far` fills later.
+            solver::device_sum(gpu, solk, &mut self.whole, &self.far, &mut ws.partials, n)?;
+        }
         let [made, held, gain] = &self.sums;
         unsafe {
             gpu.stream()
                 .launch_builder(&self.budget_k)
                 .arg(&mut self.budget)
                 .arg(&mut self.part)
+                .arg(&mut self.energy)
                 .arg(&self.budget0)
                 .arg(made)
                 .arg(held)
                 .arg(gain)
+                .arg(&self.whole)
+                .arg(&self.resolved)
                 .launch(cfg_for(1))?;
             gpu.stream()
                 .launch_builder(&self.grant_k)
@@ -308,6 +643,7 @@ impl Layer {
                 .arg(&self.age)
                 .arg(&self.part)
                 .arg(&s.dt)
+                .arg(&self.resolved)
                 .arg(&nl)
                 .launch(cfg_for(n))?;
         }
@@ -390,15 +726,20 @@ impl Layer {
     /// Put the one number of `x` in place `i` of the pair.
     pub(crate) fn put(&mut self, gpu: &Gpu, x: &DevBuf<Scalar>, i: Label) -> Result<()> {
         unsafe {
-            gpu.stream().launch_builder(&self.pair_k).arg(&mut self.pair).arg(x).arg(&i).launch(cfg_for(1))?;
+            gpu.stream().launch_builder(&self.pair_k).arg(&mut self.pair).arg(x).arg(&self.energy).arg(&i).launch(cfg_for(1))?;
         }
         Ok(())
     }
 
-    /// Both numbers of the pair, in one transfer.
-    pub(crate) fn read_pair(&self, gpu: &Gpu) -> Result<[f64; 2]> {
+    /// Both numbers of the pair and the energy, in one transfer.
+    pub(crate) fn read_pair(&self, gpu: &Gpu) -> Result<([f64; 2], Energy)> {
         let p = gpu.download(&self.pair)?;
-        Ok([f64::from(p[0]), f64::from(p[1])])
+        Ok(([p[0], p[1]], Energy::of(&std::array::from_fn(|i| p[2 + i]))))
+    }
+
+    /// Whether `b` is that of the cells' velocity.
+    pub(crate) fn strained(&self) -> bool {
+        self.resolved != 0
     }
 
     /// The counts of the run so far.
@@ -530,6 +871,54 @@ pub mod twin {
         let x = 2.0 * b * dt;
         let f = if x == 0.0 { 1.0 } else { -(-x).exp_m1() / x };
         (t * (-x).exp() + dt * f).min(1e12)
+    }
+
+    /// The root of the age a step conducts by, `dt/int dt/sqrt(tau)` over
+    /// (20.17a) from `t` at a constant `b >= 0`, by Simpson's rule in
+    /// `s = sqrt(t')`, where the integrand is smooth from an age of 0 too.
+    pub fn mean_root(t: f64, b: f64, dt: f64) -> f64 {
+        let n = 2000;
+        let f = |s: f64| 2.0 * s / aged(t, b, s * s).sqrt().max(1e-300);
+        let at = |i: usize| {
+            let s = dt.sqrt() * i as f64 / f64::from(n);
+            // At t = 0 and s = 0 the root of the age is s itself.
+            if i == 0 { if t > 0.0 { 0.0 } else { 2.0 } } else { f(s) }
+        };
+        let inner: f64 = (1..n as usize).map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * at(i)).sum();
+        dt / ((at(0) + inner + at(n as usize)) * dt.sqrt() / (3.0 * f64::from(n)))
+    }
+
+    /// (20.17k): of the sums over the liquid, its volume, kinetic energy and
+    /// power at a step's start and end and the work, the state `e` a step `dt`
+    /// later. `g` the size of gravity.
+    pub fn broken(e: &super::Energy, [v0, v1, k0, k1, p0, p1, w]: [f64; 7], dt: f64, g: f64, nu: f64) -> super::Energy {
+        let mut e = *e;
+        let tau = 2.0 * std::f64::consts::PI;
+        let part = 1.0 - (-dt * e.mode / tau).exp();
+        let loss = w / v0 + 0.5 * dt * (p1 / v1 - p0 / v0) - (k1 / v1 - k0 / v0);
+        e.time += dt;
+        e.lost += loss;
+        e.loss += (loss / dt - e.loss) * part;
+        e.kinetic += (k1 / v1 - e.kinetic) * part;
+        let moves = 2.0 * e.kinetic > (1e-3 * g / e.mode).powi(2);
+        let known = e.time * e.mode > tau && moves;
+        e.breaking = if known { (e.loss - 0.03 * e.mode * 2.0 * e.kinetic).max(0.0) } else { 0.0 };
+        e.renewal = 0.08 * std::f64::consts::PI * (e.breaking / nu).sqrt();
+        e.broke += if e.breaking > 0.0 { dt } else { 0.0 };
+        e
+    }
+
+    /// (20.17l) of a surface of `area` on the cells.
+    pub fn share(e: &super::Energy, area: f64) -> f64 {
+        if e.breaking > 0.0 { 1.0 - e.breaking / e.loss * (1.0 - (e.level / area).min(1.0)) } else { 1.0 }
+    }
+
+    /// The way from a cell's centre to that of its liquid, `alpha` of a box
+    /// `w`, `n` out of the liquid: `cuda/vof_interface_layer.cu`'s slab.
+    pub fn offset(alpha: f64, n: DVec3, w: DVec3) -> DVec3 {
+        let q = DVec3::new(n.x * w.x * w.x, n.y * w.y * w.y, n.z * w.z * w.z);
+        let deep = q.dot(n).sqrt();
+        if alpha <= 0.0 || alpha >= 1.0 || deep <= 0.0 { DVec3::ZERO } else { q * (-0.5 * (1.0 - alpha) / deep) }
     }
 
     /// The mean of `erf(z/l)` over the depths `z1` to `z2`.

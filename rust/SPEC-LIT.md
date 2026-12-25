@@ -1787,7 +1787,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `0/T`, `<phase>/cp` (`Cp`), `<phase>/kappa`, `Prt`, `dSigmaDT`, `T0`, `sigmaMin`, `divSchemes/div(rhoPhi,T)` (`div(phi,T)`), `gradSchemes/grad(T)`, `laplacianSchemes/laplacian(kappaEff,T)`, `solvers/T` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-04) | the mixture energy equation of §20.7, on iff the start-time directory has a `T`: each phase's `cp` and `kappa` (required, positive), `Prt` (default 0.85, under RAS), a non-zero `dSigmaDT` with its `T0` and `sigmaMin` turning §87's model on with the transported `T`, the three schemes and the solver; written `T` after every other field | `vof_tests::a_two_phase_energy_run_writes_t_and_each_entry_moves_the_answer` (`0/T`, `kappa`, `dSigmaDT`, `T0`, `div(rhoPhi,T)`, and the flow bit for bit without Marangoni); `vof_tests::a_turbulent_two_phase_energy_run_writes_t_and_reads_prt` (`Prt`) | a `bounded` prefix on `div(rhoPhi,T)`, a `relaxationFactors` entry for `T` other than 1 and `0/alphat` (through `unsupported_note`); without `T`, a `cp`, `Cp`, `kappa` or `Prt` (`unsupported_note`, naming `0/T`) and `dSigmaDT` (by name, naming §20.7), each **was silent** or refused for want of an energy equation before T20-VOF-04; a missing or non-positive `cp`/`kappa`, `cp` and `Cp` disagreeing, `Prt` not positive, `dSigmaDT` without `T0`, and a checkpoint without `T` (`Error::Config`, not downgradable) | isothermal: the entry not read (`-permissive`). Honoured with no pair test: `solvers/T` and `laplacian(kappaEff,T)` (a solver tolerance does not move the answer, and on the fixtures' orthogonal meshes neither does the non-orthogonal correction), `grad(T)` (the fixtures' upwind convection and orthogonal meshes never read it); `sigmaMin` is paired by §87's own floor test `marangoni::tests::the_linear_closure_is_the_one_young_goldstein_and_block_assume`; `Cp` is a spelling of `cp`, held by `the_energy_entries_are_read_from_the_case` step (c) | `vof::tests::{the_energy_entries_are_read_from_the_case, the_energy_entries_that_cannot_be_honoured_are_refused_by_name, the_heat_capacity_flux_is_consistent_with_the_heat_capacity_it_advects, the_transported_temperature_drives_the_marangoni_force_as_a_prescribed_one_does}`; `vof_tests::a_two_phase_energy_run_refuses_what_it_cannot_honour`; `tests/vof_energy.rs` (the §20.7 gates) |
 | `phaseChangeModel`, `pSat`, `KunzCoeffs`, `MerkleCoeffs`, `SchnerrSauerCoeffs` (`UInf`, `tInf`, `n`, `Cc`, `Cv`), `LeeCoeffs` (`TSat`, `latentHeat`, `rEvap`, `rCond`), `phaseChangeTwoPhaseMixture` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-05, T20-VOF-06) | the three cavitation models of §20.8 (Kunz, Merkle, Schnerr-Sauer) through the mass-transfer hook: `pSat` and each model's coefficients, required and ranged as §20.8 states, Schnerr-Sauer's `Cc`/`Cv` defaulting to 1; the other models' Coeffs dictionaries ignored; Lee's thermal model of §20.9 with the energy equation, `LeeCoeffs`' four values required and ranged as §20.9 states | `vof_tests::a_cavitating_dam_break_runs_each_model_and_each_entry_moves_the_answer` (`phaseChangeModel`, `pSat`, `UInf`, `tInf`, `Cv`, `n`, and a zero-rate run byte-identical to the plain one; `Cc` against its own base with `pSat -1000`, where the dam break's air condenses, §20.8); `vof::tests::the_phase_change_entries_are_read_from_the_case`; `vof_tests::a_boiling_dam_break_runs_lee_and_each_entry_moves_the_answer` (`phaseChangeModel Lee`, `TSat`, `latentHeat`, `rEvap`, `rCond`, and Lee with zero rates byte-identical to the energy run); `vof::tests::the_lee_entries_are_read_from_the_case` | an unknown model (`unsupported`); `phaseChangeTwoPhaseMixture`, and without a model `pSat` or a Coeffs dictionary (`unsupported_note`), each **was silent** before T20-VOF-05; a missing or out-of-range value, `rho1 < rho2`, a sealed domain, a start-time `0/T`, RAS without `bounded` convection (§20.6) and a checkpoint of another model or of none (`Error::Config`, not downgradable); with Lee (§20.9) a missing `0/T`, the energy equation off in the library and `Co_lat >= 1` (`Error::Config`), `pSat` beside it and `LeeCoeffs` without a model (`unsupported_note`) | no phase change (`-permissive`) | `vof::tests::{the_phase_change_entries_are_read_from_the_case, the_phase_change_entries_that_cannot_be_honoured_are_refused_by_name, phase_change_refuses_a_sealed_domain_and_what_it_cannot_combine_with}`; `vof_tests::a_cavitating_run_refuses_what_it_cannot_honour`; `tests/vof_phase_change.rs` (the §20.8 gates); `vof::tests::{the_lee_entries_that_cannot_be_honoured_are_refused_by_name, lee_refuses_what_it_cannot_honour}`; `vof_tests::a_boiling_run_refuses_what_it_cannot_honour`; `tests/vof_stefan.rs` (the §20.9 gate) |
 | `phaseChangeModel InterfaceHeat`, `InterfaceHeatCoeffs` (`TSat`, `latentHeat`, `kinetics`, `sigma`, `molarMass`, `pRef`) in `ofgpu-vof` (`src/vof_interface_heat.rs`, SLO-02, §20.16); JSONC `vof.phaseChange` | the heat at the interface over the latent heat; `kinetics` `none` (default), `Tanasawa` with `sigma` and `molarMass`, `Schrage` with `pRef` as well | `vof_tests::an_interface_heat_run_reads_its_entries_and_moves_the_answer` (every entry moves `alpha.water` and `T`; the history's columns against the fields); §20.12's group G4H | what Lee's model refuses (no energy equation, a sealed domain, RAS without `bounded` convection, `backward`, another model's checkpoint, `rho1 < rho2`, `pSat`); a missing or out-of-range value; an unknown `kinetics` (`unsupported`); an entry the kinetics does not read, `InterfaceHeatCoeffs` without a model and, since SLO-02b, a `div(rhoPhi,T)` other than `Gauss upwind` (`unsupported_note`). Before SLO-02 the model was refused as unknown | `none` (`-permissive`) | `vof_tests::an_interface_heat_run_refuses_what_it_cannot_honour`; `tests/vof_interface_heat.rs` (the §20.16 gates) |
-| `layer`, `initialAge` in `InterfaceHeatCoeffs` (`src/vof_interface_layer.rs`, SLO-06, §20.17); JSONC `vof.phaseChange` | how the surface's thermal layer is found: `none` (default) by the cells, `age` by its law; `initialAge` the layer's age at a first start, s | `vof_tests::an_interface_heat_run_reads_its_entries_and_moves_the_answer` (both move `alpha.water` and `T`; `meanLayerAge` in the history with `age` alone); §20.12's group G4H | an unknown `layer` (`unsupported`); `initialAge` below 0, or beside `none` (`unsupported_note`); a checkpoint without `layerAge`; a turbulence model without `epsilon` and `omega` | `none` (`-permissive`) | `vof_tests::an_interface_heat_run_refuses_what_it_cannot_honour`; `tests/vof_interface_layer.rs` (the §20.17 gates) |
+| `layer`, `initialAge`, `strain`, `renewal` in `InterfaceHeatCoeffs` (`src/vof_interface_layer.rs`, SLO-06, §20.17); JSONC `vof.phaseChange` | how the surface's thermal layer is found: `none` (default) by the cells, `age` by its law; `initialAge` the layer's age at a first start, s; `strain` `none` (default) or `resolved`, that of the cells' velocity; `renewal` `breaking` (default) or `none`, of a surface that breaks | `vof_tests::an_interface_heat_run_reads_its_entries_and_moves_the_answer` (both move `alpha.water` and `T`; `meanLayerAge` in the history with `age` alone); §20.12's group G4H | an unknown `layer` (`unsupported`); `initialAge` below 0, or any of the three beside `none` (`unsupported_note`); an unknown `strain` or `renewal` (`unsupported`); `renewal breaking` stated without gravity or a viscosity of the liquid, or beside a closure; a checkpoint without `layerAge`, or without `liquidEnergy` with `renewal breaking`; a turbulence model without `epsilon` and `omega` | `none` (`-permissive`) | `vof_tests::an_interface_heat_run_refuses_what_it_cannot_honour`; `tests/vof_interface_layer.rs` (the §20.17 gates) |
 | `solvers/p_rgh` GAMG keys in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-07) | `solver GAMG`, `preconditioner GAMG` (of PCG or PBiCGStab), and every §141.7 key (`smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `precision`, `mergeLevels`, `agglomerator`, read and refused by the shared reader exactly as §141.7 states), served by a `GamgBackend` of its own; `cacheAgglomeration` with `GamgBackend`'s meaning (§141.8: on, the aggregation kept and each new matrix re-gathered onto it; off, built at every solve) | `solver` and `smoother` by `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `solvers/p_rgh/solver GAMG` and `solvers/p_rgh/smoother` knobs); `cacheAgglomeration` by `vof::tests::the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves` (15 builds against 1); the others have no pair test here, because they are mapped by the shared reader, whose pairs are `tests/gamg_case.rs`'s (§141.7) | as §141.7; `solvers/U/solver`, `solvers/U/preconditioner`, `solvers/T/solver` and `solvers/T/preconditioner` naming GAMG (`unsupported_note`, naming p_rgh and SPEC-LIT 20.10), which before T20-VOF-07 failed at the first solve with `solve_gamg`'s internal-API message; a `u_solver` or `t_solver` naming GAMG in the library (`Error::Config` from `VofControls::validate` / `VofThermal::validate`) | `U`/`T`: PBiCGStab with the diagonal preconditioner for `solver GAMG`, the diagonal preconditioner for `preconditioner GAMG`, the entry's tolerances kept (`-permissive`) | `vof::tests::{the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name, the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves}`; `vof_tests::{a_gamg_entry_on_u_is_a_named_error, a_two_phase_energy_run_refuses_what_it_cannot_honour}`; `tests/vof_gamg.rs` (the §20.10 gates) |
 | `PIMPLE/nOuterCorrectors` and `ddtSchemes/default backward` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-08) | `nOuterCorrectors` 1 to 1024, the passes of §20.11's outer loop; `backward` (a `bounded` prefix read as the scheme): BDF2 on `U` and `T` with the BDF2 mass flux, `alpha` explicit, step 1 Euler | — | `nOuterCorrectors` 0 or above 1024 (`VofControls::validate`); `CoEuler`, `CrankNicolson <θ>`, `steadyState`, `localEuler` and any unparseable name (`unsupported`, menu `Euler`, `backward`); with `backward`: `-restartWrite`/`-restartFrom` and a `phaseChangeModel` (§20.8, §20.9), in the driver and in `Vof::enable_phase_change`; a step ratio above `1 + sqrt(2)` (`Vof::step`) | the scheme refusal: `Euler`; the count and the `backward` refusals are not downgradable | `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `PIMPLE/nOuterCorrectors` and `ddtSchemes/default` knobs); `vof_tests::{a_ddt_scheme_other_than_euler_is_a_named_error, a_zero_outer_corrector_count_is_a_named_error, a_backward_run_refuses_a_checkpoint_by_name, a_backward_run_refuses_phase_change_by_name, a_backward_outer_loop_dam_break_runs_and_reports_its_passes}`; `vof::tests::{a_ddt_scheme_other_than_euler_or_backward_is_refused_by_name_even_when_unparseable, phase_change_refuses_backward}`; `tests/vof_pimple.rs` (the §20.11 gates) |
 | the JSONC route of `ofgpu-vof` (`src/io/case_vof.rs`, `src/bin/vof.rs`, T20-VOF-09) | every key of §20.12's table marked honoured | the pairs of §20.12's table | every other key of the format, by its JSONC path (§20.12) | as §20.12 marks them, (P) | `io::case_vof::tests::every_vof_json_key_is_honoured_or_refused_by_name` (a pair or a refusal per key); `vof_tests::the_jsonc_<group>_case_writes_what_its_dictionary_twin_writes` (nine groups, byte for byte) |
@@ -2459,7 +2459,7 @@ every run (`alpha`, `U`, `p_rgh`, `phi`, `alphaPhi`, `rhoPhi`, `rho0`), what the
 case has of these: `T`, cells and faces; `phaseChangeModel <name>`, whose first
 four numbers are the mass evaporated, the heat used over `L`, the liquid at the
 start of the first run and that start's time; `superheatLiquid`, `superheatGas`,
-`superheatT` and `massOwed` of §20.16 and, with `layer age`, `layerAge` and `layerBudget` of §20.17; `k`, `epsilon` or `omega`, and `nut
+`superheatT` and `massOwed` of §20.16 and, with `layer age`, `layerAge` and `layerBudget` of §20.17, and with its `renewal breaking` `liquidEnergy`; `k`, `epsilon` or `omega`, and `nut
 <closure>`, cells and faces; and `deltaT`, the step an adaptive run takes next.
 `-restartFrom` puts them back, `nut` after the model has been initialised, and
 finds the interface of §20.16 again from `alpha`'s cells and faces. The resumed
@@ -3783,6 +3783,8 @@ differ.
 | `vof.phaseChange.kinetics` | InterfaceHeat (§20.16): `none` (default), `Tanasawa` or `Schrage` | `InterfaceHeatCoeffs/kinetics` | honoured; anything else refused, `none` under `-permissive` |
 | `vof.phaseChange.layer` | InterfaceHeat (§20.17): `none` (default) or `age` | `InterfaceHeatCoeffs/layer` | honoured; anything else refused, `none` under `-permissive` |
 | `vof.phaseChange.initialAge` | `layer age`: the layer's age at a first start, s, 0 (default) or more | `InterfaceHeatCoeffs/initialAge` | honoured; negative, or given to `none`, refused |
+| `vof.phaseChange.strain` | with `layer` `age` (§20.17): `none` (default) or `resolved` | `InterfaceHeatCoeffs/strain` | honoured; anything else refused, `none` under `-permissive`; refused beside `layer` `none` |
+| `vof.phaseChange.renewal` | with `layer` `age` (§20.17): `breaking` (default) or `none` | `InterfaceHeatCoeffs/renewal` | honoured; anything else refused, the default under `-permissive`; refused beside `layer` `none`; `breaking` stated without gravity, a viscosity of the liquid, or beside `turbulence` is refused, and the default there is `none` |
 | `vof.phaseChange.sigma` | Tanasawa, Schrage: the accommodation coefficient, above 0 and at most 1 | `InterfaceHeatCoeffs/sigma` | honoured; missing, or given to `none`, refused |
 | `vof.phaseChange.molarMass` | Tanasawa, Schrage: kg/mol, at most 1 | `InterfaceHeatCoeffs/molarMass` | honoured; missing, or given to `none`, refused |
 | `vof.phaseChange.pRef` | Schrage: the vapour's pressure, Pa, saturated at `TSat` | `InterfaceHeatCoeffs/pRef` | honoured; missing, or given to the others, refused |
@@ -5130,7 +5132,13 @@ that resolves the layer gets §20.16's distance, and nothing is switched. The
 kernel takes the series, `sum (-1)^n xi^(2n)/((n + 1)! (2 n + 1))` to ten terms,
 below `xi = 1/2`, where the two terms of `G` cancel, and (20.17b) above. A step
 conducts by `tau^(1/2) = (tau_0^(1/2) + tau_1^(1/2))/2`, `tau_0` and `tau_1` the ages at
-its two ends: the exact mean of `tau^(-1/2)` at `b = 0`, from an age of 0 too.
+its two ends: the exact mean of `tau^(-1/2)` at `b = 0`, from an age of 0 too. A
+renewal (below) can reach its balance within a step; without the resolved strain, or
+with a renewal, the mean is therefore integrated wherever `b > 0`: with `y = (2 b tau)^(1/2)`,
+
+```
+int dt/tau^(1/2) = (2/b)^(1/2) atanh((y_1 - y_0)/(1 - y_0 y_1))
+```
 
 **The age of a cell.** It is a field of the cells near the surface; elsewhere a
 cell knows none (the field is below 0). In each step, after the `alpha` solve:
@@ -5167,7 +5175,90 @@ cell knows none (the field is below 0). In each step, after the `alpha` solve:
 
 Every outer pass starts from the age at the step's start.
 
-**`b` from the liquid.** In a cut cell the velocity is the mixture's and carries
+**Which strain.** Two entries say what `b` is made of; both are read with `layer age`
+alone.
+
+| `strain` | `renewal` | `b` |
+|---|---|---|
+| `none` (default) | `breaking` (default) | `b_t` of a surface that breaks, (20.17k); 0 while it does not |
+| `none` | `none` | 0: `tau` is the time since the surface was made |
+| `resolved` | `none` | the strain of the velocity on the cells, (20.17e): this section's law as first landed, to the bit |
+| `resolved` | `breaking` | the sum of the two |
+
+`none` is not the statement that a wave does not strain its surface. It does, and
+gives it back: over a period of an ideal standing wave the mass is 1.001 to 1.015
+times that at rest (G9 below). What the cells' velocity adds to that is error, and
+more of it on finer cells. The same was found in `ofgpu-ultrafast`, with a
+staggered velocity free of divergence, so it is not this one's reading of `b` alone.
+**What is lost is a steady upwelling**, as under a filling jet or in the slow drift
+of a swirling wave: it does thin the layer, and without `resolved` it does not here.
+
+**A surface that breaks.** Eddies smaller than any cell renew it. Lamont and Scott's
+`b_t`, (20.17f), needs an `eps`; it is taken from the energy the whole liquid loses:
+
+```
+eps_tank = <W - dK/dt>,   eps_t = max(0, eps_tank - r_0 w_1 E),   r_0 = 0.03
+b_t      = 0.08 pi (eps_t/nu)^(1/2)                                          (20.17k)
+```
+
+`K` is the liquid's kinetic energy per kg, `W` the power per kg of the frame's forces
+on it, `f = g_eff - W' x r - W x (W x r)` of §20.14 (Coriolis' force does no work),
+`E = 2 <K>`; `< >` a mean with a memory of one natural period `2 pi/w_1`; `w_1 = (g k
+tanh(k h))^(1/2)`, `k = pi/L`, `L` the longest horizontal side of the level surface of the
+liquid as it stood at the first start and `h` its volume over that surface's area. A
+wave that loses less than 3 % of its energy in a radian is one that keeps its shape,
+and its loss is not turbulence under the surface. `r_0` was chosen from published
+measurements, and is `ofgpu-ultrafast`'s (its THEORY.md 9.4, which has them); **it is not
+to be fitted here.** `eps_t` is 0 for the first period, before there is a mean, and while
+`E^(1/2)` is under 1e-3 of `g/w_1`, where the loss is rounding.
+
+*The work is taken after the last corrector of the step*, with the one force the step
+was solved with, that of its end, along the way the liquid went in it:
+
+```
+W dt = (dt sum_f F f . (x_N - x_P) + sum_c f . (D_1 - D_0))/M_0 + dt/2 (P_1/M_1 - P_0/M_0)
+D    = -V alpha (1 - alpha)/2 (n_i w_i^2)/(sum_i (n_i w_i)^2)^(1/2)
+P    = sum alpha V U . f,   M = sum alpha V
+```
+
+`F` is §20.3's limited flux summed over the sub-cycles; in the kernel each cell counts
+the way from its centre to its faces by its own `f`, and the liquid's way ends at a
+boundary face. `D` is what the liquid of a cut cell weighs off the cell's centre: the
+liquid as a slab under the cell's plane, `w` the cell's box, exact for a surface along
+its sides. The step moves the liquid by the velocity it starts with, while the
+momentum equation adds `dt f`, whose work is `dt f . (U_0 + U_1)/2`; the last term is the
+difference. It and `D` cancel over a run. `dK` is between the same two states.
+
+*Two shorter ways do not close, and make gentle waves break.* The power of the cells'
+velocities alone, `dt/2 (P_0/M_0 + P_1/M_1)`, gave 59 % more loss than the wave of G10
+below loses, for in the cells that hold the surface `alpha U` is not what the limited
+flux moves; the nitrogen wave of 5 mm on 25 cells was then taken to break and
+evaporated 26 % too much. Without `D` the same wave, less high than a cell, does not
+lift its liquid at all: its loss swung by 4e-4 W/kg about nothing as the wave grew and
+fell, and it was taken to break again. With both it stays under 1e-4 W/kg and the
+wave does not break.
+
+The seven sums are made in f64 in both builds, on the device, from the fields as they
+are: nothing of the step before is needed, and nothing is read back. `b_t` therefore
+holds for the next step.
+
+The cells' area grows as cells shrink, and Lamont and Scott's coefficient is per area
+of the plan. So the heat is taken from the share
+
+```
+1 - (eps_t/eps_tank) (1 - min(1, A_still/A_cells))                           (20.17l)
+```
+
+of the surface, `A_still` the level surface's area: each link's conductances are
+multiplied by it, its area is not. Without breaking nothing changes. Both phases use
+the one age; the gas's own turbulence is not in it.
+
+`breaking` needs gravity and a viscosity of the liquid. Without them, or beside a
+turbulence closure (below), the default is `none` and the run says so; `breaking`
+stated there is refused. Liquid that spills through an open side takes its energy
+with it: what it had above the mean counts as lost, and so as breaking.
+
+**`b` from the liquid**, with `strain resolved`. In a cut cell the velocity is the mixture's and carries
 the gas's. So `b` is taken from the first cell, from the surface inwards along
 `-n` and at most five cells deep, that has `alpha >= 0.999` with all its neighbours,
 
@@ -5192,7 +5283,11 @@ missing heat and makes none. Conduction alone makes it, so that over any run
 S_1 <= P_1,   P_1 = P_0 + sum A ((tau_0 + dt)^(1/2) - tau_0^(1/2))            (20.17h)
 ```
 
-`P` begins as the first step's `S`. The mesh does not know this: its area is that of
+`P` begins as the first step's `S`. *Without the resolved strain* nothing in the law adds
+to `S` but conduction, which is `P_1 = P_0 + sum A int dt/(2 tau^(1/2))`, over the whole
+area; but the cells' area comes and goes, and new surface takes its neighbours' age
+whole. What is then beyond `P_1` comes off `tau^(1/2)` of the whole surface by one factor,
+at the end of the step. *With it* the mesh knows less than the law: its area is that of
 the cells' planes and `b` is taken one cell or more below them, where a wave is
 already weaker; in the tank below `b` finds about 60 % of the area's change
 before the surface breaks. So in each step the gains of `tau^(1/2)` where `b < 0`,
@@ -5233,7 +5328,8 @@ small eddies as `k_L = 0.4 (a/nu)^(1/2) (nu eps)^(1/4)`. A steady (20.17a) has `
 b_t = 0.08 pi (eps/nu)^(1/2) = 0.2513 (eps/nu)^(1/2)                         (20.17f)
 ```
 
-With a RAS closure it is added to `b`, from the same cell, `nu` the liquid's; `eps`
+With a RAS closure it is added to `b`, from the cell (20.17e) is read in, whichever
+`strain` is chosen, and in place of (20.17k), `nu` the liquid's; `eps`
 is the closure's field at the step's start, or `0.09 k omega`. The crossing faces
 then conduct by the **molecular** `k_i` alone; the phases' own equations keep
 `rho_k cp_k nu_t/Pr_t`. This is not `b_t` calibrated on anything here, and the
@@ -5246,15 +5342,21 @@ W/2`, `W = (sum_i (n_i w_i)^2)^(1/2)` with `w` the cell's box, or in a cut cell 
 to `W` times the phase's fraction. `T` follows by (20.16g). It is done on the host, once.
 
 **Checkpoint and history.** `layerAge` and `P`, `layerBudget`, are kept with §20.6's
-fields and put back, bit for bit; a case with `layer age` refuses a checkpoint
-without them, and one without the key passes them by. `tankHistory.csv` has one more column,
+fields and put back, bit for bit; with `renewal breaking` so is `liquidEnergy`, ten
+numbers: the two means, the time they run over, all that was lost, how long the
+surface broke, `eps_t`, `b_t`, the share, `w_1` and `A_still`. A case with `layer age`
+refuses a checkpoint without what it reads, and one without the key passes them by. `tankHistory.csv` has one more column,
 
 ```
 meanLayerAge = (sum A/sum A tau^(-1/2))^2,   s                               (20.17g)
 ```
 
 over the crossing faces' projected areas: the age whose flux is the surface's
-mean. It is empty before the first step.
+mean. It is empty before the first step. With `renewal breaking` three more follow,
+under `ofgpu-ultrafast`'s names: `energyLoss`, `eps_tank`, and `breakingLoss`, `eps_t`, W/kg,
+and `renewalVelocity = q/(rho_1 cp_1 dT A_still)`, m/s, `q` the liquid's heat and `dT` its mean
+superheat. They come with the transfer a row makes anyway. The end of a run says
+whether the surface broke and for how long.
 
 **Tests** (`tests/vof_interface_layer.rs`). G1 asserts under f64; the rest print,
 and print MISSED where they miss.
@@ -5268,8 +5370,10 @@ and print MISSED where they miss.
 | `g4_a_half_space_on_cells_of_the_layers_size` | both, `#[ignore]` | the same on 2 and 1 mm |
 | `g5_a_tank_on_two_coarse_meshes`; `g5_a_tank_on_three_meshes` | both; f64, `#[ignore]` | §20.16's E6 tank |
 | `g6_what_blowing_does_to_the_law`, `g7_the_flux_under_a_uniform_dissipation` | both | E1 and E2, no bar; (20.17f) |
-| `g8_strain_makes_no_missing_heat` | both | a tank driven until its surface breaks: `S` against (20.17h), with the test's own areas; asserted |
+| `g8_strain_makes_no_missing_heat` | both | a tank driven until its surface breaks: `S` against (20.17h), with the test's own areas; asserted, with the strain resolved and by default |
 | `g9_a_wave_that_does_not_break` | f64, `#[ignore]` | waves of 5 and 20 mm for 20 periods against an ideal wave's strain; G5 prints the same row |
+| `g10_the_energy_a_wave_loses` | both | a free wave of 5 mm in a smooth tank, damped by its viscosity: (20.17k)'s loss over four periods against the energy its height and velocity have lost; a level liquid; neither breaks |
+| `the_first_mode_of_a_liquid_at_rest` | both | `w_1` and `A_still` of a box, whichever way is up |
 | `vof_tests::a_resumed_run_is_the_straight_one`, `a_checkpoint_of_another_run_is_refused_by_name` | both | the age in a checkpoint, laminar and with kOmegaSST |
 
 **Measured** (2026-12-25, f64 / single). Rows that miss are marked.
@@ -5293,55 +5397,60 @@ and print MISSED where they miss.
 | G2 | the same, `3 sin(w t)` | 2.2; 19 % | the same | 3 %, age **MISSED** |
 | G3 | one age, or a younger stripe's range, four Courant numbers | 3.2e-15 | 2.7e-7 | 1e-12 / 1e-6 |
 | G8 | `S/P - 1` at its largest after 1 s; at the end, 3 s | 2.5 %; below 0 | 2.5 %; below 0 | 5 % |
-| G7 | flux under `eps` uniform, W/m2, of 1857.6 by hand | 1841.2 (0.88 %) | 1844.0 (0.73 %) | 2 % |
+| G7 | flux under `eps` uniform, W/m2, of 1857.6 by hand | 1841.0 (0.90 %) | 1843.7 (0.75 %) | 2 % |
+| G8 | by default: `S/P - 1` at its largest after 1 s | below 0 | below 0 | 10 % |
+| G1 | by default: the age, its mean over the step, the budget, the share | 2.3e-16 | 2.9e-7 | 1e-12 / 1e-5 |
+| G1 | where a cell's liquid is; the loss and `b_t` | 2.8e-17; 1.1e-13 | 1.3e-8; 7.0e-14 | the same |
+| G10 | wave of 5 mm, 6.127e-4 to 3.998e-4 J/kg: the loss by the sums, 2.021e-4 | 5.05 % **MISSED** | 2.181e-4, 2.4 % | 5 % |
+| G10 | a level liquid's loss, of `g` times its depth | 8.1e-10 | 6.4e-8 **MISSED** | 1e-9 |
 
 G4, of the half space, and in brackets without the key; f64 / single where both ran.
 "Carried" is 10 mm across the cells:
 
 | cells | at rest | carried, compression | carried, THINC | bar |
 |---|---|---|---|---|
-| 20 mm | 1.009 / 1.010 (0.043) | 1.010 / 1.011 (0.055) | 1.023 / 1.023 (0.056) | 3 % |
-| 10 mm | 1.007 / 1.007 (0.080) | 1.025 / 1.026 (0.092) | 1.010 / 1.010 (0.092) | 3 % |
-| 5 mm | 1.001 / 1.001 (0.143) | 1.019 / 1.020 (0.181) | 1.010 / 1.011 (0.180) | 3 % |
-| 2 mm | 1.000 (0.582) | 1.011 (0.466) | 1.011 (0.476) | 13 % |
-| 1 mm | 0.998 (0.590) | 1.028 (0.766) | 1.023 (0.778) | 13 % |
-| 5 s old, 20 mm | 0.975 / 0.976 | 0.977 / 0.981 | 1.002 / 1.002 | 3 % |
-| 5 s old, 10 mm | 0.994 / 0.995 | 1.054 / 1.056 **MISSED** | 1.012 / 1.012 | 3 % |
-| 5 s old, 5 mm | 1.012 / 1.012 | 1.030 / 1.031 **MISSED** | 1.021 / 1.022 | 3 % |
-| 5 s old, 2 mm | 0.982 / 0.982 | 1.042 / 1.042 **MISSED** | 1.050 / 1.050 **MISSED** | 3 % |
+| 20 mm | 1.009 / 1.010 (0.043) | 1.006 / 1.008 (0.055) | 1.007 / 1.007 (0.056) | 3 % |
+| 10 mm | 1.007 / 1.007 (0.080) | 1.007 / 1.008 (0.092) | 1.008 / 1.009 (0.092) | 3 % |
+| 5 mm | 1.001 / 1.001 (0.143) | 1.007 / 1.007 (0.181) | 1.010 / 1.010 (0.180) | 3 % |
+| 2 mm | 1.000 (0.582) | 1.003 (0.466) | 1.009 (0.476) | 13 % |
+| 1 mm | 0.996 (0.590) | 1.014 (0.766) | 1.022 (0.778) | 13 % |
+| 5 s old, 20 mm | 0.975 / 0.976 | 0.969 **MISSED** / 0.974 | 0.971 / 0.971 | 3 % |
+| 5 s old, 10 mm | 0.994 / 0.995 | 0.990 / 0.992 | 0.996 / 0.996 | 3 % |
+| 5 s old, 5 mm | 1.012 / 1.012 | 1.005 / 1.006 | 1.014 / 1.015 | 3 % |
+| 5 s old, 2 mm | 0.982 / 0.982 | 1.028 / 1.029 | 1.045 / 1.046 **MISSED** | 3 % |
 
-Without (20.17j) the 1 mm rows carried gave 1.121 and 1.129, those 5 s old on 2 mm
-1.209 and 1.234. At rest it takes up to 0.5 % from the rows on 20 to 5 mm and 2.3 % at 1 mm.
-
-The column 5 s old started from an age of 0 in its place evaporates 2.90 times
-as much.
+With `strain resolved` the carried rows of compression are 1.010, 1.025, 1.019, 1.011,
+1.028 and, 5 s old, 0.977, 1.054, 1.030 and 1.042: the 5.4 % on 10 mm was the strain read
+from a column that is only carried. The column 5 s old started from an age of 0 in its
+place evaporates 2.90 times as much.
 
 **What the misses are.** *G2.* On the plane as the test states it `b` is within 1.2 %
 on every row. What grows is the plane's own shape: transported obliquely through
 the mesh for 400 steps, `alpha` no longer has the plane's normal, and `b` turns with
 twice that angle. Under `3 sin(w t)` the age multiplies an error of `b` by
 `e^(-2 int b dt)`, 6.8 here over the half period in which `b < 0`. THINC in 2-D loses the plane altogether where the strain
-reverses. *G4.* A gas layer of 5 mm carried
-across the cells is spread by the convection; until (20.17j) the rows from 5 s old
-were up to 23 % off. What is left on the compression's row of 10 mm is not explained.
+reverses. G2 and G3 are of `strain resolved`. *G4.* A gas layer of 5 mm carried
+across the cells is spread by the convection. *G10* misses by 5.05 of 5 %: the slab of
+`D` is exact along the cells' sides only, and the wave's own energy is read from the
+first mode of its height and the cells' velocities. In `single` a level liquid loses 6.2e-8
+J/kg in the 2.1 s by rounding, 1e-4 of that wave's energy.
 
 **G5: at rest and at resonance.** §20.16's E6, nitrogen 2 K above `T_sat` in 0.2 m,
 five natural periods, f64, kg per 0.01 m of depth; the half space gives 1.805e-5:
 
-| cells | at rest, of the half space | at resonance, kg | resonance over rest | an ideal wave's | `b`, 1/s | age at the end, s |
+| cells | at rest, of the half space | at resonance, kg | resonance over rest | an ideal wave's | off it | with `strain resolved` |
 |---|---|---|---|---|---|---|
-| 25 x 20 | 1.015 | 1.870e-5 | 1.021 | 1.023 | 1.40 (1.64) | 2.53 |
-| 50 x 40 | 1.000 | 1.857e-5 | 1.029 | 1.026 | 1.73 (1.72) | 2.32 |
-| 100 x 80 | 1.000 | 1.886e-5 | 1.045 | 1.027 | 2.00 (1.75) | 1.83 |
+| 25 x 20 | 1.015 | 1.982e-5 | 1.082 | 1.023 | 5.7 % **MISSED** | 1.021 |
+| 50 x 40 | 1.000 | 1.832e-5 | 1.015 | 1.026 | 1.0 % | 1.029 |
+| 100 x 80 | 1.000 | 1.828e-5 | 1.013 | 1.027 | 1.4 % | 1.045 |
 
-At rest the bar is 3 %. At resonance the two coarser are 0.8 and 1.5 % from the
-finest, of 10 %; without (20.17j) the three gave 1.035, 1.062 and 1.115 over rest. In
-single the two coarser meshes give 1.002 and 1.007 at rest and 1.858e-5 and 1.868e-5
-at resonance.
-
-`b` is the root mean square over the surface and the run; beside it that of the
-first mode's own, `k A' cos(k x)` with `A` from the centroid. Without the key the two
-finer meshes gave 0.21 and 0.41 of the half space at rest.
+At rest the bar is 3 %, off the ideal wave 5 %; between meshes the two coarser are 8.4 and
+0.2 % from the finest, of 10 %. **The miss is a wave taken to break that does not**: 27.5 mm
+high on cells of 8 mm it loses, by the scheme's own damping, 3.35 % of its energy in a
+radian, over the 3 of `r_0`, and its surface is renewed for 0.22 s of the five periods. On 50 and 100
+cells it loses 2.3 and 1.9 % and is not. `r_0` is not moved for it: look at `energyLoss`
+beside `breakingLoss` before believing that a wave broke on a coarse mesh. In single the
+two coarser meshes give 1.002 and 1.007 of the half space at rest and 1.091 (6.7 % off, **MISSED**) and 1.014 (1.2 %) over that at resonance.
 
 **G9: a wave that does not break.** An ideal standing wave strains its layer to and
 fro and gives it back. A piece of surface stretched by `s` since the start has, by
@@ -5349,51 +5458,54 @@ fro and gives it back. A piece of surface stretched by `s` since the start has, 
 the wave that the run makes, and the mass over that at rest follows. The bar is 5 %
 off it, for G5 too. 0.12 m deep, 0.8 of the
 first mode's frequency, 20 periods, f64. Runs of `ofgpu-vof` with a ramp of
-two periods, measured once; beside them the law without (20.17j), and this one with
-`b = 0`:
+two periods, measured once; beside them `strain resolved, renewal none`:
 
-| liquid, wave, cells | ideal | this law | without (20.17j) | this, `b = 0` |
+| liquid, wave, cells | ideal | this law | off it | with `strain resolved` |
 |---|---|---|---|---|
-| nitrogen, 5 mm, 25 | 1.001 | 1.003 | 1.049 | |
-| nitrogen, 5 mm, 50 | 1.001 | 0.996 | 1.104 **MISSED** | 0.988 |
-| nitrogen, 20 mm, 25 | 1.012 | 1.026 | 1.082 **MISSED** | 0.998 |
-| nitrogen, 20 mm, 50 | 1.013 | 1.071 **MISSED** | 1.206 **MISSED** | 1.002 |
-| nitrogen, 20 mm, 100 | 1.013 | 1.246 **MISSED** | not run | 1.006 |
-| hydrogen, 22 mm, 50 | 1.015 | 1.091 **MISSED** | not run | 1.000 |
-| carbon dioxide, 21 mm, 50 | 1.014 | 1.081 **MISSED** | not run | 1.001 |
+| nitrogen, 5 mm, 25 | 1.001 | 0.993 | -0.8 % | 1.003 |
+| nitrogen, 5 mm, 50 | 1.001 | 0.989 | -1.2 % | 0.996 |
+| nitrogen, 5 mm, 100 | 1.001 | 0.989 | -1.1 % | not run |
+| nitrogen, 20 mm, 25 | 1.012 | 1.007 | -0.5 % | 1.026 |
+| nitrogen, 20 mm, 50 | 1.013 | 1.012 | -0.1 % | 1.071 **MISSED** |
+| nitrogen, 20 mm, 100 | 1.013 | 1.017 | +0.4 % | 1.246 **MISSED** |
+| hydrogen, 22 mm, 50 | 1.015 | 1.011 | -0.4 % | 1.091 **MISSED** |
+| carbon dioxide, 21 mm, 50 | 1.014 | 1.012 | -0.2 % | 1.081 **MISSED** |
 
-`g9`, without the ramp: 4.3 mm, 1.052 (**MISSED**, 5.2 %) on 25 and 1.047 on 50
-cells of an ideal 1.001; 17 mm, 1.012 and 1.022 of 1.008 and 1.009.
+None of them breaks. `g9`, without the ramp: 4.3 mm, 0.994 on 25 and 0.999 on 50 cells of
+an ideal 1.001; 17 mm, 1.002 on 25 and 1.003 on 50 of 1.008 and 1.009.
 
-**Where the excess was, and what is left.** Followed step by step on the 20 mm wave,
-50 cells, before (20.17j): the surface cells' `th` was 1.22 times `th_inf G` in the
-mean over the area, which made 13 of the 21 % too much; the ages made 7. (20.17j)
-takes the first part away: with `b = 0` every wave is 0.7 to 1.5 % under the ideal
-one, on 100 cells too. **What is left is `b`'s alone, and it grows as the cells
-shrink**: 3, 7 and 24 % of the mass on 25, 50 and 100 cells of the 20 mm wave,
-whose surface is then 10.9, 8.2 and 4.4 s old by (20.17g) after 10.4 s. An ideal
-wave gives back what it strains; `b` as read here does not, and the finer mesh reads
-more of it (G5: 1.40, 1.73, 2.00 1/s). Do not refine a gentle wave to better its
-mass. What would mend it is a stretch taken from the surface itself, or one that
-cancels over a wave, in place of a cell's `n . grad u . n`; neither is tried.
+**Why the strain is out.** The part of it above that is error grows as the cells shrink: 3, 7
+and 24 % of the mass on 25, 50 and 100 cells of the 20 mm wave. An ideal wave gives
+back what it strains; `b` as (20.17e) reads it does not, and the finer mesh reads more of
+it (1.40, 1.73, 2.00 1/s in G5). With `strain resolved`, do not refine a gentle wave to
+better its mass.
 
-**A tank that breaks its surface.** Nitrogen 2 K above `T_sat`, 0.4 m deep, 1.2 x
-1.2 x 0.8 m with an open top, swayed 0.03 m in 1.1 s and rolled 4 degrees in 1.403 s; `S/P` with the cells' areas
-and ages at every step, at its largest after the first second and at the end:
+**A tank that breaks its surface.** Nitrogen 2 K above `T_sat` in 1.2 x 0.8 x 0.8 m, half
+full, the top open, swayed 30 mm in 1.1 s across and rolled 4 degrees in 1.403 s, f64. Beside
+it the same case by `ofgpu-ultrafast`, which states the same three rules on a height or a
+fraction of its own; mass over that of a half space at rest, 1.507e-2 kg at 8 s:
 
-| cells | law | largest | end | age, s | kg |
-|---|---|---|---|---|---|
-| 24 x 24 x 16 | before | 2.8e3 | 2.7e3 | 1.0e3 | 1.22e-2 |
-| 24 x 24 x 16 | without (20.17j) | 1.016 | 0.61 | 3.0 | 2.36e-2 |
-| 24 x 24 x 16 | this | 1.016 | 0.63 | 3.4 | 2.33e-2 |
-| 48 x 48 x 32 | without (20.17j) | 1.003 | 0.41 | 1.6 | 3.29e-2 |
-| 48 x 48 x 32 | this | 1.003 | 0.45 | 1.5 | 3.21e-2 |
-| 24 x 24 x 16 | `b = 0`, without (20.17j) | 1.40 | 1.14 | 7.7 | 1.87e-2 |
+| t, s | 24 cells | 48 cells | `ofgpu-ultrafast`, 24 | 48 |
+|---|---|---|---|---|
+| 1 | 1.00 | 1.00 | 1.00 | 1.01 |
+| 2 | 1.02 | 1.02 | 1.01 | 1.02 |
+| 3 | 1.06 | 1.07 | 1.04 | 1.05 |
+| 4 | 1.09 | 1.11 | 2.03 | 1.09 |
+| 5 | 3.92 | 4.12 | 5.50 | 4.44 |
+| 6 | 7.05 | 7.26 | 8.68 | 7.58 |
+| 8 | 12.52 | 12.94 | 14.39 | 13.35 |
 
-Before, the walls' shear had made cells beside them tens of thousands of seconds
-old within 3.5 s, and means of `tau`, not of its root, handed that age on. **The mass
-is not converged**, 1.4 times as much on half the cell, and nothing here says which is
-right: at rest it is 1.51e-2.
+At 8 s the two solvers are 13 and 3 % apart and the two meshes 3 %, of 25 %. **At 4 s, 24
+cells, they are 46 % apart, MISSED**: the surface begins to break at that moment, and one
+solver sees it some tenths of a second before the other; at 5 s it is 29 %, **MISSED** too. `S/P` after the
+first second is 1.000 at its largest on both meshes, of 1.10. The liquid that spills, 26 %
+of it here and 21 to 23 % there, counts as lost energy. That two solvers agree says that they state one
+law, **not that a tank boils off so much**: with `strain
+resolved, renewal none` the same tank 1.2 m high, which spills nothing, gave 1.5 and 2.1 times the
+rest on 24 and 48 cells, and gives 16.4 by default on 24.
+
+Hydrogen in 1.18 x 1.18 m, 0.60 deep, swayed 38.1 mm, 24 cells, 24 s: 2.551e-2 kg
+against 2.672e-2 there, 4.6 % apart; it breaks for 0.36 s of the 24 and for 0.25 s there.
 
 **With kOmegaSST.** §20.6's R6, the same tank on 50 x 40 cells for one period:
 
@@ -5406,6 +5518,18 @@ A half space at rest gives 8.07e-6 in that time. By the cells the closure's
 conductivity decided the rate, 7.5 times the laminar one; by its age the closure
 adds 1.4 %.
 
+**In a longer run the closure renews a gentle wave.** Nitrogen on 25 cells, twenty periods, as
+in G9, started from `k = 1e-6`, `omega = 1`; mass over the laminar half space's:
+
+| wave | laminar | kOmegaSST |
+|---|---|---|
+| none | 1.00 | 1.20 |
+| 5 mm | 0.99 | 2.94 |
+| 20 mm | 1.01 | 6.82 |
+
+The model makes `k` of the wave's strain, which has no turbulence in it, and (20.17f) takes
+its `eps` at its word. **A gentle wave is to be run without a closure**; there is no bar.
+
 **What the law leaves out** (G6).
 
 - *Blowing.* What evaporates crosses the layer. Of a similarity solution at rest the
@@ -5413,12 +5537,14 @@ adds 1.4 %.
   `Ja = cp_i dT/L`: +1.3 % for liquid nitrogen 2 K above `T_sat`, and **-25 % for its
   gas 100 K above**, where the law's rate is too large. Neither is corrected. E1 and
   E2 resolve their layers and do not feel the law.
-- *A surface that breaks up.* (20.17a) makes a new surface at every tear, and what
-  tears is what the mesh carries; the missing heat of surface that closes on itself is
-  lost. (20.17h) bounds `S` from above and not from below, so that `S/P` falls once
-  the surface breaks and the mass grows with the mesh, as in the table above.
+- *A steady upwelling*: filling from below, a swirling wave's drift. It thins the
+  layer, and by default the law has no strain to see it with; the rate is then too low.
+- *Where a surface breaks.* (20.17k) is one number for the whole liquid, from its first
+  natural mode: a crest that breaks in one corner renews the surface everywhere, and a
+  liquid whose motion is of another mode, or that spills, is measured by the wrong one.
+  Losses at the walls and the scheme's own damping count as breaking above 3 % a radian.
 - *A wall's contact line*, where the layer is not one of a strained plane.
-- *`b` on a staircase*: one cell or more under the surface, so waves shorter than a
+- *`b` on a staircase*, with `strain resolved`: one cell or more under the surface, so waves shorter than a
   few cells strain it by less than they do.
 - *Layers thicker than the cell's depth*, and heat that reaches the layer from
   elsewhere: the law knows one age and one far temperature.
@@ -5428,9 +5554,13 @@ f64, RTX 5070 Ti, the best of five: 82.8 ms a step without the key, 82.8 for the
 program before this section and 83.4 with it without (20.17j), whose pressure solves
 differ. (20.17i) and (20.17j) add 1.7 %, 83.9 to 85.3 ms, the best of eleven by turns
 on a card in use by others, where one run differs from the next by more than that.
-No transfer is added to a step.
+The defaults of this section against `strain
+resolved` alone as first landed: 93.5 and 93.25 ms, the best of five by turns, and 83.9 and 83.7 in
+another round, 0.3 % **more**, with one pressure iteration more in 140: the walks into the
+liquid are saved, and the sums of (20.17k) cost as much. No transfer is added to a step.
 
-**Not claimed.** A boil-off rate of any tank. The rate under a closure: `b_t` is
+**Not claimed.** A boil-off rate of any tank, and least of one that breaks: `r_0`,
+0.4 of Lamont and Scott and the share (20.17l) are taken over, not measured here. The rate under a closure: `b_t` is
 Lamont and Scott's, for the `eps` of a closure that does not know the surface.
 
 ---

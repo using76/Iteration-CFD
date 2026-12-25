@@ -138,7 +138,7 @@ use ofgpu::timescheme::DdtScheme;
 use ofgpu::turbulence::FlowState;
 use ofgpu::vof::{phase_names, PhaseChangeModel, Vof, VofControls, VofProperties, VofRas, VofThermal};
 use ofgpu::vof_interface_gravity::InterfaceGravity;
-use ofgpu::vof_interface_layer::{Dissipation, SurfaceLayer};
+use ofgpu::vof_interface_layer::{Dissipation, Energy, Renewal, SurfaceLayer};
 use ofgpu::vof_thinc::{ThincControls, ThincGeometry};
 use ofgpu::types::to_dvec3;
 use ofgpu::{Error, Gpu, GpuMesh, GpuScalarField, HostMesh, Result, Scalar, Vec3};
@@ -808,10 +808,18 @@ fn run(o: &Options) -> Result<()> {
     // without `phaseChangeModel`, which then takes exactly the path it always
     // took. Refused beside a start-time `T`; SPEC-LIT 20.9, 20.16: the thermal
     // models through the same hook need it instead.
-    let phase_change = match &source {
+    let mut phase_change = match &source {
         CaseSource::Dictionary => PhaseChangeModel::from_case(case, &props)?,
         CaseSource::Json { lowered: l, .. } => case_vof::vof_phase_change(l)?,
     };
+    // SPEC-LIT 20.17: whether a surface that breaks is renewed here.
+    if let Some(PhaseChangeModel::InterfaceHeat { layer, .. }) = phase_change.as_mut() {
+        let (settled, note) = layer.settled(&props, ras.is_some())?;
+        *layer = settled;
+        if let Some(note) = note {
+            println!("{note}");
+        }
+    }
     if let Some(pc) = &phase_change {
         let name = pc.name();
         // SPEC-LIT 20.11 (D9, B8): the BDF2 mass flux carries no source term.
@@ -1081,10 +1089,14 @@ fn run(o: &Options) -> Result<()> {
                 Some(_) => Some((
                     from_restart_scalars(&find_restart_field(rd, LAYER_AGE)?.internal),
                     find_restart_field(rd, LAYER_BUDGET)?.internal[0],
+                    match vof.liquid_energy(&gpu)? {
+                        Some(_) => Some(Energy::of(&restart_values(find_restart_field(rd, LIQUID_ENERGY)?))),
+                        None => None,
+                    },
                 )),
                 None => None,
             };
-            let age = age.as_ref().map(|(age, budget)| (&age[..], *budget));
+            let age = age.as_ref().map(|(age, budget, energy)| (&age[..], *budget, *energy));
             vof.restore_heat_state(&gpu, [&liquid?, &gas?, &written?, &owed?], [evaporated, used], age)?;
         }
     }
@@ -1228,7 +1240,8 @@ fn run(o: &Options) -> Result<()> {
         let resume = restart_data.is_some().then_some(t);
         let heat = vof.superheat().map(|_| (liquid0, f64::from(t), evaporated0));
         let aged = vof.layer_age().is_some();
-        let mut h = TankHistory::open(out, resume, vof.phase_change_is_on(), heat, aged)?;
+        let energy = vof.liquid_energy(&gpu)?.is_some();
+        let mut h = TankHistory::open(out, resume, vof.phase_change_is_on(), heat, [aged, energy])?;
         h.row(&gpu, &mut vof, motion.as_ref(), t)?;
         Some(h)
     } else {
@@ -1428,6 +1441,20 @@ fn run(o: &Options) -> Result<()> {
         let liquid = a.iter().zip(th.iter().flatten()).take(hm.n_cells).filter(|(a, _)| **a >= 0.5);
         let most = liquid.map(|(_, th)| f64::from(*th)).fold(f64::NEG_INFINITY, f64::max);
         println!("largest T - TSat in a cell of liquid: {} K", g(most));
+        if let Some(e) = k.energy {
+            if e.broke > 0.0 {
+                println!(
+                    "the surface broke, for {} s of {}; at the end the liquid loses {} W/kg, {} of it by breaking \
+                     (SPEC-LIT 20.17)",
+                    g(e.broke),
+                    g(e.time),
+                    sci(e.loss, 2),
+                    sci(e.breaking, 2)
+                );
+            } else {
+                println!("the surface did not break (SPEC-LIT 20.17)");
+            }
+        }
         if let Some(share) = vof.layer_unseen_share(&gpu)? {
             println!(
                 "surface with no liquid near enough to give its strain, taken as 0: {} % (SPEC-LIT 20.17)",
@@ -1461,8 +1488,8 @@ struct TankHistory {
     /// SPEC-LIT 20.16's columns: the liquid at the start, kg, and the time
     /// and the evaporated mass of the row before.
     heat: Option<(f64, f64, f64)>,
-    /// SPEC-LIT 20.17's column.
-    aged: bool,
+    /// SPEC-LIT 20.17's columns: the age's, and those of the liquid's energy.
+    aged: [bool; 2],
 }
 
 impl TankHistory {
@@ -1473,7 +1500,7 @@ impl TankHistory {
         resume_at: Option<Scalar>,
         phase_change: bool,
         heat: Option<(f64, f64, f64)>,
-        aged: bool,
+        aged: [bool; 2],
     ) -> Result<Self> {
         let path = out.join("tankHistory.csv");
         let io = |source| Error::Io { path: path.display().to_string(), source };
@@ -1484,8 +1511,11 @@ impl TankHistory {
         if heat.is_some() {
             header.push_str(",evaporatedMass,liquidHeat,vapourHeat,interfaceAreaLinks,meanHTC,borPerDay");
         }
-        if aged {
+        if aged[0] {
             header.push_str(",meanLayerAge");
+        }
+        if aged[1] {
+            header.push_str(",energyLoss,breakingLoss,renewalVelocity");
         }
         let mut text = format!("{header}\n");
         let mut skip_first = false;
@@ -1547,9 +1577,17 @@ impl TankHistory {
                 k.area,
                 100.0 * 86400.0 * rate / liquid0
             ));
-            if self.aged {
+            if self.aged[0] {
                 line.push(',');
                 line.push_str(&k.mean_age.map_or(String::new(), |a| format!("{a:e}")));
+            }
+            if let Some(e) = k.energy {
+                line.push_str(&format!(",{:e},{:e},", e.loss, e.breaking));
+                // The heat over the level surface, m/s.
+                if k.mean_superheat.abs() >= 1e-6 && e.level > 0.0 {
+                    let rc = vof.liquid_heat_capacity().unwrap_or(1.0);
+                    line.push_str(&format!("{:e}", k.liquid_heat / (rc * e.level * k.mean_superheat)));
+                }
             }
             self.heat = Some((liquid0, t, k.evaporated_mass));
         }
@@ -1567,6 +1605,8 @@ const HEAT_FIELDS: [&str; 4] = ["superheatLiquid", "superheatGas", "superheatT",
 const LAYER_AGE: &str = "layerAge";
 /// [`Vof::layer_budget`] beside it.
 const LAYER_BUDGET: &str = "layerBudget";
+/// [`Vof::liquid_energy`], with `renewal breaking` alone.
+const LIQUID_ENERGY: &str = "liquidEnergy";
 
 /// A checkpoint of a run with a phase change model has a field of this name
 /// and the model's, holding [`Ledger`]; one of a turbulent run names its
@@ -1602,6 +1642,12 @@ fn restart_numbers(name: String, values: &[f64], hm: &HostMesh) -> RestartField 
     RestartField { name, kind: FieldKind::CellScalar, internal, boundary }
 }
 
+/// The first `N` of [`restart_numbers`].
+fn restart_values<const N: usize>(f: &RestartField) -> [f64; N] {
+    let mut all = f.internal.iter().chain(&f.boundary);
+    std::array::from_fn(|_| all.next().copied().unwrap_or(0.0))
+}
+
 /// What this case would read from a checkpoint and does not find there, or
 /// finds written by another model, refused by name before the first step.
 fn refuse_foreign_checkpoint(
@@ -1630,8 +1676,9 @@ fn refuse_foreign_checkpoint(
     needs.extend(pc.map(|name| format!("{PHASE_CHANGE_TAG}{name}")));
     if let Some(PhaseChangeModel::InterfaceHeat { layer, .. }) = phase_change {
         needs.extend(HEAT_FIELDS.map(String::from));
-        if matches!(layer, SurfaceLayer::Age { .. }) {
+        if let SurfaceLayer::Age { renewal, .. } = layer {
             needs.extend([LAYER_AGE, LAYER_BUDGET].map(String::from));
+            needs.extend((*renewal == Some(Renewal::Breaking)).then(|| LIQUID_ENERGY.to_string()));
         }
     }
     if let (Some(r), Some(model)) = (ras, model) {
@@ -1718,6 +1765,9 @@ fn write_restart_checkpoint(
         data.fields.push(restart_scalar(LAYER_AGE, &gpu.download(age)?, &no_faces));
         let budget = vof.layer_budget(gpu)?.expect("an age has a budget");
         data.fields.push(restart_numbers(LAYER_BUDGET.to_string(), &[budget], hm));
+        if let Some(e) = vof.liquid_energy(gpu)? {
+            data.fields.push(restart_numbers(LIQUID_ENERGY.to_string(), &e.numbers(), hm));
+        }
     }
     if let Some((model, selected)) = more.turb {
         for (name, f) in model.output_fields() {
@@ -3233,6 +3283,7 @@ mod vof_tests {
             ("ihS3", schrage("0.5", "0.02", "2e5")),
             ("ihG", interface_heat("    layer age;\n")),
             ("ihG1", interface_heat("    layer age;\n    initialAge 5;\n")),
+            ("ihG2", interface_heat("    layer age;\n    initialAge 5;\n    strain resolved;\n")),
         ];
         let mut seen = vec![("plain", fields(&plain))];
         for (tag, block) in &runs {
@@ -3245,6 +3296,10 @@ mod vof_tests {
         // `none` spelt out is the default.
         assert_eq!(fields(&ran("ihN", &interface_heat("    kinetics none;\n"))), seen[1].1, "kinetics none");
         assert_eq!(fields(&ran("ihN1", &interface_heat("    layer none;\n"))), seen[1].1, "layer none");
+        // SPEC-LIT 20.17: no surface breaks before a natural period is over;
+        // tests/vof_interface_layer.rs has one that does.
+        let quiet = ran("ihN2", &interface_heat("    layer age;\n    strain none;\n    renewal none;\n"));
+        assert_eq!(fields(&quiet), seen.iter().find(|(n, _)| *n == "ihG").expect("ran").1, "strain none, renewal none");
 
         let table = |c: &Path| -> (Vec<String>, Vec<Vec<Option<f64>>>) {
             let text = std::fs::read_to_string(c.join("tankHistory.csv")).expect("tankHistory.csv");
@@ -3256,13 +3311,17 @@ mod vof_tests {
         assert_eq!(head.last().map(String::as_str), Some("interfaceArea"), "a run without the model has its columns");
         let (head, rows) = table(&ran("ihH", &interface_heat("")));
         assert_eq!(head[15..], ["liquidMassRate", "evaporatedMass", "liquidHeat", "vapourHeat", "interfaceAreaLinks", "meanHTC", "borPerDay"]);
-        // SPEC-LIT 20.17's column, and only with its key.
+        // SPEC-LIT 20.17's columns, and only with their keys.
+        let (still, _) = table(&quiet);
+        assert_eq!(still[..still.len() - 1], head[..]);
+        assert_eq!(still.last().map(String::as_str), Some("meanLayerAge"));
         let (aged, ages) = table(&ran("ihH1", &interface_heat("    layer age;\n    initialAge 5;\n")));
-        assert_eq!(aged[..aged.len() - 1], head[..]);
-        assert_eq!(aged.last().map(String::as_str), Some("meanLayerAge"));
-        assert_eq!(ages[0].last(), Some(&None), "no step has found a surface yet");
+        assert_eq!(aged[..head.len()], head[..]);
+        assert_eq!(aged[head.len()..], ["meanLayerAge", "energyLoss", "breakingLoss", "renewalVelocity"]);
+        assert_eq!(ages[0][head.len()..head.len() + 3], [None, Some(0.0), Some(0.0)], "no step has found a surface yet");
+        assert!(ages[1..].iter().any(|r| r[head.len() + 1] != Some(0.0)), "no loss is weighed");
         for r in &ages[1..] {
-            let age = r.last().copied().flatten().expect("an age");
+            let age = r[head.len()].expect("an age");
             assert!(age > 0.0 && age < 6.0, "meanLayerAge {age}");
         }
         let at = |r: &Vec<Option<f64>>, k: &str| r[head.iter().position(|h| h == k).expect("a column")];
@@ -3309,6 +3368,13 @@ mod vof_tests {
         check("i", &with("ihRi", "    sigma 0.5;\n"), &[], &["InterfaceHeatCoeffs/sigma", "does not read"]);
         check("o", &with("ihRo", "    layer thin;\n"), &[], &["layer", "thin", "age"]);
         check("p", &with("ihRp", "    initialAge 5;\n"), &[], &["InterfaceHeatCoeffs/initialAge", "20.17"]);
+        check("s", &with("ihRs", "    strain resolved;\n"), &[], &["InterfaceHeatCoeffs/strain", "20.17"]);
+        check("t", &with("ihRt", "    layer age;\n    renewal waves;\n"), &[], &["InterfaceHeatCoeffs/renewal", "breaking"]);
+        let closed = ras_dam_break("ihRu", "kOmegaSST");
+        bound(&closed, "omega");
+        add_energy(&closed);
+        append_block(&closed, &interface_heat("    layer age;\n    renewal breaking;\n"));
+        check("u", &closed, &[], &["InterfaceHeatCoeffs/renewal", "closure", "20.17"]);
         check("q", &with("ihRq", "    layer age;\n    initialAge -1;\n"), &[], &["InterfaceHeatCoeffs/initialAge"]);
         let ras = ras_dam_break("ihRj", "kEpsilon");
         add_energy(&ras);
@@ -4404,6 +4470,11 @@ mod vof_tests {
             ("InterfaceHeat, kOmegaSST, motion, THINC", full, vec![]),
             ("InterfaceHeat by its age", boiling_dam_break(&t("Ag"), &interface_heat("    layer age;\n    initialAge 5;\n")), vec![]),
             (
+                "InterfaceHeat by its age, strain resolved, renewal none",
+                boiling_dam_break(&t("Ar"), &interface_heat("    layer age;\n    strain resolved;\n    renewal none;\n")),
+                vec![],
+            ),
+            (
                 "InterfaceHeat by its age, kOmegaSST",
                 turbulent("As", "kOmegaSST", true, &interface_heat("    layer age;\n    initialAge 5;\n")),
                 vec![],
@@ -4525,6 +4596,8 @@ mod vof_tests {
         }
         let aged = boiling_dam_break("rfAge", &interface_heat("    layer age;\n"));
         refused("the age", &aged, &whole, &["no field named \"layerAge\""]);
+        let quiet = mcr(&boiling_dam_break("rfQuiet", &interface_heat("    layer age;\n    renewal none;\n")));
+        refused("the liquid's energy", &aged, &quiet, &["no field named \"liquidEnergy\""]);
     }
 
     /// **R6.** 20.16's E6 tank at resonance on 50 x 40 cells, one natural
