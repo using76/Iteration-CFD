@@ -3,10 +3,10 @@
 // The tank form: a function of the form's value, in the words of the person who
 // carries the liquid. The solver's own terms are under "자세히".
 import {
-  barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankResonances, tankStatesName, tankVolume, tankWords, withTankClosed, withTankEvaporation, withTankFluid, withTankShape,
+  barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankResonances, tankStatesName, tankVolume, tankWords, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
   type TankBaffle, type TankCryogen, type TankFluid, type TankFluidId, type TankFluidRange, type TankForm, type TankMove, type TankPhase, type TankWall, type TankWords,
 } from '@cfd/shared'
-import { memo, useDeferredValue, type ReactNode } from 'react'
+import { memo, useDeferredValue, useState, type ReactNode } from 'react'
 import type { Translate } from '../app/hooks'
 import type { UiKey } from '../i18n/extra'
 import { Icon } from '../components/common/Icon'
@@ -350,10 +350,6 @@ export function MotionCard({ form: f, t, onChange }: TankFormViewProps) {
 export function HeatCard({ form: f, t, onChange }: TankFormViewProps) {
   const q = f.evaporation
   const set = (c: Partial<NonNullable<TankForm['evaporation']>>) => q && onChange({ ...f, evaporation: { ...q, ...c } })
-  const wall = (kind: TankWall['kind']) => {
-    if (kind === f.wall.kind) return
-    onChange({ ...f, wall: kind === 'insulated' ? { kind } : kind === 'temperature' ? { kind, T: q?.boilingT ?? 293.15 } : kind === 'flux' ? { kind, q: 10 } : f.wall })
-  }
   const odd = f.wall.kind === 'unstated' || f.wall.kind === 'asWritten' ? f.wall.kind : null
   return (
     <Card id="heat" title={t('tank.heat')}>
@@ -371,16 +367,72 @@ export function HeatCard({ form: f, t, onChange }: TankFormViewProps) {
           <Row label={t('tank.wall')}>
             <Pick
               id="tank-wall" label={t('tank.wall')} value={f.wall.kind}
-              options={[...(odd ? [{ value: odd as TankWall['kind'], label: t(`tank.${odd}`), disabled: true }] : []), { value: 'insulated', label: t('tank.insulated') }, { value: 'temperature', label: t('tank.wallT') }, { value: 'flux', label: t('tank.wallQ') }]}
-              onChange={wall}
+              options={[...(odd ? [{ value: odd as TankWall['kind'], label: t(`tank.${odd}`), disabled: true }] : []), { value: 'insulated', label: t('tank.insulated') }, { value: 'temperature', label: t('tank.wallT') }, { value: 'flux', label: t('tank.wallQ') }, { value: 'outside', label: t('tank.wallOutside') }]}
+              onChange={(kind) => kind !== 'unstated' && kind !== 'asWritten' && onChange(withTankWall(f, kind))}
             />
-            {f.wall.kind === 'temperature' ? <Num id="tank-wallT" value={f.wall.T} unit="K" onChange={(v) => v !== null && v > 0 && onChange({ ...f, wall: { kind: 'temperature', T: v } })} /> : null}
-            {f.wall.kind === 'flux' ? <Num id="tank-wallQ" value={f.wall.q} unit="W/m²" onChange={(v) => v !== null && onChange({ ...f, wall: { kind: 'flux', q: v } })} /> : null}
+            {f.wall.kind === 'temperature' ? <Num id="tank-wallT" value={f.wall.T} unit="K" onChange={(v) => v !== null && v > 0 && onChange({ ...f, wall: { ...(f.wall as WallOf<'temperature'>), T: v } })} /> : null}
+            {f.wall.kind === 'flux' ? <Num id="tank-wallQ" value={f.wall.q} unit="W/m²" onChange={(v) => v !== null && onChange({ ...f, wall: { ...(f.wall as WallOf<'flux'>), q: v } })} /> : null}
           </Row>
+          {f.wall.kind === 'outside' ? <OutsideRows wall={f.wall} t={t} onWall={(wall) => onChange({ ...f, wall })} /> : null}
         </>
       ) : null}
       <GasRows form={f} t={t} onChange={onChange} />
     </Card>
+  )
+}
+
+type WallOf<K extends TankWall['kind']> = Extract<TankWall, { kind: K }>
+
+/** A number worked out from others the user has at hand. Those are asked for here and are in no file. */
+function WorkOut({ id, title, asks, result, unit, t, onUse }: { id: string; title: string; asks: Array<{ label: string; unit: string }>; result(v: Array<number | null>): number | null; unit: string; t: Translate; onUse(v: number): void }) {
+  const [v, setV] = useState<Array<number | null>>(asks.map(() => null))
+  const out = result(v)
+  return (
+    <details className="tank-workout" data-testid={id}>
+      <summary>{title}</summary>
+      {asks.map((a, i) => (
+        <Row key={a.label} label={a.label}>
+          <Num id={`${id}-${i}`} empty value={v[i]} unit={a.unit} onChange={(x) => setV(v.map((o, k) => (k === i ? x : o)))} />
+        </Row>
+      ))}
+      <button type="button" className="btn btn-sm" data-testid={`${id}-use`} disabled={out === null} onClick={() => out !== null && onUse(out)}>
+        {out === null ? t('tank.workNone') : t('tank.workUse', { v: `${out} ${unit}` })}
+      </button>
+      <p className="tank-hint">{t('tank.workHint')}</p>
+    </details>
+  )
+}
+
+function OutsideRows({ wall: w, t, onWall }: { wall: WallOf<'outside'>; t: Translate; onWall(w: TankWall): void }) {
+  return (
+    <>
+      <Row label={t('tank.outsideT')} hint={t('tank.celsius', { c: shown(w.TInf - 273.15, 4) })}>
+        <Num id="tank-outsideT" value={w.TInf} unit="K" onChange={(v) => v !== null && v > 0 && onWall({ ...w, TInf: v })} />
+      </Row>
+      <Row label={t('tank.wallU')} hint={t('tank.wallUHint')}>
+        <Num id="tank-wallU" value={w.h} unit="W/(m²·K)" onChange={(v) => v !== null && v >= 0 && onWall({ ...w, h: v })} />
+      </Row>
+      <WorkOut id="tank-work-u" title={t('tank.workU')} asks={[{ label: t('tank.insulationK'), unit: 'W/(m·K)' }, { label: t('tank.insulationD'), unit: 'mm' }]} result={([k, d]) => wallUOf(k, d)} unit="W/(m²·K)" t={t} onUse={(h) => onWall({ ...w, h })} />
+      <OwnHeatRows wall={w} t={t} onWall={onWall} />
+    </>
+  )
+}
+
+/** The wall's own heat and where it starts; a wall held at a temperature has no use for either. */
+function OwnHeatRows({ wall: w, t, onWall }: { wall: WallOf<'outside' | 'insulated' | 'flux'>; t: Translate; onWall(w: TankWall): void }) {
+  const set = (capacity: number | null) => onWall(withWallOwn(w, capacity === null ? null : { capacity, start: w.own?.start ?? null }))
+  return (
+    <>
+      <Row label={t('tank.wallOwn')} hint={t('tank.wallOwnHint')}>
+        <Num id="tank-wallOwn" empty value={w.own?.capacity ?? null} unit="J/(m²·K)" onChange={(v) => (v === null || v > 0) && set(v)} />
+      </Row>
+      <WorkOut id="tank-work-own" title={t('tank.workOwn')} asks={[{ label: t('tank.metalRho'), unit: 'kg/m³' }, { label: t('tank.metalCp'), unit: 'J/(kg·K)' }, { label: t('tank.metalD'), unit: 'mm' }]} result={([rho, cp, d]) => wallCapacityOf(rho, cp, d)} unit="J/(m²·K)" t={t} onUse={set} />
+      {w.own ? (
+        <Row label={t('tank.wallStart')} hint={t('tank.wallStartHint')}>
+          <Num id="tank-wallStart" empty value={w.own.start} unit="K" onChange={(v) => (v === null || v > 0) && onWall({ ...w, own: { ...w.own!, start: v } })} />
+        </Row>
+      ) : null}
+    </>
   )
 }
 
@@ -461,6 +513,12 @@ export function RunCard({ form: f, t, onChange }: TankFormViewProps) {
   )
 }
 
+/** A held wall by the cells is what a file without the key has, and what the accurate program runs too: the key goes. */
+const heldLayer = (w: TankWall, layer: 'age' | 'none'): TankWall => {
+  if (w.kind === 'temperature' && layer === 'none') return { kind: 'temperature', T: w.T }
+  return { ...w, layer } as TankWall
+}
+
 /** The solver's own terms. */
 export function DetailsCard({ form: f, t, onChange }: TankFormViewProps) {
   const q = f.evaporation
@@ -513,6 +571,15 @@ export function DetailsCard({ form: f, t, onChange }: TankFormViewProps) {
               <Pick
                 label={t('tank.renewal')} value={q.renewal ?? 'default'} options={[{ value: 'default', label: t('tank.renewalDefault') }, { value: 'breaking', label: t('tank.renewalOn') }, { value: 'none', label: t('tank.renewalOff') }]}
                 onChange={(v) => onChange({ ...f, evaporation: { ...q, renewal: v === 'default' ? null : v } })}
+              />
+            </Row>
+          ) : null}
+          {f.wall.kind === 'insulated' || f.wall.kind === 'flux' ? <OwnHeatRows wall={f.wall} t={t} onWall={(wall) => onChange({ ...f, wall })} /> : null}
+          {f.wall.kind === 'temperature' || f.wall.kind === 'outside' || ('own' in f.wall && f.wall.own) ? (
+            <Row label={t('tank.wallLayer')} hint={t(f.wall.kind === 'temperature' ? 'tank.wallLayerHeldHint' : 'tank.wallLayerHint')}>
+              <Choice
+                id="tank-wallLayer" label={t('tank.wallLayer')} value={f.wall.layer ?? (f.wall.kind === 'temperature' ? 'none' : 'age')} options={[{ value: 'age', label: t('tank.wallLayerAge') }, { value: 'none', label: t('tank.layerNone') }]}
+                onChange={(layer) => onChange({ ...f, wall: heldLayer(f.wall, layer) })}
               />
             </Row>
           ) : null}

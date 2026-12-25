@@ -4,6 +4,7 @@
 import type { Vec3 } from './viewerCommands'
 import type { TankForm, TankHistory, TankNote } from './tank'
 import type { TankBoilOff } from './tankGas'
+import type { TankWallHeat } from './tankWalls'
 import type { TankFluidRange, TankSaturated, TankWords } from './tankFluid'
 
 /** The program's own `-check` of the saved file; `ran` false says why there was none. */
@@ -67,6 +68,8 @@ export interface TankResult {
   liquidMass: number | null
   /** The liquid lost as a rate a day, with the words that must stand beside it; null when none was, or it cannot be said. */
   boilOff: TankBoilOff | null
+  /** The heat of walls that have a history, over the run; null when the case has none. */
+  walls: TankWallHeat | null
   /** Something the 3-D viewer opens, or null. */
   viewer: string | null
 }

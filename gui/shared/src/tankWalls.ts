@@ -1,0 +1,220 @@
+// meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
+// No GPL-licensed source was consulted.
+// Heat through a tank's walls (GUI-06): walls with an outside behind them, with a heat of their own, or with the layer
+// beside them by its history. ofgpu-ultrafast alone reads these keys; its refusals are those of `read_thermal` and
+// `read_skin` (ultrafast-mode/src/case.rs), and what the layer leaves out is in ultrafast-mode/THEORY.md 16.5.
+import { caseSides, type TankForm, type TankWall } from './tank'
+import type { TankGasFault } from './tankGas'
+import { isNum, isObj, kindWords, obj, UNKNOWN_KEY, type Json } from './tankJson'
+
+/** A wall's `T` that ofgpu-ultrafast alone reads. A key that is there counts whatever it holds, as in the program. */
+export const isWallHistory = (T: unknown): boolean => isObj(T) && (T.type === 'externalConvection' || T.layer !== undefined || T.wall !== undefined)
+
+interface WallPlace {
+  pointer: string
+  T: Json
+  /** The place is a wall: an open side or an empty one knows none of these keys. */
+  wall: boolean
+}
+
+function places(json: unknown, all = false): WallPlace[] {
+  const doc = obj(json)
+  const rules = Array.isArray(doc.patches) ? doc.patches.map(obj) : []
+  const own = obj(obj(doc.vof).tank).T
+  return [...rules.map((r, i) => ({ pointer: `/patches/${i}/T`, T: r.T, wall: r.kind === 'wall' })), { pointer: '/vof/tank/T', T: own, wall: true }].filter((p): p is WallPlace => isWallHistory(p.T) || (all && p.pointer === '/vof/tank/T' && isObj(p.T)))
+}
+
+/** The places of a case with such a wall, as JSON pointers; none: ofgpu-vof can read its walls. */
+export const tankWallKeys = (json: unknown): string[] => (isObj(obj(json).vof) ? places(json).map((p) => p.pointer) : [])
+
+/** The case with those walls insulated, for a schema that knows only what ofgpu-vof reads. */
+export function withPlainWalls(json: unknown): unknown {
+  if (!tankWallKeys(json).length) return json
+  const doc = structuredClone(json) as Json
+  for (const p of places(doc)) {
+    for (const k of Object.keys(p.T)) delete p.T[k]
+    p.T.type = p.wall ? 'zeroGradient' : 'inletOutlet'
+    if (!p.wall) p.T.inletValue = 1
+  }
+  return doc
+}
+
+const KINDS = 'zeroGradient, fixedValue, fixedFluxTemperature'
+
+/**
+ * What ofgpu-ultrafast refuses of these walls, without the key in front, and of any `T` of `vof.tank`, which the schema
+ * does not know. A rule that governs no side is not read.
+ */
+export function tankWallFaults(json: unknown): TankGasFault[] {
+  const out: TankGasFault[] = []
+  const add = (pointer: string, message: string) => out.push({ pointer, message })
+  const read = caseSides(obj(json))?.map((s) => `/patches/${s.rule}/T`)
+  for (const { pointer: at, T, wall } of places(json, true)) {
+    if (read && at.startsWith('/patches') && !read.includes(at)) continue
+    if (at.startsWith('/patches') && obj(obj(json).vof).phaseChange === undefined) {
+      add(at, "ofgpu-ultrafast solves a temperature with vof.phaseChange's model InterfaceHeat alone, and this case has none; ofgpu-vof runs it")
+      continue
+    }
+    const number = (o: Json, key: string, where: string, wrong: (v: number) => string | null) => {
+      const v = o[key]
+      if (v === undefined) add(`${where}/${key}`, 'missing')
+      else if (!isNum(v)) add(`${where}/${key}`, `invalid type: ${kindWords(v)}, expected f64`)
+      else if (wrong(v)) add(`${where}/${key}`, wrong(v)!)
+    }
+    const above = (v: number) => (v > 0 ? null : `${v}; it is above zero`)
+    const only = (o: Json, where: string, keys: readonly string[]) => {
+      for (const k of Object.keys(o)) if (!keys.includes(k)) add(`${where}/${k}`, UNKNOWN_KEY)
+    }
+    const t = T.type
+    if (typeof t !== 'string') {
+      add(`${at}/type`, t === undefined ? 'missing' : `invalid type: ${kindWords(t)}, expected a string`)
+      continue
+    }
+    const keys = { zeroGradient: [], fixedValue: ['value'], fixedFluxTemperature: ['q'], externalConvection: ['h', 'TInf'], inletOutlet: ['inletValue'] }[t]
+    if (!wall || t === 'inletOutlet' || !isWallHistory(T)) {
+      if (!keys || t === 'externalConvection') add(`${at}/type`, `"${t}"; ofgpu-ultrafast knows ${KINDS}, externalConvection and inletOutlet`)
+      else {
+        only(T, at, ['type', ...keys])
+        if (at === '/vof/tank/T' && t === 'inletOutlet') add(`${at}/type`, '"inletOutlet" is for an open side; this is a wall')
+        else if (keys.length) number(T, keys[0], at, t === 'fixedFluxTemperature' ? () => null : above)
+      }
+      continue
+    }
+    if (!keys) {
+      add(`${at}/type`, `"${t}"; a wall with "layer" or "wall" is ${KINDS} or externalConvection`)
+      continue
+    }
+    const before = out.length
+    only(T, at, ['type', 'layer', 'wall', ...keys])
+    if (t === 'fixedValue') number(T, 'value', at, above)
+    if (t === 'fixedFluxTemperature') number(T, 'q', at, () => null)
+    if (t === 'externalConvection') {
+      number(T, 'h', at, (v) => (v >= 0 ? null : `${v}; a heat transfer coefficient is not below 0, W/(m2 K)`))
+      number(T, 'TInf', at, above)
+    }
+    if (T.wall !== undefined && !isObj(T.wall)) add(`${at}/wall`, 'an object is needed here')
+    else if (isObj(T.wall)) {
+      only(T.wall, `${at}/wall`, ['rhoCpDelta', 'TStart'])
+      number(T.wall, 'rhoCpDelta', `${at}/wall`, above)
+      if (T.wall.TStart !== undefined) number(T.wall, 'TStart', `${at}/wall`, above)
+    }
+    // What does not go together is said once each part reads.
+    if (out.length > before) continue
+    if (t === 'fixedValue' && T.wall !== undefined) add(`${at}/wall`, 'a wall held at a temperature gives any heat; its own capacity changes nothing. Leave it out, or state externalConvection')
+    if ((t === 'zeroGradient' || t === 'fixedFluxTemperature') && T.wall === undefined) add(`${at}/layer`, 'a stated flux goes into the fluid whatever its layer; it matters with "wall", the wall\'s own heat capacity')
+    if (T.layer !== undefined && typeof T.layer !== 'string') add(`${at}/layer`, `invalid type: ${kindWords(T.layer)}, expected a string`)
+    else if (T.layer !== undefined && T.layer !== 'age' && T.layer !== 'none') add(`${at}/layer`, `"${T.layer}"; it is "age", the layer by the time the fluid has been at the wall, or "none", by the cells`)
+  }
+  return out
+}
+
+// ---------------------------------------------------------------------------
+// The form's wall
+// ---------------------------------------------------------------------------
+
+/** ofgpu-ultrafast alone runs this wall. */
+export const isWallFastOnly = (w: TankWall): boolean => w.kind === 'outside' || (w.kind === 'asWritten' ? w.fastOnly === true : w.kind !== 'unstated' && (('own' in w && w.own !== undefined) || ('layer' in w && w.layer !== undefined)))
+
+/**
+ * Another kind of wall. A wall held at a temperature starts with the layer by its history: from README's limits, that is
+ * right to 1 % until the liquid begins to rise along the wall, where the cells, far thicker than the layer, give too
+ * little from the first second; later both give too little. A case that holds its wall without the layer keeps it so.
+ */
+export function withTankWall(f: TankForm, kind: Exclude<TankWall['kind'], 'unstated' | 'asWritten'>): TankForm {
+  if (f.wall.kind === kind) return f
+  const own = 'own' in f.wall ? f.wall.own : undefined
+  const T = f.evaporation?.boilingT ?? 293.15
+  const keep = own && { own }
+  const wall: TankWall = kind === 'temperature' ? { kind, T, layer: 'age' } : kind === 'flux' ? { kind, q: 10, ...keep } : kind === 'insulated' ? { kind, ...keep } : { kind, h: WALL_U_START, TInf: 300, ...keep }
+  return { ...f, wall }
+}
+/** The round value of cases/warmHydrogenTank.jsonc, W/(m2 K). */
+export const WALL_U_START = 0.05
+
+/** The wall with a heat of its own, or without (null). Without one a stated flux and an insulated wall have no use for a layer. */
+export function withWallOwn(w: TankWall, own: { capacity: number; start: number | null } | null): TankWall {
+  if (w.kind !== 'insulated' && w.kind !== 'flux' && w.kind !== 'outside') return w
+  if (own) return { ...w, own }
+  const { own: _, ...rest } = w
+  if (rest.kind !== 'outside') delete rest.layer
+  return rest
+}
+
+const tidy = (v: number) => Number(v.toPrecision(3))
+/** Conductivity W/(m K) over thickness mm, W/(m2 K); null until both are there. */
+export const wallUOf = (kappa: number | null, mm: number | null): number | null => (kappa !== null && mm !== null && kappa > 0 && mm > 0 ? tidy((1000 * kappa) / mm) : null)
+/** Density kg/m3 times specific heat J/(kg K) times thickness mm, J/(m2 K). */
+export const wallCapacityOf = (rho: number | null, cp: number | null, mm: number | null): number | null => (rho !== null && cp !== null && mm !== null && rho > 0 && cp > 0 && mm > 0 ? tidy((rho * cp * mm) / 1000) : null)
+
+/** exp(x^2) erfc(x), x >= 0: Abramowitz and Stegun 7.1.26, to 1.5e-7 of its value at 0. */
+function expErfc(x: number): number {
+  const t = 1 / (1 + 0.3275911 * x)
+  return t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))))
+}
+
+/** THEORY.md 16.5: the layer stops growing after sqrt(2 H/(c g beta dT)); beta is nitrogen's at 1 atm, for a liquid whose own is not known. */
+const CONVECTION = { c: 0.13, beta: 5.67e-3, g: 9.81 }
+/** The warmest wall, K above the liquid, that THEORY.md 16.6 holds against a resolved layer. It names no superheat at which boiling starts. */
+export const WALL_TRIED = 1
+
+export interface TankWallLimits {
+  /** The warmest the wall is where liquid touches it, K above boiling; null: not more above the liquid than has been tried. */
+  boils: number | null
+  /** From when a real layer is thinner than the one computed, s, where that takes heat off this wall; null: not in this run. */
+  thins: number | null
+  /** The gas at the dry wall, resting, passes too little for what comes from outside. */
+  dry: boolean
+}
+
+/** What THEORY.md 16.5 says the walls' heat leaves out, held against this tank. The wall's temperature is that beside resting liquid. */
+export function tankWallLimits(f: TankForm): TankWallLimits {
+  const out: TankWallLimits = { boils: null, thins: null, dry: false }
+  const [q, w] = [f.evaporation, f.wall]
+  if (!q || w.kind === 'unstated' || w.kind === 'asWritten') return out
+  const t = f.endTime
+  const effusivity = (p: TankForm['liquid']) => Math.sqrt((p.kappa ?? 0) * p.rho * (p.cp ?? 0))
+  const [e, eGas] = [effusivity(f.liquid), effusivity(f.gas)]
+  if (!(e > 0) || !(eGas > 0)) return out
+  const h = w.kind === 'outside' ? w.h : 0
+  const rise = w.kind === 'outside' ? (w.TInf - q.liquidT) * (1 - expErfc((h * Math.sqrt(t)) / e)) : w.kind === 'flux' ? (2 * w.q * Math.sqrt(t / Math.PI)) / e : 0
+  // A wall with a heat of its own that starts as warm as the gas brings that to the first wave that wets it.
+  const start = 'own' in w && w.own ? (w.own.start ?? (f.motion ? Math.max(q.liquidT, q.gasT) : q.liquidT)) : q.liquidT
+  const hot = w.kind === 'temperature' ? w.T : Math.max(start, q.liquidT + rise)
+  if (hot > q.boilingT && hot - Math.max(q.liquidT, q.boilingT) > WALL_TRIED * (1 + 1e-9)) out.boils = hot - q.boilingT
+  const height = f.level ?? 0
+  const dT = w.kind === 'temperature' ? w.T - q.liquidT : rise
+  const from = height > 0 && dT > 0 ? Math.sqrt((2 * height) / (CONVECTION.c * CONVECTION.g * (f.beta || f.fluid?.beta || CONVECTION.beta) * dT)) : Infinity
+  // Beside a wall with an outside this matters once the resting layer passes less than what is outside does.
+  if (t > from && (w.kind === 'temperature' || h > e / Math.sqrt(Math.PI * t))) out.thins = from
+  // The gas in the same way; from a tenth of the way there it shows.
+  out.dry = w.kind === 'outside' && h > (0.1 * eGas) / Math.sqrt(Math.PI * t)
+  return out
+}
+
+// ---------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------
+
+export interface TankWallHeat {
+  /** From the walls into liquid and gas over the run, J: `wallHeat` of each step times the step. */
+  intoFluid: number
+  /** What the walls hold more than at the start, J (`wallStored`); below zero: they gave it. */
+  stored: number
+  /** The two together: what came from outside, J. */
+  outside: number
+  /** `intoFluid` over the time of the run, W. */
+  mean: number
+  /** The same for each wall by the name in the case, W. */
+  byWall: Record<string, number>
+}
+
+/** The heat of the walls from the whole table; null when it has none. */
+export function tankWallHeat(h: { columns: string[]; rows: Array<Array<number | null>> }): TankWallHeat | null {
+  const at = h.columns.indexOf('wallHeat')
+  const end = h.rows.at(-1)?.[0] ?? 0
+  if (at < 0 || !(end > 0)) return null
+  const sum = (i: number) => h.rows.reduce((s, r, k) => (k ? s + (r[i] ?? 0) * ((r[0] ?? 0) - (h.rows[k - 1][0] ?? 0)) : 0), 0)
+  const intoFluid = sum(at)
+  const stored = h.rows.at(-1)![h.columns.indexOf('wallStored')] ?? 0
+  return { intoFluid, stored, outside: intoFluid + stored, mean: intoFluid / end, byWall: Object.fromEntries(h.columns.flatMap((c, i) => (c.startsWith('wallHeat_') ? [[c.slice(9), sum(i) / end]] : []))) }
+}

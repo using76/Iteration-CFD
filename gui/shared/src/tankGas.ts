@@ -4,11 +4,7 @@
 // the boil-off a day with the words that must stand beside it. The refusals are ofgpu-ultrafast's (`read_gas`,
 // ultrafast-mode/src/case.rs); it alone reads these keys.
 import type { TankWords } from './tankFluid'
-
-type Json = Record<string, unknown>
-const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v)
-const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
-const obj = (v: unknown): Json => (isObj(v) ? v : {})
+import { isNum, isObj, kindWords as kind, obj, UNKNOWN_KEY as UNKNOWN, type Json } from './tankJson'
 
 /** Why ofgpu-vof cannot run this case at all, not even through `verify`: it holds the gas's pressure and knows no buoyancy inside a phase. */
 export function tankGasOf(json: unknown): 'closed' | 'buoyancy' | null {
@@ -21,10 +17,6 @@ export interface TankGasFault {
   /** As ofgpu-ultrafast says it, without the key in front. */
   message: string
 }
-
-/** What a type is to the program's reader. */
-const kind = (v: unknown): string => (v === null ? 'null' : typeof v === 'string' ? `string ${JSON.stringify(v)}` : typeof v === 'boolean' ? `boolean \`${v}\`` : Array.isArray(v) ? 'sequence' : typeof v === 'object' ? 'map' : `${Number.isInteger(v) ? 'integer' : 'floating point'} \`${String(v)}\``)
-const UNKNOWN = 'not a key this solver knows; ofgpu-ultrafast solves two phases in a tank'
 
 /**
  * What ofgpu-ultrafast refuses of `vof.gasSpace`, `vof.buoyancy` and `beta`. `fluid`: the fluid the case names, with its

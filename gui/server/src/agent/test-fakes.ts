@@ -54,7 +54,7 @@ export async function makeWorkspace(opts: { plume?: boolean; spec?: boolean } = 
     longToolTimeoutMs: 15 * 60_000,
     logLevel: 'error',
   }
-  return { tmp, root, config, cleanup: () => fsp.rm(tmp, { recursive: true, force: true }) }
+  return { tmp, root, config, cleanup: () => fsp.rm(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }) }
 }
 
 // ---------------------------------------------------------------------------

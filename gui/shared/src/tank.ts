@@ -15,6 +15,8 @@
 import { z } from 'zod'
 import type { Locale } from './i18n'
 import { barOf, OFGPU_VOF_READS_FLUID, tankPhaseNames, TankSaturatedSchema, withTankNumbers, type TankCryogen, type TankSaturated } from './tankFluid'
+import { isNum, isObj, obj, type Json } from './tankJson'
+import { isWallFastOnly, isWallHistory, tankWallLimits } from './tankWalls'
 
 type Vec3 = [number, number, number]
 const vec3 = z.tuple([z.number(), z.number(), z.number()])
@@ -48,12 +50,19 @@ const BaffleSchema = z.object({
   max: vec3.nullable().default(null).describe('The high corner; null = to the walls'),
   holes: z.array(HoleSchema).default([]),
 })
+// Absent = the file does not state it. With either of the two ofgpu-ultrafast alone runs the wall.
+const wallOwn = z
+  .object({ capacity: z.number().positive().describe('Density x specific heat x thickness, J/(m2 K)'), start: z.number().positive().nullable().describe('K at the start; null = that of the fluid beside it') })
+  .optional()
+  .describe("The wall's own heat")
+const wallLayer = z.enum(['age', 'none']).optional().describe("The thin layer of fluid beside the wall: age = by the time the fluid has been there, none = by the cells")
 const WallSchema = z.union([
-  z.object({ kind: z.literal('insulated') }),
-  z.object({ kind: z.literal('temperature'), T: z.number().positive() }),
-  z.object({ kind: z.literal('flux'), q: z.number().describe('W/m2 into the tank') }),
+  z.object({ kind: z.literal('insulated'), own: wallOwn, layer: wallLayer }),
+  z.object({ kind: z.literal('temperature'), T: z.number().positive(), layer: wallLayer.describe('As for the others; absent = by the cells, which ofgpu-vof runs too') }),
+  z.object({ kind: z.literal('flux'), q: z.number().describe('W/m2 into the tank'), own: wallOwn, layer: wallLayer }),
+  z.object({ kind: z.literal('outside'), h: z.number().nonnegative().describe('From outside to the inner face, W/(m2 K)'), TInf: z.number().positive().describe('Temperature outside, K'), own: wallOwn, layer: wallLayer }),
   z.object({ kind: z.literal('unstated') }).describe('The file states nothing: the two programs then differ'),
-  z.object({ kind: z.literal('asWritten') }).describe('Walls of several kinds: left as the file has them'),
+  z.object({ kind: z.literal('asWritten'), fastOnly: z.boolean().optional().describe('One of them is a wall that ofgpu-ultrafast alone runs') }).describe('Walls of several kinds: left as the file has them'),
 ])
 
 export const TankFormSchema = z.object({
@@ -553,11 +562,7 @@ export function tankAccurateStep(f: TankForm): number {
 // From a case to the form
 // ---------------------------------------------------------------------------
 
-type Json = Record<string, unknown>
-const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v)
-const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const isVec = (v: unknown): v is Vec3 => Array.isArray(v) && v.length === 3 && v.every(isNum)
-const obj = (v: unknown): Json => (isObj(v) ? v : {})
 const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
 
 /** Which axis (0 x, 1 y, 2 z) of the case is the ship's along, across and up. */
@@ -701,7 +706,9 @@ export function readTankForm(source: unknown, table: TankSaturated | null = null
     }
     const walls = t ? [t.T] : sides.filter((s, i) => s.kind === 'wall' && !(flat && i >= 4)).map((s) => s.T)
     const kinds = walls.map(readWall)
-    form.wall = kinds.every((w) => JSON.stringify(w) === JSON.stringify(kinds[0])) ? kinds[0] : { kind: 'asWritten' }
+    form.wall = kinds.every((w) => JSON.stringify(w) === JSON.stringify(kinds[0])) ? kinds[0] : { kind: 'asWritten', ...(walls.some(isWallHistory) && { fastOnly: true }) }
+    // One of its kind that the form cannot hold is as good as several.
+    if (form.wall.kind === 'asWritten' && walls.some(isWallHistory)) form.wall = { kind: 'asWritten', fastOnly: true }
   }
 
   // The gas: closed, and what is warm rises.
@@ -743,15 +750,23 @@ export function readTankForm(source: unknown, table: TankSaturated | null = null
   form.endTime = end
   if (table && (named || !tankOwnNumbers({ ...form, fluid: { ...table, named } }).length)) form.fluid = { ...table, named }
   if (form.closed && form.fluid?.pressure === form.closed.pressure) form.closed.pressure = null
+  // Without the key ofgpu-vof goes by the cells and ofgpu-ultrafast by the layer's age: the one that runs this tank counts.
+  if (form.evaporation && obj(vof.phaseChange).layer === undefined && tankAccurateBar(form)) form.evaporation.layer = 'age'
   return { ok: true, form, frame: { axes, flat } }
 }
 
 function readWall(v: unknown): TankWall {
   if (v === undefined || v === null) return { kind: 'unstated' }
   const t = obj(v)
-  if (t.type === 'zeroGradient') return { kind: 'insulated' }
-  if (t.type === 'fixedValue' && isNum(t.value)) return { kind: 'temperature', T: t.value }
-  if (t.type === 'fixedFluxTemperature' && isNum(t.q)) return { kind: 'flux', q: t.q }
+  const { rhoCpDelta: capacity, TStart, ...more } = obj(t.wall)
+  const layer = t.layer === 'age' || t.layer === 'none' ? { layer: t.layer as 'age' | 'none' } : {}
+  const own = isNum(capacity) && capacity > 0 && (TStart === undefined || (isNum(TStart) && TStart > 0)) ? { own: { capacity, start: isNum(TStart) ? TStart : null } } : {}
+  // What the form would lose is left as it is written.
+  if ((t.wall !== undefined && (!('own' in own) || Object.keys(more).length > 0)) || (t.layer !== undefined && !('layer' in layer))) return { kind: 'asWritten' }
+  if (t.type === 'zeroGradient') return { kind: 'insulated', ...own, ...layer }
+  if (t.type === 'fixedValue' && isNum(t.value) && t.wall === undefined) return { kind: 'temperature', T: t.value, ...layer }
+  if (t.type === 'fixedFluxTemperature' && isNum(t.q)) return { kind: 'flux', q: t.q, ...own, ...layer }
+  if (t.type === 'externalConvection' && isNum(t.h) && t.h >= 0 && isNum(t.TInf) && t.TInf > 0) return { kind: 'outside', h: t.h, TInf: t.TInf, ...own, ...layer }
   return { kind: 'asWritten' }
 }
 
@@ -788,7 +803,14 @@ function oldHalf(json: Json, frame: TankFrame, i: number): number {
 // From the form to a case
 // ---------------------------------------------------------------------------
 
-const wallT = (w: TankWall): Json | undefined => (w.kind === 'temperature' ? { type: 'fixedValue', value: w.T } : w.kind === 'flux' ? { type: 'fixedFluxTemperature', q: w.q } : w.kind === 'insulated' ? { type: 'zeroGradient' } : undefined)
+function wallT(w: TankWall): Json | undefined {
+  if (w.kind === 'unstated' || w.kind === 'asWritten') return undefined
+  const more = { wall: 'own' in w && w.own ? { rhoCpDelta: w.own.capacity, TStart: w.own.start ?? undefined } : undefined, layer: w.layer }
+  return w.kind === 'temperature' ? { type: 'fixedValue', value: w.T, ...more } : w.kind === 'flux' ? { type: 'fixedFluxTemperature', q: w.q, ...more } : w.kind === 'outside' ? { type: 'externalConvection', h: w.h, TInf: w.TInf, ...more } : { type: 'zeroGradient', ...more }
+}
+
+/** A viscosity over density as the file has it, where that is `v` rounded to the digits written there. */
+const asRounded = (old: unknown, v: number): number => (isNum(old) && old > 0 && Number(v.toPrecision(Math.min(old.toExponential().replace(/e.*$/, '').replace('.', '').length, 21))) === old ? old : tidy(v))
 
 /** Everything of a case that the form states, with `undefined` for what must not be there; `json` is the case it goes into, `named` whether it states its fluid by name. */
 function overlay(f: TankForm, json: Json | null, frame: TankFrame, topAsRead: TankForm['top'] | null, named: boolean): Json {
@@ -881,7 +903,7 @@ function overlay(f: TankForm, json: Json | null, frame: TankFrame, topAsRead: Ta
   const material = obj(obj(json?.physics).fluid)
   return {
     name: f.name,
-    physics: { fluid: { nu: material.nu === undefined ? undefined : tidy(f.liquid.mu / f.liquid.rho), TRef: material.TRef === undefined ? undefined : (heat?.boilingT ?? f.fluid?.TSat ?? 293.15) } },
+    physics: { fluid: { nu: material.nu === undefined ? undefined : asRounded(material.nu, f.liquid.mu / f.liquid.rho), TRef: material.TRef === undefined ? undefined : (heat?.boilingT ?? f.fluid?.TSat ?? 293.15) } },
     mesh: { bounds: { min: back(corner), max: back(corner.map((v, i) => v + ext[i])) }, cells: back(f.cells) },
     vof: {
       fluid: named ? f.fluid!.name : undefined,
@@ -979,6 +1001,8 @@ export function tankEdits(json: unknown, form: TankForm, table: TankSaturated | 
     if (T === undefined) return [{ path: e.path.slice(0, 3), value: clean(next) }]
     return obj(T).type === 'inletOutlet' ? [e] : []
   })
+  // Read as "age" for a tank that the fast program alone runs; once both can run it the key has to say so.
+  if (out.length && f.evaporation?.layer === 'age' && read.form.evaporation?.layer === 'age' && obj(obj(source.vof).phaseChange).layer === undefined && !tankAccurateBar(f)) out.push({ path: ['vof', 'phaseChange', 'layer'], value: 'age' })
   // A form that is saved with evaporation states the walls: without T one program insulates them and the other holds them.
   if (out.length && f.evaporation && f.wall.kind === 'unstated') return tankEdits(json, { ...form, wall: { kind: 'insulated' } }, table)
   return out
@@ -1031,8 +1055,8 @@ export function newTankCase(form: TankForm, schemaPath = '../docs/schema/case-1.
   }
   const head = [
     `// ${f.name}: a tank made with the studio's tank form.`,
-    f.closed || f.buoyancy
-      ? '// Fast: ofgpu-ultrafast alone, checked with "ofgpu-ultrafast verify <this file> -fine": ofgpu-vof knows no closed tank and no buoyancy.'
+    f.closed || f.buoyancy || (f.evaporation && isWallFastOnly(f.wall))
+      ? '// Fast: ofgpu-ultrafast alone, checked with "ofgpu-ultrafast verify <this file> -fine": ofgpu-vof knows no closed tank, no buoyancy and no wall with an outside, a heat or a layer of its own.'
       : '// Fast: ofgpu-ultrafast. Accurate: ofgpu-vof (not with vof.tank, which it does not know).',
     `// ${f.flat ? 'A slice across the ship: x is across, y is up, z is the thickness of the slice.' : 'x is along the ship, y across it, z up.'}`,
     `// The fluids' numbers: ${source}.`,
@@ -1122,7 +1146,15 @@ export function tankNotes(f: TankForm): TankNote[] {
   if (f.baffles.length) add('info', 'platesPeriod', '고유 주기는 칸막이가 없는 탱크의 값입니다.', "The liquid's own period is that of the tank without its baffles.")
   if (gas) add('info', 'closed', '밀폐 탱크는 빠른 계산만 풉니다. 정확한 계산은 기체 압력이 일정하다고 보기 때문입니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program runs a closed tank: the accurate one holds the pressure of the gas. The check compares the fast program with itself on finer cells: a test of the cells, not a second opinion.')
   else if (f.buoyancy) add('info', 'buoyancy', '부력은 빠른 계산에만 있습니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program has buoyancy. The check compares it with itself on finer cells: a test of the cells, not a second opinion.')
-  if (f.buoyancy) add('info', 'buoyancyWall', '벽 옆의 흐름은 칸보다 훨씬 얇습니다. 흐름의 방향과 온도층은 나오지만 벽이 전하는 열의 크기는 믿지 마세요.', 'The flow along a wall is far thinner than a cell: the direction of the flow and the layers of temperature come out, the heat a wall passes does not.')
+  else if (tankAccurateBar(f) === 'walls') add('info', 'walls', '이런 벽은 빠른 계산만 풉니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program knows such walls. The check compares it with itself on finer cells: a test of the cells, not a second opinion.')
+  // One pressure of the gas for two rooms: ofgpu-ultrafast diverges within steps, or on other cells does not (GUI-06).
+  if (f.closed && f.baffles.some((b) => !b.holes.length && b.min === null && b.max === null)) add('warning', 'plateDivides', '구멍 없는 칸막이가 밀폐 탱크를 두 방으로 나눕니다. 프로그램은 기체 압력을 하나로 보기 때문에 계산이 중간에 멈추거나 값이 틀릴 수 있습니다. 칸막이에 구멍을 내거나 크기를 줄이세요.', 'A plate without a hole divides the closed tank into two rooms. The program knows one gas pressure, so the run can break off or give wrong numbers. Give the plate a hole or make it smaller.')
+  const byTime = isWallFastOnly(f.wall) && !('layer' in f.wall && f.wall.layer === 'none')
+  if (f.buoyancy && !byTime) add('info', 'buoyancyWall', '벽 옆의 흐름은 칸보다 훨씬 얇습니다. 흐름의 방향과 온도층은 나오지만 벽이 전하는 열의 크기는 믿지 마세요.', 'The flow along a wall is far thinner than a cell: the direction of the flow and the layers of temperature come out, the heat a wall passes does not.')
+  const limits = tankWallLimits(f)
+  if (limits.boils !== null) add('warning', 'wallBoils', `액체에 닿는 벽이 끓는점보다 최대 ${short(limits.boils, 2)} K 뜨겁습니다. 벽이 몇 K만 뜨거워도 액체가 벽에서 끓어 열이 훨씬 많이 들어오는데, 이 계산에는 끓음이 없습니다. 벽에서 들어오는 열과 증발량이 실제보다 적게 나옵니다.`, `Where liquid touches it the wall is up to ${short(limits.boils, 2)} K above the boiling point. Some kelvin are enough for liquid to boil on a wall and take far more heat, and this calculation has no boiling: the walls' heat and the evaporation come out too small.`)
+  if (limits.thins !== null) add('warning', 'wallThins', `벽을 따라 데워진 액체가 오르는 흐름은 계산에 없습니다. 이 탱크에서는 약 ${short(limits.thins, 2)}초부터(어림) 벽에서 들어오는 열이 실제보다 적고, 길게 계산할수록 더 적습니다.`, `Liquid that rises along the warm wall is not in the calculation. In this tank the heat from the wall is too small from about ${short(limits.thins, 2)} s on (an estimate), the more the longer the run.`)
+  if (limits.dry) add('warning', 'wallDry', '기체에 닿은 마른 벽에서는 들어오는 열이 실제보다 적을 수 있습니다. 벽 옆에서 기체가 도는 흐름이 계산에 없기 때문입니다.', 'Where the wall is dry its heat may be too small: the gas that stirs beside it is not in the calculation.')
   if (tankAccurateBar(f) === 'sealed') add('info', 'sealed', '위가 막힌 탱크의 증발은 빠른 계산만 풉니다. 이때 압력은 일정하다고 봅니다. 압력이 오르는 것을 보려면 기체 압력을 "밀폐"로 바꾸세요. 정확한 계산은 증기가 빠져나갈 곳이 있어야 하므로, 견주려면 "탱크 위"를 열림으로 바꾸세요.', 'Only the fast program evaporates under a closed top, and it holds the pressure. To see the pressure rise, set the gas pressure to "Closed tank". The accurate program needs a way out for the vapour: to compare with it, open the top.')
   if (tankAccurateBar(f) === 'shape') add('info', 'shape', '정확한 계산 프로그램은 이 탱크 모양이나 칸막이를 모릅니다. 빠른 계산만 됩니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다.', 'The accurate program does not know this shape or these baffles: only the fast one runs it, and is checked against itself on finer cells.')
   if (f.flat) add('info', 'slice', `두께 ${short(ext[0])} m인 단면의 값입니다. 질량(kg)도 이 두께만큼의 양입니다.`, `A slice ${short(ext[0])} m thick: masses (kg) are those of the slice.`)
@@ -1142,12 +1174,13 @@ export function tankNotes(f: TankForm): TankNote[] {
 export const tankNeedsFast = (f: TankForm): boolean => tankAccurateBar(f) !== null
 
 /** ofgpu-vof does not read a fluid's name: started on its own it needs the numbers; `verify` writes them out for it. */
-export const tankNamedBar = (f: TankForm): boolean => !OFGPU_VOF_READS_FLUID && f.fluid !== null && f.fluid.named && !f.closed && !f.buoyancy
+export const tankNamedBar = (f: TankForm): boolean => !OFGPU_VOF_READS_FLUID && f.fluid !== null && f.fluid.named && !f.closed && !f.buoyancy && !(f.evaporation && isWallFastOnly(f.wall))
 
-/** Why ofgpu-vof refuses this tank: it holds the gas's pressure, has no buoyancy inside a phase, reads no vof.tank, and evaporates only where a side lets the vapour out. */
-export function tankAccurateBar(f: TankForm): 'closed' | 'buoyancy' | 'shape' | 'sealed' | null {
+/** Why ofgpu-vof refuses this tank: it holds the gas's pressure, has no buoyancy inside a phase, knows no wall with a history, reads no vof.tank, and evaporates only where a side lets the vapour out. */
+export function tankAccurateBar(f: TankForm): 'closed' | 'buoyancy' | 'walls' | 'shape' | 'sealed' | null {
   if (f.closed) return 'closed'
   if (f.buoyancy) return 'buoyancy'
+  if (f.evaporation && isWallFastOnly(f.wall)) return 'walls'
   if (f.shape !== 'box' || f.baffles.length > 0) return 'shape'
   return f.evaporation && f.top === 'closed' ? 'sealed' : null
 }
@@ -1192,7 +1225,7 @@ export function parseTankHistory(text: string): TankHistory {
 }
 
 /** At most about `max` of the rows, each as it is in the file: from every stretch the first, and the lowest and highest of the columns named. */
-export function thinTankHistory(h: TankHistory, max: number, keep: readonly string[] = ['cx', 'cy', 'cz', 'interfaceArea', 'liquidMassRate', 'p0', 'gasTemperature', 'ventRate']): TankHistory {
+export function thinTankHistory(h: TankHistory, max: number, keep: readonly string[] = ['cx', 'cy', 'cz', 'interfaceArea', 'liquidMassRate', 'p0', 'gasTemperature', 'ventRate', 'wallHeat', 'wallTemperature']): TankHistory {
   const cols = keep.map((k) => h.columns.indexOf(k)).filter((i) => i >= 0)
   if (h.rows.length <= max) return h
   const parts = Math.max(1, Math.floor(max / (1 + 2 * cols.length)))

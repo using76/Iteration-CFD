@@ -31,6 +31,7 @@ export const TankSaturatedSchema = z.object({
   latentHeat: z.number().positive().describe('J/kg'),
   sigma: z.number().nonnegative().describe('N/m'),
   molarMass: z.number().positive().describe('kg/mol'),
+  beta: z.number().optional().describe('How much the liquid expands with heat, 1/K; programs before UF-07a do not print it'),
   liquid: SidesSchema,
   vapour: SidesSchema,
 })

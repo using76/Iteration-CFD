@@ -153,6 +153,15 @@ for `ultrafast` and `ofgpu_verify`; `vof` on its own needs the numbers.
 check them with `against: "finerCells"`. A boil-off a day is a run of seconds stretched to a day: it holds for that
 motion and that age of the warm layer alone and is not a ship's BOR.
 
+벽에서 들어오는 열도 `ultrafast`만 풉니다. 벽의 `T`에 `{"type": "externalConvection", "h": 0.05, "TInf": 300}`을
+적으면 바깥의 열이 들어옵니다. `h`는 단열재의 열전도율을 두께로 나눈 값(W/(m²·K))입니다. 벽 자체가 지닌 열은
+`"wall": {"rhoCpDelta": 2000, "TStart": 30}`으로 적습니다. 벽에서 액체가 끓는 것과 벽을 따라 데워진 액체가 오르는
+것은 계산에 없어, 벽이 끓는점보다 몇 K 뜨거우면 들어오는 열이 실제보다 적게 나옵니다.
+
+Heat through the walls is for `ultrafast` alone too: `T` with `externalConvection`, `h` (the insulation's conductivity
+over its thickness) and `TInf`, and the wall's own heat in `wall`. There is no boiling and no liquid rising along the
+wall, so a wall some kelvin above the boiling point passes too little.
+
 ---
 
 ## 5. 해 보기 / A first conversation

@@ -159,7 +159,7 @@ describe('twenty random tanks', () => {
 })
 
 describe('the tank tools', () => {
-  const set = (over: Record<string, unknown>) => ({ path: 'cases/mine.jsonc', create: true, fluid: null, pressure_bar: null, writeNumbers: null, shape: null, flat: null, size_m: null, cylinderAxis: null, radius_m: null, length_m: null, headDepth_m: null, baffles: null, top: null, closed: null, vent_bar: null, buoyancy: null, beta_per_K: null, fillPercent: null, level_m: null, cellSize_m: null, evaporation: null, liquidT_K: null, gasT_K: null, wall: null, wallValue: null, motion: null, ramp_s: null, pivotHeight_m: null, endTime_s: null, ...over })
+  const set = (over: Record<string, unknown>) => ({ path: 'cases/mine.jsonc', create: true, fluid: null, pressure_bar: null, writeNumbers: null, shape: null, flat: null, size_m: null, cylinderAxis: null, radius_m: null, length_m: null, headDepth_m: null, baffles: null, top: null, closed: null, vent_bar: null, buoyancy: null, beta_per_K: null, fillPercent: null, level_m: null, cellSize_m: null, evaporation: null, liquidT_K: null, gasT_K: null, wall: null, wallValue: null, wallU_W_per_m2K: null, outsideT_K: null, wallHeatCapacity_J_per_m2K: null, wallStartT_K: null, wallLayer: null, motion: null, ramp_s: null, pivotHeight_m: null, endTime_s: null, ...over })
 
   it('tank_set makes a tank from plain words, tank_read shows it, a second tank_set changes it', async () => {
     const made = await runTool('tank_set', set({ fluid: 'LH2', shape: 'cylinder', cylinderAxis: 'along', radius_m: 2, length_m: 6, headDepth_m: 2, fillPercent: 80, cellSize_m: 0.2, motion: [{ move: 'roll', amplitude: 8, period_s: 9, phase_deg: 0 }] }), ctx)

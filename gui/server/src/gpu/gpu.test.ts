@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createGpuMonitor, DEMO_GPU, parseComputeApps, parseNvidiaSmi } from './index.js'
 
 // A blank line is line 3: nvidia-smi emits one, and the parser must skip it.
@@ -90,7 +90,8 @@ describe('gpu monitor', () => {
     m.onChange(() => {
       fires++
     })
-    await new Promise((r) => setTimeout(r, 70))
+    // By polls and not by the clock: on a busy machine 70 ms can hold no third poll, where the list changes.
+    await vi.waitFor(() => expect(calls).toBeGreaterThan(5), { timeout: 20_000, interval: 5 })
     expect(fires).toBe(1)
     m.stop()
   })
@@ -100,6 +101,7 @@ describe('gpu monitor', () => {
     const m = createGpuMonitor({
       demo: false,
       idlePollMs: 20,
+      pollMs: 3_600_000,
       query: async () => {
         calls++
         return { name: 'RTX', memUsedMB: 100, memTotalMB: 16000, processes: [] }
@@ -107,8 +109,8 @@ describe('gpu monitor', () => {
     })
     await m.start()
     expect(m.state().state).toBe('ready')
-    await new Promise((r) => setTimeout(r, 70))
-    expect(calls).toBeGreaterThan(1)
+    // The other rate would give none within the hour.
+    await vi.waitFor(() => expect(calls).toBeGreaterThan(2), { timeout: 20_000, interval: 5 })
     expect(m.state().state).toBe('ready')
     m.stop()
   })

@@ -7,7 +7,7 @@
 // running run when launch throws (launch() below).
 import path from 'node:path'
 import readline from 'node:readline'
-import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, tankGasOf, jsonCaseOutputDir, LogLineParser, OFGPU_VOF_READS_FLUID, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunStatus } from '@cfd/shared'
+import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, tankGasOf, tankWallKeys, jsonCaseOutputDir, LogLineParser, OFGPU_VOF_READS_FLUID, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunStatus } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
 import { createGpuMonitor, type GpuMonitor } from '../gpu/index.js'
 import { silentLogger, type Logger } from '../log.js'
@@ -351,8 +351,11 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     const alone = binary === 'ofgpu-vof'
     if (!(alone || (binary === 'ofgpu-ultrafast-verify' && args.some((a) => a.flag === '-with'))) || !casePath || !isJsonCase(casePath)) return
     const { json } = await readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath)
+    const FAST_ALONE = 'Run ofgpu-ultrafast, and check it with ofgpu-ultrafast-verify and -fine: the same program on finer cells, a test of the cells and not a second opinion.'
     const gas = tankGasOf(json)
-    if (gas) throw new RunRequestError(400, `${casePath} ${gas === 'closed' ? 'closes its tank (vof.gasSpace)' : 'has buoyancy (vof.buoyancy)'}, which ofgpu-ultrafast alone runs: ofgpu-vof ${gas === 'closed' ? 'holds the pressure of the gas' : 'has no such force inside a phase'}. Run ofgpu-ultrafast, and check it with ofgpu-ultrafast-verify and -fine: the same program on finer cells, a test of the cells and not a second opinion.`)
+    if (gas) throw new RunRequestError(400, `${casePath} ${gas === 'closed' ? 'closes its tank (vof.gasSpace)' : 'has buoyancy (vof.buoyancy)'}, which ofgpu-ultrafast alone runs: ofgpu-vof ${gas === 'closed' ? 'holds the pressure of the gas' : 'has no such force inside a phase'}. ${FAST_ALONE}`)
+    const [wall] = tankWallKeys(json)
+    if (wall) throw new RunRequestError(400, `${casePath} has a wall that ofgpu-ultrafast alone knows (${wall}: externalConvection, "wall" or "layer"). ${FAST_ALONE}`)
     if (alone && !OFGPU_VOF_READS_FLUID && isTankNamed(json)) throw new RunRequestError(400, `${casePath} names its fluid (vof.fluid), which ofgpu-vof does not read. Either compare the two programs with ofgpu-ultrafast-verify and -with ofgpu-vof, which hands ofgpu-vof the numbers, or write the numbers into the case first: "숫자로 바꿔 쓰기" / "Write the numbers" in its tank tab, or tank_set with writeNumbers true.`)
   }
 

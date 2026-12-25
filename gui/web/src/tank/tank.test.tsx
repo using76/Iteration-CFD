@@ -25,7 +25,7 @@ const CSV = [
 ].join('\n')
 const h = parseTankHistory(CSV)!
 const result = (c: Partial<TankResult> = {}): TankResult => ({
-  kind: 'fast', dir: 'cases/a_ultrafast', source: 'cases/a_ultrafast/tankHistory.csv', history: { ...h, total: h.rows.length } as TankResult['history'], reached: 1, endTime: 1, state: 'whole', runId: null, stale: false, said: [], broke: false, liquidMass: 400, viewer: null, boilOff: null, ...c,
+  kind: 'fast', dir: 'cases/a_ultrafast', source: 'cases/a_ultrafast/tankHistory.csv', history: { ...h, total: h.rows.length } as TankResult['history'], reached: 1, endTime: 1, state: 'whole', runId: null, stale: false, said: [], broke: false, liquidMass: 400, viewer: null, boilOff: null, walls: null, ...c,
 })
 const withBoilOff = (c: Partial<TankResult> = {}): TankResult => {
   const r = result(c)
@@ -58,6 +58,21 @@ describe('the tank form', () => {
     expect(html).toContain('data-testid="tank-beta"')
     expect(text(html)).toContain('빠른 계산만 풉니다')
     expect(text(render({ ...withTankClosed(own, true), buoyancy: true }, en))).not.toMatch(/[가-힣]|tank\.[a-z]/)
+  })
+
+  it('GUI-06: heat from outside: the coefficient and the temperature, what they are, two sums that are not kept, the warnings, in both languages', () => {
+    const hot = withTankEvaporation(withTankFluid(form, 'LH2'), true)
+    const f: TankForm = { ...hot, wall: { kind: 'outside', h: 0.05, TInf: 300, own: { capacity: 1200, start: null } } }
+    const html = render(f)
+    expect(html).toMatch(/data-testid="tank-wallU"[^>]*value="0.05"/)
+    expect(html).toMatch(/data-testid="tank-outsideT"[^>]*value="300"/)
+    expect(html).toMatch(/data-testid="tank-wallOwn"[^>]*value="1200"/)
+    for (const id of ['tank-work-u-0', 'tank-work-own-2', 'tank-wallStart', 'tank-wallLayer']) expect(html).toContain(`data-testid="${id}"`)
+    expect(text(html)).toContain('바깥이 1 K 더 따뜻할 때')
+    expect(text(html)).toContain('26.85 °C')
+    expect(text(render(f, en))).not.toMatch(/[가-힣]|tank\.[a-z]/)
+    for (const [wall, ids] of [[{ kind: 'insulated' }, ['tank-wallOwn']], [{ kind: 'temperature', T: 25, layer: 'age' }, ['tank-wallLayer']]] as const) for (const id of ['tank-wallOwn', 'tank-wallLayer']) expect(render({ ...hot, wall }).includes(`data-testid="${id}"`), `${wall.kind} ${id}`).toBe((ids as readonly string[]).includes(id))
+    expect(render(hot)).not.toContain('data-testid="tank-wallU"')
   })
 
   it('says how much liquid is in it, from its shape', () => {
@@ -304,6 +319,19 @@ describe('the results', () => {
     const shut = show(reply([of('0,0', false)]))
     expect(shut).not.toContain('tank-boiloff')
     expect(text(shut)).toContain('내보낸 기체 없음')
+  })
+
+  it('GUI-06: the heat of the walls: its mean, their temperature, what they hold, and a line that adds up', () => {
+    const walls = { intoFluid: 14000, stored: -13600, outside: 400, mean: 1400, byWall: { x0: 1400 } }
+    const history = { columns: ['t', 'evaporatedMass', 'wallHeat', 'wallTemperature', 'wallStored'], rows: [[0, 0, 0, null, 0], [5, 1e-3, 900, 30, -9000], [10, 2e-3, 1900, 27.9, -13600]], total: 3 } as TankResult['history']
+    const html = show(reply([result({ walls, history })]))
+    expect(html).toContain('data-testid="tank-wall-mean">1400 W<')
+    expect(text(html)).toContain('30 → 27.9 K')
+    expect(html).toContain('data-testid="tank-wall-stored">-13.6 kJ<')
+    expect(text(html)).toContain('14 kJ = 바깥에서 온 열 400 J + 벽이 스스로 내놓은 열 13.6 kJ')
+    for (const id of ['wallHeat', 'wallT', 'wallStored']) expect(html).toContain(`tank-plot-${id}`)
+    expect(text(show(reply([result({ walls: { ...walls, stored: 600, outside: 14600 }, history })]), en))).toContain('14 kJ = from outside 14.6 kJ − kept by the walls 600 J')
+    expect(show(reply([result()]))).not.toContain('tank-wall-facts')
   })
 
   it('C388: the ticks of a narrow range do not read the same', () => {

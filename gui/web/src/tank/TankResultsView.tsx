@@ -58,6 +58,35 @@ function GasFacts({ r, t }: { r: TankResult; t: Translate }) {
   )
 }
 
+/** 1.43e4 J as "14.3 kJ". */
+const energy = (J: number): string => (Math.abs(J) >= 1e6 ? `${shown(J / 1e6)} MJ` : Math.abs(J) >= 1e3 ? `${shown(J / 1e3)} kJ` : `${shown(J)} J`)
+
+/** The heat of walls with a history: how much on the mean, how warm they are, and where it came from. */
+function WallFacts({ r, t }: { r: TankResult; t: Translate }) {
+  const w = r.walls
+  if (!w) return null
+  // The first row is the start, before the walls had a temperature.
+  const T = column(r, 'wallTemperature')?.filter((v) => v !== null) ?? []
+  const parts = { into: energy(w.intoFluid), outside: energy(w.outside) }
+  return (
+    <div data-testid="tank-wall-facts">
+      <dl className="tank-facts">
+        <dt>{t('tank.wallHeatMean')}</dt>
+        <dd data-testid="tank-wall-mean">{shown(w.mean)} W</dd>
+        {T.length ? (
+          <>
+            <dt>{t('tank.wallTemperature')}</dt>
+            <dd>{shown(T[0]!, 5)} → {shown(T.at(-1)!, 5)} K</dd>
+          </>
+        ) : null}
+        <dt>{t('tank.wallStored')}</dt>
+        <dd data-testid="tank-wall-stored">{energy(w.stored)}</dd>
+      </dl>
+      <p className="tank-hint" data-testid="tank-wall-sum">{w.stored > 0 ? t('tank.wallSumKept', { ...parts, kept: energy(w.stored) }) : t('tank.wallSum', { ...parts, gave: energy(-w.stored) })}</p>
+    </div>
+  )
+}
+
 /** The boil-off a day. The words beside it are part of it: a run of some seconds is no ship's daily rate. */
 function BoilOff({ r, t }: { r: TankResult; t: Translate }) {
   const q = r.boilOff
@@ -98,6 +127,7 @@ function RunSummary({ s, t, onOpenFile, onView }: { s: ShownResult; t: Translate
             <dd>{shown(e.perHour)} kg/h</dd>
           </dl>
           <GasFacts r={r} t={t} />
+          <WallFacts r={r} t={t} />
           <BoilOff r={r} t={t} />
           {r.broke ? <div className="notice-card warning" data-testid="tank-broke">{t('tank.broke')}</div> : null}
         </>
@@ -160,6 +190,9 @@ export function TankPlots({ results, flat, t }: { results: ShownResult[]; flat: 
         <TankPlot id="liquidT" title={t('tank.liquidTemperature')} unit="K" xLabel={time} lines={own('liquidTemperature')} />
         <TankPlot id="vented" title={t('tank.vented')} unit="kg" xLabel={time} lines={own('ventedMass')} />
         <TankPlot id="ventRate" title={t('tank.ventRate')} unit="kg/h" xLabel={time} lines={own('ventRate', 3600)} />
+        <TankPlot id="wallHeat" title={t('tank.wallHeat')} unit="W" xLabel={time} lines={own('wallHeat')} />
+        <TankPlot id="wallT" title={t('tank.wallTemperature')} unit="K" xLabel={time} lines={own('wallTemperature')} />
+        <TankPlot id="wallStored" title={t('tank.wallStored')} unit="kJ" xLabel={time} lines={own('wallStored', 1e-3)} />
       </div>
     </>
   )
