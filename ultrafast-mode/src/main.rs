@@ -13,8 +13,8 @@ use std::time::Instant;
 
 use serde_json::{json, Value};
 
-use ofgpu_ultrafast::case::{nine_digits, Case, Side, Thermal};
-use ofgpu_ultrafast::history::{columns, gas_columns, heat_columns, HeatRow, History};
+use ofgpu_ultrafast::case::{nine_digits, Behind, Case, Side, Skin, Thermal};
+use ofgpu_ultrafast::history::{skin_columns, columns, gas_columns, heat_columns, HeatRow, History};
 use ofgpu_ultrafast::output::Writer;
 use ofgpu_ultrafast::saturation::{Fluid, Phase, FLUIDS};
 use ofgpu_ultrafast::solver::{Options, Solver};
@@ -105,8 +105,21 @@ fn fluid(args: &[String]) -> Result<Value> {
     let phase = |q: Phase| json!({ "rho": n(q.rho), "mu": n(q.mu), "cp": n(q.cp), "kappa": n(q.kappa) });
     Ok(json!({
         "name": name, "pressure": p, "TSat": n(s.t), "latentHeat": n(s.latent), "sigma": n(s.sigma), "molarMass": n(s.molar_mass),
-        "liquid": phase(s.liquid), "vapour": phase(s.vapour),
+        "beta": n(fluid.expansion(&s)), "liquid": phase(s.liquid), "vapour": phase(s.vapour),
     }))
+}
+
+/// A wall with a history in words.
+fn behind(b: &Skin) -> String {
+    let mut s = match b.behind {
+        Behind::Held(t) => format!("held at {t} K"),
+        Behind::Flux(q) => format!("{q} W/m2 from outside"),
+        Behind::Film(h, t) => format!("{h} W/(m2 K) to {t} K outside"),
+    };
+    if b.capacity > 0.0 {
+        s += &format!(", its own heat {} J/(m2 K) from {}", b.capacity, b.start.map_or("the fluid's temperature".into(), |t| format!("{t} K")));
+    }
+    s + if b.layer { ", the layer by the time the fluid is at it" } else { ", the layer by the cells" }
 }
 
 fn describe(case: &Case) {
@@ -158,6 +171,7 @@ fn describe(case: &Case) {
                 Thermal::Held(t) => Some(format!("{} held at {t} K", names[s])),
                 Thermal::Flux(q) => Some(format!("{} {q} W/m2 into the tank", names[s])),
                 Thermal::Inflow(t) => Some(format!("{} lets in gas of {t} K", names[s])),
+                Thermal::Behind(b) => Some(format!("{} {}", names[s], behind(&b))),
             })
             .collect();
         let walls = match (&case.tank, q.sides) {
@@ -166,6 +180,7 @@ fn describe(case: &Case) {
                 let mut v = match t.wall {
                     Thermal::Held(t) => vec![format!("the tank's wall held at {t} K")],
                     Thermal::Flux(q) => vec![format!("{q} W/m2 into the tank through its wall")],
+                    Thermal::Behind(b) => vec![format!("the tank's wall {}", behind(&b))],
                     _ => Vec::new(),
                 };
                 v.extend((0..6).filter_map(|s| match sides[s] {
@@ -242,6 +257,7 @@ fn run(cli: &Cli) -> Result<Ran> {
     let (mut worst, mut fastest, mut volume, mut gone, mut co) = (0.0f64, 0.0f64, v0, 0.0f64, 0.0f64);
     let cell = case.spacing().iter().product::<f64>();
     let mut n_write = 0u64;
+    let mut walls = 0.0f64; // J through walls with a history
     let mut heat: Option<HeatRow> = None;
     let mut last = first;
     loop {
@@ -254,6 +270,7 @@ fn run(cli: &Cli) -> Result<Ran> {
                 h.row(&case, r, v0)?;
             }
             heat = heat_columns(&case, r, v0);
+            walls += skin_columns(&case, r).map_or(0.0, |w| w.0.iter().sum::<f64>() * r.v[15]);
             last = *r;
             (volume, gone) = (v[10], r.v[24] * cell);
             worst = worst.max(r.v[21]);
@@ -308,11 +325,13 @@ fn run(cli: &Cli) -> Result<Ran> {
         (volume + gone + heat.map_or(0.0, |q| q.evaporated / case.rho[0])) / v0 - 1.0
     );
     if let Some(q) = heat {
+        let breaks = if q.broke > 0.0 { "; the surface broke, so it depends on the cells and the step too" } else { "" };
         println!(
-            "evaporated: {:.4e} kg, {:.3} % of the liquid a day on average; {:.1e} kg more is owed and not yet out of the volume; the \
-             heat over the latent heat is {:.4e} kg",
+            "evaporated: {:.4e} kg, {:.3} % of the liquid a day on average; it holds for this motion and this age of the layer alone{}; \
+             {:.1e} kg more is owed and not yet out of the volume; the heat over the latent heat is {:.4e} kg",
             q.evaporated,
             if v0 > 0.0 { 100.0 * 86400.0 * q.evaporated / (case.rho[0] * v0 * end) } else { 0.0 },
+            breaks,
             q.owed,
             q.by_heat
         );
@@ -338,7 +357,7 @@ fn run(cli: &Cli) -> Result<Ran> {
                     "boil-off: {vented:.4e} kg vented at {set:.1} Pa in a run of {end} s, {:.3} % of the liquid a day; it holds for this motion and \
                      this age of the layer alone{}",
                     100.0 * 86400.0 * vented / (case.rho[0] * v0 * end),
-                    if q.broke > 0.0 { "; the surface broke, so it depends on the cells and the step too" } else { "" }
+                    breaks
                 );
             } else if vented > 0.0 {
                 println!("vent: {vented:.4e} kg let out at {set:.1} Pa in a run of {end} s");
@@ -350,6 +369,9 @@ fn run(cli: &Cli) -> Result<Ran> {
             println!("  the surface broke, for {:.2} s of {end} s; at the end the liquid loses {:.2e} W/kg, {:.2e} of it by breaking", q.broke, q.loss, q.breaking);
         } else {
             println!("  the surface did not break");
+        }
+        if let Some((_, Some(t), held)) = skin_columns(&case, &last) {
+            println!("walls: {walls:.4e} J went through them into the fluid; at the end they are at {t:.4} K in the mean and hold {held:+.4e} J of their own from the start");
         }
         if gone > 0.0 {
             println!("  liquid left through the open side: the kinetic energy per kg it had beyond the mean is counted as lost, and so may count as breaking");

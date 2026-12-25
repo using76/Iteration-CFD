@@ -16,6 +16,7 @@
 #include "transport.h"
 #include "heat.h"
 #include "tank.h"
+#include "wall.h"
 
 __constant__ Globals G;
 
@@ -149,6 +150,7 @@ extern "C" __global__ void stepBegin() {
     c.kick = 0.5 * (c.dt_prev + dt);
     c.fkick = (float)c.kick;
     c.phi0 = potentialAt(c, G.xref);
+    if (G.skins) for (int w = 0; w < SKIN_SUMS; w++) c.skin[w] = 0;
 }
 
 // ==========================================================================
@@ -1275,6 +1277,124 @@ extern "C" __global__ void wallHeat() {
     }
 }
 
+// Heat between a wall with a history and the fluid beside it, over the step
+// (THEORY.md 16): the wall's temperature and both phases' modes together, so
+// that what one gives the other gets. `skinGive` puts it into the cells.
+extern "C" __global__ void skinHeat() {
+    __shared__ long long sm[SKIN_SUMS * BX * BY / 32];
+    const int m = blockIdx.x * BX * BY + threadIdx.x + BX * threadIdx.y;
+    long long v[SKIN_SUMS] = {};
+    if (m < G.skins) {
+        Skin &s = G.skin[m];
+        const Outside &o = G.outside[s.patch];
+        const Level &l = G.L[0];
+        const int d = s.dir >> 1, two = s.inner >= 0 ? 2 : 1, at[2] = {s.id, s.inner}, in = at[two - 1];
+        const float dt = (float)G.ctl->dt, h = G.h[d], *__restrict__ a = liquid(0);
+        const float wet = wetShare(s, a[s.id]);
+        const bool first = s.wet < 0.f;
+        float y[2][MODES], lift[2][MODES], part[2], face[2], mean[2], depth[2], hold[2], fresh[2] = {0.f, 0.f};
+        Rise rise[2] = {};
+        for (int ph = 0; ph < 2; ph++) {
+            face[ph] = ph ? 1.f - wet : wet;
+            part[ph] = mean[ph] = hold[ph] = 0.f;
+            for (int q = 0; q < two; q++) {
+                const float w = shareIn(ph, a, at[q]) * capAt(at[q]);
+                part[ph] += w;
+                mean[ph] += w * G.th[0][ph][at[q]];
+            }
+            // One phase alone on the face has all that the cells hold of it.
+            if (part[ph] > 1e-6f) mean[ph] /= part[ph]; else face[ph] = 0.f;
+        }
+        if (isnan(s.t)) // it starts with the fluid's temperature
+            s.t = s.t0 = (face[0] * mean[0] + face[1] * mean[1]) / fmaxf(face[0] + face[1], 1e-6f);
+        for (int ph = 0; ph < 2; ph++) {
+            if (!(face[ph] > 1e-4f)) {
+                for (int n = 0; n < MODES; n++) y[ph][n] = lift[ph][n] = 0.f;
+                continue;
+            }
+            // The fluid's volume on a unit of its share of the wall, m.
+            const float all = part[ph] / s.area, L = fminf(fmaxf(all / face[ph], 0.1f * h), 1.5f * h), kd = kdOf(ph);
+            const float gap = wallT(ph, s.t) - mean[ph];
+            depth[ph] = fminf(L * face[ph], all);
+            hold[ph] = G.kappa[ph] / kd * depth[ph];
+            if (!o.layer) { // by the cells: over half the depth
+                const float e = -expm1f(-2.f * kd * dt / (L * L));
+                rise[ph] = {gap * e, 0.5f * e};
+                for (int n = 0; n < MODES; n++) y[ph][n] = lift[ph][n] = 0.f;
+                continue;
+            }
+            const float had = first ? 0.f : fminf(ph ? 1.f - s.wet : s.wet, face[ph]) / face[ph];
+            float off = -gap;
+            if (had > 0.f) {
+                for (int n = 0; n < MODES; n++) y[ph][n] = s.y[ph][n];
+                // What the next cell conducted goes in at the far side...
+                if (s.next >= 0) {
+                    float b = fminf(shareIn(ph, a, in), shareIn(ph, a, s.next));
+                    if constexpr (SHAPED) b *= G.open[d][s.dir & 1 ? in : s.next];
+                    const float f = kd * dt * G.rh[d] * G.rh[d] * b * (G.th[0][ph][s.next] - G.th[0][ph][in]) / part[ph];
+                    for (int n = 0; n < FIRST; n++) y[ph][n] -= G.mode_far[n] * f;
+                }
+                for (int n = 0; n < MODES; n++) off += G.mode_share[n] * y[ph][n];
+            }
+            // ... and all else that moved the cells' mean moved all of the slab
+            // alike. Where the wall was just covered it is new to the fluid.
+            for (int n = 0; n < MODES; n++) y[ph][n] = had > 0.f ? had * (y[ph][n] - off / (1.f - G.modes_rest)) + (1.f - had) * gap : gap;
+            fresh[ph] = (1.f - had) * gap * G.modes_rest;
+            rise[ph] = slabRise(y[ph], lift[ph], kd * dt / (L * L));
+        }
+        // The wall over the step: C dT = what comes from outside less what the
+        // fluid takes. The outside sees the mean of an exponential.
+        float dw = 0.f;
+        const float gives = hold[0] * (rise[0].by + fresh[0]) + hold[1] * (rise[1].by + fresh[1]);
+        const float per = hold[0] * rise[0].per + hold[1] * rise[1].per;
+        if (o.kind == 1) dw = (o.q * dt - gives) / (o.cap + per);
+        if (o.kind == 2) {
+            const float r = o.h * dt, x = o.cap > 0.f ? r / o.cap : 1e9f;
+            const float w = x < 1e-2f ? 0.5f + x / 12.f : -1.f / expm1f(-x) - 1.f / x;
+            dw = (r * (o.t - s.t) - gives) / (o.cap + per + r * w);
+        }
+        const float J = s.area * G.cell_volume;
+        double sum = 0.0;
+        for (int ph = 0; ph < 2; ph++) {
+            if (!(hold[ph] > 0.f)) continue;
+            const float up = rise[ph].by + fresh[ph] + dw * rise[ph].per;
+            sum += (double)(hold[ph] * up) * J;
+            // The mean of the cells rises by less where the slab is not all of it.
+            const float t = up * (depth[ph] * s.area / part[ph]);
+            for (int q = 0; q < two; q++) atomicAdd((unsigned long long *)G.gain[ph] + at[q], (unsigned long long)fixed44(t * (shareIn(ph, a, at[q]) * capAt(at[q]))));
+            for (int n = 0; n < MODES; n++) s.y[ph][n] = y[ph][n] + dw * lift[ph][n];
+        }
+        s.t += dw;
+        s.wet = wet;
+        v[s.patch] = llrint(sum * 1099511627776.0);                                      // J, 2^-40
+        v[SKIN_AREA] = llrintf(J * 1073741824.f);                                       // m2, 2^-30
+        v[SKIN_T] = llrint((double)J * s.t * 1073741824.0);                             // m2 K, 2^-30
+        v[SKIN_HELD] = llrint((double)J * o.cap * (double)(s.t - s.t0) * 1073741824.0); // J, 2^-30
+    }
+    blockReduceAll(v, SKIN_SUMS, SKIN_SUMS, sm);
+    const int id = threadIdx.x + BX * threadIdx.y;
+    if (id < SKIN_SUMS && v[0]) atomicAdd((unsigned long long *)G.ctl->skin + id, (unsigned long long)v[0]);
+}
+
+// Each cell once. What an f32 temperature is too coarse to take stays for the
+// next step, so that a small flux is not lost.
+extern "C" __global__ void skinGive() {
+    const int m = threadId();
+    if (m >= G.skin_cells) return;
+    const int id = G.skin_cell[m];
+    for (int ph = 0; ph < 2; ph++) {
+        long long &g = G.gain[ph][id];
+        const float v = share(ph, liquid(0)[id]) * capAt(id);
+        if (!g || !(v > 1e-7f)) continue;
+        float &t = G.th[0][ph][id];
+        const float to = t + (float)((double)g / 17592186044416.0 / v);
+        const double q = (double)(to - t) * v;
+        t = to;
+        g -= llrint(q * 17592186044416.0);
+        if (q != 0.0) bookOut(ph, -q);
+    }
+}
+
 extern "C" __global__ void pairEnd() { setCond(C_PAIR, --G.ctl->pairs > 0); }
 
 // ==========================================================================
@@ -1893,6 +2013,13 @@ FN void writeRow(Ctl &c, Row &r) {
     r.v[42] = c.lost;
     r.v[43] = c.broke;
     r.v[44] = (double)c.sums[6] / 1048576.0;
+    if (G.skins) {
+        for (int p = 0; p < 6; p++) r.v[53 + p] = c.dt > 0.0 ? (double)c.skin[p] / 1099511627776.0 / c.dt : 0.0;
+        const double area = (double)c.skin[SKIN_AREA];
+        r.v[59] = area > 0.0 ? (double)c.skin[SKIN_T] / area : 0.0; // from saturation at the start, K
+        r.v[60] = (double)c.skin[SKIN_HELD] / 1073741824.0;
+        r.v[61] = area > 0.0;
+    }
     if constexpr (CLOSED) { // as the others: from saturation, of a gas of the start's density
         const Gas &g = c.gas;
         const double room = G.space - (c.volume0 - c.out);

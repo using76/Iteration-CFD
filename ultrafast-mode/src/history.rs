@@ -134,6 +134,25 @@ pub fn columns(case: &Case, r: &Row) -> [f64; 15] {
     v
 }
 
+/// What walls with a history add last (THEORY.md 16): the heat into the fluid
+/// through all of them, W, a mean over the step, and through each patch; the
+/// mean of the walls' temperature, K; and the heat the walls themselves hold
+/// beyond that of their start, J.
+pub fn skin_header(case: &Case) -> String {
+    if !crate::wall::with_history(case) {
+        return String::new();
+    }
+    let plain = |n: &str| n.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect::<String>();
+    let each: String = crate::wall::patches(case).0.iter().map(|p| format!(",wallHeat_{}", plain(&p.name))).collect();
+    format!(",wallHeat{each},wallTemperature,wallStored")
+}
+/// `None` for the temperature before the first step.
+pub fn skin_columns(case: &Case, r: &Row) -> Option<(Vec<f64>, Option<f64>, f64)> {
+    let n = crate::wall::patches(case).0.len();
+    let q = case.heat.as_ref().filter(|_| n > 0)?;
+    Some((r.v[53..53 + n].to_vec(), (r.v[61] != 0.0).then(|| q.t_sat + r.v[59]), r.v[60]))
+}
+
 /// The wall under liquid, m2, of a case with `vof.tank`; the last column.
 pub const TANK_HEADER: &str = ",wettedWallArea";
 pub fn wetted_wall(case: &Case, r: &Row) -> Option<f64> {
@@ -153,7 +172,7 @@ impl History {
         let mut w = std::io::BufWriter::new(f);
         let on = |yes: bool, h: &'static str| if yes { h } else { "" };
         let (heat, gas, tank) = (on(case.heat.is_some(), HEAT_HEADER), on(case.gas.is_some(), GAS_HEADER), on(case.tank.is_some(), TANK_HEADER));
-        writeln!(w, "{HEADER}{heat}{gas}{tank}").map_err(|e| Error(e.to_string()))?;
+        writeln!(w, "{HEADER}{heat}{gas}{tank}{}", skin_header(case)).map_err(|e| Error(e.to_string()))?;
         Ok(Self(w))
     }
     /// `liquid0` is the volume the run started with, m3.
@@ -176,6 +195,11 @@ impl History {
         }
         if let Some(a) = wetted {
             line.push_str(&format!(",{a:e}"));
+        }
+        if let Some((each, t, held)) = skin_columns(case, r) {
+            line.push_str(&format!(",{:e}", each.iter().sum::<f64>()));
+            each.iter().for_each(|w| line.push_str(&format!(",{w:e}")));
+            line.push_str(&format!(",{},{held:e}", t.map(|t| format!("{t:e}")).unwrap_or_default()));
         }
         line.push('\n');
         self.0.write_all(line.as_bytes()).map_err(|e| Error(e.to_string()))

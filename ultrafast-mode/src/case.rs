@@ -40,6 +40,31 @@ pub enum Thermal {
     Flux(f64),
     /// What flows in has this temperature, what flows out its own.
     Inflow(f64),
+    /// A wall with a history: `externalConvection`, `layer` or `wall` is stated.
+    Behind(Skin),
+}
+
+/// What a wall has behind it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Behind {
+    Held(f64),
+    /// W/m2 into the tank.
+    Flux(f64),
+    /// `externalConvection`: h, W/(m2 K), and the temperature beyond, K.
+    Film(f64, f64),
+}
+
+/// A wall with a history (THEORY.md 16).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Skin {
+    pub behind: Behind,
+    /// The fluid's thermal layer by the time it has been at the wall, or by the
+    /// cells alone.
+    pub layer: bool,
+    /// Of the wall itself, J/(m2 K).
+    pub capacity: f64,
+    /// Its temperature at the start; `None`: the fluid's.
+    pub start: Option<f64>,
 }
 
 /// `vof.phaseChange` with model InterfaceHeat, and what it needs.
@@ -145,6 +170,8 @@ pub struct Case {
     pub min: [f64; 3],
     pub max: [f64; 3],
     pub sides: [Side; 6],
+    /// `mesh.boundaries`.
+    pub side_names: [String; 6],
     pub gravity: [f64; 3],
     /// The fluid the case names, if it names one; its numbers are in the fields
     /// below like any others.
@@ -348,7 +375,7 @@ impl Case {
         }
         let mut expansion = None;
         let start: Option<f64> = if hot { init.get("T")? } else { None };
-        let (sides, walls, mut silent) = read_sides(&top, &mesh, start)?;
+        let (sides, side_names, walls, mut silent) = read_sides(&top, &mesh, start)?;
         let (mut cp, mut kappa) = ([0.0; 2], [0.0; 2]);
 
         let phases = vof.map.get("phases").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
@@ -472,7 +499,7 @@ impl Case {
         }
         Ok(Self {
             name: top.need("name")?,
-            cells, min, max, sides, gravity, fluid, phases: names, rho, mu, motion, velocity, alpha, regions, heat, expansion, gas, tank, silent, end_time, notes,
+            cells, min, max, sides, side_names, gravity, fluid, phases: names, rho, mu, motion, velocity, alpha, regions, heat, expansion, gas, tank, silent, end_time, notes,
         })
     }
 
@@ -833,17 +860,61 @@ fn read_thermal(r: &Block, kind: Side, start: f64) -> Result<Thermal> {
     }
     let b = r.block("T")?;
     let t: String = b.need("type")?;
+    let history = b.map.contains_key("layer") || b.map.contains_key("wall") || t == "externalConvection";
+    if history && kind == Side::Wall && t != "inletOutlet" {
+        return read_skin(&b, &t).map(Thermal::Behind);
+    }
     let (keys, v): (&[&str], _) = match t.as_str() {
         "zeroGradient" => (&["type"], Thermal::Insulated),
         "fixedValue" => (&["type", "value"], Thermal::Held(b.above_zero("value")?)),
         "fixedFluxTemperature" => (&["type", "q"], Thermal::Flux(b.need("q")?)),
         "inletOutlet" => (&["type", "inletValue"], Thermal::Inflow(b.above_zero("inletValue")?)),
         _ => {
-            return fail(format!("{}.type: \"{t}\"; ofgpu-ultrafast knows zeroGradient, fixedValue, fixedFluxTemperature and inletOutlet", b.at))
+            return fail(format!("{}.type: \"{t}\"; ofgpu-ultrafast knows zeroGradient, fixedValue, fixedFluxTemperature, externalConvection and inletOutlet", b.at))
         }
     };
     b.only(keys, &[])?;
     Ok(v)
+}
+
+/// `T` of a wall with a history (THEORY.md 16). `externalConvection` with `h` and
+/// `TInf` is spelled as the solid's solver has it (rust/src/io/case_cht.rs).
+fn read_skin(b: &Block, kind: &str) -> Result<Skin> {
+    let own = |keys: &[&str]| b.only(&[&["type", "layer", "wall"], keys].concat(), &[]);
+    let behind = match kind {
+        "zeroGradient" => own(&[]).map(|()| Behind::Flux(0.0))?,
+        "fixedValue" => own(&["value"]).and_then(|()| b.above_zero("value")).map(Behind::Held)?,
+        "fixedFluxTemperature" => own(&["q"]).and_then(|()| b.need("q")).map(Behind::Flux)?,
+        "externalConvection" => {
+            own(&["h", "TInf"])?;
+            let h: f64 = b.need("h")?;
+            if !(h.is_finite() && h >= 0.0) {
+                return fail(format!("{}: {h}; a heat transfer coefficient is not below 0, W/(m2 K)", b.key("h")));
+            }
+            Behind::Film(h, b.above_zero("TInf")?)
+        }
+        _ => return fail(format!("{}.type: \"{kind}\"; a wall with \"layer\" or \"wall\" is zeroGradient, fixedValue, fixedFluxTemperature or externalConvection", b.at)),
+    };
+    let mut skin = Skin { behind, layer: true, capacity: 0.0, start: None };
+    if b.map.contains_key("wall") {
+        let w = b.block("wall")?;
+        w.only(&["rhoCpDelta", "TStart"], &[])?;
+        skin.capacity = w.above_zero("rhoCpDelta")?;
+        if w.map.contains_key("TStart") {
+            skin.start = Some(w.above_zero("TStart")?);
+        }
+    }
+    match behind {
+        Behind::Held(_) if skin.capacity > 0.0 => return fail(format!("{}: a wall held at a temperature gives any heat; its own capacity changes nothing. Leave it out, or state externalConvection", b.key("wall"))),
+        Behind::Flux(_) if skin.capacity == 0.0 => return fail(format!("{}: a stated flux goes into the fluid whatever its layer; it matters with \"wall\", the wall's own heat capacity", b.key("layer"))),
+        _ => {}
+    }
+    match b.get::<String>("layer")?.as_deref() {
+        None | Some("age") => {}
+        Some("none") => skin.layer = false,
+        Some(l) => return fail(format!("{}: \"{l}\"; it is \"age\", the layer by the time the fluid has been at the wall, or \"none\", by the cells", b.key("layer"))),
+    }
+    Ok(skin)
 }
 
 fn check_box(min: [f64; 3], max: [f64; 3], cells: [usize; 3]) -> Result<()> {
@@ -856,12 +927,15 @@ fn check_box(min: [f64; 3], max: [f64; 3], cells: [usize; 3]) -> Result<()> {
     Ok(())
 }
 
+/// The six sides, their names, their heat, and what the case does not say of them.
+type Sides = ([Side; 6], [String; 6], [Thermal; 6], Vec<String>);
+
 /// The six sides from `mesh.boundaries` and the first rule of `patches` whose
 /// pattern matches the whole name, in the file's order.
 ///
 /// `start` is `initial.T` of a case with phase change, and `T` is read then.
 /// Last come the names of the walls without one.
-fn read_sides(top: &Block, mesh: &Block, start: Option<f64>) -> Result<([Side; 6], [Thermal; 6], Vec<String>)> {
+fn read_sides(top: &Block, mesh: &Block, start: Option<f64>) -> Result<Sides> {
     let names = mesh.block("boundaries")?;
     let keys = ["xmin", "xmax", "ymin", "ymax", "zmin", "zmax"];
     names.only(&keys, &[])?;
@@ -869,8 +943,10 @@ fn read_sides(top: &Block, mesh: &Block, start: Option<f64>) -> Result<([Side; 6
     let mut sides = [Side::Wall; 6];
     let mut walls = [Thermal::Insulated; 6];
     let mut silent = Vec::new();
+    let mut called: [String; 6] = Default::default();
     for (s, key) in keys.iter().enumerate() {
         let name: String = names.need(key)?;
+        called[s].clone_from(&name);
         let mut found = None;
         for (i, r) in rules.iter().enumerate() {
             let r = Block::new(&format!("patches[{i}]"), r)?;
@@ -910,5 +986,5 @@ fn read_sides(top: &Block, mesh: &Block, start: Option<f64>) -> Result<([Side; 6
     if !(empty.is_empty() || empty == [4, 5] && nz[2] == 1) {
         return fail("patches: \"empty\" is for both z sides of a mesh one cell deep");
     }
-    Ok((sides, walls, silent))
+    Ok((sides, called, walls, silent))
 }

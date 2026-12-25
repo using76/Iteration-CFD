@@ -310,6 +310,9 @@ fn the_fluid_command() {
     let v = json(&["nitrogen", "101325"]);
     let c = Case::parse(&shipped(), Path::new(".")).unwrap();
     let q = c.heat.as_ref().unwrap();
+    // The liquid's expansion, which a case takes with "buoyancy" alone.
+    let beta = Fluid::Nitrogen.expansion(&Fluid::Nitrogen.at_pressure(101325.0).unwrap());
+    assert!((v["beta"].as_f64().unwrap() / beta - 1.0).abs() < 1e-8);
     for (key, is) in [("name", Value::from("nitrogen")), ("pressure", 101325.0.into()), ("TSat", q.t_sat.into()), ("latentHeat", q.latent.into()), ("molarMass", 28.01348e-3.into())] {
         assert_eq!(v[key], is, "{key}");
     }

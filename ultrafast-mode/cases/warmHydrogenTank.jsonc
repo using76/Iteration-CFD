@@ -1,0 +1,55 @@
+// A sealed tank of liquid hydrogen that stands in the warm: 1.2 x 0.8 x 0.8 m,
+// half full, saturated at 1 bar, rolling 2 degrees either way near its first
+// natural period of 1.40 s.
+//
+// Its walls pass 0.05 W/(m2 K) from 300 K outside (`h` and `TInf`), and have a
+// heat of their own, that of 3 mm of a metal with 0.4 MJ/(m3 K); both values are
+// round ones of this example. They start with the temperature of what is beside
+// them: at 40 K in the gas, at 20.2 K under the liquid. A wave that wets the warm
+// part takes that heat.
+//
+// The history has the heat through each wall (wallHeat_..., W), their mean
+// temperature and the heat they hold (wallStored, J). THEORY.md 16 says what the
+// layer beside a wall is, and what it leaves out: boiling above all, so that a
+// wall far above saturation under liquid gives too little here.
+//
+// Run: ofgpu-ultrafast cases/warmHydrogenTank.jsonc
+// Check: ofgpu-ultrafast verify cases/warmHydrogenTank.jsonc -fine
+//        (ofgpu-vof has no such walls)
+{
+  "name": "warmHydrogenTank",
+  "mesh": {
+    "kind": "cartesian",
+    "bounds": { "min": [0, 0, 0], "max": [1.2, 0.8, 0.8] },
+    "cells": [48, 32, 32],
+    "boundaries": { "xmin": "x0", "xmax": "x1", "ymin": "floor", "ymax": "top", "zmin": "z0", "zmax": "z1" }
+  },
+  "physics": { "gravity": [0, -9.81, 0], "buoyancy": "densityRatio" },
+  "vof": {
+    "fluid": "parahydrogen",
+    "pressure": 100000, // Pa, absolute, at the start
+    "gasSpace": {}, // the tank is closed (THEORY.md 14)
+    "phaseChange": { "model": "InterfaceHeat" },
+    "motion": {
+      "centre": [0.6, 0, 0.4],
+      "rampTime": 1.4,
+      "rotation": { "z": [ { "amplitude": 2, "period": 1.4 } ] }
+    }
+  },
+  "patches": [
+    {
+      "match": ".*",
+      "kind": "wall",
+      "T": {
+        "type": "externalConvection", "h": 0.05, "TInf": 300, // W/(m2 K), K
+        "wall": { "rhoCpDelta": 1200 } // J/(m2 K)
+      }
+    }
+  ],
+  "initial": {
+    "U": [0, 0, 0], "p": 0, "alpha": 0,
+    "T": 40,
+    "regions": [ { "box": { "min": [-1, -1, -1], "max": [2, 0.4, 2] }, "alpha": 1, "T": 20.2 } ]
+  },
+  "run": { "endTime": 10 }
+}

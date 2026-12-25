@@ -159,7 +159,7 @@ target/release/ofgpu-ultrafast verify <케이스.jsonc> -fine
   액체가 없으므로 1기압은 받지 않습니다.
 - `initial.T`는 그대로 적어야 합니다. `sigma`는 이 프로그램이 쓰지 않습니다. `verify`는 이름을 숫자로 풀어
   `sigma`까지 `ofgpu-vof`에 넘깁니다.
-- `ofgpu-ultrafast fluid nitrogen 101325`은 케이스가 받을 값을 JSON으로 출력합니다(SI 단위). `ofgpu-ultrafast fluid`만
+- `ofgpu-ultrafast fluid nitrogen 101325`은 케이스가 받을 값과 액체의 열팽창 계수 `beta`를 JSON으로 출력합니다(SI 단위). `ofgpu-ultrafast fluid`만
   치면 유체 이름과 온도(K), 압력(Pa) 범위의 목록이 나옵니다. GPU가 없어도 됩니다.
 - 예제: `cases/nitrogenTank.jsonc`.
 
@@ -181,7 +181,7 @@ target/release/ofgpu-ultrafast verify <케이스.jsonc> -fine
 풀지 않고 정확한 해를 씁니다. 그래서 수면이 부서지지 않는 동안은 5~50 mm 셀에서도 맞습니다. `initialAge`는 시작할
 때 이 층이 이미 자라 온 시간(초)입니다. 이때 케이스의 온도는 표면에서 먼 곳의 온도로 읽고, 표면 가까운
 셀에는 이미 식은 만큼을 반영합니다. 벽 온도는 `ofgpu-vof`와 같은 이름을 씁니다
-(`zeroGradient`, `fixedValue`, `fixedFluxTemperature`). **`T`를 적지 않은 벽은 여기서는 단열이고 `ofgpu-vof`에서는
+(`zeroGradient`, `fixedValue`, `fixedFluxTemperature`). 바깥 온도와 열관류율을 주는 `externalConvection`은 아래 "벽에서 들어오는 열"에 있습니다. **`T`를 적지 않은 벽은 여기서는 단열이고 `ofgpu-vof`에서는
 시작 온도로 유지됩니다.** 두 프로그램이 다른 문제를 풀지 않도록 벽마다 `T`를 적으십시오.
 
 | 확인한 것(액체질소, 2 K 과열) | 기준 | 결과 |
@@ -288,6 +288,55 @@ target/release/ofgpu-ultrafast verify <케이스.jsonc> -fine
 실제 선박 탱크에서는 벽 옆 흐름이 셀보다 훨씬 얇습니다. 흐름의 방향과 온도층은 나오지만 벽이 전하는 열의
 크기는 믿지 마십시오.
 
+## 벽에서 들어오는 열
+
+바깥이 따뜻한 탱크는 벽의 `T`에 바깥 온도와 열관류율을 적습니다. `vof.phaseChange`가 필요하고, `vof.tank`의
+원통과 구에는 `vof.tank.T`에 같은 내용을 적습니다.
+
+```
+{ "match": ".*", "kind": "wall",
+  "T": { "type": "externalConvection", "h": 0.05, "TInf": 300,
+         "wall": { "rhoCpDelta": 1200, "TStart": 40 }, "layer": "age" } }
+```
+
+| 키 | 뜻 | 단위 | 기본값 |
+|---|---|---|---|
+| `h` | 바깥에서 벽 안쪽 면까지의 열관류율, 0 이상 | W/(m²K) | 꼭 적음 |
+| `TInf` | 바깥 온도 | K | 꼭 적음 |
+| `wall.rhoCpDelta` | 벽 자체의 열용량(밀도 x 비열 x 두께), 0보다 큼 | J/(m²K) | `wall`이 없으면 0 |
+| `wall.TStart` | 벽의 시작 온도 | K | 옆에 있는 유체의 온도 |
+| `layer` | `age`는 유체가 벽에 닿아 있던 시간으로 온도층을 계산하고, `none`은 셀 크기로 계산 | | `age` |
+
+- `wall`은 `zeroGradient`(바깥이 단열인 벽)와 `fixedFluxTemperature`에도 적을 수 있습니다. `fixedValue`에는 `layer`만
+  적을 수 있고, 적지 않으면 전과 같이 셀 크기로 계산합니다. 이 키가 하나도 없으면 결과는 전과 모든 비트가 같습니다.
+- 마른 벽은 기체 속에서 데워졌다가 파도가 닿으면 그 열을 액체에 줍니다. 벽 옆 온도층은 셀보다 훨씬 얇으므로
+  격자로 풀지 않고 정확한 해를 씁니다.
+- `tankHistory.csv`에 `wallHeat`(모든 벽에서 유체로 가는 열, W), 벽마다 `wallHeat_<이름>`, `wallTemperature`(벽의 평균
+  온도, K), `wallStored`(시작보다 벽이 더 가진 열, J)가 붙습니다.
+- `ofgpu-vof`에는 이런 벽이 없어 `verify`는 `-fine`으로만 비교합니다.
+- 예제: `cases/warmHydrogenTank.jsonc`.
+
+| 확인한 것 | 기준 | 결과 |
+|---|---|---|
+| 바깥 열전달과 차가운 벽 사이의 액체층, 정확한 해와 비교 | 1 % | 0.09 % |
+| 벽만 있을 때의 온도 변화 | 0.1 % | 0.002 % |
+| 액체가 막 닿은 벽이 주는 열, 10 · 25 · 50 mm 셀, 20 ms부터 1시간까지 | 3 % | 1.04 % |
+| 원통 벽, 22 · 11 mm 셀, 20초까지 | 3 % | 1.6 % |
+| 같은 벽, 5.5 · 2.8 mm 셀, 20초 뒤 | 3 % | 4.4 · 3.9 %로 **미달** |
+| 4도로 흔든 밀폐 탱크의 에너지와 벽에서 들어온 열 | 1 % | 0.14 % |
+| 이 키가 없을 때 느려지는 정도, 39만 셀 | 5 % | 0.2 % |
+| 여섯 벽에 모두 켰을 때 느려지는 정도 | 5 % | 최솟값끼리 4.6 %, 중앙값끼리 5.9 %로 **미달** |
+
+결과를 쓸 때 알아 둘 점:
+
+- **벽에서 끓는 것은 계산하지 않습니다.** 액체에 닿은 벽이 포화 온도보다 몇 K 넘게 뜨거우면 실제 열이 훨씬 큽니다.
+- **액체가 벽을 따라 흘러도 벽이 드러나지 않으면 멈춰 있는 것으로 봅니다.** 흐름이 새 액체를 데려오는 곳에서는
+  열이 적게 나옵니다.
+- **벽 옆의 자연 대류가 없습니다.** 액체질소에서 높이 1 m, 온도 차 1 K이면 약 17초부터 실제 온도층은 더 두꺼워지지
+  않지만 여기서는 계속 두꺼워집니다. 온도를 고정한 벽(`fixedValue`)은 그 뒤로 열이 적게 나오고, 1시간 뒤에는
+  실제의 15분의 1쯤으로 어림합니다(잰 값이 아닙니다). 단열이 잘된 벽(`h` 0.05)에서는 액체에 닿은 곳은 바깥 저항이
+  열을 정하므로 괜찮지만, 기체에 닿은 마른 벽은 열이 적게 나올 수 있습니다.
+
 ## 속도와 정확도
 
 2026-12-25, RTX 5070 Ti(Windows 11), 다른 해석이 돌지 않을 때 잰 값입니다.
@@ -350,7 +399,7 @@ target/release/ofgpu-ultrafast verify <케이스.jsonc> -fine
 ## 시험
 
 ```
-cargo test -- --nocapture                                            # 약 4~8분
+cargo test -- --nocapture                                            # 약 5~12분
 cargo test --release --test speed -- --ignored --nocapture           # 속도, 카드를 혼자 쓸 때
 cargo test --release --test tank -- --ignored --nocapture            # 둥근 탱크 200개와 촘촘한 파도, 약 4분
 cargo test --release --test heat -- --ignored --nocapture            # 선박 크기 탱크와 부서지는 수면, 약 10분

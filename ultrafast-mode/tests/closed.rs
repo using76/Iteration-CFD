@@ -39,13 +39,15 @@ struct Closed {
     /// More JSON inside `vof`, and for the wall at the lowest x.
     more: String,
     wall: String,
+    /// The same for all others.
+    every_wall: String,
     /// `vof.gasSpace`.
     space: String,
 }
 
 impl Closed {
     fn new(fluid: Fluid, p: f64, size: [f64; 3], cells: [usize; 3], level: f64) -> Self {
-        Self { fluid, p, size, cells, level, warm: [0.0; 2], end: 1.0, gravity: G, more: String::new(), wall: String::new(), space: "{}".into() }
+        Self { fluid, p, size, cells, level, warm: [0.0; 2], end: 1.0, gravity: G, more: String::new(), wall: String::new(), every_wall: String::new(), space: "{}".into() }
     }
     fn at(&self) -> Saturated {
         self.fluid.at_pressure(self.p).unwrap()
@@ -58,11 +60,12 @@ impl Closed {
               "boundaries": {{ "xmin": "x0", "xmax": "x1", "ymin": "y0", "ymax": "y1", "zmin": "z0", "zmax": "z1" }} }},
             "physics": {{ "gravity": [0, {}, 0], "buoyancy": "densityRatio" }},
             "vof": {{ "fluid": "{}", "pressure": {}, "gasSpace": {}, "phaseChange": {{ "model": "InterfaceHeat" }} {} }},
-            "patches": [ {{ "match": "x0", "kind": "wall" {} }}, {{ "match": "z.", "kind": "{}" }}, {{ "match": ".*", "kind": "wall" }} ],
+            "patches": [ {{ "match": "x0", "kind": "wall" {} }}, {{ "match": "z.", "kind": "{}"{} }}, {{ "match": ".*", "kind": "wall"{} }} ],
             "initial": {{ "U": [0,0,0], "p": 0, "alpha": 0, "T": {}, "regions": [
               {{ "box": {{ "min": [-1,-1,-1], "max": [9,{},9] }}, "alpha": {}, "T": {} }} ] }},
             "run": {{ "endTime": {} }} }}"#,
-            -self.gravity, self.fluid.name(), self.p, self.space, self.more, self.wall, if nz == 1 { "empty" } else { "wall" },
+            -self.gravity, self.fluid.name(), self.p, self.space, self.more, if self.wall.is_empty() { &self.every_wall } else { &self.wall }, if nz == 1 { "empty" } else { "wall" },
+            if nz == 1 { "" } else { &self.every_wall }, self.every_wall,
             t + self.warm[1], self.level, u8::from(self.level > 0.0), t + self.warm[if self.level > 0.0 { 0 } else { 1 }], self.end
         )
     }
@@ -136,18 +139,11 @@ fn p2(g: &mut Gate, name: &str, t: Closed) {
     let (dir, head, rows) = t.files(name);
     let col = |k: &str| head.iter().position(|h| h == k).unwrap_or_else(|| panic!("no column {k}"));
     let (time, volume, mass, p) = (col("t"), col("liquidVolume"), col("gasMass"), col("p0"));
-    let (tg, tl, heat, gone) = (col("gasTemperature"), col("liquidTemperature"), col("liquidHeat"), col("evaporatedMass"));
+    let (heat, gone) = (col("liquidHeat"), col("evaporatedMass"));
     let at = t.at();
-    let whole = rows[0][mass] / t.fluid_density(&rows[0], [p, tg]) + rows[0][volume];
     let total = |r: &Vec<f64>| r[volume] * at.liquid.rho + r[mass];
     let off: Vec<f64> = rows.iter().map(|r| (total(r) - total(&rows[0])) / rows[0][mass]).collect();
-    // From the liquid at saturation of the start: the vapour there has the latent
-    // heat less the work of making its volume.
-    let make = at.latent - at.p * (1.0 / at.vapour.rho - 1.0 / at.liquid.rho);
-    let u = |r: &Vec<f64>| {
-        let rho = r[mass] / (whole - r[volume]);
-        r[volume] * at.liquid.rho * at.liquid.cp * (r[tl] - at.t) + r[mass] * (make + energy(t.fluid, (at.t, at.vapour.rho), (r[tg], rho)))
-    };
+    let u = t.energy_of(&rows, &col);
     let exchanged: f64 = rows.windows(2).map(|w| (w[1][time] - w[0][time]) * w[1][heat].abs()).sum();
     let worst = |f: &dyn Fn(&Vec<f64>) -> f64| rows.iter().fold(0.0f64, |m, r| m.max((f(r) - f(&rows[0])).abs())) / exchanged;
     let end = rows.last().unwrap();
@@ -164,7 +160,65 @@ fn p2(g: &mut Gate, name: &str, t: Closed) {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// W5: what a sealed tank gains is what its walls gave it, by the file's own
+/// columns; and what came from outside is that and what the walls keep.
+#[test]
+fn w5_a_sealed_tank_in_the_warm() {
+    let mut g = Gate::new("W5");
+    let roll = r#", "motion": { "centre": [0.6, 0, 0.4], "rampTime": 1, "rotation": { "z": [ { "amplitude": 4, "period": 1.4 } ] } }"#;
+    let round = r#", "tank": { "shape": "cylinder", "axis": "x", "centre": [0.6, 0.4, 0.4], "radius": 0.38, "length": 1.1, "T": "#;
+    let film = |h: f64, more: &str| format!(r#"{{ "type": "externalConvection", "h": {h}, "TInf": 300{more} }}"#);
+    let thick = r#", "wall": { "rhoCpDelta": 4000, "TStart": 90 }"#;
+    for (name, fluid, p, h, more, tank) in [
+        ("nitrogen, thin walls", Fluid::Nitrogen, 101325.0, 0.5, "", false),
+        ("nitrogen, warm walls of steel", Fluid::Nitrogen, 101325.0, 0.5, thick, false),
+        ("nitrogen, a lying cylinder with warm walls", Fluid::Nitrogen, 101325.0, 0.5, thick, true),
+        ("hydrogen, thin walls", Fluid::Parahydrogen, 1e5, 0.5, "", false),
+    ] {
+        let mut t = Closed::new(fluid, p, [1.2, 0.8, 0.8], [24, 16, 16], 0.4);
+        (t.end, t.warm) = (6.0, [0.0, 0.0]);
+        t.more = roll.into();
+        if tank { t.more += &format!("{round}{} }}", film(h, more)) }
+        t.every_wall = format!(r#", "T": {}"#, film(h, more));
+        let (dir, head, rows) = t.files(&name.replace([' ', ','], "_"));
+        let col = |k: &str| head.iter().position(|h| h == k).unwrap_or_else(|| panic!("no column {k}"));
+        let u = t.energy_of(&rows, &col);
+        let (walls, owed, latent) = (col("wallHeat"), col("owedMass"), t.at().latent);
+        let mut came = 0.0;
+        let mut worst = 0.0f64;
+        for w in rows.windows(2) {
+            came += (w[1][0] - w[0][0]) * w[1][walls];
+            worst = worst.max((u(&w[1]) + latent * w[1][owed] - u(&rows[0]) - came).abs());
+        }
+        let end = rows.last().unwrap();
+        g.note(&format!("{name}: {came:.1} J through the walls, {:.0} to {:.0} Pa, walls at {:.2} K", rows[0][col("p0")], end[col("p0")], end[col("wallTemperature")]));
+        g.below(&format!("{name}: energy gained against the walls' heat, worst over the run"), worst / came.abs(), 1e-2);
+        if more.is_empty() {
+            // Without a store of their own the walls pass on what they get.
+            let r = &rows[rows.len() / 2];
+            let area = 2.0 * (1.2 * 0.8 * 2.0 + 0.8 * 0.8);
+            g.below(&format!("{name}: the film's heat against the walls'"), (h * area * (300.0 - r[col("wallTemperature")]) / r[walls] - 1.0).abs(), 1e-2);
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+    g.judge(&[]);
+}
+
 impl Closed {
+    /// J that the two phases hold beyond the liquid at saturation of the start,
+    /// from a row of the file: the vapour has the latent heat less the work of
+    /// making its volume.
+    fn energy_of(&self, rows: &[Vec<f64>], col: &dyn Fn(&str) -> usize) -> impl Fn(&Vec<f64>) -> f64 {
+        let (volume, mass, p) = (col("liquidVolume"), col("gasMass"), col("p0"));
+        let (tg, tl) = (col("gasTemperature"), col("liquidTemperature"));
+        let (at, fluid) = (self.at(), self.fluid);
+        let whole = rows[0][mass] / self.fluid_density(&rows[0], [p, tg]) + rows[0][volume];
+        let make = at.latent - at.p * (1.0 / at.vapour.rho - 1.0 / at.liquid.rho);
+        move |r| {
+            let rho = r[mass] / (whole - r[volume]);
+            r[volume] * at.liquid.rho * at.liquid.cp * (r[tl] - at.t) + r[mass] * (make + energy(fluid, (at.t, at.vapour.rho), (r[tg], rho)))
+        }
+    }
     /// The density the equation gives a row's gas.
     fn fluid_density(&self, r: &[f64], [p, t]: [usize; 2]) -> f64 {
         let (mut lo, mut hi) = (0.0, 1.3 * self.at().vapour.rho);

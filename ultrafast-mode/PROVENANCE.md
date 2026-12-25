@@ -18,6 +18,7 @@ formulas.
 | `cuda/common.h` | original | the structs shared with the host; the grouping of cells of THEORY.md 5.2; reductions |
 | `cuda/plic.h` | literature | Scardovelli and Zaleski 2000 (the problem); the forward volume derived in THEORY.md 3.2; the inverse from `rust/SPEC-LIT.md` (20.15d); Aulisa et al. 2007 and Youngs' differences as described there (the normal) |
 | `cuda/heat.h` | original, literature | the law of the layer, its age and the columns derived in THEORY.md 9 from the heat equation; the limited slope from van Leer 1977; the renewal where the surface breaks from Lamont and Scott 1970, with the loss of energy that `cuda/uf.cu` sums and the share kept by a wave set from the experiments in Arndt's thesis of 2011 (THEORY.md 9.4) |
+| `cuda/wall.h` | original | THEORY.md 16: the slab beside a wall by its modes, their lumps, the wetting and the wall's own heat, derived there from the heat equation; no source consulted |
 | `cuda/transport.h` | literature | Weymouth and Yue 2010; Rudman 1998; Arrufat et al. 2021; van Leer 1977 |
 | `cuda/pressure.h` | literature, original | Tatebe 1993 (multigrid as the preconditioner); aggregation and the coarse coefficients of THEORY.md 5.2, the weights of 5.3 |
 | `cuda/tank.h` | original | the surface at a slanted wall, derived in THEORY.md 12.2 |
@@ -38,8 +39,9 @@ formulas.
 | `src/solver.rs` | original | THEORY.md 5.2, 6, 8 and 9 |
 | `src/tank.rs` | original, literature | THEORY.md 12: the shapes and their shares by Gauss's quadrature; open shares after Hirt and Sicilian 1985 and Johansen and Colella 1998, as known methods, the papers not opened; the small-cell rule designed here; the first mode by inverse iteration with conjugate gradients and Jacobi's rotations, textbook methods |
 | `src/saturation.rs` | literature, original | THEORY.md 13.3: published equations of state, transport equations and surface tensions, each named with its paper, table and range at the head of the file, coefficients typed from the papers opened, two of them corrected by the same papers' tables; the solution for saturation and three fits of surface tension are this file's own. No code or data of CoolProp or REFPROP |
-| `cases/nitrogenTank.jsonc`, `cases/sealedNitrogenTank.jsonc` | original | |
+| `cases/nitrogenTank.jsonc`, `cases/sealedNitrogenTank.jsonc`, `cases/warmHydrogenTank.jsonc` | original | |
 | `src/verify.rs` | original, literature | THEORY.md 11; the options and lines of `ofgpu-vof` (`rust/src/bin/vof.rs`); FNV-1a, the hash of Fowler, Noll and Vo, from its published definition; `signal` of the C standard |
+| `src/wall.rs` | original | THEORY.md 16.1: the lumps' shares and rates |
 | `build.rs` | carried over | the pattern of `rust/build.rs`; `cuda/uf.cu` is compiled four times, for a box and for a tank with a shape, each open or closed |
 | `tests/common/mod.rs`, `tests/compare.rs`, `tests/exact.rs`, `tests/plane.rs`, `tests/pressure.rs`, `tests/reader.rs`, `tests/speed.rs` | original | |
 | `tests/heat.rs` | original | exact solutions of THEORY.md 9, among them a strained layer followed on a linear standing wave (W3, 9.7); the tank and nitrogen's values of `rust/tests/vof_interface_heat.rs` (E6, E8) |
@@ -50,5 +52,6 @@ formulas.
 | `tests/tank.rs` | original, literature | closed forms of volumes and surfaces; the zeros of J1' and the mechanical analogy of a cylinder as in Ibrahim, *Liquid Sloshing Dynamics*, 2005; the first modes of a lying cylinder and a sphere half full as known from McIver 1989, the paper not opened, each found again by the eigenproblem of THEORY.md 12.4; the plate's frequency solved here, not taken from Evans and McIver 1987 |
 | `tests/saturation.rs` | original, literature | points of NIST's Chemistry WebBook (SRD 69), read 2026-12-25; check values and table rows of the papers of THEORY.md 13.3 |
 | `tests/verify.rs`, `tests/stand_in/vof.rs` | original | the figures of a report worked out again from THEORY.md 11.1 alone; a stand-in for `ofgpu-vof` |
+| `tests/wall.rs` | original | exact solutions of the heat equation (a slab between a film and a cold wall, a half space under a wall of fixed temperature or of finite heat), known textbook results worked out anew in the test; erfc from its series and continued fraction |
 | `tests/vortex.rs` | literature, original | Taylor and Green's vortex; Saint-Venant's torsion constant of a square bar (the liquid in a box that turns); a pair of vortices |
 | `tests/data/*.csv` | original | results of this repository's `ofgpu-vof`; each file states the commit, the case and the options |

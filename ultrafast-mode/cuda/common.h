@@ -63,6 +63,23 @@ struct Gas {
     float pad;
 };
 
+// A wall with a history (THEORY.md 16). MODES a phase, the FIRST of them the
+// slab's own; the sums of a step: the heat into the fluid through each patch,
+// J, then the walls' area, that times their T, and the heat they hold.
+constexpr int MODES = 16, FIRST = 4, SKIN_AREA = 6, SKIN_T = 7, SKIN_HELD = 8, SKIN_SUMS = 9;
+struct Skin {
+    float y[2][MODES];   // the modes beside the liquid and the gas, K
+    float t, t0;         // of the wall now and at its start, from the saturation the run starts at, K; NaN: not begun
+    float wet;           // the liquid's share of the face; below 0: not begun
+    float area;          // 1/m of a cell's volume
+    int id, inner, next; // the cell, the one further in where that one is small, and the next; -1: none
+    int dir, patch;      // the side the wall is on as `Globals::side`; of `Globals::outside`
+};
+struct Outside { // what a patch has behind it: the wall held, a flux q, or a film h to the temperature t
+    int kind, layer;     // 0, 1, 2; is the fluid's layer by its history, or by the cells
+    float q, h, t, cap;  // W/m2, W/(m2 K), K from the start's saturation, J/(m2 K)
+};
+
 struct Ctl {
     double t, t_stop, t_end, dt, dt_prev, kick, dt_free;
     double geff[3], om[3], omd[3], pose[6];
@@ -93,9 +110,10 @@ struct Ctl {
     float too_old;                          // by what the ages are to be multiplied, for the books of that heat
     float b_break, exchange;                // the renewal by breaking, 1/s; the share of the surface that exchanges heat
     Gas gas;
+    long long skin[SKIN_SUMS];
 };
 
-struct Row { double v[53]; };
+struct Row { double v[62]; };
 
 // A cell that a wall cuts or a plate touches, or a closed one next to those
 // (THEORY.md 12.2): the tank is where m.x < w, x in cells from the centre.
@@ -173,6 +191,14 @@ struct Globals {
     // Buoyancy inside the phases (THEORY.md 15); 0 without vof.buoyancy.
     float expand[2];       // thermal expansion, 1/K
     float level[2];        // the temperature, as `th` holds it, at which the phase has its stated density
+    // Walls with a history (THEORY.md 16); 0 without them.
+    Skin *skin;
+    long long *gain[2];    // heat for a cell from its walls, K cells, 2^-44
+    int *skin_cell;        // the cells beside them, each once
+    int skins, skin_cells;
+    Outside outside[6];
+    float kappa[2], cell_volume, modes_rest;                           // W/(m K), m3; what the modes leave out of a slab's heat
+    float mode_rate[MODES], mode_share[MODES], mode_far[FIRST], pad2;  // see src/wall.rs
 };
 
 extern __constant__ Globals G;

@@ -25,6 +25,7 @@ pub mod saturation;
 pub mod solver;
 pub mod tank;
 pub mod verify;
+pub mod wall;
 
 /// One line for the user; nothing here is recovered from by its kind.
 #[derive(Debug, Clone, PartialEq)]

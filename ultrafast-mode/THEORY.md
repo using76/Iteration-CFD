@@ -1574,3 +1574,153 @@ The two walls agree to every digit printed: the runs are steady. In a ship's tan
 the layers at its walls are far thinner than a cell. There this gives the direction of the flow and
 layers of temperature, not the heat that a wall passes: there is no wall law and no turbulence (10).
 `ofgpu-vof` has no such force, so `verify` takes such a case with `-fine` only.
+
+## 16. Walls that pass heat
+
+`patches.<wall>.T` of the type `externalConvection` (`h`, `TInf`), the key `wall` (the wall's own heat,
+`rhoCpDelta`, J/(m2 K), and `TStart`) and the key `"layer": "age"` make a wall one with a history. Once a
+case has such a wall, every wall of it through which heat passes is solved here, once a step, after the
+transport and before phase change, and the sweeps' own conduction to it is off. Without one nothing
+is launched and nothing changes. Everything below is derived from the heat equation; nothing is fitted.
+
+### 16.1 The layer
+
+The fluid within a depth `L` of the wall, the cell beside it (with the next one inward if it is a cut cell
+less than half full), is a slab with one wall at `T_w` and the far side insulated. What passes the far side
+is known from the cells and is put in below. The slab's modes are `sin(x_n z/L)`, `x_n = pi (n + 1/2)`,
+and what its mean lacks is
+
+    T_w - mean = sum s_n y_n,   s_n = 2/x_n^2,   sum s_n = 1
+    dy_n/dt = -(a x_n^2/L^2) y_n + dT_w/dt
+
+so over a step with the wall moving by `dw`, evenly, and `z_n = a x_n^2 dt/L^2`, the slab takes per area
+
+    rho cp L [ sum s_n y_n (1 - e^-z_n) + dw sum s_n (1 - (1 - e^-z_n)/z_n) ]
+
+It is exact for any step and any past. An age alone, as at the free surface (9.2), would not do: a wall
+that cools gives less than one held at its present temperature for as long. In a sketch of the scheme in one
+dimension the age gave some 18 % too much by the time the wall had lost 57 % of its heat.
+
+Sixteen modes a phase are kept (`src/wall.rs`). The first 4 are themselves. The other 12 are lumps; the
+lump from `n = m` takes the modes `m` to `2 m - 1`, `m` = 4, 8, ... 8192:
+
+    S = sum s_n over the lump,   x = 2 ln 2/(pi S),   its rate a x^2/L^2
+
+That `x` makes a row of lumps give the half space's `2 sqrt(a t/pi)` in the mean over `ln t`; the error
+swings about it by 1.04 %. The rest, 1.2e-5 of the slab, follows the wall at once.
+
+| cell, liquid nitrogen (a = 8.8e-8 m2/s) | fastest lump, `L^2/(a x^2)` | slowest mode |
+|---|---|---|
+| 10 mm | 0.9 us | 460 s |
+| 25 mm | 6 us | 48 min |
+| 50 mm | 22 us | 3.2 h |
+
+Below the first the heat of a step is too small by the missing modes, far under any step of this program.
+Beyond the second the slab is at rest with its wall and the cells conduct as they would without a history,
+so there is no longest time.
+
+### 16.2 Counted once
+
+The cells hold the heat; the modes only say how it lies in the slab. Before each step the modes are made to
+agree with the cells: `sum s_n y_n = T_w - mean`.
+
+- What the cell beyond conducted, a rise `f` of the slab's mean, went in at the far side: `y_n -= x_n (-1)^n f`
+  for the four exact modes; a lump has as many of one sign as of the other. That is the flux the cells had
+  already, taken from the same two temperatures.
+- All else that moved the mean (flow, phase change) moved all of the slab alike: every `y_n` by one amount.
+
+So a wall's flux is what the history says and nothing on top: the by-cell conduction to that wall is off,
+and what the walls gave is the tank's gain to 0.14 % at worst (W5).
+
+Conduction and the wall take turns in a step. After a change of the step the flux of a wall settles within
+some steps: 4.4, 2.3 and 1.2 % at once on halving steps with `a dt/L^2` = 0.1, 0.05 and 0.025, with
+`"layer": "none"` too. In a tank `a dt/L^2` is some 1e-5, and nothing is seen of it.
+
+### 16.3 Wetting
+
+Each phase has its modes on its share of the wall's face. Where the share grows, the new part has met fluid
+of the mean temperature with no layer, `y_n = T_w - mean`, and the modes are the mean of the two by area. The
+equations are linear, so that is exact for the sum of patches of any age. Where it shrinks the rest keeps
+its own. A wall that is left forgets the phase.
+
+### 16.4 The wall and what is outside
+
+    C dT_w = q_out dt - (what the fluid takes),   q_out = q  or  h (T_inf - T_w)
+
+`C` is `rhoCpDelta`: one temperature through the wall, none along it. The fluid's part is linear in `dw`, so the
+step is solved, not iterated. The film sees the mean of an exponential over the step, so a wall alone is exact
+for any step. Without `wall`, `C = 0`: the wall has the temperature at which it passes on what it gets.
+A cut cell's wall has the cut's area.
+
+Memory: 164 bytes an element (a cell's side on a wall; a cell in a corner of a box has three), 4 a cell beside
+a wall and 16 a cell of the mesh; at 96 x 64 x 64 36 bytes a cell of the mesh in all.
+
+### 16.5 Limits
+
+- **The history stays on the wall while the liquid slides past.** Liquid that streams along a wall without
+  uncovering it is taken as resting: too little heat where the stream brings new liquid.
+- **No natural convection in the layer.** A real one stops growing once the flow along the wall has crossed
+  it: in the exact solution of a layer that grows on an endless vertical wall the fluid moves at most at
+  `u = c g beta dT t`, `c` = 0.130 at nitrogen's Prandtl number of 2.27 (worked out from
+  the two equations, both of similarity form), and has gone the wall's height `H` after
+
+      t = sqrt(2 H/(c g beta dT))
+
+  Nitrogen at 1 atm (`beta` = 5.67e-3 1/K): **17 s** for 1 m and 1 K, 5 s for 1 m and 10 K, 53 s for 10 m and
+  1 K, the layer then 1 to 4 mm. From then on a wall *held* at a temperature gives too little here, by about
+  `sqrt(t_c/t)`: a fifteenth part after an hour for 1 m and 1 K. `"buoyancy": true` does not mend it on cells
+  thicker than the layer. **This is an estimate of the size; it was not measured.**
+- With a small `h` that does not matter under liquid: after an hour the resting layer still passes
+  4.6 W/(m2 K), against an `h` of 0.05. In the gas it passes 0.057, no more than such an `h` itself, so there the
+  heat of a dry wall is too small as well.
+- **No boiling.** Liquid nitrogen or hydrogen on a wall some kelvin above saturation boils and takes far more.
+- One temperature through the wall: no foam with a history of its own, no conduction along the wall from its
+  dry to its wet part.
+
+### 16.6 Measured
+
+`tests/wall.rs` and `w5` of `tests/closed.rs`.
+
+| gate | bar | largest |
+|---|---|---|
+| W1, slab between a film (Biot 2) and a cold wall: flux at Fourier 0.02 to 2, both layers | 1 % | 0.09 % |
+| W1, steady: what comes against what leaves, 20 steps before the end | 1 % | 0.12 % |
+| the same in the last step, half as long as those before (16.2), not judged | - | 4.0 % |
+| W2, wall alone, steps of 2 and 5 s | 0.1 % | 0.002 % |
+| W3, wall held, 10, 25 and 50 mm, from 20 ms to 20 s | 3 % | 1.04 % |
+| W3, the same from 2.5 s to an hour | 3 % | 1.04 %; at the hour -0.25, +0.91, -0.31 % |
+| W3, wall with a heat of its own, both spans | 3 % | 1.01 %; at the hour -0.18, +0.41, -0.07 % |
+| W3, the first step, 2 ms | - | held 0.08 %, own heat 0.35 % |
+| W3, gas for 2 s, then liquid | 3 % | 0.94 % |
+| W3, a full lying cylinder, R 0.1 m, cells of 22 and 11 mm, to 20 s | 3 % | 1.6 % |
+| the same on 5.5 and 2.8 mm, after 20 s | 3 % | **4.4 and 3.9 %, missed** |
+| W5, sealed tank rolling 4 degrees, 6 s (nitrogen, hydrogen; box, cylinder): energy against the walls' heat | 1 % | 0.14 % |
+| W6, the graph against the kernels one by one | every bit | met |
+| W6, speed without the keys, 393 thousand cells | 5 % | 0.2 % |
+| W6, all six walls with a history against insulated ones | 5 % | 4.6 % by the least, **5.9 % by the median of 7, missed** |
+
+**Waves up and down a warm wall.** The reviewer's runs, no gate: a slice of nitrogen 0.1 m wide and 0.05 m
+deep, swayed at its first period of 0.374 s, both side walls held 1 K above the liquid. The reference has cells
+of 0.1 mm, `"layer": "none"`, about a fifth of the thermal layer after 1 s and two
+thirds of the viscous one. Heat of the walls, mJ, at 5, 10 and 20 s:
+
+| sway | the reference | this layer on 5 mm cells | apart |
+|---|---|---|---|
+| none | 127, 181, 260 | 125, 177, 250 | -1, -3, -4 % |
+| 0.2 mm | 146, 282, 527 | 168, 324, 574 | +15, +15, +9 % |
+| 0.4 mm | 174, 378, 664 | 203, 394, 700 | +17, +4, +5 % |
+
+The waves give the walls 2.0 and 2.6 times the heat of the liquid at rest, and the layer finds that on cells
+ten times as thick as it is. Much of what is left is the reference's own error: on cells of 0.05 mm, a run that
+got to 3 s, the 0.4 mm sway gives 85.5 and 124.6 mJ at 2 and 3 s, the reference 83.3 and 109.9, this layer 91.5
+and 126.2 (+7 and +1 %). Some excess is to be expected: a strip that is covered again meets liquid from beside the
+wall, warm already, and not the mean of the cells.
+
+**In a fluid that conducts far better than it is viscous
+the distance is large:** 58 % after 8 s at a Prandtl number of 0.02, where the warm layer slides with the liquid.
+The cryogens have 1 to 3.
+
+The round wall's reference is the heat equation's own expansion short of the axis,
+`q = k dT (1/sqrt(pi a t) - 1/(2 R))`. Its misses come where the layer is as thick as a third of a cell and
+more, and the cut cells have to conduct it on; the likely cause is their conduction, of first order (12.3). It
+was not tested apart.

@@ -18,6 +18,7 @@ use crate::motion::Path6;
 use crate::tank::Tank;
 use crate::program::{walk, Arg, Graph, Kernel, Op};
 use crate::{fail, Error, Result};
+use crate::wall::{self, Patch};
 
 /// Rows the ring holds, so the most steps of one batch.
 const RING: usize = 64;
@@ -95,6 +96,9 @@ pub struct Solver {
     _slots: Buf<i32>,
     _walls: Buf<Wall>,
     _near: Buf<i32>,
+    skins: Buf<Skin>,
+    _skin_cells: Buf<i32>,
+    _gains: Buf<i64>,
     awake: Buf<i32>,
     ctl: Buf<Ctl>,
     _ring: Buf<Row>,
@@ -427,6 +431,30 @@ impl Solver {
             (g.nears, g.cuts, g.opens, g.second, g.rims) = (t.nears, t.cuts, t.opens, t.second, t.rim.len() as i32);
             (g.slot, g.wall, g.walls, g.counted) = (slots.at, walls.at, t.walls.len() as i32, t.counted);
         }
+        // Walls with a history (THEORY.md 16).
+        let skins_on = wall::with_history(&case);
+        let patches = wall::patches(&case);
+        let skins = match &shaped {
+            Some(t) => wall::of_tank(&t.walls, &t.cap, &t.open, &lev[0], h, !three, &patches.0),
+            None => wall::of_box(n, &lev[0], h, &patches),
+        };
+        let mut beside: Vec<i32> = skins.iter().flat_map(|s| [s.id, s.inner]).filter(|c| *c >= 0).collect();
+        beside.sort_unstable();
+        beside.dedup();
+        let skin_list = gpu.zeros::<Skin>(skins.len())?;
+        let skin_cells = gpu.zeros::<i32>(beside.len())?;
+        let gains = gpu.zeros::<i64>(if skins_on { 2 * full } else { 0 })?;
+        if skins_on {
+            skin_list.write(&gpu, &skins)?;
+            skin_cells.write(&gpu, &beside)?;
+            (g.skin, g.skin_cell, g.gain) = (skin_list.at, skin_cells.at, [gains.at, gains.at + 8 * full as u64]);
+            (g.skins, g.skin_cells) = (skins.len() as i32, beside.len() as i32);
+            patches.0.iter().enumerate().for_each(|(i, p): (usize, &Patch)| g.outside[i] = p.outside);
+            let (m, q) = (wall::modes(), case.heat.as_ref().expect("a temperature"));
+            (g.mode_rate, g.mode_share) = (m.rate.map(|v| v as f32), m.share.map(|v| v as f32));
+            (g.mode_far, g.modes_rest) = (m.far.map(|v| v as f32), m.rest as f32);
+            (g.kappa, g.cell_volume) = (q.kappa.map(|v| v as f32), h.iter().product::<f64>() as f32);
+        }
         let shorts = gpu.zeros::<u16>(if case.heat.is_some() { full } else { 0 })?;
 
         let grid = |n: [usize; 3]| [n[0].div_ceil(32) as u32, n[1].div_ceil(8) as u32, n[2] as u32];
@@ -504,6 +532,9 @@ impl Solver {
             g.vol = cap.map(|c| (c / (case.rho[0] * q.latent)) as f32);
             for (s, t) in q.sides.iter().enumerate() {
                 (g.tbc[s], g.tval[s]) = match t {
+                    // a wall with a history is solved by itself, once a step
+                    _ if skins_on && case.sides[s] == Side::Wall => (0, [0.0; 2]),
+                    Thermal::Behind(_) => (0, [0.0; 2]),
                     Thermal::Insulated => (0, [0.0; 2]),
                     Thermal::Held(t) => (1, [(t - q.t_sat) as f32; 2]),
                     Thermal::Flux(w) => (2, cap.map(|c| (w / c) as f32)),
@@ -544,6 +575,7 @@ impl Solver {
                 }
             }
             (g.wbc, g.wval) = match t.wall {
+                _ if skins_on => (0, [0.0; 2]),
                 Thermal::Held(t) => (1, [(t - q.t_sat) as f32; 2]),
                 Thermal::Flux(w) => (2, std::array::from_fn(|p| (w / (case.rho[p] * q.cp[p])) as f32)),
                 _ => (0, [0.0; 2]),
@@ -649,6 +681,10 @@ impl Solver {
         if g.wbc != 0 {
             step.push(k("wallHeat", list, LIST, &[])?);
         }
+        if g.skins > 0 {
+            step.push(k("skinHeat", [(g.skins as u32).div_ceil(256), 1, 1], BLOCK, &[])?);
+            step.push(k("skinGive", over(g.skin_cells), LIST, &[])?);
+        }
         if case.heat.is_some() {
             for name in ["surfaceAge", "surfaceHeat", "exchangeHeat", "evaporate"] {
                 step.push(on(name, &[])?);
@@ -684,7 +720,7 @@ impl Solver {
         let mut s = Self {
             ops, first_row, graph, slots: [slot()?, slot()?], totals: Totals::default(), parts, pad,
             batch: if cells_all < 8_000_000 { 16 } else { 4 },
-            floats, _bytes: bytes, _doubles: doubles, _longs: longs, _shorts: shorts, _slots: slots, _walls: walls, _near: near, awake, ctl, _ring: ring, gpu, g, case,
+            floats, _bytes: bytes, _doubles: doubles, _longs: longs, _shorts: shorts, _slots: slots, _walls: walls, _near: near, skins: skin_list, _skin_cells: skin_cells, _gains: gains, awake, ctl, _ring: ring, gpu, g, case,
         };
         if let Some(t) = &shaped {
             for d in 0..3 {
@@ -704,7 +740,17 @@ impl Solver {
 
     /// Bytes on the device.
     pub fn memory(&self) -> usize {
-        self.floats.len * 4 + self._bytes.len + self._doubles.len * 8 + self._longs.len * 8 + self._shorts.len * 2 + self._slots.len * 4 + self._walls.len * size_of::<Wall>() + self._near.len * 4
+        self.floats.len * 4 + self._bytes.len + self._doubles.len * 8 + self._longs.len * 8 + self._shorts.len * 2 + self._slots.len * 4 + self._walls.len * size_of::<Wall>() + self._near.len * 4 + self.skin_memory()
+    }
+
+    /// Bytes of that which walls with a history need.
+    pub fn skin_memory(&self) -> usize {
+        self.skins.len * size_of::<Skin>() + self._skin_cells.len * 4 + self._gains.len * 8
+    }
+
+    /// The walls with a history, as they are now.
+    pub fn skins(&self) -> Result<Vec<Skin>> {
+        self.skins.read(&self.gpu)
     }
 
     /// Bytes of that which a tank that is not its box needs more than the box.
