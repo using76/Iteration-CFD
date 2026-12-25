@@ -36,6 +36,8 @@ formulas.
 | `src/report.rs` | original | THEORY.md 11; the calendar's rule for leap years |
 | `src/solver.rs` | original | THEORY.md 5.2, 6, 8 and 9 |
 | `src/tank.rs` | original, literature | THEORY.md 12: the shapes and their shares by Gauss's quadrature; open shares after Hirt and Sicilian 1985 and Johansen and Colella 1998, as known methods, the papers not opened; the small-cell rule designed here; the first mode by inverse iteration with conjugate gradients and Jacobi's rotations, textbook methods |
+| `src/saturation.rs` | literature, original | THEORY.md 13.3: published equations of state, transport equations and surface tensions, each named with its paper, table and range at the head of the file, coefficients typed from the papers opened, two of them corrected by the same papers' tables; the solution for saturation and three fits of surface tension are this file's own. No code or data of CoolProp or REFPROP |
+| `cases/nitrogenTank.jsonc` | original | |
 | `src/verify.rs` | original, literature | THEORY.md 11; the options and lines of `ofgpu-vof` (`rust/src/bin/vof.rs`); FNV-1a, the hash of Fowler, Noll and Vo, from its published definition; `signal` of the C standard |
 | `build.rs` | carried over | the pattern of `rust/build.rs`; `cuda/uf.cu` is compiled twice, for a box and for a tank with a shape |
 | `tests/common/mod.rs`, `tests/compare.rs`, `tests/exact.rs`, `tests/plane.rs`, `tests/pressure.rs`, `tests/reader.rs`, `tests/speed.rs` | original | |
@@ -44,6 +46,7 @@ formulas.
 | `tests/flow.rs` | literature | Lamb, *Hydrodynamics*, art. 231 (two layers); Landau and Lifshitz, *Fluid Mechanics*, sections 24 and 25 (the damping) |
 | `tests/sealed.rs` | original | tanks at rest drawn at random, and moving tanks of cryogenic liquids |
 | `tests/tank.rs` | original, literature | closed forms of volumes and surfaces; the zeros of J1' and the mechanical analogy of a cylinder as in Ibrahim, *Liquid Sloshing Dynamics*, 2005; the first modes of a lying cylinder and a sphere half full as known from McIver 1989, the paper not opened, each found again by the eigenproblem of THEORY.md 12.4; the plate's frequency solved here, not taken from Evans and McIver 1987 |
+| `tests/saturation.rs` | original, literature | points of NIST's Chemistry WebBook (SRD 69), read 2026-12-25; check values and table rows of the papers of THEORY.md 13.3 |
 | `tests/verify.rs`, `tests/stand_in/vof.rs` | original | the figures of a report worked out again from THEORY.md 11.1 alone; a stand-in for `ofgpu-vof` |
 | `tests/vortex.rs` | literature, original | Taylor and Green's vortex; Saint-Venant's torsion constant of a square bar (the liquid in a box that turns); a pair of vortices |
 | `tests/data/*.csv` | original | results of this repository's `ofgpu-vof`; each file states the commit, the case and the options |

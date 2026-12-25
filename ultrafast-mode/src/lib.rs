@@ -20,6 +20,7 @@ pub mod program;
 #[allow(clippy::if_same_then_else)]
 pub mod regex;
 pub mod report;
+pub mod saturation;
 pub mod solver;
 pub mod tank;
 pub mod verify;

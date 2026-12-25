@@ -1,0 +1,60 @@
+// A tank of liquid nitrogen by its name: 1.2 x 0.8 x 0.8 m, half full, open at
+// the top, the liquid 2 K above saturation, rolling 2 degrees either way near
+// its first natural period of 1.40 s.
+//
+// Run: ofgpu-ultrafast cases/nitrogenTank.jsonc
+// Check: ofgpu-ultrafast verify cases/nitrogenTank.jsonc -with <ofgpu-vof>
+//
+// The densities, viscosities, heat capacities and conductivities of both
+// phases, the saturation temperature and the latent heat come from vof.fluid
+// and vof.pressure (THEORY.md 13); the start of the run prints each of them. A
+// number stated in vof.phases or vof.phaseChange goes before the table's.
+{
+  "name": "nitrogenTank",
+  "mesh": {
+    "kind": "cartesian",
+    "bounds": { "min": [0, 0, 0], "max": [1.2, 0.8, 0.8] },
+    "cells": [48, 32, 32],
+    "boundaries": { "xmin": "x0", "xmax": "x1", "ymin": "floor", "ymax": "top", "zmin": "z0", "zmax": "z1" }
+  },
+  "physics": {
+    "gravity": [0, -9.81, 0],
+    // Needed by ofgpu-vof's format and read by nothing here.
+    "fluid": { "nu": 2.0e-7, "Pr": 0.71, "Prt": 0.85, "TRef": 77.355 },
+    "buoyancy": "densityRatio"
+  },
+  "vof": {
+    "fluid": "nitrogen",
+    "pressure": 101325, // Pa, absolute
+    // "layer" is for ofgpu-vof; here the surface has its layer always.
+    "phaseChange": { "model": "InterfaceHeat", "layer": "age" },
+    "motion": {
+      "centre": [0.6, 0, 0.4],
+      "rampTime": 1.4,
+      "rotation": { "z": [ { "amplitude": 2, "period": 1.4 } ] }
+    }
+  },
+  "patches": [
+    { "match": "top", "kind": "open", "p": { "type": "fixedValue", "value": 0 } },
+    { "match": ".*", "kind": "wall", "T": { "type": "zeroGradient" } }
+  ],
+  "initial": {
+    "U": [0, 0, 0], "p": 0, "alpha": 0,
+    "T": 77.355,
+    "regions": [ { "box": { "min": [-1, -1, -1], "max": [2, 0.4, 2] }, "alpha": 1, "T": 79.355 } ]
+  },
+  // From here on for ofgpu-vof alone, which reads the case through verify.
+  "numerics": {
+    "algorithm": { "kind": "PIMPLE", "correctors": 3 },
+    "ddt": "Euler",
+    "div": { "default": "Gauss upwind", "div(rhoPhi,U)": "Gauss linearUpwind grad(U)" },
+    "grad": "Gauss linear",
+    "laplacian": { "snGrad": "uncorrected", "nonOrthogonalCorrectors": 0 },
+    "relaxation": { "U": 1 },
+    "solvers": [
+      { "match": "p_rgh", "solver": "PCG", "preconditioner": "DIC", "tolerance": 1e-8, "relTol": 0.001, "maxIter": 2000 },
+      { "match": "(U|T)", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-8, "relTol": 0, "maxIter": 200 }
+    ]
+  },
+  "run": { "endTime": 5, "deltaT": 0.001, "maxDeltaT": 0.004, "adjustTimeStep": true, "maxCo": 0.4 }
+}

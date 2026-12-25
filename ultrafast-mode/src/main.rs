@@ -87,6 +87,15 @@ fn describe(case: &Case) {
     for i in 0..2 {
         println!("  {}: rho {} kg/m3, mu {} Pa s", case.phases[i], case.rho[i], case.mu[i]);
     }
+    if let Some(f) = &case.fluid {
+        println!(
+            "  {} at {} Pa: saturated at {:.5} K, molar mass {:.5} g/mol; where each number comes from:",
+            f.fluid.name(), f.pressure, f.at.t, 1e3 * f.at.molar_mass
+        );
+        for (key, value, unit, own) in &f.values {
+            println!("    {key} = {value} {unit} ({})", if *own { "the case" } else { "the table" });
+        }
+    }
     let names = ["x-", "x+", "y-", "y+", "z-", "z+"];
     let sides: Vec<String> = (0..6)
         .map(|s| match case.sides[s] {

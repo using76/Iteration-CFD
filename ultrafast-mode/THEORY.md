@@ -1279,3 +1279,101 @@ behind a drop that slides along the wall. On the large mesh the largest sum of 3
 tenth 182 to 233, the hundredth 100; in the box the largest is 130. By the sum of 12.1 the cylinder needs 78 and 67
 steps where it needed 90 and 93. The shares take 45 to 65 bytes a cell of the box more. A box
 without `vof.tank` costs what it did, and ten such cases gave the same bytes as before.
+
+## 13. Fluids by name
+
+### 13.1 What the name gives
+
+`vof.fluid` and `vof.pressure` (absolute) stand for the numbers of a liquid and its vapour at
+saturation at that pressure: rho, mu, cp and kappa of both, sigma, the saturation temperature and
+the latent heat. They are worked out once, on the host, and written into the case where it states
+no number of its own, rounded to nine digits; the solver sees a case with its numbers typed in.
+They stay constant during the run. The start of the run prints each number and where it comes from.
+`verify` gives `ofgpu-vof` the numbers, sigma among them, which this solver does not apply.
+
+The range is the triple point to 0.9 Tc. Outside it, and for a name it does not know, the program
+refuses and prints the range. Carbon dioxide at 1 atm is such a case: no liquid below 5.18 bar.
+
+### 13.2 Saturation
+
+`src/saturation.rs` has one equation a fluid for the Helmholtz energy, a = a0(T, rho) + ar(delta, tau),
+delta = rho/rhoc, tau = Tc/T. The derivatives of ar up to the second are carried along as numbers,
+not written out by hand. With them
+
+    p     = rho R T (1 + delta ar_d)
+    cv/R  = cp0/R - 1 - tau^2 ar_tt
+    cp/R  = cv/R + (1 + delta ar_d - delta tau ar_dt)^2 / (1 + 2 delta ar_d + delta^2 ar_dd)
+
+Saturation is p and the Gibbs energy equal in both phases, by Newton's method on p with
+dg_v - dg_l = (1/rho_v - 1/rho_l) dp; the latent heat is the difference of the enthalpies, in which
+the ideal gas's part cancels. The saturation temperature is Newton's method on ln p over 1/T with
+Clapeyron's slope. No curve is fitted to saturation, so p, the densities and the latent heat agree
+with one another.
+
+`Fluid::vapour(p, T)` gives the vapour above saturation to 300 K: rho by the equation, cp of the
+ideal gas, mu and kappa of the dilute gas. The flow does not use it yet.
+
+### 13.3 Sources
+
+All opened on 2026-12-25; JPCRD is J. Phys. Chem. Ref. Data. Nothing was taken from a program.
+
+| | nitrogen | hydrogen, para and normal | carbon dioxide | methane | oxygen |
+|---|---|---|---|---|---|
+| equation of state | Span et al. 2000, JPCRD 29, 1361 | Leachman et al. 2009, JPCRD 38, 721 | Span & Wagner 1996, JPCRD 25, 1509 | Setzmann & Wagner 1991, JPCRD 20, 1061 | Schmidt & Wagner 1985 as printed by Stewart et al. 1991, JPCRD 20, 917 |
+| its range, K | 63.151 to 1000 | triple point to 1000 | 216.592 to 1100 | 90.6941 to 625 | 54.361 to 300 |
+| mu | Lemmon & Jacobsen 2004, Int. J. Thermophys. 25, 21 | dilute: Assael et al. 1986, JPCRD 15, 1315 (20 to 2200 K); dense: McCarty & Weber 1972, NBS TN 617 (under 100 K) | Fenghour et al. 1998, JPCRD 27, 31 (200 to 1500 K) | Friend et al. 1989, JPCRD 18, 583 (91 to 600 K) | as nitrogen |
+| kappa | as mu | Assael et al. 2011, JPCRD 40, 033101 | Huber et al. 2016, JPCRD 45, 013102 | as mu | as nitrogen |
+| sigma | own fit | Corruccini 1965, NBS TN 322 | Jasper 1972, JPCRD 1, 841 (243 to 303 K) | own fit | own fit |
+
+The own fits are A (1 - T/Tc)^n to measured points in NIST's ThermoML archive: nitrogen 80 to 120 K
+and oxygen 80 to 132 K (Baidakov et al. 2008, Fluid Phase Equilib. 270, 116), methane 95 to 170 K
+(Baidakov et al. 2011, the same 301, 67). They lie within 0.7, 0.3 and 1.1 % of the points.
+
+Not opened: Muzny et al. 2013 (viscosity of hydrogen), Mulero et al. 2012 (surface tensions),
+Schmidt & Wagner 1985, Laesecke & Muzny 2017 (viscosity of carbon dioxide). The table names what
+stands in their place.
+
+**Two numbers differ from what the papers print**, because the paper's own table contradicts them:
+
+- TN 617, Eq. 15, prints 3868.092 for the third coefficient. With it the viscosity of the liquid is
+  32 to 72 % below the note's table of saturated states. The missing part goes as the cube of the
+  density and is ten times the coefficient: 38680.92 gives the table within 0.4 % from 25 to 30 K,
+  1.2 % at 20 K and 2.1 % at 14.4 K, and stands in the code. What is left at the cold end is not explained.
+- Friend et al., Eq. 16, print 11 for the liquid's delta_sigma. With it kappa of the liquid is a
+  third below their Table A2 at 144 K; with 1 it is within 0.5 % from 92 to 170 K, and 1 stands in the code.
+
+Continued beyond the range of the source: the dilute viscosity of hydrogen from 20 K to the triple
+point, sigma of carbon dioxide from 243 to 217 K, sigma of hydrogen above the boiling point.
+Normal hydrogen's dense part of mu is parahydrogen's.
+
+### 13.4 Gates
+
+`tests/saturation.rs`. The web book is NIST's (SRD 69), read 2026-12-25, six or seven temperatures a
+fluid from the triple point to 0.9 Tc. It rests on the same equations of state, so for p, rho, cp and
+the latent heat F1 and F2 check the coefficients and the solution, not the equations.
+
+| | bar | largest |
+|---|---|---|
+| F1 triple point, boiling point (carbon dioxide: at 1 MPa) | 0.05 K | 0.0014 K |
+| F1 latent heat there | 0.5 % | 0.0003 % |
+| F2 p, rho of both phases, latent heat | 0.5, 0.2 and 1, 0.5 % | 0.001 % |
+| F2 cp of both phases | 3 % | 0.001 % |
+| F2 kappa of both phases | 3 % | 0.7 % |
+| F2 mu: nitrogen, oxygen; carbon dioxide | 3 % | 0.001 %; 1.5 % |
+| F2 mu of hydrogen, liquid | 3 % | **3.2 % at 17 K** |
+| F2 mu of hydrogen, vapour | 3 % | **10.7 % at 26 K** |
+| F2 mu of methane, liquid and vapour | 3 % | **4.6 % at 92 K, 8.4 % at 170 K** |
+| F2 sigma: nitrogen, oxygen, parahydrogen, methane | 3 % | 1.7 % |
+| F2 sigma of carbon dioxide | 3 % | **4.0 % at 217 K** |
+| F2 sigma of normal hydrogen | 3 % | **21 % at 29 K** |
+| F3 Clapeyron's relation | 0.5 % | 3e-5 % |
+| F4 p_sat(T_sat(p)) = p | 1e-10 | 3.4e-14 |
+| F5 by name, and by the numbers it prints; `ofgpu-vof` on the copies that `verify` makes of the two, 0.3 s | the same bytes | the same |
+
+The bold rows are missed. For them the web book takes later correlations that could not be opened;
+the older ones here come back with their own papers' tables as said above. The solver has no surface
+tension, and the vapour's viscosity hardly moves a tank.
+
+F6: the nitrogen (1 atm), parahydrogen (1 atm) and carbon dioxide (223 K) typed into the tests before
+there was a table differ from it by 4.4 % at most: kappa of the vapour, nitrogen +4.4 %, carbon dioxide
++4.2 %; mu of liquid carbon dioxide -4.3 %; kappa of liquid hydrogen +2.8 %; every other by 1.7 % or less.

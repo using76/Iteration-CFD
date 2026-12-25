@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
-use crate::case::{strip_jsonc, Case};
+use crate::case::{strip_jsonc, write_numbers, Case};
 use crate::compare::{compare, Table, ALIKE, ALIKE_OWN_CASE};
 use crate::report::{self, Lang, Report, Side};
 use crate::{fail, Error, Result};
@@ -212,7 +212,10 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
         _ => None,
     };
     // What the report asks of the case beyond what this solver keeps of it.
-    let vof = parse_case(&bytes)?["vof"].take();
+    let mut vof = parse_case(&bytes)?["vof"].take();
+    if let Some(vof) = vof.as_object_mut() {
+        write_numbers(vof)?;
+    }
     let r = Report {
         lang: cli.lang, file: cli.case.clone(), own_case: cli.accurate_case.clone(), case, until, fine: cli.fine, fast, other, compared,
         tension: vof["sigma"].as_f64().is_some_and(|s| s != 0.0),
@@ -230,17 +233,21 @@ fn parse_case(bytes: &[u8]) -> Result<Value> {
 }
 
 /// The case as `ofgpu-vof` is to read it: the same bytes, unless its mesh is
-/// another, it names a motion table beside itself, it states `renewal`, which
-/// is this solver's own key and would be refused there, or a wall states no `T`
-/// where heat is solved: `ofgpu-vof` would hold it at its starting temperature,
-/// and is told the insulated wall that this solver takes it for. A mesh from
-/// files is named by its whole path.
+/// another, it names a fluid, whose numbers are written out for a program that
+/// does not know the name, it names a motion table beside itself, it states
+/// `renewal`, which is this solver's own key and would be refused there, or a
+/// wall states no `T` where heat is solved: `ofgpu-vof` would hold it at its
+/// starting temperature, and is told the insulated wall that this solver takes
+/// it for. A mesh from files is named by its whole path.
 fn copy_for(cli: &Cli, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut v = parse_case(bytes)?;
     let mut table = Vec::new();
     let mut same = true;
     if let Some(n) = cli.accurate {
         v["mesh"]["cells"] = json!(n);
+        same = false;
+    }
+    if v["vof"].as_object_mut().map_or(Ok(None), write_numbers)?.is_some() {
         same = false;
     }
     let beside = |name: &str| {
@@ -522,6 +529,14 @@ mod tests {
         let heat = br#"{ "vof": { "phaseChange": { "layer": "age", "initialAge": 5, "renewal": "none" } } }"#;
         let copy = parse_case(&copy_for(&cli, heat).unwrap().0).unwrap();
         assert_eq!(copy["vof"]["phaseChange"], json!({ "layer": "age", "initialAge": 5 }));
+        // A fluid's name becomes its numbers, and the case's own stay.
+        let named = br#"{ "vof": { "fluid": "nitrogen", "pressure": 101325, "sigma": 0, "phaseChange": { "model": "InterfaceHeat", "TSat": 77.4 } } }"#;
+        let copy = parse_case(&copy_for(&cli, named).unwrap().0).unwrap()["vof"].take();
+        assert!(copy.get("fluid").is_none() && copy.get("pressure").is_none());
+        assert_eq!((&copy["sigma"], &copy["phaseChange"]["TSat"]), (&json!(0), &json!(77.4)));
+        for i in 0..2 {
+            assert_eq!(copy["phases"][i].as_object().unwrap().len(), 5, "{copy}");
+        }
         cli.accurate = Some([8, 8, 1]);
         assert_eq!(parse_case(&copy_for(&cli, text).unwrap().0).unwrap()["mesh"]["cells"], json!([8, 8, 1]));
     }

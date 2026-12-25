@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::motion::{JsonMotion, TankMotion};
 use crate::regex::Regex;
+use crate::saturation::{Fluid, Saturated};
 use crate::tank::{Hole, Plate, Shape, Tank};
 use crate::{fail, Error, Result};
 
@@ -56,6 +57,69 @@ pub struct Heat {
     pub sides: [Thermal; 6],
 }
 
+/// `vof.fluid`: the liquid and its vapour as they are together at a pressure.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Named {
+    pub fluid: Fluid,
+    /// Absolute, Pa.
+    pub pressure: f64,
+    pub at: Saturated,
+    /// Every number the name could give and the run has a use for: its key, its
+    /// value and unit, and whether the case states it itself.
+    pub values: Vec<(String, f64, &'static str, bool)>,
+}
+
+/// Writes into `vof` the numbers of the fluid it names, where it states none
+/// itself, and takes the name out: what is left is the case with its numbers
+/// typed in. They have nine digits, which every reader takes for the same f64.
+pub fn write_numbers(vof: &mut Map<String, Value>) -> Result<Option<Named>> {
+    let Some(name) = vof.remove("fluid") else {
+        return if vof.contains_key("pressure") { fail("vof.pressure: belongs to vof.fluid, which the case does not state") } else { Ok(None) };
+    };
+    let Some(name) = name.as_str() else { return fail(format!("vof.fluid: {name}; it is a name")) };
+    let fluid = Fluid::named(name).map_err(|e| Error(format!("vof.fluid: {e}")))?;
+    let pressure = match vof.remove("pressure") {
+        None => return fail("vof.pressure: missing; vof.fluid needs the absolute pressure of the tank, Pa"),
+        Some(p) => p.as_f64().ok_or_else(|| Error(format!("vof.pressure: {p}; it is a number, Pa, absolute")))?,
+    };
+    let at = fluid.at_pressure(pressure).map_err(|e| Error(format!("vof.pressure: {e}")))?;
+    let mut values = Vec::new();
+    let mut put = |map: &mut Map<String, Value>, block: &str, key: &str, value: f64, unit| {
+        let value: f64 = format!("{value:.8e}").parse().unwrap_or(value);
+        let own = map.get(key).cloned();
+        let v = own.clone().unwrap_or_else(|| Value::from(value));
+        // what is no number the reader refuses by its key
+        values.push((format!("{block}.{key}"), v.as_f64().unwrap_or(f64::NAN), unit, own.is_some()));
+        map.insert(key.into(), v);
+    };
+    let hot = vof.contains_key("phaseChange");
+    let phases = vof.entry("phases").or_insert_with(|| Value::from(vec![Map::new(), Map::new()]));
+    if let Some([a, b]) = phases.as_array_mut().map(Vec::as_mut_slice) {
+        for (i, (v, p, state)) in [(a, at.liquid, "Liquid"), (b, at.vapour, "Vapour")].into_iter().enumerate() {
+            let Some(map) = v.as_object_mut() else { continue };
+            let block = format!("vof.phases[{i}]");
+            // one word: ofgpu-vof names a file by it
+            map.entry("name").or_insert_with(|| format!("{name}{state}").into());
+            put(map, &block, "rho", p.rho, "kg/m3");
+            if map.contains_key("nu") {
+                put(map, &block, "nu", 0.0, "m2/s");
+            } else {
+                put(map, &block, "mu", p.mu, "Pa s");
+            }
+            if hot {
+                put(map, &block, "cp", p.cp, "J/(kg K)");
+                put(map, &block, "kappa", p.kappa, "W/(m K)");
+            }
+        }
+    }
+    put(vof, "vof", "sigma", at.sigma, "N/m");
+    if let Some(change) = vof.get_mut("phaseChange").and_then(Value::as_object_mut) {
+        put(change, "vof.phaseChange", "TSat", at.t, "K");
+        put(change, "vof.phaseChange", "latentHeat", at.latent, "J/kg");
+    }
+    Ok(Some(Named { fluid, pressure, at, values }))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Region {
     pub min: [f64; 3],
@@ -72,6 +136,9 @@ pub struct Case {
     pub max: [f64; 3],
     pub sides: [Side; 6],
     pub gravity: [f64; 3],
+    /// The fluid the case names, if it names one; its numbers are in the fields
+    /// below like any others.
+    pub fluid: Option<Named>,
     pub phases: [String; 2],
     pub rho: [f64; 2],
     pub mu: [f64; 2],
@@ -198,7 +265,8 @@ impl Case {
 
     /// `dir` is where a motion table named in the file lies.
     pub fn parse(text: &str, dir: &Path) -> Result<Self> {
-        let v: Value = serde_json::from_str(&strip_jsonc(text)).map_err(|e| Error(format!("the case is not JSONC: {e}")))?;
+        let mut v: Value = serde_json::from_str(&strip_jsonc(text)).map_err(|e| Error(format!("the case is not JSONC: {e}")))?;
+        let fluid = v.get_mut("vof").and_then(Value::as_object_mut).map_or(Ok(None), write_numbers)?;
         let top = Block::new("", &v)?;
         top.only(
             &["$schema", "name", "mesh", "physics", "vof", "patches", "initial", "numerics", "run"],
@@ -372,7 +440,7 @@ impl Case {
         }
         Ok(Self {
             name: top.need("name")?,
-            cells, min, max, sides, gravity, phases: names, rho, mu, motion, velocity, alpha, regions, heat, tank, silent, end_time, notes,
+            cells, min, max, sides, gravity, fluid, phases: names, rho, mu, motion, velocity, alpha, regions, heat, tank, silent, end_time, notes,
         })
     }
 

@@ -133,9 +133,34 @@ target/release/ofgpu-ultrafast verify <케이스.jsonc> -fine
 둥근 탱크는 스텝도 최대 1.24배 더 필요합니다. 속도는 카드에 다른 해석이 없을 때 잰 값입니다.
 나머지 수치와 이유는 THEORY.md 12.5에 있습니다.
 
+## 이름으로 정하는 유체
+
+물성을 하나하나 적는 대신 유체 이름과 압력을 적을 수 있습니다.
+
+```
+"vof": { "fluid": "nitrogen", "pressure": 101325, "phaseChange": { "model": "InterfaceHeat" } }
+```
+
+- 이름: `nitrogen`, `parahydrogen`, `normalHydrogen`, `carbonDioxide`, `methane`, `oxygen`.
+- `pressure`는 탱크의 절대 압력(Pa)입니다. 그 압력의 포화 상태에서 액체와 증기의 `rho`, `mu`, `cp`, `kappa`와
+  `sigma`, `TSat`, `latentHeat`를 정합니다. 계산하는 동안에는 바뀌지 않습니다.
+- `phases`는 없어도 됩니다. 상의 이름은 `nitrogenLiquid`, `nitrogenVapour`처럼 붙습니다.
+- 케이스에 직접 적은 값이 먼저입니다. 시작할 때 값마다 표에서 왔는지 케이스에서 왔는지 출력합니다.
+  `-check`를 붙이면 계산하지 않고 값만 볼 수 있습니다.
+- 삼중점부터 임계 온도의 0.9배까지 됩니다. 벗어나면 범위를 알리고 멈춥니다. 이산화탄소는 5.18 bar 아래에서
+  액체가 없으므로 1기압은 받지 않습니다.
+- `initial.T`는 그대로 적어야 합니다. `sigma`는 이 프로그램이 쓰지 않습니다. `verify`는 이름을 숫자로 풀어
+  `sigma`까지 `ofgpu-vof`에 넘깁니다.
+- 예제: `cases/nitrogenTank.jsonc`.
+
+밀도, 포화 압력, 비열, 잠열은 NIST 웹북과 0.001 % 안에서 맞고 열전도도는 0.7 % 안에서 맞습니다. 점성과
+표면장력의 기준 3 %에는 일부가 **미달**입니다. 수소의 점성(액체 3.2 %, 증기 10.7 %), 메탄의 점성(액체 4.6 %,
+증기 8.4 %), 이산화탄소의 표면장력(4.0 %), 일반 수소의 표면장력(29 K에서 21 %)입니다. 웹북이 쓰는 최신
+식의 논문을 열 수 없어 이전 논문의 식을 썼습니다. 출처는 THEORY.md 13.3에 있습니다.
+
 ## 증발
 
-케이스에 `vof.phaseChange`가 있으면 켜집니다. 상마다 `cp`와 `kappa`, 그리고
+케이스에 `vof.phaseChange`가 있으면 켜집니다. 위의 "이름으로 정하는 유체"를 쓰지 않으면 상마다 `cp`와 `kappa`, 그리고
 `initial.T`가 필요합니다.
 
 ```
