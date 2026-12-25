@@ -564,8 +564,8 @@ export interface TankCost {
   cells: number
   /** Wall time, s: an estimate from the speeds below, not a promise. */
   fast: number
-  /** On a card that has nothing else to do, and on one that other programs keep busy. */
-  accurate: { quiet: number; busy: number }
+  /** On a card that has nothing else to do, on one that other programs keep busy, and at the `load` that was given. */
+  accurate: { quiet: number; busy: number; now: number }
 }
 
 /**
@@ -575,15 +575,15 @@ export interface TankCost {
  * period; 0.4 and the longest step the case allows). Boiling made a step 31 % longer in the one tank measured
  * (THEORY.md 17.6: hydrogen, 393 thousand cells, walls 2.8 K above boiling); near boiling it costs nothing that shows.
  */
-export function tankCost(f: TankForm): TankCost {
+export function tankCost(f: TankForm, load = 0): TankCost {
   const cells = f.cells[0] * f.cells[1] * f.cells[2]
   const h = Math.min(...tankCellSize(f).filter((_, i) => !(f.flat && i === 0)))
   const u = 0.5 * Math.sqrt(G * Math.max(f.level ?? tankExtent(f)[2] / 2, 1e-3))
   const shortest = f.motion ? Math.min(Infinity, ...TANK_MOVES.flatMap((m) => f.motion!.moves[m].map((q) => q.period))) : Infinity
   const fastSteps = f.endTime / Math.min((2 * h) / u, shortest / 40)
-  const accurate = (load: number) => TANK_SPEED.round + slowSteps * tankStepTime(cells, f.evaporation !== null, f.pressureSolver?.preconditioner ?? 'DIC', load)
+  const accurate = (share: number) => TANK_SPEED.round + slowSteps * tankStepTime(cells, f.evaporation !== null, f.pressureSolver?.preconditioner ?? 'DIC', share)
   const slowSteps = f.endTime / Math.min((0.4 * h) / u, f.accurateStep ?? Infinity)
-  return { cells, fast: 0.5 + fastSteps * (3e-4 + cells / 2.7e8) * (f.evaporation?.boiling ? 1.31 : 1), accurate: { quiet: accurate(0), busy: accurate(TANK_BUSY) } }
+  return { cells, fast: 0.5 + fastSteps * (3e-4 + cells / 2.7e8) * (f.evaporation?.boiling ? 1.31 : 1), accurate: { quiet: accurate(0), busy: accurate(TANK_BUSY), now: accurate(load) } }
 }
 
 /** Seconds in the unit a person would take: "28초", "12분". */

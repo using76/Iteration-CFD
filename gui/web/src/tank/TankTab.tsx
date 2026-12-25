@@ -3,7 +3,7 @@
 // The tank tab (GUI-02): set a tank up, run it fast or accurately, check one
 // against the other, and see what came out. The server reads and writes the case
 // file and the tables; the runs are the run manager's, as the assistant's are.
-import { newTankForm, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MG, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
+import { newTankForm, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MAP_BINARY, TANK_MG, tankCost, tankNeedsFast, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { basename, useLocale, useNow, useT, type Translate } from '../app/hooks'
 import { tankRunLabel } from '../app/runName'
@@ -17,7 +17,8 @@ import { useUiStore } from '../state/uiStore'
 import { Num, Row } from './fields'
 import { TankDrawing } from './TankDrawing'
 import { latest } from './tankFluids'
-import { estimateText, FasterCard, TankFormView, wallTime, type TankFluids } from './TankFormView'
+import { cardLoad, estimateText, FasterCard, loadText, TankFormView, wallTime, type TankFluids } from './TankFormView'
+import { TankMapPane } from './TankMapTab'
 import { TankResultsView, TankVerifyView } from './TankResultsView'
 import { showTank } from './tankView'
 import { TANK_BINARIES, tankProgress, tankRunArgs, type TankAction } from './tankRun'
@@ -39,8 +40,8 @@ function RunBar({ run, t }: { run: RunInfo; t: Translate }) {
   }, [run.id, checking])
   const elapsed = runElapsedMs(run, now) / 1000
   // The check's first half is the fast run, over in seconds: its bar would jump back.
-  const { share, left } = checking && line === null ? { share: null, left: null } : tankProgress(run, elapsed, line)
-  const what = checking ? 'tank.check' : run.binary === TANK_BINARIES.accurate ? 'tank.accurate' : 'tank.fast'
+  const { share, left } = (checking && line === null) || run.binary === TANK_MAP_BINARY ? { share: null, left: null } : tankProgress(run, elapsed, line)
+  const what = run.binary === TANK_MAP_BINARY ? 'tank.map' : checking ? 'tank.check' : run.binary === TANK_BINARIES.accurate ? 'tank.accurate' : 'tank.fast'
   return (
     <div className="tank-runbar" data-testid="tank-runbar" data-binary={run.binary}>
       <b>{t(what)}</b>
@@ -63,7 +64,7 @@ const message = (err: unknown) => (err instanceof Error ? err.message : String(e
 
 const NO_ANSWER = { ko: '물성표를 읽지 못했습니다. 다시 해 보거나 다른 값을 고르세요.', en: 'The table could not be read. Try again, or choose another value.' }
 
-type Section = 'setup' | 'results' | 'verify'
+type Section = 'setup' | 'results' | 'verify' | 'map'
 /** What a new tank's tab leaves to the tab of its file. */
 const handover = new Map<string, { saved: TankSaveReply; section: Section }>()
 
@@ -160,9 +161,11 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
   }), [path, load])
 
   const allRuns = useSessionStore((s) => s.runs)
-  const runs = useMemo(() => Object.values(allRuns).filter((r) => path !== '' && r.casePath === path && Object.values(TANK_BINARIES).includes(r.binary)).sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1)), [allRuns, path])
+  const runs = useMemo(() => Object.values(allRuns).filter((r) => path !== '' && r.casePath === path && [...Object.values(TANK_BINARIES), TANK_MAP_BINARY].includes(r.binary)).sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1)), [allRuns, path])
   const going = runs.filter(live)
-  const newest = runs[0]
+  const newest = runs.find((r) => r.binary !== TANK_MAP_BINARY)
+  const map = runs.find((r) => r.binary === TANK_MAP_BINARY) ?? null
+  const cardBusy = useSessionStore((s) => cardLoad(s.gpu))
   // The tables grow while a run writes them, and are whole once it ends.
   const key = `${newest?.id ?? ''}:${newest?.status ?? ''}`
   useEffect(() => {
@@ -221,6 +224,12 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
     if (path && !dirty) void save(next)
     else setForm(next)
   }
+  const startMap = async (binary: string, args: Parameters<typeof api.startRun>[0]['args']) => {
+    const r = await save()
+    if (!r) return
+    const at = typeof r === 'string' ? r : r.path
+    await api.startRun({ binary, casePath: at, args, label: tankRunLabel(binary, basename(at), locale), sessionId }).then(() => setError(null), (err) => setError(t('tank.startFailed', { msg: message(err) })))
+  }
   const start = async (action: TankAction) => {
     const r = await save()
     if (!r || !form) return
@@ -253,7 +262,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
     <div className="tank-tab" data-testid="tank-tab" data-path={path}>
       <header className="tank-head">
         <nav role="tablist">
-          {(['setup', 'results', 'verify'] as const).map((s) => (
+          {(['setup', 'results', 'verify', 'map'] as const).map((s) => (
             <button key={s} role="tab" aria-selected={section === s} className={section === s ? 'on' : ''} disabled={!path && s !== 'setup'} onClick={() => setSection(s)} data-testid={`tank-section-${s}`}>
               {t(`tank.${s}`)}
             </button>
@@ -289,6 +298,8 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
           </>
         ) : section === 'verify' ? (
           results ? <TankVerifyView data={results} t={t} going={going.some((r) => r.binary === TANK_BINARIES.verify)} onOpenFile={(p) => useUiStore.getState().openFile(p)} /> : <p className="tank-empty">{t('tank.noVerify')}</p>
+        ) : section === 'map' && form ? (
+          <TankMapPane path={path} form={form} dirty={dirty} run={map} going={going.length > 0} active={active} load={cardBusy} blocked={wrong ? t('tank.map.wrongForm') : ask !== null || !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : null} t={t} onStart={startMap} onOpenTank={(p) => useUiStore.getState().openTankTab(p)} onOpenFile={(p) => useUiStore.getState().openFile(p)} onError={(err) => setError(message(err))} />
         ) : form ? (
           <div className="tank-setup">
             <TankFormView form={form} isNew={!path} t={t} fluids={fluids} onChange={change} boilingSet={boilingSet} />
@@ -334,7 +345,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
                 {button('verify', 'validate', t('tank.check'), t(bar ? 'tank.checkFineHint' : 'tank.checkHint'), !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : !bar && !hasAccurate ? t('tank.notBuilt', { name: 'ofgpu-vof' }) : null)}
               </div>
               <FasterCard notes={notes} t={t} disabled={busy || going.length > 0} onPress={faster} />
-              <p className="tank-hint">{t('tank.estimate')}: {estimateText(form, t)}. {t('tank.estimateNote')}</p>
+              <p className="tank-hint">{t('tank.estimate')}: {estimateText(form, t)}. {!tankNeedsFast(form) && cardBusy !== null && !going.length ? <b data-testid="tank-load-now">{t('tank.accurate')}: {loadText(cardBusy, tankCost(form, cardBusy).accurate.now, t)}. </b> : null}{t('tank.estimateNote')}</p>
               {path && dirty ? <p className="tank-hint">{t('tank.unsaved')}</p> : null}
               {saved && !dirty && saved.hash === reply?.hash ? (
                 <div data-testid="tank-saved">

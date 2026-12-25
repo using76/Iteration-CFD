@@ -143,6 +143,8 @@ export const GpuStateSchema = z.object({
    *  [] = none. Sorted by memory then pid and cut at 64 — processCount is the uncut total. */
   processes: z.array(GpuProcessSchema).nullish(),
   processCount: z.number().nullish(),
+  /** Percent of the card's time that all programs together took when it was last asked; null when it does not say. */
+  load: z.number().nullish(),
 })
 export type GpuState = z.infer<typeof GpuStateSchema>
 
@@ -1001,6 +1003,12 @@ export const REST = {
   /** GET ?path=: the results beside that case (tankHistory.csv of each run, verify.md). */
   tankResults: '/api/tank/results',
   tankFluid: '/api/tank/fluid',
+  /** GET ?path=: the map of many conditions beside that case. */
+  tankMap: '/api/tank/map',
+  /** POST {path, over}: `map -check`, how many of them can be run and why the others cannot; no GPU. */
+  tankMapCheck: '/api/tank/map/check',
+  /** POST {path, axes, values}: one row of the map as a case file of its own. */
+  tankMapCase: '/api/tank/map/case',
   fsTree: '/api/fs/tree',
   fsFile: '/api/fs/file',
   fsSearch: '/api/fs/search',

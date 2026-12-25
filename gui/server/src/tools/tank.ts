@@ -51,7 +51,7 @@ const NO_TABLE: TankWords = {
 }
 
 /** The case as the form reads it, with the numbers of a fluid it names; `fluidless` words say why those are missing. */
-async function readCase(text: string, ctx: ToolContext) {
+export async function readCase(text: string, ctx: ToolContext) {
   const { json, errors } = parseJsonc(text)
   if (errors.length) return { json, table: null, read: { ok: false as const, reason: `the file is not JSON: line ${errors[0].line}, ${errors[0].message}` }, words: null }
   const { table, fault } = await caseFluid(text, json, fastProgram(ctx))
@@ -79,11 +79,14 @@ export async function tankFluidReply(name: string | null, pressure: number | nul
 }
 
 /** `ofgpu-ultrafast <case> -check`: it reads the file and says what it read; no GPU is used. */
-export function checkTank(abs: string, ctx: ToolContext): Promise<TankCheck> {
+export const checkTank = (abs: string, ctx: ToolContext): Promise<TankCheck> => askFastProgram([abs, '-check'], ctx)
+
+/** A short call of the fast program that uses no GPU, and what it printed. */
+export function askFastProgram(args: string[], ctx: ToolContext): Promise<TankCheck> {
   const exe = fastProgram(ctx)
   if (!exe) return Promise.resolve({ ran: false, ok: false, lines: ['ofgpu-ultrafast is not built on this machine, so the file was checked against the schema alone'] })
   return new Promise((resolve) => {
-    execFile(exe, [abs, '-check'], { cwd: ctx.workspaceRoot, timeout: 60_000, windowsHide: true, env: scrubbedEnv(process.env), maxBuffer: 1 << 22 }, (err, stdout, stderr) => {
+    execFile(exe, args, { cwd: ctx.workspaceRoot, timeout: 60_000, windowsHide: true, env: scrubbedEnv(process.env), maxBuffer: 1 << 22 }, (err, stdout, stderr) => {
       const lines = `${stdout}\n${stderr}`.split(/\r?\n/).filter((l) => l.trim() !== '')
       resolve({ ran: true, ok: !err, lines: lines.length ? lines : [err ? errorMessage(err) : ''] })
     })

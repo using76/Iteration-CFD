@@ -7,7 +7,7 @@
 // running run when launch throws (launch() below).
 import path from 'node:path'
 import readline from 'node:readline'
-import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, tankBoilingKeys, tankGasOf, tankLoadKeys, tankWallKeys, jsonCaseOutputDir, LogLineParser, OFGPU_VOF_READS_FLUID, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunStatus } from '@cfd/shared'
+import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, tankBoilingKeys, tankGasOf, tankLoadKeys, tankWallKeys, TANK_MAP_BINARY, jsonCaseOutputDir, LogLineParser, OFGPU_VOF_READS_FLUID, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunStatus } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
 import { createGpuMonitor, type GpuMonitor } from '../gpu/index.js'
 import { silentLogger, type Logger } from '../log.js'
@@ -356,7 +356,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
   /** What ofgpu-vof cannot run, alone or as the second program of a check: said here, before a run is made of it, with what to do. */
   async function refuseForVof(binary: string, casePath: string | null, args: StartRunOptions['args']): Promise<{ copies: boolean }> {
     const alone = binary === 'ofgpu-vof'
-    if (!(alone || (binary === 'ofgpu-ultrafast-verify' && args.some((a) => a.flag === '-with'))) || !casePath || !isJsonCase(casePath)) return { copies: false }
+    if (!(alone || (['ofgpu-ultrafast-verify', TANK_MAP_BINARY].includes(binary) && args.some((a) => a.flag === '-with'))) || !casePath || !isJsonCase(casePath)) return { copies: false }
     const { json } = await readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath)
     const FAST_ALONE = 'Run ofgpu-ultrafast, and check it with ofgpu-ultrafast-verify and -fine: the same program on finer cells, a test of the cells and not a second opinion.'
     const gas = tankGasOf(json)

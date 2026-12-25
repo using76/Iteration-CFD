@@ -1,0 +1,392 @@
+// meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
+// No GPL-licensed source was consulted.
+// The map of many conditions (GUI-09): `ofgpu-ultrafast map` solves a tank at every combination of ranges of its values
+// (ultrafast-mode/README.md, THEORY.md 19). Here: the ranges as a person states them, the command they make, the table
+// that comes back, and two of its values as a grid. Pure: no files and no clock.
+import type { Locale } from './i18n'
+import type { TankCheck } from './tankApi'
+import { TANK_MAX_LOAD, tankMapRowTime } from './tankSpeed'
+import { TANK_MOVES, tankCost, tankExtent, tankLevelAt, tankNeedsFast, type TankForm, type TankHarmonic, type TankMove } from './tank'
+
+export const TANK_MAP_BINARY = 'ofgpu-ultrafast-map'
+/** Its most combinations: ultrafast-mode/src/map.rs MOST_ROWS. */
+export const TANK_MAP_MOST = 10_000
+
+type Args = Array<{ flag: string; value: string | number | boolean | null }>
+
+/** One value that is varied: as the person says it, a fill in percent of the tank's volume. */
+export interface TankMapRange {
+  name: string
+  from: number
+  to: number
+  count: number
+  /** The values of an earlier map, not evenly spread; they hold until the range is changed. */
+  exact?: number[]
+}
+
+export const tankMapUnit = (name: string): '%' | 's' | 'deg' | 'm' | '' =>
+  name === 'fill' ? '%' : name.endsWith('.period') ? 's' : /^(roll|pitch|yaw)\.amplitude$/.test(name) ? 'deg' : name.endsWith('.amplitude') ? 'm' : ''
+
+/** What of this tank the page can vary, each with a range to start from. */
+export function tankMapWays(f: TankForm): TankMapRange[] {
+  const out: TankMapRange[] = f.level === null ? [] : [{ name: 'fill', from: 20, to: 90, count: 8 }]
+  const short = (v: number) => Number(v.toPrecision(2))
+  // The program varies a move that has one harmonic, and none of a table.
+  if (f.motion && !f.motion.table)
+    for (const m of TANK_MOVES) {
+      const [h, more] = f.motion.moves[m]
+      if (!h || more) continue
+      out.push({ name: `${m}.period`, from: short(h.period * 0.6), to: short(h.period * 1.6), count: 6 })
+      out.push({ name: `${m}.amplitude`, from: short(Math.abs(h.amplitude) / 2), to: short(Math.abs(h.amplitude) * 2), count: 4 })
+    }
+  return out
+}
+
+/** The liquid's height has to end on a face of the cells for ofgpu-vof to start from the same volume. */
+const fillStep = (f: TankForm): number | null => (f.shape === 'box' && !tankNeedsFast(f) ? 1 / f.cells[2] : null)
+
+/** The values of a range as the program gets them (a fill as a share), each once. */
+export function tankMapValues(r: TankMapRange, f: TankForm): number[] {
+  const n = Math.max(1, Math.round(r.count))
+  const step = r.name === 'fill' ? fillStep(f) : null
+  const raw = r.exact ?? Array.from({ length: n }, (_, i) => (n === 1 ? r.from : r.from + ((r.to - r.from) * i) / (n - 1)))
+  const own = raw.map((v) => {
+    if (r.name !== 'fill') return Number(v.toPrecision(5))
+    return Number((step ? Math.round(v / 100 / step) * step : v / 100).toPrecision(step ? 9 : 5))
+  })
+  return [...new Set(own)]
+}
+/** Fills moved to the faces of the cells by more than the eye rounds away. */
+export const tankMapSnapped = (r: TankMapRange, f: TankForm): boolean =>
+  r.name === 'fill' && fillStep(f) !== null && tankMapValues(r, f).some((v) => !tankMapValues(r, { ...f, cells: [f.cells[0], f.cells[1], 100_000] }).some((w) => Math.abs(v - w) < 5e-4))
+
+export const tankMapRuns = (ranges: readonly TankMapRange[], f: TankForm): number => (ranges.length ? ranges.reduce((n, r) => n * tankMapValues(r, f).length, 1) : 0)
+
+/** Why these ranges are no map; null when they are. */
+export function tankMapFault(ranges: readonly TankMapRange[], f: TankForm): { ko: string; en: string } | null {
+  if (!ranges.length) return { ko: '바꿔 볼 값을 하나 이상 고르세요.', en: 'Choose at least one value to vary.' }
+  for (const r of ranges) {
+    const v = tankMapValues(r, f)
+    const [lo, hi] = [Math.min(...v), Math.max(...v)]
+    const [ko, en] = (['ko', 'en'] as const).map((l) => tankMapName(r.name, l))
+    if (r.name === 'fill' && !(lo > 0 && hi < 1)) return { ko: `${ko}: 0 %와 100 % 사이여야 합니다.`, en: `${en}: it has to be between 0 % and 100 %.` }
+    if (r.name !== 'fill' && !(lo > 0)) return { ko: `${ko}: 0보다 커야 합니다.`, en: `${en}: it has to be above zero.` }
+  }
+  const n = tankMapRuns(ranges, f)
+  return n > TANK_MAP_MOST ? { ko: `조합이 ${n}개입니다. ${TANK_MAP_MOST}개까지 한 번에 풀 수 있습니다.`, en: `${n} combinations; one map takes ${TANK_MAP_MOST} at most.` } : null
+}
+
+/** Which rows are solved a second time: three of them, by ofgpu-vof or by the same program on finer cells. */
+export type TankMapVerify = 'none' | 'vof' | 'fine'
+export const TANK_MAP_CHECKED = 3
+
+export const tankMapOver = (ranges: readonly TankMapRange[], f: TankForm): string[] => ranges.map((r) => `${r.name}=${tankMapValues(r, f).join(',')}`)
+
+/** The command line; `as` states the mesh and the end time of an earlier map that had its own. */
+export function tankMapArgs(over: readonly string[], verify: TankMapVerify, locale: Locale, as: Pick<TankMapAsked, 'cells' | 'endTime'> | null = null): Args {
+  return [
+    ...over.map((value) => ({ flag: '-over', value })),
+    ...(as?.cells ? [{ flag: '-cells', value: as.cells.join(' ') }] : []),
+    ...(as?.endTime ? [{ flag: '-endTime', value: as.endTime }] : []),
+    ...(verify === 'none' ? [] : [{ flag: '-verify', value: TANK_MAP_CHECKED }, verify === 'vof' ? { flag: '-with', value: 'ofgpu-vof' } : { flag: '-fine', value: true }]),
+    { flag: '-lang', value: locale },
+  ]
+}
+
+/** What an earlier map was asked for, from its command line: the page goes on with that. */
+export interface TankMapAsked {
+  over: string[]
+  verify: TankMapVerify
+  cells: [number, number, number] | null
+  endTime: number | null
+}
+export function tankMapAsked(argv: readonly string[]): TankMapAsked | null {
+  const after = (flag: string) => (argv.includes(flag) ? (argv[argv.indexOf(flag) + 1] ?? null) : null)
+  const over = argv.flatMap((a, i) => (a === '-over' && argv[i + 1] ? [argv[i + 1]] : []))
+  if (!over.length) return null
+  const at = argv.indexOf('-cells')
+  const cells = at < 0 ? null : argv.slice(at + 1, at + 4).map(Number)
+  return { over, verify: after('-with') ? 'vof' : argv.includes('-fine') ? 'fine' : 'none', cells: cells?.length === 3 ? (cells as [number, number, number]) : null, endTime: after('-endTime') === null ? null : Number(after('-endTime')) }
+}
+/** The name and values of an `-over` word; a range is counted as the program counts it. */
+export function tankMapAxis(word: string): { name: string; values: number[] } | null {
+  const at = word.indexOf('=')
+  if (at < 1) return null
+  const [name, list] = [word.slice(0, at), word.slice(at + 1)]
+  if (!list.includes(':')) return { name, values: list.split(',').map(Number) }
+  const [a, b, step] = list.split(':').map(Number)
+  const n = Math.floor((b - a) / step + 1e-6)
+  return n >= 0 && n <= TANK_MAP_MOST ? { name, values: Array.from({ length: n + 1 }, (_, i) => Number((a + i * step).toPrecision(9))) } : null
+}
+/** The ranges that gave those words, where the page could have stated them. */
+export function tankMapRanges(over: readonly string[], f: TankForm): TankMapRange[] | null {
+  const out = over.map((word): TankMapRange | null => {
+    const axis = tankMapAxis(word)
+    if (!axis?.values.length || !tankMapUnit(axis.name)) return null
+    const by = axis.name === 'fill' ? 100 : 1
+    const [from, to] = [axis.values[0], axis.values.at(-1)!].map((v) => Number((v * by).toPrecision(6)))
+    const even = { name: axis.name, from, to, count: axis.values.length }
+    const same = tankMapOver([even], f)[0] === `${axis.name}=${axis.values.join(',')}`
+    return same ? even : { ...even, exact: axis.values.map((v) => v * by) }
+  })
+  return out.every((r) => r !== null) && out.every((r, i) => tankMapOver([r!], f)[0] === `${r!.name}=${tankMapAxis(over[i])!.values.join(',')}`) ? (out as TankMapRange[]) : null
+}
+
+/** Seconds for a map and its checks: nothing else on the card, a card full of other work, and as busy as it is now. */
+export function tankMapTime(f: TankForm, runs: number, verify: TankMapVerify, load: number | null = null): { quiet: number; busy: number; now: number | null } {
+  const cost = tankCost(f)
+  const finer = tankCost({ ...f, cells: f.cells.map((n) => (n === 1 ? 1 : Math.ceil(n * 1.5))) as TankForm['cells'] })
+  const checks = Math.min(runs, TANK_MAP_CHECKED)
+  const at = (share: number) => {
+    const map = 1 + runs * tankMapRowTime(cost.cells, f.endTime, f.shape !== 'box' || f.baffles.length > 0, share)
+    if (verify === 'none') return map
+    if (verify === 'fine') return map + (checks * (cost.fast + finer.fast)) / (1 - Math.min(share, TANK_MAX_LOAD))
+    return map + checks * tankCost(f, share).accurate.now
+  }
+  return { quiet: at(0), busy: at(0.8), now: load === null ? null : at(load) }
+}
+
+// ---------------------------------------------------------------------------
+// map.csv
+// ---------------------------------------------------------------------------
+
+export interface TankMapRow {
+  run: number
+  /** In the order of the axes; a fill is a share. */
+  values: number[]
+  trust: 'yes' | 'no' | 'failed'
+  warnings: string[]
+  /** A figure the row does not have is not there: never zero. */
+  figures: Partial<Record<string, number>>
+  error: string
+  /** Of `-verify`. */
+  checkedBy: string
+  verdict: string
+}
+export interface TankMapTable {
+  axes: string[]
+  rows: TankMapRow[]
+}
+
+function csvWords(line: string): string[] {
+  const out: string[] = []
+  let [word, quoted] = ['', false]
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i]
+    if (quoted) {
+      if (c !== '"') word += c
+      else if (line[i + 1] === '"') word += line[++i]
+      else quoted = false
+    } else if (c === '"') quoted = true
+    else if (c === ',') [out[out.length], word] = [word, '']
+    else word += c
+  }
+  return [...out, word]
+}
+
+/** map.csv; null when it is no map's table. A row cut short is left out. */
+export function parseTankMap(text: string): TankMapTable | null {
+  const [head, ...lines] = text.split(/\r?\n/).filter((l) => l !== '')
+  const names = head ? csvWords(head) : []
+  const first = names.indexOf('trust')
+  if (names[0] !== 'run' || first < 2) return null
+  const WORDS = new Set(['trust', 'warnings', 'error', 'checkedBy', 'verdict'])
+  const rows = lines.map(csvWords).filter((w) => w.length === names.length).map((w): TankMapRow => {
+    const word = (name: string) => w[names.indexOf(name)] ?? ''
+    const figures: TankMapRow['figures'] = {}
+    names.forEach((n, i) => {
+      if (i > first && !WORDS.has(n) && w[i] !== '' && Number.isFinite(Number(w[i]))) figures[n] = Number(w[i])
+    })
+    return {
+      run: Number(w[0]), values: w.slice(1, first).map(Number), trust: (['yes', 'no', 'failed'] as const).find((t) => t === word('trust')) ?? 'no',
+      warnings: word('warnings').split(';').filter(Boolean), figures, error: word('error'), checkedBy: word('checkedBy'), verdict: word('verdict'),
+    }
+  })
+  return { axes: names.slice(1, first), rows }
+}
+
+/** The figures a map can be coloured by, in the order map.md looks for what it is about. */
+export const TANK_MAP_FIGURES = ['borPerDay', 'evaporatedMass', 'largestForce', 'largestAreaRatio', 'peakRate', 'largestMoment', 'pressureEnd', 'ventedMass', 'brokenShare'] as const
+export type TankMapFigure = (typeof TANK_MAP_FIGURES)[number]
+export const tankMapFigures = (t: TankMapTable): TankMapFigure[] => TANK_MAP_FIGURES.filter((k) => t.rows.some((r) => r.figures[k] !== undefined))
+
+export interface TankMapCell {
+  /** Its place in the table's rows; null where nothing with these values has the figure. */
+  row: number | null
+  value: number | null
+  trust: boolean
+  /** Without a figure: the runs failed, are not solved yet, or have none to give. */
+  why: 'failed' | 'waiting' | 'none' | null
+}
+export interface TankMapGrid {
+  across: number[]
+  down: number[]
+  cells: TankMapCell[][]
+  least: number
+  most: number
+  /** The cell with the largest value, [down, across]. */
+  worst: [number, number] | null
+}
+
+/** The values of an axis: those asked for, and else those that the table holds. */
+export function tankMapAxes(t: TankMapTable | null, over: readonly string[]): Array<{ name: string; values: number[] }> {
+  const asked = over.map(tankMapAxis)
+  if (asked.length && asked.every((a) => a !== null) && (!t || t.axes.join() === asked.map((a) => a!.name).join())) return asked as Array<{ name: string; values: number[] }>
+  return (t?.axes ?? []).map((name, i) => ({ name, values: [...new Set(t!.rows.map((r) => r.values[i]))].sort((a, b) => a - b) }))
+}
+
+const same = (a: number, b: number) => Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b))
+
+/** Two axes as a grid of what was solved, nothing between: the others at `held`, or (null) at whichever gave the most. `down` null: one row. */
+export function tankMapGrid(t: TankMapTable, axes: Array<{ name: string; values: number[] }>, at: { across: number; down: number | null; figure: TankMapFigure; held: Array<number | null> }): TankMapGrid {
+  const across = axes[at.across].values
+  const down = at.down === null ? [0] : axes[at.down].values
+  let [least, most, worst] = [Infinity, -Infinity, null as [number, number] | null]
+  const others = axes.reduce((n, a, i) => (i === at.across || i === at.down || at.held[i] !== null ? n : n * a.values.length), 1)
+  const cells = down.map((d, y) =>
+    across.map((a, x): TankMapCell => {
+      const fits = t.rows.flatMap((r, i) => (r.values.every((v, j) => same(v, j === at.across ? a : j === at.down ? d : (at.held[j] ?? v))) ? [i] : []))
+      const row = fits.reduce<number | null>((m, i) => {
+        const v = t.rows[i].figures[at.figure]
+        return v !== undefined && (m === null || v > t.rows[m].figures[at.figure]!) ? i : m
+      }, null)
+      if (row === null) {
+        const failed = fits.find((i) => t.rows[i].trust === 'failed')
+        return { row: failed ?? fits[0] ?? null, value: null, trust: false, why: failed !== undefined ? 'failed' : fits.length < others ? 'waiting' : 'none' }
+      }
+      const value = t.rows[row].figures[at.figure]!
+      least = Math.min(least, value)
+      if (value > most) [most, worst] = [value, [y, x]]
+      return { row, value, trust: t.rows[row].trust === 'yes', why: null }
+    }),
+  )
+  return { across, down, cells, least, most, worst }
+}
+
+// ---------------------------------------------------------------------------
+// One of its conditions as a tank
+// ---------------------------------------------------------------------------
+
+/** The tank of a row, for the file it is opened as; null when a value is not one that the form shows. */
+export function tankOfMapRow(f: TankForm, axes: readonly string[], values: readonly number[], asked: Pick<TankMapAsked, 'cells' | 'endTime'> = { cells: null, endTime: null }): TankForm | null {
+  let g: TankForm = { ...f, cells: asked.cells ?? f.cells, endTime: asked.endTime ?? f.endTime }
+  for (const [i, name] of axes.entries()) {
+    const value = values[i]
+    if (name === 'fill') {
+      g = { ...g, level: f.shape === 'box' ? Number((value * tankExtent(f)[2]).toPrecision(9)) : tankLevelAt(f, value) }
+      continue
+    }
+    const [m, what] = name.split('.') as [TankMove, keyof TankHarmonic]
+    const h = g.motion?.moves[m]
+    if (!h || h.length !== 1 || (what !== 'period' && what !== 'amplitude')) return null
+    g = { ...g, motion: { ...g.motion!, moves: { ...g.motion!.moves, [m]: [{ ...h[0], [what]: value }] } } }
+  }
+  return g
+}
+
+/** What the new file adds to the case's name: "fill0.5_rollPeriod8". */
+export const tankMapLabel = (axes: readonly string[], values: readonly number[]): string =>
+  axes.map((n, i) => `${n.replace(/\.(\w)/, (_, c: string) => c.toUpperCase())}${Number(values[i].toPrecision(6))}`).join('_').replace(/[^\w.-]/g, '')
+
+// ---------------------------------------------------------------------------
+// Words
+// ---------------------------------------------------------------------------
+
+const MOVES: Record<TankMove, [string, string]> = { surge: ['앞뒤 이동', 'surge'], sway: ['좌우 이동', 'sway'], heave: ['위아래 이동', 'heave'], roll: ['좌우로 기울기(롤)', 'roll'], pitch: ['앞뒤로 기울기(피치)', 'pitch'], yaw: ['뱃머리 돌리기(요)', 'yaw'] }
+
+export function tankMapName(name: string, locale: Locale): string {
+  const ko = locale === 'ko'
+  if (name === 'fill') return ko ? '얼마나 찼나(부피)' : 'How full (by volume)'
+  const [m, what] = name.split('.')
+  const words = Object.hasOwn(MOVES, m) ? MOVES[m as TankMove] : null
+  if (!words || (what !== 'period' && what !== 'amplitude')) return name
+  return ko ? `${words[0]}: ${what === 'period' ? '주기' : '크기'}` : `${words[1][0].toUpperCase()}${words[1].slice(1)}: ${what === 'period' ? 'period' : 'size'}`
+}
+/** A value of an axis with its unit. */
+export function tankMapValue(name: string, v: number): string {
+  const unit = tankMapUnit(name)
+  const shown = String(Number((name === 'fill' ? 100 * v : v).toPrecision(4)))
+  return unit === '' ? shown : unit === 'deg' ? `${shown}°` : `${shown} ${unit}`
+}
+
+const FIGURE_WORDS: Record<TankMapFigure, [string, string, string]> = {
+  borPerDay: ['하루로 늘린 증발률', 'Evaporation drawn out to a day', '%'],
+  evaporatedMass: ['증발한 양', 'Evaporated mass', 'kg'],
+  largestForce: ['탱크가 받은 가장 큰 힘', 'Largest force on the tank', 'N'],
+  largestAreaRatio: ['수면이 가장 넓어진 배수', 'Largest surface over that at rest', ''],
+  peakRate: ['가장 빠른 증발', 'Fastest evaporation', 'kg/s'],
+  largestMoment: ['탱크가 받은 가장 큰 모멘트', 'Largest moment on the tank', 'N m'],
+  pressureEnd: ['끝날 때의 압력(절대압)', 'Pressure at the end (absolute)', 'Pa'],
+  ventedMass: ['밖으로 내보낸 기체', 'Gas let out', 'kg'],
+  brokenShare: ['수면이 부서져 있던 시간의 비율', 'Share of the time the surface was broken', ''],
+}
+export const tankMapFigureWords = (k: TankMapFigure, locale: Locale): { name: string; unit: string } => ({ name: FIGURE_WORDS[k][locale === 'ko' ? 0 : 1], unit: FIGURE_WORDS[k][2] })
+
+/** Why a row's evaporation is not to be trusted, by the program's code. */
+const WARNING_WORDS: Record<string, [string, string]> = {
+  surfaceBroke: ['수면이 부서졌습니다. 증발량은 잘해야 두 배 안팎으로 맞습니다', 'the surface broke: the evaporation is good to a factor of two at best'],
+  closedAndBoiling: ['밀폐 탱크의 압력이 오르는 동안 벽에서 끓었습니다. 이런 끓음은 잰 자료가 없습니다', 'a closed tank boiled at its walls while its pressure rose; nothing measured is behind that'],
+  underFivePeriods: ['액체가 다섯 번 출렁이기 전에 계산이 끝났습니다. 더 길게 계산하세요', 'the run ended before the liquid had swung five times: compute for longer'],
+  underHundredTp: ['파도 100개보다 짧은 계산입니다. 가장 큰 값이 그 바다의 가장 큰 값이 아닙니다', 'the run is shorter than 100 waves: its largest values are not those of that sea'],
+  liquidTooWarm: ['액체 속이 끓는점보다 많이 뜨거워졌습니다. 액체 속에서 끓는 것은 계산하지 않습니다', 'the liquid became much warmer than its boiling point; boiling inside it is not computed'],
+  spilled: ['액체가 열린 쪽으로 넘쳐 나갔습니다', 'liquid spilled out through the open side'],
+  pressureShort: ['압력을 정한 오차까지 풀지 못한 때가 있습니다', 'at times the pressure was not solved to its tolerance'],
+}
+export const TANK_MAP_WARNINGS = Object.keys(WARNING_WORDS)
+export const tankMapWarning = (code: string, locale: Locale): string => (Object.hasOwn(WARNING_WORDS, code) ? WARNING_WORDS[code][locale === 'ko' ? 0 : 1] : code)
+
+// ---------------------------------------------------------------------------
+// The server's answers
+// ---------------------------------------------------------------------------
+
+/** How far a running map is, from its last line. */
+export interface TankMapProgress {
+  done: number
+  total: number
+  /** Its own word of what is left, s; null before it has one. */
+  left: number | null
+  /** It is solving the chosen rows a second time. */
+  checking: boolean
+}
+export function tankMapProgress(lines: readonly string[]): TankMapProgress | null {
+  const checking = lines.some((l) => l.startsWith('checking ') || /^\d+ runs in /.test(l))
+  for (const l of [...lines].reverse()) {
+    const m = /^\[(\d+)\/(\d+)\] .*about ([\d.]+) (s|min|h) left$/.exec(l) ?? /^\s*(\d+) of (\d+) done, .*about ([\d.]+) (s|min|h) left$/.exec(l)
+    if (m) return { done: Number(m[1]), total: Number(m[2]), left: checking ? null : Number(m[3]) * { s: 1, min: 60, h: 3600 }[m[4] as 's' | 'min' | 'h'], checking }
+    const n = /^(\d+) to run, /.exec(l)
+    if (n) return { done: 0, total: Number(n[1]), left: null, checking }
+  }
+  return null
+}
+
+export interface TankMapReply {
+  path: string
+  dir: string
+  source: string
+  table: TankMapTable | null
+  /** map.md. */
+  report: string | null
+  runId: string | null
+  asked: TankMapAsked | null
+  /** `stopped`: some of what was asked for is not solved. */
+  state: 'none' | 'running' | 'stopped' | 'whole'
+  /** How many combinations were asked for. */
+  wanted: number
+  progress: TankMapProgress | null
+  /** The case was changed after this map began. */
+  stale: boolean
+  /** Why it stopped, in the program's words. */
+  error: string | null
+}
+export interface TankMapCheck extends TankCheck {
+  runs: number
+  /** Those that cannot be run. */
+  bad: number
+}
+/** What `map -check` printed: how many can be run, and the lines that say why the others cannot. */
+export function tankMapCheck(check: TankCheck): TankMapCheck {
+  const said = check.lines.map((l) => /^(\d+) of (\d+) can be run$/.exec(l)).find((m) => m !== null)
+  const [good, runs] = said ? [Number(said[1]), Number(said[2])] : [0, 0]
+  const reasons = check.lines.filter((l) => /^ {2}\S+=\S+: /.test(l)).map((l) => l.trim())
+  return { ...check, ok: said ? good === runs : check.ok, lines: said ? reasons : check.lines, runs, bad: runs - good }
+}

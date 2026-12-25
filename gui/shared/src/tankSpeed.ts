@@ -21,6 +21,26 @@ export const TANK_SPEED: TankSpeed = {"cells":[2000,48778,393588],"round":1.7,"m
 /** Of the range that is told: other programs that take four fifths of the card's time. */
 export const TANK_BUSY = 0.8
 
+/** The busiest card that the times were measured on: beyond it a time is told as "or more". */
+export const TANK_MAX_LOAD = 0.92
+
+/**
+ * The map of many conditions, 8 side by side (ultrafast-mode/README.md and THEORY.md 19.1): rows of 10 s an hour in a box on
+ * a quiet card, and at 48 x 32 x 32 cells beside other work that took 95 % of it. A tank that is not a box was measured on
+ * that busy card alone, 670 an hour against 2,682. Before its first step a row takes `start` s.
+ */
+export const TANK_MAP_SPEED = { cells: [6144, 49152, 102400], anHour: [11400, 6300, 6300], start: 0.06, busyLoad: 0.95, busyTimes: 6338 / 2682, notABox: 2682 / 670 }
+
+/** One row of a map, s. */
+export function tankMapRowTime(cells: number, endTime: number, notABox: boolean, load = 0): number {
+  const { cells: n, anHour, start, busyLoad, busyTimes, notABox: times } = TANK_MAP_SPEED
+  const last = n.length - 1
+  const i = n.findIndex((v) => cells < v)
+  const at = (k: number) => 3600 / anHour[k] - start
+  const ten = i === 0 ? at(0) : i < 0 ? (at(last) * cells) / n[last] : at(i - 1) * (at(i) / at(i - 1)) ** (Math.log(cells / n[i - 1]) / Math.log(n[i] / n[i - 1]))
+  return (start + (ten * endTime) / 10) * (notABox ? times : 1) * (1 + ((busyTimes - 1) * Math.min(load, 1)) / busyLoad)
+}
+
 /** A step, s, on a card of which other programs take the share `load`. Between two sizes a power of the cells; beyond the largest by their number. */
 export function tankStepTime(cells: number, heat: boolean, preconditioner: string, load = 0): number {
   const n = TANK_SPEED.cells
@@ -28,5 +48,5 @@ export function tankStepTime(cells: number, heat: boolean, preconditioner: strin
   const last = n.length - 1
   const i = n.findIndex((v) => cells < v)
   const ms = i === 0 ? at[0] : i < 0 ? (at[last] * cells) / n[last] : at[i - 1] * (at[i] / at[i - 1]) ** (Math.log(cells / n[i - 1]) / Math.log(n[i] / n[i - 1]))
-  return ms / 1000 / (1 - load)
+  return ms / 1000 / (1 - Math.min(load, TANK_MAX_LOAD))
 }

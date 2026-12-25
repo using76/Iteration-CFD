@@ -5,7 +5,7 @@ import { runName, tankRunLabel } from './runName'
 
 describe('a run\'s name (C383)', () => {
   it('a tank\'s run is named in the language of the screen, whichever it was started in', () => {
-    for (const binary of ['ofgpu-ultrafast', 'ofgpu-vof', 'ofgpu-ultrafast-verify']) {
+    for (const binary of ['ofgpu-ultrafast', 'ofgpu-vof', 'ofgpu-ultrafast-verify', 'ofgpu-ultrafast-map']) {
       const [ko, en] = [tankRunLabel(binary, '질소: 1.jsonc', 'ko'), tankRunLabel(binary, '질소: 1.jsonc', 'en')]
       expect(ko).not.toBe(en)
       for (const label of [ko, en]) expect([runName({ binary, label }, 'ko'), runName({ binary, label }, 'en')]).toEqual([ko, en])

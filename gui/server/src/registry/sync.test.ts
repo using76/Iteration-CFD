@@ -65,10 +65,10 @@ describe('registry <-> rust sources', () => {
     const reg = BINARIES.filter((b) => !b.pending && !b.root).map((b) => ({ name: b.name, path: b.source })).sort((a, b) => a.name.localeCompare(b.name))
     expect(reg).toEqual(cargo)
     for (const b of BINARIES.filter((b) => !b.pending)) expect(fs.existsSync(sourceOf(b)), b.source).toBe(true)
-    // ofgpu-ultrafast is a Cargo package of its own whose one binary has the package's name; `verify` is
+    // ofgpu-ultrafast is a Cargo package of its own whose one binary has the package's name; `verify` and `map` are
     // the same program with a subcommand in front.
     const own = BINARIES.filter((b) => b.root)
-    expect(own.map((b) => [b.name, b.root, b.program ?? b.name, b.subcommand ?? null])).toEqual([['ofgpu-ultrafast', 'ultrafast-mode', 'ofgpu-ultrafast', null], ['ofgpu-ultrafast-verify', 'ultrafast-mode', 'ofgpu-ultrafast', 'verify']])
+    expect(own.map((b) => [b.name, b.root, b.program ?? b.name, b.subcommand ?? null])).toEqual([['ofgpu-ultrafast', 'ultrafast-mode', 'ofgpu-ultrafast', null], ['ofgpu-ultrafast-verify', 'ultrafast-mode', 'ofgpu-ultrafast', 'verify'], ['ofgpu-ultrafast-map', 'ultrafast-mode', 'ofgpu-ultrafast', 'map']])
     expect(read(path.join(REPO_ROOT, 'ultrafast-mode', 'Cargo.toml'))).toMatch(/\[package\]\s*\nname = "ofgpu-ultrafast"/)
     // A pending entry is a promise the tree keeps honest: as long as the flag
     // is set, the Cargo target must NOT exist yet.

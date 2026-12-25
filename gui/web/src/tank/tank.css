@@ -102,3 +102,55 @@ circle.tank-line.accurate { fill: var(--tank-accurate); }
 .tank-report table { border-collapse: collapse; margin: 8px 0; font-size: var(--fs-sm); }
 .tank-report :is(th, td) { border: 1px solid var(--border); padding: 4px 8px; text-align: left; }
 .tank-report code { font-family: var(--font-mono); font-size: 0.92em; background: var(--bg-code); padding: 1px 4px; border-radius: 3px; overflow-wrap: anywhere; }
+
+/* The map of many conditions: one hue, light to dark (dark to light on a dark page); an untrusted figure is hatched and starred. */
+.tank-map { display: flex; flex-direction: column; gap: 12px; max-width: 1180px; }
+.tank-map-range { padding: 4px 0; }
+.tank-map-range small { display: block; color: var(--fg-muted); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.tank-map-range .tank-value { justify-content: flex-start; margin: 4px 0 2px 22px; }
+.tank-map-range small { margin-left: 22px; }
+.tank-map-note { display: block; }
+.tank-map-bar { display: flex; align-items: center; gap: 10px; }
+.tank-map-bar .progress { flex: 1; }
+.tank-map-picks { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 8px 0; color: var(--fg-muted); }
+.tank-map-checked { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.tank-map-scroll { overflow-x: auto; }
+.tank-map-grid { border-collapse: separate; border-spacing: 2px; font-variant-numeric: tabular-nums; }
+.tank-map-grid th { font-weight: 500; font-size: var(--fs-sm); padding: 2px 8px; color: var(--fg-muted); white-space: nowrap; }
+.tank-map-grid td { padding: 0; }
+.tank-map-cell { --c: transparent; --ink: var(--fg); position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center; width: 100%; min-width: 72px; height: 40px; border-radius: 4px; background-color: var(--c); color: var(--ink); font-size: var(--fs-sm); }
+.tank-map-cell span { background: var(--c); padding: 0 4px; border-radius: 3px; }
+.tank-map-cell em { font-style: normal; font-size: 10px; background: var(--c); padding: 0 4px; border-radius: 3px; line-height: 1.1; }
+.tank-map-cell.untrusted { background-image: repeating-linear-gradient(45deg, var(--ink) 0 1.5px, transparent 1.5px 8px); }
+.tank-map-cell.empty { border: 1px dashed var(--border-strong); color: var(--fg-muted); }
+.tank-map-cell.worst { box-shadow: inset 0 0 0 2px var(--ink); }
+.tank-map-cell.on { outline: 2px solid var(--fg); outline-offset: 1px; }
+.tank-map-cell.key { display: inline-block; width: 26px; min-width: 0; height: 14px; vertical-align: middle; }
+.tank-map-scale { display: inline-block; width: 120px; height: 12px; vertical-align: middle; border-radius: 3px; background: linear-gradient(90deg, #cce3fd, #b6d5f8, #9dc8f7, #84b9f3, #6aabf1, #519ced, #338ced, #257de0, #2370cd, #1b64be, #1757ac, #0f4a96, #0e3d7e); }
+:root[data-theme="dark"] .tank-map-scale { background: linear-gradient(90deg, #0e3d7e, #0f4a96, #1757ac, #1b64be, #2370cd, #257de0, #338ced, #519ced, #6aabf1, #84b9f3, #9dc8f7, #b6d5f8, #cce3fd); }
+.tank-map-cell.h0 { --c: #cce3fd; --ink: #0b1f3a; }
+.tank-map-cell.h1 { --c: #b6d5f8; --ink: #0b1f3a; }
+.tank-map-cell.h2 { --c: #9dc8f7; --ink: #0b1f3a; }
+.tank-map-cell.h3 { --c: #84b9f3; --ink: #0b1f3a; }
+.tank-map-cell.h4 { --c: #6aabf1; --ink: #0b1f3a; }
+.tank-map-cell.h5 { --c: #519ced; --ink: #0b1f3a; }
+.tank-map-cell.h6 { --c: #338ced; --ink: #0b1f3a; }
+.tank-map-cell.h7 { --c: #257de0; --ink: #ffffff; }
+.tank-map-cell.h8 { --c: #2370cd; --ink: #ffffff; }
+.tank-map-cell.h9 { --c: #1b64be; --ink: #ffffff; }
+.tank-map-cell.h10 { --c: #1757ac; --ink: #ffffff; }
+.tank-map-cell.h11 { --c: #0f4a96; --ink: #ffffff; }
+.tank-map-cell.h12 { --c: #0e3d7e; --ink: #ffffff; }
+:root[data-theme="dark"] .tank-map-cell.h0 { --c: #0e3d7e; --ink: #ffffff; }
+:root[data-theme="dark"] .tank-map-cell.h1 { --c: #0f4a96; --ink: #ffffff; }
+:root[data-theme="dark"] .tank-map-cell.h2 { --c: #1757ac; --ink: #ffffff; }
+:root[data-theme="dark"] .tank-map-cell.h3 { --c: #1b64be; --ink: #ffffff; }
+:root[data-theme="dark"] .tank-map-cell.h4 { --c: #2370cd; --ink: #ffffff; }
+:root[data-theme="dark"] .tank-map-cell.h5 { --c: #257de0; --ink: #ffffff; }
+:root[data-theme="dark"] .tank-map-cell.h6 { --c: #338ced; --ink: #0b1f3a; }
+:root[data-theme="dark"] .tank-map-cell.h7 { --c: #519ced; --ink: #0b1f3a; }
+:root[data-theme="dark"] .tank-map-cell.h8 { --c: #6aabf1; --ink: #0b1f3a; }
+:root[data-theme="dark"] .tank-map-cell.h9 { --c: #84b9f3; --ink: #0b1f3a; }
+:root[data-theme="dark"] .tank-map-cell.h10 { --c: #9dc8f7; --ink: #0b1f3a; }
+:root[data-theme="dark"] .tank-map-cell.h11 { --c: #b6d5f8; --ink: #0b1f3a; }
+:root[data-theme="dark"] .tank-map-cell.h12 { --c: #cce3fd; --ink: #0b1f3a; }

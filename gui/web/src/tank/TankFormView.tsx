@@ -3,7 +3,7 @@
 // The tank form: a function of the form's value, in the words of the person who
 // carries the liquid. The solver's own terms are under "자세히".
 import {
-  tankNoteText, tankTime, tankTimeRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
+  TANK_MAX_LOAD, tankNoteText, tankTime, tankTimeRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
   type TankBaffle, type TankCryogen, type TankFluid, type TankFluidId, type TankFluidRange, type TankForm, type TankMove, type TankPhase, type TankWall, type TankWallPlace, type TankWords,
 } from '@cfd/shared'
 import { memo, useDeferredValue, useState, type ReactNode } from 'react'
@@ -37,7 +37,7 @@ export interface TankFluids {
 /** "약 12초", "약 3분": a wall time in the words of the page. */
 export const wallTime = tankTime
 
-const localeOf = (t: Translate): 'ko' | 'en' => (/[가-힣]/.test(t('tank.new')) ? 'ko' : 'en')
+export const localeOf = (t: Translate): 'ko' | 'en' => (/[가-힣]/.test(t('tank.new')) ? 'ko' : 'en')
 
 type Kind = 'box' | 'lying' | 'standing' | 'sphere'
 const kindOf = (f: TankForm): Kind => (f.shape !== 'cylinder' ? f.shape : f.axis === 'up' ? 'standing' : 'lying')
@@ -560,6 +560,14 @@ export function LoadsCard({ form: f, t, onChange }: TankFormViewProps) {
 }
 
 /** "빠르게 12초, 정확하게 25분"; without the second for a tank the accurate program does not know. */
+/** The time at the load of the card as it is now; past the busiest card measured it is "or more". */
+export function loadText(load: number, seconds: number, t: Translate): string {
+  return t(load >= TANK_MAX_LOAD ? 'tank.loadNowMost' : 'tank.loadNow', { n: String(Math.round(100 * load)), time: wallTime(seconds, localeOf(t)) })
+}
+
+/** The share of the card that other programs take, where the server knows it: not while a run of its own is on the card, and nothing for a card that is as good as idle. */
+export const cardLoad = (gpu: { state: string; load?: number | null } | null): number | null => (gpu?.state === 'ready' && gpu.load != null && gpu.load >= 5 ? gpu.load / 100 : null)
+
 export function estimateText(f: TankForm, t: Translate): string {
   const cost = tankCost(f)
   const locale = localeOf(t)

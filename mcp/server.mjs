@@ -161,6 +161,22 @@ function verifyArgv(args) {
   return argv
 }
 
+/** The command line of an ofgpu_map call. */
+function mapArgv(args) {
+  if (!Array.isArray(args.over) || !args.over.length) throw new ToolError('over must name at least one value, such as fill=0.2:0.9:0.1')
+  const argv = ['map', caseArg(args.casePath, 'ultrafast')]
+  for (const w of args.over) {
+    if (typeof w !== 'string' || !/^[A-Za-z][\w.[\]]*=[-+\d.eE:,]+$/.test(w)) throw new ToolError(`not a value and its range: ${w}`)
+    argv.push('-over', w)
+  }
+  if (args.endTime !== undefined) argv.push('-endTime', String(args.endTime))
+  if (args.cells) argv.push('-cells', ...args.cells.map(String))
+  if (args.verify && args.verify !== 'none') argv.push('-verify', String(args.verifyRows ?? 3), ...(args.verify === 'vof' ? ['-with', 'ofgpu-vof'] : ['-fine']))
+  if (args.lang) argv.push('-lang', args.lang)
+  if (args.checkOnly) argv.push('-check')
+  return argv
+}
+
 /** Stop a run and whatever it started: a verify run has an ofgpu-vof below it. */
 function killTree(child) {
   if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => child.kill('SIGKILL'))
@@ -376,6 +392,36 @@ const TOOLS = [
     },
   },
   {
+    name: 'ofgpu_map',
+    title: 'Many conditions of a sloshing tank',
+    description:
+      'Run `ultrafast` at every combination of ranges of a tank case (how full, period and size of a motion, any number by its place in the file), several side by side, and return its report with the worst conditions; <case>_map/map.csv has a row for each. The same call goes on after a stop or a time limit: rows that are done are kept. `checkOnly: true` says how many runs it is and which cannot be run, without a GPU. An exit code of 1 means that some rows failed; the others stand. A row with `trust` no is told only with its `warnings`; an empty figure is none, not zero; nothing is read between two rows. '
+      + BOIL_OFF,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        casePath: { type: 'string', description: 'Workspace-relative *.jsonc case with a `vof` block.' },
+        over: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 20, description: 'One word for each value, WHAT=from:to:step or WHAT=v1,v2,... WHAT is fill (share of the tank, 0 to 1), surge|sway|heave|roll|pitch|yaw with .period (s) or .amplitude (m, or degrees), where the case states one harmonic, or a place in the file such as vof.pressure. 10,000 combinations at most.' },
+        endTime: { type: 'number', exclusiveMinimum: 0, description: "End time of every run in seconds. Default: the case's." },
+        cells: { type: 'array', items: { type: 'integer', minimum: 1 }, minItems: 3, maxItems: 3, description: "Mesh, [nx, ny, nz]. Default: the case's." },
+        verify: { type: 'string', enum: ['none', 'vof', 'finerCells'], description: 'Solve the rows that matter most again, with the accurate solver (minutes to hours) or on cells of 1/1.5 the size. Default none.' },
+        verifyRows: { type: 'integer', minimum: 1, description: 'How many of them. Default 3.' },
+        lang: { type: 'string', enum: ['ko', 'en'], description: 'Language of the report. Default ko.' },
+        checkOnly: { type: 'boolean', description: 'Count the runs and say which cannot be run; no GPU.' },
+        commandOnly: { type: 'boolean', description: 'Return the command line and run nothing.' },
+      },
+      required: ['casePath', 'over'],
+      additionalProperties: false,
+    },
+    async run(args) {
+      const argv = mapArgv(args)
+      const label = `ofgpu-ultrafast ${argv.join(' ')}`
+      if (args.commandOnly) return { text: `$ ${label}`, isError: false }
+      if (args.verify === 'vof') argv[argv.indexOf('-with') + 1] = binary('ofgpu-vof')
+      return reportOf(label, await runBinary('ofgpu-ultrafast', argv), 160)
+    },
+  },
+  {
     name: 'ofgpu_fluid',
     title: 'A liquefied gas at a pressure',
     description:
@@ -535,4 +581,4 @@ if (main) {
   rl.on('close', () => process.exit(0))
 }
 
-export { TOOLS, SOLVERS, solveArgv, verifyArgv, insideWorkspace, tail, WORKSPACE, BIN_DIR }
+export { TOOLS, SOLVERS, solveArgv, verifyArgv, mapArgv, insideWorkspace, tail, WORKSPACE, BIN_DIR }

@@ -4,7 +4,7 @@ import type { Locale, RunInfo } from '@cfd/shared'
 import { tx, type UiKey } from '../i18n/extra'
 
 /** What a tank's button puts before the case's name in its run's label, by program. */
-const TANK_RUN_WORD: Record<string, UiKey> = { 'ofgpu-ultrafast': 'tank.fast', 'ofgpu-vof': 'tank.accurate', 'ofgpu-ultrafast-verify': 'tank.check' }
+const TANK_RUN_WORD: Record<string, UiKey> = { 'ofgpu-ultrafast': 'tank.fast', 'ofgpu-vof': 'tank.accurate', 'ofgpu-ultrafast-verify': 'tank.check', 'ofgpu-ultrafast-map': 'tank.map' }
 
 export const tankRunLabel = (binary: string, name: string, locale: Locale): string => `${tx(locale, TANK_RUN_WORD[binary])}: ${name}`
 

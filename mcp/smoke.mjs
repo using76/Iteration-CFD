@@ -62,12 +62,12 @@ child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initia
 
 const list = await call('tools/list', {})
 const names = (list.result?.tools ?? []).map((t) => t.name)
-check('tools/list', names.length === 8 && names.includes('ofgpu_verify') && names.includes('ofgpu_fluid'), names.join(', '))
+check('tools/list', names.length === 9 && names.includes('ofgpu_map') && names.includes('ofgpu_verify') && names.includes('ofgpu_fluid'), names.join(', '))
 check('every tool has a schema', (list.result?.tools ?? []).every((t) => t.inputSchema?.type === 'object'))
 
 // A boil-off a day out of a run of seconds is easily taken for a ship's: both tools that can give one say what it is.
 const says = (name) => (list.result?.tools ?? []).find((t) => t.name === name)?.description ?? ''
-check('the boil-off caveat stands in ofgpu_solve and ofgpu_verify', ['ofgpu_solve', 'ofgpu_verify'].every((n) => /length of the run.*never a ship's daily boil-off rate/.test(says(n))))
+check('the boil-off caveat stands in ofgpu_solve, ofgpu_verify and ofgpu_map', ['ofgpu_solve', 'ofgpu_verify', 'ofgpu_map'].every((n) => /length of the run.*never a ship's daily boil-off rate/.test(says(n))))
 check('a closed tank, buoyancy, boiling and walls with an outside are sent to finerCells', /vof\.gasSpace.*vof\.buoyancy.*phaseChange\.boiling.*externalConvection.*finerCells/.test(says('ofgpu_verify')))
 check('the loads and pressure points are named, and a peak is not to be quoted', /vof\.loads.*vof\.pressurePoints.*grows as the cells shrink.*never quote/.test((list.result?.tools ?? []).find((t) => t.name === 'ofgpu_solve')?.inputSchema.properties.solver.description ?? '') && /vof\.loads.*vof\.pressurePoints.*taken out/.test(says('ofgpu_verify')))
 
@@ -96,6 +96,8 @@ for (const [name, args, want] of [
   ['ofgpu_fluid', { fluid: 'carbonDioxide' }, '$ ofgpu-ultrafast fluid carbonDioxide 700000'],
   ['ofgpu_fluid', {}, '$ ofgpu-ultrafast fluid'],
   ['ofgpu_fluid', { fluid: 'propane' }, 'refused: unknown fluid propane'],
+  ['ofgpu_map', { casePath: tank, over: ['fill=0.2:0.9:0.1', 'roll.period=6,8'], verify: 'vof', lang: 'en' }, `$ ofgpu-ultrafast map ${tank} -over fill=0.2:0.9:0.1 -over roll.period=6,8 -verify 3 -with ofgpu-vof -lang en`],
+  ['ofgpu_map', { casePath: tank, over: ['-with=1'] }, 'refused: not a value and its range: -with=1'],
   ['ofgpu_verify', { casePath: tank, against: 'C:/other.exe' }, 'refused: against must be vof or finerCells'],
 ]) {
   const got = await line(name, args)

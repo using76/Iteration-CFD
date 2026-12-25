@@ -46,6 +46,7 @@ const TAGS: Record<string, string> = {
   'ofgpu-cht': 'cht',
   'ofgpu-ultrafast': 'ultrafast',
   'ofgpu-ultrafast-verify': 'ultrafast',
+  'ofgpu-ultrafast-map': 'ultrafast',
 }
 
 const DEFAULT_MODEL: Record<string, string> = {
@@ -61,6 +62,7 @@ const DEFAULT_MODEL: Record<string, string> = {
   'ofgpu-compressible': 'laminar',
   'ofgpu-ultrafast': 'laminar',
   'ofgpu-ultrafast-verify': 'laminar',
+  'ofgpu-ultrafast-map': 'laminar',
 }
 
 interface LoadedCase {
@@ -682,6 +684,10 @@ function transientLine(
 
 /** The fast sloshing solver's lines (ultrafast-mode/src/main.rs), and for a verify run the report's file with no verdict in it: nothing was computed. */
 async function runUltrafast(c: LoadedCase, args: MockArgs, io: SolverIo, env: SolverEnv, noise: () => number): Promise<number> {
+  if (args.spec.subcommand === 'map') {
+    io.out('demo mode: no solver ran, so there is no map')
+    return 0
+  }
   const verify = args.spec.subcommand === 'verify'
   if (verify && args.has('-with') === args.has('-fine')) {
     io.err('ofgpu-ultrafast: give one of -with and -fine')

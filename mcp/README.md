@@ -103,6 +103,7 @@ stdio로 JSON-RPC를 주고받는 표준 MCP 서버입니다. 실행 명령은
 | `ofgpu_list_cases` | 작업 폴더의 케이스 목록 — `*.jsonc`와 OpenFOAM 케이스 디렉터리, 격자·결과 유무까지 | ○ |
 | `ofgpu_generate_mesh` | 바로 돌릴 수 있는 케이스 생성. `stl`을 주면 컷셀로 형상을 파냅니다 | |
 | `ofgpu_solve` | 솔버 11종 중 하나 실행, 잔차나 스텝 로그의 끝부분을 돌려줍니다 | |
+| `ofgpu_map` | 탱크 하나를 채운 양 · 움직임의 주기와 크기 등 여러 조건의 모든 조합으로 돌리고, 가장 나쁜 조건이 든 보고서를 돌려줍니다 | |
 | `ofgpu_verify` | 빠른 출렁임 솔버(`ultrafast`)의 답을 정확한 솔버(`vof`)나 더 잘게 나눈 격자와 비교하고 판정이 든 보고서를 돌려줍니다 | |
 | `ofgpu_fluid` | 액화가스(질소·수소·이산화탄소·메탄·산소)와 그 증기가 그 절대압력에서 갖는 끓는점·증발잠열·밀도·점도 등. GPU를 쓰지 않습니다 | ○ |
 | `ofgpu_validate` | 검증 스위트 실행 (인위해법·해석해·공개 벤치마크) | ○ |
@@ -129,6 +130,13 @@ Options a solver does not have are refused by name. `commandOnly: true` returns 
 command line and runs nothing.
 
 ### 출렁이는 탱크 / A sloshing tank
+
+여러 조건을 한 번에 보려면 `ofgpu_map`을 쓰십시오. `checkOnly: true`는 몇 개를 돌리는지와 돌릴 수 없는 조건만 말합니다.
+시간 제한에 걸리면 같은 호출이 이어서 돕니다. `trust`가 `no`인 줄은 까닭(`warnings`)과 함께만 인용하고, 빈칸은 0이 아닙니다.
+
+`ofgpu_map` runs every combination of ranges; `checkOnly: true` only counts them and names those that
+cannot be run. After a time limit the same call goes on. A row whose `trust` is `no` is quoted only
+with its `warnings`, and an empty figure is not zero.
 
 `ultrafast`로 여러 조건을 몇 초씩 돌려 보고, 고른 조건은 `ofgpu_verify`로 확인하십시오.
 `against: "vof"`는 정확한 솔버를 함께 돌리므로 몇 분에서 몇 시간이 걸립니다. 시간 제한은
