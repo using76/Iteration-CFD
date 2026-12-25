@@ -11,15 +11,19 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use ofgpu_ultrafast::case::{Case, Side, Thermal};
+use serde_json::{json, Value};
+
+use ofgpu_ultrafast::case::{nine_digits, Case, Side, Thermal};
 use ofgpu_ultrafast::history::{columns, heat_columns, wetted_wall, HeatRow, History};
 use ofgpu_ultrafast::output::Writer;
+use ofgpu_ultrafast::saturation::{Fluid, Phase, FLUIDS};
 use ofgpu_ultrafast::solver::{Options, Solver};
 use ofgpu_ultrafast::verify::{self, Ask, Ran};
 use ofgpu_ultrafast::{fail, Error, Result};
 
 const USAGE: &str = "usage: ofgpu-ultrafast <case.jsonc> [options]
        ofgpu-ultrafast verify <case.jsonc> ...   (what it takes: ofgpu-ultrafast verify)
+       ofgpu-ultrafast fluid [<name> <Pa>]       (a fluid at saturation, as JSON; alone, the fluids)
   -cells nx ny nz   another mesh for the same box
   -coarsen N        1/N of the case's cells along each axis
   -maxCo C          largest Courant number of a flow step (default 2)
@@ -79,6 +83,30 @@ fn parse(args: &[String]) -> Result<Cli> {
         return fail("-cells beside -coarsen: state the mesh once");
     }
     Ok(c)
+}
+
+/// `ofgpu-ultrafast fluid`: what `vof.fluid` would give a case, for a program to
+/// read. Touches no GPU.
+fn fluid(args: &[String]) -> Result<Value> {
+    let [name, pressure] = args else {
+        if args.is_empty() {
+            let one = |f: Fluid| {
+                let ((t0, t1), (p0, p1)) = (f.temperatures(), f.pressures());
+                json!({ "name": f.name(), "temperature": [t0, t1], "pressure": [p0, p1] })
+            };
+            return Ok(FLUIDS.map(one).to_vec().into());
+        }
+        return fail("fluid: a name and an absolute pressure, Pa, or nothing for the list of fluids");
+    };
+    let fluid = Fluid::named(name).map_err(Error)?;
+    let p: f64 = pressure.parse().map_err(|_| Error(format!("fluid: \"{pressure}\" is not a pressure, Pa")))?;
+    let s = fluid.at_pressure(p).map_err(Error)?;
+    let n = nine_digits;
+    let phase = |q: Phase| json!({ "rho": n(q.rho), "mu": n(q.mu), "cp": n(q.cp), "kappa": n(q.kappa) });
+    Ok(json!({
+        "name": name, "pressure": p, "TSat": n(s.t), "latentHeat": n(s.latent), "sigma": n(s.sigma), "molarMass": n(s.molar_mass),
+        "liquid": phase(s.liquid), "vapour": phase(s.vapour),
+    }))
 }
 
 fn describe(case: &Case) {
@@ -321,6 +349,8 @@ fn main() -> ExitCode {
             Ok(false) => fail("the comparison is not whole; the report says why"),
             Err(e) => Err(e),
         }
+    } else if args.first().is_some_and(|a| a == "fluid") {
+        fluid(&args[1..]).map(|v| println!("{v}"))
     } else {
         parse(&args).and_then(|cli| run(&cli)).map(drop)
     };

@@ -151,6 +151,8 @@ target/release/ofgpu-ultrafast verify <케이스.jsonc> -fine
   액체가 없으므로 1기압은 받지 않습니다.
 - `initial.T`는 그대로 적어야 합니다. `sigma`는 이 프로그램이 쓰지 않습니다. `verify`는 이름을 숫자로 풀어
   `sigma`까지 `ofgpu-vof`에 넘깁니다.
+- `ofgpu-ultrafast fluid nitrogen 101325`은 케이스가 받을 값을 JSON으로 출력합니다(SI 단위). `ofgpu-ultrafast fluid`만
+  치면 유체 이름과 온도(K), 압력(Pa) 범위의 목록이 나옵니다. GPU가 없어도 됩니다.
 - 예제: `cases/nitrogenTank.jsonc`.
 
 밀도, 포화 압력, 비열, 잠열은 NIST 웹북과 0.001 % 안에서 맞고 열전도도는 0.7 % 안에서 맞습니다. 점성과

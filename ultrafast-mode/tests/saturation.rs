@@ -15,6 +15,7 @@ use std::process::Command;
 use common::{Gate, FLUIDS as TYPED};
 use ofgpu_ultrafast::case::Case;
 use ofgpu_ultrafast::saturation::{Fluid, FLUIDS};
+use serde_json::Value;
 use Fluid::*;
 
 /// NIST Chemistry WebBook, SRD 69, thermophysical properties of fluid systems,
@@ -274,6 +275,51 @@ fn a_case_by_name() {
         assert!(text.contains(from), "{from}");
         let e = read(&text.replace(from, to)).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains(says), "{to}: {e}");
+    }
+}
+
+/// The command prints one JSON value, the numbers a case gets, and refuses with
+/// the same words on stderr.
+#[test]
+fn the_fluid_command() {
+    let ask = |args: &[&str]| {
+        let r = Command::new(env!("CARGO_BIN_EXE_ofgpu-ultrafast")).arg("fluid").args(args).output().unwrap();
+        (r.status.success(), String::from_utf8(r.stdout).unwrap(), String::from_utf8(r.stderr).unwrap())
+    };
+    let json = |args: &[&str]| -> Value {
+        let (ok, out, err) = ask(args);
+        assert!(ok && err.is_empty(), "{args:?}: {err}");
+        serde_json::from_str(&out).unwrap()
+    };
+    let v = json(&["nitrogen", "101325"]);
+    let c = Case::parse(&shipped(), Path::new(".")).unwrap();
+    let q = c.heat.as_ref().unwrap();
+    for (key, is) in [("name", Value::from("nitrogen")), ("pressure", 101325.0.into()), ("TSat", q.t_sat.into()), ("latentHeat", q.latent.into()), ("molarMass", 28.01348e-3.into())] {
+        assert_eq!(v[key], is, "{key}");
+    }
+    assert_eq!(v["sigma"], c.fluid.as_ref().unwrap().values.iter().find(|w| w.0 == "vof.sigma").unwrap().1);
+    for (i, phase) in ["liquid", "vapour"].into_iter().enumerate() {
+        assert_eq!(v[phase], serde_json::json!({ "rho": c.rho[i], "mu": c.mu[i], "cp": q.cp[i], "kappa": q.kappa[i] }));
+    }
+    // The ends the list gives are pressures the command takes.
+    let list = json(&[]);
+    assert_eq!(list.as_array().unwrap().len(), FLUIDS.len());
+    for f in list.as_array().unwrap() {
+        for (p, t) in f["pressure"].as_array().unwrap().iter().zip(f["temperature"].as_array().unwrap()) {
+            let v = json(&[f["name"].as_str().unwrap(), &p.to_string()]);
+            assert!((v["TSat"].as_f64().unwrap() - t.as_f64().unwrap()).abs() < 1e-5, "{f}");
+        }
+    }
+    for (args, says) in [
+        (&["helium", "1e5"][..], "\"helium\" is not a fluid known here"),
+        (&["carbonDioxide", "101325"], "no liquid below the triple point"),
+        (&["nitrogen", "3e6"], "above 0.9 of the critical temperature"),
+        (&["nitrogen", "NaN"], "not a number"),
+        (&["nitrogen", "1 atm"], "\"1 atm\" is not a pressure"),
+        (&["nitrogen"], "a name and an absolute pressure"),
+    ] {
+        let (ok, out, err) = ask(args);
+        assert!(!ok && out.is_empty() && err.contains(says), "{args:?}: {out} {err}");
     }
 }
 

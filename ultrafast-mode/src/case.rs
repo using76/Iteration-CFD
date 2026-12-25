@@ -69,9 +69,15 @@ pub struct Named {
     pub values: Vec<(String, f64, &'static str, bool)>,
 }
 
+/// A number of the table as a case gets it: nine digits, which every reader of
+/// JSON takes for the same f64.
+pub fn nine_digits(v: f64) -> f64 {
+    format!("{v:.8e}").parse().unwrap_or(v)
+}
+
 /// Writes into `vof` the numbers of the fluid it names, where it states none
 /// itself, and takes the name out: what is left is the case with its numbers
-/// typed in. They have nine digits, which every reader takes for the same f64.
+/// typed in.
 pub fn write_numbers(vof: &mut Map<String, Value>) -> Result<Option<Named>> {
     let Some(name) = vof.remove("fluid") else {
         return if vof.contains_key("pressure") { fail("vof.pressure: belongs to vof.fluid, which the case does not state") } else { Ok(None) };
@@ -85,9 +91,8 @@ pub fn write_numbers(vof: &mut Map<String, Value>) -> Result<Option<Named>> {
     let at = fluid.at_pressure(pressure).map_err(|e| Error(format!("vof.pressure: {e}")))?;
     let mut values = Vec::new();
     let mut put = |map: &mut Map<String, Value>, block: &str, key: &str, value: f64, unit| {
-        let value: f64 = format!("{value:.8e}").parse().unwrap_or(value);
         let own = map.get(key).cloned();
-        let v = own.clone().unwrap_or_else(|| Value::from(value));
+        let v = own.clone().unwrap_or_else(|| Value::from(nine_digits(value)));
         // what is no number the reader refuses by its key
         values.push((format!("{block}.{key}"), v.as_f64().unwrap_or(f64::NAN), unit, own.is_some()));
         map.insert(key.into(), v);
