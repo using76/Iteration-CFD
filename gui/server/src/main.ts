@@ -15,7 +15,7 @@ import { Router } from './http/router.js'
 import { createHttpServer } from './http/server.js'
 import { createLogger, type Logger } from './log.js'
 import { createProblemsTracker } from './problems.js'
-import { loadCaseSchema, loadOptionalCaseSchema, schemaCandidates, schemaCandidatesFor, setCaseSchema, setChtSchema, type CaseSchema } from './registry/schema.js'
+import { loadCaseSchema, loadOptionalCaseSchema, schemaCandidates, schemaCandidatesFor, setCaseSchema, setChtSchema, setDcSchema, type CaseSchema } from './registry/schema.js'
 import { createRunManager, type RunManagerHandle } from './runs/manager.js'
 import { loadDefaultTools, setDefaultTools } from './tools/defaults.js'
 import { createWorkspaceWatcher, type WorkspaceWatcher } from './workspace/watch.js'
@@ -113,6 +113,7 @@ export async function startStudioServer(config: ServerConfig = loadConfig(), log
   // docs/schema/cht-1.json, so a workspace may not carry one yet.
   const chtSchema = loadOptionalCaseSchema(schemaCandidatesFor(config.workspaceRoot, config.guiDir, 'cht-1.json'))
   setChtSchema(chtSchema)
+  setDcSchema(loadOptionalCaseSchema(schemaCandidatesFor(config.workspaceRoot, config.guiDir, 'dc-1.json')))
   log.info(chtSchema ? `cht schema: ${chtSchema.path}` : 'cht schema: none (docs/schema/cht-1.json not found)')
   // The shipped custom tools go under the user's own before anything can run one.
   const defaultTools = await loadDefaultTools(config, log.child('tools'))

@@ -2,10 +2,10 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fakeDatasets, fakeHub, fakeRuns, makeWorkspace, type FakeHub, type TempWorkspace } from '../agent/test-fakes.js'
-import { applyCaseEdits, meshKindChecks, pointerToJsonPath, previewCaseEdit, semanticChecks, setSchemaValidator, structuralValidate, validateCaseText } from './case.js'
+import { applyCaseEdits, meshKindChecks, pointerToJsonPath, previewCaseEdit, semanticChecks, setSchemaValidator, structuralValidate, structuralValidateDc, validateCaseText } from './case.js'
 import type { ToolContext } from './context.js'
 import { unifiedDiff } from './diff.js'
-import { getCaseSchema } from '../registry/schema.js'
+import { getCaseSchema, loadOptionalCaseSchema, setDcSchema } from '../registry/schema.js'
 import { runTool } from './index.js'
 import { REPO_ROOT } from '../runs/test-helpers.js'
 import { parse as parseJsoncText, parseTree } from 'jsonc-parser'
@@ -99,7 +99,8 @@ describe('case_validate', () => {
     expect(r.ok).toBe(true)
     const data = r.data as { ok: boolean; suggestedDrivers: string[]; warnings: unknown[]; errors: unknown[] }
     expect(data.ok).toBe(true)
-    expect(data.suggestedDrivers).toEqual(['ofgpu-k-epsilon', 'ofgpu-lowmach', 'ofgpu-datacentre'])
+    // ofgpu-datacentre reads room cases alone; this one has a mesh.
+    expect(data.suggestedDrivers).toEqual(['ofgpu-k-epsilon', 'ofgpu-lowmach'])
     expect(hub.of('problems').length).toBeGreaterThan(0)
   })
 
@@ -119,6 +120,46 @@ describe('case_validate', () => {
     const report = await validateCaseText('{ "name": "x", ', 'cases/bad.jsonc', ws.root)
     expect(report.ok).toBe(false)
     expect(report.errors[0].message).toMatch(/parse error at line 1/)
+  })
+})
+
+describe('a two-phase case (GUI-02)', () => {
+  const sloshing = () => fsp.readFile(path.join(REPO_ROOT, 'cases', 'sloshingTank.jsonc'), 'utf8')
+
+  it('is offered the two programs that read a vof block; with a turbulence model only ofgpu-vof', async () => {
+    const text = await sloshing()
+    const plain = await validateCaseText(text, 'cases/x.jsonc', REPO_ROOT)
+    expect([plain.ok, plain.suggestedDrivers]).toEqual([true, ['ofgpu-vof', 'ofgpu-ultrafast']])
+    const ras = await validateCaseText(JSON.stringify({ ...(parseJsoncText(text) as object), turbulence: { kind: 'RAS', model: 'KOmegaSST' } }), 'cases/x.jsonc', REPO_ROOT)
+    expect(ras.model).toBe('KOmegaSST')
+    expect(ras.suggestedDrivers).toEqual(['ofgpu-vof'])
+  })
+
+  it('a key only the fast solver reads is a warning and leaves the fast solver alone', async () => {
+    const json = parseJsoncText(await sloshing()) as unknown as { vof: Record<string, unknown> }
+    json.vof.tank = { shape: 'sphere', radius: 0.2 }
+    // A validator that answers as case-1.json does today, so the test does not depend on the solver learning the key.
+    setSchemaValidator((j) => ('tank' in (j as { vof: object }).vof ? [{ pointer: '/vof/tank', message: 'must NOT have additional properties' }] : []))
+    try {
+      const r = await validateCaseText(JSON.stringify(json), 'cases/x.jsonc', REPO_ROOT)
+      expect([r.ok, r.errors, r.suggestedDrivers]).toEqual([true, [], ['ofgpu-ultrafast']])
+      expect(r.warnings.find((w) => w.pointer === '/vof/tank')?.message).toMatch(/only ofgpu-ultrafast reads this key/)
+    } finally {
+      setSchemaValidator(null)
+    }
+  })
+})
+
+describe('a data-centre case (GUI-02)', () => {
+  it('is checked against dc-1.json, not case-1.json, and goes to ofgpu-datacentre', async () => {
+    const text = await fsp.readFile(path.join(REPO_ROOT, 'cases', 'coldAisle.dc.jsonc'), 'utf8')
+    setDcSchema(loadOptionalCaseSchema([path.join(REPO_ROOT, 'docs', 'schema', 'dc-1.json')]))
+    setSchemaValidator(null)
+    const r = await validateCaseText(text, 'cases/coldAisle.dc.jsonc', REPO_ROOT)
+    expect([r.errors, r.suggestedDrivers]).toEqual([[], ['ofgpu-datacentre']])
+    const bad = await validateCaseText('{ "name": "x", "room": {} }', 'cases/bad.dc.jsonc', REPO_ROOT)
+    expect(bad.errors.map((e) => e.pointer)).toEqual(expect.arrayContaining(['/metrics', '/run']))
+    expect(structuralValidateDc({ name: 'x' }).map((e) => e.pointer)).toEqual(['/room', '/metrics', '/run'])
   })
 })
 
@@ -189,7 +230,8 @@ describe('case_read and case_create', () => {
       { match: 'frontAndBack', kind: 'empty' },
     ])
     expect(data.summary.run.endTime).toBe(500)
-    expect(data.suggestedDrivers).toEqual(['ofgpu-k-omega', 'ofgpu-buoyant', 'ofgpu-lowmach'])
+    // Not ofgpu-k-omega: it computes no wall distance (driver_for, SPEC-LIT 6.6).
+    expect(data.suggestedDrivers).toEqual(['ofgpu-buoyant', 'ofgpu-vof', 'ofgpu-lowmach'])
   })
 })
 

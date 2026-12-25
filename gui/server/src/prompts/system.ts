@@ -37,11 +37,17 @@ function flagLine(b: BinarySpec): string {
   const flags = b.flags
     .map((f) => {
       if (f.type === 'flag') return f.name
-      const v = f.values ? f.values.join('|') : f.type === 'int' ? 'N' : f.type === 'path' ? 'PATH' : f.type === 'list' ? 'LIST' : 'X'
+      const v = f.count ? `"${'N '.repeat(f.count).trim()}"` : f.values ? f.values.join('|') : f.type === 'int' ? 'N' : f.type === 'path' ? 'PATH' : f.type === 'list' ? 'LIST' : 'X'
       return `${f.name} ${v}`
     })
     .join(', ')
   return `${b.name} ${pos}${flags ? `  flags: ${flags}` : ''}`
+}
+
+/** The binaries that read a JSONC case, or that read a case and only as an OpenFOAM directory. */
+export function caseReaders(format: 'jsonc' | 'foamDirOnly'): string {
+  const names = BINARIES.filter((b) => !b.pending && b.accepts.length > 0 && b.accepts.includes('jsonc') === (format === 'jsonc')).map((b) => b.name)
+  return `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`
 }
 
 function registryDigest(): string {
@@ -71,6 +77,7 @@ function registryDigest(): string {
   lines.push(`- patch kinds: ${PICK_LISTS.patchKinds.join(', ')}; buoyancy: ${PICK_LISTS.buoyancy.join(', ')}`)
   lines.push(`- output formats: exact ${PICK_LISTS.exactFormats.join('|')}, visualisation ${PICK_LISTS.visualisationFormats.join('|')}, scene ${PICK_LISTS.sceneFormats.join('|')}`)
   lines.push(`- linear solvers: ${PICK_LISTS.linearSolvers.join(', ')}; preconditioners: ${PICK_LISTS.preconditioners.join(', ')}`)
+  lines.push(`- GAMG (as solver or preconditioner, optional gamg block) is for one pressure equation of these drivers alone: ${BINARIES.filter((b) => b.gamg).map((b) => `${b.name} ${b.gamg}`).join(', ')}; every other field and driver refuses it (SPEC-LIT §141.7, §20.10)`)
   return lines.join('\n')
 }
 
@@ -83,8 +90,11 @@ export const STATIC_SYSTEM = `You are the Iteration CFD Studio assistant, workin
 ${registryDigest()}
 
 ## Cases and output layout
-- A case is EITHER a single JSONC file (docs/schema/case-1.json; top-level keys: name, mesh{kind:cartesian,bounds,cells,boundaries,grading,cyclic,regions | kind:polymesh,path}, physics, turbulence{kind,model,wallTreatment,wallFunctions}, patches[ordered rules {match,kind,...BCs}], initial, numerics, run, output, sources, motion, and the optional species, chemistry, combustion, radiation and parcels blocks) OR an OpenFOAM ASCII directory (constant/polyMesh, 0/, system/).
-- JSONC cases are read only by ofgpu-k-epsilon, ofgpu-lowmach, ofgpu-compressible, ofgpu-cht, ofgpu-datacentre and ofgpu-decompose. A case with physics.compressible (gamma, W, Pr, viscosity sutherland|const, pOperating; SPEC-LIT §122.6) states a gas: only ofgpu-compressible runs it, laminar only, and it writes p (gauge, about pOperating), U, T, rho and Mach. ofgpu-k-omega, ofgpu-sa, ofgpu-plume, ofgpu-buoyant and ofgpu-vof need an OpenFOAM case directory (generate one with mesh_generate).
+- A case is EITHER a single JSONC file (docs/schema/case-1.json; top-level keys: name, mesh{kind:cartesian,bounds,cells,boundaries,grading,cyclic,regions | kind:polymesh,path}, physics, turbulence{kind,model,wallTreatment,wallFunctions}, patches[ordered rules {match,kind,...BCs}], initial, numerics, run, output, sources, motion, and the optional species, chemistry, combustion, radiation, parcels and vof blocks) OR an OpenFOAM ASCII directory (constant/polyMesh, 0/, system/).
+- JSONC cases are read only by ${caseReaders('jsonc')}. Of these ofgpu-cht reads only a multi-region case (regions), ofgpu-datacentre only a room case (room), and ofgpu-vof and ofgpu-ultrafast only a case with a vof block. A case with physics.compressible (gamma, W, Pr, viscosity sutherland|const, pOperating; SPEC-LIT §122.6) states a gas: only ofgpu-compressible runs it, laminar or SpalartAllmaras (with initial nuTilda and nut), or kOmegaSST beside a dust block, and it writes p (gauge, about pOperating), U, T, rho and Mach.
+- An OpenFOAM case directory is needed by ${caseReaders('foamDirOnly')} (generate one with mesh_generate).
+- vof {phases [liquid, gas] {name, rho, mu or nu, cp, kappa}, sigma, alpha, interfaceGravity, marangoni, phaseChange, motion}: a liquid and a gas with a surface between them; ofgpu-vof runs it (and an OpenFOAM directory), laminar, or with kEpsilon, realizableKE or kOmegaSST at a fixed deltaT. phaseChange {model Lee | InterfaceHeat | SchnerrSauer | Merkle | Kunz}: InterfaceHeat {TSat, latentHeat, kinetics, layer none|age, initialAge} evaporates at the surface from the heat that reaches it; layer age follows the thin thermal layer by its law on cells of any size, layer none needs several cells inside it. motion {translation, rotation {x|y|z: harmonics of amplitude (m, degrees), period, phase}, rampTime, centre | table} moves the tank (SPEC-LIT §20.12 to §20.17); a run with a motion, or with -tankHistory, writes tankHistory.csv (effective gravity, liquid volume and centroid, interface area, evaporation). In a run with phase change state T on every wall: one that states none is held at its starting temperature by ofgpu-vof.
+- ofgpu-ultrafast runs the same laminar vof case hundreds of times faster in single precision, for screening many conditions; it alone reads vof.tank (cylinder, sphere, baffles inside the mesh box) and vof.phaseChange.renewal, has no surface tension, and refuses Tanasawa and Schrage. It writes <stem>_ultrafast/ (tankHistory.csv, .vti fields, .pvd). Check a chosen condition with ofgpu-ultrafast-verify: args -with ofgpu-vof (the accurate solver, minutes to hours) or -fine (the fast solver on finer cells, a mesh check only), exactly one of them; it writes <stem>_verify/verify.md with a verdict and verify.csv, and exits 1 when the comparison is not whole, which verify.md explains. Never quote its boil-off as the rate of a large tank.
 - A JSONC case writes to <stem>_jsonc/ next to the file (cases/plume.jsonc -> cases/plume_jsonc/). An OpenFOAM case writes into its own directory.
 - Results: foam format -> <root>/<time>/{U,p,k,epsilon,omega,nut,T,...}; vtu -> <root>/VTK/<tag>_NNNNNN.vtu (+ .pvd; face geometry is a proxy); vdb/nvdb -> <root>/VDB/. A JSONC run does not write polyMesh on disk; the viewer rebuilds the geometry from the case's mesh block. A mesh.kind "polymesh" case reads the constant/polyMesh of the directory mesh.path names (relative to the case file) and states none of bounds, cells, boundaries, regions, grading, cyclic, wedge, sector or motion (SPEC-LIT §158.10); case_validate reports each, the Boundary editor and set_patch refuse it (MESH_KIND: edit patches[] with case_edit), and its viewer geometry comes from the results.
 - Structured cells are ordered i fastest: cell(i,j,k) = i + nx*(j + ny*k).

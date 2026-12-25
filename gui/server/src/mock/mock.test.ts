@@ -187,3 +187,29 @@ describe('mock ofgpu-par (PAR-17)', () => {
     expect(mockParRefusal(parseMockArgs('ofgpu-par', ['cases/plume.jsonc', '-comm', 'mpi']))).toBe('-comm mpi: the MPI transport is deferred (PAR-06) and is not built. Use -comm threads')
   })
 })
+
+describe('demo ofgpu-ultrafast (GUI-02)', () => {
+  it('prints lines the ultrafast style reads, leaves its files beside the case, and gives no verdict for a run nobody made', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'mock-uf-'))
+    try {
+      await fs.writeFile(path.join(root, 'tank.jsonc'), JSON.stringify({ name: 'tank', mesh: { kind: 'cartesian', bounds: { min: [0, 0, 0], max: [1, 1, 1] }, cells: [8, 8, 1], boundaries: { xmin: 'a', xmax: 'b', ymin: 'c', ymax: 'd', zmin: 'e', zmax: 'f' } }, run: { endTime: 2, deltaT: 0.01 }, vof: {} }))
+      const run = async (binary: string, flags: string[]) => {
+        const lines: string[] = []
+        const io: SolverIo = { out: (l) => lines.push(l), err: (l) => lines.push(l) }
+        const code = await runMockSolver(parseMockArgs(binary, [path.join(root, 'tank.jsonc'), ...flags]), io, { speed: 1000, fail: false, workspace: null })
+        return { code, events: lines.flatMap((l) => classifyLine(l, 'ultrafast')) }
+      }
+      const plain = await run('ofgpu-ultrafast', ['-cells', '16', '16', '1'])
+      expect(plain.code).toBe(0)
+      expect(plain.events.filter((e) => e.kind === 'residual').length).toBe(5)
+      expect(plain.events.at(-1)).toEqual({ kind: 'written', dir: path.join(root, 'tank_ultrafast') })
+      expect((await fs.readFile(path.join(root, 'tank_ultrafast', 'tankHistory.csv'), 'utf8')).split('\n')[0]).toMatch(/^t,tx,.*,liquidVolume,cx,cy,cz,interfaceArea$/)
+      const verify = await run('ofgpu-ultrafast-verify', ['-fine'])
+      expect(verify.events.at(-1)).toEqual({ kind: 'written', dir: path.join(root, 'tank_verify') })
+      expect(await fs.readFile(path.join(root, 'tank_verify', 'verify.md'), 'utf8')).toMatch(/no verdict/)
+      expect((await run('ofgpu-ultrafast-verify', [])).code).toBe(1)
+    } finally {
+      await fs.rm(root, { recursive: true, force: true })
+    }
+  })
+})

@@ -275,3 +275,34 @@ describe('a passing run prints no error (T20-GUI-01)', () => {
     expect(errors('ofgpu-vof: wrote nothing')).toHaveLength(1)
   })
 })
+
+// GUI-02: the fast solver's lines (ultrafast-mode/src/main.rs, src/verify.rs), and the outer-pass count ofgpu-vof adds.
+describe('ultrafast (ultrafast-mode/src/main.rs)', () => {
+  it('parses the step line', () => {
+    const out = classifyLine('step     20  t 0.20000  dt 1.026e-2  Co 0.06  pressure  4 iterations, dt div u 4.9e-6  max |U| 0.037  volume -2.8e-9', 'ultrafast')
+    expect(out).toHaveLength(2)
+    expect(out[0]).toMatchObject({ kind: 'residual', rec: { iter: 20, time: 0.2, wall: null, fields: { continuity: 4.9e-6 }, solverIters: { p: 4 } } })
+    expect(out[1]).toMatchObject({ kind: 'metric', rec: { iter: 20, time: 0.2, metrics: { dt: 1.026e-2, Co: 0.06, Umax: 0.037, volumeDrift: -2.8e-9 } } })
+    expect(classifyLine('step    100  t 3.10000  dt 1.0e-2  Co 1.90  pressure 12 iterations, dt div u 1.6e-6  max |U| 2.105  volume +9.5e-11', 'ultrafast')).toHaveLength(2)
+  })
+
+  it('reads where the results and the report went, on either path separator', () => {
+    expect(classifyLine('results in cases\\sloshingTank_ultrafast', 'ultrafast')).toEqual([{ kind: 'written', dir: 'cases\\sloshingTank_ultrafast' }])
+    expect(classifyLine('report in cases\\a_verify\\verify.md and cases\\a_verify\\verify.csv', 'ultrafast')).toEqual([{ kind: 'written', dir: 'cases\\a_verify' }])
+    expect(classifyLine('report in cases/a_verify/verify.md', 'ultrafast')).toEqual([{ kind: 'written', dir: 'cases/a_verify' }])
+    // The words mean nothing in another driver's log.
+    expect(classifyLine('results in cases/x', 'vof')).toEqual([])
+  })
+
+  it('keeps the exit line of a comparison that is not whole as the error it is', () => {
+    expect(classifyLine('ofgpu-ultrafast: the comparison is not whole; the report says why', 'ultrafast')).toEqual([{ kind: 'error', message: 'the comparison is not whole; the report says why' }])
+    expect(classifyLine('  note: vof.sigma = 0.0728 N/m is NOT applied: this solver has no surface tension force yet', 'ultrafast')).toEqual([])
+  })
+})
+
+describe('vof with more than one outer pass (vof.rs, SPEC-LIT 20.11)', () => {
+  it('still parses the step line', () => {
+    const out = classifyLine('step    12  t =       0.01  dt     0.0005  alphaCo      0.3  x2 sub  p_rgh 1.2e-03 -> 1.2e-05 in 14 iters x3 outer  continuity 3.4e-09  alpha [-1.0e-06, 1]  T [77.3, 77.4]', 'vof')
+    expect(out[0]).toMatchObject({ kind: 'residual', rec: { iter: 12, fields: { p_rgh: 1.2e-3, continuity: 3.4e-9 } } })
+  })
+})

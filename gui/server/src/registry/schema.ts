@@ -106,11 +106,12 @@ export function schemaCandidates(workspaceRoot: string, guiDir: string): string[
   return [path.join(workspaceRoot, 'docs', 'schema', 'case-1.json'), path.resolve(guiDir, '..', 'docs', 'schema', 'case-1.json')]
 }
 
-export type CaseSchemaFile = 'case-1.json' | 'cht-1.json'
+export type CaseSchemaFile = 'case-1.json' | 'cht-1.json' | 'dc-1.json'
 
-/** A .cht.jsonc (or .cht.json) document is validated against the cht schema, everything else against case-1. */
+/** A .cht.jsonc (or .cht.json) document is validated against the cht schema, a .dc.jsonc against the data-centre one, everything else against case-1. */
 export function schemaFileFor(relPath: string): CaseSchemaFile {
-  return /\.cht\.jsonc?$/i.test(relPath) ? 'cht-1.json' : 'case-1.json'
+  const kind = /\.(cht|dc)\.jsonc?$/i.exec(relPath)?.[1].toLowerCase()
+  return kind === 'cht' ? 'cht-1.json' : kind === 'dc' ? 'dc-1.json' : 'case-1.json'
 }
 
 export function schemaCandidatesFor(workspaceRoot: string, guiDir: string, file: CaseSchemaFile): string[] {
@@ -149,25 +150,26 @@ export function setCaseSchema(schema: CaseSchema): void {
   singleton = schema
 }
 
-// The cht schema is OPTIONAL: the solver generates docs/schema/cht-1.json, so
-// a workspace may not carry one. A null is cached too (a chtLoaded flag, not
-// a `!singleton` test).
-let chtSingleton: CaseSchema | null = null
-let chtLoaded = false
+// The cht and the data-centre schemas are OPTIONAL: the solver generates
+// docs/schema/cht-1.json and dc-1.json, so a workspace may not carry them. A
+// null is cached too (a key in the map, not a `!schema` test).
+type OptionalSchemaFile = Exclude<CaseSchemaFile, 'case-1.json'>
+const optional = new Map<OptionalSchemaFile, CaseSchema | null>()
 
-export function getChtSchema(candidates?: string[]): CaseSchema | null {
-  if (!chtLoaded) {
-    chtLoaded = true
-    const fallback = schemaCandidatesFor(process.env.CFD_WORKSPACE ?? path.resolve(process.cwd(), '..'), path.resolve(process.cwd()), 'cht-1.json')
-    chtSingleton = loadOptionalCaseSchema(candidates ?? fallback)
+/** The optional schema of a file kind; the first call for it decides where it is loaded from. */
+export function getOptionalSchema(file: OptionalSchemaFile, candidates?: string[]): CaseSchema | null {
+  if (!optional.has(file)) {
+    const fallback = schemaCandidatesFor(process.env.CFD_WORKSPACE ?? path.resolve(process.cwd(), '..'), path.resolve(process.cwd()), file)
+    optional.set(file, null)
+    optional.set(file, loadOptionalCaseSchema(candidates ?? fallback))
   }
-  return chtSingleton
+  return optional.get(file) ?? null
 }
 
-export function setChtSchema(schema: CaseSchema | null): void {
-  chtLoaded = true
-  chtSingleton = schema
-}
+export const getChtSchema = (candidates?: string[]): CaseSchema | null => getOptionalSchema('cht-1.json', candidates)
+export const getDcSchema = (candidates?: string[]): CaseSchema | null => getOptionalSchema('dc-1.json', candidates)
+export const setChtSchema = (schema: CaseSchema | null): void => void optional.set('cht-1.json', schema)
+export const setDcSchema = (schema: CaseSchema | null): void => void optional.set('dc-1.json', schema)
 
 // ---- CHR-28: the five case blocks the generated schema carries ------------
 

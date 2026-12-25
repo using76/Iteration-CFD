@@ -11,7 +11,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import type { BetaMessage, BetaRawMessageStreamEvent } from '@anthropic-ai/sdk/resources/beta/messages/messages'
-import { IMPLEMENTED_BC_TYPES, type SessionSettings, type UiCommand, type UiState } from '@cfd/shared'
+import { IMPLEMENTED_BC_TYPES, PATCH_FIELDS, type SessionSettings, type UiCommand, type UiState } from '@cfd/shared'
 import { findNodeAtLocation, parse, parseTree } from 'jsonc-parser'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { LlmClient } from '../agent/llm.js'
@@ -24,7 +24,7 @@ import { makeDeps, toolResultsOf, until } from '../agent/test-util.js'
 import type { ToolContext } from './context.js'
 import { guiControl } from './gui.js'
 import { REPO_ROOT } from '../runs/test-helpers.js'
-import { boundaryFieldEntries, boundaryTable, casePatchNames, guiBoundaryDelegate, jsoncConditionTypes, planSetPatch, readBoundaryTable, setPatchAt } from './guiBoundary.js'
+import { boundaryFieldEntries, boundaryTable, casePatchNames, guiBoundaryDelegate, jsoncConditionTypes, planSetPatch, readBoundaryTable, RULE_KEYS, setPatchAt } from './guiBoundary.js'
 import { runTool } from './index.js'
 
 type SetPatch = Extract<UiCommand, { type: 'set_patch' }>
@@ -409,7 +409,7 @@ describe("the Boundary editor's condition types (BC-22)", () => {
   it("a .jsonc case's types and required members are case-1.json's VectorBc / ScalarBc / TurbBc, and the solver implements each", () => {
     const rule = schema.$defs.JsonPatchRule.properties!
     const want: Record<string, Array<{ type: string; entries: string[] }>> = {}
-    for (const f of ['U', 'p', 'T', 'k', 'epsilon', 'omega', 'nut']) {
+    for (const f of PATCH_FIELDS) {
       const ref = rule[f].anyOf!.find((a) => a.$ref)!.$ref!
       const def = schema.$defs[ref.replace('#/$defs/', '')]
       want[f] = def.oneOf!.map((o) => ({ type: o.properties.type.const, entries: (o.required ?? []).filter((r) => r !== 'type') }))
@@ -421,6 +421,14 @@ describe("the Boundary editor's condition types (BC-22)", () => {
     for (const types of Object.values(want)) for (const t of types) expect(IMPLEMENTED_BC_TYPES, t.type).toContain(t.type)
     const table = boundaryTable(parse(plumeText, [], { allowTrailingComma: true }), 'cases/plume.jsonc')
     expect(table.conditionTypes).toEqual(want)
+  })
+
+  it("the fields and the rule keys the studio writes are JsonPatchRule's", () => {
+    const rule = schema.$defs.JsonPatchRule.properties!
+    const refOf = (k: string) => rule[k].anyOf?.find((a) => a.$ref)?.$ref ?? ''
+    expect([...PATCH_FIELDS].sort()).toEqual(Object.keys(rule).filter((k) => /\/(Vector|Scalar|Turb)Bc$/.test(refOf(k))).sort())
+    // A rule copied for a patch of its own keeps every key; one missing here would be dropped in silence.
+    expect([...RULE_KEYS].sort()).toEqual(Object.keys(rule).filter((k) => k !== 'match').sort())
   })
 
   it('fixedProfile writes through on U and T: the rule keeps the exact bc, origin included', async () => {

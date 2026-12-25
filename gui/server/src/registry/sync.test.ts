@@ -5,11 +5,13 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { BC_CATALOGUE, BINARIES, BINARY_NAMES, checkArgValue, getBinary, MODELS, PIPELINES, toolPolicy } from '@cfd/shared'
+import { BC_CATALOGUE, BINARIES, BINARY_NAMES, checkArgValue, getBinary, getModel, MODELS, PICK_LISTS, PIPELINES, toolPolicy, type BinarySpec } from '@cfd/shared'
 import { REPO_ROOT } from '../runs/test-helpers.js'
 
 const RUST = path.join(REPO_ROOT, 'rust')
 const read = (p: string) => fs.readFileSync(p, 'utf8')
+/** The source file of a registry entry, in the package folder it names (rust/ unless it says otherwise). */
+const sourceOf = (b: BinarySpec) => path.join(REPO_ROOT, b.root ?? 'rust', b.source)
 
 function cargoBins(): Array<{ name: string; path: string }> {
   const text = read(path.join(RUST, 'Cargo.toml'))
@@ -52,9 +54,14 @@ const flagTokens = (text: string) => new Set([...text.matchAll(/(?<=[\s[])(-[A-Z
 describe('registry <-> rust sources', () => {
   it('lists exactly the Cargo [[bin]] targets with their source paths', () => {
     const cargo = cargoBins().sort((a, b) => a.name.localeCompare(b.name))
-    const reg = BINARIES.filter((b) => !b.pending).map((b) => ({ name: b.name, path: b.source })).sort((a, b) => a.name.localeCompare(b.name))
+    const reg = BINARIES.filter((b) => !b.pending && !b.root).map((b) => ({ name: b.name, path: b.source })).sort((a, b) => a.name.localeCompare(b.name))
     expect(reg).toEqual(cargo)
-    for (const b of BINARIES.filter((b) => !b.pending)) expect(fs.existsSync(path.join(RUST, b.source)), b.source).toBe(true)
+    for (const b of BINARIES.filter((b) => !b.pending)) expect(fs.existsSync(sourceOf(b)), b.source).toBe(true)
+    // ofgpu-ultrafast is a Cargo package of its own whose one binary has the package's name; `verify` is
+    // the same program with a subcommand in front.
+    const own = BINARIES.filter((b) => b.root)
+    expect(own.map((b) => [b.name, b.root, b.program ?? b.name, b.subcommand ?? null])).toEqual([['ofgpu-ultrafast', 'ultrafast-mode', 'ofgpu-ultrafast', null], ['ofgpu-ultrafast-verify', 'ultrafast-mode', 'ofgpu-ultrafast', 'verify']])
+    expect(read(path.join(REPO_ROOT, 'ultrafast-mode', 'Cargo.toml'))).toMatch(/\[package\]\s*\nname = "ofgpu-ultrafast"/)
     // A pending entry is a promise the tree keeps honest: as long as the flag
     // is set, the Cargo target must NOT exist yet.
     for (const b of BINARIES.filter((b) => b.pending)) expect(fs.existsSync(path.join(RUST, b.source)), `${b.name} is pending but ${b.source} exists: drop pending and pin it`).toBe(false)
@@ -62,7 +69,7 @@ describe('registry <-> rust sources', () => {
 
   it('has the same flag set as every fn usage()', () => {
     for (const b of BINARIES.filter((x) => !x.pending && x.usageKind === 'usageFn')) {
-      const usage = usageText(read(path.join(RUST, b.source)))
+      const usage = usageText(read(sourceOf(b)))
       const inUsage = [...flagTokens(usage)].sort()
       const inSpec = b.flags.map((f) => f.name).sort()
       expect(inSpec, `${b.name}: registry flags vs usage()`).toEqual(inUsage)
@@ -71,7 +78,7 @@ describe('registry <-> rust sources', () => {
 
   it('mentions every registry flag in the const USAGE binaries', () => {
     for (const b of BINARIES.filter((x) => !x.pending && x.usageKind === 'constUsage')) {
-      const usage = constUsage(read(path.join(RUST, b.source)))
+      const usage = constUsage(read(sourceOf(b)))
       for (const f of b.flags) expect(usage, `${b.name} ${f.name}`).toContain(f.name)
       const tokens = [...flagTokens(usage)].filter((t) => t.length > 2)
       for (const t of tokens) expect(b.flags.map((f) => f.name), `${b.name}: ${t} documented but not in the registry`).toContain(t)
@@ -278,5 +285,125 @@ describe('bc catalogue <-> rust sources', () => {
     expect(rows.length).toBeGreaterThan(0)
     expect(BC_CATALOGUE.entries.map((e) => ({ family: e.family, name: e.name, status: e.status }))).toEqual(rows)
     for (const st of ['implemented', 'alias', 'planned', 'owned', 'refused'] as const) expect(BC_CATALOGUE.counts[st], st).toBe(rows.filter((r) => r.status === st).length)
+  })
+})
+
+// GUI-02: the model lists and the drivers' own gates. Everything on the right-hand side is read out of
+// the Rust sources, so a model or a gate that moves there fails here until shared/registry.ts follows.
+describe('models and drivers <-> the solver\'s registries', () => {
+  const COMMON = read(path.join(RUST, 'src', 'bin', 'common', 'mod.rs'))
+  const REG = read(path.join(RUST, 'src', 'models', 'registry.rs'))
+  const bin = (f: string) => read(path.join(RUST, 'src', 'bin', f))
+  /** The rows of `const <name>: &[..] = &[ .. ];`: spelling -> the rest of the tuple. */
+  const table = (name: string): Array<[string, string]> => {
+    const m = REG.match(new RegExp(`const ${name}: [^=]*= &\\[([\\s\\S]*?)\\n\\];`))
+    expect(m, name).toBeTruthy()
+    return [...m![1].matchAll(/\(\s*"([^"]+)",\s*([^)]*)\)/g)].map((x) => [x[1], x[2].trim()])
+  }
+  const last = (s: string) => s.split('::').pop()!
+  /** One entry per model the solver knows: its first spelling, the RasModel it becomes, the kind it is read under, its other spellings. */
+  const solver: Array<{ name: string; variant: string; kind: 'RAS' | 'LES'; aliases: string[] }> = []
+  const group = (rows: Array<[string, string]>, kind: 'RAS' | 'LES', variant: (rest: string) => string) => {
+    const by = new Map<string, string[]>()
+    for (const [n, rest] of rows) by.set(rest, [...(by.get(rest) ?? []), n])
+    for (const [rest, names] of by) solver.push({ name: names[0], variant: variant(rest), kind, aliases: names.slice(1) })
+  }
+  group(table('REGISTRY'), 'RAS', last)
+  group(table('HYBRID_REGISTRY'), 'LES', (r) => (last(r) === 'Sa' ? 'HybridSa' : 'HybridSst'))
+  group(table('LES_REGISTRY'), 'LES', () => 'Les')
+  const namesOf = (variants: Iterable<string>) => [...variants].flatMap((v) => solver.filter((s) => s.variant === v).map((s) => s.name)).sort()
+  const variantsIn = (text: string) => new Set([...text.matchAll(/RasModel::(\w+)/g)].map((m) => m[1]))
+  const cut = (src: string, from: string, to: RegExp) => {
+    const at = src.indexOf(from)
+    expect(at, from).toBeGreaterThanOrEqual(0)
+    const end = src.slice(at).search(to)
+    expect(end, `${from} .. ${to}`).toBeGreaterThan(0)
+    return src.slice(at, at + end)
+  }
+  const buildsOf = (name: string) => [...BINARIES.find((b) => b.name === name)!.builds].sort()
+
+  it('G1 lists every model of REGISTRY, HYBRID_REGISTRY and LES_REGISTRY once, by its first spelling, with its other spellings and its kind', () => {
+    expect(solver.length).toBeGreaterThan(20)
+    expect(MODELS.map((m) => m.name).sort()).toEqual(solver.map((s) => s.name).sort())
+    for (const s of solver) {
+      const m = MODELS.find((x) => x.name === s.name)!
+      expect([m.name, m.kind, [...(m.aliases ?? [])].sort()]).toEqual([s.name, s.kind, [...s.aliases].sort()])
+      for (const a of s.aliases) expect(getModel(a), a).toBe(m)
+    }
+  })
+
+  it('G2 asks for exactly the fields each model transports', () => {
+    const body = cut(REG, 'pub fn transported_fields(self)', /\n    \}\n/)
+    const fields = new Map<string, string[]>()
+    for (const arm of body.matchAll(/((?:\|?\s*Self::\w+\s*)+)=>\s*&\[([^\]]*)\]/g))
+      for (const v of arm[1].matchAll(/Self::(\w+)/g)) fields.set(v[1], [...arm[2].matchAll(/"([^"]+)"/g)].map((x) => x[1]))
+    for (const s of solver) {
+      const m = MODELS.find((x) => x.name === s.name)
+      // The one-equation subgrid model is an LES variant that solves k (SPEC-LIT 162.4); every other LES is algebraic.
+      const want = s.name === 'kEqn' ? ['k'] : fields.get(s.variant)
+      expect(want, s.variant).toBeDefined()
+      expect([s.name, m?.equations, m?.requires.initial ?? []]).toEqual([s.name, want, want])
+    }
+  })
+
+  it('G3 names, for every model, the drivers driver_for names', () => {
+    const body = cut(COMMON, 'pub fn driver_for(m: RasModel)', /\n\}\n/).replace(/\/\/[^\n]*/g, '')
+    const arms = new Map<string, string[]>()
+    for (const arm of body.matchAll(/((?:\|?\s*RasModel::\w+\s*)+)=>\s*\{?\s*"([^"]*)"/g))
+      for (const v of arm[1].matchAll(/RasModel::(\w+)/g)) arms.set(v[1], [...arm[2].matchAll(/ofgpu-[a-z-]+/g)].map((x) => x[0]))
+    for (const s of solver) {
+      expect(arms.has(s.variant), `driver_for(${s.variant})`).toBe(true)
+      expect(MODELS.find((m) => m.name === s.name)?.drivers, `${s.name}: driver_for names ${arms.get(s.variant)}`).toEqual(expect.arrayContaining(arms.get(s.variant)!))
+    }
+  })
+
+  it('G4 the frozen-flow drivers build what the match in their own source accepts', () => {
+    for (const [name, file] of [['ofgpu-k-epsilon', 'k_epsilon.rs'], ['ofgpu-k-omega', 'k_omega.rs'], ['ofgpu-sa', 'sa.rs']] as const) {
+      const src = bin(file)
+      const gate = src.slice(src.indexOf('let selection = select_turbulence_model(')).match(/match selection\.model \{\s*((?:\|?\s*RasModel::\w+\s*)+)=>\s*\{\}/)
+      expect(gate, `${file}: match selection.model { .. => {} }`).toBeTruthy()
+      expect([name, buildsOf(name)]).toEqual([name, namesOf(variantsIn(gate![1]))])
+    }
+    const plume = cut(bin('plume.rs'), 'fn select_plume_closure(', /\n\}\n/)
+    const ok = new Set([...plume.slice(plume.indexOf('match selection.model')).matchAll(/((?:\|?\s*RasModel::\w+\s*)+)=>/g)].flatMap((m) => [...variantsIn(m[1])]))
+    expect(plume).toMatch(/selection\.model == RasModel::Laminar[\s\S]*?return Err/)
+    expect(buildsOf('ofgpu-plume')).toEqual(namesOf(ok))
+  })
+
+  it('G5 the coupled drivers build what build_coupled builds: every model there is', () => {
+    const body = cut(REG, "pub fn build_coupled<'m>(", /\n\}\n/)
+    const arms = new Set([...body.matchAll(/^ {8}((?:\| )?RasModel::\w+(?: \| RasModel::\w+)*) =>/gm)].flatMap((m) => [...variantsIn(m[1])]))
+    for (const name of ['ofgpu-buoyant', 'ofgpu-lowmach']) {
+      expect(bin(`${name.slice(6)}.rs`)).toContain('build_coupled(')
+      expect([name, buildsOf(name)]).toEqual([name, namesOf(arms)])
+    }
+  })
+
+  it('G6 ofgpu-vof builds laminar and VOF_RAS_MODELS; ofgpu-compressible laminar, SpalartAllmaras, and kOmegaSST beside a dust block', () => {
+    const vof = read(path.join(RUST, 'src', 'vof.rs')).match(/VOF_RAS_MODELS: [^=]*= &?\[([^\]]*)\]/)
+    expect(vof, 'VOF_RAS_MODELS in rust/src/vof.rs').toBeTruthy()
+    const names = new Set([...vof![1].matchAll(/"([^"]+)"/g)].map((m) => getModel(m[1])?.name ?? m[1]))
+    expect(buildsOf('ofgpu-vof')).toEqual(['laminar', ...names].sort())
+    const comp = bin('compressible.rs')
+    expect(comp).toMatch(/let is_dust_sst = lowered\.is_some_and\(\|l\| l\.dust\.is_some\(\)\)\s*&& sel\.model == RasModel::KOmegaSST/)
+    expect(comp).toMatch(/let is_sa = sel\.model == RasModel::SpalartAllmaras/)
+    expect(comp).toMatch(/if !is_laminar && !is_dust_sst && !is_sa \{/)
+    const c = BINARIES.find((b) => b.name === 'ofgpu-compressible')!
+    expect([c.builds, c.buildsWith]).toEqual([['laminar', 'SpalartAllmaras'], { dust: ['kOmegaSST'] }])
+  })
+
+  it('G7 MODELS.drivers and BINARIES.builds say the same thing', () => {
+    for (const m of MODELS) expect([m.name, [...m.drivers].sort()]).toEqual([m.name, BINARIES.filter((b) => b.kind === 'solver' && b.builds.includes(m.name)).map((b) => b.name).sort()])
+  })
+
+  it('G8 GAMG is offered, for the drivers whose pressure solve takes it', () => {
+    expect(PICK_LISTS.linearSolvers).toContain('GAMG')
+    expect(PICK_LISTS.preconditioners).toContain('GAMG')
+    // PbicgstabBackend is the pressure backend GAMG is served on (SPEC-LIT 141.7); ofgpu-vof has its own on p_rgh (20.10).
+    const takes = BINARIES.filter((b) => b.kind === 'solver' && !b.root).filter((b) => /PbicgstabBackend|p_rgh: GAMG as/.test(bin(path.basename(b.source)))).map((b) => b.name)
+    // A data-centre case names only pbicgstab or pcg (its own text), so the backend's GAMG cannot be asked for there.
+    expect(read(path.join(RUST, 'src', 'io', 'case_dc.rs'))).toMatch(/available: pbicgstab, pcg\./)
+    expect(BINARIES.filter((b) => b.gamg).map((b) => b.name)).toEqual(takes.filter((n) => n !== 'ofgpu-datacentre'))
+    expect(BINARIES.filter((b) => b.gamg).map((b) => `${b.name} ${b.gamg}`)).toEqual(['ofgpu-buoyant p', 'ofgpu-vof p_rgh', 'ofgpu-lowmach p'])
   })
 })

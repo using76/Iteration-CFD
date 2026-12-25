@@ -4,10 +4,10 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { applyEdits, findNodeAtLocation, modify, parseTree, type JSONPath, type Node } from 'jsonc-parser'
-import { driversFor, getModel, isJsonCase, MESH_PRESETS, MODELS, PICK_LISTS, statesCompressible, type CaseFormat, type Problem } from '@cfd/shared'
+import { driversFor, getModel, isJsonCase, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, type CaseFormat, type Problem } from '@cfd/shared'
 import { z } from 'zod'
 import { caseInfoFromText, type CaseJsoncInfo } from '../formats/casejsonc.js'
-import { getChtSchema, schemaFileFor, type CaseSchemaFile } from '../registry/schema.js'
+import { getOptionalSchema, schemaFileFor, type CaseSchemaFile } from '../registry/schema.js'
 import { errorMessage, fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
 import { unifiedDiff } from './diff.js'
 import { resolveTool } from './paths.js'
@@ -40,7 +40,7 @@ interface RegistryLike {
 
 interface SchemaModuleLike {
   getCaseSchema(candidates?: string[]): { validate(json: unknown): PointerError[] }
-  getChtSchema?(candidates?: string[]): { validate(json: unknown): PointerError[] } | null
+  getOptionalSchema?(file: 'cht-1.json' | 'dc-1.json', candidates?: string[]): { validate(json: unknown): PointerError[] } | null
 }
 
 const REQUIRED_TOP = ['name', 'mesh', 'physics', 'patches', 'initial', 'numerics', 'run']
@@ -96,6 +96,12 @@ export function structuralValidateCht(json: unknown): PointerError[] {
   return errors
 }
 
+/** Structural rules for a .dc.jsonc, used while docs/schema/dc-1.json is absent (the solver generates it). */
+export function structuralValidateDc(json: unknown): PointerError[] {
+  if (typeof json !== 'object' || json === null || Array.isArray(json)) return [{ pointer: '/', message: 'case must be a JSON object' }]
+  return ['name', 'room', 'metrics', 'run'].filter((key) => !(key in json)).map((key) => ({ pointer: `/${key}`, message: `must have required property '${key}'` }))
+}
+
 const schemaValidatorPromises = new Map<CaseSchemaFile, Promise<SchemaValidator>>()
 
 async function importOptional<T>(specifier: string): Promise<T | null> {
@@ -110,19 +116,19 @@ function loadSchemaValidator(workspaceRoot: string, file: CaseSchemaFile): Promi
   const cached = schemaValidatorPromises.get(file)
   if (cached) return cached
   const task = (async (): Promise<SchemaValidator> => {
-    if (file === 'cht-1.json') {
-      // The cht schema validates against cht-1 (NOT the registry, which only
-      // knows case-1); without the file the structural region rules apply.
+    if (file !== 'case-1.json') {
+      // A cht or data-centre case validates against its own schema (NOT the registry,
+      // which only knows case-1); without the file its structural rules apply.
       const schemaMod = await importOptional<SchemaModuleLike>('../registry/schema.js')
-      if (schemaMod?.getChtSchema) {
+      if (schemaMod?.getOptionalSchema) {
         try {
-          const schema = schemaMod.getChtSchema([path.join(workspaceRoot, 'docs', 'schema', 'cht-1.json')])
+          const schema = schemaMod.getOptionalSchema(file, [path.join(workspaceRoot, 'docs', 'schema', file)])
           if (schema) return (json: unknown) => schema.validate(json).map((e) => ({ pointer: e.pointer, message: e.message }))
         } catch {
           // a present-but-invalid schema file falls back to the structural rules
         }
       }
-      return structuralValidateCht
+      return file === 'cht-1.json' ? structuralValidateCht : structuralValidateDc
     }
     const registry = await importOptional<{ getRegistry?: () => RegistryLike }>('../registry/index.js')
     if (registry?.getRegistry) {
@@ -374,21 +380,36 @@ function toProblems(relPath: string, text: string, source: 'schema' | 'semantic'
   }))
 }
 
+/** The drivers that can run a JSONC case: by its model (any spelling the solver takes), its gas and its top-level blocks. */
+function jsoncDrivers(info: CaseJsoncInfo): string[] {
+  if (info.regions.length > 0) return ['ofgpu-cht']
+  return driversFor(info.model && getModel(info.model) ? info.model : null, 'jsonc', statesCompressible(info.json), statedBlocks(info.json))
+}
+
+/**
+ * Keys of the `vof` block ofgpu-ultrafast reads and docs/schema/case-1.json, generated from ofgpu-vof's reader, does
+ * not have (ultrafast-mode/README.md). Such a case is right for the fast solver and refused by ofgpu-vof, so the
+ * schema's complaint becomes a warning. A key the schema learns is no complaint any more and needs nothing here.
+ */
+const ULTRAFAST_KEYS: ReadonlySet<string> = new Set(['/vof/tank', '/vof/phaseChange/renewal'])
+
 export async function validateCaseText(text: string, relPath: string, workspaceRoot: string): Promise<ValidationReport> {
   const info = caseInfoFromText(text, relPath)
   const file = schemaFileFor(relPath)
   const parseErrors: PointerError[] = info.errors.map((e) => ({ pointer: '/', message: `parse error at line ${e.line}:${e.col}: ${e.message}` }))
-  const schemaErrors = info.json === null || parseErrors.length ? [] : (await loadSchemaValidator(workspaceRoot, file))(info.json)
+  const complaints = info.json === null || parseErrors.length ? [] : (await loadSchemaValidator(workspaceRoot, file))(info.json)
+  const fastOnly = complaints.filter((e) => ULTRAFAST_KEYS.has(e.pointer))
+  const schemaErrors = complaints.filter((e) => !fastOnly.includes(e))
   const sem = info.json === null ? { errors: [], warnings: [] } : semanticChecks(info.json)
-  const warnings = [...sem.warnings]
-  // The cht schema is generated by the solver; while the workspace has none,
-  // say so once so a green structural report is not mistaken for full coverage.
-  if (file === 'cht-1.json' && info.json !== null && getChtSchema() === null) {
-    warnings.push({ pointer: '/', message: 'docs/schema/cht-1.json is not in this workspace (the solver generates it); structural checks only' })
+  const warnings = [...sem.warnings, ...fastOnly.map((e) => ({ pointer: e.pointer, message: 'only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it' }))]
+  // The cht and data-centre schemas are generated by the solver; while the workspace has
+  // none, say so once so a green structural report is not mistaken for full coverage.
+  if (file !== 'case-1.json' && info.json !== null && getOptionalSchema(file) === null) {
+    warnings.push({ pointer: '/', message: `docs/schema/${file} is not in this workspace (the solver generates it); structural checks only` })
   }
   const errors = [...parseErrors, ...schemaErrors, ...sem.errors]
   const format: CaseFormat = 'jsonc'
-  const suggestedDrivers = info.regions.length > 0 ? ['ofgpu-cht'] : driversFor(info.model && getModel(info.model) ? info.model : null, format, statesCompressible(info.json))
+  const suggestedDrivers = jsoncDrivers(info).filter((d) => fastOnly.length === 0 || d !== 'ofgpu-vof')
   const problems = [...toProblems(relPath, text, 'schema', 'error', [...parseErrors, ...schemaErrors]), ...toProblems(relPath, text, 'semantic', 'error', sem.errors), ...toProblems(relPath, text, 'semantic', 'warning', warnings)]
   return { ok: errors.length === 0, format, errors, warnings, suggestedDrivers, problems, model: info.model }
 }
@@ -504,7 +525,7 @@ export const caseRead: ToolDef<typeof ReadSchema> = {
       summary: jsoncSummary(info),
       outputDir: info.outputDir,
       parseErrors: info.errors.map((e) => `${e.line}:${e.col} ${e.message}`),
-      suggestedDrivers: info.regions.length > 0 ? ['ofgpu-cht'] : driversFor(info.model && getModel(info.model) ? info.model : null, 'jsonc', statesCompressible(info.json)),
+      suggestedDrivers: jsoncDrivers(info),
     })
   },
 }
@@ -517,7 +538,7 @@ const ValidateSchema = z.object({ path: z.string().describe('Workspace-relative 
 
 export const caseValidate: ToolDef<typeof ValidateSchema> = {
   name: 'case_validate',
-  description: 'Validate a JSONC case against docs/schema/case-1.json and the registry rules (model exists, model vs driver, lowRe wall treatment, required initial fields, output block vs -output). Returns errors with JSON pointers, warnings and the drivers that can run the case.',
+  description: 'Validate a JSONC case against its schema (docs/schema/case-1.json, cht-1.json for .cht.jsonc, dc-1.json for .dc.jsonc) and the registry rules (model exists, model vs driver, lowRe wall treatment, required initial fields, output block vs -output). Returns errors with JSON pointers, warnings and the drivers that can run the case.',
   schema: ValidateSchema,
   async run(input, ctx) {
     const r = resolveTool(ctx.workspaceRoot, input.path, { mustExist: true })

@@ -42,10 +42,10 @@ const CAP = (tag: string, kind: string, module: string, anchor: string, specSect
 // provides — nine. A reason is permitted on a provides row; it is written only
 // where it would otherwise carry a fact the tree would lose.
 export const DC_CAPABILITIES: readonly SeedObject[] = Object.freeze([
-  CAP('CAP-FLOW', 'provides', 'rust/src/simple.rs', 'rust/src/simple.rs:948', 'S5', null, null),
-  CAP('CAP-BUOY', 'provides', 'rust/src/momentum.rs', 'rust/src/momentum.rs:228', 'S9',
+  CAP('CAP-FLOW', 'provides', 'rust/src/simple.rs', 'rust/src/simple.rs:955', 'S5', null, null),
+  CAP('CAP-BUOY', 'provides', 'rust/src/momentum.rs', 'rust/src/momentum.rs:236', 'S9',
     'The body force is the density-ratio form, exact for an ideal gas at constant pressure, not a Boussinesq linearisation; the reference temperature and gravity come from the case\'s air block.', null),
-  CAP('CAP-ENERGY', 'provides', 'rust/src/scalar_transport.rs', 'rust/src/scalar_transport.rs:222', 'S26',
+  CAP('CAP-ENERGY', 'provides', 'rust/src/scalar_transport.rs', 'rust/src/scalar_transport.rs:232', 'S26',
     'The data-centre driver transports temperature as a plain scalar with a turbulent Prandtl number; `rust/src/energy.rs`, and with it the Jayatilleke thermal wall function, is not wired into it, so a wall rule gets a fixed-value temperature and nothing else.', null),
   CAP('CAP-PSYCHRO', 'provides', 'rust/src/psychro.rs', 'rust/src/psychro.rs:303', 'S54',
     'Humidity is one transported vapour fraction; the psychrometric state is computed on the device and supersaturation is reported with a cell count and a worst excess, never clipped. The real-gas enhancement factor is named and not implemented, and the resulting bias is printed.', null),
@@ -76,12 +76,12 @@ export const DC_CAPABILITIES: readonly SeedObject[] = Object.freeze([
   // absent — nine, each naming the first file that would have to change.
   // docs/13 section 4 requires a named absence to be a row, never a gap.
   CAP('CAP-SPECIES', 'absent', 'rust/src/species.rs', 'rust/src/species.rs:324', 'S19',
-    'Multi-species transport exists in the crate and is constructed only in tests and the validation binary; no solver driver builds it. A capture index needs one transported tracer per supply source and one per extract, so the first file to change is `rust/src/bin/datacentre.rs`, which today builds exactly one transported scalar for the vapour fraction.', null),
+    'Multi-species transport is built by `ofgpu-lowmach` alone, for a reacting case (S133.11) and for a non-reacting mixture (S133.13, S133.15); the data-centre driver does not build it. A capture index needs one transported tracer per supply source and one per extract, so the first file to change is `rust/src/bin/datacentre.rs`, which today builds exactly one transported scalar for the vapour fraction.', null),
   CAP('CAP-RADIATION-DC', 'absent', 'rust/src/s2s.rs', 'rust/src/s2s.rs:2276', 'S49',
-    'Surface-to-surface radiation exists in the crate and is constructed only in tests and the validation binary. Rack-to-rack and rack-to-wall radiant exchange is therefore absent from every data-centre run; the first files to change are `rust/src/bin/datacentre.rs` and a radiation key in the case format.', null),
+    'Surface-to-surface radiation is built by `ofgpu-buoyant` and `ofgpu-lowmach` (S137.8); the data-centre driver does not build it. Rack-to-rack and rack-to-wall radiant exchange is therefore absent from every data-centre run; the first files to change are `rust/src/bin/datacentre.rs` and a radiation key in the case format.', null),
   CAP('CAP-CHT', 'absent', 'rust/src/cht.rs', 'rust/src/cht.rs:2312', 'S47',
     'Conjugate heat transfer is a separate driver with a separate case format and is not composable with a data-centre case. A rack as a solid, with its own conduction and its own surface, cannot be expressed here.', null),
-  CAP('CAP-YPLUS', 'absent', 'rust/src/bin/lowmach.rs', 'rust/src/bin/lowmach.rs:3873', 'S6.4',
+  CAP('CAP-YPLUS', 'absent', 'rust/src/bin/lowmach.rs', 'rust/src/bin/lowmach.rs:4680', 'S6.4',
     'Per-patch minimum, mean and maximum wall distance in wall units is computed and printed by the low-Mach driver and is absent from the data-centre driver. D5 ports it and must not re-derive it; the first file to change is `rust/src/bin/datacentre.rs`.', null),
   CAP('CAP-GATE-WALLVALID', 'absent', 'rust/src/bin/datacentre.rs', 'rust/src/bin/datacentre.rs:256', 'S6.4',
     'Nothing computes the ratio of buoyancy to inertia at a wall, so no run says whether its wall function was valid. A hall lives in exactly the band where that question decides the answer: about 0.18 in a 2 m/s aisle and about 18 in a stalled one. The first file to change is `rust/src/bin/datacentre.rs`, beside the wall-function coefficients it passes unconditionally.', null),

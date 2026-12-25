@@ -18,6 +18,10 @@ export interface FlagSpec {
   description: string
   /** Another flag this one only makes sense with (e.g. "-Ks" needs "-wallModel rough"). */
   requires?: string
+  /** How many command-line words the value is ("-cells nx ny nz" is 3). The value is one string of that many words; `argWords` splits it. */
+  count?: number
+  /** The value names an ofgpu binary; the dispatcher puts the path of its executable there, never a path the caller wrote. */
+  program?: true
 }
 
 export interface PositionalSpec {
@@ -36,7 +40,7 @@ export type UsageKind = 'usageFn' | 'constUsage' | 'inline' | 'none'
 export interface BinarySpec {
   /** Cargo [[bin]] name. */
   name: string
-  /** Source path under rust/, from Cargo.toml. */
+  /** Source path under `root` (rust/ unless that says otherwise), from Cargo.toml. */
   source: string
   purpose: string
   kind: BinaryKind
@@ -46,7 +50,7 @@ export interface BinarySpec {
   accepts: CaseFormat[]
   /** Turbulence models this driver can construct. */
   builds: string[]
-  residualStyle: 'kEpsilon' | 'kOmega' | 'sa' | 'plume' | 'buoyant' | 'lowmach' | 'vof' | 'datacentre' | 'generic' | 'cht' | 'none'
+  residualStyle: 'kEpsilon' | 'kOmega' | 'sa' | 'plume' | 'buoyant' | 'lowmach' | 'vof' | 'ultrafast' | 'datacentre' | 'generic' | 'cht' | 'none'
   /** `json` is set only where the driver writes a JSON document of its own; absent means it writes none. */
   writes: { formats: OutputFormat[]; restart: boolean; csv: boolean; json?: boolean }
   longRunning: boolean
@@ -79,6 +83,25 @@ export interface BinarySpec {
    * gas case's.
    */
   compressible?: true
+  /**
+   * The top-level block a JSONC case must hold for this driver to read it: `vof`, `regions`, `room`.
+   * `driversFor` offers the driver for such a case alone, and no other driver for it.
+   */
+  caseBlock?: string
+  /** Models it builds only in a case that holds the named block (ofgpu-compressible: kOmegaSST beside `dust`, SPEC-LIT §158.6). */
+  buildsWith?: Record<string, string[]>
+  /** The pressure equation it takes GAMG on, in a case's `solvers` (absent: it refuses GAMG or cannot be asked for it). */
+  gamg?: 'p' | 'p_rgh'
+  /** The Cargo package folder, from the repository root, when it is not rust/. Its target/release is searched for the program. */
+  root?: string
+  /** The program's file name when it is not `name` (a second entry of one program). */
+  program?: string
+  /** The word that goes before the case on the command line (`verify`). */
+  subcommand?: string
+  /** What the default output folder's name adds to the case's stem; `_jsonc` when absent. */
+  outputSuffix?: string
+  /** The one build it has. A run in the other precision is refused rather than relabelled. */
+  onlyPrecision?: 'double' | 'single'
 }
 
 export interface RunOptionGroup {
@@ -118,6 +141,12 @@ const RESTART_WRITE: FlagSpec = { name: '-restartWrite', type: 'int', descriptio
 const RESTART_FROM: FlagSpec = { name: '-restartFrom', type: 'path', description: 'Resume from a checkpoint file.' }
 
 const STEADY_TURB_FLAGS = [ITERS, FIXED_ITERS, WRITE, NO_WRITE, CHECK, PERMISSIVE, OUTPUT_LIST]
+
+/** What `build_coupled` (rust/src/models/registry.rs) builds: every model. A case's gravity then refuses some of them by name (MODELS says which). */
+const COUPLED_MODELS = [
+  'laminar', 'kEpsilon', 'buoyantKEpsilon', 'LaunderSharmaKE', 'realizableKE', 'RNGkEpsilon', 'kOmega', 'kOmega2006', 'kOmegaSST', 'kOmegaSSTLM', 'kOmegaSSTGamma', 'kOmegaSSTSAS', 'SpalartAllmaras',
+  'SpalartAllmarasDES', 'SpalartAllmarasDDES', 'SpalartAllmarasIDDES', 'kOmegaSSTDES', 'kOmegaSSTDDES', 'kOmegaSSTIDDES', 'Smagorinsky', 'WALE', 'Deardorff', 'Vreman', 'Sigma', 'kEqn',
+]
 
 export const MESH_KINDS = ['channel', 'cavity', 'step', 'big', 'plume', 'room', 'damBreak'] as const
 export type MeshKind = (typeof MESH_KINDS)[number]
@@ -251,13 +280,13 @@ export const BINARIES: BinarySpec[] = [
   {
     name: 'ofgpu-k-omega',
     source: 'src/bin/k_omega.rs',
-    purpose: 'Solve k and omega (Wilcox k-omega or Menter SST) on a frozen velocity field.',
-    summary: 'k-omega / k-omega SST on a frozen U (OpenFOAM case directory).',
+    purpose: 'Solve k and omega (Wilcox 1988 k-omega) on a frozen velocity field. It computes no wall distance, so the SST family is not built here: run that with ofgpu-buoyant or ofgpu-lowmach (or ofgpu-vof in a two-phase case).',
+    summary: 'Wilcox k-omega on a frozen U (OpenFOAM case directory).',
     kind: 'solver',
     positionals: [{ name: 'caseDir', type: 'path', description: 'OpenFOAM case directory.' }],
     flags: STEADY_TURB_FLAGS,
     accepts: ['foamDir'],
-    builds: ['kOmega', 'kOmegaSST'],
+    builds: ['kOmega', 'laminar'],
     residualStyle: 'kOmega',
     writes: { formats: ['foam', 'vtu', 'nvdb', 'vdb', 'usda'], restart: false, csv: false },
     longRunning: true,
@@ -273,7 +302,7 @@ export const BINARIES: BinarySpec[] = [
     positionals: [{ name: 'caseDir', type: 'path', description: 'OpenFOAM case directory.' }],
     flags: STEADY_TURB_FLAGS,
     accepts: ['foamDir'],
-    builds: ['SpalartAllmaras', 'SpalartAllmarasDES', 'SpalartAllmarasDDES', 'SpalartAllmarasIDDES'],
+    builds: ['SpalartAllmaras', 'SpalartAllmarasDES', 'SpalartAllmarasDDES', 'SpalartAllmarasIDDES', 'laminar'],
     residualStyle: 'sa',
     writes: { formats: ['foam', 'vtu', 'nvdb', 'vdb', 'usda'], restart: false, csv: false },
     longRunning: true,
@@ -283,13 +312,13 @@ export const BINARIES: BinarySpec[] = [
   {
     name: 'ofgpu-plume',
     source: 'src/bin/plume.rs',
-    purpose: 'Frozen-flow plume: k-epsilon (kEpsilon, RNGkEpsilon, realizableKE) with buoyancy production and a transported temperature T on a fixed flux (phi from disk, else potential flow); U and p are not solved. Steady or transient.',
+    purpose: 'Frozen-flow plume: k-epsilon (kEpsilon, buoyantKEpsilon, RNGkEpsilon, and without gravity realizableKE) with buoyancy production and a transported temperature T on a fixed flux (phi from disk, else potential flow); U and p are not solved. Steady or transient.',
     summary: 'Frozen-flow plume (k, epsilon, T; U held) — OpenFOAM case directory.',
     kind: 'solver',
     positionals: [{ name: 'caseDir', type: 'path', description: 'OpenFOAM case directory.' }],
     flags: [ITERS, FIXED_ITERS, CHECK, WRITE, NO_WRITE, GRAPH, END_TIME, DELTA_T, WRITE_INTERVAL, OUTER_ITERS, NO_POTENTIAL, INLET_PATCH, OUTLET_PATCH, PERMISSIVE],
     accepts: ['foamDir'],
-    builds: ['kEpsilon'],
+    builds: ['kEpsilon', 'buoyantKEpsilon', 'RNGkEpsilon', 'realizableKE'],
     residualStyle: 'plume',
     writes: { formats: ['foam'], restart: false, csv: false },
     longRunning: true,
@@ -299,7 +328,7 @@ export const BINARIES: BinarySpec[] = [
   {
     name: 'ofgpu-buoyant',
     source: 'src/bin/buoyant.rs',
-    purpose: 'General buoyant SIMPLE/PIMPLE solver with the coupled turbulence registry (SST, LM transition, LES, DES), pressure backends and restart.',
+    purpose: 'General buoyant SIMPLE/PIMPLE solver with the coupled turbulence registry (every model there is: k-epsilon and k-omega families, SST, transition, SAS, LES, DES, and Spalart-Allmaras without gravity), pressure backends and restart.',
     summary: 'Coupled buoyant solver (SIMPLE/PIMPLE, any registry model, restart).',
     kind: 'solver',
     positionals: [{ name: 'caseDir', type: 'path', description: 'OpenFOAM case directory.' }],
@@ -311,7 +340,8 @@ export const BINARIES: BinarySpec[] = [
       NO_POTENTIAL, INLET_PATCH, OUTLET_PATCH, OUTPUT_LIST, RESTART_WRITE, RESTART_FROM, PERMISSIVE,
     ],
     accepts: ['foamDir'],
-    builds: ['kEpsilon', 'realizableKE', 'RNGkEpsilon', 'kOmega', 'kOmegaSST', 'kOmegaSSTLM', 'LaunderSharmaKE', 'Smagorinsky', 'WALE', 'kEqn', 'SSTDES', 'SSTDDES', 'SSTIDDES', 'laminar'],
+    builds: COUPLED_MODELS,
+    gamg: 'p',
     residualStyle: 'buoyant',
     writes: { formats: ['foam', 'vtu', 'nvdb', 'vdb', 'usda'], restart: true, csv: false },
     longRunning: true,
@@ -321,10 +351,10 @@ export const BINARIES: BinarySpec[] = [
   {
     name: 'ofgpu-vof',
     source: 'src/bin/vof.rs',
-    purpose: 'Two-phase VOF solver (interface compression, Zalesak FCT, CSF surface tension, contact angles) with adaptive time stepping.',
-    summary: 'Two-phase VOF (dam break etc.), adaptive dt.',
+    purpose: 'Two-phase solver for a liquid and a gas (volume of fluid: interface compression, Zalesak FCT, surface tension, contact angles) with an adaptive time step. A tank can be moved by a given motion (`vof.motion`: roll, sway and so on, SPEC-LIT §20.13), the liquid can evaporate at the surface (`vof.phaseChange`), and temperature, Marangoni stress and a turbulence model (kEpsilon, realizableKE, kOmegaSST, at a fixed deltaT) are taken too. A run with a tank motion writes tankHistory.csv: the effective gravity, the liquid volume and centroid and the interface area of every step.',
+    summary: 'Two-phase liquid and gas: dam break, sloshing in a moving tank, evaporation; adaptive dt.',
     kind: 'solver',
-    positionals: [{ name: 'caseDir', type: 'path', description: 'OpenFOAM case directory.' }],
+    positionals: [{ name: 'case', type: 'path', description: 'A .jsonc case file with a `vof` block, or an OpenFOAM case directory.' }],
     flags: [
       END_TIME, DELTA_T,
       { name: '-maxCo', type: 'float', description: 'Courant ceiling for the adaptive step.' },
@@ -335,20 +365,86 @@ export const BINARIES: BinarySpec[] = [
       OUTPUT_LIST, RESTART_WRITE, RESTART_FROM,
       { name: '-reportEvery', type: 'int', description: 'Print a step line every N steps.' },
       { name: '-forceSplitDouble', type: 'flag', description: 'Single build only: evaluate the VOF face pressure/gravity force split in double precision, which cuts the ~1e-5 m/s spurious velocity f32 round-off leaves at a water/air density jump. A little slower; off by default; no effect in the f64 build (SPEC-LIT §120.7).' },
+      { name: '-tankHistory', type: 'flag', description: 'Write tankHistory.csv (time, effective gravity, liquid volume and centroid, interface area, one row per step). A case with a tank motion writes it without the flag (SPEC-LIT §20.14).' },
       PERMISSIVE,
     ],
-    accepts: ['foamDir'],
-    builds: ['laminar'],
+    accepts: ['foamDir', 'jsonc'],
+    builds: ['laminar', 'kEpsilon', 'realizableKE', 'kOmegaSST'],
+    caseBlock: 'vof',
+    gamg: 'p_rgh',
     residualStyle: 'vof',
-    writes: { formats: ['foam', 'vtu', 'nvdb', 'vdb', 'usda'], restart: true, csv: false },
+    writes: { formats: ['foam', 'vtu', 'nvdb', 'vdb', 'usda'], restart: true, csv: true },
     longRunning: true,
     gpu: true,
     usageKind: 'usageFn',
   },
   {
+    name: 'ofgpu-ultrafast',
+    root: 'ultrafast-mode',
+    source: 'src/main.rs',
+    purpose: 'Fast sloshing solver for screening many conditions: the same .jsonc case with a `vof` block that ofgpu-vof reads, in single precision with schemes and a time step of its own, hundreds of times faster. Laminar, on a uniform box, or on a tank inside it (`vof.tank`); tank motion and evaporation with a surface layer law. It has no surface tension and no turbulence model and refuses the Tanasawa and Schrage kinetics. Check a chosen condition with ofgpu-ultrafast-verify or ofgpu-vof. Writes tankHistory.csv and .vti fields (+ .pvd).',
+    summary: 'Fast sloshing screening on the ofgpu-vof case (single precision, seconds instead of minutes); verify before quoting.',
+    kind: 'solver',
+    positionals: [{ name: 'case', type: 'path', description: 'A .jsonc case file with a `vof` block.' }],
+    flags: [
+      { name: '-cells', type: 'int', count: 3, description: 'Another mesh for the same box: three numbers, nx ny nz. Not beside -coarsen.' },
+      { name: '-coarsen', type: 'int', description: "1/N of the case's cells along each axis." },
+      { name: '-maxCo', type: 'float', default: 2, description: 'Largest Courant number of a flow step.' },
+      { name: '-endTime', type: 'time', description: 'Physical end time in seconds, instead of run.endTime.' },
+      { name: '-out', type: 'path', description: 'Folder for the results (default: <case>_ultrafast beside the case).' },
+      { name: '-write', type: 'time', description: 'Write the fields every DT seconds of physical time (default: at the end alone).' },
+      { name: '-noWrite', type: 'flag', description: 'Write nothing, not even tankHistory.csv.' },
+      { name: '-reportEvery', type: 'int', default: 100, description: 'Print a step line every N steps.' },
+      { name: '-check', type: 'flag', description: 'Read the case, print what was read, and stop.' },
+      { name: '-noGraph', type: 'flag', description: 'Launch the kernels one by one (slow; for tests).' },
+    ],
+    accepts: ['jsonc'],
+    builds: ['laminar'],
+    caseBlock: 'vof',
+    onlyPrecision: 'single',
+    outputSuffix: '_ultrafast',
+    residualStyle: 'ultrafast',
+    writes: { formats: [], restart: false, csv: true },
+    longRunning: true,
+    gpu: true,
+    usageKind: 'constUsage',
+  },
+  {
+    name: 'ofgpu-ultrafast-verify',
+    root: 'ultrafast-mode',
+    program: 'ofgpu-ultrafast',
+    subcommand: 'verify',
+    source: 'src/verify.rs',
+    purpose: 'Check the fast solver on one case: runs ofgpu-ultrafast, then ofgpu-vof on the same case (-with ofgpu-vof; minutes to hours, with percent and time left), or the fast solver on finer cells (-fine), and compares the centroid path, volume, interface area and evaporation. Writes verify.md with a verdict and verify.csv. Give exactly one of -with and -fine. It ends with exit code 1 when the comparison is not whole; verify.md says why.',
+    summary: 'Compare the fast sloshing solver with ofgpu-vof (or with itself on finer cells) and write verify.md with a verdict.',
+    kind: 'analysis',
+    positionals: [{ name: 'case', type: 'path', description: 'The .jsonc case file the fast solver ran.' }],
+    flags: [
+      { name: '-with', type: 'enum', values: ['ofgpu-vof'], program: true, description: 'Check against ofgpu-vof; the studio puts the path of the built program there.' },
+      { name: '-fine', type: 'flag', description: 'Check against the fast solver itself on cells of 1/1.5 the size (a mesh check, not a second opinion).' },
+      { name: '-until', type: 'time', description: 'Compare to this physical time in seconds, instead of run.endTime.' },
+      { name: '-cells', type: 'int', count: 3, description: "The fast solver's mesh, nx ny nz (default: the case's)." },
+      { name: '-accurateCells', type: 'int', count: 3, description: "ofgpu-vof's mesh, nx ny nz (default: the case's)." },
+      { name: '-accurateCase', type: 'path', description: "ofgpu-vof's own case for the same tank. A case with vof.tank needs it: ofgpu-vof does not know that key." },
+      { name: '-maxCo', type: 'float', default: 2, description: "The fast solver's largest Courant number." },
+      { name: '-out', type: 'path', description: 'Folder for all of it (default: <case>_verify beside the case).' },
+      { name: '-lang', type: 'enum', values: ['ko', 'en'], default: 'ko', description: "The report's language." },
+    ],
+    accepts: ['jsonc'],
+    builds: ['laminar'],
+    caseBlock: 'vof',
+    onlyPrecision: 'single',
+    outputSuffix: '_verify',
+    residualStyle: 'ultrafast',
+    writes: { formats: [], restart: false, csv: true },
+    longRunning: true,
+    gpu: true,
+    usageKind: 'constUsage',
+  },
+  {
     name: 'ofgpu-lowmach',
     source: 'src/bin/lowmach.rs',
-    purpose: 'Low-Mach variable-density solver (SPEC-LIT §25/§26): sealed or open enclosures, heaters, species, wall heat transfer.',
+    purpose: 'Low-Mach variable-density solver (SPEC-LIT §25/§26): sealed or open enclosures, heaters, species, reactions, radiation, parcels, moving meshes, wall heat transfer, with the coupled turbulence registry (every model there is).',
     summary: 'Low-Mach variable-density solver (JSONC case).',
     kind: 'solver',
     positionals: [{ name: 'case', type: 'path', description: 'A .jsonc case file (or OpenFOAM directory).' }],
@@ -362,7 +458,8 @@ export const BINARIES: BinarySpec[] = [
       PERMISSIVE,
     ],
     accepts: ['jsonc', 'foamDir'],
-    builds: ['kEpsilon', 'realizableKE', 'RNGkEpsilon', 'kOmega', 'kOmegaSST', 'kOmegaSSTLM', 'LaunderSharmaKE', 'Smagorinsky', 'WALE', 'kEqn', 'SSTDES', 'SSTDDES', 'SSTIDDES', 'laminar'],
+    builds: COUPLED_MODELS,
+    gamg: 'p',
     residualStyle: 'lowmach',
     writes: { formats: ['foam', 'vtu', 'nvdb', 'vdb', 'usda'], restart: true, csv: false },
     longRunning: true,
@@ -376,9 +473,15 @@ export const BINARIES: BinarySpec[] = [
     summary: 'Conjugate heat transfer and thermal stress (JSONC case); one VTU per region, optional CSV.',
     kind: 'solver',
     positionals: [{ name: 'case', type: 'path', description: 'A .jsonc CHT case file.' }],
-    flags: [{ name: '-csv', type: 'path', description: 'Write interface/region results to this CSV.' }],
+    flags: [
+      { name: '-csv', type: 'path', description: 'Write interface/region results to this CSV.' },
+      { name: '-history', type: 'path', description: 'Transient conduction only: a CSV with one line per region and time step (minimum, volume mean and maximum temperature; on a reacting region its power and state of charge; SPEC-LIT §163.10).' },
+      { name: '-snapshots', type: 'path', requires: '-snapshotInterval', description: 'Transient conduction only: a folder for the temperature of every cell at t = 0 and then every -snapshotInterval seconds.' },
+      { name: '-snapshotInterval', type: 'time', requires: '-snapshots', description: 'Seconds between two snapshots; given together with -snapshots or not at all.' },
+    ],
     accepts: ['jsonc'],
     builds: ['laminar'],
+    caseBlock: 'regions',
     residualStyle: 'cht',
     writes: { formats: ['vtu'], restart: false, csv: true },
     longRunning: true,
@@ -388,8 +491,8 @@ export const BINARIES: BinarySpec[] = [
   {
     name: 'ofgpu-compressible',
     source: 'src/bin/compressible.rs',
-    purpose: 'Pressure-based all-speed compressible solver (SPEC-LIT §122 to §127), driven by nothing but the case: the gas is the JSONC `physics.compressible` block or an OpenFOAM case\'s constant/thermophysicalProperties. `ddt` steadyState or localEuler is a steady SIMPLE run, Euler or backward a transient PIMPLE run at the case\'s deltaT. v1 is laminar on one GPU and refuses by name what it does not have (turbulence, decomposition, mesh motion, sources, a Boussinesq body force, non-Newtonian rheology; §122.4). Writes p (gauge, about pOperating), U, T, rho and Mach through the one output pipeline (§44).',
-    summary: 'All-speed compressible solver, laminar (JSONC case with physics.compressible, or OpenFOAM directory).',
+    purpose: 'Pressure-based all-speed compressible solver (SPEC-LIT §122 to §127), driven by nothing but the case: the gas is the JSONC `physics.compressible` block or an OpenFOAM case\'s constant/thermophysicalProperties. `ddt` steadyState or localEuler is a steady SIMPLE run, Euler or backward a transient PIMPLE run at the case\'s deltaT. It runs laminar or with SpalartAllmaras (which needs initial nuTilda and nut, §127.1), on one GPU; a case with a `dust` block may run kOmegaSST and a pressure vent (§158). It refuses by name what it does not have (every other turbulence model, decomposition, mesh motion, sources, a Boussinesq body force, non-Newtonian rheology; §122.4). Writes p (gauge, about pOperating), U, T, rho and Mach through the one output pipeline (§44).',
+    summary: 'All-speed compressible solver, laminar or Spalart-Allmaras (JSONC case with physics.compressible, or OpenFOAM directory).',
     kind: 'solver',
     positionals: [{ name: 'case', type: 'path', description: 'A .jsonc case file with physics.compressible, or an OpenFOAM case directory with constant/thermophysicalProperties.' }],
     flags: [
@@ -402,7 +505,8 @@ export const BINARIES: BinarySpec[] = [
       PERMISSIVE,
     ],
     accepts: ['jsonc', 'foamDir'],
-    builds: ['laminar'],
+    builds: ['laminar', 'SpalartAllmaras'],
+    buildsWith: { dust: ['kOmegaSST'] },
     residualStyle: 'generic',
     writes: { formats: ['foam', 'vtu', 'nvdb', 'vdb', 'usda'], restart: false, csv: false },
     longRunning: true,
@@ -426,6 +530,7 @@ export const BINARIES: BinarySpec[] = [
     ],
     accepts: ['jsonc'],
     builds: ['kEpsilon'],
+    caseBlock: 'room',
     residualStyle: 'datacentre',
     writes: { formats: [], restart: false, csv: true, json: true },
     longRunning: true,
@@ -821,43 +926,54 @@ export function getBinary(name: string): BinarySpec | undefined {
 export type ModelFamily = 'RAS' | 'LES' | 'DES' | 'transition' | 'laminar'
 
 export interface ModelSpec {
+  /** The solver's first spelling of the model (rust/src/models/registry.rs). */
   name: string
   family: ModelFamily
   title: string
   equations: string[]
   /** Drivers that build this model, in preference order. */
   drivers: string[]
-  /** JSONC `turbulence.kind` this model needs. */
+  /** `turbulence.kind` this model is read under; the detached-eddy hybrids are LES. */
   kind: 'RAS' | 'LES'
   /** Extra requirements the validator checks. */
   requires: { wallTreatment?: 'lowRe'; initial?: string[] }
   specRef: string
   notes: string
+  /** Other spellings the solver takes for the same model. */
+  aliases?: string[]
 }
 
 export const MODELS: ModelSpec[] = [
-  { name: 'kEpsilon', family: 'RAS', title: 'Standard k-epsilon', equations: ['k', 'epsilon'], drivers: ['ofgpu-k-epsilon', 'ofgpu-plume', 'ofgpu-buoyant', 'ofgpu-lowmach', 'ofgpu-datacentre'], kind: 'RAS', requires: { initial: ['k', 'epsilon'] }, specRef: '§6.1', notes: 'Launder & Spalding 1974 coefficients.' },
-  { name: 'realizableKE', family: 'RAS', title: 'Realizable k-epsilon', equations: ['k', 'epsilon'], drivers: ['ofgpu-k-epsilon', 'ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'RAS', requires: { initial: ['k', 'epsilon'] }, specRef: '§40', notes: 'C_mu is a field; refuses standard-model coefficients like C1.' },
-  { name: 'RNGkEpsilon', family: 'RAS', title: 'RNG k-epsilon', equations: ['k', 'epsilon'], drivers: ['ofgpu-k-epsilon', 'ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'RAS', requires: { initial: ['k', 'epsilon'] }, specRef: '§41', notes: 'Diffusivity alpha (nu + nu_t).' },
+  { name: 'kEpsilon', family: 'RAS', title: 'Standard k-epsilon', equations: ['k', 'epsilon'], drivers: ['ofgpu-k-epsilon', 'ofgpu-plume', 'ofgpu-buoyant', 'ofgpu-lowmach', 'ofgpu-vof', 'ofgpu-datacentre'], kind: 'RAS', requires: { initial: ['k', 'epsilon'] }, specRef: '§6.1', notes: 'Launder & Spalding 1974 coefficients. ofgpu-vof needs a fixed deltaT with it (§20.6).', aliases: ['KEpsilon'] },
+  { name: 'realizableKE', family: 'RAS', title: 'Realizable k-epsilon', equations: ['k', 'epsilon'], drivers: ['ofgpu-k-epsilon', 'ofgpu-buoyant', 'ofgpu-lowmach', 'ofgpu-plume', 'ofgpu-vof'], kind: 'RAS', requires: { initial: ['k', 'epsilon'] }, specRef: '§40', notes: 'C_mu is a field; refuses standard-model coefficients like C1. The buoyant drivers refuse it in a case with gravity (§40.5).', aliases: ['RealizableKE'] },
+  { name: 'RNGkEpsilon', family: 'RAS', title: 'RNG k-epsilon', equations: ['k', 'epsilon'], drivers: ['ofgpu-k-epsilon', 'ofgpu-buoyant', 'ofgpu-lowmach', 'ofgpu-plume'], kind: 'RAS', requires: { initial: ['k', 'epsilon'] }, specRef: '§41', notes: 'Diffusivity alpha (nu + nu_t).', aliases: ['RNGKEpsilon'] },
+  { name: 'buoyantKEpsilon', family: 'RAS', title: 'Standard k-epsilon with buoyancy production', equations: ['k', 'epsilon'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach', 'ofgpu-plume'], kind: 'RAS', requires: { initial: ['k', 'epsilon'] }, specRef: '§165.1', notes: 'Only in a case with gravity: it is kEpsilon with the buoyancy production G_b, and is refused without it.' },
   { name: 'LaunderSharmaKE', family: 'RAS', title: 'Launder-Sharma low-Re k-epsilon', equations: ['k', 'epsilon'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'RAS', requires: { wallTreatment: 'lowRe', initial: ['k', 'epsilon'] }, specRef: '§33', notes: 'Needs wallTreatment lowRe and a wall-resolving mesh.' },
-  { name: 'kOmega', family: 'RAS', title: 'Wilcox k-omega', equations: ['k', 'omega'], drivers: ['ofgpu-k-omega', 'ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'RAS', requires: { initial: ['k', 'omega'] }, specRef: '§6.2', notes: '' },
-  { name: 'kOmegaSST', family: 'RAS', title: 'Menter k-omega SST', equations: ['k', 'omega'], drivers: ['ofgpu-k-omega', 'ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'RAS', requires: { initial: ['k', 'omega'] }, specRef: '§6.3', notes: 'Blending functions F1/F2.' },
-  { name: 'kOmegaSSTLM', family: 'transition', title: 'k-omega SST-LM (Langtry-Menter transition)', equations: ['k', 'omega', 'ReThetat', 'gammaInt'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'RAS', requires: { initial: ['k', 'omega'] }, specRef: '§88/§89', notes: 'Not reachable from ofgpu-k-omega (would run fully turbulent).' },
-  { name: 'SpalartAllmaras', family: 'RAS', title: 'Spalart-Allmaras', equations: ['nuTilda'], drivers: ['ofgpu-sa'], kind: 'RAS', requires: { initial: ['nuTilda'] }, specRef: '§56', notes: 'Refused in buoyant solvers (no k equation for G_b).' },
-  { name: 'SpalartAllmarasDES', family: 'DES', title: 'SA-DES97', equations: ['nuTilda'], drivers: ['ofgpu-sa'], kind: 'RAS', requires: { initial: ['nuTilda'] }, specRef: '§57', notes: '' },
-  { name: 'SpalartAllmarasDDES', family: 'DES', title: 'SA-DDES', equations: ['nuTilda'], drivers: ['ofgpu-sa'], kind: 'RAS', requires: { initial: ['nuTilda'] }, specRef: '§57', notes: '' },
-  { name: 'SpalartAllmarasIDDES', family: 'DES', title: 'SA-IDDES', equations: ['nuTilda'], drivers: ['ofgpu-sa'], kind: 'RAS', requires: { initial: ['nuTilda'] }, specRef: '§57', notes: '' },
-  { name: 'SSTDES', family: 'DES', title: 'SST-DES', equations: ['k', 'omega'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'RAS', requires: { initial: ['k', 'omega'] }, specRef: '§57', notes: '' },
-  { name: 'SSTDDES', family: 'DES', title: 'SST-DDES', equations: ['k', 'omega'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'RAS', requires: { initial: ['k', 'omega'] }, specRef: '§57', notes: '' },
-  { name: 'SSTIDDES', family: 'DES', title: 'SST-IDDES', equations: ['k', 'omega'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'RAS', requires: { initial: ['k', 'omega'] }, specRef: '§57', notes: '' },
-  { name: 'Smagorinsky', family: 'LES', title: 'Smagorinsky LES', equations: [], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'LES', requires: {}, specRef: '§30', notes: 'Werner-Wengle wall model by default.' },
-  { name: 'WALE', family: 'LES', title: 'WALE LES', equations: [], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'LES', requires: {}, specRef: '§30', notes: '' },
-  { name: 'kEqn', family: 'LES', title: 'Deardorff one-equation LES', equations: ['k'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'LES', requires: { initial: ['k'] }, specRef: '§30', notes: '' },
-  { name: 'laminar', family: 'laminar', title: 'Laminar (no closure)', equations: [], drivers: ['ofgpu-k-epsilon', 'ofgpu-buoyant', 'ofgpu-lowmach', 'ofgpu-vof', 'ofgpu-cht', 'ofgpu-compressible'], kind: 'RAS', requires: {}, specRef: '§5', notes: 'nu_t frozen at zero.' },
+  { name: 'kOmega', family: 'RAS', title: 'Wilcox k-omega (1988)', equations: ['k', 'omega'], drivers: ['ofgpu-k-omega', 'ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'RAS', requires: { initial: ['k', 'omega'] }, specRef: '§6.2', notes: '', aliases: ['KOmega'] },
+  { name: 'kOmega2006', family: 'RAS', title: 'Wilcox k-omega (2006)', equations: ['k', 'omega'], drivers: ['ofgpu-lowmach', 'ofgpu-buoyant'], kind: 'RAS', requires: { initial: ['k', 'omega'] }, specRef: '§143', notes: 'Only with gravity (0 0 0): it has no buoyancy production (§143.4).', aliases: ['KOmega2006'] },
+  { name: 'kOmegaSST', family: 'RAS', title: 'Menter k-omega SST', equations: ['k', 'omega'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach', 'ofgpu-vof'], kind: 'RAS', requires: { initial: ['k', 'omega'] }, specRef: '§6.3', notes: 'Blending functions F1/F2. Not in ofgpu-k-omega, which computes no wall distance. ofgpu-vof needs a fixed deltaT with it (§20.6); ofgpu-compressible runs it only beside a dust block (§158.6).', aliases: ['KOmegaSST'] },
+  { name: 'kOmegaSSTSAS', family: 'RAS', title: 'k-omega SST-SAS (scale-adaptive)', equations: ['k', 'omega'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'RAS', requires: { initial: ['k', 'omega'] }, specRef: '§164', notes: 'Resolves unsteady motion where the mesh and the time step allow it.' },
+  { name: 'kOmegaSSTLM', family: 'transition', title: 'k-omega SST-LM (Langtry-Menter transition)', equations: ['k', 'omega', 'gamma', 'ReThetat'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'RAS', requires: { initial: ['k', 'omega', 'gamma', 'ReThetat'] }, specRef: '§88/§89', notes: 'Only with gravity (0 0 0).' },
+  { name: 'kOmegaSSTGamma', family: 'transition', title: 'k-omega SST gamma (2015 transition)', equations: ['k', 'omega', 'gamma'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'RAS', requires: { initial: ['k', 'omega', 'gamma'] }, specRef: '§90/§91', notes: 'Only with gravity (0 0 0). Galilean invariant, unlike kOmegaSSTLM.' },
+  { name: 'SpalartAllmaras', family: 'RAS', title: 'Spalart-Allmaras', equations: ['nuTilda'], drivers: ['ofgpu-sa', 'ofgpu-lowmach', 'ofgpu-buoyant', 'ofgpu-compressible'], kind: 'RAS', requires: { initial: ['nuTilda'] }, specRef: '§56', notes: 'In the coupled drivers only with gravity (0 0 0): it has no k equation for the buoyancy production (§56.8). ofgpu-compressible also needs initial nut (§127.1).', aliases: ['SpalartAllmarras'] },
+  { name: 'SpalartAllmarasDES', family: 'DES', title: 'SA-DES97', equations: ['nuTilda'], drivers: ['ofgpu-sa', 'ofgpu-lowmach', 'ofgpu-buoyant'], kind: 'LES', requires: { initial: ['nuTilda'] }, specRef: '§57', notes: 'turbulence.kind LES, three-dimensional meshes. In the coupled drivers only with gravity (0 0 0): it has no k equation for the buoyancy production (§56.8).' },
+  { name: 'SpalartAllmarasDDES', family: 'DES', title: 'SA-DDES', equations: ['nuTilda'], drivers: ['ofgpu-sa', 'ofgpu-lowmach', 'ofgpu-buoyant'], kind: 'LES', requires: { initial: ['nuTilda'] }, specRef: '§57', notes: 'turbulence.kind LES, three-dimensional meshes. In the coupled drivers only with gravity (0 0 0): it has no k equation for the buoyancy production (§56.8).' },
+  { name: 'SpalartAllmarasIDDES', family: 'DES', title: 'SA-IDDES', equations: ['nuTilda'], drivers: ['ofgpu-sa', 'ofgpu-lowmach', 'ofgpu-buoyant'], kind: 'LES', requires: { initial: ['nuTilda'] }, specRef: '§57', notes: 'turbulence.kind LES, three-dimensional meshes. In the coupled drivers only with gravity (0 0 0): it has no k equation for the buoyancy production (§56.8).' },
+  { name: 'kOmegaSSTDES', family: 'DES', title: 'SST-DES', equations: ['k', 'omega'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'LES', requires: { initial: ['k', 'omega'] }, specRef: '§57', notes: 'turbulence.kind LES, three-dimensional meshes.' },
+  { name: 'kOmegaSSTDDES', family: 'DES', title: 'SST-DDES', equations: ['k', 'omega'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'LES', requires: { initial: ['k', 'omega'] }, specRef: '§57', notes: 'turbulence.kind LES, three-dimensional meshes.' },
+  { name: 'kOmegaSSTIDDES', family: 'DES', title: 'SST-IDDES', equations: ['k', 'omega'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'LES', requires: { initial: ['k', 'omega'] }, specRef: '§57', notes: 'turbulence.kind LES, three-dimensional meshes.' },
+  { name: 'Smagorinsky', family: 'LES', title: 'Smagorinsky LES', equations: [], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'LES', requires: {}, specRef: '§30', notes: 'Werner-Wengle wall model by default.', aliases: ['smagorinsky'] },
+  { name: 'WALE', family: 'LES', title: 'WALE LES', equations: [], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'LES', requires: {}, specRef: '§30', notes: '', aliases: ['Wale'] },
+  { name: 'Deardorff', family: 'LES', title: 'Deardorff LES', equations: [], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'LES', requires: {}, specRef: '§6.5', notes: 'Algebraic subgrid viscosity.' },
+  { name: 'Vreman', family: 'LES', title: 'Vreman LES', equations: [], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'LES', requires: {}, specRef: '§162.1', notes: 'No subgrid viscosity in a pure shear layer.' },
+  { name: 'Sigma', family: 'LES', title: 'Sigma LES', equations: [], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'LES', requires: {}, specRef: '§162.2', notes: 'From the singular values of the velocity gradient.' },
+  { name: 'kEqn', family: 'LES', title: 'Yoshizawa one-equation subgrid LES', equations: ['k'], drivers: ['ofgpu-buoyant', 'ofgpu-lowmach'], kind: 'LES', requires: { initial: ['k'] }, specRef: '§162.4', notes: 'Transports the subgrid k.' },
+  { name: 'laminar', family: 'laminar', title: 'Laminar (no closure)', equations: [], drivers: ['ofgpu-k-epsilon', 'ofgpu-k-omega', 'ofgpu-sa', 'ofgpu-buoyant', 'ofgpu-lowmach', 'ofgpu-vof', 'ofgpu-ultrafast', 'ofgpu-cht', 'ofgpu-compressible'], kind: 'RAS', requires: {}, specRef: '§5', notes: 'nu_t frozen at zero.' },
 ]
 
+/** The model a case names, by any spelling the solver takes. */
 export function getModel(name: string): ModelSpec | undefined {
-  return MODELS.find((m) => m.name === name)
+  return MODELS.find((m) => m.name === name || m.aliases?.includes(name))
 }
 
 /** Static pick-lists. The server overwrites the enum-backed ones from docs/schema/case-1.json at startup. */
@@ -873,19 +989,20 @@ export const PICK_LISTS = {
   exactFormats: ['foam', 'vtu'],
   visualisationFormats: ['vdb', 'nvdb'],
   sceneFormats: ['usda'],
-  linearSolvers: ['PBiCGStab', 'PCG'],
-  preconditioners: ['diagonal', 'DIC', 'DILU', 'Jacobi', 'none'],
+  // GAMG is for the pressure equation of the drivers marked `gamg` in BINARIES alone.
+  linearSolvers: ['PBiCGStab', 'PCG', 'GAMG'],
+  preconditioners: ['diagonal', 'DIC', 'DILU', 'Jacobi', 'GAMG', 'none'],
   divSchemes: ['Gauss upwind', 'Gauss linear', 'Gauss linearUpwind grad(U)', 'Gauss cubic', 'Gauss QUICK', 'Gauss Gamma', 'Gauss limitedLinear 1', 'Gauss vanLeer', 'Gauss Minmod', 'bounded Gauss upwind'],
 }
 
-/** Where a JSONC case's output goes: `<stem>_jsonc/` next to the file (bin/common/mod.rs). */
-export function jsonCaseOutputDir(casePath: string): string {
+/** Where a JSONC case's output goes: `<stem>_jsonc/` next to the file (bin/common/mod.rs), or the driver's own `outputSuffix`. */
+export function jsonCaseOutputDir(casePath: string, suffix = '_jsonc'): string {
   const slash = Math.max(casePath.lastIndexOf('/'), casePath.lastIndexOf('\\'))
   const dir = slash >= 0 ? casePath.slice(0, slash + 1) : ''
   const file = slash >= 0 ? casePath.slice(slash + 1) : casePath
   const dot = file.lastIndexOf('.')
   const stem = dot > 0 ? file.slice(0, dot) : file
-  return `${dir}${stem}_jsonc`
+  return `${dir}${stem}${suffix}`
 }
 
 export function isJsonCase(path: string): boolean {
@@ -896,17 +1013,30 @@ export function isJsonCase(path: string): boolean {
  * Drivers that can run a given model on a given case format, in preference order.
  * `compressible` says whether the case states a gas (`statesCompressible`): true keeps
  * only the drivers marked `compressible`, false drops them, absent does not filter.
+ * `blocks` are the top-level blocks the case holds (`statedBlocks`): a driver with a
+ * `caseBlock` is kept only for a case that holds it, and such a case keeps no other
+ * driver; absent does not filter.
  */
-export function driversFor(model: string | null, format: CaseFormat, compressible?: boolean): string[] {
+export function driversFor(model: string | null, format: CaseFormat, compressible?: boolean, blocks?: readonly string[]): string[] {
+  const name = model === null ? null : (getModel(model)?.name ?? model)
+  const special = blocks?.some((k) => BINARIES.some((b) => b.caseBlock === k)) ?? false
   const out: string[] = []
   for (const b of BINARIES) {
     if (b.kind !== 'solver') continue
     if (!b.accepts.includes(format)) continue
-    if (model && !b.builds.includes(model)) continue
+    const builds = [...b.builds, ...(blocks ?? []).flatMap((k) => b.buildsWith?.[k] ?? [])]
+    if (name && !builds.includes(name)) continue
     if (compressible !== undefined && compressible !== (b.compressible === true)) continue
+    if (blocks && (b.caseBlock ? !blocks.includes(b.caseBlock) : special)) continue
     out.push(b.name)
   }
   return out
+}
+
+/** The top-level blocks a parsed JSONC case holds (null counts as absent). */
+export function statedBlocks(json: unknown): string[] {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) return []
+  return Object.entries(json).filter(([, v]) => v !== null && v !== undefined).map(([k]) => k)
 }
 
 /** Whether a parsed JSONC case states a gas: `physics.compressible` is an object (SPEC-LIT §122.6). */
@@ -925,8 +1055,20 @@ function numericValue(value: unknown): number {
   return Number.NaN
 }
 
+/** The command-line words of a value: one, or for a flag with a `count` the words of its string. */
+export function argWords(spec: FlagSpec | PositionalSpec | undefined, value: unknown): string[] {
+  const s = String(value)
+  return ((spec as FlagSpec | undefined)?.count ?? 1) > 1 ? s.trim().split(/\s+/) : [s]
+}
+
 /** Validate one command-line value against a flag or positional spec. Returns an error message or null. */
 export function checkArgValue(spec: FlagSpec | PositionalSpec, value: unknown): string | null {
+  const count = (spec as FlagSpec).count ?? 1
+  if (count > 1) {
+    const words = argWords(spec, value)
+    const one = { name: spec.name, type: spec.type, description: '' }
+    return words.length === count && words.every((w) => checkArgValue(one, w) === null) ? null : `${spec.name} expects ${count} numbers separated by spaces, got ${JSON.stringify(value)}`
+  }
   switch (spec.type) {
     case 'flag':
       return value === true || value === null || value === undefined ? null : `${spec.name} takes no value`

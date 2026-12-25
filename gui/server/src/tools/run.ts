@@ -4,6 +4,7 @@ import { BINARY_NAMES, driversFor, getBinary, isJsonCase, PIPELINES, RunPrecisio
 import { z } from 'zod'
 import { compileUserRegex } from '../regex.js'
 import type { RunManager } from '../runs/types.js'
+import { caseReaders } from '../prompts/system.js'
 import { errorMessage, fail, okResult, type ToolDef } from './context.js'
 import { refuseRunStart } from './writeGuards.js'
 
@@ -45,7 +46,7 @@ export function runSummary(run: RunInfo, runs: RunManager, lines = 20) {
 
 const ArgSchema = z.object({
   flag: z.string().describe('Flag as typed on the command line, e.g. "-iters"'),
-  value: z.union([z.string(), z.number(), z.boolean(), z.null()]).describe('Value; true for bare flags such as -permissive'),
+  value: z.union([z.string(), z.number(), z.boolean(), z.null()]).describe('Value; true for bare flags such as -permissive; for -cells one string "nx ny nz"'),
 })
 
 // The script pipelines beside the ofgpu binaries, so the model can start mesh-step
@@ -58,13 +59,13 @@ const StartSchema = z.object({
   args: z.array(ArgSchema).describe('Flags from the registry for this binary'),
   positionals: z.array(z.string()).nullable().describe('Extra positional arguments (bench nx ny nz); the case is added automatically'),
   label: z.string().nullable().describe('Short label shown in the run list'),
-  precision: RunPrecisionSchema.nullish().describe('Build to run: double (default, f64) or single (the f32 build in rust/target/single/release; not for pipelines)'),
+  precision: RunPrecisionSchema.nullish().describe('Build to run: double (default, f64) or single (the f32 build in rust/target/single/release; not for pipelines). Leave null for ofgpu-ultrafast, which is single only'),
 })
 
 export const runStart: ToolDef<typeof StartSchema> = {
   name: 'run_start',
   description:
-    'Start an ofgpu binary on a case and return immediately with a runId. Flags are validated against the registry (unknown flags are refused). JSONC cases run only with ofgpu-k-epsilon, ofgpu-lowmach, ofgpu-compressible (only a case that states physics.compressible, and only it reads one), ofgpu-cht, ofgpu-datacentre and ofgpu-decompose; the others need an OpenFOAM case directory. Follow with run_wait. Do not start a second GPU solver while one is running.',
+    `Start an ofgpu binary on a case and return immediately with a runId. Flags are validated against the registry (unknown flags are refused). JSONC cases are read only by ${caseReaders('jsonc')} (case_validate says which of them runs a given case); the others need an OpenFOAM case directory. Follow with run_wait. Do not start a second GPU solver while one is running.`,
   schema: StartSchema,
   refuse: refuseRunStart,
   async run(input, ctx) {

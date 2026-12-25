@@ -62,7 +62,7 @@ child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initia
 
 const list = await call('tools/list', {})
 const names = (list.result?.tools ?? []).map((t) => t.name)
-check('tools/list', names.length === 6, names.join(', '))
+check('tools/list', names.length === 7 && names.includes('ofgpu_verify'), names.join(', '))
 check('every tool has a schema', (list.result?.tools ?? []).every((t) => t.inputSchema?.type === 'object'))
 
 const cases = await call('tools/call', { name: 'ofgpu_list_cases', arguments: {} })
@@ -71,6 +71,26 @@ check('ofgpu_list_cases', cases.result?.isError === false, (cases.result?.conten
 // A path outside the workspace must come back as a refusal, not a read.
 const escape = await call('tools/call', { name: 'ofgpu_read_case_file', arguments: { path: '../../../etc/hosts' } })
 check('refuses a path outside the workspace', escape.result?.isError === true, escape.result?.content?.[0]?.text?.slice(0, 80))
+
+// The command lines, with nothing run (commandOnly): needs the two shipped cases, no GPU and no build.
+const line = async (name, args) => {
+  const r = await call('tools/call', { name, arguments: { ...args, commandOnly: true } })
+  return `${r.result?.isError ? 'refused: ' : ''}${r.result?.content?.[0]?.text ?? JSON.stringify(r.error)}`
+}
+const tank = 'cases/sloshingTank.jsonc'
+for (const [name, args, want] of [
+  ['ofgpu_solve', { solver: 'vof', casePath: tank, endTime: 0.5, tankHistory: true }, `$ ofgpu-vof ${tank} -endTime 0.5 -tankHistory`],
+  ['ofgpu_solve', { solver: 'ultrafast', casePath: tank, cells: [50, 40, 1], writeInterval: 0.1 }, `$ ofgpu-ultrafast ${tank} -cells 50 40 1 -write 0.1`],
+  ['ofgpu_solve', { solver: 'compressible', casePath: 'cases/sodShockTube.jsonc', iterations: 50 }, '$ ofgpu-compressible cases/sodShockTube.jsonc -iters 50 -reportEvery 5'],
+  ['ofgpu_solve', { solver: 'vof', casePath: tank, iterations: 10 }, 'refused: vof has no option iterations;'],
+  ['ofgpu_solve', { solver: 'buoyant', casePath: tank }, 'refused: buoyant reads an OpenFOAM case directory only'],
+  ['ofgpu_verify', { casePath: tank, against: 'vof', until: 0.2, lang: 'en' }, `$ ofgpu-ultrafast verify ${tank} -with ofgpu-vof -until 0.2 -lang en`],
+  ['ofgpu_verify', { casePath: tank, against: 'finerCells' }, `$ ofgpu-ultrafast verify ${tank} -fine`],
+  ['ofgpu_verify', { casePath: tank, against: 'C:/other.exe' }, 'refused: against must be vof or finerCells'],
+]) {
+  const got = await line(name, args)
+  check(`${name} ${args.solver ?? args.against}`, want.startsWith('refused') ? got.startsWith(want) : got === want, got)
+}
 
 const missing = await call('tools/call', { name: 'nope', arguments: {} })
 check('unknown tool is a JSON-RPC error', missing.error?.code === -32602)

@@ -375,8 +375,8 @@ export type UserContext = z.infer<typeof UserContextSchema>
 export const PATCH_PRESET_IDS = ['velocity-inlet', 'pressure-outlet', 'no-slip-wall', 'fixed-temperature-wall', 'heat-flux-wall', 'slip-wall', 'symmetry', 'empty', 'wedge'] as const
 export const PatchPresetIdSchema = z.enum(PATCH_PRESET_IDS)
 export type PatchPresetId = z.infer<typeof PatchPresetIdSchema>
-/** The fields a patch rule may carry a condition for, in schema order. */
-export const PATCH_FIELDS = ['U', 'p', 'T', 'k', 'epsilon', 'omega', 'nut'] as const
+/** The fields a patch rule may carry a condition for (JsonPatchRule in docs/schema/case-1.json). `alpha` is for a case with a vof block. */
+export const PATCH_FIELDS = ['U', 'p', 'T', 'k', 'epsilon', 'omega', 'nut', 'nuTilda', 'gamma', 'ReThetat', 'alpha'] as const
 export const PatchFieldSchema = z.enum(PATCH_FIELDS)
 export type PatchField = z.infer<typeof PatchFieldSchema>
 // Array first: z.coerce.number() reads a one-element array as that number.

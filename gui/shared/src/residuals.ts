@@ -15,6 +15,7 @@ export type ResidualStyle =
   | 'buoyant'
   | 'lowmach'
   | 'vof'
+  | 'ultrafast'
   | 'datacentre'
   | 'generic'
   | 'cht'
@@ -177,8 +178,16 @@ const RE_BUOY_L2 = new RegExp(
 
 // vof: "step {n:>5}  t = T  dt D  alphaCo C  xN sub  p_rgh A -> B in N iters  continuity C  alpha [a, b]"
 const RE_VOF = new RegExp(
-  String.raw`^\s*step\s+(\d+)\s+t =\s*(${NUM})\s+dt\s*(${NUM})\s+alphaCo\s*(${NUM})\s+x(\d+) sub\s+p_rgh (${NUM}) -> (${NUM}) in (\d+) iters\s+continuity (${NUM})\s+alpha \[(${NUM}), (${NUM})\]`,
+  String.raw`^\s*step\s+(\d+)\s+t =\s*(${NUM})\s+dt\s*(${NUM})\s+alphaCo\s*(${NUM})\s+x(\d+) sub\s+p_rgh (${NUM}) -> (${NUM}) in (\d+) iters(?: x\d+ outer)?\s+continuity (${NUM})\s+alpha \[(${NUM}), (${NUM})\]`,
 )
+
+// ofgpu-ultrafast (ultrafast-mode/src/main.rs run): "step {:>6}  t {}  dt {}  Co {}  pressure {:>2} iterations, dt div u {}  max |U| {}  volume {:+}"
+const RE_ULTRAFAST = new RegExp(
+  String.raw`^\s*step\s+(\d+)\s+t (${NUM})\s+dt (${NUM})\s+Co (${NUM})\s+pressure\s+(\d+) iterations, dt div u (${NUM})\s+max \|U\| (${NUM})\s+volume (${NUM})\s*$`,
+)
+// "results in {dir}" closes a plain run; "report in {dir}/verify.md[ and {dir}/verify.csv]" a verify run (verify.rs).
+const RE_ULTRAFAST_RESULTS = /^results in (.+?)\s*$/
+const RE_ULTRAFAST_REPORT = /^report in (.+?)[\\/]verify\.md(?: and .*)?$/
 
 // datacentre: "  iter {n:5}  fan1: Q = 0.1234 m^3/s, dp = 12.3 Pa  |  fan2: ..."
 const RE_DC_HEAD = /^\s*iter\s+(\d+)\s+(.*)$/
@@ -316,6 +325,18 @@ function parseVof(line: string): ParsedLine[] {
     raw: line,
   }
   return [residual, metric]
+}
+
+function parseUltrafast(line: string): ParsedLine[] {
+  const dir = line.match(RE_ULTRAFAST_RESULTS) ?? line.match(RE_ULTRAFAST_REPORT)
+  if (dir) return [{ kind: 'written', dir: dir[1] }]
+  const m = line.match(RE_ULTRAFAST)
+  if (!m) return []
+  const [iter, time] = [Number(m[1]), num(m[2])]
+  return [
+    { kind: 'residual', rec: { iter, time, wall: null, fields: { continuity: num(m[6]) }, solverIters: { p: Number(m[5]) } }, raw: line },
+    { kind: 'metric', rec: { iter, time, metrics: { dt: num(m[3]), Co: num(m[4]), Umax: num(m[7]), volumeDrift: num(m[8]) } }, raw: line },
+  ]
 }
 
 function parseDatacentre(line: string): ParsedLine | null {
@@ -456,6 +477,9 @@ export class LogLineParser {
         return this.feedBuoyant(s)
       case 'vof':
         return parseVof(s)
+      case 'ultrafast':
+        // The raw line: |U| keeps its bars.
+        return parseUltrafast(line)
       case 'datacentre': {
         const d = parseDatacentre(s)
         return d ? [d] : []

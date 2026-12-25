@@ -7,7 +7,7 @@
 // running run when launch throws (launch() below).
 import path from 'node:path'
 import readline from 'node:readline'
-import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, LogLineParser, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunStatus } from '@cfd/shared'
+import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, jsonCaseOutputDir, LogLineParser, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunStatus } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
 import { createGpuMonitor, type GpuMonitor } from '../gpu/index.js'
 import { silentLogger, type Logger } from '../log.js'
@@ -132,9 +132,10 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
 
     // F32-19: absent or null is the default f64 build. A pipeline is a script, not a Cargo
     // binary, so it has no single-precision build to run.
-    const precision = opts.precision ?? DEFAULT_RUN_PRECISION
+    const precision = opts.precision ?? spec.onlyPrecision ?? DEFAULT_RUN_PRECISION
     if (!(RUN_PRECISIONS as readonly string[]).includes(precision)) throw new RunRequestError(400, `precision must be one of ${RUN_PRECISIONS.join(', ')} (got ${String(precision)})`)
     if (precision === 'single' && spec.pipeline) throw new RunRequestError(400, `${spec.name} is a pipeline script, not a Cargo binary: it has no single-precision build; run it at precision double`)
+    if (spec.onlyPrecision && precision !== spec.onlyPrecision) throw new RunRequestError(400, `${spec.name} is built in ${spec.onlyPrecision} precision only; leave precision out`)
 
     for (const a of opts.args) {
       const flag = spec.flags.find((f) => f.name === a.flag)
@@ -162,7 +163,16 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     const positionalPaths = spec.positionals.map((p, i) => (p.type === 'path' && opts.positionals[i] ? resolveInWorkspace(config.workspaceRoot, opts.positionals[i]).rel : null))
     for (let i = 0; i < positionalPaths.length; i++) if (positionalPaths[i] !== null) opts.positionals[i] = positionalPaths[i]!
 
-    const outputRoot = casePath ? (casePath.endsWith('.jsonc') ? casePath.replace(/\.jsonc$/, '_jsonc') : casePath) : (positionalPaths.find((p) => p !== null) ?? null)
+    // A driver with an output folder of its own (`outputSuffix`) also takes -out: that folder is then where the results are.
+    const out = spec.outputSuffix ? opts.args.find((a) => a.flag === '-out')?.value : undefined
+    const outputRoot =
+      typeof out === 'string'
+        ? resolveInWorkspace(config.workspaceRoot, out).rel
+        : casePath
+          ? isJsonCase(casePath)
+            ? jsonCaseOutputDir(casePath, spec.outputSuffix)
+            : casePath
+          : (positionalPaths.find((p) => p !== null) ?? null)
     return { spec, cwdAbs: config.workspaceRoot, cwdRel: '', casePath, outputRoot, precision }
   }
 
@@ -201,7 +211,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
         return
       }
       const precision = r.info.precision ?? DEFAULT_RUN_PRECISION
-      const spawned = spawnRun({ config, binary: r.info.binary, argv: buildArgv({ casePath: r.info.casePath, positionals: r.positionals, args: r.args }), cwd: config.workspaceRoot, precision })
+      const spawned = spawnRun({ config, binary: r.info.binary, argv: buildArgv({ casePath: r.info.casePath, positionals: r.positionals, args: r.args }, r.info.binary), cwd: config.workspaceRoot, precision })
       // The run header (F32-19), before the child's first line: which build this run is.
       if (!getBinary(r.info.binary)?.pipeline) appendLines(r, [{ text: runHeaderLine(r.info.binary, precision, spawned.mode === 'real' ? (spawned.argv[0] ?? null) : null), stream: 'system' }])
       r.proc = spawned

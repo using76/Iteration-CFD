@@ -197,8 +197,8 @@ export function fakeRuns(opts: { finishAfterMs?: number | null; endStatus?: RunI
         run.written.push(`${run.outputRoot}/1`)
         run.converged = true
       } else if (status === 'failed') {
-        fake.addLine(id, 'error: this case asks for the kOmegaSST model; run it with ofgpu-k-omega', 'stderr')
-        run.error = 'this case asks for the kOmegaSST model; run it with ofgpu-k-omega'
+        fake.addLine(id, 'error: this case asks for the kOmegaSST model; run it with ofgpu-buoyant or ofgpu-lowmach', 'stderr')
+        run.error = 'this case asks for the kOmegaSST model; run it with ofgpu-buoyant or ofgpu-lowmach'
       }
       run.status = status
       run.endedAt = new Date().toISOString()

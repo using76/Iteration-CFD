@@ -2,13 +2,13 @@
 
 AI 클라이언트가 이 저장소의 솔버를 **직접 실행**하게 하는 MCP 서버입니다.
 Claude Code, Claude Desktop, 그 밖에 Model Context Protocol을 말하는 어떤
-클라이언트든 붙일 수 있습니다. 붙이고 나면 "이 STL로 격자 만들고 k-omega로
+클라이언트든 붙일 수 있습니다. 붙이고 나면 "이 STL로 격자 만들고 k-epsilon으로
 2500번 돌려줘" 한마디에 실제 GPU에서 계산이 돕니다.
 
 An MCP server that lets an AI client **actually run** the solvers in this
 repository. Works with Claude Code, Claude Desktop, or any client that speaks the
 Model Context Protocol. Once it is connected, "mesh this STL and solve it with
-k-omega for 2,500 iterations" runs on the real GPU.
+k-epsilon for 2,500 iterations" runs on the real GPU.
 
 ---
 
@@ -26,6 +26,8 @@ k-omega for 2,500 iterations" runs on the real GPU.
 cd rust
 cargo build --release
 ```
+
+빠른 출렁임 솔버(`ofgpu-ultrafast`)는 따로 빌드합니다. `ultrafast-mode` 폴더에서 같은 명령을 쓰십시오.
 
 설치 프로그램(`iterations-*.exe`)으로 설치했다면 이미 있습니다 —
 보통 `C:\Program Files\Iterations\bin`.
@@ -88,7 +90,7 @@ stdio로 JSON-RPC를 주고받는 표준 MCP 서버입니다. 실행 명령은
 | 변수 | 뜻 | 기본값 |
 |---|---|---|
 | `OFGPU_WORKSPACE` | 도구가 읽고 쓸 수 있는 **유일한** 폴더 | 서버를 띄운 현재 폴더 |
-| `OFGPU_BIN_DIR` | `ofgpu-*` 실행 파일이 있는 폴더 | `mcp/` 옆의 `rust/target/release` |
+| `OFGPU_BIN_DIR` | `ofgpu-*` 실행 파일이 있는 폴더 | `mcp/` 옆의 `rust/target/release`. `ofgpu-ultrafast`는 여기에 없으면 `ultrafast-mode/target/release`에서도 찾습니다 |
 | `OFGPU_MCP_TIMEOUT_S` | 도구 하나가 돌 수 있는 최대 초 | `3600` |
 
 ---
@@ -100,12 +102,37 @@ stdio로 JSON-RPC를 주고받는 표준 MCP 서버입니다. 실행 명령은
 | `ofgpu_probe` | GPU를 확인하고 장치 결과가 호스트 결과와 비트 단위로 같은지 검사 | ○ |
 | `ofgpu_list_cases` | 작업 폴더의 케이스 목록 — `*.jsonc`와 OpenFOAM 케이스 디렉터리, 격자·결과 유무까지 | ○ |
 | `ofgpu_generate_mesh` | 바로 돌릴 수 있는 케이스 생성. `stl`을 주면 컷셀로 형상을 파냅니다 | |
-| `ofgpu_solve` | 솔버 9종 중 하나 실행, 잔차 로그의 끝부분을 돌려줍니다 | |
+| `ofgpu_solve` | 솔버 11종 중 하나 실행, 잔차나 스텝 로그의 끝부분을 돌려줍니다 | |
+| `ofgpu_verify` | 빠른 출렁임 솔버(`ultrafast`)의 답을 정확한 솔버(`vof`)나 더 잘게 나눈 격자와 비교하고 판정이 든 보고서를 돌려줍니다 | |
 | `ofgpu_validate` | 검증 스위트 실행 (인위해법·해석해·공개 벤치마크) | ○ |
 | `ofgpu_read_case_file` | 케이스 파일 한 개 읽기 (최대 400줄) | ○ |
 
-`ofgpu_solve`의 `solver` 값: `k-epsilon`, `k-omega`, `sa`, `lowmach`, `cht`,
-`buoyant`, `plume`, `vof`, `datacentre`.
+`ofgpu_solve`의 `solver` 값과 읽는 케이스:
+
+| `solver` | 읽는 케이스 | 받는 항목 |
+|---|---|---|
+| `k-epsilon` | 폴더, `*.jsonc` | `iterations`, `checkEvery`, `output` |
+| `k-omega`, `sa` | 폴더 | 위와 같음 |
+| `lowmach` | 폴더, `*.jsonc` | 위에 더해 `endTime`, `deltaT`, `writeInterval` |
+| `buoyant` | 폴더 | `lowmach`와 같음 |
+| `plume` | 폴더 | `lowmach`와 같고 `output`은 없음 |
+| `compressible` | 폴더, 기체 물성이 적힌 `*.jsonc` | `iterations`, `checkEvery`, `writeInterval`, `output` |
+| `vof` | 폴더, `vof`가 적힌 `*.jsonc` | `endTime`, `deltaT`, `writeInterval`, `maxCo`, `tankHistory`, `checkEvery`, `output` |
+| `ultrafast` | `vof`가 적힌 `*.jsonc` | `endTime`, `writeInterval`, `maxCo`, `cells`, `checkEvery` |
+| `cht`, `datacentre` | 전용 `*.jsonc` | 없음. 케이스가 정합니다 |
+
+솔버에 없는 항목을 주면 실행하지 않고 그 항목의 이름을 알려 줍니다. `commandOnly: true`를 주면
+실행하지 않고 명령 줄만 돌려줍니다.
+
+Options a solver does not have are refused by name. `commandOnly: true` returns the
+command line and runs nothing.
+
+### 출렁이는 탱크 / A sloshing tank
+
+`ultrafast`로 여러 조건을 몇 초씩 돌려 보고, 고른 조건은 `ofgpu_verify`로 확인하십시오.
+`against: "vof"`는 정확한 솔버를 함께 돌리므로 몇 분에서 몇 시간이 걸립니다. 시간 제한은
+`OFGPU_MCP_TIMEOUT_S`입니다. 보고서는 케이스 옆의 `<케이스>_verify/verify.md`에도 남습니다.
+두 솔버가 맞는다는 것이 실험과 맞는다는 뜻은 아닙니다.
 
 ---
 
@@ -115,7 +142,7 @@ stdio로 JSON-RPC를 주고받는 표준 MCP 서버입니다. 실행 명령은
 가장 빠릅니다. 클라이언트에 이렇게 말하면 됩니다.
 
 > GPU 먼저 확인하고, `cases/racecar.stl`을 `big` 프리셋 128 격자에 컷셀로 넣어서
-> `cases/racecar_case`를 만들어 줘. 다 되면 k-omega로 2500번 돌리고 잔차가
+> `cases/racecar_case`를 만들어 줘. 다 되면 k-epsilon으로 2500번 돌리고 잔차가
 > 어떻게 떨어졌는지 알려 줘.
 
 클라이언트는 `ofgpu_probe` → `ofgpu_generate_mesh` → `ofgpu_solve`를 차례로
@@ -123,7 +150,7 @@ stdio로 JSON-RPC를 주고받는 표준 MCP 서버입니다. 실행 명령은
 CPU에서 도는 구간입니다. 솔브는 40초 안팎입니다.
 
 > Check the GPU, then cut `cases/racecar.stl` into a 128-cube `big` block as
-> `cases/racecar_case`, and when that finishes solve it with k-omega for 2,500
+> `cases/racecar_case`, and when that finishes solve it with k-epsilon for 2,500
 > iterations and tell me how the residuals came down.
 
 ---
@@ -142,7 +169,7 @@ CPU에서 도는 구간입니다. 솔브는 40초 안팎입니다.
 - **파일을 지우지 않습니다.** 지우는 도구가 없습니다.
 
 The server is called by a model, so what it can be made to do is pinned down:
-no shell, argv arrays only, executables resolved by name from one directory,
+no shell, argv arrays only, executables resolved by name from fixed directories,
 every path resolved and checked against the workspace root, no overwrite, and no
 delete tool at all.
 

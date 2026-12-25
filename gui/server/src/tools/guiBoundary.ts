@@ -35,7 +35,7 @@ const BOX_FACES = ['xmin', 'xmax', 'ymin', 'ymax', 'zmin', 'zmax'] as const
 type BoxFace = (typeof BOX_FACES)[number]
 const AXIS_OF: Record<BoxFace, 0 | 1 | 2> = { xmin: 0, xmax: 0, ymin: 1, ymax: 1, zmin: 2, zmax: 2 }
 /** The keys of one patches[] rule after `match`, in the order a new rule writes them. */
-const RULE_KEYS = ['kind', 'U', 'p', 'T', 'k', 'epsilon', 'omega', 'nut', 'turbulence', 'treatment', 'Ks', 'Cs'] as const
+export const RULE_KEYS = ['kind', ...PATCH_FIELDS, 'turbulence', 'treatment', 'Ks', 'Cs', 'freestream'] as const
 /** Kinds that decide every field themselves and may carry no per-field condition (SPEC-LIT §34.1, 119.3). */
 const CONSTRAINT_KINDS: ReadonlySet<string> = new Set(['empty', 'symmetry', 'wedge'])
 
@@ -66,8 +66,9 @@ const TURB_BC: Record<string, string[]> = {
   nutUWallFunction: ['value'],
   nutLowReWallFunction: ['value'],
   kLowReWallFunction: ['value'],
+  wernerWengleWallFunction: ['value'],
 }
-const BC_TABLE: Record<PatchField, Record<string, string[]>> = { U: VECTOR_BC, p: SCALAR_BC, T: SCALAR_BC, k: TURB_BC, epsilon: TURB_BC, omega: TURB_BC, nut: TURB_BC }
+const BC_TABLE: Record<PatchField, Record<string, string[]>> = { U: VECTOR_BC, p: SCALAR_BC, T: SCALAR_BC, k: TURB_BC, epsilon: TURB_BC, omega: TURB_BC, nut: TURB_BC, nuTilda: TURB_BC, gamma: TURB_BC, ReThetat: TURB_BC, alpha: SCALAR_BC }
 
 const NO_SLIP = { type: 'fixedValue', value: [0, 0, 0] }
 
@@ -248,7 +249,7 @@ export function planSetPatch(cmd: SetPatchCmd, text: string, relPath: string): S
     if (cmd.kind != null || cmd.field != null || hasCondition) return refusal('INVALID', 'set_patch reset takes no kind, field, value or bc')
   } else {
     if (cmd.kind == null && cmd.field == null && !hasCondition) return refusal('INVALID', 'set_patch needs a kind, a field with value or bc, or reset: true')
-    if (hasCondition && cmd.field == null) return refusal('PATCH_FIELD', 'value and bc write one field\'s condition: name the field (U, p, T, k, epsilon, omega or nut)')
+    if (hasCondition && cmd.field == null) return refusal('PATCH_FIELD', `value and bc write one field's condition: name the field (${PATCH_FIELDS.join(', ')})`)
     if (cmd.field != null && !hasCondition) return refusal('PATCH_FIELD', `field ${cmd.field} has no value: give value (fixedValue) or bc (the full condition)`)
     if (cmd.value != null && cmd.bc != null) return refusal('PATCH_FIELD', `give ${cmd.field} either value (fixedValue) or bc, not both`)
   }
