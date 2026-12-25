@@ -283,6 +283,8 @@ impl Report {
             What::Area => ["계면 넓이(평균), m²", "interface area, mean, m²"],
             What::Mass => ["증발량(끝), kg", "evaporated by the end, kg"],
             What::Rate => ["증발 속도(평균), kg/s", "rate of evaporation, mean, kg/s"],
+            What::Pressure => ["기체 압력(끝), Pa(차이는 압력 변화량 대비)", "pressure of the gas at the end, Pa (difference over its change)"],
+            What::Vented => ["배기한 기체(끝), kg", "vented by the end, kg"],
         })
     }
 

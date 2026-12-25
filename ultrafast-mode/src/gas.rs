@@ -28,6 +28,8 @@ const REACH: f64 = 1.2;
 /// `vof.gasSpace`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GasSpace {
+    /// The pressure the vent holds, Pa; `None`: sealed.
+    pub vent: Option<f64>,
     /// At the start, Pa, absolute.
     pub pressure: f64,
     pub law: Law,

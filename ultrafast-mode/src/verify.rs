@@ -172,6 +172,12 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
              -fine compares this case with this solver's own run on finer cells",
         );
     }
+    if case.expansion.is_some() && cli.with.is_some() {
+        return fail(
+            "vof.buoyancy: ofgpu-vof has no buoyancy inside a phase and solves another problem; -fine compares this case with this solver's \
+             own run on finer cells",
+        );
+    }
     if case.tank.is_some() && cli.with.is_some() && theirs.is_none() {
         return fail(
             "ofgpu-vof does not know vof.tank, so it cannot read this case. Give it a case of its own for the same tank, on a mesh whose \

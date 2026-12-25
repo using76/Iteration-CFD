@@ -123,6 +123,9 @@ pub enum What {
     Area,
     Mass,
     Rate,
+    /// Of a closed tank's gas, and what its vent let out.
+    Pressure,
+    Vented,
 }
 
 impl What {
@@ -135,6 +138,8 @@ impl What {
             Self::Area => "interfaceArea",
             Self::Mass => "evaporatedMass",
             Self::Rate => "evaporationRate",
+            Self::Pressure => "p0",
+            Self::Vented => "ventedMass",
         }
     }
     pub fn unit(self) -> &'static str {
@@ -142,7 +147,8 @@ impl What {
             Self::Path | Self::Axis(_) => "m",
             Self::Volume => "m3",
             Self::Area => "m2",
-            Self::Mass => "kg",
+            Self::Mass | Self::Vented => "kg",
+            Self::Pressure => "Pa",
             Self::Rate => "kg/s",
         }
     }
@@ -292,6 +298,23 @@ pub fn compare(a: &Table, b: &Table, until: f64, rho: f64, open: bool, two_d: bo
         out.rows.push(Diff { still, ..row });
     } else if masses.iter().any(Option::is_some) {
         out.missing.extend([What::Mass, What::Rate]);
+    }
+
+    if let Some(c) = both("p0") {
+        let v = |m: usize, t: f64| runs[m].at(c[m], t);
+        // By what the pressure changed, not by all of it: that would agree always.
+        let change = times().map(|s| (v(1, s) - v(1, 0.0)).abs()).fold(0.0, f64::max);
+        let still = change < 1e-6 * v(1, 0.0);
+        let scale = if still { v(1, 0.0) } else { change };
+        out.rows.push(Diff { still, ..over_time(What::Pressure, [v(0, t), v(1, t)], scale, times(), |t| v(0, t) - v(1, t)) });
+    }
+    if let Some(c) = both("ventedMass") {
+        let v = |m: usize, t: f64| runs[m].at(c[m], t);
+        let gone = [v(0, t), v(1, t)];
+        if gone != [0.0; 2] {
+            let scale = gone[1].max(1e-3 * gone[0]);
+            out.rows.push(over_time(What::Vented, gone, scale, times(), |t| v(0, t) - v(1, t)));
+        }
     }
 
     // A figure one side alone writes is named, never taken for a zero.

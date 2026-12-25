@@ -169,6 +169,10 @@ struct Globals {
     float *src;            // liquid that became vapour in the last step, cells, where the vapour goes
     long long *made;       // the same as it is gathered, 2^-50
     float *age[2];         // of the gas's layer; `tau` is the liquid's
+    double p_vent;         // the vent keeps the pressure at or below this, Pa; 0: no vent
+    // Buoyancy inside the phases (THEORY.md 15); 0 without vof.buoyancy.
+    float expand[2];       // thermal expansion, 1/K
+    float level[2];        // the temperature, as `th` holds it, at which the phase has its stated density
 };
 
 extern __constant__ Globals G;

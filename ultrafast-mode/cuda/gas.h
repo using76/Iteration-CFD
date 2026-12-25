@@ -57,6 +57,38 @@ FN Three atDensity(double rho) { return readLaw((const Three *)G.law + LAW_P, LA
 
 // ---- once a step ----------------------------------------------------------
 
+// Gas leaves from the whole of the gas space alike until the pressure is the
+// vent's (THEORY.md 14.6). It takes the enthalpy cv T + E + p/rho of the gas
+// with it, the mean of before and after. The secant from the isentropic guess
+// is at rounding after three or four rounds.
+FN void ventGas(Gas &g, double room) {
+    g.vent = 0.0;
+    if (!(G.p_vent > 0.0) || !(g.p > G.p_vent)) return;
+    const double m = g.mass, U = g.energy, h0 = (U + g.p * room) / m;
+    double x0 = 0.0, f0 = g.p - G.p_vent, x = m * f0 * G.cv_g / (g.p * G.cp_g);
+    for (int n = 0; n < 8; n++) {
+        double h = h0, p = g.p;
+        for (int o = 0; o < 3; o++) { // what is left has the enthalpy that the mean needs
+            g.mass = m - x;
+            g.energy = U - x * 0.5 * (h0 + h);
+            g.rho = g.mass / room;
+            const Three line = atDensity(g.rho);
+            g.t = (g.energy / g.mass - line.c) / G.cv_g;
+            p = g.rho * (g.rho * line.a + g.t * line.b);
+            h = (g.energy + p * room) / g.mass;
+        }
+        g.p = p;
+        const double f = p - G.p_vent;
+        if (fabs(f) < 1e-12 * G.p_vent || f == f0) break;
+        const double next = x - f * (x - x0) / (f - f0);
+        x0 = x;
+        f0 = f;
+        x = next;
+    }
+    g.vent = m - g.mass;
+    g.vented += g.vent;
+}
+
 // `y` is the liquid that went into the gas in the step, cells; the heat of the
 // gas's cells is in c.heat[1] and c.side[1], K cells at the density they had.
 FN void gasStep(Ctl &c, double y) {
@@ -77,6 +109,7 @@ FN void gasStep(Ctl &c, double y) {
     g.t = (g.energy / g.mass - line.c) / G.cv_g;
     g.p = g.rho * (g.rho * line.a + g.t * line.b);
     if (!(g.p > 0.0)) { c.diverged = 1; return; }
+    ventGas(g, room);
     if (g.p < G.p_low) c.diverged = 2;
     if (g.p > G.p_high) c.diverged = 3;
     const Three at = atPressure(g.p);

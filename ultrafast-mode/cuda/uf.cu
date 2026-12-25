@@ -519,6 +519,39 @@ extern "C" __global__ void predictorNear() {
     predict<false>(i, j, k);
 }
 
+// Buoyancy inside each phase (THEORY.md 15): the frame's acceleration at the
+// face times what the phases there weigh less by their temperature, over the
+// density of the flow. After the predictor, and launched with vof.buoyancy alone.
+FN float frameForce(const Ctl &c, int e, const float r[3]) { // r from the rotation's centre
+    const int m = (e + 1) % 3, o = (e + 2) % 3;
+    auto turn = [&](int d) { const int p = (d + 1) % 3, q = (d + 2) % 3; return c.fw[p] * r[q] - c.fw[q] * r[p]; };
+    return c.fg[e] - ((c.fw[m] * turn(o) - c.fw[o] * turn(m)) + (c.fwd[m] * r[o] - c.fwd[o] * r[m]));
+}
+extern "C" __global__ void buoyancy() {
+    CELL
+    const Level &l = G.L[0];
+    const int nd = G.three ? 3 : 2, cc[3] = {i, j, k};
+    if (i > l.n[0] || j > l.n[1] || k > (G.three ? l.n[2] : 0)) return;
+    const int id = i + l.s[1] * j + l.s[2] * k;
+    const float *__restrict__ a = liquid(0);
+    const Ctl &c = *G.ctl;
+    auto lighter = [&](int q) { // density lost in a cell, kg/m3
+        const float al = a[q];
+        return (al > 0.f ? al * G.rho1 * G.expand[0] * (G.th[0][0][q] - G.level[0]) : 0.f)
+             + (al < 1.f ? (1.f - al) * G.rho2 * G.expand[1] * (G.th[0][1][q] - G.level[1]) : 0.f);
+    };
+    for (int e = 0; e < nd; e++) {
+        bool in = true;
+        for (int o = 0; o < 3; o++) if (o != e && cc[o] >= l.n[o]) in = false;
+        const int se = l.s[e], at = cc[e];
+        if (!in || at == 0 || at == l.n[e] || openAt(e, id) == 0.f) continue; // an open side has the atmosphere's weight
+        const int P = id - se;
+        float r[3];
+        for (int o = 0; o < 3; o++) r[o] = (o == e ? (float)(at - 0.5f * l.n[e]) * G.h[e] : centreOf(o, cc[o])) - G.rc[o];
+        G.q[1][e][id] -= c.fkick * gripOf(e, id, P, id) * frameForce(c, e, r) * (ofFace(lighter(P), lighter(id), P, id) / cellRho(ofFace(a[P], a[id], P, id)));
+    }
+}
+
 // Pressure less rho (potential - phi0) on an open side: the atmosphere there
 // has the gas's hydrostatic pressure, whatever leaves (THEORY.md 4.4).
 FN float openPressure(const Ctl &c, int d, bool high, int i, int j, int k, float al) {
@@ -892,7 +925,9 @@ FN long long powerOf(int id, const int cc[3]) {
         const float turn = (c.fw[m] * s[o] - c.fw[o] * s[m]) + (c.fwd[m] * r[o] - c.fwd[o] * r[m]);
         p[e] = cellFlux(e, id) * (c.fg[e] - turn);
     }
-    return llrintf(al * add3(p[0], p[1], p[2]) * 1073741824.f);
+    // warm liquid weighs less: what that does is work, not breaking
+    const float heavy = G.expand[0] > 0.f ? 1.f - G.expand[0] * (G.th[0][0][id] - G.level[0]) : 1.f;
+    return llrintf(al * heavy * add3(p[0], p[1], p[2]) * 1073741824.f);
 }
 
 extern "C" __global__ void courant() {

@@ -208,6 +208,21 @@ fn the_papers_own_values() {
         let v = f.gas(t, 1e-6); // thin enough to be an ideal gas
         g.below(&format!("{} ideal cp over R at {t} K from {cp}, %", f.name()), 100.0 * (v.cp / r(f) / cp - 1.0).abs(), 0.5);
     }
+    // The liquid's thermal expansion against its own densities at one pressure.
+    for f in FLUIDS {
+        let s = f.at_temperature(0.6 * f.temperatures().0 + 0.4 * f.temperatures().1).unwrap();
+        let density = |t: f64| {
+            let (mut lo, mut hi) = (0.95 * s.liquid.rho, 1.05 * s.liquid.rho);
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                if f.gas(t, mid).p < s.p { lo = mid } else { hi = mid }
+            }
+            lo
+        };
+        let d = 1e-3 * s.t;
+        let slope = (density(s.t - d) - density(s.t + d)) / (2.0 * d * s.liquid.rho);
+        g.below(&format!("{} liquid's expansion against its densities, relative", f.name()), (f.expansion(&s) / slope - 1.0).abs(), 1e-3);
+    }
     // The vapour is that of saturation where the two meet.
     for f in FLUIDS {
         let s = f.at_temperature(f.temperatures().0).unwrap();

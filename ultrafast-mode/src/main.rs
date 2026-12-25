@@ -332,6 +332,20 @@ fn run(cli: &Cli) -> Result<Ran> {
                 last.v[51], last.v[52] * case.rho[1] * case.heat.as_ref().map_or(0.0, |q| q.cp[1]) * cell
             );
         }
+        if let (Some(set), Some([.., vented, _, _])) = (case.gas.as_ref().and_then(|g| g.vent), gas_columns(&case, &last)) {
+            if vented > 0.0 && v0 > 0.0 {
+                println!(
+                    "boil-off: {vented:.4e} kg vented at {set:.1} Pa in a run of {end} s, {:.3} % of the liquid a day; it holds for this motion and \
+                     this age of the layer alone{}",
+                    100.0 * 86400.0 * vented / (case.rho[0] * v0 * end),
+                    if q.broke > 0.0 { "; the surface broke, so it depends on the cells and the step too" } else { "" }
+                );
+            } else if vented > 0.0 {
+                println!("vent: {vented:.4e} kg let out at {set:.1} Pa in a run of {end} s");
+            } else {
+                println!("vent: shut all the time, the pressure did not pass {set:.1} Pa");
+            }
+        }
         if q.broke > 0.0 {
             println!("  the surface broke, for {:.2} s of {end} s; at the end the liquid loses {:.2e} W/kg, {:.2e} of it by breaking", q.broke, q.loss, q.breaking);
         } else {

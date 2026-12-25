@@ -39,11 +39,13 @@ struct Closed {
     /// More JSON inside `vof`, and for the wall at the lowest x.
     more: String,
     wall: String,
+    /// `vof.gasSpace`.
+    space: String,
 }
 
 impl Closed {
     fn new(fluid: Fluid, p: f64, size: [f64; 3], cells: [usize; 3], level: f64) -> Self {
-        Self { fluid, p, size, cells, level, warm: [0.0; 2], end: 1.0, gravity: G, more: String::new(), wall: String::new() }
+        Self { fluid, p, size, cells, level, warm: [0.0; 2], end: 1.0, gravity: G, more: String::new(), wall: String::new(), space: "{}".into() }
     }
     fn at(&self) -> Saturated {
         self.fluid.at_pressure(self.p).unwrap()
@@ -55,12 +57,12 @@ impl Closed {
             "mesh": {{ "kind": "cartesian", "bounds": {{ "min": [0,0,0], "max": [{a},{b},{c}] }}, "cells": [{nx},{ny},{nz}],
               "boundaries": {{ "xmin": "x0", "xmax": "x1", "ymin": "y0", "ymax": "y1", "zmin": "z0", "zmax": "z1" }} }},
             "physics": {{ "gravity": [0, {}, 0], "buoyancy": "densityRatio" }},
-            "vof": {{ "fluid": "{}", "pressure": {}, "gasSpace": {{}}, "phaseChange": {{ "model": "InterfaceHeat" }} {} }},
+            "vof": {{ "fluid": "{}", "pressure": {}, "gasSpace": {}, "phaseChange": {{ "model": "InterfaceHeat" }} {} }},
             "patches": [ {{ "match": "x0", "kind": "wall" {} }}, {{ "match": "z.", "kind": "{}" }}, {{ "match": ".*", "kind": "wall" }} ],
             "initial": {{ "U": [0,0,0], "p": 0, "alpha": 0, "T": {}, "regions": [
               {{ "box": {{ "min": [-1,-1,-1], "max": [9,{},9] }}, "alpha": {}, "T": {} }} ] }},
             "run": {{ "endTime": {} }} }}"#,
-            -self.gravity, self.fluid.name(), self.p, self.more, self.wall, if nz == 1 { "empty" } else { "wall" },
+            -self.gravity, self.fluid.name(), self.p, self.space, self.more, self.wall, if nz == 1 { "empty" } else { "wall" },
             t + self.warm[1], self.level, u8::from(self.level > 0.0), t + self.warm[if self.level > 0.0 { 0 } else { 1 }], self.end
         )
     }
@@ -340,11 +342,23 @@ fn refusals_of_a_closed_tank() {
     };
     let space = r#""gasSpace": {}"#;
     refused(space, r#""gasSpace": { "pressure": 1e5 }"#, "vof.pressure states it");
+    refused(space, r#""gasSpace": { "vent": {} }"#, "setPressure");
+    refused(space, r#""gasSpace": { "vent": { "setPressure": 1e5 } }"#, "starts above it");
+    refused(space, r#""gasSpace": { "vent": { "setPressure": 9e6 } }"#, "tables of the gas end");
+    refused(space, r#""gasSpace": { "vent": { "setPressure": 2e5, "mode": "cycle" } }"#, "hold");
     refused(space, r#""gasSpace": { "gasGamma": 1.4 }"#, "gasGamma");
     refused(space, r#""gasSpace": {}, "phases": [ {}, { "rho": 4 } ]"#, "vof.phases[1].rho");
     refused(r#", "phaseChange": { "model": "InterfaceHeat" }"#, "", "vof.phaseChange");
     let wall = r#"{ "match": ".*", "kind": "wall" }"#;
     refused(wall, &format!(r#"{{ "match": "y1", "kind": "open", "p": {{ "type": "fixedValue", "value": 0 }} }}, {wall}"#), "make every side a wall");
+    let rises = text.replace(space, &format!(r#"{space}, "buoyancy": true"#));
+    let beta = |s: &str| Case::parse(s, Path::new(".")).map(|c| c.expansion).map_err(|e| e.to_string());
+    assert_eq!(beta(&text), Ok(None));
+    assert!(beta(&rises).unwrap().is_some_and(|b| (0.005..0.006).contains(&b)));
+    let stated = rises.replace(space, r#""gasSpace": {}, "phases": [ { "beta": 0.004 }, {} ]"#);
+    assert_eq!(beta(&stated), Ok(Some(0.004)));
+    assert!(beta(&stated.replace(", \"buoyancy\": true", "")).unwrap_err().contains("vof.buoyancy"));
+    assert!(beta(&stated.replace("0.004 }, {}", "0.004 }, { \"beta\": 0.01 }")).unwrap_err().contains("1/T"));
     // `verify` against ofgpu-vof, which holds the pressure
     let dir = std::env::temp_dir().join(format!("ofgpu_closed_{}_verify", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -381,6 +395,144 @@ fn a_gas_by_its_stated_values() {
     let [q, ..] = gas_columns(&named.solver.case, named.raw.last().unwrap()).unwrap();
     g.note(&format!("nitrogen +2 K ends at {p:.0} Pa by the stated values, {q:.0} Pa by its equation"));
     g.below("the rise of the pressure, stated over by its name, less 1", ((p - s.p) / (q - s.p) - 1.0).abs(), 0.1);
+    g.judge(&[]);
+}
+
+/// The vent: the pressure it holds, and the books from the file. Gas alone,
+/// heated at a held pressure, against the equation of the fluid.
+#[test]
+fn p4_a_vent_that_holds_the_pressure() {
+    let mut g = Gate::new("P4");
+    let sway = r#", "motion": { "centre": [0.6, 0, 0.4], "rampTime": 1, "translation": { "z": [ { "amplitude": 0.03, "period": 1.1 } ] },
+        "rotation": { "z": [ { "amplitude": 4, "period": 1.403 } ] } }"#;
+    for (name, set, more) in [("at rest", 101325.0, ""), ("violent", 105000.0, sway)] {
+        let mut t = Closed::new(Fluid::Nitrogen, 101325.0, [1.2, 0.8, 0.8], [48, 32, 32], 0.4);
+        (t.warm[0], t.end, t.more) = (2.0, 10.0, more.into());
+        t.space = format!(r#"{{ "vent": {{ "setPressure": {set}, "mode": "hold" }} }}"#);
+        let (dir, head, rows) = t.files(&format!("vent {name}"));
+        let col = |k: &str| head.iter().position(|h| h == k).unwrap();
+        let (time, p, mass, gone, out, rate) = (col("t"), col("p0"), col("gasMass"), col("evaporatedMass"), col("ventedMass"), col("ventRate"));
+        let over = rows.iter().fold(0.0f64, |m, r| m.max(r[p] / set - 1.0));
+        let open: Vec<_> = rows.iter().filter(|r| r[rate] > 0.0).collect();
+        let held = open.iter().fold(0.0f64, |m, r| m.max((r[p] / set - 1.0).abs()));
+        let end = rows.last().unwrap();
+        g.note(&format!("{name}: {:.4e} kg evaporated, {:.4e} kg vented, open in {} of {} steps", end[gone], end[out], open.len(), rows.len() - 1));
+        assert!(end[out] > 0.0);
+        g.below(&format!("{name}: pressure above the set one"), over, 1e-4);
+        g.below(&format!("{name}: pressure while the vent is open"), held, 1e-4);
+        g.below(&format!("{name}: vented, against the gas's balance"), ((rows[0][mass] + end[gone] - end[mass]) / end[out] - 1.0).abs(), 1e-5);
+        let sum: f64 = rows.windows(2).map(|w| w[1][rate] * (w[1][time] - w[0][time])).sum();
+        g.below(&format!("{name}: the rates' sum against what was vented"), (sum / end[out] - 1.0).abs(), 1e-5);
+        std::fs::remove_dir_all(dir).ok();
+    }
+    // At one pressure dQ = m cp dT, and what does not fit leaves.
+    for (fluid, p, flux) in [(Fluid::Nitrogen, 101325.0, 60.0), (Fluid::Parahydrogen, 1e5, 60.0), (Fluid::CarbonDioxide, 7e5, 600.0)] {
+        let mut t = Closed::new(fluid, p, [0.1, 0.1, 0.02], [32, 32, 1], 0.0);
+        t.wall = format!(r#", "T": {{ "type": "fixedFluxTemperature", "q": {flux} }}"#);
+        t.space = format!(r#"{{ "vent": {{ "setPressure": {p} }} }}"#);
+        (t.end, t.warm[1]) = (20.0, 1.0);
+        let r = run(t.case(), Options::default(), None);
+        let row = gas_columns(&r.solver.case, r.raw.last().unwrap()).unwrap();
+        let most = 1.3 * t.at().vapour.rho;
+        let density = |t: f64| {
+            let (mut lo, mut hi) = (0.0, most);
+            for _ in 0..60 {
+                let mid = 0.5 * (lo + hi);
+                if fluid.gas(t, mid).p < p { lo = mid } else { hi = mid }
+            }
+            lo
+        };
+        let (volume, n) = (t.size.iter().product::<f64>(), 200);
+        let dq = flux * t.size[1] * t.size[2] * t.end / f64::from(n);
+        let start = t.at().t + 1.0;
+        let slope = |t: f64| { let rho = density(t); dq / (volume * rho * fluid.gas(t, rho).cp) };
+        let mut hot = start;
+        for _ in 0..n {
+            hot += slope(hot + 0.5 * slope(hot));
+        }
+        let want = volume * (density(start) - density(hot));
+        g.note(&format!("{} heated at a held pressure: {:.4e} kg vented, {want:.4e} by the equation", fluid.name(), row[5]));
+        // the same with the tables' straight lines and one cv: what is left is the vent's
+        let law = &r.solver.case.gas.as_ref().unwrap().law;
+        let state = |t: f64| { let rho = law.density(p, t).unwrap(); (rho, law.energy(rho, t) + p / rho) };
+        let slope = |t: f64| { let ((_, a), (_, b)) = (state(t - 0.01), state(t + 0.01)); dq / (volume * state(t).0 * (b - a) / 0.02) };
+        let mut hot = start;
+        for _ in 0..n {
+            hot += slope(hot + 0.5 * slope(hot));
+        }
+        let by_law = volume * (state(start).0 - state(hot).0);
+        g.below(&format!("{}: gas alone, vented against the tables' law", fluid.name()), (row[5] / by_law - 1.0).abs(), 1e-3);
+        g.below(&format!("{}: gas alone, vented against the equation", fluid.name()), (row[5] / want - 1.0).abs(), 1e-2);
+    }
+    // THEORY.md 14.1: one heat capacity cv for all temperatures
+    g.judge(&["carbonDioxide: gas alone, vented against the equation"]);
+}
+
+/// A square of liquid without a surface, one side warm and one cold.
+fn cavity(ra: f64, n: usize, end: f64) -> Case {
+    // Pr = nu/a = 0.71, Ra = g beta dT L3/(nu a)
+    let a = (9.81 * 1e-3 * 1e-3 / (0.71 * ra)).sqrt();
+    let text = format!(
+        r#"{{ "name": "cavity",
+        "mesh": {{ "kind": "cartesian", "bounds": {{ "min": [0,0,0], "max": [0.1,0.1,0.01] }}, "cells": [{n},{n},1],
+          "boundaries": {{ "xmin": "warm", "xmax": "cold", "ymin": "y0", "ymax": "y1", "zmin": "z0", "zmax": "z1" }} }},
+        "physics": {{ "gravity": [0, -9.81, 0], "buoyancy": "densityRatio" }},
+        "vof": {{ "phases": [ {{ "name": "l", "rho": 1000, "nu": {}, "cp": 1000, "kappa": {}, "beta": 1e-3 }}, {{ "name": "g", "rho": 1, "nu": 1e-5, "cp": 1000, "kappa": 0.02 }} ],
+          "buoyancy": true, "phaseChange": {{ "model": "InterfaceHeat", "TSat": 300, "latentHeat": 2e5, "renewal": "none" }} }},
+        "patches": [ {{ "match": "warm", "kind": "wall", "T": {{ "type": "fixedValue", "value": 300.5 }} }}, {{ "match": "cold", "kind": "wall", "T": {{ "type": "fixedValue", "value": 299.5 }} }},
+          {{ "match": "z.", "kind": "empty" }}, {{ "match": ".*", "kind": "wall", "T": {{ "type": "zeroGradient" }} }} ],
+        "initial": {{ "U": [0,0,0], "p": 0, "alpha": 1, "T": 300 }},
+        "run": {{ "endTime": {} }} }}"#,
+        0.71 * a, a * 1e6, end * 0.01 / a
+    );
+    Case::parse(&text, Path::new(".")).expect("the cavity")
+}
+
+/// The heated cavity of de Vahl Davis: mean Nusselt number, by the heat that the
+/// wall's cells take over half a cell.
+#[test]
+fn p6_a_heated_cavity() {
+    let mut g = Gate::new("P6");
+    for (ra, known) in [(1e4, 2.243), (1e5, 4.519)] {
+        for n in [32, 64] {
+            let r = run(cavity(ra, n, 0.5), Options::default(), None);
+            let th = r.solver.field(r.solver.g.th[0][0]).unwrap();
+            let nu = |warm: bool| {
+                (0..n).map(|j| if warm { 0.5 - f64::from(th[r.solver.index(0, j, 0)]) } else { 0.5 + f64::from(th[r.solver.index(n - 1, j, 0)]) }).sum::<f64>() * 2.0
+            };
+            let (warm, cold) = (nu(true), nu(false));
+            g.note(&format!("Ra {ra:.0e}, {n} cells: Nu {warm:.3} at the warm wall, {cold:.3} at the cold one, known {known}; {} steps", r.raw.len() - 1));
+            let what = format!("Ra {ra:.0e}, {n} cells: mean Nusselt number");
+            if n == 64 {
+                g.below(&what, ((0.5 * (warm + cold)) / known - 1.0).abs(), 0.03);
+                g.below(&format!("Ra {ra:.0e}: the two walls, steady"), (warm / cold - 1.0).abs(), 0.01);
+            }
+        }
+    }
+    g.judge(&[]);
+}
+
+/// Liquid at rest whose upper half is 1 K warmer than the lower stays so; one
+/// half beside the other does not.
+#[test]
+fn layers_of_liquid_with_buoyancy() {
+    let mut g = Gate::new("layers");
+    let mut speed = [0.0; 2];
+    for (m, cold) in ["[9,0.1,9]", "[0.2,0.2,9]"].into_iter().enumerate() {
+        let mut t = Closed::new(Fluid::Nitrogen, 101325.0, [0.4, 0.4, 0.4], [32, 32, 32], 0.2);
+        (t.end, t.more) = (4.0, r#", "buoyancy": true"#.into());
+        let (text, end) = (t.text(), " ] },\n            \"run\"");
+        assert!(text.contains(end));
+        let region = format!(r#", {{ "box": {{ "min": [-1,-1,-1], "max": {cold} }}, "T": {} }}"#, t.at().t - 1.0);
+        let r = run(Case::parse(&text.replace(end, &format!("{region}{end}")), Path::new(".")).unwrap(), Options::default(), None);
+        speed[m] = r.raw.iter().fold(0.0f64, |m, r| m.max(r.v[18]));
+    }
+    // half of what 1 K weighs over the depth, all made motion
+    let at = Fluid::Nitrogen.at_pressure(101325.0).unwrap();
+    let fast = (G * Fluid::Nitrogen.expansion(&at) * 0.2).sqrt();
+    g.note(&format!("largest speed in 4 s: {:.2e} m/s one above the other, {:.2e} side by side, sqrt(g beta dT H) {fast:.2e}", speed[0], speed[1]));
+    g.below("warm above cold: speed over the scale", speed[0] / fast, 0.05);
+    g.below("side by side: scale over the speed", fast / speed[1], 4.0);
     g.judge(&[]);
 }
 

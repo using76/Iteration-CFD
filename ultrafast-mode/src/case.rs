@@ -99,6 +99,7 @@ pub fn write_numbers(vof: &mut Map<String, Value>) -> Result<Option<Named>> {
         map.insert(key.into(), v);
     };
     let hot = vof.contains_key("phaseChange");
+    let rises = vof.get("buoyancy") == Some(&Value::Bool(true));
     let phases = vof.entry("phases").or_insert_with(|| Value::from(vec![Map::new(), Map::new()]));
     if let Some([a, b]) = phases.as_array_mut().map(Vec::as_mut_slice) {
         for (i, (v, p, state)) in [(a, at.liquid, "Liquid"), (b, at.vapour, "Vapour")].into_iter().enumerate() {
@@ -115,6 +116,9 @@ pub fn write_numbers(vof: &mut Map<String, Value>) -> Result<Option<Named>> {
             if hot {
                 put(map, &block, "cp", p.cp, "J/(kg K)");
                 put(map, &block, "kappa", p.kappa, "W/(m K)");
+                if rises && i == 0 {
+                    put(map, &block, "beta", fluid.expansion(&at), "1/K");
+                }
             }
         }
     }
@@ -154,6 +158,8 @@ pub struct Case {
     pub alpha: f64,
     pub regions: Vec<Region>,
     pub heat: Option<Heat>,
+    /// `vof.buoyancy`: the liquid's thermal expansion, 1/K. The gas's is 1/T.
+    pub expansion: Option<f64>,
     /// `vof.gasSpace`; without it the pressure is held.
     pub gas: Option<GasSpace>,
     /// `vof.tank`; without it the tank is the box.
@@ -323,7 +329,7 @@ impl Case {
 
         let vof = top.block("vof")?;
         vof.only(
-            &["phases", "sigma", "alpha", "interfaceGravity", "motion", "phaseChange", "tank", "gasSpace"],
+            &["phases", "sigma", "alpha", "interfaceGravity", "motion", "phaseChange", "tank", "gasSpace", "buoyancy"],
             &[("marangoni", MARANGONI)],
         )?;
         let sigma: f64 = vof.get("sigma")?.unwrap_or(0.0);
@@ -336,6 +342,11 @@ impl Case {
         let init = top.block("initial")?;
         let change = read_change(&vof)?;
         let hot = change.is_some();
+        let rises: bool = vof.get("buoyancy")?.unwrap_or(false);
+        if rises && !hot {
+            return fail("vof.buoyancy: what is warm rises, and the case has no temperature; it needs vof.phaseChange, model InterfaceHeat");
+        }
+        let mut expansion = None;
         let start: Option<f64> = if hot { init.get("T")? } else { None };
         let (sides, walls, mut silent) = read_sides(&top, &mesh, start)?;
         let (mut cp, mut kappa) = ([0.0; 2], [0.0; 2]);
@@ -349,7 +360,16 @@ impl Case {
         for (i, p) in phases.iter().enumerate() {
             let p = Block::new(&format!("vof.phases[{i}]"), p)?;
             let read = ["name", "rho", "mu", "nu", "cp", "kappa"];
-            p.only(&read[..if hot { 6 } else { 4 }], &[("cp", HEAT), ("kappa", HEAT)])?;
+            let unread = if i == 0 { "read with vof.buoyancy: true alone" } else { "the gas expands by 1/T; leave it out" };
+            let beta = if rises && i == 0 { &["beta"][..] } else { &[] };
+            p.only(&[&read[..if hot { 6 } else { 4 }], beta].concat(), &[("cp", HEAT), ("kappa", HEAT), ("beta", unread)])?;
+            if rises && i == 0 {
+                let beta: f64 = p.need("beta")?;
+                if !(beta.is_finite() && beta >= 0.0) {
+                    return fail(format!("{}.beta: {beta}; a thermal expansion, 1/K, not below 0", p.at));
+                }
+                expansion = Some(beta);
+            }
             if hot {
                 (cp[i], kappa[i]) = (p.above_zero("cp")?, p.above_zero("kappa")?);
             }
@@ -452,7 +472,7 @@ impl Case {
         }
         Ok(Self {
             name: top.need("name")?,
-            cells, min, max, sides, gravity, fluid, phases: names, rho, mu, motion, velocity, alpha, regions, heat, gas, tank, silent, end_time, notes,
+            cells, min, max, sides, gravity, fluid, phases: names, rho, mu, motion, velocity, alpha, regions, heat, expansion, gas, tank, silent, end_time, notes,
         })
     }
 
@@ -645,7 +665,7 @@ fn read_gas(vof: &Block, sides: &[Side; 6], fluid: Option<&Named>, rho: f64, hea
         return Ok(None);
     }
     let b = vof.block("gasSpace")?;
-    b.only(&["pressure"], &[])?;
+    b.only(&["pressure", "vent"], &[])?;
     let Some(q) = heat else {
         return fail("vof.gasSpace: the pressure of a closed tank follows from its heat; it needs vof.phaseChange, model InterfaceHeat");
     };
@@ -678,7 +698,24 @@ fn read_gas(vof: &Block, sides: &[Side; 6], fluid: Option<&Named>, rho: f64, hea
          The flow keeps that density for the gas's inertia; its mass, its heat and the volume the vapour makes go by the density of the time"
             .to_string(),
     );
-    Ok(Some(GasSpace { pressure, law }))
+    let vent = if b.map.contains_key("vent") {
+        let v = b.block("vent")?;
+        v.only(&["setPressure", "mode"], &[])?;
+        if let Some(m) = v.get::<String>("mode")?.filter(|m| m != "hold") {
+            return fail(format!("vof.gasSpace.vent.mode: \"{m}\"; ofgpu-ultrafast knows \"hold\" alone"));
+        }
+        let set = v.above_zero("setPressure")?;
+        if set < pressure {
+            return fail(format!("vof.gasSpace.vent.setPressure: {set} Pa; the tank starts above it, at {pressure} Pa"));
+        }
+        if set > law.range.1 {
+            return fail(format!("vof.gasSpace.vent.setPressure: {set} Pa; the tables of the gas end at {:.0} Pa, {}", law.range.1, law.bounds[1]));
+        }
+        Some(set)
+    } else {
+        None
+    };
+    Ok(Some(GasSpace { vent, pressure, law }))
 }
 
 /// `vof.tank`: the tank's shape inside the box, its plates, and `T` of its wall.

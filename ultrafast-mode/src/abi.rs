@@ -289,4 +289,7 @@ pub struct Globals {
     pub src: Ptr,
     pub made: Ptr,
     pub gas_age: [Ptr; 2],
+    pub p_vent: f64,
+    pub expand: [f32; 2],
+    pub level: [f32; 2],
 }

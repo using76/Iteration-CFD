@@ -832,6 +832,14 @@ impl Fluid {
         Ok(Phase { rho, mu, cp: e.state(t, rho).cp, kappa })
     }
 
+    /// Thermal expansion at constant pressure of the saturated liquid, 1/K:
+    /// -(d rho/dT)_p/rho = (dp/dT)_rho/(rho (dp/d rho)_T).
+    pub fn expansion(self, at: &Saturated) -> f64 {
+        let e = self.equation();
+        let s = e.state(at.t, at.liquid.rho);
+        e.r * s.heating / s.dp
+    }
+
     /// The gas of one phase at a temperature, K, and a density, kg/m3, below
     /// that of its saturated vapour, where there is one.
     pub fn gas(self, t: f64, rho: f64) -> Gas {

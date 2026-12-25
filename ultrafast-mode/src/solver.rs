@@ -518,10 +518,24 @@ impl Solver {
                 (g.law_p0, g.law_dp, g.law_drho, (g.p_low, g.p_high)) = (s.law.p0, s.law.dp, s.law.drho, s.law.range);
                 (g.t_start, g.latent, g.rho_l, g.rho_g, g.cp_g, g.cv_g) = (q.t_sat, q.latent, case.rho[0], case.rho[1], q.cp[1], s.law.cv);
                 (g.space, g.lap) = (space, lap);
+                g.p_vent = s.vent.unwrap_or(0.0);
                 g.src = base + gas_fields[0];
                 g.gas_age = [base + gas_fields[1], base + gas_fields[2]];
                 g.made = longs.at + 8 * (owed_at + 2 * full) as u64;
             }
+        }
+        if let (Some(beta), Some(q)) = (case.expansion, &case.heat) {
+            // The mean of each phase's cells at the start. The place of this zero
+            // moves only the pressure, but for the surface, whose jump of density
+            // it is a part of.
+            let (a, th) = (case.fractions(), case.superheats());
+            let mean = [0, 1].map(|ph| {
+                let share = |c: usize| if ph == 0 { f64::from(a[c]) } else { 1.0 - f64::from(a[c]) };
+                let (heat, room) = (0..a.len()).fold((0.0, 0.0), |(h, r), c| (h + share(c) * f64::from(th[ph][c]), r + share(c)));
+                if room > 0.0 { heat / room } else { 0.0 }
+            });
+            g.level = mean.map(|m| m as f32);
+            g.expand = [beta as f32, (1.0 / (q.t_sat + mean[1])) as f32];
         }
         if let (Some(t), Some(q)) = (&case.tank, &case.heat) {
             for s in 0..6 {
@@ -579,6 +593,9 @@ impl Solver {
         step.push(onf("predictor", &[])?);
         if shaped.is_some() {
             step.push(k("predictorNear", along(3), LIST, &[])?);
+        }
+        if case.expansion.is_some() {
+            step.push(onf("buoyancy", &[])?);
         }
         step.extend([on("pressureSetup", &[])?, reduce(0)?]);
         for v in 1..lev.len() {

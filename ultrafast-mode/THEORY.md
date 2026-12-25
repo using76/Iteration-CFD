@@ -941,6 +941,8 @@ the other's value, the difference is `|a - b|/S`:
 | interface's area | mean | the same of `b` |
 | evaporated mass | at `T` | the same of `b` |
 | rate of evaporation | mean | the same of `b` |
+| `p0` of a closed tank's gas | at `T` | the largest change of `b`'s |
+| vented mass, if any | at `T` | the same of `b` |
 
 The rate is compared as means over 20 equal parts of the time, for one step's is
 noise. RMS and largest are over the times; two runs part when the difference first
@@ -1485,5 +1487,61 @@ The bold ones are missed. Of the 8 %, 3 are the closed box's own (5.5), without 
 ### 14.5 What is left out
 
 The flow keeps the gas's density of the start for its inertia. The liquid's density and heat capacity
-stay those of the start. The gas has one density: no layers of warm gas on cold. No vent and no
-buoyancy yet. `ofgpu-vof` holds the pressure constant, so `verify` compares such a case with `-fine` only.
+stay those of the start. The gas has one density; its warm and cold parts differ in weight alone, and that
+with `vof.buoyancy` only (15). `ofgpu-vof` holds the pressure constant, so `verify` compares such a case with `-fine` only.
+
+### 14.6 The vent
+
+`"vent": { "setPressure": p, "mode": "hold" }` keeps the pressure at or below `p`. Gas leaves from the
+whole gas space alike and at its mean state: there is no opening and no flow towards one. After
+the books of 14.1 a step whose pressure is above `p` finds the mass `x` for which
+
+    m - x,    U - x h,    h = cv T + E + p/rho,    p(m - x, U - x h) = p
+
+with `h` the mean of before and after, by the secant method in f64 on the device. The rest of the step
+is unchanged: at a held density the sink of 14.2 is the volume that leaves, and the sum of the sources
+stays 0.
+
+What left since the start is `ventedMass`, the rate `ventRate`. The end of a run prints it as a share of
+the starting liquid a day, the figure a ship reports, with the length of the run. It holds for this
+motion and this age of the layer: a young layer evaporates as `1/sqrt(t)`, so ten seconds scaled to a
+day say nothing of a day. If the surface broke the line says that the figure depends on the cells and
+the step as well (9.8).
+
+| P4 | bar | largest |
+|---|---|---|
+| nitrogen at rest and in violent motion: pressure above the set one, and while the vent is open | 1e-4 | 8e-13 |
+| vented mass against evaporated less what the gas gained, from the file | 1e-5 | 1e-14 |
+| gas alone, heated at a held pressure, against the tables' law | 0.1 % | 0.002 % |
+| the same against the fluid's equation: nitrogen, parahydrogen, carbon dioxide | 1 % | 0.51, 0.99, **1.16 %** |
+
+The first two are kept by construction. The last row is the price of one `cv` for all temperatures
+(14.1); the bold one is missed.
+
+## 15. Buoyancy
+
+`"buoyancy": true` lets warm liquid and warm gas rise (Boussinesq). After the predictor, at every inner
+face,
+
+    u += -dt g_e (a rho_l beta_l (T_l - T0_l) + (1 - a) rho_g beta_g (T_g - T0_g))/rho
+
+`g_e` is the frame's whole acceleration there, with the centrifugal and Euler parts, `a` and `rho` those
+of the face, the bracket the mean of its two cells. `T0` is the phase's mean at the start; `beta_g` is
+`1/T0_g`. For a fluid by its name `beta_l` is that of the saturated liquid at the starting pressure,
+`(dp/dT)_rho/(rho (dp/d rho)_T)` of the equation of 13.2; else the case states `vof.phases[0].beta`. The volume does not
+change: `beta` acts on the weight alone. The power of 9.4 counts it, so that liquid that sinks is not
+taken for a surface that breaks. It is a kernel of its own, launched with the key alone.
+
+A pressure that depends on the height alone balances layers of liquid at rest: 1 K warmer above than
+below, nitrogen 0.2 m deep on 12.5 mm cells moves at 0.3 % of `sqrt(g beta dT H)` at most in 4 s. The same
+halves side by side reach 0.7 of it.
+
+| P6, a square of liquid, warm and cold side, Pr 0.71: mean Nusselt number | de Vahl Davis | 32 cells | 64 cells | bar at 64 |
+|---|---|---|---|---|
+| Ra 1e4 | 2.243 | 2.269 | 2.251 (0.3 %) | 3 % |
+| Ra 1e5 | 4.519 | 4.693 | 4.561 (0.9 %) | 3 % |
+
+The two walls agree to every digit printed: the runs are steady. In a ship's tank `Ra` is above 1e12 and
+the layers at its walls are far thinner than a cell. There this gives the direction of the flow and
+layers of temperature, not the heat that a wall passes: there is no wall law and no turbulence (10).
+`ofgpu-vof` has no such force, so `verify` takes such a case with `-fine` only.
