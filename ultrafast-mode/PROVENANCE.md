@@ -23,6 +23,7 @@ formulas.
 | `cuda/uf.cu` | literature, original | THEORY.md 3 to 9; the last acceleration in the predictor as in Goda 1979 and Guermond, Minev and Shen 2006, carried and taken back as derived in THEORY.md 3.4; `poseAt` and `frameAt` carried over from `rust/src/tank_motion.rs` (`rust/SPEC-LIT.md` 20.14); conditional nodes from NVIDIA's CUDA documentation |
 | `src/abi.rs` | original | the host's side of `cuda/common.h` |
 | `src/case.rs` | carried over, format | this repository's JSONC case format (`docs/schema/case-1.json`); the rules for patches and refusals as in `rust/src/io/case_json.rs`, written anew for the keys used here |
+| `src/compare.rs` | original | the differences of two histories, THEORY.md 11 |
 | `src/gpu.rs` | original | the CUDA driver API |
 | `src/history.rs` | carried over | the columns of `ofgpu-vof -tankHistory` (`rust/src/bin/vof.rs`, `rust/SPEC-LIT.md` 20.14 and 20.16) |
 | `src/lib.rs` | original | |
@@ -31,12 +32,15 @@ formulas.
 | `src/output.rs` | format | the VTK XML image format and the ParaView collection |
 | `src/program.rs` | original | the CUDA driver API's graphs, from NVIDIA's documentation and `cuda.h` 13.3 |
 | `src/regex.rs` | carried over | `rust/src/io/regex.rs`, unchanged but for a comment |
+| `src/report.rs` | original | THEORY.md 11; the calendar's rule for leap years |
 | `src/solver.rs` | original | THEORY.md 5.2, 6, 8 and 9 |
+| `src/verify.rs` | original, literature | THEORY.md 11; the options and lines of `ofgpu-vof` (`rust/src/bin/vof.rs`); FNV-1a, the hash of Fowler, Noll and Vo, from its published definition; `signal` of the C standard |
 | `build.rs` | carried over | the pattern of `rust/build.rs` |
 | `tests/common/mod.rs`, `tests/compare.rs`, `tests/exact.rs`, `tests/plane.rs`, `tests/pressure.rs`, `tests/reader.rs`, `tests/speed.rs` | original | |
 | `tests/heat.rs` | original | exact solutions of THEORY.md 9, among them a strained layer followed on a linear standing wave (W3, 9.7); the tank and nitrogen's values of `rust/tests/vof_interface_heat.rs` (E6, E8) |
 | `tests/breaking.rs` | original, literature | tanks after the experiments of Moran et al. 1994, Lacapere et al. 2007 and Arndt 2011, with the figures that Arndt's thesis tabulates (THEORY.md 9.4); the first two were not read |
 | `tests/flow.rs` | literature | Lamb, *Hydrodynamics*, art. 231 (two layers); Landau and Lifshitz, *Fluid Mechanics*, sections 24 and 25 (the damping) |
 | `tests/sealed.rs` | original | tanks at rest drawn at random, and moving tanks of cryogenic liquids |
+| `tests/verify.rs`, `tests/stand_in/vof.rs` | original | the figures of a report worked out again from THEORY.md 11.1 alone; a stand-in for `ofgpu-vof` |
 | `tests/vortex.rs` | literature, original | Taylor and Green's vortex; Saint-Venant's torsion constant of a square bar (the liquid in a box that turns); a pair of vortices |
 | `tests/data/*.csv` | original | results of this repository's `ofgpu-vof`; each file states the commit, the case and the options |

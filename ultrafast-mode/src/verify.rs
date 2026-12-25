@@ -1,0 +1,484 @@
+// meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.)
+// Source-available, not Open Source. Teaching and academic research are
+// free; commercial and non-academic research require a licence.
+// Enquiries: simul@msimul.com
+// See LICENSE at the repository root.
+// Provenance: see PROVENANCE.md. No GPL-licensed source was consulted.
+
+//! `ofgpu-ultrafast verify`: this solver, then `ofgpu-vof` on the same case in
+//! a process of its own, or this solver on finer cells, and a report of how
+//! far the two agree. It reads what the runs wrote and changes neither.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::time::{Duration, Instant, SystemTime};
+
+use serde_json::{json, Value};
+
+use crate::case::{strip_jsonc, Case};
+use crate::compare::{compare, Table};
+use crate::report::{self, Lang, Report, Side};
+use crate::{fail, Error, Result};
+
+pub const USAGE: &str = "usage: ofgpu-ultrafast verify <case.jsonc> -with <ofgpu-vof> [options]
+       ofgpu-ultrafast verify <case.jsonc> -fine [options]
+  -with PATH              check against this ofgpu-vof
+  -fine                   check against this solver on cells of 1/1.5 the size
+  -until T                s, instead of run.endTime
+  -cells nx ny nz         this solver's mesh (default: the case's)
+  -accurateCells nx ny nz ofgpu-vof's mesh (default: the case's)
+  -maxCo C                this solver's largest Courant number (default 2)
+  -out DIR                where all of it goes (default: <case>_verify beside the case)
+  -lang ko|en             the report's language (default ko)
+Ctrl-C stops ofgpu-vof; what was compared until then is reported.";
+
+/// What the caller's plain run is asked for, and what it tells.
+pub struct Ask<'a> {
+    pub case: &'a Path,
+    pub cells: [usize; 3],
+    pub until: f64,
+    pub max_co: f64,
+    pub out: &'a Path,
+}
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Ran {
+    pub steps: i64,
+    /// s of wall time in the time loop alone.
+    pub wall: f64,
+}
+
+struct Cli {
+    case: PathBuf,
+    with: Option<PathBuf>,
+    fine: bool,
+    until: Option<f64>,
+    cells: Option<[usize; 3]>,
+    accurate: Option<[usize; 3]>,
+    max_co: f64,
+    out: Option<PathBuf>,
+    lang: Lang,
+}
+
+fn parse(args: &[String]) -> Result<Cli> {
+    let mut c = Cli {
+        case: PathBuf::new(), with: None, fine: false, until: None, cells: None, accurate: None, max_co: 2.0, out: None, lang: Lang::Ko,
+    };
+    let mut it = args.iter();
+    fn next<T: std::str::FromStr>(it: &mut std::slice::Iter<String>, opt: &str) -> Result<T> {
+        let w = it.next().ok_or_else(|| Error(format!("{opt} needs a value\n{USAGE}")))?;
+        w.parse().map_err(|_| Error(format!("{opt}: \"{w}\" is not a value it takes")))
+    }
+    let positive = |v: f64, opt: &str| if v.is_finite() && v > 0.0 { Ok(v) } else { fail(format!("{opt}: {v} is not above zero")) };
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-with" => c.with = Some(next(&mut it, a)?),
+            "-fine" => c.fine = true,
+            "-until" => c.until = Some(positive(next(&mut it, a)?, a)?),
+            "-cells" => c.cells = Some([next(&mut it, a)?, next(&mut it, a)?, next(&mut it, a)?]),
+            "-accurateCells" => c.accurate = Some([next(&mut it, a)?, next(&mut it, a)?, next(&mut it, a)?]),
+            "-maxCo" => c.max_co = positive(next(&mut it, a)?, a)?,
+            "-out" => c.out = Some(next(&mut it, a)?),
+            "-lang" => {
+                c.lang = match next::<String>(&mut it, a)?.as_str() {
+                    "ko" => Lang::Ko,
+                    "en" => Lang::En,
+                    l => return fail(format!("-lang: \"{l}\"; ko or en")),
+                }
+            }
+            _ if a.starts_with('-') => return fail(format!("{a}: no such option\n{USAGE}")),
+            _ if c.case.as_os_str().is_empty() => c.case = a.into(),
+            _ => return fail(format!("{a}: a second case\n{USAGE}")),
+        }
+    }
+    if c.case.as_os_str().is_empty() || c.with.is_some() == c.fine {
+        return fail(format!("verify needs a case and one of -with and -fine\n{USAGE}"));
+    }
+    if c.fine && c.accurate.is_some() {
+        return fail("-accurateCells is ofgpu-vof's mesh; -fine makes its own");
+    }
+    Ok(c)
+}
+
+/// FNV-1a, 64 bits: tells one file from another, no more.
+fn mark(bytes: &[u8]) -> String {
+    format!("{:016x}", bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3)))
+}
+
+fn read(p: &Path) -> Result<Vec<u8>> {
+    std::fs::read(p).map_err(|e| Error(format!("{}: {e}", p.display())))
+}
+fn write(p: &Path, bytes: &[u8]) -> Result<()> {
+    std::fs::write(p, bytes).map_err(|e| Error(format!("{}: {e}", p.display())))
+}
+fn make_dir(p: &Path) -> Result<()> {
+    std::fs::create_dir_all(p).map_err(|e| Error(format!("{}: {e}", p.display())))
+}
+
+/// A program by its contents: neither solver counts its builds.
+fn version(p: &Path) -> Result<String> {
+    let bytes = read(p)?;
+    let when = std::fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+    let day = when.map(|d| format!(", {} UTC", report::day(d.as_secs()))).unwrap_or_default();
+    Ok(format!("{} ({:.1} MB{day})", mark(&bytes), bytes.len() as f64 / 1e6))
+}
+
+/// Runs the command; `true` if the two runs were compared as far as was asked.
+pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<bool> {
+    let cli = parse(args)?;
+    let out = cli.out.clone().unwrap_or_else(|| {
+        let stem = cli.case.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        cli.case.with_file_name(format!("{stem}_verify"))
+    });
+    let bytes = read(&cli.case)?;
+    // A wrong path is told before any waiting.
+    let solver = cli.with.as_deref().map(|p| Ok::<_, Error>((p, version(p)?))).transpose()?;
+    make_dir(&out)?;
+    for old in ["verify.md", "verify.csv"] {
+        let _ = std::fs::remove_file(out.join(old));
+    }
+    let mine = std::env::current_exe().map_err(|e| Error(e.to_string())).and_then(|p| version(&p))?;
+    let mine = format!("ofgpu-ultrafast {}, {mine}", env!("CARGO_PKG_VERSION"));
+
+    let mut case = Case::read(&cli.case);
+    if let (Ok(c), Some(n)) = (&mut case, cli.cells) {
+        if let Err(e) = c.set_cells(n) {
+            case = Err(e);
+        }
+    }
+    let case = match case {
+        Ok(c) => c,
+        Err(e) => {
+            // Nothing to set beside the other solver's figures: it is not run.
+            let text = report::refused(cli.lang, &cli.case, &mine, &e);
+            write(&out.join("verify.md"), text.as_bytes())?;
+            println!("{text}\nreport in {}", out.join("verify.md").display());
+            return Ok(false);
+        }
+    };
+    let until = cli.until.unwrap_or(case.end_time);
+    let run = |cells: [usize; 3], name: &str, title: [&'static str; 2]| -> Result<Side> {
+        let dir = out.join(name);
+        make_dir(&dir)?;
+        let _ = std::fs::remove_file(dir.join("tankHistory.csv"));
+        let clock = Instant::now();
+        let r = plain(&Ask { case: &cli.case, cells, until, max_co: cli.max_co, out: &dir })?;
+        Ok(Side {
+            title, version: mine.clone(), options: format!("-endTime {until} -maxCo {}", cli.max_co), cells,
+            steps: r.steps, wall: r.wall, whole: clock.elapsed().as_secs_f64(),
+            table: Some(Table::read(&dir.join("tankHistory.csv"))?),
+            history: format!("{name}/tankHistory.csv"), trouble: None, reused: false,
+        })
+    };
+    let fast = run(case.cells, "fast", ["빠른 솔버", "fast solver"])?;
+    println!("\nthe fast run is done: {:.2} s of wall time to t = {until} s; its history is {}\n", fast.wall, out.join("fast").join("tankHistory.csv").display());
+
+    let other = match &solver {
+        None => {
+            let finer = |n: usize| (3 * n).div_ceil(2);
+            let [nx, ny, nz] = case.cells;
+            let cells = [finer(nx), finer(ny), if case.two_d() { nz } else { finer(nz) }];
+            run(cells, "fine", ["더 잘게 나눈 격자", "finer cells"])?
+        }
+        Some((path, version)) => {
+            // Past a spill there is nothing to compare, and its time is dear.
+            let spill = fast.table.as_ref().filter(|_| report::is_open(&case)).and_then(|t| t.spills(case.rho[0]));
+            if let Some(t) = spill {
+                println!("liquid leaves the tank at t = {t} s: the accurate run goes no further");
+            }
+            accurate(&cli, &bytes, path, version, spill.map_or(until, |t| t.min(until)), &out)?
+        }
+    };
+
+    let compared = match (&fast.table, &other.table) {
+        (Some(a), Some(b)) => Some(compare(a, b, until, case.rho[0], report::is_open(&case), case.two_d())?),
+        _ => None,
+    };
+    // What the report asks of the case beyond what this solver keeps of it.
+    let vof = parse_case(&bytes)?["vof"].take();
+    let r = Report {
+        lang: cli.lang, file: cli.case.clone(), case, until, fine: cli.fine, fast, other, compared,
+        tension: vof["sigma"].as_f64().is_some_and(|s| s != 0.0),
+    };
+    let text = r.markdown();
+    write(&out.join("verify.md"), text.as_bytes())?;
+    write(&out.join("verify.csv"), r.csv().as_bytes())?;
+    println!("\n{text}");
+    println!("report in {} and {}", out.join("verify.md").display(), out.join("verify.csv").display());
+    Ok(r.whole())
+}
+
+fn parse_case(bytes: &[u8]) -> Result<Value> {
+    serde_json::from_str(&strip_jsonc(&String::from_utf8_lossy(bytes))).map_err(|e| Error(format!("the case is not JSONC: {e}")))
+}
+
+/// The case as `ofgpu-vof` is to read it: the same bytes, unless its mesh is
+/// another, it names a motion table beside itself, it states `renewal`, which
+/// is this solver's own key and would be refused there, or a wall states no `T`
+/// where heat is solved: `ofgpu-vof` would hold it at its starting temperature,
+/// and is told the insulated wall that this solver takes it for.
+fn copy_for(cli: &Cli, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut v = parse_case(bytes)?;
+    let mut table = Vec::new();
+    let mut same = true;
+    if let Some(n) = cli.accurate {
+        v["mesh"]["cells"] = json!(n);
+        same = false;
+    }
+    if let Some(name) = v["vof"]["motion"]["table"].as_str() {
+        let p = cli.case.parent().unwrap_or(Path::new("")).join(name);
+        table = read(&p)?;
+        v["vof"]["motion"]["table"] = json!(std::path::absolute(&p).map_err(|e| Error(e.to_string()))?);
+        same = false;
+    }
+    if v["vof"]["phaseChange"].as_object_mut().is_some_and(|p| p.remove("renewal").is_some()) {
+        same = false;
+    }
+    if v["vof"]["phaseChange"].is_object() {
+        // A side has the first rule that matches it, so one that opens never
+        // has a wall's rule, whatever that rule's pattern covers.
+        for r in v["patches"].as_array_mut().into_iter().flatten().filter_map(Value::as_object_mut) {
+            if r.get("kind").is_some_and(|k| k == "wall") && !r.contains_key("T") {
+                r.insert("T".into(), json!({ "type": "zeroGradient" }));
+                same = false;
+            }
+        }
+    }
+    let text = if same { bytes.to_vec() } else { serde_json::to_vec_pretty(&v).map_err(|e| Error(e.to_string()))? };
+    Ok((text, table))
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+extern "C" fn on_interrupt(_: i32) {
+    STOP.store(true, Ordering::SeqCst);
+}
+extern "C" {
+    // The C library's, on Windows and elsewhere.
+    fn signal(which: i32, handler: usize) -> usize;
+}
+const SIGINT: i32 = 2;
+
+/// Runs `ofgpu-vof` on the case, or takes over a finished run of the same case
+/// by the same program from the same folder.
+fn accurate(cli: &Cli, bytes: &[u8], solver: &Path, version: &str, until: f64, out: &Path) -> Result<Side> {
+    let dir = out.join("accurate");
+    make_dir(&dir)?;
+    let (text, table) = copy_for(cli, bytes)?;
+    let cells: [usize; 3] = serde_json::from_value(parse_case(&text)?["mesh"]["cells"].clone()).map_err(|e| Error(format!("mesh.cells: {e}")))?;
+    let (file, record) = (dir.join("case.jsonc"), dir.join("run.json"));
+    // Where ofgpu-vof writes for a file of that name.
+    let history = dir.join("case_jsonc").join("tankHistory.csv");
+    let key = json!({ "solver": version, "case": mark(bytes), "copy": mark(&text), "motionTable": mark(&table) });
+    let mut side = Side {
+        title: ["정확한 솔버", "accurate solver"], version: format!("ofgpu-vof {version}"),
+        options: format!("-endTime {until} -tankHistory"), cells, steps: 0, wall: 0.0, whole: 0.0, table: None,
+        history: "accurate/case_jsonc/tankHistory.csv".into(), trouble: None, reused: false,
+    };
+
+    if let Ok(old) = std::fs::read(&record).map_err(|_| ()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ())) {
+        let to = old["until"].as_f64().unwrap_or(0.0);
+        let why = if let Some(k) = ["solver", "case", "copy", "motionTable"].iter().find(|k| old["key"][**k] != key[**k]) {
+            format!("its {k} is another")
+        } else if to < until {
+            format!("it goes to {to} s alone")
+        } else if std::fs::read(&history).map(|b| mark(&b)).ok().as_deref() != old["history"].as_str() {
+            "its history is not the file it wrote".into()
+        } else {
+            println!("the accurate run in {} is of the same case by the same program: used again", dir.display());
+            side.steps = old["steps"].as_i64().unwrap_or(0);
+            side.wall = old["wall"].as_f64().unwrap_or(0.0);
+            side.whole = old["whole"].as_f64().unwrap_or(0.0);
+            side.options = format!("-endTime {to} -tankHistory");
+            side.version = old["version"].as_str().unwrap_or(&side.version).to_string();
+            side.table = Some(Table::read(&history)?);
+            side.reused = true;
+            return Ok(side);
+        };
+        println!("the accurate run in {} is not used: {why}", dir.display());
+    }
+    for old in [&record, &history] {
+        let _ = std::fs::remove_file(old);
+    }
+    write(&file, &text)?;
+
+    let mut child = Command::new(std::path::absolute(solver).map_err(|e| Error(e.to_string()))?)
+        .arg(&file)
+        .args(["-endTime", &until.to_string(), "-tankHistory", "-reportEvery", "10"])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| Error(format!("{}: {e}", solver.display())))?;
+    STOP.store(false, Ordering::SeqCst);
+    // SAFETY: the handler only stores to an atomic.
+    unsafe { signal(SIGINT, on_interrupt as extern "C" fn(i32) as usize) };
+    let clock = Instant::now();
+    let (send, lines) = channel::<String>();
+    let from = child.stdout.take().expect("piped");
+    std::thread::spawn(move || {
+        for l in BufReader::new(from).split(b'\n').map_while(|l| l.ok()) {
+            if send.send(String::from_utf8_lossy(&l).trim_end().to_string()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut from = child.stderr.take().expect("piped");
+    let complaints = std::thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = from.read_to_end(&mut b);
+        String::from_utf8_lossy(&b).into_owned()
+    });
+    println!("ofgpu-vof {version} on {} x {} x {} cells to t = {until} s", cells[0], cells[1], cells[2]);
+    let mut log = std::io::BufWriter::new(std::fs::File::create(dir.join("log.txt")).map_err(|e| Error(e.to_string()))?);
+    let (mut progress, mut banner) = (Progress::new(until), None);
+    loop {
+        match lines.recv_timeout(Duration::from_millis(200)) {
+            Ok(l) => {
+                let _ = writeln!(log, "{l}");
+                if banner.is_none() && l.starts_with("ofgpu vof |") {
+                    banner = Some(l);
+                } else if let Some(said) = progress.line(&l, clock.elapsed().as_secs_f64()) {
+                    println!("{said}");
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if STOP.load(Ordering::SeqCst) {
+            let _ = child.kill();
+        }
+    }
+    let status = child.wait().map_err(|e| Error(e.to_string()))?;
+    // SAFETY: 0 is the default action, SIG_DFL.
+    unsafe { signal(SIGINT, 0) };
+    side.whole = clock.elapsed().as_secs_f64();
+    let complaints = complaints.join().unwrap_or_default();
+    let _ = write!(log, "{complaints}").and_then(|()| log.flush());
+
+    side.steps = progress.steps;
+    side.wall = progress.solved.unwrap_or(side.whole);
+    side.trouble = if STOP.load(Ordering::SeqCst) {
+        Some(report::Trouble::Stopped)
+    } else if !status.success() {
+        let said = complaints.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+        Some(report::Trouble::Died { code: status.code(), said })
+    } else if banner.is_none() {
+        Some(report::Trouble::Stranger)
+    } else {
+        None
+    };
+    if let Some(b) = &banner {
+        // "ofgpu vof | <card> | <memory> | precision double"
+        side.version += &format!(", {}", b.rsplit('|').next().unwrap_or("").trim());
+    }
+    match Table::read(&history) {
+        Ok(t) => side.table = Some(t),
+        Err(e) if side.trouble.is_none() => side.trouble = Some(report::Trouble::NoHistory(e.0)),
+        Err(_) => {}
+    }
+    let sound = side.trouble.is_none() && side.table.as_ref().is_some_and(|t| t.damage.is_none() && t.end() >= until * (1.0 - 1e-6));
+    if sound {
+        let done = json!({
+            "key": key, "until": until, "steps": side.steps, "wall": side.wall, "whole": side.whole, "version": side.version,
+            "history": mark(&read(&history)?),
+        });
+        write(&record, done.to_string().as_bytes())?;
+    }
+    Ok(side)
+}
+
+/// `ofgpu-vof`'s lines, as progress.
+struct Progress {
+    until: f64,
+    steps: i64,
+    /// Wall time, step and the case's time of the first and the last line.
+    seen: Vec<(f64, i64, f64)>,
+    told: f64,
+    solved: Option<f64>,
+}
+
+impl Progress {
+    fn new(until: f64) -> Self {
+        Self { until, steps: 0, seen: Vec::new(), told: 0.0, solved: None }
+    }
+
+    /// What to print for this line, if it is time to print something.
+    fn line(&mut self, l: &str, now: f64) -> Option<String> {
+        let words: Vec<&str> = l.split_whitespace().collect();
+        let after = |w: &str| words.iter().position(|x| *x == w).and_then(|i| words.get(i + 1)).and_then(|w| w.parse::<f64>().ok());
+        if words.first() != Some(&"step") {
+            // "812 steps to t = 1 in 24.31 s (33.4 steps/s)"
+            if words.get(1) == Some(&"steps") {
+                self.solved = after("in");
+                self.steps = words[0].parse().unwrap_or(self.steps);
+            }
+            return None;
+        }
+        let (step, t, dt) = (words.get(1)?.parse::<i64>().ok()?, after("=")?, after("dt")?);
+        self.steps = step;
+        self.seen.push((now, step, t));
+        // The pace of the later half of what was seen, at the step of now: the
+        // first steps are short, and the longer ones cost more.
+        let (then, s0, _) = self.seen[self.seen.len() / 2];
+        if step <= s0 || now <= then || dt <= 0.0 {
+            return None;
+        }
+        let left = (self.until - t) / dt * (now - then) / (step - s0) as f64;
+        if self.told == 0.0 {
+            if step < 20 || now < 1.0 {
+                return None;
+            }
+            self.told = now;
+            return Some(format!(
+                "from its first {step} steps the accurate run will take about {} of wall time; Ctrl-C stops it and reports what there is",
+                clock(now + left)
+            ));
+        }
+        if now - self.told < (now / 10.0).clamp(5.0, 60.0) {
+            return None;
+        }
+        self.told = now;
+        Some(format!("  accurate run: {:5.1} %  t {t:.4} of {} s, step {step}, {} gone, about {} left", 100.0 * t / self.until, self.until, clock(now), clock(left)))
+    }
+}
+
+fn clock(s: f64) -> String {
+    match s {
+        s if s < 90.0 => format!("{s:.0} s"),
+        s if s < 5400.0 => format!("{:.0} min", s / 60.0),
+        s => format!("{:.1} h", s / 3600.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_reads_the_solvers_lines() {
+        let mut p = Progress::new(1.0);
+        let step = |n: i64, t: f64| format!("step {n:>5}  t = {t:>10}  dt      0.004  alphaCo 0.02  x1 sub  p_rgh 1e-9 -> 1e-9 in 3 iters");
+        assert_eq!(p.line(&step(1, 0.001), 0.1), None);
+        assert_eq!(p.line(&step(10, 0.036), 0.9), None);
+        // 10 steps in 0.9 s, 231 of them to go after 1.8 s
+        let said = p.line(&step(20, 0.076), 1.8).unwrap();
+        assert!(said.contains("about 23 s"), "{said}");
+        assert_eq!(p.line(&step(30, 0.116), 2.7), None);
+        assert!(p.line(&step(125, 0.5), 11.25).unwrap().contains(" 50.0 %"));
+        assert_eq!(p.line("250 steps to t = 1 in 22.10 s (11.3 steps/s)", 23.0), None);
+        assert_eq!((p.steps, p.solved), (250, Some(22.1)));
+    }
+
+    #[test]
+    fn the_copy_is_the_same_bytes_unless_it_must_not_be() {
+        let mut cli = parse(&["-with", "x", "a/case.jsonc"].map(String::from)).unwrap();
+        let text = br#"{ "mesh": { "cells": [4, 4, 1] }, /* a remark */ "vof": {} }"#;
+        assert_eq!(copy_for(&cli, text).unwrap().0, text);
+        // The keys of ofgpu-vof's own go on, this solver's alone does not.
+        let heat = br#"{ "vof": { "phaseChange": { "layer": "age", "initialAge": 5, "renewal": "none" } } }"#;
+        let copy = parse_case(&copy_for(&cli, heat).unwrap().0).unwrap();
+        assert_eq!(copy["vof"]["phaseChange"], json!({ "layer": "age", "initialAge": 5 }));
+        cli.accurate = Some([8, 8, 1]);
+        assert_eq!(parse_case(&copy_for(&cli, text).unwrap().0).unwrap()["mesh"]["cells"], json!([8, 8, 1]));
+    }
+}

@@ -80,6 +80,9 @@ pub struct Case {
     pub alpha: f64,
     pub regions: Vec<Region>,
     pub heat: Option<Heat>,
+    /// Walls of a case with phase change whose rule states no `T`: insulated
+    /// here, held at their starting temperature by `ofgpu-vof`.
+    pub silent: Vec<String>,
     pub end_time: f64,
     pub notes: Vec<String>,
 }
@@ -255,7 +258,7 @@ impl Case {
         let change = read_change(&vof)?;
         let hot = change.is_some();
         let start: Option<f64> = if hot { init.get("T")? } else { None };
-        let (sides, walls) = read_sides(&top, &mesh, start)?;
+        let (sides, walls, silent) = read_sides(&top, &mesh, start)?;
         let (mut cp, mut kappa) = ([0.0; 2], [0.0; 2]);
 
         let phases = vof.map.get("phases").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
@@ -334,6 +337,13 @@ impl Case {
                      pressure and its vapour drawn off (the largest speed this leaves out is printed at the end)"
                         .to_string(),
                 );
+                if !silent.is_empty() {
+                    notes.push(format!(
+                        "no T is stated on the wall(s) {}: insulated here, but ofgpu-vof holds such a wall at the temperature it starts \
+                         with; state \"T\": {{ \"type\": \"zeroGradient\" }}, or what the wall is",
+                        silent.join(", ")
+                    ));
+                }
                 Some(Heat { cp, kappa, t_sat, latent, initial_age, renewal, start, sides: walls })
             }
         };
@@ -356,7 +366,7 @@ impl Case {
         }
         Ok(Self {
             name: top.need("name")?,
-            cells, min, max, sides, gravity, phases: names, rho, mu, motion, velocity, alpha, regions, heat, end_time, notes,
+            cells, min, max, sides, gravity, phases: names, rho, mu, motion, velocity, alpha, regions, heat, silent, end_time, notes,
         })
     }
 
@@ -558,13 +568,15 @@ fn check_box(min: [f64; 3], max: [f64; 3], cells: [usize; 3]) -> Result<()> {
 /// pattern matches the whole name, in the file's order.
 ///
 /// `start` is `initial.T` of a case with phase change, and `T` is read then.
-fn read_sides(top: &Block, mesh: &Block, start: Option<f64>) -> Result<([Side; 6], [Thermal; 6])> {
+/// Last come the names of the walls without one.
+fn read_sides(top: &Block, mesh: &Block, start: Option<f64>) -> Result<([Side; 6], [Thermal; 6], Vec<String>)> {
     let names = mesh.block("boundaries")?;
     let keys = ["xmin", "xmax", "ymin", "ymax", "zmin", "zmax"];
     names.only(&keys, &[])?;
     let rules = top.map.get("patches").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
     let mut sides = [Side::Wall; 6];
     let mut walls = [Thermal::Insulated; 6];
+    let mut silent = Vec::new();
     for (s, key) in keys.iter().enumerate() {
         let name: String = names.need(key)?;
         let mut found = None;
@@ -596,6 +608,9 @@ fn read_sides(top: &Block, mesh: &Block, start: Option<f64>) -> Result<([Side; 6
         };
         if let Some(t) = start {
             walls[s] = read_thermal(&r, sides[s], t)?;
+            if sides[s] == Side::Wall && !r.map.contains_key("T") {
+                silent.push(name);
+            }
         }
     }
     let empty: Vec<usize> = (0..6).filter(|s| sides[*s] == Side::Empty).collect();
@@ -603,5 +618,5 @@ fn read_sides(top: &Block, mesh: &Block, start: Option<f64>) -> Result<([Side; 6
     if !(empty.is_empty() || empty == [4, 5] && nz[2] == 1) {
         return fail("patches: \"empty\" is for both z sides of a mesh one cell deep");
     }
-    Ok((sides, walls))
+    Ok((sides, walls, silent))
 }

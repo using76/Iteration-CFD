@@ -931,6 +931,73 @@ error: solution diverged (NaN/Inf)
 Normal on a cut-cell mesh — cut cells make large non-orthogonality. If
 convergence suffers, raise the non-orthogonal corrector count in `fvSolution`.
 
+### Analysing with the fast solver, verifying with the accurate one
+
+For a box-shaped tank in motion, scan the conditions with `ofgpu-ultrafast` (`ultrafast-mode/`) and check the ones you pick with `ofgpu-vof`. Both read the same case file.
+
+```
+cd ultrafast-mode
+cargo build --release
+target/release/ofgpu-ultrafast ../cases/sloshingTank.jsonc                                       # 1. analyse
+target/release/ofgpu-ultrafast verify ../cases/sloshingTank.jsonc -fine -lang en                 # 2. mesh check
+target/release/ofgpu-ultrafast verify ../cases/sloshingTank.jsonc -with <ofgpu-vof> -lang en     # 3. verify
+```
+
+Step 3 shows the fast result first, tells how long `ofgpu-vof` will take, and writes `verify.md` and `verify.csv`: for each quantity, "agrees within x %" or "parts from t = ... on". Ctrl-C stops `ofgpu-vof` and reports what was compared until then. Step 2 is not a verification: it shows only how far the answer depends on the cells.
+
+**Speed** (RTX 5070 Ti, time spent solving; `ofgpu-vof` works in double precision with other schemes and steps)
+
+| problem | cells | fast solver | `ofgpu-vof` |
+|---|---|---|---|
+| collapsing water column, 0.3 s | 400,000 | 0.12 s | 119 s |
+| `sloshingTank`, 3 s | 2,000 | 0.11 s | 41 s |
+| 1.2 m tank of liquid nitrogen, no evaporation, 8 s | 6,000 | 0.23 s | 128 s |
+
+The last two were timed while another program used the card.
+
+**Accuracy: motion**
+
+| compared | result |
+|---|---|
+| `sloshingTank`, 3 s, path of the centroid, with `ofgpu-vof` | within 0.53 % |
+| the 1.2 m nitrogen tank (4 degrees of roll, 30 mm of sway) until it spills at 2.1 s | within 0.85 % |
+| the same tank closed, 8 s | parts at 3.4 s, up to 23 %; the fast solver on finer cells parts from itself at 3.8 s |
+
+Once a surface breaks the motion is chaotic, and neither solver repeats the value of a moment.
+
+**Accuracy: evaporation**
+
+| compared | bar | result |
+|---|---|---|
+| surface at rest, cells of 5 to 50 mm, with theory | 2 % | 0.10 % |
+| waves of 5 and 20 mm that do not break, 20 periods, 25 to 100 cells, with the exact solution (W3) | 5 % | at most 2.5 % too little |
+| nitrogen tank whose surface breaks, mass over that at rest, 24, 48, 96, 144 cells (K1) | neighbours 25 %, all 40 % | 19.1, 20.5, 22.2, 23.9; neighbours 9 %, all 25 % |
+| liquid hydrogen in chaotic motion; measured k 2.1e-3 and 3.5e-3 m/s (X1) | 1.5e-3 to 5e-3 | 3.1, 3.2, 3.1e-3 |
+| liquid oxygen shaken by 3 mm; measured k 1.4e-3 m/s (X2) | 0.7e-3 to 2.8e-3 | 1.0, 1.1, 1.2e-4, **MISSED** |
+| liquid nitrogen, waves that do not break; measured k 0.8e-4 to 1.7e-4 m/s (X3) | at most 3.4e-4 | 0.8, 0.8, 0.8e-4 |
+| heat the layer lacks over heat conducted, largest on the way (X1, X2, K1 with `"none"`) | 1.10 | 1.11 to 1.17, **MISSED**; met at the end |
+
+X2 is missed because a surface that breaks weakly is taken not to break: there the mass can be more than ten times too low. The experiments X1 to X3 condensed vapour in spheres and cylinders; the runs are boxes. k is the speed at which heat passes the surface.
+
+**When the evaporated mass is not judged**
+
+- The surface broke. The law for a breaking surface (`renewal`) is in the fast solver alone, so the difference is one of models. The motion is still judged.
+- `ofgpu-vof` finds the surface's thermal layer by its cells alone and fewer than four fit in it. In liquid nitrogen the layer is about 0.5 mm after 1 s. On cells of a tank's size `ofgpu-vof`'s mass is far off even at rest, so it is no measure of the fast solver.
+
+With four cells or more in the layer `ofgpu-vof`'s mass is right: in a film of nitrogen at rest between insulated walls it gave 1.00 of the exact solution with five cells and 1.01 with eleven.
+
+**State `T` on every wall.** The fast solver takes a wall without it as insulated and `ofgpu-vof` holds it at its starting temperature, so one file is two problems. `verify` tells `ofgpu-vof` that such walls are insulated and names them in the report; a plain `ofgpu-vof` run does not.
+
+**What must not be quoted**
+
+- A boil-off rate (BOR) from the fast solver, the `borPerDay` column included.
+- Agreement of the two solvers as agreement with an experiment. Both leave out turbulence and hold the pressure and the saturation temperature constant, and can be wrong together. The report lists all they share.
+- The table of `-fine` as a verification.
+- Pressures at the moment a wave hits a wall.
+- The value of any one moment after the surface has broken.
+
+Equations and tests: `ultrafast-mode/THEORY.md`, sections 9 and 11.
+
 ---
 
 ## 8. Looking at results

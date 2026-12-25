@@ -482,7 +482,8 @@ sweeps it adds no heat. The result stays between the values that met in the
 cell; without that bound a cell nearly emptied divides rounding by nothing.
 Conduction inside a phase is explicit, in the same sweeps, over the smaller of
 the two cells' shares. Its limit on the step is `0.25/(kappa sum_d 1/h_d^2)`.
-Walls: no flux, a held temperature over half a cell, or a flux.
+Walls: no flux, a held temperature over half a cell, or a flux. A wall whose rule states
+no `T` has no flux; `ofgpu-vof` holds it at the temperature it starts with (11.2).
 
 ### 9.2 The law of the layer
 
@@ -903,5 +904,122 @@ settle; an experiment to set `r0` by, between X1 and X2.
   and `-noGraph` runs are. The flow alone is exact both ways (V6). The likely cause,
   not tested apart, is the age: the place it is brought from (9.4) is rounded, and that rounding
   is not its own mirror image. Older than `"breaking"`, but not looked for before.
+- On cells finer than about a quarter of the surface's thermal layer the law of 9.2
+  gives too much: nitrogen at rest for 1 s, layer 0.53 mm, evaporates 0.997, 0.996,
+  1.052, 1.043 and 1.028 of a half space's on cells of 0.4, 0.2, 0.1, 0.05 and 0.025 mm.
+  The excess comes once the layer has grown over some four cells. The meshes this
+  program is for are 10 to 100 times coarser.
 - Boxes only: no baffles, pumps, curved walls.
 - One GPU.
+
+## 11. Verification against `ofgpu-vof`
+
+`ofgpu-ultrafast verify` runs this solver, then `ofgpu-vof` on the same case in a
+process of its own, and compares the two `tankHistory.csv`. Neither run is changed by
+it. With `-fine` the second run is this solver's own on cells of 1/1.5 the size: a mesh
+check, no verification.
+
+### 11.1 The figures
+
+`T` is the shorter of the time asked for and what both histories cover. In a tank with
+an open side it ends when more than 1e-3 of the liquid, what evaporated not counted,
+has left either run: from then on the two solve different problems. Both histories are
+read, straight between their rows, at 4001 equal times. With `a` this solver's and `b`
+the other's value, the difference is `|a - b|/S`:
+
+| quantity | figure in the table | `S` |
+|---|---|---|
+| centroid's path | largest distance from its start | the same of `b` |
+| along each axis | largest excursion | the same of `b` |
+| volume | at `T` | `b`'s at the start |
+| interface's area | mean | the same of `b` |
+| evaporated mass | at `T` | the same of `b` |
+| rate of evaporation | mean | the same of `b` |
+
+The rate is compared as means over 20 equal parts of the time, for one step's is
+noise. RMS and largest are over the times; two runs part when the difference first
+passes 5 %. An axis along which the centroid moves less than 1 % of its path is
+shown against the path and not judged.
+
+### 11.2 What is not judged
+
+A verdict is withheld from everything where the second run stopped, died or did not name
+itself `ofgpu-vof`, a history is damaged or short, the starts differ by over 1 % of the
+excursion or 1e-3 of the volume, or the tanks were not moved alike. A column that one
+history alone has is "not compared", never a zero: `energyLoss`, `breakingLoss` and
+`renewalVelocity` always.
+
+The evaporated mass and its rate are not judged in two cases more:
+
+- **The surface broke** in the fast run (`breakingLoss` above 0 by `T`) with
+  `"breaking"` on. That law (9.4) is in this solver alone, so the difference is one of
+  models. The motion is judged.
+- **The accurate run does not resolve the layer.** Without a law for the layer
+  `ofgpu-vof` finds the heat by its cells. For a column of nitrogen at rest it then gives,
+  of a half space's mass (rust/SPEC-LIT.md 20.16; the layer is `sqrt(pi a t)`, 0.86 mm there):
+
+| cell, mm | 1 | 0.5 | 0.25 | 0.125 |
+|---|---|---|---|---|
+| cells in the layer | 0.86 | 1.7 | 3.4 | 6.9 |
+| mass | 0.70 | 0.93 | 0.99 | 1.01 |
+
+  One cell in the layer still loses 30 %, so four are asked for, by the smallest cell and
+  the layer's thickness at `T`, `initialAge` counted. A run whose history has
+  `meanLayerAge` has a law and is judged on any mesh.
+
+With four cells or more the mass is right. A film of nitrogen 6 mm deep and 1.6 mm wide
+at rest for 1 s, insulated walls, 0.53 mm of layer, against a half space:
+
+| cells across x up | 4 x 60 | 4 x 120 | 4 x 240 | 1 x 120 | 16 x 120 |
+|---|---|---|---|---|---|
+| cells in the layer | 2.6 | 5.3 | 11 | 5.3 | 5.3 |
+| `ofgpu-vof` | 0.98 | 1.00 | 1.01 | 1.00 | 1.00 |
+
+This solver gives 0.996 on 4 x 60. While the layer is still young no mesh holds four cells in it,
+so on 5.3 cells the two are at one time 6.4 % of the end's mass apart, from 5 ms on past 5 %, and
+the verdict is that they part, though the masses at the end differ by 0.5 %; on 11 they agree within 3.4 %.
+
+**A wall without `T`.** Here it is insulated. `ofgpu-vof` makes it a wall function, which in
+a laminar run holds the wall at the temperature it starts with, so that heat comes in as
+the liquid cools: one file, two problems. In the copy that `ofgpu-vof` gets, every `wall` rule
+without `T` therefore has `"T": { "type": "zeroGradient" }`, which is what this solver solved,
+and the report names the walls. A side takes the first rule that matches its name, so
+one that is open is not touched by a wall's rule whose pattern covers it as well.
+
+### 11.3 What both assume
+
+On these, agreement says nothing. The report's list is `Report::shared` in
+`src/report.rs`, the only one: a rigid tank that moves as stated; an incompressible gas;
+friction as far as the cells resolve it; no turbulence model; and with phase change
+constant pressure, one saturation temperature at the surface, constant properties, and
+nothing for the weak turbulence under waves that hold. Where both take the layer from its law,
+that too.
+
+### 11.4 Reusing a run
+
+A finished accurate run is used again if `ofgpu-vof`'s file, the case's bytes, the copy
+it was given, the motion table and the history it wrote all have the same hash, and it
+went as far as is asked. A run that died or was stopped is not kept. The copy differs
+from the case by `-accurateCells`, by the full path of a motion table, by the `T` of
+walls that state none (11.2), and by `renewal`, which `ofgpu-vof` does not know and would refuse.
+
+### 11.5 Measured
+
+2026-12-25, RTX 5070 Ti, another program on the card part of the time; the same mesh for both.
+
+| case | this solver, s | `ofgpu-vof`, s | largest difference of the centroid's path |
+|---|---|---|---|
+| `sloshingTank`, 1 s, 50 x 40 | 0.011 | 3.1 | 0.22 %; its height, 0.2 mm, 5.9 % |
+| `sloshingTank`, 3 s | 0.11 | 41 | 0.53 % |
+| K1's nitrogen tank, no phase change, 8 s, 24 x 16 x 16 | 0.23 | 128 | parts at 3.4 s, up to 23 % |
+| K1's tank open at the top, with phase change, until it spills at 2.1 s | 0.22 (to 8 s) | 16 | 0.85 %; mass not judged: 50 mm cells |
+| the same, 2.4 m tall, until 4.7 s | 0.16 | 106 | parts at 3.9 s, up to 9.4 %; mass not judged: it breaks at 3.9 s |
+
+After a surface breaks the motion is chaotic, and two runs part whichever is better: `-fine` on
+K1's tank without phase change parts as well, at 3.8 s.
+
+Gates, `tests/verify.rs`: V1, every figure of a report again from the two files by a script that
+follows 11.1 alone, within 1e-6. V3, a centroid shifted by 3 %, histories cut in three ways, another version,
+a solver that exits with 1 at once and half way, another program, another motion: none
+passes as agreement. The mass against a run without a law, with one, on thin cells, and after the
+surface broke. Walls without `T`, as the other program was given them. V4, a plain run writes the same bytes as before `verify` was added.

@@ -5,7 +5,7 @@
 // See LICENSE at the repository root.
 // Provenance: see PROVENANCE.md. No GPL-licensed source was consulted.
 
-//! `ofgpu-ultrafast <case.jsonc> [options]`
+//! `ofgpu-ultrafast <case.jsonc> [options]`, and `ofgpu-ultrafast verify`.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,9 +15,11 @@ use ofgpu_ultrafast::case::{Case, Side, Thermal};
 use ofgpu_ultrafast::history::{columns, heat_columns, HeatRow, History};
 use ofgpu_ultrafast::output::Writer;
 use ofgpu_ultrafast::solver::{Options, Solver};
+use ofgpu_ultrafast::verify::{self, Ask, Ran};
 use ofgpu_ultrafast::{fail, Error, Result};
 
 const USAGE: &str = "usage: ofgpu-ultrafast <case.jsonc> [options]
+       ofgpu-ultrafast verify <case.jsonc> ...   (what it takes: ofgpu-ultrafast verify)
   -cells nx ny nz   another mesh for the same box
   -coarsen N        1/N of the case's cells along each axis
   -maxCo C          largest Courant number of a flow step (default 2)
@@ -128,8 +130,7 @@ fn describe(case: &Case) {
     }
 }
 
-fn run(args: &[String]) -> Result<()> {
-    let cli = parse(args)?;
+fn run(cli: &Cli) -> Result<Ran> {
     let mut case = Case::read(&cli.case)?;
     if let Some(c) = cli.cells {
         case.set_cells(c)?;
@@ -145,7 +146,7 @@ fn run(args: &[String]) -> Result<()> {
     describe(&case);
     if cli.check {
         println!("the case can be run");
-        return Ok(());
+        return Ok(Ran::default());
     }
     let out = cli.out.clone().unwrap_or_else(|| {
         let stem = cli.case.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -272,12 +273,28 @@ fn run(args: &[String]) -> Result<()> {
     if t.launches > 0 {
         println!("{} launches", t.launches);
     }
-    Ok(())
+    Ok(Ran { steps: t.steps, wall })
+}
+
+/// The plain run that `verify` compares: what the command line alone would do.
+fn plain(q: &Ask) -> Result<Ran> {
+    let o = Options { max_co: q.max_co, ..Options::default() };
+    let (case, out) = (q.case.to_path_buf(), Some(q.out.to_path_buf()));
+    run(&Cli { case, cells: Some(q.cells), coarsen: 1, end: Some(q.until), out, write: None, no_write: false, every: 100, check: false, o })
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    match run(&args) {
+    let done = if args.first().is_some_and(|a| a == "verify") {
+        match verify::command(&args[1..], &plain) {
+            Ok(true) => Ok(()),
+            Ok(false) => fail("the comparison is not whole; the report says why"),
+            Err(e) => Err(e),
+        }
+    } else {
+        parse(&args).and_then(|cli| run(&cli)).map(drop)
+    };
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("ofgpu-ultrafast: {e}");

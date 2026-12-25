@@ -10,6 +10,7 @@
 
 pub mod abi;
 pub mod case;
+pub mod compare;
 pub mod gpu;
 pub mod history;
 pub mod motion;
@@ -18,7 +19,9 @@ pub mod program;
 // House code, kept as it is in rust/.
 #[allow(clippy::if_same_then_else)]
 pub mod regex;
+pub mod report;
 pub mod solver;
+pub mod verify;
 
 /// One line for the user; nothing here is recovered from by its kind.
 #[derive(Debug, Clone, PartialEq)]
