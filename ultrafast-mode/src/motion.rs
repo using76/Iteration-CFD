@@ -15,6 +15,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::abi::MAX_HARMONICS;
+use crate::sea::{JsonSea, Sea, Site};
 use crate::{fail, Error, Result};
 
 pub const DOF_NAMES: [&str; 6] =
@@ -29,6 +30,7 @@ pub struct JsonMotion {
     pub translation: Option<JsonAxes>,
     pub rotation: Option<JsonAxes>,
     pub table: Option<String>,
+    pub spectrum: Option<JsonSea>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -64,11 +66,13 @@ pub enum Path6 {
 pub struct TankMotion {
     pub centre: [f64; 3],
     pub path: Path6,
+    /// The sea that the table was made of.
+    pub sea: Option<Sea>,
 }
 
 impl JsonMotion {
-    /// Check and lower the block; `dir` holds the table it may name.
-    pub fn lower(&self, dir: &Path) -> Result<TankMotion> {
+    /// Check and lower the block; `dir` holds the table or the ship it may name.
+    pub fn lower(&self, dir: &Path, site: &Site) -> Result<TankMotion> {
         let at = "vof.motion";
         let ramp = self.ramp_time.unwrap_or(0.0);
         if !(ramp.is_finite() && ramp >= 0.0) {
@@ -80,13 +84,23 @@ impl JsonMotion {
         let centre = |why: &str| {
             self.centre.ok_or_else(|| Error(format!("{at}.centre is missing: {why} needs the point the tank turns about")))
         };
+        if let Some(s) = &self.spectrum {
+            if self.translation.is_some() || self.rotation.is_some() || self.table.is_some() {
+                return fail(format!("{at}.spectrum beside harmonics or a table: a motion is one of the three"));
+            }
+            let mut sea = s.lower(dir, self.ramp_time, site)?;
+            let path = read_table(&sea.table(), "vof.motion.spectrum")?;
+            let centre = centre("a ship")?;
+            sea.largest = largest(&path, centre, site.middle, sea.duration);
+            return Ok(TankMotion { centre, path, sea: Some(sea) });
+        }
         if let Some(name) = &self.table {
             if self.translation.is_some() || self.rotation.is_some() || self.ramp_time.is_some() {
                 return fail(format!("{at}.table beside harmonics or rampTime: a motion is a table or a sum of harmonics, not both"));
             }
             let p = dir.join(name);
             let text = std::fs::read_to_string(&p).map_err(|e| Error(format!("{}: {e}", p.display())))?;
-            return Ok(TankMotion { centre: centre("a table")?, path: read_table(&text, &p.display().to_string())? });
+            return Ok(TankMotion { centre: centre("a table")?, path: read_table(&text, &p.display().to_string())?, sea: None });
         }
         let mut dofs: [Vec<Harmonic>; 6] = Default::default();
         for (k, name, axes) in [(0, "translation", &self.translation), (3, "rotation", &self.rotation)] {
@@ -113,7 +127,7 @@ impl JsonMotion {
         }
         let turns = dofs[3..].iter().any(|d| !d.is_empty());
         let centre = if turns { centre("a rotation")? } else { self.centre.unwrap_or_default() };
-        Ok(TankMotion { centre, path: Path6::Harmonics { ramp, dofs } })
+        Ok(TankMotion { centre, path: Path6::Harmonics { ramp, dofs }, sea: None })
     }
 }
 
@@ -135,6 +149,14 @@ impl TankMotion {
     }
 
     pub fn check_end(&self, end: f64) -> Result<()> {
+        if let Some(s) = &self.sea {
+            if end > s.duration {
+                return fail(format!(
+                    "vof.motion.spectrum: the sea is made for {} s and the run goes to {end} s; state vof.motion.spectrum.duration, or a longer run.endTime",
+                    s.duration
+                ));
+            }
+        }
         if let Path6::Table { name, t, .. } = &self.path {
             let (first, last) = (t[0], t[t.len() - 1]);
             if first > 0.0 || end > last {
@@ -148,10 +170,42 @@ impl TankMotion {
         let moving: Vec<&str> = (0..6).filter(|i| self.moves(*i)).map(|i| DOF_NAMES[i]).collect();
         let how = match &self.path {
             Path6::Harmonics { ramp, .. } => format!("harmonics, rampTime {ramp} s"),
+            Path6::Table { t, .. } if self.sea.is_some() => format!("a sea, natural cubic splines through {} rows", t.len()),
             Path6::Table { name, t, .. } => format!("natural cubic splines through the {} rows of {name}", t.len()),
         };
         format!("tank motion: {}; {how}; centre {:?} m", moving.join(", "), self.centre)
     }
+}
+
+/// The largest acceleration of the point `x` of the tank until `end`, without
+/// gravity, and when: that of `frameAt` in cuda/uf.cu at the table's rows.
+fn largest(path: &Path6, centre: [f64; 3], x: [f64; 3], end: f64) -> (f64, f64) {
+    let Path6::Table { t, columns, .. } = path else { return (0.0, 0.0) };
+    let r: [f64; 3] = std::array::from_fn(|d| x[d] - centre[d]);
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let mut most = (0.0, 0.0);
+    for i in (0..t.len() - 1).take_while(|i| t[*i] <= end) {
+        let h = t[i + 1] - t[i];
+        let q: [f64; 6] = std::array::from_fn(|a| columns[a].0[i]);
+        let ddq: [f64; 6] = std::array::from_fn(|a| columns[a].1[i]);
+        let dq: [f64; 6] = std::array::from_fn(|a| { let (y, m) = &columns[a]; (y[i + 1] - y[i]) / h - h * (2.0 * m[i] + m[i + 1]) / 6.0 });
+        let ([(sa, ca), (sb, cb), (sc, cc)], [da, db, dc]) = ([q[3], q[4], q[5]].map(f64::sin_cos), [dq[3], dq[4], dq[5]]);
+        let (a0, a1) = (cc * ddq[0] + sc * ddq[1], cc * ddq[1] - sc * ddq[0]);
+        let b2 = cb * ddq[2] + sb * a0;
+        let line = [cb * a0 - sb * ddq[2], ca * a1 + sa * b2, ca * b2 - sa * a1];
+        let om = [-sb * dc + da, sa * cb * dc + ca * db, ca * cb * dc - sa * db];
+        let omd = [
+            -sb * ddq[5] + ddq[3] - cb * db * dc,
+            sa * cb * ddq[5] + ca * ddq[4] + (ca * cb * da - sa * sb * db) * dc - sa * da * db,
+            ca * cb * ddq[5] - sa * ddq[4] + (-sa * cb * da - ca * sb * db) * dc - ca * da * db,
+        ];
+        let (turn, pull) = (cross(omd, r), cross(om, cross(om, r)));
+        let a = (0..3).map(|d| (line[d] + turn[d] + pull[d]).powi(2)).sum::<f64>().sqrt();
+        if a > most.0 {
+            most = (a, t[i]);
+        }
+    }
+    most
 }
 
 /// `y''` at the knots of the natural cubic spline through `y`.

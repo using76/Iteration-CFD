@@ -2097,3 +2097,86 @@ share no opening (12.6), a tank with no gas for its pressure or its vapour, liqu
 | M1, the figures of the rows worked out again from those files | mass, steps equal; the others to 1e-9, `borPerDay` 1e-4 (the density's digits in the test) |
 | M2, killed after some rows, a line cut short put at the journal's end, started again: `map.csv`, `map.md` | every byte |
 | `fill` 0.15, 0.5, 0.85 of a box and of a cylinder with round heads, against the closed forms | 7.9e-5 of the tank at most (a box: exact) |
+
+## 20. A sea
+
+`vof.motion.spectrum` (`src/sea.rs`) makes the tank's motion from a sea state and the ship's response. All of it is done on the host before
+the run and becomes the rows of a motion table; the device has its splines (2.2) and knows nothing of a sea.
+
+### 20.1 The spectrum
+
+JONSWAP (Hasselmann and others 1973), with `x = f/f_p`, `f_p = 1/Tp`:
+
+    S(f) ~ x^-5 exp(-1.25 x^-4) gamma^r,   r = exp(-(x - 1)^2/(2 s^2)),   s = 0.07 for x <= 1, 0.09 above
+
+scaled so that its integral is `Hs^2/16`. `gamma` is 3.3 unless stated. The integrals are Simpson's, in parts at `x = 1`.
+
+### 20.2 The harmonics
+
+    zeta(t) = sum a_n cos(2 pi n t/R + e_n),    a_n^2/2 = the integral of S over the frequencies nearest to n/R
+
+- **`R`, the time after which the series comes again**, is `duration` (`run.endTime` unless stated), so nothing repeats within a run. The
+  band of the harmonics has 64 of them at least: where `duration` is too short for that, `R` is `64/(f_high - f_low)`, longer than the run.
+- The band is that of the ship's table, within `0.4 f_p` and `10 f_p`, beyond which lies 0.01 % of the energy. The outermost harmonics take
+  what is left up to its ends. The energy outside the table moves nothing; its share is printed, and above 5 % the case is refused.
+- `e_n = 2 pi u(seed, n)`, `u` the n-th number of SplitMix64. The phase belongs to `n`, so one seed at two heights is one sea scaled; another
+  `duration` or `Tp` gives another sea.
+- **The amplitudes are not drawn.** Every seed then has the stated `Hs` over a whole `R`, and what differs between seeds is how the waves
+  meet. In a real record of that length `Hs` itself would vary too, by some percent at 100 `Tp`: the spread over seeds is a little too small.
+
+### 20.3 The ship
+
+The table has for periods and headings the amplitude `A_j` and phase `p_j` of the six motions, a metre of wave amplitude. A wave
+`a cos(w t + e)` at the point the table speaks of, `vof.motion.centre`, gives
+
+    q_j = a A_j cos(w t + e + p_j)
+
+so a positive phase leads the wave's crest. The ship's axes are forward, port, up; rotations follow the right hand (roll: port up;
+pitch: bow down; yaw: bow to port). The heading is the direction the waves go to, from forward towards port: 180 is head seas, as in ITTC
+7.5-02-07-02.1. In the case x is forward and
+
+| gravity along | port | up | ry, rz of the table |
+|---|---|---|---|
+| -z | y | z | pitch, yaw |
+| -y | -z | y | yaw, -pitch |
+| -y, 2-D: a slice across, seen from ahead | x | y | -, roll |
+
+Between rows the response is linear in period and heading in its parts `A cos p` and `A sin p`. A phase that passes 360 degrees or a response that
+passes zero makes no jump that way; between rows whose phases are `d` apart the middle one is low by `1 - cos(d/2)`, 3 % for 30 degrees.
+The three angles are taken as those of 2.2, whose order matters to second order alone.
+
+What this leaves out: way on the ship (the table's period is both the wave's and the encounter's), a spread of directions, and
+any response that is not proportional to the wave, such as the damping of a large roll. The tank's fluid does not act back on the ship.
+
+### 20.4 The table
+
+20 rows a shortest period of the harmonics, times a start of `10 s^3 - 15 s^4 + 6 s^5` over `rampTime` (`Tp` unless stated), and eight rows
+more than `duration`, for a natural spline errs at its end. The second derivative of the spline is low by `(w dt)^2/12`, 0.8 % at the shortest
+period and 0.05 % at four times that. A step of the run is half a row at most, a fortieth of the shortest period, as for harmonics (6).
+A table of a ship that goes down to very short periods therefore costs steps.
+
+Three hours of sea with a ship's table down to 1 s are 216,000 rows of 10,000 harmonics.
+
+### 20.5 What is printed
+
+Twice the standard deviation of each motion, from the harmonics, `2 sqrt(sum a_n^2 A^2/2)`; the largest acceleration of the middle of the tank
+at the rows of the table, in the tank's frame, `R^T s'' + w' x r + w x (w x r)`, without gravity; and the run's length in `Tp`.
+
+The largest value in a sea of N waves grows as `sqrt(2 ln N)` times the standard deviation (narrow band, Gaussian): 3.0 at 100, 3.7 at
+1000. Below 100 `Tp` the run is marked (`underHundredTp`, and `trust` is `no`): ITTC 7.5-02-07-02.1, section 2.13, has 50 encounters as the
+lower limit of a test in irregular waves, 100 as the standard and 200 as excellent. That a peak period stands for an encounter is this
+project's reading. A sloshing load is not linear in the wave and its largest value settles later still: use seeds.
+
+### 20.6 Measured (`tests/sea.rs`)
+
+| gate | bar | result |
+|---|---|---|
+| S1, the wave of the table (a ship that follows it), four seas of 60 to 100 `Tp`: variance | 3 % | 0.01 to 0.23 % |
+| S1, its peak period; and by the mean over S^4 | 3 % | 0 to 0.8 %; 0.03 % at most |
+| S1, energy period of gamma 3.3 against 0.903 `Tp` | 1 % | 0.12 % at most |
+| S2, variance of the roll of three ships against the integral of `S A^2`, 200 `Tp` | 3 % | 0.3 to 1.2 % |
+| S3, one harmonic against a table by hand, all six motions, the three lies of the axes | 1e-9 | 1e-14 |
+| S4, a run in a sea and that of its table; the same seed again | bytes | the same |
+| the largest acceleration against second differences of the point's path | 2 % | 1.0 % |
+
+The variance falls short by what lies outside the table; the roll by the straight lines between the ship's rows.

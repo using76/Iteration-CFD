@@ -25,6 +25,7 @@ pub mod program;
 pub mod regex;
 pub mod report;
 pub mod saturation;
+pub mod sea;
 pub mod solver;
 pub mod tank;
 pub mod verify;

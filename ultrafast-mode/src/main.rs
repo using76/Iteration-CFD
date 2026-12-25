@@ -205,6 +205,9 @@ fn describe(case: &Case) {
     }
     if let Some(m) = &case.motion {
         println!("  {}", m.describe());
+        for line in m.sea.iter().flat_map(|s| s.describe(case.end_time)) {
+            println!("  {line}");
+        }
     }
     for n in &case.notes {
         println!("  note: {n}");

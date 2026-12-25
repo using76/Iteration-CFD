@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use crate::case::{strip_jsonc, write_numbers, Case};
 use crate::compare::{compare, Table, ALIKE, ALIKE_OWN_CASE};
 use crate::report::{self, Lang, Report, Side};
+use crate::sea::Sea;
 use crate::{fail, Error, Result};
 
 pub const USAGE: &str = "usage: ofgpu-ultrafast verify <case.jsonc> -with <ofgpu-vof> [options]
@@ -239,7 +240,7 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
                 println!("liquid leaves the tank at t = {t} s: the accurate run goes no further");
             }
             let renewal = if knows_renewal(path)? { case.heat.as_ref().map(|q| q.renewal) } else { None };
-            accurate(&cli, renewal, theirs.as_deref().unwrap_or(&bytes), path, version, spill.map_or(until, |t| t.min(until)), &out)?
+            accurate(&cli, case.motion.as_ref().and_then(|m| m.sea.as_ref()), renewal, theirs.as_deref().unwrap_or(&bytes), (path, version), spill.map_or(until, |t| t.min(until)), &out)?
         }
     };
 
@@ -271,7 +272,8 @@ pub(crate) fn parse_case(bytes: &[u8]) -> Result<Value> {
 /// The case as `ofgpu-vof` is to read it: the same bytes, unless its mesh is
 /// another, it names a fluid, whose numbers are written out for a program that
 /// does not know the name, it asks for the loads on the tank, which that program
-/// does not give, it names a motion table beside itself, it has the
+/// does not give, it names a motion table beside itself or states a sea, which
+/// becomes the table this solver made of it, in the file that `sea` names, it has the
 /// layer's law, or a wall states no `T` where heat is solved: `ofgpu-vof` would hold it at its
 /// starting temperature, and is told the insulated wall that this solver takes
 /// it for. A mesh from files is named by its whole path.
@@ -280,7 +282,7 @@ pub(crate) fn parse_case(bytes: &[u8]) -> Result<Value> {
 /// reads it beside `"layer": "age"` alone and refuses it elsewhere; beside a
 /// turbulence model it refuses "breaking", and its history then says that it
 /// had no such law.
-fn copy_for(cli: &Cli, renewal: Option<bool>, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+fn copy_for(cli: &Cli, sea: Option<(&Sea, &Path)>, renewal: Option<bool>, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut v = parse_case(bytes)?;
     let mut table = Vec::new();
     let mut same = true;
@@ -305,6 +307,14 @@ fn copy_for(cli: &Cli, renewal: Option<bool>, bytes: &[u8]) -> Result<(Vec<u8>, 
         table = read(&p)?;
         v["vof"]["motion"]["table"] = json!(p);
         same = false;
+    }
+    if let (Some((sea, p)), Some(m)) = (sea, v["vof"]["motion"].as_object_mut()) {
+        if m.remove("spectrum").is_some() {
+            m.remove("rampTime"); // the table has it
+            table = sea.table().into_bytes();
+            m.insert("table".into(), json!(std::path::absolute(p).map_err(|e| Error(e.to_string()))?));
+            same = false;
+        }
     }
     if let Some(name) = v["mesh"]["path"].as_str() {
         v["mesh"]["path"] = json!(beside(name)?);
@@ -376,10 +386,11 @@ pub(crate) fn deaf() {
 
 /// Runs `ofgpu-vof` on the case, or takes over a finished run of the same case
 /// by the same program from the same folder.
-fn accurate(cli: &Cli, renewal: Option<bool>, bytes: &[u8], solver: &Path, version: &str, until: f64, out: &Path) -> Result<Side> {
+fn accurate(cli: &Cli, sea: Option<&Sea>, renewal: Option<bool>, bytes: &[u8], (solver, version): (&Path, &str), until: f64, out: &Path) -> Result<Side> {
     let dir = out.join("accurate");
     make_dir(&dir)?;
-    let (text, table) = copy_for(cli, renewal, bytes)?;
+    let motion = dir.join("motion.txt");
+    let (text, table) = copy_for(cli, sea.map(|s| (s, motion.as_path())), renewal, bytes)?;
     let mesh = parse_case(&text)?["mesh"].take();
     let (cells, count, files) = match mesh["path"].as_str() {
         Some(dir) => {
@@ -423,6 +434,9 @@ fn accurate(cli: &Cli, renewal: Option<bool>, bytes: &[u8], solver: &Path, versi
         let _ = std::fs::remove_file(old);
     }
     write(&file, &text)?;
+    if sea.is_some() {
+        write(&motion, &table)?;
+    }
 
     let mut child = Command::new(std::path::absolute(solver).map_err(|e| Error(e.to_string()))?)
         .arg(&file)
@@ -591,9 +605,9 @@ mod tests {
     fn the_copy_is_the_same_bytes_unless_it_must_not_be() {
         let mut cli = parse(&["-with", "x", "a/case.jsonc"].map(String::from)).unwrap();
         let text = br#"{ "mesh": { "cells": [4, 4, 1] }, /* a remark */ "vof": {} }"#;
-        assert_eq!(copy_for(&cli, Some(true), text).unwrap().0, text);
+        assert_eq!(copy_for(&cli, None, Some(true), text).unwrap().0, text);
         // The value this solver uses is stated, where the other one reads it.
-        let of = |renewal, s: &str| copy_for(&cli, renewal, s.as_bytes()).map(|c| (parse_case(&c.0).unwrap()["vof"]["phaseChange"].take(), c.0 == s.as_bytes()));
+        let of = |renewal, s: &str| copy_for(&cli, None, renewal, s.as_bytes()).map(|c| (parse_case(&c.0).unwrap()["vof"]["phaseChange"].take(), c.0 == s.as_bytes()));
         let aged = r#"{ "vof": { "phaseChange": { "layer": "age", "initialAge": 5 } } }"#;
         let none = r#"{ "vof": { "phaseChange": { "layer": "age", "strain": "none", "renewal": "none" } } }"#;
         assert_eq!(of(Some(true), aged).unwrap(), (json!({ "layer": "age", "initialAge": 5, "renewal": "breaking" }), false));
@@ -610,13 +624,29 @@ mod tests {
         assert!(of(Some(true), &none.replace("\"strain\": \"none\"", "\"strain\": \"resolved\"")).unwrap_err().to_string().contains("strain"));
         // A fluid's name becomes its numbers, and the case's own stay.
         let named = br#"{ "vof": { "fluid": "nitrogen", "pressure": 101325, "sigma": 0, "phaseChange": { "model": "InterfaceHeat", "TSat": 77.4 } } }"#;
-        let copy = parse_case(&copy_for(&cli, None, named).unwrap().0).unwrap()["vof"].take();
+        let copy = parse_case(&copy_for(&cli, None, None, named).unwrap().0).unwrap()["vof"].take();
         assert!(copy.get("fluid").is_none() && copy.get("pressure").is_none());
         assert_eq!((&copy["sigma"], &copy["phaseChange"]["TSat"]), (&json!(0), &json!(77.4)));
         for i in 0..2 {
             assert_eq!(copy["phases"][i].as_object().unwrap().len(), 5, "{copy}");
         }
         cli.accurate = Some([8, 8, 1]);
-        assert_eq!(parse_case(&copy_for(&cli, None, text).unwrap().0).unwrap()["mesh"]["cells"], json!([8, 8, 1]));
+        assert_eq!(parse_case(&copy_for(&cli, None, None, text).unwrap().0).unwrap()["mesh"]["cells"], json!([8, 8, 1]));
+    }
+
+    #[test]
+    fn a_sea_goes_over_as_its_table() {
+        let dir = std::env::temp_dir().join(format!("uf-sea-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ship.txt"), "2 90 0 1 1 1 0 0 0 0 0 0 0 0\n30 90 0 1 1 1 0 0 0 0 0 0 0 0\n").unwrap();
+        let text = r#"{ "vof": { "motion": { "centre": [0, 0, 0], "rampTime": 1, "spectrum": { "Hs": 1, "Tp": 8, "heading": 90, "rao": "ship.txt" } } } }"#;
+        let motion: crate::motion::JsonMotion = serde_json::from_value(parse_case(text.as_bytes()).unwrap()["vof"]["motion"].take()).unwrap();
+        let sea = motion.lower(&dir, &crate::sea::Site { up: Some(1), two_d: false, end: 20.0, middle: [0.0; 3] }).unwrap().sea.unwrap();
+        let cli = parse(&["-with", "x", "a/case.jsonc"].map(String::from)).unwrap();
+        let p = dir.join("motion.txt");
+        let (copy, table) = copy_for(&cli, Some((&sea, &p)), None, text.as_bytes()).unwrap();
+        assert_eq!(parse_case(&copy).unwrap()["vof"]["motion"], json!({ "centre": [0, 0, 0], "table": p }));
+        assert_eq!(table, sea.table().into_bytes());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

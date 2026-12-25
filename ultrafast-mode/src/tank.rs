@@ -17,7 +17,7 @@
 //! No GPL-licensed source was consulted.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use crate::case::Thermal;
 use crate::{fail, Result};
@@ -72,12 +72,16 @@ pub enum Shape {
     Round { axis: usize, radius: f64, half: f64, depth: f64 },
 }
 
+/// Kept apart from the others, so that two questions are worked out at once.
+type Answer = Arc<OnceLock<(f64, f64)>>;
+
 /// What was worked out before in this program for the same question: the runs
 /// of a map ask the same of the same tank over and over, a fifth of a second
-/// each time. Those that ask at once wait for the one that works it out.
+/// each time. Those that ask the same at once wait for the one that works it out.
 fn once(asked: String, work: impl FnOnce() -> (f64, f64)) -> (f64, f64) {
-    static KNOWN: LazyLock<Mutex<HashMap<String, (f64, f64)>>> = LazyLock::new(Default::default);
-    *KNOWN.lock().unwrap_or_else(|e| e.into_inner()).entry(asked).or_insert_with(work)
+    static KNOWN: LazyLock<Mutex<HashMap<String, Answer>>> = LazyLock::new(Default::default);
+    let one = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).entry(asked).or_default().clone();
+    *one.get_or_init(work)
 }
 
 /// A volume and what `Case::still` says of it.

@@ -55,12 +55,15 @@ const BESIDE: usize = 8;
 const MOST_ROWS: usize = 10_000;
 /// Fewer natural periods than these say little of a voyage.
 const PERIODS: f64 = 5.0;
+/// What names a file of the tank's motion, for the case is copied elsewhere.
+const MOTION_FILES: [&str; 2] = ["/vof/motion/table", "/vof/motion/spectrum/rao"];
+const SEED: &str = "vof.motion.spectrum.seed";
 const MOVES: [&str; 6] = ["surge", "sway", "heave", "roll", "pitch", "yaw"];
 
 /// The columns after the values; a figure that a run does not have is empty.
-pub const FIGURES: [&str; 20] = [
+pub const FIGURES: [&str; 21] = [
     "trust", "warnings", "naturalPeriod", "time", "steps", "evaporatedMass", "meanRate", "peakRate", "peakRateAt", "borPerDay", "ventedMass",
-    "pressureEnd", "largestAreaRatio", "brokenShare", "largestForce", "largestForceAt", "largestMoment", "largestMomentAt", "forceBalance", "error",
+    "pressureEnd", "largestAreaRatio", "brokenShare", "largestForce", "largestForceAt", "largestMoment", "largestMomentAt", "forceBalance", "lengthInTp", "error",
 ];
 /// What `-verify` adds after them: by whom, how far in time, the evaporated
 /// mass there of this solver and of the other, their difference as a share of
@@ -186,14 +189,9 @@ fn put(case: &mut Value, name: &str, value: f64) -> Result<()> {
     Ok(())
 }
 
-/// Which axis of the case is the ship's length, breadth and height: x lies
-/// along it, but in a 2-D case, a slice across the ship.
 fn ship(case: &Case) -> Result<[usize; 3]> {
-    match case.up() {
-        Some(2) => Ok([0, 1, 2]),
-        Some(1) => Ok(if case.two_d() { [2, 0, 1] } else { [0, 2, 1] }),
-        _ => fail("-over: surge, sway, heave, roll, pitch and yaw need gravity along -y or -z; name the number by its place in the file"),
-    }
+    crate::sea::ship_axes(case.up(), case.two_d())
+        .ok_or_else(|| Error("-over: surge, sway, heave, roll, pitch and yaw need gravity along -y or -z; name the number by its place in the file".into()))
 }
 
 /// The one harmonic of a ship's move, as the place of its number in the file.
@@ -235,8 +233,11 @@ fn with_values(cli: &Cli, base: &Value, dir: &Path, row: &[f64], geometry: Optio
         let p = v["mesh"]["path"].as_str().unwrap_or_default();
         v["mesh"]["path"] = json!(std::path::absolute(dir.join(p)).map_err(|e| Error(e.to_string()))?);
     }
-    if let Some(name) = v["vof"]["motion"]["table"].as_str() {
-        v["vof"]["motion"]["table"] = json!(std::path::absolute(dir.join(name)).map_err(|e| Error(e.to_string()))?);
+    for at in MOTION_FILES {
+        if let Some(name) = v.pointer_mut(at) {
+            let p = dir.join(name.as_str().unwrap_or_default());
+            *name = json!(std::path::absolute(p).map_err(|e| Error(e.to_string()))?);
+        }
     }
     let read = |v: &Value| match geometry {
         // ofgpu-vof's own case is not one that this solver reads
@@ -381,6 +382,8 @@ fn solve(case: Case, max_co: f64, dir: Option<&Path>, gone: &AtomicU64) -> Resul
     let rises = gas.zip(gas0).is_some_and(|(a, b)| a[0] > b[0]);
     warn(rises && boiled(&case, &last).is_some_and(|b| b > 0.0), "closedAndBoiling");
     warn(natural.is_none_or(|w| end < PERIODS * w * (1.0 - 1e-9)), "underFivePeriods");
+    let sea = case.motion.as_ref().and_then(|m| m.sea.as_ref());
+    warn(sea.is_some_and(|s| s.short(end)), "underHundredTp");
     warn(case.heat.as_ref().and_then(|q| q.boiling.as_ref()).is_some_and(|b| hottest > b.bulk), "liquidTooWarm");
     warn(v0 > 0.0 && last.v[24] * cell > SPILL * v0, "spilled");
     warn(s.totals.unconverged > 0, "pressureShort");
@@ -392,7 +395,7 @@ fn solve(case: Case, max_co: f64, dir: Option<&Path>, gone: &AtomicU64) -> Resul
         say(peak.map(|p| p.0)), say(peak.map(|p| p.1)), say(bor), say(vented), say(gas.map(|g| g[0])),
         say((still > 0.0).then(|| largest / still)), say(heat.map(|q| q.broke / end)),
         say(most.map(|m| m.0.value)), say(most.map(|m| m.0.t)), say(most.map(|m| m.1.value)), say(most.map(|m| m.1.t)),
-        say(most.map(|m| m.2.worst.value)), String::new(),
+        say(most.map(|m| m.2.worst.value)), say(sea.map(|s| end / s.tp)), String::new(),
     ])
 }
 
@@ -463,7 +466,10 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
     // A wrong path is told before any waiting.
     let theirs = cli.accurate_case.as_deref().map(|p| parse_case(&read(p)?)).transpose()?;
     let solver = cli.with.as_deref().map(|p| read(p).map(|b| mark(&b))).transpose()?;
-    let table = base["vof"]["motion"]["table"].as_str().map(|t| read(&dir.join(t))).transpose()?.unwrap_or_default();
+    let mut table = Vec::new();
+    for name in MOTION_FILES.iter().filter_map(|at| base.pointer(at)?.as_str()) {
+        table.extend(read(&dir.join(name))?);
+    }
     let mine = std::env::current_exe().map_err(|e| Error(e.to_string())).and_then(|p| read(&p))?;
     let same = format!("{} {} {} {:?} {:?} {}", mark(&mine), mark(&bytes), mark(&table), cli.cells, cli.end, cli.max_co);
 
@@ -496,6 +502,10 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
     println!("map of {}: {} runs of {} x {} x {} cells to {} s", case.name, rows.len(), case.cells[0], case.cells[1], case.cells[2], case.end_time);
     for a in &cli.axes {
         println!("  {}: {}", a.name, a.values.iter().map(f64::to_string).collect::<Vec<_>>().join(", "));
+    }
+    if let Some(s) = case.motion.as_ref().and_then(|m| m.sea.as_ref()) {
+        println!("  the first of them:");
+        s.describe(case.end_time).iter().for_each(|l| println!("    {l}"));
     }
     for n in &case.notes {
         println!("  note: {n}");
@@ -798,6 +808,10 @@ fn warning(code: &str) -> [&'static str; 2] {
             "고유 주기의 다섯 배보다 짧게 돌렸거나 고유 주기가 없습니다. 출렁임이 자리잡기 전이라 항해의 값이 아닙니다.",
             "the run is shorter than five natural periods, or there is none: the sloshing has not settled, and the figures are not those of a voyage",
         ],
+        "underHundredTp" => [
+            "파도의 피크 주기 100개보다 짧게 돌렸습니다. 이 바다 상태의 최댓값에 이르지 못한 값이며, 씨앗(`seed`)을 바꾸면 크게 달라집니다.",
+            "the run is shorter than 100 peak periods of the sea: its largest values are not those of the sea state, and change much from seed to seed",
+        ],
         "liquidTooWarm" => [
             "액체가 그 깊이의 포화 온도보다 `bulkSuperheat` 넘게 뜨거워졌습니다. 액체 속에서 끓는 것은 풀지 않습니다.",
             "liquid passed saturation at its depth by more than `bulkSuperheat`; boiling inside the liquid is not solved",
@@ -805,6 +819,13 @@ fn warning(code: &str) -> [&'static str; 2] {
         "spilled" => ["액체가 열린 쪽으로 넘쳐 나갔습니다.", "liquid left through the open side"],
         _ => ["압력을 정해진 오차까지 풀지 못한 스텝이 있습니다.", "in some steps the pressure was not solved to its tolerance"],
     }
+}
+
+/// Mean and standard deviation, the latter of two values at least.
+fn spread(v: &[f64]) -> (f64, Option<f64>) {
+    let n = v.len() as f64;
+    let mean = v.iter().sum::<f64>() / n;
+    (mean, (v.len() > 1).then(|| (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt()))
 }
 
 /// `map.md`.
@@ -863,15 +884,18 @@ fn report(cli: &Cli, case: &Case, rows: &[Row]) -> String {
         let most = by(rows, key).into_iter().map(|i| &rows[i]).find(|r| fits(r));
         most.map_or("-".into(), |r| format!("{}{}", show(r.get(key)), if r.word("trust") == "yes" { "" } else { " *" }))
     };
-    if let [one] = &cli.axes[..] {
-        put(&format!("| `{}` | {title} |\n|---|---|", one.name));
-        for v in &one.values {
-            put(&format!("| {v} | {} |", cell(&|r| r.values[0] == *v)));
+    // seeds beside another axis have a table of their own
+    let seeds = cli.axes.iter().position(|a| a.name == SEED);
+    let shown: Vec<usize> = (0..cli.axes.len()).filter(|a| cli.axes.len() == 1 || seeds != Some(*a)).collect();
+    if let [one] = shown[..] {
+        put(&format!("| `{}` | {title} |\n|---|---|", cli.axes[one].name));
+        for v in &cli.axes[one].values {
+            put(&format!("| {v} | {} |", cell(&|r| r.values[one] == *v)));
         }
         put("");
     }
-    for a in 0..cli.axes.len() {
-        for b in a + 1..cli.axes.len() {
+    for (i, &a) in shown.iter().enumerate() {
+        for &b in &shown[i + 1..] {
             // the longer one goes down the page
             let (down, over) = if cli.axes[a].values.len() < cli.axes[b].values.len() { (b, a) } else { (a, b) };
             let head: Vec<String> = cli.axes[over].values.iter().map(f64::to_string).collect();
@@ -882,6 +906,33 @@ fn report(cli: &Cli, case: &Case, rows: &[Row]) -> String {
             }
             put("");
         }
+    }
+
+    if let Some(at) = seeds.filter(|a| cli.axes[*a].values.len() > 1) {
+        put(&format!("## {}\n", l.of(["씨앗에 따른 흩어짐", "The spread over the seeds"])));
+        put(l.of([
+            "같은 바다 상태를 씨앗만 바꾸어 다시 푼 것들의 평균과 표준 편차(n - 1로 나눔)입니다.\n",
+            "The same sea state solved again with another seed each time: mean and standard deviation (over n - 1).\n",
+        ]));
+        let others = |r: &Row| r.values.iter().enumerate().filter(|(i, _)| *i != at).map(|(_, v)| *v).collect::<Vec<_>>();
+        let names: String = cli.axes.iter().filter(|a| a.name != SEED).map(|a| format!(" `{}` |", a.name)).collect();
+        put(&format!(
+            "| {} |{names} {} |\n|---{}|---|---|---|---|---|",
+            l.of(["무엇이", "what"]), l.of(["개수 | 평균 | 표준 편차 | 최소 | 최대", "runs | mean | standard deviation | least | largest"]), "|---".repeat(cli.axes.len() - 1)
+        ));
+        for k in [Some(key), Some("largestForce").filter(|k| *k != key)].into_iter().flatten() {
+            for r in rows.iter().filter(|r| r.values[at] == cli.axes[at].values[0]) {
+                let v: Vec<f64> = rows.iter().filter(|q| others(q) == others(r)).filter_map(|q| q.get(k)).collect();
+                if v.is_empty() {
+                    continue;
+                }
+                let (mean, spread) = spread(&v);
+                let words: String = others(r).iter().map(|v| format!(" {v} |")).collect();
+                let (lo, hi) = v.iter().fold((f64::MAX, f64::MIN), |m, v| (m.0.min(*v), m.1.max(*v)));
+                put(&format!("| {} |{words} {} | {} | {} | {} | {} |", l.of(named(k)), v.len(), figure(mean), show(spread), figure(lo), figure(hi)));
+            }
+        }
+        put("");
     }
 
     let checked: Vec<&Row> = rows.iter().filter(|r| r.checked.is_some()).collect();

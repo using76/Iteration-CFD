@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 use crate::boiling::Boiling;
 use crate::gas::{GasSpace, Law};
 use crate::motion::{JsonMotion, TankMotion};
+use crate::sea::Site;
 use crate::loads::{Loads, Probe};
 use crate::regex::Regex;
 use crate::saturation::{Fluid, Saturated};
@@ -307,6 +308,12 @@ const WALL_HEAT: &str = "a wall that passes heat needs vof.phaseChange, model In
 const MARANGONI: &str = "ofgpu-ultrafast has no surface tension; ofgpu-vof runs it";
 const TURB: &str = "ofgpu-ultrafast has no turbulence model; ofgpu-vof runs it";
 
+/// The axis that gravity points down along, if it is one alone.
+fn upright(gravity: [f64; 3]) -> Option<usize> {
+    let up = (0..3).find(|d| gravity[*d] < 0.0)?;
+    (0..3).all(|d| d == up || gravity[d] == 0.0).then_some(up)
+}
+
 impl Case {
     pub fn read(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).map_err(|e| Error(format!("{}: {e}", path.display())))?;
@@ -510,7 +517,11 @@ impl Case {
         if !(end_time.is_finite() && end_time > 0.0) {
             return fail(format!("run.endTime: {end_time}; a run needs a time above zero"));
         }
-        let motion = vof.get::<JsonMotion>("motion")?.map(|m| m.lower(dir)).transpose()?;
+        let site = Site {
+            up: upright(gravity), two_d: sides[4] == Side::Empty, end: end_time,
+            middle: tank.as_ref().map_or(std::array::from_fn(|d| 0.5 * (min[d] + max[d])), |t| t.centre),
+        };
+        let motion = vof.get::<JsonMotion>("motion")?.map(|m| m.lower(dir, &site)).transpose()?;
         if let Some(m) = &motion {
             for i in [2, 3, 4] {
                 if sides[4] == Side::Empty && m.moves(i) {
@@ -574,8 +585,7 @@ impl Case {
 
     /// Which axis the gravity lies along, if along one, downwards.
     pub fn up(&self) -> Option<usize> {
-        let up = (0..3).find(|d| self.gravity[*d] < 0.0)?;
-        (0..3).all(|d| d == up || self.gravity[d] == 0.0).then_some(up)
+        upright(self.gravity)
     }
 
     /// The height, along `up`, of a level surface with `share` of the tank below it.
