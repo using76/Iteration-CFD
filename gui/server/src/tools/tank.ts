@@ -10,8 +10,8 @@ import { createHash } from 'node:crypto'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import {
-  barOf, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankExtent, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
-  paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, WALL_U_START, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
+  barOf, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankExtent, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
+  paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, WALL_U_START, withBoilingDefault, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
 } from '@cfd/shared'
 import { applyEdits, modify } from 'jsonc-parser'
 import { z } from 'zod'
@@ -269,6 +269,8 @@ const SetSchema = z.object({
   wallHeatCapacity_J_per_m2K: n.describe("The wall's own heat = its density x specific heat x thickness; 0 = none. Not for a wall held at a temperature. ofgpu-ultrafast alone"),
   wallStartT_K: n.describe("The wall's temperature at the start, for a wall with a heat of its own; 0 = that of the fluid beside it"),
   wallLayer: z.enum(['age', 'none']).nullable().describe('The thin layer beside the wall: age = by the time the fluid has been there (ofgpu-ultrafast alone), none = by the cells, too little heat on usual cells'),
+  boiling: z.boolean().nullable().describe('Liquid boils at walls that are hot enough (ofgpu-ultrafast alone; needs the fluid by name and a wall that passes heat). null: switched on by itself when this call makes the wall hot enough for it, and the reply says so; else left as it is. The heat may be wrong by a factor of two or three: tell the user'),
+  bulkSuperheat_K: n.describe('With boiling: the run does not start with liquid further above its boiling point than this; 0 = the usual 2'),
   motion: z.array(z.object({ move: z.enum(['surge', 'sway', 'heave', 'roll', 'pitch', 'yaw']), amplitude: z.number().describe('To either side; m, or degrees for roll, pitch, yaw'), period_s: z.number(), phase_deg: z.number() })).nullable().describe('All the motion (replaces what is there); [] = the tank stands still'),
   ramp_s: n.describe('The motion grows from rest over this time; one period is usual'),
   pivotHeight_m: n.describe("Height of the turning point above the tank's floor; below it is negative"),
@@ -290,7 +292,7 @@ async function askedFluid(form: TankForm, c: Pick<z.infer<typeof SetSchema>, 'fl
 }
 
 /** The form with what the agent stated; null leaves a thing as it is. `table`: the numbers of the fluid it named. */
-export function changeTank(form: TankForm, c: Partial<z.infer<typeof SetSchema>>, table: TankSaturated | null = null): TankForm {
+export function changeTank(form: TankForm, c: Partial<z.infer<typeof SetSchema>>, table: TankSaturated | null = null, fresh = false): TankForm {
   let f = form
   if (table) f = withTankSaturated(f, table)
   else if (c.fluid === 'LN2' || c.fluid === 'LH2' || c.fluid === 'LCO2' || c.fluid === 'water') f = withTankFluid(f, c.fluid)
@@ -327,13 +329,21 @@ export function changeTank(form: TankForm, c: Partial<z.infer<typeof SetSchema>>
   if (f.motion && c.ramp_s != null) f = { ...f, motion: { ...f.motion!, ramp: c.ramp_s } }
   if (f.motion && c.pivotHeight_m != null) f = { ...f, motion: { ...f.motion!, pivot: [f.motion!.pivot[0], f.motion!.pivot[1], c.pivotHeight_m] } }
   if (c.endTime_s) f = { ...f, endTime: c.endTime_s }
+  f = c.boiling != null ? withTankBoiling(f, c.boiling && !tankBoilingBar(f)) : withBoilingDefault(form, f, fresh)
+  if (f.evaporation?.boiling && c.bulkSuperheat_K != null) f = { ...f, evaporation: { ...f.evaporation, bulkSuperheat: c.bulkSuperheat_K > 0 ? c.bulkSuperheat_K : null } }
   return f
 }
+
+const NO_BOILING = {
+  evaporation: 'the tank has no evaporation',
+  fluid: "it needs a fluid of the table with the table's numbers (fluid and pressure_bar), whose name the case then states",
+  wall: 'no wall passes heat; set wall to temperature, flux or outside, or give it a heat of its own',
+} as const
 
 export const tankSet: ToolDef<typeof SetSchema> = {
   name: 'tank_set',
   description:
-    'Make a sloshing tank or change one, in plain terms instead of JSON: fluid by name and absolute pressure (nitrogen, para- or normal hydrogen, carbon dioxide, methane, oxygen; or water), shape and size, percent full, motion (roll, pitch, sway, surge, heave by amplitude and period), evaporation, a closed tank whose pressure rises, with a vent, buoyancy, walls (insulated, held at a temperature, a stated flux, or heat from outside through insulation, with a heat of their own), cell size, end time. null leaves a thing as it is (a new tank starts as 2 x 1 x 1 m, half full of liquid nitrogen, rolling 3 degrees every 2 s, evaporation on). The file keeps its comments and unknown keys, is checked by the schema and by ofgpu-ultrafast -check, and the answer has the form as written with its notes: pass the warnings on. Then run it: run_start ofgpu-ultrafast (fast, seconds), ofgpu-vof (accurate, minutes to hours; not for round tanks, baffles, a closed tank, buoyancy or walls with an outside, a heat or a layer of their own) or ofgpu-ultrafast-verify with -with ofgpu-vof (-fine for those: a check of the cells, not a second opinion).',
+    'Make a sloshing tank or change one, in plain terms instead of JSON: fluid by name and absolute pressure (nitrogen, para- or normal hydrogen, carbon dioxide, methane, oxygen; or water), shape and size, percent full, motion (roll, pitch, sway, surge, heave by amplitude and period), evaporation, a closed tank whose pressure rises, with a vent, buoyancy, walls (insulated, held at a temperature, a stated flux, or heat from outside through insulation, with a heat of their own), boiling at them, cell size, end time. null leaves a thing as it is (a new tank starts as 2 x 1 x 1 m, half full of liquid nitrogen, rolling 3 degrees every 2 s, evaporation on). The file keeps its comments and unknown keys, is checked by the schema and by ofgpu-ultrafast -check, and the answer has the form as written with its notes: pass the warnings on. Then run it: run_start ofgpu-ultrafast (fast, seconds), ofgpu-vof (accurate, minutes to hours; not for round tanks, baffles, a closed tank, buoyancy, boiling or walls with an outside, a heat or a layer of their own) or ofgpu-ultrafast-verify with -with ofgpu-vof (-fine for those: a check of the cells, not a second opinion).',
   schema: SetSchema,
   async run(input, ctx) {
     let form = newTankForm()
@@ -360,12 +370,16 @@ export const tankSet: ToolDef<typeof SetSchema> = {
     if (input.wall === 'outside' && form.wall.kind !== 'outside' && (input.wallU_W_per_m2K === null || input.outsideT_K === null)) return fail('INVALID', `wall "outside" needs wallU_W_per_m2K and outsideT_K: ask the user for the insulation's conductivity and thickness, or say that you take ${WALL_U_START} W/(m2 K), and for the temperature outside`)
     const holds = now === 'insulated' || now === 'flux' || now === 'outside'
     if (!holds && (input.wallHeatCapacity_J_per_m2K || input.wallStartT_K)) return fail('INVALID', now === 'temperature' ? 'a wall held at a temperature gives any heat: a heat of its own changes nothing. Take wall "outside"' : 'state wall first: insulated, flux or outside')
-    const next = changeTank(form, input, asked.table)
+    const next = changeTank(form, input, asked.table, input.create)
+    if (input.boiling && !next.evaporation?.boiling) return fail('INVALID', `boiling cannot be computed here: ${NO_BOILING[tankBoilingBar(next) ?? 'wall']}`)
+    if (input.bulkSuperheat_K && !next.evaporation?.boiling) return fail('INVALID', 'bulkSuperheat_K belongs to boiling: state boiling true with it')
     if (input.wallStartT_K && !('own' in next.wall && next.wall.own)) return fail('INVALID', 'wallStartT_K needs wallHeatCapacity_J_per_m2K: a wall without a heat of its own has no temperature to start from')
     if (input.wallLayer && !('layer' in next.wall)) return fail('INVALID', 'wallLayer is for a wall held at a temperature, for wall "outside", or for one with wallHeatCapacity_J_per_m2K: elsewhere the stated heat goes in whatever the layer')
     if (input.writeNumbers && (next.closed || next.buoyancy) && next.fluid) return fail('INVALID', 'a closed tank or buoyancy takes its fluid by name: the table at every pressure, and how the liquid expands, are in ofgpu-ultrafast alone, which is also the only program that runs it')
     if (input.vent_bar && !next.closed) return fail('INVALID', 'vent_bar is the vent of a closed tank: state closed true with it')
-    return saveTank({ path: input.path, form: next, baseHash, create: input.create }, ctx)
+    const saved = await saveTank({ path: input.path, form: next, baseHash, create: input.create }, ctx)
+    if (!saved.ok || input.boiling !== null || !next.evaporation?.boiling || form.evaporation?.boiling) return saved
+    return { ...saved, data: { ...(saved.data as TankSaveReply), boilingSwitchedOn: 'the wall is now hot enough for liquid to boil at it, so boiling at the walls was switched on; boiling false leaves it out. Tell the user' } }
   },
 }
 
@@ -393,6 +407,8 @@ export const tankFluidTool: ToolDef<typeof FluidSchema> = {
 }
 const NO_PROGRAM = 'the table is in ofgpu-ultrafast, which is not built on this machine or is older than its command "fluid"'
 
+const BOILING_CAUTION = 'boiledAtWalls_kg is a part of evaporatedMass_kg; the heat of boiling may be wrong by a factor of two or three. In a closed tank whose pressure rises, the boiled mass and the pressure depend on the cells: compare with ofgpu-ultrafast-verify and -fine before a figure is used'
+
 /** What a table says, for a reader without a plot: every number is a cell of the table or one step of arithmetic from two of them. */
 function digest(r: TankResult): Record<string, unknown> {
   const col = (name: string) => {
@@ -418,6 +434,7 @@ function digest(r: TankResult): Record<string, unknown> {
       wallHeat_W: { meanOverRun: walls.mean, ...span('wallHeat'), meanByWall: walls.byWall }, wallTemperature_K: span('wallTemperature'),
       wallEnergy_J: { fromWallsIntoFluid: walls.intoFluid, givenUpByTheWallsThemselves: -walls.stored, fromOutside: walls.outside, note: 'fromWallsIntoFluid = fromOutside + givenUpByTheWallsThemselves; wallHeat of every step times the step, and wallStored' },
     } : {}),
+    ...(walls?.boiled !== undefined ? { boiledAtWalls_kg: walls.boiled, boiledShareOfEvaporated: mass !== null && mass > 0 && walls.boiled <= mass ? Number((walls.boiled / mass).toPrecision(4)) : null, boilingCaution: BOILING_CAUTION } : {}),
     // The number and its caveat are one value: neither can be read without the other.
     boilOff: boilOff && `${Number(boilOff.perDay.toPrecision(3))} % of the starting liquid a day (${boilOff.of === 'vented' ? 'gas the vent let out' : 'evaporated at a held pressure'}, ${Number(boilOff.kg.toPrecision(4))} kg in ${Number(boilOff.seconds.toPrecision(4))} s). ${boilOff.caveat.en}`,
     surfaceBroke: r.broke, programSaid: r.said, runId: r.runId, viewer: r.viewer,
@@ -429,7 +446,7 @@ const WARN_BOR = 'evaporation, vented mass and boil-off hold for this motion, th
 export const tankResultsTool: ToolDef<typeof ReadSchema> = {
   name: 'tank_results',
   description:
-    "What the runs of a sloshing tank gave: for the fast and the accurate program the path of the liquid's centre of mass, the surface area, the evaporated mass and its mean rate, in a closed tank the gas pressure, saturation, temperatures and the vented mass, the boil-off a day with its caveat, where walls pass heat that heat, their temperature and what of it came from outside, whether the run came to its end, whether the surface broke, and the program's own remarks; and the verdict and text of verify.md when the two were compared. Each number names its file. Explain with these numbers and pass on programSaid, state, caseChangedSince and the caution.",
+    "What the runs of a sloshing tank gave: for the fast and the accurate program the path of the liquid's centre of mass, the surface area, the evaporated mass and its mean rate, in a closed tank the gas pressure, saturation, temperatures and the vented mass, the boil-off a day with its caveat, where walls pass heat that heat, their temperature and what of it came from outside, what boiled at them, whether the run came to its end, whether the surface broke, and the program's own remarks; and the verdict and text of verify.md when the two were compared. Each number names its file. Explain with these numbers and pass on programSaid, state, caseChangedSince and the caution.",
   schema: ReadSchema,
   async run(input, ctx) {
     const r = await tankResults(input.path, ctx)

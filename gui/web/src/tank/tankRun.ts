@@ -8,9 +8,9 @@ export const TANK_BINARIES: Record<TankAction, string> = { fast: 'ofgpu-ultrafas
 
 type Args = Array<{ flag: string; value: string | number | boolean | null }>
 
-/** The command line of a button: pictures at `frames` equal steps of time, step lines often enough for the bar. */
+/** The command line of a button: pictures at `frames` equal steps of time, step lines often enough for the bar. The step has all its digits: a rounded one leaves a sliver before the end. */
 export function tankRunArgs(action: TankAction, form: TankForm, frames: number, locale: 'ko' | 'en'): Args {
-  const every = Number((form.endTime / Math.max(1, frames)).toPrecision(6))
+  const every = form.endTime / Math.max(1, frames)
   if (action === 'fast') return [...(frames > 0 ? [{ flag: '-write', value: every }] : []), { flag: '-reportEvery', value: 20 }]
   if (action === 'accurate') return [...(frames > 0 ? [{ flag: '-writeInterval', value: every }] : []), { flag: '-tankHistory', value: true }, { flag: '-reportEvery', value: 20 }]
   return [tankNeedsFast(form) ? { flag: '-fine', value: true } : { flag: '-with', value: 'ofgpu-vof' }, { flag: '-lang', value: locale }]

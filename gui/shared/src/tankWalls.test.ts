@@ -75,18 +75,19 @@ describe('the wall of the form', () => {
 })
 
 describe('the warnings of the walls', () => {
-  const at = (wall: TankWall, over: Partial<TankForm> = {}) => hot({ wall, motion: null, endTime: 10, ...over })
   const T = hot().evaporation!.boilingT
-  it('boiling: from a wall warmer than THEORY 16.6 was held against, not below, and never with an insulated wall', () => {
+  // The liquid at boiling: what boils is then the wall's doing alone.
+  const at = (wall: TankWall, over: Partial<TankForm> = {}) => hot({ wall, motion: null, endTime: 10, evaporation: { ...hot().evaporation!, liquidT: T }, ...over })
+  it('boiling: from a wall whose curve passes more than the layer, not below, and never with an insulated wall', () => {
     expect(codes(at({ kind: 'temperature', T: T + 5, layer: 'age' }))).toContain('wallBoils')
-    expect(codes(at({ kind: 'temperature', T: T + 0.5, layer: 'age' }))).not.toContain('wallBoils')
+    expect(codes(at({ kind: 'temperature', T: T + 0.2, layer: 'age' }))).not.toContain('wallBoils')
     expect(codes(at({ kind: 'insulated' }))).toEqual([])
     expect(codes(at({ kind: 'outside', h: 0.05, TInf: 300 }))).not.toContain('wallBoils')
     expect(codes(at({ kind: 'outside', h: 500, TInf: 300 }))).toContain('wallBoils')
     expect(codes(at({ kind: 'insulated', own: { capacity: 2000, start: 200 } }))).toContain('wallBoils')
   })
   it('liquid that rises along the wall: 17 s for 1 m and 1 K as THEORY 16.5 has it, and only for a run that long', () => {
-    const f = at({ kind: 'temperature', T: hot().evaporation!.liquidT + 1, layer: 'age' }, { size: [2, 2, 2], level: 1, endTime: 60 })
+    const f = at({ kind: 'temperature', T: T + 1, layer: 'age' }, { size: [2, 2, 2], level: 1, endTime: 60 })
     expect(tankWallLimits(f).thins).toBeCloseTo(16.6, 0)
     expect(codes(f)).toContain('wallThins')
     expect(codes({ ...f, endTime: 10 })).not.toContain('wallThins')
@@ -98,11 +99,11 @@ describe('the warnings of the walls', () => {
 })
 
 describe('a plate in a closed tank', () => {
-  it('is warned of where it divides the gas in two, and not with a hole or in a tank whose pressure is held', () => {
+  it('is told of where it divides the tank in two, and not with a hole', () => {
     const plate = { normal: 'across' as const, at: 0, min: null, max: null, holes: [] }
     const f = { ...withTankClosed(newTankForm(), true), baffles: [plate] }
     const said = (g: TankForm) => tankNotes(g).some((n) => n.code === 'plateDivides')
-    expect([said(f), said({ ...f, closed: null }), said({ ...f, baffles: [] }), said({ ...f, baffles: [{ ...plate, holes: [{ round: { centre: [0, 0, 0.2], radius: 0.1 } }] as never }] })]).toEqual([true, false, false, false])
+    expect([said(f), said({ ...f, closed: null }), said({ ...f, baffles: [] }), said({ ...f, baffles: [{ ...plate, holes: [{ round: { centre: [0, 0, 0.2], radius: 0.1 } }] as never }] })]).toEqual([true, true, false, false])
   })
 })
 

@@ -87,6 +87,24 @@ function WallFacts({ r, t }: { r: TankResult; t: Translate }) {
   )
 }
 
+/** What boiled at the walls, and how much of the evaporated mass that is. */
+function BoiledFacts({ r, t }: { r: TankResult; t: Translate }) {
+  const boiled = r.walls?.boiled
+  const mass = last(column(r, 'evaporatedMass'))
+  if (boiled === undefined || mass === null) return null
+  // The evaporated mass is the balance of the surface and the walls: vapour that condenses at the surface comes off it.
+  const back = boiled > mass * (1 + 1e-6)
+  return (
+    <div data-testid="tank-boiled-facts">
+      <dl className="tank-facts">
+        <dt>{t('tank.wallBoiled')}</dt>
+        <dd data-testid="tank-boiled">{shown(boiled)} kg{!back && mass > 0 ? ` (${t('tank.wallBoiledShare', { p: shown((100 * boiled) / mass, 3) })})` : ''}</dd>
+      </dl>
+      <p className="tank-hint" data-testid="tank-boiled-sum">{back ? t('tank.boiledBack', { all: shown(mass), walls: shown(boiled), back: shown(boiled - mass) }) : t('tank.boiledSum', { all: shown(mass), walls: shown(boiled), surface: shown(mass - boiled) })}</p>
+    </div>
+  )
+}
+
 /** The boil-off a day. The words beside it are part of it: a run of some seconds is no ship's daily rate. */
 function BoilOff({ r, t }: { r: TankResult; t: Translate }) {
   const q = r.boilOff
@@ -128,6 +146,7 @@ function RunSummary({ s, t, onOpenFile, onView }: { s: ShownResult; t: Translate
           </dl>
           <GasFacts r={r} t={t} />
           <WallFacts r={r} t={t} />
+          <BoiledFacts r={r} t={t} />
           <BoilOff r={r} t={t} />
           {r.broke ? <div className="notice-card warning" data-testid="tank-broke">{t('tank.broke')}</div> : null}
         </>
@@ -193,6 +212,7 @@ export function TankPlots({ results, flat, t }: { results: ShownResult[]; flat: 
         <TankPlot id="wallHeat" title={t('tank.wallHeat')} unit="W" xLabel={time} lines={own('wallHeat')} />
         <TankPlot id="wallT" title={t('tank.wallTemperature')} unit="K" xLabel={time} lines={own('wallTemperature')} />
         <TankPlot id="wallStored" title={t('tank.wallStored')} unit="kJ" xLabel={time} lines={own('wallStored', 1e-3)} />
+        <TankPlot id="wallBoiled" title={t('tank.wallBoiled')} unit="kg" xLabel={time} lines={own('wallBoiled')} />
       </div>
     </>
   )

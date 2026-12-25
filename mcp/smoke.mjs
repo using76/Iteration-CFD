@@ -68,7 +68,7 @@ check('every tool has a schema', (list.result?.tools ?? []).every((t) => t.input
 // A boil-off a day out of a run of seconds is easily taken for a ship's: both tools that can give one say what it is.
 const says = (name) => (list.result?.tools ?? []).find((t) => t.name === name)?.description ?? ''
 check('the boil-off caveat stands in ofgpu_solve and ofgpu_verify', ['ofgpu_solve', 'ofgpu_verify'].every((n) => /length of the run.*never a ship's daily boil-off rate/.test(says(n))))
-check('a closed tank, buoyancy and walls with an outside are sent to finerCells', /vof\.gasSpace.*vof\.buoyancy.*externalConvection.*finerCells/.test(says('ofgpu_verify')))
+check('a closed tank, buoyancy, boiling and walls with an outside are sent to finerCells', /vof\.gasSpace.*vof\.buoyancy.*phaseChange\.boiling.*externalConvection.*finerCells/.test(says('ofgpu_verify')))
 
 const cases = await call('tools/call', { name: 'ofgpu_list_cases', arguments: {} })
 check('ofgpu_list_cases', cases.result?.isError === false, (cases.result?.content?.[0]?.text ?? '').split('\n')[0])

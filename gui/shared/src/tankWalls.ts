@@ -4,6 +4,7 @@
 // beside them by its history. ofgpu-ultrafast alone reads these keys; its refusals are those of `read_thermal` and
 // `read_skin` (ultrafast-mode/src/case.rs), and what the layer leaves out is in ultrafast-mode/THEORY.md 16.5.
 import { caseSides, type TankForm, type TankWall } from './tank'
+import { boilsMore, tankBoilingBar, tankBoilingCurve, tankTooWarm, withTankBoiling } from './tankBoiling'
 import type { TankGasFault } from './tankGas'
 import { isNum, isObj, kindWords, obj, UNKNOWN_KEY, type Json } from './tankJson'
 
@@ -21,7 +22,7 @@ function places(json: unknown, all = false): WallPlace[] {
   const doc = obj(json)
   const rules = Array.isArray(doc.patches) ? doc.patches.map(obj) : []
   const own = obj(obj(doc.vof).tank).T
-  return [...rules.map((r, i) => ({ pointer: `/patches/${i}/T`, T: r.T, wall: r.kind === 'wall' })), { pointer: '/vof/tank/T', T: own, wall: true }].filter((p): p is WallPlace => isWallHistory(p.T) || (all && p.pointer === '/vof/tank/T' && isObj(p.T)))
+  return [...rules.map((r, i) => ({ pointer: `/patches/${i}/T`, T: r.T, wall: r.kind === 'wall' })), { pointer: '/vof/tank/T', T: own, wall: true }].filter((p): p is WallPlace => isWallHistory(p.T) || (all && isObj(p.T) && (p.pointer === '/vof/tank/T' || (p.wall && obj(obj(doc.vof).phaseChange).model === 'InterfaceHeat'))))
 }
 
 /** The places of a case with such a wall, as JSON pointers; none: ofgpu-vof can read its walls. */
@@ -40,6 +41,7 @@ export function withPlainWalls(json: unknown): unknown {
 }
 
 const KINDS = 'zeroGradient, fixedValue, fixedFluxTemperature'
+const NO_HEAT = 'a wall that passes heat needs vof.phaseChange, model InterfaceHeat, and this case has none; ofgpu-vof does not know externalConvection, "wall", "layer" or vof.tank either'
 
 /**
  * What ofgpu-ultrafast refuses of these walls, without the key in front, and of any `T` of `vof.tank`, which the schema
@@ -51,8 +53,16 @@ export function tankWallFaults(json: unknown): TankGasFault[] {
   const read = caseSides(obj(json))?.map((s) => `/patches/${s.rule}/T`)
   for (const { pointer: at, T, wall } of places(json, true)) {
     if (read && at.startsWith('/patches') && !read.includes(at)) continue
+    if (at === '/vof/tank/T' && obj(obj(json).vof).phaseChange === undefined) {
+      add(at, NO_HEAT)
+      continue
+    }
+    if (!isWallHistory(T) && at.startsWith('/patches')) {
+      if (T.type === 'fixedValue' && isNum(T.value) && !(T.value > 0)) add(`${at}/value`, `${T.value}; it is above zero`)
+      continue
+    }
     if (at.startsWith('/patches') && obj(obj(json).vof).phaseChange === undefined) {
-      add(at, "ofgpu-ultrafast solves a temperature with vof.phaseChange's model InterfaceHeat alone, and this case has none; ofgpu-vof runs it")
+      add(at, NO_HEAT)
       continue
     }
     const number = (o: Json, key: string, where: string, wrong: (v: number) => string | null) => {
@@ -154,11 +164,21 @@ function expErfc(x: number): number {
 
 /** THEORY.md 16.5: the layer stops growing after sqrt(2 H/(c g beta dT)); beta is nitrogen's at 1 atm, for a liquid whose own is not known. */
 const CONVECTION = { c: 0.13, beta: 5.67e-3, g: 9.81 }
-/** The warmest wall, K above the liquid, that THEORY.md 16.6 holds against a resolved layer. It names no superheat at which boiling starts. */
-export const WALL_TRIED = 1
+/**
+ * How far above the liquid a wall stays that lets in `q` W/m2, once liquid rises along it: turbulent free convection on a
+ * tall wall, Nu = 0.13 Ra^(1/3). The resting layer lets such a wall warm without end, up to where any curve would boil.
+ */
+function risingLiquid(f: TankForm, q: number): number {
+  const { rho, mu, cp, kappa } = f.liquid
+  const beta = f.beta || f.fluid?.beta || CONVECTION.beta
+  const h = 0.13 * kappa! * Math.cbrt((CONVECTION.g * beta * rho * rho * cp!) / (mu * kappa!))
+  return (Math.max(q, 0) / h) ** 0.75
+}
+/** Measurements of boiling scatter round the curve by this much (THEORY.md 17.1): where the heat of a wall is fixed by what is outside, boiling is only spoken of beyond it. */
+const CURVE_SCATTER = 3
 
 export interface TankWallLimits {
-  /** The warmest the wall is where liquid touches it, K above boiling; null: not more above the liquid than has been tried. */
+  /** Where boiling matters (THEORY.md 17.2): at some moment of the run its curve passes more than the layer conducts, or the wall is too hot to be wetted. Then the warmest the wall is where liquid touches it, K above boiling; else null. */
   boils: number | null
   /** From when a real layer is thinner than the one computed, s, where that takes heat off this wall; null: not in this run. */
   thins: number | null
@@ -166,7 +186,7 @@ export interface TankWallLimits {
   dry: boolean
 }
 
-/** What THEORY.md 16.5 says the walls' heat leaves out, held against this tank. The wall's temperature is that beside resting liquid. */
+/** What THEORY.md 16.5 and 17 say the walls' heat leaves out, held against this tank. The wall's temperature is that beside resting liquid, boiling not counted. */
 export function tankWallLimits(f: TankForm): TankWallLimits {
   const out: TankWallLimits = { boils: null, thins: null, dry: false }
   const [q, w] = [f.evaporation, f.wall]
@@ -180,7 +200,26 @@ export function tankWallLimits(f: TankForm): TankWallLimits {
   // A wall with a heat of its own that starts as warm as the gas brings that to the first wave that wets it.
   const start = 'own' in w && w.own ? (w.own.start ?? (f.motion ? Math.max(q.liquidT, q.gasT) : q.liquidT)) : q.liquidT
   const hot = w.kind === 'temperature' ? w.T : Math.max(start, q.liquidT + rise)
-  if (hot > q.boilingT && hot - Math.max(q.liquidT, q.boilingT) > WALL_TRIED * (1 + 1e-9)) out.boils = hot - q.boilingT
+  const curve = tankBoilingCurve(f.fluid)
+  const own = 'own' in w && w.own ? w.own.capacity : 0
+  // The wall's temperature and what the layer takes from it, for its own heat alone and for what comes from outside or is held.
+  const sides: Array<(s: number) => [number, number]> = [
+    (s) => {
+      const f0 = own ? expErfc((e * Math.sqrt(s)) / own) : 0
+      return [q.liquidT + (start - q.liquidT) * f0, own ? (start - q.liquidT) * (e / Math.sqrt(Math.PI * s) - (e * e * f0) / own) : 0]
+    },
+    (s) => {
+      if (w.kind === 'temperature') return [w.T, (e * (w.T - q.liquidT)) / Math.sqrt(Math.PI * s)]
+      if (w.kind === 'flux') return [q.liquidT + Math.min((2 * w.q * Math.sqrt(s / Math.PI)) / e, risingLiquid(f, w.q)), CURVE_SCATTER * w.q]
+      if (w.kind !== 'outside') return [q.liquidT, 0]
+      const T = q.liquidT + Math.min((w.TInf - q.liquidT) * (1 - expErfc((h * Math.sqrt(s)) / e)), risingLiquid(f, h * (w.TInf - q.liquidT)))
+      return [T, CURVE_SCATTER * h * (w.TInf - T)]
+    },
+  ]
+  const passes = w.kind !== 'insulated' || own > 0
+  // Above the liquid too: warm liquid alone does not make a wall boil.
+  const moments = Array.from({ length: 41 }, (_, i) => t * 10 ** (i / 10 - 4))
+  if (passes && moments.some((s) => sides.some((side, i) => (i > 0 || own > 0) && (([T, flux]) => boilsMore(curve, T - Math.max(q.liquidT, q.boilingT), flux))(side(s))))) out.boils = hot - q.boilingT
   const height = f.level ?? 0
   const dT = w.kind === 'temperature' ? w.T - q.liquidT : rise
   const from = height > 0 && dT > 0 ? Math.sqrt((2 * height) / (CONVECTION.c * CONVECTION.g * (f.beta || f.fluid?.beta || CONVECTION.beta) * dT)) : Infinity
@@ -189,6 +228,18 @@ export function tankWallLimits(f: TankForm): TankWallLimits {
   // The gas in the same way; from a tenth of the way there it shows.
   out.dry = w.kind === 'outside' && h > (0.1 * eGas) / Math.sqrt(Math.PI * t)
   return out
+}
+
+/**
+ * Boiling switched on where a change made the wall hot enough for it, and off where the program would no longer take it.
+ * Only the change that brings the wall there switches it on: whoever then switches it off is not asked again. `fresh`: a
+ * tank not in a file yet, whose every change counts; in a case that is there it is the walls' alone.
+ */
+export function withBoilingDefault(was: TankForm, now: TankForm, fresh: boolean): TankForm {
+  if (now.evaporation?.boiling) return tankBoilingBar(now) ? withTankBoiling(now, false) : now
+  if (!now.evaporation || was.evaporation?.boiling || tankBoilingBar(now) || !(fresh || JSON.stringify(was.wall) !== JSON.stringify(now.wall))) return now
+  const on = withTankBoiling(now, true)
+  return tankWallLimits(now).boils !== null && tankWallLimits(was).boils === null && !tankTooWarm(on) ? on : now
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +257,8 @@ export interface TankWallHeat {
   mean: number
   /** The same for each wall by the name in the case, W. */
   byWall: Record<string, number>
+  /** Liquid that boiled at the walls, kg, a part of what evaporated (`wallBoiled`); absent where the case does not compute boiling. */
+  boiled?: number
 }
 
 /** The heat of the walls from the whole table; null when it has none. */
@@ -216,5 +269,6 @@ export function tankWallHeat(h: { columns: string[]; rows: Array<Array<number | 
   const sum = (i: number) => h.rows.reduce((s, r, k) => (k ? s + (r[i] ?? 0) * ((r[0] ?? 0) - (h.rows[k - 1][0] ?? 0)) : 0), 0)
   const intoFluid = sum(at)
   const stored = h.rows.at(-1)![h.columns.indexOf('wallStored')] ?? 0
-  return { intoFluid, stored, outside: intoFluid + stored, mean: intoFluid / end, byWall: Object.fromEntries(h.columns.flatMap((c, i) => (c.startsWith('wallHeat_') ? [[c.slice(9), sum(i) / end]] : []))) }
+  const boiled = h.rows.at(-1)![h.columns.indexOf('wallBoiled')]
+  return { ...(typeof boiled === 'number' && { boiled }), intoFluid, stored, outside: intoFluid + stored, mean: intoFluid / end, byWall: Object.fromEntries(h.columns.flatMap((c, i) => (c.startsWith('wallHeat_') ? [[c.slice(9), sum(i) / end]] : []))) }
 }

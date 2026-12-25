@@ -1,6 +1,6 @@
 // The tank tab (GUI-02): the form says what a tank is before it says what a solver needs, the plots draw
 // the numbers of the table, and a result carries its state and the program's own warnings.
-import { newTankForm, parseTankHistory, tankBoilOff, tankVolume, ViewerCommandSchema, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, type TankForm, type TankSaturated, type TankResult, type TankResultsReply } from '@cfd/shared'
+import { newTankForm, parseTankHistory, tankBoilOff, tankVolume, ViewerCommandSchema, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, type TankForm, type TankSaturated, type TankResult, type TankResultsReply } from '@cfd/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { tx, type UiKey } from '../i18n/extra'
@@ -73,6 +73,33 @@ describe('the tank form', () => {
     expect(text(render(f, en))).not.toMatch(/[가-힣]|tank\.[a-z]/)
     for (const [wall, ids] of [[{ kind: 'insulated' }, ['tank-wallOwn']], [{ kind: 'temperature', T: 25, layer: 'age' }, ['tank-wallLayer']]] as const) for (const id of ['tank-wallOwn', 'tank-wallLayer']) expect(render({ ...hot, wall }).includes(`data-testid="${id}"`), `${wall.kind} ${id}`).toBe((ids as readonly string[]).includes(id))
     expect(render(hot)).not.toContain('data-testid="tank-wallU"')
+  })
+
+  it('GUI-07: boiling at the walls: offered where the program takes it, the reason in one line elsewhere, its limit under the details, in both languages', () => {
+    const table = { name: 'parahydrogen', pressure: 101325, TSat: 20.27, latentHeat: 4.46e5, sigma: 1.9e-3, molarMass: 2.016e-3, liquid: { rho: 70.8, mu: 1.3e-5, cp: 9729, kappa: 0.1 }, vapour: { rho: 1.34, mu: 1.08e-6, cp: 12028, kappa: 0.0167 } } as const
+    const f: TankForm = { ...withTankSaturated(withTankEvaporation(form, true), table), wall: { kind: 'outside', h: 0.05, TInf: 300 } }
+    const off = (html: string) => /<button[^>]*disabled=""[^>]*>계산함/.test(html.slice(html.indexOf('data-testid="tank-boiling"')))
+    expect(off(render(f))).toBe(false)
+    expect(render(f)).not.toContain('tank-bulkSuperheat')
+    const none = render({ ...f, wall: { kind: 'insulated' } })
+    expect([off(none), text(none).includes('열이 지나는 벽이 있어야 합니다')]).toEqual([true, true])
+    const own = render({ ...f, sigma: 5e-3 })
+    expect([off(own), text(own).includes('유체를 목록에서 고르고')]).toEqual([true, true])
+    const on = withTankBoiling(f, true)
+    const html = render(on)
+    expect(html.indexOf('tank-bulkSuperheat')).toBeGreaterThan(html.indexOf('data-testid="tank-details"'))
+    const said = (t = ko) => renderToStaticMarkup(<TankFormView form={on} isNew t={t} onChange={() => {}} boilingSet />)
+    expect(text(said())).toContain('"계산함"으로 바꿨습니다'.replaceAll('"', '&quot;'))
+    expect(html).not.toContain('tank-boiling-set')
+    expect(text(said(en))).not.toMatch(/[가-힣]|tank\.[a-z]/)
+  })
+
+  it('C402: liquid colder than boiling reads as below it', () => {
+    const f = withTankEvaporation(form, true)
+    const at = (dT: number, t = ko) => text(render({ ...f, evaporation: { ...f.evaporation!, liquidT: f.evaporation!.boilingT + dT } }, t))
+    expect(at(-0.0269)).toContain('끓는점보다 0.0269 K 낮음')
+    expect(at(-0.0269, en)).toContain('0.0269 K below boiling')
+    expect(at(1)).toContain('끓는점보다 1 K 높음')
   })
 
   it('says how much liquid is in it, from its shape', () => {
@@ -180,6 +207,8 @@ describe('the buttons', () => {
     expect(tankRunArgs('fast', f, 30, 'ko')).toContainEqual({ flag: '-write', value: 0.4 })
     expect(tankRunArgs('accurate', f, 30, 'ko')).toContainEqual({ flag: '-writeInterval', value: 0.4 })
     expect(tankRunArgs('accurate', f, 0, 'ko').map((a) => a.flag)).not.toContain('-writeInterval')
+    // C402: all the digits, or the last picture falls a sliver before the end.
+    for (const endTime of [10, 1.4, 7.3]) expect(30 * Number(tankRunArgs('fast', { ...form, endTime }, 30, 'ko')[0].value)).toBeCloseTo(endTime, 13)
     expect(tankRunArgs('verify', withTankShape(f, { shape: 'box' }), 30, 'ko')[0]).toEqual({ flag: '-with', value: 'ofgpu-vof' })
     // The accurate program evaporates only where the vapour can leave.
     expect(tankRunArgs('verify', { ...f, top: 'closed' }, 30, 'ko')[0]).toEqual({ flag: '-fine', value: true })
@@ -332,6 +361,20 @@ describe('the results', () => {
     for (const id of ['wallHeat', 'wallT', 'wallStored']) expect(html).toContain(`tank-plot-${id}`)
     expect(text(show(reply([result({ walls: { ...walls, stored: 600, outside: 14600 }, history })]), en))).toContain('14 kJ = from outside 14.6 kJ − kept by the walls 600 J')
     expect(show(reply([result()]))).not.toContain('tank-wall-facts')
+  })
+
+  it('GUI-07: what boiled at the walls, its share of what evaporated, and a line that adds up, also where the surface condenses', () => {
+    const of = (boiled: number, all: number, t = ko) => {
+      const history = { columns: ['t', 'evaporatedMass', 'wallHeat', 'wallStored', 'wallBoiled'], rows: [[0, 0, 0, 0, 0], [10, all, 1900, -13600, boiled]], total: 2 } as TankResult['history']
+      return show(reply([result({ walls: { intoFluid: 14000, stored: -13600, outside: 400, mean: 1400, byWall: { x0: 1400 }, boiled }, history })]), t)
+    }
+    const html = of(0.03, 0.04)
+    expect(text(html)).toContain('0.03 kg (증발량의 75 %)')
+    expect(text(html)).toContain('증발량 0.04 kg = 벽에서 끓은 양 0.03 kg + 수면에서 증발한 양 0.01 kg')
+    expect(html).toContain('tank-plot-wallBoiled')
+    expect(text(of(0.04, 0.03, en))).toContain('Evaporated 0.03 kg = boiled at the walls 0.04 kg − turned back to liquid at the surface 0.01 kg')
+    expect(text(of(0.04, 0.03, en))).not.toMatch(/% of what evaporated|[가-힣]/)
+    expect(show(reply([result()]))).not.toContain('tank-boiled')
   })
 
   it('C388: the ticks of a narrow range do not read the same', () => {

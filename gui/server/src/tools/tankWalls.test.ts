@@ -94,7 +94,7 @@ describe('case_validate', () => {
     expect(refused).toBeGreaterThan(40)
   }, 240_000)
 
-  it.skipIf(!knows)('without evaporation such a wall is judged as the program judges it', async () => {
+  it.skipIf(!knows)('without evaporation such a wall is refused, on the box and round the tank, in the words of the program', async () => {
     for (const where of ['patches', 'tank'] as const) {
       const t = JSON.stringify(parseJsonc(made(out, where, (d) => {
         for (const k of ['phaseChange', 'gasSpace', 'fluid', 'pressure']) delete d.vof[k]
@@ -108,11 +108,9 @@ describe('case_validate', () => {
       await fsp.writeFile(file, t)
       const { ok, lines } = await checkTank(file, ctx)
       const said = lines.join('\n')
-      // Round a tank the program reads the wall and has no use for it.
-      expect(ok, said).toBe(where === 'tank')
+      expect(ok, said).toBe(false)
       const e = (await validateCaseText(t, 'cases/w.jsonc', ws.root)).errors.find((x) => x.pointer.endsWith('/T'))
-      if (ok) expect(e).toBeUndefined()
-      else expect(said).toContain(`.T: ${e?.message}`)
+      expect(said).toContain(`.T: ${e?.message}`)
     }
   })
 

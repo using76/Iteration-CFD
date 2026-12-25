@@ -16,6 +16,7 @@ import { z } from 'zod'
 import type { Locale } from './i18n'
 import { barOf, OFGPU_VOF_READS_FLUID, tankPhaseNames, TankSaturatedSchema, withTankNumbers, type TankCryogen, type TankSaturated } from './tankFluid'
 import { isNum, isObj, obj, type Json } from './tankJson'
+import { BULK_SUPERHEAT, tankBoilingBar, tankTooWarm } from './tankBoiling'
 import { isWallFastOnly, isWallHistory, tankWallLimits } from './tankWalls'
 
 type Vec3 = [number, number, number]
@@ -94,6 +95,8 @@ export const TankFormSchema = z.object({
       layer: z.enum(['age', 'none']).describe('age: the thin warm layer under the surface by its law; none: by the cells (ofgpu-vof alone)'),
       layerAge: z.number().nonnegative().describe('How old that layer is at the start, s'),
       renewal: z.enum(['breaking', 'none']).nullable().describe('With layer age. null = not stated, and then "breaking" in both programs'),
+      boiling: z.boolean().default(false).describe('Liquid boils at walls that are hot enough (vof.phaseChange.boiling "poolBoiling"; ofgpu-ultrafast alone). Needs the fluid by name and a wall that passes heat'),
+      bulkSuperheat: z.number().positive().nullable().default(null).describe('With boiling: how far above boiling the liquid itself may be, K; null = the 2 of the program'),
     })
     .nullable(),
   closed: z
@@ -184,11 +187,11 @@ export function tankFluidOf(f: TankForm): TankFluidId | null {
 export const tankGasStart = (f: TankForm): number | null => (f.closed ? (f.closed.pressure ?? f.fluid?.pressure ?? null) : null)
 
 /**
- * The case states its fluid by name: because the file does, or because a closed tank or buoyancy needs what the name alone
+ * The case states its fluid by name: because the file does, or because a closed tank, buoyancy or boiling needs what the name alone
  * gives (saturation and the gas at every pressure, and how the liquid expands, which the `fluid` command does not print).
  * Only ofgpu-ultrafast runs those, so the name costs nothing.
  */
-export const tankStatesName = (f: TankForm): boolean => f.fluid !== null && (f.fluid.named || ((f.closed !== null || f.buoyancy) && !tankOwnNumbers(f).length))
+export const tankStatesName = (f: TankForm): boolean => f.fluid !== null && (f.fluid.named || ((f.closed !== null || f.buoyancy || f.evaporation?.boiling === true) && !tankOwnNumbers(f).length))
 
 /** The pressure the round numbers of a fluid are of, Pa. */
 const ROUND_PRESSURE: Partial<Record<TankFluid['id'], number>> = { LN2: 101325, LH2: 101325, LCO2: 700000 }
@@ -242,7 +245,7 @@ export function withTankSaturated(f: TankForm, t: TankSaturated): TankForm {
 export function withTankEvaporation(f: TankForm, on: boolean): TankForm {
   if (!on) return { ...f, evaporation: null, closed: null, buoyancy: false, beta: null }
   const wall: TankWall = f.wall.kind === 'unstated' ? { kind: 'insulated' } : f.wall
-  const start = (T: number, latentHeat: number): TankForm['evaporation'] => ({ boilingT: T, latentHeat, liquidT: kelvin(T + 1), gasT: kelvin(T), layer: 'age', layerAge: 0, renewal: null })
+  const start = (T: number, latentHeat: number): TankForm['evaporation'] => ({ boilingT: T, latentHeat, liquidT: kelvin(T + 1), gasT: kelvin(T), layer: 'age', layerAge: 0, renewal: null, boiling: false, bulkSuperheat: null })
   const t = f.fluid
   if (t) return { ...f, wall, liquid: { ...f.liquid, cp: f.liquid.cp ?? t.liquid.cp, kappa: f.liquid.kappa ?? t.liquid.kappa }, gas: { ...f.gas, cp: f.gas.cp ?? t.vapour.cp, kappa: f.gas.kappa ?? t.vapour.kappa }, evaporation: start(t.TSat, t.latentHeat) }
   const q = TANK_FLUIDS.find((x) => x.id === tankFluidOf({ ...f, evaporation: null }))
@@ -540,7 +543,8 @@ export interface TankCost {
  * Measured on one RTX 5070 Ti (ultrafast-mode/README.md): the fast solver makes 605 steps/s on 0.4 million cells and 89
  * on 3.2 million, ofgpu-vof 5.8 and 0.7. The step of a run is guessed: the liquid is taken to move at half of
  * sqrt(g x level), and the steps are held as each program holds them (Courant number 2 and a fortieth of the shortest
- * period; 0.4 and the longest step the case allows).
+ * period; 0.4 and the longest step the case allows). Boiling made a step 31 % longer in the one tank measured
+ * (THEORY.md 17.6: hydrogen, 393 thousand cells, walls 2.8 K above boiling); near boiling it costs nothing that shows.
  */
 export function tankCost(f: TankForm): TankCost {
   const cells = f.cells[0] * f.cells[1] * f.cells[2]
@@ -549,7 +553,7 @@ export function tankCost(f: TankForm): TankCost {
   const shortest = f.motion ? Math.min(Infinity, ...TANK_MOVES.flatMap((m) => f.motion!.moves[m].map((q) => q.period))) : Infinity
   const fastSteps = f.endTime / Math.min((2 * h) / u, shortest / 40)
   const slowSteps = f.endTime / Math.min((0.4 * h) / u, f.accurateStep ?? Infinity)
-  return { cells, fast: 0.5 + fastSteps * (3e-4 + cells / 2.7e8), accurate: 2 + slowSteps * (0.033 + cells / 2.6e6) }
+  return { cells, fast: 0.5 + fastSteps * (3e-4 + cells / 2.7e8) * (f.evaporation?.boiling ? 1.31 : 1), accurate: 2 + slowSteps * (0.033 + cells / 2.6e6) }
 }
 
 /** The longest step to allow ofgpu-vof on this mesh: half of what a long wave needs to cross a cell. */
@@ -698,11 +702,13 @@ export function readTankForm(source: unknown, table: TankSaturated | null = null
   if (isObj(vof.phaseChange)) {
     const q = vof.phaseChange
     if (q.model !== 'InterfaceHeat' || (q.kinetics !== undefined && q.kinetics !== null && q.kinetics !== 'none') || !isNum(q.TSat) || !isNum(q.latentHeat)) return no('evaporation', `the evaporation model ${String(q.model)}${q.kinetics ? ` with kinetics ${String(q.kinetics)}` : ''} is not the one the form sets (InterfaceHeat, the surface held at boiling)`)
+    if (q.boiling !== undefined && q.boiling !== 'none' && q.boiling !== 'poolBoiling') return no('evaporation', `vof.phaseChange.boiling is ${JSON.stringify(q.boiling)}: the form knows "poolBoiling" and "none"`)
     if (!isNum(initial.T)) return no('evaporation', 'evaporation is on and initial.T is not stated')
     form.evaporation = {
       boilingT: q.TSat, latentHeat: q.latentHeat, gasT: initial.T, liquidT: start && isNum(regions[0].T) ? regions[0].T : initial.T,
       layer: q.layer === 'age' ? 'age' : 'none', layerAge: isNum(q.initialAge) ? q.initialAge : 0,
       renewal: q.renewal === 'breaking' || q.renewal === 'none' ? q.renewal : null,
+      boiling: q.boiling === 'poolBoiling', bulkSuperheat: q.boiling === 'poolBoiling' && isNum(q.bulkSuperheat) && q.bulkSuperheat > 0 ? q.bulkSuperheat : null,
     }
     const walls = t ? [t.T] : sides.filter((s, i) => s.kind === 'wall' && !(flat && i >= 4)).map((s) => s.T)
     const kinds = walls.map(readWall)
@@ -911,7 +917,7 @@ function overlay(f: TankForm, json: Json | null, frame: TankFrame, topAsRead: Ta
       phases: [phase(f.liquid, 0), phase(f.gas, 1)],
       sigma: f.sigma,
       motion: motion ?? undefined,
-      phaseChange: heat ? { model: 'InterfaceHeat', TSat: heat.boilingT, latentHeat: heat.latentHeat, layer: heat.layer, initialAge: heat.layer === 'age' && heat.layerAge ? heat.layerAge : undefined, renewal: heat.layer === 'age' ? (heat.renewal ?? undefined) : undefined } : undefined,
+      phaseChange: heat ? { model: 'InterfaceHeat', TSat: heat.boilingT, latentHeat: heat.latentHeat, layer: heat.layer, initialAge: heat.layer === 'age' && heat.layerAge ? heat.layerAge : undefined, renewal: heat.layer === 'age' ? (heat.renewal ?? undefined) : undefined, boiling: heat.boiling ? 'poolBoiling' : undefined, bulkSuperheat: heat.boiling ? (heat.bulkSuperheat ?? undefined) : undefined } : undefined,
       gasSpace: f.closed ? { pressure: named ? undefined : (tankGasStart(f) ?? undefined), vent: f.closed.vent === null ? undefined : { setPressure: f.closed.vent } } : undefined,
       buoyancy: f.buoyancy || undefined,
       tank,
@@ -982,8 +988,8 @@ export function tankEdits(json: unknown, form: TankForm, table: TankSaturated | 
   const full = read.form.fluid?.named ? withTankNumbers(source, read.form.fluid) : source
   const f = { ...form, flat: read.form.flat }
   const [was, r] = [read.form.fluid?.named ?? false, read.form]
-  // A closed or buoyant tank whose file has numbers keeps them, unless buoyancy now needs what the name alone gives.
-  const names = tankStatesName(f) && (f.fluid!.named || !(r.closed || r.buoyancy) || (f.buoyancy && f.beta === null))
+  // A closed or buoyant tank whose file has numbers keeps them, unless buoyancy or boiling now needs what the name alone gives.
+  const names = tankStatesName(f) && (f.fluid!.named || !(r.closed || r.buoyancy) || (f.buoyancy && f.beta === null) || f.evaporation?.boiling === true)
   const written = (g: TankForm, named: boolean, mode: 'before' | 'after' | 'anew') => {
     const o = overlay(g, full, read.frame, r.top, named)
     return named ? withoutTable(o, source, g.fluid, mode) : o
@@ -1115,6 +1121,7 @@ export function tankNotes(f: TankForm): TankNote[] {
     if ([f.liquid, f.gas].some((p) => !p.cp || !p.kappa)) add('error', 'heatNumbers', '증발을 계산하려면 액체와 기체의 비열과 열전도도가 필요합니다.', 'Evaporation needs the specific heat and the conductivity of both fluids.')
     if (heat.layer === 'none') add('warning', 'layer', '표면 바로 아래의 얇은 온도층을 계산하지 않습니다. 칸이 그 층보다 크면 증발량이 크게 어긋납니다. 빠른 계산은 이 설정을 받지 않습니다.', "The thin warm layer under the surface is left to the cells; on cells wider than the layer the evaporation is far off. The fast program refuses this setting.")
     if (heat.liquidT <= heat.boilingT) add('info', 'cold', '액체가 끓는점보다 따뜻하지 않아 액체의 열로는 증발하지 않습니다.', "The liquid is not above its boiling point, so its own heat evaporates nothing.")
+    if (tankTooWarm(f)) add('error', 'tooWarm', `액체가 끓는점보다 ${short(heat.liquidT - heat.boilingT)} K 뜨거워 저절로 끓습니다. 이 계산은 벽에서 끓는 것만 풀고, 액체가 끓는점보다 ${short(heat.bulkSuperheat ?? BULK_SUPERHEAT)} K 넘게 뜨거우면 시작하지 않습니다. 처음 액체 온도를 낮추세요.`, `The liquid is ${short(heat.liquidT - heat.boilingT)} K above boiling and would boil by itself. Boiling is solved at the walls alone, and with liquid more than ${short(heat.bulkSuperheat ?? BULK_SUPERHEAT)} K above boiling the run does not start. Lower the temperature of the liquid at the start.`)
     if (f.wall.kind === 'unstated') add('warning', 'wall', '벽의 온도 조건이 파일에 없습니다. 빠른 계산은 단열로, 정확한 계산은 처음 온도로 고정한 벽으로 풀어 서로 다른 문제가 됩니다. 고쳐서 저장하면 단열로 적습니다.', 'The file states nothing for the walls. The fast program insulates them and the accurate one holds them at their first temperature: two different problems. Saving a change writes them as insulated.')
   }
   const gas = f.closed
@@ -1135,6 +1142,10 @@ export function tankNotes(f: TankForm): TankNote[] {
     if (TANK_MOVES.some((m) => f.motion!.moves[m].length > TANK_MAX_HARMONICS)) add('error', 'harmonics', `한 방향에 겹칠 수 있는 움직임은 ${TANK_MAX_HARMONICS}개까지입니다.`, `One direction takes ${TANK_MAX_HARMONICS} harmonics.`)
     if (f.flat && (['surge', 'pitch', 'yaw'] as const).some((m) => f.motion!.moves[m].length)) add('error', 'flatMotion', '단면으로 풀 때는 좌우 이동, 위아래 이동, 롤만 줄 수 있습니다.', 'A slice takes sway, heave and roll only.')
   }
+  // One room of the pressure for two: a closed tank is refused as the run starts, a held one runs on (THEORY.md 12.6).
+  const parted = f.baffles.some((b) => !b.holes.length && b.min === null && b.max === null)
+  if (parted && gas) add('error', 'plateDivides', '구멍 없는 칸막이가 밀폐 탱크를 두 방으로 나눕니다. 프로그램은 기체 압력을 하나로 보기 때문에 이런 탱크를 계산하지 않습니다. 칸막이에 칸 하나보다 큰 구멍을 내거나 크기를 줄이세요.', 'A plate without a hole parts the closed tank into rooms. The program knows one gas at one pressure and does not run such a tank. Give the plate a hole larger than a cell, or make it smaller.')
+  if (parted && !gas) add('warning', 'plateDivides', '구멍 없는 칸막이가 탱크를 두 방으로 나눕니다. 프로그램은 압력을 한 방처럼 풀기 때문에 액체의 움직임과 양이 틀릴 수 있습니다. 칸막이에 칸 하나보다 큰 구멍을 내거나 방마다 따로 계산하세요.', 'A plate without a hole parts the tank into rooms. The pressure is solved as that of one room, so the motion and the amount of the liquid may come out wrong. Give the plate a hole larger than a cell, or run each room by itself.')
   if (out.some((n) => n.level === 'error')) return out
 
   for (const r of tankResonances(f).filter((r) => r.near)) {
@@ -1147,13 +1158,22 @@ export function tankNotes(f: TankForm): TankNote[] {
   if (gas) add('info', 'closed', '밀폐 탱크는 빠른 계산만 풉니다. 정확한 계산은 기체 압력이 일정하다고 보기 때문입니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program runs a closed tank: the accurate one holds the pressure of the gas. The check compares the fast program with itself on finer cells: a test of the cells, not a second opinion.')
   else if (f.buoyancy) add('info', 'buoyancy', '부력은 빠른 계산에만 있습니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program has buoyancy. The check compares it with itself on finer cells: a test of the cells, not a second opinion.')
   else if (tankAccurateBar(f) === 'walls') add('info', 'walls', '이런 벽은 빠른 계산만 풉니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program knows such walls. The check compares it with itself on finer cells: a test of the cells, not a second opinion.')
-  // One pressure of the gas for two rooms: ofgpu-ultrafast diverges within steps, or on other cells does not (GUI-06).
-  if (f.closed && f.baffles.some((b) => !b.holes.length && b.min === null && b.max === null)) add('warning', 'plateDivides', '구멍 없는 칸막이가 밀폐 탱크를 두 방으로 나눕니다. 프로그램은 기체 압력을 하나로 보기 때문에 계산이 중간에 멈추거나 값이 틀릴 수 있습니다. 칸막이에 구멍을 내거나 크기를 줄이세요.', 'A plate without a hole divides the closed tank into two rooms. The program knows one gas pressure, so the run can break off or give wrong numbers. Give the plate a hole or make it smaller.')
   const byTime = isWallFastOnly(f.wall) && !('layer' in f.wall && f.wall.layer === 'none')
   if (f.buoyancy && !byTime) add('info', 'buoyancyWall', '벽 옆의 흐름은 칸보다 훨씬 얇습니다. 흐름의 방향과 온도층은 나오지만 벽이 전하는 열의 크기는 믿지 마세요.', 'The flow along a wall is far thinner than a cell: the direction of the flow and the layers of temperature come out, the heat a wall passes does not.')
   const limits = tankWallLimits(f)
-  if (limits.boils !== null) add('warning', 'wallBoils', `액체에 닿는 벽이 끓는점보다 최대 ${short(limits.boils, 2)} K 뜨겁습니다. 벽이 몇 K만 뜨거워도 액체가 벽에서 끓어 열이 훨씬 많이 들어오는데, 이 계산에는 끓음이 없습니다. 벽에서 들어오는 열과 증발량이 실제보다 적게 나옵니다.`, `Where liquid touches it the wall is up to ${short(limits.boils, 2)} K above the boiling point. Some kelvin are enough for liquid to boil on a wall and take far more heat, and this calculation has no boiling: the walls' heat and the evaporation come out too small.`)
-  if (limits.thins !== null) add('warning', 'wallThins', `벽을 따라 데워진 액체가 오르는 흐름은 계산에 없습니다. 이 탱크에서는 약 ${short(limits.thins, 2)}초부터(어림) 벽에서 들어오는 열이 실제보다 적고, 길게 계산할수록 더 적습니다.`, `Liquid that rises along the warm wall is not in the calculation. In this tank the heat from the wall is too small from about ${short(limits.thins, 2)} s on (an estimate), the more the longer the run.`)
+  const boiling = heat?.boiling === true
+  const above = limits.boils === null ? '' : short(limits.boils, 2)
+  if (limits.boils !== null && !boiling) {
+    const cannot = tankBoilingBar(f) === 'fluid'
+    add('warning', 'wallBoils', `액체에 닿는 벽이 끓는점보다 최대 ${above} K 뜨거워, 벽에서 액체가 끓으며 가져가는 열이 얇은 온도층이 전하는 열보다 많습니다. 이 계산은 끓음을 넣지 않아 벽에서 들어오는 열이나 증발량이 실제보다 적게 나옵니다. ${cannot ? '끓음을 넣으려면 유체를 목록에서 고르세요. 직접 정한 값으로는 계산하지 못합니다.' : '"벽에서 끓기"를 "계산함"으로 두세요.'}`, `Where liquid touches it the wall is up to ${above} K above boiling, and liquid boiling at it takes more heat than the thin layer conducts. Boiling is left out here: the heat from the walls or the evaporated mass comes out too small. ${cannot ? 'To include it take the fluid from the list; numbers of your own do not do.' : 'Set "Boiling at the walls" to "Computed".'}`)
+  }
+  if (boiling) {
+    const untried = f.fluid && (f.fluid.name === 'methane' || f.fluid.name === 'carbonDioxide')
+    add('warning', 'boilingCurve', `벽에서 끓는 열은 두세 배까지 틀릴 수 있습니다. 문헌에서 잰 값들이 그만큼 흩어져 있고, 벽의 거칠기와 방향은 계산에 없습니다.${untried ? ' 이 유체는 잰 값과 견주어 본 적도 없습니다.' : ''}`, `The heat of boiling at the walls may be wrong by a factor of two or three: measurements scatter that much, and the roughness and the direction of the wall are not in the calculation.${untried ? ' For this fluid there is no comparison with measurements at all.' : ''}`)
+    if (gas && gas.vent !== tankGasStart(f)) add('warning', 'boilingCells', '압력이 오르는 밀폐 탱크에서는 벽에서 끓은 양과 압력이 칸 크기에 따라 달라집니다. 1.2 m 질소 탱크를 길이 방향 24, 48, 96칸으로 풀면 끓은 양이 403, 511, 592 g, 압력 상승이 0.33, 0.41, 0.46 bar였습니다. 값을 쓰기 전에 "검증"(칸을 더 잘게 나눈 계산)으로 확인하세요. 벽에서 나온 열은 2 % 안에서 같았습니다.', 'In a closed tank whose pressure rises, the mass that boils at the walls and the pressure depend on the cells. A nitrogen tank of 1.2 m on 24, 48 and 96 cells along its length boiled 403, 511 and 592 g, and the pressure rose by 0.33, 0.41 and 0.46 bar. Run the check, which takes finer cells, before you use a figure. The heat from the walls was the same to 2 %.')
+  }
+  // Where a held wall boils, the curve and not the layer sets its heat.
+  if (limits.thins !== null && !(boiling && limits.boils !== null && f.wall.kind === 'temperature')) add('warning', 'wallThins', `벽을 따라 데워진 액체가 오르는 흐름은 계산에 없습니다. 이 탱크에서는 약 ${short(limits.thins, 2)}초부터(어림) 벽에서 들어오는 열이 실제보다 적고, 길게 계산할수록 더 적습니다.`, `Liquid that rises along the warm wall is not in the calculation. In this tank the heat from the wall is too small from about ${short(limits.thins, 2)} s on (an estimate), the more the longer the run.`)
   if (limits.dry) add('warning', 'wallDry', '기체에 닿은 마른 벽에서는 들어오는 열이 실제보다 적을 수 있습니다. 벽 옆에서 기체가 도는 흐름이 계산에 없기 때문입니다.', 'Where the wall is dry its heat may be too small: the gas that stirs beside it is not in the calculation.')
   if (tankAccurateBar(f) === 'sealed') add('info', 'sealed', '위가 막힌 탱크의 증발은 빠른 계산만 풉니다. 이때 압력은 일정하다고 봅니다. 압력이 오르는 것을 보려면 기체 압력을 "밀폐"로 바꾸세요. 정확한 계산은 증기가 빠져나갈 곳이 있어야 하므로, 견주려면 "탱크 위"를 열림으로 바꾸세요.', 'Only the fast program evaporates under a closed top, and it holds the pressure. To see the pressure rise, set the gas pressure to "Closed tank". The accurate program needs a way out for the vapour: to compare with it, open the top.')
   if (tankAccurateBar(f) === 'shape') add('info', 'shape', '정확한 계산 프로그램은 이 탱크 모양이나 칸막이를 모릅니다. 빠른 계산만 됩니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다.', 'The accurate program does not know this shape or these baffles: only the fast one runs it, and is checked against itself on finer cells.')
@@ -1174,13 +1194,13 @@ export function tankNotes(f: TankForm): TankNote[] {
 export const tankNeedsFast = (f: TankForm): boolean => tankAccurateBar(f) !== null
 
 /** ofgpu-vof does not read a fluid's name: started on its own it needs the numbers; `verify` writes them out for it. */
-export const tankNamedBar = (f: TankForm): boolean => !OFGPU_VOF_READS_FLUID && f.fluid !== null && f.fluid.named && !f.closed && !f.buoyancy && !(f.evaporation && isWallFastOnly(f.wall))
+export const tankNamedBar = (f: TankForm): boolean => !OFGPU_VOF_READS_FLUID && f.fluid !== null && f.fluid.named && !f.closed && !f.buoyancy && !(f.evaporation && (f.evaporation.boiling || isWallFastOnly(f.wall)))
 
-/** Why ofgpu-vof refuses this tank: it holds the gas's pressure, has no buoyancy inside a phase, knows no wall with a history, reads no vof.tank, and evaporates only where a side lets the vapour out. */
+/** Why ofgpu-vof refuses this tank: it holds the gas's pressure, has no buoyancy inside a phase, knows no wall with a history or boiling, reads no vof.tank, and evaporates only where a side lets the vapour out. */
 export function tankAccurateBar(f: TankForm): 'closed' | 'buoyancy' | 'walls' | 'shape' | 'sealed' | null {
   if (f.closed) return 'closed'
   if (f.buoyancy) return 'buoyancy'
-  if (f.evaporation && isWallFastOnly(f.wall)) return 'walls'
+  if (f.evaporation && (f.evaporation.boiling || isWallFastOnly(f.wall))) return 'walls'
   if (f.shape !== 'box' || f.baffles.length > 0) return 'shape'
   return f.evaporation && f.top === 'closed' ? 'sealed' : null
 }
@@ -1198,7 +1218,7 @@ export function tankSummary(f: TankForm): Record<string, unknown> {
     ownPeriod_s: { along: own.along && Number(own.along.toPrecision(4)), across: own.across && Number(own.across.toPrecision(4)) },
     estimatedWallTime_s: { fast: Number(cost.fast.toPrecision(2)), accurate: tankNeedsFast(f) ? null : Number(cost.accurate.toPrecision(2)), note: 'rough estimate, from speeds measured on an RTX 5070 Ti' },
     fluid: tankFluidOf(f) ?? 'custom', ...(f.fluid && tankFluidOf(f) === f.fluid.name ? { pressure_bar: barOf(f.fluid.pressure), boilingT_K: f.fluid.TSat, fluidByNameInCase: f.fluid.named, numbersNotOfTheTable: tankOwnNumbers(f) } : {}),
-    gasPressure: f.closed ? { closed: true, start_bar: tankGasStart(f) && barOf(tankGasStart(f)!), vent_bar: f.closed.vent && barOf(f.closed.vent) } : 'held', buoyancy: f.buoyancy, onlyFastSolver: tankAccurateBar(f),
+    gasPressure: f.closed ? { closed: true, start_bar: tankGasStart(f) && barOf(tankGasStart(f)!), vent_bar: f.closed.vent && barOf(f.closed.vent) } : 'held', buoyancy: f.buoyancy, wallBoiling: f.evaporation?.boiling ? { computed: true, liquidMayBeAboveBoiling_K: f.evaporation.bulkSuperheat ?? BULK_SUPERHEAT } : { computed: false, cannotBecause: tankBoilingBar(f) }, onlyFastSolver: tankAccurateBar(f),
   }
 }
 

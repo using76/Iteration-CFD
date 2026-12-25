@@ -3,7 +3,7 @@
 // The tank tab (GUI-02): set a tank up, run it fast or accurately, check one
 // against the other, and see what came out. The server reads and writes the case
 // file and the tables; the runs are the run manager's, as the assistant's are.
-import { newTankForm, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withTankSaturated, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
+import { newTankForm, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankSaturated, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { basename, useLocale, useNow, useT, type Translate } from '../app/hooks'
 import { tankRunLabel } from '../app/runName'
@@ -77,6 +77,12 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [frames, setFrames] = useState(30)
+  const [boilingSet, setBoilingSet] = useState(false)
+  const change = (next: TankForm) => {
+    const kept = form ? withBoilingDefault(form, next, !path) : next
+    if (kept.evaporation?.boiling !== form?.evaporation?.boiling) setBoilingSet(kept.evaporation?.boiling === true && !next.evaporation?.boiling)
+    setForm(kept)
+  }
   const [results, setResults] = useState<TankResultsReply | null>(null)
   const [otherPath, setOtherPath] = useState('')
   const [other, setOther] = useState<TankResultsReply | null>(null)
@@ -278,7 +284,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
           results ? <TankVerifyView data={results} t={t} going={going.some((r) => r.binary === TANK_BINARIES.verify)} onOpenFile={(p) => useUiStore.getState().openFile(p)} /> : <p className="tank-empty">{t('tank.noVerify')}</p>
         ) : form ? (
           <div className="tank-setup">
-            <TankFormView form={form} isNew={!path} t={t} fluids={fluids} onChange={setForm} />
+            <TankFormView form={form} isNew={!path} t={t} fluids={fluids} onChange={change} boilingSet={boilingSet} />
             <aside className="tank-aside">
               <TankDrawing form={form} t={t} />
               <div className="tank-notes" data-testid="tank-notes">

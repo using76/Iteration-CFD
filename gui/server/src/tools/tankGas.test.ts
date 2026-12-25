@@ -51,7 +51,7 @@ afterAll(async () => {
   setSchemaValidator(null)
   await ws.cleanup()
 })
-const set = (over: Record<string, unknown>) => ({ path: 'cases/t.jsonc', create: true, fluid: null, pressure_bar: null, writeNumbers: null, shape: null, flat: null, size_m: null, cylinderAxis: null, radius_m: null, length_m: null, headDepth_m: null, baffles: null, top: null, closed: null, vent_bar: null, buoyancy: null, beta_per_K: null, fillPercent: null, level_m: null, cellSize_m: null, evaporation: null, liquidT_K: null, gasT_K: null, wall: null, wallValue: null, wallU_W_per_m2K: null, outsideT_K: null, wallHeatCapacity_J_per_m2K: null, wallStartT_K: null, wallLayer: null, motion: null, ramp_s: null, pivotHeight_m: null, endTime_s: null, ...over })
+const set = (over: Record<string, unknown>) => ({ path: 'cases/t.jsonc', create: true, fluid: null, pressure_bar: null, writeNumbers: null, shape: null, flat: null, size_m: null, cylinderAxis: null, radius_m: null, length_m: null, headDepth_m: null, baffles: null, top: null, closed: null, vent_bar: null, buoyancy: null, beta_per_K: null, fillPercent: null, level_m: null, cellSize_m: null, evaporation: null, liquidT_K: null, gasT_K: null, wall: null, wallValue: null, wallU_W_per_m2K: null, outsideT_K: null, wallHeatCapacity_J_per_m2K: null, wallStartT_K: null, wallLayer: null, boiling: null, bulkSuperheat_K: null, motion: null, ramp_s: null, pivotHeight_m: null, endTime_s: null, ...over })
 const vofOf = async (name: string) => (parseJsonc(await fsp.readFile(path.join(ws.root, 'cases', name), 'utf8')).json as Doc).vof
 const N = { fluid: undefined, pressure: undefined, phases: [{ name: 'l', rho: 806.084424, mu: 1.6e-4, cp: 2041.5, kappa: 0.1448 }, { name: 'g', rho: 4.612, mu: 5.4e-6, cp: 1124, kappa: 0.0072 }] }
 

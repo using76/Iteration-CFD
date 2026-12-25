@@ -3,7 +3,7 @@
 // The tank form: a function of the form's value, in the words of the person who
 // carries the liquid. The solver's own terms are under "자세히".
 import {
-  barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankResonances, tankStatesName, tankVolume, tankWords, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
+  barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
   type TankBaffle, type TankCryogen, type TankFluid, type TankFluidId, type TankFluidRange, type TankForm, type TankMove, type TankPhase, type TankWall, type TankWords,
 } from '@cfd/shared'
 import { memo, useDeferredValue, useState, type ReactNode } from 'react'
@@ -18,6 +18,8 @@ export interface TankFormViewProps {
   isNew: boolean
   t: Translate
   onChange(form: TankForm): void
+  /** Boiling at the walls was switched on by a change of the tank, not by its own switch: said beside it. */
+  boilingSet?: boolean
   /** The fast program's table of fluids; none = no such program here, and then the round numbers without a pressure. */
   fluids?: TankFluids
 }
@@ -347,7 +349,8 @@ export function MotionCard({ form: f, t, onChange }: TankFormViewProps) {
   )
 }
 
-export function HeatCard({ form: f, t, onChange }: TankFormViewProps) {
+export function HeatCard({ form: f, t, onChange, boilingSet }: TankFormViewProps) {
+  const noBoiling = tankBoilingBar(f)
   const q = f.evaporation
   const set = (c: Partial<NonNullable<TankForm['evaporation']>>) => q && onChange({ ...f, evaporation: { ...q, ...c } })
   const odd = f.wall.kind === 'unstated' || f.wall.kind === 'asWritten' ? f.wall.kind : null
@@ -358,7 +361,7 @@ export function HeatCard({ form: f, t, onChange }: TankFormViewProps) {
       </Row>
       {q ? (
         <>
-          <Row label={t('tank.liquidT')} hint={t('tank.above', { dT: shown(q.liquidT - q.boilingT, 3) })}>
+          <Row label={t('tank.liquidT')} hint={t(q.liquidT < q.boilingT ? 'tank.below' : 'tank.above', { dT: shown(Math.abs(q.liquidT - q.boilingT), 3) })}>
             <Num id="tank-liquidT" value={q.liquidT} unit="K" onChange={(v) => v !== null && v > 0 && set({ liquidT: v })} />
           </Row>
           <Row label={t('tank.gasT')}>
@@ -374,6 +377,10 @@ export function HeatCard({ form: f, t, onChange }: TankFormViewProps) {
             {f.wall.kind === 'flux' ? <Num id="tank-wallQ" value={f.wall.q} unit="W/m²" onChange={(v) => v !== null && onChange({ ...f, wall: { ...(f.wall as WallOf<'flux'>), q: v } })} /> : null}
           </Row>
           {f.wall.kind === 'outside' ? <OutsideRows wall={f.wall} t={t} onWall={(wall) => onChange({ ...f, wall })} /> : null}
+          <Row label={t('tank.boiling')} hint={t(noBoiling === null ? 'tank.boilingHint' : noBoiling === 'fluid' ? 'tank.boilingNoFluid' : 'tank.boilingNoWall')}>
+            <Choice id="tank-boiling" label={t('tank.boiling')} value={q.boiling ? 'on' : 'off'} options={[{ value: 'off', label: t('tank.boilingOff') }, { value: 'on', label: t('tank.boilingOn'), disabled: noBoiling !== null && !q.boiling }]} onChange={(v) => onChange(withTankBoiling(f, v === 'on'))} />
+          </Row>
+          {boilingSet && q.boiling ? <p className="tank-hint" role="status" data-testid="tank-boiling-set">{t('tank.boilingSet')}</p> : null}
         </>
       ) : null}
       <GasRows form={f} t={t} onChange={onChange} />
@@ -574,9 +581,14 @@ export function DetailsCard({ form: f, t, onChange }: TankFormViewProps) {
               />
             </Row>
           ) : null}
+          {q.boiling ? (
+            <Row label={t('tank.bulkSuperheat')} hint={t('tank.bulkSuperheatHint')}>
+              <Num id="tank-bulkSuperheat" empty value={q.bulkSuperheat} unit="K" onChange={(v) => (v === null || v > 0) && onChange({ ...f, evaporation: { ...q, bulkSuperheat: v } })} />
+            </Row>
+          ) : null}
           {f.wall.kind === 'insulated' || f.wall.kind === 'flux' ? <OwnHeatRows wall={f.wall} t={t} onWall={(wall) => onChange({ ...f, wall })} /> : null}
           {f.wall.kind === 'temperature' || f.wall.kind === 'outside' || ('own' in f.wall && f.wall.own) ? (
-            <Row label={t('tank.wallLayer')} hint={t(f.wall.kind === 'temperature' ? 'tank.wallLayerHeldHint' : 'tank.wallLayerHint')}>
+            <Row label={t('tank.wallLayer')} hint={t(f.wall.kind === 'temperature' && !q.boiling ? 'tank.wallLayerHeldHint' : 'tank.wallLayerHint')}>
               <Choice
                 id="tank-wallLayer" label={t('tank.wallLayer')} value={f.wall.layer ?? (f.wall.kind === 'temperature' ? 'none' : 'age')} options={[{ value: 'age', label: t('tank.wallLayerAge') }, { value: 'none', label: t('tank.layerNone') }]}
                 onChange={(layer) => onChange({ ...f, wall: heldLayer(f.wall, layer) })}

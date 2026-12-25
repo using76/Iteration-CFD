@@ -155,12 +155,18 @@ motion and that age of the warm layer alone and is not a ship's BOR.
 
 벽에서 들어오는 열도 `ultrafast`만 풉니다. 벽의 `T`에 `{"type": "externalConvection", "h": 0.05, "TInf": 300}`을
 적으면 바깥의 열이 들어옵니다. `h`는 단열재의 열전도율을 두께로 나눈 값(W/(m²·K))입니다. 벽 자체가 지닌 열은
-`"wall": {"rhoCpDelta": 2000, "TStart": 30}`으로 적습니다. 벽에서 액체가 끓는 것과 벽을 따라 데워진 액체가 오르는
-것은 계산에 없어, 벽이 끓는점보다 몇 K 뜨거우면 들어오는 열이 실제보다 적게 나옵니다.
+`"wall": {"rhoCpDelta": 2000, "TStart": 30}`으로 적습니다. 벽을 따라 데워진 액체가 오르는
+것은 계산에 없습니다.
+
+벽이 끓는점보다 뜨거우면 `"phaseChange": {"model": "InterfaceHeat", "boiling": "poolBoiling"}`으로 벽에서 끓는 열을
+넣습니다. 유체 이름(`vof.fluid`)이 있어야 합니다. 이 열은 두세 배까지 틀릴 수 있습니다. 압력이 오르는 밀폐
+탱크에서는 끓은 양(`wallBoiled`)과 압력이 칸 크기에 매이므로 값을 쓰기 전에 `finerCells`로 확인하십시오.
 
 Heat through the walls is for `ultrafast` alone too: `T` with `externalConvection`, `h` (the insulation's conductivity
-over its thickness) and `TInf`, and the wall's own heat in `wall`. There is no boiling and no liquid rising along the
-wall, so a wall some kelvin above the boiling point passes too little.
+over its thickness) and `TInf`, and the wall's own heat in `wall`. No liquid rises along the
+wall. `"boiling": "poolBoiling"` in `vof.phaseChange` boils liquid at walls hot enough for it (it needs `vof.fluid`). That
+heat may be wrong by a factor of two or three. In a closed tank whose pressure rises, the boiled mass (`wallBoiled`) and
+the pressure depend on the cells: check with `finerCells` before you use a figure.
 
 ---
 
