@@ -46,11 +46,11 @@ The host is Rust 1.85, the kernels are CUDA C++, double precision by default
 
 **What it is for**: incompressible, low-Mach and compressible flow. RANS/LES/hybrid turbulence,
 buoyant plumes, variable-density low-Mach, two-phase VOF, conjugate heat
-transfer, surface-to-surface radiation, Lagrangian sprays, and ventilation and
+transfer, radiation, finite-rate chemistry, Lagrangian sprays, and ventilation and
 data-centre airflow with fan curves and porous jumps.
 
-**What it is not**: a validated transonic solver: `ofgpu-compressible` is new, and its transonic gates miss (§12). There is no finite-rate
-chemistry. It publishes no multi-GPU scaling numbers. The full list is in
+**What it is not**: a validated transonic solver: `ofgpu-compressible` is new, and its transonic gates miss (§12). Two flame gates miss
+as well. It publishes no multi-GPU scaling numbers. The full list is in
 [§12](#12-what-it-cannot-do).
 
 And one more thing — **the comparison is not yet sufficient, and help with it is
@@ -1461,13 +1461,9 @@ is enforced by a test rather than by prose (`provenance_audit`).
   card. It links no communication library and publishes no strong-scaling
   numbers.
 - **Compressible flow is new, and several of its gates miss.** `ofgpu-compressible` solves the all-speed pressure-based equations (SPEC-LIT §122-§127). Gates CMP-LM, CMP-COU and CMP-OBL hold (CMP-OBL without meeting its field stop). CMP-SOD's PISO row, CMP-AC, CMP-NOZ, CMP-RING and CMP-RAE miss, and `ofgpu-validate` names each one (§127.6). `cases/sodShockTube.jsonc` and `cases/nozzle` are its two shipped cases.
-- **No finite-rate (Arrhenius) chemistry** — no stiff ODE integrator, no
-  reaction mechanisms.
-- **Radiation is surface-to-surface only.** Grey diffuse exchange across a
-  *transparent* medium; nothing absorbs, emits or scatters inside a volume.
-- **Surface-to-surface radiation and Lagrangian sprays have no case format.**
-  Both are specified and gated as a library API, but no driver binary reads
-  them from a case file.
+- **Finite-rate (Arrhenius) chemistry runs in transient JSONC cases of `ofgpu-lowmach` only, and two flame gates miss.** The `chemistry` block reads a CHEMKIN mechanism and thermo file and integrates with RODAS3 or ROS3; `combustion` takes `laminar`, or `EDC` for turbulent mixing. EDM and PaSR exist in the library only and the driver refuses them by name (SPEC-LIT §132, §134, §137.7). The thermochemistry, equilibrium and stiff-integration gates hold, but the speed of a one-dimensional CH4-air flame (CHR-13) and the reduced Sandia Flame D run (CHR-16) miss. Do not quote a flame speed or a flame's structure as a prediction.
+- **Radiation inside a volume (P1, fvDOM) is in `ofgpu-lowmach` only, with a constant absorption coefficient.** WSGG, which follows the gas's composition, exists in the library only and the driver refuses it. The JSONC `radiation` block or `constant/radiationProperties` turns it on (SPEC-LIT §135-§137.8). Surface-to-surface exchange across a transparent medium (`viewFactor`, `s2s`) is read from a case by `ofgpu-lowmach`, `ofgpu-buoyant` and `ofgpu-cht` (SPEC-LIT §98.7, §137.9). Of the isothermal grey-medium gates, two rows of CHR-SLAB and one of CHR-CUBE miss. A model name that is not recognised is refused, never substituted (SPEC-LIT §13.4).
+- **Lagrangian parcels run in transient JSONC cases of `ofgpu-lowmach` only.** The `parcels` block takes injectors, drag, heating, evaporation and coupling (SPEC-LIT §137.6, §137.10). A dictionary case with `constant/cloudProperties` is refused by every driver.
 - **Species transport runs from a JSONC case in `ofgpu-lowmach` only** —
   reacting with a `chemistry` block (SPEC-LIT §133.11) or non-reacting without
   one (§133.13). A non-reacting case runs transient or steady, restarts from

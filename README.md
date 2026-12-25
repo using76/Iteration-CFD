@@ -8,7 +8,7 @@
 
 ## 개요
 
-시간 적분 루프 전체가 GPU에 머무르도록 설계된 비정렬 격자 유한체적 CFD 솔버입니다. 메쉬와 필드를 한 번 업로드한 뒤에는 시간 루프 안에서 장치 메모리 할당도, 필드 데이터의 호스트 전송도 발생하지 않습니다. **단일 GPU 전용**이며, 쓰임새는 비압축성·저마하 유동입니다 — RANS/LES/하이브리드 난류, 부력 플룸, 가변밀도 저마하 유동, 2상 VOF, 켤레 열전달, 면대면 복사, 라그랑주 분무, 팬과 다공성 점프를 갖춘 환기 및 데이터센터 기류. 수치 코어 전체를 공개 문헌으로부터 직접 구현했으며 모든 수식은 [`rust/SPEC-LIT.md`](rust/SPEC-LIT.md)에 원논문 인용과 함께 명세되어 있습니다. 검증은 인위해법(MMS), 해석해, 공개 벤치마크를 사용합니다. **비교가 불충분합니다. 많은 도움 부탁드립니다.**
+시간 적분 루프 전체가 GPU에 머무르도록 설계된 비정렬 격자 유한체적 CFD 솔버입니다. 메쉬와 필드를 한 번 업로드한 뒤에는 시간 루프 안에서 장치 메모리 할당도, 필드 데이터의 호스트 전송도 발생하지 않습니다. **단일 GPU 전용**이며, 쓰임새는 비압축성·저마하 유동입니다 — RANS/LES/하이브리드 난류, 부력 플룸, 가변밀도 저마하 유동, 2상 VOF, 켤레 열전달, 복사(면대면, P1, fvDOM), 유한율 화학, 라그랑주 분무, 팬과 다공성 점프를 갖춘 환기 및 데이터센터 기류. 수치 코어 전체를 공개 문헌으로부터 직접 구현했으며 모든 수식은 [`rust/SPEC-LIT.md`](rust/SPEC-LIT.md)에 원논문 인용과 함께 명세되어 있습니다. 검증은 인위해법(MMS), 해석해, 공개 벤치마크를 사용합니다. **비교가 불충분합니다. 많은 도움 부탁드립니다.**
 
 Rust 1.85 호스트에 CUDA C++ 커널, 배정밀도 기본(`single` 기능으로 단정밀도 — 지원 구성이며, 섹션별 측정·열린 결함·속도와 메모리는 [`rust/SPEC-LIT.md`](rust/SPEC-LIT.md) §112.4–112.6), 대상은 NVIDIA GPU 한 장. 직접 의존성은 일곱 크레이트 — `cudarc`, `jsonc-parser`, `schemars`, `serde`, `serde_json`, `serde_path_to_error`, `thiserror`(`rust/Cargo.toml`의 `[dependencies]`; 빌드 스크립트에는 `anyhow`가 하나 더 붙습니다) — 이며, 해석된 그래프는 27개 패키지(이 크레이트에 26개를 더한 수)로 전부 [`NOTICE`](NOTICE)에 각자가 실리는 조항과 함께 이름이 올라 있습니다. AMGX는 여전히 선택 기능입니다.
 
@@ -150,7 +150,7 @@ claude mcp add ofgpu -- node mcp\server.mjs
 | 다상·수송 | VOF(계면 압축 또는 선택 THINC/QQ 선명화, Zalesak FCT, CSF 표면장력, 정적·이력·동적 접촉각, 탱크 고정 좌표계의 슬로싱 운동), 다성분 화학종, 일반화 뉴턴 점성 6종, Darcy–Forchheimer 다공성, 비Boussinesq 부력 |
 | 켤레 열전달 | 고체 영역, 접촉저항, 조화평균 계면 전도도, 유입구 하나와 유출구 하나까지의 유체 영역. `ofgpu-cht`에는 리튬이온 셀의 열폭주 반응 발열원이 있습니다(SPEC-LIT §163, 실습 도구는 `tools/battery`) |
 | 환기·데이터센터 | 팬 성능곡선(AMCA 210 보정), 다공성 점프, 습공기(Hyland–Wexler), RCI·RTI·SHI·RHI 지표 |
-| 라그랑주 파셀 | SoA 풀, Schiller–Naumann 항력, 양방향 결합, 증발과 증기 결합, Bai-Gosman 벽 충돌 지도 — **라이브러리 API로만** |
+| 라그랑주 파셀 | SoA 풀, Schiller–Naumann 항력, 양방향 결합, 증발과 증기 결합, Bai-Gosman 벽 충돌 지도 — `ofgpu-lowmach`의 JSONC 케이스 |
 | 선형 해법 | PBiCGStab, PCG; Jacobi·다색 DIC·다색 DILU; cuFFT 직접 Poisson과 AMGX(선택 기능); 적용가능성·정확도·실측 시간으로 backend 자동 선택 |
 | 메쉬·입출력 | 블록 격자와 grading, STL 계단식 조각, 컷셀, Gmsh v4.1, cyclic 다중 쌍, `empty`/`symmetry` constraint, 2:1 적응 세분화(어느 솔버에도 연결되지 않음); JSONC 케이스와 자동 생성 스키마, OpenFOAM ASCII, VTU·NanoVDB/OpenVDB·USD, 배정밀도 재시작 |
 
@@ -160,10 +160,10 @@ claude mcp add ofgpu -- node mcp\server.mjs
 
 - **MPI·다중 GPU 없음.** 분할·헤일로·분할 불변 축약·분산 PCG/PBiCGStab이 모두 구현되고 게이트되어 있으나(§71–§73) 한 장의 카드 위 한 프로세스에서 돕니다. 통신 라이브러리를 링크하지 않으며 강한 확장성 수치도 발표하지 않습니다.
 - **압축성 유동은 새로 들어왔고, 그 게이트 몇 개가 미달입니다.** `ofgpu-compressible`가 전속도 압력 기반 방정식을 풉니다(SPEC-LIT §122-§127). Gate CMP-LM, CMP-COU, CMP-OBL은 통과합니다(CMP-OBL은 수렴 정지 조건을 채우지 못한 채). CMP-SOD의 PISO 행, CMP-AC, CMP-NOZ, CMP-RING, CMP-RAE는 미달이며 `ofgpu-validate`가 매 실행마다 이름을 댑니다(§127.6). 동봉 케이스는 `cases/sodShockTube.jsonc`와 `cases/nozzle` 두 개입니다.
-- **유한율(아레니우스) 화학 없음** — 경직 ODE 적분기도, 야코비안도, 반응 메커니즘도 없습니다.
+- **유한율(아레니우스) 화학은 `ofgpu-lowmach`의 비정상 JSONC 케이스에서만 돌고, 화염 게이트 둘은 미달입니다.** `chemistry` 블록이 CHEMKIN 반응 메커니즘과 열물성 파일을 읽고 RODAS3 또는 ROS3으로 적분하며, `combustion`은 `laminar`와 난류 혼합을 넣는 `EDC`를 받습니다. EDM과 PaSR은 라이브러리에만 있고 드라이버는 이름을 대고 거부합니다(§132, §134, §137.7). 열화학·평형·강성 적분 게이트는 통과하지만, 1차원 CH4-공기 화염 속도(CHR-13)와 Sandia Flame D 축소 실행(CHR-16)은 미달입니다. 화염 속도나 화염 구조의 예측값으로 인용하지 마십시오.
 - **Crank–Nicolson은 저완화 방정식과 함께 쓸 수 없습니다** — 묵시적으로 Euler로 대체하지 않고 사유를 오류로 보고합니다.
-- **복사는 면대면(surface-to-surface)만 있습니다.** §49/§50은 *투명* 매질을 가로지르는 회색 확산 교환을 풀며, 체적 안에서 흡수·방출·산란하는 것은 없습니다. `radiationModel` 선택기는 `viewFactor`(그리고 같은 모델의 고유 표기 `s2s`)만 **인식**하고 그 밖의 값은 **인식되지 않는 설정**으로, 인식되는 집합을 함께 제시하며 거부됩니다 — 조용한 대체는 없습니다(§13.4). `constant/radiationProperties`가 존재하는데 `radiationModel`을 이름하지 않는 경우도 같은 이유로 거부됩니다: 그 항목에는 기본값이 없으며, 추측하는 리더는 케이스가 묻지 않은 질문에 답하는 셈이기 때문입니다.
-- **면대면 복사·라그랑주 스프레이는 케이스 형식이 없습니다.** 둘 다 라이브러리 API로 명세되고 게이트되어 있으나 어느 드라이버 바이너리도 케이스 파일에서 밀폐공간·스프레이를 읽지 않습니다(§50.12, §13.4.2).
+- **체적 안의 복사(P1, fvDOM)는 `ofgpu-lowmach`에만 있고, 흡수 계수는 상수입니다.** 기체 조성을 따르는 WSGG는 라이브러리에만 있고 드라이버가 거부합니다. JSONC `radiation` 블록이나 `constant/radiationProperties`로 켭니다(§135-§137.8). 투명 매질의 면대면 복사(`viewFactor`, `s2s`)는 `ofgpu-lowmach`, `ofgpu-buoyant`, `ofgpu-cht`가 케이스에서 읽습니다(§98.7, §137.9). 등온 회색 매질 게이트 가운데 CHR-SLAB의 두 행과 CHR-CUBE의 한 행은 미달입니다. 인식되지 않는 모델 이름은 대체하지 않고 거부합니다(§13.4).
+- **라그랑주 파셀은 `ofgpu-lowmach`의 비정상 JSONC 케이스에서만 돕니다.** `parcels` 블록이 분사구·항력·가열·증발·결합을 받습니다(§137.6, §137.10). `constant/cloudProperties`가 있는 사전 케이스는 모든 드라이버가 거부합니다.
 - **화학종 수송은 JSONC 케이스로 ofgpu-lowmach에서만 돌아갑니다.** `chemistry` 블록이 있으면 반응 케이스(§133.11), 없으면 비반응 혼합물(§133.13)이며, 비반응 혼합물은 체적 원천·초기 영역·시간에 따라 바뀌는 유입구·정상상태 실행·재시작, Lennard-Jones 상수에서 얻는 혼합 평균 확산을 받습니다(§133.15, §133.18). 사전 경로는 화학종을 거부합니다.
 - **`ofgpu-generate-mesh`가 `p`와 `T`를 쓰지 않는 프리셋은 `damBreak` 하나입니다.** 나머지 — `channel`, `cavity`, `step`, `big`과 부력 쌍 `plume`/`room` — 은 블록·컷셀 두 생성 경로 모두 `0/`에 `p`와 `T`까지 쓰므로 운동량을 푸는 드라이버도 갓 생성된 케이스를 그대로 받아 돌립니다. `damBreak`는 2상 경로라 `0/`이 `alpha.water`와 `p_rgh`를 담고, 여기에 `ofgpu-lowmach`를 들이대면 여전히 `has no p field`로 거절합니다. 컷셀 경로가 `ofgpu-sa`용 `nuTilda`를 쓰지 않는 것도 그대로입니다 — 그 필드는 블록 격자 경로만 더 씁니다.
 - **파셀은 스플래시 자식 액적을 만들지 않고, 막(film) 수송이 없으며, 복사를 흡수하지 않습니다**(§78.11, §68.13).
