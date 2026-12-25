@@ -19,6 +19,12 @@ pub const PARTED: f64 = 0.05;
 pub const SAMPLES: usize = 4000;
 /// The mean rate of evaporation is taken over this many equal parts of it.
 pub const PARTS: usize = 20;
+/// How far the centroids at the start, over the excursion, and the volumes, over
+/// the volume, may lie apart in runs of one case; and where the second run has a
+/// case and a mesh of its own, which cuts the tank and the first surface in
+/// another way.
+pub const ALIKE: [f64; 2] = [0.01, 1e-3];
+pub const ALIKE_OWN_CASE: [f64; 2] = [0.02, 5e-3];
 /// Liquid gone, of what the tank began with, that counts as a spill.
 pub const SPILL: f64 = 1e-3;
 
@@ -181,6 +187,8 @@ pub struct Compared {
     /// The runs do not begin alike: the centroids' distance at the start over
     /// the excursion, and the difference of the volumes over the volume.
     pub start: Option<[f64; 2]>,
+    /// The same two figures, whatever they are.
+    pub apart: [f64; 2],
     /// The largest difference of the tank's own motion, m or degrees, where
     /// the two runs were not moved alike.
     pub motion: Option<f64>,
@@ -203,7 +211,7 @@ fn over_time(what: What, value: [f64; 2], scale: f64, at: impl Iterator<Item = f
 
 /// Run `a` against run `b`, whose sizes are the measure, up to `until` or
 /// where a run ends, or liquid leaves a tank with an open side.
-pub fn compare(a: &Table, b: &Table, until: f64, rho: f64, open: bool, two_d: bool) -> Result<Compared> {
+pub fn compare(a: &Table, b: &Table, until: f64, rho: f64, open: bool, two_d: bool, alike: [f64; 2]) -> Result<Compared> {
     let runs = [a, b];
     let near = |t: f64| t >= until * (1.0 - 1e-6);
     let mut t = a.end().min(b.end()).min(until);
@@ -220,7 +228,7 @@ pub fn compare(a: &Table, b: &Table, until: f64, rho: f64, open: bool, two_d: bo
     }
     let times = || (0..=SAMPLES).map(|i| t * i as f64 / SAMPLES as f64);
     let both = |name: &str| Some([a.has(name)?, b.has(name)?]);
-    let mut out = Compared { t, end, rows: Vec::new(), missing: Vec::new(), alone: Vec::new(), start: None, motion: None };
+    let mut out = Compared { t, end, rows: Vec::new(), missing: Vec::new(), alone: Vec::new(), start: None, apart: [0.0; 2], motion: None };
 
     let c = ["cx", "cy", "cz"].map(both);
     let mut off = [0.0; 2];
@@ -293,7 +301,8 @@ pub fn compare(a: &Table, b: &Table, until: f64, rho: f64, open: bool, two_d: bo
         out.alone.extend(only.cloned());
     }
 
-    if off[0] > 0.01 || off[1] > 1e-3 {
+    out.apart = off;
+    if off[0] > alike[0] || off[1] > alike[1] {
         out.start = Some(off);
     }
     // The pose each solver writes is the motion it was moved by.

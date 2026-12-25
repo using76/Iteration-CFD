@@ -67,6 +67,11 @@ FN int faceSign(unsigned short f) { return f & 4 ? 1 : -1; }
 FN float faceCos(unsigned short f) { return (float)(f >> 3) / 8191.f; }
 
 FN float share(int ph, float a) { return ph ? 1.f - a : a; }
+// That of cell q; none in the solid.
+FN float shareIn(int ph, const float *a, int q) {
+    if constexpr (SHAPED) if (G.cap[q] == 0.f) return 0.f;
+    return share(ph, a[q]);
+}
 
 // The volume a surface cell's heat is taken from: the column through the cell
 // along d, from the far end of the surface to the first whole cell of the
@@ -78,6 +83,7 @@ template <class E> FN Column column(const float *a, int ph, int id, int x, int d
     const int n = G.L[0].n[d], s = G.L[0].s[d], in = ph ? sg : -sg; // the way into the phase
     Column c = {0.f, 0.f, 0.f};
     auto take = [&](int q, float v) {
+        if constexpr (SHAPED) v *= G.cap[q];
         c.V += v;
         const float A = G.area[q];
         if (A > 0.f) { c.S += A; c.P += A * faceCos(G.face[q]) * G.h[d]; }
@@ -88,6 +94,7 @@ template <class E> FN Column column(const float *a, int ph, int id, int x, int d
     for (int m = 1; m <= 3; m++) { // back over the rest of the surface
         const int y = x - m * in;
         if (y < 0 || y >= n) break;
+        if constexpr (SHAPED) if (G.open[d][id + (in > 0 ? 1 - m : m) * s] == 0.f) break;
         const float v = share(ph, a[id - m * in * s]);
         if (v <= MIXED_EPS || v > last + 1e-6f) break;
         take(id - m * in * s, v);
@@ -98,6 +105,7 @@ template <class E> FN Column column(const float *a, int ph, int id, int x, int d
     for (int m = 1; m <= 4; m++) {
         const int y = x + m * in;
         if (y < 0 || y >= n) break;
+        if constexpr (SHAPED) if (G.open[d][id + (in > 0 ? m : 1 - m) * s] == 0.f) break;
         const float v = share(ph, a[id + m * in * s]);
         if (v < last - 1e-6f) break; // a sheet: its other side
         take(id + m * in * s, v);
@@ -138,11 +146,11 @@ FN float carried(const float *th, const float *a, int ph, int lo, int x, int n, 
         const int side = 2 * d + (xd >= n);
         return G.tbc[side] == 1 || G.tbc[side] == 3 ? G.tval[side][ph] : th[fwd ? lo + sd : lo];
     }
-    const float t = th[D], v = share(ph, a[D]);
+    const float t = th[D], v = share(ph, a[D]) * capAt(D);
     const float co = v > 0.f ? fminf(1.f, fabsf(f) / v) : 1.f;
     const bool wu = xd - e < 0 || xd - e >= n, wd = xd + e < 0 || xd + e >= n;
     if (wu || wd) return t;
-    const bool u = share(ph, a[D - o]) > MIXED_EPS, w = share(ph, a[D + o]) > MIXED_EPS;
+    const bool u = shareIn(ph, a, D - o) > MIXED_EPS, w = shareIn(ph, a, D + o) > MIXED_EPS;
     float s; // half the slope towards the face
     if (u && w) s = 0.5f * limited(t - th[D - o], th[D + o] - t);
     else if (w) s = minmod(th[D + o] - t, t);  // the surface is behind: 0 there
@@ -176,7 +184,8 @@ FN float sweptHeat(const float *th, const float *a, int ph, int id, int x, int n
         const int side = 2 * d + m;
         if (x != (m ? n - 1 : 0)) {
             const int q = m ? id + sd : id - sd;
-            const float b = fminf(share(ph, a[q]), v0);
+            float b = fminf(shareIn(ph, a, q), v0);
+            if constexpr (SHAPED) b *= G.open[d][m ? q : id];
             if (b > MIXED_EPS) {
                 seen(th[q]);
                 gain[m] = g * b * (th[q] - t);

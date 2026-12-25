@@ -15,6 +15,7 @@
 #include "pressure.h"
 #include "transport.h"
 #include "heat.h"
+#include "tank.h"
 
 __constant__ Globals G;
 
@@ -156,12 +157,23 @@ extern "C" __global__ void stepBegin() {
 // in cells: the liquid lies towards -sg. False without a clean top or bottom.
 FN bool columnHeight(const Frac &f, const int c[3], int d, int sg, float &H) {
     const float a0 = f.at(c[0], c[1], c[2]);
+    // A column ends at a plate, and where nothing is known of the solid.
+    auto ends = [&](int m) {
+        int q[3] = {c[0], c[1], c[2]};
+        q[d] += m;
+        const Level &l = G.L[0];
+        if (q[d] < 0 || q[d] >= l.n[d]) return false;
+        const int s = G.slot[q[0] + l.s[1] * q[1] + l.s[2] * q[2]];
+        const bool high = m >= 0; // the face on the way here, or for 0 none
+        return s == -2 || (m != 0 && s >= 0 && (G.wall[s].shut >> (2 * d + !high) & 1));
+    };
     float up = 0.f, down = 0.f;
     bool ok = false;
     float prev = a0;
     int o[3] = {0, 0, 0};
     o[d] = sg;
     for (int m = 1; m <= 4; m++) { // away from the liquid
+        if constexpr (SHAPED) if (ends(m * sg)) return false;
         const float b = f.at(c[0] + m * o[0], c[1] + m * o[1], c[2] + m * o[2]);
         if (b < MIXED_EPS) { ok = true; break; }
         if (b > prev + 1e-6f) return false;
@@ -171,6 +183,7 @@ FN bool columnHeight(const Frac &f, const int c[3], int d, int sg, float &H) {
     if (!ok) return false;
     prev = a0;
     for (int m = 1; m <= 4; m++) {
+        if constexpr (SHAPED) if (ends(-m * sg)) return false;
         const float b = f.at(c[0] - m * o[0], c[1] - m * o[1], c[2] - m * o[2]);
         if (b > 1.f - MIXED_EPS) { H = ((a0 - 0.5f) + up) - down; return true; }
         if (b < prev - 1e-6f) return false;
@@ -180,6 +193,36 @@ FN bool columnHeight(const Frac &f, const int c[3], int d, int sg, float &H) {
     return false;
 }
 
+// How much further the surface of a column stands than the plane of its cell
+// `id` says, in cells: by the liquid that the cells before and behind it along d
+// have beyond what that plane would leave them. Liquid that crosses a face
+// before the cell below is full would otherwise stand at two levels, and a
+// narrow column of a cut cell swing by itself. Nothing at rest, and nothing
+// where the plane goes on into the next cell, whose own then says more: there
+// this one's slope, never exact, would count for a cell's length.
+constexpr float REACH = 0.05f;
+FN float beyond(const Plane &p, int id, int at, int d) {
+    const int s = G.L[0].s[d];
+    float more = 0.f;
+    for (int side = -1; side <= 1; side += 2) {
+        const int q = id + side * s;
+        if (at + side < 0 || at + side >= G.L[0].n[d] || G.cap[q] == 0.f) continue;
+        const float open = G.open[d][side > 0 ? q : id];
+        if (open == 0.f) continue;
+        const int slot = G.slot[q];
+        const Wall none = {};
+        const Plane x = {{p.n[0], p.n[1], p.n[2]}, fminf(fmaxf(p.t - (float)side * p.n[d], -0.5f), 0.5f)};
+        // The widest the column is in the two cells, the same seen from either:
+        // the levels then follow from an energy, and it has its least at rest.
+        const int low = side > 0 ? id : q;
+        const float wide = fmaxf(fmaxf(G.open[d][low], open), fmaxf(G.open[d][low + 2 * s], fmaxf(G.cap[id], G.cap[q])));
+        const float left = shareBelow(slot >= 0 ? G.wall[slot] : none, x);
+        const float misses = fmaxf(1.f - fminf(left, 1.f - left) / REACH, 0.f);
+        more += misses * G.cap[q] * (G.real[0][q] - left) / wide;
+    }
+    return fminf(fmaxf(more, -0.5f), 0.5f);
+}
+
 extern "C" __global__ void interfacePotential() {
     CELL
     const Level &l = G.L[0];
@@ -187,8 +230,39 @@ extern "C" __global__ void interfacePotential() {
     const Frac f = frac(G.a[0]);
     const int id = i + l.s[1] * j + l.s[2] * k;
     const float al = f.a[id];
-    if (al <= MIXED_EPS || al >= 1.f - MIXED_EPS) return; // no reader asks for it
+    if constexpr (SHAPED) { if (!isMixed(G.real[0][id])) return; }
+    else if (al <= MIXED_EPS || al >= 1.f - MIXED_EPS) return; // no reader asks for it
     const Ctl &c = *G.ctl;
+    if constexpr (SHAPED) if (const int slot = G.slot[id]; slot >= 0 && hasWall(G.wall[slot])) {
+        // Where the piece of the surface that is in the tank has its middle:
+        // the level there follows from the cell's own liquid, whatever the
+        // slope, so the force is the slope of an energy (THEORY.md 12.2).
+        // A trace has no plane; it lies on the face towards most of its phase.
+        const Plane p = planeAt(0, slot);
+        float m[3] = {0.f, 0.f, 0.f};
+        if (isPlane(p)) {
+            const int cc[3] = {i, j, k}, d = largest(p.n);
+            // a plane that no more than touches what is open has no middle
+            if (!pivotOf(G.wall[slot], p, m) && shadowInside(G.wall[slot], p, m) == 0.f) m[d] = fminf(fmaxf(p.t / p.n[d], -0.5f), 0.5f);
+            m[d] += (p.n[d] > 0.f ? 1.f : -1.f) * beyond(p, id, cc[d], d);
+        } else {
+            const float *__restrict__ real = G.real[0], own = real[id], less = own < 0.5f ? 1.f : -1.f;
+            const int cc[3] = {i, j, k};
+            float most = 0.1f; // or it is inside the other phase, anywhere here
+            for (int d = 0; d < (G.three ? 3 : 2); d++)
+                for (int hi = 0; hi < 2; hi++) {
+                    if (cc[d] == (hi ? l.n[d] - 1 : 0) || G.open[d][id + hi * l.s[d]] == 0.f) continue;
+                    const float v = less * (real[id + (hi ? l.s[d] : -l.s[d])] - own);
+                    if (v <= most) continue;
+                    most = v;
+                    m[0] = m[1] = m[2] = 0.f;
+                    m[d] = hi ? 0.5f : -0.5f;
+                }
+        }
+        const float x[3] = {centreOf(0, i) + m[0] * G.h[0], centreOf(1, j) + m[1] * G.h[1], centreOf(2, k) + m[2] * G.h[2]};
+        G.phi[id] = potentialAt(c, x) - c.phi0;
+        return;
+    }
     float n[3];
     planeNormal(f, i, j, k, n);
     int d = 0;
@@ -221,7 +295,43 @@ FN float edgeMu(float a, float b, float c, float d) {
 }
 FN float cellMu(float al) { return G.mu2 + (G.mu1 - G.mu2) * al; }
 FN float cellRho(float al) { return G.rho2 + (G.rho1 - G.rho2) * al; }
-FN bool isMixed(float al) { return al > MIXED_EPS && al < 1.f - MIXED_EPS; }
+// Does a slanted wall cut the cell? One that only touches a wall is a whole one.
+FN bool isCut(int id) {
+    const int slot = G.slot[id];
+    return slot >= 0 && hasWall(G.wall[slot]);
+}
+// Liquid's share of what is open of the face between P and N, by the planes of
+// those that are the wall's. Between two traces of one phase it is no more than
+// they hold: their planes are guesses, and a hundredth of a face wrongly called
+// wet in the gas is a force of several times gravity on that gas.
+// `mine` is what the cell `whose` is known to see already.
+FN float wetShare(int src, int e, int P, int N, float otherwise, int whose = -1, float mine = 0.f) {
+    float s[2] = {-1.f, -1.f};
+    for (int m = 0; m < 2; m++) {
+        const int q = m ? N : P, slot = q < 0 ? -1 : G.slot[q];
+        if (slot < 0) continue;
+        const float al = G.real[src][q];
+        const Plane p = planeAt(src, slot);
+        s[m] = q == whose ? mine : isMixed(al) && isPlane(p) ? shareOfSlab(G.wall[slot], p, e, m == 0, 1e-3f) : isMixed(al) ? -1.f : al;
+    }
+    if (P < 0 || N < 0) return s[0] >= 0.f ? s[0] : s[1] >= 0.f ? s[1] : otherwise;
+    const float aP = G.real[src][P], aN = G.real[src][N];
+    const float wet = s[0] >= 0.f && s[1] >= 0.f ? 0.5f * (s[0] + s[1]) : s[0] >= 0.f ? s[0] : s[1] >= 0.f ? s[1] : otherwise;
+    if (!knows(aP) && !knows(aN) && (aP < 0.5f) == (aN < 0.5f)) return fminf(fmaxf(wet, fminf(aP, aN)), fmaxf(aP, aN));
+    return wet;
+}
+
+// Liquid's share of the open volume of a face, half of either cell's.
+FN float ofFace(float aP, float aN, int P, int N) {
+    if constexpr (SHAPED) return (G.cap[P] * aP + G.cap[N] * aN) / (G.cap[P] + G.cap[N]);
+    else return 0.5f * (aP + aN);
+}
+// Opening of a face over the volume it moves: what a difference of pressure or
+// potential between the cells does to its velocity (THEORY.md 12.1).
+FN float gripOf(int e, int id, int P, int N) {
+    if constexpr (SHAPED) return G.open[e][id] / (0.5f * (G.cap[P] + G.cap[N]));
+    else return 1.f;
+}
 
 // What the last projection added to the liquid's velocity, for half a step
 // (`lent`, below), in arrays that are free from one pressure loop to the next.
@@ -233,14 +343,59 @@ FN float *halfStep(int e) { return e == 0 ? G.L[0].x : e == 1 ? G.L[0].t : G.Ap;
 // turning flow (THEORY.md 4.2). Free from the pressure loop to the next setup.
 FN float *midKick(int e) { return e == 0 ? G.L[0].r : e == 1 ? G.L[0].di : G.pd; }
 
+// div(mu (grad u + grad u^T)) beside a wall that is not a side of the box: the
+// stress through the open share of the faces of the volume W, and on the rest
+// that of a wall half the volume's width away (THEORY.md 12.3).
+FN float shapedViscosity(const float *a, int e, const int cc[3], int id, int P, int N, int nd, bool far) {
+    const Level &l = G.L[0];
+    const float *u = G.q[0][e], u0 = u[id], aP = a[P], aN = a[N], cP = far ? 1.f : G.cap[P], cN = far ? 1.f : G.cap[N], W = 0.5f * (cP + cN);
+    const int se = l.s[e];
+    float s = (2.f * G.rh[e] * G.rh[e]) * (cellMu(aN) * cN * (u[id + se] - u0) - cellMu(aP) * cP * (u0 - u[id - se]));
+    for (int d = 0; d < nd; d++) {
+        if (d == e) continue;
+        const int sd = l.s[d];
+        const float *v = G.q[0][d], *o = G.open[d];
+        const float al = far ? 1.f : 0.5f * (o[P] + o[N]), ah = far ? 1.f : 0.5f * (o[P + sd] + o[N + sd]);
+        float lo = 0.f, hi = 0.f;
+        if (al > 0.f && cc[d] > 0) lo = edgeMu(aP, aN, a[P - sd], a[N - sd]) * ((u0 - (far || G.open[e][id - sd] > 0.f ? u[id - sd] : -u0)) * G.rh[d] + (v[N] - v[P]) * G.rh[e]);
+        if (ah > 0.f && cc[d] < l.n[d] - 1) hi = edgeMu(aP, aN, a[P + sd], a[N + sd]) * (((far || G.open[e][id + sd] > 0.f ? u[id + sd] : -u0) - u0) * G.rh[d] + (v[N + sd] - v[P + sd]) * G.rh[e]);
+        s += G.rh[d] * ((hi * ah - lo * al) - (0.5f * (cellMu(aP) + cellMu(aN))) * (2.f * u0 * G.rh[d]) * fabsf(ah - al) / fmaxf(W, 0.5f));
+    }
+    return s / W;
+}
+
+// The work on a cell's own columns is done by kernels over the wall's list, and
+// left where the kernel over all cells reads it: together the two would need
+// three times the registers, and fewer blocks would run at a time.
+//
+// f(face, P, N) for the faces across e of the cut cell of this thread; the one
+// between two cut cells is the upper's. Beyond the mesh there is cell -1.
+template <class F> FN void cutFaces(int e, const F &f) {
+    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= G.walls || G.wall[slot].layer || !hasWall(G.wall[slot])) return;
+    const Level &l = G.L[0];
+    const int id = G.wall[slot].id, s = l.s[e], k = id / l.s[2], j = (id - k * l.s[2]) / l.s[1];
+    const int at = e == 0 ? id - k * l.s[2] - j * l.s[1] : e == 1 ? j : k;
+    f(id, at > 0 ? id - s : -1, id);
+    if (at == l.n[e] - 1) f(id + s, id, -1);
+    else if (!isCut(id + s)) f(id + s, id, id + s);
+}
+// The liquid's share of those faces, into the matrix that the predictor renews.
+extern "C" __global__ void cutWet() {
+    const float *__restrict__ a = liquid(0);
+    for (int e = 0; e < (G.three ? 3 : 2); e++)
+        cutFaces(e, [&](int id, int P, int N) { if (P >= 0 && N >= 0 && a[P] != a[N]) G.L[0].b[e][id] = wetShare(0, e, P, N, 0.5f * (a[P] + a[N])); });
+}
+
 extern "C" __global__ void predictor() {
     CELL
     const Level &l = G.L[0];
     const int nd = G.three ? 3 : 2, cc[3] = {i, j, k};
     if (i > l.n[0] || j > l.n[1] || k > (G.three ? l.n[2] : 0)) return;
     const int id = i + l.s[1] * j + l.s[2] * k;
-    const float *__restrict__ a = G.a[0];
+    const float *__restrict__ a = liquid(0);
     const Ctl &c = *G.ctl;
+    const bool far = isFar(id); // no share to read
     for (int e = 0; e < nd; e++) {
         bool in = true;
         for (int o = 0; o < 3; o++) if (o != e && cc[o] >= l.n[o]) in = false;
@@ -248,15 +403,17 @@ extern "C" __global__ void predictor() {
         const float *__restrict__ u = G.q[0][e];
         const int se = l.s[e], at = cc[e], ne = l.n[e];
         const int edge = at == 0 ? G.side[2 * e] : at == ne ? G.side[2 * e + 1] : -1;
-        if (edge == WALL) {
+        if (edge == WALL || (!far && openAt(e, id) == 0.f)) {
             G.L[0].b[e][id] = 0.f;
             G.q[1][e][id] = 0.f;
             continue;
         }
         const int P = at > 0 ? id - se : id, N = at < ne ? id : id - se;
         const float aP = a[P], aN = a[N];
-        const float beta = 1.f / cellRho(0.5f * (aP + aN));
+        const float beta = 1.f / cellRho(far ? 0.5f * (aP + aN) : ofFace(aP, aN, P, N)), grip = far ? 1.f : gripOf(e, id, P, N);
+        const float wet = far ? 0.f : G.L[0].b[e][id]; // cutWet's, beside a cut cell
         G.L[0].b[e][id] = G.w[e] * (edge == OPEN ? 2.f * beta : beta);
+        if constexpr (SHAPED) G.L[0].b[e][id] *= far ? 1.f : grip * G.open[e][id];
         float x[3];
         for (int o = 0; o < 3; o++) x[o] = centreOf(o, cc[o]);
         x[e] = (float)(at - 0.5f * ne) * G.h[e];
@@ -267,7 +424,14 @@ extern "C" __global__ void predictor() {
             float phi;
             if (wP + wN > 0.f) phi = ((wP > 0.f ? wP * G.phi[P] : 0.f) + (wN > 0.f ? wN * G.phi[N] : 0.f)) / (wP + wN);
             else phi = potentialAt(c, x) - c.phi0;
-            acc -= ((phi * (aN - aP)) * (G.rho1 - G.rho2)) * (beta * G.rh[e]);
+            float jump = phi * (aN - aP);
+            if constexpr (SHAPED) if (!far && (isCut(P) || isCut(N))) {
+                // One step at either cell's own potential, from its share of
+                // liquid to the face's: the force then does the work that the
+                // liquid through the face needs (THEORY.md 12.2).
+                jump = (wP > 0.f ? G.phi[P] : phi) * (wet - aP) + (wN > 0.f ? G.phi[N] : phi) * (aN - wet);
+            }
+            acc -= (jump * (G.rho1 - G.rho2)) * (beta * G.rh[e]);
         }
         // Euler and Coriolis; the centrifugal force is in the potential
         const int p = (e + 1) % 3, q = (e + 2) % 3;
@@ -275,6 +439,11 @@ extern "C" __global__ void predictor() {
         auto at4 = [&](int d) { // the d velocity at this face in the middle of the kick
             if (d == 2 && !G.three) return 0.f;
             const float *v = first ? G.q[0][d] : midKick(d);
+            if constexpr (SHAPED) if (!far) { // through the faces, over what the cells hold: no work done, as in a box
+                const int s = l.s[d];
+                auto w = [&](int m) { return first ? v[m] * G.open[d][m] : v[m]; };
+                return 0.25f * ((w(P) + w(P + s)) / G.cap[P] + (w(N) + w(N + s)) / G.cap[N]);
+            }
             return 0.25f * ((v[P] + v[P + l.s[d]]) + (v[N] + v[N + l.s[d]]));
         };
         const bool turns = c.fw[0] != 0.f || c.fw[1] != 0.f || c.fw[2] != 0.f || c.fwd[0] != 0.f || c.fwd[1] != 0.f || c.fwd[2] != 0.f;
@@ -282,10 +451,12 @@ extern "C" __global__ void predictor() {
             acc -= c.fwd[p] * (x[q] - G.rc[q]) - c.fwd[q] * (x[p] - G.rc[p]);
             acc -= 2.f * (c.fw[p] * at4(q) - c.fw[q] * at4(p));
         }
+        if constexpr (SHAPED) acc *= grip;
         // div(mu (grad u + grad u^T))
         const float u0 = u[id];
         float visc = 0.f;
-        if (edge < 0) {
+        if constexpr (SHAPED) { if (edge < 0) visc = shapedViscosity(a, e, cc, id, P, N, nd, far); }
+        else if (edge < 0) {
             visc = (2.f * G.rh[e] * G.rh[e]) * (cellMu(aN) * (u[id + se] - u0) - cellMu(aP) * (u0 - u[id - se]));
             for (int d = 0; d < nd; d++) {
                 if (d == e) continue;
@@ -334,10 +505,10 @@ extern "C" __global__ void pressureSetup() {
         float dv[3] = {0.f, 0.f, 0.f}, wall = 0.f;
         const int nd = G.three ? 3 : 2;
         for (int d = 0; d < nd; d++) {
-            dv[d] = (G.q[1][d][id + l.s[d]] - G.q[1][d][id]) * G.rh[d];
-            if (cc[d] == 0 && G.side[2 * d] == OPEN) wall += l.b[d][id] * openPressure(c, d, false, i, j, k, G.a[0][id]);
+            dv[d] = (G.q[1][d][id + l.s[d]] * openAt(d, id + l.s[d]) - G.q[1][d][id] * openAt(d, id)) * G.rh[d];
+            if (cc[d] == 0 && G.side[2 * d] == OPEN) wall += l.b[d][id] * openPressure(c, d, false, i, j, k, liquid(0)[id]);
             if (cc[d] == l.n[d] - 1 && G.side[2 * d + 1] == OPEN)
-                wall += l.b[d][id + l.s[d]] * openPressure(c, d, true, i, j, k, G.a[0][id]);
+                wall += l.b[d][id + l.s[d]] * openPressure(c, d, true, i, j, k, liquid(0)[id]);
         }
         const float b = wall - (G.hmin * G.hmin / c.fkick) * add3(dv[0], dv[1], dv[2]);
         const float *__restrict__ p = G.p;
@@ -530,7 +701,7 @@ extern "C" __global__ void reduceParts(int what, int n) {
     case R_SETUP: {
         // THEORY.md 5.4: r is h^2/kick times a divergence
         const double a = G.tol_abs * G.hmin * G.hmin / (c.kick * fmax(c.dt, 1e-30));
-        c.tol2 = fmax(G.tol_rel * G.tol_rel * v[1], a * a * G.L[0].cells);
+        c.tol2 = fmax(G.tol_rel * G.tol_rel * v[1], a * a * G.counted);
         c.p_level = G.sealed ? v[2] / v[3] : 0.0;
         c.rr = c.rr0 = v[0];
         c.it = 0;
@@ -614,41 +785,53 @@ extern "C" __global__ void project() {
         const int se = l.s[e], ne = l.n[e];
         float lo, hi, *half = halfStep(e);
         half[id] = NOT_LIQUID;
+        if (openAt(e, id) == 0.f) { G.q[0][e][id] = G.U[e][id] = 0.f; continue; }
         if (cc[e] == 0) {
             if (G.side[2 * e] == WALL) { G.q[0][e][id] = G.U[e][id] = 0.f; continue; }
             hi = p[id];
-            lo = openPressure(c, e, false, i, j, k, G.a[0][id]);
+            lo = openPressure(c, e, false, i, j, k, liquid(0)[id]);
         } else if (cc[e] == ne) {
             if (G.side[2 * e + 1] == WALL) { G.q[0][e][id] = G.U[e][id] = 0.f; continue; }
             lo = p[id - se];
             const int m[3] = {i - (e == 0), j - (e == 1), k - (e == 2)};
-            hi = openPressure(c, e, true, m[0], m[1], m[2], G.a[0][id - se]);
+            hi = openPressure(c, e, true, m[0], m[1], m[2], liquid(0)[id - se]);
         } else {
             lo = p[id - se];
             hi = p[id];
         }
-        const float u = G.q[1][e][id] - (c.fkick / (G.hmin * G.hmin)) * G.h[e] * (l.b[e][id] * (hi - lo));
+        float b = l.b[e][id];
+        if constexpr (SHAPED) b /= G.open[e][id];
+        const float u = G.q[1][e][id] - (c.fkick / (G.hmin * G.hmin)) * G.h[e] * (b * (hi - lo));
         float w = 0.f;
         if (cc[e] > 0 && cc[e] < ne) {
-            const float af = 0.5f * (G.a[0][id - se] + G.a[0][id]);
+            const float af = ofFace(liquid(0)[id - se], liquid(0)[id], id - se, id);
             if (af >= 0.5f) {
                 half[id] = w = (float)(0.5 * c.dt / c.kick) * (u - G.q[0][e][id]);
                 w *= af * G.rho1 / cellRho(af);
             }
         }
         G.q[0][e][id] = u + w;
-        G.U[e][id] = u;
+        G.U[e][id] = u * openAt(e, id);
     }
 }
 
-FN float cellU(int d, int id) { return d == 2 && !G.three ? 0.f : 0.5f * (G.U[d][id] + G.U[d][id + G.L[0].s[d]]); }
+// Mean through a cell's two faces, and the velocity: the same in a box.
+FN float cellFlux(int d, int id) { return d == 2 && !G.three ? 0.f : 0.5f * (G.U[d][id] + G.U[d][id + G.L[0].s[d]]); }
+FN float cellU(int d, int id) {
+    if constexpr (SHAPED) {
+        if (d == 2 && !G.three) return 0.f;
+        const int m = id + G.L[0].s[d];
+        const float a = G.open[d][id] + G.open[d][m];
+        return a > 0.f ? (G.U[d][id] + G.U[d][m]) / a : 0.f;
+    } else return cellFlux(d, id);
+}
 
 // Power of the frame's forces on the liquid of a cell (THEORY.md 9.4), 2^-30 of
 // a cell's volume times m2/s3: of the frame in `fg`, `fw` and `fwd` and of the
 // velocity of the last projection. A whole number: a mirrored tank has the same.
 FN long long powerOf(int id, const int cc[3]) {
-    const float al = G.a[0][id];
-    if (!(al > 0.f)) return 0;
+    const float al = liquid(0)[id];
+    if (!(al > 0.f) || capAt(id) == 0.f) return 0;
     const Ctl &c = *G.ctl;
     float r[3], s[3], p[3];
     for (int e = 0; e < 3; e++) r[e] = centreOf(e, cc[e]) - G.rc[e];
@@ -656,7 +839,7 @@ FN long long powerOf(int id, const int cc[3]) {
     for (int e = 0; e < 3; e++) {
         const int m = (e + 1) % 3, o = (e + 2) % 3;
         const float turn = (c.fw[m] * s[o] - c.fw[o] * s[m]) + (c.fwd[m] * r[o] - c.fwd[o] * r[m]);
-        p[e] = cellU(e, id) * (c.fg[e] - turn);
+        p[e] = cellFlux(e, id) * (c.fg[e] - turn);
     }
     return llrintf(al * add3(p[0], p[1], p[2]) * 1073741824.f);
 }
@@ -676,16 +859,26 @@ extern "C" __global__ void courant() {
         for (int d = 0; d < (G.three ? 3 : 2); d++) {
             dv[d] = (G.U[d][id + l.s[d]] - G.U[d][id]) * G.rh[d];
             // what `project` could not lend: next to the liquid
-            const float af = cc[d] > 0 ? 0.5f * (G.a[0][id - l.s[d]] + G.a[0][id]) : 0.f;
-            if (af > MIXED_EPS && af < 0.5f) G.q[0][d][id] = G.U[d][id] + lent(af, cc, d, id);
-            const float m = fmaxf(fabsf(G.U[d][id]), fabsf(G.U[d][id + l.s[d]]));
+            float af = 0.f, m = fmaxf(fabsf(G.U[d][id]), fabsf(G.U[d][id + l.s[d]])), v = m; // through the faces, and the speed
+            if constexpr (SHAPED) {
+                const float o = G.open[d][id];
+                af = cc[d] > 0 && o > 0.f ? ofFace(liquid(0)[id - l.s[d]], liquid(0)[id], id - l.s[d], id) : 0.f;
+                if (af > MIXED_EPS && af < 0.5f) G.q[0][d][id] = G.U[d][id] / o + lent(af, cc, d, id);
+                const float q = G.open[d][id + l.s[d]];
+                v = fmaxf(o > 0.f ? fabsf(G.U[d][id]) / o : 0.f, q > 0.f ? fabsf(G.U[d][id + l.s[d]]) / q : 0.f);
+                m = G.cap[id] > 0.f ? m / G.cap[id] : 0.f;
+            } else {
+                af = cc[d] > 0 ? 0.5f * (G.a[0][id - l.s[d]] + G.a[0][id]) : 0.f;
+                if (af > MIXED_EPS && af < 0.5f) G.q[0][d][id] = G.U[d][id] + lent(af, cc, d, id);
+            }
             s[d] = m * G.rh[d];
-            most = m > most ? m : most;
-            if (!(m < 1e30f)) most = 1e30f; // a NaN too
+            most = v > most ? v : most;
+            if (!(v < 1e30f)) most = 1e30f; // a NaN too
         }
         sum = add3(s[0], s[1], s[2]);
         if (!(sum < 1e30f)) sum = 1e30f;
         if (G.sealed) G.p[id] -= (float)G.ctl->p_level; // for the next step
+        if constexpr (SHAPED) if (G.cap[id] == 0.f) G.p[id] = 0.f; // or it would drift
         left = add3(dv[0], dv[1], dv[2]);
         left *= left;
         if (G.heat) power = powerOf(id, cc);
@@ -709,14 +902,62 @@ extern "C" __global__ void courant() {
 //  fraction and the three momenta
 // ==========================================================================
 
+// Liquid in the volume w that leaves cell `from` through a face of the opening
+// `open`, where that cell or the one beyond is the wall's: what of the slab as
+// thick as w asks lies below the surface's plane, moved by what the face's
+// share differs from the same cell's view of it, so that a slow flux carries
+// the share that the force counts with. Held inside what the cell has: where
+// liquid leaves by both faces, each may take of it, and of the gas, as much as
+// its part of the volume that leaves, `part`.
+FN float fromWallCell(int src, int from, int to, float al, const float n[3], int d, bool hi, float w, float part, float open) {
+    const int slot = G.slot[from];
+    const float has = part * al * G.cap[from], gas = part * (1.f - al) * G.cap[from], x = fminf(fmaxf(w / open, 1e-3f), 1.f);
+    float s, thin;
+    if (slot >= 0) {
+        const Plane p = planeAt(src, slot);
+        // The columns are not exact: a cell that empties, or fills, through
+        // this face must do so to the last of it, or it leaves a film. In a
+        // thinner slab they are too few to tell.
+        if (isPlane(p) && x > 0.02f && x < 1.f && hasWall(G.wall[slot])) {
+            const float rest = shareOfSlab(G.wall[slot], p, d, !hi, 1.f - x);
+            if (rest == 0.f || rest == 1.f) return fmaxf(0.f, rest == 0.f ? fminf(has, w) : w - gas);
+        }
+        s = isPlane(p) ? shareOfSlab(G.wall[slot], p, d, hi, x) : -1.f;
+        thin = s >= 0.f ? shareOfSlab(G.wall[slot], p, d, hi, 1e-3f) : -1.f;
+    } else {
+        s = slabVolume(n, al, d, hi, x) / x;
+        thin = slabVolume(n, al, d, hi, 1e-3f) * 1e3f;
+    }
+    if (s < 0.f) s = al; // the slab is too thin a part of the tank to see
+    else if (thin >= 0.f) s = fminf(fmaxf(s + (hi ? wetShare(src, d, from, to, thin, from, thin) : wetShare(src, d, to, from, thin, from, thin)) - thin, 0.f), 1.f);
+    return fmaxf(fminf(w * s, fminf(has, w)), fmaxf(0.f, w - gas));
+}
+
+extern "C" __global__ void cutFlux(int d, int src) {
+    const Level &l = G.L[0];
+    cutFaces(d, [&](int id, int P, int N) {
+        const float lam = G.U[d][id] * (G.ctl->lam * G.rh[d]), w = fabsf(lam);
+        const bool hi = lam > 0.f; // the donor's high face
+        const int from = hi ? P : N;
+        if (lam == 0.f || from < 0) return;
+        const int k = from / l.s[2], j = (from - k * l.s[2]) / l.s[1];
+        const float al = liquid(src)[from];
+        if (!isMixed(al)) return;
+        float n[3] = {0.f, 1.f, 0.f};
+        if (G.slot[from] < 0) planeNormal(frac(G.a[src]), from - k * l.s[2] - j * l.s[1], j, k, n);
+        const float other = G.U[d][hi ? from : from + l.s[d]] * (G.ctl->lam * G.rh[d]), out = fmaxf(hi ? -other : other, 0.f);
+        G.F[id] = fromWallCell(src, from, hi ? N : P, al, n, d, hi, w, w / (w + out), G.open[d][id]);
+    });
+}
+
 extern "C" __global__ void liquidFlux(int d, int src, int first) {
     CELL
     const Level &l = G.L[0];
     int cc[3] = {i, j, k};
     for (int o = 0; o < 3; o++) if (cc[o] >= l.n[o] + (o == d)) return;
-    const int id = i + l.s[1] * j + l.s[2] * k;
+    const int id = i + l.s[1] * j + l.s[2] * k, at = cc[d];
     const float *__restrict__ a = G.a[src];
-    if (first && cc[d] < l.n[d]) G.c[id] = a[id] >= 0.5f;
+    if (first && cc[d] < l.n[d]) G.c[id] = liquid(src)[id] >= 0.5f;
     // The same product, rounded alike, as in `transport`: the gas that crosses
     // the face of a full cell is then 0 and not a rounding error, which would
     // fall on one side of 1 more often than on the other and lose liquid.
@@ -726,8 +967,10 @@ extern "C" __global__ void liquidFlux(int d, int src, int first) {
         const bool hi = lam > 0.f; // the donor's high face
         if (hi) cc[d]--;
         if (cc[d] >= 0 && cc[d] < l.n[d]) {
-            const float al = a[hi ? id - l.s[d] : id], w = fabsf(lam);
+            const int from = hi ? id - l.s[d] : id;
+            const float al = liquid(src)[from], w = fabsf(lam);
             if (al >= 1.f - MIXED_EPS) F = w;
+            else if (SHAPED && al > MIXED_EPS && !isFar(id) && ((at > 0 && isCut(id - l.s[d])) || (at < l.n[d] && isCut(id)))) F = G.F[id]; // cutFlux's
             else if (al > MIXED_EPS) {
                 float n[3];
                 planeNormal(frac(a), cc[0], cc[1], cc[2], n);
@@ -739,7 +982,6 @@ extern "C" __global__ void liquidFlux(int d, int src, int first) {
     G.F[id] = F;
     // Liquid that leaves through an open side, counted so that the volume can
     // be balanced. Integers: the order of the additions does not matter.
-    const int at = d == 0 ? i : d == 1 ? j : k;
     if (F != 0.f && ((at == 0 && G.side[2 * d] == OPEN) || (at == l.n[d] && G.side[2 * d + 1] == OPEN)))
         atomicAdd((unsigned long long *)&G.ctl->sums[7], (unsigned long long)llrint(fabs((double)F) * 1099511627776.0));
 }
@@ -751,26 +993,39 @@ template <bool HEAT> FN void sweep(int d, int src, int first, int last) {
     const int nd = G.three ? 3 : 2, cc[3] = {i, j, k};
     if (i > l.n[0] || j > l.n[1] || k > (G.three ? l.n[2] : 0)) return;
     const int id = i + l.s[1] * j + l.s[2] * k, sd = l.s[d], n = l.n[d];
-    const float *__restrict__ a = G.a[src], *__restrict__ F = G.F, *__restrict__ U = G.U[d];
+    const float *__restrict__ a = liquid(src), *__restrict__ F = G.F, *__restrict__ U = G.U[d];
     const unsigned char *__restrict__ whole = G.c;
     const float lam = G.ctl->lam * G.rh[d];
     const bool back = last && G.ctl->pairs == 1; // the step's last sweep: what was lent comes back
+    const int slot = SHAPED ? G.slot[id] : FAR;
+    const bool far = slot == FAR; // no share to read
     struct Next { float a, added; }; // the fraction after this sweep, and the mass its dilatation adds
     auto after = [&](int c) {
         const float Fl = F[c], Fh = F[c + sd], ul = U[c] * lam, uh = U[c + sd] * lam;
+        if constexpr (SHAPED) if (!far) {
+            const float v = G.cap[c];
+            if (v == 0.f) return Next{0.f, 0.f};
+            if (!whole[c]) return Next{a[c] - (Fh - Fl) / v, (uh - ul) * G.rho2};
+            return Next{1.f - ((1.f - a[c]) - ((uh - Fh) - (ul - Fl)) / v), (uh - ul) * G.rho1};
+        }
         if (!whole[c]) return Next{a[c] - (Fh - Fl), (uh - ul) * G.rho2};
         return Next{1.f - ((1.f - a[c]) - ((uh - Fh) - (ul - Fl))), (uh - ul) * G.rho1};
     };
     const bool cell = i < l.n[0] && j < l.n[1] && k < l.n[2];
     const Next own = cell ? after(id) : Next{0.f, 0.f};
     const float an = own.a;
-    if (cell) G.a[1 - src][id] = an;
-    if (HEAT && cell) {
+    if constexpr (SHAPED) {
+        if (cell) {
+            G.real[1 - src][id] = an;
+            if (isWhole(slot)) G.a[1 - src][id] = an; // the wall's: continueSurface
+        }
+    } else if (cell) G.a[1 - src][id] = an;
+    if (HEAT && cell && capAt(id) > 0.f) {
         const int big = G.c[id] ? 0 : 1; // the phase that takes the dilatation
         if (first) G.th0[id] = G.th[src][big][id];
         const float ul = U[id] * lam, uh = U[id + sd] * lam;
         for (int ph = 0; ph < 2; ph++) {
-            const float v1 = share(ph, an), fl = ph ? ul - F[id] : F[id], fh = ph ? uh - F[id + sd] : F[id + sd];
+            const float v1 = share(ph, an) * capAt(id), fl = ph ? ul - F[id] : F[id], fh = ph ? uh - F[id + sd] : F[id + sd];
             if (v1 <= 1e-7f && fl == 0.f && fh == 0.f) continue; // none of it here
             const float *__restrict__ th = G.th[src][ph];
             for (int m = 0; m < 2; m++) { // out through an open side
@@ -788,7 +1043,7 @@ template <bool HEAT> FN void sweep(int d, int src, int first, int last) {
         for (int o = 0; o < 3; o++) if (o != e && cc[o] >= l.n[o]) in = false;
         if (!in) continue;
         const int se = l.s[e], at = cc[e], ne = l.n[e];
-        if ((at == 0 && G.side[2 * e] == WALL) || (at == ne && G.side[2 * e + 1] == WALL)) {
+        if ((at == 0 && G.side[2 * e] == WALL) || (at == ne && G.side[2 * e + 1] == WALL) || (!far && openAt(e, id) == 0.f)) {
             G.q[1 - src][e][id] = 0.f;
             if (back) midKick(e)[id] = 0.f;
             continue;
@@ -796,7 +1051,10 @@ template <bool HEAT> FN void sweep(int d, int src, int first, int last) {
         const int P = at > 0 ? id - se : id, N = at < ne ? id : id - se;
         const Next nN = N == id ? own : after(N), nP = P == id ? own : after(P);
         const float aN = nN.a, aP = nP.a;
-        const float rho = cellRho(0.5f * (aP + aN));
+        // the mass of the face's volume, a cell's being 1
+        float rho;
+        if constexpr (SHAPED) rho = 0.5f * ((far ? 1.f : G.cap[P]) * cellRho(aP) + (far ? 1.f : G.cap[N]) * cellRho(aN));
+        else rho = cellRho(0.5f * (aP + aN));
         float ml = 0.f, mh = 0.f;
         if (e == d) {
             if (at > 0) ml = 0.5f * (massFlux(F, U, id - sd, lam) + massFlux(F, U, id, lam));
@@ -809,6 +1067,15 @@ template <bool HEAT> FN void sweep(int d, int src, int first, int last) {
         const int x = cc[d], top = e == d ? n : n - 1;
         auto val = [&](int o) { // the velocity o places along d; beyond a wall it turns round
             const int y = x + o;
+            if constexpr (SHAPED) if (!far) {
+                // A closed face has no velocity along the wall to give: the
+                // one next to it goes on.
+                if (e != d && y >= 0 && y <= top) {
+                    const int s = o > 0 ? sd : -sd;
+                    if (G.open[e][id + s] == 0.f) return q[id];
+                    return G.open[e][id + o * sd] == 0.f ? q[id + s] : q[id + o * sd];
+                }
+            }
             if (y >= 0 && y <= top) return q[id + o * sd];
             if (e == d) return q[id + ((y < 0 ? 0 : top) - x) * sd];
             const int m = y < 0 ? -1 - y : 2 * top + 1 - y;
@@ -833,10 +1100,13 @@ template <bool HEAT> FN void sweep(int d, int src, int first, int last) {
         float v1 = v0 - r / (rho - 0.25f * (nP.added + nN.added));
         if (back) {
             const bool inner = at > 0 && at < ne;
-            if (inner) v1 -= lent(0.5f * (aP + aN), cc, e, id);
+            if (inner) v1 -= lent(far ? 0.5f * (aP + aN) : ofFace(aP, aN, P, N), cc, e, id);
             if (G.mot.kind) {
                 const float w = halfStep(e)[id];
-                midKick(e)[id] = w == NOT_LIQUID ? v1 : 0.5f * (G.U[e][id] + v1) + w;
+                if constexpr (SHAPED) { // through the face
+                    const float o = far ? 1.f : G.open[e][id];
+                    midKick(e)[id] = w == NOT_LIQUID ? v1 * o : 0.5f * (G.U[e][id] + v1 * o) + w * o;
+                } else midKick(e)[id] = w == NOT_LIQUID ? v1 : 0.5f * (G.U[e][id] + v1) + w;
             }
         }
         G.q[1 - src][e][id] = v1;
@@ -845,6 +1115,25 @@ template <bool HEAT> FN void sweep(int d, int src, int first, int last) {
 
 extern "C" __global__ void transport(int d, int src, int last) { sweep<false>(d, src, 0, last); }
 extern "C" __global__ void transportHeat(int d, int src, int first, int last) { sweep<true>(d, src, first, last); }
+
+// Heat through the wall of a tank that is not its box, over the step
+// (THEORY.md 12.3): a wall of a stated T conducts over half the depth of what
+// the cell holds, by the exponential of its rate, so that no step is too long.
+extern "C" __global__ void wallHeat() {
+    const int slot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (slot >= G.walls || G.wall[slot].layer || !(G.wall[slot].area > 0.f)) return;
+    const Wall &w = G.wall[slot];
+    const float dt = (float)G.ctl->dt, cap = G.cap[w.id];
+    for (int ph = 0; ph < 2; ph++) {
+        const float s = share(ph, G.real[0][w.id]) * cap;
+        if (s <= 1e-7f) continue;
+        float &t = G.th[0][ph][w.id];
+        const float deep = fminf(0.5f * cap / w.area, 0.5f * G.hmin);
+        const float gain = G.wbc == 1 ? (t - G.wval[ph]) * expm1f(-G.kd[ph] * dt * w.area / (cap * deep)) : G.wval[ph] * dt * w.area / cap;
+        t += gain;
+        bookOut(ph, -(double)gain * s);
+    }
+}
 
 extern "C" __global__ void pairEnd() { setCond(C_PAIR, --G.ctl->pairs > 0); }
 
@@ -859,10 +1148,12 @@ FN bool faceSurface(const float *a, const int cc[3], int id, float n[3], float &
     float u[3], len = 0.f;
     bool any = false;
     for (int d = 0; d < 3; d++) {
-        const bool lo = cc[d] > 0 && a[id - l.s[d]] <= MIXED_EPS, hi = cc[d] < l.n[d] - 1 && a[id + l.s[d]] <= MIXED_EPS;
+        bool lo = cc[d] > 0 && a[id - l.s[d]] <= MIXED_EPS, hi = cc[d] < l.n[d] - 1 && a[id + l.s[d]] <= MIXED_EPS;
+        if constexpr (SHAPED) { lo = lo && G.open[d][id] > 0.f; hi = hi && G.open[d][id + l.s[d]] > 0.f; }
         n[d] = (float)hi - (float)lo;
         any |= n[d] != 0.f;
         u[d] = n[d] * G.rh[d];
+        if constexpr (SHAPED) if (n[d] != 0.f) u[d] *= G.open[d][n[d] > 0.f ? id + l.s[d] : id];
         len += u[d] * u[d];
     }
     A = sqrtf(len); // the plane that joins the faces' far edges
@@ -874,11 +1165,19 @@ FN bool faceSurface(const float *a, const int cc[3], int id, float n[3], float &
 // phase has a plane but no surface: the next cells along the normal decide.
 FN bool surfaceIn(const Frac &f, const int cc[3], int id, float &A, unsigned short &face) {
     const Level &l = G.L[0];
-    const float al = f.a[id];
+    if (capAt(id) == 0.f) return false;
+    const float al = liquid(0)[id];
     if (al <= MIXED_EPS) return false;
     float n[3];
     if (al >= 1.f - MIXED_EPS) {
-        if (!faceSurface(f.a, cc, id, n, A)) return false;
+        if (!faceSurface(liquid(0), cc, id, n, A)) return false;
+    } else if (SHAPED && G.slot[id] >= 0) {
+        const Plane p = planeAt(0, G.slot[id]);
+        if (!isPlane(p)) return false;
+        float u = 0.f;
+        for (int e = 0; e < 3; e++) { n[e] = p.n[e]; u += sq(n[e] * G.rh[e]); }
+        float mid[3];
+        A = shadowInside(G.wall[G.slot[id]], p, mid) / fabsf(n[largest(n)]) * sqrtf(u);
     } else {
         planeNormal(f, cc[0], cc[1], cc[2], n);
         float u = 0.f;
@@ -931,7 +1230,8 @@ FN float broughtAge(const int cc[3], int id, int d, const float u[3], float dt) 
             for (int b = 0; b < cnt[1]; b++)
                 for (int a = 0; a < cnt[0]; a++) {
                     const int q[3] = {min(max(lo[0] + a, 0), l.n[0] - 1), min(max(lo[1] + b, 0), l.n[1] - 1), min(max(lo[2] + c, 0), l.n[2] - 1)};
-                    const float t = T[q[0] + l.s[1] * q[1] + l.s[2] * q[2]];
+                    const int at = q[0] + l.s[1] * q[1] + l.s[2] * q[2];
+                    const float t = capAt(at) > 0.f ? T[at] : -1.f; // the solid has none
                     const float g = wide ? 1.f : (w[0][a] * w[1][b]) * w[2][c];
                     if (t < 0.f || !(g > 0.f)) continue;
                     if (first < 0.f) first = t;
@@ -950,13 +1250,14 @@ FN float broughtAge(const int cc[3], int id, int d, const float u[3], float dt) 
 FN void passOn(const Frac &f, const int cc[3], int id, long long owed) {
     const Level &l = G.L[0];
     const int ph = owed > 0 ? 0 : 1; // the phase that is to give way
-    if (share(ph, f.a[id]) > MIXED_EPS) return;
+    if (capAt(id) == 0.f || share(ph, liquid(0)[id]) > MIXED_EPS) return;
     float most = 1e-3f;
     int to[6], n = 0;
     for (int e = 0; e < 3; e++)
         for (int s = -1; s <= 1; s += 2) {
             if (cc[e] + s < 0 || cc[e] + s >= l.n[e]) continue;
-            const float v = share(ph, f.a[id + s * l.s[e]]);
+            if (openAt(e, s > 0 ? id + l.s[e] : id) == 0.f) continue;
+            const float v = share(ph, liquid(0)[id + s * l.s[e]]);
             if (v < most) continue;
             if (v > most) n = 0;
             most = v;
@@ -989,7 +1290,7 @@ extern "C" __global__ void surfaceAge() {
     wake(id);
     const int d = faceDir(face), sg = faceSign(face);
     const float dt = (float)G.ctl->dt;
-    const int in = cc[d] - sg, q = f.a[id] >= 0.5f || in < 0 || in >= l.n[d] ? id : id - sg * l.s[d];
+    const int in = cc[d] - sg, q = liquid(0)[id] >= 0.5f || in < 0 || in >= l.n[d] || capAt(id - sg * l.s[d]) == 0.f ? id : id - sg * l.s[d];
     const float u[3] = {cellU(0, q), cellU(1, q), cellU(2, q)};
     G.area[id] = A;
     G.face[id] = face;
@@ -1013,7 +1314,7 @@ extern "C" __global__ void layerStart(int ph) {
     if (!(G.area[id] > 0.f)) return;
     const unsigned short face = G.face[id];
     const int d = faceDir(face), sg = faceSign(face), in = ph ? sg : -sg;
-    const float *__restrict__ a = G.a[0];
+    const float *__restrict__ a = liquid(0);
     const Column c = column(a, ph, id, cc[d], d, sg, [](int, float) {});
     if (!(c.V > 0.f) || !(c.S > 0.f)) return;
     const float r = G.phi[id], w = 2.f * sqrtf(G.kd[ph]) * r;
@@ -1026,7 +1327,7 @@ extern "C" __global__ void layerStart(int ph) {
     column(a, ph, id, cc[d], d, sg, [&](int q, float) { give(q, whole / z); last = q; });
     const float step = G.h[d] * faceCos(face);
     int x = cc[d] + (last - id) / l.s[d];
-    for (last += in * l.s[d], x += in; x >= 0 && x < l.n[d] && z < 4.f * w && share(ph, a[last]) >= 1.f - MIXED_EPS; last += in * l.s[d], x += in) {
+    for (last += in * l.s[d], x += in; x >= 0 && x < l.n[d] && z < 4.f * w && capAt(last) > 0.f && share(ph, a[last]) >= 1.f - MIXED_EPS; last += in * l.s[d], x += in) {
         const float z1 = z + step, below = z1 * layerMean(z1, G.kd[ph], r);
         give(last, fminf((below - whole) / step, 1.f));
         z = z1;
@@ -1049,7 +1350,7 @@ extern "C" __global__ void layerStartEnd(int ph) {
 FN float asFarAllows(const Column &c, int ph, int id, int x, int d, int sg, float r) {
     if (!(c.V > 0.f) || !(c.S > 0.f)) return 1.f;
     const Level &l = G.L[0];
-    const float *__restrict__ th = G.th[0][ph], *__restrict__ a = G.a[0];
+    const float *__restrict__ th = G.th[0][ph], *__restrict__ a = liquid(0);
     const int in = ph ? sg : -sg;
     float H = 0.f, far = 0.f;
     int q = id;
@@ -1062,7 +1363,7 @@ FN float asFarAllows(const Column &c, int ph, int id, int x, int d, int sg, floa
     for (int m = 0; m < 2 || z < past; m++, z += step) {
         q += in * l.s[d];
         y += in;
-        if (m == 12 || y < 0 || y >= l.n[d] || share(ph, a[q]) < 1.f - MIXED_EPS) return 1.f; // nothing to judge by
+        if (m == 12 || y < 0 || y >= l.n[d] || capAt(q) == 0.f || share(ph, a[q]) < 1.f - MIXED_EPS) return 1.f; // nothing to judge by
         far = fmaxf(far, fabsf(th[q]));
     }
     return most > far ? far / most : 1.f;
@@ -1079,9 +1380,9 @@ extern "C" __global__ void surfaceHeat() {
     const float dt = (float)G.ctl->dt, r = G.phi[id];
     for (int ph = 0; ph < 2; ph++) {
         float A;
-        const Column c = column(G.a[0], ph, id, cc[d], d, sg, [](int, float) {});
+        const Column c = column(liquid(0), ph, id, cc[d], d, sg, [](int, float) {});
         const int e = (int)lrintf(layerShare(c, ph, id, r, dt, A) * asFarAllows(c, ph, id, cc[d], d, sg, r) * 1073741824.f);
-        column(G.a[0], ph, id, cc[d], d, sg, [&](int q, float) { atomicAdd(G.rate[ph] + q, e); wake(q); });
+        column(liquid(0), ph, id, cc[d], d, sg, [&](int q, float) { atomicAdd(G.rate[ph] + q, e); wake(q); });
     }
 }
 
@@ -1110,7 +1411,7 @@ extern "C" __global__ void exchangeHeat() {
     }
     long long v[6] = {0, 0, 0, 0, 0, 0};
     if (INSIDE(l) && G.area[id] > 0.f) {
-        const float *__restrict__ a = G.a[0];
+        const float *__restrict__ a = liquid(0);
         const float dt = (float)G.ctl->dt, r = G.phi[id];
         const unsigned short face = G.face[id];
         const int d = faceDir(face), sg = faceSign(face);
@@ -1148,9 +1449,10 @@ extern "C" __global__ void evaporate() {
     const int at[6] = {H_CONTENT1, H_CONTENT2, H_CARRIED1, H_CARRIED2, H_OWED, H_WARM}, awake = G.awake[blockId()];
     long long v[6] = {0, 0, 0, 0, 0, 0};
     bool stay = false; // something for the next step to find
-    if (INSIDE(l)) {
+    if (INSIDE(l) && capAt(i + l.s[1] * j + l.s[2] * k) > 0.f) {
         const int id = i + l.s[1] * j + l.s[2] * k;
-        float al = G.a[0][id], t[2] = {0.f, 0.f};
+        const float cap = capAt(id);
+        float al = liquid(0)[id], t[2] = {0.f, 0.f};
         for (int ph = 0; ph < 2; ph++) {
             const int R = awake ? G.rate[ph][id] : 0;
             if (R) G.rate[ph][id] = 0;
@@ -1165,8 +1467,14 @@ extern "C" __global__ void evaporate() {
             if (A > 0.f) owed += fixed50((float)G.ctl->mend_volume * A);
             if (more) G.owed[1][id] = 0;
             if (owed) {
-                const float b = fminf(fmaxf(al - (float)owed * 8.8817841970012523e-16f, 0.f), 1.f);
-                owed -= fixed50(al) - fixed50(b);
+                float b;
+                if constexpr (SHAPED) {
+                    b = fminf(fmaxf(al - (float)owed * 8.8817841970012523e-16f / cap, 0.f), 1.f);
+                    owed -= fixed50(al * cap) - fixed50(b * cap);
+                } else {
+                    b = fminf(fmaxf(al - (float)owed * 8.8817841970012523e-16f, 0.f), 1.f);
+                    owed -= fixed50(al) - fixed50(b);
+                }
                 if (more) {
                     // The phase that gives way leaves at its own temperature and
                     // its heat goes to the surface; the other comes at saturation.
@@ -1174,10 +1482,13 @@ extern "C" __global__ void evaporate() {
                     const float y = (float)llabs(more) * 8.8817841970012523e-16f, H = y * t[ph];
                     v[2 + ph] = fixed44(H);
                     owed += fixed50(H * G.vol[ph]);
-                    const float now = share(1 - ph, b);
+                    const float now = share(1 - ph, b) * cap;
                     if (now > 0.f) t[1 - ph] -= t[1 - ph] * fminf(y / now, 1.f);
                 }
-                if (b != al) G.a[0][id] = al = b;
+                if constexpr (SHAPED) {
+                    if (b != al) G.real[0][id] = al = b;
+                    if (isWhole(G.slot[id])) G.a[0][id] = al;
+                } else if (b != al) G.a[0][id] = al = b;
                 G.owed[0][id] = owed;
             }
             v[4] = owed;
@@ -1188,7 +1499,7 @@ extern "C" __global__ void evaporate() {
             const float s = share(ph, al);
             if (s <= 1e-7f) continue;
             if (awake) G.th[0][ph][id] = t[ph];
-            v[ph] = fixed28(s * t[ph]);
+            v[ph] = fixed28(s * cap * t[ph]);
         }
         if (al > 0.5f) v[5] = fixed28(t[0]);
     }
@@ -1255,18 +1566,20 @@ extern "C" __global__ void heatEnd(int n) {
 
 // With phase change also what the liquid's mechanical energy is made of
 // (THEORY.md 9.4): integers, so that a mirrored tank gives the same.
-enum { M_KINETIC = 6, M_POWER, M_ALL };
-FN int sumsOf() { return G.heat ? M_ALL : M_KINETIC; }
+// The last is the wetted wall, of a tank that is not its box alone.
+enum { M_KINETIC = 6, M_POWER, M_WET, M_ALL };
+FN int sumsOf() { return SHAPED ? M_ALL : G.heat ? M_WET : M_KINETIC; }
 
 extern "C" __global__ void tankSums() {
     CELL
     __shared__ long long sm[BX * BY / 32];
     const Level &l = G.L[0];
-    long long v[M_ALL] = {0, 0, 0, 0, 0, 0, 0, 0};
-    if (INSIDE(l)) {
+    long long v[M_ALL] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    const int here = i + l.s[1] * j + l.s[2] * k;
+    if (INSIDE(l) && capAt(here) > 0.f) {
         const Frac f = frac(G.a[0]);
-        const float al = f.at(i, j, k);
-        const long long q = llrintf(al * 16777216.f); // 2^24
+        const float cap = capAt(here), al = liquid(0)[here];
+        const long long q = llrintf(al * cap * 16777216.f); // 2^24
         v[0] = q;
         v[1] = q * (2 * i + 1);
         v[2] = q * (2 * j + 1);
@@ -1274,13 +1587,14 @@ extern "C" __global__ void tankSums() {
         const float gx = (f.at(i + 1, j, k) - f.at(i - 1, j, k)) * (0.5f * G.rh[0]);
         const float gy = (f.at(i, j + 1, k) - f.at(i, j - 1, k)) * (0.5f * G.rh[1]);
         const float gz = G.three ? (f.at(i, j, k + 1) - f.at(i, j, k - 1)) * (0.5f * G.rh[2]) : 0.f;
-        v[4] = llrintf(sqrtf(add3(gx * gx, gy * gy, gz * gz)) * G.hmin * 1048576.f); // 2^20
+        v[4] = llrintf(sqrtf(add3(gx * gx, gy * gy, gz * gz)) * G.hmin * cap * 1048576.f); // 2^20
         // how far outside [0, 1] the fraction is, 2^-40
         v[5] = llrintf(fmaxf(fmaxf(-al, al - 1.f), 0.f) * 1.099511627776e12f);
+        if constexpr (SHAPED) if (G.slot[here] >= 0) v[M_WET] = llrintf(al * G.wall[G.slot[here]].area * G.hmin * 1048576.f);
         if (G.heat && al > 0.f) {
             const int id = i + l.s[1] * j + l.s[2] * k;
             const float u[3] = {cellU(0, id), cellU(1, id), cellU(2, id)};
-            v[M_KINETIC] = llrintf(al * (0.5f * add3(u[0] * u[0], u[1] * u[1], u[2] * u[2])) * 1073741824.f); // 2^30
+            v[M_KINETIC] = llrintf(al * cap * (0.5f * add3(u[0] * u[0], u[1] * u[1], u[2] * u[2])) * 1073741824.f); // 2^30
             const int cc[3] = {i, j, k};
             v[M_POWER] = powerOf(id, cc);
         }
@@ -1299,11 +1613,11 @@ FN void writeRow(Ctl &c, Row &r) {
     for (int a = 0; a < 6; a++) r.v[1 + a] = c.pose[a];
     for (int a = 0; a < 3; a++) r.v[7 + a] = c.geff[a];
     r.v[10] = vol; // in cells; the host has the cell's f64 volume
-    for (int a = 0; a < 3; a++) r.v[11 + a] = c.sums[0] ? 0.5 * (double)c.sums[1 + a] / (double)c.sums[0] : 0.0;
+    for (int a = 0; a < 3; a++) r.v[11 + a] = c.sums[0] ? 0.5 * (double)c.sums[1 + a] / (double)c.sums[0] - (SHAPED ? G.pad[a] : 0) : 0.0;
     r.v[14] = (double)c.sums[4] / 1048576.0;
     r.v[15] = c.dt;
     r.v[16] = c.it;
-    r.v[17] = sqrt(c.rr / G.L[0].cells) * c.kick * c.dt / ((double)G.hmin * G.hmin);
+    r.v[17] = sqrt(c.rr / G.counted) * c.kick * c.dt / ((double)G.hmin * G.hmin);
     r.v[18] = c.u_max;
     r.v[19] = c.dt * c.u_sum;
     r.v[20] = c.npairs;
@@ -1331,6 +1645,7 @@ FN void writeRow(Ctl &c, Row &r) {
     r.v[41] = c.breaking;
     r.v[42] = c.lost;
     r.v[43] = c.broke;
+    r.v[44] = (double)c.sums[6] / 1048576.0;
 }
 
 // The share of its energy a wave that does not break may lose in a radian.
@@ -1379,7 +1694,7 @@ extern "C" __global__ void stepEnd(int n, int initial) {
         long long v = 0;
         for (int m = id; m < n; m += 256) v = w != 5 ? v + G.ipart[m + w * n] : max(v, G.ipart[m + w * n]);
         v = w != 5 ? blockReduce(v, sm, Add()) : blockReduce(v, sm, Max());
-        if (id == 0) (w < M_KINETIC ? c.sums[w] : w == M_KINETIC ? c.energy : c.power[1]) = v;
+        if (id == 0) (w < M_KINETIC ? c.sums[w] : w == M_KINETIC ? c.energy : w == M_POWER ? c.power[1] : c.sums[6]) = v;
         __syncthreads();
     }
     if (id) return;
@@ -1410,17 +1725,31 @@ extern "C" __global__ void stepEnd(int n, int initial) {
 //  Output: cell-centred copies, so that the run goes on while they travel
 // ==========================================================================
 
+// A cell's place in what goes to the host, of `n` cells in all, or -1.
+FN long long packedAt(int i, int j, int k, long long &n) {
+    const Level &l = G.L[0];
+    if constexpr (SHAPED) {
+        i -= G.pad[0]; j -= G.pad[1]; k -= G.pad[2];
+        if (i < 0 || j < 0 || k < 0 || i >= G.user[0] || j >= G.user[1] || k >= G.user[2]) return -1;
+        n = (long long)G.user[0] * G.user[1] * G.user[2];
+        return i + (long long)G.user[0] * (j + (long long)G.user[1] * k);
+    }
+    n = l.cells;
+    return i + (long long)l.n[0] * (j + (long long)l.n[1] * k);
+}
+
 extern "C" __global__ void stage(float *out) { // alpha, U (3), p_rgh and with phase change T - T_sat, packed
     CELL
     const Level &l = G.L[0];
     if (!INSIDE(l)) return;
     const int id = i + l.s[1] * j + l.s[2] * k;
-    const long long at = i + (long long)l.n[0] * (j + (long long)l.n[1] * k), n = l.cells;
+    long long n = 0;
+    const long long at = packedAt(i, j, k, n);
+    if (at < 0) return;
     const Ctl &c = *G.ctl;
-    const float al = G.a[0][id];
+    const float al = capAt(id) > 0.f ? liquid(0)[id] : 0.f;
     out[at] = al;
-    for (int d = 0; d < 3; d++)
-        out[n + 3 * at + d] = d == 2 && !G.three ? 0.f : 0.5f * (G.U[d][id] + G.U[d][id + l.s[d]]);
+    for (int d = 0; d < 3; d++) out[n + 3 * at + d] = cellU(d, id);
     // p_rgh = p - rho g.x with x from the mesh's origin, as ofgpu-vof writes it
     const float x[3] = {centreOf(0, i), centreOf(1, j), centreOf(2, k)};
     const float gm = add3(c.fg[0] * G.xmid[0], c.fg[1] * G.xmid[1], c.fg[2] * G.xmid[2]);
@@ -1456,7 +1785,9 @@ extern "C" __global__ void surfaceTest(float *out) {
     const Level &l = G.L[0];
     if (!INSIDE(l)) return;
     const int id = i + l.s[1] * j + l.s[2] * k;
-    const long long at = i + (long long)l.n[0] * (j + (long long)l.n[1] * k), n = l.cells;
+    long long n = 0;
+    const long long at = packedAt(i, j, k, n);
+    if (at < 0) return;
     out[at] = G.area[id];
     out[n + at] = G.tau[0][id];
 }

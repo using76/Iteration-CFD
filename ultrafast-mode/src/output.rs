@@ -41,6 +41,9 @@ impl Writer {
         for _ in 0..2 {
             back.send(Stage { buf: s.gpu.zeros(values(&s.case))?, ready: Event::new()? }).expect("room for two");
         }
+        // The part of every cell that the tank leaves open: nothing of the
+        // solid beyond is liquid or gas.
+        let open = if s.case.tank.is_some() { s.packed(&s.field(s.g.cap)?) } else { Vec::new() };
         let (ctx, case, dir) = (s.gpu.ctx.clone(), s.case.clone(), dir.to_path_buf());
         let thread = std::thread::spawn(move || -> Result<()> {
             ctx.bind_to_thread().map_err(|e| Error(format!("{e:?}")))?;
@@ -62,7 +65,7 @@ impl Writer {
                     let n = 5 * (values(&case) / 6);
                     host.slice_mut()[n..].iter_mut().for_each(|t| *t = (f64::from(*t) + q.t_sat) as f32);
                 }
-                write_vti(&dir.join(&file), &case, host.slice())?;
+                write_vti(&dir.join(&file), &case, host.slice(), &open)?;
                 times.push((t, file));
                 write_pvd(&dir.join(format!("{}.pvd", case.name)), &times)?;
             }
@@ -77,9 +80,7 @@ impl Writer {
     /// way.
     pub fn write(&mut self, s: &Solver, t: f64) -> Result<()> {
         let Ok(stage) = self.free.recv() else { return self.join() };
-        let n = s.case.cells;
-        let grid = [n[0].div_ceil(32) as u32, n[1].div_ceil(8) as u32, n[2] as u32];
-        s.launch("stage", grid, [32, 8, 1], &[Arg::P(stage.buf.at)])?;
+        s.launch("stage", s.blocks(), [32, 8, 1], &[Arg::P(stage.buf.at)])?;
         stage.ready.record(s.gpu.stream)?;
         match self.jobs.as_ref().expect("open until join").send((t, stage)) {
             Ok(()) => Ok(()),
@@ -106,8 +107,9 @@ fn values(case: &Case) -> usize {
     case.cells.iter().product::<usize>() * if case.heat.is_some() { 6 } else { 5 }
 }
 
-/// `v`: alpha, then U by cell, then p_rgh and T, x fastest.
-fn write_vti(path: &PathBuf, case: &Case, v: &[f32]) -> Result<()> {
+/// `v`: alpha, then U by cell, then p_rgh and T, x fastest; `open`: of a tank
+/// that is not its box.
+fn write_vti(path: &PathBuf, case: &Case, v: &[f32], open: &[f32]) -> Result<()> {
     let [nx, ny, nz] = case.cells;
     let n = nx * ny * nz;
     let (h, o) = (case.spacing(), case.min);
@@ -119,23 +121,25 @@ fn write_vti(path: &PathBuf, case: &Case, v: &[f32]) -> Result<()> {
         o[0], o[1], o[2], h[0], h[1], h[2], case.phases[0]
     );
     let alpha = format!("alpha.{}", case.phases[0]);
-    let mut arrays = vec![(alpha.as_str(), 1, 0..n), ("U", 3, n..4 * n), ("p_rgh", 1, 4 * n..5 * n)];
+    let mut arrays = vec![(alpha.as_str(), 1, &v[..n]), ("U", 3, &v[n..4 * n]), ("p_rgh", 1, &v[4 * n..5 * n])];
     if case.heat.is_some() {
-        arrays.push(("T", 1, 5 * n..6 * n));
+        arrays.push(("T", 1, &v[5 * n..6 * n]));
+    }
+    if !open.is_empty() {
+        arrays.push(("open", 1, open));
     }
     let mut offset = 0;
-    for (name, comps, r) in &arrays {
+    for (name, comps, part) in &arrays {
         head.push_str(&format!(
             "<DataArray type=\"Float32\" Name=\"{name}\" NumberOfComponents=\"{comps}\" format=\"appended\" offset=\"{offset}\"/>\n"
         ));
-        offset += 8 + 4 * r.len();
+        offset += 8 + 4 * part.len();
     }
     head.push_str("</CellData>\n</Piece>\n</ImageData>\n<AppendedData encoding=\"raw\">\n_");
     let io = |e: std::io::Error| Error(format!("{}: {e}", path.display()));
     let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path).map_err(io)?);
     w.write_all(head.as_bytes()).map_err(io)?;
-    for (_, _, r) in arrays {
-        let part = &v[r];
+    for (_, _, part) in arrays {
         w.write_all(&(4 * part.len() as u64).to_le_bytes()).map_err(io)?;
         // SAFETY: f32 has no padding; the file is little-endian as the host.
         w.write_all(unsafe { std::slice::from_raw_parts(part.as_ptr().cast::<u8>(), size_of_val(part)) }).map_err(io)?;

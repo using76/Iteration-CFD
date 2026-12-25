@@ -18,6 +18,8 @@ use crate::abi::Pod;
 use crate::{Error, Result};
 
 pub static CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uf.cubin"));
+/// The same kernels for a tank that is not its box.
+pub static CUBIN_TANK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uf_tank.cubin"));
 
 pub(crate) fn ok(r: sys::CUresult, what: &str) -> Result<()> {
     if r == sys::CUresult::CUDA_SUCCESS {
@@ -39,14 +41,16 @@ unsafe impl Send for Gpu {}
 unsafe impl Sync for Gpu {}
 
 impl Gpu {
-    pub fn new() -> Result<Self> {
+    /// `shaped`: the kernels for a tank that is not its box.
+    pub fn new(shaped: bool) -> Result<Self> {
         let ctx = CudaContext::new(0).map_err(|e| Error(format!("no CUDA device: {e:?}")))?;
         let mut stream = std::ptr::null_mut();
         let mut module = std::ptr::null_mut();
+        let kernels = if shaped { CUBIN_TANK } else { CUBIN };
         // SAFETY: plain driver calls on out-parameters that outlive them.
         unsafe {
             ok(sys::cuStreamCreate(&mut stream, 0), "cuStreamCreate")?;
-            let r = sys::cuModuleLoadData(&mut module, CUBIN.as_ptr() as *const c_void);
+            let r = sys::cuModuleLoadData(&mut module, kernels.as_ptr() as *const c_void);
             if r != sys::CUresult::CUDA_SUCCESS {
                 return Err(Error(format!(
                     "the kernels do not load ({r:?}): they were built for one GPU architecture; build again with \

@@ -65,21 +65,31 @@ fn main() {
     println!("cargo:rerun-if-env-changed=OFGPU_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
 
-    let cubin = out_dir.join("uf.cubin");
-    // -fmad=false: a contracted a*b + c*d rounds its two halves differently,
-    // and a mirrored case would no longer give the mirrored bits.
-    let out = Command::new(&nvcc)
-        .args(["--cubin", "-std=c++17", "-fmad=false", "-Xcompiler=/wd4819"])
-        .arg(format!("--gpu-architecture=sm_{arch}"))
-        .arg("-o")
-        .arg(&cubin)
-        .arg(manifest.join("cuda").join("uf.cu"))
-        .envs(host_env())
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run {}: {e}", nvcc.display()));
-    let (so, se) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success(), "nvcc failed on uf.cu\n{so}\n{se}");
-    for line in se.lines().filter(|l| !l.trim().is_empty()) {
-        println!("cargo:warning=nvcc: {line}");
-    }
+    // Once for a tank that is its box and once for one that is not, whose
+    // openings the first then does not pay for (cuda/tank.h). Side by side.
+    std::thread::scope(|s| {
+        let compile = |name: &str, define: Option<&str>| {
+            let cubin = out_dir.join(name);
+            // -fmad=false: a contracted a*b + c*d rounds its two halves differently,
+            // and a mirrored case would no longer give the mirrored bits.
+            let out = Command::new(&nvcc)
+                .args(["--cubin", "-std=c++17", "-fmad=false", "-Xcompiler=/wd4819"])
+                .arg(format!("--gpu-architecture=sm_{arch}"))
+                .args(define)
+                .arg("-o")
+                .arg(&cubin)
+                .arg(manifest.join("cuda").join("uf.cu"))
+                .envs(host_env())
+                .output()
+                .unwrap_or_else(|e| panic!("failed to run {}: {e}", nvcc.display()));
+            let (so, se) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success(), "nvcc failed on uf.cu\n{so}\n{se}");
+            for line in se.lines().filter(|l| !l.trim().is_empty()) {
+                println!("cargo:warning=nvcc: {line}");
+            }
+        };
+        let shaped = s.spawn(move || compile("uf_tank.cubin", Some("-DSHAPED_TANK")));
+        compile("uf.cubin", None);
+        shaped.join().expect("nvcc failed on the kernels of a shaped tank");
+    });
 }

@@ -1,0 +1,749 @@
+// meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.)
+// Source-available, not Open Source. Teaching and academic research are
+// free; commercial and non-academic research require a licence.
+// Enquiries: simul@msimul.com
+// See LICENSE at the repository root.
+// Provenance: see PROVENANCE.md. No GPL-licensed source was consulted.
+
+//! A tank that is not the box round it (THEORY.md 12): how much of every cell
+//! and face lies in it, the volumes the small cells borrow, the plates, and
+//! the first natural frequency of the liquid. All on the host, once, in f64.
+//!
+//! Written from:
+//!   C. W. Hirt, J. M. Sicilian, 4th Int. Conf. Numer. Ship Hydrodynamics
+//!     (1985) 450 - open shares of cells and faces
+//!   C. Batty, F. Bertails, R. Bridson, ACM Trans. Graph. 26 (2007) 100 - the
+//!     pressure from the kinetic energy of the open part of a cell
+//! No GPL-licensed source was consulted.
+
+use std::sync::{Arc, Mutex};
+
+use crate::case::Thermal;
+use crate::{fail, Result};
+
+/// Below this share a cell is closed; its volume goes to its neighbours.
+const CLOSED: f64 = 0.01;
+/// A cell holds at least this share of the mean opening of its faces.
+const KAPPA: f64 = 0.5;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Hole {
+    Round { centre: [f64; 3], radius: f64 },
+    Box { min: [f64; 3], max: [f64; 3] },
+}
+
+/// A thin plate across the axis `normal`, over a box of the other two.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plate {
+    pub normal: usize,
+    pub at: f64,
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+    pub holes: Vec<Hole>,
+}
+
+impl Plate {
+    /// Where the plate lies on a mesh: the nearest face.
+    pub fn face(&self, min: [f64; 3], max: [f64; 3], n: [usize; 3]) -> f64 {
+        let d = self.normal;
+        let h = (max[d] - min[d]) / n[d] as f64;
+        min[d] + ((self.at - min[d]) / h).round() * h
+    }
+    fn covers(&self, x: [f64; 3]) -> bool {
+        let others = || (0..3).filter(|d| *d != self.normal);
+        let within = |min: &[f64; 3], max: &[f64; 3]| others().all(|d| min[d] <= x[d] && x[d] <= max[d]);
+        within(&self.min, &self.max)
+            && !self.holes.iter().any(|h| match h {
+                Hole::Round { centre, radius } => others().map(|d| (x[d] - centre[d]).powi(2)).sum::<f64>() < radius * radius,
+                Hole::Box { min, max } => within(min, max),
+            })
+    }
+}
+
+/// What the tank is inside: every shape is symmetric about its centre in each
+/// axis and convex.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Shape {
+    /// The case's whole box; for a box with plates.
+    Box { half: [f64; 3] },
+    /// A cylinder with heads that bulge by `depth`: 0 flat, the radius
+    /// hemispheres. A sphere has no cylinder between its heads.
+    Round { axis: usize, radius: f64, half: f64, depth: f64 },
+}
+
+/// A volume and what `Case::still` says of it.
+type Still = (f64, (f64, f64));
+
+#[derive(Debug, Clone)]
+pub struct Tank {
+    pub shape: Shape,
+    pub centre: [f64; 3],
+    pub plates: Vec<Plate>,
+    /// `T` of the wall, for a case with phase change.
+    pub wall: Thermal,
+    /// The last answer of `Case::still` and the volume it was for.
+    pub rest: Arc<Mutex<Option<Still>>>,
+}
+
+/// The open shares on a mesh; arrays of (nx+1)(ny+1)(nz+1), x fastest.
+pub struct Open {
+    pub n: [usize; 3],
+    /// 2 or 3.
+    dims: usize,
+    /// Of the cells, exact, and what they hold after the small-cell rule.
+    pub volume: Vec<f64>,
+    pub capacity: Vec<f64>,
+    /// Of the low face of a cell along each axis, with the plates.
+    pub face: [Vec<f64>; 3],
+    /// The same without the plates and closed cells: the wall's own.
+    shell: [Vec<f64>; 3],
+    /// The wall's area in every cell over the cell's volume, 1/m; that in closed
+    /// cells is their neighbours'.
+    area: Vec<f64>,
+    /// Faces that a plate closes for the surface's normals, one bit an axis.
+    plate: Vec<u8>,
+    /// Borrowed volume that no neighbour had, and the volume so moved, cells.
+    pub missing: f64,
+    pub moved: f64,
+}
+
+/// A cell that is not whole and open, or a closed one next to those.
+#[derive(Debug, Clone, Copy)]
+pub struct WallCell {
+    pub at: [usize; 3],
+    /// The wall as a plane: the tank is where m.x < w, x in cells from the
+    /// cell's centre; m is 0 without a wall.
+    pub m: [f64; 3],
+    pub w: f64,
+    /// The wall's area over the cell's volume, 1/m.
+    pub area: f64,
+    /// 0 in the tank; 1 and 2 count cells into the solid.
+    pub layer: i32,
+    /// Bits: a plate at the low or high face along each axis.
+    pub shut: i32,
+}
+
+/// Volume of { x in the unit cube : m.x < t }, m >= 0 of sum 1.
+fn cut_volume(m: [f64; 3], t: f64) -> f64 {
+    let m = m.map(|v| v.max(1e-6));
+    let p = |a: f64| a.max(0.0).powi(3);
+    let v = p(t) - p(t - m[0]) - p(t - m[1]) - p(t - m[2]) + p(t - m[0] - m[1]) + p(t - m[0] - m[2]) + p(t - m[1] - m[2]);
+    (v / (6.0 * m[0] * m[1] * m[2])).clamp(0.0, 1.0)
+}
+
+fn bisect(mut lo: f64, mut hi: f64, below: impl Fn(f64) -> bool) -> f64 {
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if below(mid) { lo = mid } else { hi = mid }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Two Gauss points in each of `m` pieces of [0, 1].
+fn points(m: usize) -> impl Iterator<Item = f64> + Clone {
+    let g = 0.5 / 3f64.sqrt();
+    (0..2 * m).map(move |i| ((i / 2) as f64 + 0.5 + if i % 2 == 0 { -g } else { g }) / m as f64)
+}
+
+impl Tank {
+    /// A plate lies between two cells; on a side of the box it does nothing.
+    pub fn check_plates(&self, min: [f64; 3], max: [f64; 3], n: [usize; 3]) -> Result<()> {
+        for (i, p) in self.plates.iter().enumerate() {
+            let (d, on) = (p.normal, p.face(min, max, n));
+            let h = (max[d] - min[d]) / n[d] as f64;
+            if !(on > min[d] + 0.5 * h && on < max[d] - 0.5 * h) {
+                return fail(format!("vof.tank.baffles[{i}].at: {} lies on or outside the box's sides on this mesh", p.at));
+            }
+        }
+        Ok(())
+    }
+
+    /// Half the length of the tank along `d` on the line through x, whose own
+    /// coordinate along `d` is not read; below 0 the line misses it.
+    fn half(&self, d: usize, x: [f64; 3]) -> f64 {
+        let r: [f64; 3] = std::array::from_fn(|e| x[e] - self.centre[e]);
+        match self.shape {
+            Shape::Box { half } => if (0..3).all(|e| e == d || r[e].abs() <= half[e]) { half[d] } else { -1.0 },
+            Shape::Round { axis, radius, half, depth } => {
+                let across = |skip: usize| (0..3).filter(|e| *e != axis && *e != skip).map(|e| r[e] * r[e]).sum::<f64>();
+                if d == axis {
+                    let s = 1.0 - across(3) / (radius * radius);
+                    if s < 0.0 { -1.0 } else { half + depth * s.sqrt() }
+                } else {
+                    let over = r[axis].abs() - half;
+                    let s = if over <= 0.0 { 1.0 } else if over < depth { 1.0 - (over / depth).powi(2) } else { return -1.0 };
+                    let q = radius * radius * s - across(d);
+                    if q < 0.0 { -1.0 } else { q.sqrt() }
+                }
+            }
+        }
+    }
+
+    /// The part of [lo, hi] along `d` that is in the tank.
+    fn length(&self, d: usize, x: [f64; 3], lo: f64, hi: f64) -> f64 {
+        let (h, c) = (self.half(d, x), self.centre[d]);
+        if h < 0.0 { 0.0 } else { (hi.min(c + h) - lo.max(c - h)).max(0.0) }
+    }
+
+    fn inside(&self, x: [f64; 3]) -> bool {
+        self.half(0, x) >= (x[0] - self.centre[0]).abs()
+    }
+
+    /// The axis along which the wall near x has the largest part of its
+    /// normal, among those `of` allows: lines along it end smoothly.
+    fn steepest(&self, x: [f64; 3], h: [f64; 3], of: impl Fn(usize) -> bool) -> usize {
+        let r: [f64; 3] = std::array::from_fn(|e| x[e] - self.centre[e]);
+        let g: [f64; 3] = std::array::from_fn(|e| match self.shape {
+            Shape::Box { half } => 1.0 / (1e-9 + (half[e] - r[e].abs()).abs() / h[e]),
+            Shape::Round { axis, radius, half, depth } => {
+                if e != axis {
+                    r[e].abs() / (radius * radius)
+                } else if depth > 0.0 {
+                    (r[e].abs() - half).max(0.0) / (depth * depth)
+                } else if (r[e].abs() - half).abs() < h[e] && (0..3).filter(|o| *o != axis).map(|o| r[o] * r[o]).sum::<f64>().sqrt() < radius - h.iter().fold(0.0, |m, v| v.max(m)) {
+                    1e30
+                } else {
+                    0.0
+                }
+            }
+        });
+        (0..3).filter(|e| of(*e)).max_by(|a, b| g[*a].total_cmp(&g[*b])).unwrap_or(0)
+    }
+
+    /// One line for the reader of a run.
+    pub fn describe(&self, min: [f64; 3], max: [f64; 3]) -> String {
+        let c = self.centre;
+        let shape = match self.shape {
+            Shape::Box { .. } => "the box".to_string(),
+            Shape::Round { half, depth, radius, .. } if half == 0.0 && depth == radius => format!("a sphere of radius {radius} m about {c:?}"),
+            Shape::Round { axis, radius, half, depth } => format!(
+                "a cylinder along {} of radius {radius} m and length {} m about {c:?}, {}",
+                ["x", "y", "z"][axis], 2.0 * half, if depth > 0.0 { format!("with heads {depth} m deep") } else { "flat at its ends".into() }
+            ),
+        };
+        let plates = if self.plates.is_empty() { String::new() } else { format!(", {} plate(s)", self.plates.len()) };
+        format!("{shape}, {:.6} m3{plates}; a cell with less than {CLOSED} of it open is closed, a small one borrows volume from its neighbours", self.whole(min, max))
+    }
+
+    /// Half the tank's own extent along each axis.
+    pub fn extent(&self) -> [f64; 3] {
+        match self.shape {
+            Shape::Box { half } => half,
+            Shape::Round { axis, radius, half, depth } => std::array::from_fn(|d| if d == axis { half + depth } else { radius }),
+        }
+    }
+
+    /// Share of the box lo..hi that is in the tank.
+    fn share(&self, lo: [f64; 3], hi: [f64; 3]) -> f64 {
+        // The nearest and the furthest point from the centre decide most.
+        let near: [f64; 3] = std::array::from_fn(|d| self.centre[d].clamp(lo[d], hi[d]));
+        if !self.inside(near) {
+            return 0.0;
+        }
+        let far: [f64; 3] = std::array::from_fn(|d| if (hi[d] - self.centre[d]).abs() > (lo[d] - self.centre[d]).abs() { hi[d] } else { lo[d] });
+        if self.inside(far) {
+            return 1.0;
+        }
+        let h: [f64; 3] = std::array::from_fn(|d| hi[d] - lo[d]);
+        let d = self.steepest(std::array::from_fn(|e| lo[e] + 0.5 * h[e]), h, |_| true);
+        let (p, q) = ((d + 1) % 3, (d + 2) % 3);
+        let mut sum = 0.0;
+        for a in points(12) {
+            for b in points(12) {
+                let mut x = lo;
+                x[p] += a * h[p];
+                x[q] += b * h[q];
+                sum += self.length(d, x, lo[d], hi[d]);
+            }
+        }
+        sum / (576.0 * h[d])
+    }
+
+    /// Share of the rectangle across `d` at x[d] = lo[d] that is in the tank.
+    fn share_of_face(&self, d: usize, lo: [f64; 3], hi: [f64; 3]) -> f64 {
+        let mut near: [f64; 3] = std::array::from_fn(|e| self.centre[e].clamp(lo[e], hi[e]));
+        near[d] = lo[d];
+        if !self.inside(near) {
+            return 0.0;
+        }
+        let mut far: [f64; 3] = std::array::from_fn(|e| if (hi[e] - self.centre[e]).abs() > (lo[e] - self.centre[e]).abs() { hi[e] } else { lo[e] });
+        far[d] = lo[d];
+        if self.inside(far) {
+            return 1.0;
+        }
+        let h: [f64; 3] = std::array::from_fn(|e| hi[e] - lo[e]);
+        let mut mid: [f64; 3] = std::array::from_fn(|e| lo[e] + 0.5 * h[e]);
+        mid[d] = lo[d];
+        let e = self.steepest(mid, h, |e| e != d);
+        let f = 3 - d - e;
+        let sum: f64 = points(48).map(|a| { let mut x = lo; x[f] += a * h[f]; self.length(e, x, lo[e], hi[e]) }).sum();
+        sum / (96.0 * h[e])
+    }
+
+    /// Area of the level section at `y` along `up`, m2, inside the box.
+    fn section(&self, up: usize, y: f64, min: [f64; 3], max: [f64; 3]) -> f64 {
+        let (e, f) = ((up + 1) % 3, (up + 2) % 3);
+        // along the narrower side of the section, whose ends the lines meet squarely
+        let mut x = min;
+        x[up] = y;
+        let m = 200;
+        let sum: f64 = points(m)
+            .map(|a| {
+                x[f] = min[f] + a * (max[f] - min[f]);
+                self.length(e, x, min[e], max[e])
+            })
+            .sum();
+        sum / (2 * m) as f64 * (max[f] - min[f])
+    }
+
+    /// The volume of the tank inside the box, m3.
+    pub fn whole(&self, min: [f64; 3], max: [f64; 3]) -> f64 {
+        self.up_to(1, max[1], min, max)
+    }
+
+    fn up_to(&self, up: usize, y: f64, min: [f64; 3], max: [f64; 3]) -> f64 {
+        let (lo, hi) = self.span(up, min, max);
+        let y = y.clamp(lo, hi);
+        points(100).map(|a| self.section(up, lo + a * (y - lo), min, max)).sum::<f64>() / 200.0 * (y - lo)
+    }
+
+    fn span(&self, up: usize, min: [f64; 3], max: [f64; 3]) -> (f64, f64) {
+        let e = self.extent();
+        ((self.centre[up] - e[up]).max(min[up]), (self.centre[up] + e[up]).min(max[up]))
+    }
+
+    /// First natural frequency (1/s, for gravity `g`) of `volume` m3 of liquid
+    /// at rest and the area of its surface, m2; zeros without a free surface.
+    pub fn still(&self, up: usize, volume: f64, g: f64, min: [f64; 3], max: [f64; 3], two_d: bool) -> (f64, f64) {
+        let (lo, hi) = self.span(up, min, max);
+        if !(volume > 0.0 && volume < 0.999_99 * self.up_to(up, hi, min, max)) {
+            return (0.0, 0.0);
+        }
+        let mut level = (lo, hi);
+        for _ in 0..30 {
+            let mid = 0.5 * (level.0 + level.1);
+            if self.up_to(up, mid, min, max) < volume { level.0 = mid } else { level.1 = mid }
+        }
+        let level = 0.5 * (level.0 + level.1);
+        let area = self.section(up, level, min, max);
+        ((g * self.first_mode(up, level, min, max, two_d)).sqrt(), area)
+    }
+
+    /// omega^2/g of the lowest wave on a level surface at `level`, 1/m, from
+    /// the equations of THEORY.md 12.1 on 32 cells of their own along the
+    /// longest side: the smallest K > 0 with A phi = K B phi, B the surface's.
+    fn first_mode(&self, up: usize, level: f64, min: [f64; 3], max: [f64; 3], two_d: bool) -> f64 {
+        let (mut lo, mut hi) = (min, max);
+        for d in 0..3 {
+            if d != 2 || !two_d {
+                (lo[d], hi[d]) = self.span(d, min, max);
+            }
+        }
+        hi[up] = level;
+        let long = (0..3).filter(|d| *d != up && !(*d == 2 && two_d)).fold(0.0f64, |m, d| m.max(hi[d] - lo[d]));
+        let cells = |d: usize| if d == 2 && two_d { 1 } else { (((hi[d] - lo[d]) / long * 32.0).ceil() as usize).max(if d == up { 4 } else { 6 }) };
+        let n = [cells(0), cells(1), cells(2)];
+        let o = self.open(lo, hi, n, two_d, false);
+        let h: [f64; 3] = std::array::from_fn(|d| (hi[d] - lo[d]) / n[d] as f64);
+        let s = [1, n[0] + 1, (n[0] + 1) * (n[1] + 1)];
+        let mut links = Vec::new(); // (a, b, conductance)
+        let mut top = vec![0.0; o.volume.len()];
+        let mut diag = vec![0.0; o.volume.len()];
+        let mut place = vec![[0.0f64; 2]; o.volume.len()];
+        let level_axes: Vec<usize> = (0..3).filter(|d| *d != up).collect();
+        for k in 0..n[2] {
+            for j in 0..n[1] {
+                for i in 0..n[0] {
+                    let (c, at) = (i + s[1] * j + s[2] * k, [i, j, k]);
+                    if o.capacity[c] <= 0.0 {
+                        continue;
+                    }
+                    place[c] = std::array::from_fn(|e| { let d = level_axes[e]; ((at[d] as f64 + 0.5) * h[d] + lo[d] - 0.5 * (lo[d] + hi[d])) / long });
+                    for d in 0..3 {
+                        if at[d] > 0 && o.face[d][c] > 0.0 {
+                            let w = 0.5 * (o.capacity[c] + o.capacity[c - s[d]]);
+                            let g = o.face[d][c].powi(2) / w * h[(d + 1) % 3] * h[(d + 2) % 3] / h[d];
+                            links.push((c, c - s[d], g));
+                            diag[c] += g;
+                            diag[c - s[d]] += g;
+                        }
+                    }
+                    if at[up] == n[up] - 1 {
+                        top[c] = o.face[up][c + s[up]] * h[(up + 1) % 3] * h[(up + 2) % 3];
+                    }
+                }
+            }
+        }
+        // Inverse iteration on six waves at once, from polynomials of the place.
+        const M: usize = 6;
+        let mut x: Vec<Vec<f64>> = (0..M)
+            .map(|m| place.iter().zip(&diag).map(|([a, b], d)| if *d == 0.0 { 0.0 } else { [1.0, *a, *b, a * b, a * a - b * b, a * a * a][m] }).collect())
+            .collect();
+        let shift = 1.0 / long;
+        let mut waves = [0.0; M];
+        let mut first = 2.0 / long;
+        for round in 0..12 {
+            // the potential at the surface is half a cell above the top centre
+            let lift = 1.0 / (1.0 - (0.5 * h[up] * first).min(0.5));
+            let b: Vec<f64> = top.iter().map(|t| t * lift).collect();
+            let apply = |v: &[f64], sh: f64| {
+                let mut y: Vec<f64> = v.iter().zip(&b).map(|(v, b)| sh * b * v).collect();
+                for (p, q, g) in &links {
+                    let f = g * (v[*p] - v[*q]);
+                    y[*p] += f;
+                    y[*q] -= f;
+                }
+                y
+            };
+            let dot = |a: &[f64], c: &[f64]| a.iter().zip(c).map(|(a, c)| a * c).sum::<f64>();
+            for v in &mut x {
+                // (A + shift B) y = B v by conjugate gradients from y = v/(2 shift)
+                let f: Vec<f64> = v.iter().zip(&b).map(|(v, b)| v * b).collect();
+                let mut y: Vec<f64> = v.iter().map(|v| 0.5 * v / shift).collect();
+                let ay = apply(&y, shift);
+                let mut r: Vec<f64> = f.iter().zip(&ay).map(|(f, a)| f - a).collect();
+                let pre = |r: &[f64]| -> Vec<f64> { r.iter().enumerate().map(|(c, r)| if diag[c] > 0.0 { r / (diag[c] + shift * b[c]) } else { 0.0 }).collect() };
+                let mut z = pre(&r);
+                let mut p = z.clone();
+                let (mut rz, stop) = (dot(&r, &z), 1e-10 * dot(&f, &pre(&f)));
+                for _ in 0..400 {
+                    if rz <= stop {
+                        break;
+                    }
+                    let q = apply(&p, shift);
+                    let a = rz / dot(&p, &q);
+                    for c in 0..y.len() {
+                        y[c] += a * p[c];
+                        r[c] -= a * q[c];
+                    }
+                    z = pre(&r);
+                    let next = dot(&r, &z);
+                    for c in 0..p.len() {
+                        p[c] = z[c] + next / rz * p[c];
+                    }
+                    rz = next;
+                }
+                *v = y;
+            }
+            // The waves in the span of the six: B-orthogonal, then Jacobi's
+            // rotations on A.
+            for m in 0..M {
+                for o in 0..m {
+                    let bx: Vec<f64> = x[o].iter().zip(&b).map(|(v, b)| v * b).collect();
+                    let q = dot(&x[m], &bx);
+                    let (a, c) = x.split_at_mut(m);
+                    c[0].iter_mut().zip(&a[o]).for_each(|(v, u)| *v -= q * u);
+                }
+                let size = x[m].iter().zip(&b).map(|(v, b)| v * v * b).sum::<f64>().sqrt();
+                let by = if size > 1e-12 { 1.0 / size } else { 0.0 };
+                x[m].iter_mut().for_each(|v| *v *= by);
+            }
+            let ax: Vec<Vec<f64>> = x.iter().map(|v| apply(v, 0.0)).collect();
+            let mut t = [[0.0; M]; M];
+            for m in 0..M {
+                for o in 0..M {
+                    t[m][o] = dot(&x[m], &ax[o]);
+                }
+            }
+            let mut turn = [[0.0; M]; M];
+            (0..M).for_each(|m| turn[m][m] = 1.0);
+            for _ in 0..12 {
+                for p in 0..M {
+                    for q in p + 1..M {
+                        if t[p][q].abs() < 1e-300 {
+                            continue;
+                        }
+                        let (s, c) = (0.5 * (2.0 * t[p][q]).atan2(t[q][q] - t[p][p])).sin_cos();
+                        for row in t.iter_mut().chain(turn.iter_mut()) {
+                            (row[p], row[q]) = (c * row[p] - s * row[q], s * row[p] + c * row[q]);
+                        }
+                        let (a, z) = t.split_at_mut(q);
+                        for (u, v) in a[p].iter_mut().zip(z[0].iter_mut()) {
+                            (*u, *v) = (c * *u - s * *v, s * *u + c * *v);
+                        }
+                    }
+                }
+            }
+            x = (0..M).map(|m| (0..diag.len()).map(|c| (0..M).map(|o| x[o][c] * turn[o][m]).sum()).collect()).collect();
+            (0..M).for_each(|m| waves[m] = t[m][m]);
+            // 0 is the level that rises as a whole, once for every part a plate cuts off
+            let next = waves.iter().zip(&x).filter(|(k, v)| **k > 1e-3 / long && v.iter().any(|v| *v != 0.0)).fold(f64::INFINITY, |m, (k, _)| m.min(*k));
+            if !next.is_finite() {
+                return 0.0;
+            }
+            let done = (next / first - 1.0).abs() < 1e-5;
+            first = next;
+            if done && round > 0 {
+                break;
+            }
+        }
+        first
+    }
+
+    /// The open shares of a mesh of `n` cells over min..max; with `rule` small
+    /// cells borrow volume from their neighbours.
+    pub fn open(&self, min: [f64; 3], max: [f64; 3], n: [usize; 3], two_d: bool, rule: bool) -> Open {
+        let h: [f64; 3] = std::array::from_fn(|d| (max[d] - min[d]) / n[d] as f64);
+        let s = [1, n[0] + 1, (n[0] + 1) * (n[1] + 1)];
+        let size = s[2] * (n[2] + 1);
+        let dims = if two_d { 2 } else { 3 };
+        // lengths that are whole but for rounding are whole
+        let snap = |v: f64| if v < 1e-9 { 0.0 } else if v > 1.0 - 1e-9 { 1.0 } else { v };
+        let mut all = vec![[0.0f64; 4]; size];
+        let threads = std::thread::available_parallelism().map_or(4, |t| t.get().min(16));
+        let slabs = (n[2] + 1).div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (t, part) in all.chunks_mut(slabs * s[2]).enumerate() {
+                scope.spawn(move || {
+                    for (c, out) in part.iter_mut().enumerate() {
+                        let c = c + t * slabs * s[2];
+                        let at = [c % s[1], c / s[1] % (n[1] + 1), c / s[2]];
+                        let lo: [f64; 3] = std::array::from_fn(|d| min[d] + at[d] as f64 * h[d]);
+                        let hi: [f64; 3] = std::array::from_fn(|d| min[d] + (at[d] + 1) as f64 * h[d]);
+                        if (0..3).all(|d| at[d] < n[d]) {
+                            out[3] = snap(self.share(lo, hi));
+                        }
+                        for d in 0..dims {
+                            if (0..3).all(|e| e == d || at[e] < n[e]) {
+                                // a wall on the box's side is met from inside
+                                let mut lo = lo;
+                                lo[d] = lo[d].clamp(min[d] + 1e-7 * h[d], max[d] - 1e-7 * h[d]);
+                                out[d] = snap(self.share_of_face(d, lo, hi));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let volume: Vec<f64> = all.iter().map(|v| v[3]).collect();
+        let shell: [Vec<f64>; 3] = std::array::from_fn(|d| all.iter().map(|v| v[d]).collect());
+        let mut face = shell.clone();
+        let mut plate = vec![0u8; size];
+        for p in &self.plates {
+            let d = p.normal;
+            if !(min[d]..=max[d]).contains(&p.at) {
+                continue;
+            }
+            let near = ((p.at - min[d]) / h[d]).round() as usize;
+            let (e, f) = ((d + 1) % 3, (d + 2) % 3);
+            for b in 0..n[f] {
+                for a in 0..n[e] {
+                    let mut at = [0; 3];
+                    (at[d], at[e], at[f]) = (near, a, b);
+                    let c = at[0] + s[1] * at[1] + s[2] * at[2];
+                    let mut covered = 0;
+                    for u in 0..32 {
+                        for v in 0..if f == 2 && two_d { 1 } else { 32 } {
+                            let mut x: [f64; 3] = std::array::from_fn(|o| min[o] + at[o] as f64 * h[o]);
+                            x[e] += (f64::from(u) + 0.5) / 32.0 * h[e];
+                            x[f] += if f == 2 && two_d { 0.5 } else { (f64::from(v) + 0.5) / 32.0 } * h[f];
+                            covered += i32::from(p.covers(x));
+                        }
+                    }
+                    let part = f64::from(covered) / if f == 2 && two_d { 32.0 } else { 1024.0 };
+                    face[d][c] *= 1.0 - part;
+                    if part > 0.5 {
+                        plate[c] |= 1 << d;
+                    }
+                }
+            }
+        }
+        let mut o = Open { n, dims, capacity: volume.clone(), volume, face, shell, area: vec![0.0; size], plate, missing: 0.0, moved: 0.0 };
+        // The wall is what the openings of opposite faces differ by. A flat
+        // head stands square to the shell, and each has its own.
+        let flat = matches!(self.shape, Shape::Round { depth, .. } if depth == 0.0) || matches!(self.shape, Shape::Box { .. });
+        let lone = |d: usize| flat && !matches!(self.shape, Shape::Round { axis, .. } if axis != d);
+        for (c, _) in o.cells() {
+            if o.volume[c] > 0.0 {
+                let part: [f64; 3] = std::array::from_fn(|d| if d < dims { (o.shell[d][c] - o.shell[d][c + s[d]]) / h[d] } else { 0.0 });
+                let slant = (0..3).filter(|d| !lone(*d)).map(|d| part[d] * part[d]).sum::<f64>().sqrt();
+                o.area[c] = slant + (0..3).filter(|d| lone(*d)).map(|d| part[d].abs()).sum::<f64>();
+            }
+        }
+        o.close();
+        if rule {
+            o.borrow_volume();
+        }
+        o
+    }
+}
+
+impl Open {
+    fn stride(&self) -> [usize; 3] {
+        [1, self.n[0] + 1, (self.n[0] + 1) * (self.n[1] + 1)]
+    }
+
+    pub fn cells(&self) -> impl Iterator<Item = (usize, [usize; 3])> {
+        let (n, s) = (self.n, self.stride());
+        (0..n[2]).flat_map(move |k| (0..n[1]).flat_map(move |j| (0..n[0]).map(move |i| (i + s[1] * j + s[2] * k, [i, j, k]))))
+    }
+
+    /// Closes the cells under the least share, and every face of a closed cell.
+    fn close(&mut self) {
+        let s = self.stride();
+        for (c, at) in self.cells() {
+            let v = self.capacity[c];
+            if v > 0.0 && v < CLOSED {
+                self.capacity[c] = 0.0;
+                // its volume to the neighbours by the openings between them
+                let mut to = Vec::new();
+                for d in 0..3 {
+                    if at[d] > 0 && self.volume[c - s[d]] >= CLOSED {
+                        to.push((c - s[d], self.face[d][c]));
+                    }
+                    if at[d] + 1 < self.n[d] && self.volume[c + s[d]] >= CLOSED {
+                        to.push((c + s[d], self.face[d][c + s[d]]));
+                    }
+                }
+                let sum: f64 = to.iter().map(|t| t.1).sum();
+                if sum > 0.0 {
+                    let wall = std::mem::take(&mut self.area[c]);
+                    to.iter().for_each(|(q, a)| {
+                        self.capacity[*q] += v * a / sum;
+                        self.area[*q] += wall * a / sum;
+                    });
+                } else {
+                    self.missing += v;
+                }
+            }
+        }
+        for (c, _) in self.cells() {
+            if self.capacity[c] <= 0.0 {
+                for (face, s) in self.face.iter_mut().zip(s) {
+                    face[c] = 0.0;
+                    face[c + s] = 0.0;
+                }
+            }
+        }
+    }
+
+    /// The small-cell rule (THEORY.md 12.1). Every round asks and gives at
+    /// once, so no order of the cells shows in the answer.
+    fn borrow_volume(&mut self) {
+        let (s, dims) = (self.stride(), self.dims);
+        let size = self.capacity.len();
+        let mut need = vec![0.0f64; size];
+        let mut strips = Vec::new(); // direction, the face that widens, the one that gives, by how much
+        for (c, _) in self.cells() {
+            if self.capacity[c] > 0.0 {
+                need[c] = KAPPA * (0..dims).fold(0.0f64, |m, d| m.max(0.5 * (self.face[d][c] + self.face[d][c + s[d]])));
+            }
+        }
+        for _ in 0..8 {
+            let mut asked = vec![0.0; size];
+            let mut asks = Vec::new();
+            for (c, at) in self.cells() {
+                let lack = need[c] - self.capacity[c];
+                if self.capacity[c] <= 0.0 || lack <= 1e-12 {
+                    continue;
+                }
+                let mut from = Vec::new();
+                for d in 0..dims {
+                    for (q, open) in [(at[d] > 0).then(|| (c - s[d], self.face[d][c])), (at[d] + 1 < self.n[d]).then(|| (c + s[d], self.face[d][c + s[d]]))].into_iter().flatten() {
+                        let room = self.capacity[q] - need[q];
+                        if open > 0.0 && room > 1e-12 {
+                            from.push((q, room, d));
+                        }
+                    }
+                }
+                let rooms: f64 = from.iter().map(|f| f.1).sum();
+                for (q, room, d) in from {
+                    let ask = lack.min(rooms) * room / rooms;
+                    asked[q] += ask;
+                    asks.push((c, q, d, ask));
+                }
+            }
+            if asks.is_empty() {
+                break;
+            }
+            let before = self.capacity.clone();
+            for (c, q, along, ask) in asks {
+                let give = ask * ((before[q] - need[q]) / asked[q]).min(1.0);
+                self.capacity[c] += give;
+                self.capacity[q] -= give;
+                self.moved += give;
+                for d in (0..dims).filter(|d| *d != along) {
+                    strips.extend([(c, q), (c + s[d], q + s[d])].into_iter().filter(|(f, g)| self.face[d][*f] > 0.0 && self.face[d][*g] > 0.0).map(|(f, g)| (d, f, g, 0.5 * give)));
+                }
+            }
+        }
+        // A strip of the neighbour was lent, not volume alone: the openings
+        // across it go with it, or the surface of the cell would move slower
+        // than the liquid that lifts it and swing by itself. No opening gets
+        // wider than what the cells beside it hold.
+        let mut asked: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0; size]);
+        strips.iter().for_each(|(d, f, _, a)| asked[*d][*f] += a);
+        let old = self.face.clone();
+        for (d, f, g, a) in strips {
+            let held = 0.5 * (self.capacity[f] + if f >= s[d] { self.capacity[f - s[d]] } else { self.capacity[f] });
+            let a = a * ((held - old[d][f]) / asked[d][f]).clamp(0.0, 1.0);
+            let a = a.min(self.face[d][g] - 1e-3 * old[d][g]).max(0.0);
+            self.face[d][f] += a;
+            self.face[d][g] -= a;
+        }
+        self.missing += self.cells().map(|(c, _)| if self.capacity[c] > 0.0 { (need[c] - self.capacity[c]).max(0.0) } else { 0.0 }).sum::<f64>();
+    }
+
+    /// Every cell the walls' rules are for, x fastest, and the two layers of
+    /// closed cells round them. `h` is the spacing, m; `wall` the box's sides
+    /// that are walls.
+    pub fn wall_cells(&self, h: [f64; 3], wall: [bool; 6]) -> Vec<WallCell> {
+        let (s, n) = (self.stride(), self.n);
+        let mut layer = vec![-1i32; self.capacity.len()];
+        let mut out = Vec::new();
+        for (c, at) in self.cells() {
+            if self.capacity[c] <= 0.0 {
+                continue;
+            }
+            let (mut m, mut shut, mut part) = ([0.0; 3], 0, false);
+            for d in 0..self.dims {
+                let (lo, hi) = (self.shell[d][c], self.shell[d][c + s[d]]);
+                m[d] = lo - hi;
+                shut |= i32::from(self.plate[c] >> d & 1) << (2 * d) | i32::from(self.plate[c + s[d]] >> d & 1) << (2 * d + 1);
+                part |= self.face[d][c] != 1.0 || self.face[d][c + s[d]] != 1.0;
+            }
+            let mut area = self.area[c];
+            let mut side = false;
+            for d in 0..self.dims {
+                for (e, f) in [(0, self.shell[d][c]), (1, self.shell[d][c + s[d]])] {
+                    if wall[2 * d + e] && at[d] == e * (n[d] - 1) {
+                        area += f / h[d];
+                        side = true;
+                    }
+                }
+            }
+            if !(part || side || shut != 0 || self.capacity[c] != 1.0) {
+                continue;
+            }
+            let sum = m.iter().map(|v| v.abs()).sum::<f64>();
+            let mut w = 1.0;
+            if self.volume[c] < 1.0 && sum > 1e-9 {
+                m = m.map(|v| v / sum);
+                w = bisect(0.0, 1.0, |t| cut_volume(m.map(f64::abs), t) < self.volume[c]) - 0.5;
+            } else {
+                m = [0.0; 3];
+            }
+            layer[c] = 0;
+            out.push(WallCell { at, m, w, area, layer: 0, shut });
+        }
+        for l in 1..=2 {
+            let mut new = Vec::new();
+            for (c, at) in self.cells() {
+                if self.capacity[c] > 0.0 || layer[c] >= 0 {
+                    continue;
+                }
+                let r = |d: usize| at[d].saturating_sub(1)..=(at[d] + 1).min(n[d] - 1);
+                let near = r(2).any(|k| r(1).any(|j| r(0).any(|i| { let q = i + s[1] * j + s[2] * k; if l == 1 { self.capacity[q] > 0.0 } else { layer[q] == 1 } })));
+                if near {
+                    let shut = (0..3).fold(0, |b, d| b | i32::from(self.plate[c] >> d & 1) << (2 * d) | i32::from(self.plate[c + s[d]] >> d & 1) << (2 * d + 1));
+                    new.push((c, WallCell { at, m: [0.0; 3], w: 1.0, area: 0.0, layer: l, shut }));
+                }
+            }
+            for (c, w) in new {
+                layer[c] = l;
+                out.push(w);
+            }
+        }
+        out
+    }
+}

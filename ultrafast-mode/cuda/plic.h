@@ -115,13 +115,36 @@ FN Frac frac(const float *a) {
     return {a, {l.n[0], l.n[1], l.n[2]}, {1, l.s[1], l.s[2]}};
 }
 
+// Cells beyond a side that is a wall or beyond a plate go on as those before it
+// do: a level surface that meets it at a slant then has its true normal.
+FN void goOn(float A[3][3][3], int i, int j, int k) {
+    const Level &l = G.L[0];
+    const int slot = G.slot[i + l.s[1] * j + l.s[2] * k], shut = slot >= 0 ? G.wall[slot].shut : 0;
+    const int c[3] = {i, j, k};
+    for (int d = 0; d < 3; d++) {
+        const bool lo = (c[d] == 0 && G.side[2 * d] == WALL) || (shut >> (2 * d) & 1);
+        const bool hi = (c[d] == l.n[d] - 1 && G.side[2 * d + 1] == WALL) || (shut >> (2 * d + 1) & 1);
+        if (!lo && !hi) continue;
+        float *q = &A[0][0][0];
+        const int s = d == 0 ? 1 : d == 1 ? 3 : 9, p = d == 0 ? 3 : 1, o = d == 2 ? 3 : 9;
+        for (int a = 0; a < 3; a++)
+            for (int b = 0; b < 3; b++) {
+                float *x = q + a * p + b * o;
+                if (lo && hi) x[0] = x[2 * s] = x[s];
+                else if (lo) x[0] = 2.f * x[s] - x[2 * s];
+                else x[2 * s] = 2.f * x[s] - x[0];
+            }
+    }
+}
+
 // Normal from the 27 cells around (i, j, k): the best of the three centred
 // column estimates, or Youngs' weighted differences where these are flatter.
-FN void planeNormal(const Frac &f, int i, int j, int k, float n[3]) {
+template <class F> FN void planeNormal(const F &f, int i, int j, int k, float n[3]) {
     float A[3][3][3];
     for (int c = 0; c < 3; c++)
         for (int b = 0; b < 3; b++)
             for (int a = 0; a < 3; a++) A[c][b][a] = f.at(i + a - 1, j + b - 1, k + c - 1);
+    if constexpr (SHAPED) goOn(A, i, j, k);
     // sums of three along each axis through the lines next to the centre
     auto along = [&A](int d, int a, int b) {
         if (d == 0) return add3(A[b][a][0], A[b][a][1], A[b][a][2]); // (y, z)

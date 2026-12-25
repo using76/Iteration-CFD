@@ -19,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde_json::{json, Value};
 
 use crate::case::{strip_jsonc, Case};
-use crate::compare::{compare, Table};
+use crate::compare::{compare, Table, ALIKE, ALIKE_OWN_CASE};
 use crate::report::{self, Lang, Report, Side};
 use crate::{fail, Error, Result};
 
@@ -30,6 +30,8 @@ pub const USAGE: &str = "usage: ofgpu-ultrafast verify <case.jsonc> -with <ofgpu
   -until T                s, instead of run.endTime
   -cells nx ny nz         this solver's mesh (default: the case's)
   -accurateCells nx ny nz ofgpu-vof's mesh (default: the case's)
+  -accurateCase FILE      ofgpu-vof's own case for the same tank; a case with
+                          vof.tank needs it, for ofgpu-vof does not know the key
   -maxCo C                this solver's largest Courant number (default 2)
   -out DIR                where all of it goes (default: <case>_verify beside the case)
   -lang ko|en             the report's language (default ko)
@@ -57,6 +59,7 @@ struct Cli {
     until: Option<f64>,
     cells: Option<[usize; 3]>,
     accurate: Option<[usize; 3]>,
+    accurate_case: Option<PathBuf>,
     max_co: f64,
     out: Option<PathBuf>,
     lang: Lang,
@@ -64,7 +67,7 @@ struct Cli {
 
 fn parse(args: &[String]) -> Result<Cli> {
     let mut c = Cli {
-        case: PathBuf::new(), with: None, fine: false, until: None, cells: None, accurate: None, max_co: 2.0, out: None, lang: Lang::Ko,
+        case: PathBuf::new(), with: None, fine: false, until: None, cells: None, accurate: None, accurate_case: None, max_co: 2.0, out: None, lang: Lang::Ko,
     };
     let mut it = args.iter();
     fn next<T: std::str::FromStr>(it: &mut std::slice::Iter<String>, opt: &str) -> Result<T> {
@@ -79,6 +82,7 @@ fn parse(args: &[String]) -> Result<Cli> {
             "-until" => c.until = Some(positive(next(&mut it, a)?, a)?),
             "-cells" => c.cells = Some([next(&mut it, a)?, next(&mut it, a)?, next(&mut it, a)?]),
             "-accurateCells" => c.accurate = Some([next(&mut it, a)?, next(&mut it, a)?, next(&mut it, a)?]),
+            "-accurateCase" => c.accurate_case = Some(next(&mut it, a)?),
             "-maxCo" => c.max_co = positive(next(&mut it, a)?, a)?,
             "-out" => c.out = Some(next(&mut it, a)?),
             "-lang" => {
@@ -96,8 +100,11 @@ fn parse(args: &[String]) -> Result<Cli> {
     if c.case.as_os_str().is_empty() || c.with.is_some() == c.fine {
         return fail(format!("verify needs a case and one of -with and -fine\n{USAGE}"));
     }
-    if c.fine && c.accurate.is_some() {
-        return fail("-accurateCells is ofgpu-vof's mesh; -fine makes its own");
+    if c.fine && (c.accurate.is_some() || c.accurate_case.is_some()) {
+        return fail("-accurateCells and -accurateCase are ofgpu-vof's; -fine makes its own mesh");
+    }
+    if c.accurate.is_some() && c.accurate_case.is_some() {
+        return fail("-accurateCells beside -accurateCase: that case states its own mesh");
     }
     Ok(c)
 }
@@ -133,6 +140,7 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
         cli.case.with_file_name(format!("{stem}_verify"))
     });
     let bytes = read(&cli.case)?;
+    let theirs = cli.accurate_case.as_deref().map(read).transpose()?;
     // A wrong path is told before any waiting.
     let solver = cli.with.as_deref().map(|p| Ok::<_, Error>((p, version(p)?))).transpose()?;
     make_dir(&out)?;
@@ -158,6 +166,13 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
             return Ok(false);
         }
     };
+    if case.tank.is_some() && cli.with.is_some() && theirs.is_none() {
+        return fail(
+            "ofgpu-vof does not know vof.tank, so it cannot read this case. Give it a case of its own for the same tank, on a mesh whose \
+             cells the wall cuts, with -accurateCase <file> (ofgpu-generate-mesh -cutcell makes such a mesh), or use -fine, which shows \
+             how far the answer depends on the cells",
+        );
+    }
     let until = cli.until.unwrap_or(case.end_time);
     let run = |cells: [usize; 3], name: &str, title: [&'static str; 2]| -> Result<Side> {
         let dir = out.join(name);
@@ -166,7 +181,7 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
         let clock = Instant::now();
         let r = plain(&Ask { case: &cli.case, cells, until, max_co: cli.max_co, out: &dir })?;
         Ok(Side {
-            title, version: mine.clone(), options: format!("-endTime {until} -maxCo {}", cli.max_co), cells,
+            title, version: mine.clone(), options: format!("-endTime {until} -maxCo {}", cli.max_co), cells, count: None,
             steps: r.steps, wall: r.wall, whole: clock.elapsed().as_secs_f64(),
             table: Some(Table::read(&dir.join("tankHistory.csv"))?),
             history: format!("{name}/tankHistory.csv"), trouble: None, reused: false,
@@ -188,18 +203,18 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
             if let Some(t) = spill {
                 println!("liquid leaves the tank at t = {t} s: the accurate run goes no further");
             }
-            accurate(&cli, &bytes, path, version, spill.map_or(until, |t| t.min(until)), &out)?
+            accurate(&cli, theirs.as_deref().unwrap_or(&bytes), path, version, spill.map_or(until, |t| t.min(until)), &out)?
         }
     };
 
     let compared = match (&fast.table, &other.table) {
-        (Some(a), Some(b)) => Some(compare(a, b, until, case.rho[0], report::is_open(&case), case.two_d())?),
+        (Some(a), Some(b)) => Some(compare(a, b, until, case.rho[0], report::is_open(&case), case.two_d(), if theirs.is_some() { ALIKE_OWN_CASE } else { ALIKE })?),
         _ => None,
     };
     // What the report asks of the case beyond what this solver keeps of it.
     let vof = parse_case(&bytes)?["vof"].take();
     let r = Report {
-        lang: cli.lang, file: cli.case.clone(), case, until, fine: cli.fine, fast, other, compared,
+        lang: cli.lang, file: cli.case.clone(), own_case: cli.accurate_case.clone(), case, until, fine: cli.fine, fast, other, compared,
         tension: vof["sigma"].as_f64().is_some_and(|s| s != 0.0),
     };
     let text = r.markdown();
@@ -218,7 +233,8 @@ fn parse_case(bytes: &[u8]) -> Result<Value> {
 /// another, it names a motion table beside itself, it states `renewal`, which
 /// is this solver's own key and would be refused there, or a wall states no `T`
 /// where heat is solved: `ofgpu-vof` would hold it at its starting temperature,
-/// and is told the insulated wall that this solver takes it for.
+/// and is told the insulated wall that this solver takes it for. A mesh from
+/// files is named by its whole path.
 fn copy_for(cli: &Cli, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut v = parse_case(bytes)?;
     let mut table = Vec::new();
@@ -227,10 +243,18 @@ fn copy_for(cli: &Cli, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         v["mesh"]["cells"] = json!(n);
         same = false;
     }
+    let beside = |name: &str| {
+        let p = cli.accurate_case.as_ref().unwrap_or(&cli.case).parent().unwrap_or(Path::new("")).join(name);
+        std::path::absolute(&p).map_err(|e| Error(format!("{}: {e}", p.display())))
+    };
     if let Some(name) = v["vof"]["motion"]["table"].as_str() {
-        let p = cli.case.parent().unwrap_or(Path::new("")).join(name);
+        let p = beside(name)?;
         table = read(&p)?;
-        v["vof"]["motion"]["table"] = json!(std::path::absolute(&p).map_err(|e| Error(e.to_string()))?);
+        v["vof"]["motion"]["table"] = json!(p);
+        same = false;
+    }
+    if let Some(name) = v["mesh"]["path"].as_str() {
+        v["mesh"]["path"] = json!(beside(name)?);
         same = false;
     }
     if v["vof"]["phaseChange"].as_object_mut().is_some_and(|p| p.remove("renewal").is_some()) {
@@ -250,6 +274,19 @@ fn copy_for(cli: &Cli, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((text, table))
 }
 
+/// The cells of a mesh in files, one more than the last that owns a face, and
+/// what tells the mesh from another.
+fn mesh_in_files(dir: &Path) -> Result<(usize, String)> {
+    let at = ["constant/polyMesh", "polyMesh", ""].iter().map(|d| dir.join(d)).find(|d| d.join("owner").is_file());
+    let Some(at) = at else { return fail(format!("mesh.path: {} holds no constant/polyMesh", dir.display())) };
+    let owner = read(&at.join("owner"))?;
+    let text = String::from_utf8_lossy(&owner);
+    let list = text.rsplit_once('(').map_or("", |(_, l)| l);
+    let last = list.split_whitespace().map_while(|w| w.parse::<usize>().ok()).max();
+    let Some(last) = last else { return fail(format!("{}: no list of owners in it", at.join("owner").display())) };
+    Ok((last + 1, format!("{} {}", mark(&owner), mark(&read(&at.join("points"))?))))
+}
+
 static STOP: AtomicBool = AtomicBool::new(false);
 extern "C" fn on_interrupt(_: i32) {
     STOP.store(true, Ordering::SeqCst);
@@ -266,20 +303,27 @@ fn accurate(cli: &Cli, bytes: &[u8], solver: &Path, version: &str, until: f64, o
     let dir = out.join("accurate");
     make_dir(&dir)?;
     let (text, table) = copy_for(cli, bytes)?;
-    let cells: [usize; 3] = serde_json::from_value(parse_case(&text)?["mesh"]["cells"].clone()).map_err(|e| Error(format!("mesh.cells: {e}")))?;
+    let mesh = parse_case(&text)?["mesh"].take();
+    let (cells, count, files) = match mesh["path"].as_str() {
+        Some(dir) => {
+            let (n, files) = mesh_in_files(Path::new(dir))?;
+            ([0; 3], Some(n), files)
+        }
+        None => (serde_json::from_value::<[usize; 3]>(mesh["cells"].clone()).map_err(|e| Error(format!("mesh.cells: {e}")))?, None, String::new()),
+    };
     let (file, record) = (dir.join("case.jsonc"), dir.join("run.json"));
     // Where ofgpu-vof writes for a file of that name.
     let history = dir.join("case_jsonc").join("tankHistory.csv");
-    let key = json!({ "solver": version, "case": mark(bytes), "copy": mark(&text), "motionTable": mark(&table) });
+    let key = json!({ "solver": version, "case": mark(bytes), "copy": mark(&text), "motionTable": mark(&table), "mesh": files });
     let mut side = Side {
         title: ["정확한 솔버", "accurate solver"], version: format!("ofgpu-vof {version}"),
-        options: format!("-endTime {until} -tankHistory"), cells, steps: 0, wall: 0.0, whole: 0.0, table: None,
+        options: format!("-endTime {until} -tankHistory"), cells, count, steps: 0, wall: 0.0, whole: 0.0, table: None,
         history: "accurate/case_jsonc/tankHistory.csv".into(), trouble: None, reused: false,
     };
 
     if let Ok(old) = std::fs::read(&record).map_err(|_| ()).and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|_| ())) {
         let to = old["until"].as_f64().unwrap_or(0.0);
-        let why = if let Some(k) = ["solver", "case", "copy", "motionTable"].iter().find(|k| old["key"][**k] != key[**k]) {
+        let why = if let Some(k) = ["solver", "case", "copy", "motionTable", "mesh"].iter().find(|k| old["key"][**k] != key[**k]) {
             format!("its {k} is another")
         } else if to < until {
             format!("it goes to {to} s alone")
@@ -328,7 +372,7 @@ fn accurate(cli: &Cli, bytes: &[u8], solver: &Path, version: &str, until: f64, o
         let _ = from.read_to_end(&mut b);
         String::from_utf8_lossy(&b).into_owned()
     });
-    println!("ofgpu-vof {version} on {} x {} x {} cells to t = {until} s", cells[0], cells[1], cells[2]);
+    println!("ofgpu-vof {version} on {} cells to t = {until} s", report::mesh(cells, count));
     let mut log = std::io::BufWriter::new(std::fs::File::create(dir.join("log.txt")).map_err(|e| Error(e.to_string()))?);
     let (mut progress, mut banner) = (Progress::new(until), None);
     loop {

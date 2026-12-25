@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 
 use crate::motion::{JsonMotion, TankMotion};
 use crate::regex::Regex;
+use crate::tank::{Hole, Plate, Shape, Tank};
 use crate::{fail, Error, Result};
 
 /// A side of the box, in the order x-, x+, y-, y+, z-, z+.
@@ -80,6 +81,8 @@ pub struct Case {
     pub alpha: f64,
     pub regions: Vec<Region>,
     pub heat: Option<Heat>,
+    /// `vof.tank`; without it the tank is the box.
+    pub tank: Option<Tank>,
     /// Walls of a case with phase change whose rule states no `T`: insulated
     /// here, held at their starting temperature by `ofgpu-vof`.
     pub silent: Vec<String>,
@@ -157,7 +160,7 @@ impl<'a> Block<'a> {
             return fail(format!(
                 "{}: {}",
                 self.key(k),
-                known.unwrap_or("not a key this solver knows; ofgpu-ultrafast solves two phases in a box")
+                known.unwrap_or("not a key this solver knows; ofgpu-ultrafast solves two phases in a tank")
             ));
         }
         Ok(())
@@ -244,7 +247,7 @@ impl Case {
 
         let vof = top.block("vof")?;
         vof.only(
-            &["phases", "sigma", "alpha", "interfaceGravity", "motion", "phaseChange"],
+            &["phases", "sigma", "alpha", "interfaceGravity", "motion", "phaseChange", "tank"],
             &[("marangoni", MARANGONI)],
         )?;
         let sigma: f64 = vof.get("sigma")?.unwrap_or(0.0);
@@ -258,7 +261,7 @@ impl Case {
         let change = read_change(&vof)?;
         let hot = change.is_some();
         let start: Option<f64> = if hot { init.get("T")? } else { None };
-        let (sides, walls, silent) = read_sides(&top, &mesh, start)?;
+        let (sides, walls, mut silent) = read_sides(&top, &mesh, start)?;
         let (mut cp, mut kappa) = ([0.0; 2], [0.0; 2]);
 
         let phases = vof.map.get("phases").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
@@ -337,7 +340,9 @@ impl Case {
                      pressure and its vapour drawn off (the largest speed this leaves out is printed at the end)"
                         .to_string(),
                 );
-                if !silent.is_empty() {
+                if vof.map.contains_key("tank") {
+                    silent.clear(); // vof.tank.T is the wall's
+                } else if !silent.is_empty() {
                     notes.push(format!(
                         "no T is stated on the wall(s) {}: insulated here, but ofgpu-vof holds such a wall at the temperature it starts \
                          with; state \"T\": {{ \"type\": \"zeroGradient\" }}, or what the wall is",
@@ -348,6 +353,7 @@ impl Case {
             }
         };
 
+        let tank = read_tank(&vof, (min, max, cells), sides[4] == Side::Empty, hot, &mut notes)?;
         let run = top.block("run")?;
         let end_time: f64 = run.need("endTime")?;
         if !(end_time.is_finite() && end_time > 0.0) {
@@ -366,7 +372,7 @@ impl Case {
         }
         Ok(Self {
             name: top.need("name")?,
-            cells, min, max, sides, gravity, phases: names, rho, mu, motion, velocity, alpha, regions, heat, silent, end_time, notes,
+            cells, min, max, sides, gravity, phases: names, rho, mu, motion, velocity, alpha, regions, heat, tank, silent, end_time, notes,
         })
     }
 
@@ -385,6 +391,22 @@ impl Case {
         let size: [f64; 3] = std::array::from_fn(|d| self.max[d] - self.min[d]);
         let g = self.gravity.iter().map(|v| v * v).sum::<f64>().sqrt();
         let up = (0..3).fold(0, |m, d| if self.gravity[d].abs() > self.gravity[m].abs() { d } else { m });
+        if let Some(t) = &self.tank {
+            if g <= 0.0 {
+                return (0.0, 0.0);
+            }
+            // Every row of the history asks for the same volume.
+            let mut last = t.rest.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((v, r)) = *last {
+                if v == volume {
+                    return r;
+                }
+            }
+            let (w, area) = t.still(up, volume, g, self.min, self.max, self.two_d());
+            let r = (w, area * g / self.gravity[up].abs() / self.spacing().iter().product::<f64>());
+            *last = Some((volume, r));
+            return r;
+        }
         let level = (0..3).filter(|d| *d != up && !(*d == 2 && self.two_d()));
         let (long, whole) = (level.fold(0.0, |m, d| size[d].max(m)), size.iter().product::<f64>());
         let depth = volume / (whole / size[up]);
@@ -404,6 +426,9 @@ impl Case {
         }
         check_box(self.min, self.max, cells)?;
         self.cells = cells;
+        if let Some(t) = &self.tank {
+            t.check_plates(self.min, self.max, cells)?;
+        }
         Ok(())
     }
 
@@ -531,6 +556,107 @@ fn read_change(vof: &Block) -> Result<Option<Change>> {
         Some(r) => return fail(format!("vof.phaseChange.renewal: \"{r}\"; ofgpu-ultrafast knows \"breaking\" and \"none\"")),
     };
     Ok(Some((b.above_zero("TSat")?, b.above_zero("latentHeat")?, age, renewal)))
+}
+
+/// `vof.tank`: the tank's shape inside the box, its plates, and `T` of its wall.
+fn read_tank(vof: &Block, (min, max, cells): ([f64; 3], [f64; 3], [usize; 3]), two_d: bool, hot: bool, notes: &mut Vec<String>) -> Result<Option<Tank>> {
+    if !vof.map.contains_key("tank") {
+        return Ok(None);
+    }
+    let b = vof.block("tank")?;
+    let axis_of = |b: &Block, k: &str| -> Result<usize> {
+        let a: String = b.need(k)?;
+        match ["x", "y", "z"].iter().position(|n| *n == a) {
+            Some(d) => Ok(d),
+            None => fail(format!("{}: \"{a}\"; it is \"x\", \"y\" or \"z\"", b.key(k))),
+        }
+    };
+    let kind: String = b.need("shape")?;
+    let mid: [f64; 3] = std::array::from_fn(|d| 0.5 * (min[d] + max[d]));
+    let centre: [f64; 3] = b.get("centre")?.unwrap_or(mid);
+    let keys: &[&str] = match kind.as_str() {
+        "box" => &["shape", "baffles", "T"],
+        "sphere" => &["shape", "centre", "radius", "baffles", "T"],
+        "cylinder" => &["shape", "axis", "centre", "radius", "length", "heads", "baffles", "T"],
+        _ => return fail(format!("vof.tank.shape: \"{kind}\"; ofgpu-ultrafast knows \"cylinder\", \"sphere\" and \"box\"")),
+    };
+    b.only(keys, &[("T", HEAT)])?;
+    let shape = match kind.as_str() {
+        "box" => Shape::Box { half: std::array::from_fn(|d| 0.5 * (max[d] - min[d])) },
+        "sphere" if two_d => return fail("vof.tank: a sphere is not a 2-D tank; a \"cylinder\" along z is"),
+        "sphere" => {
+            let radius = b.above_zero("radius")?;
+            Shape::Round { axis: 2, radius, half: 0.0, depth: radius }
+        }
+        _ => {
+            let (axis, radius) = (axis_of(&b, "axis")?, b.above_zero("radius")?);
+            let depth = match b.map.get("heads") {
+                None => 0.0,
+                Some(Value::String(s)) if s == "flat" => 0.0,
+                Some(Value::String(s)) if s == "hemisphere" => radius,
+                Some(Value::Object(_)) => {
+                    let e = b.block("heads")?;
+                    e.only(&["ellipsoid"], &[])?;
+                    e.above_zero("ellipsoid")?
+                }
+                _ => return fail("vof.tank.heads: \"flat\", \"hemisphere\" or { \"ellipsoid\": the head's depth, m }"),
+            };
+            if two_d && (axis != 2 || depth != 0.0) {
+                return fail("vof.tank: the cylinder of a 2-D case lies along z and has flat heads");
+            }
+            let length = if two_d { 10.0 * (max[2] - min[2]) } else { b.above_zero("length")? };
+            Shape::Round { axis, radius, half: 0.5 * length, depth }
+        }
+    };
+    let mut plates = Vec::new();
+    for (i, p) in b.map.get("baffles").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let p = Block::new(&format!("vof.tank.baffles[{i}]"), p)?;
+        p.only(&["normal", "at", "min", "max", "holes"], &[])?;
+        let mut holes = Vec::new();
+        for (j, h) in p.map.get("holes").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            let h = Block::new(&format!("{}.holes[{j}]", p.at), h)?;
+            holes.push(if h.map.contains_key("radius") {
+                h.only(&["centre", "radius"], &[])?;
+                Hole::Round { centre: h.need("centre")?, radius: h.above_zero("radius")? }
+            } else {
+                h.only(&["min", "max"], &[])?;
+                Hole::Box { min: h.need("min")?, max: h.need("max")? }
+            });
+        }
+        plates.push(Plate { normal: axis_of(&p, "normal")?, at: p.need("at")?, min: p.get("min")?.unwrap_or(min), max: p.get("max")?.unwrap_or(max), holes });
+    }
+    let wall = if b.map.contains_key("T") { read_thermal(&b, Side::Wall, 0.0)? } else { Thermal::Insulated };
+    if matches!(wall, Thermal::Inflow(_)) {
+        return fail("vof.tank.T.type: \"inletOutlet\" is for an open side; this is a wall");
+    }
+    let t = Tank { shape, centre, plates, wall, rest: Default::default() };
+    {
+        let e = t.extent();
+        for d in 0..if two_d { 2 } else { 3 } {
+            let slack = 1e-6 * (max[d] - min[d]);
+            if centre[d] - e[d] < min[d] - slack || centre[d] + e[d] > max[d] + slack {
+                return fail(format!(
+                    "vof.tank: reaches from {} to {} along {}, beyond mesh.bounds {} to {}",
+                    centre[d] - e[d], centre[d] + e[d], ["x", "y", "z"][d], min[d], max[d]
+                ));
+            }
+        }
+    }
+    t.check_plates(min, max, cells)?;
+    for (i, p) in t.plates.iter().enumerate() {
+        let on = p.face(min, max, cells);
+        notes.push(format!(
+            "vof.tank.baffles[{i}] at {} = {} m lies on the mesh's face at {:.6} m, {:.3} mm from where it was put",
+            ["x", "y", "z"][p.normal], p.at, on, 1e3 * (on - p.at)
+        ));
+    }
+    if hot && !b.map.contains_key("T") {
+        notes.push("no vof.tank.T is stated: the tank's wall is insulated".to_string());
+    }
+    if hot {
+        notes.push("vof.tank.T holds for the whole wall of the tank, also where the tank meets a side of the box; T of those sides is not read".to_string());
+    }
+    Ok(Some(t))
 }
 
 /// `T` of a patch rule; without one a wall is insulated and an open side lets

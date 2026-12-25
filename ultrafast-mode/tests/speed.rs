@@ -12,7 +12,7 @@ mod common;
 
 use std::time::Instant;
 
-use common::{column, heated_column, Gate};
+use common::{below, column, heated_column, tank_of, Gate, Tank, FLUIDS};
 use ofgpu_ultrafast::solver::{Options, Solver};
 
 /// `ofgpu-vof` (commit 060ab6a, f64, PCG with DIC, maxCo 0.4) on the same card
@@ -89,6 +89,53 @@ fn h7_speed_with_phase_change() {
         }
         for m in 1..3 {
             g.below(&format!("maxCo {co}, {}: slower by", what[m]), 1.0 - best[m] / best[0], 0.25);
+        }
+    }
+    g.judge(&[]);
+}
+
+/// A lying cylinder against the box round it, moved alike, by turns: the
+/// wall time of a step (THEORY.md 12.5).
+#[test]
+#[ignore = "timing: needs the card for itself"]
+fn speed_of_a_round_tank() {
+    let mut g = Gate::new("S");
+    for scale in [1usize, 2] {
+        let cells = [100 * scale, 64 * scale, 64 * scale];
+        let h = 1.0 / cells[1] as f64;
+        let size = cells.map(|n| n as f64 * h);
+        for hot in [false, true] {
+            let (mut best, mut steps) = ([f64::INFINITY; 2], [0; 2]);
+            let mut more = 0.0;
+            for _ in 0..4 {
+                for (m, best) in best.iter_mut().enumerate() {
+                    let end = 1.5 / scale as f64;
+                    let mut t = if hot { tank_of(&FLUIDS[0], size, cells, end, "") } else { Tank { size, cells, two_d: false, end, ..Tank::default() } };
+                    t.vof += &format!(
+                        r#", "motion": {{ "centre": [{}, 0, 0.5], "rampTime": 0.2, "translation": {{ "z": [ {{ "amplitude": 0.03, "period": 1.2 }} ] }}, "rotation": {{ "z": [ {{ "amplitude": 3, "period": 1.7 }} ] }} }}"#,
+                        0.5 * size[0]
+                    );
+                    if m == 1 {
+                        t.vof += &format!(r#", "tank": {{ "shape": "cylinder", "axis": "x", "radius": 0.5, "length": {} }}"#, size[0]);
+                    }
+                    let mut s = Solver::new(t.case(), Options::default()).unwrap();
+                    s.set_fractions(&below(cells, [h; 3], |_, _| 0.5)).unwrap();
+                    if hot {
+                        let n = cells.iter().product();
+                        s.set_superheats([&vec![2.0; n], &vec![0.0; n]]).unwrap();
+                    }
+                    let clock = Instant::now();
+                    s.run_to(end, &mut |_| Ok(())).unwrap();
+                    *best = best.min(clock.elapsed().as_secs_f64() / s.totals.steps as f64);
+                    steps[m] = s.totals.steps;
+                    if m == 1 {
+                        more = s.tank_memory() as f64 / cells.iter().product::<usize>() as f64;
+                    }
+                }
+            }
+            let n: usize = cells.iter().product();
+            let what = format!("{n} cells{}: {:.2} ms a step in the box, {:.2} in the cylinder, {more:.0} bytes a cell more, {} and {} steps to {:.2} s; the ratio of a step", if hot { ", phase change" } else { "" }, 1e3 * best[0], 1e3 * best[1], steps[0], steps[1], 1.5 / scale as f64);
+            g.below(&what, best[1] / best[0], 1.3);
         }
     }
     g.judge(&[]);

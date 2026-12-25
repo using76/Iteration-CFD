@@ -47,6 +47,8 @@ pub struct Side {
     pub version: String,
     pub options: String,
     pub cells: [usize; 3],
+    /// Cells of a mesh that is not a block.
+    pub count: Option<usize>,
     pub steps: i64,
     /// s: in the time loop, and from start to end.
     pub wall: f64,
@@ -60,6 +62,8 @@ pub struct Side {
 pub struct Report {
     pub lang: Lang,
     pub file: PathBuf,
+    /// The second run's own case for the same tank.
+    pub own_case: Option<PathBuf>,
     pub case: Case,
     pub until: f64,
     /// The second run is this solver's own, on finer cells.
@@ -137,7 +141,10 @@ fn percent(v: f64) -> String {
     if digits > 4 { "< 0.001 %".into() } else { format!("{p:.digits$} %") }
 }
 
-fn mesh(n: [usize; 3]) -> String {
+pub fn mesh(n: [usize; 3], count: Option<usize>) -> String {
+    if let Some(c) = count {
+        return c.to_string();
+    }
     format!("{} x {} x {}", n[0], n[1], n[2])
 }
 
@@ -202,7 +209,12 @@ impl Report {
         let a = q.kappa[0] / (self.case.rho[0] * q.cp[0]);
         let thick = (std::f64::consts::PI * a * (c.t + q.initial_age)).sqrt();
         let dims = if self.case.two_d() { 2 } else { 3 };
-        let cell = (0..dims).map(|d| (self.case.max[d] - self.case.min[d]) / self.other.cells[d] as f64).fold(f64::INFINITY, f64::min);
+        let size: [f64; 3] = std::array::from_fn(|d| self.case.max[d] - self.case.min[d]);
+        let cell = match self.other.count {
+            // a mean cell of the box round the tank
+            Some(n) => (size.iter().product::<f64>() / n as f64).cbrt(),
+            None => (0..dims).map(|d| size[d] / self.other.cells[d] as f64).fold(f64::INFINITY, f64::min),
+        };
         (4.0 * cell > thick).then_some([thick, cell])
     }
 
@@ -358,6 +370,13 @@ impl Report {
                 format!("**The two runs do not begin alike:** at the start the centroids are {} of the excursion apart and the volumes {}. The meshes may cut the first surface differently, or a history is of another run. No verdict is given.", percent(path), percent(volume)),
             ]));
         }
+        if let Some(p) = self.own_case.as_ref().filter(|_| c.start.is_none()) {
+            let (p, [path, volume]) = (p.display(), c.apart);
+            out.push(l.of([
+                format!("{two}는 같은 탱크를 다른 격자로 적은 자기 케이스(`{p}`)를 풀었습니다. 두 케이스가 같은 문제인지는 여기서 부피, 무게중심, 탱크의 움직임으로만 확인합니다. 처음에 무게중심이 최대 이동의 {}, 부피가 {} 다릅니다.", percent(path), percent(volume)),
+                format!("The {two} solved a case of its own for the same tank on another mesh (`{p}`). That the two state the same problem is checked here by volume, centroid and the tank's motion alone. At the start the centroids are {} of the excursion apart and the volumes {}.", percent(path), percent(volume)),
+            ]));
+        }
         if let Some(m) = c.motion {
             out.push(l.of([
                 format!("**두 이력의 탱크 움직임이 다릅니다**(최대 {} m 또는 도). 같은 조건의 계산이 아니므로 판정하지 않습니다.", figure(m)),
@@ -484,7 +503,7 @@ impl Report {
         put(&format!("\n| | {one} | {two} |\n|---|---|---|"));
         let sides = [&self.fast, &self.other];
         let mut row = |name: [&str; 2], f: &dyn Fn(&Side) -> String| put(&format!("| {} | {} | {} |", l.of(name), f(sides[0]), f(sides[1])));
-        row(["격자", "mesh"], &|s| mesh(s.cells));
+        row(["격자", "mesh"], &|s| mesh(s.cells, s.count));
         row(["버전", "version"], &|s| s.version.clone());
         row(["옵션", "options"], &|s| format!("`{}`", s.options));
         row(["스텝", "steps"], &|s| if s.steps > 0 { s.steps.to_string() } else { "-".into() });

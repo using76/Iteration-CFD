@@ -21,6 +21,7 @@ pub mod program;
 pub mod regex;
 pub mod report;
 pub mod solver;
+pub mod tank;
 pub mod verify;
 
 /// One line for the user; nothing here is recovered from by its kind.

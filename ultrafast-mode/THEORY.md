@@ -1,6 +1,6 @@
 # ofgpu-ultrafast: what it computes
 
-Two incompressible fluids in a box that moves, on a uniform Cartesian mesh, all
+Two incompressible fluids in a tank that moves, on a uniform Cartesian mesh, all
 of it on the GPU. This file states every formula with its source or its
 derivation, in the order in which a step uses them. The code points here by
 section number. No GPL-licensed source was consulted.
@@ -909,7 +909,13 @@ settle; an experiment to set `r0` by, between X1 and X2.
   1.052, 1.043 and 1.028 of a half space's on cells of 0.4, 0.2, 0.1, 0.05 and 0.025 mm.
   The excess comes once the layer has grown over some four cells. The meshes this
   program is for are 10 to 100 times coarser.
-- Boxes only: no baffles, pumps, curved walls.
+- Tanks are the box, a sphere or a cylinder with heads (12); no pumps, pipes or other
+  shapes. Curved walls have the friction of the box's, first order (12.3), and a plate no
+  thickness; it lies on the mesh's faces.
+- A tilted surface that touches the roof of a plain box does not stay at rest: in a tank of
+  14.1 x 9.0 x 14.6 m, 7 degrees, filled to 0.88 to 0.94, the speed is 1.5e-2 to 4.4e-2 of
+  `sqrt(g H)`. The same box given as `"tank": { "shape": "box" }` has 3e-4 to 9e-4, for there
+  the surface goes on into the wall as a plane (12.2). The plain path was left as it was.
 - One GPU.
 
 ## 11. Verification against `ofgpu-vof`
@@ -940,6 +946,13 @@ The rate is compared as means over 20 equal parts of the time, for one step's is
 noise. RMS and largest are over the times; two runs part when the difference first
 passes 5 %. An axis along which the centroid moves less than 1 % of its path is
 shown against the path and not judged.
+
+**A tank with a shape** (12). `ofgpu-vof` does not know `vof.tank`; it has the tank from
+a mesh whose cells the wall cuts. `-accurateCase` names its own case for it. The two
+volumes then differ by what the two meshes do, so the starts may be apart by 2 % of the
+excursion and 5e-3 of the volume where 11.2 has 1 % and 1e-3; the report gives how far they were.
+That the two files state the same problem is checked by volume, centroid and motion
+alone, not by the liquid's values or the walls', and the report says so. `wettedWallArea` is in this solver's history alone.
 
 ### 11.2 What is not judged
 
@@ -1001,7 +1014,7 @@ A finished accurate run is used again if `ofgpu-vof`'s file, the case's bytes, t
 it was given, the motion table and the history it wrote all have the same hash, and it
 went as far as is asked. A run that died or was stopped is not kept. The copy differs
 from the case by `-accurateCells`, by the full path of a motion table, by the `T` of
-walls that state none (11.2), and by `renewal`, which `ofgpu-vof` does not know and would refuse.
+walls that state none (11.2), by the full path of a mesh in files, whose hash is asked too, and by `renewal`, which `ofgpu-vof` does not know and would refuse.
 
 ### 11.5 Measured
 
@@ -1023,3 +1036,214 @@ follows 11.1 alone, within 1e-6. V3, a centroid shifted by 3 %, histories cut in
 a solver that exits with 1 at once and half way, another program, another motion: none
 passes as agreement. The mass against a run without a law, with one, on thin cells, and after the
 surface broke. Walls without `T`, as the other program was given them. V4, a plain run writes the same bytes as before `verify` was added.
+
+## 12. Tanks that are not boxes
+
+### 12.1 The method
+
+The mesh stays the box; the tank is a region of it. Every cell has the share V
+of its volume that lies in the tank and every face the share A of its area
+(Hirt & Sicilian 1985). They are worked out once, on the host, in f64.
+
+- **Fluxes.** U holds A u, the volume that goes through a face, so the
+  divergence, the liquid's flux and the Courant sum read as in a box. The fraction
+  alpha is the liquid's share of what is open of a cell.
+- **Pressure.** A face carries the mass of half of either cell,
+  W = (V1 + V2)/2. The work of the pressure on it is A dp, so its velocity
+  changes by dt (A/W) dp/(rho h) and the matrix has A^2/W: the form that keeps
+  the kinetic energy of the momentum below, 1/2 rho W u^2 a face. Every force of
+  the frame is a difference of potential between the two cells and gets the
+  same A/W, so a liquid at rest stays at rest whatever the openings.
+- **Transport.** The split sweeps of section 3 with V in the balance of a cell;
+  the momentum goes with the mass, in volumes W.
+- **The surface next to the wall.** alpha alone does not say where a level surface
+  is in a cell that a slanted wall cuts. So the surface is continued as a plane
+  into the solid: the array the normals and column heights read holds, in a cut
+  or closed cell, the share of the *whole* cell that lies below that plane. The
+  plane's direction comes from the cells around, its height from the liquid
+  the cell really has. A level surface is then level through the wall.
+- **Small cells.** The step must not be set by a sliver, and closing slivers
+  costs too much: a cylinder's first mode was 1 to 2.5 % off on 32 cells when
+  cells under 0.3 to 0.45 were closed, 0.1 % when not. So the openings stay, and
+  a cell whose volume is below half the mean opening of its faces along any
+  direction borrows the difference from its neighbours. The Courant sum
+  of such a cell is at most twice that of a whole one with the same velocity.
+  What is lent is a strip of the neighbour, so the openings across it go with it;
+  without that a narrow column of liquid would stand on a cell wider than itself
+  and swing by itself. Volume is moved between neighbours and none is made: the
+  liquid's volume, momentum and heat are balanced over the volumes so found. Only
+  a cell under a hundredth is closed, and its volume too goes to its neighbours.
+  The cost is the place of what is lent: 0.2 to 0.3 % of the tank's volume on 32
+  cells across lies one cell from where the shape has it.
+
+Second order are the volume and the wall's area of the shape and, away from the
+wall, all that is second order in a box. At the wall the momentum and the
+pressure are first order in the cell's size, as the centre of an open share is not
+the centre of the cell or the face.
+
+A plate has no thickness. It lies on the nearest faces of the mesh, whose opening is
+what the plate's holes leave, and the run prints how far it was moved.
+
+### 12.2 The surface at the wall
+
+Two arrays, then: alpha, the liquid's share of what is open, which is what is
+transported and summed; and E, the share of the whole cell below the surface's
+plane continued into the solid, which the normals and heights read. Away from the
+wall they are the same.
+
+**The plane.** The normal in a cell on the wall's list comes from columns of E that
+end where they are clean, up to three cells off, and where there are none from
+the differences of a box (3.2). Its level is the one that leaves the liquid the
+cell has: the cell's open part, a cube cut by the wall's plane, is taken as 6 x 6
+columns along the normal's largest part, and the liquid below a level is then a
+function of straight pieces that Newton's method inverts. A closed cell has the
+mean of its neighbours' planes, the wider and the nearer counting more. The closed
+cells are renewed after every sweep, two layers of them.
+
+Four rules came from tanks that went wrong without them:
+
+- A share under a thousandth, of liquid or of gas, says only that the plane touches a
+  corner. Such a cell takes its neighbours' plane, moved until it no more than touches
+  what is open there. The potential is then taken where that plane passes the cell's
+  middle, not at the cell's centre.
+- Where no plane is known, the solid is wet or dry as the cells beside it at the same
+  height are. The majority of all neighbours is the gas where a tank widens upwards.
+- Beside a wall along the mesh a surface more than 45 degrees from level is
+  copied into the solid as in a box. A plane there leaves films of liquid
+  on the wall, which doubled the surface's area in a tank in violent motion.
+  A surface nearer to level has the plane, which keeps it at rest under a roof it
+  touches; the copy does not (10).
+- A sweep that empties or fills a cell by the columns' own count does so to the last.
+
+**The flux** through a face is the share of liquid in the slab that leaves, by the
+plane and the wall, held to what the cell has.
+
+**Gravity.** The force of 4.1 is a potential at the surface times the step of alpha.
+In a cell that the wall cuts the potential is taken where the surface's level
+does not change when its plane is turned and the liquid below it kept: the
+middle of the columns it cuts. And the step from P to N is taken in two, from
+alpha_P to the face's share a_f at P's potential, and from a_f to alpha_N at N's:
+
+    phi_P (a_f - alpha_P) + phi_N (alpha_N - a_f)
+
+Over a small step the liquid that crosses the face is a_f U, so the work of this force
+is the change of the potential energy that the cells' own liquid has, whatever the
+openings. At rest all potentials are one and the force is a gradient. Between
+two whole cells the force and the flux are those of a box. Between two cells with a
+trace each of the same phase a_f is held between their own shares, as it is in a box: a hundredth
+of the face called wet by a guessed plane is, over the density of the gas, a force of several times gravity. Before
+that rule jets of 3 m/s ran along the wall of a cylinder where the wave made 1 m/s, and it took
+203 steps for what now takes 90.
+
+A column may have liquid beyond a face while the cell before it is not full.
+It would then stand at two levels, and a narrow one swing between them with a period of
+some steps. So the level of a column counts what the next cells along it have beyond what
+this cell's plane leaves them. Where that plane runs on into the next cell the term
+is left out: the slope of a plane is never exact, and there it would be read as
+a level.
+
+**Age.** The place an age is brought from (9.4) is read from open cells alone. The
+surface's area in a cell is that of the plane's piece inside the tank, and a column of
+9.3 ends at the wall.
+
+### 12.3 The wall
+
+Free of friction along its normal, no slip along it, as the box's walls: the
+stress on the closed part of a face's volume is that of a layer half the volume's
+width thick. It is first order, and it does not resolve a laminar layer any more
+than a box's wall does (10).
+
+A wall of the tank with a stated temperature or flux conducts over its own area in the
+cell, for a stated temperature over half the depth that the cell holds, by the
+exponential of its rate. The wetted wall of the history is the sum of the wall's
+area in a cell times alpha.
+
+**On the GPU.** `cuda/uf.cu` is compiled twice, and a box uses the build that knows no
+shares. In the other a whole cell with no cut or closed one within three along each axis
+takes the box's path without reading them. The work on a cell's columns is in kernels over
+the list of the wall's cells alone (`cutWet`, `cutFlux`, `continueSurface`), which leave what they find where the
+kernel over all cells reads it: in one kernel they took three times the registers, and fewer blocks ran at once.
+
+### 12.4 The first mode
+
+9.4 needs the area of the still surface and the first natural period at the
+filling. The area is the shape's own section at the level that holds the volume,
+both by quadrature. The frequency is the smallest K = w^2/g > 0 of
+
+    Laplace phi = 0 in the liquid,  d phi/dn = 0 on the wall,  d phi/dy = K phi on the surface
+
+found once on the host by inverse iteration on six functions, on a mesh of its own of 32
+cells along the longest side, with the shares of 12.1. Plates are in it.
+It is found at the start of a run, for the liquid then in the tank. No table is used.
+
+### 12.5 Measured
+
+2026-12-25, RTX 5070 Ti, other solvers on the card. `tests/tank.rs`; f32. H is the
+height of the tank, r its radius.
+
+| gate | bar | measured |
+|---|---|---|
+| S1 volume of five shapes, 32 cells across | 1e-3 | 2e-7 |
+| S1 area of the wall, 32 across | 1e-3 | 0.8e-5 to 3.9e-4 |
+| S1 order of the wall's error, 16 to 64 | 1.8 | 1.9, 2.0; **1.6, 1.8 (just under), 1.7: missed** |
+| S2 30 tanks at rest, drawn at random, 200 steps: speed over sqrt(g H) | 1e-3 | **1.13e-3: missed**, by 2 of 30 |
+| S2 200 more, `--ignored` | 1e-3 | **5.3e-3: missed**, by 25 of 200 |
+| S2 volume, 30 and 200 tanks | 1e-5 | 2.2e-6; **2.3e-5: missed** |
+| S3 first frequency over the exact one, 32 across: vertical, lying cylinder, sphere | 2 % | 0.001, 0.001, 0.07 % |
+| S3 the same by 12.4 | 2 % | 0.05, 0.04, 0.08 % |
+| S4 a vertical cylinder that sways, 0.7 and 1.4 of the first frequency | 5 % | 4.2, 2.9 % |
+| S5 20 violent sealed runs: volume; steps short of the tolerance | 1e-5; 0 | 8.3e-6; 0 |
+| S5 energy above that at the start, of rho g r V | 0 | none; at most 2.0e-3 below it |
+| S5 energy gained within sqrt(r/g)/5 | 1e-3 | **2.5e-3: missed** |
+| S6 volume through a plate from wall to wall | 1e-6 | 4.6e-7 |
+| S6 first frequency with a plate over half the depth, 32 and 64 cells | 3 % | 1.0, 0.5 % |
+| S7 evaporation at rest, vertical cylinder and sphere, 10, 50, 90 % full | 1 % | 0.24 % |
+| S7 a wave of 5 and 20 mm in the first mode, 24, 32, 48 cells across | 5 % | 3.5 % |
+| S7 the same, 64 cells | 5 % | 5 mm: 1.6 %; 20 mm: **7.8 % (nitrogen), 11.8 % (hydrogen): missed** |
+| S8 a box by this path, to 1 s: centroid, mass | 1e-3 | 1.2e-5, 4e-6 |
+| S8 to 4 s, after it breaks | 2e-2 | 5.1e-3, **3.8e-2: missed** |
+
+S2: what is left comes from cells with a trace of one phase where the surface lies on a face
+of the mesh or meets the wall in a thin wedge: about a thousandth is where a cell begins to
+have a plane of its own, and it goes over that bound and back. S5: the gain is that of single
+samples between losses; no run ends with more than it had.
+
+S7, the wave: by 9.2 an element of the surface stretched by J passes sqrt(mean J^2) times what
+one at rest does. For y = a J1(k r)/J1(k R) cos(angle) cos(w t), k R = 1.8412, the mass over rest is
+
+    1 + (k a)^2/4 (coth^2(k d) + 1) (1 - 1/1.8412^2)/2,
+
+1.0001 for 5 mm and 1.0010 for 20 mm in a cylinder 1 m across, half full. The excess grows from 32 cells on.
+
+S6: K = w^2/g = 2.5263 1/m for a box 1 m long and 0.5 m deep with the plate on the floor, against 2.8813
+without. It is this project's own solution of the potential problem on 64 to 512 cells, extrapolated,
+not a figure of Evans and McIver (1987), whose paper was not at hand. The values of S3 for the
+lying cylinder and the sphere, K r = 1.3557 and 1.5602, are the known ones and agree with 12.4.
+
+**S9**, once, against `ofgpu-vof` on a mesh whose cells the wall cuts, 18652 cells: a lying tank of
+hydrogen, 1 m across, hemispheres, half full, roll 3 degrees and sway 20 mm for 1 s, here 50 x 26 x 26.
+
+| | RMS | largest |
+|---|---|---|
+| centroid's path | 0.87 % | 1.2 % |
+| along x, z | 0.40, 0.37 % | 0.76, 0.79 % |
+| along y, 2.4 mm in all | 16 % | **19 %: parts** |
+| area of the surface | 0.66 % | 2.6 % |
+| evaporated mass | 0.54 % | 3.2 % |
+| rate of evaporation | 0.86 % | 2.7 % |
+
+The two begin 0.33 mm apart in y, for the meshes cut the first surface differently: that is the difference along y.
+0.08 s of solving, 34 steps, against 241 s and 500 steps. The two take the layer from the same law.
+
+**Speed.** A cylinder that fills its box against the box, moved alike, by turns, best of four, with
+two other solvers on the card. Bar 1.3 a step: **missed.**
+
+| cells | steps, box and cylinder | a step, ms | ratio | with phase change |
+|---|---|---|---|---|
+| 409,600 | 69, 90 to 1.5 s | 3.05, 6.81 | 2.2 | 2.4 |
+| 3,276,800 | 54, 93 to 0.75 s | 23.0, 34.0 | 1.5 | 1.5 |
+
+The ratio on the large mesh was between 0.9 and 2.2 from run to run, as others used the card. On the
+small one the time is that of `continueSurface`, 0.09 ms after every sweep. The steps are shorter for
+drops that fall along the wall. The shares take 41 to 57 bytes a cell of the box more. A box
+without `vof.tank` costs what it did, and ten such cases gave the same bytes as before.

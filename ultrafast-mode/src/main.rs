@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use ofgpu_ultrafast::case::{Case, Side, Thermal};
-use ofgpu_ultrafast::history::{columns, heat_columns, HeatRow, History};
+use ofgpu_ultrafast::history::{columns, heat_columns, wetted_wall, HeatRow, History};
 use ofgpu_ultrafast::output::Writer;
 use ofgpu_ultrafast::solver::{Options, Solver};
 use ofgpu_ultrafast::verify::{self, Ask, Ran};
@@ -96,6 +96,9 @@ fn describe(case: &Case) {
         })
         .collect();
     println!("  sides: {}", sides.join(", "));
+    if let Some(t) = &case.tank {
+        println!("  tank: {}", t.describe(case.min, case.max));
+    }
     if let Some(q) = &case.heat {
         println!(
             "  phase change: the heat that reaches the surface over the latent heat {} J/kg, saturation at {} K; cp {:?} J/(kg K), \
@@ -120,6 +123,21 @@ fn describe(case: &Case) {
                 Thermal::Inflow(t) => Some(format!("{} lets in gas of {t} K", names[s])),
             })
             .collect();
+        let walls = match (&case.tank, q.sides) {
+            (None, _) => walls,
+            (Some(t), sides) => {
+                let mut v = match t.wall {
+                    Thermal::Held(t) => vec![format!("the tank's wall held at {t} K")],
+                    Thermal::Flux(q) => vec![format!("{q} W/m2 into the tank through its wall")],
+                    _ => Vec::new(),
+                };
+                v.extend((0..6).filter_map(|s| match sides[s] {
+                    Thermal::Inflow(t) => Some(format!("{} lets in gas of {t} K", names[s])),
+                    _ => None,
+                }));
+                v
+            }
+        };
         println!("  heat through the sides: {}", if walls.is_empty() { "none".into() } else { walls.join(", ") });
     }
     if let Some(m) = &case.motion {
@@ -163,10 +181,13 @@ fn run(cli: &Cli) -> Result<Ran> {
         s.nodes(),
         setup.elapsed().as_secs_f64()
     );
+    if s.case.tank.is_some() {
+        println!("  {:.0} MB of it for the tank's shape: the open shares of the cells and faces and the surface at the wall", s.tank_memory() as f64 / 1e6);
+    }
     let (mut history, mut writer) = (None, None);
     if !cli.no_write {
         std::fs::create_dir_all(&out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
-        history = Some(History::create(&out, s.case.heat.is_some())?);
+        history = Some(History::create(&out, s.case.heat.is_some(), s.case.tank.is_some())?);
         writer = Some(Writer::new(&s, &out)?);
     }
     let end = s.case.end_time;
@@ -174,7 +195,7 @@ fn run(cli: &Cli) -> Result<Ran> {
     let first = s.initial_row()?;
     let v0 = columns(&case, &first)[10];
     if let Some(h) = &mut history {
-        h.row(&columns(&case, &first), heat_columns(&case, &first, v0))?;
+        h.row(&columns(&case, &first), heat_columns(&case, &first, v0), wetted_wall(&case, &first))?;
     }
     if let (Some(w), Some(_)) = (&mut writer, cli.write) {
         w.write(&s, 0.0)?;
@@ -192,7 +213,7 @@ fn run(cli: &Cli) -> Result<Ran> {
         s.run_to(stop, &mut |r| {
             let v = columns(&case, r);
             if let Some(h) = &mut history {
-                h.row(&v, heat_columns(&case, r, v0))?;
+                h.row(&v, heat_columns(&case, r, v0), wetted_wall(&case, r))?;
             }
             heat = heat_columns(&case, r, v0);
             (volume, gone) = (v[10], r.v[24] * cell);

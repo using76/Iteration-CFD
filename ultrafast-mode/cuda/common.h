@@ -74,7 +74,15 @@ struct Ctl {
     float b_break, exchange;                // the renewal by breaking, 1/s; the share of the surface that exchanges heat
 };
 
-struct Row { double v[44]; };
+struct Row { double v[45]; };
+
+// A cell that a wall cuts or a plate touches, or a closed one next to those
+// (THEORY.md 12.2): the tank is where m.x < w, x in cells from the centre.
+struct Wall {
+    float m[3], w, area; // the wall's area, 1/m of the cell's volume
+    int id;
+    short layer, shut;   // 0 in the tank, 1 and 2 beyond it; plates at its faces, two bits an axis
+};
 
 struct Globals {
     Level L[MAX_LEVELS];
@@ -113,9 +121,35 @@ struct Globals {
     int *awake, grid[2];   // a block of cells: is anything of this in it
     int *rate[2];          // share of its heat a cell gives in the step, 2^-30
     long long *owed[2];    // liquid to evaporate, 2^-50 cells: left over, and new
+    double counted;        // cells with liquid or gas in them
+    // A tank that is not its box (THEORY.md 12): null and 0 without one.
+    float *open[3], *cap;  // share of a face that is open; volume of a cell that is
+    float *real[2];        // the liquid's share of `cap`; `a` is then that of the whole cell below the surface's plane
+    int *slot;             // a cell's place in `wall`; -1 a whole cell, -2 solid far from the tank, FAR a whole one far from it all
+    Wall *wall;
+    float *plane[2];
+    int walls, wbc;        // the wall's T as `tbc`
+    float wval[2];
+    int pad[3], user[3];   // the case's mesh in the device's, which has closed cells round every wall
 };
 
 extern __constant__ Globals G;
+
+#ifdef SHAPED_TANK
+constexpr bool SHAPED = true;
+#else
+constexpr bool SHAPED = false;
+#endif
+// No cell within three along each axis is a wall's or outside: every share a
+// kernel would read for this one is 1, and is not read.
+constexpr int FAR = -3;
+// The openings, all 1 in a box.
+FN float openAt(int d, int id) { if constexpr (SHAPED) return G.open[d][id]; else return 1.f; }
+FN float capAt(int id) { if constexpr (SHAPED) return G.cap[id]; else return 1.f; }
+FN bool isFar(int id) { if constexpr (SHAPED) return G.slot[id] == FAR; else return true; }
+FN bool isWhole(int slot) { return slot == -1 || slot == FAR; }
+// The liquid's share of what is open of each cell.
+FN const float *liquid(int s) { if constexpr (SHAPED) return G.real[s]; else return G.a[s]; }
 
 FN float sq(float x) { return x * x; }
 FN float add3(float a, float b, float c) { return (a + c) + b; } // symmetric under reversal

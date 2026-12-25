@@ -121,17 +121,27 @@ pub fn columns(case: &Case, r: &Row) -> [f64; 15] {
     v
 }
 
+/// The wall under liquid, m2, of a case with `vof.tank`; the last column.
+pub const TANK_HEADER: &str = ",wettedWallArea";
+pub fn wetted_wall(case: &Case, r: &Row) -> Option<f64> {
+    case.tank.as_ref()?;
+    let h = case.spacing();
+    let dims = if case.two_d() { 2 } else { 3 };
+    let hmin = h[..dims].iter().fold(f64::INFINITY, |m, v| m.min(*v));
+    Some(r.v[44] * h.iter().product::<f64>() / hmin)
+}
+
 pub struct History(std::io::BufWriter<std::fs::File>);
 
 impl History {
-    pub fn create(dir: &Path, heat: bool) -> Result<Self> {
+    pub fn create(dir: &Path, heat: bool, tank: bool) -> Result<Self> {
         let p = dir.join("tankHistory.csv");
         let f = std::fs::File::create(&p).map_err(|e| Error(format!("{}: {e}", p.display())))?;
         let mut w = std::io::BufWriter::new(f);
-        writeln!(w, "{HEADER}{}", if heat { HEAT_HEADER } else { "" }).map_err(|e| Error(e.to_string()))?;
+        writeln!(w, "{HEADER}{}{}", if heat { HEAT_HEADER } else { "" }, if tank { TANK_HEADER } else { "" }).map_err(|e| Error(e.to_string()))?;
         Ok(Self(w))
     }
-    pub fn row(&mut self, v: &[f64; 15], heat: Option<HeatRow>) -> Result<()> {
+    pub fn row(&mut self, v: &[f64; 15], heat: Option<HeatRow>, wetted: Option<f64>) -> Result<()> {
         let mut line = format!("{}", v[0]);
         for x in &v[1..] {
             line.push_str(&format!(",{x:e}"));
@@ -143,6 +153,9 @@ impl History {
                 ",{:e},{:e},{:e},{:e},{:e},{htc},{:e},{:e},{:e},{:e},{k}",
                 q.liquid_mass_rate, q.evaporated, q.liquid_heat, q.vapour_heat, q.area, q.bor, q.age, q.loss, q.breaking
             ));
+        }
+        if let Some(a) = wetted {
+            line.push_str(&format!(",{a:e}"));
         }
         line.push('\n');
         self.0.write_all(line.as_bytes()).map_err(|e| Error(e.to_string()))

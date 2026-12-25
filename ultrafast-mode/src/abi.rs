@@ -27,7 +27,7 @@ pub trait Pod: Copy {
     }
 }
 macro_rules! pod { ($($t:ty),*) => { $(impl Pod for $t {})* } }
-pod!(u8, u16, i32, i64, u64, f32, f64, Level, Motion, Ctl, Row, Globals);
+pod!(u8, u16, i32, i64, u64, f32, f64, Level, Motion, Ctl, Row, Globals, Wall);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -141,7 +141,18 @@ pub struct Ctl {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Row {
-    pub v: [f64; 44],
+    pub v: [f64; 45],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Wall {
+    pub m: [f32; 3],
+    pub w: f32,
+    pub area: f32,
+    pub id: i32,
+    pub layer: i16,
+    pub shut: i16,
 }
 
 #[repr(C)]
@@ -210,4 +221,16 @@ pub struct Globals {
     pub grid: [i32; 2],
     pub rate: [Ptr; 2],
     pub owed: [Ptr; 2],
+    pub counted: f64,
+    pub open: [Ptr; 3],
+    pub cap: Ptr,
+    pub real: [Ptr; 2],
+    pub slot: Ptr,
+    pub wall: Ptr,
+    pub plane: [Ptr; 2],
+    pub walls: i32,
+    pub wbc: i32,
+    pub wval: [f32; 2],
+    pub pad: [i32; 3],
+    pub user: [i32; 3],
 }

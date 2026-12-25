@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use ofgpu_ultrafast::compare::{compare, End, Table, What};
+use ofgpu_ultrafast::compare::{compare, ALIKE, End, Table, What};
 
 const FAST: &str = env!("CARGO_BIN_EXE_ofgpu-ultrafast");
 const CASE: &str = "../cases/sloshingTank.jsonc";
@@ -419,6 +419,44 @@ fn a_wall_without_a_temperature_is_insulated_in_both_runs() {
     assert_eq!(std::fs::read_to_string(out.join("runs.case")).unwrap(), all);
 }
 
+/// `ofgpu-vof` does not know `vof.tank`: such a case needs one of its own for it.
+#[test]
+fn a_tank_that_is_no_box_needs_a_case_for_the_other_solver() {
+    let out = place("tank");
+    let case = nitrogen(&out);
+    let text = std::fs::read_to_string(&case).unwrap().replace("\"sigma\": 0,", "\"sigma\": 0, \"tank\": { \"shape\": \"cylinder\", \"axis\": \"x\", \"radius\": 0.4, \"length\": 1.2 },");
+    let text = text.replace("\"top\", \"kind\": \"open\", \"p\": { \"type\": \"fixedValue\", \"value\": 0 }", "\"top\", \"kind\": \"wall\"");
+    std::fs::write(&case, &text).unwrap();
+    let r = verify(&case, "0.5", &out, "", "", &[]);
+    assert!(!r.whole && r.said.contains("-accurateCase") && r.said.contains("-fine") && runs(&out).is_empty(), "{}", r.said);
+
+    // The other case names a mesh in files beside itself.
+    let good = plain(&case, "0.5", "2", &out.join("good"));
+    assert!(good.lines().next().unwrap().ends_with(",wettedWallArea"));
+    let mesh = out.join("given").join("cut").join("constant").join("polyMesh");
+    std::fs::create_dir_all(&mesh).unwrap();
+    std::fs::write(mesh.join("owner"), "FoamFile\n{\n}\n// * //\n\n5\n(\n0\n0\n1\n6\n6\n)\n// * //\n").unwrap();
+    std::fs::write(mesh.join("points"), "some").unwrap();
+    let own = out.join("given").join("own.jsonc");
+    std::fs::write(&own, r#"{ "mesh": { "kind": "polymesh", "path": "cut" }, "vof": {}, "patches": [] }"#).unwrap();
+    let with = ["-accurateCase", own.to_str().unwrap(), "-lang", "en"];
+    let r = verify(&case, "0.5", &out, &good, "", &with);
+    assert!(r.whole && r.md.contains("a case of its own") && r.md.contains("| 24 x 16 x 16 | 7 |"), "{}\n{}", r.said, r.md);
+    let saw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(out.join("runs.case")).unwrap()).unwrap();
+    assert!(Path::new(saw["mesh"]["path"].as_str().unwrap()).is_absolute() && saw["vof"].get("tank").is_none(), "{saw}");
+
+    // The run is used again until the mesh in the files is another.
+    assert_eq!(verify(&case, "0.5", &out, &good, "", &with).whole.then(|| runs(&out)).as_deref(), Some("1"));
+    std::fs::write(mesh.join("points"), "other").unwrap();
+    let r = verify(&case, "0.5", &out, &good, "", &with);
+    assert!(r.said.contains("its mesh is another") && runs(&out) == "2", "{}", r.said);
+
+    // A start further off than two meshes make it is told.
+    let off = edit(&good, "liquidVolume", |_, v| 1.01 * v);
+    std::fs::write(mesh.join("points"), "third").unwrap();
+    assert!(!verify(&case, "0.5", &out, &off, "", &with).whole);
+}
+
 #[test]
 fn a_case_refused_here_and_the_mesh_check() {
     let out = place("refused");
@@ -445,23 +483,23 @@ fn a_spill_a_missing_column_and_a_tank_at_rest() {
     // 1 % of the liquid spills from 0.6 s on in one, and evaporates in the other.
     let a = table(long, &|t| format!("{t},{},0,0,{},1,{}", 0.1 * t, 1.0 - if t > 0.6 { 0.01 } else { 0.0 }, 0.0));
     let b = table(long, &|t| format!("{t},{},0,0,{},1,{}", 0.1 * t, 1.0 - 0.01 * t, 10.0 * t));
-    let c = compare(&a, &b, 1.0, 1000.0, true, false).unwrap();
+    let c = compare(&a, &b, 1.0, 1000.0, true, false, ALIKE).unwrap();
     assert_eq!(c.end, End::Spill([Some(0.61), None]));
     assert_eq!(c.t, 0.61);
     // The second run sent only as far as the first one's spill, to rounding.
     let until = table(long, &|t| format!("{},{},0,0,{},1,0", 0.6099999999 * t, 0.061 * t, 1.0));
-    assert!(matches!(compare(&a, &until, 1.0, 1000.0, true, false).unwrap().end, End::Spill([Some(_), None])));
+    assert!(matches!(compare(&a, &until, 1.0, 1000.0, true, false, ALIKE).unwrap().end, End::Spill([Some(_), None])));
     // Closed, or not asked so far, the same loss is no spill.
-    assert_eq!(compare(&a, &b, 1.0, 1000.0, false, false).unwrap().end, End::Whole);
-    assert_eq!(compare(&a, &b, 0.5, 1000.0, true, false).unwrap().end, End::Whole);
+    assert_eq!(compare(&a, &b, 1.0, 1000.0, false, false, ALIKE).unwrap().end, End::Whole);
+    assert_eq!(compare(&a, &b, 0.5, 1000.0, true, false, ALIKE).unwrap().end, End::Whole);
     // A column of one side alone is named, not set to zero.
     let d = table(short, &|t| format!("{t},{},0,0,1,1", 0.1 * t));
-    let c = compare(&a, &d, 1.0, 1000.0, false, false).unwrap();
+    let c = compare(&a, &d, 1.0, 1000.0, false, false, ALIKE).unwrap();
     assert_eq!(c.missing, [What::Mass, What::Rate]);
     assert!(c.rows.iter().all(|r| r.what != What::Mass));
     // At rest there is no excursion to be a share of.
     let e = table(short, &|t| format!("{t},0,0,0,1,1"));
-    let c = compare(&e, &e, 1.0, 1000.0, false, false).unwrap();
+    let c = compare(&e, &e, 1.0, 1000.0, false, false, ALIKE).unwrap();
     assert!(c.rows.iter().all(|r| r.rms.is_finite()) && c.rows[0].still);
     // Damage, by kind.
     for (text, why) in [("t,x\n0,1\n1,2\n1,3\n", "back"), ("t,x\n0,1\n1,a\n", "not a number"), ("t,x\n0,1\n1\n", "columns"), ("t,x\n0,1\n1,2", "short")] {

@@ -15,6 +15,7 @@ use crate::abi::*;
 use crate::case::{Case, Side, Thermal};
 use crate::gpu::{Buf, Event, Gpu, Pinned};
 use crate::motion::Path6;
+use crate::tank::Tank;
 use crate::program::{walk, Arg, Graph, Kernel, Op};
 use crate::{fail, Error, Result};
 
@@ -23,6 +24,8 @@ const RING: usize = 64;
 /// Wall time a batch is aimed at, s.
 const BATCH_S: f64 = 0.2;
 const BLOCK: [u32; 3] = [32, 8, 1];
+/// Of the kernels over the wall's list.
+const LIST: [u32; 3] = [128, 1, 1];
 /// From this size down the V-cycle runs inside one kernel.
 const TAIL_CELLS: usize = 4096;
 
@@ -77,12 +80,16 @@ pub struct Solver {
     pub totals: Totals,
     parts: i32,
     batch: i32,
+    /// Closed cells the device has before the case's mesh, along each axis.
+    pad: [usize; 3],
     // Freed in this order: memory before the context's last holder.
     floats: Buf<f32>,
     _bytes: Buf<u8>,
     _doubles: Buf<f64>,
     _longs: Buf<i64>,
     _shorts: Buf<u16>,
+    _slots: Buf<i32>,
+    _walls: Buf<Wall>,
     awake: Buf<i32>,
     ctl: Buf<Ctl>,
     _ring: Buf<Row>,
@@ -135,6 +142,68 @@ fn levels(n: [usize; 3], w: [f64; 3], three: bool) -> Vec<Level> {
     }
 }
 
+/// `slot` of a cell with no wall near, as in cuda/common.h.
+const FAR: i32 = -3;
+
+/// The openings of a tank that is not its box, as the device has them.
+struct Shaped {
+    open: [Vec<f32>; 3],
+    cap: Vec<f32>,
+    slot: Vec<i32>,
+    walls: Vec<Wall>,
+    counted: f64,
+}
+
+impl Shaped {
+    fn new(case: &Case, t: &Tank, (low, high, n): ([f64; 3], [f64; 3], [usize; 3]), l: &Level, full: usize) -> Self {
+        let o = t.open(low, high, n, case.two_d(), true);
+        let at = |i: usize, j: usize, k: usize| i + l.s[1] as usize * j + l.s[2] as usize * k;
+        let wall: [bool; 6] = std::array::from_fn(|s| case.sides[s] == Side::Wall);
+        let mut s = Self { open: std::array::from_fn(|_| vec![0.0; full]), cap: vec![0.0; full], slot: vec![-2; full], walls: Vec::new(), counted: 0.0 };
+        let mut from = 0;
+        for k in 0..=n[2] {
+            for j in 0..=n[1] {
+                for i in 0..=n[0] {
+                    let (c, p) = (at(i, j, k), [i, j, k]);
+                    if k < n[2] || !case.two_d() {
+                        for d in 0..if case.two_d() { 2 } else { 3 } {
+                            // a side that is a wall is closed
+                            let shut = p[d] == 0 && wall[2 * d] || p[d] == n[d] && wall[2 * d + 1];
+                            s.open[d][c] = if shut { 0.0 } else { o.face[d][from] as f32 };
+                        }
+                        if o.capacity[from] > 0.0 {
+                            (s.cap[c], s.slot[c]) = (o.capacity[from] as f32, -1);
+                            s.counted += 1.0;
+                        }
+                    }
+                    from += 1;
+                }
+            }
+        }
+        for w in o.wall_cells(case.spacing(), wall) {
+            let id = at(w.at[0], w.at[1], w.at[2]);
+            s.slot[id] = s.walls.len() as i32;
+            s.walls.push(Wall { m: w.m.map(|v| v as f32), w: w.w as f32, area: w.area as f32, id: id as i32, layer: w.layer as i16, shut: w.shut as i16 });
+        }
+        // Whole cells with none but whole ones within three along each axis:
+        // the kernels read no share for them (FAR in cuda/common.h).
+        let mut near: Vec<bool> = s.slot.iter().map(|v| *v != -1).collect();
+        for d in 0..if case.two_d() { 2 } else { 3 } {
+            let from = near.clone();
+            for k in 0..n[2] {
+                for j in 0..n[1] {
+                    for i in 0..n[0] {
+                        let (c, p, step) = (at(i, j, k), [i, j, k][d], l.s[d] as usize);
+                        near[c] = p < 3 || p + 3 >= n[d] || (c - 3 * step..=c + 3 * step).step_by(step).any(|q| from[q]);
+                    }
+                }
+            }
+        }
+        s.slot.iter_mut().zip(near).filter(|(_, near)| !near).for_each(|(v, _)| *v = FAR);
+        s
+    }
+}
+
 /// The largest viscosity over density a face can meet, scanned over the
 /// fractions round it.
 fn worst_viscosity(rho: [f64; 2], mu: [f64; 2]) -> f64 {
@@ -155,8 +224,15 @@ fn worst_viscosity(rho: [f64; 2], mu: [f64; 2]) -> f64 {
 
 impl Solver {
     pub fn new(case: Case, o: Options) -> Result<Self> {
-        let gpu = Gpu::new()?;
-        let (h, n) = (case.spacing(), case.cells);
+        let gpu = Gpu::new(case.tank.is_some())?;
+        let h = case.spacing();
+        // Closed cells round every wall of a tank that is not its box: a side
+        // is then a wall like any other (THEORY.md 12.2).
+        let pads: [usize; 6] = std::array::from_fn(|s| if case.tank.is_some() && case.sides[s] == Side::Wall { 2 } else { 0 });
+        let pad: [usize; 3] = std::array::from_fn(|d| pads[2 * d]);
+        let n: [usize; 3] = std::array::from_fn(|d| pads[2 * d] + case.cells[d] + pads[2 * d + 1]);
+        let low: [f64; 3] = std::array::from_fn(|d| case.min[d] - pads[2 * d] as f64 * h[d]);
+        let high: [f64; 3] = std::array::from_fn(|d| case.max[d] + pads[2 * d + 1] as f64 * h[d]);
         let three = !case.two_d();
         let dims = if three { 3 } else { 2 };
         let hmin = h[..dims].iter().fold(f64::INFINITY, |m, v| m.min(*v));
@@ -205,6 +281,12 @@ impl Solver {
         if case.heat.is_some() {
             heat_fields = std::array::from_fn(|_| take(full));
         }
+        // A tank that is not its box (THEORY.md 12).
+        let shaped = case.tank.as_ref().map(|t| Shaped::new(&case, t, (low, high, n), &lev[0], full));
+        let mut tank_fields = [0u64; 8];
+        if let Some(t) = &shaped {
+            tank_fields = std::array::from_fn(|i| take(if i < 6 { full } else { 4 * t.walls.len() }));
+        }
         let floats = gpu.zeros::<f32>(used)?;
         let base = floats.at;
         for l in &mut lev {
@@ -222,7 +304,17 @@ impl Solver {
         }
         let bytes = gpu.zeros::<u8>(full)?;
         g.c = bytes.at;
-        let awake = gpu.zeros::<i32>(case.cells[0].div_ceil(32) * case.cells[1].div_ceil(8) * case.cells[2])?;
+        let awake = gpu.zeros::<i32>(n[0].div_ceil(32) * n[1].div_ceil(8) * n[2])?;
+        g.counted = n.iter().product::<usize>() as f64;
+        let slots = gpu.zeros::<i32>(if shaped.is_some() { full } else { 0 })?;
+        let walls = gpu.zeros::<Wall>(shaped.as_ref().map_or(0, |t| t.walls.len()))?;
+        if let Some(t) = &shaped {
+            let [a, b, c, d, e, f, p, q] = tank_fields.map(|p| p + base);
+            (g.open, g.cap, g.real, g.plane) = ([a, b, c], d, [e, f], [p, q]);
+            slots.write(&gpu, &t.slot)?;
+            walls.write(&gpu, &t.walls)?;
+            (g.slot, g.wall, g.walls, g.counted) = (slots.at, walls.at, t.walls.len() as i32, t.counted);
+        }
         let shorts = gpu.zeros::<u16>(if case.heat.is_some() { full } else { 0 })?;
 
         let grid = |n: [usize; 3]| [n[0].div_ceil(32) as u32, n[1].div_ceil(8) as u32, n[2] as u32];
@@ -240,7 +332,7 @@ impl Solver {
         // the sums a block, the history's eight or phase change's twelve, then
         // what is owed
         let owed_at = up(12 * parts as usize, 32);
-        let longs = gpu.zeros::<i64>(if case.heat.is_some() { owed_at + 2 * full } else { 6 * parts as usize })?;
+        let longs = gpu.zeros::<i64>(if case.heat.is_some() { owed_at + 2 * full } else { 9 * parts as usize })?;
         let ctl = gpu.zeros::<Ctl>(1)?;
         let ring = gpu.zeros::<Row>(RING)?;
         (g.part, g.ipart, g.ctl, g.ring) = (doubles.at, longs.at, ctl.at, ring.at);
@@ -264,7 +356,7 @@ impl Solver {
         (g.rho1, g.rho2) = (case.rho[0] as f32, case.rho[1] as f32);
         (g.mu1, g.mu2) = (case.mu[0] as f32, case.mu[1] as f32);
         g.grav = case.gravity;
-        let mid: [f64; 3] = std::array::from_fn(|d| 0.5 * (case.min[d] + case.max[d]));
+        let mid: [f64; 3] = std::array::from_fn(|d| 0.5 * (low[d] + high[d]));
         g.mid = mid;
         g.xmid = mid.map(|v| v as f32);
         if let Some(m) = &case.motion {
@@ -277,6 +369,8 @@ impl Solver {
         g.wave_h = (0.5 * o.max_co).min(1.0) * (hmin / std::f64::consts::PI).sqrt();
         let lap: f64 = h[..dims].iter().map(|v| 1.0 / (v * v)).sum();
         let nu = worst_viscosity(case.rho, case.mu);
+        // A cut cell holds half the mean opening of its faces at least.
+        let lap = if shaped.is_some() { 2.0 * lap } else { lap };
         g.visc_dt = if nu > 0.0 { 0.225 / (nu * lap) } else { 1e30 };
         g.sealed = i32::from(!g.side[..2 * dims].contains(&OPEN));
         if let Some(q) = &case.heat {
@@ -306,6 +400,19 @@ impl Solver {
             // at a temperature counts twice
             g.visc_dt = g.visc_dt.min(0.25 / (kd[0].max(kd[1]) * lap));
         }
+        if let (Some(t), Some(q)) = (&case.tank, &case.heat) {
+            for s in 0..6 {
+                if g.side[s] != OPEN {
+                    g.tbc[s] = 0;
+                }
+            }
+            (g.wbc, g.wval) = match t.wall {
+                Thermal::Held(t) => (1, [(t - q.t_sat) as f32; 2]),
+                Thermal::Flux(w) => (2, std::array::from_fn(|p| (w / (case.rho[p] * q.cp[p])) as f32)),
+                _ => (0, [0.0; 2]),
+            };
+        }
+        (g.pad, g.user) = (pad.map(|v| v as i32), case.cells.map(|v| v as i32));
         g.motion_dt = case.motion.as_ref().map_or(1e30, |m| m.step());
         g.dt_max = o.max_dt;
         (g.tol_rel, g.tol_abs) = (o.tol_rel, o.tol_abs);
@@ -340,7 +447,12 @@ impl Solver {
             grid([m[0] + 1, m[1] + 1, if three { m[2] + 1 } else { 1 }])
         };
 
-        let mut step = vec![k("stepBegin", one, one, &[])?, on("interfacePotential", &[])?, onf("predictor", &[])?, on("pressureSetup", &[])?, reduce(0)?];
+        let list = [(g.walls as u32).div_ceil(LIST[0]), 1, 1];
+        let mut step = vec![k("stepBegin", one, one, &[])?, on("interfacePotential", &[])?];
+        if shaped.is_some() {
+            step.push(k("cutWet", list, LIST, &[])?);
+        }
+        step.extend([onf("predictor", &[])?, on("pressureSetup", &[])?, reduce(0)?]);
         for v in 1..lev.len() {
             step.push(k("coarsen", lfaces(v), BLOCK, &[Arg::I(v as i32)])?);
             step.push(k("coarsenDiagonal", lgrid(v), BLOCK, &[Arg::I(v as i32)])?);
@@ -364,16 +476,25 @@ impl Solver {
         let mut pair = Vec::new();
         for (m, d) in order.iter().enumerate() {
             let (src, last) = (Arg::I(m as i32 % 2), Arg::I(i32::from(m + 1 == order.len())));
+            if shaped.is_some() {
+                pair.push(k("cutFlux", list, LIST, &[Arg::I(*d), src])?);
+            }
             pair.push(onf("liquidFlux", &[Arg::I(*d), src, Arg::I(i32::from(m % dims == 0))])?);
             pair.push(if case.heat.is_some() {
                 onf("transportHeat", &[Arg::I(*d), src, Arg::I(i32::from(m % dims == 0)), last])?
             } else {
                 onf("transport", &[Arg::I(*d), src, last])?
             });
+            if shaped.is_some() {
+                pair.push(k("continueSurface", list, LIST, &[Arg::I(1 - m as i32 % 2), Arg::I(0)])?);
+            }
         }
         pair.push(k("pairEnd", one, one, &[])?);
         let row = |initial: i32| k("stepEnd", one, BLOCK, &[Arg::I(parts), Arg::I(initial)]);
         step.push(Op::While(C_PAIR, pair));
+        if g.wbc != 0 {
+            step.push(k("wallHeat", list, LIST, &[])?);
+        }
         if case.heat.is_some() {
             for name in ["surfaceAge", "surfaceHeat", "exchangeHeat", "evaporate"] {
                 step.push(on(name, &[])?);
@@ -407,10 +528,16 @@ impl Solver {
         }
         let cells_all: usize = n.iter().product();
         let mut s = Self {
-            ops, first_row, graph, slots: [slot()?, slot()?], totals: Totals::default(), parts,
+            ops, first_row, graph, slots: [slot()?, slot()?], totals: Totals::default(), parts, pad,
             batch: if cells_all < 8_000_000 { 16 } else { 4 },
-            floats, _bytes: bytes, _doubles: doubles, _longs: longs, _shorts: shorts, awake, ctl, _ring: ring, gpu, g, case,
+            floats, _bytes: bytes, _doubles: doubles, _longs: longs, _shorts: shorts, _slots: slots, _walls: walls, awake, ctl, _ring: ring, gpu, g, case,
         };
+        if let Some(t) = &shaped {
+            for d in 0..3 {
+                s.put(s.g.open[d], &t.open[d])?;
+            }
+            s.put(s.g.cap, &t.cap)?;
+        }
         let a = s.case.fractions();
         s.set_fractions(&a)?;
         s.set_velocity(s.case.velocity)?;
@@ -423,7 +550,27 @@ impl Solver {
 
     /// Bytes on the device.
     pub fn memory(&self) -> usize {
-        self.floats.len * 4 + self._bytes.len + self._doubles.len * 8 + self._longs.len * 8 + self._shorts.len * 2
+        self.floats.len * 4 + self._bytes.len + self._doubles.len * 8 + self._longs.len * 8 + self._shorts.len * 2 + self._slots.len * 4 + self._walls.len * size_of::<Wall>()
+    }
+
+    /// Bytes of that which a tank that is not its box needs more than the box.
+    pub fn tank_memory(&self) -> usize {
+        if self.g.walls == 0 { 0 } else { 28 * self.padded() + self._walls.len * (size_of::<Wall>() + 32) }
+    }
+
+    /// The liquid in every cell, in cells, padded.
+    pub fn liquid(&self) -> Result<Vec<f64>> {
+        Ok(self.parts_of(0)?.into_iter().map(f64::from).collect())
+    }
+
+    /// What every cell holds of a phase, in cells, padded.
+    fn parts_of(&self, ph: usize) -> Result<Vec<f32>> {
+        let share = |a: f32| if ph == 0 { a } else { 1.0 - a };
+        if self.case.tank.is_none() {
+            return Ok(self.field(self.g.a[0])?.into_iter().map(share).collect());
+        }
+        let cap = self.field(self.g.cap)?;
+        Ok(self.field(self.g.real[0])?.into_iter().zip(cap).map(|(a, c)| share(a) * c).collect())
     }
 
     fn padded(&self) -> usize {
@@ -450,8 +597,8 @@ impl Solver {
     }
 
     pub fn index(&self, i: usize, j: usize, k: usize) -> usize {
-        let s = self.g.l[0].s;
-        i + s[1] as usize * j + s[2] as usize * k
+        let (s, p) = (self.g.l[0].s, self.pad);
+        i + p[0] + s[1] as usize * (j + p[1]) + s[2] as usize * (k + p[2])
     }
 
     /// Cell values, x fastest, from a padded field.
@@ -465,6 +612,17 @@ impl Solver {
             }
         }
         out
+    }
+
+    /// The centre of the case's box from that of the device's, m.
+    fn off_centre(&self, d: usize) -> f64 {
+        if self.case.tank.is_some() { 0.5 * (self.case.min[d] + self.case.max[d]) - self.g.mid[d] } else { 0.0 }
+    }
+
+    /// Cells of the device's mesh along each axis, as blocks.
+    pub fn blocks(&self) -> [u32; 3] {
+        let n = self.g.l[0].n.map(|v| v as u32);
+        [n[0].div_ceil(32), n[1].div_ceil(8), n[2]]
     }
 
     /// Sets the volume fractions (cells, x fastest) and the point the
@@ -493,9 +651,21 @@ impl Solver {
             }
         }
         let h = self.case.spacing();
-        self.g.xref = std::array::from_fn(|d| if count > 0 { (0.5 * sum[d] as f64 / count as f64 * h[d]) as f32 } else { 0.0 });
+        self.g.xref = std::array::from_fn(|d| if count > 0 { (0.5 * sum[d] as f64 / count as f64 * h[d] + self.off_centre(d)) as f32 } else { 0.0 });
         self.put(self.g.a[0], &v)?;
-        let volume = a.iter().map(|a| f64::from(*a)).sum::<f64>() * h.iter().product::<f64>();
+        let mut volume = a.iter().map(|a| f64::from(*a)).sum::<f64>();
+        if self.case.tank.is_some() {
+            // `a` is of whole cells; the device takes what the tank has of them.
+            for at in [self.g.a[1], self.g.real[0], self.g.real[1]] {
+                self.put(at, &v)?;
+            }
+            self.push_globals()?;
+            for round in 0..32 {
+                self.launch("continueSurface", [(self.g.walls as u32).div_ceil(LIST[0]), 1, 1], LIST, &[Arg::I(1 - round % 2), Arg::I(1)])?;
+            }
+            volume = self.liquid()?.iter().sum();
+        }
+        let volume = volume * h.iter().product::<f64>();
         (self.g.w1, self.g.still) = self.case.still(volume);
         self.push_globals()
     }
@@ -518,12 +688,11 @@ impl Solver {
             }
             self.put(self.g.th[0][ph], &v)?;
             self.put(self.g.th[1][ph], &v)?;
-            let a = self.field(self.g.a[0])?;
-            let part = |a: f32| f64::from(if ph == 0 { a } else { 1.0 - a });
+            let a = self.parts_of(ph)?;
             if ph == 0 {
                 c.volume0 = a.iter().map(|a| (f64::from(*a) * 16777216.0).round_ties_even()).sum::<f64>() / 16777216.0;
             }
-            c.content[ph] = a.iter().zip(&v).map(|(a, t)| part(*a) * f64::from(*t)).sum();
+            c.content[ph] = a.iter().zip(&v).map(|(a, t)| f64::from(*a) * f64::from(*t)).sum();
         }
         let age = self.case.heat.as_ref().map_or(0.0, |q| q.initial_age);
         self.put(self.g.tau[0], &vec![age as f32; self.padded()])?;
@@ -536,7 +705,7 @@ impl Solver {
             // get what an old layer has left them.
             let dt = std::mem::replace(&mut c.dt, 0.0);
             self.write_control(&c)?;
-            let grid = [n[0].div_ceil(32) as u32, n[1].div_ceil(8) as u32, n[2] as u32];
+            let grid = self.blocks();
             self.launch("surfaceAge", grid, [32, 8, 1], &[])?;
             for ph in 0..2 {
                 for name in ["layerStart", "layerStartEnd"] {
@@ -544,11 +713,11 @@ impl Solver {
                 }
             }
             c.dt = dt;
-            let a = self.field(self.g.a[0])?;
             for ph in 0..2 {
+                let a = self.parts_of(ph)?;
                 let v = self.field(self.g.th[0][ph])?;
                 self.put(self.g.th[1][ph], &v)?;
-                c.content[ph] = a.iter().zip(&v).map(|(a, t)| f64::from(if ph == 0 { *a } else { 1.0 - *a }) * f64::from(*t)).sum();
+                c.content[ph] = a.iter().zip(&v).map(|(a, t)| f64::from(*a) * f64::from(*t)).sum();
             }
         }
         c.due = c.content;
@@ -565,12 +734,13 @@ impl Solver {
     pub fn set_velocity(&mut self, u: [f64; 3]) -> Result<()> {
         let n = self.case.cells;
         for d in 0..if self.g.three == 1 { 3 } else { 2 } {
+            let open = if self.case.tank.is_some() { Some(self.field(self.g.open[d])?) } else { None };
             let mut v = vec![0.0f32; self.padded()];
             for k in 0..n[2] {
                 for j in 0..n[1] {
                     for i in 0..n[0] {
                         let at = [i, j, k][d];
-                        if at > 0 || self.g.side[2 * d] == OPEN {
+                        if (at > 0 || self.g.side[2 * d] == OPEN) && open.as_ref().is_none_or(|o| o[self.index(i, j, k)] > 0.0) {
                             v[self.index(i, j, k)] = u[d] as f32;
                         }
                     }
@@ -710,7 +880,7 @@ impl Solver {
         let n = self.case.cells;
         let cells: usize = n.iter().product();
         let out = self.gpu.zeros::<f32>(2 * cells)?;
-        self.launch("surfaceTest", [n[0].div_ceil(32) as u32, n[1].div_ceil(8) as u32, n[2] as u32], BLOCK, &[Arg::P(out.at)])?;
+        self.launch("surfaceTest", self.blocks(), BLOCK, &[Arg::P(out.at)])?;
         let v = out.read(&self.gpu)?;
         Ok((0..cells).map(|c| std::array::from_fn(|m| f64::from(v[c + m * cells]))).collect())
     }
