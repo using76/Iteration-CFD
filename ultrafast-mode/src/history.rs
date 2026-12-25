@@ -144,7 +144,15 @@ pub fn skin_header(case: &Case) -> String {
     }
     let plain = |n: &str| n.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect::<String>();
     let each: String = crate::wall::patches(case).0.iter().map(|p| format!(",wallHeat_{}", plain(&p.name))).collect();
-    format!(",wallHeat{each},wallTemperature,wallStored")
+    format!(",wallHeat{each},wallTemperature,wallStored{}", if boils(case) { ",wallBoiled" } else { "" })
+}
+fn boils(case: &Case) -> bool {
+    case.heat.as_ref().is_some_and(|q| q.boiling.is_some())
+}
+/// The liquid that boiled at the walls since the start, kg: a part of what
+/// evaporated (THEORY.md 17).
+pub fn boiled(case: &Case, r: &Row) -> Option<f64> {
+    boils(case).then(|| r.v[62] * case.spacing().iter().product::<f64>() * case.rho[0])
 }
 /// `None` for the temperature before the first step.
 pub fn skin_columns(case: &Case, r: &Row) -> Option<(Vec<f64>, Option<f64>, f64)> {
@@ -200,6 +208,9 @@ impl History {
             line.push_str(&format!(",{:e}", each.iter().sum::<f64>()));
             each.iter().for_each(|w| line.push_str(&format!(",{w:e}")));
             line.push_str(&format!(",{},{held:e}", t.map(|t| format!("{t:e}")).unwrap_or_default()));
+            if let Some(b) = boiled(case, r) {
+                line.push_str(&format!(",{b:e}"));
+            }
         }
         line.push('\n');
         self.0.write_all(line.as_bytes()).map_err(|e| Error(e.to_string()))

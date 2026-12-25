@@ -14,6 +14,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::boiling::Boiling;
 use crate::gas::{GasSpace, Law};
 use crate::motion::{JsonMotion, TankMotion};
 use crate::regex::Regex;
@@ -78,6 +79,8 @@ pub struct Heat {
     pub initial_age: f64,
     /// Does the breaking of the surface renew it (THEORY.md 9.4)?
     pub renewal: bool,
+    /// Boiling at the walls (THEORY.md 17).
+    pub boiling: Option<Boiling>,
     /// `initial.T`, where no region states another.
     pub start: f64,
     pub sides: [Thermal; 6],
@@ -295,6 +298,9 @@ impl<'a> Block<'a> {
 }
 
 const HEAT: &str = "ofgpu-ultrafast solves a temperature with vof.phaseChange's model InterfaceHeat alone, and this case has none; ofgpu-vof runs it";
+/// The same for a wall that ofgpu-vof does not know either.
+const WALL_HEAT: &str = "a wall that passes heat needs vof.phaseChange, model InterfaceHeat, and this case has none; ofgpu-vof does not know externalConvection, \
+    \"wall\", \"layer\" or vof.tank either";
 const MARANGONI: &str = "ofgpu-ultrafast has no surface tension; ofgpu-vof runs it";
 const TURB: &str = "ofgpu-ultrafast has no turbulence model; ofgpu-vof runs it";
 
@@ -440,7 +446,7 @@ impl Case {
 
         let heat = match change {
             None => None,
-            Some((t_sat, latent, initial_age, renewal)) => {
+            Some((t_sat, latent, initial_age, renewal, bulk)) => {
                 if rho[0] < rho[1] {
                     return fail("vof.phaseChange (model InterfaceHeat): phase 1 is the liquid and the denser one");
                 }
@@ -474,13 +480,28 @@ impl Case {
                         silent.join(", ")
                     ));
                 }
-                Some(Heat { cp, kappa, t_sat, latent, initial_age, renewal, start, sides: walls })
+                let boiling = match (bulk, fluid.as_ref()) {
+                    (None, _) => None,
+                    (_, None) => return fail("vof.phaseChange.boiling: \"poolBoiling\" needs the fluid's name, vof.fluid and vof.pressure: its curve takes the surface tension, the saturation at every pressure and the vapour at the film's temperature"),
+                    _ if gravity == [0.0; 3] => return fail("vof.phaseChange.boiling: \"poolBoiling\" is the boiling of a pool, which gravity keeps on its wall; physics.gravity is 0"),
+                    (Some(b), Some(n)) => Some(Boiling::of(n.fluid, n.pressure, b)?),
+                };
+                Some(Heat { cp, kappa, t_sat, latent, initial_age, renewal, boiling, start, sides: walls })
             }
         };
 
         let mut heat = heat;
         let gas = read_gas(&vof, &sides, fluid.as_ref(), rho[1], &mut heat, &mut notes)?;
         let tank = read_tank(&vof, (min, max, cells), sides[4] == Side::Empty, hot, &mut notes)?;
+        if heat.as_ref().is_some_and(|q| q.boiling.is_some()) {
+            let warm = match &tank {
+                Some(t) => t.wall != Thermal::Insulated,
+                None => heat.iter().flat_map(|q| q.sides).zip(sides).any(|(t, s)| s == Side::Wall && t != Thermal::Insulated),
+            };
+            if !warm {
+                return fail("vof.phaseChange.boiling: \"poolBoiling\" is at walls that pass heat, and the case has none; state their T");
+            }
+        }
         let run = top.block("run")?;
         let end_time: f64 = run.need("endTime")?;
         if !(end_time.is_finite() && end_time > 0.0) {
@@ -644,8 +665,12 @@ impl Case {
     }
 }
 
-/// `TSat`, the latent heat, the layer's age at the start, and the renewal if stated.
-type Change = (f64, f64, f64, Option<bool>);
+/// `TSat`, the latent heat, the layer's age at the start, the renewal if stated,
+/// and with boiling how far the liquid may be above saturation, K.
+type Change = (f64, f64, f64, Option<bool>, Option<f64>);
+/// `vof.phaseChange.bulkSuperheat` where it is not stated, K. A limit of what the
+/// model is for, not a property of a liquid.
+const BULK: f64 = 2.0;
 
 /// `vof.phaseChange` as `ofgpu-vof` spells it: saturation temperature, latent
 /// heat, and the layer's age at the start.
@@ -666,7 +691,7 @@ fn read_change(vof: &Block) -> Result<Option<Change>> {
     }
     let unread = "kinetics none does not read it";
     b.only(
-        &["model", "TSat", "latentHeat", "kinetics", "layer", "initialAge", "renewal", "strain"],
+        &["model", "TSat", "latentHeat", "kinetics", "layer", "initialAge", "renewal", "strain", "boiling", "bulkSuperheat"],
         &[("sigma", unread), ("molarMass", unread), ("pRef", unread)],
     )?;
     if let Some(l) = b.get::<String>("layer")?.filter(|l| l != "age") {
@@ -688,7 +713,19 @@ fn read_change(vof: &Block) -> Result<Option<Change>> {
         Some("none") => Some(false),
         Some(r) => return fail(format!("vof.phaseChange.renewal: \"{r}\"; ofgpu-ultrafast knows \"breaking\" and \"none\"")),
     };
-    Ok(Some((b.above_zero("TSat")?, b.above_zero("latentHeat")?, age, renewal)))
+    let boils = match b.get::<String>("boiling")?.as_deref() {
+        None | Some("none") => false,
+        Some("poolBoiling") => true,
+        Some(k) => return fail(format!("vof.phaseChange.boiling: \"{k}\"; ofgpu-ultrafast knows \"poolBoiling\" and \"none\"")),
+    };
+    let bulk = if !b.map.contains_key("bulkSuperheat") {
+        boils.then_some(BULK)
+    } else if boils {
+        Some(b.above_zero("bulkSuperheat")?)
+    } else {
+        return fail("vof.phaseChange.bulkSuperheat: belongs to \"boiling\": \"poolBoiling\", which the case does not state");
+    };
+    Ok(Some((b.above_zero("TSat")?, b.above_zero("latentHeat")?, age, renewal, bulk)))
 }
 
 /// `vof.gasSpace`: the tank is closed and its gas has a pressure of its own.
@@ -773,7 +810,10 @@ fn read_tank(vof: &Block, (min, max, cells): ([f64; 3], [f64; 3], [usize; 3]), t
         "cylinder" => &["shape", "axis", "centre", "radius", "length", "heads", "baffles", "T"],
         _ => return fail(format!("vof.tank.shape: \"{kind}\"; ofgpu-ultrafast knows \"cylinder\", \"sphere\" and \"box\"")),
     };
-    b.only(keys, &[("T", HEAT)])?;
+    if !hot && b.map.contains_key("T") {
+        return fail(format!("{}: {WALL_HEAT}", b.key("T")));
+    }
+    b.only(keys, &[])?;
     let shape = match kind.as_str() {
         "box" => Shape::Box { half: std::array::from_fn(|d| 0.5 * (max[d] - min[d])) },
         "sphere" if two_d => return fail("vof.tank: a sphere is not a 2-D tank; a \"cylinder\" along z is"),
@@ -960,7 +1000,11 @@ fn read_sides(top: &Block, mesh: &Block, start: Option<f64>) -> Result<Sides> {
         let r = Block { at, map: r.map };
         let kind: String = r.need("kind")?;
         let read = ["match", "kind", "p", "T"];
-        r.only(&read[..if start.is_some() { 4 } else { 3 }], &[("T", HEAT), ("U", "a wall stands still in the tank's frame, and an open side lets the gas in as the pressure asks; no velocity is prescribed")])?;
+        // What `T` states that ofgpu-vof cannot read either.
+        let own = r.map.get("T").and_then(Value::as_object).is_some_and(|t| {
+            t.contains_key("wall") || t.contains_key("layer") || t.get("type").and_then(Value::as_str) == Some("externalConvection")
+        });
+        r.only(&read[..if start.is_some() { 4 } else { 3 }], &[("T", if own { WALL_HEAT } else { HEAT }), ("U", "a wall stands still in the tank's frame, and an open side lets the gas in as the pressure asks; no velocity is prescribed")])?;
         sides[s] = match kind.as_str() {
             "wall" => Side::Wall,
             "empty" => Side::Empty,

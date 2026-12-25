@@ -83,6 +83,8 @@ pub struct Solver {
     graph: Option<Graph>,
     slots: [Slot; 2],
     pub totals: Totals,
+    /// Parts of the tank that no opening joins.
+    pub rooms: usize,
     parts: i32,
     batch: i32,
     /// Closed cells the device has before the case's mesh, along each axis.
@@ -99,6 +101,8 @@ pub struct Solver {
     skins: Buf<Skin>,
     _skin_cells: Buf<i32>,
     _gains: Buf<i64>,
+    _boil: Buf<f32>,
+    _steam: Buf<Steam>,
     awake: Buf<i32>,
     ctl: Buf<Ctl>,
     _ring: Buf<Row>,
@@ -170,6 +174,31 @@ struct Shaped {
 }
 
 impl Shaped {
+    /// How many parts of the tank no opening joins, with liquid in them or not.
+    fn rooms(&self, l: &Level) -> usize {
+        let mut seen: Vec<bool> = self.cap.iter().map(|c| *c <= 0.0).collect();
+        let (mut rooms, mut next) = (0, Vec::new());
+        for from in 0..seen.len() {
+            if std::mem::replace(&mut seen[from], true) {
+                continue;
+            }
+            rooms += 1;
+            next.push(from);
+            while let Some(c) = next.pop() {
+                for d in 0..3 {
+                    let s = l.s[d] as usize;
+                    // through the low face of the cell, and of the one after it
+                    for (face, to) in [(c, c.wrapping_sub(s)), (c + s, c + s)] {
+                        if to < seen.len() && self.open[d][face] > 0.0 && !std::mem::replace(&mut seen[to], true) {
+                            next.push(to);
+                        }
+                    }
+                }
+            }
+        }
+        rooms
+    }
+
     fn new(case: &Case, t: &Tank, (low, high, n): ([f64; 3], [f64; 3], [usize; 3]), l: &Level, full: usize) -> Self {
         let o = t.open(low, high, n, case.two_d(), true);
         let at = |i: usize, j: usize, k: usize| i + l.s[1] as usize * j + l.s[2] as usize * k;
@@ -388,6 +417,13 @@ impl Solver {
         }
         // A tank that is not its box (THEORY.md 12).
         let shaped = case.tank.as_ref().map(|t| Shaped::new(&case, t, (low, high, n), &lev[0], full));
+        let rooms = shaped.as_ref().map_or(1, |t| t.rooms(&lev[0]));
+        if case.gas.is_some() && rooms > 1 {
+            return fail(format!(
+                "vof.tank.baffles: part the closed tank into {rooms} rooms that share no opening, and vof.gasSpace is one gas at one pressure; \
+                 a hole in the plate, of a cell or more, joins them"
+            ));
+        }
         let space = shaped.as_ref().map_or(n.iter().product::<usize>() as f64, |t| t.cap.iter().map(|v| f64::from(*v)).sum());
         if let Some(rho) = gas_density(&case, shaped.as_ref(), &lev[0], pad)? {
             case.rho[1] = rho; // what the flow and the heat reckon with from here on
@@ -444,6 +480,7 @@ impl Solver {
         let skin_list = gpu.zeros::<Skin>(skins.len())?;
         let skin_cells = gpu.zeros::<i32>(beside.len())?;
         let gains = gpu.zeros::<i64>(if skins_on { 2 * full } else { 0 })?;
+        let (mut boil, mut steam) = (gpu.zeros::<f32>(0)?, gpu.zeros::<Steam>(0)?);
         if skins_on {
             skin_list.write(&gpu, &skins)?;
             skin_cells.write(&gpu, &beside)?;
@@ -454,6 +491,14 @@ impl Solver {
             (g.mode_rate, g.mode_share) = (m.rate.map(|v| v as f32), m.share.map(|v| v as f32));
             (g.mode_far, g.modes_rest) = (m.far.map(|v| v as f32), m.rest as f32);
             (g.kappa, g.cell_volume) = (q.kappa.map(|v| v as f32), h.iter().product::<f64>() as f32);
+            if let Some(b) = &q.boiling {
+                let nodes = b.nodes();
+                (boil, steam) = (gpu.zeros::<f32>(nodes.len())?, gpu.zeros::<Steam>(skins.len())?);
+                boil.write(&gpu, &nodes)?;
+                (g.boil, g.steam) = (boil.at, steam.at);
+                (g.boil_p0, g.boil_dp, g.boil_x0, g.boil_dx) = (b.p0 as f32, b.dp as f32, b.x0 as f32, b.dx as f32);
+                (g.p_gas, g.bulk) = (b.pressure as f32, b.bulk as f32);
+            }
         }
         let shorts = gpu.zeros::<u16>(if case.heat.is_some() { full } else { 0 })?;
 
@@ -682,14 +727,20 @@ impl Solver {
             step.push(k("wallHeat", list, LIST, &[])?);
         }
         if g.skins > 0 {
-            step.push(k("skinHeat", [(g.skins as u32).div_ceil(256), 1, 1], BLOCK, &[])?);
+            step.push(k(if g.boil == 0 { "skinHeat" } else { "skinBoil" }, [(g.skins as u32).div_ceil(256), 1, 1], BLOCK, &[])?);
             step.push(k("skinGive", over(g.skin_cells), LIST, &[])?);
         }
         if case.heat.is_some() {
             for name in ["surfaceAge", "surfaceHeat", "exchangeHeat", "evaporate"] {
                 step.push(on(name, &[])?);
+                if name == "surfaceAge" && g.boil != 0 {
+                    step.push(k("steamRises", over(g.skins), LIST, &[])?);
+                }
             }
             step.push(k("heatEnd", one, BLOCK, &[Arg::I(parts)])?);
+            if g.boil != 0 {
+                step.push(on("bulkHeat", &[])?);
+            }
         }
         step.extend([on("tankSums", &[])?, row(0)?]);
         let ops = vec![k("batchBegin", one, one, &[])?, Op::While(C_STEP, step)];
@@ -718,9 +769,9 @@ impl Solver {
         }
         let cells_all: usize = n.iter().product();
         let mut s = Self {
-            ops, first_row, graph, slots: [slot()?, slot()?], totals: Totals::default(), parts, pad,
+            ops, first_row, graph, slots: [slot()?, slot()?], totals: Totals::default(), rooms, parts, pad,
             batch: if cells_all < 8_000_000 { 16 } else { 4 },
-            floats, _bytes: bytes, _doubles: doubles, _longs: longs, _shorts: shorts, _slots: slots, _walls: walls, _near: near, skins: skin_list, _skin_cells: skin_cells, _gains: gains, awake, ctl, _ring: ring, gpu, g, case,
+            floats, _bytes: bytes, _doubles: doubles, _longs: longs, _shorts: shorts, _slots: slots, _walls: walls, _near: near, skins: skin_list, _skin_cells: skin_cells, _gains: gains, _boil: boil, _steam: steam, awake, ctl, _ring: ring, gpu, g, case,
         };
         if let Some(t) = &shaped {
             for d in 0..3 {
@@ -734,8 +785,46 @@ impl Solver {
         if s.case.heat.is_some() {
             let th = s.case.superheats();
             s.set_superheats([&th[0], &th[1]])?;
+            s.may_boil(&th[0])?;
         }
         Ok(s)
+    }
+
+    /// Boiling has the vapour go to a gas, and the liquid near saturation at its
+    /// depth (THEORY.md 17.5).
+    fn may_boil(&self, warm: &[f32]) -> Result<()> {
+        let Some(b) = self.case.heat.as_ref().and_then(|q| q.boiling.as_ref()) else { return Ok(()) };
+        let (a, h, n) = (self.packed(&self.parts_of(0)?), self.case.spacing(), self.case.cells);
+        let gas: f64 = self.packed(&self.parts_of(1)?).iter().map(|v| f64::from(*v)).sum();
+        if gas < 1.0 {
+            return fail("vof.phaseChange.boiling: the tank is full; there is no gas for the vapour to go to");
+        }
+        let g = self.case.gravity.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let up = |c: usize| -> f64 {
+            let at = [c % n[0], c / n[0] % n[1], c / n[0] / n[1]];
+            (0..3).map(|d| -self.case.gravity[d] / g * (self.case.min[d] + (at[d] as f64 + 0.5) * h[d])).sum()
+        };
+        let wet = |c: &usize| a[*c] > 0.5;
+        let top = (0..a.len()).filter(wet).map(up).fold(f64::NEG_INFINITY, f64::max);
+        let most = (0..a.len()).filter(wet).map(|c| (f64::from(warm[c]) - b.t_sat(b.pressure + self.case.rho[0] * g * (top - up(c))), top - up(c))).fold((0.0, 0.0), |m, v| if v.0 > m.0 { v } else { m });
+        if most.0 > b.bulk + 1e-3 {
+            return fail(format!(
+                "initial.T: {:.3} m below the surface there is liquid {:.3} K above saturation at its depth, more than vof.phaseChange.bulkSuperheat ({} K): \
+                 it would boil by itself, which is not solved",
+                most.1, most.0, b.bulk
+            ));
+        }
+        Ok(())
+    }
+
+    /// The curve of boiling as the device has it, for gates: of every superheat,
+    /// pressure and gravity the flux, W/m2, T_sat less that of the start, and the
+    /// superheats of the peak and of the least film boiling.
+    pub fn curve(&self, at: &[[f32; 3]]) -> Result<Vec<f32>> {
+        let (input, out) = (self.gpu.zeros::<f32>(3 * at.len())?, self.gpu.zeros::<f32>(4 * at.len())?);
+        input.write(&self.gpu, at.as_flattened())?;
+        self.launch("boilTest", [at.len().div_ceil(256) as u32, 1, 1], [256, 1, 1], &[Arg::P(input.at), Arg::P(out.at), Arg::I(at.len() as i32)])?;
+        out.read(&self.gpu)
     }
 
     /// Bytes on the device.
@@ -745,7 +834,7 @@ impl Solver {
 
     /// Bytes of that which walls with a history need.
     pub fn skin_memory(&self) -> usize {
-        self.skins.len * size_of::<Skin>() + self._skin_cells.len * 4 + self._gains.len * 8
+        self.skins.len * size_of::<Skin>() + self._skin_cells.len * 4 + self._gains.len * 8 + self._boil.len * 4 + self._steam.len * size_of::<Steam>()
     }
 
     /// The walls with a history, as they are now.

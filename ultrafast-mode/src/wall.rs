@@ -58,10 +58,10 @@ pub struct Patch {
     pub start: f32,
 }
 
-/// Does any wall of the case have a history? All its walls through which heat
+/// Does any wall of the case have a history, or may boil? All its walls through which heat
 /// passes are then solved with theirs, so that the heat of each is known.
 pub fn with_history(case: &Case) -> bool {
-    walls(case).iter().any(|w| matches!(w.1, Thermal::Behind(_)))
+    case.heat.as_ref().is_some_and(|q| q.boiling.is_some()) || walls(case).iter().any(|w| matches!(w.1, Thermal::Behind(_)))
 }
 
 fn walls(case: &Case) -> Vec<(String, Thermal)> {

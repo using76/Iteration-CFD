@@ -409,6 +409,13 @@ The Courant number is that of the step before, so a sudden jet can pass maxCo
 for one step; the number of substeps comes from the velocity itself and keeps
 the bound of 3.1 always.
 
+The last two steps before a stop share what is left, so neither is much shorter than the ones before. A
+write (`-write`) that falls less than a step before the end is the end's. Before that, `-write 0.333333` to 10 s
+left a step of 1e-5 s, and `liquidMassRate` came out as 0.55 kg/s where its neighbours had 0.035. The layer law is
+not the cause: the heat over the latent heat was 0.035 kg/s in that step too. The rate is what left
+the liquid's volume, which is that and the change of what is owed. The latter was 5e-6 kg of 310 kg, below what an
+f32 fraction resolves, over 1e-5 s: rounding is the same in every step, whatever its length.
+
 ### 6.3 Default
 
 `maxCo 2`. V1, V2 and V3 pass at 2 and at 0.5, and V3 passes at 3 and 4 as well,
@@ -1311,6 +1318,32 @@ tenth 182 to 233, the hundredth 100; in the box the largest is 130. By the sum o
 steps where it needed 90 and 93. The shares take 45 to 65 bytes a cell of the box more. A box
 without `vof.tank` costs what it did, and ten such cases gave the same bytes as before.
 
+### 12.6 Rooms
+
+A plate from wall to wall without a hole parts the tank. The rooms are found at set-up, by a fill through the open
+faces, whether they hold gas or liquid. Everything that sums over the tank then sums over all of them: the one level
+that is taken off the pressure (5.5), and in a closed tank the one pressure of the gas and the balance of the volume
+it makes (14.2). The pressure has a constant of its own in each room, and the volumes balance in none.
+
+**A closed tank (`vof.gasSpace`) of more than one room is refused.** A lying cylinder with a plate along it came to
+3.5e11 Pa after 0.6 s on 30 x 20 x 20 cells, and ran through on 45 x 30 x 30.
+
+**A tank whose pressure is held runs, with a warning: it is right only by luck.** Without a source each room's volume
+does balance; the level does not. `tests/rooms.rs`, a box swayed for 8 s, each room against itself alone:
+
+| rooms | steps short of the tolerance, together / alone | liquid of a room | centre, over its way | the same for a step a tenth shorter |
+|---|---|---|---|---|
+| two halves, half full | 0 / 0 | 3.0e-7 | 0.2 % | 0.7 % |
+| a third and two thirds | **48** / 0 | **1.2e-4** | **9.0 %** | 7.6 % |
+| two halves, nearly full | 0 / 0 | 8.2e-6 | **21 %** | 13 % |
+| bar | 0 | 1e-5 | 5 % | - |
+
+The bold ones are missed. The last column is how far a room alone gets from itself, so the centres
+say little by themselves; the steps and the liquid do.
+
+R2: 60 boxes, spheres and cylinders with plates and holes at random; the rooms are those of a count worked out in the
+test, and the refusal comes exactly when there is more than one (28 and 32).
+
 ## 13. Fluids by name
 
 ### 13.1 What the name gives
@@ -1673,7 +1706,8 @@ a wall and 16 a cell of the mesh; at 96 x 64 x 64 36 bytes a cell of the mesh in
 - With a small `h` that does not matter under liquid: after an hour the resting layer still passes
   4.6 W/(m2 K), against an `h` of 0.05. In the gas it passes 0.057, no more than such an `h` itself, so there the
   heat of a dry wall is too small as well.
-- **No boiling.** Liquid nitrogen or hydrogen on a wall some kelvin above saturation boils and takes far more.
+- **No boiling unless it is asked for** (17). Liquid nitrogen or hydrogen on a wall some kelvin above saturation
+  boils and takes far more.
 - One temperature through the wall: no foam with a history of its own, no conduction along the wall from its
   dry to its wet part.
 
@@ -1724,3 +1758,158 @@ The round wall's reference is the heat equation's own expansion short of the axi
 `q = k dT (1/sqrt(pi a t) - 1/(2 R))`. Its misses come where the layer is as thick as a third of a cell and
 more, and the cut cells have to conduct it on; the likely cause is their conduction, of first order (12.3). It
 was not tested apart.
+
+## 17. Boiling at the walls
+
+`vof.phaseChange.boiling` `"poolBoiling"`; `"none"` is the default and launches nothing. It needs `vof.fluid` by its
+name, gravity, some gas, and a wall that passes heat. Every such wall is then one with a history (16).
+
+### 17.1 The curve
+
+The flux of a wall whose temperature is `x` above saturation at its depth. From E. G. Brentari, P. J.
+Giarratano and R. V. Smith, *Boiling Heat Transfer for Oxygen, Nitrogen, Hydrogen, and Helium*, NBS Technical
+Note 317 (1965), pp. 16 to 19, who chose these from several against the measurements of the cryogens:
+
+- nucleate, their 2.1 (Kutateladze), which comes to `q = A x^2.5`. `A` is taken at 9.80 m/s2 always: they find its
+  changes with gravity small;
+- critical, their 2.2 (Kutateladze): `0.16 lambda rho_v^(1/2) (sigma g (rho_l - rho_v))^(1/4)`;
+- film, their 2.3 and 2.4 (Breen and Westwater) for a wall large against the bubbles, the vapour's properties at
+  the film's mean temperature, no radiation;
+- the least flux of film boiling, `0.09 lambda rho_v (sigma g (rho_l - rho_v)/(rho_l + rho_v)^2)^(1/4)`: Berenson's,
+  as J. H. Lienhard and V. K. Dhir give it, J. Heat Transfer 102 (1980) 457, equation 3;
+- between the critical and the least flux a straight line in `ln q` against `ln x`, after Berenson. **Only the abstract of
+  his report was read** (MIT Heat Transfer Laboratory Technical Report 17, 1960), which says so.
+
+Rohsenow (1952), Cooper (1984), Zuber (1959), Berenson's paper and the originals of Kutateladze and of Breen and
+Westwater could not be opened. What is theirs here is as the two sources above print it.
+
+**The least flux was a choice.** The Technical Note's own equation 2.6 has 0.16 and the vapour's density at the
+film's temperature. Both were worked out and set beside the lines the Note draws before one was taken:
+
+| least flux and its superheat, 1 atm | nitrogen | parahydrogen |
+|---|---|---|
+| drawn in the Note's figures 2.2 and 2.3 (read off, some 5 %) | 7.3 kW/m2 at 44 K | 6.8 kW/m2 at 23.5 K |
+| 0.09, saturated vapour: used here | 8.4 kW/m2 at 68 K | 6.8 kW/m2 at 35 K |
+| 0.16, vapour at the film's temperature: 2.6 as printed | 9.6 kW/m2 at 79 K | 6.2 kW/m2 at 32 K |
+| 0.09, vapour at the film's temperature | 6.2 kW/m2 at 48 K | 4.2 kW/m2 at 21 K |
+
+None meets the figures in all. The second is the one whose source defines both its constant and its densities. So
+**the superheat at which a film collapses is uncertain by half**, and it is higher here than the Note draws it.
+
+A later source puts much of that spread down to the wall's metal. F. Ahmad et al., Int. J. Heat Mass Transfer 263
+(2026) 128625, equation 16 and figures 11 and 12, fit it to measurements of cryogens (the factor of the metal is read
+off figure 12):
+
+| superheat of the least flux, 1 atm | copper | aluminium | stainless steel | here |
+|---|---|---|---|---|
+| nitrogen, their fit | 35 K | 50 K | 71 K | 68 K |
+| nitrogen, measured points of their figure 11 | 20 to 53 K, metals together | | | |
+| parahydrogen, their fit | 13 K | 23 K | 31 K | 35 K |
+
+So the curve here is that of a wall of stainless steel. On aluminium or copper the film lasts longer as the wall
+cools, and a wall between the two superheats gives less heat than here. Their equation 21 gives 7.9 kW/m2 for the
+least flux of nitrogen on a large copper wall, against 8.4 here.
+
+The rest against the same figures, 1 atm:
+
+| | nitrogen | parahydrogen |
+|---|---|---|
+| critical flux, W/m2 | 1.98e5 (figure 2.0e5; the usual range is given as 1.6e5 to 2.0e5) | 8.84e4 (8.8e4) |
+| critical fluxes measured, marked there | 2.2, 2.0, 1.55, 1.25, 0.83e5 | 9.8, 5.0e4 |
+| nucleate line | 11 % low | 24 % low |
+| film at 100 K | **26 % low** | **31 % low** |
+| film at 300 K | **23 % low** | 4 % high |
+
+The film's line was worked out here and again by hand, for hydrogen at 30 K from round values of its properties:
+5 % apart. The Note's line is
+for a heater of 1 cm, whose own term adds 8 and 13 %; the rest was not explained. The Note itself calls the
+curves perhaps good enough for many design studies. Measurements lie a factor of two or three apart, more in
+nucleate boiling, where the surface's roughness alone can change `h` fourfold.
+
+The device reads tables (`src/boiling.rs`): 65 nodes over `ln p` with cubics between, 64 over `ln x` for the film.
+
+### 17.2 With the wall's history
+
+Saturation at the wall is that at `p + rho g d`: `p` the gas's, `g` the effective gravity of the moment, `d` the liquid
+above, found on the way of 17.3.
+
+- **Up to the critical superheat** the liquid touches the wall and takes the larger of what its layer conducts (16.1) and
+  the curve, and no more than the critical flux. The two are not added: a bubble takes its heat out of the
+  layer.
+- **Beyond it** the curve alone: in transition and film boiling vapour lies between.
+
+If at no time of the step the curve was the larger, the step is that of 16, to the bit.
+
+The wall's temperature goes through the step by exponential steps, each exact for a straight line, in which the
+superheat moves by 3 % at most; so a small `rhoCpDelta` on the steep branch is stable, and a wall goes from
+film to nucleate boiling within one step of the flow if it has to. A wall without heat of its own goes to
+its balance on the branch it is on.
+
+What the liquid takes is one number, out of the wall's own heat and what comes from outside. It first brings
+the cells of the slab to saturation at their depth; the rest is vapour. So nothing is counted twice, and the modes
+get none of it:
+
+- while liquid touches, they go on as if conduction alone ran, and the next step fits them to the cells
+  (16.2). When boiling ends the layer has the age since the wall was wetted, though bubbles have stirred it: too
+  little heat then, for a time;
+- under a film they are 0, no layer at all. Liquid that comes back to the wall starts anew.
+
+### 17.3 Where the vapour goes
+
+From the wall's cell a march goes up against the effective gravity, cell by cell, and slides along what is in its
+way, to the last cell of liquid under the gas. There the liquid is taken off, and the gas gets the vapour, in
+the same step. Bubbles cross a tank in a second or so and a step is some 10 ms, so **the vapour comes that much too
+early**, does not stir the liquid on its way, and does not condense in liquid that is colder.
+
+Under a roof with no gas above, the march ends at the highest cell it can reach, and the vapour makes a pocket there.
+None is lost. A tank with no gas at all is refused at the start.
+
+Mass and heat are carried as whole numbers (2^-50 cell). The vapour counts in `evaporatedMass` and in `borPerDay`;
+`wallBoiled` is its part.
+
+### 17.4 Limits
+
+- One curve for every wall: the Note finds the measurements on orientation at odds, with far less heat from a wall
+  that faces down. Here a roof under liquid boils like a floor.
+- Saturated liquid at rest: no effect of colder liquid or of the flow on the critical flux and the film.
+- The curve below a hundredth of 9.80 m/s2 stays that at a hundredth.
+- **In liquid colder than saturation the amount that boils depends on the cells**: the heat first brings the cells at the
+  wall to saturation (17.2), and larger cells hold more cold liquid. A closed tank whose pressure rises has such
+  liquid. Nitrogen in a box of 1.2 x 0.8 x 0.8 m, rolling 6 degrees for 5 s, its walls at 120 K at the start: 403,
+  511 and 592 g on 24, 48 and 96 cells, the pressure up by 0.33, 0.41 and 0.46 bar, while the heat from the walls is
+  the same to 2 %. With the pressure held by a vent it is 1891 and 1877 g on 24 and 48 cells.
+- Measured for oxygen, nitrogen, hydrogen and helium. For methane and carbon dioxide it is the same formulas and
+  no comparison.
+
+### 17.5 Liquid hotter than saturation
+
+Liquid above saturation at its depth boils by itself from some superheat on; that is not solved.
+`vof.phaseChange.bulkSuperheat` (2 K) is how far this may go: **a limit of use, not a property of a liquid**. More
+is refused at the start. In a run it is told once, at the first step in which it is found; the depth is then that
+below the mean height of the surface of the step before.
+
+### 17.6 Measured
+
+`tests/boiling.rs`, and `b3` of `tests/closed.rs`.
+
+| gate | bar | largest |
+|---|---|---|
+| W4, the device's curve against the formulas worked out in the test: 5 superheats, 101325 and 150000 Pa, 3 to 20 m/s2, nitrogen and hydrogen | 1 % | 0.97 % (hydrogen, 1.5e5 Pa); at the start's pressure 0.06 % |
+| W4, against the Note's figures | 10 to 25 % | six of twelve **missed**, 17.1 |
+| B2, wall that cools from 30, 60 and 100 K above through the branches, 300 to 20000 J/(m2 K): T against the curve integrated in the test, over the start's superheat | 1 % | 0.20 % |
+| B3, sealed tank rolling 4 degrees, 6 s, walls that start in nucleate or film boiling (nitrogen, hydrogen; box, cylinder): energy | 1 % | 0.13 % |
+| B3, its mass at the end, over the gas's | 1e-6 | **1.1e-6 to 7.6e-6, missed** |
+| the same tank without boiling | 1e-6 | **7.3e-6, missed** |
+| B4, open tank: the walls' heat against the vapour's and what the phases hold | 1 % | 0.0003 % |
+| B4, liquid under a roof, 5.8 kg over 3.7 g of gas: mass at the end, over the gas's | 1e-6 | **6.2e-6, missed**; 7.8e-6 without boiling |
+| B5, superheat of the liquid at its depth | 5 mK | 1 mK |
+| the graph against the kernels one by one | every bit | met |
+| 19 cases without the key against the version before | every byte | met |
+
+The misses of mass are the liquid's f32 rounding (14.2), which weighs on a gas a hundred to a thousand times
+lighter: 4e-8 of what is in the tank at most.
+
+Speed, 393 thousand cells, another program on the card throughout: without the key within 1.2 % of the version
+before, both ways. With it, in a hydrogen tank whose walls start 2.8 K above, a step takes 31 % longer. The burst of
+vapour needs up to 24 substeps of the transport in place of 4; with walls near saturation the two
+could not be told apart.

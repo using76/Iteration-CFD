@@ -269,12 +269,35 @@ impl Report {
             ["난류 모형이 없습니다. 셀보다 작은 소용돌이는 흐름에도 열에도 없습니다.", "No turbulence model: eddies below the cell are in neither the flow nor the heat."]
         });
         if self.case.heat.is_some() {
+            v.extend(if self.case.gas.is_some() {
+                [
+                    ["기체 공간의 압력과 밀도는 어디서나 같습니다. 기체의 층은 온도에만 있습니다.", "One pressure and one density for the whole gas space; only its temperature varies."],
+                    ["표면은 언제나 그 순간 기체 압력의 포화 온도입니다.", "The surface is always at saturation at the gas's pressure of the moment."],
+                ]
+            } else {
+                [
+                    ["압력이 일정합니다. 증발해도 탱크 압력이 오르지 않습니다.", "Constant pressure: evaporation does not raise the tank's."],
+                    ["포화 온도가 하나로 일정하고, 표면은 언제나 그 온도입니다.", "One constant saturation temperature, and the surface is at it always."],
+                ]
+            });
             v.extend([
-                ["압력이 일정합니다. 증발해도 탱크 압력이 오르지 않습니다.", "Constant pressure: evaporation does not raise the tank's."],
-                ["포화 온도가 하나로 일정하고, 표면은 언제나 그 온도입니다.", "One constant saturation temperature, and the surface is at it always."],
                 ["부서지지 않는 파도 밑의 약한 난류가 증발에 더하는 몫은 없습니다. 오래 이어지는 잔잔한 흔들림에서는 둘 다 적을 수 있습니다.", "What the weak turbulence under waves that do not break adds to the evaporation is in neither: over long gentle motion both may give too little."],
-                ["밀도, 점도, 비열, 열전도율, 잠열이 일정합니다.", "Constant density, viscosity, heat capacity, conductivity and latent heat."],
+                if self.case.gas.is_some() {
+                    ["액체의 밀도와 두 상의 점도, 비열, 열전도율이 일정합니다.", "Constant density of the liquid, and constant viscosity, heat capacity and conductivity of both phases."]
+                } else {
+                    ["밀도, 점도, 비열, 열전도율, 잠열이 일정합니다.", "Constant density, viscosity, heat capacity, conductivity and latent heat."]
+                },
             ]);
+            if crate::wall::with_history(&self.case) {
+                v.extend([
+                    ["벽 옆 온도층은 유체가 벽을 떠날 때만 새로 시작합니다. 벽을 따라 흐르는 액체는 멈춘 것으로 보고, 벽 옆의 자연 대류도 없습니다. 온도를 고정한 벽은 수십 초 뒤부터 열이 적게 나옵니다.", "The thermal layer at a wall begins anew only where fluid leaves it: liquid that slides along counts as resting, and there is no natural convection in it. A wall held at a temperature gives too little heat after some tens of seconds."],
+                    ["벽의 온도는 두께 방향으로 하나이고, 벽을 따라 열이 흐르지 않습니다.", "One temperature through a wall, and no conduction along it."],
+                ]);
+                v.push(match self.case.heat.as_ref().is_some_and(|q| q.boiling.is_some()) {
+                    true => ["벽의 비등은 고여 있는 포화 액체의 문헌 식입니다. 벽의 방향, 거칠기, 액체의 흐름은 넣지 않습니다. 잰 값은 두세 배까지 흩어지고, 핵비등에서는 더합니다. 기포는 한 스텝 안에 수면에 닿습니다.", "Boiling at a wall is the literature's for a pool of saturated liquid: no orientation, roughness or flow. Measurements scatter by a factor of two or three, more in nucleate boiling. Bubbles are at the surface within the step."],
+                    false => ["벽에서 끓는 것은 넣지 않습니다.", "Boiling at a wall is in neither."],
+                });
+            }
         }
         if self.case.heat.is_some() && self.layer_law() && !self.fine {
             v.push(["표면 온도층을 둘 다 같은 법칙으로 구합니다. 법칙이 틀리면 함께 틀립니다.", "Both take the surface's thermal layer from the same law; where it is wrong, both are."]);

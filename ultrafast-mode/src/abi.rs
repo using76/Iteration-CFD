@@ -18,7 +18,7 @@ pub const MAX_LEVELS: usize = 16;
 pub const MAX_HARMONICS: usize = 8;
 pub const MODES: usize = 16;
 pub const FIRST: usize = 4;
-pub const SKIN_SUMS: usize = 9;
+pub const SKIN_SUMS: usize = 10;
 
 pub type Ptr = u64;
 
@@ -30,7 +30,7 @@ pub trait Pod: Copy {
     }
 }
 macro_rules! pod { ($($t:ty),*) => { $(impl Pod for $t {})* } }
-pod!(u8, u16, i32, i64, u64, f32, f64, Level, Motion, Gas, Ctl, Row, Globals, Wall, Skin);
+pod!(u8, u16, i32, i64, u64, f32, f64, Level, Motion, Gas, Ctl, Row, Globals, Wall, Skin, Steam);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -168,13 +168,19 @@ pub struct Ctl {
     pub exchange: f32,
     pub gas: Gas,
     pub skin: [i64; SKIN_SUMS],
+    pub boiled: f64,
+    pub crest: f64,
+    pub crests: [i64; 2],
+    pub hottest: i64,
+    pub crested: i32,
+    pub pad3: i32,
 }
 
 /// See `writeRow` in cuda/uf.cu for the columns.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Row {
-    pub v: [f64; 62],
+    pub v: [f64; 64],
 }
 
 #[repr(C)]
@@ -202,6 +208,14 @@ pub struct Skin {
     pub next: i32,
     pub dir: i32,
     pub patch: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Steam {
+    pub y: i64,
+    pub to: i32,
+    pub out: i32,
 }
 
 #[repr(C)]
@@ -335,4 +349,12 @@ pub struct Globals {
     pub mode_share: [f32; MODES],
     pub mode_far: [f32; FIRST],
     pub pad2: f32,
+    pub boil: Ptr,
+    pub steam: Ptr,
+    pub boil_p0: f32,
+    pub boil_dp: f32,
+    pub boil_x0: f32,
+    pub boil_dx: f32,
+    pub p_gas: f32,
+    pub bulk: f32,
 }

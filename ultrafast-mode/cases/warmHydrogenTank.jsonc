@@ -9,9 +9,10 @@
 // part takes that heat.
 //
 // The history has the heat through each wall (wallHeat_..., W), their mean
-// temperature and the heat they hold (wallStored, J). THEORY.md 16 says what the
-// layer beside a wall is, and what it leaves out: boiling above all, so that a
-// wall far above saturation under liquid gives too little here.
+// temperature, the heat they hold (wallStored, J) and the liquid that boiled at
+// them (wallBoiled, kg). THEORY.md 16 says what the layer beside a wall is, and 17
+// what boiling at it is: a curve from the literature that measurements scatter
+// round by a factor of two or three.
 //
 // Run: ofgpu-ultrafast cases/warmHydrogenTank.jsonc
 // Check: ofgpu-ultrafast verify cases/warmHydrogenTank.jsonc -fine
@@ -29,7 +30,7 @@
     "fluid": "parahydrogen",
     "pressure": 100000, // Pa, absolute, at the start
     "gasSpace": {}, // the tank is closed (THEORY.md 14)
-    "phaseChange": { "model": "InterfaceHeat" },
+    "phaseChange": { "model": "InterfaceHeat", "boiling": "poolBoiling" },
     "motion": {
       "centre": [0.6, 0, 0.4],
       "rampTime": 1.4,

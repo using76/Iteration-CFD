@@ -41,13 +41,14 @@ struct Closed {
     wall: String,
     /// The same for all others.
     every_wall: String,
-    /// `vof.gasSpace`.
+    /// `vof.gasSpace`, and more JSON inside `vof.phaseChange`.
     space: String,
+    change: String,
 }
 
 impl Closed {
     fn new(fluid: Fluid, p: f64, size: [f64; 3], cells: [usize; 3], level: f64) -> Self {
-        Self { fluid, p, size, cells, level, warm: [0.0; 2], end: 1.0, gravity: G, more: String::new(), wall: String::new(), every_wall: String::new(), space: "{}".into() }
+        Self { fluid, p, size, cells, level, warm: [0.0; 2], end: 1.0, gravity: G, more: String::new(), wall: String::new(), every_wall: String::new(), space: "{}".into(), change: String::new() }
     }
     fn at(&self) -> Saturated {
         self.fluid.at_pressure(self.p).unwrap()
@@ -59,12 +60,12 @@ impl Closed {
             "mesh": {{ "kind": "cartesian", "bounds": {{ "min": [0,0,0], "max": [{a},{b},{c}] }}, "cells": [{nx},{ny},{nz}],
               "boundaries": {{ "xmin": "x0", "xmax": "x1", "ymin": "y0", "ymax": "y1", "zmin": "z0", "zmax": "z1" }} }},
             "physics": {{ "gravity": [0, {}, 0], "buoyancy": "densityRatio" }},
-            "vof": {{ "fluid": "{}", "pressure": {}, "gasSpace": {}, "phaseChange": {{ "model": "InterfaceHeat" }} {} }},
+            "vof": {{ "fluid": "{}", "pressure": {}, "gasSpace": {}, "phaseChange": {{ "model": "InterfaceHeat"{} }} {} }},
             "patches": [ {{ "match": "x0", "kind": "wall" {} }}, {{ "match": "z.", "kind": "{}"{} }}, {{ "match": ".*", "kind": "wall"{} }} ],
             "initial": {{ "U": [0,0,0], "p": 0, "alpha": 0, "T": {}, "regions": [
               {{ "box": {{ "min": [-1,-1,-1], "max": [9,{},9] }}, "alpha": {}, "T": {} }} ] }},
             "run": {{ "endTime": {} }} }}"#,
-            -self.gravity, self.fluid.name(), self.p, self.space, self.more, if self.wall.is_empty() { &self.every_wall } else { &self.wall }, if nz == 1 { "empty" } else { "wall" },
+            -self.gravity, self.fluid.name(), self.p, self.space, self.change, self.more, if self.wall.is_empty() { &self.every_wall } else { &self.wall }, if nz == 1 { "empty" } else { "wall" },
             if nz == 1 { "" } else { &self.every_wall }, self.every_wall,
             t + self.warm[1], self.level, u8::from(self.level > 0.0), t + self.warm[if self.level > 0.0 { 0 } else { 1 }], self.end
         )
@@ -202,6 +203,60 @@ fn w5_a_sealed_tank_in_the_warm() {
         std::fs::remove_dir_all(dir).ok();
     }
     g.judge(&[]);
+}
+
+/// B3: the same balance with walls that boil, and the mass of the tank.
+#[test]
+fn b3_a_sealed_rolling_tank_that_boils() {
+    let mut g = Gate::new("B3");
+    let roll = r#", "motion": { "centre": [0.6, 0, 0.4], "rampTime": 1, "rotation": { "z": [ { "amplitude": 4, "period": 1.4 } ] } }"#;
+    let round = r#", "tank": { "shape": "cylinder", "axis": "x", "centre": [0.6, 0.4, 0.4], "radius": 0.38, "length": 1.1, "T": "#;
+    for (name, fluid, p, start, tank) in [
+        ("nitrogen, walls that start 12.6 K above", Fluid::Nitrogen, 101325.0, 90.0, false),
+        ("nitrogen, the same walls without boiling", Fluid::Nitrogen, 101325.0, 90.0, false),
+        ("nitrogen, walls that start in film boiling", Fluid::Nitrogen, 101325.0, 170.0, false),
+        ("nitrogen, a lying cylinder", Fluid::Nitrogen, 101325.0, 90.0, true),
+        ("hydrogen, walls that start in film boiling", Fluid::Parahydrogen, 1e5, 70.0, false),
+    ] {
+        let mut t = Closed::new(fluid, p, [1.2, 0.8, 0.8], [24, 16, 16], 0.4);
+        let wall = format!(r#"{{ "type": "externalConvection", "h": 0.5, "TInf": 300, "wall": {{ "rhoCpDelta": 4000, "TStart": {start} }} }}"#);
+        t.end = 6.0;
+        let boils = !name.contains("without");
+        if boils { t.change = r#", "boiling": "poolBoiling""#.into() }
+        t.more = roll.into();
+        if tank { t.more += &format!("{round}{wall} }}") }
+        t.every_wall = format!(r#", "T": {wall}"#);
+        let (dir, head, rows) = t.files(&name.replace([' ', ',', '.'], "_"));
+        let col = |k: &str| head.iter().position(|h| h == k).unwrap_or_else(|| panic!("no column {k}"));
+        let u = t.energy_of(&rows, &col);
+        let (walls, owed, latent) = (col("wallHeat"), col("owedMass"), t.at().latent);
+        let mass = |r: &Vec<f64>| r[col("gasMass")] + r[col("liquidVolume")] * t.at().liquid.rho;
+        let (mut came, mut worst, mut drift) = (0.0, 0.0f64, 0.0f64);
+        for w in rows.windows(2) {
+            came += (w[1][0] - w[0][0]) * w[1][walls];
+            worst = worst.max((u(&w[1]) + latent * w[1][owed] - u(&rows[0]) - came).abs());
+            drift = drift.max((mass(&w[1]) - mass(&rows[0])).abs() / rows[0][col("gasMass")]);
+        }
+        let end = rows.last().unwrap();
+        g.note(&format!(
+            "{name}: {came:.4e} J through the walls, {:.4e} kg boiled of {:.4e} kg evaporated, {:.0} to {:.0} Pa, walls at {:.2} K",
+            if boils { end[col("wallBoiled")] } else { 0.0 }, end[col("evaporatedMass")], rows[0][col("p0")], end[col("p0")], end[col("wallTemperature")]
+        ));
+        assert!(!boils || end[col("wallBoiled")] > 0.0);
+        g.below(&format!("{name}: energy gained against the walls' heat, worst over the run"), worst / came.abs(), 1e-2);
+        g.below(&format!("{name}: total mass at the end, over the gas's"), (mass(end) - mass(&rows[0])).abs() / rows[0][col("gasMass")], 1e-6);
+        g.note(&format!("{name}: total mass at any step, over the gas's {drift:.2e}"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+    // The liquid's f32 rounding, as in P2; the second tank shows it without
+    // boiling.
+    g.judge(&[
+        "nitrogen, walls that start 12.6 K above: total mass at the end, over the gas's",
+        "nitrogen, the same walls without boiling: total mass at the end, over the gas's",
+        "nitrogen, walls that start in film boiling: total mass at the end, over the gas's",
+        "nitrogen, a lying cylinder: total mass at the end, over the gas's",
+        "hydrogen, walls that start in film boiling: total mass at the end, over the gas's",
+    ]);
 }
 
 impl Closed {

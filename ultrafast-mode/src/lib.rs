@@ -9,6 +9,7 @@
 //! Cartesian mesh, with every step on the GPU. The method is in THEORY.md.
 
 pub mod abi;
+pub mod boiling;
 pub mod case;
 pub mod compare;
 pub mod gas;

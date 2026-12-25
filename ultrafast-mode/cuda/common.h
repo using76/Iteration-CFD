@@ -65,8 +65,9 @@ struct Gas {
 
 // A wall with a history (THEORY.md 16). MODES a phase, the FIRST of them the
 // slab's own; the sums of a step: the heat into the fluid through each patch,
-// J, then the walls' area, that times their T, and the heat they hold.
-constexpr int MODES = 16, FIRST = 4, SKIN_AREA = 6, SKIN_T = 7, SKIN_HELD = 8, SKIN_SUMS = 9;
+// J, then the walls' area, that times their T, the heat they hold, and the
+// liquid that boiled there, 2^-50 cells.
+constexpr int MODES = 16, FIRST = 4, SKIN_AREA = 6, SKIN_T = 7, SKIN_HELD = 8, SKIN_BOILED = 9, SKIN_SUMS = 10;
 struct Skin {
     float y[2][MODES];   // the modes beside the liquid and the gas, K
     float t, t0;         // of the wall now and at its start, from the saturation the run starts at, K; NaN: not begun
@@ -79,6 +80,10 @@ struct Outside { // what a patch has behind it: the wall held, a flux q, or a fi
     int kind, layer;     // 0, 1, 2; is the fluid's layer by its history, or by the cells
     float q, h, t, cap;  // W/m2, W/(m2 K), K from the start's saturation, J/(m2 K)
 };
+
+// The liquid that boiled at an element of the walls in the step, 2^-50 cells, the
+// cell it comes off, and the one whose gas the vapour joins (THEORY.md 17.3).
+struct Steam { long long y; int to, out; };
 
 struct Ctl {
     double t, t_stop, t_end, dt, dt_prev, kick, dt_free;
@@ -111,9 +116,13 @@ struct Ctl {
     float b_break, exchange;                // the renewal by breaking, 1/s; the share of the surface that exchanges heat
     Gas gas;
     long long skin[SKIN_SUMS];
+    double boiled;                          // since the start, cells
+    double crest;                           // the surface's mean height along the last step's gravity, m; `crested`: known
+    long long crests[2], hottest;           // of the step: the sum of A z, 2^-28, and of A, 2^-24; the warmest liquid against its depth, 2^-28 K
+    int crested, pad3;
 };
 
-struct Row { double v[62]; };
+struct Row { double v[64]; };
 
 // A cell that a wall cuts or a plate touches, or a closed one next to those
 // (THEORY.md 12.2): the tank is where m.x < w, x in cells from the centre.
@@ -199,6 +208,11 @@ struct Globals {
     Outside outside[6];
     float kappa[2], cell_volume, modes_rest;                           // W/(m K), m3; what the modes leave out of a slab's heat
     float mode_rate[MODES], mode_share[MODES], mode_far[FIRST], pad2;  // see src/wall.rs
+    // Boiling at the walls (THEORY.md 17); 0 without it.
+    float *boil;           // src/boiling.rs's tables
+    Steam *steam;          // one for each of `skin`
+    float boil_p0, boil_dp, boil_x0, boil_dx;
+    float p_gas, bulk;     // Pa, of a tank whose gas has no pressure of its own; K, how far the liquid may be above saturation at its depth
 };
 
 extern __constant__ Globals G;

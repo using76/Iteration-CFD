@@ -182,7 +182,7 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
     }
     if crate::wall::with_history(&case) && cli.with.is_some() {
         return fail(
-            "patches: ofgpu-vof does not know externalConvection, or \"layer\" and \"wall\" in T, and solves another problem; -fine compares this \
+            "patches: ofgpu-vof does not know externalConvection, \"layer\" and \"wall\" in T, or boiling at a wall, and solves another problem; -fine compares this \
              case with this solver's own run on finer cells",
         );
     }

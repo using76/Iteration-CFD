@@ -16,7 +16,7 @@
 #include "transport.h"
 #include "heat.h"
 #include "tank.h"
-#include "wall.h"
+#include "boiling.h"
 
 __constant__ Globals G;
 
@@ -151,6 +151,11 @@ extern "C" __global__ void stepBegin() {
     c.fkick = (float)c.kick;
     c.phi0 = potentialAt(c, G.xref);
     if (G.skins) for (int w = 0; w < SKIN_SUMS; w++) c.skin[w] = 0;
+    if (G.boil) {
+        c.crested = c.crests[1] > 0;
+        if (c.crested) c.crest = (double)c.crests[0] / (double)c.crests[1] / 16.0;
+        c.crests[0] = c.crests[1] = c.hottest = 0;
+    }
 }
 
 // ==========================================================================
@@ -1280,8 +1285,7 @@ extern "C" __global__ void wallHeat() {
 // Heat between a wall with a history and the fluid beside it, over the step
 // (THEORY.md 16): the wall's temperature and both phases' modes together, so
 // that what one gives the other gets. `skinGive` puts it into the cells.
-extern "C" __global__ void skinHeat() {
-    __shared__ long long sm[SKIN_SUMS * BX * BY / 32];
+template <bool BOIL> FN void skinStep(long long *sm) {
     const int m = blockIdx.x * BX * BY + threadIdx.x + BX * threadIdx.y;
     long long v[SKIN_SUMS] = {};
     if (m < G.skins) {
@@ -1355,14 +1359,43 @@ extern "C" __global__ void skinHeat() {
         }
         const float J = s.area * G.cell_volume;
         double sum = 0.0;
+        // Boiling: more than the layer conducts, or in its place (THEORY.md 17).
+        bool film = false, boiled = false;
+        float into = 0.f; // K, the rise of the liquid's slab in its place
+        if constexpr (BOIL) {
+            Steam &steam = G.steam[m];
+            steam.y = 0;
+            // T of saturation at the surface is the least there is
+            if (hold[0] > 0.f && face[0] > 1e-3f && fmaxf(s.t, s.t + dw) > surfaceT(0)) {
+                const float *f = G.ctl->fg, g = sqrtf(add3(f[0] * f[0], f[1] * f[1], f[2] * f[2]));
+                const float p = CLOSED ? (float)G.ctl->gas.p : G.p_gas, high = wayUp(s.id, s.dir, steam.to, steam.out);
+                const Curve c = curveAt(p + G.rho1 * g * high, g);
+                const Trade q = {hold[0] * (rise[0].by + fresh[0]) / dt, 2.f * hold[0] * rise[0].per / dt,
+                                 hold[1] * (rise[1].by + fresh[1]) / dt, 2.f * hold[1] * rise[1].per / dt, face[0]};
+                float by = dw, E = 0.f;
+                boiled = boilStep(c, q, o, s.t, dt, by, E, film);
+                if (boiled) {
+                    dw = by;
+                    // The cells beside it first come to saturation at their
+                    // depth; the rest is vapour.
+                    const float K = G.kappa[0] / kdOf(0), cold = K * (part[0] / s.area) * fmaxf(c.sat - mean[0], 0.f), warms = fminf(E, cold);
+                    into = warms / hold[0];
+                    steam.y = fixed50((E - warms) / K * s.area * volOf(0));
+                    v[SKIN_BOILED] = steam.y;
+                    sum += (double)(E - warms) * J;
+                }
+            }
+        }
         for (int ph = 0; ph < 2; ph++) {
             if (!(hold[ph] > 0.f)) continue;
-            const float up = rise[ph].by + fresh[ph] + dw * rise[ph].per;
+            const float up = BOIL && boiled && !ph ? into : rise[ph].by + fresh[ph] + dw * rise[ph].per;
             sum += (double)(hold[ph] * up) * J;
             // The mean of the cells rises by less where the slab is not all of it.
             const float t = up * (depth[ph] * s.area / part[ph]);
             for (int q = 0; q < two; q++) atomicAdd((unsigned long long *)G.gain[ph] + at[q], (unsigned long long)fixed44(t * (shareIn(ph, a, at[q]) * capAt(at[q]))));
-            for (int n = 0; n < MODES; n++) s.y[ph][n] = y[ph][n] + dw * lift[ph][n];
+            // Under a film of vapour the liquid is as if it had never touched it.
+            const bool off = BOIL && film && !ph;
+            for (int n = 0; n < MODES; n++) s.y[ph][n] = off ? 0.f : y[ph][n] + dw * lift[ph][n];
         }
         s.t += dw;
         s.wet = wet;
@@ -1374,6 +1407,29 @@ extern "C" __global__ void skinHeat() {
     blockReduceAll(v, SKIN_SUMS, SKIN_SUMS, sm);
     const int id = threadIdx.x + BX * threadIdx.y;
     if (id < SKIN_SUMS && v[0]) atomicAdd((unsigned long long *)G.ctl->skin + id, (unsigned long long)v[0]);
+}
+
+extern "C" __global__ void skinHeat() {
+    __shared__ long long sm[SKIN_SUMS * BX * BY / 32];
+    skinStep<false>(sm);
+}
+extern "C" __global__ void skinBoil() {
+    __shared__ long long sm[SKIN_SUMS * BX * BY / 32];
+    skinStep<true>(sm);
+}
+// The bubbles are at the surface within the step: the liquid they were comes off
+// there, with what evaporates (THEORY.md 17.3). After `surfaceAge`, which clears
+// what the step before made.
+extern "C" __global__ void steamRises() {
+    const int m = threadId();
+    if (m >= G.skins || !G.steam[m].y) return;
+    const Steam &s = G.steam[m];
+    atomicAdd((unsigned long long *)G.owed[1] + s.to, (unsigned long long)s.y);
+    wake(s.to);
+    if constexpr (CLOSED) {
+        atomicAdd((unsigned long long *)G.made + s.out, (unsigned long long)s.y);
+        wake(s.out);
+    }
 }
 
 // Each cell once. What an f32 temperature is too coarse to take stays for the
@@ -1891,6 +1947,11 @@ extern "C" __global__ void heatEnd(int n) {
         c.heat[ph] = s[ph] + s[H_CARRIED1 + ph];
         c.evaporated += c.heat[ph] * volOf(ph);
     }
+    if (G.boil) { // paid for by the walls, not by the cells
+        const double y = (double)c.skin[SKIN_BOILED] / 1125899906842624.0;
+        c.boiled += y;
+        c.evaporated += y;
+    }
     c.owed = sm[H_OWED];
     const double out = c.evaporated - (double)c.owed / 1125899906842624.0;
     c.out_step = out - c.out;
@@ -1925,6 +1986,38 @@ extern "C" __global__ void heatEnd(int n) {
         gasStep(c, c.out_step);
         gasFlow(c, sm[H_MADE], sm[H_ROOM]);
     }
+}
+
+// Liquid far above saturation at its depth would boil by itself, and nothing
+// here does that: how far it is (THEORY.md 17.5). Its depth is that below the
+// surface's mean height in the step before, across the gravity of the moment.
+// A step in which no liquid is that far above the surface's own T has none.
+extern "C" __global__ void bulkHeat() {
+    CELL
+    Ctl &c = *G.ctl;
+    if (!(c.warm_max > G.bulk)) return;
+    __shared__ long long sm[3 * BX * BY / 32];
+    const Level &l = G.L[0];
+    long long v[3] = {0, 0, 0};
+    const int id = i + l.s[1] * j + l.s[2] * k;
+    if (INSIDE(l) && capAt(id) > 0.f) {
+        const float g = sqrtf(add3(c.fg[0] * c.fg[0], c.fg[1] * c.fg[1], c.fg[2] * c.fg[2]));
+        const float z = g > 0.f ? -add3(c.fg[0] * centreOf(0, i), c.fg[1] * centreOf(1, j), c.fg[2] * centreOf(2, k)) / g : 0.f, A = G.area[id] * G.hmin;
+        if (A > 0.f) {
+            float across = 1e30f; // a cell, along gravity: the surface is within it
+            for (int d = 0; d < 3; d++) if (fabsf(c.fg[d]) > 0.02f * g) across = fminf(across, G.h[d] * g / fabsf(c.fg[d]));
+            v[0] = fixed28(A * (z + (across < 1e29f ? (liquid(0)[id] - 0.5f) * across : 0.f)));
+            v[1] = llrintf(A * 16777216.f);
+        }
+        if (c.crested && liquid(0)[id] > 0.5f) {
+            const float p = (CLOSED ? (float)c.gas.p : G.p_gas) + G.rho1 * g * fmaxf((float)c.crest - z, 0.f);
+            v[2] = max(fixed28(G.th[0][0][id] - satAt(p)), 0ll);
+        }
+    }
+    blockReduceAll(v, 2, 3, sm);
+    const int t = threadIdx.x + BX * threadIdx.y;
+    if (t < 2 && v[0]) atomicAdd((unsigned long long *)c.crests + t, (unsigned long long)v[0]);
+    if (t == 2 && v[0]) atomicMax(&c.hottest, v[0]);
 }
 
 // ==========================================================================
@@ -2019,6 +2112,8 @@ FN void writeRow(Ctl &c, Row &r) {
         r.v[59] = area > 0.0 ? (double)c.skin[SKIN_T] / area : 0.0; // from saturation at the start, K
         r.v[60] = (double)c.skin[SKIN_HELD] / 1073741824.0;
         r.v[61] = area > 0.0;
+        r.v[62] = c.boiled;
+        r.v[63] = (double)c.hottest / 268435456.0;
     }
     if constexpr (CLOSED) { // as the others: from saturation, of a gas of the start's density
         const Gas &g = c.gas;
@@ -2183,6 +2278,18 @@ extern "C" __global__ void surfaceTest(float *out) {
 }
 
 // Test entry: the layer's distance and age, of L, a, sqrt(tau), tau, b, dt.
+// The curve of boiling for gates: superheat, pressure and gravity in; the flux,
+// T_sat less that of the start, and the superheats of the peak and the least.
+extern "C" __global__ void boilTest(const float *in, float *out, int n) {
+    const int m = threadId();
+    if (m >= n) return;
+    const Curve c = curveAt(in[3 * m + 1], in[3 * m + 2]);
+    out[4 * m] = boils(c, in[3 * m]);
+    out[4 * m + 1] = c.sat;
+    out[4 * m + 2] = c.x_peak;
+    out[4 * m + 3] = c.x_least;
+}
+
 extern "C" __global__ void lawTest(const float *in, float *out, int n) {
     const int m = blockIdx.x * blockDim.x + threadIdx.x;
     if (m >= n) return;
