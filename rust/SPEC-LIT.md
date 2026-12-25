@@ -67533,7 +67533,12 @@ with no volume, ends the line as `lost`.
 
 **The boundary rule.** When a stage point of (148.9) is outside the domain, the step falls back
 to forward Euler, `p' = p + h k₁`. When the segment to `p'` leaves the domain, the line ends at
-the exit point (`boundary`), with the speed interpolated there. A seed that no tetrahedron holds
+the exit point (`boundary`), with the speed interpolated there. A segment that leaves and whose
+end lies in the mesh again is a chord over a concave edge or a narrow gap, not an end: the line
+goes on from there, unless the mesh lies directly behind the exit face as well, as it does at a
+wall of no thickness, where the line ends. So a line crosses a solid wall that is thinner than one
+step and goes on behind it. Beside a baffle or a thin plate, state a `step` shorter than the wall
+is thick. A seed that no tetrahedron holds
 is refused: its line is empty and its index is reported. Seeds are found from the candidate
 cells of the locator's bucket and box (STU-13), each tested on its tetrahedra.
 
