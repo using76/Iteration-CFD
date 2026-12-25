@@ -939,6 +939,8 @@ A liquefied gas can be given by its name and pressure instead of its properties:
 
 `ofgpu-ultrafast fluid nitrogen 101325` prints the numbers alone. In the studio's tank form you choose the fluid and its absolute pressure (bar) and see the boiling point, latent heat and densities at once; the case gets the numbers, so both programs read it.
 
+For a closed tank whose pressure rises and falls, add `"gasSpace": {}` to `vof`. Evaporation raises the pressure and the saturation temperature with it; over a colder liquid the vapour condenses and the pressure falls. Every side must be a wall, and `phaseChange` is needed. `tankHistory.csv` gains the pressure `p0`, saturation `TSat`, the gas's mass `gasMass` and others. `ofgpu-vof` holds the pressure constant, so `verify` compares such a case with `-fine` only. There is no vent and no buoyancy yet. Example: `ultrafast-mode/cases/sealedNitrogenTank.jsonc`. Where the surface breaks, the evaporation depends strongly on the size of the cells: do not use the figure before you have run it again on cells half as large.
+
 ```
 cd ultrafast-mode
 cargo build --release

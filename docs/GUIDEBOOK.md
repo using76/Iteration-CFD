@@ -876,6 +876,8 @@ error: solution diverged (NaN/Inf)
 
 값만 보려면 `ofgpu-ultrafast fluid nitrogen 101325`를 실행하십시오. 스튜디오의 탱크 화면에서는 유체와 절대 압력(bar)을 고르면 끓는점, 증발열, 밀도가 바로 나오고, 케이스에는 숫자로 적혀 두 프로그램이 모두 읽습니다.
 
+탱크가 막혀 있어 압력이 오르내리는 경우는 `vof`에 `"gasSpace": {}`를 더하십시오. 증발하면 압력과 포화 온도가 오르고, 차가운 액체라면 응축해서 압력이 내려갑니다. 모든 면이 벽이어야 하고 `phaseChange`가 필요합니다. `tankHistory.csv`에 압력 `p0`, 포화 온도 `TSat`, 기체 질량 `gasMass` 등이 붙습니다. `ofgpu-vof`는 압력이 일정하다고 보므로 `verify`는 `-fine`으로만 비교합니다. 안전밸브와 부력은 아직 없습니다. 예제는 `ultrafast-mode/cases/sealedNitrogenTank.jsonc`입니다. 표면이 깨지는 큰 움직임에서는 증발량이 셀 크기에 크게 좌우되니, 셀을 반으로 줄여 다시 풀어 보기 전에는 그 값을 쓰지 마십시오.
+
 ```
 cd ultrafast-mode
 cargo build --release
