@@ -44,7 +44,7 @@ function fileTags(name: string, rel: string): Tag[] {
   const ext = path.extname(name).toLowerCase()
   if (ext === '.jsonc') tags.push('jsonc', 'case')
   else if (ext === '.json' && (rel.startsWith('cases/') || /case/i.test(name))) tags.push('jsonc', 'case')
-  if (ext === '.vtu' || ext === '.pvd' || ext === '.vtp') tags.push('vtk')
+  if (ext === '.vtu' || ext === '.pvd' || ext === '.vtp' || ext === '.vti') tags.push('vtk')
   if (ext === '.rs' || name === 'Cargo.toml') tags.push('rust')
   if (ext === '.md') tags.push('docs')
   return tags
@@ -56,7 +56,7 @@ function dirTags(name: string, rel: string, entries: Array<{ name: string; dir: 
   if (name === 'VTK') tags.push('vtk')
   const names = new Set(entries.map((e) => e.name))
   const hasTime = entries.some((e) => e.dir && isTimeDirName(e.name) && e.name !== '0')
-  const hasVtk = names.has('VTK') || entries.some((e) => !e.dir && /\.(vtu|pvd)$/i.test(e.name))
+  const hasVtk = names.has('VTK') || entries.some((e) => !e.dir && /\.(vtu|pvd|vti)$/i.test(e.name))
   if (hasTime || hasVtk || name.endsWith('_jsonc')) tags.push('results')
   const isCase = (names.has('constant') && names.has('system')) || (names.has('0') && names.has('constant')) || (names.has('constant') && names.has('0.orig'))
   if (isCase || (name === 'system' && entries.some((e) => CASE_FILES.has(e.name)))) tags.push('case')

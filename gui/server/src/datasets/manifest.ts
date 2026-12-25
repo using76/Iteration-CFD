@@ -109,7 +109,7 @@ async function vtuStepsOf(root: ResultRoot): Promise<{ steps: VtuStep[]; warning
   } else if (opened) {
     candidates.push({ fileAbs: opened.abs, time: null })
   } else {
-    for (const v of root.vtk) if (v.kind === 'vtu') candidates.push({ fileAbs: v.abs, time: null })
+    for (const v of root.vtk) if (v.kind === 'vtu' || v.kind === 'vti') candidates.push({ fileAbs: v.abs, time: null })
   }
   const steps: VtuStep[] = []
   for (const c of candidates) {

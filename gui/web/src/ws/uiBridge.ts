@@ -503,6 +503,9 @@ export function createUiBridge(deps: UiBridgeDeps) {
           if (p) u.openGeometryTab(p)
           else if (open) u.activateTab(open.id)
           else return { ok: false, error: 'INVALID (open_tab): kind "geometry" needs path (a workspace .stl, .obj or .step file)' }
+        } else if (k.includes('tank')) {
+          // Without a path: the form of a new tank.
+          u.openTankTab(cmd.path ?? '')
         } else if (k.includes('campaign')) {
           const p = cmd.path ?? cmd.label
           const open = u.tabs.find((t) => t.kind === 'campaign')
@@ -512,7 +515,7 @@ export function createUiBridge(deps: UiBridgeDeps) {
         } else
           return {
             ok: false,
-            error: `INVALID (open_tab): tab kind "${cmd.kind}" does not exist on this screen; kinds: viewer, residuals, metrics, logs, problems, geometry, campaign`,
+            error: `INVALID (open_tab): tab kind "${cmd.kind}" does not exist on this screen; kinds: viewer, residuals, metrics, logs, problems, geometry, campaign, tank`,
           }
         return { ok: true }
       }

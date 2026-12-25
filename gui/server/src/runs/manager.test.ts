@@ -8,6 +8,40 @@ import { closeStatus, createRunManager, type RunManagerDeps } from './manager.js
 import { makeTempWorkspace, type TempWorkspace } from './test-helpers.js'
 import type { RunManagerHandle } from './types.js'
 
+describe('run manager path options', () => {
+  it('an option that names a file or a folder stays inside the workspace, as the positionals do', async () => {
+    const ws: TempWorkspace = await makeTempWorkspace()
+    try {
+      const argvs: string[][] = []
+      const dispatch: RunManagerDeps['dispatch'] = (o) => {
+        argvs.push(o.argv)
+        throw new Error('not spawned in this test')
+      }
+      const runs = await createRunManager({ config: ws.config, dispatch })
+      try {
+        const start = (binary: string, flag: string, value: string) => runs.start({ binary, casePath: 'cases/plume.jsonc', positionals: [], args: [{ flag, value }], label: null })
+        for (const [binary, flag] of [
+          ['ofgpu-cht', '-csv'],
+          ['ofgpu-cht', '-history'],
+          ['ofgpu-cht', '-snapshots'],
+          ['ofgpu-vof', '-restartFrom'],
+          ['ofgpu-ultrafast-verify', '-accurateCase'],
+        ] as const) {
+          for (const outside of ['../elsewhere/x', path.join(ws.tmp, 'beside')]) await expect(start(binary, flag, outside), `${binary} ${flag} ${outside}`).rejects.toThrow(/outside the workspace/)
+        }
+        // One inside is passed as the workspace path it names.
+        const run = await start('ofgpu-cht', '-csv', path.join(ws.root, 'cases', 'faces.csv'))
+        await runs.wait(run.id, { maxMs: 5000 })
+        expect(argvs).toEqual([['cases/plume.jsonc', '-csv', 'cases/faces.csv']])
+      } finally {
+        await runs.shutdown()
+      }
+    } finally {
+      await ws.cleanup()
+    }
+  })
+})
+
 describe('run manager provenance', () => {
   it('start() stamps the case, the mesh and the machine into the record it returns', async () => {
     const ws: TempWorkspace = await makeTempWorkspace()

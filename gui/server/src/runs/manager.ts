@@ -11,6 +11,7 @@ import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCa
 import type { ServerConfig } from '../config.js'
 import { createGpuMonitor, type GpuMonitor } from '../gpu/index.js'
 import { silentLogger, type Logger } from '../log.js'
+import { readCaseJsonc } from '../formats/casejsonc.js'
 import { resolveInWorkspace } from '../workspace/paths.js'
 import { availableBinaries as detectBinaries, buildArgv, dispatch, killTree, runHeaderLine, type DispatchOptions, type SpawnedRun } from './dispatch.js'
 import { collectRunProvenance } from './provenance.js'
@@ -126,7 +127,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
 
   // ---- validation -----------------------------------------------------------
 
-  function validate(opts: StartRunOptions): { spec: NonNullable<ReturnType<typeof getBinary>>; cwdAbs: string; cwdRel: string; casePath: string | null; outputRoot: string | null; precision: RunPrecision } {
+  function validate(opts: StartRunOptions): { spec: NonNullable<ReturnType<typeof getBinary>>; cwdAbs: string; cwdRel: string; casePath: string | null; outputRoot: string | null; precision: RunPrecision; args: StartRunOptions['args'] } {
     const spec = getBinary(opts.binary)
     if (!spec) throw new RunRequestError(400, `unknown binary ${opts.binary}; available: ${BINARY_NAMES.join(', ')}`)
 
@@ -162,18 +163,20 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     }
     const positionalPaths = spec.positionals.map((p, i) => (p.type === 'path' && opts.positionals[i] ? resolveInWorkspace(config.workspaceRoot, opts.positionals[i]).rel : null))
     for (let i = 0; i < positionalPaths.length; i++) if (positionalPaths[i] !== null) opts.positionals[i] = positionalPaths[i]!
+    // So is every option that names a file or a folder (-csv, -restartFrom, -accurateCase, ...).
+    const args = opts.args.map((a) => (typeof a.value === 'string' && spec.flags.some((f) => f.name === a.flag && f.type === 'path') ? { ...a, value: resolveInWorkspace(config.workspaceRoot, a.value).rel } : a))
 
     // A driver with an output folder of its own (`outputSuffix`) also takes -out: that folder is then where the results are.
-    const out = spec.outputSuffix ? opts.args.find((a) => a.flag === '-out')?.value : undefined
+    const out = spec.outputSuffix ? args.find((a) => a.flag === '-out')?.value : undefined
     const outputRoot =
       typeof out === 'string'
-        ? resolveInWorkspace(config.workspaceRoot, out).rel
+        ? out
         : casePath
           ? isJsonCase(casePath)
             ? jsonCaseOutputDir(casePath, spec.outputSuffix)
             : casePath
           : (positionalPaths.find((p) => p !== null) ?? null)
-    return { spec, cwdAbs: config.workspaceRoot, cwdRel: '', casePath, outputRoot, precision }
+    return { spec, cwdAbs: config.workspaceRoot, cwdRel: '', casePath, outputRoot, precision, args }
   }
 
   // ---- the single-GPU queue -------------------------------------------------
@@ -341,6 +344,20 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     }
   }
 
+  /** The physical time a transient case ends at, for the progress of its run: the option's, else the case's; null when neither says. */
+  async function endTimeOf(casePath: string | null, args: StartRunOptions['args']): Promise<number | null> {
+    const stated = args.find((a) => a.flag === '-endTime' || a.flag === '-until')?.value
+    if (stated !== undefined) return Number(stated) || null
+    if (!casePath || !isJsonCase(casePath)) return null
+    try {
+      const json = (await readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath)).json as { run?: { endTime?: unknown }; vof?: unknown } | null
+      // Other blocks may count iterations in run.endTime; a vof case is always in seconds.
+      return json?.vof && typeof json.run?.endTime === 'number' ? json.run.endTime : null
+    } catch {
+      return null
+    }
+  }
+
   /** Drivers print paths relative to their own cwd, which is the workspace root. */
   function toWorkspaceRelative(p: string): string | null {
     try {
@@ -379,7 +396,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
 
     async start(opts) {
       if (closing) throw new RunRequestError(503, 'the server is shutting down')
-      const { spec, casePath, outputRoot, precision } = validate(opts)
+      const { spec, casePath, outputRoot, precision, args } = validate(opts)
       const id = `r_${++counter}`
       // A mesh run a client started without saying so is still a mesh run:
       // the label is how a client tells mesh runs from solver runs.
@@ -391,6 +408,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
         isMeshRun: spec.kind === 'mesh',
         gpuName: gpuMonitor.state().name,
       })
+      const endTime = await endTimeOf(casePath, args)
       const info: RunInfo = {
         id,
         binary: spec.name,
@@ -407,7 +425,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
         iter: 0,
         targetIter: iters && typeof iters.value !== 'boolean' && iters.value !== null ? Number(iters.value) : null,
         time: null,
-        endTime: null,
+        endTime,
         lastResidual: null,
         written: [],
         error: null,
@@ -431,7 +449,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
         metrics: [],
         files: nullRunFiles(),
         positionals: [...opts.positionals],
-        args: [...opts.args],
+        args,
         parser: new LogLineParser(spec.residualStyle),
         proc: null,
         waiters: new Set(),

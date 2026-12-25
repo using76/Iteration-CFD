@@ -53,6 +53,9 @@ export const TOOL_NAMES = [
   'cad_propose_edit',
   'cad_template_propose',
   'cad_template_freeze',
+  'tank_read',
+  'tank_set',
+  'tank_results',
 ] as const
 export type ToolName = (typeof TOOL_NAMES)[number]
 
@@ -116,6 +119,9 @@ export const TOOL_META: Record<ToolName, ToolMeta> = {
   cad_propose_edit: { name: 'cad_propose_edit', kind: 'mutate', policy: 'ask', label: { ko: '설계 파라미터 편집 제안', en: 'Propose a CAD parameter edit' } },
   cad_template_propose: { name: 'cad_template_propose', kind: 'mutate', policy: 'ask', label: { ko: '설계 템플릿 후보 제안', en: 'Propose a candidate template' } },
   cad_template_freeze: { name: 'cad_template_freeze', kind: 'mutate', policy: 'ask', label: { ko: '설계 템플릿 동결', en: 'Freeze a template' } },
+  tank_read: { name: 'tank_read', kind: 'read', policy: 'auto', label: { ko: '탱크 읽기', en: 'Read tank' } },
+  tank_set: { name: 'tank_set', kind: 'mutate', policy: 'ask', label: { ko: '탱크 만들기 · 고치기', en: 'Set up tank' } },
+  tank_results: { name: 'tank_results', kind: 'read', policy: 'auto', label: { ko: '탱크 결과 읽기', en: 'Read tank results' } },
 }
 
 export function toolPolicy(name: string): ToolPolicy {
@@ -150,6 +156,12 @@ export function summarizeToolCall(name: string, input: unknown, result: unknown,
       return i.dryRun ? (ko ? `편집 미리보기 (${String(i.path ?? '')})` : `Previewed edit (${String(i.path ?? '')})`) : ko ? `케이스 편집됨 (${String(i.path ?? '')})` : `Edited case (${String(i.path ?? '')})`
     case 'case_create':
       return ko ? `케이스 생성됨 (${String(r.path ?? i.path ?? '')})` : `Created case (${String(r.path ?? i.path ?? '')})`
+    case 'tank_read':
+      return ko ? `탱크 읽음 (${String(i.path ?? '')})` : `Read tank (${String(i.path ?? '')})`
+    case 'tank_set':
+      return i.create ? (ko ? `탱크 만듦 (${String(i.path ?? '')})` : `Made tank (${String(i.path ?? '')})`) : ko ? `탱크 고침 (${String(i.path ?? '')})` : `Changed tank (${String(i.path ?? '')})`
+    case 'tank_results':
+      return ko ? `탱크 결과 읽음 (${String(i.path ?? '')})` : `Read tank results (${String(i.path ?? '')})`
     case 'mesh_generate':
       return typeof r.cells === 'number' ? (ko ? `구조 격자 생성 (${fmtInt(r.cells)} 셀)` : `Generated structured mesh (${fmtInt(r.cells)} cells)`) : ko ? `메쉬 생성 시작 (${String(i.kind ?? '')})` : `Started mesh generation (${String(i.kind ?? '')})`
     case 'run_start':

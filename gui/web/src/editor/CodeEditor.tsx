@@ -86,6 +86,8 @@ export function CodeEditor({ path, active }: { path: string; active: boolean }) 
   )
 
   if (!buffer) return null
+  // A liquid and a gas in one block: the tank form can show it (or says why not).
+  const tankCase = /\.jsonc$/i.test(path) && /^\s*"vof"\s*:/m.test(buffer.content)
 
   const showDiff = () => {
     const id = `diff:${path}`
@@ -121,6 +123,15 @@ export function CodeEditor({ path, active }: { path: string; active: boolean }) 
           </button>
           <button className="icon-btn" onClick={() => dismissConflict(path)} title={t('common.close')}>
             <Icon name="close" size={13} />
+          </button>
+        </div>
+      ) : null}
+      {tankCase ? (
+        <div className="editor-banner info" data-testid="editor-tank">
+          <Icon name="tank" size={14} />
+          <span className="grow">{t('tank.editorHint')}</span>
+          <button className="btn btn-sm btn-primary" onClick={() => useUiStore.getState().openTankTab(path)}>
+            {t('tank.openAs')}
           </button>
         </div>
       ) : null}

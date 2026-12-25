@@ -1,0 +1,1033 @@
+// meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
+// No GPL-licensed source was consulted.
+// The tank form (GUI-02): a liquid in a moving ship's tank in the words of the
+// person who carries it, and the way from and to the .jsonc case that
+// ofgpu-ultrafast and ofgpu-vof read (ultrafast-mode/src/case.rs, tank.rs and
+// motion.rs; rust/src/io/case_vof.rs). Pure: no files and no clock.
+//
+// The form's axes are the ship's: along (bow to stern), across (side to side)
+// and up, measured from the middle of the tank's floor. A case file has up on z,
+// or on y as in cases/sloshingTank.jsonc; tankFrame() says which axis is which.
+//
+// An edit is the difference of two overlays: the case as the form as read would
+// state it, and as the form as changed does. What was not changed in the form is
+// in no edit, so a file read and written back keeps every byte.
+import { z } from 'zod'
+import type { Locale } from './i18n'
+
+type Vec3 = [number, number, number]
+const vec3 = z.tuple([z.number(), z.number(), z.number()])
+
+// ---------------------------------------------------------------------------
+// The form
+// ---------------------------------------------------------------------------
+
+export const TANK_MOVES = ['surge', 'sway', 'heave', 'roll', 'pitch', 'yaw'] as const
+export type TankMove = (typeof TANK_MOVES)[number]
+/** This many harmonics for one coordinate: ultrafast-mode/src/abi.rs MAX_HARMONICS. */
+export const TANK_MAX_HARMONICS = 8
+
+const PhaseSchema = z.object({
+  name: z.string().min(1),
+  rho: z.number().positive().describe('Density, kg/m3'),
+  mu: z.number().nonnegative().describe('Dynamic viscosity, Pa s'),
+  cp: z.number().positive().nullable().describe('Specific heat, J/(kg K); needed with evaporation'),
+  kappa: z.number().positive().nullable().describe('Heat conductivity, W/(m K); needed with evaporation'),
+})
+const HarmonicSchema = z.object({
+  amplitude: z.number().describe('To either side: m for surge, sway and heave, degrees for roll, pitch and yaw'),
+  period: z.number().positive().describe('s'),
+  phase: z.number().default(0).describe('Degrees'),
+})
+const HoleSchema = z.union([z.object({ centre: vec3, radius: z.number().positive() }), z.object({ min: vec3, max: vec3 })])
+const BaffleSchema = z.object({
+  normal: z.enum(['along', 'across', 'up']).describe('The direction the plate stands across: along = a swash bulkhead from side to side'),
+  at: z.number().describe('Its place on that axis, m; along and across from the middle of the tank, up from its floor'),
+  min: vec3.nullable().default(null).describe('The low corner of the plate [along, across, up], m; null = to the walls'),
+  max: vec3.nullable().default(null).describe('The high corner; null = to the walls'),
+  holes: z.array(HoleSchema).default([]),
+})
+const WallSchema = z.union([
+  z.object({ kind: z.literal('insulated') }),
+  z.object({ kind: z.literal('temperature'), T: z.number().positive() }),
+  z.object({ kind: z.literal('flux'), q: z.number().describe('W/m2 into the tank') }),
+  z.object({ kind: z.literal('unstated') }).describe('The file states nothing: the two programs then differ'),
+  z.object({ kind: z.literal('asWritten') }).describe('Walls of several kinds: left as the file has them'),
+])
+
+export const TankFormSchema = z.object({
+  name: z.string().min(1),
+  flat: z.boolean().describe('A 2-D slice across the ship, one cell thick'),
+  shape: z.enum(['box', 'cylinder', 'sphere']),
+  size: vec3.describe('Box: [length, width, height] inside, m'),
+  axis: z.enum(['along', 'across', 'up']).describe('Cylinder: along or across = lying, up = standing'),
+  radius: z.number().positive().describe('Cylinder and sphere, m'),
+  length: z.number().positive().describe('Cylinder: the straight part without the heads, m'),
+  headDepth: z.number().nonnegative().describe('Cylinder: how far each domed end bulges, m; 0 = flat, the radius = half a sphere'),
+  baffles: z.array(BaffleSchema),
+  top: z.enum(['closed', 'open']),
+  level: z.number().nullable().describe('Height of the liquid above the lowest point of the tank, m; null = the file sets the start otherwise'),
+  cells: z.tuple([z.number().int(), z.number().int(), z.number().int()]).describe('[along, across, up]'),
+  liquid: PhaseSchema,
+  gas: PhaseSchema,
+  sigma: z.number().nonnegative().describe('Surface tension, N/m; ofgpu-vof alone applies it'),
+  evaporation: z
+    .object({
+      boilingT: z.number().positive().describe('Temperature the surface is held at, K'),
+      latentHeat: z.number().positive().describe('J/kg'),
+      liquidT: z.number().positive().describe('K at the start'),
+      gasT: z.number().positive().describe('K at the start'),
+      layer: z.enum(['age', 'none']).describe('age: the thin warm layer under the surface by its law; none: by the cells (ofgpu-vof alone)'),
+      layerAge: z.number().nonnegative().describe('How old that layer is at the start, s'),
+      renewal: z.enum(['breaking', 'none']).nullable().describe('ofgpu-ultrafast alone reads it; null = not stated, and then "breaking"'),
+    })
+    .nullable(),
+  wall: WallSchema.describe('Heat through the walls; read with evaporation alone'),
+  motion: z
+    .object({
+      pivot: vec3.describe('The point the tank turns about [along, across, up] from the middle of the floor, m'),
+      ramp: z.number().nonnegative().describe('The motion grows from rest over this time, s'),
+      table: z.string().nullable().describe('A file beside the case with rows t tx ty tz rx ry rz; the moves below are then empty'),
+      moves: z.object({ surge: z.array(HarmonicSchema), sway: z.array(HarmonicSchema), heave: z.array(HarmonicSchema), roll: z.array(HarmonicSchema), pitch: z.array(HarmonicSchema), yaw: z.array(HarmonicSchema) }),
+    })
+    .nullable(),
+  endTime: z.number().positive().describe('s'),
+  accurateStep: z.number().positive().nullable().describe('Longest time step of ofgpu-vof, s; null = the file states none'),
+})
+export type TankForm = z.infer<typeof TankFormSchema>
+export type TankPhase = TankForm['liquid']
+export type TankHarmonic = z.infer<typeof HarmonicSchema>
+export type TankBaffle = z.infer<typeof BaffleSchema>
+export type TankHole = z.infer<typeof HoleSchema>
+export type TankWall = TankForm['wall']
+
+const SHIP = ['along', 'across', 'up'] as const
+type ShipAxis = (typeof SHIP)[number]
+const XYZ = ['x', 'y', 'z'] as const
+
+const noMoves = (): Record<TankMove, TankHarmonic[]> => ({ surge: [], sway: [], heave: [], roll: [], pitch: [], yaw: [] })
+
+// ---------------------------------------------------------------------------
+// Liquids
+// ---------------------------------------------------------------------------
+
+export interface TankFluid {
+  id: 'LN2' | 'LH2' | 'LCO2' | 'water'
+  liquid: TankPhase
+  gas: TankPhase
+  sigma: number
+  /** Boiling point K and latent heat J/kg; null = water at rest, no evaporation here. */
+  boiling: { T: number; latentHeat: number } | null
+  /** Where the numbers are from, for whoever quotes them. */
+  source: string
+}
+
+const CRYO_SOURCE = 'ultrafast-mode/tests/common/mod.rs, FLUIDS: round values near 1 atm (carbon dioxide near 0.7 MPa)'
+/** The two programs have no list of fluids of their own yet (`vof.fluid`), so the numbers are those of the repository's own cases and tests. */
+export const TANK_FLUIDS: readonly TankFluid[] = [
+  { id: 'LN2', liquid: { name: 'liquidNitrogen', rho: 806.1, mu: 1.6e-4, cp: 2041, kappa: 0.146 }, gas: { name: 'nitrogenGas', rho: 4.612, mu: 5.4e-6, cp: 1124, kappa: 0.0075 }, sigma: 8.9e-3, boiling: { T: 77.355, latentHeat: 1.992e5 }, source: `${CRYO_SOURCE}; surface tension from rust/tests/shared/vof_heat_cases.rs` },
+  { id: 'LH2', liquid: { name: 'liquidHydrogen', rho: 70.85, mu: 1.32e-5, cp: 9700, kappa: 0.1035 }, gas: { name: 'hydrogenGas', rho: 1.338, mu: 1.1e-6, cp: 12000, kappa: 0.0169 }, sigma: 0, boiling: { T: 20.3, latentHeat: 4.46e5 }, source: `${CRYO_SOURCE}; no surface tension there, so none is set` },
+  { id: 'LCO2', liquid: { name: 'liquidCarbonDioxide', rho: 1155, mu: 2.2e-4, cp: 1970, kappa: 0.172 }, gas: { name: 'carbonDioxideGas', rho: 18, mu: 1.13e-5, cp: 950, kappa: 0.0122 }, sigma: 0, boiling: { T: 223, latentHeat: 3.39e5 }, source: `${CRYO_SOURCE}; no surface tension there, so none is set` },
+  { id: 'water', liquid: { name: 'water', rho: 998.2, mu: 1.002e-3, cp: null, kappa: null }, gas: { name: 'air', rho: 1.2, mu: 1.8e-5, cp: null, kappa: null }, sigma: 0.0728, boiling: null, source: 'cases/sloshingTank.jsonc: water and air at 20 degrees C' },
+]
+
+/** The fluid whose numbers the form has, or null: numbers of the user's own. */
+export function tankFluidOf(f: TankForm): TankFluid['id'] | null {
+  const same = (a: TankPhase, b: TankPhase) => a.rho === b.rho && a.mu === b.mu && (!f.evaporation || (a.cp === b.cp && a.kappa === b.kappa))
+  return TANK_FLUIDS.find((q) => same(f.liquid, q.liquid) && same(f.gas, q.gas) && (!f.evaporation || (q.boiling?.T === f.evaporation.boilingT && q.boiling.latentHeat === f.evaporation.latentHeat)))?.id ?? null
+}
+
+/** The form with another fluid's numbers. The start: the liquid 1 K above boiling, the gas at boiling. */
+export function withTankFluid(f: TankForm, id: TankFluid['id']): TankForm {
+  const q = TANK_FLUIDS.find((x) => x.id === id)!
+  const heat = f.evaporation && q.boiling ? { ...f.evaporation, boilingT: q.boiling.T, latentHeat: q.boiling.latentHeat, liquidT: tidy(q.boiling.T + 1), gasT: q.boiling.T } : null
+  return { ...f, liquid: { ...q.liquid }, gas: { ...q.gas }, sigma: q.sigma, evaporation: heat }
+}
+
+/** Evaporation switched on or off with the fluid's own numbers; null when the numbers are the user's and name no boiling point. */
+export function withTankEvaporation(f: TankForm, on: boolean): TankForm {
+  if (!on) return { ...f, evaporation: null }
+  const q = TANK_FLUIDS.find((x) => x.id === tankFluidOf({ ...f, evaporation: null }))
+  if (!q?.boiling) return withTankEvaporation(withTankFluid({ ...f, evaporation: null }, 'LN2'), true)
+  const wall: TankWall = f.wall.kind === 'unstated' ? { kind: 'insulated' } : f.wall
+  return { ...f, wall, liquid: { ...q.liquid, name: f.liquid.name }, gas: { ...q.gas, name: f.gas.name }, evaporation: { boilingT: q.boiling.T, latentHeat: q.boiling.latentHeat, liquidT: tidy(q.boiling.T + 1), gasT: q.boiling.T, layer: 'age', layerAge: 0, renewal: null } }
+}
+
+// ---------------------------------------------------------------------------
+// Shape, level and volume
+// ---------------------------------------------------------------------------
+
+/** Off with the digits that a sum of decimals leaves behind. */
+export const tidy = (v: number): number => Number(v.toPrecision(12))
+
+/** Outer size of the tank [along, across, up], m. */
+export function tankExtent(f: TankForm): Vec3 {
+  if (f.shape === 'box') return [...f.size]
+  const d = 2 * f.radius
+  if (f.shape === 'sphere') return [d, d, d]
+  const l = f.length + (f.flat ? 0 : 2 * f.headDepth)
+  return [0, 1, 2].map((i) => tidy(SHIP[i] === f.axis ? l : d)) as Vec3
+}
+
+/** A cylinder with domed ends; a sphere is one without a straight part. Null for a box. */
+function round(f: TankForm): { axis: ShipAxis; r: number; half: number; depth: number } | null {
+  if (f.shape === 'box') return null
+  if (f.shape === 'sphere') return { axis: 'up', r: f.radius, half: 0, depth: f.radius }
+  return { axis: f.axis, r: f.radius, half: f.length / 2, depth: f.flat ? 0 : f.headDepth }
+}
+
+/** Volume of the tank below `level` m above its lowest point, m3. Plates have no thickness and take none. */
+export function tankVolume(f: TankForm, level: number): number {
+  const [l, w, h] = tankExtent(f)
+  const y = Math.min(Math.max(level, 0), h)
+  const c = round(f)
+  if (!c) return l * w * y
+  const { r, depth } = c
+  if (c.axis === 'up') {
+    const cap = (u: number) => (depth > 0 ? (Math.PI * r * r * u * u * (3 * depth - u)) / (3 * depth * depth) : 0)
+    const head = cap(depth)
+    if (y < depth) return cap(y)
+    const body = Math.PI * r * r * Math.min(y - depth, 2 * c.half)
+    return head + body + (y > depth + 2 * c.half ? head - cap(h - y) : 0)
+  }
+  const segment = r * r * Math.acos(Math.min(Math.max((r - y) / r, -1), 1)) - (r - y) * Math.sqrt(Math.max(2 * r * y - y * y, 0))
+  return 2 * c.half * segment + (Math.PI * depth * y * y * (3 * r - y)) / (3 * r)
+}
+
+/** The level that holds this share (0..1) of the tank, m. */
+export function tankLevelAt(f: TankForm, share: number): number {
+  const h = tankExtent(f)[2]
+  const want = Math.min(Math.max(share, 0), 1) * tankVolume(f, h)
+  let [lo, hi] = [0, h]
+  for (let i = 0; i < 60; i++) {
+    const mid = (lo + hi) / 2
+    if (tankVolume(f, mid) < want) lo = mid
+    else hi = mid
+  }
+  return Number(((lo + hi) / 2).toPrecision(6))
+}
+
+export function tankCellSize(f: TankForm): Vec3 {
+  return tankExtent(f).map((e, i) => e / f.cells[i]) as Vec3
+}
+
+/** Cells of about `size` m a side for this tank; a slice has one along the ship. */
+export function tankCellsFor(f: TankForm, size: number): Vec3 {
+  return tankExtent(f).map((e, i) => (f.flat && i === 0 ? 1 : Math.min(Math.max(Math.round(e / size), 2), 2048))) as Vec3
+}
+
+/** Another shape or size with the cells about as large, the tank as full, and the plates and the turning point where they were. */
+export function withTankShape(f: TankForm, change: Partial<Pick<TankForm, 'shape' | 'size' | 'axis' | 'radius' | 'length' | 'headDepth' | 'flat'>>): TankForm {
+  const cell = tankCellSize(f)
+  const size = Math.min(...cell.filter((v, i) => v > 0 && !(f.flat && i === 0)))
+  const share = f.level === null ? null : tankVolume(f, f.level) / tankVolume(f, tankExtent(f)[2])
+  const g = { ...f, ...change }
+  const cells = tankCellsFor(g, size)
+  // Along an axis whose length did not change the cells stay as they were.
+  const [was, now] = [tankExtent(f), tankExtent(g)]
+  now.forEach((v, i) => {
+    if (v === was[i] && f.flat === g.flat) cells[i] = f.cells[i]
+  })
+  return { ...g, cells, level: share === null ? null : f.shape === 'box' && g.shape === 'box' && was[2] === now[2] ? f.level : tankLevelAt(g, share) }
+}
+
+// ---------------------------------------------------------------------------
+// The liquid's own period
+// ---------------------------------------------------------------------------
+
+const G = 9.81
+
+/** Inside half-length of the tank along axis `d` (0..2) on the line through x (from the tank's centre), or below 0. */
+function halfAlong(f: TankForm, d: number, x: readonly number[]): number {
+  const c = round(f)
+  const e = tankExtent(f)
+  if (!c) return x.every((v, i) => i === d || Math.abs(v) <= e[i] / 2) ? e[d] / 2 : -1
+  const a = SHIP.indexOf(c.axis)
+  const across = [0, 1, 2].reduce((s, i) => (i === a || i === d ? s : s + x[i] * x[i]), 0)
+  if (d === a) {
+    const s = 1 - across / (c.r * c.r)
+    return s < 0 ? -1 : c.half + c.depth * Math.sqrt(s)
+  }
+  const over = Math.abs(x[a]) - c.half
+  const s = over <= 0 ? 1 : over < c.depth ? 1 - (over / c.depth) ** 2 : -1
+  const q = c.r * c.r * s - across
+  return s < 0 || q < 0 ? -1 : Math.sqrt(q)
+}
+
+/** Half the tank's width along `d` (0 along the ship, 1 across) at `level` m above its lowest point, in its middle; 0 outside. */
+export function tankHalfWidth(f: TankForm, d: 0 | 1, level: number): number {
+  return Math.max(halfAlong(f, d, [0, 0, level - tankExtent(f)[2] / 2]), 0)
+}
+
+/**
+ * omega^2/g of the lowest wave that goes to and fro along `d` (0 along, 1 across), 1/m: potential flow under a
+ * level surface, K the smallest number with -div grad phi = 0 inside, no flow through the walls and dphi/dn = K phi
+ * on the surface. Every tank here is symmetric, so a quarter is enough: phi is odd in `d` and even across it.
+ * Finite volumes with open shares of cells cut by the wall, inverse iteration with conjugate gradients.
+ */
+function firstWave(f: TankForm, d: 0 | 1, level: number): number {
+  const ext = tankExtent(f)
+  const o = 1 - d
+  const n = [0, 0, 20]
+  n[d] = 20
+  const c = round(f)
+  const uniform = !c || (SHIP[o] === c.axis && c.depth === 0)
+  n[o] = uniform ? 1 : 12
+  const h = [ext[0] / 2 / n[0], ext[1] / 2 / n[1], level / n[2]]
+  const s = [1, n[0], n[0] * n[1]]
+  const size = s[2] * n[2]
+  const at = (i: number, e: number) => (e === 2 ? i * h[2] - ext[2] / 2 : i * h[e])
+  // Share of a cell (or of its low face across `face`) inside the tank: exact along one line, points on the others.
+  const open = (i: number, j: number, k: number, face: number | null): number => {
+    const line = face === 2 ? d : 2
+    const ijk = [i, j, k]
+    const [p, q] = [0, 1, 2].filter((e) => e !== line)
+    const m = 5
+    const x = [0, 0, 0]
+    const lo = at(ijk[line], line)
+    let sum = 0
+    for (let a = 0; a < (p === face ? 1 : m); a++)
+      for (let b = 0; b < (q === face ? 1 : m); b++) {
+        x[p] = at(ijk[p] + (p === face ? 0 : (a + 0.5) / m), p)
+        x[q] = at(ijk[q] + (q === face ? 0 : (b + 0.5) / m), q)
+        const half = halfAlong(f, line, x)
+        if (half > 0) sum += Math.max(Math.min(lo + h[line], half) - Math.max(lo, -half), 0) / h[line]
+      }
+    return sum / (face === null || face === line ? m * m : m)
+  }
+  const share = new Float64Array(size)
+  const diag = new Float64Array(size)
+  const top = new Float64Array(size)
+  const link = [0, 1, 2].map(() => new Float64Array(size)) // to the cell before along each axis
+  const area = [h[1] * h[2], h[0] * h[2], h[0] * h[1]]
+  for (let c = 0; c < size; c++) {
+    const [i, j, k] = [c % s[1], Math.floor(c / s[1]) % n[1], Math.floor(c / s[2])]
+    share[c] = open(i, j, k, null)
+    if (share[c] < 0.02) continue
+    for (let e = 0; e < 3; e++) {
+      const first = [i, j, k][e] === 0
+      if (!first && share[c - s[e]] >= 0.02) {
+        const g = (open(i, j, k, e) * area[e]) / h[e]
+        link[e][c] = g
+        diag[c] += g
+        diag[c - s[e]] += g
+      } else if (first && e === d) diag[c] += (2 * open(i, j, k, e) * area[e]) / h[e] // phi = 0 on the middle plane
+    }
+    if (k === n[2] - 1) top[c] = open(i, j, n[2], 2) * area[2]
+  }
+  const q = new Float64Array(size)
+  const apply = (v: Float64Array): void => {
+    for (let c = 0; c < size; c++) q[c] = diag[c] * v[c]
+    for (let e = 0; e < 3; e++) {
+      const [g, o] = [link[e], s[e]]
+      for (let c = o; c < size; c++)
+        if (g[c] > 0) {
+          q[c] -= g[c] * v[c - o]
+          q[c - o] -= g[c] * v[c]
+        }
+    }
+  }
+  const dot = (a: Float64Array, b: Float64Array): number => {
+    let t = 0
+    for (let c = 0; c < size; c++) t += a[c] * b[c]
+    return t
+  }
+  const x = new Float64Array(size)
+  const [r, p, y] = [new Float64Array(size), new Float64Array(size), new Float64Array(size)]
+  for (let c = 0; c < size; c++) x[c] = diag[c] > 0 ? (d === 0 ? c % s[1] : Math.floor(c / s[1]) % n[1]) + 0.5 : 0
+  let K = Math.PI / ext[d]
+  for (let turn = 0; turn < 30; turn++) {
+    // The surface lies half a cell above the centres of the top cells.
+    const lift = 1 / (1 - Math.min(0.5 * h[2] * K, 0.5))
+    // A y = B x from y = x/K.
+    for (let c = 0; c < size; c++) y[c] = x[c] / K
+    apply(y)
+    let [rz, stop, bx] = [0, 0, 0]
+    for (let c = 0; c < size; c++) {
+      const b = x[c] * top[c] * lift
+      const w = diag[c] > 0 ? 1 / diag[c] : 0
+      r[c] = b - q[c]
+      p[c] = r[c] * w
+      rz += r[c] * p[c]
+      stop += 1e-9 * b * b * w
+      bx += b * x[c]
+    }
+    for (let it = 0; it < 300 && rz > stop; it++) {
+      apply(p)
+      const a = rz / dot(p, q)
+      let next = 0
+      for (let c = 0; c < size; c++) {
+        y[c] += a * p[c]
+        r[c] -= a * q[c]
+        if (diag[c] > 0) next += (r[c] * r[c]) / diag[c]
+      }
+      for (let c = 0; c < size; c++) p[c] = (diag[c] > 0 ? r[c] / diag[c] : 0) + (next / rz) * p[c]
+      rz = next
+    }
+    let [by, yy] = [0, 0]
+    for (let c = 0; c < size; c++) {
+      by += x[c] * top[c] * lift * y[c]
+      yy += y[c] * top[c] * lift * y[c]
+    }
+    const now = by / yy
+    if (!(now > 0) || !(bx > 0)) return 0
+    for (let c = 0; c < size; c++) x[c] = y[c] / Math.sqrt(yy)
+    const done = Math.abs(now / K - 1) < 1e-5
+    K = now
+    if (done) break
+  }
+  return K
+}
+
+const waves = new Map<string, number>()
+
+/** The liquid's first own period along and across the ship, s, without the plates; null without a free surface (or, along, in a slice). */
+export function tankPeriods(f: TankForm): { along: number | null; across: number | null } {
+  const [l, w, h] = tankExtent(f)
+  const level = f.level
+  if (level === null || !(level > 0) || !(level < h * 0.9999) || !(l > 0 && w > 0)) return { along: null, across: null }
+  const period = (d: 0 | 1): number | null => {
+    if (d === 0 && f.flat) return null
+    let K: number
+    if (f.shape === 'box') {
+      const k = Math.PI / (d === 0 ? l : w)
+      K = k * Math.tanh(k * level)
+    } else {
+      const key = JSON.stringify([d, level, f.shape, f.flat, f.axis, f.radius, f.length, f.headDepth])
+      K = waves.get(key) ?? firstWave(f, d, level)
+      if (waves.size > 200) waves.clear()
+      waves.set(key, K)
+    }
+    return K > 0 ? (2 * Math.PI) / Math.sqrt(G * K) : null
+  }
+  return { along: period(0), across: period(1) }
+}
+
+/** Which own period a move drives: rolling and swaying throw the liquid from side to side, pitching and surging fore and aft. */
+export const TANK_MOVE_DRIVES: Record<TankMove, 'along' | 'across' | null> = { surge: 'along', pitch: 'along', sway: 'across', roll: 'across', heave: null, yaw: null }
+/** A motion within this share of an own period is warned of. */
+export const TANK_RESONANCE = 0.2
+
+export interface TankResonance {
+  move: TankMove
+  period: number
+  own: number
+  direction: 'along' | 'across'
+  near: boolean
+}
+
+/** Every stated motion beside the own period it drives. */
+export function tankResonances(f: TankForm): TankResonance[] {
+  if (!f.motion) return []
+  const own = tankPeriods(f)
+  return TANK_MOVES.flatMap((move) => {
+    const direction = TANK_MOVE_DRIVES[move]
+    const T = direction ? own[direction] : null
+    if (!direction || T === null) return []
+    return f.motion!.moves[move].filter((h) => h.amplitude !== 0).map((h) => ({ move, period: h.period, own: T, direction, near: Math.abs(h.period / T - 1) <= TANK_RESONANCE }))
+  })
+}
+
+// ---------------------------------------------------------------------------
+// How long a run takes
+// ---------------------------------------------------------------------------
+
+export interface TankCost {
+  cells: number
+  /** Wall time, s: an estimate from the speeds below, not a promise. */
+  fast: number
+  accurate: number
+}
+
+/**
+ * Measured on one RTX 5070 Ti (ultrafast-mode/README.md): the fast solver makes 605 steps/s on 0.4 million cells and 89
+ * on 3.2 million, ofgpu-vof 5.8 and 0.7. The step of a run is guessed: the liquid is taken to move at half of
+ * sqrt(g x level), and the steps are held as each program holds them (Courant number 2 and a fortieth of the shortest
+ * period; 0.4 and the longest step the case allows).
+ */
+export function tankCost(f: TankForm): TankCost {
+  const cells = f.cells[0] * f.cells[1] * f.cells[2]
+  const h = Math.min(...tankCellSize(f).filter((_, i) => !(f.flat && i === 0)))
+  const u = 0.5 * Math.sqrt(G * Math.max(f.level ?? tankExtent(f)[2] / 2, 1e-3))
+  const shortest = f.motion ? Math.min(Infinity, ...TANK_MOVES.flatMap((m) => f.motion!.moves[m].map((q) => q.period))) : Infinity
+  const fastSteps = f.endTime / Math.min((2 * h) / u, shortest / 40)
+  const slowSteps = f.endTime / Math.min((0.4 * h) / u, f.accurateStep ?? Infinity)
+  return { cells, fast: 0.5 + fastSteps * (3e-4 + cells / 2.7e8), accurate: 2 + slowSteps * (0.033 + cells / 2.6e6) }
+}
+
+/** The longest step to allow ofgpu-vof on this mesh: half of what a long wave needs to cross a cell. */
+export function tankAccurateStep(f: TankForm): number {
+  const h = Math.min(...tankCellSize(f).filter((_, i) => !(f.flat && i === 0)))
+  return Number(((0.5 * h) / Math.sqrt(G * tankExtent(f)[2])).toPrecision(2))
+}
+
+// ---------------------------------------------------------------------------
+// From a case to the form
+// ---------------------------------------------------------------------------
+
+type Json = Record<string, unknown>
+const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v)
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+const isVec = (v: unknown): v is Vec3 => Array.isArray(v) && v.length === 3 && v.every(isNum)
+const obj = (v: unknown): Json => (isObj(v) ? v : {})
+const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : [])
+
+/** Which axis (0 x, 1 y, 2 z) of the case is the ship's along, across and up. */
+export interface TankFrame {
+  axes: Vec3
+  flat: boolean
+}
+
+const SIDES = ['xmin', 'xmax', 'ymin', 'ymax', 'zmin', 'zmax'] as const
+
+interface CaseSide {
+  name: string
+  /** Index of the first rule whose pattern matches, as both programs take it. */
+  rule: number
+  kind: string
+  T: unknown
+}
+
+function caseSides(json: Json): CaseSide[] | null {
+  const names = obj(obj(json.mesh).boundaries)
+  const rules = list(json.patches).map(obj)
+  const out: CaseSide[] = []
+  for (const s of SIDES) {
+    const name = names[s]
+    if (typeof name !== 'string') return null
+    let rule = -1
+    try {
+      rule = rules.findIndex((r) => typeof r.match === 'string' && new RegExp(`^(?:${r.match})$`).test(name))
+    } catch {
+      return null
+    }
+    if (rule < 0) return null
+    out.push({ name, rule, kind: String(rules[rule].kind), T: rules[rule].T })
+  }
+  return out
+}
+
+export type TankRead = { ok: true; form: TankForm; frame: TankFrame } | { ok: false; code: 'noVof' | 'mesh' | 'gravity' | 'phases' | 'sides' | 'evaporation' | 'tank' | 'motion' | 'run'; reason: string }
+
+const no = (code: Extract<TankRead, { ok: false }>['code'], reason: string): TankRead => ({ ok: false, code, reason })
+
+/** Read a case into the form, or say in a sentence why the form cannot show it (the file itself is then the way to edit it). */
+export function readTankForm(json: unknown): TankRead {
+  if (!isObj(json) || !isObj(json.vof)) return no('noVof', 'the case has no vof block: it is not a tank with a liquid and a gas')
+  const mesh = obj(json.mesh)
+  const bounds = obj(mesh.bounds)
+  if (mesh.kind !== 'cartesian' || !isVec(bounds.min) || !isVec(bounds.max) || !isVec(mesh.cells)) return no('mesh', 'the mesh is not one plain block (mesh.kind "cartesian" with bounds and cells)')
+  if (mesh.grading !== undefined || mesh.regions !== undefined || mesh.sector !== undefined || mesh.wedge !== undefined || mesh.cyclic !== undefined) return no('mesh', 'the mesh is graded or made of several parts')
+  const [min, max, cells] = [bounds.min, bounds.max, mesh.cells]
+  const sides = caseSides(json)
+  if (!sides) return no('sides', 'a side of the block has no name or no rule in patches')
+  const gravity = obj(json.physics).gravity
+  if (!isVec(gravity)) return no('gravity', 'physics.gravity is not stated')
+  const flat = sides[4].kind === 'empty' && sides[5].kind === 'empty'
+  const up = gravity[2] < 0 ? 2 : 1
+  if (!(gravity[up] < 0) || gravity.some((g, i) => i !== up && g !== 0) || (flat && up === 2)) return no('gravity', 'gravity does not point straight down along -y or -z')
+  const axes: Vec3 = up === 2 ? [0, 1, 2] : flat ? [2, 0, 1] : [0, 2, 1]
+  const ship = <T,>(v: ArrayLike<T>): [T, T, T] => [v[axes[0]], v[axes[1]], v[axes[2]]]
+
+  const vof = json.vof
+  const phases = list(vof.phases).map(obj)
+  const phase = (p: Json): TankPhase | null => {
+    if (typeof p.name !== 'string' || !isNum(p.rho) || !(p.rho > 0)) return null
+    const mu = isNum(p.mu) ? p.mu : isNum(p.nu) ? tidy(p.nu * p.rho) : null
+    return mu === null ? null : { name: p.name, rho: p.rho, mu, cp: isNum(p.cp) ? p.cp : null, kappa: isNum(p.kappa) ? p.kappa : null }
+  }
+  const [liquid, gas] = [phase(obj(phases[0])), phase(obj(phases[1]))]
+  if (phases.length !== 2 || !liquid || !gas) return no('phases', 'vof.phases does not state two fluids with a density and a viscosity')
+  if (liquid.rho < gas.rho) return no('phases', 'the first of vof.phases is lighter than the second: the liquid comes first')
+
+  // The tank's shape.
+  const t = isObj(vof.tank) ? vof.tank : null
+  const shape = t ? t.shape : 'box'
+  if (shape !== 'box' && shape !== 'cylinder' && shape !== 'sphere') return no('tank', `vof.tank.shape "${String(shape)}" is not one the form knows`)
+  const box = ship([0, 1, 2].map((i) => tidy(max[i] - min[i])))
+  const form: TankForm = {
+    name: typeof json.name === 'string' && json.name ? json.name : 'tank',
+    flat, shape, size: box, axis: 'along', radius: Math.min(box[1], box[2]) / 2, length: box[0], headDepth: 0,
+    baffles: [], top: 'closed', level: null, cells: ship(cells), liquid, gas,
+    sigma: isNum(vof.sigma) ? vof.sigma : 0,
+    evaporation: null, wall: { kind: 'unstated' }, motion: null, endTime: 1,
+    accurateStep: isNum(obj(json.run).maxDeltaT) ? (obj(json.run).maxDeltaT as number) : null,
+  }
+  if (t && shape !== 'box') {
+    if (!isNum(t.radius) || !(t.radius > 0)) return no('tank', 'vof.tank.radius is not stated')
+    form.radius = t.radius
+    if (shape === 'cylinder') {
+      const a = axes.findIndex((x) => XYZ[x] === t.axis)
+      if (a < 0) return no('tank', 'vof.tank.axis is not x, y or z')
+      form.axis = SHIP[a]
+      if (flat ? a !== 0 : !isNum(t.length)) return no('tank', 'vof.tank.length is not stated')
+      if (!flat) form.length = t.length as number
+      const heads = t.heads
+      if (heads === 'hemisphere') form.headDepth = t.radius
+      else if (isObj(heads) && isNum(heads.ellipsoid)) form.headDepth = heads.ellipsoid
+      else if (heads !== undefined && heads !== 'flat') return no('tank', 'vof.tank.heads is not one the form knows')
+    }
+  }
+  const place = tankPlace(form, json, { axes, flat })
+  const rel = (v: Vec3): Vec3 => ship(v).map((x, i) => tidy(x - place.origin[i])) as Vec3
+  for (const [i, raw] of (t ? list(t.baffles) : []).entries()) {
+    const p = obj(raw)
+    const a = axes.findIndex((x) => XYZ[x] === p.normal)
+    if (a < 0 || !isNum(p.at) || (p.min !== undefined && !isVec(p.min)) || (p.max !== undefined && !isVec(p.max))) return no('tank', `vof.tank.baffles[${i}] is not one the form knows`)
+    const holes: TankHole[] = []
+    for (const q of list(p.holes).map(obj)) {
+      if (isVec(q.centre) && isNum(q.radius)) holes.push({ centre: rel(q.centre), radius: q.radius })
+      else if (isVec(q.min) && isVec(q.max)) holes.push({ min: rel(q.min), max: rel(q.max) })
+      else return no('tank', `vof.tank.baffles[${i}].holes is not one the form knows`)
+    }
+    form.baffles.push({ normal: SHIP[a], at: tidy(p.at - place.origin[a]), min: isVec(p.min) ? rel(p.min) : null, max: isVec(p.max) ? rel(p.max) : null, holes })
+  }
+
+  // Sides: walls all round, the top may be open.
+  const topSide = sides[2 * up + 1]
+  for (const [i, s] of sides.entries()) {
+    if (flat && i >= 4) continue
+    if (s.kind !== 'wall' && !(s === topSide && s.kind === 'open')) return no('sides', `the side ${s.name} is "${s.kind}": the form knows walls all round and an open top`)
+  }
+  form.top = topSide.kind === 'open' ? 'open' : 'closed'
+
+  // Evaporation and heat.
+  const initial = obj(json.initial)
+  const regions = list(initial.regions).map(obj)
+  const start = regions.length === 1 && initial.alpha === 0 && regions[0].alpha === 1 ? obj(regions[0].box) : null
+  if (isObj(vof.phaseChange)) {
+    const q = vof.phaseChange
+    if (q.model !== 'InterfaceHeat' || (q.kinetics !== undefined && q.kinetics !== null && q.kinetics !== 'none') || !isNum(q.TSat) || !isNum(q.latentHeat)) return no('evaporation', `the evaporation model ${String(q.model)}${q.kinetics ? ` with kinetics ${String(q.kinetics)}` : ''} is not the one the form sets (InterfaceHeat, the surface held at boiling)`)
+    if (!isNum(initial.T)) return no('evaporation', 'evaporation is on and initial.T is not stated')
+    form.evaporation = {
+      boilingT: q.TSat, latentHeat: q.latentHeat, gasT: initial.T, liquidT: start && isNum(regions[0].T) ? regions[0].T : initial.T,
+      layer: q.layer === 'age' ? 'age' : 'none', layerAge: isNum(q.initialAge) ? q.initialAge : 0,
+      renewal: q.renewal === 'breaking' || q.renewal === 'none' ? q.renewal : null,
+    }
+    const walls = t ? [t.T] : sides.filter((s, i) => s.kind === 'wall' && !(flat && i >= 4)).map((s) => s.T)
+    const kinds = walls.map(readWall)
+    form.wall = kinds.every((w) => JSON.stringify(w) === JSON.stringify(kinds[0])) ? kinds[0] : { kind: 'asWritten' }
+  }
+
+  // The level: one box of liquid that covers the tank from its floor.
+  if (start && isVec(start.min) && isVec(start.max)) {
+    const [lo, hi] = [start.min, start.max]
+    const covers = [0, 1, 2].every((i) => lo[i] <= min[i] + 1e-9 && (i === up || hi[i] >= max[i] - 1e-9))
+    const level = tidy(hi[up] - place.origin[2])
+    if (covers && level > 0 && level <= tankExtent(form)[2] + 1e-9) form.level = level
+  }
+
+  if (isObj(vof.motion)) {
+    const m = vof.motion
+    const centre = isVec(m.centre) ? rel(m.centre) : ([0, 0, 0] as Vec3)
+    const moves = noMoves()
+    for (const [key, names] of [['translation', ['surge', 'sway', 'heave']], ['rotation', ['roll', 'pitch', 'yaw']]] as const) {
+      for (let a = 0; a < 3; a++) {
+        for (const h of list(obj(m[key])[XYZ[axes[a]]]).map(obj)) {
+          if (!isNum(h.amplitude) || !isNum(h.period) || !(h.period > 0)) return no('motion', `vof.motion.${key} is not amplitudes and periods`)
+          moves[names[a]].push({ amplitude: h.amplitude, period: h.period, phase: isNum(h.phase) ? h.phase : 0 })
+        }
+      }
+    }
+    form.motion = { pivot: centre, ramp: isNum(m.rampTime) ? m.rampTime : 0, table: typeof m.table === 'string' ? m.table : null, moves }
+  }
+  const end = obj(json.run).endTime
+  if (!isNum(end) || !(end > 0)) return no('run', 'run.endTime is not stated')
+  form.endTime = end
+  return { ok: true, form, frame: { axes, flat } }
+}
+
+function readWall(v: unknown): TankWall {
+  if (v === undefined || v === null) return { kind: 'unstated' }
+  const t = obj(v)
+  if (t.type === 'zeroGradient') return { kind: 'insulated' }
+  if (t.type === 'fixedValue' && isNum(t.value)) return { kind: 'temperature', T: t.value }
+  if (t.type === 'fixedFluxTemperature' && isNum(t.q)) return { kind: 'flux', q: t.q }
+  return { kind: 'asWritten' }
+}
+
+/** Where the tank stands in the case, in ship order: its low corner, and the middle of its floor. A new size grows from the corner the file has. */
+function tankPlace(f: TankForm, json: Json | null, frame: TankFrame): { corner: Vec3; origin: Vec3 } {
+  const ext = tankExtent(f)
+  const corner: Vec3 = [0, 0, 0]
+  if (json) {
+    const b = obj(obj(json.mesh).bounds)
+    const [min, max] = [b.min as Vec3, b.max as Vec3]
+    const t = obj(obj(json.vof).tank)
+    const old = isVec(t.centre) && t.shape !== 'box' ? t.centre : null
+    for (let i = 0; i < 3; i++) {
+      const a = frame.axes[i]
+      corner[i] = min[a]
+      // A block that is larger than the tank in it: the corner of the tank itself.
+      if (old && !(frame.flat && i === 0)) corner[i] = tidy(old[a] - oldHalf(json, frame, i))
+      else if (t.shape !== undefined && t.shape !== 'box' && !(frame.flat && i === 0)) corner[i] = tidy((min[a] + max[a]) / 2 - oldHalf(json, frame, i))
+    }
+  }
+  return { corner, origin: [tidy(corner[0] + ext[0] / 2), tidy(corner[1] + ext[1] / 2), corner[2]] }
+}
+
+/** Half the extent of the case's own round tank on ship axis `i`. */
+function oldHalf(json: Json, frame: TankFrame, i: number): number {
+  const t = obj(obj(json.vof).tank)
+  const r = isNum(t.radius) ? t.radius : 0
+  if (t.shape === 'sphere' || XYZ[frame.axes[i]] !== t.axis) return r
+  const depth = t.heads === 'hemisphere' ? r : isObj(t.heads) && isNum(t.heads.ellipsoid) ? t.heads.ellipsoid : 0
+  return (isNum(t.length) ? t.length : 0) / 2 + depth
+}
+
+// ---------------------------------------------------------------------------
+// From the form to a case
+// ---------------------------------------------------------------------------
+
+const wallT = (w: TankWall): Json | undefined => (w.kind === 'temperature' ? { type: 'fixedValue', value: w.T } : w.kind === 'flux' ? { type: 'fixedFluxTemperature', q: w.q } : w.kind === 'insulated' ? { type: 'zeroGradient' } : undefined)
+
+/** Everything of a case that the form states, with `undefined` for what must not be there; `json` is the case it goes into. */
+function overlay(f: TankForm, json: Json | null, frame: TankFrame, topAsRead: TankForm['top'] | null): Json {
+  const { axes, flat } = frame
+  const back = (v: readonly number[]): Vec3 => {
+    const out: Vec3 = [0, 0, 0]
+    v.forEach((x, i) => (out[axes[i]] = tidy(x)))
+    return out
+  }
+  const ext = tankExtent(f)
+  const { corner, origin } = tankPlace(f, json, frame)
+  const abs = (v: readonly number[]): Vec3 => back(v.map((x, i) => x + origin[i]))
+  const heat = f.evaporation
+  const phase = (p: TankPhase, i: number): Json => {
+    const old = obj(list(obj(json?.vof).phases)[i])
+    const byNu = old.nu !== undefined && old.mu === undefined
+    return { name: p.name, rho: p.rho, ...(byNu ? { nu: tidy(p.mu / p.rho) } : { mu: p.mu }), cp: heat ? (p.cp ?? undefined) : undefined, kappa: heat ? (p.kappa ?? undefined) : undefined }
+  }
+  const plates = f.baffles.map((b) => ({
+    normal: XYZ[axes[SHIP.indexOf(b.normal)]],
+    at: tidy(b.at + origin[SHIP.indexOf(b.normal)]),
+    min: b.min ? abs(b.min) : undefined,
+    max: b.max ? abs(b.max) : undefined,
+    holes: b.holes.length ? b.holes.map((h) => ('radius' in h ? { centre: abs(h.centre), radius: h.radius } : { min: abs(h.min), max: abs(h.max) })) : undefined,
+  }))
+  const oldTank = obj(obj(json?.vof).tank)
+  const T = heat ? (f.wall.kind === 'asWritten' ? oldTank.T : wallT(f.wall)) : undefined
+  const middle = back([origin[0], origin[1], corner[2] + ext[2] / 2])
+  if (flat) middle[axes[0]] = isVec(oldTank.centre) ? oldTank.centre[axes[0]] : middle[axes[0]]
+  const tank: Json | undefined =
+    f.shape === 'box'
+      ? // A plain box needs no vof.tank, and without it both programs run the case.
+        plates.length || oldTank.shape === 'box'
+        ? { shape: 'box', axis: undefined, centre: undefined, radius: undefined, length: undefined, heads: undefined, baffles: plates.length ? plates : undefined, T }
+        : undefined
+      : {
+          shape: f.shape,
+          axis: f.shape === 'cylinder' ? XYZ[axes[SHIP.indexOf(f.axis)]] : undefined,
+          centre: middle,
+          radius: f.radius,
+          length: f.shape === 'cylinder' && !flat ? f.length : undefined,
+          heads: f.shape !== 'cylinder' || flat ? undefined : f.headDepth === 0 ? 'flat' : f.headDepth === f.radius ? 'hemisphere' : { ellipsoid: f.headDepth },
+          baffles: plates.length ? plates : undefined,
+          T,
+        }
+
+  const moves = f.motion?.moves ?? noMoves()
+  const set = (names: readonly TankMove[]): Json | undefined => {
+    const out: Json = {}
+    names.forEach((n, a) => (out[XYZ[axes[a]]] = moves[n].length ? moves[n].map((h) => ({ amplitude: h.amplitude, period: h.period, phase: h.phase || undefined })) : undefined))
+    return names.some((n) => moves[n].length) ? out : undefined
+  }
+  const motion = f.motion && { centre: abs(f.motion.pivot), rampTime: f.motion.table ? undefined : f.motion.ramp || undefined, translation: f.motion.table ? undefined : set(['surge', 'sway', 'heave']), rotation: f.motion.table ? undefined : set(['roll', 'pitch', 'yaw']), table: f.motion.table ?? undefined }
+
+  // Patches: the file's own rules with another T, unless the top opens or closes.
+  const openT = heat ? { type: 'inletOutlet', inletValue: heat.gasT } : undefined
+  const names = (json ? obj(obj(json.mesh).boundaries) : TANK_SIDES[flat ? 'flat' : 'full']) as Record<string, string>
+  const topName = names[SIDES[2 * axes[2] + 1]]
+  let patches: Json[]
+  if (json && topAsRead === f.top) {
+    const wallRules = new Set((caseSides(json) ?? []).filter((s, i) => s.kind === 'wall' && !(flat && i >= 4)).map((s) => s.rule))
+    patches = list(json.patches).map((p, i) => ({ match: obj(p).match, T: f.wall.kind === 'asWritten' && heat ? obj(p).T : wallRules.has(i) ? T : obj(p).kind === 'open' ? openT : undefined }))
+  } else {
+    const literal = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    patches = [
+      ...(flat ? [{ match: `(${literal(names.zmin)}|${literal(names.zmax)})`, kind: 'empty' }] : []),
+      ...(f.top === 'open' ? [{ match: literal(topName), kind: 'open', p: { type: 'fixedValue', value: 0 }, T: openT }] : []),
+      { match: '.*', kind: 'wall', T },
+    ]
+  }
+
+  const initial: Json = { T: heat ? heat.gasT : undefined }
+  if (f.level !== null) {
+    const old = obj(obj(list(obj(json?.initial).regions)[0]).box)
+    const top = origin[2] + f.level
+    const lo = back(corner.map((v) => v - 1))
+    const hi = back(corner.map((v, i) => (i === 2 ? top : v + ext[i] + 1)))
+    if (isVec(old.min) && isVec(old.max)) {
+      // The file's own box, where it still covers the tank.
+      for (let i = 0; i < 3; i++) {
+        const a = axes[i]
+        if (old.min[a] <= corner[i]) lo[a] = old.min[a]
+        if (i < 2 && old.max[a] >= corner[i] + ext[i]) hi[a] = old.max[a]
+      }
+    }
+    initial.alpha = 0
+    initial.regions = [{ box: { min: lo, max: hi }, alpha: 1, T: heat ? heat.liquidT : undefined }]
+  }
+  return {
+    name: f.name,
+    mesh: { bounds: { min: back(corner), max: back(corner.map((v, i) => v + ext[i])) }, cells: back(f.cells) },
+    vof: {
+      phases: [phase(f.liquid, 0), phase(f.gas, 1)],
+      sigma: f.sigma,
+      motion: motion ?? undefined,
+      phaseChange: heat ? { model: 'InterfaceHeat', TSat: heat.boilingT, latentHeat: heat.latentHeat, layer: heat.layer, initialAge: heat.layer === 'age' && heat.layerAge ? heat.layerAge : undefined, renewal: heat.renewal ?? undefined } : undefined,
+      tank,
+    },
+    patches,
+    initial,
+    run: { endTime: f.endTime, maxDeltaT: f.accurateStep ?? undefined },
+  }
+}
+
+const TANK_SIDES = {
+  flat: { xmin: 'leftWall', xmax: 'rightWall', ymin: 'floor', ymax: 'top', zmin: 'back', zmax: 'front' },
+  full: { xmin: 'foreWall', xmax: 'aftWall', ymin: 'portWall', ymax: 'starboardWall', zmin: 'floor', zmax: 'top' },
+} as const
+
+export interface TankEdit {
+  path: Array<string | number>
+  /** undefined takes the key away. */
+  value: unknown
+}
+
+/** An object without its undefined members, or undefined when it is itself. */
+function clean(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(clean)
+  if (!isObj(v)) return v
+  return Object.fromEntries(Object.entries(v).filter(([, x]) => x !== undefined).map(([k, x]) => [k, clean(x)]))
+}
+
+function difference(a: unknown, b: unknown, path: Array<string | number>, out: TankEdit[]): void {
+  if (isObj(a) && isObj(b)) {
+    for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) difference(a[k], b[k], [...path, k], out)
+  } else if (Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every(isObj) && b.every(isObj)) {
+    a.forEach((v, i) => difference(v, b[i], [...path, i], out))
+  } else if (JSON.stringify(clean(a)) !== JSON.stringify(clean(b))) out.push({ path, value: clean(b) })
+}
+
+/** The edits that bring a case to the form; none when nothing was changed. Throws when the form cannot show the case. */
+export function tankEdits(json: unknown, form: TankForm): TankEdit[] {
+  const read = readTankForm(json)
+  if (!read.ok) throw new Error(read.reason)
+  const out: TankEdit[] = []
+  const before = overlay(read.form, json as Json, read.frame, read.form.top)
+  const f = { ...form, flat: read.form.flat }
+  difference(before, overlay(f, json as Json, read.frame, read.form.top), [], out)
+  // A form that is saved with evaporation states the walls: without T one program insulates them and the other holds them.
+  if (out.length && f.evaporation && f.wall.kind === 'unstated') return tankEdits(json, { ...form, wall: { kind: 'insulated' } })
+  return out
+}
+
+/** A tank all three buttons run: open at the top, or the accurate program could not evaporate in it. */
+export function newTankForm(): TankForm {
+  const q = TANK_FLUIDS[0]
+  const f: TankForm = {
+    name: 'tank', flat: false, shape: 'box', size: [2, 1, 1], axis: 'along', radius: 0.5, length: 1, headDepth: 0.25, baffles: [], top: 'open', level: 0.5, cells: [80, 40, 40],
+    liquid: { ...q.liquid }, gas: { ...q.gas }, sigma: q.sigma, evaporation: null, wall: { kind: 'insulated' },
+    motion: { pivot: [0, 0, 0], ramp: 2, table: null, moves: { ...noMoves(), roll: [{ amplitude: 3, period: 2, phase: 0 }] } },
+    endTime: 10, accurateStep: null,
+  }
+  return { ...withTankEvaporation(f, true), accurateStep: tankAccurateStep(f) }
+}
+
+/** The new case's text: what the form states, and settings as in cases/sloshingTank.jsonc. */
+export function newTankCase(form: TankForm, schemaPath = '../docs/schema/case-1.json'): string {
+  const f: TankForm = { ...form, level: form.level ?? tankExtent(form)[2] / 2, wall: form.wall.kind === 'unstated' || form.wall.kind === 'asWritten' ? { kind: 'insulated' } : form.wall }
+  const frame: TankFrame = { axes: f.flat ? [2, 0, 1] : [0, 1, 2], flat: f.flat }
+  const o = clean(overlay(f, null, frame, null)) as Record<string, Json>
+  const step = f.accurateStep ?? tankAccurateStep(f)
+  const fluid = TANK_FLUIDS.find((q) => q.id === tankFluidOf(f))
+  const json: Json = {
+    $schema: schemaPath,
+    name: f.name,
+    mesh: { kind: 'cartesian', ...o.mesh, boundaries: TANK_SIDES[f.flat ? 'flat' : 'full'] },
+    physics: { gravity: f.flat ? [0, -G, 0] : [0, 0, -G], fluid: { nu: tidy(f.liquid.mu / f.liquid.rho), Pr: 0.71, Prt: 0.85, TRef: f.evaporation?.boilingT ?? 293.15 }, buoyancy: 'densityRatio' },
+    vof: { ...o.vof, alpha: { cAlpha: 1, maxAlphaCo: 0.5, maxAlphaSubCycles: 100, nAlphaLimiterIters: 3 } },
+    patches: o.patches,
+    initial: { U: [0, 0, 0], p: 0, ...o.initial },
+    numerics: {
+      algorithm: { kind: 'PIMPLE', correctors: 3 },
+      ddt: 'Euler',
+      div: { default: 'Gauss upwind', 'div(rhoPhi,U)': 'Gauss linearUpwind grad(U)' },
+      grad: 'Gauss linear',
+      laplacian: { snGrad: 'uncorrected', nonOrthogonalCorrectors: 0 },
+      relaxation: { U: 1 },
+      solvers: [
+        { match: 'p_rgh', solver: 'PCG', preconditioner: 'DIC', tolerance: 1e-8, relTol: 0.001, maxIter: 2000 },
+        { match: 'U', solver: 'PBiCGStab', preconditioner: 'diagonal', tolerance: 1e-8, relTol: 0, maxIter: 200 },
+        ...(f.evaporation ? [{ match: 'T', solver: 'PBiCGStab', preconditioner: 'diagonal', tolerance: 1e-10, relTol: 0, maxIter: 500 }] : []),
+      ],
+    },
+    run: { endTime: f.endTime, deltaT: Number((step / 4).toPrecision(2)), maxDeltaT: step, adjustTimeStep: true, maxCo: 0.4 },
+  }
+  const head = [
+    `// ${f.name}: a tank made with the studio's tank form.`,
+    '// Fast: ofgpu-ultrafast. Accurate: ofgpu-vof (not with vof.tank, which it does not know).',
+    `// ${f.flat ? 'A slice across the ship: x is across, y is up, z is the thickness of the slice.' : 'x is along the ship, y across it, z up.'}`,
+    `// The fluids' numbers: ${fluid ? fluid.source : "the user's own"}.`,
+  ]
+  return `${head.join('\n')}\n${pretty(json, '')}\n`
+}
+
+/** JSON with short values on one line, as the case files are written. */
+function pretty(v: unknown, pad: string): string {
+  const flat = JSON.stringify(v, null, 1).replace(/\n\s*/g, ' ')
+  if (typeof v !== 'object' || v === null || (pad !== '' && flat.length + pad.length < 110)) return Array.isArray(v) ? flat.replace(/^\[ /, '[').replace(/ \]$/, ']').replace(/\[ (-?[\d.])/g, '[$1').replace(/([\d]) \]/g, '$1]') : flat.replace(/\[ (-?[\d.])/g, '[$1').replace(/([\d]) \]/g, '$1]')
+  const more = pad + '  '
+  if (Array.isArray(v)) return `[\n${v.map((x) => more + pretty(x, more)).join(',\n')}\n${pad}]`
+  return `{\n${Object.entries(v).map(([k, x]) => `${more}${JSON.stringify(k)}: ${pretty(x, more)}`).join(',\n')}\n${pad}}`
+}
+
+// ---------------------------------------------------------------------------
+// What is wrong with a form, and what is worth knowing
+// ---------------------------------------------------------------------------
+
+export type TankNoteLevel = 'error' | 'warning' | 'info'
+export interface TankNote {
+  level: TankNoteLevel
+  code: string
+  ko: string
+  en: string
+}
+
+export const tankNoteText = (n: TankNote, locale: Locale): string => (locale === 'ko' ? n.ko : n.en)
+
+const MOVE_WORDS: Record<TankMove, [string, string]> = { surge: ['앞뒤 이동', 'surge'], sway: ['좌우 이동', 'sway'], heave: ['위아래 이동', 'heave'], roll: ['좌우로 기욺(롤)', 'roll'], pitch: ['앞뒤로 기욺(피치)', 'pitch'], yaw: ['방향 돌기(요)', 'yaw'] }
+const short = (v: number, n = 3): string => String(Number(v.toPrecision(n)))
+
+/** Errors stop a save; warnings and the rest are shown beside the form. */
+export function tankNotes(f: TankForm): TankNote[] {
+  const out: TankNote[] = []
+  const add = (level: TankNoteLevel, code: string, ko: string, en: string) => out.push({ level, code, ko, en })
+  const ext = tankExtent(f)
+  if (!ext.every((v) => v > 0)) add('error', 'size', '탱크 크기는 모두 0보다 커야 합니다.', 'Every size of the tank must be above zero.')
+  if (f.level !== null && !(f.level > 0 && f.level < ext[2])) add('error', 'level', `액체 높이는 0과 탱크 높이 ${short(ext[2])} m 사이여야 합니다.`, `The liquid's level must be between 0 and the tank's height, ${short(ext[2])} m.`)
+  const total = f.cells[0] * f.cells[1] * f.cells[2]
+  if (f.cells.some((n, i) => !Number.isInteger(n) || n > 2048 || n < (f.flat && i === 0 ? 1 : 2)) || total > 4e8) add('error', 'cells', '칸 수는 방향마다 2~2048개, 모두 4억 개까지입니다.', 'Each direction takes 2 to 2048 cells, and all together 400 million.')
+  if (!(f.liquid.rho > f.gas.rho)) add('error', 'density', '액체가 기체보다 무거워야 합니다.', 'The liquid must be denser than the gas.')
+  if (f.flat && f.shape === 'sphere') add('error', 'flatSphere', '구형 탱크는 단면으로 풀 수 없습니다. 누운 원통을 고르세요.', 'A sphere cannot be run as a slice; take a lying cylinder.')
+  if (f.flat && f.shape === 'cylinder' && f.axis !== 'along') add('error', 'flatAxis', '단면으로 풀 때 원통은 배의 길이 방향으로 누워 있어야 합니다.', 'In a slice the cylinder lies along the ship.')
+  if (f.shape !== 'box' && f.top === 'open') add('info', 'openRound', '둥근 탱크를 위가 열린 것으로 두면 계산 상자의 윗면만 열립니다. 탱크 벽은 그대로 막혀 있습니다.', "With a round tank an open top opens the box round it only; the tank's own wall stays closed.")
+  f.baffles.forEach((b, i) => {
+    const a = SHIP.indexOf(b.normal)
+    const [lo, hi] = a === 2 ? [0, ext[2]] : [-ext[a] / 2, ext[a] / 2]
+    const h = ext[a] / f.cells[a]
+    if (f.flat && a === 0) add('error', 'baffleFlat', `칸막이 ${i + 1}: 단면에는 길이 방향을 막는 칸막이를 넣을 수 없습니다.`, `Baffle ${i + 1}: a slice cannot hold a plate across the ship's length.`)
+    else if (!(b.at > lo + h / 2 && b.at < hi - h / 2)) add('error', 'baffle', `칸막이 ${i + 1}: 위치 ${short(b.at)} m가 탱크 벽에 닿거나 밖에 있습니다.`, `Baffle ${i + 1}: its place, ${short(b.at)} m, is on a wall of the tank or outside.`)
+  })
+  const heat = f.evaporation
+  if (heat) {
+    if ([f.liquid, f.gas].some((p) => !p.cp || !p.kappa)) add('error', 'heatNumbers', '증발을 계산하려면 액체와 기체의 비열과 열전도도가 필요합니다.', 'Evaporation needs the specific heat and the conductivity of both fluids.')
+    if (heat.layer === 'none') add('warning', 'layer', '표면 바로 아래의 얇은 온도층을 계산하지 않습니다. 칸이 그 층보다 크면 증발량이 크게 어긋납니다. 빠른 계산은 이 설정을 받지 않습니다.', "The thin warm layer under the surface is left to the cells; on cells wider than the layer the evaporation is far off. The fast program refuses this setting.")
+    if (heat.liquidT <= heat.boilingT) add('info', 'cold', '액체가 끓는점보다 따뜻하지 않아 액체의 열로는 증발하지 않습니다.', "The liquid is not above its boiling point, so its own heat evaporates nothing.")
+    if (f.wall.kind === 'unstated') add('warning', 'wall', '벽의 온도 조건이 파일에 없습니다. 빠른 계산은 단열로, 정확한 계산은 처음 온도로 고정한 벽으로 풀어 서로 다른 문제가 됩니다. 고쳐서 저장하면 단열로 적습니다.', 'The file states nothing for the walls. The fast program insulates them and the accurate one holds them at their first temperature: two different problems. Saving a change writes them as insulated.')
+  }
+  if (f.motion && !f.motion.table) {
+    const all = TANK_MOVES.flatMap((m) => f.motion!.moves[m])
+    if (!all.length) add('error', 'still', '움직임을 켰지만 진폭과 주기가 하나도 없습니다.', 'The motion is on and has no amplitude and period.')
+    if (all.some((h) => !(h.period > 0))) add('error', 'period', '움직임의 주기는 0보다 커야 합니다.', 'A period must be above zero.')
+    if (TANK_MOVES.some((m) => f.motion!.moves[m].length > TANK_MAX_HARMONICS)) add('error', 'harmonics', `한 방향에 겹칠 수 있는 움직임은 ${TANK_MAX_HARMONICS}개까지입니다.`, `One direction takes ${TANK_MAX_HARMONICS} harmonics.`)
+    if (f.flat && (['surge', 'pitch', 'yaw'] as const).some((m) => f.motion!.moves[m].length)) add('error', 'flatMotion', '단면으로 풀 때는 좌우 이동, 위아래 이동, 롤만 줄 수 있습니다.', 'A slice takes sway, heave and roll only.')
+  }
+  if (out.some((n) => n.level === 'error')) return out
+
+  for (const r of tankResonances(f).filter((r) => r.near)) {
+    const [ko, en] = MOVE_WORDS[r.move]
+    add('warning', 'resonance', `${ko} 주기 ${short(r.period)} s가 액체의 고유 주기 ${short(r.own)} s와 20 % 안으로 가깝습니다. 출렁임이 크게 자랄 수 있습니다.`, `The ${en} period, ${short(r.period)} s, is within 20 % of the liquid's own, ${short(r.own)} s: the sloshing can grow large.`)
+  }
+  if (f.motion?.table) add('info', 'table', '표로 준 움직임은 고유 주기와 견주지 않습니다.', "A motion from a table is not compared with the liquid's own period.")
+  if (f.baffles.length) add('info', 'platesPeriod', '고유 주기는 칸막이가 없는 탱크의 값입니다.', "The liquid's own period is that of the tank without its baffles.")
+  if (tankAccurateBar(f) === 'sealed') add('info', 'sealed', '위가 막힌 탱크의 증발은 빠른 계산만 풉니다. 정확한 계산은 증기가 빠져나갈 곳이 있어야 합니다. 정확한 계산과 견주려면 "탱크 위"를 열림으로 바꾸세요.', 'Only the fast program evaporates in a closed tank: the accurate one needs a way out for the vapour. To compare with it, open the top of the tank.')
+  if (tankAccurateBar(f) === 'shape') add('info', 'shape', '정확한 계산 프로그램은 이 탱크 모양이나 칸막이를 모릅니다. 빠른 계산만 됩니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다.', 'The accurate program does not know this shape or these baffles: only the fast one runs it, and is checked against itself on finer cells.')
+  if (f.flat) add('info', 'slice', `두께 ${short(ext[0])} m인 단면의 값입니다. 질량(kg)도 이 두께만큼의 양입니다.`, `A slice ${short(ext[0])} m thick: masses (kg) are those of the slice.`)
+  if (f.level !== null) {
+    const h = ext[2] / f.cells[2]
+    const off = Math.abs(f.level / h - Math.round(f.level / h))
+    // A cell is filled when its centre lies in the liquid: with the level on the centres, rounding decides cell by cell.
+    if (off > 0.49 && !tankNeedsFast(f)) add('warning', 'levelMiddle', `액체 높이 ${short(f.level)} m가 칸의 한가운데(칸 ${short(h * 1000)} mm)입니다. 정확한 계산은 이때 수면이 고르지 않게 시작합니다. 높이나 칸 크기를 조금 바꾸세요.`, `The level, ${short(f.level)} m, runs through the middle of the cells (${short(h * 1000)} mm): the accurate program then starts with an uneven surface. Change the level or the cell a little.`)
+    else if (off > 0.01 && !tankNeedsFast(f)) add('info', 'levelCells', `정확한 계산은 처음 액체를 칸 단위로 채웁니다. 높이를 칸 크기(${short(h * 1000)} mm)의 배수로 두면 두 계산의 액체 양이 같습니다.`, `The accurate program fills whole cells at the start: a level that is a multiple of the cell, ${short(h * 1000)} mm, gives both programs the same amount of liquid.`)
+  }
+  if (total > 5e7) add('warning', 'many', '칸이 5천만 개를 넘습니다. 그래픽카드 메모리가 모자랄 수 있습니다.', 'More than 50 million cells: the card may run out of memory.')
+  return out
+}
+
+/** ofgpu-vof does not know vof.tank, so a tank that needs it runs in the fast program alone. */
+export const tankNeedsFast = (f: TankForm): boolean => tankAccurateBar(f) !== null
+
+/** Why ofgpu-vof refuses this tank: it reads no vof.tank, and evaporates only where a side lets the vapour out. */
+export function tankAccurateBar(f: TankForm): 'shape' | 'sealed' | null {
+  if (f.shape !== 'box' || f.baffles.length > 0) return 'shape'
+  return f.evaporation && f.top === 'closed' ? 'sealed' : null
+}
+
+/** The form in a few lines for the agent: sizes, amounts and periods, computed. */
+export function tankSummary(f: TankForm): Record<string, unknown> {
+  const whole = tankVolume(f, tankExtent(f)[2])
+  const filled = f.level === null ? null : tankVolume(f, f.level)
+  const own = tankPeriods(f)
+  const cost = tankCost(f)
+  return {
+    extentAlongAcrossUp_m: tankExtent(f), tankVolume_m3: Number(whole.toPrecision(5)), liquidVolume_m3: filled === null ? null : Number(filled.toPrecision(5)),
+    fillPercentOfVolume: filled === null ? null : Number(((100 * filled) / whole).toPrecision(4)), liquidMass_kg: filled === null ? null : Number((filled * f.liquid.rho).toPrecision(5)),
+    cells: cost.cells, cellSize_m: tankCellSize(f).map((v) => Number(v.toPrecision(4))),
+    ownPeriod_s: { along: own.along && Number(own.along.toPrecision(4)), across: own.across && Number(own.across.toPrecision(4)) },
+    estimatedWallTime_s: { fast: Number(cost.fast.toPrecision(2)), accurate: tankNeedsFast(f) ? null : Number(cost.accurate.toPrecision(2)), note: 'rough estimate, from speeds measured on an RTX 5070 Ti' },
+    fluid: tankFluidOf(f) ?? 'custom',
+  }
+}
+
+// ---------------------------------------------------------------------------
+// tankHistory.csv
+// ---------------------------------------------------------------------------
+
+export interface TankHistory {
+  columns: string[]
+  /** One value per column; null where the program left it empty. */
+  rows: Array<Array<number | null>>
+  /** Rows in the file, which `rows` may be thinned from. */
+  total: number
+}
+
+/** The table as the program wrote it. A last line without its end (a run still writing) is left out. */
+export function parseTankHistory(text: string): TankHistory {
+  const lines = text.split('\n')
+  if (lines.length < 2) return { columns: [], rows: [], total: 0 }
+  lines.pop()
+  const columns = lines[0].trim().split(',')
+  const rows = lines.slice(1).map((l) => l.trim().split(',').map((v) => (v === '' || !Number.isFinite(Number(v)) ? null : Number(v)))).filter((r) => r.length === columns.length)
+  return { columns, rows, total: rows.length }
+}
+
+/** At most about `max` of the rows, each as it is in the file: from every stretch the first, and the lowest and highest of the columns named. */
+export function thinTankHistory(h: TankHistory, max: number, keep: readonly string[] = ['cx', 'cy', 'cz', 'interfaceArea', 'liquidMassRate']): TankHistory {
+  const cols = keep.map((k) => h.columns.indexOf(k)).filter((i) => i >= 0)
+  if (h.rows.length <= max) return h
+  const parts = Math.max(1, Math.floor(max / (1 + 2 * cols.length)))
+  const pick = new Set<number>([h.rows.length - 1])
+  for (let p = 0; p < parts; p++) {
+    const [a, b] = [Math.floor((p * h.rows.length) / parts), Math.floor(((p + 1) * h.rows.length) / parts)]
+    pick.add(a)
+    for (const c of cols) {
+      let [lo, hi] = [a, a]
+      for (let i = a; i < b; i++) {
+        if ((h.rows[i][c] ?? 0) < (h.rows[lo][c] ?? 0)) lo = i
+        if ((h.rows[i][c] ?? 0) > (h.rows[hi][c] ?? 0)) hi = i
+      }
+      pick.add(lo)
+      pick.add(hi)
+    }
+  }
+  return { ...h, rows: [...pick].sort((a, b) => a - b).map((i) => h.rows[i]) }
+}
+
+/** The lines of a run's log that a reader of its numbers must see, as the program wrote them. */
+export function tankRunWords(log: readonly string[]): { said: string[]; broke: boolean | null } {
+  const said = log.map((l) => l.trim()).filter((l) => /^(evaporated:? |liquid volume: |the surface (broke|did not break|passes)|liquid left through|note: )/.test(l) || /\bNOT applied\b/.test(l) || /^warning/i.test(l))
+  const broke = said.some((l) => l.startsWith('the surface broke')) ? true : said.some((l) => l.startsWith('the surface did not break')) ? false : null
+  return { said: [...new Set(said)].slice(0, 40), broke }
+}

@@ -6,7 +6,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { CutPlaneSpec, DatasetOpenResponse, DatasetProgress, DatasetSource, DatasetStage, FieldComponent, FieldTimeInfo, GeometryFidelity, IsoSurfaceInfo, IsoSurfaceSpec, PlaneCutInfo, PointLocateInfo, RegionEntry, ResultsResponse, StreamlineInfo, StreamlineSpec, ViewerDataset } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
-import { buildCartesianGrid, cartesianBoundarySurface, cartesianCellCenters, type CartesianGrid } from '../formats/cartesian.js'
+import { BOX_FACES, buildCartesianGrid, cartesianBoundarySurface, cartesianCellCenters, type CartesianGrid, type CartesianSpec } from '../formats/cartesian.js'
 import { readCaseJsonc, type CaseJsoncInfo } from '../formats/casejsonc.js'
 import type { SurfaceGeometry } from '../formats/geometry.js'
 import { readOwnerHeaderNote } from '../formats/polymesh.js'
@@ -138,9 +138,30 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
     warnings: string[]
   }
 
+  /** The block a .vti result is on, with the case's patches when the case states the same block. The file has the word: the fast solver may have run on other cells. */
+  async function imageGrid(entry: Entry): Promise<CartesianSpec | null> {
+    const first = entry.series.times.find((t) => t.source.kind === 'vtu')
+    if (first?.source.kind !== 'vtu' || !/\.vti$/i.test(first.source.fileAbs)) return null
+    const { image } = await readVtuInfo(first.source.fileAbs)
+    if (!image) return null
+    const max = image.origin.map((o, i) => o + image.cells[i] * image.spacing[i]) as [number, number, number]
+    const stated = entry.caseInfo?.mesh
+    const near = (a: readonly number[], b: readonly number[]) => a.every((v, i) => Math.abs(v - b[i]) <= 1e-5 * (max[i] - image.origin[i]))
+    if (stated && stated.cells.every((n, i) => n === image.cells[i]) && near(image.origin, stated.bounds.min) && near(max, stated.bounds.max)) return stated
+    const boundaries = Object.fromEntries(BOX_FACES.map((f) => [f, f])) as CartesianSpec['boundaries']
+    return { bounds: { min: image.origin, max }, cells: image.cells, grading: null, boundaries, regions: [], cyclic: [], patchTypes: {} }
+  }
+
   async function buildGeometry(entry: Entry): Promise<BuiltGeometry> {
     const { root, caseInfo, series } = entry
     const warnings: string[] = []
+    const image = await imageGrid(entry)
+    if (image) {
+      const cellCount = image.cells[0] * image.cells[1] * image.cells[2]
+      const grid = buildCartesianGrid(image)
+      if (entry.series.fields.some((f) => f.name === 'open')) warnings.push('the tank is inside this block of cells: "open" is the part of each cell that is in it, and its iso-surface at 0.5 is the wall')
+      return { geometry: { source: 'cartesian', fidelity: 'exact', grid, cellCount, pointCount: null, cellCenters: null }, surface: cartesianBoundarySurface(grid, image), warnings }
+    }
     if (caseInfo?.mesh) {
       const grid = buildCartesianGrid(caseInfo.mesh)
       const surface = cartesianBoundarySurface(grid, caseInfo.mesh)
@@ -287,7 +308,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
     const needed = ['surface.positions', 'surface.normals', 'surface.indices', 'surface.cellOfTri', ...(manifest.surface.pointOfVertex ? ['surface.pointOfVertex'] : []), ...(manifest.grid ? ['grid.x', 'grid.y', 'grid.z'] : [])]
     for (const key of needed) if (!(await blobs.exists(entry.id, key))) return false
     let grid: CartesianGrid | null = null
-    if (entry.caseInfo?.mesh && manifest.source === 'cartesian') grid = buildCartesianGrid(entry.caseInfo.mesh)
+    if (entry.caseInfo?.mesh && manifest.source === 'cartesian' && !(await imageGrid(entry))) grid = buildCartesianGrid(entry.caseInfo.mesh)
     else if (manifest.grid) {
       const [x, y, z] = await Promise.all([blobs.get(entry.id, 'grid.x'), blobs.get(entry.id, 'grid.y'), blobs.get(entry.id, 'grid.z')])
       if (!x || !y || !z) return false
@@ -645,12 +666,12 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
   }
 
   async function cellCountOf(root: ResultRoot, caseInfo: CaseJsoncInfo | null): Promise<number | null> {
-    if (caseInfo?.mesh) return caseInfo.mesh.cells[0] * caseInfo.mesh.cells[1] * caseInfo.mesh.cells[2]
+    if (caseInfo?.mesh && !root.vtk.some((v) => v.kind === 'vti')) return caseInfo.mesh.cells[0] * caseInfo.mesh.cells[1] * caseInfo.mesh.cells[2]
     if (root.polyMeshDirAbs) {
       const note = await readOwnerHeaderNote(root.polyMeshDirAbs).catch(() => ({}) as Record<string, number>)
       if (Number.isFinite(note.nCells)) return note.nCells
     }
-    let vtuAbs = root.vtk.find((v) => v.kind === 'vtu')?.abs ?? null
+    let vtuAbs = root.vtk.find((v) => v.kind === 'vtu' || v.kind === 'vti')?.abs ?? null
     const pvd = root.vtk.find((v) => v.kind === 'pvd')
     if (!vtuAbs && pvd) {
       const first = (await readPvd(pvd.abs).catch(() => []))[0]
@@ -677,7 +698,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       root: toWorkspaceRel(config.workspaceRoot, root.rootAbs),
       caseJsonc: root.caseJsoncAbs ? toWorkspaceRel(config.workspaceRoot, root.caseJsoncAbs) : null,
       hasPolyMesh: root.hasPolyMesh,
-      hasVtu: root.vtk.some((v) => v.kind === 'vtu' || v.kind === 'pvd'),
+      hasVtu: root.vtk.some((v) => v.kind !== 'vtp'),
       times: dirs.map((d, i) => ({ label: d.name, value: d.value ?? i, fields: d.fields })),
       vtk: root.vtk.map((v) => ({ path: toWorkspaceRel(config.workspaceRoot, v.abs), kind: v.kind })),
       cellCount: await cellCountOf(root, caseInfo),

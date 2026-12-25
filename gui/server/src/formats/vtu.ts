@@ -2,6 +2,8 @@
 // emits: appended raw binary, LittleEndian, header_type UInt64, VTK_POLYHEDRON
 // (42) with faces/faceoffsets, four fresh points per face centred on the face
 // centroid. Reading is chunked (never readFile of a GB-scale file).
+// A .vti (ImageData, uniform cells, x fastest: what ofgpu-ultrafast writes) has
+// the same appended blocks and no points: `image` is then its grid.
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { emptyBounds, extendBounds, patchColor, type Bounds, type SurfaceGeometry } from './geometry.js'
@@ -31,6 +33,8 @@ export interface VtuInfo {
   /** FieldData TIME if present. */
   time: number | null
   fileBytes: number
+  /** The grid of a .vti; null for an unstructured file. */
+  image: { cells: [number, number, number]; origin: [number, number, number]; spacing: [number, number, number] } | null
 }
 
 const VTK_POLYHEDRON = 42
@@ -57,6 +61,13 @@ export function parseVtuHead(text: string, filePath: string): Omit<VtuInfo, 'app
   let nCells = 0
   let byteOrder: VtuInfo['byteOrder'] = 'LittleEndian'
   let headerType: VtuInfo['headerType'] = 'UInt32'
+  let image: VtuInfo['image'] = null
+  let whole = ''
+  const three = (s: string | undefined, what: string): [number, number, number] => {
+    const v = (s ?? '').trim().split(/\s+/).map(Number)
+    if (v.length !== 3 || !v.every(Number.isFinite)) throw new Error(`${filePath}: ${what} "${s ?? ''}" is not three numbers`)
+    return [v[0], v[1], v[2]]
+  }
   for (const m of text.matchAll(/<(\/?)([A-Za-z]+)([^>]*?)\/?>/g)) {
     const closing = m[1] === '/'
     const tag = m[2]
@@ -67,9 +78,20 @@ export function parseVtuHead(text: string, filePath: string): Omit<VtuInfo, 'app
     if (closing) continue
     const a = attrs(m[3])
     if (tag === 'VTKFile') {
-      if (a.type && a.type !== 'UnstructuredGrid') throw new Error(`${filePath}: VTKFile type ${a.type} is not UnstructuredGrid`)
+      if (a.type && a.type !== 'UnstructuredGrid' && a.type !== 'ImageData') throw new Error(`${filePath}: VTKFile type ${a.type} is not UnstructuredGrid or ImageData`)
       if (a.byte_order === 'BigEndian') byteOrder = 'BigEndian'
       if (a.header_type === 'UInt64') headerType = 'UInt64'
+    } else if (tag === 'ImageData') {
+      whole = (a.WholeExtent ?? '').trim()
+      const e = whole.split(/\s+/).map(Number)
+      const origin = three(a.Origin, 'Origin')
+      const spacing = three(a.Spacing, 'Spacing')
+      const cells: [number, number, number] = [e[1] - e[0], e[3] - e[2], e[5] - e[4]]
+      if (!cells.every((n) => Number.isInteger(n) && n > 0) || !spacing.every((h) => h > 0)) throw new Error(`${filePath}: WholeExtent "${whole}" with spacing ${spacing.join(' ')} is not a grid of cells`)
+      image = { cells, origin: [origin[0] + e[0] * spacing[0], origin[1] + e[2] * spacing[1], origin[2] + e[4] * spacing[2]], spacing }
+      nCells = cells[0] * cells[1] * cells[2]
+    } else if (tag === 'Piece' && image) {
+      if ((a.Extent ?? '').trim() !== whole) throw new Error(`${filePath}: the grid is split into pieces, which is not read`)
     } else if (tag === 'Piece') {
       nPoints = Number(a.NumberOfPoints ?? 0)
       nCells = Number(a.NumberOfCells ?? 0)
@@ -85,7 +107,7 @@ export function parseVtuHead(text: string, filePath: string): Omit<VtuInfo, 'app
       })
     }
   }
-  return { path: filePath, nPoints, nCells, arrays, byteOrder, headerType }
+  return { path: filePath, nPoints, nCells, arrays, byteOrder, headerType, image }
 }
 
 export async function readVtuInfo(filePath: string): Promise<VtuInfo> {

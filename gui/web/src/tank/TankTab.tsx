@@ -1,0 +1,292 @@
+// meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
+// No GPL-licensed source was consulted.
+// The tank tab (GUI-02): set a tank up, run it fast or accurately, check one
+// against the other, and see what came out. The server reads and writes the case
+// file and the tables; the runs are the run manager's, as the assistant's are.
+import { newTankForm, tankAccurateBar, tankNotes, tankNoteText, type RunInfo, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
+import { basename, useLocale, useNow, useT, type Translate } from '../app/hooks'
+import { api } from '../api/rest'
+import { runElapsedMs } from '../components/side/RunsPane'
+import { Icon } from '../components/common/Icon'
+import { useExplorerStore } from '../state/explorerStore'
+import { fsEvents } from '../state/fsEvents'
+import { useSessionStore } from '../state/sessionStore'
+import { useUiStore } from '../state/uiStore'
+import { Num, Row } from './fields'
+import { TankDrawing } from './TankDrawing'
+import { estimateText, TankFormView, wallTime } from './TankFormView'
+import { TankResultsView, TankVerifyView } from './TankResultsView'
+import { showTank } from './tankView'
+import { TANK_BINARIES, tankProgress, tankRunArgs, type TankAction } from './tankRun'
+import './tank.css'
+
+const live = (r: RunInfo) => r.status === 'running' || r.status === 'queued'
+
+function RunBar({ run, t }: { run: RunInfo; t: Translate }) {
+  const locale = useLocale()
+  const now = useNow(1000)
+  const [line, setLine] = useState<string | null>(null)
+  const checking = run.binary === TANK_BINARIES.verify
+  useEffect(() => {
+    if (!checking) return
+    const ask = () => void api.runLog(run.id, 'accurate run:').then((r) => setLine(r.lines.at(-1)?.text ?? null)).catch(() => undefined)
+    ask()
+    const id = setInterval(ask, 3000)
+    return () => clearInterval(id)
+  }, [run.id, checking])
+  const elapsed = runElapsedMs(run, now) / 1000
+  // The check's first half is the fast run, over in seconds: its bar would jump back.
+  const { share, left } = checking && line === null ? { share: null, left: null } : tankProgress(run, elapsed, line)
+  const what = checking ? 'tank.check' : run.binary === TANK_BINARIES.accurate ? 'tank.accurate' : 'tank.fast'
+  return (
+    <div className="tank-runbar" data-testid="tank-runbar" data-binary={run.binary}>
+      <b>{t(what)}</b>
+      <span>{t(run.status === 'queued' ? 'tank.queued' : 'tank.running')}</span>
+      <div className={`progress${share === null ? ' indeterminate' : ''}`}>
+        <i style={share === null ? undefined : { width: `${100 * share}%` }} />
+      </div>
+      <span className="tank-hint">
+        {share === null ? '' : `${Math.round(100 * share)} % · `}
+        {left === null ? t('tank.elapsed', { time: wallTime(elapsed, locale) }) : t('tank.left', { time: wallTime(left, locale) })}
+      </span>
+      <button className="btn btn-sm btn-danger" data-testid="tank-stop" onClick={() => void api.stopRun(run.id).catch(() => undefined)}>
+        <Icon name="stop" size={11} /> {t('tank.stop')}
+      </button>
+    </div>
+  )
+}
+
+const message = (err: unknown) => (err instanceof Error ? err.message : String(err))
+
+type Section = 'setup' | 'results' | 'verify'
+/** What a new tank's tab leaves to the tab of its file. */
+const handover = new Map<string, { saved: TankSaveReply; section: Section }>()
+
+export function TankTab({ path, active }: { path: string; active: boolean }) {
+  const t = useT()
+  const locale = useLocale()
+  const [section, setSection] = useState<Section>(() => handover.get(path)?.section ?? 'setup')
+  const [reply, setReply] = useState<TankCaseReply | null>(null)
+  const [form, setForm] = useState<TankForm | null>(path ? null : newTankForm)
+  const [saved, setSaved] = useState<TankSaveReply | null>(() => handover.get(path)?.saved ?? null)
+  const [error, setError] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [frames, setFrames] = useState(30)
+  const [results, setResults] = useState<TankResultsReply | null>(null)
+  const [otherPath, setOtherPath] = useState('')
+  const [other, setOther] = useState<TankResultsReply | null>(null)
+
+  const dirty = !path || JSON.stringify(form) !== JSON.stringify(reply?.form ?? null)
+  const dirtyRef = useRef(dirty)
+  dirtyRef.current = dirty
+
+  const load = useCallback(async () => {
+    if (!path) return
+    try {
+      const r = await api.tank(path)
+      setReply(r)
+      setForm(r.form)
+      setError(null)
+    } catch (err) {
+      setError(message(err))
+    }
+  }, [path])
+  const loadResults = useCallback(async () => {
+    if (path) setResults(await api.tankResults(path).catch(() => null))
+  }, [path])
+  useEffect(() => {
+    void load()
+    void loadResults()
+  }, [load, loadResults])
+  // The assistant or the editor changed the file: show it, unless the form holds changes of its own (the save then says so).
+  useEffect(() => fsEvents.subscribe((paths) => {
+    if (path && paths.includes(path) && !dirtyRef.current) void load()
+  }), [path, load])
+
+  const allRuns = useSessionStore((s) => s.runs)
+  const runs = useMemo(() => Object.values(allRuns).filter((r) => path !== '' && r.casePath === path && Object.values(TANK_BINARIES).includes(r.binary)).sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1)), [allRuns, path])
+  const going = runs.filter(live)
+  const newest = runs[0]
+  // The tables grow while a run writes them, and are whole once it ends.
+  const key = `${newest?.id ?? ''}:${newest?.status ?? ''}`
+  useEffect(() => {
+    void loadResults()
+    if (!going.length || !active) return
+    const id = setInterval(() => void loadResults(), 2000)
+    return () => clearInterval(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, going.length, active, loadResults])
+  useEffect(() => {
+    let on = true
+    if (!otherPath) setOther(null)
+    else void api.tankResults(otherPath).then((r) => on && setOther(r)).catch(() => on && setOther(null))
+    return () => {
+      on = false
+    }
+  }, [otherPath])
+
+  const nodes = useExplorerStore((s) => s.nodes)
+  const cases = useMemo(() => Object.keys(nodes).filter((p) => /\.jsonc$/i.test(p) && !/\.(cht|dc)\.jsonc$/i.test(p) && p !== path).sort(), [nodes, path])
+  const sessionId = useSessionStore((s) => s.currentSessionId)
+
+  /** Write the form; the path it is in, or null when it could not be written. */
+  const save = async (): Promise<TankSaveReply | string | null> => {
+    if (!form) return null
+    if (path && !dirty) return path
+    const target = path || `cases/${form.name.trim().replace(/[^\p{L}\p{N}_-]+/gu, '_') || 'tank'}.jsonc`
+    setBusy(true)
+    try {
+      const r = await api.tankSave({ path: target, form, baseHash: reply?.hash ?? null, create: !path })
+      setReply(r)
+      setForm(r.form ?? form)
+      setSaved(r)
+      setError(null)
+      return r
+    } catch (err) {
+      setError(message(err))
+      return null
+    } finally {
+      setBusy(false)
+    }
+  }
+  /** A new tank has a file now: its own tab takes over. */
+  const settle = (r: TankSaveReply | string, to: Section) => {
+    if (path || typeof r === 'string') return
+    const at = r.path
+    handover.set(at, { saved: r, section: to })
+    useUiStore.getState().openTankTab(at)
+    useUiStore.getState().closeTab('tank:')
+    useUiStore.getState().activateTab(`tank:${at}`)
+  }
+  const start = async (action: TankAction) => {
+    const r = await save()
+    if (!r || !form) return
+    const at = typeof r === 'string' ? r : r.path
+    let to: Section = action === 'verify' ? 'verify' : 'results'
+    try {
+      await api.startRun({ binary: TANK_BINARIES[action], casePath: at, args: tankRunArgs(action, form, frames, locale), label: `${t(action === 'verify' ? 'tank.check' : action === 'fast' ? 'tank.fast' : 'tank.accurate')}: ${basename(at)}`, sessionId })
+      setSection(to)
+    } catch (err) {
+      to = 'setup'
+      setError(t('tank.startFailed', { msg: message(err) }))
+    }
+    settle(r, to)
+  }
+
+  const settled = useDeferredValue(form)
+  const notes = useMemo(() => (settled ? tankNotes(settled) : []), [settled])
+  const wrong = notes.some((n) => n.level === 'error')
+  const bar = form && tankAccurateBar(form)
+  // A new tank asks nothing of the server until it is saved: the run itself then says what is not built.
+  const [hasFast, hasAccurate] = [reply?.fast ?? true, reply?.accurate ?? true]
+  const button = (action: TankAction, icon: 'zap' | 'validate' | 'play', label: string, hint: string, blocked: string | null) => (
+    <button className={`btn${action === 'fast' ? ' btn-primary' : ''}`} disabled={busy || wrong || !form || blocked !== null || going.length > 0} title={blocked ?? hint} onClick={() => void start(action)} data-testid={`tank-run-${action}`}>
+      <Icon name={icon} size={13} /> {label}
+    </button>
+  )
+
+  return (
+    <div className="tank-tab" data-testid="tank-tab" data-path={path}>
+      <header className="tank-head">
+        <nav role="tablist">
+          {(['setup', 'results', 'verify'] as const).map((s) => (
+            <button key={s} role="tab" aria-selected={section === s} className={section === s ? 'on' : ''} disabled={!path && s !== 'setup'} onClick={() => setSection(s)} data-testid={`tank-section-${s}`}>
+              {t(`tank.${s}`)}
+            </button>
+          ))}
+        </nav>
+        <span className="grow mono">{path}</span>
+        {path ? (
+          <button className="btn btn-sm" onClick={() => useUiStore.getState().openFile(path)}>
+            <Icon name="braces" size={12} /> {t('tank.openFile')}
+          </button>
+        ) : null}
+      </header>
+      {going.map((r) => (
+        <RunBar key={r.id} run={r} t={t} />
+      ))}
+      {error ? <div className="notice-card error" role="alert" data-testid="tank-error">{error}</div> : null}
+      {!going.length && newest && (newest.status === 'failed' || newest.status === 'diverged') ? <div className="notice-card warning" data-testid="tank-failed">{t('tank.runFailed', { msg: newest.error ?? String(newest.exitCode ?? '') })}</div> : null}
+      <div className="tank-body">
+        {section === 'results' ? (
+          <>
+            <div className="tank-over">
+              <label>
+                {t('tank.overlay')}{' '}
+                <select value={otherPath} onChange={(e) => setOtherPath(e.target.value)} data-testid="tank-overlay">
+                  <option value="">{t('tank.overlayNone')}</option>
+                  {cases.map((c) => (
+                    <option key={c} value={c}>{c}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            {results ? <TankResultsView data={results} other={other} t={t} going={going.length > 0} onOpenFile={(p) => useUiStore.getState().openFile(p)} onView={showTank} /> : <p className="tank-empty">{t('tank.none')}</p>}
+          </>
+        ) : section === 'verify' ? (
+          results ? <TankVerifyView data={results} t={t} going={going.some((r) => r.binary === TANK_BINARIES.verify)} onOpenFile={(p) => useUiStore.getState().openFile(p)} /> : <p className="tank-empty">{t('tank.noVerify')}</p>
+        ) : form ? (
+          <div className="tank-setup">
+            <TankFormView form={form} isNew={!path} t={t} onChange={setForm} />
+            <aside className="tank-aside">
+              <TankDrawing form={form} t={t} />
+              <div className="tank-notes" data-testid="tank-notes">
+                {notes.map((n) => (
+                  <div key={n.code + n.en} className={`notice-card ${n.level === 'info' ? 'info' : n.level}`} data-code={n.code}>
+                    <Icon name={n.level === 'info' ? 'info' : 'warning'} size={14} />
+                    <span className="grow">{tankNoteText(n, locale)}</span>
+                  </div>
+                ))}
+              </div>
+              {!path ? (
+                <Row label={t('tank.name')} hint={t('tank.nameHint')}>
+                  <input type="text" className="tank-text" value={form.name} aria-label={t('tank.name')} data-testid="tank-name" onChange={(e) => setForm({ ...form, name: e.target.value })} />
+                </Row>
+              ) : null}
+              <Row label={t('tank.frames')}>
+                <Num id="tank-frames" value={frames} unit="" step="1" onChange={(v) => v !== null && Number.isInteger(v) && v >= 0 && v <= 500 && setFrames(v)} />
+              </Row>
+              <div className="tank-actions">
+                <button className="btn" disabled={busy || wrong || !dirty} onClick={() => void save().then((r) => r && settle(r, 'setup'))} data-testid="tank-save">
+                  <Icon name="check" size={13} /> {t(path ? 'tank.save' : 'tank.create')}
+                </button>
+                {button('fast', 'zap', t('tank.fast'), t('tank.fastHint'), hasFast ? null : t('tank.notBuilt', { name: 'ofgpu-ultrafast' }))}
+                {button('accurate', 'play', t('tank.accurate'), t('tank.accurateHint'), bar ? t(bar === 'shape' ? 'tank.noShape' : 'tank.noSealed') : hasAccurate ? null : t('tank.notBuilt', { name: 'ofgpu-vof' }))}
+                {button('verify', 'validate', t('tank.check'), t(bar ? 'tank.checkFineHint' : 'tank.checkHint'), !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : !bar && !hasAccurate ? t('tank.notBuilt', { name: 'ofgpu-vof' }) : null)}
+              </div>
+              <p className="tank-hint">{t('tank.estimate')}: {estimateText(form, t)}. {t('tank.estimateNote')}</p>
+              {path && dirty ? <p className="tank-hint">{t('tank.unsaved')}</p> : null}
+              {saved && !dirty && saved.hash === reply?.hash ? (
+                <div data-testid="tank-saved">
+                  {saved.schemaErrors.length ? (
+                    <div className="notice-card error">
+                      <span className="grow">{t('tank.schemaBad')}: {saved.schemaErrors.map((e) => `${e.pointer} ${e.message}`).join('; ')}</span>
+                    </div>
+                  ) : null}
+                  <div className={`notice-card ${saved.check.ran && !saved.check.ok ? 'error' : 'info'}`}>
+                    <span className="grow">
+                      {t('tank.saved')}. {!saved.check.ran ? saved.check.lines.join(' ') : t(saved.check.ok ? 'tank.checkOk' : 'tank.checkBad')}
+                    </span>
+                  </div>
+                  <details>
+                    <summary>{t('tank.checkLines')}</summary>
+                    <pre className="tank-said">{saved.check.lines.join('\n')}</pre>
+                  </details>
+                </div>
+              ) : null}
+            </aside>
+          </div>
+        ) : reply ? (
+          <div className="notice-card warning" data-testid="tank-cannot">
+            <span className="grow">
+              {t('tank.cannot')} ({reply.reason})
+            </span>
+          </div>
+        ) : error ? null : (
+          <div className="editor-loading"><span className="spinner" /></div>
+        )}
+      </div>
+    </div>
+  )
+}

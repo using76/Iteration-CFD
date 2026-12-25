@@ -131,6 +131,8 @@ export async function approvalPreview(name: string, input: unknown, workspaceRoo
       const head = content.split('\n').slice(0, 20).join('\n')
       return `${String(i.path)} (${Buffer.byteLength(content, 'utf8')} bytes${i.createOnly ? ', create only' : ''})\n${head}${content.split('\n').length > 20 ? '\n…' : ''}`
     }
+    case 'tank_set':
+      return `${i.create ? 'new tank' : 'change'} ${String(i.path)}\n${Object.entries(i).filter(([k, v]) => v !== null && k !== 'path' && k !== 'create').map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join('\n')}`
     case 'run_stop':
       return `stop ${String(i.runId)}`
     case 'custom_tool_run':

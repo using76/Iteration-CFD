@@ -130,6 +130,11 @@ describe('uiBridge tabs (STU-02)', () => {
     const rc = await drive(bridge, { type: 'open_tab', kind: 'campaign', path: 'campaigns/c1' })
     expect(useUiStore.getState().activeTabId).toBe('campaign:campaigns/c1')
     expect(rc.state?.tabs).toContainEqual({ id: 'campaign:campaigns/c1', kind: 'campaign', label: 'campaigns/c1' })
+    const rt = await drive(bridge, { type: 'open_tab', kind: 'tank', path: 'cases/t.jsonc' })
+    expect(useUiStore.getState().activeTabId).toBe('tank:cases/t.jsonc')
+    expect(rt.state?.tabs).toContainEqual({ id: 'tank:cases/t.jsonc', kind: 'tank', label: 'cases/t.jsonc' })
+    await drive(bridge, { type: 'open_tab', kind: 'tank' })
+    expect(useUiStore.getState().activeTabId).toBe('tank:')
   })
 
   it('open_tab geometry without a path and an unknown kind refuse', async () => {
@@ -139,7 +144,7 @@ describe('uiBridge tabs (STU-02)', () => {
     expect(r1.error?.startsWith('INVALID (open_tab): kind "geometry" needs path')).toBe(true)
     const r2 = await drive(bridge, { type: 'open_tab', kind: 'spreadsheet' })
     expect(r2.ok).toBe(false)
-    expect(r2.error).toBe('INVALID (open_tab): tab kind "spreadsheet" does not exist on this screen; kinds: viewer, residuals, metrics, logs, problems, geometry, campaign')
+    expect(r2.error).toBe('INVALID (open_tab): tab kind "spreadsheet" does not exist on this screen; kinds: viewer, residuals, metrics, logs, problems, geometry, campaign, tank')
   })
 
   it('select_tab resolves id, ui.state label, screen label and heuristics', async () => {

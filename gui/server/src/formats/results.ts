@@ -36,8 +36,8 @@ export interface ResultRoot {
   caseJsoncAbs: string | null
   /** For 'timeDir': the selected time directory name. */
   timeDir: string | null
-  /** VTK files under <root>/VTK (the whole directory listing, sorted by name). */
-  vtk: Array<{ abs: string; kind: 'pvd' | 'vtu' | 'vtp' }>
+  /** VTK files under <root>/VTK, sorted by name; without that directory, the .vti files beside the root's own tables and their .pvd (ofgpu-ultrafast). */
+  vtk: Array<{ abs: string; kind: 'pvd' | 'vtu' | 'vtp' | 'vti' }>
   /** For 'vtu' / 'pvd': the file that was opened explicitly (it alone defines the time series). */
   vtkFile: string | null
   /** The polyMesh directory when this root has one (constant/polyMesh, polyMesh, or the directory itself). */
@@ -149,7 +149,9 @@ async function listVtk(rootAbs: string): Promise<ResultRoot['vtk']> {
   try {
     entries = await fs.readdir(dir)
   } catch {
-    return []
+    const own = await fs.readdir(rootAbs).catch(() => [])
+    if (!own.some((n) => /\.vti$/i.test(n))) return []
+    return own.filter((n) => /\.(vti|pvd)$/i.test(n)).sort().map((n) => ({ abs: path.join(rootAbs, n), kind: path.extname(n).slice(1).toLowerCase() as 'vti' | 'pvd' }))
   }
   const out: ResultRoot['vtk'] = []
   for (const name of entries.sort()) {
@@ -180,11 +182,11 @@ export function caseRootOfPolyMesh(polyMeshDirAbs: string): string {
   return dir
 }
 
-/** `<dir>/<stem>_jsonc` -> `<dir>/<stem>.jsonc` (or .json) when that file exists. */
+/** `<dir>/<stem>_jsonc` or `<stem>_ultrafast` -> `<dir>/<stem>.jsonc` (or .json) when that file exists. */
 async function siblingCaseJsonc(outputDirAbs: string): Promise<string | null> {
   const base = path.basename(outputDirAbs)
-  if (!base.endsWith('_jsonc')) return null
-  const stem = base.slice(0, -'_jsonc'.length)
+  const stem = /^(.+)_(?:jsonc|ultrafast)$/.exec(base)?.[1]
+  if (!stem) return null
   for (const ext of ['.jsonc', '.json']) {
     const candidate = path.join(path.dirname(outputDirAbs), stem + ext)
     if (await isFile(candidate)) return candidate
@@ -223,12 +225,12 @@ export async function resolveResultRoot(absPath: string): Promise<ResultRoot> {
     const [vtk, polyMeshDir] = await Promise.all([listVtk(rootAbs), findPolyMeshDir(rootAbs)])
     return { kind: 'jsoncCase', rootAbs, caseJsoncAbs: absPath, timeDir: null, vtk, vtkFile: null, polyMeshDirAbs: polyMeshDir, hasPolyMesh: polyMeshDir !== null }
   }
-  if (ext === '.vtu' || ext === '.pvd' || ext === '.vtp') {
+  if (ext === '.vtu' || ext === '.pvd' || ext === '.vtp' || ext === '.vti') {
     const dir = path.dirname(absPath)
     const rootAbs = path.basename(dir) === 'VTK' ? path.dirname(dir) : dir
     const [caseJsoncAbs, polyMeshDir, listed] = await Promise.all([siblingCaseJsonc(rootAbs), findPolyMeshDir(rootAbs), listVtk(rootAbs)])
     const kind = ext === '.pvd' ? 'pvd' : 'vtu'
-    const vtk = listed.some((v) => v.abs === absPath) ? listed : [{ abs: absPath, kind: ext.slice(1) as 'pvd' | 'vtu' | 'vtp' }, ...listed]
+    const vtk = listed.some((v) => v.abs === absPath) ? listed : [{ abs: absPath, kind: ext.slice(1) as 'pvd' | 'vtu' | 'vtp' | 'vti' }, ...listed]
     return { kind, rootAbs, caseJsoncAbs, timeDir: null, vtk, vtkFile: absPath, polyMeshDirAbs: polyMeshDir, hasPolyMesh: polyMeshDir !== null }
   }
   throw new Error(`not a case, result directory or VTK file: ${absPath}`)

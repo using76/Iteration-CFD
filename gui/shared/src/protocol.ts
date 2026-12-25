@@ -609,7 +609,7 @@ export const UiCommandSchema = z.discriminatedUnion('type', [
     point: Vec3Schema.nullish().describe('World point [x, y, z]: the cell containing it is read; on a polyMesh, ui.state selection.located "nearest-centre" means the cell is warped or non-convex and only the nearest centre could be named'),
     at: z.literal('center').nullish().describe('"center": the middle of the canvas'),
   }),
-  z.object({ type: z.literal('open_tab'), kind: z.string().describe('Tab kind, e.g. "viewer", "chart", "log"'), label: z.string().nullish(), path: z.string().nullish().describe('Workspace path, for kind geometry (.stl/.obj/.step) or campaign (a campaign directory)') }),
+  z.object({ type: z.literal('open_tab'), kind: z.string().describe('Tab kind, e.g. "viewer", "chart", "log"'), label: z.string().nullish(), path: z.string().nullish().describe('Workspace path, for kind geometry (.stl/.obj/.step), campaign (a campaign directory) or tank (a .jsonc case with a vof block; no path = a new tank)') }),
   z.object({ type: z.literal('close_tab'), id: z.string() }),
   z.object({ type: z.literal('set_locale'), locale: z.enum(['ko', 'en']) }),
   // The Post panel's own commands. set_post still sets colour map, range,
@@ -993,6 +993,10 @@ export const REST = {
   caseBoundary: '/api/case/boundary',
   /** POST {path, edit}: one set_patch command applied to that .jsonc case as gui_control's set_patch is (STU-07b). */
   casePatch: '/api/case/patch',
+  /** GET ?path=: the tank form of a case; POST {path, form, baseHash, create}: write it. */
+  tank: '/api/tank',
+  /** GET ?path=: the results beside that case (tankHistory.csv of each run, verify.md). */
+  tankResults: '/api/tank/results',
   fsTree: '/api/fs/tree',
   fsFile: '/api/fs/file',
   fsSearch: '/api/fs/search',
@@ -1087,7 +1091,7 @@ export interface ResultsResponse {
   hasPolyMesh: boolean
   hasVtu: boolean
   times: Array<{ label: string; value: number; fields: string[] }>
-  vtk: Array<{ path: string; kind: 'pvd' | 'vtu' | 'vtp' }>
+  vtk: Array<{ path: string; kind: 'pvd' | 'vtu' | 'vtp' | 'vti' }>
   cellCount: number | null
   /** Regions of a multi-region root (regions.json, regions/<name>/, or a .cht.jsonc); empty for a single-region root. */
   regions: RegionEntry[]

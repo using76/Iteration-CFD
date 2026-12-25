@@ -1,0 +1,459 @@
+// meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
+// No GPL-licensed source was consulted.
+// The tank form: a function of the form's value, in the words of the person who
+// carries the liquid. The solver's own terms are under "자세히".
+import {
+  TANK_FLUIDS, TANK_MOVES, tankAccurateStep, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankLevelAt, tankNeedsFast, tankPeriods, tankResonances, tankVolume, withTankEvaporation, withTankFluid, withTankShape,
+  type TankBaffle, type TankFluid, type TankForm, type TankMove, type TankPhase, type TankWall,
+} from '@cfd/shared'
+import { memo, useDeferredValue, type ReactNode } from 'react'
+import type { Translate } from '../app/hooks'
+import type { UiKey } from '../i18n/extra'
+import { Icon } from '../components/common/Icon'
+import { Card, Choice, Num, Pick, Row, shown } from './fields'
+
+export interface TankFormViewProps {
+  form: TankForm
+  /** A tank with a file keeps its kind (whole or slice). */
+  isNew: boolean
+  t: Translate
+  onChange(form: TankForm): void
+}
+
+/** "약 12초", "약 3분": a wall time in the words of the page. */
+export function wallTime(seconds: number, locale: 'ko' | 'en'): string {
+  const [v, ko, en] = seconds < 90 ? [seconds, '초', 's'] : seconds < 5400 ? [seconds / 60, '분', 'min'] : seconds < 172800 ? [seconds / 3600, '시간', 'h'] : [seconds / 86400, '일', 'days']
+  const n = v < 1 ? '<1' : v < 10 ? shown(v, 2) : String(Math.round(v))
+  return locale === 'ko' ? `${n}${ko}` : `${n} ${en}`
+}
+
+const localeOf = (t: Translate): 'ko' | 'en' => (/[가-힣]/.test(t('tank.new')) ? 'ko' : 'en')
+
+type Kind = 'box' | 'lying' | 'standing' | 'sphere'
+const kindOf = (f: TankForm): Kind => (f.shape !== 'cylinder' ? f.shape : f.axis === 'up' ? 'standing' : 'lying')
+
+export function ShapeCard({ form: f, isNew, t, onChange }: TankFormViewProps) {
+  const resize = (c: Parameters<typeof withTankShape>[1]) => onChange(withTankShape(f, c))
+  const kind = kindOf(f)
+  const pos = (g: (v: number) => void) => (v: number | null) => {
+    if (v !== null && v > 0) g(v)
+  }
+  const plate = (i: number, c: Partial<TankBaffle>) => onChange({ ...f, baffles: f.baffles.map((b, k) => (k === i ? { ...b, ...c } : b)) })
+  const ext = tankExtent(f)
+  return (
+    <Card id="shape" title={t('tank.shape')}>
+      {isNew ? (
+        <Row label={t('tank.scope')} hint={f.flat ? t('tank.sliceHint') : undefined}>
+          <Choice
+            id="tank-flat" label={t('tank.scope')} value={f.flat ? 'slice' : 'whole'}
+            options={[{ value: 'whole', label: t('tank.whole') }, { value: 'slice', label: t('tank.slice'), title: t('tank.sliceHint') }]}
+            onChange={(v) => {
+              const flat = v === 'slice'
+              if (flat === f.flat) return
+              const cell = Math.min(...tankCellSize(f))
+              const depth = flat ? Number(cell.toPrecision(2)) : ext[1]
+              const g = withTankShape(f, { flat, size: [depth, f.size[1], f.size[2]], length: depth, axis: 'along', ...(flat && f.shape === 'sphere' ? { shape: 'cylinder' as const } : {}), ...(flat ? { headDepth: 0 } : {}) })
+              onChange({ ...g, cells: tankCellsFor(g, cell), baffles: flat ? g.baffles.filter((b) => b.normal !== 'along') : g.baffles, motion: flat && g.motion ? { ...g.motion, moves: { ...g.motion.moves, surge: [], pitch: [], yaw: [] } } : g.motion })
+            }}
+          />
+        </Row>
+      ) : null}
+      <Row label={t('tank.kind')}>
+        <Choice
+          id="tank-shape" label={t('tank.kind')} value={kind}
+          options={(['box', 'lying', 'standing', 'sphere'] as const).map((k) => ({ value: k, label: t(`tank.${k}`), disabled: f.flat && (k === 'standing' || k === 'sphere') }))}
+          onChange={(k) => {
+            const g = withTankShape(f, k === 'box' || k === 'sphere' ? { shape: k } : { shape: 'cylinder', axis: k === 'standing' ? 'up' : 'along' })
+            // A round tank has its own wall all round; a new box starts open, for the accurate program (tankAccurateBar).
+            onChange({ ...g, top: k !== 'box' ? 'closed' : isNew ? 'open' : f.top })
+          }}
+        />
+      </Row>
+      {f.shape === 'box' ? (
+        ([0, 1, 2] as const).map((i) => (
+          <Row key={i} label={t(i === 0 ? (f.flat ? 'tank.thickness' : 'tank.length') : i === 1 ? 'tank.width' : 'tank.height')}>
+            <Num id={`tank-size-${i}`} value={f.size[i]} unit="m" onChange={pos((v) => resize({ size: f.size.map((s, k) => (k === i ? v : s)) as TankForm['size'] }))} />
+          </Row>
+        ))
+      ) : (
+        <>
+          <Row label={t('tank.radius')}>
+            <Num id="tank-radius" value={f.radius} unit="m" onChange={pos((v) => resize({ radius: v, headDepth: f.headDepth === f.radius ? v : f.headDepth }))} />
+          </Row>
+          {f.shape === 'cylinder' ? (
+            <Row label={t(f.flat ? 'tank.thickness' : 'tank.straight')}>
+              <Num id="tank-length" value={f.length} unit="m" onChange={pos((v) => resize({ length: v }))} />
+            </Row>
+          ) : null}
+          {f.shape === 'cylinder' && !f.flat ? (
+            <>
+              <Row label={t('tank.head')} hint={t('tank.headHint')}>
+                <Num id="tank-head" value={f.headDepth} unit="m" onChange={(v) => v !== null && v >= 0 && resize({ headDepth: v })} />
+              </Row>
+              {f.axis === 'up' ? null : (
+                <Row label={t('tank.lies')}>
+                  <Choice id="tank-axis" label={t('tank.lies')} value={f.axis} options={[{ value: 'along', label: t('tank.alongShip') }, { value: 'across', label: t('tank.acrossShip') }]} onChange={(axis) => resize({ axis })} />
+                </Row>
+              )}
+            </>
+          ) : null}
+        </>
+      )}
+      <Row label={t('tank.top')}>
+        <Choice id="tank-top" label={t('tank.top')} value={f.top} options={[{ value: 'closed', label: t('tank.closed') }, { value: 'open', label: t('tank.open') }]} onChange={(top) => onChange({ ...f, top })} />
+      </Row>
+      <details open={f.baffles.length > 0}>
+        <summary>
+          {t('tank.baffles')} {f.baffles.length ? `(${f.baffles.length})` : ''} <small>{t('tank.bafflesHint')}</small>
+        </summary>
+        {f.baffles.map((b, i) => {
+          const hole = b.holes.length === 1 && 'radius' in b.holes[0] ? b.holes[0] : null
+          return (
+            <div className="tank-item" key={i} data-testid={`tank-baffle-${i}`}>
+              <Pick
+                label={t('tank.baffles')} value={b.normal}
+                options={(['across', 'along', 'up'] as const).map((n) => ({ value: n, label: t(n === 'along' ? 'tank.baffleAlong' : n === 'across' ? 'tank.baffleAcross' : 'tank.baffleUp'), disabled: f.flat && n === 'along' }))}
+                onChange={(normal) => plate(i, { normal, at: normal === 'up' ? Number((ext[2] / 2).toPrecision(3)) : 0, min: null, max: null, holes: [] })}
+              />
+              <button type="button" className="icon-btn" title={t('common.close')} onClick={() => onChange({ ...f, baffles: f.baffles.filter((_, k) => k !== i) })}>
+                <Icon name="trash" size={13} />
+              </button>
+              <Row label={t(b.normal === 'up' ? 'tank.baffleAtUp' : 'tank.baffleAt')}>
+                <Num value={b.at} unit="m" onChange={(v) => v !== null && plate(i, { at: v })} />
+              </Row>
+              {b.normal === 'up' ? null : (
+                <>
+                  <Row label={t('tank.baffleTop')} hint={t('tank.toWall')}>
+                    <Num empty value={b.max?.[2] ?? null} unit="m" onChange={(v) => plate(i, { max: v === null ? null : [b.max?.[0] ?? ext[0] / 2, b.max?.[1] ?? ext[1] / 2, v] })} />
+                  </Row>
+                  {b.holes.length && !hole ? (
+                    <p className="tank-hint">{t('tank.ownHoles', { n: b.holes.length })}</p>
+                  ) : (
+                    <Row label={t('tank.hole')}>
+                      <Num empty value={hole?.radius ?? null} unit="m" onChange={(v) => plate(i, { holes: v === null || v <= 0 ? [] : [{ centre: hole?.centre ?? [0, 0, Number((ext[2] / 4).toPrecision(3))], radius: v }] })} />
+                    </Row>
+                  )}
+                  {hole ? (
+                    <Row label={t('tank.holeAt')}>
+                      <Num value={hole.centre[2]} unit="m" onChange={(v) => v !== null && plate(i, { holes: [{ ...hole, centre: [hole.centre[0], hole.centre[1], v] }] })} />
+                    </Row>
+                  ) : null}
+                </>
+              )}
+            </div>
+          )
+        })}
+        <button type="button" className="btn btn-sm" data-testid="tank-add-baffle" onClick={() => onChange({ ...f, baffles: [...f.baffles, { normal: 'across', at: 0, min: null, max: null, holes: [] }] })}>
+          <Icon name="plus" size={12} /> {t('tank.addBaffle')}
+        </button>
+      </details>
+    </Card>
+  )
+}
+
+export function FillCard({ form: f, t, onChange }: TankFormViewProps) {
+  const whole = tankVolume(f, tankExtent(f)[2])
+  const filled = f.level === null ? null : tankVolume(f, f.level)
+  const share = filled === null ? null : (100 * filled) / whole
+  const fluid = tankFluidOf(f)
+  return (
+    <Card id="fill" title={t('tank.fill')}>
+      <Row label={t('tank.fluid')}>
+        <Pick
+          id="tank-fluid" label={t('tank.fluid')} value={fluid ?? 'custom'}
+          options={[...TANK_FLUIDS.map((q) => ({ value: q.id as TankFluid['id'] | 'custom', label: t(`tank.${q.id}`) })), { value: 'custom', label: t('tank.custom'), disabled: true }]}
+          onChange={(id) => id !== 'custom' && onChange(withTankFluid(f, id))}
+        />
+      </Row>
+      {fluid ? <p className="tank-hint">{t('tank.source', { src: t(`tank.src.${fluid}`) })}</p> : null}
+      {f.level === null || share === null || filled === null ? (
+        <>
+          <p className="tank-hint">{t('tank.levelOther')}</p>
+          <button type="button" className="btn btn-sm" data-testid="tank-set-level" onClick={() => onChange({ ...f, level: tankLevelAt(f, 0.5) })}>
+            {t('tank.setLevel')}
+          </button>
+        </>
+      ) : (
+        <>
+          <Row label={t('tank.percent')}>
+            <input type="range" min={1} max={99} step={1} value={Math.round(share)} aria-label={t('tank.percent')} data-testid="tank-fill-slider" onChange={(e) => onChange({ ...f, level: tankLevelAt(f, Number(e.target.value) / 100) })} />
+            <Num id="tank-percent" value={Number(share.toPrecision(3))} unit="%" onChange={(v) => v !== null && v > 0 && v < 100 && onChange({ ...f, level: tankLevelAt(f, v / 100) })} />
+          </Row>
+          <Row label={t('tank.level')}>
+            <Num id="tank-level" value={f.level} unit="m" onChange={(v) => v !== null && v > 0 && onChange({ ...f, level: v })} />
+          </Row>
+          <dl className="tank-facts">
+            <dt>{t('tank.volume')}</dt>
+            <dd data-testid="tank-volume">{shown(filled)} m³</dd>
+            <dt>{t('tank.mass')}</dt>
+            <dd data-testid="tank-mass">{shown(filled * f.liquid.rho)} kg</dd>
+          </dl>
+        </>
+      )}
+    </Card>
+  )
+}
+
+const unitOf = (m: TankMove) => (m === 'roll' || m === 'pitch' || m === 'yaw' ? '°' : 'm')
+
+/** A round tank's period takes a fifth of a second to find: it follows the typing and does not hold it up. */
+function OwnPeriod({ form, t }: { form: TankForm; t: Translate }) {
+  const f = useDeferredValue(form)
+  return <OwnPeriodBox f={f} t={t} />
+}
+
+const OwnPeriodBox = memo(function OwnPeriodBox({ f, t }: { f: TankForm; t: Translate }) {
+  const own = tankPeriods(f)
+  const near = tankResonances(f).filter((r) => r.near)
+  return (
+    <div className={`tank-own${near.length ? ' near' : ''}`} data-testid="tank-own-period">
+      <span>
+        {t('tank.ownPeriod')}
+        <small>{t('tank.ownPeriodHint')}</small>
+      </span>
+      {(['across', 'along'] as const).map((d) =>
+        own[d] === null ? null : (
+          <span key={d}>
+            {t(d === 'across' ? 'tank.sideways' : 'tank.foreAft')} <b data-testid={`tank-own-${d}`}>{shown(own[d]!, 3)} s</b>
+            {near.some((r) => r.direction === d) ? <em> {t('tank.near')}</em> : null}
+          </span>
+        ),
+      )}
+    </div>
+  )
+})
+
+export function MotionCard({ form: f, t, onChange }: TankFormViewProps) {
+  const m = f.motion
+  const offered = f.flat ? (['roll', 'sway', 'heave'] as const) : (['roll', 'pitch', 'sway', 'surge', 'heave', 'yaw'] as const)
+  // Well off the liquid's own period, so the first thing seen is not a resonance.
+  const guess = () => Number(((tankPeriods(f).across ?? 2) * 1.5).toPrecision(2))
+  const set = (move: TankMove, i: number, c: Partial<{ amplitude: number; period: number; phase: number }> | null) => {
+    if (!m) return
+    const list = c === null ? m.moves[move].filter((_, k) => k !== i) : m.moves[move].map((h, k) => (k === i ? { ...h, ...c } : h))
+    onChange({ ...f, motion: { ...m, moves: { ...m.moves, [move]: list } } })
+  }
+  return (
+    <Card id="motion" title={t('tank.motion')}>
+      <Row label={t('tank.motion')}>
+        <Choice
+          id="tank-moving" label={t('tank.motion')} value={m ? 'moving' : 'still'} options={[{ value: 'still', label: t('tank.still') }, { value: 'moving', label: t('tank.moving') }]}
+          onChange={(v) => v !== (m ? 'moving' : 'still') && onChange({ ...f, motion: v === 'still' ? null : { pivot: [0, 0, 0], ramp: guess(), table: null, moves: { surge: [], sway: [], heave: [], roll: [{ amplitude: 3, period: guess(), phase: 0 }], pitch: [], yaw: [] } } })}
+        />
+      </Row>
+      {m && !m.table
+        ? TANK_MOVES.flatMap((move) =>
+            m.moves[move].map((h, i) => (
+              <div className="tank-item" key={`${move}${i}`} data-testid={`tank-move-${move}-${i}`}>
+                <b>{t(`tank.${move}`)}</b>
+                <button type="button" className="icon-btn" title={t('common.close')} onClick={() => set(move, i, null)}>
+                  <Icon name="trash" size={13} />
+                </button>
+                <Row label={t('tank.amplitude')}>
+                  <Num id={`tank-amplitude-${move}-${i}`} value={h.amplitude} unit={unitOf(move)} onChange={(v) => v !== null && set(move, i, { amplitude: v })} />
+                </Row>
+                <Row label={t('tank.period')}>
+                  <Num id={`tank-period-${move}-${i}`} value={h.period} unit="s" onChange={(v) => v !== null && v > 0 && set(move, i, { period: v })} />
+                </Row>
+              </div>
+            )),
+          )
+        : null}
+      {m && !m.table ? (
+        <>
+          <div className="tank-adds" role="group" aria-label={t('tank.addMove')}>
+            <span className="tank-hint">{t('tank.addMove')}</span>
+            {offered.map((move) => (
+              <button key={move} type="button" className="btn btn-sm" data-testid={`tank-add-${move}`} disabled={m.moves[move].length >= 8} onClick={() => onChange({ ...f, motion: { ...m, moves: { ...m.moves, [move]: [...m.moves[move], { amplitude: unitOf(move) === 'm' ? 0.1 : 3, period: guess(), phase: 0 }] } } })}>
+                {t(`tank.${move}`)}
+              </button>
+            ))}
+          </div>
+          <Row label={t('tank.ramp')}>
+            <Num value={m.ramp} unit="s" onChange={(v) => v !== null && v >= 0 && onChange({ ...f, motion: { ...m, ramp: v } })} />
+          </Row>
+        </>
+      ) : null}
+      {m?.table ? <p className="tank-hint">{t('tank.table')}: <code>{m.table}</code></p> : null}
+      <OwnPeriod form={f} t={t} />
+    </Card>
+  )
+}
+
+export function HeatCard({ form: f, t, onChange }: TankFormViewProps) {
+  const q = f.evaporation
+  const set = (c: Partial<NonNullable<TankForm['evaporation']>>) => q && onChange({ ...f, evaporation: { ...q, ...c } })
+  const wall = (kind: TankWall['kind']) => {
+    if (kind === f.wall.kind) return
+    onChange({ ...f, wall: kind === 'insulated' ? { kind } : kind === 'temperature' ? { kind, T: q?.boilingT ?? 293.15 } : kind === 'flux' ? { kind, q: 10 } : f.wall })
+  }
+  const odd = f.wall.kind === 'unstated' || f.wall.kind === 'asWritten' ? f.wall.kind : null
+  return (
+    <Card id="heat" title={t('tank.heat')}>
+      <Row label={t('tank.heat')}>
+        <Choice id="tank-evaporation" label={t('tank.heat')} value={q ? 'on' : 'off'} options={[{ value: 'off', label: t('tank.heatOff') }, { value: 'on', label: t('tank.heatOn'), disabled: !q && tankFluidOf(f) === 'water' }]} onChange={(v) => onChange(withTankEvaporation(f, v === 'on'))} />
+      </Row>
+      {q ? (
+        <>
+          <Row label={t('tank.liquidT')} hint={t('tank.above', { dT: shown(q.liquidT - q.boilingT, 3) })}>
+            <Num id="tank-liquidT" value={q.liquidT} unit="K" onChange={(v) => v !== null && v > 0 && set({ liquidT: v })} />
+          </Row>
+          <Row label={t('tank.gasT')}>
+            <Num id="tank-gasT" value={q.gasT} unit="K" onChange={(v) => v !== null && v > 0 && set({ gasT: v })} />
+          </Row>
+          <Row label={t('tank.wall')}>
+            <Pick
+              id="tank-wall" label={t('tank.wall')} value={f.wall.kind}
+              options={[...(odd ? [{ value: odd as TankWall['kind'], label: t(`tank.${odd}`), disabled: true }] : []), { value: 'insulated', label: t('tank.insulated') }, { value: 'temperature', label: t('tank.wallT') }, { value: 'flux', label: t('tank.wallQ') }]}
+              onChange={wall}
+            />
+            {f.wall.kind === 'temperature' ? <Num id="tank-wallT" value={f.wall.T} unit="K" onChange={(v) => v !== null && v > 0 && onChange({ ...f, wall: { kind: 'temperature', T: v } })} /> : null}
+            {f.wall.kind === 'flux' ? <Num id="tank-wallQ" value={f.wall.q} unit="W/m²" onChange={(v) => v !== null && onChange({ ...f, wall: { kind: 'flux', q: v } })} /> : null}
+          </Row>
+        </>
+      ) : null}
+    </Card>
+  )
+}
+
+/** "빠르게 12초, 정확하게 25분"; without the second for a tank the accurate program does not know. */
+export function estimateText(f: TankForm, t: Translate): string {
+  const cost = tankCost(f)
+  const locale = localeOf(t)
+  return `${t('tank.fast')} ${wallTime(cost.fast, locale)}${!tankNeedsFast(f) ? `, ${t('tank.accurate')} ${wallTime(cost.accurate, locale)}` : ''}`
+}
+
+export function RunCard({ form: f, t, onChange }: TankFormViewProps) {
+  const size = tankCellSize(f)
+  const cell = Math.max(...size.filter((_, i) => !(f.flat && i === 0)))
+  return (
+    <Card id="run" title={t('tank.run')}>
+      <Row label={t('tank.endTime')}>
+        <Num id="tank-end" value={f.endTime} unit="s" onChange={(v) => v !== null && v > 0 && onChange({ ...f, endTime: v })} />
+      </Row>
+      <Row label={t('tank.cell')} hint={t('tank.cellHint')}>
+        <Num
+          id="tank-cell" value={Number((1000 * cell).toPrecision(4))} unit="mm"
+          onChange={(v) => {
+            if (v === null || !(v > 0)) return
+            const g = { ...f, cells: tankCellsFor(f, v / 1000) }
+            onChange({ ...g, accurateStep: f.accurateStep === null ? null : tankAccurateStep(g) })
+          }}
+        />
+      </Row>
+      <dl className="tank-facts">
+        <dt>{t('tank.cells')}</dt>
+        <dd data-testid="tank-cells">
+          {tankCost(f).cells.toLocaleString('en-US')} ({f.cells.filter((_, i) => !(f.flat && i === 0)).join(' × ')})
+        </dd>
+        <dt title={t('tank.estimateNote')}>{t('tank.estimate')}</dt>
+        <dd data-testid="tank-estimate" title={t('tank.estimateNote')}>{estimateText(f, t)}</dd>
+      </dl>
+    </Card>
+  )
+}
+
+/** The solver's own terms. */
+export function DetailsCard({ form: f, t, onChange }: TankFormViewProps) {
+  const q = f.evaporation
+  const m = f.motion
+  const phase = (key: 'liquid' | 'gas'): ReactNode => {
+    const p = f[key]
+    const num = (k: keyof Omit<TankPhase, 'name'>, label: UiKey, unit: string) => (
+      <Row label={t(label)}>
+        <Num value={p[k]} unit={unit} onChange={(v) => v !== null && v > 0 && onChange({ ...f, [key]: { ...p, [k]: v } })} />
+      </Row>
+    )
+    return (
+      <div className="tank-item">
+        <b>{t(key === 'liquid' ? 'tank.fill' : 'tank.gas')}</b> <code>{p.name}</code>
+        {num('rho', 'tank.density', 'kg/m³')}
+        {num('mu', 'tank.viscosity', 'Pa·s')}
+        {q ? num('cp', 'tank.cp', 'J/(kg·K)') : null}
+        {q ? num('kappa', 'tank.kappa', 'W/(m·K)') : null}
+      </div>
+    )
+  }
+  return (
+    <details className="tank-card" data-testid="tank-details">
+      <summary>{t('tank.more')}</summary>
+      <div className="tank-pair">
+        {phase('liquid')}
+        {phase('gas')}
+      </div>
+      <Row label={t('tank.sigma')}>
+        <Num value={f.sigma} unit="N/m" onChange={(v) => v !== null && v >= 0 && onChange({ ...f, sigma: v })} />
+      </Row>
+      {q ? (
+        <>
+          <Row label={t('tank.boilingT')}>
+            <Num value={q.boilingT} unit="K" onChange={(v) => v !== null && v > 0 && onChange({ ...f, evaporation: { ...q, boilingT: v } })} />
+          </Row>
+          <Row label={t('tank.latent')}>
+            <Num value={q.latentHeat} unit="J/kg" onChange={(v) => v !== null && v > 0 && onChange({ ...f, evaporation: { ...q, latentHeat: v } })} />
+          </Row>
+          <Row label={t('tank.layer')}>
+            <Choice label={t('tank.layer')} value={q.layer} options={[{ value: 'age', label: t('tank.layerAge') }, { value: 'none', label: t('tank.layerNone') }]} onChange={(layer) => onChange({ ...f, evaporation: { ...q, layer } })} />
+          </Row>
+          {q.layer === 'age' ? (
+            <Row label={t('tank.age0')}>
+              <Num value={q.layerAge} unit="s" onChange={(v) => v !== null && v >= 0 && onChange({ ...f, evaporation: { ...q, layerAge: v } })} />
+            </Row>
+          ) : null}
+          <Row label={t('tank.renewal')}>
+            <Pick
+              label={t('tank.renewal')} value={q.renewal ?? 'default'} options={[{ value: 'default', label: t('tank.renewalDefault') }, { value: 'breaking', label: t('tank.renewalOn') }, { value: 'none', label: t('tank.renewalOff') }]}
+              onChange={(v) => onChange({ ...f, evaporation: { ...q, renewal: v === 'default' ? null : v } })}
+            />
+          </Row>
+        </>
+      ) : null}
+      {m ? (
+        <>
+          {([2, 1, 0] as const).filter((i) => !(f.flat && i === 0)).map((i) => (
+            <Row key={i} label={t(i === 2 ? 'tank.pivot' : i === 1 ? 'tank.pivotAcross' : 'tank.pivotAlong')}>
+              <Num value={m.pivot[i]} unit="m" onChange={(v) => v !== null && onChange({ ...f, motion: { ...m, pivot: m.pivot.map((x, k) => (k === i ? v : x)) as [number, number, number] } })} />
+            </Row>
+          ))}
+          {TANK_MOVES.flatMap((move) =>
+            m.moves[move].map((h, i) => (
+              <Row key={`${move}${i}`} label={`${t(`tank.${move}`)}: ${t('tank.phase')}`}>
+                <Num value={h.phase} unit="°" onChange={(v) => v !== null && onChange({ ...f, motion: { ...m, moves: { ...m.moves, [move]: m.moves[move].map((x, k) => (k === i ? { ...x, phase: v } : x)) } } })} />
+              </Row>
+            )),
+          )}
+          <Row label={t('tank.table')} hint={t('tank.tableHint')}>
+            <input
+              type="text" className="tank-text" defaultValue={m.table ?? ''} key={m.table ?? ''} spellCheck={false} aria-label={t('tank.table')} data-testid="tank-table"
+              onBlur={(e) => {
+                const table = e.target.value.trim() || null
+                if (table !== m.table) onChange({ ...f, motion: { ...m, table } })
+              }}
+            />
+          </Row>
+        </>
+      ) : null}
+      {([0, 1, 2] as const).filter((i) => !(f.flat && i === 0)).map((i) => (
+        <Row key={i} label={`${t('tank.cells')}: ${t(i === 0 ? 'tank.length' : i === 1 ? 'tank.width' : 'tank.height')}`}>
+          <Num value={f.cells[i]} unit="" step="1" onChange={(v) => v !== null && Number.isInteger(v) && v > 0 && onChange({ ...f, cells: f.cells.map((n, k) => (k === i ? v : n)) as TankForm['cells'] })} />
+        </Row>
+      ))}
+      <Row label={t('tank.accurateStep')}>
+        <Num empty value={f.accurateStep} unit="s" onChange={(v) => (v === null || v > 0) && onChange({ ...f, accurateStep: v })} />
+      </Row>
+    </details>
+  )
+}
+
+export function TankFormView(p: TankFormViewProps) {
+  return (
+    <div className="tank-form" data-testid="tank-form">
+      <ShapeCard {...p} />
+      <FillCard {...p} />
+      <MotionCard {...p} />
+      <HeatCard {...p} />
+      <RunCard {...p} />
+      <DetailsCard {...p} />
+    </div>
+  )
+}

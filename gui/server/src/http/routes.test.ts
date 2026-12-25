@@ -10,6 +10,7 @@ import { setSchemaValidator } from '../tools/case.js'
 import { registerApiRoutes } from './routes.js'
 import { Router } from './router.js'
 import { createHttpServer, type HttpServerHandle } from './server.js'
+import { newTankForm } from '@cfd/shared'
 import { fakeAgent, fakeDatasets, fakeRun, fakeRunManager, type FakeRuns } from './test-fakes.js'
 
 let ws: TempWorkspace
@@ -318,6 +319,23 @@ describe('api routes', () => {
     expect((((await (await fetch(`${base}/api/geometry/${id}`, { method: 'DELETE' })).json()) as Loose)).evicted).toBe(id)
     expect((await get(`/api/geometry/${id}/blob/positions`)).status).toBe(404)
     expect(((await json('/api/registry')) as Loose).pipelines.map((p: { name: string }) => p.name)).toContain('mesh-step')
+  })
+
+  it('tank_routes', async () => {
+    const form = { ...newTankForm(), name: 'routeTank' }
+    const at = 'cases/routeTank.jsonc'
+    const save = (body: object) => postJson(`${base}/api/tank`, { path: at, form, baseHash: null, create: false, ...body })
+    const made = (await (await save({ create: true })).json()) as Loose
+    expect(made).toMatchObject({ path: at, created: true, schemaErrors: [] })
+    expect((await save({ create: true })).status).toBe(409)
+    const seen = (await json(`/api/tank?path=${at}`)) as Loose
+    expect(seen.form).toEqual(made.form)
+    expect((await save({ form: { ...form, endTime: 3 }, baseHash: 'not the hash' })).status).toBe(409)
+    expect(((await (await save({ form: { ...seen.form, endTime: 3 }, baseHash: seen.hash })).json()) as Loose).edited).toEqual(['/run/endTime'])
+    expect(await json(`/api/tank/results?path=${at}`)).toMatchObject({ path: at, results: [], verify: null })
+    expect((await get('/api/tank?path=../x.jsonc')).status).toBe(403)
+    expect((await get('/api/tank?path=cases/none.jsonc')).status).toBe(404)
+    expect((await get('/api/tank')).status).toBe(400)
   })
 
   it('geometry_tool_routes', async () => {

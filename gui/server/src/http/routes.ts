@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { z } from 'zod'
-import { BINARIES, ChatRequestSchema, DEFAULT_SESSION_SETTINGS, LlmSettingsPatchSchema, ONTOLOGY, PIPELINES, MESH_PRESETS, MODELS, RunPrecisionSchema, UiCommandSchema, type LlmStateView, type Principal, type ServerHello, type StartRunRequest } from '@cfd/shared'
+import { BINARIES, ChatRequestSchema, DEFAULT_SESSION_SETTINGS, LlmSettingsPatchSchema, ONTOLOGY, PIPELINES, MESH_PRESETS, MODELS, RunPrecisionSchema, TankFormSchema, UiCommandSchema, type LlmStateView, type Principal, type ServerHello, type StartRunRequest } from '@cfd/shared'
 import type { AgentService } from '../agent/types.js'
 import type { LlmSettingsHandle } from '../agent/llmSettings.js'
 import type { ServerConfig } from '../config.js'
@@ -19,6 +19,7 @@ import { geometryEdit, geometryImportStep } from '../tools/geomTool.js'
 import { geometryStlBoolean } from '../tools/geometryBoolean.js'
 import { readBoundaryTable, setPatchAt } from '../tools/guiBoundary.js'
 import { validateCaseBuffer } from '../tools/guiCase.js'
+import { readTank, saveTank, tankResults } from '../tools/tank.js'
 import type { ToolContext, ToolResult } from '../tools/context.js'
 import type { CaseSchema } from '../registry/schema.js'
 import { readCaseJsonc } from '../formats/casejsonc.js'
@@ -96,7 +97,7 @@ function httpToolContext(deps: ApiDeps, root: string): ToolContext {
 /** Turns a refused ToolResult into the HTTP answer the Geometry tab reads. */
 function toolHttpError(r: ToolResult): HttpError {
   const code = r.error?.code ?? 'INVALID'
-  const status = code === 'NOT_FOUND' ? 404 : code === 'EXISTS' ? 409 : code === 'OUTSIDE_WORKSPACE' ? 403 : 400
+  const status = code === 'NOT_FOUND' ? 404 : code === 'EXISTS' || code === 'CONFLICT' ? 409 : code === 'OUTSIDE_WORKSPACE' ? 403 : 400
   return new HttpError(status, r.error?.message ?? 'tool failed', { code })
 }
 
@@ -112,6 +113,8 @@ function engineFailureStatus(code: string): number {
   if (['ALREADY_APPLIED', 'EXPIRED', 'REJECTED', 'NOT_APPLICABLE', 'NOT_RENDERED', 'NOT_AUTHORISED'].includes(code)) return 409
   return 400
 }
+
+const TankSaveSchema = z.object({ path: z.string(), form: TankFormSchema, baseHash: z.string().nullable(), create: z.boolean() })
 
 const StartRunSchema = z.object({
   binary: z.string(),
@@ -241,6 +244,26 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): Router {
     const cmd = UiCommandSchema.safeParse(body.edit)
     if (!cmd.success || cmd.data.type !== 'set_patch') throw new HttpError(400, 'edit must be one set_patch command', { code: 'INVALID' })
     const r = await setPatchAt(cmd.data, body.path, httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  // The studio's tank tab (GUI-02): the form of a case, its save, and the results beside it.
+  router.get('/api/tank', async ({ query }) => {
+    const p = query.get('path')
+    if (!p) throw new HttpError(400, 'path is required')
+    const r = await readTank(p, httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  router.post('/api/tank', async (rc) => {
+    const r = await saveTank(await rc.json(TankSaveSchema), httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  router.get('/api/tank/results', async ({ query }) => {
+    const p = query.get('path')
+    if (!p) throw new HttpError(400, 'path is required')
+    const r = await tankResults(p, httpToolContext(deps, root))
     if (!r.ok) throw toolHttpError(r)
     return r.data
   })
