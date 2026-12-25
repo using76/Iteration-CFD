@@ -231,11 +231,27 @@ describe('case_read and case_create', () => {
     ])
     expect(data.summary.run.endTime).toBe(500)
     // Not ofgpu-k-omega: it computes no wall distance (driver_for, SPEC-LIT 6.6).
-    expect(data.suggestedDrivers).toEqual(['ofgpu-buoyant', 'ofgpu-vof', 'ofgpu-lowmach'])
+    // Nor ofgpu-vof: the directory holds one fluid.
+    expect(data.suggestedDrivers).toEqual(['ofgpu-buoyant', 'ofgpu-lowmach'])
+    // Two fluids, by the properties file or by the liquid's fraction in 0/: ofgpu-vof alone.
+    const drivers = async () => ((await runTool('case_read', { path: 'cases/foam' }, ctx())).data as typeof data).suggestedDrivers
+    await fsp.writeFile(path.join(dir, 'constant/transportProperties'), '// phases (none);\nnu 1e-5;\n')
+    expect(await drivers()).toEqual(['ofgpu-buoyant', 'ofgpu-lowmach'])
+    await fsp.writeFile(path.join(dir, 'constant/transportProperties'), 'phases (water air);\n')
+    expect(await drivers()).toEqual(['ofgpu-vof'])
+    await fsp.rm(path.join(dir, 'constant/transportProperties'))
+    await fsp.writeFile(path.join(dir, '0/alpha.water'), 'x')
+    expect(await drivers()).toEqual(['ofgpu-vof'])
   })
 })
 
 describe('cht cases', () => {
+  it('a flow that bends a solid is offered to no program, and the check says why', async () => {
+    const report = await validateCaseText(await fsp.readFile(path.join(REPO_ROOT, 'cases', 'turekHron', 'fsi1.jsonc'), 'utf8'), 'cases/fsi1.cht.jsonc', ws.root)
+    expect(report.suggestedDrivers).toEqual([])
+    expect(report.warnings.filter((w) => /ofgpu-cht refuses/.test(w.message)).length).toBe(1)
+  })
+
   it('a .cht.jsonc is validated by region rules and read with its regions', async () => {
     const text = await fsp.readFile(path.join(REPO_ROOT, 'cases', 'dieStack.cht.jsonc'), 'utf8')
     await fsp.writeFile(path.join(ws.root, 'cases', 'dieStack.cht.jsonc'), text)

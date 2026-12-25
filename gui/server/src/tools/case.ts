@@ -380,9 +380,14 @@ function toProblems(relPath: string, text: string, source: 'schema' | 'semantic'
   }))
 }
 
+/** A case in which a fluid loads an elastic solid (cases/turekHron/fsi1.jsonc). ofgpu-cht refuses the pair, and no other program reads regions. */
+function fluidMovesSolid(info: CaseJsoncInfo): boolean {
+  return info.regions.some((r) => r.kind === 'fluid') && (info.mode === 'stress' || info.regions.some((r) => r.mechanics !== null))
+}
+
 /** The drivers that can run a JSONC case: by its model (any spelling the solver takes), its gas and its top-level blocks. */
 function jsoncDrivers(info: CaseJsoncInfo): string[] {
-  if (info.regions.length > 0) return ['ofgpu-cht']
+  if (fluidMovesSolid(info)) return []
   return driversFor(info.model && getModel(info.model) ? info.model : null, 'jsonc', statesCompressible(info.json), statedBlocks(info.json))
 }
 
@@ -420,6 +425,7 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   if (file !== 'case-1.json' && info.json !== null && getOptionalSchema(file) === null) {
     warnings.push({ pointer: '/', message: `docs/schema/${file} is not in this workspace (the solver generates it); structural checks only` })
   }
+  if (fluidMovesSolid(info)) warnings.push({ pointer: '/regions', message: 'a fluid region beside a solid with a mechanics block: no program here couples a flow to a bending solid yet, and ofgpu-cht refuses the case' })
   const errors = [...parseErrors, ...schemaErrors, ...sem.errors]
   const format: CaseFormat = 'jsonc'
   const suggestedDrivers = jsoncDrivers(info).filter((d) => fastOnly.length === 0 || d !== 'ofgpu-vof')
@@ -513,7 +519,11 @@ async function readFoamDir(abs: string, rel: string) {
   // Without constant/thermophysicalProperties the gas drivers refuse the case; with it, the
   // file alone cannot say which family it is for, so nothing is filtered.
   const gas = constantFiles.includes('thermophysicalProperties') ? undefined : false
-  return { format: 'foamDir' as const, text, summary, outputDir: rel, suggestedDrivers: driversFor(summary.model && getModel(summary.model) ? summary.model : null, 'foamDir', gas) }
+  // What ofgpu-vof starts from: the liquid's fraction in 0/, or the two names in the properties file
+  // (`phase_names`, rust/src/vof.rs). The other programs would run such a case as one fluid.
+  const properties = (await readIfExists(path.join(abs, 'constant', 'transportProperties'))) ?? (await readIfExists(path.join(abs, 'constant', 'physicalProperties')))
+  const twoPhase = zeroFields.some((f) => f.startsWith('alpha.')) || /^\s*phases\s*\(/m.test(properties ?? '')
+  return { format: 'foamDir' as const, text, summary, outputDir: rel, suggestedDrivers: driversFor(summary.model && getModel(summary.model) ? summary.model : null, 'foamDir', gas, twoPhase ? ['vof'] : []) }
 }
 
 const ReadSchema = z.object({ path: z.string().describe('Workspace-relative case: a .jsonc file or an OpenFOAM case directory') })

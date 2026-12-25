@@ -9,9 +9,11 @@ import goldenWingJson from './fixtures/explain/golden/wing_a_L3.json?raw'
 import goldenWingTxt from './fixtures/explain/golden/wing_a_L3.txt?raw'
 import goldenDJson from './fixtures/explain/golden/D-1-002.json?raw'
 import goldenDTxt from './fixtures/explain/golden/D-1-002.txt?raw'
+import byIdRaw from '../../../../../tools/autonomy/fixtures/explain/records_by_id.json?raw'
+import explainPy from '../../../../../tools/autonomy/explain.py?raw'
 import detAAttemptsRaw from '../../../../server/src/tools/fixtures/autonomy/det_a/attempts.jsonl?raw'
 import detAGeometriesRaw from '../../../../server/src/tools/fixtures/autonomy/det_a/geometries.jsonl?raw'
-import { editsText, explainGeometry, fmtAt, fmtPy, ID_RE, isPyFloat, parsePyJson, parsePyJsonl, TEMPLATES, triggerText } from './explain'
+import { card, editsText, explainGeometry, fmtAt, fmtPy, ID_RE, isPyFloat, parsePyJson, parsePyJsonl, TEMPLATES, triggerText } from './explain'
 import type { Json, TaggedRecord } from './explain'
 
 const rows = parsePyJsonl(rowsRaw).rows
@@ -121,7 +123,7 @@ describe('explain', () => {
     const rec9 = [{ attempt: 9, record: goldenRecords['box_sphere'][0].record }]
     expect(explainGeometry(box, rec9)).toEqual({ ok: false, error: 'a record is tagged attempt 9, which box_sphere has no row for' })
     const recNope = [{ attempt: 1, record: { ...goldenRecords['box_sphere'][0].record, rule_id: 'R-NOPE' } }]
-    expect(explainGeometry(box, recNope)).toEqual({ ok: false, error: "no template for rule id 'R-NOPE' (TEMPLATES has 41 ids)" })
+    expect(explainGeometry(box, recNope)).toEqual({ ok: false, error: "no template for rule id 'R-NOPE' (TEMPLATES has 57 ids)" })
     const recLayer = [{ attempt: 1, record: { ...goldenRecords['box_sphere'][0].record, layer: 'rule' } }]
     const lay = explainGeometry(box, recLayer)
     expect(lay.ok).toBe(false)
@@ -129,16 +131,37 @@ describe('explain', () => {
     expect(explainGeometry([{ attempt: 1 }], null).ok).toBe(false)
   })
 
+  it('every rule id the autonomy code writes has its template', () => {
+    const recs = (parsePyJson(byIdRaw) as Json).records as Json[]
+    expect(recs.length).toBe(68)
+    for (const rec of recs) expect(card(rec).line).not.toBe('')
+    expect(new Set(recs.map((r) => r.rule_id))).toEqual(new Set(Object.keys(TEMPLATES.templates).filter((id) => !/^(PR|OPT)-/.test(id))))
+  })
+
+  it("an optimiser record after the remedies' terminal ends the geometry and leaves the terminal as it was", () => {
+    const wing = rowsOf('wing_a_L3')
+    const tags = goldenRecords['wing_a_L3']
+    const opt: TaggedRecord = { attempt: 4, record: { ...tags[tags.length - 1].record, rule_id: 'OPT-NOFEAS', layer: 'optimiser', message: 'OPT-NOFEAS: none' } }
+    const r = explainGeometry(wing, [...tags, opt])
+    if (!r.ok) throw new Error(r.error)
+    expect(r.value.terminal).toBe('EXHAUSTED')
+    expect(r.value.attempts[3].end.map((c) => c.rule_id)).toEqual(['RM-EXHAUSTED', 'OPT-NOFEAS'])
+    expect(r.value.text.trimEnd().endsWith(`; ${TEMPLATES.end_templates['OPT-NOFEAS']}`)).toBe(true)
+  })
+
   it('the templates table', () => {
     const ids = Object.keys(TEMPLATES.templates)
-    expect(ids.length).toBe(41)
+    // The table is the dump of explain.py's: the ids of its TEMPLATES, no more and no fewer.
+    const table = explainPy.slice(explainPy.indexOf('\nTEMPLATES = {'), explainPy.indexOf('\nEND_TEMPLATES = {'))
+    expect([...ids].sort()).toEqual([...table.matchAll(/^    "([A-Z0-9-]+)": \{"layer"/gm)].map((m) => m[1]).sort())
+    expect(ids.length).toBe(57)
     for (const id of ids) {
       expect(ID_RE.test(id)).toBe(true)
-      expect(['preflight', 'rule', 'remedy']).toContain(TEMPLATES.templates[id].layer)
+      expect(['preflight', 'rule', 'remedy', 'prior', 'optimiser']).toContain(TEMPLATES.templates[id].layer)
       expect(/\d/.test(TEMPLATES.templates[id].title)).toBe(false)
       expect(/\d/.test(TEMPLATES.templates[id].because)).toBe(false)
     }
-    expect(TEMPLATES.flag_order).toEqual(['F1', 'F2', 'F3a', 'F3b', 'F3c', 'F3d', 'F4', 'F5'])
+    expect(TEMPLATES.flag_order).toEqual(['F1', 'F2', 'F3a', 'F3b', 'F3c', 'F3d', 'F3e', 'F4', 'F5'])
     expect(TEMPLATES.terminal_of).toEqual({
       'RM-PASS': 'PASS',
       'RM-CAPABILITY-LIMITED': 'CAPABILITY-LIMITED',

@@ -1,6 +1,6 @@
 // Renderer-independent viewer model: what is shown, not how it is drawn.
 import type { ColormapName, FieldComponent, FieldInfo, RepresentationMode, Vec3 } from '@cfd/shared'
-import type { ComputeResult } from '../worker/protocol'
+import type { ComputeResult, PlateHole } from '../worker/protocol'
 
 export type QualityLevel = 'low' | 'medium' | 'high'
 export type Shading = 'pbr' | 'flat'
@@ -41,7 +41,8 @@ export type SlicePosition = number | { fraction: number }
 export type LayerSpec =
   | { id: string; type: 'slice'; axis: 'x' | 'y' | 'z'; position: number }
   | { id: string; type: 'plane'; origin: Vec3; normal: Vec3 }
-  | { id: string; type: 'iso'; field: string; values: number[] }
+  | { id: string; type: 'iso'; field: string; values: number[]; opacity: number; color: string | null; label: string | null }
+  | { id: string; type: 'plate'; axis: 'x' | 'y' | 'z'; position: number; min: Vec3 | null; max: Vec3 | null; holes: PlateHole[]; label: string | null }
   | {
       id: string
       type: 'streamlines'
@@ -95,6 +96,8 @@ export function summarize(spec: LayerSpec, result: ComputeResult | null): string
       return `plane o=(${spec.origin.map(fmt).join(',')}) n=(${spec.normal.map(fmt).join(',')})${cutNote(result)}`
     case 'iso':
       return `iso ${spec.field}=${spec.values.map(fmt).join(',')}${result && result.op === 'iso' ? ` (${result.triangleCount} tris)` : ''}`
+    case 'plate':
+      return `plate ${spec.axis}=${fmt(spec.position)}${spec.holes.length ? ` holes=${spec.holes.length}` : ''}`
     case 'streamlines': {
       const n = result && result.op === 'streamlines' ? result.offsets.length - 1 : 0
       return `streamlines ${spec.field} n=${n}${spec.style === 'tube' ? ' tube' : ''}`

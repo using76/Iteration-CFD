@@ -2,7 +2,7 @@
 // No GPL-licensed source was consulted.
 // What the runs of a tank gave, each number with the table it is from, whether
 // that run came to its end, and what the program itself said of it.
-import type { TankResult, TankResultsReply, TankVerify } from '@cfd/shared'
+import type { TankPlate, TankResult, TankResultsReply, TankVerify } from '@cfd/shared'
 import { basename, type Translate } from '../app/hooks'
 import { Markdown } from '../assistant/Markdown'
 import { Icon } from '../components/common/Icon'
@@ -17,6 +17,9 @@ export interface ShownResult {
   other: boolean
   flat: boolean
   liquid: string | null
+  /** The case's own tank inside the block, and its baffles. */
+  shaped: boolean
+  plates: TankPlate[]
 }
 
 export function column(r: TankResult, name: string, factor = 1): Array<number | null> | null {
@@ -123,7 +126,7 @@ export function TankPlots({ results, flat, t }: { results: ShownResult[]; flat: 
   )
 }
 
-const named = (d: TankResultsReply, results: TankResult[], other: boolean): ShownResult[] => results.map((result) => ({ result, axes: d.axes, name: basename(d.path).replace(/\.jsonc$/i, ''), other, flat: d.flat, liquid: d.liquid }))
+const named = (d: TankResultsReply, results: TankResult[], other: boolean): ShownResult[] => results.map((result) => ({ result, axes: d.axes, name: basename(d.path).replace(/\.jsonc$/i, ''), other, flat: d.flat, liquid: d.liquid, shaped: d.shaped, plates: d.plates }))
 
 export interface TankResultsViewProps {
   data: TankResultsReply

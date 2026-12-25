@@ -75,6 +75,13 @@ describe('the mesh draft', () => {
     const state = (st.data as { state: UiState }).state
     expect(state.meshDraft).toEqual({ ...plumeDraft, dryRun: true })
     expect(UiStateSchema.parse(state).meshDraft).toEqual({ ...plumeDraft, dryRun: true })
+    // null clears a text field, and what start_mesh would run has no -check.
+    await runTool('gui_control', dialog({ config: 'cases/a.jsonc', check: '25' }), c)
+    expect(getMeshDraft('s1')).toMatchObject({ mode: 'automesher', check: '25' })
+    await runTool('gui_control', dialog({ check: null }), c)
+    expect(getMeshDraft('s1')).toMatchObject({ mode: 'automesher', config: 'cases/a.jsonc', check: null })
+    const start = resolveMeshStart('s1')
+    expect('input' in start && start.input).toMatchObject({ check: false, checkDir: null })
     // Drafts are per session.
     expect(getMeshDraft('s2')).toBeNull()
   })

@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { BC_CATALOGUE, BINARIES, BINARY_NAMES, checkArgValue, getBinary, getModel, MODELS, PICK_LISTS, PIPELINES, toolPolicy, type BinarySpec } from '@cfd/shared'
+import { BC_CATALOGUE, BINARIES, BINARY_NAMES, checkArgValue, getBinary, getModel, MESH_KINDS, MESH_PRESETS, MODELS, PICK_LISTS, PIPELINES, toolPolicy, type BinarySpec } from '@cfd/shared'
 import { REPO_ROOT } from '../runs/test-helpers.js'
 
 const RUST = path.join(REPO_ROOT, 'rust')
@@ -52,6 +52,14 @@ function constUsage(source: string): string {
 const flagTokens = (text: string) => new Set([...text.matchAll(/(?<=[\s[])(-[A-Za-z][A-Za-z0-9]*)(?=[\s\]])/g)].map((m) => m[1]))
 
 describe('registry <-> rust sources', () => {
+  it('MESH_KINDS is the kind list of the mesh generator usage line, in order', () => {
+    const m = read(path.join(RUST, 'src/bin/generate_mesh.rs')).match(/usage: ofgpu-generate-mesh <([^>]+)>/)
+    expect([...MESH_KINDS]).toEqual(m![1].split('|'))
+    expect(MESH_PRESETS.map((p) => p.kind)).toEqual([...MESH_KINDS])
+    // The MCP server keeps its own copy.
+    expect(read(path.join(REPO_ROOT, 'mcp/server.mjs'))).toContain(`const MESH_PRESETS = [${MESH_KINDS.map((k) => `'${k}'`).join(', ')}]`)
+  })
+
   it('lists exactly the Cargo [[bin]] targets with their source paths', () => {
     const cargo = cargoBins().sort((a, b) => a.name.localeCompare(b.name))
     const reg = BINARIES.filter((b) => !b.pending && !b.root).map((b) => ({ name: b.name, path: b.source })).sort((a, b) => a.name.localeCompare(b.name))

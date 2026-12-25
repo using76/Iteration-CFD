@@ -167,9 +167,9 @@ export const sym = (symbol: string, unit: string, meaning: string) => ({ symbol,
 
 // The anchor probes behind every Capability row: file plus a symbol that
 // occurs on exactly one line of it. The test greps these and requires the
-// row's `anchor` to name the line the symbol sits on, so a row's stored
-// file:line drifts into a loud failure instead of a quiet lie. Lines were
-// re-derived from this tree on the day the seed was written.
+// row's `anchor`, `file#name`, to name what stands on that line, so a renamed
+// or moved function is a loud failure instead of a quiet lie, and one that
+// only slid down its file is none.
 export const DC_CAPABILITY_ANCHORS: Record<string, Anchor> = Object.freeze({
   'CAP-FLOW': { file: 'rust/src/simple.rs', symbol: 'pub fn correct_outer(' },
   'CAP-BUOY': { file: 'rust/src/momentum.rs', symbol: 'pub struct BuoyancyCoeffs' },

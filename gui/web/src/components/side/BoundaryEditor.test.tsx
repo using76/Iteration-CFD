@@ -12,7 +12,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { UiCommandSchema, type BoundaryTable, type ClientMsg } from '@cfd/shared'
 import { useUiStore } from '../../state/uiStore'
 import { createUiBridge } from '../../ws/uiBridge'
-import { BoundaryEditorView, fieldEdit, formatCondition, parseCondition, pendingEdit, presetEdit, resetEdit, type BoundaryEditorViewProps, type PendingPreset, type SetPatch } from './BoundaryEditor'
+import { BoundaryEditorView, fieldEdit, formatCondition, parseCondition, pendingEdit, presetEdit, profileDraftOf, profileEdit, resetEdit, type BoundaryEditorViewProps, type PendingPreset, type SetPatch } from './BoundaryEditor'
 
 const casePath = { value: null as string | null }
 const fakeViewer = {
@@ -69,7 +69,7 @@ const FOAM: BoundaryTable = {
 function props(table: BoundaryTable | null, over: Partial<BoundaryEditorViewProps> = {}): BoundaryEditorViewProps & { edits: SetPatch[]; staged: Array<PendingPreset | null> } {
   const edits: SetPatch[] = []
   const staged: Array<PendingPreset | null> = []
-  return { locale: 'en', path: table?.path ?? 'cases/plume.jsonc', table, loading: false, status: null, pending: null, online: true, busy: false, onEdit: (e) => edits.push(e), onPending: (p) => staged.push(p), onClose: vi.fn(), edits, staged, ...over }
+  return { locale: 'en', path: table?.path ?? 'cases/plume.jsonc', table, loading: false, status: null, pending: null, profile: null, onProfile: vi.fn(), online: true, busy: false, onEdit: (e) => edits.push(e), onPending: (p) => staged.push(p), onClose: vi.fn(), edits, staged, ...over }
 }
 
 /** Every element of a rendered tree (the view calls no hooks and nests no components, so the tree is all host elements). */
@@ -160,6 +160,49 @@ describe('BoundaryEditor', () => {
     // A heat flux is staged with the flux alone and leaves as the full condition.
     expect(pendingEdit({ patch: 'ceiling', kind: 'heat-flux-wall', raw: '500' })).toEqual({ type: 'set_patch', patch: 'ceiling', kind: 'heat-flux-wall', field: 'T', bc: { type: 'fixedFluxTemperature', q: 500 } })
     expect(fieldEdit(row('outlet'), 'p', 'zeroGradient')).toEqual({ type: 'set_patch', patch: 'outlet', field: 'p', bc: { type: 'zeroGradient' } })
+  })
+
+  it('an inlet on a case with T asks for U and T and sends them in one edit', () => {
+    const p = props(PLUME)
+    ;(field(p, 'kind:ceiling').props.onChange as (e: unknown) => void)({ target: { value: 'velocity-inlet' } })
+    // plume's ceiling takes a velocity-inlet; its T is asked for beside U.
+    expect(p.staged).toHaveLength(1)
+    expect(p.staged[0]).toMatchObject({ patch: 'ceiling', kind: 'velocity-inlet' })
+    expect(p.staged[0]!.rawT).toBeDefined()
+    const half = props(PLUME, { pending: { patch: 'ceiling', kind: 'velocity-inlet', raw: '1 0 0', rawT: '' } })
+    expect(field(half, 'pending.apply').props.disabled).toBe(true)
+    const full = props(PLUME, { pending: { patch: 'ceiling', kind: 'velocity-inlet', raw: '1 0 0', rawT: '300' } })
+    ;(field(full, 'pending.apply').props.onClick as () => void)()
+    expect(full.edits).toEqual([{ type: 'set_patch', patch: 'ceiling', kind: 'velocity-inlet', fields: { U: { value: [1, 0, 0] }, T: { value: 300 } } }])
+    expect(UiCommandSchema.parse(full.edits[0])).toEqual(full.edits[0])
+  })
+
+  it('a fixedProfile has a form of its own: direction, origin and rows, and only it', () => {
+    const names = (p: BoundaryEditorViewProps) => elements(BoundaryEditorView(p)).map((e) => String(e.props['data-field'] ?? '')).filter((n) => n.startsWith('profile'))
+    expect(names(props(PLUME))).toEqual([])
+    const bc = { type: 'fixedProfile', direction: [0, 0, 1], origin: 0, profile: [[0, 0], [1, 2]] }
+    const table: BoundaryTable = { ...PLUME, patches: PLUME.patches.map((r) => (r.name === 'inlet' ? { ...r, fields: { ...r.fields, T: bc } } : r)) }
+    expect(names(props(table))).toEqual(['profile:T:inlet'])
+    const draft = profileDraftOf(table.patches.find((r) => r.name === 'inlet')!, 'T')
+    expect(draft).toEqual({ patch: 'inlet', field: 'T', direction: ['0', '0', '1'], origin: '0', rows: [{ s: '0', v: '0' }, { s: '1', v: '2' }] })
+    const open = props(table, { profile: draft })
+    expect(names(open)).toEqual(expect.arrayContaining(['profile.direction.0', 'profile.direction.1', 'profile.direction.2', 'profile.origin', 'profile.s.0', 'profile.v.0', 'profile.s.1', 'profile.v.1']))
+    ;(field(open, 'profile.apply').props.onClick as () => void)()
+    expect(open.edits).toEqual([{ type: 'set_patch', patch: 'inlet', field: 'T', bc }])
+    expect(UiCommandSchema.parse(open.edits[0])).toEqual(open.edits[0])
+    // Naming the type in a cell opens the form and sends nothing.
+    const p = props(PLUME)
+    ;(field(p, 'U:inlet').props.onBlur as (e: unknown) => void)({ target: { value: 'fixedProfile' } })
+    expect(p.edits).toEqual([])
+    expect(p.onProfile).toHaveBeenCalledWith({ patch: 'inlet', field: 'U', direction: ['1', '0', '0'], origin: '0', rows: [{ s: '', v: '' }, { s: '', v: '' }] })
+    // Across a face whose normal is x a distance along x is the same everywhere.
+    expect(profileDraftOf(PLUME.patches.find((r) => r.name === 'outlet')!, 'U').direction).toEqual(['0', '1', '0'])
+    // U takes three numbers a row; a missing number waits.
+    expect(profileEdit({ patch: 'inlet', field: 'U', direction: ['1', '0', '0'], origin: '', rows: [{ s: '0', v: '0 0 1' }, { s: '0.5', v: '0 0 2' }] })).toMatchObject({ bc: { origin: 0, profile: [[0, [0, 0, 1]], [0.5, [0, 0, 2]]] } })
+    expect(profileEdit({ patch: 'inlet', field: 'U', direction: ['1', '0', '0'], origin: '', rows: [{ s: '0', v: '1' }, { s: '0.5', v: '2' }] })).toBeNull()
+    // What the server refuses is shown by its code.
+    const why = 'PATCH_FIELD: fixedProfile on T needs profile as at least two [s, v] points, s strictly increasing, v one number'
+    expect(renderToStaticMarkup(<BoundaryEditorView {...props(table, { profile: draft, status: { ok: false, text: why } })} />)).toContain(why)
   })
 
   it('reads a typed cell as the condition it means', () => {

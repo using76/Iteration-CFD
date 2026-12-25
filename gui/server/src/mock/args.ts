@@ -57,7 +57,8 @@ export function parseMockArgs(binary: string, argv: string[]): MockArgs {
     positionals.push(tok)
   }
   spec.positionals.forEach((p, i) => {
-    if (positionals[i] !== undefined || p.optional) return
+    // ofgpu-par's two modes read no case.
+    if (positionals[i] !== undefined || p.optional || flags.has('-solve') || flags.has('-bench')) return
     const isCase = p.name === 'case' || p.name === 'caseDir'
     throw new UsageError(isCase ? 'no case directory given' : `missing <${p.name}>`, spec)
   })

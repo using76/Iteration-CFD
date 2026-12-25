@@ -126,9 +126,12 @@ describe('MeshDialog', () => {
       ;(field(p, `mode:${mode}`).props.onClick as () => void)()
       expect(p.edits).toEqual(want ? [{ type: 'open_mesh_dialog', mode }] : [])
     }
-    // An unchanged, empty or non-integer value commits nothing.
+    // An unchanged or non-integer value commits nothing.
     expect(meshEdit(PRESET, 'outputDir', 'cases/cav')).toBeNull()
-    expect(meshEdit(PRESET, 'outputDir', '  ')).toBeNull()
+    // An emptied text field clears it; one that was empty stays so.
+    expect(meshEdit({ ...PRESET, check: '25' }, 'check', '  ')).toEqual({ type: 'open_mesh_dialog', check: null })
+    expect(UiCommandSchema.parse({ type: 'open_mesh_dialog', check: null })).toEqual({ type: 'open_mesh_dialog', check: null })
+    expect(meshEdit({ ...PRESET, check: null }, 'check', '  ')).toBeNull()
     expect(meshEdit(PRESET, 'cells.1', '64')).toBeNull()
     expect(meshEdit(PRESET, 'cells.1', '6.5')).toBeNull()
     expect(meshEdit(PRESET, 'preset', 'cavity')).toBeNull()

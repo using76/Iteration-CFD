@@ -151,12 +151,50 @@ class GrowableF32 {
   }
 }
 
+/** A side cell that is open to this much of it has the block's side as its wall. */
+export const WHOLE = 0.98
+
+/** The lattice of cell centres that the contour walks. */
+export type Lattice = Pick<StructuredGrid, 'nx' | 'ny' | 'nz' | 'centers'>
+
+/** A lattice reaches from the first cell centre to the last. This one carries every value on to the block's sides, and
+ *  behind them, at the same place, a layer that is outside: a contour that reaches a side is closed by a flat piece of it.
+ *  In a side cell that the tank's wall cuts, the share of it inside the tank says how far from the side that wall is:
+ *  `within - 1` at the side puts the zero there. */
+function closedLattice(grid: Lattice & Pick<StructuredGrid, 'min' | 'max'>, level: Float32Array, within: Float32Array | null): { grid: Lattice; level: Float32Array } {
+  const { nx, ny, nz } = grid
+  const centers = ([0, 1, 2] as const).map((a) => Float32Array.from([grid.min[a], grid.min[a], ...grid.centers[a], grid.max[a], grid.max[a]])) as [Float32Array, Float32Array, Float32Array]
+  const [mx, my, mz] = [nx + 4, ny + 4, nz + 4]
+  const out = new Float32Array(mx * my * mz).fill(-1)
+  const near = (i: number, n: number) => Math.min(n - 1, Math.max(0, i - 2))
+  for (let k = 1; k < mz - 1; k++)
+    for (let j = 1; j < my - 1; j++)
+      for (let i = 1; i < mx - 1; i++) {
+        const c = near(i, nx) + nx * (near(j, ny) + ny * near(k, nz))
+        const side = i === 1 || i === mx - 2 || j === 1 || j === my - 2 || k === 1 || k === mz - 2
+        out[i + mx * (j + my * k)] = side && within && within[c] < WHOLE ? Math.min(level[c], within[c] - 1) : level[c]
+      }
+  return { grid: { nx: mx, ny: my, nz: mz, centers }, level: out }
+}
+
+/**
+ * The body where `scalar` is above `iso` and, with `within`, that share is above a half (the part of a cell inside a
+ * tank): its closed surface, whether it ends at `iso`, at the tank's wall or at a side of the block.
+ */
+export function closedBody(grid: StructuredGrid, scalar: Float32Array, iso: number, within: Float32Array | null): IsoSurface {
+  const level = new Float32Array(scalar.length)
+  for (let c = 0; c < level.length; c++) level[c] = within ? Math.min(scalar[c] - iso, within[c] - 0.5) : scalar[c] - iso
+  const padded = closedLattice(grid, level, within)
+  return marchingCubes(padded.grid, padded.level, 0, true)
+}
+
 /**
  * Iso-surface of a cell-centred scalar at `iso`. Lattice points are the cell
  * centres; normals are central-difference gradients interpolated along edges.
  * Output is a non-indexed triangle soup (transferable).
+ * `capped`: the outermost layer of cubes is the closing one of closedLattice, flat on the block's sides.
  */
-export function marchingCubes(grid: StructuredGrid, scalar: Float32Array, iso: number): IsoSurface {
+export function marchingCubes(grid: Lattice, scalar: Float32Array, iso: number, capped = false): IsoSurface {
   const { nx, ny, nz } = grid
   const cx = grid.centers[0]
   const cy = grid.centers[1]
@@ -165,14 +203,15 @@ export function marchingCubes(grid: StructuredGrid, scalar: Float32Array, iso: n
   const normals = new GrowableF32()
   if (nx < 2 || ny < 2 || nz < 2) return { positions: new Float32Array(0), normals: new Float32Array(0), triangleCount: 0 }
 
+  const rim = capped ? 1 : 0
   const idx = (i: number, j: number, k: number) => i + nx * (j + ny * k)
   const grad = (i: number, j: number, k: number, out: Float32Array) => {
-    const i0 = Math.max(0, i - 1)
-    const i1 = Math.min(nx - 1, i + 1)
-    const j0 = Math.max(0, j - 1)
-    const j1 = Math.min(ny - 1, j + 1)
-    const k0 = Math.max(0, k - 1)
-    const k1 = Math.min(nz - 1, k + 1)
+    const i0 = Math.max(rim, i - 1)
+    const i1 = Math.min(nx - 1 - rim, i + 1)
+    const j0 = Math.max(rim, j - 1)
+    const j1 = Math.min(ny - 1 - rim, j + 1)
+    const k0 = Math.max(rim, k - 1)
+    const k1 = Math.min(nz - 1 - rim, k + 1)
     out[0] = (scalar[idx(i1, j, k)] - scalar[idx(i0, j, k)]) / (cx[i1] - cx[i0])
     out[1] = (scalar[idx(i, j1, k)] - scalar[idx(i, j0, k)]) / (cy[j1] - cy[j0])
     out[2] = (scalar[idx(i, j, k1)] - scalar[idx(i, j, k0)]) / (cz[k1] - cz[k0])
@@ -211,6 +250,8 @@ export function marchingCubes(grid: StructuredGrid, scalar: Float32Array, iso: n
         }
         const loops = MC_LOOPS[config]
         if (loops.length === 0) continue
+        // On a cap the normal is the side's own, into the body.
+        const cap = !capped ? null : i === 0 || i === nx - 2 ? [i === 0 ? 1 : -1, 0, 0] : j === 0 || j === ny - 2 ? [0, j === 0 ? 1 : -1, 0] : k === 0 || k === nz - 2 ? [0, 0, k === 0 ? 1 : -1] : null
         edgeDone.fill(0)
         for (const loop of loops) {
           for (const e of loop) {
@@ -224,6 +265,10 @@ export function marchingCubes(grid: StructuredGrid, scalar: Float32Array, iso: n
             edgeP[e * 3] = ax + (cx[vi[b]] - ax) * t
             edgeP[e * 3 + 1] = ay + (cy[vj[b]] - ay) * t
             edgeP[e * 3 + 2] = az + (cz[vk[b]] - az) * t
+            if (cap) {
+              edgeN.set(cap, e * 3)
+              continue
+            }
             grad(vi[a], vj[a], vk[a], ga)
             grad(vi[b], vj[b], vk[b], gb)
             let gx = ga[0] + (gb[0] - ga[0]) * t

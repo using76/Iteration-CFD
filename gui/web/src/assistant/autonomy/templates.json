@@ -1,5 +1,11 @@
 {
- "$comment": "The narration templates of tools/autonomy/explain.py (TEMPLATES, FLAG_ORDER, TERMINAL_OF) at mesh-tree commit 4f56fd1, dumped by json.dump(sort_keys=True); the studio's attempt cards render records against them.",
+ "$comment": "The narration templates of tools/autonomy/explain.py (TEMPLATES, FLAG_ORDER, TERMINAL_OF, END_TEMPLATES) at mesh-tree commit c71a9e8, dumped by json.dump(sort_keys=True); the studio's attempt cards render records against them.",
+ "end_templates": {
+  "OPT-DISABLED": "no attempt follows, so the remedies' terminal stands",
+  "OPT-NOFEAS": "no attempt follows, so the remedies' terminal stands",
+  "OPT-PICK": "the pick is not run: preflight's veto refused it, so no attempt follows and the remedies' terminal stands",
+  "OPT-PLANE": "no attempt follows, so the remedies' terminal stands"
+ },
  "explain_schema": "autonomy-explain/1",
  "flag_order": [
   "F1",
@@ -8,11 +14,32 @@
   "F3b",
   "F3c",
   "F3d",
+  "F3e",
   "F4",
   "F5"
  ],
  "schema": "autonomy-explain-templates/1",
  "templates": {
+  "OPT-DISABLED": {
+   "because": "the optimiser did not earn its place on the tuning split, so the remedies' terminal stands",
+   "layer": "optimiser",
+   "title": "abstain: the optimiser ships disabled"
+  },
+  "OPT-NOFEAS": {
+   "because": "a proposal the surrogate expects to fail would spend an attempt for nothing",
+   "layer": "optimiser",
+   "title": "abstain: no pool config is predicted to pass within the budget"
+  },
+  "OPT-PICK": {
+   "because": "the remedies are spent, and the surrogate predicts this config passes with the most boundary-layer capture for its cells",
+   "layer": "optimiser",
+   "title": "propose the surrogate's pick from the Sobol pool"
+  },
+  "OPT-PLANE": {
+   "because": "the plane rule owns the refinement and snap knobs of a commensurate body",
+   "layer": "optimiser",
+   "title": "abstain: the body is on the plane path"
+  },
   "PF-BUDGET": {
    "because": "a config whose octree alone exceeds the budget would fail on cost",
    "layer": "preflight",
@@ -68,6 +95,41 @@
    "layer": "preflight",
    "title": "check that the a priori y+ window is non-empty and reachable"
   },
+  "PR-DISABLED": {
+   "because": "the prior did not earn its place on the tuning split, so the setup rules decide attempt one",
+   "layer": "prior",
+   "title": "abstain: the prior ships disabled"
+  },
+  "PR-FAR": {
+   "because": "a neighbour beyond the locked distance says nothing about this geometry",
+   "layer": "prior",
+   "title": "abstain: no passing tuning geometry is near enough"
+  },
+  "PR-KEEP": {
+   "because": "the neighbours passed with the setup rules' own config",
+   "layer": "prior",
+   "title": "keep the rules' attempt: the nearest passing geometries needed no remedy"
+  },
+  "PR-KNN": {
+   "because": "similar geometries needed the same refinement and snap remedies to pass, so attempt one starts from their path",
+   "layer": "prior",
+   "title": "warm-start attempt one from the nearest passing tuning geometries"
+  },
+  "PR-NOEDIT": {
+   "because": "the transferred remedies are refused by their own guards on this config, or the body is on the plane path",
+   "layer": "prior",
+   "title": "abstain: the neighbours' remedies change nothing here"
+  },
+  "PR-PARTIAL": {
+   "because": "a transferred remedy is refused by its own guard on this config, and a part of the path is a config no neighbour passed with",
+   "layer": "prior",
+   "title": "abstain: the neighbours' remedy path applies only in part here"
+  },
+  "PR-RULES": {
+   "because": "the prior acts only where the surrogate predicts that the rules' attempt one fails with a probability of at least one half",
+   "layer": "prior",
+   "title": "keep the rules' attempt: the surrogate predicts it passes"
+  },
   "R-BUDGET": {
    "because": "far-field bands are coarsened first and the wall last, so the cells fit with the least loss at the wall",
    "layer": "rule",
@@ -83,6 +145,11 @@
    "layer": "rule",
    "title": "set the base cell size and the domain extent from the reference length"
   },
+  "R-ECON": {
+   "because": "the wall level carries the layers and the octree balance builds the coarser shells, so wider bands add cells that no gate reads",
+   "layer": "rule",
+   "title": "trim the distance bands to the wall band at its minimum depth"
+  },
   "R-FEAT": {
    "because": "sharp edges need finer cells to be captured by the snap",
    "layer": "rule",
@@ -97,6 +164,11 @@
    "because": "when the faces lie on the lattice the walls need no snapping, and the layers are delivered",
    "layer": "rule",
    "title": "put a commensurate body's faces on cell planes"
+  },
+  "R-SNAP": {
+   "because": "a snapped wall point stops once it is inside the dead band, so the band, not the geometry, sets the wall residual",
+   "layer": "rule",
+   "title": "tighten the snap dead band to a fixed fraction of the finest cell"
   },
   "R-WIN": {
    "because": "the wall cell must be thick enough for the stack under the limiter and thin enough for the thickness-ratio gate",
@@ -168,6 +240,11 @@
    "layer": "remedy",
    "title": "refine the whole refinement ladder one level"
   },
+  "RM-SNAP-TAU": {
+   "because": "a smaller radius releases the points pinned along the feature lines while the attraction stays on",
+   "layer": "remedy",
+   "title": "halve the feature attraction radius"
+  },
   "RM-SNAP-WALL": {
    "because": "the pilot sweep found one level coarser the only snap-clean change with the feature attraction on",
    "layer": "remedy",
@@ -182,6 +259,11 @@
    "because": "smaller wall cells let the same first layer pass the thickness-ratio gate",
    "layer": "remedy",
    "title": "refine the whole refinement ladder one level"
+  },
+  "RM-TE": {
+   "because": "the worst snap residuals sit just outside the one-cell feature band, where the trailing wedge is thinner than one wall cell, and without the bump a radius of one and a half finest cells still holds the edges",
+   "layer": "remedy",
+   "title": "drop the feature bump to the wall level and widen the attraction radius"
   },
   "RM-TOPO-REFINE": {
    "because": "a missing wall patch or a split fluid region means the lattice is too coarse for the body's topology",
@@ -207,6 +289,11 @@
    "because": "the knob table bounds every knob, including the ones the mesher's validator leaves unchecked",
    "layer": "preflight",
    "title": "refuse an edit whose value lies outside the knob's legal range"
+  },
+  "WL-SHARP-FT0": {
+   "because": "the user decided that a body with sharp edges must have its edges captured, and a zero feature tolerance stops the snap pulling any point onto an edge; only the cell-plane path, whose edges lie on lattice lines, keeps it at zero",
+   "layer": "preflight",
+   "title": "refuse switching the feature attraction off on a body with sharp edges"
   },
   "WL-TYPE": {
    "because": "the knob table declares each knob's type, and the mesher's parser would reject another",

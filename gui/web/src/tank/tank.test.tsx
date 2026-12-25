@@ -1,6 +1,6 @@
 // The tank tab (GUI-02): the form says what a tank is before it says what a solver needs, the plots draw
 // the numbers of the table, and a result carries its state and the program's own warnings.
-import { newTankForm, parseTankHistory, tankVolume, withTankEvaporation, withTankShape, type TankForm, type TankResult, type TankResultsReply } from '@cfd/shared'
+import { newTankForm, parseTankHistory, tankVolume, ViewerCommandSchema, withTankEvaporation, withTankFluid, withTankShape, type TankForm, type TankResult, type TankResultsReply } from '@cfd/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { tx, type UiKey } from '../i18n/extra'
@@ -27,7 +27,7 @@ const h = parseTankHistory(CSV)!
 const result = (c: Partial<TankResult> = {}): TankResult => ({
   kind: 'fast', dir: 'cases/a_ultrafast', source: 'cases/a_ultrafast/tankHistory.csv', history: { ...h, total: h.rows.length } as TankResult['history'], reached: 1, endTime: 1, state: 'whole', runId: null, stale: false, said: [], broke: false, liquidMass: 400, viewer: null, ...c,
 })
-const reply = (results: TankResult[], c: Partial<TankResultsReply> = {}): TankResultsReply => ({ path: 'cases/a.jsonc', axes: [0, 1, 2], flat: false, liquid: 'water', results, verify: null, ...c })
+const reply = (results: TankResult[], c: Partial<TankResultsReply> = {}): TankResultsReply => ({ path: 'cases/a.jsonc', axes: [0, 1, 2], flat: false, liquid: 'water', shaped: false, plates: [], results, verify: null, ...c })
 const show = (data: TankResultsReply, t = ko, other: TankResultsReply | null = null) => renderToStaticMarkup(<TankResultsView data={data} other={other} t={t} onOpenFile={() => {}} onView={() => {}} />)
 
 describe('the tank form', () => {
@@ -56,6 +56,10 @@ describe('the tank form', () => {
     const natural = Number(/data-testid="tank-own-across">([\d.]+) s/.exec(render(form))![1])
     expect(own(shake(natural * 1.1))).toContain('near')
     expect(own(shake(natural * 1.6))).not.toContain('near')
+  })
+
+  it('says that the own period leaves out the vapour where it is heavy', () => {
+    for (const [fluid, heavy] of [['LCO2', true], ['LH2', true], ['LN2', false], ['water', false]] as const) expect(render(withTankFluid(form, fluid)).includes('증기의 무게는 넣지 않았습니다')).toBe(heavy)
   })
 
   it('both languages, no key shown as it is', () => {
@@ -95,14 +99,28 @@ describe('the buttons', () => {
 })
 
 describe('the 3-D view', () => {
-  const s = { result: result({ viewer: 'cases/a_ultrafast/a.pvd' }), axes: [0, 1, 2] as [number, number, number], name: 'a', other: false, flat: false, liquid: 'LN2' }
+  const s = { result: result({ viewer: 'cases/a_ultrafast/a.pvd' }), axes: [0, 1, 2] as [number, number, number], name: 'a', other: false, flat: false, liquid: 'LN2', shaped: false, plates: [] }
   it('a whole tank shows the liquid surface inside clear walls; a slice is coloured by the liquid', () => {
-    expect(tankViewCommands(s)).toEqual([
+    expect(tankViewCommands(s, ko)).toEqual([
       { type: 'load', path: 'cases/a_ultrafast/a.pvd', timeIndex: 'last', field: 'alpha.LN2' },
       { type: 'setRepresentation', mode: 'surface', opacity: 0.12 },
-      { type: 'addIsoSurface', id: 'tank-liquid', field: 'alpha.LN2', values: [0.5] },
+      { type: 'addIsoSurface', id: 'tank-liquid', field: 'alpha.LN2', values: [0.5], color: '#3f86e0', label: '액체' },
     ])
-    expect(tankViewCommands({ ...s, flat: true })).toHaveLength(1)
+    expect(tankViewCommands({ ...s, flat: true }, ko)).toHaveLength(1)
+  })
+  it('a tank of its own shape shows its own wall and its plates in place of the block', () => {
+    const plate = { axis: 'x' as const, position: 0.5, min: null, max: [0, 1, 0.8] as [number, number, number], holes: [{ centre: [0.5, 0, 0.3] as [number, number, number], radius: 0.1 }] }
+    const shaped = { ...s, shaped: true, plates: [plate] }
+    const cmds = tankViewCommands(shaped, en)
+    for (const c of cmds) expect(ViewerCommandSchema.safeParse(c).success).toBe(true)
+    expect(cmds.slice(3)).toEqual([
+      { type: 'addIsoSurface', id: 'tank-wall', field: 'open', values: [0.5], opacity: 0.18, color: '#8fa3ba', label: 'Tank wall' },
+      { type: 'setRepresentation', mode: 'surface', opacity: 0 },
+      { type: 'addPlate', id: 'tank-baffle-1', ...plate, label: 'Baffle 1' },
+    ])
+    // ofgpu-vof runs a plain box alone.
+    expect(tankViewCommands({ ...shaped, result: result({ kind: 'accurate', viewer: 'cases/a_jsonc' }) }, en)).toHaveLength(3)
+    expect(tankViewCommands({ ...shaped, flat: true }, en).map((c) => c.type)).toEqual(['load', 'addPlate'])
   })
   it('a finished tank run does not take the screen from its tab', () => {
     const tabs = [{ id: 'tank:cases/a.jsonc', kind: 'tank' as const, path: 'cases/a.jsonc' }]
@@ -117,7 +135,7 @@ describe('the results', () => {
   it('the plotted numbers are those of the table', () => {
     const cells = CSV.trim().split('\n').slice(1).map((r) => r.split(',').map(Number))
     const col = (name: string) => cells.map((r) => r[CSV.split('\n')[0].split(',').indexOf(name)])
-    const shown = [{ result: result(), axes: [0, 1, 2] as [number, number, number], name: 'a', other: false, flat: false, liquid: 'water' }]
+    const shown = [{ result: result(), axes: [0, 1, 2] as [number, number, number], name: 'a', other: false, flat: false, liquid: 'water', shaped: false, plates: [] }]
     for (const name of ['cx', 'cy', 'cz', 'interfaceArea', 'evaporatedMass', 'borPerDay']) {
       const [line] = plotLines(shown, (s) => s.result.history.rows.map((r) => r[s.result.history.columns.indexOf(name)]), ko)
       expect(line.x).toEqual(col('t'))

@@ -85,7 +85,7 @@ const SOLVERS = {
   datacentre: { name: 'ofgpu-datacentre', formats: ['jsonc'], options: {}, about: 'data-centre room airflow (a room case)' },
 }
 
-const MESH_PRESETS = ['channel', 'cavity', 'step', 'big', 'plume', 'room', 'damBreak']
+const MESH_PRESETS = ['channel', 'cavity', 'step', 'big', 'plume', 'room', 'damBreak', 'plate']
 
 // ------------------------------------------------------------- utilities ---
 

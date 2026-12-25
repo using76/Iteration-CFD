@@ -13,7 +13,7 @@ import { createGpuMonitor, type GpuMonitor } from '../gpu/index.js'
 import { silentLogger, type Logger } from '../log.js'
 import { readCaseJsonc } from '../formats/casejsonc.js'
 import { resolveInWorkspace } from '../workspace/paths.js'
-import { availableBinaries as detectBinaries, buildArgv, dispatch, killTree, runHeaderLine, type DispatchOptions, type SpawnedRun } from './dispatch.js'
+import { availableBinaries as detectBinaries, buildArgv, dispatch, killTree, readsNoCase, runHeaderLine, type DispatchOptions, type SpawnedRun } from './dispatch.js'
 import { collectRunProvenance } from './provenance.js'
 import { loadPastRuns, nullRunFiles, openRun, readPastLog, readPastSeries, type RunFiles } from './store.js'
 import { isTerminal, RunRequestError, type LogWindow, type RunEvent, type RunManagerHandle, type StartRunOptions, type WaitOptions } from './types.js'
@@ -151,13 +151,15 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
       if (bad) throw new RunRequestError(400, bad)
     }
     const required = spec.positionals.filter((p) => !p.optional).length
-    if (opts.positionals.length + (opts.casePath ? 1 : 0) < required && !opts.casePath) {
+    // A mode of ofgpu-par that reads no case needs none, and one sent with it is not used.
+    const caseless = readsNoCase(opts.args)
+    if (!caseless && opts.positionals.length + (opts.casePath ? 1 : 0) < required && !opts.casePath) {
       throw new RunRequestError(400, `${spec.name} needs ${required} positional argument(s)`)
     }
 
     // Every path-shaped input is confined to the workspace, here and nowhere else.
     let casePath: string | null = null
-    if (opts.casePath) {
+    if (opts.casePath && !caseless) {
       const r = resolveInWorkspace(config.workspaceRoot, opts.casePath, { mustExist: true })
       casePath = r.rel
     }

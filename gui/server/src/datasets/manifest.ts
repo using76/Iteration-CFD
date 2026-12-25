@@ -4,7 +4,7 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import type { BlobRef, FieldInfo, FieldTimeInfo, PatchInfo, StructuredGridInfo, SurfaceInfo, TimeStepInfo, UpAxis } from '@cfd/shared'
+import type { BlobRef, FieldInfo, FieldTimeInfo, PatchInfo, StructuredGridInfo, SurfaceInfo, TimeStepInfo, UpAxis, ViewerNote } from '@cfd/shared'
 import type { CartesianGrid } from '../formats/cartesian.js'
 import { emptyBounds, extendBounds, type Bounds, type SurfaceGeometry } from '../formats/geometry.js'
 import { readPvd } from '../formats/pvd.js'
@@ -33,7 +33,7 @@ export interface TimeSeries {
   kind: 'foam' | 'vtu' | 'none'
   times: SeriesTime[]
   fields: SeriesField[]
-  warnings: string[]
+  warnings: ViewerNote[]
   /** Strings that change whenever the data on disk changes (names, mtimes, sizes). */
   fingerprint: string[]
 }
@@ -64,7 +64,7 @@ function componentsOfClass(cls: string): 1 | 3 | 6 | 9 | null {
 export function foamSeries(dirs: TimeDirInfo[]): TimeSeries {
   const times: SeriesTime[] = dirs.map((d, index) => ({ index, value: d.value ?? index, label: d.name, source: { kind: 'foam', dirAbs: d.abs } }))
   const names = new Map<string, 1 | 3 | 6 | 9>()
-  const warnings: string[] = []
+  const warnings: ViewerNote[] = []
   const skipped = new Set<string>()
   for (const d of dirs) {
     for (const name of d.fields) {
@@ -76,7 +76,10 @@ export function foamSeries(dirs: TimeDirInfo[]): TimeSeries {
       if (!names.has(name)) names.set(name, comps)
     }
   }
-  if (skipped.size) warnings.push(`skipped fields the viewer cannot show: ${[...skipped].sort().join(', ')}`)
+  if (skipped.size) {
+    const names = [...skipped].sort().join(', ')
+    warnings.push({ ko: `3차원 보기가 그릴 수 없는 값은 뺐습니다: ${names}`, en: `skipped fields the viewer cannot show: ${names}` })
+  }
   const fields: SeriesField[] = []
   for (const [name, components] of [...names].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
     const perTime = new Map<number, FieldSource>()
@@ -98,8 +101,8 @@ interface VtuStep {
   arrays: VtuArrayInfo[]
 }
 
-async function vtuStepsOf(root: ResultRoot): Promise<{ steps: VtuStep[]; warnings: string[] }> {
-  const warnings: string[] = []
+async function vtuStepsOf(root: ResultRoot): Promise<{ steps: VtuStep[]; warnings: ViewerNote[] }> {
+  const warnings: ViewerNote[] = []
   const candidates: Array<{ fileAbs: string; time: number | null }> = []
   const opened = root.vtkFile ? root.vtk.find((v) => v.abs === root.vtkFile) ?? null : null
   const pvd = opened?.kind === 'pvd' ? opened : opened ? null : root.vtk.find((v) => v.kind === 'pvd')
@@ -117,7 +120,8 @@ async function vtuStepsOf(root: ResultRoot): Promise<{ steps: VtuStep[]; warning
       const info = await readVtuInfo(c.fileAbs)
       steps.push({ label: path.basename(c.fileAbs), value: c.time ?? info.time ?? steps.length, fileAbs: c.fileAbs, nCells: info.nCells, arrays: info.arrays })
     } catch (e) {
-      warnings.push(`${path.basename(c.fileAbs)}: ${e instanceof Error ? e.message : String(e)}`)
+      const [file, why] = [path.basename(c.fileAbs), e instanceof Error ? e.message : String(e)]
+      warnings.push({ ko: `${file} 파일을 읽지 못했습니다: ${why}`, en: `${file}: ${why}` })
     }
   }
   steps.sort((a, b) => a.value - b.value || a.label.localeCompare(b.label))

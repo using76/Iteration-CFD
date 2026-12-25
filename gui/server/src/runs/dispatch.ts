@@ -12,7 +12,7 @@ import type { Readable } from 'node:stream'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { argWords, DEFAULT_RUN_PRECISION, getBinary, SINGLE_PRECISION_PREVIEW, type BinarySpec, type FlagSpec, type RunPrecision, type StartRunRequest } from '@cfd/shared'
+import { argWords, DEFAULT_RUN_PRECISION, getBinary, type BinarySpec, type FlagSpec, type RunPrecision, type StartRunRequest } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
 import { scrubbedEnv } from '../env.js'
 import { RunRequestError } from './types.js'
@@ -41,10 +41,18 @@ export function flagToArgv(flag: string, value: string | number | boolean | null
   return [flag, ...argWords(spec, value)]
 }
 
+/** ofgpu-par's two modes that read no case (rust/src/bin/par.rs): it knows them only as its first argument. */
+const LEADING_MODES: readonly string[] = ['-solve', '-bench']
+
+export const readsNoCase = (args: StartRunRequest['args']): boolean => args.some((a) => LEADING_MODES.includes(a.flag))
+
 /** `binary` lets a flag that takes several words ("-cells 50 40 1") be split into them. */
 export function buildArgv(req: Pick<StartRunRequest, 'casePath' | 'positionals' | 'args'>, binary?: string): string[] {
   const flags = binary ? getBinary(binary)?.flags : undefined
-  return [...(req.casePath ? [req.casePath] : []), ...req.positionals, ...req.args.flatMap((a) => flagToArgv(a.flag, a.value, flags?.find((f) => f.name === a.flag)))]
+  const words = (args: StartRunRequest['args']) => args.flatMap((a) => flagToArgv(a.flag, a.value, flags?.find((f) => f.name === a.flag)))
+  const mode = req.args.filter((a) => LEADING_MODES.includes(a.flag))
+  if (readsNoCase(req.args)) return [...words(mode), ...words(req.args.filter((a) => !mode.includes(a)))]
+  return [...(req.casePath ? [req.casePath] : []), ...req.positionals, ...words(req.args)]
 }
 
 /** Where `cargo build --release --features single --target-dir target/single` puts the f32 binaries, relative to rust/. */
@@ -115,7 +123,7 @@ export interface DispatchOptions {
 export function runHeaderLine(binary: string, precision: RunPrecision, exe: string | null = null): string {
   const where = exe ?? 'demo'
   if (precision === 'double') return `run header: ${binary} precision double (f64 build, ${where})`
-  return `run header: ${binary} precision single (f32 build, ${where}${SINGLE_PRECISION_PREVIEW ? '; preview until F32-18' : ''})`
+  return `run header: ${binary} precision single (f32 build, ${where})`
 }
 
 /**

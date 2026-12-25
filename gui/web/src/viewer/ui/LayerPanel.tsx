@@ -20,7 +20,7 @@ export function LayerPanel({ layers, onToggle, onRemove, clip, onClipChange }: {
                 <button onClick={() => onToggle(l.spec.id, !l.visible)} title={l.visible ? 'Hide' : 'Show'}>
                   {l.visible ? <IconEye size={14} /> : <IconEyeOff size={14} />}
                 </button>
-                <span title={l.summary}>{l.summary}</span>
+                <span title={l.summary} style={'label' in l.spec && l.spec.label ? { fontFamily: 'var(--font-ui)' } : undefined}>{('label' in l.spec && l.spec.label) || l.summary}</span>
                 <button onClick={() => onRemove(l.spec.id)} title="Remove">
                   <IconTrash size={14} />
                 </button>

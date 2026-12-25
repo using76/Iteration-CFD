@@ -61,14 +61,14 @@ const Model: ObjectTypeDef = {
 /** What a binary can do, or refuses by name. A refusal is a first-class row whose reason is its load-bearing field. */
 const Capability: ObjectTypeDef = {
   apiName: 'Capability', displayName: 'Capability', pluralName: 'Capabilities',
-  description: 'What a binary can do, or refuses by name, anchored to a file and line the tests grep.', icon: 'capability',
+  description: 'What a binary can do, or refuses by name, anchored to a file and a name in it that the tests look up.', icon: 'capability',
   source: { projection: 'dcCapabilities', paths: ['rust/src/**/*.rs'] },
   primaryKey: 'tag', titleKey: 'tag',
   properties: [
     p('tag', 'string', 'Tag', 'Primary key and title: a tag for provides and absent, or the refuse function name or unsupported-note setting string for refuses.'),
     p('kind', 'string', 'Kind', 'Whether the binary provides this, refuses it by name, or has nothing for it.', false, en(['provides', 'refuses', 'absent'])),
     p('module', 'string', 'Module', 'The source file the capability lives in, e.g. rust/src/fan.rs.', false, wp),
-    p('anchor', 'string', 'Anchor', 'file:line of the anchor; the stored line is for readers, the tests grep a symbol instead.'),
+    p('anchor', 'string', 'Anchor', 'file#name: the source file and the function, type or field in it that the row stands on.'),
     p('specSection', 'string', 'Spec section', 'The document section, and the id of any check that gates this capability until a verdict type exists.', true),
     p('reason', 'string', 'Reason', 'The load-bearing field of a refusal: why the binary says no. Required when kind is not provides.', true),
     p('permissiveFallback', 'string', 'Permissive fallback', 'What the permissive mode substitutes, where it substitutes anything.', true),

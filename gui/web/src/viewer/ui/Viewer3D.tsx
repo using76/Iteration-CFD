@@ -169,7 +169,7 @@ export function Viewer3D({ overlay, locale, view: viewId = 'A' }: Viewer3DProps)
 
   const legend = controller.legendSpec()
   const errorToast = isErrorMessage(state.message) && state.message !== dismissedMessage ? state.message : initError
-  const infoToast = !isErrorMessage(state.message) && state.message && state.message !== dismissedMessage ? state.message : null
+  const infoToast = !isErrorMessage(state.message) && state.message && state.message !== dismissedMessage ? controller.messageIn(locale) : null
   const backendLabel = state.backend === 'webgpu' ? 'WebGPU' : state.backend === 'webgl2' ? 'WebGL2' : null
 
   return (

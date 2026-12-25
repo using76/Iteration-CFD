@@ -291,7 +291,7 @@ describe('prompt', () => {
     expect(STATIC_SYSTEM).toMatch(/SpalartAllmaras \(with initial nuTilda and nut\)/)
     expect(STATIC_SYSTEM).toMatch(/GAMG .*: ofgpu-buoyant p, ofgpu-vof p_rgh, ofgpu-lowmach p/)
     for (const w of ['InterfaceHeat', 'tankHistory.csv', 'ofgpu-ultrafast-verify', 'verify.md', 'vof.tank', 'marangoni']) expect(STATIC_SYSTEM).toContain(w)
-    expect(STATIC_SYSTEM).toMatch(/and the optional species, chemistry, combustion, radiation, parcels and vof blocks/)
+    expect(STATIC_SYSTEM).toMatch(/and the optional species, chemistry, combustion, radiation, parcels, dust, vent and vof blocks/)
   })
 
   it('volatile context lists runs in a parseable form and folds into the user turn', () => {

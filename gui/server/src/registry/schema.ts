@@ -171,10 +171,10 @@ export const getDcSchema = (candidates?: string[]): CaseSchema | null => getOpti
 export const setChtSchema = (schema: CaseSchema | null): void => void optional.set('cht-1.json', schema)
 export const setDcSchema = (schema: CaseSchema | null): void => void optional.set('dc-1.json', schema)
 
-// ---- CHR-28: the five case blocks the generated schema carries ------------
+// ---- CHR-28: the case blocks the generated schema carries -----------------
 
-/** The five optional top-level blocks the regenerated case schema owns. */
-export const CASE_BLOCK_NAMES = ['species', 'chemistry', 'combustion', 'radiation', 'parcels'] as const
+/** The top-level blocks whose keys and choices the studio reads from the case schema. */
+export const CASE_BLOCK_NAMES = ['initial', 'species', 'chemistry', 'combustion', 'radiation', 'parcels', 'dust', 'vent'] as const
 export type CaseBlockName = (typeof CASE_BLOCK_NAMES)[number]
 
 export interface CaseBlock {
@@ -192,7 +192,8 @@ export interface CaseBlock {
 }
 
 const CLAUSE_SPLIT = /;|\.(?= |$)/
-const MULTI = /^[^`]*`[^`]+`( \([^)]*\))?( \| `[^`]+`( \([^)]*\))?)+$/
+// An alternative may carry a remark in brackets, which may hold brackets itself, and the list may end in ": what it is".
+const MULTI = /^[^`]*`[^`]+`( \((?:[^()]|\([^()]*\))*\))?( \| `[^`]+`( \((?:[^()]|\([^()]*\))*\))?)+(:[^`]*)?$/
 const SINGLE = /^`[^`]+` \((the )?default\)$/
 
 /** The backtick alternatives a description's first clause offers ("`P1` | `fvDOM`"); null when it offers none. */
@@ -234,7 +235,7 @@ function walkChoices(defs: Record<string, unknown>, defName: string, prefix: str
 }
 
 /**
- * What the registry knows about the five blocks: the $defs target, its sorted
+ * What the registry knows about those blocks: the $defs target, its sorted
  * keys and required, and every dotted choice path read out of the def tree.
  * A block whose property or def is missing from the schema is left out.
  */

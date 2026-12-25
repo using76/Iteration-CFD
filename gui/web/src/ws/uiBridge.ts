@@ -78,10 +78,11 @@ const EMPTY_MESH_DRAFT: MeshDraft = { mode: 'preset', preset: null, cells: null,
 export function meshDraftOf(cmd: OpenMeshDialog, prev: MeshDraft | null): MeshDraft {
   const d: MeshDraft = { ...(prev ?? EMPTY_MESH_DRAFT) }
   if (cmd.preset != null) d.preset = cmd.preset
-  if (cmd.outputDir != null) d.outputDir = cmd.outputDir
-  if (cmd.config != null) d.config = cmd.config
-  if (cmd.layoutDir != null) d.layoutDir = cmd.layoutDir
-  if (cmd.check != null) d.check = cmd.check
+  // null clears a text field, as guiMesh.ts reads it.
+  if (cmd.outputDir !== undefined) d.outputDir = cmd.outputDir
+  if (cmd.config !== undefined) d.config = cmd.config
+  if (cmd.layoutDir !== undefined) d.layoutDir = cmd.layoutDir
+  if (cmd.check !== undefined) d.check = cmd.check
   if (cmd.dryRun != null) d.dryRun = cmd.dryRun
   if (cmd.cells != null) d.cells = typeof cmd.cells === 'number' ? [cmd.cells, cmd.cells, cmd.cells] : [cmd.cells[0], cmd.cells[1], cmd.cells[2]]
   else if (d.cells) d.cells = [d.cells[0], d.cells[1], d.cells[2]]

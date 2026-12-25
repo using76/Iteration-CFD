@@ -11,7 +11,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import {
   isJsonCase, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankExtent, TankFormSchema, tankLevelAt, tankNotes, tankRunWords, tankSummary, thinTankHistory,
-  withTankEvaporation, withTankFluid, withTankShape, type RunInfo, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
+  Vec3Schema, withTankEvaporation, withTankFluid, withTankShape, type RunInfo, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
 } from '@cfd/shared'
 import { applyEdits, modify } from 'jsonc-parser'
 import { z } from 'zod'
@@ -145,13 +145,26 @@ async function result(kind: TankResultKind, dir: string, ctx: ToolContext, opts:
   }
 }
 
+const PlateSchema = z
+  .object({
+    normal: z.enum(['x', 'y', 'z']),
+    at: z.number(),
+    min: Vec3Schema.optional(),
+    max: Vec3Schema.optional(),
+    holes: z.array(z.union([z.object({ centre: Vec3Schema, radius: z.number() }), z.object({ min: Vec3Schema, max: Vec3Schema })])).default([]),
+  })
+  .transform((p): TankPlate => ({ axis: p.normal, position: p.at, min: p.min ?? null, max: p.max ?? null, holes: p.holes }))
+
+/** The baffles of vof.tank; one that does not read as the solver's own is left out. */
+const platesOf = (raw: unknown): TankPlate[] => (Array.isArray(raw) ? raw.flatMap((p) => PlateSchema.safeParse(p).data ?? []) : [])
+
 /** The results beside a case: of the fast program, of the accurate one, and the report that compares the two. */
 export async function tankResults(input: string, ctx: ToolContext): Promise<ToolResult> {
   const r = resolveTool(ctx.workspaceRoot, input, { mustExist: true })
   if (!r.ok) return r.result
   if (!isJsonCase(r.path.rel)) return fail('NOT_A_CASE', `${r.path.rel} is not a .jsonc case`)
   const caseTime = (await fsp.stat(r.path.abs)).mtimeMs
-  const json = parseJsonc(await fsp.readFile(r.path.abs, 'utf8')).json as { run?: { endTime?: unknown }; vof?: { phases?: Array<{ rho?: unknown; name?: unknown }> } } | null
+  const json = parseJsonc(await fsp.readFile(r.path.abs, 'utf8')).json as { run?: { endTime?: unknown }; vof?: { phases?: Array<{ rho?: unknown; name?: unknown }>; tank?: { baffles?: unknown } } } | null
   const read = readTankForm(json)
   const stated = json?.vof?.phases?.[0]?.rho
   const named = json?.vof?.phases?.[0]?.name
@@ -174,7 +187,7 @@ export async function tankResults(input: string, ctx: ToolContext): Promise<Tool
     const runs = (await Promise.all([result('fast', `${dir}/fast`, ctx, at), second])).filter((x) => x !== null)
     verify = { dir, source, markdown, verdict: markdown.split('\n').find((l) => /^\*\*(결론|Outcome)/.test(l)) ?? '', stale: caseTime > (run ? Date.parse(run.startedAt) : (await fsp.stat(path.join(ctx.workspaceRoot, source))).mtimeMs), runs }
   }
-  return okResult({ path: r.path.rel, axes: read.ok ? read.frame.axes : [0, 1, 2], flat: read.ok && read.frame.flat, liquid, results, verify } satisfies TankResultsReply)
+  return okResult({ path: r.path.rel, axes: read.ok ? read.frame.axes : [0, 1, 2], flat: read.ok && read.frame.flat, liquid, shaped: typeof json?.vof?.tank === 'object' && json.vof.tank !== null, plates: platesOf(json?.vof?.tank?.baffles), results, verify } satisfies TankResultsReply)
 }
 
 // ---------------------------------------------------------------------------

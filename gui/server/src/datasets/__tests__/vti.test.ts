@@ -72,7 +72,8 @@ describe('.vti results', () => {
     const m = await service.whenReady((await service.open('cases/finer_ultrafast')).datasetId)
     expect(m.grid!.dims).toEqual([4, 3, 2])
     expect(m.surface.patches.map((p) => p.name)).toEqual(['xmin', 'xmax', 'ymin', 'ymax', 'zmin', 'zmax'])
-    expect(m.warnings.join()).toContain('"open"')
+    expect(m.warnings.map((w) => w.en).join()).toContain('"open"')
+    expect(m.warnings.map((w) => w.ko).join()).toContain('탱크 벽')
   })
 
   test('one file alone; a grid in pieces and a bad extent are refused by name', async () => {

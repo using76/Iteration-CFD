@@ -11,7 +11,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import type { GeometryInfo } from '@cfd/shared'
 import { api } from '../../api/rest'
 import { basename, useT } from '../../app/hooks'
-import { displayName, matrixOf, useGeometryStore } from '../../state/geometryStore'
+import { displayName, followGeometry, matrixOf, useGeometryStore } from '../../state/geometryStore'
 
 interface SceneRefs {
   renderer: THREE.WebGLRenderer
@@ -99,25 +99,7 @@ export function GeometryTab({ path, active }: { path: string; active: boolean })
   // Load the geometry whenever the path changes: open/import through the REST
   // api and land the info in the store; the meshes are built by the id effect
   // below and the overlay reads the store.
-  useEffect(() => {
-    let cancelled = false
-    useGeometryStore.getState().begin(path)
-    ;(async () => {
-      try {
-        // geometry/open answers { id, info }; import-step answers the info
-        // itself (with the STEP provenance folded in) — normalise to info.
-        const res = isStep ? await api.geometryImportStep(path) : await api.geometryOpen(path)
-        if (cancelled) return
-        const info = 'info' in res ? res.info : res
-        useGeometryStore.getState().setLoaded(path, { id: info.id, info })
-      } catch (err) {
-        if (!cancelled) useGeometryStore.getState().setError(path, err instanceof Error ? err.message : String(err))
-      }
-    })()
-    return () => {
-      cancelled = true
-    }
-  }, [path, isStep])
+  useEffect(() => followGeometry(path), [path])
 
   // TabHost keeps every tab mounted and merely hidden when inactive, so this
   // runs only when the tab is closed: drop the studio entry with it.

@@ -5,6 +5,7 @@ import { pickActiveRun, selectRunData, sortRuns, useSessionStore } from '../../s
 import { useUiStore } from '../../state/uiStore'
 import { actions } from '../../ws/actions'
 import { Icon } from '../common/Icon'
+import { MeshStages } from './MeshStages'
 import { ParReport } from './ParReport'
 
 export function runStatusPill(status: RunInfo['status']): string {
@@ -108,6 +109,7 @@ export function RunsPane() {
             ) : null}
           </div>
           {parReport && r.id === parRunId ? <ParReport locale={locale} report={parReport} /> : null}
+          {r.binary === 'ofgpu-automesher' && active?.id === r.id ? <MeshStages locale={locale} runId={r.id} ended={r.endedAt !== null} /> : null}
         </div>
       ))}
     </div>

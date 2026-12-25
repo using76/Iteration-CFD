@@ -135,6 +135,27 @@ describe('set_patch writes through case_edit', () => {
     expect(now[0]).toEqual({ ...rulesOf(plumeText)[0], U: { type: 'fixedValue', value: [0, 0, 3] } })
   })
 
+  it('several conditions in one edit: a wall becomes an inlet with U and T on one card', async () => {
+    const { rel, abs, c } = await openCopy('w-many')
+    const cmd = setPatch({ patch: 'inlet', kind: 'velocity-inlet', fields: { U: { value: [1, 0, 0] }, T: { value: 300 } } })
+    const card = await guiControl.preview!(cmd, c)
+    expect(card).toContain('300')
+    expect((await runTool('gui_control', cmd, c)).ok).toBe(true)
+    const rule = rulesOf(await fsp.readFile(abs, 'utf8'))[0]
+    expect(rule).toMatchObject({ kind: 'inlet', U: { type: 'fixedValue', value: [1, 0, 0] }, T: { type: 'fixedValue', value: 300 } })
+    const floor = planSetPatch(setPatch({ patch: 'floor', kind: 'velocity-inlet', fields: { U: { value: [0, 0, 1] }, T: { bc: { type: 'fixedValue', value: 290 } } } }), plumeText, rel)
+    expect('input' in floor && floor.input.edits).toHaveLength(1)
+  })
+
+  it('fields refuses a field the case does not solve, and field beside it', async () => {
+    const { abs, c } = await openCopy('w-many-no')
+    const refuse = async (cmd: SetPatch) => (await runTool('gui_control', cmd, c)).error
+    expect(await refuse(setPatch({ patch: 'inlet', fields: { nuTilda: { value: 1e-5 } } }))).toMatchObject({ code: 'PATCH_FIELD', message: expect.stringContaining('does not solve nuTilda') })
+    expect(await refuse(setPatch({ patch: 'inlet', field: 'T', value: 300, fields: { U: { value: [1, 0, 0] } } }))).toMatchObject({ code: 'PATCH_FIELD' })
+    expect(await refuse(setPatch({ patch: 'inlet', fields: { U: {} } }))).toMatchObject({ code: 'PATCH_FIELD', message: expect.stringContaining('U has no value') })
+    expect(await fsp.readFile(abs, 'utf8')).toBe(plumeText)
+  })
+
   it('reset takes the own rule away; a patch with none is NO_RULE', async () => {
     const { abs, c } = await openCopy('t4')
     const r = await runTool('gui_control', setPatch({ patch: 'outlet', reset: true }), c)

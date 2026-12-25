@@ -126,8 +126,14 @@ export interface ViewerDataset {
   times: TimeStepInfo[]
   /** Extra facts for the overlay (solver, model, case name...). */
   meta: Record<string, string | number | boolean>
-  /** Human-readable warnings collected while reading (e.g. proxy geometry, skipped files). */
-  warnings: string[]
+  /** Notes for the person at the screen collected while reading (e.g. proxy geometry, skipped files). */
+  warnings: ViewerNote[]
+}
+
+/** A note the server writes for the screen, in both its languages. */
+export interface ViewerNote {
+  ko: string
+  en: string
 }
 
 /**

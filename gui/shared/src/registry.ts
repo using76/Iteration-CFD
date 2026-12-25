@@ -148,7 +148,7 @@ const COUPLED_MODELS = [
   'SpalartAllmarasDES', 'SpalartAllmarasDDES', 'SpalartAllmarasIDDES', 'kOmegaSSTDES', 'kOmegaSSTDDES', 'kOmegaSSTIDDES', 'Smagorinsky', 'WALE', 'Deardorff', 'Vreman', 'Sigma', 'kEqn',
 ]
 
-export const MESH_KINDS = ['channel', 'cavity', 'step', 'big', 'plume', 'room', 'damBreak'] as const
+export const MESH_KINDS = ['channel', 'cavity', 'step', 'big', 'plume', 'room', 'damBreak', 'plate'] as const
 export type MeshKind = (typeof MESH_KINDS)[number]
 
 export interface MeshPreset {
@@ -168,6 +168,7 @@ export const MESH_PRESETS: MeshPreset[] = [
   { kind: 'plume', title: 'Buoyant plume', defaultCells: [98, 42, 20], description: '3-D room with a hot floor inlet window and an x-max outlet.', solvers: ['ofgpu-plume', 'ofgpu-buoyant'] },
   { kind: 'room', title: 'Ventilated room', defaultCells: [60, 40, 30], description: '3-D room with a supply inlet and an outlet (data-centre style).', solvers: ['ofgpu-buoyant'] },
   { kind: 'damBreak', title: 'Dam break (VOF)', defaultCells: [150, 90, 1], description: '2-D collapsing water column (Martin & Moyce 1952).', solvers: ['ofgpu-vof'] },
+  { kind: 'plate', title: 'Flat plate', defaultCells: [150, 80, 1], description: '2-D laminar flat plate, 1 m long, with a symmetry floor ahead of its leading edge (SPEC-LIT §144.1).', solvers: ['ofgpu-buoyant', 'ofgpu-lowmach'] },
 ]
 
 export const BINARIES: BinarySpec[] = [
@@ -573,11 +574,11 @@ export const BINARIES: BinarySpec[] = [
       { name: '-sweeps', type: 'int', default: 8, description: 'Jacobi sweeps in the halo gate.' },
       { name: '-alpha', type: 'float', default: 0.5, description: 'Under-relaxation factor.' },
       { name: '-quiet', type: 'flag', description: 'Print only the gate lines and the verdict.' },
-      { name: '-solve', type: 'enum', values: ['simple', 'restart'], description: 'Mode, must be the FIRST argument, and no case is read. simple runs the decomposed-cavity gate of SPEC-LIT 139.4 (PAR-10c); restart runs the decomposed-I/O gate of SPEC-LIT 139.7 (PAR-15): write a processorN set, restart from it, reconstruct it, refuse a set from another P.' },
+      { name: '-solve', type: 'enum', values: ['simple', 'restart'], description: 'Mode that reads no case; the studio puts it first on the command line. simple runs the decomposed-cavity gate of SPEC-LIT 139.4 (PAR-10c); restart runs the decomposed-I/O gate of SPEC-LIT 139.7 (PAR-15): write a processorN set, restart from it, reconstruct it, refuse a set from another P.' },
       { name: '-n', type: 'int', default: 64, description: 'Cells per side of the -solve or -bench cavity: default 64 for -solve simple, 16 for -solve restart and 32 for -bench.' },
       { name: '-iters', type: 'int', default: 5, description: 'For -solve restart, the steps before the restart write; for -bench, the timed steps.' },
       { name: '-dir', type: 'path', description: '-solve restart case directory the restart set is written to; the default <temp>/ofgpu-par-restart-<pid> is removed at the end.' },
-      { name: '-bench', type: 'enum', values: ['strong', 'weak'], description: 'Mode, must be the FIRST argument: measure the per-iteration time, the halo exchange latency L_ex and the allgather latency L_ag for the threads transport (SPEC-LIT 140, PAR-16). The efficiency is REFUSED when ranks > devices.' },
+      { name: '-bench', type: 'enum', values: ['strong', 'weak'], description: 'Mode that reads no case; the studio puts it first on the command line: measure the per-iteration time, the halo exchange latency L_ex and the allgather latency L_ag for the threads transport (SPEC-LIT 140, PAR-16). The efficiency is REFUSED when ranks > devices.' },
       { name: '-warm', type: 'int', default: 2, description: '-bench warm-up steps before timing.' },
       { name: '-exchanges', type: 'int', default: 100, description: '-bench timed halo exchanges.' },
       { name: '-json', type: 'path', description: '-bench writes the measurements as JSON to this file.' },

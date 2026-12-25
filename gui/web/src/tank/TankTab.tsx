@@ -222,7 +222,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
                 </select>
               </label>
             </div>
-            {results ? <TankResultsView data={results} other={other} t={t} going={going.length > 0} onOpenFile={(p) => useUiStore.getState().openFile(p)} onView={showTank} /> : <p className="tank-empty">{t('tank.none')}</p>}
+            {results ? <TankResultsView data={results} other={other} t={t} going={going.length > 0} onOpenFile={(p) => useUiStore.getState().openFile(p)} onView={(s) => showTank(s, t)} /> : <p className="tank-empty">{t('tank.none')}</p>}
           </>
         ) : section === 'verify' ? (
           results ? <TankVerifyView data={results} t={t} going={going.some((r) => r.binary === TANK_BINARIES.verify)} onOpenFile={(p) => useUiStore.getState().openFile(p)} /> : <p className="tank-empty">{t('tank.noVerify')}</p>

@@ -257,7 +257,7 @@ describe('VTU series', () => {
     expect(m.cellCount).toBe(64)
     expect(m.grid).not.toBeNull()
     expect(m.grid!.dims).toEqual([8, 4, 2])
-    expect(m.warnings.some((w) => w.includes('proxy'))).toBe(true)
+    expect(m.warnings.some((w) => w.en.includes('proxy') && w.ko.includes('보기용'))).toBe(true)
     expect(m.surface.patches.map((p) => p.name)).toEqual(['boundary'])
     expect(m.surface.triangleCount).toBe(2 * (8 + 8 + 16 + 16 + 32 + 32))
     expect(m.times.map((t) => [t.label, t.value])).toEqual([
@@ -342,5 +342,21 @@ describe('errors', () => {
     service.evict(opened.datasetId)
     expect(service.get(opened.datasetId)).toBeUndefined()
     await expect(service.open('../outside')).rejects.toThrow()
+  })
+})
+
+describe('a case whose cell spacing the preview cannot read', () => {
+  test('a grading the preview cannot read is drawn with even cells and the user is told', async () => {
+    const dir = path.join(workspace, 'cases', 'uneven')
+    const { jsonc } = await makeJsoncCase(dir)
+    const text = await fs.readFile(jsonc, 'utf8')
+    const stated = '{ "y": { "expansion": 3, "twoSided": true } }'
+    expect(text).toContain(stated)
+    await fs.writeFile(jsonc, text.replace(stated, '{ "x": { "expansion": 2 }, "y": { "segments": [{ "to": 1, "cells": 4, "expansion": 3 }] } }'))
+    const m = await service.whenReady((await service.open('cases/uneven/fixture_jsonc')).datasetId)
+    expect(m.geometryFidelity).toBe('proxy')
+    expect(m.warnings.length).toBe(1)
+    expect(m.warnings[0].en).toContain('along y (mesh.grading)')
+    expect(m.warnings[0].ko).toContain('y 방향의 칸 간격')
   })
 })

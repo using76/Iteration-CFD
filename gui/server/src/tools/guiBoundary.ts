@@ -20,7 +20,7 @@
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { describeBcType, IMPLEMENTED_BC_TYPES, isJsonCase, PATCH_FIELDS, PATCH_PRESET_IDS, UiCommandSchema, type BoundaryCondition, type BoundaryConditionType, type BoundaryPatchRow, type BoundaryTable, type PatchBc, type PatchField, type PatchPresetId, type UiCommand } from '@cfd/shared'
+import { describeBcType, getModel, IMPLEMENTED_BC_TYPES, isJsonCase, PATCH_FIELDS, PATCH_PRESET_IDS, UiCommandSchema, type BoundaryCondition, type BoundaryConditionType, type BoundaryPatchRow, type BoundaryTable, type PatchBc, type PatchField, type PatchPresetId, type UiCommand } from '@cfd/shared'
 import { parseJsonc } from '../formats/casejsonc.js'
 import { parseBoundaryText } from '../formats/polymesh.js'
 import { caseEdit, isToolResult, previewCaseEdit, type CaseEdit, type CaseEditInput } from './case.js'
@@ -228,6 +228,19 @@ export interface SetPatchPlan {
   shadowedBy: string | null
 }
 
+/** The fields this case has a boundary condition for: U and p always, T, alpha and the turbulence
+ *  model's own by what the case states, and whatever its rules name already. */
+function solvedFields(json: Json): Set<string> {
+  const initial: Json = isObj(json.initial) ? json.initial : {}
+  const out = new Set<string>(['U', 'p'])
+  for (const f of PATCH_FIELDS) if (initial[f] != null) out.add(f)
+  if (isObj(json.vof)) out.add('alpha')
+  const model = isObj(json.turbulence) && typeof json.turbulence.model === 'string' ? getModel(json.turbulence.model) : undefined
+  if (model) for (const f of [...model.equations, 'nut']) if ((PATCH_FIELDS as readonly string[]).includes(f)) out.add(f)
+  for (const r of Array.isArray(json.patches) ? json.patches : []) if (isObj(r)) for (const f of PATCH_FIELDS) if (r[f] != null) out.add(f)
+  return out
+}
+
 /** The case_edit a set_patch stands for on this case text, or the refusal that names what is wrong. Pure. */
 export function planSetPatch(cmd: SetPatchCmd, text: string, relPath: string): SetPatchPlan | { refusal: ToolResult } {
   const { json, errors } = parseJsonc(text)
@@ -245,10 +258,19 @@ export function planSetPatch(cmd: SetPatchCmd, text: string, relPath: string): S
   }
 
   const hasCondition = cmd.value != null || cmd.bc != null
+  const several = Object.entries(cmd.fields ?? {}) as Array<[PatchField, { value?: number | number[] | null; bc?: PatchBc | null } | null | undefined]>
   if (cmd.reset === true) {
-    if (cmd.kind != null || cmd.field != null || hasCondition) return refusal('INVALID', 'set_patch reset takes no kind, field, value or bc')
+    if (cmd.kind != null || cmd.field != null || hasCondition || several.length) return refusal('INVALID', 'set_patch reset takes no kind, field, value, bc or fields')
+  } else if (several.length) {
+    if (cmd.field != null || hasCondition) return refusal('PATCH_FIELD', `give field (with value or bc) or fields, not both: put ${cmd.field ?? 'the condition'} into fields`)
+    const solved = solvedFields(json)
+    for (const [f, c] of several) {
+      if (!solved.has(f)) return refusal('PATCH_FIELD', `${relPath} does not solve ${f}; its fields are: ${orderFields(solved).join(', ')}`)
+      if (c?.value == null && c?.bc == null) return refusal('PATCH_FIELD', `field ${f} has no value: give value (fixedValue) or bc (the full condition)`)
+      if (c.value != null && c.bc != null) return refusal('PATCH_FIELD', `give ${f} either value (fixedValue) or bc, not both`)
+    }
   } else {
-    if (cmd.kind == null && cmd.field == null && !hasCondition) return refusal('INVALID', 'set_patch needs a kind, a field with value or bc, or reset: true')
+    if (cmd.kind == null && cmd.field == null && !hasCondition) return refusal('INVALID', 'set_patch needs a kind, a field with value or bc, fields, or reset: true')
     if (hasCondition && cmd.field == null) return refusal('PATCH_FIELD', `value and bc write one field's condition: name the field (${PATCH_FIELDS.join(', ')})`)
     if (cmd.field != null && !hasCondition) return refusal('PATCH_FIELD', `field ${cmd.field} has no value: give value (fixedValue) or bc (the full condition)`)
     if (cmd.value != null && cmd.bc != null) return refusal('PATCH_FIELD', `give ${cmd.field} either value (fixedValue) or bc, not both`)
@@ -267,30 +289,33 @@ export function planSetPatch(cmd: SetPatchCmd, text: string, relPath: string): S
   }
 
   const baseIdx = own >= 0 ? own : governing
+  const asked: Array<{ field: PatchField; bc: PatchBc }> = several.map(([f, c]) => ({ field: f, bc: c!.bc ?? { type: 'fixedValue', value: c!.value as number | number[] } }))
+  if (cmd.field != null) asked.push({ field: cmd.field, bc: cmd.bc ?? { type: 'fixedValue', value: cmd.value as number | number[] } })
+  const askedNames = asked.map((c) => c.field).join(', ')
   const base = baseIdx >= 0 && rules && isObj(rules[baseIdx]) ? (rules[baseIdx] as Json) : null
   const baseKind = base && typeof base.kind === 'string' ? base.kind : null
   const kind = cmd.kind != null ? PRESET_KIND[cmd.kind] : baseKind
-  if (kind === null) return refusal('PATCH_FIELD', `patch "${name}" has no rule yet, so its ${cmd.field} condition has no type to belong to: give a kind too`)
+  if (kind === null) return refusal('PATCH_FIELD', `patch "${name}" has no rule yet, so its ${askedNames} condition has no type to belong to: give a kind too`)
 
   if (cmd.kind != null) {
     const why = kindRefusal(mesh, name, kind, relPath)
     if (why !== null) return refusal('PATCH_KIND', why)
   }
-  if (CONSTRAINT_KINDS.has(kind) && cmd.field != null) {
-    return refusal('PATCH_FIELD', `a ${kind} patch takes no per-field condition (the constraint decides every field); ${cmd.field} cannot be set on "${name}"`)
+  if (CONSTRAINT_KINDS.has(kind) && asked.length) {
+    return refusal('PATCH_FIELD', `a ${kind} patch takes no per-field condition (the constraint decides every field); ${askedNames} cannot be set on "${name}"`)
   }
 
-  let cond: { field: PatchField; bc: Json } | null = null
-  if (cmd.field != null) {
-    const c = checkCondition(cmd.field, cmd.bc ?? { type: 'fixedValue', value: cmd.value as number | number[] })
+  const conds = new Map<PatchField, Json>()
+  for (const a of asked) {
+    const c = checkCondition(a.field, a.bc)
     if ('error' in c) return refusal('PATCH_FIELD', c.error)
-    cond = { field: cmd.field, bc: c.bc }
+    conds.set(a.field, c.bc)
   }
 
-  // The new rule: the base's fields when the format kind is unchanged, then what the preset fixes, then the named condition.
+  // The new rule: the base's fields when the format kind is unchanged, then what the preset fixes, then the named conditions.
   const t: Json = { kind }
   if (!CONSTRAINT_KINDS.has(kind) && base && baseKind === kind) for (const k of RULE_KEYS.slice(1)) if (base[k] !== undefined) t[k] = base[k]
-  const given = (f: PatchField): Json | null => (cond && cond.field === f ? cond.bc : null)
+  const given = (f: PatchField): Json | null => conds.get(f) ?? null
   const needType = (f: PatchField, type: string, how: string): string | null => {
     const g = given(f)
     if (g) return g.type === type ? null : `${cmd.kind}'s ${f} is ${type}; got ${String(g.type)}`
@@ -317,7 +342,7 @@ export function planSetPatch(cmd: SetPatchCmd, text: string, relPath: string): S
       break
   }
   if (presetError) return refusal('PATCH_FIELD', presetError)
-  if (cond) t[cond.field] = cond.bc
+  for (const [f, bc] of conds) t[f] = bc
 
   const edits: CaseEdit[] = []
   if (own >= 0) {

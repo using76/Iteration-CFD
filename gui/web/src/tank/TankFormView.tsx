@@ -210,6 +210,7 @@ const OwnPeriodBox = memo(function OwnPeriodBox({ f, t }: { f: TankForm; t: Tran
       <span>
         {t('tank.ownPeriod')}
         <small>{t('tank.ownPeriodHint')}</small>
+        {f.gas.rho > 0.01 * f.liquid.rho ? <small data-testid="tank-own-vapour">{t('tank.ownPeriodVapour')}</small> : null}
       </span>
       {(['across', 'along'] as const).map((d) =>
         own[d] === null ? null : (

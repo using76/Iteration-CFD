@@ -46,7 +46,7 @@ export function guiMeshDelegate(cmd: unknown, sessionId: string | null | undefin
 /** A preset meshed one cell deep: a single cell count would make it 3-D. */
 const isTwoD = (kind: string): boolean => MESH_PRESETS.find((p) => p.kind === kind)?.defaultCells[2] === 1
 
-/** open_mesh_dialog: edit the session's draft (a given field overwrites, an absent one keeps), then show it on screen, best effort. */
+/** open_mesh_dialog: edit the session's draft (a given field overwrites, null clears a text field, an absent one keeps), then show it on screen, best effort. */
 export async function applyMeshDialog(cmd: OpenMeshDialogCmd, ctx: ToolContext): Promise<ToolResult> {
   const key = keyOf(ctx.sessionId)
   // A failed call never changes the stored draft: edit a copy, store it at the end.
@@ -56,10 +56,11 @@ export async function applyMeshDialog(cmd: OpenMeshDialogCmd, ctx: ToolContext):
     if (!(MESH_KINDS as readonly string[]).includes(cmd.preset)) return fail('UNKNOWN_PRESET', `unknown mesh preset "${cmd.preset}"; the presets are ${MESH_KINDS.join(', ')}`)
     cur.preset = cmd.preset
   }
-  if (cmd.outputDir != null) cur.outputDir = cmd.outputDir
-  if (cmd.config != null) cur.config = cmd.config
-  if (cmd.layoutDir != null) cur.layoutDir = cmd.layoutDir
-  if (cmd.check != null) cur.check = cmd.check
+  // null clears a text field; a field left out keeps its value.
+  if (cmd.outputDir !== undefined) cur.outputDir = cmd.outputDir
+  if (cmd.config !== undefined) cur.config = cmd.config
+  if (cmd.layoutDir !== undefined) cur.layoutDir = cmd.layoutDir
+  if (cmd.check !== undefined) cur.check = cmd.check
   if (cmd.dryRun != null) cur.dryRun = cmd.dryRun
   cur.mode = cmd.mode ?? (cmd.layoutDir != null ? 'regions' : cmd.config != null ? 'automesher' : cmd.preset != null ? 'preset' : cur.mode)
   if (cmd.cells != null) {

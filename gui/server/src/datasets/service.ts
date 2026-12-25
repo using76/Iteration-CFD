@@ -4,10 +4,10 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import type { CutPlaneSpec, DatasetOpenResponse, DatasetProgress, DatasetSource, DatasetStage, FieldComponent, FieldTimeInfo, GeometryFidelity, IsoSurfaceInfo, IsoSurfaceSpec, PlaneCutInfo, PointLocateInfo, RegionEntry, ResultsResponse, StreamlineInfo, StreamlineSpec, ViewerDataset } from '@cfd/shared'
+import type { CutPlaneSpec, DatasetOpenResponse, DatasetProgress, DatasetSource, DatasetStage, FieldComponent, FieldTimeInfo, GeometryFidelity, IsoSurfaceInfo, IsoSurfaceSpec, PlaneCutInfo, PointLocateInfo, RegionEntry, ResultsResponse, StreamlineInfo, StreamlineSpec, ViewerDataset, ViewerNote } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
 import { BOX_FACES, buildCartesianGrid, cartesianBoundarySurface, cartesianCellCenters, type CartesianGrid, type CartesianSpec } from '../formats/cartesian.js'
-import { readCaseJsonc, type CaseJsoncInfo } from '../formats/casejsonc.js'
+import { readCaseJsonc, unreadGrading, type CaseJsoncInfo } from '../formats/casejsonc.js'
 import type { SurfaceGeometry } from '../formats/geometry.js'
 import { readOwnerHeaderNote } from '../formats/polymesh.js'
 import { discoverRegions } from '../formats/regions.js'
@@ -135,7 +135,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
   interface BuiltGeometry {
     geometry: Geometry
     surface: SurfaceGeometry
-    warnings: string[]
+    warnings: ViewerNote[]
   }
 
   /** The block a .vti result is on, with the case's patches when the case states the same block. The file has the word: the fast solver may have run on other cells. */
@@ -154,21 +154,24 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
 
   async function buildGeometry(entry: Entry): Promise<BuiltGeometry> {
     const { root, caseInfo, series } = entry
-    const warnings: string[] = []
+    const warnings: ViewerNote[] = []
+    const note = (ko: string, en: string) => void warnings.push({ ko, en })
     const image = await imageGrid(entry)
     if (image) {
       const cellCount = image.cells[0] * image.cells[1] * image.cells[2]
       const grid = buildCartesianGrid(image)
-      if (entry.series.fields.some((f) => f.name === 'open')) warnings.push('the tank is inside this block of cells: "open" is the part of each cell that is in it, and its iso-surface at 0.5 is the wall')
+      if (entry.series.fields.some((f) => f.name === 'open')) note('탱크는 네모난 계산 상자 안에 있습니다. "open" 값은 칸마다 탱크 안에 든 몫이고, 그 값이 0.5인 면이 탱크 벽입니다.', 'the tank is inside this block of cells: "open" is the part of each cell that is in it, and its iso-surface at 0.5 is the wall')
       return { geometry: { source: 'cartesian', fidelity: 'exact', grid, cellCount, pointCount: null, cellCenters: null }, surface: cartesianBoundarySurface(grid, image), warnings }
     }
     if (caseInfo?.mesh) {
       const grid = buildCartesianGrid(caseInfo.mesh)
       const surface = cartesianBoundarySurface(grid, caseInfo.mesh)
       const cellCount = grid.dims[0] * grid.dims[1] * grid.dims[2]
-      return { geometry: { source: 'cartesian', fidelity: 'exact', grid, cellCount, pointCount: null, cellCenters: null }, surface, warnings }
+      const uneven = unreadGrading(caseInfo.json)
+      if (uneven.length) note(`${uneven.join(', ')} 방향의 칸 간격(mesh.grading)을 읽지 못해 고른 간격으로 그렸습니다. 실제 격자와 다를 수 있습니다.`, `the cell spacing the case states along ${uneven.join(', ')} (mesh.grading) could not be read: the cells are drawn evenly spaced there, which may not be the real mesh`)
+      return { geometry: { source: 'cartesian', fidelity: uneven.length ? 'proxy' : 'exact', grid, cellCount, pointCount: null, cellCenters: null }, surface, warnings }
     }
-    if (caseInfo && !caseInfo.mesh) warnings.push(`${path.basename(root.caseJsoncAbs ?? '')}: mesh block is not a cartesian mesh; geometry taken from the results`)
+    if (caseInfo && !caseInfo.mesh) note(`${path.basename(root.caseJsoncAbs ?? '')}의 mesh는 직교 격자가 아니어서 모양을 결과 파일에서 읽었습니다.`, `${path.basename(root.caseJsoncAbs ?? '')}: mesh block is not a cartesian mesh; geometry taken from the results`)
     if (root.polyMeshDirAbs) {
       const r = await pool.run({ op: 'polyMesh', dir: root.polyMeshDirAbs })
       if (r.lattice) return { geometry: { source: 'polymesh', fidelity: 'exact', grid: r.lattice, cellCount: r.nCells, pointCount: r.nPoints, cellCenters: r.cellCenters }, surface: r.surface, warnings }
@@ -177,10 +180,10 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       // streamlines work on an external-aerodynamics case.
       const block = r.cellCenters ? blockLatticeFromCellCenters(r.cellCenters, r.surface.bounds) : null
       if (block) {
-        warnings.push(`structured block recovered from the cut-cell mesh: ${block.grid.dims.join(' x ')}, ${block.holes.toLocaleString()} site(s) inside the body`)
+        note(`잘린 칸이 있는 격자를 ${block.grid.dims.join(' x ')} 블록으로 읽었습니다. 물체 안에 든 자리는 ${block.holes.toLocaleString()}개입니다.`, `structured block recovered from the cut-cell mesh: ${block.grid.dims.join(' x ')}, ${block.holes.toLocaleString()} site(s) inside the body`)
         return { geometry: { source: 'polymesh', fidelity: 'exact', grid: block.grid, cellCount: r.nCells, pointCount: r.nPoints, cellCenters: r.cellCenters, lattice: { index: block.index, holes: block.holes } }, surface: r.surface, warnings }
       }
-      warnings.push('polyMesh is not a structured lattice: slices and planes are exact cuts of its cells, iso-surfaces are contoured and streamlines traced on them; glyphs are unavailable')
+      note('칸이 바둑판처럼 놓이지 않은 격자입니다. 단면, 등가면, 유선은 이 칸들로 그대로 계산하고, 화살표는 그릴 수 없습니다.', 'polyMesh is not a structured lattice: slices and planes are exact cuts of its cells, iso-surfaces are contoured and streamlines traced on them; glyphs are unavailable')
       return { geometry: { source: 'polymesh', fidelity: 'exact', grid: null, cellCount: r.nCells, pointCount: r.nPoints, cellCenters: r.cellCenters }, surface: r.surface, warnings }
     }
     const vtuTime = series.times.find((t) => t.source.kind === 'vtu')
@@ -190,10 +193,10 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       // A real-point VTU carries the solver's own mesh points under the drawn
       // surface; the face-centred quads are the writer's proxy for files that
       // do not (the demo fixtures of the old writer).
-      if (!r.sharedPoints) warnings.push('geometry reconstructed from a VTU written as face-centred quads (visualisation proxy, not the true mesh)')
+      if (!r.sharedPoints) note('칸의 면만 적힌 VTU 파일에서 모양을 되살렸습니다. 보기용이며 실제 격자와 다를 수 있습니다.', 'geometry reconstructed from a VTU written as face-centred quads (visualisation proxy, not the true mesh)')
       const grid = latticeFromCellCenters(r.cellCenters, r.domainBounds)
-      if (grid) warnings.push('structured grid reconstructed from VTU cell centres')
-      else warnings.push('VTU cell centres do not form a lattice: slices, iso-surfaces and streamlines are unavailable')
+      if (grid) note('VTU 파일의 칸 중심에서 격자를 되살렸습니다.', 'structured grid reconstructed from VTU cell centres')
+      else note('VTU 파일의 칸 중심이 바둑판처럼 놓이지 않아 단면, 등가면, 유선은 그릴 수 없습니다.', 'VTU cell centres do not form a lattice: slices, iso-surfaces and streamlines are unavailable')
       return { geometry: { source: 'vtu', fidelity: r.sharedPoints ? 'exact' : 'proxy', grid, cellCount: r.nCells, pointCount: r.sharedPoints ? r.nPoints : null, cellCenters: r.cellCenters }, surface: r.surface, warnings }
     }
     throw new Error(`${entry.rel}: no geometry found (no case.jsonc mesh, constant/polyMesh or VTU file)`)
@@ -224,10 +227,10 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       const { geometry, surface } = built
       const warnings = [...entry.series.warnings, ...built.warnings]
       if (geometry.pointCount === null) {
-        for (const f of entry.series.fields) if (f.location === 'point') warnings.push(`"${f.name}" lives on the mesh points, which this geometry does not carry: the field is not served`)
+        for (const f of entry.series.fields) if (f.location === 'point') warnings.push({ ko: `"${f.name}" 값은 격자점에 있는데 이 결과에는 격자점이 없어 보여 주지 않습니다.`, en: `"${f.name}" lives on the mesh points, which this geometry does not carry: the field is not served` })
       }
       for (const t of entry.series.times) {
-        if (t.source.kind === 'vtu' && t.source.nCells !== geometry.cellCount) warnings.push(`${t.label}: ${t.source.nCells} cells, geometry has ${geometry.cellCount}`)
+        if (t.source.kind === 'vtu' && t.source.nCells !== geometry.cellCount) warnings.push({ ko: `${t.label}: 칸이 ${t.source.nCells}개인데 모양은 ${geometry.cellCount}개입니다.`, en: `${t.label}: ${t.source.nCells} cells, geometry has ${geometry.cellCount}` })
       }
       await storeSurface(id, surface)
       if (geometry.grid) await storeGrid(id, geometry.grid)
@@ -274,7 +277,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
         try {
           await ensureField(id, initial.field, initial.timeIndex)
         } catch (e) {
-          manifest.warnings.push(`${initial.field}: ${errorMessage(e)}`)
+          manifest.warnings.push({ ko: `${initial.field} 값을 읽지 못했습니다: ${errorMessage(e)}`, en: `${initial.field}: ${errorMessage(e)}` })
         }
       }
       emit(id, 'ready', 100, null)
@@ -305,6 +308,8 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
   async function restore(entry: Entry): Promise<boolean> {
     const manifest = await blobs.readManifest(entry.id)
     if (!manifest) return false
+    // Notes were English alone before GUI-03: read such a result again.
+    if (manifest.warnings.some((w) => typeof w === 'string')) return false
     const needed = ['surface.positions', 'surface.normals', 'surface.indices', 'surface.cellOfTri', ...(manifest.surface.pointOfVertex ? ['surface.pointOfVertex'] : []), ...(manifest.grid ? ['grid.x', 'grid.y', 'grid.z'] : [])]
     for (const key of needed) if (!(await blobs.exists(entry.id, key))) return false
     let grid: CartesianGrid | null = null

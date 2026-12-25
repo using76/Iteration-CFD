@@ -2,24 +2,38 @@
 // No GPL-licensed source was consulted.
 // A tank's result in the 3-D viewer: the liquid, which is what one looks at.
 import type { RunInfo, ViewerCommand } from '@cfd/shared'
+import type { Translate } from '../app/hooks'
 import { useSessionStore } from '../state/sessionStore'
 import { useUiStore, type Tab } from '../state/uiStore'
 import { getViewerApi } from '../viewer'
 import type { ShownResult } from './TankResultsView'
 
-export function tankViewCommands(s: ShownResult): ViewerCommand[] {
+const LIQUID = '#3f86e0'
+const WALL = '#8fa3ba'
+
+/** The liquid as a body inside a clear wall: the tank's own when the case has one, else the sides of the block. */
+export function tankViewCommands(s: ShownResult, t: Translate): ViewerCommand[] {
   const field = s.liquid ? `alpha.${s.liquid}` : null
   const load: ViewerCommand = { type: 'load', path: s.result.viewer!, timeIndex: 'last', field }
-  if (!field || s.flat) return [load]
-  return [load, { type: 'setRepresentation', mode: 'surface', opacity: 0.12 }, { type: 'addIsoSurface', id: 'tank-liquid', field, values: [0.5] }]
+  // The accurate program knows no baffles; plates in the case are then newer than its run.
+  const own = s.shaped && s.result.kind === 'fast'
+  const plates = (own ? s.plates : []).map((p, i): ViewerCommand => ({ type: 'addPlate', id: `tank-baffle-${i + 1}`, ...p, label: t('tank.baffleN', { n: i + 1 }) }))
+  if (!field || s.flat) return [load, ...plates]
+  return [
+    load,
+    { type: 'setRepresentation', mode: 'surface', opacity: 0.12 },
+    { type: 'addIsoSurface', id: 'tank-liquid', field, values: [0.5], color: LIQUID, label: t('tank.viewLiquid') },
+    ...(own ? ([{ type: 'addIsoSurface', id: 'tank-wall', field: 'open', values: [0.5], opacity: 0.18, color: WALL, label: t('tank.wall') }, { type: 'setRepresentation', mode: 'surface', opacity: 0 }] satisfies ViewerCommand[]) : []),
+    ...plates,
+  ]
 }
 
-export function showTank(s: ShownResult): void {
+export function showTank(s: ShownResult, t: Translate): void {
   const ui = useUiStore.getState()
   ui.openViewerTab()
   if (s.result.runId) ui.setActiveRun(s.result.runId)
   void (async () => {
-    for (const cmd of tankViewCommands(s)) {
+    for (const cmd of tankViewCommands(s, t)) {
       const r = await getViewerApi().execute(cmd)
       if (!r.ok) return useSessionStore.getState().addNote('warning', `viewer: ${r.error?.code}: ${r.error?.message}`)
     }

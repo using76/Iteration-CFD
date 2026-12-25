@@ -66,6 +66,9 @@ describe('ofgpu-par dispatch', () => {
     const req = { casePath: 'cases/plume.jsonc', positionals: [], args: [{ flag: '-np', value: '2' }, { flag: '-comm', value: 'threads' }] }
     for (const a of req.args) expect(checkArgValue(par.flags.find((f) => f.name === a.flag)!, a.value)).toBeNull()
     expect(buildArgv(req)).toEqual(['cases/plume.jsonc', '-np', '2', '-comm', 'threads'])
+    // Its modes come first and read no case.
+    expect(buildArgv({ casePath: 'c.jsonc', positionals: [], args: [{ flag: '-n', value: 4 }, { flag: '-solve', value: 'simple' }] })).toEqual(['-solve', 'simple', '-n', '4'])
+    expect(buildArgv({ casePath: null, positionals: [], args: [{ flag: '-bench', value: 'strong' }, { flag: '-np', value: '1,2' }] })).toEqual(['-bench', 'strong', '-np', '1,2'])
     expect(checkArgValue(par.flags.find((f) => f.name === '-comm')!, 'mpi')).toMatch(/must be one of threads/)
     expect(par.runOptions?.[0].flags).toEqual(['-np', '-comm'])
     expect(availableBinaries({ binDir: null, workspaceRoot: '/nowhere', demo: true }, ['ofgpu-par'])).toEqual(['ofgpu-par'])

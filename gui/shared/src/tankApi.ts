@@ -1,6 +1,7 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
 // What the server answers about a tank (GUI-02): its form, and the results of its runs on disk.
+import type { Vec3 } from './viewerCommands'
 import type { TankForm, TankHistory, TankNote } from './tank'
 
 /** The program's own `-check` of the saved file; `ran` false says why there was none. */
@@ -68,6 +69,15 @@ export interface TankVerify {
   runs: TankResult[]
 }
 
+/** A baffle in the case's own coordinates. */
+export interface TankPlate {
+  axis: 'x' | 'y' | 'z'
+  position: number
+  min: Vec3 | null
+  max: Vec3 | null
+  holes: Array<{ centre: Vec3; radius: number } | { min: Vec3; max: Vec3 }>
+}
+
 export interface TankResultsReply {
   path: string
   /** Which of x, y, z (0..2) is along the ship, across it and up. */
@@ -76,6 +86,9 @@ export interface TankResultsReply {
   flat: boolean
   /** The liquid's name in the case: its fraction is the field `alpha.<name>`. */
   liquid: string | null
+  /** The case states a tank of its own inside the block (vof.tank): ofgpu-ultrafast then writes the field `open`. */
+  shaped: boolean
+  plates: TankPlate[]
   results: TankResult[]
   verify: TankVerify | null
 }

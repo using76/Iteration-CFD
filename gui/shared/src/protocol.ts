@@ -24,8 +24,6 @@ export const RUN_PRECISIONS = ['double', 'single'] as const
 export const RunPrecisionSchema = z.enum(RUN_PRECISIONS)
 export type RunPrecision = z.infer<typeof RunPrecisionSchema>
 export const DEFAULT_RUN_PRECISION: RunPrecision = 'double'
-/** True until F32-18 landed; false since F32-19b (F32-18 measured the single build). */
-export const SINGLE_PRECISION_PREVIEW = false
 
 /** Grouped machine scalars; `hostname` is the Machine primary key and the struct's main field. */
 export const MachineRefSchema = z.object({
@@ -459,7 +457,8 @@ export const ViewIdSchema = z.enum(['A', 'B'])
 export type ViewId = z.infer<typeof ViewIdSchema>
 
 /** open_mesh_dialog: an edit of the session's mesh draft. gui_control sends it, and so does the
- *  studio's Mesh dialog (ClientMsg mesh.draft); a field left out keeps its value. */
+ *  studio's Mesh dialog (ClientMsg mesh.draft); a field left out keeps its value, and null clears
+ *  outputDir, config, layoutDir or check. */
 export const OpenMeshDialogSchema = z.object({
   type: z.literal('open_mesh_dialog'),
   mode: z.enum(['preset', 'automesher', 'regions']).nullish().describe('Which half of the dialog to open; the default follows whichever of preset/config/layoutDir is given'),
@@ -654,6 +653,10 @@ export const UiCommandSchema = z.discriminatedUnion('type', [
     field: PatchFieldSchema.nullish().describe("With value or bc: write just this field's condition"),
     value: NumberOrVector.nullish().describe('Shorthand for {type: "fixedValue", value} on the named field: a number, or [x, y, z] for U'),
     bc: PatchBcSchema.nullish().describe('The full condition when fixedValue is not it, e.g. {type: "zeroGradient"} or {type: "fixedFluxTemperature", q: 500}'),
+    fields: z
+      .partialRecord(PatchFieldSchema, z.object({ value: NumberOrVector.nullish(), bc: PatchBcSchema.nullish() }))
+      .nullish()
+      .describe('Several conditions in one edit instead of field: {U: {value: [1, 0, 0]}, T: {value: 300}}, each with value or bc'),
     reset: Boolish.nullish().describe("Take the patch's own rule away so it goes back to the solver's default"),
   }),
   z.object({ type: z.literal('open_boundary_editor') }),

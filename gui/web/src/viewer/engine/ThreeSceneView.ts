@@ -16,6 +16,7 @@ import { composeScreenshot, downscale, toPngBase64 } from './screenshot'
 
 type SceneLayer = ImageLayer | UnstructuredSliceLayer | IsoLayer | StreamlineLayer | GlyphLayer
 
+const PLATE_COLOR = 0x6b7686
 const ISO_PALETTE = [0x4f93f0, 0xf2a33a, 0x22a35c, 0x8a4fd6, 0xe0483f, 0x0ea5b7]
 
 export class ThreeSceneView implements SceneView {
@@ -97,7 +98,11 @@ export class ThreeSceneView implements SceneView {
       object = layer
     } else if (result.op === 'iso' && spec.type === 'iso') {
       const layer = object instanceof IsoLayer ? object : new IsoLayer()
-      layer.update(result.positions, result.normals, this.isoColor(spec.field, spec.values[0], entry))
+      layer.update(result.positions, result.normals, spec.color ? new Color(spec.color) : this.isoColor(spec.field, spec.values[0], entry), spec.opacity)
+      object = layer
+    } else if (result.op === 'iso' && spec.type === 'plate') {
+      const layer = object instanceof IsoLayer ? object : new IsoLayer()
+      layer.update(result.positions, result.normals, new Color(PLATE_COLOR))
       object = layer
     } else if (result.op === 'streamlines' && spec.type === 'streamlines') {
       const layer = object instanceof StreamlineLayer ? object : new StreamlineLayer(context.table)
