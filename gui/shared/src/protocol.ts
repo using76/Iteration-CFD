@@ -1031,6 +1031,8 @@ export const REST = {
   runs: '/api/runs',
   /** GET: how fast the finished runs of this computer went, on this card, the newest first. */
   runSpeeds: '/api/run-speeds',
+  /** POST a run as it would be started: what it will take, from runs like it here (GUI-15). */
+  runExpected: '/api/run-expected',
   sessions: '/api/sessions',
   chat: '/api/chat',
   datasets: '/api/datasets',

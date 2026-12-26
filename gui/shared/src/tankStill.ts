@@ -4,6 +4,7 @@
 // against each other, and what the two masses say. Pure: no files and no clock.
 import type { TankWords } from './tankFluid'
 import type { TankMapTable } from './tankMap'
+import { TANK_STILL_SURE } from './tankProgram'
 
 type Json = Record<string, unknown>
 const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -54,6 +55,8 @@ export interface TankStillPair {
   time: number
   /** Liquid at the start, kg; null when unknown. */
   liquidMass: number | null
+  /** The numerics of the program that made them, the lesser of the two; null when they do not say. */
+  numerics: number | null
 }
 export interface TankStillSaid {
   /** `none`: no ratio, with the reason in `line`. */
@@ -94,6 +97,7 @@ export function tankTimesStill(q: TankStillPair): TankStillSaid {
   if (still < -zero) return none(`가만히 있는 탱크에서는 증발하지 않고 기체 ${kg(-still)}이 액체로 돌아갔습니다.`, `Standing still, nothing evaporates on balance: ${kg(-still)} of gas turned back into liquid.`)
   if (still <= zero) return none('가만히 있는 탱크에서는 증발량이 0과 구별되지 않습니다.', 'Standing still, what evaporates cannot be told from nothing.')
   if (moved <= 0) return none(`가만히 있으면 ${kg(still)}이 증발하는데, 흔들면 기체가 액체로 돌아갑니다.`, `Standing still ${kg(still)} evaporates, while the moving tank turns gas back into liquid.`)
+  if ((q.numerics ?? 0) < TANK_STILL_SURE) return none('이전 판의 계산식으로 낸 결과는 가만히 있을 때와 견줄 만큼 맞지 않습니다.', 'What an earlier version of the program computed is not good enough to be held against standing still.')
   const exact = moved / still
   const ratio = tankRatio(exact, broke)
   const [lo, hi] = TANK_SAME[broke ? 'broke' : 'held']
@@ -133,7 +137,7 @@ export function withTimesStill(t: TankMapTable, moves: readonly string[]): TankM
     rows: t.rows.map((r) => {
       const [moved, rest] = [r.figures.evaporatedMass, still.get(same(r.values))]
       if (moved === undefined || rest === undefined || at.every((i) => r.values[i] === 0)) return r
-      const said = tankTimesStill({ moved, still: rest, broke: r.warnings.includes('surfaceBroke') || (r.figures.brokenShare ?? 0) > 0, time: r.figures.time ?? 0, liquidMass: null })
+      const said = tankTimesStill({ moved, still: rest, broke: r.warnings.includes('surfaceBroke') || (r.figures.brokenShare ?? 0) > 0, time: r.figures.time ?? 0, liquidMass: null, numerics: t.numerics })
       return said.ratio === null ? r : { ...r, figures: { ...r.figures, timesStill: said.ratio } }
     }),
   }

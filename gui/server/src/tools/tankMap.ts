@@ -4,11 +4,12 @@
 // rows as a case of its own. The map is a run like any other: the server's, whether or not a page looks at it.
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { isJsonCase, parseTankMap, tankEdits, TANK_MAP_BINARY, tankMapAsked, tankMapAxis, tankMapCheck, tankMapLabel, tankMapProgress, tankNotes, tankOfMapRow, TANK_MOVES, withTimesStill, type TankMapReply, type TankMapTable } from '@cfd/shared'
+import { isJsonCase, parseTankMap, tankEdits, TANK_MAP_BINARY, tankMapAsked, tankMapAxis, tankMapCheck, tankMapLabel, tankMapProgress, tankMade, tankNotes, tankOfMapRow, TANK_MOVES, withTimesStill, type TankMapReply, type TankMapTable } from '@cfd/shared'
 import { writeWorkspaceFile } from '../workspace/fs.js'
 import { fail, okResult, type ToolContext, type ToolResult } from './context.js'
 import { resolveTool } from './paths.js'
-import { applyTankEdits, askFastProgram, readCase } from './tank.js'
+import { applyTankEdits, askFastProgram, fastProgram, readCase } from './tank.js'
+import { presentNumerics } from './tankProgram.js'
 
 /** Tables read last: a finished map is asked for again and again. */
 const tables = new Map<string, { stamp: string; table: TankMapTable | null }>()
@@ -56,6 +57,7 @@ export async function tankMap(input: string, ctx: ToolContext): Promise<ToolResu
     // The report is written at the end; one of an earlier map says nothing of this one.
     report: own && !live && state === 'whole' ? await fsp.readFile(path.join(ctx.workspaceRoot, dir, 'map.md'), 'utf8').catch(() => null) : null,
     progress: live ? tankMapProgress(lines) : null,
+    made: table?.rows.length ? tankMade(table.numerics, await presentNumerics(fastProgram(ctx))) : null,
     stale: (table !== null || run !== null) && caseTime > (since ?? found!.at),
     error: state === 'stopped' && run?.status === 'failed' ? (run.error ?? lines.filter((l) => l.trim() !== '').at(-1) ?? null) : null,
   }

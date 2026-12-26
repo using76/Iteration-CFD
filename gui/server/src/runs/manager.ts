@@ -17,6 +17,7 @@ import { tankCopyOf, writeTankCopy } from '../formats/tankCopy.js'
 import { monitorRunFault } from '../tools/monitor.js'
 import { resolveInWorkspace } from '../workspace/paths.js'
 import { availableBinaries as detectBinaries, buildArgv, dispatch, killTree, readsNoCase, runHeaderLine, type DispatchOptions, type SpawnedRun } from './dispatch.js'
+import { runPlan, type RunPlan } from './plan.js'
 import { collectRunProvenance } from './provenance.js'
 import { createRunSpeeds } from './speeds.js'
 import { loadPastRuns, nullRunFiles, openRun, readPastLog, readPastSeries, type RunFiles } from './store.js'
@@ -49,11 +50,12 @@ interface LiveRun {
   /** Its first lines, which the ring drops: they name the mesh. */
   head: string[]
   tank: RunSpeedTank | null
+  plan: RunPlan | null
   /** The program gets a copy of the case without the keys of ofgpu-ultrafast that ask for output alone. */
   copies: boolean
 }
 
-const untimed = (deltaT: number | null = null, each: number | null = null): Pick<LiveRun, 'clock' | 'steps' | 'head' | 'tank'> => ({ clock: runClock(deltaT, each), steps: { from: null, to: null }, head: [], tank: null })
+const untimed = (deltaT: number | null = null, each: number | null = null): Pick<LiveRun, 'clock' | 'steps' | 'head' | 'tank' | 'plan'> => ({ clock: runClock(deltaT, each), steps: { from: null, to: null }, head: [], tank: null, plan: null })
 const HEAD_LINES = 80
 /** The check (ofgpu-ultrafast-verify) tells its long half in a line of its own; its first half is over in seconds. */
 const RE_ACCURATE = /^\s*accurate run:\s*[\d.]+ %\s+t ([\d.eE+-]+) of /
@@ -310,11 +312,12 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
   /** What a finished run says of its speed, for the time told before the next (GUI-14). */
   function keepSpeed(r: LiveRun): void {
     const { binary, status, mode, beganAt, endedAt } = r.info
-    if (status !== 'done' || mode !== 'real' || !r.usesGpu || !beganAt || !endedAt || binary === 'ofgpu-ultrafast-verify' || (binary === TANK_MAP_BINARY && r.args.some((a) => a.flag === '-with' || a.flag === '-fine'))) return
+    if (status !== 'done' || mode !== 'real' || !r.usesGpu || !beganAt || !endedAt || binary === 'ofgpu-ultrafast-verify' || (r.tank && binary === 'ofgpu-vof' && r.info.precision === 'single') || (binary === TANK_MAP_BINARY && r.args.some((a) => a.flag === '-with' || a.flag === '-fine'))) return
     const { from, to } = r.steps
     const speed = runSpeedOf({
       program: binary, card: gpuMonitor.state().name, took: (Date.parse(endedAt) - Date.parse(beganAt)) / 1000, tank: r.tank,
-      lines: [...r.head, ...r.lines.slice(-HEAD_LINES).map((l) => l.text)], seen: from && to && to.iter > from.iter ? { steps: to.iter - from.iter, seconds: (to.at - from.at) / 1000 } : null,
+      lines: [...r.head, ...r.lines.slice(-HEAD_LINES).map((l) => l.text)], seen: from && to && to.iter > from.iter ? { steps: to.iter - from.iter, seconds: (to.at - from.at) / 1000 } : null, ...(r.plan ? { kind: r.plan.kind, cells: r.plan.cells } : {}),
+      ...(r.info.converged && r.info.iter > 0 ? { converged: r.info.iter } : {}),
     })
     if (speed) void speeds.add(speed)
   }
@@ -354,8 +357,11 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
           r.files.appendMetric(rec)
           // It prints no residuals: its fans are its step lines.
           if (r.info.binary === 'ofgpu-datacentre') {
-            r.clock.step(r.info, rec, Date.now())
+            const at = Date.now()
+            r.clock.step(r.info, rec, at)
             r.info.iter = r.info.pace?.done ?? r.info.iter
+            r.steps.from ??= { at, iter: r.info.iter }
+            r.steps.to = { at, iter: r.info.iter }
             changed = true
           }
           emit({ type: 'metric', runId: r.info.id, rec })
@@ -448,15 +454,6 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     }
   }
 
-  /** The iterations of a data-centre case and how often it is solved: once, and once for each supply temperature (rust/src/bin/datacentre.rs). */
-  async function roomsOf(casePath: string | null): Promise<{ each: number; times: number } | null> {
-    if (!casePath) return null
-    const json = await readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath).then((c) => c.json as { run?: { iterations?: unknown }; metrics?: { supplyTemperatureSweep?: unknown } } | null, () => null)
-    const each = Number(json?.run?.iterations)
-    const [from, to, by] = Array.isArray(json?.metrics?.supplyTemperatureSweep) ? json.metrics.supplyTemperatureSweep.map(Number) : []
-    return each > 0 ? { each, times: 1 + (by ? Math.floor((to - from) / by + 1e-6) + 1 : 0) } : null
-  }
-
   async function tankOf(casePath: string | null): Promise<RunSpeedTank | null> {
     if (!casePath || !isJsonCase(casePath)) return null
     return readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath).then((c) => tankKindOf(c.json), () => null)
@@ -519,7 +516,8 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
         gpuName: gpuMonitor.state().name,
       })
       const [endTime, tank] = [await endTimeOf(spec.name, casePath, args), await tankOf(casePath)]
-      const rooms = spec.name === 'ofgpu-datacentre' ? await roomsOf(casePath) : null
+      const plan = await runPlan(config.workspaceRoot, { binary: spec.name, casePath, args, precision })
+      const rooms = spec.name === 'ofgpu-datacentre' ? (plan?.steps ?? null) : null
       const info: RunInfo = {
         id,
         binary: spec.name,
@@ -534,7 +532,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
         exitCode: null,
         signal: null,
         iter: 0,
-        targetIter: iters && typeof iters.value !== 'boolean' && iters.value !== null ? Number(iters.value) : (rooms && rooms.each * rooms.times),
+        targetIter: iters && typeof iters.value !== 'boolean' && iters.value !== null ? Number(iters.value) : rooms,
         ...(rooms ? { fixedSteps: true } : {}),
         time: null,
         endTime,
@@ -567,8 +565,9 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
         waiters: new Set(),
         exited: null,
         usesGpu: spec.gpu,
-        ...untimed(Number(args.find((a) => a.flag === '-deltaT')?.value) || null, rooms?.each ?? null),
+        ...untimed(Number(args.find((a) => a.flag === '-deltaT')?.value) || null, plan?.each ?? null),
         tank,
+        plan,
         copies,
       }
       runs.set(id, r)

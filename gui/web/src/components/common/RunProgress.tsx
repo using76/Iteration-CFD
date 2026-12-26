@@ -1,7 +1,7 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
 // How far a run is and what it still needs, in one wording wherever a run is shown (GUI-14); the numbers are runProgress's.
-import { runProgress, TANK_MAP_BINARY, tankTime, type Locale, type RunInfo } from '@cfd/shared'
+import { runExpectedWords, runProgress, TANK_MAP_BINARY, tankTime, type Locale, type RunExpected, type RunInfo } from '@cfd/shared'
 import { useLocale, useNow, useT, type Translate } from '../../app/hooks'
 
 /** "42 % · 약 3분 남음 (이 계산의 속도로 잼) · 2분 지남"; without a known end the time gone alone. */
@@ -42,6 +42,15 @@ export function RunProgress({ run, bare = false }: { run: RunInfo; bare?: boolea
       {words}
     </>
   )
+}
+
+/** What a run will take, before it starts (GUI-15); nothing where no run like it was finished here. */
+export function RunExpectedLine({ expected }: { expected: RunExpected | null }) {
+  const t = useT()
+  const locale = useLocale()
+  if (!expected) return null
+  const w = runExpectedWords(expected, locale)
+  return <p className="tank-hint" data-testid="run-expected"><b>{t('pace.expected')}</b> {w.time}. {w.note}</p>
 }
 
 /** What the last finished run of a page took. */

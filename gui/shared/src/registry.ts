@@ -1116,6 +1116,20 @@ export function argWords(spec: FlagSpec | PositionalSpec | undefined, value: unk
   return ((spec as FlagSpec | undefined)?.count ?? 1) > 1 ? s.trim().split(/\s+/) : [s]
 }
 
+type RunArgs = Array<{ flag: string; value: string | boolean }>
+/** The options on an earlier run's command line as a request states them, to start that run again. */
+export function argsAgain(binary: string, argv: readonly string[]): RunArgs {
+  const flags = getBinary(binary)?.flags ?? []
+  return argv.flatMap((word, i): RunArgs => {
+    const spec = flags.find((f) => f.name === word)
+    if (!spec) return []
+    if (spec.type === 'flag') return [{ flag: word, value: true }]
+    const value = argv.slice(i + 1, i + 1 + (spec.count ?? 1)).join(' ')
+    // Where a request names a program, the command line has its path.
+    return [{ flag: word, value: (spec.program ? spec.values?.find((v) => value.includes(v)) : undefined) ?? value }]
+  })
+}
+
 /** Validate one command-line value against a flag or positional spec. Returns an error message or null. */
 export function checkArgValue(spec: FlagSpec | PositionalSpec, value: unknown): string | null {
   const count = (spec as FlagSpec).count ?? 1

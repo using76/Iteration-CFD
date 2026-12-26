@@ -1,6 +1,6 @@
 // The tank tab (GUI-02): the form says what a tank is before it says what a solver needs, the plots draw
 // the numbers of the table, and a result carries its state and the program's own warnings.
-import { newTankForm, parseTankHistory, tankBoilOff, tankVolume, ViewerCommandSchema, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, type TankForm, type TankSaturated, type TankResult, type TankStill, tankTimesStill, type TankResultsReply } from '@cfd/shared'
+import { TANK_GENTLE_PRESSURE, TANK_OLDER, newTankForm, parseTankHistory, tankBoilOff, tankVolume, ViewerCommandSchema, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, type TankForm, type TankSaturated, type TankResult, type TankStill, tankTimesStill, type TankResultsReply } from '@cfd/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { tx, type UiKey } from '../i18n/extra'
@@ -25,7 +25,7 @@ const CSV = [
 ].join('\n')
 const h = parseTankHistory(CSV)!
 const result = (c: Partial<TankResult> = {}): TankResult => ({
-  kind: 'fast', dir: 'cases/a_ultrafast', nearBreaking: false, source: 'cases/a_ultrafast/tankHistory.csv', history: { ...h, total: h.rows.length } as TankResult['history'], reached: 1, endTime: 1, state: 'whole', runId: null, stale: false, said: [], broke: false, liquidMass: 400, viewer: null, boilOff: null, walls: null, loads: null, pressures: null, ...c,
+  kind: 'fast', dir: 'cases/a_ultrafast', nearBreaking: false, source: 'cases/a_ultrafast/tankHistory.csv', history: { ...h, total: h.rows.length } as TankResult['history'], reached: 1, endTime: 1, state: 'whole', runId: null, stale: false, said: [], broke: false, liquidMass: 400, viewer: null, boilOff: null, walls: null, loads: null, pressures: null, made: { numerics: 13, older: false }, gentle: false, ...c,
 })
 const withBoilOff = (c: Partial<TankResult> = {}): TankResult => {
   const r = result(c)
@@ -322,7 +322,7 @@ describe('the results', () => {
   })
 
   it('the report has its verdict on top, once', () => {
-    const v = { dir: 'cases/a_verify', source: 'cases/a_verify/verify.md', markdown: '# 검증\n\n**믿어도 됩니다.**\n\n| 양 | 차이 |\n|---|---|\n| 무게중심 | 0.2 % |\n', verdict: '**믿어도 됩니다.**', stale: true, runs: [result(), result({ kind: 'accurate' })] }
+    const v = { dir: 'cases/a_verify', source: 'cases/a_verify/verify.md', markdown: '# 검증\n\n**믿어도 됩니다.**\n\n| 양 | 차이 |\n|---|---|\n| 무게중심 | 0.2 % |\n', verdict: '**믿어도 됩니다.**', stale: true, made: { numerics: 13, older: false }, runs: [result(), result({ kind: 'accurate' })] }
     const html = renderToStaticMarkup(<TankVerifyView data={reply([], { verify: v })} t={ko} onOpenFile={() => {}} />)
     expect(html.indexOf('tank-verdict')).toBeLessThan(html.indexOf('tank-report'))
     expect(html.match(/믿어도 됩니다/g)).toHaveLength(1)
@@ -386,16 +386,42 @@ describe('the results', () => {
   })
 
   it('GUI-11: how many times more than standing still: a line with both masses and its caveats, or the button that finds out', () => {
-    const said = (moved: number, still: number, broke = false): TankStill => ({ state: 'there', runId: null, source: 'cases/a_still/x.csv', moved, still, said: tankTimesStill({ moved, still, broke, time: 60, liquidMass: 6e4 }) })
+    const said = (moved: number, still: number, broke = false, numerics = 13): TankStill => ({ state: 'there', runId: null, source: 'cases/a_still/x.csv', moved, still, said: tankTimesStill({ moved, still, broke, time: 60, liquidMass: 6e4, numerics }) })
     const of = (still: TankStill, t = ko, onStill: (() => void) | undefined = () => {}) => renderToStaticMarkup(<TankResultsView data={reply([result()], { still })} other={null} t={t} onStill={onStill} onOpenFile={() => {}} onView={() => {}} />)
     expect(text(of(said(0.4244, 0.2682)))).toMatch(/가만히 있을 때의 약 1\.58배 흔들린 탱크 0\.424 kg, 가만히 둔 탱크 0\.268 kg 60초 동안을 비교한 값입니다/)
     expect(text(of(said(0.272, 0.2703)))).toMatch(/거의 같습니다 \(1\.01배\)/)
     expect(text(of(said(22.59, 0.2703, true), en))).toMatch(/About 80 times as much as standing still.*factor of two at best/)
+    // What an earlier version computed is given no ratio.
+    expect(text(of(said(0.4244, 0.2682, false, 9)))).toMatch(/이전 판의 계산식으로 낸 결과는.*0\.156 kg 더 증발했습니다/)
     const q = (state: TankStill['state']): TankStill => ({ state, runId: null, source: null, still: null, moved: 1, said: null })
     for (const state of ['missing', 'old'] as const) expect(of(q(state))).toContain('data-testid="tank-still-run"')
     for (const state of ['running', 'changed', 'wait'] as const) expect(of(q(state))).not.toContain('tank-still-run')
     for (const state of ['missing', 'old', 'running', 'changed', 'wait'] as const) expect(text(of(q(state), en))).not.toMatch(/[가-힣]|tank\.still/)
     expect(show(reply([result()]))).not.toContain('tank-still')
+  })
+
+  it('GUI-15: a result and a check of an earlier version of the program say so, with the same run offered again', () => {
+    const old = { made: { numerics: 9, older: true } }
+    const other = reply([result(old)])
+    const of = (r: TankResult, t = ko, over: TankResultsReply | null = null) => renderToStaticMarkup(<TankResultsView data={reply([r])} other={over} t={t} onAgain={() => {}} onOpenFile={() => {}} onView={() => {}} />)
+    expect(text(of(result(old)))).toContain(TANK_OLDER.ko)
+    expect(text(of(result(old), en))).toContain(TANK_OLDER.en)
+    expect(of(result(old))).toContain('data-testid="tank-again"')
+    for (const r of [result(), result({ kind: 'accurate', made: null })]) expect(of(r)).not.toContain('tank-older')
+    // A tank laid over is another case: said, and not run from here.
+    expect(of(result(), ko, other)).toMatch(/data-testid="tank-older"/)
+    expect(of(result(), ko, other)).not.toContain('tank-again')
+    const gas = parseTankHistory('t,evaporatedMass,p0,TSat\n0,0,101325,77.3\n10,0.1,100000,77.2\n')!
+    const shut = result({ history: gas, gentle: true })
+    expect(text(show(reply([shut])))).toMatch(new RegExp(`bar .*${TANK_GENTLE_PRESSURE.ko.slice(0, 30)}`))
+    expect(text(show(reply([shut]), en))).toContain(TANK_GENTLE_PRESSURE.en.slice(0, 40))
+    expect(show(reply([result({ history: gas })]))).not.toContain('tank-gentle')
+    const v = { dir: 'cases/a_verify', source: 'cases/a_verify/verify.md', markdown: '# v', verdict: '**v**', stale: false, made: { numerics: null, older: true }, runs: [] }
+    const check = (made: TankResult['made']) => renderToStaticMarkup(<TankVerifyView data={reply([], { verify: { ...v, made: made! } })} t={ko} onAgain={() => {}} onOpenFile={() => {}} />)
+    expect(check(old.made)).toMatch(/tank-older.*data-testid="tank-again".*tank-verdict/)
+    expect(check({ numerics: 13, older: false })).not.toContain('tank-older')
+    // The check of such a tank draws its pressure too: said once.
+    expect(renderToStaticMarkup(<TankVerifyView data={reply([], { verify: { ...v, made: { numerics: 13, older: false }, runs: [shut, { ...shut, dir: 'cases/a_verify/fine' }] } })} t={ko} onOpenFile={() => {}} />).match(/data-testid="tank-gentle"/g)).toHaveLength(1)
   })
 
   it('GUI-10: an evaporated amount below zero is said to be gas that turned back into liquid', () => {

@@ -2,7 +2,7 @@
 // No GPL-licensed source was consulted.
 // GUI-14 2: the time told before a run, from the finished runs of this computer.
 import { describe, expect, it } from 'vitest'
-import { newTankCase, newTankForm, runSpeedOf, speedsLike, tankCost, tankExample, tankKindOf, tankMapTime, tankNotes, tankSummary, withTankEvaporation, withTankShape, type RunSpeed } from './index'
+import { newTankCase, newTankForm, runCost, runExpectedWords, runSpeedOf, speedsLike, tankCost, tankExample, tankKindOf, tankMapTime, tankNotes, tankSummary, withTankEvaporation, withTankShape, type RunSpeed } from './index'
 
 const parseJsoncish = (t: string) => JSON.parse(t.replace(/^\s*\/\/.*$/gm, '')) as unknown
 const box = newTankForm()
@@ -57,5 +57,58 @@ describe('the time told before a run', () => {
     expect(said([vof])).not.toBe(said([]))
     expect(JSON.stringify(tankSummary(box, [speed()]))).toContain('measured on this computer')
     expect(tankExample('shipHydrogen').form.shape).not.toBe('box')
+  })
+})
+
+describe('GUI-15: the time told before a run of any program with a pace', () => {
+  const kind = 'double steady kEpsilon'
+  const own = (over: Partial<RunSpeed> = {}): RunSpeed => ({ program: 'ofgpu-k-epsilon', card: 'a card', cells: 1000, steps: 100, step: 0.1, rest: 2, tank: null, endTime: null, kind, ...over })
+  const of = (speeds: RunSpeed[], over: Partial<Parameters<typeof runCost>[1]> = {}) => runCost(speeds, { program: 'ofgpu-k-epsilon', kind, cells: 1000, steps: 300, steady: false, atMost: false, ...over })
+  it('is the start and so many steps of a run like it, and nothing without one', () => {
+    expect(of([own()])).toEqual({ quiet: 32, busy: 32, steps: 300, steady: false, atMost: false })
+    for (const other of [{ program: 'ofgpu-sa' }, { cells: 4100 }, { cells: 240 }, { kind: 'single steady kEpsilon' }, { kind: undefined }]) expect(of([own(other)])).toBeNull()
+    expect([of([]), of([own()], { cells: null }), of([own()], { steps: null })]).toEqual([null, null, null])
+  })
+  it('a step of another mesh costs between the same and as many times more as it has cells', () => {
+    expect(of([own({ cells: 500 })])).toMatchObject({ quiet: 32, busy: 62 })
+    expect(of([own({ cells: 2000 })])).toMatchObject({ quiet: 17, busy: 32 })
+  })
+  it('is over the newest three', () => {
+    expect(of([0.1, 0.2, 0.15, 9].map((step) => own({ step })))).toMatchObject({ quiet: 32, busy: 62 })
+  })
+  it('in words: at most for a steady run, where it is from, and what may change it', () => {
+    const [ko, en] = (['ko', 'en'] as const).map((l) => runExpectedWords({ quiet: 32, busy: 62, steps: 300, steady: true, atMost: true }, l))
+    expect(ko.time).toBe('최대 32~62초 (반복 300번까지, 이 컴퓨터에서 전에 잰 값)')
+    expect(en.time).toBe('at most 32~62 s (up to 300 iterations, measured on this computer)')
+    expect([ko.note, en.note]).toEqual([expect.stringMatching(/그래픽카드가 그때보다 바쁘거나 한가하면 달라집니다.*수렴하면/), expect.stringMatching(/busier or freer.*converges/)])
+    expect(runExpectedWords({ quiet: 32, busy: 32, steps: 300, steady: false, atMost: false }, 'ko').time).toBe('32초 (300스텝, 이 컴퓨터에서 전에 잰 값)')
+    expect(runExpectedWords({ quiet: 32, busy: 32, steps: 300, steady: true, atMost: false }, 'en').time).toBe('32 s (300 iterations, measured on this computer)')
+    expect(runExpectedWords({ quiet: 32, busy: 32, steps: null, steady: false, atMost: false }, 'ko').time).toBe('32초 (이 컴퓨터에서 전에 잰 값)')
+  })
+  it('a transient run that prints one step alone is timed by its closing table', () => {
+    const lines = ['mesh: 384 cells, 976 internal faces', '  units of work                          200', '  writes                                 1', '  wall clock, TIME LOOP ALONE            31.262 s   (no setup, no IO)', '  wall clock, INCLUDING setup + writes   32.449 s   (of which IO 0.010 s)']
+    const s = runSpeedOf({ program: 'ofgpu-buoyant', card: null, took: 32.7, tank: null, seen: null, lines, kind })!
+    expect([s.steps, s.step, s.rest]).toEqual([200, expect.closeTo(0.15631, 6), expect.closeTo(1.438, 6)])
+    expect(runSpeedOf({ program: 'ofgpu-plume', card: null, took: 11, tank: null, seen: null, lines: lines.map((l) => l.replace('units of work ', 'time steps    ')), kind })).toMatchObject({ steps: 200 })
+  })
+  it('the closing lines of the turbulence programs and of ofgpu-compressible', () => {
+    const of1 = (line: string) => runSpeedOf({ program: 'ofgpu-sa', card: null, took: 50, tank: null, seen: null, lines: ['mesh: 384 cells, 976 internal faces', line] })
+    expect(of1('40 iterations in 2.063e+00 s  ->  5.157e+01 ms/iteration  ->  7.446e-03 Mcell-iterations/s')).toMatchObject({ steps: 40, step: expect.closeTo(0.051575, 6) })
+    expect(of1('ofgpu-compressible: 176 steps in 40.04 s')).toMatchObject({ steps: 176, step: expect.closeTo(0.2275, 6) })
+  })
+  it('of a run that stops once it converges, also what it would take if it did where one like it did', () => {
+    const conv = own({ converged: 50 })
+    expect(of([conv], { steady: true, atMost: true })).toEqual({ quiet: 32, busy: 32, steps: 300, steady: true, atMost: true, early: { steps: 50, seconds: 7 } })
+    expect(of([conv], { steady: true, atMost: true, steps: 40 })).not.toHaveProperty('early')
+    expect(of([conv], { steady: true })).not.toHaveProperty('early')
+    const e = { quiet: 32, busy: 32, steps: 300, steady: true, atMost: true, early: { steps: 50, seconds: 7 } }
+    expect(runExpectedWords(e, 'ko').note).toContain('전에 비슷한 계산은 50번째에 수렴했고, 이번에도 그렇다면 약 7초입니다')
+    expect(runExpectedWords(e, 'en').note).toContain('an earlier run like it did at iteration 50, which would be about 7 s')
+    expect(runSpeedOf({ program: 'ofgpu-sa', card: null, took: 30, tank: null, seen: { steps: 50, seconds: 25 }, lines: ['mesh: 500 cells, 1 internal'], converged: 51 })).toMatchObject({ converged: 51 })
+  })
+  it('a run states the kind it was of, and its cells where its log has none', () => {
+    const run = { program: 'ofgpu-datacentre', card: null, took: 30, tank: null, seen: { steps: 50, seconds: 25 }, lines: ['room: 4320 cells'] }
+    expect(runSpeedOf({ ...run, kind, cells: 4320 })).toMatchObject({ kind, cells: 4320, step: 0.5 })
+    expect(runSpeedOf(run)).toBeNull()
   })
 })

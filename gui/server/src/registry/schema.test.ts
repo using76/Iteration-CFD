@@ -143,7 +143,7 @@ describe('case blocks (CHR-28)', () => {
     expect(blocks.combustion.required).toEqual([])
     expect(blocks.radiation.required).toEqual(['model'])
     expect(blocks.parcels.required).toEqual(['capacity', 'injectors'])
-    expect(blocks.radiation.keys).toEqual(['absorption', 'agglomerate', 'ambientTemperature', 'every', 'maxScatterIterations', 'model', 'open', 'quadrature', 'radiationRelaxation', 'radiositySweeps', 'scatter', 'scatterTol', 'viewFactorQuadrature', 'walls'])
+    expect(blocks.radiation.keys).toEqual(['absorption', 'agglomerate', 'ambientTemperature', 'directionsPerStep', 'every', 'maxScatterIterations', 'model', 'open', 'quadrature', 'radiationRelaxation', 'radiositySweeps', 'scatter', 'scatterTol', 'solver', 'viewFactorQuadrature', 'walls'])
     expect(blocks.species.keys).toEqual(['W', 'compositionBuoyancy', 'cp', 'inert', 'initial', 'names', 'patches', 'regions', 'sources', 'thermo', 'transport'])
     expect(blocks.chemistry.keys).toEqual(['atol', 'integrator', 'mechanism', 'rtol', 'splitting', 'thermo', 'transport'])
     const union: Record<string, string[]> = {}

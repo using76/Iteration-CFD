@@ -55,3 +55,19 @@ describe('GUI-13 2 to 4: the page', () => {
     expect(html).not.toContain('# ')
   })
 })
+
+describe('GUI-15: the time before the run', () => {
+  it('is told in both languages, with what it leaves open', async () => {
+    const { RunExpectedLine } = await import('../components/common/RunProgress')
+    const { useUiStore } = await import('../state/uiStore')
+    const of = (locale: 'ko' | 'en') => {
+      useUiStore.getInitialState().locale = locale
+      return renderToStaticMarkup(<RunExpectedLine expected={{ quiet: 32, busy: 62, steps: 300, steady: true, atMost: true }} />)
+    }
+    const was = useUiStore.getInitialState().locale
+    expect(of('ko')).toMatch(/예상 시간.*최대 32~62초 \(반복 300번까지, 이 컴퓨터에서 전에 잰 값\).*바쁘거나/)
+    expect(of('en')).toMatch(/Expected time.*at most 32~62 s \(up to 300 iterations, measured on this computer\).*busier/)
+    useUiStore.getInitialState().locale = was
+    expect(renderToStaticMarkup(<RunExpectedLine expected={null} />)).toBe('')
+  })
+})

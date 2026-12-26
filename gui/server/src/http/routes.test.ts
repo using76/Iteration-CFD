@@ -205,6 +205,8 @@ describe('api routes', () => {
     const started = await postJson(`${base}/api/runs`, { binary: 'ofgpu-k-epsilon', casePath: 'cases/plume.jsonc', args: [{ flag: '-iters', value: 10 }], positionals: [], label: 'x' })
     expect(started.status).toBe(200)
     expect(((await started.json()) as { label: string }).label).toBe('x')
+    expect(await (await postJson(`${base}/api/run-expected`, { binary: 'ofgpu-k-epsilon', casePath: 'cases/plume.jsonc', args: [] })).json()).toEqual({ expected: null })
+    expect(await (await postJson(`${base}/api/run-expected`, { binary: 'ofgpu-lowmach', casePath: '../outside.jsonc', args: [] })).json()).toEqual({ expected: null })
     const bad = await postJson(`${base}/api/runs`, { binary: 'ofgpu-bad', casePath: null, args: [], positionals: [], label: null })
     expect(bad.status).toBe(400)
     expect((await postJson(`${base}/api/runs`, { casePath: 1 })).status).toBe(400)

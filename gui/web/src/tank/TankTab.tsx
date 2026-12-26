@@ -3,7 +3,7 @@
 // The tank tab (GUI-02): set a tank up, run it fast or accurately, check one
 // against the other, and see what came out. The server reads and writes the case
 // file and the tables; the runs are the run manager's, as the assistant's are.
-import { newTankForm, TANK_BREAKING, tankStillPath, tankExample, tankExtent, type TankExampleId, type TankSaturated, type TankSeaReply, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MAP_BINARY, TANK_MG, tankCost, tankNeedsFast, type RunInfo, type RunSpeed, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
+import { argsAgain, newTankForm, TANK_BREAKING, tankStillPath, tankExample, tankExtent, type TankExampleId, type TankSaturated, type TankSeaReply, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MAP_BINARY, TANK_MG, tankCost, tankNeedsFast, type RunInfo, type RunSpeed, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { basename, useLocale, useT, type Translate } from '../app/hooks'
 import { tankRunLabel } from '../app/runName'
@@ -255,13 +255,13 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
     await api.tankStill({ path, label: tankRunLabel(TANK_BINARIES.fast, `${basename(path)} (${t('tank.still.run')})`, locale), sessionId }).then(() => setError(null), (err) => setError(t('tank.startFailed', { msg: message(err) })))
     setBusy(false)
   }
-  const start = async (action: TankAction) => {
+  const start = async (action: TankAction, args = form && tankRunArgs(action, form, frames, locale)) => {
     const r = await save()
-    if (!r || !form) return
+    if (!r || !args) return
     const at = typeof r === 'string' ? r : r.path
     let to: Section = action === 'verify' ? 'verify' : 'results'
     try {
-      await api.startRun({ binary: TANK_BINARIES[action], casePath: at, args: tankRunArgs(action, form, frames, locale), label: tankRunLabel(TANK_BINARIES[action], basename(at), locale), sessionId })
+      await api.startRun({ binary: TANK_BINARIES[action], casePath: at, args, label: tankRunLabel(TANK_BINARIES[action], basename(at), locale), sessionId })
       setSection(to)
     } catch (err) {
       to = 'setup'
@@ -269,6 +269,9 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
     }
     settle(r, to)
   }
+
+  /** That run once more with its own options; without its record, with the button's. */
+  const again = (action: TankAction, run: RunInfo | undefined) => void start(action, run && argsAgain(run.binary, run.argv))
 
   // What the program says of the ship in the form's sea, saved or not.
   const seaKey = active && form?.motion?.sea ? JSON.stringify([form.motion.sea, form.motion.pivot, form.endTime, tankExtent(form), form.flat]) : null
@@ -291,6 +294,8 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
   const byName = form !== null && tankNamedBar(form)
   // A new tank asks nothing of the server until it is saved: the run itself then says what is not built.
   const [hasFast, hasAccurate] = [reply?.fast ?? true, reply?.accurate ?? true]
+  // A changed form is another tank than the one that ran.
+  const noAgain = dirty || wrong || !hasFast
   const button = (action: TankAction, icon: 'zap' | 'validate' | 'play', label: string, hint: string, blocked: string | null) => (
     <button className={`btn${action === 'fast' ? ' btn-primary' : ''}`} disabled={busy || wrong || ask !== null || !form || blocked !== null || seaBad !== null || going.length > 0} title={blocked ?? seaBad ?? hint} onClick={() => void start(action)} data-testid={`tank-run-${action}`}>
       <Icon name={icon} size={13} /> {label}
@@ -334,10 +339,10 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
                 </select>
               </label>
             </div>
-            {results ? <TankResultsView data={results} other={other} t={t} going={going.length > 0 || busy} onStill={() => void startStill()} onOpenFile={(p) => useUiStore.getState().openFile(p)} onView={(s) => showTank(s, t)} /> : <p className="tank-empty">{t('tank.none')}</p>}
+            {results ? <TankResultsView data={results} other={other} t={t} going={going.length > 0 || busy} onStill={() => void startStill()} onAgain={noAgain ? undefined : (r) => again('fast', runs.find((q) => q.id === r.runId))} onOpenFile={(p) => useUiStore.getState().openFile(p)} onView={(s) => showTank(s, t)} /> : <p className="tank-empty">{t('tank.none')}</p>}
           </>
         ) : section === 'verify' ? (
-          results ? <TankVerifyView data={results} t={t} going={going.some((r) => r.binary === TANK_BINARIES.verify)} onOpenFile={(p) => useUiStore.getState().openFile(p)} /> : <p className="tank-empty">{t('tank.noVerify')}</p>
+          results ? <TankVerifyView data={results} t={t} going={going.some((r) => r.binary === TANK_BINARIES.verify)} busy={going.length > 0 || busy} onAgain={noAgain ? undefined : () => again('verify', runs.find((q) => q.binary === TANK_BINARIES.verify))} onOpenFile={(p) => useUiStore.getState().openFile(p)} /> : <p className="tank-empty">{t('tank.noVerify')}</p>
         ) : section === 'map' && form ? (
           <TankMapPane path={path} form={form} dirty={dirty} run={map} going={going.length > 0} active={active} load={cardBusy} speeds={speeds} blocked={wrong ? t('tank.map.wrongForm') : seaBad !== null ? seaBad : ask !== null || !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : null} t={t} onStart={startMap} onOpenTank={(p) => useUiStore.getState().openTankTab(p)} onOpenFile={(p) => useUiStore.getState().openFile(p)} onError={(err) => setError(message(err))} />
         ) : form ? (

@@ -3,7 +3,7 @@
 // Many conditions of one tank at once (GUI-09): the ranges, how many runs they are and how long, and what came out as a
 // map of two values. The run belongs to the server: it goes on when this page is closed.
 import {
-  TANK_BREAKING, TANK_MOVES, tankMapMove, tankMapToOwn, tankAccurateBar, TANK_MAP_BINARY, TANK_MAP_CHECKED, tankMapArgs, tankMapAxes, tankMapFault, tankMapFigures, tankMapFigureWords, tankMapGrid, tankMapName, tankMapOver, tankMapRanges, tankMapRuns, tankMapSnapped, tankMapTime,
+  TANK_BREAKING, TANK_MOVES, tankMapMove, tankMapToOwn, tankAccurateBar, TANK_MAP_BINARY, TANK_MAP_CHECKED, tankMapArgs, tankMapAxes, tankMapFault, tankMapFigures, tankMapFigureWords, tankMapGrid, tankMapName, TANK_MOSTLY_BROKEN, tankMapOver, tankMapRanges, tankMapRuns, tankMapSnapped, tankMapTime,
   tankMapUnit, tankMapValue, tankMapValues, tankMapWarning, tankMapWays, tankNeedsFast, tankTime, tankTimeRange, type RunSpeed, tankMapPeriods, tankMapShort, tankMapShortSea, tankMapSpread, tankOfMapRow, tankExtent, type RunInfo, type TankForm, type TankMapAsked, type TankMapCheck, type TankMapFigure, type TankMapRange, type TankMapReply, type TankMapRow, type TankMapVerify,
 } from '@cfd/shared'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -12,6 +12,7 @@ import type { Translate } from '../app/hooks'
 import { Markdown } from '../assistant/Markdown'
 import { Icon } from '../components/common/Icon'
 import { Card, Choice, Num, Pick, Row, shown } from './fields'
+import { GentleCard, OlderCard } from './TankResultsView'
 import { loadText, localeOf } from './TankFormView'
 import { SeaSaid } from './TankSea'
 import { latest } from './tankFluids'
@@ -184,7 +185,7 @@ function Detail({ row, axes, tank, stale, busy, t, onOpen }: { row: TankMapRow; 
         </>
       )}
       <dl className="tank-facts">
-        {tankMapFigures({ axes, rows: [row] }).map((k) => {
+        {tankMapFigures({ rows: [row] }).map((k) => {
           const w = tankMapFigureWords(k, locale)
           return [<dt key={k}>{w.name}</dt>, <dd key={`${k}v`}>{shown(row.figures[k]!)} {w.unit}</dd>]
         })}
@@ -211,7 +212,10 @@ function Detail({ row, axes, tank, stale, busy, t, onOpen }: { row: TankMapRow; 
   )
 }
 
-export function TankMapView({ data, form = null, busy, t, onOpen, onOpenFile }: { data: TankMapReply; form?: TankForm | null; busy: boolean; t: Translate; onOpen(row: TankMapRow): void; onOpenFile(path: string): void }) {
+/** Its pressure at the end needs the words of a shut tank that is shaken gently. */
+const gentle = (r: TankMapRow) => r.figures.pressureEnd !== undefined && (r.figures.brokenShare ?? 0) < TANK_MOSTLY_BROKEN
+
+export function TankMapView({ data, form = null, busy, t, onOpen, onOpenFile, onAgain }: { data: TankMapReply; form?: TankForm | null; busy: boolean; t: Translate; onOpen(row: TankMapRow): void; onOpenFile(path: string): void; onAgain?(): void }) {
   const locale = localeOf(t)
   const table = data.table
   const axes = useMemo(() => tankMapAxes(table, data.asked?.over ?? []), [table, data.asked])
@@ -242,6 +246,7 @@ export function TankMapView({ data, form = null, busy, t, onOpen, onOpenFile }: 
   return (
     <div data-testid="tank-map">
       {data.stale ? <div className="notice-card warning">{t('tank.map.stale')}</div> : null}
+      <OlderCard made={data.made} t={t} busy={busy} onAgain={data.asked ? onAgain : undefined} />
       <p data-testid="tank-map-summary">
         {t('tank.map.done', { n: String(table.rows.length), of: String(Math.max(data.wanted, table.rows.length)) })}
         {untrusted ? ` ${t('tank.map.untrustedCount', { n: String(untrusted) })}` : ''}
@@ -270,6 +275,7 @@ export function TankMapView({ data, form = null, busy, t, onOpen, onOpenFile }: 
             </figcaption>
             {key === 'timesStill' ? <div className="notice-card warning" data-testid="tank-map-still-note"><span className="grow">{t('tank.map.stillNote')}</span></div> : null}
             {key === 'borPerDay' ? <div className="notice-card warning" data-testid="tank-map-bor-note"><span className="grow">{t('tank.map.bor', { time: shown(table.rows[0]?.figures.time ?? 0) })}</span></div> : null}
+            {key === 'pressureEnd' && table.rows.some(gentle) ? <GentleCard t={t} /> : null}
             {key === 'largestForce' || key === 'largestMoment' ? <div className="notice-card warning" data-testid="tank-map-peak-note"><span className="grow">{t('tank.map.peak')}</span></div> : null}
             <div className="tank-map-scroll">
               <table className="tank-map-grid">
@@ -342,6 +348,7 @@ export function TankMapView({ data, form = null, busy, t, onOpen, onOpenFile }: 
           ))}
         </p>
       ) : null}
+      {row !== null && key !== 'pressureEnd' && gentle(table.rows[row]) ? <GentleCard t={t} /> : null}
       {row !== null ? <Detail row={table.rows[row]} axes={table.axes} tank={form && !data.stale ? tankOfMapRow(form, table.axes, table.rows[row].values, data.asked ?? undefined) : null} stale={data.stale} busy={busy} t={t} onOpen={onOpen} /> : null}
       {data.report ? (
         <details data-testid="tank-map-report">
@@ -458,7 +465,7 @@ export function TankMapPane({ path, form, dirty, run, going, active, load, speed
         </div>
       ) : null}
       <TankMapSetup form={form} ranges={now} verify={how} check={check} asking={asking} dirty={dirty} load={going ? null : load} speeds={speeds} disabled={blocked ?? (busy || going ? t('tank.running') : null)} t={t} onRanges={setRanges} onVerify={setVerify} onStart={() => over && void start(over, how)} />
-      {data ? <TankMapView key={data.asked?.over.join() ?? ''} data={data} form={dirty ? null : form} busy={busy} t={t} onOpen={(r) => void open(r)} onOpenFile={onOpenFile} /> : null}
+      {data ? <TankMapView key={data.asked?.over.join() ?? ''} data={data} form={dirty ? null : form} busy={busy} t={t} onOpen={(r) => void open(r)} onOpenFile={onOpenFile} onAgain={going || dirty || blocked !== null || !asked ? undefined : () => void start(asked.over, asked.verify, asked)} /> : null}
     </div>
   )
 }

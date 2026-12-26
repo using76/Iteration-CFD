@@ -12,7 +12,7 @@ import path from 'node:path'
 import {
   barOf, tankHitTime, tankSureTime, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankColumnPlaces, tankExtent, tankForceBalance, tankPeriods, tankPlaceHasHeight, tankPointOn, tankWallPlaces, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
   paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, withTankSea, WALL_U_START, withBoilingDefault, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankStill, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankHistory, type TankHitRule, type TankImpact, type TankWallPlace, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
-  NEAR_BREAKING, tankBegunComment, tankBegunFrom, type TankExampleId, TANK_EXAMPLE_IDS, TANK_EXAMPLE_IS, tankExample, TANK_MG, tankTakesMg, withTankPreconditioner, withTankPressure,
+  NEAR_BREAKING, tankBegunComment, tankBegunFrom, TANK_GENTLE_PRESSURE, tankGentlyShaken, tankMade, tankNumerics, TANK_OLDER, type TankExampleId, TANK_EXAMPLE_IDS, TANK_EXAMPLE_IS, tankExample, TANK_MG, tankTakesMg, withTankPreconditioner, withTankPressure,
 } from '@cfd/shared'
 import { applyEdits, modify } from 'jsonc-parser'
 import { z } from 'zod'
@@ -28,6 +28,7 @@ import { resolveTool } from './paths.js'
 import { chosenShip } from './tankSea.js'
 import { startTankStill, tankStill } from './tankStill.js'
 import { caseFluid, tankFluidAt, tankFluidRanges, withFluidLine } from './tankFluid.js'
+import { numericsOf, presentNumerics } from './tankProgram.js'
 
 const FORMATTING = { insertSpaces: true, tabSize: 2, eol: '\n' }
 /** Rows of a table that go to a plot. */
@@ -46,7 +47,7 @@ function built(ctx: ToolContext): { fast: boolean; accurate: boolean } {
   return { fast: findBinary(ctx.config, 'ofgpu-ultrafast', 'single') !== null, accurate: findBinary(ctx.config, 'ofgpu-vof') !== null }
 }
 
-const fastProgram = (ctx: ToolContext) => findBinary(ctx.config, 'ofgpu-ultrafast', 'single')
+export const fastProgram = (ctx: ToolContext) => findBinary(ctx.config, 'ofgpu-ultrafast', 'single')
 const NO_TABLE: TankWords = {
   en: 'the case names its fluid (vof.fluid); its numbers come from ofgpu-ultrafast, which is not built on this machine, or is older than its command "fluid"',
   ko: '이 케이스는 유체를 이름으로 적었습니다(vof.fluid). 그 값은 ofgpu-ultrafast가 알려 주는데, 이 컴퓨터에 그 프로그램이 없거나 이 기능이 없는 옛 판입니다',
@@ -188,7 +189,7 @@ async function historyOf(file: string): Promise<TankHistory | null> {
   return table
 }
 
-async function result(kind: TankResultKind, dir: string, ctx: ToolContext, opts: { endTime: number | null; rho: number | null; caseTime: number; run: RunInfo | null; period: number | null; short: number | null; sure: number | null; places: ReturnType<typeof tankColumnPlaces> }): Promise<TankResult | null> {
+async function result(kind: TankResultKind, dir: string, ctx: ToolContext, opts: { endTime: number | null; rho: number | null; caseTime: number; run: RunInfo | null; now: number | null; period: number | null; short: number | null; sure: number | null; places: ReturnType<typeof tankColumnPlaces> }): Promise<TankResult | null> {
   const file = path.join(ctx.workspaceRoot, dir, 'tankHistory.csv')
   const whole = await historyOf(file)
   if (!whole?.rows.length) return null
@@ -209,7 +210,7 @@ async function result(kind: TankResultKind, dir: string, ctx: ToolContext, opts:
     kind, dir, source: `${dir}/tankHistory.csv`, history: thinTankHistory(whole, TANK_PLOT_ROWS), reached, endTime,
     state: live ? 'running' : endTime !== null && reached < endTime * (1 - 1e-6) ? 'stopped' : 'whole',
     runId: run?.id ?? null, stale: opts.caseTime > (run ? Date.parse(run.startedAt) : (await fsp.stat(file)).mtimeMs), said: words.said,
-    broke, nearBreaking: broke === false && ratio >= 0 && whole.rows.some((v) => (v[ratio] ?? 0) > NEAR), liquidMass, ...(await loadsOf(dir, ctx, { whole, breaking, live, since: run ? Date.parse(run.startedAt) : null, log, period: opts.period, short: opts.short, sure: opts.sure, places: opts.places })), walls: tankWallHeat(whole), boilOff: tankBoilOff({ history: whole, reached, liquidMass, broke }),
+    made: kind === 'fast' ? tankMade(await numericsOf(path.dirname(file), run ? Date.parse(run.beganAt ?? run.startedAt) : null), opts.now) : null, broke, nearBreaking: broke === false && ratio >= 0 && whole.rows.some((v) => (v[ratio] ?? 0) > NEAR), gentle: kind === 'fast' && tankGentlyShaken(whole), liquidMass, ...(await loadsOf(dir, ctx, { whole, breaking, live, since: run ? Date.parse(run.startedAt) : null, log, period: opts.period, short: opts.short, sure: opts.sure, places: opts.places })), walls: tankWallHeat(whole), boilOff: tankBoilOff({ history: whole, reached, liquidMass, broke }),
     viewer: names.some((n) => n.endsWith('.pvd')) ? `${dir}/${names.find((n) => n.endsWith('.pvd'))}` : names.some((n) => /^\d/.test(n)) ? dir : null,
   }
 }
@@ -271,7 +272,8 @@ export async function tankResults(input: string, ctx: ToolContext): Promise<Tool
   const stem = r.path.rel.replace(/\.jsonc$/i, '')
   const periods = read.ok ? tankPeriods(read.form) : { along: null, across: null }
   const loads = { period: Math.max(periods.along ?? 0, periods.across ?? 0) || null, short: read.ok ? tankHitTime(read.form) : null, sure: read.ok ? null : tankSureTime(json), places: tankColumnPlaces(json, read.ok ? read.frame.axes : [0, 1, 2]) }
-  const own = async (kind: TankResultKind, dir: string) => result(kind, dir, ctx, { endTime, rho, caseTime, run: runOf(dir, ctx), ...loads })
+  const now = await presentNumerics(fastProgram(ctx))
+  const own = async (kind: TankResultKind, dir: string) => result(kind, dir, ctx, { endTime, rho, caseTime, run: runOf(dir, ctx), now, ...loads })
   const results = (await Promise.all([own('fast', `${stem}_ultrafast`), own('accurate', await accurateOutput(ctx.workspaceRoot, r.path.rel))])).filter((x) => x !== null)
 
   const dir = `${stem}_verify`
@@ -280,11 +282,11 @@ export async function tankResults(input: string, ctx: ToolContext): Promise<Tool
   let verify: TankVerify | null = null
   if (markdown !== null) {
     const run = runOf(dir, ctx)
-    const at = { endTime: null, rho, caseTime, run: null, ...loads }
+    const at = { endTime: null, rho, caseTime, run: null, now, ...loads }
     // An earlier comparison of the other kind may have left its folder: the report names its own two tables.
     const second = markdown.includes('fine/tankHistory.csv') ? result('fast', `${dir}/fine`, ctx, at) : result('accurate', `${dir}/accurate/case_jsonc`, ctx, at)
     const runs = (await Promise.all([result('fast', `${dir}/fast`, ctx, at), second])).filter((x) => x !== null)
-    verify = { dir, source, markdown, verdict: markdown.split('\n').find((l) => /^\*\*(결론|Outcome)/.test(l)) ?? '', stale: caseTime > (run ? Date.parse(run.startedAt) : (await fsp.stat(path.join(ctx.workspaceRoot, source))).mtimeMs), runs }
+    verify = { dir, source, markdown, verdict: markdown.split('\n').find((l) => /^\*\*(결론|Outcome)/.test(l)) ?? '', stale: caseTime > (run ? Date.parse(run.startedAt) : (await fsp.stat(path.join(ctx.workspaceRoot, source))).mtimeMs), made: tankMade(tankNumerics(markdown), now), runs }
   }
   const still = await tankStill({ rel: r.path.rel, json, form: read.ok ? read.form : null, caseTime, fast: results.find((x) => x.kind === 'fast') ?? null }, ctx)
   return okResult({ path: r.path.rel, axes: read.ok ? read.frame.axes : [0, 1, 2], flat: read.ok && read.frame.flat, liquid, shaped: typeof json?.vof?.tank === 'object' && json.vof.tank !== null, plates: platesOf(json?.vof?.tank?.baffles), results, verify, still } satisfies TankResultsReply)
@@ -527,6 +529,8 @@ const NO_PROGRAM = 'the table is in ofgpu-ultrafast, which is not built on this 
 
 const BOILING_CAUTION = 'boiledAtWalls_kg is a part of evaporatedMass_kg; the heat of boiling may be wrong by a factor of two or three. In a closed tank whose pressure rises, the boiled mass and the pressure depend on the cells: compare with ofgpu-ultrafast-verify and -fine before a figure is used'
 
+const EARLIER = `${TANK_OLDER.en} Say so beside its figures and offer to run it again`
+
 /** What a table says, for a reader without a plot: every number is a cell of the table or one step of arithmetic from two of them. */
 function digest(r: TankResult): Record<string, unknown> {
   const col = (name: string) => {
@@ -541,9 +545,10 @@ function digest(r: TankResult): Record<string, unknown> {
   const bar = span('p0')
   const { boilOff, walls } = r
   return {
-    program: r.kind === 'fast' ? 'ofgpu-ultrafast' : 'ofgpu-vof', source: r.source, state: r.state, reachedTime_s: r.reached, endTime_s: r.endTime, rows: r.history.total, caseChangedSince: r.stale,
+    program: r.kind === 'fast' ? 'ofgpu-ultrafast' : 'ofgpu-vof', source: r.source, state: r.state, reachedTime_s: r.reached, endTime_s: r.endTime, rows: r.history.total, caseChangedSince: r.stale, ...(r.made?.older ? { earlierProgram: EARLIER } : {}),
     centroid_m: { cx: span('cx'), cy: span('cy'), cz: span('cz') }, interfaceArea_m2: span('interfaceArea'),
     evaporatedMass_kg: mass, meanEvaporation_kg_per_h: mass !== null && r.reached > 0 ? Number(((mass / r.reached) * 3600).toPrecision(6)) : null,
+    ...(r.gentle ? { gasPressureCaution: TANK_GENTLE_PRESSURE.en } : {}),
     ...(bar ? {
       gasPressure_bar: Object.fromEntries(Object.entries(bar).map(([k, v]) => [k, barOf(v!)])), saturation_K: span('TSat'), gasTemperature_K: span('gasTemperature'), liquidTemperature_K: span('liquidTemperature'),
       ventedMass_kg: col('ventedMass')?.at(-1) ?? null, ventRate_kg_per_s: span('ventRate'),
@@ -619,7 +624,7 @@ export const tankStillTool: ToolDef<typeof ReadSchema> = {
 export const tankResultsTool: ToolDef<typeof ReadSchema> = {
   name: 'tank_results',
   description:
-    "What the runs of a sloshing tank gave: for the fast and the accurate program the path of the liquid's centre of mass, the surface area, the evaporated mass and its mean rate, in a closed tank the gas pressure, saturation, temperatures and the vented mass, the boil-off a day with its caveat, where walls pass heat that heat, their temperature and what of it came from outside, what boiled at them, how many times more it evaporated than the same tank standing still, the largest force and moment on the tank with their times and whether the forces add up, the pressure at the points of the case with the words that must go with a wave's hit, whether the run came to its end, whether the surface broke, and the program's own remarks; and the verdict and text of verify.md when the two were compared. Each number names its file. Explain with these numbers and pass on programSaid, state, caseChangedSince and the caution.",
+    "What the runs of a sloshing tank gave: for the fast and the accurate program the path of the liquid's centre of mass, the surface area, the evaporated mass and its mean rate, in a closed tank the gas pressure, saturation, temperatures and the vented mass, the boil-off a day with its caveat, where walls pass heat that heat, their temperature and what of it came from outside, what boiled at them, how many times more it evaporated than the same tank standing still, the largest force and moment on the tank with their times and whether the forces add up, the pressure at the points of the case with the words that must go with a wave's hit, whether the run came to its end, whether the surface broke, whether an earlier version of the program made it (earlierProgram), and the program's own remarks; and the verdict and text of verify.md when the two were compared. Each number names its file. Explain with these numbers and pass on programSaid, state, caseChangedSince and the caution.",
   schema: ReadSchema,
   async run(input, ctx) {
     const r = await tankResults(input.path, ctx)
@@ -630,7 +635,7 @@ export const tankResultsTool: ToolDef<typeof ReadSchema> = {
     return okResult({
       path: d.path, runs: d.results.map(digest),
       ...(d.still ? { besideStandingStill: stillWords(d.still) } : {}),
-      verify: d.verify && { source: d.verify.source, verdict: d.verify.verdict, caseChangedSince: d.verify.stale, report: d.verify.markdown.slice(0, 12_000) },
+      verify: d.verify && { source: d.verify.source, verdict: d.verify.verdict, caseChangedSince: d.verify.stale, ...(d.verify.made.older ? { earlierProgram: EARLIER } : {}), report: d.verify.markdown.slice(0, 12_000) },
       caution: `${WARN_BOR}.${broke ? ' The surface broke in a run marked surfaceBroke: its evaporation depends on the cells and the time step, is good to a factor of two at best and may be ten times too low where the surface breaks weakly, in either program.' : ''}`,
     })
   },

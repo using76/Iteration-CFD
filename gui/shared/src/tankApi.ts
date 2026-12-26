@@ -6,6 +6,7 @@ import type { TankForm, TankHistory, TankNote } from './tank'
 import type { TankBoilOff } from './tankGas'
 import type { TankWallHeat } from './tankWalls'
 import type { TankLoads, TankPressures } from './tankLoads'
+import type { TankMade } from './tankProgram'
 import type { TankBegun } from './tankExamples'
 import type { TankStill } from './tankStill'
 import type { TankFluidRange, TankSaturated, TankWords } from './tankFluid'
@@ -65,12 +66,16 @@ export interface TankResult {
   runId: string | null
   /** The case was saved after this run began. */
   stale: boolean
+  /** The version of ofgpu-ultrafast that made it; null for ofgpu-vof. */
+  made: TankMade | null
   /** Lines of the run's own log that go with its numbers. */
   said: string[]
   /** Whether the surface broke; null when the program does not say. */
   broke: boolean | null
   /** It did not, but lost more than half of what a wave that holds may lose (`breakingRatio`); of files without that column false. */
   nearBreaking: boolean
+  /** A shut tank whose surface was whole for most of the time: its pressure needs TANK_GENTLE_PRESSURE beside it. */
+  gentle: boolean
   /** Liquid at the start by the table's volume and the case's density, kg; null when the case states none. */
   liquidMass: number | null
   /** The liquid lost as a rate a day, with the words that must stand beside it; null when none was, or it cannot be said. */
@@ -91,6 +96,8 @@ export interface TankVerify {
   /** The report's own line with the verdict. */
   verdict: string
   stale: boolean
+  /** The version of ofgpu-ultrafast that was checked. */
+  made: TankMade
   /** The two runs that were compared. */
   runs: TankResult[]
 }

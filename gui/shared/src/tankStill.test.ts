@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest'
 import { newTankCase, newTankForm, parseTankMap, tankMapFault, tankMapFigures, tankOwnFlags, tankRatio, tankStandsStill, tankStillKey, tankStillPath, tankTimesStill, withTimesStill, type TankStillPair } from './index'
 
-const pair = (moved: number, still: number, c: Partial<TankStillPair> = {}) => tankTimesStill({ moved, still, broke: false, time: 60, liquidMass: 61_920, ...c })
+const pair = (moved: number, still: number, c: Partial<TankStillPair> = {}) => tankTimesStill({ moved, still, broke: false, time: 60, liquidMass: 61_920, numerics: 13, ...c })
 const read = (text: string) => JSON.parse(text.replace(/^\s*\/\/.*$/gm, ''))
 
 describe('how many times more than standing still', () => {
@@ -78,7 +78,7 @@ describe('the same tank', () => {
 })
 
 describe('the map’s figure', () => {
-  const table = (head: string, rows: string[]) => parseTankMap([head, ...rows].join('\n'))!
+  const table = (head: string, rows: string[]) => parseTankMap([`${head},program`, ...rows.map((r) => `${r},ofgpu-ultrafast 0.1.0 numerics 13`)].join('\n'))!
   it('each condition over the one of the same fill with an amplitude of 0', () => {
     const t = table('run,fill,roll.period,roll.amplitude,trust,warnings,evaporatedMass,time,error', ['0,0.5,8,0,yes,,2,60,', '1,0.5,8,5,yes,,2.1,60,', '2,0.5,3,5,no,surfaceBroke,44,60,', '3,0.7,8,0,yes,,1,60,', '4,0.7,8,5,yes,,3,60,', '5,0.9,8,5,yes,,3,60,'])
     const r = withTimesStill(t, ['roll'])

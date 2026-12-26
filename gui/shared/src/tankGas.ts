@@ -3,6 +3,7 @@
 // The gas of a tank (GUI-05): a tank closed at a pressure of its own with a vent, warm liquid and gas that rise, and
 // the boil-off a day with the words that must stand beside it. The refusals are ofgpu-ultrafast's (`read_gas`,
 // ultrafast-mode/src/case.rs); it alone reads these keys.
+import type { TankHistory } from './tank'
 import type { TankWords } from './tankFluid'
 import { isNum, isObj, kindWords as kind, obj, UNKNOWN_KEY as UNKNOWN, type Json } from './tankJson'
 
@@ -83,6 +84,29 @@ export function tankGasFaults(json: unknown, fluid: { name: string; pressure: nu
   if (set !== null && start !== null && set < start) add('/vof/gasSpace/vent/setPressure', `${set} Pa; the tank starts above it, at ${start} Pa`)
   else if (set !== null && end && set > end.pa) add('/vof/gasSpace/vent/setPressure', `${set} Pa; the tables of the gas end at ${end.pa.toFixed(0)} Pa, ${end.why}`)
   return out
+}
+
+// ---------------------------------------------------------------------------
+// The pressure of a shut tank that is shaken
+// ---------------------------------------------------------------------------
+
+/** What two kinds of NASA's tests of a hydrogen tank say of the pressure (ultrafast-mode/THEORY.md 9.9; docs/17 C455). This is the one place of it: when the program lets a whole surface mix the layer under it, it goes. */
+export const TANK_GENTLE_PRESSURE: TankWords = {
+  ko: '밀폐 탱크를 살살 흔들어 수면이 부서지지 않을 때는 압력이 실제보다 적게 떨어지게 계산되므로 예측으로 쓰지 마세요. NASA의 액체수소 시험(869번)에서 올린 압력의 29 %가 도로 빠졌는데 이 프로그램은 8 %만 빠졌고, 세게 흔든 시험에서는 거꾸로 대부분 8~15 %포인트 더 빠졌습니다.',
+  en: 'In a shut tank that is shaken too gently to break its surface the computed pressure falls too little, so do not use it as a prediction: in NASA test 869 with liquid hydrogen 29 % of the pressure put in was lost again and this program lost 8 %, while in the tests shaken hard it mostly lost 8 to 15 points too much.',
+}
+/** Below this share of the time with a broken surface the words above stand beside the pressure. */
+export const TANK_MOSTLY_BROKEN = 0.5
+
+/** Whether a run is of such a tank: shut, moved, and its surface whole for most of the time. */
+export function tankGentlyShaken(h: TankHistory): boolean {
+  const at = (name: string) => h.columns.indexOf(name)
+  const [t, loss] = [at('t'), at('breakingLoss')]
+  const end = h.rows.at(-1)?.[t] ?? 0
+  const moves = ['tx', 'ty', 'tz', 'rx', 'ry', 'rz'].map(at).filter((i) => i >= 0)
+  if (at('p0') < 0 || !(end > 0) || !h.rows.some((r) => moves.some((i) => r[i]))) return false
+  const broken = h.rows.reduce((s, r, i) => s + (i > 0 && (r[loss] ?? 0) > 0 ? (r[t] ?? 0) - (h.rows[i - 1][t] ?? 0) : 0), 0)
+  return broken < TANK_MOSTLY_BROKEN * end
 }
 
 // ---------------------------------------------------------------------------

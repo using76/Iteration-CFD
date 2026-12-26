@@ -5,6 +5,7 @@
 // that comes back, and two of its values as a grid. Pure: no files and no clock.
 import type { Locale } from './i18n'
 import type { TankCheck } from './tankApi'
+import { tankNumerics, type TankMade } from './tankProgram'
 import { TANK_MAX_LOAD, tankMapRowTime } from './tankSpeed'
 import { speedsLike, type RunSpeed } from './runSpeeds'
 import { TANK_SEA_PEAKS, tankSeaSaid, type TankSeaSaid } from './tankSea'
@@ -257,6 +258,8 @@ export interface TankMapRow {
 export interface TankMapTable {
   axes: string[]
   rows: TankMapRow[]
+  /** The numerics of the program that solved it, the least of its rows; null where a row does not say. */
+  numerics: number | null
 }
 
 function csvWords(line: string): string[] {
@@ -281,8 +284,10 @@ export function parseTankMap(text: string): TankMapTable | null {
   const names = head ? csvWords(head) : []
   const first = names.indexOf('trust')
   if (names[0] !== 'run' || first < 2) return null
-  const WORDS = new Set(['trust', 'warnings', 'error', 'checkedBy', 'verdict'])
-  const rows = lines.map(csvWords).filter((w) => w.length === names.length).map((w): TankMapRow => {
+  const WORDS = new Set(['trust', 'warnings', 'error', 'checkedBy', 'verdict', 'sameRunAs', 'program'])
+  const whole = lines.map(csvWords).filter((w) => w.length === names.length)
+  const made = whole.map((w) => tankNumerics(w[names.indexOf('program')]))
+  const rows = whole.map((w): TankMapRow => {
     const word = (name: string) => w[names.indexOf(name)] ?? ''
     const figures: TankMapRow['figures'] = {}
     names.forEach((n, i) => {
@@ -293,13 +298,13 @@ export function parseTankMap(text: string): TankMapTable | null {
       warnings: word('warnings').split(';').filter(Boolean), figures, error: word('error'), checkedBy: word('checkedBy'), verdict: word('verdict'),
     }
   })
-  return { axes: names.slice(1, first), rows }
+  return { axes: names.slice(1, first), rows, numerics: made.length && !made.includes(null) ? Math.min(...made.map(Number)) : null }
 }
 
 /** The figures a map can be coloured by, in the order map.md looks for what it is about. */
 export const TANK_MAP_FIGURES = ['borPerDay', 'evaporatedMass', 'timesStill', 'largestForce', 'largestAreaRatio', 'peakRate', 'largestMoment', 'pressureEnd', 'ventedMass', 'brokenShare'] as const
 export type TankMapFigure = (typeof TANK_MAP_FIGURES)[number]
-export const tankMapFigures = (t: TankMapTable): TankMapFigure[] => TANK_MAP_FIGURES.filter((k) => t.rows.some((r) => r.figures[k] !== undefined))
+export const tankMapFigures = (t: Pick<TankMapTable, 'rows'>): TankMapFigure[] => TANK_MAP_FIGURES.filter((k) => t.rows.some((r) => r.figures[k] !== undefined))
 
 export interface TankMapCell {
   /** Its place in the table's rows; null where nothing with these values has the figure. */
@@ -521,6 +526,8 @@ export interface TankMapReply {
   progress: TankMapProgress | null
   /** The case was changed after this map began. */
   stale: boolean
+  /** The version of ofgpu-ultrafast that made the table; null without one. */
+  made: TankMade | null
   /** Why it stopped, in the program's words. */
   error: string | null
 }

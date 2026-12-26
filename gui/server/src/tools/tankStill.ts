@@ -12,6 +12,7 @@ import { errorMessage, fail, okResult, type ToolContext, type ToolResult } from 
 import { resolveTool } from './paths.js'
 import { tankMap } from './tankMap.js'
 import { applyTankEdits, readCase } from './tank.js'
+import { numericsOf } from './tankProgram.js'
 
 const FAST = 'ofgpu-ultrafast'
 /** Cases of a folder that are looked at for one that stands still. */
@@ -39,7 +40,7 @@ async function stillCase(abs: string): Promise<{ key: string | null; endTime: nu
 }
 
 /** The mass a still case evaporated by its end; null when its run is not whole or is of another state of its file. */
-async function stillMass(rel: string, at: number, endTime: number | null, ctx: ToolContext): Promise<{ mass: number; source: string; when: number; flags: string } | null> {
+async function stillMass(rel: string, at: number, endTime: number | null, ctx: ToolContext): Promise<{ mass: number; source: string; when: number; flags: string; numerics: number | null } | null> {
   const dir = resultsOf(rel)
   const source = `${dir}/tankHistory.csv`
   const s = await fsp.stat(path.join(ctx.workspaceRoot, source)).catch(() => null)
@@ -50,7 +51,7 @@ async function stillMass(rel: string, at: number, endTime: number | null, ctx: T
   const h = parseTankHistory(await fsp.readFile(path.join(ctx.workspaceRoot, source), 'utf8'))
   const mass = h.rows.at(-1)?.[h.columns.indexOf('evaporatedMass')]
   const end = run?.endTime ?? endTime
-  return mass == null || (h.rows.at(-1)![0] ?? 0) < end * (1 - 1e-6) ? null : { mass, source, when, flags: flagsOf(run) }
+  return mass == null || (h.rows.at(-1)![0] ?? 0) < end * (1 - 1e-6) ? null : { mass, source, when, flags: flagsOf(run), numerics: await numericsOf(path.join(ctx.workspaceRoot, dir), run ? when : null) }
 }
 
 /** The program was built again between the two: another build may give another mass for the same case. */
@@ -61,7 +62,7 @@ async function builtBetween(a: number, b: number, ctx: ToolContext): Promise<boo
 }
 
 /** A row of the case's own map that is this very tank without its motion. */
-async function ofMap(rel: string, form: TankForm, ctx: ToolContext): Promise<{ mass: number; source: string; when: number } | null> {
+async function ofMap(rel: string, form: TankForm, ctx: ToolContext): Promise<{ mass: number; source: string; when: number; numerics: number | null } | null> {
   const moves = form.motion && !form.motion.table && !form.motion.sea ? TANK_MOVES.filter((m) => form.motion!.moves[m].length) : []
   if (!moves.length) return null
   const r = await tankMap(rel, ctx)
@@ -72,7 +73,7 @@ async function ofMap(rel: string, form: TankForm, ctx: ToolContext): Promise<{ m
   const fill = form.level === null ? null : tankVolume(form, form.level) / tankVolume(form, tankExtent(form)[2])
   if (!moves.every((m) => axes.includes(`${m}.amplitude`)) || axes.some((a) => a !== 'fill' && !/\.(amplitude|period)$/.test(a))) return null
   const row = rows.find((q) => q.figures.evaporatedMass !== undefined && axes.every((a, i) => a.endsWith('.period') || (a === 'fill' ? fill !== null && Math.abs(q.values[i] - fill) < 1e-6 : q.values[i] === 0)))
-  return row ? { mass: row.figures.evaporatedMass!, source: d.source, when: Date.parse(run.startedAt) } : null
+  return row ? { mass: row.figures.evaporatedMass!, source: d.source, when: Date.parse(run.startedAt), numerics: d.table.numerics } : null
 }
 
 /** What can be said beside a moving tank's fast run; null when there is nothing to ask: no motion, or nothing that evaporates. */
@@ -97,16 +98,16 @@ export async function tankStill(q: { rel: string; json: unknown; form: TankForm 
     const c = await stillCase(path.join(ctx.workspaceRoot, p))
     const found = c && (c.key === key || p === twin) ? await stillMass(p, c.at, c.endTime, ctx) : null
     if (!found) continue
-    if (c!.key === key && found.flags === flags && !(await builtBetween(when, found.when, ctx))) return compared(out, found, fast, form)
+    if (c!.key === key && found.flags === flags && found.numerics === fast.made!.numerics && !(await builtBetween(when, found.when, ctx))) return compared(out, found, fast, form)
     if (p === twin) old = true
   }
   const row = flags === '[]' ? await ofMap(rel, form, ctx) : null
-  if (row && !(await builtBetween(when, row.when, ctx))) return compared(out, row, fast, form)
+  if (row && row.numerics === fast.made!.numerics && !(await builtBetween(when, row.when, ctx))) return compared(out, row, fast, form)
   return { ...out, state: old ? 'old' : 'missing' }
 }
 
-const compared = (out: TankStill, still: { mass: number; source: string }, fast: TankResult, form: TankForm): TankStill =>
-  out.moved === null ? out : { ...out, state: 'there', source: still.source, still: still.mass, said: tankTimesStill({ moved: out.moved, still: still.mass, broke: fast.broke, time: fast.reached, liquidMass: fast.liquidMass }) }
+const compared = (out: TankStill, still: { mass: number; source: string; numerics: number | null }, fast: TankResult, form: TankForm): TankStill =>
+  out.moved === null ? out : { ...out, state: 'there', source: still.source, still: still.mass, said: tankTimesStill({ moved: out.moved, still: still.mass, broke: fast.broke, time: fast.reached, liquidMass: fast.liquidMass, numerics: still.numerics }) }
 
 const HEAD = (name: string) => `// The tank of ${name} standing still, written by the studio to tell how many times more the moving one evaporates.\n// It is written anew each time: change ${name}, not this file.\n`
 

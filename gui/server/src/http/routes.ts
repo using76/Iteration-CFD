@@ -21,6 +21,7 @@ import { geometryStlBoolean } from '../tools/geometryBoolean.js'
 import { readBoundaryTable, setPatchAt } from '../tools/guiBoundary.js'
 import { validateCaseBuffer } from '../tools/guiCase.js'
 import { MonitorSpecSchema, monitorCsv, monitorResults, readMonitorCase, saveMonitor } from '../tools/monitor.js'
+import { expectedRun } from '../tools/runExpected.js'
 import { readTank, saveTank, tankFluidReply, tankResults } from '../tools/tank.js'
 import { tankSea } from '../tools/tankSea.js'
 import { startTankStill } from '../tools/tankStill.js'
@@ -366,6 +367,7 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): Router {
   // ---- runs --------------------------------------------------------------
   router.get('/api/runs', () => runs.list())
   router.get('/api/run-speeds', () => ({ speeds: runs.speeds() }))
+  router.post('/api/run-expected', async (ctx) => ({ expected: await expectedRun(await ctx.json(StartRunSchema), httpToolContext(deps, root)) }))
   router.post('/api/runs', async (ctx) => {
     const body = await ctx.json(StartRunSchema)
     const opts: StartRunOptions = { ...(body as StartRunRequest), sessionId: body.sessionId }

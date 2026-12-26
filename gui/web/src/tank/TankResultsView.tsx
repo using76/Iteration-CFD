@@ -3,7 +3,7 @@
 // What the runs of a tank gave, each number with the table it is from, whether
 // that run came to its end, and what the program itself said of it.
 import { useState } from 'react'
-import { barOf, NEAR_BREAKING, type TankCurve, type TankPlate, type TankResult, type TankResultsReply, type TankStill, type TankVerify, type TankWallLoad } from '@cfd/shared'
+import { barOf, NEAR_BREAKING, TANK_GENTLE_PRESSURE, TANK_OLDER, type TankCurve, type TankMade, type TankPlate, type TankResult, type TankResultsReply, type TankStill, type TankVerify, type TankWallLoad } from '@cfd/shared'
 import { basename, type Translate } from '../app/hooks'
 import { Markdown } from '../assistant/Markdown'
 import { Icon } from '../components/common/Icon'
@@ -65,6 +65,9 @@ export function StillFacts({ q, t, busy, onRun }: { q: TankStill; t: Translate; 
 }
 
 /** What a closed tank's gas did, from the first row to the last. */
+/** Beside a pressure that falls too little: a shut tank, shaken without breaking. */
+export const GentleCard = ({ t }: { t: Translate }) => <div className="notice-card warning" data-testid="tank-gentle"><span className="grow">{TANK_GENTLE_PRESSURE[localeOf(t)]}</span></div>
+
 function GasFacts({ r, t }: { r: TankResult; t: Translate }) {
   const p = column(r, 'p0', 1e-5)
   if (!p) return null
@@ -268,7 +271,22 @@ export function lineName(s: ShownResult, t: Translate): string {
   return `${t(s.result.kind === 'fast' ? 'tank.fast' : 'tank.accurate')}${s.other ? ` (${s.name})` : ''}`
 }
 
-function RunSummary({ s, t, busy, onStill, onOpenFile, onView }: { s: ShownResult; t: Translate; busy: boolean; onStill?(): void; onOpenFile(path: string): void; onView(s: ShownResult): void }) {
+/** An earlier version of the program made it: said where its figures stand, with the same run offered again. */
+export function OlderCard({ made, t, busy, onAgain }: { made: TankMade | null; t: Translate; busy: boolean; onAgain?(): void }) {
+  if (!made?.older) return null
+  return (
+    <div className="notice-card warning" data-testid="tank-older">
+      <span className="grow">{TANK_OLDER[localeOf(t)]}</span>
+      {onAgain ? (
+        <button className="btn btn-sm" disabled={busy} data-testid="tank-again" onClick={onAgain}>
+          <Icon name="play" size={12} /> {t('tank.again')}
+        </button>
+      ) : null}
+    </div>
+  )
+}
+
+function RunSummary({ s, t, busy, onStill, onAgain, onOpenFile, onView }: { s: ShownResult; t: Translate; busy: boolean; onStill?(): void; onAgain?(r: TankResult): void; onOpenFile(path: string): void; onView(s: ShownResult): void }) {
   const r = s.result
   const e = evaporation(r)
   const time = { t: shown(r.reached), end: r.endTime === null ? '?' : shown(r.endTime) }
@@ -280,6 +298,7 @@ function RunSummary({ s, t, busy, onStill, onOpenFile, onView }: { s: ShownResul
       </h3>
       {r.state === 'stopped' ? <div className="notice-card warning">{t('tank.stoppedNote', time)}</div> : null}
       {r.stale ? <div className="notice-card warning" data-testid="tank-stale">{t('tank.stale')}</div> : null}
+      <OlderCard made={r.made} t={t} busy={busy} onAgain={s.other || !onAgain ? undefined : () => onAgain(r)} />
       {e ? (
         <>
           <dl className="tank-facts big">
@@ -291,6 +310,7 @@ function RunSummary({ s, t, busy, onStill, onOpenFile, onView }: { s: ShownResul
           {e.mass < 0 ? <p className="tank-hint" data-testid="tank-condensed">{t('tank.condensed')}</p> : null}
           {r.kind === 'fast' && s.still ? <StillFacts q={s.still} t={t} busy={busy} onRun={s.other ? undefined : onStill} /> : null}
           <GasFacts r={r} t={t} />
+          {r.gentle ? <GentleCard t={t} /> : null}
           <WallFacts r={r} t={t} />
           <BoiledFacts r={r} t={t} />
           <BoilOff r={r} t={t} />
@@ -377,18 +397,20 @@ export interface TankResultsViewProps {
   going?: boolean
   /** Compute the same tank standing still. */
   onStill?(): void
+  /** The same run once more, by the program that is here now. */
+  onAgain?(r: TankResult): void
   onOpenFile(path: string): void
   onView(s: ShownResult): void
 }
 
-export function TankResultsView({ data, other, t, going, onStill, onOpenFile, onView }: TankResultsViewProps) {
+export function TankResultsView({ data, other, t, going, onStill, onAgain, onOpenFile, onView }: TankResultsViewProps) {
   const all = [...named(data, data.results, false), ...(other ? named(other, other.results, true) : [])]
   if (!all.length) return <p className="tank-empty" data-testid="tank-none">{t(going ? 'tank.waiting' : 'tank.none')}</p>
   return (
     <div data-testid="tank-results">
       <div className="tank-cards">
         {all.map((s) => (
-          <RunSummary key={s.result.dir} s={s} t={t} busy={going === true} onStill={onStill} onOpenFile={onOpenFile} onView={onView} />
+          <RunSummary key={s.result.dir} s={s} t={t} busy={going === true} onStill={onStill} onAgain={onAgain} onOpenFile={onOpenFile} onView={onView} />
         ))}
       </div>
       <LoadPlots results={all} flat={data.flat} t={t} />
@@ -398,7 +420,7 @@ export function TankResultsView({ data, other, t, going, onStill, onOpenFile, on
 }
 
 /** `verify.md` as a page, the report's own verdict on top. */
-export function TankVerifyView({ data, t, going, onOpenFile }: { data: TankResultsReply; t: Translate; going?: boolean; onOpenFile(path: string): void }) {
+export function TankVerifyView({ data, t, going, busy, onAgain, onOpenFile }: { data: TankResultsReply; t: Translate; going?: boolean; busy?: boolean; onAgain?(): void; onOpenFile(path: string): void }) {
   const v: TankVerify | null = data.verify
   if (!v) return <p className="tank-empty">{t(going ? 'tank.checking' : 'tank.noVerify')}</p>
   const rest = v.verdict ? v.markdown.replace(v.verdict, '') : v.markdown
@@ -409,6 +431,8 @@ export function TankVerifyView({ data, t, going, onOpenFile }: { data: TankResul
   return (
     <div data-testid="tank-verify">
       {v.stale ? <div className="notice-card warning">{t('tank.reportStale')}</div> : null}
+      <OlderCard made={v.made} t={t} busy={busy === true} onAgain={onAgain} />
+      {v.runs.some((r) => r.gentle) ? <GentleCard t={t} /> : null}
       {v.verdict ? (
         <div className="tank-verdict" data-testid="tank-verdict">
           <Markdown text={v.verdict} />
