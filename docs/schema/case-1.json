@@ -1147,7 +1147,7 @@
       ]
     },
     "JsonForceReference": {
-      "description": "What `Cd`, `Cl` and `Cm` are made with - SPEC-LIT S166.3.",
+      "description": "What `Cd`, `Cl` and `Cm` are made with - SPEC-LIT §166.3.",
       "type": "object",
       "properties": {
         "U": {
@@ -2321,7 +2321,7 @@
       "additionalProperties": false
     },
     "JsonOutputAverage": {
-      "description": "The mean in time, and the resolved variance - SPEC-LIT S166.6.",
+      "description": "The mean in time, and the resolved variance - SPEC-LIT §166.6.",
       "type": "object",
       "properties": {
         "fields": {
@@ -2348,7 +2348,7 @@
       ]
     },
     "JsonOutputForce": {
-      "description": "The force and moment of the fluid on named patches - SPEC-LIT S166.3.",
+      "description": "The force and moment of the fluid on named patches - SPEC-LIT §166.3.",
       "type": "object",
       "properties": {
         "about": {
@@ -2404,7 +2404,7 @@
       ]
     },
     "JsonOutputProbe": {
-      "description": "One point whose fields are written every step - SPEC-LIT S166.2.",
+      "description": "One point whose fields are written every step - SPEC-LIT §166.2.",
       "type": "object",
       "properties": {
         "fields": {

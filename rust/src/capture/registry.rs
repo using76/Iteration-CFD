@@ -440,6 +440,17 @@ pub const REGISTRY: &[(&str, Stance)] = &[
         Stance::Gate("the_momentum_predictor_replays_bitwise"),
     ),
     (
+        "src/monitor.rs",
+        Stance::Refused(
+            "the values at points, the forces and the averages are taken AFTER \
+             a step, outside whatever region a driver captures: which columns \
+             are due and where a row goes in the block are the host's to say, \
+             and every few rows one copy to pinned memory starts. Monitor::step \
+             refuses a capture by name. Alternative: a run captures its step as \
+             before and calls the monitor between replays. SPEC-LIT 166.5",
+        ),
+    ),
+    (
         "src/parcels.rs",
         Stance::Gate("the_graph_is_captured_once_and_replayed"),
     ),

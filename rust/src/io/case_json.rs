@@ -1561,7 +1561,7 @@ pub struct JsonRestart {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-/// One point whose fields are written every step - SPEC-LIT S166.2.
+/// One point whose fields are written every step - SPEC-LIT §166.2.
 pub struct JsonOutputProbe {
     /// Letters, digits and `_`; it names the columns of `probes.csv`.
     pub name: String,
@@ -1576,7 +1576,7 @@ pub struct JsonOutputProbe {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-/// The force and moment of the fluid on named patches - SPEC-LIT S166.3.
+/// The force and moment of the fluid on named patches - SPEC-LIT §166.3.
 pub struct JsonOutputForce {
     /// Letters, digits and `_`; it names the columns of `forces.csv`.
     pub name: String,
@@ -1598,7 +1598,7 @@ pub struct JsonOutputForce {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-/// What `Cd`, `Cl` and `Cm` are made with - SPEC-LIT S166.3.
+/// What `Cd`, `Cl` and `Cm` are made with - SPEC-LIT §166.3.
 pub struct JsonForceReference {
     /// m/s
     #[serde(rename = "U")]
@@ -1615,7 +1615,7 @@ pub struct JsonForceReference {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-/// The mean in time, and the resolved variance - SPEC-LIT S166.6.
+/// The mean in time, and the resolved variance - SPEC-LIT §166.6.
 pub struct JsonOutputAverage {
     /// The time the average starts, s; absent is 0.
     #[serde(default)]
@@ -1626,7 +1626,7 @@ pub struct JsonOutputAverage {
     pub variance: bool,
 }
 
-/// What `-monitor FILE` holds: the three keys of SPEC-LIT S166.1, for a case
+/// What `-monitor FILE` holds: the three keys of SPEC-LIT §166.1, for a case
 /// that is written as dictionaries.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
