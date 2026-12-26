@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::case::{nine_digits, Case};
 use crate::compare::SPILL;
-use crate::history::{boiled, columns, gas_columns, heat_columns, History};
+use crate::history::{boiled, columns, gas_columns, heat_columns, History, NEAR};
 use crate::loads::{Reader, Record};
 use crate::report::{figure, Lang};
 use crate::solver::{check, Options, Solver};
@@ -61,9 +61,10 @@ const SEED: &str = "vof.motion.spectrum.seed";
 const MOVES: [&str; 6] = ["surge", "sway", "heave", "roll", "pitch", "yaw"];
 
 /// The columns after the values; a figure that a run does not have is empty.
-pub const FIGURES: [&str; 21] = [
+pub const FIGURES: [&str; 23] = [
     "trust", "warnings", "naturalPeriod", "time", "steps", "evaporatedMass", "meanRate", "peakRate", "peakRateAt", "borPerDay", "ventedMass",
-    "pressureEnd", "largestAreaRatio", "brokenShare", "largestForce", "largestForceAt", "largestMoment", "largestMomentAt", "forceBalance", "lengthInTp", "error",
+    "pressureEnd", "largestAreaRatio", "brokenShare", "largestForce", "largestForceAt", "largestMoment", "largestMomentAt", "forceBalance", "lengthInTp",
+    "breakingRatio", "liquidHeight", "error",
 ];
 /// What `-verify` adds after them: by whom, how far in time, the evaporated
 /// mass there of this solver and of the other, their difference as a share of
@@ -334,7 +335,7 @@ fn solve(case: Case, max_co: f64, dir: Option<&Path>, gone: &AtomicU64) -> Resul
     }
     let (w1, still) = case.still(v0);
     let still = still * cell;
-    let (mut last, mut largest, mut hottest) = (first, 0.0f64, 0.0f64);
+    let (mut last, mut largest, mut hottest, mut near) = (first, 0.0f64, 0.0f64, 0.0f64);
     let mut made = vec![(0.0, 0.0)];
     let done = s.run_with(end, &mut |r, of| {
         if STOP.load(Ordering::Relaxed) {
@@ -350,6 +351,7 @@ fn solve(case: Case, max_co: f64, dir: Option<&Path>, gone: &AtomicU64) -> Resul
         largest = largest.max(heat.map_or_else(|| columns(&case, r)[14], |q| q.area));
         if let Some(q) = heat {
             made.push((r.v[0], q.evaporated));
+            near = near.max(q.near);
         }
         hottest = hottest.max(r.v[63]);
         last = *r;
@@ -379,6 +381,7 @@ fn solve(case: Case, max_co: f64, dir: Option<&Path>, gone: &AtomicU64) -> Resul
     let mut warnings = Vec::new();
     let mut warn = |yes: bool, code: &'static str| if yes { warnings.push(code) };
     warn(heat.is_some_and(|q| q.broke > 0.0), "surfaceBroke");
+    warn(heat.is_some_and(|q| q.broke == 0.0 && near > NEAR), "nearBreaking");
     let rises = gas.zip(gas0).is_some_and(|(a, b)| a[0] > b[0]);
     warn(rises && boiled(&case, &last).is_some_and(|b| b > 0.0), "closedAndBoiling");
     warn(natural.is_none_or(|w| end < PERIODS * w * (1.0 - 1e-9)), "underFivePeriods");
@@ -389,13 +392,14 @@ fn solve(case: Case, max_co: f64, dir: Option<&Path>, gone: &AtomicU64) -> Resul
     warn(s.totals.unconverged > 0, "pressureShort");
 
     let say = |v: Option<f64>| v.map(|v| format!("{v:e}")).unwrap_or_default();
-    let trust = if warnings.is_empty() { "yes" } else { "no" };
+    // Near to breaking is a note: most such runs hold on finer cells too (THEORY.md 9.4).
+    let trust = if warnings.iter().all(|w| *w == "nearBreaking") { "yes" } else { "no" };
     Ok(vec![
         trust.into(), warnings.join(";"), say(natural), end.to_string(), s.totals.steps.to_string(), say(kg), say(kg.map(|m| m / end)),
         say(peak.map(|p| p.0)), say(peak.map(|p| p.1)), say(bor), say(vented), say(gas.map(|g| g[0])),
         say((still > 0.0).then(|| largest / still)), say(heat.map(|q| q.broke / end)),
         say(most.map(|m| m.0.value)), say(most.map(|m| m.0.t)), say(most.map(|m| m.1.value)), say(most.map(|m| m.1.t)),
-        say(most.map(|m| m.2.worst.value)), say(sea.map(|s| end / s.tp)), String::new(),
+        say(most.map(|m| m.2.worst.value)), say(sea.map(|s| end / s.tp)), say(heat.map(|_| near)), say(case.stands().map(|s| s.0)), String::new(),
     ])
 }
 
@@ -530,6 +534,9 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
                 println!("  {}: {}", r.name, r.word("error"));
             }
         }
+        for line in periods(&cli, &rows) {
+            println!("  {line}");
+        }
         println!("{} of {} can be run", rows.len() - bad, rows.len());
         return Ok(bad == 0);
     }
@@ -586,6 +593,31 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
         println!("{unsure} of the checks came to nothing; {} says why", out.join("verify").display());
     }
     Ok(done == rows.len() && bad + unsure == 0)
+}
+
+/// The natural period at each fill, or at the case's own, with the plates
+/// counted as a run counts them, and how many of them the run is long.
+fn periods(cli: &Cli, rows: &[Row]) -> Vec<String> {
+    let at = cli.axes.iter().position(|a| a.name == "fill");
+    let mut out: Vec<String> = Vec::new();
+    for r in rows.iter().filter(|r| r.figures.is_none()) {
+        let Some((c, (height, volume))) = r.case.as_ref().and_then(|c| Some((c, c.stands()?))) else { continue };
+        let w1 = c.still(volume).0;
+        let of = at.map_or("the liquid".to_string(), |a| format!("fill={}", r.values[a]));
+        let head = format!("natural period, {of} ({height} m high): ");
+        let line = if w1 > 0.0 {
+            let period = 2.0 * std::f64::consts::PI / w1;
+            let short = if c.end_time < PERIODS * period * (1.0 - 1e-9) { format!(", fewer than {PERIODS}") } else { String::new() };
+            format!("{head}{period:.4} s; the run is {:.1} of them{short}", c.end_time / period)
+        } else {
+            format!("{head}none")
+        };
+        // other axes change neither, or a line tells each period there is
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    out
 }
 
 /// What is done, a line of JSON a row: a line cut short is no line.
@@ -717,11 +749,13 @@ fn by(rows: &[Row], key: &str) -> Vec<usize> {
     v.into_iter().map(|p| p.0).collect()
 }
 
-/// The row nearest to breaking: of those that did not break the one whose
-/// surface grew the most, or the one that broke for the shortest time.
+/// The row nearest to breaking: of those that did not break the one with the
+/// largest `breakingRatio`, or the one that broke for the shortest time. A case
+/// without phase change has no such ratio, and there it is the steepest wave.
 fn nearest(rows: &[Row]) -> Option<usize> {
     let whole = |i: &usize| rows[*i].get("brokenShare").is_none_or(|b| b == 0.0);
-    by(rows, "largestAreaRatio").into_iter().find(whole).or_else(|| by(rows, "brokenShare").pop())
+    let key = if rows.iter().any(|r| r.get("breakingRatio").is_some()) { "breakingRatio" } else { "largestAreaRatio" };
+    by(rows, key).into_iter().find(whole).or_else(|| by(rows, "brokenShare").pop())
 }
 
 /// The `n` rows to check: the largest, the middle one, the one nearest to
@@ -790,7 +824,22 @@ fn named(key: &str) -> [&'static str; 2] {
         "pressureEnd" => ["끝의 압력, Pa", "pressure at the end, Pa"],
         "naturalPeriod" => ["고유 주기, s", "natural period, s"],
         "brokenShare" => ["부서진 시간의 비율", "share of the time broken"],
+        "breakingRatio" => ["부서짐에 가까운 정도(1이면 부서짐)", "nearness to breaking (1 breaks)"],
         _ => ["", ""],
+    }
+}
+
+/// A warning in a few words, for a table.
+fn reason(code: &str) -> [&'static str; 2] {
+    match code {
+        "surfaceBroke" => ["수면이 부서짐", "the surface broke"],
+        "nearBreaking" => ["부서짐에 가까움", "near to breaking"],
+        "closedAndBoiling" => ["밀폐된 채 벽에서 끓음", "boiled while closed"],
+        "underFivePeriods" => ["고유 주기 다섯 번보다 짧음", "under five natural periods"],
+        "underHundredTp" => ["파도의 피크 주기 100번보다 짧음", "under 100 peak periods of the sea"],
+        "liquidTooWarm" => ["액체가 너무 뜨거움", "liquid too warm"],
+        "spilled" => ["액체가 넘침", "liquid spilled"],
+        _ => ["압력을 오차까지 풀지 못함", "pressure short of its tolerance"],
     }
 }
 
@@ -799,6 +848,10 @@ fn warning(code: &str) -> [&'static str; 2] {
         "surfaceBroke" => [
             "수면이 부서졌습니다. 증발량은 잘해야 두 배 안팎으로 맞고, 약하게 부서지면 열 배 넘게 적을 수 있습니다.",
             "the surface broke: the mass is good to a factor of two at best, and may be ten times too low where it breaks weakly",
+        ],
+        "nearBreaking" => [
+            "수면이 부서지지는 않았지만 부서짐에 가까웠습니다(`breakingRatio` 0.5 초과). 대부분은 셀을 줄여도 부서지지 않지만, 부서지면 몇 배 더 증발합니다. 셀 크기를 반으로 줄여 다시 풀어 확인하십시오.",
+            "the surface did not break but came near to it (`breakingRatio` over 0.5): most such runs hold with finer cells too, but one that breaks evaporates several times as much; solve it again with cells of half the size",
         ],
         "closedAndBoiling" => [
             "밀폐 탱크의 압력이 오르는 동안 벽에서 끓었습니다. 비등 곡선은 압력이 일정한 풀의 것이라 이런 때의 근거가 없습니다.",
@@ -840,11 +893,13 @@ fn report(cli: &Cli, case: &Case, rows: &[Row]) -> String {
     let title = l.of(named(key));
     let (done, bad): (Vec<&Row>, Vec<&Row>) = rows.iter().filter(|r| r.figures.is_some()).partition(|r| r.word("trust") != "failed");
     let held = done.iter().filter(|r| r.word("trust") == "yes").count();
+    let near = done.iter().filter(|r| r.word("trust") == "yes" && !r.word("warnings").is_empty()).count();
+    let near = if near > 0 { l.of([format!("(그 가운데 {near}개는 부서짐에 가까움)"), format!(" ({near} of them near to breaking)")]) } else { String::new() };
     let mesh = crate::report::mesh(case.cells, None);
     put(&format!("# {}: {}\n", l.of(["지도", "Map"]), case.name));
     put(&l.of([
-        format!("조합 {}개 가운데 {}개를 풀었습니다({mesh} 셀, 각각 {} s까지). 값을 믿을 수 있는 것은 {held}개, 실패한 것은 {}개입니다.\n", rows.len(), done.len(), case.end_time, bad.len()),
-        format!("{} of {} combinations were solved ({mesh} cells, to {} s each). The figures of {held} can be trusted; {} failed.\n", done.len(), rows.len(), case.end_time, bad.len()),
+        format!("조합 {}개 가운데 {}개를 풀었습니다({mesh} 셀, 각각 {} s까지). 값을 믿을 수 있는 것은 {held}개{near}, 실패한 것은 {}개입니다.\n", rows.len(), done.len(), case.end_time, bad.len()),
+        format!("{} of {} combinations were solved ({mesh} cells, to {} s each). The figures of {held} can be trusted{near}; {} failed.\n", done.len(), rows.len(), case.end_time, bad.len()),
     ]));
     put(l.of(["| 바꾼 값 | |\n|---|---|", "| varied | |\n|---|---|"]));
     for a in &cli.axes {
@@ -857,11 +912,14 @@ fn report(cli: &Cli, case: &Case, rows: &[Row]) -> String {
     let show = |v: Option<f64>| v.map(figure).unwrap_or("-".into());
     let values = |r: &Row| r.values.iter().map(f64::to_string).collect::<Vec<_>>().join(" | ");
     put(&format!("| {} | {names} | {} | {} |\n|---{dashes}|---|---|", l.of(["무엇이", "what"]), l.of(["값", "value"]), l.of(["믿을 수 있는가", "to be trusted"])));
-    let yes = |r: &Row| match r.word("trust") {
-        "yes" => l.of(["예", "yes"]).to_string(),
-        _ => format!("{} ({})", l.of(["아니요", "no"]), r.word("warnings").split(';').map(|w| format!("`{w}`")).collect::<Vec<_>>().join(", ")),
+    let yes = |r: &Row| {
+        let word = l.of(if r.word("trust") == "yes" { ["예", "yes"] } else { ["아니요", "no"] });
+        match r.word("warnings") {
+            "" => word.to_string(),
+            codes => format!("{word} ({})", codes.split(';').map(|w| l.of(reason(w))).collect::<Vec<_>>().join(", ")),
+        }
     };
-    for k in ["borPerDay", "evaporatedMass", "peakRate", "pressureEnd", "largestForce", "largestMoment", "largestAreaRatio", "brokenShare"] {
+    for k in ["borPerDay", "evaporatedMass", "peakRate", "pressureEnd", "largestForce", "largestMoment", "largestAreaRatio", "breakingRatio", "brokenShare"] {
         if let Some(r) = by(rows, k).first().map(|i| &rows[*i]).filter(|r| r.get(k).is_some_and(|v| v != 0.0)) {
             put(&format!("| {} | {} | {} | {} |", l.of(named(k)), values(r), show(r.get(k)), yes(r)));
         }
@@ -971,7 +1029,7 @@ fn report(cli: &Cli, case: &Case, rows: &[Row]) -> String {
     seen.sort_unstable();
     for w in seen {
         let n = done.iter().filter(|r| r.word("warnings").split(';').any(|x| x == w)).count();
-        put(&l.of([format!("- `{w}`, {n}개: {}", warning(w)[0]), format!("- `{w}`, {n} rows: {}", warning(w)[1])]));
+        put(&l.of([format!("- {}, {n}개: {}", reason(w)[0], warning(w)[0]), format!("- {}, {n} rows: {}", reason(w)[1], warning(w)[1])]));
     }
     if case.heat.is_some() {
         put(l.of([

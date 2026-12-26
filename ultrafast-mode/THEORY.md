@@ -554,7 +554,8 @@ liquid passes what it owes to the neighbour with most.
 
 The age comes from the point the surface was at one step before:
 linear weights along the surface, and across it whatever surface lay within two
-cells. Surface with none near it is new, `tau = 0`. Over the step it grows by the
+cells. Along the surface that is one cell, and where it meets a slanted wall its edge runs further in a step: such a cell beside the wall takes
+the mean of whatever surface lies within two cells every way. Surface with none near it is new, `tau = 0`. Over the step it grows by the
 law of 9.2 with `b = b_t`, the renewal by breaking below.
 
 **The strain of the resolved flow is left out.** A wave strains its surface to and
@@ -566,6 +567,18 @@ fro and gives it back: for a piece stretched to `s` times its length at the star
 flow itself is not known. Where the surface breaks, `b_t` is far larger. **What is
 lost:** a steady upwelling, as in filling or in the drift of a swirling wave, does
 not thin the layer here.
+
+**The line on the wall.** Until that was so the edge of a rolling surface was born new again and again, and its youth spread inwards with the ages'
+interpolation. A ship's tank of hydrogen (a lying cylinder 8.8 m across and 22 m long, 0.7 full, 0.3 K above boiling, 5 degrees at 10 s, 60 s; 0.2703 kg at rest on every mesh), kg:
+
+| cells | before | with the traces of 12.2 no surface | and no age lost at the line |
+|---|---|---|---|
+| 100 x 40 x 40 | 0.2822 | 0.2736 | 0.2720 |
+| 160 x 64 x 64 | 0.2941 | 0.2776 | 0.2711 |
+| 200 x 80 x 80 | 0.3007 | 0.2729 | 0.2711 |
+
+On 160 cells the pieces within six cells of the wall were 23 to 31 s old in the median after 60 s, and are now as old as the rest. A roll this gentle, far from the
+tank's own period, adds 0.3 to 0.6 %.
 
 **An age at the start.** `initialAge` is the layer's age at `t = 0`, and the
 temperatures the case states are those far from the surface. The cells start with
@@ -614,6 +627,24 @@ taken not to break. In runs of the tanks above `eps/(w1 E)` was about 0.01 plana
 and 0.1 or more chaotic (but below 0.03 in the box that stands for Lacapere's tank, 9.8); `r0` lies between, and is not fitted to any gate (9.8 has
 what 0.015 and 0.06 give). `eps_t` is 0 in the first period, before there is a mean,
 and while the liquid moves slower than 1e-3 of `g/w1`, where the loss is rounding.
+
+**Near to breaking.** The rule is a threshold, and where a motion lies close to it the mass jumps three to six times with the
+mesh, with nothing in the coarse run to show it. So the history has `breakingRatio = eps_tank/(r0 w1 E)`, 0 until there is a mean, and its largest value
+is told at the end and in a map. How well does it warn? Rolls of a box (1.2 x 0.8 x 0.8 m; 36, 54 and 72 cells), a sphere (1 m; 32, 48, 64) and a lying cylinder with
+round ends (1 m; 48, 72, 96), four fluids and pressures, 0.3 to 0.7 full, 1 to 7 degrees near resonance and some off it, 12 s, in three sets: A of 52 conditions, B of 22, C of 20.
+Counted are the runs on the two coarser meshes that did not break; those that break on a finer one should be told.
+
+| set | runs that held | of these break on a finer mesh, at a ratio of | bar 0.5: hits, misses, false alarms | 0.6 | 0.8 |
+|---|---|---|---|---|---|
+| A | 41 | 5, 0.65 to 0.96 | 5, 0, 25 | 5, 0, 23 | 2, 3, 8 |
+| B | 19 | 3, 0.54 to 0.89 | 3, 0, 11 | 2, 1, 10 | 1, 2, 4 |
+| C | 28 | 2, 0.60 and 0.66 | 2, 0, 22 | 1, 1, 17 | 0, 2, 7 |
+| all | 88 | 10 | 10, 0, 58 | 8, 2, 50 | 3, 7, 19 |
+
+**No bar parts the two.** Runs that hold on every mesh reach 0.99, and runs that go on to break lie as low as 0.54. The bar is therefore one that misses none, 0.5, and it cries
+wolf 58 times out of 68. A alone would have allowed 0.6; B, which was to test that, had a miss at 0.54, so the bar was moved once, and C was run after it was fixed.
+Where a run holds on all three meshes the mass of the finest is at most 7 % more than that of the coarsest. All ten that went on to break are boxes. The next mesh, with cells
+1/1.5 the size, finds six of the ten: the others break only on the one after.
 
 The kick at a step's start works half on the velocity `u` before it and half on
 the one after, so the work is `dt/2` times the power of the forces at either end of
@@ -1220,6 +1251,21 @@ this cell's plane leaves them. Where that plane runs on into the next cell the t
 is left out: the slope of a plane is never exact, and there it would be read as
 a level.
 
+**Traces are no surface.** A wave leaves gas in the cells along the wall as it goes up and down, mostly under a tenth of a cell. A cell counts as
+surface only if the next one along the normal holds enough of the other phase, and that was read from E: along a curved wall a cell 0.57 open with 0.6 % of
+gas has E = 0.62, for the gas's plane runs on into the solid, and where the solid itself is next E is its guess. So the traces deep under the liquid were surface. In a sealed sphere of hydrogen, 1 m,
+half full, 2 degrees at 1.6 s, 80 cells across, 6100 of them, 6 cells and more below the level, had 0.15 of 1.00 m2 after 12 s and, being young, a quarter of
+the heat. The vapour they made went into the same cells and kept them there. If their gas lay as a film along the wall it would be 1 um to 1 mm thick, on cells of 12.5 mm. The next cell is
+now asked for its alpha, and where it is closed the open cells around decide, the most or the least of them. Nothing is cut from the
+flow or from the result. Each change alone, sphere, 80 cells (at rest 2.744 g, 0.785 m2, and 2.732 g with the last):
+
+| | mass, g | area, m2 |
+|---|---|---|
+| as it was | 3.63 | 0.999 |
+| the open cells beside the solid asked | 3.41 | 0.902 |
+| and alpha instead of E | 2.742 | 0.789 |
+| and no age lost at the line (9.4) | 2.733 | 0.791 |
+
 **Age.** The place an age is brought from (9.4) is read from open cells alone. The
 surface's area in a cell is that of the plane's piece inside the tank, and a column of
 9.3 ends at the wall.
@@ -1288,10 +1334,13 @@ height of the tank, r its radius.
 | S6 volume through a plate from wall to wall | 1e-6 | 4.6e-7 |
 | S6 first frequency with a plate over half the depth, 32 and 64 cells | 3 % | 1.0, 0.5 % |
 | S7 evaporation at rest, vertical cylinder and sphere, 10, 50, 90 % full | 1 % | 0.24 % |
-| S7 a wave of 5 and 20 mm in the first mode, 24, 32, 48 cells across | 5 % | 4.6 % |
-| S7 the same, 64 cells | 5 % | 5 mm: 1.3 %; 20 mm: **9.6 % (nitrogen), 10.2 % (hydrogen): missed** |
+| S7 a wave of 5 and 20 mm in the first mode, 24, 32, 48 cells across | 5 % | 1.2 % |
+| S7 the same, 64 cells | 5 % | 5 mm: 0.2 %; 20 mm: 0.1 % (nitrogen), 0.4 % (hydrogen) |
+| S11 a sealed sphere rolling gently, 24, 40, 60, 80 cells: mass over that at rest | 10 % | 0.6, 0.4, 0.3, 0.1 % |
+| S11 the four masses among each other; area over that at rest | 5 %; 1.05 | 0.6 %; 1.008 |
+| S11 a ship's tank of hydrogen in a gentle roll (9.4), 100 against 160 cells | 1 % | 0.34 % |
 | S8 a box by this path, to 1 s: centroid, mass | 1e-3 | 1.2e-5, 4e-6 |
-| S8 to 4 s, after it breaks | 2e-2 | 5.2e-3, **4.6e-2: missed** |
+| S8 to 4 s, after it breaks | 2e-2 | 5.1e-3, **3.3e-2: missed** |
 | S10 a rolling cylinder: fastest over that in a box, 40, 80, 120 cells | 2 | 1.0, 1.5, 1.4 |
 | S10 the same with a level plate | 2 | **4.5, 5.1, 6.2: missed** |
 
@@ -1299,7 +1348,7 @@ S2: what is left comes from cells with a trace of one phase where the surface li
 of the mesh or meets the wall in a thin wedge: about a thousandth is where a cell begins to
 have a plane of its own, and it goes over that bound and back. S5: the gain is that of single
 samples between losses; no run ends with more than it had. It was 2.5e-3 with the shorter steps of
-the Courant sum that took the larger face of a cut cell, and the 20 mm of S7 on 64 cells 7.8 and 11.8 %.
+the Courant sum that took the larger face of a cut cell.
 
 The volume over a long run: ten of the tanks of S5, all shaken, five times as long, 800 to 1600 steps.
 At the end it had changed by 6e-8 to 1.0e-5. In seven it goes to and fro and stays under 4e-6; in three it
@@ -1332,7 +1381,7 @@ one at rest does. For y = a J1(k r)/J1(k R) cos(angle) cos(w t), k R = 1.8412, t
 
     1 + (k a)^2/4 (coth^2(k d) + 1) (1 - 1/1.8412^2)/2,
 
-1.0001 for 5 mm and 1.0010 for 20 mm in a cylinder 1 m across, half full. The excess grows from 32 cells on.
+1.0001 for 5 mm and 1.0010 for 20 mm in a cylinder 1 m across, half full. Before traces were kept from being surface (12.2) the excess grew from 32 cells on, to 9.6 and 10.2 % on 64. S11 gave 3.03, 3.17, 3.34 and 3.63 g then.
 
 S6: K = w^2/g = 2.5263 1/m for a box 1 m long and 0.5 m deep with the plate on the floor, against 2.8813
 without. It is this project's own solution of the potential problem on 64 to 512 cells, extrapolated,
@@ -2129,23 +2178,26 @@ A run for which there is no room on the card beside the others is put back, and 
 - `largestAreaRatio` is the largest area through which heat passes (9.2) over the area at rest; without phase change the
   area of the gradient of the fraction.
 - `brokenShare` is the time for which 9.4 finds breaking over the time of the run.
+- `breakingRatio` is the largest value of that of 9.4, and `liquidHeight` how high the liquid stands at the start above the tank's lowest point.
 - `largestForce`, `largestMoment` and `forceBalance` are those of 18; no peak of a pressure, which has no limit as the cells shrink (18.3).
 
 `trust` is `no` where one of these holds: the surface broke (9.4: a factor of two at best); a closed tank boiled at its walls while
 its pressure rose (17.4); the run is shorter than five natural periods; liquid passed saturation at its depth by more than
 `bulkSuperheat` (17.5); more than 0.1 % of the liquid spilled; a step ended short of the pressure's tolerance. It speaks of the evaporation.
-A `yes` says that none of these was seen, not that the figure was compared with an experiment.
+A `yes` says that none of these was seen, not that the figure was compared with an experiment. `nearBreaking`, where the surface did not break but `breakingRatio` passed 0.5, stands in
+`warnings` and leaves `trust` as it is: most such rows hold on finer cells too (9.4), and a mark on all of them would soon be read by nobody.
 
 ### 19.3 Which rows are checked
 
 By the figure the map is about, `borPerDay`, else `evaporatedMass`, else `largestForce`, else `largestAreaRatio`: the largest, the middle one of
-the order, then the row nearest to breaking, then the next largest. Nearest to breaking is the row with the largest `largestAreaRatio` among
-those that did not break; where all broke, the one that broke for the shortest time.
+the order, then the row nearest to breaking, then the next largest. Nearest to breaking is the row with the largest `breakingRatio` among
+those that did not break; where all broke, the one that broke for the shortest time. Without phase change there is no such ratio, and it is the row with the largest `largestAreaRatio`.
 
 ### 19.4 What a start refuses
 
 A start's refusals that need no card stand before the card is touched (`solver::check`), and `-check` gives them: rooms that
-share no opening (12.6), a tank with no gas for its pressure or its vapour, liquid too warm at its depth (17.5), a pressure point far from any wall.
+share no opening (12.6), a tank with no gas for its pressure or its vapour, liquid too warm at its depth (17.5), a pressure point far from any wall. It also gives the natural period at each fill, by 12.4 with the plates
+in it as a run has it, and how many of them the run is long.
 
 ### 19.5 Measured
 

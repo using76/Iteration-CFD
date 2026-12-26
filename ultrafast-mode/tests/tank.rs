@@ -602,7 +602,84 @@ fn s7_wave(meshes: &[usize]) {
             }
         }
     }
-    g.judge(&["LN2, a wave of 20 mm on 64 cells across", "LH2, a wave of 20 mm on 64 cells across"]);
+    g.judge(&[]);
+}
+
+/// A sealed sphere of parahydrogen, half full, that rolls by 2 degrees: a wave
+/// that stretches its surface by under 2 %. What it evaporates is that at rest
+/// and does not grow as the cells shrink, for the traces of gas that the wave
+/// leaves along the wall under the liquid are no surface (THEORY.md 12.2).
+#[test]
+fn s11_a_gentle_roll_in_a_sphere() {
+    let mut g = Gate::new("S11");
+    let run = |n: usize, amplitude: f64| {
+        let text = format!(
+            r#"{{ "name": "m", "mesh": {{ "kind": "cartesian", "bounds": {{ "min": [0,0,0], "max": [1,1,1] }}, "cells": [{n},{n},{n}],
+              "boundaries": {{ "xmin": "a", "xmax": "b", "ymin": "c", "ymax": "d", "zmin": "e", "zmax": "f" }} }},
+              "physics": {{ "gravity": [0,0,-9.81], "buoyancy": "densityRatio" }},
+              "vof": {{ "fluid": "parahydrogen", "pressure": 120000, "phaseChange": {{ "model": "InterfaceHeat", "layer": "age", "renewal": "none" }}, "gasSpace": {{}},
+                "tank": {{ "shape": "sphere", "radius": 0.5 }},
+                "motion": {{ "centre": [0.5,0.5,0], "rampTime": 3.2, "rotation": {{ "x": [ {{ "amplitude": {amplitude}, "period": 1.6 }} ] }} }} }},
+              "patches": [ {{ "match": ".*", "kind": "wall", "T": {{ "type": "zeroGradient" }} }} ],
+              "initial": {{ "U": [0,0,0], "p": 0, "alpha": 0, "T": 20.8558849,
+                "regions": [ {{ "box": {{ "min": [-1,-1,-1], "max": [2,2,0.5] }}, "alpha": 1, "T": 22.3558849 }} ] }},
+              "run": {{ "endTime": 12 }} }}"#
+        );
+        let case = ofgpu_ultrafast::case::Case::parse(&text, std::path::Path::new(".")).unwrap();
+        let mut s = Solver::new(case, Options::default()).unwrap();
+        let first = s.initial_row().unwrap();
+        let v0 = columns(&s.case, &first)[10];
+        let (mut last, own) = (first, s.case.clone());
+        s.run_to(12.0, &mut |r| { last = *r; Ok(()) }).unwrap();
+        let q = heat_columns(&own, &last, v0).unwrap();
+        (q.evaporated, q.area)
+    };
+    let still = run(40, 0.0);
+    let all = [24, 40, 60, 80].map(|n| (n, run(n, 2.0)));
+    for (n, (mass, area)) in all {
+        g.below(&format!("{n} cells: mass {:.4} g, over that at rest {:.4}", 1e3 * mass, mass / still.0), (mass / still.0 - 1.0).abs(), 0.1);
+        g.below(&format!("{n} cells: area over that at rest {:.4}", area / still.1), area / still.1, 1.05);
+    }
+    let of = |pick: fn(f64, f64) -> f64, from: f64| all.iter().fold(from, |m, r| pick(m, r.1 .0));
+    let (most, least) = (of(f64::max, 0.0), of(f64::min, f64::MAX));
+    g.below("the largest mass over the smallest, less 1", most / least - 1.0, 0.05);
+    g.judge(&[]);
+}
+
+/// A ship's tank of hydrogen, 8.8 m across and 22 m long, 0.7 full and 0.3 K
+/// above boiling, rolls 5 degrees at 10 s for a minute. What the motion adds is
+/// a few per cent, so two meshes are to agree better than that: the line where
+/// the surface meets the slanted wall makes no new surface (THEORY.md 9.4).
+#[test]
+fn s11_a_ships_tank_in_a_gentle_roll() {
+    let mut g = Gate::new("S11");
+    let run = |[x, y]: [usize; 2], amplitude: f64| {
+        let text = format!(
+            r#"{{ "name": "ship", "mesh": {{ "kind": "cartesian", "bounds": {{ "min": [0,0,0], "max": [22,8.8,8.8] }}, "cells": [{x},{y},{y}],
+              "boundaries": {{ "xmin": "a", "xmax": "b", "ymin": "c", "ymax": "d", "zmin": "e", "zmax": "f" }} }},
+              "physics": {{ "gravity": [0,0,-9.81], "buoyancy": "densityRatio" }},
+              "vof": {{ "fluid": "parahydrogen", "pressure": 101325, "phaseChange": {{ "model": "InterfaceHeat", "layer": "age" }}, "buoyancy": true,
+                "tank": {{ "shape": "cylinder", "axis": "x", "centre": [11,4.4,4.4], "radius": 4.4, "length": 17.6, "heads": {{ "ellipsoid": 2.2 }},
+                  "T": {{ "type": "externalConvection", "h": 0.005, "TInf": 300 }} }},
+                "motion": {{ "centre": [11,4.4,0], "rampTime": 10, "rotation": {{ "x": [ {{ "amplitude": {amplitude}, "period": 10 }} ] }} }} }},
+              "patches": [ {{ "match": ".*", "kind": "wall", "T": {{ "type": "externalConvection", "h": 0.005, "TInf": 300 }} }} ],
+              "initial": {{ "U": [0,0,0], "p": 0, "alpha": 0, "T": 20.2712507,
+                "regions": [ {{ "box": {{ "min": [-1,-1,-1], "max": [23,9.8,5.7743] }}, "alpha": 1, "T": 20.5712507 }} ] }},
+              "run": {{ "endTime": 60 }} }}"#
+        );
+        let case = ofgpu_ultrafast::case::Case::parse(&text, std::path::Path::new(".")).unwrap();
+        let mut s = Solver::new(case, Options::default()).unwrap();
+        let first = s.initial_row().unwrap();
+        let v0 = columns(&s.case, &first)[10];
+        let (mut last, own) = (first, s.case.clone());
+        s.run_to(60.0, &mut |r| { last = *r; Ok(()) }).unwrap();
+        heat_columns(&own, &last, v0).unwrap().evaporated
+    };
+    let still = run([100, 40], 0.0);
+    let [coarse, fine] = [[100, 40], [160, 64]].map(|n| run(n, 5.0));
+    g.note(&format!("a ship's tank: {still:.4} kg at rest, {coarse:.4} on 100 cells and {fine:.4} on 160 in a roll"));
+    g.below("a ship's tank: 160 cells against 100", (fine / coarse - 1.0).abs(), 0.01);
+    g.judge(&[]);
 }
 
 /// The path of a box given as a tank of its own shape against the box's.

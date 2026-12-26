@@ -120,6 +120,7 @@ struct Ctl {
     double kinetic, half_work;              // of the step before
     double kinetic_mean, loss_mean, breaking; // over a natural period, m2/s2 and W/kg; what of the loss is breaking
     double lost, broke;                     // since the start: J/kg, and seconds in which the surface broke
+    double near;                            // the loss over what a wave that holds may lose; above 1 the surface breaks
     double depth;                           // what conduction may have made of the sum of A sqrt(tau), cells/m s^(1/2): the heat the layer lacks
     int busy;                               // cells of the wall's list with a surface near, after this sweep
     float too_old;                          // by what the ages are to be multiplied, for the books of that heat
@@ -132,7 +133,7 @@ struct Ctl {
     int crested, pad3;
 };
 
-struct Row { double v[64]; };
+struct Row { double v[65]; };
 
 // A cell that a wall cuts or a plate touches, or a closed one next to those
 // (THEORY.md 12.2): the tank is where m.x < w, x in cells from the centre.

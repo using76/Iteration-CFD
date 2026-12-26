@@ -23,7 +23,7 @@ use ofgpu_ultrafast::loads::{balance, peaks, Reader, Row};
 use ofgpu_ultrafast::solver::{Options, Solver};
 
 /// Every step's loads, and the bits of its row of the history.
-fn go(case: Case, o: Options, alpha: Option<&[f32]>) -> (Vec<Row>, Vec<[u64; 64]>, Solver) {
+fn go(case: Case, o: Options, alpha: Option<&[f32]>) -> (Vec<Row>, Vec<[u64; 65]>, Solver) {
     let end = case.end_time;
     let mut s = Solver::new(case, o).expect("the solver starts");
     if let Some(a) = alpha {

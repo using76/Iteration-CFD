@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 use ofgpu_ultrafast::case::{nine_digits, Behind, Case, Side, Skin, Thermal};
-use ofgpu_ultrafast::history::{boiled, skin_columns, columns, gas_columns, heat_columns, HeatRow, History};
+use ofgpu_ultrafast::history::{boiled, skin_columns, columns, gas_columns, heat_columns, HeatRow, History, NEAR};
 use ofgpu_ultrafast::loads::{Reader, Record};
 use ofgpu_ultrafast::output::Writer;
 use ofgpu_ultrafast::saturation::{Fluid, Phase, FLUIDS};
@@ -273,7 +273,7 @@ fn run(cli: &Cli) -> Result<Ran> {
     }
 
     let clock = Instant::now();
-    let (mut worst, mut fastest, mut volume, mut gone, mut co) = (0.0f64, 0.0f64, v0, 0.0f64, 0.0f64);
+    let (mut worst, mut fastest, mut volume, mut gone, mut co, mut most) = (0.0f64, 0.0f64, v0, 0.0f64, 0.0f64, 0.0f64);
     let cell = case.spacing().iter().product::<f64>();
     let mut n_write = 0u64;
     let mut walls = 0.0f64; // J through walls with a history
@@ -295,6 +295,7 @@ fn run(cli: &Cli) -> Result<Ran> {
                 h.row(&case, r, v0)?;
             }
             heat = heat_columns(&case, r, v0);
+            most = heat.map_or(most, |q| most.max(q.near));
             walls += skin_columns(&case, r).map_or(0.0, |w| w.0.iter().sum::<f64>() * r.v[15]);
             last = *r;
             if let Some(most) = limit.filter(|m| r.v[63] > *m) {
@@ -401,7 +402,8 @@ fn run(cli: &Cli) -> Result<Ran> {
         if q.broke > 0.0 {
             println!("  the surface broke, for {:.2} s of {end} s; at the end the liquid loses {:.2e} W/kg, {:.2e} of it by breaking", q.broke, q.loss, q.breaking);
         } else {
-            println!("  the surface did not break");
+            let near = if most > NEAR { ". That is near to breaking: most such runs hold with finer cells too, but one that breaks evaporates several times as much, so solve it again with cells of half the size" } else { "" };
+            println!("  the surface did not break: at most it lost {most:.2} times what a wave that holds may lose{near}");
         }
         if let Some((_, Some(t), held)) = skin_columns(&case, &last) {
             println!("walls: {walls:.4e} J went through them into the fluid; at the end they are at {t:.4} K in the mean and hold {held:+.4e} J of their own from the start");

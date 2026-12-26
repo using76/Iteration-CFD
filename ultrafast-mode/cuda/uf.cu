@@ -1483,6 +1483,28 @@ FN bool faceSurface(const float *a, const int cc[3], int id, float n[3], float &
     return any;
 }
 
+// The most, or the least, liquid in the open cells around one.
+FN float besideOpen(const int cc[3], int id, bool most) {
+    const Level &l = G.L[0];
+    float v = most ? 0.f : 1.f;
+    for (int c = -1; c <= 1; c++)
+        for (int b = -1; b <= 1; b++)
+            for (int a = -1; a <= 1; a++) {
+                const int x[3] = {cc[0] + a, cc[1] + b, cc[2] + c}, q = id + a + l.s[1] * b + l.s[2] * c;
+                if (q == id || x[0] < 0 || x[1] < 0 || x[2] < 0 || x[0] >= l.n[0] || x[1] >= l.n[1] || x[2] >= l.n[2] || capAt(q) == 0.f) continue;
+                v = most ? fmaxf(v, liquid(0)[q]) : fminf(v, liquid(0)[q]);
+            }
+    return v;
+}
+
+// The liquid in the next cell along the normal, of what is open of it: the
+// fraction carried on into the wall reads a trace of gas along it as a cell
+// half empty. Where the wall itself is next, the open cells around decide
+// (THEORY.md 12.2).
+FN float nextOpen(const int cc[3], int id, int to, bool most) {
+    return SHAPED && capAt(to) == 0.f ? besideOpen(cc, id, most) : liquid(0)[to];
+}
+
 // Where the surface is in cell (i, j, k): its area, its direction; false
 // where there is none worth the name. A trace of the other phase inside a
 // phase has a plane but no surface: the next cells along the normal decide.
@@ -1512,10 +1534,10 @@ FN bool surfaceIn(const Frac &f, const int cc[3], int id, float &A, unsigned sho
     const int sg = n[d] > 0.f ? 1 : -1, s = l.s[d];
     const int out = cc[d] + sg, in = cc[d] - sg;
     if (al < 0.5f) {
-        const float b = in < 0 || in >= l.n[d] ? (al > 0.01f ? 1.f : 0.f) : f.a[id - sg * s];
+        const float b = in < 0 || in >= l.n[d] ? (al > 0.01f ? 1.f : 0.f) : nextOpen(cc, id, id - sg * s, true);
         if (!(b > al && b >= 0.25f)) return false;
     } else {
-        const float b = out < 0 || out >= l.n[d] ? (al < 0.99f ? 0.f : 1.f) : f.a[id + sg * s];
+        const float b = out < 0 || out >= l.n[d] ? (al < 0.99f ? 0.f : 1.f) : nextOpen(cc, id, id + sg * s, false);
         if (!(b < al && b <= 0.75f)) return false;
     }
     float len = 0.f;
@@ -1524,10 +1546,40 @@ FN bool surfaceIn(const Frac &f, const int cc[3], int id, float &A, unsigned sho
     return A > 0.f;
 }
 
+// Does the wall cut a cell, or one that shares a face with it?
+FN bool besideWall(const int cc[3], int id) {
+    const Level &l = G.L[0];
+    auto wall = [](int q) { return capAt(q) == 0.f || isCut(q); };
+    if (isCut(id)) return true;
+    for (int d = 0; d < 3; d++)
+        if ((cc[d] > 0 && wall(id - l.s[d])) || (cc[d] < l.n[d] - 1 && wall(id + l.s[d]))) return true;
+    return false;
+}
+
+// The mean age of the surface within two cells every way; below 0 without one.
+FN float ageAround(const float *__restrict__ T, const float *__restrict__ T2, float &other, const int cc[3], int id) {
+    const Level &l = G.L[0];
+    float sum = 0.f, all = 0.f;
+    [[maybe_unused]] float sum2 = 0.f;
+    for (int c = -2; c <= 2; c++)
+        for (int b = -2; b <= 2; b++)
+            for (int a = -2; a <= 2; a++) {
+                const int x[3] = {cc[0] + a, cc[1] + b, cc[2] + c}, q = id + a + l.s[1] * b + l.s[2] * c;
+                if (x[0] < 0 || x[1] < 0 || x[2] < 0 || x[0] >= l.n[0] || x[1] >= l.n[1] || x[2] >= l.n[2] || capAt(q) == 0.f || T[q] < 0.f) continue;
+                sum += T[q];
+                if constexpr (CLOSED) sum2 += T2[q];
+                all += 1.f;
+            }
+    if (!(all > 0.f)) return -1.f;
+    if constexpr (CLOSED) other = sum2 / all;
+    return sum / all;
+}
+
 // The age the surface brings along: the mean of the ages round the point it
 // came from, along the surface with the weights of linear interpolation, and
-// across it from wherever the old surface was. A surface without one near it
-// is new. In a closed tank the gas's layer has its age `other` beside the
+// across it from wherever the old surface was. Along a slanted wall the line
+// where the surface ends runs further than that in a step, and the old surface
+// is looked for two cells off every way. A surface without one near it is new. In a closed tank the gas's layer has its age `other` beside the
 // liquid's, in the same cells.
 FN float broughtAge(const float *__restrict__ T, const float *__restrict__ T2, float &other, const int cc[3], int id, int d, const float u[3], float dt) {
     const Level &l = G.L[0];
@@ -1572,6 +1624,7 @@ FN float broughtAge(const float *__restrict__ T, const float *__restrict__ T2, f
     };
     float t = gather(false);
     if (t < 0.f) t = gather(true);
+    if constexpr (SHAPED) if (t < 0.f && besideWall(cc, id)) t = ageAround(T, T2, other, cc, id);
     return fmaxf(t, 0.f);
 }
 
@@ -2112,6 +2165,7 @@ FN void writeRow(Ctl &c, Row &r) {
     r.v[41] = c.breaking;
     r.v[42] = c.lost;
     r.v[43] = c.broke;
+    r.v[64] = c.near;
     r.v[44] = (double)c.sums[6] / 1048576.0;
     if (G.skins) {
         for (int p = 0; p < 6; p++) r.v[53 + p] = c.dt > 0.0 ? (double)c.skin[p] / 1099511627776.0 / c.dt : 0.0;
@@ -2166,7 +2220,9 @@ FN void breaking(Ctl &c, double t0) {
     // Before a whole period there is no mean to judge by.
     const double slow = AT_REST * sqrt((G.grav[0] * G.grav[0] + G.grav[2] * G.grav[2]) + G.grav[1] * G.grav[1]) / G.w1;
     const bool known = c.t * G.w1 > 6.283185307179586 && 2.0 * c.kinetic_mean > slow * slow;
-    c.breaking = known ? fmax(0.0, c.loss_mean - KEPT_LOSS * G.w1 * (2.0 * c.kinetic_mean)) : 0.0;
+    const double holds = KEPT_LOSS * G.w1 * (2.0 * c.kinetic_mean);
+    c.breaking = known ? fmax(0.0, c.loss_mean - holds) : 0.0;
+    c.near = known ? fmax(0.0, c.loss_mean / holds) : 0.0;
     if (c.breaking > 0.0) c.broke += c.t - t0;
     if (G.renew > 0.f && c.breaking > 0.0) {
         c.b_break = G.renew * (float)sqrt(c.breaking);

@@ -596,6 +596,26 @@ impl Case {
         }
     }
 
+    /// How high the liquid stands above the tank's lowest point at the start,
+    /// m, and its volume, m3: where one region of liquid covers the tank from
+    /// its floor up to a level.
+    pub fn stands(&self) -> Option<(f64, f64)> {
+        let up = self.up()?;
+        let mut stated = self.regions.iter().filter(|r| r.alpha.is_some());
+        let (r, None) = (stated.next()?, stated.next()) else { return None };
+        let covers = (0..3).all(|d| r.min[d] <= self.min[d] && (d == up || r.max[d] >= self.max[d]));
+        if !(covers && r.alpha == Some(1.0) && self.alpha == 0.0) {
+            return None;
+        }
+        let (floor, top) = self.tank.as_ref().map_or((self.min[up], self.max[up]), |t| t.span(up, self.min, self.max));
+        let level = r.max[up].min(top);
+        let volume = match &self.tank {
+            Some(t) => t.up_to(up, level, self.min, self.max),
+            None => (0..3).filter(|d| *d != up).map(|d| self.max[d] - self.min[d]).product::<f64>() * (level - floor),
+        };
+        (level > floor).then_some((nine_digits(level - floor), volume))
+    }
+
     /// Another mesh for the same box.
     pub fn set_cells(&mut self, cells: [usize; 3]) -> Result<()> {
         if self.two_d() && cells[2] != 1 {

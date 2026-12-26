@@ -339,7 +339,7 @@ fn v3_an_old_run_is_used_again_only_for_the_same_case_and_program() {
 
 #[test]
 fn the_mass_is_judged_only_against_a_run_that_can_tell() {
-    const OURS: [&str; 3] = ["energyLoss", "breakingLoss", "renewalVelocity"];
+    const OURS: [&str; 4] = ["energyLoss", "breakingLoss", "renewalVelocity", "breakingRatio"];
     let of = |r: &Outcome, name: &str| verdicts(&r.csv).into_iter().find(|v| v.0 == name).unwrap_or_else(|| panic!("{name}\n{}", r.said)).1;
     let mass = |r: &Outcome| {
         let (m, rate) = (of(r, "evaporatedMass"), of(r, "evaporationRate"));
@@ -353,7 +353,7 @@ fn the_mass_is_judged_only_against_a_run_that_can_tell() {
     let out = place("judge");
     let case = nitrogen(&out);
     let good = plain(&case, "1", "2", &out.join("good"));
-    let lawless = without(&good, &[OURS[0], OURS[1], OURS[2], "meanLayerAge"]);
+    let lawless = without(&good, &[OURS[0], OURS[1], OURS[2], OURS[3], "meanLayerAge"]);
     for f in [1.0, 0.05] {
         let r = verify(&case, "1", &place("judge_cells"), &edit(&lawless, "evaporatedMass", |_, m| f * m), "", &en);
         assert!(r.whole && mass(&r) == "noMeasure" && of(&r, "centroidPath") == "agrees", "{}", r.md);

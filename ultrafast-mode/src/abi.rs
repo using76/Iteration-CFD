@@ -161,6 +161,7 @@ pub struct Ctl {
     pub breaking: f64,
     pub lost: f64,
     pub broke: f64,
+    pub near: f64,
     pub depth: f64,
     pub busy: i32,
     pub too_old: f32,
@@ -180,7 +181,7 @@ pub struct Ctl {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Row {
-    pub v: [f64; 64],
+    pub v: [f64; 65],
 }
 
 #[repr(C)]

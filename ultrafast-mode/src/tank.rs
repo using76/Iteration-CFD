@@ -316,7 +316,8 @@ impl Tank {
         self.up_to(1, max[1], min, max)
     }
 
-    fn up_to(&self, up: usize, y: f64, min: [f64; 3], max: [f64; 3]) -> f64 {
+    /// What of the tank lies below `y`, m3.
+    pub fn up_to(&self, up: usize, y: f64, min: [f64; 3], max: [f64; 3]) -> f64 {
         let (lo, hi) = self.span(up, min, max);
         let y = y.clamp(lo, hi);
         points(100).map(|a| self.section(up, lo + a * (y - lo), min, max)).sum::<f64>() / 200.0 * (y - lo)
@@ -338,7 +339,8 @@ impl Tank {
         once(asked, || (self.level_of(up, share * self.up_to(up, max[up], min, max), min, max, 40), 0.0)).0
     }
 
-    fn span(&self, up: usize, min: [f64; 3], max: [f64; 3]) -> (f64, f64) {
+    /// Where the tank begins and ends along `up`.
+    pub fn span(&self, up: usize, min: [f64; 3], max: [f64; 3]) -> (f64, f64) {
         let e = self.extent();
         ((self.centre[up] - e[up]).max(min[up]), (self.centre[up] + e[up]).min(max[up]))
     }

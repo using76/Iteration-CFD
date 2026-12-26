@@ -224,13 +224,13 @@ fn the_program_writes_the_heat() {
     }
     let theirs = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../rust/src/bin/vof.rs")).unwrap();
     let (shared, ours) = HEAT_HEADER.split_once(",meanLayerAge").unwrap();
-    assert_eq!(ours, ",energyLoss,breakingLoss,renewalVelocity");
+    assert_eq!(ours, ",energyLoss,breakingLoss,renewalVelocity,breakingRatio");
     let shared = shared.strip_prefix(",liquidMassRate").unwrap();
     assert!(theirs.contains(&format!("\"{shared}\"")) && theirs.contains("liquidMassRate"), "ofgpu-vof's columns have changed");
     let h = std::fs::read_to_string(dir.join("tankHistory.csv")).unwrap();
     assert_eq!(h.lines().next(), Some(format!("{HEADER}{HEAT_HEADER}").as_str()));
     let last: Vec<f64> = h.lines().last().unwrap().split(',').map(|w| w.parse().unwrap()).collect();
-    assert_eq!(last.len(), 26);
+    assert_eq!(last.len(), 27);
     assert!(last[15] < 0.0 && last[16] > 0.0 && last[17] > 0.0 && last[20] > 0.0 && last[21] > 0.0 && last[22] > 0.0, "{last:?}");
     // the temperature is the last of the file's fields
     let name = std::fs::read_to_string(&case).unwrap().split("\"name\": \"").nth(1).unwrap().split('"').next().unwrap().to_string();

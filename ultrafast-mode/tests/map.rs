@@ -100,7 +100,7 @@ fn m1_a_map_is_its_runs_byte_for_byte() {
     let map = Csv::read(&out.join("map.csv"));
     assert_eq!(map.rows.len(), 24);
     let dir = place("singles");
-    let (mut n, mut broke) = (0, 0);
+    let (mut n, mut broke, mut held) = (0, 0, 0);
     for fill in FILL {
         for period in PERIOD {
             for amplitude in AMPLITUDE {
@@ -140,13 +140,27 @@ fn m1_a_map_is_its_runs_byte_for_byte() {
                 let loss = h.column("breakingLoss");
                 let time: f64 = (1..t.len()).filter(|i| loss[*i] > 0.0).map(|i| t[i] - t[i - 1]).sum();
                 assert!((row("brokenShare") - time / 9.0).abs() < 1e-9);
+                let near = h.column("breakingRatio").into_iter().fold(0.0, f64::max);
+                assert_eq!(row("breakingRatio"), near);
+                assert_eq!(near > 1.0, time > 0.0);
+                let close = near > 0.5 && time == 0.0;
+                assert_eq!(map.rows[n][map.at("warnings")].contains("nearBreaking"), close, "{:?}", map.rows[n]);
                 assert_eq!(map.rows[n][map.at("trust")] == "no", time > 0.0 || 5.0 * w > 9.0, "{:?}", map.rows[n]);
+                assert!((row("liquidHeight") / (0.8 * fill) - 1.0).abs() < 1e-8);
+                held += usize::from(close);
                 broke += usize::from(time > 0.0);
                 n += 1;
             }
         }
     }
-    println!("[M1] 24 rows of a map against 24 runs by hand: the same bytes; {broke} of them broke");
+    // near to breaking is a note, not distrust, and the report says so
+    let is = |r: &Vec<String>, trust: &str, codes: &str| r[map.at("trust")] == trust && r[map.at("warnings")] == codes;
+    let (good, near) = (map.rows.iter().filter(|r| r[map.at("trust")] == "yes").count(), map.rows.iter().filter(|r| is(r, "yes", "nearBreaking")).count());
+    assert!(near > 0 && !map.rows.iter().any(|r| is(r, "no", "nearBreaking")));
+    let md = std::fs::read_to_string(out.join("map.md")).unwrap();
+    assert!(md.contains(&format!("The figures of {good} can be trusted ({near} of them near to breaking); 0 failed.")), "{md}");
+    assert!(md.contains("| yes (near to breaking) |") && !md.contains("no (near to breaking)"), "{md}");
+    println!("[M1] 24 rows of a map against 24 runs by hand: the same bytes; {broke} of them broke, {held} were near to it");
     assert!(broke > 0 && broke < 24, "both kinds are to be here");
 }
 
@@ -205,7 +219,14 @@ fn a_row_that_cannot_run_stays_with_its_reason() {
     assert_eq!(rows.len(), 3, "{map}");
     assert!(rows[1].contains(",no,closedAndBoiling;underFivePeriods"), "{map}");
     assert!(rows[2].contains(",failed,") && rows[2].contains("it would boil by itself, which is not solved"), "{map}");
-    assert!(std::fs::read_to_string(out.join("map.md")).unwrap().contains("## What failed"));
+    let md = std::fs::read_to_string(out.join("map.md")).unwrap();
+    assert!(md.contains("## What failed"));
+    // the reasons in words, in either language
+    assert!(md.contains("no (boiled while closed, under five natural periods)") && !md.contains("underFivePeriods"), "{md}");
+    let o = run(&[&args[..args.len() - 1], &["ko"]].concat());
+    assert!(!o.status.success());
+    let md = std::fs::read_to_string(out.join("map.md")).unwrap();
+    assert!(md.contains("아니요 (밀폐된 채 벽에서 끓음, 고유 주기 다섯 번보다 짧음)") && !md.contains("closedAndBoiling"), "{md}");
 }
 
 #[test]
@@ -267,6 +288,23 @@ fn check_refuses_what_a_run_refuses_and_needs_no_card() {
     assert!(o.status.success() && said(&o).contains("the case can be run"), "{}", said(&o));
     let o = blind(&["map", good.to_str().unwrap(), "-check", "-over", "fill=0.3:0.7:0.1", "-over", "roll.period=1,2"]);
     assert!(o.status.success() && said(&o).contains("10 of 10 can be run"), "{}", said(&o));
+    // the period of a box, omega^2 = g k tanh(k d) with k = pi / 1.2 m, at each fill once
+    for (fill, d) in [(0.3, 0.24f64), (0.5, 0.4), (0.7, 0.56)] {
+        let k = std::f64::consts::PI / 1.2;
+        let own = 2.0 * std::f64::consts::PI / (9.81 * k * (k * d).tanh()).sqrt();
+        let line = format!("  natural period, fill={fill} ({d} m high): {own:.4} s; the run is {:.1} of them", 9.0 / own);
+        assert_eq!(said(&o).matches(&line).count(), 1, "{line}\n{}", said(&o));
+    }
+    // plates across the way of the slosh shorten nothing, they lengthen it
+    let plates = r#""tank": { "shape": "box", "baffles": [ { "normal": "x", "at": 0.6, "max": [1.2, 0.3, 0.8] } ] },"#;
+    let plated = dir.join("plated.jsonc");
+    std::fs::write(&plated, tank(plates, 0.4, still)).unwrap();
+    let o = blind(&["map", plated.to_str().unwrap(), "-check", "-over", "roll.period=1,2"]);
+    let period = |o: &Output| said(o).split("m high): ").nth(1).and_then(|w| w.split(' ').next()?.parse::<f64>().ok()).unwrap_or_else(|| panic!("{}", said(o)));
+    let bare = blind(&["map", good.to_str().unwrap(), "-check", "-over", "roll.period=1,2"]);
+    assert!(said(&bare).contains("natural period, the liquid (0.4 m high): "), "{}", said(&bare));
+    println!("[check] a box 0.4 m full: {} s; with a plate to 0.3 m {} s", period(&bare), period(&o));
+    assert!(period(&o) > 1.02 * period(&bare));
     assert!(!dir.join("good_map").exists(), "-check writes nothing");
     let o = blind(&["map", good.to_str().unwrap(), "-over", "fill=0.3,0.5"]);
     assert!(!o.status.success() && said(&o).contains("no CUDA device"), "{}", said(&o));

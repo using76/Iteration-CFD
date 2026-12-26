@@ -17,6 +17,11 @@ use crate::{Error, Result};
 
 pub const HEADER: &str = "t,tx,ty,tz,rx,ry,rz,geffx,geffy,geffz,liquidVolume,cx,cy,cz,interfaceArea";
 
+/// From this `breakingRatio` on a surface that did not break is near to it: with finer
+/// cells it may break and pass several times the heat. The bar misses none of the
+/// runs of THEORY.md 9.4 it was set by; most that pass it hold on every mesh.
+pub const NEAR: f64 = 0.5;
+
 /// What a case with phase change adds: `ofgpu-vof`'s columns with InterfaceHeat
 /// (rust/SPEC-LIT.md 20.16), then `meanLayerAge`, s: the age at which the
 /// whole surface would pass the heat it passes, (sum A / sum A tau^-1/2)^2. The
@@ -25,8 +30,9 @@ pub const HEADER: &str = "t,tx,ty,tz,rx,ry,rz,geffx,geffy,geffz,liquidVolume,cx,
 /// Then (THEORY.md 9.4) what liquid and gas lose of their mechanical energy per kg
 /// of the liquid and how much of that is breaking, W/kg, means over a natural period; and the
 /// velocity at which the liquid renews its surface, `q / (rho cp dT)` over the
-/// area at rest, m/s, dT the mean superheat of the liquid.
-pub const HEAT_HEADER: &str = ",liquidMassRate,evaporatedMass,liquidHeat,vapourHeat,interfaceAreaLinks,meanHTC,borPerDay,meanLayerAge,energyLoss,breakingLoss,renewalVelocity";
+/// area at rest, m/s, dT the mean superheat of the liquid. Last the loss over what
+/// a wave that holds may lose: above 1 the surface breaks, 0 in the first period.
+pub const HEAT_HEADER: &str = ",liquidMassRate,evaporatedMass,liquidHeat,vapourHeat,interfaceAreaLinks,meanHTC,borPerDay,meanLayerAge,energyLoss,breakingLoss,renewalVelocity,breakingRatio";
 
 /// What a case with `vof.gasSpace` adds after them (THEORY.md 14): the gas's
 /// pressure, Pa; saturation at it, K; the gas's mass, kg, and mean temperature,
@@ -76,6 +82,8 @@ pub struct HeatRow {
     pub lost: f64,
     /// How long the surface has been breaking, s.
     pub broke: f64,
+    /// The loss over what a wave that holds may lose; above 1 the surface breaks.
+    pub near: f64,
     /// `None` without a superheat or a surface at rest.
     pub renewal: Option<f64>,
 }
@@ -110,6 +118,7 @@ pub fn heat_columns(case: &Case, r: &Row, liquid0: f64) -> Option<HeatRow> {
         breaking: r.v[41],
         lost: r.v[42],
         broke: r.v[43],
+        near: r.v[64],
         renewal: (mean.abs() >= 1e-6 && still > 0.0).then(|| per(r.v[27]) / (still * mean)),
     })
 }
@@ -194,8 +203,8 @@ impl History {
             let htc = q.htc.map(|v| format!("{v:e}")).unwrap_or_default();
             let k = q.renewal.map(|v| format!("{v:e}")).unwrap_or_default();
             line.push_str(&format!(
-                ",{:e},{:e},{:e},{:e},{:e},{htc},{:e},{:e},{:e},{:e},{k}",
-                q.liquid_mass_rate, q.evaporated, q.liquid_heat, q.vapour_heat, q.area, q.bor, q.age, q.loss, q.breaking
+                ",{:e},{:e},{:e},{:e},{:e},{htc},{:e},{:e},{:e},{:e},{k},{:e}",
+                q.liquid_mass_rate, q.evaporated, q.liquid_heat, q.vapour_heat, q.area, q.bor, q.age, q.loss, q.breaking, q.near
             ));
         }
         for x in gas_columns(case, r).iter().flatten() {
