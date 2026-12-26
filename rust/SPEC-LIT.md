@@ -765,6 +765,9 @@ res    = Σ|b - A·psi| / norm
 which measures the residual against the range the operator spans on this
 problem rather than against an absolute scale.
 
+*(SPD-01b)* The test is made after every iteration (or every `checkInterval`th, §113.3) on the device, and the
+iterations stop there; the host learns the count later, in one read a solve (§113.6).
+
 ### 8.5 Direct Poisson solve by FFT
 
 **Swarztrauber, *SIAM Review* 19 (1977) 490–501**; Press et al., *Numerical
@@ -5633,8 +5636,41 @@ some 12 % between the two runs on the shared card, the wall by far more, so it i
 | together | 4419 | 95.7 | 613 | 18.2 | |
 
 So the solves cost the card a 35th of what they did, and a step a fifth. What is left is waiting: the
-kernels are 20 % of the wall (53 % in a quieter hour, at 25.5 ms a step), and a step reads 53 numbers back and waits for the card some 57 times, most of
+kernels are 20 % of the wall (53 % in a quieter hour, at 25.5 ms a step), and a step read 53 numbers back and waited for the card some 57 times, most of
 them in the solves of `U` and of `p_rgh`.
+
+*(SPD-01b)* Since §113.6 a step reads five times. Calls a step that copy to the host or wait for the card, the mean over the
+steps after the third as Nsight Systems lists them, on steps that print nothing; a read is now one copy the host waits in, so the
+last column is the round trips too:
+
+| case, build | `p_rgh` by | copies + waits before | after |
+|---|---|---|---|
+| column, 400,000 cells, f64 | cartesianMG | 53.4 + 56.6 | 5.0 + 0 |
+| the same | DIC | 300.8 + 551.5 | 9.2 + 0 |
+| the same, single | cartesianMG | 64.4 + 61.7 | **15.5** + 0 |
+| §20.6's kOmegaSST tank with its history, 2,000, f64 | cartesianMG | 45.1 + 36.2 | 7.0 + 0 |
+| the same, single | cartesianMG | 54.5 + 38.2 | 17.4 + 0 |
+
+The bar was 12 with cartesianMG, on the column: held in f64, **missed** under `single`, where each outer step of the refinement (§118.4)
+is judged on the host. The three of `U` are one read, `p_rgh` three, the end of the step one; DIC's count moves
+by a third from step to step. Launches grow by 8 to 21 %, of kernels that return at
+once. Before and after by turns, five pairs each, on a card other programs held at 30 to 100 %; the median ratio, and
+the best and the median time of a step in ms:
+
+| case, f64 | `p_rgh` by | before / after | best | median |
+|---|---|---|---|---|
+| the shipped sloshing case, 2,000 cells | DIC | 1.37 | 44.5, 41.8 | 90.8, 52.1 |
+| the same | cartesianMG | 1.22 | 14.1, 15.9 | 24.6, 20.3 |
+| column, 50,000 | DIC | 1.19 | 94.3, 87.7 | 203, 127 |
+| the same | cartesianMG | 1.31 | 48.0, 18.7 | 60.7, 41.0 |
+| column, 400,000 | DIC | 0.98 | 328, 271 | 442, 451 |
+| the same | cartesianMG | 1.15 | 68.0, 62.8 | 105.5, 91.5 |
+
+With DIC on 400,000 cells the kernels fill the step and nothing is won or lost beyond the scatter, which is 20 % in a pair.
+Under `single`, on a card at 98 to 100 %, the median ratios in the same order: 0.99, 1.19, 1.35, 1.13, 0.97, 1.17.
+
+What is written is byte for byte what it was, in both builds, with DIC, GAMG and cartesianMG: fields, checkpoints,
+histories and printed residuals and counts.
 
 **Not claimed.** Anything for a mesh with a hole or a body-fitted one: GAMG and DIC
 are what they were. Cells far from cubes: the 2:1.6:1 of §141.13 take 15 to
@@ -39666,13 +39702,11 @@ within its tolerance, as §113.3 says.
 
 ### 113.5 What this does not do
 
-- **It does not remove the drain.** A checking solve still waits on a pinned copy of
-  the flag every `check_interval` sweeps. Removing the wait needs a read the host polls
-  instead of waiting on: a ring of events, or a loop the device ends itself with a
-  conditional graph node. Neither is attempted.
-- **It does not make the interval free.** The sweeps after convergence still update the
-  solution, so the interval is part of the answer. A loop whose updates stop on the
-  device at the converged sweep would make any interval give the interval-1 answer. It
+- **It does not remove the drain.** A checking solve still waited on a pinned copy of
+  the flag every `check_interval` sweeps. *(SPD-01b)* §113.6 removes it.
+- **It does not make the interval free.** The test is made only at the interval's
+  multiples, so the interval is part of the answer, also with §113.6. Testing every
+  sweep on the device would make any interval give the interval-1 answer. It
   would also change the answer of every path that sets its own interval today (§113.3),
   so it is a numerics decision and was not taken.
 - `src/distsolve.rs` still launches the one-thread kernels. Its reductions finish in
@@ -39681,6 +39715,58 @@ within its tolerance, as §113.3 says.
 - No JSONC key: a JSONC case's linear solvers take the default interval.
 - The timings are from a shared card, and each row says how loaded it was. None of them
   is an idle-card figure; the quietest-window table is the closest. None replaces §81.12.
+
+### 113.6 The solve stands still by itself, and the host reads it once (SPD-01b)
+
+*Sources:* §8, §21, §113.1, §118.4 and §141.13 of this document. No GPL-licensed source was consulted.
+
+In a step of 400,000 cells the host waited for the card 53 times, most of it for the flags of `U` and
+`p_rgh` (§20.18). Now it waits when it has a decision to take. No tolerance, test, order of operations or
+count changed: every number is the one it was.
+
+**The stop word.** `cuda/krylov.cu` is `solver.cu`, `precon.cu` and `cartesian_mg.cu` once more, each kernel
+of an iteration with a first line that returns when the module's stop word is set: the product, the sweeps,
+the reductions, the updates, the V-cycle, the test. The test sets the word, and beside it the iteration that met
+it; the test itself stands still too, so `res` stays what it was. Iterations sent past the end change no bit. The
+kernels of the other modules are, instruction for instruction, what they were, so §138's parts,
+the block solid of §109 and a fixed-iteration solve launch what they launched. GAMG's cycle has no such line
+(its kernels are its own): one cycle too many costs its time and is not used.
+
+**How many are sent.** The workspace remembers what the last two solves took of the same unknown, the same
+place in the step (the corrector of `p_rgh`) and the same correction of a refinement. It sends one more than the last up to 16, and
+exactly as many with GAMG; above 16 the lesser of the two, since DIC's count on a moving tank went 64, 123, 64, 124 from
+step to step; without a memory 1, 1, 2, 4, 8 and then 16. Behind them go what closes the
+solve, the true residual and one kernel that gathers the word, the count, the three residuals and the
+symmetry of the matrix in 12 numbers: one copy, which the host waits in. Where the word is not set, more go out, an 8th of
+the last count or of those sent at a time. The count reported is the word's, or `maxIter`; NaN never sets the word, as it
+never met the test.
+
+**Symmetry** (§8.2, §21): the four numbers stay on the card, the comparison is made there before the first iteration,
+and a matrix it refuses sets the word to 2, so `psi` does not move; the host words the refusal as before. The part of the
+faces with a partner is launched only on a mesh that has one.
+
+**Three components.** `ofgpu-vof` sends the three solves of `U` one after another into three places and reads
+them once. A kernel behind each writes the component into `U` if its solve stopped. One that had not is
+solved again alone from the `U` it started from, waited for. In f64 only.
+
+**Under `single`** the refinement of §118.4 divides by a residual on the host. The correction and the next residual go
+out behind the inner solve, the correction with a line that lets it act only on a solve that converged,
+so an outer step is one read where it was one for each inner iteration and two.
+
+**What a step reads at its end.** The continuity error, the Courant rate the next step's sub-cycles are counted from,
+and, if a history is written, its row with §20.16's ledger are gathered in one block and read once. A
+rate or a row is dropped when a field it was made of is handed out to be written, and measured anew
+when it is asked for; a build with debug assertions measures the rate anew at every use and compares the bits. The host still reads
+in mid-step the rate at the first step, after `phi` was written, in the second and later outer correctors, and
+with phase change, whose coefficients belong to the step that begins. The least and the largest of `alpha`,
+`T` and `mdot` in a printed line are found on the card, by the host's own rule: NaN skipped, the first
+of equal values kept.
+
+**Proof** (`tests/vof_waits.rs`, both builds): eight pairs of solver and preconditioner, ended by the test, at an interval
+of 3, by `minIter`, `maxIter`, `maxIter 0`, at once and with NaN, each solved with 0, 1, 2 and 40 iterations pretended as the
+last count: `psi`, count, flag and residuals bit for bit, and in f64 those of a solve of that many iterations with no test at
+all. The refusal of an asymmetric matrix. A rolling tank whose every solve goes out too short or far too long, with
+its history read with the step or after it. A flux and a volume share written between two steps. What it saves is in §20.18.
 
 ---
 
@@ -64566,11 +64652,10 @@ not on 128^3 in 600 iterations.
 **Launches.** The index maps are made once a run. A solve gathers the coefficients and sums them onto
 the levels, one launch for each level above 4096 cells and one for all the rest. An iteration is four
 launches of its own (`p = z + beta p` with `A p` and `p.Ap`; `alpha`; both updates with `sum|r|`; the
-test) with one for `beta`, and the cycle, recorded once as a CUDA graph and launched as one call: both
+test) with one for `beta`, and the cycle, recorded as a CUDA graph and launched as one call: both
 sweeps before the correction in one pass, the correction with the first sweep after it in another, the
-last sweep of the finest level with `r.z`, and the levels of at most 4096 cells in one kernel. The flag
-of an iteration is copied out and the next cycle is launched before the host waits for it: one wait an
-iteration, during which the device works, and at the end one cycle is wasted that the answer never sees.
+last sweep of the finest level with `r.z`, and the levels of at most 4096 cells in one kernel. The host
+sends the iterations ahead and reads the solve once (§113.6).
 
 **Gates** (`tests/vof_cartesian_mg.rs`, both builds).
 

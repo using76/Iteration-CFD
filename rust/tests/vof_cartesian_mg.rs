@@ -40,11 +40,12 @@ use serde_json::{json, Value};
 const SINGLE: bool = cfg!(feature = "single");
 
 /// The rows that miss their bar and are recorded so (SPEC-LIT 141.13, 20.18):
-/// printed MISSED, and no failure.
-const RECORDED: [&str; 3] = [
-    "P2 [100, 81, 50] on [1.0, 0.81, 0.5], graded 20, open true, over the coarser mesh",
-    "P2 [100, 81, 50] on [1.0, 0.81, 0.5], graded 20, open false, over the coarser mesh",
-    "P3 ras U, of its range",
+/// printed MISSED, and no failure up to a second bound a little above what
+/// they measured: 1.25 times 2.1 | 2.0, and 3 times 1.6e-6.
+const RECORDED: [(&str, f64); 3] = [
+    ("P2 [100, 81, 50] on [1.0, 0.81, 0.5], graded 20, open true, over the coarser mesh", 2.7),
+    ("P2 [100, 81, 50] on [1.0, 0.81, 0.5], graded 20, open false, over the coarser mesh", 2.5),
+    ("P3 ras U, of its range", 4.8e-6),
 ];
 
 #[derive(Default)]
@@ -54,8 +55,9 @@ impl Rows {
     fn at_most(&mut self, what: &str, v: f64, bar: f64) {
         let ok = v <= bar;
         println!("[141.13] {}{what}: {v:.4e} (at most {bar:.1e})", if ok { "" } else { "MISSED: " });
-        if !ok && !RECORDED.contains(&what) {
-            self.0.push(format!("{what}: {v:e} > {bar:e}"));
+        let bound = RECORDED.iter().find(|r| r.0 == what).map_or(bar, |r| r.1);
+        if !(v <= bound) {
+            self.0.push(format!("{what}: {v:e} > {bound:e}"));
         }
     }
 
@@ -363,6 +365,10 @@ fn p2(coarse: [usize; 3], fine: [usize; 3]) {
             if bar.is_infinite() {
                 let missed = if b > 15.0 || b > 1.5 * a { "MISSED (recorded, SPEC-LIT 141.13): " } else { "" };
                 println!("[141.13] {missed}{what}: {a} and {b} iterations (at most 15)");
+                // Not worse than recorded: 1.25 times 17 | 18 on 64 cells a
+                // side and 18 | 20 on 128, f64 | f32.
+                let most = if fine[0] > 64 { 25.0 } else { 22.0 };
+                rows.at_most(&format!("{what}, against what is recorded"), b, most);
                 continue;
             }
             rows.at_most(&format!("{what}, iterations"), b, bar);

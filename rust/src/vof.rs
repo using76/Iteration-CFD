@@ -205,6 +205,7 @@ use crate::io::case::{read_solver_controls, SolverControls};
 use crate::io::contract::{unreadable, unsupported};
 use crate::io::dict::FoamDict;
 use crate::io::schemes::FvSchemes;
+use crate::krylov::Sent;
 use crate::ldu::GpuLduMatrix;
 use crate::ldu_ops::{self, LduKernels};
 use crate::mesh::{GpuMesh, HostMesh};
@@ -1282,6 +1283,9 @@ impl VofPhaseChange {
 /// reference-level fix.
 struct VofKernels {
     // vof.cu
+    put: CudaFunction,
+    range1: CudaFunction,
+    range2: CudaFunction,
     mixture: CudaFunction,
     face_unit_normal: CudaFunction,
     face_unit_normal_boundary: CudaFunction,
@@ -1340,6 +1344,9 @@ impl VofKernels {
         let s = KernelSet::new(gpu, crate::kernels::SIMPLE)?;
 
         Ok(Self {
+            put: v.func("vofPut")?,
+            range1: v.func("vofRangeStage1")?,
+            range2: v.func("vofRangeStage2")?,
             mixture: v.func("vofMixture")?,
             face_unit_normal: v.func("vofFaceUnitNormal")?,
             face_unit_normal_boundary: v.func("vofFaceUnitNormalBoundary")?,
@@ -1467,6 +1474,16 @@ pub struct Vof<'m> {
     /// `vofAdvance` still needs an array to read.
     b_zero: DevBuf<Scalar>,
     co_cell: DevBuf<Scalar>,
+
+    // ---- what the host reads (SPEC-LIT 113.6) ----------------------------
+    gather: Gather,
+    /// The largest rate of [`Self::launch_rate`] at the end of the last step,
+    /// 1/s: the next one's, unless `phi` has moved since.
+    next_rate: Option<Scalar>,
+    /// A driver writes a history: its row is measured with the step.
+    each_step: bool,
+    /// That row, until a field moves.
+    ended: Option<Ended>,
 
     // ---- surface tension and gravity (§20.4, §20.5) ----------------------
     kappa: GpuScalarField,
@@ -1626,6 +1643,98 @@ struct VofTankHistory {
     grad: DevBuf<Vec3>,
 }
 
+/// The numbers a step leaves for the host, brought in one copy (SPEC-LIT
+/// 113.6). Made once a run.
+pub(crate) struct Gather {
+    put: CudaFunction,
+    range: [CudaFunction; 2],
+    parts: DevBuf<f64>,
+    block: DevBuf<f64>,
+}
+
+impl Gather {
+    // Places in the block.
+    const CONTINUITY: usize = 0;
+    const RATE: usize = 1;
+    /// The liquid's volume, its three moments, the area and `mdot`'s sum.
+    const TANK: usize = 2;
+    /// [`InterfaceHeat::close_step`]'s two, then [`InterfaceHeat::measure`]'s.
+    pub(crate) const HEAT: usize = 8;
+    const RANGES: usize = 28;
+    pub(crate) const LEN: usize = 34;
+
+    fn new(gpu: &Gpu, vk: &VofKernels) -> Result<Self> {
+        Ok(Self {
+            put: vk.put.clone(),
+            range: [vk.range1.clone(), vk.range2.clone()],
+            parts: gpu.zeros(3 * 1024)?,
+            block: gpu.zeros(Self::LEN)?,
+        })
+    }
+
+    /// The one number of `x` into place `at`.
+    pub(crate) fn put(&mut self, gpu: &Gpu, x: &DevBuf<Scalar>, at: usize) -> Result<()> {
+        let mut out = self.block.slice_mut(at..at + 1);
+        // SAFETY: one value each.
+        unsafe {
+            gpu.stream().launch_builder(&self.put).arg(&mut out).arg(x).launch(cfg_for(1))?;
+        }
+        Ok(())
+    }
+
+    /// `sum x` over `n` cells into place `at`, reduced in f64 in both builds.
+    pub(crate) fn sum(
+        &mut self,
+        gpu: &Gpu,
+        k: &SolverKernels,
+        ws: &mut SolverWorkspace,
+        x: &DevBuf<Scalar>,
+        n: usize,
+        at: usize,
+    ) -> Result<()> {
+        solver::device_sum(gpu, k, &mut ws.num, x, &mut ws.partials, n)?;
+        self.put(gpu, &ws.num, at)
+    }
+
+    /// All of `x` from place `at` on.
+    pub(crate) fn copy(&mut self, gpu: &Gpu, x: &DevBuf<f64>, at: usize) -> Result<()> {
+        Ok(gpu.stream().memcpy_dtod(x, &mut self.block.slice_mut(at..at + x.len()))?)
+    }
+
+    /// The least and the largest of `x`, as a loop over it with `<` and `>`
+    /// finds them, into places `at` and `at + 1`.
+    fn range(&mut self, gpu: &Gpu, x: &DevBuf<Scalar>, n: usize, at: usize) -> Result<()> {
+        let nl = n as Label;
+        let (cfg, nparts) = solver::reduce_geometry(n);
+        let np = nparts as Label;
+        let mut out = self.block.slice_mut(at..at + 2);
+        // SAFETY: `parts` holds the three words of each of at most 1024
+        // blocks, `x` `n` values.
+        unsafe {
+            gpu.stream().launch_builder(&self.range[0]).arg(&mut self.parts).arg(x).arg(&nl).launch(cfg)?;
+            gpu.stream()
+                .launch_builder(&self.range[1])
+                .arg(&mut out)
+                .arg(&self.parts)
+                .arg(&np)
+                .launch(solver::one_block())?;
+        }
+        Ok(())
+    }
+
+    /// The block, in one copy that the host waits in.
+    fn read(&self, gpu: &Gpu) -> Result<[f64; Self::LEN]> {
+        let v = gpu.download(&self.block)?;
+        Ok(std::array::from_fn(|i| v[i]))
+    }
+}
+
+/// The history row of the step that has just ended.
+struct Ended {
+    tank: TankMeasure,
+    heat: Option<HeatMeasure>,
+}
+
 /// One row of `tankHistory.csv` (SPEC-LIT 20.14), from [`Vof::tank_measure`].
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct TankMeasure {
@@ -1767,7 +1876,7 @@ impl VofEnergy {
             grad_t: gpu.zeros(one(m.n_local()))?,
             scratch: GpuScalarField::zeros(gpu, m, "rhoCpNut")?,
             a: GpuLduMatrix::new(gpu, m)?,
-            ws: SolverWorkspace::for_mesh(gpu, m)?,
+            ws: SolverWorkspace::for_mesh(gpu, m)?.ready(gpu)?,
         })
     }
 }
@@ -1826,6 +1935,7 @@ impl<'m> Vof<'m> {
         if ctrl.p_solver.precon == crate::io::case::Preconditioner::CartesianMg {
             ws.set_cartesian_mg(crate::cartesian_mg::CartesianMg::new(gpu, hm)?)?;
         }
+        let ws = ws.ready(gpu)?;
 
         // SPEC-LIT 20.11: nothing for one Euler pass (D11).
         let phi_n1 = if ctrl.n_outer_correctors > 1 {
@@ -1851,6 +1961,9 @@ impl<'m> Vof<'m> {
             InterfaceGravity::Sharp => Some(VofSharpGravity::new(gpu, hm)?),
         };
 
+        let vk = VofKernels::new(gpu)?;
+        let gather = Gather::new(gpu, &vk)?;
+
         Ok(Self {
             m,
             props,
@@ -1861,7 +1974,7 @@ impl<'m> Vof<'m> {
             lduk: LduKernels::new(gpu)?,
             fldk: FieldKernels::new(gpu)?,
             solk: SolverKernels::new(gpu)?,
-            vk: VofKernels::new(gpu)?,
+            vk,
 
             alpha: GpuScalarField::zeros(gpu, m, "alpha")?,
             u: GpuVectorField::zeros(gpu, m, "U")?,
@@ -1893,6 +2006,11 @@ impl<'m> Vof<'m> {
             alpha_phi_sum: GpuSurfaceScalarField::zeros(gpu, m, "alphaPhiSum")?,
             b_zero: gpu.zeros(one(nbf))?,
             co_cell: gpu.zeros(one(n))?,
+
+            gather,
+            next_rate: None,
+            each_step: false,
+            ended: None,
 
             kappa: GpuScalarField::zeros(gpu, m, "kappa")?,
             kappa_f: GpuSurfaceScalarField::zeros(gpu, m, "kappaf")?,
@@ -1946,10 +2064,33 @@ impl<'m> Vof<'m> {
 
     // ---- accessors --------------------------------------------------------
 
+    /// A driver that asks for [`Self::tank_measure`] and
+    /// [`Self::interface_heat`] after every step says so once: they are then
+    /// measured with the step and read with it, and nothing waits for them.
+    pub fn measure_each_step(&mut self, on: bool) {
+        self.each_step = on;
+    }
+
+    /// A field moves: what the last step measured of it no longer holds.
+    fn moved(&mut self) {
+        self.next_rate = None;
+        self.ended = None;
+    }
+
+    /// [`SolverWorkspace::pretend_iterations`] on the step's own solves.
+    #[doc(hidden)]
+    pub fn pretend_iterations(&mut self, n: usize) {
+        self.ws.pretend_iterations(n);
+        if let Some(e) = self.energy.as_mut() {
+            e.ws.pretend_iterations(n);
+        }
+    }
+
     pub fn alpha(&self) -> &GpuScalarField {
         &self.alpha
     }
     pub fn alpha_mut(&mut self) -> &mut GpuScalarField {
+        self.moved();
         &mut self.alpha
     }
     pub fn u(&self) -> &GpuVectorField {
@@ -1968,6 +2109,7 @@ impl<'m> Vof<'m> {
         &self.phi
     }
     pub fn phi_mut(&mut self) -> &mut GpuSurfaceScalarField {
+        self.moved();
         &mut self.phi
     }
     /// The mixture density. `.f` and `.bf` only.
@@ -2073,6 +2215,7 @@ impl<'m> Vof<'m> {
     /// Call once, after the fields have been written through the `_mut`
     /// accessors, and before the first [`Vof::step`].
     pub fn initialise(&mut self, gpu: &Gpu) -> Result<()> {
+        self.moved();
         let m = self.m;
 
         // SPEC-LIT 120.14: the VOF-family triples from the initial alpha,
@@ -2139,6 +2282,7 @@ impl<'m> Vof<'m> {
     ///
     /// Call before [`Vof::initialise`], which seeds the mass flux from it.
     pub fn initialise_flux_from_velocity(&mut self, gpu: &Gpu) -> Result<()> {
+        self.moved();
         // The face values first: this reads `U.bf`, and a field that has been
         // written through `u_mut` but never evaluated carries whatever its
         // file's `value` entry held - which for a `zeroGradient` patch is
@@ -2169,6 +2313,7 @@ impl<'m> Vof<'m> {
     /// [`Vof::initialise`] call it first. Calling it again with nothing
     /// moved rewrites the same numbers.
     pub fn refresh_vof_family(&mut self, gpu: &Gpu) -> Result<()> {
+        self.ended = None;
         let (has_a, has_u, has_p) = (
             !self.alpha.vof_rules.is_empty(),
             !self.u.vof_rules.is_empty(),
@@ -2977,47 +3122,71 @@ impl<'m> Vof<'m> {
         Ok(())
     }
 
+    /// `vofCourant` of the current flux, per cell.
+    fn launch_courant(&mut self, gpu: &Gpu) -> Result<()> {
+        let m = self.m;
+        let n = m.n_cells;
+        let nl = n as Label;
+
+        let f = self.vk.courant.clone();
+        unsafe {
+            gpu.stream()
+                .launch_builder(&f)
+                .arg(&mut self.co_cell)
+                .arg(&self.phi.f)
+                .arg(&self.phi.bf)
+                .arg(&m.v)
+                .arg(&m.b_kind)
+                .arg(&m.cf_offset)
+                .arg(&m.cf_face)
+                .arg(&m.cf_own)
+                .arg(&m.bcf_offset)
+                .arg(&m.bcf_face)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+        }
+        Ok(())
+    }
+
+    /// The largest of the cells' rates into `ws.den`.
+    fn launch_rate(&mut self, gpu: &Gpu) -> Result<()> {
+        let n = self.m.n_cells;
+        let Self { solk, ws, co_cell, .. } = self;
+        solver::device_max_mag(gpu, solk, &mut ws.den, co_cell, &mut ws.partials, n)
+    }
+
+    /// The largest rate of the current flux, 1/s, read at once.
+    fn measured_rate(&mut self, gpu: &Gpu, dt: Scalar) -> Result<Scalar> {
+        self.launch_courant(gpu)?;
+        // SPEC-LIT 20.8 (D3): the transfer term's own rate.
+        self.phase_change_courant(gpu, dt)?;
+        self.launch_rate(gpu)?;
+        Ok(gpu.download(&self.ws.den)?[0])
+    }
+
     /// The `alpha` Courant number over `dt`, and the sub-cycle count it
     /// implies (§20.2).
     ///
-    /// The one host transfer the step makes for its own sake: eight bytes, and
-    /// unavoidable, because `n = ceil(Co/Co_max)` is a *count of kernel
-    /// launches* and the host is what issues them.
+    /// The host needs it, because `n = ceil(Co/Co_max)` is a *count of kernel
+    /// launches* and the host is what issues them. The flux is the one the
+    /// last step ended with, which measured it for this one; a transfer
+    /// between the phases adds a rate of its own that belongs to the step
+    /// that starts, and then it is read here.
     fn alpha_sub_cycles(&mut self, gpu: &Gpu, dt: Scalar) -> Result<(Label, Scalar)> {
-        let m = self.m;
-        let n = m.n_cells;
-        if n == 0 {
+        if self.m.n_cells == 0 {
             return Ok((1, 0.0));
         }
-        let nl = n as Label;
-
-        {
-            let f = self.vk.courant.clone();
-            unsafe {
-                gpu.stream()
-                    .launch_builder(&f)
-                    .arg(&mut self.co_cell)
-                    .arg(&self.phi.f)
-                    .arg(&self.phi.bf)
-                    .arg(&m.v)
-                    .arg(&m.b_kind)
-                    .arg(&m.cf_offset)
-                    .arg(&m.cf_face)
-                    .arg(&m.cf_own)
-                    .arg(&m.bcf_offset)
-                    .arg(&m.bcf_face)
-                    .arg(&nl)
-                    .launch(cfg_for(n))?;
+        let co_rate = match self.next_rate.take() {
+            Some(rate) => {
+                debug_assert_eq!(
+                    rate.to_bits(),
+                    self.measured_rate(gpu, dt)?.to_bits(),
+                    "phi has moved since the step that measured it"
+                );
+                rate
             }
-        }
-        // SPEC-LIT 20.8 (D3): the transfer term's own rate.
-        self.phase_change_courant(gpu, dt)?;
-
-        {
-            let Self { solk, ws, co_cell, .. } = self;
-            solver::device_max_mag(gpu, solk, &mut ws.den, co_cell, &mut ws.partials, n)?;
-        }
-        let co_rate = gpu.download(&self.ws.den)?[0];
+            None => self.measured_rate(gpu, dt)?,
+        };
 
         // The compression flux is bounded by c_alpha times the advective one
         // (|n_f·Sf| <= |Sf|), so this never underestimates the total.
@@ -3084,6 +3253,7 @@ impl<'m> Vof<'m> {
     /// those the step's first pass took from its start state; the rate is
     /// still re-accumulated from 0 and applied in every sub-cycle.
     fn solve_alpha_pass(&mut self, gpu: &Gpu, dt: Scalar, refresh_mass_transfer: bool) -> Result<(Label, Scalar)> {
+        self.ended = None;
         let m = self.m;
         let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
         if n == 0 {
@@ -3950,40 +4120,70 @@ impl<'m> Vof<'m> {
             return Ok(perf);
         }
 
+        // The three go out one after another and are read together. One that
+        // had not stopped has left its part of `U` alone and is solved again.
+        let mut sent = [None; 3];
         for c in 0..3 {
-            let cmpt = c as Label;
-            {
-                let Self { vk, uc, u, .. } = self;
-                launch_component(gpu, &vk.vec_component, &mut uc.f, &u.f, cmpt, n)?;
-            }
-            {
-                let nl = n as Label;
-                let f = self.vk.solve_source.clone();
-                unsafe {
-                    gpu.stream()
-                        .launch_builder(&f)
-                        .arg(&mut self.a.source)
-                        .arg(&self.su)
-                        .arg(&self.force)
-                        .arg(&m.v)
-                        .arg(&cmpt)
-                        .arg(&nl)
-                        .launch(cfg_for(n))?;
+            sent[c] = self.solve_component(gpu, c, true, &mut perf[c])?;
+        }
+        if sent.iter().any(Option::is_some) {
+            let ends = self.ws.read_sent(gpu)?;
+            for c in 0..3 {
+                let Some(s) = &sent[c] else { continue };
+                match ends[c].performance(s, &self.ctrl.u_solver, &mut self.ws.ahead)? {
+                    Some(p) => perf[c] = p,
+                    None => {
+                        self.solve_component(gpu, c, false, &mut perf[c])?;
+                    }
                 }
             }
-
-            {
-                let Self { solk, uc, a, ws, ctrl, .. } = self;
-                perf[c] = solver::solve(gpu, solk, &mut uc.f, a, m, ws, &ctrl.u_solver)?;
-            }
-
-            let Self { vk, uc, u, .. } = self;
-            launch_set_component(gpu, &vk.set_component, &mut u.f, &uc.f, cmpt, n)?;
         }
 
         field_ops::correct_boundary_conditions_vector(gpu, &self.fldk, &mut self.u, m)?;
 
         Ok(perf)
+    }
+
+    /// Component `c` of the predictor's solve, into `U`. Where it may stay
+    /// `unread` and does, what [`SolverWorkspace::read_sent`] then brings is
+    /// its end.
+    fn solve_component(&mut self, gpu: &Gpu, c: usize, unread: bool, perf: &mut SolverPerformance) -> Result<Option<Sent>> {
+        let m = self.m;
+        let n = m.n_cells;
+        let cmpt = c as Label;
+        {
+            let Self { vk, uc, u, .. } = self;
+            launch_component(gpu, &vk.vec_component, &mut uc.f, &u.f, cmpt, n)?;
+        }
+        {
+            let nl = n as Label;
+            let f = self.vk.solve_source.clone();
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&f)
+                    .arg(&mut self.a.source)
+                    .arg(&self.su)
+                    .arg(&self.force)
+                    .arg(&m.v)
+                    .arg(&cmpt)
+                    .arg(&nl)
+                    .launch(cfg_for(n))?;
+            }
+        }
+
+        let Self { solk, vk, uc, u, a, ws, ctrl, .. } = self;
+        ws.ahead.nth = c;
+        // A refined solve is read once a correction (SPEC-LIT 118.4).
+        ws.ahead.unread = unread && cfg!(not(feature = "single"));
+        let solved = solver::solve(gpu, solk, &mut uc.f, a, m, ws, &ctrl.u_solver);
+        ws.ahead.unread = false;
+        *perf = solved?;
+        let sent = ws.ahead.sent.take();
+        match &sent {
+            Some(s) => ws.leave_unread(gpu, s, c, &mut u.f, &uc.f, n)?,
+            None => launch_set_component(gpu, &vk.set_component, &mut u.f, &uc.f, cmpt, n)?,
+        }
+        Ok(sent)
     }
 
     /// `rAU`, `HbyA`, `rAU_f` and `phi_HbyA` (§5.1).
@@ -4181,6 +4381,7 @@ impl<'m> Vof<'m> {
     /// `phi = phi_HbyA - rAU_f |Sf| snGrad(p_rgh)` and
     /// `U = HbyA + rAU · force`.
     fn correct_flux_and_velocity(&mut self, gpu: &Gpu) -> Result<()> {
+        self.moved();
         let m = self.m;
         let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
 
@@ -4375,14 +4576,7 @@ impl<'m> Vof<'m> {
         // the force it was solved with.
         self.weigh_liquid(gpu, dt)?;
 
-        // SPEC-LIT 20.16: the step's mass and heat into the ledger.
-        self.close_interface_heat(gpu, dt)?;
-
-        let continuity_error = if self.ctrl.report_continuity {
-            self.continuity_error(gpu)?
-        } else {
-            0.0
-        };
+        let continuity_error = self.read_the_end(gpu, dt)?;
         self.steps_taken += 1;
         self.dt_old = dt;
 
@@ -4395,6 +4589,39 @@ impl<'m> Vof<'m> {
             energy: energy_perf,
             n_outer,
         })
+    }
+
+    /// What the host reads of a step, once, at its end (SPEC-LIT 113.6): the
+    /// ledger of SPEC-LIT 20.16, the continuity error it returns, the rate
+    /// the next step's sub-cycles follow from, and the history's row.
+    fn read_the_end(&mut self, gpu: &Gpu, dt: Scalar) -> Result<Scalar> {
+        let heat = self.launch_ledger(gpu)?;
+        let continuity = self.ctrl.report_continuity;
+        if continuity {
+            self.launch_continuity(gpu)?;
+            self.gather.put(gpu, &self.ws.den, Gather::CONTINUITY)?;
+        }
+        let rate = self.phase_change.is_none();
+        if rate {
+            self.launch_courant(gpu)?;
+            self.launch_rate(gpu)?;
+            self.gather.put(gpu, &self.ws.den, Gather::RATE)?;
+        }
+        if self.each_step {
+            self.launch_tank(gpu)?;
+            self.launch_heat(gpu)?;
+        }
+        if !(heat || continuity || rate || self.each_step) {
+            return Ok(0.0);
+        }
+        let v = self.gather.read(gpu)?;
+        self.close_ledger(&v, dt);
+        self.next_rate = rate.then_some(v[Gather::RATE] as Scalar);
+        if self.each_step {
+            let tank = self.tank_of(&v);
+            self.ended = Some(Ended { tank, heat: self.heat_of(&v, tank.liquid_volume) });
+        }
+        Ok(if continuity { v[Gather::CONTINUITY] as Scalar } else { 0.0 })
     }
 
     /// One outer pass of [`Self::step_impl`] (SPEC-LIT 20.11, D2 (b)-(f)):
@@ -4441,14 +4668,15 @@ impl<'m> Vof<'m> {
         *u_perf = self.momentum_predictor(gpu, dt, relax)?;
 
         // §5.4.
-        for _ in 0..self.ctrl.n_correctors {
+        for corrector in 0..self.ctrl.n_correctors {
             self.rhie_chow(gpu)?;
 
-            for _ in 0..=self.ctrl.n_non_orth_correctors {
+            for again in 0..=self.ctrl.n_non_orth_correctors {
                 self.assemble_pressure(gpu)?;
                 {
                     // SPEC-LIT 20.10: the backend when p_rgh names GAMG.
                     let Self { p_gamg, solk, p_rgh, a_p, ws, ctrl, .. } = self;
+                    ws.ahead.nth = (corrector * (ctrl.n_non_orth_correctors + 1) + again) as usize;
                     *p_perf = match p_gamg.as_mut() {
                         Some(b) => b.solve(gpu, &mut p_rgh.f, a_p, m)?,
                         None => solver::solve(gpu, solk, &mut p_rgh.f, a_p, m, ws, &ctrl.p_solver)?,
@@ -4545,6 +4773,7 @@ impl<'m> Vof<'m> {
     /// boundary faces (Rhie-Chow rebuilds `phi` from `HbyA` without reading
     /// it, so nothing is lost).
     fn outer_alpha_flux(&mut self, gpu: &Gpu) -> Result<()> {
+        self.moved();
         let m = self.m;
         let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
         let Self { fldk, vk, alpha, phi, phi_n1, .. } = self;
@@ -4779,13 +5008,28 @@ impl<'m> Vof<'m> {
     /// SPEC-LIT 20.16's ledger and the interface's last solve; `None` without
     /// InterfaceHeat. Reads the solver's fields and writes none of them.
     pub fn interface_heat(&mut self, gpu: &Gpu) -> Result<Option<HeatMeasure>> {
-        if self.phase_change.as_ref().is_none_or(|pc| pc.heat.is_none()) {
+        if let Some(e) = &self.ended {
+            return Ok(e.heat);
+        }
+        if !self.launch_heat(gpu)? {
             return Ok(None);
         }
-        let liquid = f64::from(self.phase_volume(gpu)?);
-        let Self { m, solk, ws, alpha, phase_change, .. } = self;
-        let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) else { return Ok(None) };
-        h.measure(gpu, solk, ws, m, &alpha.f, liquid).map(Some)
+        self.launch_volume(gpu)?;
+        let v = self.gather.read(gpu)?;
+        Ok(self.heat_of(&v, v[Gather::TANK]))
+    }
+
+    /// The launches of [`Self::interface_heat`]; `false` without InterfaceHeat.
+    fn launch_heat(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Self { m, solk, ws, alpha, phase_change, gather, .. } = self;
+        let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) else { return Ok(false) };
+        h.measure(gpu, solk, ws, m, &alpha.f, gather)?;
+        Ok(true)
+    }
+
+    /// Their numbers, `liquid` the liquid's volume.
+    fn heat_of(&self, v: &[f64; Gather::LEN], liquid: f64) -> Option<HeatMeasure> {
+        self.phase_change.as_ref()?.heat.as_ref().map(|h| h.measured(v, liquid))
     }
 
     /// `T - T_sat` of the liquid and of the gas as the last energy solve left
@@ -4857,6 +5101,7 @@ impl<'m> Vof<'m> {
     /// flow that is known. Euler, one outer pass. The interface's Courant
     /// number.
     pub fn step_on_given_flow(&mut self, gpu: &Gpu, dt: Scalar) -> Result<Scalar> {
+        self.moved();
         self.begin_step_levels(gpu)?;
         let (_, co) = self.solve_alpha_pass(gpu, dt, true)?;
         self.update_properties(gpu)?;
@@ -4888,6 +5133,7 @@ impl<'m> Vof<'m> {
         totals: [f64; 2],
         age: Option<(&[Scalar], f64, Option<Energy>)>,
     ) -> Result<()> {
+        self.moved();
         let Self { m, fvk, fldk, energy, phase_change, alpha, ctrl, eps_n, .. } = self;
         let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) else {
             return Err(Error::Config("Vof::restore_heat_state: phaseChangeModel InterfaceHeat is not on".into()));
@@ -4933,22 +5179,29 @@ impl<'m> Vof<'m> {
     /// The end of a step for SPEC-LIT 20.16's ledger; a no-op for any other
     /// model.
     fn close_interface_heat(&mut self, gpu: &Gpu, dt: Scalar) -> Result<()> {
-        let Self { m, vk, solk, ws, div_phi, phase_change, .. } = self;
-        let Some(pc) = phase_change.as_mut() else { return Ok(()) };
-        let Some(h) = pc.heat.as_mut() else { return Ok(()) };
-        let n = m.n_cells;
-        let nl = n as Label;
-        // `vofPhaseVolume` is `V times a cell field`.
-        unsafe {
-            gpu.stream()
-                .launch_builder(&vk.phase_volume)
-                .arg(&mut *div_phi)
-                .arg(&pc.mdot)
-                .arg(&m.v)
-                .arg(&nl)
-                .launch(cfg_for(n))?;
+        if self.launch_ledger(gpu)? {
+            let v = self.gather.read(gpu)?;
+            self.close_ledger(&v, dt);
         }
-        h.close_step(gpu, solk, ws, div_phi, dt, n)
+        Ok(())
+    }
+
+    /// The launches of [`Self::close_interface_heat`]; `false` for any other
+    /// model.
+    fn launch_ledger(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Self { m, vk, solk, ws, div_phi, phase_change, gather, .. } = self;
+        let Some(pc) = phase_change.as_ref() else { return Ok(false) };
+        let Some(h) = &pc.heat else { return Ok(false) };
+        let n = m.n_cells;
+        launch_weigh(gpu, vk, div_phi, &pc.mdot, m)?;
+        h.sum_step(gpu, solk, ws, div_phi, n, gather)?;
+        Ok(true)
+    }
+
+    fn close_ledger(&mut self, v: &[f64; Gather::LEN], dt: Scalar) {
+        if let Some(h) = self.phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) {
+            h.close_step(v, dt);
+        }
     }
 
     /// D4: incompressible phases that change volume need a fixed `p_rgh`
@@ -5106,6 +5359,7 @@ impl<'m> Vof<'m> {
     /// The transported temperature, for the caller to set up before
     /// [`Self::initialise`].
     pub fn temperature_mut(&mut self) -> Option<&mut GpuScalarField> {
+        self.moved();
         self.energy.as_mut().map(|e| &mut e.t)
     }
 
@@ -5138,6 +5392,7 @@ impl<'m> Vof<'m> {
     /// An `Error::Config` when the energy equation is off, and on a `nut` of
     /// the wrong shape (the check [`Self::step_with_nut`] makes).
     pub fn solve_energy(&mut self, gpu: &Gpu, dt: Scalar, nut: Option<&GpuScalarField>) -> Result<SolverPerformance> {
+        self.ended = None;
         let m = self.m;
         if self.energy.is_none() {
             return Err(Error::Config(
@@ -5363,12 +5618,17 @@ impl<'m> Vof<'m> {
 
     /// `max_c |Σ_f phi_f|` - how much volume the worst cell is inventing.
     pub fn continuity_error(&mut self, gpu: &Gpu) -> Result<Scalar> {
-        let m = self.m;
-        let n = m.n_cells;
-        if n == 0 {
+        if self.m.n_cells == 0 {
             return Ok(0.0);
         }
+        self.launch_continuity(gpu)?;
+        Ok(gpu.download(&self.ws.den)?[0])
+    }
 
+    /// [`Self::continuity_error`] into `ws.den`.
+    fn launch_continuity(&mut self, gpu: &Gpu) -> Result<()> {
+        let m = self.m;
+        let n = m.n_cells;
         {
             let Self { vk, div_phi, phi, .. } = self;
             launch_face_flux_sum(gpu, &vk.face_flux_sum, div_phi, &phi.f, &phi.bf, m, false)?;
@@ -5388,50 +5648,45 @@ impl<'m> Vof<'m> {
                     .launch(cfg_for(n))?;
             }
         }
-        {
-            let Self { solk, ws, div_phi, .. } = self;
-            solver::device_max_mag(gpu, solk, &mut ws.den, div_phi, &mut ws.partials, n)?;
-        }
-        Ok(gpu.download(&self.ws.den)?[0])
+        let Self { solk, ws, div_phi, .. } = self;
+        solver::device_max_mag(gpu, solk, &mut ws.den, div_phi, &mut ws.partials, n)
     }
 
     /// `Σ_c alpha_c V_c` - the volume of phase 1. Conserved exactly by a
     /// flux-form scheme, which is what makes it worth measuring.
     pub fn phase_volume(&mut self, gpu: &Gpu) -> Result<Scalar> {
-        let m = self.m;
-        let n = m.n_cells;
-        if n == 0 {
+        if self.m.n_cells == 0 {
             return Ok(0.0);
         }
-
-        {
-            let nl = n as Label;
-            let f = self.vk.phase_volume.clone();
-            unsafe {
-                gpu.stream()
-                    .launch_builder(&f)
-                    .arg(&mut self.div_phi)
-                    .arg(&self.alpha.f)
-                    .arg(&m.v)
-                    .arg(&nl)
-                    .launch(cfg_for(n))?;
-            }
-        }
-        {
-            let Self { solk, ws, div_phi, .. } = self;
-            solver::device_sum(gpu, solk, &mut ws.num, div_phi, &mut ws.partials, n)?;
-        }
+        self.launch_volume(gpu)?;
         Ok(gpu.download(&self.ws.num)?[0])
+    }
+
+    /// [`Self::phase_volume`] into `ws.num` and the block.
+    fn launch_volume(&mut self, gpu: &Gpu) -> Result<()> {
+        let Self { m, vk, solk, ws, div_phi, alpha, gather, .. } = self;
+        launch_weigh(gpu, vk, div_phi, &alpha.f, m)?;
+        gather.sum(gpu, solk, ws, div_phi, m.n_cells, Gather::TANK)
     }
 
     /// SPEC-LIT 20.14's history row of the current fields, reduced on the
     /// device. Reads the solver's fields and writes none of them.
     pub fn tank_measure(&mut self, gpu: &Gpu) -> Result<TankMeasure> {
-        let m = self.m;
-        let n = m.n_cells;
-        if n == 0 {
+        if let Some(e) = &self.ended {
+            return Ok(e.tank);
+        }
+        if self.m.n_cells == 0 {
             return Ok(TankMeasure::default());
         }
+        self.launch_tank(gpu)?;
+        let v = self.gather.read(gpu)?;
+        Ok(self.tank_of(&v))
+    }
+
+    /// The launches of [`Self::tank_measure`].
+    fn launch_tank(&mut self, gpu: &Gpu) -> Result<()> {
+        let m = self.m;
+        let n = m.n_cells;
         if self.tank_history.is_none() {
             let ks = KernelSet::new(gpu, crate::kernels::VOF_MOTION)?;
             self.tank_history = Some(VofTankHistory {
@@ -5441,33 +5696,15 @@ impl<'m> Vof<'m> {
                 grad: gpu.zeros(m.n_local().max(1))?,
             });
         }
-        let Self { vk, fvk, solk, ws, alpha, phase_change, tank_history, .. } = self;
+        let Self { vk, fvk, solk, ws, alpha, phase_change, tank_history, gather, .. } = self;
         let Some(VofTankHistory { moment_k, area_k, x, grad }) = tank_history.as_mut() else {
             return Err(Error::Config("Vof::tank_measure: no history buffers (SPEC-LIT 20.14)".into()));
         };
         let nl = n as Label;
-        let mut sum = |x: &DevBuf<Scalar>| -> Result<f64> {
-            solver::device_sum(gpu, solk, &mut ws.num, x, &mut ws.partials, n)?;
-            Ok(f64::from(gpu.download(&ws.num)?[0]))
-        };
-        // `vofPhaseVolume` is `V times a cell field`.
-        let weigh = |x: &mut DevBuf<Scalar>, a: &DevBuf<Scalar>| -> Result<()> {
-            unsafe {
-                gpu.stream()
-                    .launch_builder(&vk.phase_volume)
-                    .arg(x)
-                    .arg(a)
-                    .arg(&m.v)
-                    .arg(&nl)
-                    .launch(cfg_for(n))?;
-            }
-            Ok(())
-        };
 
-        weigh(x, &alpha.f)?;
-        let volume = sum(x)?;
-        let mut moment = [0.0_f64; 3];
-        for (cmpt, s) in moment.iter_mut().enumerate() {
+        launch_weigh(gpu, vk, x, &alpha.f, m)?;
+        gather.sum(gpu, solk, ws, x, n, Gather::TANK)?;
+        for cmpt in 0..3 {
             let cl = cmpt as Label;
             unsafe {
                 gpu.stream()
@@ -5480,7 +5717,7 @@ impl<'m> Vof<'m> {
                     .arg(&nl)
                     .launch(cfg_for(n))?;
             }
-            *s = sum(x)?;
+            gather.sum(gpu, solk, ws, x, n, Gather::TANK + 1 + cmpt)?;
         }
         fv::fvc_grad_scalar(gpu, fvk, grad, alpha, m)?;
         unsafe {
@@ -5492,20 +5729,50 @@ impl<'m> Vof<'m> {
                 .arg(&nl)
                 .launch(cfg_for(n))?;
         }
-        let interface_area = sum(x)?;
-        let liquid_mass_rate = match phase_change {
-            Some(pc) => {
-                weigh(x, &pc.mdot)?;
-                Some(sum(x)?)
-            }
-            None => None,
-        };
+        gather.sum(gpu, solk, ws, x, n, Gather::TANK + 4)?;
+        if let Some(pc) = phase_change {
+            launch_weigh(gpu, vk, x, &pc.mdot, m)?;
+            gather.sum(gpu, solk, ws, x, n, Gather::TANK + 5)?;
+        }
+        Ok(())
+    }
+
+    fn tank_of(&self, v: &[f64; Gather::LEN]) -> TankMeasure {
+        let v = &v[Gather::TANK..];
+        let volume = v[0];
         let centroid = if volume > 0.0 {
-            DVec3::new(moment[0] / volume, moment[1] / volume, moment[2] / volume)
+            DVec3::new(v[1] / volume, v[2] / volume, v[3] / volume)
         } else {
             DVec3::ZERO
         };
-        Ok(TankMeasure { liquid_volume: volume, centroid, interface_area, liquid_mass_rate })
+        TankMeasure {
+            liquid_volume: volume,
+            centroid,
+            interface_area: v[4],
+            liquid_mass_rate: self.phase_change.as_ref().map(|_| v[5]),
+        }
+    }
+
+    /// The least and the largest `alpha`, `T` and `mdot` over the cells, in
+    /// one read, as [`Self::alpha_bounds`] finds them; `T` and `mdot` where
+    /// the run has them.
+    pub fn ranges(&mut self, gpu: &Gpu) -> Result<[Option<(Scalar, Scalar)>; 3]> {
+        let n = self.m.n_cells;
+        if n == 0 {
+            return Ok([Some((0.0, 0.0)), None, None]);
+        }
+        let Self { alpha, energy, phase_change, gather, .. } = self;
+        let of = [Some(&alpha.f), energy.as_ref().map(|e| &e.t.f), phase_change.as_ref().map(|pc| &pc.mdot)];
+        for (i, x) in of.iter().enumerate() {
+            if let Some(x) = x {
+                gather.range(gpu, x, n, Gather::RANGES + 2 * i)?;
+            }
+        }
+        let v = gather.read(gpu)?;
+        Ok(std::array::from_fn(|i| {
+            let at = Gather::RANGES + 2 * i;
+            of[i].map(|_| (v[at] as Scalar, v[at + 1] as Scalar))
+        }))
     }
 
     /// `rho^{n-1}`, as of the last [`Vof::step`]. Exposed so the §20.3
@@ -5553,6 +5820,22 @@ impl<'m> Vof<'m> {
 //  on another. Every one guards `n == 0`, because a zero-block grid is an
 //  invalid launch configuration and not a no-op.
 // ==========================================================================
+
+/// `out = V x` on the cells.
+fn launch_weigh(gpu: &Gpu, vk: &VofKernels, out: &mut DevBuf<Scalar>, x: &DevBuf<Scalar>, m: &GpuMesh) -> Result<()> {
+    let nl = m.n_cells as Label;
+    // `vofPhaseVolume` is `V times a cell field`.
+    unsafe {
+        gpu.stream()
+            .launch_builder(&vk.phase_volume)
+            .arg(out)
+            .arg(x)
+            .arg(&m.v)
+            .arg(&nl)
+            .launch(cfg_for(m.n_cells))?;
+    }
+    Ok(())
+}
 
 #[allow(clippy::too_many_arguments)]
 fn launch_mixture(

@@ -258,7 +258,6 @@ pub(crate) struct Layer {
     budget_k: CudaFunction,
     grant_k: CudaFunction,
     by_root_k: CudaFunction,
-    pair_k: CudaFunction,
     far_k: CudaFunction,
     offset_k: CudaFunction,
     energy_k: CudaFunction,
@@ -283,8 +282,6 @@ pub(crate) struct Layer {
     /// liquid near enough to give `b`.
     seen: DevBuf<Scalar>,
     still: DevBuf<Scalar>,
-    /// What a history row reads: two sums and [`Energy`].
-    pair: DevBuf<f64>,
     /// [`Energy`]; zeros and a share of 1 without the renewal.
     pub energy: DevBuf<f64>,
     parts: DevBuf<f64>,
@@ -332,7 +329,6 @@ impl Layer {
             budget_k: k.func("vofIlBudget")?,
             grant_k: k.func("vofIlGrant")?,
             by_root_k: k.func("vofIlByRoot")?,
-            pair_k: k.func("vofIlPair")?,
             far_k: k.func("vofIlFar")?,
             offset_k: k.func("vofIlOffset")?,
             energy_k: k.func("vofIlEnergy")?,
@@ -350,7 +346,6 @@ impl Layer {
             told: false,
             seen: gpu.zeros(nl)?,
             still: gpu.zeros(nl)?,
-            pair: gpu.zeros(2 + Energy::LEN)?,
             energy: gpu.upload(&Energy { share: 1.0, ..Energy::default() }.numbers())?,
             parts: gpu.zeros(ENERGY_SUMS * solver::reduce_partitions(m.n_cells))?,
             offset: [gpu.zeros(no)?, gpu.zeros(no)?],
@@ -721,20 +716,6 @@ impl Layer {
             gpu.stream().launch_builder(&self.by_root_k).arg(x).arg(area).arg(&self.age).arg(&nl).launch(cfg_for(n))?;
         }
         Ok(())
-    }
-
-    /// Put the one number of `x` in place `i` of the pair.
-    pub(crate) fn put(&mut self, gpu: &Gpu, x: &DevBuf<Scalar>, i: Label) -> Result<()> {
-        unsafe {
-            gpu.stream().launch_builder(&self.pair_k).arg(&mut self.pair).arg(x).arg(&self.energy).arg(&i).launch(cfg_for(1))?;
-        }
-        Ok(())
-    }
-
-    /// Both numbers of the pair and the energy, in one transfer.
-    pub(crate) fn read_pair(&self, gpu: &Gpu) -> Result<([f64; 2], Energy)> {
-        let p = gpu.download(&self.pair)?;
-        Ok(([p[0], p[1]], Energy::of(&std::array::from_fn(|i| p[2 + i]))))
     }
 
     /// Whether `b` is that of the cells' velocity.

@@ -551,19 +551,6 @@ extern "C" __global__ void vofIlByRoot
     x[c] = area[c] > 0 ? area[c]/sqrt(ofmax_(age[c], (ofscalar)0)) : (ofscalar)0;
 }
 
-extern "C" __global__ void vofIlPair
-(
-    double* __restrict__ out,
-    const ofscalar* __restrict__ x,
-    const double* __restrict__ energy,
-    oflabel i
-)
-{
-    if (OFGPU_TID != 0) return;
-    out[i] = x[0];
-    for (int j = 0; j < IL_STATE; ++j) out[2 + j] = energy[j];
-}
-
 
 // ==========================================================================
 //  (20.17k) - what the liquid loses of its mechanical energy in a step: its

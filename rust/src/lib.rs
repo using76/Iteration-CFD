@@ -102,6 +102,7 @@ pub mod scalar_transport;
 pub mod simple;
 pub mod solid;
 pub mod solver;
+mod krylov;
 pub mod sources;
 pub mod species;
 pub mod mixdiff;

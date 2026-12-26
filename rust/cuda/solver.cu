@@ -174,6 +174,7 @@ extern "C" __global__ void solSumMagStage1
     oflabel n
 )
 {
+    OFGPU_STOP_GATE
     const oflabel stride = (oflabel)(blockDim.x*gridDim.x);
     ofacc acc = 0;
     for (oflabel i = (oflabel)OFGPU_TID; i < n; i += stride) acc += (ofacc)ofabs_(x[i]);
@@ -191,6 +192,7 @@ extern "C" __global__ void solDotStage1
     oflabel n
 )
 {
+    OFGPU_STOP_GATE
     const oflabel stride = (oflabel)(blockDim.x*gridDim.x);
     ofacc acc = 0;
     for (oflabel i = (oflabel)OFGPU_TID; i < n; i += stride) acc += (ofacc)a[i]*(ofacc)b[i];
@@ -214,6 +216,7 @@ extern "C" __global__ void solDot2Stage1
     oflabel n
 )
 {
+    OFGPU_STOP_GATE
     const oflabel stride = (oflabel)(blockDim.x*gridDim.x);
     ofacc ab = 0;
     ofacc aa = 0;
@@ -535,6 +538,7 @@ extern "C" __global__ void solAmul
     oflabel nCells
 )
 {
+    OFGPU_STOP_GATE
     const oflabel c = (oflabel)OFGPU_TID;
     if (c >= nCells) return;
 
@@ -574,6 +578,7 @@ extern "C" __global__ void solCopy
     oflabel n
 )
 {
+    OFGPU_STOP_GATE
     const oflabel i = (oflabel)OFGPU_TID;
     if (i >= n) return;
     dst[i] = src[i];
@@ -674,6 +679,7 @@ extern "C" __global__ void solPrecondJacobi
     oflabel n
 )
 {
+    OFGPU_STOP_GATE
     const oflabel i = (oflabel)OFGPU_TID;
     if (i >= n) return;
     y[i] = x[i]*rDiag[i];
@@ -696,6 +702,7 @@ extern "C" __global__ void solPUpdate
     oflabel n
 )
 {
+    OFGPU_STOP_GATE
     const oflabel i = (oflabel)OFGPU_TID;
     if (i >= n) return;
     p[i] = r[i] + beta[0]*(p[i] - omega[0]*v[i]);
@@ -712,6 +719,7 @@ extern "C" __global__ void solSUpdate
     oflabel n
 )
 {
+    OFGPU_STOP_GATE
     const oflabel i = (oflabel)OFGPU_TID;
     if (i >= n) return;
     s[i] = r[i] - alpha[0]*v[i];
@@ -729,6 +737,7 @@ extern "C" __global__ void solXUpdate
     oflabel n
 )
 {
+    OFGPU_STOP_GATE
     const oflabel i = (oflabel)OFGPU_TID;
     if (i >= n) return;
     psi[i] += alpha[0]*pHat[i] + omega[0]*sHat[i];
@@ -745,6 +754,7 @@ extern "C" __global__ void solRUpdate
     oflabel n
 )
 {
+    OFGPU_STOP_GATE
     const oflabel i = (oflabel)OFGPU_TID;
     if (i >= n) return;
     r[i] = s[i] - omega[0]*t[i];
@@ -762,6 +772,7 @@ extern "C" __global__ void solAxpy
     oflabel n
 )
 {
+    OFGPU_STOP_GATE
     const oflabel i = (oflabel)OFGPU_TID;
     if (i >= n) return;
     y[i] += a[0]*x[i];
@@ -777,6 +788,7 @@ extern "C" __global__ void solAxmy
     oflabel n
 )
 {
+    OFGPU_STOP_GATE
     const oflabel i = (oflabel)OFGPU_TID;
     if (i >= n) return;
     y[i] -= a[0]*x[i];
@@ -792,6 +804,7 @@ extern "C" __global__ void solPUpdateCg
     oflabel n
 )
 {
+    OFGPU_STOP_GATE
     const oflabel i = (oflabel)OFGPU_TID;
     if (i >= n) return;
     p[i] = z[i] + beta[0]*p[i];
@@ -866,7 +879,7 @@ extern "C" __global__ void solBetaBicg
 //
 //  The flag is sticky: once set it stays set, so the host may sample it every
 //  checkInterval iterations instead of every iteration and still never miss a
-//  convergence - it only ever overshoots by up to checkInterval-1 sweeps.
+//  convergence. In krylov.cu setting it also stops the solve's kernels.
 extern "C" __global__ void solConvergenceTest
 (
     oflabel* __restrict__ flag,
@@ -879,6 +892,7 @@ extern "C" __global__ void solConvergenceTest
     oflabel minIter
 )
 {
+    OFGPU_STOP_GATE
     if (OFGPU_TID != 0) return;
     if (iter < minIter) return;
 
@@ -887,7 +901,7 @@ extern "C" __global__ void solConvergenceTest
     bool done = r <= tolerance*normFactor[0];
     if (relTol > (ofscalar)0) done = done || (r <= relTol*res0[0]);
 
-    if (done) flag[0] = 1;
+    if (done) { OFGPU_STOP_SET(flag, iter); }
 }
 
 
@@ -1069,6 +1083,7 @@ extern "C" __global__ void solSumStage2Converged
     oflabel minIter
 )
 {
+    OFGPU_STOP_GATE
     ofacc acc = 0;
     for (oflabel i = (oflabel)threadIdx.x; i < nParts; i += (oflabel)blockDim.x)
     {
@@ -1084,7 +1099,7 @@ extern "C" __global__ void solSumStage2Converged
         {
             bool done = r <= tolerance*normFactor[0];
             if (relTol > (ofscalar)0) done = done || (r <= relTol*res0[0]);
-            if (done) flag[0] = 1;
+            if (done) { OFGPU_STOP_SET(flag, iter); }
         }
     }
 }
@@ -1388,6 +1403,7 @@ extern "C" __global__ void solAxpyWiden
     oflabel n
 )
 {
+    OFGPU_DONE_GATE
     const oflabel i = (oflabel)OFGPU_TID;
     if (i >= n) return;
     x[i] += sigma * (double)d[i];

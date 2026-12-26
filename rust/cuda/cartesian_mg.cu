@@ -16,7 +16,8 @@
   No GPL-licensed source was consulted.
 
   The V-cycle is float in both builds; the conjugate gradients are ofscalar.
-  Gather only, no atomic; the sums are f64 and in a fixed order.
+  Gather only, no atomic; the sums are f64 and in a fixed order. Compiled as a
+  part of krylov.cu, whose stop word its kernels read.
 \*---------------------------------------------------------------------------*/
 #include "ofgpu_device.cuh"
 
@@ -299,6 +300,7 @@ extern "C" __global__ void cmgCoarsenTail(const oflabel* lev, const oflabel* map
 
 extern "C" __global__ void cmgDown(const oflabel* lev, const oflabel* maps, float* pool, oflabel v)
 {
+    OFGPU_STOP_GATE
     const MgLevel l = mgLevel(lev, maps, pool, v);
     const int id = OFGPU_TID;
     if (id < l.cells) mgDown(l, id);
@@ -307,6 +309,7 @@ extern "C" __global__ void cmgDown(const oflabel* lev, const oflabel* maps, floa
 //- Onto level v from level v - 1.
 extern "C" __global__ void cmgRestrict(const oflabel* lev, const oflabel* maps, float* pool, oflabel v)
 {
+    OFGPU_STOP_GATE
     const MgLevel m = mgLevel(lev, maps, pool, v);
     const int id = OFGPU_TID;
     if (id < m.cells) mgRestrict(mgLevel(lev, maps, pool, v - 1), m, id);
@@ -314,6 +317,7 @@ extern "C" __global__ void cmgRestrict(const oflabel* lev, const oflabel* maps, 
 
 extern "C" __global__ void cmgUp(const oflabel* lev, const oflabel* maps, float* pool, oflabel v)
 {
+    OFGPU_STOP_GATE
     const MgLevel l = mgLevel(lev, maps, pool, v);
     const int id = OFGPU_TID;
     if (id < l.cells) mgUp(l, mgLevel(lev, maps, pool, v + 1), id);
@@ -321,6 +325,7 @@ extern "C" __global__ void cmgUp(const oflabel* lev, const oflabel* maps, float*
 
 extern "C" __global__ void cmgLast(const oflabel* lev, const oflabel* maps, float* pool, oflabel v)
 {
+    OFGPU_STOP_GATE
     const MgLevel l = mgLevel(lev, maps, pool, v);
     const int id = OFGPU_TID;
     if (id < l.cells) mgLast(l, id);
@@ -331,6 +336,7 @@ extern "C" __global__ void cmgLast(const oflabel* lev, const oflabel* maps, floa
 //  matrix's whole excess, and with none there is nothing to correct.
 extern "C" __global__ void cmgTail(const oflabel* lev, const oflabel* maps, float* pool, oflabel tail, oflabel nLev)
 {
+    OFGPU_STOP_GATE
     for (int v = tail; v < nLev; v++)
     {
         const MgLevel l = mgLevel(lev, maps, pool, v - 1), m = mgLevel(lev, maps, pool, v);
@@ -370,6 +376,7 @@ OFGPU_DEV ofacc mgBlockSum(ofacc v)
 //- The last sweep of the finest level, z, with r.z.
 extern "C" __global__ void cmgLastDot(ofacc* __restrict__ partials, const oflabel* lev, const oflabel* maps, float* pool)
 {
+    OFGPU_STOP_GATE
     const MgLevel l = mgLevel(lev, maps, pool, 0);
     ofacc s = 0;
     for (int id = OFGPU_TID; id < l.cells; id += blockDim.x*gridDim.x) s += (ofacc)mgLast(l, id)*(ofacc)l.r[id];
@@ -423,6 +430,7 @@ extern "C" __global__ void cmgDirection
     oflabel first
 )
 {
+    OFGPU_STOP_GATE
     const int n[3] = {nx, ny, nz}, s[3] = {1, nx, nx*ny}, cells = nx*ny*nz;
     const ofscalar beta = first ? (ofscalar)0 : betaPtr[0];
     ofacc acc = 0;
@@ -458,6 +466,7 @@ extern "C" __global__ void cmgUpdate
     oflabel nCells
 )
 {
+    OFGPU_STOP_GATE
     const ofscalar alpha = alphaPtr[0];
     ofacc acc = 0;
     for (int id = OFGPU_TID; id < nCells; id += blockDim.x*gridDim.x)
@@ -472,7 +481,8 @@ extern "C" __global__ void cmgUpdate
     if (threadIdx.x == 0) partials[blockIdx.x] = acc;
 }
 
-//- psi += e, back in the mesh's order.
+//- psi += e, back in the mesh's order: once, when the solve has stopped after
+//  an iteration, or when `last` says that no more will come.
 extern "C" __global__ void cmgFinish
 (
     ofscalar* __restrict__ psi,
@@ -481,10 +491,12 @@ extern "C" __global__ void cmgFinish
     const ofscalar* __restrict__ weight,
     const float* exLast,
     const oflabel* __restrict__ cellOf,
-    oflabel nCells
+    oflabel nCells,
+    oflabel last
 )
 {
     const oflabel c = OFGPU_TID;
+    if (kryStop[0] == 1 ? kryStop[1] == 0 : (kryStop[0] != 0 || !last)) return;
     if (c < nCells) psi[cellOf[c]] += e[c] - mgShift(sum, weight[0], exLast);
 }
 

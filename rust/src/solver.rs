@@ -37,11 +37,13 @@
 //! decision in it, which is the precondition for capturing a whole timestep
 //! as a CUDA graph — see [`crate::device::Gpu::capture`].
 //!
-//! The one remaining host round-trip is the convergence test, and
-//! [`SolverControls`] can switch it off two ways:
+//! What is left is one host round-trip a solve: the host sends as many
+//! iterations as the last solve of that unknown took, whose kernels stand
+//! still once the test is met, and reads the end of it (SPEC-LIT 113.6, the
+//! `krylov` module). [`SolverControls`] changes it in three ways:
 //!
-//! * `check_interval` (`solvers/<var>/checkInterval`, SPEC-LIT 113.3) sets how
-//!   often the (sticky) device flag is sampled;
+//! * `check_interval` (`solvers/<var>/checkInterval`, SPEC-LIT 113.3) sets
+//!   after which iterations the test is made;
 //! * `fixed_iters` skips the test altogether and runs exactly `max_iter`
 //!   sweeps;
 //! * `report_residuals` off skips the end-of-solve read-back as well.
@@ -96,6 +98,7 @@ use cudarc::driver::CudaViewMut;
 
 use crate::device::{cfg_for, DevBuf, Gpu, BLOCK};
 use crate::error::{Error, Result};
+use crate::krylov::{self, Ahead, Iteration, Kernels, Krylov};
 use crate::ldu::GpuLduMatrix;
 use crate::mesh::GpuMesh;
 use crate::precon::MultiColour;
@@ -279,7 +282,11 @@ pub struct SolverKernels {
 
 impl SolverKernels {
     pub fn new(gpu: &Gpu) -> Result<Self> {
-        let k = crate::device::KernelSet::new(gpu, crate::kernels::SOLVER)?;
+        Self::of(&crate::device::KernelSet::new(gpu, crate::kernels::SOLVER)?)
+    }
+
+    /// The kernels under these names in a module that holds them all.
+    pub(crate) fn of(k: &crate::device::KernelSet) -> Result<Self> {
         Ok(Self {
             sum1: k.func("solSumStage1")?,
             sum_mag1: k.func("solSumMagStage1")?,
@@ -467,6 +474,14 @@ pub struct SolverWorkspace {
     /// block, because this wait is on the critical path of the iteration and
     /// `check_interval` already exists to make it rare.
     pub(crate) flag_event: CudaEvent,
+
+    /// The matrix's symmetry defects and their scales, face pair first
+    /// ([`symmetry_defects`]).
+    pub(crate) defects: DevBuf<Scalar>,
+    /// The kernels that stand still after the end of a solve, SPEC-LIT 113.6;
+    /// loaded by the first solve that is checked.
+    pub(crate) krylov: Option<Krylov>,
+    pub(crate) ahead: Ahead,
 }
 
 /// The double state of a SPEC-LIT §118.4 refinement, allocated with the
@@ -584,6 +599,10 @@ impl SolverWorkspace {
 
             flag_host,
             flag_event: gpu.ctx().new_event(None)?,
+
+            defects: gpu.zeros(4)?,
+            krylov: None,
+            ahead: Ahead::default(),
         })
     }
 
@@ -620,7 +639,7 @@ impl SolverWorkspace {
 
     /// Attach the levels of a Cartesian box (SPEC-LIT 141.13), of this
     /// workspace's size.
-    pub fn set_cartesian_mg(&mut self, g: crate::cartesian_mg::CartesianMg) -> Result<()> {
+    pub fn set_cartesian_mg(&mut self, mut g: crate::cartesian_mg::CartesianMg) -> Result<()> {
         if g.n_cells() != self.n {
             return Err(Error::Config(format!(
                 "set_cartesian_mg: the levels were built for {} cells but this \
@@ -629,8 +648,59 @@ impl SolverWorkspace {
                 self.n
             )));
         }
+        // One module, so that its cycle reads the stop word of this
+        // workspace's solves.
+        if let Some(k) = g.krylov.take() {
+            self.krylov = Some(k);
+        }
         self.cartesian = Some(g);
         Ok(())
+    }
+
+    /// The kernels of [`crate::krylov`], loaded if this is the first use.
+    pub(crate) fn take_krylov(&mut self, gpu: &Gpu) -> Result<Krylov> {
+        self.krylov.take().map_or_else(|| Krylov::new(gpu), Ok)
+    }
+
+    /// With those kernels loaded, for a driver that would not have its first
+    /// step wait for them.
+    pub(crate) fn ready(mut self, gpu: &Gpu) -> Result<Self> {
+        self.krylov = Some(self.take_krylov(gpu)?);
+        Ok(self)
+    }
+
+    /// Leave the solve that has just been launched unread: component `c` of
+    /// `out` becomes its answer `x` when it stops, and its end goes into
+    /// place `c` of the block.
+    pub(crate) fn leave_unread(
+        &mut self,
+        gpu: &Gpu,
+        sent: &krylov::Sent,
+        c: usize,
+        out: &mut DevBuf<crate::types::Vec3>,
+        x: &DevBuf<Scalar>,
+        n: usize,
+    ) -> Result<()> {
+        let mut g = self.take_krylov(gpu)?;
+        let done = g.accept(gpu, out, x, to_label(c)?, n, sent.last()).and_then(|()| g.pack(gpu, self, c, None));
+        self.krylov = Some(g);
+        done
+    }
+
+    /// The ends of the solves left unread, in one copy.
+    pub(crate) fn read_sent(&mut self, gpu: &Gpu) -> Result<Vec<krylov::Outcome>> {
+        let g = self.take_krylov(gpu)?;
+        let out = g.read(gpu, krylov::SOLVES);
+        self.krylov = Some(g);
+        out
+    }
+
+    /// Whatever the solves so far took, the next ones are sent out as if it
+    /// had been `n` iterations. For the tests of SPEC-LIT 113.6: the answers
+    /// must not move.
+    #[doc(hidden)]
+    pub fn pretend_iterations(&mut self, n: usize) {
+        self.ahead.pretend(n);
     }
 
     /// The attached Cartesian levels, if any.
@@ -1356,7 +1426,26 @@ pub fn symmetry_defects(
     a: &GpuLduMatrix,
     m: &GpuMesh,
 ) -> Result<SymmetryDefects> {
-    let mut out = SymmetryDefects::default();
+    launch_symmetry_defects(gpu, k, w, a, m)?;
+    let v = gpu.download(&w.defects)?;
+    Ok(SymmetryDefects { face: v[0], face_scale: v[1], coupled: v[2], coupled_scale: v[3] })
+}
+
+/// The launches of [`symmetry_defects`], into `w.defects`.
+fn launch_symmetry_defects(
+    gpu: &Gpu,
+    k: &SolverKernels,
+    w: &mut SolverWorkspace,
+    a: &GpuLduMatrix,
+    m: &GpuMesh,
+) -> Result<()> {
+    let coupled = m.coupled && a.n_boundary_faces > 0 && m.n_boundary_faces == a.n_boundary_faces;
+    if a.n_internal_faces == 0 || !coupled {
+        gpu.fill_zero(&mut w.defects)?;
+    }
+    let (mut face, mut across) = w.defects.split_at_mut(2);
+    let (mut d0, mut s0) = face.split_at_mut(1);
+    let (mut d1, mut s1) = across.split_at_mut(1);
 
     let nf = a.n_internal_faces;
     if nf > 0 {
@@ -1376,24 +1465,20 @@ pub fn symmetry_defects(
 
             gpu.stream()
                 .launch_builder(&k.max2_pair)
-                .arg(&mut w.num)
-                .arg(&mut w.den)
+                .arg(&mut d0)
+                .arg(&mut s0)
                 .arg(&w.partials)
                 .arg(&w.partials_b)
                 .arg(&np)
                 .launch(one_block())?;
         }
-
-        out.face = gpu.download(&w.num)?.first().copied().unwrap_or(0.0);
-        out.face_scale = gpu.download(&w.den)?.first().copied().unwrap_or(0.0);
     }
 
-    // SPEC-LIT §48.3. `b_nbr_face` is `-1` everywhere on a mesh with no
-    // coupled patch, so this stage measures zero there and the result is
-    // exactly what it was before §48.3 - which is the "no false positives"
-    // half of §48.4.
+    // SPEC-LIT §48.3. With no coupled patch there is nothing to measure and
+    // the two numbers are zero, which is the "no false positives" half of
+    // §48.4.
     let nbf = a.n_boundary_faces;
-    if nbf > 0 && m.n_boundary_faces == nbf {
+    if coupled {
         let nl = to_label(nbf)?;
         let (cfg, nparts) = reduce_geometry(nbf);
         let np = to_label(nparts)?;
@@ -1411,19 +1496,16 @@ pub fn symmetry_defects(
 
             gpu.stream()
                 .launch_builder(&k.max2_pair)
-                .arg(&mut w.num)
-                .arg(&mut w.den)
+                .arg(&mut d1)
+                .arg(&mut s1)
                 .arg(&w.partials)
                 .arg(&w.partials_b)
                 .arg(&np)
                 .launch(one_block())?;
         }
-
-        out.coupled = gpu.download(&w.num)?.first().copied().unwrap_or(0.0);
-        out.coupled_scale = gpu.download(&w.den)?.first().copied().unwrap_or(0.0);
     }
 
-    Ok(out)
+    Ok(())
 }
 
 // ==========================================================================
@@ -1661,7 +1743,7 @@ enum PreconTarget {
 #[allow(clippy::too_many_arguments)]
 fn precondition_ws(
     gpu: &Gpu,
-    k: &SolverKernels,
+    k: Kernels,
     w: &mut SolverWorkspace,
     target: PreconTarget,
     a: &GpuLduMatrix,
@@ -1669,6 +1751,7 @@ fn precondition_ws(
     precon: Preconditioner,
     n: usize,
 ) -> Result<()> {
+    let (k, sweeps) = k;
     // Split the workspace into the destination, the source, and the read-only
     // rest that `precondition` needs (`r_diag` and the colouring).
     let SolverWorkspace {
@@ -1703,6 +1786,12 @@ fn precondition_ws(
         };
     }
 
+    if let (Some([forward, backward]), Preconditioner::Dic | Preconditioner::Dilu, Some(mc)) =
+        (sweeps, precon, multicolour.as_ref())
+    {
+        vec_copy(gpu, k, dst, src, n)?;
+        return mc.apply_by(gpu, [forward, backward], dst, r_diag, a, m);
+    }
     precondition_parts(gpu, k, dst, src, r_diag, multicolour.as_ref(), a, m, precon, n)
 }
 
@@ -1987,8 +2076,8 @@ pub(crate) fn convergence_test(
     Ok(())
 }
 
-/// The only host round-trip in a solve, and the only one `fixed_iters`
-/// removes. Page-locked destination, and the wait is on the copy's own event
+/// The flag of a solve whose host looks after every test. Page-locked
+/// destination, and the wait is on the copy's own event
 /// rather than on the whole stream.
 ///
 /// The explicit `record`/`synchronize` is not optional: a D2H copy into pinned
@@ -2006,20 +2095,6 @@ pub(crate) fn read_flag(
     done.record(gpu.stream())?;
     done.synchronize()?;
     Ok(host.as_slice()?.first().copied().unwrap_or(0) != 0)
-}
-
-/// The first half of [`read_flag`] on the workspace's own flag: the copy is
-/// under way, and more work may be launched before [`wait_flag`].
-pub(crate) fn copy_flag(gpu: &Gpu, w: &mut SolverWorkspace) -> Result<()> {
-    gpu.stream().memcpy_dtoh(&w.flag, &mut w.flag_host)?;
-    w.flag_event.record(gpu.stream())?;
-    Ok(())
-}
-
-/// The second half: waits for that copy alone.
-pub(crate) fn wait_flag(w: &SolverWorkspace) -> Result<bool> {
-    w.flag_event.synchronize()?;
-    Ok(w.flag_host.as_slice()?.first().copied().unwrap_or(0) != 0)
 }
 
 pub(crate) fn check_workspace(w: &SolverWorkspace, n: usize) -> Result<()> {
@@ -2053,10 +2128,15 @@ pub(crate) fn collect_report(
     let rf = v.get(1).copied().unwrap_or(0.0);
     let nf = v.get(2).copied().unwrap_or(1.0);
 
+    scale_residuals(r0, rf, nf, perf);
+    Ok(())
+}
+
+/// The reported pair from the unscaled residuals and the norm.
+pub(crate) fn scale_residuals(r0: Scalar, rf: Scalar, nf: Scalar, perf: &mut SolverPerformance) {
     let inv = if nf > 0.0 { 1.0 / nf } else { 1.0 };
     perf.initial_residual = r0 * inv;
     perf.final_residual = rf * inv;
-    Ok(())
 }
 
 // ==========================================================================
@@ -2148,14 +2228,9 @@ fn pbicgstab_float(
     ctrl: &SolverControls,
 ) -> Result<SolverPerformance> {
     let n = a.n_cells;
-    let mut perf = SolverPerformance {
-        converged: true,
-        ..Default::default()
-    };
     if n == 0 {
-        return Ok(perf);
+        return Ok(SolverPerformance { converged: true, ..Default::default() });
     }
-    perf.converged = false;
     refuse_round_trip_in_capture(gpu, ctrl, "solve_pbicgstab")?;
 
     check_workspace(w, n)?;
@@ -2188,82 +2263,95 @@ fn pbicgstab_float(
     set_scalar(gpu, k, &mut w.alpha, 1.0)?;
     set_scalar(gpu, k, &mut w.omega, 1.0)?;
 
-    let max_iter = ctrl.max_iter.max(0) as usize;
-    let interval = ctrl.check_interval.max(1) as usize;
-    let checking = !ctrl.fixed_iters;
+    krylov::run(gpu, k, psi, b, a, m, w, ctrl, &mut Method::<false> { a, m, ctrl, precon })
+}
 
-    // An already-converged system must not be iterated: that is where a
-    // pressure equation spends most of a steady run.
-    if checking {
-        convergence_test(
-            gpu, k, &mut w.flag, &w.initial_res, &w.initial_res, &w.norm_factor, ctrl, 0,
-        )?;
-        perf.converged = read_flag(gpu, &w.flag, &mut w.flag_host, &w.flag_event)?;
-    }
+/// The iterations of [`pbicgstab_float`] or [`pcg_float`].
+struct Method<'a, const CG: bool> {
+    a: &'a GpuLduMatrix,
+    m: &'a GpuMesh,
+    ctrl: &'a SolverControls,
+    precon: Preconditioner,
+}
 
-    if !perf.converged {
-        for it in 0..max_iter {
-            let iters = it + 1;
-
-            // rho = (r0,r); beta = (rho/rho_old)·(alpha/omega); rho_old = rho,
-            // in one stage-two launch (SPEC-LIT 113.1).
-            bicg_rho_and_beta(gpu, k, w, n)?;
-
-            bicg_p_update(gpu, k, w, n)?;
-            precondition_ws(gpu, k, w, PreconTarget::PHat, a, m, precon, n)?;
-            amul(gpu, k, &mut w.v, &w.p_hat, a, m)?;
-
-            // alpha = rho/(r0,v)
-            dot_then_divide(gpu, k, &mut w.den, &mut w.alpha, &w.rho, &w.r0, &w.v, &mut w.partials, n)?;
-
-            bicg_s_update(gpu, k, w, n)?;
-            precondition_ws(gpu, k, w, PreconTarget::SHat, a, m, precon, n)?;
-            amul(gpu, k, &mut w.t, &w.s_hat, a, m)?;
-
-            // (t,s) and (t,t) in one pass, then omega = (t,s)/(t,t).
-            dot2_then_divide(
-                gpu,
-                k,
-                &mut w.num,
-                &mut w.den,
-                &mut w.omega,
-                &w.t,
-                &w.s,
-                &mut w.partials,
-                &mut w.partials_b,
-                n,
-            )?;
-
-            bicg_x_update(gpu, k, psi, w, n)?;
-            bicg_r_update(gpu, k, w, n)?;
-
-            perf.n_iterations = iters;
-
-            if checking && iters % interval == 0 {
-                let itl = to_label(iters)?;
-                sum_mag_then_test(
-                    gpu,
-                    k,
-                    &mut w.final_res,
-                    &mut w.flag,
-                    &w.r,
-                    &w.initial_res,
-                    &w.norm_factor,
-                    &mut w.partials,
-                    ctrl,
-                    itl,
-                    n,
-                )?;
-                if read_flag(gpu, &w.flag, &mut w.flag_host, &w.flag_event)? {
-                    perf.converged = true;
-                    break;
-                }
-            }
+impl<const CG: bool> Method<'_, CG> {
+    /// `sum|r|` and the test, where `check_interval` asks for them.
+    fn test(&self, gpu: &Gpu, k: &SolverKernels, w: &mut SolverWorkspace, iters: usize) -> Result<()> {
+        let SolverWorkspace { final_res, flag, r, initial_res, norm_factor, partials, .. } = w;
+        if self.ctrl.fixed_iters || iters % self.ctrl.check_interval.max(1) as usize != 0 {
+            return Ok(());
         }
+        let (n, itl) = (self.a.n_cells, to_label(iters)?);
+        sum_mag_then_test(gpu, k, final_res, flag, r, initial_res, norm_factor, partials, self.ctrl, itl, n)
+    }
+}
+
+impl Iteration for Method<'_, false> {
+    fn advance(&mut self, gpu: &Gpu, kn: Kernels, psi: &mut DevBuf<Scalar>, w: &mut SolverWorkspace, it: usize) -> Result<()> {
+        let Self { a, m, precon, .. } = *self;
+        let (k, n) = (kn.0, a.n_cells);
+
+        // rho = (r0,r); beta = (rho/rho_old)·(alpha/omega); rho_old = rho,
+        // in one stage-two launch (SPEC-LIT 113.1).
+        bicg_rho_and_beta(gpu, k, w, n)?;
+
+        bicg_p_update(gpu, k, w, n)?;
+        precondition_ws(gpu, kn, w, PreconTarget::PHat, a, m, precon, n)?;
+        amul(gpu, k, &mut w.v, &w.p_hat, a, m)?;
+
+        // alpha = rho/(r0,v)
+        dot_then_divide(gpu, k, &mut w.den, &mut w.alpha, &w.rho, &w.r0, &w.v, &mut w.partials, n)?;
+
+        bicg_s_update(gpu, k, w, n)?;
+        precondition_ws(gpu, kn, w, PreconTarget::SHat, a, m, precon, n)?;
+        amul(gpu, k, &mut w.t, &w.s_hat, a, m)?;
+
+        // (t,s) and (t,t) in one pass, then omega = (t,s)/(t,t).
+        dot2_then_divide(
+            gpu,
+            k,
+            &mut w.num,
+            &mut w.den,
+            &mut w.omega,
+            &w.t,
+            &w.s,
+            &mut w.partials,
+            &mut w.partials_b,
+            n,
+        )?;
+
+        bicg_x_update(gpu, k, psi, w, n)?;
+        bicg_r_update(gpu, k, w, n)?;
+        self.test(gpu, k, w, it + 1)
     }
 
-    finish_solve(gpu, k, psi, b, a, m, w, ctrl, &mut perf)?;
-    Ok(perf)
+    fn dear(&self) -> bool {
+        self.precon == Preconditioner::Gamg
+    }
+}
+
+impl Iteration for Method<'_, true> {
+    fn advance(&mut self, gpu: &Gpu, kn: Kernels, psi: &mut DevBuf<Scalar>, w: &mut SolverWorkspace, it: usize) -> Result<()> {
+        let Self { a, m, precon, .. } = *self;
+        let (k, n) = (kn.0, a.n_cells);
+
+        amul(gpu, k, &mut w.v, &w.p, a, m)?;
+        // alpha = rho/(p,q), in one stage-two launch (SPEC-LIT 113.1).
+        dot_then_divide(gpu, k, &mut w.den, &mut w.alpha, &w.rho, &w.p, &w.v, &mut w.partials, n)?;
+
+        cg_axpy(gpu, k, psi, &w.p, &w.alpha, n)?;
+        cg_axmy(gpu, k, w, n)?;
+        self.test(gpu, k, w, it + 1)?;
+
+        // z = M^-1 r ; beta = (r,z)/rho ; rho = (r,z) ; p = z + beta·p
+        precondition_ws(gpu, kn, w, PreconTarget::PHatFromR, a, m, precon, n)?;
+        dot_then_ratio(gpu, k, &mut w.num, &mut w.beta, &mut w.rho, &w.r, &w.p_hat, &mut w.partials, n)?;
+        cg_p_update(gpu, k, w, n)
+    }
+
+    fn dear(&self) -> bool {
+        self.precon == Preconditioner::Gamg
+    }
 }
 
 pub(crate) fn bicg_p_update(
@@ -2437,14 +2525,9 @@ fn pcg_float(
     ctrl: &SolverControls,
 ) -> Result<SolverPerformance> {
     let n = a.n_cells;
-    let mut perf = SolverPerformance {
-        converged: true,
-        ..Default::default()
-    };
     if n == 0 {
-        return Ok(perf);
+        return Ok(SolverPerformance { converged: true, ..Default::default() });
     }
-    perf.converged = false;
     refuse_round_trip_in_capture(gpu, ctrl, "solve_pcg")?;
 
     check_workspace(w, n)?;
@@ -2491,64 +2574,11 @@ fn pcg_float(
     gpu.fill_zero(&mut w.flag)?;
 
     // z = M^-1 r ; p = z ; rho = (r,z)
-    precondition_ws(gpu, k, w, PreconTarget::PHatFromR, a, m, precon, n)?;
+    precondition_ws(gpu, (k, None), w, PreconTarget::PHatFromR, a, m, precon, n)?;
     vec_copy(gpu, k, &mut w.p, &w.p_hat, n)?;
     device_dot(gpu, k, &mut w.rho, &w.r, &w.p_hat, &mut w.partials, n)?;
 
-    let max_iter = ctrl.max_iter.max(0) as usize;
-    let interval = ctrl.check_interval.max(1) as usize;
-    let checking = !ctrl.fixed_iters;
-
-    if checking {
-        convergence_test(
-            gpu, k, &mut w.flag, &w.initial_res, &w.initial_res, &w.norm_factor, ctrl, 0,
-        )?;
-        perf.converged = read_flag(gpu, &w.flag, &mut w.flag_host, &w.flag_event)?;
-    }
-
-    if !perf.converged {
-        for it in 0..max_iter {
-            let iters = it + 1;
-
-            amul(gpu, k, &mut w.v, &w.p, a, m)?;
-            // alpha = rho/(p,q), in one stage-two launch (SPEC-LIT 113.1).
-            dot_then_divide(gpu, k, &mut w.den, &mut w.alpha, &w.rho, &w.p, &w.v, &mut w.partials, n)?;
-
-            cg_axpy(gpu, k, psi, &w.p, &w.alpha, n)?;
-            cg_axmy(gpu, k, w, n)?;
-
-            perf.n_iterations = iters;
-
-            if checking && iters % interval == 0 {
-                let itl = to_label(iters)?;
-                sum_mag_then_test(
-                    gpu,
-                    k,
-                    &mut w.final_res,
-                    &mut w.flag,
-                    &w.r,
-                    &w.initial_res,
-                    &w.norm_factor,
-                    &mut w.partials,
-                    ctrl,
-                    itl,
-                    n,
-                )?;
-                if read_flag(gpu, &w.flag, &mut w.flag_host, &w.flag_event)? {
-                    perf.converged = true;
-                    break;
-                }
-            }
-
-            // z = M^-1 r ; beta = (r,z)/rho ; rho = (r,z) ; p = z + beta·p
-            precondition_ws(gpu, k, w, PreconTarget::PHatFromR, a, m, precon, n)?;
-            dot_then_ratio(gpu, k, &mut w.num, &mut w.beta, &mut w.rho, &w.r, &w.p_hat, &mut w.partials, n)?;
-            cg_p_update(gpu, k, w, n)?;
-        }
-    }
-
-    finish_solve(gpu, k, psi, b, a, m, w, ctrl, &mut perf)?;
-    Ok(perf)
+    krylov::run(gpu, k, psi, b, a, m, w, ctrl, &mut Method::<true> { a, m, ctrl, precon })
 }
 
 /// A K-cycle GAMG preconditioner is a VARIABLE operator of the residual
@@ -2667,7 +2697,7 @@ fn fcg_float(
     gpu.fill_zero(&mut w.flag)?;
 
     // z = M^-1 r ; d = z ; rho = (r,z)
-    precondition_ws(gpu, k, w, PreconTarget::PHatFromR, a, m, precon, n)?;
+    precondition_ws(gpu, (k, None), w, PreconTarget::PHatFromR, a, m, precon, n)?;
     vec_copy(gpu, k, &mut w.p, &w.p_hat, n)?;
     device_dot(gpu, k, &mut w.rho, &w.r, &w.p_hat, &mut w.partials, n)?;
 
@@ -2721,7 +2751,7 @@ fn fcg_float(
             // (141.6.2). `w.v` still holds q of this step's direction and
             // `w.den` its (d,q); the new direction is formed in `p_hat`
             // and copied back to `p`.
-            precondition_ws(gpu, k, w, PreconTarget::PHatFromR, a, m, precon, n)?;
+            precondition_ws(gpu, (k, None), w, PreconTarget::PHatFromR, a, m, precon, n)?;
             device_dot(gpu, k, &mut w.rho, &w.r, &w.p_hat, &mut w.partials, n)?;
             device_dot(gpu, k, &mut w.num, &w.p_hat, &w.v, &mut w.partials, n)?;
             divide_scalar(gpu, k, &mut w.beta, &w.num, &w.den)?;
@@ -3089,6 +3119,44 @@ fn residual64_stage1(
     sum2_to64(gpu, k, &mut slot, &w.partials, nparts, 0.0)
 }
 
+/// (118.4.7) `x += sigma·fl64(d)`; `if_stopped`: only where the solve that
+/// made `d` has.
+#[cfg(feature = "single")]
+fn correct64(
+    gpu: &Gpu,
+    k: &SolverKernels,
+    w: &SolverWorkspace,
+    ir: &mut IrWorkspace,
+    sigma: f64,
+    n: usize,
+    if_stopped: bool,
+) -> Result<()> {
+    let nl = to_label(n)?;
+    let f = match &w.krylov {
+        Some(g) if if_stopped => &g.k.axpy_widen,
+        _ => &k.axpy_widen,
+    };
+    unsafe {
+        gpu.stream()
+            .launch_builder(f)
+            .arg(&mut ir.x_hi)
+            .arg(&ir.d)
+            .arg(&sigma)
+            .arg(&nl)
+            .launch(cfg_for(n))?;
+    }
+    Ok(())
+}
+
+/// `ir.scal` with the end of the last inner solve, in one read.
+#[cfg(feature = "single")]
+fn read_scal(gpu: &Gpu, w: &mut SolverWorkspace, ir: &IrWorkspace) -> Result<krylov::Outcome> {
+    let mut g = w.take_krylov(gpu)?;
+    let out = g.pack(gpu, w, 0, Some(&ir.scal)).and_then(|()| g.read(gpu, 1));
+    w.krylov = Some(g);
+    Ok(out?.remove(0))
+}
+
 /// The §118.4 outer loop around `inner`, shared by both methods. The
 /// workspace's [`IrWorkspace`] is taken out for the duration - the inner
 /// float solve needs `w` - and put back on EVERY return path, error paths
@@ -3187,10 +3255,14 @@ fn refine_loop(
         sum2_to64(gpu, k, &mut slot, &w.partials, nparts, f64::MIN_POSITIVE)?;
     }
     residual64_stage1(gpu, k, ir, a, m, w, n)?;
-    let host = gpu.download(&ir.scal)?;
-    let norm = host[1];
-    let r_0 = host[2];
+    let first = read_scal(gpu, w, ir)?;
+    if std::mem::take(&mut w.ahead.begun) {
+        first.refused(ctrl)?;
+    }
+    let norm = first.more(1);
+    let r_0 = first.more(2);
     let mut r_k = r_0;
+    let (unknown, nth, _) = krylov::key_of(gpu, psi, &mut w.ahead);
 
     // (118.4.4) T = max(tol·N, relTol·R_0).
     let target = ir_target(ctrl.tolerance as f64, ctrl.rel_tol as f64, norm, r_0);
@@ -3249,27 +3321,39 @@ fn refine_loop(
             report_residuals: false,
             ..*ctrl
         };
-        let done = inner(gpu, k, &mut ir.d, &ir.b_in, a, m, w, &inner_ctrl)?;
-        sweeps += done.n_iterations;
-
-        // (118.4.7) x^{k+1} = x^k + R_k·fl64(d).
+        // (118.4.7) x^{k+1} = x^k + R_k·fl64(d), and (118.4.3) again. Both go
+        // out behind an inner solve that is not waited for, and one read
+        // brings its count and R_{k+1}: the correction does nothing where
+        // the inner solve has not stopped, which is then made anew and
+        // waited for (SPEC-LIT 113.6).
         let sigma = r_k;
-        unsafe {
-            gpu.stream()
-                .launch_builder(&k.axpy_widen)
-                .arg(&mut ir.x_hi)
-                .arg(&ir.d)
-                .arg(&sigma)
-                .arg(&nl)
-                .launch(cfg_for(n))?;
-        }
-        outer += 1;
-
-        // (118.4.3) again - the one host read the outer step makes.
+        let key = (unknown, nth, outer);
+        w.ahead.key = Some(key);
+        w.ahead.unread = true;
+        let mut done = inner(gpu, k, &mut ir.d, &ir.b_in, a, m, w, &inner_ctrl)?;
+        w.ahead.unread = false;
+        let sent = w.ahead.sent.take();
+        correct64(gpu, k, w, ir, sigma, n, sent.is_some_and(|s| !s.last()))?;
         residual64_stage1(gpu, k, ir, a, m, w, n)?;
-        let host = gpu.download(&ir.scal)?;
+        let mut r = read_scal(gpu, w, ir)?;
+        if let Some(s) = sent {
+            done = match r.performance(&s, &inner_ctrl, &mut w.ahead)? {
+                Some(p) => p,
+                None => {
+                    gpu.fill_zero(&mut ir.d)?;
+                    w.ahead.key = Some(key);
+                    let p = inner(gpu, k, &mut ir.d, &ir.b_in, a, m, w, &inner_ctrl)?;
+                    correct64(gpu, k, w, ir, sigma, n, false)?;
+                    residual64_stage1(gpu, k, ir, a, m, w, n)?;
+                    r = read_scal(gpu, w, ir)?;
+                    p
+                }
+            };
+        }
+        sweeps += done.n_iterations;
+        outer += 1;
         r_prev = Some(r_k);
-        r_k = host[2];
+        r_k = r.more(2);
     };
 
     // (118.4.9) psi = fl32(x^final): the stored field. A caller that wants
@@ -3590,12 +3674,7 @@ pub(crate) fn finish_solve(
     if !ctrl.report_residuals {
         return Ok(());
     }
-    let n = a.n_cells;
-
-    amul(gpu, k, &mut w.apsi, &*psi, a, m)?;
-    vec_sub(gpu, k, &mut w.tmp, b, &w.apsi, n)?;
-    device_sum_mag(gpu, k, &mut w.final_res, &w.tmp, &mut w.partials, n)?;
-
+    true_residual(gpu, k, psi, b, a, m, w)?;
     collect_report(gpu, k, w, perf)?;
 
     // In fixed-iteration mode nothing sampled the device flag, but the
@@ -3607,6 +3686,22 @@ pub(crate) fn finish_solve(
         perf.converged = abs || rel;
     }
     Ok(())
+}
+
+/// `final_res = sum|b - A·psi|`.
+pub(crate) fn true_residual(
+    gpu: &Gpu,
+    k: &SolverKernels,
+    psi: &DevBuf<Scalar>,
+    b: &DevBuf<Scalar>,
+    a: &GpuLduMatrix,
+    m: &GpuMesh,
+    w: &mut SolverWorkspace,
+) -> Result<()> {
+    let n = a.n_cells;
+    amul(gpu, k, &mut w.apsi, psi, a, m)?;
+    vec_sub(gpu, k, &mut w.tmp, b, &w.apsi, n)?;
+    device_sum_mag(gpu, k, &mut w.final_res, &w.tmp, &mut w.partials, n)
 }
 
 // ==========================================================================
@@ -3669,34 +3764,53 @@ pub fn solve(
                     .to_string()
             }));
         }
-        let d = symmetry_defects(gpu, k, w, a, m)?;
-        if !d.is_symmetric() {
-            if ctrl.solver == LinearSolverKind::PCG {
-                return Err(Error::Config(format!(
-                    "solver PCG was requested for an asymmetric system: {} \
-                     disagree. Conjugate gradients are defined only for \
-                     symmetric positive definite matrices (SPEC-LIT 8.2); on \
-                     this one they are not guaranteed to converge at all. Use \
-                     PBiCGStab.",
-                    d.what_failed()
-                )));
+        // A checked Krylov solve looks at the matrix on the card and refuses
+        // when it is read; the others are told first.
+        if !ctrl.fixed_iters && ctrl.solver != LinearSolverKind::Gamg && a.n_cells > 0 {
+            launch_symmetry_defects(gpu, k, w, a, m)?;
+            let g = w.take_krylov(gpu)?;
+            g.begin(gpu)?;
+            g.refuse(gpu, &w.defects)?;
+            w.krylov = Some(g);
+            w.ahead.begun = true;
+        } else {
+            let d = symmetry_defects(gpu, k, w, a, m)?;
+            if !d.is_symmetric() {
+                return Err(asymmetric(&d, ctrl));
             }
-            return Err(Error::Config(format!(
-                "preconditioner DIC was requested for an asymmetric matrix: {} \
-                 disagree. DIC is the incomplete CHOLESKY factorisation \
-                 (SPEC-LIT 21) and an asymmetric matrix has no Cholesky factor \
-                 to approximate. Use DILU, which is the asymmetric case of the \
-                 same algorithm.",
-                d.what_failed()
-            )));
         }
     }
 
-    match ctrl.solver {
+    let out = match ctrl.solver {
         LinearSolverKind::PBiCGStab => solve_pbicgstab(gpu, k, psi, a, m, w, ctrl),
         LinearSolverKind::PCG => solve_pcg(gpu, k, psi, a, m, w, ctrl),
         LinearSolverKind::Gamg => solve_gamg(gpu, k, psi, a, m, w, ctrl),
+    };
+    w.ahead.begun = false;
+    out
+}
+
+/// The refusal of a matrix that is not symmetric where the case's method
+/// needs one that is.
+pub(crate) fn asymmetric(d: &SymmetryDefects, ctrl: &SolverControls) -> Error {
+    if ctrl.solver == LinearSolverKind::PCG {
+        return Error::Config(format!(
+            "solver PCG was requested for an asymmetric system: {} \
+             disagree. Conjugate gradients are defined only for \
+             symmetric positive definite matrices (SPEC-LIT 8.2); on \
+             this one they are not guaranteed to converge at all. Use \
+             PBiCGStab.",
+            d.what_failed()
+        ));
     }
+    Error::Config(format!(
+        "preconditioner DIC was requested for an asymmetric matrix: {} \
+         disagree. DIC is the incomplete CHOLESKY factorisation \
+         (SPEC-LIT 21) and an asymmetric matrix has no Cholesky factor \
+         to approximate. Use DILU, which is the asymmetric case of the \
+         same algorithm.",
+        d.what_failed()
+    ))
 }
 
 /// Solve one time step of the DELTA form (SPEC-LIT §118.5): the increment
@@ -5403,14 +5517,14 @@ mod tests {
                 }
 
                 bicg_p_update(gpu, k, w, n)?;
-                precondition_ws(gpu, k, w, PreconTarget::PHat, a, m, precon, n)?;
+                precondition_ws(gpu, (k, None), w, PreconTarget::PHat, a, m, precon, n)?;
                 amul(gpu, k, &mut w.v, &w.p_hat, a, m)?;
 
                 device_dot(gpu, k, &mut w.den, &w.r0, &w.v, &mut w.partials, n)?;
                 divide_scalar(gpu, k, &mut w.alpha, &w.rho, &w.den)?;
 
                 bicg_s_update(gpu, k, w, n)?;
-                precondition_ws(gpu, k, w, PreconTarget::SHat, a, m, precon, n)?;
+                precondition_ws(gpu, (k, None), w, PreconTarget::SHat, a, m, precon, n)?;
                 amul(gpu, k, &mut w.t, &w.s_hat, a, m)?;
 
                 // (t,s) and (t,t) in one pass, then omega = (t,s)/(t,t).
@@ -5497,7 +5611,7 @@ mod tests {
         gpu.fill_zero(&mut w.flag)?;
 
         // z = M^-1 r ; p = z ; rho = (r,z)
-        precondition_ws(gpu, k, w, PreconTarget::PHatFromR, a, m, precon, n)?;
+        precondition_ws(gpu, (k, None), w, PreconTarget::PHatFromR, a, m, precon, n)?;
         vec_copy(gpu, k, &mut w.p, &w.p_hat, n)?;
         device_dot(gpu, k, &mut w.rho, &w.r, &w.p_hat, &mut w.partials, n)?;
 
@@ -5545,7 +5659,7 @@ mod tests {
                 }
 
                 // z = M^-1 r ; beta = (r,z)/rho ; p = z + beta·p
-                precondition_ws(gpu, k, w, PreconTarget::PHatFromR, a, m, precon, n)?;
+                precondition_ws(gpu, (k, None), w, PreconTarget::PHatFromR, a, m, precon, n)?;
                 device_dot(gpu, k, &mut w.num, &w.r, &w.p_hat, &mut w.partials, n)?;
                 divide_scalar(gpu, k, &mut w.beta, &w.num, &w.rho)?;
                 copy_scalar(gpu, k, &mut w.rho, &w.num)?;

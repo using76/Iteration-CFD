@@ -34,7 +34,7 @@ use crate::fv::{self, FvKernels, GradScheme};
 use crate::ldu::GpuLduMatrix;
 use crate::mesh::GpuMesh;
 use crate::solver::{self, SolverKernels, SolverWorkspace};
-use crate::vof::{VofProperties, VofThermal};
+use crate::vof::{Gather, VofProperties, VofThermal};
 use crate::vof_interface_layer::{at_rest, first_layer, Energy, FirstSurface, Layer, LayerStep, Renewal, Strain, SurfaceLayer};
 use crate::{DVec3, Label, Scalar, Vec3};
 
@@ -1124,23 +1124,29 @@ fn total(gpu: &Gpu, k: &SolverKernels, ws: &mut SolverWorkspace, x: &DevBuf<Scal
 }
 
 impl InterfaceHeat {
-    /// The end of a step: the ledger's two totals. `applied` is `V mdot` per
-    /// cell, + for condensation.
-    pub(crate) fn close_step(
-        &mut self,
+    /// The end of a step: its two sums, of `applied`, `V mdot` per cell, + for
+    /// condensation, and of the heat found.
+    pub(crate) fn sum_step(
+        &self,
         gpu: &Gpu,
         k: &SolverKernels,
         ws: &mut SolverWorkspace,
         applied: &DevBuf<Scalar>,
-        dt: Scalar,
         n: usize,
+        out: &mut Gather,
     ) -> Result<()> {
-        self.evaporated_mass -= f64::from(dt) * total(gpu, k, ws, applied, n)?;
-        self.heat_mass += total(gpu, k, ws, &self.found, n)?;
-        Ok(())
+        out.sum(gpu, k, ws, applied, n, Gather::HEAT)?;
+        out.sum(gpu, k, ws, &self.found, n, Gather::HEAT + 1)
     }
 
-    /// [`HeatMeasure`] of the last solve; writes nothing a step reads.
+    /// The ledger's two totals from them.
+    pub(crate) fn close_step(&mut self, v: &[f64; Gather::LEN], dt: Scalar) {
+        self.evaporated_mass -= f64::from(dt) * v[Gather::HEAT];
+        self.heat_mass += v[Gather::HEAT + 1];
+    }
+
+    /// The sums of [`Self::measured`] of the last solve; writes nothing a step
+    /// reads.
     pub(crate) fn measure(
         &mut self,
         gpu: &Gpu,
@@ -1148,8 +1154,8 @@ impl InterfaceHeat {
         ws: &mut SolverWorkspace,
         m: &GpuMesh,
         alpha: &DevBuf<Scalar>,
-        liquid: f64,
-    ) -> Result<HeatMeasure> {
+        out: &mut Gather,
+    ) -> Result<()> {
         let n = m.n_cells;
         let nl = n as Label;
         let (f, b) = (&self.faces, &self.b_faces);
@@ -1186,31 +1192,15 @@ impl InterfaceHeat {
                 .arg(&nl)
                 .launch(cfg_for(n))?;
         }
-        let mut out = HeatMeasure {
-            evaporated_mass: self.evaporated_mass,
-            heat_mass: self.heat_mass,
-            pending_mass: total(gpu, k, ws, &self.pend, n)?,
-            liquid_heat: total(gpu, k, ws, ql, n)?,
-            vapour_heat: total(gpu, k, ws, qv, n)?,
-            area: 0.0,
-            mean_superheat: 0.0,
-            mean_age: None,
-            energy: None,
-        };
-        match self.layer.as_mut() {
-            None => out.area = total(gpu, k, ws, area, n)?,
-            Some(l) => {
-                solver::device_sum(gpu, k, &mut ws.num, area, &mut ws.partials, n)?;
-                l.put(gpu, &ws.num, 0)?;
-                l.by_root(gpu, ql, area, n)?;
-                solver::device_sum(gpu, k, &mut ws.num, ql, &mut ws.partials, n)?;
-                l.put(gpu, &ws.num, 1)?;
-                let ([area, by_root], energy) = l.read_pair(gpu)?;
-                out.energy = l.breaking.then_some(energy);
-                out.area = area;
-                // A new surface has no age and an endless sum: 0.
-                out.mean_age = (area > 0.0).then(|| (area / by_root).powi(2));
-            }
+        let at = Gather::HEAT + 2;
+        out.sum(gpu, k, ws, &self.pend, n, at)?;
+        out.sum(gpu, k, ws, ql, n, at + 1)?;
+        out.sum(gpu, k, ws, qv, n, at + 2)?;
+        out.sum(gpu, k, ws, area, n, at + 3)?;
+        if let Some(l) = self.layer.as_mut() {
+            l.by_root(gpu, ql, area, n)?;
+            out.sum(gpu, k, ws, ql, n, at + 4)?;
+            out.copy(gpu, &l.energy, at + 6)?;
         }
         unsafe {
             gpu.stream()
@@ -1222,10 +1212,30 @@ impl InterfaceHeat {
                 .arg(&nl)
                 .launch(cfg_for(n))?;
         }
-        if liquid > 0.0 {
-            out.mean_superheat = total(gpu, k, ws, ql, n)? / liquid;
+        out.sum(gpu, k, ws, ql, n, at + 5)
+    }
+
+    /// [`HeatMeasure`] from the sums and the ledger, `liquid` the liquid's
+    /// volume, m^3.
+    pub(crate) fn measured(&self, v: &[f64; Gather::LEN], liquid: f64) -> HeatMeasure {
+        let [pending_mass, liquid_heat, vapour_heat, area, by_root, superheat]: [f64; 6] =
+            std::array::from_fn(|i| v[Gather::HEAT + 2 + i]);
+        HeatMeasure {
+            evaporated_mass: self.evaporated_mass,
+            heat_mass: self.heat_mass,
+            pending_mass,
+            liquid_heat,
+            vapour_heat,
+            area,
+            mean_superheat: if liquid > 0.0 { superheat / liquid } else { 0.0 },
+            // A new surface has no age and an endless sum: 0.
+            mean_age: self.layer.as_ref().filter(|_| area > 0.0).map(|_| (area / by_root).powi(2)),
+            energy: self
+                .layer
+                .as_ref()
+                .filter(|l| l.breaking)
+                .map(|_| Energy::of(&std::array::from_fn(|i| v[Gather::HEAT + 8 + i]))),
         }
-        Ok(out)
     }
 
     /// Of the steps each cell was the surface's in this run, all together, the

@@ -1251,6 +1251,7 @@ fn run(o: &Options) -> Result<()> {
         let energy = vof.liquid_energy(&gpu)?.is_some();
         let mut h = TankHistory::open(out, resume, vof.phase_change_is_on(), heat, [aged, energy])?;
         h.row(&gpu, &mut vof, motion.as_ref(), t)?;
+        vof.measure_each_step(true);
         Some(h)
     } else {
         None
@@ -1339,29 +1340,14 @@ fn run(o: &Options) -> Result<()> {
             z_prev = zz;
             t_prev = t;
         } else if step == 1 || step % o.report_every == 0 || t >= end_time {
-            let (lo, hi) = vof.alpha_bounds(&gpu)?;
-            // SPEC-LIT 20.7: `T`'s range, downloaded at report steps only.
-            let t_range = match vof.temperature() {
-                Some(tf) => {
-                    let tv = gpu.download(&tf.f)?;
-                    let (a, b) = tv[..hm.n_cells]
-                        .iter()
-                        .fold((Scalar::INFINITY, Scalar::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
-                    format!("  T [{}, {}]", g(f64::from(a)), g(f64::from(b)))
-                }
-                None => String::new(),
+            // `T` with the energy equation (SPEC-LIT 20.7), the step's
+            // mass-transfer rate with phase change (SPEC-LIT 20.8), cells only.
+            let [alpha, t_seen, mdot_seen] = vof.ranges(&gpu)?;
+            let (lo, hi) = alpha.expect("a run has a phase fraction");
+            let text = |name: &str, r: Option<(Scalar, Scalar)>| {
+                r.map_or(String::new(), |(a, b)| format!("  {name} [{}, {}]", g(f64::from(a)), g(f64::from(b))))
             };
-            // SPEC-LIT 20.8: the step's mass-transfer rate, cells only.
-            let mdot_range = match vof.mass_transfer_rate() {
-                Some(md) => {
-                    let v = gpu.download(md)?;
-                    let (a, b) = v[..hm.n_cells]
-                        .iter()
-                        .fold((Scalar::INFINITY, Scalar::NEG_INFINITY), |(a, b), v| (a.min(*v), b.max(*v)));
-                    format!("  mdot [{}, {}]", g(f64::from(a)), g(f64::from(b)))
-                }
-                None => String::new(),
-            };
+            let (t_range, mdot_range) = (text("T", t_seen), text("mdot", mdot_seen));
             println!(
                 "step {step:>5}  t = {:>10}  dt {:>10}  alphaCo {:>8}  x{} sub  p_rgh {} -> {} in {} \
                  iters{outer}  continuity {}  alpha [{}, {}]{turb_res}{t_range}{mdot_range}",

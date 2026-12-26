@@ -24,10 +24,11 @@ use cudarc::driver::{CudaFunction, PushKernelArg};
 
 use crate::device::{cfg_for, DevBuf, Gpu, Graph, KernelSet};
 use crate::error::{Error, Result};
+use crate::krylov::{self, Iteration, Krylov};
 use crate::ldu::GpuLduMatrix;
 use crate::mesh::{GpuMesh, HostMesh};
 use crate::solver::{
-    self, copy_scalar, device_norm_factor_rhs, device_sum_mag, finish_solve, one_block, reduce_geometry, to_label,
+    self, copy_scalar, device_norm_factor_rhs, device_sum_mag, one_block, reduce_geometry, to_label,
     vec_sub, SolverControls, SolverKernels, SolverPerformance, SolverWorkspace,
 };
 use crate::{Acc, Label, Scalar};
@@ -270,6 +271,10 @@ struct Kernels {
 /// [`SolverWorkspace::set_cartesian_mg`].
 pub struct CartesianMg {
     k: Kernels,
+    /// Its module's own Krylov kernels, whose stop word the cycle reads;
+    /// the workspace takes them when this is attached.
+    pub(crate) krylov: Option<Krylov>,
+    begin: CudaFunction,
     /// Cells a side of every level, finest first; the last is one cell.
     sides: Vec<[usize; 3]>,
     /// The first level that runs in the one-block kernel.
@@ -380,7 +385,8 @@ impl CartesianMg {
         let tail = (1..sides.len())
             .find(|v| desc[*v][3] <= TAIL_CELLS)
             .expect("the last level is one cell");
-        let set = KernelSet::new(gpu, crate::kernels::CARTESIAN_MG)?;
+        let set = KernelSet::new(gpu, crate::kernels::KRYLOV)?;
+        let krylov = Krylov::of(gpu, &set)?;
         let f = |name: &str| set.func(name);
         Ok(Self {
             k: Kernels {
@@ -399,6 +405,8 @@ impl CartesianMg {
                 finish: f("cmgFinish")?,
                 scatter: f("cmgScatter")?,
             },
+            begin: krylov.start.clone(),
+            krylov: Some(krylov),
             sides,
             tail,
             cell_of: gpu.upload(&b.cell_of)?,
@@ -589,6 +597,7 @@ impl CartesianMg {
         let n = self.n_cells();
         self.same_size(a.n_cells)?;
         self.new_matrix();
+        krylov::begin(gpu, &self.begin)?;
         self.gather(gpu, a)?;
         gpu.fill_zero(&mut self.sum)?;
         self.start(gpu, x)?;
@@ -632,9 +641,6 @@ impl CartesianMg {
 /// residual, its norm, its test after every iteration and its closing
 /// residual, with the iteration itself in the box's order.
 ///
-/// The flag of an iteration is copied out and the next cycle launched before
-/// the host waits for it, so the device works while the copy travels; a cycle
-/// is all that is wasted at the end, and the answer never sees it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pcg(
     gpu: &Gpu,
@@ -669,11 +675,6 @@ fn iterate(
 ) -> Result<SolverPerformance> {
     let n = a.n_cells;
     mg.same_size(n)?;
-    let nl = to_label(n)?;
-    let (cfg, nparts) = reduce_geometry(n);
-    let np = to_label(nparts)?;
-    let zero: Scalar = 0.0;
-    let mut perf = SolverPerformance::default();
 
     device_norm_factor_rhs(gpu, k, w, &*psi, b, a, m)?;
     vec_sub(gpu, k, &mut w.r, b, &w.apsi, n)?;
@@ -681,53 +682,49 @@ fn iterate(
     copy_scalar(gpu, k, &mut w.final_res, &w.initial_res)?;
     gpu.fill_zero(&mut w.flag)?;
 
-    let interval = ctrl.check_interval.max(1) as usize;
-    let max_iter = ctrl.max_iter.max(0) as usize;
-    let checking = !ctrl.fixed_iters;
-    if checking {
-        solver::convergence_test(
-            gpu, k, &mut w.flag, &w.initial_res, &w.initial_res, &w.norm_factor, ctrl, 0,
-        )?;
-        solver::copy_flag(gpu, w)?;
+    if ctrl.fixed_iters {
+        krylov::begin(gpu, &mg.begin)?;
     }
-    let mut waiting = checking;
-
     mg.gather(gpu, a)?;
     solver::device_sum(gpu, k, &mut mg.sum, &w.r, &mut w.partials, n)?;
     mg.start(gpu, &w.r)?;
 
-    for it in 0..=max_iter {
-        if it < max_iter {
-            // z = M^-1 r; beta = (r,z)/rho, rho = (r,z).
-            mg.cycle(gpu)?;
-            // SAFETY: scalars of the workspace and the partials just written.
-            unsafe {
-                gpu.stream()
-                    .launch_builder(&k.sum2_ratio)
-                    .arg(&mut w.num)
-                    .arg(&mut w.beta)
-                    .arg(&mut w.rho)
-                    .arg(&mg.rz)
-                    .arg(&np)
-                    .arg(&zero)
-                    .launch(one_block())?;
-            }
-        }
-        if waiting && solver::wait_flag(w)? {
-            perf.converged = true;
-            break;
-        }
-        waiting = false;
-        if it == max_iter {
-            break;
-        }
+    krylov::run(gpu, k, psi, b, a, m, w, ctrl, &mut Cg { mg, ctrl })
+}
 
+/// The iterations of [`pcg`], on the box's own vectors.
+struct Cg<'a> {
+    mg: &'a mut CartesianMg,
+    ctrl: &'a SolverControls,
+}
+
+impl Iteration for Cg<'_> {
+    fn advance(&mut self, gpu: &Gpu, (k, _): krylov::Kernels, _psi: &mut DevBuf<Scalar>, w: &mut SolverWorkspace, it: usize) -> Result<()> {
+        let Self { mg, ctrl } = self;
+        let n = mg.n_cells();
+        let nl = to_label(n)?;
+        let (cfg, nparts) = reduce_geometry(n);
+        let np = to_label(nparts)?;
+        let zero: Scalar = 0.0;
+
+        // z = M^-1 r; beta = (r,z)/rho, rho = (r,z).
+        mg.cycle(gpu)?;
         let [nx, ny, nz] = mg.sides[0].map(|s| s as Label);
         let first = Label::from(it == 0);
         let z = mg.pool.slice(mg.x0..mg.x0 + n);
-        // SAFETY: every array holds one value a cell, `a` four; the outputs
-        // are arrays of their own.
+        // SAFETY: scalars of the workspace and the partials just written;
+        // every array holds one value a cell, `a` four, and the outputs are
+        // arrays of their own.
         unsafe {
+            gpu.stream()
+                .launch_builder(&k.sum2_ratio)
+                .arg(&mut w.num)
+                .arg(&mut w.beta)
+                .arg(&mut w.rho)
+                .arg(&mg.rz)
+                .arg(&np)
+                .arg(&zero)
+                .launch(one_block())?;
             gpu.stream()
                 .launch_builder(&mg.k.direction)
                 .arg(&mut w.partials)
@@ -769,33 +766,36 @@ fn iterate(
                 .arg(&nl)
                 .launch(cfg)?;
         }
-        perf.n_iterations = it + 1;
 
-        if checking && perf.n_iterations % interval == 0 {
-            let iter = to_label(perf.n_iterations)?;
-            // SAFETY: as above.
-            unsafe {
-                gpu.stream()
-                    .launch_builder(&k.sum2_converged)
-                    .arg(&mut w.final_res)
-                    .arg(&mut w.flag)
-                    .arg(&w.partials)
-                    .arg(&np)
-                    .arg(&zero)
-                    .arg(&w.initial_res)
-                    .arg(&w.norm_factor)
-                    .arg(&ctrl.tolerance)
-                    .arg(&ctrl.rel_tol)
-                    .arg(&iter)
-                    .arg(&ctrl.min_iter)
-                    .launch(one_block())?;
-            }
-            solver::copy_flag(gpu, w)?;
-            waiting = true;
+        let iters = it + 1;
+        if ctrl.fixed_iters || iters % ctrl.check_interval.max(1) as usize != 0 {
+            return Ok(());
         }
+        let iter = to_label(iters)?;
+        // SAFETY: as above.
+        unsafe {
+            gpu.stream()
+                .launch_builder(&k.sum2_converged)
+                .arg(&mut w.final_res)
+                .arg(&mut w.flag)
+                .arg(&w.partials)
+                .arg(&np)
+                .arg(&zero)
+                .arg(&w.initial_res)
+                .arg(&w.norm_factor)
+                .arg(&ctrl.tolerance)
+                .arg(&ctrl.rel_tol)
+                .arg(&iter)
+                .arg(&ctrl.min_iter)
+                .launch(one_block())?;
+        }
+        Ok(())
     }
 
-    if perf.n_iterations > 0 {
+    fn close(&mut self, gpu: &Gpu, k: &SolverKernels, psi: &mut DevBuf<Scalar>, w: &mut SolverWorkspace, last: bool) -> Result<()> {
+        let mg = &mut *self.mg;
+        let n = mg.n_cells();
+        let (nl, last) = (to_label(n)?, Label::from(last));
         solver::device_dot(gpu, k, &mut mg.sum, &mg.e, &mg.weight, &mut w.partials, n)?;
         solver::device_sum(gpu, k, &mut mg.total, &mg.weight, &mut w.partials, n)?;
         let ex_last = mg.pool.slice(mg.ex_last..mg.ex_last + 1);
@@ -810,9 +810,9 @@ fn iterate(
                 .arg(&ex_last)
                 .arg(&mg.cell_of)
                 .arg(&nl)
+                .arg(&last)
                 .launch(cfg_for(n))?;
         }
+        Ok(())
     }
-    finish_solve(gpu, k, psi, b, a, m, w, ctrl, &mut perf)?;
-    Ok(perf)
 }

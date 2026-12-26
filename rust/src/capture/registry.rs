@@ -339,6 +339,7 @@ pub const REGISTRY: &[(&str, Stance)] = &[
              device-only",
         ),
     ),
+    ("src/krylov.rs", Stance::Via("src/solver.rs")),
     ("src/ldu_ops.rs", Stance::Via("src/solver.rs")),
     ("src/les.rs", Stance::Via("src/models/les.rs")),
     ("src/marangoni.rs", Stance::Via("src/vof.rs")),

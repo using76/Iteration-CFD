@@ -464,13 +464,27 @@ impl MultiColour {
         a: &GpuLduMatrix,
         m: &GpuMesh,
     ) -> Result<()> {
+        self.apply_by(gpu, [&self.kernels.forward, &self.kernels.backward], y, r_diag, a, m)
+    }
+
+    /// [`Self::apply`] with a forward and a backward sweep of the caller's:
+    /// the twins of `cuda/krylov.cu`, SPEC-LIT 113.6.
+    pub(crate) fn apply_by(
+        &self,
+        gpu: &Gpu,
+        [forward, backward]: [&CudaFunction; 2],
+        y: &mut DevBuf<Scalar>,
+        r_diag: &DevBuf<Scalar>,
+        a: &GpuLduMatrix,
+        m: &GpuMesh,
+    ) -> Result<()> {
         self.check(a, m, y)?;
 
         for c in 0..self.colouring.n_colours {
-            self.sweep(gpu, &self.kernels.forward, y, r_diag, a, m, c)?;
+            self.sweep(gpu, forward, y, r_diag, a, m, c)?;
         }
         for c in (0..self.colouring.n_colours).rev() {
-            self.sweep(gpu, &self.kernels.backward, y, r_diag, a, m, c)?;
+            self.sweep(gpu, backward, y, r_diag, a, m, c)?;
         }
         Ok(())
     }
