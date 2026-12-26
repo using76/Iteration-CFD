@@ -102,6 +102,8 @@ describe('common lines', () => {
     expect(classifyLine('written to ../cases/ch/4000', 'kEpsilon')[0]).toEqual({ kind: 'written', dir: '../cases/ch/4000' })
     expect(classifyLine('    written to cases/plume_jsonc/0.5', 'plume')[0]).toEqual({ kind: 'written', dir: 'cases/plume_jsonc/0.5' })
     expect(classifyLine('  written to cases/dam_jsonc/0.2', 'vof')[0]).toEqual({ kind: 'written', dir: 'cases/dam_jsonc/0.2' })
+    // ofgpu-lowmach says its largest Mach number behind the folder.
+    expect(classifyLine('    written to cases/a b_jsonc/60  M max 0.0104008 mean 0.00901186', 'lowmach')[0]).toEqual({ kind: 'written', dir: 'cases/a b_jsonc/60' })
     // The transient drivers' checkpoint line ends in "written to <file> (...)"
     // too, and it names a .mcr file, not a results directory.
     expect(classifyLine('    restart checkpoint written to cases/plume_jsonc/restart.mcr (t = 0.5, p0 = 101325)', 'lowmach')).toEqual([])

@@ -144,7 +144,7 @@ describe('uiBridge tabs (STU-02)', () => {
     expect(r1.error?.startsWith('INVALID (open_tab): kind "geometry" needs path')).toBe(true)
     const r2 = await drive(bridge, { type: 'open_tab', kind: 'spreadsheet' })
     expect(r2.ok).toBe(false)
-    expect(r2.error).toBe('INVALID (open_tab): tab kind "spreadsheet" does not exist on this screen; kinds: viewer, residuals, metrics, logs, problems, geometry, campaign, tank')
+    expect(r2.error).toBe('INVALID (open_tab): tab kind "spreadsheet" does not exist on this screen; kinds: viewer, residuals, metrics, logs, problems, geometry, campaign, tank, monitors')
   })
 
   it('select_tab resolves id, ui.state label, screen label and heuristics', async () => {

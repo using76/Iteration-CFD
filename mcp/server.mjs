@@ -71,14 +71,15 @@ const LOG_TAIL_LINES = 60
 const TURB = { iterations: '-iters', checkEvery: '-check' }
 const TIME = { endTime: '-endTime', deltaT: '-deltaT', writeInterval: '-writeInterval' }
 const OUTPUT = { output: '-output' }
+const MONITOR = { monitor: '-monitor' }
 const SOLVERS = {
-  'k-epsilon': { name: 'ofgpu-k-epsilon', formats: ['dir', 'jsonc'], options: { ...TURB, ...OUTPUT }, about: 'k-epsilon on a frozen velocity field' },
-  'k-omega': { name: 'ofgpu-k-omega', formats: ['dir'], options: { ...TURB, ...OUTPUT }, about: 'Wilcox k-omega on a frozen velocity field (not SST)' },
-  sa: { name: 'ofgpu-sa', formats: ['dir'], options: { ...TURB, ...OUTPUT }, about: 'Spalart-Allmaras on a frozen velocity field' },
-  lowmach: { name: 'ofgpu-lowmach', formats: ['dir', 'jsonc'], options: { ...TURB, ...TIME, ...OUTPUT }, about: 'low-Mach flow with variable density, heat, species and every turbulence model' },
-  buoyant: { name: 'ofgpu-buoyant', formats: ['dir'], options: { ...TURB, ...TIME, ...OUTPUT }, about: 'buoyant flow, every turbulence model' },
-  compressible: { name: 'ofgpu-compressible', formats: ['dir', 'jsonc'], options: { iterations: '-iters', checkEvery: '-reportEvery', writeInterval: '-writeInterval', ...OUTPUT }, about: 'all-speed gas flow; the case states the gas (physics.compressible)' },
-  vof: { name: 'ofgpu-vof', formats: ['dir', 'jsonc'], options: { ...TIME, maxCo: '-maxCo', checkEvery: '-reportEvery', tankHistory: '-tankHistory', ...OUTPUT }, about: 'liquid and gas with a free surface, sloshing in a moving tank, evaporation; on a full box of cells `"solver": "PCG", "preconditioner": "cartesianMG"` for `p_rgh` gives the answer of `DIC` in a fraction of the time, and any other mesh is refused' },
+  'k-epsilon': { name: 'ofgpu-k-epsilon', formats: ['dir', 'jsonc'], options: { ...TURB, ...OUTPUT, ...MONITOR }, about: 'k-epsilon on a frozen velocity field' },
+  'k-omega': { name: 'ofgpu-k-omega', formats: ['dir'], options: { ...TURB, ...OUTPUT, ...MONITOR }, about: 'Wilcox k-omega on a frozen velocity field (not SST)' },
+  sa: { name: 'ofgpu-sa', formats: ['dir'], options: { ...TURB, ...OUTPUT, ...MONITOR }, about: 'Spalart-Allmaras on a frozen velocity field' },
+  lowmach: { name: 'ofgpu-lowmach', formats: ['dir', 'jsonc'], options: { ...TURB, ...TIME, ...OUTPUT, ...MONITOR }, about: 'low-Mach flow with variable density, heat, species and every turbulence model' },
+  buoyant: { name: 'ofgpu-buoyant', formats: ['dir'], options: { ...TURB, ...TIME, ...OUTPUT, ...MONITOR }, about: 'buoyant flow, every turbulence model' },
+  compressible: { name: 'ofgpu-compressible', formats: ['dir', 'jsonc'], options: { iterations: '-iters', checkEvery: '-reportEvery', writeInterval: '-writeInterval', ...OUTPUT, ...MONITOR }, about: 'all-speed gas flow; the case states the gas (physics.compressible)' },
+  vof: { name: 'ofgpu-vof', formats: ['dir', 'jsonc'], options: { ...TIME, maxCo: '-maxCo', checkEvery: '-reportEvery', tankHistory: '-tankHistory', ...OUTPUT, ...MONITOR }, about: 'liquid and gas with a free surface, sloshing in a moving tank, evaporation; on a full box of cells `"solver": "PCG", "preconditioner": "cartesianMG"` for `p_rgh` gives the answer of `DIC` in a fraction of the time, and any other mesh is refused' },
   ultrafast: { name: 'ofgpu-ultrafast', formats: ['jsonc'], options: { endTime: '-endTime', writeInterval: '-write', maxCo: '-maxCo', checkEvery: '-reportEvery', cells: '-cells' }, about: 'the same vof case fast and in single precision, for screening; it also takes a cryogen by name (`vof.fluid`, see ofgpu_fluid), and it alone closes a tank (`vof.gasSpace`: pressure from the heat, `vent.setPressure` in Pa absolute) and has buoyancy (`vof.buoyancy`), and heat through the walls: `T` of a wall with type externalConvection (`h` W/(m2 K), `TInf` K), a heat of its own (`wall`: `rhoCpDelta` J/(m2 K), `TStart` K) or `layer` "age", and boiling at such walls: `vof.phaseChange.boiling` "poolBoiling" (needs `vof.fluid`; `bulkSuperheat` K, 2; its heat may be wrong by a factor of two or three, and in a closed tank whose pressure rises the boiled mass, `wallBoiled` in tankHistory.csv, depends on the cells); it alone also writes what the liquid does to the tank: `vof.loads` {`about`: point of the moments, m; `patches`: "all" or names of walls} gives tankLoads.csv (N, N m, by gauge pressure) and `vof.pressurePoints` [{`name`, `position`: a point on a wall, m}] gives tankPressures.csv; `vof` refuses both keys and ofgpu_verify takes them out for it. The largest pressure where a wave hits grows as the cells shrink: never quote it as a design figure, give the mean of the highest tenth, and no figure of the friction. `forceBalance` below 1 % says that the forces add up. A plate without a hole that leaves a room closed all round is refused' },
   plume: { name: 'ofgpu-plume', formats: ['dir'], options: { ...TURB, ...TIME }, about: 'temperature and k-epsilon with buoyancy on a frozen velocity field' },
   cht: { name: 'ofgpu-cht', formats: ['jsonc'], options: {}, about: 'conjugate heat transfer (a regions case)' },
@@ -140,6 +141,8 @@ function solveArgv(args) {
   for (const [key, value] of Object.entries(given)) {
     if (['solver', 'casePath', 'commandOnly'].includes(key) || value === undefined || value === null || value === false) continue
     const flag = solver.options[key]
+    // The one option that names a file.
+    if (flag && key === 'monitor') insideWorkspace(value, 'monitor')
     if (!flag) throw new ToolError(`${args.solver} has no option ${key}; it takes ${Object.keys(solver.options).join(', ') || 'none: the case says everything'}`)
     argv.push(flag, ...(value === true ? [] : [value].flat().map(String)))
   }
@@ -346,6 +349,7 @@ const TOOLS = [
         maxCo: { type: 'number', exclusiveMinimum: 0, description: 'Largest Courant number of a step (vof, ultrafast).' },
         cells: { type: 'array', items: { type: 'integer', minimum: 1 }, minItems: 3, maxItems: 3, description: 'ultrafast: another mesh for the same box, [nx, ny, nz].' },
         tankHistory: { type: 'boolean', description: 'vof: write tankHistory.csv (liquid volume, centroid, interface area per step). A case with a tank motion writes it anyway, and ultrafast always does.' },
+        monitor: { type: 'string', description: 'Workspace-relative file with any of three blocks at its top (SPEC-LIT 166): `probes` [{name, point, fields, interval}] writes the values at points to probes.csv; `forces` [{name, patches, about, pressure "full" or "solved", interval, reference {U, area, length, rho, drag, lift}}] the force and moment on those walls, the friction part and, with a reference, Cd, Cl, Cm to forces.csv; `average` {from, fields, variance} adds <field>Mean and <field>Var to the results. The first lines of each table, begun with #, say its axes, units and which pressure is in it: read them before giving a number. Meant for a case directory: a *.jsonc case states the same three keys in its own `output`, and both at once are refused. Averages need a run in time (endTime), and neither they nor probes go with a mesh that moves. k-epsilon, k-omega and sa solve no pressure and give friction alone. Not for ultrafast, which refuses a case with `output` and has vof.loads and vof.pressurePoints.' },
         checkEvery: { type: 'integer', minimum: 1, description: 'Print residuals or a step line every N. Default: iterations / 10 where iterations is given.' },
         output: { type: 'string', enum: ['foam', 'vtu', 'nvdb', 'vdb', 'usda'], description: 'Result format. Default foam (OpenFOAM ASCII).' },
         commandOnly: { type: 'boolean', description: 'Return the command line and run nothing.' },

@@ -124,6 +124,7 @@ function TreeNode({ node, depth, openMenu }: { node: FsTreeNode; depth: number; 
     const list: MenuEntry[] = []
     if (!isDir) list.push({ id: 'open', label: t('explorer.open'), icon: 'file', onSelect: () => openFile(node.path) })
     if (fmt === 'jsonc' && !/\.(cht|dc)\.jsonc$/i.test(node.path)) list.push({ id: 'tank', label: t('tank.openAs'), icon: 'tank', onSelect: () => useUiStore.getState().openTankTab(node.path) })
+    if (fmt && !/\.(cht|dc)\.jsonc$/i.test(node.path)) list.push({ id: 'monitors', label: t('monitor.open'), icon: 'chart', onSelect: () => useUiStore.getState().openMonitorTab(node.path) })
     if (isViewerTarget(node)) list.push({ id: 'viewer', label: t('explorer.openViewer'), icon: 'cube', onSelect: () => actions.openInViewer(node.path) })
     if (fmt) {
       list.push({

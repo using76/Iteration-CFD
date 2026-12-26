@@ -51,6 +51,8 @@ export interface TankMapSetupProps {
   ranges: TankMapRange[]
   verify: TankMapVerify
   check: TankMapCheck | null
+  /** The check is under way: on a busy card it takes a while (C483). */
+  asking?: boolean
   /** The file has not got the form's changes yet: it is saved as the map starts. */
   dirty: boolean
   load: number | null
@@ -61,7 +63,7 @@ export interface TankMapSetupProps {
   onStart(): void
 }
 
-export function TankMapSetup({ form, ranges, verify, check, dirty, load, disabled, t, onRanges, onVerify, onStart }: TankMapSetupProps) {
+export function TankMapSetup({ form, ranges, verify, check, asking = false, dirty, load, disabled, t, onRanges, onVerify, onStart }: TankMapSetupProps) {
   const locale = localeOf(t)
   const ways = tankMapWays(form)
   const toOwn = tankMapToOwn(form)
@@ -129,6 +131,7 @@ export function TankMapSetup({ form, ranges, verify, check, dirty, load, disable
           <SeaSaid said={check.sea} t={t} />
         </>
       ) : null}
+      {asking && !fault ? <p className="tank-hint" role="status" data-testid="tank-map-asking"><span className="spinner" /> {t('tank.map.asking')}</p> : null}
       {check && !fault ? (
         check.ran && check.bad === 0 && check.ok ? (
           <p className="tank-hint" data-testid="tank-map-check">{t('tank.map.allRun')}</p>
@@ -386,6 +389,7 @@ export function TankMapPane({ path, form, dirty, run, going, active, load, block
   const [ranges, setRanges] = useState<TankMapRange[] | null>(null)
   const [verify, setVerify] = useState<TankMapVerify | null>(null)
   const [check, setCheck] = useState<TankMapCheck | null>(null)
+  const [asking, setAsking] = useState(false)
   const [busy, setBusy] = useState(false)
   const live = run !== null && (run.status === 'running' || run.status === 'queued')
   const fetchMap = useCallback(async () => setData(await api.tankMap(path).catch(() => null)), [path])
@@ -403,10 +407,14 @@ export function TankMapPane({ path, form, dirty, run, going, active, load, block
   const over = tankMapFault(now, form) ? null : tankMapOver(now, form)
 
   const asker = useRef<ReturnType<typeof latest<{ path: string; over: string[] }, TankMapCheck>> | null>(null)
-  asker.current ??= latest((q) => api.tankMapCheck(q), (_, a) => setCheck(a))
+  asker.current ??= latest((q) => api.tankMapCheck(q), (_, a) => {
+    setCheck(a)
+    setAsking(false)
+  })
   const word = over && !dirty && !going ? JSON.stringify(over) : null
   useEffect(() => {
     setCheck(null)
+    setAsking(Boolean(word && active))
     if (!word || !active) return
     const id = setTimeout(() => asker.current!.ask({ path, over: JSON.parse(word) as string[] }), 500)
     return () => {
@@ -446,7 +454,7 @@ export function TankMapPane({ path, form, dirty, run, going, active, load, block
           </button>
         </div>
       ) : null}
-      <TankMapSetup form={form} ranges={now} verify={how} check={check} dirty={dirty} load={going ? null : load} disabled={blocked ?? (busy || going ? t('tank.running') : null)} t={t} onRanges={setRanges} onVerify={setVerify} onStart={() => over && void start(over, how)} />
+      <TankMapSetup form={form} ranges={now} verify={how} check={check} asking={asking} dirty={dirty} load={going ? null : load} disabled={blocked ?? (busy || going ? t('tank.running') : null)} t={t} onRanges={setRanges} onVerify={setVerify} onStart={() => over && void start(over, how)} />
       {data ? <TankMapView key={data.asked?.over.join() ?? ''} data={data} form={dirty ? null : form} busy={busy} t={t} onOpen={(r) => void open(r)} onOpenFile={onOpenFile} /> : null}
     </div>
   )

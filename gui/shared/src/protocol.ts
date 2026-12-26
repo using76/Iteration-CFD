@@ -612,7 +612,7 @@ export const UiCommandSchema = z.discriminatedUnion('type', [
     point: Vec3Schema.nullish().describe('World point [x, y, z]: the cell containing it is read; on a polyMesh, ui.state selection.located "nearest-centre" means that no cell holds the point and the nearest centre is named'),
     at: z.literal('center').nullish().describe('"center": the middle of the canvas'),
   }),
-  z.object({ type: z.literal('open_tab'), kind: z.string().describe('Tab kind, e.g. "viewer", "chart", "log"'), label: z.string().nullish(), path: z.string().nullish().describe('Workspace path, for kind geometry (.stl/.obj/.step), campaign (a campaign directory) or tank (a .jsonc case with a vof block; no path = a new tank)') }),
+  z.object({ type: z.literal('open_tab'), kind: z.string().describe('Tab kind, e.g. "viewer", "chart", "log"'), label: z.string().nullish(), path: z.string().nullish().describe('Workspace path, for kind geometry (.stl/.obj/.step), campaign (a campaign directory), monitors (a .jsonc case or a case directory: points, forces, averages) or tank (a .jsonc case with a vof block; no path = a new tank)') }),
   z.object({ type: z.literal('close_tab'), id: z.string() }),
   z.object({ type: z.literal('set_locale'), locale: z.enum(['ko', 'en']) }),
   // The Post panel's own commands. set_post still sets colour map, range,
@@ -1014,6 +1014,12 @@ export const REST = {
   tankMapCheck: '/api/tank/map/check',
   /** POST {path, axes, values}: one row of the map as a case file of its own. */
   tankMapCase: '/api/tank/map/case',
+  /** GET ?path=: probes, forces and averages of a case and what it could have (SPEC-LIT §166); POST {path, spec, baseHash}: write them. */
+  monitor: '/api/monitor',
+  /** GET ?path=&from=: the curves and figures of what its newest run wrote. */
+  monitorResults: '/api/monitor/results',
+  /** GET ?path=&kind=probes|forces: that table as the program wrote it. */
+  monitorCsv: '/api/monitor/csv',
   fsTree: '/api/fs/tree',
   fsFile: '/api/fs/file',
   fsSearch: '/api/fs/search',

@@ -3,6 +3,7 @@
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
 import { BINARIES, TANK_EXAMPLE_IDS, ChatRequestSchema, DEFAULT_SESSION_SETTINGS, LlmSettingsPatchSchema, ONTOLOGY, PIPELINES, MESH_PRESETS, MODELS, RunPrecisionSchema, TankFormSchema, UiCommandSchema, type LlmStateView, type Principal, type ServerHello, type StartRunRequest } from '@cfd/shared'
 import type { AgentService } from '../agent/types.js'
@@ -19,6 +20,7 @@ import { geometryEdit, geometryImportStep } from '../tools/geomTool.js'
 import { geometryStlBoolean } from '../tools/geometryBoolean.js'
 import { readBoundaryTable, setPatchAt } from '../tools/guiBoundary.js'
 import { validateCaseBuffer } from '../tools/guiCase.js'
+import { MonitorSpecSchema, monitorCsv, monitorResults, readMonitorCase, saveMonitor } from '../tools/monitor.js'
 import { readTank, saveTank, tankFluidReply, tankResults } from '../tools/tank.js'
 import { tankSea } from '../tools/tankSea.js'
 import { startTankStill } from '../tools/tankStill.js'
@@ -119,6 +121,7 @@ function engineFailureStatus(code: string): number {
 
 const TankSaveSchema = z.object({ path: z.string(), form: TankFormSchema, baseHash: z.string().nullable(), create: z.boolean(), example: z.enum(TANK_EXAMPLE_IDS).nullish() })
 
+const MonitorSaveSchema = z.object({ path: z.string(), spec: MonitorSpecSchema, baseHash: z.string().nullable() })
 const TankStillSchema = z.object({ path: z.string(), label: z.string().max(200).nullable(), sessionId: z.string().nullable() })
 const TankSeaSchema = z.object({ path: z.string(), form: TankFormSchema })
 const TankMapCheckSchema = z.object({ path: z.string(), over: z.array(z.string().min(3)).min(1).max(20) })
@@ -292,6 +295,36 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): Router {
     const r = await tankSea(await rc.json(TankSeaSchema), httpToolContext(deps, root))
     if (!r.ok) throw toolHttpError(r)
     return r.data
+  })
+  // Values at points, forces on walls and averages of any flow case (GUI-13).
+  router.get('/api/monitor', async ({ query }) => {
+    const p = query.get('path')
+    if (!p) throw new HttpError(400, 'path is required')
+    const r = await readMonitorCase(p, httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  router.post('/api/monitor', async (rc) => {
+    const r = await saveMonitor(await rc.json(MonitorSaveSchema), httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  router.get('/api/monitor/results', async ({ query }) => {
+    const [p, from] = [query.get('path'), query.get('from')]
+    if (!p) throw new HttpError(400, 'path is required')
+    if (from !== null && !Number.isFinite(Number(from))) throw new HttpError(400, 'from is a number')
+    const r = await monitorResults(p, { from: from === null ? null : Number(from) }, httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  router.get('/api/monitor/csv', async ({ query, res }) => {
+    const [p, kind] = [query.get('path'), query.get('kind')]
+    if (!p || (kind !== 'probes' && kind !== 'forces')) throw new HttpError(400, 'path and kind (probes or forces) are required')
+    const file = await monitorCsv(p, kind, httpToolContext(deps, root))
+    if (!file) throw new HttpError(404, `no ${kind}.csv of ${p} yet`)
+    res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`, 'cache-control': 'no-store' })
+    await pipeline(fs.createReadStream(file.abs), res)
+    return RESPONDED
   })
   // The map of many conditions (GUI-09). The map itself is started by POST /api/runs.
   router.get('/api/tank/map', async ({ query }) => {

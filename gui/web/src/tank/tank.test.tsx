@@ -262,6 +262,8 @@ describe('the 3-D view', () => {
     expect(keepsTank(tabs, { casePath: 'cases/b.jsonc' })).toBe(false)
     expect(keepsTank([], { casePath: 'cases/a.jsonc' })).toBe(false)
     expect(keepsTank(tabs, undefined)).toBe(false)
+    // GUI-13: nor from the page that shows its probes and forces.
+    expect(keepsTank([{ id: 'monitors:cases/b.jsonc', kind: 'monitors' as const, path: 'cases/b.jsonc' }], { casePath: 'cases/b.jsonc' })).toBe(true)
   })
 })
 

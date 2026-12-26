@@ -44,7 +44,7 @@ export function showTank(s: ShownResult, t: Translate): void {
   })()
 }
 
-/** The studio opens the viewer when a run ends; one whose tank is open shows its results there, as does the same tank standing still. */
+/** The studio opens the viewer when a run ends; one whose tank is open shows its results there, as does the same tank standing still, and one whose page 측정 is open. */
 export function keepsTank(tabs: readonly Tab[], run: Pick<RunInfo, 'casePath'> | undefined): boolean {
-  return run !== undefined && tabs.some((t) => t.kind === 'tank' && t.path !== '' && (t.path === run.casePath || tankStillPath(t.path) === run.casePath))
+  return run !== undefined && tabs.some((t) => (t.kind === 'monitors' && t.path === run.casePath) || (t.kind === 'tank' && t.path !== '' && (t.path === run.casePath || tankStillPath(t.path) === run.casePath)))
 }

@@ -507,6 +507,11 @@ export function createUiBridge(deps: UiBridgeDeps) {
         } else if (k.includes('tank')) {
           // Without a path: the form of a new tank.
           u.openTankTab(cmd.path ?? '')
+        } else if (k.includes('monitor')) {
+          const open = u.tabs.find((t) => t.kind === 'monitors')
+          if (cmd.path) u.openMonitorTab(cmd.path)
+          else if (open) u.activateTab(open.id)
+          else return { ok: false, error: 'INVALID (open_tab): kind "monitors" needs path (a .jsonc case or a case directory)' }
         } else if (k.includes('campaign')) {
           const p = cmd.path ?? cmd.label
           const open = u.tabs.find((t) => t.kind === 'campaign')
@@ -516,7 +521,7 @@ export function createUiBridge(deps: UiBridgeDeps) {
         } else
           return {
             ok: false,
-            error: `INVALID (open_tab): tab kind "${cmd.kind}" does not exist on this screen; kinds: viewer, residuals, metrics, logs, problems, geometry, campaign, tank`,
+            error: `INVALID (open_tab): tab kind "${cmd.kind}" does not exist on this screen; kinds: viewer, residuals, metrics, logs, problems, geometry, campaign, tank, monitors`,
           }
         return { ok: true }
       }

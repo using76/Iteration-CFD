@@ -79,7 +79,7 @@ const nearest = (xs: readonly (number | null)[], x: number): number => {
   return best
 }
 
-export function TankPlot({ id, title, unit, xLabel, lines, note, path, span }: { id: string; title: string; unit: string; xLabel: string; lines: PlotLine[]; note?: string; /** A path and no curve over time: the hover would not know which passage is meant. */ path?: boolean; /** The least the upright axis covers: what is small beside it looks small. */ span?: number }) {
+export function TankPlot({ id, title, unit, xLabel, xUnit = ' s', lines, note, path, span }: { id: string; title: string; unit: string; xLabel: string; /** What stands behind a place on the x axis. */ xUnit?: string; lines: PlotLine[]; note?: string; /** A path and no curve over time: the hover would not know which passage is meant. */ path?: boolean; /** The least the upright axis covers: what is small beside it looks small. */ span?: number }) {
   const [hover, setHover] = useState<number | null>(null)
   const [xr, yr] = [range(lines, 'x'), range(lines, 'y', span)]
   if (!xr || !yr) return null
@@ -125,7 +125,7 @@ export function TankPlot({ id, title, unit, xLabel, lines, note, path, span }: {
           <div className="tank-tip" style={X(hover!) > W / 2 ? { left: 66 } : { right: 14 }}>
             {read.map(({ l, i }) => (
               <div key={l.name}>
-                <i className={cls(l)} /> {l.name}: <b>{shown(l.y[i]!, 5)}</b> {unit} <span>({shown(l.x[i]!, 4)} s)</span>
+                <i className={cls(l)} /> {l.name}: <b>{shown(l.y[i]!, 5)}</b> {unit} <span>({shown(l.x[i]!, 4)}{xUnit})</span>
               </div>
             ))}
           </div>

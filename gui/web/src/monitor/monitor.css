@@ -1,0 +1,27 @@
+/* The page 측정 (GUI-13): what the tank's styles do not have. */
+.monitor-tab .tank-item { padding-right: 34px; }
+.monitor-three { display: inline-flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; justify-content: flex-end; }
+.monitor-three > span:not(.tank-unit) { display: inline-flex; align-items: center; gap: 4px; }
+.monitor-three i { font-style: normal; color: var(--fg-muted); font-size: var(--fs-xs); }
+.monitor-three .tank-num { width: 76px; }
+.monitor-three > span > .tank-unit { display: none; }
+.monitor-three > .tank-unit { min-width: 0; }
+.monitor-label { margin-top: 6px; font-size: var(--fs-sm); }
+.monitor-label small { color: var(--fg-muted); font-size: var(--fs-xs); margin-left: 4px; }
+.monitor-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 6px; }
+.monitor-chips label { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--bg-input); font-size: var(--fs-sm); cursor: pointer; }
+.monitor-chips label.on { border-color: var(--accent); background: var(--accent-soft); }
+.monitor-chips label.gone { border-color: var(--danger); text-decoration: line-through; }
+.monitor-check { display: flex; align-items: center; gap: 8px; padding: 6px 0; cursor: pointer; }
+.monitor-over { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.monitor-over label { display: inline-flex; align-items: center; gap: 6px; }
+.monitor-table { margin-bottom: 14px; }
+.monitor-entry { margin: 14px 0 2px; font-size: var(--fs-md); }
+.monitor-plot { min-width: 0; background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius-lg); }
+.monitor-plot .tank-plot { border: 0; padding-bottom: 0; }
+.monitor-figures { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0; padding: 4px 12px 10px; font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+.monitor-figures > div { display: flex; gap: 6px; align-items: baseline; flex-wrap: wrap; }
+.monitor-figures dt { color: var(--fg-muted); }
+.monitor-figures dd { margin: 0; }
+.monitor-figures small { color: var(--fg-muted); font-size: var(--fs-xs); }
+.monitor-figures em { display: block; font-style: normal; font-size: var(--fs-xs); color: var(--fg); font-weight: 600; }

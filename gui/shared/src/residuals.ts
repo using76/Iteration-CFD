@@ -113,7 +113,8 @@ const RE_CONVERGED = /^\s*converged(?::\s*(.*))?\s*$/
 // (t = .., p0 = ..)` (lowmach.rs:685, vof.rs:784, buoyant.rs:1117). Unanchored,
 // the second matched too and handed a .mcr file plus its trailing parenthesis
 // to the run manager as a results directory.
-const RE_WRITTEN = /^\s*written to\s+(.+?)\s*$/
+// ofgpu-lowmach goes on behind the folder with `  M max .. mean ..`.
+const RE_WRITTEN = /^\s*written to\s+(.+?)(?:\s+M max \S+ mean \S+)?\s*$/
 // `<prog>: <message>` is the shape a driver prints its parse errors and its
 // failures in (vof.rs:1255 `ofgpu-vof: {e}`, exit 2; par.rs:1670, cht.rs:136,
 // datacentre.rs:147, regions.rs:38, exit 1). The same prefix also starts lines

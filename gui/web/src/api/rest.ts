@@ -1,5 +1,5 @@
 // Thin fetch wrappers over the REST routes in shared/protocol.ts.
-import { REST, type RunPrecision, type TankCaseReply, TankFluidReply, type TankForm, type TankMapCheck, type TankMapReply, type TankResultsReply, type TankExampleId, type TankSaveReply, TankSeaReply, type BoundaryTable, type FsFileResponse, type FsSearchHit, type FsTreeNode, type GeometryInfo, type GeometryOpenResponse, type GeometrySaveRequest, type LlmSettingsPatch, type LlmStateView, type RunInfo, type SessionState, type SessionSummary } from '@cfd/shared'
+import { REST, type MonitorCaseReply, type MonitorResultsReply, type MonitorSaveReply, type MonitorSpec, type RunPrecision, type TankCaseReply, TankFluidReply, type TankForm, type TankMapCheck, type TankMapReply, type TankResultsReply, type TankExampleId, type TankSaveReply, TankSeaReply, type BoundaryTable, type FsFileResponse, type FsSearchHit, type FsTreeNode, type GeometryInfo, type GeometryOpenResponse, type GeometrySaveRequest, type LlmSettingsPatch, type LlmStateView, type RunInfo, type SessionState, type SessionSummary } from '@cfd/shared'
 import type { BinarySpec, MeshPreset, ModelSpec, UiCommand } from '@cfd/shared'
 
 export class ApiError extends Error {
@@ -155,6 +155,10 @@ export const api = {
   stopRun: (id: string) => request<RunInfo>('POST', `${REST.runs}/${encodeURIComponent(id)}/stop`),
   sessions: () => request<SessionSummary[]>('GET', REST.sessions),
   session: (id: string) => request<SessionState>('GET', `${REST.sessions}/${encodeURIComponent(id)}`),
+  monitor: (path: string) => request<MonitorCaseReply>('GET', withQuery(REST.monitor, { path })),
+  monitorSave: (body: { path: string; spec: MonitorSpec; baseHash: string | null }) => request<MonitorSaveReply>('POST', REST.monitor, body),
+  monitorResults: (path: string, from: number | null) => request<MonitorResultsReply>('GET', withQuery(REST.monitorResults, { path, from })),
+  monitorCsvUrl: (path: string, kind: 'probes' | 'forces') => withQuery(REST.monitorCsv, { path, kind }),
   residualsCsvUrl: (id: string) => `${REST.runs}/${encodeURIComponent(id)}/residuals.csv`,
   llmSettings: () => request<LlmStateView>('GET', REST.llmSettings),
   saveLlmSettings: (patch: LlmSettingsPatch) => request<LlmStateView>('POST', REST.llmSettings, patch),

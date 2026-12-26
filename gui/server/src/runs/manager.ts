@@ -13,6 +13,7 @@ import { createGpuMonitor, type GpuMonitor } from '../gpu/index.js'
 import { silentLogger, type Logger } from '../log.js'
 import { readCaseJsonc } from '../formats/casejsonc.js'
 import { tankCopyOf, writeTankCopy } from '../formats/tankCopy.js'
+import { monitorRunFault } from '../tools/monitor.js'
 import { resolveInWorkspace } from '../workspace/paths.js'
 import { availableBinaries as detectBinaries, buildArgv, dispatch, killTree, readsNoCase, runHeaderLine, type DispatchOptions, type SpawnedRun } from './dispatch.js'
 import { collectRunProvenance } from './provenance.js'
@@ -425,6 +426,8 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
       if (closing) throw new RunRequestError(503, 'the server is shutting down')
       const { spec, casePath, outputRoot: usual, precision, args } = validate(opts)
       const { copies } = await refuseForVof(spec.name, casePath, args)
+      const fault = await monitorRunFault(config.workspaceRoot, spec.name, casePath, args)
+      if (fault) throw new RunRequestError(400, fault)
       const outputRoot = copies ? tankCopyOf(casePath!).dir : usual
       const id = `r_${++counter}`
       // A mesh run a client started without saying so is still a mesh run:

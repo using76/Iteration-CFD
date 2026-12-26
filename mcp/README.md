@@ -113,13 +113,13 @@ stdio로 JSON-RPC를 주고받는 표준 MCP 서버입니다. 실행 명령은
 
 | `solver` | 읽는 케이스 | 받는 항목 |
 |---|---|---|
-| `k-epsilon` | 폴더, `*.jsonc` | `iterations`, `checkEvery`, `output` |
+| `k-epsilon` | 폴더, `*.jsonc` | `iterations`, `checkEvery`, `output`, `monitor` |
 | `k-omega`, `sa` | 폴더 | 위와 같음 |
 | `lowmach` | 폴더, `*.jsonc` | 위에 더해 `endTime`, `deltaT`, `writeInterval` |
 | `buoyant` | 폴더 | `lowmach`와 같음 |
-| `plume` | 폴더 | `lowmach`와 같고 `output`은 없음 |
-| `compressible` | 폴더, 기체 물성이 적힌 `*.jsonc` | `iterations`, `checkEvery`, `writeInterval`, `output` |
-| `vof` | 폴더, `vof`가 적힌 `*.jsonc` | `endTime`, `deltaT`, `writeInterval`, `maxCo`, `tankHistory`, `checkEvery`, `output` |
+| `plume` | 폴더 | `lowmach`와 같고 `output`과 `monitor`는 없음 |
+| `compressible` | 폴더, 기체 물성이 적힌 `*.jsonc` | `iterations`, `checkEvery`, `writeInterval`, `output`, `monitor` |
+| `vof` | 폴더, `vof`가 적힌 `*.jsonc` | `endTime`, `deltaT`, `writeInterval`, `maxCo`, `tankHistory`, `checkEvery`, `output`, `monitor` |
 | `ultrafast` | `vof`가 적힌 `*.jsonc` | `endTime`, `writeInterval`, `maxCo`, `cells`, `checkEvery` |
 | `cht`, `datacentre` | 전용 `*.jsonc` | 없음. 케이스가 정합니다 |
 
@@ -128,6 +128,19 @@ stdio로 JSON-RPC를 주고받는 표준 MCP 서버입니다. 실행 명령은
 
 Options a solver does not have are refused by name. `commandOnly: true` returns the
 command line and runs nothing.
+
+### 점의 값, 벽이 받는 힘, 시간 평균 / Points, forces on walls, time averages
+
+위 표에 `monitor`가 있는 일곱 솔버는 고른 점의 값(`probes`)을 `probes.csv`에, 고른 벽이 받는 힘과 모멘트(`forces`)를
+`forces.csv`에 적고, 정한 시각부터의 평균과 분산(`average`)을 결과에 함께 적습니다. `*.jsonc` 케이스는 `output` 안에 세 항목을
+적고, 폴더 케이스는 세 항목을 적은 파일을 `monitor`로 줍니다. 표의 `#`로 시작하는 줄에 축, 단위, 힘에 든 압력이 적혀 있으니
+숫자를 말하기 전에 읽으십시오. 평균은 시간에 따라 푸는 계산에서만 냅니다. `ultrafast`에는 `loads`와 `pressurePoints`가 있습니다.
+
+The seven solvers with `monitor` in the table write values at points (`probes`) to `probes.csv`, the force and moment on
+chosen walls (`forces`) to `forces.csv`, and averages with their variance from a given time on (`average`) into the
+results. A `*.jsonc` case has the three keys in its `output`; a case directory gets them from a file named by `monitor`.
+The lines of a table that begin with `#` say its axes, its units and which pressure is in the force: read them before
+giving a number. Averages need a run in time. `ultrafast` has `loads` and `pressurePoints` instead.
 
 ### 출렁이는 탱크 / A sloshing tank
 

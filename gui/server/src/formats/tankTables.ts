@@ -78,7 +78,7 @@ export class Envelope {
 }
 
 /** A column of numbers that grows. */
-class Series {
+export class Series {
   data = new Float64Array(1024)
   n = 0
   push(v: number): void {
@@ -91,7 +91,9 @@ class Series {
   }
 }
 
-interface Sink<T> {
+export interface Sink<T> {
+  /** Every number as Number() reads it, whatever its length; it costs about four times the time. */
+  exact?: boolean
   /** The columns to read, by their place in the file. */
   wants: number[]
   /** A row: the wanted values in that order; NaN where the file has none. */
@@ -106,13 +108,15 @@ class Table<T> {
   private rest = Buffer.alloc(0)
   private sink: Sink<T> | null = null
   private width = 0
+  /** The lines of words before the columns, each begun with `#`. */
+  private head: string[] = []
   private values = new Float64Array(0)
   /** For each column of the file its place among the wanted, or -1. */
   private place = new Int32Array(0)
   private busy: Promise<T | null> = Promise.resolve(null)
   rows = 0
 
-  constructor(private readonly file: string, private readonly open: (columns: string[]) => Sink<T>) {}
+  constructor(private readonly file: string, private readonly open: (columns: string[], head: string[]) => Sink<T>) {}
 
   read(): Promise<T | null> {
     this.busy = this.busy.catch(() => null).then(() => this.more())
@@ -129,6 +133,7 @@ class Table<T> {
         this.at = 0
         this.tail = this.rest = Buffer.alloc(0)
         this.sink = null
+        this.head = []
         this.rows = 0
       }
       const buf = Buffer.allocUnsafe(Math.min(CHUNK, Math.max(size - this.at, 1)))
@@ -149,11 +154,16 @@ class Table<T> {
   /** Whole lines of `b`; the start of one that is still being written waits for its end. */
   private take(b: Buffer): void {
     let i = 0
-    if (!this.sink) {
-      const end = b.indexOf(10)
-      if (end < 0) return void (this.rest = Buffer.from(b))
-      const columns = b.toString('utf8', 0, end).trim().split(',')
-      this.sink = this.open(columns)
+    while (!this.sink) {
+      const end = b.indexOf(10, i)
+      if (end < 0) return void (this.rest = Buffer.from(b.subarray(i)))
+      if (b[i] === 35) {
+        this.head.push(b.toString('utf8', i + 1, end).trim())
+        i = end + 1
+        continue
+      }
+      const columns = b.toString('utf8', i, end).trim().split(',')
+      this.sink = this.open(columns, this.head)
       this.width = columns.length
       this.place = new Int32Array(columns.length).fill(-1)
       this.sink.wants.forEach((c, k) => c >= 0 && (this.place[c] = k))
@@ -167,16 +177,18 @@ class Table<T> {
 
   /**
    * Whole lines, read digit by digit: a table of a long run has tens of millions of cells, and most of them nobody asked
-   * for. A number of 16 digits comes out as Number() reads it, a longer one within a unit or two of its last place.
+   * for. A number of 16 digits comes out as Number() reads it, a longer one within a unit or two of its last place, unless the sink asks for `exact`.
    */
   private lines(b: Buffer, i: number, end: number): void {
     const { place, values, width } = this
+    const exact = this.sink!.exact === true
     let c = 0
     values.fill(NaN)
     while (i < end) {
       const k = c < width ? place[c] : -1
       let x = b[i]
       if (k >= 0) {
+        const begin = i
         const minus = x === 45
         if (minus) x = b[++i]
         const from = i
@@ -206,10 +218,15 @@ class Table<T> {
           exp += less ? -e : e
         }
         const read = i > from
+        const stop = i
         if (x === 13) x = b[++i]
         if (read && (x === 44 || x === 10)) {
-          const v = exp === 0 ? m : exp < 0 ? (exp >= -22 ? m / TENS[-exp] : m * 10 ** exp) : exp <= 22 ? m * TENS[exp] : m * 10 ** exp
-          values[k] = minus ? -v : v
+          // One rounding of an exact number by an exact power of ten is the nearest double; anything else is read again.
+          if (exact && (m >= 9007199254740992 || exp < -22 || exp > 22)) values[k] = Number(b.toString('latin1', begin, stop))
+          else {
+            const v = exp === 0 ? m : exp < 0 ? (exp >= -22 ? m / TENS[-exp] : m * 10 ** exp) : exp <= 22 ? m * TENS[exp] : m * 10 ** exp
+            values[k] = minus ? -v : v
+          }
         }
       }
       while (x !== 44 && x !== 10) x = b[++i]
@@ -365,7 +382,7 @@ function pressuresSink(columns: string[]): Sink<PressuresRead> {
 /** The tables of the tanks looked at last. */
 const KEPT = 12
 const kept = new Map<string, Table<unknown>>()
-function table<T>(file: string, open: (columns: string[]) => Sink<T>): Promise<T | null> {
+export function table<T>(file: string, open: (columns: string[], head: string[]) => Sink<T>): Promise<T | null> {
   const old = kept.get(file) as Table<T> | undefined
   const q = old ?? new Table<T>(file, open)
   kept.delete(file)

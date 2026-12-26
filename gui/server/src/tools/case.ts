@@ -10,6 +10,7 @@ import { replaceFile } from '../replaceFile.js'
 import { caseInfoFromText, type CaseJsoncInfo } from '../formats/casejsonc.js'
 import { getOptionalSchema, schemaFileFor, type CaseSchemaFile } from '../registry/schema.js'
 import { errorMessage, fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
+import { monitorChecks } from './monitorFacts.js'
 import { unifiedDiff } from './diff.js'
 import { resolveTool } from './paths.js'
 import { compressibleTemperatureChecks, polymeshFileChecks, polymeshPathOf, readCaseBoundary } from './polymeshCase.js'
@@ -557,6 +558,11 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   if (fastOnly.length) for (const w of layer.warnings.filter((w) => w.message === NO_STRAIN)) sem.errors.push({ pointer: w.pointer, message: `${w.message}, and ${fastOnly[0].slice(1).replaceAll('/', '.')} is read by ofgpu-ultrafast alone: no program runs the two together` })
   if (fluid?.unasked) sem.warnings.push({ pointer: '/vof/fluid', message: 'not checked at this pressure: the table is in ofgpu-ultrafast, which is not built on this machine or is older than its command "fluid"' })
   if (!parseErrors.length) sem.errors.push(...(await polymeshFileChecks(info.json, relPath, workspaceRoot)), ...(await compressibleTemperatureChecks(info.json, relPath, workspaceRoot)))
+  // SPEC-LIT §166: probes, forces and averages, refused as the programs do; and ofgpu-ultrafast takes no `output` at all.
+  const runs = jsoncDrivers(info).filter((d) => (fastOnly.length === 0 || d !== 'ofgpu-vof') && !layer.not.includes(d))
+  const monitor = parseErrors.length || file !== 'case-1.json' ? { errors: [], warnings: [], not: [] } : await monitorChecks(info.json, relPath, workspaceRoot, runs)
+  sem.errors.push(...monitor.errors)
+  sem.warnings.push(...monitor.warnings)
   const warnings = [...sem.warnings, ...loads.filter((p) => !sem.errors.some((o) => o.pointer.startsWith(p))).map((pointer) => ({ pointer, message: 'only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it, so the studio starts ofgpu-vof on a copy without it, and ofgpu-ultrafast-verify does the same' })),
     ...[...keys, ...boiling].filter((p) => !sem.errors.some((o) => o.pointer === p)).map((pointer) => ({ pointer, message: `only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it${pointer === '/vof/motion/spectrum' ? ', and gets the motion as a table from ofgpu-ultrafast-verify' : ''}` })),
     ...walls.filter((p) => !sem.errors.some((o) => o.pointer.startsWith(p))).map((pointer) => ({ pointer, message: 'only ofgpu-ultrafast knows a wall with externalConvection, "wall" or "layer"; ofgpu-vof refuses the case' }))]
@@ -568,7 +574,7 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   if (fluidMovesSolid(info)) warnings.push({ pointer: '/regions', message: 'a fluid region beside a solid with a mechanics block: no program here couples a flow to a bending solid yet, and ofgpu-cht refuses the case' })
   const errors = [...parseErrors, ...schemaErrors, ...sem.errors]
   const format: CaseFormat = 'jsonc'
-  const suggestedDrivers = jsoncDrivers(info).filter((d) => (fastOnly.length === 0 || d !== 'ofgpu-vof') && !layer.not.includes(d))
+  const suggestedDrivers = runs.filter((d) => !monitor.not.includes(d))
   const problems = [...toProblems(relPath, text, 'schema', 'error', [...parseErrors, ...schemaErrors]), ...toProblems(relPath, text, 'semantic', 'error', sem.errors), ...toProblems(relPath, text, 'semantic', 'warning', warnings)]
   return { ok: errors.length === 0, format, errors, warnings, suggestedDrivers, problems, model: info.model }
 }
@@ -664,6 +670,12 @@ async function readFoamDir(abs: string, rel: string) {
   const properties = (await readIfExists(path.join(abs, 'constant', 'transportProperties'))) ?? (await readIfExists(path.join(abs, 'constant', 'physicalProperties')))
   const twoPhase = zeroFields.some((f) => f.startsWith('alpha.')) || /^\s*phases\s*\(/m.test(properties ?? '')
   return { format: 'foamDir' as const, text, summary, outputDir: rel, suggestedDrivers: driversFor(summary.model && getModel(summary.model) ? summary.model : null, 'foamDir', gas, twoPhase ? ['vof'] : []) }
+}
+
+/** The programs that would run a folder of dictionaries, and its model. */
+export const foamCase = async (abs: string, rel: string): Promise<{ drivers: string[]; model: string | null }> => {
+  const { suggestedDrivers, summary } = await readFoamDir(abs, rel)
+  return { drivers: suggestedDrivers, model: summary.model }
 }
 
 const ReadSchema = z.object({ path: z.string().describe('Workspace-relative case: a .jsonc file or an OpenFOAM case directory') })

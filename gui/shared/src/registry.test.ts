@@ -72,7 +72,7 @@ describe('ofgpu-compressible (CMP-29)', () => {
     const c = getBinary('ofgpu-compressible')!
     expect(c.pending).toBeUndefined()
     expect([c.source, c.kind, c.usageKind, c.residualStyle, c.gpu, c.compressible]).toEqual(['src/bin/compressible.rs', 'solver', 'usageFn', 'compressible', true, true])
-    expect(c.flags.map((f) => f.name)).toEqual(['-iters', '-reportEvery', '-output', '-writeInterval', '-writeEvery', '-noWrite', '-permissive'])
+    expect(c.flags.map((f) => f.name)).toEqual(['-iters', '-reportEvery', '-output', '-writeInterval', '-writeEvery', '-noWrite', '-permissive', '-monitor'])
     expect(c.accepts).toEqual(['jsonc', 'foamDir'])
     expect(c.builds).toEqual(['laminar', 'SpalartAllmaras'])
     expect(c.writes).toEqual({ formats: ['foam', 'vtu', 'nvdb', 'vdb', 'usda'], restart: false, csv: false })

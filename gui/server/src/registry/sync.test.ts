@@ -8,10 +8,11 @@ import { describe, expect, it } from 'vitest'
 import { BC_CATALOGUE, BINARIES, BINARY_NAMES, checkArgValue, getBinary, getModel, MESH_KINDS, MESH_PRESETS, MODELS, PICK_LISTS, PIPELINES, TANK_CRYOGENS, toolPolicy, type BinarySpec } from '@cfd/shared'
 import { REPO_ROOT } from '../runs/test-helpers.js'
 
-const RUST = path.join(REPO_ROOT, 'rust')
+/** OFGPU_RUST_DIR judges the registry against the sources of another checkout. */
+const RUST = process.env.OFGPU_RUST_DIR ? path.resolve(process.env.OFGPU_RUST_DIR) : path.join(REPO_ROOT, 'rust')
 const read = (p: string) => fs.readFileSync(p, 'utf8')
 /** The source file of a registry entry, in the package folder it names (rust/ unless it says otherwise). */
-const sourceOf = (b: BinarySpec) => path.join(REPO_ROOT, b.root ?? 'rust', b.source)
+const sourceOf = (b: BinarySpec) => path.join(b.root ? path.join(REPO_ROOT, b.root) : RUST, b.source)
 
 function cargoBins(): Array<{ name: string; path: string }> {
   const text = read(path.join(RUST, 'Cargo.toml'))

@@ -144,7 +144,13 @@ const OUTLET_PATCH: FlagSpec = { name: '-outletPatch', type: 'string', descripti
 const RESTART_WRITE: FlagSpec = { name: '-restartWrite', type: 'int', description: 'Write a restart checkpoint every N steps.' }
 const RESTART_FROM: FlagSpec = { name: '-restartFrom', type: 'path', description: 'Resume from a checkpoint file.' }
 
-const STEADY_TURB_FLAGS = [ITERS, FIXED_ITERS, WRITE, NO_WRITE, CHECK, PERMISSIVE, OUTPUT_LIST]
+const MONITOR: FlagSpec = {
+  name: '-monitor',
+  type: 'path',
+  description: 'File with the three blocks `probes`, `forces` and `average` at its top (SPEC-LIT §166): values at points and forces on walls in time (probes.csv, forces.csv), and time averages among the result fields. For a case that is written as dictionaries; a .jsonc case states them in its own `output`, and both at once are refused.',
+}
+
+const STEADY_TURB_FLAGS = [ITERS, FIXED_ITERS, WRITE, NO_WRITE, CHECK, PERMISSIVE, OUTPUT_LIST, MONITOR]
 
 /** What `build_coupled` (rust/src/models/registry.rs) builds: every model. A case's gravity then refuses some of them by name (MODELS says which). */
 const COUPLED_MODELS = [
@@ -342,7 +348,7 @@ export const BINARIES: BinarySpec[] = [
       { name: '-nCorrectors', type: 'int', description: 'PIMPLE outer correctors per unit of work (default 2); overrides nOuterCorrectors.' },
       { name: '-backend', type: 'enum', values: ['auto', 'pbicgstab', 'fft', 'amgx', 'gamg'], default: 'auto', description: 'Pressure linear backend.' },
       { name: '-probe', type: 'flag', description: 'Print per-layer probes.' },
-      NO_POTENTIAL, INLET_PATCH, OUTLET_PATCH, OUTPUT_LIST, RESTART_WRITE, RESTART_FROM, PERMISSIVE,
+      NO_POTENTIAL, INLET_PATCH, OUTLET_PATCH, OUTPUT_LIST, RESTART_WRITE, RESTART_FROM, PERMISSIVE, MONITOR,
     ],
     accepts: ['foamDir'],
     builds: COUPLED_MODELS,
@@ -371,7 +377,7 @@ export const BINARIES: BinarySpec[] = [
       { name: '-reportEvery', type: 'int', description: 'Print a step line every N steps.' },
       { name: '-forceSplitDouble', type: 'flag', description: 'Single build only: evaluate the VOF face pressure/gravity force split in double precision, which cuts the ~1e-5 m/s spurious velocity f32 round-off leaves at a water/air density jump. A little slower; off by default; no effect in the f64 build (SPEC-LIT §120.7).' },
       { name: '-tankHistory', type: 'flag', description: 'Write tankHistory.csv (time, effective gravity, liquid volume and centroid, interface area, one row per step). A case with a tank motion writes it without the flag (SPEC-LIT §20.14).' },
-      PERMISSIVE,
+      PERMISSIVE, MONITOR,
     ],
     accepts: ['foamDir', 'jsonc'],
     builds: ['laminar', 'kEpsilon', 'realizableKE', 'kOmegaSST'],
@@ -497,7 +503,7 @@ export const BINARIES: BinarySpec[] = [
       { name: '-heaterPower', type: 'float', description: 'Heater power in W.' },
       OUTPUT_LIST, WRITE_INTERVAL, WRITE_EVERY, RESTART_WRITE, RESTART_FROM,
       { name: '-rigidBody', type: 'path', description: 'Rigid-body file: the whole mesh moves as one six-degree-of-freedom rigid body driven by the flow and by jet thrusters (SPEC-LIT §161); transient and laminar only.' },
-      PERMISSIVE,
+      PERMISSIVE, MONITOR,
     ],
     accepts: ['jsonc', 'foamDir'],
     builds: COUPLED_MODELS,
@@ -544,7 +550,7 @@ export const BINARIES: BinarySpec[] = [
       { name: '-writeInterval', type: 'time', description: 'Transient runs only: write every W seconds of physical time (SPEC-LIT §44.4).' },
       { name: '-writeEvery', type: 'int', description: 'Steady runs only: write every N iterations.' },
       { name: '-noWrite', type: 'flag', description: 'Write nothing, not even the final state.' },
-      PERMISSIVE,
+      PERMISSIVE, MONITOR,
     ],
     accepts: ['jsonc', 'foamDir'],
     builds: ['laminar', 'SpalartAllmaras'],
