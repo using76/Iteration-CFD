@@ -34,6 +34,19 @@ describe('a tank inside its block (GUI-03)', () => {
     ds.manifest.warnings = [{ ko: '탱크는 상자 안에 있습니다.', en: 'the tank is inside' }]
     return new ViewerController({ transport: new SyntheticTransport([ds]), createCompute: (provider) => new InlineCompute(provider), requireMount: false, loader: { pollMs: 1, sleep: async () => {} } })
   }
+  it('a field that is not there never hides what the result says of itself (GUI-09c)', async () => {
+    const note = { ko: '전에 돌린 결과 폴더 2개는 뺐습니다', en: '2 folders are left out' }
+    const said = async (empty: boolean) => {
+      const ds = buildSyntheticChannel({ dims: [8, 6, 4] })
+      ds.manifest.warnings = [note]
+      if (empty) ds.manifest.fields = []
+      const c = new ViewerController({ transport: new SyntheticTransport([ds]), createCompute: (provider) => new InlineCompute(provider), requireMount: false, loader: { pollMs: 1, sleep: async () => {} } })
+      expect((await c.execute({ type: 'load', path: SYNTHETIC_CHANNEL_PATH, timeIndex: null, field: 'alpha.LN2' })).ok).toBe(true)
+      return c.messageIn('ko')
+    }
+    expect(await said(true)).toBe(note.ko)
+    expect(await said(false)).toMatch(/^전에 돌린 결과 폴더 2개는 뺐습니다 "alpha\.LN2" 값이 이 결과에 없어/)
+  })
   it('draws the liquid closed and inside the wall, and a plate on the nearest cell faces, as far as the wall', async () => {
     const c = tank()
     expect((await c.execute({ type: 'load', path: SYNTHETIC_CHANNEL_PATH, timeIndex: null, field: 'alpha.LN2' })).ok).toBe(true)

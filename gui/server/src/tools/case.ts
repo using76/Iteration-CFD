@@ -4,7 +4,7 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { applyEdits, findNodeAtLocation, modify, parseTree, type JSONPath, type Node } from 'jsonc-parser'
-import { caseSides, driversFor, getModel, isJsonCase, isTankNamed, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, readTankForm, tankBoilingFaults, tankBoilingKeys, tankGasFaults, tankLoadFaults, tankLoadKeys, tankPointNear, cartesianMgFaults, tankMayShut, tankShutPlates, tankTooWarm, BULK_SUPERHEAT, tankWallFaults, tankWallKeys, withoutBoiling, withoutLoads, withPlainWalls, withTankNumbers, type CaseFormat, type Problem, type TankSaturated } from '@cfd/shared'
+import { caseSides, driversFor, getModel, isJsonCase, isTankNamed, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, readTankForm, tankBoilingFaults, tankBoilingKeys, tankGasFaults, tankLoadFaults, tankLoadKeys, tankSeaFaults, tankSeaKeys, tankPointNear, cartesianMgFaults, tankMayShut, tankShutPlates, tankTooWarm, BULK_SUPERHEAT, tankWallFaults, tankWallKeys, withoutBoiling, withoutLoads, withPlainWalls, withTankNumbers, type CaseFormat, type Problem, type TankSaturated } from '@cfd/shared'
 import { z } from 'zod'
 import { caseInfoFromText, type CaseJsoncInfo } from '../formats/casejsonc.js'
 import { getOptionalSchema, schemaFileFor, type CaseSchemaFile } from '../registry/schema.js'
@@ -13,6 +13,7 @@ import { unifiedDiff } from './diff.js'
 import { resolveTool } from './paths.js'
 import { compressibleTemperatureChecks, polymeshFileChecks, polymeshPathOf, readCaseBoundary } from './polymeshCase.js'
 import { caseFluid, tankFluidProgram, tankFluidRanges } from './tankFluid.js'
+import { chosenShip } from './tankSea.js'
 import { refuseCaseEdit } from './writeGuards.js'
 
 export const CASE_TEXT_CAP = 32 * 1024
@@ -398,10 +399,19 @@ function jsoncDrivers(info: CaseJsoncInfo): string[] {
  * not have (ultrafast-mode/README.md). Such a case is right for the fast solver and refused by ofgpu-vof, so the
  * schema's complaint becomes a warning. A key the schema learns is no complaint any more and needs nothing here.
  */
-const ULTRAFAST_KEYS: ReadonlySet<string> = new Set(['/vof/tank', '/vof/fluid', '/vof/pressure', '/vof/gasSpace', '/vof/buoyancy', '/vof/phases/0/beta', '/vof/phases/1/beta'])
+const ULTRAFAST_KEYS: ReadonlySet<string> = new Set(['/vof/tank', '/vof/fluid', '/vof/pressure', '/vof/gasSpace', '/vof/buoyancy', '/vof/phases/0/beta', '/vof/phases/1/beta', '/vof/motion/spectrum'])
 
 /** What the schema asks for and ofgpu-ultrafast has no use for: a case only it runs may leave them out. */
 const FAST_UNREAD: ReadonlySet<string> = new Set(['/numerics', '/physics/fluid', '/run/deltaT'])
+
+/** The ship's response a sea names: there, whole, and with the sea's heading. */
+async function shipFaults(vof: Record<string, unknown>, dir: string): Promise<PointerError[]> {
+  const { rao, heading } = (vof.motion as { spectrum: { rao: string; heading: number } }).spectrum
+  const ship = await chosenShip(dir, rao)
+  if (!ship?.rao) return [{ pointer: '/vof/motion/spectrum/rao', message: `${rao}: ${ship?.fault?.en ?? 'names no file'}` }]
+  const [from, to] = [ship.rao.headings[0], ship.rao.headings.at(-1)!]
+  return heading >= from && heading <= to ? [] : [{ pointer: '/vof/motion/spectrum/heading', message: `${heading} degrees; ${rao} has ${from} to ${to}, and is not extrapolated` }]
+}
 
 /** ofgpu-ultrafast's words for the one strain that ofgpu-vof has and it has not (ultrafast-mode/src/case.rs). */
 const NO_STRAIN = `"resolved"; ofgpu-ultrafast knows "none" alone: its layer is not thinned by the strain of the cells' velocity. ofgpu-vof has "resolved"`
@@ -522,7 +532,8 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
     const vof = info.json.vof
     const highest = named ? ((await tankFluidRanges(tankFluidProgram()))?.find((r) => r.name === vof.fluid)?.pressure[1] ?? null) : null
     const open = (caseSides(info.json) ?? []).some((s) => s.kind !== 'wall' && s.kind !== 'empty')
-    sem.errors.push(...tankGasFaults(info.json, named ? { name: String(vof.fluid), pressure: Number(vof.pressure), highest } : null, open), ...tankWallFaults(info.json), ...tankBoilingFaults(info.json), ...tankLoadFaults(info.json))
+    sem.errors.push(...tankGasFaults(info.json, named ? { name: String(vof.fluid), pressure: Number(vof.pressure), highest } : null, open), ...tankWallFaults(info.json), ...tankBoilingFaults(info.json), ...tankLoadFaults(info.json), ...tankSeaFaults(info.json))
+    if (tankSeaKeys(info.json).length && !sem.errors.some((e) => e.pointer.startsWith('/vof/motion'))) sem.errors.push(...(await shipFaults(vof, path.dirname(path.resolve(workspaceRoot, relPath)))))
     if (!sem.errors.length) {
       const more = meshRefusals(info.json, fluid?.table ?? null)
       sem.errors.push(...more.errors)
@@ -540,7 +551,7 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   if (fluid?.unasked) sem.warnings.push({ pointer: '/vof/fluid', message: 'not checked at this pressure: the table is in ofgpu-ultrafast, which is not built on this machine or is older than its command "fluid"' })
   if (!parseErrors.length) sem.errors.push(...(await polymeshFileChecks(info.json, relPath, workspaceRoot)), ...(await compressibleTemperatureChecks(info.json, relPath, workspaceRoot)))
   const warnings = [...sem.warnings, ...loads.filter((p) => !sem.errors.some((o) => o.pointer.startsWith(p))).map((pointer) => ({ pointer, message: 'only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it, so the studio starts ofgpu-vof on a copy without it, and ofgpu-ultrafast-verify does the same' })),
-    ...[...keys, ...boiling].filter((p) => !sem.errors.some((o) => o.pointer === p)).map((pointer) => ({ pointer, message: 'only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it' })),
+    ...[...keys, ...boiling].filter((p) => !sem.errors.some((o) => o.pointer === p)).map((pointer) => ({ pointer, message: `only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it${pointer === '/vof/motion/spectrum' ? ', and gets the motion as a table from ofgpu-ultrafast-verify' : ''}` })),
     ...walls.filter((p) => !sem.errors.some((o) => o.pointer.startsWith(p))).map((pointer) => ({ pointer, message: 'only ofgpu-ultrafast knows a wall with externalConvection, "wall" or "layer"; ofgpu-vof refuses the case' }))]
   // The cht and data-centre schemas are generated by the solver; while the workspace has
   // none, say so once so a green structural report is not mistaken for full coverage.

@@ -407,7 +407,7 @@ describe('the Boundary editor table and its set_patch', () => {
     const rows = [['outlet', 840], ['inlet', 16], ['stale', 3]] as const
     const lines = ['FoamFile { version 2.0; format ascii; class polyBoundaryMesh; object boundary; }', String(rows.length), '(', ...rows.map(([n, f], i) => `${n} { type patch; nFaces ${f}; startFace ${i * 1000}; }`), ')']
     await fsp.writeFile(path.join(out, 'boundary'), lines.join('\n'))
-    const meshedCtx: ToolContext = { ...c, datasets: { ...c.datasets, discover: async () => ({ root: 'cases/plume_jsonc', caseJsonc: 'cases/plume.jsonc', hasPolyMesh: true, hasVtu: false, times: [], vtk: [], cellCount: null, regions: [] }) } }
+    const meshedCtx: ToolContext = { ...c, datasets: { ...c.datasets, discover: async () => ({ root: 'cases/plume_jsonc', caseJsonc: 'cases/plume.jsonc', hasPolyMesh: true, hasVtu: false, times: [], leftOut: [], vtk: [], cellCount: null, regions: [] }) } }
     const m = (await readBoundaryTable('cases/plume.jsonc', meshedCtx)).data as { meshDir: string; patches: Array<{ name: string; nFaces: number | null; presets: string[]; rule: number | null }> }
     expect(m.meshDir).toBe('cases/plume_jsonc')
     expect(m.patches.map((r) => [r.name, r.nFaces])).toEqual([['wallXMin', null], ['outlet', 840], ['wallYMin', null], ['wallYMax', null], ['floor', null], ['ceiling', null], ['inlet', 16], ['stale', 3]])

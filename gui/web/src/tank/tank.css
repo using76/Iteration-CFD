@@ -3,6 +3,7 @@
 .tank-tab { --tank-fast: #2f7ce8; --tank-accurate: #c2620a; --tank-liquid: #bcd8f8; height: 100%; display: flex; flex-direction: column; background: var(--bg-app); color: var(--fg); font-size: var(--fs-md); }
 :root[data-theme="dark"] .tank-tab { --tank-fast: #4f93f0; --tank-accurate: #d9822b; --tank-liquid: #24476f; }
 .tank-tab .notice-card { margin: 6px 0; }
+.tank-tab .notice-card p { margin: 0; }
 .tank-tab > .notice-card { margin: 8px 14px 0; }
 .tank-head { display: flex; align-items: center; gap: 12px; padding: 0 14px; border-bottom: 1px solid var(--border); background: var(--bg-panel); }
 .tank-head .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-size: var(--fs-xs); }
@@ -65,6 +66,14 @@
 .tank-plate { stroke: var(--fg); stroke-width: 1.6; }
 .tank-dot { fill: var(--tank-accurate); stroke: var(--bg-panel); stroke-width: 1; }
 .tank-view .tank-dot-name { fill: var(--fg); font-size: 10px; }
+.tank-sea-view { margin: 4px auto; max-width: 240px; text-align: center; }
+.tank-sea-view svg { width: 100%; display: block; }
+.tank-sea-view figcaption { color: var(--fg-muted); font-size: var(--fs-xs); }
+.tank-ship { fill: var(--bg-panel-alt); stroke: var(--fg); stroke-width: 1.6; stroke-linejoin: round; }
+.tank-crest, .tank-wave-way { fill: none; stroke: var(--tank-fast); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.tank-map-spread { border-collapse: collapse; font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
+.tank-map-spread th { font-weight: 500; color: var(--fg-muted); }
+.tank-map-spread th, .tank-map-spread td { padding: 4px 12px 4px 0; text-align: right; border-bottom: 1px solid var(--border); }
 .tank-loads { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 6px; }
 .tank-loads h4 { margin: 6px 0 0; font-size: var(--fs-md); }
 .tank-runbar { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--border); background: var(--accent-soft); font-size: var(--fs-sm); }

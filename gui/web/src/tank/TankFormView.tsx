@@ -3,7 +3,7 @@
 // The tank form: a function of the form's value, in the words of the person who
 // carries the liquid. The solver's own terms are under "자세히".
 import {
-  TANK_MAX_LOAD, tankNoteText, tankTime, tankTimeRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
+  withTankSea, TANK_MAX_LOAD, tankNoteText, tankTime, tankTimeRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
   type TankBaffle, type TankCryogen, type TankFluid, type TankFluidId, type TankFluidRange, type TankForm, type TankMove, type TankPhase, type TankWall, type TankWallPlace, type TankWords,
 } from '@cfd/shared'
 import { memo, useDeferredValue, useState, type ReactNode } from 'react'
@@ -11,6 +11,7 @@ import type { Translate } from '../app/hooks'
 import type { UiKey } from '../i18n/extra'
 import { Icon } from '../components/common/Icon'
 import { Card, Choice, Num, Pick, Row, shown } from './fields'
+import { SeaPart, type TankSeaProps } from './TankSea'
 
 export interface TankFormViewProps {
   form: TankForm
@@ -22,6 +23,8 @@ export interface TankFormViewProps {
   boilingSet?: boolean
   /** The fast program's table of fluids; none = no such program here, and then the round numbers without a pressure. */
   fluids?: TankFluids
+  /** The ship's files, and the ship in this sea. */
+  sea?: TankSeaProps
 }
 
 export interface TankFluids {
@@ -288,11 +291,12 @@ const OwnPeriodBox = memo(function OwnPeriodBox({ f, t }: { f: TankForm; t: Tran
   )
 })
 
-export function MotionCard({ form: f, t, onChange }: TankFormViewProps) {
+export function MotionCard({ form: f, t, onChange, sea }: TankFormViewProps) {
   const m = f.motion
   const offered = f.flat ? (['roll', 'sway', 'heave'] as const) : (['roll', 'pitch', 'sway', 'surge', 'heave', 'yaw'] as const)
   // Well off the liquid's own period, so the first thing seen is not a resonance.
   const guess = () => Number(((tankPeriods(f).across ?? 2) * 1.5).toPrecision(2))
+  const kind = !m ? 'still' : m.sea ? 'sea' : 'moving'
   const set = (move: TankMove, i: number, c: Partial<{ amplitude: number; period: number; phase: number }> | null) => {
     if (!m) return
     const list = c === null ? m.moves[move].filter((_, k) => k !== i) : m.moves[move].map((h, k) => (k === i ? { ...h, ...c } : h))
@@ -302,11 +306,12 @@ export function MotionCard({ form: f, t, onChange }: TankFormViewProps) {
     <Card id="motion" title={t('tank.motion')}>
       <Row label={t('tank.motion')}>
         <Choice
-          id="tank-moving" label={t('tank.motion')} value={m ? 'moving' : 'still'} options={[{ value: 'still', label: t('tank.still') }, { value: 'moving', label: t('tank.moving') }]}
-          onChange={(v) => v !== (m ? 'moving' : 'still') && onChange({ ...f, motion: v === 'still' ? null : { pivot: [0, 0, 0], ramp: guess(), table: null, moves: { surge: [], sway: [], heave: [], roll: [{ amplitude: 3, period: guess(), phase: 0 }], pitch: [], yaw: [] } } })}
+          id="tank-moving" label={t('tank.motion')} value={kind} options={[{ value: 'still', label: t('tank.still') }, { value: 'moving', label: t('tank.moving') }, { value: 'sea', label: t('tank.sea') }]}
+          onChange={(v) => v !== kind && onChange({ ...f, motion: v === 'still' ? null : v === 'sea' ? withTankSea(f, {}) : { pivot: [0, 0, 0], ramp: guess(), table: null, sea: null, moves: { surge: [], sway: [], heave: [], roll: [{ amplitude: 3, period: guess(), phase: 0 }], pitch: [], yaw: [] } } })}
         />
       </Row>
-      {m && !m.table
+      {m?.sea ? <SeaPart form={f} sea={m.sea} t={t} onChange={onChange} reply={sea?.reply ?? null} onAgain={sea?.onAgain ?? (() => {})} /> : null}
+      {m && !m.table && !m.sea
         ? TANK_MOVES.flatMap((move) =>
             m.moves[move].map((h, i) => (
               <div className="tank-item" key={`${move}${i}`} data-testid={`tank-move-${move}-${i}`}>
@@ -324,7 +329,7 @@ export function MotionCard({ form: f, t, onChange }: TankFormViewProps) {
             )),
           )
         : null}
-      {m && !m.table ? (
+      {m && !m.table && !m.sea ? (
         <>
           <div className="tank-adds" role="group" aria-label={t('tank.addMove')}>
             <span className="tank-hint">{t('tank.addMove')}</span>
@@ -697,7 +702,7 @@ export function DetailsCard({ form: f, t, onChange }: TankFormViewProps) {
       ) : null}
       {m ? (
         <>
-          {([2, 1, 0] as const).filter((i) => !(f.flat && i === 0)).map((i) => (
+          {([2, 1, 0] as const).filter((i) => !(f.flat && i === 0) && !(m.sea && i === 2)).map((i) => (
             <Row key={i} label={t(i === 2 ? 'tank.pivot' : i === 1 ? 'tank.pivotAcross' : 'tank.pivotAlong')}>
               <Num value={m.pivot[i]} unit="m" onChange={(v) => v !== null && onChange({ ...f, motion: { ...m, pivot: m.pivot.map((x, k) => (k === i ? v : x)) as [number, number, number] } })} />
             </Row>
@@ -709,7 +714,15 @@ export function DetailsCard({ form: f, t, onChange }: TankFormViewProps) {
               </Row>
             )),
           )}
-          <Row label={t('tank.table')} hint={t('tank.tableHint')}>
+          {m.sea ? (
+            <>
+              {(['gamma', 'ramp', 'duration'] as const).map((k) => (
+                <Row key={k} label={t(({ gamma: 'tank.sea.gamma', ramp: 'tank.ramp', duration: 'tank.sea.duration' } as const)[k])} hint={t(({ gamma: 'tank.sea.gammaHint', ramp: 'tank.sea.rampHint', duration: 'tank.sea.durationHint' } as const)[k])}>
+                  <Num id={`tank-sea-${k}`} empty value={m.sea![k]} unit={k === 'gamma' ? '' : 's'} onChange={(v) => (v === null || v >= 0) && onChange({ ...f, motion: { ...m, sea: { ...m.sea!, [k]: v } } })} />
+                </Row>
+              ))}
+            </>
+          ) : <Row label={t('tank.table')} hint={t('tank.tableHint')}>
             <input
               type="text" className="tank-text" defaultValue={m.table ?? ''} key={m.table ?? ''} spellCheck={false} aria-label={t('tank.table')} data-testid="tank-table"
               onBlur={(e) => {
@@ -717,7 +730,7 @@ export function DetailsCard({ form: f, t, onChange }: TankFormViewProps) {
                 if (table !== m.table) onChange({ ...f, motion: { ...m, table } })
               }}
             />
-          </Row>
+          </Row>}
         </>
       ) : null}
       {f.loads ? (

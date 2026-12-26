@@ -55,7 +55,7 @@ describe("the tank form: the liquid's own period", () => {
     const at = (move: 'roll' | 'pitch' | 'heave', period: number): boolean => {
       const f = round({ size: [2, 1, 1], level: 0.5 })
       const none = { surge: [], sway: [], heave: [], roll: [], pitch: [], yaw: [] }
-      f.motion = { pivot: [0, 0, 0], ramp: 0, table: null, moves: { ...none, [move]: [{ amplitude: 2, period, phase: 0 }] } }
+      f.motion = { pivot: [0, 0, 0], ramp: 0, table: null, sea: null, moves: { ...none, [move]: [{ amplitude: 2, period, phase: 0 }] } }
       expect(tankResonances(f).some((r) => r.near)).toBe(tankNotes(f).some((n) => n.code === 'resonance'))
       return tankResonances(f).some((r) => r.near)
     }

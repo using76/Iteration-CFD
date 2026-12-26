@@ -4,7 +4,7 @@
 // map of two values. The run belongs to the server: it goes on when this page is closed.
 import {
   tankAccurateBar, TANK_MAP_BINARY, TANK_MAP_CHECKED, tankMapArgs, tankMapAxes, tankMapFault, tankMapFigures, tankMapFigureWords, tankMapGrid, tankMapName, tankMapOver, tankMapRanges, tankMapRuns, tankMapSnapped, tankMapTime,
-  tankMapUnit, tankMapValue, tankMapValues, tankMapWarning, tankMapWays, tankNeedsFast, tankTime, tankTimeRange, type RunInfo, type TankForm, type TankMapAsked, type TankMapCheck, type TankMapFigure, type TankMapRange, type TankMapReply, type TankMapRow, type TankMapVerify,
+  tankMapUnit, tankMapValue, tankMapValues, tankMapWarning, tankMapWays, tankNeedsFast, tankTime, tankTimeRange, tankMapPeriods, tankMapShort, tankMapShortSea, tankMapSpread, tankOfMapRow, tankExtent, type RunInfo, type TankForm, type TankMapAsked, type TankMapCheck, type TankMapFigure, type TankMapRange, type TankMapReply, type TankMapRow, type TankMapVerify,
 } from '@cfd/shared'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/rest'
@@ -13,6 +13,7 @@ import { Markdown } from '../assistant/Markdown'
 import { Icon } from '../components/common/Icon'
 import { Card, Choice, Num, Pick, Row, shown } from './fields'
 import { loadText, localeOf } from './TankFormView'
+import { SeaSaid } from './TankSea'
 import { latest } from './tankFluids'
 
 /** One value that can be varied: off, or from, to and in how many steps. */
@@ -68,12 +69,15 @@ export function TankMapSetup({ form, ranges, verify, check, dirty, load, disable
   const time = tankMapTime(form, runs, verify, load)
   const fast = tankNeedsFast(form)
   const n = String(Math.min(runs, TANK_MAP_CHECKED))
+  const brief = fault ? null : tankMapShort(ranges, form)
+  const briefSea = fault ? null : tankMapShortSea(ranges, form)
   return (
     <Card title={t('tank.map.title')} id="map">
       <p className="tank-hint">{t('tank.map.intro')}</p>
       {ways.map((w) => (
         <Range key={w.name} way={w} range={ranges.find((r) => r.name === w.name) ?? null} form={form} t={t} onChange={(r) => onRanges(ways.flatMap((x) => (x.name === w.name ? (r ? [r] : []) : (ranges.find((y) => y.name === x.name) ?? []))))} />
       ))}
+      {form.motion?.sea?.seed === null ? <p className="tank-hint" data-testid="tank-map-no-seed">{t('tank.map.noSeed')}</p> : null}
       {ways.length < 2 ? <p className="tank-hint">{t('tank.map.noMotion')}</p> : null}
       <Row label={t('tank.map.verify')} hint={t(verify === 'none' ? 'tank.map.verifyNone' : verify === 'vof' ? 'tank.map.verifyVof' : 'tank.map.verifyFine')}>
         <Choice
@@ -93,6 +97,20 @@ export function TankMapSetup({ form, ranges, verify, check, dirty, load, disable
           <small className="tank-hint tank-map-note">{t('tank.map.estimateNote')}</small>
         </p>
       )}
+      {brief || briefSea ? (
+        <div className="notice-card warning" data-testid="tank-map-short">
+          <span className="grow">
+            {brief ? <p>{t(ranges.some((r) => r.name === 'fill') ? 'tank.map.short' : 'tank.map.shortOne', { end: shown(form.endTime), n: String(brief.n), of: String(brief.of), do: shown(brief.end) })}</p> : null}
+            {briefSea ? <p>{t(briefSea.of > 1 ? 'tank.map.shortSea' : 'tank.map.shortSeaOne', { end: shown(form.endTime), n: String(briefSea.n), of: String(briefSea.of), do: shown(briefSea.end) })}</p> : null}
+          </span>
+        </div>
+      ) : null}
+      {check?.sea && !fault ? (
+        <>
+          <p className="tank-hint">{t('tank.map.seaFirst')}</p>
+          <SeaSaid said={check.sea} t={t} />
+        </>
+      ) : null}
       {check && !fault ? (
         check.ran && check.bad === 0 && check.ok ? (
           <p className="tank-hint" data-testid="tank-map-check">{t('tank.map.allRun')}</p>
@@ -118,8 +136,11 @@ export function TankMapSetup({ form, ranges, verify, check, dirty, load, disable
 /** The place of a value on the 13 steps of the colour scale. */
 const shade = (v: number, least: number, most: number) => (most > least ? Math.round((12 * (v - least)) / (most - least)) : 6)
 
-function Detail({ row, axes, stale, busy, t, onOpen }: { row: TankMapRow; axes: string[]; stale: boolean; busy: boolean; t: Translate; onOpen(row: TankMapRow): void }) {
+function Detail({ row, axes, tank, stale, busy, t, onOpen }: { row: TankMapRow; axes: string[]; tank: TankForm | null; stale: boolean; busy: boolean; t: Translate; onOpen(row: TankMapRow): void }) {
   const locale = localeOf(t)
+  const natural = row.figures.naturalPeriod
+  const ways = natural === undefined ? null : tankMapPeriods(tank, natural)
+  const size = tank ? tankExtent(tank) : [0, 0, 0]
   const verdict = ({ agrees: 'tank.map.agrees', agreesAtEnd: 'tank.map.agrees', parts: 'tank.map.apart', partsAtEnd: 'tank.map.apart' } as const)[row.verdict as 'agrees'] ?? 'tank.map.withheld'
   return (
     <section className="tank-card" data-testid="tank-map-detail">
@@ -141,8 +162,14 @@ function Detail({ row, axes, stale, busy, t, onOpen }: { row: TankMapRow; axes: 
           const w = tankMapFigureWords(k, locale)
           return [<dt key={k}>{w.name}</dt>, <dd key={`${k}v`}>{shown(row.figures[k]!)} {w.unit}</dd>]
         })}
-        {row.figures.naturalPeriod !== undefined ? [<dt key="p">{t('tank.map.natural')}</dt>, <dd key="pv">{shown(row.figures.naturalPeriod, 3)} s</dd>] : null}
+        {natural === undefined
+          ? null
+          : ways
+            ? (['along', 'across'] as const).map((d) => ways[d] === null ? null : [<dt key={d}>{t(d === 'along' ? 'tank.map.naturalAlong' : 'tank.map.naturalAcross', { n: shown(size[d === 'along' ? 0 : 1]) })}</dt>, <dd key={`${d}v`} data-testid={`tank-map-natural-${d}`}>{shown(ways[d]!, 3)} s</dd>])
+            : [<dt key="p">{t('tank.map.naturalLongest')}</dt>, <dd key="pv" data-testid="tank-map-natural">{shown(natural, 3)} s</dd>]}
+        {row.figures.lengthInTp !== undefined ? [<dt key="l">{t('tank.sea.length')}</dt>, <dd key="lv">{shown(row.figures.lengthInTp, 3)}</dd>] : null}
       </dl>
+      {natural !== undefined && (!ways || (ways.along !== null && ways.across !== null && size[0] !== size[1])) ? <p className="tank-hint" data-testid="tank-map-natural-hint">{t(ways ? 'tank.map.naturalWays' : 'tank.map.naturalHint')}</p> : null}
       {row.figures.borPerDay !== undefined ? <p className="tank-hint" data-testid="tank-map-bor">{t('tank.map.bor', { time: shown(row.figures.time ?? 0) })}</p> : null}
       {row.figures.largestForce !== undefined ? <p className="tank-hint">{t('tank.map.peak')}</p> : null}
       {row.checkedBy ? (
@@ -158,7 +185,7 @@ function Detail({ row, axes, stale, busy, t, onOpen }: { row: TankMapRow; axes: 
   )
 }
 
-export function TankMapView({ data, busy, t, onOpen, onOpenFile }: { data: TankMapReply; busy: boolean; t: Translate; onOpen(row: TankMapRow): void; onOpenFile(path: string): void }) {
+export function TankMapView({ data, form = null, busy, t, onOpen, onOpenFile }: { data: TankMapReply; form?: TankForm | null; busy: boolean; t: Translate; onOpen(row: TankMapRow): void; onOpenFile(path: string): void }) {
   const locale = localeOf(t)
   const table = data.table
   const axes = useMemo(() => tankMapAxes(table, data.asked?.over ?? []), [table, data.asked])
@@ -182,6 +209,7 @@ export function TankMapView({ data, busy, t, onOpen, onOpenFile }: { data: TankM
   const at = direct !== null && direct < table.rows.length ? null : grid && cell && cell[0] < grid.down.length && cell[1] < grid.across.length ? cell : (grid?.worst ?? null)
   const row = at && grid ? grid.cells[at[0]][at[1]].row : at === null && direct !== null ? (table.rows[direct] ? direct : null) : null
   const words = key ? tankMapFigureWords(key, locale) : null
+  const spread = key ? tankMapSpread(table, key) : null
   const untrusted = table.rows.filter((r) => r.trust === 'no').length
   const failed = table.rows.filter((r) => r.trust === 'failed').length
   const names = axes.map((a) => ({ value: a.name, label: tankMapName(a.name, locale) }))
@@ -253,6 +281,30 @@ export function TankMapView({ data, busy, t, onOpen, onOpenFile }: { data: TankM
             </div>
             <p className="tank-hint">{t('tank.map.between')}</p>
           </figure>
+          {spread ? (
+            <section className="tank-card" data-testid="tank-map-spread">
+              <h3>{t('tank.map.spread')}: {words.name}{words.unit ? `, ${words.unit}` : ''}</h3>
+              <p className="tank-hint">{t('tank.map.spreadHint')}</p>
+              <div className="tank-map-scroll">
+                <table className="tank-map-spread">
+                  <thead>
+                    <tr>
+                      {spread.names.map((a) => <th key={a} scope="col">{tankMapName(a, locale)}</th>)}
+                      {(['runs', 'mean', 'deviation', 'least', 'most'] as const).map((k) => <th key={k} scope="col">{t(`tank.map.spread.${k}`)}</th>)}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {spread.rows.map((r) => (
+                      <tr key={r.values.join()}>
+                        {r.values.map((v, i) => <th key={i} scope="row">{tankMapValue(spread.names[i], v)}</th>)}
+                        <td>{r.n}</td><td>{shown(r.mean, 3)}</td><td>{r.deviation === null ? '' : shown(r.deviation, 2)}</td><td>{shown(r.least, 3)}</td><td>{shown(r.most, 3)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          ) : null}
         </>
       ) : <p className="tank-empty">{t('tank.map.nothing')}</p>}
       {checked.length ? (
@@ -263,7 +315,7 @@ export function TankMapView({ data, busy, t, onOpen, onOpenFile }: { data: TankM
           ))}
         </p>
       ) : null}
-      {row !== null ? <Detail row={table.rows[row]} axes={table.axes} stale={data.stale} busy={busy} t={t} onOpen={onOpen} /> : null}
+      {row !== null ? <Detail row={table.rows[row]} axes={table.axes} tank={form && !data.stale ? tankOfMapRow(form, table.axes, table.rows[row].values, data.asked ?? undefined) : null} stale={data.stale} busy={busy} t={t} onOpen={onOpen} /> : null}
       {data.report ? (
         <details data-testid="tank-map-report">
           <summary>{t('tank.map.report')}</summary>
@@ -373,7 +425,7 @@ export function TankMapPane({ path, form, dirty, run, going, active, load, block
         </div>
       ) : null}
       <TankMapSetup form={form} ranges={now} verify={how} check={check} dirty={dirty} load={going ? null : load} disabled={blocked ?? (busy || going ? t('tank.running') : null)} t={t} onRanges={setRanges} onVerify={setVerify} onStart={() => over && void start(over, how)} />
-      {data ? <TankMapView key={data.asked?.over.join() ?? ''} data={data} busy={busy} t={t} onOpen={(r) => void open(r)} onOpenFile={onOpenFile} /> : null}
+      {data ? <TankMapView key={data.asked?.over.join() ?? ''} data={data} form={dirty ? null : form} busy={busy} t={t} onOpen={(r) => void open(r)} onOpenFile={onOpenFile} /> : null}
     </div>
   )
 }

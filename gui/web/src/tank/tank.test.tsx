@@ -111,7 +111,7 @@ describe('the tank form', () => {
 
   it('shows the own period beside the motion and says when they are near', () => {
     const own = (f: TankForm) => /class="tank-own([^"]*)"/.exec(render(f))![1]
-    const shake = (period: number): TankForm => ({ ...form, motion: { pivot: [0, 0, 0], ramp: 0, table: null, moves: { surge: [], sway: [{ amplitude: 0.1, period, phase: 0 }], heave: [], roll: [], pitch: [], yaw: [] } } })
+    const shake = (period: number): TankForm => ({ ...form, motion: { pivot: [0, 0, 0], ramp: 0, table: null, sea: null, moves: { surge: [], sway: [{ amplitude: 0.1, period, phase: 0 }], heave: [], roll: [], pitch: [], yaw: [] } } })
     const natural = Number(/data-testid="tank-own-across">([\d.]+) s/.exec(render(form))![1])
     expect(own(shake(natural * 1.1))).toContain('near')
     expect(own(shake(natural * 1.6))).not.toContain('near')

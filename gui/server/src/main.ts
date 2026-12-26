@@ -8,6 +8,7 @@ import { ChatError, type AgentService } from './agent/types.js'
 import { loadConfig, type ServerConfig } from './config.js'
 import { createLlmSettingsHandle, loadLlmSettings, resolveEffectiveLlm } from './agent/llmSettings.js'
 import { createDatasetService } from './datasets/service.js'
+import { setResultRuns } from './formats/results.js'
 import type { DatasetService } from './datasets/types.js'
 import { startHostSampler } from './host.js'
 import { buildHello, registerApiRoutes, webDistDir } from './http/routes.js'
@@ -124,6 +125,7 @@ export async function startStudioServer(config: ServerConfig = loadConfig(), log
   const datasets = tryCreate('dataset service', () => createDatasetService({ config }), unavailableDatasets, log)
   const runs = await createRunManager({ config, log: log.child('runs') })
   setTankFluidProgram(() => findBinary(config, 'ofgpu-ultrafast', 'single'))
+  setResultRuns(() => ({ root: config.workspaceRoot, runs: runs.list() }))
   await runs.gpuMonitor.start()
 
   let agent: AgentService | null = null

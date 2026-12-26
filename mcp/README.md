@@ -186,6 +186,16 @@ points of its walls to `tankPressures.csv`, both at every step. `ultrafast` alon
 run `vof` on its own (`ofgpu_verify` does so by itself). The largest pressure where a wave hits grows as the cells shrink: it
 is no design figure and must not be quoted.
 
+바다의 파도로 배를 흔들려면 `vof.motion`에 `centre`와 `"spectrum": {"Hs": 4, "Tp": 10, "heading": 90, "rao": "ship.txt", "seed": 1}`을
+적습니다. `ultrafast`만 읽고, `ofgpu_verify`는 만든 움직임을 표로 적어 `vof`에도 줍니다. `rao`는 케이스 옆의 배의 응답 파일이며 없으면
+계산하지 않습니다. 배의 응답을 지어내지 마십시오. 설명서의 보기 숫자도 배의 값이 아닙니다. 피크 주기 100개보다 짧은 계산의 가장 큰 값은
+그 바다의 가장 큰 값이 아닙니다.
+
+A sea moves the ship by `centre` and `"spectrum": {"Hs", "Tp", "heading", "rao", "seed"}` in `vof.motion`. `ultrafast` alone reads
+it; `ofgpu_verify` hands `vof` the motion as a table. `rao` is the file of the ship's response beside the case, without which nothing
+is run: never make one up, and the numbers of the manual's example are no ship's. The largest values of a run shorter than 100 peak
+periods are not those of the sea.
+
 칸막이 없는 상자 탱크라면 `vof`의 압력 풀이에 `"solver": "PCG", "preconditioner": "cartesianMG"`를 적으십시오
 (`numerics.solvers`의 `p_rgh`). `DIC`와 허용 오차 안에서 같은 답을 훨씬 빨리 냅니다. 상자가 아닌 격자에서는
 거절하므로 `DIC`를 씁니다.

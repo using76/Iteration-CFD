@@ -2,6 +2,7 @@
 // and named directories, VTK files.
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { getBinary, isJsonCase, type RunInfo } from '@cfd/shared'
 import { readFoamFieldHeader } from './foam.js'
 import { accurateOutput } from './tankCopy.js'
 
@@ -135,6 +136,46 @@ export async function listTimeDirs(rootAbs: string): Promise<TimeDirInfo[]> {
     return a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name)
   })
   return out
+}
+
+/** The runs that the studio knows and the folder that their paths start from; the server hands them over as it boots. */
+let studioRuns: () => { root: string; runs: readonly RunInfo[] } = () => ({ root: '', runs: [] })
+export function setResultRuns(of: typeof studioRuns): void {
+  studioRuns = of
+}
+
+/** When the newest of a folder's field files was written. */
+const writtenAt = (d: TimeDirInfo) => Math.max(...Object.values(d.fieldStamps).map((s) => (s === 'missing' ? 0 : Number(s.split(':')[0]))))
+/** A file written as a run starts or ends may carry a time this much off, ms. */
+const CLOCK = 2000
+
+/**
+ * The start of the results that lie in a case's output folder now, ms: of the newest run that wrote there, past those that
+ * went on from an earlier one (-restartFrom). A run under way counts before its first folder; one that ended without a
+ * folder does not. Null: no run of the studio is known, or the folder is a case itself, whose `0` is its input.
+ */
+export function resultsSince(dirs: readonly TimeDirInfo[], rootAbs: string, at = studioRuns()): number | null {
+  const here = path.resolve(rootAbs)
+  const mine = at.runs
+    .filter((r) => r.outputRoot !== null && r.casePath !== null && isJsonCase(r.casePath) && r.argv.length > 0 && getBinary(r.binary)?.kind === 'solver' && path.resolve(at.root, r.outputRoot) === here)
+    .map((r) => ({ from: Date.parse(r.beganAt ?? r.startedAt), to: r.endedAt ? Date.parse(r.endedAt) : null, goesOn: r.argv.includes('-restartFrom') }))
+    .sort((a, b) => b.from - a.from)
+  for (const r of mine) {
+    if (r.goesOn) continue
+    if (r.to === null || dirs.some((d) => writtenAt(d) >= r.from - CLOCK && writtenAt(d) <= r.to! + CLOCK)) return r.from - CLOCK
+  }
+  return null
+}
+
+/**
+ * The time folders of the results that lie there now. A run leaves the folders of the one before it on disk (docs/17 C424);
+ * they are named in `leftOut` and not shown as times of this one. `keep` is a folder that was asked for by name.
+ */
+export async function listResultTimes(rootAbs: string, keep: string | null = null): Promise<{ times: TimeDirInfo[]; leftOut: TimeDirInfo[] }> {
+  const all = await listTimeDirs(rootAbs)
+  const since = resultsSince(all, rootAbs)
+  const old = (d: TimeDirInfo) => since !== null && d.name !== keep && writtenAt(d) < since
+  return { times: all.filter((d) => !old(d)), leftOut: all.filter(old) }
 }
 
 /** Latest time directory at or before `targetIndex` (into `times`) that carries `field`; 0/ counts. Null when none. */

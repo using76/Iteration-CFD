@@ -49,6 +49,8 @@ export const RunInfoSchema = z.object({
   status: RunStatusSchema,
   pid: z.number().nullable(),
   startedAt: z.string(),
+  /** When its process started; absent while it waits in the queue and in runs of older versions. */
+  beganAt: z.string().nullish(),
   endedAt: z.string().nullable(),
   exitCode: z.number().nullable(),
   signal: z.string().nullable(),
@@ -1006,6 +1008,7 @@ export const REST = {
   /** GET ?path=: the map of many conditions beside that case. */
   tankMap: '/api/tank/map',
   /** POST {path, over}: `map -check`, how many of them can be run and why the others cannot; no GPU. */
+  tankSea: '/api/tank/sea',
   tankMapCheck: '/api/tank/map/check',
   /** POST {path, axes, values}: one row of the map as a case file of its own. */
   tankMapCase: '/api/tank/map/case',
@@ -1103,6 +1106,8 @@ export interface ResultsResponse {
   hasPolyMesh: boolean
   hasVtu: boolean
   times: Array<{ label: string; value: number; fields: string[] }>
+  /** Time folders of an earlier run of this case: on disk, and not among `times`. */
+  leftOut: string[]
   vtk: Array<{ path: string; kind: 'pvd' | 'vtu' | 'vtp' | 'vti' }>
   cellCount: number | null
   /** Regions of a multi-region root (regions.json, regions/<name>/, or a .cht.jsonc); empty for a single-region root. */

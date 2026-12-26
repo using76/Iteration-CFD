@@ -1,5 +1,5 @@
 // Thin fetch wrappers over the REST routes in shared/protocol.ts.
-import { REST, type RunPrecision, type TankCaseReply, TankFluidReply, type TankForm, type TankMapCheck, type TankMapReply, type TankResultsReply, type TankSaveReply, type BoundaryTable, type FsFileResponse, type FsSearchHit, type FsTreeNode, type GeometryInfo, type GeometryOpenResponse, type GeometrySaveRequest, type LlmSettingsPatch, type LlmStateView, type RunInfo, type SessionState, type SessionSummary } from '@cfd/shared'
+import { REST, type RunPrecision, type TankCaseReply, TankFluidReply, type TankForm, type TankMapCheck, type TankMapReply, type TankResultsReply, type TankSaveReply, TankSeaReply, type BoundaryTable, type FsFileResponse, type FsSearchHit, type FsTreeNode, type GeometryInfo, type GeometryOpenResponse, type GeometrySaveRequest, type LlmSettingsPatch, type LlmStateView, type RunInfo, type SessionState, type SessionSummary } from '@cfd/shared'
 import type { BinarySpec, MeshPreset, ModelSpec, UiCommand } from '@cfd/shared'
 
 export class ApiError extends Error {
@@ -146,6 +146,7 @@ export const api = {
   tankFluid: (of: { name: string; pressure: number } | null) => request<TankFluidReply>('GET', of ? withQuery(REST.tankFluid, { name: of.name, pressure: String(of.pressure) }) : REST.tankFluid),
   tankSave: (body: { path: string; form: TankForm; baseHash: string | null; create: boolean }) => request<TankSaveReply>('POST', REST.tank, body),
   tankResults: (path: string) => request<TankResultsReply>('GET', withQuery(REST.tankResults, { path })),
+  tankSea: (body: { path: string; form: TankForm }) => request<TankSeaReply>('POST', REST.tankSea, body),
   tankMap: (path: string) => request<TankMapReply>('GET', withQuery(REST.tankMap, { path })),
   tankMapCheck: (body: { path: string; over: string[] }) => request<TankMapCheck>('POST', REST.tankMapCheck, body),
   tankMapCase: (body: { path: string; axes: string[]; values: number[] }) => request<{ path: string; created: boolean }>('POST', REST.tankMapCase, body),

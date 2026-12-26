@@ -1,9 +1,12 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { afterAll, beforeAll, describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
 import { writeFoamField } from './foam.js'
-import { caseRootOfPolyMesh, fieldTimeFallback, findPolyMeshDir, listTimeDirs, parseTimeName, resolveResultRoot } from './results.js'
+import type { RunInfo } from '@cfd/shared'
+import { scanSeries } from '../datasets/manifest.js'
+import { lineSample } from '../tools/sample.js'
+import { caseRootOfPolyMesh, fieldTimeFallback, findPolyMeshDir, listResultTimes, listTimeDirs, parseTimeName, resolveResultRoot, setResultRuns } from './results.js'
 
 let root: string
 let base: string
@@ -154,5 +157,81 @@ describe('resolveResultRoot', () => {
     const r = await resolveResultRoot(path.join(root, 'empty'))
     expect(r.kind).toBe('outputDir')
     await expect(resolveResultRoot(path.join(root, 'notes.txt'))).rejects.toThrow(/not a case/)
+  })
+})
+
+describe('the folders that an earlier run left (GUI-09c, docs/17 C424)', () => {
+  const T0 = Date.parse('2026-12-26T00:00:00Z')
+  const min = (n: number) => new Date(T0 + 6e4 * n)
+  let ws: string
+  let runs: RunInfo[]
+  const put = async (name: string, minutes: number) => {
+    const dir = path.join(ws, 'cases', 'a_jsonc', name)
+    await scalar(dir, 'T')
+    await fs.utimes(path.join(dir, 'T'), min(minutes), min(minutes))
+  }
+  const run = (began: number, ended: number | null, over: Partial<RunInfo> = {}) => {
+    runs.push({ id: `r${runs.length}`, binary: 'ofgpu-vof', casePath: 'cases/a.jsonc', outputRoot: 'cases/a_jsonc', argv: ['x', 'cases/a.jsonc'], status: ended === null ? 'running' : 'done', startedAt: min(began).toISOString(), beganAt: min(began).toISOString(), endedAt: ended === null ? null : min(ended).toISOString(), ...over } as RunInfo)
+  }
+  const at = () => path.join(ws, 'cases', 'a_jsonc')
+  const names = async (keep: string | null = null) => {
+    const r = await listResultTimes(at(), keep)
+    return [r.times.map((t) => t.name), r.leftOut.map((t) => t.name)]
+  }
+  beforeAll(async () => {
+    ws = await fs.mkdtemp(path.join(os.tmpdir(), 'cfd-left-'))
+    await fs.mkdir(path.join(ws, 'cases'))
+    await fs.writeFile(path.join(ws, 'cases', 'a.jsonc'), '{}')
+    await put('0.5', 1)
+    await put('1.80098', 2)
+  })
+  beforeEach(() => {
+    runs = []
+    setResultRuns(() => ({ root: ws, runs }))
+  })
+  afterAll(async () => {
+    setResultRuns(() => ({ root: '', runs: [] }))
+    await fs.rm(ws, { recursive: true, force: true })
+  })
+
+  test('a finished run shows its own; one that is under way says so before it has written anything', async () => {
+    run(0, 3)
+    expect(await names()).toEqual([['0.5', '1.80098'], []])
+    run(10, null)
+    expect(await names()).toEqual([[], ['0.5', '1.80098']])
+    const empty = await scanSeries(await resolveResultRoot(at()))
+    expect(empty.kind).toBe('none')
+    expect(empty.warnings).toEqual([{ ko: expect.stringMatching(/전에 돌린 결과 폴더 2개는 뺐습니다.*아직 결과를 쓰지 않았습니다/), en: expect.stringMatching(/^2 result folders of an earlier run .*has written none yet/) }])
+    await put('0.50001', 11)
+    expect(await names()).toEqual([['0.50001'], ['0.5', '1.80098']])
+    runs[1] = { ...runs[1], status: 'done', endedAt: min(12).toISOString() }
+    expect(await names()).toEqual([['0.50001'], ['0.5', '1.80098']])
+    const s = await scanSeries(await resolveResultRoot(at()))
+    expect([s.times.map((t) => t.label), s.warnings.length]).toEqual([['0.50001'], 1])
+    await expect(lineSample({ rootAbs: at(), rootRel: 'cases/a_jsonc', field: 'T', component: 'magnitude', time: '0.5', p0: [0, 0, 0], p1: [1, 0, 0], n: 3 } as never)).rejects.toThrow(/available: 0\.50001; 2 of an earlier run are left out/)
+    // Asked for by its name, an old one is shown.
+    expect(await names('0.5')).toEqual([['0.5', '0.50001'], ['1.80098']])
+  })
+
+  test('nothing is hidden by a run that went on, waits, wrote nothing, only checked, or is not known', async () => {
+    const all = [['0.5', '0.50001', '1.80098'], []]
+    expect(await names()).toEqual(all)
+    run(0, 3)
+    run(10, 12, { argv: ['x', 'cases/a.jsonc', '-restartFrom', 'cases/a_jsonc/restart/s'] })
+    run(20, null, { argv: [], status: 'queued' })
+    run(21, 22)
+    run(23, null, { binary: 'ofgpu-ultrafast-verify' })
+    run(24, null, { outputRoot: 'cases/b_jsonc' })
+    expect(await names()).toEqual(all)
+    runs = []
+    // A case folder holds its own `0`, which is older than any run of it.
+    run(20, null, { casePath: 'cases/a_jsonc' })
+    expect(await names()).toEqual(all)
+  })
+
+  test('what counts is when the run began, not when it was put into the queue behind the first', async () => {
+    run(0, 5)
+    run(1, 12, { beganAt: min(10).toISOString() })
+    expect((await names())[0]).toEqual(['0.50001'])
   })
 })

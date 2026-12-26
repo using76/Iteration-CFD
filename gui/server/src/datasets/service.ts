@@ -13,7 +13,7 @@ import type { SurfaceGeometry } from '../formats/geometry.js'
 import { readOwnerHeaderNote } from '../formats/polymesh.js'
 import { discoverRegions } from '../formats/regions.js'
 import { findCasePolyMesh, polymeshPathOf } from '../tools/polymeshCase.js'
-import { listTimeDirs, parseTimeName, resolveResultRoot, type ResultRoot } from '../formats/results.js'
+import { listResultTimes, parseTimeName, resolveResultRoot, type ResultRoot } from '../formats/results.js'
 import { readPvd } from '../formats/pvd.js'
 import { readVtuInfo } from '../formats/vtu.js'
 import { resolveInWorkspace, toWorkspaceRel } from '../workspace/paths.js'
@@ -706,7 +706,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
   async function discover(relRoot: string): Promise<ResultsResponse> {
     const resolved = resolveInWorkspace(config.workspaceRoot, relRoot, { mustExist: true })
     const { root, caseInfo } = await rootOf(resolved.abs)
-    const dirs = await listTimeDirs(root.rootAbs)
+    const { times: dirs, leftOut } = await listResultTimes(root.rootAbs, root.timeDir)
     // Paths come back ABSOLUTE from the discovery; a response speaks
     // workspace-relative everywhere.
     const toRel = (p: string | null): string | null => (p !== null ? toWorkspaceRel(config.workspaceRoot, p) : null)
@@ -717,6 +717,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       hasPolyMesh: root.hasPolyMesh,
       hasVtu: root.vtk.some((v) => v.kind !== 'vtp'),
       times: dirs.map((d, i) => ({ label: d.name, value: d.value ?? i, fields: d.fields })),
+      leftOut: leftOut.map((d) => d.name),
       vtk: root.vtk.map((v) => ({ path: toWorkspaceRel(config.workspaceRoot, v.abs), kind: v.kind })),
       cellCount: await cellCountOf(root, caseInfo),
       regions,

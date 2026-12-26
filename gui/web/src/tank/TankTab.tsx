@@ -3,7 +3,7 @@
 // The tank tab (GUI-02): set a tank up, run it fast or accurately, check one
 // against the other, and see what came out. The server reads and writes the case
 // file and the tables; the runs are the run manager's, as the assistant's are.
-import { newTankForm, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MAP_BINARY, TANK_MG, tankCost, tankNeedsFast, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
+import { newTankForm, tankExtent, type TankSeaReply, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MAP_BINARY, TANK_MG, tankCost, tankNeedsFast, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { basename, useLocale, useNow, useT, type Translate } from '../app/hooks'
 import { tankRunLabel } from '../app/runName'
@@ -245,6 +245,20 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
     settle(r, to)
   }
 
+  // What the program says of the ship in the form's sea, saved or not.
+  const seaKey = active && form?.motion?.sea ? JSON.stringify([form.motion.sea, form.motion.pivot, form.endTime, tankExtent(form), form.flat]) : null
+  const [sea, setSea] = useState<{ key: string; reply: TankSeaReply } | null>(null)
+  const seaAsker = useRef<ReturnType<typeof latest<{ key: string; path: string; form: TankForm }, TankSeaReply>> | null>(null)
+  seaAsker.current ??= latest(({ path: p, form: f }) => api.tankSea({ path: p, form: f }), (q, a) => a && setSea({ key: q.key, reply: a }))
+  const askSea = (f: TankForm | null = form) => f && seaKey && seaAsker.current!.ask({ key: seaKey, path: path || 'cases/tank.jsonc', form: f })
+  useEffect(() => {
+    if (!seaKey) return
+    const id = setTimeout(() => askSea(), 400)
+    return () => clearTimeout(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [seaKey, path])
+  const seaBad = form?.motion?.sea && sea?.key === seaKey && (sea.reply.ship?.fault || sea.reply.refused) ? t('tank.sea.noRun') : null
+
   const settled = useDeferredValue(form)
   const notes = useMemo(() => (settled ? tankNotes(settled) : []), [settled])
   const wrong = notes.some((n) => n.level === 'error')
@@ -253,7 +267,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
   // A new tank asks nothing of the server until it is saved: the run itself then says what is not built.
   const [hasFast, hasAccurate] = [reply?.fast ?? true, reply?.accurate ?? true]
   const button = (action: TankAction, icon: 'zap' | 'validate' | 'play', label: string, hint: string, blocked: string | null) => (
-    <button className={`btn${action === 'fast' ? ' btn-primary' : ''}`} disabled={busy || wrong || ask !== null || !form || blocked !== null || going.length > 0} title={blocked ?? hint} onClick={() => void start(action)} data-testid={`tank-run-${action}`}>
+    <button className={`btn${action === 'fast' ? ' btn-primary' : ''}`} disabled={busy || wrong || ask !== null || !form || blocked !== null || seaBad !== null || going.length > 0} title={blocked ?? seaBad ?? hint} onClick={() => void start(action)} data-testid={`tank-run-${action}`}>
       <Icon name={icon} size={13} /> {label}
     </button>
   )
@@ -299,10 +313,10 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
         ) : section === 'verify' ? (
           results ? <TankVerifyView data={results} t={t} going={going.some((r) => r.binary === TANK_BINARIES.verify)} onOpenFile={(p) => useUiStore.getState().openFile(p)} /> : <p className="tank-empty">{t('tank.noVerify')}</p>
         ) : section === 'map' && form ? (
-          <TankMapPane path={path} form={form} dirty={dirty} run={map} going={going.length > 0} active={active} load={cardBusy} blocked={wrong ? t('tank.map.wrongForm') : ask !== null || !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : null} t={t} onStart={startMap} onOpenTank={(p) => useUiStore.getState().openTankTab(p)} onOpenFile={(p) => useUiStore.getState().openFile(p)} onError={(err) => setError(message(err))} />
+          <TankMapPane path={path} form={form} dirty={dirty} run={map} going={going.length > 0} active={active} load={cardBusy} blocked={wrong ? t('tank.map.wrongForm') : seaBad !== null ? seaBad : ask !== null || !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : null} t={t} onStart={startMap} onOpenTank={(p) => useUiStore.getState().openTankTab(p)} onOpenFile={(p) => useUiStore.getState().openFile(p)} onError={(err) => setError(message(err))} />
         ) : form ? (
           <div className="tank-setup">
-            <TankFormView form={form} isNew={!path} t={t} fluids={fluids} onChange={change} boilingSet={boilingSet} />
+            <TankFormView form={form} isNew={!path} t={t} fluids={fluids} onChange={change} boilingSet={boilingSet} sea={{ reply: sea?.reply ?? null, onAgain: () => askSea() }} />
             <aside className="tank-aside">
               <TankDrawing form={form} t={t} />
               <div className="tank-notes" data-testid="tank-notes">
@@ -341,7 +355,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
                   <Icon name="check" size={13} /> {t(path ? 'tank.save' : 'tank.create')}
                 </button>
                 {button('fast', 'zap', t('tank.fast'), t('tank.fastHint'), hasFast ? null : t('tank.notBuilt', { name: 'ofgpu-ultrafast' }))}
-                {button('accurate', 'play', t('tank.accurate'), t('tank.accurateHint'), bar ? t(({ shape: 'tank.noShape', sealed: 'tank.noSealed', closed: 'tank.noClosed', buoyancy: 'tank.noBuoyancy', walls: 'tank.noWalls' } as const)[bar]) : byName ? t('tank.needNumbers') : hasAccurate ? null : t('tank.notBuilt', { name: 'ofgpu-vof' }))}
+                {button('accurate', 'play', t('tank.accurate'), t('tank.accurateHint'), bar ? t(({ shape: 'tank.noShape', sealed: 'tank.noSealed', closed: 'tank.noClosed', buoyancy: 'tank.noBuoyancy', walls: 'tank.noWalls' } as const)[bar]) : form?.motion?.sea ? t('tank.noSea') : byName ? t('tank.needNumbers') : hasAccurate ? null : t('tank.notBuilt', { name: 'ofgpu-vof' }))}
                 {button('verify', 'validate', t('tank.check'), t(bar ? 'tank.checkFineHint' : 'tank.checkHint'), !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : !bar && !hasAccurate ? t('tank.notBuilt', { name: 'ofgpu-vof' }) : null)}
               </div>
               <FasterCard notes={notes} t={t} disabled={busy || going.length > 0} onPress={faster} />

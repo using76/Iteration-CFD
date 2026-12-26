@@ -20,6 +20,7 @@ import { newTankPressure, readTankPressure, TANK_PRESSURE, tankPressureOffer, ta
 import { TANK_BUSY, TANK_SPEED, tankStepTime } from './tankSpeed'
 import { BULK_SUPERHEAT, tankBoilingBar, tankTooWarm } from './tankBoiling'
 import { isPointName, TANK_MAX_POINTS, tankMayShut, tankPointNear, tankPointOn, tankPointPlace, tankShutPlates } from './tankLoads'
+import { TANK_SEA_PEAKS, tankSeaFrom } from './tankSea'
 import { isWallFastOnly, isWallHistory, tankWallLimits } from './tankWalls'
 
 type Vec3 = [number, number, number]
@@ -118,6 +119,20 @@ export const TankFormSchema = z.object({
       pivot: vec3.describe('The point the tank turns about [along, across, up] from the middle of the floor, m'),
       ramp: z.number().nonnegative().describe('The motion grows from rest over this time, s'),
       table: z.string().nullable().describe('A file beside the case with rows t tx ty tz rx ry rz; the moves below are then empty'),
+      sea: z
+        .object({
+          Hs: z.number().describe('Significant wave height, m'),
+          Tp: z.number().describe('Peak period, s'),
+          heading: z.number().describe('Where the waves go to, degrees from the bow towards port: 180 = from ahead, 90 = from starboard'),
+          rao: z.string().nullable().describe("The file with the ship's response, from the case's folder; null = none yet, and then nothing runs"),
+          seed: z.number().nullable().default(null).describe('A whole number that draws the phases; null = 1'),
+          gamma: z.number().nullable().default(null).describe('Peakedness, 1 to 10; null = 3.3'),
+          duration: z.number().nullable().default(null).describe('Length of the sea, s; null = that of the run'),
+          ramp: z.number().nullable().default(null).describe('The motion grows from rest over this time, s; null = one peak period'),
+        })
+        .nullable()
+        .default(null)
+        .describe('A sea that moves the ship (vof.motion.spectrum; ofgpu-ultrafast alone); `pivot` is then the point the response speaks of, and table, ramp and moves are empty'),
       moves: z.object({ surge: z.array(HarmonicSchema), sway: z.array(HarmonicSchema), heave: z.array(HarmonicSchema), roll: z.array(HarmonicSchema), pitch: z.array(HarmonicSchema), yaw: z.array(HarmonicSchema) }),
     })
     .nullable(),
@@ -145,6 +160,7 @@ export const TankFormSchema = z.object({
     .describe('How ofgpu-vof solves the pressure (numerics.solvers, p_rgh); null = the file has no entry of its own for it'),
 })
 export type TankForm = z.infer<typeof TankFormSchema>
+export type TankSea = NonNullable<NonNullable<TankForm['motion']>['sea']>
 export type TankPhase = TankForm['liquid']
 export type TankHarmonic = z.infer<typeof HarmonicSchema>
 export type TankBaffle = z.infer<typeof BaffleSchema>
@@ -579,7 +595,8 @@ export function tankCost(f: TankForm, load = 0): TankCost {
   const cells = f.cells[0] * f.cells[1] * f.cells[2]
   const h = Math.min(...tankCellSize(f).filter((_, i) => !(f.flat && i === 0)))
   const u = 0.5 * Math.sqrt(G * Math.max(f.level ?? tankExtent(f)[2] / 2, 1e-3))
-  const shortest = f.motion ? Math.min(Infinity, ...TANK_MOVES.flatMap((m) => f.motion!.moves[m].map((q) => q.period))) : Infinity
+  // Of a sea the shortest wave that a usual ship's table still answers.
+  const shortest = f.motion ? Math.min(f.motion.sea ? f.motion.sea.Tp / 4 : Infinity, ...TANK_MOVES.flatMap((m) => f.motion!.moves[m].map((q) => q.period))) : Infinity
   const fastSteps = f.endTime / Math.min((2 * h) / u, shortest / 40)
   const accurate = (share: number) => TANK_SPEED.round + slowSteps * tankStepTime(cells, f.evaporation !== null, f.pressureSolver?.preconditioner ?? 'DIC', share)
   const slowSteps = f.endTime / Math.min((0.4 * h) / u, f.accurateStep ?? Infinity)
@@ -795,7 +812,11 @@ export function readTankForm(source: unknown, table: TankSaturated | null = null
         }
       }
     }
-    form.motion = { pivot: centre, ramp: isNum(m.rampTime) ? m.rampTime : 0, table: typeof m.table === 'string' ? m.table : null, moves }
+    const own = isObj(m.spectrum) ? m.spectrum : null
+    if (own && !(isNum(own.Hs) && isNum(own.Tp) && isNum(own.heading))) return no('motion', 'vof.motion.spectrum does not state Hs, Tp and heading')
+    const stated = (v: unknown) => (isNum(v) ? v : null)
+    const sea = own && { Hs: own.Hs as number, Tp: own.Tp as number, heading: own.heading as number, rao: typeof own.rao === 'string' ? own.rao : null, seed: stated(own.seed), gamma: stated(own.gamma), duration: stated(own.duration), ramp: stated(m.rampTime) }
+    form.motion = { pivot: centre, ramp: !sea && isNum(m.rampTime) ? m.rampTime : 0, table: typeof m.table === 'string' ? m.table : null, sea, moves }
   }
   if (vof.loads !== undefined) {
     const q = vof.loads
@@ -926,7 +947,12 @@ function overlay(f: TankForm, json: Json | null, frame: TankFrame, topAsRead: Ta
     names.forEach((n, a) => (out[XYZ[axes[a]]] = moves[n].length ? moves[n].map((h) => ({ amplitude: h.amplitude, period: h.period, phase: h.phase || undefined })) : undefined))
     return names.some((n) => moves[n].length) ? out : undefined
   }
-  const motion = f.motion && { centre: abs(f.motion.pivot), rampTime: f.motion.table ? undefined : f.motion.ramp || undefined, translation: f.motion.table ? undefined : set(['surge', 'sway', 'heave']), rotation: f.motion.table ? undefined : set(['roll', 'pitch', 'yaw']), table: f.motion.table ?? undefined }
+  const sea = f.motion?.sea ?? null
+  const given = sea !== null || (f.motion?.table ?? null) !== null
+  const motion = f.motion && {
+    centre: abs(f.motion.pivot), rampTime: sea ? (sea.ramp ?? undefined) : given ? undefined : f.motion.ramp || undefined, translation: given ? undefined : set(['surge', 'sway', 'heave']), rotation: given ? undefined : set(['roll', 'pitch', 'yaw']), table: sea ? undefined : (f.motion.table ?? undefined),
+    spectrum: sea ? { Hs: sea.Hs, Tp: sea.Tp, gamma: sea.gamma ?? undefined, heading: sea.heading, rao: sea.rao ?? undefined, seed: sea.seed ?? undefined, duration: sea.duration ?? undefined } : undefined,
+  }
 
   // Patches: the file's own rules with another T, unless the top opens or closes.
   const openT = heat ? { type: 'inletOutlet', inletValue: heat.gasT } : undefined
@@ -1085,7 +1111,7 @@ export function newTankForm(): TankForm {
   const f: TankForm = {
     name: 'tank', flat: false, shape: 'box', size: [2, 1, 1], axis: 'along', radius: 0.5, length: 1, headDepth: 0.25, baffles: [], top: 'open', level: 0.5, cells: [80, 40, 40],
     liquid: { ...q.liquid }, gas: { ...q.gas }, sigma: q.sigma, fluid: null, evaporation: null, closed: null, buoyancy: false, beta: null, wall: { kind: 'insulated' },
-    motion: { pivot: [0, 0, 0], ramp: 2, table: null, moves: { ...noMoves(), roll: [{ amplitude: 3, period: 2, phase: 0 }] } },
+    motion: { pivot: [0, 0, 0], ramp: 2, table: null, sea: null, moves: { ...noMoves(), roll: [{ amplitude: 3, period: 2, phase: 0 }] } },
     loads: { about: null, patches: null }, points: [], endTime: 10, accurateStep: null, pressureSolver: newTankPressure(),
   }
   return { ...withTankEvaporation(f, true), accurateStep: tankAccurateStep(f) }
@@ -1200,7 +1226,15 @@ export function tankNotes(f: TankForm): TankNote[] {
     if (own.length) add('error', 'closedOwn', '밀폐 탱크에서는 증기의 밀도, 끓는점, 증발열이 압력을 따라 바뀌므로 물성표의 값만 씁니다. "자세히"에서 바꾼 값을 되돌리거나 유체를 목록에서 다시 고르세요.', "In a closed tank the vapour's density, the boiling point and the latent heat follow the pressure, by the table alone: undo your own values under Details, or choose the fluid again.")
   }
   if (f.buoyancy && f.beta === null && !tankStatesName(f)) add('error', 'beta', '직접 정한 유체에 부력을 쓰려면 액체가 열로 불어나는 정도(1/K)를 적어야 합니다.', 'With numbers of your own buoyancy needs how much the liquid expands with heat, 1/K.')
-  if (f.motion && !f.motion.table) {
+  const sea = f.motion?.sea
+  if (sea) {
+    if (!sea.rao) add('error', 'noShip', '배의 응답 파일(RAO)을 고르세요. 바다는 배를 거쳐서만 탱크를 흔들고, 이 프로그램은 배를 지어내지 않습니다. 파일이 없으면 계산하지 않습니다.', "Choose the file with the ship's response (RAO). A sea moves a tank through its ship, and no ship is made up here: without the file nothing is run.")
+    if (!(sea.Hs > 0) || !(sea.Tp > 0)) add('error', 'sea', '유의 파고와 파도의 주기는 0보다 커야 합니다.', 'The wave height and the peak period must be above zero.')
+    if (sea.seed !== null && !(Number.isInteger(sea.seed) && sea.seed >= 0)) add('error', 'seaSeed', '씨앗은 0 이상의 정수입니다.', 'A seed is a whole number, 0 or more.')
+    if (sea.gamma !== null && !(sea.gamma >= 1 && sea.gamma <= 10)) add('error', 'seaGamma', '피크의 뾰족한 정도(gamma)는 1에서 10까지입니다.', 'The peakedness (gamma) is 1 to 10.')
+    if (sea.duration !== null && !(sea.duration >= f.endTime)) add('error', 'seaShort', '바다를 만드는 시간이 계산하는 시간보다 짧습니다.', 'The sea is made for less time than the run takes.')
+  }
+  if (f.motion && !f.motion.table && !sea) {
     const all = TANK_MOVES.flatMap((m) => f.motion!.moves[m])
     if (!all.length) add('error', 'still', '움직임을 켰지만 진폭과 주기가 하나도 없습니다.', 'The motion is on and has no amplitude and period.')
     if (all.some((h) => !(h.period > 0))) add('error', 'period', '움직임의 주기는 0보다 커야 합니다.', 'A period must be above zero.')
@@ -1227,6 +1261,14 @@ export function tankNotes(f: TankForm): TankNote[] {
   for (const r of tankResonances(f).filter((r) => r.near)) {
     const [ko, en] = MOVE_WORDS[r.move]
     add('warning', 'resonance', `${ko} 주기 ${short(r.period)} s가 액체의 고유 주기 ${short(r.own)} s와 20 % 안으로 가깝습니다. 출렁임이 크게 자랄 수 있습니다.`, `The ${en} period, ${short(r.period)} s, is within 20 % of the liquid's own, ${short(r.own)} s: the sloshing can grow large.`)
+  }
+  if (sea) {
+    const own = tankPeriods(f)
+    for (const [T, ko, en] of [[own.along, '앞뒤', 'fore and aft'], [own.across, '좌우', 'from side to side']] as const) {
+      if (T !== null && Math.abs(sea.Tp / T - 1) <= TANK_RESONANCE) add('warning', 'seaNear', `파도의 피크 주기 ${short(sea.Tp)} s가 액체가 ${ko}로 출렁이는 주기 ${short(T)} s와 20 % 안으로 가깝습니다. 출렁임이 크게 자랄 수 있습니다.`, `The sea's peak period, ${short(sea.Tp)} s, is within 20 % of the liquid's own ${en}, ${short(T)} s: the sloshing can grow large.`)
+    }
+    if (f.endTime < TANK_SEA_PEAKS * sea.Tp * (1 - 1e-9)) add('warning', 'seaPeaks', `계산하는 시간이 파도의 피크 주기 ${short(f.endTime / sea.Tp)}개입니다. ${TANK_SEA_PEAKS}개(${short(TANK_SEA_PEAKS * sea.Tp)} s)보다 짧으면 가장 큰 값이 이 바다의 가장 큰 값이 아니니 믿지 마세요.`, `The run is ${short(f.endTime / sea.Tp)} peak periods long. Under ${TANK_SEA_PEAKS} (${short(TANK_SEA_PEAKS * sea.Tp)} s) its largest values are not those of this sea: do not trust them.`)
+    if (!tankNeedsFast(f)) add('info', 'seaFast', '바다는 빠른 계산만 직접 풉니다. "검증"은 만든 움직임을 표로 적어 정확한 계산에도 주므로 두 계산을 견줄 수 있습니다.', 'The fast program alone solves a sea. "Check" writes the motion as a table for the accurate one, so the two can be compared.')
   }
   if (f.motion?.table) add('info', 'table', '표로 준 움직임은 고유 주기와 견주지 않습니다.', "A motion from a table is not compared with the liquid's own period.")
   const offer = tankPressureOffer(f)
@@ -1301,9 +1343,22 @@ export function tankSummary(f: TankForm): Record<string, unknown> {
     ownPeriod_s: { along: own.along && Number(own.along.toPrecision(4)), across: own.across && Number(own.across.toPrecision(4)) },
     estimatedWallTime_s: { fast: Number(cost.fast.toPrecision(2)), accurate: tankNeedsFast(f) ? null : { onAQuietCard: Number(cost.accurate.quiet.toPrecision(2)), onABusyCard: Number(cost.accurate.busy.toPrecision(2)) }, pressureSolver: f.pressureSolver?.preconditioner ?? null, note: 'rough estimates, from speeds measured on an RTX 5070 Ti; accurate: the two ends of a range, say both' },
     fluid: tankFluidOf(f) ?? 'custom', ...(f.fluid && tankFluidOf(f) === f.fluid.name ? { pressure_bar: barOf(f.fluid.pressure), boilingT_K: f.fluid.TSat, fluidByNameInCase: f.fluid.named, numbersNotOfTheTable: tankOwnNumbers(f) } : {}),
-    gasPressure: f.closed ? { closed: true, start_bar: tankGasStart(f) && barOf(tankGasStart(f)!), vent_bar: f.closed.vent && barOf(f.closed.vent) } : 'held', buoyancy: f.buoyancy, wallBoiling: f.evaporation?.boiling ? { computed: true, liquidMayBeAboveBoiling_K: f.evaporation.bulkSuperheat ?? BULK_SUPERHEAT } : { computed: false, cannotBecause: tankBoilingBar(f) }, onlyFastSolver: tankAccurateBar(f),
+    gasPressure: f.closed ? { closed: true, start_bar: tankGasStart(f) && barOf(tankGasStart(f)!), vent_bar: f.closed.vent && barOf(f.closed.vent) } : 'held', buoyancy: f.buoyancy, wallBoiling: f.evaporation?.boiling ? { computed: true, liquidMayBeAboveBoiling_K: f.evaporation.bulkSuperheat ?? BULK_SUPERHEAT } : { computed: false, cannotBecause: tankBoilingBar(f) }, onlyFastSolver: tankAccurateBar(f), ...(f.motion?.sea ? { sea: { lengthInPeakPeriods: Number((f.endTime / f.motion.sea.Tp).toPrecision(3)), wavesCome: tankSeaFrom(f.motion.sea.heading, 'en'), accurateAlone: 'no: only ofgpu-ultrafast-verify hands ofgpu-vof this motion, as a table' } } : {}),
     loads: f.loads ? { computed: true, momentsAbout_m: f.loads.about ?? f.motion?.pivot ?? [0, 0, tidy(tankExtent(f)[2] / 2)] } : { computed: false }, pressurePoints: f.points,
   }
+}
+
+/** The motion of a tank whose ship is in this sea; what the sea had besides stays. */
+export function withTankSea(f: TankForm, sea: Partial<TankSea>): NonNullable<TankForm['motion']> {
+  const had = f.motion?.sea ?? { Hs: 3, Tp: 9, heading: 90, rao: null, seed: 1, gamma: null, duration: null, ramp: null }
+  return { pivot: f.motion?.pivot ?? [0, 0, 0], ramp: 0, table: null, sea: { ...had, ...sea }, moves: noMoves() }
+}
+
+/** A plain box of the tank's size with the same motion and end time: all that the program's words about a sea depend on. */
+export const tankSeaProbe = (f: TankForm, rao: string): string => {
+  const plain = newTankForm()
+  const [l, w, h] = tankExtent(f)
+  return newTankCase({ ...plain, name: 'sea', flat: f.flat, size: [l, w, h], level: h / 2, cells: [f.flat ? 1 : 16, 16, 16], evaporation: null, loads: null, endTime: f.endTime, motion: { ...f.motion!, sea: { ...f.motion!.sea!, rao } } })
 }
 
 // ---------------------------------------------------------------------------

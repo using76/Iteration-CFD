@@ -8,7 +8,7 @@ import type { BlobRef, FieldInfo, FieldTimeInfo, PatchInfo, StructuredGridInfo, 
 import type { CartesianGrid } from '../formats/cartesian.js'
 import { emptyBounds, extendBounds, type Bounds, type SurfaceGeometry } from '../formats/geometry.js'
 import { readPvd } from '../formats/pvd.js'
-import { listTimeDirs, fieldTimeFallback, type ResultRoot, type TimeDirInfo } from '../formats/results.js'
+import { listResultTimes, fieldTimeFallback, type ResultRoot, type TimeDirInfo } from '../formats/results.js'
 import { readVtuInfo, type VtuArrayInfo } from '../formats/vtu.js'
 
 export type FieldSource = { kind: 'foam'; dirAbs: string; dirName: string; file: string } | { kind: 'vtu'; fileAbs: string; array: string; section: 'CellData' | 'PointData' }
@@ -168,8 +168,15 @@ export async function vtuSeries(root: ResultRoot): Promise<TimeSeries> {
 /** Foam time directories when there are any, else the VTK series, else an empty series. */
 export async function scanSeries(root: ResultRoot): Promise<TimeSeries> {
   if (root.kind !== 'vtu' && root.kind !== 'pvd') {
-    const dirs = await listTimeDirs(root.rootAbs)
-    if (dirs.length) return foamSeries(dirs)
+    const { times, leftOut } = await listResultTimes(root.rootAbs, root.timeDir)
+    const n = leftOut.length
+    const note = n
+      ? [{ ko: `이 케이스를 전에 돌린 결과 폴더 ${n}개는 뺐습니다(파일은 그대로 있습니다).${times.length ? '' : ' 지금 계산은 아직 결과를 쓰지 않았습니다.'}`, en: `${n} result folder${n > 1 ? 's' : ''} of an earlier run of this case ${n > 1 ? 'are' : 'is'} left out (the files are still there)${times.length ? '' : '; the present run has written none yet'}` }]
+      : []
+    if (times.length || n) {
+      const s = foamSeries(times)
+      return { ...s, kind: times.length ? 'foam' : 'none', warnings: [...note, ...s.warnings], fingerprint: [...s.fingerprint, ...leftOut.map((d) => `-${d.name}`)] }
+    }
   }
   if (root.vtk.length) return vtuSeries(root)
   return { kind: 'none', times: [], fields: [], warnings: [], fingerprint: [] }

@@ -6,7 +6,8 @@
 import type { Locale } from './i18n'
 import type { TankCheck } from './tankApi'
 import { TANK_MAX_LOAD, tankMapRowTime } from './tankSpeed'
-import { TANK_MOVES, tankCost, tankExtent, tankLevelAt, tankNeedsFast, type TankForm, type TankHarmonic, type TankMove } from './tank'
+import { TANK_SEA_PEAKS, tankSeaSaid, type TankSeaSaid } from './tankSea'
+import { TANK_MOVES, tankCost, tankExtent, tankLevelAt, tankNeedsFast, tankPeriods, type TankForm, type TankHarmonic, type TankMove } from './tank'
 
 export const TANK_MAP_BINARY = 'ofgpu-ultrafast-map'
 /** Its most combinations: ultrafast-mode/src/map.rs MOST_ROWS. */
@@ -24,15 +25,29 @@ export interface TankMapRange {
   exact?: number[]
 }
 
+/** The values of a sea that the program varies, as it names them. */
+const SEA = 'vof.motion.spectrum.'
+export const TANK_MAP_SEED = `${SEA}seed`
+type SeaWay = 'Hs' | 'Tp' | 'heading' | 'seed'
+const seaWay = (name: string): SeaWay | null => (['Hs', 'Tp', 'heading', 'seed'] as const).find((k) => name === SEA + k) ?? null
+const known = (name: string): boolean => name === 'fill' || seaWay(name) !== null || /^(surge|sway|heave|roll|pitch|yaw)\.(period|amplitude)$/.test(name)
+
 export const tankMapUnit = (name: string): '%' | 's' | 'deg' | 'm' | '' =>
-  name === 'fill' ? '%' : name.endsWith('.period') ? 's' : /^(roll|pitch|yaw)\.amplitude$/.test(name) ? 'deg' : name.endsWith('.amplitude') ? 'm' : ''
+  seaWay(name) !== null ? ({ Hs: 'm', Tp: 's', heading: 'deg', seed: '' } as const)[seaWay(name)!] : name === 'fill' ? '%' : name.endsWith('.period') ? 's' : /^(roll|pitch|yaw)\.amplitude$/.test(name) ? 'deg' : name.endsWith('.amplitude') ? 'm' : ''
 
 /** What of this tank the page can vary, each with a range to start from. */
 export function tankMapWays(f: TankForm): TankMapRange[] {
   const out: TankMapRange[] = f.level === null ? [] : [{ name: 'fill', from: 20, to: 90, count: 8 }]
   const short = (v: number) => Number(v.toPrecision(2))
+  const sea = f.motion?.sea
+  if (sea) {
+    out.push({ name: `${SEA}Hs`, from: short(sea.Hs / 2), to: short(sea.Hs * 1.5), count: 5 }, { name: `${SEA}Tp`, from: short(sea.Tp * 0.7), to: short(sea.Tp * 1.3), count: 5 })
+    out.push({ name: `${SEA}heading`, from: 90, to: 180, count: 3 })
+    // The program varies the numbers a case states, and a seed may be left out.
+    if (sea.seed !== null) out.push({ name: TANK_MAP_SEED, from: 1, to: 5, count: 5 })
+  }
   // The program varies a move that has one harmonic, and none of a table.
-  if (f.motion && !f.motion.table)
+  if (f.motion && !f.motion.table && !sea)
     for (const m of TANK_MOVES) {
       const [h, more] = f.motion.moves[m]
       if (!h || more) continue
@@ -51,6 +66,7 @@ export function tankMapValues(r: TankMapRange, f: TankForm): number[] {
   const step = r.name === 'fill' ? fillStep(f) : null
   const raw = r.exact ?? Array.from({ length: n }, (_, i) => (n === 1 ? r.from : r.from + ((r.to - r.from) * i) / (n - 1)))
   const own = raw.map((v) => {
+    if (r.name === TANK_MAP_SEED) return Math.round(v)
     if (r.name !== 'fill') return Number(v.toPrecision(5))
     return Number((step ? Math.round(v / 100 / step) * step : v / 100).toPrecision(step ? 9 : 5))
   })
@@ -70,7 +86,8 @@ export function tankMapFault(ranges: readonly TankMapRange[], f: TankForm): { ko
     const [lo, hi] = [Math.min(...v), Math.max(...v)]
     const [ko, en] = (['ko', 'en'] as const).map((l) => tankMapName(r.name, l))
     if (r.name === 'fill' && !(lo > 0 && hi < 1)) return { ko: `${ko}: 0 %와 100 % 사이여야 합니다.`, en: `${en}: it has to be between 0 % and 100 %.` }
-    if (r.name !== 'fill' && !(lo > 0)) return { ko: `${ko}: 0보다 커야 합니다.`, en: `${en}: it has to be above zero.` }
+    if (r.name === TANK_MAP_SEED && lo < 0) return { ko: `${ko}: 0 이상의 정수여야 합니다.`, en: `${en}: a whole number, 0 or more.` }
+    if (r.name !== 'fill' && r.name !== TANK_MAP_SEED && seaWay(r.name) !== 'heading' && !(lo > 0)) return { ko: `${ko}: 0보다 커야 합니다.`, en: `${en}: it has to be above zero.` }
   }
   const n = tankMapRuns(ranges, f)
   return n > TANK_MAP_MOST ? { ko: `조합이 ${n}개입니다. ${TANK_MAP_MOST}개까지 한 번에 풀 수 있습니다.`, en: `${n} combinations; one map takes ${TANK_MAP_MOST} at most.` } : null
@@ -122,7 +139,7 @@ export function tankMapAxis(word: string): { name: string; values: number[] } | 
 export function tankMapRanges(over: readonly string[], f: TankForm): TankMapRange[] | null {
   const out = over.map((word): TankMapRange | null => {
     const axis = tankMapAxis(word)
-    if (!axis?.values.length || !tankMapUnit(axis.name)) return null
+    if (!axis?.values.length || !known(axis.name)) return null
     const by = axis.name === 'fill' ? 100 : 1
     const [from, to] = [axis.values[0], axis.values.at(-1)!].map((v) => Number((v * by).toPrecision(6)))
     const even = { name: axis.name, from, to, count: axis.values.length }
@@ -130,6 +147,44 @@ export function tankMapRanges(over: readonly string[], f: TankForm): TankMapRang
     return same ? even : { ...even, exact: axis.values.map((v) => v * by) }
   })
   return out.every((r) => r !== null) && out.every((r, i) => tankMapOver([r!], f)[0] === `${r!.name}=${tankMapAxis(over[i])!.values.join(',')}`) ? (out as TankMapRange[]) : null
+}
+
+/** ultrafast-mode/src/map.rs PERIODS: with fewer of the liquid's own swings a row is not to be trusted. */
+export const TANK_MAP_PERIODS = 5
+/** The longest own period, s, as the program will find it; null where only a run would tell: it counts the plates, and `tankPeriods` does not. */
+const longest = (f: TankForm): number | null => {
+  const own = f.baffles.length ? null : tankPeriods(f)
+  return own ? Math.max(own.along ?? 0, own.across ?? 0) || null : null
+}
+export interface TankMapShort {
+  /** How many of the fills (or of the waves' periods) run for too short a time, and of how many. */
+  n: number
+  of: number
+  /** An end time that would do for all of them, s. */
+  end: number
+}
+/** Upwards to two digits: 13.1 -> 14. */
+const roundUp = (v: number): number => {
+  const step = 10 ** (Math.floor(Math.log10(v)) - 1)
+  return Number((Math.ceil(v / step - 1e-9) * step).toPrecision(2))
+}
+function tooShort(ends: Array<number | null>, end: number, clear = 1): TankMapShort | null {
+  const need = ends.filter((v) => v !== null)
+  const n = need.filter((v) => end < v * (1 - 1e-9)).length
+  return n ? { n, of: ends.length, end: roundUp(clear * Math.max(...need)) } : null
+}
+/** The fills whose runs end before five of the liquid's own periods: none of those rows will be trusted. Null when there is none, or none that can be told. */
+export function tankMapShort(ranges: readonly TankMapRange[], f: TankForm): TankMapShort | null {
+  const fill = ranges.find((r) => r.name === 'fill')
+  const tanks = fill ? tankMapValues(fill, f).map((v) => tankOfMapRow(f, ['fill'], [v])!) : [f]
+  // A round tank's period is good to 1.5 % (tank.test.ts): the time that would do keeps clear of that.
+  return tooShort(tanks.map((g) => { const T = longest(g); return T === null ? null : TANK_MAP_PERIODS * T }), f.endTime, f.shape === 'box' ? 1 : 1.02)
+}
+/** The same for a sea: under a hundred peak periods the largest values are not those of the sea. */
+export function tankMapShortSea(ranges: readonly TankMapRange[], f: TankForm): TankMapShort | null {
+  if (!f.motion?.sea) return null
+  const way = ranges.find((r) => r.name === `${SEA}Tp`)
+  return tooShort((way ? tankMapValues(way, f) : [f.motion.sea.Tp]).map((T) => TANK_SEA_PEAKS * T), f.endTime)
 }
 
 /** Seconds for a map and its checks: nothing else on the card, a card full of other work, and as busy as it is now. */
@@ -276,6 +331,12 @@ export function tankOfMapRow(f: TankForm, axes: readonly string[], values: reado
       g = { ...g, level: f.shape === 'box' ? Number((value * tankExtent(f)[2]).toPrecision(9)) : tankLevelAt(f, value) }
       continue
     }
+    const k = seaWay(name)
+    if (k) {
+      if (!g.motion?.sea) return null
+      g = { ...g, motion: { ...g.motion, sea: { ...g.motion.sea, [k]: value } } }
+      continue
+    }
     const [m, what] = name.split('.') as [TankMove, keyof TankHarmonic]
     const h = g.motion?.moves[m]
     if (!h || h.length !== 1 || (what !== 'period' && what !== 'amplitude')) return null
@@ -286,7 +347,7 @@ export function tankOfMapRow(f: TankForm, axes: readonly string[], values: reado
 
 /** What the new file adds to the case's name: "fill0.5_rollPeriod8". */
 export const tankMapLabel = (axes: readonly string[], values: readonly number[]): string =>
-  axes.map((n, i) => `${n.replace(/\.(\w)/, (_, c: string) => c.toUpperCase())}${Number(values[i].toPrecision(6))}`).join('_').replace(/[^\w.-]/g, '')
+  axes.map((n, i) => `${(seaWay(n) ?? n).replace(/\.(\w)/, (_, c: string) => c.toUpperCase())}${Number(values[i].toPrecision(6))}`).join('_').replace(/[^\w.-]/g, '')
 
 // ---------------------------------------------------------------------------
 // Words
@@ -296,6 +357,8 @@ const MOVES: Record<TankMove, [string, string]> = { surge: ['앞뒤 이동', 'su
 
 export function tankMapName(name: string, locale: Locale): string {
   const ko = locale === 'ko'
+  const sea = seaWay(name)
+  if (sea) return { Hs: ['유의 파고', 'Significant wave height'], Tp: ['파도의 피크 주기', 'Peak period of the waves'], heading: ['파도가 가는 방향', 'Where the waves go to'], seed: ['씨앗(파도의 우연)', 'Seed (the chance in the waves)'] }[sea][ko ? 0 : 1]
   if (name === 'fill') return ko ? '얼마나 찼나(부피)' : 'How full (by volume)'
   const [m, what] = name.split('.')
   const words = Object.hasOwn(MOVES, m) ? MOVES[m as TankMove] : null
@@ -307,6 +370,45 @@ export function tankMapValue(name: string, v: number): string {
   const unit = tankMapUnit(name)
   const shown = String(Number((name === 'fill' ? 100 * v : v).toPrecision(4)))
   return unit === '' ? shown : unit === 'deg' ? `${shown}°` : `${shown} ${unit}`
+}
+
+/** The liquid's own period of a row each way it can swing, for a box, where the formula gives the program's own number too; null where only the program's is to be had. */
+export function tankMapPeriods(f: TankForm | null, natural: number): { along: number | null; across: number | null } | null {
+  if (!f || f.shape !== 'box' || f.baffles.length) return null
+  const own = tankPeriods(f)
+  // Another tank than the one that was run (its file was changed), or another gravity: then its number stands alone.
+  return Math.abs(Math.max(own.along ?? 0, own.across ?? 0) / natural - 1) < 1e-3 ? own : null
+}
+
+/** One sea state with one seed after another. */
+export interface TankMapSpread {
+  /** The other axes' values, in the order of `names`. */
+  values: number[]
+  n: number
+  mean: number
+  /** Over n - 1, as map.md; null with one run. */
+  deviation: number | null
+  least: number
+  most: number
+}
+/** Mean and spread over the seeds of a figure, as map.md tells it; null for a map of one seed. */
+export function tankMapSpread(t: TankMapTable, figure: TankMapFigure): { names: string[]; rows: TankMapSpread[] } | null {
+  const at = t.axes.indexOf(TANK_MAP_SEED)
+  if (at < 0 || new Set(t.rows.map((r) => r.values[at])).size < 2) return null
+  const others = (v: readonly number[]) => v.filter((_, i) => i !== at)
+  const groups = new Map<string, { values: number[]; v: number[] }>()
+  for (const r of t.rows) {
+    const values = others(r.values)
+    const g = groups.get(values.join()) ?? { values, v: [] }
+    groups.set(values.join(), g)
+    const v = r.figures[figure]
+    if (v !== undefined) g.v.push(v)
+  }
+  const rows = [...groups.values()].filter((g) => g.v.length).map(({ values, v }) => {
+    const mean = v.reduce((s, x) => s + x, 0) / v.length
+    return { values, n: v.length, mean, deviation: v.length < 2 ? null : Math.sqrt(v.reduce((s, x) => s + (x - mean) ** 2, 0) / (v.length - 1)), least: Math.min(...v), most: Math.max(...v) }
+  })
+  return rows.length ? { names: t.axes.filter((_, i) => i !== at), rows } : null
 }
 
 const FIGURE_WORDS: Record<TankMapFigure, [string, string, string]> = {
@@ -382,11 +484,13 @@ export interface TankMapCheck extends TankCheck {
   runs: number
   /** Those that cannot be run. */
   bad: number
+  /** What the first of them says of the ship in its sea. */
+  sea: TankSeaSaid | null
 }
 /** What `map -check` printed: how many can be run, and the lines that say why the others cannot. */
 export function tankMapCheck(check: TankCheck): TankMapCheck {
   const said = check.lines.map((l) => /^(\d+) of (\d+) can be run$/.exec(l)).find((m) => m !== null)
   const [good, runs] = said ? [Number(said[1]), Number(said[2])] : [0, 0]
   const reasons = check.lines.filter((l) => /^ {2}\S+=\S+: /.test(l)).map((l) => l.trim())
-  return { ...check, ok: said ? good === runs : check.ok, lines: said ? reasons : check.lines, runs, bad: runs - good }
+  return { ...check, ok: said ? good === runs : check.ok, lines: said ? reasons : check.lines, runs, bad: runs - good, sea: tankSeaSaid(check.lines) }
 }

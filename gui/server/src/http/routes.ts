@@ -20,6 +20,7 @@ import { geometryStlBoolean } from '../tools/geometryBoolean.js'
 import { readBoundaryTable, setPatchAt } from '../tools/guiBoundary.js'
 import { validateCaseBuffer } from '../tools/guiCase.js'
 import { readTank, saveTank, tankFluidReply, tankResults } from '../tools/tank.js'
+import { tankSea } from '../tools/tankSea.js'
 import { checkTankMap, openMapRow, tankMap } from '../tools/tankMap.js'
 import type { ToolContext, ToolResult } from '../tools/context.js'
 import type { CaseSchema } from '../registry/schema.js'
@@ -117,6 +118,7 @@ function engineFailureStatus(code: string): number {
 
 const TankSaveSchema = z.object({ path: z.string(), form: TankFormSchema, baseHash: z.string().nullable(), create: z.boolean() })
 
+const TankSeaSchema = z.object({ path: z.string(), form: TankFormSchema })
 const TankMapCheckSchema = z.object({ path: z.string(), over: z.array(z.string().min(3)).min(1).max(20) })
 const TankMapCaseSchema = z.object({ path: z.string(), axes: z.array(z.string()).min(1).max(20), values: z.array(z.number()).max(20) })
 
@@ -274,6 +276,12 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): Router {
     const p = query.get('path')
     if (!p) throw new HttpError(400, 'path is required')
     const r = await tankResults(p, httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  // A sea as the form has it now: the ship's files to choose from, and the program's own words on this ship in it.
+  router.post('/api/tank/sea', async (rc) => {
+    const r = await tankSea(await rc.json(TankSeaSchema), httpToolContext(deps, root))
     if (!r.ok) throw toolHttpError(r)
     return r.data
   })

@@ -399,7 +399,9 @@ export class ViewerController {
       await this.refreshColoring()
       this.prefetchNeighbours()
       this.applyCamera({ preset: 'fit', position: null, target: null, projection: null })
-      this.notes = fallbackNote ? [fallbackNote] : ds.manifest.warnings
+      // With nothing to show at all the result's own words are the reason, and "not there" says no more.
+      const own = ds.manifest.warnings
+      this.notes = fallbackNote && !(own.length && !ds.manifest.fields.length) ? [...own, fallbackNote] : own
       this.message = noteText(this.notes, 'en')
     } finally {
       this.setLoading(false, null)

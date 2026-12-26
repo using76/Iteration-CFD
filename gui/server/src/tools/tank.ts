@@ -11,7 +11,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import {
   barOf, tankHitTime, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankColumnPlaces, tankExtent, tankForceBalance, tankPeriods, tankPlaceHasHeight, tankPointOn, tankWallPlaces, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
-  paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, WALL_U_START, withBoilingDefault, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankHistory, type TankHitRule, type TankImpact, type TankWallPlace, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
+  paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, withTankSea, WALL_U_START, withBoilingDefault, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankHistory, type TankHitRule, type TankImpact, type TankWallPlace, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
   TANK_MG, tankTakesMg, withTankPreconditioner, withTankPressure,
 } from '@cfd/shared'
 import { applyEdits, modify } from 'jsonc-parser'
@@ -25,6 +25,7 @@ import { writeWorkspaceFile } from '../workspace/fs.js'
 import { broadcastProblems, compactArrays, validateCaseText } from './case.js'
 import { errorMessage, fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
 import { resolveTool } from './paths.js'
+import { chosenShip } from './tankSea.js'
 import { caseFluid, tankFluidAt, tankFluidRanges, withFluidLine } from './tankFluid.js'
 
 const FORMATTING = { insertSpaces: true, tabSize: 2, eol: '\n' }
@@ -111,8 +112,10 @@ export async function saveTank(input: TankSave, ctx: ToolContext): Promise<ToolR
   const { rel, abs, exists } = r.path
   if (!/\.jsonc$/i.test(rel) || /\.(cht|dc)\.jsonc$/i.test(rel)) return fail('INVALID', 'a tank is saved as a .jsonc file')
   if (input.create && exists) return fail('EXISTS', `${rel} exists already`)
+  const ship = await chosenShip(path.dirname(abs), input.form.motion?.sea?.rao ?? null)
   const wrong = tankNotes(input.form).filter((n) => n.level === 'error')
   if (wrong.length) return fail('INVALID', wrong.map((n) => n.en).join(' '))
+  if (ship?.fault) return fail('INVALID', `${ctx.settings.locale === 'ko' ? '배의 응답 파일' : "The ship's response"} ${ship.name}: ${tankWords(ship.fault, ctx.settings.locale)}`)
 
   let before = ''
   let after: string
@@ -319,6 +322,16 @@ const SetSchema = z.object({
   boiling: z.boolean().nullable().describe('Liquid boils at walls that are hot enough (ofgpu-ultrafast alone; needs the fluid by name and a wall that passes heat). null: switched on by itself when this call makes the wall hot enough for it, and the reply says so; else left as it is. The heat may be wrong by a factor of two or three: tell the user'),
   bulkSuperheat_K: n.describe('With boiling: the run does not start with liquid further above its boiling point than this; 0 = the usual 2'),
   motion: z.array(z.object({ move: z.enum(['surge', 'sway', 'heave', 'roll', 'pitch', 'yaw']), amplitude: z.number().describe('To either side; m, or degrees for roll, pitch, yaw'), period_s: z.number(), phase_deg: z.number() })).nullable().describe('All the motion (replaces what is there); [] = the tank stands still'),
+  sea: z
+    .object({
+      Hs_m: z.number().describe('Significant wave height'),
+      Tp_s: z.number().describe('Peak period'),
+      heading_deg: z.number().describe('Where the waves go to, from the bow towards port: 180 = from ahead, 90 = from starboard, 0 = from astern'),
+      rao: z.string().describe("The file with this ship's response, from the case's folder. Ask the user for it: never write one, and never take an example's numbers for a ship"),
+      seed: z.number().int().nullable().describe('A whole number that draws the phases; null = 1'),
+    })
+    .nullable()
+    .describe('A sea that moves the ship, in place of `motion` (ofgpu-ultrafast alone; ofgpu-ultrafast-verify hands ofgpu-vof the motion). pivotHeight_m is then the height of the point the response speaks of, usually the centre of gravity. State an end time of 100 peak periods or more, or the largest values are not those of the sea'),
   ramp_s: n.describe('The motion grows from rest over this time; one period is usual'),
   pivotHeight_m: n.describe("Height of the turning point above the tank's floor; below it is negative"),
   loads: z.boolean().nullable().describe('The force and the moment of the liquid and gas on the tank, each wall and each plate, at every step (tankLoads.csv; ofgpu-ultrafast alone; costs nothing that shows). A new tank has it'),
@@ -395,9 +408,10 @@ export function changeTank(form: TankForm, c: Partial<z.infer<typeof SetSchema>>
   if (c.motion) {
     const moves: NonNullable<TankForm['motion']>['moves'] = { surge: [], sway: [], heave: [], roll: [], pitch: [], yaw: [] }
     for (const m of c.motion) moves[m.move].push({ amplitude: m.amplitude, period: m.period_s, phase: m.phase_deg })
-    f = { ...f, motion: c.motion.length ? { pivot: f.motion?.pivot ?? [0, 0, 0], ramp: f.motion?.table ? 0 : (f.motion?.ramp ?? 0), table: null, moves } : null }
+    f = { ...f, motion: c.motion.length ? { pivot: f.motion?.pivot ?? [0, 0, 0], ramp: f.motion?.table ? 0 : (f.motion?.ramp ?? 0), table: null, sea: null, moves } : null }
   }
-  if (f.motion && c.ramp_s != null) f = { ...f, motion: { ...f.motion!, ramp: c.ramp_s } }
+  if (c.sea) f = { ...f, motion: withTankSea(f, { Hs: c.sea.Hs_m, Tp: c.sea.Tp_s, heading: c.sea.heading_deg, rao: c.sea.rao, seed: c.sea.seed }) }
+  if (f.motion && c.ramp_s != null) f = { ...f, motion: f.motion.sea ? { ...f.motion, sea: { ...f.motion.sea, ramp: c.ramp_s } } : { ...f.motion, ramp: c.ramp_s } }
   if (f.motion && c.pivotHeight_m != null) f = { ...f, motion: { ...f.motion!, pivot: [f.motion!.pivot[0], f.motion!.pivot[1], c.pivotHeight_m] } }
   if (c.loads != null && c.loads !== (f.loads !== null)) f = { ...f, loads: c.loads ? { about: null, patches: null } : null }
   if (f.loads && c.momentsAbout_m) f = { ...f, loads: { ...f.loads, about: c.momentsAbout_m } }
@@ -419,7 +433,7 @@ const NO_BOILING = {
 export const tankSet: ToolDef<typeof SetSchema> = {
   name: 'tank_set',
   description:
-    'Make a sloshing tank or change one, in plain terms instead of JSON: fluid by name and absolute pressure (nitrogen, para- or normal hydrogen, carbon dioxide, methane, oxygen; or water), shape and size, percent full, motion (roll, pitch, sway, surge, heave by amplitude and period), evaporation, a closed tank whose pressure rises, with a vent, buoyancy, walls (insulated, held at a temperature, a stated flux, or heat from outside through insulation, with a heat of their own), boiling at them, the force on the tank and pressure points on its walls, cell size, end time. null leaves a thing as it is (a new tank starts as 2 x 1 x 1 m, half full of liquid nitrogen, rolling 3 degrees every 2 s, evaporation on). The file keeps its comments and unknown keys, is checked by the schema and by ofgpu-ultrafast -check, and the answer has the form as written with its notes: pass the warnings on. Then run it: run_start ofgpu-ultrafast (fast, seconds), ofgpu-vof (accurate, minutes to hours; not for round tanks, baffles, a closed tank, buoyancy, boiling or walls with an outside, a heat or a layer of their own) or ofgpu-ultrafast-verify with -with ofgpu-vof (-fine for those: a check of the cells, not a second opinion).',
+    'Make a sloshing tank or change one, in plain terms instead of JSON: fluid by name and absolute pressure (nitrogen, para- or normal hydrogen, carbon dioxide, methane, oxygen; or water), shape and size, percent full, motion (roll, pitch, sway, surge, heave by amplitude and period; or a sea by wave height, period and heading with the file of what the ship answers, which the user has to give), evaporation, a closed tank whose pressure rises, with a vent, buoyancy, walls (insulated, held at a temperature, a stated flux, or heat from outside through insulation, with a heat of their own), boiling at them, the force on the tank and pressure points on its walls, cell size, end time. null leaves a thing as it is (a new tank starts as 2 x 1 x 1 m, half full of liquid nitrogen, rolling 3 degrees every 2 s, evaporation on). The file keeps its comments and unknown keys, is checked by the schema and by ofgpu-ultrafast -check, and the answer has the form as written with its notes: pass the warnings on. Then run it: run_start ofgpu-ultrafast (fast, seconds), ofgpu-vof (accurate, minutes to hours; not for round tanks, baffles, a closed tank, buoyancy, boiling or walls with an outside, a heat or a layer of their own) or ofgpu-ultrafast-verify with -with ofgpu-vof (-fine for those: a check of the cells, not a second opinion).',
   schema: SetSchema,
   async run(input, ctx) {
     let form = newTankForm()
@@ -454,6 +468,7 @@ export const tankSet: ToolDef<typeof SetSchema> = {
     if (input.writeNumbers && (next.closed || next.buoyancy) && next.fluid) return fail('INVALID', 'a closed tank or buoyancy takes its fluid by name: the table at every pressure, and how the liquid expands, are in ofgpu-ultrafast alone, which is also the only program that runs it')
     if (input.pressureSolver && !next.pressureSolver) return fail('INVALID', "the file solves p_rgh by an entry of its own kind (another solver than PCG, or one entry for several fields): change numerics.solvers with case_edit")
     if (input.pressureSolver === TANK_MG && !tankTakesMg(next)) return fail('INVALID', 'cartesianMG needs a mesh that is a full box of cells: a round tank, or one with plates, takes DIC')
+    if (input.sea && input.motion?.length) return fail('INVALID', 'state sea or motion, not both: the program takes one kind of motion')
     if (input.vent_bar && !next.closed) return fail('INVALID', 'vent_bar is the vent of a closed tank: state closed true with it')
     if (input.momentsAbout_m && !next.loads) return fail('INVALID', 'momentsAbout_m belongs to loads: state loads true with it')
     const lost = input.pressurePoints?.find((p) => !placeOf(next, p))
