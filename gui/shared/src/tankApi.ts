@@ -9,6 +9,7 @@ import type { TankLoads, TankPressures } from './tankLoads'
 import type { TankMade } from './tankProgram'
 import type { TankBegun } from './tankExamples'
 import type { TankStill } from './tankStill'
+import type { TankMixed, TankWays } from './tankMixing'
 import type { TankFluidRange, TankSaturated, TankWords } from './tankFluid'
 
 /** The program's own `-check` of the saved file; `ran` false says why there was none. */
@@ -76,6 +77,8 @@ export interface TankResult {
   nearBreaking: boolean
   /** A shut tank whose surface was whole for most of the time: its pressure needs TANK_GENTLE_PRESSURE beside it. */
   gentle: boolean
+  /** What waves that do not break mixed into the layer; null for a run without that law, or by a program too old to know it. */
+  mixing: TankMixed | null
   /** Liquid at the start by the table's volume and the case's density, kg; null when the case states none. */
   liquidMass: number | null
   /** The liquid lost as a rate a day, with the words that must stand beside it; null when none was, or it cannot be said. */
@@ -100,6 +103,8 @@ export interface TankVerify {
   made: TankMade
   /** The two runs that were compared. */
   runs: TankResult[]
+  /** The evaporated mass was left out because the fast run had vof.phaseChange.mixing: TANK_MIXING_WITHHELD says so. */
+  mixingWithheld: boolean
 }
 
 /** A baffle in the case's own coordinates. */
@@ -126,4 +131,6 @@ export interface TankResultsReply {
   verify: TankVerify | null
   /** The fast run beside the same tank standing still; null where that is no question: no motion, no evaporation, no fast run. */
   still: TankStill | null
+  /** Its evaporation with vof.phaseChange.mixing and without; null as `still`, and where the program would not take the key. */
+  ways: TankWays | null
 }

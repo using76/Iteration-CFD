@@ -19,6 +19,7 @@ import { isNum, isObj, obj, type Json } from './tankJson'
 import { newTankPressure, readTankPressure, TANK_PRESSURE, tankPressureOffer, tankPressureRule, tankTakesMg, withTankPreconditioner } from './tankPressure'
 import { TANK_BREAKING, TANK_BUSY, TANK_FAST_SPEED, TANK_SPEED, tankFastTime, tankStepTime } from './tankSpeed'
 import { BULK_SUPERHEAT, tankBoilingBar, tankTooWarm } from './tankBoiling'
+import { tankMixingBar } from './tankMixing'
 import { isPointName, TANK_MAX_POINTS, tankMayShut, tankPointNear, tankPointOn, tankPointPlace, tankShutPlates } from './tankLoads'
 import { TANK_SEA_PEAKS, tankSeaFrom } from './tankSea'
 import { speedsLike, type RunSpeed } from './runSpeeds'
@@ -102,6 +103,7 @@ export const TankFormSchema = z.object({
       renewal: z.enum(['breaking', 'none']).nullable().describe('With layer age. null = not stated, and then "breaking" in both programs'),
       boiling: z.boolean().default(false).describe('Liquid boils at walls that are hot enough (vof.phaseChange.boiling "poolBoiling"; ofgpu-ultrafast alone). Needs the fluid by name and a wall that passes heat'),
       bulkSuperheat: z.number().positive().nullable().default(null).describe('With boiling: how far above boiling the liquid itself may be, K; null = the 2 of the program'),
+      mixing: z.boolean().default(false).describe('What waves that do not break mix into the thin warm layer is counted (vof.phaseChange.mixing "waves"; ofgpu-ultrafast alone). A law from small tanks; needs layer age and renewal not none'),
     })
     .nullable(),
   closed: z
@@ -285,7 +287,7 @@ export function withTankSaturated(f: TankForm, t: TankSaturated): TankForm {
 export function withTankEvaporation(f: TankForm, on: boolean): TankForm {
   if (!on) return { ...f, evaporation: null, closed: null, buoyancy: false, beta: null }
   const wall: TankWall = f.wall.kind === 'unstated' ? { kind: 'insulated' } : f.wall
-  const start = (T: number, latentHeat: number): TankForm['evaporation'] => ({ boilingT: T, latentHeat, liquidT: kelvin(T + 1), gasT: kelvin(T), layer: 'age', layerAge: 0, renewal: null, boiling: false, bulkSuperheat: null })
+  const start = (T: number, latentHeat: number): TankForm['evaporation'] => ({ boilingT: T, latentHeat, liquidT: kelvin(T + 1), gasT: kelvin(T), layer: 'age', layerAge: 0, renewal: null, boiling: false, bulkSuperheat: null, mixing: false })
   const t = f.fluid
   if (t) return { ...f, wall, liquid: { ...f.liquid, cp: f.liquid.cp ?? t.liquid.cp, kappa: f.liquid.kappa ?? t.liquid.kappa }, gas: { ...f.gas, cp: f.gas.cp ?? t.vapour.cp, kappa: f.gas.kappa ?? t.vapour.kappa }, evaporation: start(t.TSat, t.latentHeat) }
   const q = TANK_FLUIDS.find((x) => x.id === tankFluidOf({ ...f, evaporation: null }))
@@ -823,12 +825,14 @@ export function readTankForm(source: unknown, table: TankSaturated | null = null
     const q = vof.phaseChange
     if (q.model !== 'InterfaceHeat' || (q.kinetics !== undefined && q.kinetics !== null && q.kinetics !== 'none') || !isNum(q.TSat) || !isNum(q.latentHeat)) return no('evaporation', `the evaporation model ${String(q.model)}${q.kinetics ? ` with kinetics ${String(q.kinetics)}` : ''} is not the one the form sets (InterfaceHeat, the surface held at boiling)`)
     if (q.boiling !== undefined && q.boiling !== 'none' && q.boiling !== 'poolBoiling') return no('evaporation', `vof.phaseChange.boiling is ${JSON.stringify(q.boiling)}: the form knows "poolBoiling" and "none"`)
+    if (q.mixing !== undefined && q.mixing !== 'none' && q.mixing !== 'waves') return no('evaporation', `vof.phaseChange.mixing is ${JSON.stringify(q.mixing)}: the form knows "waves" and "none"`)
     if (!isNum(initial.T)) return no('evaporation', 'evaporation is on and initial.T is not stated')
     form.evaporation = {
       boilingT: q.TSat, latentHeat: q.latentHeat, gasT: initial.T, liquidT: start && isNum(regions[0].T) ? regions[0].T : initial.T,
       layer: q.layer === 'age' ? 'age' : 'none', layerAge: isNum(q.initialAge) ? q.initialAge : 0,
       renewal: q.renewal === 'breaking' || q.renewal === 'none' ? q.renewal : null,
       boiling: q.boiling === 'poolBoiling', bulkSuperheat: q.boiling === 'poolBoiling' && isNum(q.bulkSuperheat) && q.bulkSuperheat > 0 ? q.bulkSuperheat : null,
+      mixing: q.mixing === 'waves',
     }
     const walls = t ? [t.T] : sides.filter((s, i) => s.kind === 'wall' && !(flat && i >= 4)).map((s) => s.T)
     const kinds = walls.map(readWall)
@@ -892,7 +896,7 @@ export function readTankForm(source: unknown, table: TankSaturated | null = null
   if (table && (named || !tankOwnNumbers({ ...form, fluid: { ...table, named } }).length)) form.fluid = { ...table, named }
   if (form.closed && form.fluid?.pressure === form.closed.pressure) form.closed.pressure = null
   // Without the key ofgpu-vof goes by the cells and ofgpu-ultrafast by the layer's age: the one that runs this tank counts.
-  if (form.evaporation && obj(vof.phaseChange).layer === undefined && tankAccurateBar(form)) form.evaporation.layer = 'age'
+  if (form.evaporation && obj(vof.phaseChange).layer === undefined && (tankAccurateBar(form) || form.evaporation.mixing)) form.evaporation.layer = 'age'
   return { ok: true, form, frame: { axes, flat } }
 }
 
@@ -1061,7 +1065,7 @@ function overlay(f: TankForm, json: Json | null, frame: TankFrame, topAsRead: Ta
       phases: [phase(f.liquid, 0), phase(f.gas, 1)],
       sigma: f.sigma,
       motion: motion ?? undefined,
-      phaseChange: heat ? { model: 'InterfaceHeat', TSat: heat.boilingT, latentHeat: heat.latentHeat, layer: heat.layer, initialAge: heat.layer === 'age' && heat.layerAge ? heat.layerAge : undefined, renewal: heat.layer === 'age' ? (heat.renewal ?? undefined) : undefined, boiling: heat.boiling ? 'poolBoiling' : undefined, bulkSuperheat: heat.boiling ? (heat.bulkSuperheat ?? undefined) : undefined } : undefined,
+      phaseChange: heat ? { model: 'InterfaceHeat', TSat: heat.boilingT, latentHeat: heat.latentHeat, layer: heat.layer, initialAge: heat.layer === 'age' && heat.layerAge ? heat.layerAge : undefined, renewal: heat.layer === 'age' ? (heat.renewal ?? undefined) : undefined, boiling: heat.boiling ? 'poolBoiling' : undefined, bulkSuperheat: heat.boiling ? (heat.bulkSuperheat ?? undefined) : undefined, mixing: heat.mixing ? 'waves' : undefined } : undefined,
       gasSpace: f.closed ? { pressure: named ? undefined : (tankGasStart(f) ?? undefined), vent: f.closed.vent === null ? undefined : { setPressure: f.closed.vent } } : undefined,
       buoyancy: f.buoyancy || undefined,
       tank,
@@ -1156,7 +1160,7 @@ export function tankEdits(json: unknown, form: TankForm, table: TankSaturated | 
     return obj(T).type === 'inletOutlet' ? [e] : []
   })
   // Read as "age" for a tank that the fast program alone runs; once both can run it the key has to say so.
-  if (out.length && f.evaporation?.layer === 'age' && read.form.evaporation?.layer === 'age' && obj(obj(source.vof).phaseChange).layer === undefined && !tankAccurateBar(f)) out.push({ path: ['vof', 'phaseChange', 'layer'], value: 'age' })
+  if (out.length && f.evaporation?.layer === 'age' && read.form.evaporation?.layer === 'age' && obj(obj(source.vof).phaseChange).layer === undefined && !tankAccurateBar(f) && !f.evaporation.mixing) out.push({ path: ['vof', 'phaseChange', 'layer'], value: 'age' })
   // A form that is saved with evaporation states the walls: without T one program insulates them and the other holds them.
   if (out.length && f.evaporation && f.wall.kind === 'unstated') return tankEdits(json, { ...form, wall: { kind: 'insulated' } }, table)
   return out
@@ -1269,6 +1273,10 @@ export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = []): TankNo
     if ([f.liquid, f.gas].some((p) => !p.cp || !p.kappa)) add('error', 'heatNumbers', '증발을 계산하려면 액체와 기체의 비열과 열전도도가 필요합니다.', 'Evaporation needs the specific heat and the conductivity of both fluids.')
     if (heat.layer === 'none') add('warning', 'layer', '표면 바로 아래의 얇은 온도층을 계산하지 않습니다. 칸이 그 층보다 크면 증발량이 크게 어긋납니다. 빠른 계산은 이 설정을 받지 않습니다.', "The thin warm layer under the surface is left to the cells; on cells wider than the layer the evaporation is far off. The fast program refuses this setting.")
     if (heat.liquidT <= heat.boilingT) add('info', 'cold', '액체가 끓는점보다 따뜻하지 않아 액체의 열로는 증발하지 않습니다.', "The liquid is not above its boiling point, so its own heat evaporates nothing.")
+    const mixes = heat.mixing ? tankMixingBar(f) : null
+    if (mixes === 'renewal') add('error', 'mixingRenewal', '"파도가 수면 아래를 섞음"은 부서지지 않는 수면의 식이라, 수면이 부서질 때 새 액체로 바뀌는 몫도 함께 넣어야 합니다. 둘 중 하나를 바꾸세요.', '"Waves mix the warm layer" is the law of a surface that does not break; new liquid where the surface breaks has to be counted beside it. Change one of the two.')
+    else if (mixes === 'layer') add('error', 'mixingLayer', '"파도가 수면 아래를 섞음"은 수면 아래 얇은 온도층을 지난 시간으로 셈할 때만 됩니다.', '"Waves mix the warm layer" needs the thin warm layer under the surface counted by its age.')
+    else if (heat.mixing) add('info', 'mixing', '부서지지 않는 파도가 수면 아래 온도층을 섞는 몫을 넣습니다. 작은 탱크에서 잰 아홉 개의 값으로 만든 식이라 배의 탱크에서는 확인되지 않았습니다. 결과 화면에서 이 몫을 뺀 계산도 함께 돌려 범위로 보세요. 정확한 계산에는 이 식이 없어, 파도가 층을 섞은 계산의 검증은 액체의 움직임만 견주고 증발량은 견주지 않습니다.', 'What waves that do not break mix into the warm layer under the surface is counted. The law is from nine measurements in small tanks and has not been tested in a ship\'s. Compute it without that too, on the results page, and read the two as a range. The accurate solver has no such law: where waves did mix the layer, the check compares the motion of the liquid and leaves the evaporated mass out.')
     if (tankTooWarm(f)) add('error', 'tooWarm', `액체가 끓는점보다 ${short(heat.liquidT - heat.boilingT)} K 뜨거워 저절로 끓습니다. 이 계산은 벽에서 끓는 것만 풀고, 액체가 끓는점보다 ${short(heat.bulkSuperheat ?? BULK_SUPERHEAT)} K 넘게 뜨거우면 시작하지 않습니다. 처음 액체 온도를 낮추세요.`, `The liquid is ${short(heat.liquidT - heat.boilingT)} K above boiling and would boil by itself. Boiling is solved at the walls alone, and with liquid more than ${short(heat.bulkSuperheat ?? BULK_SUPERHEAT)} K above boiling the run does not start. Lower the temperature of the liquid at the start.`)
     if (f.wall.kind === 'unstated') add('warning', 'wall', '벽의 온도 조건이 파일에 없습니다. 빠른 계산은 단열로, 정확한 계산은 처음 온도로 고정한 벽으로 풀어 서로 다른 문제가 됩니다. 고쳐서 저장하면 단열로 적습니다.', 'The file states nothing for the walls. The fast program insulates them and the accurate one holds them at their first temperature: two different problems. Saving a change writes them as insulated.')
   }
@@ -1380,6 +1388,9 @@ export const tankNeedsFast = (f: TankForm): boolean => tankAccurateBar(f) !== nu
 /** ofgpu-vof does not read a fluid's name: started on its own it needs the numbers; `verify` writes them out for it. */
 export const tankNamedBar = (f: TankForm): boolean => !OFGPU_VOF_READS_FLUID && f.fluid !== null && f.fluid.named && !f.closed && !f.buoyancy && !(f.evaporation && (f.evaporation.boiling || isWallFastOnly(f.wall)))
 
+/** ofgpu-vof does not read vof.phaseChange.mixing either; `verify` takes it out and leaves the evaporated mass unjudged. */
+export const tankMixesBar = (f: TankForm): boolean => f.evaporation?.mixing === true && !tankAccurateBar(f)
+
 /** Why ofgpu-vof refuses this tank: it holds the gas's pressure, has no buoyancy inside a phase, knows no wall with a history or boiling, reads no vof.tank, and evaporates only where a side lets the vapour out. */
 export function tankAccurateBar(f: TankForm): 'closed' | 'buoyancy' | 'walls' | 'shape' | 'sealed' | null {
   if (f.closed) return 'closed'
@@ -1403,7 +1414,7 @@ export function tankSummary(f: TankForm, speeds: readonly RunSpeed[] = []): Reco
     ownPeriod_s: { along: own.along && Number(own.along.toPrecision(4)), across: own.across && Number(own.across.toPrecision(4)) },
     estimatedWallTime_s: { fast: { ...told(cost.fast), ifTheSurfaceBreaks: `up to ${TANK_BREAKING} times as long; it cannot be known before the run` }, accurate: tankNeedsFast(f) ? null : told(cost.accurate), pressureSolver: f.pressureSolver?.preconditioner ?? null, note: 'rough estimates; where they are not said to be of this computer, from speeds measured on an RTX 5070 Ti; accurate: the two ends of a range, say both' },
     fluid: tankFluidOf(f) ?? 'custom', ...(f.fluid && tankFluidOf(f) === f.fluid.name ? { pressure_bar: barOf(f.fluid.pressure), boilingT_K: f.fluid.TSat, fluidByNameInCase: f.fluid.named, numbersNotOfTheTable: tankOwnNumbers(f) } : {}),
-    gasPressure: f.closed ? { closed: true, start_bar: tankGasStart(f) && barOf(tankGasStart(f)!), vent_bar: f.closed.vent && barOf(f.closed.vent) } : 'held', buoyancy: f.buoyancy, wallBoiling: f.evaporation?.boiling ? { computed: true, liquidMayBeAboveBoiling_K: f.evaporation.bulkSuperheat ?? BULK_SUPERHEAT } : { computed: false, cannotBecause: tankBoilingBar(f) }, onlyFastSolver: tankAccurateBar(f), ...(f.motion?.sea ? { sea: { lengthInPeakPeriods: Number((f.endTime / f.motion.sea.Tp).toPrecision(3)), wavesCome: tankSeaFrom(f.motion.sea.heading, 'en'), accurateAlone: 'no: only ofgpu-ultrafast-verify hands ofgpu-vof this motion, as a table' } } : {}),
+    gasPressure: f.closed ? { closed: true, start_bar: tankGasStart(f) && barOf(tankGasStart(f)!), vent_bar: f.closed.vent && barOf(f.closed.vent) } : 'held', buoyancy: f.buoyancy, wallBoiling: f.evaporation?.boiling ? { computed: true, liquidMayBeAboveBoiling_K: f.evaporation.bulkSuperheat ?? BULK_SUPERHEAT } : { computed: false, cannotBecause: tankBoilingBar(f) }, waveMixing: f.evaporation?.mixing ? { computed: true, onlyFastSolver: true } : { computed: false, cannotBecause: tankMixingBar(f) }, onlyFastSolver: tankAccurateBar(f), ...(f.motion?.sea ? { sea: { lengthInPeakPeriods: Number((f.endTime / f.motion.sea.Tp).toPrecision(3)), wavesCome: tankSeaFrom(f.motion.sea.heading, 'en'), accurateAlone: 'no: only ofgpu-ultrafast-verify hands ofgpu-vof this motion, as a table' } } : {}),
     loads: f.loads ? { computed: true, momentsAbout_m: f.loads.about ?? f.motion?.pivot ?? [0, 0, tidy(tankExtent(f)[2] / 2)] } : { computed: false }, pressurePoints: f.points,
   }
 }

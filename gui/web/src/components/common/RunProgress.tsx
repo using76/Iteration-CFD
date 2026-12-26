@@ -4,7 +4,7 @@
 import { runExpectedWords, runProgress, TANK_MAP_BINARY, tankTime, type Locale, type RunExpected, type RunInfo } from '@cfd/shared'
 import { useLocale, useNow, useT, type Translate } from '../../app/hooks'
 
-/** "42 % · 약 3분 남음 (이 계산의 속도로 잼) · 2분 지남"; without a known end the time gone alone. */
+/** "42 % · 약 3분 남음 (이 계산의 속도로 잼) · 2분 지남", with the part it is in before it; without a known end the time gone alone. */
 export function progressText(run: RunInfo, now: number, t: Translate, locale: Locale): string {
   if (run.status === 'queued') return t('pace.waiting')
   const p = runProgress(run, now)
@@ -12,13 +12,13 @@ export function progressText(run: RunInfo, now: number, t: Translate, locale: Lo
   const gone = t('tank.elapsed', { time: time(runGoneMs(run, now) / 1000) })
   if (!p) return gone
   const left = {
-    told: () => t(p.atMost ? 'pace.most' : 'pace.left', { time: time(p.left!) }),
+    told: () => t(p.part !== null ? (p.atMost ? 'pace.mostPart' : 'pace.leftPart') : p.atMost ? 'pace.most' : 'pace.left', { time: time(p.left!) }),
     begun: () => t('pace.begun'),
     changing: () => t('pace.changing'),
     stands: () => t('pace.stands', { time: time(p.waited) }),
-    ending: () => t('pace.ending'),
+    ending: () => t(p.part !== null ? 'pace.partDone' : 'pace.ending'),
   }[p.state]()
-  return `${Math.floor(100 * p.share)} % · ${left} · ${gone}`
+  return `${run.part ? `${run.part}: ` : ''}${Math.floor(100 * p.share)} % · ${left} · ${gone}`
 }
 
 /** From the start of its process; of a run that waits, or of an older version, from when it was asked for. */
@@ -58,5 +58,5 @@ export function RunTook({ run }: { run: RunInfo }) {
   const t = useT()
   const locale = useLocale()
   if (run.status !== 'done' || !run.endedAt) return null
-  return <p className="tank-hint run-took" data-testid="run-took">{t(run.iter > 0 && run.binary !== TANK_MAP_BINARY ? 'pace.took' : 'pace.tookBare', { program: run.binary, time: tankTime(runGoneMs(run, 0) / 1000, locale), n: run.iter.toLocaleString('en-US') })}</p>
+  return <p className="tank-hint run-took" data-testid="run-took">{t(run.iter > 0 && !run.part && run.binary !== TANK_MAP_BINARY ? 'pace.took' : 'pace.tookBare', { program: run.binary, time: tankTime(runGoneMs(run, 0) / 1000, locale), n: run.iter.toLocaleString('en-US') })}</p>
 }

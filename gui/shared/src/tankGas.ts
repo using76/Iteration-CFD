@@ -90,11 +90,18 @@ export function tankGasFaults(json: unknown, fluid: { name: string; pressure: nu
 // The pressure of a shut tank that is shaken
 // ---------------------------------------------------------------------------
 
-/** What two kinds of NASA's tests of a hydrogen tank say of the pressure (ultrafast-mode/THEORY.md 9.9; docs/17 C455). This is the one place of it: when the program lets a whole surface mix the layer under it, it goes. */
+/** What two kinds of NASA's tests of a hydrogen tank say of the pressure (ultrafast-mode/THEORY.md 9.9; docs/17 C455). This is the one place of it. Of a run without vof.phaseChange.mixing, or by a program too old to know it. */
 export const TANK_GENTLE_PRESSURE: TankWords = {
-  ko: '밀폐 탱크를 살살 흔들어 수면이 부서지지 않을 때는 압력이 실제보다 적게 떨어지게 계산되므로 예측으로 쓰지 마세요. NASA의 액체수소 시험(869번)에서 올린 압력의 29 %가 도로 빠졌는데 이 프로그램은 8 %만 빠졌고, 세게 흔든 시험에서는 거꾸로 대부분 8~15 %포인트 더 빠졌습니다.',
-  en: 'In a shut tank that is shaken too gently to break its surface the computed pressure falls too little, so do not use it as a prediction: in NASA test 869 with liquid hydrogen 29 % of the pressure put in was lost again and this program lost 8 %, while in the tests shaken hard it mostly lost 8 to 15 points too much.',
+  ko: '밀폐 탱크를 살살 흔들어 수면이 부서지지 않을 때는 압력이 실제보다 적게 떨어지게 계산되므로 예측으로 쓰지 마세요. NASA의 액체수소 시험(869번)에서 올린 압력의 29 %가 도로 빠졌는데 이 프로그램은 8 %만 빠졌고, 세게 흔든 시험에서는 거꾸로 대부분 8~15 %포인트 더 빠졌습니다. 부서지지 않는 파도가 섞는 몫(열과 증발의 "파도가 수면 아래를 섞음")을 켜고 계산하면 이보다 가까워집니다.',
+  en: 'In a shut tank that is shaken too gently to break its surface the computed pressure falls too little, so do not use it as a prediction: in NASA test 869 with liquid hydrogen 29 % of the pressure put in was lost again and this program lost 8 %, while in the tests shaken hard it mostly lost 8 to 15 points too much. It comes nearer when what waves that do not break mix into the layer is counted ("Waves mix the warm layer" under heat and evaporation).',
 }
+/** The same with vof.phaseChange.mixing "waves" (ultrafast-mode/THEORY.md, UF-14; docs/17 A319). */
+export const TANK_GENTLE_PRESSURE_MIXED: TankWords = {
+  ko: '밀폐 탱크를 살살 흔들었습니다. 부서지지 않는 파도가 섞는 몫을 넣었으므로 뺀 계산보다는 압력이 실제에 가깝지만, 아직 예측으로 쓰지는 마세요. NASA의 액체수소 시험 셋(877, 869, 886번)에서 올린 압력의 68, 20, 10 %가 도로 빠지는 것으로 계산되었는데 실제로는 65, 29, 21 %가 빠졌습니다. 가운데 시험(869번)은 이 식을 만들 때 쓴 자료이기도 합니다.',
+  en: 'This shut tank is shaken gently. With what waves that do not break mix into the layer the pressure is nearer to the truth than without, but do not use it as a prediction yet: in three NASA tests with liquid hydrogen (877, 869 and 886) it computes that 68, 20 and 10 % of the pressure put in was lost again, where 65, 29 and 21 % were measured. The middle one, 869, is also among the data the law was made from.',
+}
+/** `mixed`: the run had that law (its table then has the column `layerMixing`). */
+export const tankGentleWords = (mixed: boolean): TankWords => (mixed ? TANK_GENTLE_PRESSURE_MIXED : TANK_GENTLE_PRESSURE)
 /** Below this share of the time with a broken surface the words above stand beside the pressure. */
 export const TANK_MOSTLY_BROKEN = 0.5
 

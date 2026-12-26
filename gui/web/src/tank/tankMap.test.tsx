@@ -1,7 +1,7 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
 // GUI-09 part B: the page of the map - its ranges and the time before a start, and what came out.
-import { newTankForm, parseTankMap, tankMapCheck, tankMapWays, type TankForm, type TankMapReply } from '@cfd/shared'
+import { TANK_GENTLE_PRESSURE_MIXED, newTankForm, parseTankMap, tankMapCheck, tankMapWays, type TankForm, type TankMapReply } from '@cfd/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { tx, type UiKey } from '../i18n/extra'
@@ -64,6 +64,14 @@ describe('what came out', () => {
     expect(at('0.6')).not.toContain('tank-gentle')
     // With another figure on the map it stands above the chosen condition, which has the pressure too.
     expect(render(data({ table: parseTankMap('run,fill,trust,warnings,evaporatedMass,pressureEnd,brokenShare,error\n0,0.2,yes,,1,96000,0,') }))).toMatch(/data-testid="tank-gentle".*tank-map-detail/)
+  })
+  it('GUI-16: a map with what waves mix shows it as a figure, not as a value that was varied, and its caution is of that law', () => {
+    const table = parseTankMap('run,fill,trust,warnings,pressureEnd,brokenShare,layerMixing,error\n0,0.2,yes,,96000,0,2.5,\n1,0.5,yes,,95000,0,3.1,')!
+    expect(table.axes).toEqual(['fill'])
+    const html = text(render(data({ table })))
+    expect(html).toContain(TANK_GENTLE_PRESSURE_MIXED.ko.slice(0, 60))
+    expect(html).toContain('파도가 섞은 온도층')
+    expect(text(render(data({ table: parseTankMap('run,fill,trust,warnings,pressureEnd,brokenShare,layerMixing,error\n0,0.2,yes,,96000,0,,') })))).not.toContain(TANK_GENTLE_PRESSURE_MIXED.ko.slice(0, 60))
   })
   it('a cell: the figure, the worst marked, an untrusted one hatched and starred; without a figure it is empty, never zero', () => {
     const html = render()

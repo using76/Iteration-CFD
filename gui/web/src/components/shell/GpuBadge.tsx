@@ -18,7 +18,7 @@ export function GpuBadge() {
     <div className="gpu-badge" data-testid="gpu-badge" title={`${state}${gpu?.source ? ` (${gpu.source})` : ''}\n${view.tooltip}`}>
       <span className={`dot ${dot}`} />
       <b>GPU</b>
-      <span className="name truncate" style={{ maxWidth: 200 }}>
+      <span className="name truncate">
         {name}
       </span>
       {mem ? (

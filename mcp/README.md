@@ -189,6 +189,16 @@ wall. `"boiling": "poolBoiling"` in `vof.phaseChange` boils liquid at walls hot 
 heat may be wrong by a factor of two or three. In a closed tank whose pressure rises, the boiled mass (`wallBoiled`) and
 the pressure depend on the cells: check with `finerCells` before you use a figure.
 
+부서지지 않는 파도가 수면 아래 온도층을 섞는 몫은 `"phaseChange"`에 `"mixing": "waves"`를 적으면 넣습니다(`ultrafast`만
+압니다. 적지 않으면 `"none"`). 작은 탱크에서 잰 식이고 배의 탱크에서는 확인되지 않았습니다. 배의 탱크에서는 이
+한 줄이 증발량을 1.3~4.3배, 탱크에 따라 그보다 더 바꾸므로, 넣은 계산과 뺀 계산을 모두 돌려 범위로 쓰십시오. `ofgpu_verify`는 `vof`를 돌릴 때
+이 항목을 빼고, 파도가 층을 섞은 계산이면 증발량은 판정하지 않습니다.
+
+`"mixing": "waves"` in `vof.phaseChange` counts what waves that do not break mix into the warm layer under the surface
+(`ultrafast` alone; `"none"` when it is absent). The law was measured in small tanks and is untested in a ship's, where it
+changes the evaporated mass 1.3 to 4.3 times or more: run such a tank with it and without, and give the two as a range.
+`ofgpu_verify` takes the key out for `vof` and, where waves did mix the layer, leaves the evaporated mass unjudged.
+
 탱크가 받는 힘은 `"loads": {}`을 `vof`에 넣으면 `tankLoads.csv`에, 벽 위 점의 압력은
 `"pressurePoints": [{"name": "P1", "position": [0, 0.3, 0.4]}]`을 넣으면 `tankPressures.csv`에 스텝마다 적힙니다.
 `ultrafast`만 아는 항목이라 `vof`를 따로 돌리려면 두 항목을 빼야 합니다. `ofgpu_verify`는 알아서 뺍니다.

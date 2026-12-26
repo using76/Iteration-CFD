@@ -4,7 +4,7 @@
 // is told from the last stretch and not from the start, for the set-up is long and a step gets smaller when a wave breaks.
 import type { RunInfo } from './protocol'
 import { getBinary } from './registry'
-import type { ParsedLine } from './residuals'
+import type { ParsedLine, ProgressLine } from './residuals'
 
 /** The pace of a run at its last step line. The rates are in seconds of the flow, or iterations, for each second of the clock. */
 export interface RunPace {
@@ -18,6 +18,8 @@ export interface RunPace {
   slow: number | null
   /** The longest wait between two step lines of the last minute, ms. */
   gap: number
+  /** `done` is of this part of the run alone, whose number of parts nobody told. */
+  part?: string
 }
 
 export const PACE = {
@@ -37,10 +39,12 @@ export class PaceMeter {
 
   private unit: RunPace['unit'] = 's'
 
-  take(at: number, done: number, unit: RunPace['unit'] = 's'): RunPace {
+  private part: string | undefined
+
+  take(at: number, done: number, unit: RunPace['unit'] = 's', part?: string): RunPace {
     // A program of two halves begins again.
-    if (this.s.length && (done < this.s[this.s.length - 1][1] || unit !== this.unit)) this.s = []
-    this.unit = unit
+    if (this.s.length && (done < this.s[this.s.length - 1][1] || unit !== this.unit || part !== this.part)) this.s = []
+    ;[this.unit, this.part] = [unit, part]
     const n = this.s.length
     // Many lines in a quarter of a second are one.
     if (n > 1 && at - this.s[n - 2][0] < 250) this.s[n - 1] = [at, done]
@@ -53,7 +57,7 @@ export class PaceMeter {
       return (done - this.s[i][1]) / Math.max(at - this.s[i][0], 1) * 1000
     }
     const begun = this.s.length <= PACE.quickLines || at - from[0] < PACE.begun
-    return { at, done, unit, quick: begun ? null : rate(PACE.quick, PACE.quickLines), slow: begun ? null : rate(PACE.slow, PACE.slowLines), gap: this.s.reduce((m, q, i) => (i ? Math.max(m, q[0] - this.s[i - 1][0]) : m), 0) }
+    return { at, done, unit, quick: begun ? null : rate(PACE.quick, PACE.quickLines), slow: begun ? null : rate(PACE.slow, PACE.slowLines), gap: this.s.reduce((m, q, i) => (i ? Math.max(m, q[0] - this.s[i - 1][0]) : m), 0), ...(part === undefined ? {} : { part }) }
   }
 }
 
@@ -71,9 +75,14 @@ export interface RunProgress {
   done: number
   end: number
   unit: RunPace['unit']
+  /** All of this is of that part of the run alone; null: of the whole. */
+  part: string | null
 }
 
-type Timed = Pick<RunInfo, 'binary' | 'endTime' | 'targetIter' | 'fixedSteps' | 'pace'>
+type Timed = Pick<RunInfo, 'binary' | 'endTime' | 'targetIter' | 'fixedSteps' | 'pace'> & Partial<Pick<RunInfo, 'iter' | 'time' | 'part'>>
+
+/** A part that says which of how many it is: `sweep 2 of 6`. */
+const RE_COUNTED = /(\d+) of (\d+)$/
 
 /**
  * What a run counts, from its lines: `info` gets the pace, and the limit where the program or its options give one. `deltaT`
@@ -83,6 +92,7 @@ type Timed = Pick<RunInfo, 'binary' | 'endTime' | 'targetIter' | 'fixedSteps' | 
 export function runClock(deltaT: number | null = null, each: number | null = null) {
   const meter = new PaceMeter()
   let [t0, fromZero, last, before] = [0, false, 0, 0]
+  let tells = false
   return {
     /** A line that names the limit, or the time a run goes on from. */
     said(info: Timed, ev: Extract<ParsedLine, { kind: 'iterating' | 'startsAt' }>): void {
@@ -91,6 +101,7 @@ export function runClock(deltaT: number | null = null, each: number | null = nul
       if (ev.fixed) info.fixedSteps = true
     },
     step(info: Timed, rec: { iter: number | null; time: number | null }, at: number): void {
+      if (tells) return
       if (rec.time === null && info.endTime && deltaT && !info.fixedSteps) {
         info.targetIter = Math.max(1, Math.round((info.endTime - t0) / deltaT))
         info.fixedSteps = true
@@ -108,6 +119,24 @@ export function runClock(deltaT: number | null = null, each: number | null = nul
     take(info: Timed, done: number, unit: RunPace['unit'], at: number): void {
       info.pace = meter.take(at, done, unit)
     },
+    /** A `progress:` line. From the first on it is the measure, and the step lines are none. */
+    progress(info: Timed, p: ProgressLine, at: number): void {
+      if (p.time !== null) [info.time, info.endTime] = [p.time, p.end]
+      const counted = p.part === null || p.total === null ? null : RE_COUNTED.exec(p.part)
+      // Parts that are counted, each as long as the others, are one run.
+      const [i, n] = counted ? [Number(counted[1]), Number(counted[2])] : [1, 1]
+      const [done, total] = [(i - 1) * (p.total ?? 0) + p.done, p.total === null ? null : n * p.total]
+      info.iter = done
+      if (p.part !== null) info.part = p.part
+      else delete info.part
+      const part = counted ? undefined : (p.part ?? undefined)
+      if (total === null && p.time === null) return this.step(info, { iter: done, time: null }, at)
+      tells = true
+      if (total === null) return void (info.pace = meter.take(at, p.time!, 's', part))
+      info.targetIter = total
+      if (p.unit === 'steps') info.fixedSteps = true
+      info.pace = meter.take(at, done, 'steps', part)
+    },
   }
 }
 
@@ -123,7 +152,7 @@ export function runProgress(run: Pick<RunInfo, 'status' | 'binary' | 'endTime' |
   const done = pace?.done ?? 0
   const share = Math.min(Math.max(done / end, 0), 1)
   const waited = pace ? Math.max(0, now - pace.at) : 0
-  const said = (state: RunProgress['state'], left: number | null = null): RunProgress => ({ share, state, left, atMost: unit === 'steps' && !run.fixedSteps, waited: waited / 1000, done, end, unit })
+  const said = (state: RunProgress['state'], left: number | null = null): RunProgress => ({ share, state, left, atMost: unit === 'steps' && !run.fixedSteps, waited: waited / 1000, done, end, unit, part: pace?.part ?? null })
   if (share >= 1 - 1e-9) return said('ending')
   if (!pace) return said('begun')
   if (waited > Math.max(PACE.stand, PACE.waits * pace.gap)) return said('stands')

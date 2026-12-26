@@ -24,7 +24,7 @@ import { MonitorSpecSchema, monitorCsv, monitorResults, readMonitorCase, saveMon
 import { expectedRun } from '../tools/runExpected.js'
 import { readTank, saveTank, tankFluidReply, tankResults } from '../tools/tank.js'
 import { tankSea } from '../tools/tankSea.js'
-import { startTankStill } from '../tools/tankStill.js'
+import { startTankTwin } from '../tools/tankStill.js'
 import { checkTankMap, openMapRow, tankMap } from '../tools/tankMap.js'
 import type { ToolContext, ToolResult } from '../tools/context.js'
 import type { CaseSchema } from '../registry/schema.js'
@@ -123,7 +123,7 @@ function engineFailureStatus(code: string): number {
 const TankSaveSchema = z.object({ path: z.string(), form: TankFormSchema, baseHash: z.string().nullable(), create: z.boolean(), example: z.enum(TANK_EXAMPLE_IDS).nullish() })
 
 const MonitorSaveSchema = z.object({ path: z.string(), spec: MonitorSpecSchema, baseHash: z.string().nullable() })
-const TankStillSchema = z.object({ path: z.string(), label: z.string().max(200).nullable(), sessionId: z.string().nullable() })
+const TankStillSchema = z.object({ twin: z.enum(['still', 'mixing']).default('still'), path: z.string(), label: z.string().max(200).nullable(), sessionId: z.string().nullable() })
 const TankSeaSchema = z.object({ path: z.string(), form: TankFormSchema })
 const TankMapCheckSchema = z.object({ path: z.string(), over: z.array(z.string().min(3)).min(1).max(20) })
 const TankMapCaseSchema = z.object({ path: z.string(), axes: z.array(z.string()).min(1).max(20), values: z.array(z.number()).max(20) })
@@ -285,9 +285,10 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): Router {
     if (!r.ok) throw toolHttpError(r)
     return r.data
   })
-  // The same tank without its motion, computed for the ratio of the two (GUI-11).
+  // The same tank without its motion, computed for the ratio of the two (GUI-11); or with `mixing` the other way round, for a range (GUI-16).
   router.post('/api/tank/still', async (rc) => {
-    const r = await startTankStill(await rc.json(TankStillSchema), httpToolContext(deps, root))
+    const { twin, ...of } = await rc.json(TankStillSchema)
+    const r = await startTankTwin(twin, of, httpToolContext(deps, root))
     if (!r.ok) throw toolHttpError(r)
     return r.data
   })

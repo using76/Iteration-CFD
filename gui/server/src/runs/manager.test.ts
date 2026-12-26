@@ -214,6 +214,23 @@ describe('how a run ends', () => {
     }
   }, 15_000)
 
+  // GUI-16 4.
+  it('progress lines on stderr move the run on, and are neither log nor problem', async () => {
+    const ws: TempWorkspace = await makeTempWorkspace()
+    const lines: Scripted = [{ text: 'solving' }, { text: 'progress: 3 of 40 iterations, region die', stream: 'stderr' }, { text: 'progress: 12 of 40 iterations, region permissive', stream: 'stderr' }, { text: 'progress: made', stream: 'stderr' }]
+    const runs = await createRunManager({ config: ws.config, dispatch: scripted(lines, 0, true) })
+    try {
+      const run = await runs.start(REQUEST)
+      const now = await runs.wait(run.id, { maxMs: 5000, untilIter: 12 })
+      expect(now).toMatchObject({ iter: 12, targetIter: 40, part: 'region permissive', pace: { done: 12, unit: 'steps', part: 'region permissive' } })
+      await new Promise((done) => setTimeout(done, 200))
+      expect(runs.log(run.id, 1, 100).lines.filter((l) => l.stream !== 'system').map((l) => l.text).sort()).toEqual(['progress: made', 'solving'])
+    } finally {
+      await runs.shutdown()
+      await ws.cleanup()
+    }
+  }, 15_000)
+
   it('stop() resolves on the process close, not on the guard', async () => {
     const ws: TempWorkspace = await makeTempWorkspace()
     const runs = await createRunManager({ config: ws.config, dispatch: scripted([{ text: 'iterating 100 times' }], 0, true) })

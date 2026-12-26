@@ -4,14 +4,14 @@
 // that nothing is left of a run that was stopped.
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { newTankCase, newTankForm, TANK_MAP_BINARY, tankExtent, type TankMapReply, tankStillPath, type RunInfo, type TankForm, type TankResultsReply } from '@cfd/shared'
+import { newTankCase, newTankForm, TANK_MAP_BINARY, tankExtent, tankOtherWayPath, type TankMapReply, tankStillPath, withTankMixing, type RunInfo, type TankForm, type TankResultsReply } from '@cfd/shared'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { fakeDatasets, fakeHub, fakeRuns, makeWorkspace, type TempWorkspace } from '../agent/test-fakes.js'
 import { parseJsonc } from '../formats/casejsonc.js'
 import type { ToolContext } from './context.js'
 import { tankResults, tankResultsTool } from './tank.js'
 import { tankMap } from './tankMap.js'
-import { startTankStill } from './tankStill.js'
+import { startTankTwin, startTankStill } from './tankStill.js'
 
 let ws: TempWorkspace
 let ctx: ToolContext
@@ -161,6 +161,66 @@ describe('the same tank standing still', () => {
       expect(await still()).toBeNull()
       expect((await startTankStill({ path: CASE }, ctx)).ok).toBe(false)
       expect(await there('cases/t_still')).toBe(false)
+    }
+  })
+})
+
+// GUI-16 3: the same tank with vof.phaseChange.mixing the other way round.
+describe('with what waves mix and without', () => {
+  const OTHER = tankOtherWayPath(CASE)
+  const ways = async () => ((await tankResults(CASE, ctx)).data as TankResultsReply).ways
+  const mixed = (mass: number) => `t,liquidVolume,evaporatedMass,breakingLoss,layerMixing\n0,1,0,0,1\n1,1,${mass},0,3\n`
+  const start = () => startTankTwin('mixing', { path: CASE }, ctx)
+
+  it('the twin is the case with the switch turned, the motion kept, in a folder of its own', async () => {
+    await moving(0.3)
+    runs = [run(CASE, 1, ['-write', '0.1', '-maxCo', '1'])]
+    expect(await ways()).toMatchObject({ state: 'missing', on: false, own: { mass: 0.3 }, range: null })
+    const before = await fsp.readFile(file(CASE), 'utf8')
+    expect((await start()).ok).toBe(true)
+    expect(await fsp.readFile(file(CASE), 'utf8')).toBe(before)
+    const [mine, twin] = [parseJsonc(before).json, parseJsonc(await fsp.readFile(file(OTHER), 'utf8')).json] as Array<{ $schema?: string; vof: { phaseChange: object } }>
+    expect(twin).toEqual({ ...mine, $schema: twin.$schema, vof: { ...mine.vof, phaseChange: { ...mine.vof.phaseChange, mixing: 'waves' } } })
+    expect(runs[1].argv.slice(1)).toEqual(['-maxCo', '1'])
+    expect(await ways()).toMatchObject({ state: 'running', runId: runs[1].id })
+    expect((await start()).error?.message).toMatch(/already/)
+    // The two twins are two runs: the still one is not asked to wait for this.
+    expect((await still())!.state).toBe('missing')
+    end('killed')
+    await expect.poll(() => there('cases/t_mixing')).toBe(false)
+  })
+
+  it('gives the range once both are whole, whichever way the case has it, and tells the assistant', async () => {
+    await moving(0.2)
+    await start()
+    await put(OTHER.replace('.jsonc', '_ultrafast/tankHistory.csv'), mixed(0.5), 6)
+    await fsp.utimes(file(OTHER), new Date(T0 + 2e5), new Date(T0 + 2e5))
+    end('done')
+    expect(await ways()).toMatchObject({ state: 'there', on: false, source: 'cases/t_mixing/otherWay_ultrafast/tankHistory.csv', range: { same: false, mass: [0.2, 0.5] } })
+    const told = (await tankResultsTool.run({ path: CASE }, ctx)).data as { withAndWithoutWaveMixing: { say: { en: string } }; runs: Array<Record<string, unknown>> }
+    expect(told.withAndWithoutWaveMixing).toMatchObject({ say: { en: 'The evaporated mass is from 0.2 to 0.5 kg.' }, evaporatedMass_kg: [0.2, 0.5], meanEvaporation_kg_per_h: [720, 1800], why: expect.stringMatching(/nothing measured/) })
+    // Another motion is another tank here.
+    const own = form()
+    await moving(0.2, { ...own, motion: { ...own.motion!, moves: { ...own.motion!.moves, roll: [{ amplitude: 1, period: 3, phase: 0 }] } } })
+    expect(await ways()).toMatchObject({ state: 'old', range: null })
+    // The case with the switch on: a neighbour without it is its other way.
+    await put(CASE, newTankCase(withTankMixing(form(), true)), 0)
+    await put('cases/t_ultrafast/tankHistory.csv', mixed(0.5), 2 + ++count / 100)
+    await put('cases/u.jsonc', newTankCase(form({ name: 'other' })), 0)
+    await put('cases/u_ultrafast/tankHistory.csv', table(0.49), 2)
+    expect(await ways()).toMatchObject({ state: 'there', on: true, source: 'cases/u_ultrafast/tankHistory.csv', range: { same: true, mass: [0.49, 0.5] } })
+    const r = (await tankResults(CASE, ctx)).data as TankResultsReply
+    expect(r.results[0].mixing).toEqual({ mean: 3, most: 3 })
+    expect(((await tankResultsTool.run({ path: CASE }, ctx)).data as typeof told).runs[0].waveMixing).toMatchObject({ meanTimes: 3, mostTimes: 3 })
+  })
+
+  it('is no question of a tank that stands still, evaporates nothing, or would not take the switch', async () => {
+    const e = form().evaporation!
+    for (const f of [form({ motion: null }), form({ evaporation: null }), form({ evaporation: { ...e, renewal: 'none' } })]) {
+      await moving(0.3, f)
+      expect(await ways()).toBeNull()
+      expect((await start()).ok).toBe(false)
+      expect(await there('cases/t_mixing')).toBe(false)
     }
   })
 })

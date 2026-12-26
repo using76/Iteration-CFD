@@ -24,15 +24,21 @@ export function tankStandsStill(json: unknown): boolean {
 
 const sorted = (v: unknown): unknown => (Array.isArray(v) ? v.map(sorted) : isObj(v) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v)
 /**
- * The case without its motion, the same text for the same tank however the file is laid out: two runs are compared only
- * where this is equal. The loads and pressure points are written down beside the flow and change nothing of it; `$schema`
- * is for editors, and `name` names the pictures.
+ * The same text for the same run however the file is laid out: two runs are held against each other only where this is
+ * equal but for what tells them apart. The loads and pressure points are written down beside the flow and change nothing
+ * of it; `$schema` is for editors, and `name` names the pictures.
  */
-export function tankStillKey(json: unknown): string {
+export function tankRunKey(json: unknown): string {
   if (!isObj(json) || !isObj(json.vof)) return ''
   const { $schema: _s, name: _n, vof, ...rest } = json
-  const { motion: _m, loads: _l, pressurePoints: _p, ...flow } = vof as Json
+  const { loads: _l, pressurePoints: _p, ...flow } = vof as Json
   return JSON.stringify(sorted({ ...rest, vof: flow }))
+}
+/** The case without its motion. */
+export function tankStillKey(json: unknown): string {
+  if (!isObj(json) || !isObj(json.vof)) return ''
+  const { motion: _m, ...vof } = json.vof
+  return tankRunKey({ ...json, vof })
 }
 
 /** Options of ofgpu-ultrafast that make another run of the same case, as the command line has them. */

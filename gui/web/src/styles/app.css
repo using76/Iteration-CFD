@@ -78,23 +78,26 @@ a { color: var(--accent); }
 .tooltip-host { position: relative; }
 
 /* ---- title bar ------------------------------------------------------------ */
-.titlebar { height: var(--header-h); flex: none; display: grid; grid-template-columns: 1fr minmax(320px, 420px) 1fr; align-items: center; padding: 0 12px; background: var(--bg-panel); border-bottom: 1px solid var(--border); gap: 12px; }
-.titlebar-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+/* The two sides keep the width of what is in them (min-width auto), and the search between them gives way: from 1200 px up nothing covers anything. */
+.titlebar { height: var(--header-h); flex: none; display: grid; grid-template-columns: 1fr minmax(200px, 420px) 1fr; align-items: center; padding: 0 12px; background: var(--bg-panel); border-bottom: 1px solid var(--border); gap: 12px; }
+.titlebar-left { display: flex; align-items: center; gap: 12px; }
 .traffic { display: flex; gap: 7px; margin-right: 4px; }
 .traffic i { width: 12px; height: 12px; border-radius: 50%; display: block; }
-.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: var(--fs-xl); letter-spacing: -0.01em; }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: var(--fs-xl); letter-spacing: -0.01em; white-space: nowrap; }
 .brand-logo { width: 26px; height: 26px; }
 .tagline { font-size: var(--fs-sm); color: var(--fg-muted); white-space: nowrap; }
 .tagline b { font-weight: 500; }
 .cmd-search { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--border-strong); background: var(--bg-panel-alt); color: var(--fg-muted); font-size: var(--fs-md); cursor: text; }
 .cmd-search:hover { border-color: var(--accent); }
 .cmd-search .grow { flex: 1; text-align: left; }
-.titlebar-right { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-width: 0; }
+.titlebar-right { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
 .gpu-badge { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: var(--radius-lg); border: 1px solid var(--border); background: var(--bg-panel-alt); font-size: var(--fs-sm); white-space: nowrap; }
 .gpu-badge b { font-weight: 700; }
 .gpu-badge .sep { color: var(--fg-faint); }
-.gpu-badge .name { color: var(--fg-muted); }
-.profile-chip { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: var(--radius-lg); border: 1px solid var(--border); background: var(--bg-panel-alt); font-size: var(--fs-md); }
+.gpu-badge .name { color: var(--fg-muted); max-width: 200px; }
+.profile-chip { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; border-radius: var(--radius-lg); border: 1px solid var(--border); background: var(--bg-panel-alt); font-size: var(--fs-md); white-space: nowrap; }
+@media (max-width: 1599px) { .tagline { display: none; } }
+@media (max-width: 1399px) { .gpu-badge .name { max-width: 130px; } }
 
 /* ---- command palette ------------------------------------------------------ */
 .palette-backdrop { position: fixed; inset: 0; z-index: 60; background: rgba(16, 24, 40, 0.25); display: flex; justify-content: center; align-items: flex-start; padding-top: 12vh; }

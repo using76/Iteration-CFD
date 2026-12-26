@@ -302,7 +302,7 @@ export function parseTankMap(text: string): TankMapTable | null {
 }
 
 /** The figures a map can be coloured by, in the order map.md looks for what it is about. */
-export const TANK_MAP_FIGURES = ['borPerDay', 'evaporatedMass', 'timesStill', 'largestForce', 'largestAreaRatio', 'peakRate', 'largestMoment', 'pressureEnd', 'ventedMass', 'brokenShare'] as const
+export const TANK_MAP_FIGURES = ['borPerDay', 'evaporatedMass', 'timesStill', 'largestForce', 'largestAreaRatio', 'peakRate', 'largestMoment', 'pressureEnd', 'ventedMass', 'brokenShare', 'layerMixing'] as const
 export type TankMapFigure = (typeof TANK_MAP_FIGURES)[number]
 export const tankMapFigures = (t: Pick<TankMapTable, 'rows'>): TankMapFigure[] => TANK_MAP_FIGURES.filter((k) => t.rows.some((r) => r.figures[k] !== undefined))
 
@@ -464,6 +464,7 @@ const FIGURE_WORDS: Record<TankMapFigure, [string, string, string]> = {
   pressureEnd: ['끝날 때의 압력(절대압)', 'Pressure at the end (absolute)', 'Pa'],
   ventedMass: ['밖으로 내보낸 기체', 'Gas let out', 'kg'],
   brokenShare: ['수면이 부서져 있던 시간의 비율', 'Share of the time the surface was broken', ''],
+  layerMixing: ['파도가 섞은 온도층이 열을 전하는 정도(평균, 섞지 않으면 1)', 'How well the layer that waves mix conducts heat (mean; 1 = not mixed)', ''],
 }
 export const tankMapFigureWords = (k: TankMapFigure, locale: Locale): { name: string; unit: string } => ({ name: FIGURE_WORDS[k][locale === 'ko' ? 0 : 1], unit: FIGURE_WORDS[k][2] })
 

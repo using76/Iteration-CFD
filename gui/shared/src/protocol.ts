@@ -64,7 +64,9 @@ export const RunInfoSchema = z.object({
   /** targetIter is a number of steps to an end, not a limit that a steady run may converge before. */
   fixedSteps: z.boolean().optional(),
   /** What its step lines say of its pace while it runs (runPace.ts); gone once it ended. */
-  pace: z.object({ at: z.number(), done: z.number(), unit: z.enum(['s', 'steps']), quick: z.number().nullable(), slow: z.number().nullable(), gap: z.number() }).optional(),
+  pace: z.object({ at: z.number(), done: z.number(), unit: z.enum(['s', 'steps']), quick: z.number().nullable(), slow: z.number().nullable(), gap: z.number(), part: z.string().optional() }).optional(),
+  /** The part it is in, or was in last, in its own words (a region, a sweep); absent for a program that has none. */
+  part: z.string().optional(),
   /** Latest residual record, if any. */
   lastResidual: z.record(z.string(), z.number()).nullable(),
   /** Directories named by "written to" lines (workspace-relative, in order). */

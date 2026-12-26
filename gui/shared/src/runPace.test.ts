@@ -2,7 +2,7 @@
 // No GPL-licensed source was consulted.
 // GUI-14 1: the time left against the true one, on made step lines with their clock.
 import { describe, expect, it } from 'vitest'
-import { LogLineParser, PaceMeter, runClock, runProgress, type RunInfo, type RunPace, type RunProgress } from './index'
+import { LogLineParser, PaceMeter, parseProgressLine, runClock, runProgress, type RunInfo, type RunPace, type RunProgress } from './index'
 
 type Line = [at: number, done: number]
 const run = (pace: RunPace | null, over: Partial<RunInfo> = {}) => ({ status: 'running', time: pace?.done ?? null, endTime: 100, iter: 0, targetIter: null, pace, ...over }) as RunInfo
@@ -151,5 +151,61 @@ describe('the time left', () => {
     const meter = new PaceMeter()
     for (let i = 0; i <= 20; i++) meter.take(1000 * i, 5 * i)
     expect(meter.take(21_000, 1)).toMatchObject({ quick: null, slow: null, gap: 0 })
+  })
+})
+
+// GUI-16 4: `progress: <k> of <n> steps, t = <t> of <end> s, <part>` on stderr (SPEC-LIT 31.5).
+describe('the line every program tells its progress with', () => {
+  it('is read with each of its parts left out', () => {
+    const p = (l: string) => parseProgressLine(l)
+    expect(p('progress: 1200 of 4000 steps, t = 0.6 of 2 s')).toEqual({ done: 1200, total: 4000, unit: 'steps', time: 0.6, end: 2, part: null })
+    expect(p('progress: 37 of 200 iterations, region die')).toEqual({ done: 37, total: 200, unit: 'iterations', time: null, end: null, part: 'region die' })
+    expect(p('progress: 512 steps, t = 3.1e-05 of 2 s\r')).toEqual({ done: 512, total: null, unit: 'steps', time: 3.1e-5, end: 2, part: null })
+    expect(p('progress: 9 iterations')).toMatchObject({ done: 9, total: null, part: null })
+    expect(p('progress: 5 of 20 iterations, sweep 2 of 6')).toMatchObject({ total: 20, part: 'sweep 2 of 6' })
+    expect(p('progress: 5 of 20 steps, t = 1 of 4 s, a wall, inside')).toMatchObject({ time: 1, end: 4, part: 'a wall, inside' })
+    for (const l of ['  progress: 5 of 20 steps', 'progress: half way', 'progress: 5 of 20 steps done', 'progress: 5 of steps', 'ofgpu-vof: progress: 5 steps', 'progress: 5 of 20 steps, ']) expect(p(l), l).toBeNull()
+  })
+
+  /** What is said after each line, 2 s apart. */
+  const told = (lines: string[], over: Partial<RunInfo> = {}, each: number | null = null) => {
+    const [clock, info] = [runClock(null, each), run(null, { binary: 'ofgpu-cht', endTime: null, ...over })]
+    return lines.map((l, i) => (clock.progress(info, parseProgressLine(l)!, 2000 * i), { ...runProgress(info, 2000 * i), info: { ...info } }))
+  }
+  it('a program without step lines of its own has a share and a time left', () => {
+    const r = told([1, 2, 3, 4, 5].map((k) => `progress: ${20 * k} of 200 iterations`))
+    expect(r.map((p) => p.share)).toEqual([0.1, 0.2, 0.3, 0.4, 0.5])
+    expect(r[4]).toMatchObject({ state: 'told', left: 10, atMost: true })
+    const s = told([1, 2, 3, 4, 5].map((k) => `progress: ${20 * k} of 200 steps, t = ${k} of 10 s`))
+    expect(s[4]).toMatchObject({ state: 'told', left: 10, atMost: false, info: { time: 5, endTime: 10, iter: 100, targetIter: 200 } })
+  })
+  it('steps of a length of their own are told by the time', () => {
+    const r = told([1, 2, 3, 4].map((k) => `progress: ${k * k} steps, t = ${k / 2} of 4 s`), { binary: 'ofgpu-vof' })
+    expect(r.map((p) => p.share)).toEqual([0.125, 0.25, 0.375, 0.5])
+    expect(r[3]).toMatchObject({ left: 8, atMost: false, unit: 's' })
+  })
+  it('without an end there is no share', () => {
+    expect(told(['progress: 9 steps'])[0]).toEqual({ info: expect.objectContaining({ iter: 9, targetIter: null }) })
+  })
+  it('a new part begins again at 1, and is a part of its own', () => {
+    const r = told(['progress: 40 of 50 iterations', 'progress: 45 of 50 iterations', 'progress: 1 of 200 iterations, region die', 'progress: 200 of 200 iterations, region die', 'progress: 210 of 400 iterations, region solder'])
+    expect(r.map((p) => p.part)).toEqual([null, null, 'region die', 'region die', 'region solder'])
+    // Of the part alone, and the pace of the one before is no measure of it.
+    expect(r[2]).toMatchObject({ share: 0.005, state: 'begun' })
+    expect(r[3]).toMatchObject({ state: 'ending', part: 'region die' })
+    expect(r[4]).toMatchObject({ share: 0.525, state: 'begun' })
+  })
+  it('parts that are counted are one run', () => {
+    const lines = [1, 2, 3].flatMap((i) => [10, 20].map((k) => `progress: ${k} of 20 iterations, sweep ${i} of 3`))
+    const r = told(lines, { binary: 'ofgpu-datacentre', targetIter: 60, fixedSteps: true }, 20)
+    expect(r.map((p) => Math.round(6 * p.share!))).toEqual([1, 2, 3, 4, 5, 6])
+    expect(r[4]).toMatchObject({ state: 'told', atMost: false, part: null, info: { iter: 50, targetIter: 60, part: 'sweep 3 of 3' } })
+  })
+  it('once a run tells it, its step lines are no measure any more', () => {
+    const [clock, info] = [runClock(), run(null, { binary: 'ofgpu-buoyant', endTime: null, targetIter: 7 })]
+    clock.step(info, { iter: 1, time: null }, 0)
+    clock.progress(info, parseProgressLine('progress: 10 of 100 steps, t = 1 of 10 s')!, 2000)
+    clock.step(info, { iter: 11, time: 1.1 }, 2100)
+    expect(info.pace).toMatchObject({ at: 2000, done: 10, unit: 'steps' })
   })
 })

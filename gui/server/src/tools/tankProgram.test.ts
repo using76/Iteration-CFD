@@ -64,7 +64,7 @@ describe.skipIf(!EXE)('which program made a result', () => {
   it('the assistant is told of the pressure of a shut tank shaken gently', async () => {
     const told = async (loss: number) => {
       await put('cases/t_ultrafast/tankHistory.csv', `t,ty,liquidVolume,evaporatedMass,breakingLoss,p0\n0,0,1,0,0,101325\n1,0.1,1,0.3,${loss},100000\n`)
-      return JSON.stringify((await tankResultsTool.run({ path: 'cases/t.jsonc' }, ctx)).data).includes(TANK_GENTLE_PRESSURE.en)
+      return JSON.stringify((await tankResultsTool.run({ path: 'cases/t.jsonc' }, ctx)).data).includes(JSON.stringify(TANK_GENTLE_PRESSURE.en).slice(1, -1))
     }
     expect([await told(0), await told(1)]).toEqual([true, false])
   })

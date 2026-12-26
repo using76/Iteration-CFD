@@ -33,6 +33,8 @@ export function runSummary(run: RunInfo, runs: RunManager, lines = 20) {
     status: run.status,
     iter: run.iter,
     targetIter: run.targetIter,
+    // iter and targetIter are of this part alone, unless it says which of how many it is.
+    part: run.part,
     time: run.time,
     endTime: run.endTime,
     lastResidual: run.lastResidual,

@@ -1,6 +1,6 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
-import { NO_MONITOR, type FieldInfo, type MonitorCaseReply, type MonitorResultsReply, type MonitorSpec } from '@cfd/shared'
+import { NO_MONITOR, type FieldInfo, type MonitorCaseReply, type MonitorResultsReply, type MonitorSpec, type RunInfo } from '@cfd/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { tx, type UiKey } from '../i18n/extra'
@@ -69,5 +69,17 @@ describe('GUI-15: the time before the run', () => {
     expect(of('en')).toMatch(/Expected time.*at most 32~62 s \(up to 300 iterations, measured on this computer\).*busier/)
     useUiStore.getInitialState().locale = was
     expect(renderToStaticMarkup(<RunExpectedLine expected={null} />)).toBe('')
+  })
+})
+
+describe('GUI-16: a run in parts', () => {
+  it('names the part whose share and time left it gives', async () => {
+    const { progressText, RunTook } = await import('../components/common/RunProgress')
+    const run = { status: 'running', binary: 'ofgpu-cht', startedAt: new Date(0).toISOString(), endedAt: null, iter: 37, targetIter: 200, endTime: null, time: null, part: 'region die', pace: { at: 60_000, done: 37, unit: 'steps', quick: 1, slow: 1, gap: 2000, part: 'region die' } } as unknown as RunInfo
+    expect(progressText(run, 60_000, T('ko'), 'ko')).toMatch(/^region die: 18 % · 이 부분은 최대 2.7분 남음.* · 60초 지남$/)
+    expect(progressText(run, 60_000, T('en'), 'en')).toMatch(/^region die: 18 % · at most .* left of this part/)
+    expect(progressText({ ...run, pace: { ...run.pace!, done: 200 } }, 60_000, T('en'), 'en')).toMatch(/^region die: 100 % · this part is done/)
+    // Its number of iterations is that of one part.
+    expect(renderToStaticMarkup(<RunTook run={{ ...run, status: 'done', endedAt: new Date(9000).toISOString() }} />)).not.toContain('37')
   })
 })

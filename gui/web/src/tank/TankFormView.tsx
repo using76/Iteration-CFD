@@ -3,7 +3,7 @@
 // The tank form: a function of the form's value, in the words of the person who
 // carries the liquid. The solver's own terms are under "자세히".
 import {
-  withTankSea, TANK_BREAKING, TANK_MAX_LOAD, tankNoteText, tankTime, tankTimeRange, tankMapShortSea, tankShortRun, type RunSpeed, type TankCostRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVE_DRIVES, TANK_MOVES, TANK_START_PRESSURE, tankMoveOwn, tankOwnRounded, withTankOwnPeriod, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
+  withTankSea, TANK_BREAKING, TANK_MAX_LOAD, tankNoteText, tankTime, tankTimeRange, tankMapShortSea, tankShortRun, type RunSpeed, type TankCostRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVE_DRIVES, TANK_MOVES, TANK_START_PRESSURE, tankMoveOwn, tankOwnRounded, withTankOwnPeriod, tankAccurateStep, newTankPoint, tankBoilingBar, tankMixingBar, withTankMixing, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
   type TankBaffle, type TankCryogen, type TankFluid, type TankFluidId, type TankFluidRange, type TankForm, type TankMove, type TankPhase, type TankWall, type TankWallPlace, type TankWords,
 } from '@cfd/shared'
 import { memo, useDeferredValue, useState, type ReactNode } from 'react'
@@ -376,6 +376,7 @@ export function MotionCard({ form: f, t, onChange, onPress, sea }: TankFormViewP
 
 export function HeatCard({ form: f, t, onChange, boilingSet }: TankFormViewProps) {
   const noBoiling = tankBoilingBar(f)
+  const noMixing = tankMixingBar(f)
   const q = f.evaporation
   const set = (c: Partial<NonNullable<TankForm['evaporation']>>) => q && onChange({ ...f, evaporation: { ...q, ...c } })
   const odd = f.wall.kind === 'unstated' || f.wall.kind === 'asWritten' ? f.wall.kind : null
@@ -404,6 +405,9 @@ export function HeatCard({ form: f, t, onChange, boilingSet }: TankFormViewProps
           {f.wall.kind === 'outside' ? <OutsideRows wall={f.wall} t={t} onWall={(wall) => onChange({ ...f, wall })} /> : null}
           <Row label={t('tank.boiling')} hint={t(noBoiling === null ? 'tank.boilingHint' : noBoiling === 'fluid' ? 'tank.boilingNoFluid' : 'tank.boilingNoWall')}>
             <Choice id="tank-boiling" label={t('tank.boiling')} value={q.boiling ? 'on' : 'off'} options={[{ value: 'off', label: t('tank.boilingOff') }, { value: 'on', label: t('tank.boilingOn'), disabled: noBoiling !== null && !q.boiling }]} onChange={(v) => onChange(withTankBoiling(f, v === 'on'))} />
+          </Row>
+          <Row label={t('tank.mixing')} hint={t(noMixing === null ? 'tank.mixingHint' : noMixing === 'layer' ? 'tank.mixingNoLayer' : 'tank.mixingNoRenewal')}>
+            <Choice id="tank-mixing" label={t('tank.mixing')} value={q.mixing ? 'on' : 'off'} options={[{ value: 'off', label: t('tank.mixingOff') }, { value: 'on', label: t('tank.mixingOn'), disabled: noMixing !== null && !q.mixing }]} onChange={(v) => onChange(withTankMixing(f, v === 'on'))} />
           </Row>
           {boilingSet && q.boiling ? <p className="tank-hint" role="status" data-testid="tank-boiling-set">{t('tank.boilingSet')}</p> : null}
         </>
@@ -714,7 +718,7 @@ export function DetailsCard({ form: f, t, onChange }: TankFormViewProps) {
             <Num value={q.latentHeat} unit="J/kg" onChange={(v) => v !== null && v > 0 && onChange({ ...f, evaporation: { ...q, latentHeat: v } })} />
           </Row>
           <Row label={t('tank.layer')}>
-            <Choice label={t('tank.layer')} value={q.layer} options={[{ value: 'age', label: t('tank.layerAge') }, { value: 'none', label: t('tank.layerNone') }]} onChange={(layer) => onChange({ ...f, evaporation: { ...q, layer } })} />
+            <Choice label={t('tank.layer')} value={q.layer} options={[{ value: 'age', label: t('tank.layerAge') }, { value: 'none', label: t('tank.layerNone') }]} onChange={(layer) => onChange({ ...f, evaporation: { ...q, layer, mixing: q.mixing && layer === 'age' } })} />
           </Row>
           {q.layer === 'age' ? (
             <Row label={t('tank.age0')}>
@@ -725,7 +729,7 @@ export function DetailsCard({ form: f, t, onChange }: TankFormViewProps) {
             <Row label={t('tank.renewal')}>
               <Pick
                 label={t('tank.renewal')} value={q.renewal ?? 'default'} options={[{ value: 'default', label: t('tank.renewalDefault') }, { value: 'breaking', label: t('tank.renewalOn') }, { value: 'none', label: t('tank.renewalOff') }]}
-                onChange={(v) => onChange({ ...f, evaporation: { ...q, renewal: v === 'default' ? null : v } })}
+                onChange={(v) => onChange({ ...f, evaporation: { ...q, renewal: v === 'default' ? null : v, mixing: q.mixing && v !== 'none' } })}
               />
             </Row>
           ) : null}

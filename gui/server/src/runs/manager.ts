@@ -8,7 +8,7 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import readline from 'node:readline'
-import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, tankBoilingKeys, tankGasOf, tankLoadKeys, tankSeaKeys, tankWallKeys, TANK_MAP_BINARY, jsonCaseOutputDir, LogLineParser, runClock, runSpeedOf, tankKindOf, tankMapProgress, OFGPU_VOF_READS_FLUID, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunSpeedTank, type RunStatus } from '@cfd/shared'
+import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, tankBoilingKeys, tankGasOf, tankMixingKeys, tankLoadKeys, tankSeaKeys, tankWallKeys, TANK_MAP_BINARY, jsonCaseOutputDir, LogLineParser, parseProgressLine, runClock, runSpeedOf, tankKindOf, tankMapProgress, OFGPU_VOF_READS_FLUID, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunSpeedTank, type RunStatus } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
 import { createGpuMonitor, type GpuMonitor } from '../gpu/index.js'
 import { silentLogger, type Logger } from '../log.js'
@@ -323,6 +323,13 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
   }
 
   function onLine(r: LiveRun, text: string, stream: 'stdout' | 'stderr'): void {
+    // For the bar and the time left alone: neither the log nor its problems get it.
+    const told = stream === 'stderr' ? parseProgressLine(text) : null
+    if (told) {
+      r.clock.progress(r.info, told, Date.now())
+      emit({ type: 'updated', run: snapshot(r) })
+      return wake(r)
+    }
     appendLines(r, [{ text, stream }])
     if (r.head.length < HEAD_LINES) r.head.push(text)
     let changed = false
@@ -431,6 +438,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     if (wall) throw new RunRequestError(400, `${casePath} has a wall that ofgpu-ultrafast alone knows (${wall}: externalConvection, "wall" or "layer"). ${FAST_ALONE}`)
     const [boiling] = tankBoilingKeys(json)
     if (boiling) throw new RunRequestError(400, `${casePath} states boiling at the walls (${boiling}), which ofgpu-ultrafast alone knows. ${FAST_ALONE}`)
+    if (alone && tankMixingKeys(json).length) throw new RunRequestError(400, `${casePath} states what waves mix into the surface's layer (vof.phaseChange.mixing), which ofgpu-ultrafast alone reads. Run ofgpu-ultrafast, or ofgpu-ultrafast-verify with -with ofgpu-vof, which takes the key out for ofgpu-vof and, where waves did mix the layer, compares all but the evaporated mass.`)
     if (alone && tankSeaKeys(json).length) throw new RunRequestError(400, `${casePath} moves its tank by a sea (vof.motion.spectrum), which ofgpu-ultrafast alone reads. Run ofgpu-ultrafast, or ofgpu-ultrafast-verify with -with ofgpu-vof, which makes the motion once and hands it to ofgpu-vof as a table.`)
     if (alone && !OFGPU_VOF_READS_FLUID && isTankNamed(json)) throw new RunRequestError(400, `${casePath} names its fluid (vof.fluid), which ofgpu-vof does not read. Either compare the two programs with ofgpu-ultrafast-verify and -with ofgpu-vof, which hands ofgpu-vof the numbers, or write the numbers into the case first: "숫자로 바꿔 쓰기" / "Write the numbers" in its tank tab, or tank_set with writeNumbers true.`)
     return { copies: alone && tankLoadKeys(json).length > 0 }

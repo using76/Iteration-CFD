@@ -213,6 +213,7 @@ function Detail({ row, axes, tank, stale, busy, t, onOpen }: { row: TankMapRow; 
 }
 
 /** Its pressure at the end needs the words of a shut tank that is shaken gently. */
+const mixed = (r: TankMapRow) => r.figures.layerMixing !== undefined
 const gentle = (r: TankMapRow) => r.figures.pressureEnd !== undefined && (r.figures.brokenShare ?? 0) < TANK_MOSTLY_BROKEN
 
 export function TankMapView({ data, form = null, busy, t, onOpen, onOpenFile, onAgain }: { data: TankMapReply; form?: TankForm | null; busy: boolean; t: Translate; onOpen(row: TankMapRow): void; onOpenFile(path: string): void; onAgain?(): void }) {
@@ -275,7 +276,7 @@ export function TankMapView({ data, form = null, busy, t, onOpen, onOpenFile, on
             </figcaption>
             {key === 'timesStill' ? <div className="notice-card warning" data-testid="tank-map-still-note"><span className="grow">{t('tank.map.stillNote')}</span></div> : null}
             {key === 'borPerDay' ? <div className="notice-card warning" data-testid="tank-map-bor-note"><span className="grow">{t('tank.map.bor', { time: shown(table.rows[0]?.figures.time ?? 0) })}</span></div> : null}
-            {key === 'pressureEnd' && table.rows.some(gentle) ? <GentleCard t={t} /> : null}
+            {key === 'pressureEnd' && table.rows.some(gentle) ? <GentleCard t={t} mixed={table.rows.some(mixed)} /> : null}
             {key === 'largestForce' || key === 'largestMoment' ? <div className="notice-card warning" data-testid="tank-map-peak-note"><span className="grow">{t('tank.map.peak')}</span></div> : null}
             <div className="tank-map-scroll">
               <table className="tank-map-grid">
@@ -348,7 +349,7 @@ export function TankMapView({ data, form = null, busy, t, onOpen, onOpenFile, on
           ))}
         </p>
       ) : null}
-      {row !== null && key !== 'pressureEnd' && gentle(table.rows[row]) ? <GentleCard t={t} /> : null}
+      {row !== null && key !== 'pressureEnd' && gentle(table.rows[row]) ? <GentleCard t={t} mixed={mixed(table.rows[row])} /> : null}
       {row !== null ? <Detail row={table.rows[row]} axes={table.axes} tank={form && !data.stale ? tankOfMapRow(form, table.axes, table.rows[row].values, data.asked ?? undefined) : null} stale={data.stale} busy={busy} t={t} onOpen={onOpen} /> : null}
       {data.report ? (
         <details data-testid="tank-map-report">

@@ -133,6 +133,8 @@ export async function approvalPreview(name: string, input: unknown, workspaceRoo
     }
     case 'tank_still':
       return `ofgpu-ultrafast ${String(i.path)} (without its motion)`
+    case 'tank_mixing':
+      return `ofgpu-ultrafast ${String(i.path)} (vof.phaseChange.mixing the other way round)`
     case 'tank_set':
       return `${i.create ? 'new tank' : 'change'} ${String(i.path)}\n${Object.entries(i).filter(([k, v]) => v !== null && k !== 'path' && k !== 'create').map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join('\n')}`
     case 'run_stop':

@@ -3,7 +3,7 @@
 // What the runs of a tank gave, each number with the table it is from, whether
 // that run came to its end, and what the program itself said of it.
 import { useState } from 'react'
-import { barOf, NEAR_BREAKING, TANK_GENTLE_PRESSURE, TANK_OLDER, type TankCurve, type TankMade, type TankPlate, type TankResult, type TankResultsReply, type TankStill, type TankVerify, type TankWallLoad } from '@cfd/shared'
+import { barOf, NEAR_BREAKING, tankGentleWords, tankMixingWords, TANK_MIXING_WITHHELD, TANK_OLDER, type TankCurve, type TankMade, type TankPlate, type TankResult, type TankResultsReply, type TankStill, type TankVerify, type TankWallLoad, type TankWays } from '@cfd/shared'
 import { basename, type Translate } from '../app/hooks'
 import { Markdown } from '../assistant/Markdown'
 import { Icon } from '../components/common/Icon'
@@ -21,6 +21,8 @@ export interface ShownResult {
   liquid: string | null
   /** The fast run beside the same tank standing still. */
   still?: TankStill | null
+  /** The fast run beside the same tank with what waves mix the other way round. */
+  ways?: TankWays | null
   /** The case's own tank inside the block, and its baffles. */
   shaped: boolean
   plates: TankPlate[]
@@ -52,21 +54,50 @@ export function StillFacts({ q, t, busy, onRun }: { q: TankStill; t: Translate; 
           <p className="tank-hint">{t('tank.still.masses', { moved: shown(q.moved!, 3), still: shown(q.still!, 3) })}</p>
           {said.cautions.map((c) => <p className="tank-hint" key={c.en}>{c[locale]}</p>)}
         </>
-      ) : (
+      ) : <TwinMissing of="still" state={q.state} t={t} busy={busy} onRun={onRun} />}
+    </div>
+  )
+}
+
+/** Why the run to hold beside this one is not there, and the button that computes it. */
+function TwinMissing({ of, state, t, busy, onRun }: { of: 'still' | 'ways'; state: TankStill['state']; t: Translate; busy: boolean; onRun?(): void }) {
+  return (
+    <>
+      <p>{t(`tank.${of}.${state === 'there' ? 'missing' : state}`)}</p>
+      {onRun && (state === 'missing' || state === 'old') ? (
+        <button className="btn btn-sm" data-testid={`tank-${of}-run`} disabled={busy} onClick={onRun}><Icon name="zap" size={12} /> {t(`tank.${of}.button`)}</button>
+      ) : null}
+    </>
+  )
+}
+
+/** The evaporation from ... to ..., with what waves mix into the warm layer and without, or the button that finds out. */
+export function WaysFacts({ q, t, busy, onRun }: { q: TankWays; t: Translate; busy: boolean; onRun?(): void }) {
+  const locale = localeOf(t)
+  const r = q.state === 'there' ? q.range : null
+  const from = ([lo, hi]: [number, number], unit: string) => t('tank.ways.from', { lo: shown(lo, 3), hi: shown(hi, 3), unit })
+  return (
+    <div className="tank-still" data-testid="tank-ways" data-state={q.state}>
+      {r ? (
         <>
-          <p>{t(q.state === 'running' ? 'tank.still.running' : q.state === 'changed' ? 'tank.still.changed' : q.state === 'wait' ? 'tank.still.wait' : q.state === 'old' ? 'tank.still.old' : 'tank.still.missing')}</p>
-          {onRun && (q.state === 'missing' || q.state === 'old') ? (
-            <button className="btn btn-sm" data-testid="tank-still-run" disabled={busy} onClick={onRun}><Icon name="zap" size={12} /> {t('tank.still.button')}</button>
-          ) : null}
+          <p className="tank-still-line" data-testid="tank-ways-line">{r.line[locale]}</p>
+          <dl className="tank-facts" data-testid="tank-ways-facts">
+            <dt>{t('tank.evaporated')}</dt>
+            <dd>{from(r.mass, 'kg')}</dd>
+            <dt>{t('tank.perHour')}</dt>
+            <dd>{from(r.perHour, 'kg/h')}</dd>
+            {r.perDay ? [<dt key="d">{t(r.of === 'vented' ? 'tank.ways.vented' : 'tank.ways.perDay')}</dt>, <dd key="dv">{from(r.perDay, '%')}</dd>] : null}
+          </dl>
+          <p className="tank-hint">{r.why[locale]} {t(q.on ? 'tank.ways.on' : 'tank.ways.off')}</p>
         </>
-      )}
+      ) : <TwinMissing of="ways" state={q.state} t={t} busy={busy} onRun={onRun} />}
     </div>
   )
 }
 
 /** What a closed tank's gas did, from the first row to the last. */
 /** Beside a pressure that falls too little: a shut tank, shaken without breaking. */
-export const GentleCard = ({ t }: { t: Translate }) => <div className="notice-card warning" data-testid="tank-gentle"><span className="grow">{TANK_GENTLE_PRESSURE[localeOf(t)]}</span></div>
+export const GentleCard = ({ t, mixed }: { t: Translate; mixed: boolean }) => <div className="notice-card warning" data-testid="tank-gentle"><span className="grow">{tankGentleWords(mixed)[localeOf(t)]}</span></div>
 
 function GasFacts({ r, t }: { r: TankResult; t: Translate }) {
   const p = column(r, 'p0', 1e-5)
@@ -286,7 +317,7 @@ export function OlderCard({ made, t, busy, onAgain }: { made: TankMade | null; t
   )
 }
 
-function RunSummary({ s, t, busy, onStill, onAgain, onOpenFile, onView }: { s: ShownResult; t: Translate; busy: boolean; onStill?(): void; onAgain?(r: TankResult): void; onOpenFile(path: string): void; onView(s: ShownResult): void }) {
+function RunSummary({ s, t, busy, onStill, onWays, onAgain, onOpenFile, onView }: { s: ShownResult; t: Translate; busy: boolean; onStill?(): void; onWays?(): void; onAgain?(r: TankResult): void; onOpenFile(path: string): void; onView(s: ShownResult): void }) {
   const r = s.result
   const e = evaporation(r)
   const time = { t: shown(r.reached), end: r.endTime === null ? '?' : shown(r.endTime) }
@@ -308,9 +339,11 @@ function RunSummary({ s, t, busy, onStill, onAgain, onOpenFile, onView }: { s: S
             <dd>{shown(e.perHour)} kg/h</dd>
           </dl>
           {e.mass < 0 ? <p className="tank-hint" data-testid="tank-condensed">{t('tank.condensed')}</p> : null}
+          {r.mixing ? <p className="tank-hint" data-testid="tank-mixed">{tankMixingWords(r.mixing)[localeOf(t)]}</p> : null}
+          {r.kind === 'fast' && s.ways ? <WaysFacts q={s.ways} t={t} busy={busy} onRun={s.other ? undefined : onWays} /> : null}
           {r.kind === 'fast' && s.still ? <StillFacts q={s.still} t={t} busy={busy} onRun={s.other ? undefined : onStill} /> : null}
           <GasFacts r={r} t={t} />
-          {r.gentle ? <GentleCard t={t} /> : null}
+          {r.gentle ? <GentleCard t={t} mixed={r.mixing !== null} /> : null}
           <WallFacts r={r} t={t} />
           <BoiledFacts r={r} t={t} />
           <BoilOff r={r} t={t} />
@@ -387,7 +420,7 @@ export function TankPlots({ results, flat, t }: { results: ShownResult[]; flat: 
   )
 }
 
-const named = (d: TankResultsReply, results: TankResult[], other: boolean): ShownResult[] => results.map((result) => ({ result, axes: d.axes, name: basename(d.path).replace(/\.jsonc$/i, ''), other, flat: d.flat, liquid: d.liquid, still: d.still, shaped: d.shaped, plates: d.plates }))
+const named = (d: TankResultsReply, results: TankResult[], other: boolean): ShownResult[] => results.map((result) => ({ result, axes: d.axes, name: basename(d.path).replace(/\.jsonc$/i, ''), other, flat: d.flat, liquid: d.liquid, still: d.still, ways: d.ways, shaped: d.shaped, plates: d.plates }))
 
 export interface TankResultsViewProps {
   data: TankResultsReply
@@ -397,20 +430,22 @@ export interface TankResultsViewProps {
   going?: boolean
   /** Compute the same tank standing still. */
   onStill?(): void
+  /** Compute the same tank with what waves mix the other way round. */
+  onWays?(): void
   /** The same run once more, by the program that is here now. */
   onAgain?(r: TankResult): void
   onOpenFile(path: string): void
   onView(s: ShownResult): void
 }
 
-export function TankResultsView({ data, other, t, going, onStill, onAgain, onOpenFile, onView }: TankResultsViewProps) {
+export function TankResultsView({ data, other, t, going, onStill, onWays, onAgain, onOpenFile, onView }: TankResultsViewProps) {
   const all = [...named(data, data.results, false), ...(other ? named(other, other.results, true) : [])]
   if (!all.length) return <p className="tank-empty" data-testid="tank-none">{t(going ? 'tank.waiting' : 'tank.none')}</p>
   return (
     <div data-testid="tank-results">
       <div className="tank-cards">
         {all.map((s) => (
-          <RunSummary key={s.result.dir} s={s} t={t} busy={going === true} onStill={onStill} onAgain={onAgain} onOpenFile={onOpenFile} onView={onView} />
+          <RunSummary key={s.result.dir} s={s} t={t} busy={going === true} onStill={onStill} onWays={onWays} onAgain={onAgain} onOpenFile={onOpenFile} onView={onView} />
         ))}
       </div>
       <LoadPlots results={all} flat={data.flat} t={t} />
@@ -432,7 +467,8 @@ export function TankVerifyView({ data, t, going, busy, onAgain, onOpenFile }: { 
     <div data-testid="tank-verify">
       {v.stale ? <div className="notice-card warning">{t('tank.reportStale')}</div> : null}
       <OlderCard made={v.made} t={t} busy={busy === true} onAgain={onAgain} />
-      {v.runs.some((r) => r.gentle) ? <GentleCard t={t} /> : null}
+      {v.runs.some((r) => r.gentle) ? <GentleCard t={t} mixed={v.runs.some((r) => r.mixing !== null)} /> : null}
+      {v.mixingWithheld ? <div className="notice-card warning" data-testid="tank-mixing-withheld"><span className="grow">{TANK_MIXING_WITHHELD[localeOf(t)]}</span></div> : null}
       {v.verdict ? (
         <div className="tank-verdict" data-testid="tank-verdict">
           <Markdown text={v.verdict} />

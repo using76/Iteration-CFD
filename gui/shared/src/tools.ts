@@ -57,6 +57,7 @@ export const TOOL_NAMES = [
   'tank_set',
   'tank_results',
   'tank_still',
+  'tank_mixing',
   'tank_fluid',
   'monitor_set',
   'monitor_read',
@@ -127,6 +128,7 @@ export const TOOL_META: Record<ToolName, ToolMeta> = {
   tank_set: { name: 'tank_set', kind: 'mutate', policy: 'ask', label: { ko: '탱크 만들기 · 고치기', en: 'Set up tank' } },
   tank_results: { name: 'tank_results', kind: 'read', policy: 'auto', label: { ko: '탱크 결과 읽기', en: 'Read tank results' } },
   tank_still: { name: 'tank_still', kind: 'long', policy: 'ask', label: { ko: '가만히 둔 탱크 계산', en: 'Run the tank standing still' } },
+  tank_mixing: { name: 'tank_mixing', kind: 'long', policy: 'ask', label: { ko: '파도 섞임을 바꾼 탱크 계산', en: 'Run the tank with wave mixing the other way' } },
   tank_fluid: { name: 'tank_fluid', kind: 'read', policy: 'auto', label: { ko: '액화가스 물성', en: 'Liquefied gas table' } },
   monitor_set: { name: 'monitor_set', kind: 'mutate', policy: 'ask', label: { ko: '측정 정하기', en: 'Set measurements' } },
   monitor_read: { name: 'monitor_read', kind: 'read', policy: 'auto', label: { ko: '측정 읽기', en: 'Read measurements' } },
@@ -172,6 +174,8 @@ export function summarizeToolCall(name: string, input: unknown, result: unknown,
       return ko ? `탱크 결과 읽음 (${String(i.path ?? '')})` : `Read tank results (${String(i.path ?? '')})`
     case 'tank_still':
       return ko ? `가만히 둔 탱크 계산 시작 (${String(i.path ?? '')})` : `Started the tank standing still (${String(i.path ?? '')})`
+    case 'tank_mixing':
+      return ko ? `파도 섞임을 바꾼 탱크 계산 시작 (${String(i.path ?? '')})` : `Started the tank with wave mixing the other way (${String(i.path ?? '')})`
     case 'monitor_set':
       return ko ? `측정 고침 (${String(i.path ?? '')})` : `Set measurements (${String(i.path ?? '')})`
     case 'monitor_read':
