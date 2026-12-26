@@ -1005,6 +1005,17 @@ Once a surface breaks the motion is chaotic, and neither solver repeats the valu
 
 X2 is missed because a surface that breaks weakly is taken not to break: there the mass can be more than ten times too low. The experiments X1 to X3 condensed vapour in spheres and cylinders; the runs are boxes. k is the speed at which heat passes the surface.
 
+**Against published experiments as they were** (the tank's shape, its filling and the motion are those of the experiment)
+
+| compared | bar | result |
+|---|---|---|
+| shut tank of liquid hydrogen (NASA, 1.76 m³), share of the pressing up that is lost again, nine tests | seven or more within 20 points | seven |
+| the same tank shaken hard, 38 mm: lowest pressure (measured 18.0 psia) | within 2 psi | 16.2 |
+| the same tank shaken gently, 13 mm: pressure after 250 s (measured 29.95 psia) | within 1.5 psi | 33.9, **MISSED** |
+| water in a lying cylinder, sideways force, twelve cases | 10 % (0.8, 1.6 Hz), 20 % (1.2, 2.4 Hz) | ten met; two at +16 and +17 %, **MISSED** |
+
+In a shut tank that is shaken gently the pressure falls far too little: **do not use the pressure of such a run as a prediction.** Shaken hard it mostly falls 8 to 15 points too far. The report on the cylinder does not say how slowly the sway grew, so 4 s was chosen by the measured force of the first six periods, which is not judged; with the two periods chosen at first, seven of twelve were met. The cases and the measured curves are in `ultrafast-mode/experiments/`.
+
 **When the evaporated mass is not judged**
 
 - The surface broke. It is not judged if either solver lacks the law of a breaking surface (`renewal`): the case has no `"layer": "age"`, or `ofgpu-vof` runs with a turbulence model. If both have it, the mass is judged at the end alone, by a bar of 25 %. For a motion that breaks hard the two were 11 % apart; for one that hardly breaks they saw the breaking begin at different times and were 52 % apart. Agreement is one law worked out twice, not a measured rate. The motion is always judged.
