@@ -130,7 +130,7 @@ describe('one row as a tank', () => {
 it('every warning and figure has words in both languages, and an unknown code is shown as it is', () => {
   for (const c of TANK_MAP_WARNINGS) for (const l of ['ko', 'en'] as const) expect(/[가-힣]/.test(tankMapWarning(c, l))).toBe(l === 'ko')
   for (const k of TANK_MAP_FIGURES) for (const l of ['ko', 'en'] as const) expect(/[가-힣]/.test(tankMapFigureWords(k, l).name)).toBe(l === 'ko')
-  expect(TANK_MAP_WARNINGS).toHaveLength(7)
+  expect(TANK_MAP_WARNINGS).toHaveLength(8)
   expect(tankMapWarning('newOne', 'ko')).toBe('newOne')
   expect(tankMapName('constructor.period', 'ko')).toBe('constructor.period')
 })

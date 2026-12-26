@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { z } from 'zod'
-import { BINARIES, ChatRequestSchema, DEFAULT_SESSION_SETTINGS, LlmSettingsPatchSchema, ONTOLOGY, PIPELINES, MESH_PRESETS, MODELS, RunPrecisionSchema, TankFormSchema, UiCommandSchema, type LlmStateView, type Principal, type ServerHello, type StartRunRequest } from '@cfd/shared'
+import { BINARIES, TANK_EXAMPLE_IDS, ChatRequestSchema, DEFAULT_SESSION_SETTINGS, LlmSettingsPatchSchema, ONTOLOGY, PIPELINES, MESH_PRESETS, MODELS, RunPrecisionSchema, TankFormSchema, UiCommandSchema, type LlmStateView, type Principal, type ServerHello, type StartRunRequest } from '@cfd/shared'
 import type { AgentService } from '../agent/types.js'
 import type { LlmSettingsHandle } from '../agent/llmSettings.js'
 import type { ServerConfig } from '../config.js'
@@ -21,6 +21,7 @@ import { readBoundaryTable, setPatchAt } from '../tools/guiBoundary.js'
 import { validateCaseBuffer } from '../tools/guiCase.js'
 import { readTank, saveTank, tankFluidReply, tankResults } from '../tools/tank.js'
 import { tankSea } from '../tools/tankSea.js'
+import { startTankStill } from '../tools/tankStill.js'
 import { checkTankMap, openMapRow, tankMap } from '../tools/tankMap.js'
 import type { ToolContext, ToolResult } from '../tools/context.js'
 import type { CaseSchema } from '../registry/schema.js'
@@ -116,8 +117,9 @@ function engineFailureStatus(code: string): number {
   return 400
 }
 
-const TankSaveSchema = z.object({ path: z.string(), form: TankFormSchema, baseHash: z.string().nullable(), create: z.boolean() })
+const TankSaveSchema = z.object({ path: z.string(), form: TankFormSchema, baseHash: z.string().nullable(), create: z.boolean(), example: z.enum(TANK_EXAMPLE_IDS).nullish() })
 
+const TankStillSchema = z.object({ path: z.string(), label: z.string().max(200).nullable(), sessionId: z.string().nullable() })
 const TankSeaSchema = z.object({ path: z.string(), form: TankFormSchema })
 const TankMapCheckSchema = z.object({ path: z.string(), over: z.array(z.string().min(3)).min(1).max(20) })
 const TankMapCaseSchema = z.object({ path: z.string(), axes: z.array(z.string()).min(1).max(20), values: z.array(z.number()).max(20) })
@@ -276,6 +278,12 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): Router {
     const p = query.get('path')
     if (!p) throw new HttpError(400, 'path is required')
     const r = await tankResults(p, httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  // The same tank without its motion, computed for the ratio of the two (GUI-11).
+  router.post('/api/tank/still', async (rc) => {
+    const r = await startTankStill(await rc.json(TankStillSchema), httpToolContext(deps, root))
     if (!r.ok) throw toolHttpError(r)
     return r.data
   })

@@ -116,6 +116,8 @@ describe.skipIf(!EXE)('with the program', () => {
     const move = Object.entries(f.motion!.moves).find(([, h]) => h.length === 1)![0]
     const check = async (over: string[]) => (await checkTankMap({ path: 'cases/t.jsonc', over }, ctx)).data as TankMapCheck
     expect(await check(['fill=0.25,0.5,0.75', `${move}.period=2,3`])).toMatchObject({ ran: true, ok: true, runs: 6, bad: 0 })
+    // GUI-11: the tank standing still, for the times it evaporates more.
+    expect(await check([`${move}.amplitude=0,3`])).toMatchObject({ ran: true, ok: true, runs: 2, bad: 0 })
     const bad = await check(['fill=0.5,1.5'])
     expect(bad.ok).toBe(false)
     expect(bad.lines.join(' ')).toMatch(/1\.5/)

@@ -13,6 +13,7 @@
 // No GPL-licensed source was consulted.
 import fsp from 'node:fs/promises'
 import path from 'node:path'
+import { replaceFile } from '../replaceFile.js'
 import { computeFlatNormals, emptyBounds, extendBounds, type Bounds } from './geometry.js'
 
 export type StlSolidRange = { name: string; first: number; count: number }
@@ -294,7 +295,7 @@ export async function writeStl(filePath: string, g: Pick<SurfaceRead, 'positions
       off += 50
     }
     await fsp.writeFile(tmp, buf)
-    await fsp.rename(tmp, filePath)
+    await replaceFile(tmp, filePath)
     return { warnings }
   }
   const solids = g.solids.length > 0 ? g.solids : [{ name: '', first: 0, count: g.indices.length / 3 }]
@@ -311,6 +312,6 @@ export async function writeStl(filePath: string, g: Pick<SurfaceRead, 'positions
     text += `endsolid ${renamed(s.name)}\n`
   }
   await fsp.writeFile(tmp, text, 'utf8')
-  await fsp.rename(tmp, filePath)
+  await replaceFile(tmp, filePath)
   return { warnings }
 }

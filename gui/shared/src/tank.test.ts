@@ -81,7 +81,8 @@ describe('the tank form: fluids and times', () => {
     const f = round({ flat: true, size: [0.02, 1, 0.8], level: 0.5, cells: [1, 50, 40], endTime: 3, accurateStep: 0.004 })
     const { quiet, busy } = tankCost({ ...f, evaporation: null, pressureSolver: { preconditioner: 'DIC', own: true } }).accurate
     expect([quiet < 2 * 25, busy > 25 / 2]).toEqual([true, true])
-    expect(tankCost(f).fast).toBeLessThan(2)
+    // Its own measurements stand in tankSpeed.test.ts.
+    expect(tankCost(f).fast.quiet).toBeLessThan(3)
   })
 })
 

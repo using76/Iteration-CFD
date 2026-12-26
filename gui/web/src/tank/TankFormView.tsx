@@ -3,7 +3,7 @@
 // The tank form: a function of the form's value, in the words of the person who
 // carries the liquid. The solver's own terms are under "자세히".
 import {
-  withTankSea, TANK_MAX_LOAD, tankNoteText, tankTime, tankTimeRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
+  withTankSea, TANK_BREAKING, TANK_MAX_LOAD, tankNoteText, tankTime, tankTimeRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
   type TankBaffle, type TankCryogen, type TankFluid, type TankFluidId, type TankFluidRange, type TankForm, type TankMove, type TankPhase, type TankWall, type TankWallPlace, type TankWords,
 } from '@cfd/shared'
 import { memo, useDeferredValue, useState, type ReactNode } from 'react'
@@ -578,7 +578,7 @@ export const cardLoad = (gpu: { state: string; load?: number | null } | null): n
 export function estimateText(f: TankForm, t: Translate): string {
   const cost = tankCost(f)
   const locale = localeOf(t)
-  return `${t('tank.fast')} ${wallTime(cost.fast, locale)}${!tankNeedsFast(f) ? `, ${t('tank.accurate')} ${tankTimeRange(cost.accurate, locale)}` : ''}`
+  return `${t('tank.fast')} ${tankTimeRange(cost.fast, locale)}${!tankNeedsFast(f) ? `, ${t('tank.accurate')} ${tankTimeRange(cost.accurate, locale)}` : ''}`
 }
 
 /** Beside "Accurate" of a tank in a file: the same answer sooner, for one press. */
@@ -621,6 +621,7 @@ export function RunCard({ form: f, t, onChange }: TankFormViewProps) {
         <dt title={t('tank.estimateNote')}>{t('tank.estimate')}</dt>
         <dd data-testid="tank-estimate" title={t('tank.estimateNote')}>{estimateText(f, t)}</dd>
       </dl>
+      {f.motion ? <p className="tank-hint" data-testid="tank-estimate-breaks">{t('tank.estimateBreaks', { times: String(TANK_BREAKING) })}</p> : null}
     </Card>
   )
 }

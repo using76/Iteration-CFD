@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import type { FsFileResponse, FsTreeNode, FsWriteRequest } from '@cfd/shared'
+import { replaceFile } from '../replaceFile.js'
 import { WorkspaceError, isHiddenDir, resolveInWorkspace } from './paths.js'
 
 export const MAX_FILE_BYTES = 8 * 1024 * 1024
@@ -146,7 +147,7 @@ export async function writeWorkspaceFile(root: string, req: FsWriteRequest): Pro
   await fsp.mkdir(path.dirname(r.abs), { recursive: true })
   const tmp = `${r.abs}.${process.pid}.${Date.now().toString(36)}.tmp`
   await fsp.writeFile(tmp, req.content, 'utf8')
-  await fsp.rename(tmp, r.abs)
+  await replaceFile(tmp, r.abs)
   const st = await fsp.stat(r.abs)
   return { path: r.rel, content: req.content, hash: sha1(req.content), mtime: st.mtimeMs, size: st.size }
 }

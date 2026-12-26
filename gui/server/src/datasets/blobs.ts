@@ -5,6 +5,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { ViewerDataset } from '@cfd/shared'
+import { replaceFile } from '../replaceFile.js'
 
 export interface BlobStoreOptions {
   dir: string
@@ -96,7 +97,7 @@ export class BlobStore {
     await fs.mkdir(path.dirname(file), { recursive: true })
     const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
     await fs.writeFile(tmp, buf)
-    await fs.rename(tmp, file)
+    await replaceFile(tmp, file)
     this.remember(`${datasetId}/${key}`, buf)
     return buf
   }
@@ -131,7 +132,7 @@ export class BlobStore {
       const file = path.join(dir, 'manifest.json')
       const tmp = `${file}.${process.pid}.tmp`
       await fs.writeFile(tmp, text)
-      await fs.rename(tmp, file)
+      await replaceFile(tmp, file)
     })
     this.manifestWrites.set(manifest.id, write)
     try {

@@ -1,7 +1,7 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
 // GUI-09 part B: the page of the map - its ranges and the time before a start, and what came out.
-import { newTankForm, parseTankMap, tankMapWays, type TankForm, type TankMapReply } from '@cfd/shared'
+import { newTankForm, parseTankMap, tankMapCheck, tankMapWays, type TankForm, type TankMapReply } from '@cfd/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { tx, type UiKey } from '../i18n/extra'
@@ -60,6 +60,33 @@ describe('what came out', () => {
     expect(text(cell(html, 0, 1)[1])).toContain('실패')
     for (const [y, x] of [[1, 1], [0, 2], [1, 2]]) expect(cell(html, y, x)[1]).toBe('')
     expect(cell(html, 0, 2)[0]).toContain('아직 풀지 않음')
+  })
+  it('UF-11: a trusted row may carry a warning: a note on its card, no star, not counted; plates ask the program for the period', () => {
+    const csv = ['run,fill,trust,warnings,evaporatedMass,breakingRatio,liquidHeight,error', '0,0.3,yes,nearBreaking,2,0.7,0.24,', '1,0.6,yes,,1,0.1,,'].join('\n')
+    const html = render(data({ table: parseTankMap(csv), wanted: 2 }))
+    expect(html).toMatch(/<p class="tank-hint" data-code="nearBreaking">수면이 부서지지는 않았지만/)
+    expect(cell(html, 0, 0)[0]).not.toContain('untrusted')
+    expect(text(cell(html, 0, 0)[1])).not.toContain('*')
+    expect(text(html)).not.toMatch(/믿을 수 없는 조건|개는 (그대로 )?믿/)
+    const lines = ['  natural period, fill=0.3 (0.24 m high): 1.6614 s; the run is 7.2 of them', '  natural period, fill=0.6 (0.4 m high): 13.1 s; the run is 2.2 of them, fewer than 5', '  natural period, fill=0.9 (0.7 m high): none', '3 of 3 can be run']
+    const check = tankMapCheck({ ran: true, ok: true, lines })
+    expect(check).toMatchObject({ runs: 3, bad: 0, lines: [], short: { n: 1, of: 3, end: 66 } })
+    const plated = { ...f, baffles: [{ axis: 'x', at: 1, from: [0, 0], to: [1, 0.3] }] as unknown as TankForm['baffles'] }
+    const setup = (c: typeof check | null) => renderToStaticMarkup(<TankMapSetup form={plated} ranges={[{ name: 'fill', from: 0.3, to: 0.9, count: 3 }]} verify="none" check={c} dirty={false} load={null} disabled={null} t={ko} onRanges={() => {}} onVerify={() => {}} onStart={() => {}} />)
+    expect(setup(null)).not.toContain('tank-map-short')
+    expect(text(setup(check))).toMatch(/3.*1.*66초 이상|66/)
+    expect(setup(check)).toContain('tank-map-short')
+    expect(tankMapCheck({ ran: true, ok: true, lines: ['3 of 3 can be run'] }).short).toBeNull()
+  })
+  it('GUI-11: times standing still, with its caveats beside it; the ranges say how to get it', () => {
+    const table = parseTankMap(CSV)!
+    const html = render(data({ table: { ...table, rows: table.rows.map((r, i) => ({ ...r, figures: { time: 10, ...(i ? { timesStill: 2 + i } : {}) } })) } }))
+    expect(text(cell(html, 1, 0)[1])).toMatch(/^ *3 /)
+    expect(html).toContain('data-testid="tank-map-still-note"')
+    const setup = (over: Partial<TankMapSetupProps>) => renderToStaticMarkup(<TankMapSetup form={f} ranges={tankMapWays(f)} verify="none" check={null} dirty={false} load={null} disabled={null} t={en} onRanges={() => {}} onVerify={() => {}} onStart={() => {}} {...({} as object)} {...over} />)
+    expect(setup({})).toContain('tank-map-from-still')
+    expect(setup({ ranges: [{ name: 'roll.amplitude', from: 0, to: 6, count: 3 }] })).not.toContain('tank-map-from-still')
+    expect(setup({ form: { ...f, evaporation: null } })).not.toContain('tank-map-from-still')
   })
   it('the evaporation drawn out to a day never stands without the sentence that it is no voyage’s', () => {
     for (const [t, words] of [[ko, /10초 동안의 평균.*어떤 항해의 증발률\(BOR\)도 아니니/], [en, /mean of 10 s drawn out to a day.*no voyage&#x27;s boil-off/]] as const) {

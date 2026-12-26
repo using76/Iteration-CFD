@@ -87,6 +87,8 @@ export function tankMapFault(ranges: readonly TankMapRange[], f: TankForm): { ko
     const [ko, en] = (['ko', 'en'] as const).map((l) => tankMapName(r.name, l))
     if (r.name === 'fill' && !(lo > 0 && hi < 1)) return { ko: `${ko}: 0 %와 100 % 사이여야 합니다.`, en: `${en}: it has to be between 0 % and 100 %.` }
     if (r.name === TANK_MAP_SEED && lo < 0) return { ko: `${ko}: 0 이상의 정수여야 합니다.`, en: `${en}: a whole number, 0 or more.` }
+    // An amplitude of 0 is the tank standing still, which the others are then held against.
+    if (r.name.endsWith('.amplitude') && lo === 0) continue
     if (r.name !== 'fill' && r.name !== TANK_MAP_SEED && seaWay(r.name) !== 'heading' && !(lo > 0)) return { ko: `${ko}: 0보다 커야 합니다.`, en: `${en}: it has to be above zero.` }
   }
   const n = tankMapRuns(ranges, f)
@@ -195,7 +197,7 @@ export function tankMapTime(f: TankForm, runs: number, verify: TankMapVerify, lo
   const at = (share: number) => {
     const map = 1 + runs * tankMapRowTime(cost.cells, f.endTime, f.shape !== 'box' || f.baffles.length > 0, share)
     if (verify === 'none') return map
-    if (verify === 'fine') return map + (checks * (cost.fast + finer.fast)) / (1 - Math.min(share, TANK_MAX_LOAD))
+    if (verify === 'fine') return map + checks * [cost, finer].reduce((sum, c) => sum + c.fast.quiet + (c.fast.busy - c.fast.quiet) * Math.min(share, 1), 0)
     return map + checks * tankCost(f, share).accurate.now
   }
   return { quiet: at(0), busy: at(0.8), now: load === null ? null : at(load) }
@@ -261,7 +263,7 @@ export function parseTankMap(text: string): TankMapTable | null {
 }
 
 /** The figures a map can be coloured by, in the order map.md looks for what it is about. */
-export const TANK_MAP_FIGURES = ['borPerDay', 'evaporatedMass', 'largestForce', 'largestAreaRatio', 'peakRate', 'largestMoment', 'pressureEnd', 'ventedMass', 'brokenShare'] as const
+export const TANK_MAP_FIGURES = ['borPerDay', 'evaporatedMass', 'timesStill', 'largestForce', 'largestAreaRatio', 'peakRate', 'largestMoment', 'pressureEnd', 'ventedMass', 'brokenShare'] as const
 export type TankMapFigure = (typeof TANK_MAP_FIGURES)[number]
 export const tankMapFigures = (t: TankMapTable): TankMapFigure[] => TANK_MAP_FIGURES.filter((k) => t.rows.some((r) => r.figures[k] !== undefined))
 
@@ -414,6 +416,7 @@ export function tankMapSpread(t: TankMapTable, figure: TankMapFigure): { names: 
 const FIGURE_WORDS: Record<TankMapFigure, [string, string, string]> = {
   borPerDay: ['하루로 늘린 증발률', 'Evaporation drawn out to a day', '%'],
   evaporatedMass: ['증발한 양', 'Evaporated mass', 'kg'],
+  timesStill: ['가만히 있을 때의 몇 배 증발했나', 'Evaporated, times standing still', ''],
   largestForce: ['탱크가 받은 가장 큰 힘', 'Largest force on the tank', 'N'],
   largestAreaRatio: ['수면이 가장 넓어진 배수', 'Largest surface over that at rest', ''],
   peakRate: ['가장 빠른 증발', 'Fastest evaporation', 'kg/s'],
@@ -424,8 +427,14 @@ const FIGURE_WORDS: Record<TankMapFigure, [string, string, string]> = {
 }
 export const tankMapFigureWords = (k: TankMapFigure, locale: Locale): { name: string; unit: string } => ({ name: FIGURE_WORDS[k][locale === 'ko' ? 0 : 1], unit: FIGURE_WORDS[k][2] })
 
-/** Why a row's evaporation is not to be trusted, by the program's code. */
+/** Said of a map's row and of a single run alike; it alone leaves a row trusted. */
+export const NEAR_BREAKING = {
+  ko: '수면이 부서지지는 않았지만 부서짐에 가까웠습니다. 대부분은 셀을 줄여도 부서지지 않지만, 부서지면 몇 배 더 증발합니다. 셀 크기를 반으로 줄여 다시 계산해 보세요',
+  en: 'the surface did not break but came near to it: most such runs hold with finer cells too, but one that breaks evaporates several times as much; compute it again with cells of half the size',
+}
+/** What the program warns of in a row, by its code; `trust` says whether the evaporation still holds. */
 const WARNING_WORDS: Record<string, [string, string]> = {
+  nearBreaking: [NEAR_BREAKING.ko, NEAR_BREAKING.en],
   surfaceBroke: ['수면이 부서졌습니다. 증발량은 잘해야 두 배 안팎으로 맞습니다', 'the surface broke: the evaporation is good to a factor of two at best'],
   closedAndBoiling: ['밀폐 탱크의 압력이 오르는 동안 벽에서 끓었습니다. 이런 끓음은 잰 자료가 없습니다', 'a closed tank boiled at its walls while its pressure rose; nothing measured is behind that'],
   underFivePeriods: ['액체가 다섯 번 출렁이기 전에 계산이 끝났습니다. 더 길게 계산하세요', 'the run ended before the liquid had swung five times: compute for longer'],
@@ -486,11 +495,19 @@ export interface TankMapCheck extends TankCheck {
   bad: number
   /** What the first of them says of the ship in its sea. */
   sea: TankSeaSaid | null
+  /** The fills whose runs end before five of the liquid's own periods, by the program itself, which counts the plates too; null when it said of none. */
+  short: TankMapShort | null
+}
+/** From "natural period, fill=0.3 (0.24 m high): 1.6614 s; the run is 2.2 of them, fewer than 5". */
+function saidShort(lines: readonly string[]): TankMapShort | null {
+  const all = lines.map((l) => /^ *natural period, .*: (?:([\d.eE+-]+) s; the run is \S+ of them(, fewer than \d+)?|none)/.exec(l)).filter((m) => m !== null)
+  const few = all.filter((m) => m[2])
+  return few.length ? { n: few.length, of: all.length, end: roundUp(TANK_MAP_PERIODS * Math.max(...few.map((m) => Number(m[1])))) } : null
 }
 /** What `map -check` printed: how many can be run, and the lines that say why the others cannot. */
 export function tankMapCheck(check: TankCheck): TankMapCheck {
   const said = check.lines.map((l) => /^(\d+) of (\d+) can be run$/.exec(l)).find((m) => m !== null)
   const [good, runs] = said ? [Number(said[1]), Number(said[2])] : [0, 0]
   const reasons = check.lines.filter((l) => /^ {2}\S+=\S+: /.test(l)).map((l) => l.trim())
-  return { ...check, ok: said ? good === runs : check.ok, lines: said ? reasons : check.lines, runs, bad: runs - good, sea: tankSeaSaid(check.lines) }
+  return { ...check, ok: said ? good === runs : check.ok, lines: said ? reasons : check.lines, runs, bad: runs - good, sea: tankSeaSaid(check.lines), short: saidShort(check.lines) }
 }

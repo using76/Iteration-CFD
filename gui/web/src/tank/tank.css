@@ -173,3 +173,8 @@ circle.tank-line.accurate { fill: var(--tank-accurate); }
 .tank-by.chosen { color: var(--fg-muted); border: 1px solid var(--border-strong); border-radius: var(--radius-md); padding: 0 5px; }
 .tank-sources { padding-left: 1.6em; }
 .tank-take { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin: 4px 0 8px; }
+
+/* Beside the same tank standing still (GUI-11). */
+.tank-still { border: 1px solid var(--border-strong); border-radius: var(--radius-md); padding: 8px 10px; margin: 8px 0; }
+.tank-still p { margin: 0 0 4px; }
+.tank-still-line { font-size: var(--fs-lg, 15px); font-weight: 600; }

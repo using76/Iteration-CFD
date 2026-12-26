@@ -3,11 +3,12 @@
 // What the runs of a tank gave, each number with the table it is from, whether
 // that run came to its end, and what the program itself said of it.
 import { useState } from 'react'
-import { barOf, type TankCurve, type TankPlate, type TankResult, type TankResultsReply, type TankVerify, type TankWallLoad } from '@cfd/shared'
+import { barOf, NEAR_BREAKING, type TankCurve, type TankPlate, type TankResult, type TankResultsReply, type TankStill, type TankVerify, type TankWallLoad } from '@cfd/shared'
 import { basename, type Translate } from '../app/hooks'
 import { Markdown } from '../assistant/Markdown'
 import { Icon } from '../components/common/Icon'
 import { Pick, shown } from './fields'
+import { localeOf } from './TankFormView'
 import { PlotLegend, TankPlot, type PlotLine } from './TankPlot'
 
 /** A result with the name of the tank it is of; `other` is the one laid over. */
@@ -18,6 +19,8 @@ export interface ShownResult {
   other: boolean
   flat: boolean
   liquid: string | null
+  /** The fast run beside the same tank standing still. */
+  still?: TankStill | null
   /** The case's own tank inside the block, and its baffles. */
   shaped: boolean
   plates: TankPlate[]
@@ -35,6 +38,30 @@ export function evaporation(r: TankResult): { mass: number; perHour: number } | 
   const mass = last(column(r, 'evaporatedMass'))
   if (mass === null || !(r.reached > 0)) return null
   return { mass, perHour: (mass / r.reached) * 3600 }
+}
+
+/** How many times more than the same tank standing still, or the button that finds out. */
+export function StillFacts({ q, t, busy, onRun }: { q: TankStill; t: Translate; busy: boolean; onRun?(): void }) {
+  const locale = localeOf(t)
+  const said = q.state === 'there' ? q.said : null
+  return (
+    <div className="tank-still" data-testid="tank-still" data-state={q.state}>
+      {said ? (
+        <>
+          <p className="tank-still-line" data-testid="tank-still-line">{said.line[locale]}</p>
+          <p className="tank-hint">{t('tank.still.masses', { moved: shown(q.moved!, 3), still: shown(q.still!, 3) })}</p>
+          {said.cautions.map((c) => <p className="tank-hint" key={c.en}>{c[locale]}</p>)}
+        </>
+      ) : (
+        <>
+          <p>{t(q.state === 'running' ? 'tank.still.running' : q.state === 'changed' ? 'tank.still.changed' : q.state === 'wait' ? 'tank.still.wait' : q.state === 'old' ? 'tank.still.old' : 'tank.still.missing')}</p>
+          {onRun && (q.state === 'missing' || q.state === 'old') ? (
+            <button className="btn btn-sm" data-testid="tank-still-run" disabled={busy} onClick={onRun}><Icon name="zap" size={12} /> {t('tank.still.button')}</button>
+          ) : null}
+        </>
+      )}
+    </div>
+  )
 }
 
 /** What a closed tank's gas did, from the first row to the last. */
@@ -241,7 +268,7 @@ export function lineName(s: ShownResult, t: Translate): string {
   return `${t(s.result.kind === 'fast' ? 'tank.fast' : 'tank.accurate')}${s.other ? ` (${s.name})` : ''}`
 }
 
-function RunSummary({ s, t, onOpenFile, onView }: { s: ShownResult; t: Translate; onOpenFile(path: string): void; onView(s: ShownResult): void }) {
+function RunSummary({ s, t, busy, onStill, onOpenFile, onView }: { s: ShownResult; t: Translate; busy: boolean; onStill?(): void; onOpenFile(path: string): void; onView(s: ShownResult): void }) {
   const r = s.result
   const e = evaporation(r)
   const time = { t: shown(r.reached), end: r.endTime === null ? '?' : shown(r.endTime) }
@@ -262,11 +289,13 @@ function RunSummary({ s, t, onOpenFile, onView }: { s: ShownResult; t: Translate
             <dd>{shown(e.perHour)} kg/h</dd>
           </dl>
           {e.mass < 0 ? <p className="tank-hint" data-testid="tank-condensed">{t('tank.condensed')}</p> : null}
+          {r.kind === 'fast' && s.still ? <StillFacts q={s.still} t={t} busy={busy} onRun={s.other ? undefined : onStill} /> : null}
           <GasFacts r={r} t={t} />
           <WallFacts r={r} t={t} />
           <BoiledFacts r={r} t={t} />
           <BoilOff r={r} t={t} />
           {r.broke ? <div className="notice-card warning" data-testid="tank-broke">{t('tank.broke')}</div> : null}
+          {r.nearBreaking ? <p className="tank-hint" data-testid="tank-near-breaking">{localeOf(t) === 'ko' ? NEAR_BREAKING.ko : NEAR_BREAKING.en}.</p> : null}
         </>
       ) : null}
       <LoadFacts r={r} t={t} />
@@ -338,7 +367,7 @@ export function TankPlots({ results, flat, t }: { results: ShownResult[]; flat: 
   )
 }
 
-const named = (d: TankResultsReply, results: TankResult[], other: boolean): ShownResult[] => results.map((result) => ({ result, axes: d.axes, name: basename(d.path).replace(/\.jsonc$/i, ''), other, flat: d.flat, liquid: d.liquid, shaped: d.shaped, plates: d.plates }))
+const named = (d: TankResultsReply, results: TankResult[], other: boolean): ShownResult[] => results.map((result) => ({ result, axes: d.axes, name: basename(d.path).replace(/\.jsonc$/i, ''), other, flat: d.flat, liquid: d.liquid, still: d.still, shaped: d.shaped, plates: d.plates }))
 
 export interface TankResultsViewProps {
   data: TankResultsReply
@@ -346,18 +375,20 @@ export interface TankResultsViewProps {
   t: Translate
   /** A run of this tank is going on. */
   going?: boolean
+  /** Compute the same tank standing still. */
+  onStill?(): void
   onOpenFile(path: string): void
   onView(s: ShownResult): void
 }
 
-export function TankResultsView({ data, other, t, going, onOpenFile, onView }: TankResultsViewProps) {
+export function TankResultsView({ data, other, t, going, onStill, onOpenFile, onView }: TankResultsViewProps) {
   const all = [...named(data, data.results, false), ...(other ? named(other, other.results, true) : [])]
   if (!all.length) return <p className="tank-empty" data-testid="tank-none">{t(going ? 'tank.waiting' : 'tank.none')}</p>
   return (
     <div data-testid="tank-results">
       <div className="tank-cards">
         {all.map((s) => (
-          <RunSummary key={s.result.dir} s={s} t={t} onOpenFile={onOpenFile} onView={onView} />
+          <RunSummary key={s.result.dir} s={s} t={t} busy={going === true} onStill={onStill} onOpenFile={onOpenFile} onView={onView} />
         ))}
       </div>
       <LoadPlots results={all} flat={data.flat} t={t} />

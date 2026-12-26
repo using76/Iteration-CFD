@@ -48,7 +48,7 @@ describe('before the start of a map', () => {
     expect(text(render({ ...box, endTime: 1 }, {}, en))).toMatch(/at 8 of the 8 fills/)
   })
   it('a sea: its ways, its length, and the ship of the first combination', () => {
-    const check = { ran: true, ok: true, lines: [], runs: 5, bad: 0, sea: { significant: { surge: 0, sway: 1, heave: 1, roll: 5.21, pitch: 0.31, yaw: 0 }, acceleration: 1.32, at: 512, peaks: 100 } }
+    const check = { ran: true, ok: true, lines: [], runs: 5, bad: 0, short: null, sea: { significant: { surge: 0, sway: 1, heave: 1, roll: 5.21, pitch: 0.31, yaw: 0 }, acceleration: 1.32, at: 512, peaks: 100 } }
     const html = render(sea(), { ranges: tankMapWays(sea()).slice(4), check })
     expect(html).not.toContain('tank-map-short')
     for (const id of ['Hs', 'Tp', 'heading', 'seed']) expect(html).toContain(`data-testid="tank-map-vof.motion.spectrum.${id}"`)

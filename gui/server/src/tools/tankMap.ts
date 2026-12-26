@@ -4,7 +4,7 @@
 // rows as a case of its own. The map is a run like any other: the server's, whether or not a page looks at it.
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { isJsonCase, parseTankMap, tankEdits, TANK_MAP_BINARY, tankMapAsked, tankMapAxis, tankMapCheck, tankMapLabel, tankMapProgress, tankNotes, tankOfMapRow, type TankMapReply, type TankMapTable } from '@cfd/shared'
+import { isJsonCase, parseTankMap, tankEdits, TANK_MAP_BINARY, tankMapAsked, tankMapAxis, tankMapCheck, tankMapLabel, tankMapProgress, tankNotes, tankOfMapRow, TANK_MOVES, withTimesStill, type TankMapReply, type TankMapTable } from '@cfd/shared'
 import { writeWorkspaceFile } from '../workspace/fs.js'
 import { fail, okResult, type ToolContext, type ToolResult } from './context.js'
 import { resolveTool } from './paths.js'
@@ -43,7 +43,9 @@ export async function tankMap(input: string, ctx: ToolContext): Promise<ToolResu
   // Until it has written its first rows, the table there is an earlier map's.
   const since = run ? Date.parse(run.startedAt) : null
   const own = found !== null && !(since !== null && found.at < since)
-  const table = own ? found.table : null
+  const read = own && found.table?.axes.some((a) => a.endsWith('.amplitude')) ? (await readCase(await fsp.readFile(r.path.abs, 'utf8'), ctx)).read : null
+  const form = read?.ok && read.form.evaporation ? read.form : null
+  const table = !own ? null : found.table && form ? withTimesStill(found.table, TANK_MOVES.filter((m) => form.motion?.moves[m].length)) : found.table
   const done = table?.rows.length ?? 0
   const wanted = axes.length && axes.every((a) => a !== null) ? axes.reduce((n, a) => n * a!.values.length, 1) : done
   const lines = run ? ctx.runs.log(run.id, Math.max(1, run.logLines - LAST_LINES), LAST_LINES + 1).lines.map((l) => l.text) : []

@@ -6,6 +6,7 @@ import path from 'node:path'
 import { applyEdits, findNodeAtLocation, modify, parseTree, type JSONPath, type Node } from 'jsonc-parser'
 import { caseSides, driversFor, getModel, isJsonCase, isTankNamed, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, readTankForm, tankBoilingFaults, tankBoilingKeys, tankGasFaults, tankLoadFaults, tankLoadKeys, tankSeaFaults, tankSeaKeys, tankPointNear, cartesianMgFaults, tankMayShut, tankShutPlates, tankTooWarm, BULK_SUPERHEAT, tankWallFaults, tankWallKeys, withoutBoiling, withoutLoads, withPlainWalls, withTankNumbers, type CaseFormat, type Problem, type TankSaturated } from '@cfd/shared'
 import { z } from 'zod'
+import { replaceFile } from '../replaceFile.js'
 import { caseInfoFromText, type CaseJsoncInfo } from '../formats/casejsonc.js'
 import { getOptionalSchema, schemaFileFor, type CaseSchemaFile } from '../registry/schema.js'
 import { errorMessage, fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
@@ -834,7 +835,7 @@ export const caseEdit: ToolDef<typeof EditSchema> = {
     if (preview.before === preview.after) return okResult({ ...base, applied: false, unchanged: true })
     const tmp = `${preview.abs}.${process.pid}.tmp`
     await fsp.writeFile(tmp, preview.after, 'utf8')
-    await fsp.rename(tmp, preview.abs)
+    await replaceFile(tmp, preview.abs)
     ctx.hub.broadcast({ t: 'fs.changed', paths: [preview.relPath] })
     broadcastProblems(ctx, preview.relPath, preview.report.problems)
     return okResult({ ...base, applied: true }, { diff: { path: preview.relPath, before: preview.before, after: preview.after, applied: true } })

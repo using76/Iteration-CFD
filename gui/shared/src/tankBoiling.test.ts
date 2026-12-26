@@ -73,7 +73,7 @@ describe('the form', () => {
     const [f, g] = [still({ kind: 'temperature', T: T + 5 }, { top: 'open' }), on(still({ kind: 'temperature', T: T + 5 }, { top: 'open' }))]
     expect([tankAccurateBar(f), tankAccurateBar(g), tankNamedBar({ ...g, fluid: { ...N2, named: true } })]).toEqual([null, 'walls', false])
     expect(tankSummary(g)).toMatchObject({ onlyFastSolver: 'walls', wallBoiling: { computed: true, liquidMayBeAboveBoiling_K: 2 } })
-    expect((tankCost(g).fast - 0.5) / (tankCost(f).fast - 0.5)).toBeCloseTo(1.31, 6)
+    expect((tankCost(g).fast.quiet - 1) / (tankCost(f).fast.quiet - 1)).toBeCloseTo(1.31, 6)
   })
 
   it('is switched on by the change that makes the wall hot enough, once, and off with what it needs', () => {

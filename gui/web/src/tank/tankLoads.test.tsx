@@ -80,10 +80,10 @@ describe('the results', () => {
   })
   const point = (c: Partial<TankPressure> = {}): TankPressure => ({ name: 'P1', largest: { value: 10400, t: 1 }, steps: 3, lasts: 0.004, peaks: 20, tenth: 3700, impulse: 95, impulseLasts: 0.12, impact: 'steps', curve: curve([0, 10400, 100]), ...c })
   const result = (c: Partial<TankResult>): TankResult => ({
-    kind: 'fast', dir: 'cases/a_ultrafast', source: 'cases/a_ultrafast/tankHistory.csv', history: { columns: ['t'], rows: [[0], [2]], total: 2 } as TankResult['history'], reached: 2, endTime: 2, state: 'whole', runId: null, stale: false, said: [], broke: false, liquidMass: 400, viewer: null, boilOff: null, walls: null, loads: null, pressures: null, ...c,
+    kind: 'fast', dir: 'cases/a_ultrafast', nearBreaking: false, source: 'cases/a_ultrafast/tankHistory.csv', history: { columns: ['t'], rows: [[0], [2]], total: 2 } as TankResult['history'], reached: 2, endTime: 2, state: 'whole', runId: null, stale: false, said: [], broke: false, liquidMass: 400, viewer: null, boilOff: null, walls: null, loads: null, pressures: null, ...c,
   })
   const show = (c: Partial<TankResult>, t = ko) => {
-    const data: TankResultsReply = { path: 'cases/a.jsonc', axes: [0, 1, 2], flat: false, liquid: 'water', shaped: false, plates: [], results: [result(c)], verify: null }
+    const data: TankResultsReply = { path: 'cases/a.jsonc', axes: [0, 1, 2], flat: false, liquid: 'water', shaped: false, plates: [], results: [result(c)], verify: null, still: null }
     return renderToStaticMarkup(<TankResultsView data={data} other={null} t={t} onOpenFile={() => {}} onView={() => {}} />)
   }
 

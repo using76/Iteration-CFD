@@ -11,8 +11,8 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import {
   barOf, tankHitTime, tankSureTime, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankColumnPlaces, tankExtent, tankForceBalance, tankPeriods, tankPlaceHasHeight, tankPointOn, tankWallPlaces, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
-  paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, withTankSea, WALL_U_START, withBoilingDefault, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankHistory, type TankHitRule, type TankImpact, type TankWallPlace, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
-  TANK_EXAMPLE_IDS, TANK_EXAMPLE_IS, tankExample, TANK_MG, tankTakesMg, withTankPreconditioner, withTankPressure,
+  paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, withTankSea, WALL_U_START, withBoilingDefault, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankStill, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankHistory, type TankHitRule, type TankImpact, type TankWallPlace, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
+  NEAR_BREAKING, tankBegunComment, tankBegunFrom, type TankExampleId, TANK_EXAMPLE_IDS, TANK_EXAMPLE_IS, tankExample, TANK_MG, tankTakesMg, withTankPreconditioner, withTankPressure,
 } from '@cfd/shared'
 import { applyEdits, modify } from 'jsonc-parser'
 import { z } from 'zod'
@@ -26,6 +26,7 @@ import { broadcastProblems, compactArrays, validateCaseText } from './case.js'
 import { errorMessage, fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
 import { resolveTool } from './paths.js'
 import { chosenShip } from './tankSea.js'
+import { startTankStill, tankStill } from './tankStill.js'
 import { caseFluid, tankFluidAt, tankFluidRanges, withFluidLine } from './tankFluid.js'
 
 const FORMATTING = { insertSpaces: true, tabSize: 2, eol: '\n' }
@@ -62,7 +63,7 @@ export async function readCase(text: string, ctx: ToolContext) {
 
 async function reply(rel: string, text: string, ctx: ToolContext): Promise<TankCaseReply> {
   const { read, words } = await readCase(text, ctx)
-  return { path: rel, hash: sha1(text), form: read.ok ? read.form : null, reason: read.ok ? null : read.reason, reasonKo: words?.ko ?? null, notes: read.ok ? tankNotes(read.form) : [], summary: read.ok ? tankSummary(read.form) : null, ...built(ctx) }
+  return { path: rel, hash: sha1(text), form: read.ok ? read.form : null, reason: read.ok ? null : read.reason, reasonKo: words?.ko ?? null, notes: read.ok ? tankNotes(read.form) : [], summary: read.ok ? tankSummary(read.form) : null, begunFrom: tankBegunFrom(text), ...built(ctx) }
 }
 
 export async function readTank(input: string, ctx: ToolContext): Promise<ToolResult> {
@@ -107,7 +108,12 @@ export interface TankSave {
   /** The hash the form was read at; null with `create`. */
   baseHash: string | null
   create: boolean
+  /** With `create`: the example the form began as, kept in a comment. */
+  example?: TankExampleId | null
 }
+
+/** ultrafast-mode/src/history.rs NEAR. */
+const NEAR = 0.5
 
 /** Write the form into its case, or into a new one, and check what was written. */
 export async function saveTank(input: TankSave, ctx: ToolContext): Promise<ToolResult> {
@@ -134,6 +140,8 @@ export async function saveTank(input: TankSave, ctx: ToolContext): Promise<ToolR
     const schema = path.relative(path.dirname(abs), path.join(ctx.workspaceRoot, 'docs', 'schema', 'case-1.json')).split(path.sep).join('/')
     after = newTankCase(form, schema)
     if (!isTankNamed(parseJsonc(after).json)) after = withFluidLine(after, line)
+    // Before the first line that is no comment.
+    if (input.example) after = after.replace(/^\{/m, () => `${tankBegunComment(input.example!)}{`)
   } else {
     before = await fsp.readFile(abs, 'utf8')
     if (input.baseHash !== null && sha1(before) !== input.baseHash) return fail('CONFLICT', `${rel} was changed since the form was opened: open it again`)
@@ -191,6 +199,7 @@ async function result(kind: TankResultKind, dir: string, ctx: ToolContext, opts:
   const log = run ? ctx.runs.log(run.id, 1, 5000, SAID).lines.map((l) => l.text) : []
   const words = tankRunWords(log)
   const breaking = whole.columns.indexOf('breakingLoss')
+  const ratio = whole.columns.indexOf('breakingRatio')
   const volume = whole.rows[0][whole.columns.indexOf('liquidVolume')]
   const names = await fsp.readdir(path.join(ctx.workspaceRoot, dir)).catch(() => [] as string[])
   // Both programs count the heat a breaking surface let through under this name.
@@ -200,7 +209,7 @@ async function result(kind: TankResultKind, dir: string, ctx: ToolContext, opts:
     kind, dir, source: `${dir}/tankHistory.csv`, history: thinTankHistory(whole, TANK_PLOT_ROWS), reached, endTime,
     state: live ? 'running' : endTime !== null && reached < endTime * (1 - 1e-6) ? 'stopped' : 'whole',
     runId: run?.id ?? null, stale: opts.caseTime > (run ? Date.parse(run.startedAt) : (await fsp.stat(file)).mtimeMs), said: words.said,
-    broke, liquidMass, ...(await loadsOf(dir, ctx, { whole, breaking, live, since: run ? Date.parse(run.startedAt) : null, log, period: opts.period, short: opts.short, sure: opts.sure, places: opts.places })), walls: tankWallHeat(whole), boilOff: tankBoilOff({ history: whole, reached, liquidMass, broke }),
+    broke, nearBreaking: broke === false && ratio >= 0 && whole.rows.some((v) => (v[ratio] ?? 0) > NEAR), liquidMass, ...(await loadsOf(dir, ctx, { whole, breaking, live, since: run ? Date.parse(run.startedAt) : null, log, period: opts.period, short: opts.short, sure: opts.sure, places: opts.places })), walls: tankWallHeat(whole), boilOff: tankBoilOff({ history: whole, reached, liquidMass, broke }),
     viewer: names.some((n) => n.endsWith('.pvd')) ? `${dir}/${names.find((n) => n.endsWith('.pvd'))}` : names.some((n) => /^\d/.test(n)) ? dir : null,
   }
 }
@@ -277,7 +286,8 @@ export async function tankResults(input: string, ctx: ToolContext): Promise<Tool
     const runs = (await Promise.all([result('fast', `${dir}/fast`, ctx, at), second])).filter((x) => x !== null)
     verify = { dir, source, markdown, verdict: markdown.split('\n').find((l) => /^\*\*(결론|Outcome)/.test(l)) ?? '', stale: caseTime > (run ? Date.parse(run.startedAt) : (await fsp.stat(path.join(ctx.workspaceRoot, source))).mtimeMs), runs }
   }
-  return okResult({ path: r.path.rel, axes: read.ok ? read.frame.axes : [0, 1, 2], flat: read.ok && read.frame.flat, liquid, shaped: typeof json?.vof?.tank === 'object' && json.vof.tank !== null, plates: platesOf(json?.vof?.tank?.baffles), results, verify } satisfies TankResultsReply)
+  const still = await tankStill({ rel: r.path.rel, json, form: read.ok ? read.form : null, caseTime, fast: results.find((x) => x.kind === 'fast') ?? null }, ctx)
+  return okResult({ path: r.path.rel, axes: read.ok ? read.frame.axes : [0, 1, 2], flat: read.ok && read.frame.flat, liquid, shaped: typeof json?.vof?.tank === 'object' && json.vof.tank !== null, plates: platesOf(json?.vof?.tank?.baffles), results, verify, still } satisfies TankResultsReply)
 }
 
 // ---------------------------------------------------------------------------
@@ -289,7 +299,7 @@ const ReadSchema = z.object({ path: z.string().describe('Workspace-relative .jso
 export const tankRead: ToolDef<typeof ReadSchema> = {
   name: 'tank_read',
   description:
-    "Read a sloshing tank (a .jsonc case with a vof block) in plain terms: shape and sizes, liquid level, fluids, motion, evaporation, walls (also heat from outside, and a heat of their own), cells. Also computed: volume and mass of the liquid, percent full, the liquid's own first period along and across the ship, estimated run times, whether the force on the tank is computed and the pressure points, and notes (a plate without a hole that parts the tank into closed rooms, which the program refuses, a motion within 20 % of the own period, walls the two programs read differently, what the accurate program cannot run, walls whose heat comes out too small because boiling or rising liquid is not in the program). Lengths are along the ship, across it and up, from the middle of the tank's floor. A case the form cannot show comes back with form null and the reason: use case_read and case_edit there.",
+    "Read a sloshing tank (a .jsonc case with a vof block) in plain terms: shape and sizes, liquid level, fluids, motion, evaporation, walls (also heat from outside, and a heat of their own), cells. Also computed: volume and mass of the liquid, percent full, the liquid's own first period along and across the ship, estimated run times, for a tank begun from an example what of it was published and what was our choice (begunFrom: the numbers it began with, not those changed since), whether the force on the tank is computed and the pressure points, and notes (a plate without a hole that parts the tank into closed rooms, which the program refuses, a motion within 20 % of the own period, walls the two programs read differently, what the accurate program cannot run, walls whose heat comes out too small because boiling or rising liquid is not in the program). Lengths are along the ship, across it and up, from the middle of the tank's floor. A case the form cannot show comes back with form null and the reason: use case_read and case_edit there.",
   schema: ReadSchema,
   run: (input, ctx) => readTank(input.path, ctx),
 }
@@ -480,7 +490,7 @@ export const tankSet: ToolDef<typeof SetSchema> = {
     if (input.momentsAbout_m && !next.loads) return fail('INVALID', 'momentsAbout_m belongs to loads: state loads true with it')
     const lost = input.pressurePoints?.find((p) => !placeOf(next, p))
     if (lost) return fail('INVALID', `the pressure point "${lost.name}" has no place: state at_m, or a wall of this tank (${tankWallPlaces(next).map((w) => w.replace(/^plate(\d+)([-+])$/, (_, i, s) => `plate ${s === '-' ? '-' : ''}${Number(i) + 1}`)).join(', ')}) and height_m`)
-    const saved = await saveTank({ path: input.path, form: next, baseHash, create: input.create }, ctx)
+    const saved = await saveTank({ path: input.path, form: next, baseHash, create: input.create, example: input.create ? input.example : null }, ctx)
     if (saved.ok && from) {
       const say = (w: TankWords) => tankWords(w, ctx.settings.locale)
       const list = (published: boolean) => from.facts.filter((f) => f.by.length > 0 === published).map((f) => `${say(f.what)}: ${say(f.value)}${published ? ` (${f.by.map((i) => from.sources[i].url).join(', ')})` : ''}`)
@@ -546,7 +556,7 @@ function digest(r: TankResult): Record<string, unknown> {
     // The number and its caveat are one value: neither can be read without the other.
     boilOff: boilOff && `${Number(boilOff.perDay.toPrecision(3))} % of the starting liquid a day (${boilOff.of === 'vented' ? 'gas the vent let out' : 'evaporated at a held pressure'}, ${Number(boilOff.kg.toPrecision(4))} kg in ${Number(boilOff.seconds.toPrecision(4))} s). ${boilOff.caveat.en}`,
     ...digestLoads(r),
-    surfaceBroke: r.broke, programSaid: r.said, runId: r.runId, viewer: r.viewer,
+    surfaceBroke: r.broke, ...(r.nearBreaking ? { nearBreaking: NEAR_BREAKING.en } : {}), programSaid: r.said, runId: r.runId, viewer: r.viewer,
   }
 }
 
@@ -580,10 +590,36 @@ function digestLoads(r: TankResult): Record<string, unknown> {
 
 const WARN_BOR = 'evaporation, vented mass and boil-off hold for this motion, this length of run and this age of the warm layer only and must not be given as the boil-off rate of a ship: whenever you say one, say the length of the run and its caveat in the same sentence or the next'
 
+const STILL_STATES: Record<Exclude<TankStill['state'], 'there'>, string> = {
+  missing: 'no run of the same tank standing still is there: tank_still computes one, and then this tells how many times more the moving tank evaporated',
+  old: 'the still run that is there is of another state of the case or by another build of the program: tank_still computes it again',
+  running: 'the still tank is being computed: ask again when its run has ended',
+  changed: 'the case was changed after the moving run began: run it again first',
+  wait: 'the moving run is not at its end',
+}
+/** The comparison as the assistant may tell it: the ratio only in the digits it carries, and never without what stands beside it. */
+const stillWords = (q: TankStill) =>
+  q.state === 'there' && q.said
+    ? { say: q.said.line, movingTank_kg: q.moved, stillTank_kg: q.still, difference_kg: q.said.difference, stillFrom: q.source, sayWithIt: q.said.cautions, note: 'give the ratio only as "say" has it, and the words of sayWithIt in the same answer' }
+    : { state: q.state, why: STILL_STATES[q.state as Exclude<TankStill['state'], 'there'>], ...(q.runId ? { runId: q.runId } : {}) }
+
+export const tankStillTool: ToolDef<typeof ReadSchema> = {
+  name: 'tank_still',
+  description:
+    'Answers "how much more does it evaporate because it sloshes": runs the same tank without its motion (ofgpu-ultrafast, same cells, same time) in a folder of its own beside the case. First run the moving tank itself; then call this, run_wait on the runId, and read besideStandingStill of tank_results. Not needed where tank_results has the comparison already.',
+  schema: ReadSchema,
+  async run(input, ctx) {
+    const r = await startTankStill({ path: input.path, label: ctx.settings.locale === 'ko' ? '가만히 둔 탱크' : 'The tank standing still' }, ctx)
+    if (!r.ok) return r
+    const { path: file, run } = r.data as { path: string; run: RunInfo }
+    return okResult({ path: file, runId: run.id, status: run.status }, { runId: run.id })
+  },
+}
+
 export const tankResultsTool: ToolDef<typeof ReadSchema> = {
   name: 'tank_results',
   description:
-    "What the runs of a sloshing tank gave: for the fast and the accurate program the path of the liquid's centre of mass, the surface area, the evaporated mass and its mean rate, in a closed tank the gas pressure, saturation, temperatures and the vented mass, the boil-off a day with its caveat, where walls pass heat that heat, their temperature and what of it came from outside, what boiled at them, the largest force and moment on the tank with their times and whether the forces add up, the pressure at the points of the case with the words that must go with a wave's hit, whether the run came to its end, whether the surface broke, and the program's own remarks; and the verdict and text of verify.md when the two were compared. Each number names its file. Explain with these numbers and pass on programSaid, state, caseChangedSince and the caution.",
+    "What the runs of a sloshing tank gave: for the fast and the accurate program the path of the liquid's centre of mass, the surface area, the evaporated mass and its mean rate, in a closed tank the gas pressure, saturation, temperatures and the vented mass, the boil-off a day with its caveat, where walls pass heat that heat, their temperature and what of it came from outside, what boiled at them, how many times more it evaporated than the same tank standing still, the largest force and moment on the tank with their times and whether the forces add up, the pressure at the points of the case with the words that must go with a wave's hit, whether the run came to its end, whether the surface broke, and the program's own remarks; and the verdict and text of verify.md when the two were compared. Each number names its file. Explain with these numbers and pass on programSaid, state, caseChangedSince and the caution.",
   schema: ReadSchema,
   async run(input, ctx) {
     const r = await tankResults(input.path, ctx)
@@ -593,6 +629,7 @@ export const tankResultsTool: ToolDef<typeof ReadSchema> = {
     const broke = [...d.results, ...(d.verify?.runs ?? [])].some((x) => x.broke)
     return okResult({
       path: d.path, runs: d.results.map(digest),
+      ...(d.still ? { besideStandingStill: stillWords(d.still) } : {}),
       verify: d.verify && { source: d.verify.source, verdict: d.verify.verdict, caseChangedSince: d.verify.stale, report: d.verify.markdown.slice(0, 12_000) },
       caution: `${WARN_BOR}.${broke ? ' The surface broke in a run marked surfaceBroke: its evaporation depends on the cells and the time step, is good to a factor of two at best and may be ten times too low where the surface breaks weakly, in either program.' : ''}`,
     })

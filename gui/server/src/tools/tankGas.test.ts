@@ -215,6 +215,20 @@ describe('the tank tools', () => {
     const r = (await tankResults('cases/sealed.jsonc', ctx)).data as TankResultsReply
     expect(r.results.find((x) => x.kind === 'accurate')?.broke).toBe(true)
   })
+
+  it('UF-11: near to breaking by the column breakingRatio; a table without it says nothing of it', async () => {
+    const dir = path.join(ws.root, 'cases', 'sealed_ultrafast')
+    await fsp.mkdir(dir, { recursive: true })
+    const near = async (table: string) => {
+      await fsp.writeFile(path.join(dir, 'tankHistory.csv'), table)
+      return ((await tankResults('cases/sealed.jsonc', ctx)).data as TankResultsReply).results.find((x) => x.kind === 'fast')!
+    }
+    // The largest of the run decides, not the last.
+    expect(await near('t,cx,breakingLoss,breakingRatio\n0,1,0,0\n1,1,0,0.54\n2,1,0,0.1\n')).toMatchObject({ broke: false, nearBreaking: true })
+    expect(await near('t,cx,breakingLoss,breakingRatio\n0,1,0,0\n1,1,0,0.4\n2,1,0,0.123\n')).toMatchObject({ broke: false, nearBreaking: false })
+    expect(await near('t,cx,breakingLoss,breakingRatio\n0,1,0,0\n1,1,2e-3,1.4\n3,1,2e-3,0\n')).toMatchObject({ broke: true, nearBreaking: false })
+    expect(await near('t,cx,breakingLoss\n0,1,0\n4,1,0\n')).toMatchObject({ broke: false, nearBreaking: false })
+  })
 })
 
 it('ofgpu-vof is started on a closed or buoyant tank neither alone nor as the second program of a check', async () => {

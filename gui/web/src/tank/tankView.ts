@@ -1,7 +1,7 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
 // A tank's result in the 3-D viewer: the liquid, which is what one looks at.
-import type { RunInfo, ViewerCommand } from '@cfd/shared'
+import { tankStillPath, type RunInfo, type ViewerCommand } from '@cfd/shared'
 import type { Translate } from '../app/hooks'
 import { useSessionStore } from '../state/sessionStore'
 import { useUiStore, type Tab } from '../state/uiStore'
@@ -44,7 +44,7 @@ export function showTank(s: ShownResult, t: Translate): void {
   })()
 }
 
-/** The studio opens the viewer when a run ends; one whose tank is open shows its results there. */
+/** The studio opens the viewer when a run ends; one whose tank is open shows its results there, as does the same tank standing still. */
 export function keepsTank(tabs: readonly Tab[], run: Pick<RunInfo, 'casePath'> | undefined): boolean {
-  return run !== undefined && tabs.some((t) => t.kind === 'tank' && t.path !== '' && t.path === run.casePath)
+  return run !== undefined && tabs.some((t) => t.kind === 'tank' && t.path !== '' && (t.path === run.casePath || tankStillPath(t.path) === run.casePath))
 }

@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { z } from 'zod'
+import { replaceFile } from '../replaceFile.js'
 import { clampLine, compileUserRegex } from '../regex.js'
 import { fail, okResult, type ToolDef } from './context.js'
 import { globMatcher, isHiddenDir, resolveTool } from './paths.js'
@@ -226,7 +227,7 @@ export const fileWrite: ToolDef<typeof WriteSchema> = {
     await fsp.mkdir(path.dirname(r.path.abs), { recursive: true })
     const tmp = `${r.path.abs}.${process.pid}.tmp`
     await fsp.writeFile(tmp, input.content, 'utf8')
-    await fsp.rename(tmp, r.path.abs)
+    await replaceFile(tmp, r.path.abs)
     ctx.hub.broadcast({ t: 'fs.changed', paths: [r.path.rel] })
     return okResult({ path: r.path.rel, bytes: Buffer.byteLength(input.content, 'utf8'), created: !existed })
   },

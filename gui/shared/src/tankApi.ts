@@ -6,6 +6,8 @@ import type { TankForm, TankHistory, TankNote } from './tank'
 import type { TankBoilOff } from './tankGas'
 import type { TankWallHeat } from './tankWalls'
 import type { TankLoads, TankPressures } from './tankLoads'
+import type { TankBegun } from './tankExamples'
+import type { TankStill } from './tankStill'
 import type { TankFluidRange, TankSaturated, TankWords } from './tankFluid'
 
 /** The program's own `-check` of the saved file; `ran` false says why there was none. */
@@ -25,6 +27,8 @@ export interface TankCaseReply {
   reasonKo: string | null
   notes: TankNote[]
   summary: Record<string, unknown> | null
+  /** The example that the comment on top of the case names; null for one that began as anything else. */
+  begunFrom: TankBegun | null
   /** Programs built on this machine. */
   fast: boolean
   accurate: boolean
@@ -65,6 +69,8 @@ export interface TankResult {
   said: string[]
   /** Whether the surface broke; null when the program does not say. */
   broke: boolean | null
+  /** It did not, but lost more than half of what a wave that holds may lose (`breakingRatio`); of files without that column false. */
+  nearBreaking: boolean
   /** Liquid at the start by the table's volume and the case's density, kg; null when the case states none. */
   liquidMass: number | null
   /** The liquid lost as a rate a day, with the words that must stand beside it; null when none was, or it cannot be said. */
@@ -111,4 +117,6 @@ export interface TankResultsReply {
   plates: TankPlate[]
   results: TankResult[]
   verify: TankVerify | null
+  /** The fast run beside the same tank standing still; null where that is no question: no motion, no evaporation, no fast run. */
+  still: TankStill | null
 }

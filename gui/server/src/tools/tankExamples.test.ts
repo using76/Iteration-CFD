@@ -13,7 +13,7 @@ import { REPO_ROOT } from '../runs/test-helpers.js'
 import { setSchemaValidator, validateCaseText } from './case.js'
 import type { ToolContext } from './context.js'
 import { runTool } from './index.js'
-import { tankSet } from './tank.js'
+import { saveTank, tankSet } from './tank.js'
 import { setTankFluidProgram, tankFluidAt } from './tankFluid.js'
 
 const EXE = findBinary({ binDir: process.env.OFGPU_BIN_DIR ?? null, workspaceRoot: REPO_ROOT }, 'ofgpu-ultrafast', 'single')
@@ -47,7 +47,11 @@ describe('tank_set begins from a cargo', () => {
     expect(data.startedFrom.published.every((l) => /https:/.test(l))).toBe(true)
     expect([data.startedFrom.whatItIs, ...data.startedFrom.cautions].join(' ')).toMatch(/그 배나 그 실험이 아니며/)
     const text = await fsp.readFile(path.join(ws.root, at), 'utf8')
-    expect(text).not.toMatch(/example|본보기/i)
+    // C441: the file says what it began from, and a later save keeps it.
+    const facts = tankExample(example).facts
+    expect(data.begunFrom).toMatchObject({ example, published: { length: facts.filter((f) => f.by.length).length }, ourChoice: { length: facts.filter((f) => !f.by.length).length } })
+    const later = (await saveTank({ path: at, form: { ...data.form!, endTime: 70 }, baseHash: data.hash, create: false }, ctx)).data as TankSaveReply
+    expect([later.edited, later.begunFrom]).toEqual([['/run/endTime'], data.begunFrom])
     const report = await validateCaseText(text, at, ws.root)
     expect(report.errors).toEqual([])
     if (EXE) expect([data.check!.ran, data.check!.ok, data.check!.lines.filter((l) => !data.check!.ok && l)]).toEqual([true, true, []])

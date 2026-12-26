@@ -69,7 +69,8 @@ export function TankMapSetup({ form, ranges, verify, check, dirty, load, disable
   const time = tankMapTime(form, runs, verify, load)
   const fast = tankNeedsFast(form)
   const n = String(Math.min(runs, TANK_MAP_CHECKED))
-  const brief = fault ? null : tankMapShort(ranges, form)
+  // With plates only the program knows the period: its check then says it.
+  const brief = fault ? null : (tankMapShort(ranges, form) ?? check?.short ?? null)
   const briefSea = fault ? null : tankMapShortSea(ranges, form)
   return (
     <Card title={t('tank.map.title')} id="map">
@@ -79,6 +80,7 @@ export function TankMapSetup({ form, ranges, verify, check, dirty, load, disable
       ))}
       {form.motion?.sea?.seed === null ? <p className="tank-hint" data-testid="tank-map-no-seed">{t('tank.map.noSeed')}</p> : null}
       {ways.length < 2 ? <p className="tank-hint">{t('tank.map.noMotion')}</p> : null}
+      {form.evaporation && ways.some((r) => r.name.endsWith('.amplitude')) && !ranges.some((r) => r.name.endsWith('.amplitude') && Math.min(r.from, r.to) === 0) ? <p className="tank-hint" data-testid="tank-map-from-still">{t('tank.map.fromStill')}</p> : null}
       <Row label={t('tank.map.verify')} hint={t(verify === 'none' ? 'tank.map.verifyNone' : verify === 'vof' ? 'tank.map.verifyVof' : 'tank.map.verifyFine')}>
         <Choice
           id="tank-map-verify"
@@ -155,7 +157,10 @@ function Detail({ row, axes, tank, stale, busy, t, onOpen }: { row: TankMapRow; 
           </span>
         </div>
       ) : (
-        <p className="tank-hint">{t('tank.map.trusted')}</p>
+        <>
+          <p className="tank-hint">{t('tank.map.trusted')}</p>
+          {row.warnings.map((w) => <p key={w} className="tank-hint" data-code={w}>{tankMapWarning(w, locale)}.</p>)}
+        </>
       )}
       <dl className="tank-facts">
         {tankMapFigures({ axes, rows: [row] }).map((k) => {
@@ -242,6 +247,7 @@ export function TankMapView({ data, form = null, busy, t, onOpen, onOpenFile }: 
             <figcaption>
               <b>{words.name}{words.unit ? `, ${words.unit}` : ''}</b> {others.some((a) => held[a.name] === undefined) ? <span>{t('tank.map.overOthers')}</span> : null}
             </figcaption>
+            {key === 'timesStill' ? <div className="notice-card warning" data-testid="tank-map-still-note"><span className="grow">{t('tank.map.stillNote')}</span></div> : null}
             {key === 'borPerDay' ? <div className="notice-card warning" data-testid="tank-map-bor-note"><span className="grow">{t('tank.map.bor', { time: shown(table.rows[0]?.figures.time ?? 0) })}</span></div> : null}
             {key === 'largestForce' || key === 'largestMoment' ? <div className="notice-card warning" data-testid="tank-map-peak-note"><span className="grow">{t('tank.map.peak')}</span></div> : null}
             <div className="tank-map-scroll">

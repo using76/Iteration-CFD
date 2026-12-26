@@ -56,6 +56,7 @@ export const TOOL_NAMES = [
   'tank_read',
   'tank_set',
   'tank_results',
+  'tank_still',
   'tank_fluid',
 ] as const
 export type ToolName = (typeof TOOL_NAMES)[number]
@@ -123,6 +124,7 @@ export const TOOL_META: Record<ToolName, ToolMeta> = {
   tank_read: { name: 'tank_read', kind: 'read', policy: 'auto', label: { ko: '탱크 읽기', en: 'Read tank' } },
   tank_set: { name: 'tank_set', kind: 'mutate', policy: 'ask', label: { ko: '탱크 만들기 · 고치기', en: 'Set up tank' } },
   tank_results: { name: 'tank_results', kind: 'read', policy: 'auto', label: { ko: '탱크 결과 읽기', en: 'Read tank results' } },
+  tank_still: { name: 'tank_still', kind: 'long', policy: 'ask', label: { ko: '가만히 둔 탱크 계산', en: 'Run the tank standing still' } },
   tank_fluid: { name: 'tank_fluid', kind: 'read', policy: 'auto', label: { ko: '액화가스 물성', en: 'Liquefied gas table' } },
 }
 
@@ -164,6 +166,8 @@ export function summarizeToolCall(name: string, input: unknown, result: unknown,
       return i.create ? (ko ? `탱크 만듦 (${String(i.path ?? '')})` : `Made tank (${String(i.path ?? '')})`) : ko ? `탱크 고침 (${String(i.path ?? '')})` : `Changed tank (${String(i.path ?? '')})`
     case 'tank_results':
       return ko ? `탱크 결과 읽음 (${String(i.path ?? '')})` : `Read tank results (${String(i.path ?? '')})`
+    case 'tank_still':
+      return ko ? `가만히 둔 탱크 계산 시작 (${String(i.path ?? '')})` : `Started the tank standing still (${String(i.path ?? '')})`
     case 'tank_fluid':
       return ko ? `액화가스 물성 읽음 (${i.fluid ? `${String(i.fluid)}${i.pressure_bar == null ? '' : ` ${String(i.pressure_bar)} bar`}` : '목록'})` : `Read the liquefied gas table (${i.fluid ? `${String(i.fluid)}${i.pressure_bar == null ? '' : ` at ${String(i.pressure_bar)} bar`}` : 'list'})`
     case 'mesh_generate':

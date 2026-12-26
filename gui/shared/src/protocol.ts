@@ -1004,6 +1004,8 @@ export const REST = {
   tank: '/api/tank',
   /** GET ?path=: the results beside that case (tankHistory.csv of each run, verify.md). */
   tankResults: '/api/tank/results',
+  /** POST {path, label, sessionId}: write the same tank without its motion beside the case, and run it. */
+  tankStill: '/api/tank/still',
   tankFluid: '/api/tank/fluid',
   /** GET ?path=: the map of many conditions beside that case. */
   tankMap: '/api/tank/map',

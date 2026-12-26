@@ -50,3 +50,22 @@ export function tankStepTime(cells: number, heat: boolean, preconditioner: strin
   const ms = i === 0 ? at[0] : i < 0 ? (at[last] * cells) / n[last] : at[i - 1] * (at[i] / at[i - 1]) ** (Math.log(cells / n[i - 1]) / Math.log(n[i] / n[i - 1]))
   return ms / 1000 / (1 - Math.min(load, TANK_MAX_LOAD))
 }
+
+/**
+ * ofgpu-ultrafast. `box` and `round` (a tank that is no box, or has baffles) are [a step, s; more for each cell, s] with nothing
+ * else on the card, from ultrafast-mode/THEORY.md 17 (2026-12-25: 409,600 and 3,276,800 cells); `busyTimes` is how much longer a
+ * step takes while other programs use 99 % of it, from the runs of 2026-12-26 in tankSpeed.test.ts, which also gave
+ * `moreSteps`: steps taken over steps guessed. `round_s` is all that is no step, the studio's own part with it, s.
+ */
+export const TANK_FAST_SPEED = { box: [3e-4, 4.1e-9], round: [1.2e-3, 4.9e-9], busyTimes: { box: 5, round: 8 }, moreSteps: 1.4, round_s: { quiet: 1, busy: 4 } } as const
+
+/** A run whose surface breaks took up to so many times the steps of one that does not, on the same cells to the same second. */
+export const TANK_BREAKING = 5
+
+/** From the click to the result, s, for `steps` steps. */
+export function tankFastTime(cells: number, steps: number, notABox: boolean, load = 0): number {
+  const kind = notABox ? 'round' : 'box'
+  const { [kind]: [a, b], busyTimes, round_s } = TANK_FAST_SPEED
+  const share = Math.min(load, 1)
+  return round_s.quiet + (round_s.busy - round_s.quiet) * share + steps * (a + b * cells) * (1 + (busyTimes[kind] - 1) * share)
+}

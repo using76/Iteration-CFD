@@ -6,6 +6,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import type { BetaMessageParam } from '@anthropic-ai/sdk/resources/beta/messages/messages'
 import { DEFAULT_SESSION_SETTINGS, UNTITLED_SESSION, type CustomToolSummary, type PendingApproval, type SessionSettings, type SessionState, type SessionSummary, type ToolCallRecord, type UiMessage } from '@cfd/shared'
+import { replaceFile } from '../replaceFile.js'
 import type { GroundingRepair } from './grounding.js'
 import { projectUser } from './ui-projection.js'
 
@@ -136,7 +137,7 @@ export function createSessionStore(dir: string, model: string): SessionStore {
     const file = path.join(dir, `${rec.id}.json`)
     const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`
     await fsp.writeFile(tmp, JSON.stringify(rec), 'utf8')
-    await fsp.rename(tmp, file)
+    await replaceFile(tmp, file)
   }
 
   return {

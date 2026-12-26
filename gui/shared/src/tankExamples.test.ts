@@ -45,16 +45,22 @@ describe('the cargoes to begin a tank from', () => {
     expect(tankExtent(hydrogen)[0] / tankExtent(hydrogen)[2]).toBeCloseTo(2.5, 6)
     expect(hydrogen.evaporation!.liquidT - 273.15).toBeCloseTo(-253, 0)
     expect(carbon.evaporation!.liquidT - 273.15).toBeCloseTo(-35, 9)
-    // The surface sits under the highest pressure that is published, 19 bar gauge, and above the liquid's own.
+    // Under the highest pressure that is published, 19 bar gauge; both ships' liquids are a little warmer than boiling, so that they evaporate.
     expect(carbon.fluid!.pressure).toBeLessThan(20e5)
-    expect(carbon.fluid!.TSat).toBeGreaterThan(carbon.evaporation!.liquidT)
+    for (const [f, above] of [[hydrogen, 0.3], [carbon, 0.5]] as const) {
+      expect(f.evaporation!.liquidT - f.fluid!.TSat).toBeCloseTo(above, 1)
+      const own = tankPeriods(f)
+      const [roll, pitch] = [f.motion!.moves.roll[0], f.motion!.moves.pitch[0]]
+      // What a ship does, not what breaks best.
+      expect([roll.period >= 8 && roll.period <= 15, Math.abs(roll.period / own.across! - 1) > 0.2, Math.abs(pitch.period / own.along! - 1) > 0.2]).toEqual([true, true, true])
+    }
     for (const id of TANK_EXAMPLE_IDS) {
       const { facts, sources } = of(id)
       for (const f of facts) for (const i of f.by) expect(sources[i]?.url, f.what.en).toMatch(/^https:/)
       expect(sources.every((_, i) => facts.some((f) => f.by.includes(i)))).toBe(true)
       // What no opened source states is ours: the pressure, the cells, and of a ship's tank its sizes, fill and motion.
       const ours = facts.filter((f) => !f.by.length).map((f) => f.what.en)
-      expect(ours).toEqual(expect.arrayContaining(id === 'labNitrogen' ? ['Gas pressure (absolute)', 'Walls', 'Cells and end time'] : ['Diameter and length', 'Fill', 'Gas pressure (absolute)', 'Motion', 'Cells and end time']))
+      expect(ours).toEqual(expect.arrayContaining(id === 'labNitrogen' ? ['Gas pressure (absolute)', 'Walls', 'Cells and end time'] : ['Diameter and length', 'Fill', 'Gas pressure (absolute)', 'Motion', 'Cells and end time', ...(id === 'shipHydrogen' ? ['Temperature at the start'] : [])]))
     }
   })
 

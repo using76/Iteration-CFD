@@ -28,7 +28,9 @@ describe('what a new tank begins as', () => {
     for (const [t, chosen, lang] of [[ko, /우리가 고른 값/g, 'ko'], [en, /our choice/g, 'en']] as const) {
       const html = renderToStaticMarkup(<TankStart example={id} t={t} onStart={() => {}} />)
       const said = text(html)
-      expect(times(said, chosen)).toBe(facts.filter((f) => !f.by.length).length)
+      // One of the cautions speaks of "our choice" as well.
+      const spoken = times(cautions.map((c) => c[lang]).join(' '), chosen)
+      expect(times(said, chosen)).toBe(facts.filter((f) => !f.by.length).length + spoken)
       expect(times(said, lang === 'ko' ? /공개된 값 \[/g : /published \[/g)).toBe(facts.reduce((n, f) => n + f.by.length, 0))
       for (const s of sources) expect(html).toContain(`href="${s.url}"`)
       for (const c of cautions) expect(html.replaceAll('&#x27;', "'")).toContain(c[lang])
