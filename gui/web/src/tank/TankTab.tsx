@@ -3,7 +3,7 @@
 // The tank tab (GUI-02): set a tank up, run it fast or accurately, check one
 // against the other, and see what came out. The server reads and writes the case
 // file and the tables; the runs are the run manager's, as the assistant's are.
-import { newTankForm, TANK_BREAKING, tankStillPath, tankExample, tankExtent, type TankExampleId, type TankSaturated, type TankSeaReply, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MAP_BINARY, TANK_MG, tankCost, tankNeedsFast, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
+import { newTankForm, TANK_BREAKING, tankStillPath, tankExample, tankExtent, type TankExampleId, type TankSaturated, type TankSeaReply, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MAP_BINARY, TANK_MG, tankCost, tankNeedsFast, tankShortRun, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { basename, useLocale, useNow, useT, type Translate } from '../app/hooks'
 import { tankRunLabel } from '../app/runName'
@@ -22,6 +22,7 @@ import { TankMapPane } from './TankMapTab'
 import { TankResultsView, TankVerifyView } from './TankResultsView'
 import { takeShipFile, type ShipShelf } from './shipFile'
 import { TankBegunCard, TankStart } from './TankStart'
+import { pressed, takeBack, type TankPress } from './tankPress'
 import { showTank } from './tankView'
 import { TANK_BINARIES, tankProgress, tankRunArgs, type TankAction } from './tankRun'
 import './tank.css'
@@ -98,7 +99,16 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
     const kept = withTankPressure(path ? (reply?.form ?? null) : null, form ? withBoilingDefault(form, next, !path) : next)
     if (kept.evaporation?.boiling !== form?.evaporation?.boiling) setBoilingSet(kept.evaporation?.boiling === true && !next.evaporation?.boiling)
     setForm(kept)
+    return kept
   }
+  // What the form was before each press that offered a value; the last can be taken back while the form is as that press left it.
+  const [presses, setPresses] = useState<TankPress[]>([])
+  const press = (next: TankForm) => {
+    if (!form || next === form) return
+    const kept = change(next)
+    setPresses((p) => pressed(p, form, kept))
+  }
+  const back = form && takeBack(presses, form)
   const [results, setResults] = useState<TankResultsReply | null>(null)
   const [otherPath, setOtherPath] = useState('')
   const [other, setOther] = useState<TankResultsReply | null>(null)
@@ -289,6 +299,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
 
   const settled = useDeferredValue(form)
   const notes = useMemo(() => (settled ? tankNotes(settled) : []), [settled])
+  const brief = useMemo(() => (settled ? tankShortRun(settled) : null), [settled])
   const wrong = notes.some((n) => n.level === 'error')
   const bar = form && tankAccurateBar(form)
   const byName = form !== null && tankNamedBar(form)
@@ -344,9 +355,20 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
           <TankMapPane path={path} form={form} dirty={dirty} run={map} going={going.length > 0} active={active} load={cardBusy} blocked={wrong ? t('tank.map.wrongForm') : seaBad !== null ? seaBad : ask !== null || !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : null} t={t} onStart={startMap} onOpenTank={(p) => useUiStore.getState().openTankTab(p)} onOpenFile={(p) => useUiStore.getState().openFile(p)} onError={(err) => setError(message(err))} />
         ) : form ? (
           <div className="tank-setup">
-            <TankFormView form={form} isNew={!path} t={t} fluids={fluids} onChange={change} boilingSet={boilingSet} sea={{ reply: sea?.reply ?? null, onAgain: () => askSea(), onTake: (file) => takeShipFile(file, path || 'cases/tank.jsonc', SHELF) }} start={path ? (reply?.begunFrom ? <TankBegunCard id={reply.begunFrom.example} t={t} /> : null) : <TankStart example={example} t={t} onStart={begin} />} />
+            <TankFormView form={form} isNew={!path} t={t} fluids={fluids} onChange={(next) => void change(next)} onPress={press} boilingSet={boilingSet} sea={{ reply: sea?.reply ?? null, onAgain: () => askSea(), onTake: (file) => takeShipFile(file, path || 'cases/tank.jsonc', SHELF) }} start={path ? (reply?.begunFrom ? <TankBegunCard id={reply.begunFrom.example} t={t} /> : null) : <TankStart example={example} t={t} onStart={begin} />} />
             <aside className="tank-aside">
               <TankDrawing form={form} t={t} />
+              {back ? (
+                <div className="notice-card info" role="status" data-testid="tank-pressed">
+                  <span className="grow">{t('tank.pressed')}</span>
+                  <button className="btn btn-sm" data-testid="tank-press-undo" onClick={() => {
+                    setForm(back.form)
+                    setPresses(back.rest)
+                  }}>
+                    {t('tank.pressUndo')}
+                  </button>
+                </div>
+              ) : null}
               <div className="tank-notes" data-testid="tank-notes">
                 {notes.filter((n) => n.code !== 'pressureFaster').map((n) => (
                   <div key={n.code + n.en} className={`notice-card ${n.level === 'info' ? 'info' : n.level}`} data-code={n.code}>
@@ -355,6 +377,11 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
                     {n.code === 'named' && form.fluid ? (
                       <button className="btn btn-sm" data-testid="tank-write-numbers" onClick={() => setForm({ ...form, fluid: { ...form.fluid!, named: false } })}>
                         {t('tank.writeNumbers')}
+                      </button>
+                    ) : null}
+                    {n.code === 'shortRun' && brief ? (
+                      <button className="btn btn-sm" data-testid="tank-long-enough" onClick={() => press({ ...form, endTime: brief.end })}>
+                        {t('tank.longEnough', { end: String(brief.end) })}
                       </button>
                     ) : null}
                     {n.code === 'pressureUnfit' ? (

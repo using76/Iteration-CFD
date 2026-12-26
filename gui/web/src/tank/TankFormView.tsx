@@ -3,7 +3,7 @@
 // The tank form: a function of the form's value, in the words of the person who
 // carries the liquid. The solver's own terms are under "자세히".
 import {
-  withTankSea, TANK_BREAKING, TANK_MAX_LOAD, tankNoteText, tankTime, tankTimeRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVES, TANK_START_PRESSURE, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
+  withTankSea, TANK_BREAKING, TANK_MAX_LOAD, tankNoteText, tankTime, tankTimeRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVE_DRIVES, TANK_MOVES, TANK_START_PRESSURE, tankMoveOwn, tankOwnRounded, withTankOwnPeriod, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
   type TankBaffle, type TankCryogen, type TankFluid, type TankFluidId, type TankFluidRange, type TankForm, type TankMove, type TankPhase, type TankWall, type TankWallPlace, type TankWords,
 } from '@cfd/shared'
 import { memo, useDeferredValue, useState, type ReactNode } from 'react'
@@ -19,6 +19,8 @@ export interface TankFormViewProps {
   isNew: boolean
   t: Translate
   onChange(form: TankForm): void
+  /** A change made by a press that offers a value: it can be taken back in one step. */
+  onPress?(form: TankForm): void
   /** Boiling at the walls was switched on by a change of the tank, not by its own switch: said beside it. */
   boilingSet?: boolean
   /** The fast program's table of fluids; none = no such program here, and then the round numbers without a pressure. */
@@ -293,7 +295,22 @@ const OwnPeriodBox = memo(function OwnPeriodBox({ f, t }: { f: TankForm; t: Tran
   )
 })
 
-export function MotionCard({ form: f, t, onChange, sea }: TankFormViewProps) {
+/** One press to the period of the sway that this move drives; without one, why. */
+function ToOwn({ form, move, i, t, onPress }: { form: TankForm; move: TankMove; i: number; t: Translate; onPress(form: TankForm): void }) {
+  const late = useDeferredValue(form)
+  const q = tankMoveOwn(late, move)
+  const there = q.own !== null && late.motion?.moves[move][i]?.period === tankOwnRounded(q.own)
+  return (
+    <div className="tank-to-own">
+      <button type="button" className="btn btn-sm" disabled={q.own === null || there} data-testid={`tank-to-own-${move}-${i}`} onClick={() => onPress(withTankOwnPeriod(form, move, i))}>
+        {q.own === null ? t('tank.toOwnNone') : t(there ? 'tank.toOwnThere' : 'tank.toOwn', { T: String(tankOwnRounded(q.own)) })}
+      </button>
+      {q.own === null ? <small className="tank-hint" data-testid={`tank-to-own-why-${move}-${i}`}>{t(({ drive: 'tank.toOwnDrive', slice: 'tank.toOwnSlice', surface: 'tank.toOwnSurface' } as const)[q.why])}</small> : null}
+    </div>
+  )
+}
+
+export function MotionCard({ form: f, t, onChange, onPress, sea }: TankFormViewProps) {
   const m = f.motion
   const offered = f.flat ? (['roll', 'sway', 'heave'] as const) : (['roll', 'pitch', 'sway', 'surge', 'heave', 'yaw'] as const)
   // Well off the liquid's own period, so the first thing seen is not a resonance.
@@ -327,12 +344,14 @@ export function MotionCard({ form: f, t, onChange, sea }: TankFormViewProps) {
                 <Row label={t('tank.period')}>
                   <Num id={`tank-period-${move}-${i}`} value={h.period} unit="s" onChange={(v) => v !== null && v > 0 && set(move, i, { period: v })} />
                 </Row>
+                <ToOwn form={f} move={move} i={i} t={t} onPress={onPress ?? onChange} />
               </div>
             )),
           )
         : null}
       {m && !m.table && !m.sea ? (
         <>
+          {TANK_MOVES.some((k) => TANK_MOVE_DRIVES[k] && m.moves[k].length) ? <p className="tank-hint" data-testid="tank-to-own-honest">{t('tank.toOwnHonest')}</p> : null}
           <div className="tank-adds" role="group" aria-label={t('tank.addMove')}>
             <span className="tank-hint">{t('tank.addMove')}</span>
             {offered.map((move) => (
@@ -346,7 +365,8 @@ export function MotionCard({ form: f, t, onChange, sea }: TankFormViewProps) {
           </Row>
         </>
       ) : null}
-      {m?.table ? <p className="tank-hint">{t('tank.table')}: <code>{m.table}</code></p> : null}
+      {m?.table ? <p className="tank-hint">{t('tank.table')}: <code>{m.table}</code>. {t('tank.toOwnTable')}</p> : null}
+      {m?.sea ? <p className="tank-hint" data-testid="tank-to-own-sea">{t('tank.toOwnSea')}</p> : null}
       <OwnPeriod form={f} t={t} />
     </Card>
   )

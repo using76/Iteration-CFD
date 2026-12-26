@@ -45,6 +45,8 @@
 .tank-item .tank-unit { min-width: 56px; }
 .tank-item > .icon-btn { position: absolute; right: 6px; top: 6px; }
 .tank-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
+.tank-to-own { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0; }
+.tank-to-own > small { flex: 1 1 100%; }
 .tank-adds { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 6px 0; }
 .tank-facts { display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; margin: 8px 0 0; }
 .tank-facts dt { color: var(--fg-muted); }

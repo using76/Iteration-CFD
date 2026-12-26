@@ -560,14 +560,48 @@ export interface TankResonance {
   near: boolean
 }
 
+/** The own period that a move drives, s. `null` with the reason: the move throws the liquid no way, a slice has none fore and aft, or there is no free surface. */
+export function tankMoveOwn(f: TankForm, move: TankMove): { own: number; direction: 'along' | 'across' } | { own: null; why: 'drive' | 'slice' | 'surface' } {
+  const direction = TANK_MOVE_DRIVES[move]
+  if (!direction) return { own: null, why: 'drive' }
+  if (direction === 'along' && f.flat) return { own: null, why: 'slice' }
+  const own = tankPeriods(f)[direction]
+  return own === null ? { own, why: 'surface' } : { own, direction }
+}
+/** An own period as it is shown and written into a motion. */
+export const tankOwnRounded = (own: number): number => Number(own.toPrecision(3))
+/** One motion set to the liquid's own period; its size and all else stay. The same form where there is no such period. */
+export function withTankOwnPeriod(f: TankForm, move: TankMove, i: number): TankForm {
+  const { own } = tankMoveOwn(f, move)
+  if (own === null || !f.motion?.moves[move][i]) return f
+  return { ...f, motion: { ...f.motion, moves: { ...f.motion.moves, [move]: f.motion.moves[move].map((h, k) => (k === i ? { ...h, period: tankOwnRounded(own) } : h)) } } }
+}
+
+/** With fewer of the liquid's own swings a run says little (ultrafast-mode/src/map.rs PERIODS). */
+export const TANK_OWN_PERIODS = 5
+/** Upwards to two digits: 13.1 -> 14. */
+export const roundUp = (v: number): number => {
+  const step = 10 ** (Math.floor(Math.log10(v)) - 1)
+  return Number((Math.ceil(v / step - 1e-9) * step).toPrecision(2))
+}
+/** A round tank's own period is good to 1.5 % (tank.test.ts): an end time that is offered keeps clear of that. */
+export const tankPeriodClear = (f: TankForm): number => (f.shape === 'box' ? 1 : 1.02)
+/** A moving tank whose run ends before five of the longest own period, as a map marks it, and an end time that would do. A sea is held against its own hundred waves. */
+export function tankShortRun(f: TankForm): { own: number; end: number } | null {
+  const m = f.motion
+  if (!m || m.sea || !(m.table || TANK_MOVES.some((k) => m.moves[k].some((h) => h.amplitude !== 0)))) return null
+  const { along, across } = tankPeriods(f)
+  const own = Math.max(along ?? 0, across ?? 0)
+  return own > 0 && f.endTime < TANK_OWN_PERIODS * own * (1 - 1e-9) ? { own, end: roundUp(tankPeriodClear(f) * TANK_OWN_PERIODS * own) } : null
+}
+
 /** Every stated motion beside the own period it drives. */
 export function tankResonances(f: TankForm): TankResonance[] {
   if (!f.motion) return []
-  const own = tankPeriods(f)
   return TANK_MOVES.flatMap((move) => {
-    const direction = TANK_MOVE_DRIVES[move]
-    const T = direction ? own[direction] : null
-    if (!direction || T === null) return []
+    const q = tankMoveOwn(f, move)
+    if (q.own === null) return []
+    const { own: T, direction } = q
     return f.motion!.moves[move].filter((h) => h.amplitude !== 0).map((h) => ({ move, period: h.period, own: T, direction, near: Math.abs(h.period / T - 1) <= TANK_RESONANCE }))
   })
 }
@@ -1268,6 +1302,8 @@ export function tankNotes(f: TankForm): TankNote[] {
     const [ko, en] = MOVE_WORDS[r.move]
     add('warning', 'resonance', `${ko} 주기 ${short(r.period)} s가 액체의 고유 주기 ${short(r.own)} s와 20 % 안으로 가깝습니다. 출렁임이 크게 자랄 수 있습니다.`, `The ${en} period, ${short(r.period)} s, is within 20 % of the liquid's own, ${short(r.own)} s: the sloshing can grow large.`)
   }
+  const brief = tankShortRun(f)
+  if (brief) add('warning', 'shortRun', `계산하는 시간 ${short(f.endTime)} s가 액체의 고유 주기 ${short(brief.own)} s의 다섯 배보다 짧습니다. 출렁임이 다 자라기 전에 끝나므로 결과로 말할 수 있는 것이 적습니다. ${brief.end} s 이상이면 됩니다.`, `The run, ${short(f.endTime)} s, is shorter than five of the liquid's own periods of ${short(brief.own)} s: it ends before the sloshing has grown and says little. ${brief.end} s or more would do.`)
   if (sea) {
     const own = tankPeriods(f)
     for (const [T, ko, en] of [[own.along, '앞뒤', 'fore and aft'], [own.across, '좌우', 'from side to side']] as const) {

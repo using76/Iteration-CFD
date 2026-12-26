@@ -7,7 +7,7 @@ import type { Locale } from './i18n'
 import type { TankCheck } from './tankApi'
 import { TANK_MAX_LOAD, tankMapRowTime } from './tankSpeed'
 import { TANK_SEA_PEAKS, tankSeaSaid, type TankSeaSaid } from './tankSea'
-import { TANK_MOVES, tankCost, tankExtent, tankLevelAt, tankNeedsFast, tankPeriods, type TankForm, type TankHarmonic, type TankMove } from './tank'
+import { roundUp, TANK_MOVES, TANK_OWN_PERIODS, tankCost, tankExtent, tankLevelAt, tankMoveOwn, tankNeedsFast, tankOwnRounded, tankPeriodClear, tankPeriods, type TankForm, type TankHarmonic, type TankMove } from './tank'
 
 export const TANK_MAP_BINARY = 'ofgpu-ultrafast-map'
 /** Its most combinations: ultrafast-mode/src/map.rs MOST_ROWS. */
@@ -55,6 +55,35 @@ export function tankMapWays(f: TankForm): TankMapRange[] {
       out.push({ name: `${m}.amplitude`, from: short(Math.abs(h.amplitude) / 2), to: short(Math.abs(h.amplitude) * 2), count: 4 })
     }
   return out
+}
+
+/** A map from a tank that stands still to one shaken at the liquid's own period, for one move of the tank. */
+export interface TankMapToOwn {
+  move: TankMove
+  own: number
+  ranges: TankMapRange[]
+}
+/**
+ * One for each move that throws the liquid to and fro: its size from 0 to the stated one, and its period from 0.7 to 1.6 of the
+ * own one, which is among them. Every other move is held at 0, for only then is the size 0 the tank standing still. Else why there is none.
+ */
+export function tankMapToOwn(f: TankForm): { maps: TankMapToOwn[]; why: null | 'still' | 'table' | 'sea' | 'several' | 'none' } {
+  const m = f.motion
+  const bar = !m ? 'still' : m.table ? 'table' : m.sea ? 'sea' : TANK_MOVES.some((k) => m.moves[k].length > 1) ? 'several' : null
+  if (!m || bar) return { maps: [], why: bar }
+  const moved = TANK_MOVES.filter((k) => m.moves[k].length)
+  const maps = moved.flatMap((move): TankMapToOwn[] => {
+    const { own } = tankMoveOwn(f, move)
+    const size = Math.abs(m.moves[move][0].amplitude)
+    if (own === null || size === 0) return []
+    const T = tankOwnRounded(own)
+    // 0.7, 1, 1.3 and 1.6: the second is the own period to the last digit.
+    const all: TankMapRange[] = moved.flatMap((k) => k === move
+      ? [{ name: `${k}.period`, from: Number((0.7 * T).toPrecision(5)), to: Number((1.6 * T).toPrecision(5)), count: 4 }, { name: `${k}.amplitude`, from: 0, to: size, count: 3 }]
+      : [{ name: `${k}.amplitude`, from: 0, to: 0, count: 1 }])
+    return [{ move, own: T, ranges: all }]
+  })
+  return { maps, why: maps.length ? null : 'none' }
 }
 
 /** The liquid's height has to end on a face of the cells for ofgpu-vof to start from the same volume. */
@@ -151,8 +180,8 @@ export function tankMapRanges(over: readonly string[], f: TankForm): TankMapRang
   return out.every((r) => r !== null) && out.every((r, i) => tankMapOver([r!], f)[0] === `${r!.name}=${tankMapAxis(over[i])!.values.join(',')}`) ? (out as TankMapRange[]) : null
 }
 
-/** ultrafast-mode/src/map.rs PERIODS: with fewer of the liquid's own swings a row is not to be trusted. */
-export const TANK_MAP_PERIODS = 5
+/** With fewer of the liquid's own swings a row is not to be trusted. */
+export const TANK_MAP_PERIODS = TANK_OWN_PERIODS
 /** The longest own period, s, as the program will find it; null where only a run would tell: it counts the plates, and `tankPeriods` does not. */
 const longest = (f: TankForm): number | null => {
   const own = f.baffles.length ? null : tankPeriods(f)
@@ -165,11 +194,6 @@ export interface TankMapShort {
   /** An end time that would do for all of them, s. */
   end: number
 }
-/** Upwards to two digits: 13.1 -> 14. */
-const roundUp = (v: number): number => {
-  const step = 10 ** (Math.floor(Math.log10(v)) - 1)
-  return Number((Math.ceil(v / step - 1e-9) * step).toPrecision(2))
-}
 function tooShort(ends: Array<number | null>, end: number, clear = 1): TankMapShort | null {
   const need = ends.filter((v) => v !== null)
   const n = need.filter((v) => end < v * (1 - 1e-9)).length
@@ -179,8 +203,7 @@ function tooShort(ends: Array<number | null>, end: number, clear = 1): TankMapSh
 export function tankMapShort(ranges: readonly TankMapRange[], f: TankForm): TankMapShort | null {
   const fill = ranges.find((r) => r.name === 'fill')
   const tanks = fill ? tankMapValues(fill, f).map((v) => tankOfMapRow(f, ['fill'], [v])!) : [f]
-  // A round tank's period is good to 1.5 % (tank.test.ts): the time that would do keeps clear of that.
-  return tooShort(tanks.map((g) => { const T = longest(g); return T === null ? null : TANK_MAP_PERIODS * T }), f.endTime, f.shape === 'box' ? 1 : 1.02)
+  return tooShort(tanks.map((g) => { const T = longest(g); return T === null ? null : TANK_MAP_PERIODS * T }), f.endTime, tankPeriodClear(f))
 }
 /** The same for a sea: under a hundred peak periods the largest values are not those of the sea. */
 export function tankMapShortSea(ranges: readonly TankMapRange[], f: TankForm): TankMapShort | null {
@@ -357,6 +380,7 @@ export const tankMapLabel = (axes: readonly string[], values: readonly number[])
 
 const MOVES: Record<TankMove, [string, string]> = { surge: ['앞뒤 이동', 'surge'], sway: ['좌우 이동', 'sway'], heave: ['위아래 이동', 'heave'], roll: ['좌우로 기울기(롤)', 'roll'], pitch: ['앞뒤로 기울기(피치)', 'pitch'], yaw: ['뱃머리 돌리기(요)', 'yaw'] }
 
+export const tankMapMove = (m: TankMove, locale: Locale): string => MOVES[m][locale === 'ko' ? 0 : 1]
 export function tankMapName(name: string, locale: Locale): string {
   const ko = locale === 'ko'
   const sea = seaWay(name)

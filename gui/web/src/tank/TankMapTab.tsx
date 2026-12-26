@@ -3,7 +3,7 @@
 // Many conditions of one tank at once (GUI-09): the ranges, how many runs they are and how long, and what came out as a
 // map of two values. The run belongs to the server: it goes on when this page is closed.
 import {
-  tankAccurateBar, TANK_MAP_BINARY, TANK_MAP_CHECKED, tankMapArgs, tankMapAxes, tankMapFault, tankMapFigures, tankMapFigureWords, tankMapGrid, tankMapName, tankMapOver, tankMapRanges, tankMapRuns, tankMapSnapped, tankMapTime,
+  TANK_BREAKING, TANK_MOVES, tankMapMove, tankMapToOwn, tankAccurateBar, TANK_MAP_BINARY, TANK_MAP_CHECKED, tankMapArgs, tankMapAxes, tankMapFault, tankMapFigures, tankMapFigureWords, tankMapGrid, tankMapName, tankMapOver, tankMapRanges, tankMapRuns, tankMapSnapped, tankMapTime,
   tankMapUnit, tankMapValue, tankMapValues, tankMapWarning, tankMapWays, tankNeedsFast, tankTime, tankTimeRange, tankMapPeriods, tankMapShort, tankMapShortSea, tankMapSpread, tankOfMapRow, tankExtent, type RunInfo, type TankForm, type TankMapAsked, type TankMapCheck, type TankMapFigure, type TankMapRange, type TankMapReply, type TankMapRow, type TankMapVerify,
 } from '@cfd/shared'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -64,6 +64,7 @@ export interface TankMapSetupProps {
 export function TankMapSetup({ form, ranges, verify, check, dirty, load, disabled, t, onRanges, onVerify, onStart }: TankMapSetupProps) {
   const locale = localeOf(t)
   const ways = tankMapWays(form)
+  const toOwn = tankMapToOwn(form)
   const fault = tankMapFault(ranges, form)
   const runs = tankMapRuns(ranges, form)
   const time = tankMapTime(form, runs, verify, load)
@@ -75,6 +76,21 @@ export function TankMapSetup({ form, ranges, verify, check, dirty, load, disable
   return (
     <Card title={t('tank.map.title')} id="map">
       <p className="tank-hint">{t('tank.map.intro')}</p>
+      <div className="tank-to-own" data-testid="tank-map-to-own">
+        {toOwn.maps.map((q) => {
+          const words = { move: tankMapMove(q.move, locale), T: String(q.own), n: String(tankMapRuns(q.ranges, form)), time: tankTimeRange(tankMapTime(form, tankMapRuns(q.ranges, form), verify), locale) }
+          return (
+            <button key={q.move} type="button" className="btn btn-sm" data-testid={`tank-map-to-own-${q.move}`} onClick={() => onRanges(q.ranges)}>
+              {t(toOwn.maps.length > 1 ? 'tank.map.toOwnOf' : 'tank.map.toOwn', words)} <small>{t('tank.map.toOwnPlan', words)}</small>
+            </button>
+          )
+        })}
+        {toOwn.why === null ? (
+          <small className="tank-hint">{t('tank.map.toOwnHint')} {TANK_MOVES.filter((k) => form.motion!.moves[k].length).length > 1 ? `${t('tank.map.toOwnAlone')} ` : ''}{t('tank.toOwnHonest')} {t('tank.map.toOwnSlow', { times: String(TANK_BREAKING) })}</small>
+        ) : (
+          <small className="tank-hint" data-testid="tank-map-to-own-why">{t('tank.map.toOwnNot')} {t(({ still: 'tank.map.toOwnStill', table: 'tank.toOwnTable', sea: 'tank.toOwnSea', several: 'tank.map.toOwnSeveral', none: 'tank.map.toOwnNone' } as const)[toOwn.why])}</small>
+        )}
+      </div>
       {ways.map((w) => (
         <Range key={w.name} way={w} range={ranges.find((r) => r.name === w.name) ?? null} form={form} t={t} onChange={(r) => onRanges(ways.flatMap((x) => (x.name === w.name ? (r ? [r] : []) : (ranges.find((y) => y.name === x.name) ?? []))))} />
       ))}

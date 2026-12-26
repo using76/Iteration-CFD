@@ -1,0 +1,85 @@
+// meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
+// No GPL-licensed source was consulted.
+// GUI-12: the button to the liquid's own period, its undo, and the map from standing still to there, as they are on the page.
+import { newTankForm, tankExample, tankMapRuns, tankMapToOwn, tankShortRun, withTankOwnPeriod, type TankForm } from '@cfd/shared'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { describe, expect, it } from 'vitest'
+import type { Translate } from '../app/hooks'
+import { tx, type UiKey } from '../i18n/extra'
+import { estimateText, TankFormView } from './TankFormView'
+import { TankMapSetup } from './TankMapTab'
+import { pressed, takeBack } from './tankPress'
+
+const ko = ((k: UiKey, p?: Record<string, string | number>) => tx('ko', k, p)) as Translate
+const en = ((k: UiKey, p?: Record<string, string | number>) => tx('en', k, p)) as Translate
+const text = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')
+const ship = tankExample('shipHydrogen').form
+const button = (html: string, id: string) => new RegExp(`<button[^>]*data-testid="${id}"[^>]*>`).exec(html)?.[0] ?? null
+const one = { amplitude: 1, period: 9, phase: 0 }
+
+describe('on the motion', () => {
+  const show = (f: TankForm, t = ko) => renderToStaticMarkup(<TankFormView form={f} isNew t={t} onChange={() => {}} />)
+  it('a button with the period on each motion and the honest line; pressed, it says that it is there', () => {
+    const html = show(ship)
+    expect(button(html, 'tank-to-own-roll-0')).not.toContain('disabled')
+    expect(text(html)).toMatch(/액체의 고유 주기로 맞추기 \(3\.27초\).*\(6\.44초\).*두 배 안팎.*열 배 넘게 적게/)
+    const there = show(withTankOwnPeriod(ship, 'roll', 0), en)
+    expect(button(there, 'tank-to-own-roll-0')).toContain('disabled')
+    expect(text(there)).toMatch(/at the liquid&#x27;s own period \(3\.27 s\).*factor of two at best.*ten times too low/)
+    expect(text(there)).not.toMatch(/tank\.toOwn/)
+  })
+  it('G2: disabled with its reason, or absent with it', () => {
+    const f = { ...ship, motion: { ...ship.motion!, moves: { ...ship.motion!.moves, heave: [one] } } }
+    expect(button(show(f), 'tank-to-own-heave-0')).toContain('disabled')
+    expect(text(show(f))).toContain('액체를 한쪽으로 밀지 않아')
+    expect(button(show({ ...f, level: null }), 'tank-to-own-roll-0')).toContain('disabled')
+    expect(text(show({ ...f, level: null }, en))).toContain('no free surface')
+    const table = show({ ...ship, motion: { ...ship.motion!, table: 'm.csv' } })
+    expect([table.includes('tank-to-own-roll'), text(table).includes('표에 적혀 있어')]).toEqual([false, true])
+    const sea = show({ ...ship, motion: { ...ship.motion!, sea: { rao: null, Hs: 2, Tp: 8, heading: 90, seed: 1, gamma: null, duration: null } as unknown as NonNullable<TankForm['motion']>['sea'] } })
+    expect([sea.includes('tank-to-own-roll'), sea.includes('data-testid="tank-to-own-sea"')]).toEqual([false, true])
+  })
+  it('the time told is that of the new setting', () => {
+    const next = withTankOwnPeriod(ship, 'roll', 0)
+    expect(estimateText(next, ko)).not.toBe(estimateText(ship, ko))
+    expect(show(next)).toContain(estimateText(next, ko))
+  })
+})
+
+describe('taking a press back', () => {
+  it('gives the very form before it, press by press, also after a save; not once something else was changed', () => {
+    const brief = { ...ship, endTime: 5 }
+    const own = withTankOwnPeriod(brief, 'roll', 0)
+    const long = { ...own, endTime: tankShortRun(own)!.end }
+    let all = pressed([], brief, own)
+    all = pressed(all, own, long)
+    // The server hands back an equal form.
+    const first = takeBack(all, structuredClone(long))!
+    expect(first.form).toBe(own)
+    expect(takeBack(first.rest, own)!.form).toBe(brief)
+    expect(takeBack(first.rest, brief)).toBeNull()
+    expect(takeBack(all, { ...long, name: 'other' })).toBeNull()
+    // A press after another change starts anew.
+    expect(pressed(all, { ...long, endTime: 80 }, own)).toHaveLength(1)
+  })
+})
+
+describe('on the page of the map', () => {
+  const show = (f: TankForm, t = ko, on: (n: number) => void = () => {}) => renderToStaticMarkup(<TankMapSetup form={f} ranges={tankMapToOwn(f).maps[0]?.ranges ?? []} verify="none" check={null} dirty={false} load={null} disabled={null} t={t} onRanges={(r) => on(tankMapRuns(r, f))} onVerify={() => {}} onStart={() => on(-1)} />)
+  it('says the runs and the time before anything starts, and what is held still', () => {
+    const html = show(ship)
+    expect(text(html)).toMatch(/롤\): 잔잔할 때부터 고유 주기까지 \(고유 주기 3\.27초, 12개, [\d.]+(초|분)?~[\d.]+(초|분)\)/)
+    expect(text(html)).toMatch(/계산은 "모두 돌리기"를|계산은 &quot;모두 돌리기&quot;를/)
+    expect(text(html)).toMatch(/나머지 움직임은 크기 0.*두 배 안팎.*5배까지/)
+    // Filled in, the plan of the map itself says the same number.
+    expect(text(html)).toContain('조합 12개')
+    const other = text(show({ ...ship, motion: { ...ship.motion!, moves: { ...ship.motion!.moves, pitch: [] } } }, en))
+    expect(other).toContain('From gentle to its own period (own period 3.27 s, 12 runs, ')
+    expect(other).not.toMatch(/[가-힣]|tank\.(map|toOwn)|held at size 0/)
+  })
+  it('without one it says why', () => {
+    expect(text(show({ ...ship, motion: null }))).toContain('탱크가 움직이지 않습니다')
+    expect(text(show({ ...ship, motion: { ...ship.motion!, table: 'm.csv' } }, en))).toContain('The motion is in a table')
+    expect(show(newTankForm())).toContain('tank-map-to-own-roll')
+  })
+})
