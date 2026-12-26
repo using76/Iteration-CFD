@@ -313,11 +313,13 @@ pub fn run_stress(gpu: &Gpu, low: &LoweredChtCase, sol: &ChtSolution) -> Result<
         };
         // SPEC-LIT §109.8: the same loop controls either way; `coupled` picks
         // the map the loop iterates.
+        crate::progress::part(Some(&format!("region {}", low.region_names[r])));
         let report = if m.solver.coupled {
             coupled::solve(gpu, &mut d, &ctrl)?
         } else {
             outer::solve(gpu, &mut d, &ctrl)?
         };
+        crate::progress::part(None);
         if !report.converged {
             return Err(Error::Config(format!(
                 "regions/{}/mechanics/solver/maxOuter: the outer loop stopped \

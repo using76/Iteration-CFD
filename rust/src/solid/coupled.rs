@@ -58,6 +58,7 @@
 use crate::error::{Error, Result};
 use crate::mesh::GpuMesh;
 use crate::precon::MultiColour;
+use crate::progress::{self, At};
 use crate::solid::block::GpuBlockLdu;
 use crate::solver::{
     bicg_p_update, bicg_r_update, bicg_rho_and_beta, bicg_s_update, bicg_x_update,
@@ -803,6 +804,7 @@ pub fn solve(gpu: &Gpu, d: &mut Displacement<'_>, ctrl: &OuterControls) -> Resul
     let mut prev_norm = 0.0 as Scalar;
 
     for k in 1..=ctrl.max_outer {
+        progress::tell(At::iterations(k as u64, ctrl.max_outer as u64));
         let perf = apply_block(gpu, d, &mut cs, &mut next)?;
         report.linear_iterations += perf.n_iterations;
         let f: Vec<Vec3> = gpu.download(&next)?;

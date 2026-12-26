@@ -5735,6 +5735,36 @@ in the same tank at 1.7e-5 after 303.
 
 ---
 
+### 20.19 The clock, and what is left of the last step (OUT-01)
+
+The clock of `ofgpu-vof` is f64 in both builds, made of `endTime`, `deltaT` and `writeInterval` as the case or the
+command line writes them; the equations get the step in the build's precision. Under `single` it was a sum of
+floats: ten steps of 0.0002 s ended 2e-10 s before 0.002 s, and the step that closed the run divided the
+rounding of the velocity's divergence by that, a pressure of 1e6 N on a wall at rest.
+
+A step goes to the end when it would pass it, or when it would leave less than a hundredth of itself:
+
+```
+rest = endTime - (t + dt)
+dt_n = endTime - t   where rest < 0, or 1e-12 max(1, endTime) < rest < 0.01 dt        (20.19.1)
+     = dt            otherwise
+```
+
+So no step but the last is shortened, the last is not shorter than a hundredth of the others, and one is at most a
+hundredth longer. Below the first bound the run is at its end, as before. An f64 run is what it was to the bit
+unless it left such a rest. (`ofgpu-ultrafast` shares what is left between its last two steps. Here that would
+change the step before the last in every run whose end is not a whole number of steps away.)
+
+The other programs of fixed steps take a whole number of them, the nearest to the time asked for, and have no
+last step to cut; `t` is `t0 + n dt` in f64, or in `ofgpu-lowmach` the f64 sum of its steps. A checkpoint of
+`ofgpu-vof`, `ofgpu-lowmach` and `ofgpu-buoyant` keeps that f64 time in both builds; the format always had the room, and
+an older file, whose time a `single` run had rounded, is read as it is.
+
+*Test*: `tests/clock.rs`; `the_clock_takes_the_steps_it_is_given` in `src/bin/vof.rs`, a million steps against
+`n dt`.
+
+---
+
 ## 21. Multi-colour incomplete factorisation
 
 §8.3 defers ILU/IC because the sweep is sequential. **Saad §12.4** gives the
@@ -7012,6 +7042,28 @@ recorded here as not done rather than done silently.
 driver's own test builds; a steady run refused by name through `run` is
 `Error::Refused` and code 3; the binary, spawned on a shipped case, ends on
 that line with that status.
+
+### 31.5 Where a run is: a line on stderr (OUT-01)
+
+Every solver program says on stderr where it is, in one form, beside whatever it prints on stdout:
+
+```
+progress: 1200 of 4000 steps, t = 0.6 of 2 s
+progress: 300 of 2000 iterations
+progress: 37 of 500 iterations, region die
+```
+
+A part that is not known is left out: the number of steps where the step adapts, the time of a steady run. The
+last part is which loop of several it is: the region whose displacement `ofgpu-cht` solves, a solve of
+`ofgpu-datacentre`'s sweep. The first line comes after 2 s of the loop, then at most one in 2 s, and one at the
+end of a loop that printed any and has moved on since; that one may follow sooner. The solves of a sweep count as one
+loop. A loop of less than 2 s prints none, and one that fails prints no last one.
+
+*DESIGN*: the numbers are the host's own loop counter and clock, so a line waits for nothing, reads nothing from
+the card and is in no captured graph. With `-graph` the host is ahead of the card by what the driver queues, and
+so is the line. Steps are counted from the run's own start, a resumed one's too, while `t` and its end are the
+case's. A steady `ofgpu-cht` case of plain conduction is one linear solve and has no line; `ofgpu-par` and
+`ofgpu-validate` are checks, not runs, and have none.
 
 ---
 
@@ -45585,6 +45637,25 @@ selector compares the refined answers and gates each residual with
 backend without a refined answer (AMGX, when it is compiled in) is compared
 through its float field. `AGREEMENT_TOL = 1e-8` and
 `REFERENCE_RESIDUAL_MAX = 1e-6` are unchanged.
+
+*A sealed box* (OUT-01). Where no row of the matrix has more on its diagonal than its neighbours balance, the level of
+the pressure is free, and `sum_i (A d)_i` is zero for every correction `d` but for the rounding of the stored
+coefficients. The float source and coefficients leave `b - A x` a sum that is not zero, and no solve takes that off.
+A trial asked for `1e-14` therefore ran all its 20000 iterations, in each candidate, and GAMG then
+came out with another level and was struck off for it. Under `single` the selector now measures, on the reference's
+first answer `x`, or on a PBiCGStab solve to `1e-4` where that one left more than `1e-3` (asked for less than the
+floor a solve can run away, its level first),
+
+```
+floor = |sum_i (b - A x)_i| / N ,    N of (118.4.2)                 (118.12.5)
+```
+
+when every row sum is below `1e-5` of its diagonal, solves every trial to `max(1e-14, 4 floor)`, and compares the
+answers about their means. Where that tolerance is above `REFERENCE_RESIDUAL_MAX` it is the bound of a residual in
+its place, since no answer has less than the floor left; a floor above `1e-5` is not the rounding's, counts as
+`1e-5`, and the system is refused as before. The f64 build does not ask
+and solves what it solved; it still compares two answers with their levels, so that in a sealed box GAMG can be
+struck off for its level alone.
 
 **3. The distributed and SPMD Krylov** (`src/distsolve.rs`,
 `src/distsolve/refine.rs`, `src/distsolve/spmd.rs`). Every part carries its

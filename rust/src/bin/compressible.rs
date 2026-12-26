@@ -113,11 +113,13 @@ use ofgpu::monitor::{HalfColumn, Monitor, PressureForm, Program, Traction, View}
 use ofgpu::timescheme::DdtScheme;
 use ofgpu::turbulence::{FlowState, TurbulenceControls};
 use ofgpu::walldistance;
+use ofgpu::progress::At;
 use ofgpu::{Error, Gpu, GpuMesh, HostMesh, Result, Scalar, Vec3};
 
 #[path = "common/mod.rs"]
 mod common;
 
+use common::progress::Progress;
 use common::{
     device_banner, g, load_case_vented, next_arg, output_root, parse_output_formats, sci,
     CaseNumerics, OutputFormat,
@@ -2020,6 +2022,7 @@ fn run(o: &Options) -> Result<RunEnd> {
     };
     let mut end =
         RunEnd { steps: 0, converged: false, last: None, seconds: 0.0, vent: None, mass: None };
+    let mut progress = Progress::start();
     for step in 1..=dc.n_steps {
         let r = solver.step(&gpu, &mut s)?;
         // (158.10g) of SPEC-LIT 158.10: straight after the step, BEFORE the
@@ -2029,6 +2032,11 @@ fn run(o: &Options) -> Result<RunEnd> {
             b.after_step(&gpu, &s, dt)?;
         }
         end.steps = step;
+        progress.at(if dc.transient {
+            At::steps(step, Some(dc.n_steps), step as f64 * dt, dc.n_steps as f64 * dt)
+        } else {
+            At::iterations(step, dc.n_steps)
+        });
         end.converged = r.converged;
         end.last = r.outers.last().cloned();
         let last_step = step == dc.n_steps || r.converged;
@@ -2109,6 +2117,7 @@ fn run(o: &Options) -> Result<RunEnd> {
             break;
         }
     }
+    progress.end();
     if let Some(m) = monitor.as_mut() {
         m.flush()?;
     }

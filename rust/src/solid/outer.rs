@@ -106,6 +106,7 @@
 
 use crate::device::Gpu;
 use crate::error::{Error, Result};
+use crate::progress::{self, At};
 use crate::solid::displacement::Displacement;
 use crate::{Scalar, Vec3};
 
@@ -422,6 +423,7 @@ where
         // The cycle's opening application: the true residual of (142.5).
         let (g0, lin) = phi(x)?;
         k += 1;
+        progress::tell(At::iterations(k as u64, max_outer as u64));
         report.linear_iterations += lin;
         let r0: Vec<Vec3> = g0.iter().zip(x.iter()).map(|(g, a)| *g - *a).collect();
         let beta = norm64(&r0);
@@ -468,6 +470,7 @@ where
                 x.iter().zip(v[j].iter()).map(|(a, b)| *a + *b * (s as Scalar)).collect();
             let (gp, lin) = phi(&probe)?;
             k += 1;
+            progress::tell(At::iterations(k as u64, max_outer as u64));
             report.linear_iterations += lin;
             // w = (I - J) v_j = v_j - (Phi(x + s v_j) - Phi(x)) / s   (142.6)
             let mut w: Vec<Vec3> = (0..n).map(|c| v[j][c] - (gp[c] - g0[c]) * inv_s).collect();
@@ -570,6 +573,7 @@ pub fn solve(gpu: &Gpu, d: &mut Displacement<'_>, ctrl: &OuterControls) -> Resul
     let mut prev_norm = 0.0 as Scalar;
 
     for k in 1..=ctrl.max_outer {
+        progress::tell(At::iterations(k as u64, ctrl.max_outer as u64));
         let perf = d.apply(gpu, &mut next)?;
         report.linear_iterations += perf.iter().map(|p| p.n_iterations).sum::<usize>();
         let f: Vec<Vec3> = gpu.download(&next)?;

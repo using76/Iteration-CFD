@@ -45,6 +45,7 @@ use std::process::ExitCode;
 #[path = "common/mod.rs"]
 mod common;
 use common::output_root;
+use common::progress::of_library;
 
 use ofgpu::cht::flow::{run_flow_case, ChtFlowSolution};
 use ofgpu::cht::{run_case_observed, ChtSolution, StepReport};
@@ -340,7 +341,7 @@ fn run(case_path: &Path, csv: Option<&Path>, watch: &WatchArgs) -> Result<()> {
         let case = low
             .flow_case()
             .expect("has_fluid implies buoyancy and numerics/flow, which lower() enforces");
-        let sol = run_flow_case(&gpu, &case)?;
+        let sol = of_library(|| run_flow_case(&gpu, &case))?;
         report_flow(&low, &sol);
         if let Some(path) = csv {
             write_flow_csv(path, &sol)?;
@@ -357,9 +358,9 @@ fn run(case_path: &Path, csv: Option<&Path>, watch: &WatchArgs) -> Result<()> {
     let mut watcher = Watcher::open(watch, f64::from(low.delta_t))?;
     let sol = if watching {
         let mut obs = |r: &StepReport<'_>| watcher.step(r);
-        run_case_observed(&gpu, &low, Some(&mut obs))?
+        of_library(|| run_case_observed(&gpu, &low, Some(&mut obs)))?
     } else {
-        run_case_observed(&gpu, &low, None)?
+        of_library(|| run_case_observed(&gpu, &low, None))?
     };
     watcher.close()?;
     report(&low, &sol);
@@ -371,7 +372,7 @@ fn run(case_path: &Path, csv: Option<&Path>, watch: &WatchArgs) -> Result<()> {
     // thermal solve converged, then solves 95's displacement per region.
     let stress = if low.stress {
         thermal_converged(&low, &sol)?;
-        let stress = run_stress(&gpu, &low, &sol)?;
+        let stress = of_library(|| run_stress(&gpu, &low, &sol))?;
         for line in summary_lines(&low, &stress) {
             println!("{line}");
         }

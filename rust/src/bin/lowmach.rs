@@ -249,6 +249,7 @@ use ofgpu::pressure::{PbicgstabBackend, PressureBackend, SystemProbe};
 use ofgpu::simple::{Simple, SimpleControls};
 use ofgpu::turbulence::FlowState;
 use ofgpu::timescheme::DdtScheme;
+use ofgpu::progress::At;
 use ofgpu::{Error, Gpu, GpuMesh, HostMesh, Result, Scalar};
 
 #[path = "common/mod.rs"]
@@ -277,6 +278,7 @@ mod lowmach_dust;
 use lowmach_dust::DustStep;
 use ofgpu::dust::source::DustSource;
 
+use common::progress::Progress;
 use common::{
     atoi, device_banner, find_restart_field, from_restart_scalars,
     from_restart_vectors, g, load_case_with, next_arg, output_root, parse_output_formats,
@@ -1326,7 +1328,7 @@ fn write_series_checkpoint(
     hm: &HostMesh,
     pipeline: &mut ofgpu::io::OutputPipeline,
     mesh_hash: u64,
-    t: Scalar,
+    t: f64,
     mix: Option<&Mixing<'_>>,
     monitor: Option<&mut Monitor>,
 ) -> Result<()> {
@@ -1334,13 +1336,13 @@ fn write_series_checkpoint(
     if let Some(m) = monitor {
         data.fields.extend(m.restart_fields(gpu, hm)?);
     }
-    let label = format_time_name(t);
+    let label = format_time_name(t as Scalar);
     let Some(ck) = pipeline.restart_mut() else { return Ok(()) };
     let (path, removed) = ck.write(&data, &label)?;
     println!(
         "    restart checkpoint written to {} (t = {}, p0 = {})",
         path.display(),
-        g(f64::from(t)),
+        g(t),
         sci(f64::from(gas.p0()), 6)
     );
     for old in &removed {
@@ -1370,7 +1372,7 @@ fn build_restart_data(
     gas: &GasState<'_>,
     hm: &HostMesh,
     mesh_hash: u64,
-    t: Scalar,
+    t: f64,
     mix: Option<&Mixing<'_>>,
 ) -> Result<RestartData> {
     let u_i = gpu.download(&s.u().f)?;
@@ -1418,7 +1420,7 @@ fn write_restart_checkpoint(
     hm: &HostMesh,
     case_path: &Path,
     mesh_hash: u64,
-    t: Scalar,
+    t: f64,
     mix: Option<&Mixing<'_>>,
     monitor: Option<&mut Monitor>,
 ) -> Result<()> {
@@ -1438,7 +1440,7 @@ fn write_restart_checkpoint(
     println!(
         "    restart checkpoint written to {} (t = {}, p0 = {})",
         path.display(),
-        g(f64::from(t)),
+        g(t),
         sci(f64::from(gas.p0()), 6)
     );
     Ok(())
@@ -4135,6 +4137,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         Monitor::new(&gpu, &hm, monitor_spec.as_ref(), &program, &view, restart_data.as_ref())?
     };
     let mut steps_done = n_steps;
+    let mut progress = Progress::start();
     for step in 0..n_steps {
         if transient {
             // SPEC-LIT 105.16 and 105.17: the FIRST step opens no time step,
@@ -4368,6 +4371,8 @@ fn run(o: &Options) -> Result<RunEnd> {
             let view = monitor_view(&s, &*turb, &energy, &gas, &cc.buoyancy, t_buoy, &hm);
             m.step(&gpu, &mesh, t_phys, length, &view)?;
         }
+        let (k, n) = (step as u64 + 1, n_steps as u64);
+        progress.at(if transient { At::steps(k, Some(n), t_phys, t0 + n as f64 * o.delta_t) } else { At::iterations(k, n) });
 
         if step % o.check_every.max(1) as usize == 0 || step + 1 == n_steps {
             print_report(step, &report);
@@ -4453,7 +4458,7 @@ fn run(o: &Options) -> Result<RunEnd> {
                     &hm,
                     &o.case_path,
                     mesh_hash,
-                    t_phys as Scalar,
+                    t_phys,
                     mixing.as_ref(),
                     monitor.as_mut(),
                 )?;
@@ -4462,7 +4467,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         if transient && pipeline.restart_mut().is_some_and(|c| c.due(t_phys)) {
             write_series_checkpoint(
                 &gpu, &s, &*turb, &energy, &gas, &hm, &mut pipeline,
-                mesh_hash, t_phys as Scalar, mixing.as_ref(), monitor.as_mut(),
+                mesh_hash, t_phys, mixing.as_ref(), monitor.as_mut(),
             )?;
         }
         // SPEC-LIT 161.15: "run ended: touchdown" was printed by the body;
@@ -4472,6 +4477,7 @@ fn run(o: &Options) -> Result<RunEnd> {
             break;
         }
     }
+    progress.end();
 
     let ux_mean = {
         let u = gpu.download(&s.u().f)?;
@@ -4665,7 +4671,7 @@ fn run(o: &Options) -> Result<RunEnd> {
     if pipeline.has_restart() {
         write_series_checkpoint(
             &gpu, &s, &*turb, &energy, &gas, &hm, &mut pipeline, mesh_hash,
-            t_phys as Scalar, mixing.as_ref(), monitor.as_mut(),
+            t_phys, mixing.as_ref(), monitor.as_mut(),
         )?;
     }
 
@@ -6315,7 +6321,7 @@ mod lowmach_tests {
         // ---- 20 steps, a restart checkpoint, then 20 more ---------------
         let mut half = build_stack(&gpu, &hm, &mesh, &owner, props, t_ambient, p0_cold, dt, None)?;
         let mut half_backend = new_backend(&gpu)?;
-        let mut t_phys: Scalar = 0.0;
+        let mut t_phys: f64 = 0.0;
         for i in 0..20 {
             let r = step_once(
                 &gpu,
@@ -6329,7 +6335,7 @@ mod lowmach_tests {
                 i,
             )?;
             assert!(r.finite, "first half went non-finite at step {i}");
-            t_phys += dt;
+            t_phys += f64::from(dt);
         }
 
         let mesh_hash = restart::mesh_hash(&hm);

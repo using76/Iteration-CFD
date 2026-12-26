@@ -150,11 +150,13 @@ use ofgpu::potential_flow::{
 };
 use ofgpu::scalar_transport::{weighted_stats, ScalarTransport, ScalarTransportCoeffs};
 use ofgpu::turbulence::FlowState;
+use ofgpu::progress::At;
 use ofgpu::{Error, Gpu, GpuMesh, Graph, HostMesh, Label, Result, Scalar};
 
 #[path = "common/mod.rs"]
 mod common;
 
+use common::progress::Progress;
 use common::{atoi, device_banner, g, next_arg, sci, CaseNumerics};
 
 /// Units of work run the ordinary way before a graph is captured.
@@ -1166,10 +1168,12 @@ fn run_per_launch(
 ) -> Result<Label> {
     let every = ctrl.convergence_check_every.max(1);
     let mut done: Label = 0;
+    let mut progress = Progress::start();
 
     for it in 1..=n_iters {
         let r = one_iteration(gpu, model, heat, flow, StepPass::Opens)?;
         done = it;
+        progress.at(At::iterations(it as u64, n_iters as u64));
 
         if it % every == 0 || it == 1 {
             let change = model.convergence_measure(gpu)?;
@@ -1194,6 +1198,7 @@ fn run_per_launch(
             }
         }
     }
+    progress.end();
 
     Ok(done)
 }
@@ -1248,9 +1253,11 @@ fn run_graph(
         g(t_cap.elapsed().as_secs_f64())
     );
 
+    let mut progress = Progress::start();
     for it in (warmup + 1)..=n_iters {
         graph.launch()?;
         done = it;
+        progress.at(At::iterations(it as u64, n_iters as u64));
 
         if it % every == 0 {
             let change = model.convergence_measure(gpu)?;
@@ -1262,6 +1269,7 @@ fn run_graph(
             }
         }
     }
+    progress.end();
 
     Ok(done)
 }
@@ -1303,6 +1311,7 @@ fn run_transient(
 
     gpu.sync()?;
     let t_loop = Instant::now();
+    let mut progress = Progress::start();
 
     for step in 1..=tr.n_steps {
         // A capture executes nothing, so the step it happens on is advanced by
@@ -1352,6 +1361,7 @@ fn run_transient(
 
         let t = step as f64 * tr.dt;
         let last = step == tr.n_steps;
+        progress.at(At::steps(step as u64, Some(tr.n_steps as u64), t, tr.n_steps as f64 * tr.dt));
 
         // The end time always reports, so a run whose end time is not a whole
         // number of write intervals still leaves its final state on disk.
@@ -1389,6 +1399,7 @@ fn run_transient(
 
         io_wall += t_io.elapsed().as_secs_f64();
     }
+    progress.end();
 
     gpu.sync()?;
     let elapsed = t_loop.elapsed().as_secs_f64();

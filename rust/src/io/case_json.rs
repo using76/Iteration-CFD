@@ -1856,6 +1856,8 @@ fn deserialize_value<T: serde::de::DeserializeOwned>(
 pub struct RunControl {
     pub end_time: Scalar,
     pub delta_t: Scalar,
+    /// The two as the case writes them, for a clock that adds its steps.
+    pub written: [f64; 2],
     pub adjust_time_step: bool,
     /// Only meaningful when [`Self::adjust_time_step`] is set, and `None`
     /// where the case named none.
@@ -4433,6 +4435,7 @@ impl JsonCase {
         let run = RunControl {
             end_time: self.run.end_time as Scalar,
             delta_t: self.run.delta_t as Scalar,
+            written: [self.run.end_time, self.run.delta_t],
             adjust_time_step: self.run.adjust_time_step,
             max_co: self.run.max_co.map(|v| v as Scalar),
             max_delta_t: self.run.max_delta_t.map(|v| v as Scalar),

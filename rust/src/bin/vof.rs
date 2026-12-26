@@ -142,11 +142,13 @@ use ofgpu::vof_interface_gravity::InterfaceGravity;
 use ofgpu::vof_interface_layer::{Dissipation, Energy, Renewal, SurfaceLayer};
 use ofgpu::vof_thinc::{ThincControls, ThincGeometry};
 use ofgpu::types::to_dvec3;
+use ofgpu::progress::At;
 use ofgpu::{Error, Gpu, GpuMesh, GpuScalarField, HostMesh, Result, Scalar, Vec3};
 
 #[path = "common/mod.rs"]
 mod common;
 
+use common::progress::Progress;
 use common::{
     build_writers, device_banner, find_restart_field, from_restart_scalars, from_restart_vectors,
     g, mean, next_arg, parse_output_formats, restart_scalar, restart_shell, restart_surface,
@@ -614,18 +616,18 @@ fn run(o: &Options) -> Result<()> {
              already double; nothing changes"
         );
     }
-    let end_time = if o.end_time > 0.0 {
-        o.end_time as Scalar
-    } else {
-        match &source {
-            CaseSource::Dictionary => cd.scalar("endTime", 1.0),
-            CaseSource::Json { lowered: l, .. } => l.run.end_time,
-        }
+    // SPEC-LIT 20.19: the clock is f64 in both builds, and so are the numbers
+    // it is made of, as the case writes them.
+    let (case_end, case_step) = match &source {
+        CaseSource::Dictionary => (cd.number("endTime", 1.0), cd.number("deltaT", f64::from(ctrl.delta_t))),
+        CaseSource::Json { lowered: l, .. } => (l.run.written[0], l.run.written[1]),
     };
+    let end_time = if o.end_time > 0.0 { o.end_time } else { case_end };
+    let first_step = if o.delta_t > 0.0 { o.delta_t } else { case_step };
     let write_interval = if o.write_interval > 0.0 {
-        o.write_interval as Scalar
+        o.write_interval
     } else {
-        cd.scalar("writeInterval", end_time)
+        cd.number("writeInterval", end_time)
     };
     // SPEC-LIT §13.4 and §20.2. `maxDeltaT`/`maxCo`/`adjustTimeStep` come off
     // `VofControls` rather than being re-read from `controlDict` here, so
@@ -653,7 +655,7 @@ fn run(o: &Options) -> Result<()> {
 
     // SPEC-LIT 20.14: the tank's motion, held against the mesh and the
     // run's times before a kernel launches.
-    let t_start = restart_data.as_ref().map_or(0.0, |d| d.time as Scalar);
+    let t_start = restart_data.as_ref().map_or(0.0, |d| d.time);
     let motion = match &source {
         CaseSource::Dictionary => TankMotionSpec::from_case(case)?.map(|s| (s, case.join("constant"))),
         CaseSource::Json { lowered: l, .. } => {
@@ -664,7 +666,7 @@ fn run(o: &Options) -> Result<()> {
     .transpose()?;
     if let Some(mo) = &motion {
         mo.check_mesh(&hm)?;
-        mo.check_times(f64::from(t_start), f64::from(end_time))?;
+        mo.check_times(t_start, end_time)?;
     }
 
     // SPEC-LIT 20.6 (T20-VOF-03): a RAS case runs its model in the mixture.
@@ -677,8 +679,10 @@ fn run(o: &Options) -> Result<()> {
     // The models are handed the step whenever it can differ from the one they
     // are built with. In a run of a whole number of fixed steps it cannot: a
     // last step clipped to endTime is clipped by the rounding of the time.
-    let steps = f64::from(end_time - t_start) / f64::from(ctrl.delta_t);
+    let steps = (end_time - t_start) / first_step;
     let step_varies = max_co > 0.0 || (steps - steps.round()).abs() > 1e-6 * steps.max(1.0);
+    // For the line on stderr (SPEC-LIT 31.5).
+    let whole_steps = (max_co <= 0.0).then(|| (steps - REST).ceil().max(1.0) as u64);
 
     println!("\n{}", props.describe(&names));
     println!("Atwood number {}", g(f64::from(props.atwood())));
@@ -1236,24 +1240,25 @@ fn run(o: &Options) -> Result<()> {
 
     // ---- the time loop ----------------------------------------------------
     let mut t = t_start;
-    let mut dt = ctrl.delta_t;
+    // An adaptive step is a number of the build, which a checkpoint keeps.
+    let mut dt = if max_co > 0.0 { f64::from(first_step as Scalar) } else { first_step };
     // SPEC-LIT 20.2: an adaptive run goes on at the step it had come to.
     if let Some(f) = restart_data.as_ref().filter(|_| max_co > 0.0).and_then(|rd| find_restart_field(rd, "deltaT").ok()) {
-        dt = from_restart_scalars(&f.internal[..1])[0].min(max_delta_t);
+        dt = f64::from(from_restart_scalars(&f.internal[..1])[0].min(max_delta_t));
     }
     let mut next_write = write_interval;
     let mut step = 0u64;
     let mut z_prev = 0.0 as Scalar;
-    let mut t_prev = 0.0 as Scalar;
+    let mut t_prev = 0.0;
 
     // SPEC-LIT 20.16: the liquid the run started with, and when, for the
     // boil-off rate: the first run's, however often it was resumed.
     let ledger = restart_data.as_ref().and_then(Ledger::of);
     let Ledger([evaporated0, _, liquid0, t_first]) =
-        ledger.unwrap_or(Ledger([0.0, 0.0, f64::from(v0) * f64::from(props.rho1), f64::from(t_start)]));
+        ledger.unwrap_or(Ledger([0.0, 0.0, f64::from(v0) * f64::from(props.rho1), t_start]));
     let mut history = if o.do_write && (motion.is_some() || o.tank_history) {
         let resume = restart_data.is_some().then_some(t);
-        let heat = vof.superheat().map(|_| (liquid0, f64::from(t), evaporated0));
+        let heat = vof.superheat().map(|_| (liquid0, t, evaporated0));
         let aged = vof.layer_age().is_some();
         let energy = vof.liquid_energy(&gpu)?.is_some();
         let mut h = TankHistory::open(out, resume, vof.phase_change_is_on(), heat, [aged, energy])?;
@@ -1295,16 +1300,15 @@ fn run(o: &Options) -> Result<()> {
     };
 
     let clock = Instant::now();
+    let mut progress = Progress::start();
 
-    while t < end_time - 1e-12 * end_time.max(1.0) {
+    while t < end_time - no_time(end_time) {
         // Do not step past the end; `free` is the step without it.
         let free = dt;
-        if t + dt > end_time {
-            dt = end_time - t;
-        }
+        dt = step_towards(end_time, t, dt);
         // SPEC-LIT 20.14: the frame at the time this step ends.
         if let Some(mo) = &motion {
-            vof.set_motion(&gpu, mo.frame(f64::from(t + dt), g0))?;
+            vof.set_motion(&gpu, mo.frame(t + dt, g0))?;
         }
 
         // SPEC-LIT 20.6's order under RAS: the step with nu_t^n, then the
@@ -1312,7 +1316,7 @@ fn run(o: &Options) -> Result<()> {
         // the model on the new U and phi.
         let mut turb_res = String::new();
         let perf = match turb.as_mut() {
-            None => vof.step(&gpu, dt)?,
+            None => vof.step(&gpu, dt as Scalar)?,
             Some((model, _)) => {
                 if vof.layer_age().is_some() {
                     let of = |n: &str| model.output_fields().into_iter().find(|(name, _)| *name == n).map(|(_, f)| &f.f);
@@ -1329,7 +1333,7 @@ fn run(o: &Options) -> Result<()> {
                     };
                     vof.set_surface_dissipation(&gpu, eps)?;
                 }
-                let perf = vof.step_with_nut(&gpu, dt, model.nut())?;
+                let perf = vof.step_with_nut(&gpu, dt as Scalar, model.nut())?;
                 let fk = turb_fk.as_ref().expect("built with the model");
                 for (name, f) in model.output_fields_mut() {
                     if name != "nut" {
@@ -1337,7 +1341,7 @@ fn run(o: &Options) -> Result<()> {
                     }
                 }
                 if step_varies {
-                    model.set_delta_t(dt)?;
+                    model.set_delta_t(dt as Scalar)?;
                 }
                 let nu = ras.as_ref().expect("a model is built only under RAS").nu;
                 let (d, k) = model.correct(&gpu, &FlowState::new(vof.u(), vof.phi(), nu), None)?;
@@ -1352,31 +1356,33 @@ fn run(o: &Options) -> Result<()> {
         };
         t += dt;
         step += 1;
+        // Their number is not known where the step varies.
+        progress.at(At::steps(step, whole_steps, t, end_time));
         if let Some(h) = history.as_mut() {
             h.row(&gpu, &mut vof, motion.as_ref(), t)?;
         }
         if let Some(mon) = monitor.as_mut() {
             let model = turb.as_ref().map(|(model, _)| &**model);
-            mon.step(&gpu, &m, f64::from(t), f64::from(dt), &monitor_view(&vof, model, &alpha_name))?;
+            mon.step(&gpu, &m, t, dt, &monitor_view(&vof, model, &alpha_name))?;
         }
 
         if let Some(f) = &floor {
             let a = gpu.download(&vof.alpha().f)?;
             let z = f.front(&a) - (f.x[0] - 0.5 * f.dx);
-            let tt = t * (gmag / column_width).sqrt();
+            let tt = t * f64::from((gmag / column_width).sqrt());
             let zz = z / column_width;
             let rate = if t > t_prev {
-                (zz - z_prev) / ((t - t_prev) * (gmag / column_width).sqrt())
+                f64::from(zz - z_prev) / ((t - t_prev) * f64::from((gmag / column_width).sqrt()))
             } else {
                 0.0
             };
             println!(
                 "{:>10} {:>10} {:>12} {:>10} {:>10}",
-                g(f64::from(t)),
-                g(f64::from(tt)),
+                g(t),
+                g(tt),
                 g(f64::from(z)),
                 g(f64::from(zz)),
-                g(f64::from(rate))
+                g(rate)
             );
             z_prev = zz;
             t_prev = t;
@@ -1392,8 +1398,8 @@ fn run(o: &Options) -> Result<()> {
             println!(
                 "step {step:>5}  t = {:>10}  dt {:>10}  alphaCo {:>8}  x{} sub  p_rgh {} -> {} in {} \
                  iters{outer}  continuity {}  alpha [{}, {}]{turb_res}{t_range}{mdot_range}",
-                g(f64::from(t)),
-                g(f64::from(dt)),
+                g(t),
+                g(dt),
                 g(f64::from(perf.alpha_courant)),
                 perf.n_sub_cycles,
                 sci(f64::from(perf.p_rgh.initial_residual), 16),
@@ -1415,10 +1421,10 @@ fn run(o: &Options) -> Result<()> {
         let ended = dt;
         dt = free;
         if max_co > 0.0 && perf.alpha_courant > 0.0 {
-            let want = ended * max_co / perf.alpha_courant;
+            let want = ended * f64::from(max_co) / f64::from(perf.alpha_courant);
             // Never more than a 20 % rise in one step: an adaptive step that
             // doubles lands on a state the previous one has not settled into.
-            dt = want.min(1.2 * dt).min(max_delta_t);
+            dt = f64::from(want.min(1.2 * dt).min(f64::from(max_delta_t)) as Scalar);
         }
 
         if o.do_write && t + 1e-12 >= next_write {
@@ -1437,13 +1443,14 @@ fn run(o: &Options) -> Result<()> {
                 let more = Carried {
                     turb: turb.as_ref().map(|(m, _)| (&**m, ras.as_ref().expect("RAS").selection.model.name())),
                     start: [liquid0, t_first],
-                    next_dt: (max_co > 0.0).then_some(dt),
+                    next_dt: (max_co > 0.0).then_some(dt as Scalar),
                 };
                 write_restart_checkpoint(&gpu, &vof, &hm, out, mesh_hash, t, &alpha_name, &more, monitor.as_mut())?;
             }
         }
 
     }
+    progress.end();
 
     if let Some(mon) = monitor.as_mut() {
         mon.flush()?;
@@ -1454,7 +1461,7 @@ fn run(o: &Options) -> Result<()> {
 
     println!(
         "\n{step} steps to t = {} in {:.2} s ({:.1} steps/s)",
-        g(f64::from(t)),
+        g(t),
         elapsed,
         step as f64 / elapsed.max(1e-12)
     );
@@ -1466,8 +1473,7 @@ fn run(o: &Options) -> Result<()> {
     );
     println!("alpha in [{}, {}]", sci(f64::from(lo), 3), g(f64::from(hi)));
     if let Some(k) = vof.interface_heat(&gpu)? {
-        // One subtraction in `Scalar`, as the rows' times are.
-        let days = f64::from(t - t_first as Scalar) / 86400.0;
+        let days = (t - t_first) / 86400.0;
         println!(
             "evaporated {} kg of {} kg of liquid, {} % a day on average; {} kg owed to the next step (SPEC-LIT 20.16)",
             sci(k.evaporated_mass, 6),
@@ -1562,7 +1568,7 @@ impl TankHistory {
     /// that time dropped. `heat` is given with InterfaceHeat alone.
     fn open(
         out: &Path,
-        resume_at: Option<Scalar>,
+        resume_at: Option<f64>,
         phase_change: bool,
         heat: Option<(f64, f64, f64)>,
         aged: [bool; 2],
@@ -1595,9 +1601,12 @@ impl TankHistory {
                 )));
             }
             for row in lines {
-                let at = row.split(',').next().and_then(|w| w.parse::<Scalar>().ok());
-                let Some(at) = at.filter(|at| *at <= t) else { continue };
-                skip_first = at == t;
+                let at = row.split(',').next().and_then(|w| w.parse::<f64>().ok());
+                // A checkpoint of before OUT-01 has its time in the build's
+                // `Scalar`, and so did the row of that time.
+                let same = |at: f64| at == t || (f64::from(t as Scalar) == t && at as Scalar == t as Scalar);
+                let Some(at) = at.filter(|at| *at <= t || same(*at)) else { continue };
+                skip_first = same(at);
                 text.push_str(row);
                 text.push('\n');
             }
@@ -1608,12 +1617,12 @@ impl TankHistory {
         Ok(Self { file, path, skip_first, heat, aged })
     }
 
-    fn row(&mut self, gpu: &Gpu, vof: &mut Vof<'_>, motion: Option<&TankMotion>, t: Scalar) -> Result<()> {
+    fn row(&mut self, gpu: &Gpu, vof: &mut Vof<'_>, motion: Option<&TankMotion>, t: f64) -> Result<()> {
         if std::mem::take(&mut self.skip_first) {
             return Ok(());
         }
         let m = vof.tank_measure(gpu)?;
-        let pose = motion.map_or(Pose::default(), |mo| mo.pose(f64::from(t)));
+        let pose = motion.map_or(Pose::default(), |mo| mo.pose(t));
         let geff = vof.motion().map_or(to_dvec3(vof.gravity()), |s| s.g_eff);
         let q = pose.q;
         let mut v = vec![q[0], q[1], q[2], q[3].to_degrees(), q[4].to_degrees(), q[5].to_degrees()];
@@ -1626,7 +1635,6 @@ impl TankHistory {
             line.push_str(&format!(",{x:e}"));
         }
         if let (Some((liquid0, t0, m0)), Some(k)) = (self.heat, vof.interface_heat(gpu)?) {
-            let t = f64::from(t);
             // Without a superheat or a surface there is no coefficient.
             let htc = if k.mean_superheat.abs() < 1e-6 || k.area <= 0.0 {
                 String::new()
@@ -1660,6 +1668,26 @@ impl TankHistory {
         self.file
             .write_all(line.as_bytes())
             .map_err(|source| Error::Io { path: self.path.display().to_string(), source })
+    }
+}
+
+/// The share of a step below which what is left of the run is no step of its
+/// own but goes with the one before it (SPEC-LIT 20.19).
+const REST: f64 = 0.01;
+
+/// What the rounding of a sum of steps leaves between the clock and `end`.
+fn no_time(end: f64) -> f64 {
+    1e-12 * end.max(1.0)
+}
+
+/// The step from `t`: `dt`, or what is left to `end` where `dt` would pass it
+/// or leave less than [`REST`] of a step.
+fn step_towards(end: f64, t: f64, dt: f64) -> f64 {
+    let rest = end - (t + dt);
+    if rest < 0.0 || (rest > no_time(end) && rest < REST * dt) {
+        end - t
+    } else {
+        dt
     }
 }
 
@@ -1775,7 +1803,7 @@ fn write_restart_checkpoint(
     hm: &HostMesh,
     case: &Path,
     mesh_hash: u64,
-    t: Scalar,
+    t: f64,
     alpha_name: &str,
     more: &Carried<'_>,
     monitor: Option<&mut Monitor>,
@@ -1854,7 +1882,7 @@ fn write_restart_checkpoint(
     println!(
         "  restart checkpoint written to {} (t = {}, p0 = {})",
         path.display(),
-        g(f64::from(t)),
+        g(t),
         sci(f64::from(p0), 3)
     );
     Ok(())
@@ -1866,7 +1894,7 @@ fn write_time(
     vof: &Vof<'_>,
     hm: &HostMesh,
     case: &Path,
-    t: Scalar,
+    t: f64,
     output: &[OutputFormat],
     cart: Option<&ofgpu::io::CartesianInfo>,
     volume: Option<&ofgpu::io::VolumeTarget>,
@@ -1883,6 +1911,7 @@ fn write_time(
     // SPEC-LIT §166.6: the averages, written last.
     monitor: Option<&Monitor>,
 ) -> Result<()> {
+    let t = t as Scalar;
     let name = format_time_name(t);
 
     harvest_scalar_field(gpu, raw_alpha, vof.alpha(), hm)?;
@@ -1997,6 +2026,32 @@ mod vof_tests {
     use super::*;
     use common::knobs::{apply, assert_none_inert, scratch_dir, written_time_dirs, Knob, NO_PRE};
     use ofgpu::blockgen::{write_case, CaseKind};
+
+    /// OUT-01 (SPEC-LIT 20.19): the clock of a run of fixed steps, as the
+    /// loop keeps it. A million steps are a million, and at `n dt` to 1e-10 of
+    /// it; what is left over is a step where it is one.
+    #[test]
+    fn the_clock_takes_the_steps_it_is_given() {
+        let march = |end: f64, dt: f64| {
+            let (mut t, mut n, mut last) = (0.0, 0u64, 0.0);
+            while t < end - no_time(end) {
+                last = step_towards(end, t, dt);
+                t += last;
+                n += 1;
+            }
+            (n, t, last)
+        };
+        for dt in [2e-4, 1e-3, 0.1, 1.0 / 3.0] {
+            let end = 1e6 * dt;
+            let (n, t, last) = march(end, dt);
+            assert_eq!(n, 1_000_000, "dt {dt}");
+            assert!(((t - end) / end).abs() < 1e-10 && ((last - dt) / dt).abs() < 1e-3, "dt {dt}: {t} {last}");
+        }
+        assert_eq!(march(0.1005, 0.001).0, 101);
+        assert_eq!(march(0.100_005, 0.001).0, 100, "half a hundredth of a step is none");
+        assert_eq!(march(0.100_02, 0.001).0, 101);
+        assert_eq!(march(1e-4, 1e-3), (1, 1e-4, 1e-4), "the end before the first step's");
+    }
 
     fn argv(v: &[&str]) -> Vec<String> {
         std::iter::once("ofgpu-vof".to_string())

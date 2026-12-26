@@ -78,11 +78,13 @@ use ofgpu::models::{
 use ofgpu::solver::SolverPerformance;
 use ofgpu::monitor::{Monitor, Program, View};
 use ofgpu::turbulence::FlowState;
+use ofgpu::progress::At;
 use ofgpu::{Error, GpuMesh, Label, Result, Scalar};
 
 #[path = "common/mod.rs"]
 mod common;
 
+use common::progress::Progress;
 use common::{atoi, device_banner, g, next_arg, parse_output_formats, sci, OutputFormat};
 
 /// Everything the command line can change.
@@ -654,6 +656,7 @@ kappa implied by these coefficients {} (S41.3)",
     let t_loop = Instant::now();
 
     let mut done: Label = 0;
+    let mut progress = Progress::start();
 
     for it in 1..=cc.turb.n_outer_iterations {
         if !selection.active {
@@ -669,6 +672,7 @@ kappa implied by these coefficients {} (S41.3)",
         }
         let (eps_perf, k_perf) = model.correct(&gpu, &flow)?;
         done = it;
+        progress.at(At::iterations(it as u64, cc.turb.n_outer_iterations as u64));
         if let Some(m) = monitor.as_mut() {
             let it = f64::from(it);
             m.step(&gpu, &mesh, it, 1.0, &View::frozen_flow(&u, vec![("k", model.k()), ("epsilon", model.epsilon()), ("nut", model.nut())], cc.nu, model.nut()))?;
@@ -708,6 +712,7 @@ kappa implied by these coefficients {} (S41.3)",
             }
         }
     }
+    progress.end();
 
     gpu.sync()?;
     let wall = t_loop.elapsed().as_secs_f64();

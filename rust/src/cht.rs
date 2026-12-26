@@ -93,6 +93,7 @@ use crate::ldu_ops::{self, LduKernels};
 #[cfg(feature = "single")]
 use crate::mesh::HostGeom64;
 use crate::mesh::{GpuMesh, HostMesh, PatchInfo, PatchKind};
+use crate::progress::{self, At};
 use crate::solver::{self, SolverKernels, SolverPerformance, SolverWorkspace};
 use crate::timescheme::{self, DdtCoeffs, TimeKernels};
 use crate::types::DVec3;
@@ -2874,7 +2875,7 @@ pub fn run_case_observed(
             external_passes.clear();
             outer_changes.clear();
             let mut met = false;
-            for _ in 0..outer.max_outer {
+            for pass in 0..outer.max_outer {
                 let t_prev = if nonlinear {
                     let t = gpu.download(&cht.field().f)?;
                     if curved {
@@ -2901,6 +2902,9 @@ pub fn run_case_observed(
                     None
                 };
                 last = cht.correct(gpu)?;
+                if case.steady {
+                    progress::tell(At::iterations(pass as u64 + 1, outer.max_outer as u64));
+                }
                 let mut ok = true;
                 if !external.is_empty() {
                     let r = ambient::relinearise(gpu, cht.field_mut(), &mut external)?;
@@ -2929,6 +2933,8 @@ pub fn run_case_observed(
         }
         if !case.steady {
             cht.advance_time_step(gpu)?;
+            let t = |k: usize| k as f64 * f64::from(dt);
+            progress::tell(At::steps(step as u64 + 1, Some(steps as u64), t(step + 1), t(steps)));
         }
         // SPEC-LIT §163.10: the field this step ended at - the head of the
         // next one, and what the observer is shown.
