@@ -5063,7 +5063,7 @@ impl<'m> Vof<'m> {
         self.energy.as_ref().map(|e| f64::from(self.props.rho1) * f64::from(e.th.cp1))
     }
 
-    /// What the liquid loses of its mechanical energy (SPEC-LIT 20.17), with
+    /// What the liquid and the gas lose of their mechanical energy (SPEC-LIT 20.17), with
     /// `renewal breaking` alone; kept by a checkpoint.
     pub fn liquid_energy(&self, gpu: &Gpu) -> Result<Option<Energy>> {
         let l = self.phase_change.as_ref().and_then(|pc| pc.heat.as_ref()?.layer.as_ref());
@@ -5162,18 +5162,18 @@ impl<'m> Vof<'m> {
         h.links(gpu, self.m).map(Some)
     }
 
-    /// SPEC-LIT 20.17: the energy the liquid lost in this step, on the device;
+    /// SPEC-LIT 20.17: the energy the liquid and the gas lost in this step, on the device;
     /// a no-op without `renewal breaking`.
     fn weigh_liquid(&mut self, gpu: &Gpu, dt: Scalar) -> Result<()> {
         let v = |a: Vec3| DVec3::new(f64::from(a.x), f64::from(a.y), f64::from(a.z));
-        let Self { m, props, motion, alpha, alpha_phi_sum, u, phase_change, .. } = self;
+        let Self { m, props, motion, alpha, alpha_phi_sum, phi, u, phase_change, .. } = self;
         let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) else { return Ok(()) };
         let g = v(props.g);
         h.find_rest(gpu, m, &alpha.f0, g)?;
         h.place_liquid(gpu, m, &alpha.f)?;
         let Some(l) = h.layer.as_mut() else { return Ok(()) };
         let still = FrameState { g_eff: g, omega: DVec3::ZERO, omega_dot: DVec3::ZERO, centre: DVec3::ZERO };
-        l.weigh(gpu, m, alpha, alpha_phi_sum, u, g, motion.as_ref().unwrap_or(&still), dt)
+        l.weigh(gpu, m, alpha, [alpha_phi_sum, phi], u, motion.as_ref().unwrap_or(&still), dt)
     }
 
     /// The end of a step for SPEC-LIT 20.16's ledger; a no-op for any other

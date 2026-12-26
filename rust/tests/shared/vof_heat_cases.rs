@@ -73,6 +73,8 @@ pub struct Setup {
     pub saturated_backflow: bool,
     pub gravity: InterfaceGravity,
     pub p_tolerance: f64,
+    /// The momentum's convection.
+    pub div_u: fv::DivScheme,
 }
 
 impl Setup {
@@ -114,6 +116,7 @@ impl Setup {
             },
             sn_grad: fv::SnGradScheme::Uncorrected,
             interface_gravity: self.gravity,
+            div_scheme: self.div_u,
             ..VofControls::default()
         }
     }
@@ -238,6 +241,7 @@ pub fn stefan_setup(n: usize) -> Setup {
         saturated_backflow: true,
         gravity: InterfaceGravity::Mixture,
         p_tolerance: if SINGLE { 1e-6 } else { 1e-13 },
+        div_u: fv::DivScheme::Upwind,
     }
 }
 
@@ -343,6 +347,7 @@ pub fn open_tank(nx: usize, gravity: InterfaceGravity) -> Setup {
         latent: 2.26e6,
         gravity,
         p_tolerance: if SINGLE { 1e-6 } else { 1e-10 },
+        div_u: fv::DivScheme::Upwind,
         ..stefan_setup(1)
     }
 }
@@ -368,6 +373,7 @@ pub fn nitrogen(n: [usize; 3], width: f64, gravity: InterfaceGravity) -> Setup {
         t_sat: 77.355,
         latent: 1.992e5,
         p_tolerance: if SINGLE { 1e-6 } else { 1e-9 },
+        div_u: fv::DivScheme::Upwind,
         ..open_tank(10, gravity)
     }
 }

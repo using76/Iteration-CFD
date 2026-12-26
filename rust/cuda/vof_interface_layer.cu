@@ -17,7 +17,7 @@
 
   An age below 0 marks a cell that knows none. Gather only: a cell sums over
   its own faces in the mesh's fixed CSR order. No atomic; the reductions are the
-  liquid's energy, in f64 in both builds and in a fixed order. Loaded by
+  fluids' energy, in f64 in both builds and in a fixed order. Loaded by
   Vof::enable_phase_change for `layer age` alone.
 \*---------------------------------------------------------------------------*/
 #include "ofgpu_device.cuh"
@@ -30,13 +30,14 @@
 //  long been the resolved cell's by then.
 #define IL_OLDEST ((ofscalar)1e12)
 
-//- The state of the liquid's energy, f64 (src/vof_interface_layer.rs, `Energy`):
+//- The state of the two fluids' energy, f64 (src/vof_interface_layer.rs, `Energy`):
 //  means over a natural period of the loss, W/kg, and of the kinetic energy,
 //  J/kg; the time they run over, s; the whole loss, J/kg; how long the surface
 //  has been breaking, s; the breaking part of the loss, W/kg; b_t, 1/s; the
 //  share of the surface that passes heat; the first natural frequency, 1/s, and
-//  the surface, m2, of the liquid at rest.
-enum { IL_LOSS, IL_KINETIC, IL_TIME, IL_LOST, IL_BROKE, IL_BREAKING, IL_RENEWAL, IL_SHARE, IL_MODE, IL_LEVEL, IL_STATE };
+//  the surface, m2, of the liquid at rest; the mean kinetic energy of the liquid
+//  alone, J/kg, and twice that of the lowest wave that may break, m2/s2.
+enum { IL_LOSS, IL_KINETIC, IL_TIME, IL_LOST, IL_BROKE, IL_BREAKING, IL_RENEWAL, IL_SHARE, IL_MODE, IL_LEVEL, IL_LIQUID, IL_UNBROKEN, IL_STATE };
 
 //- The faces of cell c, internal then boundary, by one index.
 struct IlFaces
@@ -553,11 +554,12 @@ extern "C" __global__ void vofIlByRoot
 
 
 // ==========================================================================
-//  (20.17k) - what the liquid loses of its mechanical energy in a step: its
-//  volume, kinetic energy and the power of the frame's forces on it with the
-//  fraction and the velocity of the step's start and of its end, and the work
-//  of those forces along the liquid's way through the faces, all with the one
-//  force the step was solved with. Then the state.
+//  (20.17k) - what the two fluids lose of their mechanical energy in a step:
+//  the liquid's volume, the kinetic energy and the power of the frame's forces
+//  with the fraction and the velocity of the step's start and of its end, and
+//  the work of those forces along the liquid's way through the faces, all with
+//  the one force the step was solved with and over the liquid's mass. What
+//  the liquid gives the gas is not lost. Then the state.
 // ==========================================================================
 
 //- What the liquid of a cell weighs off its centre, V alpha times the way from
@@ -587,8 +589,9 @@ extern "C" __global__ void vofIlOffset
     out[c] = mkvec(by*q.x, by*q.y, by*q.z);
 }
 
-//- Volume, energy and power, at the start and at the end; the work.
-#define IL_SUMS 7
+//- Volume, energy and power, at the start and at the end; the work; the energy
+//  of the liquid alone at the end.
+#define IL_SUMS 8
 
 //- The sum of v over a block of 256, by halves.
 OFGPU_DEV double ilBlockSum(double* sm, double v)
@@ -615,6 +618,8 @@ extern "C" __global__ void vofIlEnergy
     const ofvec3* __restrict__ U,
     const ofscalar* __restrict__ alphaPhi,
     const ofscalar* __restrict__ bAlphaPhi,
+    const ofscalar* __restrict__ bPhi,
+    const ofvec3* __restrict__ bU,
     const ofvec3* __restrict__ offset0,
     const ofvec3* __restrict__ offset,
     const ofvec3* __restrict__ C,
@@ -627,6 +632,7 @@ extern "C" __global__ void vofIlEnergy
     const oflabel* __restrict__ bcfOffset,
     const oflabel* __restrict__ bcfFace,
     double dt,
+    double thin,
     double gx, double gy, double gz,
     double cx, double cy, double cz,
     double wx, double wy, double wz,
@@ -635,25 +641,33 @@ extern "C" __global__ void vofIlEnergy
 )
 {
     __shared__ double sm[256];
-    double v[IL_SUMS] = { 0, 0, 0, 0, 0, 0, 0 };
+    double v[IL_SUMS] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     for (oflabel c = OFGPU_TID; c < n; c += (oflabel)gridDim.x*(oflabel)blockDim.x)
     {
         // g - W' x r - W x (W x r); Coriolis' force does no work.
         const ofvec3 p = C[c];
         const double x = p.x - cx, y = p.y - cy, z = p.z - cz;
         const double sx = wy*z - wz*y, sy = wz*x - wx*z, sz = wx*y - wy*x;
-        const double fx = gx - (ey*z - ez*y) - (wy*sz - wz*sy);
-        const double fy = gy - (ez*x - ex*z) - (wz*sx - wx*sz);
-        const double fz = gz - (ex*y - ey*x) - (wx*sy - wy*sx);
+        // On the liquid less what it displaces, `thin` = rho2/rho1. The rest
+        // is a gas that fills the cell: its weight is a pressure and does no
+        // work, the turning's force on it does.
+        const double fx = (1.0 - thin)*(gx - (ey*z - ez*y) - (wy*sz - wz*sy));
+        const double fy = (1.0 - thin)*(gy - (ez*x - ex*z) - (wz*sx - wx*sz));
+        const double fz = (1.0 - thin)*(gz - (ex*y - ey*x) - (wx*sy - wy*sx));
+        const double hx = (ey*z - ez*y) + (wy*sz - wz*sy);
+        const double hy = (ez*x - ex*z) + (wz*sx - wx*sz);
+        const double hz = (ex*y - ey*x) + (wx*sy - wy*sx);
         for (int e = 0; e < 2; ++e)
         {
-            const double a = (double)(e ? alpha[c] : alpha0[c])*V[c];
-            if (!(a > 0)) continue;
+            const double a = fmax((double)(e ? alpha[c] : alpha0[c]), 0.0)*V[c];
+            const double all = a + thin*fmax((double)V[c] - a, 0.0);
             const ofvec3 u = e ? U[c] : U0[c];
             const double ux = u.x, uy = u.y, uz = u.z;
             v[e] += a;
-            v[2 + e] += a*0.5*(ux*ux + uy*uy + uz*uz);
+            v[2 + e] += all*0.5*(ux*ux + uy*uy + uz*uz);
+            if (e) v[7] += a*0.5*(ux*ux + uy*uy + uz*uz);
             v[4 + e] += a*(ux*fx + uy*fy + uz*fz);
+            v[6] -= 0.5*dt*thin*V[c]*(ux*hx + uy*hy + uz*hz);
         }
         // The way of the liquid: within the cell, and from cell to cell, of
         // which each counts that between its centre and the face.
@@ -665,6 +679,12 @@ extern "C" __global__ void vofIlEnergy
             const bool in = j < ni;
             const oflabel f = in ? cfFace[cfOffset[c] + j] : bcfFace[bcfOffset[c] + j - ni];
             const double F = in ? (cfOwn[cfOffset[c] + j] ? alphaPhi[f] : -alphaPhi[f]) : bAlphaPhi[f];
+            if (!in)
+            {
+                // The gas that leaves takes its motion along.
+                const double ux = bU[f].x, uy = bU[f].y, uz = bU[f].z;
+                v[6] -= dt*thin*((double)bPhi[f] - F)*0.5*(ux*ux + uy*uy + uz*uz);
+            }
             if (F == 0) continue;
             const ofvec3 q = in ? Cf[f] : bCf[f];
             v[6] += dt*F*(((double)q.x - p.x)*fx + ((double)q.y - p.y)*fy + ((double)q.z - p.z)*fz);
@@ -680,8 +700,6 @@ extern "C" __global__ void vofIlEnergy
 //- The share of its energy a wave that does not break may lose in a radian;
 //  chosen from published measurements, not to be fitted.
 #define IL_KEPT 0.03
-//- Below this share of g/w1 the liquid is at rest and its loss is rounding.
-#define IL_AT_REST 1e-3
 
 //- renew: 0.08 pi/sqrt(nu).
 extern "C" __global__ void vofIlBreaking
@@ -689,7 +707,7 @@ extern "C" __global__ void vofIlBreaking
     double* __restrict__ energy,
     const double* __restrict__ parts,
     oflabel nParts,
-    double dt, double g, double renew
+    double dt, double renew
 )
 {
     __shared__ double sm[256];
@@ -709,9 +727,11 @@ extern "C" __global__ void vofIlBreaking
     energy[IL_LOST] += loss;
     energy[IL_LOSS] += (loss/dt - energy[IL_LOSS])*part;
     energy[IL_KINETIC] += (k - energy[IL_KINETIC])*part;
-    // Before a whole period there is no mean to judge by.
+    energy[IL_LIQUID] += (v[7]/v[1] - energy[IL_LIQUID])*part;
+    // Before a whole period there is no mean to judge by; and no wave breaks
+    // that is not steep, whatever the gas over it does.
     const double twice = 2.0*energy[IL_KINETIC];
-    const bool known = energy[IL_TIME]*w > tau && twice > (IL_AT_REST*g/w)*(IL_AT_REST*g/w);
+    const bool known = energy[IL_TIME]*w > tau && 2.0*energy[IL_LIQUID] > energy[IL_UNBROKEN];
     const double over = energy[IL_LOSS] - IL_KEPT*w*twice;
     const double breaks = known && over > 0 ? over : 0.0;
     energy[IL_BREAKING] = breaks;

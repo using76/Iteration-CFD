@@ -2462,7 +2462,7 @@ every run (`alpha`, `U`, `p_rgh`, `phi`, `alphaPhi`, `rhoPhi`, `rho0`), what the
 case has of these: `T`, cells and faces; `phaseChangeModel <name>`, whose first
 four numbers are the mass evaporated, the heat used over `L`, the liquid at the
 start of the first run and that start's time; `superheatLiquid`, `superheatGas`,
-`superheatT` and `massOwed` of §20.16 and, with `layer age`, `layerAge` and `layerBudget` of §20.17, and with its `renewal breaking` `liquidEnergy`; `k`, `epsilon` or `omega`, and `nut
+`superheatT` and `massOwed` of §20.16 and, with `layer age`, `layerAge` and `layerBudget` of §20.17, and with its `renewal breaking` `fluidsEnergy`; `k`, `epsilon` or `omega`, and `nut
 <closure>`, cells and faces; and `deltaT`, the step an adaptive run takes next.
 `-restartFrom` puts them back, `nut` after the model has been initialised, and
 finds the interface of §20.16 again from `alpha`'s cells and faces. The resumed
@@ -5197,32 +5197,56 @@ staggered velocity free of divergence, so it is not this one's reading of `b` al
 of a swirling wave: it does thin the layer, and without `resolved` it does not here.
 
 **A surface that breaks.** Eddies smaller than any cell renew it. Lamont and Scott's
-`b_t`, (20.17f), needs an `eps`; it is taken from the energy the whole liquid loses:
+`b_t`, (20.17f), needs an `eps`; it is taken from the energy the two fluids lose, for each kg of the liquid:
 
 ```
 eps_tank = <W - dK/dt>,   eps_t = max(0, eps_tank - r_0 w_1 E),   r_0 = 0.03
 b_t      = 0.08 pi (eps_t/nu)^(1/2)                                          (20.17k)
 ```
 
-`K` is the liquid's kinetic energy per kg, `W` the power per kg of the frame's forces
-on it, `f = g_eff - W' x r - W x (W x r)` of §20.14 (Coriolis' force does no work),
+`K` is their kinetic energy, `W` the power of the frame's forces on them, both over the
+liquid's mass, `f = g_eff + h`, `h = -W' x r - W x (W x r)`, of §20.14 (Coriolis' force does no work),
 `E = 2 <K>`; `< >` a mean with a memory of one natural period `2 pi/w_1`; `w_1 = (g k
 tanh(k h))^(1/2)`, `k = pi/L`, `L` the longest horizontal side of the level surface of the
 liquid as it stood at the first start and `h` its volume over that surface's area. A
 wave that loses less than 3 % of its energy in a radian is one that keeps its shape,
 and its loss is not turbulence under the surface. `r_0` was chosen from published
 measurements, and is `ofgpu-ultrafast`'s (its THEORY.md 9.4, which has them); **it is not
-to be fitted here.** `eps_t` is 0 for the first period, before there is a mean, and while
-`E^(1/2)` is under 1e-3 of `g/w_1`, where the loss is rounding.
+to be fitted here.** `eps_t` is 0 for the first period, before there is a mean.
+
+**No wave breaks that is not steep.** `eps_t` is 0 too while
+
+```
+2 <K_1> <= g a^2/(4 d),   k a = 0.0275 tanh(k d)                             (20.17m)
+```
+
+`K_1` the kinetic energy of the liquid alone, per kg, `d = V/A_still`, `k` that of `w_1`. It is half of the
+least steepness at which waves were seen to break; `ofgpu-ultrafast`'s THEORY.md 9.4 has its source and how it
+is derived, and both solvers have it as `UNBROKEN`. A gas that moves over a still liquid, and the walls' friction, are
+small losses, but not beside the energy of a liquid that hardly moves: the bound was `E^(1/2)` under 1e-3 of
+`g/w_1` before, of both fluids, and `ofgpu-ultrafast` took such a liquid to break. `E` and the loss in (20.17k) stay those of both.
 
 *The work is taken after the last corrector of the step*, with the one force the step
 was solved with, that of its end, along the way the liquid went in it:
 
 ```
-W dt = (dt sum_f F f . (x_N - x_P) + sum_c f . (D_1 - D_0))/M_0 + dt/2 (P_1/M_1 - P_0/M_0)
+W dt = (s dt sum_f F f . (x_N - x_P) + s sum_c f . (D_1 - D_0) + q dt/2 sum_c V h . (U_0 + U_1)
+        - q dt sum_b (phi - F) U_b^2/2)/M_0
+       + dt/2 (P_1/M_1 - P_0/M_0)
 D    = -V alpha (1 - alpha)/2 (n_i w_i^2)/(sum_i (n_i w_i)^2)^(1/2)
-P    = sum alpha V U . f,   M = sum alpha V
+P    = s sum alpha V U . f,   M = sum alpha V,   K = sum (alpha + q (1 - alpha)) V U^2/2 /M
+q    = rho_2/rho_1,   s = 1 - q
 ```
+
+**The gas belongs in it.** The balance was the liquid's alone, as `ofgpu-ultrafast`'s was
+(its THEORY.md 9.4). What the liquid gave the gas, as motion and as the weight it displaces, then stood in it as lost,
+in proportion to the gas's density, and a gentle roll under a heavy gas was taken to break. So the liquid
+is weighed less the gas it displaces, `s`; the rest is a gas that fills every cell. The work of `g_eff` on that is
+left out: it is a pressure's, and does none but on what leaves at the top. That of `h` is counted, for the
+turning is no pressure. The gas that leaves takes its motion along, and what comes
+back through an opening has little: `phi - F`, the gas's flux through the boundary's faces, carries that off, and it is not
+lost either. (`ofgpu-ultrafast` leaves this out.) With `q = 0` the sums are the ones they were. This solver has no
+force on warm fluid (§20.5), so none is weighed.
 
 `F` is §20.3's limited flux summed over the sub-cycles; in the kernel each cell counts
 the way from its centre to its faces by its own `f`, and the liquid's way ends at a
@@ -5241,7 +5265,7 @@ lift its liquid at all: its loss swung by 4e-4 W/kg about nothing as the wave gr
 fell, and it was taken to break again. With both it stays under 1e-4 W/kg and the
 wave does not break.
 
-The seven sums are made in f64 in both builds, on the device, from the fields as they
+The eight sums, `K_1`'s and the gas's part within them, are made in f64 in both builds, on the device, from the fields as they
 are: nothing of the step before is needed, and nothing is read back. `b_t` therefore
 holds for the next step.
 
@@ -5345,9 +5369,10 @@ W/2`, `W = (sum_i (n_i w_i)^2)^(1/2)` with `w` the cell's box, or in a cut cell 
 to `W` times the phase's fraction. `T` follows by (20.16g). It is done on the host, once.
 
 **Checkpoint and history.** `layerAge` and `P`, `layerBudget`, are kept with §20.6's
-fields and put back, bit for bit; with `renewal breaking` so is `liquidEnergy`, ten
+fields and put back, bit for bit; with `renewal breaking` so is `fluidsEnergy`, twelve
 numbers: the two means, the time they run over, all that was lost, how long the
-surface broke, `eps_t`, `b_t`, the share, `w_1` and `A_still`. A case with `layer age`
+surface broke, `eps_t`, `b_t`, the share, `w_1` and `A_still`, the mean of `K_1` and its bound. (Before
+SLO-06e it was `liquidEnergy`, of the liquid alone; such a checkpoint is refused by name.) A case with `layer age`
 refuses a checkpoint without what it reads, and one without the key passes them by. `tankHistory.csv` has one more column,
 
 ```
@@ -5375,7 +5400,8 @@ and print MISSED where they miss.
 | `g6_what_blowing_does_to_the_law`, `g7_the_flux_under_a_uniform_dissipation` | both | E1 and E2, no bar; (20.17f) |
 | `g8_strain_makes_no_missing_heat` | both | a tank driven until its surface breaks: `S` against (20.17h), with the test's own areas; asserted, with the strain resolved and by default |
 | `g9_a_wave_that_does_not_break` | f64, `#[ignore]` | waves of 5 and 20 mm for 20 periods against an ideal wave's strain; G5 prints the same row |
-| `g10_the_energy_a_wave_loses` | both | a free wave of 5 mm in a smooth tank, damped by its viscosity: (20.17k)'s loss over four periods against the energy its height and velocity have lost; a level liquid; neither breaks |
+| `g10_the_energy_a_wave_loses` | both | a free wave of 5 mm in a smooth tank, damped by its viscosity, under a gas of 4.6 and of 80 kg/m3: (20.17k)'s loss over four periods against the energy its height and the velocities have lost; a level liquid; none breaks |
+| `g11_a_heavy_gas_is_not_breaking` | both | two gentle rolls of a 2-D tank under a gas of 40 kg/m3 do not break in 3 s; asserted |
 | `the_first_mode_of_a_liquid_at_rest` | both | `w_1` and `A_still` of a box, whichever way is up |
 | `vof_tests::a_resumed_run_is_the_straight_one`, `a_checkpoint_of_another_run_is_refused_by_name` | both | the age in a checkpoint, laminar and with kOmegaSST |
 
@@ -5403,9 +5429,12 @@ and print MISSED where they miss.
 | G7 | flux under `eps` uniform, W/m2, of 1857.6 by hand | 1841.0 (0.90 %) | 1843.7 (0.75 %) | 2 % |
 | G8 | by default: `S/P - 1` at its largest after 1 s | below 0 | below 0 | 10 % |
 | G1 | by default: the age, its mean over the step, the budget, the share | 2.3e-16 | 2.9e-7 | 1e-12 / 1e-5 |
-| G1 | where a cell's liquid is; the loss and `b_t` | 2.8e-17; 1.1e-13 | 1.3e-8; 7.0e-14 | the same |
-| G10 | wave of 5 mm, 6.127e-4 to 3.998e-4 J/kg: the loss by the sums, 2.021e-4 | 5.05 % **MISSED** | 2.181e-4, 2.4 % | 5 % |
-| G10 | a level liquid's loss, of `g` times its depth | 8.1e-10 | 6.4e-8 **MISSED** | 1e-9 |
+| G1 | where a cell's liquid is; the loss and `b_t` | 2.8e-17; 2.4e-14 | 1.3e-8; 1.5e-13 | the same |
+| G10 | wave of 5 mm, gas of 4.6 kg/m3, 6.092e-4 to 3.980e-4 J/kg: the loss by the sums, 2.001e-4 | 5.29 % **MISSED** | 2.159e-4, 2.2 % | 5 % |
+| G10 | the same, gas of 80 kg/m3, 5.519e-4 to 2.745e-4 J/kg: 2.709e-4 | 2.4 % | 2.4 % | 5 % |
+| G10 | that wave breaks for, s of 2.1; the one under 4.6 kg/m3 | 0.25 **MISSED**; 0 | 0.24 **MISSED**; 0 | 0 |
+| G10 | a level liquid's loss, of `g` times its depth, under either gas | 8.1e-10; 3.1e-11 | 6.3e-8; 9.5e-7, both **MISSED** | 1e-9 |
+| G11 | two gentle rolls under 40 kg/m3: s of breaking | 0; 0 | 0; 0 | 0 |
 
 G4, of the half space, and in brackets without the key; f64 / single where both ran.
 "Carried" is 10 mm across the cells:
@@ -5433,27 +5462,47 @@ the mesh for 400 steps, `alpha` no longer has the plane's normal, and `b` turns 
 twice that angle. Under `3 sin(w t)` the age multiplies an error of `b` by
 `e^(-2 int b dt)`, 6.8 here over the half period in which `b < 0`. THINC in 2-D loses the plane altogether where the strain
 reverses. G2 and G3 are of `strain resolved`. *G4.* A gas layer of 5 mm carried
-across the cells is spread by the convection. *G10* misses by 5.05 of 5 %: the slab of
+across the cells is spread by the convection. *G10* misses by 5.29 of 5 % (5.05 by the liquid's own balance): the slab of
 `D` is exact along the cells' sides only, and the wave's own energy is read from the
-first mode of its height and the cells' velocities. In `single` a level liquid loses 6.2e-8
-J/kg in the 2.1 s by rounding, 1e-4 of that wave's energy.
+first mode of its height and the cells' velocities. The wave under 80 kg/m3 does lose what the sums say, half
+its energy in four periods and at first over 3 % in a radian, with upwind for the momentum; it breaks by the rule and is
+none that breaks. In `single` a level liquid loses 6e-8 and, under the heavy gas, 9e-7 J/kg in the 2.1 s by rounding,
+1e-4 and 2e-3 of those waves' energy, and is far below (20.17m).
+
+**A gentle roll under a heavy gas.** Nitrogen in 1.2 x 0.8 x 0.8 m, 36 x 24 x 24 cells, 4 s, f64, gases of 1.15, 4.6, 12.7
+and 40 kg/m3 at 3 degrees in 1 s at 0.6 and at 0.3 full and 2 degrees in 1.55 s at 0.3 full: twelve rolls, the bar no
+breaking. By the liquid's own balance three broke, those under 40 kg/m3, for 1.07, 0.68 and 1.26 s, and
+evaporated 1.7 to 2.5 times as much. By both fluids' eleven hold, and one is **MISSED**:
+
+| 0.3 full, 3 degrees in 1 s, 40 kg/m3 | breaks, s | from, s | kg |
+|---|---|---|---|
+| 4 s: the liquid's balance; both fluids' | 0.675; 0.039 | 1.68; 3.97 | 1.774e-2; 1.068e-2 |
+| 10 s: the same | 1.40; 1.43 | 1.68; 3.97 | 3.86e-2; 2.65e-2 |
+
+That is the mesh's own damping and not the gas's share: in 2-D it breaks for 0.05 s of 4 on 36 cells along the tank and not on 72, and
+`ofgpu-ultrafast` breaks in the same roll for 0.15 s of 10 on 36 cells and not on 72. With upwind for the momentum
+the roll at 0.6 full breaks too, for 2.7 s of 4: that is lost indeed.
+
+**A violent one breaks as before**: 5 degrees in 2.2 s, 0.3 full, 24 x 16 x 16 cells, 10 s, the mean of five amplitudes within 5e-5 of each other:
+0.1580 to 0.1499 kg at 1 bar, 5.1 % less, and 0.1570 to 0.1328 kg at 3 bar (12.7 kg/m3), 15.4 % less, where `ofgpu-ultrafast` found
+6 and 12 %. The five differ by 0.4 and by 3 % (old) and 0.7 and 6 % (new).
 
 **G5: at rest and at resonance.** §20.16's E6, nitrogen 2 K above `T_sat` in 0.2 m,
 five natural periods, f64, kg per 0.01 m of depth; the half space gives 1.805e-5:
 
 | cells | at rest, of the half space | at resonance, kg | resonance over rest | an ideal wave's | off it | with `strain resolved` |
 |---|---|---|---|---|---|---|
-| 25 x 20 | 1.015 | 1.982e-5 | 1.082 | 1.023 | 5.7 % **MISSED** | 1.021 |
+| 25 x 20 | 1.015 | 1.878e-5 | 1.025 | 1.023 | 0.2 % | 1.021 |
 | 50 x 40 | 1.000 | 1.832e-5 | 1.015 | 1.026 | 1.0 % | 1.029 |
 | 100 x 80 | 1.000 | 1.828e-5 | 1.013 | 1.027 | 1.4 % | 1.045 |
 
-At rest the bar is 3 %, off the ideal wave 5 %; between meshes the two coarser are 8.4 and
-0.2 % from the finest, of 10 %. **The miss is a wave taken to break that does not**: 27.5 mm
-high on cells of 8 mm it loses, by the scheme's own damping, 3.35 % of its energy in a
-radian, over the 3 of `r_0`, and its surface is renewed for 0.22 s of the five periods. On 50 and 100
-cells it loses 2.3 and 1.9 % and is not. `r_0` is not moved for it: look at `energyLoss`
+At rest the bar is 3 %, off the ideal wave 5 %; between meshes the two coarser are 2.7 and
+0.2 % from the finest, of 10 %; the finest is from before the gas was weighed. **On 25 cells the wave is still taken to break and does not**: 27.5 mm
+high on cells of 8 mm it loses, by the scheme's own damping, 3.16 % of its energy in a
+radian, over the 3 of `r_0`, and its surface is renewed for 0.11 s of the five periods; by the liquid's own balance it was 3.35 %,
+0.22 s and a miss of 5.7 %. On 50 cells it loses 2.1 % and is not. `r_0` is not moved for it: look at `energyLoss`
 beside `breakingLoss` before believing that a wave broke on a coarse mesh. In single the
-two coarser meshes give 1.002 and 1.007 of the half space at rest and 1.091 (6.7 % off, **MISSED**) and 1.014 (1.2 %) over that at resonance.
+two coarser meshes give 1.002 and 1.007 of the half space at rest and 1.032 (0.8 % off) and 1.014 (1.2 %) over that at resonance.
 
 **G9: a wave that does not break.** An ideal standing wave strains its layer to and
 fro and gives it back. A piece of surface stretched by `s` since the start has, by

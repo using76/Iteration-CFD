@@ -1098,7 +1098,7 @@ fn run(o: &Options) -> Result<()> {
                     from_restart_scalars(&find_restart_field(rd, LAYER_AGE)?.internal),
                     find_restart_field(rd, LAYER_BUDGET)?.internal[0],
                     match vof.liquid_energy(&gpu)? {
-                        Some(_) => Some(Energy::of(&restart_values(find_restart_field(rd, LIQUID_ENERGY)?))),
+                        Some(_) => Some(Energy::of(&restart_values(find_restart_field(rd, FLUIDS_ENERGY)?))),
                         None => None,
                     },
                 )),
@@ -1599,8 +1599,9 @@ const HEAT_FIELDS: [&str; 4] = ["superheatLiquid", "superheatGas", "superheatT",
 const LAYER_AGE: &str = "layerAge";
 /// [`Vof::layer_budget`] beside it.
 const LAYER_BUDGET: &str = "layerBudget";
-/// [`Vof::liquid_energy`], with `renewal breaking` alone.
-const LIQUID_ENERGY: &str = "liquidEnergy";
+/// [`Vof::liquid_energy`], with `renewal breaking` alone. `liquidEnergy` of
+/// older checkpoints was a balance of the liquid alone, and is not read.
+const FLUIDS_ENERGY: &str = "fluidsEnergy";
 
 /// A checkpoint of a run with a phase change model has a field of this name
 /// and the model's, holding [`Ledger`]; one of a turbulent run names its
@@ -1672,7 +1673,7 @@ fn refuse_foreign_checkpoint(
         needs.extend(HEAT_FIELDS.map(String::from));
         if let SurfaceLayer::Age { renewal, .. } = layer {
             needs.extend([LAYER_AGE, LAYER_BUDGET].map(String::from));
-            needs.extend((*renewal == Some(Renewal::Breaking)).then(|| LIQUID_ENERGY.to_string()));
+            needs.extend((*renewal == Some(Renewal::Breaking)).then(|| FLUIDS_ENERGY.to_string()));
         }
     }
     if let (Some(r), Some(model)) = (ras, model) {
@@ -1760,7 +1761,7 @@ fn write_restart_checkpoint(
         let budget = vof.layer_budget(gpu)?.expect("an age has a budget");
         data.fields.push(restart_numbers(LAYER_BUDGET.to_string(), &[budget], hm));
         if let Some(e) = vof.liquid_energy(gpu)? {
-            data.fields.push(restart_numbers(LIQUID_ENERGY.to_string(), &e.numbers(), hm));
+            data.fields.push(restart_numbers(FLUIDS_ENERGY.to_string(), &e.numbers(), hm));
         }
     }
     if let Some((model, selected)) = more.turb {
@@ -4599,7 +4600,7 @@ mod vof_tests {
         let aged = boiling_dam_break("rfAge", &interface_heat("    layer age;\n"));
         refused("the age", &aged, &whole, &["no field named \"layerAge\""]);
         let quiet = mcr(&boiling_dam_break("rfQuiet", &interface_heat("    layer age;\n    renewal none;\n")));
-        refused("the liquid's energy", &aged, &quiet, &["no field named \"liquidEnergy\""]);
+        refused("the fluids' energy", &aged, &quiet, &["no field named \"fluidsEnergy\""]);
     }
 
     /// **R6.** 20.16's E6 tank at resonance on 50 x 40 cells, one natural

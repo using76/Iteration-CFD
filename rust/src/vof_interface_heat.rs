@@ -35,7 +35,7 @@ use crate::ldu::GpuLduMatrix;
 use crate::mesh::GpuMesh;
 use crate::solver::{self, SolverKernels, SolverWorkspace};
 use crate::vof::{Gather, VofProperties, VofThermal};
-use crate::vof_interface_layer::{at_rest, first_layer, Energy, FirstSurface, Layer, LayerStep, Renewal, Strain, SurfaceLayer};
+use crate::vof_interface_layer::{at_rest, first_layer, unbroken, Energy, FirstSurface, Layer, LayerStep, Renewal, Strain, SurfaceLayer};
 use crate::{DVec3, Label, Scalar, Vec3};
 
 /// The universal gas constant, J/(mol K) (2019 SI, exact to the digits here).
@@ -171,7 +171,7 @@ pub struct HeatMeasure {
     /// s, the age that gives the area's mean flux; with `layer age` alone,
     /// and where there is a surface.
     pub mean_age: Option<f64>,
-    /// What the liquid loses of its mechanical energy, with `renewal breaking`
+    /// What the liquid and the gas lose of their mechanical energy, with `renewal breaking`
     /// alone (SPEC-LIT 20.17).
     pub energy: Option<Energy>,
 }
@@ -288,7 +288,8 @@ impl InterfaceHeat {
             SurfaceLayer::Age { initial, strain, renewal } => {
                 let does = [strain == Strain::Resolved, renewal == Some(Renewal::Breaking)];
                 let a = [th.kappa1 / (props.rho1 * th.cp1), th.kappa2 / (props.rho2 * th.cp2)];
-                Some(Layer::new(gpu, m, initial, does, a, props.mu1 / props.rho1)?)
+                let thin = f64::from(props.rho2) / f64::from(props.rho1);
+                Some(Layer::new(gpu, m, initial, does, a, props.mu1 / props.rho1, thin)?)
             }
         };
         Ok(Self {
@@ -393,7 +394,8 @@ impl InterfaceHeat {
         let v: Vec<f64> = gpu.download(&m.v)?.iter().take(n).map(|v| f64::from(*v)).collect();
         let volume = gpu.download(alpha)?.iter().zip(&v).map(|(a, v)| f64::from(*a) * v).sum();
         let (mode, level) = at_rest(&c, &w, &v, g, volume);
-        l.set_energy(gpu, &Energy { share: 1.0, mode, level, ..Energy::default() })
+        let unbroken = unbroken(mode, level, volume, g.mag());
+        l.set_energy(gpu, &Energy { share: 1.0, mode, level, unbroken, ..Energy::default() })
     }
 
     /// SPEC-LIT 20.17: [`Layer::place`] at the end of a step, on the planes its

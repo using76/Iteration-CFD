@@ -9,7 +9,7 @@
 //!
 //! The layer under a surface strained at the rate `b` keeps the profile
 //! `erf(z/(2 sqrt(a tau)))` with `d tau/dt = 1 - 2 b tau`. This module holds
-//! the case's choice, the device state of the age and of the liquid's energy,
+//! the case's choice, the device state of the age and of the fluids' energy,
 //! whose loss tells a surface that breaks, with their launches
 //! (`cuda/vof_interface_layer.cu`), the layer an `initialAge` starts with, and
 //! an f64 host twin. [`crate::vof_interface_heat`] owns the state and conducts
@@ -31,6 +31,13 @@ use crate::solver::{self, SolverKernels, SolverWorkspace};
 use crate::tank_motion::FrameState;
 use crate::vof::VofProperties;
 use crate::{DVec3, Label, Scalar, Vec3};
+
+/// No wave whose steepness `k a` is less than this times `tanh(k d)` is taken
+/// to break (SPEC-LIT 20.17): half of 0.055, the least steepness at which the
+/// dominant waves of lakes and seas were seen to break (Banner, Babanin and
+/// Young, J. Phys. Oceanogr. 30 (2000) 3145). `ofgpu-ultrafast`'s of the same
+/// name, whose THEORY.md 9.4 says where it was read. Not to be fitted.
+pub const UNBROKEN: f64 = 0.0275;
 
 /// `InterfaceHeatCoeffs/layer`: how the surface's thermal layer is found.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -57,7 +64,7 @@ pub enum Strain {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Renewal {
     None,
-    /// (20.17k), from the energy the liquid loses.
+    /// (20.17k), from the energy the liquid and the gas lose.
     Breaking,
 }
 
@@ -132,8 +139,8 @@ pub(crate) struct LayerStep<'a> {
     pub sum: (&'a SolverKernels, &'a mut SolverWorkspace),
 }
 
-/// What the liquid loses of its mechanical energy and what of that is breaking
-/// (SPEC-LIT 20.17), after a step.
+/// What the liquid and the gas lose of their mechanical energy, per kg of the
+/// liquid, and what of that is breaking (SPEC-LIT 20.17), after a step.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Energy {
     /// Means over a natural period: the loss, W/kg, and the kinetic energy,
@@ -155,23 +162,26 @@ pub struct Energy {
     /// 1/s (0: it has none), and its surface, m^2.
     pub mode: f64,
     pub level: f64,
+    /// The mean kinetic energy of the liquid alone, J/kg, and [`unbroken`].
+    pub liquid: f64,
+    pub unbroken: f64,
 }
 
 impl Energy {
     /// Numbers of a checkpoint.
-    pub const LEN: usize = 10;
+    pub const LEN: usize = 12;
 
     /// In the order of `cuda/vof_interface_layer.cu`.
     pub fn numbers(&self) -> [f64; Self::LEN] {
         [
             self.loss, self.kinetic, self.time, self.lost, self.broke, self.breaking, self.renewal, self.share, self.mode,
-            self.level,
+            self.level, self.liquid, self.unbroken,
         ]
     }
 
     pub fn of(v: &[f64; Self::LEN]) -> Self {
-        let [loss, kinetic, time, lost, broke, breaking, renewal, share, mode, level] = *v;
-        Self { loss, kinetic, time, lost, broke, breaking, renewal, share, mode, level }
+        let [loss, kinetic, time, lost, broke, breaking, renewal, share, mode, level, liquid, unbroken] = *v;
+        Self { loss, kinetic, time, lost, broke, breaking, renewal, share, mode, level, liquid, unbroken }
     }
 }
 
@@ -231,11 +241,35 @@ pub fn at_rest(c: &[DVec3], w: &[DVec3], v: &[f64], g: DVec3, volume: f64) -> (f
     ((size * k * (k * volume / area).tanh()).sqrt(), area * size / of(g, up).abs())
 }
 
+/// Twice the kinetic energy, m^2/s^2, per kg of the liquid and in the mean of
+/// time, of the lowest standing wave that is taken to break: `g a^2/(4 d)`, `k a =
+/// UNBROKEN tanh(k d)`, `d` the `volume` over the `level` of [`at_rest`] and `k`
+/// that of its `mode`. 0 without a wave.
+pub fn unbroken(mode: f64, level: f64, volume: f64, g: f64) -> f64 {
+    if !(mode > 0.0 && level > 0.0 && g > 0.0) {
+        return 0.0;
+    }
+    let depth = volume / level;
+    // x tanh x = y, x = k d.
+    let y = mode * mode * depth / g;
+    let (mut lo, mut hi) = (0.0, y + y.sqrt());
+    for _ in 0..60 {
+        let x = 0.5 * (lo + hi);
+        if x * x.tanh() < y {
+            lo = x;
+        } else {
+            hi = x;
+        }
+    }
+    let a = UNBROKEN * hi.tanh() * depth / hi;
+    g * a * a / (4.0 * depth)
+}
+
 /// Parts of a step the age is carried in, at most.
 const MOST_ROUNDS: Scalar = 16.0;
 
 /// Volume, kinetic energy and power, at a step's start and its end; the work.
-const ENERGY_SUMS: usize = 7;
+const ENERGY_SUMS: usize = 8;
 
 /// §20.17's state. `cuda/vof_interface_layer.cu`'s header says what an age
 /// below 0 is.
@@ -246,6 +280,8 @@ pub(crate) struct Layer {
     pub root_a: [Scalar; 2],
     /// The liquid's, m^2/s.
     nu: Scalar,
+    /// The gas's density over the liquid's.
+    thin: f64,
     /// 1 with the strain of the cells' velocity.
     resolved: Label,
     /// Whether a surface that breaks is renewed.
@@ -305,6 +341,7 @@ pub(crate) struct Layer {
 }
 
 impl Layer {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         gpu: &Gpu,
         m: &GpuMesh,
@@ -312,6 +349,7 @@ impl Layer {
         [strain, breaking]: [bool; 2],
         diffusivity: [Scalar; 2],
         nu: Scalar,
+        thin: f64,
     ) -> Result<Self> {
         let k = KernelSet::new(gpu, crate::kernels::VOF_INTERFACE_LAYER)?;
         let nl = m.n_local().max(1);
@@ -320,6 +358,7 @@ impl Layer {
             initial,
             root_a: diffusivity.map(Scalar::sqrt),
             nu,
+            thin,
             resolved: Label::from(strain),
             breaking,
             carry_k: k.func("vofIlCarry")?,
@@ -417,18 +456,16 @@ impl Layer {
         Ok(())
     }
 
-    /// (20.17k): what the step that ends has taken from the liquid's energy,
-    /// and from it `b_t` of the next. `g` is the case's gravity, `frame` what
-    /// the step was solved in. No-op without the renewal.
+    /// (20.17k): what the step that ends has taken from the fluids' energy,
+    /// and from it `b_t` of the next. `frame` is what the step was solved in. No-op without the renewal.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn weigh(
         &mut self,
         gpu: &Gpu,
         m: &GpuMesh,
         alpha: &GpuScalarField,
-        alpha_phi: &GpuSurfaceScalarField,
+        [alpha_phi, phi]: [&GpuSurfaceScalarField; 2],
         u: &GpuVectorField,
-        g: DVec3,
         frame: &FrameState,
         dt: Scalar,
     ) -> Result<()> {
@@ -438,7 +475,7 @@ impl Layer {
         let n = m.n_cells;
         let (nl, dt) = (n as Label, f64::from(dt));
         let (cfg, parts) = solver::reduce_geometry(n);
-        let (np, size) = (parts as Label, g.mag());
+        let np = parts as Label;
         let renew = 0.08 * std::f64::consts::PI / f64::from(self.nu).sqrt();
         let (f, c, w, e) = (frame.g_eff, frame.centre, frame.omega, frame.omega_dot);
         unsafe {
@@ -451,6 +488,8 @@ impl Layer {
                 .arg(&u.f)
                 .arg(&alpha_phi.f)
                 .arg(&alpha_phi.bf)
+                .arg(&phi.bf)
+                .arg(&u.bf)
                 .arg(&self.offset[0])
                 .arg(&self.offset[1])
                 .arg(&m.c)
@@ -463,6 +502,7 @@ impl Layer {
                 .arg(&m.bcf_offset)
                 .arg(&m.bcf_face)
                 .arg(&dt)
+                .arg(&self.thin)
                 .arg(&f.x)
                 .arg(&f.y)
                 .arg(&f.z)
@@ -483,7 +523,6 @@ impl Layer {
                 .arg(&self.parts)
                 .arg(&np)
                 .arg(&dt)
-                .arg(&size)
                 .arg(&renew)
                 .launch(solver::one_block())?;
         }
@@ -869,10 +908,10 @@ pub mod twin {
         dt / ((at(0) + inner + at(n as usize)) * dt.sqrt() / (3.0 * f64::from(n)))
     }
 
-    /// (20.17k): of the sums over the liquid, its volume, kinetic energy and
-    /// power at a step's start and end and the work, the state `e` a step `dt`
-    /// later. `g` the size of gravity.
-    pub fn broken(e: &super::Energy, [v0, v1, k0, k1, p0, p1, w]: [f64; 7], dt: f64, g: f64, nu: f64) -> super::Energy {
+    /// (20.17k): of the sums over the cells, the liquid's volume, both fluids'
+    /// kinetic energy and power at a step's start and end, the work, and the liquid's own kinetic
+    /// energy at the end, the state `e` a step `dt` later.
+    pub fn broken(e: &super::Energy, [v0, v1, k0, k1, p0, p1, w, own]: [f64; 8], dt: f64, nu: f64) -> super::Energy {
         let mut e = *e;
         let tau = 2.0 * std::f64::consts::PI;
         let part = 1.0 - (-dt * e.mode / tau).exp();
@@ -881,8 +920,8 @@ pub mod twin {
         e.lost += loss;
         e.loss += (loss / dt - e.loss) * part;
         e.kinetic += (k1 / v1 - e.kinetic) * part;
-        let moves = 2.0 * e.kinetic > (1e-3 * g / e.mode).powi(2);
-        let known = e.time * e.mode > tau && moves;
+        e.liquid += (own / v1 - e.liquid) * part;
+        let known = e.time * e.mode > tau && 2.0 * e.liquid > e.unbroken;
         e.breaking = if known { (e.loss - 0.03 * e.mode * 2.0 * e.kinetic).max(0.0) } else { 0.0 };
         e.renewal = 0.08 * std::f64::consts::PI * (e.breaking / nu).sqrt();
         e.broke += if e.breaking > 0.0 { dt } else { 0.0 };
