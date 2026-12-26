@@ -1045,6 +1045,8 @@ Add these to the case's `output`. Without them the files are the same as before 
 
 `ofgpu-lowmach`, `ofgpu-vof` and `ofgpu-compressible` read the blocks. A directory case takes the same blocks from a file, `-monitor FILE`, and so do `ofgpu-buoyant`, `ofgpu-sa`, `ofgpu-k-epsilon` and `ofgpu-k-omega`. Forces from `ofgpu-buoyant` are per density; `ofgpu-sa`, `ofgpu-k-epsilon` and `ofgpu-k-omega` give friction only. For a moving tank in `ofgpu-vof`, forces and points are in the tank's axes. The `#` lines at the top of a file state the unit, the axes and the pressure used. In the single build the force of a fluid at rest wanders by a few parts in ten thousand, so use the mean of several rows, not one.
 
+In the studio, open a case and press "Measure"; no JSON is needed. Type a point or click a cell in the 3-D view, and choose walls and values from the lists. What a run would refuse is said before it starts. The results show each curve with its mean, least and largest value and, where it swings regularly, its frequency with the number of periods it was counted from; fewer than 5 are said to be few. Give a starting time to leave out the first disturbance. Time averages are in the 3-D view's list of values, for example "Mean velocity". The fast tank program (`ofgpu-ultrafast`) takes none of this: use the loads and pressure points of the tank page.
+
 ### The voxel lattice of a volume file — `output.visualisation.lattice`
 
 A `.vdb`/`.nvdb` file is a voxel grid. On a uniform Cartesian box the voxels are the cells.
