@@ -249,63 +249,6 @@ fn residual(g: &Gpu, hm: &HostMesh, quad: &Quadrature, t: &GpuScalarField, kappa
     Ok(worst)
 }
 
-/// (136.3) and (136.4) in f64 on the host, for black sides and a medium that
-/// does not scatter: every row again and again from the last values of all, by
-/// no order, until nothing moves, which is after as many passes as the longest
-/// path has cells.
-fn on_the_host(g: &Gpu, hm: &HostMesh, quad: &Quadrature, t: &GpuScalarField, kappa: f64) -> Result<(Answer, usize)> {
-    use ofgpu::mesh::PatchKind;
-    let pi = std::f64::consts::PI;
-    let black = |t: f64| w64(SIGMA_SB) * t.powi(4) / pi;
-    let source: Vec<f64> = g.download(&t.f)?.iter().zip(&hm.v).map(|(t, v)| kappa * black(w64(*t)) * w64(*v)).collect();
-    let mut ib: Vec<f64> = g.download(&t.bf)?.iter().map(|t| black(w64(*t))).collect();
-    for p in hm.patches.iter().filter(|p| p.kind != PatchKind::Wall) {
-        ib[p.start..p.start + p.size].fill(black(300.0));
-    }
-    let mut out = Answer { g: vec![0.0; hm.n_cells], q: vec![0.0; 3 * hm.n_cells], wall: vec![0.0; hm.n_boundary_faces] };
-    let mut most = 0;
-    for (d, w) in quad.dirs().iter().zip(quad.weights()) {
-        let o = d.map(|v| v as Scalar);
-        let inner: Vec<f64> = hm.sf.iter().map(|s| w64(flux(o, s))).collect();
-        let outer: Vec<f64> = hm.b_sf.iter().map(|s| w64(flux(o, s))).collect();
-        let mut down: Vec<f64> = hm.v.iter().map(|v| kappa * w64(*v)).collect();
-        let mut fixed = source.clone();
-        for (f, phi) in inner.iter().enumerate() {
-            down[if *phi > 0.0 { hm.owner[f] } else { hm.neighbour[f] } as usize] += phi.abs();
-        }
-        for (f, phi) in outer.iter().enumerate() {
-            let c = hm.b_face_cells[f] as usize;
-            if *phi > 0.0 { down[c] += phi } else { fixed[c] -= phi * ib[f] }
-        }
-        let mut i = vec![0.0; hm.n_cells];
-        for pass in 1.. {
-            let mut next = fixed.clone();
-            for (f, phi) in inner.iter().enumerate() {
-                let (a, b) = (hm.owner[f] as usize, hm.neighbour[f] as usize);
-                if *phi > 0.0 { next[b] += phi * i[a] } else { next[a] -= phi * i[b] }
-            }
-            next.iter_mut().zip(&down).for_each(|(n, d)| *n /= d);
-            most = most.max(pass);
-            if std::mem::replace(&mut i, next) == i {
-                break;
-            }
-            assert!(pass < 1000, "the rows go round");
-        }
-        for (c, i) in i.iter().enumerate() {
-            out.g[c] += w * i;
-            (0..3).for_each(|a| out.q[3 * c + a] += w * i * d[a]);
-        }
-        for (f, phi) in outer.iter().enumerate() {
-            if *phi == 0.0 {
-                continue;
-            }
-            let on = w * phi / w64(hm.b_mag_sf[f]);
-            out.wall[f] += on * if *phi > 0.0 { i[hm.b_face_cells[f] as usize] } else { ib[f] };
-        }
-    }
-    Ok((out, most))
-}
-
 /// Swept against iterated. The gate is 1e-10 of the range, and 1e-5 under
 /// `single`.
 fn against(g: &Gpu, what: &str, hm: &HostMesh, medium: DomMedium, order: SnOrder, eps: f64) -> Result<(DomReport, DomSweep)> {
@@ -316,13 +259,8 @@ fn against(g: &Gpu, what: &str, hm: &HostMesh, medium: DomMedium, order: SnOrder
     let mut s = DomSweep::new(g, hm, &m, &medium, &quad, &conds, sweeping())?;
     let rep = s.solve(g, &m, &t)?;
     let mut k = DomSolve::new(g, hm, &m, &medium, &quad, &conds, iterating())?;
-    let mut ref_rep = k.solve(g, &m, &t)?;
-    let mut b = Answer { g: wide(g.download(k.g())?), q: parts(g.download(k.q())?), wall: wide(g.download(k.wall_flux())?) };
-    if !b.g.iter().all(|v| v.is_finite()) {
-        println!("  {what}: MISSED by the iterated solve: no number, {ref_rep:?}");
-        assert!(medium.sigma_s == 0.0 && eps == 1.0, "{what}: there is no reference");
-        (b, ref_rep.sweeps) = on_the_host(g, hm, &quad, &t, medium.kappa)?;
-    }
+    let ref_rep = k.solve(g, &m, &t)?;
+    let b = Answer { g: wide(g.download(k.g())?), q: parts(g.download(k.q())?), wall: wide(g.download(k.wall_flux())?) };
     let a = swept(g, &s)?;
     let r = [
         off(&a.g, &b.g),
@@ -334,6 +272,24 @@ fn against(g: &Gpu, what: &str, hm: &HostMesh, medium: DomMedium, order: SnOrder
     let gate = if SINGLE { 1e-5 } else { 1e-10 };
     assert!(r.iter().all(|r| *r <= gate), "{what}: {r:?} against {gate:e} of the range; the reference {ref_rep:?}");
     Ok((rep, s))
+}
+
+/// `G` that is no number ends the iterated solve by name, and is never a
+/// converged one (SPEC-LIT §136.7): a NaN in `T`.
+#[test]
+fn the_iterated_solve_says_when_g_is_no_number() -> Result<()> {
+    let Some(g) = gpu() else { return Ok(()) };
+    let hm = blockgen::build_mesh(&block([6, 5, 4], [1.0; 3], 1.0, PLUME))?;
+    let m = GpuMesh::upload(&g, &hm)?;
+    let mut t = field(&g, &hm, &m)?;
+    let mut cells = g.download(&t.f)?;
+    cells[17] = Scalar::NAN;
+    g.write(&mut t.f, &cells)?;
+    let mut k = DomSolve::new(&g, &hm, &m, &clear(1.0), &Quadrature::new(SnOrder::S2)?, &conditions(&hm, 1.0), iterating())?;
+    let said = k.solve(&g, &m, &t).map_err(|e| e.to_string());
+    let Err(said) = said else { panic!("the solve of a NaN says {said:?}") };
+    assert!(said.contains("of 120 cells") && said.contains("solver sweep"), "{said}");
+    Ok(())
 }
 
 /// Gate S1, boxes.

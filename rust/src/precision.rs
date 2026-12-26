@@ -74,8 +74,8 @@ pub enum IrVerdict {
 }
 
 /// The stop rules of (118.4.8), checked in this order: `r_k == 0` is
-/// Converged; `r_k <= target` with at least `min_iter` inner sweeps is
-/// Converged; `inner_sweeps >= max_iter` is BudgetSpent;
+/// Converged; a finite `r_k <= target` with at least `min_iter` inner sweeps
+/// is Converged; `inner_sweeps >= max_iter` is BudgetSpent;
 /// `r_k > IR_STAGNATION * r_prev` is Stagnated; `outer_steps >=
 /// IR_MAX_OUTER` is OuterCapReached; otherwise Continue.
 pub fn ir_verdict(
@@ -90,7 +90,7 @@ pub fn ir_verdict(
     if r_k == 0.0 {
         return IrVerdict::Converged;
     }
-    if r_k <= target && inner_sweeps >= min_iter {
+    if r_k <= target && r_k.is_finite() && inner_sweeps >= min_iter {
         return IrVerdict::Converged;
     }
     if inner_sweeps >= max_iter {

@@ -2495,14 +2495,15 @@ pub fn conduction_at(
 }
 
 /// (S100.7)'s left side over its right side's `max|T|`: the largest move
-/// of any cell over the largest temperature; zero on an empty field.
+/// of any cell over the largest temperature; zero on an empty field, NaN
+/// where a cell holds one.
 pub fn relative_change(t0: &[Scalar], t: &[Scalar]) -> Scalar {
     let (mut d, mut s) = (0.0 as Scalar, 0.0 as Scalar);
     for (a, b) in t0.iter().zip(t) {
-        d = d.max((b - a).abs());
+        d = crate::simple::nan_propagating_max(d, (b - a).abs());
         s = s.max(b.abs());
     }
-    if s > 0.0 {
+    if s > 0.0 || d.is_nan() {
         d / s
     } else {
         0.0

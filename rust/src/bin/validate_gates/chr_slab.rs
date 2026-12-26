@@ -324,11 +324,11 @@ fn slab_psi(
 /// solves: under `single` this is the f32 PBiCGStab breakdown of
 /// SPEC-LIT 136.7 - BiCGStab needs about N iterations on the 256-cell
 /// upwind chain, and in f32 it ends in NaN or diverges from N = 64 up.
+/// `sweep` counts them and judges nothing; `solve` refuses a `G` of NaN.
 fn slab_f32_sweep(g: &Gpu, tau: f64) -> Result<usize> {
     let ctrl = DomControls { max_sweeps: 1, ..dom_controls() };
     let (_hm, m, t, mut dom) = slab_case(g, SnOrder::S8, &dom_medium(tau), 256, ctrl)?;
-    let rep = dom.solve(g, &m, &t)?;
-    Ok(rep.unconverged_solves)
+    dom.sweep(g, &m, &t)
 }
 
 /// **Gate CHR-SLAB** (SPEC-LIT §135.5, §136.7): the isothermal grey slab,

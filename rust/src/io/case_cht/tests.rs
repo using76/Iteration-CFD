@@ -4659,6 +4659,9 @@ mod conduction {
             2.0 / 398.0
         );
         assert_eq!(crate::cht::relative_change(&[], &[]), 0.0);
+        for t in [[Scalar::NAN; 2], [Scalar::NAN, 398.0], [301.0, Scalar::NAN]] {
+            assert!(crate::cht::relative_change(&[300.0, 400.0], &t).is_nan(), "{t:?}");
+        }
     }
 
     #[test]

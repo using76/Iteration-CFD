@@ -1218,7 +1218,8 @@ impl DomSolve {
     /// until `max_sweeps` (SPEC-LIT §136.7). Reaching the cap prints one
     /// line and returns `converged: false` - never an `Err`, never silent;
     /// stopping on `change` while some direction solve of the last sweep
-    /// did not report convergence prints one line too.
+    /// did not report convergence prints one line too. A `G` that is not
+    /// finite in some cell is [`Error::Diverged`], naming the cells' number.
     /// It reads `G` back after every sweep, so it is refused inside a
     /// capture; capture [`DomSolve::sweep`] instead.
     pub fn solve(&mut self, gpu: &Gpu, m: &GpuMesh, t: &GpuScalarField) -> Result<DomReport> {
@@ -1240,6 +1241,20 @@ impl DomSolve {
             let g = gpu.download(&self.g)?;
             let mut d_max = 0.0f64;
             let mut g_max = 0.0f64;
+            // `max` passes over a NaN, so the cells of one are counted.
+            let bad = g.iter().filter(|v| !v.is_finite()).count();
+            if bad > 0 {
+                return Err(Error::Diverged {
+                    iteration: report.sweeps,
+                    what: format!(
+                        "fvDOM: G is not a finite number in {bad} of {n} cells after \
+                         sweep {}, {} of its {} direction solve(s) unconverged; \
+                         where T is finite, `solver sweep` in the radiation block solves the \
+                         same rows without a Krylov iteration (SPEC-LIT §136.7, §136.10)",
+                        report.sweeps, report.unconverged_solves, self.rows.n_dirs
+                    ),
+                });
+            }
             for (p, gv) in prev.iter_mut().zip(g.iter()) {
                 let v = f64::from(*gv);
                 d_max = d_max.max((v - *p).abs());

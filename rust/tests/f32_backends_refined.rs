@@ -230,6 +230,24 @@ fn fft_refined_matches_the_dense_f64_solve() {
     }
 }
 
+/// 1b. A direct solve whose residual is no number is not a converged one.
+#[test]
+fn an_fft_solve_of_a_nan_is_not_converged() {
+    let Some(gpu) = gpu() else { return };
+    if !cufft_available() {
+        return;
+    }
+    let mut sys = fft_system(&gpu).unwrap();
+    let mut fft = FftBackend::new();
+    fft.setup(&gpu, &sys.hm, &sys.gm, &sys.probe).unwrap();
+    let mut src = gpu.download(&sys.a.source).unwrap();
+    src[7] = Scalar::NAN;
+    gpu.write(&mut sys.a.source, &src).unwrap();
+    let mut psi: DevBuf<Scalar> = gpu.zeros(sys.hm.n_cells).unwrap();
+    let perf = fft.solve(&gpu, &mut psi, &sys.a, &sys.gm).unwrap();
+    assert!(perf.final_residual.is_nan() && !perf.converged, "{perf:?}");
+}
+
 /// 2. The selector keeps the cuFFT backend: it agrees with the reference to
 ///    `AGREEMENT_TOL` and leaves a residual below `REFERENCE_RESIDUAL_MAX`.
 ///    Before §118.12 `single` disqualified it at 4e-7 (two float fields an

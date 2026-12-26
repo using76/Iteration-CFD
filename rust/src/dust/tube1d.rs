@@ -559,7 +559,7 @@ fn run_tube(
                 .iter()
                 .zip(&c_it)
                 .map(|(a, b)| (a - b).abs())
-                .fold(0.0f64, f64::max);
+                .fold(0.0f64, |m, d| if m >= d || m.is_nan() { m } else { d });
             c_it = c_new;
             if change < spec.outer_tol {
                 break;

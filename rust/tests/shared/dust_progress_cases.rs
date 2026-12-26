@@ -542,6 +542,18 @@ fn ignition_kernel_forms() -> Result<(), Error> {
     Ok(())
 }
 
+/// 7b: the outer loop does not stop on a change that is no number (§155.2).
+#[test]
+fn a_nan_does_not_end_the_outer_loop() -> Result<(), Error> {
+    let Some(g) = gpu("a_nan_does_not_end_the_outer_loop") else { return Ok(()) };
+    let (mut spec, _, _) = planar_spec(5.06, 40, 0.5);
+    spec.max_outer = 4;
+    let got = run(&g, &spec, &|_| f64::NAN, spec.dt, &mut |_, _, _| {})?;
+    assert!(got.c.iter().all(|c| c.is_nan()), "{:?}", got.c);
+    assert_eq!(got.max_outer_used, 4, "the loop called c~ = NaN its fixed point");
+    Ok(())
+}
+
 /// 8: a harsh tube - REMBE's sigma, frozen turbulence, Q, ignition - keeps
 /// c~ in [0, 1] and the bounds counter at 0 (D).
 #[test]

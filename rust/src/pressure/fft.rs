@@ -1159,6 +1159,7 @@ impl PressureBackend for FftBackend {
             if self.report_residuals {
                 if let (Some(k), Some(w)) = (self.solk.as_ref(), self.resw.as_mut()) {
                     perf.final_residual = residual_norm(gpu, k, w, p, a, m)?;
+                    perf.converged = perf.final_residual.is_finite();
                 }
             }
             Ok(perf)

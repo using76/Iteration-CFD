@@ -419,6 +419,9 @@ value  contributions:  a_int = 1 - fr           b_bnd = fr·psi_ref + (1-fr)·g_
 grad   contributions:  a_int = -fr·Delta_b      b_bnd = fr·Delta_b·psi_ref + (1-fr)·g_ref
 ```
 
+`g_ref/Delta_b` is 0 where `Delta_b = 0`, a face that stands on its cell's centre
+(§2.4), in the evaluation and, since SPD-02b, in the assembly.
+
 A wall function is then a kernel that rewrites the triple on the faces it owns.
 No virtual dispatch, no per-type branch in the assembly.
 
@@ -767,6 +770,9 @@ problem rather than against an absolute scale.
 
 *(SPD-01b)* The test is made after every iteration (or every `checkInterval`th, §113.3) on the device, and the
 iterations stop there; the host learns the count later, in one read a solve (§113.6).
+
+*(SPD-02b)* A solve is converged only if `norm` is finite: with a right side of infinite size the
+test read `inf <= tol·inf`, and the solve ended "converged" after no iteration.
 
 ### 8.5 Direct Poisson solve by FFT
 
@@ -19711,7 +19717,7 @@ other module reaches through, so converting the shapes converts the callers.
 | `(a,b)` | `solDotStage1` | sum | **converted** — `::dot` |
 | `(a,b)` and `(a,a)` fused | `solDot2Stage1` + `solSum2Stage2` | sum | **converted by construction** — two `::dot` calls. The exact answer is a function of the multiset of terms, so fusing two sums into one kernel cannot change either of them; the fusion is a performance choice and nothing more, which is exactly the property being sold |
 | `normFactor` (§8.4) | `solNormFactorStage1` | sum | **converted** — `::norm_factor`, `eps` in the same argument slot `solSumStage2` takes it |
-| `max|x|` | `solMaxMagStage1` + `solMaxStage2` | max | **no accumulator needed.** Gathered by `::max_mag`, and both kernels are reused unchanged by everything above |
+| `max|x|` | `solMaxMagStage1` + `solMaxStage2` | max; a NaN counts as an infinity (SPD-02b) | **no accumulator needed.** Gathered by `::max_mag`, and both kernels are reused unchanged by everything above |
 | `max|upper-lower|`, `max|coeff|` (§48.3) | `solSymDefectStage1`, `solCoupledSymDefectStage1`, `solMax2Stage2` | max | order-free. `matrix_is_symmetric` is what asks, and a decomposed build needs only the gather |
 
 **The callers were counted mechanically outside the tests and the
@@ -44726,7 +44732,7 @@ outer test still needs: an inner solve never works harder than its step
 requires, so a case `relTol` of `0.05` costs one float solve to `0.05`.
 
 **The stop rules** (118.4.8), checked after (118.4.3) at every step, in this
-order: CONVERGED when `R_k = 0`, or when `R_k <= T` and the inner sweeps so
+order: CONVERGED when `R_k = 0`, or when a finite `R_k <= T` and the inner sweeps so
 far are at least `minIter`; NOT CONVERGED when the inner sweeps have spent
 `maxIter`, when `R_{k+1} > 0.5·R_k` (the float correction no longer
 contracts: `κ·u32` is near 1, and refinement cannot help), or after 12 outer
@@ -58543,6 +58549,9 @@ CHR-21 adds the in-scattering sum to the same loop.
 * A solve that stops on `change` while some direction solve of the last
   sweep did not report convergence returns `converged = true` with that
   count, and prints one line too.
+* A `G` that is not finite ends the solve with `Error::Diverged`, which names
+  the number of such cells and `solver sweep` (SPD-02b). Until then the two
+  maxima passed over a NaN, and a field of them read `change = 0`, converged.
 * `DomSolve::sweep` is launches only when the linear controls are
   `fixed_iters` (§113.2), so it captures (§81). `DomSolve::solve` reads `G`
   back after every sweep, so it is refused inside a capture.
@@ -58621,11 +58630,18 @@ float PBiCGStab, inside the §118.4 refinement, does not survive that in f32:
   spends all 5000 iterations and ends in NaN on every direction.
 * With `DILU` (multi-colour, §21) it diverges after about `N` iterations.
 
+It is a growth and then an overflow, not a division by nothing (SPD-02b, the
+first S4 direction, `τ` = 1, `T` between 341 and 1109 K, `diagonal`, from zero):
+`Σ|r|` goes from 7.6e3 to 1.7e20 in 189 iterations, and at the 190th `(t,s)` and `(t,t)` pass the largest
+f32, so that `ω = inf/inf`. The rows are finite, and §4's guard, which cured
+§136.10's cut-cell mesh, does nothing here.
+
 `DomSolve` reports this: every direction solve of the sweep is counted as
-unconverged, and `solve` prints the count. Nothing is accepted silently.
+unconverged, and `solve` prints the count, or ends by name where `G` is a NaN.
+Nothing is accepted silently.
 Under `single`, `dom_slab_exact` and `dom_error_falls_with_order` therefore
-assert this miss (`unconverged_solves > 0` after one sweep) and print it as
-MISSED. The f64 build holds the gate, and the `N = 32` rows, mesh B's rows
+assert this miss (one `DomSolve::sweep` leaves direction solves unconverged) and
+print it as MISSED. The f64 build holds the gate, and the `N = 32` rows, mesh B's rows
 and the capture row hold in both builds. The cure is a solver numerics
 change, which is the user's decision (docs/17 §11). One candidate is a
 sweep in upwind order, which solves the step scheme's row exactly in one
@@ -59063,7 +59079,7 @@ of the reference, for `G`, `q` and the wall flux together):
 | plume box 12 × 11 × 14, S4; graded box 13 × 6 × 9, S8; black, one sweep | 5.4e-15 | 1.4e-7 |
 | cube 8³, grey walls, S2; with scattering, S4 | 2.5e-15 | 7.1e-8 |
 | tetrahedra, S4, one sweep; grey walls and scattering | 2.3e-15 | 8.8e-8 |
-| cut cells over a hill, S4, one sweep, against the host | 3.7e-16 | 1.3e-7 |
+| cut cells over a hill, S4, one sweep | 2.4e-15 | 7.9e-8 |
 | box twisted by 0.5 rad, S8, 666 (962) faces lagged in 32 of 80 directions, 10 (6) sweeps | 1.7e-15 | 9.1e-8 |
 | three grey gases, box and tetrahedra | 1.0e-14 | 1.2e-7 |
 | gate | 1e-10 | 1e-5 |
@@ -59073,12 +59089,15 @@ of the reference, for `G`, `q` and the wall flux together):
 | a cyclic pair against the middle of nine boxes, `κL` = 4 | 1.8e-8 | 4.9e-7 |
 | 7 directions and 1 at a time against all | the same bytes | the same bytes |
 
-**The iterated solve has no number on the cut-cell mesh.** `DomSolve` ends there
-in NaN in every direction at any tolerance, and reports `change` 0 and
-converged, because its maximum passes over a NaN. The test prints that as MISSED
-and takes its reference from the host, which goes through all rows again and
-again by no order until nothing moves. The mesh's own numbers are all finite, and
-the cause is not found. The solve is left as it is.
+**The iterated solve on the cut-cell mesh (SPD-02b).** `DomSolve` had no number
+there, in any direction, and the cause was the rows and not the iteration. A whole
+cell and its cut neighbour can count different fractions of the face between them,
+and what is left over closes the whole cell as a face at its own centroid. The
+test's mesh has ten such faces: eight are a rounding error away from the centroid,
+and two (all ten under `single`) stand on it, with `Delta_b = 0` (§2.4). The
+assembly divided the boundary triple's zero gradient by that, and 0/0 in 2 of 780
+boundary coefficients made the first residual a NaN. It now has §4's guard, and a
+face with a `Delta_b` keeps its bytes. The sweep never read `Delta_b`.
 
 **Speed** (S4, black walls, the plume box of §110.4; RTX 5070 Ti, 98 % taken by
 other programs, the two solves in turn; medians of a first and a second run):
