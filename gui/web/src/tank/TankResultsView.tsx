@@ -86,6 +86,7 @@ export function WaysFacts({ q, t, busy, onRun }: { q: TankWays; t: Translate; bu
       {r ? (
         <>
           {r.same ? <p className="tank-still-line" data-testid="tank-ways-line">{r.line[locale]}</p> : null}
+          <p data-testid="tank-ways-no-bounds">{r.noBounds[locale]}</p>
           <p className="tank-hint">{r.why[locale]}</p>
         </>
       ) : <TwinMissing of="ways" state={q.state} t={t} busy={busy} onRun={onRun} />}
@@ -319,7 +320,7 @@ export function OlderCard({ made, t, busy, onAgain }: { made: TankMade | null; t
 function RunSummary({ s, t, busy, onStill, onWays, onAgain, onOpenFile, onView }: { s: ShownResult; t: Translate; busy: boolean; onStill?(): void; onWays?(): void; onAgain?(r: TankResult): void; onOpenFile(path: string): void; onView(s: ShownResult): void }) {
   const r = s.result
   const e = evaporation(r)
-  // Which end is right nobody has measured: once both are there, neither stands alone in large figures.
+  // Neither is known to be right, and the truth may lie outside both: once both are there, neither stands alone in large figures.
   const range = r.kind === 'fast' && s.ways?.state === 'there' ? s.ways.range : null
   const time = { t: shown(r.reached), end: r.endTime === null ? '?' : shown(r.endTime) }
   const state = r.state === 'whole' ? t('tank.stateWhole', time) : r.state === 'running' ? t('tank.stateRunning', time) : t('tank.stateStopped', time)

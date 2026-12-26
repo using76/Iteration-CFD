@@ -2,7 +2,7 @@
 // No GPL-licensed source was consulted.
 // The page 측정 (GUI-13) of a case that a flow program runs: set points, forces and averages, run it, and see the curves
 // while it runs and after. The server reads and writes the file and the tables; the run is the run manager's.
-import { monitorEmpty, monitorFaults, takesMonitor, type MonitorCaseReply, type MonitorResultsReply, type MonitorSaveReply, type MonitorSpec, type RunExpected, type RunInfo } from '@cfd/shared'
+import { monitorEmpty, monitorFaults, runEndingWords, takesMonitor, type MonitorCaseReply, type MonitorResultsReply, type MonitorSaveReply, type MonitorSpec, type RunExpected, type RunInfo } from '@cfd/shared'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/rest'
 import { useLocale, useT } from '../app/hooks'
@@ -155,7 +155,7 @@ export function MonitorTab({ path, active }: { path: string; active: boolean }) 
       </header>
       {going.map((r) => <MonitorRunBar key={r.id} run={r} />)}
       {error ? <div className="notice-card error" role="alert" data-testid="monitor-error">{error}</div> : null}
-      {!going.length && runs[0] && (runs[0].status === 'failed' || runs[0].status === 'diverged') ? <div className="notice-card warning" data-testid="monitor-failed">{t('tank.runFailed', { msg: runs[0].error ?? String(runs[0].exitCode ?? '') })}</div> : null}
+      {!going.length && runs[0] && (runs[0].status === 'failed' || runs[0].status === 'diverged') ? <div className="notice-card warning" data-testid="monitor-failed">{t('tank.runFailed', { msg: runEndingWords(runs[0].error)?.[locale] ?? runs[0].error ?? String(runs[0].exitCode ?? '') })}</div> : null}
       {!going.length && runs[0] ? <RunTook run={runs[0]} /> : null}
       <div className="tank-body">
         {section === 'results' ? (

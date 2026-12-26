@@ -95,7 +95,7 @@ export function TankMapSetup({ form, ranges, verify, check, asking = false, dirt
         {toOwn.why === null ? (
           <small className="tank-hint">{t('tank.map.toOwnHint')} {TANK_MOVES.filter((k) => form.motion!.moves[k].length).length > 1 ? `${t('tank.map.toOwnAlone')} ` : ''}{t('tank.toOwnHonest')} {t('tank.map.toOwnSlow', { times: String(TANK_BREAKING) })}</small>
         ) : (
-          <small className="tank-hint" data-testid="tank-map-to-own-why">{t('tank.map.toOwnNot')} {t(({ still: 'tank.map.toOwnStill', table: 'tank.toOwnTable', sea: 'tank.toOwnSea', several: 'tank.map.toOwnSeveral', none: 'tank.map.toOwnNone' } as const)[toOwn.why])}</small>
+          <small className="tank-hint" data-testid="tank-map-to-own-why">{t('tank.map.toOwnNot')} {t(({ still: 'tank.map.toOwnStill', table: 'tank.toOwnTable', sea: 'tank.toOwnSea', several: 'tank.map.toOwnSeveral', start: 'tank.toOwnStart', none: 'tank.map.toOwnNone' } as const)[toOwn.why])}</small>
         )}
       </div>
       {ways.map((w) => (

@@ -65,4 +65,14 @@ describe('problems', () => {
     expect(frames[1].t === 'problems' && frames[1].items[0].message).toContain('diverged')
     tracker.close()
   })
+
+  it('GUI-18: a radiation solve that ended in no number has its own cure, once', async () => {
+    const said = 'diverged at outer iteration 3: fvDOM: G is not a finite number in 1684 of 1684 cells after sweep 3, 7 of its 24 direction solve(s) unconverged; where T is finite, `solver sweep` in the radiation block solves the same rows without a Krylov iteration (SPEC-LIT §136.7, §136.10)'
+    let handler: ((ev: RunEvent) => void) | null = null
+    const tracker = createProblemsTracker({ runs: { on: (h: (ev: RunEvent) => void) => ((handler = h), () => {}), get: () => run } as unknown as RunManager, hub: { broadcast: () => {} } })
+    handler!({ type: 'log', runId: 'r_1', lines: [{ seq: 9, stream: 'stderr', text: `error: ${said}`, ts: 0 }, { seq: 10, stream: 'stdout', text: `run ended: diverged | ${said} | exit code 2`, ts: 0 }] })
+    handler!({ type: 'exit', run: { ...run, status: 'diverged', error: said, exitCode: 2 } })
+    expect(tracker.problems('r_1').map((p) => [p.message, p.hint])).toEqual([[`error: ${said}`, expect.stringContaining('"solver": "sweep"')]])
+    tracker.close()
+  })
 })

@@ -2,9 +2,11 @@
 // No GPL-licensed source was consulted.
 import { NO_MONITOR, type FieldInfo, type MonitorCaseReply, type MonitorResultsReply, type MonitorSpec, type RunInfo } from '@cfd/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { tx, type UiKey } from '../i18n/extra'
 import { fieldOptions } from '../viewer/ui/Toolbar'
+
+vi.mock('../ws/actions', () => ({ actions: {} }))
 
 const T = (l: 'ko' | 'en') => (k: UiKey, v?: Record<string, string | number>) => tx(l, k, v)
 const field = (name: string, components: 1 | 3) => ({ name, components }) as FieldInfo
@@ -69,6 +71,34 @@ describe('GUI-15: the time before the run', () => {
     expect(of('en')).toMatch(/Expected time.*at most 32~62 s \(up to 300 iterations, measured on this computer\).*busier/)
     useUiStore.getInitialState().locale = was
     expect(renderToStaticMarkup(<RunExpectedLine expected={null} />)).toBe('')
+  })
+})
+
+describe('GUI-18: how a run is told', () => {
+  const run = { id: 'r_1', status: 'running', binary: 'ofgpu-datacentre', casePath: 'cases/a.jsonc', startedAt: new Date(0).toISOString(), endedAt: null, iter: 480, targetIter: 1200, fixedSteps: true, endTime: null, time: null, lastResidual: null, written: [], exitCode: null, error: null, part: 'sweep 2 of 5', pace: { at: 60_000, done: 480, unit: 'steps', quick: 10, slow: 10, gap: 2000 } } as unknown as RunInfo
+  it('a share over the whole is not told as that of the part', async () => {
+    const { progressText } = await import('../components/common/RunProgress')
+    expect(progressText(run, 60_000, T('en'), 'en')).toMatch(/^40 % \(sweep 2 of 5\) · about 72 s left/)
+  })
+  it('one that ended before its limit leaves no bar behind, and the radiation solve has its cure in the words of the screen', async () => {
+    const { RunProgressCard } = await import('../assistant/RunProgressCard')
+    const { useSessionStore } = await import('../state/sessionStore')
+    const { useUiStore } = await import('../state/uiStore')
+    const card = (over: Partial<RunInfo>, locale: 'ko' | 'en' = 'en') => {
+      useSessionStore.getInitialState().runs = { r_1: { ...run, ...over } as RunInfo }
+      useUiStore.getInitialState().locale = locale
+      return renderToStaticMarkup(<RunProgressCard runId="r_1" />)
+    }
+    const was = useUiStore.getInitialState().locale
+    expect(card({})).toContain('class="progress"')
+    const over = { endedAt: new Date(9000).toISOString(), pace: undefined }
+    for (const status of ['done', 'killed', 'diverged'] as const) expect(card({ ...over, status })).not.toContain('class="progress"')
+    const error = 'diverged at outer iteration 3: fvDOM: G is not a finite number in 1684 of 1684 cells after sweep 3, 7 of its 24'
+    expect(card({ ...over, status: 'diverged', error })).toMatch(/in 1,684 of 1,684 cells.*&quot;solver&quot;: &quot;sweep&quot;/)
+    expect(card({ ...over, status: 'diverged', error }, 'ko')).toMatch(/열복사 계산이 발산했습니다/)
+    expect(card({ ...over, status: 'failed', error: 'boom' })).toContain('boom')
+    useUiStore.getInitialState().locale = was
+    useSessionStore.getInitialState().runs = {}
   })
 })
 

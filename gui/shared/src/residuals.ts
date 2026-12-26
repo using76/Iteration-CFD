@@ -7,6 +7,8 @@
 // continuity, dk_k, dnuTilda_nuTilda. Non-residual quantities (fan operating
 // points, Courant numbers, temperature ranges, wall time) become metrics.
 
+import { FVDOM_CURE, RE_FVDOM_NO_NUMBER } from './runEnding'
+
 export type ResidualStyle =
   | 'kEpsilon'
   | 'kOmega'
@@ -638,6 +640,7 @@ export const RESIDUAL_SERIES_COLORS: Record<string, string> = {
 
 /** Problems the Problems panel raises from solver output (stderr and stdout). */
 export const SOLVER_PROBLEM_PATTERNS: Array<{ re: RegExp; severity: 'error' | 'warning'; hint: string | null }> = [
+  { re: new RegExp(`^\\s*error: .*${RE_FVDOM_NO_NUMBER.source}`), severity: 'error', hint: FVDOM_CURE },
   { re: /^\s*(error|ofgpu-[\w-]+|benchmark aborted):\s*(.+)$/, severity: 'error', hint: null },
   { re: /is not supported by ofgpu; available: /, severity: 'error', hint: 'Use one of the listed values in the case file.' },
   { re: /run it with (ofgpu-[\w-]+)/, severity: 'error', hint: 'Run the named driver instead.' },

@@ -607,7 +607,7 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   const monitor = parseErrors.length || file !== 'case-1.json' ? { errors: [], warnings: [], not: [] } : await monitorChecks(info.json, relPath, workspaceRoot, runs)
   sem.errors.push(...monitor.errors)
   sem.warnings.push(...monitor.warnings)
-  if (!parseErrors.length) sem.warnings.push(...(await sweepOffer(info.json, relPath, workspaceRoot, (j) => !validate(j).some((e) => e.pointer === '/radiation/solver'))))
+  if (!parseErrors.length) sem.warnings.push(...sweepOffer(info.json, (j) => !validate(j).some((e) => e.pointer === '/radiation/solver')))
   const warnings = [...sem.warnings, ...loads.filter((p) => !sem.errors.some((o) => o.pointer.startsWith(p))).map((pointer) => ({ pointer, message: 'only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it, so the studio starts ofgpu-vof on a copy without it, and ofgpu-ultrafast-verify does the same' })),
     ...[...keys, ...boiling].filter((p) => !sem.errors.some((o) => o.pointer === p)).map((pointer) => ({ pointer, message: `only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it${pointer === '/vof/motion/spectrum' ? ', and gets the motion as a table from ofgpu-ultrafast-verify' : ''}` })),
     ...mixing.filter((p) => !sem.errors.some((o) => o.pointer === p)).map((pointer) => ({ pointer, message: 'only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it, so ofgpu-ultrafast-verify takes it out for ofgpu-vof and, where waves did mix the layer, leaves the evaporated mass out of its judgement' })),

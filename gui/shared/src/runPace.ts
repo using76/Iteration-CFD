@@ -93,6 +93,8 @@ export function runClock(deltaT: number | null = null, each: number | null = nul
   const meter = new PaceMeter()
   let [t0, fromZero, last, before] = [0, false, 0, 0]
   let tells = false
+  /** How often such a program solves the case in all: known before its first line. */
+  let solves: number | null = null
   return {
     /** A line that names the limit, or the time a run goes on from. */
     said(info: Timed, ev: Extract<ParsedLine, { kind: 'iterating' | 'startsAt' }>): void {
@@ -124,7 +126,13 @@ export function runClock(deltaT: number | null = null, each: number | null = nul
       if (p.time !== null) [info.time, info.endTime] = [p.time, p.end]
       const counted = p.part === null || p.total === null ? null : RE_COUNTED.exec(p.part)
       // Parts that are counted, each as long as the others, are one run.
-      const [i, n] = counted ? [Number(counted[1]), Number(counted[2])] : [1, 1]
+      let [i, n] = counted ? [Number(counted[1]), Number(counted[2])] : [1, 1]
+      // The solve before a sweep is no part of the program's count, and is as long as each of the others.
+      if (each && p.total === each) {
+        solves ??= info.targetIter === null ? 1 : Math.round(info.targetIter / each)
+        if (!counted && p.part === null) n = Math.max(solves, 1)
+        else if (counted && solves === n + 1) [i, n] = [i + 1, solves]
+      }
       const [done, total] = [(i - 1) * (p.total ?? 0) + p.done, p.total === null ? null : n * p.total]
       info.iter = done
       if (p.part !== null) info.part = p.part

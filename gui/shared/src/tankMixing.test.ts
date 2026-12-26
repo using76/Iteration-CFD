@@ -81,8 +81,10 @@ describe('what a run says of it', () => {
     for (const [l, off, name] of [['ko', '예측으로 쓰지', '파도가 섞는'], ['en', 'as a prediction', 'mix']] as const) {
       expect(TANK_GENTLE_PRESSURE[l]).toContain(name)
       for (const s of ['8 %', '29 %', '869', off]) expect(TANK_GENTLE_PRESSURE[l]).toContain(s)
-      for (const s of ['68', '20', '10 %', '65', '29', '21', '869', off]) expect(TANK_GENTLE_PRESSURE_MIXED[l]).toContain(s)
+      for (const s of ['69', '23', '11 %', '65', '29', '21', '869', off]) expect(TANK_GENTLE_PRESSURE_MIXED[l]).toContain(s)
       expect(TANK_GENTLE_PRESSURE_MIXED[l]).not.toContain('8 %만')
+      // GUI-18: the one gentle experiment the law was not made from.
+      for (const s of ['10.1 %', '1.4', '2.9 %', '2.1', '4.3 %']) expect(TANK_GENTLE_PRESSURE_MIXED[l]).toContain(s)
     }
   })
   it('a report that leaves the mass out because of it is told from one that leaves it out for the breaking law', () => {
@@ -121,12 +123,16 @@ describe('the two ways', () => {
     expect(tankRange(way(0.5), way(0.2))).toEqual(r)
     expect(r.line.ko).toMatch(/0\.2에서 0\.5 kg/)
     expect(r.line.en).toMatch(/from 0\.2 to 0\.5 kg/)
-    expect(r.why.ko).toMatch(/재.*배/)
+    expect(r.why.ko).toMatch(/잰.*배/)
     expect(r.why.en).toMatch(/measured/)
+    // GUI-18: nobody may read it as the truth lying between them.
+    expect(r.noBounds).toEqual({ ko: '이 두 값은 한계가 아닙니다. 실제 값은 둘보다 클 수 있습니다.', en: 'The two are no bounds: the true value can be larger than both.' })
+    for (const l of ['ko', 'en'] as const) expect(r.why[l]).toMatch(/10\.1 %.*1\.4.*2\.9 %.*2\.1.*4\.3 %/)
   })
   it('within 5 % it does not matter', () => {
     for (const [a, b, same] of [[1, 1.04, true], [1.04, 1, true], [1, 1.06, false], [-0.2, -0.192, true], [-0.1, 0.1, false], [0, 0, true]] as const) expect([a, b, tankRange(way(a), way(b)).same]).toEqual([a, b, same])
-    expect(tankRange(way(1), way(1.02)).line.en).toMatch(/does not matter here/)
+    expect(tankRange(way(1), way(1.02)).line.en).toMatch(/this law does not matter here.*does not say that the figure is right/)
+    expect(tankRange(way(1), way(1.02)).line.ko).toMatch(/이 식은.*상관없습니다.*맞다는 뜻은 아닙니다/)
     // The vent of one of them opened: that is a difference whatever evaporated.
     const vent = tankRange(way(1, { vented: 0 }), way(1.01, { vented: 0.1 }))
     expect(vent).toMatchObject({ same: false, perDay: [0, expect.closeTo(216, 6)], of: 'vented' })

@@ -200,9 +200,9 @@ describe('with what waves mix and without', () => {
     end('done')
     expect(await ways()).toMatchObject({ state: 'there', on: false, source: 'cases/t_mixing/otherWay_ultrafast/tankHistory.csv', range: { same: false, mass: [0.2, 0.5] } })
     const told = (await tankResultsTool.run({ path: CASE }, ctx)).data as { withAndWithoutWaveMixing: { say: { en: string } }; runs: Array<Record<string, unknown>> }
-    expect(told.withAndWithoutWaveMixing).toMatchObject({ say: { en: 'The evaporated mass is from 0.2 to 0.5 kg.' }, evaporatedMass_kg: [0.2, 0.5], meanEvaporation_kg_per_h: [720, 1800], why: expect.stringMatching(/nothing measured/) })
+    expect(told.withAndWithoutWaveMixing).toMatchObject({ say: { en: 'The two runs give an evaporated mass from 0.2 to 0.5 kg.' }, sayWithIt: { en: 'The two are no bounds: the true value can be larger than both.' }, evaporatedMass_kg: [0.2, 0.5], meanEvaporation_kg_per_h: [720, 1800], why: expect.stringMatching(/nothing was measured in a ship/) })
     // GUI-17: the run's own figures are the range too, and what it gave alone is named as that.
-    expect(told.runs[0]).toMatchObject({ evaporatedMass_kg: { from: 0.2, to: 0.5 }, meanEvaporation_kg_per_h: { from: 720, to: 1800 }, thisRunAlone: { evaporatedMass_kg: 0.2, meanEvaporation_kg_per_h: 720, note: expect.stringMatching(/one end/) } })
+    expect(told.runs[0]).toMatchObject({ evaporatedMass_kg: { from: 0.2, to: 0.5 }, meanEvaporation_kg_per_h: { from: 720, to: 1800 }, thisRunAlone: { evaporatedMass_kg: 0.2, meanEvaporation_kg_per_h: 720, note: expect.stringMatching(/one of the two runs/) } })
     // Another motion is another tank here.
     const own = form()
     await moving(0.2, { ...own, motion: { ...own.motion!, moves: { ...own.motion!.moves, roll: [{ amplitude: 1, period: 3, phase: 0 }] } } })

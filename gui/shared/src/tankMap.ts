@@ -7,6 +7,7 @@ import type { Locale } from './i18n'
 import type { TankCheck } from './tankApi'
 import { tankNumerics, type TankMade } from './tankProgram'
 import { TANK_MAX_LOAD, tankMapRowTime } from './tankSpeed'
+import { getBinary } from './registry'
 import { speedsLike, type RunSpeed } from './runSpeeds'
 import { TANK_SEA_PEAKS, tankSeaSaid, type TankSeaSaid } from './tankSea'
 import { tankOwnPeriods, type TankOwn } from './tankOwn'
@@ -70,7 +71,7 @@ export interface TankMapToOwn {
  * One for each move that throws the liquid to and fro: its size from 0 to the stated one, and its period from 0.7 to 1.6 of the
  * own one, which is among them. Every other move is held at 0, for only then is the size 0 the tank standing still. Else why there is none.
  */
-export function tankMapToOwn(f: TankForm, counted?: TankOwn | null): { maps: TankMapToOwn[]; why: null | 'still' | 'table' | 'sea' | 'several' | 'none' } {
+export function tankMapToOwn(f: TankForm, counted?: TankOwn | null): { maps: TankMapToOwn[]; why: null | 'still' | 'table' | 'sea' | 'several' | 'start' | 'none' } {
   const m = f.motion
   const bar = !m ? 'still' : m.table ? 'table' : m.sea ? 'sea' : TANK_MOVES.some((k) => m.moves[k].length > 1) ? 'several' : null
   if (!m || bar) return { maps: [], why: bar }
@@ -86,7 +87,8 @@ export function tankMapToOwn(f: TankForm, counted?: TankOwn | null): { maps: Tan
       : [{ name: `${k}.amplitude`, from: 0, to: 0, count: 1 }])
     return [{ move, own: T, ranges: all }]
   })
-  return { maps, why: maps.length ? null : 'none' }
+  const start = moved.some((k) => m.moves[k][0].amplitude !== 0 && (tankMoveOwn(f, k, counted) as { why?: string }).why === 'start')
+  return { maps, why: maps.length ? null : start ? 'start' : 'none' }
 }
 
 /** The liquid's height has to end on a face of the cells for ofgpu-vof to start from the same volume. */
@@ -133,13 +135,14 @@ export const TANK_MAP_CHECKED = 3
 
 export const tankMapOver = (ranges: readonly TankMapRange[], f: TankForm): string[] => ranges.map((r) => `${r.name}=${tankMapValues(r, f).join(',')}`)
 
-/** The command line; `as` states the mesh and the end time of an earlier map that had its own. */
-export function tankMapArgs(over: readonly string[], verify: TankMapVerify, locale: Locale, as: Pick<TankMapAsked, 'cells' | 'endTime'> | null = null): Args {
+/** The command line; `as` states what an earlier map had of its own: the mesh, the end time, and options the page does not set. */
+export function tankMapArgs(over: readonly string[], verify: TankMapVerify, locale: Locale, as: Pick<TankMapAsked, 'cells' | 'endTime' | 'checked' | 'more'> | null = null): Args {
   return [
     ...over.map((value) => ({ flag: '-over', value })),
     ...(as?.cells ? [{ flag: '-cells', value: as.cells.join(' ') }] : []),
     ...(as?.endTime ? [{ flag: '-endTime', value: as.endTime }] : []),
-    ...(verify === 'none' ? [] : [{ flag: '-verify', value: TANK_MAP_CHECKED }, verify === 'vof' ? { flag: '-with', value: 'ofgpu-vof' } : { flag: '-fine', value: true }]),
+    ...(as?.more ?? []),
+    ...(verify === 'none' ? [] : [{ flag: '-verify', value: as?.checked ?? TANK_MAP_CHECKED }, verify === 'vof' ? { flag: '-with', value: 'ofgpu-vof' } : { flag: '-fine', value: true }]),
     { flag: '-lang', value: locale },
   ]
 }
@@ -150,14 +153,50 @@ export interface TankMapAsked {
   verify: TankMapVerify
   cells: [number, number, number] | null
   endTime: number | null
+  /** How many rows it had solved a second time, where not TANK_MAP_CHECKED. */
+  checked?: number
+  /** Options that change what it gives and are not the page's. */
+  more?: Array<{ flag: string; value: string | true }>
 }
+const MORE = ['-maxCo', '-beside', '-histories', '-accurateCase']
 export function tankMapAsked(argv: readonly string[]): TankMapAsked | null {
   const after = (flag: string) => (argv.includes(flag) ? (argv[argv.indexOf(flag) + 1] ?? null) : null)
   const over = argv.flatMap((a, i) => (a === '-over' && argv[i + 1] ? [argv[i + 1]] : []))
   if (!over.length) return null
   const at = argv.indexOf('-cells')
   const cells = at < 0 ? null : argv.slice(at + 1, at + 4).map(Number)
-  return { over, verify: after('-with') ? 'vof' : argv.includes('-fine') ? 'fine' : 'none', cells: cells?.length === 3 ? (cells as [number, number, number]) : null, endTime: after('-endTime') === null ? null : Number(after('-endTime')) }
+  const more = MORE.flatMap((flag) => (argv.includes(flag) ? [{ flag, value: flag === '-histories' ? (true as const) : String(after(flag)) }] : []))
+  const checked = Number(after('-verify') ?? TANK_MAP_CHECKED)
+  return { over, verify: after('-with') ? 'vof' : argv.includes('-fine') ? 'fine' : 'none', cells: cells?.length === 3 ? (cells as [number, number, number]) : null, endTime: after('-endTime') === null ? null : Number(after('-endTime')), ...(checked === TANK_MAP_CHECKED ? {} : { checked }), ...(more.length ? { more } : {}) }
+}
+/**
+ * The same from the line `command` of map.md (docs/17 C544): as it was typed, what has a space in it between double quotes. Null where
+ * there is none, for a case of another name, and with an option that is not known here or a second case file, whose path
+ * is from wherever it was typed: that map could not be repeated.
+ */
+export function tankMapCommand(report: string, casePath: string): TankMapAsked | null {
+  const line = /^`command`: `ofgpu-ultrafast map (.*)`\s*$/m.exec(report)?.[1]
+  if (!line) return null
+  const words = [...line.matchAll(/"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2])
+  const flags = getBinary(TANK_MAP_BINARY)!.flags
+  const given: string[] = []
+  for (let i = 0; i < words.length; i++) {
+    if (!words[i].startsWith('-')) {
+      given.push(words[i])
+      continue
+    }
+    const flag = flags.find((f) => f.name === words[i])
+    if (!flag || flag.name === '-accurateCase') return null
+    i += flag.type === 'flag' ? 0 : (flag.count ?? 1)
+    if (i >= words.length) return null
+  }
+  const name = (p: string) => p.split(/[\\/]/).at(-1)!.toLowerCase()
+  return given.length === 1 && name(given[0]) === name(casePath) ? tankMapAsked(words) : null
+}
+/** Whether every row of the table is one of the conditions of those words: else it is another map's. */
+export function tankMapFits(t: TankMapTable, over: readonly string[]): boolean {
+  const axes = over.map(tankMapAxis)
+  return axes.length === t.axes.length && axes.every((a, i) => a?.name === t.axes[i] && t.rows.every((r) => a.values.some((v) => same(v, r.values[i]))))
 }
 /** The name and values of an `-over` word; a range is counted as the program counts it. */
 export function tankMapAxis(word: string): { name: string; values: number[] } | null {

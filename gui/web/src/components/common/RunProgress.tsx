@@ -18,7 +18,8 @@ export function progressText(run: RunInfo, now: number, t: Translate, locale: Lo
     stands: () => t('pace.stands', { time: time(p.waited) }),
     ending: () => t(p.part !== null ? 'pace.partDone' : 'pace.ending'),
   }[p.state]()
-  return `${run.part ? `${run.part}: ` : ''}${Math.floor(100 * p.share)} % · ${left} · ${gone}`
+  // The share is of the part alone, or of all of them with the one it is in beside it.
+  return `${p.part !== null ? `${p.part}: ` : ''}${Math.floor(100 * p.share)} %${p.part === null && run.part ? ` (${run.part})` : ''} · ${left} · ${gone}`
 }
 
 /** From the start of its process; of a run that waits, or of an older version, from when it was asked for. */

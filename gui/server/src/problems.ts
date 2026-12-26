@@ -1,6 +1,6 @@
 // Problems panel feed: solver refusals, warnings and divergence from run
 // logs (SOLVER_PROBLEM_PATTERNS), plus failed exits, broadcast per run.
-import { SOLVER_PROBLEM_PATTERNS, type Problem, type RunInfo } from '@cfd/shared'
+import { FVDOM_CURE, RE_FVDOM_NO_NUMBER, SOLVER_PROBLEM_PATTERNS, type Problem, type RunInfo } from '@cfd/shared'
 import type { RunManager } from './runs/types.js'
 import type { Hub } from './ws/types.js'
 
@@ -67,8 +67,10 @@ export function createProblemsTracker(deps: { runs: RunManager; hub: Pick<Hub, '
     }
     if (ev.type === 'exit') {
       const run = ev.run
-      if (run.status === 'diverged') {
-        add(run.id, { id: `${run.id}:diverged`, severity: 'error', message: `run diverged (${run.binary} on ${run.casePath ?? '?'})`, source: 'solver', path: run.casePath, line: null, col: null, runId: run.id, logSeq: null, hint: 'Lower the relaxation factors or the time step and rerun.' })
+      const radiation = RE_FVDOM_NO_NUMBER.test(run.error ?? '')
+      // Its own error line is there already, with the cure.
+      if (run.status === 'diverged' && !(radiation && (items.get(run.id) ?? []).some((p) => p.hint === FVDOM_CURE))) {
+        add(run.id, { id: `${run.id}:diverged`, severity: 'error', message: `run diverged (${run.binary} on ${run.casePath ?? '?'})`, source: 'solver', path: run.casePath, line: null, col: null, runId: run.id, logSeq: null, hint: radiation ? FVDOM_CURE : 'Lower the relaxation factors or the time step and rerun.' })
       } else if (run.status === 'failed') {
         const known = (items.get(run.id) ?? []).some((p) => p.severity === 'error')
         if (!known) add(run.id, { id: `${run.id}:exit`, severity: 'error', message: run.error ?? `${run.binary} exited with code ${run.exitCode ?? '?'}`, source: 'server', path: run.casePath, line: null, col: null, runId: run.id, logSeq: null, hint: null })

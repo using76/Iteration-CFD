@@ -201,6 +201,15 @@ describe('the line every program tells its progress with', () => {
     expect(r.map((p) => Math.round(6 * p.share!))).toEqual([1, 2, 3, 4, 5, 6])
     expect(r[4]).toMatchObject({ state: 'told', atMost: false, part: null, info: { iter: 50, targetIter: 60, part: 'sweep 3 of 3' } })
   })
+  it('GUI-18: the solve before the sweep is one of them: the lines of ofgpu-datacentre are one share over the whole', () => {
+    // From a real run: one solve of the case as it is, then five, 200 iterations each; the sweep's own count is of five.
+    const lines = ['7 of 200 iterations', '100 of 200 iterations', '198 of 200 iterations', '4 of 200 iterations, sweep 1 of 5', '200 of 200 iterations, sweep 1 of 5', '100 of 200 iterations, sweep 3 of 5', '57 of 200 iterations, sweep 5 of 5', '200 of 200 iterations, sweep 5 of 5']
+    const r = told(lines.map((l) => `progress: ${l}`), { binary: 'ofgpu-datacentre', targetIter: 1200, fixedSteps: true }, 200)
+    expect(r.map((p) => p.info.iter)).toEqual([7, 100, 198, 204, 400, 700, 1057, 1200])
+    expect(r.map((p) => p.info.targetIter)).toEqual(lines.map(() => 1200))
+    expect(r.map((p) => p.state === 'ending')).toEqual(lines.map((_, i) => i === 7))
+    expect(r[3]).toMatchObject({ state: 'told', part: null })
+  })
   it('once a run tells it, its step lines are no measure any more', () => {
     const [clock, info] = [runClock(), run(null, { binary: 'ofgpu-buoyant', endTime: null, targetIter: 7 })]
     clock.step(info, { iter: 1, time: null }, 0)

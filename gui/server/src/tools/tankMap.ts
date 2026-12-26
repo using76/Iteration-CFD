@@ -4,7 +4,7 @@
 // rows as a case of its own. The map is a run like any other: the server's, whether or not a page looks at it.
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { isJsonCase, parseTankMap, tankEdits, TANK_MAP_BINARY, tankMapAsked, tankMapAxis, tankMapCheck, tankMapLabel, tankMapProgress, tankMade, tankNotes, tankOfMapRow, TANK_MOVES, withTimesStill, type TankMapReply, type TankMapTable } from '@cfd/shared'
+import { isJsonCase, parseTankMap, tankEdits, TANK_MAP_BINARY, tankMapAsked, tankMapAxis, tankMapCommand, tankMapFits, tankMapCheck, tankMapLabel, tankMapProgress, tankMade, tankNotes, tankOfMapRow, TANK_MOVES, withTimesStill, type TankMapReply, type TankMapTable } from '@cfd/shared'
 import { writeWorkspaceFile } from '../workspace/fs.js'
 import { fail, okResult, type ToolContext, type ToolResult } from './context.js'
 import { resolveTool } from './paths.js'
@@ -28,6 +28,8 @@ async function tableOf(file: string): Promise<{ table: TankMapTable | null; at: 
 }
 
 const LAST_LINES = 60
+/** A report this long after the end of the studio's run is another map's, ms. */
+const LATER = 5000
 
 /** What stands beside the case: the table, how far the run is, and what it was asked for. */
 export async function tankMap(input: string, ctx: ToolContext): Promise<ToolResult> {
@@ -36,11 +38,17 @@ export async function tankMap(input: string, ctx: ToolContext): Promise<ToolResu
   if (!isJsonCase(r.path.rel)) return fail('NOT_A_CASE', `${r.path.rel} is not a .jsonc case`)
   const dir = `${r.path.rel.replace(/\.jsonc?$/i, '')}_map`
   const source = `${dir}/map.csv`
-  const run = ctx.runs.list().filter((x) => x.binary === TANK_MAP_BINARY && x.outputRoot === dir && !x.argv.includes('-check')).sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1))[0] ?? null
-  const live = run !== null && (run.status === 'running' || run.status === 'queued')
-  const asked = run ? tankMapAsked(run.argv) : null
-  const axes = asked?.over.map(tankMapAxis) ?? []
+  const last = ctx.runs.list().filter((x) => x.binary === TANK_MAP_BINARY && x.outputRoot === dir && !x.argv.includes('-check')).sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1))[0] ?? null
+  const md = await fsp.stat(path.join(ctx.workspaceRoot, dir, 'map.md')).then((s) => s.mtimeMs, () => null)
+  // A map made here without the studio, or after its last run: what it was asked for stands in its report (docs/17 C544).
+  const unknown = md !== null && (!last || (last.endedAt !== null && Date.parse(last.endedAt) + LATER < md))
   const found = await tableOf(path.join(ctx.workspaceRoot, source))
+  const typed = unknown && found?.table ? tankMapCommand(await fsp.readFile(path.join(ctx.workspaceRoot, dir, 'map.md'), 'utf8').catch(() => ''), r.path.rel) : null
+  const said = typed && tankMapFits(found!.table!, typed.over) ? typed : null
+  const run = said ? null : last
+  const live = run !== null && (run.status === 'running' || run.status === 'queued')
+  const asked = run ? tankMapAsked(run.argv) : said
+  const axes = asked?.over.map(tankMapAxis) ?? []
   // Until it has written its first rows, the table there is an earlier map's.
   const since = run ? Date.parse(run.startedAt) : null
   const own = found !== null && !(since !== null && found.at < since)

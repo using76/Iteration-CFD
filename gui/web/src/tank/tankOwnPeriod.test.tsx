@@ -34,6 +34,12 @@ describe('on the motion', () => {
     expect(text(show(f))).toContain('액체를 한쪽으로 밀지 않아')
     expect(button(show({ ...f, level: null }), 'tank-to-own-roll-0')).toContain('disabled')
     expect(text(show({ ...f, level: null }, en))).toContain('no free surface')
+    // GUI-18: where the file sets the start there is a surface; only its height is not known here.
+    const set = { ...f, startAsWritten: true, level: null }
+    expect(button(show(set), 'tank-to-own-roll-0')).toContain('disabled')
+    expect(text(show(set))).toMatch(/액체의 처음 모양을 파일이 여러 영역으로 정해/)
+    expect(text(show(set, en))).toMatch(/The file sets the start of the liquid in regions/)
+    for (const t of [ko, en]) expect(text(show(set, t))).not.toMatch(/자유 수면이 없어|no free surface/)
     const table = show({ ...ship, motion: { ...ship.motion!, table: 'm.csv' } })
     expect([table.includes('tank-to-own-roll'), text(table).includes('표에 적혀 있어')]).toEqual([false, true])
     const sea = show({ ...ship, motion: { ...ship.motion!, sea: { rao: null, Hs: 2, Tp: 8, heading: 90, seed: 1, gamma: null, duration: null } as unknown as NonNullable<TankForm['motion']>['sea'] } })
@@ -99,6 +105,7 @@ describe('on the page of the map', () => {
     expect(other).not.toMatch(/[가-힣]|tank\.(map|toOwn)|held at size 0/)
   })
   it('without one it says why', () => {
+    expect(text(show({ ...ship, startAsWritten: true, level: null }, en))).toMatch(/The file sets the start of the liquid in regions/)
     expect(text(show({ ...ship, motion: null }))).toContain('탱크가 움직이지 않습니다')
     expect(text(show({ ...ship, motion: { ...ship.motion!, table: 'm.csv' } }, en))).toContain('The motion is in a table')
     expect(show(newTankForm())).toContain('tank-map-to-own-roll')

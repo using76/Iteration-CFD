@@ -491,29 +491,16 @@ describe('fvDOM is offered the sweep (GUI-15; SPEC-LIT §136.10)', () => {
   const schema = getCaseSchema([path.join(REPO_ROOT, 'docs', 'schema', 'case-1.json')])
   beforeAll(() => setSchemaValidator((j) => schema.validate(j)))
   afterAll(() => setSchemaValidator(structuralValidate))
-  const patches = `1(\n    wall\n    {\n        type wall;\n        nFaces 6;\n        startFace 0;\n    }\n)\n`
-  /** The warnings of the shipped plume with this radiation, on its own mesh or on a polyMesh whose owner has this note. */
-  async function said(radiation: Record<string, unknown>, note: string | null = null): Promise<string[]> {
+  /** The warnings of the shipped plume with this radiation. */
+  async function said(radiation: Record<string, unknown>): Promise<string[]> {
     const json = parseJsoncText(await fsp.readFile(path.join(REPO_ROOT, 'cases', 'plumeMcCaffreyRad.jsonc'), 'utf8'), [], { allowTrailingComma: true }) as { radiation: object }
-    const dir = path.join(ws.root, 'cases', 'cut.mesh', 'constant', 'polyMesh')
-    if (note) {
-      await fsp.mkdir(dir, { recursive: true })
-      for (const [name, text] of [['points', '0()'], ['boundary', patches], ['owner', `FoamFile\n{\n    note        "${note}";\n}\n0()`]]) await fsp.writeFile(path.join(dir, name), text)
-    }
-    const text = JSON.stringify({ ...json, ...(note ? { mesh: { kind: 'polymesh', path: 'cut.mesh' } } : {}), radiation: { ...json.radiation, ...radiation } })
-    return (await validateCaseText(text, 'cases/rad.jsonc', ws.root)).warnings.filter((w) => w.pointer.startsWith('/radiation')).map((w) => `${w.pointer} ${w.message}`)
+    return (await validateCaseText(JSON.stringify({ ...json, radiation: { ...json.radiation, ...radiation } }), 'cases/rad.jsonc', ws.root)).warnings.filter((w) => w.pointer.startsWith('/radiation')).map((w) => `${w.pointer} ${w.message}`)
   }
 
   it('says of the default solve that the sweep gives the same answer sooner, and nothing where it is on or the model has none', async () => {
     for (const r of [{ model: 'fvDOM' }, { model: 'fvDOM', solver: 'krylov' }]) expect(await said(r)).toEqual([expect.stringMatching(/^\/radiation\/solver .*"sweep".*same answer.*faster/)])
     expect(await said({ model: 'fvDOM', solver: 'sweep' })).toEqual([])
     expect(await said({ model: 'P1' })).toEqual([])
-  })
-  it('says of a mesh that a wall cuts that the default solve can end in NaN there', async () => {
-    // ofgpu-generate-mesh -cutcell gives every face four points of its own; a mesh of whole cells shares them.
-    expect(await said({ model: 'fvDOM' }, 'nPoints:22364  nCells:1684  nFaces:5591  nInternalFaces:4609')).toEqual([expect.stringMatching(/NaN.*"sweep"/)])
-    expect(await said({ model: 'fvDOM', solver: 'sweep' }, 'nPoints:22364  nCells:1684  nFaces:5591  nInternalFaces:4609')).toEqual([])
-    expect((await said({ model: 'fvDOM' }, 'nPoints:2176  nCells:1667  nFaces:5485  nInternalFaces:4517'))[0]).not.toContain('NaN')
   })
   it('does not offer what the schema here does not know', async () => {
     setSchemaValidator((j) => ('solver' in (j as { radiation: object }).radiation ? [{ pointer: '/radiation/solver', message: 'must NOT have additional properties' }] : []))

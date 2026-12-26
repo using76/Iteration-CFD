@@ -2,7 +2,8 @@
 // No GPL-licensed source was consulted.
 // What waves that do not break mix into the warm layer under the surface (GUI-16): vof.phaseChange.mixing, which
 // ofgpu-ultrafast alone reads. Its refusals are those of `read_change` and `Case::read` (ultrafast-mode/src/case.rs).
-// Nobody has measured in a ship's tank whether it belongs in, so its evaporation is given with it and without.
+// Nobody has measured in a ship's tank whether it belongs in, so its evaporation is given with it and without; the truth may lie
+// above both (docs/17 A321).
 import type { TankForm, TankHistory } from './tank'
 import type { TankWords } from './tankFluid'
 import { tankBoilOff, type TankBoilOff, type TankGasFault } from './tankGas'
@@ -132,9 +133,16 @@ export interface TankRange {
   perDay: [number, number] | null
   of: TankBoilOff['of']
   line: TankWords
+  /** Must stand beside the two wherever they are shown or told. */
+  noBounds: TankWords
   why: TankWords
 }
 export const TANK_WAYS_SAME = 0.05
+/** docs/17 A321: in the one gentle experiment that the law was not made from, the truth lay far above both. */
+export const TANK_WAYS_NO_BOUNDS: TankWords = {
+  ko: '이 두 값은 한계가 아닙니다. 실제 값은 둘보다 클 수 있습니다.',
+  en: 'The two are no bounds: the true value can be larger than both.',
+}
 const span = (a: number, b: number): [number, number] => [Math.min(a, b), Math.max(a, b)]
 const close = ([a, b]: [number, number]): boolean => b - a <= TANK_WAYS_SAME * Math.max(Math.abs(a), Math.abs(b))
 const three = (v: number): string => String(Number(v.toPrecision(3)))
@@ -148,11 +156,12 @@ export function tankRange(a: TankWay, b: TankWay): TankRange {
   return {
     same, mass, perHour: span(a.perHour, b.perHour), perDay, of: a.of,
     line: same
-      ? { ko: `부서지지 않는 파도가 온도층을 섞는 몫을 넣으나 빼나 5 % 안에서 같습니다(${lo}, ${hi} kg). 이 탱크에서는 어느 쪽이든 상관없습니다.`, en: `With and without what waves that do not break mix into the warm layer the two agree within 5 % (${lo} and ${hi} kg): it does not matter here.` }
-      : { ko: `증발한 양은 ${lo}에서 ${hi} kg 사이입니다.`, en: `The evaporated mass is from ${lo} to ${hi} kg.` },
+      ? { ko: `부서지지 않는 파도가 온도층을 섞는 몫을 넣으나 빼나 5 % 안에서 같습니다(${lo}, ${hi} kg). 이 탱크에서 이 식은 넣으나 빼나 상관없습니다. 그렇다고 이 값이 맞다는 뜻은 아닙니다.`, en: `With and without what waves that do not break mix into the warm layer the two agree within 5 % (${lo} and ${hi} kg): this law does not matter here. That does not say that the figure is right.` }
+      : { ko: `두 계산의 증발량은 ${lo}에서 ${hi} kg입니다.`, en: `The two runs give an evaporated mass from ${lo} to ${hi} kg.` },
+    noBounds: TANK_WAYS_NO_BOUNDS,
     why: {
-      ko: '두 끝은 부서지지 않는 파도가 수면 아래 온도층을 섞는 몫을 넣은 계산과 뺀 계산입니다. 그 식은 작은 탱크에서만 재어 만들었고, 배의 탱크에서 어느 쪽이 맞는지는 잰 것이 없습니다.',
-      en: 'The two ends are the run with and the run without what waves that do not break mix into the warm layer: that law was measured in small tanks alone, and nothing measured says which of the two is right in a ship\'s tank.',
+      ko: '하나는 부서지지 않는 파도가 수면 아래 온도층을 섞는 몫을 넣은 계산이고, 다른 하나는 뺀 계산입니다. 그 식은 작은 탱크에서 잰 값으로 만들었고, 배의 탱크에서 잰 것은 없습니다. 식을 만들 때 쓰지 않은 실험에서 살살 흔들었더니 압력이 10.1 % 떨어졌는데, 계산은 빼면 1.4~2.9 %, 넣으면 2.1~4.3 %였습니다.',
+      en: 'One is the run with what waves that do not break mix into the warm layer, the other the run without. That law was made from what was measured in small tanks, and nothing was measured in a ship\'s. In an experiment that it was not made from, shaken gently, the pressure fell by 10.1 %, where the runs gave 1.4 to 2.9 % without the law and 2.1 to 4.3 % with it.',
     },
   }
 }

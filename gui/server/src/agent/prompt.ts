@@ -4,6 +4,7 @@
 // that role), and the run-notice user message.
 import type { BetaMessageParam, BetaTextBlockParam } from '@anthropic-ai/sdk/resources/beta/messages/messages'
 import type { GpuState, RunInfo, UserContext } from '@cfd/shared'
+import { runEndingWords } from '@cfd/shared'
 import { STATIC_SYSTEM } from '../prompts/system.js'
 
 export const CONTEXT_PREFIX = '[context]'
@@ -113,11 +114,12 @@ export function foldContextIntoUser(messages: BetaMessageParam[], text: string):
 /** The screen-facing text of the notice: no prefix, no words in the operator's mouth. */
 export function runNoticeText(run: RunInfo, locale: 'ko' | 'en'): string {
   const written = run.written.length ? run.written[run.written.length - 1] : null
+  const error = runEndingWords(run.error)?.[locale] ?? run.error
   if (locale === 'ko') {
     const status = { done: '완료', failed: '실패', killed: '중단', diverged: '발산', running: '실행 중', queued: '대기' }[run.status]
-    return `실행 ${run.id} (${run.binary}${run.casePath ? `, ${run.casePath}` : ''})이(가) ${run.iter}회 반복 후 ${status} 상태로 끝났습니다.${written ? ` 결과: ${written}.` : ''}${run.error ? ` 오류: ${run.error}` : ''} 결과를 짧게 요약하고 다음 단계를 제안해 주세요.`
+    return `실행 ${run.id} (${run.binary}${run.casePath ? `, ${run.casePath}` : ''})이(가) ${run.iter}회 반복 후 ${status} 상태로 끝났습니다.${written ? ` 결과: ${written}.` : ''}${error ? ` 오류: ${error}` : ''} 결과를 짧게 요약하고 다음 단계를 제안해 주세요.`
   }
-  return `run ${run.id} (${run.binary}${run.casePath ? `, ${run.casePath}` : ''}) ended with status ${run.status} after ${run.iter} iterations.${written ? ` Results: ${written}.` : ''}${run.error ? ` Error: ${run.error}` : ''} Summarise the outcome briefly and suggest the next step.`
+  return `run ${run.id} (${run.binary}${run.casePath ? `, ${run.casePath}` : ''}) ended with status ${run.status} after ${run.iter} iterations.${written ? ` Results: ${written}.` : ''}${error ? ` Error: ${error}` : ''} Summarise the outcome briefly and suggest the next step.`
 }
 
 /** What the model receives: the same notice as a marked user turn, so it knows the words are the system's, not the operator's. */

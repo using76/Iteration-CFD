@@ -566,13 +566,13 @@ export interface TankResonance {
   near: boolean
 }
 
-/** The own period that a move drives, s; with the plates where `own` has the program's. `null` with the reason: the move throws the liquid no way, a slice has none fore and aft, or there is no free surface. */
-export function tankMoveOwn(f: TankForm, move: TankMove, counted?: TankOwn | null): { own: number; direction: 'along' | 'across' } | { own: null; why: 'drive' | 'slice' | 'surface' } {
+/** The own period that a move drives, s; with the plates where `own` has the program's. `null` with the reason: the move throws the liquid no way, a slice has none fore and aft, there is no free surface, or the file sets the start and the form does not know the level. */
+export function tankMoveOwn(f: TankForm, move: TankMove, counted?: TankOwn | null): { own: number; direction: 'along' | 'across' } | { own: null; why: 'drive' | 'slice' | 'start' | 'surface' } {
   const direction = TANK_MOVE_DRIVES[move]
   if (!direction) return { own: null, why: 'drive' }
   if (direction === 'along' && f.flat) return { own: null, why: 'slice' }
   const own = tankOwnPeriods(f, counted)[direction]
-  return own === null ? { own, why: 'surface' } : { own, direction }
+  return own === null ? { own, why: f.startAsWritten ? 'start' : 'surface' } : { own, direction }
 }
 /** An own period as it is shown and written into a motion. */
 export const tankOwnRounded = (own: number): number => Number(own.toPrecision(3))
@@ -1283,7 +1283,7 @@ export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = [], counted
     const mixes = heat.mixing ? tankMixingBar(f) : null
     if (mixes === 'renewal') add('error', 'mixingRenewal', '"파도가 수면 아래를 섞음"은 부서지지 않는 수면의 식이라, 수면이 부서질 때 새 액체로 바뀌는 몫도 함께 넣어야 합니다. 둘 중 하나를 바꾸세요.', '"Waves mix the warm layer" is the law of a surface that does not break; new liquid where the surface breaks has to be counted beside it. Change one of the two.')
     else if (mixes === 'layer') add('error', 'mixingLayer', '"파도가 수면 아래를 섞음"은 수면 아래 얇은 온도층을 지난 시간으로 셈할 때만 됩니다.', '"Waves mix the warm layer" needs the thin warm layer under the surface counted by its age.')
-    else if (heat.mixing) add('info', 'mixing', '부서지지 않는 파도가 수면 아래 온도층을 섞는 몫을 넣습니다. 작은 탱크에서 잰 아홉 개의 값으로 만든 식이라 배의 탱크에서는 확인되지 않았습니다. 결과 화면에서 이 몫을 뺀 계산도 함께 돌려 범위로 보세요. 정확한 계산에는 이 식이 없어, 파도가 층을 섞은 계산의 검증은 액체의 움직임만 견주고 증발량은 견주지 않습니다.', 'What waves that do not break mix into the warm layer under the surface is counted. The law is from nine measurements in small tanks and has not been tested in a ship\'s. Compute it without that too, on the results page, and read the two as a range. The accurate solver has no such law: where waves did mix the layer, the check compares the motion of the liquid and leaves the evaporated mass out.')
+    else if (heat.mixing) add('info', 'mixing', '부서지지 않는 파도가 수면 아래 온도층을 섞는 몫을 넣습니다. 작은 탱크에서 잰 아홉 개의 값으로 만든 식이라 배의 탱크에서는 확인되지 않았고, 식을 만들 때 쓰지 않은 실험에서는 훨씬 모자랐습니다. 결과 화면에서 이 몫을 뺀 계산도 함께 돌려 두 값을 보세요. 두 값은 한계가 아니며, 실제 값은 둘보다 클 수 있습니다. 정확한 계산에는 이 식이 없어, 파도가 층을 섞은 계산의 검증은 액체의 움직임만 견주고 증발량은 견주지 않습니다.', 'What waves that do not break mix into the warm layer under the surface is counted. The law is from nine measurements in small tanks and has not been tested in a ship\'s; in an experiment it was not made from it fell far short. Compute it without that too, on the results page, and look at both values. The two are no bounds: the true value can be larger than both. The accurate solver has no such law: where waves did mix the layer, the check compares the motion of the liquid and leaves the evaporated mass out.')
     if (tankTooWarm(f)) add('error', 'tooWarm', `액체가 끓는점보다 ${short(heat.liquidT - heat.boilingT)} K 뜨거워 저절로 끓습니다. 이 계산은 벽에서 끓는 것만 풀고, 액체가 끓는점보다 ${short(heat.bulkSuperheat ?? BULK_SUPERHEAT)} K 넘게 뜨거우면 시작하지 않습니다. 처음 액체 온도를 낮추세요.`, `The liquid is ${short(heat.liquidT - heat.boilingT)} K above boiling and would boil by itself. Boiling is solved at the walls alone, and with liquid more than ${short(heat.bulkSuperheat ?? BULK_SUPERHEAT)} K above boiling the run does not start. Lower the temperature of the liquid at the start.`)
     if (f.wall.kind === 'unstated') add('warning', 'wall', '벽의 온도 조건이 파일에 없습니다. 빠른 계산은 단열로, 정확한 계산은 처음 온도로 고정한 벽으로 풀어 서로 다른 문제가 됩니다. 고쳐서 저장하면 단열로 적습니다.', 'The file states nothing for the walls. The fast program insulates them and the accurate one holds them at their first temperature: two different problems. Saving a change writes them as insulated.')
   }

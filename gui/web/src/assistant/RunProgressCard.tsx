@@ -1,3 +1,4 @@
+import { runEndingWords } from '@cfd/shared'
 import { formatDuration, useLocale, useNow, useT } from '../app/hooks'
 import { runName } from '../app/runName'
 import { formatResidual, leadingField } from '../chart/series'
@@ -36,9 +37,11 @@ export function RunProgressCard({ runId }: { runId: string }) {
         </span>
         <span className="counter">{counter}</span>
       </div>
-      <div className={`progress${live && pct === null ? ' indeterminate' : ''}`}>
-        <i style={{ width: `${pct ?? (live ? 30 : 100)}%`, background: run.status === 'failed' || run.status === 'diverged' ? 'var(--danger)' : run.status === 'killed' ? 'var(--warning)' : run.status === 'done' ? 'var(--success)' : undefined }} />
-      </div>
+      {live ? (
+        <div className={`progress${pct === null ? ' indeterminate' : ''}`}>
+          <i style={{ width: `${pct ?? 30}%` }} />
+        </div>
+      ) : null}
       <div className="run-card-meta">
         {residual ? (
           <span>
@@ -53,7 +56,7 @@ export function RunProgressCard({ runId }: { runId: string }) {
             {t('run.exitCode')}: <b>{run.exitCode}</b>
           </span>
         ) : null}
-        {run.error ? <span style={{ color: 'var(--danger)' }}>{run.error}</span> : null}
+        {run.error ? <span style={{ color: 'var(--danger)' }}>{runEndingWords(run.error)?.[locale] ?? run.error}</span> : null}
       </div>
       <div className="run-card-actions">
         {live ? (

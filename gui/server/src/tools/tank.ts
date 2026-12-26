@@ -12,7 +12,7 @@ import path from 'node:path'
 import {
   barOf, tankHitTime, tankSureTime, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankColumnPlaces, tankExtent, tankForceBalance, tankPeriods, tankPlaceHasHeight, tankPointOn, tankWallPlaces, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankBoilOffCaveat, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
   paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, withTankSea, WALL_U_START, withBoilingDefault, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankStill, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankHistory, type TankHitRule, type TankImpact, type TankWallPlace, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
-  NEAR_BREAKING, tankBegunComment, tankBegunFrom, tankGentleWords, tankGentlyShaken, tankMixed, tankMixingBar, tankMixingWithheld, tankMixingWords, TANK_MIXING_WITHHELD, withTankMixing, type TankWays, tankMade, tankNumerics, TANK_OLDER, type TankExampleId, TANK_EXAMPLE_IDS, TANK_EXAMPLE_IS, tankExample, TANK_MG, tankTakesMg, withTankPreconditioner, withTankPressure,
+  NEAR_BREAKING, tankBegunComment, tankBegunFrom, tankGentleWords, tankGentlyShaken, tankMixed, tankMixingBar, tankMixingWithheld, tankMixingWords, TANK_MIXING_WITHHELD, TANK_WAYS_NO_BOUNDS, withTankMixing, type TankWays, tankMade, tankNumerics, TANK_OLDER, type TankExampleId, TANK_EXAMPLE_IDS, TANK_EXAMPLE_IS, tankExample, TANK_MG, tankTakesMg, withTankPreconditioner, withTankPressure,
 } from '@cfd/shared'
 import { applyEdits, modify } from 'jsonc-parser'
 import { z } from 'zod'
@@ -344,7 +344,7 @@ const SetSchema = z.object({
   wallLayer: z.enum(['age', 'none']).nullable().describe('The thin layer beside the wall: age = by the time the fluid has been there (ofgpu-ultrafast alone), none = by the cells, too little heat on usual cells'),
   boiling: z.boolean().nullable().describe('Liquid boils at walls that are hot enough (ofgpu-ultrafast alone; needs the fluid by name and a wall that passes heat). null: switched on by itself when this call makes the wall hot enough for it, and the reply says so; else left as it is. The heat may be wrong by a factor of two or three: tell the user'),
   bulkSuperheat_K: n.describe('With boiling: the run does not start with liquid further above its boiling point than this; 0 = the usual 2'),
-  waveMixing: z.boolean().nullable().describe("Counts what waves that do not break mix into the warm layer under the surface (vof.phaseChange.mixing; ofgpu-ultrafast alone). The law is from small tanks and untested in a ship's: never switch it on unasked. To tell what it would change use tank_mixing, which computes the tank both ways and leaves the case alone"),
+  waveMixing: z.boolean().nullable().describe("Counts what waves that do not break mix into the warm layer under the surface (vof.phaseChange.mixing; ofgpu-ultrafast alone). The law is from small tanks, untested in a ship's, and gave far too little in the one gentle experiment it was not made from: never switch it on unasked. To tell what it would change use tank_mixing, which computes the tank both ways and leaves the case alone"),
   motion: z.array(z.object({ move: z.enum(['surge', 'sway', 'heave', 'roll', 'pitch', 'yaw']), amplitude: z.number().describe('To either side; m, or degrees for roll, pitch, yaw'), period_s: z.number(), phase_deg: z.number() })).nullable().describe('All the motion (replaces what is there); [] = the tank stands still'),
   sea: z
     .object({
@@ -570,7 +570,7 @@ function digest(r: TankResult, ways: TankWays | null = null): Record<string, unk
     program: r.kind === 'fast' ? 'ofgpu-ultrafast' : 'ofgpu-vof', source: r.source, state: r.state, reachedTime_s: r.reached, endTime_s: r.endTime, rows: r.history.total, caseChangedSince: r.stale, ...(r.made?.older ? { earlierProgram: EARLIER } : {}),
     centroid_m: { cx: span('cx'), cy: span('cy'), cz: span('cz') }, interfaceArea_m2: span('interfaceArea'),
     evaporatedMass_kg: range ? both(range.mass) : mass, meanEvaporation_kg_per_h: range ? both(range.perHour) : perHour,
-    ...(range ? { thisRunAlone: { evaporatedMass_kg: mass, meanEvaporation_kg_per_h: perHour, boilOff: own, hasWaveMixing: ways!.on, note: 'one end of the range: never give it without the range' } } : {}),
+    ...(range ? { thisRunAlone: { evaporatedMass_kg: mass, meanEvaporation_kg_per_h: perHour, boilOff: own, hasWaveMixing: ways!.on, note: 'one of the two runs: never give it without the other' } } : {}),
     ...(r.gentle ? { gasPressureCaution: tankGentleWords(r.mixing !== null).en } : {}),
     ...(bar ? {
       gasPressure_bar: Object.fromEntries(Object.entries(bar).map(([k, v]) => [k, barOf(v!)])), saturation_K: span('TSat'), gasTemperature_K: span('gasTemperature'), liquidTemperature_K: span('liquidTemperature'),
@@ -633,7 +633,7 @@ const stillWords = (q: TankStill) =>
     : { state: q.state, why: STILL_STATES[q.state as Exclude<TankStill['state'], 'there'>], ...(q.runId ? { runId: q.runId } : {}) }
 
 const WAYS_STATES: Record<Exclude<TankWays['state'], 'there'>, string> = {
-  missing: 'the figures of this run are one end of a range nobody has measured: with what waves that do not break mix into the warm layer or without, the evaporated mass of a ship\'s tank differed by 1.3 to 4.3 times in the tanks tried first, and by more in others. tank_mixing computes the other way, and then this has the range',
+  missing: 'the figures of this run are one of two that differ and no measurement tells apart: with what waves that do not break mix into the warm layer or without, the evaporated mass of a ship\'s tank differed by 1.3 to 4.3 times in the tanks tried first, and by more in others. tank_mixing computes the other way, and then this has both. The two are no bounds: the true value can be larger than both',
   old: 'the other run that is there is of another state of the case or by another build of the program: tank_mixing computes it again',
   running: 'the same tank the other way round is being computed: ask again when its run has ended',
   changed: STILL_STATES.changed,
@@ -641,24 +641,24 @@ const WAYS_STATES: Record<Exclude<TankWays['state'], 'there'>, string> = {
 }
 const waysWords = (q: TankWays) => {
   if (q.state !== 'there') return { state: q.state, why: WAYS_STATES[q.state], ...(q.runId ? { runId: q.runId } : {}) }
-  const { line, why, mass, perHour, perDay, same, of } = q.range!
+  const { line, noBounds, why, mass, perHour, perDay, same, of } = q.range!
   const digits = (v: [number, number] | null) => v && v.map((x) => Number(x.toPrecision(3)))
   return {
-    say: line, why: why.en, withinFivePercent: same, evaporatedMass_kg: digits(mass), meanEvaporation_kg_per_h: digits(perHour), [of === 'vented' ? 'ventedPercentADay' : 'evaporatedPercentADay']: digits(perDay),
-    thisRunHasWaveMixing: q.on, otherFrom: q.source, note: `${same ? 'the two agree: say that it does not matter here' : 'give every one of these as "from ... to ..." with why, and never one end alone'}; the boil-off caveat holds for both ends`,
+    say: line, sayWithIt: noBounds, why: why.en, withinFivePercent: same, evaporatedMass_kg: digits(mass), meanEvaporation_kg_per_h: digits(perHour), [of === 'vented' ? 'ventedPercentADay' : 'evaporatedPercentADay']: digits(perDay),
+    thisRunHasWaveMixing: q.on, otherFrom: q.source, note: `${same ? 'the two agree: say that this law does not matter here, never that the figure is therefore right' : 'give every one of these as "from ... to ..." with why, and never one end alone'}; put sayWithIt into the same answer; the boil-off caveat holds for both ends`,
   }
 }
 
 export const tankMixingTool: ToolDef<typeof ReadSchema> = {
   name: 'tank_mixing',
   description:
-    'For the evaporation of a moving tank as a range: runs the same tank with vof.phaseChange.mixing (what waves that do not break mix into the warm layer) the other way round, on if the case has it off and off if on (ofgpu-ultrafast, same cells, same time), in a folder of its own beside the case, which stays as it is. First run the tank itself; then call this, run_wait on the runId, and read withAndWithoutWaveMixing of tank_results. Offer it whenever a user asks how much evaporates; not needed where tank_results has the range already.',
+    'For the evaporation of a moving tank with and without this: runs the same tank with vof.phaseChange.mixing (what waves that do not break mix into the warm layer) the other way round, on if the case has it off and off if on (ofgpu-ultrafast, same cells, same time), in a folder of its own beside the case, which stays as it is. First run the tank itself; then call this, run_wait on the runId, and read withAndWithoutWaveMixing of tank_results. The two are no bounds: the true value can be larger than both, so say that with them. Offer it whenever a user asks how much evaporates; not needed where tank_results has the range already.',
   schema: ReadSchema,
   async run(input, ctx) {
     const r = await startTankTwin('mixing', { path: input.path, label: ctx.settings.locale === 'ko' ? '파도 섞임을 바꾼 탱크' : 'The tank with the wave mixing the other way' }, ctx)
     if (!r.ok) return r
     const { path: file, run } = r.data as { path: string; run: RunInfo }
-    return okResult({ path: file, runId: run.id, status: run.status }, { runId: run.id })
+    return okResult({ path: file, runId: run.id, status: run.status, sayWithTheRange: TANK_WAYS_NO_BOUNDS }, { runId: run.id })
   },
 }
 
@@ -678,7 +678,7 @@ export const tankStillTool: ToolDef<typeof ReadSchema> = {
 export const tankResultsTool: ToolDef<typeof ReadSchema> = {
   name: 'tank_results',
   description:
-    "What the runs of a sloshing tank gave: for the fast and the accurate program the path of the liquid's centre of mass, the surface area, the evaporated mass and its mean rate, in a closed tank the gas pressure, saturation, temperatures and the vented mass, the boil-off a day with its caveat, where walls pass heat that heat, their temperature and what of it came from outside, what boiled at them, how many times more it evaporated than the same tank standing still, its evaporation as a range with what waves mix into the warm layer and without (withAndWithoutWaveMixing; the mass, rate and boilOff of the fast run are then {from, to} too, and thisRunAlone is one end of them), the largest force and moment on the tank with their times and whether the forces add up, the pressure at the points of the case with the words that must go with a wave's hit, whether the run came to its end, whether the surface broke, whether an earlier version of the program made it (earlierProgram), and the program's own remarks; and the verdict and text of verify.md when the two were compared. Each number names its file. Explain with these numbers and pass on programSaid, state, caseChangedSince and the caution.",
+    "What the runs of a sloshing tank gave: for the fast and the accurate program the path of the liquid's centre of mass, the surface area, the evaporated mass and its mean rate, in a closed tank the gas pressure, saturation, temperatures and the vented mass, the boil-off a day with its caveat, where walls pass heat that heat, their temperature and what of it came from outside, what boiled at them, how many times more it evaporated than the same tank standing still, its evaporation with what waves mix into the warm layer and without (withAndWithoutWaveMixing; the mass, rate and boilOff of the fast run are then {from, to} too, and thisRunAlone is one of them; the two are no bounds), the largest force and moment on the tank with their times and whether the forces add up, the pressure at the points of the case with the words that must go with a wave's hit, whether the run came to its end, whether the surface broke, whether an earlier version of the program made it (earlierProgram), and the program's own remarks; and the verdict and text of verify.md when the two were compared. Each number names its file. Explain with these numbers and pass on programSaid, state, caseChangedSince and the caution.",
   schema: ReadSchema,
   async run(input, ctx) {
     const r = await tankResults(input.path, ctx)

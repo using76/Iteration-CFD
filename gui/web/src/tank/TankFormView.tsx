@@ -312,7 +312,7 @@ function ToOwn({ form, counted, move, i, t, onPress }: { form: TankForm; counted
       <button type="button" className="btn btn-sm" disabled={q.own === null || there} data-testid={`tank-to-own-${move}-${i}`} onClick={() => onPress(withTankOwnPeriod(form, move, i, counted))}>
         {q.own === null ? t('tank.toOwnNone') : t(there ? 'tank.toOwnThere' : 'tank.toOwn', { T: String(tankOwnRounded(q.own)) })}
       </button>
-      {q.own === null ? <small className="tank-hint" data-testid={`tank-to-own-why-${move}-${i}`}>{t(({ drive: 'tank.toOwnDrive', slice: 'tank.toOwnSlice', surface: 'tank.toOwnSurface' } as const)[q.why])}</small> : null}
+      {q.own === null ? <small className="tank-hint" data-testid={`tank-to-own-why-${move}-${i}`}>{t(({ drive: 'tank.toOwnDrive', slice: 'tank.toOwnSlice', start: 'tank.toOwnStart', surface: 'tank.toOwnSurface' } as const)[q.why])}</small> : null}
     </div>
   )
 }
