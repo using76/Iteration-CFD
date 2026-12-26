@@ -9971,6 +9971,10 @@ block whole. A solver that cannot be told what to write is not a product; a
 solver that can be told and does something else is worse than one that
 refuses.
 
+Three more keys of the block, `probes`, `forces` and `average`, are §166's. A
+block that holds those alone leaves the command line's `-output`,
+`-writeInterval` and checkpoints as they are.
+
 ### 44.1 What each sub-block names
 
 The three sub-blocks are three different *purposes*, not three copies of one
@@ -15534,9 +15538,10 @@ things stand between here and it, and none of them is a turbulence model:
    `linear` everywhere would be a central-difference LES with a RANS wall
    treatment, not the published DES.
 2. **There is no time-averaging seam.** Every number in the reference database
-   is a time average over a statistically stationary sample, and this crate has
+   is a time average over a statistically stationary sample, and this crate had
    no `fieldAverage` equivalent - S44's `output` block writes instantaneous
-   fields.
+   fields. (§166's `output.average` now forms the mean and the resolved
+   variance on the card; the three other points stand.)
 3. **The hill geometry is not a block.** `blockgen` builds graded axis-aligned
    blocks; the periodic-hill mesh is a body-fitted curvilinear grid.
 4. **A run long enough to produce a statistically stationary sample on that
@@ -73935,3 +73940,189 @@ At driver level (2026-12-22, f64), `cases/zpgPlateSST.jsonc` in `ofgpu-lowmach` 
 * A device pair for a key T-C4 (c) lists as not moved.
 * A refusal in the dictionary route of the four keys without a term (§165.4). It still reads them and says nothing; by
   §40.6 it owes one.
+
+## 166. Probes, forces on named walls, and time averages — `output.probes`, `output.forces`, `output.average` (T20-MON-01)
+
+Until this section a run wrote whole fields and nothing that costs less, and no code path averaged a field in time. The
+three keys below are part of the `output` block (§44), each off by default; a case without them runs the same kernels in
+the same order and writes the same bytes. The code is `src/monitor.rs` and `cuda/monitor.cu`, one module for every driver.
+
+### 166.1 The three blocks
+
+```jsonc
+"output": {
+  "probes":  [{ "name": "wake", "point": [2, 0, 0], "fields": ["U", "p", "T"], "interval": 1 }],
+  "forces":  [{ "name": "body", "patches": ["cylinder"], "about": [0, 0, 0], "pressure": "full", "interval": 1,
+                "reference": { "U": 1.0, "area": 0.1, "length": 0.1, "rho": 1.0,
+                               "drag": [1, 0, 0], "lift": [0, 1, 0] } }],
+  "average": { "from": 5.0, "fields": ["U", "p", "T"], "variance": true }
+}
+```
+
+`interval` counts steps (iterations in a steady run) and is 1 by default. `about` is the point the moment is taken about,
+the word of `vof.loads` in `ultrafast-mode/THEORY.md`; `centre` is read as the same key. A name is letters, digits and
+`_`, and is used once in its list. The programs that read a case as dictionaries only take the same three blocks from a
+file of their own, `-monitor FILE`, whose top level is `{ "probes": …, "forces": …, "average": … }`; a case block and the
+flag together are refused.
+
+| program | `probes` | `forces` | `average` |
+|---|---|---|---|
+| `ofgpu-lowmach`, `ofgpu-buoyant`, `ofgpu-vof`, `ofgpu-compressible` | yes | pressure and friction | transient runs; a steady run refuses it |
+| `ofgpu-sa`, `ofgpu-k-epsilon`, `ofgpu-k-omega` | yes | friction only: these solve no pressure | refused: the run is a sequence of iterations |
+| every other program | refused by name | refused by name | refused by name (§13.4) |
+
+On a mesh that moves (§105, §161) `probes` and `average` are refused by name: a fixed point changes its cell and a cell
+its place. `forces` is read there, about a point fixed in space. A gas case with a vent (§158) refuses the three keys:
+`vent.probes` writes a `probes.csv` of its own. An average is written, as zero, before `from`.
+
+### 166.2 A probe's value
+
+The probe at `x` reads the cell `P` whose centre is nearest, by the rule of §158.10 (world coordinates in f64, a tie to
+the lowest index). A point outside the box of the boundary-face centres is refused with the box, and so is a point that
+lies beyond a boundary face of `P` by more than `P`'s own centre lies inside it: such a point is in a body. The value is
+
+```
+phi(x) = phi_P + d . G,       d = x - x_P                                                     (166.1)
+G      = M^+ sum_j w_j r_j (phi_j - phi_P),   r_j = x_j - x_P,  w_j = 1/|r_j|^2                 (166.2)
+M      = sum_j w_j r_j r_j^T
+```
+
+over the cells `j` that share a face with `P` and the boundary faces of `P` that hold a value of their own (not `empty`,
+not one half of a coupled pair). `M^+` is the inverse on the span of the `r_j`: an eigenvalue below `1e-10` of the largest
+counts as a direction the mesh does not resolve, and the value does not vary along it. (166.1) with (166.2) is a fixed sum
+
+```
+phi(x) = phi_P + sum_j c_j (phi_j - phi_P),   c_j = w_j d . M^+ r_j                             (166.3)
+```
+
+whose `c_j` are formed once, in f64, when the run starts. A linear field is reproduced to rounding, and at a cell centre
+every `c_j` is zero and the value is the cell's to the bit. On a zero-gradient face the sum reads the cell's own value, so between
+the last centre and such a wall a probe's gradient, that of `p` in a column of gas among them, is damped. The sum is taken
+in f64 in both builds. In `ofgpu-vof` the fields that jump at the liquid surface (`alpha.*`, `p_rgh`, `rho`) take the cell's own value instead; `probes.csv` states
+for every field which of the two it is.
+
+### 166.3 The force and the moment
+
+Of one entry, over the faces `f` of its patches, `S_f` out of the fluid, `x_f` the face's centre, `P` its cell:
+
+```
+F_p = sum_f p_f S_f                                                                            (166.4)
+F_v = sum_f mu_f |S_f| delta_f [ (U_P - U_f) - ((U_P - U_f) . n_f) n_f ]                        (166.5)
+M_p = sum_f (x_f - a) x (p_f S_f),     M_v = sum_f (x_f - a) x dF_v,f                           (166.6)
+```
+
+`a` is `about`, `delta_f` the wall coefficient of the momentum matrix, and `mu_f` the wall face's viscosity that matrix
+diffuses with: the laminar one (a `viscosityModel`'s or a curve's own face value where there is one) plus the eddy
+viscosity's face value, which a wall function writes. This is the traction of §161.5 and §161.12 and the viscous form of
+§32.5.1. The force is that of the fluid on the wall. All sums are in f64 in both builds, in blocks of 256 threads folded in a
+fixed order; the number of blocks (one to 2048 faces, 64 at most) comes from the number of faces alone, so equal fields
+give equal bits on every card. A face of an open patch may be named; the momentum its flow carries is not in the sum. `empty`, `wedge`, cyclic, processor and mapped patches are refused by name.
+
+| program | `p_f` with `pressure: "full"` (the default) | the solver's own, `pressure: "solved"` | unit |
+|---|---|---|---|
+| `ofgpu-buoyant` | `p + g . x` | `p` | per density, m^4/s^2 |
+| `ofgpu-lowmach` | `rho_ref (p + g . x)` with buoyancy, `rho_f p` without | `rho_f p`, as in the report of §32.5.6 | N |
+| `ofgpu-vof` | `p_rgh + rho_f g . x` | `p_rgh` | N |
+| `ofgpu-compressible` | the gauge pressure `p` | the same | N |
+
+`x` in the table is measured from the origin of the case's coordinates; in `ofgpu-vof` from the mesh's own origin, from
+which `p_rgh` is defined (§20.5). `rho_ref` is the gas's density at `TRef`: at rest `p` obeys `grad p = (TRef/T - 1) g`
+(§9), so `rho_ref (p + g . x)` is the column's weight `rho g . x` whatever `T` is.
+
+A face where the solver's `p` has a zero gradient carries the cell's own `p`, half a cell from the wall, while at rest that
+`p` has the gradient `b`, the body force of the momentum equation. `"full"` therefore reads there, and on no other face,
+
+```
+p_f = p_P + b_P . (x_f - x_P)                                                                  (166.6a)
+```
+
+in place of the solver's `p` in the table, `b_P` from the cell's own value: `(TRef/T_P - 1) g` or `-beta (T_P - TRef) g` in
+`ofgpu-buoyant` and `ofgpu-lowmach` (with the `T_v` of a gas mixture where the momentum equation takes it), `rho_P g` in
+`ofgpu-compressible`. The face's pressure at rest is then of second order in the cell's height; without the term it was of
+first. The walls of a closed box carry the weight of its gas exactly where `b` is linear in the interpolated value, and to
+second order where it is `TRef/T`. `ofgpu-vof` needs no such term: with `p_rgh` and `rho` the cell's own,
+`p_rgh + rho_f g . x_f` is already `p_P + rho_P g . (x_f - x_P)`, and at rest the walls carry the exact sum of `rho V g`. What is
+left there is a floor or roof cell that the surface crosses: the cell's mean density stands for the layers below and above its
+centre, which is off by a quarter of `(rho_1 - rho_2) g dz` at most (`dz` the cell's height), when the surface is at the centre.
+`"solved"` has none of this and stays the solver's own face value.
+
+`ofgpu-vof` with a moving tank solves in the tank's frame (§20.14): forces, moments,
+`about` and probe points are then in the tank's axes, and `g` is the gravity the tank feels at that step; the header of
+the file says so. The weight of the tank and the inertia of its walls are not in the numbers.
+
+With `reference`, `q = rho U^2/2`, `Cd = F.e_d/(q A)`, `Cl = F.e_l/(q A)`, `Cm = M.(e_d x e_l)/(q A L)`, with `e_d`
+and `e_l` made unit vectors and `F`, `M` the totals. Where the force is per density `rho` is not read into `q`.
+
+### 166.4 The files
+
+`probes.csv` and `forces.csv` stand beside the fields' output. Lines that start with `#` say what each column is: the
+fields and how they are taken, the pressure, the unit, the frame, the point the moment is about. Then one line of names,
+then one row per sampled step. The columns of `forces.csv` are those of `ultrafast-mode`'s `loads.csv`, with the entry's
+name added: `Fx_<name> … Mz_<name>` is the whole force and moment, `frictionFx_<name> … frictionMz_<name>` the part of
+friction in it; the pressure's part is the difference. An entry or probe that is not sampled at a step leaves its columns
+empty. A run that starts from a checkpoint keeps the rows up to the checkpoint's time, drops the later ones and appends; a
+file whose header is another one is refused, not overwritten.
+
+### 166.5 What the card does and what the host reads
+
+Each sampled step launches one small kernel per probed field and one per force entry (and one that adds its blocks, from
+4096 faces); they write their f64 numbers into a row of a block on the card. When the block's 64 rows are full it is copied into pinned host memory without waiting, and
+written to the file when the next block is full, which is at least 64 steps later. The rest is written with a
+checkpoint and at the end. A step adds no transfer and no wait. (`ofgpu-vof`'s own row, §113.6, is read inside
+the step, before the turbulence model's correction, so it cannot carry a row taken after it.)
+
+### 166.6 Averages
+
+Of a field `x` with the weight `w_n` of step `n`, the part of the step that lies after `from`,
+
+```
+w_n = min(dt_n, max(0, t_n - from))                                                            (166.7)
+W_n = W_(n-1) + w_n,        a_n = w_n / W_n
+d_n = x_n - m_(n-1),        m_n = m_(n-1) + a_n d_n                                             (166.8)
+C_n = (1 - a_n) (C_(n-1) + a_n d_n d_n^T)                                                       (166.9)
+```
+
+which is the recurrence of West (1979) for a weighted mean and sum of squares, divided by the weight. `m_n` is
+`sum w x / W` and `C_n` is `sum w (x - m_n)(x - m_n)^T / W` exactly in exact arithmetic, and no large sum is ever formed.
+A `w_n` within `1e-9 dt_n` of 0 or of `dt_n` is taken as 0 or `dt_n`. The state is f64 in both builds, on cells and on
+boundary faces, and is updated on the card in every step after `from`. The written fields are `UMean`, `pMean`, … and
+with `variance` `pVar`, … (the resolved variance) and, for `U`, the six resolved stresses `UVar_xx`, `UVar_yy`, `UVar_zz`,
+`UVar_xy`, `UVar_xz`, `UVar_yz` — of the resolved motion only; a turbulence model's own part is not in them.
+
+A checkpoint carries `m`, `C` and `W` as f64, so a run cut in two at a step equals the whole one to the bit wherever the
+fields themselves do. A checkpoint without them, or with another `from` or other fields, starts the average anew and says
+so. West, D. H. D. (1979), *Updating mean and variance estimates: an improved method*, Comm. ACM 22(9), 532–535.
+
+### 166.7 Gates, as measured
+
+`tests/monitor.rs` holds the module to the host's own numbers; `tests/monitor_drivers.rs` runs the programs (`--ignored`).
+
+| gate | limit | f64 | single |
+|---|---|---|---|
+| probe, a linear field on a graded mesh, worst error | rounding: 8.9e-15; 4.8e-6 | 3.6e-15 | 3.9e-7 |
+| probe at a cell centre | the cell's bits | equal | equal |
+| (166.4)-(166.6) against the host's sum, 348 and 21,840 faces | 1e-13 | 1.7e-16, 2.0e-15 | 3.4e-16, 1.7e-15 |
+| averages against the host's f64 sums, 200 steps: mean, variance | 1e-13, 1e-9 | 1.2e-15, 4.1e-11 | 1.3e-15, 2.1e-14 |
+| a cut run against the whole, state and `probes.csv` | the same bits | equal | equal |
+| laminar channel, both plates against `Dp` times the section (`ofgpu-lowmach`) | 1e-6; 1e-4 | 1.0e-10 | 2.3e-6 |
+| tank at rest, wall force and moment, floor (`ofgpu-vof`) | 1e-5; 1e-4 | 3.9e-8, 7.7e-6, 3.0e-8 | 1.7e-4, 2.1e-4, 1.2e-4 **missed** |
+| gas at rest in a closed box, all walls: weight, sideways force, moment | 1e-6; 1e-4 | 6.8e-13 `ofgpu-lowmach`, 1.5e-11 `ofgpu-compressible`, 1.7e-7 `ofgpu-buoyant` | 4.4e-8, 3.1e-4 **missed**, 9.9e-8 |
+| sloshing tank cut at a checkpoint: rows and 12 field files | the same bytes | equal | equal |
+| its averages in the files (six digits) against the rows | 5e-6 | 3.5e-6 | 2.5e-6 |
+| cylinder, Re 100: mean Cd | 1.32 to 1.36 | 1.345 | not run |
+| cylinder, Re 100: Strouhal number | 0.164 to 0.167 | 0.1635 **missed** | not run |
+
+At rest the wall carries `rho g h^2/2` at `h/3` for the water alone, 1226.25 N; `p_rgh` is zero at the open top, so the
+air's own column takes 3.3 N off, and the gate counts it. The single build's row is the rounding of one step's pressure:
+it changes from step to step by as much as it misses. The gas boxes are 4 by 4 by 8 cells at a uniform 440 K, and for
+`ofgpu-buoyant` also in the linear form with 5 K more a level; there, in the ratio form, the walls are 5.4e-5 off the weight,
+the scheme's second order. `ofgpu-compressible` under `single` rounds a gauge pressure of 15 Pa on one of 1e5. The cylinder is an O-grid of 128 by 96 cells to 50 diameters, second
+order in time, a step of 0.05 D/U, over the last 40 D/U (6 periods); the amplitude of the lift is 0.364. The published
+numbers are those of Williamson (1989), J. Fluid Mech. 206, 579-627, and Park, Kwon and Choi (1998), KSME Int. J. 12,
+1200-1205, as commonly quoted; neither paper was opened for this section.
+
+Cost, at 1.06 million cells in f64 on an RTX 5070 Ti that other programs held at 98 %: ten probes of `U` and `p` with one
+force entry over all 62,424 wall faces take 0.75 ms a step (0.75 to 0.91 in three runs), the averages of `U` and `p` with
+variance 1.6 ms at best and 3.3 to 4.0 in those three. A step of `ofgpu-vof` at that size took 347 ms on the same crowded card: 0.2 %
+and 1 %. On a free card the step is shorter and so are these; that share was not measured. A force entry costs what its faces do,
+a probe a launch.

@@ -161,6 +161,7 @@ use ofgpu::io::polymesh::{build_host_mesh, read_poly_mesh};
 use ofgpu::io::case_rad::DriverEnclosure;
 use ofgpu::models::{build_coupled, select_turbulence_model, CoupledTurbulence, RasModel, ThermalCtx};
 use ofgpu::momentum::{BuoyancyCoeffs, BuoyancyForm, MomentumControls};
+use ofgpu::monitor::{HalfColumn, Monitor, PressureForm, Program, Traction, View};
 use ofgpu::potential_flow::{
     mean_inflow_speed, solve_potential_flow, PotentialFlowResult, PotentialFlowSpec,
 };
@@ -265,6 +266,8 @@ struct Options {
     /// `-restartFrom FILE` - load state from a checkpoint, skipping the
     /// potential-flow / interpolated-flux starting-phi fallback.
     restart_from: Option<PathBuf>,
+    /// `-monitor FILE` - SPEC-LIT §166.1's three blocks.
+    monitor: Option<PathBuf>,
 }
 
 fn usage() {
@@ -276,7 +279,7 @@ fn usage() {
          [-backend auto|pbicgstab|fft|amgx|gamg] [-probe]\n       \
          [-noPotential] [-inletPatch NAME] [-outletPatch NAME]\n       \
          [-output LIST] [-restartWrite N] [-restartFrom FILE]
-                [-permissive]"
+                [-monitor FILE] [-permissive]"
     );
 }
 
@@ -322,6 +325,7 @@ fn parse(args: &[String]) -> Result<Options> {
         output: vec![OutputFormat::Foam],
         restart_write: None,
         restart_from: None,
+        monitor: None,
     };
 
     let mut i = 2;
@@ -357,6 +361,7 @@ fn parse(args: &[String]) -> Result<Options> {
                 o.restart_write = Some(n as u64);
             }
             "-restartFrom" => o.restart_from = Some(PathBuf::from(next_arg(args, &mut i)?)),
+            "-monitor" => o.monitor = Some(PathBuf::from(next_arg(args, &mut i)?)),
             other => {
                 usage();
                 return Err(Error::Config(format!("unknown option {other}")));
@@ -1164,6 +1169,7 @@ impl FieldWriter<'_> {
         turb: &dyn CoupledTurbulence,
         heat: &ScalarTransport<'_>,
         hm: &HostMesh,
+        monitor: Option<&Monitor>,
     ) -> Result<PathBuf> {
         let out_dir = self.case_dir.join(name);
 
@@ -1226,6 +1232,9 @@ impl FieldWriter<'_> {
             vis_fields.push(ofgpu::io::OutputField::scalar(fname, &out.internal));
         }
         vis_fields.push(ofgpu::io::OutputField::scalar("T", &out_t.internal));
+        // SPEC-LIT §166.6: the averages, beside the fields.
+        let averages = ofgpu::monitor::averages_of(monitor, gpu, hm)?;
+        averages.push(&mut foam_fields, &mut vis_fields);
         let ctx = ofgpu::io::WriteCtx {
             time,
             step,
@@ -1270,6 +1279,7 @@ fn write_restart_checkpoint(
     turb: &dyn CoupledTurbulence,
     heat: &ScalarTransport<'_>,
     hm: &HostMesh,
+    monitor: Option<&mut Monitor>,
 ) -> Result<()> {
     let u_i = gpu.download(&s.u().f)?;
     let u_b = gpu.download(&s.u().bf)?;
@@ -1295,6 +1305,9 @@ fn write_restart_checkpoint(
     }
     data.fields.push(restart_scalar("T", &t_i, &t_b));
     data.fields.push(restart_surface("phi", &phi_i, &phi_b));
+    if let Some(m) = monitor {
+        data.fields.extend(m.restart_fields(gpu, hm)?);
+    }
 
     let path = case_dir.join("restart.mcr");
     restart::write_restart(&path, &data)?;
@@ -1707,6 +1720,36 @@ struct Fields<'a, 'm> {
     /// SPEC-LIT 137.9: the enclosure, exchanged once per pass. `None` on
     /// every case that names no enclosure.
     encl: Option<&'a mut BuoyantEnclosure<'m>>,
+    /// SPEC-LIT §166, with its mesh and the buoyancy its `p + g . x` takes.
+    monitor: Option<(&'a mut Monitor, &'a GpuMesh, BuoyancyCoeffs)>,
+}
+
+/// The state the monitor reads after a step (SPEC-LIT §166.3's table): the
+/// solver's `p` is `p/rho_ref - g . x`, and nothing here knows a density.
+fn monitor_view<'a>(
+    s: &'a Simple<'_>,
+    turb: &'a dyn CoupledTurbulence,
+    heat: &'a ScalarTransport<'_>,
+    b: &BuoyancyCoeffs,
+    hm: &HostMesh,
+) -> View<'a> {
+    let mut scalars = vec![("p", s.p()), ("T", heat.field())];
+    scalars.extend(turb.output_fields());
+    View {
+        u: s.u(),
+        scalars,
+        traction: Traction {
+            p: Some(&s.p().bf),
+            full: PressureForm::with_column(ofgpu::types::to_dvec3(b.g), hm, 1.0),
+            solved: PressureForm::plain(),
+            column: HalfColumn::of_buoyancy(b, heat.field(), s.p()),
+            rho: None,
+            mu: Some(s.momentum().boundary_laminar_viscosity()),
+            mu0: 0.0,
+            kinematic: true,
+            nut: Some(&turb.nut().bf),
+        },
+    }
 }
 
 /// The one loop. `Schedule::transient` decides whether a unit of work is a
@@ -1723,7 +1766,7 @@ fn run_loop(
     up: Vec3,
     t_ref: Scalar,
 ) -> Result<RunReport> {
-    let Fields { s, turb, heat, backend, thermal, diss_name, mut encl } = f;
+    let Fields { s, turb, heat, backend, thermal, diss_name, mut encl, mut monitor } = f;
 
     // Without -graph nothing is ever captured, so "warm-up" is the whole run.
     let warmup = if sched.graph {
@@ -1825,6 +1868,9 @@ fn run_loop(
 
         let t = sched.t0 + step as f64 * sched.dt;
         let last = step == sched.n_steps;
+        if let Some((m, mesh, b)) = monitor.as_mut() {
+            m.step(gpu, mesh, t, sched.dt, &monitor_view(s, turb, heat, b, hm))?;
+        }
 
         // A steady run also stops when it stops moving, and it has to test for
         // that on the check interval rather than only at a write.
@@ -1903,7 +1949,7 @@ fn run_loop(
             } else {
                 format_time_name(t as Scalar)
             };
-            let dir = writer.write(gpu, &name, step as usize, t as Scalar, s, &*turb, heat, hm)?;
+            let dir = writer.write(gpu, &name, step as usize, t as Scalar, s, &*turb, heat, hm, monitor.as_ref().map(|(m, ..)| &**m))?;
             writes += 1;
             println!("    written to {}", dir.display());
         }
@@ -1919,6 +1965,7 @@ fn run_loop(
                     &*turb,
                     heat,
                     hm,
+                    monitor.as_mut().map(|(m, ..)| &mut **m),
                 )?;
             }
         }
@@ -1938,6 +1985,9 @@ fn run_loop(
         }
     }
 
+    if let Some((m, ..)) = monitor.as_mut() {
+        m.flush()?;
+    }
     gpu.sync()?;
     let elapsed = t_loop.elapsed().as_secs_f64();
 
@@ -3045,6 +3095,27 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
         ofgpu::field_ops::advance_time_levels(&gpu, &fk, s.p_mut())?;
     }
 
+    let spec = ofgpu::monitor::spec_from(None, o.monitor.as_deref())?;
+    let program = Program {
+        name: "ofgpu-buoyant",
+        steady: !transient,
+        moving_mesh: false,
+        frame: "the case's axes, fixed",
+        per_density: true,
+        full: "p + g.x, p the solver's own and x from the case's origin, with the column from the cell to a zero-gradient face, per density",
+        solved: "p, the solver's own: the pressure over the reference density less g.x",
+        cell_only: Vec::new(),
+        out: o.do_write.then(|| o.case_dir.clone()),
+    };
+    let mut monitor = Monitor::new(
+        &gpu,
+        &hm,
+        spec.as_ref(),
+        &program,
+        &monitor_view(&s, &*turb, &heat, &buoy, &hm),
+        restart_data.as_ref(),
+    )?;
+
     let rep = run_loop(
         &gpu,
         Fields {
@@ -3055,6 +3126,7 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
             thermal: thermal_cfg,
             diss_name: diss_name.unwrap_or("epsilon"),
             encl: encl.as_mut(),
+            monitor: monitor.as_mut().map(|m| (m, &mesh, buoy)),
         },
         &hm,
         &sched,

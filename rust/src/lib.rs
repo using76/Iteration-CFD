@@ -73,6 +73,7 @@ pub mod les;
 pub mod marangoni;
 pub mod mesh;
 pub mod momentum;
+pub mod monitor;
 pub mod models;
 pub mod parcels;
 pub mod potential_flow;

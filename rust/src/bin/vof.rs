@@ -132,6 +132,7 @@ use ofgpu::io::dict::FoamDict;
 use ofgpu::io::fields::{read_scalar_field, read_vector_field, RawScalarField};
 use ofgpu::io::polymesh::{build_host_mesh, read_poly_mesh};
 use ofgpu::models::{build_coupled, CoupledTurbulence};
+use ofgpu::monitor::{Monitor, PressureForm, Program, Traction, View};
 use ofgpu::restart::{self, FieldKind, RestartData, RestartField};
 use ofgpu::tank_motion::{Pose, TankMotion, TankMotionSpec};
 use ofgpu::timescheme::DdtScheme;
@@ -182,6 +183,8 @@ struct Options {
     force_split_double: bool,
     /// `-tankHistory` - the history file without a motion too.
     tank_history: bool,
+    /// `-monitor FILE` - SPEC-LIT §166.1's three blocks.
+    monitor: Option<PathBuf>,
 }
 
 fn usage() {
@@ -190,7 +193,7 @@ fn usage() {
          [-maxDeltaT dt]\n       \
          [-writeInterval W] [-noWrite] [-surge] [-a A] [-output LIST]\n       \
          [-restartWrite N] [-restartFrom FILE] [-reportEvery N]\n       \
-         [-forceSplitDouble] [-tankHistory]\n\
+         [-forceSplitDouble] [-tankHistory] [-monitor FILE]\n\
          -forceSplitDouble: single build only - evaluate the VOF face pressure/gravity \
          force split in double precision, to cut the ~1e-5 m/s spurious velocity f32 \
          round-off leaves at a water/air density jump; a little slower. Off by default; \
@@ -199,6 +202,8 @@ fn usage() {
          per step); a case with a tank motion writes it without the flag (SPEC-LIT 20.14).\n\
          -restartWrite, -restartFrom: restart.mcr every N steps, and a run that goes on from one \
          bit for bit, with the models it was written with (SPEC-LIT 20.6); not with ddt backward.\n\
+         -monitor: a file with the blocks probes, forces and average of a case's output block, for a case \
+         written as dictionaries (SPEC-LIT 166.1).\n\
          {}",
         ofgpu::io::contract::PERMISSIVE_USAGE
     );
@@ -240,6 +245,7 @@ fn parse(args: &[String]) -> Result<Options> {
         report_every: 20,
         force_split_double: false,
         tank_history: false,
+        monitor: None,
     };
 
     let mut i = 2;
@@ -258,6 +264,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "-surge" => o.surge = true,
             "-forceSplitDouble" => o.force_split_double = true,
             "-tankHistory" => o.tank_history = true,
+            "-monitor" => o.monitor = Some(PathBuf::from(next_arg(args, &mut i)?)),
             "-a" => o.column_width = parse_number("-a", &next_arg(args, &mut i)?)?,
             "-output" => o.output = parse_output_formats(&next_arg(args, &mut i)?)?,
             "-restartWrite" => {
@@ -1257,6 +1264,36 @@ fn run(o: &Options) -> Result<()> {
         None
     };
 
+    // SPEC-LIT §166: the numbers are in the axes the case is written in, which
+    // a motion carries with the tank (§20.14).
+    let mut monitor = {
+        let spec = ofgpu::monitor::spec_from(
+            match &source {
+                CaseSource::Json { lowered, .. } => lowered.output.as_ref(),
+                CaseSource::Dictionary => None,
+            },
+            o.monitor.as_deref(),
+        )?;
+        let program = Program {
+            name: "ofgpu-vof",
+            steady: false,
+            moving_mesh: false,
+            frame: if motion.is_some() {
+                "the tank's axes, which move with it (SPEC-LIT 20.14)"
+            } else {
+                "the case's axes, fixed"
+            },
+            per_density: false,
+            full: "p_rgh + rho g_eff.x, g_eff of the step's end and x from the origin p_rgh has, N/m^2",
+            solved: "p_rgh, N/m^2",
+            cell_only: vec![alpha_name.clone(), "p_rgh".to_string(), "rho".to_string()],
+            out: o.do_write.then(|| out.to_path_buf()),
+        };
+        let model = turb.as_ref().map(|(model, _)| &**model);
+        let view = monitor_view(&vof, model, &alpha_name);
+        Monitor::new(&gpu, &hm, spec.as_ref(), &program, &view, restart_data.as_ref())?
+    };
+
     let clock = Instant::now();
 
     while t < end_time - 1e-12 * end_time.max(1.0) {
@@ -1317,6 +1354,10 @@ fn run(o: &Options) -> Result<()> {
         step += 1;
         if let Some(h) = history.as_mut() {
             h.row(&gpu, &mut vof, motion.as_ref(), t)?;
+        }
+        if let Some(mon) = monitor.as_mut() {
+            let model = turb.as_ref().map(|(model, _)| &**model);
+            mon.step(&gpu, &m, f64::from(t), f64::from(dt), &monitor_view(&vof, model, &alpha_name))?;
         }
 
         if let Some(f) = &floor {
@@ -1386,6 +1427,7 @@ fn run(o: &Options) -> Result<()> {
                 &mut raw_alpha, &mut raw_u, &mut raw_p,
                 turb.as_mut().map(|(t, raws)| (&**t, raws)),
                 raw_t.as_mut(),
+                monitor.as_ref(),
             )?;
             next_write += write_interval;
         }
@@ -1397,12 +1439,15 @@ fn run(o: &Options) -> Result<()> {
                     start: [liquid0, t_first],
                     next_dt: (max_co > 0.0).then_some(dt),
                 };
-                write_restart_checkpoint(&gpu, &vof, &hm, out, mesh_hash, t, &alpha_name, &more)?;
+                write_restart_checkpoint(&gpu, &vof, &hm, out, mesh_hash, t, &alpha_name, &more, monitor.as_mut())?;
             }
         }
 
     }
 
+    if let Some(mon) = monitor.as_mut() {
+        mon.flush()?;
+    }
     let elapsed = clock.elapsed().as_secs_f64();
     let v1 = vof.phase_volume(&gpu)?;
     let (lo, hi) = vof.alpha_bounds(&gpu)?;
@@ -1466,10 +1511,36 @@ fn run(o: &Options) -> Result<()> {
             &mut raw_alpha, &mut raw_u, &mut raw_p,
             turb.as_mut().map(|(t, raws)| (&**t, raws)),
             raw_t.as_mut(),
+            monitor.as_ref(),
         )?;
     }
 
     Ok(())
+}
+
+/// The state SPEC-LIT §166's monitor reads after a step (§166.3's table).
+fn monitor_view<'a>(vof: &'a Vof<'_>, model: Option<&'a dyn CoupledTurbulence>, alpha_name: &'a str) -> View<'a> {
+    let mut scalars = vec![(alpha_name, vof.alpha()), ("p_rgh", vof.p_rgh()), ("rho", vof.rho())];
+    scalars.extend(vof.temperature().map(|t| ("T", t)));
+    if let Some(model) = model {
+        scalars.extend(model.output_fields());
+    }
+    View {
+        u: vof.u(),
+        scalars,
+        traction: Traction {
+            p: Some(&vof.p_rgh().bf),
+            full: PressureForm { q: to_dvec3(vof.gravity()), ..PressureForm::plain() },
+            solved: PressureForm::plain(),
+            // `p_rgh + rho_P g . x_f` is the cell's pressure and its half column.
+            column: None,
+            rho: Some(&vof.rho().bf),
+            mu: Some(&vof.mu().bf),
+            mu0: 0.0,
+            kinematic: false,
+            nut: model.map(|m| &m.nut().bf),
+        },
+    }
 }
 
 /// `<out>/tankHistory.csv` (SPEC-LIT 20.14): one row per step, the first the
@@ -1707,6 +1778,7 @@ fn write_restart_checkpoint(
     t: Scalar,
     alpha_name: &str,
     more: &Carried<'_>,
+    monitor: Option<&mut Monitor>,
 ) -> Result<()> {
     let alpha_i = gpu.download(&vof.alpha().f)?;
     let alpha_b = gpu.download(&vof.alpha().bf)?;
@@ -1773,6 +1845,9 @@ fn write_restart_checkpoint(
     if let Some(dt) = more.next_dt {
         data.fields.push(restart_numbers("deltaT".to_string(), &[f64::from(dt)], hm));
     }
+    if let Some(mon) = monitor {
+        data.fields.extend(mon.restart_fields(gpu, hm)?);
+    }
 
     let path = case.join("restart.mcr");
     restart::write_restart(&path, &data)?;
@@ -1805,6 +1880,8 @@ fn write_time(
     // SPEC-LIT 20.7: `T`'s `0/` template, written after every field above;
     // `None` without the energy equation.
     raw_t: Option<&mut RawScalarField>,
+    // SPEC-LIT §166.6: the averages, written last.
+    monitor: Option<&Monitor>,
 ) -> Result<()> {
     let name = format_time_name(t);
 
@@ -1858,6 +1935,8 @@ fn write_time(
         foam_fields.push(ofgpu::io::FoamField::scalar("T", raw));
         vis_fields.push(ofgpu::io::OutputField::scalar("T", &raw.internal));
     }
+    let averages = ofgpu::monitor::averages_of(monitor, gpu, hm)?;
+    averages.push(&mut foam_fields, &mut vis_fields);
     let ctx = ofgpu::io::WriteCtx {
         time: t,
         step: 0,

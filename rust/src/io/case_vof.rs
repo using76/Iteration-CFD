@@ -714,7 +714,9 @@ impl Equations {
 /// The blocks other drivers run, and `output`. `motion` is the drivers'
 /// shared refusal (`common::refuse_motion_block`).
 fn refuse_blocks(json: &JsonCase) -> Result<()> {
-    if json.output.is_some() {
+    // SPEC-LIT 166.1: probes, forces and average are read; what writes whole
+    // fields and checkpoints is the command line's.
+    if json.output.as_ref().is_some_and(|o| o.writes_fields()) {
         return Err(config(
             "output",
             "ofgpu-vof writes through its command line; use -output, -writeInterval and -restartWrite",

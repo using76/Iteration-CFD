@@ -1771,6 +1771,55 @@
         "format"
       ]
     },
+    "JsonForceReference": {
+      "description": "What `Cd`, `Cl` and `Cm` are made with - SPEC-LIT S166.3.",
+      "type": "object",
+      "properties": {
+        "U": {
+          "description": "m/s",
+          "type": "number",
+          "format": "double"
+        },
+        "area": {
+          "description": "m^2",
+          "type": "number",
+          "format": "double"
+        },
+        "drag": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "length": {
+          "description": "m",
+          "type": "number",
+          "format": "double"
+        },
+        "lift": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "rho": {
+          "description": "kg/m^3; not read where the force is per density.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "U",
+        "area",
+        "length",
+        "rho",
+        "drag",
+        "lift"
+      ]
+    },
     "JsonGrading": {
       "description": "[`JsonMesh::grading`]'s three optional per-axis entries. A missing axis is\nuniform; a present one is validated and lowered by\n[`apply_axis_grading`].",
       "type": "object",
@@ -1966,9 +2015,19 @@
       "additionalProperties": false
     },
     "JsonOutput": {
-      "description": "What this run writes: three sub-blocks, three purposes - SPEC-LIT S44.\n\nThis block was a S13.4 refusal in its entirety until S44, and the reason\nis worth keeping: three of its knobs (`visualisation.fields`,\n`visualisation.precision`, `restart.keep`) had no implementation anywhere\nin the crate, so honouring `format` and `interval` because they happened\nto exist and dropping the other three in silence would have manufactured\nS13.4.1's own defect inside its fix. S44 builds all three\n([`crate::io::output_plan::FieldSelection`],\n[`crate::io::nvdb::Precision`] on both volume writers, and\n[`crate::restart::Checkpoints`]) and then honours the block whole.\n\nResolution, and every S13.4 refusal, is\n[`crate::io::output_plan::OutputPlan::from_json`]. A case that carries\nthis block must NOT also name `-output`/`-writeInterval`/`-restartWrite`\non the command line: those are the same settings said twice, and naming\nboth is an error rather than a silent winner (S44.6).",
+      "description": "What this run writes: three sub-blocks, three purposes - SPEC-LIT S44 -\nand the three keys of S166, off unless named.\n\nThis block was a S13.4 refusal in its entirety until S44, and the reason\nis worth keeping: three of its knobs (`visualisation.fields`,\n`visualisation.precision`, `restart.keep`) had no implementation anywhere\nin the crate, so honouring `format` and `interval` because they happened\nto exist and dropping the other three in silence would have manufactured\nS13.4.1's own defect inside its fix. S44 builds all three\n([`crate::io::output_plan::FieldSelection`],\n[`crate::io::nvdb::Precision`] on both volume writers, and\n[`crate::restart::Checkpoints`]) and then honours the block whole.\n\nResolution, and every S13.4 refusal, is\n[`crate::io::output_plan::OutputPlan::from_json`]. A case that carries\nthis block must NOT also name `-output`/`-writeInterval`/`-restartWrite`\non the command line: those are the same settings said twice, and naming\nboth is an error rather than a silent winner (S44.6).",
       "type": "object",
       "properties": {
+        "average": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonOutputAverage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "exact": {
           "anyOf": [
             {
@@ -1978,6 +2037,24 @@
               "type": "null"
             }
           ]
+        },
+        "forces": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/JsonOutputForce"
+          }
+        },
+        "probes": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/JsonOutputProbe"
+          }
         },
         "restart": {
           "anyOf": [
@@ -2001,6 +2078,129 @@
         }
       },
       "additionalProperties": false
+    },
+    "JsonOutputAverage": {
+      "description": "The mean in time, and the resolved variance - SPEC-LIT S166.6.",
+      "type": "object",
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "from": {
+          "description": "The time the average starts, s; absent is 0.",
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "variance": {
+          "description": "Also the variance of each field, and of `U` its six resolved stresses.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "fields"
+      ]
+    },
+    "JsonOutputForce": {
+      "description": "The force and moment of the fluid on named patches - SPEC-LIT S166.3.",
+      "type": "object",
+      "properties": {
+        "about": {
+          "description": "The point the moment is taken about, `[x, y, z]`, m; `centre` is read\nas the same key.",
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "interval": {
+          "description": "Steps between rows; absent is 1.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "description": "Letters, digits and `_`; it names the columns of `forces.csv`.",
+          "type": "string"
+        },
+        "patches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "pressure": {
+          "description": "`full` (default) or `solved`: the whole pressure, or the solver's own\nvariable without its hydrostatic part.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reference": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonForceReference"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "patches",
+        "about"
+      ]
+    },
+    "JsonOutputProbe": {
+      "description": "One point whose fields are written every step - SPEC-LIT S166.2.",
+      "type": "object",
+      "properties": {
+        "fields": {
+          "description": "Names of fields the run solves, `U` among them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "interval": {
+          "description": "Steps between rows; absent is 1.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "description": "Letters, digits and `_`; it names the columns of `probes.csv`.",
+          "type": "string"
+        },
+        "point": {
+          "description": "`[x, y, z]`, m, in the case's coordinates.",
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "point",
+        "fields"
+      ]
     },
     "JsonRestart": {
       "description": "This solver's own state, to resume from - SPEC-LIT S44.1/S44.5.",

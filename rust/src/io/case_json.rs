@@ -1559,7 +1559,88 @@ pub struct JsonRestart {
     pub precision: Option<String>,
 }
 
-/// What this run writes: three sub-blocks, three purposes - SPEC-LIT S44.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+/// One point whose fields are written every step - SPEC-LIT S166.2.
+pub struct JsonOutputProbe {
+    /// Letters, digits and `_`; it names the columns of `probes.csv`.
+    pub name: String,
+    /// `[x, y, z]`, m, in the case's coordinates.
+    pub point: Vec<f64>,
+    /// Names of fields the run solves, `U` among them.
+    pub fields: Vec<String>,
+    /// Steps between rows; absent is 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+/// The force and moment of the fluid on named patches - SPEC-LIT S166.3.
+pub struct JsonOutputForce {
+    /// Letters, digits and `_`; it names the columns of `forces.csv`.
+    pub name: String,
+    pub patches: Vec<String>,
+    /// The point the moment is taken about, `[x, y, z]`, m; `centre` is read
+    /// as the same key.
+    #[serde(alias = "centre")]
+    pub about: Vec<f64>,
+    /// `full` (default) or `solved`: the whole pressure, or the solver's own
+    /// variable without its hydrostatic part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<String>,
+    /// Steps between rows; absent is 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<JsonForceReference>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+/// What `Cd`, `Cl` and `Cm` are made with - SPEC-LIT S166.3.
+pub struct JsonForceReference {
+    /// m/s
+    #[serde(rename = "U")]
+    pub u: f64,
+    /// m^2
+    pub area: f64,
+    /// m
+    pub length: f64,
+    /// kg/m^3; not read where the force is per density.
+    pub rho: f64,
+    pub drag: Vec<f64>,
+    pub lift: Vec<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+/// The mean in time, and the resolved variance - SPEC-LIT S166.6.
+pub struct JsonOutputAverage {
+    /// The time the average starts, s; absent is 0.
+    #[serde(default)]
+    pub from: f64,
+    pub fields: Vec<String>,
+    /// Also the variance of each field, and of `U` its six resolved stresses.
+    #[serde(default)]
+    pub variance: bool,
+}
+
+/// What `-monitor FILE` holds: the three keys of SPEC-LIT S166.1, for a case
+/// that is written as dictionaries.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JsonMonitor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes: Option<Vec<JsonOutputProbe>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forces: Option<Vec<JsonOutputForce>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average: Option<JsonOutputAverage>,
+}
+
+/// What this run writes: three sub-blocks, three purposes - SPEC-LIT S44 -
+/// and the three keys of S166, off unless named.
 ///
 /// This block was a S13.4 refusal in its entirety until S44, and the reason
 /// is worth keeping: three of its knobs (`visualisation.fields`,
@@ -1576,7 +1657,7 @@ pub struct JsonRestart {
 /// this block must NOT also name `-output`/`-writeInterval`/`-restartWrite`
 /// on the command line: those are the same settings said twice, and naming
 /// both is an error rather than a silent winner (S44.6).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JsonOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1585,6 +1666,37 @@ pub struct JsonOutput {
     pub exact: Option<JsonExact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart: Option<JsonRestart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes: Option<Vec<JsonOutputProbe>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forces: Option<Vec<JsonOutputForce>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average: Option<JsonOutputAverage>,
+}
+
+impl JsonOutput {
+    /// Whether the block says what whole fields or checkpoints to write: any
+    /// block that is not S166's keys alone.
+    pub fn writes_fields(&self) -> bool {
+        self.visualisation.is_some()
+            || self.exact.is_some()
+            || self.restart.is_some()
+            || self.monitor_key().is_none()
+    }
+
+    /// The first of S166's keys this block names, for a program that has no
+    /// monitor and refuses it by name.
+    pub fn monitor_key(&self) -> Option<&'static str> {
+        if self.probes.is_some() {
+            Some("probes")
+        } else if self.forces.is_some() {
+            Some("forces")
+        } else if self.average.is_some() {
+            Some("average")
+        } else {
+            None
+        }
+    }
 }
 
 // ==========================================================================

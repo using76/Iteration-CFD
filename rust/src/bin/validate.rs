@@ -8601,6 +8601,7 @@ fn check_output_pipeline(c: &mut Checks) -> Result<()> {
         visualisation: Some(vis("vdb,nvdb", Some(0.25), None, None)),
         exact: Some(JsonExact { format: "vtu,openfoam".into(), interval: Some(0.5), precision: None }),
         restart: Some(JsonRestart { interval: Some(0.25), keep: 2, precision: None }),
+        ..Default::default()
     })?;
     c.require(
         "S44.1 visualisation takes vdb and nvdb, exact takes vtu and openfoam",
@@ -8620,6 +8621,7 @@ fn check_output_pipeline(c: &mut Checks) -> Result<()> {
         visualisation: Some(vis("vtu", None, None, None)),
         exact: None,
         restart: None,
+        ..Default::default()
     })
     .expect_err("vtu is not a visualisation format");
     c.require("S44.1 visualisation.format vtu names output.exact", names(&e, &["vtu", "output.exact", "vdb"]));
@@ -8628,6 +8630,7 @@ fn check_output_pipeline(c: &mut Checks) -> Result<()> {
         visualisation: None,
         exact: Some(JsonExact { format: "vdb".into(), interval: None, precision: None }),
         restart: None,
+        ..Default::default()
     })
     .expect_err("vdb is not an exact format");
     c.require(
@@ -8640,6 +8643,7 @@ fn check_output_pipeline(c: &mut Checks) -> Result<()> {
         visualisation: None,
         exact: Some(JsonExact { format: "vtu".into(), interval: None, precision: Some("fp16".into()) }),
         restart: None,
+        ..Default::default()
     })
     .expect_err("exact.precision must be refused");
     c.require(
@@ -8651,6 +8655,7 @@ fn check_output_pipeline(c: &mut Checks) -> Result<()> {
         visualisation: None,
         exact: None,
         restart: Some(JsonRestart { interval: None, keep: 1, precision: Some("fp16".into()) }),
+        ..Default::default()
     })
     .expect_err("restart.precision must be refused");
     c.require(
@@ -8773,16 +8778,19 @@ fn check_output_pipeline(c: &mut Checks) -> Result<()> {
         visualisation: Some(vis("vdb", None, None, None)),
         exact: None,
         restart: None,
+        ..Default::default()
     })?;
     let plan_one = OutputPlan::from_json(&JsonOutput {
         visualisation: Some(vis("vdb", None, Some(vec!["T".into()]), None)),
         exact: None,
         restart: None,
+        ..Default::default()
     })?;
     let plan_half = OutputPlan::from_json(&JsonOutput {
         visualisation: Some(vis("vdb", None, None, Some("fp16"))),
         exact: None,
         restart: None,
+        ..Default::default()
     })?;
 
     let f_all = write_once(&plan_all, "all")?;
