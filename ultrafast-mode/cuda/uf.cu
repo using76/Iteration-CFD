@@ -2221,9 +2221,6 @@ FN void writeRow(Ctl &c, Row &r) {
 // The share of its energy a wave that does not break may lose in a radian.
 // Chosen from published measurements, THEORY.md 9.4; not to be fitted.
 constexpr double KEPT_LOSS = 0.03;
-// Below this share of g/w1, the speed of a wave as steep as waves get, the
-// liquid is at rest and what it loses is rounding (the bar of the tanks at rest).
-constexpr double AT_REST = 1e-3;
 
 // What the liquid lost of its mechanical energy in the step, and how much of
 // that is breaking (THEORY.md 9.4). The velocity u stands between the steps'
@@ -2241,9 +2238,9 @@ FN void breaking(Ctl &c, double t0) {
     c.loss_mean += (loss / c.dt - c.loss_mean) * part;
     c.kinetic_mean += (k - c.kinetic_mean) * part;
     // A wave that keeps its shape loses little of its energy, twice the kinetic.
-    // Before a whole period there is no mean to judge by.
-    const double slow = AT_REST * sqrt((G.grav[0] * G.grav[0] + G.grav[2] * G.grav[2]) + G.grav[1] * G.grav[1]) / G.w1;
-    const bool known = c.t * G.w1 > 6.283185307179586 && 2.0 * c.kinetic_mean > slow * slow;
+    // Before a whole period there is no mean to judge by, and no wave breaks that
+    // is not steep: what a liquid so slow loses is the walls' and the gas's.
+    const bool known = c.t * G.w1 > 6.283185307179586 && 2.0 * c.kinetic_mean > G.whole;
     const double holds = KEPT_LOSS * G.w1 * (2.0 * c.kinetic_mean);
     c.breaking = known ? fmax(0.0, c.loss_mean - holds) : 0.0;
     c.near = known ? fmax(0.0, c.loss_mean / holds) : 0.0;

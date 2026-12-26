@@ -25,7 +25,7 @@ formulas.
 | `cuda/tank.h` | original | the surface at a slanted wall, derived in THEORY.md 12.2 |
 | `cuda/uf.cu` | literature, original | THEORY.md 3 to 9 and 12; the open shares of cells and faces after Hirt and Sicilian 1985, as a known method, the paper not opened; the last acceleration in the predictor as in Goda 1979 and Guermond, Minev and Shen 2006, carried and taken back as derived in THEORY.md 3.4; `poseAt` and `frameAt` carried over from `rust/src/tank_motion.rs` (`rust/SPEC-LIT.md` 20.14); conditional nodes from NVIDIA's CUDA documentation |
 | `src/abi.rs` | original | the host's side of `cuda/common.h` |
-| `src/case.rs` | carried over, format | this repository's JSONC case format (`docs/schema/case-1.json`); the rules for patches and refusals as in `rust/src/io/case_json.rs`, written anew for the keys used here |
+| `src/case.rs` | carried over, format | this repository's JSONC case format (`docs/schema/case-1.json`); the rules for patches and refusals as in `rust/src/io/case_json.rs`, written anew for the keys used here; the steepness below which no wave breaks from Banner, Babanin and Young 2000, the paper not opened, as appendix A1 of arXiv:2101.11904 quotes it (THEORY.md 9.4) |
 | `src/compare.rs` | original | the differences of two histories, THEORY.md 11 |
 | `src/gas.rs`, `cuda/gas.h` | original | THEORY.md 14: a closed tank's gas from the equations of `src/saturation.rs`; Clausius and Clapeyron's relation as textbook knowledge |
 | `src/gpu.rs` | original | the CUDA driver API |

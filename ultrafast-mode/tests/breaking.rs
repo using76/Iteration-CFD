@@ -14,6 +14,7 @@ mod common;
 use std::f64::consts::PI;
 
 use common::{below, tank_of, with_renewal, Fluid, Gate, Tank, FLUIDS, HOT};
+use ofgpu_ultrafast::case::{Case, UNBROKEN};
 use ofgpu_ultrafast::history::{columns, heat_columns, HeatRow};
 use ofgpu_ultrafast::solver::{Options, Solver};
 
@@ -422,6 +423,38 @@ fn x5_a_heavy_gas_is_not_breaking() {
     g.judge(&[]);
 }
 
+/// X6: hydrogen's gas a little warmer on one side stirs itself over a liquid that a
+/// sway of 1 mm hardly moves. What the gas loses is no wave's: the layer, 30 s old at
+/// the start, only grows older. When all that was not at rest could break, this one
+/// broke for 7 of its 8 s and its layer was 0.2 s old (THEORY.md 9.4).
+#[test]
+fn x6_a_liquid_that_hardly_moves_does_not_break() {
+    let mut g = Gate::new("X6");
+    let text = r#"{ "name": "m", "mesh": { "kind": "cartesian", "bounds": { "min": [0,0,0], "max": [1,1,1] }, "cells": [32,32,32],
+        "boundaries": { "xmin": "a", "xmax": "b", "ymin": "c", "ymax": "d", "zmin": "e", "zmax": "f" } },
+      "physics": { "gravity": [0,0,-9.81], "buoyancy": "densityRatio" },
+      "vof": { "fluid": "parahydrogen", "pressure": 240000, "phaseChange": { "model": "InterfaceHeat", "initialAge": 30 }, "gasSpace": {}, "buoyancy": true,
+        "tank": { "shape": "sphere", "radius": 0.5 },
+        "motion": { "centre": [0.5,0.5,0], "rampTime": 10, "translation": { "x": [ { "amplitude": 0.001, "period": 1 } ] } } },
+      "patches": [ { "match": ".*", "kind": "wall", "T": { "type": "zeroGradient" } } ],
+      "initial": { "U": [0,0,0], "p": 0, "alpha": 0, "T": 24, "regions": [
+        { "box": { "min": [-1,-1,-1], "max": [2,2,0.6] }, "alpha": 1, "T": 20.3 }, { "box": { "min": [-1,-1,0.6], "max": [0.5,2,2] }, "T": 24.2 } ] },
+      "run": { "endTime": 8 } }"#;
+    let case = Case::parse(text, std::path::Path::new(".")).unwrap();
+    let (own, mut s) = (case.clone(), Solver::new(case, Options::default()).unwrap());
+    let v0 = columns(&own, &s.initial_row().unwrap())[10];
+    let (mut broke, mut loss, mut age) = (0.0, 0.0f64, 0.0);
+    s.run_to(8.0, &mut |r| {
+        let q = heat_columns(&own, r, v0).unwrap();
+        (broke, loss, age) = (q.broke, loss.max(q.loss), q.age);
+        Ok(())
+    }).unwrap();
+    g.note(&format!("the gas loses up to {loss:.1e} W/kg of the liquid"));
+    g.below("seconds of breaking", broke, 0.0);
+    g.below("the layer's age after 8 s against 38 s", (age / 38.0 - 1.0).abs(), 0.05);
+    g.judge(&[]);
+}
+
 #[test]
 fn breaking_needs_gravity_and_a_viscosity() {
     let ask = |mu: f64, gravity: [f64; 3]| {
@@ -441,4 +474,10 @@ fn the_first_mode_is_the_cases() {
     assert!((w / (9.81 * k * (k * 0.4f64).tanh()).sqrt() - 1.0).abs() < 1e-12);
     assert!((a * c.spacing().iter().product::<f64>() / 0.96 - 1.0).abs() < 1e-12);
     assert_eq!(c.still(0.0), (0.0, 0.0));
+    // the speed of a wave `a` high over the depth d, from the velocities of linear
+    // theory: u2 is the mean over the tank and a period of |u|^2
+    let (d, a) = (0.4, UNBROKEN * (k * 0.4f64).tanh() / k);
+    let u2 = (0..4000).map(|i| (2.0 * k * d * (i as f64 + 0.5) / 4000.0).cosh() / 4000.0).sum::<f64>() * (a * w / (k * d).sinh()).powi(2) / 4.0;
+    assert!((c.unbroken(0.4 * 0.96) / u2 - 1.0).abs() < 1e-5, "{} {u2}", c.unbroken(0.4 * 0.96));
+    assert_eq!(c.unbroken(0.0), 0.0);
 }

@@ -301,6 +301,12 @@ impl<'a> Block<'a> {
     }
 }
 
+/// No wave whose steepness `k a` is less than this times tanh(k d) is taken to
+/// break: half of 0.055, the least steepness at which the dominant waves of lakes
+/// and seas were seen to break (Banner, Babanin and Young, J. Phys. Oceanogr. 30
+/// (2000) 3145; THEORY.md 9.4). Not to be fitted.
+pub const UNBROKEN: f64 = 0.0275;
+
 const HEAT: &str = "ofgpu-ultrafast solves a temperature with vof.phaseChange's model InterfaceHeat alone, and this case has none; ofgpu-vof runs it";
 /// The same for a wall that ofgpu-vof does not know either.
 const WALL_HEAT: &str = "a wall that passes heat needs vof.phaseChange, model InterfaceHeat, and this case has none; ofgpu-vof does not know externalConvection, \
@@ -581,6 +587,28 @@ impl Case {
         // a level surface across a box that stands aslant
         let area = whole / size[up] * g / self.gravity[up].abs();
         ((g * k * (k * depth).tanh()).sqrt(), area / self.spacing().iter().product::<f64>())
+    }
+
+    /// Twice the kinetic energy, per kg of the liquid and in the mean of time,
+    /// of the lowest wave whose steepness `k a` is `UNBROKEN` tanh(k d):
+    /// g a^2/(4 d) by linear theory, d the mean depth and k that of the wave
+    /// whose frequency `still` gives (THEORY.md 9.4). m2/s2.
+    pub fn unbroken(&self, volume: f64) -> f64 {
+        let (w, area) = self.still(volume);
+        if !(w > 0.0 && area > 0.0) {
+            return 0.0;
+        }
+        let g = self.gravity.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let depth = volume / (area * self.spacing().iter().product::<f64>());
+        // x tanh x = y, x = k d
+        let y = w * w * depth / g;
+        let (mut lo, mut hi) = (0.0, y + y.sqrt());
+        for _ in 0..60 {
+            let x = 0.5 * (lo + hi);
+            if x * x.tanh() < y { lo = x } else { hi = x }
+        }
+        let a = UNBROKEN * hi.tanh() * depth / hi;
+        g * a * a / (4.0 * depth)
     }
 
     /// Which axis the gravity lies along, if along one, downwards.

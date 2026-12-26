@@ -1085,6 +1085,7 @@ impl Solver {
         }
         let volume = volume * h.iter().product::<f64>();
         (self.g.w1, self.g.still) = self.case.still(volume);
+        self.g.whole = self.case.unbroken(volume);
         self.push_globals()
     }
 

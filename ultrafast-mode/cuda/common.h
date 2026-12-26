@@ -169,6 +169,7 @@ struct Globals {
     int sealed;            // the tank has walls all round: its pressure is known but for a constant
     float renew;           // 0.08 pi/sqrt(nu), THEORY.md 9.4; 0: breaking does not renew the surface
     double w1, still;      // first natural frequency, 1/s, 0 without one; area of the still surface, 1/m of a cell
+    double whole;          // twice the kinetic energy, m2/s2, up to which no wave is steep enough to break
     float kd[2];           // k/(rho cp), m2/s
     float vol[2];          // liquid evaporated by the heat of 1 K in a cell of the phase, cells
     int tbc[6];            // T on a side: 0 no flux, 1 held, 2 a heat flux, 3 the gas that enters

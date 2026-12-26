@@ -626,23 +626,40 @@ period `T1 = 2 pi/w1`. A wave that loses less than 3 % of its energy in a radian
 taken not to break. In runs of the tanks above `eps/(w1 E)` was about 0.01 planar
 and 0.1 or more chaotic (but below 0.03 in the box that stands for Lacapere's tank, 9.8); `r0` lies between, and is not fitted to any gate (9.8 has
 what 0.015 and 0.06 give). `eps_t` is 0 in the first period, before there is a mean,
-and while the liquid moves slower than 1e-3 of `g/w1`, where the loss is rounding.
+and while the motion is too small for any wave to break, next.
+
+**No wave breaks that is not steep.** The gas over a still liquid stirs itself where it is unevenly warm, and walls rub: small losses, but large against the energy of a liquid
+that hardly moves. Test 869 of NASA's K-Site tank (hydrogen, shaken gently), its layer 32 s old, was told that it broke from 2.1 to 3.5 s, the liquid's centre moved by less than 3 mm: the layer was 3.7 s old then and passed three times the heat.
+So `eps_t` is 0 up to a steepness that no wave breaks at. In records from lakes to the open sea Banner, Babanin and Young (J. Phys. Oceanogr. 30 (2000) 3145) found next to no dominant wave
+breaking below `eps_p = H_p k_p/2 = 0.055`, `H_p = 4 sqrt(m0)`. (The paper was not to be had; the number and the definitions are as appendix A1 of arXiv:2101.11904 quotes them, which was read,
+and the threshold itself is in the paper's abstract.) That is the least onset found: a regular wave holds up to `k a = 0.44 tanh(k d)`, Miche's limit. A standing wave of amplitude `a` has the energy
+`rho g a^2/4` per area, the sea `rho g m0`; at the same energy `eps_p = k a`. Half of the onset, a quarter of its energy, is on the safe side, and `tanh(k d)` takes it to finite depth as Miche's limit does:
+
+    k a <= 0.0275 tanh(k d):   2K <= g a^2/(4 d)
+
+with `d` the liquid's volume over its still surface and `k` from `w1^2 = g k tanh(k d)`. `2K` is the same mean over a period as in the rule of `r0`. In units of `g/w1` the speed `sqrt(2K)` is then
+`0.0138 tanh(k d)^1.5/sqrt(k d)`, 9.5e-3 in test 869, where 1e-3 stood before for a liquid at rest; both fluids had 1e-3 to 4.5e-3 there while it "broke". No constant was fitted to that test.
+
+What it changes, worked out from the 378 histories behind the next table (some conditions by two builds): 228 broke, 225 of them break as before and at the same time. The three others had one short spell at 1.2 to 1.4 s,
+while the roll was still growing, at `k a/tanh(k d)` of 0.011 to 0.020; they hold now, with 4 to 5 % less evaporated. Of 52 runs done again, 24 conditions picked by their order and those three, the other 49 gave the same bytes. The least at which any other broke is 0.038.
+Twice the kinetic energy and the loss are still those of both fluids. A gas far more unevenly warm than that of 869, one half of the tank at 40 K and the other at 24 K, moves fast enough to pass the bound by itself
+over a liquid that a sway of 1 mm hardly moves, and "breaks" still.
 
 **Near to breaking.** The rule is a threshold, and where a motion lies close to it the mass jumps three to six times with the
-mesh, with nothing in the coarse run to show it. So the history has `breakingRatio = eps_tank/(r0 w1 E)`, 0 until there is a mean, and its largest value
+mesh, with nothing in the coarse run to show it. So the history has `breakingRatio = eps_tank/(r0 w1 E)`, 0 until there is a mean and below that steepness, and its largest value
 is told at the end and in a map. How well does it warn? Rolls of a box (1.2 x 0.8 x 0.8 m; 36, 54 and 72 cells), a sphere (1 m; 32, 48, 64) and a lying cylinder with
 round ends (1 m; 48, 72, 96), four fluids and pressures, 0.3 to 0.7 full, 1 to 7 degrees near resonance and some off it, 12 s, in three sets: A of 52 conditions, B of 22, C of 20.
 Counted are the runs on the two coarser meshes that did not break; those that break on a finer one should be told.
 
 | set | runs that held | of these break on a finer mesh, at a ratio of | bar 0.5: hits, misses, false alarms | 0.6 | 0.8 |
 |---|---|---|---|---|---|
-| A | 41 | 5, 0.65 to 0.96 | 5, 0, 25 | 5, 0, 23 | 2, 3, 8 |
+| A | 42 | 5, 0.65 to 0.96 | 5, 0, 22 | 5, 0, 20 | 2, 3, 7 |
 | B | 19 | 3, 0.54 to 0.89 | 3, 0, 11 | 2, 1, 10 | 1, 2, 4 |
-| C | 28 | 2, 0.60 and 0.66 | 2, 0, 22 | 1, 1, 17 | 0, 2, 7 |
-| all | 88 | 10 | 10, 0, 58 | 8, 2, 50 | 3, 7, 19 |
+| C | 30 | 2, 0.60 and 0.66 | 2, 0, 24 | 1, 1, 19 | 0, 2, 7 |
+| all | 91 | 10 | 10, 0, 57 | 8, 2, 49 | 3, 7, 18 |
 
 **No bar parts the two.** Runs that hold on every mesh reach 0.99, and runs that go on to break lie as low as 0.54. The bar is therefore one that misses none, 0.5, and it cries
-wolf 58 times out of 68. A alone would have allowed 0.6; B, which was to test that, had a miss at 0.54, so the bar was moved once, and C was run after it was fixed.
+wolf 57 times out of 67. (With the bound on the steepness, worked out anew from the same histories; it was 58 of 68 before.) A alone would have allowed 0.6; B, which was to test that, had a miss at 0.54, so the bar was moved once, and C was run after it was fixed.
 Where a run holds on all three meshes the mass of the finest is at most 7 % more than that of the coarsest. All ten that went on to break are boxes. The next mesh, with cells
 1/1.5 the size, finds six of the ten: the others break only on the one after.
 
@@ -870,6 +887,8 @@ What else `r0` would give, from runs with the liquid's balance alone, before 9.4
 | 0.06 | 17.1, 19.0, 22.3 | 2.3e-3, 4.0e-3, 3.6e-3, breaking 1 to 2 of 24 s | as 0.03 | does not break |
 
 `r0` was set before these runs; to choose it by them would leave nothing to test it with.
+
+X6: a sealed sphere of hydrogen, 1 m, its gas at 24.2 K on one side and 24 K on the other, swayed by 1 mm for 8 s, does not break and its layer grows old; by the bound of 1e-3 it broke for 7 s.
 
 X5: three gentle rolls of a box of 1.2 x 0.8 x 0.8 m, with a gas of 1.15, 4.6, 12.7 and 40 kg/m3, do not break
 (bar: 0 s). With the liquid's balance alone six of the twelve did.

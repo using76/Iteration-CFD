@@ -303,6 +303,7 @@ pub struct Globals {
     pub renew: f32,
     pub w1: f64,
     pub still: f64,
+    pub whole: f64,
     pub kd: [f32; 2],
     pub vol: [f32; 2],
     pub tbc: [i32; 6],

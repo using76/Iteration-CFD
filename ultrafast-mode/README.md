@@ -44,6 +44,7 @@ target/release/ofgpu-ultrafast ../cases/sloshingTank.jsonc
   상자가 아닌 탱크에서 `interfaceArea`는 열이 지나는 수면 넓이(`interfaceAreaLinks`)와 같습니다. 벽에 남은 기체 자국은 세지 않습니다.
   상자에서는 `ofgpu-vof`와 비교할 수 있도록 `ofgpu-vof`와 같은 방법으로 셉니다.
   `breakingRatio`는 잃는 에너지가 부서지지 않는 파도의 한도의 몇 배인지입니다. 1을 넘으면 부서진 것으로 치고, 첫 고유 주기 동안은 0입니다.
+  파도가 너무 낮아 부서질 수 없을 때(파수×진폭이 0.0275·tanh(파수×깊이) 이하)도 0입니다. 이때 잃는 에너지는 기체의 대류나 벽의 마찰 때문이지 부서짐 때문이 아닙니다.
 - `.vti`와 `.pvd`: 물의 부피 분율, 속도, 압력(증발을 켜면 온도도). ParaView에서 `.pvd`를 엽니다.
 
 ## 정확한 솔버로 검증
