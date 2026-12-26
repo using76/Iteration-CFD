@@ -81,6 +81,8 @@ pub struct Heat {
     pub initial_age: f64,
     /// Does the breaking of the surface renew it (THEORY.md 9.4)?
     pub renewal: bool,
+    /// Do waves that do not break mix the liquid's layer (THEORY.md 9.10)?
+    pub mixing: bool,
     /// Boiling at the walls (THEORY.md 17).
     pub boiling: Option<Boiling>,
     /// `initial.T`, where no region states another.
@@ -307,6 +309,13 @@ impl<'a> Block<'a> {
 /// (2000) 3145; THEORY.md 9.4). Not to be fitted.
 pub const UNBROKEN: f64 = 0.0275;
 
+/// Ludwig, Dreyer and Hopfinger (Int. J. Heat Mass Transfer 66 (2013) 223): under a
+/// wave the layer's diffusivity is (Re/CRITICAL)^STIRRED Pr^(1/3) times the
+/// molecular one, Re = omega b^2/nu, b the wave's height at the wall, to 20 % in
+/// CRITICAL (THEORY.md 9.10). `STIRRED` is in cuda/uf.cu too. Not to be fitted.
+pub const CRITICAL: f64 = 4.0e3;
+pub const STIRRED: f64 = 0.69;
+
 const HEAT: &str = "ofgpu-ultrafast solves a temperature with vof.phaseChange's model InterfaceHeat alone, and this case has none; ofgpu-vof runs it";
 /// The same for a wall that ofgpu-vof does not know either.
 const WALL_HEAT: &str = "a wall that passes heat needs vof.phaseChange, model InterfaceHeat, and this case has none; ofgpu-vof does not know externalConvection, \
@@ -462,7 +471,7 @@ impl Case {
 
         let heat = match change {
             None => None,
-            Some((t_sat, latent, initial_age, renewal, bulk)) => {
+            Some((t_sat, latent, initial_age, renewal, mixing, bulk)) => {
                 if rho[0] < rho[1] {
                     return fail("vof.phaseChange (model InterfaceHeat): phase 1 is the liquid and the denser one");
                 }
@@ -480,6 +489,12 @@ impl Case {
                     notes.push("vof.phaseChange.renewal is \"none\" here: \"breaking\", the default, needs gravity and a viscosity of the liquid".to_string());
                 }
                 let renewal = renewal.unwrap_or(able);
+                if mixing && !renewal {
+                    return fail(
+                        "vof.phaseChange.mixing: \"waves\" is the law of a surface that does not break and needs \"renewal\": \"breaking\" for the one \
+                         that does, which needs gravity and a viscosity of the liquid",
+                    );
+                }
                 if !vof.map.contains_key("gasSpace") {
                     notes.push(
                         "the vapour that evaporation makes is not put into the flow: a tank with walls all round is held at constant \
@@ -502,7 +517,7 @@ impl Case {
                     _ if gravity == [0.0; 3] => return fail("vof.phaseChange.boiling: \"poolBoiling\" is the boiling of a pool, which gravity keeps on its wall; physics.gravity is 0"),
                     (Some(b), Some(n)) => Some(Boiling::of(n.fluid, n.pressure, b)?),
                 };
-                Some(Heat { cp, kappa, t_sat, latent, initial_age, renewal, boiling, start, sides: walls })
+                Some(Heat { cp, kappa, t_sat, latent, initial_age, renewal, mixing, boiling, start, sides: walls })
             }
         };
 
@@ -609,6 +624,19 @@ impl Case {
         }
         let a = UNBROKEN * hi.tanh() * depth / hi;
         g * a * a / (4.0 * depth)
+    }
+
+    /// The liquid's kinetic energy per kg, a mean of time, from which on a wave
+    /// that does not break mixes the layer under it: there the law of THEORY.md
+    /// 9.10 gives 1. 0 where it is not asked for. m2/s2.
+    pub fn mixes(&self, volume: f64) -> f64 {
+        let ((w, area), g) = (self.still(volume), self.gravity.iter().map(|v| v * v).sum::<f64>().sqrt());
+        let Some(q) = self.heat.as_ref().filter(|q| q.mixing && w > 0.0) else {
+            return 0.0;
+        };
+        let depth = volume / (area * self.spacing().iter().product::<f64>());
+        let (nu, prandtl) = (self.mu[0] / self.rho[0], self.mu[0] * q.cp[0] / q.kappa[0]);
+        CRITICAL * prandtl.powf(-1.0 / (3.0 * STIRRED)) * nu * g / (8.0 * depth * w)
     }
 
     /// Which axis the gravity lies along, if along one, downwards.
@@ -743,8 +771,9 @@ impl Case {
 }
 
 /// `TSat`, the latent heat, the layer's age at the start, the renewal if stated,
-/// and with boiling how far the liquid may be above saturation, K.
-type Change = (f64, f64, f64, Option<bool>, Option<f64>);
+/// whether waves mix the layer, and with boiling how far the liquid may be above
+/// saturation, K.
+type Change = (f64, f64, f64, Option<bool>, bool, Option<f64>);
 /// `vof.phaseChange.bulkSuperheat` where it is not stated, K. A limit of what the
 /// model is for, not a property of a liquid.
 const BULK: f64 = 2.0;
@@ -768,7 +797,7 @@ fn read_change(vof: &Block) -> Result<Option<Change>> {
     }
     let unread = "kinetics none does not read it";
     b.only(
-        &["model", "TSat", "latentHeat", "kinetics", "layer", "initialAge", "renewal", "strain", "boiling", "bulkSuperheat"],
+        &["model", "TSat", "latentHeat", "kinetics", "layer", "initialAge", "renewal", "mixing", "strain", "boiling", "bulkSuperheat"],
         &[("sigma", unread), ("molarMass", unread), ("pRef", unread)],
     )?;
     if let Some(l) = b.get::<String>("layer")?.filter(|l| l != "age") {
@@ -790,6 +819,11 @@ fn read_change(vof: &Block) -> Result<Option<Change>> {
         Some("none") => Some(false),
         Some(r) => return fail(format!("vof.phaseChange.renewal: \"{r}\"; ofgpu-ultrafast knows \"breaking\" and \"none\"")),
     };
+    let mixing = match b.get::<String>("mixing")?.as_deref() {
+        None | Some("none") => false,
+        Some("waves") => true,
+        Some(m) => return fail(format!("vof.phaseChange.mixing: \"{m}\"; ofgpu-ultrafast knows \"waves\" and \"none\"")),
+    };
     let boils = match b.get::<String>("boiling")?.as_deref() {
         None | Some("none") => false,
         Some("poolBoiling") => true,
@@ -802,7 +836,7 @@ fn read_change(vof: &Block) -> Result<Option<Change>> {
     } else {
         return fail("vof.phaseChange.bulkSuperheat: belongs to \"boiling\": \"poolBoiling\", which the case does not state");
     };
-    Ok(Some((b.above_zero("TSat")?, b.above_zero("latentHeat")?, age, renewal, bulk)))
+    Ok(Some((b.above_zero("TSat")?, b.above_zero("latentHeat")?, age, renewal, mixing, bulk)))
 }
 
 /// `vof.gasSpace`: the tank is closed and its gas has a pressure of its own.

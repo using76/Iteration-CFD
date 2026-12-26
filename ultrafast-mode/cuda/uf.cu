@@ -142,6 +142,7 @@ extern "C" __global__ void stepBegin() {
     if (g > 0.0) dt = fmin(dt, G.wave_h / sqrt(g));
     if (c.u_sum > 0.0) dt = fmin(dt, G.max_co / c.u_sum);
     if constexpr (CLOSED) if (c.gas.kd > 0.f) dt = fmin(dt, 0.25 / (c.gas.kd * G.lap));
+    if (c.mix > 1.f) dt = fmin(dt, 0.25 / (c.mix * G.kd[0] * G.lap));
     if (c.dt_free > 0.0) dt = fmin(dt, 1.25 * c.dt_free);
     c.dt_free = dt;
     const double left = c.t_stop - c.t; // the last two steps share what is left
@@ -1592,19 +1593,18 @@ FN bool besideWall(const int cc[3], int id) {
 // The mean age of the surface within two cells every way; below 0 without one.
 FN float ageAround(const float *__restrict__ T, const float *__restrict__ T2, float &other, const int cc[3], int id) {
     const Level &l = G.L[0];
-    float sum = 0.f, all = 0.f;
-    [[maybe_unused]] float sum2 = 0.f;
+    float sum = 0.f, all = 0.f, sum2 = 0.f;
     for (int c = -2; c <= 2; c++)
         for (int b = -2; b <= 2; b++)
             for (int a = -2; a <= 2; a++) {
                 const int x[3] = {cc[0] + a, cc[1] + b, cc[2] + c}, q = id + a + l.s[1] * b + l.s[2] * c;
                 if (x[0] < 0 || x[1] < 0 || x[2] < 0 || x[0] >= l.n[0] || x[1] >= l.n[1] || x[2] >= l.n[2] || capAt(q) == 0.f || T[q] < 0.f) continue;
                 sum += T[q];
-                if constexpr (CLOSED) sum2 += T2[q];
+                if (T2) sum2 += T2[q];
                 all += 1.f;
             }
     if (!(all > 0.f)) return -1.f;
-    if constexpr (CLOSED) other = sum2 / all;
+    if (T2) other = sum2 / all;
     return sum / all;
 }
 
@@ -1612,8 +1612,8 @@ FN float ageAround(const float *__restrict__ T, const float *__restrict__ T2, fl
 // came from, along the surface with the weights of linear interpolation, and
 // across it from wherever the old surface was. Along a slanted wall the line
 // where the surface ends runs further than that in a step, and the old surface
-// is looked for two cells off every way. A surface without one near it is new. In a closed tank the gas's layer has its age `other` beside the
-// liquid's, in the same cells.
+// is looked for two cells off every way. A surface without one near it is new.
+// Where the gas's layer has an age `other` beside the liquid's, it is in the same cells.
 FN float broughtAge(const float *__restrict__ T, const float *__restrict__ T2, float &other, const int cc[3], int id, int d, const float u[3], float dt) {
     const Level &l = G.L[0];
     int lo[3], cnt[3];
@@ -1634,7 +1634,7 @@ FN float broughtAge(const float *__restrict__ T, const float *__restrict__ T2, f
     }
     auto gather = [&](bool wide) {
         float sum = 0.f, all = 0.f, first = -1.f;
-        [[maybe_unused]] float sum2 = 0.f, first2 = 0.f;
+        float sum2 = 0.f, first2 = 0.f;
         for (int c = 0; c < cnt[2]; c++)
             for (int b = 0; b < cnt[1]; b++)
                 for (int a = 0; a < cnt[0]; a++) {
@@ -1643,7 +1643,7 @@ FN float broughtAge(const float *__restrict__ T, const float *__restrict__ T2, f
                     const float t = capAt(at) > 0.f ? T[at] : -1.f; // the solid has none
                     const float g = wide ? 1.f : (w[0][a] * w[1][b]) * w[2][c];
                     if (t < 0.f || !(g > 0.f)) continue;
-                    if constexpr (CLOSED) {
+                    if (T2) {
                         const float u = T2[at];
                         if (first < 0.f) first2 = u;
                         sum2 += g * (u - first2);
@@ -1652,7 +1652,7 @@ FN float broughtAge(const float *__restrict__ T, const float *__restrict__ T2, f
                     sum += g * (t - first); // a uniform age comes out as it went in
                     all += g;
                 }
-        if constexpr (CLOSED) other = all > 0.f ? fmaxf(first2 + sum2 / all, 0.f) : 0.f;
+        if (T2) other = all > 0.f ? fmaxf(first2 + sum2 / all, 0.f) : 0.f;
         return all > 0.f ? first + sum / all : -1.f;
     };
     float t = gather(false);
@@ -1713,8 +1713,9 @@ FN float asFarAllows(const Column &c, int ph, int id, int x, int d, int sg, floa
 }
 
 // The square root of the age of a phase's layer, the mean over the step. In a
-// closed tank the gas has its own, in the liquid's fluxes, free by then.
-FN float *rootOf(int ph) { if constexpr (CLOSED) return ph ? G.F : G.phi; else return G.phi; }
+// closed tank, and where waves mix the liquid, the gas has its own, in the
+// liquid's fluxes, free by then.
+FN float *rootOf(int ph) { return ph && twoAges() ? G.F : G.phi; }
 
 extern "C" __global__ void surfaceAge() {
     CELL
@@ -1733,7 +1734,7 @@ extern "C" __global__ void surfaceAge() {
     if (!is) {
         G.area[id] = 0.f;
         G.tau[1][id] = -1.f;
-        if constexpr (CLOSED) G.age[1][id] = -1.f;
+        if (twoAges()) G.age[1][id] = -1.f;
         return;
     }
     wake(id);
@@ -1747,7 +1748,7 @@ extern "C" __global__ void surfaceAge() {
     // resolved flow is left out: a wave's comes to nothing, and what the mesh
     // shows of it does not (THEORY.md 9.4).
     float gas = 0.f;
-    const float b = G.ctl->b_break, t0 = broughtAge(G.tau[0], CLOSED ? G.age[0] : nullptr, gas, cc, id, d, u, dt) * G.ctl->too_old, t1 = agedBy(t0, b, dt);
+    const float b = G.ctl->b_break, t0 = broughtAge(G.tau[0], G.age[0], gas, cc, id, d, u, dt) * G.ctl->too_old, t1 = agedBy(t0, b, dt * mixOf(0));
     G.tau[1][id] = t1;
     G.phi[id] = b > 0.f ? meanRoot(t0, t1, b, dt) : 0.5f * (sqrtf(t0) + sqrtf(t1)); // free since the predictor
     if constexpr (CLOSED) { // `ageLayer` goes on from here
@@ -1755,6 +1756,9 @@ extern "C" __global__ void surfaceAge() {
         gas *= G.ctl->too_old;
         G.age[1][id] = gas;
         G.F[id] = sqrtf(gas); // for layerStart, with a step of 0
+    } else if (twoAges()) {
+        G.age[1][id] = agedBy(gas, b, dt);
+        G.F[id] = b > 0.f ? meanRoot(gas, G.age[1][id], b, dt) : 0.5f * (sqrtf(gas) + sqrtf(G.age[1][id]));
     }
 }
 
@@ -1795,7 +1799,7 @@ FN float movedAge(const Column &c, int q, int ph, int id, const int cc[3], float
 FN void ageLayer(const Column &c, int q, int ph, int id, const int cc[3]) {
     const float dt = (float)G.ctl->dt, b = G.ctl->b_break;
     float *__restrict__ age = ph ? G.age[1] : G.tau[1];
-    const float was = age[id], t0 = movedAge(c, q, ph, id, cc, was), t1 = agedBy(t0, b, dt);
+    const float was = age[id], t0 = movedAge(c, q, ph, id, cc, was), t1 = agedBy(t0, b, dt * mixOf(ph));
     if (ph == 0) G.q[1][0][id] = sqrtf(t0) - sqrtf(was); // for the books of the layer's depth; free since the transport
     age[id] = t1;
     rootOf(ph)[id] = b > 0.f ? meanRoot(t0, t1, b, dt) : 0.5f * (sqrtf(t0) + sqrtf(t1));
@@ -1996,8 +2000,8 @@ extern "C" __global__ void evaporate() {
                 if (made || G.src[id] != 0.f) G.src[id] = (float)made * 8.8817841970012523e-16f;
                 stay |= made != 0;
                 v[5] = fixed50(G.src[id]);
-                G.age[0][id] = G.age[1][id];
             }
+            if (twoAges()) G.age[0][id] = G.age[1][id];
         }
         for (int ph = 0; ph < 2; ph++) {
             const float s = share(ph, al);
@@ -2063,12 +2067,12 @@ extern "C" __global__ void heatEnd(int n) {
         c.mend_heat[ph] = s[ph] != 0.0 ? fmin(fmax(lack / s[ph], -0.5), 0.5) : 0.0;
     }
     c.area = s[H_AREA];
-    // The age at which the whole surface would pass the same heat.
-    c.age = s[H_AGE] > 0.0 ? s[H_AREA] / s[H_AGE] * (s[H_AREA] / s[H_AGE]) : 0.0;
+    // The age at which the whole surface would pass the same heat, unmixed.
+    c.age = s[H_AGE] > 0.0 ? s[H_AREA] / s[H_AGE] * (s[H_AREA] / s[H_AGE]) / ((double)c.mix * c.mix) : 0.0;
     // The heat the layer lacks came by conduction (THEORY.md 9.5): what the
     // cells' area makes beyond all that was ever conducted comes off all ages
     // alike.
-    const double most = c.depth > 0.0 ? fmax(c.depth + (CLOSED ? s[H_MOVED] : 0.0), 0.0) + 0.5 * c.dt * s[H_AGE] : s[H_DEPTH];
+    const double most = c.depth > 0.0 ? fmax(c.depth + (CLOSED ? s[H_MOVED] : 0.0), 0.0) + 0.5 * (c.dt * c.mix) * s[H_AGE] : s[H_DEPTH];
     c.too_old = s[H_DEPTH] > most ? (float)((most / s[H_DEPTH]) * (most / s[H_DEPTH])) : 1.f;
     c.depth = most;
     c.left_out = fmax(c.left_out, s[H_SPEED]);
@@ -2256,6 +2260,8 @@ FN void writeRow(Ctl &c, Row &r) {
 // Chosen from published measurements, THEORY.md 9.4; not to be fitted.
 constexpr double KEPT_LOSS = 0.03;
 
+constexpr double STIRRED = 0.69; // as in src/case.rs
+
 // What the liquid lost of its mechanical energy in the step, and how much of
 // that is breaking (THEORY.md 9.4). The velocity u stands between the steps'
 // ends, so the kick at the step's start works half on the velocity before it
@@ -2292,6 +2298,8 @@ FN void breaking(Ctl &c, double t0) {
         c.b_break = 0.f;
         c.exchange = 1.f;
     }
+    // Under a wave that holds, the law of THEORY.md 9.10 for the next step.
+    c.mix = G.mixes > 0.0 && !(c.breaking > 0.0) ? (float)fmax(1.0, pow(c.liquid_mean / G.mixes, STIRRED)) : 1.f;
 }
 
 // End of a step (or, with `initial`, the row of the state the run starts in).
@@ -2307,6 +2315,7 @@ extern "C" __global__ void stepEnd(int n, int initial) {
         __syncthreads();
     }
     if (id) return;
+    const double mixed = c.mix; // in this step
     if (!initial) {
         if (G.heat) {
             // THEORY.md 9.5: the volume the liquid should have, against it.
@@ -2324,6 +2333,7 @@ extern "C" __global__ void stepEnd(int n, int initial) {
     }
     frameAt(c.t, c); // the row states the frame at its own time
     writeRow(c, G.ring[initial ? 0 : c.n_batch]);
+    G.ring[initial ? 0 : c.n_batch].v[65] = mixed;
     if (!initial) {
         c.n_batch++;
         setCond(C_STEP, !c.diverged && c.t < c.t_stop && c.n_batch < c.batch_max);

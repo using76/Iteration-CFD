@@ -131,10 +131,11 @@ struct Ctl {
     double boiled;                          // since the start, cells
     double crest;                           // the surface's mean height along the last step's gravity, m; `crested`: known
     long long crests[2], hottest;           // of the step: the sum of A z, 2^-28, and of A, 2^-24; the warmest liquid against its depth, 2^-28 K
-    int crested, pad3;
+    int crested;
+    float mix;                              // the diffusivity of the liquid's layer under a wave over the molecular, 1 or more
 };
 
-struct Row { double v[65]; };
+struct Row { double v[66]; };
 
 // A cell that a wall cuts or a plate touches, or a closed one next to those
 // (THEORY.md 12.2): the tank is where m.x < w, x in cells from the centre.
@@ -171,6 +172,7 @@ struct Globals {
     float renew;           // 0.08 pi/sqrt(nu), THEORY.md 9.4; 0: breaking does not renew the surface
     double w1, still;      // first natural frequency, 1/s, 0 without one; area of the still surface, 1/m of a cell
     double whole;          // twice the liquid's kinetic energy, m2/s2, up to which no wave is steep enough to break
+    double mixes;          // the liquid's kinetic energy, m2/s2, from which on a wave mixes the layer, THEORY.md 9.10; 0: none does
     float kd[2];           // k/(rho cp), m2/s
     float vol[2];          // liquid evaporated by the heat of 1 K in a cell of the phase, cells
     int tbc[6];            // T on a side: 0 no flux, 1 held, 2 a heat flux, 3 the gas that enters
@@ -208,7 +210,7 @@ struct Globals {
     double lap;            // sum of 1/h2 that bounds a step of conduction
     float *src;            // liquid that became vapour in the last step, cells, where the vapour goes
     long long *made;       // the same as it is gathered, 2^-50
-    float *age[2];         // of the gas's layer; `tau` is the liquid's
+    float *age[2];         // of the gas's layer; `tau` is the liquid's. Null where `tau` is that of both
     double p_vent;         // the vent keeps the pressure at or below this, Pa; 0: no vent
     // Buoyancy inside the phases (THEORY.md 15); 0 without vof.buoyancy.
     float expand[2];       // thermal expansion, 1/K

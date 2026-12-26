@@ -545,7 +545,10 @@ impl Solver {
             case.rho[1] = rho; // what the flow and the heat reckon with from here on
         }
         // A closed tank (THEORY.md 14).
-        let gas_fields: [u64; 3] = if case.gas.is_some() { std::array::from_fn(|_| take(full)) } else { [0; 3] };
+        let gas_field = if case.gas.is_some() { take(full) } else { 0 };
+        // The gas's layer has an age of its own there, and where waves mix the liquid's.
+        let two_ages = case.gas.is_some() || case.heat.as_ref().is_some_and(|q| q.mixing);
+        let gas_ages: [u64; 2] = if two_ages { std::array::from_fn(|_| take(full)) } else { [0; 2] };
         let load_field = if case.gas.is_some() && (case.loads.is_some() || !case.probes.is_empty()) { take(full) } else { 0 };
         let mut tank_fields = [0u64; 9];
         if let Some(t) = &shaped {
@@ -726,14 +729,17 @@ impl Solver {
             // conduction between cells is explicit: stable to 1/2, a side held
             // at a temperature counts twice
             g.visc_dt = g.visc_dt.min(0.25 / (kd[0].max(kd[1]) * lap));
+            g.lap = lap;
+            if two_ages {
+                g.gas_age = gas_ages.map(|p| base + p);
+            }
             if let Some(s) = &case.gas {
                 g.law = doubles.at + 8 * (4 * parts as usize + table.len()) as u64;
                 (g.law_p0, g.law_dp, g.law_drho, (g.p_low, g.p_high)) = (s.law.p0, s.law.dp, s.law.drho, s.law.range);
                 (g.t_start, g.latent, g.rho_l, g.rho_g, g.cp_g, g.cv_g) = (q.t_sat, q.latent, case.rho[0], case.rho[1], q.cp[1], s.law.cv);
-                (g.space, g.lap) = (space, lap);
+                g.space = space;
                 g.p_vent = s.vent.unwrap_or(0.0);
-                g.src = base + gas_fields[0];
-                g.gas_age = [base + gas_fields[1], base + gas_fields[2]];
+                g.src = base + gas_field;
                 g.made = longs.at + 8 * (owed_at + 2 * full) as u64;
             }
         }
@@ -906,7 +912,7 @@ impl Solver {
         let mut c = Ctl::zeroed();
         c.t_end = case.end_time;
         c.batch_max = 16;
-        (c.exchange, c.too_old) = (1.0, 1.0);
+        (c.exchange, c.too_old, c.mix) = (1.0, 1.0, 1.0);
         ctl.write(&gpu, &[c])?;
         if !table.is_empty() || !law.is_empty() {
             let mut all = vec![0.0; 4 * parts as usize];
@@ -1088,6 +1094,7 @@ impl Solver {
         let volume = volume * h.iter().product::<f64>();
         (self.g.w1, self.g.still) = self.case.still(volume);
         self.g.whole = self.case.unbroken(volume);
+        self.g.mixes = self.case.mixes(volume);
         self.push_globals()
     }
 
@@ -1121,8 +1128,10 @@ impl Solver {
         // gone through once before it may sleep.
         self.awake.write(&self.gpu, &vec![1; self.awake.len])?;
         c.age = age;
-        if self.case.gas.is_some() {
+        if self.g.gas_age[0] != 0 {
             self.put(self.g.gas_age[0], &vec![age as f32; self.padded()])?;
+        }
+        if self.case.gas.is_some() {
             self.start_gas(&mut c)?;
         }
         if age > 0.0 {

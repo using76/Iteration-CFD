@@ -24,6 +24,7 @@ const PSI: f64 = 6894.757;
 
 /// What is missed, as THEORY.md 9.9 states it.
 const KNOWN_A: [&str; 3] = ["869, pressure at 100 s, psi off", "869, pressure at 250 s, psi off", "869, steepest fall, factor off"];
+const KNOWN_MIXING: [&str; 1] = ["869, three meshes, points apart"];
 const KNOWN_B: [&str; 2] = ["0.8 Hz, 25 %: rms, % off", "1.6 Hz, 75 %: rms, % off"];
 
 /// Test 869 on 32 cells 50 s after the valve closed, psia.
@@ -63,8 +64,8 @@ fn extra() -> Vec<String> {
 }
 
 /// Runs a case of `experiments/` as a user would; `cells` across its first axis, `growth` of
-/// the sway in s in place of the case's own.
-fn run(name: &str, cells: usize, end: Option<f64>, growth: Option<f64>) -> Result<PathBuf, String> {
+/// the sway in s in place of the case's own; `mixing`: with waves that mix the layer (THEORY.md 9.10).
+fn run(name: &str, cells: usize, end: Option<f64>, growth: Option<f64>, mixing: bool) -> Result<PathBuf, String> {
     let text = std::fs::read_to_string(data().join(format!("{name}.jsonc"))).expect("the case");
     let text: String = text.lines().filter(|l| !l.starts_with("//")).collect();
     let mut case: serde_json::Value = serde_json::from_str(&text).expect("json");
@@ -76,7 +77,10 @@ fn run(name: &str, cells: usize, end: Option<f64>, growth: Option<f64>) -> Resul
     if let Some(s) = growth {
         case["vof"]["motion"]["rampTime"] = s.into();
     }
-    let dir = std::env::temp_dir().join(format!("uf_experiments_{}_{name}_{cells}", std::process::id()));
+    if mixing {
+        case["vof"]["phaseChange"]["mixing"] = "waves".into();
+    }
+    let dir = std::env::temp_dir().join(format!("uf_experiments_{}_{name}_{cells}{}", std::process::id(), if mixing { "_mixing" } else { "" }));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("case.json"), case.to_string()).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_ofgpu-ultrafast")).arg(dir.join("case.json")).args(extra()).arg("-out").arg(dir.join("out")).output().unwrap();
@@ -87,12 +91,15 @@ fn run(name: &str, cells: usize, end: Option<f64>, growth: Option<f64>) -> Resul
     Ok(dir.join("out"))
 }
 
-/// What a test of the hydrogen tank gave: pressures in psia over the time since the valve closed.
-struct Shaken { t: Vec<f64>, p: Vec<f64> }
+/// What a test of the hydrogen tank gave: pressures in psia over the time since the valve closed,
+/// and the mean of time of the layer's diffusivity over the molecular one.
+struct Shaken { t: Vec<f64>, p: Vec<f64>, mixing: f64 }
 impl Shaken {
     fn of(dir: &Path) -> Self {
         let h = Table::read(&dir.join("tankHistory.csv"));
-        Self { t: h.get("t").to_vec(), p: h.get("p0").iter().map(|p| p / PSI).collect() }
+        let t = h.get("t").to_vec();
+        let mixed = h.0.get("layerMixing").map_or(0.0, |m| (1..t.len()).map(|i| m[i] * (t[i] - t[i - 1])).sum::<f64>());
+        Self { mixing: mixed / t[t.len() - 1], p: h.get("p0").iter().map(|p| p / PSI).collect(), t }
     }
     fn at(&self, t: f64) -> f64 {
         at(&self.t, &self.p, t)
@@ -108,9 +115,9 @@ impl Shaken {
 }
 
 /// `(collapse in %, the run)` of one reading of Table I.
-fn reading(table: &Table, i: usize, cells: usize) -> (f64, Shaken) {
+fn reading(table: &Table, i: usize, cells: usize, mixing: bool) -> (f64, Shaken) {
     let n = table.get("reading")[i] as usize;
-    let run = Shaken::of(&run(&format!("ksite_{n}"), cells, None, None).expect("a run"));
+    let run = Shaken::of(&run(&format!("ksite_{n}"), cells, None, None, mixing).expect("a run"));
     let (before, after) = (table.get("before")[i], table.get("after")[i]);
     (100.0 * (after - run.lowest()) / (after - before), run)
 }
@@ -124,7 +131,7 @@ fn a_hydrogen_shaken_in_a_shut_tank() {
     let (mut near, mut shaken) = (0, Vec::new());
     println!("reading  inch  gas %  | lowest, psia   | collapse, %  | steepest, psi/s   (solver, measured)");
     for i in 0..table.get("reading").len() {
-        let (collapse, run) = reading(&table, i, 48);
+        let (collapse, run) = reading(&table, i, 48, false);
         let n = get("reading", i);
         println!(
             "{n:7}  {:4}  {:5}  | {:6.2} {:6.2}  | {collapse:5.0} {:5.0}  | {:6.2} {:6.2}",
@@ -155,12 +162,51 @@ fn a_hydrogen_shaken_in_a_shut_tank() {
     let wrong = shaken.iter().filter(|a| a.0 < 1.0).flat_map(|a| shaken.iter().filter(move |b| b.0 > 1.0 && class(a.1) == class(b.1) && b.2 <= a.2)).count();
     g.below("pairs of like gas where 0.5 in falls further than 1.5 in", wrong as f64, 0.0);
     for i in (0..shaken.len()).filter(|i| matches!(get("reading", *i) as usize, 869 | 870)) {
-        let all = [reading(&table, i, 32).0, shaken[i].2, reading(&table, i, 64).0];
+        let all = [reading(&table, i, 32, false).0, shaken[i].2, reading(&table, i, 64, false).0];
         println!("{} on 32, 48 and 64 cells: collapse {:.0}, {:.0}, {:.0} %", get("reading", i), all[0], all[1], all[2]);
         let spread = all.iter().copied().fold(f64::MIN, f64::max) - all.iter().copied().fold(f64::MAX, f64::min);
         g.below(if get("reading", i) == 870.0 { "870, three meshes, points apart" } else { "869, three meshes, points apart" }, spread, 10.0);
     }
     g.judge(&KNOWN_A);
+}
+
+/// The same nine with waves that mix the layer, beside them as they are without. 869 and 870 are
+/// among the nine points the law was made from (THEORY.md 9.10): they cannot test it.
+#[test]
+#[ignore = "some fifty minutes"]
+fn a_hydrogen_with_waves_that_mix() {
+    let mut g = Gate::new("UF-14");
+    let table = Table::read(&data().join("ksite.csv"));
+    println!("reading  inch  gas %  | collapse, %: without, with, measured | steepest, psi/s: the same three | mean Nu");
+    for i in 0..table.get("reading").len() {
+        let get = |n: &str| table.get(n)[i];
+        let (n, measured) = (get("reading"), get("collapse"));
+        let [(before, old), (now, new)] = [false, true].map(|m| reading(&table, i, 48, m));
+        println!(
+            "{n:7}  {:4}  {:5}  | {before:5.1} {now:5.1} {measured:3.0} | {:5.2} {:5.2} {:5.2} | {:.2}",
+            get("inch"), get("gas"), old.steepest(), new.steepest(), get("steepest"), new.mixing
+        );
+        if get("inch") > 1.0 {
+            g.below(&format!("{n}: further off than without, points"), (now - measured).abs() - (before - measured).abs(), 3.0);
+        } else if n != 869.0 {
+            g.below(&format!("{n}: collapse, points off"), (now - measured).abs(), 20.0);
+        } else {
+            let curve = Table::read(&data().join("ksite_869.csv"));
+            for t in [100.0, 250.0] {
+                let fig = at(curve.get("t"), curve.get("psia"), t);
+                println!("         {t:4} s: {:.2} psia, without {:.2}, measured {fig:.2}", new.at(t), old.at(t));
+                g.below(&format!("869, pressure at {t} s, psi off"), (new.at(t) - fig).abs(), 1.5);
+            }
+            g.below("869, steepest fall, factor off", (new.steepest() / get("steepest")).ln().abs().exp(), 2.0);
+            g.above("869, mean Nu", new.mixing, 5.7);
+            g.below("869, mean Nu", new.mixing, 9.7);
+            let all = [reading(&table, i, 32, true).0, now, reading(&table, i, 64, true).0];
+            println!("869 on 32, 48 and 64 cells: collapse {:.1}, {:.1}, {:.1} %", all[0], all[1], all[2]);
+            let spread = all.iter().copied().fold(f64::MIN, f64::max) - all.iter().copied().fold(f64::MAX, f64::min);
+            g.below("869, three meshes, points apart", spread, 5.0);
+        }
+    }
+    g.judge(&KNOWN_MIXING);
 }
 
 /// The sideways force over (mass of the liquid x largest acceleration), solver against measurement.
@@ -184,7 +230,7 @@ fn rms(v: &[f64]) -> f64 {
 
 fn force(name: &str, cells: usize, periods: Option<f64>, growth: Option<f64>) -> Result<Force, String> {
     let hertz: f64 = name.split('_').nth(1).and_then(|w| w.parse().ok()).expect("cylinder_hertz_fill");
-    let dir = run(name, cells, periods.map(|p| p / hertz), growth)?;
+    let dir = run(name, cells, periods.map(|p| p / hertz), growth, false)?;
     let (loads, history) = (Table::read(&dir.join("tankLoads.csv")), Table::read(&dir.join("tankHistory.csv")));
     let curve = Table::read(&data().join(format!("{name}.csv")));
     let unit = 997.561 * history.get("liquidVolume")[0] * 0.01 * (2.0 * std::f64::consts::PI * hertz).powi(2);
@@ -247,11 +293,12 @@ fn b_water_in_a_lying_cylinder() {
 fn both_in_short() {
     let mut g = Gate::new("SLO-08 short");
     let table = Table::read(&data().join("ksite_869.csv"));
-    let run = Shaken::of(&run("ksite_869", 32, Some(50.0), None).expect("a run"));
-    let off = (run.at(50.0) - at(table.get("t"), table.get("psia"), 50.0)).abs();
-    println!("869 after 50 s: {:.2} psia", run.at(50.0));
-    g.below("869, pressure at 50 s, psi off", off, 1.5);
-    g.below("869, pressure at 50 s against that of numerics 13, psi", (run.at(50.0) - AFTER_50).abs(), 0.1);
+    let measured = at(table.get("t"), table.get("psia"), 50.0);
+    let [still, mixed] = [false, true].map(|m| Shaken::of(&run("ksite_869", 32, Some(50.0), None, m).expect("a run")));
+    println!("869 after 50 s: {:.2} psia, with waves that mix {:.2}, mean Nu {:.2}", still.at(50.0), mixed.at(50.0), mixed.mixing);
+    g.below("869, pressure at 50 s, psi off", (still.at(50.0) - measured).abs(), 1.5);
+    g.below("869, pressure at 50 s against that of numerics 13, psi", (still.at(50.0) - AFTER_50).abs(), 0.1);
+    g.below("869 with waves that mix, pressure at 50 s, psi off", (mixed.at(50.0) - measured).abs(), 1.5);
     let [m, s] = force("cylinder_0.8_75", 48, Some(10.0), None).expect("a run").settled;
     g.below("0.8 Hz, 75 %, to 10 periods: rms, % off", 100.0 * (s / m - 1.0).abs(), 20.0);
     g.judge(&["869, pressure at 50 s, psi off"]);

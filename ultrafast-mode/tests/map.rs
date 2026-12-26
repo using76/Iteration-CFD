@@ -248,6 +248,29 @@ fn m4_a_still_tank_is_solved_once() {
 }
 
 #[test]
+fn waves_that_mix_are_in_the_map() {
+    let dir = place("mixes");
+    let case = dir.join("voyage.jsonc");
+    for (name, change) in [("on", "\"mixing\": \"waves\", "), ("off", "")] {
+        std::fs::write(&case, tank("", 0.4, [1.4, 2.0]).replace("\"model\"", &format!("{change}\"model\""))).unwrap();
+        let out = dir.join(name);
+        let o = run(&["map", case.to_str().unwrap(), "-out", out.to_str().unwrap(), "-over", "roll.amplitude=0,1", "-endTime", "3", "-histories", "-lang", "en"]);
+        assert!(o.status.success(), "{}", said(&o));
+        let (map, md) = (Csv::read(&out.join("map.csv")), std::fs::read_to_string(out.join("map.md")).unwrap());
+        assert_eq!(md.contains("diffusivity of the layer that waves mix") && md.contains("not tested in a ship's"), name == "on", "{md}");
+        if name == "off" {
+            assert!(map.rows.iter().all(|r| r[map.at("layerMixing")].is_empty()));
+            continue;
+        }
+        let h = Csv::read(&out.join("runs/roll.amplitude=1/tankHistory.csv"));
+        let (t, m) = (h.column("t"), h.column("layerMixing"));
+        let mean = (1..t.len()).map(|i| m[i] * (t[i] - t[i - 1])).sum::<f64>() / 3.0;
+        let mixing = map.column("layerMixing");
+        assert!((mixing[0] - 1.0).abs() < 1e-9 && mean > 1.1 && (mixing[1] / mean - 1.0).abs() < 1e-9, "{mixing:?} {mean}");
+    }
+}
+
+#[test]
 fn a_row_that_cannot_run_stays_with_its_reason() {
     let dir = place("failed");
     let case = dir.join("c.jsonc");

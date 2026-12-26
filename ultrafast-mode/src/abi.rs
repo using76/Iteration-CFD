@@ -176,14 +176,14 @@ pub struct Ctl {
     pub crests: [i64; 2],
     pub hottest: i64,
     pub crested: i32,
-    pub pad3: i32,
+    pub mix: f32,
 }
 
 /// See `writeRow` in cuda/uf.cu for the columns.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Row {
-    pub v: [f64; 65],
+    pub v: [f64; 66],
 }
 
 #[repr(C)]
@@ -306,6 +306,7 @@ pub struct Globals {
     pub w1: f64,
     pub still: f64,
     pub whole: f64,
+    pub mixes: f64,
     pub kd: [f32; 2],
     pub vol: [f32; 2],
     pub tbc: [i32; 6],
