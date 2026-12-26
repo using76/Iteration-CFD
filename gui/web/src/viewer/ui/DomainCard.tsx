@@ -15,8 +15,8 @@ export function DomainCard({ locale, manifest, projection, onToggleProjection, h
         <b>{t(locale, 'viewer.domain')}:</b> {size.map(dim).join(' × ')} {manifest.units.length}
       </div>
       <div>
-        <b>{t(locale, 'viewer.cells')}:</b> {manifest.cellCount.toLocaleString()} ({manifest.grid ? 'Structured' : 'Unstructured'}
-        {manifest.geometryFidelity === 'proxy' ? ', proxy' : ''})
+        <b>{t(locale, 'viewer.cells')}:</b> {manifest.cellCount.toLocaleString()} ({t(locale, manifest.grid ? 'viewer.structured' : 'viewer.unstructured')}
+        {manifest.geometryFidelity === 'proxy' ? `, ${t(locale, 'viewer.proxy')}` : ''})
       </div>
       {hiddenPatches.length > 0 && (
         <div data-testid="viewer-domain-hidden" title={hiddenPatches.join(', ')}>
@@ -26,8 +26,8 @@ export function DomainCard({ locale, manifest, projection, onToggleProjection, h
       )}
       <div>
         <b>{t(locale, 'viewer.view')}:</b>{' '}
-        <span className="toggle" onClick={onToggleProjection} role="button" title="Toggle projection">
-          {projection === 'perspective' ? 'Perspective' : 'Orthographic'}
+        <span className="toggle" onClick={onToggleProjection} role="button" title={t(locale, 'viewer.toggleProjection')}>
+          {t(locale, `viewer.${projection}`)}
         </span>
       </div>
     </div>

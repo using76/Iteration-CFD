@@ -2700,6 +2700,13 @@ impl ChtCase {
             ));
         }
 
+        if let Some(key) = self.output.as_ref().and_then(|o| o.monitor_key()) {
+            return Err(Error::Refused(format!(
+                "output.{key}: ofgpu-cht has no monitor and would ignore it; ofgpu-lowmach, ofgpu-buoyant, \
+                 ofgpu-vof and ofgpu-compressible run it (SPEC-LIT §166.1)"
+            )));
+        }
+
         // ---- the output block, resolved last (SPEC-LIT §96.3 row 17) -----
         let output = match &self.output {
             Some(o) => {

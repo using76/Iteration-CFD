@@ -1203,3 +1203,86 @@ extern "C" __global__ void vofPhaseVolume
     if (i >= n) return;
     out[i] = alpha[i]*V[i];
 }
+
+
+// --------------------------------------------------------------------------
+//  What the host reads of a step, gathered so that it reads once
+//  (SPEC-LIT 113.6)
+// --------------------------------------------------------------------------
+
+//- One number into its place of the block, exactly.
+extern "C" __global__ void vofPut(double* __restrict__ out, const ofscalar* __restrict__ x)
+{
+    if (OFGPU_TID == 0) out[0] = (double)x[0];
+}
+
+//- The least and the largest value of a field as a loop over it keeps them:
+//  a value replaces the one kept where it is strictly beyond it, so NaN is
+//  passed over and of equal values, 0 and -0 among them, the first one stays.
+struct VofRange
+{
+    double low, high;
+    int atLow, atHigh;             // where they are, -1 for nowhere
+};
+
+OFGPU_DEV VofRange vofWider(const VofRange& a, const VofRange& b)
+{
+    VofRange r = a;
+    if (b.atLow >= 0 && (a.atLow < 0 || b.low < a.low || (b.low == a.low && b.atLow < a.atLow)))
+    {
+        r.low = b.low; r.atLow = b.atLow;
+    }
+    if (b.atHigh >= 0 && (a.atHigh < 0 || b.high > a.high || (b.high == a.high && b.atHigh < a.atHigh)))
+    {
+        r.high = b.high; r.atHigh = b.atHigh;
+    }
+    return r;
+}
+
+OFGPU_DEV VofRange vofNoRange()
+{
+    VofRange r;
+    r.low = r.high = 0;
+    r.atLow = r.atHigh = -1;
+    return r;
+}
+
+//- Over a block of 256; valid in thread 0.
+OFGPU_DEV VofRange vofBlockRange(const VofRange& v)
+{
+    __shared__ VofRange s[256];
+    s[threadIdx.x] = v;
+    __syncthreads();
+    for (unsigned k = blockDim.x/2; k > 0; k /= 2)
+    {
+        if (threadIdx.x < k) s[threadIdx.x] = vofWider(s[threadIdx.x], s[threadIdx.x + k]);
+        __syncthreads();
+    }
+    return s[0];
+}
+
+extern "C" __global__ void vofRangeStage1(VofRange* __restrict__ parts, const ofscalar* __restrict__ x, oflabel n)
+{
+    VofRange r = vofNoRange();
+    for (oflabel i = OFGPU_TID; i < n; i += (oflabel)(blockDim.x*gridDim.x))
+    {
+        const double v = (double)x[i];
+        if (v != v) continue;
+        VofRange one;
+        one.low = one.high = v;
+        one.atLow = one.atHigh = i;
+        r = vofWider(r, one);
+    }
+    r = vofBlockRange(r);
+    if (threadIdx.x == 0) parts[blockIdx.x] = r;
+}
+
+extern "C" __global__ void vofRangeStage2(double* __restrict__ out, const VofRange* __restrict__ parts, oflabel nParts)
+{
+    VofRange r = vofNoRange();
+    for (oflabel i = threadIdx.x; i < nParts; i += (oflabel)blockDim.x) r = vofWider(r, parts[i]);
+    r = vofBlockRange(r);
+    if (threadIdx.x != 0) return;
+    out[0] = r.atLow >= 0 ? r.low : (double)INFINITY;
+    out[1] = r.atHigh >= 0 ? r.high : -(double)INFINITY;
+}

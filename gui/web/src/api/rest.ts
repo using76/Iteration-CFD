@@ -1,5 +1,5 @@
 // Thin fetch wrappers over the REST routes in shared/protocol.ts.
-import { REST, type BoundaryTable, type FsFileResponse, type FsSearchHit, type FsTreeNode, type GeometryInfo, type GeometryOpenResponse, type GeometrySaveRequest, type LlmSettingsPatch, type LlmStateView, type RunInfo, type SessionState, type SessionSummary } from '@cfd/shared'
+import { REST, type MonitorCaseReply, type MonitorResultsReply, type MonitorSaveReply, type MonitorSpec, type RunPrecision, type TankCaseReply, TankFluidReply, type TankForm, type TankMapCheck, type TankMapReply, type TankResultsReply, type TankExampleId, type TankSaveReply, TankSeaReply, type BoundaryTable, type FsFileResponse, type FsSearchHit, type FsTreeNode, type GeometryInfo, type GeometryOpenResponse, type GeometrySaveRequest, type LlmSettingsPatch, type LlmStateView, type RunInfo, type RunSpeed, type SessionState, type SessionSummary } from '@cfd/shared'
 import type { BinarySpec, MeshPreset, ModelSpec, UiCommand } from '@cfd/shared'
 
 export class ApiError extends Error {
@@ -139,10 +139,27 @@ export const api = {
   gitStatus: () => request<GitStatusResponse>('GET', REST.gitStatus),
   registry: () => request<RegistryResponse>('GET', REST.registry),
   caseSchema: () => request<Record<string, unknown>>('GET', REST.caseSchema),
+  /** Start a run as run_start would (GUI-02: the tank tab's buttons). */
+  startRun: (body: { binary: string; casePath: string; args: Array<{ flag: string; value: string | number | boolean | null }>; label: string | null; sessionId: string | null; precision?: RunPrecision }) => request<RunInfo>('POST', REST.runs, { ...body, positionals: [] }),
+  runLog: (id: string, grep: string, max = 500) => request<{ lines: Array<{ text: string }> }>('GET', withQuery(`${REST.runs}/${encodeURIComponent(id)}/log`, { grep, max })),
+  tank: (path: string) => request<TankCaseReply>('GET', withQuery(REST.tank, { path })),
+  tankFluid: (of: { name: string; pressure: number } | null) => request<TankFluidReply>('GET', of ? withQuery(REST.tankFluid, { name: of.name, pressure: String(of.pressure) }) : REST.tankFluid),
+  tankSave: (body: { path: string; form: TankForm; baseHash: string | null; create: boolean; example: TankExampleId | null }) => request<TankSaveReply>('POST', REST.tank, body),
+  tankResults: (path: string) => request<TankResultsReply>('GET', withQuery(REST.tankResults, { path })),
+  tankStill: (body: { path: string; label: string; sessionId: string | null }) => request<{ path: string; run: RunInfo }>('POST', REST.tankStill, body),
+  tankSea: (body: { path: string; form: TankForm }) => request<TankSeaReply>('POST', REST.tankSea, body),
+  tankMap: (path: string) => request<TankMapReply>('GET', withQuery(REST.tankMap, { path })),
+  tankMapCheck: (body: { path: string; over: string[] }) => request<TankMapCheck>('POST', REST.tankMapCheck, body),
+  tankMapCase: (body: { path: string; axes: string[]; values: number[] }) => request<{ path: string; created: boolean }>('POST', REST.tankMapCase, body),
   runs: () => request<RunInfo[]>('GET', REST.runs),
+  runSpeeds: () => request<{ speeds: RunSpeed[] }>('GET', REST.runSpeeds),
   stopRun: (id: string) => request<RunInfo>('POST', `${REST.runs}/${encodeURIComponent(id)}/stop`),
   sessions: () => request<SessionSummary[]>('GET', REST.sessions),
   session: (id: string) => request<SessionState>('GET', `${REST.sessions}/${encodeURIComponent(id)}`),
+  monitor: (path: string) => request<MonitorCaseReply>('GET', withQuery(REST.monitor, { path })),
+  monitorSave: (body: { path: string; spec: MonitorSpec; baseHash: string | null }) => request<MonitorSaveReply>('POST', REST.monitor, body),
+  monitorResults: (path: string, from: number | null) => request<MonitorResultsReply>('GET', withQuery(REST.monitorResults, { path, from })),
+  monitorCsvUrl: (path: string, kind: 'probes' | 'forces') => withQuery(REST.monitorCsv, { path, kind }),
   residualsCsvUrl: (id: string) => `${REST.runs}/${encodeURIComponent(id)}/residuals.csv`,
   llmSettings: () => request<LlmStateView>('GET', REST.llmSettings),
   saveLlmSettings: (patch: LlmSettingsPatch) => request<LlmStateView>('POST', REST.llmSettings, patch),

@@ -1,9 +1,10 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import type { BetaMessageParam, BetaRawMessageStreamEvent } from '@anthropic-ai/sdk/resources/beta/messages/messages'
-import { DEFAULT_SESSION_SETTINGS, TOOL_NAMES, type RunInfo, type ServerMsg, type ToolCallRecord } from '@cfd/shared'
+import { BINARIES, DEFAULT_SESSION_SETTINGS, TOOL_NAMES, type RunInfo, type ServerMsg, type ToolCallRecord } from '@cfd/shared'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { STATIC_SYSTEM } from '../prompts/system.js'
+import { runStart } from '../tools/run.js'
 import { buildStreamParams } from './anthropic.js'
 import { createApprovalManager } from './approvals.js'
 import { classifyTool, parsePolicyOverrides } from './policy.js'
@@ -273,6 +274,24 @@ describe('prompt', () => {
     expect(params).toMatchObject({ model: 'claude-opus-5', max_tokens: 64000, thinking: { type: 'adaptive', display: 'summarized' }, output_config: { effort: 'high' }, betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' })
     // Without this the whole conversation is re-processed uncached each round.
     expect(params.cache_control).toEqual({ type: 'ephemeral' })
+  })
+
+  // GUI-02: which program reads which case is said once, from the registry, in the prompt and in run_start.
+  it('says which programs read a JSONC case and which need a directory, as the registry has it', () => {
+    const names = (jsonc: boolean) => BINARIES.filter((b) => !b.pending && b.accepts.length > 0 && b.accepts.includes('jsonc') === jsonc).map((b) => b.name)
+    const listed = (text: string, re: RegExp) => [...(re.exec(text)?.[1] ?? '').matchAll(/ofgpu-[a-z-]+/g)].map((m) => m[0]).sort()
+    expect(names(true)).toEqual(expect.arrayContaining(['ofgpu-vof', 'ofgpu-ultrafast', 'ofgpu-par', 'ofgpu-decompose']))
+    expect(listed(STATIC_SYSTEM, /- JSONC cases are read only by (.*?)\./)).toEqual(names(true).sort())
+    expect(listed(STATIC_SYSTEM, /- An OpenFOAM case directory is needed by (.*?)\(/)).toEqual(names(false).sort())
+    for (const n of names(true)) expect(runStart.description).toContain(n)
+  })
+
+  it('tells of the gas driver\'s models, GAMG\'s drivers, the vof block and the fast solver with its check', () => {
+    expect(STATIC_SYSTEM).not.toMatch(/only ofgpu-compressible runs it, laminar only/)
+    expect(STATIC_SYSTEM).toMatch(/SpalartAllmaras \(with initial nuTilda and nut\)/)
+    expect(STATIC_SYSTEM).toMatch(/GAMG .*: ofgpu-buoyant p, ofgpu-vof p_rgh, ofgpu-lowmach p/)
+    for (const w of ['InterfaceHeat', 'tankHistory.csv', 'ofgpu-ultrafast-verify', 'verify.md', 'vof.tank', 'marangoni', 'vof.fluid', 'vof.pressure', 'tank_fluid', 'normalHydrogen', 'writeNumbers']) expect(STATIC_SYSTEM).toContain(w)
+    expect(STATIC_SYSTEM).toMatch(/and the optional species, chemistry, combustion, radiation, parcels, dust, vent and vof blocks/)
   })
 
   it('volatile context lists runs in a parseable form and folds into the user turn', () => {

@@ -243,7 +243,8 @@ use ofgpu::mesh::PatchKind;
 use ofgpu::models::{
     build_coupled, select_turbulence_model, CoupledTurbulence, RasModel, ThermalCtx,
 };
-use ofgpu::momentum::{BuoyancyForm, MomentumControls};
+use ofgpu::momentum::{BuoyancyCoeffs, BuoyancyForm, MomentumControls};
+use ofgpu::monitor::{HalfColumn, Monitor, PressureForm, Program, Traction, View};
 use ofgpu::pressure::{PbicgstabBackend, PressureBackend, SystemProbe};
 use ofgpu::simple::{Simple, SimpleControls};
 use ofgpu::turbulence::FlowState;
@@ -330,6 +331,8 @@ struct Options {
     /// an error naming both rather than a silent winner - which needs this
     /// list, not those values.
     output_flags: Vec<&'static str>,
+    /// `-monitor FILE` - SPEC-LIT §166.1's three blocks.
+    monitor: Option<PathBuf>,
     /// Tests only, no flag sets it: hand the final cell values of `U`, `p`
     /// and the turbulence fields back in [`RunEnd::snapshot`] at full
     /// precision (SPEC-LIT 161.17's Galilean check; the written fields
@@ -341,7 +344,7 @@ fn usage() {
     eprintln!(
         "usage: ofgpu-lowmach <case> [-iters N] [-check N] [-endTime T] [-deltaT dt]\n       \
          [-sealed] [-p0 PA] [-heaterPower W] [-output LIST]\n       \
-         [-writeInterval W] [-writeEvery N] [-restartWrite N] [-restartFrom FILE] [-rigidBody FILE] [-permissive]"
+         [-writeInterval W] [-writeEvery N] [-restartWrite N] [-restartFrom FILE] [-rigidBody FILE] [-monitor FILE] [-permissive]"
     );
 }
 
@@ -376,6 +379,7 @@ fn parse(args: &[String]) -> Result<Options> {
         restart_from: None,
         rigid_body: None,
         output_flags: Vec::new(),
+        monitor: None,
         snapshot: false,
     };
 
@@ -431,6 +435,7 @@ fn parse(args: &[String]) -> Result<Options> {
             }
             "-restartFrom" => o.restart_from = Some(PathBuf::from(next_arg(args, &mut i)?)),
             "-rigidBody" => o.rigid_body = Some(PathBuf::from(next_arg(args, &mut i)?)),
+            "-monitor" => o.monitor = Some(PathBuf::from(next_arg(args, &mut i)?)),
             "-permissive" => {
                 ofgpu::io::contract::set_permissive(true);
             }
@@ -1016,6 +1021,43 @@ fn refresh_density_for_reports(
     Ok(())
 }
 
+/// The state SPEC-LIT §166's monitor reads after a step (§166.3's table).
+/// The solver's `p` is kinematic: the face density makes a pressure of it, as
+/// in the report of §32.5.6, and the density at `TRef` of `p + g . x`.
+fn monitor_view<'a>(
+    s: &'a Simple<'_>,
+    turb: &'a dyn CoupledTurbulence,
+    energy: &'a Energy<'_>,
+    gas: &'a GasState<'_>,
+    b: &BuoyancyCoeffs,
+    t_buoy: &'a GpuScalarField,
+    hm: &HostMesh,
+) -> View<'a> {
+    let mut scalars = vec![("p", s.p()), ("T", energy.field()), ("rho", gas.rho())];
+    scalars.extend(turb.output_fields());
+    let solved = PressureForm { times_rho: true, ..PressureForm::plain() };
+    let full = if b.g.mag_sqr() > 0.0 {
+        PressureForm::with_column(ofgpu::types::to_dvec3(b.g), hm, f64::from(gas.rho_at(b.t_ref)))
+    } else {
+        solved
+    };
+    View {
+        u: s.u(),
+        scalars,
+        traction: Traction {
+            p: Some(&s.p().bf),
+            full,
+            solved,
+            column: HalfColumn::of_buoyancy(b, t_buoy, s.p()),
+            rho: Some(&gas.rho().bf),
+            mu: Some(s.momentum().boundary_laminar_viscosity()),
+            mu0: 0.0,
+            kinematic: true,
+            nut: Some(&turb.nut().bf),
+        },
+    }
+}
+
 /// Write one time/step directory in every `-output` format asked for: `U`,
 /// `p`, `T`, the turbulence model's own fields (`k`/`epsilon` or `k`/`omega`,
 /// `nut` - SPEC-LIT §30.2's `CoupledTurbulence::output_fields`) and `rho`
@@ -1057,6 +1099,8 @@ fn write_time(
     rad: Option<&CaseRadiation>,
     // SPEC-LIT §157.4: a dust run's c~, cbar, Ut, Cof, HRR and p0.
     dust: Option<&mut DustSource<'_>>,
+    // SPEC-LIT §166.6: the averages, beside the fields.
+    monitor: Option<&Monitor>,
 ) -> Result<()> {
     let out_root = output_root(case_path);
     let name = format_time_name(t);
@@ -1143,6 +1187,8 @@ fn write_time(
     for (fname, out) in &out_dust {
         vis_fields.push(ofgpu::io::OutputField::scalar(fname, &out.internal));
     }
+    let averages = ofgpu::monitor::averages_of(monitor, gpu, hm)?;
+    averages.push(&mut foam_fields, &mut vis_fields);
 
     let cart = ofgpu::pressure::cartesian::detect(hm)
         .ok()
@@ -1282,8 +1328,12 @@ fn write_series_checkpoint(
     mesh_hash: u64,
     t: Scalar,
     mix: Option<&Mixing<'_>>,
+    monitor: Option<&mut Monitor>,
 ) -> Result<()> {
-    let data = build_restart_data(gpu, s, turb, energy, gas, hm, mesh_hash, t, mix)?;
+    let mut data = build_restart_data(gpu, s, turb, energy, gas, hm, mesh_hash, t, mix)?;
+    if let Some(m) = monitor {
+        data.fields.extend(m.restart_fields(gpu, hm)?);
+    }
     let label = format_time_name(t);
     let Some(ck) = pipeline.restart_mut() else { return Ok(()) };
     let (path, removed) = ck.write(&data, &label)?;
@@ -1370,8 +1420,12 @@ fn write_restart_checkpoint(
     mesh_hash: u64,
     t: Scalar,
     mix: Option<&Mixing<'_>>,
+    monitor: Option<&mut Monitor>,
 ) -> Result<()> {
-    let data = build_restart_data(gpu, s, turb, energy, gas, hm, mesh_hash, t, mix)?;
+    let mut data = build_restart_data(gpu, s, turb, energy, gas, hm, mesh_hash, t, mix)?;
+    if let Some(m) = monitor {
+        data.fields.extend(m.restart_fields(gpu, hm)?);
+    }
     let out_root = output_root(case_path);
     std::fs::create_dir_all(&out_root).map_err(|e| {
         Error::Config(format!(
@@ -1636,7 +1690,7 @@ fn refuse_motion_combinations(o: &Options, l: &LoweredCase, model: RasModel, hm:
     if !l.sources.is_empty() {
         return refuse("sources", "a source's volume integral is the rest mesh's");
     }
-    if l.output.is_some() {
+    if l.output.as_ref().is_some_and(|o| o.writes_fields()) {
         return refuse("the case's output block", writers);
     }
     if let Some(f) = o.output.iter().find(|f| !matches!(f, OutputFormat::Foam)) {
@@ -1732,7 +1786,7 @@ fn refuse_rigid_body_combinations(
         if !l.sources.is_empty() {
             return refuse("sources", "a source's volume integral is the rest mesh's");
         }
-        if l.output.is_some() {
+        if l.output.as_ref().is_some_and(|o| o.writes_fields()) {
             return refuse("the case's output block", writers);
         }
     }
@@ -2766,6 +2820,10 @@ fn run(o: &Options) -> Result<RunEnd> {
         Some(p) => Some(ofgpu::rigid_body::RigidBodySpec::read(p)?),
         None => None,
     };
+
+    // SPEC-LIT §166: probes, forces and averages.
+    let monitor_spec =
+        ofgpu::monitor::spec_from(lowered.as_ref().and_then(|l| l.output.as_ref()), o.monitor.as_deref())?;
 
     // SPEC-LIT §44: the `output` block, which used to be part of the refusal
     // above. Resolved here, before a single field is set up, so a case that
@@ -3952,7 +4010,9 @@ fn run(o: &Options) -> Result<RunEnd> {
     // it again there - two statements of one set, and the second is what
     // makes the first safe to trust.
     if let Some(plan) = &output_plan {
-        let available = output_field_names(&*turb, reacting.as_ref(), mixing.as_ref(), rad.as_ref(), dust.as_ref());
+        let mut available =
+            output_field_names(&*turb, reacting.as_ref(), mixing.as_ref(), rad.as_ref(), dust.as_ref());
+        available.extend(ofgpu::monitor::average_names(monitor_spec.as_ref()));
         let refs: Vec<&str> = available.iter().map(String::as_str).collect();
         plan.check_fields(&refs)?;
     }
@@ -4046,6 +4106,32 @@ fn run(o: &Options) -> Result<RunEnd> {
         Some(FieldKernels::new(&gpu)?)
     } else {
         None
+    };
+    let mut monitor = {
+        let column = "rho_ref (p + g.x), rho_ref the gas's density at TRef and x from the case's origin, with the column from the cell to a zero-gradient face, N/m^2";
+        let own = "rho p, rho the face's density and p the solver's own";
+        let program = Program {
+            name: "ofgpu-lowmach",
+            steady: !transient,
+            moving_mesh: s.motion().is_some(),
+            frame: if s.motion().is_some() {
+                "the case's axes, fixed; the walls move through it"
+            } else {
+                "the case's axes, fixed"
+            },
+            per_density: false,
+            full: if cc.buoyancy.g.mag_sqr() > 0.0 { column } else { own },
+            solved: own,
+            cell_only: Vec::new(),
+            out: Some(output_root(&o.case_path)),
+        };
+        let t_buoy = match (reacting.as_ref(), mixing.as_ref()) {
+            (Some(r), _) => r.buoyancy_temperature(energy.field()),
+            (None, Some(x)) => x.buoyancy_temperature(energy.field()),
+            (None, None) => energy.field(),
+        };
+        let view = monitor_view(&s, &*turb, &energy, &gas, &cc.buoyancy, t_buoy, &hm);
+        Monitor::new(&gpu, &hm, monitor_spec.as_ref(), &program, &view, restart_data.as_ref())?
     };
     let mut steps_done = n_steps;
     for step in 0..n_steps {
@@ -4271,6 +4357,16 @@ fn run(o: &Options) -> Result<RunEnd> {
             let nut_b = if selection.model != RasModel::Laminar { Some(&turb.nut().bf) } else { None };
             touched_down = rb.post_step(&gpu, &mesh, &s, nut_b, step, n_steps, o.end_time)?;
         }
+        if let Some(m) = monitor.as_mut() {
+            let length = if transient { f64::from(dt) } else { 1.0 };
+            let t_buoy = match (reacting.as_ref(), mixing.as_ref()) {
+                (Some(r), _) => r.buoyancy_temperature(energy.field()),
+                (None, Some(x)) => x.buoyancy_temperature(energy.field()),
+                (None, None) => energy.field(),
+            };
+            let view = monitor_view(&s, &*turb, &energy, &gas, &cc.buoyancy, t_buoy, &hm);
+            m.step(&gpu, &mesh, t_phys, length, &view)?;
+        }
 
         if step % o.check_every.max(1) as usize == 0 || step + 1 == n_steps {
             print_report(step, &report);
@@ -4325,6 +4421,7 @@ fn run(o: &Options) -> Result<RunEnd> {
                 mixing.as_ref(),
                 rad.as_ref(),
                 dust.as_mut(),
+                monitor.as_ref(),
             )?;
             // SPEC-LIT 161.6: the moved points beside the fields.
             if let Some(rb) = &rigid {
@@ -4357,13 +4454,14 @@ fn run(o: &Options) -> Result<RunEnd> {
                     mesh_hash,
                     t_phys as Scalar,
                     mixing.as_ref(),
+                    monitor.as_mut(),
                 )?;
             }
         }
         if transient && pipeline.restart_mut().is_some_and(|c| c.due(t_phys)) {
             write_series_checkpoint(
                 &gpu, &s, &*turb, &energy, &gas, &hm, &mut pipeline,
-                mesh_hash, t_phys as Scalar, mixing.as_ref(),
+                mesh_hash, t_phys as Scalar, mixing.as_ref(), monitor.as_mut(),
             )?;
         }
         // SPEC-LIT 161.15: "run ended: touchdown" was printed by the body;
@@ -4544,7 +4642,11 @@ fn run(o: &Options) -> Result<RunEnd> {
         mixing.as_ref(),
         rad.as_ref(),
         dust.as_mut(),
+        monitor.as_ref(),
     )?;
+    if let Some(m) = monitor.as_mut() {
+        m.flush()?;
+    }
     // SPEC-LIT 161.6: the final state's moved points.
     if let Some(rb) = &rigid {
         rb.write_points(&output_root(&o.case_path).join(format_time_name(t_phys as Scalar)))?;
@@ -4562,7 +4664,7 @@ fn run(o: &Options) -> Result<RunEnd> {
     if pipeline.has_restart() {
         write_series_checkpoint(
             &gpu, &s, &*turb, &energy, &gas, &hm, &mut pipeline, mesh_hash,
-            t_phys as Scalar, mixing.as_ref(),
+            t_phys as Scalar, mixing.as_ref(), monitor.as_mut(),
         )?;
     }
 
@@ -6248,6 +6350,7 @@ mod lowmach_tests {
             &case_dir,
             mesh_hash,
             t_phys,
+            None,
             None,
         )?;
         let rd = restart::read_restart(output_root(&case_dir).join("restart.mcr"), mesh_hash)?;
@@ -8844,6 +8947,7 @@ mod lowmach_tests {
             assert!(refuse_rigid_body_combinations(&o, None, model, &hm).is_ok(), "{} must run", model.name());
         }
         for model in [
+            RasModel::BuoyantKEpsilon,
             RasModel::LaunderSharmaKE,
             RasModel::KOmega2006,
             RasModel::KOmegaSstLM,
@@ -10045,6 +10149,7 @@ mod lowmach_tests {
             RasModel::Laminar,
             RasModel::Les,
             RasModel::KEpsilon,
+            RasModel::BuoyantKEpsilon,
             RasModel::LaunderSharmaKE,
             RasModel::RealizableKE,
             RasModel::RNGkEpsilon,

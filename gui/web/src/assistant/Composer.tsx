@@ -1,7 +1,8 @@
 // The chat input: Enter sends, Shift+Enter newlines, @path autocomplete from
 // the explorer, drag-drop attachments, context pills, Stop while a turn runs.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { basename, useT } from '../app/hooks'
+import { basename, useLocale, useT } from '../app/hooks'
+import { runName } from '../app/runName'
 import { DRAG_MIME } from '../components/side/ExplorerTree'
 import { Icon } from '../components/common/Icon'
 import { useExplorerStore } from '../state/explorerStore'
@@ -12,6 +13,7 @@ import { activeMention, completeMention, matchPaths, parseMentions } from './men
 
 export function Composer() {
   const t = useT()
+  const locale = useLocale()
   const online = useSessionStore((s) => s.connection === 'online')
   const hasSession = useSessionStore((s) => s.currentSessionId !== null)
   const turnActive = useSessionStore((s) => s.turn.active)
@@ -207,7 +209,7 @@ export function Composer() {
           ) : null}
           {activeRun ? (
             <span className="ctx-pill" title={activeRun.argv.join(' ')}>
-              <Icon name="play" size={10} /> {activeRun.label ?? activeRun.binary}
+              <Icon name="play" size={10} /> {runName(activeRun, locale)}
             </span>
           ) : null}
           {attachments.map((a) => (

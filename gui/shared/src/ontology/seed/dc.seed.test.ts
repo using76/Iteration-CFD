@@ -83,13 +83,17 @@ describe('the data-centre seed', () => {
     expect(badProp[0].message).toContain('bogus')
   })
 
-  it('every capability anchor resolves to the exact line it names', () => {
+  it('every capability anchor names what its probe finds, on one line of the file', () => {
     for (const row of DC_SEED.objects.filter((r) => r.type === 'Capability')) {
       const probe = DC_CAPABILITY_ANCHORS[row.id]
       expect(probe, `no anchor probe for ${row.id}`).toBeDefined()
       const hits = linesOf(probe.file, probe.symbol)
       expect(hits.length, `${probe.symbol} in ${probe.file}`).toBe(1)
-      expect(row.props.anchor, `${row.id} anchor`).toBe(`${probe.file}:${hits[0]}`)
+      const [file, name, ...rest] = String(row.props.anchor).split('#')
+      expect([file, rest.length], `${row.id} anchor`).toEqual([probe.file, 0])
+      // The whole name, on the line the probe found: not a part of a longer one.
+      const words = read(probe.file).split(/\r?\n/)[hits[0] - 1].match(/[\w:]*\w/g) ?? []
+      expect(words.some((w) => w === name || w.endsWith(`::${name}`)), `${row.props.anchor} against ${probe.symbol}`).toBe(true)
       expect(probe.file, `${row.id} module`).toBe(row.props.module)
     }
   })

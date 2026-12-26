@@ -81,6 +81,12 @@ export function presetSpec(kind: MeshKind, cells: [number, number, number], opts
       vof = true
       nu = 1e-6
       break
+    case 'plate':
+      bounds = { min: [-0.25, 0, 0], max: [1, 0.25, 0.01] }
+      names = ['inlet', 'outlet', 'plate', 'top', 'back', 'front']
+      types = ['patch', 'patch', 'wall', 'patch', 'empty', 'empty']
+      nu = 5e-6
+      break
     case 'room':
       bounds = { min: [0, 0, 0], max: [10, 10, 3] }
       names = ['inlet', 'wallXMax', 'wallYMin', 'wallYMax', 'floor', 'ceiling']

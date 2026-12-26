@@ -1146,6 +1146,55 @@
         "TRef"
       ]
     },
+    "JsonForceReference": {
+      "description": "What `Cd`, `Cl` and `Cm` are made with - SPEC-LIT §166.3.",
+      "type": "object",
+      "properties": {
+        "U": {
+          "description": "m/s",
+          "type": "number",
+          "format": "double"
+        },
+        "area": {
+          "description": "m^2",
+          "type": "number",
+          "format": "double"
+        },
+        "drag": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "length": {
+          "description": "m",
+          "type": "number",
+          "format": "double"
+        },
+        "lift": {
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "rho": {
+          "description": "kg/m^3; not read where the force is per density.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "U",
+        "area",
+        "length",
+        "rho",
+        "drag",
+        "lift"
+      ]
+    },
     "JsonFreestream": {
       "description": "A `farfield` or `supersonicInlet` rule's stated state (SPEC-LIT §122.6):\n`p` is GAUGE, in the `p` field's datum (§122.2), `T` in kelvin.",
       "type": "object",
@@ -2207,9 +2256,19 @@
       ]
     },
     "JsonOutput": {
-      "description": "What this run writes: three sub-blocks, three purposes - SPEC-LIT S44.\n\nThis block was a S13.4 refusal in its entirety until S44, and the reason\nis worth keeping: three of its knobs (`visualisation.fields`,\n`visualisation.precision`, `restart.keep`) had no implementation anywhere\nin the crate, so honouring `format` and `interval` because they happened\nto exist and dropping the other three in silence would have manufactured\nS13.4.1's own defect inside its fix. S44 builds all three\n([`crate::io::output_plan::FieldSelection`],\n[`crate::io::nvdb::Precision`] on both volume writers, and\n[`crate::restart::Checkpoints`]) and then honours the block whole.\n\nResolution, and every S13.4 refusal, is\n[`crate::io::output_plan::OutputPlan::from_json`]. A case that carries\nthis block must NOT also name `-output`/`-writeInterval`/`-restartWrite`\non the command line: those are the same settings said twice, and naming\nboth is an error rather than a silent winner (S44.6).",
+      "description": "What this run writes: three sub-blocks, three purposes - SPEC-LIT S44 -\nand the three keys of S166, off unless named.\n\nThis block was a S13.4 refusal in its entirety until S44, and the reason\nis worth keeping: three of its knobs (`visualisation.fields`,\n`visualisation.precision`, `restart.keep`) had no implementation anywhere\nin the crate, so honouring `format` and `interval` because they happened\nto exist and dropping the other three in silence would have manufactured\nS13.4.1's own defect inside its fix. S44 builds all three\n([`crate::io::output_plan::FieldSelection`],\n[`crate::io::nvdb::Precision`] on both volume writers, and\n[`crate::restart::Checkpoints`]) and then honours the block whole.\n\nResolution, and every S13.4 refusal, is\n[`crate::io::output_plan::OutputPlan::from_json`]. A case that carries\nthis block must NOT also name `-output`/`-writeInterval`/`-restartWrite`\non the command line: those are the same settings said twice, and naming\nboth is an error rather than a silent winner (S44.6).",
       "type": "object",
       "properties": {
+        "average": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonOutputAverage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "exact": {
           "anyOf": [
             {
@@ -2219,6 +2278,24 @@
               "type": "null"
             }
           ]
+        },
+        "forces": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/JsonOutputForce"
+          }
+        },
+        "probes": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/JsonOutputProbe"
+          }
         },
         "restart": {
           "anyOf": [
@@ -2242,6 +2319,129 @@
         }
       },
       "additionalProperties": false
+    },
+    "JsonOutputAverage": {
+      "description": "The mean in time, and the resolved variance - SPEC-LIT §166.6.",
+      "type": "object",
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "from": {
+          "description": "The time the average starts, s; absent is 0.",
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        },
+        "variance": {
+          "description": "Also the variance of each field, and of `U` its six resolved stresses.",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "fields"
+      ]
+    },
+    "JsonOutputForce": {
+      "description": "The force and moment of the fluid on named patches - SPEC-LIT §166.3.",
+      "type": "object",
+      "properties": {
+        "about": {
+          "description": "The point the moment is taken about, `[x, y, z]`, m; `centre` is read\nas the same key.",
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "interval": {
+          "description": "Steps between rows; absent is 1.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "description": "Letters, digits and `_`; it names the columns of `forces.csv`.",
+          "type": "string"
+        },
+        "patches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "pressure": {
+          "description": "`full` (default) or `solved`: the whole pressure, or the solver's own\nvariable without its hydrostatic part.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reference": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonForceReference"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "patches",
+        "about"
+      ]
+    },
+    "JsonOutputProbe": {
+      "description": "One point whose fields are written every step - SPEC-LIT §166.2.",
+      "type": "object",
+      "properties": {
+        "fields": {
+          "description": "Names of fields the run solves, `U` among them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "interval": {
+          "description": "Steps between rows; absent is 1.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "description": "Letters, digits and `_`; it names the columns of `probes.csv`.",
+          "type": "string"
+        },
+        "point": {
+          "description": "`[x, y, z]`, m, in the case's coordinates.",
+          "type": "array",
+          "items": {
+            "type": "number",
+            "format": "double"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "point",
+        "fields"
+      ]
     },
     "JsonParcels": {
       "description": "The `parcels` block. Every key but `capacity` and `injectors` is optional,\nand an absent key is the library's `Default` (SPEC-LIT §137.2), except\nwhere §137.6 says otherwise.",
@@ -2532,6 +2732,7 @@
           ]
         },
         "T": {
+          "description": "`T`'s own condition. A `wall` without one takes its wall treatment's `thermalWallFunction`, which in a\nlaminar run holds it at the temperature it starts with; an insulated wall states `zeroGradient`.",
           "anyOf": [
             {
               "$ref": "#/$defs/ScalarBc"
@@ -2701,7 +2902,7 @@
       ]
     },
     "JsonPhaseChange": {
-      "description": "`vof.phaseChange`: one mass-transfer model with its coefficients, by\ntheir dictionary spellings. Kunz, Merkle and SchnerrSauer are the\ncavitation models of SPEC-LIT 20.8 (no `initial.T`); Lee is SPEC-LIT\n20.9's thermal model (needs `initial.T`).",
+      "description": "`vof.phaseChange`: one mass-transfer model with its coefficients, by\ntheir dictionary spellings. Kunz, Merkle and SchnerrSauer are the\ncavitation models of SPEC-LIT 20.8 (no `initial.T`); Lee is SPEC-LIT\n20.9's thermal model and InterfaceHeat 20.16's (both need `initial.T`).",
       "oneOf": [
         {
           "type": "object",
@@ -2857,6 +3058,92 @@
             "latentHeat",
             "rEvap",
             "rCond"
+          ]
+        },
+        {
+          "description": "The heat conducted to the interface over the latent heat.",
+          "type": "object",
+          "properties": {
+            "TSat": {
+              "description": "Saturation temperature, K.",
+              "type": "number",
+              "format": "double"
+            },
+            "initialAge": {
+              "description": "s, at least 0 (the default): the layer's age at a first start; with\n`layer` `age`.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "kinetics": {
+              "description": "`none` (the default: the interface at `TSat`), `Tanasawa` or\n`Schrage`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "latentHeat": {
+              "description": "J/kg.",
+              "type": "number",
+              "format": "double"
+            },
+            "layer": {
+              "description": "How the surface's thermal layer is found: `none` (the default) by\nthe cells, `age` by its law, on cells of any size (SPEC-LIT 20.17).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model": {
+              "type": "string",
+              "const": "InterfaceHeat"
+            },
+            "molarMass": {
+              "description": "kg/mol; with `Tanasawa` and `Schrage`.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "pRef": {
+              "description": "The vapour's pressure, Pa, whose saturation temperature is `TSat`;\nwith `Schrage`.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "renewal": {
+              "description": "With `layer` `age`: `breaking` (the default) renews a surface that\nbreaks, from the energy the liquid loses; `none` does not. Without\ngravity, a viscosity of the liquid, or beside a turbulence closure\nit is `none` (SPEC-LIT 20.17).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sigma": {
+              "description": "Accommodation coefficient, above 0 and at most 1; with `Tanasawa`\nand `Schrage`.",
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "double"
+            },
+            "strain": {
+              "description": "With `layer` `age`: `resolved` strains the layer by the velocity on\nthe cells; `none` (the default) leaves that out, since a wave gives\nback what it strains.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "model",
+            "TSat",
+            "latentHeat"
           ]
         }
       ]
@@ -3553,6 +3840,7 @@
           "default": 1000
         },
         "preconditioner": {
+          "description": "`none`, `diagonal`, `DIC`, `DILU`; `GAMG` on the pressure (SPEC-LIT\n141.7); `cartesianMG` on `p_rgh` of `ofgpu-vof` with solver `PCG`, on a\nmesh that is a full box of cells (SPEC-LIT 20.18).",
           "type": "string"
         },
         "relTol": {
@@ -3870,11 +4158,120 @@
       },
       "additionalProperties": false
     },
+    "JsonTankAxes": {
+      "description": "One list of harmonics per axis; an absent axis does not move.",
+      "type": "object",
+      "properties": {
+        "x": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JsonTankHarmonic"
+          }
+        },
+        "y": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JsonTankHarmonic"
+          }
+        },
+        "z": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JsonTankHarmonic"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "JsonTankHarmonic": {
+      "description": "`amplitude sin(2 pi t/period + phase)`.",
+      "type": "object",
+      "properties": {
+        "amplitude": {
+          "description": "m for a translation, degrees for a rotation.",
+          "type": "number",
+          "format": "double"
+        },
+        "period": {
+          "description": "s, above zero.",
+          "type": "number",
+          "format": "double"
+        },
+        "phase": {
+          "description": "Degrees; default 0.",
+          "type": "number",
+          "format": "double",
+          "default": 0.0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "amplitude",
+        "period"
+      ]
+    },
+    "JsonTankMotion": {
+      "description": "The motion of the tank (SPEC-LIT 20.14): `translation` and/or `rotation`\nas sums of harmonics, or `table`. `ofgpu-vof` solves in the frame fixed to\nthe tank, so the mesh does not move.",
+      "type": "object",
+      "properties": {
+        "centre": {
+          "description": "The centre of rotation, m, in the mesh's coordinates. Required with a\nrotation or a table.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "number",
+            "format": "double"
+          },
+          "maxItems": 3,
+          "minItems": 3
+        },
+        "rampTime": {
+          "description": "The harmonics grow from rest over this time, s; 0 (the default) for\nnone. Not beside a table.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "rotation": {
+          "description": "Angles about the inertial axes, DEGREES, applied about x, then y, then\nz.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonTankAxes"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "table": {
+          "description": "A file of rows `t tx ty tz rx ry rz` (s, m, degrees), beside the file\nthat names it; each column becomes a natural cubic spline.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "translation": {
+          "description": "Displacement of the centre along the inertial axes, m.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonTankAxes"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "JsonTurbulence": {
       "type": "object",
       "properties": {
         "coeffs": {
-          "description": "SPEC-LIT §134.8 (CHR-16): a RAS model's coefficients by their\nOpenFOAM names, lowered into `RAS/<model>Coeffs/<name>`, which\n`model_coeff` reads; kEpsilon only (Cmu, C1, C2, C3, sigmak,\nsigmaEps).",
+          "description": "SPEC-LIT §165.4: a model's coefficients by their dictionary names,\nlowered to where the dictionary route reads them; the keys per model\nare `models::registry::JSON_COEFF_KEYS` (kEpsilon's six since §134.8,\nand every RAS and LES model since T20-TRB-06b).",
           "type": "object",
           "additionalProperties": {
             "type": "number",
@@ -4107,6 +4504,13 @@
             }
           ]
         },
+        "interfaceGravity": {
+          "description": "Where gravity's face force takes g . x: `mixture` (default), at the\nface, or `sharp`, on the interface (SPEC-LIT 20.15).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "marangoni": {
           "description": "Thermal Marangoni (SPEC-LIT 20.7, 87); needs `initial.T`.",
           "anyOf": [
@@ -4118,8 +4522,19 @@
             }
           ]
         },
+        "motion": {
+          "description": "The tank's motion (SPEC-LIT 20.14); absent, the tank stands still.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonTankMotion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "phaseChange": {
-          "description": "Mass transfer between the phases (SPEC-LIT 20.8, 20.9); phase 1 is\nthe liquid.",
+          "description": "Mass transfer between the phases (SPEC-LIT 20.8, 20.9, 20.16); phase 1 is\nthe liquid.",
           "anyOf": [
             {
               "$ref": "#/$defs/JsonPhaseChange"

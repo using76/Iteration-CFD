@@ -78,10 +78,11 @@ const EMPTY_MESH_DRAFT: MeshDraft = { mode: 'preset', preset: null, cells: null,
 export function meshDraftOf(cmd: OpenMeshDialog, prev: MeshDraft | null): MeshDraft {
   const d: MeshDraft = { ...(prev ?? EMPTY_MESH_DRAFT) }
   if (cmd.preset != null) d.preset = cmd.preset
-  if (cmd.outputDir != null) d.outputDir = cmd.outputDir
-  if (cmd.config != null) d.config = cmd.config
-  if (cmd.layoutDir != null) d.layoutDir = cmd.layoutDir
-  if (cmd.check != null) d.check = cmd.check
+  // null clears a text field, as guiMesh.ts reads it.
+  if (cmd.outputDir !== undefined) d.outputDir = cmd.outputDir
+  if (cmd.config !== undefined) d.config = cmd.config
+  if (cmd.layoutDir !== undefined) d.layoutDir = cmd.layoutDir
+  if (cmd.check !== undefined) d.check = cmd.check
   if (cmd.dryRun != null) d.dryRun = cmd.dryRun
   if (cmd.cells != null) d.cells = typeof cmd.cells === 'number' ? [cmd.cells, cmd.cells, cmd.cells] : [cmd.cells[0], cmd.cells[1], cmd.cells[2]]
   else if (d.cells) d.cells = [d.cells[0], d.cells[1], d.cells[2]]
@@ -503,6 +504,14 @@ export function createUiBridge(deps: UiBridgeDeps) {
           if (p) u.openGeometryTab(p)
           else if (open) u.activateTab(open.id)
           else return { ok: false, error: 'INVALID (open_tab): kind "geometry" needs path (a workspace .stl, .obj or .step file)' }
+        } else if (k.includes('tank')) {
+          // Without a path: the form of a new tank.
+          u.openTankTab(cmd.path ?? '')
+        } else if (k.includes('monitor')) {
+          const open = u.tabs.find((t) => t.kind === 'monitors')
+          if (cmd.path) u.openMonitorTab(cmd.path)
+          else if (open) u.activateTab(open.id)
+          else return { ok: false, error: 'INVALID (open_tab): kind "monitors" needs path (a .jsonc case or a case directory)' }
         } else if (k.includes('campaign')) {
           const p = cmd.path ?? cmd.label
           const open = u.tabs.find((t) => t.kind === 'campaign')
@@ -512,7 +521,7 @@ export function createUiBridge(deps: UiBridgeDeps) {
         } else
           return {
             ok: false,
-            error: `INVALID (open_tab): tab kind "${cmd.kind}" does not exist on this screen; kinds: viewer, residuals, metrics, logs, problems, geometry, campaign`,
+            error: `INVALID (open_tab): tab kind "${cmd.kind}" does not exist on this screen; kinds: viewer, residuals, metrics, logs, problems, geometry, campaign, tank, monitors`,
           }
         return { ok: true }
       }

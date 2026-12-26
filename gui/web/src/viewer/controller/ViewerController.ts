@@ -13,6 +13,7 @@ import {
   type FieldInfo,
   type GeometryBounds,
   type IsoSurfaceInfo,
+  type ViewerNote,
   type StreamlineInfo,
   type PlaneCutInfo,
   type PointLocateInfo,
@@ -21,6 +22,7 @@ import {
   type ViewerResult,
   type ViewerState,
 } from '@cfd/shared'
+import { defaultFieldOf } from '@cfd/shared'
 import { DatasetLoader, LoadError, scopedKey, type LoadedDataset, type LoaderOptions } from '../data/DatasetLoader'
 import type { DatasetTransport } from '../data/transport'
 import { colormapTable, effectiveRange, type ColorTable } from '../gpu/colormaps'
@@ -65,9 +67,9 @@ export interface ProbeHit {
   /** Cell centre when known; see centerFor(). */
   center: [number, number, number] | null
   /**
-   * How a world point found the cell, when the server located it (docs/17 STU-13): 'contains' when a
-   * convex cell holds the point exactly, 'nearest-centre' when only warped or non-convex cells could
-   * and the nearest centre among them answers. Absent for a pixel pick or a lattice lookup.
+   * How a world point found the cell, when the server located it (docs/17 STU-13): 'contains' when the
+   * cell holds the point, 'nearest-centre' when no cell does and the nearest centre of a warped or
+   * non-convex cell whose box holds it answers. Absent for a pixel pick or a lattice lookup.
    */
   located?: 'contains' | 'nearest-centre'
 }
@@ -75,6 +77,8 @@ export interface ProbeHit {
 export type ProbeOutcome =
   | { ok: true; hit: ProbeHit }
   | { ok: false; code: 'NO_VIEWER' | 'NO_DATASET' | 'NO_STRUCTURED_GRID' | 'MISS' | 'LOCATE_FAILED'; message: string }
+
+const noteText = (notes: readonly ViewerNote[], locale: 'ko' | 'en'): string | null => (notes.length ? notes.map((n) => n[locale]).join(locale === 'ko' ? ' ' : '; ') : null)
 
 type Listener = (state: ViewerState) => void
 
@@ -101,6 +105,8 @@ export class ViewerController {
   private cameraUnsub: (() => void) | null = null
   private loading = false
   private message: string | null = null
+  /** What the message says when it is notes: both languages, for the screen. */
+  private notes: ViewerNote[] = []
   private queue: Promise<unknown> = Promise.resolve()
   private readonly listeners = new Set<Listener>()
   private readonly mountWaiters: ((mounted: boolean) => void)[] = []
@@ -138,6 +144,11 @@ export class ViewerController {
 
   getState(): ViewerState {
     return this.snapshot()
+  }
+
+  /** The message in the screen's language; state.message is its English form, which the agent reads. */
+  messageIn(locale: 'ko' | 'en'): string | null {
+    return this.message !== null && this.message === noteText(this.notes, 'en') ? noteText(this.notes, locale) : this.message
   }
 
   subscribe(listener: Listener): () => void {
@@ -190,6 +201,14 @@ export class ViewerController {
     const cell = this.view.pick(clientX, clientY)
     if (cell < 0) return { ok: false, code: 'MISS', message: 'no cell under that point' }
     return { ok: true, hit: { cell, value: this.valueAt(cell), field: this.field?.name ?? null, center: this.centerFor(cell, null) } }
+  }
+
+  /** The centre of a picked cell that the viewer itself does not know: the server's, where it has the cells (GUI-14); else null. */
+  async centreOfPicked(cell: number): Promise<[number, number, number] | null> {
+    const ds = this.dataset
+    if (!ds) return null
+    const centre = await this.loader.centre(ds.manifest, cell).catch(() => null)
+    return this.dataset === ds ? centre : null
   }
 
   /** Cell containing a world point (structured grids only) and the coloured field's value there. */
@@ -321,6 +340,8 @@ export class ViewerController {
         return this.addPlane(cmd)
       case 'addIsoSurface':
         return this.addIso(cmd)
+      case 'addPlate':
+        return this.addPlate(cmd)
       case 'addStreamlines':
         return this.addStreamlines(cmd)
       case 'addGlyphs':
@@ -370,10 +391,13 @@ export class ViewerController {
       this.streams.clear()
       this.timeIndex = this.resolveTime(cmd.timeIndex ?? 'last')
       this.display.patches = this.defaultPatches()
-      const wanted = cmd.field ?? 'U'
+      const wanted = cmd.field ?? defaultFieldOf(ds.manifest.fields.map((f) => f.name))
       const info = this.findField(wanted) ?? ds.manifest.fields[0] ?? null
       this.field = info ? selectionFor(info) : null
-      const fallbackNote = cmd.field && !this.findField(cmd.field) ? `field "${cmd.field}" not found; showing ${info?.name ?? 'geometry only'}. Available: ${this.fieldNames()}` : null
+      const fallbackNote =
+        cmd.field && !this.findField(cmd.field)
+          ? { ko: `"${cmd.field}" 값이 이 결과에 없어 ${info ? `${info.name} 값` : '모양만'} 보여 줍니다. 있는 값: ${this.fieldNames()}`, en: `field "${cmd.field}" not found; showing ${info?.name ?? 'geometry only'}. Available: ${this.fieldNames()}` }
+          : null
       if (this.view) {
         this.view.clearLayers()
         this.view.setDataset(ds, this.display.patches)
@@ -383,7 +407,10 @@ export class ViewerController {
       await this.refreshColoring()
       this.prefetchNeighbours()
       this.applyCamera({ preset: 'fit', position: null, target: null, projection: null })
-      this.message = fallbackNote ?? (ds.manifest.warnings.length ? ds.manifest.warnings.join('; ') : null)
+      // With nothing to show at all the result's own words are the reason, and "not there" says no more.
+      const own = ds.manifest.warnings
+      this.notes = fallbackNote && !(own.length && !ds.manifest.fields.length) ? [...own, fallbackNote] : own
+      this.message = noteText(this.notes, 'en')
     } finally {
       this.setLoading(false, null)
     }
@@ -543,7 +570,7 @@ export class ViewerController {
     // A polyMesh with no lattice is contoured on the server (SPEC-LIT §148.2).
     if (this.isServerIso()) {
       const info = this.requireField(cmd.field)
-      await this.upsertLayer({ id: this.layerId(cmd.id ?? null, 'iso'), type: 'iso', field: info.name, values: cmd.values })
+      await this.upsertLayer({ id: this.layerId(cmd.id ?? null, 'iso'), type: 'iso', field: info.name, values: cmd.values, opacity: cmd.opacity ?? 1, color: cmd.color ?? null, label: cmd.label ?? null })
       return
     }
     const ds = this.requireGrid()
@@ -554,7 +581,18 @@ export class ViewerController {
     // the grid's own index and are fine.
     if (ds.manifest.grid?.index) throw new ViewerError('NO_STRUCTURED_GRID', 'ISO_CUTCELL: iso-surfaces are not available on a cut-cell mesh yet; slices, streamlines and glyphs are')
     const info = this.requireField(cmd.field)
-    await this.upsertLayer({ id: this.layerId(cmd.id ?? null, 'iso'), type: 'iso', field: info.name, values: cmd.values })
+    await this.upsertLayer({ id: this.layerId(cmd.id ?? null, 'iso'), type: 'iso', field: info.name, values: cmd.values, opacity: cmd.opacity ?? 1, color: cmd.color ?? null, label: cmd.label ?? null })
+  }
+
+  /** The part of every cell that is inside the tank, of a result that states one (ofgpu-ultrafast). */
+  private tankShare(): FieldRef | null {
+    return this.dataset?.manifest.fields.some((f) => f.name === 'open' && f.components === 1) ? this.fieldRef('open') : null
+  }
+
+  private async addPlate(cmd: Extract<ViewerCommand, { type: 'addPlate' }>): Promise<void> {
+    const nodes = this.requireGrid().grid!.nodes[AXIS_INDEX[cmd.axis]]
+    const position = nodes.reduce((best, v) => (Math.abs(v - cmd.position) < Math.abs(best - cmd.position) ? v : best), nodes[0])
+    await this.upsertLayer({ id: this.layerId(cmd.id ?? null, 'plate'), type: 'plate', axis: cmd.axis, position, min: cmd.min ?? null, max: cmd.max ?? null, holes: cmd.holes ?? [], label: cmd.label ?? null })
   }
 
   private async addStreamlines(cmd: Extract<ViewerCommand, { type: 'addStreamlines' }>): Promise<void> {
@@ -614,6 +652,7 @@ export class ViewerController {
     }
     const result = await this.compute().run(req)
     if (result.op === 'plane' && result.width === 0) throw new ViewerError('INVALID', 'the plane does not intersect the domain')
+    if (spec.type === 'plate' && result.op === 'iso' && result.triangleCount === 0) throw new ViewerError('INVALID', 'no part of the plate is inside the tank')
     if (result.op === 'cut' && result.triangleCount === 0) throw new ViewerError('INVALID', 'the plane does not intersect the domain (a plane on a domain wall must face away from the domain)')
     entry.result = result
     entry.summary = summarize(entry.spec, result)
@@ -735,8 +774,12 @@ export class ViewerController {
       }
       case 'iso': {
         const info = this.requireField(spec.field)
-        return { op: 'iso', grid, field: { ...this.fieldRef(info.name)!, component: 'magnitude' }, values: spec.values }
+        // A liquid, and the tank that holds it, are bodies: closed where they end at the tank's wall or at a side of the block.
+        const liquid = info.name.startsWith('alpha.')
+        return { op: 'iso', grid, field: { ...this.fieldRef(info.name)!, component: 'magnitude' }, values: spec.values, closed: liquid || info.name === 'open', within: liquid || info.name === 'open' ? this.tankShare() : null }
       }
+      case 'plate':
+        return { op: 'plate', grid, axis: AXIS_INDEX[spec.axis], position: spec.position, min: spec.min, max: spec.max, holes: spec.holes, within: this.tankShare() }
       case 'streamlines': {
         const ref = this.fieldRef(spec.field)!
         const empty = ds.manifest.grid?.emptyAxis ?? null

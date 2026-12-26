@@ -5,6 +5,7 @@
 import { create } from 'zustand'
 import type { GeometryInfo, GeometrySolid, UiGeometryState } from '@cfd/shared'
 import { api } from '../api/rest'
+import { fsEvents } from './fsEvents'
 
 export type Vec3 = [number, number, number]
 /** 16 entries, ROW-major: element (r, c) is m[4*r + c]; the last row is 0 0 0 1. */
@@ -385,5 +386,32 @@ export function uiGeometryState(s: GeometryEditState): UiGeometryState {
     selected: s.selected == null ? null : displayName(s, s.selected),
     edits: s.cursor,
     dirty: s.cursor > 0 || Object.keys(s.names).length > 0,
+  }
+}
+
+/** Load a tab's geometry, and again whenever its file is written over (a boolean's result is written to the same name each time). Returns what stops it. */
+export function followGeometry(path: string): () => void {
+  let turn = 0
+  const load = async () => {
+    const mine = ++turn
+    const store = useGeometryStore.getState
+    store().begin(path)
+    try {
+      // geometry/open answers { id, info }; import-step answers the info itself (with the STEP provenance folded in).
+      const res = /\.ste?p$/i.test(path) ? await api.geometryImportStep(path) : await api.geometryOpen(path)
+      if (mine !== turn) return
+      const info = 'info' in res ? res.info : res
+      store().setLoaded(path, { id: info.id, info })
+    } catch (err) {
+      if (mine === turn) store().setError(path, err instanceof Error ? err.message : String(err))
+    }
+  }
+  void load()
+  const off = fsEvents.subscribe((paths) => {
+    if (paths.includes(path)) void load()
+  })
+  return () => {
+    turn = -1
+    off()
   }
 }

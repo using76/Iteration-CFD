@@ -21,6 +21,10 @@ let latticeId: string
 beforeAll(async () => {
   workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'cfd-uiso-'))
   await makeSphereInBox(path.join(workspace, 'warped'), { warp: true })
+  for (const time of (await fs.readdir(path.join(workspace, 'warped'))).filter((d) => Number.isFinite(Number(d)))) {
+    const file = path.join(workspace, 'warped', time, 'p')
+    await fs.writeFile(path.join(path.dirname(file), 'alpha.liquid'), (await fs.readFile(file, 'latin1')).replace(/object\s+p;/, 'object alpha.liquid;'), 'latin1')
+  }
   await makeSphereInBox(path.join(workspace, 'lattice'))
   const config = loadConfig({ CFD_WORKSPACE: workspace, CFD_GUI_DIR: path.join(workspace, 'gui'), CFD_DEMO: '1' })
   service = createDatasetService({ config, workers: 2 })
@@ -60,6 +64,13 @@ describe('iso-surfaces of a non-lattice polyMesh', () => {
     expect(same(f32((await service.blob(warpedId, info.normals.key))!), Float32Array.from(ref.triNormals))).toBe(true)
     expect(await service.iso(warpedId, { field: 'p', timeIndex: 0, values: [227.5] })).toBe(info)
     expect(info.key).toMatch(/^iso\.[0-9a-f]{16}$/)
+  })
+
+  test('a liquid is a body: the same surface, closed on the sides of the mesh', async () => {
+    const ask = (field: string) => service.iso(warpedId, { field, timeIndex: 0, values: [227.5] })
+    const [p, liquid] = [await ask('p'), await ask('alpha.liquid')]
+    expect(liquid.area).toBe(p.area)
+    expect(liquid.triangleCount).toBeGreaterThan(p.triangleCount)
   })
 
   test('a value outside the field stores an empty surface', async () => {

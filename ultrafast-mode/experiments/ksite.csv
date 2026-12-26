@@ -1,0 +1,12 @@
+# Table I of Moran, McNelis, Kudlac, Haberbusch and Satornino, NASA TM-106625 (1994): the tests pressed up with cold hydrogen
+# gas in % of the volume, pressures in psia, hold in s, gas added in lbm and its temperature in R, collapse in %, steepest fall in psi/s
+reading,hertz,inch,gas,before,after,hold,added,entering,lowest,collapse,steepest
+877,0.95,0.5,13,14.6,36.1,14,0.382,81,22.1,65,1.11
+869,0.95,0.5,33,15.4,35.4,28,0.816,71,29.5,29,0.11
+886,0.95,0.5,51,14.9,35.7,16,1.052,76,31.2,21,0.08
+892,0.74,1.5,13,15.3,35.8,13,0.366,72,18.9,80,1.04
+878,0.74,1.5,15,14.6,35.7,17,0.417,76,18.1,83,1.57
+893,0.74,1.5,31,15.1,35.7,13,0.641,78,18.2,83,2.49
+870,0.74,1.5,36,14.6,35.5,27,0.813,74,18.0,84,2.55
+895,0.74,1.5,51,14.8,35.4,14,0.973,83,19.4,77,0.48
+887,0.74,1.5,54,14.7,35.7,19,0.899,111,19.4,78,0.34

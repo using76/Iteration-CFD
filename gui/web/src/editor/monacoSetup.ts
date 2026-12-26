@@ -10,7 +10,8 @@ import { api } from '../api/rest'
 let configured = false
 let schemaPromise: Promise<void> | null = null
 
-export const CASE_SCHEMA_FILE_MATCH = ['**/cases/**/*.jsonc', '**/*.cfd.jsonc']
+/** case-1.json is not the schema of a multi-region or a data-centre case; the server checks those against their own. */
+export const CASE_SCHEMA_FILE_MATCH = ['**/cases/**/*.jsonc', '**/*.cfd.jsonc', '!**/*.cht.jsonc', '!**/*.dc.jsonc']
 
 export function fileUri(path: string): string {
   return `file:///${path.replace(/^\/+/, '')}`

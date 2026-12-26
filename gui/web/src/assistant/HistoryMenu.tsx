@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from 'react'
-import { useDismiss, useT } from '../app/hooks'
+import { sessionTitle } from '@cfd/shared'
+import { useDismiss, useLocale, useT } from '../app/hooks'
 import { Icon } from '../components/common/Icon'
 import { useSessionStore } from '../state/sessionStore'
 import { actions } from '../ws/actions'
 
 export function HistoryMenu({ open, onClose }: { open: boolean; onClose: () => void }) {
   const t = useT()
+  const locale = useLocale()
   const sessions = useSessionStore((s) => s.sessions)
   const current = useSessionStore((s) => s.currentSessionId)
   const [renaming, setRenaming] = useState<{ id: string; title: string } | null>(null)
@@ -48,7 +50,7 @@ export function HistoryMenu({ open, onClose }: { open: boolean; onClose: () => v
               }}
               title={`${s.messageCount} · ${new Date(s.updatedAt).toLocaleString()}`}
             >
-              {s.title || s.id}
+              {s.title ? sessionTitle(locale, s.title) : s.id}
             </button>
           )}
           <button className="icon-btn" onClick={() => setRenaming({ id: s.id, title: s.title })} title={t('assistant.rename')}>

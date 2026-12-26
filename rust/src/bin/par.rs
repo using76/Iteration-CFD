@@ -1509,6 +1509,12 @@ fn run() -> Result<()> {
     // only; the controls are named in N1 below.
     let (m, _cc, lowered) = common::load_case(&args.case)?;
     common::refuse_motion_block(lowered.as_ref(), "ofgpu-par")?;
+    if let Some(key) = lowered.as_ref().and_then(|l| l.output.as_ref()).and_then(|o| o.monitor_key()) {
+        return Err(Error::Refused(format!(
+            "output.{key}: ofgpu-par writes no probe, force or average; the programs that do are listed \
+             in SPEC-LIT §166.1"
+        )));
+    }
     for &np in &args.nps {
         if np > m.n_cells {
             return Err(Error::Config(format!(

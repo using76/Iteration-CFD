@@ -63,6 +63,10 @@ pub enum Preconditioner {
     /// without one refuses the request by name, as `DIC` without a
     /// colouring does.
     Gamg = 4,
+    /// The geometric V-cycle of a Cartesian box (SPEC-LIT 141.13), attached
+    /// with `SolverWorkspace::set_cartesian_mg`. `ofgpu-vof` builds it for
+    /// `p_rgh` with `solver PCG`; nothing else takes it.
+    CartesianMg = 5,
 }
 
 impl Preconditioner {
@@ -87,6 +91,16 @@ impl Preconditioner {
             // equation with the settings of SPEC-LIT 141.7.
             "GAMG" => Ok(Preconditioner::Gamg),
 
+            // SPEC-LIT 20.18: known, and `ofgpu-vof`'s pressure only.
+            "cartesianMG" => unsupported_note(
+                "solvers/<var>/preconditioner",
+                s,
+                &["none", "diagonal", "DIC", "DILU", "GAMG (pressure equation only)"],
+                "cartesianMG preconditions PCG on p_rgh of ofgpu-vof only (SPEC-LIT 20.18)",
+                "diagonal (Jacobi)",
+                Preconditioner::Diagonal,
+            ),
+
             // Recognised, not implemented, and anything unrecognised: both
             // are errors naming the setting (SPEC-LIT 13.4), and both are
             // downgraded by -permissive.
@@ -108,7 +122,17 @@ impl Preconditioner {
             Preconditioner::Dic => "DIC",
             Preconditioner::Dilu => "DILU",
             Preconditioner::Gamg => "GAMG",
+            Preconditioner::CartesianMg => "cartesianMG",
         }
+    }
+
+    /// [`Self::from_name`] for the equation `var`: `p_rgh`, which `ofgpu-vof`
+    /// alone solves, also takes `cartesianMG` (SPEC-LIT 20.18).
+    pub fn from_name_for(s: &str, var: &str) -> Result<Preconditioner> {
+        if s == "cartesianMG" && var == "p_rgh" {
+            return Ok(Preconditioner::CartesianMg);
+        }
+        Self::from_name(s)
     }
 }
 
@@ -864,6 +888,11 @@ pub struct TurbulenceControls {
     /// of it: `steady == ddt.is_steady()` always.
     pub steady: bool,
     pub delta_t: Scalar,
+
+    /// SPEC-LIT 20.6: the model's sources see no dilatation - `div u` stays
+    /// zero and `grad U` is made deviatoric. For a flux whose divergence is
+    /// the volume phase change makes at a surface; no case entry sets it.
+    pub ignore_dilatation: bool,
 }
 
 impl Default for TurbulenceControls {
@@ -894,6 +923,7 @@ impl Default for TurbulenceControls {
             lts: crate::timescheme::LtsControls::default(),
             steady: true,
             delta_t: 1.0,
+            ignore_dilatation: false,
         }
     }
 }
@@ -1624,7 +1654,7 @@ pub fn read_solver_controls(
     };
     if let Some(raw) = fv_solution.get(&pc_key) {
         if let Some(tok) = raw.split_whitespace().next() {
-            sc.precon = Preconditioner::from_name(tok)?;
+            sc.precon = Preconditioner::from_name_for(tok, var)?;
         }
     }
 
@@ -1848,7 +1878,7 @@ fn read_fv_schemes(
     Ok(())
 }
 
-fn read_control_dict(c: &mut CaseControls, d: &FoamDict) -> Result<()> {
+fn read_control_dict(c: &mut CaseControls, d: &FoamDict, adaptive: bool) -> Result<()> {
     c.turb.delta_t = d.scalar("deltaT", c.turb.delta_t);
 
     // SPEC-LIT 13.4. `adjustTimeStep yes;` asks the run to choose its own
@@ -1856,12 +1886,13 @@ fn read_control_dict(c: &mut CaseControls, d: &FoamDict) -> Result<()> {
     // `read_case_controls` has such a loop: `ofgpu-plume`, `ofgpu-buoyant`,
     // `ofgpu-k-epsilon`, `ofgpu-k-omega` and `ofgpu-lowmach` all march on a
     // fixed `deltaT`. `ofgpu-vof` DOES adapt, and reads this entry itself
-    // (`VofControls::from_case`) without coming through here.
+    // (`VofControls::from_case`), coming through here with `adaptive` set for
+    // its RAS models' own controls (SPEC-LIT 20.6).
     //
     // Read and refused rather than read and dropped, which is what happened
     // to it for the whole life of this reader - a case asking for an
     // adaptive step got a fixed one and nothing said so.
-    if d.bool("adjustTimeStep", false) {
+    if !adaptive && d.bool("adjustTimeStep", false) {
         crate::io::contract::unsupported_note(
             "controlDict/adjustTimeStep",
             "yes",
@@ -1908,6 +1939,17 @@ fn read_control_dict(c: &mut CaseControls, d: &FoamDict) -> Result<()> {
 /// Fails only if `case_dir` is not an OpenFOAM case; everything else falls
 /// back to the OpenFOAM default.
 pub fn read_case_controls(case_dir: &Path) -> Result<CaseControls> {
+    read_controls(case_dir, false)
+}
+
+/// [`read_case_controls`] for the one driver with an adaptive step:
+/// `controlDict/adjustTimeStep yes` is not refused, and `turb.delta_t` is the
+/// step the run starts at (SPEC-LIT 20.6).
+pub fn read_adaptive_case_controls(case_dir: &Path) -> Result<CaseControls> {
+    read_controls(case_dir, true)
+}
+
+fn read_controls(case_dir: &Path, adaptive: bool) -> Result<CaseControls> {
     let mut c = CaseControls::default();
 
     if !case_dir.join("constant").join("polyMesh").join("owner").exists() {
@@ -2042,7 +2084,7 @@ pub fn read_case_controls(case_dir: &Path) -> Result<CaseControls> {
     let ctrl_d = case_dir.join("system").join("controlDict");
     if ctrl_d.exists() {
         let d = FoamDict::read(&ctrl_d)?;
-        read_control_dict(&mut c, &d)?;
+        read_control_dict(&mut c, &d, adaptive)?;
     }
 
     Ok(c)
@@ -2944,14 +2986,14 @@ mod tests {
 
         let mut steady = CaseControls::default();
         steady.turb.steady = true;
-        read_control_dict(&mut steady, &d).unwrap();
+        read_control_dict(&mut steady, &d, false).unwrap();
         assert_eq!(steady.turb.n_outer_iterations, 5);
         assert_eq!(steady.write_time, "5");
 
         let mut transient = CaseControls::default();
         transient.turb.steady = false;
         transient.turb.ddt = DdtScheme::Euler;
-        read_control_dict(&mut transient, &d).unwrap();
+        read_control_dict(&mut transient, &d, false).unwrap();
         assert_eq!(transient.turb.n_outer_iterations, 500);
         assert!((transient.turb.delta_t - 0.01).abs() < 1e-12);
         assert_ne!(transient.turb.r_delta_t(), 0.0);
@@ -3196,7 +3238,7 @@ mod tests {
     fn lts_controls_come_from_the_control_dict() {
         let d = FoamDict::parse("deltaT 1; maxCo 25; maxDeltaT 0.2;", "controlDict").unwrap();
         let mut c = CaseControls::default();
-        read_control_dict(&mut c, &d).unwrap();
+        read_control_dict(&mut c, &d, false).unwrap();
         assert_eq!(c.lts.co_max, 25.0);
         assert_eq!(c.lts.dt_max, 0.2);
     }

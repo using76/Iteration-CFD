@@ -827,6 +827,26 @@ extern "C" __global__ void turbStrainRateMag
 }
 
 
+//- grad U less a third of its trace on the diagonal, in place (SPEC-LIT 20.6):
+//  what a model reads where the divergence is the volume phase change makes.
+extern "C" __global__ void turbDeviatoric
+(
+    oftensor* __restrict__ gradU,
+    oflabel nCells
+)
+{
+    const oflabel c = OFGPU_TID;
+    if (c >= nCells) return;
+
+    oftensor g = gradU[c];
+    const ofscalar third = (g.xx + g.yy + g.zz)/(ofscalar)3;
+    g.xx -= third;
+    g.yy -= third;
+    g.zz -= third;
+    gradU[c] = g;
+}
+
+
 // ==========================================================================
 //  Two more invariants of grad U - SPEC-LIT S56.2
 //

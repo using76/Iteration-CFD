@@ -136,8 +136,8 @@ use ofgpu::io::schemes::DivEntry;
 use ofgpu::io::polymesh::{build_host_mesh, read_poly_mesh};
 use ofgpu::field::GpuScalarField;
 use ofgpu::models::registry::{
-    realizable_ke_coeffs, refuse_realizable_ke_buoyancy, rng_ke_coeffs, select_turbulence_model,
-    RasModel,
+    k_epsilon_coeffs, realizable_ke_coeffs, refuse_buoyant_k_epsilon_without_gravity,
+    refuse_realizable_ke_buoyancy, rng_ke_coeffs, select_turbulence_model, RasModel,
 };
 use ofgpu::models::{
     KEpsilon, KEpsilonCoeffs, RealizableKe, RealizableKeCoeffs, RngKe, RngKeCoeffs,
@@ -869,8 +869,9 @@ impl PlumeTurbulence<'_> {
             Self::Realizable(m) => m.convergence_measure(gpu),
         }
     }
-    /// The model's name as the case states it (kEpsilon, RNGkEpsilon,
-    /// realizableKE) - for the capture banners (docs/17 A149).
+    /// The model's name (kEpsilon, RNGkEpsilon, realizableKE) - for the
+    /// capture banners (docs/17 A149). A `buoyantKEpsilon` case (SPEC-LIT
+    /// 165.1) is `Standard` here and prints kEpsilon.
     fn case_name(&self) -> &'static str {
         match self {
             Self::Standard(_) => RasModel::KEpsilon.name(),
@@ -895,7 +896,7 @@ fn select_plume_closure(cc: &CaseControls) -> Result<PlumeCoeffs> {
     let selection = select_turbulence_model(cc)?;
     let ke = matches!(
         selection.model,
-        RasModel::KEpsilon | RasModel::RNGkEpsilon | RasModel::RealizableKE
+        RasModel::KEpsilon | RasModel::BuoyantKEpsilon | RasModel::RNGkEpsilon | RasModel::RealizableKE
     );
     if selection.model == RasModel::Laminar || (ke && !selection.active) {
         let what = if selection.model == RasModel::Laminar {
@@ -911,16 +912,13 @@ fn select_plume_closure(cc: &CaseControls) -> Result<PlumeCoeffs> {
         )));
     }
     match selection.model {
-        RasModel::KEpsilon => {
-            let d = KEpsilonCoeffs::default();
-            Ok(PlumeCoeffs::Standard(KEpsilonCoeffs {
-                cmu: model_coeff(cc, "Cmu", d.cmu),
-                c1: model_coeff(cc, "C1", d.c1),
-                c2: model_coeff(cc, "C2", d.c2),
-                c3: model_coeff(cc, "C3", d.c3),
-                sigmak: model_coeff(cc, "sigmak", d.sigmak),
-                sigma_eps: model_coeff(cc, "sigmaEps", d.sigma_eps),
-            }))
+        // SPEC-LIT §165.1: one model under two names, the second refused in a
+        // case without gravity (R1).
+        RasModel::KEpsilon | RasModel::BuoyantKEpsilon => {
+            if selection.model == RasModel::BuoyantKEpsilon {
+                refuse_buoyant_k_epsilon_without_gravity(cc)?;
+            }
+            Ok(PlumeCoeffs::Standard(k_epsilon_coeffs(cc)))
         }
         RasModel::RNGkEpsilon => Ok(PlumeCoeffs::Rng(rng_ke_coeffs(cc)?)),
         RasModel::RealizableKE => {
@@ -931,7 +929,7 @@ fn select_plume_closure(cc: &CaseControls) -> Result<PlumeCoeffs> {
         }
         other => Err(Error::Config(format!(
             "this case asks for the {} model; run it with {} \
-             (ofgpu-plume builds kEpsilon, realizableKE and RNGkEpsilon)",
+             (ofgpu-plume builds kEpsilon, buoyantKEpsilon, realizableKE and RNGkEpsilon)",
             other.name(),
             common::driver_for(other),
         ))),
@@ -2433,6 +2431,38 @@ mod plume_tests {
         let ke = model_case("rke_ke", 8, "    model           kEpsilon;", false);
         run_case(&ke, &flags).expect("kEpsilon without gravity runs");
         assert!(written_k(&ke) != written_k(&rke), "realizableKE wrote kEpsilon's k");
+    }
+
+    /// T-B1 and T-B4 (T20-TRB-06a, SPEC-LIT 165.1): `buoyantKEpsilon` writes
+    /// kEpsilon's files with gravity, is refused without it (R1), and
+    /// `turbulence off` keeps this driver's own refusal.
+    #[test]
+    fn buoyant_k_epsilon_is_k_epsilon_with_gravity_and_refused_without_it() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        // A strict-mode refusal: serialised against the -permissive tests.
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        let flags = ["-iters", "12", "-check", "100"];
+        let line = "    model           buoyantKEpsilon;";
+        let ke = model_case("bke_ke", 8, "    model           kEpsilon;", true);
+        run_case(&ke, &flags).expect("kEpsilon runs");
+        let bke = model_case("bke", 8, line, true);
+        run_case(&bke, &flags).expect("buoyantKEpsilon runs with gravity");
+        assert!(written_state(&ke.join("1")) == written_state(&bke.join("1")), "not kEpsilon's files");
+
+        let refused = |case: &Path| match run_case(case, &flags) {
+            Ok(()) => panic!("the case ran; it must be refused by name"),
+            Err(e) => e.to_string(),
+        };
+        let e = refused(&model_case("bke_g0", 8, line, false));
+        for w in ["buoyantKEpsilon", "without gravity", "Write kEpsilon", "165.1"] {
+            assert!(e.contains(w), "R1 does not say {w:?}: {e}");
+        }
+        let off = model_case("bke_off", 8, line, true);
+        edit_case(&off, "constant/momentumTransport", "    turbulence      on;", "    turbulence      off;");
+        let e = refused(&off);
+        assert!(e.contains("turbulence off") && e.contains("ofgpu-buoyant or ofgpu-lowmach"), "R2: {e}");
     }
 
     /// `-graph` captures the variants' correction the way it captures

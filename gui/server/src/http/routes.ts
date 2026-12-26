@@ -3,8 +3,9 @@
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
-import { BINARIES, ChatRequestSchema, DEFAULT_SESSION_SETTINGS, LlmSettingsPatchSchema, ONTOLOGY, PIPELINES, MESH_PRESETS, MODELS, RunPrecisionSchema, UiCommandSchema, type LlmStateView, type Principal, type ServerHello, type StartRunRequest } from '@cfd/shared'
+import { BINARIES, TANK_EXAMPLE_IDS, ChatRequestSchema, DEFAULT_SESSION_SETTINGS, LlmSettingsPatchSchema, ONTOLOGY, PIPELINES, MESH_PRESETS, MODELS, RunPrecisionSchema, TankFormSchema, UiCommandSchema, type LlmStateView, type Principal, type ServerHello, type StartRunRequest } from '@cfd/shared'
 import type { AgentService } from '../agent/types.js'
 import type { LlmSettingsHandle } from '../agent/llmSettings.js'
 import type { ServerConfig } from '../config.js'
@@ -19,6 +20,11 @@ import { geometryEdit, geometryImportStep } from '../tools/geomTool.js'
 import { geometryStlBoolean } from '../tools/geometryBoolean.js'
 import { readBoundaryTable, setPatchAt } from '../tools/guiBoundary.js'
 import { validateCaseBuffer } from '../tools/guiCase.js'
+import { MonitorSpecSchema, monitorCsv, monitorResults, readMonitorCase, saveMonitor } from '../tools/monitor.js'
+import { readTank, saveTank, tankFluidReply, tankResults } from '../tools/tank.js'
+import { tankSea } from '../tools/tankSea.js'
+import { startTankStill } from '../tools/tankStill.js'
+import { checkTankMap, openMapRow, tankMap } from '../tools/tankMap.js'
 import type { ToolContext, ToolResult } from '../tools/context.js'
 import type { CaseSchema } from '../registry/schema.js'
 import { readCaseJsonc } from '../formats/casejsonc.js'
@@ -96,7 +102,7 @@ function httpToolContext(deps: ApiDeps, root: string): ToolContext {
 /** Turns a refused ToolResult into the HTTP answer the Geometry tab reads. */
 function toolHttpError(r: ToolResult): HttpError {
   const code = r.error?.code ?? 'INVALID'
-  const status = code === 'NOT_FOUND' ? 404 : code === 'EXISTS' ? 409 : code === 'OUTSIDE_WORKSPACE' ? 403 : 400
+  const status = code === 'NOT_FOUND' ? 404 : code === 'EXISTS' || code === 'CONFLICT' ? 409 : code === 'OUTSIDE_WORKSPACE' ? 403 : 400
   return new HttpError(status, r.error?.message ?? 'tool failed', { code })
 }
 
@@ -112,6 +118,14 @@ function engineFailureStatus(code: string): number {
   if (['ALREADY_APPLIED', 'EXPIRED', 'REJECTED', 'NOT_APPLICABLE', 'NOT_RENDERED', 'NOT_AUTHORISED'].includes(code)) return 409
   return 400
 }
+
+const TankSaveSchema = z.object({ path: z.string(), form: TankFormSchema, baseHash: z.string().nullable(), create: z.boolean(), example: z.enum(TANK_EXAMPLE_IDS).nullish() })
+
+const MonitorSaveSchema = z.object({ path: z.string(), spec: MonitorSpecSchema, baseHash: z.string().nullable() })
+const TankStillSchema = z.object({ path: z.string(), label: z.string().max(200).nullable(), sessionId: z.string().nullable() })
+const TankSeaSchema = z.object({ path: z.string(), form: TankFormSchema })
+const TankMapCheckSchema = z.object({ path: z.string(), over: z.array(z.string().min(3)).min(1).max(20) })
+const TankMapCaseSchema = z.object({ path: z.string(), axes: z.array(z.string()).min(1).max(20), values: z.array(z.number()).max(20) })
 
 const StartRunSchema = z.object({
   binary: z.string(),
@@ -130,7 +144,7 @@ const CasePatchSchema = z.object({ path: z.string(), edit: z.unknown() })
 const DatasetOpenSchema = z.object({ path: z.string(), timeIndex: z.union([z.number().int(), z.literal('last')]).nullable().default(null), field: z.string().nullable().default(null), region: z.string().nullable().default(null).describe('Region of a multi-region root (regions.json, regions/<name>/, or a .cht.jsonc); null = the first region that has something to open') })
 const Vec3Schema = z.tuple([z.number(), z.number(), z.number()])
 const DatasetCutSchema = z.object({ origin: Vec3Schema, normal: Vec3Schema })
-const DatasetLocateSchema = z.object({ point: Vec3Schema })
+const DatasetLocateSchema = z.union([z.object({ point: Vec3Schema }), z.object({ cell: z.number().int().nonnegative() })])
 const DatasetIsoSchema = z.object({ field: z.string(), timeIndex: z.number().int().nonnegative(), values: z.array(z.number()).min(1) })
 const DatasetStreamSchema = z.object({
   field: z.string(),
@@ -244,6 +258,92 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): Router {
     if (!r.ok) throw toolHttpError(r)
     return r.data
   })
+  // The studio's tank tab (GUI-02): the form of a case, its save, and the results beside it.
+  router.get('/api/tank', async ({ query }) => {
+    const p = query.get('path')
+    if (!p) throw new HttpError(400, 'path is required')
+    const r = await readTank(p, httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  router.post('/api/tank', async (rc) => {
+    const r = await saveTank(await rc.json(TankSaveSchema), httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  // The fast program's fluid table (GUI-04): `name` and `pressure` (Pa, absolute) for one fluid, neither for the list.
+  router.get('/api/tank/fluid', ({ query }) => {
+    const [name, pressure] = [query.get('name'), query.get('pressure')]
+    if ((name === null) !== (pressure === null) || (pressure !== null && !Number.isFinite(Number(pressure)))) throw new HttpError(400, 'name and pressure (Pa, a number) go together')
+    return tankFluidReply(name, pressure === null ? null : Number(pressure), httpToolContext(deps, root))
+  })
+  router.get('/api/tank/results', async ({ query }) => {
+    const p = query.get('path')
+    if (!p) throw new HttpError(400, 'path is required')
+    const r = await tankResults(p, httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  // The same tank without its motion, computed for the ratio of the two (GUI-11).
+  router.post('/api/tank/still', async (rc) => {
+    const r = await startTankStill(await rc.json(TankStillSchema), httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  // A sea as the form has it now: the ship's files to choose from, and the program's own words on this ship in it.
+  router.post('/api/tank/sea', async (rc) => {
+    const r = await tankSea(await rc.json(TankSeaSchema), httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  // Values at points, forces on walls and averages of any flow case (GUI-13).
+  router.get('/api/monitor', async ({ query }) => {
+    const p = query.get('path')
+    if (!p) throw new HttpError(400, 'path is required')
+    const r = await readMonitorCase(p, httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  router.post('/api/monitor', async (rc) => {
+    const r = await saveMonitor(await rc.json(MonitorSaveSchema), httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  router.get('/api/monitor/results', async ({ query }) => {
+    const [p, from] = [query.get('path'), query.get('from')]
+    if (!p) throw new HttpError(400, 'path is required')
+    if (from !== null && !Number.isFinite(Number(from))) throw new HttpError(400, 'from is a number')
+    const r = await monitorResults(p, { from: from === null ? null : Number(from) }, httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  router.get('/api/monitor/csv', async ({ query, res }) => {
+    const [p, kind] = [query.get('path'), query.get('kind')]
+    if (!p || (kind !== 'probes' && kind !== 'forces')) throw new HttpError(400, 'path and kind (probes or forces) are required')
+    const file = await monitorCsv(p, kind, httpToolContext(deps, root))
+    if (!file) throw new HttpError(404, `no ${kind}.csv of ${p} yet`)
+    res.writeHead(200, { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`, 'cache-control': 'no-store' })
+    await pipeline(fs.createReadStream(file.abs), res)
+    return RESPONDED
+  })
+  // The map of many conditions (GUI-09). The map itself is started by POST /api/runs.
+  router.get('/api/tank/map', async ({ query }) => {
+    const p = query.get('path')
+    if (!p) throw new HttpError(400, 'path is required')
+    const r = await tankMap(p, httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  router.post('/api/tank/map/check', async (rc) => {
+    const r = await checkTankMap(await rc.json(TankMapCheckSchema), httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  router.post('/api/tank/map/case', async (rc) => {
+    const r = await openMapRow(await rc.json(TankMapCaseSchema), httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
   router.get('/api/fs/search', async ({ query }) => {
     const q = query.get('q') ?? ''
     if (!q) throw new HttpError(400, 'q is required')
@@ -265,6 +365,7 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): Router {
 
   // ---- runs --------------------------------------------------------------
   router.get('/api/runs', () => runs.list())
+  router.get('/api/run-speeds', () => ({ speeds: runs.speeds() }))
   router.post('/api/runs', async (ctx) => {
     const body = await ctx.json(StartRunSchema)
     const opts: StartRunOptions = { ...(body as StartRunRequest), sessionId: body.sessionId }
@@ -363,12 +464,12 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): Router {
       throw new HttpError(400, err instanceof Error ? err.message : String(err))
     }
   })
-  // The cell of a polyMesh that holds a point (docs/17 STU-13); `cell` null is a miss, not an error.
+  // The cell of a polyMesh that holds a point (docs/17 STU-13); `cell` null is a miss, not an error. With `cell`, that cell's centre.
   router.post('/api/datasets/:id/locate', async (ctx) => {
     const body = await ctx.json(DatasetLocateSchema)
     if (!datasets.get(ctx.params.id)) throw new HttpError(404, `no such dataset: ${ctx.params.id}`)
     try {
-      return await datasets.locate(ctx.params.id, body.point)
+      return await ('cell' in body ? datasets.centre(ctx.params.id, body.cell) : datasets.locate(ctx.params.id, body.point))
     } catch (err) {
       throw new HttpError(400, err instanceof Error ? err.message : String(err))
     }

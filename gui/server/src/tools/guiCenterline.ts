@@ -9,7 +9,7 @@
 // are line_sample's, and the window receives set_centerline with every key
 // filled, so its chart fetches the same samples from GET /api/results/sample.
 import type { UiCommand, ViewerDataset } from '@cfd/shared'
-import { listTimeDirs, parseTimeName, resolveResultRoot } from '../formats/results.js'
+import { listResultTimes, parseTimeName, resolveResultRoot } from '../formats/results.js'
 import { errorMessage, fail, okResult, type ToolContext, type ToolResult } from './context.js'
 import { resolveTool } from './paths.js'
 import { LINE_SAMPLE_POINTS, SampleError, lineSample, type SampleComponent } from './sample.js'
@@ -38,7 +38,8 @@ export function centerlineSegment(bounds: { min: readonly number[]; max: readonl
 
 /** The time label to sample: the target (or the latest) when it has the field, else the latest earlier time that has it. */
 async function pickTime(rootAbs: string, target: string | null, field: string): Promise<string | null> {
-  const times = await listTimeDirs((await resolveResultRoot(rootAbs)).rootAbs)
+  const root = await resolveResultRoot(rootAbs)
+  const { times } = await listResultTimes(root.rootAbs, root.timeDir)
   if (times.length === 0) return target
   let i = times.length - 1
   if (target !== null) {

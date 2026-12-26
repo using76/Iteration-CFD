@@ -5,12 +5,12 @@ import templatesFile from './templates.json'
 export type Json = Record<string, unknown>
 export const isObj = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v)
 export interface Template { layer: string; title: string; because: string }
-export interface Templates { schema: string; explain_schema: string; flag_order: string[]; terminal_of: Record<string, string>; templates: Record<string, Template> }
+export interface Templates { schema: string; explain_schema: string; flag_order: string[]; terminal_of: Record<string, string>; end_templates: Record<string, string>; templates: Record<string, Template> }
 export const TEMPLATES = templatesFile as unknown as Templates
 export const ID_RE = /^(PF|WL|R|RM|PR|OPT|LLM)-[A-Z0-9]+(-[A-Z0-9]+)*$/
 export interface Trigger { observable: string; op: string; value: unknown; threshold: unknown; source: string }
 export interface Edit { pointer: string; from: unknown; to: unknown }
-export interface DecisionCard { rule_id: string; layer: string; verdict: string; title: string; because: string; trigger: Trigger | null; trigger_text: string | null; edits: Edit[]; inputs: unknown; message: string; cite: string; t: string; line: string }
+export interface DecisionCard { rule_id: string; layer: string; verdict: string; title: string; because: string; trigger: Trigger | null; trigger_text: string | null; edits: Edit[]; inputs: unknown; message: string; cite: string; t: string; line: string; /** An optimiser record that ends its geometry, and what that means (END_TEMPLATES). */ ends_geometry?: true; end_note?: string }
 export interface Moved { observable: string; before: unknown; after: unknown; from_attempt: number; to_attempt: number; unchanged: boolean }
 export interface Observed { verdict: string; failure_class: string | null; flags_true: string[]; n_cells: unknown; pinned_frac: unknown; p99_over_hf: unknown; max_over_hf: unknown; blc8_a_priori: unknown; blc_full_a_priori: unknown; seconds: unknown }
 export interface ExplainAttempt { attempt: number; decided_by: string; rule_id: string | null; stage_focus: string | null; decided: string; why: Trigger | null; why_text: string; edits: Edit[]; edits_text: string; refused: DecisionCard[]; records: DecisionCard[]; prediction: Json | null; prediction_text: string; observed: Observed; observed_text: string; layers_text: string; moved: Moved | null; moved_text: string | null; end: DecisionCard[] }
@@ -199,6 +199,19 @@ const templateOf = (ruleId: string, templates: Templates): Template => {
   return tp
 }
 
+/** Which tagged records end their geometry: a remedies' terminal, or an optimiser record after it on the last attempt (explain.py ends_geometry). */
+function endsGeometry(tags: TaggedRecord[], lastAttempt: number, templates: Templates): boolean[] {
+  const seenTerminal = new Set<number>()
+  return tags.map((tag) => {
+    const id = asStr(tag.record.rule_id)
+    if (id in templates.terminal_of) {
+      seenTerminal.add(tag.attempt)
+      return true
+    }
+    return templates.templates[id]?.layer === 'optimiser' && tag.attempt === lastAttempt && seenTerminal.has(tag.attempt)
+  })
+}
+
 export function explainGeometry(rows: Json[], records: TaggedRecord[] | null | undefined, templates: Templates = TEMPLATES): ExplainResult {
   try {
     if (rows.length === 0) throw new ExplainFail('no rows to explain')
@@ -223,15 +236,21 @@ export function explainGeometry(rows: Json[], records: TaggedRecord[] | null | u
     }
     const byAttempt = new Map<number, { pre: DecisionCard[]; end: DecisionCard[] }>()
     for (const a of attempts) byAttempt.set(a, { pre: [], end: [] })
-    for (const tag of tags) {
-      const c = card(tag.record, templates)
+    const ends = endsGeometry(tags, attempts[attempts.length - 1], templates)
+    for (const [i, tag] of tags.entries()) {
+      let c = card(tag.record, templates)
+      if (ends[i] && !(c.rule_id in templates.terminal_of)) {
+        const note = templates.end_templates[c.rule_id]
+        if (note === undefined) throw new ExplainFail(`no end-of-geometry template for rule id '${c.rule_id}' (END_TEMPLATES has ${Object.keys(templates.end_templates).length} ids)`)
+        c = { ...c, ends_geometry: true, end_note: note }
+      }
       const tgt = byAttempt.get(tag.attempt)
       if (tgt === undefined) continue
-      ;(c.rule_id in templates.terminal_of ? tgt.end : tgt.pre).push(c)
+      ;(ends[i] ? tgt.end : tgt.pre).push(c)
     }
     let terminal = 'none recorded'
     const lastEnd = byAttempt.get(attempts[attempts.length - 1])?.end ?? []
-    if (lastEnd.length > 0) terminal = templates.terminal_of[lastEnd[lastEnd.length - 1].rule_id]
+    for (const c of lastEnd) if (c.rule_id in templates.terminal_of) terminal = templates.terminal_of[c.rule_id]
     const lines = [`# ${gid}: ${sorted.length} attempt(s), split ${splitName}, campaign ${campaign}, terminal ${terminal}`]
     const outAttempts: ExplainAttempt[] = []
     for (const r of sorted) {
@@ -305,7 +324,7 @@ export function explainGeometry(rows: Json[], records: TaggedRecord[] | null | u
       lines.push(`observed: ${obsText}`)
       lines.push(`layers: ${layersText}`)
       if (movedText !== null) lines.push(`moved: ${movedText}`)
-      for (const c of end) lines.push(`end ${c.line}`)
+      for (const c of end) lines.push(`end ${c.line}${c.end_note !== undefined ? `; ${c.end_note}` : ''}`)
       outAttempts.push({
         attempt: a,
         decided_by: asStr(r.decided_by),

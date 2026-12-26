@@ -17,6 +17,11 @@
 //! is held to section 11's standing tolerances. A miss is registered through
 //! the docs/19 4.1 registry and the run goes on.
 //!
+//! [`check_ver15_variant`] runs the same four cases, rows and bands with
+//! opt-in options of the alpha step switched on ([`VOF10`]: SPEC-LIT 20.13's
+//! THINC), under a gate and into a result document of its own; [`DEFAULT`] is
+//! the VER-15 of docs/19.
+//!
 //! Written from:
 //!   S. T. Zalesak, *J. Comput. Phys.* 31 (1979) 335-362, DOI
 //!     `10.1016/0021-9991(79)90051-2` - the slotted disc and FCT
@@ -52,17 +57,18 @@
 //! No GPL-licensed source was consulted.
 
 use std::f64::consts::PI;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use ofgpu::blockgen::{build_mesh, BlockSpec, GradedAxis};
+use ofgpu::blockgen::{build_mesh, raw_mesh, BlockSpec, GradedAxis};
 use ofgpu::error::IoContext;
 use ofgpu::field::BcKind;
 use ofgpu::fv::{DivScheme, SnGradScheme};
 use ofgpu::io::case::{LinearSolverKind, Preconditioner, SolverControls};
 use ofgpu::mesh::PatchKind;
 use ofgpu::vof::{Vof, VofControls, VofProperties};
+use ofgpu::vof_thinc::{ThincControls, ThincGeometry, ThincSurface};
 use ofgpu::vv::Level;
 use ofgpu::{vv, Error, Gpu, GpuMesh, HostMesh, Label, Result, Scalar, Vec3};
 
@@ -77,6 +83,106 @@ pub(crate) const GATE: &str =
     "docs/19 4.3 Gate VER-15 VOF verification: Zalesak and Rider-Kothe shape-error orders, the \
      damped capillary wave against Prosperetti (1981), the static drop's Laplace jump and \
      spurious currents";
+
+/// The gate of [`VOF10`].
+pub(crate) const GATE_VOF10: &str = "docs/20 W5 Gate VER-15-VOF10: VER-15's four cases with \
+     T20-VOF-10's opt-in options on (default off)";
+
+/// The options of the alpha step a run switches on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OptionSet {
+    pub thinc: Option<ThincControls>,
+}
+
+impl OptionSet {
+    pub(crate) const NONE: Self = Self { thinc: None };
+
+    /// `label: scheme`, for the notes and the engine reason.
+    fn describe(&self, label: &str) -> String {
+        let scheme = self.thinc.map_or_else(|| "no option".to_string(), |t| t.scheme_text());
+        format!("{label} = {scheme}")
+    }
+
+    /// Switch the options on, on a solver whose mesh came from `spec`.
+    fn enable(&self, gpu: &Gpu, vof: &mut Vof<'_>, spec: &BlockSpec, hm: &HostMesh) -> Result<()> {
+        if let Some(t) = self.thinc {
+            vof.enable_thinc(gpu, &ThincGeometry::new(&raw_mesh(spec)?, hm)?, t)?;
+        }
+        Ok(())
+    }
+}
+
+/// A named configuration; the default's name is empty.
+type Config = (&'static str, OptionSet);
+
+/// A VER-15 measurement: the default section, or an opt-in option section.
+pub(crate) struct Variant {
+    /// The document's `section` and its file stem under docs/vv/results and
+    /// docs/vv/formulas.
+    pub id: &'static str,
+    pub gate: &'static str,
+    /// The advection series, each both cases on all three meshes.
+    pub advection: &'static [Config],
+    /// The capillary wave's and the static drop's configuration.
+    pub full_step: Config,
+}
+
+/// VER-15 as docs/19 4.3 has it.
+pub(crate) const DEFAULT: Variant = Variant {
+    id: "VER-15",
+    gate: GATE,
+    advection: &[("", OptionSet::NONE)],
+    full_step: ("", OptionSet::NONE),
+};
+
+const THINC: OptionSet =
+    OptionSet { thinc: Some(ThincControls { beta: ThincControls::DEFAULT_BETA, surface: ThincSurface::Linear }) };
+const THINCQQ: OptionSet =
+    OptionSet { thinc: Some(ThincControls { beta: ThincControls::DEFAULT_BETA, surface: ThincSurface::Quadratic }) };
+
+/// VER-15 with SPEC-LIT 20.13's THINC: both surfaces in the advection cases,
+/// the linear one in the full steps.
+pub(crate) const VOF10: Variant = Variant {
+    id: "VER-15-VOF10",
+    gate: GATE_VOF10,
+    advection: &[("THINC", THINC), ("THINCQQ", THINCQQ)],
+    full_step: ("THINC", THINC),
+};
+
+impl Variant {
+    /// What stands before the case in a row's name.
+    fn prefix(&self, label: &str) -> String {
+        tagged(self.id, label)
+    }
+
+    /// The result file.
+    fn results_path(&self) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/vv/results").join(format!("{}.json", self.id))
+    }
+
+    /// Every configuration in a line, `None` when there is none to name.
+    fn configurations(&self) -> Option<String> {
+        if self.advection.iter().all(|a| a.1 == OptionSet::NONE) && self.full_step.1 == OptionSet::NONE {
+            return None;
+        }
+        let adv: Vec<String> = self.advection.iter().map(|(l, o)| o.describe(l)).collect();
+        let (l, o) = self.full_step;
+        Some(format!(
+            "Zalesak and Rider-Kothe with {}; capillary wave and static drop with {}",
+            adv.join(" and "),
+            o.describe(l)
+        ))
+    }
+}
+
+/// `what` with a configuration's label after it.
+fn tagged(what: &str, label: &str) -> String {
+    if label.is_empty() {
+        what.to_string()
+    } else {
+        format!("{what} {label}")
+    }
+}
 
 /// What the gate's rows are held against (docs/20 3 decision 4 = docs/17
 /// A137 for the orders, section 11's standing tolerances for the drop).
@@ -658,8 +764,9 @@ struct DropRun {
 
 /// Everything the document needs from one engine's run.
 struct Ver15Runs {
-    zalesak: Vec<AdvRun>,
-    rk: Vec<AdvRun>,
+    /// The Zalesak and the Rider-Kothe runs of each of the variant's
+    /// advection series.
+    advection: Vec<[Vec<AdvRun>; 2]>,
     cap: Vec<CapRun>,
     drop: Vec<DropRun>,
     /// The closed form at the nominal sample times s dt_s: t omega0 and
@@ -688,7 +795,7 @@ impl Adv {
 
 /// A uniform 2-D block: [x0, x1] x [y0, y1] at `nx` x `ny` cells, one cell
 /// of depth `h` deep, with the given six patch types.
-fn block(x: [f64; 3], y: [f64; 3], h: f64, types: [&str; 6]) -> Result<HostMesh> {
+fn block(x: [f64; 3], y: [f64; 3], h: f64, types: [&str; 6]) -> BlockSpec {
     let axis = |a: [f64; 3]| GradedAxis {
         lo: a[0] as Scalar,
         hi: a[1] as Scalar,
@@ -696,7 +803,7 @@ fn block(x: [f64; 3], y: [f64; 3], h: f64, types: [&str; 6]) -> Result<HostMesh>
         expansion: 1.0,
         two_sided: false,
     };
-    build_mesh(&BlockSpec {
+    BlockSpec {
         x: axis(x),
         y: axis(y),
         z: GradedAxis { lo: 0.0, hi: h as Scalar, n: 1, expansion: 1.0, two_sided: false },
@@ -704,7 +811,7 @@ fn block(x: [f64; 3], y: [f64; 3], h: f64, types: [&str; 6]) -> Result<HostMesh>
         patch_type: types.map(String::from),
         windows: Vec::new(),
         cyclic: Vec::new(),
-    })
+    }
 }
 
 /// f64 -> Scalar, once, at upload.
@@ -727,12 +834,14 @@ fn run_advection(
     gpu: &Gpu,
     case: Adv,
     n: usize,
+    (label, opts): Config,
     notes: &mut Vec<String>,
     missed: &mut Vec<String>,
 ) -> Result<AdvRun> {
     let h = 1.0 / n as f64;
     let nf = n as f64;
-    let hm = block([0.0, 1.0, nf], [0.0, 1.0, nf], h, ["patch", "patch", "patch", "patch", "empty", "empty"])?;
+    let spec = block([0.0, 1.0, nf], [0.0, 1.0, nf], h, ["patch", "patch", "patch", "patch", "empty", "empty"]);
+    let hm = build_mesh(&spec)?;
     let gm = GpuMesh::upload(gpu, &hm)?;
     let props = VofProperties {
         rho1: 1.0,
@@ -750,6 +859,7 @@ fn run_advection(
         ..VofControls::default()
     };
     let mut vof = Vof::new(gpu, &hm, &gm, props, ctrl)?;
+    opts.enable(gpu, &mut vof, &spec, &hm)?;
 
     let bbox = [0.35, 0.65, 0.6, 0.9];
     let alpha0 = match case {
@@ -819,7 +929,7 @@ fn run_advection(
                 }
             }
             Err(e) => {
-                stopped = Some(format!("{} N={n}: stopped at step {}: {e}", case.name(), k + 1));
+                stopped = Some(format!("{} N={n}: stopped at step {}: {e}", tagged(case.name(), label), k + 1));
                 break;
             }
         }
@@ -956,7 +1066,7 @@ fn brackbill_dt(h: f64) -> f64 {
 
 /// The capillary wave's half wavelength [0, 1/2] x [-1, 1] at `n` cells per
 /// wavelength: mirror planes left and right, walls top and bottom.
-fn capillary_mesh(n: usize) -> Result<HostMesh> {
+fn capillary_spec(n: usize) -> BlockSpec {
     block(
         [0.0, 0.5, (n / 2) as f64],
         [-1.0, 1.0, (2 * n) as f64],
@@ -974,11 +1084,13 @@ fn run_capillary(
     n: usize,
     samples: usize,
     pr: &Prosperetti,
+    (label, opts): Config,
     notes: &mut Vec<String>,
     missed: &mut Vec<String>,
 ) -> Result<CapRun> {
     let h = 1.0 / n as f64;
-    let hm = capillary_mesh(n)?;
+    let spec = capillary_spec(n);
+    let hm = build_mesh(&spec)?;
     // y = 0 and x = lambda/4 must be cell faces.
     let g = hm.geom64();
     let on = |a: f64, b: f64| (a - b).abs() <= 1e-9 * h;
@@ -1007,6 +1119,7 @@ fn run_capillary(
     let dt_s = (dt_sample / m as f64) as Scalar;
     let dt = f64::from(dt_s);
     let mut vof = Vof::new(gpu, &hm, &gm, props, full_step_controls(dt_s))?;
+    opts.enable(gpu, &mut vof, &spec, &hm)?;
 
     let alpha0 = narrow(&capillary_initial_fraction(&hm, n, CW_A0));
     gpu.write(&mut vof.alpha_mut().f, &alpha0)?;
@@ -1018,6 +1131,7 @@ fn run_capillary(
         return Err(Error::Config("VER-15: the capillary wave's p_rgh is not pinned".into()));
     }
 
+    let name = format!("{} N={n}", tagged("capillary wave", label));
     let amp = |alpha: &[f64]| mode_amplitude(n, &column_heights(&hm, n, alpha)) / CW_A0;
     let a_first = widen(&gpu.download(&vof.alpha().f)?);
     let v0 = f64::from(vof.phase_volume(gpu)?);
@@ -1033,7 +1147,7 @@ fn run_capillary(
                 Ok(perf) => count_unconverged(&perf, &mut tally),
                 Err(e) => {
                     let k = (s - 1) * m + j + 1;
-                    stopped = Some(format!("capillary wave N={n}: stopped at step {k}: {e}"));
+                    stopped = Some(format!("{name}: stopped at step {k}: {e}"));
                     break 'outer;
                 }
             }
@@ -1045,7 +1159,7 @@ fn run_capillary(
         a.push(amp(&al));
     }
     let steps = samples * m;
-    note_unconverged(&format!("capillary wave N={n}"), tally, steps, notes, missed);
+    note_unconverged(&name, tally, steps, notes, missed);
     let nan = f64::NAN;
     if let Some(line) = stopped {
         missed.push(format!("MISSED: {line}"));
@@ -1088,12 +1202,14 @@ fn run_drop(
     gpu: &Gpu,
     n: usize,
     t_end: f64,
+    (label, opts): Config,
     notes: &mut Vec<String>,
     missed: &mut Vec<String>,
 ) -> Result<DropRun> {
     let h = 1.0 / n as f64;
     let nf = n as f64;
-    let hm = block([0.0, 1.0, nf], [0.0, 1.0, nf], h, ["wall", "wall", "wall", "wall", "empty", "empty"])?;
+    let spec = block([0.0, 1.0, nf], [0.0, 1.0, nf], h, ["wall", "wall", "wall", "wall", "empty", "empty"]);
+    let hm = build_mesh(&spec)?;
     let gm = GpuMesh::upload(gpu, &hm)?;
     let mu = drop_mu();
     let props = VofProperties {
@@ -1109,6 +1225,7 @@ fn run_drop(
     let dt_s = (t_end / steps as f64) as Scalar;
     let dt = f64::from(dt_s);
     let mut vof = Vof::new(gpu, &hm, &gm, props, full_step_controls(dt_s))?;
+    opts.enable(gpu, &mut vof, &spec, &hm)?;
     let alpha0 = narrow(&initial_fraction(&hm, n, drop_disc, [0.25, 0.75, 0.25, 0.75]));
     gpu.write(&mut vof.alpha_mut().f, &alpha0)?;
     crate::vof_scalar_bcs(gpu, vof.alpha_mut(), &hm, &[None; 6])?;
@@ -1118,6 +1235,7 @@ fn run_drop(
 
     let v0 = f64::from(vof.phase_volume(gpu)?);
     let every = steps / DROP_HIST;
+    let name = format!("{} N={n}", tagged("static drop", label));
     let (mut t, mut hist) = (Vec::with_capacity(DROP_HIST), Vec::with_capacity(DROP_HIST));
     let mut clock = 0.0f64;
     let mut tally = (0usize, 0usize);
@@ -1126,7 +1244,7 @@ fn run_drop(
         match vof.step(gpu, dt_s) {
             Ok(perf) => count_unconverged(&perf, &mut tally),
             Err(e) => {
-                stopped = Some(format!("static drop N={n}: stopped at step {k}: {e}"));
+                stopped = Some(format!("{name}: stopped at step {k}: {e}"));
                 break;
             }
         }
@@ -1141,7 +1259,7 @@ fn run_drop(
             hist.push(umax);
         }
     }
-    note_unconverged(&format!("static drop N={n}"), tally, steps, notes, missed);
+    note_unconverged(&name, tally, steps, notes, missed);
     let ca_t: Vec<f64> = hist.iter().map(|&u| mu * u).collect();
     let nan = f64::NAN;
     if let Some(line) = stopped {
@@ -1241,9 +1359,17 @@ fn row(
     }
 }
 
-/// The order row of an advection case and its notes.
-fn advection_rows(c: &mut Checks, t: &mut Tally, notes: &mut Vec<String>, case: Adv, runs: &[AdvRun]) {
-    let name = case.name();
+/// The order row of an advection case and its notes; `prefix` opens the row
+/// names, `label` is the series' configuration.
+fn advection_rows(
+    c: &mut Checks,
+    t: &mut Tally,
+    notes: &mut Vec<String>,
+    (prefix, label): (&str, &str),
+    case: Adv,
+    runs: &[AdvRun],
+) {
+    let (name, noted) = (case.name(), tagged(case.name(), label));
     let nn: [usize; 3] = std::array::from_fn(|l| runs[l].n);
     let volume_row = match case {
         Adv::Zalesak => {
@@ -1258,43 +1384,45 @@ fn advection_rows(c: &mut Checks, t: &mut Tally, notes: &mut Vec<String>, case: 
     for (l, r) in runs.iter().enumerate() {
         let n = r.n;
         notes.push(format!(
-            "{name} N={n}: E1 {:.4e}, E1/A0 {:.4e}, alpha in [{:.3e}, 1 + {:.3e}], inventory change \
+            "{noted} N={n}: E1 {:.4e}, E1/A0 {:.4e}, alpha in [{:.3e}, 1 + {:.3e}], inventory change \
              (V1 - V0)/V0 {:.4e}, boundary outflow/V0 {:.4e}, balance residual {:.3e}, largest n_sub {}",
             r.e1, r.e1_rel, r.lo, r.hi - 1.0, r.inventory, r.outflow, r.dvol, r.n_sub
         ));
         c.note(notes.last().map_or("", |s| s.as_str()));
         let nan_lo = if r.lo.is_nan() { f64::NAN } else { lo[l] };
         let nan_hi = if r.hi.is_nan() { f64::NAN } else { hi[l] };
-        row(c, t, notes, Class::R, &format!("VER-15 {name} N={n}: min(alpha) >= 0"), nan_lo, 1e-12, None, None);
-        row(c, t, notes, Class::R, &format!("VER-15 {name} N={n}: max(alpha) <= 1"), nan_hi, 1e-12, None, None);
+        row(c, t, notes, Class::R, &format!("{prefix} {name} N={n}: min(alpha) >= 0"), nan_lo, 1e-12, None, None);
+        row(c, t, notes, Class::R, &format!("{prefix} {name} N={n}: max(alpha) <= 1"), nan_hi, 1e-12, None, None);
         row(
             c, t, notes, Class::R,
-            &format!("VER-15 {name} N={n}: {volume_row}"),
+            &format!("{prefix} {name} N={n}: {volume_row}"),
             r.dvol, 1e-9, None, None,
         );
     }
     let defect = runs.iter().fold(0.0f64, |a, r| a.max(r.defect));
-    row(c, t, notes, Class::R, &format!("VER-15 {name}: the stream-function flux is solenoidal"), defect, 1e-12, None, None);
+    row(c, t, notes, Class::R, &format!("{prefix} {name}: the stream-function flux is solenoidal"), defect, 1e-12, None, None);
     let p = known_zero_order(e1[1], e1[2]);
     notes.push(format!(
-        "{name} orders: log2(E1({})/E1({})) {}, log2(E1({})/E1({})) {}, Celik {}",
+        "{noted} orders: log2(E1({})/E1({})) {}, log2(E1({})/E1({})) {}, Celik {}",
         nn[0], nn[1], opt(known_zero_order(e1[0], e1[1])), nn[1], nn[2], opt(p), opt(celik(&nn, &e1))
     ));
     c.note(notes.last().map_or("", |s| s.as_str()));
-    let what = format!("VER-15 {name}: order of E1, log2(E1({})/E1({})), within [0.7, 1.5]", nn[1], nn[2]);
+    let what = format!("{prefix} {name}: order of E1, log2(E1({})/E1({})), within [0.7, 1.5]", nn[1], nn[2]);
     row(c, t, notes, Class::P, &what, band_distance(p, P_F), 0.0, Some(levels(&nn, &e1)), Some(opt(p)));
 }
 
-/// The capillary wave's rows and notes; `guard` is (|a(0) - 1|, max |Im|)
+/// The capillary wave's rows and notes under `prefix` and `label`; `guard` is (|a(0) - 1|, max |Im|)
 /// of the closed form over the finest run's sample times.
 fn capillary_rows(
     c: &mut Checks,
     t: &mut Tally,
     notes: &mut Vec<String>,
+    (prefix, label): (&str, &str),
     runs: &[CapRun],
     guard: (f64, f64),
 ) {
-    let what = "VER-15 Prosperetti closed form: a(0)/a0 = 1 and the imaginary parts vanish";
+    let noted = tagged("capillary wave", label);
+    let what = &format!("{prefix} Prosperetti closed form: a(0)/a0 = 1 and the imaginary parts vanish");
     let before = c.failures;
     c.require(what, guard.0 <= 1e-13 && guard.1 <= 1e-12);
     t.rows += 1;
@@ -1313,71 +1441,80 @@ fn capillary_rows(
     for r in runs {
         let n = r.n;
         notes.push(format!(
-            "capillary wave N={n}: {} steps of dt {:.6e} ({} per sample), RMS error {:.4e}, \
+            "{noted} N={n}: {} steps of dt {:.6e} ({} per sample), RMS error {:.4e}, \
              a(0)/a0 - 1 = {:.3e}, worst alpha excursion {:.3e}, volume change {:.3e}",
             r.steps, r.dt, r.m, r.rms, r.a_init - 1.0, r.excursion, r.dvol
         ));
         c.note(notes.last().map_or("", |s| s.as_str()));
         row(
             c, t, notes, Class::R,
-            &format!("VER-15 capillary wave N={n}: the projected initial amplitude equals a0"),
+            &format!("{prefix} capillary wave N={n}: the projected initial amplitude equals a0"),
             (r.a_init - 1.0).abs(), 1e-12, None, None,
         );
         row(
             c, t, notes, Class::R,
-            &format!("VER-15 capillary wave N={n}: phase volume conserved"),
+            &format!("{prefix} capillary wave N={n}: phase volume conserved"),
             r.dvol, 1e-12, None, None,
         );
     }
     let p = known_zero_order(e[1], e[2]);
     notes.push(format!(
-        "capillary wave orders: log2(E(16)/E(32)) {}, log2(E(32)/E(64)) {}, Celik {}",
+        "{noted} orders: log2(E(16)/E(32)) {}, log2(E(32)/E(64)) {}, Celik {}",
         opt(known_zero_order(e[0], e[1])), opt(p), opt(celik(&nn, &e))
     ));
     c.note(notes.last().map_or("", |s| s.as_str()));
     row(
         c, t, notes, Class::P,
-        "VER-15 capillary wave: order of the RMS amplitude error, log2(E(32)/E(64)), within [0.7, 1.5]",
+        &format!(
+            "{prefix} capillary wave: order of the RMS amplitude error, log2(E(32)/E(64)), within [0.7, 1.5]"
+        ),
         band_distance(p, P_F), 0.0, Some(levels(&nn, &e)), Some(opt(p)),
     );
 }
 
 /// The static drop's rows and notes, and the recorded (not gated) orders.
-fn drop_rows(c: &mut Checks, t: &mut Tally, notes: &mut Vec<String>, runs: &[DropRun]) {
+fn drop_rows(
+    c: &mut Checks,
+    t: &mut Tally,
+    notes: &mut Vec<String>,
+    (prefix, label): (&str, &str),
+    runs: &[DropRun],
+) {
+    let noted = tagged("static drop", label);
     let nn: [usize; 3] = std::array::from_fn(|l| runs[l].n);
     let je: [f64; 3] = std::array::from_fn(|l| (runs[l].jump - 1.0).abs());
     let ca: [f64; 3] = std::array::from_fn(|l| runs[l].ca);
     for (l, r) in runs.iter().enumerate() {
         let n = r.n;
         notes.push(format!(
-            "static drop N={n}: {} steps of dt {:.6e}, dp/(sigma/R) {:.4} (section 11's alpha split \
+            "{noted} N={n}: {} steps of dt {:.6e}, dp/(sigma/R) {:.4} (section 11's alpha split \
              {:.4}), Ca {:.4e}, growth {:.4}, worst alpha excursion {:.3e}, volume change {:.3e}",
             r.steps, r.dt, r.jump, r.jump11, r.ca, r.growth, r.excursion, r.dvol
         ));
         c.note(notes.last().map_or("", |s| s.as_str()));
         row(
             c, t, notes, Class::P,
-            &format!("VER-15 static drop N={n}: Laplace jump |dp/(sigma/R) - 1|"),
+            &format!("{prefix} static drop N={n}: Laplace jump |dp/(sigma/R) - 1|"),
             je[l], 0.10, Some(levels(&nn, &je)), None,
         );
         row(
             c, t, notes, Class::P,
-            &format!("VER-15 static drop N={n}: spurious-current capillary number over the second half"),
+            &format!("{prefix} static drop N={n}: spurious-current capillary number over the second half"),
             ca[l], 1e-2, Some(levels(&nn, &ca)), None,
         );
         row(
             c, t, notes, Class::P,
-            &format!("VER-15 static drop N={n}: spurious currents do not accelerate"),
+            &format!("{prefix} static drop N={n}: spurious currents do not accelerate"),
             r.growth, 0.05, None, None,
         );
         row(
             c, t, notes, Class::R,
-            &format!("VER-15 static drop N={n}: phase volume conserved"),
+            &format!("{prefix} static drop N={n}: phase volume conserved"),
             r.dvol, 1e-12, None, None,
         );
     }
     notes.push(format!(
-        "static drop recorded orders (not gated; VOF curvature is not expected to converge): jump \
+        "{noted} recorded orders (not gated; VOF curvature is not expected to converge): jump \
          error log2 {} (Celik {}), Ca log2 {} (Celik {})",
         opt(known_zero_order(je[1], je[2])), opt(celik(&nn, &je)),
         opt(known_zero_order(ca[1], ca[2])), opt(celik(&nn, &ca))
@@ -1389,6 +1526,12 @@ fn drop_rows(c: &mut Checks, t: &mut Tally, notes: &mut Vec<String>, runs: &[Dro
 /// one registry verdict if anything missed. A miss, a stopped run or an
 /// unconverged solve never returns Err; only a setup error does.
 pub(crate) fn check_ver15(c: &mut Checks, gpu: &Gpu) -> Result<()> {
+    check_ver15_variant(c, gpu, &DEFAULT)
+}
+
+/// [`check_ver15`] with `v`'s options on, under `v`'s gate and into `v`'s
+/// document.
+pub(crate) fn check_ver15_variant(c: &mut Checks, gpu: &Gpu, v: &Variant) -> Result<()> {
     let t0 = Instant::now();
     let mut notes: Vec<String> = Vec::new();
     let mut tally = Tally::default();
@@ -1398,16 +1541,23 @@ pub(crate) fn check_ver15(c: &mut Checks, gpu: &Gpu) -> Result<()> {
         rung_label_cw(),
         rung_label_drop()
     ));
-    c.note(&notes[0].clone());
+    notes.extend(v.configurations().map(|t| format!("configurations: {t}")));
+    for n in &notes {
+        c.note(n);
+    }
 
-    let mut adv: Vec<Vec<AdvRun>> = Vec::new();
-    for (case, ns) in [(Adv::Zalesak, ZALESAK_N), (Adv::RiderKothe, RK_N)] {
-        let mut runs = Vec::new();
-        for n in ns {
-            runs.push(run_advection(gpu, case, n, &mut notes, &mut missed_runs)?);
-        }
-        advection_rows(c, &mut tally, &mut notes, case, &runs);
-        adv.push(runs);
+    let mut advection = Vec::new();
+    for &(label, opts) in v.advection {
+        let prefix = v.prefix(label);
+        let mut series = |case: Adv, ns: [usize; 3]| -> Result<Vec<AdvRun>> {
+            let mut runs = Vec::new();
+            for n in ns {
+                runs.push(run_advection(gpu, case, n, (label, opts), &mut notes, &mut missed_runs)?);
+            }
+            advection_rows(c, &mut tally, &mut notes, (&prefix, label), case, &runs);
+            Ok(runs)
+        };
+        advection.push([series(Adv::Zalesak, ZALESAK_N)?, series(Adv::RiderKothe, RK_N)?]);
     }
     c.note(&format!("advection cases done at {:.1} s", t0.elapsed().as_secs_f64()));
 
@@ -1415,7 +1565,7 @@ pub(crate) fn check_ver15(c: &mut Checks, gpu: &Gpu) -> Result<()> {
     let samples = rung_cw_samples();
     let mut cap = Vec::new();
     for n in CW_N {
-        cap.push(run_capillary(gpu, n, samples, &pr, &mut notes, &mut missed_runs)?);
+        cap.push(run_capillary(gpu, n, samples, &pr, v.full_step, &mut notes, &mut missed_runs)?);
     }
     // The D row's guard over the finest run's sample times (its host
     // clock); the chart's closed form on the nominal sample times s dt_s, a
@@ -1435,14 +1585,16 @@ pub(crate) fn check_ver15(c: &mut Checks, gpu: &Gpu) -> Result<()> {
         exact_t.push(t * w0);
         exact_a.push(pr.amplitude(t)?);
     }
-    capillary_rows(c, &mut tally, &mut notes, &cap, guard);
+    let prefix = v.prefix(v.full_step.0);
+    let names = (prefix.as_str(), v.full_step.0);
+    capillary_rows(c, &mut tally, &mut notes, names, &cap, guard);
     c.note(&format!("capillary wave done at {:.1} s", t0.elapsed().as_secs_f64()));
 
     let mut drops = Vec::new();
     for n in DROP_N {
-        drops.push(run_drop(gpu, n, rung_drop_t_end(), &mut notes, &mut missed_runs)?);
+        drops.push(run_drop(gpu, n, rung_drop_t_end(), v.full_step, &mut notes, &mut missed_runs)?);
     }
-    drop_rows(c, &mut tally, &mut notes, &drops);
+    drop_rows(c, &mut tally, &mut notes, names, &drops);
     notes.push(
         "bands: the orders are the known-zero-limit orders log2(E(N_mid)/E(N_fine)) of docs/20 3 \
          decision 4 (docs/17 A137, Roache 2002) within docs/19 4.1's [p_f - 0.3, p_f + 0.5] of the \
@@ -1452,10 +1604,8 @@ pub(crate) fn check_ver15(c: &mut Checks, gpu: &Gpu) -> Result<()> {
             .to_string(),
     );
 
-    let zalesak = adv.remove(0);
-    let rk = adv.remove(0);
-    let runs = Ver15Runs { zalesak, rk, cap, drop: drops, exact_t, exact_a, notes };
-    write_document(c, &runs)?;
+    let runs = Ver15Runs { advection, cap, drop: drops, exact_t, exact_a, notes };
+    write_document(c, v, &runs)?;
     c.note(&format!("section wall time {:.1} s", t0.elapsed().as_secs_f64()));
 
     let mut detail = tally.missed;
@@ -1468,11 +1618,11 @@ pub(crate) fn check_ver15(c: &mut Checks, gpu: &Gpu) -> Result<()> {
         c.report(GateReport {
             verdict: Verdict::Misses,
             how: How::Live,
-            gate: GATE,
+            gate: v.gate,
             against: AGAINST,
             headline: format!(
-                "{} of the {} VER-15 rows leave their bands",
-                tally.failed, tally.rows
+                "{} of the {} {} rows leave their bands",
+                tally.failed, tally.rows, v.id
             ),
             detail,
             uncertainty: Some(uncertainty),
@@ -1517,59 +1667,76 @@ fn series(label: String, engine: &str, style: &str, x: &[f64], y: &[f64]) -> Ser
 }
 
 /// The metric rows of one engine: (label, value, expect), in the brief's
-/// order.
-fn metric_values(runs: &Ver15Runs) -> Vec<(String, Option<f64>, f64)> {
+/// order, one per advection series where the variant has several.
+fn metric_values(v: &Variant, runs: &Ver15Runs) -> Vec<(String, Option<f64>, f64)> {
     let e1 = |r: &[AdvRun]| -> [f64; 3] { std::array::from_fn(|l| r[l].e1) };
     let nn = |r: &[AdvRun]| -> [usize; 3] { std::array::from_fn(|l| r[l].n) };
-    let (ez, er) = (e1(&runs.zalesak), e1(&runs.rk));
     let ec: [f64; 3] = std::array::from_fn(|l| runs.cap[l].rms);
     let cn: [usize; 3] = std::array::from_fn(|l| runs.cap[l].n);
     let je: [f64; 3] = std::array::from_fn(|l| (runs.drop[l].jump - 1.0).abs());
     let ca: [f64; 3] = std::array::from_fn(|l| runs.drop[l].ca);
     let adv_exc = |r: &[AdvRun]| worst(r.iter().map(|a| worst([-a.lo, a.hi - 1.0])));
     let all_dv = worst(
-        runs.zalesak.iter().chain(&runs.rk).map(|r| r.dvol)
+        runs.advection.iter().flatten().flatten().map(|r| r.dvol)
             .chain(runs.cap.iter().map(|r| r.dvol))
             .chain(runs.drop.iter().map(|r| r.dvol)),
     );
-    let mut m: Vec<(String, Option<f64>, f64)> = vec![
-        ("Zalesak order log2(E1(100)/E1(200))".into(), known_zero_order(ez[1], ez[2]), 1.0),
-        ("Rider-Kothe order log2(E1(128)/E1(256))".into(), known_zero_order(er[1], er[2]), 1.0),
-        ("capillary wave order log2(E(32)/E(64))".into(), known_zero_order(ec[1], ec[2]), 1.0),
-        ("Zalesak Celik order".into(), celik(&nn(&runs.zalesak), &ez), 1.0),
-        ("Rider-Kothe Celik order".into(), celik(&nn(&runs.rk), &er), 1.0),
-        ("capillary wave Celik order".into(), celik(&cn, &ec), 1.0),
-        ("Zalesak E1/A0, N = 200".into(), finite(runs.zalesak[2].e1_rel), 0.0),
-        ("Rider-Kothe E1/A0, N = 256".into(), finite(runs.rk[2].e1_rel), 0.0),
-    ];
-    for r in &runs.cap {
-        m.push((format!("capillary wave RMS error, N = {}", r.n), finite(r.rms), 0.0));
+    // (case with its configuration, runs), Zalesak then Rider-Kothe.
+    let adv: Vec<[(String, &Vec<AdvRun>); 2]> = v
+        .advection
+        .iter()
+        .zip(&runs.advection)
+        .map(|((l, _), [z, r])| {
+            [(tagged(Adv::Zalesak.name(), l), z), (tagged(Adv::RiderKothe.name(), l), r)]
+        })
+        .collect();
+    let wave = tagged("capillary wave", v.full_step.0);
+    let drop = tagged("static drop", v.full_step.0);
+
+    let mut m: Vec<(String, Option<f64>, f64)> = Vec::new();
+    for (name, r) in adv.iter().flatten() {
+        let (n, e) = (nn(r), e1(r));
+        m.push((format!("{name} order log2(E1({})/E1({}))", n[1], n[2]), known_zero_order(e[1], e[2]), 1.0));
     }
-    m.push(("Zalesak worst alpha excursion outside [0, 1]".into(), finite(adv_exc(&runs.zalesak)), 0.0));
-    m.push(("Rider-Kothe worst alpha excursion outside [0, 1]".into(), finite(adv_exc(&runs.rk)), 0.0));
+    m.push((format!("{wave} order log2(E(32)/E(64))"), known_zero_order(ec[1], ec[2]), 1.0));
+    for (name, r) in adv.iter().flatten() {
+        m.push((format!("{name} Celik order"), celik(&nn(r), &e1(r)), 1.0));
+    }
+    m.push((format!("{wave} Celik order"), celik(&cn, &ec), 1.0));
+    for (name, r) in adv.iter().flatten() {
+        m.push((format!("{name} E1/A0, N = {}", r[2].n), finite(r[2].e1_rel), 0.0));
+    }
+    for r in &runs.cap {
+        m.push((format!("{wave} RMS error, N = {}", r.n), finite(r.rms), 0.0));
+    }
+    for (name, r) in adv.iter().flatten() {
+        m.push((format!("{name} worst alpha excursion outside [0, 1]"), finite(adv_exc(r)), 0.0));
+    }
     m.push((
-        "capillary wave worst alpha excursion outside [0, 1]".into(),
+        format!("{wave} worst alpha excursion outside [0, 1]"),
         finite(worst(runs.cap.iter().map(|r| r.excursion))),
         0.0,
     ));
     m.push((
-        "static drop worst alpha excursion outside [0, 1]".into(),
+        format!("{drop} worst alpha excursion outside [0, 1]"),
         finite(worst(runs.drop.iter().map(|r| r.excursion))),
         0.0,
     ));
     m.push(("worst relative phase-volume balance residual, all runs".into(), finite(all_dv), 0.0));
-    m.push(("Zalesak boundary outflow / V0, N = 50".into(), finite(runs.zalesak[0].outflow), 0.0));
-    for r in &runs.drop {
-        m.push((format!("static drop dp/(sigma/R), N = {}", r.n), finite(r.jump), 1.0));
+    for [(name, z), _] in &adv {
+        m.push((format!("{name} boundary outflow / V0, N = {}", z[0].n), finite(z[0].outflow), 0.0));
     }
     for r in &runs.drop {
-        m.push((format!("static drop Ca, N = {}", r.n), finite(r.ca), 0.0));
+        m.push((format!("{drop} dp/(sigma/R), N = {}", r.n), finite(r.jump), 1.0));
     }
     for r in &runs.drop {
-        m.push((format!("static drop growth, N = {}", r.n), finite(r.growth), 0.0));
+        m.push((format!("{drop} Ca, N = {}", r.n), finite(r.ca), 0.0));
     }
-    m.push(("static drop jump-error order log2".into(), known_zero_order(je[1], je[2]), 0.0));
-    m.push(("static drop Ca order log2".into(), known_zero_order(ca[1], ca[2]), 0.0));
+    for r in &runs.drop {
+        m.push((format!("{drop} growth, N = {}", r.n), finite(r.growth), 0.0));
+    }
+    m.push((format!("{drop} jump-error order log2"), known_zero_order(je[1], je[2]), 0.0));
+    m.push((format!("{drop} Ca order log2"), known_zero_order(ca[1], ca[2]), 0.0));
     m
 }
 
@@ -1632,30 +1799,38 @@ fn hs(n: &[usize]) -> Vec<f64> {
 }
 
 /// The seven charts: `engine`'s series fresh, the other engine's kept.
-fn build_charts(engine: Engine, runs: &Ver15Runs, prev: Option<&Document>) -> Vec<Chart> {
+fn build_charts(engine: Engine, v: &Variant, runs: &Ver15Runs, prev: Option<&Document>) -> Vec<Chart> {
     let (key, style) = (engine.key(), engine.style());
     let mut charts = Vec::new();
-    for (case, rs, title, cap) in [
+    for (which, (case, title, cap)) in [
         (
             Adv::Zalesak,
-            &runs.zalesak,
             "Zalesak slotted disc: shape error E1 after one revolution",
             "log-log E1 = sum |alpha - alpha0| h^2 after one revolution against h, with slope 1 \
              through the first point",
         ),
         (
             Adv::RiderKothe,
-            &runs.rk,
             "Rider-Kothe reversed vortex: shape error E1 at t = T = 8",
             "log-log E1 = sum |alpha - alpha0| h^2 at t = T = 8 against h, with slope 1 through the \
              first point",
         ),
-    ] {
-        let n: Vec<usize> = rs.iter().map(|r| r.n).collect();
-        let e: Vec<f64> = rs.iter().map(|r| r.e1).collect();
-        let mine = vec![series(format!("{} ({key})", case.name()), key, style, &hs(&n), &e)];
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mine: Vec<Series> = v
+            .advection
+            .iter()
+            .zip(&runs.advection)
+            .map(|((label, _), pair)| {
+                let n: Vec<usize> = pair[which].iter().map(|r| r.n).collect();
+                let e: Vec<f64> = pair[which].iter().map(|r| r.e1).collect();
+                series(format!("{} ({key})", tagged(case.name(), label)), key, style, &hs(&n), &e)
+            })
+            .collect();
         let mut s = merge_series(prev, title, engine, mine);
-        push_ref(&mut s, "slope 1", 1.0, case.name());
+        push_ref(&mut s, "slope 1", 1.0, &tagged(case.name(), v.advection[0].0));
         charts.push(chart(title, "h", "E1", (true, true), cap, s));
     }
 
@@ -1663,7 +1838,7 @@ fn build_charts(engine: Engine, runs: &Ver15Runs, prev: Option<&Document>) -> Ve
     let mine: Vec<Series> = runs
         .cap
         .iter()
-        .map(|r| series(format!("N = {} ({key})", r.n), key, style, &r.t, &r.a))
+        .map(|r| series(format!("{} ({key})", tagged(&format!("N = {}", r.n), v.full_step.0)), key, style, &r.t, &r.a))
         .collect();
     let mut s = vec![series("Prosperetti (1981)".into(), "exact", "line", &runs.exact_t, &runs.exact_a)];
     s.extend(merge_series(prev, title, engine, mine));
@@ -1680,9 +1855,10 @@ fn build_charts(engine: Engine, runs: &Ver15Runs, prev: Option<&Document>) -> Ve
     let title = "damped capillary wave: RMS amplitude error against h";
     let n: Vec<usize> = runs.cap.iter().map(|r| r.n).collect();
     let e: Vec<f64> = runs.cap.iter().map(|r| r.rms).collect();
-    let mine = vec![series(format!("capillary wave ({key})"), key, style, &hs(&n), &e)];
+    let wave = tagged("capillary wave", v.full_step.0);
+    let mine = vec![series(format!("{wave} ({key})"), key, style, &hs(&n), &e)];
     let mut s = merge_series(prev, title, engine, mine);
-    push_ref(&mut s, "slope 1", 1.0, "capillary wave");
+    push_ref(&mut s, "slope 1", 1.0, &wave);
     charts.push(chart(
         title,
         "h (1/cells per wavelength)",
@@ -1692,19 +1868,26 @@ fn build_charts(engine: Engine, runs: &Ver15Runs, prev: Option<&Document>) -> Ve
          through the first point",
         s,
     ));
-    build_drop_charts(engine, runs, prev, &mut charts);
+    build_drop_charts(engine, v, runs, prev, &mut charts);
     charts
 }
 
 /// Charts 5-7, the static drop.
-fn build_drop_charts(engine: Engine, runs: &Ver15Runs, prev: Option<&Document>, charts: &mut Vec<Chart>) {
+fn build_drop_charts(
+    engine: Engine,
+    v: &Variant,
+    runs: &Ver15Runs,
+    prev: Option<&Document>,
+    charts: &mut Vec<Chart>,
+) {
     let (key, style) = (engine.key(), engine.style());
+    let drop = tagged("static drop", v.full_step.0);
     let n: Vec<usize> = runs.drop.iter().map(|r| r.n).collect();
     let h = hs(&n);
 
     let title = "static drop: Laplace jump dp/(sigma/R) against h";
     let j: Vec<f64> = runs.drop.iter().map(|r| r.jump).collect();
-    let mut s = merge_series(prev, title, engine, vec![series(format!("static drop ({key})"), key, style, &h, &j)]);
+    let mut s = merge_series(prev, title, engine, vec![series(format!("{drop} ({key})"), key, style, &h, &j)]);
     s.push(series("exact".into(), "exact", "dash", &h, &[1.0; 3]));
     charts.push(chart(
         title,
@@ -1717,7 +1900,7 @@ fn build_drop_charts(engine: Engine, runs: &Ver15Runs, prev: Option<&Document>, 
 
     let title = "static drop: spurious-current Ca against h";
     let ca: Vec<f64> = runs.drop.iter().map(|r| r.ca).collect();
-    let s = merge_series(prev, title, engine, vec![series(format!("static drop ({key})"), key, style, &h, &ca)]);
+    let s = merge_series(prev, title, engine, vec![series(format!("{drop} ({key})"), key, style, &h, &ca)]);
     charts.push(chart(
         title,
         "h",
@@ -1731,7 +1914,7 @@ fn build_drop_charts(engine: Engine, runs: &Ver15Runs, prev: Option<&Document>, 
     let mine: Vec<Series> = runs
         .drop
         .iter()
-        .map(|r| series(format!("N = {} ({key})", r.n), key, style, &r.t, &r.ca_t))
+        .map(|r| series(format!("{} ({key})", tagged(&format!("N = {}", r.n), v.full_step.0)), key, style, &r.t, &r.ca_t))
         .collect();
     charts.push(chart(
         title,
@@ -1744,10 +1927,11 @@ fn build_drop_charts(engine: Engine, runs: &Ver15Runs, prev: Option<&Document>, 
 }
 
 /// The engine reason of a run at the rung in force.
-fn ran_reason() -> String {
+fn ran_reason(v: &Variant) -> String {
+    let with = v.configurations().map(|t| format!("; {t}")).unwrap_or_default();
     format!(
         "ran: REDUCED rung {RUNG}; Zalesak N = 50/100/200, Rider-Kothe N = 64/128/256, capillary \
-         wave N = 16/32/64 per wavelength to t omega0 = {}, static drop N = 16/32/64 to t = {}",
+         wave N = 16/32/64 per wavelength to t omega0 = {}, static drop N = 16/32/64 to t = {}{with}",
         rung_label_cw(),
         rung_label_drop()
     )
@@ -1758,11 +1942,11 @@ fn ran_reason() -> String {
 /// [`parse_exact`], so its numbers come back bit for bit - its engines
 /// entry, its series, its metrics column matched by label and its prefixed
 /// notes. The same inputs give byte-identical output.
-fn build_document(engine: Engine, runs: &Ver15Runs, existing: Option<&str>) -> Result<String> {
+fn build_document(engine: Engine, v: &Variant, runs: &Ver15Runs, existing: Option<&str>) -> Result<String> {
     let other = engine.other();
     let prev: Option<Document> = existing.and_then(parse_exact);
 
-    let ran_entry = EngineEntry { label: engine.label().to_string(), comparable: true, reason: ran_reason() };
+    let ran_entry = EngineEntry { label: engine.label().to_string(), comparable: true, reason: ran_reason(v) };
     let other_entry = prev
         .as_ref()
         .map(|d| match other {
@@ -1772,18 +1956,17 @@ fn build_document(engine: Engine, runs: &Ver15Runs, existing: Option<&str>) -> R
         .unwrap_or_else(|| EngineEntry {
             label: other.label().to_string(),
             comparable: false,
-            reason: "not run: run the VER-15 section of ofgpu-validate built with this engine"
-                .to_string(),
+            reason: format!("not run: run the {} section of ofgpu-validate built with this engine", v.id),
         });
     let engines = match engine {
         Engine::F64 => Engines { f64_: ran_entry, single: other_entry },
         Engine::Single => Engines { f64_: other_entry, single: ran_entry },
     };
-    let charts = build_charts(engine, runs, prev.as_ref());
+    let charts = build_charts(engine, v, runs, prev.as_ref());
 
-    let metrics: Vec<Metric> = metric_values(runs)
+    let metrics: Vec<Metric> = metric_values(v, runs)
         .into_iter()
-        .map(|(label, v, expect)| {
+        .map(|(label, value, expect)| {
             let kept = prev.as_ref().and_then(|d| {
                 d.metrics.iter().find(|m| m.label == label).and_then(|m| match other {
                     Engine::F64 => m.f64_,
@@ -1791,8 +1974,8 @@ fn build_document(engine: Engine, runs: &Ver15Runs, existing: Option<&str>) -> R
                 })
             });
             match engine {
-                Engine::F64 => Metric { label, f64_: v, single: kept, expect },
-                Engine::Single => Metric { label, f64_: kept, single: v, expect },
+                Engine::F64 => Metric { label, f64_: value, single: kept, expect },
+                Engine::Single => Metric { label, f64_: kept, single: value, expect },
             }
         })
         .collect();
@@ -1805,28 +1988,29 @@ fn build_document(engine: Engine, runs: &Ver15Runs, existing: Option<&str>) -> R
         .unwrap_or_default();
     let notes = if other == Engine::F64 { [theirs, mine].concat() } else { [mine, theirs].concat() };
 
-    let doc = Document { section: "VER-15".to_string(), engines, field: None, charts, metrics, notes };
+    let doc = Document { section: v.id.to_string(), engines, field: None, charts, metrics, notes };
     let mut text = serde_json::to_string_pretty(&doc).map_err(|e| {
-        Error::Config(format!("VER-15: the result document does not serialise: {e}"))
+        Error::Config(format!("{}: the result document does not serialise: {e}", v.id))
     })?;
     text.push('\n');
     Ok(text)
 }
 
 /// The result file, merged over whatever an earlier engine wrote.
-fn write_document(c: &mut Checks, runs: &Ver15Runs) -> Result<()> {
-    let results_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/vv/results");
-    std::fs::create_dir_all(&results_dir).path(&results_dir)?;
-    let path = results_dir.join("VER-15.json");
+fn write_document(c: &mut Checks, v: &Variant, runs: &Ver15Runs) -> Result<()> {
+    let path = v.results_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).path(dir)?;
+    }
     let existing = std::fs::read_to_string(&path).ok();
     if let Some(text) = &existing {
         if parse_exact(text).is_none() {
-            c.note("the existing docs/vv/results/VER-15.json does not parse; starting fresh");
+            c.note(&format!("the existing docs/vv/results/{}.json does not parse; starting fresh", v.id));
         }
     }
-    let text = build_document(Engine::this(), runs, existing.as_deref())?;
+    let text = build_document(Engine::this(), v, runs, existing.as_deref())?;
     std::fs::write(&path, &text).path(&path)?;
-    c.note("wrote docs/vv/results/VER-15.json");
+    c.note(&format!("wrote docs/vv/results/{}.json", v.id));
     Ok(())
 }
 
@@ -1836,7 +2020,7 @@ mod tests {
 
     fn unit(n: usize, ty: &str) -> HostMesh {
         let nf = n as f64;
-        block([0.0, 1.0, nf], [0.0, 1.0, nf], 1.0 / nf, [ty, ty, ty, ty, "empty", "empty"])
+        build_mesh(&block([0.0, 1.0, nf], [0.0, 1.0, nf], 1.0 / nf, [ty, ty, ty, ty, "empty", "empty"]))
             .expect("the mesh builds")
     }
 
@@ -2008,7 +2192,7 @@ mod tests {
     #[test]
     fn ver15_capillary_initial_profile() {
         for n in CW_N {
-            let hm = capillary_mesh(n).expect("mesh");
+            let hm = build_mesh(&capillary_spec(n)).expect("mesh");
             let a = capillary_initial_fraction(&hm, n, CW_A0);
             let amp = mode_amplitude(n, &column_heights(&hm, n, &a));
             assert!((amp / CW_A0 - 1.0).abs() <= 1e-13, "N = {n}: a/a0 = {}", amp / CW_A0);
@@ -2115,8 +2299,7 @@ mod tests {
         let exact_t: Vec<f64> = (0..=250).map(|s| 0.1 * s as f64).collect();
         let exact_a: Vec<f64> = exact_t.iter().map(|&x| x.cos() * (-0.05 * x).exp()).collect();
         Ver15Runs {
-            zalesak: adv(ZALESAK_N, 0.5),
-            rk: adv(RK_N, 0.8),
+            advection: vec![[adv(ZALESAK_N, 0.5), adv(RK_N, 0.8)]],
             cap,
             drop,
             exact_t,
@@ -2129,8 +2312,8 @@ mod tests {
     /// 8's order, the section is VER-15.
     #[test]
     fn ver15_document_is_deterministic() {
-        let a = build_document(Engine::F64, &synthetic_runs(0.0), None).expect("builds");
-        let b = build_document(Engine::F64, &synthetic_runs(0.0), None).expect("builds");
+        let a = build_document(Engine::F64, &DEFAULT, &synthetic_runs(0.0), None).expect("builds");
+        let b = build_document(Engine::F64, &DEFAULT, &synthetic_runs(0.0), None).expect("builds");
         assert_eq!(a, b);
         let mut at = 0usize;
         for k in ["section", "engines", "field", "charts", "metrics", "notes"] {
@@ -2162,8 +2345,8 @@ mod tests {
     /// f64 build over that keeps the single parts; both entries comparable.
     #[test]
     fn ver15_merge_keeps_the_other_engine() {
-        let f = build_document(Engine::F64, &synthetic_runs(0.0), None).expect("f64");
-        let s = build_document(Engine::Single, &synthetic_runs(0.3), Some(&f)).expect("single");
+        let f = build_document(Engine::F64, &DEFAULT, &synthetic_runs(0.0), None).expect("f64");
+        let s = build_document(Engine::Single, &DEFAULT, &synthetic_runs(0.3), Some(&f)).expect("single");
         let (df, ds) = (parse_exact(&f).expect("f64 parses"), parse_exact(&s).expect("merged parses"));
         assert_eq!(engine_series(&df, "f64"), engine_series(&ds, "f64"), "the f64 series moved");
         assert!(!engine_series(&ds, "single").is_empty());
@@ -2177,7 +2360,7 @@ mod tests {
         assert!(ds.notes.iter().any(|n| n.starts_with("single: ")));
         assert!(ds.engines.f64_.comparable && ds.engines.single.comparable);
 
-        let f2 = build_document(Engine::F64, &synthetic_runs(0.1), Some(&s)).expect("f64 again");
+        let f2 = build_document(Engine::F64, &DEFAULT, &synthetic_runs(0.1), Some(&s)).expect("f64 again");
         let d2 = parse_exact(&f2).expect("parses");
         assert_eq!(engine_series(&ds, "single"), engine_series(&d2, "single"), "the single series moved");
         for (a, b) in ds.metrics.iter().zip(&d2.metrics) {
@@ -2197,9 +2380,9 @@ mod tests {
     #[test]
     fn ver15_non_finite_values_stay_parseable() {
         let mut runs = synthetic_runs(0.0);
-        runs.zalesak[1].e1 = f64::NAN;
-        runs.zalesak[2].e1_rel = f64::NAN;
-        let text = build_document(Engine::F64, &runs, None).expect("builds");
+        runs.advection[0][0][1].e1 = f64::NAN;
+        runs.advection[0][0][2].e1_rel = f64::NAN;
+        let text = build_document(Engine::F64, &DEFAULT, &runs, None).expect("builds");
         let d: Document = serde_json::from_str(&text).expect("parses back");
         let s = &d.charts[0].series[0];
         assert_eq!(s.label, "Zalesak (f64)");
@@ -2218,12 +2401,12 @@ mod tests {
     fn ver15_merge_carries_hard_floats_exactly() {
         let hard = [1.9890526944900786, 0.00018226124445810415, 2.821809500014937e+42];
         let mut runs = synthetic_runs(0.0);
-        for (r, &v) in runs.zalesak.iter_mut().zip(&hard) {
+        for (r, &v) in runs.advection[0][0].iter_mut().zip(&hard) {
             r.e1 = v;
         }
-        runs.zalesak[2].e1_rel = hard[0];
-        let f = build_document(Engine::F64, &runs, None).expect("f64");
-        let s = build_document(Engine::Single, &synthetic_runs(0.3), Some(&f)).expect("single");
+        runs.advection[0][0][2].e1_rel = hard[0];
+        let f = build_document(Engine::F64, &DEFAULT, &runs, None).expect("f64");
+        let s = build_document(Engine::Single, &DEFAULT, &synthetic_runs(0.3), Some(&f)).expect("single");
         let d = parse_exact(&s).expect("parses");
         let z = d.charts[0].series.iter().find(|x| x.label == "Zalesak (f64)").expect("series");
         let got: Vec<u64> = z.y.iter().map(|v| v.to_bits()).collect();
@@ -2241,5 +2424,73 @@ mod tests {
         let mine = serde_json::to_value(parse_exact(&s).expect("parses")).expect("value");
         assert_eq!(back["notes"], mine["notes"]);
         assert_eq!(back["engines"], mine["engines"]);
+    }
+
+    /// 64-bit FNV-1a.
+    fn fnv1a(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+    }
+
+    /// V-1: the default is VER-15 with no option; the T20-VOF-10 variant has
+    /// both THINC surfaces in the advection cases and a document of its own.
+    #[test]
+    fn the_variants_are_spelled_once() {
+        assert_eq!((DEFAULT.id, DEFAULT.gate), ("VER-15", GATE));
+        assert_eq!(DEFAULT.advection, [("", OptionSet::NONE)]);
+        assert_eq!(DEFAULT.full_step, ("", OptionSet::NONE));
+        assert_eq!((VOF10.id, VOF10.gate), ("VER-15-VOF10", GATE_VOF10));
+        let on = |surface| OptionSet { thinc: Some(ThincControls { beta: 1.5, surface }) };
+        assert_eq!(
+            VOF10.advection,
+            [("THINC", on(ThincSurface::Linear)), ("THINCQQ", on(ThincSurface::Quadratic))]
+        );
+        assert_eq!(VOF10.full_step.1, on(ThincSurface::Linear));
+        assert!(DEFAULT.results_path().ends_with("docs/vv/results/VER-15.json"));
+        assert!(VOF10.results_path().ends_with("docs/vv/results/VER-15-VOF10.json"));
+        assert_eq!(DEFAULT.prefix(DEFAULT.full_step.0), "VER-15");
+        assert_eq!(VOF10.prefix(VOF10.advection[1].0), "VER-15-VOF10 THINCQQ");
+    }
+
+    /// V-2: a variant's document has its own id and keeps its own other
+    /// half; the default's is byte for byte what it was before there were
+    /// variants (length and FNV-1a of the text the code of 99cb86a built from
+    /// this fixture).
+    #[test]
+    fn the_variant_document_has_its_own_id() {
+        let two = |seed: f64| {
+            let mut r = synthetic_runs(seed);
+            let extra = synthetic_runs(seed + 0.7).advection.remove(0);
+            r.advection.push(extra);
+            r
+        };
+        let s = build_document(Engine::Single, &VOF10, &two(0.3), None).expect("single");
+        assert!(s.trim_start_matches(['{', '\n', ' ']).starts_with("\"section\": \"VER-15-VOF10\""), "{}", &s[..80]);
+        assert!(s.contains("not run: run the VER-15-VOF10 section"));
+        let f = build_document(Engine::F64, &VOF10, &two(0.0), Some(&s)).expect("f64 over it");
+        let (ds, df) = (parse_exact(&s).expect("parses"), parse_exact(&f).expect("parses"));
+        assert!(!engine_series(&ds, "single").is_empty());
+        assert_eq!(engine_series(&ds, "single"), engine_series(&df, "single"), "the single half moved");
+        for (a, b) in ds.metrics.iter().zip(&df.metrics) {
+            assert_eq!((&a.label, a.single.map(f64::to_bits)), (&b.label, b.single.map(f64::to_bits)));
+        }
+        let labels: Vec<&str> = df.charts[0].series.iter().map(|x| x.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Zalesak THINC (f64)",
+                "Zalesak THINCQQ (f64)",
+                "Zalesak THINC (single)",
+                "Zalesak THINCQQ (single)",
+                "slope 1"
+            ]
+        );
+
+        for (engine, len, hash) in [
+            (Engine::F64, 80_471, 0x94bd_fc24_a479_2018),
+            (Engine::Single, 80_540, 0x0761_ffc5_46c5_9ae2),
+        ] {
+            let text = build_document(engine, &DEFAULT, &synthetic_runs(0.0), None).expect("builds");
+            assert_eq!((text.len(), fnv1a(&text)), (len, hash), "the default document moved");
+        }
     }
 }

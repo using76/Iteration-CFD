@@ -8,6 +8,7 @@ import { ChatError, type AgentService } from './agent/types.js'
 import { loadConfig, type ServerConfig } from './config.js'
 import { createLlmSettingsHandle, loadLlmSettings, resolveEffectiveLlm } from './agent/llmSettings.js'
 import { createDatasetService } from './datasets/service.js'
+import { setResultRuns } from './formats/results.js'
 import type { DatasetService } from './datasets/types.js'
 import { startHostSampler } from './host.js'
 import { buildHello, registerApiRoutes, webDistDir } from './http/routes.js'
@@ -15,9 +16,11 @@ import { Router } from './http/router.js'
 import { createHttpServer } from './http/server.js'
 import { createLogger, type Logger } from './log.js'
 import { createProblemsTracker } from './problems.js'
-import { loadCaseSchema, loadOptionalCaseSchema, schemaCandidates, schemaCandidatesFor, setCaseSchema, setChtSchema, type CaseSchema } from './registry/schema.js'
+import { loadCaseSchema, loadOptionalCaseSchema, schemaCandidates, schemaCandidatesFor, setCaseSchema, setChtSchema, setDcSchema, type CaseSchema } from './registry/schema.js'
+import { findBinary } from './runs/dispatch.js'
 import { createRunManager, type RunManagerHandle } from './runs/manager.js'
 import { loadDefaultTools, setDefaultTools } from './tools/defaults.js'
+import { setTankFluidProgram } from './tools/tankFluid.js'
 import { createWorkspaceWatcher, type WorkspaceWatcher } from './workspace/watch.js'
 import { createHub, type HubHandle } from './ws/hub.js'
 
@@ -46,6 +49,7 @@ function unavailableDatasets(reason: string): DatasetService {
     iso: fail,
     streamlines: fail,
     locate: fail,
+    centre: fail,
     onProgress: () => () => {},
     evict: () => {},
     cacheBytes: () => 0,
@@ -113,6 +117,7 @@ export async function startStudioServer(config: ServerConfig = loadConfig(), log
   // docs/schema/cht-1.json, so a workspace may not carry one yet.
   const chtSchema = loadOptionalCaseSchema(schemaCandidatesFor(config.workspaceRoot, config.guiDir, 'cht-1.json'))
   setChtSchema(chtSchema)
+  setDcSchema(loadOptionalCaseSchema(schemaCandidatesFor(config.workspaceRoot, config.guiDir, 'dc-1.json')))
   log.info(chtSchema ? `cht schema: ${chtSchema.path}` : 'cht schema: none (docs/schema/cht-1.json not found)')
   // The shipped custom tools go under the user's own before anything can run one.
   const defaultTools = await loadDefaultTools(config, log.child('tools'))
@@ -120,6 +125,8 @@ export async function startStudioServer(config: ServerConfig = loadConfig(), log
   if (defaultTools.length) log.info(`default tools: ${defaultTools.map((t) => t.name).join(', ')}`)
   const datasets = tryCreate('dataset service', () => createDatasetService({ config }), unavailableDatasets, log)
   const runs = await createRunManager({ config, log: log.child('runs') })
+  setTankFluidProgram(() => findBinary(config, 'ofgpu-ultrafast', 'single'))
+  setResultRuns(() => ({ root: config.workspaceRoot, runs: runs.list() }))
   await runs.gpuMonitor.start()
 
   let agent: AgentService | null = null

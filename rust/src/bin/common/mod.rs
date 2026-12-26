@@ -1317,6 +1317,11 @@ pub fn driver_for(m: RasModel) -> &'static str {
         // All three k-epsilon variants live in one driver: same two fields,
         // same two `0/` files, same three outputs.
         RasModel::KEpsilon | RasModel::RealizableKE | RasModel::RNGkEpsilon => "ofgpu-k-epsilon",
+        // SPEC-LIT 165.1 (T20-TRB-06a): kEpsilon with section 17's G_b, so
+        // only where a temperature is solved and the case has gravity.
+        RasModel::BuoyantKEpsilon => {
+            "ofgpu-buoyant, ofgpu-lowmach or ofgpu-plume (with gravity; SPEC-LIT 165.1)"
+        }
         // SPEC-LIT §33 needs `wallTreatment lowRe` and a wall-resolving mesh,
         // which is a different CASE, not a different coefficient set - the
         // coupled drivers are where it is reachable.
@@ -1671,6 +1676,16 @@ mod tests {
         assert_eq!(d, driver_for(RasModel::KOmegaSstLM));
         assert_eq!(d, driver_for(RasModel::KOmegaSstGamma));
         assert_eq!(d, driver_for(RasModel::KOmegaSstSas));
+    }
+
+    /// T-B5 (T20-TRB-06a, SPEC-LIT 165.1): `buoyantKEpsilon` runs in the three
+    /// drivers that solve a temperature, never in `ofgpu-k-epsilon`.
+    #[test]
+    fn the_buoyant_k_epsilon_name_reaches_the_buoyant_drivers() {
+        assert_eq!(
+            driver_for(RasModel::BuoyantKEpsilon),
+            "ofgpu-buoyant, ofgpu-lowmach or ofgpu-plume (with gravity; SPEC-LIT 165.1)"
+        );
     }
 
     /// T-E1 (T20-TRB-02a D9): kOmegaSSTGamma's banner is today's line byte

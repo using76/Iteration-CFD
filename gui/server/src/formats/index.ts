@@ -7,7 +7,7 @@
 //   polyiso.ts    iso-surfaces of a cell field on a polyhedral polyMesh (SPEC-LIT 148.2)
 //   polystream.ts streamlines of a cell velocity on a polyhedral polyMesh (SPEC-LIT 148.3)
 //   cartesian.ts  JSONC `mesh` block -> graded nodes, cell centres, boundary surface (blockgen.rs)
-//   vtu.ts        VTK XML UnstructuredGrid appended-raw reader/writer, VTK_POLYHEDRON (rust/src/io/vtu.rs)
+//   vtu.ts        VTK XML UnstructuredGrid appended-raw reader/writer, ImageData reader, VTK_POLYHEDRON (rust/src/io/vtu.rs)
 //   pvd.ts        .pvd collections
 //   casejsonc.ts  JSONC case reading (comments stripped), mesh spec extraction
 //   results.ts    time-directory discovery with OpenFOAM time fallback

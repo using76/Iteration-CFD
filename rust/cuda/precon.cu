@@ -158,6 +158,7 @@ extern "C" __global__ void pcForwardColour
     oflabel count
 )
 {
+    OFGPU_STOP_GATE
     const oflabel t = OFGPU_TID;
     if (t >= count) return;
 
@@ -208,6 +209,7 @@ extern "C" __global__ void pcBackwardColour
     oflabel count
 )
 {
+    OFGPU_STOP_GATE
     const oflabel t = OFGPU_TID;
     if (t >= count) return;
 

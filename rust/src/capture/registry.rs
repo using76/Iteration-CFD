@@ -130,6 +130,7 @@ pub const REGISTRY: &[(&str, Stance)] = &[
         "src/amg/smooth.rs",
         Stance::Gate("smoothers_replay_under_capture"),
     ),
+    ("src/cartesian_mg.rs", Stance::Via("src/vof.rs")),
     (
         "src/chem/device.rs",
         Stance::Gate("chem_device_replays_under_capture"),
@@ -338,6 +339,7 @@ pub const REGISTRY: &[(&str, Stance)] = &[
              device-only",
         ),
     ),
+    ("src/krylov.rs", Stance::Via("src/solver.rs")),
     ("src/ldu_ops.rs", Stance::Via("src/solver.rs")),
     ("src/les.rs", Stance::Via("src/models/les.rs")),
     ("src/marangoni.rs", Stance::Via("src/vof.rs")),
@@ -436,6 +438,17 @@ pub const REGISTRY: &[(&str, Stance)] = &[
     (
         "src/momentum.rs",
         Stance::Gate("the_momentum_predictor_replays_bitwise"),
+    ),
+    (
+        "src/monitor.rs",
+        Stance::Refused(
+            "the values at points, the forces and the averages are taken AFTER \
+             a step, outside whatever region a driver captures: which columns \
+             are due and where a row goes in the block are the host's to say, \
+             and every few rows one copy to pinned memory starts. Monitor::step \
+             refuses a capture by name. Alternative: a run captures its step as \
+             before and calls the monitor between replays. SPEC-LIT 166.5",
+        ),
     ),
     (
         "src/parcels.rs",
@@ -574,6 +587,8 @@ pub const REGISTRY: &[(&str, Stance)] = &[
              fixed step",
         ),
     ),
+    ("src/vof_interface_heat.rs", Stance::Via("src/vof.rs")),
+    ("src/vof_interface_layer.rs", Stance::Via("src/vof.rs")),
     (
         "src/vv/rans1d.rs",
         Stance::Outside(

@@ -11,15 +11,6 @@ import { SYNTHETIC_CHANNEL_2D_PATH, SYNTHETIC_CHANNEL_PATH, buildSyntheticChanne
 import { ViewerController } from '../controller/ViewerController'
 import { WorkerCompute } from '../worker/Compute'
 
-export interface ViewerOverlayInfo {
-  caseName: string | null
-  solver: string | null
-  model: string | null
-  iter: number | null
-  targetIter: number | null
-  residual: { field: string; value: number } | null
-}
-
 export interface ViewerApi {
   /** Execute one command; never throws — errors come back as {ok:false}. Commands are serialised in order. */
   execute(cmd: ViewerCommand): Promise<ViewerResult>

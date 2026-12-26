@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import type { FsFileResponse, FsTreeNode, FsWriteRequest } from '@cfd/shared'
+import { replaceFile } from '../replaceFile.js'
 import { WorkspaceError, isHiddenDir, resolveInWorkspace } from './paths.js'
 
 export const MAX_FILE_BYTES = 8 * 1024 * 1024
@@ -44,7 +45,7 @@ function fileTags(name: string, rel: string): Tag[] {
   const ext = path.extname(name).toLowerCase()
   if (ext === '.jsonc') tags.push('jsonc', 'case')
   else if (ext === '.json' && (rel.startsWith('cases/') || /case/i.test(name))) tags.push('jsonc', 'case')
-  if (ext === '.vtu' || ext === '.pvd' || ext === '.vtp') tags.push('vtk')
+  if (ext === '.vtu' || ext === '.pvd' || ext === '.vtp' || ext === '.vti') tags.push('vtk')
   if (ext === '.rs' || name === 'Cargo.toml') tags.push('rust')
   if (ext === '.md') tags.push('docs')
   return tags
@@ -56,7 +57,7 @@ function dirTags(name: string, rel: string, entries: Array<{ name: string; dir: 
   if (name === 'VTK') tags.push('vtk')
   const names = new Set(entries.map((e) => e.name))
   const hasTime = entries.some((e) => e.dir && isTimeDirName(e.name) && e.name !== '0')
-  const hasVtk = names.has('VTK') || entries.some((e) => !e.dir && /\.(vtu|pvd)$/i.test(e.name))
+  const hasVtk = names.has('VTK') || entries.some((e) => !e.dir && /\.(vtu|pvd|vti)$/i.test(e.name))
   if (hasTime || hasVtk || name.endsWith('_jsonc')) tags.push('results')
   const isCase = (names.has('constant') && names.has('system')) || (names.has('0') && names.has('constant')) || (names.has('constant') && names.has('0.orig'))
   if (isCase || (name === 'system' && entries.some((e) => CASE_FILES.has(e.name)))) tags.push('case')
@@ -146,7 +147,7 @@ export async function writeWorkspaceFile(root: string, req: FsWriteRequest): Pro
   await fsp.mkdir(path.dirname(r.abs), { recursive: true })
   const tmp = `${r.abs}.${process.pid}.${Date.now().toString(36)}.tmp`
   await fsp.writeFile(tmp, req.content, 'utf8')
-  await fsp.rename(tmp, r.abs)
+  await replaceFile(tmp, r.abs)
   const st = await fsp.stat(r.abs)
   return { path: r.rel, content: req.content, hash: sha1(req.content), mtime: st.mtimeMs, size: st.size }
 }

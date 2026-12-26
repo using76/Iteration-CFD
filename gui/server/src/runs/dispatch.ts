@@ -12,7 +12,7 @@ import type { Readable } from 'node:stream'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { DEFAULT_RUN_PRECISION, getBinary, SINGLE_PRECISION_PREVIEW, type BinarySpec, type RunPrecision, type StartRunRequest } from '@cfd/shared'
+import { argWords, DEFAULT_RUN_PRECISION, getBinary, type BinarySpec, type FlagSpec, type RunPrecision, type StartRunRequest } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
 import { scrubbedEnv } from '../env.js'
 import { RunRequestError } from './types.js'
@@ -35,14 +35,24 @@ export interface SpawnedRun {
  * `[name=]path` is the one argument shape the registry types as a plain string
  * while it carries a path, so it is spelled out here rather than inferred.
  */
-export function flagToArgv(flag: string, value: string | number | boolean | null): string[] {
+export function flagToArgv(flag: string, value: string | number | boolean | null, spec?: FlagSpec): string[] {
   if (value === true || value === null) return [flag]
   if (value === false) return []
-  return [flag, String(value)]
+  return [flag, ...argWords(spec, value)]
 }
 
-export function buildArgv(req: Pick<StartRunRequest, 'casePath' | 'positionals' | 'args'>): string[] {
-  return [...(req.casePath ? [req.casePath] : []), ...req.positionals, ...req.args.flatMap((a) => flagToArgv(a.flag, a.value))]
+/** ofgpu-par's two modes that read no case (rust/src/bin/par.rs): it knows them only as its first argument. */
+const LEADING_MODES: readonly string[] = ['-solve', '-bench']
+
+export const readsNoCase = (args: StartRunRequest['args']): boolean => args.some((a) => LEADING_MODES.includes(a.flag))
+
+/** `binary` lets a flag that takes several words ("-cells 50 40 1") be split into them. */
+export function buildArgv(req: Pick<StartRunRequest, 'casePath' | 'positionals' | 'args'>, binary?: string): string[] {
+  const flags = binary ? getBinary(binary)?.flags : undefined
+  const words = (args: StartRunRequest['args']) => args.flatMap((a) => flagToArgv(a.flag, a.value, flags?.find((f) => f.name === a.flag)))
+  const mode = req.args.filter((a) => LEADING_MODES.includes(a.flag))
+  if (readsNoCase(req.args)) return [...words(mode), ...words(req.args.filter((a) => !mode.includes(a)))]
+  return [...(req.casePath ? [req.casePath] : []), ...req.positionals, ...words(req.args)]
 }
 
 /** Where `cargo build --release --features single --target-dir target/single` puts the f32 binaries, relative to rust/. */
@@ -54,20 +64,24 @@ export const SINGLE_BUILD_COMMAND = 'cargo build --release --features single --t
 /**
  * Directories a real binary might live in, in the order they are tried. A single-precision run
  * (F32-19) looks only in rust/target/single/release: OFGPU_BIN_DIR and target/release hold the f64
- * build, and falling back to them would run a double binary under a single label.
+ * build, and falling back to them would run a double binary under a single label. A program that has
+ * one build only (`onlyPrecision`) has no such second folder; `name` says which package folder is its.
  */
-export function binarySearchDirs(config: Pick<ServerConfig, 'binDir' | 'workspaceRoot'>, precision: RunPrecision = DEFAULT_RUN_PRECISION): string[] {
-  if (precision === 'single') return [path.join(config.workspaceRoot, 'rust', SINGLE_TARGET_DIR)]
+export function binarySearchDirs(config: Pick<ServerConfig, 'binDir' | 'workspaceRoot'>, precision: RunPrecision = DEFAULT_RUN_PRECISION, name?: string): string[] {
+  const spec = name ? getBinary(name) : undefined
+  if (precision === 'single' && !spec?.onlyPrecision) return [path.join(config.workspaceRoot, 'rust', SINGLE_TARGET_DIR)]
   const dirs: string[] = []
   if (config.binDir) dirs.push(config.binDir)
-  dirs.push(path.join(config.workspaceRoot, 'rust', 'target', 'release'))
-  dirs.push(path.join(config.workspaceRoot, 'rust', 'target', 'debug'))
+  const root = spec?.root ?? 'rust'
+  dirs.push(path.join(config.workspaceRoot, root, 'target', 'release'))
+  dirs.push(path.join(config.workspaceRoot, root, 'target', 'debug'))
   return dirs
 }
 
 export function findBinary(config: Pick<ServerConfig, 'binDir' | 'workspaceRoot'>, name: string, precision: RunPrecision = DEFAULT_RUN_PRECISION): string | null {
-  const exe = process.platform === 'win32' ? `${name}.exe` : name
-  for (const dir of binarySearchDirs(config, precision)) {
+  const program = getBinary(name)?.program ?? name
+  const exe = process.platform === 'win32' ? `${program}.exe` : program
+  for (const dir of binarySearchDirs(config, precision, name)) {
     const p = path.join(dir, exe)
     if (fs.existsSync(p)) return p
   }
@@ -109,7 +123,7 @@ export interface DispatchOptions {
 export function runHeaderLine(binary: string, precision: RunPrecision, exe: string | null = null): string {
   const where = exe ?? 'demo'
   if (precision === 'double') return `run header: ${binary} precision double (f64 build, ${where})`
-  return `run header: ${binary} precision single (f32 build, ${where}${SINGLE_PRECISION_PREVIEW ? '; preview until F32-18' : ''})`
+  return `run header: ${binary} precision single (f32 build, ${where})`
 }
 
 /**
@@ -171,6 +185,24 @@ function dispatchPipeline(opts: DispatchOptions, spec: NonNullable<ReturnType<ty
   return { child, argv: [script, ...opts.argv], mode: 'real' }
 }
 
+/** The command line as the program reads it: its subcommand first, and for a flag whose value is a program, the path of that program. */
+function programArgv(opts: DispatchOptions, spec: BinarySpec): string[] {
+  const argv = [...opts.argv]
+  for (const f of spec.flags) {
+    const at = f.program ? argv.indexOf(f.name) : -1
+    if (at < 0) continue
+    const exe = findBinary(opts.config, argv[at + 1])
+    if (!exe) throw new RunRequestError(400, `${f.name} ${argv[at + 1]}: ${notBuilt(opts.config, argv[at + 1])}`)
+    argv[at + 1] = exe
+  }
+  return spec.subcommand ? [spec.subcommand, ...argv] : argv
+}
+
+function notBuilt(config: ServerConfig, name: string): string {
+  const looked = binarySearchDirs(config, DEFAULT_RUN_PRECISION, name).join(', ')
+  return `${name} is not built on this machine (looked in ${looked}). Build it with \`cargo build --release\` in ${getBinary(name)?.root ?? 'rust'}/, set OFGPU_BIN_DIR, or start the server with CFD_DEMO=1.`
+}
+
 export function dispatch(opts: DispatchOptions): SpawnedRun {
   const spec = getBinary(opts.binary)
   if (!spec) throw new RunRequestError(400, `unknown binary ${opts.binary}`)
@@ -203,25 +235,20 @@ export function dispatch(opts: DispatchOptions): SpawnedRun {
 
   const precision = opts.precision ?? DEFAULT_RUN_PRECISION
   const exe = findBinary(opts.config, opts.binary, precision)
-  if (!exe && precision === 'single') {
+  if (!exe && precision === 'single' && !spec.onlyPrecision) {
     const looked = binarySearchDirs(opts.config, precision).join(', ')
     throw new RunRequestError(400, `${opts.binary} has no single-precision build on this machine (looked in ${looked}). Build it with \`${SINGLE_BUILD_COMMAND}\` in rust/, or run it at precision double.`)
   }
-  if (!exe) {
-    const looked = binarySearchDirs(opts.config).join(', ')
-    throw new RunRequestError(
-      400,
-      `${opts.binary} is not built on this machine (looked in ${looked}). Build it with \`cargo build --release\` in rust/, set OFGPU_BIN_DIR, or start the server with CFD_DEMO=1.`,
-    )
-  }
-  const child = spawn(exe, opts.argv, {
+  if (!exe) throw new RunRequestError(400, notBuilt(opts.config, opts.binary))
+  const argv = programArgv(opts, spec)
+  const child = spawn(exe, argv, {
     cwd: opts.cwd,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
     detached: process.platform !== 'win32',
   })
-  return { child, argv: [exe, ...opts.argv], mode: 'real' }
+  return { child, argv: [exe, ...argv], mode: 'real' }
 }
 
 /**

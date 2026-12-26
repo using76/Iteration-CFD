@@ -86,6 +86,9 @@ export function CodeEditor({ path, active }: { path: string; active: boolean }) 
   )
 
   if (!buffer) return null
+  // A liquid and a gas in one block: the tank form can show it (or says why not).
+  const tankCase = /\.jsonc$/i.test(path) && /^\s*"vof"\s*:/m.test(buffer.content)
+  const flowCase = /\.jsonc$/i.test(path) && !/\.(cht|dc)\.jsonc$/i.test(path) && /^\s*"patches"\s*:/m.test(buffer.content) && /^\s*"numerics"\s*:/m.test(buffer.content)
 
   const showDiff = () => {
     const id = `diff:${path}`
@@ -121,6 +124,26 @@ export function CodeEditor({ path, active }: { path: string; active: boolean }) 
           </button>
           <button className="icon-btn" onClick={() => dismissConflict(path)} title={t('common.close')}>
             <Icon name="close" size={13} />
+          </button>
+        </div>
+      ) : null}
+      {tankCase ? (
+        <div className="editor-banner info" data-testid="editor-tank">
+          <Icon name="tank" size={14} />
+          <span className="grow">{t('tank.editorHint')}</span>
+          <button className="btn btn-sm btn-primary" onClick={() => useUiStore.getState().openTankTab(path)}>
+            {t('tank.openAs')}
+          </button>
+          <button className="btn btn-sm" title={t('monitor.editorHint')} data-testid="editor-monitor" onClick={() => useUiStore.getState().openMonitorTab(path)}>
+            {t('monitor.open')}
+          </button>
+        </div>
+      ) : flowCase ? (
+        <div className="editor-banner info" data-testid="editor-monitor-banner">
+          <Icon name="chart" size={14} />
+          <span className="grow">{t('monitor.editorHint')}</span>
+          <button className="btn btn-sm" data-testid="editor-monitor" onClick={() => useUiStore.getState().openMonitorTab(path)}>
+            {t('monitor.open')}
           </button>
         </div>
       ) : null}

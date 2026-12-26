@@ -1142,6 +1142,13 @@ impl<'m> Momentum<'m> {
         gpu.write(&mut self.b_nu_lam, b_nu)
     }
 
+    /// The laminar viscosity's boundary-face values, whoever wrote them: the
+    /// constant, a curve (§100.14) or a non-Newtonian model (§38). With
+    /// `nu_t`'s own it is the wall diffusivity of the matrix (SPEC-LIT §166.3).
+    pub fn boundary_laminar_viscosity(&self) -> &DevBuf<Scalar> {
+        &self.b_nu_lam
+    }
+
     /// Volumetric sources on the momentum equation - SPEC-LIT §18.
     ///
     /// A body force per unit mass, or Darcy-Forchheimer porous drag. The drag

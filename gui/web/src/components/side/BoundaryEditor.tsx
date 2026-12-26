@@ -25,6 +25,17 @@ export interface PendingPreset {
   patch: string
   kind: PatchPresetId
   raw: string
+  /** The inlet's temperature, on a case that carries T; absent when the preset needs its one value alone. */
+  rawT?: string
+}
+
+/** A fixedProfile being written, its numbers as typed (three to a U value). */
+export interface ProfileDraft {
+  patch: string
+  field: PatchField
+  direction: [string, string, string]
+  origin: string
+  rows: Array<{ s: string; v: string }>
 }
 
 /** The field and condition type each preset that cannot stand alone needs (guiBoundary.ts planSetPatch). */
@@ -109,13 +120,41 @@ export function fieldEdit(row: BoundaryPatchRow, field: PatchField, raw: string)
   return 'value' in p ? { type: 'set_patch', patch: row.name, field, value: p.value } : { type: 'set_patch', patch: row.name, field, bc: p.bc }
 }
 
+/** The form a fixedProfile is edited in: the condition the case has, else an empty one along x, or along y on a face whose normal is x. Pure. */
+export function profileDraftOf(row: BoundaryPatchRow, field: PatchField): ProfileDraft {
+  const c = row.fields[field]
+  const now = c?.type === 'fixedProfile' ? c : null
+  const d = Array.isArray(now?.direction) && now.direction.length === 3 ? now.direction.map(String) : row.faces.some((f) => f.startsWith('x')) ? ['0', '1', '0'] : ['1', '0', '0']
+  const points = Array.isArray(now?.profile) ? (now.profile as Array<[number, number | number[]]>) : []
+  const rows = points.map(([s, v]) => ({ s: String(s), v: Array.isArray(v) ? v.join(' ') : String(v) }))
+  while (rows.length < 2) rows.push({ s: '', v: '' })
+  return { patch: row.name, field, direction: [d[0], d[1], d[2]], origin: String(now?.origin ?? 0), rows }
+}
+
+/** A profile form -> its set_patch; null while a number is missing. Whether the numbers make a profile (a direction
+ *  that is not zero, s rising, two points) is the server's to say. Pure. */
+export function profileEdit(p: ProfileDraft): SetPatch | null {
+  const num = (raw: string): number | null => (raw.trim() !== '' && Number.isFinite(Number(raw)) ? Number(raw) : null)
+  const direction = p.direction.map(num)
+  const origin = p.origin.trim() === '' ? 0 : num(p.origin)
+  const profile = p.rows.map((r) => {
+    const v = parseCondition(p.field, r.v)
+    return [num(r.s), v && 'value' in v ? v.value : null]
+  })
+  if (origin === null || direction.includes(null) || profile.some((r) => r.includes(null))) return null
+  return { type: 'set_patch', patch: p.patch, field: p.field, bc: { type: 'fixedProfile', direction: direction as number[], origin, profile: profile as Array<[number, number | number[]]> } }
+}
+
 /** A type picked from the select -> its set_patch, or the stage it waits in for the value it needs; null when it is the shown type. Pure. */
-export function presetEdit(row: BoundaryPatchRow, kind: PatchPresetId): { edit: SetPatch } | { pending: PendingPreset } | null {
+export function presetEdit(row: BoundaryPatchRow, kind: PatchPresetId, solvesT = false): { edit: SetPatch } | { pending: PendingPreset } | null {
   if (kind === row.preset || !row.presets.includes(kind)) return null
   const need = PRESET_NEEDS[kind]
   if (!need) return { edit: { type: 'set_patch', patch: row.name, kind } }
   const now = row.fields[need.field]
-  return { pending: { patch: row.name, kind, raw: now && now.type === need.type ? formatCondition(now).replace(/^fixedFluxTemperature /, '') : '' } }
+  const raw = now && now.type === need.type ? formatCondition(now).replace(/^fixedFluxTemperature /, '') : ''
+  // The liquid or gas that comes in has a temperature too: asked for here, since the server takes the two together.
+  const T = kind === 'velocity-inlet' && solvesT ? { rawT: row.fields.T?.type === 'fixedValue' ? formatCondition(row.fields.T) : '' } : {}
+  return { pending: { patch: row.name, kind, raw, ...T } }
 }
 
 /** A staged preset with its value -> its set_patch {kind, field, value | bc}, or null when the value does not read as what the preset needs. Pure. */
@@ -129,6 +168,10 @@ export function pendingEdit(p: PendingPreset): SetPatch | null {
   }
   const c = parseCondition(need.field, p.raw)
   if (!c || !('value' in c)) return null
+  if (p.rawT !== undefined) {
+    const T = parseCondition('T', p.rawT)
+    return T && 'value' in T ? { type: 'set_patch', patch: p.patch, kind: p.kind, fields: { [need.field]: { value: c.value }, T: { value: T.value } } } : null
+  }
   return { type: 'set_patch', patch: p.patch, kind: p.kind, field: need.field, value: c.value }
 }
 
@@ -155,6 +198,9 @@ export interface BoundaryEditorViewProps {
   busy: boolean
   onEdit(edit: SetPatch): void
   onPending(p: PendingPreset | null): void
+  /** The fixedProfile being written, when one is. */
+  profile: ProfileDraft | null
+  onProfile(p: ProfileDraft | null): void
   onClose(): void
 }
 
@@ -188,7 +234,7 @@ export function BoundaryEditorView(p: BoundaryEditorViewProps): ReactElement {
         <td>
           {canType ? (
             <select data-field={`kind:${r.name}`} value={r.preset ?? ''} disabled={!live} onChange={(e) => {
-              const out = presetEdit(r, e.target.value as PatchPresetId)
+              const out = presetEdit(r, e.target.value as PatchPresetId, fields.includes('T'))
               if (out && 'edit' in out) p.onEdit(out.edit)
               else if (out) p.onPending(out.pending)
             }}>
@@ -217,13 +263,24 @@ export function BoundaryEditorView(p: BoundaryEditorViewProps): ReactElement {
                   title={shown}
                   disabled={!live}
                   spellCheck={false}
-                  onBlur={(e) => commit(fieldEdit(r, f as PatchField, e.target.value))}
+                  onBlur={(e) => {
+                    // A profile is a table and not a cell: naming the type opens its form.
+                    if (e.target.value.trim() === 'fixedProfile') {
+                      if (shown !== 'fixedProfile') p.onProfile(profileDraftOf(r, f as PatchField))
+                    } else commit(fieldEdit(r, f as PatchField, e.target.value))
+                  }}
                   onKeyDown={(e) => {
                     // Enter commits through the blur, so one press sends one edit.
                     if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
                   }}
                 />
-              ) : (
+              ) : null}
+              {canField && PATCH_FIELD_SET.has(f) && r.fields[f]?.type === 'fixedProfile' ? (
+                <button className="btn" data-field={`profile:${f}:${r.name}`} disabled={!live} onClick={() => p.onProfile(profileDraftOf(r, f as PatchField))}>
+                  {t('boundary.profileEdit')}
+                </button>
+              ) : null}
+              {canField && PATCH_FIELD_SET.has(f) ? null : (
                 <span data-field={`${f}:${r.name}`} className={shown ? '' : 'muted'}>
                   {shown || '-'}
                 </span>
@@ -241,6 +298,47 @@ export function BoundaryEditorView(p: BoundaryEditorViewProps): ReactElement {
       </tr>
     )
   }
+  const profileForm = (d: ProfileDraft) => {
+    const set = (over: Partial<ProfileDraft>) => p.onProfile({ ...d, ...over })
+    const setRow = (i: number, over: Partial<{ s: string; v: string }>) => set({ rows: d.rows.map((r, j) => (j === i ? { ...r, ...over } : r)) })
+    const edit = profileEdit(d)
+    return (
+      <div className="bnd-profile" data-testid="boundary-profile">
+        <div>{t('boundary.profileTitle', { patch: d.patch, field: d.field })}</div>
+        <div className="bnd-profile-line">
+          <span>{t('boundary.profileDirection')}</span>
+          {d.direction.map((x, i) => (
+            <input key={i} data-field={`profile.direction.${i}`} value={x} spellCheck={false} onChange={(e) => set({ direction: d.direction.map((y, j) => (j === i ? e.target.value : y)) as ProfileDraft['direction'] })} />
+          ))}
+          <span>{t('boundary.profileOrigin')}</span>
+          <input data-field="profile.origin" value={d.origin} spellCheck={false} onChange={(e) => set({ origin: e.target.value })} />
+        </div>
+        <div className="bnd-profile-rows">
+          <span>{t('boundary.profileS')}</span>
+          <span>{d.field === 'U' ? t('boundary.profileU') : t('boundary.profileValue', { field: d.field })}</span>
+          <span />
+          {d.rows.map((r, i) => [
+            <input key={`s${i}`} data-field={`profile.s.${i}`} value={r.s} spellCheck={false} onChange={(e) => setRow(i, { s: e.target.value })} />,
+            <input key={`v${i}`} data-field={`profile.v.${i}`} value={r.v} spellCheck={false} placeholder={d.field === 'U' ? 'x y z' : ''} onChange={(e) => setRow(i, { v: e.target.value })} />,
+            <button key={`d${i}`} className="btn" data-field={`profile.drop.${i}`} aria-label={t('boundary.profileDrop')} disabled={d.rows.length <= 2} onClick={() => set({ rows: d.rows.filter((_, j) => j !== i) })}>
+              ×
+            </button>,
+          ])}
+        </div>
+        <div className="bnd-profile-line">
+          <button className="btn" data-field="profile.add" onClick={() => set({ rows: [...d.rows, { s: '', v: '' }] })}>
+            {t('boundary.profileAdd')}
+          </button>
+          <button className="btn btn-primary" data-field="profile.apply" disabled={!live || edit === null} onClick={() => commit(edit)}>
+            {t('boundary.apply')}
+          </button>
+          <button className="btn" data-field="profile.cancel" onClick={() => p.onProfile(null)}>
+            {t('boundary.cancel')}
+          </button>
+        </div>
+      </div>
+    )
+  }
   const pending = p.pending
   const need = pending ? PRESET_NEEDS[pending.kind] : undefined
   return (
@@ -253,7 +351,7 @@ export function BoundaryEditorView(p: BoundaryEditorViewProps): ReactElement {
             ×
           </button>
         </div>
-        {table && !editable ? <div className="bnd-banner muted">{t('boundary.readOnly')}</div> : null}
+        {table && !editable ? <div className="bnd-banner muted">{table.format === 'jsonc' ? t('boundary.readOnlyMesh', { dir: table.meshDir ?? '' }) : t('boundary.readOnly')}</div> : null}
         {table?.meshDir && editable ? <div className="bnd-banner muted">{t('boundary.meshed', { dir: table.meshDir })}</div> : null}
         {p.loading && !table ? (
           <div className="empty-note">{t('boundary.loading')}</div>
@@ -280,6 +378,12 @@ export function BoundaryEditorView(p: BoundaryEditorViewProps): ReactElement {
           <div className="bnd-pending" data-testid="boundary-pending">
             <span>{t('boundary.needs', { patch: pending.patch, preset: pending.kind, field: need.field, type: need.type })}</span>
             <input data-field="pending.value" value={pending.raw} spellCheck={false} onChange={(e) => p.onPending({ ...pending, raw: e.target.value })} />
+            {pending.rawT !== undefined ? (
+              <label className="bnd-second">
+                {t('boundary.needsT')}
+                <input data-field="pending.T" value={pending.rawT} spellCheck={false} onChange={(e) => p.onPending({ ...pending, rawT: e.target.value })} />
+              </label>
+            ) : null}
             <button className="btn btn-primary" data-field="pending.apply" disabled={!live || pendingEdit(pending) === null} onClick={() => commit(pendingEdit(pending))}>
               {t('boundary.apply')}
             </button>
@@ -288,6 +392,7 @@ export function BoundaryEditorView(p: BoundaryEditorViewProps): ReactElement {
             </button>
           </div>
         ) : null}
+        {p.profile ? profileForm(p.profile) : null}
         {p.status ? (
           <div className={`mesh-status${p.status.ok ? '' : ' error'}`} data-testid="boundary-status">
             {p.status.text}
@@ -318,6 +423,7 @@ export function BoundaryEditor() {
   const [loading, setLoading] = useState(false)
   const [status, setStatus] = useState<BoundaryStatus | null>(null)
   const [pending, setPending] = useState<PendingPreset | null>(null)
+  const [profile, setProfile] = useState<ProfileDraft | null>(null)
   const [busy, setBusy] = useState(false)
   const [tick, setTick] = useState(0)
   const path = editor?.path ?? null
@@ -358,6 +464,7 @@ export function BoundaryEditor() {
     setTable(null)
     setStatus(null)
     setPending(null)
+    setProfile(null)
   }, [path, rev])
 
   if (!editor) return null
@@ -367,6 +474,7 @@ export function BoundaryEditor() {
       .casePatch(editor.path, edit)
       .then((r) => {
         setPending(null)
+        setProfile(null)
         setStatus({ ok: true, text: tx(locale, r.applied ? 'boundary.applied' : 'boundary.unchanged', { patch: edit.patch }) + (r.warning ? ` (${r.warning})` : '') })
         setTick((n) => n + 1)
       })
@@ -385,6 +493,8 @@ export function BoundaryEditor() {
       busy={busy}
       onEdit={onEdit}
       onPending={setPending}
+      profile={profile}
+      onProfile={setProfile}
       onClose={close}
     />
   )

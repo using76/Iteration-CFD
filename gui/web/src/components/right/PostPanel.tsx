@@ -8,7 +8,7 @@
 // The selects and the layer card use viewer.css, which ViewerTab (a static
 // import of TabHost) always loads.
 import { useEffect, useMemo, useState, type ReactElement } from 'react'
-import type { FieldComponent, FieldInfo, Locale, ViewerState } from '@cfd/shared'
+import { t as translate, type FieldComponent, type FieldInfo, type Locale, type ViewerState } from '@cfd/shared'
 import { tx, type UiKey } from '../../i18n/extra'
 import { useUiStore } from '../../state/uiStore'
 import { getViewerController } from '../../viewer/api/viewerApi'
@@ -41,7 +41,7 @@ export function parseFieldOption(value: string): { name: string; component: Fiel
 
 export function PostPanelView(p: PostPanelViewProps): ReactElement {
   const t = (key: UiKey) => tx(p.locale, key)
-  const options = fieldOptions(p.fields)
+  const options = fieldOptions(p.locale, p.fields)
   return (
     <div className="right-body post-panel" data-testid="post-panel">
       {p.disabled ? <div className="right-empty">{t('postPanel.noResult')}</div> : null}
@@ -69,13 +69,13 @@ export function PostPanelView(p: PostPanelViewProps): ReactElement {
         <span>{t('postPanel.representation')}</span>
         <select className="v3d-select rep" data-testid="post-representation" value={p.representation} disabled={p.disabled} onChange={(e) => p.onRepresentation(e.target.value as RepresentationPreset)}>
           {REPRESENTATION_PRESETS.map((r) => (
-            <option key={r.key} value={r.key}>
-              {r.label}
+            <option key={r} value={r}>
+              {translate(p.locale, `viewer.rep.${r}`)}
             </option>
           ))}
         </select>
       </label>
-      {p.layers.length ? <LayerPanel layers={p.layers} onToggle={p.onToggle} onRemove={p.onRemove} clip={null} onClipChange={() => {}} /> : <div className="right-empty">{t('postPanel.noLayers')}</div>}
+      {p.layers.length ? <LayerPanel locale={p.locale} layers={p.layers} onToggle={p.onToggle} onRemove={p.onRemove} clip={null} onClipChange={() => {}} /> : <div className="right-empty">{t('postPanel.noLayers')}</div>}
     </div>
   )
 }

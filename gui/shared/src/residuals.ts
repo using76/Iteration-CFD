@@ -15,7 +15,9 @@ export type ResidualStyle =
   | 'buoyant'
   | 'lowmach'
   | 'vof'
+  | 'ultrafast'
   | 'datacentre'
+  | 'compressible'
   | 'generic'
   | 'cht'
   | 'none'
@@ -41,7 +43,10 @@ export type ParsedLine =
   | { kind: 'written'; dir: string }
   | { kind: 'error'; message: string }
   | { kind: 'diverged'; raw: string }
-  | { kind: 'iterating'; total: number }
+  /** `fixed`: steps to an end time, all of which are done; a steady run may converge before its limit. */
+  | { kind: 'iterating'; total: number; fixed?: true }
+  /** The time a run goes on from, s (ofgpu-lowmach, whose step lines have none). */
+  | { kind: 'startsAt'; time: number }
   | { kind: 'banner'; tag: string; device: string; memMB: number | null }
   | { kind: 'summary'; iterations: number; seconds: number }
   | { kind: 'runEnded'; word: RunEndWord; detail: string; exitCode: number }
@@ -111,7 +116,8 @@ const RE_CONVERGED = /^\s*converged(?::\s*(.*))?\s*$/
 // (t = .., p0 = ..)` (lowmach.rs:685, vof.rs:784, buoyant.rs:1117). Unanchored,
 // the second matched too and handed a .mcr file plus its trailing parenthesis
 // to the run manager as a results directory.
-const RE_WRITTEN = /^\s*written to\s+(.+?)\s*$/
+// ofgpu-lowmach goes on behind the folder with `  M max .. mean ..`.
+const RE_WRITTEN = /^\s*written to\s+(.+?)(?:\s+M max \S+ mean \S+)?\s*$/
 // `<prog>: <message>` is the shape a driver prints its parse errors and its
 // failures in (vof.rs:1255 `ofgpu-vof: {e}`, exit 2; par.rs:1670, cht.rs:136,
 // datacentre.rs:147, regions.rs:38, exit 1). The same prefix also starts lines
@@ -149,7 +155,11 @@ const PASSING_RUN_LINES: readonly RegExp[] = [
   /^\s*ofgpu-compressible: \d+ (?:steps|iterations)(?:, residualControl met)? in \d+\.\d\d s$/,
 ]
 const RE_NAN = /\*\*\* NaN\/Inf \*\*\*/
-const RE_ITERATING = /^\s*iterating (\d+) times/
+/** The limit of a run of iterations or of fixed steps, as each program says it before the first. */
+const RE_ITERATING = /^\s*(?:iterating (\d+) times|steady: up to (\d+) outer iterations|run: steady SIMPLE, (\d+) iterations)/
+/** ofgpu-lowmach reads no residual: its steady run goes to the end of its count too (bin/lowmach.rs). */
+const RE_FIXED_STEPS = /^\s*(?:steady: exactly (\d+) outer iterations|output final state: .*\(steady: the label is the iteration count \S+ \+ (\d+) |transient: endTime .* -> (\d+) steps |run: transient PIMPLE, (\d+) steps)/
+const RE_STARTS_AT = new RegExp(String.raw`^output final state: .*\(transient: .*; t0 = (${NUM}) s\)`)
 const RE_BANNER = /^ofgpu (\S+) \| (.+?) sm_(\d+) \| (\d+) MiB/
 const RE_SUMMARY = new RegExp(String.raw`^\s*(\d+) iterations in (${NUM}) s`)
 // `run ended: <word> | <detail> | exit code <n>` - the LAST line lowmach prints (lowmach.rs run_end_line).
@@ -165,6 +175,9 @@ const RE_LOWMACH = new RegExp(
   String.raw`^\s*iter\s+(\d+)\s+U res (${NUM})\s+p res (${NUM})\s+contErr (${NUM})(?:\s+T \[(${NUM}), (${NUM})\] K)?(?:\s+rho \[(${NUM}), (${NUM})\] kg/m3)?(?:\s+p0 (${NUM}) Pa)?(?:\s+dp0_dt (${NUM}) Pa/s)?`,
 )
 
+// plume, transient: one line a report (bin/plume.rs)
+const RE_PLUME_TRANS = new RegExp(String.raw`^\s*t = (${NUM}) s\s+step (\d+)\s+k (${NUM})\s+eps (${NUM})\s+T (${NUM})\s+T\[min,max\] (${NUM}) (${NUM})\s+wall (${NUM}) s\s*$`)
+
 // buoyant: head line then two "res" lines
 const RE_BUOY_HEAD_STEADY = new RegExp(String.raw`^\s*iteration (\d+)\s+wall (${NUM}) s\s*$`)
 const RE_BUOY_HEAD_TRANS = new RegExp(String.raw`^\s*t = (${NUM}) s\s+step (\d+)\s+wall (${NUM}) s\s*$`)
@@ -177,8 +190,25 @@ const RE_BUOY_L2 = new RegExp(
 
 // vof: "step {n:>5}  t = T  dt D  alphaCo C  xN sub  p_rgh A -> B in N iters  continuity C  alpha [a, b]"
 const RE_VOF = new RegExp(
-  String.raw`^\s*step\s+(\d+)\s+t =\s*(${NUM})\s+dt\s*(${NUM})\s+alphaCo\s*(${NUM})\s+x(\d+) sub\s+p_rgh (${NUM}) -> (${NUM}) in (\d+) iters\s+continuity (${NUM})\s+alpha \[(${NUM}), (${NUM})\]`,
+  String.raw`^\s*step\s+(\d+)\s+t =\s*(${NUM})\s+dt\s*(${NUM})\s+alphaCo\s*(${NUM})\s+x(\d+) sub\s+p_rgh (${NUM}) -> (${NUM}) in (\d+) iters(?: x\d+ outer)?\s+continuity (${NUM})\s+alpha \[(${NUM}), (${NUM})\]`,
 )
+
+// ofgpu-ultrafast (ultrafast-mode/src/main.rs run): "step {:>6}  t {}  dt {}  Co {}  pressure {:>2} iterations, dt div u {}  max |U| {}  volume {:+}"
+const RE_ULTRAFAST = new RegExp(
+  String.raw`^\s*step\s+(\d+)\s+t (${NUM})\s+dt (${NUM})\s+Co (${NUM})\s+pressure\s+(\d+) iterations, dt div u (${NUM})\s+max \|U\| (${NUM})\s+volume (${NUM})\s*$`,
+)
+// "results in {dir}" closes a plain run; "report in {dir}/verify.md[ and {dir}/verify.csv]" a verify run (verify.rs).
+const RE_ULTRAFAST_RESULTS = /^results in (.+?)\s*$/
+const RE_ULTRAFAST_REPORT = /^report in (.+?)[\\/]verify\.md(?: and .*)?$/
+
+// ofgpu-compressible (rust/src/compressible/mod.rs OuterReport::line): the residuals each solve started from, the mass
+// left over and the Mach numbers; nuTilda with Spalart-Allmaras, BOUNDS when cells were clipped.
+const RE_COMPRESSIBLE = new RegExp(
+  String.raw`^step (\d+) outer \d+(?: \(final\))?: Ux (${NUM}) Uy (${NUM}) Uz (${NUM}) p (${NUM}) h0 (${NUM}) mass (${NUM}) M_max (${NUM}) M_mean (${NUM})(?: nuTilda (${NUM}))?(?: BOUNDS (\d+) )?`,
+)
+// "    final state written at {t} to {dir}" and "ofgpu-compressible: {n} iterations, residualControl met in {} s" (bin/compressible.rs)
+const RE_COMPRESSIBLE_WRITTEN = /^\s*final state written at \S+ to (.+?)\s*$/
+const RE_COMPRESSIBLE_MET = /^ofgpu-compressible: \d+ \w+, (residualControl met) in /
 
 // datacentre: "  iter {n:5}  fan1: Q = 0.1234 m^3/s, dp = 12.3 Pa  |  fan2: ..."
 const RE_DC_HEAD = /^\s*iter\s+(\d+)\s+(.*)$/
@@ -233,7 +263,9 @@ function parseCommon(line: string): ParsedLine | null {
     if (PASSING_RUN_LINES.some((re) => re.test(line))) return null
     return { kind: 'error', message: m[2] }
   }
-  if ((m = line.match(RE_ITERATING))) return { kind: 'iterating', total: Number(m[1]) }
+  if ((m = line.match(RE_ITERATING))) return { kind: 'iterating', total: Number(m[1] ?? m[2] ?? m[3]) }
+  if ((m = line.match(RE_FIXED_STEPS))) return { kind: 'iterating', total: Number(m[1] ?? m[2] ?? m[3] ?? m[4]), fixed: true }
+  if ((m = line.match(RE_STARTS_AT))) return { kind: 'startsAt', time: num(m[1]) }
   if ((m = line.match(RE_BANNER))) return { kind: 'banner', tag: m[1], device: m[2], memMB: Number(m[4]) }
   if ((m = line.match(RE_SUMMARY))) return { kind: 'summary', iterations: Number(m[1]), seconds: num(m[2]) }
   return null
@@ -316,6 +348,37 @@ function parseVof(line: string): ParsedLine[] {
     raw: line,
   }
   return [residual, metric]
+}
+
+function parseUltrafast(line: string): ParsedLine[] {
+  const dir = line.match(RE_ULTRAFAST_RESULTS) ?? line.match(RE_ULTRAFAST_REPORT)
+  if (dir) return [{ kind: 'written', dir: dir[1] }]
+  const m = line.match(RE_ULTRAFAST)
+  if (!m) return []
+  const [iter, time] = [Number(m[1]), num(m[2])]
+  return [
+    { kind: 'residual', rec: { iter, time, wall: null, fields: { continuity: num(m[6]) }, solverIters: { p: Number(m[5]) } }, raw: line },
+    { kind: 'metric', rec: { iter, time, metrics: { dt: num(m[3]), Co: num(m[4]), Umax: num(m[7]), volumeDrift: num(m[8]) } }, raw: line },
+  ]
+}
+
+function parseCompressible(line: string): ParsedLine[] {
+  const dir = line.match(RE_COMPRESSIBLE_WRITTEN)
+  if (dir) return [{ kind: 'written', dir: dir[1] }]
+  const met = line.match(RE_COMPRESSIBLE_MET)
+  if (met) return [{ kind: 'converged', message: met[1] }]
+  const m = line.match(RE_COMPRESSIBLE)
+  if (!m) return []
+  const iter = Number(m[1])
+  const [Ux, Uy, Uz] = [num(m[2]), num(m[3]), num(m[4])]
+  const fields: Record<string, number> = { Ux, Uy, Uz, U: Math.max(Ux, Uy, Uz), p: num(m[5]), h0: num(m[6]), continuity: num(m[7]) }
+  if (m[10] !== undefined) fields.nuTilda = num(m[10])
+  const metrics: Record<string, number> = { M_max: num(m[8]), M_mean: num(m[9]) }
+  if (m[11] !== undefined) metrics.clippedCells = Number(m[11])
+  return [
+    { kind: 'residual', rec: { iter, time: null, wall: null, fields, solverIters: null }, raw: line },
+    { kind: 'metric', rec: { iter, time: null, metrics }, raw: line },
+  ]
 }
 
 function parseDatacentre(line: string): ParsedLine | null {
@@ -440,6 +503,8 @@ export class LogLineParser {
       case 'plume': {
         const r = parseSteady(s)
         if (r) return [r]
+        const p = this.style === 'plume' ? s.match(RE_PLUME_TRANS) : null
+        if (p) return [{ kind: 'residual', rec: { iter: Number(p[2]), time: num(p[1]), wall: num(p[8]), fields: { k: num(p[3]), epsilon: num(p[4]), T: num(p[5]) }, solverIters: null }, raw: line }]
         const b = this.feedBuoyant(s)
         if (b.length) return b
         return []
@@ -456,6 +521,11 @@ export class LogLineParser {
         return this.feedBuoyant(s)
       case 'vof':
         return parseVof(s)
+      case 'ultrafast':
+        // The raw line: |U| keeps its bars.
+        return parseUltrafast(line)
+      case 'compressible':
+        return parseCompressible(line)
       case 'datacentre': {
         const d = parseDatacentre(s)
         return d ? [d] : []

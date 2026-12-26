@@ -232,12 +232,25 @@ describe('runs', () => {
     expect(r.effects).toEqual([{ type: 'run.subscribe', runId: 'r_1' }])
   })
 
+  it('a last step is told by the page\'s own clock, whatever the server\'s says (C520)', () => {
+    const at = (done: number) => ({ ...FRAMES['run.updated'], run: { ...(FRAMES['run.updated'] as { run: object }).run, pace: { at: 1, done, unit: 's', quick: null, slow: null, gap: 0 } } }) as ServerMsg
+    const id = (FRAMES['run.updated'] as { run: { id: string } }).run.id
+    const first = applyEvents(initialSessionData(), [at(5)], NOW).state
+    expect(first.runs[id].pace!.at).toBe(NOW)
+    // An update without a new step is no step.
+    expect(applyEvents(first, [at(5)], NOW + 9000).state.runs[id].pace!.at).toBe(NOW)
+    expect(applyEvents(first, [at(6)], NOW + 9000).state.runs[id].pace!.at).toBe(NOW + 9000)
+  })
   it('run.updated / run.exit replace the run; exit writes an output note', () => {
     const s = applyEvents(initialSessionData(), [FRAMES['run.started'], FRAMES['run.updated']], NOW).state
     expect(s.runs.r_1.iter).toBe(200)
     const done = applyEvent(s, FRAMES['run.exit'], NOW).state
     expect(done.runs.r_1.status).toBe('done')
     expect(done.outputs.at(-1)?.text).toContain('done')
+    // C388: a tank's run ends in the language of the screen, not of the hour it was started in.
+    const tank = { ...(FRAMES['run.exit'] as Extract<ServerMsg, { t: 'run.exit' }>) }
+    tank.run = { ...tank.run, binary: 'ofgpu-ultrafast', label: 'Fast: a.jsonc' }
+    expect(applyEvent(s, tank, NOW, 'ko').state.outputs.at(-1)?.text).toMatch(/^빠르게: a\.jsonc \[r_1\] 완료/)
   })
 
   it('run.log dedupes by seq and keeps a bounded ring', () => {

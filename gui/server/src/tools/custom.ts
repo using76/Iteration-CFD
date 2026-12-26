@@ -9,6 +9,7 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { TOOL_NAMES } from '@cfd/shared'
 import { z } from 'zod'
+import { replaceFile } from '../replaceFile.js'
 import { resolveInWorkspace } from '../workspace/paths.js'
 import { errorMessage, fail, okResult, type ToolContext, type ToolDef } from './context.js'
 import { mergeTools } from './defaults.js'
@@ -55,7 +56,7 @@ export async function saveCustomTools(configDir: string, tools: CustomToolSpec[]
   const file = storePath(configDir)
   const tmp = `${file}.${process.pid}.tmp`
   await fsp.writeFile(tmp, JSON.stringify({ tools }, null, 2), 'utf8')
-  await fsp.rename(tmp, file)
+  await replaceFile(tmp, file)
 }
 
 const CreateSchema = z.object({

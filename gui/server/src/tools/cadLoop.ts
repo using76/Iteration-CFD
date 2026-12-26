@@ -13,7 +13,7 @@ import { z } from 'zod'
 import { coerceValue } from './autonomyEdit.js'
 import { REQS_SCRIPT, TEMPLATES_DIR, requirementsDir } from './cadReqs.js'
 import { fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
-import { runPyTool, stderrTail, type PyToolRun } from './pytool.js'
+import { runCadTool, stderrTail, type PyToolRun } from './pytool.js'
 
 export const LOOP_SCRIPT = 'tools/cad/loop.py'
 export const OPTIMISE_SCRIPT = 'tools/cad/optimise_cad.py'
@@ -46,7 +46,6 @@ export const CAD_LOOP_TIMEOUT_MS = 840_000
 // ---------------------------------------------------------------------------
 
 type Json = Record<string, unknown>
-const PYTHON_ENV = { PYTHONIOENCODING: 'utf-8' }
 /** loop.py prints "<ID>: <message>"; reqs.py prints "reqs: <ID>: <message>" - same shape. */
 const REFUSAL_RE = /^(?:(?:reqs|loop): )?([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+): (.*)$/m
 
@@ -81,7 +80,7 @@ function pyRefusal(stderr: string): ToolResult {
 
 /** One loop.py call with the workspace registry, absolute paths, utf-8. */
 async function loopCall(ctx: ToolContext, args: string[], timeoutMs: number): Promise<{ ok: true; run: PyToolRun } | { ok: false; result: ToolResult }> {
-  return runPyTool(ctx, LOOP_SCRIPT, args, { timeoutMs, env: PYTHON_ENV })
+  return runCadTool(ctx, LOOP_SCRIPT, args, { timeoutMs })
 }
 
 // ---------------------------------------------------------------------------
@@ -302,16 +301,16 @@ export const cadBuild: ToolDef<typeof BuildSchema> = {
     await fsp.mkdir(build, { recursive: true })
     const checksAbs = path.join(build, 'checks.json')
     const reqAbs = path.join(ctx.workspaceRoot, requirementsDir(studyId), 'requirements.json')
-    const cr = await runPyTool(ctx, REQS_SCRIPT, ['compile', reqAbs, path.join(ctx.workspaceRoot, CAD_TEMPLATE_DIR), checksAbs], { timeoutMs: CAD_BUILD_TIMEOUT_MS, env: PYTHON_ENV })
+    const cr = await runCadTool(ctx, REQS_SCRIPT, ['compile', reqAbs, path.join(ctx.workspaceRoot, CAD_TEMPLATE_DIR), checksAbs], { timeoutMs: CAD_BUILD_TIMEOUT_MS })
     if (!cr.ok) return cr.result
     if (cr.run.exitCode !== 0) return pyRefusal(cr.run.stderr)
     const paramsAbs = path.join(build, 'params.json')
     await fsp.writeFile(paramsAbs, JSON.stringify(input.params))
-    const pr = await runPyTool(
+    const pr = await runCadTool(
       ctx,
       OPTIMISE_SCRIPT,
       ['prefilter', paramsAbs, checksAbs, path.join(build, 'work'), String(CAD_BUILD_H_M), path.join(build, 'prefilter.json')],
-      { timeoutMs: CAD_BUILD_TIMEOUT_MS, env: PYTHON_ENV },
+      { timeoutMs: CAD_BUILD_TIMEOUT_MS },
     )
     if (!pr.ok) return pr.result
     // exit 0 (pass) and 1 (refused) both mean the record is on disk; anything else is a crash.

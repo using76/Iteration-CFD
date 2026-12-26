@@ -118,6 +118,9 @@ describe('viewerPatches', () => {
     const { manifest } = build([FLOOR, INNER, PROBE])
     expect(hiddenPatches(manifest, 'all')).toEqual([])
     expect(hiddenPatches(manifest, ['inner'])).toEqual(['floor', 'probe'])
+    // C383: a patch without a face cannot be shown, so it is not hidden either.
+    const empty = { ...manifest, surface: { ...manifest.surface, patches: manifest.surface.patches.map((p) => (p.name === 'probe' ? { ...p, triCount: 0 } : p)) } }
+    expect(hiddenPatches(empty, ['inner'])).toEqual(['floor'])
   })
 })
 

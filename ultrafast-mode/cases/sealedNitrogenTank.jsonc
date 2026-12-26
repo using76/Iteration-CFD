@@ -1,0 +1,39 @@
+// A closed tank of liquid nitrogen: 1.2 x 0.8 x 0.8 m, half full, walls all
+// round, insulated, the liquid 2 K above the saturation of the gas's pressure,
+// rolling 2 degrees either way near its first natural period of 1.40 s.
+//
+// The vapour has nowhere to go: the pressure rises from 1 atm, saturation
+// follows it, and the liquid evaporates ever more slowly. The history has the
+// pressure (p0), saturation (TSat) and the gas's mass beside the usual columns.
+//
+// Run: ofgpu-ultrafast cases/sealedNitrogenTank.jsonc
+// Check: ofgpu-ultrafast verify cases/sealedNitrogenTank.jsonc -fine
+//        (ofgpu-vof holds the pressure of a tank and cannot follow this one)
+{
+  "name": "sealedNitrogenTank",
+  "mesh": {
+    "kind": "cartesian",
+    "bounds": { "min": [0, 0, 0], "max": [1.2, 0.8, 0.8] },
+    "cells": [48, 32, 32],
+    "boundaries": { "xmin": "x0", "xmax": "x1", "ymin": "floor", "ymax": "top", "zmin": "z0", "zmax": "z1" }
+  },
+  "physics": { "gravity": [0, -9.81, 0], "buoyancy": "densityRatio" },
+  "vof": {
+    "fluid": "nitrogen",
+    "pressure": 101325, // Pa, absolute, at the start
+    "gasSpace": {}, // the tank is closed (THEORY.md 14)
+    "phaseChange": { "model": "InterfaceHeat" },
+    "motion": {
+      "centre": [0.6, 0, 0.4],
+      "rampTime": 1.4,
+      "rotation": { "z": [ { "amplitude": 2, "period": 1.4 } ] }
+    }
+  },
+  "patches": [ { "match": ".*", "kind": "wall", "T": { "type": "zeroGradient" } } ],
+  "initial": {
+    "U": [0, 0, 0], "p": 0, "alpha": 0,
+    "T": 77.355,
+    "regions": [ { "box": { "min": [-1, -1, -1], "max": [2, 0.4, 2] }, "alpha": 1, "T": 79.355 } ]
+  },
+  "run": { "endTime": 10 }
+}

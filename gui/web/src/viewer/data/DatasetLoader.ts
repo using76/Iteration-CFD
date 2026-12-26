@@ -180,6 +180,12 @@ export class DatasetLoader {
     return this.transport.locate(manifest.id, point)
   }
 
+  /** Ask the server for the centre of a cell of a dataset it can locate in; null where it has none. */
+  async centre(manifest: ViewerDataset, cell: number): Promise<[number, number, number] | null> {
+    if (manifest.pointLocate !== true || !this.transport.centre) return null
+    return (await this.transport.centre(manifest.id, cell)).center
+  }
+
   fieldRef(manifest: ViewerDataset, field: string, timeIndex: number): BlobRef | null {
     const f = manifest.fields.find((x) => x.name === field)
     return f?.perTime.find((t) => t.timeIndex === timeIndex)?.blob ?? null

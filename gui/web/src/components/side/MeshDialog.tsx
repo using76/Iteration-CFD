@@ -34,8 +34,8 @@ function baseCells(d: MeshDraft): [number, number, number] | null {
 }
 
 /** One committed field -> the open_mesh_dialog edit the server applies, or null
- *  when nothing changes (same value, an empty text, a cell count that is not an
- *  integer). Cells always go as [nx, ny, nz], so a 2-D preset keeps nz. Pure. */
+ *  when nothing changes (same value, a cell count that is not an integer). An
+ *  emptied text field sends null, which clears it. Cells always go as [nx, ny, nz], so a 2-D preset keeps nz. Pure. */
 export function meshEdit(d: MeshDraft, field: MeshField, raw: string | boolean): OpenMeshDialog | null {
   if (field.startsWith('mode:')) {
     const mode = field.slice(5) as MeshForm
@@ -55,7 +55,7 @@ export function meshEdit(d: MeshDraft, field: MeshField, raw: string | boolean):
   }
   if ((TEXT_FIELDS as readonly string[]).includes(field)) {
     const key = field as (typeof TEXT_FIELDS)[number]
-    return v === '' || v === (d[key] ?? '') ? null : { type: 'open_mesh_dialog', [key]: v }
+    return v === (d[key] ?? '') ? null : { type: 'open_mesh_dialog', [key]: v === '' ? null : v }
   }
   return null
 }

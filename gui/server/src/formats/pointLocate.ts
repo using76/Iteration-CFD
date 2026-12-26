@@ -4,14 +4,18 @@
 // come from a uniform bucket grid over the cells' bounding boxes; a convex cell
 // with planar faces is tested exactly as the intersection of its faces' inner
 // half-spaces, each face's normal pointing out of the cell by OpenFOAM's owner
-// rule (the sign convention of SPEC-LIT §148.1). A warped or non-convex cell has
-// no such test: when only such cells can hold the point, the answer is the one
-// whose centre is nearest, labelled 'nearest-centre' so it is never taken for
-// an exact location.
+// rule (the sign convention of SPEC-LIT §148.1). A warped or non-convex cell is
+// tested by the tetrahedra (cell centre, face centroid, face edge) that fill it:
+// the ones wound outwards count +1, the inverted ones -1, and the sum is 1 inside
+// the cell and 0 outside, star-shaped or not. A point in no cell but in the box of
+// such a cell answers the nearest centre, labelled 'nearest-centre' so it is never
+// taken for an exact location.
 import { faceGeometry, polyMeshCellCenters, type PolyMesh } from './polymesh.js'
 
 /** Distances are compared to this fraction of the cell's bounding-box diagonal. */
 export const LOCATE_REL_TOL = 1e-9
+/** The same for the planes of a cell's tetrahedra. */
+export const TET_REL_TOL = 1e-12
 /** Buckets per axis never exceed this (the bucket count of a big mesh is 64^3). */
 const MAX_BUCKETS_PER_AXIS = 64
 
@@ -41,7 +45,7 @@ export interface CellLocator {
 
 export interface LocateHit {
   cell: number
-  /** 'contains': the cell is convex and the point lies in it. 'nearest-centre': the nearest centre among the warped or non-convex cells whose box holds the point. */
+  /** 'contains': the point lies in the cell. 'nearest-centre': it lies in no cell, and this is the nearest centre among the warped or non-convex cells whose box holds it. */
   method: 'contains' | 'nearest-centre'
   center: [number, number, number]
 }
@@ -178,9 +182,51 @@ function inConvexCell(loc: CellLocator, c: number, p: readonly [number, number, 
   return true
 }
 
+/** True when p lies in cell c by the signed count of the tetrahedra (centre, face centroid, a, b) that hold it. */
+function inTetFan(loc: CellLocator, c: number, p: readonly [number, number, number], g: Float64Array): boolean {
+  const { points, faceOffsets, faceIndices } = loc.mesh
+  // Coordinates far from the origin are themselves only this exact.
+  const tol = TET_REL_TOL * diag(loc.bbox, c) + 4 * Number.EPSILON * Math.max(Math.abs(p[0]), Math.abs(p[1]), Math.abs(p[2]))
+  // Corners relative to p: 0 the cell centre, 1 the face centroid, 2 and 3 the edge.
+  const X = new Float64Array(12)
+  /** Distance of p from the plane of corners i, j, k times the triangle's double area, and that area. */
+  const side = (i: number, j: number, k: number): [number, number] => {
+    const [ax, ay, az] = [X[3 * i], X[3 * i + 1], X[3 * i + 2]]
+    const [ux, uy, uz] = [X[3 * j] - ax, X[3 * j + 1] - ay, X[3 * j + 2] - az]
+    const [vx, vy, vz] = [X[3 * k] - ax, X[3 * k + 1] - ay, X[3 * k + 2] - az]
+    const [nx, ny, nz] = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx]
+    return [ax * nx + ay * ny + az * nz, Math.hypot(nx, ny, nz)]
+  }
+  for (let a = 0; a < 3; a++) X[a] = loc.centres[3 * c + a] - p[a]
+  let count = 0
+  for (let k = loc.cellFaceStarts[c]; k < loc.cellFaceStarts[c + 1]; k++) {
+    const own = loc.cellFaces[k] >= 0
+    const f = own ? loc.cellFaces[k] : ~loc.cellFaces[k]
+    faceGeometry(loc.mesh, f, g, 0)
+    for (let a = 0; a < 3; a++) X[3 + a] = g[a] - p[a]
+    const s = faceOffsets[f]
+    const n = faceOffsets[f + 1] - s
+    for (let j = 0; j < n; j++) {
+      const q = 3 * faceIndices[s + j]
+      const r = 3 * faceIndices[s + ((j + 1) % n)]
+      for (let a = 0; a < 3; a++) {
+        X[6 + a] = points[(own ? q : r) + a] - p[a]
+        X[9 + a] = points[(own ? r : q) + a] - p[a]
+      }
+      // The four parts p cuts the tetrahedron into; their sum is its own volume (times six).
+      const parts = [side(1, 2, 3), side(0, 3, 2), side(0, 1, 3), side(0, 2, 1)]
+      const v = parts[0][0] + parts[1][0] + parts[2][0] + parts[3][0]
+      if (v === 0) continue
+      const sign = v > 0 ? 1 : -1
+      if (parts.every(([d, area]) => sign * d >= -tol * area)) count += sign
+    }
+  }
+  return count > 0
+}
+
 /**
  * The cell that contains p, or null when no cell does (the point is outside the mesh, or in a hole).
- * Several convex cells hold a point on their shared face; the lowest id answers.
+ * Several cells hold a point on their shared face; the lowest id answers.
  */
 export function locatePoint(loc: CellLocator, p: readonly [number, number, number]): LocateHit | null {
   if (!p.every(Number.isFinite) || loc.nCells === 0) return null
@@ -206,6 +252,7 @@ export function locatePoint(loc: CellLocator, p: readonly [number, number, numbe
       if (inConvexCell(loc, c, p, g)) return { cell: c, method: 'contains', center: centreOf(loc, c) }
       continue
     }
+    if (inTetFan(loc, c, p, g)) return { cell: c, method: 'contains', center: centreOf(loc, c) }
     const dx = loc.centres[3 * c] - p[0]
     const dy = loc.centres[3 * c + 1] - p[1]
     const dz = loc.centres[3 * c + 2] - p[2]
@@ -218,6 +265,6 @@ export function locatePoint(loc: CellLocator, p: readonly [number, number, numbe
   return nearest >= 0 ? { cell: nearest, method: 'nearest-centre', center: centreOf(loc, nearest) } : null
 }
 
-function centreOf(loc: CellLocator, c: number): [number, number, number] {
+export function centreOf(loc: CellLocator, c: number): [number, number, number] {
   return [loc.centres[3 * c], loc.centres[3 * c + 1], loc.centres[3 * c + 2]]
 }

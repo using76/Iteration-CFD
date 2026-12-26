@@ -3,8 +3,8 @@
 // The Inspector right panel (STU-08a): the last probe or screen pick, which is
 // the store's selection. A gui_control probe and a select-tool click on the
 // canvas both write it, so the panel and gui_state's selection agree.
-// A point probe the server located on a polyMesh also says how (STU-13): exactly in a
-// convex cell, or the nearest centre of a warped or non-convex one.
+// A point probe the server located on a polyMesh also says how (STU-13): in the
+// cell, or in none and named by the nearest centre.
 import type { ReactElement } from 'react'
 import type { Locale, UiSelection } from '@cfd/shared'
 import { tx, type UiKey } from '../../i18n/extra'

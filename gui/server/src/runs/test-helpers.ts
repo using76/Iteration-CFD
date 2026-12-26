@@ -48,7 +48,8 @@ export async function makeTempWorkspace(opts: TempWorkspaceOptions = {}): Promis
     tmp,
     root,
     config: baseConfig(tmp, root),
-    cleanup: () => fsp.rm(tmp, { recursive: true, force: true }),
+    // Windows holds a file that a program just closed for a moment more.
+    cleanup: () => fsp.rm(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }),
   }
   return ws
 }

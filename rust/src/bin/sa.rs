@@ -69,6 +69,7 @@ use ofgpu::models::{
     refuse_two_dimensional_hybrid, sa_coeffs, select_turbulence_model, RasModel,
     SpalartAllmaras,
 };
+use ofgpu::monitor::{Monitor, Program, View};
 use ofgpu::turbulence::FlowState;
 use ofgpu::{Error, GpuMesh, Label, Result, Scalar};
 
@@ -89,12 +90,14 @@ struct Options {
     write_time: String,
     permissive: bool,
     output: Vec<OutputFormat>,
+    /// `-monitor FILE` - SPEC-LIT 166.1's three blocks.
+    monitor: Option<PathBuf>,
 }
 
 fn usage() {
     eprintln!(
         "usage: ofgpu-sa <caseDir> [-iters N] [-fixedIters N] [-write NAME] \
-         [-noWrite] [-check N] [-permissive] [-output LIST]"
+         [-noWrite] [-check N] [-permissive] [-output LIST] [-monitor FILE]"
     );
 }
 
@@ -113,6 +116,7 @@ fn parse(args: &[String]) -> Result<Options> {
         write_time: String::new(),
         permissive: false,
         output: vec![OutputFormat::Foam],
+        monitor: None,
     };
 
     let mut i = 2;
@@ -124,6 +128,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "-write" => o.write_time = next_arg(args, &mut i)?,
             "-noWrite" => o.do_write = false,
             "-permissive" => o.permissive = true,
+            "-monitor" => o.monitor = Some(PathBuf::from(next_arg(args, &mut i)?)),
             "-output" => o.output = parse_output_formats(&next_arg(args, &mut i)?)?,
             other => {
                 usage();
@@ -393,6 +398,13 @@ fn run(o: &Options) -> Result<()> {
         model.freeze_nut(&gpu)?;
     }
 
+    // SPEC-LIT 166: probes and forces, after every iteration.
+    let spec = ofgpu::monitor::spec_from(None, o.monitor.as_deref())?;
+    let out = o.do_write.then(|| common::output_root(&o.case_dir));
+    let program = Program::frozen_flow("ofgpu-sa", out);
+    let mut monitor =
+        Monitor::new(&gpu, &hm, spec.as_ref(), &program, &View::frozen_flow(&u, vec![("nuTilda", model.nu_tilda()), ("nut", model.nut())], cc.nu, model.nut()), None)?;
+
     // ---- time loop - device only from here to the write -------------------
     println!(
         "\niterating {} times, relax nuTilda {}{}",
@@ -413,6 +425,9 @@ fn run(o: &Options) -> Result<()> {
     for it in 1..=cc.turb.n_outer_iterations {
         if !selection.active {
             done = 1;
+            if let Some(m) = monitor.as_mut() {
+                m.step(&gpu, &mesh, 1.0, 1.0, &View::frozen_flow(&u, vec![("nuTilda", model.nu_tilda()), ("nut", model.nut())], cc.nu, model.nut()))?;
+            }
             break;
         }
         // SA has ONE equation, so `correct` returns the same performance
@@ -421,6 +436,10 @@ fn run(o: &Options) -> Result<()> {
         // model has to report.
         let (perf, _) = model.correct(&gpu, &flow)?;
         done = it;
+        if let Some(m) = monitor.as_mut() {
+            let it = f64::from(it);
+            m.step(&gpu, &mesh, it, 1.0, &View::frozen_flow(&u, vec![("nuTilda", model.nu_tilda()), ("nut", model.nut())], cc.nu, model.nut()))?;
+        }
 
         if it % cc.turb.convergence_check_every == 0 || it == 1 {
             let change = model.convergence_measure(&gpu)?;
@@ -452,6 +471,9 @@ fn run(o: &Options) -> Result<()> {
 
     gpu.sync()?;
     let wall = t_loop.elapsed().as_secs_f64();
+    if let Some(m) = monitor.as_mut() {
+        m.flush()?;
+    }
     let n = done.max(1) as f64;
 
     println!(

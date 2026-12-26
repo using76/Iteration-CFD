@@ -4,11 +4,11 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import type { BlobRef, FieldInfo, FieldTimeInfo, PatchInfo, StructuredGridInfo, SurfaceInfo, TimeStepInfo, UpAxis } from '@cfd/shared'
+import type { BlobRef, FieldInfo, FieldTimeInfo, PatchInfo, StructuredGridInfo, SurfaceInfo, TimeStepInfo, UpAxis, ViewerNote } from '@cfd/shared'
 import type { CartesianGrid } from '../formats/cartesian.js'
 import { emptyBounds, extendBounds, type Bounds, type SurfaceGeometry } from '../formats/geometry.js'
 import { readPvd } from '../formats/pvd.js'
-import { listTimeDirs, fieldTimeFallback, type ResultRoot, type TimeDirInfo } from '../formats/results.js'
+import { listResultTimes, fieldTimeFallback, type ResultRoot, type TimeDirInfo } from '../formats/results.js'
 import { readVtuInfo, type VtuArrayInfo } from '../formats/vtu.js'
 
 export type FieldSource = { kind: 'foam'; dirAbs: string; dirName: string; file: string } | { kind: 'vtu'; fileAbs: string; array: string; section: 'CellData' | 'PointData' }
@@ -33,7 +33,7 @@ export interface TimeSeries {
   kind: 'foam' | 'vtu' | 'none'
   times: SeriesTime[]
   fields: SeriesField[]
-  warnings: string[]
+  warnings: ViewerNote[]
   /** Strings that change whenever the data on disk changes (names, mtimes, sizes). */
   fingerprint: string[]
 }
@@ -64,7 +64,7 @@ function componentsOfClass(cls: string): 1 | 3 | 6 | 9 | null {
 export function foamSeries(dirs: TimeDirInfo[]): TimeSeries {
   const times: SeriesTime[] = dirs.map((d, index) => ({ index, value: d.value ?? index, label: d.name, source: { kind: 'foam', dirAbs: d.abs } }))
   const names = new Map<string, 1 | 3 | 6 | 9>()
-  const warnings: string[] = []
+  const warnings: ViewerNote[] = []
   const skipped = new Set<string>()
   for (const d of dirs) {
     for (const name of d.fields) {
@@ -76,7 +76,10 @@ export function foamSeries(dirs: TimeDirInfo[]): TimeSeries {
       if (!names.has(name)) names.set(name, comps)
     }
   }
-  if (skipped.size) warnings.push(`skipped fields the viewer cannot show: ${[...skipped].sort().join(', ')}`)
+  if (skipped.size) {
+    const names = [...skipped].sort().join(', ')
+    warnings.push({ ko: `3차원 보기가 그릴 수 없는 값은 뺐습니다: ${names}`, en: `skipped fields the viewer cannot show: ${names}` })
+  }
   const fields: SeriesField[] = []
   for (const [name, components] of [...names].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))) {
     const perTime = new Map<number, FieldSource>()
@@ -98,8 +101,8 @@ interface VtuStep {
   arrays: VtuArrayInfo[]
 }
 
-async function vtuStepsOf(root: ResultRoot): Promise<{ steps: VtuStep[]; warnings: string[] }> {
-  const warnings: string[] = []
+async function vtuStepsOf(root: ResultRoot): Promise<{ steps: VtuStep[]; warnings: ViewerNote[] }> {
+  const warnings: ViewerNote[] = []
   const candidates: Array<{ fileAbs: string; time: number | null }> = []
   const opened = root.vtkFile ? root.vtk.find((v) => v.abs === root.vtkFile) ?? null : null
   const pvd = opened?.kind === 'pvd' ? opened : opened ? null : root.vtk.find((v) => v.kind === 'pvd')
@@ -109,7 +112,7 @@ async function vtuStepsOf(root: ResultRoot): Promise<{ steps: VtuStep[]; warning
   } else if (opened) {
     candidates.push({ fileAbs: opened.abs, time: null })
   } else {
-    for (const v of root.vtk) if (v.kind === 'vtu') candidates.push({ fileAbs: v.abs, time: null })
+    for (const v of root.vtk) if (v.kind === 'vtu' || v.kind === 'vti') candidates.push({ fileAbs: v.abs, time: null })
   }
   const steps: VtuStep[] = []
   for (const c of candidates) {
@@ -117,7 +120,8 @@ async function vtuStepsOf(root: ResultRoot): Promise<{ steps: VtuStep[]; warning
       const info = await readVtuInfo(c.fileAbs)
       steps.push({ label: path.basename(c.fileAbs), value: c.time ?? info.time ?? steps.length, fileAbs: c.fileAbs, nCells: info.nCells, arrays: info.arrays })
     } catch (e) {
-      warnings.push(`${path.basename(c.fileAbs)}: ${e instanceof Error ? e.message : String(e)}`)
+      const [file, why] = [path.basename(c.fileAbs), e instanceof Error ? e.message : String(e)]
+      warnings.push({ ko: `${file} 파일을 읽지 못했습니다: ${why}`, en: `${file}: ${why}` })
     }
   }
   steps.sort((a, b) => a.value - b.value || a.label.localeCompare(b.label))
@@ -164,8 +168,17 @@ export async function vtuSeries(root: ResultRoot): Promise<TimeSeries> {
 /** Foam time directories when there are any, else the VTK series, else an empty series. */
 export async function scanSeries(root: ResultRoot): Promise<TimeSeries> {
   if (root.kind !== 'vtu' && root.kind !== 'pvd') {
-    const dirs = await listTimeDirs(root.rootAbs)
-    if (dirs.length) return foamSeries(dirs)
+    const { times, leftOut, oldFiles } = await listResultTimes(root.rootAbs, root.timeDir)
+    const [n, m] = [leftOut.length, oldFiles.length]
+    const many = (k: number, what: string) => `${k} ${what}${k > 1 ? 's' : ''}`
+    const [ko, en] = [[...(n ? [`폴더 ${n}개`] : []), ...(m ? [`파일 ${m}개`] : [])], [...(n ? [many(n, 'result folder')] : []), ...(m ? [many(m, n ? 'file' : 'result file')] : [])]]
+    const note = n + m
+      ? [{ ko: `이 케이스를 전에 돌린 결과 ${ko.join('와 ')}는 뺐습니다(파일은 그대로 있습니다).${times.length ? '' : ' 지금 계산은 아직 결과를 쓰지 않았습니다.'}`, en: `${en.join(' and ')} of an earlier run of this case ${n + m > 1 ? 'are' : 'is'} left out (the files are still there)${times.length ? '' : '; the present run has written none yet'}` }]
+      : []
+    if (times.length || n) {
+      const s = foamSeries(times)
+      return { ...s, kind: times.length ? 'foam' : 'none', warnings: [...note, ...s.warnings], fingerprint: [...s.fingerprint, ...leftOut.map((d) => `-${d.name}`), ...oldFiles.map((f) => `-${f}`)] }
+    }
   }
   if (root.vtk.length) return vtuSeries(root)
   return { kind: 'none', times: [], fields: [], warnings: [], fingerprint: [] }

@@ -694,9 +694,10 @@ impl MixingKind {
             return Some(Self::Strain);
         }
         let Some(name) = model else { return Some(Self::None) };
-        const MODELS: [RasModel; 12] = [
+        const MODELS: [RasModel; 13] = [
             RasModel::Laminar,
             RasModel::KEpsilon,
+            RasModel::BuoyantKEpsilon,
             RasModel::LaunderSharmaKE,
             RasModel::RealizableKE,
             RasModel::RNGkEpsilon,

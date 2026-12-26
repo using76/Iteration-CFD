@@ -5,11 +5,12 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { parse as parseJsoncText } from 'jsonc-parser'
-import { driversFor, isJsonCase, jsonCaseOutputDir, type CaseFormat } from '@cfd/shared'
+import { driversFor, getModel, isJsonCase, jsonCaseOutputDir, type CaseFormat } from '@cfd/shared'
 import { cartesianToPolyMesh, type CartesianGrid, type CartesianSpec } from '../formats/cartesian.js'
-import { extractCartesianSpec, readCaseJsonc } from '../formats/casejsonc.js'
+import { extractCartesianSpec, parseJsonc, readCaseJsonc } from '../formats/casejsonc.js'
 import { formatTimeName } from '../formats/foam.js'
 import { detectLattice, readPolyMesh, type PolyMesh } from '../formats/polymesh.js'
+import { polymeshPathOf } from '../tools/polymeshCase.js'
 import { writePvd, type PvdEntry } from '../formats/pvd.js'
 import { writeVtuFromPolyMesh, writeVtuPoints } from '../formats/vtu.js'
 import type { MockArgs } from './args.js'
@@ -43,11 +44,14 @@ const TAGS: Record<string, string> = {
   'ofgpu-lowmach': 'lowmach',
   'ofgpu-datacentre': 'datacentre',
   'ofgpu-cht': 'cht',
+  'ofgpu-ultrafast': 'ultrafast',
+  'ofgpu-ultrafast-verify': 'ultrafast',
+  'ofgpu-ultrafast-map': 'ultrafast',
 }
 
 const DEFAULT_MODEL: Record<string, string> = {
   'ofgpu-k-epsilon': 'kEpsilon',
-  'ofgpu-k-omega': 'kOmegaSST',
+  'ofgpu-k-omega': 'kOmega',
   'ofgpu-sa': 'SpalartAllmaras',
   'ofgpu-plume': 'kEpsilon',
   'ofgpu-buoyant': 'kEpsilon',
@@ -55,6 +59,10 @@ const DEFAULT_MODEL: Record<string, string> = {
   'ofgpu-lowmach': 'kEpsilon',
   'ofgpu-datacentre': 'kEpsilon',
   'ofgpu-cht': 'laminar',
+  'ofgpu-compressible': 'laminar',
+  'ofgpu-ultrafast': 'laminar',
+  'ofgpu-ultrafast-verify': 'laminar',
+  'ofgpu-ultrafast-map': 'laminar',
 }
 
 interface LoadedCase {
@@ -84,7 +92,7 @@ function timeName(v: number): string {
 }
 
 function errorPrefix(binary: string): string {
-  return binary === 'ofgpu-vof' || binary === 'ofgpu-datacentre' || binary === 'ofgpu-cht' ? `${binary}: ` : 'error: '
+  return binary === 'ofgpu-vof' || binary === 'ofgpu-datacentre' || binary === 'ofgpu-cht' ? `${binary}: ` : binary.startsWith('ofgpu-ultrafast') ? 'ofgpu-ultrafast: ' : 'error: '
 }
 
 function readNumber(text: string, key: string): number | null {
@@ -117,6 +125,30 @@ function specFromGrid(grid: CartesianGrid, patches: PatchDesc[]): CartesianSpec 
     cyclic: [],
     patchTypes: Object.fromEntries(patches.map((p) => [p.name, p.type])),
   }
+}
+
+/** The mesh of a mesh.kind "polymesh" case, from the case file's folder; null for every other case, and where it cannot be read. */
+async function polymeshOf(text: string, caseAbs: string): Promise<PolyMesh | null> {
+  const meshPath = polymeshPathOf(parseJsonc(text).json)
+  if (meshPath === null) return null
+  for (const sub of ['constant/polyMesh', 'polyMesh', '.']) {
+    try {
+      return await readPolyMesh(path.join(path.resolve(path.dirname(caseAbs), meshPath), sub))
+    } catch {
+      // the next of the solver's three places
+    }
+  }
+  return null
+}
+
+function pointBounds(m: PolyMesh): { min: [number, number, number]; max: [number, number, number] } {
+  const min: [number, number, number] = [Infinity, Infinity, Infinity]
+  const max: [number, number, number] = [-Infinity, -Infinity, -Infinity]
+  for (let i = 0; i < m.points.length; i++) {
+    min[i % 3] = Math.min(min[i % 3], m.points[i])
+    max[i % 3] = Math.max(max[i % 3], m.points[i])
+  }
+  return { min, max }
 }
 
 const DEFAULT_PATCHES: PatchDesc[] = [
@@ -228,13 +260,25 @@ async function loadCase(binary: string, casePath: string, env: SolverEnv): Promi
       name = fb.name
       output = fb.output
     }
-    const grid = spec ? gridFor(spec) : uniformGrid([0, 0, 0], [2, 1, 1], [40, 20, 20])
-    const patches = spec ? boxPatches(spec) : DEFAULT_PATCHES
+    let grid = spec ? gridFor(spec) : uniformGrid([0, 0, 0], [2, 1, 1], [40, 20, 20])
+    let patches = spec ? boxPatches(spec) : DEFAULT_PATCHES
+    // mesh.kind "polymesh": the box of the mesh's own points, and its own patches.
+    let polyMesh: PolyMesh | null = null
+    const poly = await polymeshOf(text, caseAbs)
+    if (poly) {
+      const b = pointBounds(poly)
+      const lattice = detectLattice(poly)
+      grid = lattice ?? uniformGrid(b.min, b.max, [40, 20, 20])
+      polyMesh = lattice ? poly : null
+      spec = null
+      patches = poly.boundary.map((p) => ({ name: p.name, type: p.type }))
+    }
     return {
       ...base,
       name: name ?? path.basename(casePath, path.extname(casePath)),
       grid,
       spec: spec ?? specFromGrid(grid, patches),
+      polyMesh,
       patches,
       model: model ?? DEFAULT_MODEL[binary] ?? 'kEpsilon',
       run,
@@ -308,6 +352,8 @@ function fieldSet(names: string[], f: AnalyticFields): FieldWrite[] {
         return { name, data: f.nuTilda, components: 1 }
       case 'T':
         return { name, data: f.T, components: 1 }
+      case 'Mach':
+        return { name, data: Float32Array.from({ length: f.p.length }, (_, i) => Math.hypot(f.U[3 * i], f.U[3 * i + 1], f.U[3 * i + 2]) / 340), components: 1 }
       case 'alpha.water':
         return { name, data: f.alpha, components: 1 }
       default:
@@ -365,7 +411,7 @@ export async function runMockSolver(args: MockArgs, io: SolverIo, env: SolverEnv
     return 1
   }
 
-  if (env.fail) return fail('this case asks for the kOmegaSST model; run it with ofgpu-k-omega (ofgpu-k-epsilon builds kEpsilon, realizableKE and RNGkEpsilon)')
+  if (env.fail) return fail('this case asks for the kOmegaSST model; run it with ofgpu-buoyant or ofgpu-lowmach (ofgpu-k-epsilon builds kEpsilon, realizableKE and RNGkEpsilon)')
 
   let c: LoadedCase
   try {
@@ -385,8 +431,9 @@ export async function runMockSolver(args: MockArgs, io: SolverIo, env: SolverEnv
     }
   }
 
-  const turbulent = args.spec.builds.filter((b) => b !== 'laminar')
-  if (turbulent.length && !args.spec.builds.includes(c.model)) {
+  const builds = [...args.spec.builds, ...Object.values(args.spec.buildsWith ?? {}).flat()]
+  const turbulent = builds.filter((b) => b !== 'laminar')
+  if (turbulent.length && !builds.includes(getModel(c.model)?.name ?? c.model)) {
     const others = driversFor(c.model, c.format).filter((d) => d !== binary)
     const hint = others.length ? `run it with ${others[0]}` : 'no driver builds it for this case format'
     return fail(`this case asks for the ${c.model} model; ${hint} (${binary} builds ${turbulent.join(', ')})`)
@@ -401,6 +448,7 @@ export async function runMockSolver(args: MockArgs, io: SolverIo, env: SolverEnv
   const nCells = c.grid.dims[0] * c.grid.dims[1] * c.grid.dims[2]
 
   if (binary === 'ofgpu-cht') return runCht(c, args, io, env, noise)
+  if (args.spec.residualStyle === 'ultrafast') return runUltrafast(c, args, io, env, noise)
 
   io.out(`ofgpu ${tag} | ${DEMO_DEVICE} sm_89 | 24564 MiB | precision double`)
   await sleep(paceMs(5, env))
@@ -523,8 +571,10 @@ function resultFields(binary: string, model: string): string[] {
       return ['nuTilda', 'nut']
     case 'ofgpu-vof':
       return ['U', 'p_rgh', 'alpha.water']
+    case 'ofgpu-compressible':
+      return ['U', 'p', 'T', 'Mach']
     default:
-      return ['U', 'p', 'T', 'k', model.startsWith('kOmega') || model.startsWith('SST') ? 'omega' : 'epsilon', 'nut']
+      return ['U', 'p', 'T', 'k', model.startsWith('kOmega') ? 'omega' : 'epsilon', 'nut']
   }
 }
 
@@ -553,6 +603,10 @@ function steadyLine(
       const nt = r(it, 0.6)
       return { text: `${it7}  nuTilda res ${sci(nt)} (${n(it)})  max dnuTilda/nuTilda ${sci(change)}`, worst: nt }
     }
+    case 'ofgpu-compressible': {
+      const [u, p, h] = [r(it, 0.5), r(it, 0.8), r(it, 0.6)]
+      return { text: `step ${it} outer 1 (final): Ux ${sci(u)} Uy ${sci(u / 2)} Uz ${sci(u / 3)} p ${sci(p)} h0 ${sci(h)} mass ${sci(1e-9)} M_max 0.8000 M_mean 0.4000`, worst: Math.max(u, p, h) }
+    }
     case 'ofgpu-plume': {
       const e = r(it, 0.8)
       const k = r(it, 0.5)
@@ -568,7 +622,7 @@ function steadyLine(
       const e = r(it, 0.8)
       const T = r(it, 0.3)
       const cont = Math.max(1e-12, 1e-3 * Math.exp(-it / 300) * (1 + 0.1 * noise()))
-      const diss = model.startsWith('kOmega') || model.startsWith('SST') ? 'omega' : 'epsilon'
+      const diss = model.startsWith('kOmega') ? 'omega' : 'epsilon'
       const tmax = 293.15 + 880 * Math.min(1, it / 200)
       const text = [
         `iteration ${it}   wall ${(it * 0.011).toFixed(1)} s`,
@@ -618,7 +672,7 @@ function transientLine(
       return `t = ${t.toFixed(2)} s   step ${step}   k ${sci(r(step, 0.5), 2)}  eps ${sci(r(step, 0.8), 2)}  T ${sci(r(step, 0.3), 2)}   T[min,max] 293.15 ${g(293.15 + 880 * Math.min(1, t))}   wall ${wallS.toFixed(1)} s`
     }
     default: {
-      const diss = model.startsWith('kOmega') || model.startsWith('SST') ? 'omega' : 'epsilon'
+      const diss = model.startsWith('kOmega') ? 'omega' : 'epsilon'
       return [
         `t = ${t.toFixed(3)} s   step ${step}   wall ${wallS.toFixed(1)} s`,
         `    res  Ux ${sci(r(step, 0.6))} (${n(step)})  Uy ${sci(r(step, 0.5))} (${n(step)})  Uz ${sci(r(step, 0.7))} (${n(step)})  p ${sci(r(step, 0.9))} (${n(step) * 3})`,
@@ -626,6 +680,48 @@ function transientLine(
       ].join('\n')
     }
   }
+}
+
+/** The fast sloshing solver's lines (ultrafast-mode/src/main.rs), and for a verify run the report's file with no verdict in it: nothing was computed. */
+async function runUltrafast(c: LoadedCase, args: MockArgs, io: SolverIo, env: SolverEnv, noise: () => number): Promise<number> {
+  if (args.spec.subcommand === 'map') {
+    io.out('demo mode: no solver ran, so there is no map')
+    return 0
+  }
+  const verify = args.spec.subcommand === 'verify'
+  if (verify && args.has('-with') === args.has('-fine')) {
+    io.err('ofgpu-ultrafast: give one of -with and -fine')
+    return 1
+  }
+  const cells = args.str('-cells')?.split(' ').map(Number) ?? c.grid.dims
+  io.out(`case ${c.name}: ${cells.join(' x ')} cells`)
+  if (args.has('-check')) {
+    io.out('the case can be run')
+    return 0
+  }
+  const rel = args.str('-out') ?? jsonCaseOutputDir(c.casePath, args.spec.outputSuffix)
+  const abs = args.str('-out') ? path.resolve(rel) : jsonCaseOutputDir(c.caseAbs, args.spec.outputSuffix)
+  const end = args.num(verify ? '-until' : '-endTime', c.run?.endTime ?? 1)
+  const [steps, every] = [100, Math.max(1, Math.floor(args.num('-reportEvery', 20)))]
+  const rows = ['t,tx,ty,tz,rx,ry,rz,geffx,geffy,geffz,liquidVolume,cx,cy,cz,interfaceArea']
+  for (let n = 1; n <= steps; n++) {
+    const t = (end * n) / steps
+    rows.push([t, 0, 0, 0, 0, 0, 0, 0, -9.81, 0, 1e-2, 0.5 + 0.01 * Math.sin(2 * Math.PI * t), 0.25, 0.01, 0.02].join(','))
+    if (n % every !== 0 && n !== steps) continue
+    io.out(`step ${String(n).padStart(6)}  t ${t.toFixed(5)}  dt ${sci(end / steps, 3)}  Co 0.50  pressure  4 iterations, dt div u ${sci(5e-6 * (1 + 0.1 * noise()), 1)}  max |U| 0.137  volume +1.0e-9`)
+    await sleep(paceMs(every, env))
+  }
+  if (!args.has('-noWrite')) {
+    const dir = verify ? path.join(abs, 'fast') : abs
+    await fsp.mkdir(dir, { recursive: true })
+    await fsp.writeFile(path.join(dir, 'tankHistory.csv'), rows.join('\n') + '\n')
+    if (!verify) io.out(`results in ${rel}`)
+  }
+  if (verify) {
+    await fsp.writeFile(path.join(abs, 'verify.md'), `# ${c.name}\n\nDemo mode: neither solver ran, so there is no comparison and no verdict.\n`)
+    io.out(`report in ${path.join(rel, 'verify.md')}`)
+  }
+  return 0
 }
 
 async function runDatacentre(c: LoadedCase, io: SolverIo, env: SolverEnv, noise: () => number): Promise<number> {

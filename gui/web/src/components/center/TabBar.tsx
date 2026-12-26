@@ -15,7 +15,10 @@ function tabIcon(tab: Tab): IconName {
       return 'diff'
     case 'geometry':
       return 'cube'
+    case 'tank':
+      return 'tank'
     case 'campaign':
+    case 'monitors':
     case 'centerline':
       return 'chart'
     case 'file':

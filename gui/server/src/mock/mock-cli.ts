@@ -172,6 +172,11 @@ async function par(args: MockArgs): Promise<number> {
     io.err(`ofgpu-par: ${refused}`)
     return 1
   }
+  const mode = args.str('-solve') ?? args.str('-bench')
+  if (mode !== undefined) {
+    io.out(`(demo) ofgpu-par ${args.has('-solve') ? '-solve' : '-bench'} ${mode}: the demo does not imitate this mode; nothing was run`)
+    return 0
+  }
   for (const line of mockParLines(args)) {
     if (line.startsWith('P = ') && line.includes(' MAP ')) await pace(4)
     io.out(line)

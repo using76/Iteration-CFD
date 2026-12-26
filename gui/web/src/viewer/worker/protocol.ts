@@ -23,11 +23,17 @@ export interface FieldRef {
   component: FieldComponent | null
 }
 
+type Point = [number, number, number]
+export type PlateHole = { centre: Point; radius: number } | { min: Point; max: Point }
+
 export type ComputeRequest =
   | { op: 'surfaceScalars'; cellOfTri: string; indices: string; vertexCount: number; field: FieldRef; transform: ScalarTransform }
   | { op: 'slice'; grid: GridKeys; field: FieldRef; axis: Axis; position: number; interpolate: boolean; mapper: MapperSpec }
   | { op: 'plane'; grid: GridKeys; field: FieldRef; origin: [number, number, number]; normal: [number, number, number]; interpolate: boolean; mapper: MapperSpec }
-  | { op: 'iso'; grid: GridKeys; field: FieldRef; values: number[] }
+  /** `closed`: the body above the value, capped at the block's sides; `within`: and inside the tank, where that share of a cell is above a half. */
+  | { op: 'iso'; grid: GridKeys; field: FieldRef; values: number[]; within?: FieldRef | null; closed?: boolean }
+  /** A thin plate across `axis`, to its corners or to the walls, less its holes: drawn as an 'iso' result. */
+  | { op: 'plate'; grid: GridKeys; axis: Axis; position: number; min: Point | null; max: Point | null; holes: PlateHole[]; within: FieldRef | null }
   | { op: 'streamlines'; grid: GridKeys; field: FieldRef; seeds: Float32Array; direction: StreamDirection; maxLength: number; planarAxis: Axis | null }
   | { op: 'glyphs'; grid: GridKeys; field: FieldRef; stride: number; cap: number; slice: { axis: Axis; position: number } | null }
   /** Colour a stored plane cut (positions: f32 3 per vertex, 3 vertices per triangle; cells: u32 per triangle) by the cell value. */
@@ -46,7 +52,7 @@ export type ComputeResult =
   /** values[t] is the coloured scalar of cells[t] (untransformed); colors are RGBA8 per vertex, flat per triangle. */
   | { op: 'cut'; positions: Float32Array; cells: Uint32Array; values: Float32Array; colors: Uint8Array; triangleCount: number }
 
-export type ResultOf<R extends ComputeRequest> = R['op'] extends 'isoMesh'
+export type ResultOf<R extends ComputeRequest> = R['op'] extends 'isoMesh' | 'plate'
   ? Extract<ComputeResult, { op: 'iso' }>
   : R['op'] extends 'streamlineMesh'
     ? Extract<ComputeResult, { op: 'streamlines' }>
@@ -67,6 +73,9 @@ export function requestKeys(req: ComputeRequest): string[] {
       return [req.positions, req.normals]
     case 'streamlineMesh':
       return [req.points, req.speeds, req.offsets]
+    case 'plate':
+    case 'iso':
+      return [req.grid.x, req.grid.y, req.grid.z, ...(req.op === 'iso' ? [req.field.key] : []), ...(req.within ? [req.within.key] : [])]
     default:
       return [req.grid.x, req.grid.y, req.grid.z, req.field.key]
   }

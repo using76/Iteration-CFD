@@ -11,6 +11,8 @@ const CodeEditor = lazy(() => import('../../editor/CodeEditor').then((m) => ({ d
 const DiffEditorTab = lazy(() => import('../../editor/DiffEditorTab').then((m) => ({ default: m.DiffEditorTab })))
 const GeometryTab = lazy(() => import('./GeometryTab').then((m) => ({ default: m.GeometryTab })))
 const CampaignTab = lazy(() => import('./CampaignTab').then((m) => ({ default: m.CampaignTab })))
+const TankTab = lazy(() => import('../../tank/TankTab').then((m) => ({ default: m.TankTab })))
+const MonitorTab = lazy(() => import('../../monitor/MonitorTab').then((m) => ({ default: m.MonitorTab })))
 
 export function TabHost() {
   const tabs = useUiStore((s) => s.tabs)
@@ -35,6 +37,10 @@ export function TabHost() {
                 <GeometryTab path={tab.path} active={active} />
               ) : tab.kind === 'campaign' ? (
                 <CampaignTab path={tab.path} active={active} />
+              ) : tab.kind === 'tank' ? (
+                <TankTab path={tab.path} active={active} />
+              ) : tab.kind === 'monitors' ? (
+                <MonitorTab path={tab.path} active={active} />
               ) : tab.kind === 'centerline' ? (
                 <CenterlineChart line={tab.line} active={active} />
               ) : (

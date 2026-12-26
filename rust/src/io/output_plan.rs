@@ -1521,7 +1521,7 @@ mod tests {
     }
 
     fn only_vis(v: JsonVisualisation) -> JsonOutput {
-        JsonOutput { visualisation: Some(v), exact: None, restart: None }
+        JsonOutput { visualisation: Some(v), ..Default::default() }
     }
 
     #[test]
@@ -1534,6 +1534,7 @@ mod tests {
                 precision: None,
             }),
             restart: Some(JsonRestart { interval: Some(3.0), keep: 2, precision: None }),
+            ..Default::default()
         })
         .expect("a well-formed block");
 
@@ -1580,6 +1581,7 @@ mod tests {
                 visualisation: None,
                 exact: Some(JsonExact { format: f.to_string(), interval: None, precision: None }),
                 restart: None,
+                ..Default::default()
             })
             .expect_err("a voxel format is not exact");
             let s = e.to_string();
@@ -1598,6 +1600,7 @@ mod tests {
             visualisation: None,
             exact: Some(JsonExact { format: "cgns".to_string(), interval: None, precision: None }),
             restart: None,
+            ..Default::default()
         })
         .unwrap_err();
         let s = e.to_string();
@@ -1625,6 +1628,7 @@ mod tests {
                 precision: Some("fp16".to_string()),
             }),
             restart: None,
+            ..Default::default()
         })
         .unwrap_err();
         let s = e.to_string();
@@ -1639,6 +1643,7 @@ mod tests {
                 keep: 1,
                 precision: Some("fp16".to_string()),
             }),
+            ..Default::default()
         })
         .unwrap_err();
         let s = e.to_string();
@@ -2241,6 +2246,7 @@ mod tests {
             visualisation: None,
             exact: None,
             restart: Some(JsonRestart { interval: Some(1.0), keep: 2, precision: None }),
+            ..Default::default()
         })
         .unwrap();
         let e = p.refuse_restart("ofgpu-k-epsilon", "ofgpu-lowmach does").unwrap_err();
@@ -2302,6 +2308,7 @@ mod tests {
             visualisation: None,
             exact: None,
             restart: Some(JsonRestart { interval: None, keep: 3, precision: None }),
+            ..Default::default()
         })
         .expect("permissive");
         p.refuse_restart("d", "x").expect("permissive");

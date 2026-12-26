@@ -840,10 +840,10 @@ pub struct JsonTurbulence {
     /// OpenFOAM-compatible default) when the case names none.
     #[serde(rename = "wallTreatment", default)]
     pub wall_treatment: WallTreatmentKind,
-    /// SPEC-LIT §134.8 (CHR-16): a RAS model's coefficients by their
-    /// OpenFOAM names, lowered into `RAS/<model>Coeffs/<name>`, which
-    /// `model_coeff` reads; kEpsilon only (Cmu, C1, C2, C3, sigmak,
-    /// sigmaEps).
+    /// SPEC-LIT §165.4: a model's coefficients by their dictionary names,
+    /// lowered to where the dictionary route reads them; the keys per model
+    /// are `models::registry::JSON_COEFF_KEYS` (kEpsilon's six since §134.8,
+    /// and every RAS and LES model since T20-TRB-06b).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub coeffs: BTreeMap<String, f64>,
 }
@@ -1095,6 +1095,8 @@ pub struct JsonPatchRule {
     pub u: Option<VectorBc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub p: Option<ScalarBc>,
+    /// `T`'s own condition. A `wall` without one takes its wall treatment's `thermalWallFunction`, which in a
+    /// laminar run holds it at the temperature it starts with; an insulated wall states `zeroGradient`.
     #[serde(rename = "T", default, skip_serializing_if = "Option::is_none")]
     pub t: Option<ScalarBc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1263,6 +1265,9 @@ pub struct JsonSolverRule {
     #[serde(rename = "match")]
     pub pattern: String,
     pub solver: String,
+    /// `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on the pressure (SPEC-LIT
+    /// 141.7); `cartesianMG` on `p_rgh` of `ofgpu-vof` with solver `PCG`, on a
+    /// mesh that is a full box of cells (SPEC-LIT 20.18).
     pub preconditioner: String,
     pub tolerance: f64,
     /// `SolverControls::default`'s own `0.0` (no relative tolerance) when
@@ -1554,7 +1559,88 @@ pub struct JsonRestart {
     pub precision: Option<String>,
 }
 
-/// What this run writes: three sub-blocks, three purposes - SPEC-LIT S44.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+/// One point whose fields are written every step - SPEC-LIT §166.2.
+pub struct JsonOutputProbe {
+    /// Letters, digits and `_`; it names the columns of `probes.csv`.
+    pub name: String,
+    /// `[x, y, z]`, m, in the case's coordinates.
+    pub point: Vec<f64>,
+    /// Names of fields the run solves, `U` among them.
+    pub fields: Vec<String>,
+    /// Steps between rows; absent is 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+/// The force and moment of the fluid on named patches - SPEC-LIT §166.3.
+pub struct JsonOutputForce {
+    /// Letters, digits and `_`; it names the columns of `forces.csv`.
+    pub name: String,
+    pub patches: Vec<String>,
+    /// The point the moment is taken about, `[x, y, z]`, m; `centre` is read
+    /// as the same key.
+    #[serde(alias = "centre")]
+    pub about: Vec<f64>,
+    /// `full` (default) or `solved`: the whole pressure, or the solver's own
+    /// variable without its hydrostatic part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<String>,
+    /// Steps between rows; absent is 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<JsonForceReference>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+/// What `Cd`, `Cl` and `Cm` are made with - SPEC-LIT §166.3.
+pub struct JsonForceReference {
+    /// m/s
+    #[serde(rename = "U")]
+    pub u: f64,
+    /// m^2
+    pub area: f64,
+    /// m
+    pub length: f64,
+    /// kg/m^3; not read where the force is per density.
+    pub rho: f64,
+    pub drag: Vec<f64>,
+    pub lift: Vec<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+/// The mean in time, and the resolved variance - SPEC-LIT §166.6.
+pub struct JsonOutputAverage {
+    /// The time the average starts, s; absent is 0.
+    #[serde(default)]
+    pub from: f64,
+    pub fields: Vec<String>,
+    /// Also the variance of each field, and of `U` its six resolved stresses.
+    #[serde(default)]
+    pub variance: bool,
+}
+
+/// What `-monitor FILE` holds: the three keys of SPEC-LIT §166.1, for a case
+/// that is written as dictionaries.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JsonMonitor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes: Option<Vec<JsonOutputProbe>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forces: Option<Vec<JsonOutputForce>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average: Option<JsonOutputAverage>,
+}
+
+/// What this run writes: three sub-blocks, three purposes - SPEC-LIT S44 -
+/// and the three keys of S166, off unless named.
 ///
 /// This block was a S13.4 refusal in its entirety until S44, and the reason
 /// is worth keeping: three of its knobs (`visualisation.fields`,
@@ -1571,7 +1657,7 @@ pub struct JsonRestart {
 /// this block must NOT also name `-output`/`-writeInterval`/`-restartWrite`
 /// on the command line: those are the same settings said twice, and naming
 /// both is an error rather than a silent winner (S44.6).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JsonOutput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1580,6 +1666,37 @@ pub struct JsonOutput {
     pub exact: Option<JsonExact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart: Option<JsonRestart>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes: Option<Vec<JsonOutputProbe>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forces: Option<Vec<JsonOutputForce>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub average: Option<JsonOutputAverage>,
+}
+
+impl JsonOutput {
+    /// Whether the block says what whole fields or checkpoints to write: any
+    /// block that is not S166's keys alone.
+    pub fn writes_fields(&self) -> bool {
+        self.visualisation.is_some()
+            || self.exact.is_some()
+            || self.restart.is_some()
+            || self.monitor_key().is_none()
+    }
+
+    /// The first of S166's keys this block names, for a program that has no
+    /// monitor and refuses it by name.
+    pub fn monitor_key(&self) -> Option<&'static str> {
+        if self.probes.is_some() {
+            Some("probes")
+        } else if self.forces.is_some() {
+            Some("forces")
+        } else if self.average.is_some() {
+            Some("average")
+        } else {
+            None
+        }
+    }
 }
 
 // ==========================================================================
@@ -1953,9 +2070,9 @@ pub struct LoweredCase {
     /// SPEC-LIT §137.2: the `radiation` block, lowered onto the library's
     /// settings (§137.8). `None` for every case without the block.
     pub radiation: Option<crate::io::case_rad::LoweredRadiation>,
-    /// SPEC-LIT §134.8 (CHR-16): `turbulence.coeffs`, by their OpenFOAM
-    /// names - kEpsilon only, in the case's (BTreeMap) order. Empty for
-    /// every case that names no coefficients.
+    /// SPEC-LIT §165.4: `turbulence.coeffs`, by their dictionary names, in
+    /// the case's (BTreeMap) order. Empty for every case that names no
+    /// coefficients.
     pub turbulence_coeffs: Vec<(String, f64)>,
     /// SPEC-LIT §157.4: the `dust` block beside a `combustion.model` FSC or
     /// TFC, lowered onto the DST-06 config. `None` for every case that is
@@ -2280,17 +2397,9 @@ impl LoweredCase {
         if self.run.end_time > 0.0 {
             c.write_time = format_time_name(self.run.end_time);
         }
-        // `"kind": "LES"` routes through the SAME selector the OpenFOAM
-        // format uses, by synthesising the two dictionary entries it reads.
-        // The RAS branch needs nothing: the selector falls back to
-        // `model_name` there, which is already set above.
-        if self.turbulence_kind == Some(TurbulenceKind::Les) {
-            let model = self.turbulence_model.as_deref().unwrap_or("");
-            let src = format!(
-                "simulationType LES;
-LES {{ model {model}; }}
-"
-            );
+        // The SAME selector and coefficient readers the OpenFOAM format uses
+        // read a JSONC case, from the dictionary synthesised for it.
+        if let Some(src) = self.synthesise_momentum_transport() {
             match crate::io::dict::FoamDict::parse(&src, "<jsonc turbulence>") {
                 Ok(d) => c.momentum_transport = d,
                 // Unreachable for the strings this format can produce; a
@@ -2300,26 +2409,49 @@ LES {{ model {model}; }}
                 Err(_) => {}
             }
         }
-        // SPEC-LIT §134.8 (CHR-16): stated coefficients lower into the SAME
-        // dictionary an OpenFOAM `RAS/kEpsilonCoeffs` sub-dict carries,
-        // synthesised one line per coefficient, so `model_coeff` reads them
-        // exactly as it reads a case written in the dictionary format.
-        if !self.turbulence_coeffs.is_empty() {
-            let mut src = String::from(
-                "simulationType RAS;\nRAS\n{\n    model kEpsilon;\n    kEpsilonCoeffs\n    {\n",
-            );
-            for (name, value) in &self.turbulence_coeffs {
-                src.push_str(&format!("        {name} {value};\n"));
+        c
+    }
+
+    /// The `momentumTransport` text a JSONC case stands for (SPEC-LIT
+    /// §165.4), or `None` for a RAS case that states no coefficients: its
+    /// selector falls back to `model_name`, already set. A stated coefficient
+    /// goes where the dictionary route reads it - `<model>Coeffs { }` for the
+    /// readers built on `model_coeff` and `les_coeff`, `RAS { }` itself for
+    /// the three models whose own readers look nowhere else.
+    fn synthesise_momentum_transport(&self) -> Option<String> {
+        use crate::models::registry::{json_coeff_keys, JsonModelKind};
+        let model = self.turbulence_model.as_deref().unwrap_or("");
+        let lines = |before: &str, after: &str| -> String {
+            self.turbulence_coeffs.iter().map(|(k, v)| format!("{before}{k} {v};{after}")).collect()
+        };
+        match self.turbulence_kind? {
+            TurbulenceKind::Les if self.turbulence_coeffs.is_empty() => {
+                Some(format!("simulationType LES;\nLES {{ model {model}; }}\n"))
             }
-            src.push_str("    }\n}\n");
-            match crate::io::dict::FoamDict::parse(&src, "<jsonc turbulence>") {
-                Ok(d) => c.momentum_transport = d,
-                // Unreachable for the strings this format can produce, as
-                // the LES branch above argues for its own.
-                Err(_) => {}
+            TurbulenceKind::Les => Some(format!(
+                "simulationType LES;\nLES {{ model {model}; {model}Coeffs {{ {}}} }}\n",
+                lines("", " ")
+            )),
+            TurbulenceKind::Ras if self.turbulence_coeffs.is_empty() => None,
+            TurbulenceKind::Ras => {
+                let flat = matches!(
+                    json_coeff_keys(JsonModelKind::Ras, model),
+                    Some(("SpalartAllmaras" | "kOmegaSSTLM" | "kOmegaSSTGamma", _))
+                );
+                Some(if flat {
+                    format!(
+                        "simulationType RAS;\nRAS\n{{\n    model {model};\n{}}}\n",
+                        lines("    ", "\n")
+                    )
+                } else {
+                    format!(
+                        "simulationType RAS;\nRAS\n{{\n    model {model};\n    {model}Coeffs\n    \
+                         {{\n{}    }}\n}}\n",
+                        lines("        ", "\n")
+                    )
+                })
             }
         }
-        c
     }
 
     /// SPEC-LIT 125.8.1: apply [`Self::initial_regions`] to the three initial
@@ -3965,6 +4097,59 @@ fn is_hybrid(model_name: Option<&str>) -> bool {
     model_name.is_some_and(|m| crate::models::registry::available_hybrid_models().contains(&m))
 }
 
+/// SPEC-LIT §165.4: `turbulence.coeffs`, checked against the model's row of
+/// [`crate::models::registry::JSON_COEFF_KEYS`] and kept in the case's
+/// (`BTreeMap`) order. Refused by name: a model with no row (RC1), a key
+/// outside the row (RC2), a constant the wall functions share (RC3, §15.6), a
+/// value that is not a number (RC4), and one coefficient under two names (RC5).
+fn lower_turbulence_coeffs(t: &JsonTurbulence) -> Result<Vec<(String, f64)>> {
+    use crate::models::registry::{json_coeff_keys, JsonModelKind, WALL_SHARED_KEYS};
+    if t.coeffs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let model = &t.model;
+    let (kind, word) = match t.kind {
+        TurbulenceKind::Ras => (JsonModelKind::Ras, "RAS"),
+        TurbulenceKind::Les => (JsonModelKind::Les, "LES"),
+    };
+    let refuse = |what: String| Err(Error::Config(format!("turbulence.coeffs: {what} (SPEC-LIT §165.4)")));
+    let Some((canonical, keys)) = json_coeff_keys(kind, model) else {
+        return refuse(format!(
+            "coefficients are stated for the {word} model \"{model}\", which has none this format \
+             carries - laminar, a hybrid (whose DES block is the dictionary format's) or a name \
+             outside the registries"
+        ));
+    };
+    for (key, value) in &t.coeffs {
+        let k = key.as_str();
+        if !keys.contains(&k) {
+            if WALL_SHARED_KEYS.contains(&k) {
+                let instead = if matches!(k, "kappa" | "E") {
+                    "set it in turbulence.wallFunctions"
+                } else {
+                    "state it in a dictionary-format case, or leave the default"
+                };
+                return refuse(format!(
+                    "\"{key}\" under \"{model}\" is shared with the wall functions (SPEC-LIT 15.6), \
+                     and this format does not carry it to them - {instead}"
+                ));
+            }
+            return refuse(format!(
+                "\"{key}\" is not one of the {canonical} coefficients this format carries ({})",
+                keys.join(", ")
+            ));
+        }
+        if !value.is_finite() {
+            return refuse(format!("{key} = {value} is not a finite coefficient"));
+        }
+    }
+    // The dictionary reader takes `Ck` over `Cd` and says nothing.
+    if canonical == "Deardorff" && t.coeffs.contains_key("Ck") && t.coeffs.contains_key("Cd") {
+        return refuse(format!("\"Ck\" and \"Cd\" name the same {canonical} coefficient; state one"));
+    }
+    Ok(t.coeffs.iter().map(|(k, v)| (k.clone(), *v)).collect())
+}
+
 /// Every patch NAME actually present in the mesh: the six boundary slots plus
 /// any window - the keys [`LoweredScalarField::boundary`] /
 /// [`LoweredVectorField::boundary`] must cover.
@@ -4006,7 +4191,7 @@ fn solver_for(solvers: &[JsonSolverRule], var: &str) -> Result<SolverControls> {
         }
         let mut sc = SolverControls::default();
         sc.solver = LinearSolverKind::from_name(&rule.solver)?;
-        sc.precon = Preconditioner::from_name(&rule.preconditioner)?;
+        sc.precon = Preconditioner::from_name_for(&rule.preconditioner, var)?;
         sc.tolerance = rule.tolerance as Scalar;
         sc.rel_tol = rule.rel_tol as Scalar;
         sc.max_iter = rule.max_iter;
@@ -4132,41 +4317,9 @@ impl JsonCase {
             .as_ref()
             .map(|t| t.wall_treatment)
             .unwrap_or_default();
-        // SPEC-LIT §134.8 (CHR-16): stated coefficients are refused on any
-        // model but RAS kEpsilon - the one whose coefficients this crate
-        // reads through `model_coeff` - and on a name outside the six the
-        // model carries, or a value that is not a number.
-        let turbulence_coeffs: Vec<(String, f64)> = match &self.turbulence {
-            Some(t) if !t.coeffs.is_empty() => {
-                if t.kind != TurbulenceKind::Ras || t.model != "kEpsilon" {
-                    return Err(Error::Config(format!(
-                        "turbulence.coeffs: coefficients are stated for the {} model \
-                         \"{name}\", and `model_coeff` reads kEpsilon only (SPEC-LIT §134.8)",
-                        if t.kind == TurbulenceKind::Ras { "RAS" } else { "LES" },
-                        name = t.model
-                    )));
-                }
-                const KEPS_COEFFS: [&str; 6] = ["Cmu", "C1", "C2", "C3", "sigmak", "sigmaEps"];
-                let mut out = Vec::with_capacity(t.coeffs.len());
-                for (name, value) in &t.coeffs {
-                    if !KEPS_COEFFS.contains(&name.as_str()) {
-                        return Err(Error::Config(format!(
-                            "turbulence.coeffs: \"{name}\" is not one of the kEpsilon \
-                             coefficients this format carries (Cmu, C1, C2, C3, sigmak, \
-                             sigmaEps) (SPEC-LIT §134.8)"
-                        )));
-                    }
-                    if !value.is_finite() {
-                        return Err(Error::Config(format!(
-                            "turbulence.coeffs: {name} = {value} is not a finite coefficient \
-                             (SPEC-LIT §134.8)"
-                        )));
-                    }
-                    out.push((name.clone(), *value));
-                }
-                out
-            }
-            _ => Vec::new(),
+        let turbulence_coeffs = match &self.turbulence {
+            Some(t) => lower_turbulence_coeffs(t)?,
+            None => Vec::new(),
         };
 
         // Which dissipation variable this case's MODEL transports fills the
@@ -6947,26 +7100,28 @@ mod tests {
         assert!(c.is_ok(), "(c) default Gauss linear must select, got: {:?}", c.err().map(|e| e.to_string()));
     }
 
-    /// SPEC-LIT §134.8 (CHR-16): `turbulence.coeffs` lowers into
-    /// `RAS/kEpsilonCoeffs/<name>`, which `model_coeff` reads exactly as it
-    /// reads an OpenFOAM-written dictionary; a kOmegaSST model, a name
-    /// outside the six kEpsilon carries, and a non-finite value are each
-    /// refused by name.
+    /// [`minimal_case_with_mesh`] under `kind`/`model` with `coeffs` stated.
+    fn coeffs_case(kind: TurbulenceKind, model: &str, coeffs: &[(&str, f64)]) -> JsonCase {
+        let mut case = minimal_case_with_mesh("");
+        case.turbulence = Some(JsonTurbulence {
+            kind,
+            model: model.to_string(),
+            wall_functions: JsonWallFunctions { kappa: 0.41, e: 9.8 },
+            wall_treatment: WallTreatmentKind::Standard,
+            coeffs: coeffs.iter().map(|(k, v)| (k.to_string(), *v)).collect(),
+        });
+        case.initial.nut = Some(0.0);
+        case
+    }
+
+    /// T-C5 (SPEC-LIT §134.8, §165.4): `turbulence.coeffs` lowers into
+    /// `RAS/<model>Coeffs/<name>`, which `model_coeff` reads exactly as it
+    /// reads an OpenFOAM-written dictionary; `laminar`, a name outside the
+    /// model's row, and a non-finite value are each refused by name.
     #[test]
     fn turbulence_coeffs_lower_into_model_coeff() {
-        let ras_k_epsilon = |coeffs: BTreeMap<String, f64>, model: &str| {
-            let mut case = minimal_case_with_mesh("");
-            case.turbulence = Some(JsonTurbulence {
-                kind: TurbulenceKind::Ras,
-                model: model.to_string(),
-                wall_functions: JsonWallFunctions { kappa: 0.41, e: 9.8 },
-                wall_treatment: WallTreatmentKind::Standard,
-                coeffs,
-            });
-            case
-        };
-        let case = ras_k_epsilon(BTreeMap::from([("C1".to_string(), 1.6)]), "kEpsilon");
-        let lowered = case.lower().expect("lowers");
+        use TurbulenceKind::Ras;
+        let lowered = coeffs_case(Ras, "kEpsilon", &[("C1", 1.6)]).lower().expect("lowers");
         assert_eq!(lowered.turbulence_coeffs, vec![("C1".to_string(), 1.6)]);
         let cc = lowered.to_case_controls();
         assert_eq!(crate::io::case::model_coeff(&cc, "C1", 1.44), 1.6, "C1 read from the lowered dict");
@@ -6974,29 +7129,147 @@ mod tests {
         let sel = crate::models::registry::select_turbulence_model(&cc).expect("selects");
         assert!(format!("{sel:?}").contains("KEpsilon"), "still kEpsilon: {sel:?}");
 
-        let err = ras_k_epsilon(BTreeMap::from([("C1".to_string(), 1.6)]), "kOmegaSST")
-            .lower()
-            .err()
-            .expect("kOmegaSST with coeffs must be refused")
-            .to_string();
-        assert!(err.contains("turbulence.coeffs"), "{err}");
-        println!("  [134.8] kOmegaSST: refused: {err}");
+        let lowered = coeffs_case(Ras, "kOmegaSST", &[("betaStar", 0.1)]).lower().expect("kOmegaSST lowers");
+        let cc = lowered.to_case_controls();
+        assert_eq!(crate::io::case::model_coeff(&cc, "betaStar", 0.09), 0.1);
 
-        let err = ras_k_epsilon(BTreeMap::from([("C4".to_string(), 1.0)]), "kEpsilon")
-            .lower()
-            .err()
-            .expect("an unknown name must be refused")
-            .to_string();
-        assert!(err.contains("turbulence.coeffs"), "{err}");
-        println!("  [134.8] C4: refused: {err}");
+        for (model, key, v) in [("laminar", "C1", 1.6), ("kEpsilon", "C4", 1.0), ("kEpsilon", "C1", f64::NAN)] {
+            let err = coeffs_case(Ras, model, &[(key, v)])
+                .lower()
+                .err()
+                .unwrap_or_else(|| panic!("{model} {key} = {v} must be refused"))
+                .to_string();
+            assert!(err.contains("turbulence.coeffs"), "{err}");
+            println!("  [165.4] {model} {key}: refused: {err}");
+        }
+    }
 
-        let err = ras_k_epsilon(BTreeMap::from([("C1".to_string(), f64::NAN)]), "kEpsilon")
-            .lower()
-            .err()
-            .expect("a NaN must be refused")
-            .to_string();
-        assert!(err.contains("turbulence.coeffs"), "{err}");
-        println!("  [134.8] NaN: refused: {err}");
+    /// T-C2 (SPEC-LIT §165.4): the texts this format synthesised before
+    /// T20-TRB-06b, byte for byte, and the two placements it added.
+    #[test]
+    fn synthesised_texts_are_unchanged_where_they_existed() {
+        use TurbulenceKind::{Les, Ras};
+        let lower = |kind, model: &str, coeffs: &[(&str, f64)]| {
+            coeffs_case(kind, model, coeffs).lower().unwrap_or_else(|e| panic!("{model}: {e}"))
+        };
+        let text = |kind, model: &str, coeffs: &[(&str, f64)]| {
+            lower(kind, model, coeffs).synthesise_momentum_transport()
+        };
+        assert_eq!(
+            text(Ras, "kEpsilon", &[("C1", 1.6), ("Cmu", 0.1)]).as_deref(),
+            Some(
+                "simulationType RAS;\nRAS\n{\n    model kEpsilon;\n    kEpsilonCoeffs\n    {\n        \
+                 C1 1.6;\n        Cmu 0.1;\n    }\n}\n"
+            )
+        );
+        assert_eq!(
+            text(Les, "WALE", &[]).as_deref(),
+            Some("simulationType LES;\nLES { model WALE; }\n")
+        );
+        for model in ["kEpsilon", "kOmegaSST", "SpalartAllmaras"] {
+            let l = lower(Ras, model, &[]);
+            assert_eq!(l.synthesise_momentum_transport(), None);
+            assert_eq!(
+                format!("{:?}", l.to_case_controls().momentum_transport),
+                format!("{:?}", crate::io::dict::FoamDict::default()),
+                "{model}"
+            );
+        }
+
+        assert_eq!(
+            text(Ras, "SpalartAllmarras", &[("Cb1", 0.14), ("Cv1", 7.0)]).as_deref(),
+            Some("simulationType RAS;\nRAS\n{\n    model SpalartAllmarras;\n    Cb1 0.14;\n    Cv1 7;\n}\n")
+        );
+        assert_eq!(
+            text(Les, "kEqn", &[("Ce", 1.1), ("Ck", 0.1)]).as_deref(),
+            Some("simulationType LES;\nLES { model kEqn; kEqnCoeffs { Ce 1.1; Ck 0.1; } }\n")
+        );
+    }
+
+    /// T-C3 (SPEC-LIT §165.4): RC1 to RC5, each with its whole text.
+    #[test]
+    fn json_coefficient_refusals() {
+        use TurbulenceKind::{Les, Ras};
+        let rc1 = |kind: &str, model: &str| {
+            format!(
+                "turbulence.coeffs: coefficients are stated for the {kind} model \"{model}\", which \
+                 has none this format carries - laminar, a hybrid (whose DES block is the dictionary \
+                 format's) or a name outside the registries (SPEC-LIT §165.4)"
+            )
+        };
+        let rc3 = |key: &str, model: &str, what: &str| {
+            format!(
+                "turbulence.coeffs: \"{key}\" under \"{model}\" is shared with the wall functions \
+                 (SPEC-LIT 15.6), and this format does not carry it to them - {what} (SPEC-LIT §165.4)"
+            )
+        };
+        let dict = "state it in a dictionary-format case, or leave the default";
+        let walls = "set it in turbulence.wallFunctions";
+        for (kind, model, coeffs, want) in [
+            (Ras, "laminar", &[("C1", 1.6)][..], rc1("RAS", "laminar")),
+            (Les, "kOmegaSSTDDES", &[("betaStar", 0.1)], rc1("LES", "kOmegaSSTDDES")),
+            (Ras, "kepsilon", &[("C1", 1.6)], rc1("RAS", "kepsilon")),
+            (Les, "kEpsilon", &[("C1", 1.6)], rc1("LES", "kEpsilon")),
+            (
+                Ras,
+                "KEpsilon",
+                &[("C4", 1.0)],
+                "turbulence.coeffs: \"C4\" is not one of the kEpsilon coefficients this format carries \
+                 (Cmu, C1, C2, C3, sigmak, sigmaEps, C3Buoyancy) (SPEC-LIT §165.4)"
+                    .to_string(),
+            ),
+            (
+                Ras,
+                "kOmega2006",
+                &[("beta", 0.07)],
+                "turbulence.coeffs: \"beta\" is not one of the kOmega2006 coefficients this format \
+                 carries (betaStar, beta0, gamma, alphaK, alphaOmega, sigmaDo, Clim) (SPEC-LIT §165.4)"
+                    .to_string(),
+            ),
+            (
+                Ras,
+                "LaunderSharmaKE",
+                &[("C3", 0.1)],
+                "turbulence.coeffs: \"C3\" is not one of the LaunderSharmaKE coefficients this format \
+                 carries (C1, C2, sigmak, sigmaEps, C3Buoyancy) (SPEC-LIT §165.4)"
+                    .to_string(),
+            ),
+            (
+                Ras,
+                "kOmegaSST",
+                &[("C3Buoyancy", 1.0)],
+                "turbulence.coeffs: \"C3Buoyancy\" is not one of the kOmegaSST coefficients this format \
+                 carries (sigmaK1, sigmaOmega1, gamma1, sigmaK2, sigmaOmega2, beta2, gamma2, betaStar, \
+                 a1, b1, c1) (SPEC-LIT §165.4)"
+                    .to_string(),
+            ),
+            (Ras, "kOmegaSST", &[("beta1", 0.07)], rc3("beta1", "kOmegaSST", dict)),
+            (Ras, "RNGkEpsilon", &[("Cmu", 0.08)], rc3("Cmu", "RNGkEpsilon", dict)),
+            (Ras, "SpalartAllmaras", &[("kappa", 0.4)], rc3("kappa", "SpalartAllmaras", walls)),
+            (Ras, "realizableKE", &[("E", 9.0)], rc3("E", "realizableKE", walls)),
+            (
+                Ras,
+                "kOmegaSST",
+                &[("a1", f64::NAN)],
+                "turbulence.coeffs: a1 = NaN is not a finite coefficient (SPEC-LIT §165.4)".to_string(),
+            ),
+            (
+                Les,
+                "Deardorff",
+                &[("Ck", 0.1), ("Cd", 0.1)],
+                "turbulence.coeffs: \"Ck\" and \"Cd\" name the same Deardorff coefficient; state one \
+                 (SPEC-LIT §165.4)"
+                    .to_string(),
+            ),
+        ] {
+            let e = match coeffs_case(kind, model, coeffs).lower() {
+                Ok(_) => panic!("{model} {coeffs:?} must be refused"),
+                Err(e) => e.to_string(),
+            };
+            println!("T-C3 {model} {coeffs:?}: {e}");
+            assert!(e.contains(&want), "{model} {coeffs:?}: wanted {want:?}, got {e:?}");
+        }
+        assert!(coeffs_case(Ras, "kEpsilon", &[("Cmu", 0.1)]).lower().is_ok());
     }
 
     // ------------------------------------------------------------------

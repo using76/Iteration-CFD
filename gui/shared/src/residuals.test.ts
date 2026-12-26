@@ -102,6 +102,8 @@ describe('common lines', () => {
     expect(classifyLine('written to ../cases/ch/4000', 'kEpsilon')[0]).toEqual({ kind: 'written', dir: '../cases/ch/4000' })
     expect(classifyLine('    written to cases/plume_jsonc/0.5', 'plume')[0]).toEqual({ kind: 'written', dir: 'cases/plume_jsonc/0.5' })
     expect(classifyLine('  written to cases/dam_jsonc/0.2', 'vof')[0]).toEqual({ kind: 'written', dir: 'cases/dam_jsonc/0.2' })
+    // ofgpu-lowmach says its largest Mach number behind the folder.
+    expect(classifyLine('    written to cases/a b_jsonc/60  M max 0.0104008 mean 0.00901186', 'lowmach')[0]).toEqual({ kind: 'written', dir: 'cases/a b_jsonc/60' })
     // The transient drivers' checkpoint line ends in "written to <file> (...)"
     // too, and it names a .mcr file, not a results directory.
     expect(classifyLine('    restart checkpoint written to cases/plume_jsonc/restart.mcr (t = 0.5, p0 = 101325)', 'lowmach')).toEqual([])
@@ -111,6 +113,12 @@ describe('common lines', () => {
     expect(classifyLine('ofgpu-vof: -endTime must be positive', 'vof')[0]).toEqual({ kind: 'error', message: '-endTime must be positive' })
     expect(classifyLine('benchmark aborted: out of memory', 'none')[0]).toEqual({ kind: 'error', message: 'out of memory' })
     expect(classifyLine('iterating 4000 times, relax k 0.7 epsilon 0.7', 'kEpsilon')[0]).toEqual({ kind: 'iterating', total: 4000 })
+    // GUI-14: the limit of a run as ofgpu-buoyant, -lowmach and -compressible say it.
+    for (const [line, total] of [
+      ['steady: up to 700 outer iterations of 1 x [2 x SIMPLE + k-epsilon + T], stopping when every residual is below 1e-06', 700],
+      ['output final state: duct/1000  (steady: the label is the iteration count 0 + 1000 (SPEC-LIT §44.9); 0/ is not written)', 1000],
+      ['run: transient PIMPLE, 176 steps, ddt Euler (1st order implicit), deltaT 3.5935e-06', 176],
+    ] as const) expect(classifyLine(line, 'kEpsilon')[0], line).toEqual({ kind: 'iterating', total, ...(total === 700 ? {} : { fixed: true }) })
     expect(classifyLine('ofgpu k-epsilon | NVIDIA GeForce RTX 5070 Ti sm_120 | 16303 MiB | precision double', 'kEpsilon')[0]).toEqual({
       kind: 'banner',
       tag: 'k-epsilon',
@@ -273,5 +281,60 @@ describe('a passing run prints no error (T20-GUI-01)', () => {
     expect(errors('ofgpu-vof: note: unexpected token')).toHaveLength(1)
     expect(errors('ofgpu-compressible: cannot start its worker thread: 200 steps in 4.56 s')).toHaveLength(1)
     expect(errors('ofgpu-vof: wrote nothing')).toHaveLength(1)
+  })
+})
+
+// GUI-02: the fast solver's lines (ultrafast-mode/src/main.rs, src/verify.rs), and the outer-pass count ofgpu-vof adds.
+describe('ultrafast (ultrafast-mode/src/main.rs)', () => {
+  it('parses the step line', () => {
+    const out = classifyLine('step     20  t 0.20000  dt 1.026e-2  Co 0.06  pressure  4 iterations, dt div u 4.9e-6  max |U| 0.037  volume -2.8e-9', 'ultrafast')
+    expect(out).toHaveLength(2)
+    expect(out[0]).toMatchObject({ kind: 'residual', rec: { iter: 20, time: 0.2, wall: null, fields: { continuity: 4.9e-6 }, solverIters: { p: 4 } } })
+    expect(out[1]).toMatchObject({ kind: 'metric', rec: { iter: 20, time: 0.2, metrics: { dt: 1.026e-2, Co: 0.06, Umax: 0.037, volumeDrift: -2.8e-9 } } })
+    expect(classifyLine('step    100  t 3.10000  dt 1.0e-2  Co 1.90  pressure 12 iterations, dt div u 1.6e-6  max |U| 2.105  volume +9.5e-11', 'ultrafast')).toHaveLength(2)
+  })
+
+  it('reads where the results and the report went, on either path separator', () => {
+    expect(classifyLine('results in cases\\sloshingTank_ultrafast', 'ultrafast')).toEqual([{ kind: 'written', dir: 'cases\\sloshingTank_ultrafast' }])
+    expect(classifyLine('report in cases\\a_verify\\verify.md and cases\\a_verify\\verify.csv', 'ultrafast')).toEqual([{ kind: 'written', dir: 'cases\\a_verify' }])
+    expect(classifyLine('report in cases/a_verify/verify.md', 'ultrafast')).toEqual([{ kind: 'written', dir: 'cases/a_verify' }])
+    // The words mean nothing in another driver's log.
+    expect(classifyLine('results in cases/x', 'vof')).toEqual([])
+  })
+
+  it('keeps the exit line of a comparison that is not whole as the error it is', () => {
+    expect(classifyLine('ofgpu-ultrafast: the comparison is not whole; the report says why', 'ultrafast')).toEqual([{ kind: 'error', message: 'the comparison is not whole; the report says why' }])
+    expect(classifyLine('  note: vof.sigma = 0.0728 N/m is NOT applied: this solver has no surface tension force yet', 'ultrafast')).toEqual([])
+  })
+})
+
+describe('vof with more than one outer pass (vof.rs, SPEC-LIT 20.11)', () => {
+  it('still parses the step line', () => {
+    const out = classifyLine('step    12  t =       0.01  dt     0.0005  alphaCo      0.3  x2 sub  p_rgh 1.2e-03 -> 1.2e-05 in 14 iters x3 outer  continuity 3.4e-09  alpha [-1.0e-06, 1]  T [77.3, 77.4]', 'vof')
+    expect(out[0]).toMatchObject({ kind: 'residual', rec: { iter: 12, fields: { p_rgh: 1.2e-3, continuity: 3.4e-9 } } })
+  })
+})
+
+describe('compressible (rust/src/compressible/mod.rs OuterReport::line)', () => {
+  // Captured from cases/compressibleTube.jsonc -iters 40.
+  const LOG = `step 1 outer 1 (final): Ux 1.000e0 Uy 1.000e0 Uz 1.000e0 p 1.000e0 h0 1.000e0 mass 2.271e-17 M_max 0.1440 M_mean 0.1440
+step 10 outer 1 (final): Ux 4.103e-2 Uy 6.003e-2 Uz 6.847e-2 p 3.233e-2 h0 1.007e-1 mass 4.879e-17 M_max 0.1440 M_mean 0.1438
+step 40 outer 1 (final): Ux 1.181e-2 Uy 1.490e-2 Uz 1.882e-2 p 1.109e-2 h0 1.825e-2 mass 5.834e-17 M_max 0.1440 M_mean 0.1431
+    final state written at 0.0004 to cases\\compressibleTube_jsonc
+ofgpu-compressible: 40 steps in 0.58 s`
+
+  it('keeps the Mach numbers apart from the residuals', () => {
+    const out = LOG.split('\n').flatMap((l) => classifyLine(l, 'compressible'))
+    expect(out.map((o) => o.kind)).toEqual(['residual', 'metric', 'residual', 'metric', 'residual', 'metric', 'written'])
+    expect(out[2]).toMatchObject({ rec: { iter: 10, fields: { Ux: 4.103e-2, Uy: 6.003e-2, Uz: 6.847e-2, U: 6.847e-2, p: 3.233e-2, h0: 0.1007, continuity: 4.879e-17 } } })
+    expect(out[3]).toMatchObject({ rec: { iter: 10, metrics: { M_max: 0.144, M_mean: 0.1438 } } })
+    expect(out[6]).toEqual({ kind: 'written', dir: 'cases\\compressibleTube_jsonc' })
+  })
+
+  it('takes the model, the clipped cells and the end of a steady run', () => {
+    const out = classifyLine('step 7 outer 2: Ux 1.000e-1 Uy NaN Uz 1.000e-1 p 1.000e0 h0 1.000e0 mass 1.000e-9 M_max 2.0000 M_mean 1.5000 nuTilda 3.000e-4 BOUNDS 12 (T 12, p_abs 0, rho 0)', 'compressible')
+    expect(out[0]).toMatchObject({ rec: { iter: 7, fields: { nuTilda: 3e-4, U: NaN } } })
+    expect(out[1]).toMatchObject({ rec: { metrics: { M_max: 2, M_mean: 1.5, clippedCells: 12 } } })
+    expect(classifyLine('ofgpu-compressible: 350 iterations, residualControl met in 1.20 s', 'compressible')).toEqual([{ kind: 'converged', message: 'residualControl met' }])
   })
 })

@@ -53,6 +53,13 @@ export const TOOL_NAMES = [
   'cad_propose_edit',
   'cad_template_propose',
   'cad_template_freeze',
+  'tank_read',
+  'tank_set',
+  'tank_results',
+  'tank_still',
+  'tank_fluid',
+  'monitor_set',
+  'monitor_read',
 ] as const
 export type ToolName = (typeof TOOL_NAMES)[number]
 
@@ -116,6 +123,13 @@ export const TOOL_META: Record<ToolName, ToolMeta> = {
   cad_propose_edit: { name: 'cad_propose_edit', kind: 'mutate', policy: 'ask', label: { ko: '설계 파라미터 편집 제안', en: 'Propose a CAD parameter edit' } },
   cad_template_propose: { name: 'cad_template_propose', kind: 'mutate', policy: 'ask', label: { ko: '설계 템플릿 후보 제안', en: 'Propose a candidate template' } },
   cad_template_freeze: { name: 'cad_template_freeze', kind: 'mutate', policy: 'ask', label: { ko: '설계 템플릿 동결', en: 'Freeze a template' } },
+  tank_read: { name: 'tank_read', kind: 'read', policy: 'auto', label: { ko: '탱크 읽기', en: 'Read tank' } },
+  tank_set: { name: 'tank_set', kind: 'mutate', policy: 'ask', label: { ko: '탱크 만들기 · 고치기', en: 'Set up tank' } },
+  tank_results: { name: 'tank_results', kind: 'read', policy: 'auto', label: { ko: '탱크 결과 읽기', en: 'Read tank results' } },
+  tank_still: { name: 'tank_still', kind: 'long', policy: 'ask', label: { ko: '가만히 둔 탱크 계산', en: 'Run the tank standing still' } },
+  tank_fluid: { name: 'tank_fluid', kind: 'read', policy: 'auto', label: { ko: '액화가스 물성', en: 'Liquefied gas table' } },
+  monitor_set: { name: 'monitor_set', kind: 'mutate', policy: 'ask', label: { ko: '측정 정하기', en: 'Set measurements' } },
+  monitor_read: { name: 'monitor_read', kind: 'read', policy: 'auto', label: { ko: '측정 읽기', en: 'Read measurements' } },
 }
 
 export function toolPolicy(name: string): ToolPolicy {
@@ -150,6 +164,20 @@ export function summarizeToolCall(name: string, input: unknown, result: unknown,
       return i.dryRun ? (ko ? `편집 미리보기 (${String(i.path ?? '')})` : `Previewed edit (${String(i.path ?? '')})`) : ko ? `케이스 편집됨 (${String(i.path ?? '')})` : `Edited case (${String(i.path ?? '')})`
     case 'case_create':
       return ko ? `케이스 생성됨 (${String(r.path ?? i.path ?? '')})` : `Created case (${String(r.path ?? i.path ?? '')})`
+    case 'tank_read':
+      return ko ? `탱크 읽음 (${String(i.path ?? '')})` : `Read tank (${String(i.path ?? '')})`
+    case 'tank_set':
+      return i.create ? (ko ? `탱크 만듦 (${String(i.path ?? '')})` : `Made tank (${String(i.path ?? '')})`) : ko ? `탱크 고침 (${String(i.path ?? '')})` : `Changed tank (${String(i.path ?? '')})`
+    case 'tank_results':
+      return ko ? `탱크 결과 읽음 (${String(i.path ?? '')})` : `Read tank results (${String(i.path ?? '')})`
+    case 'tank_still':
+      return ko ? `가만히 둔 탱크 계산 시작 (${String(i.path ?? '')})` : `Started the tank standing still (${String(i.path ?? '')})`
+    case 'monitor_set':
+      return ko ? `측정 고침 (${String(i.path ?? '')})` : `Set measurements (${String(i.path ?? '')})`
+    case 'monitor_read':
+      return ko ? `측정 읽음 (${String(i.path ?? '')})` : `Read measurements (${String(i.path ?? '')})`
+    case 'tank_fluid':
+      return ko ? `액화가스 물성 읽음 (${i.fluid ? `${String(i.fluid)}${i.pressure_bar == null ? '' : ` ${String(i.pressure_bar)} bar`}` : '목록'})` : `Read the liquefied gas table (${i.fluid ? `${String(i.fluid)}${i.pressure_bar == null ? '' : ` at ${String(i.pressure_bar)} bar`}` : 'list'})`
     case 'mesh_generate':
       return typeof r.cells === 'number' ? (ko ? `구조 격자 생성 (${fmtInt(r.cells)} 셀)` : `Generated structured mesh (${fmtInt(r.cells)} cells)`) : ko ? `메쉬 생성 시작 (${String(i.kind ?? '')})` : `Started mesh generation (${String(i.kind ?? '')})`
     case 'run_start':
@@ -241,6 +269,7 @@ export function summarizeToolCall(name: string, input: unknown, result: unknown,
         addSlice: ['절단면 추가', 'Added slice'],
         addPlane: ['절단 평면 추가', 'Added cut plane'],
         addIsoSurface: ['등가면 추가', 'Added iso-surface'],
+        addPlate: ['칸막이 추가', 'Added a plate'],
         addStreamlines: ['유선 추가', 'Added streamlines'],
         addGlyphs: ['벡터 글리프 추가', 'Added vector glyphs'],
         setCamera: ['카메라 이동', 'Moved camera'],

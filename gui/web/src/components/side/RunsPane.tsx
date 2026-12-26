@@ -1,10 +1,13 @@
 import { useMemo } from 'react'
 import { parseParReport, type RunInfo } from '@cfd/shared'
 import { formatDuration, useLocale, useNow, useT } from '../../app/hooks'
+import { runName } from '../../app/runName'
 import { pickActiveRun, selectRunData, sortRuns, useSessionStore } from '../../state/sessionStore'
 import { useUiStore } from '../../state/uiStore'
 import { actions } from '../../ws/actions'
 import { Icon } from '../common/Icon'
+import { runGoneMs, RunProgress } from '../common/RunProgress'
+import { MeshStages } from './MeshStages'
 import { ParReport } from './ParReport'
 
 export function runStatusPill(status: RunInfo['status']): string {
@@ -39,10 +42,9 @@ export function statusKey(status: RunInfo['status']): 'run.running_short' | 'run
   }
 }
 
+/** Of its process alone: the wait for the card is no part of what it took. */
 export function runElapsedMs(run: RunInfo, now: number): number {
-  const start = Date.parse(run.startedAt)
-  const end = run.endedAt ? Date.parse(run.endedAt) : now
-  return Math.max(0, end - start)
+  return runGoneMs(run, now)
 }
 
 export function viewerPathFor(run: RunInfo): string | null {
@@ -75,14 +77,15 @@ export function RunsPane() {
           <div className="run-row-head">
             <span className={`pill ${runStatusPill(r.status)}`}>{t(statusKey(r.status))}</span>
             <span className="truncate" title={r.argv.join(' ')}>
-              {r.label ?? r.binary}
+              {runName(r, locale)}
             </span>
           </div>
           <div className="run-row-meta">
             <span>{r.targetIter ? `${r.iter.toLocaleString()} / ${r.targetIter.toLocaleString()}` : r.time !== null ? `t = ${r.time}${r.endTime !== null ? ` / ${r.endTime}` : ''}` : `${t('runs.iter')} ${r.iter.toLocaleString()}`}</span>
-            <span>{formatDuration(runElapsedMs(r, now))}</span>
+            {r.status === 'running' ? null : <span>{formatDuration(runElapsedMs(r, now))}</span>}
             {r.casePath ? <span className="truncate">{r.casePath}</span> : null}
           </div>
+          {r.status === 'running' ? <RunProgress run={r} bare /> : null}
           <div className="run-row-actions" onClick={(e) => e.stopPropagation()}>
             {r.status === 'running' || r.status === 'queued' ? (
               <button className="btn btn-sm btn-danger" onClick={() => actions.stopRun(r.id)}>
@@ -108,6 +111,7 @@ export function RunsPane() {
             ) : null}
           </div>
           {parReport && r.id === parRunId ? <ParReport locale={locale} report={parReport} /> : null}
+          {r.binary === 'ofgpu-automesher' && active?.id === r.id ? <MeshStages locale={locale} runId={r.id} ended={r.endedAt !== null} /> : null}
         </div>
       ))}
     </div>

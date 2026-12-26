@@ -10,6 +10,8 @@ export interface GpuQuery {
   name: string
   memUsedMB: number
   memTotalMB: number
+  /** Percent of the card's time in use, by all programs; absent when it does not say. */
+  load?: number
   /** Compute apps `nvidia-smi --query-compute-apps` listed, or null when that query errored. */
   processes?: GpuProcess[] | null
 }
@@ -33,10 +35,11 @@ export function parseNvidiaSmi(output: string): GpuQuery | null {
   if (!line) return null
   const parts = line.split(',').map((s) => s.trim())
   if (parts.length < 3) return null
-  const used = Number(parts[parts.length - 2])
-  const total = Number(parts[parts.length - 1])
+  // Three numbers at the end are used, total and the load ("[N/A]" where the card does not tell it); a name may hold commas.
+  const n = parts.length > 3 && Number.isFinite(Number(parts[parts.length - 3])) ? 3 : 2
+  const [used, total, load] = parts.slice(-n).map(Number)
   if (!Number.isFinite(used) || !Number.isFinite(total)) return null
-  return { name: parts.slice(0, parts.length - 2).join(','), memUsedMB: used, memTotalMB: total }
+  return { name: parts.slice(0, -n).join(','), memUsedMB: used, memTotalMB: total, ...(Number.isFinite(load) ? { load } : {}) }
 }
 
 /** Parse `nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits`.
@@ -73,7 +76,7 @@ export async function queryNvidiaSmi(): Promise<GpuQuery | null> {
   const first = await new Promise<GpuQuery | null>((resolve) => {
     execFile(
       'nvidia-smi',
-      ['--query-gpu=name,memory.used,memory.total', '--format=csv,noheader,nounits'],
+      ['--query-gpu=name,memory.used,memory.total,utilization.gpu', '--format=csv,noheader,nounits'],
       { timeout: 4000, windowsHide: true, env: scrubbedEnv() },
       (err, stdout) => resolve(err ? null : parseNvidiaSmi(String(stdout))),
     )
@@ -101,6 +104,7 @@ export function createGpuMonitor(opts: GpuMonitorOptions): GpuMonitor {
   let probed = opts.demo
   let current: GpuState = compute()
   let timer: NodeJS.Timeout | null = null
+  let after: NodeJS.Timeout | null = null
 
   function compute(): GpuState {
     if (opts.demo) {
@@ -111,14 +115,14 @@ export function createGpuMonitor(opts: GpuMonitorOptions): GpuMonitor {
     // process with a context (desktop apps too, under WDDM). Biggest memory first, nulls last.
     const procs = last.processes ?? null
     if (!procs) {
-      return { state: active ? 'busy' : 'ready', name: last.name, memUsedMB: last.memUsedMB, memTotalMB: last.memTotalMB, source: 'nvidia-smi', processes: null, processCount: null }
+      return { state: active ? 'busy' : 'ready', name: last.name, memUsedMB: last.memUsedMB, memTotalMB: last.memTotalMB, source: 'nvidia-smi', processes: null, processCount: null, load: last.load ?? null }
     }
     const sorted = [...procs].sort((a, b) => {
       const am = a.memUsedMB ?? -1
       const bm = b.memUsedMB ?? -1
       return am !== bm ? bm - am : a.pid - b.pid
     })
-    return { state: active ? 'busy' : 'ready', name: last.name, memUsedMB: last.memUsedMB, memTotalMB: last.memTotalMB, source: 'nvidia-smi', processes: sorted.slice(0, GPU_PROCESS_LIST_CAP), processCount: procs.length }
+    return { state: active ? 'busy' : 'ready', name: last.name, memUsedMB: last.memUsedMB, memTotalMB: last.memTotalMB, source: 'nvidia-smi', processes: sorted.slice(0, GPU_PROCESS_LIST_CAP), processCount: procs.length, load: last.load ?? null }
   }
 
   function publish() {
@@ -164,8 +168,12 @@ export function createGpuMonitor(opts: GpuMonitorOptions): GpuMonitor {
     setActive(a) {
       if (active === a) return
       active = a
+      // What was read while the other held is not the load of this one.
+      if (last) last = { ...last, load: undefined }
       publish()
       schedule()
+      if (after) clearTimeout(after)
+      after = a || opts.demo || last === null ? null : setTimeout(() => void refresh(), Math.min(3000, idlePollMs)).unref()
     },
     onChange(h) {
       handlers.add(h)
@@ -175,6 +183,10 @@ export function createGpuMonitor(opts: GpuMonitorOptions): GpuMonitor {
       await refresh()
       schedule()
     },
-    stop: unschedule,
+    stop() {
+      unschedule()
+      if (after) clearTimeout(after)
+      after = null
+    },
   }
 }

@@ -68,6 +68,14 @@ OFGPU_DEV ofscalar sqr_(ofscalar a) { return a*a; }
 OFGPU_DEV ofscalar ofmax_(ofscalar a, ofscalar b) { return a > b ? a : b; }
 OFGPU_DEV ofscalar ofmin_(ofscalar a, ofscalar b) { return a < b ? a : b; }
 
+//- The twins of cuda/krylov.cu do nothing once their solve has stopped
+//  (SPEC-LIT 113.6); in every other unit these are the statements they were.
+#ifndef OFGPU_STOP_GATE
+#define OFGPU_STOP_GATE
+#define OFGPU_DONE_GATE
+#define OFGPU_STOP_SET(flag, iter) (flag)[0] = 1
+#endif
+
 //- Flat 1-D index for a grid-stride-free launch
 #define OFGPU_TID (blockIdx.x*blockDim.x + threadIdx.x)
 

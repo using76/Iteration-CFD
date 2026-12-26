@@ -118,6 +118,9 @@ export class SurfaceLayer {
       faint.depthWrite = false
       faint.needsUpdate = true
     }
+    // A clear wall is drawn behind the liquid that lies on it, or the two would flicker.
+    mat.polygonOffset = mat.transparent
+    mat.polygonOffsetFactor = mat.polygonOffsetUnits = 2
     this.mesh.castShadow = mode !== 'outline' && (this.settings?.opacity ?? 1) > 0.5
     this.applyClipping()
   }

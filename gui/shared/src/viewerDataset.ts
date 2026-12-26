@@ -126,15 +126,20 @@ export interface ViewerDataset {
   times: TimeStepInfo[]
   /** Extra facts for the overlay (solver, model, case name...). */
   meta: Record<string, string | number | boolean>
-  /** Human-readable warnings collected while reading (e.g. proxy geometry, skipped files). */
-  warnings: string[]
+  /** Notes for the person at the screen collected while reading (e.g. proxy geometry, skipped files). */
+  warnings: ViewerNote[]
+}
+
+/** A note the server writes for the screen, in both its languages. */
+export interface ViewerNote {
+  ko: string
+  en: string
 }
 
 /**
  * The cell of a polyMesh that holds a point (docs/17 STU-13). `cell` null: no cell does (outside
- * the mesh, or in a hole). `method` 'contains': a convex cell with planar faces, tested exactly by
- * its faces' half-spaces. 'nearest-centre': only warped or non-convex cells' boxes hold the point,
- * and the one with the nearest centre answers, labelled so.
+ * the mesh, or in a hole). `method` 'contains': the point lies in the cell. 'nearest-centre': it lies in
+ * no cell, but in the box of a warped or non-convex one, and the nearest centre answers, labelled so.
  */
 export interface PointLocateInfo {
   point: [number, number, number]
@@ -197,7 +202,7 @@ export interface IsoSurfaceInfo {
   cells: BlobRef
   /** Triangles of each value, in the order of `values`. */
   valueCounts: number[]
-  /** Total area (f64). */
+  /** Total area (f64) of the iso-surface; a liquid (`alpha.*`) also has triangles on the mesh's sides that close it, not counted here. */
   area: number
   /** Mesh points whose least-squares stencil never had full rank (their value is a weighted mean). */
   fallbackPoints: number

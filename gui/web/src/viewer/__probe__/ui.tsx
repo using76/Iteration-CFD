@@ -8,7 +8,7 @@ const root = createRoot(document.getElementById('root')!)
 root.render(
   <Viewer3D
     locale={new URLSearchParams(location.search).get('locale') === 'en' ? 'en' : 'ko'}
-    overlay={{ caseName: 'channel', solver: 'k-epsilon', model: 'RAS', iter: 2340, targetIter: 4000, residual: { field: 'U', value: 1.2e-4 } }}
+    runs={{}}
   />,
 )
 document.title = 'PROBE_RUNNING'

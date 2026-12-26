@@ -7,8 +7,8 @@
 // never reaches the window.
 //
 // A case's `patches[]` is an ORDERED rule list, first match wins, and the
-// solver matches `match` as an unanchored regex (rust/src/io/case_json.rs
-// resolve_patch_rule). A patch whose rule is its own (`match` is its name)
+// solver matches `match` against the whole patch name (rust/src/io/regex.rs
+// is_match). A patch whose rule is its own (`match` is its name)
 // has that rule edited key by key; any other patch gets a rule of its own,
 // inserted just before the rule that governs it today and copied from it, so
 // no other patch changes the rule it resolves to.
@@ -20,12 +20,13 @@
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { describeBcType, IMPLEMENTED_BC_TYPES, isJsonCase, PATCH_FIELDS, PATCH_PRESET_IDS, UiCommandSchema, type BoundaryCondition, type BoundaryConditionType, type BoundaryPatchRow, type BoundaryTable, type PatchBc, type PatchField, type PatchPresetId, type UiCommand } from '@cfd/shared'
+import { describeBcType, getModel, IMPLEMENTED_BC_TYPES, isJsonCase, PATCH_FIELDS, PATCH_PRESET_IDS, UiCommandSchema, type BoundaryCondition, type BoundaryConditionType, type BoundaryPatchRow, type BoundaryTable, type PatchBc, type PatchField, type PatchPresetId, type UiCommand } from '@cfd/shared'
 import { parseJsonc } from '../formats/casejsonc.js'
 import { parseBoundaryText } from '../formats/polymesh.js'
 import { caseEdit, isToolResult, previewCaseEdit, type CaseEdit, type CaseEditInput } from './case.js'
-import { fail, okResult, type ToolContext, type ToolResult } from './context.js'
+import { errorMessage, fail, okResult, type ToolContext, type ToolResult } from './context.js'
 import { resolveTool } from './paths.js'
+import { polymeshPathOf, readCaseBoundary, ruleMatches } from './polymeshCase.js'
 import { refuseCaseEdit } from './writeGuards.js'
 
 type SetPatchCmd = Extract<UiCommand, { type: 'set_patch' }>
@@ -35,7 +36,7 @@ const BOX_FACES = ['xmin', 'xmax', 'ymin', 'ymax', 'zmin', 'zmax'] as const
 type BoxFace = (typeof BOX_FACES)[number]
 const AXIS_OF: Record<BoxFace, 0 | 1 | 2> = { xmin: 0, xmax: 0, ymin: 1, ymax: 1, zmin: 2, zmax: 2 }
 /** The keys of one patches[] rule after `match`, in the order a new rule writes them. */
-const RULE_KEYS = ['kind', 'U', 'p', 'T', 'k', 'epsilon', 'omega', 'nut', 'turbulence', 'treatment', 'Ks', 'Cs'] as const
+export const RULE_KEYS = ['kind', ...PATCH_FIELDS, 'turbulence', 'treatment', 'Ks', 'Cs', 'freestream'] as const
 /** Kinds that decide every field themselves and may carry no per-field condition (SPEC-LIT §34.1, 119.3). */
 const CONSTRAINT_KINDS: ReadonlySet<string> = new Set(['empty', 'symmetry', 'wedge'])
 
@@ -66,8 +67,9 @@ const TURB_BC: Record<string, string[]> = {
   nutUWallFunction: ['value'],
   nutLowReWallFunction: ['value'],
   kLowReWallFunction: ['value'],
+  wernerWengleWallFunction: ['value'],
 }
-const BC_TABLE: Record<PatchField, Record<string, string[]>> = { U: VECTOR_BC, p: SCALAR_BC, T: SCALAR_BC, k: TURB_BC, epsilon: TURB_BC, omega: TURB_BC, nut: TURB_BC }
+const BC_TABLE: Record<PatchField, Record<string, string[]>> = { U: VECTOR_BC, p: SCALAR_BC, T: SCALAR_BC, k: TURB_BC, epsilon: TURB_BC, omega: TURB_BC, nut: TURB_BC, nuTilda: TURB_BC, gamma: TURB_BC, ReThetat: TURB_BC, alpha: SCALAR_BC }
 
 const NO_SLIP = { type: 'fixedValue', value: [0, 0, 0] }
 
@@ -95,16 +97,6 @@ function sameJson(a: unknown, b: unknown): boolean {
 
 function escapeRegex(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-}
-
-/** The solver's test: an unanchored regex match; a pattern JS refuses matches nothing here. */
-function ruleMatches(rule: unknown, name: string): boolean {
-  if (!isObj(rule) || typeof rule.match !== 'string') return false
-  try {
-    return new RegExp(rule.match).test(name)
-  } catch {
-    return false
-  }
 }
 
 /** The set_patch command stands in for case_edit; null for every other command. */
@@ -211,11 +203,11 @@ function refusal(code: string, message: string, extra: Json = {}): { refusal: To
   return { refusal: { ...r, data: { ...(r.data as Json), ...extra } } }
 }
 
-/** Why the Boundary editor cannot open this case (SPEC-LIT §158.10): its patches are
- *  the polyMesh's at mesh.path, which a .jsonc alone does not carry. Null otherwise. Pure. */
-export function polymeshRefusal(json: unknown, relPath: string): string | null {
+/** Why set_patch cannot edit this case (SPEC-LIT §158.10): its patches are the polyMesh's
+ *  at mesh.path, which a .jsonc alone does not carry. Null otherwise. Pure. */
+function polymeshRefusal(json: unknown, relPath: string): string | null {
   if (!(isObj(json) && isObj(json.mesh) && json.mesh.kind === 'polymesh')) return null
-  return `${relPath} is a polymesh case (mesh.kind "polymesh"): its patches are the polyMesh's at mesh.path, which the Boundary editor does not read; edit its patches[] rules with case_edit`
+  return `${relPath} is a polymesh case (mesh.kind "polymesh"): its patches are the polyMesh's at mesh.path, which the Boundary editor lists read-only; edit its patches[] rules with case_edit`
 }
 
 export interface SetPatchPlan {
@@ -225,6 +217,19 @@ export interface SetPatchPlan {
   inserted: boolean
   /** The `match` of an earlier rule that still wins for this patch, when the own rule is shadowed. */
   shadowedBy: string | null
+}
+
+/** The fields this case has a boundary condition for: U and p always, T, alpha and the turbulence
+ *  model's own by what the case states, and whatever its rules name already. */
+function solvedFields(json: Json): Set<string> {
+  const initial: Json = isObj(json.initial) ? json.initial : {}
+  const out = new Set<string>(['U', 'p'])
+  for (const f of PATCH_FIELDS) if (initial[f] != null) out.add(f)
+  if (isObj(json.vof)) out.add('alpha')
+  const model = isObj(json.turbulence) && typeof json.turbulence.model === 'string' ? getModel(json.turbulence.model) : undefined
+  if (model) for (const f of [...model.equations, 'nut']) if ((PATCH_FIELDS as readonly string[]).includes(f)) out.add(f)
+  for (const r of Array.isArray(json.patches) ? json.patches : []) if (isObj(r)) for (const f of PATCH_FIELDS) if (r[f] != null) out.add(f)
+  return out
 }
 
 /** The case_edit a set_patch stands for on this case text, or the refusal that names what is wrong. Pure. */
@@ -244,11 +249,20 @@ export function planSetPatch(cmd: SetPatchCmd, text: string, relPath: string): S
   }
 
   const hasCondition = cmd.value != null || cmd.bc != null
+  const several = Object.entries(cmd.fields ?? {}) as Array<[PatchField, { value?: number | number[] | null; bc?: PatchBc | null } | null | undefined]>
   if (cmd.reset === true) {
-    if (cmd.kind != null || cmd.field != null || hasCondition) return refusal('INVALID', 'set_patch reset takes no kind, field, value or bc')
+    if (cmd.kind != null || cmd.field != null || hasCondition || several.length) return refusal('INVALID', 'set_patch reset takes no kind, field, value, bc or fields')
+  } else if (several.length) {
+    if (cmd.field != null || hasCondition) return refusal('PATCH_FIELD', `give field (with value or bc) or fields, not both: put ${cmd.field ?? 'the condition'} into fields`)
+    const solved = solvedFields(json)
+    for (const [f, c] of several) {
+      if (!solved.has(f)) return refusal('PATCH_FIELD', `${relPath} does not solve ${f}; its fields are: ${orderFields(solved).join(', ')}`)
+      if (c?.value == null && c?.bc == null) return refusal('PATCH_FIELD', `field ${f} has no value: give value (fixedValue) or bc (the full condition)`)
+      if (c.value != null && c.bc != null) return refusal('PATCH_FIELD', `give ${f} either value (fixedValue) or bc, not both`)
+    }
   } else {
-    if (cmd.kind == null && cmd.field == null && !hasCondition) return refusal('INVALID', 'set_patch needs a kind, a field with value or bc, or reset: true')
-    if (hasCondition && cmd.field == null) return refusal('PATCH_FIELD', 'value and bc write one field\'s condition: name the field (U, p, T, k, epsilon, omega or nut)')
+    if (cmd.kind == null && cmd.field == null && !hasCondition) return refusal('INVALID', 'set_patch needs a kind, a field with value or bc, fields, or reset: true')
+    if (hasCondition && cmd.field == null) return refusal('PATCH_FIELD', `value and bc write one field's condition: name the field (${PATCH_FIELDS.join(', ')})`)
     if (cmd.field != null && !hasCondition) return refusal('PATCH_FIELD', `field ${cmd.field} has no value: give value (fixedValue) or bc (the full condition)`)
     if (cmd.value != null && cmd.bc != null) return refusal('PATCH_FIELD', `give ${cmd.field} either value (fixedValue) or bc, not both`)
   }
@@ -266,30 +280,33 @@ export function planSetPatch(cmd: SetPatchCmd, text: string, relPath: string): S
   }
 
   const baseIdx = own >= 0 ? own : governing
+  const asked: Array<{ field: PatchField; bc: PatchBc }> = several.map(([f, c]) => ({ field: f, bc: c!.bc ?? { type: 'fixedValue', value: c!.value as number | number[] } }))
+  if (cmd.field != null) asked.push({ field: cmd.field, bc: cmd.bc ?? { type: 'fixedValue', value: cmd.value as number | number[] } })
+  const askedNames = asked.map((c) => c.field).join(', ')
   const base = baseIdx >= 0 && rules && isObj(rules[baseIdx]) ? (rules[baseIdx] as Json) : null
   const baseKind = base && typeof base.kind === 'string' ? base.kind : null
   const kind = cmd.kind != null ? PRESET_KIND[cmd.kind] : baseKind
-  if (kind === null) return refusal('PATCH_FIELD', `patch "${name}" has no rule yet, so its ${cmd.field} condition has no type to belong to: give a kind too`)
+  if (kind === null) return refusal('PATCH_FIELD', `patch "${name}" has no rule yet, so its ${askedNames} condition has no type to belong to: give a kind too`)
 
   if (cmd.kind != null) {
     const why = kindRefusal(mesh, name, kind, relPath)
     if (why !== null) return refusal('PATCH_KIND', why)
   }
-  if (CONSTRAINT_KINDS.has(kind) && cmd.field != null) {
-    return refusal('PATCH_FIELD', `a ${kind} patch takes no per-field condition (the constraint decides every field); ${cmd.field} cannot be set on "${name}"`)
+  if (CONSTRAINT_KINDS.has(kind) && asked.length) {
+    return refusal('PATCH_FIELD', `a ${kind} patch takes no per-field condition (the constraint decides every field); ${askedNames} cannot be set on "${name}"`)
   }
 
-  let cond: { field: PatchField; bc: Json } | null = null
-  if (cmd.field != null) {
-    const c = checkCondition(cmd.field, cmd.bc ?? { type: 'fixedValue', value: cmd.value as number | number[] })
+  const conds = new Map<PatchField, Json>()
+  for (const a of asked) {
+    const c = checkCondition(a.field, a.bc)
     if ('error' in c) return refusal('PATCH_FIELD', c.error)
-    cond = { field: cmd.field, bc: c.bc }
+    conds.set(a.field, c.bc)
   }
 
-  // The new rule: the base's fields when the format kind is unchanged, then what the preset fixes, then the named condition.
+  // The new rule: the base's fields when the format kind is unchanged, then what the preset fixes, then the named conditions.
   const t: Json = { kind }
   if (!CONSTRAINT_KINDS.has(kind) && base && baseKind === kind) for (const k of RULE_KEYS.slice(1)) if (base[k] !== undefined) t[k] = base[k]
-  const given = (f: PatchField): Json | null => (cond && cond.field === f ? cond.bc : null)
+  const given = (f: PatchField): Json | null => conds.get(f) ?? null
   const needType = (f: PatchField, type: string, how: string): string | null => {
     const g = given(f)
     if (g) return g.type === type ? null : `${cmd.kind}'s ${f} is ${type}; got ${String(g.type)}`
@@ -316,7 +333,7 @@ export function planSetPatch(cmd: SetPatchCmd, text: string, relPath: string): S
       break
   }
   if (presetError) return refusal('PATCH_FIELD', presetError)
-  if (cond) t[cond.field] = cond.bc
+  for (const [f, bc] of conds) t[f] = bc
 
   const edits: CaseEdit[] = []
   if (own >= 0) {
@@ -331,9 +348,7 @@ export function planSetPatch(cmd: SetPatchCmd, text: string, relPath: string): S
     const shadowedBy = governing >= 0 && governing < own ? String((rules![governing] as Json).match) : null
     return { input: { path: relPath, edits, dryRun: false }, rule: own, inserted: false, shadowedBy }
   }
-  const esc = escapeRegex(name)
-  const bare = names.filter((n) => n !== name).some((n) => new RegExp(esc).test(n)) ? `^${esc}$` : esc
-  const rule: Json = { match: bare }
+  const rule: Json = { match: escapeRegex(name) }
   for (const k of RULE_KEYS) if (t[k] !== undefined) rule[k] = t[k]
   if (!rules) return { input: { path: relPath, edits: [{ pointer: '/patches', op: 'set', valueJson: JSON.stringify([rule]) }], dryRun: false }, rule: 0, inserted: true, shadowedBy: null }
   const at = governing >= 0 ? governing : rules.length
@@ -453,7 +468,7 @@ function orderFields(names: Iterable<string>): string[] {
 }
 
 /** A .jsonc case's Boundary editor table: every patch name, the rule that governs it (first match wins), its kind, preset and conditions, and the presets set_patch accepts for it.
- *  When the case is meshed, `meshed` is its polyMesh boundary: each patch gets its face count, and a mesh patch the case does not name is listed after them with no presets (set_patch would refuse it NO_PATCH). Pure. */
+ *  When the case is meshed, `meshed` is its polyMesh boundary: each patch gets its face count, and a mesh patch the case does not name is listed after them with no presets (set_patch would refuse it NO_PATCH). A polymesh case names none and is not editable. Pure. */
 export function boundaryTable(json: unknown, relPath: string, meshed: { dir: string; patches: Array<{ name: string; nFaces: number }> } | null = null): BoundaryTable {
   const obj: Json = isObj(json) ? json : {}
   const mesh: Json = isObj(obj.mesh) ? obj.mesh : {}
@@ -474,7 +489,7 @@ export function boundaryTable(json: unknown, relPath: string, meshed: { dir: str
   const used = new Set<string>(['U', 'p'])
   if (isObj(obj.initial) && obj.initial.T != null) used.add('T')
   for (const r of patches) for (const f of Object.keys(r.fields)) used.add(f)
-  return { path: relPath, format: 'jsonc', editable: true, meshDir: meshed?.dir ?? null, fields: orderFields(used), patches, conditionTypes: jsoncConditionTypes() }
+  return { path: relPath, format: 'jsonc', editable: mesh.kind !== 'polymesh', meshDir: meshed?.dir ?? null, fields: orderFields(used), patches, conditionTypes: jsoncConditionTypes() }
 }
 
 type FoamEntry = { key: string; quoted: boolean; body: string }
@@ -609,8 +624,15 @@ export async function readBoundaryTable(casePath: string, ctx: ToolContext): Pro
   if (!isJsonCase(rel)) return fail('NOT_A_CASE', `${rel} is neither a .jsonc case nor a case directory`)
   const { json, errors } = parseJsonc(await fsp.readFile(abs, 'utf8'))
   if (errors.length || !isObj(json)) return fail('INVALID', `${rel} does not parse as JSONC (${errors[0]?.message ?? 'not an object'})`)
-  const meshKind = polymeshRefusal(json, rel)
-  if (meshKind !== null) return fail('MESH_KIND', meshKind)
+  // The patches of a polymesh case are those of the mesh it reads.
+  const meshPath = polymeshPathOf(json)
+  if (meshPath !== null) {
+    try {
+      return okResult(boundaryTable(json, rel, await readCaseBoundary(meshPath, rel, ctx.workspaceRoot)))
+    } catch (err) {
+      return fail('NO_MESH', `${rel}, mesh.path: ${errorMessage(err)}`)
+    }
+  }
   // Meshed: the polyMesh the case's mesh is written into (datasets.discover resolves a JSONC case to it).
   let meshed: { dir: string; patches: Array<{ name: string; nFaces: number }> } | null = null
   try {

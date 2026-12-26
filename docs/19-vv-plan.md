@@ -122,7 +122,7 @@ airfoil near-wake. CFL3D·FUN3D의 격자 계열과 격자수렴 값이 공개(�
 | VER-12 | 등엔트로피 와류 이송 | compressible | 2, 소산 |
 | VER-13 | SA, k-ω SST MMS (Eça 2007) | models | 2 (벽 근처 경계 포함) |
 | VER-14 | TMR 2DZP·bump 코드 대 코드 | SA/SST 전체 | CFL3D/FUN3D 격자수렴값 대비 |
-| VER-15 | Zalesak, Rider-Kothe, 감쇠 모세관파, 정지 액적 | vof | 형상오차 차수, 기생류 |
+| VER-15 | Zalesak, Rider-Kothe, 감쇠 모세관파, 정지 액적 | vof | 형상오차 차수, 기생류. 옵션 측정(2026-12-22): 섹션 100 VER-15-VOF10 (T20-VOF-10, 기본 꺼짐) |
 | VER-16 | 변형격자 MMS (GCL 확장) | ale_flow | 2 |
 | VER-17 | VER-01/03/04를 single 빌드로 | f32 | 차수가 꺾이는 h와 오차 바닥 기록 |
 | `VER-18` | 1-D 이성분 확산 erf 해와 이성분 속도 + 혼합평균 이성분 (A3), 잠금 교환 선단 Froude 수 (Benjamin 1968, Shin 외 2004), `ofgpu-lowmach` 끝까지 | lowmach 혼합 경로 (§133.13-§133.16, §133.18) | 차수 2 (dt ∝ h²), Fr ∈ [0.44, 0.52] |

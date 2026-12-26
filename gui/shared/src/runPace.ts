@@ -1,0 +1,136 @@
+// meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
+// No GPL-licensed source was consulted.
+// How far a run is and what it still needs (GUI-14), from its own pace: the server times each step line, and what is left
+// is told from the last stretch and not from the start, for the set-up is long and a step gets smaller when a wave breaks.
+import type { RunInfo } from './protocol'
+import { getBinary } from './registry'
+import type { ParsedLine } from './residuals'
+
+/** The pace of a run at its last step line. The rates are in seconds of the flow, or iterations, for each second of the clock. */
+export interface RunPace {
+  /** The clock at the last step line, ms. */
+  at: number
+  /** The time it had reached, or the steps or iterations it had done: `unit` says which, and only an end in the same is compared with it. */
+  done: number
+  unit: 's' | 'steps'
+  /** Over the last ten seconds, and over the last minute; null for a run that has just begun. */
+  quick: number | null
+  slow: number | null
+  /** The longest wait between two step lines of the last minute, ms. */
+  gap: number
+}
+
+export const PACE = {
+  /** The two stretches, ms, and the step lines each has at least. */
+  quick: 10_000, slow: 60_000, quickLines: 3, slowLines: 6,
+  /** No number before this, ms. */
+  begun: 3_000,
+  /** Two stretches further apart than this: the pace is changing. */
+  jump: 3,
+  /** Without a step line for so many of its longest waits, and this long, ms, a run is said to be at a stand. */
+  waits: 4, stand: 10_000,
+} as const
+
+/** The clock beside the step lines of one run. */
+export class PaceMeter {
+  private s: Array<[at: number, done: number]> = []
+
+  private unit: RunPace['unit'] = 's'
+
+  take(at: number, done: number, unit: RunPace['unit'] = 's'): RunPace {
+    // A program of two halves begins again.
+    if (this.s.length && (done < this.s[this.s.length - 1][1] || unit !== this.unit)) this.s = []
+    this.unit = unit
+    const n = this.s.length
+    // Many lines in a quarter of a second are one.
+    if (n > 1 && at - this.s[n - 2][0] < 250) this.s[n - 1] = [at, done]
+    else this.s.push([at, done])
+    while (this.s.length > PACE.slowLines + 1 && this.s[1][0] <= at - PACE.slow) this.s.shift()
+    const from = this.s[0]
+    const rate = (span: number, lines: number): number => {
+      let i = Math.max(0, this.s.length - 1 - lines)
+      while (i > 0 && this.s[i][0] > at - span) i--
+      return (done - this.s[i][1]) / Math.max(at - this.s[i][0], 1) * 1000
+    }
+    const begun = this.s.length <= PACE.quickLines || at - from[0] < PACE.begun
+    return { at, done, unit, quick: begun ? null : rate(PACE.quick, PACE.quickLines), slow: begun ? null : rate(PACE.slow, PACE.slowLines), gap: this.s.reduce((m, q, i) => (i ? Math.max(m, q[0] - this.s[i - 1][0]) : m), 0) }
+  }
+}
+
+export interface RunProgress {
+  /** 0..1. */
+  share: number
+  /** `begun`: too early to say. `changing`: the pace jumped. `stands`: no step for longer than usual. `ending`: the last step is done, the results are being written. */
+  state: 'told' | 'begun' | 'changing' | 'stands' | 'ending'
+  /** Seconds still to go; null unless `told`. */
+  left: number | null
+  /** A steady run may converge before its limit: `left` is then the most. A number of steps to an end time is walked to its end. */
+  atMost: boolean
+  /** Seconds since its last step; of `stands`. */
+  waited: number
+  done: number
+  end: number
+  unit: RunPace['unit']
+}
+
+type Timed = Pick<RunInfo, 'binary' | 'endTime' | 'targetIter' | 'fixedSteps' | 'pace'>
+
+/**
+ * What a run counts, from its lines: `info` gets the pace, and the limit where the program or its options give one. `deltaT`
+ * is the step it was started with (-deltaT), for a program whose step lines do not say the time (ofgpu-lowmach).
+ * `each`: a program that solves the case several times over (ofgpu-datacentre with a sweep) counts to it every time.
+ */
+export function runClock(deltaT: number | null = null, each: number | null = null) {
+  const meter = new PaceMeter()
+  let [t0, fromZero, last, before] = [0, false, 0, 0]
+  return {
+    /** A line that names the limit, or the time a run goes on from. */
+    said(info: Timed, ev: Extract<ParsedLine, { kind: 'iterating' | 'startsAt' }>): void {
+      if (ev.kind === 'startsAt') return void (t0 = ev.time)
+      info.targetIter ??= ev.total
+      if (ev.fixed) info.fixedSteps = true
+    },
+    step(info: Timed, rec: { iter: number | null; time: number | null }, at: number): void {
+      if (rec.time === null && info.endTime && deltaT && !info.fixedSteps) {
+        info.targetIter = Math.max(1, Math.round((info.endTime - t0) / deltaT))
+        info.fixedSteps = true
+      }
+      // Steps the program has counted out beat a time it prints to two or three places.
+      if (rec.time !== null && info.endTime !== null && !info.fixedSteps) return void (info.pace = meter.take(at, rec.time))
+      if (rec.iter === null) return
+      // ofgpu-lowmach counts from 0, and says a step when it is done.
+      if (rec.iter === 0) fromZero = true
+      if (each && rec.iter < last) before += each
+      last = rec.iter
+      info.pace = meter.take(at, before + rec.iter + (fromZero ? 1 : 0), 'steps')
+    },
+    /** A line of a program that tells its progress itself. */
+    take(info: Timed, done: number, unit: RunPace['unit'], at: number): void {
+      info.pace = meter.take(at, done, unit)
+    },
+  }
+}
+
+/** Null where the end is not known, and for a run that is not running. `now` is the clock, ms. */
+export function runProgress(run: Pick<RunInfo, 'status' | 'binary' | 'endTime' | 'targetIter' | 'fixedSteps' | 'pace'>, now: number): RunProgress | null {
+  if (run.status !== 'running') return null
+  const pace = run.pace ?? null
+  // Before the first step line: nothing of a program that has none.
+  if (!pace && ['none', 'cht'].includes(getBinary(run.binary)?.residualStyle ?? '')) return null
+  const unit = pace?.unit ?? (run.endTime ? 's' : 'steps')
+  const end = unit === 's' ? run.endTime : run.targetIter
+  if (!end || !(end > 0)) return null
+  const done = pace?.done ?? 0
+  const share = Math.min(Math.max(done / end, 0), 1)
+  const waited = pace ? Math.max(0, now - pace.at) : 0
+  const said = (state: RunProgress['state'], left: number | null = null): RunProgress => ({ share, state, left, atMost: unit === 'steps' && !run.fixedSteps, waited: waited / 1000, done, end, unit })
+  if (share >= 1 - 1e-9) return said('ending')
+  if (!pace) return said('begun')
+  if (waited > Math.max(PACE.stand, PACE.waits * pace.gap)) return said('stands')
+  if (pace.quick === null || pace.slow === null) return said('begun')
+  const slower = Math.min(pace.quick, pace.slow)
+  if (!(slower > 0) || Math.max(pace.quick, pace.slow) > PACE.jump * slower) return said('changing')
+  // Between two step lines the time goes on.
+  const left = (end - done) / slower
+  return said('told', Math.max(left - waited / 1000, 0.1 * left))
+}

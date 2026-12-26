@@ -46,11 +46,11 @@ The host is Rust 1.85, the kernels are CUDA C++, double precision by default
 
 **What it is for**: incompressible, low-Mach and compressible flow. RANS/LES/hybrid turbulence,
 buoyant plumes, variable-density low-Mach, two-phase VOF, conjugate heat
-transfer, surface-to-surface radiation, Lagrangian sprays, and ventilation and
+transfer, radiation, finite-rate chemistry, Lagrangian sprays, and ventilation and
 data-centre airflow with fan curves and porous jumps.
 
-**What it is not**: a validated transonic solver: `ofgpu-compressible` is new, and its transonic gates miss (§12). There is no finite-rate
-chemistry. It publishes no multi-GPU scaling numbers. The full list is in
+**What it is not**: a validated transonic solver: `ofgpu-compressible` is new, and its transonic gates miss (§12). Two flame gates miss
+as well. It publishes no multi-GPU scaling numbers. The full list is in
 [§12](#12-what-it-cannot-do).
 
 And one more thing — **the comparison is not yet sufficient, and help with it is
@@ -767,7 +767,7 @@ field**.
 | `ofgpu-lowmach` | **U, p**, T, turbulence | directory / JSONC |
 | `ofgpu-buoyant` | **U, p**, T, buoyancy | directory |
 | `ofgpu-plume` | k, ε, T — **U frozen** (the flux is `phi` from disk, else potential flow); buoyancy enters only through k and ε production | directory |
-| `ofgpu-vof` | **U, p**, α — two-phase free surface, laminar or RAS (kEpsilon, realizableKE, kOmegaSST); with a `0/T` and each phase's `cp` and `kappa`, the mixture energy equation and thermal Marangoni (`dSigmaDT`, `T0`); cavitation (Kunz, Merkle, Schnerr-Sauer) with `phaseChangeModel`, and boiling and condensation (Lee) with the energy equation; PIMPLE outer correctors (nOuterCorrectors) and the backward time scheme (on a falling 1000:1 water disc the outer loop did not converge at Δt 2e-3 s and its contraction improves like Δt²; keep the default 1 unless the step is small, SPEC-LIT 20.11) | directory / JSONC |
+| `ofgpu-vof` | **U, p**, α — two-phase free surface, laminar or RAS (kEpsilon, realizableKE, kOmegaSST); with a `0/T` and each phase's `cp` and `kappa`, the mixture energy equation and thermal Marangoni (`dSigmaDT`, `T0`); cavitation (Kunz, Merkle, Schnerr-Sauer) with `phaseChangeModel`, and boiling and condensation (Lee) with the energy equation, or `InterfaceHeat`, which evaporates what the heat reaching the interface pays for in latent heat (no coefficient to calibrate; optional Tanasawa or Schrage resistance of the interface; the tank history gains the evaporated mass, the heat transfer coefficient and the boil-off rate in % a day; the mesh has to resolve the liquid's thermal layer, which at ship scale is about 1 mm and is not resolved; the liquid and the gas each have a temperature of their own, so a column carried bodily through the mesh evaporates what it does at rest, within 15 % at 0.25 mm cells; on cells wider than the layer the mass is too small, at rest as in motion, and doubles with each finer mesh, so no boil-off rate of a sloshing tank may be quoted from one; the option `layer age` / `vof.phaseChange.layer` takes the layer from a law with an age in place of the cells, and gives the mass of a half space within about 4 % on cells of 5 to 20 mm, at rest and carried bodily, for a layer that starts with the run (up to 6 % off when carried from a layer 5 s old); under a wave too low to break it is within 1.2 % of theory on cells of 2 to 8 mm. A surface that breaks is renewed from the energy the liquid loses (`renewal breaking`, the default), and the end of the run says for how long it broke; on a coarse mesh numerical damping can pass for breaking, so repeat such a run on a finer one. Run gentle waves without a turbulence model: with kOmegaSST they gave 3 to 7 times too much. A steady upwelling, as in filling from below, is seen with `strain resolved` only, SPEC-LIT 20.16, 20.17); PIMPLE outer correctors (nOuterCorrectors) and the backward time scheme (on a falling 1000:1 water disc the outer loop did not converge at Δt 2e-3 s and its contraction improves like Δt²; keep the default 1 unless the step is small, SPEC-LIT 20.11); optional THINC/QQ interface sharpening (`div(phi,alpha) Gauss THINC\|THINCQQ <beta>`, SPEC-LIT 20.13); optional tank motion (`constant/tankMotionDict` / `vof.motion`, six degrees of freedom from harmonics or a table, solved in the tank-fixed frame, so the mesh does not move) and its history `tankHistory.csv` (SPEC-LIT 20.14); optional `interfaceGravity sharp` / `vof.interfaceGravity`, which takes g·x of gravity's face force on the interface (off by default, SPEC-LIT 20.15): it cuts the false currents of a surface at rest or under steady acceleration oblique to the mesh (1.57 to 0.018 m/s at the slope 0.2) and does not feed a free wave. In return the error of a forced slosh grows from 1.8 % to 3.1 % of its peak and a free wave loses 17.5 % of its energy in five periods. On a surface smeared over one cell or more it is worse than the default | directory / JSONC |
 | `ofgpu-cht` | multi-region conduction + conjugate natural convection + thermal stress | JSONC |
 | `ofgpu-datacentre` | data-centre room (fans, tiles, humidity, metrics) | JSONC |
 | `ofgpu-compressible` | **U, p, T** — compressible, all speeds (SPEC-LIT §122-§127) | directory / JSONC |
@@ -788,6 +788,7 @@ The code decides which binary a model name means. `driver_for` in
 | Model | Driver |
 |---|---|
 | `kEpsilon`, `RealizableKE`, `RNGkEpsilon` | `ofgpu-k-epsilon` |
+| `buoyantKEpsilon` | `ofgpu-buoyant`, `ofgpu-lowmach` or `ofgpu-plume` (with gravity only) |
 | `LaunderSharmaKE` | `ofgpu-buoyant` or `ofgpu-lowmach` |
 | `kOmega` | `ofgpu-k-omega` |
 | `kOmega2006` | `ofgpu-lowmach` or `ofgpu-buoyant` (gravity 0) |
@@ -807,6 +808,11 @@ distance (SPEC-LIT §6.6). `KOmegaSst::new` takes it as a required argument,
 `build_coupled` computes it before constructing the model, and
 `ofgpu-k-omega` never computes one — so SST is reachable only through
 `ofgpu-buoyant` and `ofgpu-lowmach`.
+
+`buoyantKEpsilon` (SPEC-LIT §165) is `kEpsilon` with the buoyancy production of
+SPEC-LIT §17, bit for bit what `kEpsilon` runs in these three drivers when the
+case has gravity. Write it when the case must have that term: it is refused by
+name without gravity and in every other driver, `ofgpu-k-epsilon` included.
 
 `kOmegaSSTSAS` (SPEC-LIT §164) is SST with Menter & Egorov's (2010)
 scale-adaptive source in the omega equation. It needs the wall distance as SST
@@ -925,6 +931,110 @@ error: solution diverged (NaN/Inf)
 Normal on a cut-cell mesh — cut cells make large non-orthogonality. If
 convergence suffers, raise the non-orthogonal corrector count in `fvSolution`.
 
+### Analysing with the fast solver, verifying with the accurate one
+
+For a box-shaped tank in motion, scan the conditions with `ofgpu-ultrafast` (`ultrafast-mode/`) and check the ones you pick with `ofgpu-vof`. Both read the same case file.
+
+Run many conditions of a voyage in one go. `ofgpu-ultrafast map case.jsonc -over fill=0.2:0.9:0.1 -over roll.period=6:14:1 -over roll.amplitude=2,4,8` solves every combination of fill, roll period and roll amplitude on one card. Add `-check` first: it says how many there are, which cannot be run and the natural period of the liquid at each fill, and needs no card. `map.csv` has a row for each with the evaporated mass, pressure and forces; `map.md` has the worst conditions and tables of two values at a time. Do not use the evaporation of a row whose `trust` is `no`: the surface broke or the run was too short, and `warnings` says which. If you stop it, the finished rows stay, and the same command goes on with the others. Check chosen rows with `-verify 3 -with <ofgpu-vof>`. The boil-off a day stretches a short motion to a day; it is not that of a voyage. At 30,000 to 50,000 cells about 6,000 conditions of 10 s are solved in an hour (RTX 5070 Ti), far fewer for round tanks or on a busy card. `ultrafast-mode/README.md` explains the options and columns (in Korean). In the studio, the "Many conditions" tab of the tank screen takes ranges of the fill and of the period and size of the ship's motion. It says how many runs and how long before the start, goes on when the page is closed, and after a stop "Go on" computes only what is left. A hatched cell with * is not to be trusted as it stands: press it to read why. An empty cell has no value, which is not zero, and nothing is to be read between two cells. Press a cell and "Open this condition as a tank" to get it as a case file of its own. Where the run is too short for some conditions to be trusted, the page says how many and what end time would do, before the start. The details of a condition give a box tank's own period fore and aft and side to side: compare the one of the way the ship shakes.
+
+To move the tank by a real sea instead of a regular roll, give `vof.motion.spectrum` the significant height `Hs`, the peak period `Tp`, the direction `heading` (180 is a sea from ahead) and `rao`, a file with the response of your ship. The tank then moves as that ship does in that sea; without the file the case is refused. A positive phase in the file leads the wave's crest; many programs write the opposite, so check yours. `-check` prints the significant roll and pitch and the largest acceleration at the middle of the tank, which shows whether the ship is sane. The largest values of a run shorter than 100 `Tp` are not those of the sea. In `map`, seeds as an axis (`-over vof.motion.spectrum.seed=1:5:1`) give mean and standard deviation in `map.md`. In the studio choose "A sea" as the motion of the ship and pick the ship's response file from the workspace. The roll, the pitch and the largest acceleration stand there before the start: look at them to see that the ship makes sense. The example numbers in the manual and on the page are made up and are no real ship's. "Fast" alone solves a sea; "Check" hands the same motion to the accurate solver. Vary the seed under "Many conditions" to get the mean and the spread in a table. If the file is on your own computer, press "Add a file from this computer". A file that cannot be read is refused with the reason, and a different file of the same name is not overwritten.
+
+A new tank in the studio can begin from a liquid nitrogen laboratory cylinder, a ship's liquid hydrogen tank (1,250 m³) or a ship's liquid carbon dioxide tank (3,750 m³). Beside each number stands a link to its source or "our choice". None of them is that ship or that test: do not take the results for theirs, nor for a ship's daily boil-off rate. The assistant takes "start from a hydrogen ship's tank" too. An evaporated amount below zero is gas that turned back into liquid at the cold surface.
+
+The liquid of the two ship examples starts 0.3 to 0.5 K above boiling, so it evaporates. "Compute the still tank too" on the results page runs the same tank without its motion and says how many times as much the moving one evaporated. With the gentle motion of the examples it is 1.01 times, about the same. Rolled at the tank's own period the surface breaks and it is about 60 times. The ratio of a tank whose surface broke is good to a factor of two at best. In "Many conditions", start the size of the motion at 0 to see the ratio as a map. The expected time is a range from a free to a full graphics card; a surface that breaks takes up to five times as long.
+
+To see what the tank evaporates at its own period, press "Set to the liquid's own period" on a motion. Only that motion's period changes, to the one at which the liquid sloshes by itself, and "Undo" takes it back in one step. A run shorter than five such periods is pointed out, with a button that makes it long enough. "From gentle to its own period" under many conditions fills in 12 conditions; nothing is computed until you press "Run them all". The other motions are held at size 0. For the roll of the hydrogen ship's tank (100 x 40 x 40 cells, 60 s) it gave about 46 times the still tank at 2.5 degrees and about 59 times at 5 degrees, both at the own period of 3.27 s, and 1.01 times at 5 degrees with a period of 5.2 s. All the large ratios are of a surface that breaks: right within about a factor of two at best, and possibly more than ten times too low where it breaks weakly.
+
+The studio shows how many per cent of a run is done and how long is left, on the tank page, the measuring page, the list of runs and the assistant's run card. The time left is measured from the run's own recent pace. A run that has just begun, or whose pace is changing a lot, says so instead of a number. A steady run that may converge earlier says "at most". `ofgpu-cht` shows the time gone alone. "Measured on this computer" beside a tank's expected time means that it comes from earlier runs of the same kind of tank here; the first run of a kind uses a table, which can be several times off on a busy card. When a run in a sea is too short, a button beside the warning sets a long enough time (100 peak periods). A cell picked in the 3-D view can be used as a measuring point on any mesh read from its files, not only on a regular grid.
+
+A liquefied gas can be given by its name and pressure instead of its properties: `"vof": { "fluid": "nitrogen", "pressure": 101325, "phaseChange": { "model": "InterfaceHeat" } }`. The names are `nitrogen`, `parahydrogen`, `normalHydrogen`, `carbonDioxide`, `methane` and `oxygen`; the pressure is absolute, in Pa. A number the case states goes before the table's, and the start of the run prints where each one comes from. The range is the triple point to 0.9 of the critical temperature. For now `ofgpu-ultrafast` alone reads the name; `verify` writes the numbers out for `ofgpu-vof`. Example: `ultrafast-mode/cases/nitrogenTank.jsonc`; sources and errors: `ultrafast-mode/THEORY.md`, section 13.
+
+`ofgpu-ultrafast fluid nitrogen 101325` prints the numbers alone. In the studio's tank form you choose the fluid and its absolute pressure (bar) and see the boiling point, latent heat and densities at once; the case gets the numbers, so both programs read it. For a tank that you compare in both programs, put the level of the liquid on a cell face; the form names the nearest one.
+
+For a closed tank whose pressure rises and falls, add `"gasSpace": {}` to `vof`. Evaporation raises the pressure and the saturation temperature with it; over a colder liquid the vapour condenses and the pressure falls. Every side must be a wall, and `phaseChange` is needed. `tankHistory.csv` gains the pressure `p0`, saturation `TSat`, the gas's mass `gasMass` and others. `ofgpu-vof` holds the pressure constant, so `verify` compares such a case with `-fine` only. A vent is `"gasSpace": { "vent": { "setPressure": 105000 } }`: gas is let out so that the pressure (Pa, absolute) does not pass that value, and the end of the run prints the vented mass as a share of the starting liquid a day. That figure stretches a short run to a day and holds for that motion and that age of the layer alone, so do not quote it as a ship's BOR. `"buoyancy": true` in `vof` lets warm liquid and gas rise; in a large tank it gives the direction of the flow, not the right amount of heat through a wall. In the studio, choose "Closed" for the gas pressure in the tank form and set the vent (bar) and buoyancy there; the results give the vented mass stretched to a day together with the length of the run and what it holds for. Example: `ultrafast-mode/cases/sealedNitrogenTank.jsonc`.
+
+Heat from outside comes with `"type": "externalConvection", "h": 0.05, "TInf": 300` in a wall's `T` (W/m²K and K). With `"wall": { "rhoCpDelta": 1200 }`, the wall's own heat in J/m²K, a dry wall also warms and gives that heat when a wave wets it. The thermal layer beside a wall is far thinner than a cell, so it is not resolved but taken from the exact solution: on 5 mm cells the heat came within 17 % of a run that resolved the layer on 0.1 mm cells. Boiling at the wall is computed only with `"boiling": "poolBoiling"` in `vof.phaseChange`: nucleate, transition or film boiling by the wall's superheat, from curves in the literature, with the liquid that boiled in `wallBoiled` (kg) of `tankHistory.csv`. That heat can be wrong by a factor of two or three. In a closed tank whose pressure rises, the boiled mass and the pressure depend on the cell size, so compare with `verify -fine` before you use them. In the studio, set "Boiling at the walls" below the wall to "Computed". A change that makes the wall hot enough switches it on by itself, and the page says so; behind good insulation it stays off. The results show the mass that boiled at the walls and its share of what evaporated. A wall held at a temperature gives too little heat after some tens of seconds, for there is no natural convection in its layer. `ofgpu-vof` has no such walls, so `verify` compares them with `-fine` only. In the studio, choose "Heat from outside" for the tank wall and give the temperature outside and the heat transfer coefficient: the conductivity of the insulation over its thickness, which the form works out from the two. The results give the heat from the walls, their mean temperature, and how much of that heat came from outside and how much the walls gave up themselves. The form says when a wall hot enough to boil with boiling left out, or a long run, makes the heat too small. Example: `ultrafast-mode/cases/warmHydrogenTank.jsonc`.
+
+Add `"loads": {}` to `vof` and every step's force (N) and moment (N m) on the tank go to `tankLoads.csv`, for the whole tank, each wall and each plate. For the pressure at points of the walls, write `"pressurePoints": [ { "name": "sensor1", "position": [0, 0.09, 0.2] } ]` and read `tankPressures.csv`. All of them are by gauge pressure, with the gas's own left out. `forceBalance`, printed at the end, checks the force summed over the walls against the change of the liquid's momentum; below 0.01 is normal. The peak pressure where a wave hits a wall grows as the cells shrink, so do not quote it as a design figure. Give every plate a hole of a cell or more: the program refuses a tank that plates part into closed rooms. In the studio, switch on "Force on the tank" (it is on for a new tank): the results give the largest force and moment, when they came, and a curve for each wall. Choose a pressure point by its wall and height; it must lie within a cell of a wall. If the forces fail to add up by more than 1 %, do not use them. If the largest value was over within a tenth of the shortest period of the sway, or the surface broke then, the page says in red that a wave hit; look then at the mean of the highest 10 % of the peaks and at pressure × time beside it. Only the fast solver gives forces: "Accurate" runs a copy without these keys and puts its results in `<name>_jsonc/accurate/case_jsonc/`.
+
+Where the surface breaks, the evaporation depends strongly on the size of the cells. It is good to a factor of two at best and may be ten times too low where the surface breaks weakly: do not use the figure before you have run it again on cells half as large. Take care just short of breaking too: there are motions whose surface stays whole on large cells and breaks on small ones, and the evaporation is then three to six times as much. A run that came near to breaking says so at its end, and in a map it has `nearBreaking` among its `warnings`. How near is in `breakingRatio`; above 1 the surface broke. Most runs told so hold on finer cells too; where the condition matters, solve it again with cells of half the size. Run tanks at raised pressure and round tanks again that were solved with an `ofgpu-ultrafast` from before 2026-12-26: a gentle motion was taken for a breaking one, or traces of gas on the wall were counted as surface, and the evaporation was 4 % to twice too much. A gentle motion in a round tank now gives the same within 1 % on every mesh. The slower solver (`ofgpu-vof`) judges in the same way since 2026-12-26. Before, it took gentle rolls of carbon dioxide at 15 bar to break and gave up to nearly four times the evaporation: run those again. Older checkpoints written with `renewal breaking` cannot be resumed.
+
+```
+cd ultrafast-mode
+cargo build --release
+target/release/ofgpu-ultrafast ../cases/sloshingTank.jsonc                                       # 1. analyse
+target/release/ofgpu-ultrafast verify ../cases/sloshingTank.jsonc -fine -lang en                 # 2. mesh check
+target/release/ofgpu-ultrafast verify ../cases/sloshingTank.jsonc -with <ofgpu-vof> -lang en     # 3. verify
+```
+
+Step 3 shows the fast result first, tells how long `ofgpu-vof` will take, and writes `verify.md` and `verify.csv`: for each quantity, "agrees within x %" or "parts from t = ... on". Ctrl-C stops `ofgpu-vof` and reports what was compared until then. Step 2 is not a verification: it shows only how far the answer depends on the cells.
+
+**Speed** (RTX 5070 Ti, time spent solving; `ofgpu-vof` works in double precision with other schemes and steps)
+
+| problem | cells | fast solver | `ofgpu-vof` |
+|---|---|---|---|
+| collapsing water column, 0.3 s | 400,000 | 0.12 s | 119 s |
+| `sloshingTank`, 3 s | 2,000 | 0.11 s | 41 s |
+| 1.2 m tank of liquid nitrogen, no evaporation, 8 s | 6,000 | 0.23 s | 128 s |
+
+The last two were timed while another program used the card. All `ofgpu-vof` rows are with its usual settings (DIC).
+
+**Making `ofgpu-vof` faster.** For a box tank with no hole, obstacle or plate, give `p_rgh` in the case's `numerics.solvers` `"solver": "PCG", "preconditioner": "cartesianMG"`. On 400,000 cells the card then spends 2.3 ms a step on the pressure instead of 81, and the answer is the same within the tolerance you state. A whole step was 2 to 5 times faster on 400,000 cells and about 3 times on 3.2 million, on a card shared with other work. Cells near cubes are the fastest. Tanks with a hole, round tanks and cyclic pairs are refused with the reason; use `GAMG` or `DIC` there. If the pressure stops short of its tolerance, the run says so once. Since 2026-12-26 a step also waits for the card far less often (400,000 cells, double: 5 copies instead of 53 copies and 57 waits). There is nothing to set and the results are the same to the byte. Small tanks became 1.2 to 1.4 times faster; at 400,000 cells the difference is small. A new box tank made in the studio has this setting. An older file shows the button "Make it faster", which changes one word of the file. Of the two times told for "Accurate", the first is for a card that does nothing else and the second for one of which other programs use 80 %; both are estimates, and a busier card takes longer.
+
+**Accuracy: motion**
+
+| compared | result |
+|---|---|
+| `sloshingTank`, 3 s, path of the centroid, with `ofgpu-vof` | within 0.53 % |
+| the 1.2 m nitrogen tank (4 degrees of roll, 30 mm of sway) until it spills at 2.1 s | within 0.85 % |
+| the same tank closed, 8 s | parts at 3.4 s, up to 23 %; the fast solver on finer cells parts from itself at 3.8 s |
+
+Once a surface breaks the motion is chaotic, and neither solver repeats the value of a moment.
+
+**Accuracy: evaporation**
+
+| compared | bar | result |
+|---|---|---|
+| surface at rest, cells of 5 to 50 mm, with theory | 2 % | 0.10 % |
+| waves of 5 and 20 mm that do not break, 20 periods, 25 to 100 cells, with the exact solution (W3) | 5 % | at most 2.5 % too little |
+| nitrogen tank whose surface breaks, mass over that at rest, 24, 48, 96, 144 cells (K1) | neighbours 25 %, all 40 % | 18.9, 20.2, 22.0, 23.7; neighbours 9 %, all 25 % |
+| liquid hydrogen in chaotic motion; measured k 2.1e-3 and 3.5e-3 m/s (X1) | 1.5e-3 to 5e-3 | 3.1, 3.7, 3.2e-3 |
+| liquid oxygen shaken by 3 mm; measured k 1.4e-3 m/s (X2) | 0.7e-3 to 2.8e-3 | 1.0, 1.1, 1.2e-4, **MISSED** |
+| liquid nitrogen, waves that do not break; measured k 0.8e-4 to 1.7e-4 m/s (X3) | at most 3.4e-4 | 0.8, 0.8, 0.8e-4 |
+| heat the layer lacks over heat conducted, largest on the way (X1, X2, K1 with `"none"`) | 1.10 | 1.11 to 1.17, **MISSED**; met at the end |
+
+X2 is missed because a surface that breaks weakly is taken not to break: there the mass can be more than ten times too low. The experiments X1 to X3 condensed vapour in spheres and cylinders; the runs are boxes. k is the speed at which heat passes the surface.
+
+**Against published experiments as they were** (the tank's shape, its filling and the motion are those of the experiment)
+
+| compared | bar | result |
+|---|---|---|
+| shut tank of liquid hydrogen (NASA, 1.76 m³), share of the pressing up that is lost again, nine tests | seven or more within 20 points | seven |
+| the same tank shaken hard, 38 mm: lowest pressure (measured 18.0 psia) | within 2 psi | 16.2 |
+| the same tank shaken gently, 13 mm: pressure after 250 s (measured 29.95 psia) | within 1.5 psi | 33.9, **MISSED** |
+| water in a lying cylinder, sideways force, twelve cases | 10 % (0.8, 1.6 Hz), 20 % (1.2, 2.4 Hz) | ten met; two at +16 and +17 %, **MISSED** |
+
+In a shut tank that is shaken gently the pressure falls far too little: **do not use the pressure of such a run as a prediction.** Shaken hard it mostly falls 8 to 15 points too far. The report on the cylinder does not say how slowly the sway grew, so 4 s was chosen by the measured force of the first six periods, which is not judged; with the two periods chosen at first, seven of twelve were met. The cases and the measured curves are in `ultrafast-mode/experiments/`.
+
+**When the evaporated mass is not judged**
+
+- The surface broke. It is not judged if either solver lacks the law of a breaking surface (`renewal`): the case has no `"layer": "age"`, or `ofgpu-vof` runs with a turbulence model. If both have it, the mass is judged at the end alone, by a bar of 25 %. For a motion that breaks hard the two were 11 % apart; for one that hardly breaks they saw the breaking begin at different times and were 52 % apart. Agreement is one law worked out twice, not a measured rate. The motion is always judged.
+- `ofgpu-vof` finds the surface's thermal layer by its cells alone and fewer than four fit in it. In liquid nitrogen the layer is about 0.5 mm after 1 s. On cells of a tank's size `ofgpu-vof`'s mass is far off even at rest, so it is no measure of the fast solver.
+
+With four cells or more in the layer `ofgpu-vof`'s mass is right: in a film of nitrogen at rest between insulated walls it gave 1.00 of the exact solution with five cells and 1.01 with eleven.
+
+**State `T` on every wall.** The fast solver takes a wall without it as insulated and `ofgpu-vof` holds it at its starting temperature, so one file is two problems. `verify` tells `ofgpu-vof` that such walls are insulated and names them in the report; a plain `ofgpu-vof` run does not.
+
+**What must not be quoted**
+
+- A boil-off rate (BOR) from the fast solver, the `borPerDay` column included.
+- Agreement of the two solvers as agreement with an experiment. Both leave out turbulence and hold the pressure and the saturation temperature constant, and can be wrong together. The report lists all they share.
+- The table of `-fine` as a verification.
+- Pressures at the moment a wave hits a wall.
+- The value of any one moment after the surface has broken.
+
+Equations and tests: `ultrafast-mode/THEORY.md`, sections 9 and 11.
+
 ---
 
 ## 8. Looking at results
@@ -937,6 +1047,18 @@ convergence suffers, raise the non-orthogonal corrector count in `fvSolution`.
 | `vtu` | VTK unstructured grid |
 | `nvdb` / `vdb` | NanoVDB / OpenVDB volume |
 | `usda` | USD ASCII |
+
+### Values while a run goes: probes, forces on walls, time averages
+
+Add these to the case's `output`. Without them the files are the same as before to the byte.
+
+- `"probes": [{ "name": "wake", "point": [2, 0, 0], "fields": ["U", "p"] }]` writes the values at a point to `probes.csv` every step.
+- `"forces": [{ "name": "body", "patches": ["cylinder"], "about": [0, 0, 0] }]` writes the force (N) and moment (N m) on walls to `forces.csv`, with Cd, Cl and Cm if you give `reference`.
+- `"average": { "from": 5.0, "fields": ["U", "p"], "variance": true }` saves the mean and the variance from 5 s on as `UMean`, `UVar_xx` and so on, in transient runs only. What a turbulence model computes is not in the variance.
+
+`ofgpu-lowmach`, `ofgpu-vof` and `ofgpu-compressible` read the blocks. A directory case takes the same blocks from a file, `-monitor FILE`, and so do `ofgpu-buoyant`, `ofgpu-sa`, `ofgpu-k-epsilon` and `ofgpu-k-omega`. Forces from `ofgpu-buoyant` are per density; `ofgpu-sa`, `ofgpu-k-epsilon` and `ofgpu-k-omega` give friction only. For a moving tank in `ofgpu-vof`, forces and points are in the tank's axes. The `#` lines at the top of a file state the unit, the axes and the pressure used. In the single build the force of a fluid at rest wanders by a few parts in ten thousand, so use the mean of several rows, not one.
+
+In the studio, open a case and press "Measure"; no JSON is needed. Type a point or click a cell in the 3-D view, and choose walls and values from the lists. What a run would refuse is said before it starts. The results show each curve with its mean, least and largest value and, where it swings regularly, its frequency with the number of periods it was counted from; fewer than 5 are said to be few. Give a starting time to leave out the first disturbance. Time averages are in the 3-D view's list of values, for example "Mean velocity". The fast tank program (`ofgpu-ultrafast`) takes none of this: use the loads and pressure points of the tank page.
 
 ### The voxel lattice of a volume file — `output.visualisation.lattice`
 
@@ -1388,13 +1510,9 @@ is enforced by a test rather than by prose (`provenance_audit`).
   card. It links no communication library and publishes no strong-scaling
   numbers.
 - **Compressible flow is new, and several of its gates miss.** `ofgpu-compressible` solves the all-speed pressure-based equations (SPEC-LIT §122-§127). Gates CMP-LM, CMP-COU and CMP-OBL hold (CMP-OBL without meeting its field stop). CMP-SOD's PISO row, CMP-AC, CMP-NOZ, CMP-RING and CMP-RAE miss, and `ofgpu-validate` names each one (§127.6). `cases/sodShockTube.jsonc` and `cases/nozzle` are its two shipped cases.
-- **No finite-rate (Arrhenius) chemistry** — no stiff ODE integrator, no
-  reaction mechanisms.
-- **Radiation is surface-to-surface only.** Grey diffuse exchange across a
-  *transparent* medium; nothing absorbs, emits or scatters inside a volume.
-- **Surface-to-surface radiation and Lagrangian sprays have no case format.**
-  Both are specified and gated as a library API, but no driver binary reads
-  them from a case file.
+- **Finite-rate (Arrhenius) chemistry runs in transient JSONC cases of `ofgpu-lowmach` only, and two flame gates miss.** The `chemistry` block reads a CHEMKIN mechanism and thermo file and integrates with RODAS3 or ROS3; `combustion` takes `laminar`, or `EDC` for turbulent mixing. EDM and PaSR exist in the library only and the driver refuses them by name (SPEC-LIT §132, §134, §137.7). The thermochemistry, equilibrium and stiff-integration gates hold, but the speed of a one-dimensional CH4-air flame (CHR-13) and the reduced Sandia Flame D run (CHR-16) miss. Do not quote a flame speed or a flame's structure as a prediction.
+- **Radiation inside a volume (P1, fvDOM) is in `ofgpu-lowmach` only, with a constant absorption coefficient.** WSGG, which follows the gas's composition, exists in the library only and the driver refuses it. The JSONC `radiation` block or `constant/radiationProperties` turns it on (SPEC-LIT §135-§137.8). Surface-to-surface exchange across a transparent medium (`viewFactor`, `s2s`) is read from a case by `ofgpu-lowmach`, `ofgpu-buoyant` and `ofgpu-cht` (SPEC-LIT §98.7, §137.9). Of the isothermal grey-medium gates, two rows of CHR-SLAB and one of CHR-CUBE miss. A model name that is not recognised is refused, never substituted (SPEC-LIT §13.4).
+- **Lagrangian parcels run in transient JSONC cases of `ofgpu-lowmach` only.** The `parcels` block takes injectors, drag, heating, evaporation and coupling (SPEC-LIT §137.6, §137.10). A dictionary case with `constant/cloudProperties` is refused by every driver.
 - **Species transport runs from a JSONC case in `ofgpu-lowmach` only** —
   reacting with a `chemistry` block (SPEC-LIT §133.11) or non-reacting without
   one (§133.13). A non-reacting case runs transient or steady, restarts from

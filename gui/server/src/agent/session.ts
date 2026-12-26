@@ -5,7 +5,8 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import type { BetaMessageParam } from '@anthropic-ai/sdk/resources/beta/messages/messages'
-import { DEFAULT_SESSION_SETTINGS, type CustomToolSummary, type PendingApproval, type SessionSettings, type SessionState, type SessionSummary, type ToolCallRecord, type UiMessage } from '@cfd/shared'
+import { DEFAULT_SESSION_SETTINGS, UNTITLED_SESSION, type CustomToolSummary, type PendingApproval, type SessionSettings, type SessionState, type SessionSummary, type ToolCallRecord, type UiMessage } from '@cfd/shared'
+import { replaceFile } from '../replaceFile.js'
 import type { GroundingRepair } from './grounding.js'
 import { projectUser } from './ui-projection.js'
 
@@ -28,7 +29,6 @@ export interface SessionRecord {
 }
 
 export const TITLE_MAX = 60
-const UNTITLED = { ko: '새 대화', en: 'New chat' }
 
 let counter = 0
 
@@ -39,14 +39,14 @@ export function newId(prefix: string): string {
 
 export function titleFromText(text: string, locale: SessionSettings['locale'] = 'ko'): string {
   const line = text.replace(/\s+/g, ' ').trim()
-  if (!line) return UNTITLED[locale]
+  if (!line) return UNTITLED_SESSION[locale]
   return line.length > TITLE_MAX ? `${line.slice(0, TITLE_MAX - 1)}…` : line
 }
 
 export function newSessionRecord(model: string, settings: Partial<SessionSettings> = {}): SessionRecord {
   const now = new Date().toISOString()
   const merged = { ...DEFAULT_SESSION_SETTINGS, ...settings }
-  return { id: newId('s'), title: UNTITLED[merged.locale], createdAt: now, updatedAt: now, model, settings: merged, messages: [], ui: [], toolCalls: [], runs: [], allowedTools: [] }
+  return { id: newId('s'), title: UNTITLED_SESSION[merged.locale], createdAt: now, updatedAt: now, model, settings: merged, messages: [], ui: [], toolCalls: [], runs: [], allowedTools: [] }
 }
 
 export function summaryOf(rec: SessionRecord): SessionSummary {
@@ -112,7 +112,7 @@ export function createSessionStore(dir: string, model: string): SessionStore {
         const partial = parsed as Partial<SessionRecord> & Pick<SessionRecord, 'id' | 'messages' | 'ui'>
         const rec: SessionRecord = {
           id: partial.id,
-          title: partial.title ?? UNTITLED.ko,
+          title: partial.title ?? UNTITLED_SESSION.ko,
           createdAt: partial.createdAt ?? new Date().toISOString(),
           updatedAt: partial.updatedAt ?? new Date().toISOString(),
           model: partial.model ?? model,
@@ -137,7 +137,7 @@ export function createSessionStore(dir: string, model: string): SessionStore {
     const file = path.join(dir, `${rec.id}.json`)
     const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`
     await fsp.writeFile(tmp, JSON.stringify(rec), 'utf8')
-    await fsp.rename(tmp, file)
+    await replaceFile(tmp, file)
   }
 
   return {

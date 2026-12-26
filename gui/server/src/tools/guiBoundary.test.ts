@@ -11,7 +11,7 @@ import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import type { BetaMessage, BetaRawMessageStreamEvent } from '@anthropic-ai/sdk/resources/beta/messages/messages'
-import { IMPLEMENTED_BC_TYPES, type SessionSettings, type UiCommand, type UiState } from '@cfd/shared'
+import { IMPLEMENTED_BC_TYPES, PATCH_FIELDS, type BoundaryTable, type SessionSettings, type UiCommand, type UiState } from '@cfd/shared'
 import { findNodeAtLocation, parse, parseTree } from 'jsonc-parser'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { LlmClient } from '../agent/llm.js'
@@ -24,7 +24,7 @@ import { makeDeps, toolResultsOf, until } from '../agent/test-util.js'
 import type { ToolContext } from './context.js'
 import { guiControl } from './gui.js'
 import { REPO_ROOT } from '../runs/test-helpers.js'
-import { boundaryFieldEntries, boundaryTable, casePatchNames, guiBoundaryDelegate, jsoncConditionTypes, planSetPatch, readBoundaryTable, setPatchAt } from './guiBoundary.js'
+import { boundaryFieldEntries, boundaryTable, casePatchNames, guiBoundaryDelegate, jsoncConditionTypes, planSetPatch, readBoundaryTable, RULE_KEYS, setPatchAt } from './guiBoundary.js'
 import { runTool } from './index.js'
 
 type SetPatch = Extract<UiCommand, { type: 'set_patch' }>
@@ -135,6 +135,27 @@ describe('set_patch writes through case_edit', () => {
     expect(now[0]).toEqual({ ...rulesOf(plumeText)[0], U: { type: 'fixedValue', value: [0, 0, 3] } })
   })
 
+  it('several conditions in one edit: a wall becomes an inlet with U and T on one card', async () => {
+    const { rel, abs, c } = await openCopy('w-many')
+    const cmd = setPatch({ patch: 'inlet', kind: 'velocity-inlet', fields: { U: { value: [1, 0, 0] }, T: { value: 300 } } })
+    const card = await guiControl.preview!(cmd, c)
+    expect(card).toContain('300')
+    expect((await runTool('gui_control', cmd, c)).ok).toBe(true)
+    const rule = rulesOf(await fsp.readFile(abs, 'utf8'))[0]
+    expect(rule).toMatchObject({ kind: 'inlet', U: { type: 'fixedValue', value: [1, 0, 0] }, T: { type: 'fixedValue', value: 300 } })
+    const floor = planSetPatch(setPatch({ patch: 'floor', kind: 'velocity-inlet', fields: { U: { value: [0, 0, 1] }, T: { bc: { type: 'fixedValue', value: 290 } } } }), plumeText, rel)
+    expect('input' in floor && floor.input.edits).toHaveLength(1)
+  })
+
+  it('fields refuses a field the case does not solve, and field beside it', async () => {
+    const { abs, c } = await openCopy('w-many-no')
+    const refuse = async (cmd: SetPatch) => (await runTool('gui_control', cmd, c)).error
+    expect(await refuse(setPatch({ patch: 'inlet', fields: { nuTilda: { value: 1e-5 } } }))).toMatchObject({ code: 'PATCH_FIELD', message: expect.stringContaining('does not solve nuTilda') })
+    expect(await refuse(setPatch({ patch: 'inlet', field: 'T', value: 300, fields: { U: { value: [1, 0, 0] } } }))).toMatchObject({ code: 'PATCH_FIELD' })
+    expect(await refuse(setPatch({ patch: 'inlet', fields: { U: {} } }))).toMatchObject({ code: 'PATCH_FIELD', message: expect.stringContaining('U has no value') })
+    expect(await fsp.readFile(abs, 'utf8')).toBe(plumeText)
+  })
+
   it('reset takes the own rule away; a patch with none is NO_RULE', async () => {
     const { abs, c } = await openCopy('t4')
     const r = await runTool('gui_control', setPatch({ patch: 'outlet', reset: true }), c)
@@ -189,7 +210,14 @@ describe('set_patch refusals', () => {
     expect((await runTool('gui_control', setPatch({ patch: 'floor', kind: 'symmetry' }), c)).error?.code).toBe('NO_CASE')
   })
 
-  it('a polymesh case is MESH_KIND for set_patch and for the Boundary table, and is untouched', async () => {
+  it('a rule governs the patches whose whole name its pattern matches, as in rust/src/io/regex.rs', () => {
+    const mesh = { boundaries: { xmin: 'inlet', xmax: 'inletSide', ymin: 'wallA', ymax: 'wallA', zmin: 'wallA', zmax: 'wallA' } }
+    const table = boundaryTable({ mesh, patches: [{ match: 'let', kind: 'open' }, { match: 'inlet', kind: 'inlet' }, { match: 'wall|x', kind: 'open' }, { match: '.*', kind: 'wall' }] }, 'cases/x.jsonc')
+    expect(table.patches.map((p) => [p.name, p.rule])).toEqual([['inlet', 1], ['inletSide', 3], ['wallA', 3]])
+    expect(fs.readFileSync(path.join(REPO_ROOT, 'rust/src/io/regex.rs'), 'utf8')).toContain('&mut |end| end == t.len()')
+  })
+
+  it('a polymesh case is MESH_KIND for set_patch and untouched; the Boundary table lists the patches of its mesh, read-only (T18-GUI-05)', async () => {
     const { c } = await openCopy('pm')
     const json = parse(plumeText, [], { allowTrailingComma: true }) as { mesh: unknown }
     json.mesh = { kind: 'polymesh', path: 'plume.mesh' }
@@ -203,7 +231,15 @@ describe('set_patch refusals', () => {
     expect(r.error?.message).toContain('polymesh')
     expect(r.error?.message).toContain('mesh.path')
     expect(await fsp.readFile(abs, 'utf8')).toBe(text)
-    expect((await readBoundaryTable(rel, c)).error?.code).toBe('MESH_KIND')
+    expect((await readBoundaryTable(rel, c)).error).toMatchObject({ code: 'NO_MESH', message: expect.stringContaining("cannot find a polyMesh under 'cases/plume.mesh'") })
+    const mesh = path.join(ws.root, 'cases', 'plume.mesh', 'constant', 'polyMesh')
+    await fsp.mkdir(mesh, { recursive: true })
+    await fsp.writeFile(path.join(mesh, 'points'), '0()')
+    await fsp.writeFile(path.join(mesh, 'boundary'), '2 ( inlet { type patch; nFaces 6; startFace 40; } hull { type wall; nFaces 90; startFace 46; } )')
+    const table = (await readBoundaryTable(rel, c)).data as BoundaryTable
+    expect(table).toMatchObject({ format: 'jsonc', editable: false, meshDir: 'cases/plume.mesh' })
+    expect(table.patches.map((p) => [p.name, p.nFaces, p.kind, p.match, p.presets])).toEqual([['inlet', 6, 'inlet', 'inlet', []], ['hull', 90, 'wall', '.*', []]])
+    expect(table.patches[0].fields.U).toBeDefined()
   })
 
   it("the refusals answer from gui_control's veto, before any approval card", async () => {
@@ -371,7 +407,7 @@ describe('the Boundary editor table and its set_patch', () => {
     const rows = [['outlet', 840], ['inlet', 16], ['stale', 3]] as const
     const lines = ['FoamFile { version 2.0; format ascii; class polyBoundaryMesh; object boundary; }', String(rows.length), '(', ...rows.map(([n, f], i) => `${n} { type patch; nFaces ${f}; startFace ${i * 1000}; }`), ')']
     await fsp.writeFile(path.join(out, 'boundary'), lines.join('\n'))
-    const meshedCtx: ToolContext = { ...c, datasets: { ...c.datasets, discover: async () => ({ root: 'cases/plume_jsonc', caseJsonc: 'cases/plume.jsonc', hasPolyMesh: true, hasVtu: false, times: [], vtk: [], cellCount: null, regions: [] }) } }
+    const meshedCtx: ToolContext = { ...c, datasets: { ...c.datasets, discover: async () => ({ root: 'cases/plume_jsonc', caseJsonc: 'cases/plume.jsonc', hasPolyMesh: true, hasVtu: false, times: [], leftOut: [], vtk: [], cellCount: null, regions: [] }) } }
     const m = (await readBoundaryTable('cases/plume.jsonc', meshedCtx)).data as { meshDir: string; patches: Array<{ name: string; nFaces: number | null; presets: string[]; rule: number | null }> }
     expect(m.meshDir).toBe('cases/plume_jsonc')
     expect(m.patches.map((r) => [r.name, r.nFaces])).toEqual([['wallXMin', null], ['outlet', 840], ['wallYMin', null], ['wallYMax', null], ['floor', null], ['ceiling', null], ['inlet', 16], ['stale', 3]])
@@ -409,7 +445,7 @@ describe("the Boundary editor's condition types (BC-22)", () => {
   it("a .jsonc case's types and required members are case-1.json's VectorBc / ScalarBc / TurbBc, and the solver implements each", () => {
     const rule = schema.$defs.JsonPatchRule.properties!
     const want: Record<string, Array<{ type: string; entries: string[] }>> = {}
-    for (const f of ['U', 'p', 'T', 'k', 'epsilon', 'omega', 'nut']) {
+    for (const f of PATCH_FIELDS) {
       const ref = rule[f].anyOf!.find((a) => a.$ref)!.$ref!
       const def = schema.$defs[ref.replace('#/$defs/', '')]
       want[f] = def.oneOf!.map((o) => ({ type: o.properties.type.const, entries: (o.required ?? []).filter((r) => r !== 'type') }))
@@ -421,6 +457,14 @@ describe("the Boundary editor's condition types (BC-22)", () => {
     for (const types of Object.values(want)) for (const t of types) expect(IMPLEMENTED_BC_TYPES, t.type).toContain(t.type)
     const table = boundaryTable(parse(plumeText, [], { allowTrailingComma: true }), 'cases/plume.jsonc')
     expect(table.conditionTypes).toEqual(want)
+  })
+
+  it("the fields and the rule keys the studio writes are JsonPatchRule's", () => {
+    const rule = schema.$defs.JsonPatchRule.properties!
+    const refOf = (k: string) => rule[k].anyOf?.find((a) => a.$ref)?.$ref ?? ''
+    expect([...PATCH_FIELDS].sort()).toEqual(Object.keys(rule).filter((k) => /\/(Vector|Scalar|Turb)Bc$/.test(refOf(k))).sort())
+    // A rule copied for a patch of its own keeps every key; one missing here would be dropped in silence.
+    expect([...RULE_KEYS].sort()).toEqual(Object.keys(rule).filter((k) => k !== 'match').sort())
   })
 
   it('fixedProfile writes through on U and T: the rule keeps the exact bc, origin included', async () => {

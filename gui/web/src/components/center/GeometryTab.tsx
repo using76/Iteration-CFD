@@ -11,7 +11,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js'
 import type { GeometryInfo } from '@cfd/shared'
 import { api } from '../../api/rest'
 import { basename, useT } from '../../app/hooks'
-import { displayName, matrixOf, useGeometryStore } from '../../state/geometryStore'
+import { displayName, followGeometry, matrixOf, useGeometryStore } from '../../state/geometryStore'
 
 interface SceneRefs {
   renderer: THREE.WebGLRenderer
@@ -40,6 +40,8 @@ export function GeometryTab({ path, active }: { path: string; active: boolean })
   const t = useT()
   const mountRef = useRef<HTMLDivElement | null>(null)
   const refsRef = useRef<SceneRefs | null>(null)
+  /** The file the camera was last set for. */
+  const fittedRef = useRef<string | null>(null)
   const activeRef = useRef(active)
   activeRef.current = active
   // The studio state this tab edits — part visibility, selection, renames and
@@ -99,25 +101,7 @@ export function GeometryTab({ path, active }: { path: string; active: boolean })
   // Load the geometry whenever the path changes: open/import through the REST
   // api and land the info in the store; the meshes are built by the id effect
   // below and the overlay reads the store.
-  useEffect(() => {
-    let cancelled = false
-    useGeometryStore.getState().begin(path)
-    ;(async () => {
-      try {
-        // geometry/open answers { id, info }; import-step answers the info
-        // itself (with the STEP provenance folded in) — normalise to info.
-        const res = isStep ? await api.geometryImportStep(path) : await api.geometryOpen(path)
-        if (cancelled) return
-        const info = 'info' in res ? res.info : res
-        useGeometryStore.getState().setLoaded(path, { id: info.id, info })
-      } catch (err) {
-        if (!cancelled) useGeometryStore.getState().setError(path, err instanceof Error ? err.message : String(err))
-      }
-    })()
-    return () => {
-      cancelled = true
-    }
-  }, [path, isStep])
+  useEffect(() => followGeometry(path), [path])
 
   // TabHost keeps every tab mounted and merely hidden when inactive, so this
   // runs only when the tab is closed: drop the studio entry with it.
@@ -144,7 +128,8 @@ export function GeometryTab({ path, active }: { path: string; active: boolean })
       for (const h of refs.helpers) refs.scene.remove(h)
       refs.helpers = []
     }
-    const fitCamera = (info: GeometryInfo) => {
+    // A shape read again after its file changed is looked at from where the user stands.
+    const fitCamera = (info: GeometryInfo, first: boolean) => {
       const refs = refsRef.current
       if (!refs) return
       const min = new THREE.Vector3(...info.bounds.min)
@@ -156,9 +141,9 @@ export function GeometryTab({ path, active }: { path: string; active: boolean })
       const dir = new THREE.Vector3(1, -0.8, 0.75).normalize()
       refs.camera.near = radius / 500
       refs.camera.far = radius * 200
-      refs.camera.position.copy(center).add(dir.multiplyScalar(radius * 2.6))
+      if (first) refs.camera.position.copy(center).add(dir.multiplyScalar(radius * 2.6))
       refs.camera.updateProjectionMatrix()
-      refs.controls.target.copy(center)
+      if (first) refs.controls.target.copy(center)
       refs.controls.update()
       const gridSize = Math.max(size.x, size.y, radius) * 3
       // GridHelper is born in the XZ plane; the ground here is the XY plane.
@@ -195,11 +180,13 @@ export function GeometryTab({ path, active }: { path: string; active: boolean })
         // The composed studio matrix is pushed by the sync effect below; three
         // must not overwrite it from the identity position/quaternion/scale.
         mesh.matrixAutoUpdate = false
+        const first = fittedRef.current !== path
+        fittedRef.current = path
         clearScene()
         refs.mesh = mesh
         refs.materials = materials
         refs.scene.add(mesh)
-        fitCamera(info)
+        fitCamera(info, first)
       } catch (err) {
         if (!cancelled) useGeometryStore.getState().setError(path, err instanceof Error ? err.message : String(err))
       }

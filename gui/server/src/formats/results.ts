@@ -2,8 +2,9 @@
 // and named directories, VTK files.
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { jsonCaseOutputDir } from '@cfd/shared'
+import { getBinary, isJsonCase, type RunInfo } from '@cfd/shared'
 import { readFoamFieldHeader } from './foam.js'
+import { accurateOutput } from './tankCopy.js'
 
 export interface TimeDirInfo {
   /** Directory name as on disk ("0", "0.5", "1e-05", "4000", "results"). */
@@ -36,8 +37,8 @@ export interface ResultRoot {
   caseJsoncAbs: string | null
   /** For 'timeDir': the selected time directory name. */
   timeDir: string | null
-  /** VTK files under <root>/VTK (the whole directory listing, sorted by name). */
-  vtk: Array<{ abs: string; kind: 'pvd' | 'vtu' | 'vtp' }>
+  /** VTK files under <root>/VTK, sorted by name; without that directory, the .vti files beside the root's own tables and their .pvd (ofgpu-ultrafast). */
+  vtk: Array<{ abs: string; kind: 'pvd' | 'vtu' | 'vtp' | 'vti' }>
   /** For 'vtu' / 'pvd': the file that was opened explicitly (it alone defines the time series). */
   vtkFile: string | null
   /** The polyMesh directory when this root has one (constant/polyMesh, polyMesh, or the directory itself). */
@@ -137,6 +138,56 @@ export async function listTimeDirs(rootAbs: string): Promise<TimeDirInfo[]> {
   return out
 }
 
+/** The runs that the studio knows and the folder that their paths start from; the server hands them over as it boots. */
+let studioRuns: () => { root: string; runs: readonly RunInfo[] } = () => ({ root: '', runs: [] })
+export function setResultRuns(of: typeof studioRuns): void {
+  studioRuns = of
+}
+
+const stampOf = (s: string) => (s === 'missing' ? 0 : Number(s.split(':')[0]))
+/** When the newest of a folder's field files was written. */
+const writtenAt = (d: TimeDirInfo) => Math.max(...Object.values(d.fieldStamps).map(stampOf))
+/** A file written as a run starts or ends may carry a time this much off, ms. */
+const CLOCK = 2000
+
+/**
+ * The start of the results that lie in a case's output folder now, ms: of the newest run that wrote there, past those that
+ * went on from an earlier one (-restartFrom). A run under way counts before its first folder; one that ended without a
+ * folder does not. Null: no run of the studio is known, or the folder is a case itself, whose `0` is its input.
+ */
+export function resultsSince(dirs: readonly TimeDirInfo[], rootAbs: string, at = studioRuns()): number | null {
+  const here = path.resolve(rootAbs)
+  const mine = at.runs
+    .filter((r) => r.outputRoot !== null && r.casePath !== null && isJsonCase(r.casePath) && r.argv.length > 0 && getBinary(r.binary)?.kind === 'solver' && path.resolve(at.root, r.outputRoot) === here)
+    .map((r) => ({ from: Date.parse(r.beganAt ?? r.startedAt), to: r.endedAt ? Date.parse(r.endedAt) : null, goesOn: r.argv.includes('-restartFrom') }))
+    .sort((a, b) => b.from - a.from)
+  for (const r of mine) {
+    if (r.goesOn) continue
+    if (r.to === null || dirs.some((d) => writtenAt(d) >= r.from - CLOCK && writtenAt(d) <= r.to! + CLOCK)) return r.from - CLOCK
+  }
+  return null
+}
+
+/**
+ * The time folders of the results that lie there now. A run leaves the folders of the one before it on disk (docs/17 C424);
+ * they are named in `leftOut` and not shown as times of this one. In a folder that both wrote, `oldFiles` names the fields that
+ * this run did not (`1.5/U`; C429). `keep` is a folder that was asked for by name.
+ */
+export async function listResultTimes(rootAbs: string, keep: string | null = null): Promise<{ times: TimeDirInfo[]; leftOut: TimeDirInfo[]; oldFiles: string[] }> {
+  const all = await listTimeDirs(rootAbs)
+  const since = resultsSince(all, rootAbs)
+  const old = (d: TimeDirInfo) => since !== null && d.name !== keep && writtenAt(d) < since
+  const oldFiles: string[] = []
+  const times = all.filter((d) => !old(d)).map((d): TimeDirInfo => {
+    const fields = since === null || d.name === keep ? d.fields : d.fields.filter((f) => stampOf(d.fieldStamps[f] ?? 'missing') >= since)
+    if (fields.length === d.fields.length) return d
+    oldFiles.push(...d.fields.filter((f) => !fields.includes(f)).map((f) => `${d.name}/${f}`))
+    const of = <T>(from: Record<string, T>) => Object.fromEntries(fields.map((f) => [f, from[f]])) as Record<string, T>
+    return { ...d, fields, fieldClasses: of(d.fieldClasses), fieldStamps: of(d.fieldStamps) }
+  })
+  return { times, leftOut: all.filter(old), oldFiles }
+}
+
 /** Latest time directory at or before `targetIndex` (into `times`) that carries `field`; 0/ counts. Null when none. */
 export function fieldTimeFallback(times: TimeDirInfo[], field: string, targetIndex: number): TimeDirInfo | null {
   for (let i = Math.min(targetIndex, times.length - 1); i >= 0; i--) if (times[i].fields.includes(field)) return times[i]
@@ -149,7 +200,9 @@ async function listVtk(rootAbs: string): Promise<ResultRoot['vtk']> {
   try {
     entries = await fs.readdir(dir)
   } catch {
-    return []
+    const own = await fs.readdir(rootAbs).catch(() => [])
+    if (!own.some((n) => /\.vti$/i.test(n))) return []
+    return own.filter((n) => /\.(vti|pvd)$/i.test(n)).sort().map((n) => ({ abs: path.join(rootAbs, n), kind: path.extname(n).slice(1).toLowerCase() as 'vti' | 'pvd' }))
   }
   const out: ResultRoot['vtk'] = []
   for (const name of entries.sort()) {
@@ -180,11 +233,11 @@ export function caseRootOfPolyMesh(polyMeshDirAbs: string): string {
   return dir
 }
 
-/** `<dir>/<stem>_jsonc` -> `<dir>/<stem>.jsonc` (or .json) when that file exists. */
+/** `<dir>/<stem>_jsonc` or `<stem>_ultrafast` -> `<dir>/<stem>.jsonc` (or .json) when that file exists. */
 async function siblingCaseJsonc(outputDirAbs: string): Promise<string | null> {
   const base = path.basename(outputDirAbs)
-  if (!base.endsWith('_jsonc')) return null
-  const stem = base.slice(0, -'_jsonc'.length)
+  const stem = /^(.+)_(?:jsonc|ultrafast)$/.exec(base)?.[1]
+  if (!stem) return null
   for (const ext of ['.jsonc', '.json']) {
     const candidate = path.join(path.dirname(outputDirAbs), stem + ext)
     if (await isFile(candidate)) return candidate
@@ -219,16 +272,16 @@ export async function resolveResultRoot(absPath: string): Promise<ResultRoot> {
   if (st.isDirectory()) return classifyDir(absPath)
   const ext = path.extname(absPath).toLowerCase()
   if (ext === '.jsonc' || ext === '.json') {
-    const rootAbs = jsonCaseOutputDir(absPath)
+    const rootAbs = path.normalize(await accurateOutput('', absPath))
     const [vtk, polyMeshDir] = await Promise.all([listVtk(rootAbs), findPolyMeshDir(rootAbs)])
     return { kind: 'jsoncCase', rootAbs, caseJsoncAbs: absPath, timeDir: null, vtk, vtkFile: null, polyMeshDirAbs: polyMeshDir, hasPolyMesh: polyMeshDir !== null }
   }
-  if (ext === '.vtu' || ext === '.pvd' || ext === '.vtp') {
+  if (ext === '.vtu' || ext === '.pvd' || ext === '.vtp' || ext === '.vti') {
     const dir = path.dirname(absPath)
     const rootAbs = path.basename(dir) === 'VTK' ? path.dirname(dir) : dir
     const [caseJsoncAbs, polyMeshDir, listed] = await Promise.all([siblingCaseJsonc(rootAbs), findPolyMeshDir(rootAbs), listVtk(rootAbs)])
     const kind = ext === '.pvd' ? 'pvd' : 'vtu'
-    const vtk = listed.some((v) => v.abs === absPath) ? listed : [{ abs: absPath, kind: ext.slice(1) as 'pvd' | 'vtu' | 'vtp' }, ...listed]
+    const vtk = listed.some((v) => v.abs === absPath) ? listed : [{ abs: absPath, kind: ext.slice(1) as 'pvd' | 'vtu' | 'vtp' | 'vti' }, ...listed]
     return { kind, rootAbs, caseJsoncAbs, timeDir: null, vtk, vtkFile: absPath, polyMeshDirAbs: polyMeshDir, hasPolyMesh: polyMeshDir !== null }
   }
   throw new Error(`not a case, result directory or VTK file: ${absPath}`)

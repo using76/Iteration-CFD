@@ -9,7 +9,7 @@
 // main.ts, routes.ts, hub.ts, problems.ts, tools/run.ts and the agent loop
 // call it. Where the two fakes disagreed, the real caller decided.
 import type { GpuMonitor } from '../gpu/index.js'
-import type { GpuState, LogLine, MetricRecord, ResidualRecord, RunInfo, RunStatus, StartRunRequest } from '@cfd/shared'
+import type { GpuState, LogLine, MetricRecord, ResidualRecord, RunInfo, RunSpeed, RunStatus, StartRunRequest } from '@cfd/shared'
 
 /** A run request plus the session that asked for it (null for the REST route). */
 export interface StartRunOptions extends StartRunRequest {
@@ -55,6 +55,8 @@ export interface RunManager {
   stop(id: string): Promise<RunInfo>
   get(id: string): RunInfo | undefined
   list(): RunInfo[]
+  /** How fast the finished runs of this computer went, on this card, the newest first. */
+  speeds(): RunSpeed[]
   log(id: string, fromSeq: number, max: number, grep?: RegExp): LogWindow
   residuals(id: string, fromSeq?: number): ResidualRecord[]
   metrics(id: string, fromSeq?: number): MetricRecord[]

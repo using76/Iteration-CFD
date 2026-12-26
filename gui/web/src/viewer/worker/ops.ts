@@ -2,7 +2,8 @@
 // entry and the inline (headless / test) compute path.
 import { StructuredGrid } from '../data/StructuredGrid'
 import type { TypedArray } from '../data/BlobCache'
-import { marchingCubes } from './marchingCubes'
+import { closedBody, marchingCubes } from './marchingCubes'
+import { plateMesh } from './plate'
 import type { ComputeRequest, ComputeResult, FieldRef, GridKeys } from './protocol'
 import { cutColors, sampleGlyphs, samplePlane, sampleSlice, scalarOf, surfaceScalars, transformScalars } from './sampling'
 import { integrateStreamlines } from './streamlines'
@@ -70,7 +71,8 @@ export function runCompute(req: ComputeRequest, resolve: BlobResolver): ComputeR
     case 'iso': {
       const grid = gridOf(resolve, req.grid)
       const scalar = scalarField(resolve, req.field)
-      const parts = req.values.map((v) => marchingCubes(grid, scalar, v))
+      const within = req.within ? scalarField(resolve, req.within) : null
+      const parts = req.values.map((v) => (req.closed ? closedBody(grid, scalar, v, within) : marchingCubes(grid, scalar, v)))
       const n = parts.reduce((s, p) => s + p.positions.length, 0)
       const positions = new Float32Array(n)
       const normals = new Float32Array(n)
@@ -81,6 +83,10 @@ export function runCompute(req: ComputeRequest, resolve: BlobResolver): ComputeR
         off += p.positions.length
       }
       return { op: 'iso', positions, normals, triangleCount: n / 9 }
+    }
+    case 'plate': {
+      const grid = gridOf(resolve, req.grid)
+      return { op: 'iso', ...plateMesh(grid, req, req.within ? scalarField(resolve, req.within) : null) }
     }
     case 'streamlines': {
       const grid = gridOf(resolve, req.grid)

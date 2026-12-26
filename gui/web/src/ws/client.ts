@@ -1,6 +1,7 @@
 // The single WebSocket to /ws. Frames are validated both ways, batched onto
 // animation frames into the session store, and the reducer's effects are
 // executed here. Reconnects with exponential backoff and replays runs.
+import { keepsTank } from '../tank/tankView'
 import type { ClientMsg, ServerMsg } from '@cfd/shared'
 import { api } from '../api/rest'
 import { useEditorStore } from '../state/editorStore'
@@ -183,6 +184,7 @@ export function createWsClient(url: string = wsUrlFor(window.location)): WsClien
           void viewer.handleCommand(e.requestId, e.cmd)
           break
         case 'viewer.open':
+          if (e.runId && keepsTank(ui.getState().tabs, session.getState().runs[e.runId])) break
           void viewer.openPath(e.path, e.runId).then((r) => {
             if (!r.ok && r.error) session.getState().addNote('warning', `viewer: ${r.error.code}: ${r.error.message}`)
           })

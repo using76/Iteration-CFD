@@ -2,10 +2,10 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fakeDatasets, fakeHub, fakeRuns, makeWorkspace, type FakeHub, type TempWorkspace } from '../agent/test-fakes.js'
-import { applyCaseEdits, meshKindChecks, pointerToJsonPath, previewCaseEdit, semanticChecks, setSchemaValidator, structuralValidate, validateCaseText } from './case.js'
+import { applyCaseEdits, meshKindChecks, pointerToJsonPath, previewCaseEdit, semanticChecks, setSchemaValidator, structuralValidate, structuralValidateDc, validateCaseText } from './case.js'
 import type { ToolContext } from './context.js'
 import { unifiedDiff } from './diff.js'
-import { getCaseSchema } from '../registry/schema.js'
+import { getCaseSchema, loadOptionalCaseSchema, setDcSchema } from '../registry/schema.js'
 import { runTool } from './index.js'
 import { REPO_ROOT } from '../runs/test-helpers.js'
 import { parse as parseJsoncText, parseTree } from 'jsonc-parser'
@@ -99,7 +99,8 @@ describe('case_validate', () => {
     expect(r.ok).toBe(true)
     const data = r.data as { ok: boolean; suggestedDrivers: string[]; warnings: unknown[]; errors: unknown[] }
     expect(data.ok).toBe(true)
-    expect(data.suggestedDrivers).toEqual(['ofgpu-k-epsilon', 'ofgpu-lowmach', 'ofgpu-datacentre'])
+    // ofgpu-datacentre reads room cases alone; this one has a mesh.
+    expect(data.suggestedDrivers).toEqual(['ofgpu-k-epsilon', 'ofgpu-lowmach'])
     expect(hub.of('problems').length).toBeGreaterThan(0)
   })
 
@@ -119,6 +120,71 @@ describe('case_validate', () => {
     const report = await validateCaseText('{ "name": "x", ', 'cases/bad.jsonc', ws.root)
     expect(report.ok).toBe(false)
     expect(report.errors[0].message).toMatch(/parse error at line 1/)
+  })
+})
+
+describe('a two-phase case (GUI-02)', () => {
+  const sloshing = () => fsp.readFile(path.join(REPO_ROOT, 'cases', 'sloshingTank.jsonc'), 'utf8')
+
+  it('is offered the two programs that read a vof block; with a turbulence model only ofgpu-vof', async () => {
+    const text = await sloshing()
+    const plain = await validateCaseText(text, 'cases/x.jsonc', REPO_ROOT)
+    expect([plain.ok, plain.suggestedDrivers]).toEqual([true, ['ofgpu-vof', 'ofgpu-ultrafast']])
+    const ras = await validateCaseText(JSON.stringify({ ...(parseJsoncText(text) as object), turbulence: { kind: 'RAS', model: 'KOmegaSST' } }), 'cases/x.jsonc', REPO_ROOT)
+    expect(ras.model).toBe('KOmegaSST')
+    expect(ras.suggestedDrivers).toEqual(['ofgpu-vof'])
+  })
+
+  it('a condition on T that ofgpu-compressible refuses is an error, stated or not (C382)', async () => {
+    const text = await fsp.readFile(path.join(REPO_ROOT, 'cases', 'compressibleTube.jsonc'), 'utf8')
+    const at = async (edit: (rules: Array<Record<string, unknown>>, json: Record<string, unknown>) => void) => {
+      const json = parseJsoncText(text) as unknown as Record<string, unknown> & { patches: Array<Record<string, unknown>> }
+      edit(json.patches, json)
+      return (await validateCaseText(JSON.stringify(json), 'cases/x.jsonc', REPO_ROOT)).errors.map((e) => e.pointer)
+    }
+    expect(await at(() => {})).toEqual([])
+    const wall = (T?: unknown) => at((r) => { r[2] = { match: r[2].match, kind: 'wall', ...(T ? { T } : {}) } })
+    expect(await wall()).toEqual(['/patches/2'])
+    expect(await wall({ type: 'zeroGradient' })).toEqual([])
+    expect(await wall({ type: 'fixedValue', value: 300 })).toEqual([])
+    expect(await wall({ type: 'thermalWallFunction', value: 300 })).toEqual(['/patches/2/T'])
+    expect(await at((r) => { delete r[1].T })).toEqual(['/patches/1'])
+    expect(await at((r) => { r[1].T = { type: 'inletOutlet', inletValue: 300 } })).toEqual(['/patches/1/T'])
+    // The laminar ones above were refused or run by the program; the wall treatments are read from its lowering.
+    const resolved = (treatment: unknown, own: object) => at((r, json) => { r[2] = { match: r[2].match, kind: 'wall', ...own }; json.turbulence = { kind: 'RAS', model: 'kOmegaSST', wallFunctions: { kappa: 0.41, E: 9.8 }, wallTreatment: treatment }; Object.assign(json.initial as object, { k: 1, omega: 100 }) })
+    expect(await resolved('lowRe', {})).toEqual([])
+    expect(await resolved('standard', { treatment: 'lowRe' })).toEqual([])
+    expect(await resolved('lowRe', { treatment: 'standard' })).toEqual(['/patches/2'])
+    // A wall rule that governs no patch does no harm, and only a case with physics.compressible goes to that program.
+    expect(await at((r) => { r.push({ match: '.*', kind: 'wall' }) })).toEqual([])
+    expect(await at((r, json) => { r[2] = { match: r[2].match, kind: 'wall' }; delete (json.physics as Record<string, unknown>).compressible })).toEqual([])
+  })
+
+  it('a key only the fast solver reads is a warning and leaves the fast solver alone', async () => {
+    const json = parseJsoncText(await sloshing()) as unknown as { vof: Record<string, unknown> }
+    json.vof.tank = { shape: 'sphere', radius: 0.2 }
+    // A validator that answers as case-1.json does today, so the test does not depend on the solver learning the key.
+    setSchemaValidator((j) => ('tank' in (j as { vof: object }).vof ? [{ pointer: '/vof/tank', message: 'must NOT have additional properties' }] : []))
+    try {
+      const r = await validateCaseText(JSON.stringify(json), 'cases/x.jsonc', REPO_ROOT)
+      expect([r.ok, r.errors, r.suggestedDrivers]).toEqual([true, [], ['ofgpu-ultrafast']])
+      expect(r.warnings.find((w) => w.pointer === '/vof/tank')?.message).toMatch(/only ofgpu-ultrafast reads this key/)
+    } finally {
+      setSchemaValidator(null)
+    }
+  })
+})
+
+describe('a data-centre case (GUI-02)', () => {
+  it('is checked against dc-1.json, not case-1.json, and goes to ofgpu-datacentre', async () => {
+    const text = await fsp.readFile(path.join(REPO_ROOT, 'cases', 'coldAisle.dc.jsonc'), 'utf8')
+    setDcSchema(loadOptionalCaseSchema([path.join(REPO_ROOT, 'docs', 'schema', 'dc-1.json')]))
+    setSchemaValidator(null)
+    const r = await validateCaseText(text, 'cases/coldAisle.dc.jsonc', REPO_ROOT)
+    expect([r.errors, r.suggestedDrivers]).toEqual([[], ['ofgpu-datacentre']])
+    const bad = await validateCaseText('{ "name": "x", "room": {} }', 'cases/bad.dc.jsonc', REPO_ROOT)
+    expect(bad.errors.map((e) => e.pointer)).toEqual(expect.arrayContaining(['/metrics', '/run']))
+    expect(structuralValidateDc({ name: 'x' }).map((e) => e.pointer)).toEqual(['/room', '/metrics', '/run'])
   })
 })
 
@@ -189,11 +255,28 @@ describe('case_read and case_create', () => {
       { match: 'frontAndBack', kind: 'empty' },
     ])
     expect(data.summary.run.endTime).toBe(500)
-    expect(data.suggestedDrivers).toEqual(['ofgpu-k-omega', 'ofgpu-buoyant', 'ofgpu-lowmach'])
+    // Not ofgpu-k-omega: it computes no wall distance (driver_for, SPEC-LIT 6.6).
+    // Nor ofgpu-vof: the directory holds one fluid.
+    expect(data.suggestedDrivers).toEqual(['ofgpu-buoyant', 'ofgpu-lowmach'])
+    // Two fluids, by the properties file or by the liquid's fraction in 0/: ofgpu-vof alone.
+    const drivers = async () => ((await runTool('case_read', { path: 'cases/foam' }, ctx())).data as typeof data).suggestedDrivers
+    await fsp.writeFile(path.join(dir, 'constant/transportProperties'), '// phases (none);\nnu 1e-5;\n')
+    expect(await drivers()).toEqual(['ofgpu-buoyant', 'ofgpu-lowmach'])
+    await fsp.writeFile(path.join(dir, 'constant/transportProperties'), 'phases (water air);\n')
+    expect(await drivers()).toEqual(['ofgpu-vof'])
+    await fsp.rm(path.join(dir, 'constant/transportProperties'))
+    await fsp.writeFile(path.join(dir, '0/alpha.water'), 'x')
+    expect(await drivers()).toEqual(['ofgpu-vof'])
   })
 })
 
 describe('cht cases', () => {
+  it('a flow that bends a solid is offered to no program, and the check says why', async () => {
+    const report = await validateCaseText(await fsp.readFile(path.join(REPO_ROOT, 'cases', 'turekHron', 'fsi1.jsonc'), 'utf8'), 'cases/fsi1.cht.jsonc', ws.root)
+    expect(report.suggestedDrivers).toEqual([])
+    expect(report.warnings.filter((w) => /ofgpu-cht refuses/.test(w.message)).length).toBe(1)
+  })
+
   it('a .cht.jsonc is validated by region rules and read with its regions', async () => {
     const text = await fsp.readFile(path.join(REPO_ROOT, 'cases', 'dieStack.cht.jsonc'), 'utf8')
     await fsp.writeFile(path.join(ws.root, 'cases', 'dieStack.cht.jsonc'), text)
@@ -345,5 +428,61 @@ describe('a polymesh case (SPEC-LIT §158.10)', () => {
     expect((r.data as { summary: Record<string, unknown> }).summary).toMatchObject({ meshKind: 'polymesh', meshPath: 'plume.mesh', cells: null })
     const own = await runTool('case_read', { path: 'cases/plume.jsonc' }, ctx())
     expect((own.data as { summary: Record<string, unknown> }).summary).toMatchObject({ meshKind: 'cartesian', meshPath: null })
+  })
+})
+
+describe('the mesh of a polymesh case is read (T18-GUI-05)', () => {
+  const RULES = [{ match: '^in$', kind: 'inlet', U: { type: 'fixedValue', value: [1, 0, 0] } }, { match: '^out$', kind: 'open' }]
+  let n = 0
+  /** The errors case_validate gives for a case with these patch rules on a mesh with these patches, but for the schema's. */
+  async function check(rules: unknown[], patches: string | null): Promise<{ dir: string; rel: string; errors: Array<{ pointer: string; message: string }> }> {
+    const id = `polymesh${n++}`
+    const rel = `cases/${id}.jsonc`
+    const json = parseJsoncText(await fsp.readFile(path.join(ws.root, 'cases/plume.jsonc'), 'utf8'), [], { allowTrailingComma: true }) as Record<string, unknown>
+    const text = JSON.stringify({ ...json, mesh: { kind: 'polymesh', path: `${id}.mesh` }, patches: rules })
+    await fsp.writeFile(path.join(ws.root, rel), text)
+    if (patches !== null) {
+      const dir = path.join(ws.root, 'cases', `${id}.mesh`, 'constant', 'polyMesh')
+      await fsp.mkdir(dir, { recursive: true })
+      await fsp.writeFile(path.join(dir, 'points'), '0()')
+      await fsp.writeFile(path.join(dir, 'boundary'), patches)
+    }
+    return { dir: `cases/${id}.mesh`, rel, errors: (await validateCaseText(text, rel, ws.root)).errors }
+  }
+  const boundary = (...list: Array<[string, string]>) => `FoamFile { version 2.0; format ascii; class polyBoundaryMesh; object boundary; }\n${list.length}\n(\n${list.map(([name, body], i) => `${name} { ${body} nFaces ${i + 4}; startFace ${10 + i}; }`).join('\n')}\n)\n`
+
+  it('a case whose rules govern every patch passes, and case_read lists the patches', async () => {
+    const r = await check(RULES, boundary(['in', 'type patch;'], ['out', 'type patch;']))
+    expect(r.errors).toEqual([])
+    const read = await runTool('case_read', { path: r.rel }, ctx())
+    expect((read.data as { summary: unknown }).summary).toMatchObject({ meshKind: 'polymesh', meshPatches: [{ name: 'in', type: 'patch', nFaces: 4 }, { name: 'out', type: 'patch', nFaces: 5 }] })
+  })
+
+  it('no polyMesh where mesh.path leads', async () => {
+    const { dir, rel, errors } = await check(RULES, null)
+    expect(errors).toEqual([{ pointer: '/mesh/path', message: `cannot find a polyMesh under '${dir}'. Tried: ${dir}/constant/polyMesh/points, ${dir}/polyMesh/points, ${dir}/points (SPEC-LIT §158.10)` }])
+    const read = await runTool('case_read', { path: rel }, ctx())
+    expect((read.data as { summary: { meshPatches: unknown; meshError: string } }).summary).toMatchObject({ meshPatches: null, meshError: expect.stringContaining('cannot find a polyMesh') })
+  })
+
+  it('a cyclic patch in the file', async () => {
+    const { dir, errors } = await check(RULES, boundary(['in', 'type patch;'], ['out', 'type cyclic; neighbourPatch in;']))
+    expect(errors).toEqual([{ pointer: '/mesh/path', message: `${dir}: patch "out" is cyclic in the file - no \`patches\` rule can say cyclic, so a cyclic polyMesh is not read (SPEC-LIT §158.10)` }])
+  })
+
+  it('a patch that a wedge rule governs', async () => {
+    const { errors } = await check([...RULES, { match: 'side.*', kind: 'wedge' }], boundary(['in', 'type patch;'], ['side1', 'type wedge;']))
+    expect(errors).toEqual([{ pointer: '/patches/2', message: 'rule "side.*" has kind "wedge" and governs polyMesh patch "side1" - a wedge rule is for mesh.wedge\'s mesh, and a polyMesh has no wedge sides to state (SPEC-LIT §158.10)' }])
+  })
+
+  it('a patch that no rule governs, unless a rule\'s pattern cannot be read here', async () => {
+    const mesh = boundary(['in', 'type patch;'], ['floor', 'type wall;'])
+    expect((await check(RULES, mesh)).errors).toEqual([{ pointer: '/patches', message: 'no rule matches boundary patch "floor" - every case should end with a catch-all, e.g. { "match": ".*", "kind": "wall" }' }])
+    expect((await check([...RULES, { match: 'floor(', kind: 'wall' }], mesh)).errors).toEqual([])
+  })
+
+  it('the words are the solver\'s own', async () => {
+    const rs = (await fsp.readFile(path.join(REPO_ROOT, 'rust/src/io/case_json.rs'), 'utf8') + (await fsp.readFile(path.join(REPO_ROOT, 'rust/src/io/polymesh.rs'), 'utf8'))).replace(/\\\r?\n\s*/g, '').replace(/\\"/g, '"')
+    for (const words of ['is cyclic in the file - no `patches` rule can say cyclic, so a cyclic polyMesh is not read', 'has kind "wedge" and governs polyMesh patch', '- a wedge rule is for mesh.wedge\'s mesh, and a polyMesh has no wedge sides to state', 'no rule matches boundary patch "{name}" - every case should end with a catch-all, e.g. {{ "match": ".*", "kind": "wall" }}', 'cannot find a polyMesh under']) expect(rs).toContain(words)
   })
 })

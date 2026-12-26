@@ -54,7 +54,7 @@ export async function makeWorkspace(opts: { plume?: boolean; spec?: boolean } = 
     longToolTimeoutMs: 15 * 60_000,
     logLevel: 'error',
   }
-  return { tmp, root, config, cleanup: () => fsp.rm(tmp, { recursive: true, force: true }) }
+  return { tmp, root, config, cleanup: () => fsp.rm(tmp, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }) }
 }
 
 // ---------------------------------------------------------------------------
@@ -197,8 +197,8 @@ export function fakeRuns(opts: { finishAfterMs?: number | null; endStatus?: RunI
         run.written.push(`${run.outputRoot}/1`)
         run.converged = true
       } else if (status === 'failed') {
-        fake.addLine(id, 'error: this case asks for the kOmegaSST model; run it with ofgpu-k-omega', 'stderr')
-        run.error = 'this case asks for the kOmegaSST model; run it with ofgpu-k-omega'
+        fake.addLine(id, 'error: this case asks for the kOmegaSST model; run it with ofgpu-buoyant or ofgpu-lowmach', 'stderr')
+        run.error = 'this case asks for the kOmegaSST model; run it with ofgpu-buoyant or ofgpu-lowmach'
       }
       run.status = status
       run.endedAt = new Date().toISOString()
@@ -254,6 +254,7 @@ export function fakeRuns(opts: { finishAfterMs?: number | null; endStatus?: RunI
       const r = runs.get(id)
       return r ? { ...r, written: [...r.written] } : undefined
     },
+    speeds: () => [],
     list: () => [...runs.values()].map((r) => ({ ...r })),
     log(id, fromSeq, max, grep) {
       need(id)
@@ -321,7 +322,7 @@ export function fakeDatasets(): DatasetService & { opened: string[] } {
     async fieldStats(root: string, time: string, field: string) {
       return { field, component: 'magnitude' as const, time, count: 3, min: 0, max: 2, mean: 1, rms: 1.2, histogram: { edges: [0, 1, 2], counts: [1, 2] }, argmin: 0, argmax: 2, root }
     },
-    discover: async (relRoot: string) => ({ root: relRoot, caseJsonc: null, hasPolyMesh: false, hasVtu: false, times: [{ label: '1', value: 1, fields: ['U', 'p'] }], vtk: [], cellCount: 82320, regions: [] }),
+    discover: async (relRoot: string) => ({ root: relRoot, caseJsonc: null, hasPolyMesh: false, hasVtu: false, times: [{ label: '1', value: 1, fields: ['U', 'p'] }], leftOut: [], vtk: [], cellCount: 82320, regions: [] }),
     onProgress: () => () => {},
     evict: () => {},
     cacheBytes: () => 0,

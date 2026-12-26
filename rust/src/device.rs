@@ -256,7 +256,7 @@ impl Gpu {
     /// a host round-trip, and the alternative is always the same one - keep
     /// the value on the device.
     #[inline]
-    fn refuse_during_capture(&self, op: &str) -> Result<()> {
+    pub(crate) fn refuse_during_capture(&self, op: &str) -> Result<()> {
         if self.is_capturing() {
             return Err(Error::Config(format!(
                 "Gpu::{op} was called inside a CUDA-graph capture. A \

@@ -118,7 +118,10 @@ style, existing numerics never changed to make a gate pass, and the coder never 
 
 Multi-GPU (the decompose path is proved bitwise at P = 2, 4 but every part runs on one device in
 sequence, 10.5× slower at P = 16 — a real multi-GPU run needs a device per part and a communicator);
-a real algebraic multigrid; an f16/bf16 path; anything that changes a scheme.
+an f16/bf16 path; anything that changes a scheme.
+
+The algebraic multigrid this stage also named is built: native GAMG, SPEC-LIT §141 (first part `f41e34a`,
+2026-10-11).
 
 ## D. Answer keys — what to acquire, cheapest first
 

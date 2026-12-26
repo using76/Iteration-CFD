@@ -117,6 +117,8 @@ describe('case blocks (CHR-28)', () => {
     'parcels.impact.tension': ['constant', 'iapwsR1-76'],
     'parcels.physics': ['inert', 'heating', 'evaporating'],
     'parcels.wall': ['remove', 'rebound', 'stick', 'weber'],
+    'dust.thermo': ['formula', 'prescribed'],
+    'vent.wall': ['noSlip', 'slip'],
   }
 
   it('reads the alternatives out of a description clause (choicesOf)', () => {
@@ -129,9 +131,12 @@ describe('case blocks (CHR-28)', () => {
     expect(choicesOf('')).toBeNull()
   })
 
-  it('names the five blocks with their def, keys, required and choices (caseBlocks)', () => {
+  it('names the blocks with their def, keys, required and choices (caseBlocks)', () => {
     const blocks = caseBlocks(schema.schema)
-    expect(Object.keys(blocks).sort()).toEqual(['chemistry', 'combustion', 'parcels', 'radiation', 'species'])
+    expect(Object.keys(blocks).sort()).toEqual(['chemistry', 'combustion', 'dust', 'initial', 'parcels', 'radiation', 'species', 'vent'])
+    expect([blocks.dust.def, blocks.vent.def, blocks.initial.def]).toEqual(['JsonDust', 'JsonVent', 'JsonInitial'])
+    expect(blocks.vent.keys).toContain('probes')
+    expect(blocks.initial.keys).toEqual(expect.arrayContaining(['U', 'p', 'T', 'alpha', 'regions']))
     expect([blocks.species.def, blocks.chemistry.def, blocks.combustion.def, blocks.radiation.def, blocks.parcels.def]).toEqual(['JsonSpecies', 'JsonChemistry', 'JsonCombustion', 'JsonRadiation', 'JsonParcels'])
     expect(blocks.species.required).toEqual(['names'])
     expect(blocks.chemistry.required).toEqual([])
@@ -151,6 +156,19 @@ describe('case blocks (CHR-28)', () => {
     expect(CASE_BLOCK_CHOICES).toEqual(EXPECTED_CHOICES)
     expect(STATIC_SYSTEM).toContain('radiation.model: P1|fvDOM|s2s|viewFactor')
     for (const word of ['species', 'chemistry', 'combustion', 'radiation', 'parcels']) expect(STATIC_SYSTEM).toContain(word)
+  })
+
+  it('the prompt says of combustion, radiation, dust and vents what the drivers take', () => {
+    expect(STATIC_SYSTEM).toContain('combustion model laminar, or EDC with a RANS model')
+    expect(STATIC_SYSTEM).toMatch(/EDM and PaSR[^;]*are refused by name/)
+    expect(STATIC_SYSTEM).toContain('wsgg and wsggGrey pass the schema and are refused there')
+    for (const word of ['probes.csv', 'vent.probes', 'dust {cloud', 'FSC or TFC', 'landing {z', 'size (a droplet size distribution)']) expect(STATIC_SYSTEM).toContain(word)
+    // The drivers' own refusals, so that wiring one of these turns this test red.
+    const rust = (p: string) => fs.readFileSync(path.join(REPO_ROOT, 'rust', 'src', 'bin', p), 'utf8').replace(/\\\s*\n\s*/g, '')
+    const chem = rust('lowmach_chem/mod.rs')
+    expect(chem).toContain('LoweredCombustion::Laminar | LoweredCombustion::Edc { .. } => {}')
+    expect(chem).toContain('ofgpu-lowmach wires EDC only')
+    expect(rust('lowmach_rad/mod.rs')).toContain('wsgg/wsggGrey is refused in ofgpu-lowmach')
   })
 
   it('validates a mock-LLM case with a radiation block', () => {

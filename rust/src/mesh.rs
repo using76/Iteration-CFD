@@ -723,6 +723,8 @@ pub struct GpuMesh {
     pub b_nbr_cell: DevBuf<Label>,
     /// `[n_bf]` the face across the couple, `-1` otherwise - SPEC-LIT §48.3.
     pub b_nbr_face: DevBuf<Label>,
+    /// Some face has one across a couple.
+    pub coupled: bool,
     pub b_weights: DevBuf<Scalar>,
     pub b_kind: DevBuf<Label>,
     pub b_patch: DevBuf<Label>,
@@ -787,6 +789,7 @@ struct GpuTopology {
     b_face_cells: DevBuf<Label>,
     b_nbr_cell: DevBuf<Label>,
     b_nbr_face: DevBuf<Label>,
+    coupled: bool,
     b_kind: DevBuf<Label>,
     b_patch: DevBuf<Label>,
     cf_offset: DevBuf<Label>,
@@ -914,6 +917,7 @@ impl GpuTopology {
             } else {
                 gpu.upload(&vec![-1 as Label; m.n_boundary_faces])?
             },
+            coupled: m.b_nbr_face.len() == m.n_boundary_faces && m.b_nbr_face.iter().any(|f| *f >= 0),
             b_kind: gpu.upload(&m.b_kind)?,
             b_patch: gpu.upload(&m.b_patch)?,
 
@@ -1041,6 +1045,7 @@ impl GpuMesh {
             b_y: gpu.upload(&m.b_y)?,
             b_nbr_cell: t.b_nbr_cell,
             b_nbr_face: t.b_nbr_face,
+            coupled: t.coupled,
             b_weights: gpu.upload(&m.b_weights)?,
             b_kind: t.b_kind,
             b_patch: t.b_patch,
@@ -1157,6 +1162,7 @@ impl GpuMesh {
             b_y: g.b_y,
             b_nbr_cell: t.b_nbr_cell,
             b_nbr_face: t.b_nbr_face,
+            coupled: t.coupled,
             b_weights: g.b_weights,
             b_kind: t.b_kind,
             b_patch: t.b_patch,

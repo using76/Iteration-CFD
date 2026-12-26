@@ -109,6 +109,7 @@ use ofgpu::models::k_omega_sst::{RhoSstOptions, SstSust};
 use ofgpu::models::registry::{build_coupled, select_turbulence_model, RasModel};
 use ofgpu::models::{sa_coeffs, SpalartAllmaras};
 use ofgpu::momentum::BuoyancyForm;
+use ofgpu::monitor::{HalfColumn, Monitor, PressureForm, Program, Traction, View};
 use ofgpu::timescheme::DdtScheme;
 use ofgpu::turbulence::{FlowState, TurbulenceControls};
 use ofgpu::walldistance;
@@ -147,6 +148,8 @@ struct Options {
     do_write: bool,
     /// Which output flags the command line NAMED (SPEC-LIT §44.6).
     output_flags: Vec<&'static str>,
+    /// `-monitor FILE` - SPEC-LIT §166.1's three blocks.
+    monitor: Option<PathBuf>,
 }
 
 /// One literal with `{}` for the shared `-permissive` line only, so the
@@ -154,7 +157,7 @@ struct Options {
 fn usage() {
     eprintln!(
         "usage: ofgpu-compressible <case> [-iters N] [-reportEvery N] [-output LIST]\n       \
-         [-writeInterval W] [-writeEvery N] [-noWrite] [-permissive]\n{}",
+         [-writeInterval W] [-writeEvery N] [-noWrite] [-monitor FILE] [-permissive]\n{}",
         ofgpu::io::contract::PERMISSIVE_USAGE
     );
 }
@@ -189,6 +192,7 @@ fn parse(args: &[String]) -> Result<Options> {
         write_every: None,
         do_write: true,
         output_flags: Vec::new(),
+        monitor: None,
     };
     let mut i = 2;
     while i < args.len() {
@@ -210,6 +214,7 @@ fn parse(args: &[String]) -> Result<Options> {
                 o.output_flags.push("-writeEvery");
             }
             "-noWrite" => o.do_write = false,
+            "-monitor" => o.monitor = Some(PathBuf::from(next_arg(args, &mut i)?)),
             "-permissive" => ofgpu::io::contract::set_permissive(true),
             // SPEC-LIT §122.4: v1 is single-GPU (docs/17 COMP decision 14).
             flag @ ("-parallel" | "-np") => {
@@ -979,6 +984,34 @@ fn available_fields(has_dust: bool) -> Vec<&'static str> {
     v
 }
 
+/// The state SPEC-LIT §166's monitor reads after a step. The friction takes
+/// `mu_eff`, the viscosity the momentum equation diffuses with.
+fn monitor_view<'a>(solver: &'a Compressible<'_>, s: &'a CompressibleState, g: Vec3) -> View<'a> {
+    let mut scalars = vec![("p", &s.p), ("T", &s.t), ("rho", &s.rho)];
+    if let Some(sa) = solver.turbulence() {
+        scalars.extend([("nuTilda", sa.nu_tilda()), ("nut", sa.nut())]);
+    }
+    let dust = solver.dust();
+    if let Some(d) = dust {
+        scalars.push(("c", d.c()));
+    }
+    View {
+        u: &s.u,
+        scalars,
+        traction: Traction {
+            p: Some(&s.p.bf),
+            full: PressureForm::plain(),
+            solved: PressureForm::plain(),
+            column: HalfColumn::of_weight(g, &s.rho, &s.p),
+            rho: None,
+            mu: Some(&dust.and_then(|d| d.mu_eff()).unwrap_or(&s.mu).bf),
+            mu0: 0.0,
+            kinematic: false,
+            nut: None,
+        },
+    }
+}
+
 /// Write the five fields - plus `nuTilda` and `nut` when SA is attached
 /// (§127.1.2) - at time label `t` (seconds, or the iteration count of a
 /// steady run), through the one pipeline. With a dust coupling the
@@ -1006,6 +1039,8 @@ fn write_time(
     volume: Option<&ofgpu::io::VolumeTarget>,
     dust: Option<&CompressibleDust>,
     cof: Option<f64>,
+    // SPEC-LIT §166.6: the averages, beside the fields.
+    monitor: Option<&Monitor>,
 ) -> Result<bool> {
     if !force && !pipeline.any_due(t) {
         return Ok(false);
@@ -1170,6 +1205,8 @@ fn write_time(
         vis.push(ofgpu::io::OutputField::scalar("nuTilda", &nt.internal));
         vis.push(ofgpu::io::OutputField::scalar("nut", &nut.internal));
     }
+    let averages = ofgpu::monitor::averages_of(monitor, gpu, hm)?;
+    averages.push(&mut foam, &mut vis);
     let cart = ofgpu::pressure::cartesian::detect(hm).ok().map(|c| ofgpu::io::cartesian_info(hm, &c));
     let ctx = ofgpu::io::WriteCtx {
         time: t as Scalar,
@@ -1668,6 +1705,17 @@ fn run(o: &Options) -> Result<RunEnd> {
             _ => None,
         };
 
+    // SPEC-LIT §166: probes, forces and averages.
+    let monitor_spec =
+        ofgpu::monitor::spec_from(lowered.as_ref().and_then(|l| l.output.as_ref()), o.monitor.as_deref())?;
+    if monitor_spec.is_some() && vented.is_some() {
+        return Err(refuse(
+            "output.probes, output.forces, output.average",
+            "a case with a vent changes its mesh when the membrane opens; use vent.probes, or leave the \
+             vent out (SPEC-LIT §166.1)",
+        ));
+    }
+
     // ---- the output pipeline (SPEC-LIT §44), resolved before any kernel --
     let mut output_plan = common::output_plan(lowered.as_ref())?;
     if let Some(plan) = &mut output_plan {
@@ -1752,7 +1800,10 @@ fn run(o: &Options) -> Result<RunEnd> {
             // SPEC-LIT §158.6: an output block may name the four dust
             // fields only when the case has a dust block - the list below
             // is the check's whole vocabulary.
-            plan.check_fields(&available_fields(has_dust))?;
+            let averages = ofgpu::monitor::average_names(monitor_spec.as_ref());
+            let mut names = available_fields(has_dust);
+            names.extend(averages.iter().map(String::as_str));
+            plan.check_fields(&names)?;
             ofgpu::io::OutputPipeline::from_plan(plan, &out_root, "compressible", "restart")?
         }
         None => ofgpu::io::OutputPipeline::from_command_line(
@@ -1953,6 +2004,20 @@ fn run(o: &Options) -> Result<RunEnd> {
             g(solver.dust().expect("dust").setup().max_flame_courant)
         );
     }
+    let mut monitor = {
+        let program = Program {
+            name: DRIVER,
+            steady: !dc.transient,
+            moving_mesh: false,
+            frame: "the case's axes, fixed",
+            per_density: false,
+            full: "the gauge pressure p the solver carries, with the column from the cell to a zero-gradient face, Pa",
+            solved: "the gauge pressure p the solver carries, Pa; nothing is taken out of it",
+            cell_only: Vec::new(),
+            out: o.do_write.then(|| out_root.clone()),
+        };
+        Monitor::new(&gpu, &hm, monitor_spec.as_ref(), &program, &monitor_view(&solver, &s, dc.ctrl.momentum.g), None)?
+    };
     let mut end =
         RunEnd { steps: 0, converged: false, last: None, seconds: 0.0, vent: None, mass: None };
     for step in 1..=dc.n_steps {
@@ -2021,11 +2086,14 @@ fn run(o: &Options) -> Result<RunEnd> {
             pl.record(&gpu, &s, step, dt, step == 1 || last_step || step % o.report_every == 0)?;
         }
         let clock = if dc.transient { step as f64 * dt } else { step as f64 };
+        if let Some(m) = monitor.as_mut() {
+            m.step(&gpu, &mesh, clock, if dc.transient { dt } else { 1.0 }, &monitor_view(&solver, &s, dc.ctrl.momentum.g))?;
+        }
         if o.do_write
             && !last_step
             && write_time(
                 &gpu, &solver, &s, &gas, &hm, &fields, clock, &mut pipeline, false, volume.as_ref(),
-                solver.dust(), last_cof,
+                solver.dust(), last_cof, monitor.as_ref(),
             )?
         {
             println!("    written at {}", g(clock));
@@ -2034,12 +2102,15 @@ fn run(o: &Options) -> Result<RunEnd> {
             if o.do_write {
                 write_time(
                     &gpu, &solver, &s, &gas, &hm, &fields, clock, &mut pipeline, true, volume.as_ref(),
-                    solver.dust(), last_cof,
+                    solver.dust(), last_cof, monitor.as_ref(),
                 )?;
                 println!("    final state written at {} to {}", g(clock), out_root.display());
             }
             break;
         }
+    }
+    if let Some(m) = monitor.as_mut() {
+        m.flush()?;
     }
     end.seconds = t0.elapsed().as_secs_f64();
     if let (Some((_, mem)), Some(v)) = (&membrane, vented.as_ref()) {

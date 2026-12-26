@@ -103,6 +103,9 @@ export type CameraPreset = z.infer<typeof CameraPresetSchema>
 
 const nullableId = z.string().nullish().describe('Layer id. Null/omitted lets the viewer pick one; reuse an id to replace that layer.')
 
+const HexColorSchema = z.string().regex(/^#[0-9a-fA-F]{6}$/, 'expected #rrggbb')
+const LayerLabelSchema = z.string().nullish().describe('Name in the layer list on screen')
+
 export const ViewerCommandSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('load'),
@@ -154,8 +157,21 @@ export const ViewerCommandSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('addIsoSurface'),
     id: nullableId,
-    field: z.string(),
+    field: z.string().describe('A liquid fraction (alpha.<name>) is drawn as the closed body of the liquid, inside the tank when the result has the field "open"; "open" itself at 0.5 is the wall of that tank'),
     values: z.array(z.coerce.number()).min(1),
+    opacity: z.coerce.number().min(0).max(1).nullish().describe('Null = 1; a wall one looks through: 0.15'),
+    color: HexColorSchema.nullish(),
+    label: LayerLabelSchema,
+  }),
+  z.object({
+    type: z.literal('addPlate'),
+    id: nullableId,
+    axis: z.enum(['x', 'y', 'z']).describe('The axis the plate stands across'),
+    position: z.coerce.number().describe('World coordinate on that axis; the plate is drawn on the nearest cell faces, where the solver has it'),
+    min: Vec3Schema.nullish().describe('Low corner; null = to the walls. The entry along the axis is not read'),
+    max: Vec3Schema.nullish(),
+    holes: z.array(z.union([z.object({ centre: Vec3Schema, radius: z.coerce.number().positive() }), z.object({ min: Vec3Schema, max: Vec3Schema })])).nullish(),
+    label: LayerLabelSchema,
   }),
   z.object({
     type: z.literal('addStreamlines'),

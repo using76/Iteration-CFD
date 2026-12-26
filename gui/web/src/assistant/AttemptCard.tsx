@@ -99,6 +99,7 @@ export function AttemptCard({ attempt }: { attempt: ExplainAttempt }) {
       {attempt.end.map((c, i) => (
         <div data-testid="attempt-end" data-rule={c.rule_id} key={`e${i}`}>
           {t('autonomy.end')}: {c.line}
+          {c.end_note !== undefined ? `; ${c.end_note}` : ''}
         </div>
       ))}
       {attempt.records.length > 0 && (

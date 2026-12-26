@@ -32,6 +32,10 @@ function tabLabel(tab: Tab, t: ReturnType<typeof useT>): string {
       return `${t('tab.geometry')}: ${basename(tab.path)}`
     case 'campaign':
       return `${t('autonomy.tab')}: ${basename(tab.path)}`
+    case 'tank':
+      return tab.path ? `${t('tank.tab')}: ${basename(tab.path)}` : t('tank.new')
+    case 'monitors':
+      return `${t('monitor.tab')}: ${basename(tab.path)}`
     case 'centerline':
       return `${t('charts.centerline')}: ${tab.line.field}`
   }
@@ -93,6 +97,13 @@ export function CommandPalette() {
           if (target) s.openGeometryTab(target)
         },
       },
+      { id: 'c:tank', group: 'commands', label: t('tank.new'), icon: 'tank', run: () => s.openTankTab('') },
+      // Of the case in the editor, or of the tab that shows one.
+      ...((): Item[] => {
+        const file = selectActiveFile(s)
+        const target = file && /\.jsonc$/i.test(file) && !/\.(cht|dc)\.jsonc$/i.test(file) ? file : null
+        return target ? [{ id: 'c:monitors', group: 'commands', label: t('monitor.open'), hint: target, icon: 'chart', run: () => s.openMonitorTab(target) }] : []
+      })(),
       // The server holds the mesh draft: an empty edit makes or fetches it and opens the dialog on it.
       { id: 'c:mesh', group: 'commands', label: t('meshDialog.open'), icon: 'mesh', hint: online ? undefined : t('conn.offline'), run: () => actions.meshDraft({ type: 'open_mesh_dialog' }) },
       // The Boundary editor reads the open case's table from the server itself.
@@ -117,7 +128,7 @@ export function CommandPalette() {
         run: () => actions.quick(a),
       })),
     ]
-    const tabItems: Item[] = tabs.map((tab) => ({ id: `t:${tab.id}`, group: 'tabs', label: tabLabel(tab, t), hint: tab.kind === 'file' || tab.kind === 'geometry' || tab.kind === 'campaign' ? tab.path : undefined, icon: tab.kind === 'viewer' || tab.kind === 'geometry' ? 'cube' : tab.kind === 'campaign' || tab.kind === 'residuals' || tab.kind === 'centerline' ? 'chart' : tab.kind === 'diff' ? 'diff' : 'file', run: () => s.activateTab(tab.id) }))
+    const tabItems: Item[] = tabs.map((tab) => ({ id: `t:${tab.id}`, group: 'tabs', label: tabLabel(tab, t), hint: tab.kind === 'file' || tab.kind === 'geometry' || tab.kind === 'campaign' || tab.kind === 'tank' ? tab.path : undefined, icon: tab.kind === 'viewer' || tab.kind === 'geometry' ? 'cube' : tab.kind === 'campaign' || tab.kind === 'residuals' || tab.kind === 'centerline' ? 'chart' : tab.kind === 'diff' ? 'diff' : tab.kind === 'tank' ? 'tank' : 'file', run: () => s.activateTab(tab.id) }))
     const fileItems: Item[] = matchPaths(files, q, 12).map((p) => ({ id: `f:${p}`, group: 'files', label: basename(p), hint: p, icon: /\.(ste?p|stl|obj)$/i.test(p) ? 'cube' : /\.jsonc?$/.test(p) ? 'braces' : /\.rs$/.test(p) ? 'gear' : 'file', run: () => s.openFile(p) }))
     const lq = q.toLowerCase()
     const filt = (i: Item) => !lq || i.label.toLowerCase().includes(lq) || (i.hint ?? '').toLowerCase().includes(lq)

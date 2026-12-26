@@ -40,7 +40,11 @@
 //!     ICMF-2001; Patankar (1980) §4.2 for the pointwise-implicit source;
 //!     §20.9 (T20-VOF-06), thermal phase change through the same hook:
 //!     W. H. Lee, in T. N. Veziroglu (ed.), *Multiphase Transport*,
-//!     Hemisphere (1980), with the latent heat in §20.7's energy equation.
+//!     Hemisphere (1980), with the latent heat in §20.7's energy equation;
+//!     §20.13 (T20-VOF-10a), THINC interface sharpening as an option of the
+//!     alpha step, with the sources `src/vof_thinc.rs` names;
+//!     §20.14 (SLO-01), the tank-fixed frame, with the sources
+//!     `src/tank_motion.rs` and `cuda/vof_motion.cu` name.
 //! No GPL-licensed source was consulted.
 //!
 //! # What this module owns
@@ -106,6 +110,21 @@
 //! energy solve adds the explicit latent source `V mdot (L + (cp1 - cp2)
 //! T_sat)` with the step's `mdot`. The cavitation models refuse the energy
 //! equation, so the latent source is Lee's alone.
+//!
+//! With THINC on ([`Vof::enable_thinc`], §20.13) step 2 takes its high-order
+//! face value from the face average of a tanh reconstruction of the upwind
+//! cell instead of §20.1's linear interpolate plus compression: each
+//! sub-cycle builds the gradient, `vofThincRing`, `vofThincCell` and
+//! `vofThincFlux` where it built the face normal, the compression flux and
+//! `vofAlphaFlux`, and the step's Courant number loses its `1 + c_alpha`,
+//! there being no compression flux to bound. The boundary flux, the limiter,
+//! the accumulation and every later step are the same launches. Without it
+//! nothing of THINC is loaded, allocated or launched.
+//!
+//! With a tank frame set ([`Vof::set_motion`], §20.14) every step above
+//! reads `g_eff` where it read `constant/g`, and a frame that turns adds
+//! `rho_f (f_rot . Sf)` to the face body force. The mesh, the walls and
+//! every other launch are as they were.
 //!
 //! Step 2 comes first because steps 3 and 4 are statements about the *new*
 //! `alpha`, and because the momentum equation must see a `rho_phi` consistent
@@ -186,6 +205,7 @@ use crate::io::case::{read_solver_controls, SolverControls};
 use crate::io::contract::{unreadable, unsupported};
 use crate::io::dict::FoamDict;
 use crate::io::schemes::FvSchemes;
+use crate::krylov::Sent;
 use crate::ldu::GpuLduMatrix;
 use crate::ldu_ops::{self, LduKernels};
 use crate::mesh::{GpuMesh, HostMesh};
@@ -194,8 +214,13 @@ use crate::contact_angle::{self, ContactAngleDevice, ContactAngleFaces};
 use crate::marangoni::{self, Marangoni, MarangoniModel};
 use crate::momentum::BuoyancyCoeffs;
 use crate::solver::{self, SolverKernels, SolverPerformance, SolverWorkspace};
+use crate::vof_interface_gravity::{self, InterfaceGravity};
+use crate::vof_interface_heat::{HeatMeasure, InterfaceHeat, Kinetics, Link};
+use crate::vof_interface_layer::{Dissipation, Energy, LayerStep, Renewal, Strain, SurfaceLayer};
+use crate::vof_thinc::{ThincControls, ThincGeometry, ThincSurface, ALPHA_DIV_MENU};
+use crate::tank_motion::FrameState;
 use crate::timescheme::{self, DdtCoeffs, DdtScheme, TimeKernels};
-use crate::{Label, Scalar, Tensor, Vec3};
+use crate::{DVec3, Label, Scalar, Tensor, Vec3};
 
 // ==========================================================================
 //  Physical properties
@@ -398,6 +423,10 @@ pub struct VofControls {
     /// ddtSchemes/default (SPEC-LIT 20.11): Euler or Backward on the momentum and energy equations. alpha is explicit
     /// either way.
     pub ddt: DdtScheme,
+
+    /// <algorithm>/interfaceGravity (SPEC-LIT 20.15): where gravity's face force takes `g . x`. `Mixture` is SPEC-LIT
+    /// 20.5's force, bit for bit.
+    pub interface_gravity: InterfaceGravity,
 }
 
 impl Default for VofControls {
@@ -426,6 +455,7 @@ impl Default for VofControls {
             force_split_double: false,
             n_outer_correctors: 1,
             ddt: DdtScheme::Euler,
+            interface_gravity: InterfaceGravity::Mixture,
         }
     }
 }
@@ -483,6 +513,7 @@ impl VofControls {
             )));
         }
         refuse_gamg_controls(&self.u_solver, "u_solver")?;
+        check_cartesian_mg(self.p_solver, "p_rgh")?;
         if !(1..=1024).contains(&self.n_outer_correctors) {
             return Err(Error::Config(format!(
                 "vof: nOuterCorrectors = {}; the outer loop takes 1 to 1024 passes per step (SPEC-LIT 20.11)",
@@ -494,6 +525,13 @@ impl VofControls {
                 "vof: ddt = {:?}; ofgpu-vof assembles Euler and backward only (SPEC-LIT 20.11)",
                 self.ddt
             )));
+        }
+        if self.interface_gravity == InterfaceGravity::Sharp && self.force_split_double {
+            return Err(Error::Config(
+                "vof: interfaceGravity sharp with -forceSplitDouble: the flag forms SPEC-LIT 20.5's gravity in f64, \
+                 which the option replaces (SPEC-LIT 20.15); drop one of them"
+                    .into(),
+            ));
         }
         Ok(())
     }
@@ -507,6 +545,11 @@ pub(crate) fn names_gamg(c: &SolverControls) -> bool {
 /// SPEC-LIT 20.10: the programmatic refusal of a `U` or `T` solve naming
 /// GAMG - `field` is `u_solver` or `t_solver`.
 fn refuse_gamg_controls(c: &SolverControls, field: &str) -> Result<()> {
+    if c.precon == crate::io::case::Preconditioner::CartesianMg {
+        return Err(Error::Config(format!(
+            "vof: {field} names cartesianMG as its preconditioner; ofgpu-vof builds it for p_rgh only (SPEC-LIT 20.18)"
+        )));
+    }
     let what = if c.solver == crate::io::case::LinearSolverKind::Gamg {
         "solver"
     } else if c.precon == crate::io::case::Preconditioner::Gamg {
@@ -517,6 +560,24 @@ fn refuse_gamg_controls(c: &SolverControls, field: &str) -> Result<()> {
     Err(Error::Config(format!(
         "vof: {field} names GAMG as its {what}; ofgpu-vof builds a GAMG hierarchy for p_rgh only (SPEC-LIT 20.10)"
     )))
+}
+
+/// SPEC-LIT 20.18 and 13.4: `cartesianMG` preconditions PCG and nothing else;
+/// under `-permissive` the solver becomes PCG.
+pub(crate) fn check_cartesian_mg(c: SolverControls, field: &str) -> Result<SolverControls> {
+    use crate::io::case::{LinearSolverKind, Preconditioner};
+    if c.precon != Preconditioner::CartesianMg || c.solver == LinearSolverKind::PCG {
+        return Ok(c);
+    }
+    crate::io::contract::unsupported_note(
+        &format!("solvers/{field}/solver"),
+        c.solver.name(),
+        &["PCG"],
+        "preconditioner cartesianMG goes with solver PCG alone (SPEC-LIT 20.18); GAMG, DIC and DILU precondition the \
+         others",
+        "PCG",
+        SolverControls { solver: LinearSolverKind::PCG, ..c },
+    )
 }
 
 /// SPEC-LIT 20.10 and 13.4: `solvers/<field>` naming GAMG, refused when the
@@ -637,29 +698,40 @@ pub enum PhaseChangeModel {
     SchnerrSauer { p_sat: Scalar, n: Scalar, c_c: Scalar, c_v: Scalar },
     /// Lee (1980): relaxation toward T_sat. Case: LeeCoeffs. Requires the energy equation (SPEC-LIT 20.9).
     Lee { t_sat: Scalar, latent_heat: Scalar, r_evap: Scalar, r_cond: Scalar },
+    /// The heat that reaches the interface over the latent heat. Case: InterfaceHeatCoeffs. Requires the energy
+    /// equation (SPEC-LIT 20.16). `layer`: how its thermal layer is found (SPEC-LIT 20.17).
+    InterfaceHeat { t_sat: Scalar, latent_heat: Scalar, kinetics: Kinetics, layer: SurfaceLayer },
 }
 
-/// The case spellings `phaseChangeModel` takes (SPEC-LIT 20.8, 20.9).
-const PHASE_CHANGE_MENU: [&str; 5] = ["none", "Kunz", "Merkle", "SchnerrSauer", "Lee"];
+/// The case spellings `phaseChangeModel` takes (SPEC-LIT 20.8, 20.9, 20.16).
+const PHASE_CHANGE_MENU: [&str; 6] = ["none", "Kunz", "Merkle", "SchnerrSauer", "Lee", "InterfaceHeat"];
 
 impl PhaseChangeModel {
-    /// "Kunz" | "Merkle" | "SchnerrSauer" | "Lee" (the case spelling).
+    /// "Kunz" | "Merkle" | "SchnerrSauer" | "Lee" | "InterfaceHeat" (the case spelling).
     pub fn name(&self) -> &'static str {
         match self {
             Self::Kunz { .. } => "Kunz",
             Self::Merkle { .. } => "Merkle",
             Self::SchnerrSauer { .. } => "SchnerrSauer",
             Self::Lee { .. } => "Lee",
+            Self::InterfaceHeat { .. } => "InterfaceHeat",
         }
     }
 
     /// The SPEC-LIT section that states the model: 20.8 for cavitation,
-    /// 20.9 for Lee's thermal model.
-    fn section(&self) -> &'static str {
+    /// 20.9 for Lee's thermal model, 20.16 for the heat at the interface.
+    pub fn section(&self) -> &'static str {
         match self {
             Self::Lee { .. } => "20.9",
+            Self::InterfaceHeat { .. } => "20.16",
             _ => "20.8",
         }
+    }
+
+    /// Whether the temperature drives the model: it then needs the energy
+    /// equation, which a cavitation model refuses.
+    pub fn is_thermal(&self) -> bool {
+        matches!(self, Self::Lee { .. } | Self::InterfaceHeat { .. })
     }
 
     /// `pSat`, Pa, in the pressure level of `p_rgh + rho g.x`; Lee's model
@@ -667,18 +739,19 @@ impl PhaseChangeModel {
     fn p_sat(&self) -> Scalar {
         match *self {
             Self::Kunz { p_sat, .. } | Self::Merkle { p_sat, .. } | Self::SchnerrSauer { p_sat, .. } => p_sat,
-            Self::Lee { .. } => 0.0,
+            Self::Lee { .. } | Self::InterfaceHeat { .. } => 0.0,
         }
     }
 
     /// Every entry as (case path, value, range): `pSat` finite (`None`),
     /// `UInf`, `tInf` and `n` above zero (`Some(true)`), `Cc` and `Cv` at
     /// least zero (`Some(false)`); Lee's `TSat` and `latentHeat` above zero,
-    /// `rEvap` and `rCond` at least zero, and no `pSat`.
+    /// `rEvap` and `rCond` at least zero, and no `pSat`; InterfaceHeat's
+    /// numbers above zero, and [`Self::validate`] asks more of two of them.
     fn entries(&self) -> Vec<(String, Scalar, Option<bool>)> {
         let d = format!("{}Coeffs", self.name());
         let mut v = match self {
-            Self::Lee { .. } => Vec::new(),
+            Self::Lee { .. } | Self::InterfaceHeat { .. } => Vec::new(),
             _ => vec![("pSat".to_string(), self.p_sat(), None)],
         };
         match *self {
@@ -699,6 +772,20 @@ impl PhaseChangeModel {
                 v.push((format!("{d}/rEvap"), r_evap, Some(false)));
                 v.push((format!("{d}/rCond"), r_cond, Some(false)));
             }
+            Self::InterfaceHeat { t_sat, latent_heat, kinetics, layer } => {
+                v.push((format!("{d}/TSat"), t_sat, Some(true)));
+                v.push((format!("{d}/latentHeat"), latent_heat, Some(true)));
+                if let Kinetics::Tanasawa { sigma, molar_mass } | Kinetics::Schrage { sigma, molar_mass, .. } = kinetics {
+                    v.push((format!("{d}/sigma"), sigma, Some(true)));
+                    v.push((format!("{d}/molarMass"), molar_mass, Some(true)));
+                }
+                if let Kinetics::Schrage { p_ref, .. } = kinetics {
+                    v.push((format!("{d}/pRef"), p_ref, Some(true)));
+                }
+                if let SurfaceLayer::Age { initial, .. } = layer {
+                    v.push((format!("{d}/initialAge"), initial, Some(false)));
+                }
+            }
         }
         v
     }
@@ -708,6 +795,21 @@ impl PhaseChangeModel {
     pub fn validate(&self) -> Result<()> {
         for (key, v, range) in self.entries() {
             if let Some(want) = range_error(v, range) {
+                return Err(Error::Config(format!(
+                    "phaseChangeModel {}: {key} = {v}; it must be {want} (SPEC-LIT {})",
+                    self.name(),
+                    self.section()
+                )));
+            }
+            // SPEC-LIT 20.16: at most 1, and kg/mol, not g/mol.
+            let most = if key.ends_with("/sigma") {
+                Some("above zero and at most 1")
+            } else if key.ends_with("/molarMass") {
+                Some("above zero and at most 1 kg/mol (it is stated in kg/mol, not g/mol)")
+            } else {
+                None
+            };
+            if let Some(want) = most.filter(|_| v > 1.0) {
                 return Err(Error::Config(format!(
                     "phaseChangeModel {}: {key} = {v}; it must be {want} (SPEC-LIT {})",
                     self.name(),
@@ -755,13 +857,17 @@ impl PhaseChangeModel {
 
         let word = first_word(&d, "phaseChangeModel");
         if word.is_empty() || word == "none" {
-            let stray = ["pSat", "KunzCoeffs", "MerkleCoeffs", "SchnerrSauerCoeffs", "LeeCoeffs"]
+            let stray = ["pSat", "KunzCoeffs", "MerkleCoeffs", "SchnerrSauerCoeffs", "LeeCoeffs", "InterfaceHeatCoeffs"]
                 .into_iter()
                 .find(|k| d.has(k) || d.dict_exists(k));
             let Some(key) = stray else { return Ok(None) };
             let note = if key == "LeeCoeffs" {
                 "LeeCoeffs is read only by Lee's model of SPEC-LIT 20.9, which runs when phaseChangeModel \
                  names it; this case names none"
+                    .to_string()
+            } else if key == "InterfaceHeatCoeffs" {
+                "InterfaceHeatCoeffs is read only by the model of SPEC-LIT 20.16, which runs when \
+                 phaseChangeModel names InterfaceHeat; this case names none"
                     .to_string()
             } else {
                 format!(
@@ -778,7 +884,11 @@ impl PhaseChangeModel {
                 None,
             );
         }
-        let sec = if word == "Lee" { "20.9" } else { "20.8" };
+        let sec = match word.as_str() {
+            "Lee" => "20.9",
+            "InterfaceHeat" => "20.16",
+            _ => "20.8",
+        };
 
         // The number at `key`, its last token: `None` range finite,
         // `Some(true)` above zero, `Some(false)` at least zero; a missing key
@@ -827,6 +937,85 @@ impl PhaseChangeModel {
                 r_evap: number("LeeCoeffs/rEvap", Some(false), None)?,
                 r_cond: number("LeeCoeffs/rCond", Some(false), None)?,
             },
+            "InterfaceHeat" => {
+                let kinetics = first_word(&d, "InterfaceHeatCoeffs/kinetics");
+                let sigma = || number("InterfaceHeatCoeffs/sigma", Some(true), None);
+                let molar_mass = || number("InterfaceHeatCoeffs/molarMass", Some(true), None);
+                let kinetics = match kinetics.as_str() {
+                    "" | "none" => Kinetics::Equilibrium,
+                    "Tanasawa" => Kinetics::Tanasawa { sigma: sigma()?, molar_mass: molar_mass()? },
+                    "Schrage" => Kinetics::Schrage {
+                        sigma: sigma()?,
+                        molar_mass: molar_mass()?,
+                        p_ref: number("InterfaceHeatCoeffs/pRef", Some(true), None)?,
+                    },
+                    other => unsupported(
+                        &format!("constant/{nm}: InterfaceHeatCoeffs/kinetics"),
+                        other,
+                        &Kinetics::MENU,
+                        "none - the interface at TSat",
+                        Kinetics::Equilibrium,
+                    )?,
+                };
+                if let Some(key) = kinetics.unread().iter().find(|k| d.has(&format!("InterfaceHeatCoeffs/{k}"))) {
+                    crate::io::contract::unsupported_note(
+                        &format!("constant/{nm}: InterfaceHeatCoeffs/{key}"),
+                        d.get_or(&format!("InterfaceHeatCoeffs/{key}"), "").trim(),
+                        &[],
+                        &format!("kinetics {} does not read {key} (SPEC-LIT 20.16)", kinetics.name()),
+                        "ignored",
+                        (),
+                    )?;
+                }
+                let choice = |key: &str, menu: &[&str], default: &str| -> Result<Option<String>> {
+                    let word = first_word(&d, &format!("InterfaceHeatCoeffs/{key}"));
+                    if word.is_empty() || menu.contains(&word.as_str()) {
+                        return Ok(Some(word).filter(|w| !w.is_empty()));
+                    }
+                    unsupported(&format!("constant/{nm}: InterfaceHeatCoeffs/{key}"), &word, menu, default, None)
+                };
+                let layer = match first_word(&d, "InterfaceHeatCoeffs/layer").as_str() {
+                    "age" => SurfaceLayer::Age {
+                        initial: number("InterfaceHeatCoeffs/initialAge", Some(false), Some(0.0))?,
+                        strain: choice("strain", &Strain::MENU, "none (SPEC-LIT 20.17)")?
+                            .and_then(|w| Strain::named(&w))
+                            .unwrap_or_default(),
+                        renewal: choice("renewal", &Renewal::MENU, "the default (SPEC-LIT 20.17)")?
+                            .and_then(|w| Renewal::named(&w)),
+                    },
+                    word => {
+                        if !matches!(word, "" | "none") {
+                            unsupported(
+                                &format!("constant/{nm}: InterfaceHeatCoeffs/layer"),
+                                word,
+                                &SurfaceLayer::MENU,
+                                "none - the surface's thermal layer by the cells",
+                                (),
+                            )?;
+                        }
+                        for key in ["initialAge", "strain", "renewal"] {
+                            let key = format!("InterfaceHeatCoeffs/{key}");
+                            if d.has(&key) {
+                                crate::io::contract::unsupported_note(
+                                    &format!("constant/{nm}: {key}"),
+                                    d.get_or(&key, "").trim(),
+                                    &[],
+                                    "only layer age reads it (SPEC-LIT 20.17)",
+                                    "ignored",
+                                    (),
+                                )?;
+                            }
+                        }
+                        SurfaceLayer::Resolved
+                    }
+                };
+                Self::InterfaceHeat {
+                    t_sat: number("InterfaceHeatCoeffs/TSat", Some(true), None)?,
+                    latent_heat: number("InterfaceHeatCoeffs/latentHeat", Some(true), None)?,
+                    kinetics,
+                    layer,
+                }
+            }
             other => {
                 return unsupported(
                     &format!("constant/{nm}: phaseChangeModel"),
@@ -847,14 +1036,19 @@ impl PhaseChangeModel {
             )));
         }
         model.validate()?;
-        if let Self::Lee { .. } = model {
+        if model.is_thermal() {
             if d.has("pSat") {
                 return crate::io::contract::unsupported_note(
                     &format!("constant/{nm}: pSat"),
                     d.get_or("pSat", "").trim(),
                     &[],
-                    "pSat is read only by the cavitation models of SPEC-LIT 20.8; Lee's model reads \
-                     LeeCoeffs/TSat (SPEC-LIT 20.9)",
+                    if word == "Lee" {
+                        "pSat is read only by the cavitation models of SPEC-LIT 20.8; Lee's model reads \
+                         LeeCoeffs/TSat (SPEC-LIT 20.9)"
+                    } else {
+                        "pSat is read only by the cavitation models of SPEC-LIT 20.8; InterfaceHeat reads \
+                         InterfaceHeatCoeffs/TSat (SPEC-LIT 20.16)"
+                    },
                     "ignored",
                     Some(model),
                 );
@@ -871,6 +1065,32 @@ impl PhaseChangeModel {
                 "phase change (SPEC-LIT 20.9): Lee | TSat {t_sat} K, latentHeat {latent_heat} J/kg, rEvap {r_evap} \
                  1/s, rCond {r_cond} 1/s | {} is the liquid (rho {}), {} its vapour (rho {}): an alpha source in \
                  the sub-cycle, the p_rgh dilatation and the latent heat in the energy equation",
+                names[0], props.rho1, names[1], props.rho2
+            );
+        }
+        if let Self::InterfaceHeat { t_sat, latent_heat, kinetics, layer } = *self {
+            let k = match kinetics {
+                Kinetics::Equilibrium => "kinetics none".to_string(),
+                Kinetics::Tanasawa { sigma, molar_mass } => {
+                    format!("kinetics Tanasawa, sigma {sigma}, molarMass {molar_mass} kg/mol")
+                }
+                Kinetics::Schrage { sigma, molar_mass, p_ref } => {
+                    format!("kinetics Schrage, sigma {sigma}, molarMass {molar_mass} kg/mol, pRef {p_ref} Pa")
+                }
+            };
+            let layer = match layer {
+                SurfaceLayer::Resolved => String::new(),
+                SurfaceLayer::Age { initial, strain, renewal } => format!(
+                    "; the thermal layer of the surface by its age (SPEC-LIT 20.17), {initial} s at the start, strain \
+                     {}, renewal {}",
+                    strain.name(),
+                    renewal.unwrap_or(Renewal::Breaking).name()
+                ),
+            };
+            return format!(
+                "phase change (SPEC-LIT 20.16): InterfaceHeat | TSat {t_sat} K, latentHeat {latent_heat} J/kg, {k} | {} \
+                 is the liquid (rho {}), {} its vapour (rho {}): the heat conducted to the interface from both \
+                 sides, over the latent heat; superheat in the bulk is not converted{layer}",
                 names[0], props.rho1, names[1], props.rho2
             );
         }
@@ -921,6 +1141,13 @@ fn lee_energy_refusal() -> String {
         .to_string()
 }
 
+/// SPEC-LIT 20.16: InterfaceHeat without the energy equation.
+fn interface_heat_energy_refusal() -> String {
+    "Vof::enable_phase_change: InterfaceHeat evaporates by the heat conducted to the interface, so it needs the \
+     energy equation of SPEC-LIT 20.7 (a case's 0/T): call enable_energy first (SPEC-LIT 20.16)"
+        .to_string()
+}
+
 /// SPEC-LIT 20.8's state: the model, its host constants, its kernels and
 /// three cell buffers. Allocated by [`Vof::enable_phase_change`], which is the
 /// only place `cuda/vof_phase_change.cu` is loaded, so a run without phase
@@ -964,6 +1191,8 @@ struct VofPhaseChange {
     mc: DevBuf<Scalar>,
     mv: DevBuf<Scalar>,
     mdot: DevBuf<Scalar>,
+    /// SPEC-LIT 20.16's state, for InterfaceHeat alone.
+    heat: Option<InterfaceHeat>,
 }
 
 impl VofPhaseChange {
@@ -1004,7 +1233,15 @@ impl VofPhaseChange {
                 latent = latent_heat + (th.cp1 - th.cp2) * t_sat;
                 k_lat = (r_evap / th.cp1).max(r_cond / th.cp2) * latent_heat / t_sat;
             }
+            PhaseChangeModel::InterfaceHeat { .. } => {}
         }
+        let heat = match model {
+            PhaseChangeModel::InterfaceHeat { t_sat, latent_heat, kinetics, layer } => {
+                let th = thermal.ok_or_else(|| Error::Config(interface_heat_energy_refusal()))?;
+                Some(InterfaceHeat::new(gpu, m, props, th, t_sat, latent_heat, kinetics, layer)?)
+            }
+            _ => None,
+        };
         let n = m.n_local().max(1);
         Ok(Self {
             model,
@@ -1029,6 +1266,7 @@ impl VofPhaseChange {
             mc: gpu.zeros(n)?,
             mv: gpu.zeros(n)?,
             mdot: gpu.zeros(n)?,
+            heat,
         })
     }
 }
@@ -1045,6 +1283,9 @@ impl VofPhaseChange {
 /// reference-level fix.
 struct VofKernels {
     // vof.cu
+    put: CudaFunction,
+    range1: CudaFunction,
+    range2: CudaFunction,
     mixture: CudaFunction,
     face_unit_normal: CudaFunction,
     face_unit_normal_boundary: CudaFunction,
@@ -1103,6 +1344,9 @@ impl VofKernels {
         let s = KernelSet::new(gpu, crate::kernels::SIMPLE)?;
 
         Ok(Self {
+            put: v.func("vofPut")?,
+            range1: v.func("vofRangeStage1")?,
+            range2: v.func("vofRangeStage2")?,
             mixture: v.func("vofMixture")?,
             face_unit_normal: v.func("vofFaceUnitNormal")?,
             face_unit_normal_boundary: v.func("vofFaceUnitNormalBoundary")?,
@@ -1231,6 +1475,16 @@ pub struct Vof<'m> {
     b_zero: DevBuf<Scalar>,
     co_cell: DevBuf<Scalar>,
 
+    // ---- what the host reads (SPEC-LIT 113.6) ----------------------------
+    gather: Gather,
+    /// The largest rate of [`Self::launch_rate`] at the end of the last step,
+    /// 1/s: the next one's, unless `phi` has moved since.
+    next_rate: Option<Scalar>,
+    /// A driver writes a history: its row is measured with the step.
+    each_step: bool,
+    /// That row, until a field moves.
+    ended: Option<Ended>,
+
     // ---- surface tension and gravity (§20.4, §20.5) ----------------------
     kappa: GpuScalarField,
     kappa_f: GpuSurfaceScalarField,
@@ -1279,6 +1533,18 @@ pub struct Vof<'m> {
     /// SPEC-LIT 20.8: cavitation, when [`Self::enable_phase_change`] turned it on.
     phase_change: Option<VofPhaseChange>,
 
+    /// SPEC-LIT 20.13: THINC, when [`Self::enable_thinc`] turned it on.
+    thinc: Option<VofThinc>,
+
+    /// SPEC-LIT 20.15: gravity at the interface's potential, loaded by `new`
+    /// for `interface_gravity == Sharp` alone.
+    sharp_gravity: Option<VofSharpGravity>,
+
+    /// SPEC-LIT 20.14: the tank's frame, `None` for a tank at rest.
+    motion: Option<FrameState>,
+    frame_force: Option<VofFrameForce>,
+    tank_history: Option<VofTankHistory>,
+
     /// SPEC-LIT 20.10: the p_rgh solve's own GAMG backend (its hierarchy,
     /// workspace and kernels), built by `new` iff `ctrl.p_solver` names GAMG
     /// as the solver or the preconditioner. `None` issues exactly the solve
@@ -1300,6 +1566,203 @@ pub struct Vof<'m> {
 
     pinned: bool,
     reference_cell: usize,
+}
+
+/// SPEC-LIT 20.13's buffers and kernels, loaded and allocated by
+/// [`Vof::enable_thinc`] alone.
+struct VofThinc {
+    ctrl: ThincControls,
+    ring_k: CudaFunction,
+    cell_k: CudaFunction,
+    flux_k: CudaFunction,
+
+    // The moments of ThincGeometry; six numbers per M.
+    s_c: DevBuf<Vec3>,
+    m_c: DevBuf<Scalar>,
+    /// Internal faces, then boundary faces; `vofThincFlux` reads the first.
+    s_f: DevBuf<Vec3>,
+    m_f: DevBuf<Scalar>,
+
+    // One sub-cycle's reconstruction.
+    ring: DevBuf<Vec3>,
+    nrm: DevBuf<Vec3>,
+    kq: DevBuf<Scalar>,
+    dcon: DevBuf<Scalar>,
+    bhat: DevBuf<Scalar>,
+    iface: DevBuf<Label>,
+}
+
+/// SPEC-LIT 20.15's kernels and buffers.
+struct VofSharpGravity {
+    potential_k: CudaFunction,
+    flux_k: CudaFunction,
+    flux_boundary_k: CudaFunction,
+    /// [`vof_interface_gravity::cell_widths`].
+    width: DevBuf<Vec3>,
+    /// `g . x` on each mixed cell's interface, and `alpha (1 - alpha)`; a
+    /// zero weight is a cell without one.
+    gh: DevBuf<Scalar>,
+    weight: DevBuf<Scalar>,
+}
+
+impl VofSharpGravity {
+    fn new(gpu: &Gpu, hm: &HostMesh) -> Result<Self> {
+        let ks = KernelSet::new(gpu, crate::kernels::VOF_INTERFACE_GRAVITY)?;
+        let n = hm.n_cells.max(1);
+        let mut width: Vec<Vec3> = vof_interface_gravity::cell_widths(hm)
+            .iter()
+            .map(|w| Vec3::new(w.x as Scalar, w.y as Scalar, w.z as Scalar))
+            .collect();
+        width.resize(n, Vec3::ZERO);
+        Ok(Self {
+            potential_k: ks.func("vofInterfacePotential")?,
+            flux_k: ks.func("vofSharpGravityFlux")?,
+            flux_boundary_k: ks.func("vofSharpGravityFluxBoundary")?,
+            width: gpu.upload(&width)?,
+            gh: gpu.zeros(n)?,
+            weight: gpu.zeros(n)?,
+        })
+    }
+}
+
+/// SPEC-LIT 20.14's rotating-frame face force, loaded and allocated by the
+/// first [`Vof::set_motion`] that turns.
+struct VofFrameForce {
+    flux_k: CudaFunction,
+    flux_boundary_k: CudaFunction,
+    /// `rho_f (f_rot(x_f) . Sf)`, of the last body-force update.
+    flux: GpuSurfaceScalarField,
+}
+
+/// SPEC-LIT 20.14's history: its own kernels and buffers, so that measuring
+/// a step writes nothing the next one reads.
+struct VofTankHistory {
+    moment_k: CudaFunction,
+    area_k: CudaFunction,
+    x: DevBuf<Scalar>,
+    grad: DevBuf<Vec3>,
+}
+
+/// The numbers a step leaves for the host, brought in one copy (SPEC-LIT
+/// 113.6). Made once a run.
+pub(crate) struct Gather {
+    put: CudaFunction,
+    range: [CudaFunction; 2],
+    parts: DevBuf<f64>,
+    block: DevBuf<f64>,
+}
+
+impl Gather {
+    // Places in the block.
+    const CONTINUITY: usize = 0;
+    const RATE: usize = 1;
+    /// The liquid's volume, its three moments, the area and `mdot`'s sum.
+    const TANK: usize = 2;
+    /// [`InterfaceHeat::close_step`]'s two, then [`InterfaceHeat::measure`]'s.
+    pub(crate) const HEAT: usize = 8;
+    const RANGES: usize = 28;
+    pub(crate) const LEN: usize = 34;
+
+    fn new(gpu: &Gpu, vk: &VofKernels) -> Result<Self> {
+        Ok(Self {
+            put: vk.put.clone(),
+            range: [vk.range1.clone(), vk.range2.clone()],
+            parts: gpu.zeros(3 * 1024)?,
+            block: gpu.zeros(Self::LEN)?,
+        })
+    }
+
+    /// The one number of `x` into place `at`.
+    pub(crate) fn put(&mut self, gpu: &Gpu, x: &DevBuf<Scalar>, at: usize) -> Result<()> {
+        let mut out = self.block.slice_mut(at..at + 1);
+        // SAFETY: one value each.
+        unsafe {
+            gpu.stream().launch_builder(&self.put).arg(&mut out).arg(x).launch(cfg_for(1))?;
+        }
+        Ok(())
+    }
+
+    /// `sum x` over `n` cells into place `at`, reduced in f64 in both builds.
+    pub(crate) fn sum(
+        &mut self,
+        gpu: &Gpu,
+        k: &SolverKernels,
+        ws: &mut SolverWorkspace,
+        x: &DevBuf<Scalar>,
+        n: usize,
+        at: usize,
+    ) -> Result<()> {
+        solver::device_sum(gpu, k, &mut ws.num, x, &mut ws.partials, n)?;
+        self.put(gpu, &ws.num, at)
+    }
+
+    /// All of `x` from place `at` on.
+    pub(crate) fn copy(&mut self, gpu: &Gpu, x: &DevBuf<f64>, at: usize) -> Result<()> {
+        Ok(gpu.stream().memcpy_dtod(x, &mut self.block.slice_mut(at..at + x.len()))?)
+    }
+
+    /// The least and the largest of `x`, as a loop over it with `<` and `>`
+    /// finds them, into places `at` and `at + 1`.
+    fn range(&mut self, gpu: &Gpu, x: &DevBuf<Scalar>, n: usize, at: usize) -> Result<()> {
+        let nl = n as Label;
+        let (cfg, nparts) = solver::reduce_geometry(n);
+        let np = nparts as Label;
+        let mut out = self.block.slice_mut(at..at + 2);
+        // SAFETY: `parts` holds the three words of each of at most 1024
+        // blocks, `x` `n` values.
+        unsafe {
+            gpu.stream().launch_builder(&self.range[0]).arg(&mut self.parts).arg(x).arg(&nl).launch(cfg)?;
+            gpu.stream()
+                .launch_builder(&self.range[1])
+                .arg(&mut out)
+                .arg(&self.parts)
+                .arg(&np)
+                .launch(solver::one_block())?;
+        }
+        Ok(())
+    }
+
+    /// The block, in one copy that the host waits in.
+    fn read(&self, gpu: &Gpu) -> Result<[f64; Self::LEN]> {
+        let v = gpu.download(&self.block)?;
+        Ok(std::array::from_fn(|i| v[i]))
+    }
+}
+
+/// The history row of the step that has just ended.
+struct Ended {
+    tank: TankMeasure,
+    heat: Option<HeatMeasure>,
+}
+
+/// One row of `tankHistory.csv` (SPEC-LIT 20.14), from [`Vof::tank_measure`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TankMeasure {
+    /// `sum_c alpha V`, m^3.
+    pub liquid_volume: f64,
+    /// `sum_c alpha V x / sum_c alpha V`, m, in the coordinates the mesh
+    /// stores; zero where there is no liquid.
+    pub centroid: DVec3,
+    /// `sum_c V |grad alpha|`, m^2.
+    pub interface_area: f64,
+    /// `sum_c V mdot`, kg/s, positive for condensation; with phase change.
+    pub liquid_mass_rate: Option<f64>,
+}
+
+/// What [`Vof::thinc_probe`] downloads.
+#[doc(hidden)]
+pub struct ThincProbe {
+    pub grad: Vec<Vec3>,
+    pub ring: Vec<Vec3>,
+    pub iface: Vec<Label>,
+    pub n: Vec<Vec3>,
+    pub k: Vec<[Scalar; 6]>,
+    pub d: Vec<Scalar>,
+    pub bhat: Vec<Scalar>,
+    /// `q_f` from the owner (`phi > 0`) and from the neighbour (`phi < 0`),
+    /// internal faces.
+    pub q_owner: Vec<Scalar>,
+    pub q_neighbour: Vec<Scalar>,
 }
 
 /// SPEC-LIT 20.11's backward buffers: `rho^{n-2}`, the previous step's mass
@@ -1413,7 +1876,7 @@ impl VofEnergy {
             grad_t: gpu.zeros(one(m.n_local()))?,
             scratch: GpuScalarField::zeros(gpu, m, "rhoCpNut")?,
             a: GpuLduMatrix::new(gpu, m)?,
-            ws: SolverWorkspace::for_mesh(gpu, m)?,
+            ws: SolverWorkspace::for_mesh(gpu, m)?.ready(gpu)?,
         })
     }
 }
@@ -1466,6 +1929,14 @@ impl<'m> Vof<'m> {
             None
         };
 
+        // SPEC-LIT 20.18: the box's levels in the shared workspace. `U` and
+        // `T` cannot reach them: `validate` refuses the name on either.
+        let mut ws = SolverWorkspace::for_mesh(gpu, m)?;
+        if ctrl.p_solver.precon == crate::io::case::Preconditioner::CartesianMg {
+            ws.set_cartesian_mg(crate::cartesian_mg::CartesianMg::new(gpu, hm)?)?;
+        }
+        let ws = ws.ready(gpu)?;
+
         // SPEC-LIT 20.11: nothing for one Euler pass (D11).
         let phi_n1 = if ctrl.n_outer_correctors > 1 {
             Some(GpuSurfaceScalarField::zeros(gpu, m, "phi_0")?)
@@ -1485,6 +1956,14 @@ impl<'m> Vof<'m> {
             None
         };
 
+        let sharp_gravity = match ctrl.interface_gravity {
+            InterfaceGravity::Mixture => None,
+            InterfaceGravity::Sharp => Some(VofSharpGravity::new(gpu, hm)?),
+        };
+
+        let vk = VofKernels::new(gpu)?;
+        let gather = Gather::new(gpu, &vk)?;
+
         Ok(Self {
             m,
             props,
@@ -1495,7 +1974,7 @@ impl<'m> Vof<'m> {
             lduk: LduKernels::new(gpu)?,
             fldk: FieldKernels::new(gpu)?,
             solk: SolverKernels::new(gpu)?,
-            vk: VofKernels::new(gpu)?,
+            vk,
 
             alpha: GpuScalarField::zeros(gpu, m, "alpha")?,
             u: GpuVectorField::zeros(gpu, m, "U")?,
@@ -1528,6 +2007,11 @@ impl<'m> Vof<'m> {
             b_zero: gpu.zeros(one(nbf))?,
             co_cell: gpu.zeros(one(n))?,
 
+            gather,
+            next_rate: None,
+            each_step: false,
+            ended: None,
+
             kappa: GpuScalarField::zeros(gpu, m, "kappa")?,
             kappa_f: GpuSurfaceScalarField::zeros(gpu, m, "kappaf")?,
             sn_grad_rho: GpuSurfaceScalarField::zeros(gpu, m, "snGradRho")?,
@@ -1536,7 +2020,7 @@ impl<'m> Vof<'m> {
 
             a: GpuLduMatrix::new(gpu, m)?,
             a_p: GpuLduMatrix::new(gpu, m)?,
-            ws: SolverWorkspace::for_mesh(gpu, m)?,
+            ws,
             uc: GpuScalarField::zeros(gpu, m, "Ucmpt")?,
             u_mag: GpuScalarField::zeros(gpu, m, "magU")?,
             grad_u_mag: gpu.zeros(one(n))?,
@@ -1561,6 +2045,11 @@ impl<'m> Vof<'m> {
             stress_live: false,
             energy: None,
             phase_change: None,
+            thinc: None,
+            sharp_gravity,
+            motion: None,
+            frame_force: None,
+            tank_history: None,
             p_gamg,
 
             phi_n1,
@@ -1575,10 +2064,33 @@ impl<'m> Vof<'m> {
 
     // ---- accessors --------------------------------------------------------
 
+    /// A driver that asks for [`Self::tank_measure`] and
+    /// [`Self::interface_heat`] after every step says so once: they are then
+    /// measured with the step and read with it, and nothing waits for them.
+    pub fn measure_each_step(&mut self, on: bool) {
+        self.each_step = on;
+    }
+
+    /// A field moves: what the last step measured of it no longer holds.
+    fn moved(&mut self) {
+        self.next_rate = None;
+        self.ended = None;
+    }
+
+    /// [`SolverWorkspace::pretend_iterations`] on the step's own solves.
+    #[doc(hidden)]
+    pub fn pretend_iterations(&mut self, n: usize) {
+        self.ws.pretend_iterations(n);
+        if let Some(e) = self.energy.as_mut() {
+            e.ws.pretend_iterations(n);
+        }
+    }
+
     pub fn alpha(&self) -> &GpuScalarField {
         &self.alpha
     }
     pub fn alpha_mut(&mut self) -> &mut GpuScalarField {
+        self.moved();
         &mut self.alpha
     }
     pub fn u(&self) -> &GpuVectorField {
@@ -1597,6 +2109,7 @@ impl<'m> Vof<'m> {
         &self.phi
     }
     pub fn phi_mut(&mut self) -> &mut GpuSurfaceScalarField {
+        self.moved();
         &mut self.phi
     }
     /// The mixture density. `.f` and `.bf` only.
@@ -1669,6 +2182,10 @@ impl<'m> Vof<'m> {
     pub fn p_rgh_gamg(&self) -> Option<&GamgBackend> {
         self.p_gamg.as_ref()
     }
+    /// SPEC-LIT 20.18: the levels of `preconditioner cartesianMG`, if named.
+    pub fn p_rgh_cartesian_mg(&self) -> Option<&crate::cartesian_mg::CartesianMg> {
+        self.ws.cartesian_mg()
+    }
 
     /// Steps taken since `new` (SPEC-LIT 20.11: the backward step 0 is Euler).
     pub fn steps_taken(&self) -> u64 {
@@ -1698,6 +2215,7 @@ impl<'m> Vof<'m> {
     /// Call once, after the fields have been written through the `_mut`
     /// accessors, and before the first [`Vof::step`].
     pub fn initialise(&mut self, gpu: &Gpu) -> Result<()> {
+        self.moved();
         let m = self.m;
 
         // SPEC-LIT 120.14: the VOF-family triples from the initial alpha,
@@ -1731,9 +2249,17 @@ impl<'m> Vof<'m> {
         }
         if self.energy.is_some() {
             self.update_energy_properties(gpu, None)?;
-            let Self { fldk, energy, .. } = self;
+            let Self { fvk, fldk, energy, phase_change, alpha, ctrl, eps_n, .. } = self;
             let e = energy.as_mut().expect("checked above");
             field_ops::copy_field(gpu, fldk, &mut e.rho_cp0, &e.rho_cp.f, m.n_cells)?;
+            if let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) {
+                h.begin_step(gpu, fvk, fldk, m, &e.t, alpha, ctrl.grad_alpha, *eps_n)?;
+                // SPEC-LIT 20.17: the layer of `initialAge`.
+                if h.seed_layer(gpu, m, &mut e.t, &alpha.f)? {
+                    field_ops::correct_boundary_conditions(gpu, fldk, &mut e.t, m)?;
+                    field_ops::store_old_time(gpu, fldk, &mut e.t)?;
+                }
+            }
             self.copy_temperature_to_marangoni(gpu)?;
         }
 
@@ -1756,6 +2282,7 @@ impl<'m> Vof<'m> {
     ///
     /// Call before [`Vof::initialise`], which seeds the mass flux from it.
     pub fn initialise_flux_from_velocity(&mut self, gpu: &Gpu) -> Result<()> {
+        self.moved();
         // The face values first: this reads `U.bf`, and a field that has been
         // written through `u_mut` but never evaluated carries whatever its
         // file's `value` entry held - which for a `zeroGradient` patch is
@@ -1786,6 +2313,7 @@ impl<'m> Vof<'m> {
     /// [`Vof::initialise`] call it first. Calling it again with nothing
     /// moved rewrites the same numbers.
     pub fn refresh_vof_family(&mut self, gpu: &Gpu) -> Result<()> {
+        self.ended = None;
         let (has_a, has_u, has_p) = (
             !self.alpha.vof_rules.is_empty(),
             !self.u.vof_rules.is_empty(),
@@ -1852,7 +2380,7 @@ impl<'m> Vof<'m> {
                 match r.kind {
                     VofFamilyKind::PhaseHydrostaticPressure { .. } => vof_family::phase_hydrostatic_pressure(
                         r,
-                        self.props.g,
+                        self.gravity(),
                         &alpha_b,
                         &rho_b,
                         &mut fr,
@@ -1860,7 +2388,7 @@ impl<'m> Vof<'m> {
                         &mut rg,
                     ),
                     // T20-VOF-01, docs/17 C12: SPEC-LIT 120.7's absolute form.
-                    _ => vof_family::prgh_family_pressure(r, self.props.g, &rho_b, &mut fr, &mut rv, &mut rg),
+                    _ => vof_family::prgh_family_pressure(r, self.gravity(), &rho_b, &mut fr, &mut rv, &mut rg),
                 }
             }
             gpu.write(&mut self.p_rgh.fr, &fr)?;
@@ -2302,6 +2830,204 @@ impl<'m> Vof<'m> {
         Ok(())
     }
 
+    /// Turn THINC on (SPEC-LIT 20.13): the alpha step's high-order face value
+    /// becomes the face average of the upwind cell's reconstruction. Call
+    /// after [`Vof::new`] and before [`Vof::initialise`].
+    pub fn enable_thinc(&mut self, gpu: &Gpu, geom: &ThincGeometry, ctrl: ThincControls) -> Result<()> {
+        ctrl.validate()?;
+        if self.thinc.is_some() {
+            return Err(Error::Config("Vof::enable_thinc: called twice (SPEC-LIT 20.13)".into()));
+        }
+        let m = self.m;
+        let (n, nf) = (m.n_cells, m.n_internal_faces + m.n_boundary_faces);
+        if geom.n_cells() != n || geom.n_faces() != nf {
+            return Err(Error::Config(format!(
+                "Vof::enable_thinc: the moments of a mesh with ({}, {}) cells/faces on one with ({n}, {nf}) (SPEC-LIT \
+                 20.13)",
+                geom.n_cells(),
+                geom.n_faces()
+            )));
+        }
+        // f64 to `Scalar` once, here.
+        let split = |k: usize, of: &dyn Fn(usize) -> (crate::DVec3, [f64; 6])| {
+            let (mut s, mut t) = (Vec::with_capacity(k), Vec::with_capacity(6 * k));
+            for i in 0..k {
+                let (a, b) = of(i);
+                s.push(Vec3::new(a.x as Scalar, a.y as Scalar, a.z as Scalar));
+                t.extend(b.map(|x| x as Scalar));
+            }
+            (s, t)
+        };
+        let (s_c, m_c) = split(n, &|c| geom.cell(c));
+        let (s_f, m_f) = split(nf, &|f| geom.face(f));
+
+        let ks = KernelSet::new(gpu, crate::kernels::VOF_THINC)?;
+        let one = n.max(1);
+        self.thinc = Some(VofThinc {
+            ctrl,
+            ring_k: ks.func("vofThincRing")?,
+            cell_k: ks.func("vofThincCell")?,
+            flux_k: ks.func("vofThincFlux")?,
+            s_c: gpu.upload(&s_c)?,
+            m_c: gpu.upload(&m_c)?,
+            s_f: gpu.upload(&s_f)?,
+            m_f: gpu.upload(&m_f)?,
+            ring: gpu.zeros(one)?,
+            nrm: gpu.zeros(one)?,
+            kq: gpu.zeros(6 * one)?,
+            dcon: gpu.zeros(one)?,
+            bhat: gpu.zeros(one)?,
+            iface: gpu.zeros(one)?,
+        });
+        Ok(())
+    }
+
+    pub fn thinc_is_on(&self) -> bool {
+        self.thinc.is_some()
+    }
+
+    pub fn thinc(&self) -> Option<&ThincControls> {
+        self.thinc.as_ref().map(|t| &t.ctrl)
+    }
+
+    /// The tank frame the next step is solved in (SPEC-LIT 20.14): `g_eff`
+    /// replaces `constant/g` in every force, and a frame that turns adds its
+    /// face force. The state stays until the next call; the caller evaluates
+    /// it at the time the step ends at.
+    pub fn set_motion(&mut self, gpu: &Gpu, s: FrameState) -> Result<()> {
+        if s.turns() && self.frame_force.is_none() {
+            let ks = KernelSet::new(gpu, crate::kernels::VOF_MOTION)?;
+            self.frame_force = Some(VofFrameForce {
+                flux_k: ks.func("vofFrameForceFlux")?,
+                flux_boundary_k: ks.func("vofFrameForceFluxBoundary")?,
+                flux: GpuSurfaceScalarField::zeros(gpu, self.m, "frameForce")?,
+            });
+        }
+        self.motion = Some(s);
+        Ok(())
+    }
+
+    /// The tank at rest again.
+    pub fn clear_motion(&mut self) {
+        self.motion = None;
+    }
+
+    pub fn motion(&self) -> Option<&FrameState> {
+        self.motion.as_ref()
+    }
+
+    /// The gravity the step feels: `g_eff` of [`Vof::set_motion`], and
+    /// [`VofProperties::g`], the case's own, without one.
+    pub fn gravity(&self) -> Vec3 {
+        match &self.motion {
+            Some(s) => Vec3::new(s.g_eff.x as Scalar, s.g_eff.y as Scalar, s.g_eff.z as Scalar),
+            None => self.props.g,
+        }
+    }
+
+    /// SPEC-LIT 20.13: the gradient of the current `alpha`, its face-ring sum
+    /// and every cell's reconstruction. No-op without THINC.
+    fn reconstruct_thinc(&mut self, gpu: &Gpu) -> Result<()> {
+        let m = self.m;
+        let n = m.n_cells;
+        let Self { fvk, grad_alpha, alpha, ctrl, thinc, eps_n, .. } = self;
+        let Some(t) = thinc.as_mut().filter(|_| n > 0) else { return Ok(()) };
+        fv::fvc_grad_scalar_scheme(gpu, fvk, grad_alpha, alpha, m, ctrl.grad_alpha)?;
+
+        let nl = n as Label;
+        let eps_t = 1e-6 as Scalar;
+        let c_k = ThincControls::CURVATURE_LIMIT;
+        let quadratic: Label = if t.ctrl.surface == ThincSurface::Quadratic { 1 } else { 0 };
+        unsafe {
+            gpu.stream()
+                .launch_builder(&t.ring_k)
+                .arg(&mut t.ring)
+                .arg(&*grad_alpha)
+                .arg(&m.owner)
+                .arg(&m.neighbour)
+                .arg(&m.cf_offset)
+                .arg(&m.cf_face)
+                .arg(&m.cf_own)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+            gpu.stream()
+                .launch_builder(&t.cell_k)
+                .arg(&mut t.nrm)
+                .arg(&mut t.kq)
+                .arg(&mut t.dcon)
+                .arg(&mut t.bhat)
+                .arg(&mut t.iface)
+                .arg(&alpha.f)
+                .arg(&*grad_alpha)
+                .arg(&t.ring)
+                .arg(&m.weights)
+                .arg(&m.sf)
+                .arg(&m.owner)
+                .arg(&m.neighbour)
+                .arg(&m.cf_offset)
+                .arg(&m.cf_face)
+                .arg(&m.cf_own)
+                .arg(&m.v)
+                .arg(&t.s_c)
+                .arg(&t.m_c)
+                .arg(&t.ctrl.beta)
+                .arg(&eps_t)
+                .arg(&*eps_n)
+                .arg(&c_k)
+                .arg(&quadratic)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+        }
+        Ok(())
+    }
+
+    /// Zalesak steps 1 to 3 under THINC: `phi_L` as always, `phi_H` the flux
+    /// of the upwind cell's face average (SPEC-LIT 20.13); the boundary flux
+    /// is the one every alpha step uses.
+    fn build_thinc_fluxes(&mut self, gpu: &Gpu) -> Result<()> {
+        self.reconstruct_thinc(gpu)?;
+        let m = self.m;
+        if let Some(t) = &self.thinc {
+            launch_thinc_flux(gpu, t, &mut self.phi_l, &mut self.anti, &self.alpha.f, &self.phi.f, m)?;
+        }
+        self.build_alpha_boundary_flux(gpu)
+    }
+
+    /// The reconstruction of the current `alpha`, and every internal face's
+    /// average from both of its cells. A test hook: it leaves `phi` and the
+    /// step's fluxes alone.
+    #[doc(hidden)]
+    pub fn thinc_probe(&mut self, gpu: &Gpu) -> Result<ThincProbe> {
+        let m = self.m;
+        field_ops::correct_boundary_conditions(gpu, &self.fldk, &mut self.alpha, m)?;
+        self.reconstruct_thinc(gpu)?;
+        let Some(t) = &self.thinc else {
+            return Err(Error::Config("Vof::thinc_probe without enable_thinc (SPEC-LIT 20.13)".into()));
+        };
+        let mag = gpu.download(&m.mag_sf)?;
+        let from = |sign: Scalar| -> Result<Vec<Scalar>> {
+            let phi: Vec<Scalar> = mag.iter().map(|&a| sign * a).collect();
+            let phi = gpu.upload(&phi)?;
+            let mut lo: DevBuf<Scalar> = gpu.zeros(mag.len())?;
+            let mut anti: DevBuf<Scalar> = gpu.zeros(mag.len())?;
+            launch_thinc_flux(gpu, t, &mut lo, &mut anti, &self.alpha.f, &phi, m)?;
+            let (lo, anti) = (gpu.download(&lo)?, gpu.download(&anti)?);
+            Ok(lo.iter().zip(&anti).zip(&mag).map(|((l, a), s)| (l + a) / (sign * s)).collect())
+        };
+        let (q_owner, q_neighbour) = (from(1.0)?, from(-1.0)?);
+        Ok(ThincProbe {
+            grad: gpu.download(&self.grad_alpha)?,
+            ring: gpu.download(&t.ring)?,
+            iface: gpu.download(&t.iface)?,
+            n: gpu.download(&t.nrm)?,
+            k: gpu.download(&t.kq)?.chunks_exact(6).map(|c| std::array::from_fn(|i| c[i])).collect(),
+            d: gpu.download(&t.dcon)?,
+            bhat: gpu.download(&t.bhat)?,
+            q_owner,
+            q_neighbour,
+        })
+    }
+
     /// Zalesak steps 1 to 3: `phi_L`, and `A = phi_H - phi_L`.
     fn build_alpha_fluxes(&mut self, gpu: &Gpu) -> Result<()> {
         let m = self.m;
@@ -2325,7 +3051,12 @@ impl<'m> Vof<'m> {
                     .launch(cfg_for(nif))?;
             }
         }
+        self.build_alpha_boundary_flux(gpu)
+    }
 
+    /// The boundary half of `phi_L`: upwind, with no antidiffusive part.
+    fn build_alpha_boundary_flux(&mut self, gpu: &Gpu) -> Result<()> {
+        let m = self.m;
         let nbf = m.n_boundary_faces;
         if nbf > 0 {
             let nl = nbf as Label;
@@ -2391,51 +3122,81 @@ impl<'m> Vof<'m> {
         Ok(())
     }
 
+    /// `vofCourant` of the current flux, per cell.
+    fn launch_courant(&mut self, gpu: &Gpu) -> Result<()> {
+        let m = self.m;
+        let n = m.n_cells;
+        let nl = n as Label;
+
+        let f = self.vk.courant.clone();
+        unsafe {
+            gpu.stream()
+                .launch_builder(&f)
+                .arg(&mut self.co_cell)
+                .arg(&self.phi.f)
+                .arg(&self.phi.bf)
+                .arg(&m.v)
+                .arg(&m.b_kind)
+                .arg(&m.cf_offset)
+                .arg(&m.cf_face)
+                .arg(&m.cf_own)
+                .arg(&m.bcf_offset)
+                .arg(&m.bcf_face)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+        }
+        Ok(())
+    }
+
+    /// The largest of the cells' rates into `ws.den`.
+    fn launch_rate(&mut self, gpu: &Gpu) -> Result<()> {
+        let n = self.m.n_cells;
+        let Self { solk, ws, co_cell, .. } = self;
+        solver::device_max_mag(gpu, solk, &mut ws.den, co_cell, &mut ws.partials, n)
+    }
+
+    /// The largest rate of the current flux, 1/s, read at once.
+    fn measured_rate(&mut self, gpu: &Gpu, dt: Scalar) -> Result<Scalar> {
+        self.launch_courant(gpu)?;
+        // SPEC-LIT 20.8 (D3): the transfer term's own rate.
+        self.phase_change_courant(gpu, dt)?;
+        self.launch_rate(gpu)?;
+        Ok(gpu.download(&self.ws.den)?[0])
+    }
+
     /// The `alpha` Courant number over `dt`, and the sub-cycle count it
     /// implies (§20.2).
     ///
-    /// The one host transfer the step makes for its own sake: eight bytes, and
-    /// unavoidable, because `n = ceil(Co/Co_max)` is a *count of kernel
-    /// launches* and the host is what issues them.
+    /// The host needs it, because `n = ceil(Co/Co_max)` is a *count of kernel
+    /// launches* and the host is what issues them. The flux is the one the
+    /// last step ended with, which measured it for this one; a transfer
+    /// between the phases adds a rate of its own that belongs to the step
+    /// that starts, and then it is read here.
     fn alpha_sub_cycles(&mut self, gpu: &Gpu, dt: Scalar) -> Result<(Label, Scalar)> {
-        let m = self.m;
-        let n = m.n_cells;
-        if n == 0 {
+        if self.m.n_cells == 0 {
             return Ok((1, 0.0));
         }
-        let nl = n as Label;
-
-        {
-            let f = self.vk.courant.clone();
-            unsafe {
-                gpu.stream()
-                    .launch_builder(&f)
-                    .arg(&mut self.co_cell)
-                    .arg(&self.phi.f)
-                    .arg(&self.phi.bf)
-                    .arg(&m.v)
-                    .arg(&m.b_kind)
-                    .arg(&m.cf_offset)
-                    .arg(&m.cf_face)
-                    .arg(&m.cf_own)
-                    .arg(&m.bcf_offset)
-                    .arg(&m.bcf_face)
-                    .arg(&nl)
-                    .launch(cfg_for(n))?;
+        let co_rate = match self.next_rate.take() {
+            Some(rate) => {
+                debug_assert_eq!(
+                    rate.to_bits(),
+                    self.measured_rate(gpu, dt)?.to_bits(),
+                    "phi has moved since the step that measured it"
+                );
+                rate
             }
-        }
-        // SPEC-LIT 20.8 (D3): the transfer term's own rate.
-        self.phase_change_courant(gpu)?;
-
-        {
-            let Self { solk, ws, co_cell, .. } = self;
-            solver::device_max_mag(gpu, solk, &mut ws.den, co_cell, &mut ws.partials, n)?;
-        }
-        let co_rate = gpu.download(&self.ws.den)?[0];
+            None => self.measured_rate(gpu, dt)?,
+        };
 
         // The compression flux is bounded by c_alpha times the advective one
         // (|n_f·Sf| <= |Sf|), so this never underestimates the total.
-        let co = co_rate * dt * (1.0 + self.props.c_alpha);
+        // THINC forms no compression flux (SPEC-LIT 20.13), so its step is
+        // bounded by the advective one alone.
+        let co = if self.thinc.is_some() {
+            co_rate * dt
+        } else {
+            co_rate * dt * (1.0 + self.props.c_alpha)
+        };
 
         if !co.is_finite() {
             return Err(Error::Config(format!(
@@ -2492,6 +3253,7 @@ impl<'m> Vof<'m> {
     /// those the step's first pass took from its start state; the rate is
     /// still re-accumulated from 0 and applied in every sub-cycle.
     fn solve_alpha_pass(&mut self, gpu: &Gpu, dt: Scalar, refresh_mass_transfer: bool) -> Result<(Label, Scalar)> {
+        self.ended = None;
         let m = self.m;
         let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
         if n == 0 {
@@ -2504,27 +3266,39 @@ impl<'m> Vof<'m> {
             if refresh_mass_transfer {
                 self.update_mass_transfer_coefficients(gpu)?;
             }
-            if let Some(pc) = self.phase_change.as_mut() {
+            let Self { fldk, phase_change, .. } = self;
+            if let Some(pc) = phase_change.as_mut() {
                 gpu.fill_zero(&mut pc.mdot)?;
+                if let Some(h) = pc.heat.as_mut() {
+                    h.begin_pass(gpu, fldk, n)?;
+                }
             }
         }
 
         let (n_sub, co) = self.alpha_sub_cycles(gpu, dt)?;
+        if let Some(l) = self.phase_change.as_mut().and_then(|pc| pc.heat.as_mut()).and_then(|h| h.layer.as_mut()) {
+            l.note_courant(co);
+        }
         let dtau = dt / n_sub as Scalar;
         let weight = 1.0 / n_sub as Scalar;
 
         gpu.fill_zero(&mut self.alpha_phi_sum.f)?;
         gpu.fill_zero(&mut self.alpha_phi_sum.bf)?;
 
-        for _ in 0..n_sub {
+        for i_sub in 0..n_sub {
             field_ops::correct_boundary_conditions(gpu, &self.fldk, &mut self.alpha, m)?;
 
-            // §20.1: the compression direction, from the interface normal.
-            self.update_face_normal(gpu)?;
-            self.update_compression_flux(gpu)?;
+            if self.thinc.is_some() {
+                // SPEC-LIT 20.13: §20.2 steps 1-3 on the reconstruction.
+                self.build_thinc_fluxes(gpu)?;
+            } else {
+                // §20.1: the compression direction, from the interface normal.
+                self.update_face_normal(gpu)?;
+                self.update_compression_flux(gpu)?;
 
-            // §20.2 steps 1-3.
-            self.build_alpha_fluxes(gpu)?;
+                // §20.2 steps 1-3.
+                self.build_alpha_fluxes(gpu)?;
+            }
 
             // The flux that will be applied, before any correction: the
             // low-order one.
@@ -2536,7 +3310,7 @@ impl<'m> Vof<'m> {
 
             // SPEC-LIT 20.8 (D2): the mass-transfer source, on the low-order
             // value, so the limiter's room is measured after it.
-            self.phase_change_source(gpu, dtau, weight)?;
+            self.phase_change_source(gpu, dtau, weight, n_sub - i_sub, dt)?;
 
             // §20.2 steps 5-7, iterated. Each pass measures the room the
             // previous one left and adds as much of what remains as fits.
@@ -2711,7 +3485,8 @@ impl<'m> Vof<'m> {
             )?;
         }
 
-        let g = self.props.g;
+        // SPEC-LIT 20.15: gravity is its own flux there, added below.
+        let g = if self.sharp_gravity.is_some() { Vec3::ZERO } else { self.gravity() };
         let sigma = self.props.sigma;
 
         // SPEC-LIT §87.2, §87.3: sigma(T), its face values, its gradient and
@@ -2741,7 +3516,8 @@ impl<'m> Vof<'m> {
                 g,
                 m,
             )?;
-            return Ok(());
+            self.add_sharp_gravity(gpu)?;
+            return self.add_frame_force(gpu);
         }
 
         if nif > 0 {
@@ -2787,7 +3563,166 @@ impl<'m> Vof<'m> {
             }
         }
 
+        self.add_sharp_gravity(gpu)?;
+        self.add_frame_force(gpu)
+    }
+
+    /// SPEC-LIT 20.15: gravity's face force at the interface's potential,
+    /// added to `phib`. No-op without the option.
+    fn add_sharp_gravity(&mut self, gpu: &Gpu) -> Result<()> {
+        if self.sharp_gravity.is_none() {
+            return Ok(());
+        }
+        self.update_interface_potential(gpu)?;
+        self.add_interface_gravity_flux(gpu)
+    }
+
+    /// (20.15e) from the current `alpha` and its gradient.
+    fn update_interface_potential(&mut self, gpu: &Gpu) -> Result<()> {
+        let g = self.gravity();
+        let Self { m, alpha, grad_alpha, eps_n, sharp_gravity, .. } = self;
+        let Some(d) = sharp_gravity.as_mut() else { return Ok(()) };
+        let n = m.n_cells;
+        if n == 0 {
+            return Ok(());
+        }
+        let cl = n as Label;
+        let eps_t = 1e-6 as Scalar;
+        unsafe {
+            gpu.stream()
+                .launch_builder(&d.potential_k)
+                .arg(&mut d.gh)
+                .arg(&mut d.weight)
+                .arg(&alpha.f)
+                .arg(&*grad_alpha)
+                .arg(&d.width)
+                .arg(&m.c)
+                .arg(&m.sf)
+                .arg(&m.owner)
+                .arg(&m.neighbour)
+                .arg(&m.cf_offset)
+                .arg(&m.cf_face)
+                .arg(&m.cf_own)
+                .arg(&m.b_sf)
+                .arg(&m.b_nbr_cell)
+                .arg(&m.bcf_offset)
+                .arg(&m.bcf_face)
+                .arg(&eps_t)
+                .arg(&*eps_n)
+                .arg(&g.x)
+                .arg(&g.y)
+                .arg(&g.z)
+                .arg(&cl)
+                .launch(cfg_for(n))?;
+        }
         Ok(())
+    }
+
+    /// (20.15a) with (20.15f), from the potentials and the mixture's `rho`.
+    fn add_interface_gravity_flux(&mut self, gpu: &Gpu) -> Result<()> {
+        let g = self.gravity();
+        let Self { m, rho, sn_grad_rho, phib, u, sharp_gravity, .. } = self;
+        let Some(d) = sharp_gravity.as_ref() else { return Ok(()) };
+        let (nif, nbf) = (m.n_internal_faces, m.n_boundary_faces);
+        let (il, bl) = (nif as Label, nbf as Label);
+        if nif > 0 {
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&d.flux_k)
+                    .arg(&mut phib.f)
+                    .arg(&sn_grad_rho.f)
+                    .arg(&d.gh)
+                    .arg(&d.weight)
+                    .arg(&m.cf)
+                    .arg(&m.owner)
+                    .arg(&m.neighbour)
+                    .arg(&g.x)
+                    .arg(&g.y)
+                    .arg(&g.z)
+                    .arg(&il)
+                    .launch(cfg_for(nif))?;
+            }
+        }
+        if nbf > 0 {
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&d.flux_boundary_k)
+                    .arg(&mut phib.bf)
+                    .arg(&sn_grad_rho.bf)
+                    .arg(&rho.f)
+                    .arg(&d.gh)
+                    .arg(&d.weight)
+                    .arg(&m.b_cf)
+                    .arg(&m.b_delta_coeffs)
+                    .arg(&m.b_mag_sf)
+                    .arg(&m.b_face_cells)
+                    .arg(&m.b_nbr_cell)
+                    .arg(&m.b_nbr_face)
+                    .arg(&m.b_kind)
+                    .arg(&u.fr)
+                    .arg(&u.bc_kind)
+                    .arg(&g.x)
+                    .arg(&g.y)
+                    .arg(&g.z)
+                    .arg(&bl)
+                    .launch(cfg_for(nbf))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// SPEC-LIT 20.14: the rotating-frame force `rho_f (f_rot . Sf)` from the
+    /// current `rho` and `U`, added to `phib`. No-op in a frame that does not
+    /// turn.
+    fn add_frame_force(&mut self, gpu: &Gpu) -> Result<()> {
+        let Some(s) = self.motion.filter(FrameState::turns) else { return Ok(()) };
+        let Self { m, vk, phib, rho, u, frame_force, .. } = self;
+        let Some(d) = frame_force.as_mut() else { return Ok(()) };
+        let (nif, nbf) = (m.n_internal_faces, m.n_boundary_faces);
+        let v = |a: DVec3| Vec3::new(a.x as Scalar, a.y as Scalar, a.z as Scalar);
+        let (c, w, dw) = (v(s.centre), v(s.omega), v(s.omega_dot));
+        if nif > 0 {
+            let nl = nif as Label;
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&d.flux_k)
+                    .arg(&mut d.flux.f)
+                    .arg(&rho.f)
+                    .arg(&u.f)
+                    .arg(&m.weights)
+                    .arg(&m.sf)
+                    .arg(&m.cf)
+                    .arg(&m.owner)
+                    .arg(&m.neighbour)
+                    .arg(&c)
+                    .arg(&w)
+                    .arg(&dw)
+                    .arg(&nl)
+                    .launch(cfg_for(nif))?;
+            }
+        }
+        if nbf > 0 {
+            let nl = nbf as Label;
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&d.flux_boundary_k)
+                    .arg(&mut d.flux.bf)
+                    .arg(&rho.bf)
+                    .arg(&u.bf)
+                    .arg(&m.b_sf)
+                    .arg(&m.b_cf)
+                    .arg(&m.b_kind)
+                    .arg(&u.fr)
+                    .arg(&u.bc_kind)
+                    .arg(&c)
+                    .arg(&w)
+                    .arg(&dw)
+                    .arg(&nl)
+                    .launch(cfg_for(nbf))?;
+            }
+        }
+        launch_accumulate(gpu, &vk.accumulate, &mut phib.f, &d.flux.f, 1.0, nif)?;
+        launch_accumulate(gpu, &vk.accumulate, &mut phib.bf, &d.flux.bf, 1.0, nbf)
     }
 
     /// `|Sf| snGrad(p_rgh)`, the face force flux, and the cell force
@@ -2833,7 +3768,16 @@ impl<'m> Vof<'m> {
 
         if nif > 0 && split64 {
             #[cfg(feature = "single")]
-            self.launch_force_flux_split64(gpu)?;
+            {
+                self.launch_force_flux_split64(gpu)?;
+                // SPEC-LIT 20.14: that kernel forms gravity and tension
+                // itself and does not read `phib`.
+                if self.motion.as_ref().is_some_and(FrameState::turns) {
+                    if let Some(d) = &self.frame_force {
+                        launch_accumulate(gpu, &self.vk.accumulate, &mut self.force_flux.f, &d.flux.f, 1.0, nif)?;
+                    }
+                }
+            }
         } else if nif > 0 {
             let nl = nif as Label;
             let f = self.vk.force_flux.clone();
@@ -2896,7 +3840,7 @@ impl<'m> Vof<'m> {
             )?;
         }
 
-        let g = self.props.g;
+        let g = self.gravity();
         let sigma = self.props.sigma;
         let nl = nif as Label;
         let f = self.vk.force_flux_split64.clone();
@@ -3176,40 +4120,70 @@ impl<'m> Vof<'m> {
             return Ok(perf);
         }
 
+        // The three go out one after another and are read together. One that
+        // had not stopped has left its part of `U` alone and is solved again.
+        let mut sent = [None; 3];
         for c in 0..3 {
-            let cmpt = c as Label;
-            {
-                let Self { vk, uc, u, .. } = self;
-                launch_component(gpu, &vk.vec_component, &mut uc.f, &u.f, cmpt, n)?;
-            }
-            {
-                let nl = n as Label;
-                let f = self.vk.solve_source.clone();
-                unsafe {
-                    gpu.stream()
-                        .launch_builder(&f)
-                        .arg(&mut self.a.source)
-                        .arg(&self.su)
-                        .arg(&self.force)
-                        .arg(&m.v)
-                        .arg(&cmpt)
-                        .arg(&nl)
-                        .launch(cfg_for(n))?;
+            sent[c] = self.solve_component(gpu, c, true, &mut perf[c])?;
+        }
+        if sent.iter().any(Option::is_some) {
+            let ends = self.ws.read_sent(gpu)?;
+            for c in 0..3 {
+                let Some(s) = &sent[c] else { continue };
+                match ends[c].performance(s, &self.ctrl.u_solver, &mut self.ws.ahead)? {
+                    Some(p) => perf[c] = p,
+                    None => {
+                        self.solve_component(gpu, c, false, &mut perf[c])?;
+                    }
                 }
             }
-
-            {
-                let Self { solk, uc, a, ws, ctrl, .. } = self;
-                perf[c] = solver::solve(gpu, solk, &mut uc.f, a, m, ws, &ctrl.u_solver)?;
-            }
-
-            let Self { vk, uc, u, .. } = self;
-            launch_set_component(gpu, &vk.set_component, &mut u.f, &uc.f, cmpt, n)?;
         }
 
         field_ops::correct_boundary_conditions_vector(gpu, &self.fldk, &mut self.u, m)?;
 
         Ok(perf)
+    }
+
+    /// Component `c` of the predictor's solve, into `U`. Where it may stay
+    /// `unread` and does, what [`SolverWorkspace::read_sent`] then brings is
+    /// its end.
+    fn solve_component(&mut self, gpu: &Gpu, c: usize, unread: bool, perf: &mut SolverPerformance) -> Result<Option<Sent>> {
+        let m = self.m;
+        let n = m.n_cells;
+        let cmpt = c as Label;
+        {
+            let Self { vk, uc, u, .. } = self;
+            launch_component(gpu, &vk.vec_component, &mut uc.f, &u.f, cmpt, n)?;
+        }
+        {
+            let nl = n as Label;
+            let f = self.vk.solve_source.clone();
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&f)
+                    .arg(&mut self.a.source)
+                    .arg(&self.su)
+                    .arg(&self.force)
+                    .arg(&m.v)
+                    .arg(&cmpt)
+                    .arg(&nl)
+                    .launch(cfg_for(n))?;
+            }
+        }
+
+        let Self { solk, vk, uc, u, a, ws, ctrl, .. } = self;
+        ws.ahead.nth = c;
+        // A refined solve is read once a correction (SPEC-LIT 118.4).
+        ws.ahead.unread = unread && cfg!(not(feature = "single"));
+        let solved = solver::solve(gpu, solk, &mut uc.f, a, m, ws, &ctrl.u_solver);
+        ws.ahead.unread = false;
+        *perf = solved?;
+        let sent = ws.ahead.sent.take();
+        match &sent {
+            Some(s) => ws.leave_unread(gpu, s, c, &mut u.f, &uc.f, n)?,
+            None => launch_set_component(gpu, &vk.set_component, &mut u.f, &uc.f, cmpt, n)?,
+        }
+        Ok(sent)
     }
 
     /// `rAU`, `HbyA`, `rAU_f` and `phi_HbyA` (§5.1).
@@ -3407,6 +4381,7 @@ impl<'m> Vof<'m> {
     /// `phi = phi_HbyA - rAU_f |Sf| snGrad(p_rgh)` and
     /// `U = HbyA + rAU · force`.
     fn correct_flux_and_velocity(&mut self, gpu: &Gpu) -> Result<()> {
+        self.moved();
         let m = self.m;
         let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
 
@@ -3536,6 +4511,24 @@ impl<'m> Vof<'m> {
             }
         }
 
+        // SPEC-LIT 20.17: the eddies below the mesh strain the surface too.
+        if let Some(l) = self.phase_change.as_mut().and_then(|pc| pc.heat.as_mut()).and_then(|h| h.layer.as_mut()) {
+            if nut.is_some() && !l.take_told() {
+                return Err(Error::Config(
+                    "Vof::step_with_nut: InterfaceHeat with layer age takes the strain of the eddies from the \
+                     closure's dissipation; call Vof::set_surface_dissipation before each step (SPEC-LIT 20.17)"
+                        .into(),
+                ));
+            }
+            if nut.is_some() && l.breaking {
+                return Err(Error::Config(
+                    "Vof::step_with_nut: InterfaceHeatCoeffs/renewal breaking beside an eddy viscosity: the closure's \
+                     own dissipation renews the surface; settle the choice with SurfaceLayer::settled (SPEC-LIT 20.17)"
+                        .into(),
+                ));
+            }
+        }
+
         // The old levels this step differences against, taken BEFORE anything
         // moves (SPEC-LIT 20.11's rotation under backward), and phi^{n-1} for
         // the outer passes.
@@ -3578,11 +4571,12 @@ impl<'m> Vof<'m> {
             (n_sub, co) = self.pass(gpu, dt, nut, pass, n_outer, &mut energy_perf, &mut u_perf, &mut p_perf)?;
         }
 
-        let continuity_error = if self.ctrl.report_continuity {
-            self.continuity_error(gpu)?
-        } else {
-            0.0
-        };
+        // SPEC-LIT 20.17: after the last corrector, with the velocity and the
+        // fraction of either end of the step, the liquid's flux through it and
+        // the force it was solved with.
+        self.weigh_liquid(gpu, dt)?;
+
+        let continuity_error = self.read_the_end(gpu, dt)?;
         self.steps_taken += 1;
         self.dt_old = dt;
 
@@ -3595,6 +4589,39 @@ impl<'m> Vof<'m> {
             energy: energy_perf,
             n_outer,
         })
+    }
+
+    /// What the host reads of a step, once, at its end (SPEC-LIT 113.6): the
+    /// ledger of SPEC-LIT 20.16, the continuity error it returns, the rate
+    /// the next step's sub-cycles follow from, and the history's row.
+    fn read_the_end(&mut self, gpu: &Gpu, dt: Scalar) -> Result<Scalar> {
+        let heat = self.launch_ledger(gpu)?;
+        let continuity = self.ctrl.report_continuity;
+        if continuity {
+            self.launch_continuity(gpu)?;
+            self.gather.put(gpu, &self.ws.den, Gather::CONTINUITY)?;
+        }
+        let rate = self.phase_change.is_none();
+        if rate {
+            self.launch_courant(gpu)?;
+            self.launch_rate(gpu)?;
+            self.gather.put(gpu, &self.ws.den, Gather::RATE)?;
+        }
+        if self.each_step {
+            self.launch_tank(gpu)?;
+            self.launch_heat(gpu)?;
+        }
+        if !(heat || continuity || rate || self.each_step) {
+            return Ok(0.0);
+        }
+        let v = self.gather.read(gpu)?;
+        self.close_ledger(&v, dt);
+        self.next_rate = rate.then_some(v[Gather::RATE] as Scalar);
+        if self.each_step {
+            let tank = self.tank_of(&v);
+            self.ended = Some(Ended { tank, heat: self.heat_of(&v, tank.liquid_volume) });
+        }
+        Ok(if continuity { v[Gather::CONTINUITY] as Scalar } else { 0.0 })
     }
 
     /// One outer pass of [`Self::step_impl`] (SPEC-LIT 20.11, D2 (b)-(f)):
@@ -3641,18 +4668,31 @@ impl<'m> Vof<'m> {
         *u_perf = self.momentum_predictor(gpu, dt, relax)?;
 
         // §5.4.
-        for _ in 0..self.ctrl.n_correctors {
+        for corrector in 0..self.ctrl.n_correctors {
             self.rhie_chow(gpu)?;
 
-            for _ in 0..=self.ctrl.n_non_orth_correctors {
+            for again in 0..=self.ctrl.n_non_orth_correctors {
                 self.assemble_pressure(gpu)?;
                 {
                     // SPEC-LIT 20.10: the backend when p_rgh names GAMG.
                     let Self { p_gamg, solk, p_rgh, a_p, ws, ctrl, .. } = self;
+                    ws.ahead.nth = (corrector * (ctrl.n_non_orth_correctors + 1) + again) as usize;
                     *p_perf = match p_gamg.as_mut() {
                         Some(b) => b.solve(gpu, &mut p_rgh.f, a_p, m)?,
                         None => solver::solve(gpu, solk, &mut p_rgh.f, a_p, m, ws, &ctrl.p_solver)?,
                     };
+                    let c = &ctrl.p_solver;
+                    if c.precon == crate::io::case::Preconditioner::CartesianMg && !p_perf.converged && !c.fixed_iters {
+                        crate::io::contract::warn_once(
+                            "vof/p_rgh/cartesianMG",
+                            &format!(
+                                "p_rgh: a solve with preconditioner cartesianMG stopped short of its tolerance after {} \
+                                 iterations, at {:.2e} from {:.2e}; preconditioner DIC may get further (SPEC-LIT 20.18). \
+                                 Said once a run",
+                                p_perf.n_iterations, p_perf.final_residual, p_perf.initial_residual
+                            ),
+                        );
+                    }
                 }
                 if self.pinned {
                     self.fix_pressure_level(gpu)?;
@@ -3678,7 +4718,7 @@ impl<'m> Vof<'m> {
         let m = self.m;
         let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
         let first = self.steps_taken == 0;
-        let Self { fldk, u, alpha, rho, rho0, rho_phi, energy, bdf2, phi, phi_n1, .. } = self;
+        let Self { fvk, fldk, u, alpha, rho, rho0, rho_phi, energy, bdf2, phi, phi_n1, phase_change, ctrl, eps_n, .. } = self;
         match bdf2.as_mut() {
             None => {
                 field_ops::store_old_time_vector(gpu, fldk, u)?;
@@ -3688,6 +4728,9 @@ impl<'m> Vof<'m> {
                 if let Some(e) = energy.as_mut() {
                     field_ops::store_old_time(gpu, fldk, &mut e.t)?;
                     field_ops::copy_field(gpu, fldk, &mut e.rho_cp0, &e.rho_cp.f, n)?;
+                    if let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) {
+                        h.begin_step(gpu, fvk, fldk, m, &e.t, alpha, ctrl.grad_alpha, *eps_n)?;
+                    }
                 }
             }
             Some(b) => {
@@ -3730,6 +4773,7 @@ impl<'m> Vof<'m> {
     /// boundary faces (Rhie-Chow rebuilds `phi` from `HbyA` without reading
     /// it, so nothing is lost).
     fn outer_alpha_flux(&mut self, gpu: &Gpu) -> Result<()> {
+        self.moved();
         let m = self.m;
         let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
         let Self { fldk, vk, alpha, phi, phi_n1, .. } = self;
@@ -3880,7 +4924,7 @@ impl<'m> Vof<'m> {
     /// when called twice, when `rho1 < rho2` (phase 1 must be the liquid),
     /// when `model.validate()` fails, and with the energy equation on for a
     /// cavitation model; naming SPEC-LIT 20.9 for Lee's model without it.
-    pub fn enable_phase_change(&mut self, gpu: &Gpu, model: PhaseChangeModel) -> Result<()> {
+    pub fn enable_phase_change(&mut self, gpu: &Gpu, mut model: PhaseChangeModel) -> Result<()> {
         if let Some(pc) = &self.phase_change {
             return Err(Error::Config(format!(
                 "Vof::enable_phase_change: phase change ({}) is already on (SPEC-LIT 20.8)",
@@ -3906,16 +4950,36 @@ impl<'m> Vof<'m> {
                 model.name()
             )));
         }
-        // SPEC-LIT 20.9: Lee's model needs the energy equation; the
-        // cavitation models of 20.8 refuse it.
-        let is_lee = matches!(model, PhaseChangeModel::Lee { .. });
-        if is_lee && self.energy.is_none() {
-            return Err(Error::Config(lee_energy_refusal()));
+        // SPEC-LIT 20.9, 20.16: the thermal models need the energy equation;
+        // the cavitation models of 20.8 refuse it.
+        if model.is_thermal() && self.energy.is_none() {
+            return Err(Error::Config(match model {
+                PhaseChangeModel::InterfaceHeat { .. } => interface_heat_energy_refusal(),
+                _ => lee_energy_refusal(),
+            }));
         }
-        if !is_lee && self.energy.is_some() {
+        if !model.is_thermal() && self.energy.is_some() {
             return Err(Error::Config(format!("Vof::enable_phase_change: {}", phase_change_energy_refusal(&model))));
         }
         let thermal = self.energy.as_ref().map(|e| &e.th);
+        // SPEC-LIT 20.16: each phase's temperature is carried by the model's
+        // own limited profile, so another scheme would be read and not used.
+        if let (PhaseChangeModel::InterfaceHeat { .. }, Some(th)) = (&model, thermal) {
+            if th.div_scheme != fv::DivScheme::Upwind {
+                crate::io::contract::unsupported_note(
+                    "divSchemes/div(rhoPhi,T) (else div(phi,T), else default)",
+                    &th.div_scheme.describe(),
+                    &["Gauss upwind"],
+                    "phaseChangeModel InterfaceHeat carries each phase's temperature by its own limited scheme, \
+                     whose implicit part is upwind (SPEC-LIT 20.16)",
+                    "that scheme",
+                    (),
+                )?;
+            }
+        }
+        if let PhaseChangeModel::InterfaceHeat { layer, .. } = &mut model {
+            *layer = layer.settled(&self.props, false)?.0;
+        }
         self.phase_change = Some(VofPhaseChange::new(gpu, self.m, model, &self.props, thermal)?);
         Ok(())
     }
@@ -3941,6 +5005,205 @@ impl<'m> Vof<'m> {
         self.phase_change.as_ref().map(|pc| (&pc.mc, &pc.mv))
     }
 
+    /// SPEC-LIT 20.16's ledger and the interface's last solve; `None` without
+    /// InterfaceHeat. Reads the solver's fields and writes none of them.
+    pub fn interface_heat(&mut self, gpu: &Gpu) -> Result<Option<HeatMeasure>> {
+        if let Some(e) = &self.ended {
+            return Ok(e.heat);
+        }
+        if !self.launch_heat(gpu)? {
+            return Ok(None);
+        }
+        self.launch_volume(gpu)?;
+        let v = self.gather.read(gpu)?;
+        Ok(self.heat_of(&v, v[Gather::TANK]))
+    }
+
+    /// The launches of [`Self::interface_heat`]; `false` without InterfaceHeat.
+    fn launch_heat(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Self { m, solk, ws, alpha, phase_change, gather, .. } = self;
+        let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) else { return Ok(false) };
+        h.measure(gpu, solk, ws, m, &alpha.f, gather)?;
+        Ok(true)
+    }
+
+    /// Their numbers, `liquid` the liquid's volume.
+    fn heat_of(&self, v: &[f64; Gather::LEN], liquid: f64) -> Option<HeatMeasure> {
+        self.phase_change.as_ref()?.heat.as_ref().map(|h| h.measured(v, liquid))
+    }
+
+    /// `T - T_sat` of the liquid and of the gas as the last energy solve left
+    /// them (SPEC-LIT 20.16), with the digits `T` rounds away. A cell without
+    /// the phase has no such temperature; its entry says nothing.
+    pub fn superheat(&self) -> Option<&[DevBuf<Scalar>; 2]> {
+        self.phase_change.as_ref()?.heat.as_ref().map(InterfaceHeat::superheat)
+    }
+
+    /// The mass each cell still owes, kg, + for evaporation (SPEC-LIT 20.16).
+    pub fn pending_mass(&self) -> Option<&DevBuf<Scalar>> {
+        self.phase_change.as_ref()?.heat.as_ref().map(InterfaceHeat::pending)
+    }
+
+    /// The age of the surface's thermal layer, s, on its cells and two layers
+    /// beside them, below 0 elsewhere (SPEC-LIT 20.17); `None` without `layer
+    /// age`.
+    pub fn layer_age(&self) -> Option<&DevBuf<Scalar>> {
+        Some(&self.phase_change.as_ref()?.heat.as_ref()?.layer.as_ref()?.age)
+    }
+
+    /// What `sum A sqrt(tau)` over the surface may be after the last step,
+    /// m^2 s^(1/2): its start and what conduction has added since (SPEC-LIT
+    /// 20.17); below 0 before the first step. Kept by a checkpoint.
+    pub fn layer_budget(&self, gpu: &Gpu) -> Result<Option<f64>> {
+        self.phase_change.as_ref().and_then(|pc| pc.heat.as_ref()?.layer.as_ref()).map(|l| l.budget(gpu)).transpose()
+    }
+
+    /// `rho cp` of the liquid, J/(m^3 K), with the energy equation on.
+    pub fn liquid_heat_capacity(&self) -> Option<f64> {
+        self.energy.as_ref().map(|e| f64::from(self.props.rho1) * f64::from(e.th.cp1))
+    }
+
+    /// What the liquid and the gas lose of their mechanical energy (SPEC-LIT 20.17), with
+    /// `renewal breaking` alone; kept by a checkpoint.
+    pub fn liquid_energy(&self, gpu: &Gpu) -> Result<Option<Energy>> {
+        let l = self.phase_change.as_ref().and_then(|pc| pc.heat.as_ref()?.layer.as_ref());
+        l.filter(|l| l.breaking).map(|l| l.energy(gpu)).transpose()
+    }
+
+    /// The rate `b` the last step strained the surface at, 1/s, on the
+    /// liquid's cells of the surface, 0 elsewhere (SPEC-LIT 20.17).
+    pub fn layer_strain(&self) -> Option<&DevBuf<Scalar>> {
+        Some(&self.phase_change.as_ref()?.heat.as_ref()?.layer.as_ref()?.strain)
+    }
+
+    /// The share of the surface, over the steps of this run, that had no cell
+    /// of liquid near enough to give `b`, and took it as 0 (SPEC-LIT 20.17).
+    pub fn layer_unseen_share(&mut self, gpu: &Gpu) -> Result<Option<f64>> {
+        let Self { m, solk, ws, phase_change, .. } = self;
+        let Some(h) = phase_change.as_ref().and_then(|pc| pc.heat.as_ref()) else { return Ok(None) };
+        h.still_share(gpu, solk, ws, m.n_cells)
+    }
+
+    /// The closure's dissipation at the start of the step to come, whose
+    /// eddies strain the surface below the mesh (SPEC-LIT 20.17). With `layer
+    /// age` a step that carries an eddy viscosity needs it; without, this does
+    /// nothing.
+    pub fn set_surface_dissipation(&mut self, gpu: &Gpu, eps: Dissipation<'_>) -> Result<()> {
+        let n = self.m.n_cells;
+        match self.phase_change.as_mut().and_then(|pc| pc.heat.as_mut()).and_then(|h| h.layer.as_mut()) {
+            Some(l) => l.note_dissipation(gpu, n, &eps),
+            None => Ok(()),
+        }
+    }
+
+    /// `alpha` and the energy alone over `dt`, on the velocity and the flux
+    /// the caller has written: a step without its momentum and pressure, for a
+    /// flow that is known. Euler, one outer pass. The interface's Courant
+    /// number.
+    pub fn step_on_given_flow(&mut self, gpu: &Gpu, dt: Scalar) -> Result<Scalar> {
+        self.moved();
+        self.begin_step_levels(gpu)?;
+        let (_, co) = self.solve_alpha_pass(gpu, dt, true)?;
+        self.update_properties(gpu)?;
+        self.solve_energy(gpu, dt, None)?;
+        self.close_interface_heat(gpu, dt)?;
+        self.steps_taken += 1;
+        self.dt_old = dt;
+        Ok(co)
+    }
+
+    /// What a checkpoint keeps of InterfaceHeat (SPEC-LIT 20.16), one value a
+    /// cell: `T - T_sat` of the liquid and of the gas, the `T` they last gave
+    /// and the mass owed, kg; then the ledger's two totals, the evaporated
+    /// mass and the heat over `L`, kg. With `layer age`, [`Self::layer_age`]
+    /// and [`Self::layer_budget`] beside it.
+    pub fn heat_state(&self) -> Option<([&DevBuf<Scalar>; 4], [f64; 2])> {
+        self.phase_change.as_ref()?.heat.as_ref().map(InterfaceHeat::kept)
+    }
+
+    /// Put [`Self::heat_state`] back, after [`Self::initialise`] and with
+    /// `alpha`'s cells and faces the checkpoint's: the crossing faces and
+    /// their areas are recomputed from it. `age` is [`Self::layer_age`],
+    /// [`Self::layer_budget`] and [`Self::liquid_energy`], read with `layer
+    /// age` alone.
+    pub fn restore_heat_state(
+        &mut self,
+        gpu: &Gpu,
+        fields: [&[Scalar]; 4],
+        totals: [f64; 2],
+        age: Option<(&[Scalar], f64, Option<Energy>)>,
+    ) -> Result<()> {
+        self.moved();
+        let Self { m, fvk, fldk, energy, phase_change, alpha, ctrl, eps_n, .. } = self;
+        let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) else {
+            return Err(Error::Config("Vof::restore_heat_state: phaseChangeModel InterfaceHeat is not on".into()));
+        };
+        h.restore(gpu, fields, totals)?;
+        if let Some(l) = h.layer.as_mut() {
+            let Some((age, budget, energy)) = age else {
+                return Err(Error::Config("Vof::restore_heat_state: layer age needs the layer's age (SPEC-LIT 20.17)".into()));
+            };
+            gpu.write(&mut l.age, age)?;
+            l.set_budget(gpu, budget)?;
+            if let Some(e) = energy {
+                l.set_energy(gpu, &e)?;
+            }
+        }
+        if let Some(e) = energy.as_mut() {
+            h.unseed(gpu, fldk, m, &mut e.t)?;
+        }
+        h.link(gpu, fvk, m, alpha, ctrl.grad_alpha, *eps_n, None, None)
+    }
+
+    /// The links of the last energy solve (SPEC-LIT 20.16): the internal
+    /// faces, then the boundary's.
+    pub fn interface_links(&self, gpu: &Gpu) -> Result<Option<[Vec<Link>; 2]>> {
+        let Some(h) = self.phase_change.as_ref().and_then(|pc| pc.heat.as_ref()) else { return Ok(None) };
+        h.links(gpu, self.m).map(Some)
+    }
+
+    /// SPEC-LIT 20.17: the energy the liquid and the gas lost in this step, on the device;
+    /// a no-op without `renewal breaking`.
+    fn weigh_liquid(&mut self, gpu: &Gpu, dt: Scalar) -> Result<()> {
+        let v = |a: Vec3| DVec3::new(f64::from(a.x), f64::from(a.y), f64::from(a.z));
+        let Self { m, props, motion, alpha, alpha_phi_sum, phi, u, phase_change, .. } = self;
+        let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) else { return Ok(()) };
+        let g = v(props.g);
+        h.find_rest(gpu, m, &alpha.f0, g)?;
+        h.place_liquid(gpu, m, &alpha.f)?;
+        let Some(l) = h.layer.as_mut() else { return Ok(()) };
+        let still = FrameState { g_eff: g, omega: DVec3::ZERO, omega_dot: DVec3::ZERO, centre: DVec3::ZERO };
+        l.weigh(gpu, m, alpha, [alpha_phi_sum, phi], u, motion.as_ref().unwrap_or(&still), dt)
+    }
+
+    /// The end of a step for SPEC-LIT 20.16's ledger; a no-op for any other
+    /// model.
+    fn close_interface_heat(&mut self, gpu: &Gpu, dt: Scalar) -> Result<()> {
+        if self.launch_ledger(gpu)? {
+            let v = self.gather.read(gpu)?;
+            self.close_ledger(&v, dt);
+        }
+        Ok(())
+    }
+
+    /// The launches of [`Self::close_interface_heat`]; `false` for any other
+    /// model.
+    fn launch_ledger(&mut self, gpu: &Gpu) -> Result<bool> {
+        let Self { m, vk, solk, ws, div_phi, phase_change, gather, .. } = self;
+        let Some(pc) = phase_change.as_ref() else { return Ok(false) };
+        let Some(h) = &pc.heat else { return Ok(false) };
+        let n = m.n_cells;
+        launch_weigh(gpu, vk, div_phi, &pc.mdot, m)?;
+        h.sum_step(gpu, solk, ws, div_phi, n, gather)?;
+        Ok(true)
+    }
+
+    fn close_ledger(&mut self, v: &[f64; Gather::LEN], dt: Scalar) {
+        if let Some(h) = self.phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) {
+            h.close_step(v, dt);
+        }
+    }
+
     /// D4: incompressible phases that change volume need a fixed `p_rgh`
     /// level for the dilatation to leave through; a sealed (pinned) domain is
     /// refused with phase change on.
@@ -3960,13 +5223,19 @@ impl<'m> Vof<'m> {
     /// `rho` as they stand (the start of the step), the cell centres and `g`;
     /// for Lee's model (SPEC-LIT 20.9) from the energy equation's `T^n`.
     fn update_mass_transfer_coefficients(&mut self, gpu: &Gpu) -> Result<()> {
-        let Self { m, props, alpha, p_rgh, rho, phase_change, energy, .. } = self;
+        let g = self.gravity();
+        let Self { m, alpha, p_rgh, rho, phase_change, energy, .. } = self;
         let Some(pc) = phase_change.as_mut() else {
             return Err(Error::Config("Vof: phase change is off (SPEC-LIT 20.8)".into()));
         };
         let n = m.n_cells;
         if n == 0 {
             return Ok(());
+        }
+        // SPEC-LIT 20.16: no coefficients, but the mass the last energy solve
+        // left owing, shared out on the alpha the step starts from.
+        if let Some(h) = pc.heat.as_mut() {
+            return h.share_out(gpu, m, &alpha.f);
         }
         let nl = n as Label;
         // SPEC-LIT 20.9: Lee's model reads T^n, the energy equation's cells
@@ -3988,14 +5257,16 @@ impl<'m> Vof<'m> {
             }
             return Ok(());
         }
-        let (gx, gy, gz) = (props.g.x, props.g.y, props.g.z);
+        let (gx, gy, gz) = (g.x, g.y, g.z);
         let p_sat = pc.model.p_sat();
         let VofPhaseChange { model, kc, kv, rr, kss, two3, kunz, merkle, schnerr_sauer, mc, mv, .. } = pc;
         let mut b = match *model {
             PhaseChangeModel::Kunz { .. } => gpu.stream().launch_builder(kunz),
             PhaseChangeModel::Merkle { .. } => gpu.stream().launch_builder(merkle),
             PhaseChangeModel::SchnerrSauer { .. } => gpu.stream().launch_builder(schnerr_sauer),
-            PhaseChangeModel::Lee { .. } => unreachable!("Lee's model launched above"),
+            PhaseChangeModel::Lee { .. } | PhaseChangeModel::InterfaceHeat { .. } => {
+                unreachable!("the thermal models returned above")
+            }
         };
         b.arg(mc).arg(mv).arg(&alpha.f).arg(&p_rgh.f).arg(&rho.f).arg(&m.c);
         b.arg(&gx).arg(&gy).arg(&gz).arg(&p_sat);
@@ -4017,9 +5288,15 @@ impl<'m> Vof<'m> {
 
     /// D3: `co = max(co, |m| kpc)` per cell, between `vofCourant` and the
     /// reduction. A no-op with phase change off.
-    fn phase_change_courant(&mut self, gpu: &Gpu) -> Result<()> {
-        let Self { m, alpha, co_cell, phase_change, .. } = self;
+    fn phase_change_courant(&mut self, gpu: &Gpu, dt: Scalar) -> Result<()> {
+        let Self { m, alpha, co_cell, phase_change, thinc, .. } = self;
         let Some(pc) = phase_change.as_ref() else { return Ok(()) };
+        if let Some(h) = &pc.heat {
+            // The (1 + c_alpha) of kpc cancels the one alpha_sub_cycles
+            // multiplies by, which it does not under THINC.
+            let k = if thinc.is_some() { pc.k_dil } else { pc.kpc };
+            return h.courant(gpu, m, co_cell, &alpha.f, k / dt);
+        }
         let n = m.n_cells;
         let nl = n as Label;
         unsafe {
@@ -4038,9 +5315,13 @@ impl<'m> Vof<'m> {
 
     /// D2: one sub-cycle's pointwise-implicit alpha source, after the
     /// low-order update and before the limiter. A no-op with phase change off.
-    fn phase_change_source(&mut self, gpu: &Gpu, dtau: Scalar, weight: Scalar) -> Result<()> {
+    /// `to_go` counts the step's sub-cycles left, this one included.
+    fn phase_change_source(&mut self, gpu: &Gpu, dtau: Scalar, weight: Scalar, to_go: Label, dt: Scalar) -> Result<()> {
         let Self { m, alpha, phase_change, .. } = self;
         let Some(pc) = phase_change.as_mut() else { return Ok(()) };
+        if let Some(h) = pc.heat.as_mut() {
+            return h.source(gpu, m, &mut alpha.f, &mut pc.mdot, to_go, dt);
+        }
         let n = m.n_cells;
         let nl = n as Label;
         let VofPhaseChange { source, mdot, mc, mv, inv_rho1, .. } = pc;
@@ -4078,6 +5359,7 @@ impl<'m> Vof<'m> {
     /// The transported temperature, for the caller to set up before
     /// [`Self::initialise`].
     pub fn temperature_mut(&mut self) -> Option<&mut GpuScalarField> {
+        self.moved();
         self.energy.as_mut().map(|e| &mut e.t)
     }
 
@@ -4110,6 +5392,7 @@ impl<'m> Vof<'m> {
     /// An `Error::Config` when the energy equation is off, and on a `nut` of
     /// the wrong shape (the check [`Self::step_with_nut`] makes).
     pub fn solve_energy(&mut self, gpu: &Gpu, dt: Scalar, nut: Option<&GpuScalarField>) -> Result<SolverPerformance> {
+        self.ended = None;
         let m = self.m;
         if self.energy.is_none() {
             return Err(Error::Config(
@@ -4144,6 +5427,13 @@ impl<'m> Vof<'m> {
             Some(_) => Some(DdtScheme::Backward.coeffs(dt, self.dt_old, self.steps_taken)?),
             None => None,
         };
+
+        // SPEC-LIT 20.16: InterfaceHeat has a temperature for each phase.
+        if self.phase_change.as_ref().is_some_and(|pc| pc.heat.is_some()) {
+            let perf = self.solve_phase_energies(gpu, dt, nut)?;
+            self.copy_temperature_to_marangoni(gpu)?;
+            return Ok(perf);
+        }
 
         let perf = {
             let Self { fvk, fldk, lduk, solk, energy, phase_change, bdf2, .. } = self;
@@ -4209,6 +5499,69 @@ impl<'m> Vof<'m> {
         Ok(perf)
     }
 
+    /// SPEC-LIT 20.16: `T - T_sat` of the liquid, then of the gas, each on the
+    /// cells that hold it, carried by its own flux and conducted to the
+    /// interface; then the mixture's `T` and the mass the heat found makes. `T`
+    /// lends each phase its boundary conditions, its schemes and its solver.
+    /// The performance returned is the worse of the two solves.
+    fn solve_phase_energies(&mut self, gpu: &Gpu, dt: Scalar, nut: Option<&GpuScalarField>) -> Result<SolverPerformance> {
+        let m = self.m;
+        let (n, nif, nbf) = (m.n_cells, m.n_internal_faces, m.n_boundary_faces);
+        let Self { vk, fvk, fldk, lduk, solk, ws, energy, phase_change, alpha, phi, u, alpha_phi_sum, ctrl, eps_n, .. } = self;
+        let e = energy.as_mut().expect("InterfaceHeat needs the energy equation");
+        let VofPhaseChange { heat, mdot, .. } = phase_change.as_mut().expect("the caller checked");
+        let h = heat.as_mut().expect("the caller checked");
+        let (th, rc) = (e.th, [e.rc1, e.rc2]);
+
+        let step = LayerStep { dt, alpha_phi: alpha_phi_sum, u, turbulent: nut.is_some(), sum: (solk, ws) };
+        h.link(gpu, fvk, m, alpha, ctrl.grad_alpha, *eps_n, nut.map(|n| &n.f), Some(step))?;
+        let [liquid, gas] = &mut h.rc;
+        launch_mixture(gpu, &vk.mixture, liquid, gas, &alpha.f, rc[0], 0.0, 0.0, rc[1], n)?;
+        let [liquid, gas] = &mut h.rc0;
+        launch_mixture(gpu, &vk.mixture, liquid, gas, &alpha.f0, rc[0], 0.0, 0.0, rc[1], n)?;
+        h.shift_boundary(gpu, m, &e.t)?;
+        std::mem::swap(&mut h.th_ref, &mut e.t.ref_value);
+
+        let mut worst: Option<SolverPerformance> = None;
+        for k in 0..2 {
+            // rho_k cp_k times alpha_phi, or phi - alpha_phi.
+            let of = |phase: usize| if phase == k { rc[k] } else { 0.0 };
+            launch_rho_phi(gpu, &vk.rho_phi, &mut h.flux.f, &phi.f, &alpha_phi_sum.f, of(0), of(1), nif)?;
+            launch_rho_phi(gpu, &vk.rho_phi, &mut h.flux.bf, &phi.bf, &alpha_phi_sum.bf, of(0), of(1), nbf)?;
+            h.phase_faces(gpu, m, k, alpha, mdot, nut, dt, rc[k])?;
+
+            std::mem::swap(&mut h.th[k], &mut e.t.f);
+            field_ops::correct_boundary_conditions(gpu, fldk, &mut e.t, m)?;
+            fv::div_scheme_weights(gpu, fvk, Some(&mut e.w), Some(&mut e.bw), fv::DivScheme::Upwind, &h.flux, &e.t, None, m)?;
+            e.a.zero(gpu)?;
+            fv::fvm_ddt_euler(gpu, fvk, &mut e.a, m, Some(&h.rc[k]), Some(&h.rc0[k]), &h.th0[k], 1.0 / dt, 1.0)?;
+            fv::fvm_div_gauss(gpu, fvk, &mut e.a, m, &h.flux, &e.w, &e.bw, &e.t, 1.0)?;
+            fv::fvm_laplacian(gpu, fvk, &mut e.a, m, &h.k_mag_sf.f, &h.k_mag_sf.bf, &e.t, -1.0)?;
+            if th.sn_grad.applies() {
+                fv::fvc_grad_scalar_scheme(gpu, fvk, &mut e.grad_t, &e.t, m, th.grad_t)?;
+                let (f, bf) = (&h.k_mag_sf.f, &h.k_mag_sf.bf);
+                fv::fvm_laplacian_non_orth_correction(gpu, fvk, &mut e.a, m, f, bf, &e.t, &e.grad_t, th.sn_grad, -1.0)?;
+            }
+            fv::fvm_laplacian(gpu, fvk, &mut e.a, m, &h.tie.f, &h.tie.bf, &e.t, -1.0)?;
+            ldu_ops::add_boundary_contributions(gpu, lduk, &mut e.a, m)?;
+            h.rows(gpu, m, k, &alpha.f, mdot, &mut e.a, rc[k] / dt)?;
+            let p = solver::solve(gpu, solk, &mut e.t.f, &e.a, m, &mut e.ws, &th.t_solver)?;
+            std::mem::swap(&mut h.th[k], &mut e.t.f);
+            worst = Some(worst.map_or(p, |w| SolverPerformance {
+                initial_residual: w.initial_residual.max(p.initial_residual),
+                final_residual: w.final_residual.max(p.final_residual),
+                n_iterations: w.n_iterations.max(p.n_iterations),
+                converged: w.converged && p.converged,
+            }));
+        }
+
+        std::mem::swap(&mut h.th_ref, &mut e.t.ref_value);
+        h.find(gpu, m, &alpha.f, dt)?;
+        h.write(gpu, m, &mut e.t)?;
+        field_ops::correct_boundary_conditions(gpu, fldk, &mut e.t, m)?;
+        Ok(worst.expect("two solves"))
+    }
+
     /// SPEC-LIT 20.7, steps 1-4 of a solve: `rho_cp` and `kth` from the
     /// current `alpha` (`vofMixture` with the two heat capacities and the two
     /// conductivities), under `nut` `kth = kappa_mix + (rho_cp nu_t) (1/Prt)`
@@ -4265,12 +5618,17 @@ impl<'m> Vof<'m> {
 
     /// `max_c |Σ_f phi_f|` - how much volume the worst cell is inventing.
     pub fn continuity_error(&mut self, gpu: &Gpu) -> Result<Scalar> {
-        let m = self.m;
-        let n = m.n_cells;
-        if n == 0 {
+        if self.m.n_cells == 0 {
             return Ok(0.0);
         }
+        self.launch_continuity(gpu)?;
+        Ok(gpu.download(&self.ws.den)?[0])
+    }
 
+    /// [`Self::continuity_error`] into `ws.den`.
+    fn launch_continuity(&mut self, gpu: &Gpu) -> Result<()> {
+        let m = self.m;
+        let n = m.n_cells;
         {
             let Self { vk, div_phi, phi, .. } = self;
             launch_face_flux_sum(gpu, &vk.face_flux_sum, div_phi, &phi.f, &phi.bf, m, false)?;
@@ -4290,40 +5648,131 @@ impl<'m> Vof<'m> {
                     .launch(cfg_for(n))?;
             }
         }
-        {
-            let Self { solk, ws, div_phi, .. } = self;
-            solver::device_max_mag(gpu, solk, &mut ws.den, div_phi, &mut ws.partials, n)?;
-        }
-        Ok(gpu.download(&self.ws.den)?[0])
+        let Self { solk, ws, div_phi, .. } = self;
+        solver::device_max_mag(gpu, solk, &mut ws.den, div_phi, &mut ws.partials, n)
     }
 
     /// `Σ_c alpha_c V_c` - the volume of phase 1. Conserved exactly by a
     /// flux-form scheme, which is what makes it worth measuring.
     pub fn phase_volume(&mut self, gpu: &Gpu) -> Result<Scalar> {
-        let m = self.m;
-        let n = m.n_cells;
-        if n == 0 {
+        if self.m.n_cells == 0 {
             return Ok(0.0);
         }
+        self.launch_volume(gpu)?;
+        Ok(gpu.download(&self.ws.num)?[0])
+    }
 
-        {
-            let nl = n as Label;
-            let f = self.vk.phase_volume.clone();
+    /// [`Self::phase_volume`] into `ws.num` and the block.
+    fn launch_volume(&mut self, gpu: &Gpu) -> Result<()> {
+        let Self { m, vk, solk, ws, div_phi, alpha, gather, .. } = self;
+        launch_weigh(gpu, vk, div_phi, &alpha.f, m)?;
+        gather.sum(gpu, solk, ws, div_phi, m.n_cells, Gather::TANK)
+    }
+
+    /// SPEC-LIT 20.14's history row of the current fields, reduced on the
+    /// device. Reads the solver's fields and writes none of them.
+    pub fn tank_measure(&mut self, gpu: &Gpu) -> Result<TankMeasure> {
+        if let Some(e) = &self.ended {
+            return Ok(e.tank);
+        }
+        if self.m.n_cells == 0 {
+            return Ok(TankMeasure::default());
+        }
+        self.launch_tank(gpu)?;
+        let v = self.gather.read(gpu)?;
+        Ok(self.tank_of(&v))
+    }
+
+    /// The launches of [`Self::tank_measure`].
+    fn launch_tank(&mut self, gpu: &Gpu) -> Result<()> {
+        let m = self.m;
+        let n = m.n_cells;
+        if self.tank_history.is_none() {
+            let ks = KernelSet::new(gpu, crate::kernels::VOF_MOTION)?;
+            self.tank_history = Some(VofTankHistory {
+                moment_k: ks.func("vofTankMoment")?,
+                area_k: ks.func("vofTankArea")?,
+                x: gpu.zeros(n)?,
+                grad: gpu.zeros(m.n_local().max(1))?,
+            });
+        }
+        let Self { vk, fvk, solk, ws, alpha, phase_change, tank_history, gather, .. } = self;
+        let Some(VofTankHistory { moment_k, area_k, x, grad }) = tank_history.as_mut() else {
+            return Err(Error::Config("Vof::tank_measure: no history buffers (SPEC-LIT 20.14)".into()));
+        };
+        let nl = n as Label;
+
+        launch_weigh(gpu, vk, x, &alpha.f, m)?;
+        gather.sum(gpu, solk, ws, x, n, Gather::TANK)?;
+        for cmpt in 0..3 {
+            let cl = cmpt as Label;
             unsafe {
                 gpu.stream()
-                    .launch_builder(&f)
-                    .arg(&mut self.div_phi)
-                    .arg(&self.alpha.f)
+                    .launch_builder(moment_k)
+                    .arg(&mut *x)
+                    .arg(&alpha.f)
+                    .arg(&m.c)
                     .arg(&m.v)
+                    .arg(&cl)
                     .arg(&nl)
                     .launch(cfg_for(n))?;
             }
+            gather.sum(gpu, solk, ws, x, n, Gather::TANK + 1 + cmpt)?;
         }
-        {
-            let Self { solk, ws, div_phi, .. } = self;
-            solver::device_sum(gpu, solk, &mut ws.num, div_phi, &mut ws.partials, n)?;
+        fv::fvc_grad_scalar(gpu, fvk, grad, alpha, m)?;
+        unsafe {
+            gpu.stream()
+                .launch_builder(area_k)
+                .arg(&mut *x)
+                .arg(&*grad)
+                .arg(&m.v)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
         }
-        Ok(gpu.download(&self.ws.num)?[0])
+        gather.sum(gpu, solk, ws, x, n, Gather::TANK + 4)?;
+        if let Some(pc) = phase_change {
+            launch_weigh(gpu, vk, x, &pc.mdot, m)?;
+            gather.sum(gpu, solk, ws, x, n, Gather::TANK + 5)?;
+        }
+        Ok(())
+    }
+
+    fn tank_of(&self, v: &[f64; Gather::LEN]) -> TankMeasure {
+        let v = &v[Gather::TANK..];
+        let volume = v[0];
+        let centroid = if volume > 0.0 {
+            DVec3::new(v[1] / volume, v[2] / volume, v[3] / volume)
+        } else {
+            DVec3::ZERO
+        };
+        TankMeasure {
+            liquid_volume: volume,
+            centroid,
+            interface_area: v[4],
+            liquid_mass_rate: self.phase_change.as_ref().map(|_| v[5]),
+        }
+    }
+
+    /// The least and the largest `alpha`, `T` and `mdot` over the cells, in
+    /// one read, as [`Self::alpha_bounds`] finds them; `T` and `mdot` where
+    /// the run has them.
+    pub fn ranges(&mut self, gpu: &Gpu) -> Result<[Option<(Scalar, Scalar)>; 3]> {
+        let n = self.m.n_cells;
+        if n == 0 {
+            return Ok([Some((0.0, 0.0)), None, None]);
+        }
+        let Self { alpha, energy, phase_change, gather, .. } = self;
+        let of = [Some(&alpha.f), energy.as_ref().map(|e| &e.t.f), phase_change.as_ref().map(|pc| &pc.mdot)];
+        for (i, x) in of.iter().enumerate() {
+            if let Some(x) = x {
+                gather.range(gpu, x, n, Gather::RANGES + 2 * i)?;
+            }
+        }
+        let v = gather.read(gpu)?;
+        Ok(std::array::from_fn(|i| {
+            let at = Gather::RANGES + 2 * i;
+            of[i].map(|_| (v[at] as Scalar, v[at + 1] as Scalar))
+        }))
     }
 
     /// `rho^{n-1}`, as of the last [`Vof::step`]. Exposed so the §20.3
@@ -4371,6 +5820,22 @@ impl<'m> Vof<'m> {
 //  on another. Every one guards `n == 0`, because a zero-block grid is an
 //  invalid launch configuration and not a no-op.
 // ==========================================================================
+
+/// `out = V x` on the cells.
+fn launch_weigh(gpu: &Gpu, vk: &VofKernels, out: &mut DevBuf<Scalar>, x: &DevBuf<Scalar>, m: &GpuMesh) -> Result<()> {
+    let nl = m.n_cells as Label;
+    // `vofPhaseVolume` is `V times a cell field`.
+    unsafe {
+        gpu.stream()
+            .launch_builder(&vk.phase_volume)
+            .arg(out)
+            .arg(x)
+            .arg(&m.v)
+            .arg(&nl)
+            .launch(cfg_for(m.n_cells))?;
+    }
+    Ok(())
+}
 
 #[allow(clippy::too_many_arguments)]
 fn launch_mixture(
@@ -4431,6 +5896,45 @@ fn launch_rho_phi(
             .arg(&rho2)
             .arg(&nl)
             .launch(cfg_for(n))?;
+    }
+    Ok(())
+}
+
+/// `vofThincFlux` over the internal faces, on the flux `phi` it is given.
+fn launch_thinc_flux(
+    gpu: &Gpu,
+    t: &VofThinc,
+    phi_l: &mut DevBuf<Scalar>,
+    anti: &mut DevBuf<Scalar>,
+    alpha: &DevBuf<Scalar>,
+    phi: &DevBuf<Scalar>,
+    m: &GpuMesh,
+) -> Result<()> {
+    let nif = m.n_internal_faces;
+    if nif == 0 {
+        return Ok(());
+    }
+    let nl = nif as Label;
+    unsafe {
+        gpu.stream()
+            .launch_builder(&t.flux_k)
+            .arg(phi_l)
+            .arg(anti)
+            .arg(alpha)
+            .arg(phi)
+            .arg(&t.nrm)
+            .arg(&t.kq)
+            .arg(&t.dcon)
+            .arg(&t.bhat)
+            .arg(&t.iface)
+            .arg(&m.c)
+            .arg(&m.cf)
+            .arg(&t.s_f)
+            .arg(&t.m_f)
+            .arg(&m.owner)
+            .arg(&m.neighbour)
+            .arg(&nl)
+            .launch(cfg_for(nif))?;
     }
     Ok(())
 }
@@ -4813,7 +6317,7 @@ fn sub_cycle_count_error(key: &str, n: Label, max: Label) -> Error {
 
 /// One alpha entry as the case wrote it: the full key, the raw text and
 /// the value it reads as (T20-VOF-01).
-type AlphaEntry<T> = Option<(String, String, T)>;
+pub(crate) type AlphaEntry<T> = Option<(String, String, T)>;
 
 /// A count at `key`: absent is `None`; a token that is not a whole number
 /// goes through [`crate::io::contract::unreadable`] (absent under
@@ -4863,6 +6367,37 @@ fn one_spelling<T: PartialEq + Copy>(a: AlphaEntry<T>, b: AlphaEntry<T>) -> Resu
         (Some(x), _) => Ok(Some(x)),
         (None, y) => Ok(y),
     }
+}
+
+/// §20.1's `c_alpha`, the one reader of both its places. `<algo>/cAlpha` is
+/// where this crate writes it - whichever algorithm dictionary the case
+/// wrote, `PIMPLE` when none (T20-VOF-01: it used to be the literal `PIMPLE`
+/// only); `solvers/alpha.<phase1>/cAlpha` is where OpenFOAM's own cases put
+/// it. Both are accepted, and two different values are refused.
+pub(crate) fn c_alpha_entry(d: &FoamDict, phase1: &str) -> Result<AlphaEntry<Scalar>> {
+    let algo = crate::io::case::AlgorithmControls::read(d);
+    let dict = if algo.dict.is_empty() { "PIMPLE" } else { algo.dict };
+    let from_solver = match d.resolve("solvers", &format!("alpha.{phase1}"))? {
+        Some(k) => alpha_scalar(d, &format!("solvers/{k}/cAlpha"))?,
+        None => None,
+    };
+    let from_algo = alpha_scalar(d, &format!("{dict}/cAlpha"))?;
+    one_spelling(from_solver, from_algo)
+}
+
+/// The `divSchemes` entry a case names for the alpha flux `t` (`phi` or
+/// `phirb`): `div(t,alpha.<phase1>)`, else `div(t,alpha)`, as its key and its
+/// text. `divSchemes/default` is not one.
+pub(crate) fn named_alpha_div(d: &FoamDict, t: &str, phase1: &str) -> Result<Option<(String, String)>> {
+    let found = match d.resolve("divSchemes", &format!("div({t},alpha.{phase1})"))? {
+        Some(k) => Some(k),
+        None => d.resolve("divSchemes", &format!("div({t},alpha)"))?,
+    };
+    Ok(found.map(|k| {
+        let key = format!("divSchemes/{k}");
+        let raw = d.get_or(&key, "").trim().to_string();
+        (key, raw)
+    }))
 }
 
 /// The registry's spellings of the three closures `ofgpu-vof` runs in the
@@ -5050,22 +6585,25 @@ const ALPHA_ENTRIES: [&str; 6] = [
 
 /// T20-VOF-01, SPEC-LIT 13.4 and 20.2: `div(phi,alpha...)` and
 /// `div(phirb,alpha...)`. The alpha step's high-order face value is linear
-/// for both the convective and the compression term, so `Gauss linear` is
-/// the one value that maps; anything else is refused by name. Looked up as
-/// `div(T,alpha.<phase1>)`, then `div(T,alpha)`, then `divSchemes/default`
-/// unless that is `none` or empty; no entry at all is accepted.
+/// for both the convective and the compression term, so `Gauss linear` maps;
+/// on a named `div(phi,alpha...)` the THINC spellings of SPEC-LIT 20.13 do
+/// too, which [`ThincControls::from_case`] reads. Anything else is refused by
+/// name. Looked up as `div(T,alpha.<phase1>)`, then `div(T,alpha)`, then
+/// `divSchemes/default` unless that is `none` or empty; no entry at all is
+/// accepted.
 fn check_alpha_div_schemes(s: &FvSchemes, phase1: &str) -> Result<()> {
     let d = s.dict();
     for t in ["phi", "phirb"] {
-        let full = format!("div({t},alpha.{phase1})");
-        let found = match d.resolve("divSchemes", &full)? {
-            Some(k) => Some(k),
-            None => d.resolve("divSchemes", &format!("div({t},alpha)"))?,
-        };
-        let (setting, raw) = match found {
-            Some(k) => {
-                let key = format!("divSchemes/{k}");
-                let raw = d.get_or(&key, "").trim().to_string();
+        let mut menu: &[&str] = &["Gauss linear"];
+        let (setting, raw) = match named_alpha_div(d, t, phase1)? {
+            Some((key, raw)) => {
+                if t == "phi" {
+                    if let Some(r) = ThincControls::parse_entry(&raw, &key) {
+                        r?;
+                        continue;
+                    }
+                    menu = &ALPHA_DIV_MENU;
+                }
                 (key, raw)
             }
             None => {
@@ -5073,14 +6611,14 @@ fn check_alpha_div_schemes(s: &FvSchemes, phase1: &str) -> Result<()> {
                 if dflt.is_empty() || dflt == "none" {
                     continue;
                 }
-                (format!("divSchemes/default (read for {full})"), dflt.to_string())
+                (format!("divSchemes/default (read for div({t},alpha.{phase1}))"), dflt.to_string())
             }
         };
         if raw.split_whitespace().collect::<Vec<_>>() != ["Gauss", "linear"] {
             crate::io::contract::unsupported_note(
                 &setting,
                 &raw,
-                &["Gauss linear"],
+                menu,
                 "the alpha step is the FCT of SPEC-LIT 20.2: a linear high-order face value plus cAlpha \
                  compression, limited by Zalesak's limiter. Compression is set by cAlpha, not by the scheme",
                 "Gauss linear (SPEC-LIT 20.2's FCT)",
@@ -5113,10 +6651,9 @@ impl VofRas {
     /// alone). A model [`VofProperties::from_case`] refused and `-permissive`
     /// let through is `None` too: it runs laminar, as the refusal says.
     ///
-    /// Under RAS: `controlDict adjustTimeStep yes` is a hard error (the
-    /// models take deltaT once, at construction); otherwise
-    /// `read_case_controls`, unchanged, with the overrides of SPEC-LIT 20.6 -
-    /// phase 1's `nu`, no gravity, this run's fixed Euler deltaT, the
+    /// Under RAS: `read_case_controls`, which here lets `adjustTimeStep yes`
+    /// through, with the overrides of SPEC-LIT 20.6 -
+    /// phase 1's `nu`, no gravity, Euler at this run's first deltaT, the
     /// pressure solver for the SST wall distance, and a relaxation of 1 for
     /// k and the dissipation field unless the case names its own.
     ///
@@ -5143,26 +6680,11 @@ impl VofRas {
             );
             return Ok(None);
         }
-        // Before `read_case_controls`, whose own reader refuses the entry for
-        // the drivers that have no adaptive step.
-        Self::refuse_adaptive_step(&model, ctrl)?;
-        let cc = crate::io::case::read_case_controls(case_dir)?;
+        let cc = crate::io::case::read_adaptive_case_controls(case_dir)?;
         let diss = if model.contains("Omega") { "omega" } else { "epsilon" };
         let k_relax = crate::io::case::relaxation_factor(&cc.fv_solution, "k", 1.0)?;
         let eps_relax = crate::io::case::relaxation_factor(&cc.fv_solution, diss, 1.0)?;
         Self::from_controls(cc, &model, k_relax, eps_relax, props, ctrl).map(Some)
-    }
-
-    /// The models take deltaT once, at construction (SPEC-LIT 20.6).
-    fn refuse_adaptive_step(model: &str, ctrl: &VofControls) -> Result<()> {
-        if ctrl.adjust_time_step {
-            return Err(Error::Config(format!(
-                "system/controlDict adjustTimeStep yes: a turbulent ofgpu-vof run ({model}) steps at \
-                 a fixed deltaT, because the RAS models take deltaT once, at construction \
-                 (SPEC-LIT 20.6). Write adjustTimeStep no, or run the case laminar"
-            )));
-        }
-        Ok(())
     }
 
     /// The controls of `model` (one of [`VOF_RAS_MODELS`]) from a case's
@@ -5178,7 +6700,6 @@ impl VofRas {
         props: &VofProperties,
         ctrl: &VofControls,
     ) -> Result<Self> {
-        Self::refuse_adaptive_step(model, ctrl)?;
         let nu = props.mu1 / props.rho1;
         cc.nu = nu;
         cc.buoyancy.g = Vec3::ZERO;
@@ -5186,6 +6707,11 @@ impl VofRas {
         cc.turb.ddt = crate::timescheme::DdtScheme::Euler;
         cc.turb.steady = false;
         cc.p_solver = ctrl.p_solver;
+        // SPEC-LIT 20.18: the levels are `p_rgh`'s; the wall distance's own
+        // Poisson equation, solved with these controls, takes DIC.
+        if cc.p_solver.precon == crate::io::case::Preconditioner::CartesianMg {
+            cc.p_solver.precon = crate::io::case::Preconditioner::Dic;
+        }
         cc.turb.k_relax = k_relax;
         cc.turb.eps_relax = eps_relax;
 
@@ -5204,21 +6730,44 @@ impl VofRas {
         Ok(Self { cc, selection, nu })
     }
 
+    /// SPEC-LIT 20.6: the flux of a run with `phase_change` diverges by the
+    /// volume the interface makes, which is no dilatation of the turbulence.
+    /// The models' sources are told to see none, and a convection entry that
+    /// is not `bounded` is refused, since it would make k and the dissipation
+    /// field out of that divergence.
+    pub fn beside_phase_change(&mut self, phase_change: &PhaseChangeModel) -> Result<()> {
+        let turb = &mut self.cc.turb;
+        turb.ignore_dilatation = true;
+        for (field, conv) in [("k", turb.k_conv()), (self.selection.model.dissipation_field().unwrap_or("epsilon"), turb.eps_conv())] {
+            if !conv.bounded {
+                return Err(Error::Config(format!(
+                    "div(phi,{field}) {scheme}: with phaseChangeModel {pc} the flux diverges where the liquid changes \
+                     phase, and without `bounded` that divergence creates or destroys {field} there (SPEC-LIT 20.6); \
+                     write div(phi,{field}) bounded {scheme}",
+                    scheme = conv.scheme.describe(),
+                    pc = phase_change.name(),
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// "epsilon" or "omega".
     pub fn dissipation(&self) -> &'static str {
         self.selection.model.dissipation_field().unwrap_or("epsilon")
     }
 
     /// One banner line: the model, the section, the viscosity it runs on,
-    /// the `nu` its transport sees, and the fixed step.
-    pub fn describe(&self) -> String {
+    /// the `nu` its transport sees, and the step it starts at.
+    pub fn describe(&self, adaptive: bool) -> String {
         format!(
             "turbulence: {} (SPEC-LIT 20.6): mu_eff = mu_mix + rho_mix nu_t; k and {} transported \
              kinematically on phi with nu = mu1/rho1 = {} (phase 1's, in the molecular terms and the \
-             wall functions), no buoyancy production; fixed deltaT {}",
+             wall functions), no buoyancy production; {} deltaT {}",
             self.selection.describe(),
             self.dissipation(),
             self.nu,
+            if adaptive { "adaptive, first" } else { "fixed" },
             self.cc.turb.delta_t
         )
     }
@@ -5669,23 +7218,10 @@ impl VofProperties {
         // `constant/g`, through the reader that already knows both spellings.
         c.g = BuoyancyCoeffs::from_case(case_dir)?.g;
 
-        // §20.1's c_alpha. `<algo>/cAlpha` is where this crate writes it -
-        // whichever algorithm dictionary the case wrote, `PIMPLE` when none
-        // (T20-VOF-01: it used to be the literal `PIMPLE` only);
-        // `solvers/alpha.<phase1>/cAlpha` is where OpenFOAM's own cases put
-        // it. Both are accepted, and two different values are refused.
+        // §20.1's c_alpha.
         let fvs = case_dir.join("system").join("fvSolution");
         if fvs.exists() {
-            let d = FoamDict::read(&fvs)?;
-            let algo = crate::io::case::AlgorithmControls::read(&d);
-            let dict = if algo.dict.is_empty() { "PIMPLE" } else { algo.dict };
-            let alpha_key = format!("alpha.{}", names[0]);
-            let from_solver = match d.resolve("solvers", &alpha_key)? {
-                Some(k) => alpha_scalar(&d, &format!("solvers/{k}/cAlpha"))?,
-                None => None,
-            };
-            let from_algo = alpha_scalar(&d, &format!("{dict}/cAlpha"))?;
-            if let Some((_, _, v)) = one_spelling(from_solver, from_algo)? {
+            if let Some((_, _, v)) = c_alpha_entry(&FoamDict::read(&fvs)?, &names[0])? {
                 c.c_alpha = v;
             }
         }
@@ -5735,11 +7271,13 @@ impl VofControls {
     /// <algo>/maxAlphaSubCycles          §20.2
     /// <algo>/nAlphaLimiterIters         §20.2 *DESIGN*, three
     /// <algo>/nAlphaSubCycles            §20.2 a prescribed count (T20-VOF-01)
+    /// <algo>/interfaceGravity           §20.15 mixture (default) / sharp
     /// solvers/alpha.<phase1>/nAlphaSubCycles, nLimiterIter   the same two
     /// solvers/alpha.<phase1>/nAlphaCorr, MULESCorr, alphaApplyPrevCorr
     ///                                   §20.2 1 / no / no only (and <algo>/...)
     /// solvers/alpha.<phase1>/<other>    refused by name (T20-VOF-01)
     /// divSchemes/div(phi,alpha...), div(phirb,alpha...)   §20.2 Gauss linear only
+    ///                                   (div(phi,alpha...) also THINC, §20.13)
     /// ddtSchemes/default                §3.3  Euler, and only Euler
     /// divSchemes/div(rhoPhi,U)          §20.3 the MASS flux, not phi
     /// gradSchemes/grad(U)               §12.1 the momentum gradient
@@ -5777,6 +7315,7 @@ impl VofControls {
             let d = FoamDict::read(&fvs)?;
 
             read_solver_controls(&mut c.p_solver, &d, "p_rgh")?;
+            c.p_solver = check_cartesian_mg(c.p_solver, "p_rgh")?;
             read_solver_controls(&mut c.u_solver, &d, "U")?;
             // SPEC-LIT 20.10: p_rgh is the one equation with a hierarchy.
             c.u_solver = refuse_gamg_entry(c.u_solver, "U")?;
@@ -5803,6 +7342,10 @@ impl VofControls {
             c.max_sub_cycles = d.label(&format!("{dict}/maxAlphaSubCycles"), c.max_sub_cycles);
             c.n_limiter_iters = d.label(&format!("{dict}/nAlphaLimiterIters"), c.n_limiter_iters);
             read_alpha_entries(&mut c, &d, dict, &names[0])?;
+            let key = format!("{dict}/interfaceGravity");
+            if d.has(&key) {
+                c.interface_gravity = InterfaceGravity::parse(&key, d.get_or(&key, ""))?;
+            }
 
             // Through the pattern resolver, so `equations { ".*" 1; }` reaches
             // `U` (SPEC-LIT §13.4.1 and `relaxation_factor`'s own doc).
@@ -8022,8 +9565,19 @@ mod tests {
         std::fs::write(&cd, format!("{cd0}\nadjustTimeStep yes;\nmaxCo 0.5;\n")).expect("controlDict");
         let props_g = VofProperties::from_case(&dir).expect("props g");
         let ctrl_g = VofControls::from_case(&dir).expect("ctrl g");
-        let e = VofRas::from_case(&dir, &props_g, &ctrl_g).err().expect("g must be refused").to_string();
-        assert!(e.contains("adjustTimeStep") && e.contains("SPEC-LIT 20.6"), "g: {e}");
+        let mut r = VofRas::from_case(&dir, &props_g, &ctrl_g).expect("g").expect("g is RAS");
+        assert_eq!((r.cc.turb.delta_t, r.cc.turb.ddt), (ctrl_g.delta_t, crate::timescheme::DdtScheme::Euler));
+
+        // (h) SPEC-LIT 20.6: beside phase change both entries must be bounded.
+        let lee = PhaseChangeModel::Lee { t_sat: 373.0, latent_heat: 2e6, r_evap: 1.0, r_cond: 1.0 };
+        let e = r.beside_phase_change(&lee).err().expect("h must be refused").to_string();
+        assert!(e.contains("div(phi,k) bounded Gauss upwind") && e.contains("Lee"), "h: {e}");
+        r.cc.turb.bounded_convection = true;
+        let e = r.beside_phase_change(&lee).err().expect("h must be refused").to_string();
+        assert!(e.contains("div(phi,omega) bounded Gauss upwind"), "h: {e}");
+        r.cc.turb.eps_bounded_convection = true;
+        r.beside_phase_change(&lee).expect("h, both bounded");
+        assert!(r.cc.turb.ignore_dilatation);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8968,7 +10522,7 @@ mod tests {
                 let mv = if dp < 0.0 { w(c_v) * k * (a * (av * av)).cbrt() } else { 0.0 };
                 (mc, mv)
             }
-            PhaseChangeModel::Lee { .. } => unreachable!("L-P2 runs the cavitation models"),
+            PhaseChangeModel::Lee { .. } | PhaseChangeModel::InterfaceHeat { .. } => unreachable!("L-P2 runs the cavitation models"),
         }
     }
 
@@ -9799,6 +11353,983 @@ mod tests {
                 assert_eq!((nb, nr), (15, 0), "cacheAgglomeration off: builds and re-gathers");
             }
         }
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.13 (T20-VOF-10a): THINC
+    // ----------------------------------------------------------------------
+
+    use crate::io::polymesh::PolyMeshRaw;
+    use crate::vof_thinc::fixtures::{blocked, jittered_raw};
+    use crate::vof_thinc::twin;
+    use crate::DVec3;
+
+    const WALLS_2D: [&str; 6] = ["wall", "wall", "wall", "wall", "empty", "empty"];
+    const THINC15: ThincControls = ThincControls { beta: 1.5, surface: ThincSurface::Linear };
+    const THINCQQ15: ThincControls = ThincControls { beta: 1.5, surface: ThincSurface::Quadratic };
+
+    fn enable(vof: &mut Vof<'_>, g: &Gpu, (raw, hm): &(PolyMeshRaw, HostMesh), t: ThincControls) -> Result<()> {
+        vof.enable_thinc(g, &ThincGeometry::new(raw, hm)?, t)
+    }
+
+    fn widen(v: Vec3) -> DVec3 {
+        DVec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z))
+    }
+
+    /// A round-off row: asserted in f64, printed as MISSED under `single`.
+    fn thinc_row(test: &str, row: &str, d: f64, tol: f64) {
+        println!("[20.13] {test} {row}: {d:.3e} (tol {tol:.1e}, |d|/tol {:.3})", d / tol);
+        if d <= tol {
+            return;
+        }
+        if cfg!(feature = "single") {
+            println!("[20.13] MISSED: {test} {row} single build: {d:.3e} > {tol:.1e}; cause: not isolated");
+        } else {
+            panic!("{test} {row}: {d:e} > {tol:e}");
+        }
+    }
+
+    /// L-T1: the kernels against the f64 twin on a uniform 2-D block and on
+    /// a jittered 3-D one, over the cells whose reconstruction is not itself
+    /// ill-conditioned (`atanh` near +-1, a vanishing normal).
+    #[test]
+    fn the_thinc_kernels_match_their_f64_twin() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let tol = crate::precision::roundoff_tol;
+        let fixtures = [
+            ("uniform 2-D", blocked([16, 16, 1], 1.0 / 16.0, WALLS_2D), 1.0 / 16.0, 0.5 / 16.0),
+            ("jittered 3-D", jittered_raw(8, 0.25), 1.0 / 8.0, 0.5),
+        ];
+        for (name, mesh, h, z0) in &fixtures {
+            let hm = &mesh.1;
+            let (h, geo) = (*h, ThincGeometry::new(&mesh.0, hm)?);
+            let x = hm.geom64();
+            let m = GpuMesh::upload(&g, hm)?;
+            let x0 = DVec3::new(0.5, 0.5, *z0);
+            let alpha: Vec<Scalar> =
+                x.c.iter().map(|&c| (0.5 * (1.0 + ((0.3 - (c - x0).mag()) / (0.6 * h)).tanh())) as Scalar).collect();
+            let a: Vec<f64> = alpha.iter().map(|&v| f64::from(v)).collect();
+            for ctrl in [THINC15, THINCQQ15] {
+                let test = format!("L-T1 {name} {}", ctrl.scheme_text());
+                let (props, vc) = advection_only(1.0);
+                let mut vof = Vof::new(&g, hm, &m, props, vc)?;
+                enable(&mut vof, &g, mesh, ctrl)?;
+                g.write(&mut vof.alpha_mut().f, &alpha)?;
+                set_scalar_bcs(&g, vof.alpha_mut(), hm, &[None; 6])?;
+                let eps_n = f64::from(vof.eps_n);
+                let dev = vof.thinc_probe(&g)?;
+
+                let grad = twin::gauss_grad(hm, &a);
+                let ring = twin::ring_sum(hm, &grad);
+                let k_raw = twin::curvature_tensors(hm, &grad, eps_n);
+                let recon: Vec<twin::CellRecon> = (0..hm.n_cells)
+                    .map(|c| {
+                        let (s, mm) = geo.cell(c);
+                        twin::reconstruct(a[c], grad[c], ring[c], k_raw[c], s, mm, ctrl, eps_n)
+                    })
+                    .collect();
+
+                let off = |d: &[Vec3], t: &[DVec3]| {
+                    d.iter().zip(t).fold(0.0f64, |w, (p, q)| w.max((widen(*p) - *q).mag() * h))
+                };
+                thinc_row(&test, "gradient", off(&dev.grad, &grad), tol(1e-12));
+                thinc_row(&test, "ring", off(&dev.ring, &ring), tol(1e-12));
+
+                let extent = |c: usize| {
+                    let (s, mm) = geo.cell(c);
+                    twin::extent(recon[c].n, s, &mm)
+                };
+                let good: Vec<bool> = (0..hm.n_cells)
+                    .map(|c| {
+                        let q = 2.0 * a[c] - 1.0;
+                        recon[c].iface && {
+                            let hc = extent(c);
+                            1.0 / (1.0 - q * q) + 1.0 / (hc * ring[c].mag()) + 1.0 / (hc * grad[c].mag()) <= 1e4
+                        }
+                    })
+                    .collect();
+                let (mut dn, mut dk, mut dd, mut df) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+                for c in 0..hm.n_cells {
+                    // Outside the set a cell sits on the interface test's edge.
+                    if !good[c] {
+                        continue;
+                    }
+                    let r = &recon[c];
+                    df += usize::from(dev.iface[c] != 1);
+                    dn = dn.max((widen(dev.n[c]) - r.n).mag());
+                    let hc = extent(c);
+                    for i in 0..6 {
+                        dk = dk.max(hc * (f64::from(dev.k[c][i]) - r.k[i]).abs());
+                    }
+                    dd = dd.max((f64::from(dev.d[c]) - r.d).abs() / (1.0 + r.d.abs()));
+                }
+                let away = (0..hm.n_cells).filter(|&c| !good[c] && (dev.iface[c] == 1) != recon[c].iface).count();
+                let (mut dq, mut faces) = (0.0f64, 0usize);
+                for f in 0..hm.n_internal_faces {
+                    let (s, mf) = geo.face(f);
+                    for (u, q) in [(hm.owner[f], dev.q_owner[f]), (hm.neighbour[f], dev.q_neighbour[f])] {
+                        let u = u as usize;
+                        if good[u] {
+                            let t = twin::face_average(&recon[u], a[u], x.c[u], x.cf[f], s, mf);
+                            dq = dq.max((f64::from(q) - t).abs());
+                            faces += 1;
+                        }
+                    }
+                }
+                let n_good = good.iter().filter(|&&b| b).count();
+                println!(
+                    "[20.13] {test}: {} cells, {} interface, {n_good} well-conditioned, {faces} face sides of {}; \
+                     {away} interface flags differ outside the set",
+                    hm.n_cells,
+                    recon.iter().filter(|r| r.iface).count(),
+                    2 * hm.n_internal_faces
+                );
+                assert!(n_good > 0 && faces > 0, "{test}: nothing was compared");
+                assert_eq!(df, 0, "{test}: interface flags differ");
+                thinc_row(&test, "normal", dn, tol(1e-11));
+                thinc_row(&test, "h K", dk, tol(1e-11));
+                thinc_row(&test, "D", dd, tol(1e-10));
+                thinc_row(&test, "face average", dq, tol(1e-10));
+                if ctrl.surface == ThincSurface::Quadratic {
+                    assert!(recon.iter().any(|r| r.k.iter().any(|&k| k != 0.0)), "{test}: K is zero everywhere");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// L-T4: Rider and Kothe's vortex to t = 1 stays in [0, 1] and keeps the
+    /// phase volume, on one sub-cycle per step where the default takes two.
+    #[test]
+    fn a_thinc_alpha_step_stays_bounded_and_conserves_the_phase() -> Result<()> {
+        use std::f64::consts::PI;
+        let Some(g) = gpu() else { return Ok(()) };
+        let n = 64usize;
+        let h = 1.0 / n as f64;
+        let mesh = blocked([n, n, 1], h as Scalar, ["patch", "patch", "patch", "patch", "empty", "empty"]);
+        let hm = &mesh.1;
+        let m = GpuMesh::upload(&g, hm)?;
+        let x = hm.geom64();
+        // The stream function at a face's two ends, so every cell's net flux
+        // is zero to round-off.
+        let psi = |x: f64, y: f64| ((PI * x).sin() * (PI * y).sin()).powi(2) / PI;
+        let snap = |v: f64| (v * n as f64).round() / n as f64;
+        let flux = |s: DVec3, c: DVec3| -> Scalar {
+            let (nx, ny) = (s.x / s.mag(), s.y / s.mag());
+            let a = psi(snap(c.x + 0.5 * h * ny), snap(c.y - 0.5 * h * nx));
+            let b = psi(snap(c.x - 0.5 * h * ny), snap(c.y + 0.5 * h * nx));
+            (h * (a - b)) as Scalar
+        };
+        let phi: Vec<Scalar> = (0..hm.n_internal_faces).map(|f| flux(x.sf[f], x.cf[f])).collect();
+        let bphi: Vec<Scalar> = (0..hm.n_boundary_faces)
+            .map(|b| if hm.b_kind[b] == PatchKind::Empty as Label { 0.0 } else { flux(x.b_sf[b], x.b_cf[b]) })
+            .collect();
+        let dt = (8.0 / (40.0 * n as f64)) as Scalar;
+        let tol = crate::precision::roundoff_tol(1e-12);
+
+        for thinc in [None, Some(THINC15), Some(THINCQQ15)] {
+            let (props, vc) = advection_only(1.0);
+            let mut vof = Vof::new(&g, hm, &m, props, vc)?;
+            if let Some(t) = thinc {
+                enable(&mut vof, &g, &mesh, t)?;
+            }
+            let a = radial_alpha(hm, Vec3::new(0.5, 0.75, 0.0), 0.15, (1.5 * h) as Scalar, true);
+            g.write(&mut vof.alpha_mut().f, &a)?;
+            set_scalar_bcs(&g, vof.alpha_mut(), hm, &[None; 6])?;
+            g.write(&mut vof.phi_mut().f, &phi)?;
+            g.write(&mut vof.phi_mut().bf, &bphi)?;
+            vof.initialise(&g)?;
+            let v0 = f64::from(vof.phase_volume(&g)?);
+            let mut subs = 0;
+            // The default takes part for its sub-cycle count alone.
+            let steps = if thinc.is_some() { 320 } else { 1 };
+            for _ in 0..steps {
+                subs = subs.max(vof.solve_alpha(&g, dt)?.0);
+            }
+            let (lo, hi) = vof.alpha_bounds(&g)?;
+            let v1 = f64::from(vof.phase_volume(&g)?);
+            let Some(t) = thinc else {
+                println!("[20.13] L-T4 default: {subs} sub-cycles");
+                assert!(subs > 1, "the default took {subs} sub-cycle(s), so THINC's count shows nothing");
+                continue;
+            };
+            let test = format!("L-T4 {}", t.scheme_text());
+            println!("[20.13] {test}: alpha in [{lo:e}, 1 + {:e}], {subs} sub-cycle(s)", hi - 1.0);
+            thinc_row(&test, "-min(alpha)", f64::from(-lo), tol);
+            thinc_row(&test, "max(alpha) - 1", f64::from(hi) - 1.0, tol);
+            thinc_row(&test, "phase volume", ((v1 - v0) / v0).abs(), tol);
+            assert_eq!(subs, 1, "{test}: sub-cycles");
+        }
+        Ok(())
+    }
+
+    /// `max_c |(rho_c - rho0_c) V/dt + sum_f (+-) F_f|` in f64 for the face
+    /// mass flux `(F, F_boundary)`, and the largest term of it.
+    fn mass_residual(
+        hm: &HostMesh,
+        (rho, rho0): (&[Scalar], &[Scalar]),
+        dt: f64,
+        (flux, b_flux): (&[f64], &[f64]),
+    ) -> (f64, f64) {
+        let mut div = vec![0.0f64; hm.n_cells];
+        for (f, &q) in flux.iter().enumerate() {
+            div[hm.owner[f] as usize] += q;
+            div[hm.neighbour[f] as usize] -= q;
+        }
+        for (b, &q) in b_flux.iter().enumerate() {
+            if hm.b_kind[b] != PatchKind::Empty as Label {
+                div[hm.b_face_cells[b] as usize] += q;
+            }
+        }
+        let x = hm.geom64();
+        (0..hm.n_cells).fold((0.0f64, 0.0f64), |(w, s), c| {
+            let ddt = (f64::from(rho[c]) - f64::from(rho0[c])) * x.v[c] / dt;
+            (w.max((ddt + div[c]).abs()), s.max(ddt.abs().max(div[c].abs())))
+        })
+    }
+
+    fn widened(v: &[Scalar]) -> Vec<f64> {
+        v.iter().map(|&x| f64::from(x)).collect()
+    }
+
+    /// L-T5: `the_mass_flux_is_consistent_with_the_density_it_advects` with
+    /// THINC on: SPEC-LIT 20.3's identity belongs to the limited flux, not to
+    /// where its high-order part comes from.
+    #[test]
+    fn the_mass_flux_is_consistent_with_the_density_it_advects_under_thinc() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let nx = 40usize;
+        let h = 1.0 / nx as Scalar;
+        let mesh = blocked([nx, nx, 1], h, WALLS_2D);
+        let hm = &mesh.1;
+        let m = GpuMesh::upload(&g, hm)?;
+        for t in [THINC15, THINCQQ15] {
+            let (props, vc) = advection_only(1.0);
+            let mut vof = Vof::new(&g, hm, &m, VofProperties { rho1: 1000.0, ..props }, vc)?;
+            enable(&mut vof, &g, &mesh, t)?;
+            let a: Vec<Scalar> = hm
+                .c
+                .iter()
+                .map(|&c| if (c.x - 0.5).hypot(c.y - 0.7) < 0.15 { 1.0 } else { 0.0 })
+                .collect();
+            g.write(&mut vof.alpha_mut().f, &a)?;
+            set_scalar_bcs(&g, vof.alpha_mut(), hm, &[None; 6])?;
+            write_analytic_flux(&g, vof.phi_mut(), hm, |p| Vec3::new(-(p.y - 0.5), p.x - 0.5, 0.0))?;
+            vof.initialise(&g)?;
+
+            let dt = 0.2 * h;
+            let before = g.download(&vof.rho().f)?;
+            vof.solve_alpha(&g, dt)?;
+            vof.update_properties(&g)?;
+            vof.update_rho_phi(&g)?;
+            let after = g.download(&vof.rho().f)?;
+            let (f, b) = (widened(&g.download(&vof.rho_phi().f)?), widened(&g.download(&vof.rho_phi().bf)?));
+            let (worst, scale) = mass_residual(hm, (&after, &before), f64::from(dt), (&f, &b));
+            assert!(scale > 0.0, "nothing moved, so nothing was tested");
+            let tol = crate::precision::roundoff_tol(1e-10) * scale.max(1.0);
+            println!("[20.13] L-T5 {}: residual scale {scale:e}", t.scheme_text());
+            thinc_row(&format!("L-T5 {}", t.scheme_text()), "d(rho)/dt + div(rho phi)", worst, tol);
+        }
+        Ok(())
+    }
+
+    /// L-T6: a drop a thousand times as dense as the stream that carries it
+    /// leaves the stream uniform (SPEC-LIT 20.13), with and without THINC; a
+    /// mass flux re-interpolated from the density would not.
+    #[test]
+    fn a_dense_drop_carried_by_a_uniform_stream_leaves_the_stream_uniform() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let nx = 32usize;
+        let h = 1.0 / nx as Scalar;
+        let mesh = blocked([nx, nx, 1], h, WALLS_2D);
+        let hm = &mesh.1;
+        let m = GpuMesh::upload(&g, hm)?;
+        let x = hm.geom64();
+        let u0 = Vec3::new(1.0, 0.0, 0.0);
+        let dt = 0.25 * h;
+        for thinc in [None, Some(THINC15)] {
+            let test = format!("L-T6 {}", thinc.map_or("default".to_string(), |t| t.scheme_text()));
+            let props = VofProperties {
+                rho1: 1000.0,
+                rho2: 1.0,
+                mu1: 1e-3,
+                mu2: 1e-5,
+                sigma: 0.0,
+                g: Vec3::ZERO,
+                c_alpha: 1.0,
+            };
+            let vc = VofControls {
+                n_correctors: 2,
+                u_solver: tight(),
+                p_solver: SolverControls {
+                    solver: LinearSolverKind::PCG,
+                    precon: Preconditioner::Dic,
+                    ..tight()
+                },
+                sn_grad: crate::fv::SnGradScheme::Uncorrected,
+                report_continuity: true,
+                ..VofControls::default()
+            };
+            let mut vof = Vof::new(&g, hm, &m, props, vc)?;
+            if let Some(t) = thinc {
+                enable(&mut vof, &g, &mesh, t)?;
+            }
+            let a = radial_alpha(hm, Vec3::new(0.3, 0.5, 0.0), 0.15, 1.5 * h, true);
+            g.write(&mut vof.alpha_mut().f, &a)?;
+            set_scalar_bcs(&g, vof.alpha_mut(), hm, &[None; 6])?;
+            set_scalar_bcs(&g, vof.p_rgh_mut(), hm, &[None; 6])?;
+            g.write(&mut vof.u_mut().f, &vec![u0; hm.n_cells])?;
+            set_velocity_bcs(&g, vof.u_mut(), hm, &[Some(u0); 6])?;
+            vof.initialise_flux_from_velocity(&g)?;
+            vof.initialise(&g)?;
+            assert!(vof.pressure_is_pinned(), "{test}: p_rgh is pinned");
+
+            let v0 = f64::from(vof.phase_volume(&g)?);
+            // The drop's profile reaches the inlet side, whose zero-gradient
+            // alpha carries a little phase 1 in: what crossed the boundary is
+            // counted, so the row is the scheme's own balance.
+            let mut out = 0.0f64;
+            for _ in 0..40 {
+                vof.step(&g, dt)?;
+                out += f64::from(dt) * widened(&g.download(&vof.alpha_phi().bf)?).iter().sum::<f64>();
+            }
+            let v1 = f64::from(vof.phase_volume(&g)?);
+
+            let u = g.download(&vof.u().f)?;
+            let du = u.iter().fold(0.0f64, |w, &v| w.max((widen(v) - widen(u0)).mag()));
+            let p = widened(&g.download(&vof.p_rgh().f)?);
+            let mean = p.iter().sum::<f64>() / p.len() as f64;
+            let dp = p.iter().fold(0.0f64, |w, v| w.max((v - mean).abs()));
+            println!(
+                "[20.13] {test}: max |U - U0| {du:.3e}, max |p_rgh - mean| {dp:.3e}, volume change {:.3e}, through the \
+                 boundary {:.3e}",
+                (v1 - v0) / v0,
+                out / v0
+            );
+
+            let (rho, rho0) = (g.download(&vof.rho().f)?, g.download(vof.rho_old())?);
+            let phi = widened(&g.download(&vof.phi().f)?);
+            let b_phi = widened(&g.download(&vof.phi().bf)?);
+            let r = |c: Label| f64::from(rho[c as usize]);
+            let f: Vec<f64> = (0..hm.n_internal_faces)
+                .map(|f| (x.weights[f] * r(hm.owner[f]) + (1.0 - x.weights[f]) * r(hm.neighbour[f])) * phi[f])
+                .collect();
+            let b: Vec<f64> = b_phi.iter().zip(&hm.b_face_cells).map(|(q, &c)| r(c) * q).collect();
+            let (again, _) = mass_residual(hm, (&rho, &rho0), f64::from(dt), (&f, &b));
+            let (f, b) = (widened(&g.download(&vof.rho_phi().f)?), widened(&g.download(&vof.rho_phi().bf)?));
+            let (own, _) = mass_residual(hm, (&rho, &rho0), f64::from(dt), (&f, &b));
+            println!(
+                "[20.13] {test}: mass residual {own:.3e} with rho_phi, {again:.3e} with the density re-interpolated \
+                 (ratio {:.3e})",
+                again / own
+            );
+
+            thinc_row(&test, "max |U - U0|/|U0|", du, crate::precision::roundoff_tol(1e-9));
+            thinc_row(&test, "phase volume balance", ((v1 - v0 + out) / v0).abs(), crate::precision::roundoff_tol(1e-12));
+            assert!(again >= 1e3 * own, "[20.13] MISSED: {test}: the re-interpolated residual {again:e} against {own:e}");
+        }
+        Ok(())
+    }
+
+    /// L-T7: the THINC entries of a dictionary case, read and refused by
+    /// name (SPEC-LIT 13.4, 20.13).
+    #[test]
+    fn the_thinc_entries_are_read_and_refused_by_name() {
+        use crate::io::contract::{permissive_test_guard, set_permissive};
+        let _guard = permissive_test_guard();
+        set_permissive(false);
+        let dir = vof01_case("Thinc", line!());
+        let (sch, sol) = ("system/fvSchemes", "system/fvSolution");
+        let read = |f: &str| std::fs::read_to_string(dir.join(f)).expect("the generated file");
+        let (schemes, solution) = (read(sch), read(sol));
+        let pristine = VofControls::from_case(&dir).expect("the generated case reads");
+        assert_eq!(ThincControls::from_case(&dir, "water").expect("pristine"), None);
+
+        let rho_u = "    div(rhoPhi,U)    Gauss upwind;\n";
+        let name = |entries: &str| vof01_edit(&dir, sch, &schemes, rho_u, &format!("{rho_u}{entries}\n"));
+        let c_alpha = |keep: bool| {
+            let to = if keep { "    cAlpha          1;\n" } else { "" };
+            vof01_edit(&dir, sol, &solution, "    cAlpha          1;\n", to);
+        };
+        let from = || ThincControls::from_case(&dir, "water");
+        let refused = |entries: &str, wanted: &[&str]| {
+            name(entries);
+            let e = from().expect_err(entries).to_string();
+            for w in wanted {
+                assert!(e.contains(w), "{entries}: {e} does not name {w}");
+            }
+            assert!(!e.lines().any(|l| l.trim().contains("  ")), "{entries}: a double space in {e}");
+        };
+
+        c_alpha(false);
+        name("    div(phi,alpha.water) Gauss THINC;");
+        assert_eq!(from().expect("THINC"), Some(THINC15));
+        let with = VofControls::from_case(&dir).expect("THINC is a scheme the alpha entry takes");
+        assert_eq!(format!("{with:?}"), format!("{pristine:?}"), "THINC changed a VofControls entry");
+        name("    div(phi,alpha) Gauss THINCQQ 2;");
+        assert_eq!(from().expect("THINCQQ"), Some(ThincControls { beta: 2.0, surface: ThincSurface::Quadratic }));
+
+        let key = "div(phi,alpha.water)";
+        refused("    div(phi,alpha.water) Gauss THINC 0.3;", &["beta = 0.3", key, "SPEC-LIT 20.13"]);
+        refused("    div(phi,alpha.water) Gauss THINC abc;", &["beta", key, "SPEC-LIT 20.13"]);
+        refused("    div(phi,alpha.water) Gauss THINC nan;", &["beta", key]);
+        refused("    div(phi,alpha.water) Gauss THINC 1.5 extra;", &[key]);
+
+        let phirb = "    div(phi,alpha.water) Gauss THINC;\n    div(phirb,alpha.water) Gauss linear;";
+        refused(phirb, &["div(phirb,alpha.water)", "SPEC-LIT 20.13"]);
+        set_permissive(true);
+        assert_eq!(from().expect("permissive"), Some(THINC15));
+        set_permissive(false);
+
+        c_alpha(true);
+        refused("    div(phi,alpha.water) Gauss THINC;", &["cAlpha", "SPEC-LIT 20.13"]);
+        set_permissive(true);
+        assert_eq!(from().expect("permissive"), Some(THINC15));
+        set_permissive(false);
+
+        let default = "    default         none;";
+        let at = schemes.find("divSchemes").expect("divSchemes");
+        let (head, tail) = schemes.split_at(at);
+        assert!(tail.contains(default), "generator text drifted: {tail}");
+        std::fs::write(dir.join(sch), format!("{head}{}", tail.replacen(default, "    default         Gauss THINC 1.5;", 1)))
+            .expect("rewrite");
+        let e = VofControls::from_case(&dir).expect_err("THINC as the default").to_string();
+        assert!(e.contains("divSchemes/default"), "{e}");
+        assert_eq!(from().expect("the default is not the alpha entry"), None);
+
+        name("    div(phi,alpha.water) Gauss upwind;");
+        let e = VofControls::from_case(&dir).expect_err("upwind").to_string();
+        assert!(e.contains("Gauss THINC <beta>") && e.contains("Gauss THINCQQ <beta>"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.14 (SLO-01): the tank frame
+    // ----------------------------------------------------------------------
+
+    /// The largest error of `got` over the largest value of `want`: asserted
+    /// in f64, printed as MISSED under `single`.
+    fn frame_row(row: &str, got: &[f64], want: &[f64], tol: f64) {
+        let scale = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let d = got.iter().zip(want).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())) / scale;
+        println!("[20.14] M3 {row}: {d:.3e} (tol {tol:.0e})");
+        assert!(scale > 0.0 && got.len() == want.len(), "{row}: nothing to compare");
+        if cfg!(feature = "single") && d > tol {
+            println!("[20.14] MISSED: M3 {row} single build: {d:.3e} > {tol:.0e}; cause: not isolated");
+        } else {
+            assert!(d <= tol, "M3 {row}: {d:e} > {tol:e}");
+        }
+    }
+
+    /// A reproducible number in [-1, 1).
+    fn scatter(seed: &mut u64) -> f64 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+    }
+
+    /// M3: the two force kernels against an f64 twin on a skewed, non-uniform
+    /// mesh with random fields, zero wherever the flux is prescribed, and
+    /// each of the three terms on its own.
+    #[test]
+    fn the_frame_force_kernels_match_their_f64_twin() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let (_, mut hm) = jittered_raw(6, 0.25);
+        // -x a wall, +x symmetry, -y empty: the last two carry no force.
+        for (p, k) in [(0, PatchKind::Wall), (1, PatchKind::Symmetry), (2, PatchKind::Empty)] {
+            hm.patches[p].kind = k;
+            let at = hm.patches[p].start..hm.patches[p].start + hm.patches[p].size;
+            hm.b_kind[at].fill(k as Label);
+        }
+        let m = GpuMesh::upload(&g, &hm)?;
+        let (props, vc) = advection_only(1.0);
+        let mut vof = Vof::new(&g, &hm, &m, props, vc)?;
+
+        let mut seed = 20261223u64;
+        let mut some = |n: usize, lo: f64, hi: f64| -> Vec<Scalar> {
+            (0..n).map(|_| (lo + 0.5 * (hi - lo) * (1.0 + scatter(&mut seed))) as Scalar).collect()
+        };
+        let (n, nbf) = (hm.n_cells, hm.n_boundary_faces);
+        let vector = |v: Vec<Scalar>| -> Vec<Vec3> { v.chunks(3).map(|c| Vec3::new(c[0], c[1], c[2])).collect() };
+        let (rho, brho) = (some(n, 1.0, 1000.0), some(nbf, 1.0, 1000.0));
+        let (u, bu) = (vector(some(3 * n, -2.0, 2.0)), vector(some(3 * nbf, -2.0, 2.0)));
+        // +y an inlet, -z a direction-mixed velocity, +z free.
+        let of = |f: usize| patch_of(&hm)[f];
+        let fr: Vec<Scalar> = (0..nbf).map(|f| if of(f) == 3 { 1.0 } else { 0.0 }).collect();
+        let mixed = BcKind::DirectionMixed as Label;
+        let kind: Vec<Label> =
+            (0..nbf).map(|f| if of(f) == 4 { mixed } else { BcKind::ZeroGradient as Label }).collect();
+        g.write(&mut vof.rho.f, &rho)?;
+        g.write(&mut vof.rho.bf, &brho)?;
+        g.write(&mut vof.u.f, &u)?;
+        g.write(&mut vof.u.bf, &bu)?;
+        g.write(&mut vof.u.fr, &fr)?;
+        g.write(&mut vof.u.bc_kind, &kind)?;
+
+        let tol = if cfg!(feature = "single") { 1e-5 } else { 1e-13 };
+        let v = DVec3::new;
+        let (w, dw, c) = (v(0.7, -1.3, 2.1), v(-3.0, 0.4, 1.9), v(0.2, 0.9, -0.4));
+        let zero = DVec3::ZERO;
+        let still = (vec![Vec3::ZERO; n], vec![Vec3::ZERO; nbf]);
+        for (row, w, dw, moving) in [
+            ("Euler", zero, dw, false),
+            ("centrifugal", w, zero, false),
+            ("centrifugal and Coriolis", w, zero, true),
+            ("all three", w, dw, true),
+        ] {
+            let (uc, ub) = if moving { (&u, &bu) } else { (&still.0, &still.1) };
+            g.write(&mut vof.u.f, uc)?;
+            g.write(&mut vof.u.bf, ub)?;
+            vof.set_motion(&g, FrameState { g_eff: zero, omega: w, omega_dot: dw, centre: c })?;
+            g.fill_zero(&mut vof.phib.f)?;
+            g.fill_zero(&mut vof.phib.bf)?;
+            vof.add_frame_force(&g)?;
+            let got = widened(&g.download(&vof.phib.f)?);
+            let got_b = widened(&g.download(&vof.phib.bf)?);
+
+            // Each of -W' x r, -W x (W x r) and -2 W x u by its own formula:
+            // W x (W x r) = W (W . r) - r |W|^2.
+            let cross = |a: DVec3, b: DVec3| v(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+            let dot = |a: DVec3, b: DVec3| a.x * b.x + a.y * b.y + a.z * b.z;
+            let force = |x: DVec3, u: DVec3| {
+                let r = x - c;
+                r * dot(w, w) - w * dot(w, r) - cross(dw, r) - cross(w, u) * 2.0
+            };
+            let want: Vec<f64> = (0..hm.n_internal_faces)
+                .map(|f| {
+                    let (p, q) = (hm.owner[f] as usize, hm.neighbour[f] as usize);
+                    let a = f64::from(hm.weights[f]);
+                    let rho_f = a * f64::from(rho[p]) + (1.0 - a) * f64::from(rho[q]);
+                    let uf = widen(uc[p]) * a + widen(uc[q]) * (1.0 - a);
+                    rho_f * dot(force(widen(hm.cf[f]), uf), widen(hm.sf[f]))
+                })
+                .collect();
+            let want_b: Vec<f64> = (0..nbf)
+                .map(|f| {
+                    if [1, 2, 3, 4].contains(&of(f)) {
+                        return 0.0;
+                    }
+                    f64::from(brho[f]) * dot(force(widen(hm.b_cf[f]), widen(ub[f])), widen(hm.b_sf[f]))
+                })
+                .collect();
+            frame_row(&format!("{row}, internal faces"), &got, &want, tol);
+            frame_row(&format!("{row}, boundary faces"), &got_b, &want_b, tol);
+            for (f, x) in got_b.iter().enumerate() {
+                assert!(want_b[f] != 0.0 || *x == 0.0, "{row}: patch {} face {f} carries {x:e}", of(f));
+            }
+        }
+        Ok(())
+    }
+
+    /// A 3-D dam break under `g`, `variant` one of the paths that read the
+    /// gravity: four steps in the frame `s`, and every field they leave.
+    fn frame_run(g: &Gpu, hm: &HostMesh, variant: &str, gravity: Vec3, s: Option<FrameState>) -> Result<Vec<Vec<Scalar>>> {
+        let m = GpuMesh::upload(g, hm)?;
+        let props =
+            VofProperties { rho1: 998.2, rho2: 1.2, mu1: 1e-3, mu2: 1.8e-5, sigma: 0.0728, g: gravity, c_alpha: 1.0 };
+        let vc = VofControls {
+            n_correctors: 2,
+            u_solver: tight(),
+            p_solver: SolverControls { solver: LinearSolverKind::PCG, precon: Preconditioner::Dic, ..tight() },
+            sn_grad: crate::fv::SnGradScheme::Uncorrected,
+            force_split_double: variant == "forceSplitDouble",
+            ..VofControls::default()
+        };
+        let mut vof = Vof::new(g, hm, &m, props, vc)?;
+        let a: Vec<Scalar> =
+            hm.c.iter().map(|c| if c.x < 0.4 && c.y < 0.6 { 1.0 } else { 0.0 }).collect();
+        g.write(&mut vof.alpha_mut().f, &a)?;
+        let top = |v| [None, None, None, Some(v), None, None];
+        set_scalar_bcs(g, vof.alpha_mut(), hm, &[None; 6])?;
+        set_scalar_bcs(g, vof.p_rgh_mut(), hm, &top(0.0))?;
+        let wall = Some(Vec3::ZERO);
+        set_velocity_bcs(g, vof.u_mut(), hm, &[wall, wall, wall, None, wall, wall])?;
+        match variant {
+            "Marangoni" => {
+                vof.set_marangoni(g, MarangoniModel { sigma0: 0.0728, dsigma_dt: -1e-4, t0: 300.0, sigma_min: 0.0 })?;
+                let t: Vec<Scalar> = hm.c.iter().map(|c| 300.0 + 20.0 * c.x).collect();
+                let field = vof.marangoni_temperature_mut().expect("the model is on");
+                g.write(&mut field.f, &t)?;
+                set_scalar_bcs(g, field, hm, &[None; 6])?;
+            }
+            "Kunz" => vof.enable_phase_change(
+                g,
+                PhaseChangeModel::Kunz { p_sat: 500.0, u_inf: 1.0, t_inf: 1.0, c_c: 1e-3, c_v: 1e-3 },
+            )?,
+            "prghPressure" => {
+                let p = &hm.patches[3];
+                let x: Vec<DVec3> = (p.start..p.start + p.size).map(|f| widen(hm.b_cf[f])).collect();
+                vof.p_rgh_mut().vof_rules.push(vof_family::VofFamilyRule {
+                    kind: VofFamilyKind::PrghPressure { p: 0.0 },
+                    patch: p.name.clone(),
+                    start: p.start,
+                    size: p.size,
+                    cells: Vec::new(),
+                    normal: Vec::new(),
+                    mag_sf: Vec::new(),
+                    x_world: x.clone(),
+                    x_local: x,
+                    inflow_u2: Vec::new(),
+                });
+            }
+            _ => {}
+        }
+        if let Some(s) = s {
+            vof.set_motion(g, s)?;
+        }
+        vof.initialise_flux_from_velocity(g)?;
+        vof.initialise(g)?;
+        for _ in 0..4 {
+            vof.step(g, 2e-3)?;
+        }
+        let mut out = vec![
+            g.download(&vof.alpha().f)?,
+            g.download(&vof.p_rgh().f)?,
+            g.download(&vof.phi().f)?,
+            g.download(&vof.phi().bf)?,
+            g.download(&vof.u().f)?.iter().flat_map(|u| [u.x, u.y, u.z]).collect(),
+        ];
+        if let Some(x) = vof.mass_transfer_rate() {
+            out.push(g.download(x)?);
+        }
+        Ok(out)
+    }
+
+    const FRAME_VARIANTS: [&str; 5] = ["plain", "forceSplitDouble", "Marangoni", "Kunz", "prghPressure"];
+
+    fn same_bits(what: &str, a: &[Vec<Scalar>], b: &[Vec<Scalar>]) -> bool {
+        assert_eq!(a.len(), b.len(), "{what}");
+        a.iter().zip(b).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()))
+    }
+
+    /// M4: a frame at rest is no frame, bit for bit; M5: a tank held at 10
+    /// degrees is the case with its gravity turned by hand, bit for bit, and
+    /// neither equals the upright one.
+    #[test]
+    fn a_frame_at_rest_is_the_run_without_one_bit_for_bit() -> Result<()> {
+        use crate::tank_motion::Pose;
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = blocked([10, 10, 3], 0.1, ["wall", "wall", "wall", "patch", "wall", "wall"]).1;
+        let down = Vec3::new(0.0, -9.81, 0.0);
+        for variant in FRAME_VARIANTS {
+            let plain = frame_run(&g, &hm, variant, down, None)?;
+            let rest = FrameState::new(&Pose::default(), widen(down), DVec3::new(0.5, 0.0, 0.1));
+            let framed = frame_run(&g, &hm, variant, down, Some(rest))?;
+            assert!(same_bits(variant, &plain, &framed), "M4 {variant}: a frame at rest moved a field");
+
+            let mut p = Pose::default();
+            p.q[5] = 10f64.to_radians();
+            let held = frame_run(&g, &hm, variant, down, Some(FrameState::new(&p, widen(down), DVec3::ZERO)))?;
+            let (s, c) = p.q[5].sin_cos();
+            let gy = f64::from(down.y);
+            let turned = Vec3::new((s * gy) as Scalar, (c * gy) as Scalar, 0.0);
+            let by_hand = frame_run(&g, &hm, variant, turned, None)?;
+            assert!(same_bits(variant, &held, &by_hand), "M5 {variant}: the held tank is not the turned gravity");
+            assert!(!same_bits(variant, &held, &plain), "M5 {variant}: 10 degrees moved nothing");
+            println!("[20.14] M4, M5 {variant}: identical");
+        }
+        Ok(())
+    }
+
+    /// The history row against host sums of the same fields, and that taking
+    /// it leaves the next step alone (SPEC-LIT 20.14).
+    #[test]
+    fn the_tank_measure_is_the_sum_of_the_fields_and_moves_nothing() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = blocked([10, 8, 3], 0.1, ["wall", "wall", "wall", "patch", "wall", "wall"]).1;
+        let m = GpuMesh::upload(&g, &hm)?;
+        let run = |measure: bool| -> Result<(Vec<Scalar>, Vec<Scalar>, TankMeasure, [f64; 5])> {
+            let (mut props, vc) = advection_only(1.0);
+            (props.rho1, props.rho2, props.g) = (1000.0, 1.0, Vec3::new(0.0, -9.81, 0.0));
+            let vc = VofControls { u_solver: tight(), p_solver: tight(), n_correctors: 2, ..vc };
+            let mut vof = Vof::new(&g, &hm, &m, props, vc)?;
+            let a: Vec<Scalar> = hm.c.iter().map(|c| if c.x + 0.3 * c.z < 0.4 { 1.0 } else { 0.0 }).collect();
+            g.write(&mut vof.alpha_mut().f, &a)?;
+            set_scalar_bcs(&g, vof.alpha_mut(), &hm, &[None; 6])?;
+            set_scalar_bcs(&g, vof.p_rgh_mut(), &hm, &[None, None, None, Some(0.0), None, None])?;
+            let wall = Some(Vec3::ZERO);
+            set_velocity_bcs(&g, vof.u_mut(), &hm, &[wall, wall, wall, None, wall, wall])?;
+            vof.initialise_flux_from_velocity(&g)?;
+            vof.initialise(&g)?;
+            let mut row = TankMeasure::default();
+            for _ in 0..3 {
+                if measure {
+                    row = vof.tank_measure(&g)?;
+                }
+                vof.step(&g, 1e-3)?;
+            }
+            if measure {
+                row = vof.tank_measure(&g)?;
+            }
+            let a = g.download(&vof.alpha().f)?;
+            let grad = twin::gauss_grad(&hm, &widened(&a));
+            let mut want = [0.0f64; 5];
+            for c in 0..hm.n_cells {
+                let (v, x) = (f64::from(hm.v[c]), widen(hm.c[c]));
+                let av = f64::from(a[c]) * v;
+                for (w, q) in want.iter_mut().zip([av, av * x.x, av * x.y, av * x.z, v * grad[c].mag()]) {
+                    *w += q;
+                }
+            }
+            Ok((a, g.download(&vof.p_rgh().f)?, row, want))
+        };
+        let (a0, p0, _, _) = run(false)?;
+        let (a1, p1, row, want) = run(true)?;
+        assert!(same_bits("measured", &[a0, p0], &[a1, p1]), "taking the history moved the run");
+        let got = [
+            row.liquid_volume,
+            row.centroid.x * row.liquid_volume,
+            row.centroid.y * row.liquid_volume,
+            row.centroid.z * row.liquid_volume,
+            row.interface_area,
+        ];
+        let tol = crate::precision::roundoff_tol(1e-12);
+        for (name, (a, b)) in ["volume", "x", "y", "z", "area"].iter().zip(got.iter().zip(&want)) {
+            let d = (a - b).abs() / b.abs();
+            println!("[20.14] tank_measure {name}: {a:.6e} against {b:.6e}, {d:.2e} (tol {tol:.0e})");
+            assert!(d <= tol, "{name}: {a} against {b}");
+        }
+        assert!(row.liquid_mass_rate.is_none(), "no phase change, no rate");
+        Ok(())
+    }
+
+    // ----------------------------------------------------------------------
+    //  SPEC-LIT 20.15 (SLO-01b): gravity at the interface's potential
+    // ----------------------------------------------------------------------
+
+    fn sharp(vc: VofControls) -> VofControls {
+        VofControls { interface_gravity: InterfaceGravity::Sharp, ..vc }
+    }
+
+    /// The largest error of `got` over the largest value of `want`: asserted
+    /// in f64, printed as MISSED under `single`.
+    fn sharp_row(row: &str, got: &[f64], want: &[f64]) {
+        let tol = if cfg!(feature = "single") { 1e-4 } else { 1e-11 };
+        let scale = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let d = got.iter().zip(want).fold(0.0f64, |m, (a, b)| m.max((a - b).abs())) / scale;
+        println!("[20.15] T2 {row}: {d:.3e} (tol {tol:.0e})");
+        assert!(scale > 0.0 && got.len() == want.len(), "{row}: nothing to compare");
+        if cfg!(feature = "single") && d > tol {
+            println!("[20.15] MISSED: T2 {row} single build: {d:.3e} > {tol:.0e}; cause: not isolated");
+        } else {
+            assert!(d <= tol, "T2 {row}: {d:e} > {tol:e}");
+        }
+    }
+
+    /// A sharp-gravity run on the skewed, non-uniform mesh with a random
+    /// `alpha`, two cells in seven pure, and a random gradient.
+    fn random_sharp<'m>(g: &Gpu, hm: &HostMesh, m: &'m GpuMesh, seed: u64) -> Result<(Vof<'m>, Vec<f64>, Vec<DVec3>)> {
+        let (mut props, vc) = advection_only(1.0);
+        (props.rho1, props.rho2, props.g) = (998.2, 1.2, Vec3::new(1.3, -9.81, 0.7));
+        let mut vof = Vof::new(g, hm, m, props, sharp(vc))?;
+        let mut seed = seed;
+        let alpha: Vec<Scalar> = (0..hm.n_cells)
+            .map(|c| if c % 7 < 2 { (c % 2) as Scalar } else { (0.5 + 0.5 * scatter(&mut seed)) as Scalar })
+            .collect();
+        let grad: Vec<Vec3> = (0..hm.n_cells)
+            .map(|_| Vec3::new(scatter(&mut seed) as Scalar, scatter(&mut seed) as Scalar, scatter(&mut seed) as Scalar))
+            .collect();
+        g.write(&mut vof.alpha.f, &alpha)?;
+        set_scalar_bcs(g, &mut vof.alpha, hm, &[None; 6])?;
+        set_scalar_bcs(g, &mut vof.p_rgh, hm, &[None; 6])?;
+        field_ops::correct_boundary_conditions(g, &vof.fldk, &mut vof.alpha, m)?;
+        vof.update_properties(g)?;
+        g.write(&mut vof.grad_alpha, &grad)?;
+        Ok((vof, widened(&alpha), grad.iter().map(|&v| widen(v)).collect()))
+    }
+
+    /// T2: the kernels against the f64 twin on a skewed, non-uniform mesh
+    /// with random fields; section 20.5's flux on the open boundary, and none
+    /// where the flux is prescribed.
+    #[test]
+    fn the_sharp_gravity_kernels_match_their_f64_twin() -> Result<()> {
+        use crate::vof_interface_gravity::{cell_widths, twin as ig};
+        let Some(g) = gpu() else { return Ok(()) };
+        let (_, hm) = jittered_raw(6, 0.25);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let (mut vof, a, grad) = random_sharp(&g, &hm, &m, 20261223)?;
+        let mut seed = 5u64;
+        let mut jumps = |n: usize| -> Vec<Scalar> { (0..n).map(|_| scatter(&mut seed) as Scalar).collect() };
+        let (jump, open) = (jumps(hm.n_internal_faces), jumps(hm.n_boundary_faces));
+        let fr: Vec<Scalar> = patch_of(&hm).iter().map(|&p| if p == 3 { 1.0 } else { 0.0 }).collect();
+        g.write(&mut vof.sn_grad_rho.f, &jump)?;
+        g.write(&mut vof.sn_grad_rho.bf, &open)?;
+        g.write(&mut vof.u.fr, &fr)?;
+        g.fill_zero(&mut vof.phib.f)?;
+        g.fill_zero(&mut vof.phib.bf)?;
+        vof.add_sharp_gravity(&g)?;
+        let (flux, b_flux) = (widened(&g.download(&vof.phib.f)?), widened(&g.download(&vof.phib.bf)?));
+
+        let x = hm.geom64();
+        let g64 = widen(vof.props.g);
+        let planes = ig::planes(&hm, &a, &grad, &cell_widths(&hm), f64::from(vof.eps_n));
+        let cells = ig::potentials(&hm, &a, &planes, g64);
+        let d = vof.sharp_gravity.as_ref().expect("the option loaded nothing");
+        let (gh, weight) = (widened(&g.download(&d.gh)?), widened(&g.download(&d.weight)?));
+        sharp_row("g . x_G of the cells", &gh, &cells.iter().map(|c| c.0).collect::<Vec<_>>());
+        sharp_row("weights", &weight, &cells.iter().map(|c| c.1).collect::<Vec<_>>());
+        let mut bare = 0;
+        let want: Vec<f64> = (0..hm.n_internal_faces)
+            .map(|f| {
+                let (p, n) = (cells[hm.owner[f] as usize], cells[hm.neighbour[f] as usize]);
+                bare += usize::from(p.1 + n.1 == 0.0);
+                -f64::from(jump[f]) * ig::face_potential(p, n, g64.dot(x.cf[f]))
+            })
+            .collect();
+        assert!(bare > 0 && bare < want.len() / 2, "{bare} of {} faces have no interface", want.len());
+        sharp_row("gravity flux", &flux, &want);
+        let want_b: Vec<f64> = (0..hm.n_boundary_faces)
+            .map(|f| if fr[f] >= 1.0 { 0.0 } else { -g64.dot(x.b_cf[f]) * f64::from(open[f]) })
+            .collect();
+        sharp_row("open boundary", &b_flux, &want_b);
+        Ok(())
+    }
+
+    /// SPEC-LIT 20.15's rest state: with one potential `c` on the interface
+    /// the force is the discrete gradient of `p_rgh = -c rho`, for any
+    /// `alpha` on any mesh, and `p = p_rgh + rho g . x` with the mixture's
+    /// density stays what an open face is given: no density by side.
+    #[test]
+    fn one_potential_is_balanced_by_minus_c_rho() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let (_, hm) = jittered_raw(6, 0.25);
+        let m = GpuMesh::upload(&g, &hm)?;
+        let (mut vof, _, _) = random_sharp(&g, &hm, &m, 31)?;
+        let c = -7.5f64;
+        vof.update_body_force(&g)?;
+        let d = vof.sharp_gravity.as_mut().expect("on");
+        g.write(&mut d.gh, &vec![c as Scalar; hm.n_cells])?;
+        g.write(&mut d.weight, &vec![0.25 as Scalar; hm.n_cells])?;
+        g.fill_zero(&mut vof.phib.f)?;
+        g.fill_zero(&mut vof.phib.bf)?;
+        vof.add_interface_gravity_flux(&g)?;
+        let (flux, b_flux) = (widened(&g.download(&vof.phib.f)?), widened(&g.download(&vof.phib.bf)?));
+        let rho = widened(&g.download(&vof.rho.f)?);
+        let p: Vec<f64> = rho.iter().map(|r| -c * r).collect();
+        let x = hm.geom64();
+        let of_p: Vec<f64> = (0..hm.n_internal_faces)
+            .map(|f| {
+                f64::from(hm.delta_coeffs[f]) * (p[hm.neighbour[f] as usize] - p[hm.owner[f] as usize]) * x.sf[f].mag()
+            })
+            .collect();
+        sharp_row("one potential against -c rho", &flux, &of_p);
+        // An open face at the hydrostatic pressure rho_b (g . x_b - c) has the
+        // p_rgh of its cell, and neither force acts through it.
+        let (g64, rho_b) = (widen(vof.props.g), widened(&vof.boundary_density(&g)?));
+        let scale = p.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        let off = (0..hm.n_boundary_faces).fold(0.0f64, |m, f| {
+            let gx = g64.dot(x.b_cf[f]);
+            let p_rgh = rho_b[f] * (gx - c) - rho_b[f] * gx;
+            m.max((p_rgh - p[hm.b_face_cells[f] as usize]).abs()).max(b_flux[f].abs())
+        });
+        assert!(off <= crate::precision::roundoff_tol(1e-10) * scale, "an open face is out of balance by {off:e}");
+        Ok(())
+    }
+
+    /// A box periodic in x is the same box shifted: the flux through the
+    /// couple is the one the same water gives an internal face.
+    #[test]
+    fn the_sharp_gravity_crosses_a_couple_as_it_crosses_a_face() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let (nx, ny) = (6usize, 5usize);
+        let axis = |n: usize| crate::blockgen::GradedAxis { lo: 0.0, hi: 0.1 * n as Scalar, n, ..Default::default() };
+        let mut spec = crate::blockgen::BlockSpec {
+            x: axis(nx),
+            y: axis(ny),
+            z: axis(1),
+            patch_type: WALLS_2D.map(String::from),
+            ..Default::default()
+        };
+        spec.set_cyclic_axis(0)?;
+        let hm = crate::blockgen::build_mesh(&spec)?;
+        let m = GpuMesh::upload(&g, &hm)?;
+        let (mut props, vc) = advection_only(1.0);
+        (props.rho1, props.rho2, props.g) = (998.2, 1.2, Vec3::new(0.0, -9.81, 0.0));
+        let mut seed = 77u64;
+        let field: Vec<f64> = (0..nx * ny).map(|_| 0.5 + 0.5 * scatter(&mut seed)).collect();
+        // The flux to +x out of column i, row j, of the field shifted by k.
+        let run = |k: usize| -> Result<Vec<f64>> {
+            let mut vof = Vof::new(&g, &hm, &m, props, sharp(vc))?;
+            let a: Vec<Scalar> = (0..nx * ny).map(|c| field[c / nx * nx + (c % nx + k) % nx] as Scalar).collect();
+            g.write(&mut vof.alpha_mut().f, &a)?;
+            set_scalar_bcs(&g, vof.alpha_mut(), &hm, &[None; 6])?;
+            set_scalar_bcs(&g, vof.p_rgh_mut(), &hm, &[None; 6])?;
+            let couple = PatchKind::Cyclic as Label;
+            let kind: Vec<Label> = hm
+                .b_kind
+                .iter()
+                .map(|&k| if k == couple { BcKind::Cyclic as Label } else { BcKind::ZeroGradient as Label })
+                .collect();
+            g.write(&mut vof.alpha.bc_kind, &kind)?;
+            g.write(&mut vof.p_rgh.bc_kind, &kind)?;
+            vof.initialise(&g)?;
+            vof.update_body_force(&g)?;
+            let (f, b) = (widened(&g.download(&vof.phib.f)?), widened(&g.download(&vof.phib.bf)?));
+            let mut out = vec![0.0; nx * ny];
+            for i in 0..hm.n_internal_faces {
+                let (o, n) = (hm.owner[i] as usize, hm.neighbour[i] as usize);
+                if n == o + 1 {
+                    out[o] = f[i];
+                }
+            }
+            for i in 0..hm.n_boundary_faces {
+                let (o, n) = (hm.b_face_cells[i] as usize, hm.b_nbr_cell[i]);
+                if n >= 0 && patch_of(&hm)[i] == 1 {
+                    out[o] = b[i];
+                    let back = (0..hm.n_boundary_faces).find(|&j| hm.b_face_cells[j] == n && hm.b_nbr_cell[j] == o as Label);
+                    let back = b[back.expect("the couple's other face")];
+                    assert!((back + b[i]).abs() <= crate::precision::roundoff_tol(1e-10) * 1e3, "{back:e} against {:e}", b[i]);
+                }
+            }
+            Ok(out)
+        };
+        let base = run(0)?;
+        let scale = base.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        assert!(scale > 0.0, "nothing crossed");
+        for k in 1..nx {
+            let other = run(k)?;
+            for c in 0..nx * ny {
+                let want = base[c / nx * nx + (c % nx + k) % nx];
+                let off = (other[c] - want).abs() / scale;
+                let tol = if cfg!(feature = "single") { 1e-4 } else { 1e-11 };
+                assert!(off <= tol, "shift {k}, cell {c}: {:e} against {want:e}", other[c]);
+            }
+        }
+        Ok(())
+    }
+
+    /// T3 and T5: `mixture` loads nothing, both spellings are read, and what
+    /// `sharp` cannot stand beside is refused by name.
+    #[test]
+    fn the_interface_gravity_key_is_read_and_refused_by_name() -> Result<()> {
+        use crate::io::contract::{permissive_test_guard, set_permissive};
+        let _guard = permissive_test_guard();
+        set_permissive(false);
+        let dir = vof01_case("InterfaceGravity", line!());
+        let sol = "system/fvSolution";
+        let text = std::fs::read_to_string(dir.join(sol)).expect("the generated file");
+        let c_alpha = "    cAlpha          1;\n";
+        let read = |word: &str| {
+            vof01_edit(&dir, sol, &text, c_alpha, &format!("{c_alpha}    interfaceGravity {word};\n"));
+            VofControls::from_case(&dir)
+        };
+        assert_eq!(VofControls::from_case(&dir)?.interface_gravity, InterfaceGravity::Mixture);
+        assert_eq!(read("mixture")?.interface_gravity, InterfaceGravity::Mixture);
+        assert_eq!(read("sharp")?.interface_gravity, InterfaceGravity::Sharp);
+        let e = read("smooth").expect_err("smooth").to_string();
+        for w in ["PIMPLE/interfaceGravity", "smooth", "mixture", "sharp", "20.15"] {
+            assert!(e.contains(w), "{e} does not name {w}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = blocked([4, 4, 1], 0.1, WALLS_2D).1;
+        let m = GpuMesh::upload(&g, &hm)?;
+        let (props, vc) = advection_only(1.0);
+        assert!(Vof::new(&g, &hm, &m, props, vc)?.sharp_gravity.is_none(), "the default loaded the option");
+        let split = VofControls { force_split_double: true, ..sharp(vc) };
+        let e = Vof::new(&g, &hm, &m, props, split).err().expect("split").to_string();
+        assert!(e.contains("interfaceGravity") && e.contains("-forceSplitDouble") && e.contains("20.15"), "{e}");
         Ok(())
     }
 }

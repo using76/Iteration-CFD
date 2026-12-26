@@ -4,14 +4,16 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import type { CutPlaneSpec, DatasetOpenResponse, DatasetProgress, DatasetSource, DatasetStage, FieldComponent, FieldTimeInfo, GeometryFidelity, IsoSurfaceInfo, IsoSurfaceSpec, PlaneCutInfo, PointLocateInfo, RegionEntry, ResultsResponse, StreamlineInfo, StreamlineSpec, ViewerDataset } from '@cfd/shared'
+import type { CutPlaneSpec, DatasetOpenResponse, DatasetProgress, DatasetSource, DatasetStage, FieldComponent, FieldTimeInfo, GeometryFidelity, IsoSurfaceInfo, IsoSurfaceSpec, PlaneCutInfo, PointLocateInfo, RegionEntry, ResultsResponse, StreamlineInfo, StreamlineSpec, ViewerDataset, ViewerNote } from '@cfd/shared'
+import { defaultFieldOf } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
-import { buildCartesianGrid, cartesianBoundarySurface, cartesianCellCenters, type CartesianGrid } from '../formats/cartesian.js'
-import { readCaseJsonc, type CaseJsoncInfo } from '../formats/casejsonc.js'
+import { BOX_FACES, buildCartesianGrid, cartesianBoundarySurface, cartesianCellCenters, type CartesianGrid, type CartesianSpec } from '../formats/cartesian.js'
+import { readCaseJsonc, unreadGrading, type CaseJsoncInfo } from '../formats/casejsonc.js'
 import type { SurfaceGeometry } from '../formats/geometry.js'
 import { readOwnerHeaderNote } from '../formats/polymesh.js'
 import { discoverRegions } from '../formats/regions.js'
-import { listTimeDirs, parseTimeName, resolveResultRoot, type ResultRoot } from '../formats/results.js'
+import { findCasePolyMesh, polymeshPathOf } from '../tools/polymeshCase.js'
+import { listResultTimes, parseTimeName, resolveResultRoot, type ResultRoot } from '../formats/results.js'
 import { readPvd } from '../formats/pvd.js'
 import { readVtuInfo } from '../formats/vtu.js'
 import { resolveInWorkspace, toWorkspaceRel } from '../workspace/paths.js'
@@ -135,19 +137,43 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
   interface BuiltGeometry {
     geometry: Geometry
     surface: SurfaceGeometry
-    warnings: string[]
+    warnings: ViewerNote[]
+  }
+
+  /** The block a .vti result is on, with the case's patches when the case states the same block. The file has the word: the fast solver may have run on other cells. */
+  async function imageGrid(entry: Entry): Promise<CartesianSpec | null> {
+    const first = entry.series.times.find((t) => t.source.kind === 'vtu')
+    if (first?.source.kind !== 'vtu' || !/\.vti$/i.test(first.source.fileAbs)) return null
+    const { image } = await readVtuInfo(first.source.fileAbs)
+    if (!image) return null
+    const max = image.origin.map((o, i) => o + image.cells[i] * image.spacing[i]) as [number, number, number]
+    const stated = entry.caseInfo?.mesh
+    const near = (a: readonly number[], b: readonly number[]) => a.every((v, i) => Math.abs(v - b[i]) <= 1e-5 * (max[i] - image.origin[i]))
+    if (stated && stated.cells.every((n, i) => n === image.cells[i]) && near(image.origin, stated.bounds.min) && near(max, stated.bounds.max)) return stated
+    const boundaries = Object.fromEntries(BOX_FACES.map((f) => [f, f])) as CartesianSpec['boundaries']
+    return { bounds: { min: image.origin, max }, cells: image.cells, grading: null, boundaries, regions: [], cyclic: [], patchTypes: {} }
   }
 
   async function buildGeometry(entry: Entry): Promise<BuiltGeometry> {
     const { root, caseInfo, series } = entry
-    const warnings: string[] = []
+    const warnings: ViewerNote[] = []
+    const note = (ko: string, en: string) => void warnings.push({ ko, en })
+    const image = await imageGrid(entry)
+    if (image) {
+      const cellCount = image.cells[0] * image.cells[1] * image.cells[2]
+      const grid = buildCartesianGrid(image)
+      if (entry.series.fields.some((f) => f.name === 'open')) note('탱크는 네모난 계산 상자 안에 있습니다. "open" 값은 칸마다 탱크 안에 든 몫이고, 그 값이 0.5인 면이 탱크 벽입니다.', 'the tank is inside this block of cells: "open" is the part of each cell that is in it, and its iso-surface at 0.5 is the wall')
+      return { geometry: { source: 'cartesian', fidelity: 'exact', grid, cellCount, pointCount: null, cellCenters: null }, surface: cartesianBoundarySurface(grid, image), warnings }
+    }
     if (caseInfo?.mesh) {
       const grid = buildCartesianGrid(caseInfo.mesh)
       const surface = cartesianBoundarySurface(grid, caseInfo.mesh)
       const cellCount = grid.dims[0] * grid.dims[1] * grid.dims[2]
-      return { geometry: { source: 'cartesian', fidelity: 'exact', grid, cellCount, pointCount: null, cellCenters: null }, surface, warnings }
+      const uneven = unreadGrading(caseInfo.json)
+      if (uneven.length) note(`${uneven.join(', ')} 방향의 칸 간격(mesh.grading)을 읽지 못해 고른 간격으로 그렸습니다. 실제 격자와 다를 수 있습니다.`, `the cell spacing the case states along ${uneven.join(', ')} (mesh.grading) could not be read: the cells are drawn evenly spaced there, which may not be the real mesh`)
+      return { geometry: { source: 'cartesian', fidelity: uneven.length ? 'proxy' : 'exact', grid, cellCount, pointCount: null, cellCenters: null }, surface, warnings }
     }
-    if (caseInfo && !caseInfo.mesh) warnings.push(`${path.basename(root.caseJsoncAbs ?? '')}: mesh block is not a cartesian mesh; geometry taken from the results`)
+    if (caseInfo && !caseInfo.mesh && !(root.polyMeshDirAbs && polymeshPathOf(caseInfo.json) !== null)) note(`${path.basename(root.caseJsoncAbs ?? '')}의 mesh는 직교 격자가 아니어서 모양을 결과 파일에서 읽었습니다.`, `${path.basename(root.caseJsoncAbs ?? '')}: mesh block is not a cartesian mesh; geometry taken from the results`)
     if (root.polyMeshDirAbs) {
       const r = await pool.run({ op: 'polyMesh', dir: root.polyMeshDirAbs })
       if (r.lattice) return { geometry: { source: 'polymesh', fidelity: 'exact', grid: r.lattice, cellCount: r.nCells, pointCount: r.nPoints, cellCenters: r.cellCenters }, surface: r.surface, warnings }
@@ -156,10 +182,10 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       // streamlines work on an external-aerodynamics case.
       const block = r.cellCenters ? blockLatticeFromCellCenters(r.cellCenters, r.surface.bounds) : null
       if (block) {
-        warnings.push(`structured block recovered from the cut-cell mesh: ${block.grid.dims.join(' x ')}, ${block.holes.toLocaleString()} site(s) inside the body`)
+        note(`잘린 칸이 있는 격자를 ${block.grid.dims.join(' x ')} 블록으로 읽었습니다. 물체 안에 든 자리는 ${block.holes.toLocaleString()}개입니다.`, `structured block recovered from the cut-cell mesh: ${block.grid.dims.join(' x ')}, ${block.holes.toLocaleString()} site(s) inside the body`)
         return { geometry: { source: 'polymesh', fidelity: 'exact', grid: block.grid, cellCount: r.nCells, pointCount: r.nPoints, cellCenters: r.cellCenters, lattice: { index: block.index, holes: block.holes } }, surface: r.surface, warnings }
       }
-      warnings.push('polyMesh is not a structured lattice: slices and planes are exact cuts of its cells, iso-surfaces are contoured and streamlines traced on them; glyphs are unavailable')
+      note('칸이 바둑판처럼 놓이지 않은 격자입니다. 단면, 등가면, 유선은 이 칸들로 그대로 계산하고, 화살표는 그릴 수 없습니다.', 'polyMesh is not a structured lattice: slices and planes are exact cuts of its cells, iso-surfaces are contoured and streamlines traced on them; glyphs are unavailable')
       return { geometry: { source: 'polymesh', fidelity: 'exact', grid: null, cellCount: r.nCells, pointCount: r.nPoints, cellCenters: r.cellCenters }, surface: r.surface, warnings }
     }
     const vtuTime = series.times.find((t) => t.source.kind === 'vtu')
@@ -169,10 +195,10 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       // A real-point VTU carries the solver's own mesh points under the drawn
       // surface; the face-centred quads are the writer's proxy for files that
       // do not (the demo fixtures of the old writer).
-      if (!r.sharedPoints) warnings.push('geometry reconstructed from a VTU written as face-centred quads (visualisation proxy, not the true mesh)')
+      if (!r.sharedPoints) note('칸의 면만 적힌 VTU 파일에서 모양을 되살렸습니다. 보기용이며 실제 격자와 다를 수 있습니다.', 'geometry reconstructed from a VTU written as face-centred quads (visualisation proxy, not the true mesh)')
       const grid = latticeFromCellCenters(r.cellCenters, r.domainBounds)
-      if (grid) warnings.push('structured grid reconstructed from VTU cell centres')
-      else warnings.push('VTU cell centres do not form a lattice: slices, iso-surfaces and streamlines are unavailable')
+      if (grid) note('VTU 파일의 칸 중심에서 격자를 되살렸습니다.', 'structured grid reconstructed from VTU cell centres')
+      else note('VTU 파일의 칸 중심이 바둑판처럼 놓이지 않아 단면, 등가면, 유선은 그릴 수 없습니다.', 'VTU cell centres do not form a lattice: slices, iso-surfaces and streamlines are unavailable')
       return { geometry: { source: 'vtu', fidelity: r.sharedPoints ? 'exact' : 'proxy', grid, cellCount: r.nCells, pointCount: r.sharedPoints ? r.nPoints : null, cellCenters: r.cellCenters }, surface: r.surface, warnings }
     }
     throw new Error(`${entry.rel}: no geometry found (no case.jsonc mesh, constant/polyMesh or VTU file)`)
@@ -203,10 +229,10 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       const { geometry, surface } = built
       const warnings = [...entry.series.warnings, ...built.warnings]
       if (geometry.pointCount === null) {
-        for (const f of entry.series.fields) if (f.location === 'point') warnings.push(`"${f.name}" lives on the mesh points, which this geometry does not carry: the field is not served`)
+        for (const f of entry.series.fields) if (f.location === 'point') warnings.push({ ko: `"${f.name}" 값은 격자점에 있는데 이 결과에는 격자점이 없어 보여 주지 않습니다.`, en: `"${f.name}" lives on the mesh points, which this geometry does not carry: the field is not served` })
       }
       for (const t of entry.series.times) {
-        if (t.source.kind === 'vtu' && t.source.nCells !== geometry.cellCount) warnings.push(`${t.label}: ${t.source.nCells} cells, geometry has ${geometry.cellCount}`)
+        if (t.source.kind === 'vtu' && t.source.nCells !== geometry.cellCount) warnings.push({ ko: `${t.label}: 칸이 ${t.source.nCells}개인데 모양은 ${geometry.cellCount}개입니다.`, en: `${t.label}: ${t.source.nCells} cells, geometry has ${geometry.cellCount}` })
       }
       await storeSurface(id, surface)
       if (geometry.grid) await storeGrid(id, geometry.grid)
@@ -253,7 +279,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
         try {
           await ensureField(id, initial.field, initial.timeIndex)
         } catch (e) {
-          manifest.warnings.push(`${initial.field}: ${errorMessage(e)}`)
+          manifest.warnings.push({ ko: `${initial.field} 값을 읽지 못했습니다: ${errorMessage(e)}`, en: `${initial.field}: ${errorMessage(e)}` })
         }
       }
       emit(id, 'ready', 100, null)
@@ -274,7 +300,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       const idx = m.times.findIndex((t) => t.label === entry.root.timeDir)
       if (idx >= 0) timeIndex = idx
     }
-    const wanted = opts.preferField ?? 'U'
+    const wanted = opts.preferField ?? defaultFieldOf(m.fields.map((f) => f.name))
     const has = (name: string): boolean => m.fields.some((f) => f.name === name && f.perTime.some((p) => p.timeIndex === timeIndex))
     const field = has(wanted) ? wanted : (m.fields.find((f) => f.perTime.some((p) => p.timeIndex === timeIndex))?.name ?? null)
     return field ? { field, timeIndex } : null
@@ -284,10 +310,12 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
   async function restore(entry: Entry): Promise<boolean> {
     const manifest = await blobs.readManifest(entry.id)
     if (!manifest) return false
+    // Notes were English alone before GUI-03: read such a result again.
+    if (manifest.warnings.some((w) => typeof w === 'string')) return false
     const needed = ['surface.positions', 'surface.normals', 'surface.indices', 'surface.cellOfTri', ...(manifest.surface.pointOfVertex ? ['surface.pointOfVertex'] : []), ...(manifest.grid ? ['grid.x', 'grid.y', 'grid.z'] : [])]
     for (const key of needed) if (!(await blobs.exists(entry.id, key))) return false
     let grid: CartesianGrid | null = null
-    if (entry.caseInfo?.mesh && manifest.source === 'cartesian') grid = buildCartesianGrid(entry.caseInfo.mesh)
+    if (entry.caseInfo?.mesh && manifest.source === 'cartesian' && !(await imageGrid(entry))) grid = buildCartesianGrid(entry.caseInfo.mesh)
     else if (manifest.grid) {
       const [x, y, z] = await Promise.all([blobs.get(entry.id, 'grid.x'), blobs.get(entry.id, 'grid.y'), blobs.get(entry.id, 'grid.z')])
       if (!x || !y || !z) return false
@@ -328,12 +356,25 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
     return source === 'polymesh' && entry.root.polyMeshDirAbs !== null
   }
 
-  async function locate(id: string, point: [number, number, number]): Promise<PointLocateInfo> {
+  /** The directory of a dataset's cells, refused where the server has none. */
+  async function cellsOf(id: string): Promise<string> {
     const entry = entries.get(id)
     if (!entry) throw new Error(`unknown dataset ${id}`)
     const manifest = await entry.ready
     const dir = entry.root.polyMeshDirAbs
     if (!manifest.pointLocate || !dir) throw new Error(`NO_POINT_LOCATE: ${manifest.name} is not a polyMesh read from its files (${manifest.source}); the server has no cells to locate a point in`)
+    return dir
+  }
+
+  async function centre(id: string, cell: number): Promise<PointLocateInfo> {
+    const dir = await cellsOf(id)
+    const r = Number.isInteger(cell) && cell >= 0 ? await pool.run({ op: 'centre', dir, cell }) : null
+    if (!r?.center) throw new Error(`INVALID: the mesh has no cell ${cell}`)
+    return { point: r.center, cell, method: 'contains', center: r.center }
+  }
+
+  async function locate(id: string, point: [number, number, number]): Promise<PointLocateInfo> {
+    const dir = await cellsOf(id)
     if (!point.every(Number.isFinite)) throw new Error('INVALID: the point needs three finite coordinates')
     const p: [number, number, number] = [point[0], point[1], point[2]]
     const r = await pool.run({ op: 'locate', dir, point: p })
@@ -405,7 +446,8 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       const cellValues = new Float64Array(n)
       if (info.components === 1) for (let c = 0; c < n; c++) cellValues[c] = data[c]
       else for (let c = 0; c < n; c++) cellValues[c] = Math.hypot(data[3 * c], data[3 * c + 1], data[3 * c + 2])
-      const r = await pool.run({ op: 'polyIso', dir, cellValues, values })
+      // A liquid is a body: closed where it meets the mesh's sides, as the block's iso-surface is in the viewer.
+      const r = await pool.run({ op: 'polyIso', dir, cellValues, values, closed: spec.field.startsWith('alpha.') })
       const triangleCount = r.cells.length
       await blobs.put(id, `${key}.positions`, r.positions)
       await blobs.put(id, `${key}.normals`, r.normals)
@@ -510,8 +552,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
 
   async function open(relPath: string, opts: { timeIndex?: number | 'last'; preferField?: string | null; region?: string | null; viaRegion?: boolean } = {}): Promise<DatasetOpenResponse> {
     const resolved = resolveInWorkspace(config.workspaceRoot, relPath, { mustExist: true })
-    const root = await resolveResultRoot(resolved.abs)
-    const caseInfo = root.caseJsoncAbs ? await readCaseJsonc(root.caseJsoncAbs, toWorkspaceRel(config.workspaceRoot, root.caseJsoncAbs)) : null
+    const { root, caseInfo } = await rootOf(resolved.abs)
     // A multi-region root is never opened as one stitched series (two meshes
     // are not two time steps): `open {region}` picks that region, and a
     // region-less open of a root (case or directory, NOT an explicit VTU/PVD
@@ -644,13 +685,24 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
     return computeFieldStats({ field, time: manifest.times[timeIndex].label, data: f32(buf), components: info.components, component: component as StatComponent, cellCenters, region })
   }
 
+  /** A result root with its case. The mesh of a mesh.kind "polymesh" case is the one it names: its results carry none (SPEC-LIT §158.10). */
+  async function rootOf(abs: string): Promise<{ root: ResultRoot; caseInfo: CaseJsoncInfo | null }> {
+    const root = await resolveResultRoot(abs)
+    if (!root.caseJsoncAbs) return { root, caseInfo: null }
+    const caseRel = toWorkspaceRel(config.workspaceRoot, root.caseJsoncAbs)
+    const caseInfo = await readCaseJsonc(root.caseJsoncAbs, caseRel)
+    const meshPath = root.polyMeshDirAbs ? null : polymeshPathOf(caseInfo.json)
+    const found = meshPath === null ? null : await findCasePolyMesh(meshPath, caseRel, config.workspaceRoot).catch(() => null)
+    return { root: found?.abs ? { ...root, polyMeshDirAbs: found.abs, hasPolyMesh: true } : root, caseInfo }
+  }
+
   async function cellCountOf(root: ResultRoot, caseInfo: CaseJsoncInfo | null): Promise<number | null> {
-    if (caseInfo?.mesh) return caseInfo.mesh.cells[0] * caseInfo.mesh.cells[1] * caseInfo.mesh.cells[2]
+    if (caseInfo?.mesh && !root.vtk.some((v) => v.kind === 'vti')) return caseInfo.mesh.cells[0] * caseInfo.mesh.cells[1] * caseInfo.mesh.cells[2]
     if (root.polyMeshDirAbs) {
       const note = await readOwnerHeaderNote(root.polyMeshDirAbs).catch(() => ({}) as Record<string, number>)
       if (Number.isFinite(note.nCells)) return note.nCells
     }
-    let vtuAbs = root.vtk.find((v) => v.kind === 'vtu')?.abs ?? null
+    let vtuAbs = root.vtk.find((v) => v.kind === 'vtu' || v.kind === 'vti')?.abs ?? null
     const pvd = root.vtk.find((v) => v.kind === 'pvd')
     if (!vtuAbs && pvd) {
       const first = (await readPvd(pvd.abs).catch(() => []))[0]
@@ -666,9 +718,8 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
 
   async function discover(relRoot: string): Promise<ResultsResponse> {
     const resolved = resolveInWorkspace(config.workspaceRoot, relRoot, { mustExist: true })
-    const root = await resolveResultRoot(resolved.abs)
-    const caseInfo = root.caseJsoncAbs ? await readCaseJsonc(root.caseJsoncAbs, toWorkspaceRel(config.workspaceRoot, root.caseJsoncAbs)) : null
-    const dirs = await listTimeDirs(root.rootAbs)
+    const { root, caseInfo } = await rootOf(resolved.abs)
+    const { times: dirs, leftOut, oldFiles } = await listResultTimes(root.rootAbs, root.timeDir)
     // Paths come back ABSOLUTE from the discovery; a response speaks
     // workspace-relative everywhere.
     const toRel = (p: string | null): string | null => (p !== null ? toWorkspaceRel(config.workspaceRoot, p) : null)
@@ -677,8 +728,9 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       root: toWorkspaceRel(config.workspaceRoot, root.rootAbs),
       caseJsonc: root.caseJsoncAbs ? toWorkspaceRel(config.workspaceRoot, root.caseJsoncAbs) : null,
       hasPolyMesh: root.hasPolyMesh,
-      hasVtu: root.vtk.some((v) => v.kind === 'vtu' || v.kind === 'pvd'),
+      hasVtu: root.vtk.some((v) => v.kind !== 'vtp'),
       times: dirs.map((d, i) => ({ label: d.name, value: d.value ?? i, fields: d.fields })),
+      leftOut: [...leftOut.map((d) => d.name), ...oldFiles],
       vtk: root.vtk.map((v) => ({ path: toWorkspaceRel(config.workspaceRoot, v.abs), kind: v.kind })),
       cellCount: await cellCountOf(root, caseInfo),
       regions,
@@ -696,6 +748,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
     iso,
     streamlines,
     locate,
+    centre,
     whenReady,
     onProgress(handler) {
       handlers.add(handler)

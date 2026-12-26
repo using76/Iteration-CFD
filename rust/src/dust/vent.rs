@@ -774,49 +774,8 @@ impl VentTrigger {
 /// naming `vent.probes` and the probe - [`HostMesh`] keeps no points, and on a
 /// box mesh this box is the mesh's own.
 pub fn probe_cells(hm: &HostMesh, probes: &[VentProbe]) -> Result<Vec<usize>> {
-    let g = hm.geom64();
-    let Some(&first) = g.b_cf.first() else {
-        return Err(Error::Refused(
-            "vent.probes: the mesh has no boundary face, so it has no box to place a probe in \
-             (SPEC-LIT §158.10)"
-                .into(),
-        ));
-    };
-    let (mut lo, mut hi) = (hm.origin + first, hm.origin + first);
-    for &b in g.b_cf.iter() {
-        let w = hm.origin + b;
-        lo = lo.cmpt_min(w);
-        hi = hi.cmpt_max(w);
-    }
-    let mut out = Vec::with_capacity(probes.len());
-    for p in probes {
-        let q = p.point;
-        let inside = q.x >= lo.x
-            && q.x <= hi.x
-            && q.y >= lo.y
-            && q.y <= hi.y
-            && q.z >= lo.z
-            && q.z <= hi.z;
-        if !inside {
-            return Err(Error::Refused(format!(
-                "vent.probes: probe \"{}\" at ({} {} {}) - lies outside the box of the mesh's \
-                 boundary-face centres, ({} {} {}) to ({} {} {}) (SPEC-LIT §158.10)",
-                p.name, q.x, q.y, q.z, lo.x, lo.y, lo.z, hi.x, hi.y, hi.z
-            )));
-        }
-        let mut best = 0usize;
-        let mut best_d = f64::INFINITY;
-        for i in 0..hm.n_cells {
-            let d = ((hm.origin + g.c[i]) - q).mag_sqr();
-            // Strictly less: a tie keeps the lowest id.
-            if d < best_d {
-                best_d = d;
-                best = i;
-            }
-        }
-        out.push(best);
-    }
-    Ok(out)
+    let points: Vec<(&str, DVec3)> = probes.iter().map(|p| (p.name.as_str(), p.point)).collect();
+    crate::monitor::nearest_cells(hm, "vent.probes", "§158.10", &points)
 }
 
 /// The probes' pressure gather (SPEC-LIT §158.10): `presGather`, exactly as

@@ -5,6 +5,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import type { ViewerDataset } from '@cfd/shared'
+import { replaceFile } from '../replaceFile.js'
 
 export interface BlobStoreOptions {
   dir: string
@@ -20,6 +21,7 @@ function fileKey(key: string): string {
 
 export class BlobStore {
   private readonly memory = new Map<string, Buffer>()
+  private readonly manifestWrites = new Map<string, Promise<void>>()
   private memoryBytes = 0
   private readonly maxMemory: number
   readonly dir: string
@@ -95,7 +97,7 @@ export class BlobStore {
     await fs.mkdir(path.dirname(file), { recursive: true })
     const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`
     await fs.writeFile(tmp, buf)
-    await fs.rename(tmp, file)
+    await replaceFile(tmp, file)
     this.remember(`${datasetId}/${key}`, buf)
     return buf
   }
@@ -120,12 +122,23 @@ export class BlobStore {
     }
   }
 
+  /** One write at a time per dataset: two at once would share the temporary name, and the second rename found it gone. */
   async writeManifest(manifest: ViewerDataset): Promise<void> {
-    const dir = this.datasetDir(manifest.id)
-    await fs.mkdir(dir, { recursive: true })
-    const file = path.join(dir, 'manifest.json')
-    const tmp = `${file}.${process.pid}.tmp`
-    await fs.writeFile(tmp, JSON.stringify(manifest))
-    await fs.rename(tmp, file)
+    const text = JSON.stringify(manifest)
+    const before = this.manifestWrites.get(manifest.id) ?? Promise.resolve()
+    const write = before.catch(() => undefined).then(async () => {
+      const dir = this.datasetDir(manifest.id)
+      await fs.mkdir(dir, { recursive: true })
+      const file = path.join(dir, 'manifest.json')
+      const tmp = `${file}.${process.pid}.tmp`
+      await fs.writeFile(tmp, text)
+      await replaceFile(tmp, file)
+    })
+    this.manifestWrites.set(manifest.id, write)
+    try {
+      await write
+    } finally {
+      if (this.manifestWrites.get(manifest.id) === write) this.manifestWrites.delete(manifest.id)
+    }
   }
 }

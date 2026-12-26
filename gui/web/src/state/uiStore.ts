@@ -39,6 +39,10 @@ export type Tab =
   | { id: string; kind: 'diff'; path: string; toolUseId: string | null }
   | { id: string; kind: 'geometry'; path: string }
   | { id: string; kind: 'campaign'; path: string }
+  /** A sloshing tank (GUI-02); path '' is one that has no file yet. */
+  | { id: string; kind: 'tank'; path: string }
+  /** Points, forces and averages of a case (GUI-13). */
+  | { id: string; kind: 'monitors'; path: string }
   | { id: 'centerline'; kind: 'centerline'; line: CenterlineLine }
 
 export type PanelLayout = Record<string, number>
@@ -78,6 +82,11 @@ export function selectionOfProbe(o: ProbeOutcome): UiSelection | null {
     return { kind: 'cell', id: o.hit.cell, center: o.hit.center, value: o.hit.value, field: o.hit.field, patch: null, ...located }
   }
   return o.code === 'MISS' ? { kind: 'none' } : null
+}
+
+/** The centre of a picked cell, once the server has said it: of that same pick, not of one made since. */
+export function withPickedCentre(now: UiSelection | null, picked: UiSelection, center: [number, number, number] | null): UiSelection | null {
+  return center && now === picked && picked.kind === 'cell' ? { ...picked, center } : now
 }
 
 /** The Boundary editor on screen (STU-07b). */
@@ -151,6 +160,8 @@ export interface UiActions {
   openViewerTab(): void
   openGeometryTab(path: string): void
   openCampaignTab(path: string): void
+  openTankTab(path: string): void
+  openMonitorTab(path: string): void
   /** Opens (or re-aims) the one centreline chart tab on a resolved set_centerline line. */
   openCenterlineTab(line: CenterlineLine): void
   openResidualsTab(runId: string | null, chart?: ChartKind): void
@@ -266,6 +277,10 @@ export function tabScreenLabel(tab: Tab, locale: Locale): string {
           ? `${tx(locale, 'tab.geometry')}: ${basename(tab.path)}`
           : tab.kind === 'campaign'
             ? `${tx(locale, 'autonomy.tab')}: ${basename(tab.path) || '.'}`
+            : tab.kind === 'tank'
+              ? tab.path ? `${tx(locale, 'tank.tab')}: ${basename(tab.path)}` : tx(locale, 'tank.new')
+            : tab.kind === 'monitors'
+              ? `${tx(locale, 'monitor.tab')}: ${basename(tab.path)}`
             : tab.kind === 'centerline'
               ? `${tx(locale, 'charts.centerline')}: ${tab.line.field}`
               : `${tx(locale, 'tab.diff')}: ${basename(tab.path)}`
@@ -277,6 +292,8 @@ export function tabStateLabel(tab: Tab): string {
     case 'file':
     case 'geometry':
     case 'campaign':
+    case 'tank':
+    case 'monitors':
     case 'diff':
       return tab.path
     case 'residuals':
@@ -384,6 +401,13 @@ export const useUiStore = create<UiStore>()(
       openCampaignTab(path) {
         const p = path.replace(/\/+$/, '')
         get().openTab({ id: `campaign:${p}`, kind: 'campaign', path: p })
+      },
+      openTankTab(path) {
+        get().openTab({ id: `tank:${path}`, kind: 'tank', path })
+      },
+      openMonitorTab(path) {
+        const p = path.replace(/\/+$/, '')
+        get().openTab({ id: `monitors:${p}`, kind: 'monitors', path: p })
       },
       openCenterlineTab(line) {
         get().openTab({ id: 'centerline', kind: 'centerline', line: { ...line, p0: [...line.p0], p1: [...line.p1] } })

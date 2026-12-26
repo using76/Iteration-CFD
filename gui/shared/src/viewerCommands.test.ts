@@ -172,7 +172,7 @@ describe('ui command coercion and the workspace commands', () => {
     expect(parseOk(UiCommandSchema, { type: 'set_patch', patch: 'floor', field: 'T', bc: { type: 'fixedFluxTemperature', q: '500' } }).bc).toEqual({ type: 'fixedFluxTemperature', q: 500 })
     expect(parseOk(UiCommandSchema, { type: 'set_patch', patch: 'ceiling', reset: 'true' }).reset).toBe(true)
     expect(UiCommandSchema.safeParse({ type: 'set_patch', patch: 'inlet', kind: 'cyclic' }).success).toBe(false)
-    expect(UiCommandSchema.safeParse({ type: 'set_patch', patch: 'inlet', field: 'alpha' }).success).toBe(false)
+    expect(UiCommandSchema.safeParse({ type: 'set_patch', patch: 'inlet', field: 'beta' }).success).toBe(false)
     expect(UiCommandSchema.safeParse({ type: 'set_patch', kind: 'empty' }).success).toBe(false)
     // Settings keep the session schema's own vocabulary; the split's booleans coerce.
     expect(parseOk(UiCommandSchema, { type: 'set_setting', notifyOnRunEnd: 'false', locale: 'ko' })).toEqual({ type: 'set_setting', notifyOnRunEnd: false, locale: 'ko' })

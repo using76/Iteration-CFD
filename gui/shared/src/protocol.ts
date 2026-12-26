@@ -24,8 +24,6 @@ export const RUN_PRECISIONS = ['double', 'single'] as const
 export const RunPrecisionSchema = z.enum(RUN_PRECISIONS)
 export type RunPrecision = z.infer<typeof RunPrecisionSchema>
 export const DEFAULT_RUN_PRECISION: RunPrecision = 'double'
-/** True until F32-18 landed; false since F32-19b (F32-18 measured the single build). */
-export const SINGLE_PRECISION_PREVIEW = false
 
 /** Grouped machine scalars; `hostname` is the Machine primary key and the struct's main field. */
 export const MachineRefSchema = z.object({
@@ -51,6 +49,8 @@ export const RunInfoSchema = z.object({
   status: RunStatusSchema,
   pid: z.number().nullable(),
   startedAt: z.string(),
+  /** When its process started; absent while it waits in the queue and in runs of older versions. */
+  beganAt: z.string().nullish(),
   endedAt: z.string().nullable(),
   exitCode: z.number().nullable(),
   signal: z.string().nullable(),
@@ -61,6 +61,10 @@ export const RunInfoSchema = z.object({
   /** Latest physical time for transient runs. */
   time: z.number().nullable(),
   endTime: z.number().nullable(),
+  /** targetIter is a number of steps to an end, not a limit that a steady run may converge before. */
+  fixedSteps: z.boolean().optional(),
+  /** What its step lines say of its pace while it runs (runPace.ts); gone once it ended. */
+  pace: z.object({ at: z.number(), done: z.number(), unit: z.enum(['s', 'steps']), quick: z.number().nullable(), slow: z.number().nullable(), gap: z.number() }).optional(),
   /** Latest residual record, if any. */
   lastResidual: z.record(z.string(), z.number()).nullable(),
   /** Directories named by "written to" lines (workspace-relative, in order). */
@@ -145,6 +149,8 @@ export const GpuStateSchema = z.object({
    *  [] = none. Sorted by memory then pid and cut at 64 — processCount is the uncut total. */
   processes: z.array(GpuProcessSchema).nullish(),
   processCount: z.number().nullish(),
+  /** Percent of the card's time that all programs together took when it was last asked; null when it does not say. */
+  load: z.number().nullish(),
 })
 export type GpuState = z.infer<typeof GpuStateSchema>
 
@@ -375,8 +381,8 @@ export type UserContext = z.infer<typeof UserContextSchema>
 export const PATCH_PRESET_IDS = ['velocity-inlet', 'pressure-outlet', 'no-slip-wall', 'fixed-temperature-wall', 'heat-flux-wall', 'slip-wall', 'symmetry', 'empty', 'wedge'] as const
 export const PatchPresetIdSchema = z.enum(PATCH_PRESET_IDS)
 export type PatchPresetId = z.infer<typeof PatchPresetIdSchema>
-/** The fields a patch rule may carry a condition for, in schema order. */
-export const PATCH_FIELDS = ['U', 'p', 'T', 'k', 'epsilon', 'omega', 'nut'] as const
+/** The fields a patch rule may carry a condition for (JsonPatchRule in docs/schema/case-1.json). `alpha` is for a case with a vof block. */
+export const PATCH_FIELDS = ['U', 'p', 'T', 'k', 'epsilon', 'omega', 'nut', 'nuTilda', 'gamma', 'ReThetat', 'alpha'] as const
 export const PatchFieldSchema = z.enum(PATCH_FIELDS)
 export type PatchField = z.infer<typeof PatchFieldSchema>
 // Array first: z.coerce.number() reads a one-element array as that number.
@@ -459,7 +465,8 @@ export const ViewIdSchema = z.enum(['A', 'B'])
 export type ViewId = z.infer<typeof ViewIdSchema>
 
 /** open_mesh_dialog: an edit of the session's mesh draft. gui_control sends it, and so does the
- *  studio's Mesh dialog (ClientMsg mesh.draft); a field left out keeps its value. */
+ *  studio's Mesh dialog (ClientMsg mesh.draft); a field left out keeps its value, and null clears
+ *  outputDir, config, layoutDir or check. */
 export const OpenMeshDialogSchema = z.object({
   type: z.literal('open_mesh_dialog'),
   mode: z.enum(['preset', 'automesher', 'regions']).nullish().describe('Which half of the dialog to open; the default follows whichever of preset/config/layoutDir is given'),
@@ -606,10 +613,10 @@ export const UiCommandSchema = z.discriminatedUnion('type', [
     y: z.coerce.number().nullish().describe('Window y in pixels from the top (with x)'),
     fx: z.coerce.number().nullish().describe('Fraction 0..1 across the 3-D canvas, left to right (with fy)'),
     fy: z.coerce.number().nullish().describe('Fraction 0..1 down the 3-D canvas, top to bottom (with fx)'),
-    point: Vec3Schema.nullish().describe('World point [x, y, z]: the cell containing it is read; on a polyMesh, ui.state selection.located "nearest-centre" means the cell is warped or non-convex and only the nearest centre could be named'),
+    point: Vec3Schema.nullish().describe('World point [x, y, z]: the cell containing it is read; on a polyMesh, ui.state selection.located "nearest-centre" means that no cell holds the point and the nearest centre is named'),
     at: z.literal('center').nullish().describe('"center": the middle of the canvas'),
   }),
-  z.object({ type: z.literal('open_tab'), kind: z.string().describe('Tab kind, e.g. "viewer", "chart", "log"'), label: z.string().nullish(), path: z.string().nullish().describe('Workspace path, for kind geometry (.stl/.obj/.step) or campaign (a campaign directory)') }),
+  z.object({ type: z.literal('open_tab'), kind: z.string().describe('Tab kind, e.g. "viewer", "chart", "log"'), label: z.string().nullish(), path: z.string().nullish().describe('Workspace path, for kind geometry (.stl/.obj/.step), campaign (a campaign directory), monitors (a .jsonc case or a case directory: points, forces, averages) or tank (a .jsonc case with a vof block; no path = a new tank)') }),
   z.object({ type: z.literal('close_tab'), id: z.string() }),
   z.object({ type: z.literal('set_locale'), locale: z.enum(['ko', 'en']) }),
   // The Post panel's own commands. set_post still sets colour map, range,
@@ -654,6 +661,10 @@ export const UiCommandSchema = z.discriminatedUnion('type', [
     field: PatchFieldSchema.nullish().describe("With value or bc: write just this field's condition"),
     value: NumberOrVector.nullish().describe('Shorthand for {type: "fixedValue", value} on the named field: a number, or [x, y, z] for U'),
     bc: PatchBcSchema.nullish().describe('The full condition when fixedValue is not it, e.g. {type: "zeroGradient"} or {type: "fixedFluxTemperature", q: 500}'),
+    fields: z
+      .partialRecord(PatchFieldSchema, z.object({ value: NumberOrVector.nullish(), bc: PatchBcSchema.nullish() }))
+      .nullish()
+      .describe('Several conditions in one edit instead of field: {U: {value: [1, 0, 0]}, T: {value: 300}}, each with value or bc'),
     reset: Boolish.nullish().describe("Take the patch's own rule away so it goes back to the solver's default"),
   }),
   z.object({ type: z.literal('open_boundary_editor') }),
@@ -728,9 +739,9 @@ export const UiSelectionSchema = z.discriminatedUnion('kind', [
     value: z.number().nullish(),
     field: z.string().nullish(),
     patch: z.string().nullish(),
-    // How a point probe on a polyMesh found the cell (docs/17 STU-13): 'contains' when a convex cell
-    // holds it exactly, 'nearest-centre' when only warped or non-convex cells could and the nearest
-    // centre answered. Absent for a pixel pick or a structured-grid lookup.
+    // How a point probe on a polyMesh found the cell (docs/17 STU-13): 'contains' when the cell
+    // holds it, 'nearest-centre' when no cell does and the nearest centre of a warped or non-convex
+    // cell whose box holds it answered. Absent for a pixel pick or a structured-grid lookup.
     located: z.enum(['contains', 'nearest-centre']).nullish(),
   }),
 ])
@@ -993,11 +1004,33 @@ export const REST = {
   caseBoundary: '/api/case/boundary',
   /** POST {path, edit}: one set_patch command applied to that .jsonc case as gui_control's set_patch is (STU-07b). */
   casePatch: '/api/case/patch',
+  /** GET ?path=: the tank form of a case; POST {path, form, baseHash, create}: write it. */
+  tank: '/api/tank',
+  /** GET ?path=: the results beside that case (tankHistory.csv of each run, verify.md). */
+  tankResults: '/api/tank/results',
+  /** POST {path, label, sessionId}: write the same tank without its motion beside the case, and run it. */
+  tankStill: '/api/tank/still',
+  tankFluid: '/api/tank/fluid',
+  /** GET ?path=: the map of many conditions beside that case. */
+  tankMap: '/api/tank/map',
+  /** POST {path, over}: `map -check`, how many of them can be run and why the others cannot; no GPU. */
+  tankSea: '/api/tank/sea',
+  tankMapCheck: '/api/tank/map/check',
+  /** POST {path, axes, values}: one row of the map as a case file of its own. */
+  tankMapCase: '/api/tank/map/case',
+  /** GET ?path=: probes, forces and averages of a case and what it could have (SPEC-LIT §166); POST {path, spec, baseHash}: write them. */
+  monitor: '/api/monitor',
+  /** GET ?path=&from=: the curves and figures of what its newest run wrote. */
+  monitorResults: '/api/monitor/results',
+  /** GET ?path=&kind=probes|forces: that table as the program wrote it. */
+  monitorCsv: '/api/monitor/csv',
   fsTree: '/api/fs/tree',
   fsFile: '/api/fs/file',
   fsSearch: '/api/fs/search',
   gitStatus: '/api/git/status',
   runs: '/api/runs',
+  /** GET: how fast the finished runs of this computer went, on this card, the newest first. */
+  runSpeeds: '/api/run-speeds',
   sessions: '/api/sessions',
   chat: '/api/chat',
   datasets: '/api/datasets',
@@ -1087,7 +1120,9 @@ export interface ResultsResponse {
   hasPolyMesh: boolean
   hasVtu: boolean
   times: Array<{ label: string; value: number; fields: string[] }>
-  vtk: Array<{ path: string; kind: 'pvd' | 'vtu' | 'vtp' }>
+  /** Time folders of an earlier run of this case, and its files in a folder that both wrote (`0.5/T`): on disk, and not among `times`. */
+  leftOut: string[]
+  vtk: Array<{ path: string; kind: 'pvd' | 'vtu' | 'vtp' | 'vti' }>
   cellCount: number | null
   /** Regions of a multi-region root (regions.json, regions/<name>/, or a .cht.jsonc); empty for a single-region root. */
   regions: RegionEntry[]

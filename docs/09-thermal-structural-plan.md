@@ -534,7 +534,8 @@ give different displacement fields, failing by name if they do not.
    user reads as converged.
 2. **Block-coupled FV** (Cardiff, Tuković, Jasak & Ivanković 2016): a 3×3 coefficient per face breaks
    §1's one-entry-per-face LDU storage exactly as MPFA breaks it in §46.4, and it is refused for the
-   same reason and named the same way.
+   same reason and named the same way. **Built since** (`cedefac`, 2026-09-24): `mechanics.solver.coupled`,
+   SPEC-LIT §109. `nu` above 0.45 stays refused with it too (§109.8), so item 1 stands.
 3. **Finite strain / large rotation** (Cardiff, Karač & Ivanković 2014).
 4. **Plasticity** — named as the first thing after release 1 (Demirdžić & Martinović 1993: a J2 return
    map on the same assembly).

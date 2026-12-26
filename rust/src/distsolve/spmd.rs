@@ -451,6 +451,7 @@ impl SpmdWorkspace {
                     )
                 }
             }
+            Preconditioner::CartesianMg => super::DistWorkspace::refuse_cartesian_mg(),
             Preconditioner::Gamg => {
                 if self.gamg.is_some() {
                     Ok(requested)

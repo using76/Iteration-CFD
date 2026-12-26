@@ -22,7 +22,7 @@ import { makeDeps, toolResultsOf, until } from '../agent/test-util.js'
 import { ADM_RETRY_CLASS, ADM_RULES, SOURCE_MAX, admissionRecord, attemptsLog, candidateFile, writeCandidate } from './cadTemplate.js'
 import type { ToolContext } from './context.js'
 import { runTool, toolDefinitions } from './index.js'
-import { pythonCommand } from './pytool.js'
+import { cadPythonEnv, pythonCommand } from './pytool.js'
 import { spawnCapture } from './shell.js'
 
 vi.setConfig({ testTimeout: 300_000, hookTimeout: 300_000 })
@@ -425,7 +425,7 @@ describe('cad_template_propose / cad_template_freeze on the real admit.py', () =
   it('A5: the server tables equal admit.py RETRY_CLASS and RULES, verbatim', async () => {
     const r = await spawnCapture(
       [pythonCommand(ws.config), '-c', 'import json, admit; print(json.dumps(admit.RETRY_CLASS)); print(json.dumps(admit.RULES))'],
-      { cwd: path.join(ws.root, 'tools', 'cad'), timeoutMs: 120_000, env: { PYTHONIOENCODING: 'utf-8' } },
+      { cwd: path.join(ws.root, 'tools', 'cad'), timeoutMs: 120_000, env: await cadPythonEnv(ws.config) },
     )
     expect(r.exitCode).toBe(0)
     const [cls, rules] = r.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l))

@@ -17,7 +17,8 @@
 //! [`vof_ras`], [`vof_phase_change`] and [`vof_fields`] are the twins of
 //! `VofProperties::from_case`, `VofControls::from_case`,
 //! `VofThermal::from_case`, `VofRas::from_case`,
-//! `PhaseChangeModel::from_case` and the `0/` reads. Every number is one
+//! `PhaseChangeModel::from_case` and the `0/` reads, and [`vof_motion`] of
+//! `TankMotionSpec::from_case` (§20.14). Every number is one
 //! `as Scalar` of the parsed f64, and a derived one is computed in `Scalar`
 //! in the dictionary reader's order, so the same decimal text gives the same
 //! `Scalar` on both routes and in both builds.
@@ -48,9 +49,14 @@ use crate::io::fields::{RawScalarField, RawVectorField};
 use crate::io::polymesh::PolyMeshRaw;
 use crate::io::regex::Regex;
 use crate::marangoni::MarangoniModel;
+use crate::tank_motion::{JsonTankMotion, TankMotionSpec};
+use crate::vof_interface_gravity::InterfaceGravity;
+use crate::vof_interface_heat::Kinetics;
+use crate::vof_interface_layer::{Renewal, Strain, SurfaceLayer};
 use crate::mesh::HostMesh;
 use crate::timescheme::DdtScheme;
 use crate::vof::{PhaseChangeModel, VofControls, VofProperties, VofRas, VofThermal, VOF_RAS_MODELS};
+use crate::vof_thinc::{ThincControls, ALPHA_DIV_MENU, THINC_NOTE};
 use crate::{Label, Scalar, Vec3};
 
 /// The section every refusal of this route names.
@@ -77,13 +83,20 @@ pub struct JsonVof {
     /// The alpha step's settings (SPEC-LIT 20.1, 20.2); every entry optional.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alpha: Option<JsonVofAlpha>,
+    /// Where gravity's face force takes g . x: `mixture` (default), at the
+    /// face, or `sharp`, on the interface (SPEC-LIT 20.15).
+    #[serde(rename = "interfaceGravity", default, skip_serializing_if = "Option::is_none")]
+    pub interface_gravity: Option<String>,
     /// Thermal Marangoni (SPEC-LIT 20.7, 87); needs `initial.T`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marangoni: Option<JsonMarangoni>,
-    /// Mass transfer between the phases (SPEC-LIT 20.8, 20.9); phase 1 is
+    /// Mass transfer between the phases (SPEC-LIT 20.8, 20.9, 20.16); phase 1 is
     /// the liquid.
     #[serde(rename = "phaseChange", default, skip_serializing_if = "Option::is_none")]
     pub phase_change: Option<JsonPhaseChange>,
+    /// The tank's motion (SPEC-LIT 20.14); absent, the tank stands still.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<JsonTankMotion>,
 }
 
 /// One phase of the `vof` block: exactly one of `mu` and `nu`; `cp` and
@@ -150,7 +163,7 @@ pub struct JsonMarangoni {
 /// `vof.phaseChange`: one mass-transfer model with its coefficients, by
 /// their dictionary spellings. Kunz, Merkle and SchnerrSauer are the
 /// cavitation models of SPEC-LIT 20.8 (no `initial.T`); Lee is SPEC-LIT
-/// 20.9's thermal model (needs `initial.T`).
+/// 20.9's thermal model and InterfaceHeat 20.16's (both need `initial.T`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "model", deny_unknown_fields)]
 pub enum JsonPhaseChange {
@@ -207,6 +220,49 @@ pub enum JsonPhaseChange {
         #[serde(rename = "rCond")]
         r_cond: f64,
     },
+    /// The heat conducted to the interface over the latent heat.
+    InterfaceHeat {
+        /// Saturation temperature, K.
+        #[serde(rename = "TSat")]
+        t_sat: f64,
+        /// J/kg.
+        #[serde(rename = "latentHeat")]
+        latent_heat: f64,
+        /// `none` (the default: the interface at `TSat`), `Tanasawa` or
+        /// `Schrage`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kinetics: Option<String>,
+        /// Accommodation coefficient, above 0 and at most 1; with `Tanasawa`
+        /// and `Schrage`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sigma: Option<f64>,
+        /// kg/mol; with `Tanasawa` and `Schrage`.
+        #[serde(rename = "molarMass", default, skip_serializing_if = "Option::is_none")]
+        molar_mass: Option<f64>,
+        /// The vapour's pressure, Pa, whose saturation temperature is `TSat`;
+        /// with `Schrage`.
+        #[serde(rename = "pRef", default, skip_serializing_if = "Option::is_none")]
+        p_ref: Option<f64>,
+        /// How the surface's thermal layer is found: `none` (the default) by
+        /// the cells, `age` by its law, on cells of any size (SPEC-LIT 20.17).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<String>,
+        /// s, at least 0 (the default): the layer's age at a first start; with
+        /// `layer` `age`.
+        #[serde(rename = "initialAge", default, skip_serializing_if = "Option::is_none")]
+        initial_age: Option<f64>,
+        /// With `layer` `age`: `resolved` strains the layer by the velocity on
+        /// the cells; `none` (the default) leaves that out, since a wave gives
+        /// back what it strains.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        strain: Option<String>,
+        /// With `layer` `age`: `breaking` (the default) renews a surface that
+        /// breaks, from the energy the liquid loses; `none` does not. Without
+        /// gravity, a viscosity of the liquid, or beside a turbulence closure
+        /// it is `none` (SPEC-LIT 20.17).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renewal: Option<String>,
+    },
 }
 
 // ==========================================================================
@@ -230,9 +286,16 @@ pub struct LoweredVof {
     pub n_alpha_limiter_iters: Option<Label>,
     pub max_alpha_co: Option<Scalar>,
     pub max_alpha_sub_cycles: Option<Label>,
+    /// SPEC-LIT 20.15, for [`VofControls`] too.
+    pub interface_gravity: InterfaceGravity,
     /// `Some` only for a non-zero `dSigmaDT`.
     pub marangoni: Option<MarangoniModel>,
     pub phase_change: Option<PhaseChangeModel>,
+    /// SPEC-LIT 20.14: the tank's motion, its table not yet read.
+    pub motion: Option<TankMotionSpec>,
+    /// SPEC-LIT 20.13: the THINC spelling of `numerics.div`'s alpha entry,
+    /// which [`lower_for_vof`] reads - the block does not hold it.
+    pub thinc: Option<ThincControls>,
 }
 
 impl JsonVof {
@@ -297,8 +360,14 @@ impl JsonVof {
             n_alpha_limiter_iters: alpha.and_then(|a| a.n_alpha_limiter_iters),
             max_alpha_co: alpha.and_then(|a| a.max_alpha_co).map(|v| v as Scalar),
             max_alpha_sub_cycles: alpha.and_then(|a| a.max_alpha_sub_cycles),
+            interface_gravity: match &self.interface_gravity {
+                Some(raw) => InterfaceGravity::parse("vof.interfaceGravity", raw)?,
+                None => InterfaceGravity::Mixture,
+            },
             marangoni: self.marangoni.as_ref().map(|m| m.lower(sigma, initial_t)).transpose()?.flatten(),
             phase_change: self.phase_change.as_ref().map(|p| p.lower(&self.phases, &props)).transpose()?,
+            motion: self.motion.as_ref().map(|m| m.lower("vof.motion")).transpose()?,
+            thinc: None,
         })
     }
 }
@@ -433,6 +502,14 @@ impl JsonPhaseChange {
                 r_evap: s(r_evap),
                 r_cond: s(r_cond),
             },
+            Self::InterfaceHeat { t_sat, latent_heat, ref kinetics, sigma, molar_mass, p_ref, ref layer, initial_age, ref strain, ref renewal } => {
+                PhaseChangeModel::InterfaceHeat {
+                    t_sat: s(t_sat),
+                    latent_heat: s(latent_heat),
+                    kinetics: lower_kinetics(kinetics.as_deref(), [sigma, molar_mass, p_ref])?,
+                    layer: lower_layer(layer.as_deref(), initial_age, [strain.as_deref(), renewal.as_deref()])?,
+                }
+            }
         };
         let key = format!("vof.phaseChange (model {})", model.name());
         if props.rho1 < props.rho2 {
@@ -458,7 +535,20 @@ impl JsonPhaseChange {
 /// other drivers run are refused by the first; `LoweredCase`'s own refusers
 /// stay as the backstop.
 pub fn lower_for_vof(json: &JsonCase) -> Result<LoweredCase> {
-    let l = refuse_for_vof(json)?.lower()?;
+    let mut c = refuse_for_vof(json)?;
+    let alpha = Equations::of(&c).alpha;
+    let thinc = stated_thinc(&c, alpha.trim_start_matches("alpha."))?;
+    if thinc.is_some() {
+        // THINC is the alpha step's scheme and none of the convection schemes
+        // the shared lowering parses.
+        for key in alpha_div_keys("phi", &alpha).iter().chain(&alpha_div_keys("phirb", &alpha)) {
+            c.numerics.div.remove(key);
+        }
+    }
+    let mut l = c.lower()?;
+    if let Some(v) = &mut l.vof {
+        v.thinc = thinc;
+    }
     l.refuse_parcels()?;
     l.refuse_chemistry()?;
     l.refuse_radiation()?;
@@ -466,6 +556,28 @@ pub fn lower_for_vof(json: &JsonCase) -> Result<LoweredCase> {
     l.refuse_vent()?;
     l.refuse_compressible()?;
     Ok(l)
+}
+
+/// The start of a phase-change run names the walls whose rule states no `T`
+/// (SPEC-LIT 20.16): the lowering makes them `thermalWallFunction`, which in a
+/// laminar run is a wall held at the temperature it starts with.
+pub fn walls_without_t(json: &JsonCase, lowered: &LoweredCase) -> Result<Option<String>> {
+    let Some(t) = lowered.t_field.as_ref().filter(|_| json.vof.as_ref().is_some_and(|v| v.phase_change.is_some())) else {
+        return Ok(None);
+    };
+    let mut walls = Vec::new();
+    for (name, spec) in &t.boundary {
+        if spec.type_name == "thermalWallFunction" && resolve_patch_rule(&json.patches, name)?.t.is_none() {
+            walls.push(name.as_str());
+        }
+    }
+    Ok((!walls.is_empty()).then(|| {
+        format!(
+            "walls whose rule in patches states no \"T\": {}. Each is held at the temperature it starts with, and heat \
+             flows in or out through it; an insulated wall needs \"T\": {{ \"type\": \"zeroGradient\" }} (SPEC-LIT 20.16)",
+            walls.join(", ")
+        )
+    }))
 }
 
 /// Refuse by its JSONC path what an `ofgpu-vof` run cannot honour, and give
@@ -532,13 +644,6 @@ pub fn refuse_for_vof(json: &JsonCase) -> Result<JsonCase> {
         if !(v.is_finite() && v > 0.0) {
             return Err(config(key, format!("{v}; a two-phase run is transient and needs it above zero")));
         }
-    }
-    if run.ras.is_some() && r.adjust_time_step {
-        return Err(config(
-            "run.adjustTimeStep",
-            "true with a turbulence block: the RAS models take deltaT once, at construction, so a turbulent \
-             ofgpu-vof run steps at a fixed deltaT (SPEC-LIT 20.6); write false, or run the case laminar",
-        ));
     }
     if let Some(pc) = &vof.phase_change {
         refuse_beside_phase_change(pc, &run, ddt)?;
@@ -609,7 +714,9 @@ impl Equations {
 /// The blocks other drivers run, and `output`. `motion` is the drivers'
 /// shared refusal (`common::refuse_motion_block`).
 fn refuse_blocks(json: &JsonCase) -> Result<()> {
-    if json.output.is_some() {
+    // SPEC-LIT 166.1: probes, forces and average are read; what writes whole
+    // fields and checkpoints is the command line's.
+    if json.output.as_ref().is_some_and(|o| o.writes_fields()) {
         return Err(config(
             "output",
             "ofgpu-vof writes through its command line; use -output, -writeInterval and -restartWrite",
@@ -792,17 +899,29 @@ fn first_stated(c: &JsonCase, keys: &[String]) -> Option<String> {
     keys.iter().find(|k| c.numerics.div.contains_key(*k)).cloned()
 }
 
+/// The two spellings of the alpha flux `t`'s `numerics.div` key.
+fn alpha_div_keys(t: &str, alpha: &str) -> Vec<String> {
+    vec![format!("div({t},{alpha})"), format!("div({t},alpha)")]
+}
+
+/// The THINC scheme this case names for its alpha flux (SPEC-LIT 20.13).
+fn stated_thinc(c: &JsonCase, phase1: &str) -> Result<Option<ThincControls>> {
+    let Some(key) = first_stated(c, &alpha_div_keys("phi", &format!("alpha.{phase1}"))) else { return Ok(None) };
+    ThincControls::parse_entry(&c.numerics.div[&key], &format!("numerics.div.{key}")).transpose()
+}
+
 /// `numerics.div`: the entries this run reads, and the refusal of any other.
-/// An alpha entry is judged here (SPEC-LIT 20.2: `Gauss linear` only); a
-/// `default` is not, because the format requires one and it cannot say
-/// `none`.
+/// An alpha entry is judged here (SPEC-LIT 20.2's `Gauss linear`, or SPEC-LIT
+/// 20.13's THINC on the phi one, beside which neither spelling of the
+/// compression reaches anything); a `default` is not, because the format
+/// requires one and it cannot say `none`.
 fn refuse_div(c: &JsonCase, run: &Equations) -> Result<()> {
     let s = |k: &str| k.to_string();
     let alpha = &run.alpha;
     let mut pairs = vec![
         vec![s("div(rhoPhi,U)"), s("div(phi,U)")],
-        vec![format!("div(phi,{alpha})"), s("div(phi,alpha)")],
-        vec![format!("div(phirb,{alpha})"), s("div(phirb,alpha)")],
+        alpha_div_keys("phi", alpha),
+        alpha_div_keys("phirb", alpha),
     ];
     if run.energy {
         pairs.push(vec![s("div(rhoPhi,T)"), s("div(phi,T)")]);
@@ -823,13 +942,24 @@ fn refuse_div(c: &JsonCase, run: &Equations) -> Result<()> {
             ));
         }
     }
-    for key in read[1..3].iter().flatten() {
+    if stated_thinc(c, alpha.trim_start_matches("alpha."))?.is_some() {
+        if let Some(key) = &read[2] {
+            unsupported_note(&format!("numerics.div.{key}"), c.numerics.div[key].trim(), &[], THINC_NOTE, "ignored", ())?;
+        }
+        if let Some(v) = c.vof.as_ref().and_then(|v| v.alpha.as_ref()).and_then(|a| a.c_alpha) {
+            unsupported_note("vof.alpha.cAlpha", &v.to_string(), &[], THINC_NOTE, "ignored", ())?;
+        }
+        return Ok(());
+    }
+    let menus: [&[&str]; 2] = [&ALPHA_DIV_MENU, &["Gauss linear"]];
+    for (key, menu) in read[1..3].iter().zip(menus) {
+        let Some(key) = key else { continue };
         let raw = c.numerics.div[key].trim();
         if raw.split_whitespace().collect::<Vec<_>>() != ["Gauss", "linear"] {
             unsupported_note(
                 &format!("numerics.div.{key}"),
                 raw,
-                &["Gauss linear"],
+                menu,
                 &format!(
                     "the alpha step is the FCT of SPEC-LIT 20.2: a linear high-order face value plus cAlpha \
                      compression, limited by Zalesak's limiter. Compression is set by vof.alpha.cAlpha, not by the \
@@ -894,15 +1024,89 @@ fn refuse_solver_rules(c: &JsonCase, run: &Equations) -> Result<()> {
     Ok(())
 }
 
+/// `vof.phaseChange.kinetics` with its `sigma`, `molarMass` and `pRef`: each
+/// required by the kinetics that read it and refused beside the others.
+fn lower_kinetics(name: Option<&str>, given: [Option<f64>; 3]) -> Result<Kinetics> {
+    let keys = ["sigma", "molarMass", "pRef"];
+    let need = |i: usize| -> Result<Scalar> {
+        given[i].map(|v| v as Scalar).ok_or_else(|| {
+            let of = name.unwrap_or("none");
+            config(&format!("vof.phaseChange.{}", keys[i]), format!("missing; kinetics {of} needs it (SPEC-LIT 20.16)"))
+        })
+    };
+    let kinetics = match name.unwrap_or("none").trim() {
+        "none" => Kinetics::Equilibrium,
+        "Tanasawa" => Kinetics::Tanasawa { sigma: need(0)?, molar_mass: need(1)? },
+        "Schrage" => Kinetics::Schrage { sigma: need(0)?, molar_mass: need(1)?, p_ref: need(2)? },
+        other => {
+            return crate::io::contract::unsupported(
+                "vof.phaseChange.kinetics",
+                other,
+                &Kinetics::MENU,
+                "none - the interface at TSat (SPEC-LIT 20.12)",
+                Kinetics::Equilibrium,
+            )
+        }
+    };
+    if let Some(key) = kinetics.unread().iter().find(|k| keys.iter().zip(given).any(|(n, v)| n == *k && v.is_some())) {
+        return Err(config(
+            &format!("vof.phaseChange.{key}"),
+            format!("kinetics {} does not read it (SPEC-LIT 20.16)", kinetics.name()),
+        ));
+    }
+    Ok(kinetics)
+}
+
+/// `vof.phaseChange.layer` with its `initialAge`, `strain` and `renewal`, which
+/// `none` refuses.
+fn lower_layer(name: Option<&str>, initial: Option<f64>, [strain, renewal]: [Option<&str>; 2]) -> Result<SurfaceLayer> {
+    use crate::io::contract::unsupported;
+    let by_cells = match name.unwrap_or("none").trim() {
+        "none" => true,
+        "age" => false,
+        other => unsupported(
+            "vof.phaseChange.layer",
+            other,
+            &SurfaceLayer::MENU,
+            "none - the surface's thermal layer by the cells (SPEC-LIT 20.12)",
+            true,
+        )?,
+    };
+    if by_cells {
+        let stated = [("initialAge", initial.is_some()), ("strain", strain.is_some()), ("renewal", renewal.is_some())];
+        if let Some((key, _)) = stated.iter().find(|(_, is)| *is) {
+            return Err(config(&format!("vof.phaseChange.{key}"), "layer none does not read it (SPEC-LIT 20.17)"));
+        }
+        return Ok(SurfaceLayer::Resolved);
+    }
+    let strain = match strain.map(str::trim) {
+        None => Strain::default(),
+        Some(w) => match Strain::named(w) {
+            Some(s) => s,
+            None => unsupported("vof.phaseChange.strain", w, &Strain::MENU, "none (SPEC-LIT 20.12, 20.17)", Strain::default())?,
+        },
+    };
+    let renewal = match renewal.map(str::trim) {
+        None => None,
+        Some(w) => match Renewal::named(w) {
+            Some(r) => Some(r),
+            None => unsupported("vof.phaseChange.renewal", w, &Renewal::MENU, "the default (SPEC-LIT 20.12, 20.17)", None)?,
+        },
+    };
+    Ok(SurfaceLayer::Age { initial: initial.unwrap_or(0.0) as Scalar, strain, renewal })
+}
+
 /// What a mass-transfer model cannot run beside (SPEC-LIT 20.8, 20.9,
-/// 20.11).
+/// 20.11, 20.16).
 fn refuse_beside_phase_change(pc: &JsonPhaseChange, run: &Equations, ddt: Option<DdtScheme>) -> Result<()> {
     let name = match pc {
         JsonPhaseChange::Kunz { .. } => "Kunz",
         JsonPhaseChange::Merkle { .. } => "Merkle",
         JsonPhaseChange::SchnerrSauer { .. } => "SchnerrSauer",
         JsonPhaseChange::Lee { .. } => "Lee",
+        JsonPhaseChange::InterfaceHeat { .. } => "InterfaceHeat",
     };
+    let thermal = matches!(name, "Lee" | "InterfaceHeat");
     let key = format!("vof.phaseChange (model {name})");
     if ddt == Some(DdtScheme::Backward) {
         return Err(config(
@@ -910,21 +1114,18 @@ fn refuse_beside_phase_change(pc: &JsonPhaseChange, run: &Equations, ddt: Option
             "with numerics.ddt backward: the BDF2 mass flux of SPEC-LIT 20.11 carries no source term; use Euler",
         ));
     }
-    if name == "Lee" && !run.energy {
-        return Err(config(&key, "needs the energy equation, and the case states no initial.T (SPEC-LIT 20.9)"));
+    if thermal && !run.energy {
+        let sec = if name == "Lee" { "20.9" } else { "20.16" };
+        return Err(config(
+            &key,
+            format!("needs the energy equation, and the case states no initial.T (SPEC-LIT {sec})"),
+        ));
     }
-    if name != "Lee" && run.energy {
+    if !thermal && run.energy {
         return Err(config(
             &key,
             "with initial.T: the cavitation models of SPEC-LIT 20.8 carry no latent heat, and the energy equation \
              of SPEC-LIT 20.7 would read the mass exchange as sensible heat; run without initial.T",
-        ));
-    }
-    if run.ras.is_some() {
-        return Err(config(
-            &key,
-            "with a turbulence block: no gate covers the RAS models in a dilating mixture flux (SPEC-LIT 20.8); run \
-             laminar",
         ));
     }
     Ok(())
@@ -960,7 +1161,7 @@ fn solver_of(l: &LoweredCase, field: &str) -> Result<SolverControls> {
         return Ok(SolverControls::default());
     };
     if field == "p_rgh" {
-        return Ok(c);
+        return crate::vof::check_cartesian_mg(c, field);
     }
     let note = format!(
         "ofgpu-vof builds a GAMG hierarchy for p_rgh only (SPEC-LIT 20.10): {field} carries a ddt term, is \
@@ -1039,6 +1240,7 @@ pub fn vof_controls(l: &LoweredCase) -> Result<VofControls> {
         }
         c.n_alpha_sub_cycles = n;
     }
+    c.interface_gravity = v.interface_gravity;
     c.u_relax = l.relax_for("U", c.u_relax);
 
     c.div_scheme = conservative_div(l, "div(rhoPhi,U)", "div(phi,U)")?;
@@ -1115,6 +1317,17 @@ pub fn vof_ras(l: &LoweredCase, props: &VofProperties, ctrl: &VofControls) -> Re
 /// The twin of `PhaseChangeModel::from_case`, validated at the lowering.
 pub fn vof_phase_change(l: &LoweredCase) -> Result<Option<PhaseChangeModel>> {
     Ok(block(l)?.phase_change)
+}
+
+/// The THINC controls `numerics.div` states, what
+/// `ThincControls::from_case` reads from `divSchemes` (SPEC-LIT 20.13).
+pub fn vof_thinc(l: &LoweredCase) -> Result<Option<ThincControls>> {
+    Ok(block(l)?.thinc)
+}
+
+/// `vof.motion` (SPEC-LIT 20.14), the twin of `TankMotionSpec::from_case`.
+pub fn vof_motion(l: &LoweredCase) -> Result<Option<TankMotionSpec>> {
+    Ok(block(l)?.motion.clone())
 }
 
 /// The raw polyMesh of the case, for the SAME `build_host_mesh` the
@@ -1215,18 +1428,37 @@ pub mod twin {
         G4c,
         /// Lee's thermal model.
         G4L,
+        /// The heat at the interface, with Schrage's kinetics (SPEC-LIT
+        /// 20.16).
+        G4H,
         /// `p_rgh` by GAMG.
         G5,
         /// Two outer passes with backward.
         G6,
+        /// THINC, with no compression coefficient on either side.
+        G7,
+        /// A tank that sways and rolls (SPEC-LIT 20.14).
+        G8,
     }
 
     impl Group {
-        pub const ALL: [Self; 9] =
-            [Self::G1, Self::G1b, Self::G2, Self::G2w, Self::G3, Self::G4c, Self::G4L, Self::G5, Self::G6];
+        pub const ALL: [Self; 12] = [
+            Self::G1,
+            Self::G1b,
+            Self::G2,
+            Self::G2w,
+            Self::G3,
+            Self::G4c,
+            Self::G4L,
+            Self::G4H,
+            Self::G5,
+            Self::G6,
+            Self::G7,
+            Self::G8,
+        ];
 
         fn energy(self) -> bool {
-            matches!(self, Self::G3 | Self::G4L)
+            matches!(self, Self::G3 | Self::G4L | Self::G4H)
         }
 
         /// The model, its dissipation field, that field's dimensions, start
@@ -1261,6 +1493,16 @@ pub mod twin {
             Group::G4L => {
                 ",\n    \"phaseChange\": { \"model\": \"Lee\", \"TSat\": 350, \"latentHeat\": 1e5, \"rEvap\": 1e-4, \
                  \"rCond\": 1e-4 }"
+            }
+            Group::G4H => {
+                ",\n    \"phaseChange\": { \"model\": \"InterfaceHeat\", \"TSat\": 350, \"latentHeat\": 3e6, \
+                 \"kinetics\": \"Schrage\", \"sigma\": 0.5, \"molarMass\": 0.02, \"pRef\": 1e5 }"
+            }
+            Group::G8 => {
+                ",\n    \"interfaceGravity\": \"sharp\", \"motion\": { \"centre\": [0.125, 0.01, 0], \"rampTime\": 0.002, \
+                 \"translation\": { \"x\": [ { \"amplitude\": 0.0001, \"period\": 0.02, \"phase\": 90 } ] }, \
+                 \"rotation\": { \"z\": [ { \"amplitude\": 3, \"period\": 0.2 }, { \"amplitude\": 1, \
+                 \"period\": 0.15 } ] } }"
             }
             _ => "",
         };
@@ -1304,6 +1546,11 @@ pub mod twin {
         } else {
             r#""solver": "PBiCGStab", "preconditioner": "DIC""#
         };
+        let (c_alpha, div_alpha) = if g == Group::G7 {
+            ("", ", \"div(phi,alpha.water)\": \"Gauss THINC 2\"")
+        } else {
+            ("\"cAlpha\": 0.8, ", "")
+        };
         let adaptive = if g == Group::G1b { ", \"adjustTimeStep\": true, \"maxCo\": 0.5" } else { "" };
         format!(
             r#"{{
@@ -1329,7 +1576,7 @@ pub mod twin {
     ],
     "sigma": 0.0728,
     "alpha": {{
-      "cAlpha": 0.8, "nAlphaSubCycles": 2, "nAlphaLimiterIters": 2,
+      {c_alpha}"nAlphaSubCycles": 2, "nAlphaLimiterIters": 2,
       "maxAlphaCo": 0.4, "maxAlphaSubCycles": 50
     }}{block}
   }},
@@ -1351,7 +1598,7 @@ pub mod twin {
     "ddt": "{ddt}",
     "div": {{
       "default": "Gauss upwind",
-      "div(rhoPhi,U)": "Gauss linearUpwind grad(U)"{div_t}{div_ras}
+      "div(rhoPhi,U)": "Gauss linearUpwind grad(U)"{div_alpha}{div_t}{div_ras}
     }},
     "grad": "Gauss linear",
     "laplacian": {{ "snGrad": "uncorrected", "nonOrthogonalCorrectors": 0 }},
@@ -1478,6 +1725,21 @@ pub mod twin {
         }
         match g {
             Group::G1 | Group::G2 | Group::G2w => {}
+            Group::G7 => {
+                edit(sol, "    cAlpha          0.8;\n", "")?;
+                edit(sch, rho_u, &format!("{rho_u}\n    div(phi,alpha.water) Gauss THINC 2;"))?;
+            }
+            Group::G8 => {
+                edit(sol, "    nAlphaLimiterIters 2;", "    nAlphaLimiterIters 2;\n    interfaceGravity sharp;")?;
+                let p = dir.join(crate::tank_motion::TANK_MOTION_DICT);
+                std::fs::write(
+                    &p,
+                    "centre (0.125 0.01 0);\nrampTime 0.002;\ntranslation\n{\n    x ( { amplitude 0.0001; period \
+                     0.02; phase 90; } );\n}\nrotation\n{\n    z ( { amplitude 3; period 0.2; } { amplitude 1; \
+                     period 0.15; } );\n}\n",
+                )
+                .path(&p)?;
+            }
             Group::G1b => edit(cd, "deltaT          0.0005;", "deltaT          0.0005;\nadjustTimeStep  yes;\nmaxCo           0.5;")?,
             Group::G3 => append("dSigmaDT -5e-4;\nT0 350;\n")?,
             Group::G4c => append(
@@ -1487,6 +1749,10 @@ pub mod twin {
             Group::G4L => append(
                 "phaseChangeModel Lee;\nLeeCoeffs\n{\n    TSat 350;\n    latentHeat 1e5;\n    rEvap 1e-4;\n    rCond \
                  1e-4;\n}\n",
+            )?,
+            Group::G4H => append(
+                "phaseChangeModel InterfaceHeat;\nInterfaceHeatCoeffs\n{\n    TSat 350;\n    latentHeat 3e6;\n    \
+                 kinetics Schrage;\n    sigma 0.5;\n    molarMass 0.02;\n    pRef 1e5;\n}\n",
             )?,
             Group::G5 => edit(
                 sol,
@@ -1566,6 +1832,8 @@ mod tests {
         s.insert("thermal", format!("{:?}", vof_thermal(&l, &props)?));
         put_ras(&mut s, &vof_ras(&l, &props, &ctrl)?);
         s.insert("phase_change", format!("{:?}", vof_phase_change(&l)?));
+        s.insert("thinc", format!("{:?}", vof_thinc(&l)?));
+        s.insert("motion", format!("{:?}", vof_motion(&l)?));
         let f = vof_fields(&l, &hm)?;
         s.insert("alpha", format!("{:?}", f.alpha));
         s.insert("U", format!("{:?}", f.u));
@@ -1596,6 +1864,8 @@ mod tests {
         let ras = VofRas::from_case(dir, &props, &ctrl)?;
         put_ras(&mut s, &ras);
         s.insert("phase_change", format!("{:?}", PhaseChangeModel::from_case(dir, &props)?));
+        s.insert("thinc", format!("{:?}", ThincControls::from_case(dir, &names[0])?));
+        s.insert("motion", format!("{:?}", TankMotionSpec::from_case(dir)?));
         let scalar = |name: &str| read_scalar_field(&start.join(name), n);
         s.insert("alpha", format!("{:?}", scalar(&format!("alpha.{}", names[0]))?));
         s.insert("U", format!("{:?}", read_vector_field(&start.join("U"), n)?));
@@ -1786,6 +2056,11 @@ mod tests {
             ("vof.alpha.nAlphaLimiterIters", one(G1, "/vof/alpha/nAlphaLimiterIters", json!(1), Moves("controls", "n_limiter_iters"))),
             ("vof.alpha.maxAlphaCo", one(G1, "/vof/alpha/maxAlphaCo", json!(0.2), Moves("controls", "max_alpha_co"))),
             ("vof.alpha.maxAlphaSubCycles", one(G1, "/vof/alpha/maxAlphaSubCycles", json!(20), Moves("controls", "max_sub_cycles"))),
+            ("vof.interfaceGravity", vec![
+                (G1, vec![("/vof/interfaceGravity", json!("sharp"))], Moves("controls", "interface_gravity")),
+                (G1, vec![("/vof/interfaceGravity", json!("mixture"))], Same),
+                (G1, vec![("/vof/interfaceGravity", json!("smooth"))], Noted("controls")),
+            ]),
             ("vof.marangoni.dSigmaDT", vec![
                 (G3, vec![("/vof/marangoni/dSigmaDT", json!(-1e-4))], Moves("thermal", "dsigma_dt")),
                 (G1, vec![("/vof/marangoni", json!({ "dSigmaDT": -1e-4, "T0": 300 }))], Noted("thermal")),
@@ -1810,6 +2085,56 @@ mod tests {
             ("vof.phaseChange.latentHeat", one(G4L, "/vof/phaseChange/latentHeat", json!(2e5), Moves("phase_change", "latent_heat"))),
             ("vof.phaseChange.rEvap", one(G4L, "/vof/phaseChange/rEvap", json!(2e-4), Moves("phase_change", "r_evap"))),
             ("vof.phaseChange.rCond", one(G4L, "/vof/phaseChange/rCond", json!(2e-4), Moves("phase_change", "r_cond"))),
+            ("vof.phaseChange.kinetics", vec![
+                (G4H, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6 }))], Moves("phase_change", "kinetics")),
+                (G4H, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6, "kinetics": "Hertz" }))],
+                    NotedAs("phase_change", "Some(InterfaceHeat { t_sat: 350.0, latent_heat: 3000000.0, kinetics: Equilibrium, layer: Resolved })")),
+                (G4H, vec![("/vof/phaseChange/kinetics", json!("Tanasawa"))], Refused("vof.phaseChange.pRef")),
+                (G1, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6 }))], Refused("vof.phaseChange (model InterfaceHeat)")),
+            ]),
+            ("vof.phaseChange.layer", vec![
+                (G4H, vec![("/vof/phaseChange/layer", json!("age"))], Moves("phase_change", "layer")),
+                (G4H, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6, "layer": "thin" }))],
+                    NotedAs("phase_change", "Some(InterfaceHeat { t_sat: 350.0, latent_heat: 3000000.0, kinetics: Equilibrium, layer: Resolved })")),
+            ]),
+            ("vof.phaseChange.initialAge", vec![
+                (G4H, vec![("/vof/phaseChange/layer", json!("age")), ("/vof/phaseChange/initialAge", json!(5))], Moves("phase_change", "layer")),
+                (G4H, vec![("/vof/phaseChange/initialAge", json!(5))], Refused("vof.phaseChange.initialAge")),
+                (G4H, vec![("/vof/phaseChange/layer", json!("age")), ("/vof/phaseChange/initialAge", json!(-1))], Refused("InterfaceHeatCoeffs/initialAge")),
+            ]),
+            ("vof.phaseChange.strain", vec![
+                (G4H, vec![("/vof/phaseChange/layer", json!("age")), ("/vof/phaseChange/strain", json!("resolved"))], Moves("phase_change", "layer")),
+                (G4H, vec![("/vof/phaseChange/strain", json!("resolved"))], Refused("vof.phaseChange.strain")),
+                (G4H, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6, "layer": "age", "strain": "cells" }))],
+                    NotedAs("phase_change", "Some(InterfaceHeat { t_sat: 350.0, latent_heat: 3000000.0, kinetics: Equilibrium, layer: Age { initial: 0.0, strain: None, renewal: None } })")),
+            ]),
+            ("vof.phaseChange.renewal", vec![
+                (G4H, vec![("/vof/phaseChange/layer", json!("age")), ("/vof/phaseChange/renewal", json!("none"))], Moves("phase_change", "layer")),
+                (G4H, vec![("/vof/phaseChange/renewal", json!("breaking"))], Refused("vof.phaseChange.renewal")),
+                (G4H, vec![("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 350, "latentHeat": 3e6, "layer": "age", "renewal": "waves" }))],
+                    NotedAs("phase_change", "Some(InterfaceHeat { t_sat: 350.0, latent_heat: 3000000.0, kinetics: Equilibrium, layer: Age { initial: 0.0, strain: None, renewal: None } })")),
+            ]),
+            ("vof.phaseChange.sigma", vec![
+                (G4H, vec![("/vof/phaseChange/sigma", json!(0.4))], Moves("phase_change", "sigma")),
+                (G4H, vec![("/vof/phaseChange/sigma", json!(1.5))], Refused("vof.phaseChange (model InterfaceHeat)")),
+                (G4H, vec![("/vof/phaseChange/sigma", Value::Null)], Refused("vof.phaseChange.sigma")),
+            ]),
+            ("vof.phaseChange.molarMass", vec![
+                (G4H, vec![("/vof/phaseChange/molarMass", json!(0.028))], Moves("phase_change", "molar_mass")),
+                (G4H, vec![("/vof/phaseChange/molarMass", json!(28))], Refused("InterfaceHeatCoeffs/molarMass")),
+            ]),
+            ("vof.phaseChange.pRef", one(G4H, "/vof/phaseChange/pRef", json!(2e5), Moves("phase_change", "p_ref"))),
+            ("vof.motion.centre", vec![
+                (G8, vec![("/vof/motion/centre", json!([0, 0, 0]))], Moves("motion", "centre")),
+                (G8, vec![("/vof/motion/centre", Value::Null)], Refused("vof.motion.centre")),
+            ]),
+            ("vof.motion.rampTime", one(G8, "/vof/motion/rampTime", json!(0.5), Moves("motion", "ramp_time"))),
+            ("vof.motion.translation", one(G8, "/vof/motion/translation/x/0/amplitude", json!(0.0002), Moves("motion", "dofs"))),
+            ("vof.motion.rotation", one(G8, "/vof/motion/rotation/z/1/period", json!(0.05), Moves("motion", "dofs"))),
+            ("vof.motion.table", vec![
+                (G1, vec![("/vof/motion", json!({ "centre": [0, 0, 0], "table": "motion.csv" }))], Moves("motion", "")),
+                (G8, vec![("/vof/motion/table", json!("motion.csv"))], Refused("vof.motion.table")),
+            ]),
             ("turbulence.kind", one(G2, "/turbulence/kind", json!("LES"), NotedAs("ras", "None"))),
             ("turbulence.model", vec![
                 (G2, vec![("/turbulence", sst())], Moves("ras", "selection")),
@@ -1972,6 +2297,7 @@ mod tests {
             ("numerics.solvers[] (p_rgh)", vec![
                 (G1, vec![("/numerics/solvers/0/tolerance", json!(1e-6))], Moves("controls", "p_solver")),
                 (G1, vec![("/numerics/solvers/0", rule("p_rgh", "GAMG", "diagonal"))], Moves("controls", "p_solver")),
+                (G1, vec![("/numerics/solvers/0", rule("p_rgh", "PCG", "cartesianMG"))], Moves("controls", "p_solver")),
                 (G1, vec![("/numerics/solvers/0/match", json!("p"))], Refused("numerics.solvers[\"p\"]")),
             ]),
             ("numerics.solvers[].gamg", one(G5, "/numerics/solvers/0/gamg", json!({ "nPreSweeps": 1 }), Moves("controls", "p_solver"))),
@@ -1999,7 +2325,7 @@ mod tests {
             ]),
             ("run.adjustTimeStep", vec![
                 (G1, vec![("/run/adjustTimeStep", json!(true))], Moves("controls", "adjust_time_step")),
-                (G2, vec![("/run/adjustTimeStep", json!(true))], Refused("run.adjustTimeStep")),
+                (G2, vec![("/run/adjustTimeStep", json!(true))], Moves("controls", "adjust_time_step")),
             ]),
             ("run.maxCo", one(G1b, "/run/maxCo", json!(0.02), Moves("controls", "max_co"))),
             ("run.maxDeltaT", one(G1b, "/run/maxDeltaT", json!(0.0006), Moves("controls", "max_delta_t"))),
@@ -2051,8 +2377,10 @@ mod tests {
                     Err(e) => {
                         let e = e.to_string();
                         // `config`'s own texts carry no double space.
-                        let bad = !e.contains(k) || !e.contains(SECTION);
-                        bad.then(|| format!("{what}: does not name {k} and {SECTION}: {e}"))
+                        // The motion's keys are refused by its own section.
+                        let section = if k.starts_with("vof.motion") { "20.14" } else { SECTION };
+                        let bad = !e.contains(k) || !e.contains(section);
+                        bad.then(|| format!("{what}: does not name {k} and {section}: {e}"))
                     }
                 };
                 let base = snapshot(&base).unwrap_or_else(|e| panic!("{g:?}: {e}"));
@@ -2193,6 +2521,7 @@ mod tests {
                 || name.ends_with(".cht.jsonc")
                 || name.ends_with(".dc.jsonc")
                 || name == "damBreak.jsonc"
+                || name == "sloshingTank.jsonc"
             {
                 continue;
             }
@@ -2245,6 +2574,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// SPEC-LIT 20.14: the shipped sloshing tank lowers strictly, its motion
+    /// fits its mesh, and its roll is within 5 % of the first natural period.
+    #[test]
+    fn the_shipped_sloshing_tank_lowers_and_builds() {
+        use crate::tank_motion::{MotionSource, TankMotion};
+        let _g = permissive_test_guard();
+        set_permissive(false);
+        let case = crate::io::case_json::read_case_jsonc(&cases_dir().join("sloshingTank.jsonc")).expect("reads");
+        let l = lower_for_vof(&case).expect("lowers");
+        let ctrl = vof_controls(&l).expect("controls");
+        assert!(ctrl.adjust_time_step && vof_properties(&l).is_ok());
+        let hm = build_host_mesh(&vof_raw_mesh(&l).expect("mesh")).expect("host mesh");
+        let alpha = vof_fields(&l, &hm).expect("fields");
+        assert!(alpha.region_cells.iter().all(|n| *n > 0));
+        let spec = vof_motion(&l).expect("the block").expect("a motion");
+        TankMotion::new(&spec, &cases_dir()).and_then(|m| m.check_mesh(&hm)).expect("the mesh carries it");
+        let MotionSource::Harmonics { dofs, .. } = &spec.source else { panic!("harmonics") };
+        let k = std::f64::consts::PI / 1.0;
+        let natural = 2.0 * std::f64::consts::PI / (9.81 * k * (k * 0.5_f64).tanh()).sqrt();
+        assert!((dofs[5][0].period / natural - 1.0).abs() < 0.05, "{} against {natural}", dofs[5][0].period);
+    }
+
     /// The raw mesh of a wedge case carries the case's own patch names, as
     /// `LoweredCase::build_host_mesh` gives them.
     #[test]
@@ -2273,5 +2624,66 @@ mod tests {
         assert_eq!(names(&hm), names(&l.build_host_mesh().expect("the lowered mesh")));
         assert!(hm.wedge.is_some(), "the wedge is not derived");
         vof_fields(&l, &hm).expect("fields");
+    }
+
+    /// L-J7: the JSONC spellings of SPEC-LIT 20.13, read and refused by their
+    /// keys.
+    #[test]
+    fn the_jsonc_thinc_keys_are_read_and_refused_by_name() {
+        use crate::vof_thinc::ThincSurface;
+        let _g = permissive_test_guard();
+        set_permissive(false);
+        let div = |entries: &[(&str, &str)]| {
+            let mut v = json!({ "default": "Gauss upwind", "div(rhoPhi,U)": "Gauss linearUpwind grad(U)" });
+            for (k, to) in entries {
+                v[*k] = json!(to);
+            }
+            v
+        };
+        let read = |entries: &[(&str, &str)], c_alpha: Value| -> Result<Option<ThincControls>> {
+            vof_thinc(&lower_text(&with(
+                &base_json(),
+                &[("/numerics/div", div(entries)), ("/vof/alpha/cAlpha", c_alpha)],
+            ))?)
+        };
+        let thinc = |beta: Scalar, surface| Some(ThincControls { beta, surface });
+        let key = "div(phi,alpha.water)";
+
+        assert_eq!(read(&[], json!(0.8)).expect("no THINC"), None);
+        assert_eq!(read(&[(key, "Gauss linear")], json!(0.8)).expect("Gauss linear"), None);
+        assert_eq!(read(&[(key, "Gauss THINC")], Value::Null).expect("THINC"), thinc(1.5, ThincSurface::Linear));
+        assert_eq!(
+            read(&[("div(phi,alpha)", "Gauss THINCQQ 2")], Value::Null).expect("THINCQQ"),
+            thinc(2.0, ThincSurface::Quadratic)
+        );
+        let path = "numerics.div.div(phi,alpha.water)";
+        let phirb = "div(phirb,alpha.water)";
+        for (entries, c_alpha, wanted) in [
+            (vec![(key, "Gauss THINC 0.3")], Value::Null, vec!["beta = 0.3", path, "SPEC-LIT 20.13"]),
+            (vec![(key, "Gauss THINC abc")], Value::Null, vec!["beta", path, "SPEC-LIT 20.13"]),
+            (vec![(key, "Gauss THINC 1.5 extra")], Value::Null, vec![path, "SPEC-LIT 20.13"]),
+            (vec![(key, "Gauss THINC")], json!(0.8), vec!["vof.alpha.cAlpha", "SPEC-LIT 20.13"]),
+            (
+                vec![(key, "Gauss THINC"), (phirb, "Gauss linear")],
+                Value::Null,
+                vec!["numerics.div.div(phirb,alpha.water)", "SPEC-LIT 20.13"],
+            ),
+            (vec![(key, "Gauss upwind")], Value::Null, vec![path, "Gauss THINC <beta>", "Gauss THINCQQ <beta>"]),
+            (vec![(phirb, "Gauss THINC 1.5")], Value::Null, vec!["numerics.div.div(phirb,alpha.water)", "Gauss linear"]),
+        ] {
+            let e = read(&entries, c_alpha).expect_err(&format!("{entries:?}")).to_string();
+            for w in wanted {
+                assert!(e.contains(w), "{entries:?}: {e} does not name {w}");
+            }
+        }
+        // The default is not the alpha entry, whatever it spells.
+        let default = with(&base_json(), &[("/numerics/div/default", json!("Gauss THINC 1.5"))]);
+        assert!(!matches!(lower_text(&default).and_then(|l| vof_thinc(&l)), Ok(Some(_))), "a default turned THINC on");
+
+        set_permissive(true);
+        let both = [(key, "Gauss THINC"), (phirb, "Gauss linear")];
+        let on = read(&both, json!(0.8)).expect("-permissive ignores what THINC does not read");
+        set_permissive(false);
+        assert_eq!(on, thinc(1.5, ThincSurface::Linear));
     }
 }

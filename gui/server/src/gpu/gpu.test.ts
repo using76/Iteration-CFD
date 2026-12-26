@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createGpuMonitor, DEMO_GPU, parseComputeApps, parseNvidiaSmi } from './index.js'
 
 // A blank line is line 3: nvidia-smi emits one, and the parser must skip it.
@@ -7,6 +7,10 @@ const APPS_FIXTURE = '3092, [Insufficient Permissions], [N/A]\n34184, C:\\Progra
 describe('gpu monitor', () => {
   it('parses nvidia-smi csv output', () => {
     expect(parseNvidiaSmi('NVIDIA GeForce RTX 5070 Ti, 1234, 16303\n')).toEqual({ name: 'NVIDIA GeForce RTX 5070 Ti', memUsedMB: 1234, memTotalMB: 16303 })
+    // The load where the card tells it (GUI-09): a name may hold commas, and [N/A] is no load.
+    expect(parseNvidiaSmi('NVIDIA GeForce RTX 5070 Ti, 1234, 16303, 97')).toEqual({ name: 'NVIDIA GeForce RTX 5070 Ti', memUsedMB: 1234, memTotalMB: 16303, load: 97 })
+    expect(parseNvidiaSmi('Card, big, 1234, 16303, 0')).toEqual({ name: 'Card,big', memUsedMB: 1234, memTotalMB: 16303, load: 0 })
+    expect(parseNvidiaSmi('Card, 1234, 16303, [N/A]')).toEqual({ name: 'Card', memUsedMB: 1234, memTotalMB: 16303 })
     expect(parseNvidiaSmi('')).toBeNull()
     expect(parseNvidiaSmi('garbage')).toBeNull()
   })
@@ -51,6 +55,21 @@ describe('gpu monitor', () => {
     present.stop()
   })
 
+  it('tells the load of the card, and not that of a run of its own once it is over (GUI-09)', async () => {
+    let load = 40
+    const m = createGpuMonitor({ demo: false, pollMs: 1000, idlePollMs: 20, query: async () => ({ name: 'RTX', memUsedMB: 1, memTotalMB: 16000, load }) })
+    await m.start()
+    expect(m.state()).toMatchObject({ state: 'ready', load: 40 })
+    load = 99
+    m.setActive(true)
+    m.setActive(false)
+    expect(m.state()).toMatchObject({ state: 'ready', load: null })
+    load = 10
+    await new Promise((r) => setTimeout(r, 80))
+    expect(m.state().load).toBe(10)
+    m.stop()
+  })
+
   it('parses compute-apps csv tolerantly', () => {
     const procs = parseComputeApps(APPS_FIXTURE)
     expect(procs.map((p) => p.pid)).toEqual([3092, 34184, 41000])
@@ -90,7 +109,8 @@ describe('gpu monitor', () => {
     m.onChange(() => {
       fires++
     })
-    await new Promise((r) => setTimeout(r, 70))
+    // By polls and not by the clock: on a busy machine 70 ms can hold no third poll, where the list changes.
+    await vi.waitFor(() => expect(calls).toBeGreaterThan(5), { timeout: 20_000, interval: 5 })
     expect(fires).toBe(1)
     m.stop()
   })
@@ -100,6 +120,7 @@ describe('gpu monitor', () => {
     const m = createGpuMonitor({
       demo: false,
       idlePollMs: 20,
+      pollMs: 3_600_000,
       query: async () => {
         calls++
         return { name: 'RTX', memUsedMB: 100, memTotalMB: 16000, processes: [] }
@@ -107,8 +128,8 @@ describe('gpu monitor', () => {
     })
     await m.start()
     expect(m.state().state).toBe('ready')
-    await new Promise((r) => setTimeout(r, 70))
-    expect(calls).toBeGreaterThan(1)
+    // The other rate would give none within the hour.
+    await vi.waitFor(() => expect(calls).toBeGreaterThan(2), { timeout: 20_000, interval: 5 })
     expect(m.state().state).toBe('ready')
     m.stop()
   })

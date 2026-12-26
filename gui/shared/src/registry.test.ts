@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { BINARIES, checkArgValue, driversFor, getBinary, statesCompressible, type FlagSpec } from './registry.js'
+import { argWords, BINARIES, checkArgValue, driversFor, getBinary, getModel, jsonCaseOutputDir, statedBlocks, statesCompressible, type FlagSpec } from './registry.js'
 
 const spec = (type: FlagSpec['type'], name = '-x'): FlagSpec => ({ name, type, description: 'test' }) as FlagSpec
 
@@ -68,13 +68,13 @@ describe('run options (PAR-17)', () => {
 })
 
 describe('ofgpu-compressible (CMP-29)', () => {
-  it('is offered with the flags of its usage(), reads both case formats and is laminar only', () => {
+  it('is offered with the flags of its usage(), reads both case formats and builds laminar and Spalart-Allmaras', () => {
     const c = getBinary('ofgpu-compressible')!
     expect(c.pending).toBeUndefined()
-    expect([c.source, c.kind, c.usageKind, c.residualStyle, c.gpu, c.compressible]).toEqual(['src/bin/compressible.rs', 'solver', 'usageFn', 'generic', true, true])
-    expect(c.flags.map((f) => f.name)).toEqual(['-iters', '-reportEvery', '-output', '-writeInterval', '-writeEvery', '-noWrite', '-permissive'])
+    expect([c.source, c.kind, c.usageKind, c.residualStyle, c.gpu, c.compressible]).toEqual(['src/bin/compressible.rs', 'solver', 'usageFn', 'compressible', true, true])
+    expect(c.flags.map((f) => f.name)).toEqual(['-iters', '-reportEvery', '-output', '-writeInterval', '-writeEvery', '-noWrite', '-permissive', '-monitor'])
     expect(c.accepts).toEqual(['jsonc', 'foamDir'])
-    expect(c.builds).toEqual(['laminar'])
+    expect(c.builds).toEqual(['laminar', 'SpalartAllmaras'])
     expect(c.writes).toEqual({ formats: ['foam', 'vtu', 'nvdb', 'vdb', 'usda'], restart: false, csv: false })
   })
 
@@ -91,5 +91,59 @@ describe('ofgpu-compressible (CMP-29)', () => {
   it('statesCompressible reads physics.compressible as an object', () => {
     expect(statesCompressible({ physics: { compressible: { gamma: 1.4 } } })).toBe(true)
     for (const v of [{ physics: {} }, { physics: { compressible: null } }, { physics: { compressible: [] } }, { physics: null }, null, 'x', {}]) expect(statesCompressible(v)).toBe(false)
+  })
+})
+
+describe('ofgpu-ultrafast and its verify run (GUI-02)', () => {
+  it('two entries of one program, single precision only, each with a folder of its own', () => {
+    const [run, verify] = [getBinary('ofgpu-ultrafast')!, getBinary('ofgpu-ultrafast-verify')!]
+    expect([run.kind, run.accepts, run.onlyPrecision, run.outputSuffix, run.root]).toEqual(['solver', ['jsonc'], 'single', '_ultrafast', 'ultrafast-mode'])
+    expect([verify.kind, verify.program, verify.subcommand, verify.outputSuffix, verify.root]).toEqual(['analysis', 'ofgpu-ultrafast', 'verify', '_verify', 'ultrafast-mode'])
+    expect(jsonCaseOutputDir('cases/a.jsonc', run.outputSuffix)).toBe('cases/a_ultrafast')
+    expect(jsonCaseOutputDir('cases/a.jsonc')).toBe('cases/a_jsonc')
+  })
+
+  it('-cells is one string of three whole numbers, handed on as three words', () => {
+    const cells = getBinary('ofgpu-ultrafast')!.flags.find((f) => f.name === '-cells')!
+    expect(checkArgValue(cells, '50 40 1')).toBeNull()
+    expect(argWords(cells, ' 50  40 1 ')).toEqual(['50', '40', '1'])
+    for (const v of ['50 40', '50 40 1 1', '50x40x1', '50 40 1.5', '', 50, null, true]) expect(checkArgValue(cells, v), String(v)).toMatch(/-cells expects 3 numbers/)
+    expect(argWords(undefined, 'a b')).toEqual(['a b'])
+  })
+
+  it('-with names the program, never a path', () => {
+    const w = getBinary('ofgpu-ultrafast-verify')!.flags.find((f) => f.name === '-with')!
+    expect(w.program).toBe(true)
+    expect(checkArgValue(w, 'ofgpu-vof')).toBeNull()
+    expect(checkArgValue(w, 'C:/tools/other.exe')).toMatch(/must be one of ofgpu-vof/)
+  })
+})
+
+describe('driversFor and the blocks a case holds (GUI-02)', () => {
+  it('a vof, regions or room block picks its own drivers, and a case without one is offered none of them', () => {
+    expect(driversFor('laminar', 'jsonc', false, ['mesh', 'vof'])).toEqual(['ofgpu-vof', 'ofgpu-ultrafast'])
+    expect(driversFor(null, 'jsonc', false, ['vof'])).toEqual(['ofgpu-vof', 'ofgpu-ultrafast'])
+    expect(driversFor('kOmegaSST', 'jsonc', false, ['vof'])).toEqual(['ofgpu-vof'])
+    expect(driversFor(null, 'jsonc', false, ['regions'])).toEqual(['ofgpu-cht'])
+    expect(driversFor(null, 'jsonc', false, ['room'])).toEqual(['ofgpu-datacentre'])
+    expect(driversFor('laminar', 'jsonc', false, ['mesh', 'physics'])).toEqual(['ofgpu-k-epsilon', 'ofgpu-lowmach'])
+    expect(driversFor('kEpsilon', 'jsonc', false, [])).toEqual(['ofgpu-k-epsilon', 'ofgpu-lowmach'])
+  })
+
+  it('kOmegaSST runs in ofgpu-compressible beside a dust block alone', () => {
+    expect(driversFor('kOmegaSST', 'jsonc', true, ['physics'])).toEqual([])
+    expect(driversFor('kOmegaSST', 'jsonc', true, ['physics', 'dust'])).toEqual(['ofgpu-compressible'])
+  })
+
+  it('takes every spelling the solver takes', () => {
+    expect(getModel('KOmegaSST')?.name).toBe('kOmegaSST')
+    expect(getModel('SpalartAllmarras')?.name).toBe('SpalartAllmaras')
+    expect(driversFor('KOmegaSST', 'foamDir', false)).toEqual(driversFor('kOmegaSST', 'foamDir', false))
+    expect(getModel('SSTDES')).toBeUndefined()
+  })
+
+  it('statedBlocks lists the keys that hold something', () => {
+    expect(statedBlocks({ name: 'a', vof: {}, dust: null })).toEqual(['name', 'vof'])
+    for (const v of [null, 'x', 3, []]) expect(statedBlocks(v)).toEqual([])
   })
 })

@@ -66,6 +66,9 @@ describe('ofgpu-par dispatch', () => {
     const req = { casePath: 'cases/plume.jsonc', positionals: [], args: [{ flag: '-np', value: '2' }, { flag: '-comm', value: 'threads' }] }
     for (const a of req.args) expect(checkArgValue(par.flags.find((f) => f.name === a.flag)!, a.value)).toBeNull()
     expect(buildArgv(req)).toEqual(['cases/plume.jsonc', '-np', '2', '-comm', 'threads'])
+    // Its modes come first and read no case.
+    expect(buildArgv({ casePath: 'c.jsonc', positionals: [], args: [{ flag: '-n', value: 4 }, { flag: '-solve', value: 'simple' }] })).toEqual(['-solve', 'simple', '-n', '4'])
+    expect(buildArgv({ casePath: null, positionals: [], args: [{ flag: '-bench', value: 'strong' }, { flag: '-np', value: '1,2' }] })).toEqual(['-bench', 'strong', '-np', '1,2'])
     expect(checkArgValue(par.flags.find((f) => f.name === '-comm')!, 'mpi')).toMatch(/must be one of threads/)
     expect(par.runOptions?.[0].flags).toEqual(['-np', '-comm'])
     expect(availableBinaries({ binDir: null, workspaceRoot: '/nowhere', demo: true }, ['ofgpu-par'])).toEqual(['ofgpu-par'])
@@ -188,6 +191,107 @@ describe('single precision (F32-19)', () => {
         expect(seen[1].precision).toBe('double')
         await runs.wait(dbl.id, { maxMs: 5_000 })
         expect(runs.log(dbl.id, 1, 1).lines[0].text).toBe('run header: ofgpu-k-epsilon precision double (f64 build, demo)')
+      } finally {
+        await runs.shutdown()
+      }
+    } finally {
+      await ws.cleanup()
+    }
+  })
+})
+
+// GUI-02: ofgpu-ultrafast is a Cargo package of its own (ultrafast-mode/), single precision only, and
+// `verify` is the same program with a subcommand in front of the case.
+describe('ofgpu-ultrafast (GUI-02)', () => {
+  const exe = (name: string) => (process.platform === 'win32' ? `${name}.exe` : name)
+  /** node itself under a solver's name, so a "real" dispatch has something to run. */
+  const plant = (dir: string, name: string): string => {
+    fs.mkdirSync(dir, { recursive: true })
+    const p = path.join(dir, exe(name))
+    try {
+      fs.linkSync(process.execPath, p)
+    } catch {
+      fs.copyFileSync(process.execPath, p)
+    }
+    return p
+  }
+  const until = async (ok: () => boolean) => {
+    for (let i = 0; i < 100 && !ok(); i++) await new Promise((r) => setTimeout(r, 20))
+  }
+
+  it('is looked for in OFGPU_BIN_DIR, then in its own target/release; verify is the same file', async () => {
+    const ws = await makeTempWorkspace({ plume: false })
+    try {
+      const own = path.join(ws.root, 'ultrafast-mode', 'target', 'release')
+      expect(binarySearchDirs({ binDir: '/b', workspaceRoot: ws.root }, 'single', 'ofgpu-ultrafast')).toEqual(['/b', own, path.join(ws.root, 'ultrafast-mode', 'target', 'debug')])
+      // An f64 solver's directories do not change with it.
+      expect(binarySearchDirs({ binDir: null, workspaceRoot: ws.root }, 'double', 'ofgpu-vof')).toEqual(binarySearchDirs({ binDir: null, workspaceRoot: ws.root }))
+      expect(findBinary(ws.config, 'ofgpu-ultrafast')).toBeNull()
+      const p = plant(own, 'ofgpu-ultrafast')
+      expect(findBinary(ws.config, 'ofgpu-ultrafast')).toBe(p)
+      expect(findBinary(ws.config, 'ofgpu-ultrafast-verify')).toBe(p)
+      expect(availableBinaries({ ...ws.config, demo: false }, ['ofgpu-ultrafast', 'ofgpu-ultrafast-verify', 'ofgpu-vof'])).toEqual(['ofgpu-ultrafast', 'ofgpu-ultrafast-verify'])
+    } finally {
+      await ws.cleanup()
+    }
+  })
+
+  it('verify gets its subcommand first and the path of ofgpu-vof the server found; without ofgpu-vof the run is refused', async () => {
+    const ws = await makeTempWorkspace({ plume: false })
+    try {
+      const config = { ...ws.config, binDir: null, demo: false }
+      const fast = plant(path.join(ws.root, 'ultrafast-mode', 'target', 'release'), 'ofgpu-ultrafast')
+      const argv = buildArgv({ casePath: 'cases/a.jsonc', positionals: [], args: [{ flag: '-with', value: 'ofgpu-vof' }, { flag: '-cells', value: '50 40 1' }] }, 'ofgpu-ultrafast-verify')
+      expect(argv).toEqual(['cases/a.jsonc', '-with', 'ofgpu-vof', '-cells', '50', '40', '1'])
+      const opts = { config, binary: 'ofgpu-ultrafast-verify', argv, cwd: ws.root, precision: 'single' as const }
+      expect(() => dispatch(opts)).toThrow(/-with ofgpu-vof: ofgpu-vof is not built on this machine/)
+      const vof = plant(path.join(ws.root, 'rust', 'target', 'release'), 'ofgpu-vof')
+      const spawned = dispatch(opts)
+      await new Promise((resolve) => spawned.child.on('close', resolve))
+      expect(spawned.argv).toEqual([fast, 'verify', 'cases/a.jsonc', '-with', vof, '-cells', '50', '40', '1'])
+    } finally {
+      await ws.cleanup()
+    }
+  })
+
+  it('a missing program is refused naming its own folder and build command', async () => {
+    const ws = await makeTempWorkspace({ plume: false })
+    try {
+      const opts = { config: { ...ws.config, demo: false }, binary: 'ofgpu-ultrafast', argv: [], cwd: ws.root, precision: 'single' as const }
+      expect(() => dispatch(opts)).toThrow(/ofgpu-ultrafast is not built on this machine \(looked in .*ultrafast-mode.*`cargo build --release` in ultrafast-mode\//)
+    } finally {
+      await ws.cleanup()
+    }
+  })
+
+  it('a run is single precision and says so, its results are beside the case, and double is refused', async () => {
+    const ws = await makeTempWorkspace()
+    try {
+      const seen: DispatchOptions[] = []
+      const runs = await createRunManager({
+        config: ws.config,
+        dispatch: (opts) => {
+          seen.push(opts)
+          const child = spawn(process.execPath, ['-e', ''], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+          return { child, argv: [opts.binary, ...opts.argv], mode: 'demo' as const }
+        },
+      })
+      try {
+        const base = { binary: 'ofgpu-ultrafast', casePath: 'cases/plume.jsonc', positionals: [], args: [], label: null }
+        await expect(runs.start({ ...base, precision: 'double' })).rejects.toThrow(/ofgpu-ultrafast is built in single precision only/)
+        await expect(runs.start({ ...base, args: [{ flag: '-cells', value: '50 40' }] })).rejects.toThrow(/-cells expects 3 numbers/)
+        await expect(runs.start({ ...base, args: [{ flag: '-out', value: '../elsewhere' }] })).rejects.toThrow()
+        const run = await runs.start({ ...base, args: [{ flag: '-cells', value: '50 40 1' }] })
+        expect([run.precision, run.outputRoot]).toEqual(['single', 'cases/plume_ultrafast'])
+        await until(() => seen.length === 1)
+        expect([seen[0].precision, seen[0].argv]).toEqual(['single', ['cases/plume.jsonc', '-cells', '50', '40', '1']])
+        await runs.wait(run.id, { maxMs: 5_000 })
+        expect(runs.log(run.id, 1, 1).lines[0].text).toBe('run header: ofgpu-ultrafast precision single (f32 build, demo)')
+        const verify = await runs.start({ ...base, binary: 'ofgpu-ultrafast-verify', args: [{ flag: '-fine', value: true }] })
+        expect(verify.outputRoot).toBe('cases/plume_verify')
+        const placed = await runs.start({ ...base, args: [{ flag: '-out', value: 'cases/other' }] })
+        expect(placed.outputRoot).toBe('cases/other')
+        await expect(runs.start({ ...base, binary: 'ofgpu-ultrafast-verify', args: [{ flag: '-with', value: 'C:/x/evil.exe' }] })).rejects.toThrow(/must be one of ofgpu-vof/)
       } finally {
         await runs.shutdown()
       }

@@ -124,6 +124,17 @@ function gradingAxis(v: unknown): AxisGrading | undefined {
   return { expansion: v.expansion, twoSided: v.twoSided === true }
 }
 
+/** The axes whose stated grading `gradingAxis` cannot read: a preview draws them with even cells, and has to say so. */
+export function unreadGrading(json: unknown): string[] {
+  const grading = isObject(json) && isObject(json.mesh) ? json.mesh.grading : null
+  if (!isObject(grading)) return []
+  return ['x', 'y', 'z'].filter((a) => {
+    const v = grading[a]
+    if (v === undefined || v === null) return false
+    return !gradingAxis(v) || Object.keys(v as object).some((k) => k !== 'expansion' && k !== 'twoSided')
+  })
+}
+
 /** The `mesh` block as a CartesianSpec (null when kind != cartesian or malformed). Patch types come from `patches[]` rules (wall/inlet/open/empty/symmetry) matched against boundary names. */
 export function extractCartesianSpec(json: unknown): CartesianSpec | null {
   if (!isObject(json) || !isObject(json.mesh)) return null

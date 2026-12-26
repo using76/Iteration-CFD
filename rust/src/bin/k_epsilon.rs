@@ -76,6 +76,7 @@ use ofgpu::models::{
     RasModel, RealizableKe, RealizableKeCoeffs, RngKe, RngKeCoeffs,
 };
 use ofgpu::solver::SolverPerformance;
+use ofgpu::monitor::{Monitor, Program, View};
 use ofgpu::turbulence::FlowState;
 use ofgpu::{Error, GpuMesh, Label, Result, Scalar};
 
@@ -102,12 +103,14 @@ struct Options {
     /// run has a value. A case with an `output` block and a command line
     /// with `-output` name the same thing twice, and that is an error.
     output_flags: Vec<&'static str>,
+    /// `-monitor FILE` - SPEC-LIT 166.1's three blocks.
+    monitor: Option<PathBuf>,
 }
 
 fn usage() {
     eprintln!(
         "usage: ofgpu-k-epsilon <caseDir> [-iters N] [-fixedIters N] \
-         [-write NAME] [-noWrite] [-check N] [-permissive] [-output LIST]"
+         [-write NAME] [-noWrite] [-check N] [-permissive] [-output LIST] [-monitor FILE]"
     );
 }
 
@@ -127,6 +130,7 @@ fn parse(args: &[String]) -> Result<Options> {
         permissive: false,
         output: vec![OutputFormat::Foam],
         output_flags: Vec::new(),
+        monitor: None,
     };
 
     let mut i = 2;
@@ -138,6 +142,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "-write" => o.write_time = next_arg(args, &mut i)?,
             "-noWrite" => o.do_write = false,
             "-permissive" => o.permissive = true,
+            "-monitor" => o.monitor = Some(PathBuf::from(next_arg(args, &mut i)?)),
             "-output" => {
                 o.output = parse_output_formats(&next_arg(args, &mut i)?)?;
                 o.output_flags.push("-output");
@@ -625,6 +630,13 @@ kappa implied by these coefficients {} (S41.3)",
         model.freeze_nut(&gpu)?;
     }
 
+    // SPEC-LIT 166: probes and forces, after every iteration.
+    let spec = ofgpu::monitor::spec_from(json.as_ref().and_then(|j| j.output.as_ref()), o.monitor.as_deref())?;
+    let out = o.do_write.then(|| common::output_root(&o.case_dir));
+    let program = Program::frozen_flow("ofgpu-k-epsilon", out);
+    let mut monitor =
+        Monitor::new(&gpu, &hm, spec.as_ref(), &program, &View::frozen_flow(&u, vec![("k", model.k()), ("epsilon", model.epsilon()), ("nut", model.nut())], cc.nu, model.nut()), None)?;
+
     // ---- time loop - device only from here to the write -------------------
     println!(
         "\niterating {} times, relax k {} epsilon {}{}",
@@ -650,10 +662,17 @@ kappa implied by these coefficients {} (S41.3)",
             // must come out of the run exactly as they went in, and nu_t must
             // stay at the zero `freeze_nut` put there.
             done = 1;
+            if let Some(m) = monitor.as_mut() {
+                m.step(&gpu, &mesh, 1.0, 1.0, &View::frozen_flow(&u, vec![("k", model.k()), ("epsilon", model.epsilon()), ("nut", model.nut())], cc.nu, model.nut()))?;
+            }
             break;
         }
         let (eps_perf, k_perf) = model.correct(&gpu, &flow)?;
         done = it;
+        if let Some(m) = monitor.as_mut() {
+            let it = f64::from(it);
+            m.step(&gpu, &mesh, it, 1.0, &View::frozen_flow(&u, vec![("k", model.k()), ("epsilon", model.epsilon()), ("nut", model.nut())], cc.nu, model.nut()))?;
+        }
 
         if it % cc.turb.convergence_check_every == 0 || it == 1 {
             let change = model.convergence_measure(&gpu)?;
@@ -692,6 +711,9 @@ kappa implied by these coefficients {} (S41.3)",
 
     gpu.sync()?;
     let wall = t_loop.elapsed().as_secs_f64();
+    if let Some(m) = monitor.as_mut() {
+        m.flush()?;
+    }
 
     // `done` is at least 1 whenever the loop ran; guard anyway, because
     // `-iters 0` is a legal thing for a user to type.
@@ -1510,6 +1532,26 @@ mod k_epsilon_tests {
         let mut zero = cc;
         zero.turb.n_non_orth_correctors = 0;
         assert!(common::refuse_non_orth_correctors_without_another_equation(&zero, "D").is_ok());
+    }
+
+    /// T-B4 (T20-TRB-06a, SPEC-LIT 165.1): this driver forms no G_b, so the
+    /// name that promises it is refused with the three drivers that do.
+    #[test]
+    fn buoyant_k_epsilon_is_refused_by_name() {
+        if ofgpu::Gpu::new(0).is_err() {
+            return;
+        }
+        let case = channel("trb06_name");
+        let p = case.join("constant").join("momentumTransport");
+        let text = std::fs::read_to_string(&p).expect("constant/momentumTransport");
+        assert_eq!(text.matches("kEpsilon;").count(), 1, "{text}");
+        std::fs::write(&p, text.replace("kEpsilon;", "buoyantKEpsilon;")).expect("write");
+        let o = parse(&argv(&[case.to_string_lossy().as_ref(), "-iters", "2", "-noWrite"]))
+            .expect("the command line must parse");
+        let e = run(&o).expect_err("buoyantKEpsilon must be refused").to_string();
+        for w in ["buoyantKEpsilon", "ofgpu-buoyant", "ofgpu-lowmach", "ofgpu-plume"] {
+            assert!(e.contains(w), "{w} is not in: {e}");
+        }
     }
 
     /// T-B2 (D17-U01b, SPEC-LIT 15.5): `kqRWallFunction` written on `nut` sets no nut wall function, so the

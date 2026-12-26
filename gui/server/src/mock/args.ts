@@ -26,7 +26,7 @@ export function usageLine(spec: BinarySpec): string {
   const flags = spec.flags
     .map((f) => {
       if (f.type === 'flag') return `[${f.name}]`
-      const v = f.values ? f.values.join('|') : f.type === 'int' ? 'N' : f.type === 'path' ? 'PATH' : f.type === 'list' ? 'LIST' : 'X'
+      const v = f.count ? 'N '.repeat(f.count).trim() : f.values ? f.values.join('|') : f.type === 'int' ? 'N' : f.type === 'path' ? 'PATH' : f.type === 'list' ? 'LIST' : 'X'
       return `[${f.name} ${v}]`
     })
     .join(' ')
@@ -47,16 +47,18 @@ export function parseMockArgs(binary: string, argv: string[]): MockArgs {
         flags.set(tok, [...(flags.get(tok) ?? []), 'true'])
         continue
       }
-      const v = argv[i + 1]
-      if (v === undefined) throw new UsageError(`${tok} needs a value`, spec)
-      i++
+      const words = argv.slice(i + 1, i + 1 + (f.count ?? 1))
+      if (words.length < (f.count ?? 1)) throw new UsageError(`${tok} needs a value`, spec)
+      i += words.length
+      const v = words.join(' ')
       flags.set(tok, [...(flags.get(tok) ?? []), v])
       continue
     }
     positionals.push(tok)
   }
   spec.positionals.forEach((p, i) => {
-    if (positionals[i] !== undefined || p.optional) return
+    // ofgpu-par's two modes read no case.
+    if (positionals[i] !== undefined || p.optional || flags.has('-solve') || flags.has('-bench')) return
     const isCase = p.name === 'case' || p.name === 'caseDir'
     throw new UsageError(isCase ? 'no case directory given' : `missing <${p.name}>`, spec)
   })

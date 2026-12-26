@@ -31,6 +31,8 @@ import { lineSampleTool } from './sample.js'
 import { shellExec } from './shell.js'
 import { specLookup } from './spec.js'
 import { suggestFollowups } from './suggest.js'
+import { monitorReadTool, monitorSetTool } from './monitor.js'
+import { tankFluidTool, tankRead, tankResultsTool, tankSet, tankStillTool } from './tank.js'
 import { plotResiduals, viewerCommand } from './viewer.js'
 
 export type { ToolContext, ToolDef, ToolResult } from './context.js'
@@ -89,6 +91,13 @@ export const TOOLS: ToolDef[] = [
   cadProposeEdit,
   cadTemplatePropose,
   cadTemplateFreeze,
+  tankRead,
+  tankSet,
+  tankResultsTool,
+  tankStillTool,
+  tankFluidTool,
+  monitorSetTool,
+  monitorReadTool,
 ]
 
 const byName = new Map<string, ToolDef>(TOOLS.map((t) => [t.name, t]))
