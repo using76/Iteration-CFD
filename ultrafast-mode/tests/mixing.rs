@@ -8,7 +8,8 @@
 //! Waves that do not break mix the layer under them (THEORY.md 9.10): M1 a
 //! layer at rest whose diffusivity jumps, M2 a diffusivity that holds against a
 //! liquid that conducts as much better, M3 waves that do not mix, M4 waves that
-//! do, M5 a surface that breaks, M6 the gas keeps the age it had.
+//! do, M5 a surface that breaks, M6 the gas keeps the age it had, M7 waves whose
+//! height at the wall is measured there, in round tanks.
 
 mod common;
 
@@ -18,7 +19,7 @@ use std::path::Path;
 use common::*;
 use ofgpu_ultrafast::abi::Row;
 use ofgpu_ultrafast::case::Case;
-use ofgpu_ultrafast::history::{heat_columns, HeatRow};
+use ofgpu_ultrafast::history::{columns, heat_columns, HeatRow};
 use ofgpu_ultrafast::solver::{Options, Solver};
 
 const WAVES: &str = r#", "mixing": "waves""#;
@@ -239,6 +240,61 @@ fn m6_the_gas_keeps_its_age() {
     });
     g.above("evaporated by the gas's heat, mg", 1e6 * b.evaporated, 0.1);
     g.below("evaporated, Nu 8 against 1", (a.evaporated / b.evaporated - 1.0).abs(), 1e-3);
+    g.judge(&[]);
+}
+
+/// M7. A wave left to itself in round tanks: the Nu the solver uses, from the
+/// liquid's energy and the shape of the tank's first mode (THEORY.md 12.4),
+/// against the law's with the height that the liquid has at the wall.
+#[test]
+fn m7_round_tanks() {
+    let mut g = Gate::new("M7");
+    let f = &FLUIDS[0];
+    let (nu, pr) = (f.mu[0] / f.rho[0], f.mu[0] * f.cp[0] / f.kappa[0]);
+    let high = 0.025;
+    // J1(1.8412 s)/J1(1.8412), s the radius over the wall's
+    let bessel = |s: f64| 1.8412 * s * (1.0 - (1.8412 * s).powi(2) / 8.0 + (1.8412 * s).powi(4) / 192.0 - (1.8412 * s).powi(6) / 9216.0) / 2.0 / 0.581_87;
+    for (what, axis, size, cells, level) in [("upright cylinder", "y", [1.0, 0.75, 1.0], [32, 24, 32], 0.5), ("lying cylinder, along it", "x", [1.0, 0.5, 0.5], [48, 24, 24], 0.25)] {
+        let r = 0.5 * size[2];
+        let h: [f64; 3] = std::array::from_fn(|d| size[d] / cells[d] as f64);
+        let long = size[if axis == "x" { 0 } else { 1 }];
+        let mut t = tank_of(f, size, cells, 1.0, WAVES);
+        t.vof += &format!(r#", "tank": {{ "shape": "cylinder", "axis": "{axis}", "centre": {:?}, "radius": {r}, "length": {long}, "heads": "flat" }}"#, size.map(|v| 0.5 * v));
+        let alpha = below(cells, h, |x, z| {
+            let q = (x - 0.5).hypot(z - r);
+            level + high * if axis == "x" { (PI * x).cos() } else { bessel((q / r).min(1.1)) * (x - 0.5) / q.max(1e-9) }
+        });
+        let mut s = Solver::new(t.case(), Options::default()).unwrap();
+        s.set_fractions(&alpha).unwrap();
+        s.set_superheats([&vec![HOT as f32; alpha.len()], &vec![0.0; alpha.len()]]).unwrap();
+        let first = s.initial_row().unwrap();
+        let v = columns(&s.case, &first)[10];
+        let omega = s.case.still(v).0;
+        let share = s.packed(&s.field(s.g.cap).unwrap());
+        // the column at the wall, in the middle: how high the liquid stands in it
+        let at = |j: usize| cells[0] * (j + cells[1] * (cells[2] / 2));
+        let mut wall: Vec<[f64; 2]> = Vec::new();
+        let (mut used, mut time, mut last) = (0.0, 0.0, first);
+        for i in 0..16 * 24 {
+            s.run_to(f64::from(i + 1) / 24.0 * 2.0 * PI / omega, &mut |r| {
+                if i >= 8 * 24 { used += r.v[65] * r.v[15]; time += r.v[15]; }
+                last = *r;
+                Ok(())
+            }).unwrap();
+            if i >= 8 * 24 {
+                let a = s.packed(&s.liquid().unwrap().iter().map(|v| *v as f32).collect::<Vec<_>>());
+                let open = share[at(cells[1] / 2)];
+                wall.push([(0..cells[1]).map(|j| f64::from(a[at(j)] / open)).sum::<f64>() * h[1], 0.0]);
+            }
+        }
+        let mean = wall.iter().map(|w| w[0]).sum::<f64>() / wall.len() as f64;
+        let b2 = 2.0 * wall.iter().map(|w| (w[0] - mean).powi(2)).sum::<f64>() / wall.len() as f64;
+        let (law, used) = ((omega * b2 / nu / 4.0e3).powf(0.69) * pr.cbrt(), used / time);
+        g.note(&format!("{what}: {:.1} mm at the wall, Nu {used:.2}, the law's {law:.2}; the square at the wall {:.3} of the mean", 1e3 * b2.sqrt(), s.case.at_rest(v).2));
+        g.above(&format!("{what}: the law's Nu"), law, 1.5);
+        g.below(&format!("{what}: Nu against the law's"), (used / law - 1.0).abs(), 0.1);
+        g.below(&format!("{what}: time it broke, s"), heat_columns(&s.case, &last, v).unwrap().broke, 0.0);
+    }
     g.judge(&[]);
 }
 

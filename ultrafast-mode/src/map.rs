@@ -641,7 +641,7 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
         }
     }
     replace(&out.join("map.csv"), &csv(&cli.axes, &rows))?;
-    write(&out.join("map.md"), report(&cli, &case, &rows).as_bytes())?;
+    write(&out.join("map.md"), report(&cli, &typed(args), &case, &rows).as_bytes())?;
     let (done, bad) = (rows.iter().filter(|r| r.figures.is_some()).count(), rows.iter().filter(|r| r.word("trust") == "failed").count());
     println!("{done} of {} rows, {bad} of them failed: {} and {}", rows.len(), out.join("map.csv").display(), out.join("map.md").display());
     if halted {
@@ -946,8 +946,25 @@ fn spread(v: &[f64]) -> (f64, Option<f64>) {
     (mean, (v.len() > 1).then(|| (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt()))
 }
 
+/// The command as it was typed, on one line, but for `-out`: that is where the
+/// report lies. What has a space in it stands in double quotes.
+fn typed(args: &[String]) -> String {
+    let mut line = "ofgpu-ultrafast map".to_string();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "-out" {
+            it.next();
+        } else if a.is_empty() || a.contains(char::is_whitespace) {
+            line += &format!(" \"{a}\"");
+        } else {
+            line += &format!(" {a}");
+        }
+    }
+    line
+}
+
 /// `map.md`.
-fn report(cli: &Cli, case: &Case, rows: &[Row]) -> String {
+fn report(cli: &Cli, command: &str, case: &Case, rows: &[Row]) -> String {
     let l = cli.lang;
     let mut s = String::new();
     let mut put = |line: &str| {
@@ -974,6 +991,7 @@ fn report(cli: &Cli, case: &Case, rows: &[Row]) -> String {
         ]));
     }
     put(&format!("`program`: {}\n", crate::program_name()));
+    put(&format!("`command`: `{command}`\n"));
     put(l.of(["| 바꾼 값 | |\n|---|---|", "| varied | |\n|---|---|"]));
     for a in &cli.axes {
         put(&format!("| `{}` | {} |", a.name, a.values.iter().map(f64::to_string).collect::<Vec<_>>().join(", ")));

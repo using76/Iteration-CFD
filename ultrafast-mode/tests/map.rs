@@ -153,11 +153,15 @@ fn m1_a_map_is_its_runs_byte_for_byte() {
             }
         }
     }
+    // the command stands in the report as it was typed, without the folder
+    let command = format!("`command`: `ofgpu-ultrafast map {} -histories -lang en -over fill={} -over roll.period=1:1.6:0.2 -over roll.amplitude={}`",
+        whole().0.display(), FILL.map(|v| v.to_string()).join(","), AMPLITUDE.map(|v| v.to_string()).join(","));
+    let md = std::fs::read_to_string(out.join("map.md")).unwrap();
+    assert!(md.lines().any(|l| l == command), "{command}\n{md}");
     // near to breaking is a note, not distrust, and the report says so
     let is = |r: &Vec<String>, trust: &str, codes: &str| r[map.at("trust")] == trust && r[map.at("warnings")] == codes;
     let (good, near) = (map.rows.iter().filter(|r| r[map.at("trust")] == "yes").count(), map.rows.iter().filter(|r| is(r, "yes", "nearBreaking")).count());
     assert!(near > 0 && !map.rows.iter().any(|r| is(r, "no", "nearBreaking")));
-    let md = std::fs::read_to_string(out.join("map.md")).unwrap();
     assert!(md.contains(&format!("The figures of {good} can be trusted ({near} of them near to breaking); 0 failed.")), "{md}");
     assert!(md.contains("| yes (near to breaking) |") && !md.contains("no (near to breaking)"), "{md}");
     println!("[M1] 24 rows of a map against 24 runs by hand: the same bytes; {broke} of them broke, {held} were near to it");

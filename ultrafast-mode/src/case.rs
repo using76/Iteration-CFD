@@ -21,7 +21,7 @@ use crate::sea::Site;
 use crate::loads::{Loads, Probe};
 use crate::regex::Regex;
 use crate::saturation::{Fluid, Saturated};
-use crate::tank::{Hole, Plate, Shape, Tank};
+use crate::tank::{Hole, Plate, Rest, Shape, Tank};
 use crate::{fail, Error, Result};
 
 /// A side of the box, in the order x-, x+, y-, y+, z-, z+.
@@ -573,12 +573,19 @@ impl Case {
     /// longest horizontal side, 1/s, and its surface, 1/m of a cell. 0 without
     /// gravity, liquid or gas.
     pub fn still(&self, volume: f64) -> (f64, f64) {
+        let (w, area, _) = self.at_rest(volume);
+        (w, area)
+    }
+
+    /// The same, and how much larger the square of that wave's height is at the
+    /// wall than in the mean over the surface: 2 for the cosine along a box.
+    pub fn at_rest(&self, volume: f64) -> Rest {
         let size: [f64; 3] = std::array::from_fn(|d| self.max[d] - self.min[d]);
         let g = self.gravity.iter().map(|v| v * v).sum::<f64>().sqrt();
         let up = (0..3).fold(0, |m, d| if self.gravity[d].abs() > self.gravity[m].abs() { d } else { m });
         if let Some(t) = &self.tank {
             if g <= 0.0 {
-                return (0.0, 0.0);
+                return (0.0, 0.0, 0.0);
             }
             // Every row of the history asks for the same volume.
             let mut last = t.rest.lock().unwrap_or_else(|e| e.into_inner());
@@ -587,8 +594,8 @@ impl Case {
                     return r;
                 }
             }
-            let (w, area) = t.still(up, volume, g, self.min, self.max, self.two_d());
-            let r = (w, area * g / self.gravity[up].abs() / self.spacing().iter().product::<f64>());
+            let (w, area, crest) = t.still(up, volume, g, self.min, self.max, self.two_d());
+            let r = (w, area * g / self.gravity[up].abs() / self.spacing().iter().product::<f64>(), crest);
             *last = Some((volume, r));
             return r;
         }
@@ -596,12 +603,12 @@ impl Case {
         let (long, whole) = (level.fold(0.0, |m, d| size[d].max(m)), size.iter().product::<f64>());
         let depth = volume / (whole / size[up]);
         if !(g > 0.0 && depth > 0.0 && depth < size[up]) {
-            return (0.0, 0.0);
+            return (0.0, 0.0, 0.0);
         }
         let k = std::f64::consts::PI / long;
         // a level surface across a box that stands aslant
         let area = whole / size[up] * g / self.gravity[up].abs();
-        ((g * k * (k * depth).tanh()).sqrt(), area / self.spacing().iter().product::<f64>())
+        ((g * k * (k * depth).tanh()).sqrt(), area / self.spacing().iter().product::<f64>(), 2.0)
     }
 
     /// Twice the kinetic energy of the liquid, per kg and in the mean of time,
@@ -628,15 +635,16 @@ impl Case {
 
     /// The liquid's kinetic energy per kg, a mean of time, from which on a wave
     /// that does not break mixes the layer under it: there the law of THEORY.md
-    /// 9.10 gives 1. 0 where it is not asked for. m2/s2.
+    /// 9.10 gives 1, the height at the wall from the shape of the tank's first
+    /// wave. 0 where it is not asked for. m2/s2.
     pub fn mixes(&self, volume: f64) -> f64 {
-        let ((w, area), g) = (self.still(volume), self.gravity.iter().map(|v| v * v).sum::<f64>().sqrt());
+        let ((w, area, crest), g) = (self.at_rest(volume), self.gravity.iter().map(|v| v * v).sum::<f64>().sqrt());
         let Some(q) = self.heat.as_ref().filter(|q| q.mixing && w > 0.0) else {
             return 0.0;
         };
         let depth = volume / (area * self.spacing().iter().product::<f64>());
         let (nu, prandtl) = (self.mu[0] / self.rho[0], self.mu[0] * q.cp[0] / q.kappa[0]);
-        CRITICAL * prandtl.powf(-1.0 / (3.0 * STIRRED)) * nu * g / (8.0 * depth * w)
+        CRITICAL * prandtl.powf(-1.0 / (3.0 * STIRRED)) * nu * g / (4.0 * crest * depth * w)
     }
 
     /// Which axis the gravity lies along, if along one, downwards.
