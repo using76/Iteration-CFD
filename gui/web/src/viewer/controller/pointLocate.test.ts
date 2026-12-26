@@ -13,7 +13,7 @@ import { SYNTHETIC_CHANNEL_PATH, buildSyntheticChannel } from '../data/synthetic
 import { SyntheticTransport, type DatasetTransport, type SyntheticDataset } from '../data/transport'
 import { InlineCompute } from '../worker/Compute'
 import { scalarOf } from '../worker/sampling'
-import { useUiStore } from '../../state/uiStore'
+import { useUiStore, withPickedCentre } from '../../state/uiStore'
 import { createUiBridge } from '../../ws/uiBridge'
 import { ViewerController } from './ViewerController'
 
@@ -55,6 +55,12 @@ class LocateTransport implements DatasetTransport {
     return point[0] >= 0
       ? { point, cell: 2, method: 'contains', center: [0.25, 0.5, 0.75] }
       : { point, cell: 5, method: 'nearest-centre', center: [-0.25, 0.5, 0.75] }
+  }
+
+  async centre(_id: string, cell: number): Promise<PointLocateInfo> {
+    if (this.fail) throw new Error(this.fail)
+    const center: [number, number, number] = [cell / 10, 0.5, 0.75]
+    return { point: center, cell, method: 'contains', center }
   }
 }
 
@@ -120,6 +126,20 @@ describe('probe {point} on a polyMesh with no lattice', () => {
     t.fail = 'NO_POINT_LOCATE: refused by the fake'
     expect(await c.locatePoint([0.5, 0, 0])).toEqual({ ok: false, code: 'LOCATE_FAILED', message: 'NO_POINT_LOCATE: refused by the fake' })
     expect(t.calls).toEqual([[0.5, 0, 0], [-0.5, 0, 0], [3, 0, 0], [0.5, 0, 0]])
+  })
+
+  it('a picked cell has the centre the server gives, a lattice or a server without the cells asks nothing (GUI-14)', async () => {
+    const t = new LocateTransport([polyDataset()])
+    const c = headless(t)
+    await c.execute({ type: 'load', path: POLY_PATH, timeIndex: null, field: null })
+    expect(await c.centreOfPicked(3)).toEqual([0.3, 0.5, 0.75])
+    t.fail = 'NO_POINT_LOCATE: refused by the fake'
+    expect(await c.centreOfPicked(3)).toBeNull()
+    const picked = { kind: 'cell', id: 3, center: null, value: 1, field: 'U', patch: null } as const
+    expect(withPickedCentre(picked, picked, [0.3, 0.5, 0.75])).toEqual({ ...picked, center: [0.3, 0.5, 0.75] })
+    // Another cell was picked before the answer came.
+    const later = { ...picked, id: 4 }
+    expect(withPickedCentre(later, picked, [0.3, 0.5, 0.75])).toBe(later)
   })
 
   it('census row: probe with point is green on a polyMesh through the bridge, and ui.state carries the label', async () => {

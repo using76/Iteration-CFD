@@ -60,10 +60,11 @@ export async function jsoncFacts(json: unknown, rel: string, root: string, drive
     const at = await findCasePolyMesh(meshPath, rel, root).catch(() => null)
     box = at?.abs ? await pointsBox(at.abs) : null
   } else if (mesh.kind === 'cartesian') {
-    const sides = Object.values(obj(mesh.boundaries)).filter((n): n is string => typeof n === 'string' && n !== '')
-    const regions = (Array.isArray(mesh.regions) ? mesh.regions : []).map((r) => text(obj(r).name)).filter((n): n is string => n !== null)
+    // As the mesher lays them: side by side, an opening before the side it is cut from (rust/src/blockgen.rs build_patches).
+    const regions = (Array.isArray(mesh.regions) ? mesh.regions : []).map(obj)
+    const names = ['xmin', 'xmax', 'ymin', 'ymax', 'zmin', 'zmax'].flatMap((on) => [...regions.filter((r) => r.on === on).map((r) => text(r.name)), text(obj(mesh.boundaries)[on])]).filter((n): n is string => n !== null && n !== '')
     const pairs = new Set((Array.isArray(mesh.cyclic) ? mesh.cyclic : []).flatMap((c) => [obj(c).a, obj(c).b]))
-    patches = [...new Set([...sides, ...regions])].map((name) => {
+    patches = [...new Set(names)].map((name) => {
       const type = pairs.has(name) ? 'cyclic' : (kindOf(name) ?? 'patch')
       return { name, type, carries: monitorCarries(type) }
     })

@@ -71,6 +71,7 @@ export function fakeRunManager(): FakeRuns {
       return { ...r, status: 'killed' }
     },
     get: (id) => runs.get(id),
+    speeds: () => [],
     list: () => [...runs.values()],
     log(id, fromSeq, max, grep) {
       need(id)

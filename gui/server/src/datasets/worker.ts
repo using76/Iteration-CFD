@@ -8,7 +8,7 @@ import { Worker, isMainThread, parentPort } from 'node:worker_threads'
 import type { CartesianGrid } from '../formats/cartesian.js'
 import { readFoamField, type FoamField } from '../formats/foam.js'
 import type { Bounds, SurfaceGeometry } from '../formats/geometry.js'
-import { buildCellLocator, locatePoint, type CellLocator } from '../formats/pointLocate.js'
+import { buildCellLocator, centreOf, locatePoint, type CellLocator } from '../formats/pointLocate.js'
 import { cutPolyMesh } from '../formats/polycut.js'
 import { buildIsoMesh, isoSurface, type IsoMesh } from '../formats/polyiso.js'
 import { buildStreamMesh, polyStreamlines, type StreamDirection, type StreamEnd, type StreamMesh } from '../formats/polystream.js'
@@ -23,6 +23,7 @@ export type WorkerTask =
   | { op: 'vtuPointData'; path: string; name: string }
   | { op: 'polyCut'; dir: string; origin: [number, number, number]; normal: [number, number, number] }
   | { op: 'locate'; dir: string; point: [number, number, number] }
+  | { op: 'centre'; dir: string; cell: number }
   | { op: 'polyIso'; dir: string; cellValues: Float64Array; values: number[]; closed: boolean }
   | { op: 'polyStream'; dir: string; cellU: Float64Array; seeds: number[]; direction: StreamDirection; maxLength: number | null }
 
@@ -95,6 +96,12 @@ export interface LocateResult {
   center: [number, number, number] | null
 }
 
+/** The centre of one of its cells; null for a cell it does not have. */
+export interface CentreResult {
+  op: 'centre'
+  center: [number, number, number] | null
+}
+
 /** The iso-surfaces of a cell field on the polyMesh in `dir` (SPEC-LIT §148.2). */
 export interface PolyIsoResult {
   op: 'polyIso'
@@ -125,7 +132,7 @@ export interface PolyStreamResult {
   invertedTets: number
 }
 
-export type WorkerResult = FoamFieldResult | PolyMeshResult | VtuGeometryResult | VtuCellDataResult | VtuPointDataResult | PolyCutResult | LocateResult | PolyIsoResult | PolyStreamResult
+export type WorkerResult = FoamFieldResult | PolyMeshResult | VtuGeometryResult | VtuCellDataResult | VtuPointDataResult | PolyCutResult | LocateResult | CentreResult | PolyIsoResult | PolyStreamResult
 
 // The last polyMesh a cut read, per thread: a run of slices on one mesh parses it once.
 // Keyed by the directory and every file's size and mtime, so a re-meshed case is read again.
@@ -229,6 +236,10 @@ export async function runTask(task: WorkerTask): Promise<WorkerResult> {
     case 'locate': {
       const hit = locatePoint(await locatorFor(task.dir), task.point)
       return hit ? { op: 'locate', cell: hit.cell, method: hit.method, center: hit.center } : { op: 'locate', cell: null, method: null, center: null }
+    }
+    case 'centre': {
+      const loc = await locatorFor(task.dir)
+      return { op: 'centre', center: task.cell < loc.nCells ? centreOf(loc, task.cell) : null }
     }
     case 'polyIso': {
       const iso = await isoMeshFor(task.dir)

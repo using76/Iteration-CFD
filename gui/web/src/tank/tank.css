@@ -39,6 +39,7 @@
 .tank-boiloff p { margin: 4px 0 0; }
 .tank-workout { margin: 0 0 6px 12px; font-size: var(--fs-sm); }
 .tank-workout summary { cursor: pointer; color: var(--fg-muted); }
+.tank-hint.run-took { padding: 8px 14px 0; margin: 0; }
 .tank-hint { color: var(--fg-muted); font-size: var(--fs-xs); margin: 4px 0; overflow-wrap: anywhere; }
 .tank-bad { color: var(--danger); font-size: var(--fs-sm); margin: 4px 0; overflow-wrap: anywhere; }
 .tank-item { position: relative; border: 1px solid var(--border); border-radius: var(--radius-md); padding: 8px 10px; margin: 6px 0; background: var(--bg-panel-alt); }

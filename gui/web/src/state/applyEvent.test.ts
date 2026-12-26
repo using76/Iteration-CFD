@@ -232,6 +232,15 @@ describe('runs', () => {
     expect(r.effects).toEqual([{ type: 'run.subscribe', runId: 'r_1' }])
   })
 
+  it('a last step is told by the page\'s own clock, whatever the server\'s says (C520)', () => {
+    const at = (done: number) => ({ ...FRAMES['run.updated'], run: { ...(FRAMES['run.updated'] as { run: object }).run, pace: { at: 1, done, unit: 's', quick: null, slow: null, gap: 0 } } }) as ServerMsg
+    const id = (FRAMES['run.updated'] as { run: { id: string } }).run.id
+    const first = applyEvents(initialSessionData(), [at(5)], NOW).state
+    expect(first.runs[id].pace!.at).toBe(NOW)
+    // An update without a new step is no step.
+    expect(applyEvents(first, [at(5)], NOW + 9000).state.runs[id].pace!.at).toBe(NOW)
+    expect(applyEvents(first, [at(6)], NOW + 9000).state.runs[id].pace!.at).toBe(NOW + 9000)
+  })
   it('run.updated / run.exit replace the run; exit writes an output note', () => {
     const s = applyEvents(initialSessionData(), [FRAMES['run.started'], FRAMES['run.updated']], NOW).state
     expect(s.runs.r_1.iter).toBe(200)

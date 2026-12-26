@@ -11,6 +11,7 @@ import { REPO_ROOT } from '../runs/test-helpers.js'
 import { setSchemaValidator, validateCaseText } from './case.js'
 import type { ToolContext } from './context.js'
 import { runTool } from './index.js'
+import { jsoncFacts } from './monitorFacts.js'
 import { STATIC_SYSTEM } from '../prompts/system.js'
 
 const PROGRAMS = ['ofgpu-lowmach', 'ofgpu-buoyant', 'ofgpu-vof', 'ofgpu-compressible', 'ofgpu-k-epsilon', 'ofgpu-k-omega', 'ofgpu-sa']
@@ -120,6 +121,9 @@ describe('GUI-13 2: set without JSON', () => {
     expect(q.facts.programs[0].fields).toEqual(['U', 'alpha.water', 'p_rgh', 'rho'])
     expect(q.facts.patches!.filter((x) => x.carries).map((x) => x.name).sort()).toEqual(['atmosphere', 'leftWall', 'lowerWall', 'rightWall'])
     expect(q.facts.box).toEqual({ min: [0, 0, 0], max: [1, 0.8, 0.02] })
+    // In the mesher's order, an opening before its side (GUI-14): the program lists them so.
+    const plume = await jsoncFacts(parseJsonc(await caseText('plume')).json, 'cases/plume.jsonc', ws.root, ['ofgpu-lowmach'])
+    expect(plume.patches!.map((x) => x.name)).toEqual(['wallXMin', 'outlet', 'wallYMin', 'wallYMax', 'inlet', 'floor', 'ceiling'])
     expect(q.spec).toEqual(NO_MONITOR)
     // Saved unchanged: not a byte.
     data(await saveMonitor({ path: q.path, spec: q.spec, baseHash: q.hash }, ctx))

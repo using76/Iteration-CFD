@@ -356,12 +356,25 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
     return source === 'polymesh' && entry.root.polyMeshDirAbs !== null
   }
 
-  async function locate(id: string, point: [number, number, number]): Promise<PointLocateInfo> {
+  /** The directory of a dataset's cells, refused where the server has none. */
+  async function cellsOf(id: string): Promise<string> {
     const entry = entries.get(id)
     if (!entry) throw new Error(`unknown dataset ${id}`)
     const manifest = await entry.ready
     const dir = entry.root.polyMeshDirAbs
     if (!manifest.pointLocate || !dir) throw new Error(`NO_POINT_LOCATE: ${manifest.name} is not a polyMesh read from its files (${manifest.source}); the server has no cells to locate a point in`)
+    return dir
+  }
+
+  async function centre(id: string, cell: number): Promise<PointLocateInfo> {
+    const dir = await cellsOf(id)
+    const r = Number.isInteger(cell) && cell >= 0 ? await pool.run({ op: 'centre', dir, cell }) : null
+    if (!r?.center) throw new Error(`INVALID: the mesh has no cell ${cell}`)
+    return { point: r.center, cell, method: 'contains', center: r.center }
+  }
+
+  async function locate(id: string, point: [number, number, number]): Promise<PointLocateInfo> {
+    const dir = await cellsOf(id)
     if (!point.every(Number.isFinite)) throw new Error('INVALID: the point needs three finite coordinates')
     const p: [number, number, number] = [point[0], point[1], point[2]]
     const r = await pool.run({ op: 'locate', dir, point: p })
@@ -735,6 +748,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
     iso,
     streamlines,
     locate,
+    centre,
     whenReady,
     onProgress(handler) {
       handlers.add(handler)

@@ -21,6 +21,7 @@ import { TANK_BREAKING, TANK_BUSY, TANK_FAST_SPEED, TANK_SPEED, tankFastTime, ta
 import { BULK_SUPERHEAT, tankBoilingBar, tankTooWarm } from './tankBoiling'
 import { isPointName, TANK_MAX_POINTS, tankMayShut, tankPointNear, tankPointOn, tankPointPlace, tankShutPlates } from './tankLoads'
 import { TANK_SEA_PEAKS, tankSeaFrom } from './tankSea'
+import { speedsLike, type RunSpeed } from './runSpeeds'
 import { isWallFastOnly, isWallHistory, tankWallLimits } from './tankWalls'
 
 type Vec3 = [number, number, number]
@@ -621,6 +622,8 @@ export interface TankCostRange {
   quiet: number
   busy: number
   now: number
+  /** From finished runs of this computer, at the load the card had then: `quiet` and `busy` are the quickest and the slowest of them, `now` the newest. */
+  measured?: true
 }
 
 /**
@@ -628,8 +631,10 @@ export interface TankCostRange {
  * sqrt(g x level), and the steps are held as each program holds them (Courant number 2 and a fortieth of the shortest
  * period; 0.4 and the longest step the case allows). Boiling made a step 31 % longer in the one tank measured
  * (THEORY.md 17.6: hydrogen, 393 thousand cells, walls 2.8 K above boiling); near boiling it costs nothing that shows.
+ * With `speeds` a program that ran such a tank here before is told from that (GUI-14): its own time a step, brought to these
+ * cells as the table's step goes with the cells.
  */
-export function tankCost(f: TankForm, load = 0): TankCost {
+export function tankCost(f: TankForm, load = 0, speeds: readonly RunSpeed[] = []): TankCost {
   const cells = f.cells[0] * f.cells[1] * f.cells[2]
   const h = Math.min(...tankCellSize(f).filter((_, i) => !(f.flat && i === 0)))
   const u = 0.5 * Math.sqrt(G * Math.max(f.level ?? tankExtent(f)[2] / 2, 1e-3))
@@ -640,7 +645,19 @@ export function tankCost(f: TankForm, load = 0): TankCost {
   const fast = (share: number) => tankFastTime(cells, stepped, f.shape !== 'box' || f.baffles.length > 0, share)
   const accurate = (share: number) => TANK_SPEED.round + slowSteps * tankStepTime(cells, f.evaporation !== null, f.pressureSolver?.preconditioner ?? 'DIC', share)
   const slowSteps = f.endTime / Math.min((0.4 * h) / u, f.accurateStep ?? Infinity)
-  return { cells, fast: { quiet: fast(0), busy: fast(1), now: fast(load) }, accurate: { quiet: accurate(0), busy: accurate(TANK_BUSY), now: accurate(load) } }
+  const heat = f.evaporation !== null
+  const round = f.shape !== 'box' || f.baffles.length > 0
+  const own = (program: string, steps: number, as: (s: RunSpeed) => number): TankCostRange | null => {
+    const all = speedsLike(speeds, program, { round, heat }, cells).map((s) => s.rest + steps * s.step * as(s))
+    return all.length ? { quiet: Math.min(...all), busy: Math.max(...all), now: all[0], measured: true } : null
+  }
+  const [a, b] = TANK_FAST_SPEED[round ? 'round' : 'box']
+  const pressure = f.pressureSolver?.preconditioner ?? 'DIC'
+  return {
+    cells,
+    fast: own('ofgpu-ultrafast', stepped, (s) => (a + b * cells) / (a + b * s.cells)) ?? { quiet: fast(0), busy: fast(1), now: fast(load) },
+    accurate: own('ofgpu-vof', slowSteps, (s) => tankStepTime(cells, heat, pressure) / tankStepTime(s.cells, heat, s.tank!.pressure)) ?? { quiet: accurate(0), busy: accurate(TANK_BUSY), now: accurate(load) },
+  }
 }
 
 /** Seconds in the unit a person would take: "28초", "12분". */
@@ -1228,7 +1245,7 @@ const MOVE_WORDS: Record<TankMove, [string, string]> = { surge: ['앞뒤 이동'
 const short = (v: number, n = 3): string => String(Number(v.toPrecision(n)))
 
 /** Errors stop a save; warnings and the rest are shown beside the form. */
-export function tankNotes(f: TankForm): TankNote[] {
+export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = []): TankNote[] {
   const out: TankNote[] = []
   const add = (level: TankNoteLevel, code: string, ko: string, en: string) => out.push({ level, code, ko, en })
   const ext = tankExtent(f)
@@ -1315,7 +1332,7 @@ export function tankNotes(f: TankForm): TankNote[] {
   if (f.motion?.table) add('info', 'table', '표로 준 움직임은 고유 주기와 견주지 않습니다.', "A motion from a table is not compared with the liquid's own period.")
   const offer = tankPressureOffer(f)
   if (offer === 'cartesianMG' && !tankNeedsFast(f)) {
-    const [now, then] = [tankCost(f).accurate, tankCost(withTankPreconditioner(f, offer)).accurate]
+    const [now, then] = [tankCost(f, 0, speeds).accurate, tankCost(withTankPreconditioner(f, offer), 0, speeds).accurate]
     const [ko, en] = (['ko', 'en'] as const).map((l) => [now, then].map((c) => tankTimeRange(c, l)))
     add('info', 'pressureFaster', `이 탱크는 칸막이 없는 상자라 압력을 더 빨리 푸는 방법(cartesianMG)을 쓸 수 있습니다. "정확하게"의 예상 시간: ${ko[0]} → ${ko[1]}. 답은 파일에 적힌 허용 오차 안에서 같고, 파일에서 한 단어만 바뀝니다.`, `This tank is a box without plates, so its pressure can be solved in a faster way (cartesianMG). The time told for "Accurate" goes from ${en[0]} to ${en[1]}, and the answer is the same to the tolerance in the file. One word of the file changes.`)
   }
@@ -1373,17 +1390,18 @@ export function tankAccurateBar(f: TankForm): 'closed' | 'buoyancy' | 'walls' | 
 }
 
 /** The form in a few lines for the agent: sizes, amounts and periods, computed. */
-export function tankSummary(f: TankForm): Record<string, unknown> {
+export function tankSummary(f: TankForm, speeds: readonly RunSpeed[] = []): Record<string, unknown> {
   const whole = tankVolume(f, tankExtent(f)[2])
   const filled = f.level === null ? null : tankVolume(f, f.level)
   const own = tankPeriods(f)
-  const cost = tankCost(f)
+  const cost = tankCost(f, 0, speeds)
+  const told = (c: TankCostRange) => (c.measured ? { quickest: Number(c.quiet.toPrecision(2)), slowest: Number(c.busy.toPrecision(2)), from: 'earlier runs of this program on this kind of tank, measured on this computer' } : { onAQuietCard: Number(c.quiet.toPrecision(2)), onABusyCard: Number(c.busy.toPrecision(2)) })
   return {
     extentAlongAcrossUp_m: tankExtent(f), tankVolume_m3: Number(whole.toPrecision(5)), liquidVolume_m3: filled === null ? null : Number(filled.toPrecision(5)),
     fillPercentOfVolume: filled === null ? null : Number(((100 * filled) / whole).toPrecision(4)), liquidMass_kg: filled === null ? null : Number((filled * f.liquid.rho).toPrecision(5)),
     cells: cost.cells, cellSize_m: tankCellSize(f).map((v) => Number(v.toPrecision(4))),
     ownPeriod_s: { along: own.along && Number(own.along.toPrecision(4)), across: own.across && Number(own.across.toPrecision(4)) },
-    estimatedWallTime_s: { fast: { onAQuietCard: Number(cost.fast.quiet.toPrecision(2)), onABusyCard: Number(cost.fast.busy.toPrecision(2)), ifTheSurfaceBreaks: `up to ${TANK_BREAKING} times as long; it cannot be known before the run` }, accurate: tankNeedsFast(f) ? null : { onAQuietCard: Number(cost.accurate.quiet.toPrecision(2)), onABusyCard: Number(cost.accurate.busy.toPrecision(2)) }, pressureSolver: f.pressureSolver?.preconditioner ?? null, note: 'rough estimates, from speeds measured on an RTX 5070 Ti; accurate: the two ends of a range, say both' },
+    estimatedWallTime_s: { fast: { ...told(cost.fast), ifTheSurfaceBreaks: `up to ${TANK_BREAKING} times as long; it cannot be known before the run` }, accurate: tankNeedsFast(f) ? null : told(cost.accurate), pressureSolver: f.pressureSolver?.preconditioner ?? null, note: 'rough estimates; where they are not said to be of this computer, from speeds measured on an RTX 5070 Ti; accurate: the two ends of a range, say both' },
     fluid: tankFluidOf(f) ?? 'custom', ...(f.fluid && tankFluidOf(f) === f.fluid.name ? { pressure_bar: barOf(f.fluid.pressure), boilingT_K: f.fluid.TSat, fluidByNameInCase: f.fluid.named, numbersNotOfTheTable: tankOwnNumbers(f) } : {}),
     gasPressure: f.closed ? { closed: true, start_bar: tankGasStart(f) && barOf(tankGasStart(f)!), vent_bar: f.closed.vent && barOf(f.closed.vent) } : 'held', buoyancy: f.buoyancy, wallBoiling: f.evaporation?.boiling ? { computed: true, liquidMayBeAboveBoiling_K: f.evaporation.bulkSuperheat ?? BULK_SUPERHEAT } : { computed: false, cannotBecause: tankBoilingBar(f) }, onlyFastSolver: tankAccurateBar(f), ...(f.motion?.sea ? { sea: { lengthInPeakPeriods: Number((f.endTime / f.motion.sea.Tp).toPrecision(3)), wavesCome: tankSeaFrom(f.motion.sea.heading, 'en'), accurateAlone: 'no: only ofgpu-ultrafast-verify hands ofgpu-vof this motion, as a table' } } : {}),
     loads: f.loads ? { computed: true, momentsAbout_m: f.loads.about ?? f.motion?.pivot ?? [0, 0, tidy(tankExtent(f)[2] / 2)] } : { computed: false }, pressurePoints: f.points,

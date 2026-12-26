@@ -203,6 +203,14 @@ export class ViewerController {
     return { ok: true, hit: { cell, value: this.valueAt(cell), field: this.field?.name ?? null, center: this.centerFor(cell, null) } }
   }
 
+  /** The centre of a picked cell that the viewer itself does not know: the server's, where it has the cells (GUI-14); else null. */
+  async centreOfPicked(cell: number): Promise<[number, number, number] | null> {
+    const ds = this.dataset
+    if (!ds) return null
+    const centre = await this.loader.centre(ds.manifest, cell).catch(() => null)
+    return this.dataset === ds ? centre : null
+  }
+
   /** Cell containing a world point (structured grids only) and the coloured field's value there. */
   probePoint(point: [number, number, number]): ProbeOutcome {
     if (!this.dataset) return { ok: false, code: 'NO_DATASET', message: 'no result is loaded in the viewer' }

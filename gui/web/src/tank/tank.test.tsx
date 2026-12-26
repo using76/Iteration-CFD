@@ -10,7 +10,7 @@ import { TankFormView, wallTime, type TankFluids } from './TankFormView'
 import { range, strokes, tickLabels, ticks } from './TankPlot'
 import { evaporation, plotLines, TankResultsView, TankVerifyView } from './TankResultsView'
 import { keepsTank, tankViewCommands } from './tankView'
-import { tankProgress, tankRunArgs } from './tankRun'
+import { tankRunArgs } from './tankRun'
 
 const ko = ((k: UiKey, p?: Record<string, string | number>) => tx('ko', k, p)) as Translate
 const en = ((k: UiKey, p?: Record<string, string | number>) => tx('en', k, p)) as Translate
@@ -218,10 +218,7 @@ describe('the buttons', () => {
     expect(tankRunArgs('verify', { ...f, buoyancy: true }, 30, 'ko')[0]).toEqual({ flag: '-fine', value: true })
     expect(tankRunArgs('verify', withTankShape(f, { shape: 'sphere' }), 30, 'en')).toEqual([{ flag: '-fine', value: true }, { flag: '-lang', value: 'en' }])
   })
-  it('time left from the share done; the check from its own line', () => {
-    expect(tankProgress({ time: 3, endTime: 12 }, 10, null)).toEqual({ share: 0.25, left: 30 })
-    expect(tankProgress({ time: null, endTime: 12 }, 10, null)).toEqual({ share: null, left: null })
-    expect(tankProgress({ time: 12, endTime: 12 }, 50, '  accurate run:  50.0 %  t 0.4 of 3 s').left).toBeCloseTo(50, 9)
+  it('times in a unit a person would take', () => {
     expect([wallTime(12.4, 'ko'), wallTime(200, 'ko'), wallTime(7200, 'en'), wallTime(0.3, 'en')]).toEqual(['12초', '3.3분', '2 h', '<1 s'])
   })
 })

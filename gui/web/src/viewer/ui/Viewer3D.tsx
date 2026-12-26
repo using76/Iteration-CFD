@@ -6,7 +6,7 @@ import { fieldTitle, type ViewerController } from '../controller/ViewerControlle
 import type { LayerEntry, ViewerTool } from '../controller/model'
 import { runOfDataset } from '../datasetRun'
 import { assertLittleEndian } from '../data/DatasetLoader'
-import { selectionOfProbe, useUiStore } from '../../state/uiStore'
+import { selectionOfProbe, useUiStore, withPickedCentre } from '../../state/uiStore'
 import { ThreeSceneView } from '../engine/ThreeSceneView'
 import { DomainCard } from './DomainCard'
 import { LayerPanel, type ClipUi } from './LayerPanel'
@@ -149,6 +149,8 @@ export function Viewer3D({ runs, locale, view: viewId = 'A' }: Viewer3DProps) {
     const outcome = controller.probePixel(e.clientX, e.clientY)
     const selection = selectionOfProbe(outcome)
     if (selection) setSelection(selection)
+    // On a mesh without a lattice the server knows where the cell is.
+    if (selection?.kind === 'cell' && selection.center === null) void controller.centreOfPicked(selection.id).then((at) => at && setSelection(withPickedCentre(useUiStore.getState().selection, selection, at)))
     const hit = outcome.ok ? outcome.hit : null
     const rect = hostRef.current?.getBoundingClientRect()
     if (!hit || !rect) {

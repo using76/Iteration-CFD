@@ -84,6 +84,11 @@ export function selectionOfProbe(o: ProbeOutcome): UiSelection | null {
   return o.code === 'MISS' ? { kind: 'none' } : null
 }
 
+/** The centre of a picked cell, once the server has said it: of that same pick, not of one made since. */
+export function withPickedCentre(now: UiSelection | null, picked: UiSelection, center: [number, number, number] | null): UiSelection | null {
+  return center && now === picked && picked.kind === 'cell' ? { ...picked, center } : now
+}
+
 /** The Boundary editor on screen (STU-07b). */
 export interface BoundaryEditorState {
   path: string

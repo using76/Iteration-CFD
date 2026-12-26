@@ -112,6 +112,20 @@ describe('the dataset service locates a point in a polyMesh', () => {
     expect((await service.locate(latticeId, [1.5, 0, 0])).cell).toBeNull()
   })
 
+  test('the centre of a cell that is known is the one a point in it is given (GUI-14)', async () => {
+    const r = rng(14)
+    for (const id of [latticeId, warpedId]) {
+      let seen = 0
+      while (seen < 40) {
+        const got = await service.locate(id, [2 * r() - 1, 2 * r() - 1, 2 * r() - 1])
+        if (got.cell === null) continue
+        seen++
+        expect(await service.centre(id, got.cell)).toEqual({ point: got.center, cell: got.cell, method: 'contains', center: got.center })
+      }
+      for (const cell of [-1, 1.5, 1e9]) await expect(service.centre(id, cell)).rejects.toThrow(/INVALID/)
+    }
+  })
+
   test('warped: a point is in the cell whose surface surrounds it, and only one in no cell gets the nearest centre', async () => {
     const box = cellBoxes(warpedMesh)
     const { points, faceOffsets, faceIndices } = warpedMesh

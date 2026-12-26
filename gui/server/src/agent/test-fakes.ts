@@ -254,6 +254,7 @@ export function fakeRuns(opts: { finishAfterMs?: number | null; endStatus?: RunI
       const r = runs.get(id)
       return r ? { ...r, written: [...r.written] } : undefined
     },
+    speeds: () => [],
     list: () => [...runs.values()].map((r) => ({ ...r })),
     log(id, fromSeq, max, grep) {
       need(id)

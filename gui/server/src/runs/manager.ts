@@ -5,9 +5,10 @@
 // the review findings this directory carried are fixed as it is written rather
 // than after: S1's missing stream error listeners (store.ts) and S2's phantom
 // running run when launch throws (launch() below).
+import fsp from 'node:fs/promises'
 import path from 'node:path'
 import readline from 'node:readline'
-import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, tankBoilingKeys, tankGasOf, tankLoadKeys, tankSeaKeys, tankWallKeys, TANK_MAP_BINARY, jsonCaseOutputDir, LogLineParser, OFGPU_VOF_READS_FLUID, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunStatus } from '@cfd/shared'
+import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, tankBoilingKeys, tankGasOf, tankLoadKeys, tankSeaKeys, tankWallKeys, TANK_MAP_BINARY, jsonCaseOutputDir, LogLineParser, runClock, runSpeedOf, tankKindOf, tankMapProgress, OFGPU_VOF_READS_FLUID, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunSpeedTank, type RunStatus } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
 import { createGpuMonitor, type GpuMonitor } from '../gpu/index.js'
 import { silentLogger, type Logger } from '../log.js'
@@ -17,6 +18,7 @@ import { monitorRunFault } from '../tools/monitor.js'
 import { resolveInWorkspace } from '../workspace/paths.js'
 import { availableBinaries as detectBinaries, buildArgv, dispatch, killTree, readsNoCase, runHeaderLine, type DispatchOptions, type SpawnedRun } from './dispatch.js'
 import { collectRunProvenance } from './provenance.js'
+import { createRunSpeeds } from './speeds.js'
 import { loadPastRuns, nullRunFiles, openRun, readPastLog, readPastSeries, type RunFiles } from './store.js'
 import { isTerminal, RunRequestError, type LogWindow, type RunEvent, type RunManagerHandle, type StartRunOptions, type WaitOptions } from './types.js'
 
@@ -41,9 +43,20 @@ interface LiveRun {
   waiters: Set<() => void>
   exited: (() => void) | null
   usesGpu: boolean
+  /** The clock beside its step lines, and the first and last of them. */
+  clock: ReturnType<typeof runClock>
+  steps: { from: { at: number; iter: number } | null; to: { at: number; iter: number } | null }
+  /** Its first lines, which the ring drops: they name the mesh. */
+  head: string[]
+  tank: RunSpeedTank | null
   /** The program gets a copy of the case without the keys of ofgpu-ultrafast that ask for output alone. */
   copies: boolean
 }
+
+const untimed = (deltaT: number | null = null, each: number | null = null): Pick<LiveRun, 'clock' | 'steps' | 'head' | 'tank'> => ({ clock: runClock(deltaT, each), steps: { from: null, to: null }, head: [], tank: null })
+const HEAD_LINES = 80
+/** The check (ofgpu-ultrafast-verify) tells its long half in a line of its own; its first half is over in seconds. */
+const RE_ACCURATE = /^\s*accurate run:\s*[\d.]+ %\s+t ([\d.eE+-]+) of /
 
 export interface RunManagerDeps {
   config: ServerConfig
@@ -76,6 +89,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
   const spawnRun = deps.dispatch ?? dispatch
 
   const runs = new Map<string, LiveRun>()
+  const speeds = await createRunSpeeds(path.join(config.runsDir, 'speeds.json'))
   const handlers = new Set<(ev: RunEvent) => void>()
   const queue: string[] = []
   let gpuBusy = false
@@ -124,6 +138,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
       waiters: new Set(),
       exited: null,
       usesGpu: false,
+      ...untimed(),
       copies: false,
     })
     const n = Number(/^r_(\d+)$/.exec(info.id)?.[1] ?? 0)
@@ -283,9 +298,42 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     emit({ type: 'log', runId: r.info.id, lines })
   }
 
+  /** The clock of a step line. A map tells its own progress, and the check its long half's. */
+  function timed(r: LiveRun, rec: ResidualRecord): void {
+    if ([TANK_MAP_BINARY, 'ofgpu-ultrafast-verify'].includes(r.info.binary)) return
+    const at = Date.now()
+    r.clock.step(r.info, rec, at)
+    r.steps.from ??= { at, iter: rec.iter }
+    r.steps.to = { at, iter: rec.iter }
+  }
+
+  /** What a finished run says of its speed, for the time told before the next (GUI-14). */
+  function keepSpeed(r: LiveRun): void {
+    const { binary, status, mode, beganAt, endedAt } = r.info
+    if (status !== 'done' || mode !== 'real' || !r.usesGpu || !beganAt || !endedAt || binary === 'ofgpu-ultrafast-verify' || (binary === TANK_MAP_BINARY && r.args.some((a) => a.flag === '-with' || a.flag === '-fine'))) return
+    const { from, to } = r.steps
+    const speed = runSpeedOf({
+      program: binary, card: gpuMonitor.state().name, took: (Date.parse(endedAt) - Date.parse(beganAt)) / 1000, tank: r.tank,
+      lines: [...r.head, ...r.lines.slice(-HEAD_LINES).map((l) => l.text)], seen: from && to && to.iter > from.iter ? { steps: to.iter - from.iter, seconds: (to.at - from.at) / 1000 } : null,
+    })
+    if (speed) void speeds.add(speed)
+  }
+
   function onLine(r: LiveRun, text: string, stream: 'stdout' | 'stderr'): void {
     appendLines(r, [{ text, stream }])
+    if (r.head.length < HEAD_LINES) r.head.push(text)
     let changed = false
+    const half = r.info.binary === 'ofgpu-ultrafast-verify' ? RE_ACCURATE.exec(text) : null
+    if (half) {
+      r.clock.take(r.info, Number(half[1]), 's', Date.now())
+      changed = true
+    }
+    const rows = r.info.binary === TANK_MAP_BINARY ? tankMapProgress([text]) : null
+    if (rows) {
+      Object.assign(r.info, { iter: rows.done, targetIter: rows.total, fixedSteps: true })
+      r.clock.take(r.info, rows.done, 'steps', Date.now())
+      changed = true
+    }
     for (const ev of r.parser.feed(text)) {
       switch (ev.kind) {
         case 'residual': {
@@ -295,6 +343,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
           if (rec.iter !== null && rec.iter > r.info.iter) r.info.iter = rec.iter
           if (rec.time !== null) r.info.time = rec.time
           r.info.lastResidual = rec.fields
+          timed(r, rec)
           changed = true
           emit({ type: 'residual', runId: r.info.id, rec })
           break
@@ -303,6 +352,12 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
           const rec: MetricRecord = { seq: r.metrics.length + 1, iter: ev.rec.iter, time: ev.rec.time, metrics: ev.rec.metrics, raw: ev.raw }
           r.metrics.push(rec)
           r.files.appendMetric(rec)
+          // It prints no residuals: its fans are its step lines.
+          if (r.info.binary === 'ofgpu-datacentre') {
+            r.clock.step(r.info, rec, Date.now())
+            r.info.iter = r.info.pace?.done ?? r.info.iter
+            changed = true
+          }
           emit({ type: 'metric', runId: r.info.id, rec })
           break
         }
@@ -338,8 +393,11 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
           changed = true
           break
         case 'iterating':
-          if (r.info.targetIter === null) r.info.targetIter = ev.total
+          r.clock.said(r.info, ev)
           changed = true
+          break
+        case 'startsAt':
+          r.clock.said(r.info, ev)
           break
         case 'banner':
           r.info.device = ev.device
@@ -373,9 +431,13 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
   }
 
   /** The physical time a transient case ends at, for the progress of its run: the option's, else the case's; null when neither says. */
-  async function endTimeOf(casePath: string | null, args: StartRunOptions['args']): Promise<number | null> {
+  async function endTimeOf(binary: string, casePath: string | null, args: StartRunOptions['args']): Promise<number | null> {
     const stated = args.find((a) => a.flag === '-endTime' || a.flag === '-until')?.value
     if (stated !== undefined) return Number(stated) || null
+    if (binary === 'ofgpu-vof' && casePath && !isJsonCase(casePath)) {
+      const text = await fsp.readFile(path.resolve(config.workspaceRoot, casePath, 'system', 'controlDict'), 'utf8').catch(() => '')
+      return Number(/(?:^|[;{}\n])\s*endTime\s+([^\s;]+)\s*;/.exec(text.replace(/\/\*[\s\S]*?\*\/|\/\/.*/g, ''))?.[1]) || null
+    }
     if (!casePath || !isJsonCase(casePath)) return null
     try {
       const json = (await readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath)).json as { run?: { endTime?: unknown }; vof?: unknown } | null
@@ -384,6 +446,20 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     } catch {
       return null
     }
+  }
+
+  /** The iterations of a data-centre case and how often it is solved: once, and once for each supply temperature (rust/src/bin/datacentre.rs). */
+  async function roomsOf(casePath: string | null): Promise<{ each: number; times: number } | null> {
+    if (!casePath) return null
+    const json = await readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath).then((c) => c.json as { run?: { iterations?: unknown }; metrics?: { supplyTemperatureSweep?: unknown } } | null, () => null)
+    const each = Number(json?.run?.iterations)
+    const [from, to, by] = Array.isArray(json?.metrics?.supplyTemperatureSweep) ? json.metrics.supplyTemperatureSweep.map(Number) : []
+    return each > 0 ? { each, times: 1 + (by ? Math.floor((to - from) / by + 1e-6) + 1 : 0) } : null
+  }
+
+  async function tankOf(casePath: string | null): Promise<RunSpeedTank | null> {
+    if (!casePath || !isJsonCase(casePath)) return null
+    return readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath).then((c) => tankKindOf(c.json), () => null)
   }
 
   /** Drivers print paths relative to their own cwd, which is the workspace root. */
@@ -404,6 +480,8 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     r.info.error = end.error ?? r.info.error
     r.info.endedAt = new Date().toISOString()
     r.info.pid = null
+    delete r.info.pace
+    keepSpeed(r)
     if (r.usesGpu && gpuBusy) {
       gpuBusy = false
       gpuMonitor.setActive(false)
@@ -440,7 +518,8 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
         isMeshRun: spec.kind === 'mesh',
         gpuName: gpuMonitor.state().name,
       })
-      const endTime = await endTimeOf(casePath, args)
+      const [endTime, tank] = [await endTimeOf(spec.name, casePath, args), await tankOf(casePath)]
+      const rooms = spec.name === 'ofgpu-datacentre' ? await roomsOf(casePath) : null
       const info: RunInfo = {
         id,
         binary: spec.name,
@@ -455,7 +534,8 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
         exitCode: null,
         signal: null,
         iter: 0,
-        targetIter: iters && typeof iters.value !== 'boolean' && iters.value !== null ? Number(iters.value) : null,
+        targetIter: iters && typeof iters.value !== 'boolean' && iters.value !== null ? Number(iters.value) : (rooms && rooms.each * rooms.times),
+        ...(rooms ? { fixedSteps: true } : {}),
         time: null,
         endTime,
         lastResidual: null,
@@ -487,6 +567,8 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
         waiters: new Set(),
         exited: null,
         usesGpu: spec.gpu,
+        ...untimed(Number(args.find((a) => a.flag === '-deltaT')?.value) || null, rooms?.each ?? null),
+        tank,
         copies,
       }
       runs.set(id, r)
@@ -527,6 +609,8 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
       const r = runs.get(id)
       return r ? snapshot(r) : undefined
     },
+
+    speeds: () => speeds.of(gpuMonitor.state().name),
 
     list: () => [...runs.values()].map(snapshot).sort((a, b) => (a.startedAt < b.startedAt ? 1 : -1)),
 

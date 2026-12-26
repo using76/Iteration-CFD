@@ -113,6 +113,12 @@ describe('common lines', () => {
     expect(classifyLine('ofgpu-vof: -endTime must be positive', 'vof')[0]).toEqual({ kind: 'error', message: '-endTime must be positive' })
     expect(classifyLine('benchmark aborted: out of memory', 'none')[0]).toEqual({ kind: 'error', message: 'out of memory' })
     expect(classifyLine('iterating 4000 times, relax k 0.7 epsilon 0.7', 'kEpsilon')[0]).toEqual({ kind: 'iterating', total: 4000 })
+    // GUI-14: the limit of a run as ofgpu-buoyant, -lowmach and -compressible say it.
+    for (const [line, total] of [
+      ['steady: up to 700 outer iterations of 1 x [2 x SIMPLE + k-epsilon + T], stopping when every residual is below 1e-06', 700],
+      ['output final state: duct/1000  (steady: the label is the iteration count 0 + 1000 (SPEC-LIT §44.9); 0/ is not written)', 1000],
+      ['run: transient PIMPLE, 176 steps, ddt Euler (1st order implicit), deltaT 3.5935e-06', 176],
+    ] as const) expect(classifyLine(line, 'kEpsilon')[0], line).toEqual({ kind: 'iterating', total, ...(total === 700 ? {} : { fixed: true }) })
     expect(classifyLine('ofgpu k-epsilon | NVIDIA GeForce RTX 5070 Ti sm_120 | 16303 MiB | precision double', 'kEpsilon')[0]).toEqual({
       kind: 'banner',
       tag: 'k-epsilon',

@@ -6,6 +6,7 @@
 import type { Locale } from './i18n'
 import type { TankCheck } from './tankApi'
 import { TANK_MAX_LOAD, tankMapRowTime } from './tankSpeed'
+import { speedsLike, type RunSpeed } from './runSpeeds'
 import { TANK_SEA_PEAKS, tankSeaSaid, type TankSeaSaid } from './tankSea'
 import { roundUp, TANK_MOVES, TANK_OWN_PERIODS, tankCost, tankExtent, tankLevelAt, tankMoveOwn, tankNeedsFast, tankOwnRounded, tankPeriodClear, tankPeriods, type TankForm, type TankHarmonic, type TankMove } from './tank'
 
@@ -213,7 +214,7 @@ export function tankMapShortSea(ranges: readonly TankMapRange[], f: TankForm): T
 }
 
 /** Seconds for a map and its checks: nothing else on the card, a card full of other work, and as busy as it is now. */
-export function tankMapTime(f: TankForm, runs: number, verify: TankMapVerify, load: number | null = null): { quiet: number; busy: number; now: number | null } {
+export function tankMapTime(f: TankForm, runs: number, verify: TankMapVerify, load: number | null = null, speeds: readonly RunSpeed[] = []): { quiet: number; busy: number; now: number | null; measured?: true } {
   const cost = tankCost(f)
   const finer = tankCost({ ...f, cells: f.cells.map((n) => (n === 1 ? 1 : Math.ceil(n * 1.5))) as TankForm['cells'] })
   const checks = Math.min(runs, TANK_MAP_CHECKED)
@@ -222,6 +223,16 @@ export function tankMapTime(f: TankForm, runs: number, verify: TankMapVerify, lo
     if (verify === 'none') return map
     if (verify === 'fine') return map + checks * [cost, finer].reduce((sum, c) => sum + c.fast.quiet + (c.fast.busy - c.fast.quiet) * Math.min(share, 1), 0)
     return map + checks * tankCost(f, share).accurate.now
+  }
+  // A map that ran here before tells its rows; its checks, which are other programs, are told as those are.
+  const round = f.shape !== 'box' || f.baffles.length > 0
+  const row = (cells: number, endTime: number) => tankMapRowTime(cells, endTime, round)
+  const own = speedsLike(speeds, TANK_MAP_BINARY, { round, heat: f.evaporation !== null }, cost.cells).filter((s) => s.endTime !== null)
+  if (own.length) {
+    const again = (g: TankForm) => tankCost(g, 0, speeds)
+    const checked = verify === 'none' ? [0, 0] : verify === 'vof' ? [again(f).accurate.quiet, again(f).accurate.busy] : ([[f, 'quiet'], [f, 'busy']] as const).map(([g, k]) => again(g).fast[k] + again({ ...g, cells: g.cells.map((n) => (n === 1 ? 1 : Math.ceil(n * 1.5))) as TankForm['cells'] }).fast[k])
+    const all = own.map((s) => s.rest + runs * s.step * row(cost.cells, f.endTime) / row(s.cells, s.endTime!))
+    return { quiet: Math.min(...all) + checks * checked[0], busy: Math.max(...all) + checks * checked[1], now: all[0] + checks * checked[1], measured: true }
   }
   return { quiet: at(0), busy: at(0.8), now: load === null ? null : at(load) }
 }

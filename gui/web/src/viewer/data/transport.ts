@@ -17,6 +17,8 @@ export interface DatasetTransport {
   streamlines?(id: string, spec: StreamlineSpec): Promise<StreamlineInfo>
   /** The cell of a polyMesh (`manifest.pointLocate`) that holds a world point; `cell` null when none does. Absent: no location. */
   locate?(id: string, point: [number, number, number]): Promise<PointLocateInfo>
+  /** The centre of a cell that is known already, from the same cells (GUI-14). */
+  centre?(id: string, cell: number): Promise<PointLocateInfo>
 }
 
 export class HttpTransport implements DatasetTransport {
@@ -90,11 +92,19 @@ export class HttpTransport implements DatasetTransport {
     return body
   }
 
-  async locate(id: string, point: [number, number, number]): Promise<PointLocateInfo> {
+  locate(id: string, point: [number, number, number]): Promise<PointLocateInfo> {
+    return this.askCells(id, { point })
+  }
+
+  centre(id: string, cell: number): Promise<PointLocateInfo> {
+    return this.askCells(id, { cell })
+  }
+
+  private async askCells(id: string, of: { point: [number, number, number] } | { cell: number }): Promise<PointLocateInfo> {
     const res = await this.fetchImpl(`${this.baseUrl}/api/datasets/${encodeURIComponent(id)}/locate`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ point }),
+      body: JSON.stringify(of),
     })
     const body = (await res.json().catch(() => null)) as (PointLocateInfo & { error?: string }) | null
     if (!res.ok) throw new Error(body?.error ?? `locate ${id}: ${res.status} ${res.statusText}`)
@@ -187,5 +197,10 @@ export class RoutingTransport implements DatasetTransport {
   locate(id: string, point: [number, number, number]): Promise<PointLocateInfo> {
     if (this.synthetic.ownsId(id)) return Promise.reject(new Error(`synthetic dataset ${id} has no cells to locate a point in`))
     return this.http.locate(id, point)
+  }
+
+  centre(id: string, cell: number): Promise<PointLocateInfo> {
+    if (this.synthetic.ownsId(id)) return Promise.reject(new Error(`synthetic dataset ${id} has no cells on a server`))
+    return this.http.centre(id, cell)
   }
 }

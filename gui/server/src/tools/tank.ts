@@ -63,7 +63,7 @@ export async function readCase(text: string, ctx: ToolContext) {
 
 async function reply(rel: string, text: string, ctx: ToolContext): Promise<TankCaseReply> {
   const { read, words } = await readCase(text, ctx)
-  return { path: rel, hash: sha1(text), form: read.ok ? read.form : null, reason: read.ok ? null : read.reason, reasonKo: words?.ko ?? null, notes: read.ok ? tankNotes(read.form) : [], summary: read.ok ? tankSummary(read.form) : null, begunFrom: tankBegunFrom(text), ...built(ctx) }
+  return { path: rel, hash: sha1(text), form: read.ok ? read.form : null, reason: read.ok ? null : read.reason, reasonKo: words?.ko ?? null, notes: read.ok ? tankNotes(read.form, ctx.runs.speeds()) : [], summary: read.ok ? tankSummary(read.form, ctx.runs.speeds()) : null, begunFrom: tankBegunFrom(text), ...built(ctx) }
 }
 
 export async function readTank(input: string, ctx: ToolContext): Promise<ToolResult> {

@@ -2,6 +2,7 @@ import { formatDuration, useLocale, useNow, useT } from '../app/hooks'
 import { runName } from '../app/runName'
 import { formatResidual, leadingField } from '../chart/series'
 import { Icon } from '../components/common/Icon'
+import { RunProgress } from '../components/common/RunProgress'
 import { runElapsedMs, runStatusPill, statusKey, viewerPathFor } from '../components/side/RunsPane'
 import { useSessionStore } from '../state/sessionStore'
 import { useUiStore } from '../state/uiStore'
@@ -45,7 +46,7 @@ export function RunProgressCard({ runId }: { runId: string }) {
           </span>
         ) : null}
         <span>
-          {t('run.elapsed')}: <b>{formatDuration(runElapsedMs(run, now))}</b>
+          {run.status === 'running' ? <RunProgress run={run} bare /> : <>{t('run.elapsed')}: <b>{formatDuration(runElapsedMs(run, now))}</b></>}
         </span>
         {!live && run.exitCode !== null ? (
           <span>

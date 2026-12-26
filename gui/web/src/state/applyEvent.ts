@@ -326,8 +326,12 @@ export function applyEvent(state: SessionData, msg: ServerMsg, now: number = Dat
       if (!next.runData[msg.run.id]) next.runData = { ...next.runData, [msg.run.id]: emptyRunData() }
       return { state: next, effects: [{ type: 'run.subscribe', runId: msg.run.id }] }
     }
-    case 'run.updated':
-      return { state: { ...state, runs: { ...state.runs, [msg.run.id]: msg.run } }, effects: NO_EFFECTS }
+    case 'run.updated': {
+      // The last step by this page's own clock: the server's may be another computer's (C520).
+      const [was, pace] = [state.runs[msg.run.id]?.pace, msg.run.pace]
+      const run = pace ? { ...msg.run, pace: { ...pace, at: was?.done === pace.done ? was.at : now } } : msg.run
+      return { state: { ...state, runs: { ...state.runs, [run.id]: run } }, effects: NO_EFFECTS }
+    }
     case 'run.log':
       return { state: pushLogs(state, msg.runId, msg.lines), effects: NO_EFFECTS }
     case 'run.residual':

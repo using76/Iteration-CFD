@@ -49,6 +49,7 @@ function unavailableDatasets(reason: string): DatasetService {
     iso: fail,
     streamlines: fail,
     locate: fail,
+    centre: fail,
     onProgress: () => () => {},
     evict: () => {},
     cacheBytes: () => 0,

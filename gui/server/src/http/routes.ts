@@ -144,7 +144,7 @@ const CasePatchSchema = z.object({ path: z.string(), edit: z.unknown() })
 const DatasetOpenSchema = z.object({ path: z.string(), timeIndex: z.union([z.number().int(), z.literal('last')]).nullable().default(null), field: z.string().nullable().default(null), region: z.string().nullable().default(null).describe('Region of a multi-region root (regions.json, regions/<name>/, or a .cht.jsonc); null = the first region that has something to open') })
 const Vec3Schema = z.tuple([z.number(), z.number(), z.number()])
 const DatasetCutSchema = z.object({ origin: Vec3Schema, normal: Vec3Schema })
-const DatasetLocateSchema = z.object({ point: Vec3Schema })
+const DatasetLocateSchema = z.union([z.object({ point: Vec3Schema }), z.object({ cell: z.number().int().nonnegative() })])
 const DatasetIsoSchema = z.object({ field: z.string(), timeIndex: z.number().int().nonnegative(), values: z.array(z.number()).min(1) })
 const DatasetStreamSchema = z.object({
   field: z.string(),
@@ -365,6 +365,7 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): Router {
 
   // ---- runs --------------------------------------------------------------
   router.get('/api/runs', () => runs.list())
+  router.get('/api/run-speeds', () => ({ speeds: runs.speeds() }))
   router.post('/api/runs', async (ctx) => {
     const body = await ctx.json(StartRunSchema)
     const opts: StartRunOptions = { ...(body as StartRunRequest), sessionId: body.sessionId }
@@ -463,12 +464,12 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): Router {
       throw new HttpError(400, err instanceof Error ? err.message : String(err))
     }
   })
-  // The cell of a polyMesh that holds a point (docs/17 STU-13); `cell` null is a miss, not an error.
+  // The cell of a polyMesh that holds a point (docs/17 STU-13); `cell` null is a miss, not an error. With `cell`, that cell's centre.
   router.post('/api/datasets/:id/locate', async (ctx) => {
     const body = await ctx.json(DatasetLocateSchema)
     if (!datasets.get(ctx.params.id)) throw new HttpError(404, `no such dataset: ${ctx.params.id}`)
     try {
-      return await datasets.locate(ctx.params.id, body.point)
+      return await ('cell' in body ? datasets.centre(ctx.params.id, body.cell) : datasets.locate(ctx.params.id, body.point))
     } catch (err) {
       throw new HttpError(400, err instanceof Error ? err.message : String(err))
     }

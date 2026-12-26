@@ -4,7 +4,7 @@
 // map of two values. The run belongs to the server: it goes on when this page is closed.
 import {
   TANK_BREAKING, TANK_MOVES, tankMapMove, tankMapToOwn, tankAccurateBar, TANK_MAP_BINARY, TANK_MAP_CHECKED, tankMapArgs, tankMapAxes, tankMapFault, tankMapFigures, tankMapFigureWords, tankMapGrid, tankMapName, tankMapOver, tankMapRanges, tankMapRuns, tankMapSnapped, tankMapTime,
-  tankMapUnit, tankMapValue, tankMapValues, tankMapWarning, tankMapWays, tankNeedsFast, tankTime, tankTimeRange, tankMapPeriods, tankMapShort, tankMapShortSea, tankMapSpread, tankOfMapRow, tankExtent, type RunInfo, type TankForm, type TankMapAsked, type TankMapCheck, type TankMapFigure, type TankMapRange, type TankMapReply, type TankMapRow, type TankMapVerify,
+  tankMapUnit, tankMapValue, tankMapValues, tankMapWarning, tankMapWays, tankNeedsFast, tankTime, tankTimeRange, type RunSpeed, tankMapPeriods, tankMapShort, tankMapShortSea, tankMapSpread, tankOfMapRow, tankExtent, type RunInfo, type TankForm, type TankMapAsked, type TankMapCheck, type TankMapFigure, type TankMapRange, type TankMapReply, type TankMapRow, type TankMapVerify,
 } from '@cfd/shared'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/rest'
@@ -56,6 +56,8 @@ export interface TankMapSetupProps {
   /** The file has not got the form's changes yet: it is saved as the map starts. */
   dirty: boolean
   load: number | null
+  /** What this computer's finished runs were timed at. */
+  speeds?: readonly RunSpeed[]
   disabled: string | null
   t: Translate
   onRanges(r: TankMapRange[]): void
@@ -63,13 +65,13 @@ export interface TankMapSetupProps {
   onStart(): void
 }
 
-export function TankMapSetup({ form, ranges, verify, check, asking = false, dirty, load, disabled, t, onRanges, onVerify, onStart }: TankMapSetupProps) {
+export function TankMapSetup({ form, ranges, verify, check, asking = false, dirty, load, speeds = [], disabled, t, onRanges, onVerify, onStart }: TankMapSetupProps) {
   const locale = localeOf(t)
   const ways = tankMapWays(form)
   const toOwn = tankMapToOwn(form)
   const fault = tankMapFault(ranges, form)
   const runs = tankMapRuns(ranges, form)
-  const time = tankMapTime(form, runs, verify, load)
+  const time = tankMapTime(form, runs, verify, load, speeds)
   const fast = tankNeedsFast(form)
   const n = String(Math.min(runs, TANK_MAP_CHECKED))
   // With plates only the program knows the period: its check then says it.
@@ -80,7 +82,7 @@ export function TankMapSetup({ form, ranges, verify, check, asking = false, dirt
       <p className="tank-hint">{t('tank.map.intro')}</p>
       <div className="tank-to-own" data-testid="tank-map-to-own">
         {toOwn.maps.map((q) => {
-          const words = { move: tankMapMove(q.move, locale), T: String(q.own), n: String(tankMapRuns(q.ranges, form)), time: tankTimeRange(tankMapTime(form, tankMapRuns(q.ranges, form), verify), locale) }
+          const words = { move: tankMapMove(q.move, locale), T: String(q.own), n: String(tankMapRuns(q.ranges, form)), time: tankTimeRange(tankMapTime(form, tankMapRuns(q.ranges, form), verify, null, speeds), locale) }
           return (
             <button key={q.move} type="button" className="btn btn-sm" data-testid={`tank-map-to-own-${q.move}`} onClick={() => onRanges(q.ranges)}>
               {t(toOwn.maps.length > 1 ? 'tank.map.toOwnOf' : 'tank.map.toOwn', words)} <small>{t('tank.map.toOwnPlan', words)}</small>
@@ -112,9 +114,9 @@ export function TankMapSetup({ form, ranges, verify, check, asking = false, dirt
         <p className="tank-bad" data-testid="tank-map-fault">{fault[locale]}</p>
       ) : (
         <p data-testid="tank-map-plan">
-          <b>{t('tank.map.runs', { n: String(runs) })}</b> · {t('tank.estimate')} {tankTimeRange(time, locale)}
-          {time.now !== null && load !== null ? ` · ${loadText(load, time.now, t)}` : ''}
-          <small className="tank-hint tank-map-note">{t('tank.map.estimateNote')}</small>
+          <b>{t('tank.map.runs', { n: String(runs) })}</b> · {t('tank.estimate')} {tankTimeRange(time, locale)}{time.measured ? ` (${t('tank.measuredHere')})` : ''}
+          {time.now !== null && load !== null && !time.measured ? ` · ${loadText(load, time.now, t)}` : ''}
+          <small className="tank-hint tank-map-note">{t(time.measured ? 'tank.estimateOwn' : 'tank.map.estimateNote')}</small>
         </p>
       )}
       {brief || briefSea ? (
@@ -369,7 +371,7 @@ export function TankMapBar({ data, t }: { data: TankMapReply; t: Translate }) {
 }
 
 /** What the page of the map keeps and asks for. `start` saves the form first and gives the path it is in, or null. */
-export function TankMapPane({ path, form, dirty, run, going, active, load, blocked, t, onStart, onOpenTank, onOpenFile, onError }: {
+export function TankMapPane({ path, form, dirty, run, going, active, load, speeds, blocked, t, onStart, onOpenTank, onOpenFile, onError }: {
   path: string
   form: TankForm
   dirty: boolean
@@ -377,6 +379,7 @@ export function TankMapPane({ path, form, dirty, run, going, active, load, block
   going: boolean
   active: boolean
   load: number | null
+  speeds: readonly RunSpeed[]
   blocked: string | null
   t: Translate
   onStart(binary: string, args: ReturnType<typeof tankMapArgs>): Promise<void>
@@ -454,7 +457,7 @@ export function TankMapPane({ path, form, dirty, run, going, active, load, block
           </button>
         </div>
       ) : null}
-      <TankMapSetup form={form} ranges={now} verify={how} check={check} asking={asking} dirty={dirty} load={going ? null : load} disabled={blocked ?? (busy || going ? t('tank.running') : null)} t={t} onRanges={setRanges} onVerify={setVerify} onStart={() => over && void start(over, how)} />
+      <TankMapSetup form={form} ranges={now} verify={how} check={check} asking={asking} dirty={dirty} load={going ? null : load} speeds={speeds} disabled={blocked ?? (busy || going ? t('tank.running') : null)} t={t} onRanges={setRanges} onVerify={setVerify} onStart={() => over && void start(over, how)} />
       {data ? <TankMapView key={data.asked?.over.join() ?? ''} data={data} form={dirty ? null : form} busy={busy} t={t} onOpen={(r) => void open(r)} onOpenFile={onOpenFile} /> : null}
     </div>
   )

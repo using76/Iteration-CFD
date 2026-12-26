@@ -61,6 +61,10 @@ export const RunInfoSchema = z.object({
   /** Latest physical time for transient runs. */
   time: z.number().nullable(),
   endTime: z.number().nullable(),
+  /** targetIter is a number of steps to an end, not a limit that a steady run may converge before. */
+  fixedSteps: z.boolean().optional(),
+  /** What its step lines say of its pace while it runs (runPace.ts); gone once it ended. */
+  pace: z.object({ at: z.number(), done: z.number(), unit: z.enum(['s', 'steps']), quick: z.number().nullable(), slow: z.number().nullable(), gap: z.number() }).optional(),
   /** Latest residual record, if any. */
   lastResidual: z.record(z.string(), z.number()).nullable(),
   /** Directories named by "written to" lines (workspace-relative, in order). */
@@ -1025,6 +1029,8 @@ export const REST = {
   fsSearch: '/api/fs/search',
   gitStatus: '/api/git/status',
   runs: '/api/runs',
+  /** GET: how fast the finished runs of this computer went, on this card, the newest first. */
+  runSpeeds: '/api/run-speeds',
   sessions: '/api/sessions',
   chat: '/api/chat',
   datasets: '/api/datasets',

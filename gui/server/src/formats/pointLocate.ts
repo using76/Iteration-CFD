@@ -265,6 +265,6 @@ export function locatePoint(loc: CellLocator, p: readonly [number, number, numbe
   return nearest >= 0 ? { cell: nearest, method: 'nearest-centre', center: centreOf(loc, nearest) } : null
 }
 
-function centreOf(loc: CellLocator, c: number): [number, number, number] {
+export function centreOf(loc: CellLocator, c: number): [number, number, number] {
   return [loc.centres[3 * c], loc.centres[3 * c + 1], loc.centres[3 * c + 2]]
 }

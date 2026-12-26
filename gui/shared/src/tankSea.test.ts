@@ -81,6 +81,8 @@ describe('a sea in the form', () => {
     expect(tankNotes({ ...sea, motion: withTankSea(sea, { rao: null }) }).find((n) => n.code === 'noShip')?.level).toBe('error')
     expect(codes({ ...sea, endTime: 899 })).toContain('seaPeaks')
     expect(codes(sea)).not.toContain('seaPeaks')
+    // GUI-14 5 (C482): the end time that would do is the map's own number.
+    expect([tankMapShortSea([], { ...sea, endTime: 899 })?.end, tankMapShortSea([], sea)]).toEqual([900, null])
     expect(codes({ ...sea, motion: withTankSea(sea, { Tp: 1.2 }) })).toContain('seaNear')
     expect(codes({ ...sea, motion: withTankSea(sea, { gamma: 12 }) })).toContain('seaGamma')
     expect(codes({ ...sea, motion: withTankSea(sea, { seed: 1.5 }) })).toContain('seaSeed')

@@ -5,14 +5,13 @@
 import { monitorEmpty, monitorFaults, takesMonitor, type MonitorCaseReply, type MonitorResultsReply, type MonitorSaveReply, type MonitorSpec, type RunInfo } from '@cfd/shared'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/rest'
-import { useLocale, useNow, useT } from '../app/hooks'
-import { runElapsedMs } from '../components/side/RunsPane'
+import { useLocale, useT } from '../app/hooks'
+import { RunProgress, RunTook } from '../components/common/RunProgress'
 import { Icon } from '../components/common/Icon'
 import { fsEvents } from '../state/fsEvents'
 import { useSessionStore } from '../state/sessionStore'
 import { useUiStore } from '../state/uiStore'
 import { Num, Pick, Row } from '../tank/fields'
-import { wallTime } from '../tank/TankFormView'
 import { actions } from '../ws/actions'
 import { MonitorResults } from './MonitorResults'
 import { MonitorSetup } from './MonitorSetup'
@@ -24,13 +23,11 @@ const isLive = (r: RunInfo) => r.status === 'running' || r.status === 'queued'
 
 function MonitorRunBar({ run }: { run: RunInfo }) {
   const t = useT()
-  const locale = useLocale()
-  const now = useNow(1000)
   return (
     <div className="tank-runbar" data-testid="monitor-runbar">
       <b>{run.binary}</b>
       <span>{t(run.status === 'queued' ? 'tank.queued' : 'tank.running')}</span>
-      <span className="grow tank-hint">{run.time !== null ? `${Number(run.time.toPrecision(4))} s · ` : run.iter ? `${run.iter} · ` : ''}{t('tank.elapsed', { time: wallTime(runElapsedMs(run, now) / 1000, locale) })}</span>
+      <RunProgress run={run} />
       <button className="btn btn-sm btn-danger" data-testid="monitor-stop" onClick={() => void api.stopRun(run.id).catch(() => undefined)}><Icon name="stop" size={11} /> {t('tank.stop')}</button>
     </div>
   )
@@ -149,6 +146,7 @@ export function MonitorTab({ path, active }: { path: string; active: boolean }) 
       {going.map((r) => <MonitorRunBar key={r.id} run={r} />)}
       {error ? <div className="notice-card error" role="alert" data-testid="monitor-error">{error}</div> : null}
       {!going.length && runs[0] && (runs[0].status === 'failed' || runs[0].status === 'diverged') ? <div className="notice-card warning" data-testid="monitor-failed">{t('tank.runFailed', { msg: runs[0].error ?? String(runs[0].exitCode ?? '') })}</div> : null}
+      {!going.length && runs[0] ? <RunTook run={runs[0]} /> : null}
       <div className="tank-body">
         {section === 'results' ? (
           results && (results.tables.length || results.averages) ? <MonitorResults r={results} t={t} locale={locale} onFrom={setFrom} onView={() => actions.openInViewer(results.dir, results.runId)} /> : <p className="tank-empty">{t(going.length ? 'monitor.waiting' : 'monitor.nothing')}</p>

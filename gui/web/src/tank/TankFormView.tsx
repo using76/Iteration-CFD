@@ -3,7 +3,7 @@
 // The tank form: a function of the form's value, in the words of the person who
 // carries the liquid. The solver's own terms are under "자세히".
 import {
-  withTankSea, TANK_BREAKING, TANK_MAX_LOAD, tankNoteText, tankTime, tankTimeRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVE_DRIVES, TANK_MOVES, TANK_START_PRESSURE, tankMoveOwn, tankOwnRounded, withTankOwnPeriod, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
+  withTankSea, TANK_BREAKING, TANK_MAX_LOAD, tankNoteText, tankTime, tankTimeRange, tankMapShortSea, tankShortRun, type RunSpeed, type TankCostRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVE_DRIVES, TANK_MOVES, TANK_START_PRESSURE, tankMoveOwn, tankOwnRounded, withTankOwnPeriod, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
   type TankBaffle, type TankCryogen, type TankFluid, type TankFluidId, type TankFluidRange, type TankForm, type TankMove, type TankPhase, type TankWall, type TankWallPlace, type TankWords,
 } from '@cfd/shared'
 import { memo, useDeferredValue, useState, type ReactNode } from 'react'
@@ -23,6 +23,8 @@ export interface TankFormViewProps {
   onPress?(form: TankForm): void
   /** Boiling at the walls was switched on by a change of the tank, not by its own switch: said beside it. */
   boilingSet?: boolean
+  /** What this computer's finished runs were timed at. */
+  speeds?: readonly RunSpeed[]
   /** The fast program's table of fluids; none = no such program here, and then the round numbers without a pressure. */
   fluids?: TankFluids
   /** The ship's files, and the ship in this sea. */
@@ -595,10 +597,30 @@ export function loadText(load: number, seconds: number, t: Translate): string {
 /** The share of the card that other programs take, where the server knows it: not while a run of its own is on the card, and nothing for a card that is as good as idle. */
 export const cardLoad = (gpu: { state: string; load?: number | null } | null): number | null => (gpu?.state === 'ready' && gpu.load != null && gpu.load >= 5 ? gpu.load / 100 : null)
 
-export function estimateText(f: TankForm, t: Translate): string {
-  const cost = tankCost(f)
+/** Beside a note that the run ends too soon, of the liquid's own periods or of a sea's waves: the end that would do, in one press. */
+export function LongEnough({ code, form, t, onPress }: { code: string; form: TankForm; t: Translate; onPress(form: TankForm): void }) {
+  const short = code === 'shortRun' ? tankShortRun(form) : code === 'seaPeaks' ? tankMapShortSea([], form) : null
+  if (!short) return null
+  return (
+    <button className="btn btn-sm" data-testid="tank-long-enough" onClick={() => onPress({ ...form, endTime: short.end })}>
+      {t('tank.longEnough', { end: String(short.end) })}
+    </button>
+  )
+}
+
+/** What each button is told to take; from this computer's own runs where there are such (GUI-14), and said so. */
+export function estimateText(f: TankForm, t: Translate, speeds: readonly RunSpeed[] = []): string {
+  const cost = tankCost(f, 0, speeds)
   const locale = localeOf(t)
-  return `${t('tank.fast')} ${tankTimeRange(cost.fast, locale)}${!tankNeedsFast(f) ? `, ${t('tank.accurate')} ${tankTimeRange(cost.accurate, locale)}` : ''}`
+  const said = (c: TankCostRange) => `${tankTimeRange(c, locale)}${c.measured ? ` (${t('tank.measuredHere')})` : ''}`
+  return `${t('tank.fast')} ${said(cost.fast)}${!tankNeedsFast(f) ? `, ${t('tank.accurate')} ${said(cost.accurate)}` : ''}`
+}
+
+/** Where the times come from: the table, this computer's runs, or both. */
+export function estimateNote(f: TankForm, t: Translate, speeds: readonly RunSpeed[] = []): string {
+  const { fast, accurate } = tankCost(f, 0, speeds)
+  const own = [fast, ...(tankNeedsFast(f) ? [] : [accurate])].map((c) => c.measured === true)
+  return [...(own.includes(false) ? [t('tank.estimateNote')] : []), ...(own.includes(true) ? [t('tank.estimateOwn')] : [])].join('. ')
 }
 
 /** Beside "Accurate" of a tank in a file: the same answer sooner, for one press. */
@@ -615,7 +637,7 @@ export function FasterCard({ notes, t, disabled, onPress }: { notes: TankNote[];
   ) : null
 }
 
-export function RunCard({ form: f, t, onChange }: TankFormViewProps) {
+export function RunCard({ form: f, t, speeds, onChange }: TankFormViewProps) {
   const size = tankCellSize(f)
   const cell = Math.max(...size.filter((_, i) => !(f.flat && i === 0)))
   return (
@@ -638,8 +660,8 @@ export function RunCard({ form: f, t, onChange }: TankFormViewProps) {
         <dd data-testid="tank-cells">
           {tankCost(f).cells.toLocaleString('en-US')} ({f.cells.filter((_, i) => !(f.flat && i === 0)).join(' × ')})
         </dd>
-        <dt title={t('tank.estimateNote')}>{t('tank.estimate')}</dt>
-        <dd data-testid="tank-estimate" title={t('tank.estimateNote')}>{estimateText(f, t)}</dd>
+        <dt title={estimateNote(f, t, speeds)}>{t('tank.estimate')}</dt>
+        <dd data-testid="tank-estimate" title={estimateNote(f, t, speeds)}>{estimateText(f, t, speeds)}</dd>
       </dl>
       {f.motion ? <p className="tank-hint" data-testid="tank-estimate-breaks">{t('tank.estimateBreaks', { times: String(TANK_BREAKING) })}</p> : null}
     </Card>

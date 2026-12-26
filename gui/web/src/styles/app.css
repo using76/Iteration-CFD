@@ -211,6 +211,7 @@ a { color: var(--accent); }
 .run-row:hover { background: var(--bg-hover); }
 .run-row.active { background: var(--accent-soft); }
 .run-row-head { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); font-weight: 600; }
+.run-row .run-progress-words { display: block; margin-top: 4px; font-size: var(--fs-xs); }
 .run-row-meta { display: flex; gap: 10px; font-size: var(--fs-xs); color: var(--fg-muted); font-family: var(--font-mono); }
 .run-row-actions { display: flex; flex-wrap: wrap; gap: 4px; }
 .par-report { padding-top: 4px; font-size: var(--fs-xs); cursor: default; }

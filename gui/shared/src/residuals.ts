@@ -43,7 +43,10 @@ export type ParsedLine =
   | { kind: 'written'; dir: string }
   | { kind: 'error'; message: string }
   | { kind: 'diverged'; raw: string }
-  | { kind: 'iterating'; total: number }
+  /** `fixed`: steps to an end time, all of which are done; a steady run may converge before its limit. */
+  | { kind: 'iterating'; total: number; fixed?: true }
+  /** The time a run goes on from, s (ofgpu-lowmach, whose step lines have none). */
+  | { kind: 'startsAt'; time: number }
   | { kind: 'banner'; tag: string; device: string; memMB: number | null }
   | { kind: 'summary'; iterations: number; seconds: number }
   | { kind: 'runEnded'; word: RunEndWord; detail: string; exitCode: number }
@@ -152,7 +155,11 @@ const PASSING_RUN_LINES: readonly RegExp[] = [
   /^\s*ofgpu-compressible: \d+ (?:steps|iterations)(?:, residualControl met)? in \d+\.\d\d s$/,
 ]
 const RE_NAN = /\*\*\* NaN\/Inf \*\*\*/
-const RE_ITERATING = /^\s*iterating (\d+) times/
+/** The limit of a run of iterations or of fixed steps, as each program says it before the first. */
+const RE_ITERATING = /^\s*(?:iterating (\d+) times|steady: up to (\d+) outer iterations|run: steady SIMPLE, (\d+) iterations)/
+/** ofgpu-lowmach reads no residual: its steady run goes to the end of its count too (bin/lowmach.rs). */
+const RE_FIXED_STEPS = /^\s*(?:steady: exactly (\d+) outer iterations|output final state: .*\(steady: the label is the iteration count \S+ \+ (\d+) |transient: endTime .* -> (\d+) steps |run: transient PIMPLE, (\d+) steps)/
+const RE_STARTS_AT = new RegExp(String.raw`^output final state: .*\(transient: .*; t0 = (${NUM}) s\)`)
 const RE_BANNER = /^ofgpu (\S+) \| (.+?) sm_(\d+) \| (\d+) MiB/
 const RE_SUMMARY = new RegExp(String.raw`^\s*(\d+) iterations in (${NUM}) s`)
 // `run ended: <word> | <detail> | exit code <n>` - the LAST line lowmach prints (lowmach.rs run_end_line).
@@ -167,6 +174,9 @@ const RE_CHANGE = new RegExp(String.raw`(?<![\w/])(dk_k|dnuTilda_nuTilda)\s+(${N
 const RE_LOWMACH = new RegExp(
   String.raw`^\s*iter\s+(\d+)\s+U res (${NUM})\s+p res (${NUM})\s+contErr (${NUM})(?:\s+T \[(${NUM}), (${NUM})\] K)?(?:\s+rho \[(${NUM}), (${NUM})\] kg/m3)?(?:\s+p0 (${NUM}) Pa)?(?:\s+dp0_dt (${NUM}) Pa/s)?`,
 )
+
+// plume, transient: one line a report (bin/plume.rs)
+const RE_PLUME_TRANS = new RegExp(String.raw`^\s*t = (${NUM}) s\s+step (\d+)\s+k (${NUM})\s+eps (${NUM})\s+T (${NUM})\s+T\[min,max\] (${NUM}) (${NUM})\s+wall (${NUM}) s\s*$`)
 
 // buoyant: head line then two "res" lines
 const RE_BUOY_HEAD_STEADY = new RegExp(String.raw`^\s*iteration (\d+)\s+wall (${NUM}) s\s*$`)
@@ -253,7 +263,9 @@ function parseCommon(line: string): ParsedLine | null {
     if (PASSING_RUN_LINES.some((re) => re.test(line))) return null
     return { kind: 'error', message: m[2] }
   }
-  if ((m = line.match(RE_ITERATING))) return { kind: 'iterating', total: Number(m[1]) }
+  if ((m = line.match(RE_ITERATING))) return { kind: 'iterating', total: Number(m[1] ?? m[2] ?? m[3]) }
+  if ((m = line.match(RE_FIXED_STEPS))) return { kind: 'iterating', total: Number(m[1] ?? m[2] ?? m[3] ?? m[4]), fixed: true }
+  if ((m = line.match(RE_STARTS_AT))) return { kind: 'startsAt', time: num(m[1]) }
   if ((m = line.match(RE_BANNER))) return { kind: 'banner', tag: m[1], device: m[2], memMB: Number(m[4]) }
   if ((m = line.match(RE_SUMMARY))) return { kind: 'summary', iterations: Number(m[1]), seconds: num(m[2]) }
   return null
@@ -491,6 +503,8 @@ export class LogLineParser {
       case 'plume': {
         const r = parseSteady(s)
         if (r) return [r]
+        const p = this.style === 'plume' ? s.match(RE_PLUME_TRANS) : null
+        if (p) return [{ kind: 'residual', rec: { iter: Number(p[2]), time: num(p[1]), wall: num(p[8]), fields: { k: num(p[3]), epsilon: num(p[4]), T: num(p[5]) }, solverIters: null }, raw: line }]
         const b = this.feedBuoyant(s)
         if (b.length) return b
         return []

@@ -1,5 +1,5 @@
 // Thin fetch wrappers over the REST routes in shared/protocol.ts.
-import { REST, type MonitorCaseReply, type MonitorResultsReply, type MonitorSaveReply, type MonitorSpec, type RunPrecision, type TankCaseReply, TankFluidReply, type TankForm, type TankMapCheck, type TankMapReply, type TankResultsReply, type TankExampleId, type TankSaveReply, TankSeaReply, type BoundaryTable, type FsFileResponse, type FsSearchHit, type FsTreeNode, type GeometryInfo, type GeometryOpenResponse, type GeometrySaveRequest, type LlmSettingsPatch, type LlmStateView, type RunInfo, type SessionState, type SessionSummary } from '@cfd/shared'
+import { REST, type MonitorCaseReply, type MonitorResultsReply, type MonitorSaveReply, type MonitorSpec, type RunPrecision, type TankCaseReply, TankFluidReply, type TankForm, type TankMapCheck, type TankMapReply, type TankResultsReply, type TankExampleId, type TankSaveReply, TankSeaReply, type BoundaryTable, type FsFileResponse, type FsSearchHit, type FsTreeNode, type GeometryInfo, type GeometryOpenResponse, type GeometrySaveRequest, type LlmSettingsPatch, type LlmStateView, type RunInfo, type RunSpeed, type SessionState, type SessionSummary } from '@cfd/shared'
 import type { BinarySpec, MeshPreset, ModelSpec, UiCommand } from '@cfd/shared'
 
 export class ApiError extends Error {
@@ -152,6 +152,7 @@ export const api = {
   tankMapCheck: (body: { path: string; over: string[] }) => request<TankMapCheck>('POST', REST.tankMapCheck, body),
   tankMapCase: (body: { path: string; axes: string[]; values: number[] }) => request<{ path: string; created: boolean }>('POST', REST.tankMapCase, body),
   runs: () => request<RunInfo[]>('GET', REST.runs),
+  runSpeeds: () => request<{ speeds: RunSpeed[] }>('GET', REST.runSpeeds),
   stopRun: (id: string) => request<RunInfo>('POST', `${REST.runs}/${encodeURIComponent(id)}/stop`),
   sessions: () => request<SessionSummary[]>('GET', REST.sessions),
   session: (id: string) => request<SessionState>('GET', `${REST.sessions}/${encodeURIComponent(id)}`),

@@ -61,6 +61,8 @@ export interface DatasetService {
    * (`manifest.pointLocate` false) and `INVALID: ...` for a non-finite point.
    */
   locate(id: string, point: [number, number, number]): Promise<PointLocateInfo>
+  /** The same answer for a cell that is known already: its centre (GUI-14). `INVALID: ...` for a cell the mesh does not have. */
+  centre(id: string, cell: number): Promise<PointLocateInfo>
   onProgress(handler: (p: DatasetProgress) => void): () => void
   evict(id: string): void
   /** Byte accounting of cached blobs. */
