@@ -141,11 +141,16 @@ impl TankMotion {
         }
     }
 
+    /// Harmonics that all have the size 0.
+    pub fn still(&self) -> bool {
+        matches!(self.path, Path6::Harmonics { .. }) && !(0..6).any(|i| self.moves(i))
+    }
+
     /// The longest step that follows the motion: a fortieth of the shortest
-    /// period, or half the closest pair of knots.
+    /// period, or half the closest pair of knots. A harmonic of size 0 has no say.
     pub fn step(&self) -> f64 {
         match &self.path {
-            Path6::Harmonics { dofs, .. } => dofs.iter().flatten().fold(f64::INFINITY, |m, h| m.min(h.period / 40.0)),
+            Path6::Harmonics { dofs, .. } => dofs.iter().flatten().filter(|h| h.amplitude != 0.0).fold(1e30, |m, h| m.min(h.period / 40.0)),
             Path6::Table { t, .. } => t.windows(2).fold(f64::INFINITY, |m, w| m.min(0.5 * (w[1] - w[0]))),
         }
     }

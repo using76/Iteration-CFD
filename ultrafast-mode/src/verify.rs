@@ -188,7 +188,7 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
         let _ = std::fs::remove_file(out.join(old));
     }
     let mine = std::env::current_exe().map_err(|e| Error(e.to_string())).and_then(|p| version(&p))?;
-    let mine = format!("ofgpu-ultrafast {}, {mine}", env!("CARGO_PKG_VERSION"));
+    let mine = format!("{}, {mine}", crate::program_name());
 
     let mut case = Case::read(&cli.case);
     if let (Ok(c), Some(n)) = (&mut case, cli.cells) {

@@ -401,8 +401,8 @@ The smallest of:
 - `0.225 / (nu sum_d 1/h_d^2)`, for the explicit viscosity (0.25 is the limit of
   the full stress tensor on one component), with `nu` the largest `mu_edge /
   rho_face` that a scan over the fractions round a face finds;
-- the motion's own limit, a fortieth of its shortest period or half its table's
-  spacing;
+- the motion's own limit, a fortieth of its shortest period (a harmonic of size 0
+  has none) or half its table's spacing;
 - 1.25 times the last one.
 
 The Courant number is that of the step before, so a sudden jet can pass maxCo
@@ -428,6 +428,20 @@ to 3 is small, because the substeps grow with the step: hence 2.
 
 A velocity that is not finite, or above 340 m/s, the speed of sound in air,
 stops the run with a message: an incompressible gas has no meaning beyond it.
+
+### 6.5 The numerics' number
+
+Every run says which program it is, `ofgpu-ultrafast 0.1.0 numerics 13`: on its first line, in `map.md`, in the last column of `map.csv`, and in the fast side's version in `verify.md`. The number goes up when an unchanged case gives other results.
+Files without it are of an earlier program.
+
+| numerics | since | what changed |
+|---|---|---|
+| 10 | UF-10 | breaking is judged by the energy of both fluids (9.4); the gas beside a slanted wall (12.2) |
+| 11 | UF-11, 11b | traces of gas are no surface; the area shown in a round tank (12.2) |
+| 12 | UF-12 | no wave breaks that is not steep (9.4) |
+| 13 | UF-13, 13b | no cell gives more than it has (12.2); the steepness by the liquid's energy alone, and gas that leaves takes its motion along (9.4); a harmonic of size 0 does not bound the step (6.2) |
+
+Programs up to 12, and those of UF-13 before 13b, did not write it.
 
 ## 7. Precision
 
@@ -637,13 +651,15 @@ and the threshold itself is in the paper's abstract.) That is the least onset fo
 
     k a <= 0.0275 tanh(k d):   2K <= g a^2/(4 d)
 
-with `d` the liquid's volume over its still surface and `k` from `w1^2 = g k tanh(k d)`. `2K` is the same mean over a period as in the rule of `r0`. In units of `g/w1` the speed `sqrt(2K)` is then
+with `K` the kinetic energy of the liquid alone, per kg and in the same mean over a period as in the rule of `r0`, `d` the liquid's volume over its still surface and `k` from `w1^2 = g k tanh(k d)`. In units of `g/w1` the speed `sqrt(2K)` is then
 `0.0138 tanh(k d)^1.5/sqrt(k d)`, 9.5e-3 in test 869, where 1e-3 stood before for a liquid at rest; both fluids had 1e-3 to 4.5e-3 there while it "broke". No constant was fitted to that test.
 
 What it changes, worked out from the 378 histories behind the next table (some conditions by two builds): 228 broke, 225 of them break as before and at the same time. The three others had one short spell at 1.2 to 1.4 s,
 while the roll was still growing, at `k a/tanh(k d)` of 0.011 to 0.020; they hold now, with 4 to 5 % less evaporated. Of 52 runs done again, 24 conditions picked by their order and those three, the other 49 gave the same bytes. The least at which any other broke is 0.038.
-Twice the kinetic energy and the loss are still those of both fluids. A gas far more unevenly warm than that of 869, one half of the tank at 40 K and the other at 24 K, moves fast enough to pass the bound by itself
-over a liquid that a sway of 1 mm hardly moves, and "breaks" still.
+
+**The liquid's energy, not the gas's.** `K` in this bound was that of both fluids at first, and a gas far more unevenly warm than that of 869, one half of the tank at 40 K and the other at 24 K, passed it by itself
+over a liquid that a sway of 1 mm hardly moved: it "broke" for 7 of 8 s, whichever half was the warm one (X7). `E` and the loss in the rule of `r0` stay those of both.
+Of 56 histories done again, 28 of them of runs that break, 52 have the same bytes; in the other four, none of which breaks, a few steps close to the bound have the ratio 0 now, and nothing else differs.
 
 **Near to breaking.** The rule is a threshold, and where a motion lies close to it the mass jumps three to six times with the
 mesh, with nothing in the coarse run to show it. So the history has `breakingRatio = eps_tank/(r0 w1 E)`, 0 until there is a mean and below that steepness, and its largest value
@@ -678,6 +694,13 @@ subcooled nitrogen in a gentle roll (0.6 full, 3 degrees at 1.0 s) lost 18, 25, 
 1.01, 1.5, 2, 3 and 4 bar, and from 3 bar on it "broke" for 3 to 6 steps. The mass that condenses had no part
 in it: with none, the history of the loss is the same. With both fluids in the balance the loss at 3 bar is
 7 to 30e-5 and falls with the mesh, and no gentle roll tried breaks, up to 10 bar.
+
+**What leaves with its motion is not lost.** Through an open side gas goes in and out, and what goes out takes its kinetic energy along, `rho2/rho1` times its flux times `|u|^2/2`; what comes in brings that of its speed
+through the side. Both belong to the power of a step's ends, at the open faces, the gas there being its share of the cell it leaves. A vent (14.6) takes from the whole gas alike, so of the gas's kinetic energy the share that went out.
+Without this 0.3 full, rolled 3 degrees in 1 s for 10 s on 36 cells under an open top, "broke" for 0.15 s with a gas of 40 kg/m3 and for 8.2 s with 80; now for 0 and 2.0 s (X8). What stays with 80 is the mesh's own loss: with walls all round it breaks for 8.0 s, and on 54 cells
+neither does. A tank without opening or vent has the same bytes. Of violent rolls (12 s, 36 cells, each four times with amplitudes 1.5e-5 apart) those with a vent, and those
+under an open top that keep their liquid, have their mass within the scatter. **Where liquid spills it is not so, MISSED:** 0.5 full of nitrogen at 3 bar, 6 degrees at 1.25 s, 23 % of it spilt, evaporates 26 % more than before (scatter 2 to 9 %), and hydrogen, 0.7 full, 5 degrees at 1.025 s, 9 % spilt, 42 % more: the
+gas that rushes in to take the liquid's place brings energy, for the side's pressure is held whatever the speed through it, and loses it in the tank, which counts as breaking.
 
 The two powers are two
 sums of whole numbers and the kinetic energy a third, in passes that a step makes
@@ -889,6 +912,9 @@ What else `r0` would give, from runs with the liquid's balance alone, before 9.4
 `r0` was set before these runs; to choose it by them would leave nothing to test it with.
 
 X6: a sealed sphere of hydrogen, 1 m, its gas at 24.2 K on one side and 24 K on the other, swayed by 1 mm for 8 s, does not break and its layer grows old; by the bound of 1e-3 it broke for 7 s.
+X7: the same with one half of the gas at 40 K, at x-, x+ and y-: it does not break; by the energy of both fluids it broke for 7 s.
+
+X8: the rolls of 3 degrees at 1 s below, 10 s under an open top with a gas of 12.7, 40 and 80 kg/m3 (bar: 0 s): five of six do not break, **0.3 full with 80 kg/m3 does, for 2.0 s, MISSED** (9.4).
 
 X5: three gentle rolls of a box of 1.2 x 0.8 x 0.8 m, with a gas of 1.15, 4.6, 12.7 and 40 kg/m3, do not break
 (bar: 0 s). With the liquid's balance alone six of the twelve did.
@@ -2231,6 +2257,9 @@ lightly loaded or shared card. On a card that is full of other work four process
 since the card is shared out by process; the map is not made for that.
 
 A run for which there is no room on the card beside the others is put back, and one fewer goes on.
+
+**A tank in which nothing moves is solved once.** Rows whose harmonics all have the size 0 and that differ in nothing but periods, phases or `rampTime` are one run: the first of them is solved, and the others take its figures, and with
+`-histories` its files. `sameRunAs` in `map.csv` has the number of its row. `-check` counts the runs, not the rows. That is the same as solving each: a harmonic of size 0 adds nothing to the motion, and since numerics 13 its period no longer bounds the step. `-verify` takes none of the others.
 
 ### 19.2 The figures
 

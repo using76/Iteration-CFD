@@ -919,6 +919,27 @@ FN float cellU(int d, int id) {
     } else return cellFlux(d, id);
 }
 
+// Kinetic energy that gas carries out of a cell through open sides, in the units of
+// `powerOf`: it leaves the tank and is not lost. What comes in has the speed through the
+// side alone, as `val` in `sweep` has it. Of a cell the gas's share leaves, as it lies.
+FN long long gasOut(int id, const int cc[3], float al, float thin) {
+    long long sum = 0;
+    for (int d = 0; d < (G.three ? 3 : 2); d++)
+        for (int m = 0; m < 2; m++) {
+            if (G.side[2 * d + m] != OPEN || cc[d] != (m ? G.L[0].n[d] - 1 : 0)) continue;
+            const int f = id + m * G.L[0].s[d];
+            const float o = openAt(d, f);
+            if (o == 0.f) continue;
+            const float out = m ? G.U[d][f] : -G.U[d][f], through = G.U[d][f] / o;
+            float u[3] = {0.f, 0.f, 0.f};
+            if (out > 0.f) for (int e = 0; e < 3; e++) u[e] = cellU(e, id);
+            u[d] = through;
+            const float gas = out > 0.f ? fmaxf(1.f - al, 0.f) : 1.f;
+            sum += llrintf(thin * gas * out * G.rh[d] * (0.5f * add3(u[0] * u[0], u[1] * u[1], u[2] * u[2])) * 1073741824.f);
+        }
+    return sum;
+}
+
 // Power of the frame's forces on both fluids of a cell (THEORY.md 9.4), 2^-30 of
 // a cell's volume times m2/s3, over the liquid's density: of the frame in `fg`,
 // `fw` and `fwd` and of the velocity of the last projection. Of the gas's weight
@@ -941,7 +962,7 @@ FN long long powerOf(int id, const int cc[3]) {
         const float turn = (c.fw[m] * s[o] - c.fw[o] * s[m]) + (c.fwd[m] * r[o] - c.fwd[o] * r[m]);
         p[e] = cellFlux(e, id) * (weight * c.fg[e] - mass * turn);
     }
-    return llrintf(add3(p[0], p[1], p[2]) * 1073741824.f);
+    return llrintf(add3(p[0], p[1], p[2]) * 1073741824.f) - gasOut(id, cc, al, thin);
 }
 
 extern "C" __global__ void courant() {
@@ -2099,7 +2120,7 @@ extern "C" __global__ void bulkHeat() {
 // With phase change also what the liquid's mechanical energy is made of
 // (THEORY.md 9.4): integers, so that a mirrored tank gives the same.
 // The last is the wetted wall, of a tank that is not its box alone.
-enum { M_KINETIC = 6, M_POWER, M_WET, M_ALL };
+enum { M_KINETIC = 6, M_POWER, M_LIQUID, M_WET, M_ALL }; // M_LIQUID: the kinetic energy of the liquid alone
 FN int sumsOf() { return SHAPED ? M_ALL : G.heat ? M_WET : M_KINETIC; }
 
 // The surface of a cell as exchangeHeat counts it, found from the fractions alone.
@@ -2151,6 +2172,7 @@ extern "C" __global__ void tankSums() {
             const int id = i + l.s[1] * j + l.s[2] * k;
             const float u[3] = {cellU(0, id), cellU(1, id), cellU(2, id)};
             v[M_KINETIC] = llrintf((al + (1.f - al) * (G.rho2 / G.rho1)) * cap * (0.5f * add3(u[0] * u[0], u[1] * u[1], u[2] * u[2])) * 1073741824.f); // 2^30
+            v[M_LIQUID] = llrintf(al * cap * (0.5f * add3(u[0] * u[0], u[1] * u[1], u[2] * u[2])) * 1073741824.f);
             const int cc[3] = {i, j, k};
             v[M_POWER] = powerOf(id, cc);
         }
@@ -2242,17 +2264,23 @@ FN void breaking(Ctl &c, double t0) {
     const double v = (double)c.sums[0] / 16777216.0, unit = 1.0 / 1073741824.0;
     if (!(v > 0.0)) return;
     const double k = (double)c.energy * unit / v;
-    const double loss = c.step > 1 ? (c.half_work + 0.5 * c.dt * ((double)c.power[0] * unit / v)) - (k - c.kinetic) : 0.0; // before the first there was no velocity
+    double loss = c.step > 1 ? (c.half_work + 0.5 * c.dt * ((double)c.power[0] * unit / v)) - (k - c.kinetic) : 0.0; // before the first there was no velocity
+    // The vent takes from the whole gas alike, and its motion with it: of what the
+    // flow gives way by (`sink`) the part that left, not what the pressure took up.
+    if constexpr (CLOSED) if (c.gas.vent > 0.0 && c.step > 1)
+        loss -= fmax(0.0, k - (double)c.own * unit / v) * fmin(c.gas.vent / c.gas.mass, fmax(0.0, (double)c.gas.sink * c.dt));
     c.kinetic = k;
     c.half_work = 0.5 * c.dt * ((double)c.power[1] * unit / v);
     c.lost += loss;
     const double part = -expm1(-c.dt * G.w1 / 6.283185307179586); // a memory of one natural period
     c.loss_mean += (loss / c.dt - c.loss_mean) * part;
     c.kinetic_mean += (k - c.kinetic_mean) * part;
+    c.liquid_mean += ((double)c.own * unit / v - c.liquid_mean) * part;
     // A wave that keeps its shape loses little of its energy, twice the kinetic.
     // Before a whole period there is no mean to judge by, and no wave breaks that
-    // is not steep: what a liquid so slow loses is the walls' and the gas's.
-    const bool known = c.t * G.w1 > 6.283185307179586 && 2.0 * c.kinetic_mean > G.whole;
+    // is not steep, whatever the gas over it does: what a liquid so slow loses is
+    // the walls' and the gas's.
+    const bool known = c.t * G.w1 > 6.283185307179586 && 2.0 * c.liquid_mean > G.whole;
     const double holds = KEPT_LOSS * G.w1 * (2.0 * c.kinetic_mean);
     c.breaking = known ? fmax(0.0, c.loss_mean - holds) : 0.0;
     c.near = known ? fmax(0.0, c.loss_mean / holds) : 0.0;
@@ -2275,7 +2303,7 @@ extern "C" __global__ void stepEnd(int n, int initial) {
         long long v = 0;
         for (int m = id; m < n; m += 256) v = w != 5 ? v + G.ipart[m + w * n] : max(v, G.ipart[m + w * n]);
         v = w != 5 ? blockReduce(v, sm, Add()) : blockReduce(v, sm, Max());
-        if (id == 0) (w < M_KINETIC ? c.sums[w] : w == M_KINETIC ? c.energy : w == M_POWER ? c.power[1] : c.sums[6]) = v;
+        if (id == 0) (w < M_KINETIC ? c.sums[w] : w == M_KINETIC ? c.energy : w == M_POWER ? c.power[1] : w == M_LIQUID ? c.own : c.sums[6]) = v;
         __syncthreads();
     }
     if (id) return;

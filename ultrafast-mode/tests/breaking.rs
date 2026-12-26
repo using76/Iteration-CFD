@@ -430,17 +430,64 @@ fn x5_a_heavy_gas_is_not_breaking() {
 #[test]
 fn x6_a_liquid_that_hardly_moves_does_not_break() {
     let mut g = Gate::new("X6");
+    // the warmer half of the gas over the half of the liquid the sway starts from
+    let gas = r#""T": 24"#;
+    let warm = r#"{ "box": { "min": [-1,-1,0.6], "max": [0.5,2,2] }, "T": 24.2 }"#;
+    still(&mut g, "", gas, warm, "x");
+    g.judge(&[]);
+}
+
+/// X7: the same with one half of the gas at 40 K and the other at 24 K, which moves fast
+/// enough to pass the bound of the steepness by itself. The liquid's own energy stays under
+/// it (THEORY.md 9.4). By the energy of both fluids it broke, whichever half was the warm one.
+#[test]
+fn x7_a_gas_that_stirs_itself_breaks_nothing() {
+    let mut g = Gate::new("X7");
+    let half = |min: &str, max: &str| format!(r#"{{ "box": {{ "min": [{min},0.6], "max": [{max},2] }}, "T": 40 }}"#);
+    for (what, warm, sway) in [
+        ("warm at x-: ", half("-1,-1", "0.5,2"), "x"),
+        ("warm at x+: ", half("0.5,-1", "2,2"), "x"),
+        ("warm at y-: ", half("-1,-1", "2,0.5"), "y"),
+    ] {
+        still(&mut g, what, r#""T": 24"#, &warm, sway);
+    }
+    g.judge(&[]);
+}
+
+/// X8: X5's rolls at 1 s under an open top, through which the gas goes in and out. The motion
+/// it carries out is gone from the tank but not lost (THEORY.md 9.4).
+#[test]
+fn x8_gas_that_leaves_with_its_motion_is_not_breaking() {
+    let mut g = Gate::new("X8");
+    for (fill, roll, period) in [(0.6, 3.0, 1.0), (0.3, 3.0, 1.0)] {
+        for gas in [12.7, 40.0, 80.0] {
+            let f = Fluid { rho: [FLUIDS[0].rho[0], gas], ..FLUIDS[0] };
+            let mut t = tank_of(&f, [1.2, 0.8, 0.8], [36, 24, 24], 10.0, "");
+            t.open = true;
+            t.vof += &format!(r#", "motion": {{ "centre": [0.6, 0, 0.4], "rampTime": 1.4, "rotation": {{ "z": [ {{ "amplitude": {roll}, "period": {period} }} ] }} }}"#);
+            let r = go(&t, true, 0.8 * fill, HOT, None);
+            let what = format!("{fill} full, {roll} degrees in {period} s, gas of {gas} kg/m3");
+            g.below(&format!("{what}: seconds of breaking"), r.last().broke, 0.0);
+            let least = r.mean(1.0, |_| true, |q| q.loss).0;
+            g.note(&format!("{what}: mean loss after 1 s {least:.2e} W/kg, largest ratio {:.2}", r.heat.iter().fold(0.0f64, |m, q| m.max(q.near))));
+        }
+    }
+    // The mesh's own loss: with walls all round it is more, 8 s, and on 54 cells neither breaks.
+    g.judge(&["0.3 full, 3 degrees in 1 s, gas of 80 kg/m3: seconds of breaking"]);
+}
+
+fn still(g: &mut Gate, what: &str, gas: &str, warm: &str, sway: &str) {
     let text = r#"{ "name": "m", "mesh": { "kind": "cartesian", "bounds": { "min": [0,0,0], "max": [1,1,1] }, "cells": [32,32,32],
         "boundaries": { "xmin": "a", "xmax": "b", "ymin": "c", "ymax": "d", "zmin": "e", "zmax": "f" } },
       "physics": { "gravity": [0,0,-9.81], "buoyancy": "densityRatio" },
       "vof": { "fluid": "parahydrogen", "pressure": 240000, "phaseChange": { "model": "InterfaceHeat", "initialAge": 30 }, "gasSpace": {}, "buoyancy": true,
         "tank": { "shape": "sphere", "radius": 0.5 },
-        "motion": { "centre": [0.5,0.5,0], "rampTime": 10, "translation": { "x": [ { "amplitude": 0.001, "period": 1 } ] } } },
+        "motion": { "centre": [0.5,0.5,0], "rampTime": 10, "translation": { "SWAY": [ { "amplitude": 0.001, "period": 1 } ] } } },
       "patches": [ { "match": ".*", "kind": "wall", "T": { "type": "zeroGradient" } } ],
-      "initial": { "U": [0,0,0], "p": 0, "alpha": 0, "T": 24, "regions": [
-        { "box": { "min": [-1,-1,-1], "max": [2,2,0.6] }, "alpha": 1, "T": 20.3 }, { "box": { "min": [-1,-1,0.6], "max": [0.5,2,2] }, "T": 24.2 } ] },
-      "run": { "endTime": 8 } }"#;
-    let case = Case::parse(text, std::path::Path::new(".")).unwrap();
+      "initial": { "U": [0,0,0], "p": 0, "alpha": 0, GAS, "regions": [
+        { "box": { "min": [-1,-1,-1], "max": [2,2,0.6] }, "alpha": 1, "T": 20.3 }, WARM ] },
+      "run": { "endTime": 8 } }"#.replace("SWAY", sway).replace("GAS", gas).replace("WARM", warm);
+    let case = Case::parse(&text, std::path::Path::new(".")).unwrap();
     let (own, mut s) = (case.clone(), Solver::new(case, Options::default()).unwrap());
     let v0 = columns(&own, &s.initial_row().unwrap())[10];
     let (mut broke, mut loss, mut age) = (0.0, 0.0f64, 0.0);
@@ -449,10 +496,9 @@ fn x6_a_liquid_that_hardly_moves_does_not_break() {
         (broke, loss, age) = (q.broke, loss.max(q.loss), q.age);
         Ok(())
     }).unwrap();
-    g.note(&format!("the gas loses up to {loss:.1e} W/kg of the liquid"));
-    g.below("seconds of breaking", broke, 0.0);
-    g.below("the layer's age after 8 s against 38 s", (age / 38.0 - 1.0).abs(), 0.05);
-    g.judge(&[]);
+    g.note(&format!("{what}the gas loses up to {loss:.1e} W/kg of the liquid"));
+    g.below(&format!("{what}seconds of breaking"), broke, 0.0);
+    g.below(&format!("{what}the layer's age after 8 s against 38 s"), (age / 38.0 - 1.0).abs(), 0.05);
 }
 
 #[test]

@@ -202,6 +202,51 @@ fn m2_a_map_killed_and_started_again_is_the_whole_one() {
     assert!(!said(&o).contains("done already"), "{}", said(&o));
 }
 
+/// M4: a tank whose motions all have the size 0 is solved once for each filling, whatever
+/// their periods; every row stays, and is what the condition gives by itself.
+#[test]
+fn m4_a_still_tank_is_solved_once() {
+    let dir = place("still");
+    let case = dir.join("voyage.jsonc");
+    std::fs::write(&case, tank("", 0.4, [1.4, 2.0])).unwrap();
+    let out = dir.join("map");
+    let (c, d) = (case.display().to_string(), out.display().to_string());
+    let args = ["map", &c, "-out", &d, "-histories", "-lang", "en", "-over", "fill=0.4,0.7", "-over", "roll.period=1,1.2,1.6", "-over", "roll.amplitude=0,3"];
+    let o = run(&[&args[..], &["-check"]].concat());
+    let text = said(&o);
+    assert!(o.status.success() && text.lines().any(|l| l == "8 of 8 can be run"), "{text}");
+    let o = run(&args);
+    let text = said(&o);
+    assert!(o.status.success() && text.contains("8 to run") && text.contains("12 of 12 rows"), "{text}");
+    let map = Csv::read(&out.join("map.csv"));
+    assert_eq!(map.rows.len(), 12);
+    let (first, last) = (map.at("trust"), map.at("sameRunAs"));
+    assert_eq!(map.names[last..], ["sameRunAs", "program"]);
+    assert!(map.rows.iter().all(|r| r[last + 1] == ofgpu_ultrafast::program_name()));
+    let as_run: Vec<&str> = map.rows.iter().map(|r| r[last].as_str()).collect();
+    assert_eq!(as_run, ["", "", "1", "", "1", "", "", "", "7", "", "7", ""]);
+    for (row, of) in [(2, 0), (4, 0), (8, 6), (10, 6)] {
+        assert_eq!(map.rows[row][first..last], map.rows[of][first..last]);
+    }
+    for (n, period) in [1.0, 1.2, 1.6].into_iter().enumerate() {
+        let alone = dir.join(format!("{n}.jsonc"));
+        std::fs::write(&alone, tank("", 0.32, [period, 0.0])).unwrap();
+        let own = dir.join(n.to_string());
+        let o = run(&[alone.to_str().unwrap(), "-out", own.to_str().unwrap()]);
+        assert!(o.status.success(), "{}", said(&o));
+        for file in ["tankHistory.csv", "tankLoads.csv"] {
+            let there = out.join("runs").join(format!("fill=0.4_roll.period={period}_roll.amplitude=0"));
+            assert!(std::fs::read(own.join(file)).unwrap() == std::fs::read(there.join(file)).unwrap(), "{file}, a period of {period} s");
+        }
+    }
+    let table = std::fs::read(out.join("map.csv")).unwrap();
+    let said_so = std::fs::read_to_string(out.join("map.md")).unwrap();
+    assert!(said_so.contains(&format!("`program`: {}", ofgpu_ultrafast::program_name())) && said_so.contains("4 rows have the figures"), "{said_so}");
+    // all of it is done: nothing is solved again
+    let o = run(&args);
+    assert!(said(&o).contains("12 of them are done already") && std::fs::read(out.join("map.csv")).unwrap() == table, "{}", said(&o));
+}
+
 #[test]
 fn a_row_that_cannot_run_stays_with_its_reason() {
     let dir = place("failed");

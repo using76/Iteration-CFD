@@ -589,7 +589,7 @@ impl Case {
         ((g * k * (k * depth).tanh()).sqrt(), area / self.spacing().iter().product::<f64>())
     }
 
-    /// Twice the kinetic energy, per kg of the liquid and in the mean of time,
+    /// Twice the kinetic energy of the liquid, per kg and in the mean of time,
     /// of the lowest wave whose steepness `k a` is `UNBROKEN` tanh(k d):
     /// g a^2/(4 d) by linear theory, d the mean depth and k that of the wave
     /// whose frequency `still` gives (THEORY.md 9.4). m2/s2.

@@ -31,6 +31,15 @@ pub mod tank;
 pub mod verify;
 pub mod wall;
 
+/// Raised when an unchanged case gives other results; THEORY.md 6.5 says what
+/// each number stands for.
+pub const NUMERICS: u32 = 13;
+
+/// Which program made a result: its name, its version, its numerics.
+pub fn program_name() -> String {
+    format!("{} {} numerics {NUMERICS}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+}
+
 /// One line for the user; nothing here is recovered from by its kind.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Error(pub String);

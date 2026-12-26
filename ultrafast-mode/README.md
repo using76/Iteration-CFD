@@ -577,6 +577,8 @@ target/release/ofgpu-ultrafast map <케이스.jsonc> -over fill=0.2:0.9:0.1 -ove
 | `checkedBy`, `checkedTo` | s | `-verify`가 쓴 것(`ofgpu-vof` 또는 `fine`)과 비교한 시간 |
 | `checkedMass`, `otherMass`, `massApart` | kg, kg | 그때까지의 증발량, 상대의 것, 차이 / 상대의 것 |
 | `pathApart`, `verdict` | | 무게중심 경로 차이의 RMS / 최대 이동, `verify.csv`의 판정 |
+| `sameRunAs` | | 움직임의 크기가 모두 0이고 나머지가 같은 조건은 한 번만 풂. 그 값을 가져온 줄의 `run`. 직접 풀었으면 비어 있음 |
+| `program` | | 푼 프로그램의 이름, 판, 수치 기법의 번호. 번호가 다르면 같은 케이스도 값이 다를 수 있음(THEORY.md 6.5) |
 
 | `warnings` | 뜻 |
 |---|---|

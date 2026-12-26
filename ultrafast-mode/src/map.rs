@@ -71,6 +71,9 @@ pub const FIGURES: [&str; 23] = [
 /// the other's, the RMS distance of the centroids' paths over the excursion,
 /// and what verify.csv says of the mass.
 pub const CHECKED: [&str; 7] = ["checkedBy", "checkedTo", "checkedMass", "otherMass", "massApart", "pathApart", "verdict"];
+/// Last: the number of the row whose run this one took its figures from, for
+/// nothing moves in either and the rest is the same; and the program.
+pub const LAST: [&str; 2] = ["sameRunAs", "program"];
 
 struct Axis {
     name: String,
@@ -419,6 +422,45 @@ struct Row {
     case: Option<Case>,
     figures: Option<Vec<String>>,
     checked: Option<Vec<String>>,
+    /// The row whose run is this one's too.
+    of: Option<usize>,
+}
+
+/// What a case in which nothing moves is but for the numbers of its motion:
+/// two with the same are one run.
+fn still(text: &str) -> Option<String> {
+    let mut v: Value = serde_json::from_str(text).ok()?;
+    let motion = v.pointer_mut("/vof/motion")?.as_object_mut()?;
+    motion.remove("rampTime");
+    for kind in ["translation", "rotation"] {
+        for h in motion.get_mut(kind).and_then(Value::as_object_mut).into_iter().flat_map(|k| k.values_mut()).filter_map(Value::as_array_mut).flatten() {
+            (h["period"], h["phase"]) = (json!(1), json!(0));
+        }
+    }
+    Some(v.to_string())
+}
+
+/// Gives the figures and files of a run to all the rows it is the run of.
+fn share(cli: &Cli, rows: &mut [Row], out: &Path) -> Result<()> {
+    let pairs: Vec<(usize, usize)> = rows.iter().enumerate().filter_map(|(i, r)| Some((i, r.of?))).collect();
+    // The first may have been another's before the ranges were changed.
+    let both = pairs.iter().map(|(i, of)| (*i, *of)).chain(pairs.iter().map(|(i, of)| (*of, *i)));
+    for (from, to) in both {
+        if rows[to].figures.is_some() || rows[from].figures.is_none() {
+            continue;
+        }
+        if cli.histories && rows[from].word("trust") != "failed" {
+            let [a, b] = [from, to].map(|i| out.join("runs").join(&rows[i].name));
+            make_dir(&b)?;
+            for e in std::fs::read_dir(&a).map_err(|e| Error(format!("{}: {e}", a.display())))? {
+                let name = e.map_err(|e| Error(e.to_string()))?.file_name();
+                std::fs::copy(a.join(&name), b.join(&name)).map_err(|e| Error(format!("{}: {e}", b.join(&name).display())))?;
+            }
+            write(&b.join("case.jsonc"), rows[to].text.as_bytes())?;
+        }
+        rows[to].figures = rows[from].figures.clone();
+    }
+    Ok(())
 }
 
 impl Row {
@@ -439,12 +481,13 @@ impl Row {
 fn csv(axes: &[Axis], rows: &[Row]) -> String {
     let quoted = |w: &str| if w.contains([',', '"']) { format!("\"{}\"", w.replace('"', "\"\"")) } else { w.to_string() };
     let names = axes.iter().map(|a| a.name.as_str());
-    let mut s = ["run"].into_iter().chain(names).chain(FIGURES).chain(CHECKED).collect::<Vec<_>>().join(",") + "\n";
+    let mut s = ["run"].into_iter().chain(names).chain(FIGURES).chain(CHECKED).chain(LAST).collect::<Vec<_>>().join(",") + "\n";
     let none = vec![String::new(); CHECKED.len()];
     for (i, r) in rows.iter().enumerate() {
         let Some(f) = &r.figures else { continue };
         let words = f.iter().chain(r.checked.as_ref().unwrap_or(&none)).map(|w| quoted(w));
-        let line: Vec<String> = [(i + 1).to_string()].into_iter().chain(r.values.iter().map(f64::to_string)).chain(words).collect();
+        let last = [r.of.map(|o| (o + 1).to_string()).unwrap_or_default(), crate::program_name()];
+        let line: Vec<String> = [(i + 1).to_string()].into_iter().chain(r.values.iter().map(f64::to_string)).chain(words).chain(last).collect();
         s += &(line.join(",") + "\n");
     }
     s
@@ -482,7 +525,7 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
     loop {
         let values: Vec<f64> = cli.axes.iter().zip(&count).map(|(a, i)| a.values[*i]).collect();
         let name = cli.axes.iter().zip(&values).map(|(a, v)| format!("{}={v}", a.name.replace(['[', ']'], ""))).collect::<Vec<_>>().join("_");
-        rows.push(Row { key: mark(format!("{same} {name}").as_bytes()), values, name, text: String::new(), case: None, figures: None, checked: None });
+        rows.push(Row { key: mark(format!("{same} {name}").as_bytes()), values, name, text: String::new(), case: None, figures: None, checked: None, of: None });
         // the last axis goes round first
         let Some(d) = (0..count.len()).rev().find(|d| count[*d] + 1 < cli.axes[*d].values.len()) else { break };
         count[d] += 1;
@@ -497,13 +540,24 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
             Err(e) => r.figures = Some(failed(&e.0)),
         }
     }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for i in 0..rows.len() {
+        let holds = rows[i].case.as_ref().and_then(|c| c.motion.as_ref()).is_some_and(|m| m.still());
+        let Some(k) = holds.then(|| still(&rows[i].text)).flatten() else { continue };
+        let first = *seen.entry(k).or_insert(i);
+        rows[i].of = (first != i).then_some(first);
+    }
+    let twins = rows.iter().filter(|r| r.of.is_some()).count();
     let Some(case) = rows.iter().find_map(|r| r.case.clone()) else {
         return fail(rows[0].word("error").to_string());
     };
     if cli.with.is_some() {
         comparable(&case, theirs.is_some())?;
     }
-    println!("map of {}: {} runs of {} x {} x {} cells to {} s", case.name, rows.len(), case.cells[0], case.cells[1], case.cells[2], case.end_time);
+    println!("map of {}: {} runs of {} x {} x {} cells to {} s", case.name, rows.len() - twins, case.cells[0], case.cells[1], case.cells[2], case.end_time);
+    if twins > 0 {
+        println!("  {} rows: in {twins} of them nothing moves, as in one before that is the same else; its run is theirs too", rows.len());
+    }
     for a in &cli.axes {
         println!("  {}: {}", a.name, a.values.iter().map(f64::to_string).collect::<Vec<_>>().join(", "));
     }
@@ -525,7 +579,7 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
     }
     if cli.check {
         let mut bad = 0;
-        for r in &mut rows {
+        for r in rows.iter_mut().filter(|r| r.of.is_none()) {
             if let Some(e) = r.case.as_ref().and_then(|c| check(c).err()) {
                 r.figures = Some(failed(&e.0));
             }
@@ -537,22 +591,24 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
         for line in periods(&cli, &rows) {
             println!("  {line}");
         }
-        println!("{} of {} can be run", rows.len() - bad, rows.len());
+        let runs = rows.len() - twins;
+        println!("{} of {runs} can be run", runs - bad);
         return Ok(bad == 0);
     }
 
     make_dir(&out)?;
     let journal = Journal(out.join("map.jsonl"));
     let found = journal.read();
-    let before = rows.iter_mut().map(|r| {
+    let known = rows.iter().filter(|r| r.figures.is_some()).count();
+    for r in &mut rows {
         let old = found.get(&r.key);
         let files = !cli.histories || out.join("runs").join(&r.name).join("tankHistory.csv").is_file();
         if let Some(f) = old.and_then(|o| o.0.as_ref()).filter(|f| f.len() == FIGURES.len() && r.figures.is_none() && (files || f[0] == "failed")) {
             r.figures = Some(f.clone());
-            return 1;
         }
-        0
-    }).sum::<usize>();
+    }
+    share(&cli, &mut rows, &out)?;
+    let before = rows.iter().filter(|r| r.figures.is_some()).count() - known;
     if before > 0 {
         println!("{before} of them are done already: {}", journal.0.display());
     }
@@ -645,7 +701,7 @@ impl Journal {
 
 /// Solves the rows that have no figures yet.
 fn run_all(cli: &Cli, rows: &mut [Row], out: &Path, journal: &Journal) -> Result<()> {
-    let left: VecDeque<usize> = (0..rows.len()).filter(|i| rows[*i].figures.is_none()).collect();
+    let left: VecDeque<usize> = (0..rows.len()).filter(|i| rows[*i].figures.is_none() && rows[*i].of.is_none()).collect();
     let n = left.len();
     if n == 0 {
         return Ok(());
@@ -703,9 +759,10 @@ fn run_all(cli: &Cli, rows: &mut [Row], out: &Path, journal: &Journal) -> Result
                     let lasting = !r.as_ref().is_err_and(|e| e.0.contains("CUDA"));
                     let r = r.unwrap_or_else(|e| failed(&e.0));
                     if lasting {
-                        journal.add(&json!({ "key": rows[i].key, "name": rows[i].name, "figures": r }))?;
+                        journal.add(&json!({ "key": rows[i].key, "name": rows[i].name, "program": crate::program_name(), "figures": r }))?;
                     }
                     rows[i].figures = Some(r);
+                    share(cli, rows, out)?;
                     let r = &rows[i];
                     let what = match r.word("trust") {
                         "failed" => format!("failed: {}", r.word("error")),
@@ -763,7 +820,8 @@ fn nearest(rows: &[Row]) -> Option<usize> {
 fn chosen(rows: &[Row], n: usize) -> Vec<usize> {
     let order = by(rows, main_figure(rows));
     let mut out: Vec<usize> = Vec::new();
-    let first = [order.first().copied(), order.get(order.len() / 2).copied(), nearest(rows)];
+    let order: Vec<usize> = order.into_iter().filter(|i| rows[*i].of.is_none()).collect();
+    let first = [order.first().copied(), order.get(order.len() / 2).copied(), nearest(rows).map(|i| rows[i].of.unwrap_or(i))];
     for i in first.into_iter().flatten().chain(order) {
         if out.len() < n && !out.contains(&i) {
             out.push(i);
@@ -901,6 +959,14 @@ fn report(cli: &Cli, case: &Case, rows: &[Row]) -> String {
         format!("조합 {}개 가운데 {}개를 풀었습니다({mesh} 셀, 각각 {} s까지). 값을 믿을 수 있는 것은 {held}개{near}, 실패한 것은 {}개입니다.\n", rows.len(), done.len(), case.end_time, bad.len()),
         format!("{} of {} combinations were solved ({mesh} cells, to {} s each). The figures of {held} can be trusted{near}; {} failed.\n", done.len(), rows.len(), case.end_time, bad.len()),
     ]));
+    let twins = rows.iter().filter(|r| r.of.is_some()).count();
+    if twins > 0 {
+        put(&l.of([
+            format!("움직임의 크기가 모두 0인 조건은 나머지가 같으면 한 번만 풀었습니다. {twins}개 줄은 `map.csv`의 `sameRunAs`에 적힌 줄의 값입니다.\n"),
+            format!("Conditions in which nothing moves are solved once where the rest is the same: {twins} rows have the figures of the row that `sameRunAs` of `map.csv` names.\n"),
+        ]));
+    }
+    put(&format!("`program`: {}\n", crate::program_name()));
     put(l.of(["| 바꾼 값 | |\n|---|---|", "| varied | |\n|---|---|"]));
     for a in &cli.axes {
         put(&format!("| `{}` | {} |", a.name, a.values.iter().map(f64::to_string).collect::<Vec<_>>().join(", ")));

@@ -228,6 +228,7 @@ fn run(cli: &Cli) -> Result<Ran> {
     if let Some(m) = &case.motion {
         m.check_end(case.end_time)?;
     }
+    println!("program: {}", ofgpu_ultrafast::program_name());
     describe(&case);
     if cli.check {
         check(&case)?;

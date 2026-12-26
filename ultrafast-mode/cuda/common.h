@@ -116,9 +116,10 @@ struct Ctl {
     // The liquid's mechanical energy (THEORY.md 9.4): over the cells, 2^-30, its
     // kinetic energy and the power of the frame's forces on it before and after
     // the transport; then per kg.
-    long long energy, power[2];
+    long long energy, power[2], own;        // own: the kinetic energy of the liquid alone
     double kinetic, half_work;              // of the step before
     double kinetic_mean, loss_mean, breaking; // over a natural period, m2/s2 and W/kg; what of the loss is breaking
+    double liquid_mean;                     // as kinetic_mean, of the liquid alone
     double lost, broke;                     // since the start: J/kg, and seconds in which the surface broke
     double near;                            // the loss over what a wave that holds may lose; above 1 the surface breaks
     double depth;                           // what conduction may have made of the sum of A sqrt(tau), cells/m s^(1/2): the heat the layer lacks
@@ -169,7 +170,7 @@ struct Globals {
     int sealed;            // the tank has walls all round: its pressure is known but for a constant
     float renew;           // 0.08 pi/sqrt(nu), THEORY.md 9.4; 0: breaking does not renew the surface
     double w1, still;      // first natural frequency, 1/s, 0 without one; area of the still surface, 1/m of a cell
-    double whole;          // twice the kinetic energy, m2/s2, up to which no wave is steep enough to break
+    double whole;          // twice the liquid's kinetic energy, m2/s2, up to which no wave is steep enough to break
     float kd[2];           // k/(rho cp), m2/s
     float vol[2];          // liquid evaporated by the heat of 1 K in a cell of the phase, cells
     int tbc[6];            // T on a side: 0 no flux, 1 held, 2 a heat flux, 3 the gas that enters

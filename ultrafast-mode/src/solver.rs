@@ -656,7 +656,7 @@ impl Solver {
         // what is owed, and in a closed tank the vapour made
         let owed_at = up(15 * parts as usize, 32);
         let kept = if case.gas.is_some() { 3 } else { 2 };
-        let longs = gpu.zeros::<i64>(if case.heat.is_some() { owed_at + kept * full } else { 9 * parts as usize })?;
+        let longs = gpu.zeros::<i64>(if case.heat.is_some() { owed_at + kept * full } else { 10 * parts as usize })?;
         let ctl = gpu.zeros::<Ctl>(1)?;
         let ring = gpu.zeros::<Row>(RING)?;
         (g.part, g.ipart, g.ctl, g.ring) = (doubles.at, longs.at, ctl.at, ring.at);
