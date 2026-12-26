@@ -1106,7 +1106,7 @@ export interface ResultsResponse {
   hasPolyMesh: boolean
   hasVtu: boolean
   times: Array<{ label: string; value: number; fields: string[] }>
-  /** Time folders of an earlier run of this case: on disk, and not among `times`. */
+  /** Time folders of an earlier run of this case, and its files in a folder that both wrote (`0.5/T`): on disk, and not among `times`. */
   leftOut: string[]
   vtk: Array<{ path: string; kind: 'pvd' | 'vtu' | 'vtp' | 'vti' }>
   cellCount: number | null

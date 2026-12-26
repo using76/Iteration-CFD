@@ -21,7 +21,7 @@ import { makeDeps, textOf, toolResultsOf, until } from '../agent/test-util.js'
 import { CAD_BUILD_H_M, CAD_EVALUATOR, STUB_REPEAT_BAND, studyDir } from './cadLoop.js'
 import type { ToolContext } from './context.js'
 import { runTool } from './index.js'
-import { pythonCommand } from './pytool.js'
+import { cadPythonEnv, pythonCommand } from './pytool.js'
 import { spawnCapture } from './shell.js'
 
 vi.setConfig({ testTimeout: 300_000, hookTimeout: 300_000 })
@@ -116,7 +116,7 @@ beforeAll(async () => {
       'import os, sys; import reqs, loop; d = os.path.abspath(sys.argv[1]); os.makedirs(d, exist_ok=True); reqs.write_locked(d, loop._fx_doc()); print("locked")',
       path.join(ws.root, 'cad', 'v1_nominal', 'requirements'),
     ],
-    { cwd: cad, timeoutMs: 300_000 },
+    { cwd: cad, timeoutMs: 300_000, env: await cadPythonEnv(ws.config) },
   )
   expect(r.exitCode).toBe(0)
   expect(fs.existsSync(path.join(ws.root, 'cad', 'v1_nominal', 'requirements', 'requirements.lock'))).toBe(true)
@@ -342,7 +342,7 @@ describe('cad loop tools', () => {
         '-c',
         'import json, sys; import loop, readiness; sys.stdout.reconfigure(encoding="utf-8"); print(json.dumps({"band": loop.STUB_REPEAT_BAND, "evaluators": list(loop.EVALUATORS), "h": readiness.H_SELFTEST_M}))',
       ],
-      { cwd: path.join(ws.root, 'tools', 'cad'), timeoutMs: 120_000 },
+      { cwd: path.join(ws.root, 'tools', 'cad'), timeoutMs: 120_000, env: await cadPythonEnv(ws.config) },
     )
     expect(r.exitCode).toBe(0)
     const py = JSON.parse(r.stdout.trim()) as { band: number; evaluators: string[]; h: number }

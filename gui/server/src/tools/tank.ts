@@ -10,9 +10,9 @@ import { createHash } from 'node:crypto'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import {
-  barOf, tankHitTime, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankColumnPlaces, tankExtent, tankForceBalance, tankPeriods, tankPlaceHasHeight, tankPointOn, tankWallPlaces, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
+  barOf, tankHitTime, tankSureTime, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankColumnPlaces, tankExtent, tankForceBalance, tankPeriods, tankPlaceHasHeight, tankPointOn, tankWallPlaces, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
   paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, withTankSea, WALL_U_START, withBoilingDefault, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankHistory, type TankHitRule, type TankImpact, type TankWallPlace, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
-  TANK_MG, tankTakesMg, withTankPreconditioner, withTankPressure,
+  TANK_EXAMPLE_IDS, TANK_EXAMPLE_IS, tankExample, TANK_MG, tankTakesMg, withTankPreconditioner, withTankPressure,
 } from '@cfd/shared'
 import { applyEdits, modify } from 'jsonc-parser'
 import { z } from 'zod'
@@ -84,10 +84,14 @@ export const checkTank = (abs: string, ctx: ToolContext): Promise<TankCheck> => 
 
 /** A short call of the fast program that uses no GPU, and what it printed. */
 export function askFastProgram(args: string[], ctx: ToolContext): Promise<TankCheck> {
-  const exe = fastProgram(ctx)
+  return runFastProgram(fastProgram(ctx), args, ctx.workspaceRoot)
+}
+
+/** As askFastProgram, for the case checks, which know the program and no configuration. */
+export function runFastProgram(exe: string | null, args: string[], cwd: string): Promise<TankCheck> {
   if (!exe) return Promise.resolve({ ran: false, ok: false, lines: ['ofgpu-ultrafast is not built on this machine, so the file was checked against the schema alone'] })
   return new Promise((resolve) => {
-    execFile(exe, args, { cwd: ctx.workspaceRoot, timeout: 60_000, windowsHide: true, env: scrubbedEnv(process.env), maxBuffer: 1 << 22 }, (err, stdout, stderr) => {
+    execFile(exe, args, { cwd, timeout: 60_000, windowsHide: true, env: scrubbedEnv(process.env), maxBuffer: 1 << 22 }, (err, stdout, stderr) => {
       const lines = `${stdout}\n${stderr}`.split(/\r?\n/).filter((l) => l.trim() !== '')
       resolve({ ran: true, ok: !err, lines: lines.length ? lines : [err ? errorMessage(err) : ''] })
     })
@@ -176,7 +180,7 @@ async function historyOf(file: string): Promise<TankHistory | null> {
   return table
 }
 
-async function result(kind: TankResultKind, dir: string, ctx: ToolContext, opts: { endTime: number | null; rho: number | null; caseTime: number; run: RunInfo | null; period: number | null; short: number | null; places: ReturnType<typeof tankColumnPlaces> }): Promise<TankResult | null> {
+async function result(kind: TankResultKind, dir: string, ctx: ToolContext, opts: { endTime: number | null; rho: number | null; caseTime: number; run: RunInfo | null; period: number | null; short: number | null; sure: number | null; places: ReturnType<typeof tankColumnPlaces> }): Promise<TankResult | null> {
   const file = path.join(ctx.workspaceRoot, dir, 'tankHistory.csv')
   const whole = await historyOf(file)
   if (!whole?.rows.length) return null
@@ -196,13 +200,13 @@ async function result(kind: TankResultKind, dir: string, ctx: ToolContext, opts:
     kind, dir, source: `${dir}/tankHistory.csv`, history: thinTankHistory(whole, TANK_PLOT_ROWS), reached, endTime,
     state: live ? 'running' : endTime !== null && reached < endTime * (1 - 1e-6) ? 'stopped' : 'whole',
     runId: run?.id ?? null, stale: opts.caseTime > (run ? Date.parse(run.startedAt) : (await fsp.stat(file)).mtimeMs), said: words.said,
-    broke, liquidMass, ...(await loadsOf(dir, ctx, { whole, breaking, live, since: run ? Date.parse(run.startedAt) : null, log, period: opts.period, short: opts.short, places: opts.places })), walls: tankWallHeat(whole), boilOff: tankBoilOff({ history: whole, reached, liquidMass, broke }),
+    broke, liquidMass, ...(await loadsOf(dir, ctx, { whole, breaking, live, since: run ? Date.parse(run.startedAt) : null, log, period: opts.period, short: opts.short, sure: opts.sure, places: opts.places })), walls: tankWallHeat(whole), boilOff: tankBoilOff({ history: whole, reached, liquidMass, broke }),
     viewer: names.some((n) => n.endsWith('.pvd')) ? `${dir}/${names.find((n) => n.endsWith('.pvd'))}` : names.some((n) => /^\d/.test(n)) ? dir : null,
   }
 }
 
 /** What the run wrote of the forces and pressures; a table that an earlier run left there is not this one's. */
-async function loadsOf(dir: string, ctx: ToolContext, q: { whole: TankHistory; breaking: number; live: boolean; since: number | null; log: string[]; period: number | null; short: number | null; places: ReturnType<typeof tankColumnPlaces> }): Promise<Pick<TankResult, 'loads' | 'pressures'>> {
+async function loadsOf(dir: string, ctx: ToolContext, q: { whole: TankHistory; breaking: number; live: boolean; since: number | null; log: string[]; period: number | null; short: number | null; sure: number | null; places: ReturnType<typeof tankColumnPlaces> }): Promise<Pick<TankResult, 'loads' | 'pressures'>> {
   const folder = path.join(ctx.workspaceRoot, dir)
   const time = (name: string) => fsp.stat(path.join(folder, name)).then((s) => s.mtimeMs, () => null)
   const history = (await time('tankHistory.csv')) ?? 0
@@ -219,7 +223,7 @@ async function loadsOf(dir: string, ctx: ToolContext, q: { whole: TankHistory; b
   const times = q.breaking < 0 ? [] : q.whole.rows.filter((r) => (r[q.breaking] ?? 0) > 0).map((r) => r[0] ?? 0)
   // The row of the history that is nearest to a time.
   const near = (at: number) => q.breaking >= 0 && (q.whole.rows.reduce((m, r) => (Math.abs((r[0] ?? 0) - at) < Math.abs((m[0] ?? 0) - at) ? r : m), q.whole.rows[0])[q.breaking] ?? 0) > 0
-  const rule: TankHitRule = { short: q.short, broke: (from, to) => times.some((t) => t >= from && t <= to) || near((from + to) / 2) }
+  const rule: TankHitRule = { short: q.short, sure: q.sure, broke: (from, to) => times.some((t) => t >= from && t <= to) || near((from + to) / 2) }
   const hits = a?.hits(rule)
   return {
     loads: a && { source: `${dir}/tankLoads.csv`, ...a.loads, force: { ...a.loads.force, impact: hits!.force }, moment: { ...a.loads.moment, impact: hits!.moment }, balance: said ?? (table && { ...table, window: table.worst === null ? null : q.period, by: 'table' }), walls: a.loads.walls.map((w, i) => ({ ...w, impact: hits!.walls[i], ...(q.places.get(w.name) ?? { place: null, plate: null }) })) },
@@ -257,7 +261,7 @@ export async function tankResults(input: string, ctx: ToolContext): Promise<Tool
   const endTime = typeof json?.run?.endTime === 'number' ? json.run.endTime : null
   const stem = r.path.rel.replace(/\.jsonc$/i, '')
   const periods = read.ok ? tankPeriods(read.form) : { along: null, across: null }
-  const loads = { period: Math.max(periods.along ?? 0, periods.across ?? 0) || null, short: read.ok ? tankHitTime(read.form) : null, places: tankColumnPlaces(json, read.ok ? read.frame.axes : [0, 1, 2]) }
+  const loads = { period: Math.max(periods.along ?? 0, periods.across ?? 0) || null, short: read.ok ? tankHitTime(read.form) : null, sure: read.ok ? null : tankSureTime(json), places: tankColumnPlaces(json, read.ok ? read.frame.axes : [0, 1, 2]) }
   const own = async (kind: TankResultKind, dir: string) => result(kind, dir, ctx, { endTime, rho, caseTime, run: runOf(dir, ctx), ...loads })
   const results = (await Promise.all([own('fast', `${stem}_ultrafast`), own('accurate', await accurateOutput(ctx.workspaceRoot, r.path.rel))])).filter((x) => x !== null)
 
@@ -294,6 +298,7 @@ const n = z.number().nullable()
 const SetSchema = z.object({
   path: z.string().describe('Workspace-relative .jsonc file, e.g. cases/myTank.jsonc'),
   create: z.boolean().describe('true: make a new tank there; false: change the tank in the file, which keeps its comments'),
+  example: z.enum(TANK_EXAMPLE_IDS).nullable().describe("New tank only: begin from a tank like one that exists, and change with the other parameters what the user states. labNitrogen: an upright laboratory cylinder of liquid nitrogen, 0.8 m; shipHydrogen: a ship's lying tank of liquid hydrogen, 1,250 m3; shipCarbonDioxide: a ship's tank of liquid carbon dioxide, 3,750 m3. The answer names which numbers are published, by whom, and which are our choice: tell the user both, and that it is not that ship. null: the plain box"),
   fluid: z.enum([...TANK_CRYOGENS, 'LN2', 'LH2', 'LCO2', 'water']).nullable().describe("Liquid and its vapour, with the numbers of ofgpu-ultrafast's table at the tank's pressure. LN2 = nitrogen, LH2 = parahydrogen (stored liquid hydrogen), LCO2 = carbonDioxide; without pressure_bar at 1.01325 bar, carbon dioxide at 7 bar"),
   pressure_bar: n.describe('ABSOLUTE pressure of the tank, bar (gauge + 1.013): it sets the boiling point and every number of the two phases. Carbon dioxide has no liquid under 5.18 bar'),
   writeNumbers: z.boolean().nullable().describe('true: a case that names its fluid (vof.fluid) gets the numbers instead, so that ofgpu-vof runs it too'),
@@ -433,10 +438,12 @@ const NO_BOILING = {
 export const tankSet: ToolDef<typeof SetSchema> = {
   name: 'tank_set',
   description:
-    'Make a sloshing tank or change one, in plain terms instead of JSON: fluid by name and absolute pressure (nitrogen, para- or normal hydrogen, carbon dioxide, methane, oxygen; or water), shape and size, percent full, motion (roll, pitch, sway, surge, heave by amplitude and period; or a sea by wave height, period and heading with the file of what the ship answers, which the user has to give), evaporation, a closed tank whose pressure rises, with a vent, buoyancy, walls (insulated, held at a temperature, a stated flux, or heat from outside through insulation, with a heat of their own), boiling at them, the force on the tank and pressure points on its walls, cell size, end time. null leaves a thing as it is (a new tank starts as 2 x 1 x 1 m, half full of liquid nitrogen, rolling 3 degrees every 2 s, evaporation on). The file keeps its comments and unknown keys, is checked by the schema and by ofgpu-ultrafast -check, and the answer has the form as written with its notes: pass the warnings on. Then run it: run_start ofgpu-ultrafast (fast, seconds), ofgpu-vof (accurate, minutes to hours; not for round tanks, baffles, a closed tank, buoyancy, boiling or walls with an outside, a heat or a layer of their own) or ofgpu-ultrafast-verify with -with ofgpu-vof (-fine for those: a check of the cells, not a second opinion).',
+    'Make a sloshing tank or change one, in plain terms instead of JSON: fluid by name and absolute pressure (nitrogen, para- or normal hydrogen, carbon dioxide, methane, oxygen; or water), shape and size, percent full, motion (roll, pitch, sway, surge, heave by amplitude and period; or a sea by wave height, period and heading with the file of what the ship answers, which the user has to give), evaporation, a closed tank whose pressure rises, with a vent, buoyancy, walls (insulated, held at a temperature, a stated flux, or heat from outside through insulation, with a heat of their own), boiling at them, the force on the tank and pressure points on its walls, cell size, end time. null leaves a thing as it is (a new tank starts as 2 x 1 x 1 m, half full of liquid nitrogen, rolling 3 degrees every 2 s, evaporation on; or begins from `example`, a laboratory cylinder of nitrogen or a tank of a ship with hydrogen or carbon dioxide). The file keeps its comments and unknown keys, is checked by the schema and by ofgpu-ultrafast -check, and the answer has the form as written with its notes: pass the warnings on. Then run it: run_start ofgpu-ultrafast (fast, seconds), ofgpu-vof (accurate, minutes to hours; not for round tanks, baffles, a closed tank, buoyancy, boiling or walls with an outside, a heat or a layer of their own) or ofgpu-ultrafast-verify with -with ofgpu-vof (-fine for those: a check of the cells, not a second opinion).',
   schema: SetSchema,
   async run(input, ctx) {
-    let form = newTankForm()
+    if (input.example && !input.create) return fail('INVALID', 'example begins a new tank: state create true and a file that is not there yet')
+    const from = input.example ? tankExample(input.example) : null
+    let form = from?.form ?? newTankForm()
     let baseHash: string | null = null
     if (!input.create) {
       const r = await readTank(input.path, ctx)
@@ -447,8 +454,8 @@ export const tankSet: ToolDef<typeof SetSchema> = {
       form = had.form
       baseHash = had.hash
     } else form = { ...form, name: path.basename(input.path).replace(/\.jsonc$/i, '') || 'tank' }
-    // A new tank holds liquid nitrogen, from the table where there is one.
-    const asked = await askedFluid(form, input.create && input.fluid === null && input.pressure_bar === null ? { fluid: 'LN2', pressure_bar: null } : input, ctx)
+    // A new tank holds liquid nitrogen, from the table where there is one; an example has its own fluid and pressure.
+    const asked = await askedFluid(form, input.create && !from && input.fluid === null && input.pressure_bar === null ? { fluid: 'LN2', pressure_bar: null } : input, ctx)
     if ('refused' in asked) return fail('INVALID', asked.refused)
     // The form offers neither for water; here the switch would quietly fill the tank with liquid nitrogen.
     if ((input.evaporation || input.closed || input.buoyancy || input.wall === 'outside') && (input.fluid === 'water' || (!input.create && input.fluid === null && tankFluidOf(form) === 'water'))) {
@@ -474,6 +481,11 @@ export const tankSet: ToolDef<typeof SetSchema> = {
     const lost = input.pressurePoints?.find((p) => !placeOf(next, p))
     if (lost) return fail('INVALID', `the pressure point "${lost.name}" has no place: state at_m, or a wall of this tank (${tankWallPlaces(next).map((w) => w.replace(/^plate(\d+)([-+])$/, (_, i, s) => `plate ${s === '-' ? '-' : ''}${Number(i) + 1}`)).join(', ')}) and height_m`)
     const saved = await saveTank({ path: input.path, form: next, baseHash, create: input.create }, ctx)
+    if (saved.ok && from) {
+      const say = (w: TankWords) => tankWords(w, ctx.settings.locale)
+      const list = (published: boolean) => from.facts.filter((f) => f.by.length > 0 === published).map((f) => `${say(f.what)}: ${say(f.value)}${published ? ` (${f.by.map((i) => from.sources[i].url).join(', ')})` : ''}`)
+      return { ...saved, data: { ...(saved.data as TankSaveReply), startedFrom: { example: from.id, whatItIs: say(TANK_EXAMPLE_IS), published: list(true), ourChoice: list(false), cautions: from.cautions.map(say), note: 'the numbers are of the example as it stands: what you stated in this call is in the form instead' } } }
+    }
     if (!saved.ok || input.boiling !== null || !next.evaporation?.boiling || form.evaporation?.boiling) return saved
     return { ...saved, data: { ...(saved.data as TankSaveReply), boilingSwitchedOn: 'the wall is now hot enough for liquid to boil at it, so boiling at the walls was switched on; boiling false leaves it out. Tell the user' } }
   },

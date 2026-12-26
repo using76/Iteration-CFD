@@ -14,7 +14,7 @@ import { z } from 'zod'
 import { coerceValue } from './autonomyEdit.js'
 import { TEMPLATES_DIR, TEMPLATES_LOCK } from './cadReqs.js'
 import { fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
-import { runPyTool, stderrTail } from './pytool.js'
+import { runCadTool, stderrTail } from './pytool.js'
 
 export const ADMIT_SCRIPT = 'tools/cad/admit.py'
 export const CANDIDATES_DIR = 'tools/cad/templates/candidates'
@@ -70,7 +70,6 @@ export const ADM_RETRY_CLASS: Record<(typeof ADM_RULES)[number], 'execution' | '
 export const CAD_AUTHOR_RULE_IDS = ['CAD-AUTHOR-ID', 'CAD-AUTHOR-TYPE', 'CAD-AUTHOR-DONE', 'CAD-AUTHOR-CAP', 'CAD-AUTHOR-SAME'] as const
 
 type Json = Record<string, unknown>
-const PYTHON_ENV = { PYTHONIOENCODING: 'utf-8' }
 /** admit.py freeze prints "<ID>: <message>" on stderr for a refusal exit (cadEdit.ts's pattern). */
 const REFUSAL_RE = /^(?:(?:reqs|loop): )?([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+): (.*)$/m
 
@@ -316,7 +315,7 @@ export const cadTemplatePropose: ToolDef<typeof ProposeSchema> = {
     let detail: string
     let refusedResult: ToolResult | null = null
 
-    const pr = await runPyTool(ctx, ADMIT_SCRIPT, ['check', written.file, recAbs], { timeoutMs: ADMIT_TIMEOUT_MS, env: PYTHON_ENV })
+    const pr = await runCadTool(ctx, ADMIT_SCRIPT, ['check', written.file, recAbs], { timeoutMs: ADMIT_TIMEOUT_MS })
     if (!pr.ok) {
       const e = pr.result.error
       detail = `admit.py did not finish: ${e?.code ?? 'TOOL_FAILED'} ${e?.message ?? ''}`.trim()
@@ -534,9 +533,8 @@ export const cadTemplateFreeze: ToolDef<typeof FreezeSchema> = {
     if (!checked.ok) return checked.refusal
     const c = checked.checks
     const by = approvedBy()
-    const pr = await runPyTool(ctx, ADMIT_SCRIPT, ['freeze', c.candidateAbs, c.recordAbs, '--by', by, '--lock', path.join(ctx.workspaceRoot, TEMPLATES_LOCK)], {
+    const pr = await runCadTool(ctx, ADMIT_SCRIPT, ['freeze', c.candidateAbs, c.recordAbs, '--by', by, '--lock', path.join(ctx.workspaceRoot, TEMPLATES_LOCK)], {
       timeoutMs: 120_000,
-      env: PYTHON_ENV,
     })
     if (!pr.ok) {
       const e = pr.result.error

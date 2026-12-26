@@ -345,9 +345,23 @@ export function tankHitTime(f: TankForm): number | null {
   return at.length ? TANK_HIT_SHARE * Math.min(...at) : null
 }
 
+/**
+ * With `tankHitTime` unknown, as in a case that the form cannot read: a largest value that lasts this long is no hit, s,
+ * whatever the liquid's own period is, for the rule takes the shorter of the two. One that lasts less may be the swell of a
+ * liquid that sways faster than it is shaken, and stays unknown (docs/17 C415). Null: no period in the case's `motion`.
+ */
+export function tankSureTime(json: unknown): number | null {
+  const o = (v: unknown): Record<string, unknown> => (typeof v === 'object' && v !== null ? (v as Record<string, unknown>) : {})
+  const motion = o(o(o(json).vof).motion)
+  const T = [motion.translation, motion.rotation].flatMap((m) => Object.values(o(m)).flat().map(o)).filter((h) => h.amplitude !== 0 && typeof h.period === 'number' && h.period > 0).map((h) => h.period as number)
+  return T.length ? TANK_HIT_SHARE * Math.min(...T) : null
+}
+
 export interface TankHitRule {
   /** `tankHitTime`, s. */
   short: number | null
+  /** `tankSureTime`, s, for when `short` is null. */
+  sure?: number | null
   /** Whether the surface broke between two times. */
   broke: (from: number, to: number) => boolean
 }
@@ -379,7 +393,7 @@ export function tankHit(t: ArrayLike<number>, dt: ArrayLike<number> | null, p: A
   if (rule.broke(t[seen.a], t[seen.b - 1])) return 'broke'
   if (p[top] - mean < LEVEL * p[top]) return null
   if (half.b - half.a < TANK_IMPACT_STEPS) return 'steps'
-  if (rule.short === null) return 'noPeriod'
+  if (rule.short === null) return rule.sure && peak.lasts >= rule.sure ? null : 'noPeriod'
   // Of a peak at an end of the table one side alone is seen. A swell still rising there takes half of a young table by this
   // measure, and that may be shorter than any swell: such a peak is a hit when it takes less than a quarter.
   const cut = peak.a === 0 || peak.b === n

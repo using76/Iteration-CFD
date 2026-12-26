@@ -5,11 +5,11 @@
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { parseTankRao, tankSeaLines, tankSeaProbe, tankSeaSaid, type TankForm, type TankRaoFile, type TankSeaReply } from '@cfd/shared'
+import { newTankForm, parseTankRao, withTankSea, type TankCheck, type TankSea, tankSeaLines, tankSeaProbe, tankSeaSaid, type TankForm, type TankRaoFile, type TankSeaReply } from '@cfd/shared'
 import { isHiddenDir } from '../workspace/paths.js'
 import { okResult, type ToolContext, type ToolResult } from './context.js'
 import { resolveTool } from './paths.js'
-import { askFastProgram } from './tank.js'
+import { askFastProgram, runFastProgram } from './tank.js'
 
 const NAMES = /\.(txt|csv|dat|rao)$/i
 const MOST_BYTES = 2_000_000
@@ -59,16 +59,39 @@ export async function tankSea(input: { path: string; form: TankForm }, ctx: Tool
   const out: TankSeaReply = { files, ship, said: null, lines: [], refused: null }
   // Without a whole ship's file there is nothing to ask.
   if (!sea?.rao || !ship?.rao || !(sea.Hs > 0 && sea.Tp > 0 && input.form.endTime > 0)) return okResult(out)
+  const check = await probeSea(input.form, path.resolve(dir, sea.rao), (args) => askFastProgram(args, ctx))
+  out.said = check.ran && check.ok ? tankSeaSaid(check.lines) : null
+  out.lines = check.ok ? tankSeaLines(check.lines) : []
+  if (!out.said) out.refused = check.ran && check.ok ? 'this ofgpu-ultrafast is older than its sea' : check.lines.join(' ')
+  return okResult(out)
+}
+
+/** The program's -check of a plain tank of the form's size in the form's sea. */
+async function probeSea(form: TankForm, raoAbs: string, ask: (args: string[]) => Promise<TankCheck>): Promise<TankCheck> {
   const at = await fsp.mkdtemp(path.join(os.tmpdir(), 'tank-sea-'))
   try {
     const file = path.join(at, 'sea.jsonc')
-    await fsp.writeFile(file, tankSeaProbe(input.form, slashed(path.resolve(dir, sea.rao))), 'utf8')
-    const check = await askFastProgram([file, '-check'], ctx)
-    out.said = check.ran && check.ok ? tankSeaSaid(check.lines) : null
-    out.lines = check.ok ? tankSeaLines(check.lines) : []
-    if (!out.said) out.refused = check.ran && check.ok ? 'this ofgpu-ultrafast is older than its sea' : check.lines.join(' ')
+    await fsp.writeFile(file, tankSeaProbe(form, slashed(raoAbs)), 'utf8')
+    return await ask([file, '-check'])
   } finally {
     await fsp.rm(at, { recursive: true, force: true })
   }
-  return okResult(out)
+}
+
+/**
+ * Why the program does not take the sea of a case whose own keys and ship's file are in order, such as a wave whose energy
+ * lies past the periods of that file (docs/17 C431): its words, null when it takes it, or `unasked` without a program.
+ */
+export async function seaRefusal(json: unknown, dir: string, exe: string | null): Promise<string | null | 'unasked'> {
+  const { vof, run } = json as { vof: { motion: { spectrum: TankSea; rampTime?: number | null } }; run?: { endTime?: unknown } }
+  const s = vof.motion.spectrum
+  if (!exe || !s.rao) return 'unasked'
+  const endTime = Number(run?.endTime)
+  if (!(endTime > 0)) return null
+  const plain = { ...newTankForm(), endTime }
+  const sea: TankSea = { Hs: s.Hs, Tp: s.Tp, heading: s.heading, rao: s.rao, seed: s.seed ?? null, gamma: s.gamma ?? null, duration: s.duration ?? null, ramp: vof.motion.rampTime ?? null }
+  const raoAbs = slashed(path.resolve(dir, s.rao))
+  const check = await probeSea({ ...plain, motion: withTankSea(plain, sea) }, raoAbs, (args) => runFastProgram(exe, args, os.tmpdir()))
+  if (check.ok) return null
+  return check.lines.join(' ').replaceAll(raoAbs, s.rao).replaceAll(raoAbs.split('/').join(path.sep), s.rao).replace(/^ofgpu-ultrafast: (vof\.motion\.spectrum: )?/, '')
 }

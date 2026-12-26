@@ -25,6 +25,8 @@ export interface TankFormViewProps {
   fluids?: TankFluids
   /** The ship's files, and the ship in this sea. */
   sea?: TankSeaProps
+  /** Above the cards of a new tank: what it begins as. */
+  start?: ReactNode
 }
 
 export interface TankFluids {
@@ -310,7 +312,7 @@ export function MotionCard({ form: f, t, onChange, sea }: TankFormViewProps) {
           onChange={(v) => v !== kind && onChange({ ...f, motion: v === 'still' ? null : v === 'sea' ? withTankSea(f, {}) : { pivot: [0, 0, 0], ramp: guess(), table: null, sea: null, moves: { surge: [], sway: [], heave: [], roll: [{ amplitude: 3, period: guess(), phase: 0 }], pitch: [], yaw: [] } } })}
         />
       </Row>
-      {m?.sea ? <SeaPart form={f} sea={m.sea} t={t} onChange={onChange} reply={sea?.reply ?? null} onAgain={sea?.onAgain ?? (() => {})} /> : null}
+      {m?.sea ? <SeaPart form={f} sea={m.sea} t={t} onChange={onChange} reply={sea?.reply ?? null} onAgain={sea?.onAgain ?? (() => {})} onTake={sea?.onTake} /> : null}
       {m && !m.table && !m.sea
         ? TANK_MOVES.flatMap((move) =>
             m.moves[move].map((h, i) => (
@@ -762,6 +764,7 @@ export function DetailsCard({ form: f, t, onChange }: TankFormViewProps) {
 export function TankFormView(p: TankFormViewProps) {
   return (
     <div className="tank-form" data-testid="tank-form">
+      {p.start}
       <ShapeCard {...p} />
       <FillCard {...p} />
       <MotionCard {...p} />

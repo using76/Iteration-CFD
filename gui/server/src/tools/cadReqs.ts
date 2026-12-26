@@ -13,7 +13,7 @@ import { z } from 'zod'
 import { APPROVAL_TTL_MS } from '../agent/approvals.js'
 import { coerceValue } from './autonomyEdit.js'
 import { fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
-import { runPyTool, stderrTail, type PyToolRun } from './pytool.js'
+import { runCadTool, stderrTail, type PyToolRun } from './pytool.js'
 
 export const REQS_SCRIPT = 'tools/cad/reqs.py'
 export const TEMPLATES_DIR = 'tools/cad/templates'
@@ -29,7 +29,7 @@ export function requirementsDir(studyId: string): string {
 
 /** One reqs.py call: absolute C:/... arguments, utf-8, the CAD budget. */
 async function pyCall(ctx: ToolContext, args: string[]): Promise<{ ok: true; run: PyToolRun } | { ok: false; result: ReturnType<typeof fail> }> {
-  return runPyTool(ctx, REQS_SCRIPT, args, { timeoutMs: CAD_REQS_TIMEOUT_MS, env: { PYTHONIOENCODING: 'utf-8' } })
+  return runCadTool(ctx, REQS_SCRIPT, args, { timeoutMs: CAD_REQS_TIMEOUT_MS })
 }
 
 const sha256Hex = (data: Buffer | string): string => crypto.createHash('sha256').update(data).digest('hex')

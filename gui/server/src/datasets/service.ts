@@ -706,7 +706,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
   async function discover(relRoot: string): Promise<ResultsResponse> {
     const resolved = resolveInWorkspace(config.workspaceRoot, relRoot, { mustExist: true })
     const { root, caseInfo } = await rootOf(resolved.abs)
-    const { times: dirs, leftOut } = await listResultTimes(root.rootAbs, root.timeDir)
+    const { times: dirs, leftOut, oldFiles } = await listResultTimes(root.rootAbs, root.timeDir)
     // Paths come back ABSOLUTE from the discovery; a response speaks
     // workspace-relative everywhere.
     const toRel = (p: string | null): string | null => (p !== null ? toWorkspaceRel(config.workspaceRoot, p) : null)
@@ -717,7 +717,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
       hasPolyMesh: root.hasPolyMesh,
       hasVtu: root.vtk.some((v) => v.kind !== 'vtp'),
       times: dirs.map((d, i) => ({ label: d.name, value: d.value ?? i, fields: d.fields })),
-      leftOut: leftOut.map((d) => d.name),
+      leftOut: [...leftOut.map((d) => d.name), ...oldFiles],
       vtk: root.vtk.map((v) => ({ path: toWorkspaceRel(config.workspaceRoot, v.abs), kind: v.kind })),
       cellCount: await cellCountOf(root, caseInfo),
       regions,

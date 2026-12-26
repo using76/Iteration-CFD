@@ -14,7 +14,7 @@ import { coerceValue } from './autonomyEdit.js'
 import { TEMPLATES_DIR, TEMPLATES_LOCK } from './cadReqs.js'
 import { CAD_BUILD_TIMEOUT_MS, CAD_LOOP_TIMEOUT_MS, LOOP_SCRIPT, STUDIES_REGISTRY, STUDY_ID_RE, studyDir } from './cadLoop.js'
 import { fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
-import { runPyTool, stderrTail } from './pytool.js'
+import { runCadTool, stderrTail } from './pytool.js'
 
 export const EDIT_SCHEMA = 'cad-edit/1'
 export const EDITS_LOG_SCHEMA = 'cad-edits/1'
@@ -30,7 +30,6 @@ export function editsLog(id: string): string {
 }
 
 type Json = Record<string, unknown>
-const PYTHON_ENV = { PYTHONIOENCODING: 'utf-8' }
 /** loop.py prints "<ID>: <message>" on stderr for a refusal exit (reqs.py: "reqs: <ID>: <message>"). */
 const REFUSAL_RE = /^(?:(?:reqs|loop): )?([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+): (.*)$/m
 const POINTER_PREFIX = '/params/'
@@ -468,7 +467,7 @@ export const cadProposeEdit: ToolDef<typeof ProposeSchema> = {
     let regressed: string[] = []
     let refusedResult: ToolResult | null = null
 
-    const pr = await runPyTool(ctx, LOOP_SCRIPT, ['intake', studyAbs, written.file, '--registry', registryAbs], { timeoutMs: CAD_LOOP_TIMEOUT_MS, env: PYTHON_ENV })
+    const pr = await runCadTool(ctx, LOOP_SCRIPT, ['intake', studyAbs, written.file, '--registry', registryAbs], { timeoutMs: CAD_LOOP_TIMEOUT_MS })
     if (!pr.ok) {
       ruleId = pr.result.error?.code ?? 'TOOL_FAILED'
       refusedResult = pr.result
@@ -517,7 +516,7 @@ export const cadProposeEdit: ToolDef<typeof ProposeSchema> = {
     }
     await fsp.appendFile(path.join(ctx.workspaceRoot, editsLog(input.study_id)), `${JSON.stringify(logRow)}\n`, 'utf8')
     if (refusedResult) return { ...refusedResult, data: { ...(refusedResult.data as Json), n: written.n, file: fileRel, sha256 } }
-    const st = await runPyTool(ctx, LOOP_SCRIPT, ['status', studyAbs, '--registry', registryAbs], { timeoutMs: CAD_BUILD_TIMEOUT_MS, env: PYTHON_ENV })
+    const st = await runCadTool(ctx, LOOP_SCRIPT, ['status', studyAbs, '--registry', registryAbs], { timeoutMs: CAD_BUILD_TIMEOUT_MS })
     let status: Json | null = null
     if (st.ok && st.run.exitCode === 0) {
       try {

@@ -163,3 +163,13 @@ circle.tank-line.accurate { fill: var(--tank-accurate); }
 :root[data-theme="dark"] .tank-map-cell.h10 { --c: #9dc8f7; --ink: #0b1f3a; }
 :root[data-theme="dark"] .tank-map-cell.h11 { --c: #b6d5f8; --ink: #0b1f3a; }
 :root[data-theme="dark"] .tank-map-cell.h12 { --c: #cce3fd; --ink: #0b1f3a; }
+
+/* What a new tank begins as (GUI-10). */
+.tank-starts { display: flex; flex-wrap: wrap; gap: 6px; }
+.tank-start-facts { grid-template-columns: 1fr; gap: 6px; margin: 8px 0; }
+.tank-start-facts > div { display: grid; grid-template-columns: 8.5em 1fr; gap: 10px; }
+.tank-start-facts dd { text-align: left; }
+.tank-by { font-size: var(--fs-xs); white-space: nowrap; margin-right: 6px; }
+.tank-by.chosen { color: var(--fg-muted); border: 1px solid var(--border-strong); border-radius: var(--radius-md); padding: 0 5px; }
+.tank-sources { padding-left: 1.6em; }
+.tank-take { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin: 4px 0 8px; }

@@ -213,6 +213,31 @@ describe('the folders that an earlier run left (GUI-09c, docs/17 C424)', () => {
     expect(await names('0.5')).toEqual([['0.5', '0.50001'], ['1.80098']])
   })
 
+  test('a file that the present run did not write in a folder of the same name is left out too, and counted in the same line (C429)', async () => {
+    const dir = path.join(ws, 'cases', 'a_jsonc')
+    const file = async (name: string, minutes: number) => {
+      await scalar(path.join(dir, '0.5'), name)
+      await fs.utimes(path.join(dir, '0.5', name), min(minutes), min(minutes))
+    }
+    try {
+      await file('kOld', 1)
+      run(0, 3)
+      run(10, 12)
+      await file('T', 11)
+      const r = await listResultTimes(at())
+      expect([r.times.map((t) => [t.name, t.fields]), r.leftOut.map((t) => t.name), r.oldFiles]).toEqual([[['0.5', ['T']], ['0.50001', ['T']]], ['1.80098'], ['0.5/kOld']])
+      const s = await scanSeries(await resolveResultRoot(at()))
+      expect(s.fields.map((f) => f.name)).toEqual(['T'])
+      expect(s.warnings).toEqual([{ ko: '이 케이스를 전에 돌린 결과 폴더 1개와 파일 1개는 뺐습니다(파일은 그대로 있습니다).', en: '1 result folder and 1 file of an earlier run of this case are left out (the files are still there)' }])
+      await expect(lineSample({ rootAbs: at(), rootRel: 'cases/a_jsonc', field: 'kOld', component: 'magnitude', time: '0.5', p0: [0, 0, 0], p1: [1, 0, 0], n: 3 } as never)).rejects.toThrow(/no field "kOld" at 0\.5 \(available: T; the file there is of an earlier run/)
+      // A folder asked for by its name is shown whole.
+      expect((await listResultTimes(at(), '0.5')).times[0].fields).toEqual(['T', 'kOld'])
+    } finally {
+      await fs.rm(path.join(dir, '0.5', 'kOld'), { force: true })
+      await put('0.5', 1)
+    }
+  })
+
   test('nothing is hidden by a run that went on, waits, wrote nothing, only checked, or is not known', async () => {
     const all = [['0.5', '0.50001', '1.80098'], []]
     expect(await names()).toEqual(all)

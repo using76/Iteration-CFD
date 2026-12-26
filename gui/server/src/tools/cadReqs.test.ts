@@ -16,7 +16,7 @@ import { makeDeps, toolResultsOf, until } from '../agent/test-util.js'
 import { cadRequirementsPropose, CONDITION_NULLABLE, ConditionSchema, FLOW_NULLABLE, FlowSchema, OPP_NULLABLE, OppSchema, ROW_NULLABLE, RowSchema, TICK_SOURCES } from './cadReqs.js'
 import type { ToolContext } from './context.js'
 import { runTool, toolDefinitions } from './index.js'
-import { pythonCommand } from './pytool.js'
+import { cadPythonEnv, pythonCommand } from './pytool.js'
 import { spawnCapture } from './shell.js'
 
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 })
@@ -40,7 +40,7 @@ async function vocabSha(): Promise<string> {
   const out = path.join(ws.tmp, `vocab-${Math.random().toString(36).slice(2)}.json`)
   const r = await spawnCapture(
     [pythonCommand(ws.config), path.join(ws.root, 'tools', 'cad', 'reqs.py'), 'vocab', path.join(ws.root, 'tools', 'cad', 'templates', 'nozzle_contraction'), out],
-    { cwd: ws.root, timeoutMs: 60_000 },
+    { cwd: ws.root, timeoutMs: 60_000, env: await cadPythonEnv(ws.config) },
   )
   expect(r.exitCode).toBe(0)
   fs.rmSync(out, { force: true })
@@ -327,7 +327,7 @@ describe('cad requirements tools', () => {
   it('T11: TICK_SOURCES parity with reqs.py', async () => {
     const r = await spawnCapture(
       [pythonCommand(ws.config), '-c', 'import json, sys; import reqs; sys.stdout.reconfigure(encoding="utf-8"); print(json.dumps(list(reqs.TICK_SOURCES)))'],
-      { cwd: path.join(ws.root, 'tools', 'cad'), timeoutMs: 60_000 },
+      { cwd: path.join(ws.root, 'tools', 'cad'), timeoutMs: 60_000, env: await cadPythonEnv(ws.config) },
     )
     expect(r.exitCode).toBe(0)
     expect(JSON.parse(r.stdout.trim())).toEqual([...TICK_SOURCES])

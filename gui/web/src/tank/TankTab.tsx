@@ -3,7 +3,7 @@
 // The tank tab (GUI-02): set a tank up, run it fast or accurately, check one
 // against the other, and see what came out. The server reads and writes the case
 // file and the tables; the runs are the run manager's, as the assistant's are.
-import { newTankForm, tankExtent, type TankSeaReply, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MAP_BINARY, TANK_MG, tankCost, tankNeedsFast, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
+import { newTankForm, tankExample, tankExtent, type TankExampleId, type TankSaturated, type TankSeaReply, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MAP_BINARY, TANK_MG, tankCost, tankNeedsFast, type RunInfo, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { basename, useLocale, useNow, useT, type Translate } from '../app/hooks'
 import { tankRunLabel } from '../app/runName'
@@ -20,6 +20,8 @@ import { latest } from './tankFluids'
 import { cardLoad, estimateText, FasterCard, loadText, TankFormView, wallTime, type TankFluids } from './TankFormView'
 import { TankMapPane } from './TankMapTab'
 import { TankResultsView, TankVerifyView } from './TankResultsView'
+import { takeShipFile, type ShipShelf } from './shipFile'
+import { TankStart } from './TankStart'
 import { showTank } from './tankView'
 import { TANK_BINARIES, tankProgress, tankRunArgs, type TankAction } from './tankRun'
 import './tank.css'
@@ -60,6 +62,12 @@ function RunBar({ run, t }: { run: RunInfo; t: Translate }) {
   )
 }
 
+/** Written only where nothing of that name is: `new` is the hash of no file, so the server refuses with 409 where one is. */
+const SHELF: ShipShelf = {
+  read: (p) => api.readFile(p).then((r) => r.content),
+  write: (p, text) => api.writeFile(p, text, 'new').then(() => undefined),
+}
+
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err))
 
 const NO_ANSWER = { ko: '물성표를 읽지 못했습니다. 다시 해 보거나 다른 값을 고르세요.', en: 'The table could not be read. Try again, or choose another value.' }
@@ -79,6 +87,9 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
   const [busy, setBusy] = useState(false)
   const [frames, setFrames] = useState(30)
   const [boilingSet, setBoilingSet] = useState(false)
+  // What a new tank began as, and the table's nitrogen of the plain box, for when that is chosen again.
+  const [example, setExample] = useState<TankExampleId | null>(null)
+  const nitrogen = useRef<TankSaturated | null>(null)
   const change = (next: TankForm) => {
     const kept = withTankPressure(path ? (reply?.form ?? null) : null, form ? withBoilingDefault(form, next, !path) : next)
     if (kept.evaporation?.boiling !== form?.evaporation?.boiling) setBoilingSet(kept.evaporation?.boiling === true && !next.evaporation?.boiling)
@@ -120,6 +131,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
       if (!on) return
       setRanges(r.ranges)
       const { table } = r
+      nitrogen.current = table
       if (table) setForm((f) => (f && tankFluidOf(f) === 'LN2' ? withTankSaturated(f, table) : f))
     }).catch(() => undefined)
     return () => {
@@ -127,6 +139,12 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
       asker.drop()
     }
   }, [path, asker])
+  const begin = (id: TankExampleId | null) => {
+    forget()
+    setBoilingSet(false)
+    setExample(id)
+    setForm(id ? tankExample(id).form : nitrogen.current ? withTankSaturated(newTankForm(), nitrogen.current) : newTankForm())
+  }
   const fluids: TankFluids = {
     ranges, ask,
     onAsk: (name, pressure) => {
@@ -316,7 +334,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
           <TankMapPane path={path} form={form} dirty={dirty} run={map} going={going.length > 0} active={active} load={cardBusy} blocked={wrong ? t('tank.map.wrongForm') : seaBad !== null ? seaBad : ask !== null || !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : null} t={t} onStart={startMap} onOpenTank={(p) => useUiStore.getState().openTankTab(p)} onOpenFile={(p) => useUiStore.getState().openFile(p)} onError={(err) => setError(message(err))} />
         ) : form ? (
           <div className="tank-setup">
-            <TankFormView form={form} isNew={!path} t={t} fluids={fluids} onChange={change} boilingSet={boilingSet} sea={{ reply: sea?.reply ?? null, onAgain: () => askSea() }} />
+            <TankFormView form={form} isNew={!path} t={t} fluids={fluids} onChange={change} boilingSet={boilingSet} sea={{ reply: sea?.reply ?? null, onAgain: () => askSea(), onTake: (file) => takeShipFile(file, path || 'cases/tank.jsonc', SHELF) }} start={path ? null : <TankStart example={example} t={t} onStart={begin} />} />
             <aside className="tank-aside">
               <TankDrawing form={form} t={t} />
               <div className="tank-notes" data-testid="tank-notes">

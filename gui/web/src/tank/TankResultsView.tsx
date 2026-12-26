@@ -261,6 +261,7 @@ function RunSummary({ s, t, onOpenFile, onView }: { s: ShownResult; t: Translate
             <dt>{t('tank.perHour')}</dt>
             <dd>{shown(e.perHour)} kg/h</dd>
           </dl>
+          {e.mass < 0 ? <p className="tank-hint" data-testid="tank-condensed">{t('tank.condensed')}</p> : null}
           <GasFacts r={r} t={t} />
           <WallFacts r={r} t={t} />
           <BoiledFacts r={r} t={t} />

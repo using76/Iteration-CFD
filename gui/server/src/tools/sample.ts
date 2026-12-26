@@ -248,7 +248,7 @@ async function meshFor(cacheKey: string, root: ResultRoot, rootRel: string): Pro
 /** Resolve the result the way field_stats does, read mesh + field, sample along p0..p1. */
 export async function lineSample(input: LineSampleInput): Promise<LineSampleResult> {
   const root = await resolveResultRoot(input.rootAbs)
-  const { times, leftOut } = await listResultTimes(root.rootAbs, root.timeDir)
+  const { times, leftOut, oldFiles } = await listResultTimes(root.rootAbs, root.timeDir)
   const older = leftOut.length ? `; ${leftOut.length} of an earlier run are left out` : ''
   if (times.length === 0) throw new SampleError('NOT_FOUND', `${input.rootRel}: no time directories with fields${older}`)
   let timeDir = times[times.length - 1]!
@@ -259,7 +259,7 @@ export async function lineSample(input: LineSampleInput): Promise<LineSampleResu
     timeDir = found
   }
   if (!timeDir.fields.includes(input.field)) {
-    throw new SampleError('NOT_FOUND', `${input.rootRel}: no field "${input.field}" at ${timeDir.name} (available: ${timeDir.fields.join(', ') || 'none'})`)
+    throw new SampleError('NOT_FOUND', `${input.rootRel}: no field "${input.field}" at ${timeDir.name} (available: ${timeDir.fields.join(', ') || 'none'}${oldFiles.includes(`${timeDir.name}/${input.field}`) ? '; the file there is of an earlier run and is left out' : ''})`)
   }
   const mesh = await meshFor(`${root.rootAbs}|${await geometryStamp(root)}`, root, input.rootRel)
   const field = await readFoamField(path.join(timeDir.abs, input.field), { nCells: mesh.cells })

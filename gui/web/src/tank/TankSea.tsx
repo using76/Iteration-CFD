@@ -2,7 +2,8 @@
 // No GPL-licensed source was consulted.
 // A sea in the tank form (GUI-09c): the waves, where they come from, the ship's response file, and what the program says of
 // the ship in them before anything is run.
-import { TANK_RAO_FORMAT, TANK_SEA_PEAKS, tankSeaFrom, type TankForm, type TankSea, type TankSeaReply, type TankSeaSaid } from '@cfd/shared'
+import { TANK_RAO_FORMAT, TANK_SEA_PEAKS, tankSeaFrom, type TankForm, type TankSea, type TankSeaReply, type TankSeaSaid, type TankWords } from '@cfd/shared'
+import { useRef, useState } from 'react'
 import type { Translate } from '../app/hooks'
 import { Icon } from '../components/common/Icon'
 import { Num, Pick, Row, shown } from './fields'
@@ -53,9 +54,11 @@ export interface TankSeaProps {
   reply: TankSeaReply | null
   /** Look for the files again. */
   onAgain(): void
+  /** Put a file from the person's computer beside the case; without it there is no button. */
+  onTake?(file: File): Promise<{ rao: string } | { fault: TankWords }>
 }
 
-export function SeaPart({ form: f, sea, t, onChange, reply, onAgain }: { form: TankForm; sea: TankSea; t: Translate; onChange(form: TankForm): void } & TankSeaProps) {
+export function SeaPart({ form: f, sea, t, onChange, reply, onAgain, onTake }: { form: TankForm; sea: TankSea; t: Translate; onChange(form: TankForm): void } & TankSeaProps) {
   const locale = lang(t)
   const set = (c: Partial<TankSea>) => onChange({ ...f, motion: { ...f.motion!, sea: { ...sea, ...c } } })
   const files = reply?.files ?? []
@@ -63,6 +66,16 @@ export function SeaPart({ form: f, sea, t, onChange, reply, onAgain }: { form: T
   const known = sea.rao === null || files.some((x) => x.name === sea.rao)
   const ship = reply?.ship && reply.ship.name === sea.rao ? reply.ship : (files.find((x) => x.name === sea.rao) ?? null)
   const whole = TANK_SEA_PEAKS * sea.Tp
+  const picker = useRef<HTMLInputElement>(null)
+  const [taking, setTaking] = useState<{ fault: TankWords | null } | null>(null)
+  const take = async (file: File) => {
+    setTaking({ fault: null })
+    const r = await onTake!(file).catch((err: unknown) => ({ fault: { ko: `${file.name}: ${t('tank.sea.takeFailed')} ${err instanceof Error ? err.message : ''}`, en: `${file.name}: ${t('tank.sea.takeFailed')} ${err instanceof Error ? err.message : ''}` } }))
+    setTaking('fault' in r ? r : null)
+    if ('fault' in r) return
+    set({ rao: r.rao })
+    onAgain()
+  }
   return (
     <div data-testid="tank-sea">
       <Row label={t('tank.sea.hs')} hint={t('tank.sea.hsHint')}>
@@ -85,6 +98,22 @@ export function SeaPart({ form: f, sea, t, onChange, reply, onAgain }: { form: T
         />
         <button type="button" className="icon-btn" title={t('tank.sea.again')} aria-label={t('tank.sea.again')} data-testid="tank-sea-again" onClick={onAgain}><Icon name="refresh" size={13} /></button>
       </Row>
+      {onTake ? (
+        <div className="tank-take">
+          <span className="tank-hint">{t('tank.sea.takeHint')}</span>
+          <button type="button" className="btn btn-sm" data-testid="tank-sea-take" disabled={taking !== null && taking.fault === null} onClick={() => picker.current?.click()}>{t('tank.sea.take')}</button>
+          <input
+            ref={picker} type="file" hidden accept=".txt,.csv,.dat,.rao" data-testid="tank-sea-file" aria-label={t('tank.sea.take')}
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              // The same file, mended, may be chosen again.
+              e.target.value = ''
+              if (file) void take(file)
+            }}
+          />
+        </div>
+      ) : null}
+      {taking?.fault ? <p className="tank-bad" role="alert" data-testid="tank-sea-take-fault">{taking.fault[locale]}</p> : null}
       {sea.rao === null ? <p className="tank-bad" data-testid="tank-sea-none">{t('tank.sea.none')}</p> : null}
       {ship?.fault ? <p className="tank-bad" data-testid="tank-sea-fault">{ship.name}: {ship.fault[locale]}</p> : null}
       {ship?.rao ? (

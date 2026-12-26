@@ -20,7 +20,7 @@ import { makeDeps, toolResultsOf, until } from '../agent/test-util.js'
 import { cadProposeEdit, writeEditFile } from './cadEdit.js'
 import type { ToolContext } from './context.js'
 import { runTool, toolDefinitions } from './index.js'
-import { pythonCommand } from './pytool.js'
+import { cadPythonEnv, pythonCommand } from './pytool.js'
 import { spawnCapture } from './shell.js'
 
 vi.setConfig({ testTimeout: 300_000, hookTimeout: 300_000 })
@@ -157,7 +157,7 @@ beforeAll(async () => {
       'import os, sys; import reqs, loop; d = os.path.abspath(sys.argv[1]); os.makedirs(d, exist_ok=True); reqs.write_locked(d, loop._fx_doc()); print("locked")',
       path.join(ws.root, 'cad', 'v1_nominal', 'requirements'),
     ],
-    { cwd: cad, timeoutMs: 300_000 },
+    { cwd: cad, timeoutMs: 300_000, env: await cadPythonEnv(ws.config) },
   )
   expect(r.exitCode).toBe(0)
   expect(fs.existsSync(path.join(ws.root, 'cad', 'v1_nominal', 'requirements', 'requirements.lock'))).toBe(true)
@@ -175,7 +175,7 @@ beforeAll(async () => {
       '--registry',
       path.join(ws.root, 'cad', 'studies.jsonl'),
     ],
-    { cwd: cad, timeoutMs: 300_000, env: { PYTHONIOENCODING: 'utf-8' } },
+    { cwd: cad, timeoutMs: 300_000, env: await cadPythonEnv(ws.config) },
   )
   expect(ir.exitCode).toBe(0)
   const ev = await runTool('cad_evaluate', { study_id: 'v1_nominal' }, ctx())

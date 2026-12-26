@@ -13,7 +13,7 @@ import { unifiedDiff } from './diff.js'
 import { resolveTool } from './paths.js'
 import { compressibleTemperatureChecks, polymeshFileChecks, polymeshPathOf, readCaseBoundary } from './polymeshCase.js'
 import { caseFluid, tankFluidProgram, tankFluidRanges } from './tankFluid.js'
-import { chosenShip } from './tankSea.js'
+import { chosenShip, seaRefusal } from './tankSea.js'
 import { refuseCaseEdit } from './writeGuards.js'
 
 export const CASE_TEXT_CAP = 32 * 1024
@@ -533,7 +533,13 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
     const highest = named ? ((await tankFluidRanges(tankFluidProgram()))?.find((r) => r.name === vof.fluid)?.pressure[1] ?? null) : null
     const open = (caseSides(info.json) ?? []).some((s) => s.kind !== 'wall' && s.kind !== 'empty')
     sem.errors.push(...tankGasFaults(info.json, named ? { name: String(vof.fluid), pressure: Number(vof.pressure), highest } : null, open), ...tankWallFaults(info.json), ...tankBoilingFaults(info.json), ...tankLoadFaults(info.json), ...tankSeaFaults(info.json))
-    if (tankSeaKeys(info.json).length && !sem.errors.some((e) => e.pointer.startsWith('/vof/motion'))) sem.errors.push(...(await shipFaults(vof, path.dirname(path.resolve(workspaceRoot, relPath)))))
+    if (tankSeaKeys(info.json).length && !sem.errors.some((e) => e.pointer.startsWith('/vof/motion'))) {
+      const dir = path.dirname(path.resolve(workspaceRoot, relPath))
+      const ship = await shipFaults(vof, dir)
+      const said = ship.length ? null : await seaRefusal(info.json, dir, tankFluidProgram())
+      sem.errors.push(...ship, ...(said && said !== 'unasked' ? [{ pointer: '/vof/motion/spectrum', message: said }] : []))
+      if (said === 'unasked') sem.warnings.push({ pointer: '/vof/motion/spectrum', message: 'not checked in this sea: ofgpu-ultrafast, which is not built on this machine, alone knows whether the ship\'s file covers its waves' })
+    }
     if (!sem.errors.length) {
       const more = meshRefusals(info.json, fluid?.table ?? null)
       sem.errors.push(...more.errors)

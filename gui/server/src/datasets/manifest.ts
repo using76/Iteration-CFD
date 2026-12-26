@@ -168,14 +168,16 @@ export async function vtuSeries(root: ResultRoot): Promise<TimeSeries> {
 /** Foam time directories when there are any, else the VTK series, else an empty series. */
 export async function scanSeries(root: ResultRoot): Promise<TimeSeries> {
   if (root.kind !== 'vtu' && root.kind !== 'pvd') {
-    const { times, leftOut } = await listResultTimes(root.rootAbs, root.timeDir)
-    const n = leftOut.length
-    const note = n
-      ? [{ ko: `이 케이스를 전에 돌린 결과 폴더 ${n}개는 뺐습니다(파일은 그대로 있습니다).${times.length ? '' : ' 지금 계산은 아직 결과를 쓰지 않았습니다.'}`, en: `${n} result folder${n > 1 ? 's' : ''} of an earlier run of this case ${n > 1 ? 'are' : 'is'} left out (the files are still there)${times.length ? '' : '; the present run has written none yet'}` }]
+    const { times, leftOut, oldFiles } = await listResultTimes(root.rootAbs, root.timeDir)
+    const [n, m] = [leftOut.length, oldFiles.length]
+    const many = (k: number, what: string) => `${k} ${what}${k > 1 ? 's' : ''}`
+    const [ko, en] = [[...(n ? [`폴더 ${n}개`] : []), ...(m ? [`파일 ${m}개`] : [])], [...(n ? [many(n, 'result folder')] : []), ...(m ? [many(m, n ? 'file' : 'result file')] : [])]]
+    const note = n + m
+      ? [{ ko: `이 케이스를 전에 돌린 결과 ${ko.join('와 ')}는 뺐습니다(파일은 그대로 있습니다).${times.length ? '' : ' 지금 계산은 아직 결과를 쓰지 않았습니다.'}`, en: `${en.join(' and ')} of an earlier run of this case ${n + m > 1 ? 'are' : 'is'} left out (the files are still there)${times.length ? '' : '; the present run has written none yet'}` }]
       : []
     if (times.length || n) {
       const s = foamSeries(times)
-      return { ...s, kind: times.length ? 'foam' : 'none', warnings: [...note, ...s.warnings], fingerprint: [...s.fingerprint, ...leftOut.map((d) => `-${d.name}`)] }
+      return { ...s, kind: times.length ? 'foam' : 'none', warnings: [...note, ...s.warnings], fingerprint: [...s.fingerprint, ...leftOut.map((d) => `-${d.name}`), ...oldFiles.map((f) => `-${f}`)] }
     }
   }
   if (root.vtk.length) return vtuSeries(root)

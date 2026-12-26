@@ -377,6 +377,13 @@ describe('the results', () => {
     expect(show(reply([result()]))).not.toContain('tank-boiled')
   })
 
+  it('GUI-10: an evaporated amount below zero is said to be gas that turned back into liquid', () => {
+    const of = (mass: number, t = ko) => show(reply([result({ history: { columns: ['t', 'evaporatedMass'], rows: [[0, 0], [10, mass]], total: 2 } })]), t)
+    expect(text(of(-8.5))).toMatch(/-8\.5 kg.*음수는 증발이 아니라/)
+    expect(text(of(-8.5, en))).toMatch(/turned back into liquid/)
+    expect(of(8.5)).not.toContain('tank-condensed')
+  })
+
   it('C388: the ticks of a narrow range do not read the same', () => {
     expect(tickLabels([1.01325, 1.013255, 1.01326])).toEqual(['1.01325', '1.013255', '1.01326'])
     expect(tickLabels(ticks(0, 1, 4))).toEqual(['0', '0.5', '1'])

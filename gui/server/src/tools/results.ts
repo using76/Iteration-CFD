@@ -11,7 +11,7 @@ const DiscoverSchema = z.object({ root: z.string().describe('Workspace-relative 
 
 export const resultsDiscover: ToolDef<typeof DiscoverSchema> = {
   name: 'results_discover',
-  description: 'List the time directories (with their fields), VTK files and cell count under a result root. JSONC cases write to <stem>_jsonc/ next to the file. leftOut names the time directories of an earlier run of the same case, which are still on disk and not results of this one.',
+  description: 'List the time directories (with their fields), VTK files and cell count under a result root. JSONC cases write to <stem>_jsonc/ next to the file. leftOut names the time directories of an earlier run of the same case, and the files of one in a directory that both wrote ("0.5/T"), which are still on disk and not results of this one.',
   schema: DiscoverSchema,
   async run(input, ctx) {
     const r = resolveTool(ctx.workspaceRoot, input.root, { mustExist: true })

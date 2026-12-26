@@ -144,8 +144,9 @@ export function setResultRuns(of: typeof studioRuns): void {
   studioRuns = of
 }
 
+const stampOf = (s: string) => (s === 'missing' ? 0 : Number(s.split(':')[0]))
 /** When the newest of a folder's field files was written. */
-const writtenAt = (d: TimeDirInfo) => Math.max(...Object.values(d.fieldStamps).map((s) => (s === 'missing' ? 0 : Number(s.split(':')[0]))))
+const writtenAt = (d: TimeDirInfo) => Math.max(...Object.values(d.fieldStamps).map(stampOf))
 /** A file written as a run starts or ends may carry a time this much off, ms. */
 const CLOCK = 2000
 
@@ -169,13 +170,22 @@ export function resultsSince(dirs: readonly TimeDirInfo[], rootAbs: string, at =
 
 /**
  * The time folders of the results that lie there now. A run leaves the folders of the one before it on disk (docs/17 C424);
- * they are named in `leftOut` and not shown as times of this one. `keep` is a folder that was asked for by name.
+ * they are named in `leftOut` and not shown as times of this one. In a folder that both wrote, `oldFiles` names the fields that
+ * this run did not (`1.5/U`; C429). `keep` is a folder that was asked for by name.
  */
-export async function listResultTimes(rootAbs: string, keep: string | null = null): Promise<{ times: TimeDirInfo[]; leftOut: TimeDirInfo[] }> {
+export async function listResultTimes(rootAbs: string, keep: string | null = null): Promise<{ times: TimeDirInfo[]; leftOut: TimeDirInfo[]; oldFiles: string[] }> {
   const all = await listTimeDirs(rootAbs)
   const since = resultsSince(all, rootAbs)
   const old = (d: TimeDirInfo) => since !== null && d.name !== keep && writtenAt(d) < since
-  return { times: all.filter((d) => !old(d)), leftOut: all.filter(old) }
+  const oldFiles: string[] = []
+  const times = all.filter((d) => !old(d)).map((d): TimeDirInfo => {
+    const fields = since === null || d.name === keep ? d.fields : d.fields.filter((f) => stampOf(d.fieldStamps[f] ?? 'missing') >= since)
+    if (fields.length === d.fields.length) return d
+    oldFiles.push(...d.fields.filter((f) => !fields.includes(f)).map((f) => `${d.name}/${f}`))
+    const of = <T>(from: Record<string, T>) => Object.fromEntries(fields.map((f) => [f, from[f]])) as Record<string, T>
+    return { ...d, fields, fieldClasses: of(d.fieldClasses), fieldStamps: of(d.fieldStamps) }
+  })
+  return { times, leftOut: all.filter(old), oldFiles }
 }
 
 /** Latest time directory at or before `targetIndex` (into `times`) that carries `field`; 0/ counts. Null when none. */

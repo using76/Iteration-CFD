@@ -92,7 +92,7 @@ describe.skipIf(!EXE)('with the program', () => {
   it('case_validate refuses the seas the program refuses, and warns that ofgpu-vof does not read one', async () => {
     const text = await fsp.readFile(path.join(ws.root, 'cases', 'sea.jsonc'), 'utf8')
     const ROWS: Array<[string, string, string]> = [
-      ['as it is', '"Hs": 3', '"Hs": 3'], ['Hs zero', '"Hs": 3', '"Hs": 0'], ['no Tp', '"Tp": 9,', ''], ['no heading', '"heading": 90,', ''], ['a heading outside', '"heading": 90', '"heading": 181'], ['the edge', '"heading": 90', '"heading": 180'], ['another key', '"Hs": 3', '"Hs": 3, "hs": 3'],
+      ['as it is', '"Hs": 3', '"Hs": 3'], ['Hs zero', '"Hs": 3', '"Hs": 0'], ['no Tp', '"Tp": 9,', ''], ['no heading', '"heading": 90,', ''], ['waves the ship’s file has not (C431)', '"Tp": 9', '"Tp": 30'], ['a heading outside', '"heading": 90', '"heading": 181'], ['the edge', '"heading": 90', '"heading": 180'], ['another key', '"Hs": 3', '"Hs": 3, "hs": 3'],
       ['gamma 0.5', '"Hs": 3', '"Hs": 3, "gamma": 0.5'], ['gamma 1', '"Hs": 3', '"Hs": 3, "gamma": 1'], ['seed 1.5', '"Hs": 3', '"Hs": 3, "seed": 1.5'], ['seed 0', '"Hs": 3', '"Hs": 3, "seed": 0'], ['seed below zero', '"Hs": 3', '"Hs": 3, "seed": -1'], ['a short sea', '"Hs": 3', '"Hs": 3, "duration": 50'], ['a long sea', '"Hs": 3', '"Hs": 3, "duration": 500'],
       ['no file named', '"rao": "ships/a.txt"', '"gamma": 3'], ['a file that is not there', 'ships/a.txt', 'ships/b.txt'], ['a broken file', 'ships/a.txt', '../short.csv'], ['no point', '"centre"', '"x"'], ['beside a table', '"spectrum"', '"table": "a.txt", "spectrum"'], ['ramp zero', '"spectrum"', '"rampTime": 0, "spectrum"'], ['ramp below zero', '"spectrum"', '"rampTime": -1, "spectrum"'],
     ]
@@ -107,6 +107,22 @@ describe.skipIf(!EXE)('with the program', () => {
       if (name === 'as it is') expect(ours.warnings).toContainEqual({ pointer: '/vof/motion/spectrum', message: expect.stringMatching(/only ofgpu-ultrafast.*as a table from ofgpu-ultrafast-verify/) })
     }
     expect(apart).toEqual([])
+  })
+  it('case_validate gives the program’s own words on the ship in the sea, and says so where there is no program to ask (C431)', async () => {
+    const far = (await fsp.readFile(path.join(ws.root, 'cases', 'sea.jsonc'), 'utf8')).replace('"Tp": 9', '"Tp": 30')
+    const at = '/vof/motion/spectrum'
+    expect((await validateCaseText(far, 'cases/far.jsonc', ws.root)).errors).toEqual([{ pointer: at, message: expect.stringMatching(/% of the wave's energy lies at periods outside/) }])
+    // One the form cannot show, with a graded mesh, is asked for just the same.
+    const hand = far.replace('"kind": "cartesian",', '"kind": "cartesian", "grading": [1, 1, 1],')
+    expect(hand).not.toBe(far)
+    expect((await validateCaseText(hand, 'cases/far.jsonc', ws.root)).errors).toContainEqual({ pointer: at, message: expect.stringMatching(/% of the wave's energy/) })
+    setTankFluidProgram(() => null)
+    try {
+      const r = await validateCaseText(far, 'cases/far.jsonc', ws.root)
+      expect([r.errors, r.warnings.filter((w) => w.pointer === at && /not checked/.test(w.message)).length]).toEqual([[], 1])
+    } finally {
+      setTankFluidProgram(() => EXE)
+    }
   })
   it('ofgpu-vof is not started on a sea by itself; a check against it is, and so is a map', async () => {
     const runs = await createRunManager({ config: ws.config, dispatch: () => { throw new Error('not spawned in this test') } })

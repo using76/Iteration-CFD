@@ -3,7 +3,7 @@
 // GUI-08: the loads on the tank and the pressure points in the form, in a case and in what a run gave.
 import { describe, expect, it } from 'vitest'
 import { newTankCase, newTankForm, readTankForm, tankEdits, tankNotes, tankPeriods, tankSummary, withTankShape, type TankForm } from './tank'
-import { newTankPoint, tankColumnNames, tankColumnPlaces, tankForceBalance, tankHit, tankHitTime, tankPeaks, tankPointNear, tankPointOn, tankPointPlace, tankWallNames, tankWallPlaces, type TankHitRule, withoutLoads, withTankHoles } from './tankLoads'
+import { newTankPoint, tankColumnNames, tankColumnPlaces, tankForceBalance, tankHit, tankHitTime, tankSureTime, tankPeaks, tankPointNear, tankPointOn, tankPointPlace, tankWallNames, tankWallPlaces, type TankHitRule, withoutLoads, withTankHoles } from './tankLoads'
 
 const parse = (text: string) => JSON.parse(text.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n')) as Record<string, any>
 const read = (json: unknown): TankForm => {
@@ -152,6 +152,8 @@ describe('what a run gave', () => {
       for (let i = 0; i < 12; i++) hit[3300 + i] = 1.5 * under + 100
       expect([under, ...of(hit)]).toEqual([under, 'short', 'short'])
       expect(of(hit, { ...rule, short: null })).toEqual(['noPeriod', 'noPeriod'])
+      // Shorter than a tenth of the shaking's period it may be the swell of a faster liquid (C415).
+      expect(of(hit, { ...rule, short: null, sure: 0.12 })).toEqual(['noPeriod', 'noPeriod'])
     }
     // A hit in the last rows of a young table is one still.
     const young = swell(1e-3, 100)
@@ -160,6 +162,18 @@ describe('what a run gave', () => {
     // Wherever a gentle run stands, its last rows are no hit; nor are the last digits of a still tank, without a period too.
     for (let n = 30; n <= 6000; n += 7) expect([n, ...of(swell(1e-3, 100), rule, n)]).toEqual([n, null, null])
     expect(of(at.map((_, i) => 8000 + (i % 7) * 1e-4), { ...rule, short: null })).toEqual([null, null])
+  })
+
+  it('GUI-10: without the liquid’s own period a peak longer than a tenth of the shaking’s is no hit, and a shorter one stays unknown (C415)', () => {
+    const at = Array.from({ length: 6000 }, (_, i) => i * 1e-3)
+    const swell = at.map((t) => 100 + 50 * Math.sin((2 * Math.PI * t) / 1.2))
+    const rule: TankHitRule = { short: null, broke: () => false }
+    expect(tankHit(at, null, swell, 6000, rule)).toBe('noPeriod')
+    expect(tankHit(at, null, swell, 6000, { ...rule, sure: 0.12 })).toBeNull()
+    expect(tankHit(at, null, swell, 6000, { ...rule, sure: 1 })).toBe('noPeriod')
+    const motion = (m: unknown) => tankSureTime({ vof: { motion: m } })
+    expect(motion({ rotation: { x: [{ amplitude: 3, period: 2 }, { amplitude: 0, period: 0.1 }] }, translation: { z: [{ amplitude: 0.1, period: 5 }] } })).toBeCloseTo(0.2, 12)
+    expect([motion({ table: 'a.csv' }), motion({ spectrum: { Tp: 9 } }), motion(undefined), tankSureTime(null)]).toEqual([null, null, null, null])
   })
 
   it('GUI-08b: the time is a tenth of the shortest period at work, of the liquid the way it is driven and of the shaking', () => {
