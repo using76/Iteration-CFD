@@ -357,6 +357,60 @@ fn s10_the_gas_beside_a_slanted_wall() {
     g.judge(&[40, 80, 120].map(|n| format!("a plate, {n} cells: fastest over that in a box")).each_ref().map(String::as_str));
 }
 
+/// Tanks of water and air drawn at random run through, and no cell gives more
+/// than it has: one that lent volume to a small neighbour, or that has a cut
+/// cell on one side alone, did, and its density went through 0 (THEORY.md 12.2).
+fn s13(name: &'static str, count: usize, cells: [f64; 2], periods: f64, dice: u64, known: &[&str]) {
+    let mut g = Gate::new(name);
+    let mut dice = Dice(dice);
+    for m in 0..count {
+        let r = 0.5 * dice.between(0.25, 10.0);
+        let across = dice.between(cells[0], cells[1]).round();
+        let (h, fill, ratio) = (2.0 * r / across, 0.2 + 0.6 * dice.throw(), 0.7 + 0.7 * dice.throw());
+        let long = (across * dice.between(0.6, 2.0)).round() * h;
+        let t = match (4.0 * dice.throw()) as usize {
+            3 => sphere(r),
+            a => Round { axis: Some(a), r, long, head: 0.0 },
+        };
+        let size = t.extent();
+        let n = size.map(|v| (v / h).round() as usize);
+        let depth = fill * size[1];
+        let k = PI / (2.0 * r);
+        let period = 2.0 * PI / (ratio * (G * k * (k * depth).tanh()).sqrt());
+        let (along, turned) = if t.axis == Some(0) { ("z", "x") } else { ("x", "z") };
+        let strong = 0.005 + 0.035 * dice.throw();
+        let (what, axis, amplitude) = if dice.throw() < 0.6 { ("translation", along, strong * 2.0 * r) } else { ("rotation", turned, 200.0 * strong) };
+        let centre = size.map(|v| 0.5 * v);
+        let motion = format!(
+            r#", "motion": {{ "centre": [{}, 0, {}], "rampTime": {}, "{what}": {{ "{axis}": [ {{ "amplitude": {amplitude}, "period": {period} }} ] }} }}"#,
+            centre[0], centre[2], 2.0 * period
+        );
+        let case = Tank { size, cells: n, two_d: false, end: periods * period, vof: t.json(centre, "") + &motion, ..Tank::default() }.case();
+        let mut s = Solver::new(case, Options::default()).unwrap();
+        s.set_fractions(&below(n, [h; 3], |_, _| depth)).unwrap();
+        let (mut outside, mut fastest) = (0.0f64, 0.0f64);
+        let ran = s.run_to(periods * period, &mut |row| {
+            (outside, fastest) = (outside.max(row.v[21]), fastest.max(row.v[18]));
+            Ok(())
+        });
+        let shape = t.axis.map_or("a sphere", |a| ["a cylinder along x", "an upright cylinder", "a cylinder along z"][a]);
+        let end = ran.as_ref().map_or_else(|e| e.to_string(), |c| format!("{} steps", c.step));
+        g.note(&format!("{m}: {shape}, {:.2} m, {n:?} cells, {:.0} % deep, {what} at {ratio:.2}: fastest {:.1} sqrt(g D), {end}", 2.0 * r, 100.0 * fill, fastest / (2.0 * G * r).sqrt()));
+        g.below(&format!("{m}: runs that diverged"), f64::from(u8::from(ran.is_err())), 0.0);
+        g.below(&format!("{m}: a cell's liquid outside 0 to 1"), outside, 1e-5);
+    }
+    g.judge(known);
+}
+#[test]
+fn s13_tanks_drawn_at_random() {
+    s13("S13", 10, [16.0, 26.0], 5.0, 1307, &[]);
+}
+#[test]
+#[ignore = "a quarter of an hour"]
+fn s13_more_tanks_drawn_at_random() {
+    s13("S13, more", 60, [28.0, 76.0], 8.0, 2026, &[]);
+}
+
 /// Kinetic and potential energy of both phases, J, about the bottom of the box.
 fn energy(s: &Solver, row: &ofgpu_ultrafast::abi::Row, g: f64) -> f64 {
     let (n, h) = (s.case.cells, s.case.spacing());

@@ -1019,12 +1019,11 @@ extern "C" __global__ void courant() {
 // `open`, where that cell or the one beyond is the wall's: what of the slab as
 // thick as w asks lies below the surface's plane, moved by what the face's
 // share differs from the same cell's view of it, so that a slow flux carries
-// the share that the force counts with. Held inside what the cell has: where
-// liquid leaves by both faces, each may take of it, and of the gas, as much as
-// its part of the volume that leaves, `part`.
-FN float fromWallCell(int src, int from, int to, float al, const float n[3], int d, bool hi, float w, float part, float open) {
+// the share that the force counts with. Held inside what the cell has for this
+// face, liquid and gas.
+FN float fromWallCell(int src, int from, int to, float al, const float n[3], int d, bool hi, float w, float has, float gas, float open) {
     const int slot = G.slot[from];
-    const float has = part * al * G.cap[from], gas = part * (1.f - al) * G.cap[from], x = fminf(fmaxf(w / open, 1e-3f), 1.f);
+    const float x = fminf(fmaxf(w / open, 1e-3f), 1.f);
     float s, thin;
     if (slot >= 0) {
         const Plane p = planeAt(src, slot);
@@ -1058,10 +1057,23 @@ extern "C" __global__ void cutFlux(int d, int src) {
         const int k = from / l.s[2], j = (from - k * l.s[2]) / l.s[1];
         const float al = liquid(src)[from];
         if (!isMixed(al)) return;
-        float n[3] = {0.f, 1.f, 0.f};
-        if (G.slot[from] < 0) planeNormal(frac(G.a[src]), from - k * l.s[2] - j * l.s[1], j, k, n);
+        const int cc[3] = {from - k * l.s[2] - j * l.s[1], j, k}, back = hi ? from - l.s[d] : from + l.s[d];
         const float other = G.U[d][hi ? from : from + l.s[d]] * (G.ctl->lam * G.rh[d]), out = fmaxf(hi ? -other : other, 0.f);
-        G.F[id] = fromWallCell(src, from, hi ? N : P, al, n, d, hi, w, w / (w + out), G.open[d][id]);
+        // Where fluid leaves by the other face too: if that is found here as
+        // well, each may take of the liquid and of the gas its part of the
+        // volume that leaves; if it is `liquidFlux`'s, what that leaves.
+        const bool plain = out > 0.f && !isCut(from) && !(cc[d] != (hi ? 0 : l.n[d] - 1) && isCut(back));
+        float n[3] = {0.f, 1.f, 0.f}, has = al * G.cap[from], gas = (1.f - al) * G.cap[from];
+        if (G.slot[from] < 0 || plain) planeNormal(frac(G.a[src]), cc[0], j, k, n);
+        if (plain) {
+            const float took = slabVolume(n, al, d, !hi, out);
+            has = fmaxf(has - took, 0.f);
+            gas = fmaxf(gas - (out - took), 0.f);
+        } else {
+            has *= w / (w + out);
+            gas *= w / (w + out);
+        }
+        G.F[id] = fromWallCell(src, from, hi ? N : P, al, n, d, hi, w, has, gas, G.open[d][id]);
     });
 }
 

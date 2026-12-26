@@ -17,7 +17,7 @@ use crate::case::{Case, Side, Thermal};
 use crate::gpu::{Buf, Event, Gpu, Pinned};
 use crate::loads::{Map, Openings};
 use crate::motion::Path6;
-use crate::tank::Tank;
+use crate::tank::{Tank, WallCell};
 use crate::program::{walk, Arg, Graph, Kernel, Op};
 use crate::{fail, Error, Result};
 use crate::wall::{self, Patch};
@@ -247,10 +247,12 @@ impl Shaped {
         }
         let row = [n[0] + 1, (n[0] + 1) * (n[1] + 1)];
         s.plated = o.plated.iter().map(|(c, d, share, plate)| (at(c % row[0], c % row[1] / row[0], c / row[1]), *d, *share, *plate)).collect();
-        // Those that a slanted wall cuts come first (Globals::cuts).
+        // Those that a slanted wall cuts come first (Globals::cuts), and with them
+        // those that lent volume: they hold less than their box as well.
         let mut cells = o.wall_cells(case.spacing(), wall);
-        cells.sort_by_key(|w| (w.layer, w.m == [0.0; 3]));
-        s.cuts = cells.iter().filter(|w| w.m != [0.0; 3]).count() as i32;
+        let less = |w: &WallCell| w.m != [0.0; 3] || w.layer == 0 && s.cap[at(w.at[0], w.at[1], w.at[2])] != 1.0;
+        cells.sort_by_key(|w| (w.layer, !less(w)));
+        s.cuts = cells.iter().filter(|w| less(w)).count() as i32;
         (s.opens, s.second) = (cells.iter().filter(|w| w.layer == 0).count() as i32, cells.iter().filter(|w| w.layer < 2).count() as i32);
         for w in cells {
             let id = at(w.at[0], w.at[1], w.at[2]);

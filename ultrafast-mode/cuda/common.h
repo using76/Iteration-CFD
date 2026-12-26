@@ -193,7 +193,7 @@ struct Globals {
     int *busy;             // places in `wall`: the first Ctl::busy have a surface near
     int *near;             // the cells whose shares are read, two values each: see `Near`
     int walls, wbc;        // the wall's T as `tbc`
-    int cuts;              // the first of `wall` are the cells that a slanted wall cuts
+    int cuts;              // the first of `wall` are the cells that a slanted wall cuts and those that lent volume
     int opens, second;     // of `wall`, the first beyond the tank and the first of layer 2
     int rims;              // the length of `rim`
     int nears[5];          // where the parts of `near` begin, of the sweeps along x, y, z and the predictor

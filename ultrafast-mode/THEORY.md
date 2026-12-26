@@ -986,7 +986,8 @@ settle; an experiment to set `r0` by, between X1 and X2.
   as pieces.
 - Gas trapped between water and a wall is incompressible: the jets out of a
   closing gap reach tens of m/s, and the pressure of a wave's impact is not
-  that of a cushion of real air.
+  that of a cushion of real air. The jet is as narrow as a cell, so its speed
+  does not settle as the mesh is refined; it says nothing of the liquid (12.5).
 - With phase change a mirrored case is not the mirrored result bit for bit; repeated
   and `-noGraph` runs are. The flow alone is exact both ways (V6). The likely cause,
   not tested apart, is the age: the place it is brought from (9.4) is rounded, and that rounding
@@ -1246,6 +1247,19 @@ Five rules came from tanks that went wrong without them:
 **The flux** through a face is the share of liquid in the slab that leaves, by the
 plane and the wall, held to what the cell has.
 
+**No cell gives more than it has.** The fraction then stays in 0 to 1, and the density of a cell or a face positive. That matters more the lighter the gas: a cell
+of water and air with 0.12 % less than no liquid has no mass, and what divides by its mass has no bound. Two kinds of cell gave more. Both are whole ones beside the wall's, and the program
+stopped with a speed of hundreds of m/s and no sign of it before:
+
+- A whole cell that has lent volume to a small neighbour (12.1) holds less than its box, 0.926 of it say, but was emptied by the box's own flux, which takes 1. An upright cylinder of
+  0.3 m with water, 59 cells across: 5.1 % of liquid, 0.0470 of a cell, gave 0.0501 through the face below and had -0.33 % left, -2.1 kg/m3. A velocity of 6 mm/s beside it became 1.1 m/s in that sweep, and the next
+  projection made 440 m/s of it. Such cells are now done with those that a wall cuts, their flux and their weight both.
+- A whole cell between a cut and a whole one loses liquid by the rule of the wall on one side and of the box on the other. The first was held to the cell's part for that face, the second was not: 0.61 % of
+  liquid gave 0.61 % to one side and 0.28 % to the other. The wall's face now takes at most what the box's leaves; the box's flux is as it was.
+
+Nothing is cut from the result: what one cell gives the next one gets, so volume, momentum and heat are balanced as before.
+Neither depends on the step, and a smaller one did not help.
+
 **Gravity.** The force of 4.1 is a potential at the surface times the step of alpha.
 In a cell that the wall cuts the potential is taken where the surface's level
 does not change when its plane is turned and the liquid below it kept: the
@@ -1351,26 +1365,27 @@ height of the tank, r its radius.
 | S2 30 tanks at rest, drawn at random, 200 steps: speed over sqrt(g H) | 1e-3 | **1.24e-3: missed**, by 2 of 30 |
 | S2 200 more, `--ignored` | 1e-3 | **3.4e-3: missed**, by 21 of 200 |
 | S2 volume, 30 and 200 tanks | 1e-5 | 2.3e-6; **2.2e-5: missed** |
-| S3 first frequency over the exact one, 32 across: vertical, lying cylinder, sphere | 2 % | 0.03, 0.13, 0.08 % |
+| S3 first frequency over the exact one, 32 across: vertical, lying cylinder, sphere | 2 % | 0.02, 0.13, 0.08 % |
 | S3 the same by 12.4 | 2 % | 0.05, 0.04, 0.08 % |
 | S4 a vertical cylinder that sways, 0.7 and 1.4 of the first frequency | 5 % | 4.2, 2.9 % |
-| S5 20 violent sealed runs: volume; steps short of the tolerance | 1e-5; 0 | 2.4e-6; 0 |
+| S5 20 violent sealed runs: volume; steps short of the tolerance | 1e-5; 0 | 2.6e-6; 0 |
 | S5 energy above that at the start, of rho g r V | 0 | none; at least 2.4e-3 below it |
 | S5 energy gained within sqrt(r/g)/5 | 1e-3 | **3.5e-3: missed** |
-| S6 volume through a plate from wall to wall | 1e-6 | 4.6e-7 |
+| S6 volume through a plate from wall to wall | 1e-6 | 8.0e-7 |
 | S6 first frequency with a plate over half the depth, 32 and 64 cells | 3 % | 1.0, 0.5 % |
 | S7 evaporation at rest, vertical cylinder and sphere, 10, 50, 90 % full | 1 % | 0.24 % |
 | S7 a wave of 5 and 20 mm in the first mode, 24, 32, 48 cells across | 5 % | 1.2 % |
 | S7 the same, 64 cells | 5 % | 5 mm: 0.2 %; 20 mm: 0.1 % (nitrogen), 0.4 % (hydrogen) |
-| S11 a sealed sphere rolling gently, 24, 40, 60, 80 cells: mass over that at rest | 10 % | 0.6, 0.4, 0.3, 0.1 % |
-| S11 the four masses among each other; area over that at rest | 5 %; 1.05 | 0.6 %; 1.008 |
-| S11 a ship's tank of hydrogen in a gentle roll (9.4), 100 against 160 cells | 1 % | 0.34 % |
-| S12 the area shown at rest over the exact one: sphere, lying cylinder, with a plate; 30 to 64 cells across | 1 % | 0.03 %; **1.3 % with phase change and the level on a face: missed** |
-| S12 the same in a roll of 2 degrees, which stretches the surface; against the heat's | 5 %; 2 % | 2.5 %; the same number |
+| S11 a sealed sphere rolling gently, 24, 40, 60, 80 cells: mass over that at rest | 10 % | 0.6, 0.6, 0.4, 0.2 % |
+| S11 the four masses among each other; area over that at rest | 5 %; 1.05 | 0.4 %; 1.011 |
+| S11 a ship's tank of hydrogen in a gentle roll (9.4), 100 against 160 cells | 1 % | 0.48 % |
+| S12 the area shown at rest over the exact one: sphere, lying cylinder, with a plate; 30 to 64 cells across | 1 % | 0.03 %; **1.2 % with phase change and the level on a face: missed** |
+| S12 the same in a roll of 2 degrees, which stretches the surface; against the heat's | 5 %; 2 % | 2.6 %; the same number |
 | S8 a box by this path, to 1 s: centroid, mass | 1e-3 | 1.2e-5, 4e-6 |
 | S8 to 4 s, after it breaks | 2e-2 | 5.1e-3, **3.3e-2: missed** |
-| S10 a rolling cylinder: fastest over that in a box, 40, 80, 120 cells | 2 | 1.0, 1.5, 1.4 |
-| S10 the same with a level plate | 2 | **4.5, 5.1, 6.2: missed** |
+| S13 ten tanks of water and air drawn at random, 5 periods: runs that diverge; a cell's liquid outside 0 to 1 | 0; 1e-5 | 0; 1.5e-8 |
+| S10 a rolling cylinder: fastest over that in a box, 40, 80, 120 cells | 2 | 1.0, 1.5, 1.2 |
+| S10 the same with a level plate | 2 | **5.5, 6.1, 6.0: missed** |
 
 S2: what is left comes from cells with a trace of one phase where the surface lies on a face
 of the mesh or meets the wall in a thin wedge: about a thousandth is where a cell begins to
@@ -1395,7 +1410,9 @@ What each change does alone, the median of the fastest in seven runs whose ampli
 | a_f held between the two cells | 0.94 | 2.13 | 1.80 |
 
 So neither the transport nor the small cells' rule makes it: the weight does. (Gravity as in a box would undo S2.)
-What is left with a plate is mostly liquid: in the cells' means the gas reaches 1.05, 1.55 and 1.55 m/s and the liquid beside it 0.75, 0.74 and
+The figures with a plate were 4.5, 5.1 and 6.2 before no cell gave more than it has (12.2). The rise on the two coarser meshes is no more than one sample's scatter: in nine runs whose amplitude differs by 1e-5 the fastest
+was 1.19 to 1.59 m/s before and 1.35 to 1.59 after on 40 cells, median 1.43 both; on 80 cells 1.45 to 1.89 and 1.60 to 2.28, medians 1.67 and 1.81, which may be a rise of a tenth or chance.
+What is left with a plate, measured before that, is mostly liquid: in the cells' means the gas reaches 1.05, 1.55 and 1.55 m/s and the liquid beside it 0.75, 0.74 and
 0.86, where a box has 0.27 and 0.25. Drops run down the wall and off the plate's ends.
 
 What it does to the evaporation: a cylinder of 0.4 m radius and 1.2 m with nitrogen, 8 s, two rolls and
@@ -1430,6 +1447,26 @@ hydrogen, 1 m across, hemispheres, half full, roll 3 degrees and sway 20 mm for 
 
 Of 2026-12-25, before S10's changes. The two begin 0.33 mm apart in y, for the meshes cut the first surface differently: that is the difference along y.
 0.08 s of solving, 34 steps, against 241 s and 500 steps. The two take the layer from the same law.
+
+**S13 and more.** 185 runs of tanks drawn at random: spheres, cylinders and boxes 0.25 to 10 m deep, 28 to 76 cells across, 20 to 80 % full, swayed or rolled at 0.7 to 1.4 of
+their own frequency for eight periods; 105 with water and air, 60 with nitrogen, 20 with densities 20 to 1000 to 1. None diverges, where before 12.2's rule 9 of the first 24 round ones of water did.
+The volume changes by at most 8.8e-6, a cell's liquid lies at most 6e-7 outside 0 to 1 (2.4e-3 before).
+
+The gas is fast in 28 of them, over 8 sqrt(g D) at some moment, D the depth of the tank, and up to 38. That is another matter, and no fault of the wall: four of the 28 are plain boxes.
+It is the gas squeezed out between a crest and the roof, or between two bodies of liquid, through a gap one cell wide. It runs 4 to 7.5 times as fast as the liquid that drives it; the liquid's pressure could drive it
+sqrt(rho1/rho2) = 29 times as fast. The thinner the gap that the mesh can show, the faster:
+
+| tank, water | cells | fastest gas, liquid / sqrt(g D) | time with gas over 5 |
+|---|---|---|---|
+| r12, a box | 26, 39, 58 | 5.8, 11.2, 9.9; 1.42, 1.76, 1.70 | 0.1, 0.6, 1.4 % |
+| r5, round | 50, 74, 111 | 9.1, 11.8, 18.2; 2.17, 2.90, 2.72 | 0.6, 2.9, 5.3 % |
+| r23, round | 37, 55, 82 | 7.2, 15.1, 15.8; 1.81, 2.03, 2.79 | 0.4, 2.1, 4.0 % |
+
+Real air would be pressed together there and would push the liquid back before it touched.
+
+What 12.2's rule does to evaporation: 26 runs of 9.4's kind, spheres, lying cylinders and a ship's tank, nitrogen, hydrogen and CO2, on 32 to 100 cells. The mass changes by -1.5 to +0.9 % in 25 of them (a ship's tank of hydrogen
++0.3 % gently, +0.9 % at 3.27 s). One, a breaking sphere of hydrogen on 48 cells, has 4.4 % more, which brings it nearer to the same on 32. Whether a run breaks changed in none.
+A step costs what it did, as far as a shared card tells: a lying cylinder of nitrogen in 128^3 cells, fifteen runs each by turns, median 46.3 ms before and 47.6 after, single runs 32 to 65.
 
 **Speed.** A cylinder that fills its box against the box, moved alike, by turns, best of four, three
 times over with nothing else on the card; the three agree to 0.5 %. Bar 1.3 a step: **missed on the
@@ -1664,10 +1701,10 @@ jump. The heat stays conserved.
 | gate | bar | largest |
 |---|---|---|
 | P1 gas alone, heated through a wall, against the balance: nitrogen, parahydrogen, carbon dioxide | 0.5 % of p | 0.17 % |
-| P2 mass at the end over the gas's: at rest, violent, domed cylinder, condensing | 1e-6 | 2.7e-8, **4.3e-6, 1.3e-6**, 1.5e-7 |
-| P2 mass at any step | 1e-6 | **7.5e-6, 2.1e-5, 8.2e-6, 1.3e-5** |
+| P2 mass at the end over the gas's: at rest, violent, domed cylinder, condensing | 1e-6 | 2.7e-8, **1.5e-6**, 3.9e-7, 1.5e-7 |
+| P2 mass at any step | 1e-6 | **7.5e-6, 2.1e-5, 8.4e-6, 1.3e-5** |
 | P2 energy over the heat exchanged, with `owedMass` | 1 % | 0.09, 0.08, 0.17, 0.41 % |
-| P2 the same of the two phases alone | 1 % | 0.12, 0.08, 0.18, **5.0 %** |
+| P2 the same of the two phases alone | 1 % | 0.12, 0.08, 0.17, **5.0 %** |
 | P3 end state from 2 K (hydrogen 1 K) above and 2 K below saturation, five cases | 1 % of p | 0.011 % |
 | P5 ramp of 10 s, against the law's own -13.4 % | 1 % | 0.4 % |
 | P5 ramp against the exact heat, 5 and 0.4 mm | 2 % | **13.0, 13.2 %** |
@@ -1796,7 +1833,7 @@ agree with the cells: `sum s_n y_n = T_w - mean`.
 - All else that moved the mean (flow, phase change) moved all of the slab alike: every `y_n` by one amount.
 
 So a wall's flux is what the history says and nothing on top: the by-cell conduction to that wall is off,
-and what the walls gave is the tank's gain to 0.14 % at worst (W5).
+and what the walls gave is the tank's gain to 0.15 % at worst (W5).
 
 Conduction and the wall take turns in a step. After a change of the step the flux of a wall settles within
 some steps: 4.4, 2.3 and 1.2 % at once on halving steps with `a dt/L^2` = 0.1, 0.05 and 0.025, with
@@ -1861,7 +1898,7 @@ a wall and 16 a cell of the mesh; at 96 x 64 x 64 36 bytes a cell of the mesh in
 | W3, gas for 2 s, then liquid | 3 % | 0.94 % |
 | W3, a full lying cylinder, R 0.1 m, cells of 22 and 11 mm, to 20 s | 3 % | 1.6 % |
 | the same on 5.5 and 2.8 mm, after 20 s | 3 % | **4.4 and 3.9 %, missed** |
-| W5, sealed tank rolling 4 degrees, 6 s (nitrogen, hydrogen; box, cylinder): energy against the walls' heat | 1 % | 0.14 % |
+| W5, sealed tank rolling 4 degrees, 6 s (nitrogen, hydrogen; box, cylinder): energy against the walls' heat | 1 % | 0.15 % |
 | W6, the graph against the kernels one by one | every bit | met |
 | W6, speed without the keys, 393 thousand cells | 5 % | 0.2 % |
 | W6, all six walls with a history against insulated ones | 5 % | 4.6 % by the least, **5.9 % by the median of 7, missed** |
@@ -2031,7 +2068,7 @@ below the mean height of the surface of the step before.
 | W4, against the Note's figures | 10 to 25 % | six of twelve **missed**, 17.1 |
 | B2, wall that cools from 30, 60 and 100 K above through the branches, 300 to 20000 J/(m2 K): T against the curve integrated in the test, over the start's superheat | 1 % | 0.20 % |
 | B3, sealed tank rolling 4 degrees, 6 s, walls that start in nucleate or film boiling (nitrogen, hydrogen; box, cylinder): energy | 1 % | 0.13 % |
-| B3, its mass at the end, over the gas's | 1e-6 | **1.1e-6 to 7.6e-6, missed** |
+| B3, its mass at the end, over the gas's | 1e-6 | **1.5e-6 to 8.1e-6, missed** |
 | the same tank without boiling | 1e-6 | **7.3e-6, missed** |
 | B4, open tank: the walls' heat against the vapour's and what the phases hold | 1 % | 0.0003 % |
 | B4, liquid under a roof, 5.8 kg over 3.7 g of gas: mass at the end, over the gas's | 1e-6 | **6.2e-6, missed**; 7.8e-6 without boiling |
@@ -2118,8 +2155,8 @@ window. Single steps differ by more, since the transport moves momentum between 
 | L2, pressure at a point of the wall | 0.5 % | 0.06 % |
 | L3, sway of 2 mm at 0.6, 1.2 and 1.4 of the first frequency against linear theory of the two layers: size of the force, phase | 5 %, 0.05 rad | 50 cells: 0.01, 1.9, 2.7 %, at most 0.038 rad; 100: 0.03, 0.7, 1.2 %, 0.012 rad |
 | L3, moment of the same about a point off the middle | 5 %, 0.05 rad | 50 cells: 0.02, 1.6, 2.1 %, at most 0.014 rad; 100: 0.03, 0.5, 0.7 %, 0.004 rad |
-| L4, `forceBalance` in a box, a round tank, a box with a plate, rolling 8 degrees | 1 % | 0.95 %, 0.66 %, 0.63 % |
-| L9, moment of the pressure about the centre of a sphere and about a cylinder's axis, rolling in two axes, 24 cells: rms over the mean force times the radius | 0.2 % | 0.075 %, 0.066 % |
+| L4, `forceBalance` in a box, a round tank, a box with a plate, rolling 8 degrees | 1 % | 0.95 %, 0.53 %, 0.63 % |
+| L9, moment of the pressure about the centre of a sphere and about a cylinder's axis, rolling in two axes, 24 cells: rms over the mean force times the radius | 0.2 % | 0.067 %, 0.043 % |
 | L6, the graph against the kernels one by one; the history with the keys and without | every bit | met |
 
 L1: the loads follow 18.4 to 1e-7. The rest is the motion of the resting liquid in f32, 1e-6 of g; it stays there, 6e-7
