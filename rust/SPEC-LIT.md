@@ -5245,7 +5245,7 @@ is weighed less the gas it displaces, `s`; the rest is a gas that fills every ce
 left out: it is a pressure's, and does none but on what leaves at the top. That of `h` is counted, for the
 turning is no pressure. The gas that leaves takes its motion along, and what comes
 back through an opening has little: `phi - F`, the gas's flux through the boundary's faces, carries that off, and it is not
-lost either. (`ofgpu-ultrafast` leaves this out.) With `q = 0` the sums are the ones they were. This solver has no
+lost either. (`ofgpu-ultrafast` counts it the same way since its numerics 13.) With `q = 0` the sums are the ones they were. This solver has no
 force on warm fluid (§20.5), so none is weighed.
 
 `F` is §20.3's limited flux summed over the sub-cycles; in the kernel each cell counts
