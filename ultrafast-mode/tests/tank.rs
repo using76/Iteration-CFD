@@ -682,6 +682,74 @@ fn s11_a_ships_tank_in_a_gentle_roll() {
     g.judge(&[]);
 }
 
+/// `interfaceArea` of a round tank is that of the surface: at rest the piece of
+/// the level inside the tank, and in a roll of 2 degrees, which stretches it by a
+/// hundredth or two, about that, with and without phase change. The gradient of
+/// the fraction gave up to a third more (THEORY.md 12.2).
+#[test]
+fn s12_the_area_shown() {
+    let mut g = Gate::new("S12");
+    let sphere = r#""shape": "sphere", "radius": 0.5"#;
+    let lying = r#""shape": "cylinder", "axis": "x", "radius": 0.5, "length": 1.1, "heads": { "ellipsoid": 0.25 }"#;
+    let plate = format!(r#"{lying}, "baffles": [ {{ "normal": "x", "at": 0.8, "max": [2, 2, 0.55], "holes": [ {{ "centre": [0.8, 0.5, 0.25], "radius": 0.12 }} ] }} ]"#);
+    // half the width of the level, and its area: a disc, or a strip between two half ellipses
+    let (disc, half) = (PI * 0.24, 0.2275f64.sqrt());
+    let strip = 2.2 * half + 0.5 * PI * half * half;
+    for (what, tank, long, level, period, exact, meshes) in [
+        ("a sphere", sphere, 1.0, 0.6, 1.6, disc, &[32usize, 64][..]),
+        ("a lying cylinder", lying, 1.6, 0.65, 2.6, strip, &[30, 50, 60]), // on 60 the level lies on a face of the mesh
+        ("a lying cylinder with a plate", &plate, 1.6, 0.65, 2.6, strip, &[50]),
+    ] {
+        for &n in meshes {
+            for heat in [false, true] {
+                for amplitude in [0, 2] {
+                    let (fluid, wall, start, warm) = if heat {
+                        (r#""fluid": "parahydrogen", "pressure": 120000, "phaseChange": { "model": "InterfaceHeat" }, "gasSpace": {}"#,
+                         r#", "T": { "type": "zeroGradient" }"#, r#", "T": 20.8558849"#, r#", "T": 21.3558849"#)
+                    } else {
+                        (r#""phases": [ { "name": "liquid", "rho": 70.3, "mu": 1.28e-5 }, { "name": "gas", "rho": 1.55, "mu": 1.1e-6 } ]"#, "", "", "")
+                    };
+                    let text = format!(
+                        r#"{{ "name": "m", "mesh": {{ "kind": "cartesian", "bounds": {{ "min": [0,0,0], "max": [{long},1,1] }}, "cells": [{},{n},{n}],
+                          "boundaries": {{ "xmin": "a", "xmax": "b", "ymin": "c", "ymax": "d", "zmin": "e", "zmax": "f" }} }},
+                          "physics": {{ "gravity": [0,0,-9.81], "buoyancy": "densityRatio" }},
+                          "vof": {{ {fluid}, "tank": {{ {tank} }},
+                            "motion": {{ "centre": [{},0.5,0], "rampTime": 2, "rotation": {{ "x": [ {{ "amplitude": {amplitude}, "period": {period} }} ] }} }} }},
+                          "patches": [ {{ "match": ".*", "kind": "wall"{wall} }} ],
+                          "initial": {{ "U": [0,0,0], "p": 0, "alpha": 0{start},
+                            "regions": [ {{ "box": {{ "min": [-1,-1,-1], "max": [9,9,{level}] }}, "alpha": 1{warm} }} ] }},
+                          "run": {{ "endTime": 6 }} }}"#,
+                        (long * n as f64).round(), 0.5 * long
+                    );
+                    let case = ofgpu_ultrafast::case::Case::parse(&text, std::path::Path::new(".")).unwrap();
+                    let (own, mut s) = (case.clone(), Solver::new(case, Options::default()).unwrap());
+                    let first = s.initial_row().unwrap();
+                    let v0 = columns(&own, &first)[10];
+                    let area = |r: &ofgpu_ultrafast::abi::Row| columns(&own, r)[14] / exact;
+                    let start = area(&first);
+                    let (mut least, mut most, mut apart) = (start, start, 0.0f64);
+                    s.run_to(6.0, &mut |r| {
+                        (least, most) = (least.min(area(r)), most.max(area(r)));
+                        if let Some(q) = heat_columns(&own, r, v0) {
+                            apart = apart.max((area(r) * exact / q.area - 1.0).abs());
+                        }
+                        Ok(())
+                    }).unwrap();
+                    let of = format!("{what}, {n} cells, {}, {}", if heat { "evaporating" } else { "no phase change" }, if amplitude == 0 { "at rest" } else { "rolling" });
+                    g.below(&format!("{of}: the first row over the exact area, less 1"), (start - 1.0).abs(), 0.01);
+                    g.note(&format!("{of}: {least:.4} to {most:.4} of the exact area"));
+                    g.below(&format!("{of}: area over the exact, less 1"), (most - 1.0).max(1.0 - least), if amplitude == 0 { 0.01 } else { 0.05 });
+                    if heat {
+                        g.below(&format!("{of}: against interfaceAreaLinks"), apart, 0.02);
+                    }
+                }
+            }
+        }
+    }
+    // the area of 9.3 itself: too small by up to 2 % while the falling level is within a trace of a face
+    g.judge(&["a lying cylinder, 60 cells, evaporating, at rest: area over the exact, less 1"]);
+}
+
 /// The path of a box given as a tank of its own shape against the box's.
 #[test]
 fn s8_a_box_by_the_other_path() {

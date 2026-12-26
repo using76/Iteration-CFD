@@ -1266,6 +1266,13 @@ flow or from the result. Each change alone, sphere, 80 cells (at rest 2.744 g, 0
 | and alpha instead of E | 2.742 | 0.789 |
 | and no age lost at the line (9.4) | 2.733 | 0.791 |
 
+**The area shown.** `interfaceArea` was the sum of |grad E| in every tank, as `ofgpu-vof` has it, and counted the traces: a ship's tank of hydrogen, 22 x 8.8 m,
+rolling 5 degrees at 10 s and pitching 1 degree at 8 s, went from 174.3 to 241.7 m2 in 60 s while the heat passed through 171.4 to 177.0. In a tank that is not its box it is now
+the area of 9.3, the plane's piece in every surface cell and one surface a column. With phase change it is the sum the heat has already, so that the columns
+`interfaceArea` and `interfaceAreaLinks` are the same but for the first row, where the latter is 0; without, the same is found from the fractions. In a box it is |grad alpha| as before, for the comparison with `ofgpu-vof`.
+Both ways miss up to 2 % while a level that sinks as it evaporates lies within a trace of a face of the mesh (S12). In a violent roll, 10 degrees at 1.3 s in a sphere,
+the most is 2.72 m2 where the gradient gave 3.09, for a level of 0.785 m2: splashes and bubbles have a surface, their traces along the wall have none.
+
 **Age.** The place an age is brought from (9.4) is read from open cells alone. The
 surface's area in a cell is that of the plane's piece inside the tank, and a column of
 9.3 ends at the wall.
@@ -1339,6 +1346,8 @@ height of the tank, r its radius.
 | S11 a sealed sphere rolling gently, 24, 40, 60, 80 cells: mass over that at rest | 10 % | 0.6, 0.4, 0.3, 0.1 % |
 | S11 the four masses among each other; area over that at rest | 5 %; 1.05 | 0.6 %; 1.008 |
 | S11 a ship's tank of hydrogen in a gentle roll (9.4), 100 against 160 cells | 1 % | 0.34 % |
+| S12 the area shown at rest over the exact one: sphere, lying cylinder, with a plate; 30 to 64 cells across | 1 % | 0.03 %; **1.3 % with phase change and the level on a face: missed** |
+| S12 the same in a roll of 2 degrees, which stretches the surface; against the heat's | 5 %; 2 % | 2.5 %; the same number |
 | S8 a box by this path, to 1 s: centroid, mass | 1e-3 | 1.2e-5, 4e-6 |
 | S8 to 4 s, after it breaks | 2e-2 | 5.1e-3, **3.3e-2: missed** |
 | S10 a rolling cylinder: fastest over that in a box, 40, 80, 120 cells | 2 | 1.0, 1.5, 1.4 |

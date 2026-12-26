@@ -41,6 +41,8 @@ target/release/ofgpu-ultrafast ../cases/sloshingTank.jsonc
   `meanLayerAge`(초)가 붙습니다. 수면 전체가 이 나이라면 지금과 같은 열이 지나간다는 뜻의 값입니다.
   그 뒤의 `energyLoss`와 `breakingLoss`(W/kg)는 액체와 기체가 잃는 역학적 에너지(액체 1 kg당)와 그 가운데 부서짐의 몫이고,
   `renewalVelocity`(m/s)는 지금 수면을 지나는 열을 탱크 바닥 넓이와 온도 차로 나눈 k입니다.
+  상자가 아닌 탱크에서 `interfaceArea`는 열이 지나는 수면 넓이(`interfaceAreaLinks`)와 같습니다. 벽에 남은 기체 자국은 세지 않습니다.
+  상자에서는 `ofgpu-vof`와 비교할 수 있도록 `ofgpu-vof`와 같은 방법으로 셉니다.
   `breakingRatio`는 잃는 에너지가 부서지지 않는 파도의 한도의 몇 배인지입니다. 1을 넘으면 부서진 것으로 치고, 첫 고유 주기 동안은 0입니다.
 - `.vti`와 `.pvd`: 물의 부피 분율, 속도, 압력(증발을 켜면 온도도). ParaView에서 `.pvd`를 엽니다.
 

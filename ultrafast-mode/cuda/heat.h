@@ -80,14 +80,24 @@ FN float shareIn(int ph, const float *a, int q) {
 struct Column {
     float V, S, P; // volume in cells, surface in 1/m, the surface's shadow along d in cells
 };
-template <class E> FN Column column(const float *a, int ph, int id, int x, int d, int sg, E each) {
+// `surfaceOf(q, y, face)` gives the surface of the column's cell q, y its place
+// along d: what `surfaceAge` left, or in a run without phase change found anew.
+struct KeptSurface {
+    FN float operator()(int q, int, unsigned short &face) const {
+        const float A = G.area[q];
+        if (A > 0.f) face = G.face[q];
+        return A;
+    }
+};
+template <class E, class S = KeptSurface> FN Column column(const float *a, int ph, int id, int x, int d, int sg, E each, S surfaceOf = {}) {
     const int n = G.L[0].n[d], s = G.L[0].s[d], in = ph ? sg : -sg; // the way into the phase
     Column c = {0.f, 0.f, 0.f};
-    auto take = [&](int q, float v) {
+    auto take = [&](int q, int y, float v) {
         if constexpr (SHAPED) v *= G.cap[q];
         c.V += v;
-        const float A = G.area[q];
-        if (A > 0.f) { c.S += A; c.P += A * faceCos(G.face[q]) * G.h[d]; }
+        unsigned short face = 0;
+        const float A = surfaceOf(q, y, face);
+        if (A > 0.f) { c.S += A; c.P += A * faceCos(face) * G.h[d]; }
         each(q, v);
     };
     const float v0 = share(ph, a[id]);
@@ -98,10 +108,10 @@ template <class E> FN Column column(const float *a, int ph, int id, int x, int d
         if constexpr (SHAPED) if (G.open[d][id + (in > 0 ? 1 - m : m) * s] == 0.f) break;
         const float v = share(ph, a[id - m * in * s]);
         if (v <= MIXED_EPS || v > last + 1e-6f) break;
-        take(id - m * in * s, v);
+        take(id - m * in * s, y, v);
         last = v;
     }
-    take(id, v0);
+    take(id, x, v0);
     last = v0;
     for (int m = 1; m <= 4; m++) {
         const int y = x + m * in;
@@ -109,18 +119,21 @@ template <class E> FN Column column(const float *a, int ph, int id, int x, int d
         if constexpr (SHAPED) if (G.open[d][id + (in > 0 ? m : 1 - m) * s] == 0.f) break;
         const float v = share(ph, a[id + m * in * s]);
         if (v < last - 1e-6f) break; // a sheet: its other side
-        take(id + m * in * s, v);
+        take(id + m * in * s, y, v);
         if (v >= 1.f - MIXED_EPS) break;
         last = v;
     }
     return c;
 }
 
+// One surface a column, however many cells touch it: what counts of each.
+FN float onceIn(const Column &c) { return c.P > 1.f ? 1.f / c.P : 1.f; }
+
 // The share of its heat that every cell of the column gives to the surface of
 // cell id in this step (THEORY.md 9.3), and the surface, 1/m. Of a surface that
 // breaks only `exchange` passes heat (9.4); the books keep the whole of it.
 FN float layerShare(const Column &c, int ph, int id, float r, float dt, float &A) {
-    const float k = c.P > 1.f ? 1.f / c.P : 1.f; // one surface a column, however many cells touch it
+    const float k = onceIn(c);
     A = G.area[id] * k;
     if (!(c.V > 0.f) || !(c.S > 0.f)) return 0.f;
     const float L = c.V / (c.S * k);

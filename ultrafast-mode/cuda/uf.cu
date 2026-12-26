@@ -2090,6 +2090,22 @@ extern "C" __global__ void bulkHeat() {
 enum { M_KINETIC = 6, M_POWER, M_WET, M_ALL };
 FN int sumsOf() { return SHAPED ? M_ALL : G.heat ? M_WET : M_KINETIC; }
 
+// The surface of a cell as exchangeHeat counts it, found from the fractions alone.
+FN float shownArea(const Frac &f, int i, int j, int k, int id) {
+    const int cc[3] = {i, j, k};
+    float A;
+    unsigned short face;
+    if (!surfaceIn(f, cc, id, A, face)) return 0.f;
+    const int d = faceDir(face);
+    const Column c = column(liquid(0), 1, id, cc[d], d, faceSign(face), [](int, float) {}, [&](int q, int y, unsigned short &of) {
+        int at[3] = {i, j, k};
+        at[d] = y;
+        float S;
+        return surfaceIn(f, at, q, S, of) ? S : 0.f;
+    });
+    return A * onceIn(c);
+}
+
 extern "C" __global__ void tankSums() {
     CELL
     __shared__ long long sm[BX * BY / 32];
@@ -2104,10 +2120,18 @@ extern "C" __global__ void tankSums() {
         v[1] = q * (2 * i + 1);
         v[2] = q * (2 * j + 1);
         v[3] = q * (2 * k + 1);
-        const float gx = (f.at(i + 1, j, k) - f.at(i - 1, j, k)) * (0.5f * G.rh[0]);
-        const float gy = (f.at(i, j + 1, k) - f.at(i, j - 1, k)) * (0.5f * G.rh[1]);
-        const float gz = G.three ? (f.at(i, j, k + 1) - f.at(i, j, k - 1)) * (0.5f * G.rh[2]) : 0.f;
-        v[4] = llrintf(sqrtf(add3(gx * gx, gy * gy, gz * gz)) * G.hmin * cap * 1048576.f); // 2^20
+        // The surface's area, 2^20. In a box the gradient of the fraction, as ofgpu-vof
+        // has it. In a shaped tank that gradient has the traces of gas on the wall
+        // in it, carried on into the solid: there it is the area the heat passes
+        // through (THEORY.md 12.2), which with phase change `writeRow` has already.
+        if constexpr (SHAPED) {
+            if (!G.heat || G.ctl->step == 0) v[4] = llrintf(shownArea(f, i, j, k, here) * G.hmin * 1048576.f);
+        } else {
+            const float gx = (f.at(i + 1, j, k) - f.at(i - 1, j, k)) * (0.5f * G.rh[0]);
+            const float gy = (f.at(i, j + 1, k) - f.at(i, j - 1, k)) * (0.5f * G.rh[1]);
+            const float gz = G.three ? (f.at(i, j, k + 1) - f.at(i, j, k - 1)) * (0.5f * G.rh[2]) : 0.f;
+            v[4] = llrintf(sqrtf(add3(gx * gx, gy * gy, gz * gz)) * G.hmin * cap * 1048576.f);
+        }
         // how far outside [0, 1] the fraction is, 2^-40
         v[5] = llrintf(fmaxf(fmaxf(-al, al - 1.f), 0.f) * 1.099511627776e12f);
         if constexpr (SHAPED) if (G.slot[here] >= 0) v[M_WET] = llrintf(al * G.wall[G.slot[here]].area * G.hmin * 1048576.f);
@@ -2134,7 +2158,7 @@ FN void writeRow(Ctl &c, Row &r) {
     for (int a = 0; a < 3; a++) r.v[7 + a] = c.geff[a];
     r.v[10] = vol; // in cells; the host has the cell's f64 volume
     for (int a = 0; a < 3; a++) r.v[11 + a] = c.sums[0] ? 0.5 * (double)c.sums[1 + a] / (double)c.sums[0] - (SHAPED ? G.pad[a] : 0) : 0.0;
-    r.v[14] = (double)c.sums[4] / 1048576.0;
+    r.v[14] = SHAPED && G.heat && c.step > 0 ? c.area * G.hmin : (double)c.sums[4] / 1048576.0;
     r.v[15] = c.dt;
     r.v[16] = c.it;
     r.v[17] = sqrt(c.rr / G.counted) * c.kick * c.dt / ((double)G.hmin * G.hmin);
