@@ -949,7 +949,7 @@ Heat from outside comes with `"type": "externalConvection", "h": 0.05, "TInf": 3
 
 Add `"loads": {}` to `vof` and every step's force (N) and moment (N m) on the tank go to `tankLoads.csv`, for the whole tank, each wall and each plate. For the pressure at points of the walls, write `"pressurePoints": [ { "name": "sensor1", "position": [0, 0.09, 0.2] } ]` and read `tankPressures.csv`. All of them are by gauge pressure, with the gas's own left out. `forceBalance`, printed at the end, checks the force summed over the walls against the change of the liquid's momentum; below 0.01 is normal. The peak pressure where a wave hits a wall grows as the cells shrink, so do not quote it as a design figure. Give every plate a hole of a cell or more: the program refuses a tank that plates part into closed rooms. In the studio, switch on "Force on the tank" (it is on for a new tank): the results give the largest force and moment, when they came, and a curve for each wall. Choose a pressure point by its wall and height; it must lie within a cell of a wall. If the forces fail to add up by more than 1 %, do not use them. If the largest value was over within a tenth of the shortest period of the sway, or the surface broke then, the page says in red that a wave hit; look then at the mean of the highest 10 % of the peaks and at pressure × time beside it. Only the fast solver gives forces: "Accurate" runs a copy without these keys and puts its results in `<name>_jsonc/accurate/case_jsonc/`.
 
-Where the surface breaks, the evaporation depends strongly on the size of the cells. It is good to a factor of two at best and may be ten times too low where the surface breaks weakly: do not use the figure before you have run it again on cells half as large.
+Where the surface breaks, the evaporation depends strongly on the size of the cells. It is good to a factor of two at best and may be ten times too low where the surface breaks weakly: do not use the figure before you have run it again on cells half as large. Take care just short of breaking too: there are motions whose surface stays whole on large cells and breaks on small ones, and the evaporation is then three to six times as much. Run tanks at raised pressure and round tanks again that were solved with an `ofgpu-ultrafast` from before 2026-12-26: a gentle motion was taken for a breaking one, or the gas beside the wall ran away, and the evaporation was 5 % to twice too much.
 
 ```
 cd ultrafast-mode
@@ -989,8 +989,8 @@ Once a surface breaks the motion is chaotic, and neither solver repeats the valu
 |---|---|---|
 | surface at rest, cells of 5 to 50 mm, with theory | 2 % | 0.10 % |
 | waves of 5 and 20 mm that do not break, 20 periods, 25 to 100 cells, with the exact solution (W3) | 5 % | at most 2.5 % too little |
-| nitrogen tank whose surface breaks, mass over that at rest, 24, 48, 96, 144 cells (K1) | neighbours 25 %, all 40 % | 19.1, 20.5, 22.2, 23.9; neighbours 9 %, all 25 % |
-| liquid hydrogen in chaotic motion; measured k 2.1e-3 and 3.5e-3 m/s (X1) | 1.5e-3 to 5e-3 | 3.1, 3.2, 3.1e-3 |
+| nitrogen tank whose surface breaks, mass over that at rest, 24, 48, 96, 144 cells (K1) | neighbours 25 %, all 40 % | 18.9, 20.2, 22.0, 23.7; neighbours 9 %, all 25 % |
+| liquid hydrogen in chaotic motion; measured k 2.1e-3 and 3.5e-3 m/s (X1) | 1.5e-3 to 5e-3 | 3.1, 3.7, 3.2e-3 |
 | liquid oxygen shaken by 3 mm; measured k 1.4e-3 m/s (X2) | 0.7e-3 to 2.8e-3 | 1.0, 1.1, 1.2e-4, **MISSED** |
 | liquid nitrogen, waves that do not break; measured k 0.8e-4 to 1.7e-4 m/s (X3) | at most 3.4e-4 | 0.8, 0.8, 0.8e-4 |
 | heat the layer lacks over heat conducted, largest on the way (X1, X2, K1 with `"none"`) | 1.10 | 1.11 to 1.17, **MISSED**; met at the end |
