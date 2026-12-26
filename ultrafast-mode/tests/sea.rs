@@ -363,11 +363,14 @@ fn a_check_and_a_map_over_seeds() {
     let mean = mass.iter().sum::<f64>() / 3.0;
     let sd = (mass.iter().map(|m| (m - mean).powi(2)).sum::<f64>() / 2.0).sqrt();
     let md = std::fs::read_to_string(dir.join("m/map.md")).unwrap();
-    let line = md.lines().find(|l| l.starts_with("| boil-off, % a day | 2 | 3 |")).unwrap_or_else(|| panic!("{md}"));
+    // the table of the worst has such a row too, where seed 3 is the worst
+    let line = md.lines().skip_while(|l| !l.starts_with("## The spread")).find(|l| l.starts_with("| boil-off, % a day | 2 | 3 |")).unwrap_or_else(|| panic!("{md}"));
     let told: Vec<f64> = line.split('|').skip(4).take(2).map(|w| w.trim().parse().unwrap()).collect();
     let most = mass.iter().fold(0.0f64, |m, v| m.max(*v));
     let row = md.lines().find(|l| l.starts_with("| 2 | ") && l.ends_with(" * |")).unwrap_or_else(|| panic!("{md}"));
     assert!((row.split(['|', '*']).nth(2).unwrap().trim().parse::<f64>().unwrap() / most - 1.0).abs() < 1e-2, "{row}");
+    // so gentle a sea does not break; the liquid's own balance once took two of the six for broken (THEORY.md 9.4)
+    assert!(rows[1..].iter().all(|r| r[at("brokenShare")] == "0e0"), "{csv}");
     println!("{line}\nmean {mean}, deviation {sd}");
     assert!((told[0] / mean - 1.0).abs() < 1e-2 && (told[1] / sd - 1.0).abs() < 1e-2);
     // the ship's file is part of what a row stands on

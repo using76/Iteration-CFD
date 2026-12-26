@@ -22,8 +22,8 @@ pub const HEADER: &str = "t,tx,ty,tz,rx,ry,rz,geffx,geffy,geffz,liquidVolume,cx,
 /// whole surface would pass the heat it passes, (sum A / sum A tau^-1/2)^2. The
 /// area's mean would be ruled by still places that pass next to none.
 /// `liquidMassRate` is the liquid's own change: below 0 it evaporates.
-/// Then (THEORY.md 9.4) what the liquid loses of its mechanical energy and how
-/// much of that is breaking, W/kg, means over a natural period; and the
+/// Then (THEORY.md 9.4) what liquid and gas lose of their mechanical energy per kg
+/// of the liquid and how much of that is breaking, W/kg, means over a natural period; and the
 /// velocity at which the liquid renews its surface, `q / (rho cp dT)` over the
 /// area at rest, m/s, dT the mean superheat of the liquid.
 pub const HEAT_HEADER: &str = ",liquidMassRate,evaporatedMass,liquidHeat,vapourHeat,interfaceAreaLinks,meanHTC,borPerDay,meanLayerAge,energyLoss,breakingLoss,renewalVelocity";
@@ -68,7 +68,7 @@ pub struct HeatRow {
     /// What the flow's rounding and the pressure's residual made of liquid,
     /// taken back at the surface so far: m3, and J of the liquid's heat.
     pub mended: [f64; 2],
-    /// Mechanical energy the liquid loses and the part that is breaking, W/kg,
+    /// Mechanical energy liquid and gas lose and the part that is breaking, W/kg of liquid,
     /// means over a natural period.
     pub loss: f64,
     pub breaking: f64,

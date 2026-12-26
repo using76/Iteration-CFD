@@ -172,7 +172,8 @@ fn k1(meshes: &[usize]) {
 }
 
 /// Rows that THEORY.md 9.8 states as missed.
-const KNOWN: [&str; 15] = [
+const KNOWN: [&str; 16] = [
+    "LH2 144 cells, breaking: S/P, largest after the first second",
     "LN2 24 cells, none: S/P, largest after the first second",
     "LN2 48 cells, none: S/P, largest after the first second",
     "LN2 96 cells, none: S/P, largest after the first second",
@@ -315,8 +316,8 @@ fn x3_nitrogen_that_does_not_break() {
 }
 
 /// X4: the loss of energy that the device keeps, against one made here in f64
-/// from the fields of every step: the kinetic energy on the faces, and the
-/// power of each of the frame's forces on them.
+/// from the fields of every step: the kinetic energy of both fluids on the
+/// faces, and the power of each of the frame's forces on them.
 #[test]
 fn x4_the_loss_of_energy() {
     let mut g = Gate::new("X4");
@@ -329,6 +330,7 @@ fn x4_the_loss_of_energy() {
         s.run_to(4.0, &mut |_| Ok(())).unwrap();
         let dt = 0.004;
         let centre = [0.6, 0.0, 0.4];
+        let thin = FLUIDS[0].rho[1] / FLUIDS[0].rho[0];
         let step = [1, s.g.l[0].s[1] as usize, s.g.l[0].s[2] as usize];
         // the mass of every face over that of the liquid, times what `f` makes of its place and velocity
         let over = |s: &Solver, a: &[f32], u: &[Vec<f32>; 3], f: &dyn Fn(usize, [f64; 3], f64) -> f64| -> f64 {
@@ -342,7 +344,8 @@ fn x4_the_loss_of_energy() {
                             if at[d] > 0 {
                                 let mut x: [f64; 3] = std::array::from_fn(|e| (at[e] as f64 + 0.5) * h - centre[e]);
                                 x[d] -= 0.5 * h;
-                                sum += 0.5 * f64::from(a[id] + a[id - step[d]]) * f(d, x, f64::from(u[d][id]));
+                                let wet = 0.5 * f64::from(a[id] + a[id - step[d]]);
+                                sum += (wet + (1.0 - wet) * thin) * f(d, x, f64::from(u[d][id]));
                             }
                         }
                     }
@@ -375,7 +378,8 @@ fn x4_the_loss_of_energy() {
             let (f, w, e) = (mid(&c0.geff, &c.geff), mid(&c0.om, &c.om), mid(&c0.omd, &c.omd));
             // gravity and sway by the way of the centroid, and by the power on the faces
             let (p, q) = (centroid(&s, &a0), centroid(&s, &a1));
-            let way: f64 = (0..3).map(|d| f[d] * (q[d] - p[d])).sum();
+            // the gas goes the other way: what works is the weight less that of the gas
+            let way: f64 = (1.0 - thin) * (0..3).map(|d| f[d] * (q[d] - p[d])).sum::<f64>();
             let turn = (c.t - c0.t) * over(&s, &a, &u, &|d, x, v| {
                 let (p, q) = ((d + 1) % 3, (d + 2) % 3);
                 let along = (0..3).map(|m| w[m] * x[m]).sum::<f64>();
@@ -395,6 +399,27 @@ fn x4_the_loss_of_energy() {
         g.below(&format!("{nx} cells: against the power on the faces"), (there / by_faces - 1.0).abs(), 0.05);
     }
     g.judge(&KNOWN);
+}
+
+/// X5: a gentle wave under heavier and heavier gas. What the liquid gives the
+/// gas is not lost: when it was counted so, a tank at 3 bar broke at its first
+/// natural period (THEORY.md 9.8).
+#[test]
+fn x5_a_heavy_gas_is_not_breaking() {
+    let mut g = Gate::new("X5");
+    for (fill, roll, period) in [(0.6, 3.0, 1.0), (0.3, 3.0, 1.0), (0.3, 2.0, 1.55)] {
+        let losses = [1.15, 4.612, 12.7, 40.0].map(|gas| {
+            let f = Fluid { rho: [FLUIDS[0].rho[0], gas], ..FLUIDS[0] };
+            let mut t = tank_of(&f, [1.2, 0.8, 0.8], [36, 24, 24], 4.0, "");
+            t.vof += &format!(r#", "motion": {{ "centre": [0.6, 0, 0.4], "rampTime": 1.4, "rotation": {{ "z": [ {{ "amplitude": {roll}, "period": {period} }} ] }} }}"#);
+            let r = go(&t, true, 0.8 * fill, HOT, None);
+            let what = format!("{fill} full, {roll} degrees in {period} s, gas of {gas} kg/m3");
+            g.below(&format!("{what}: seconds of breaking"), r.last().broke, 0.0);
+            r.mean(1.0, |_| true, |q| q.loss).0
+        });
+        g.note(&format!("{fill} full, {roll} degrees in {period} s: mean loss after 1 s {:.2e} {:.2e} {:.2e} {:.2e} W/kg", losses[0], losses[1], losses[2], losses[3]));
+    }
+    g.judge(&[]);
 }
 
 #[test]

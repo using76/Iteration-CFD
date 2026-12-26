@@ -310,9 +310,10 @@ FN bool isCut(int id) {
     return slot >= 0 && slot < G.cuts;
 }
 // Liquid's share of what is open of the face between P and N, by the planes of
-// those that are the wall's. Between two traces of one phase it is no more than
-// they hold: their planes are guesses, and a hundredth of a face wrongly called
-// wet in the gas is a force of several times gravity on that gas.
+// those that are the wall's, held between the shares of the two cells. The plane
+// of a small share is a guess, and a face called wet by more than the liquid
+// beside it has weight without its mass: that throws the gas at several times
+// gravity (THEORY.md 12.2).
 // `mine` is what the cell `whose` is known to see already.
 FN float wetShare(int src, int e, int P, int N, float otherwise, int whose = -1, float mine = 0.f) {
     float s[2] = {-1.f, -1.f};
@@ -326,8 +327,7 @@ FN float wetShare(int src, int e, int P, int N, float otherwise, int whose = -1,
     if (P < 0 || N < 0) return s[0] >= 0.f ? s[0] : s[1] >= 0.f ? s[1] : otherwise;
     const float aP = G.real[src][P], aN = G.real[src][N];
     const float wet = s[0] >= 0.f && s[1] >= 0.f ? 0.5f * (s[0] + s[1]) : s[0] >= 0.f ? s[0] : s[1] >= 0.f ? s[1] : otherwise;
-    if (!knows(aP) && !knows(aN) && (aP < 0.5f) == (aN < 0.5f)) return fminf(fmaxf(wet, fminf(aP, aN)), fmaxf(aP, aN));
-    return wet;
+    return fminf(fmaxf(wet, fminf(aP, aN)), fmaxf(aP, aN));
 }
 
 // Liquid's share of the open volume of a face, half of either cell's.
@@ -919,12 +919,19 @@ FN float cellU(int d, int id) {
     } else return cellFlux(d, id);
 }
 
-// Power of the frame's forces on the liquid of a cell (THEORY.md 9.4), 2^-30 of
-// a cell's volume times m2/s3: of the frame in `fg`, `fw` and `fwd` and of the
-// velocity of the last projection. A whole number: a mirrored tank has the same.
+// Power of the frame's forces on both fluids of a cell (THEORY.md 9.4), 2^-30 of
+// a cell's volume times m2/s3, over the liquid's density: of the frame in `fg`,
+// `fw` and `fwd` and of the velocity of the last projection. Of the gas's weight
+// what the liquid displaces is all that works: the rest is a pressure, which an
+// open side has too (4.4). A whole number: a mirrored tank has the same.
 FN long long powerOf(int id, const int cc[3]) {
-    const float al = liquid(0)[id];
-    if (!(al > 0.f) || capAt(id) == 0.f) return 0;
+    const float al = liquid(0)[id], thin = G.rho2 / G.rho1;
+    if (capAt(id) == 0.f) return 0;
+    // warm fluid weighs less: what that does is work, not breaking
+    float weight = al * (1.f - thin);
+    if (G.expand[0] > 0.f && al > 0.f) weight -= al * G.expand[0] * (G.th[0][0][id] - G.level[0]);
+    if (G.expand[1] > 0.f && al < 1.f) weight -= (1.f - al) * thin * G.expand[1] * (G.th[0][1][id] - G.level[1]);
+    const float mass = al + (1.f - al) * thin;
     const Ctl &c = *G.ctl;
     float r[3], s[3], p[3];
     for (int e = 0; e < 3; e++) r[e] = centreOf(e, cc[e]) - G.rc[e];
@@ -932,11 +939,9 @@ FN long long powerOf(int id, const int cc[3]) {
     for (int e = 0; e < 3; e++) {
         const int m = (e + 1) % 3, o = (e + 2) % 3;
         const float turn = (c.fw[m] * s[o] - c.fw[o] * s[m]) + (c.fwd[m] * r[o] - c.fwd[o] * r[m]);
-        p[e] = cellFlux(e, id) * (c.fg[e] - turn);
+        p[e] = cellFlux(e, id) * (weight * c.fg[e] - mass * turn);
     }
-    // warm liquid weighs less: what that does is work, not breaking
-    const float heavy = G.expand[0] > 0.f ? 1.f - G.expand[0] * (G.th[0][0][id] - G.level[0]) : 1.f;
-    return llrintf(al * heavy * add3(p[0], p[1], p[2]) * 1073741824.f);
+    return llrintf(add3(p[0], p[1], p[2]) * 1073741824.f);
 }
 
 extern "C" __global__ void courant() {
@@ -2053,10 +2058,10 @@ extern "C" __global__ void tankSums() {
         // how far outside [0, 1] the fraction is, 2^-40
         v[5] = llrintf(fmaxf(fmaxf(-al, al - 1.f), 0.f) * 1.099511627776e12f);
         if constexpr (SHAPED) if (G.slot[here] >= 0) v[M_WET] = llrintf(al * G.wall[G.slot[here]].area * G.hmin * 1048576.f);
-        if (G.heat && al > 0.f) {
+        if (G.heat) { // of both fluids, over the liquid's density
             const int id = i + l.s[1] * j + l.s[2] * k;
             const float u[3] = {cellU(0, id), cellU(1, id), cellU(2, id)};
-            v[M_KINETIC] = llrintf(al * cap * (0.5f * add3(u[0] * u[0], u[1] * u[1], u[2] * u[2])) * 1073741824.f); // 2^30
+            v[M_KINETIC] = llrintf((al + (1.f - al) * (G.rho2 / G.rho1)) * cap * (0.5f * add3(u[0] * u[0], u[1] * u[1], u[2] * u[2])) * 1073741824.f); // 2^30
             const int cc[3] = {i, j, k};
             v[M_POWER] = powerOf(id, cc);
         }

@@ -223,6 +223,7 @@ fn run(cli: &Cli) -> Result<Ran> {
     }
     if let Some(t) = cli.end {
         case.end_time = t;
+        case.motion.iter_mut().for_each(|m| m.end_at(t));
     }
     if let Some(m) = &case.motion {
         m.check_end(case.end_time)?;

@@ -97,8 +97,9 @@ pub struct Sea {
     /// The place in the case and the sign of each of the ship's motions; 0 for
     /// one that a slice cannot have.
     pub place: [(usize, f64); 6],
-    /// The largest acceleration at the middle of the tank, m/s2 without
-    /// gravity, and when.
+    /// The middle of the tank, and the largest acceleration there until the
+    /// run ends, m/s2 without gravity, and when.
+    pub middle: [f64; 3],
     pub largest: (f64, f64),
 }
 
@@ -269,7 +270,7 @@ impl JsonSea {
         ];
         Ok(Sea {
             hs: self.hs, tp: self.tp, gamma, heading: self.heading, seed: seed as u64, duration, ramp: ramp.unwrap_or(self.tp),
-            rao: p.display().to_string(), waves, outside, repeat: 1.0 / df, place, largest: (0.0, 0.0),
+            rao: p.display().to_string(), waves, outside, repeat: 1.0 / df, place, middle: [0.0; 3], largest: (0.0, 0.0),
         })
     }
 }

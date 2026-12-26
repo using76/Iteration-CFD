@@ -325,6 +325,38 @@ fn s4_a_vertical_cylinder_that_sways() {
     g.judge(&[]);
 }
 
+/// The gas in the small open cells between the surface and a slanted wall is as
+/// slow as in a box that rolls alike (THEORY.md 12.2). The step is cut every
+/// 0.05 s, as by `-write`: small steps between long ones bring the worst out.
+#[test]
+fn s10_the_gas_beside_a_slanted_wall() {
+    let mut g = Gate::new("S10");
+    let motion = r#", "motion": { "centre": [0.5, 0, 0.25], "rampTime": 0.5, "rotation": { "z": [ { "amplitude": 2, "period": 1.2 } ] } }"#;
+    for (what, plate) in [("no plate", None), ("a plate", Some([0.625, 0.775]))] {
+        for part in [5usize, 10, 15] {
+            let (cells, h) = ([8 * part, 32 * part / 5, 4 * part], 0.125 / part as f64);
+            let [round, square] = [r#""shape": "cylinder", "axis": "x", "radius": 0.25, "length": 1"#, r#""shape": "box""#];
+            let fastest = [round, square].map(|shape| {
+                let top = plate.map(|p: [f64; 2]| p[usize::from(shape == square)]);
+                let more = top.map_or(String::new(), |t| format!(r#", "baffles": [ {{ "normal": "x", "at": 0.5, "max": [1, {t}, 1] }} ]"#));
+                let size = cells.map(|n| n as f64 * h);
+                let case = Tank { size, cells, two_d: false, end: 3.0, vof: format!(r#", "tank": {{ {shape}{more} }}{motion}"#), ..Tank::default() }.case();
+                let mut s = Solver::new(case, Options::default()).unwrap();
+                s.set_fractions(&below(cells, [h; 3], |_, _| 0.35)).unwrap();
+                let mut most = 0.0f64;
+                for q in 1..=60 {
+                    s.run_to(0.05 * f64::from(q), &mut |r| { most = most.max(r.v[18]); Ok(()) }).unwrap();
+                }
+                most
+            });
+            g.note(&format!("{what}, {} cells: fastest {:.2} m/s, in a box {:.2}", cells[0], fastest[0], fastest[1]));
+            g.below(&format!("{what}, {} cells: fastest over that in a box", cells[0]), fastest[0] / fastest[1], 2.0);
+        }
+    }
+    // the liquid itself is three times as fast there (THEORY.md 12.5)
+    g.judge(&[40, 80, 120].map(|n| format!("a plate, {n} cells: fastest over that in a box")).each_ref().map(String::as_str));
+}
+
 /// Kinetic and potential energy of both phases, J, about the bottom of the box.
 fn energy(s: &Solver, row: &ofgpu_ultrafast::abi::Row, g: f64) -> f64 {
     let (n, h) = (s.case.cells, s.case.spacing());

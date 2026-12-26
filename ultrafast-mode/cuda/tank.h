@@ -296,6 +296,28 @@ FN void wallNormal(const Renewing &f, int i, int j, int k, int shut, float n[3])
     n[d] = sg / s;
 }
 
+// Which way a drop lies in a cell that a wall cuts, or a bubble: with nothing
+// of its phase in the cells above and below, the differences around it are the
+// solid's, which is a guess, and a drop drawn at the top of its cell is not in
+// what leaves below: it is pushed for ever and does not fall (THEORY.md 12.2).
+// So it lies on the low side of its cell, a bubble on the high one.
+FN void lieLow(const float *real, float al, const int cc[3], int id, float n[3]) {
+    const double *g = G.ctl->geff;
+    int d = 0; // the axis nearest to gravity
+    for (int e = 1; e < 3; e++) if (fabs(g[e]) > fabs(g[d])) d = e;
+    if (g[d] == 0.0) return;
+    const int s = G.L[0].s[d];
+    for (int hi = 0; hi < 2; hi++) {
+        if (cc[d] == (hi ? G.L[0].n[d] - 1 : 0) || G.open[d][id + hi * s] == 0.f) continue;
+        const float v = real[id + (hi ? s : -s)];
+        if ((al < 0.5f ? v : 1.f - v) > 1e-3f) return;
+    }
+    float x[3];
+    for (int e = 0; e < 3; e++) x[e] = -(float)g[e] * G.h[e];
+    const float all = add3(fabsf(x[0]), fabsf(x[1]), fabsf(x[2]));
+    for (int e = 0; e < 3; e++) n[e] = x[e] / all;
+}
+
 // Of the nine cells a places along x from one of the wall's list: 1 if none
 // holds liquid, 2 if none holds gas. The fractions are as `Renewing` has them.
 FN int phasesAt(const Wall &w, int dst, int a) {
@@ -362,6 +384,8 @@ extern "C" __global__ void rimPlanes(int dst, int fill) {
     const Renewing f = {G.a[dst], G.a[1 - dst], {l.n[0], l.n[1], l.n[2]}, {1, l.s[1], l.s[2]}};
     float n[3], *q = rim < 0 ? G.plane[dst] + 4 * m : G.rimPlane + 4 * rim;
     wallNormal(f, i, j, k, rim < 0 ? G.wall[m].shut : 0, n);
+    const int cc[3] = {i, j, k};
+    if (rim < 0 && m < G.cuts) lieLow(G.real[dst], al, cc, id, n);
     for (int e = 0; e < 3; e++) q[e] = n[e];
     if (rim >= 0) q[3] = cutPlane(fabsf(n[0]), fabsf(n[1]), fabsf(n[2]), al) - 0.5f;
 }

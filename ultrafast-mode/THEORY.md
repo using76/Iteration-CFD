@@ -606,9 +606,9 @@ that keeps its shape is not turbulence under the surface; that of breaking is:
     eps_t = max(0, eps_tank - r0 w1 E),   r0 = 0.03
 
 `w1` is the first natural frequency along the longest horizontal side at the depth
-of the start, `E` twice the kinetic energy per kg, and `eps_tank` what the liquid
-loses of its mechanical energy per kg: the work of the frame's forces, all of
-them, less the change of kinetic energy. Both are means with a memory of one
+of the start, `E` twice the kinetic energy, and `eps_tank` the loss of mechanical
+energy: the work of the frame's forces, all of them, less the change of kinetic
+energy. Both are of liquid and gas together, per kg of the liquid, and means with a memory of one
 period `T1 = 2 pi/w1`. A wave that loses less than 3 % of its energy in a radian is
 taken not to break. In runs of the tanks above `eps/(w1 E)` was about 0.01 planar
 and 0.1 or more chaotic (but below 0.03 in the box that stands for Lacapere's tank, 9.8); `r0` lies between, and is not fitted to any gate (9.8 has
@@ -617,7 +617,21 @@ and while the liquid moves slower than 1e-3 of `g/w1`, where the loss is roundin
 
 The kick at a step's start works half on the velocity `u` before it and half on
 the one after, so the work is `dt/2` times the power of the forces at either end of
-the step, each with the liquid as it lies then, `sum alpha rho u . f`. These are two
+the step, each with the liquid as it lies then,
+
+    sum (alpha (1 - rho2/rho1) u . g - (alpha + (1 - alpha) rho2/rho1) u . a)
+
+with `g` the gravity the frame feels (gravity less the acceleration of its origin), `a` the
+acceleration of its turning, and warm fluid the lighter by its expansion. The gas's own weight in `g` is left out: it is a pressure, and does no work but on what flows out at the top.
+
+**The gas belongs in it.** The balance was once the liquid's alone. What the liquid gave the gas, as
+motion and as the weight it displaces, then stood in it as lost, in proportion to the gas's density:
+subcooled nitrogen in a gentle roll (0.6 full, 3 degrees at 1.0 s) lost 18, 25, 32, 45 and 57e-5 W/kg at
+1.01, 1.5, 2, 3 and 4 bar, and from 3 bar on it "broke" for 3 to 6 steps. The mass that condenses had no part
+in it: with none, the history of the loss is the same. With both fluids in the balance the loss at 3 bar is
+7 to 30e-5 and falls with the mesh, and no gentle roll tried breaks, up to 10 bar.
+
+The two powers are two
 sums of whole numbers and the kinetic energy a third, in passes that a step makes
 anyway. The way of the centroid gives another figure, 6 to 12 % more in K1's tank,
 since the transport misplaces the liquid a little; in a tank at rest that way
@@ -778,20 +792,20 @@ over that at rest:
 
 | cells along x | nitrogen, none | breaking | hydrogen, none | breaking |
 |---|---|---|---|---|
-| 24 | 1.38 | 19.1 | 1.39 | 18.8 |
-| 48 | 1.59 | 20.5 | 1.59 | 20.1 |
-| 96 | 2.06 | 22.2 | 2.02 | 21.1 |
-| 144 | 2.50 | 23.9 | 2.52 | 22.4 |
+| 24 | 1.38 | 18.9 | 1.39 | 17.8 |
+| 48 | 1.59 | 20.2 | 1.59 | 19.2 |
+| 96 | 2.06 | 22.0 | 2.02 | 20.3 |
+| 144 | 2.50 | 23.7 | 2.52 | 21.8 |
 
-With `"breaking"` neighbours lie within 9 % (bar 25 %) and all within 25 and 19 %
+With `"breaking"` neighbours lie within 9 % (bar 25 %) and all within 25 and 22 %
 (bar 40 %); the mass still rises with the mesh, because the cells' area does (1.50
 to 2.75 of the flat one) and its share `1 - s` is not scaled. With `"none"` the mass
-is some 10 times lower and still grows with the mesh. The surface breaks for 4.7 to
-5.0 of the 8 s, and 73 to 74 % of the loss is taken for breaking.
+is some 10 times lower and still grows with the mesh. The surface breaks for 4.4 to
+4.7 of the 8 s, and 71 to 73 % of the loss is taken for breaking.
 
 S/P of 9.5, bar 1.10: met at the end of every run and, at its largest after the first
-second, in K1 with `"breaking"` (1.07) and in X3 (1.02). **MISSED** at its largest in K1
-with `"none"` (1.13 to 1.17), in X1 (1.13, 1.13, 1.17) and in X2 on 72 cells (1.11): the limit is a
+second, in K1 with `"breaking"` (1.10) and in X3 (1.02). **MISSED** at its largest in K1
+with `"none"` (1.13 to 1.17) and with `"breaking"` in hydrogen on 144 cells (1.11), in X1 (1.13, 1.13, 1.17) and in X2 on 72 cells (1.11): the limit is a
 step late.
 
 Against the experiments of 9.4, as boxes (sway along x; `k` the mean while the
@@ -801,22 +815,22 @@ with the whole loss and with that by breaking):
 | | cells | k, m/s | law, all | law, breaking | breaks | bar for k |
 |---|---|---|---|---|---|---|
 | X1 Moran, 1.18 m, 0.60 deep, 24 s | 24 | 3.1e-3 | 3.9e-3 | 2.7e-3 | 4.4 s | 1.5e-3 to 5e-3 |
-| | 48 | 3.2e-3 | 3.8e-3 | 2.6e-3 | 7.7 s | |
-| | 72 | 3.1e-3 | 3.8e-3 | 2.4e-3 | 8.8 s | |
-| X2 Lacapere, 0.162 m, 0.36 deep, 10 s | 24 | 1.0e-4 | 9.1e-4 | 0 | never | 0.7e-3 to 2.8e-3, **MISSED** |
-| | 48 | 1.1e-4 | 8.8e-4 | 0 | never | **MISSED** |
-| | 72 | 1.2e-4 | 9.0e-4 | 0 | never | **MISSED** |
-| X3 Arndt, 0.247 m, 0.29 deep, 14.4 s | 24 | 0.8e-4 | 7.3e-4 | 0 | never | at most 3.4e-4 |
-| | 48 | 0.8e-4 | 8.0e-4 | 0 | never | |
-| | 72 | 0.8e-4 | 7.9e-4 | 0 | never | |
+| | 48 | 3.7e-3 | 4.0e-3 | 3.0e-3 | 4.4 s | |
+| | 72 | 3.2e-3 | 3.9e-3 | 2.5e-3 | 5.0 s | |
+| X2 Lacapere, 0.162 m, 0.36 deep, 10 s | 24 | 1.0e-4 | 9.0e-4 | 0 | never | 0.7e-3 to 2.8e-3, **MISSED** |
+| | 48 | 1.1e-4 | 8.6e-4 | 0 | never | **MISSED** |
+| | 72 | 1.2e-4 | 8.8e-4 | 0 | never | **MISSED** |
+| X3 Arndt, 0.247 m, 0.29 deep, 14.4 s | 24 | 0.8e-4 | 7.4e-4 | 0 | never | at most 3.4e-4 |
+| | 48 | 0.8e-4 | 7.8e-4 | 0 | never | |
+| | 72 | 0.8e-4 | 7.8e-4 | 0 | never | |
 
-X1's meshes lie within 5 % (bar 25 %) in `k`, though the time it breaks for doubles
-from 24 to 72 cells: the motion is chaotic, and one earlier build whose evaporation alone was
-different gave 8.9, 10.4 and 11.0 s and meshes 30 % apart. X3's `k` is that of conduction
+X1's meshes lie within 19 % (bar 25 %) in `k`, and it breaks for 4.4 to 5.0 s on all three. The motion
+is chaotic: with the liquid's balance alone (9.4) it broke for 4.4, 7.7 and 8.8 s, the meshes 5 % apart,
+and an earlier build gave 8.9, 10.4 and 11.0 s and 30 %. X3's `k` is that of conduction
 into still liquid, at or below the least measured. X2 is
 what `r0` takes away: with the whole loss the law gives 9e-4, within the bar, but
 the motion loses less than 3 % of its energy a radian and is taken for a wave that holds.
-What else `r0` would give:
+What else `r0` would give, from runs with the liquid's balance alone, before 9.4 counted the gas:
 
 | r0 | K1 nitrogen, 24, 48, 96 | X1, k | X2, k | X3 |
 |---|---|---|---|---|
@@ -825,6 +839,22 @@ What else `r0` would give:
 | 0.06 | 17.1, 19.0, 22.3 | 2.3e-3, 4.0e-3, 3.6e-3, breaking 1 to 2 of 24 s | as 0.03 | does not break |
 
 `r0` was set before these runs; to choose it by them would leave nothing to test it with.
+
+X5: three gentle rolls of a box of 1.2 x 0.8 x 0.8 m, with a gas of 1.15, 4.6, 12.7 and 40 kg/m3, do not break
+(bar: 0 s). With the liquid's balance alone six of the twelve did.
+
+What counting the gas changed, on 36 x 24 x 24 cells over 12 s. Of 20 rolls the 17 gentle ones have the
+mass of `"none"` to every digit, where three had 5 to 6 % too much. The ones that break, 11 runs each with the
+amplitude changed by up to 5e-5 of itself:
+
+| roll, pressure | first breaks, before and now | mass, before | now | scatter |
+|---|---|---|---|---|
+| 5 degrees at 2.2 s, 3 bar | 3.65, 3.95 s | 0.793 | 0.701 | 1.0 % |
+| 5 degrees at 2.2 s, 1 bar | 3.61, 3.67 s | 0.150 | 0.141 | 7 to 12 % |
+| 2 degrees at 1.55 s, 1 bar | 10.65, 10.86 s | 0.0487 | 0.0466 | 5 to 6 % |
+
+At 3 bar 12 % less is not scatter: about 1.5e-3 W/kg went to the gas and had been taken for breaking. The
+bars set for it, the same first step and the same mass to 1 %, are **MISSED**.
 
 **`"breaking"` is the default.** Where nothing breaks it gives the same as `"none"`, and
 where the surface breaks it is much the better of the two. It is worth about a factor
@@ -858,7 +888,7 @@ its sign is 1e-4 to 4e-4 of the end's mass: nothing adds up.
 
 **Where the energy goes.** The ground of 9.4: the energy the scheme itself loses was counted in
 the tank of K1, nitrogen, `none`, 4 to 8 s, cell by cell and sweep by sweep,
-before 3.4 and with it:
+before 3.4 and with it (the liquid's own energy, without the gas):
 
 | cells along x | 24 | 48 | 96 | 144 | settles |
 |---|---|---|---|---|---|
@@ -1144,7 +1174,7 @@ function of straight pieces that Newton's method inverts. A closed cell has the
 mean of its neighbours' planes, the wider and the nearer counting more. The closed
 cells are renewed after every sweep, two layers of them.
 
-Four rules came from tanks that went wrong without them:
+Five rules came from tanks that went wrong without them:
 
 - A share under a thousandth, of liquid or of gas, says only that the plane touches a
   corner. Such a cell takes its neighbours' plane, moved until it no more than touches
@@ -1158,6 +1188,10 @@ Four rules came from tanks that went wrong without them:
   A surface nearer to level has the plane, which keeps it at rest under a roof it
   touches; the copy does not (10).
 - A sweep that empties or fills a cell by the columns' own count does so to the last.
+- A drop in a cut cell that has nothing of its phase above or below it lies on the low side of
+  its cell, a bubble on the high side. The differences around it are the solid's; by them
+  a drop could be drawn at the top of its cell, where the slab that leaves below holds none of
+  it: it was pushed at 0.9 m/s for ten steps and stayed.
 
 **The flux** through a face is the share of liquid in the slab that leaves, by the
 plane and the wall, held to what the cell has.
@@ -1173,11 +1207,11 @@ alpha_P to the face's share a_f at P's potential, and from a_f to alpha_N at N's
 Over a small step the liquid that crosses the face is a_f U, so the work of this force
 is the change of the potential energy that the cells' own liquid has, whatever the
 openings. At rest all potentials are one and the force is a gradient. Between
-two whole cells the force and the flux are those of a box. Between two cells with a
-trace each of the same phase a_f is held between their own shares, as it is in a box: a hundredth
-of the face called wet by a guessed plane is, over the density of the gas, a force of several times gravity. Before
-that rule jets of 3 m/s ran along the wall of a cylinder where the wave made 1 m/s, and it took
-203 steps for what now takes 90.
+two whole cells the force and the flux are those of a box. a_f is held between
+the shares of the two cells, as it is in a box. The plane of a small share is a guess: a face
+between a drop of 3 % and a trace was called 8 % wet where the mass on it had 1.4 % liquid,
+so it had the weight of a liquid that was not there, 8 to 9 g on the gas. Held only where both cells have a trace,
+as it once was, the gas beside the wall of a rolling cylinder ran at 3 to 4 times its speed in a box, and with a plate at 14 to 40 times (S10).
 
 A column may have liquid beyond a face while the cell before it is not full.
 It would then stand at two levels, and a narrow one swing between them with a period of
@@ -1242,22 +1276,24 @@ height of the tank, r its radius.
 | S1 volume of five shapes, 32 cells across | 1e-3 | 2e-7 |
 | S1 area of the wall, 32 across | 1e-3 | 0.8e-5 to 3.9e-4 |
 | S1 order of the wall's error, 16 to 64 | 1.8 | 1.9, 2.0; **1.6, 1.8 (just under), 1.7: missed** |
-| S2 30 tanks at rest, drawn at random, 200 steps: speed over sqrt(g H) | 1e-3 | **1.13e-3: missed**, by 2 of 30 |
-| S2 200 more, `--ignored` | 1e-3 | **5.3e-3: missed**, by 25 of 200 |
-| S2 volume, 30 and 200 tanks | 1e-5 | 2.2e-6; **2.3e-5: missed** |
-| S3 first frequency over the exact one, 32 across: vertical, lying cylinder, sphere | 2 % | 0.001, 0.001, 0.07 % |
+| S2 30 tanks at rest, drawn at random, 200 steps: speed over sqrt(g H) | 1e-3 | **1.24e-3: missed**, by 2 of 30 |
+| S2 200 more, `--ignored` | 1e-3 | **3.4e-3: missed**, by 21 of 200 |
+| S2 volume, 30 and 200 tanks | 1e-5 | 2.3e-6; **2.2e-5: missed** |
+| S3 first frequency over the exact one, 32 across: vertical, lying cylinder, sphere | 2 % | 0.03, 0.13, 0.08 % |
 | S3 the same by 12.4 | 2 % | 0.05, 0.04, 0.08 % |
 | S4 a vertical cylinder that sways, 0.7 and 1.4 of the first frequency | 5 % | 4.2, 2.9 % |
-| S5 20 violent sealed runs: volume; steps short of the tolerance | 1e-5; 0 | 2.2e-6; 0 |
+| S5 20 violent sealed runs: volume; steps short of the tolerance | 1e-5; 0 | 2.4e-6; 0 |
 | S5 energy above that at the start, of rho g r V | 0 | none; at least 2.4e-3 below it |
-| S5 energy gained within sqrt(r/g)/5 | 1e-3 | **3.6e-3: missed** |
+| S5 energy gained within sqrt(r/g)/5 | 1e-3 | **3.5e-3: missed** |
 | S6 volume through a plate from wall to wall | 1e-6 | 4.6e-7 |
 | S6 first frequency with a plate over half the depth, 32 and 64 cells | 3 % | 1.0, 0.5 % |
 | S7 evaporation at rest, vertical cylinder and sphere, 10, 50, 90 % full | 1 % | 0.24 % |
-| S7 a wave of 5 and 20 mm in the first mode, 24, 32, 48 cells across | 5 % | 3.5 % |
-| S7 the same, 64 cells | 5 % | 5 mm: 1.6 %; 20 mm: **9.4 % (nitrogen), 12.1 % (hydrogen): missed** |
+| S7 a wave of 5 and 20 mm in the first mode, 24, 32, 48 cells across | 5 % | 4.6 % |
+| S7 the same, 64 cells | 5 % | 5 mm: 1.3 %; 20 mm: **9.6 % (nitrogen), 10.2 % (hydrogen): missed** |
 | S8 a box by this path, to 1 s: centroid, mass | 1e-3 | 1.2e-5, 4e-6 |
-| S8 to 4 s, after it breaks | 2e-2 | 5.1e-3, **3.8e-2: missed** |
+| S8 to 4 s, after it breaks | 2e-2 | 5.2e-3, **4.6e-2: missed** |
+| S10 a rolling cylinder: fastest over that in a box, 40, 80, 120 cells | 2 | 1.0, 1.5, 1.4 |
+| S10 the same with a level plate | 2 | **4.5, 5.1, 6.2: missed** |
 
 S2: what is left comes from cells with a trace of one phase where the surface lies on a face
 of the mesh or meets the wall in a thin wedge: about a thousandth is where a cell begins to
@@ -1268,6 +1304,28 @@ the Courant sum that took the larger face of a cut cell, and the 20 mm of S7 on 
 The volume over a long run: ten of the tanks of S5, all shaken, five times as long, 800 to 1600 steps.
 At the end it had changed by 6e-8 to 1.0e-5. In seven it goes to and fro and stays under 4e-6; in three it
 grows with the steps, by up to 8e-9 a step.
+
+S10, the gas beside the slanted wall: 2 degrees at 1.2 s, the largest speed at a face at any 0.05 s. Before the
+fifth rule of 12.2 and the hold on a_f it was 4.1, 3.1 and 4.0 times that in a box, with the plate 13.9, 40 and 17.8.
+What each change does alone, the median of the fastest in seven runs whose amplitude differs by 1e-5 (m/s; a box 0.72, 0.32, 0.29):
+
+| | no plate | plate with a gap | level plate |
+|---|---|---|---|
+| as it was | 1.30 | 3.50 | 3.39 |
+| no transport of momentum in light cut faces | 1.30 | 3.47 | 4.52 |
+| nothing lent to small cells | 0.88 | 3.58 | 3.15 |
+| gravity in the cut cells as in a box | 1.00 | 1.94 | 1.28 |
+| a_f held between the two cells | 0.94 | 2.13 | 1.80 |
+
+So neither the transport nor the small cells' rule makes it: the weight does. (Gravity as in a box would undo S2.)
+What is left with a plate is mostly liquid: in the cells' means the gas reaches 1.05, 1.55 and 1.55 m/s and the liquid beside it 0.75, 0.74 and
+0.86, where a box has 0.27 and 0.25. Drops run down the wall and off the plate's ends.
+
+What it does to the evaporation: a cylinder of 0.4 m radius and 1.2 m with nitrogen, 8 s, two rolls and
+three levels, 36 x 24 x 24 and 72 x 48 x 48 cells. The gas held under 0.5 m/s by hand changed the mass by up to 2.6 %.
+The cure changes it by -2.5 to +2.0 % and -4.5 to +1.1 %, and the two meshes lie 0.0 to 1.9 % apart where they
+lay 1.0 to 3.5 %; one of the six breaks on the fine mesh (0.3 full, 3 degrees at 2.2 s) and has 15 % less there. It takes 0 to 17 % fewer steps
+on the coarse mesh and 0 to 25 % on the fine one.
 
 S7, the wave: by 9.2 an element of the surface stretched by J passes sqrt(mean J^2) times what
 one at rest does. For y = a J1(k r)/J1(k R) cos(angle) cos(w t), k R = 1.8412, the mass over rest is
@@ -1293,7 +1351,7 @@ hydrogen, 1 m across, hemispheres, half full, roll 3 degrees and sway 20 mm for 
 | evaporated mass | 0.54 % | 3.2 % |
 | rate of evaporation | 0.86 % | 2.7 % |
 
-The two begin 0.33 mm apart in y, for the meshes cut the first surface differently: that is the difference along y.
+Of 2026-12-25, before S10's changes. The two begin 0.33 mm apart in y, for the meshes cut the first surface differently: that is the difference along y.
 0.08 s of solving, 34 steps, against 241 s and 500 steps. The two take the layer from the same law.
 
 **Speed.** A cylinder that fills its box against the box, moved alike, by turns, best of four, three
@@ -2159,7 +2217,7 @@ Three hours of sea with a ship's table down to 1 s are 216,000 rows of 10,000 ha
 
 ### 20.5 What is printed
 
-Twice the standard deviation of each motion, from the harmonics, `2 sqrt(sum a_n^2 A^2/2)`; the largest acceleration of the middle of the tank
+Twice the standard deviation of each motion, from the harmonics, `2 sqrt(sum a_n^2 A^2/2)`; the largest acceleration of the middle of the tank until the run ends
 at the rows of the table, in the tank's frame, `R^T s'' + w' x r + w x (w x r)`, without gravity; and the run's length in `Tp`.
 
 The largest value in a sea of N waves grows as `sqrt(2 ln N)` times the standard deviation (narrow band, Gaussian): 3.0 at 100, 3.7 at

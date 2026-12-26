@@ -91,8 +91,10 @@ impl JsonMotion {
             let mut sea = s.lower(dir, self.ramp_time, site)?;
             let path = read_table(&sea.table(), "vof.motion.spectrum")?;
             let centre = centre("a ship")?;
-            sea.largest = largest(&path, centre, site.middle, sea.duration);
-            return Ok(TankMotion { centre, path, sea: Some(sea) });
+            sea.middle = site.middle;
+            let mut m = TankMotion { centre, path, sea: Some(sea) };
+            m.end_at(site.end);
+            return Ok(m);
         }
         if let Some(name) = &self.table {
             if self.translation.is_some() || self.rotation.is_some() || self.ramp_time.is_some() {
@@ -145,6 +147,13 @@ impl TankMotion {
         match &self.path {
             Path6::Harmonics { dofs, .. } => dofs.iter().flatten().fold(f64::INFINITY, |m, h| m.min(h.period / 40.0)),
             Path6::Table { t, .. } => t.windows(2).fold(f64::INFINITY, |m, w| m.min(0.5 * (w[1] - w[0]))),
+        }
+    }
+
+    /// The sea's largest acceleration is that of the run, not of what comes after it.
+    pub fn end_at(&mut self, end: f64) {
+        if let Some(s) = &mut self.sea {
+            s.largest = largest(&self.path, self.centre, s.middle, end.min(s.duration));
         }
     }
 
