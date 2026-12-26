@@ -592,3 +592,9 @@ extern "C" __global__ void wsggAccumFaces
     if (i >= nbf) return;
     wfAcc[i] += (ofacc)wf[i];
 }
+
+// ==========================================================================
+//  SPD-02: the same rows solved by an ordered sweep, SPEC-LIT 136.10
+// ==========================================================================
+
+#include "domsweep.cu"

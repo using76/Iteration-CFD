@@ -3367,6 +3367,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         lowered.as_ref().is_some_and(|l| l.motion.is_some()),
         o.rigid_body.is_some(),
         o.restart_from.is_some(),
+        transient,
     )?;
     // SPEC-LIT 137.9: an s2s block is an enclosure, run by
     // `case_rad::DriverEnclosure` - not a `CaseRadiation`, whose solve/

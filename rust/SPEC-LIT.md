@@ -58629,7 +58629,9 @@ MISSED. The f64 build holds the gate, and the `N = 32` rows, mesh B's rows
 and the capture row hold in both builds. The cure is a solver numerics
 change, which is the user's decision (docs/17 §11). One candidate is a
 sweep in upwind order, which solves the step scheme's row exactly in one
-pass. Another is a different f32 Krylov method. Neither is built.
+pass. Another is a different f32 Krylov method. Neither is built here; the sweep
+is §136.10's `solver sweep` (SPD-02), which has (136.12) at `N = 256` in both
+builds, and this solve is as it was.
 
 **Why `N = 256`.** `dom_error_falls_with_order` compares two angular errors,
 so the step scheme's own error must sit below their difference. At `τ = 1`,
@@ -58975,6 +58977,146 @@ enclosure's surface (DESIGN). A mesh with no such face is refused.
 
 Labels: (136.18)-(136.20).
 
+### 136.10 The ordered sweep: `solver sweep` (SPD-02)
+
+**ORIGINAL** (`src/radiation/dom_sweep.rs`, `src/radiation/sweep_order.rs`,
+`cuda/domsweep.cu`), over the published idea alone: K. R. Koch, R. S. Baker,
+R. E. Alcouffe, Trans. Am. Nucl. Soc. 65 (1992) 198 and R. S. Baker, K. R. Koch,
+Nucl. Sci. Eng. 128 (1998) 312-320, DOI `10.13182/NSE98-1`, for a box; S. D.
+Pautz, Nucl. Sci. Eng. 140 (2002) 111-136, DOI `10.13182/NSE02-1`, for any mesh.
+All three are **cited; abstracts read, full texts not read**.
+
+`solver krylov`, the default, is §136.7's solve and today's bytes. `solver sweep`
+solves the same rows (136.3), with the boundary table of §136.2, the lags of
+§136.6 and §136.8 and the stop of §136.7 unchanged. Only the solution of one
+direction's matrix differs. With `β = κ + σ_s`, `φ_f = Ω·S_f` out of the cell
+and `s` the source of (136.3), a row is
+
+```
+I_P = ( s V + Σ_{φ_f<0} |φ_f| I_up,f ) / ( β V + Σ_{φ_f>0} φ_f )                (136.21)
+```
+
+so a cell needs only the cells its ray comes from. Taken in that order, one
+pass is the solution, exact but for rounding.
+
+**A Cartesian box** (`cartesian_mg::recognise`, graded axes allowed). A tile is
+`B` cells along x, and one thread walks it. In the ray's own frame tile
+`(b, j, k)` needs `(b-1, j, k)`, `(b, j-1, k)` and `(b, j, k-1)`, so all tiles
+with the same `b + j + k`, of all directions, are one launch. A sweep takes
+
+```
+ceil(nx/B) + ny + nz - 2  launches,   B = sqrt(4 nx / (ny + nz - 2))             (136.22)
+```
+
+`B` rounded and held in `[1, nx]` (DESIGN). The face areas and volumes are the
+mesh's own. A box whose faces lean as much as the least direction cosine is
+refused; the detector's bound is a hundred times below that.
+
+**Any other mesh** (host, once a run). For each direction Kahn's algorithm
+orders the cells by the signs of `φ_f`. Where no cell is ready the graph has a
+cycle: it is walked upstream until a cell comes back, and the face of the cycle
+with the least `|φ_f|` is **lagged**, which means that the cell behind it is
+solved first, with what the face carried a sweep before. The levels are the
+longest paths of the order. A direction and its opposite share one order, read
+from either end, and so do directions whose rays cross every face the same way,
+unless a face lags. One launch solves a level of all directions. Consecutive
+levels of at most 1024 cells and directions each are one launch of one block.
+
+Every order is then checked against the direction's own fluxes, however it was
+made: each cell once, no face within a level, and the lagged faces exactly those
+named. A failure refuses the run. `Ω·S` is rounded the same way on the host and
+on the card, so that a flux that is nearly nothing has the same sign in both.
+
+**What still lags.** Grey walls, mirrors, the in-scattering sum and lagged faces
+read the sweep before, and so does a cyclic patch, which only this solve takes.
+Where none of them is there the solve says so at set-up, runs one sweep, reads
+nothing back and reports `change` 0. Otherwise the sweeps go on to `scatterTol`.
+The first sweep's `change` against `G = 0` is 1 by definition and is not read;
+every later sweep reads two numbers, taken on the card. The counts, the lagged
+faces and the memory are printed at the start of a run.
+
+**Memory.** A direction holds one number a cell, and off a box each order holds
+one index a cell. The sweep holds all directions if they fit in half of the
+free memory; if not, it takes them in groups, and between groups it keeps the
+sums, the wall flux and what the mirrors, cyclic and lagged faces will read.
+The answer is the same, bit for bit.
+
+**`directionsPerStep n`** (transient runs, with `sweep`). A radiation solve
+sweeps every `K`-th direction, `K = ceil(N/n)`, a different part each time; the
+others keep their intensity, and `G`, `q` and the wall flux are summed over all.
+The idea is the angle increment of FDS (NIST SP 1018-1, public domain, **cited, not read**); the
+parts are this crate's. A run's first solve and the one after its last step
+sweep all. All directions must fit on the card. It is refused in a steady run,
+with `-restartFrom` (the kept intensities are not in the checkpoint) and
+without `solver sweep`.
+
+`solver` and `directionsPerStep` are read by fvDOM only, and any other model
+refuses them by name. The case's linear-solver rule for `Ii` is not read under
+`sweep`.
+
+**Measured** (`tests/radiation_sweep.rs`; the largest difference over the range
+of the reference, for `G`, `q` and the wall flux together):
+
+| case | f64 | `single` |
+|---|---|---|
+| slab, 24 cells (12), S8, mirrors | 3.7e-14 | 2.1e-7 |
+| plume box 12 × 11 × 14, S4; graded box 13 × 6 × 9, S8; black, one sweep | 5.4e-15 | 1.4e-7 |
+| cube 8³, grey walls, S2; with scattering, S4 | 2.5e-15 | 7.1e-8 |
+| tetrahedra, S4, one sweep; grey walls and scattering | 2.3e-15 | 8.8e-8 |
+| cut cells over a hill, S4, one sweep, against the host | 3.7e-16 | 1.3e-7 |
+| box twisted by 0.5 rad, S8, 666 (962) faces lagged in 32 of 80 directions, 10 (6) sweeps | 1.7e-15 | 9.1e-8 |
+| three grey gases, box and tetrahedra | 1.0e-14 | 1.2e-7 |
+| gate | 1e-10 | 1e-5 |
+| the row's residual after one sweep over its largest term, S2, S4, S8, four meshes | 1.5e-15 (gate 1e-13) | 8.7e-7 |
+| sides against medium, over the emission, the same | 4.4e-15 | 4.8e-8 |
+| slab of 256 cells against (136.12), S4 and S8, `τ` 0.1, 1, 10 | 1.3e-14 | 4.0e-6 |
+| a cyclic pair against the middle of nine boxes, `κL` = 4 | 1.8e-8 | 4.9e-7 |
+| 7 directions and 1 at a time against all | the same bytes | the same bytes |
+
+**The iterated solve has no number on the cut-cell mesh.** `DomSolve` ends there
+in NaN in every direction at any tolerance, and reports `change` 0 and
+converged, because its maximum passes over a NaN. The test prints that as MISSED
+and takes its reference from the host, which goes through all rows again and
+again by no order until nothing moves. The mesh's own numbers are all finite, and
+the cause is not found. The solve is left as it is.
+
+**Speed** (S4, black walls, the plume box of §110.4; RTX 5070 Ti, 98 % taken by
+other programs, the two solves in turn; medians of a first and a second run):
+
+| one radiation solve | 33 × 33 × 40 | 66 × 66 × 80 |
+|---|---|---|
+| iterated, from nothing | 4874, 5147 ms | 5358, 13559 ms |
+| iterated, `T` moved by 1 % | 2912, 3864 ms | 963, 5445 ms |
+| iterated, `T` as it was | 326, 510 ms | 155, 317 ms |
+| swept, from any of them | 11 to 19, 13 to 15 ms | 3.5 to 11, 23 ms |
+| launches of a sweep, and waits | 109, 0 | 215, 0 |
+
+A sweep's kernels take 2.7 to 4.3 ms at the 66 level. An outer
+iteration of `ofgpu-lowmach` there, flow and radiation, made about 70 800
+launches and 8 500 waits by iteration and makes 3 760 launches by sweep. The
+sweep is 230 to 300 times faster where `T` has moved by 1 %. Where `T` has not moved at all, which
+leaves the iterated solve nothing to do, it is 29 and 35 times on the 33 level
+and 14 times on the 66 level, below the 20 asked for: MISSED there. A sweep of
+82 944 tetrahedra is 260 launches and 27 ms, and their order took 0.05 s once.
+
+**A part of the directions** (S4, `directionsPerStep` 4 of 24, a hot column whose
+excess temperature swings between 700 and 1500 K; the mean of `G` over two swings
+against all directions every step, the worst cell):
+
+| steps a swing | box | tetrahedra | gate, 2 % | one step, of the range |
+|---|---|---|---|---|
+| 24 | 2.083 % | 2.187 % | MISSED | 120 to 130 % |
+| 48 | 0.316 % | 0.324 % | met | 50 to 53 % |
+| 96 | 0.086 % | 0.088 % | met | 22 to 24 % |
+
+At 24 steps a direction is swept four times a swing, too few for the mean of
+`T^4`. The mean is what this keeps: `G` of a single step is not to be quoted.
+A part takes as many launches as all, so it saves only where the kernels and not
+the launches are the cost: 40 steps of `ofgpu-lowmach` on the 33 × 33 × 40 plume
+took 5.2 s with 4 of 24 directions and 5.3 s with all.
+
+Labels: (136.21), (136.22).
+
 ---
 
 ## 137. Radiation in the energy equation, and the case blocks for species, chemistry, combustion, radiation and parcels
@@ -59075,6 +59217,8 @@ implementation detail from that catalogue is used (plan §2.6).
 | `scatter.sigma`, `scatter.A1` | numbers | — | `\|A1\| > 1` |
 | `quadrature` (fvDOM) | `S2` \| `S4` \| `S6` \| `S8` | `S4` | `S12` and up (§136.1) |
 | `scatterTol`, `maxScatterIterations` | numbers | 1e-8, 200 | non-positive |
+| `solver` (fvDOM) | `krylov` \| `sweep` (§136.10) | `krylov` | any other name; under another model |
+| `directionsPerStep` (fvDOM, `solver` `sweep`) | integer, at most the set's directions (§136.10) | all of them | `< 1`; without `sweep`; a steady run; `-restartFrom` |
 | `every` | integer | 1 | `< 1` |
 | `walls` | object patch → `{emissivity, T?}` | every wall black at its own `T` | `emissivity` outside `[0, 1]`; a patch that is not a wall |
 | `open` | object patch → `{Tinf}` | — | an inlet or outlet with no `Tinf` under `P1`/`fvDOM` |
@@ -59532,8 +59676,8 @@ config, the quadrature (fvDOM), the sweep tolerance and cap (fvDOM), `every`,
 and the stated `walls` and `open` entries. `JsonCase::lower` stores it in
 `LoweredCase::radiation`. The dictionary route reads
 `constant/radiationProperties`. Its entries beyond §137.2's table are
-`solverFreq` (`every`), `quadrature`, `scatterTol` and
-`maxScatterIterations`. The walls come from the radiation field file, `0/G`
+`solverFreq` (`every`), `quadrature`, `scatterTol`,
+`maxScatterIterations`, `solver` and `directionsPerStep` (§136.10). The walls come from the radiation field file, `0/G`
 under P1 and `0/IDefault` under fvDOM, when it exists. `radiationModel none`
 on the dictionary route means no radiation. The JSONC route has no `none`:
 an absent block is no radiation.
@@ -59549,7 +59693,7 @@ condition, decided from its `PatchKind`:
 | ordinary patch, not named in `open` | refused, naming the patch and `open` | refused, the same |
 | `symmetry` | nothing (`G` zero-gradient, §135.7) | `Symmetry` |
 | `empty`, or no faces | nothing | nothing |
-| cyclic, processor, conjugate interface | refused (§136.6's v1 rule, applied to both models) | refused |
+| cyclic, processor, conjugate interface | refused (§136.6's v1 rule, applied to both models) | refused; a cyclic pair is taken under `solver sweep` (§136.10) |
 
 A `walls` entry on a patch that is not a wall, an `open` entry on a wall, a
 name that is no patch, and a patch named in both are refused by name.
