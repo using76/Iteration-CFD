@@ -972,6 +972,16 @@ X2가 미달인 까닭은 약하게 부서지는 수면을 부서지지 않는�
 | `nvdb` / `vdb` | NanoVDB / OpenVDB 볼륨 |
 | `usda` | USD ASCII |
 
+### 계산 중에 값 뽑기: 측정점, 벽이 받는 힘, 시간 평균
+
+케이스의 `output`에 다음을 더하면 됩니다. 쓰지 않으면 결과 파일은 전과 바이트까지 같습니다.
+
+- `"probes": [{ "name": "wake", "point": [2, 0, 0], "fields": ["U", "p"] }]`: 점의 값을 스텝마다 `probes.csv`에 적습니다.
+- `"forces": [{ "name": "body", "patches": ["cylinder"], "about": [0, 0, 0] }]`: 벽이 받는 힘(N)과 모멘트(N m)를 `forces.csv`에 적습니다. `reference`를 주면 Cd, Cl, Cm도 나옵니다.
+- `"average": { "from": 5.0, "fields": ["U", "p"], "variance": true }`: 5초 뒤부터의 평균과 분산을 `UMean`, `UVar_xx` 등으로 저장합니다. 비정상 계산에서만 됩니다. 난류 모델이 계산한 난류는 분산에 들어 있지 않습니다.
+
+`ofgpu-lowmach`, `ofgpu-vof`, `ofgpu-compressible`이 이 블록을 읽습니다. 디렉터리 케이스는 같은 내용을 파일로 만들어 `-monitor 파일`로 줍니다(`ofgpu-buoyant`, `ofgpu-sa`, `ofgpu-k-epsilon`, `ofgpu-k-omega`도 됩니다). `ofgpu-buoyant`의 힘은 밀도로 나눈 값이고, `ofgpu-sa`, `ofgpu-k-epsilon`, `ofgpu-k-omega`는 마찰력만 냅니다. 움직이는 탱크(`ofgpu-vof`)에서는 힘과 점이 탱크 좌표 기준입니다. 파일 머리의 `#` 줄에 단위, 좌표, 쓴 압력이 적혀 있습니다. 단정밀도 빌드에서는 가만히 있는 유체의 힘이 1만 분의 몇 쯤 흔들리니, 한 줄이 아니라 여러 줄의 평균을 쓰십시오.
+
 ### 볼륨 파일의 복셀 격자 — `output.visualisation.lattice`
 
 `.vdb`/`.nvdb` 파일은 복셀 격자입니다. 균일 카테시안 상자에서는 셀이 곧 복셀입니다.
