@@ -3,7 +3,7 @@
 // The tank tab (GUI-02): set a tank up, run it fast or accurately, check one
 // against the other, and see what came out. The server reads and writes the case
 // file and the tables; the runs are the run manager's, as the assistant's are.
-import { argsAgain, newTankForm, TANK_BREAKING, tankOtherWayPath, tankStillPath, tankExample, tankExtent, type TankExampleId, type TankSaturated, type TankSeaReply, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankMixesBar, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MAP_BINARY, TANK_MG, tankCost, tankNeedsFast, type RunInfo, type RunSpeed, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
+import { argsAgain, newTankForm, TANK_BREAKING, tankOtherWayPath, tankStillPath, tankExample, tankExtent, type TankExampleId, type TankSaturated, type TankSeaReply, type TankOwn, type TankOwnReply, tankOwnKey, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankMixesBar, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MAP_BINARY, TANK_MG, tankCost, tankNeedsFast, type RunInfo, type RunSpeed, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { basename, useLocale, useT, type Translate } from '../app/hooks'
 import { tankRunLabel } from '../app/runName'
@@ -287,8 +287,20 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
   }, [seaKey, path])
   const seaBad = form?.motion?.sea && sea?.key === seaKey && (sea.reply.ship?.fault || sea.reply.refused) ? t('tank.sea.noRun') : null
 
+  // The own periods with the plates come in when the program has them; until then, and without it, those of the bare tank stand.
+  const ownKey = active && form?.baffles.length ? tankOwnKey(form) : null
+  const [counted, setCounted] = useState<TankOwn | null>(null)
+  const ownAsker = useRef<ReturnType<typeof latest<TankForm, TankOwnReply>> | null>(null)
+  ownAsker.current ??= latest((f) => api.tankOwn(f), (_, a) => a?.own && setCounted(a.own))
+  useEffect(() => {
+    if (!ownKey || !form || counted?.key === ownKey) return
+    const id = setTimeout(() => ownAsker.current!.ask(form), 400)
+    return () => clearTimeout(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownKey, counted?.key])
+
   const settled = useDeferredValue(form)
-  const notes = useMemo(() => (settled ? tankNotes(settled, speeds) : []), [settled, speeds])
+  const notes = useMemo(() => (settled ? tankNotes(settled, speeds, counted) : []), [settled, speeds, counted])
   const wrong = notes.some((n) => n.level === 'error')
   const bar = form && tankAccurateBar(form)
   const byName = form !== null && tankNamedBar(form)
@@ -344,10 +356,10 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
         ) : section === 'verify' ? (
           results ? <TankVerifyView data={results} t={t} going={going.some((r) => r.binary === TANK_BINARIES.verify)} busy={going.length > 0 || busy} onAgain={noAgain ? undefined : () => again('verify', runs.find((q) => q.binary === TANK_BINARIES.verify))} onOpenFile={(p) => useUiStore.getState().openFile(p)} /> : <p className="tank-empty">{t('tank.noVerify')}</p>
         ) : section === 'map' && form ? (
-          <TankMapPane path={path} form={form} dirty={dirty} run={map} going={going.length > 0} active={active} load={cardBusy} speeds={speeds} blocked={wrong ? t('tank.map.wrongForm') : seaBad !== null ? seaBad : ask !== null || !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : null} t={t} onStart={startMap} onOpenTank={(p) => useUiStore.getState().openTankTab(p)} onOpenFile={(p) => useUiStore.getState().openFile(p)} onError={(err) => setError(message(err))} />
+          <TankMapPane path={path} form={form} dirty={dirty} run={map} going={going.length > 0} active={active} load={cardBusy} speeds={speeds} counted={counted} blocked={wrong ? t('tank.map.wrongForm') : seaBad !== null ? seaBad : ask !== null || !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : null} t={t} onStart={startMap} onOpenTank={(p) => useUiStore.getState().openTankTab(p)} onOpenFile={(p) => useUiStore.getState().openFile(p)} onError={(err) => setError(message(err))} />
         ) : form ? (
           <div className="tank-setup">
-            <TankFormView form={form} isNew={!path} t={t} fluids={fluids} onChange={(next) => void change(next)} onPress={press} boilingSet={boilingSet} speeds={speeds} sea={{ reply: sea?.reply ?? null, onAgain: () => askSea(), onTake: (file) => takeShipFile(file, path || 'cases/tank.jsonc', SHELF) }} start={path ? (reply?.begunFrom ? <TankBegunCard id={reply.begunFrom.example} t={t} /> : null) : <TankStart example={example} t={t} onStart={begin} />} />
+            <TankFormView form={form} isNew={!path} t={t} fluids={fluids} onChange={(next) => void change(next)} onPress={press} boilingSet={boilingSet} speeds={speeds} counted={counted} sea={{ reply: sea?.reply ?? null, onAgain: () => askSea(), onTake: (file) => takeShipFile(file, path || 'cases/tank.jsonc', SHELF) }} start={path ? (reply?.begunFrom ? <TankBegunCard id={reply.begunFrom.example} t={t} /> : null) : <TankStart example={example} t={t} onStart={begin} />} />
             <aside className="tank-aside">
               <TankDrawing form={form} t={t} />
               {back ? (
@@ -371,7 +383,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
                         {t('tank.writeNumbers')}
                       </button>
                     ) : null}
-                    <LongEnough code={n.code} form={form} t={t} onPress={press} />
+                    <LongEnough code={n.code} form={form} counted={counted} t={t} onPress={press} />
                     {n.code === 'pressureUnfit' ? (
                       <button className="btn btn-sm" data-testid="tank-pressure-dic" onClick={() => setForm(withTankPreconditioner(form, 'DIC'))}>
                         {t('tank.pressureDic')}

@@ -1,5 +1,5 @@
 // Thin fetch wrappers over the REST routes in shared/protocol.ts.
-import { REST, type MonitorCaseReply, type MonitorResultsReply, type MonitorSaveReply, type MonitorSpec, type RunExpected, type RunPrecision, type TankCaseReply, TankFluidReply, type TankForm, type TankMapCheck, type TankMapReply, type TankResultsReply, type TankExampleId, type TankSaveReply, TankSeaReply, type BoundaryTable, type FsFileResponse, type FsSearchHit, type FsTreeNode, type GeometryInfo, type GeometryOpenResponse, type GeometrySaveRequest, type LlmSettingsPatch, type LlmStateView, type RunInfo, type RunSpeed, type SessionState, type SessionSummary } from '@cfd/shared'
+import { REST, type MonitorCaseReply, type MonitorResultsReply, type MonitorSaveReply, type MonitorSpec, type RunExpected, type RunPrecision, type TankCaseReply, TankFluidReply, type TankForm, type TankOwnReply, type TankMapCheck, type TankMapReply, type TankResultsReply, type TankExampleId, type TankSaveReply, TankSeaReply, type BoundaryTable, type FsFileResponse, type FsSearchHit, type FsTreeNode, type GeometryInfo, type GeometryOpenResponse, type GeometrySaveRequest, type LlmSettingsPatch, type LlmStateView, type RunInfo, type RunSpeed, type SessionState, type SessionSummary } from '@cfd/shared'
 import type { BinarySpec, MeshPreset, ModelSpec, UiCommand } from '@cfd/shared'
 
 export class ApiError extends Error {
@@ -147,6 +147,7 @@ export const api = {
   tankSave: (body: { path: string; form: TankForm; baseHash: string | null; create: boolean; example: TankExampleId | null }) => request<TankSaveReply>('POST', REST.tank, body),
   tankResults: (path: string) => request<TankResultsReply>('GET', withQuery(REST.tankResults, { path })),
   tankStill: (body: { twin: 'still' | 'mixing'; path: string; label: string; sessionId: string | null }) => request<{ path: string; run: RunInfo }>('POST', REST.tankStill, body),
+  tankOwn: (form: TankForm) => request<TankOwnReply>('POST', REST.tankOwn, { form }),
   tankSea: (body: { path: string; form: TankForm }) => request<TankSeaReply>('POST', REST.tankSea, body),
   tankMap: (path: string) => request<TankMapReply>('GET', withQuery(REST.tankMap, { path })),
   tankMapCheck: (body: { path: string; over: string[] }) => request<TankMapCheck>('POST', REST.tankMapCheck, body),

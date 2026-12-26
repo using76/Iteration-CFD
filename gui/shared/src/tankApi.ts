@@ -3,6 +3,7 @@
 // What the server answers about a tank (GUI-02): its form, and the results of its runs on disk.
 import type { Vec3 } from './viewerCommands'
 import type { TankForm, TankHistory, TankNote } from './tank'
+import type { TankOwn } from './tankOwn'
 import type { TankBoilOff } from './tankGas'
 import type { TankWallHeat } from './tankWalls'
 import type { TankLoads, TankPressures } from './tankLoads'
@@ -17,6 +18,11 @@ export interface TankCheck {
   ran: boolean
   ok: boolean
   lines: string[]
+}
+
+/** The liquid's own periods with the plates; null: no plates, no program, or it gives none. */
+export interface TankOwnReply {
+  own: TankOwn | null
 }
 
 export interface TankCaseReply {

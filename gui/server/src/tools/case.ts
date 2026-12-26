@@ -4,7 +4,7 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { applyEdits, findNodeAtLocation, modify, parseTree, type JSONPath, type Node } from 'jsonc-parser'
-import { caseSides, driversFor, getModel, isJsonCase, isTankNamed, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, readTankForm, tankBoilingFaults, tankBoilingKeys, tankGasFaults, tankLoadFaults, tankLoadKeys, tankSeaFaults, tankSeaKeys, tankPointNear, cartesianMgFaults, tankMayShut, tankMixingFaults, tankMixingKeys, tankShutPlates, tankTooWarm, BULK_SUPERHEAT, tankWallFaults, tankWallKeys, withoutBoiling, withoutLoads, withoutMixing, withPlainWalls, withTankNumbers, type CaseFormat, type Problem, type TankSaturated } from '@cfd/shared'
+import { caseSides, driversFor, getModel, isJsonCase, isTankNamed, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, readTankForm, tankBoilingFaults, tankBoilingKeys, tankGasFaults, tankLoadFaults, tankLoadKeys, tankSeaFaults, tankSeaKeys, tankPointNear, cartesianMgFaults, tankMayShut, tankMixingFaults, tankMixingKeys, tankShutPlates, tankStart, BULK_SUPERHEAT, tankWallFaults, tankWallKeys, withoutBoiling, withoutLoads, withoutMixing, withPlainWalls, withTankNumbers, type CaseFormat, type Problem, type TankSaturated } from '@cfd/shared'
 import { z } from 'zod'
 import { replaceFile } from '../replaceFile.js'
 import { caseInfoFromText, type CaseJsoncInfo } from '../formats/casejsonc.js'
@@ -15,7 +15,7 @@ import { unifiedDiff } from './diff.js'
 import { resolveTool } from './paths.js'
 import { compressibleTemperatureChecks, polymeshFileChecks, polymeshPathOf, readCaseBoundary } from './polymeshCase.js'
 import { sweepOffer, sweepOfferFolder } from './radiationSweep.js'
-import { caseFluid, tankFluidProgram, tankFluidRanges } from './tankFluid.js'
+import { caseFluid, tankFluidAt, tankFluidProgram, tankFluidRanges } from './tankFluid.js'
 import { chosenShip, seaRefusal } from './tankSea.js'
 import { refuseCaseEdit } from './writeGuards.js'
 
@@ -503,14 +503,37 @@ function withFluid(json: unknown, table: TankSaturated | null): unknown {
   return full
 }
 
+/**
+ * With boiling at the walls ofgpu-ultrafast refuses liquid that starts further above saturation than `bulkSuperheat` at its
+ * own depth, in whichever region or cell it is; `json` has the numbers of the fluid in it. In its words.
+ */
+async function warmLiquid(json: unknown, table: TankSaturated): Promise<{ errors: PointerError[]; warnings: PointerError[] }> {
+  const { vof, physics } = json as { vof: Record<string, unknown>; physics: { gravity: number[] } }
+  const change = vof.phaseChange as Record<string, unknown> | undefined
+  if (change?.model !== 'InterfaceHeat' || change.boiling !== 'poolBoiling') return { errors: [], warnings: [] }
+  const start = tankStart(json)
+  if (!start) return { errors: [], warnings: [{ pointer: '/initial/T', message: 'not checked whether liquid starts too warm for vof.phaseChange.boiling: the mesh, the gravity or the start is not plain; ofgpu-ultrafast <case> -check tells it' }] }
+  const bulk = typeof change.bulkSuperheat === 'number' ? change.bulkSuperheat : BULK_SUPERHEAT
+  const [rho, TSat] = [(vof.phases as Array<{ rho: number }>)[0].rho, change.TSat as number]
+  const g = Math.hypot(...physics.gravity)
+  let [most, depth] = [0, 0]
+  // At a depth liquid boils later than at the surface: what is not above there needs no question.
+  for (const q of [...start.liquid].sort((a, b) => b.T - a.T || a.depth - b.depth)) {
+    if (q.T - TSat <= Math.max(most, bulk + 1e-3)) break
+    const at = q.depth > 0 ? await tankFluidAt(tankFluidProgram(), table.name, table.pressure + rho * g * q.depth) : null
+    const above = q.T - TSat - (at && 'table' in at ? at.table.TSat - table.TSat : 0)
+    if (above > most) [most, depth] = [above, q.depth]
+  }
+  if (!(most > bulk + 1e-3)) return { errors: [], warnings: [] }
+  return { errors: [{ pointer: '/initial/T', message: `${depth.toFixed(3)} m below the surface there is liquid ${most.toFixed(3)} K above saturation at its depth, more than vof.phaseChange.bulkSuperheat (${bulk} K): it would boil by itself, which is not solved` }], warnings: [] }
+}
+
 /** What ofgpu-ultrafast refuses once it has the mesh, as far as the tank form can tell it: what is sure, and what the cells decide. */
 function meshRefusals(json: unknown, table: TankSaturated | null): { errors: PointerError[]; warnings: PointerError[] } {
   const read = readTankForm(json, table)
   const out = { errors: [] as PointerError[], warnings: [] as PointerError[] }
   if (!read.ok) return out
   const at = (json as { vof: { pressurePoints?: Array<{ position: number[] }> } }).vof.pressurePoints
-  const heat = read.form.evaporation
-  if (heat && tankTooWarm(read.form)) out.errors.push({ pointer: '/initial/T', message: `0.000 m below the surface there is liquid ${(heat.liquidT - heat.boilingT).toFixed(3)} K above saturation at its depth, more than vof.phaseChange.bulkSuperheat (${heat.bulkSuperheat ?? BULK_SUPERHEAT} K): it would boil by itself, which is not solved` })
   const rooms = 'the tank into rooms that share no opening, one or more of them closed all round, and the pressure is solved as that of one room; a hole in the plate, of a cell or more, joins them'
   if (tankShutPlates(read.form).length) out.errors.push({ pointer: '/vof/tank/baffles', message: `part ${rooms}` })
   else if (tankMayShut(read.form)) out.warnings.push({ pointer: '/vof/tank/baffles', message: `may part ${rooms}. Whether each room of this round tank reaches the open top depends on the cells; ofgpu-ultrafast refuses it where one does not` })
@@ -564,8 +587,9 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
     }
     if (!sem.errors.length) {
       const more = meshRefusals(info.json, fluid?.table ?? null)
-      sem.errors.push(...more.errors)
-      sem.warnings.push(...more.warnings)
+      const warm = fluid?.table ? await warmLiquid(withTankNumbers(info.json, fluid.table), fluid.table) : { errors: [], warnings: [] }
+      sem.errors.push(...warm.errors, ...more.errors)
+      sem.warnings.push(...warm.warnings, ...more.warnings)
     }
   }
   // ofgpu-ultrafast does not read numerics.solvers: in a case that it alone runs, the entry is only odd.

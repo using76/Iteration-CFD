@@ -5,7 +5,7 @@ import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { z } from 'zod'
-import { BINARIES, TANK_EXAMPLE_IDS, ChatRequestSchema, DEFAULT_SESSION_SETTINGS, LlmSettingsPatchSchema, ONTOLOGY, PIPELINES, MESH_PRESETS, MODELS, RunPrecisionSchema, TankFormSchema, UiCommandSchema, type LlmStateView, type Principal, type ServerHello, type StartRunRequest } from '@cfd/shared'
+import { BINARIES, TANK_EXAMPLE_IDS, ChatRequestSchema, DEFAULT_SESSION_SETTINGS, LlmSettingsPatchSchema, ONTOLOGY, PIPELINES, MESH_PRESETS, MODELS, RunPrecisionSchema, TankFormSchema, UiCommandSchema, type LlmStateView, type Principal, type ServerHello, type StartRunRequest, type TankOwnReply } from '@cfd/shared'
 import type { AgentService } from '../agent/types.js'
 import type { LlmSettingsHandle } from '../agent/llmSettings.js'
 import type { ServerConfig } from '../config.js'
@@ -22,7 +22,8 @@ import { readBoundaryTable, setPatchAt } from '../tools/guiBoundary.js'
 import { validateCaseBuffer } from '../tools/guiCase.js'
 import { MonitorSpecSchema, monitorCsv, monitorResults, readMonitorCase, saveMonitor } from '../tools/monitor.js'
 import { expectedRun } from '../tools/runExpected.js'
-import { readTank, saveTank, tankFluidReply, tankResults } from '../tools/tank.js'
+import { fastProgram, readTank, saveTank, tankFluidReply, tankResults } from '../tools/tank.js'
+import { tankOwn } from '../tools/tankOwn.js'
 import { tankSea } from '../tools/tankSea.js'
 import { startTankTwin } from '../tools/tankStill.js'
 import { checkTankMap, openMapRow, tankMap } from '../tools/tankMap.js'
@@ -124,6 +125,7 @@ const TankSaveSchema = z.object({ path: z.string(), form: TankFormSchema, baseHa
 
 const MonitorSaveSchema = z.object({ path: z.string(), spec: MonitorSpecSchema, baseHash: z.string().nullable() })
 const TankStillSchema = z.object({ twin: z.enum(['still', 'mixing']).default('still'), path: z.string(), label: z.string().max(200).nullable(), sessionId: z.string().nullable() })
+const TankOwnSchema = z.object({ form: TankFormSchema })
 const TankSeaSchema = z.object({ path: z.string(), form: TankFormSchema })
 const TankMapCheckSchema = z.object({ path: z.string(), over: z.array(z.string().min(3)).min(1).max(20) })
 const TankMapCaseSchema = z.object({ path: z.string(), axes: z.array(z.string()).min(1).max(20), values: z.array(z.number()).max(20) })
@@ -292,6 +294,8 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): Router {
     if (!r.ok) throw toolHttpError(r)
     return r.data
   })
+  // The liquid's own periods with the plates, for the form as it is now (GUI-17).
+  router.post('/api/tank/own', async (rc) => ({ own: await tankOwn((await rc.json(TankOwnSchema)).form, fastProgram(httpToolContext(deps, root))) }) satisfies TankOwnReply)
   // A sea as the form has it now: the ship's files to choose from, and the program's own words on this ship in it.
   router.post('/api/tank/sea', async (rc) => {
     const r = await tankSea(await rc.json(TankSeaSchema), httpToolContext(deps, root))

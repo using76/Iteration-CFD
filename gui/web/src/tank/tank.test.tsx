@@ -475,11 +475,39 @@ describe('GUI-16: what waves that do not break mix into the warm layer', () => {
     expect(page(ways())).toMatch(/data-testid="tank-ways"[^>]*data-state="missing".*data-testid="tank-ways-run"/)
     expect(page(ways({ state: 'running' }))).not.toContain('tank-ways-run')
     const there = text(page(both(0.2, 0.5)))
-    expect(there).toMatch(/0\.2에서 0\.5 kg.*720에서 1800 kg\/h.*0\.4에서 1 %.*잰 것이 없습니다/)
-    expect(text(page(both(0.5, 0.2), en))).toMatch(/from 0\.2 to 0\.5 kg.*from 720 to 1800 kg\/h.*from 0\.4 to 1 %.*nothing measured/)
+    expect(there).toMatch(/0\.2에서 0\.5 kg.*720에서 1800 kg\/h.*잰 것이 없습니다.*0\.4에서 1 %/)
+    expect(text(page(both(0.5, 0.2), en))).toMatch(/from 0\.2 to 0\.5 kg.*from 720 to 1800 kg\/h.*nothing measured.*from 0\.4 to 1 %/)
     expect(text(page(both(0.5, 0.51), en))).toMatch(/does not matter here/)
     expect(page(null)).not.toContain('tank-ways')
     for (const s of ['missing', 'old', 'running', 'changed', 'wait'] as const) expect(text(page(ways({ state: s }), en))).not.toMatch(/[가-힣]|tank\.[a-z]/)
+  })
+
+  it('GUI-17: the large figures are the range once it is there, and one run alone stands small beside it', () => {
+    const big = (h: string) => text([...h.matchAll(/<dl class="tank-facts big"[^>]*>.*?<\/dl>/g)].map((m) => m[0]).join(' '))
+    const c: Partial<TankResult> = { boilOff: { of: 'evaporated', kg: 0.00125, perDay: 0.4, seconds: 1, caveat: { ko: '주의', en: 'caveat' } } }
+    const own = 'data-testid="tank-own-run"'
+    // One run alone: as before, with what offers the range next to its figures.
+    const alone = page(ways(), en, c)
+    expect(big(alone)).toMatch(/Evaporated 0\.00125 kg Per hour \(mean\) 4\.5 kg\/h $/)
+    expect(alone).toMatch(/<\/dl><div class="tank-still" data-testid="tank-ways"/)
+    expect(alone).not.toContain(own)
+    const html = page(both(0.00125, 0.005), en, c)
+    expect(big(html)).toMatch(/Evaporated from 0\.00125 to 0\.005 kg Per hour \(mean\) from 4\.5 to 18 kg\/h.*of the starting liquid from 0\.0025 to 0\.01 %/)
+    expect(text(html.slice(html.indexOf(own)))).toMatch(/^[^A-Z]*The run of this case alone: 0\.00125 kg, 4\.5 kg\/h, 0\.4 % a day/)
+    expect(html).toContain('caveat')
+    expect(big(page(both(0.00125, 0.005), ko, c))).toMatch(/0\.00125에서 0\.005 kg/)
+    // Every number once.
+    expect(text(html).match(/from 4\.5 to 18 kg\/h/g)).toHaveLength(1)
+    // Two ends with the same digits are one number.
+    expect(big(page(both(0.500001, 0.500002), en))).toMatch(/Evaporated 0\.5 kg/)
+    // A vent that opened in the other run alone: its share has the words that go with it.
+    const vent = { ...way(0.005), of: 'vented' as const }
+    const once = page(ways({ state: 'there', other: vent, range: tankRange({ ...way(0.00125), perDay: null, of: 'vented' }, vent) }), en, { boilOff: null })
+    expect(big(once)).toMatch(/gas vented, of the starting liquid from 0 to 0\.01 %/)
+    expect(text(once)).toMatch(/not a ship's daily|not a ship&#x27;s daily/)
+    // A tank laid over has its own range.
+    const other = renderToStaticMarkup(<TankResultsView data={reply([result(c)], { ways: ways() })} other={reply([result(c)], { path: 'cases/b.jsonc', ways: both(0.00125, 0.005) })} t={en} onOpenFile={() => {}} onView={() => {}} />)
+    expect(big(other.slice(other.indexOf('tank-result-fast-other')))).toMatch(/from 0\.00125 to 0\.005 kg/)
   })
 
   it('a check that left the mass out for it says so; its twin keeps the tank open', () => {

@@ -1017,6 +1017,7 @@ export const REST = {
   tankMap: '/api/tank/map',
   /** POST {path, over}: `map -check`, how many of them can be run and why the others cannot; no GPU. */
   tankSea: '/api/tank/sea',
+  tankOwn: '/api/tank/own',
   tankMapCheck: '/api/tank/map/check',
   /** POST {path, axes, values}: one row of the map as a case file of its own. */
   tankMapCase: '/api/tank/map/case',

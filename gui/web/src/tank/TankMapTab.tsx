@@ -4,7 +4,7 @@
 // map of two values. The run belongs to the server: it goes on when this page is closed.
 import {
   TANK_BREAKING, TANK_MOVES, tankMapMove, tankMapToOwn, tankAccurateBar, TANK_MAP_BINARY, TANK_MAP_CHECKED, tankMapArgs, tankMapAxes, tankMapFault, tankMapFigures, tankMapFigureWords, tankMapGrid, tankMapName, TANK_MOSTLY_BROKEN, tankMapOver, tankMapRanges, tankMapRuns, tankMapSnapped, tankMapTime,
-  tankMapUnit, tankMapValue, tankMapValues, tankMapWarning, tankMapWays, tankNeedsFast, tankTime, tankTimeRange, type RunSpeed, tankMapPeriods, tankMapShort, tankMapShortSea, tankMapSpread, tankOfMapRow, tankExtent, type RunInfo, type TankForm, type TankMapAsked, type TankMapCheck, type TankMapFigure, type TankMapRange, type TankMapReply, type TankMapRow, type TankMapVerify,
+  tankMapUnit, tankMapValue, tankMapValues, tankMapWarning, tankMapWays, tankNeedsFast, tankTime, tankTimeRange, type RunSpeed, type TankOwn, tankMapPeriods, tankMapShort, tankMapShortSea, tankMapSpread, tankOfMapRow, tankExtent, type RunInfo, type TankForm, type TankMapAsked, type TankMapCheck, type TankMapFigure, type TankMapRange, type TankMapReply, type TankMapRow, type TankMapVerify,
 } from '@cfd/shared'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/rest'
@@ -59,6 +59,8 @@ export interface TankMapSetupProps {
   load: number | null
   /** What this computer's finished runs were timed at. */
   speeds?: readonly RunSpeed[]
+  /** The own periods with the plates, by the program. */
+  counted?: TankOwn | null
   disabled: string | null
   t: Translate
   onRanges(r: TankMapRange[]): void
@@ -66,17 +68,17 @@ export interface TankMapSetupProps {
   onStart(): void
 }
 
-export function TankMapSetup({ form, ranges, verify, check, asking = false, dirty, load, speeds = [], disabled, t, onRanges, onVerify, onStart }: TankMapSetupProps) {
+export function TankMapSetup({ form, ranges, verify, check, asking = false, dirty, load, speeds = [], counted, disabled, t, onRanges, onVerify, onStart }: TankMapSetupProps) {
   const locale = localeOf(t)
   const ways = tankMapWays(form)
-  const toOwn = tankMapToOwn(form)
+  const toOwn = tankMapToOwn(form, counted)
   const fault = tankMapFault(ranges, form)
   const runs = tankMapRuns(ranges, form)
   const time = tankMapTime(form, runs, verify, load, speeds)
   const fast = tankNeedsFast(form)
   const n = String(Math.min(runs, TANK_MAP_CHECKED))
-  // With plates only the program knows the period: its check then says it.
-  const brief = fault ? null : (tankMapShort(ranges, form) ?? check?.short ?? null)
+  // With plates and several fills only the program's check of the map knows the periods.
+  const brief = fault ? null : (tankMapShort(ranges, form, counted) ?? check?.short ?? null)
   const briefSea = fault ? null : tankMapShortSea(ranges, form)
   return (
     <Card title={t('tank.map.title')} id="map">
@@ -379,7 +381,7 @@ export function TankMapBar({ data, t }: { data: TankMapReply; t: Translate }) {
 }
 
 /** What the page of the map keeps and asks for. `start` saves the form first and gives the path it is in, or null. */
-export function TankMapPane({ path, form, dirty, run, going, active, load, speeds, blocked, t, onStart, onOpenTank, onOpenFile, onError }: {
+export function TankMapPane({ path, form, dirty, run, going, active, load, speeds, counted, blocked, t, onStart, onOpenTank, onOpenFile, onError }: {
   path: string
   form: TankForm
   dirty: boolean
@@ -388,6 +390,7 @@ export function TankMapPane({ path, form, dirty, run, going, active, load, speed
   active: boolean
   load: number | null
   speeds: readonly RunSpeed[]
+  counted: TankOwn | null
   blocked: string | null
   t: Translate
   onStart(binary: string, args: ReturnType<typeof tankMapArgs>): Promise<void>
@@ -465,7 +468,7 @@ export function TankMapPane({ path, form, dirty, run, going, active, load, speed
           </button>
         </div>
       ) : null}
-      <TankMapSetup form={form} ranges={now} verify={how} check={check} asking={asking} dirty={dirty} load={going ? null : load} speeds={speeds} disabled={blocked ?? (busy || going ? t('tank.running') : null)} t={t} onRanges={setRanges} onVerify={setVerify} onStart={() => over && void start(over, how)} />
+      <TankMapSetup form={form} ranges={now} verify={how} check={check} asking={asking} dirty={dirty} load={going ? null : load} speeds={speeds} counted={counted} disabled={blocked ?? (busy || going ? t('tank.running') : null)} t={t} onRanges={setRanges} onVerify={setVerify} onStart={() => over && void start(over, how)} />
       {data ? <TankMapView key={data.asked?.over.join() ?? ''} data={data} form={dirty ? null : form} busy={busy} t={t} onOpen={(r) => void open(r)} onOpenFile={onOpenFile} onAgain={going || dirty || blocked !== null || !asked ? undefined : () => void start(asked.over, asked.verify, asked)} /> : null}
     </div>
   )

@@ -3,7 +3,7 @@
 // What the runs of a tank gave, each number with the table it is from, whether
 // that run came to its end, and what the program itself said of it.
 import { useState } from 'react'
-import { barOf, NEAR_BREAKING, tankGentleWords, tankMixingWords, TANK_MIXING_WITHHELD, TANK_OLDER, type TankCurve, type TankMade, type TankPlate, type TankResult, type TankResultsReply, type TankStill, type TankVerify, type TankWallLoad, type TankWays } from '@cfd/shared'
+import { barOf, NEAR_BREAKING, tankBoilOffCaveat, tankGentleWords, tankMixingWords, TANK_MIXING_WITHHELD, TANK_OLDER, type TankCurve, type TankMade, type TankPlate, type TankRange, type TankResult, type TankResultsReply, type TankStill, type TankVerify, type TankWallLoad, type TankWays } from '@cfd/shared'
 import { basename, type Translate } from '../app/hooks'
 import { Markdown } from '../assistant/Markdown'
 import { Icon } from '../components/common/Icon'
@@ -71,24 +71,22 @@ function TwinMissing({ of, state, t, busy, onRun }: { of: 'still' | 'ways'; stat
   )
 }
 
-/** The evaporation from ... to ..., with what waves mix into the warm layer and without, or the button that finds out. */
+/** "from 0.2 to 0.5 kg", or one number where the two ends have the same digits. */
+function fromTo([lo, hi]: [number, number], unit: string, t: Translate): string {
+  const [a, b] = [shown(lo, 3), shown(hi, 3)]
+  return a === b ? `${a} ${unit}` : t('tank.ways.from', { lo: a, hi: b, unit })
+}
+
+/** Why the evaporation above is from ... to ..., with what waves mix into the warm layer and without, or the button that finds the range. */
 export function WaysFacts({ q, t, busy, onRun }: { q: TankWays; t: Translate; busy: boolean; onRun?(): void }) {
   const locale = localeOf(t)
   const r = q.state === 'there' ? q.range : null
-  const from = ([lo, hi]: [number, number], unit: string) => t('tank.ways.from', { lo: shown(lo, 3), hi: shown(hi, 3), unit })
   return (
     <div className="tank-still" data-testid="tank-ways" data-state={q.state}>
       {r ? (
         <>
-          <p className="tank-still-line" data-testid="tank-ways-line">{r.line[locale]}</p>
-          <dl className="tank-facts" data-testid="tank-ways-facts">
-            <dt>{t('tank.evaporated')}</dt>
-            <dd>{from(r.mass, 'kg')}</dd>
-            <dt>{t('tank.perHour')}</dt>
-            <dd>{from(r.perHour, 'kg/h')}</dd>
-            {r.perDay ? [<dt key="d">{t(r.of === 'vented' ? 'tank.ways.vented' : 'tank.ways.perDay')}</dt>, <dd key="dv">{from(r.perDay, '%')}</dd>] : null}
-          </dl>
-          <p className="tank-hint">{r.why[locale]} {t(q.on ? 'tank.ways.on' : 'tank.ways.off')}</p>
+          {r.same ? <p className="tank-still-line" data-testid="tank-ways-line">{r.line[locale]}</p> : null}
+          <p className="tank-hint">{r.why[locale]}</p>
         </>
       ) : <TwinMissing of="ways" state={q.state} t={t} busy={busy} onRun={onRun} />}
     </div>
@@ -168,16 +166,17 @@ function BoiledFacts({ r, t }: { r: TankResult; t: Translate }) {
 }
 
 /** The boil-off a day. The words beside it are part of it: a run of some seconds is no ship's daily rate. */
-function BoilOff({ r, t }: { r: TankResult; t: Translate }) {
+function BoilOff({ r, range, t }: { r: TankResult; range: TankRange | null; t: Translate }) {
   const q = r.boilOff
-  if (!q) return null
+  const both = range?.perDay ?? null
+  if (!q && !both) return null
   return (
     <div className="tank-boiloff" data-testid="tank-boiloff">
-      <dl className="tank-facts">
-        <dt>{t(q.of === 'vented' ? 'tank.borVented' : 'tank.bor')}</dt>
-        <dd>{shown(q.perDay, 3)} %</dd>
+      <dl className={both ? 'tank-facts big' : 'tank-facts'}>
+        <dt>{t((both ? range!.of : q!.of) === 'vented' ? 'tank.borVented' : 'tank.bor')}</dt>
+        <dd>{both ? fromTo(both, '%', t) : `${shown(q!.perDay, 3)} %`}</dd>
       </dl>
-      <p data-testid="tank-bor-note">{/[가-힣]/.test(t('tank.bor')) ? q.caveat.ko : q.caveat.en}</p>
+      <p data-testid="tank-bor-note">{(q?.caveat ?? tankBoilOffCaveat(r.reached, r.broke))[localeOf(t)]}</p>
     </div>
   )
 }
@@ -320,6 +319,8 @@ export function OlderCard({ made, t, busy, onAgain }: { made: TankMade | null; t
 function RunSummary({ s, t, busy, onStill, onWays, onAgain, onOpenFile, onView }: { s: ShownResult; t: Translate; busy: boolean; onStill?(): void; onWays?(): void; onAgain?(r: TankResult): void; onOpenFile(path: string): void; onView(s: ShownResult): void }) {
   const r = s.result
   const e = evaporation(r)
+  // Which end is right nobody has measured: once both are there, neither stands alone in large figures.
+  const range = r.kind === 'fast' && s.ways?.state === 'there' ? s.ways.range : null
   const time = { t: shown(r.reached), end: r.endTime === null ? '?' : shown(r.endTime) }
   const state = r.state === 'whole' ? t('tank.stateWhole', time) : r.state === 'running' ? t('tank.stateRunning', time) : t('tank.stateStopped', time)
   return (
@@ -334,19 +335,25 @@ function RunSummary({ s, t, busy, onStill, onWays, onAgain, onOpenFile, onView }
         <>
           <dl className="tank-facts big">
             <dt>{t('tank.evaporated')}</dt>
-            <dd data-testid="tank-evaporated">{shown(e.mass)} kg</dd>
+            <dd data-testid="tank-evaporated">{range ? fromTo(range.mass, 'kg', t) : `${shown(e.mass)} kg`}</dd>
             <dt>{t('tank.perHour')}</dt>
-            <dd>{shown(e.perHour)} kg/h</dd>
+            <dd>{range ? fromTo(range.perHour, 'kg/h', t) : `${shown(e.perHour)} kg/h`}</dd>
           </dl>
+          {range ? (
+            <p className="tank-hint" data-testid="tank-own-run">
+              {t('tank.ways.own', { figures: [`${shown(e.mass)} kg`, `${shown(e.perHour)} kg/h`, ...(r.boilOff ? [t('tank.ways.aDay', { p: shown(r.boilOff.perDay, 3) })] : [])].join(', ') })} {t(s.ways!.on ? 'tank.ways.on' : 'tank.ways.off')}
+            </p>
+          ) : null}
+          {r.kind === 'fast' && s.ways ? <WaysFacts q={s.ways} t={t} busy={busy} onRun={s.other ? undefined : onWays} /> : null}
+          {range ? <BoilOff r={r} range={range} t={t} /> : null}
           {e.mass < 0 ? <p className="tank-hint" data-testid="tank-condensed">{t('tank.condensed')}</p> : null}
           {r.mixing ? <p className="tank-hint" data-testid="tank-mixed">{tankMixingWords(r.mixing)[localeOf(t)]}</p> : null}
-          {r.kind === 'fast' && s.ways ? <WaysFacts q={s.ways} t={t} busy={busy} onRun={s.other ? undefined : onWays} /> : null}
           {r.kind === 'fast' && s.still ? <StillFacts q={s.still} t={t} busy={busy} onRun={s.other ? undefined : onStill} /> : null}
           <GasFacts r={r} t={t} />
           {r.gentle ? <GentleCard t={t} mixed={r.mixing !== null} /> : null}
           <WallFacts r={r} t={t} />
           <BoiledFacts r={r} t={t} />
-          <BoilOff r={r} t={t} />
+          {range ? null : <BoilOff r={r} range={null} t={t} />}
           {r.broke ? <div className="notice-card warning" data-testid="tank-broke">{t('tank.broke')}</div> : null}
           {r.nearBreaking ? <p className="tank-hint" data-testid="tank-near-breaking">{localeOf(t) === 'ko' ? NEAR_BREAKING.ko : NEAR_BREAKING.en}.</p> : null}
         </>

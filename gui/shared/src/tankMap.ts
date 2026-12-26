@@ -9,6 +9,7 @@ import { tankNumerics, type TankMade } from './tankProgram'
 import { TANK_MAX_LOAD, tankMapRowTime } from './tankSpeed'
 import { speedsLike, type RunSpeed } from './runSpeeds'
 import { TANK_SEA_PEAKS, tankSeaSaid, type TankSeaSaid } from './tankSea'
+import { tankOwnPeriods, type TankOwn } from './tankOwn'
 import { roundUp, TANK_MOVES, TANK_OWN_PERIODS, tankCost, tankExtent, tankLevelAt, tankMoveOwn, tankNeedsFast, tankOwnRounded, tankPeriodClear, tankPeriods, type TankForm, type TankHarmonic, type TankMove } from './tank'
 
 export const TANK_MAP_BINARY = 'ofgpu-ultrafast-map'
@@ -69,13 +70,13 @@ export interface TankMapToOwn {
  * One for each move that throws the liquid to and fro: its size from 0 to the stated one, and its period from 0.7 to 1.6 of the
  * own one, which is among them. Every other move is held at 0, for only then is the size 0 the tank standing still. Else why there is none.
  */
-export function tankMapToOwn(f: TankForm): { maps: TankMapToOwn[]; why: null | 'still' | 'table' | 'sea' | 'several' | 'none' } {
+export function tankMapToOwn(f: TankForm, counted?: TankOwn | null): { maps: TankMapToOwn[]; why: null | 'still' | 'table' | 'sea' | 'several' | 'none' } {
   const m = f.motion
   const bar = !m ? 'still' : m.table ? 'table' : m.sea ? 'sea' : TANK_MOVES.some((k) => m.moves[k].length > 1) ? 'several' : null
   if (!m || bar) return { maps: [], why: bar }
   const moved = TANK_MOVES.filter((k) => m.moves[k].length)
   const maps = moved.flatMap((move): TankMapToOwn[] => {
-    const { own } = tankMoveOwn(f, move)
+    const { own } = tankMoveOwn(f, move, counted)
     const size = Math.abs(m.moves[move][0].amplitude)
     if (own === null || size === 0) return []
     const T = tankOwnRounded(own)
@@ -184,10 +185,10 @@ export function tankMapRanges(over: readonly string[], f: TankForm): TankMapRang
 
 /** With fewer of the liquid's own swings a row is not to be trusted. */
 export const TANK_MAP_PERIODS = TANK_OWN_PERIODS
-/** The longest own period, s, as the program will find it; null where only a run would tell: it counts the plates, and `tankPeriods` does not. */
-const longest = (f: TankForm): number | null => {
-  const own = f.baffles.length ? null : tankPeriods(f)
-  return own ? Math.max(own.along ?? 0, own.across ?? 0) || null : null
+/** The longest own period, s, as the program will find it; null where only the program can tell and has not: it counts the plates. */
+const longest = (f: TankForm, counted?: TankOwn | null): number | null => {
+  const own = tankOwnPeriods(f, counted)
+  return f.baffles.length && !own.counted ? null : own.longest
 }
 export interface TankMapShort {
   /** How many of the fills (or of the waves' periods) run for too short a time, and of how many. */
@@ -202,10 +203,10 @@ function tooShort(ends: Array<number | null>, end: number, clear = 1): TankMapSh
   return n ? { n, of: ends.length, end: roundUp(clear * Math.max(...need)) } : null
 }
 /** The fills whose runs end before five of the liquid's own periods: none of those rows will be trusted. Null when there is none, or none that can be told. */
-export function tankMapShort(ranges: readonly TankMapRange[], f: TankForm): TankMapShort | null {
+export function tankMapShort(ranges: readonly TankMapRange[], f: TankForm, counted?: TankOwn | null): TankMapShort | null {
   const fill = ranges.find((r) => r.name === 'fill')
   const tanks = fill ? tankMapValues(fill, f).map((v) => tankOfMapRow(f, ['fill'], [v])!) : [f]
-  return tooShort(tanks.map((g) => { const T = longest(g); return T === null ? null : TANK_MAP_PERIODS * T }), f.endTime, tankPeriodClear(f))
+  return tooShort(tanks.map((g) => { const T = longest(g, counted); return T === null ? null : TANK_MAP_PERIODS * T }), f.endTime, tankPeriodClear(f))
 }
 /** The same for a sea: under a hundred peak periods the largest values are not those of the sea. */
 export function tankMapShortSea(ranges: readonly TankMapRange[], f: TankForm): TankMapShort | null {
