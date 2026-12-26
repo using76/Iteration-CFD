@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::case::{nine_digits, Case};
 use crate::compare::SPILL;
-use crate::history::{boiled, columns, gas_columns, heat_columns, History, NEAR};
+use crate::history::{boiled, columns, gas_columns, heat_columns, write_program, History, NEAR};
 use crate::loads::{Reader, Record};
 use crate::report::{figure, Lang};
 use crate::solver::{check, Options, Solver};
@@ -327,6 +327,7 @@ pub fn peak_rate(made: &[(f64, f64)], window: f64) -> Option<(f64, f64)> {
 fn solve(case: Case, max_co: f64, dir: Option<&Path>, gone: &AtomicU64) -> Result<Vec<String>> {
     let mut s = Solver::new(case, Options { max_co, ..Options::default() })?;
     let mut history = dir.map(|d| History::create(d, &s.case)).transpose()?;
+    dir.map(|d| write_program(d, &s.case, "case.jsonc")).transpose()?;
     let map = s.loads.clone();
     let mut loads = map.as_ref().map(|m| Ok((Reader::new(&s.case), Record::create(dir, &s.case, m)?))).transpose()?;
     let (mid, end, case) = (s.g.mid, s.case.end_time, s.case.clone());
@@ -927,7 +928,10 @@ fn warning(code: &str) -> [&'static str; 2] {
             "액체가 그 깊이의 포화 온도보다 `bulkSuperheat` 넘게 뜨거워졌습니다. 액체 속에서 끓는 것은 풀지 않습니다.",
             "liquid passed saturation at its depth by more than `bulkSuperheat`; boiling inside the liquid is not solved",
         ],
-        "spilled" => ["액체가 열린 쪽으로 넘쳐 나갔습니다.", "liquid left through the open side"],
+        "spilled" => [
+            "액체가 열린 쪽으로 넘쳐 나갔습니다. 그 자리로 밀려든 기체의 에너지도 부서짐으로 잡히므로, 넘친 뒤의 증발량은 실제보다 적기보다 많게 나옵니다.",
+            "liquid left through the open side; the gas that rushes in for it counts as breaking, so the evaporation after the spill is too high rather than too low",
+        ],
         _ => ["압력을 정해진 오차까지 풀지 못한 스텝이 있습니다.", "in some steps the pressure was not solved to its tolerance"],
     }
 }

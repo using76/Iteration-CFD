@@ -1,0 +1,39 @@
+// Water in a lying cylinder, 25 % full, swayed by 10 mm at 1.6 Hz; see README.md.
+{
+  "name": "cyl_1.6_25",
+  "mesh": {
+    "kind": "cartesian",
+    "bounds": {"min": [-0.219, 0, 0], "max": [0.219, 0.438, 0.5]},
+    "cells": [72, 72, 82],
+    "boundaries": {"xmin": "x0", "xmax": "x1", "ymin": "y0", "ymax": "y1", "zmin": "z0", "zmax": "z1"}
+  },
+  "physics": {
+    "gravity": [0, -9.81, 0],
+    "buoyancy": "densityRatio"
+  },
+  "vof": {
+    "phases": [
+      {"name": "water", "rho": 997.561, "mu": 0.000889, "cp": 4181, "kappa": 0.607},
+      {"name": "air", "rho": 1.18, "mu": 1.86e-05, "cp": 1007, "kappa": 0.026}
+    ],
+    "phaseChange": {"model": "InterfaceHeat", "TSat": 298.15, "latentHeat": 2440000.0},
+    "tank": {"shape": "cylinder", "axis": "z", "centre": [0, 0.219, 0.25], "radius": 0.219, "length": 0.5, "heads": "flat", "T": {"type": "zeroGradient"}},
+    "loads": {},
+    "motion": {"centre": [0, 0.219, 0.25], "rampTime": 4, "translation": {"x": [{"amplitude": 0.01, "period": 0.625}]}}
+  },
+  "patches": [
+    {"match": ".*", "kind": "wall", "T": {"type": "zeroGradient"}}
+  ],
+  "initial": {
+    "U": [0, 0, 0],
+    "p": 0,
+    "alpha": 0,
+    "T": 298.15,
+    "regions": [
+      {"box": {"min": [-1, -1, -1], "max": [1, 0.13053, 1]}, "alpha": 1}
+    ]
+  },
+  "run": {
+    "endTime": 15.0
+  }
+}

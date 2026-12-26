@@ -431,7 +431,7 @@ stops the run with a message: an incompressible gas has no meaning beyond it.
 
 ### 6.5 The numerics' number
 
-Every run says which program it is, `ofgpu-ultrafast 0.1.0 numerics 13`: on its first line, in `map.md`, in the last column of `map.csv`, and in the fast side's version in `verify.md`. The number goes up when an unchanged case gives other results.
+Every run says which program it is, `ofgpu-ultrafast 0.1.0 numerics 13`: on its first line, in `program.json` beside the history, in `map.md`, in the last column of `map.csv`, and in the fast side's version in `verify.md`. The number goes up when an unchanged case gives other results.
 Files without it are of an earlier program.
 
 | numerics | since | what changed |
@@ -624,7 +624,7 @@ per area of the tank's plan, `q = rho_v L uv`, `uv = (LU/p0)|dp/dt|`:
 Gravity Conditions, thesis, U. Bremen 2011, Cuvillier 2012, tables A.45 to A.51
 and section 4.3.5, read; Moran, McNelis, Kudlac, Haberbusch and Santornino,
 AIAA-94-3259 (1994) and Lacapere, Vieille and Legrand, 2nd EUCASS (2007), not
-read by us, both as quoted there.) From a planar wave to a chaotic one `k` grows
+read by us, both as quoted there; Moran's report was read later, 9.9.) From a planar wave to a chaotic one `k` grows
 10 to 30 times. By the law a planar one needs an `eps` of 1e-7 to 1e-6 m2/s3,
 far less than the wave itself loses (6e-5 by Arndt's damping), a chaotic one 4e-3
 to 6e-2, about what the liquid as a whole loses here. So the loss of a wave
@@ -783,7 +783,8 @@ above saturation is about their limit.
   with the mesh (9.8).
 - **Liquid that spills.** The loss is per kg of what is in the tank. Liquid that
   leaves through an open side faster than the mean lowers that mean, which counts as
-  a loss and may count as breaking. A run in which liquid left says so.
+  a loss and may count as breaking, and so does what the gas that rushes in brings (9.4): what evaporates after the spill
+  is too high rather than too low. A run in which liquid left says so.
 - **Kinetics.** `Tanasawa` and `Schrage` are refused by name: `ofgpu-vof` has
   them. For nitrogen at 1 atm their resistance is far below the layer's.
 - `T_sat` is one number: no change with depth, nor with pressure but in a closed tank (14).
@@ -895,7 +896,7 @@ with the whole loss and with that by breaking):
 | | 48 | 0.8e-4 | 7.8e-4 | 0 | never | |
 | | 72 | 0.8e-4 | 7.8e-4 | 0 | never | |
 
-X1's meshes lie within 19 % (bar 25 %) in `k`, and it breaks for 4.4 to 5.0 s on all three. The motion
+X1 is a box that stands for that tank; the tank itself, with the pressure as measured, is in 9.9. X1's meshes lie within 19 % (bar 25 %) in `k`, and it breaks for 4.4 to 5.0 s on all three. The motion
 is chaotic: with the liquid's balance alone (9.4) it broke for 4.4, 7.7 and 8.8 s, the meshes 5 % apart,
 and an earlier build gave 8.9, 10.4 and 11.0 s and 30 %. X3's `k` is that of conduction
 into still liquid, at or below the least measured. X2 is
@@ -988,6 +989,113 @@ loss is of the breaking, not of the step.
 
 What would be tried next: surface tension, or a smallest drop, so that the area can
 settle; an experiment to set `r0` by, between X1 and X2.
+
+### 9.9 Two published experiments
+
+Case files, read-off curves and what the reports leave open: `experiments/`; run by `tests/experiments.rs`. No constant was changed for them, and what was chosen where a report
+is silent was written down before the first run; one choice, the growth of the sway in B, was made anew after it. All figures are of numerics 13 but the table of choices (12). Bars were set beforehand.
+
+**A. Hydrogen, pressed up, shut and shaken** (Moran, McNelis, Kudlac, Haberbusch and Satornino, NASA TM-106625, 1994, read; the paper of X1, now with its own tank): a near-sphere of 1.76 m3 with aluminium walls.
+These are the nine tests of its Table I pressed to 35 or 36 psia with cold hydrogen, 71 to 111 R as it enters; the others with hydrogen, warm gas or 20 psia, were not run.
+The liquid boils at 15 psia, cold hydrogen gas presses it up to 36, the valve is shut and the tank is swayed by 0.5 in at 0.95 Hz or 1.5 in at 0.74 Hz.
+"Collapse" is the share of the pressing up that is lost again, at most. 48 cells across, 40 to 380 s of computing each. Solver, then measured:
+
+| reading | inch | gas, % | lowest, psia | collapse, % | steepest fall, psi/s |
+|---|---|---|---|---|---|
+| 877 | 0.5 | 13 | 27.3, 22.1 | 41, 65 | 0.08, 1.11 |
+| 869 | 0.5 | 33 | 33.9, 29.5 | 8, 29 | 0.02, 0.11 |
+| 886 | 0.5 | 51 | 35.1, 31.2 | 3, 21 | 0.01, 0.08 |
+| 892 | 1.5 | 13 | 16.4, 18.9 | 95, 80 | 1.63, 1.04 |
+| 878 | 1.5 | 15 | 15.5, 18.1 | 96, 83 | 1.79, 1.57 |
+| 893 | 1.5 | 31 | 16.5, 18.2 | 93, 83 | 1.81, 2.49 |
+| 870 | 1.5 | 36 | 16.2, 18.0 | 92, 84 | 1.69, 2.55 |
+| 895 | 1.5 | 51 | 17.1, 19.4 | 89, 77 | 0.96, 0.48 |
+| 887 | 1.5 | 54 | 21.5, 19.4 | 68, 78 | 0.86, 0.34 |
+
+| bar | came out |
+|---|---|
+| A1: 870, lowest pressure within 2 psi; steepest fall within a factor of 2 | 1.8; 1.5 |
+| A2: 869, 100 and 250 s after the valve closed, within 1.5 psi | 2.7 and 3.9, **MISSED** |
+| A2: 869, steepest fall within a factor of 2 | 6.7, **MISSED** |
+| A3: collapse within 20 points in seven of nine | seven (877 is 24 off, 869 is 21) |
+| A3: with like gas every 1.5 in falls further than every 0.5 in | yes |
+| A4: 32, 48 and 64 cells within 10 points | 870: 93, 92, 92; 869: 10, 8, 6 |
+
+*Violent shaking is right to 8 to 15 points, on the high side in five of six, gentle shaking falls far too little.* 887 depends on when the surface first breaks, 136 s here and 110 s with numerics 12, which had 86 %: that moment is not settled.
+
+Where the energy of the gas goes, kJ since the valve closed; what the vapour brings (less than 0: it condenses), what goes to the surface by conduction, what the walls give, the work being below 0.5:
+
+| | gas's energy | vapour | to the surface | walls |
+|---|---|---|---|---|
+| 869, 10 s | -0.9 | -0.6 | -0.2 | -0.1 |
+| 869, 100 s | -6.4 | -4.1 | -1.6 | -0.7 |
+| 869, 250 s | -9.7 | -7.3 | -3.5 | +1.0 |
+| 870, 10 s | -15.4 | -5.2 | -9.3 | -1.0 |
+| 870, 20 s | -82.6 | -20.7 | -59.0 | -3.2 |
+| 870, 50 s | -126.0 | -28.4 | -92.7 | -5.2 |
+| 870, 150 s | -132.9 | -23.7 | -106.2 | -3.4 |
+
+In 869 the measured fall needs some 35 kJ in 250 s: about 25 kJ, 100 W, leave the real tank's gas on a way that is not here. None of the choices makes up for it (869 at 250 s, measured 29.95; 870's lowest, measured 18.0; psia):
+
+| choice (numerics 12) | 869 | 870 |
+|---|---|---|
+| as run | 33.9 | 16.2 |
+| layer of age 0; three times as old | 33.2; 34.2 | 16.1; 16.2 |
+| wall of 300; 3000 J/(m2 K), against 1000 | 35.1; 33.2 | 16.0; 16.8 |
+| no heat from outside, against 45 W/m2 | 32.7 | 15.9 |
+| wall at one temperature at the start, that of the gas low in the tank | 33.5 | 16.4 |
+| wall as the gas beside it, height by height (a build for this trial alone) | 33.3 | |
+| growth of the sway 30 s, against 10 | 33.9 | 16.2 |
+| a sphere, against the tank's own shape | 33.8 | 16.2 |
+| `maxCo` 1 | 34.0 | 16.2 |
+| `renewal` none | 33.9 | 24.0 |
+
+The last row is what breaking is worth: without it 870 loses 55 %, not 92. What 869 lacks is probably what 9.6 names: the turbulence of a wave that does not break, and pipes, lid and probes that lead heat past the gas. Neither was tested.
+
+**B. Water in a lying cylinder** (Kirar, Ruffini and others, Computers and Fluids 324 (2027) 107351, CC BY 4.0; the measurements are Martin's at UPM), 438 mm across, 500 mm long, swayed across by 10 mm. Sideways force over the liquid's mass times the largest acceleration, rms from the sixth period on; 72 cells across.
+
+*How the sway grows.* The report gives no figures for it. Its Fig. 2 draws three periods of 1 s, but the peaks lie on `A (1 - exp(-0.3 t))` to three figures: a sketch and not a record. Two periods were chosen before the first run, and gave seven of twelve within the bars.
+But with them the force of the first six periods, which is not judged, is too large in all twelve, by 16 to 122 %: the measured curves refute that choice themselves. **So the growth was chosen anew, after the first result was known,** by those six periods alone: the rms of the difference over the measured rms, the mean of the twelve,
+is 1.06 with two periods, 0.64 with 3 s, 0.55 with 4 s, 0.59 with 5 s and 0.60 with six periods (on 48 cells 0.57 with 3.5 s, 0.54 with 4 s, 0.56 with 4.5 s). The best is one time in seconds and not one number of periods. It is 4 s for all twelve, and what is judged is the part that had no say in it.
+
+| Hz | full, % | measured | off by, %, with 4 s | bar | `breakingRatio`, mean and largest | off by with two periods, not judged | the same, the first six periods |
+|---|---|---|---|---|---|---|---|
+| 0.8 | 25 | 1.057 | +17 | 10, **MISSED** | 0.11, 0.16 | +45 | +46 |
+| 0.8 | 50 | 0.939 | +6 | 10 | 0.01, 0.02 | +16 | +32 |
+| 0.8 | 75 | 0.770 | +8 | 10 | 0.00, 0.00 | +9 | +16 |
+| 1.2 | 25 | 3.417 | +6 | 20 | 0.80, 1.04 | +4 | +25 |
+| 1.2 | 50 | 3.070 | +9 | 20 | 2.85, 3.43 | +10 | +22 |
+| 1.2 | 75 | 1.221 | +17 | 20 | 0.52, 0.86 | +15 | +38 |
+| 1.6 | 25 | 0.345 | +5 | 10 | 0.29, 0.32 | +21 | +61 |
+| 1.6 | 50 | 0.250 | +3 | 10 | 0.11, 0.15 | +50 | +76 |
+| 1.6 | 75 | 0.217 | +16 | 10, **MISSED** | 0.70, 1.25 | +14 | +36 |
+| 2.4 | 25 | 0.028 | -2 | 20 | 1.01, 1.30 | +1 | +84 |
+| 2.4 | 50 | 0.164 | -19 | 20 | 0.57, 0.87 | -13 | +69 |
+| 2.4 | 75 | 0.299 | +11 | 20 | 2.64, 3.80 | +13 | +122 |
+
+**Ten of twelve are met with 4 s.** Half full, on 48, 72 and 96 cells: +6, +6, +6 % at 0.8 Hz; +9, +10, +11 at 1.2; +3, +3, +3 at 1.6; -17, -19, -20 at 2.4.
+With two periods a free wave beats with the sway, and next to nothing here damps it (10): at 1.6 Hz, half full, the force swings by 49 % of its mean from the sixth period on (standard deviation of the amplitude, period by period), measured 4, with 4 s 11; at 25 % 24, 7 and 0.1; at 0.8 Hz and 25 % 7, 0.6 and 1. So most of what was off there was the start.
+At 1.6 Hz and 75 % it is not: the force still swings by 17 %, measured 8.
+What is left at 0.8 Hz does not beat: a steady force 9 to 15 % too large in its amplitude on all three fillings. Its cause was not found.
+
+The report's own measure, its equation 7, is the rms of the difference over the whole signal divided by the measured range. Beside it the medians of the report's seven codes, read off its Fig. 17. With one shift of the clock for each case, always the same way, the solver being late, it is much smaller. **That shift is free**, fitted to the curve it is judged by, and where it comes from was not looked into: of the two columns the first is the comparison.
+
+| Hz | full, % | with 4 s | with the shift | shift, s | median of seven codes |
+|---|---|---|---|---|---|
+| 0.8 | 25 | 0.13 | 0.10 | 0.04 | 0.045 |
+| 0.8 | 50 | 0.10 | 0.07 | 0.04 | 0.050 |
+| 0.8 | 75 | 0.14 | 0.05 | 0.09 | 0.060 |
+| 1.2 | 25 | 0.14 | 0.05 | 0.06 | 0.065 |
+| 1.2 | 50 | 0.24 | 0.06 | 0.09 | 0.205 |
+| 1.2 | 75 | 0.22 | 0.13 | 0.08 | 0.080 |
+| 1.6 | 25 | 0.10 | 0.05 | 0.03 | 0.045 |
+| 1.6 | 50 | 0.13 | 0.10 | 0.03 | 0.040 |
+| 1.6 | 75 | 0.14 | 0.09 | 0.04 | 0.070 |
+| 2.4 | 25 | 0.10 | 0.08 | 0.03 | 0.130 |
+| 2.4 | 50 | 0.11 | 0.09 | 0.02 | 0.130 |
+| 2.4 | 75 | 0.22 | 0.07 | 0.04 | 0.090 |
+
+As they stand the solver's figures are larger than the codes' median in ten of twelve, up to 3.3 times it. The surface is taken to break where the ratio passes 1.
 
 ## 10. Known limits
 

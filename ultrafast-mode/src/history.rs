@@ -180,6 +180,14 @@ pub fn wetted_wall(case: &Case, r: &Row) -> Option<f64> {
     Some(r.v[44] * h.iter().product::<f64>() / hmin)
 }
 
+/// `program.json` beside the history: which program solved which case. No time of day
+/// and no folder, so that the same run writes the same bytes.
+pub fn write_program(dir: &Path, case: &Case, file: &str) -> Result<()> {
+    let p = dir.join("program.json");
+    let v = serde_json::json!({ "program": crate::program_name(), "numerics": crate::NUMERICS, "case": file, "endTime": case.end_time, "cells": case.cells });
+    std::fs::write(&p, format!("{v:#}\n")).map_err(|e| Error(format!("{}: {e}", p.display())))
+}
+
 pub struct History(std::io::BufWriter<std::fs::File>);
 
 impl History {

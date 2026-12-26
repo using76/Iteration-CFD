@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 use ofgpu_ultrafast::case::{nine_digits, Behind, Case, Side, Skin, Thermal};
-use ofgpu_ultrafast::history::{boiled, skin_columns, columns, gas_columns, heat_columns, HeatRow, History, NEAR};
+use ofgpu_ultrafast::history::{boiled, skin_columns, columns, gas_columns, heat_columns, write_program, HeatRow, History, NEAR};
 use ofgpu_ultrafast::loads::{Reader, Record};
 use ofgpu_ultrafast::output::Writer;
 use ofgpu_ultrafast::saturation::{Fluid, Phase, FLUIDS};
@@ -257,6 +257,7 @@ fn run(cli: &Cli) -> Result<Ran> {
     if !cli.no_write {
         std::fs::create_dir_all(&out).map_err(|e| Error(format!("{}: {e}", out.display())))?;
         history = Some(History::create(&out, &s.case)?);
+        write_program(&out, &s.case, &cli.case.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())?;
         writer = Some(Writer::new(&s, &out)?);
     }
     let mut loads = s.loads.as_ref().map(|m| Ok((Reader::new(&s.case), Record::create((!cli.no_write).then_some(&out), &s.case, m)?))).transpose()?;
@@ -413,7 +414,7 @@ fn run(cli: &Cli) -> Result<Ran> {
             println!("  {b:.4e} kg of what evaporated boiled at the walls");
         }
         if gone > 0.0 {
-            println!("  liquid left through the open side: the kinetic energy per kg it had beyond the mean is counted as lost, and so may count as breaking");
+            println!("  liquid left through the open side: the kinetic energy per kg it had beyond the mean is counted as lost, and so is what the gas that rushed in for it brought; both may count as breaking, so the evaporation after the spill is too high rather than too low");
         }
     }
     if let Some((_, record)) = loads {
