@@ -343,6 +343,9 @@
 | A326 | UF-17 (`4cf14ac`) | 밀폐 탱크에서 액체가 살짝 넘치게 든 셀은 기체가 "음수"가 아니라 "없음"으로 본다. 뒤에 꽉 찬 셀이 없는 얇은 물막과 방울은 압력이 변해도 온도층의 나이를 그대로 둔다. 수치 번호 15 | 받아들인다. `gasSpace`가 없는 답은 14와 바이트까지 같다 |
 | A327 | UF-17 (`4cf14ac`) | 압력이 한 스텝에 움직일 수 있는 최대값을 식으로 구해 시험에만 쓴다(THEORY.md 14.7). 프로그램은 압력을 자르지 않는다 | 받아들인다. 32개 계산에서 가장 큰 스텝이 그 값의 0.24배다 |
 | A328 | GUI-18 (`26bb48d`) | `mixing`을 넣고 뺀 두 증발량 옆에 늘 "한계가 아니다, 실제 값은 둘보다 클 수 있다"를 적는다. 5 % 안에서 같다는 말은 이 식이 상관없다는 뜻일 뿐 값이 맞다는 뜻이 아니라고 적는다 | 받아들인다 |
+| A329 | T18-SOLV-01 (`a94b87d`) | `turbulentInlet`과 합성 난류 입구는 비정상 실행의 `U`에서만 연다. 첫 시간 단계도 새로 그린다. 정상 실행과 재시작은 까닭을 밝혀 거부한다 (SPEC-LIT 120.10, 120.12) | 받아들인다 |
+| A330 | T18-SOLV-01 (`a94b87d`) | 주기 짝의 압력 도약 네 이름을 두 드라이버의 `p`에 정상과 비정상 모두 연다. 다공판의 `nu`는 운동량의 층류 값이다. `-rigidBody`에서는 닫아 둔다 (SPEC-LIT 120.2) | 받아들인다 |
+| A332 | T18-SOLV-01 (`a94b87d`) | 시간 단계마다 새로 그리는 입구는 스스로 균형을 맞추지 못한다. 압력을 정한 곳도, 다른 까닭으로 유량을 맞추는 면도 없으면 이름으로 거부한다. 평균이 같은 고정 속도 출구도 거부한다 (SPEC-LIT 5.5, 120.10) | 받아들인다. `-permissive`는 전처럼 돌게 둔다 |
 | A333 | GUI-19 (`b35dd0d`) | 더 잘게 나눈 칸으로 하는 검증의 막대는 두 번의 계산을 흐름 시간으로 반씩 센다. 뒤의 계산이 최대 5배 느려 앞의 50 %가 더 빨리 지나간다. 남은 시간은 뒤의 계산에서만 적는다 | 받아들인다. 막대는 뒤로 가지 않는다 |
 
 ## B. 측정·검증을 미룬 것 (10분 규칙 또는 하드웨어)
@@ -804,7 +807,7 @@
 | C257 | T20-PAR-03 (brief) | JSONC patches[] preset 종류 (wall, inlet, open, farfield)는 case 모드가 쓰지 않는 조건을 뜻하지만 patch는 필드별 key로만 나열된다. 0/ 밖의 시간 디렉터리의 필드 파일은 나열하지 않는다 | T20-PAR-03 |
 | C258 | T20-PAR-03 (brief) | -backend fft가 시도한 모든 케이스에서 ofgpu-buoyant로 닿지 않는다: probe가 boot 반복의 행렬을 읽고 (buoyant.rs:2546-2551, pick_backend l.1775) `is_constant_coefficient` (pressure/mod.rs:232)가 8^3 plume의 모든 -deltaT와 plumeB에서 거짓이다 (SIMPLE의 rAU_f가 면마다 다르다; at 9048a75). 어느 면이 다른지 분리하지 않았다 **권고대로 결정 (사용자 2026-12-20)**: 글로 적고 flag는 둔다 (실행 때 이미 이름으로 거부된다) | T20-PAR-03 |
 | C259 | T20-PAR-03 (brief) | AMGX의 SolverPerformance는 §8.4의 정규화 잔차가 아니라 AMGX 자신의 L2 잔차를 지닌다 (pressure/amgx.rs:957-966). 재지 않았다 (기능 꺼짐) | SPEC-LIT 8.4 |
-| C260 | T18-SOLV-01 (brief) | turbulentInlet을 스칼라 필드에 그리는 드라이버가 없다 (field_ops.rs:901은 있고 simple.rs:881은 U만 그린다). 첫 걸음이 그려지지 않은 합성 inlet을 막는 guard (field_setup.rs:3887, simple.rs:881) (at ff96862) | T18-SOLV-01 |
+| C260 | T18-SOLV-01 (brief) | turbulentInlet을 스칼라 필드에 그리는 드라이버가 없다 (field_ops.rs:901은 있고 simple.rs:881은 U만 그린다). 첫 걸음이 그려지지 않은 합성 inlet을 막는 guard (field_setup.rs:3887, simple.rs:881) (at ff96862) | 일부 해결 (T18-SOLV-01 (`a94b87d`)): `ofgpu-lowmach`와 `ofgpu-buoyant`는 첫 걸음도 그린다. 스칼라 필드는 C579 |
 | C261 | T18-SOLV-02 (brief) | lowmach 혼합물 실행에 시계가 둘이다. 화학종 시계는 t_end = o.end_time을 쓴다 (lowmach.rs:3108-3113, at ff96862) | T18-SOLV-02 |
 | C262 | T18-SOLV-02 (brief) | JSONC TurbBc에 uniformFixedValue가 없다 (case_json.rs:1030, at ff96862). cases/nh3LeakBox.jsonc:59-60 창의 U가 이제 NH3와 함께 멈출 수 있다 (케이스 주인의 결정) | T18-SOLV-02 |
 | C263 | T18-SOLV-03 (brief) | p와 난류 필드의 advective는 거부된 채다 (상태가 RasCore에 있어야 한다; turbulence.rs:1670, field_setup.rs:2529). nut와 화학종의 mapped도 거부된 채다 (field_setup.rs:3762; at ff96862) | T18-SOLV-03 |
@@ -1064,6 +1067,11 @@
 | C526 | OUT-01 (`89b516f`) | `cargo clippy`가 `src/function1.rs` 139~140줄(`1.0 / 1.0`)에서 오류로 멈춘다 | 다음 `rust/` 단위에서 고친다 |
 | C527 | OUT-01 (`89b516f`) | 순수 전도만 푸는 정상 `ofgpu-cht`는 선형 풀이 한 번이라 진행 줄이 없다. 이어서 하는 계산의 스텝 수는 그 실행이 시작한 때부터 센다 | 스튜디오는 `t`와 끝 시각을 먼저 읽는다 |
 | C577 | OUT-01 (`89b516f`) | `ofgpu-lowmach`의 시험 `les_and_ras_wall_rows_are_refused_by_name`이 다른 시험과 함께 돌면 가끔 실패한다. `-permissive`가 프로세스 전체의 설정이라, 옆에서 도는 시험이 켠 것이 새어 든다. 혼자 돌리면 통과한다 | 그 설정을 쓰는 시험을 자물쇠 하나로 차례로 돌린다 |
+| C578 | T18-SOLV-01 (`a94b87d`) | 압력을 정한 곳이 없는 방에 난류 입구를 주면 5.5의 "adaptive"로 지나가, 들어온 1 m3/s가 셀마다 1.044e-2 m3/s로 사라졌다 (`ofgpu-buoyant`, `ofgpu-lowmach -sealed`) | **해결**: 같은 단위에서 이름으로 거부한다 (A332) |
+| C579 | T18-SOLV-01 (`a94b87d`) | `turbulentInlet`을 스칼라 필드(`T`, `k`)에 그리는 드라이버가 없다. 이름으로 거부한다 | 쓰는 케이스가 생기면 연다 |
+| C580 | T18-SOLV-01 (`a94b87d`) | 입구 난류의 상태(단계 수, 필터와 와류)가 체크포인트에 없어 재시작을 거부한다 | 저장하면 이어서 돌 수 있다. 재시작을 넓히는 단위에서 함께 한다 |
+| C581 | T18-SOLV-01 (`a94b87d`) | JSONC 케이스에는 난류 입구 세 이름과 도약 네 이름을 적을 수 없다(스키마에 없다). 폴더 케이스에서만 된다 | T18-SOLV-02의 시간 표와 함께 스키마에 넣는다 |
+| C582 | T18-SOLV-01 (`a94b87d`) | 완화된 `p`(0.3)는 셀 기울기의 0.3만 갖는데 주기 면은 도약 전체를 받아, 수렴하기 전의 해가 면 옆에서 고르지 않다(상자에서 기울기의 4e-9, 다공판에서 3e-4). 수렴하면 없어진다 | 받아들인다 |
 | C512 | SPD-02 (`e18b718`) | 벽이 셀을 자르는 격자에서 되풀이하는 fvDOM 풀이(`DomSolve`)가 모든 셀에 NaN을 내고도 "수렴했다, 변화 0"이라고 한다. 전부터 그렇고 원인은 모른다. 그 격자의 `sweep`은 차례를 쓰지 않는 CPU 풀이와 비교했다(3.7e-16) | **해결 (SPD-02b (`730d2b0`))**: 반복이 아니라 행렬이 원인이었다. 셀 중심에 놓인 면에서 0을 0으로 나누었다. 이제 그 격자에서 두 풀이가 2.4e-15(단정밀도 7.9e-8) 안에서 같다 |
 | C513 | SPD-02 (`e18b718`) | 복사 한 번이 20배 빠르게: 66x66x80에서 온도가 그대로일 때만 14배로 MISSED. 온도가 1 % 바뀌면 230배 이상이다 | 온도가 그대로면 되풀이하는 풀이는 할 일이 없다. 받아들인다 |
 | C514 | SPD-02 (`e18b718`) | `directionsPerStep`: 맥동 하나에 24걸음이면 평균 `G`가 2.08 %(상자), 2.19 %(사면체) 틀린다 (한계 2 %): MISSED. 48걸음부터 0.33 % 이하다 | 안내서에 48걸음 이상으로 쓰라고 적었다 |
@@ -1120,12 +1128,13 @@
 | C589 | GUI-19 (`b35dd0d`) | 고유 주기의 답을 프로그램의 경로로 기억한다. 같은 자리에 새로 빌드한 프로그램에는 스튜디오를 다시 켜야 묻는다 | 작다. 파일이 바뀐 시각도 함께 본다 |
 | C590 | GUI-19 (`b35dd0d`) | 가장 긴 주기 하나만 적는 옛 프로그램에서는 칸막이가 두 방향에 있거나 누워 있으면 두 주기 모두 칸막이를 뺀 값으로 남는다. 가장 긴 주기는 알림에 적는다 | 받아들인다. `5c5ee5a`부터의 프로그램에는 없다 |
 | C591 | GUI-19 (`b35dd0d`) | 여러 조건의 진행 줄은 함께 푸는 조건 가운데 먼저 시작한 하나만 적는다. 12개를 돌리는 내내 "run 1 of 12"였다. 그래서 스튜디오는 그 번호를 보이지 않는다 | 프로그램이 함께 푸는 조건의 범위(예: `runs 1 to 12 of 12`)를 적으면 보인다 |
+| C592 | T18-SOLV-01 (`a94b87d`) | `matchedFlowRateOutletVelocity`는 바로 앞 외부 반복의 유입을 읽는다. 외부 반복이 한 번이면(`ofgpu-lowmach`는 늘 그렇다) 한 단계 전의 유입을 내보내, 차이(셋째 단계에서 유입의 4.2 %)가 셀마다 고른 생성이나 소멸로 남는다. 쌓이지는 않는다. `ofgpu-buoyant`에서 두 번이면 1.1e-16이다. `mapped` 입구가 옆에 있어도 지나간다 | T18-SOLV-02에서 시간에 따라 바뀌는 입구와 함께, 입구 값을 새로 쓴 직후 그 면의 유량을 쓴다 |
 
 ## D. 연결·기능이 남은 것 (API만 있거나 후속 작업 필요)
 
-- BC-06, BC-09, BC-14, BC-15, BC-17의 경계 이름: 모든 드라이버가 아직 이름으로 거부한다.
+- BC-06, BC-09, BC-14, BC-15, BC-17의 경계 이름: 모든 드라이버가 아직 이름으로 거부한다. **일부 해결 (2026-12-27, T18-SOLV-01 (`a94b87d`))**: BC-14 `turbulentInlet`과 BC-17의 도약 네 이름은 두 드라이버가 받는다.
   - BC-14 `mapped`는 lowmach/buoyant의 U, p만 연결돼 있다.
-  - `turbulentInlet`은 transient 경로가 필요하다.
+  - `turbulentInlet`은 transient 경로가 필요하다. **해결 (2026-12-27, T18-SOLV-01 (`a94b87d`))**: `ofgpu-lowmach`와 `ofgpu-buoyant`의 비정상 실행이 그린다.
 - BC-10, BC-11: 드라이버 연결이 제한적이다. **해결 (2026-10-25, T18 계획 검토, docs/18 §3)**: 사용자 패치 이름을 받아 `Simple::correct_outer`로 갱신하는 드라이버는 이미 옵트인한다. `ofgpu-lowmach` (lowmach.rs 2443-2465행)와 `ofgpu-buoyant` (buoyant.rs 2126-2227행)가 U, p에 `pressure_inlet`, `patch_means` (BC-10), `mapped`를 넘기고, buoyant의 p_rgh와 `ofgpu-vof` (vof.rs 575행)가 `prgh` (BC-11)를 넘긴다. 나머지 드라이버 (k-epsilon, k-omega의 고정 유동 모델 실행, plume, compressible, 경계를 스스로 만드는 datacentre)는 이 갱신을 돌리지 않으므로 이름으로 거부하는 것이 맞다. 남은 BC 연결 (BC-06, 09, 14, 15, 17)은 첫 항목이며 docs/18의 T18-SOLV-01..03이 맡는다.
 - BC-12: lowmach end-to-end 테스트가 없다 (BC-22 몫).
 - AUT-15: y+를 계산하는 드라이버가 `ofgpu-lowmach` 하나뿐이다. **(2026-12-20, T18 R2 brief)** k-epsilon, k-omega, sa, plume, compressible은 여전히 yPlus.json을 쓰지 않는다 (SOLV-05 뒤 공유 도우미로 각각 몇 줄).
@@ -1148,7 +1157,7 @@
 - F32-07: validate의 `max_abs_diff`가 NaN을 버리므로, single에서 다른 행들도 NaN으로 통과하고 있을 수 있다. CHT의 영역별 잔차(`residual_ranged`, `region_met`)는 아직 좁혀진 float 장을 재서 single에서 float 하한에 머문다 (F32-13/14 몫). (2026-10-25, T18 계획 검토) 앞 절반은 이미 해결됐다: validate의 `max_abs_diff`, `max_abs_diff_vec3`, `max_abs_diff_tensor`가 `nan_max` (validate.rs 916-958행)로 NaN을 전파한다. CHT 영역별 잔차 부분은 열려 있고 docs/18의 T18-F32-01이 맡는다.
 - AMG-04b: PbicgstabBackend 밖의 방정식(ofgpu-vof p_rgh, 압축성 p, 에너지, 난류, U, dist_solve)에서 GAMG를 고르면 첫 solve에서야 내부 API(`set_gamg`) 이름으로 거부된다. reader 단계에서 방정식 이름으로 거부하는 편이 낫다. **(2026-12-20, T20-VOF-07 `c827891`) `ofgpu-vof` 몫 해결**: p_rgh는 GAMG를 자기 `GamgBackend`로 풀고 (SPEC-LIT 20.10), U와 T가 GAMG를 solver나 preconditioner로 고르면 case를 읽을 때 `solvers/U/...`, `solvers/T/...` 이름으로 거부한다. 다른 드라이버의 압축성 p, 에너지, 난류, U와 dist_solve는 열려 있다.
 - AMX-02: 이 기계에는 AMGX_DLL/AMGX_DIR/PATH 설정이 없다. 모든 AMGX 실행은 다른 프로젝트(FDS_GPU_RUST_AmgX2)의 `amgxsh.dll`을 읽기 전용으로 썼다. 자체적으로 돌리려면 AMGX_DLL을 시스템에 설정하거나 DLL을 복사해야 한다.
-- BC-16: 어떤 드라이버도 `BcInputs::turbulent_inlet`을 넘기지 않아 turbulentInlet, turbulentDigitalFilterInlet, turbulentDFSEMInlet이 모두 이름으로 거부된다. transient 경로를 여는 드라이버 단위가 필요하다.
+- BC-16: 어떤 드라이버도 `BcInputs::turbulent_inlet`을 넘기지 않아 turbulentInlet, turbulentDigitalFilterInlet, turbulentDFSEMInlet이 모두 이름으로 거부된다. transient 경로를 여는 드라이버 단위가 필요하다. **해결 (2026-12-27, T18-SOLV-01 (`a94b87d`))**: `ofgpu-lowmach`와 `ofgpu-buoyant`의 비정상 실행이 그린다.
 - BC-16, BC-21: gui pick-list(registry)에 새 BC 이름 6개가 없다 (BC-22 몫). **해결 (2026-10-25, T18 계획 검토, docs/18 §3)**: BC-22 `7c0054f`가 gui catalogue를 solver가 생성하는 것으로 바꿨다. `gui/shared/src/bcCatalogue.data.ts`에 turbulentDFSEMInlet, turbulentDigitalFilterInlet (839, 847행), variableHeightFlowRate, variableHeightFlowRateInletVelocity, outletPhaseMeanVelocity, phaseHydrostaticPressure (890-914행)가 모두 있고, server registry/sync 테스트가 JSON과 맞춘다.
 - CHR-25: 모든 드라이버가 parcel 케이스를 거부한다. CHR-26이 lowmach 경로에서 이 거부를 풀어야 한다. **해결 (2026-10-18, CHR-26 `b4d1568`)**: `ofgpu-lowmach`가 JSONC parcels 블록을 돌린다 (C45). constant/cloudProperties 사전 경로와 다른 드라이버는 여전히 이름으로 거부한다.
 - AUT-07: optimise.py의 L4 상자가 R-ECON 이전 L1(`l1_of(r_econ=False)`)을 중심으로 한다. optimiser를 켜면 제안이 §B의 세 band 모양(×0.5..2)과 그 셀을 되살린다. R-ECON 캠페인(AUT-12 L-run, 그다음 AUT-09/10/11)으로 surrogate를 다시 맞춰야 한다. optimiser는 꺼진 채로 배포된다.
@@ -1307,7 +1316,7 @@
 - D17-U12 brief 후속: bin/buoyant.rs가 모델과 무관하게 'k-epsilon + T'를 출력한다 (l.1552, 1725, 1733, 2646, 2681; at 0fc9eb6).
 - T18-TEST-01 (`c4b9e5b`) 후속: rust/PROVENANCE.md의 'GPU plumbing and tooling - original' 표는 열이 둘인데 site.py 행과 그 앞 약 20개 행은 칸이 셋이나 넷이다. GitHub은 머리 밖 칸을 버려 그 설명이 GitHub에서 사라진다. provenance_audit은 검사하지 않는다 (문서 정리 단위 후보).
 - T20-PAR-03 brief 후속: par.rs:276-281의 §139.10 거부 글이 'a decomposed run takes the laminar incompressible SIMPLE path only'로 끝나는데 정확하지 않다 (§139.5, §139.6도 분해로 돌고 case 모드는 SIMPLE을 돌지 않는다; at 9048a75). 시험이 행 이름을 고정해 글자 그대로 두었다.
-- T18-SOLV-01 brief 후속: SPEC-LIT §120.10과 §120.12가 'the steady modes of ofgpu-lowmach and ofgpu-buoyant open a time step every outer unit'이라 쓰는데 ff96862에서는 buoyant만 그렇다 (run_loop, open_step = !transient || step > 1). lowmach의 steady 루프는 begin_time_step을 부르지 않는다. SOLV-01이 SPEC-LIT을 고친다.
+- T18-SOLV-01 brief 후속: SPEC-LIT §120.10과 §120.12가 'the steady modes of ofgpu-lowmach and ofgpu-buoyant open a time step every outer unit'이라 쓰는데 ff96862에서는 buoyant만 그렇다 (run_loop, open_step = !transient || step > 1). lowmach의 steady 루프는 begin_time_step을 부르지 않는다. SOLV-01이 SPEC-LIT을 고친다. **해결 (2026-12-27, T18-SOLV-01 (`a94b87d`))**: 두 절을 고쳐 썼다.
 - T18-MESH-01 brief 후속: JsonGrading의 doc 주석 (case_json.rs:497-499, at 6b965dd)이 MESH-01 뒤 그것을 쓰지 않는 JsonMesh::grading과 apply_axis_grading을 이름 댄다. 이 글은 cht-1.json과 dc-1.json에도 있으니 그 둘을 다시 만드는 다음 단위에 넣는다.
 - T18-CHEM-01 brief 후속: ofgpu-sample이 이제 사전 parcels 케이스를 읽는다 (common/mod.rs:112, 기록). README.en.md:157이 여전히 parcels를 'a library API only'라 한다 (CHR-26 뒤 낡음). T18-DOC-01의 정리 몫.
 - T18-CHEM-03 brief 후속: Magnussen & Hjertager 1977, Chomiak & Karlsson 1996을 인용만 하고 읽지 않았다. Golovitchev 외 2000의 식별자는 확인하지 않았다.

@@ -724,6 +724,8 @@ physics.compressible을 적은 JSONC 케이스는 ofgpu-compressible에서만 �
 
 `ofgpu-buoyant`(와 `ofgpu-lowmach`, `ofgpu-vof`)는 압력(`ofgpu-vof`는 `p_rgh`)에 `fixedValue` 패치가 하나도 없는 격자에서, 속도 조건이 정한 경계 유량의 합이 0이 아니거나(유입만 있고 출구가 없음) 유량을 아무 조건도 정하지 않는 열린 패치(U `zeroGradient`·`inletOutlet`)가 있으면 이름을 밝혀 거부합니다 — 출구에 `fixedValue` 압력을 주세요. `-permissive`는 지금까지의 실행을 그대로 둡니다.
 
+`ofgpu-lowmach`와 `ofgpu-buoyant`의 비정상 실행(`-endTime`)은 `U` 입구에 `turbulentInlet`, `turbulentDigitalFilterInlet`, `turbulentDFSEMInlet`을 받아, 첫 단계부터 시간 단계마다 난류 변동을 새로 그립니다. 정상 실행과 재시작은 이름으로 거부합니다. 출구에는 `fixedValue` 압력을 주십시오. 압력을 정한 곳이 없으면 이런 입구는 이름으로 거부합니다. `matchedFlowRateOutletVelocity` 출구도 받지만 외부 반복 하나만큼 늦게 따라가므로, `ofgpu-buoyant`에서는 `nOuterCorrectors`를 2 이상으로 두십시오. 두 드라이버는 주기(`cyclic`) 짝의 `p`에 `fixedJump`, 일정한 `uniformJump`, `fan`, `porousBafflePressure`도 받습니다. 도약은 짝의 첫 패치에 적고, 둘째 패치의 압력에서 첫 패치의 압력을 뺀 값입니다. 지금은 폴더 케이스에서만 되고 JSONC에는 적을 수 없습니다.
+
 `ofgpu-vof`의 JSONC 케이스는 두 상을 `vof` 블록에 적습니다: `phases`(첫째가 `alpha`가 세는 상), `sigma`, 선택으로 `alpha`·`marangoni`·`phaseChange`. 초기 상 분율은 `initial.alpha`와 `initial.regions[].alpha`, 적응 시간 간격의 상한은 `run.maxDeltaT`입니다. 이 드라이버에서 `p`는 `p_rgh`(Pa)입니다. 결과는 `<파일 이름>_jsonc/`에 쓰입니다. 이 실행이 읽지 않는 키는 이름으로 거부합니다. 예제는 `cases/damBreak.jsonc`, 키 표는 SPEC-LIT §20.12입니다.
 
 ### 어떤 모델이 어느 드라이버로 가는가
