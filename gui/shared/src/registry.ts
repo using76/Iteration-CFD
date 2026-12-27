@@ -504,6 +504,8 @@ export const BINARIES: BinarySpec[] = [
       { name: '-heaterPower', type: 'float', description: 'Heater power in W.' },
       OUTPUT_LIST, WRITE_INTERVAL, WRITE_EVERY, RESTART_WRITE, RESTART_FROM,
       { name: '-rigidBody', type: 'path', description: 'Rigid-body file: the whole mesh moves as one six-degree-of-freedom rigid body driven by the flow and by jet thrusters (SPEC-LIT §161); transient and laminar only.' },
+      { name: '-backend', type: 'enum', values: ['pbicgstab', 'amgx'], default: 'pbicgstab', description: "Who solves the pressure (SPEC-LIT §161.28). pbicgstab: the case's own entry for p. amgx: NVIDIA AMGX to the same tolerance, for a mesh that is no full box and has about a million cells or more; the program refuses it unless it was built with --features amgx and AMGX_DLL names the library. On a full box give p the preconditioner cartesianMG instead." },
+      { name: '-pLog', type: 'path', description: 'Write one CSV row a pressure solve to this file: step, solve, backend, iterations, first and last residual, converged, seconds.' },
       PERMISSIVE, MONITOR,
     ],
     accepts: ['jsonc', 'foamDir'],
