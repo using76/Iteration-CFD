@@ -282,6 +282,8 @@ function OwnPeriod({ form, counted, t }: { form: TankForm; counted?: TankOwn | n
 const OwnPeriodBox = memo(function OwnPeriodBox({ f, counted, t }: { f: TankForm; counted?: TankOwn | null; t: Translate }) {
   const own = tankOwnPeriods(f, counted)
   const near = tankResonances(f, counted).filter((r) => r.near)
+  // The file sets the start, or there is no free surface: the buttons beside the motions say so.
+  if (own.along === null && own.across === null) return null
   return (
     <div className={`tank-own${near.length ? ' near' : ''}`} data-testid="tank-own-period">
       <span>

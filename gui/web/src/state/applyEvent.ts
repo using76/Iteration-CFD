@@ -329,7 +329,7 @@ export function applyEvent(state: SessionData, msg: ServerMsg, now: number = Dat
     case 'run.updated': {
       // The last step by this page's own clock: the server's may be another computer's (C520).
       const [was, pace] = [state.runs[msg.run.id]?.pace, msg.run.pace]
-      const run = pace ? { ...msg.run, pace: { ...pace, at: was?.done === pace.done ? was.at : now } } : msg.run
+      const run = pace ? { ...msg.run, pace: { ...pace, at: was?.done === pace.done ? was.at : now, ...(pace.alive === undefined ? {} : { alive: now }) } } : msg.run
       return { state: { ...state, runs: { ...state.runs, [run.id]: run } }, effects: NO_EFFECTS }
     }
     case 'run.log':

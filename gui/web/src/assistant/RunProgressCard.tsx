@@ -1,4 +1,4 @@
-import { runEndingWords } from '@cfd/shared'
+import { runEndingWords, runOfParts, runProgress } from '@cfd/shared'
 import { formatDuration, useLocale, useNow, useT } from '../app/hooks'
 import { runName } from '../app/runName'
 import { formatResidual, leadingField } from '../chart/series'
@@ -20,7 +20,8 @@ export function RunProgressCard({ runId }: { runId: string }) {
 
   const iterPct = run.targetIter ? Math.min(100, (run.iter / run.targetIter) * 100) : null
   const timePct = run.endTime && run.time !== null ? Math.min(100, (run.time / run.endTime) * 100) : null
-  const pct = iterPct ?? timePct
+  const share = runOfParts(run.binary) ? runProgress(run, now)?.share : undefined
+  const pct = runOfParts(run.binary) ? (share === undefined ? null : 100 * share) : (iterPct ?? timePct)
   const residual = leadingField(run.lastResidual)
   const isMesh = run.binary === 'ofgpu-generate-mesh'
   const title = live ? (isMesh ? `${t('task.mesh')}...` : t('run.running')) : runName(run, locale)

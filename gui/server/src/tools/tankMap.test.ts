@@ -72,6 +72,10 @@ describe('what stands beside the case', () => {
     expect(await map()).toMatchObject({ state: 'running', table: null, wanted: 4, progress: { done: 1, total: 4, left: 120 }, asked: { over: OVER, verify: 'none' }, report: null })
     await put('cases/t_map/map.csv', [HEAD, ...ROWS.slice(0, 2)].join('\n'), 11)
     expect((await map()).table?.rows).toHaveLength(2)
+    // Its rows are done and 60 lines of a check have pushed them out of what is read here: it does not wait for its turn (GUI-19).
+    log = Array.from({ length: 80 }, (_, i) => `  step    ${100 * i}  t ${i}  dt 2.848e-2`)
+    runs = [{ ...run('running', 10, OVER, ['-verify', '1', '-fine']), iter: 4, targetIter: 4 }]
+    expect((await map()).progress).toEqual({ done: 4, total: 4, left: null, checking: true })
     // Stopped by hand: what is done stays, and it can go on.
     runs = [run('killed', 10)]
     expect(await map()).toMatchObject({ state: 'stopped', wanted: 4, progress: null, error: null })

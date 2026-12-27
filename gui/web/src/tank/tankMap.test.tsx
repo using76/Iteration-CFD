@@ -143,6 +143,21 @@ describe('what came out', () => {
 
 it('a running map shows how far it is with the program’s own time left, and that the page may be closed', () => {
   const bar = (progress: TankMapReply['progress']) => text(renderToStaticMarkup(<TankMapBar data={data({ state: 'running', progress })} t={ko} />))
-  expect(bar({ done: 12, total: 40, left: 300, checking: false })).toMatch(/40개 가운데 12개 끝남 · 약 5분 남음 이 화면을 닫아도 계속 돕니다/)
+  expect(bar({ done: 12, total: 40, left: 300, checking: false })).toMatch(/40개 가운데 12개 끝남 · 약 5분 남음\. 이 화면을 닫아도 계속 돕니다/)
   expect(bar({ done: 40, total: 40, left: null, checking: true })).toContain('중요한 조건을 다시 계산하는 중')
+})
+
+it('GUI-19: the bar is the rows alone, and not the condition a line names; the checks have no share', () => {
+  const bar = (progress: TankMapReply['progress'], part: string, t: typeof ko) => renderToStaticMarkup(<TankMapBar data={data({ state: 'running', progress })} part={part} t={t} />)
+  const [rows, checks] = [{ done: 3, total: 12, left: 23, checking: false }, { done: 12, total: 12, left: null, checking: true }]
+  const half = bar(rows, 'run 4 of 12', ko)
+  expect(half).toContain('width:25%')
+  expect(text(half)).toMatch(/12개 가운데 3개 끝남 · 약 23초 남음\. 이 화면을/)
+  expect(text(bar(rows, 'run 4 of 12', en))).toMatch(/3 of 12 done · about 23 s left\. It goes on/)
+  const checking = bar(checks, 'check 1 of 2, the finer cells', ko)
+  expect(checking).toContain('indeterminate')
+  expect(text(checking)).toMatch(/중요한 조건을 다시 계산하는 중 \(확인 2개 중 1번째, 더 잘게 나눈 칸\)\. 이 화면을/)
+  expect(text(bar(checks, 'check 1 of 2, the finer cells', en))).toMatch(/Computing the important ones again \(check 1 of 2, finer cells\)\. It goes on/)
+  // The run may be a moment ahead of the table that was read, and the other way round.
+  expect(text(bar(checks, 'run 12 of 12', ko))).not.toContain('12번째')
 })

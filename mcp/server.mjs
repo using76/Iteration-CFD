@@ -235,7 +235,8 @@ function reportOf(label, r, lines = LOG_TAIL_LINES) {
   const body = tail(r.out, lines)
   if (body) parts.push('', body)
   // A run writes where it stands every two seconds there: 20 such lines would push out what went wrong.
-  const e = tail(r.err.split(/\r?\n/).filter((l) => !/^\s*progress: \d+(?: of \d+)? (steps|iterations)\b/.test(l)).join('\n'), 20)
+  // One that a kill cut short has no line end.
+  const e = tail(r.err.split(/\r?\n/).filter((l, i, all) => !/^\s*progress: \d+(?: of \d+)? (steps|iterations)\b/.test(l) && !(i === all.length - 1 && /^progress: [\d of]*[a-z]*$/.test(l))).join('\n'), 20)
   if (e) parts.push('', 'stderr:', e)
   if (/boil-off|evaporated|borPerDay|증발/i.test(body)) parts.push('', BOIL_OFF)
   return { text: parts.join('\n'), isError: r.killed || (r.code !== 0 && r.code !== null) }

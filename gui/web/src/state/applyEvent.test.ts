@@ -241,6 +241,12 @@ describe('runs', () => {
     expect(applyEvents(first, [at(5)], NOW + 9000).state.runs[id].pace!.at).toBe(NOW)
     expect(applyEvents(first, [at(6)], NOW + 9000).state.runs[id].pace!.at).toBe(NOW + 9000)
   })
+  it('a sign of life between two steps is told by the page\'s own clock too (GUI-19)', () => {
+    const up = { ...FRAMES['run.updated'], run: { ...(FRAMES['run.updated'] as { run: object }).run, pace: { at: 1, alive: 2, done: 5, unit: 's', quick: null, slow: null, gap: 0 } } } as ServerMsg
+    const id = (FRAMES['run.updated'] as { run: { id: string } }).run.id
+    const first = applyEvents(initialSessionData(), [up], NOW).state
+    expect(applyEvents(first, [up], NOW + 9000).state.runs[id].pace).toMatchObject({ at: NOW, alive: NOW + 9000 })
+  })
   it('run.updated / run.exit replace the run; exit writes an output note', () => {
     const s = applyEvents(initialSessionData(), [FRAMES['run.started'], FRAMES['run.updated']], NOW).state
     expect(s.runs.r_1.iter).toBe(200)

@@ -3,9 +3,9 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import type { RunEndWord, RunInfo, RunStatus } from '@cfd/shared'
+import { runProgress, type RunEndWord, type RunInfo, type RunStatus } from '@cfd/shared'
 import { closeStatus, createRunManager, type RunManagerDeps } from './manager.js'
-import { makeTempWorkspace, type TempWorkspace } from './test-helpers.js'
+import { makeTempWorkspace, REPO_ROOT, type TempWorkspace } from './test-helpers.js'
 import type { RunManagerHandle } from './types.js'
 
 describe('run manager path options', () => {
@@ -250,4 +250,60 @@ describe('how a run ends', () => {
       await ws.cleanup()
     }
   }, 15_000)
+})
+
+// GUI-19 (docs/17 C565): the lines of three real runs of ofgpu-ultrafast (6 fills and 2 end times with 2 checks on finer cells,
+// verify -fine, verify -with ofgpu-vof), but for most of the step lines. stdout and stderr are two pipes: in what order the
+// lines of one come among those of the other is not known, here as in the studio.
+describe('a map and a check have one share, and it only goes up', () => {
+  const replay = async (kind: 'map' | 'fine' | 'with', binary: string, args: Array<{ flag: string; value: string | number | boolean }>) => {
+    const lines = (JSON.parse(await fsp.readFile(path.join(import.meta.dirname, 'fixtures', 'tankProgress.json'), 'utf8')) as Record<string, Scripted>)[kind]
+    const ws: TempWorkspace = await makeTempWorkspace()
+    const runs = await createRunManager({ config: ws.config, dispatch: scripted(lines, 0) })
+    try {
+      // The case ends at 3 s and `with` was asked to 2 s: the program's own end counts.
+      await fsp.copyFile(path.join(REPO_ROOT, 'cases', 'sloshingTank.jsonc'), path.join(ws.root, 'cases', 't.jsonc'))
+      const seen: RunInfo[] = []
+      runs.on((ev) => { if (ev.type === 'updated') seen.push(structuredClone(ev.run)) })
+      const run = await runs.start({ binary, casePath: 'cases/t.jsonc', positionals: [], args, label: null })
+      await runs.wait(run.id, { maxMs: 60_000 })
+      const live = seen.filter((r) => r.status === 'running')
+      const shares = live.map((r) => runProgress(r, r.pace?.at ?? 0)?.share ?? null)
+      const told = shares.filter((s) => s !== null)
+      expect(told).toEqual([...told].sort((a, b) => a - b))
+      // Neither the bar's lines nor their part are lines of the log.
+      expect(runs.log(run.id, 1, 1000).lines.some((l) => l.text.startsWith('progress:'))).toBe(false)
+      return { live, shares, told: [...new Set(told)], parts: [...new Set(live.map((r) => r.part))].filter((p) => p !== undefined) }
+    } finally {
+      await runs.shutdown()
+      await ws.cleanup()
+    }
+  }
+  it('of a map the share is that of its rows; the lines between them say which condition it is at, and its checks have none', async () => {
+    const { live, shares, told, parts } = await replay('map', 'ofgpu-ultrafast-map', [{ flag: '-over', value: 'fill=0.3:0.8:0.1' }, { flag: '-over', value: 'run.endTime=40,60' }, { flag: '-verify', value: 2 }, { flag: '-fine', value: true }])
+    expect(told.map((s) => Math.round(12 * s))).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    // The time left is the program's own word, the same as beside the table: "[3/12] ...; about 23 s left".
+    const third = live.find((r) => r.iter === 3)!
+    expect(runProgress(third, third.pace!.at)).toMatchObject({ state: 'told', left: 23, atMost: false })
+    expect(parts).toEqual(expect.arrayContaining(['run 1 of 12', 'run 12 of 12', 'check 1 of 2, the fast solver', 'check 1 of 2, the finer cells', 'check 2 of 2, the finer cells']))
+    expect(shares.at(-1)).toBeNull()
+    // The steps of a check are not the map's: 6,988 of 12 was on the page before.
+    expect([Math.max(...live.map((r) => r.iter)), live.at(-1)!.targetIter]).toEqual([12, 12])
+  }, 90_000)
+  it('a check on finer cells is both halves, half and half', async () => {
+    const { live, told, parts } = await replay('fine', 'ofgpu-ultrafast-verify', [{ flag: '-fine', value: true }])
+    expect(told[0]).toBeCloseTo(19.1687 / 80)
+    expect(told).toContain(0.5)
+    expect(told).toContain((40 + 9.45159) / 80)
+    expect(told.at(-1)).toBe(1)
+    expect(parts).toEqual(['the fast solver', 'the finer cells'])
+    // The pace of the first half is not that of the second.
+    for (const r of live.filter((r) => r.pace && r.part === 'the fast solver')) expect(runProgress(r, r.pace!.at)).toMatchObject({ state: 'begun', left: null })
+  }, 90_000)
+  it('a check beside ofgpu-vof is told by the long half, to the end that this run has', async () => {
+    const { told, parts } = await replay('with', 'ofgpu-ultrafast-verify', [{ flag: '-with', value: 'ofgpu-vof' }, { flag: '-until', value: 2 }])
+    expect(told.at(-1)).toBe(1)
+    expect(told.length).toBeGreaterThan(3)
+    expect(parts).toEqual(['the accurate solver'])
+  }, 90_000)
 })

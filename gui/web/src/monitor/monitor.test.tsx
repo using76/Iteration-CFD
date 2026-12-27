@@ -113,3 +113,29 @@ describe('GUI-16: a run in parts', () => {
     expect(renderToStaticMarkup(<RunTook run={{ ...run, status: 'done', endedAt: new Date(9000).toISOString() }} />)).not.toContain('37')
   })
 })
+
+describe('GUI-19: a check and a map have the share of the whole, or none', () => {
+  it('on the card, in its words, in both languages', async () => {
+    const { progressText } = await import('../components/common/RunProgress')
+    const { RunProgressCard } = await import('../assistant/RunProgressCard')
+    const { useSessionStore } = await import('../state/sessionStore')
+    // The second half of a check on finer cells, at t = 10 of 40 s: its own step lines say a quarter.
+    const fine = { id: 'r_1', status: 'running', binary: 'ofgpu-ultrafast-verify', casePath: 'cases/a.jsonc', startedAt: new Date(0).toISOString(), endedAt: null, iter: 0, targetIter: null, endTime: 40, time: null, lastResidual: null, written: [], exitCode: null, error: null, part: 'the finer cells', pace: { at: 60_000, done: 50, end: 80, unit: 's', quick: 2, slow: 2, gap: 2000 } } as unknown as RunInfo
+    expect(progressText(fine, 60_000, T('ko'), 'ko')).toMatch(/^62 % \(더 잘게 나눈 칸\) · 약 15초 남음/)
+    const first = { ...fine, part: 'the fast solver', pace: undefined } as RunInfo
+    expect(progressText(first, 60_000, T('ko'), 'ko')).toBe('빠른 계산 · 60초 지남')
+    expect(progressText(first, 60_000, T('en'), 'en')).toBe('the fast run · 60 s gone')
+    const card = (r: RunInfo) => {
+      useSessionStore.getInitialState().runs = { r_1: r }
+      return renderToStaticMarkup(<RunProgressCard runId="r_1" />)
+    }
+    expect(card(fine)).toContain('width:62.5%')
+    expect(card(first)).toContain('indeterminate')
+    const map = { ...first, binary: 'ofgpu-ultrafast-map', iter: 12, targetIter: 12, part: 'check 1 of 2, the finer cells' } as RunInfo
+    expect(card(map)).toContain('indeterminate')
+    const rows = { ...map, iter: 3, part: 'run 4 of 12', pace: { at: 0, done: 3, unit: 'steps' as const, quick: null, slow: null, gap: 0 } }
+    expect(card(rows)).toContain('width:25%')
+    expect(progressText(rows, 60_000, T('ko'), 'ko')).toMatch(/^25 % · /)
+    useSessionStore.getInitialState().runs = {}
+  })
+})

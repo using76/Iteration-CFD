@@ -3,6 +3,7 @@
 // How far a run is and what it still needs (GUI-14), from its own pace: the server times each step line, and what is left
 // is told from the last stretch and not from the start, for the set-up is long and a step gets smaller when a wave breaks.
 import type { RunInfo } from './protocol'
+import type { Locale } from './i18n'
 import { getBinary } from './registry'
 import type { ParsedLine, ProgressLine } from './residuals'
 
@@ -20,6 +21,12 @@ export interface RunPace {
   gap: number
   /** `done` is of this part of the run alone, whose number of parts nobody told. */
   part?: string
+  /** Where `done` ends, if the run's own end time is not that: a check on finer cells goes through that time twice. */
+  end?: number
+  /** The clock at a later line that says it is at work but not how far the whole is, ms. */
+  alive?: number
+  /** What the program itself last said is left, s: a map knows how far the conditions it is at are, and its rows do not. */
+  left?: number
 }
 
 export const PACE = {
@@ -81,6 +88,30 @@ export interface RunProgress {
 
 type Timed = Pick<RunInfo, 'binary' | 'endTime' | 'targetIter' | 'fixedSteps' | 'pace'> & Partial<Pick<RunInfo, 'iter' | 'time' | 'part'>>
 
+/** Their progress lines are of a part each, and only they themselves know the whole. */
+export const RUN_CHECK = 'ofgpu-ultrafast-verify'
+const RUN_MAP = 'ofgpu-ultrafast-map'
+/** A run whose step lines are those of one of many conditions, or of one of two halves: its count and time are not theirs. */
+export const runOfParts = (binary: string): boolean => binary === RUN_CHECK || binary === RUN_MAP
+const FIRST_HALF = 'the fast solver'
+
+const PART_WORDS: Record<string, [string, string]> = {
+  [FIRST_HALF]: ['빠른 계산', 'the fast run'], 'the finer cells': ['더 잘게 나눈 칸', 'finer cells'], 'the accurate solver': ['정확한 계산', 'the accurate run'],
+}
+/**
+ * The part a run is in as a screen says it; a program's own words where they are not of the tank's programs. Null for a map's
+ * condition: of those solved side by side it names the one that began first, which may be the same to the end (docs/17 C591).
+ */
+export function runPartWords(part: string, locale: Locale): string | null {
+  const k = locale === 'ko' ? 0 : 1
+  if (/^run \d+ of \d+$/.test(part)) return null
+  return part.split(', ').map((p) => {
+    const m = /^check (\d+) of (\d+)$/.exec(p)
+    if (m) return [`확인 ${m[2]}개 중 ${m[1]}번째`, `check ${m[1]} of ${m[2]}`][k]
+    return Object.hasOwn(PART_WORDS, p) ? PART_WORDS[p][k] : p
+  }).join(', ')
+}
+
 /** A part that says which of how many it is: `sweep 2 of 6`. */
 const RE_COUNTED = /(\d+) of (\d+)$/
 
@@ -118,8 +149,31 @@ export function runClock(deltaT: number | null = null, each: number | null = nul
       info.pace = meter.take(at, before + rec.iter + (fromZero ? 1 : 0), 'steps')
     },
     /** A line of a program that tells its progress itself. */
-    take(info: Timed, done: number, unit: RunPace['unit'], at: number): void {
-      info.pace = meter.take(at, done, unit)
+    take(info: Timed, done: number, unit: RunPace['unit'], at: number, left: number | null = null): void {
+      if (!tells) info.pace = { ...meter.take(at, done, unit), ...(left === null ? {} : { left }) }
+    },
+    /** A map's `progress:` line: which condition it is at. How far the map is, its rows alone say (docs/17 C565). */
+    ofMap(info: Timed, p: ProgressLine, at: number): void {
+      if (p.part !== null) info.part = p.part
+      if (info.pace) info.pace = { ...info.pace, alive: at }
+    },
+    /** The rows of a map are done and some are computed again. How long that takes nobody knows: no share from here on. */
+    mapChecks(info: Timed): void {
+      delete info.pace
+      delete info.part
+    },
+    /**
+     * A check's `progress:` line. On finer cells (`fine`) both halves go to the same time and are one run of twice that; the
+     * second is up to five times as slow, so nothing is said of the time left before it. Beside ofgpu-vof the first half is a
+     * hundredth of the work and has no share.
+     */
+    ofCheck(info: Timed, p: ProgressLine, fine: boolean, at: number): void {
+      if (p.part !== null) info.part = p.part
+      const first = p.part === FIRST_HALF
+      if (p.time === null || p.end === null || (first && !fine)) return
+      tells = true
+      const { part: _, ...pace } = meter.take(at, Math.max(p.time + (fine && !first ? p.end : 0), info.pace?.done ?? 0), 's', first ? 'first' : 'second')
+      info.pace = { ...pace, end: fine ? 2 * p.end : p.end, ...(first ? { quick: null, slow: null } : {}) }
     },
     /** A `progress:` line. From the first on it is the measure, and the step lines are none. */
     progress(info: Timed, p: ProgressLine, at: number): void {
@@ -153,21 +207,23 @@ export function runProgress(run: Pick<RunInfo, 'status' | 'binary' | 'endTime' |
   if (run.status !== 'running') return null
   const pace = run.pace ?? null
   // Before the first step line: nothing of a program that has none.
-  if (!pace && ['none', 'cht'].includes(getBinary(run.binary)?.residualStyle ?? '')) return null
+  if (!pace && (runOfParts(run.binary) || ['none', 'cht'].includes(getBinary(run.binary)?.residualStyle ?? ''))) return null
   const unit = pace?.unit ?? (run.endTime ? 's' : 'steps')
-  const end = unit === 's' ? run.endTime : run.targetIter
+  const end = pace?.end ?? (unit === 's' ? run.endTime : run.targetIter)
   if (!end || !(end > 0)) return null
   const done = pace?.done ?? 0
   const share = Math.min(Math.max(done / end, 0), 1)
-  const waited = pace ? Math.max(0, now - pace.at) : 0
+  const since = pace ? Math.max(0, now - pace.at) : 0
+  const waited = pace?.alive === undefined ? since : Math.max(0, now - Math.max(pace.at, pace.alive))
   const said = (state: RunProgress['state'], left: number | null = null): RunProgress => ({ share, state, left, atMost: unit === 'steps' && !run.fixedSteps, waited: waited / 1000, done, end, unit, part: pace?.part ?? null })
   if (share >= 1 - 1e-9) return said('ending')
   if (!pace) return said('begun')
   if (waited > Math.max(PACE.stand, PACE.waits * pace.gap)) return said('stands')
+  if (pace.left !== undefined) return said('told', pace.left)
   if (pace.quick === null || pace.slow === null) return said('begun')
   const slower = Math.min(pace.quick, pace.slow)
   if (!(slower > 0) || Math.max(pace.quick, pace.slow) > PACE.jump * slower) return said('changing')
   // Between two step lines the time goes on.
   const left = (end - done) / slower
-  return said('told', Math.max(left - waited / 1000, 0.1 * left))
+  return said('told', Math.max(left - since / 1000, 0.1 * left))
 }

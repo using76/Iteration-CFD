@@ -1,9 +1,7 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
-// The liquid's own period in a tank with plates (GUI-17). `tankPeriods` leaves the plates out; ofgpu-ultrafast counts them
-// and prints with `map -check` one period, the longest of all directions. A plate that stands across one direction leaves the
-// swing in the other as it is, and no plate makes a period shorter: so with some of the plates left out, that one number
-// belongs to one direction wherever it can be told from the other's.
+// The liquid's own period in a tank with plates (GUI-17, GUI-19). `tankPeriods` leaves the plates out; ofgpu-ultrafast counts
+// them and prints with `map -check` the longest of all directions, and beside it the one along and the one across the ship.
 import { newTankCase, tankPeriods, type TankForm } from './tank'
 
 type Way = 'along' | 'across'
@@ -15,7 +13,7 @@ export interface TankOwn {
   across: number | null
   /** The longest of all directions with every plate, as the program prints it. */
   longest: number
-  /** The directions whose number above leaves plates out that change it: the program's could not be told apart. */
+  /** The directions whose number above leaves plates out that change it: an older program gives the longest alone. */
   plain: Way[]
 }
 
@@ -38,52 +36,51 @@ export function tankOwnPeriods(f: TankForm, own?: TankOwn | null): TankOwnPeriod
   return { along, across, longest: Math.max(along ?? 0, across ?? 0) || null, plain: f.baffles.length ? WAYS.filter((d) => (d === 'along' ? along : across) !== null) : [], counted: false }
 }
 
-type Plates = TankForm['baffles']
 const MOST_CELLS = 48
-/** A case for `map -check` alone, of this tank with these plates; its cells do not matter to the period, but a plate has to lie among them. */
-export function tankOwnProbe(f: TankForm, baffles: Plates, fine: boolean): string {
+/** A case for `map -check` alone, of this tank; its cells do not matter to the period, but a plate has to lie among them. */
+export function tankOwnProbe(f: TankForm, fine: boolean): string {
   return newTankCase({
-    ...f, name: 'own', baffles, cells: f.cells.map((n) => (fine ? n : Math.min(n, MOST_CELLS))) as TankForm['cells'],
+    ...f, name: 'own', cells: f.cells.map((n) => (fine ? n : Math.min(n, MOST_CELLS))) as TankForm['cells'],
     fluid: null, evaporation: null, closed: null, buoyancy: false, beta: null, wall: { kind: 'insulated' }, motion: null, loads: null, points: [], endTime: 1000,
   })
 }
 export const TANK_OWN_ARGS = ['-over', 'run.endTime=1000', '-check']
-/** From "natural period, the liquid (0.5 m high): 3.3074 s; the run is ...". */
-export function tankOwnSaid(lines: readonly string[]): number | null {
-  for (const l of lines) {
-    const v = Number(/^ *natural period, .*: ([\d.eE+-]+) s;/.exec(l)?.[1])
-    if (v > 0) return v
+export interface TankOwnSaid {
+  longest: number
+  /** By direction; null from a program that prints the longest alone. A slice has no `along`. */
+  ways: { along: number | null; across: number | null } | null
+}
+const RE_LONGEST = /^ *natural period, .*: ([\d.eE+-]+) s;/
+const RE_WAY = /^ *natural period (along|across) the ship \([xyz]\), .*: (?:([\d.eE+-]+) s(?:, the longest)?|none)$/
+/** From "natural period, the liquid (0.5 m high): 3.3074 s; the run is ..." and the lines "natural period along the ship (x), ..." beside it. */
+export function tankOwnSaid(lines: readonly string[]): TankOwnSaid | null {
+  let longest = 0
+  let ways: TankOwnSaid['ways'] = null
+  for (const l of lines.map((l) => l.trimEnd())) {
+    longest ||= Number(RE_LONGEST.exec(l)?.[1] ?? 0)
+    const m = RE_WAY.exec(l)
+    if (m) (ways ??= { along: null, across: null })[m[1] as Way] ??= Number(m[2] ?? 0) || null
   }
-  return null
+  return longest > 0 ? { longest, ways } : null
 }
 
-/** Two periods this near each other are not told apart: a round tank's here is good to 1.5 %. */
-const APART = 1.02
-/** Asks for the period of the tank with some of its plates and says which direction has it. Null: the program gives none for the tank as it is. */
-export async function tankOwnWith(f: TankForm, ask: (plates: Plates) => Promise<number | null>): Promise<TankOwn | null> {
-  if (!f.baffles.length) return null
+/** What the program said of this tank, by direction. Null without plates: the form has those periods itself. */
+export function tankOwnOf(f: TankForm, said: TankOwnSaid | null): TankOwn | null {
   const bare = tankPeriods(f)
   const ways = WAYS.filter((d) => bare[d] !== null)
-  if (!ways.length) return null
-  const asked = new Map<string, Promise<number | null>>()
-  const of = (plates: Plates) => {
-    const key = JSON.stringify(plates)
-    if (!asked.has(key)) asked.set(key, ask(plates))
-    return asked.get(key)!
-  }
-  const longest = await of(f.baffles)
-  if (longest === null) return null
-  const lying = f.baffles.filter((b) => b.normal === 'up')
-  const out: TankOwn = { key: tankOwnKey(f), along: bare.along, across: bare.across, longest, plain: [] }
+  if (!said || !f.baffles.length || !ways.length) return null
+  const out: TankOwn = { key: tankOwnKey(f), along: bare.along, across: bare.across, longest: said.longest, plain: [] }
   for (const d of ways) {
-    const mine = f.baffles.filter((b) => b.normal === d || b.normal === 'up')
-    if (!mine.length) continue
-    const T = await of(mine)
-    // The most that the swing in the other direction can have with these plates: a lying one is in its way too. A slice has none.
-    const other = d === 'along' ? bare.across : bare.along
-    const rival = other === null ? 0 : lying.length ? await of(lying) : other
-    if (T !== null && (bare[d]! >= T / APART || (rival !== null && T > APART * rival))) out[d] = Math.max(T, bare[d]!)
-    else out.plain.push(d)
+    const other: Way = d === 'along' ? 'across' : 'along'
+    const meets = (w: Way) => f.baffles.some((b) => b.normal === w || b.normal === 'up')
+    const own = said.ways?.[d] ?? null
+    if (own !== null) out[d] = own
+    // An older program: a plate makes no period shorter and leaves alone the swing it does not stand across, so the longest is
+    // surely that of the only direction there is, or of the longer one where no plate is in the way of the other.
+    else if (meets(d)) {
+      if (!said.ways && (ways.length === 1 || (!meets(other) && bare[d]! >= bare[other]!))) out[d] = said.longest
+      else out.plain.push(d)
+    }
   }
   return out
 }

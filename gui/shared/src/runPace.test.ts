@@ -2,7 +2,7 @@
 // No GPL-licensed source was consulted.
 // GUI-14 1: the time left against the true one, on made step lines with their clock.
 import { describe, expect, it } from 'vitest'
-import { LogLineParser, PaceMeter, parseProgressLine, runClock, runProgress, type RunInfo, type RunPace, type RunProgress } from './index'
+import { LogLineParser, PaceMeter, parseProgressLine, runClock, runPartWords, runProgress, type RunInfo, type RunPace, type RunProgress } from './index'
 
 type Line = [at: number, done: number]
 const run = (pace: RunPace | null, over: Partial<RunInfo> = {}) => ({ status: 'running', time: pace?.done ?? null, endTime: 100, iter: 0, targetIter: null, pace, ...over }) as RunInfo
@@ -216,5 +216,46 @@ describe('the line every program tells its progress with', () => {
     clock.progress(info, parseProgressLine('progress: 10 of 100 steps, t = 1 of 10 s')!, 2000)
     clock.step(info, { iter: 11, time: 1.1 }, 2100)
     expect(info.pace).toMatchObject({ at: 2000, done: 10, unit: 'steps' })
+  })
+})
+
+describe('GUI-19: the lines of a map and of a check of the tank programs', () => {
+  const line = (l: string) => parseProgressLine(l)!
+  it('a map at work on a long condition does not stand, and its time left is that of its rows', () => {
+    const [clock, info] = [runClock(), run(null, { binary: 'ofgpu-ultrafast-map', endTime: 40, targetIter: 12, fixedSteps: true })]
+    expect(runProgress(info, 0)).toBeNull()
+    for (const k of [0, 1, 2, 3, 4]) clock.take(info, k, 'steps', 5000 * k)
+    const alone = { ...info }
+    clock.ofMap(info, line('progress: 721 steps, t = 17.6974 of 200 s, run 5 of 12'), 50_000)
+    expect(runProgress(alone, 51_000)).toMatchObject({ state: 'stands', share: 4 / 12 })
+    expect(runProgress(info, 51_000)).toMatchObject({ state: 'told', share: 4 / 12, part: null, left: 40 - 31 })
+    expect(info).toMatchObject({ part: 'run 5 of 12', targetIter: 12, endTime: 40 })
+    // Where the map has a word of its own of the time left, that is told, as it stands beside the table.
+    const own = { ...info, pace: { ...info.pace!, left: 23 } }
+    expect(runProgress(own, 51_000)).toMatchObject({ state: 'told', left: 23, atMost: false })
+    // Without a line of either kind it does.
+    expect(runProgress(info, 75_000)).toMatchObject({ state: 'stands', waited: 25 })
+    clock.mapChecks(info)
+    clock.ofMap(info, line('progress: 473 steps, t = 10.9996 of 40 s, check 1 of 1, the finer cells'), 60_000)
+    expect([runProgress(info, 60_000), info.part]).toEqual([null, 'check 1 of 1, the finer cells'])
+  })
+  it('a line of ofgpu-vof that comes late never takes a check back', () => {
+    const [clock, info] = [runClock(), run(null, { binary: 'ofgpu-ultrafast-verify', endTime: 2 })]
+    clock.ofCheck(info, line('progress: 657 steps, t = 1.2 of 2 s, the fast solver'), false, 0)
+    expect([runProgress(info, 0), info.part]).toEqual([null, 'the fast solver'])
+    // `accurate run: 53.1 %  t 1.0615` came 0.2 s before this one in a real run.
+    clock.take(info, 1.0615, 's', 1000)
+    clock.ofCheck(info, line('progress: 269 steps, t = 1.0575 of 2 s, the accurate solver'), false, 1200)
+    expect(runProgress(info, 1200)!.share).toBe(1.0615 / 2)
+    clock.take(info, 1.05, 's', 1300)
+    expect(runProgress(info, 1300)!.share).toBe(1.0615 / 2)
+  })
+  it('the parts are said in the words of the page', () => {
+    const say = (p: string) => (['ko', 'en'] as const).map((l) => runPartWords(p, l))
+    expect(say('run 4 of 12')).toEqual([null, null])
+    expect(say('check 1 of 2, the finer cells')).toEqual(['확인 2개 중 1번째, 더 잘게 나눈 칸', 'check 1 of 2, finer cells'])
+    expect(say('the accurate solver')).toEqual(['정확한 계산', 'the accurate run'])
+    expect(say('sweep 2 of 5')).toEqual(['sweep 2 of 5', 'sweep 2 of 5'])
+    expect(say('region die')).toEqual(['region die', 'region die'])
   })
 })
