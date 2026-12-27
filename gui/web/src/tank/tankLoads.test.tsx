@@ -82,10 +82,19 @@ describe('the results', () => {
   const result = (c: Partial<TankResult>): TankResult => ({
     kind: 'fast', dir: 'cases/a_ultrafast', nearBreaking: false, source: 'cases/a_ultrafast/tankHistory.csv', history: { columns: ['t'], rows: [[0], [2]], total: 2 } as TankResult['history'], reached: 2, endTime: 2, state: 'whole', runId: null, stale: false, said: [], broke: false, liquidMass: 400, viewer: null, boilOff: null, walls: null, loads: null, pressures: null, made: null, gentle: false, mixing: null, ...c,
   })
-  const show = (c: Partial<TankResult>, t = ko) => {
-    const data: TankResultsReply = { path: 'cases/a.jsonc', axes: [0, 1, 2], flat: false, liquid: 'water', shaped: false, plates: [], results: [result(c)], verify: null, still: null, ways: null }
+  const show = (c: Partial<TankResult>, t = ko, ownPeriod: TankResultsReply['ownPeriod'] = null) => {
+    const data: TankResultsReply = { path: 'cases/a.jsonc', axes: [0, 1, 2], flat: false, liquid: 'water', shaped: false, plates: [], ownPeriod, results: [result(c)], verify: null, still: null, ways: null }
     return renderToStaticMarkup(<TankResultsView data={data} other={null} t={t} onOpenFile={() => {}} onView={() => {}} />)
   }
+
+  it('GUI-20 C587: in a tank with plates the own period that hits and forces go by is said to have them in it, or not', () => {
+    for (const [t, counted, plain] of [[ko, /칸막이까지 셈한 값/, /칸막이를 빼고 셈한 값/], [en, /own period with the baffles/, /own period without the baffles/]] as const) {
+      expect(text(show({ loads: loads() }, t, 'counted'))).toMatch(counted)
+      expect(text(show({ loads: loads() }, t, 'plain'))).toMatch(plain)
+      expect(show({ loads: loads() }, t)).not.toContain('tank-load-period')
+      expect(show({}, t, 'plain')).not.toContain('tank-load-period')
+    }
+  })
 
   it('the largest force and moment with their times, and curves for the whole tank or a wall', () => {
     const html = show({ loads: loads() })

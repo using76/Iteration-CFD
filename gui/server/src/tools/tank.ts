@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import {
-  barOf, tankHitTime, tankSureTime, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankColumnPlaces, tankExtent, tankForceBalance, tankPeriods, tankPlaceHasHeight, tankPointOn, tankWallPlaces, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankBoilOffCaveat, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
+  barOf, tankHitTime, tankOwnPeriods, tankSureTime, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankColumnPlaces, tankExtent, tankForceBalance, tankPlaceHasHeight, tankPointOn, tankWallPlaces, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankBoilOffCaveat, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
   paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, withTankSea, WALL_U_START, withBoilingDefault, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankStill, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankHistory, type TankHitRule, type TankImpact, type TankWallPlace, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
   NEAR_BREAKING, tankBegunComment, tankBegunFrom, tankGentleWords, tankGentlyShaken, tankMixed, tankMixingBar, tankMixingWithheld, tankMixingWords, TANK_MIXING_WITHHELD, TANK_WAYS_NO_BOUNDS, withTankMixing, type TankWays, tankMade, tankNumerics, TANK_OLDER, type TankExampleId, TANK_EXAMPLE_IDS, TANK_EXAMPLE_IS, tankExample, TANK_MG, tankTakesMg, withTankPreconditioner, withTankPressure,
 } from '@cfd/shared'
@@ -275,8 +275,9 @@ export async function tankResults(input: string, ctx: ToolContext): Promise<Tool
   const rho = typeof stated === 'number' ? stated : null
   const endTime = typeof json?.run?.endTime === 'number' ? json.run.endTime : null
   const stem = r.path.rel.replace(/\.jsonc$/i, '')
-  const periods = read.ok ? tankPeriods(read.form) : { along: null, across: null }
-  const loads = { period: Math.max(periods.along ?? 0, periods.across ?? 0) || null, short: read.ok ? tankHitTime(read.form) : null, sure: read.ok ? null : tankSureTime(json), places: tankColumnPlaces(json, read.ok ? read.frame.axes : [0, 1, 2]) }
+  const counted = read.ok ? await tankOwn(read.form, fastProgram(ctx)) : null
+  const periods = read.ok ? tankOwnPeriods(read.form, counted) : null
+  const loads = { period: periods?.longest ?? null, short: read.ok ? tankHitTime(read.form, counted) : null, sure: read.ok ? null : tankSureTime(json), places: tankColumnPlaces(json, read.ok ? read.frame.axes : [0, 1, 2]) }
   const now = await presentNumerics(fastProgram(ctx))
   const own = async (kind: TankResultKind, dir: string) => result(kind, dir, ctx, { endTime, rho, caseTime, run: runOf(dir, ctx), now, ...loads })
   const results = (await Promise.all([own('fast', `${stem}_ultrafast`), own('accurate', await accurateOutput(ctx.workspaceRoot, r.path.rel))])).filter((x) => x !== null)
@@ -295,7 +296,7 @@ export async function tankResults(input: string, ctx: ToolContext): Promise<Tool
   }
   const twins = { rel: r.path.rel, json, form: read.ok ? read.form : null, fast: results.find((x) => x.kind === 'fast') ?? null }
   const [still, ways] = [await tankStill(twins, ctx), await tankWays(twins, ctx)]
-  return okResult({ path: r.path.rel, axes: read.ok ? read.frame.axes : [0, 1, 2], flat: read.ok && read.frame.flat, liquid, shaped: typeof json?.vof?.tank === 'object' && json.vof.tank !== null, plates: platesOf(json?.vof?.tank?.baffles), results, verify, still, ways } satisfies TankResultsReply)
+  return okResult({ path: r.path.rel, axes: read.ok ? read.frame.axes : [0, 1, 2], flat: read.ok && read.frame.flat, liquid, shaped: typeof json?.vof?.tank === 'object' && json.vof.tank !== null, plates: platesOf(json?.vof?.tank?.baffles), ownPeriod: read.ok && read.form.baffles.length && periods?.longest ? (periods.plain.length ? 'plain' : 'counted') : null, results, verify, still, ways } satisfies TankResultsReply)
 }
 
 // ---------------------------------------------------------------------------
@@ -688,6 +689,7 @@ export const tankResultsTool: ToolDef<typeof ReadSchema> = {
     const broke = [...d.results, ...(d.verify?.runs ?? [])].some((x) => x.broke)
     return okResult({
       path: d.path, runs: d.results.map((x) => digest(x, d.ways)),
+      ...(d.ownPeriod && d.results.some((x) => x.loads || x.pressures) ? { hitsAndForcesAreJudgedBy: d.ownPeriod === 'counted' ? "the liquid's own period with the plates, by ofgpu-ultrafast" : "the liquid's own period without the plates, which is shorter than the true one: say so" } : {}),
       ...(d.still ? { besideStandingStill: stillWords(d.still) } : {}),
       ...(d.ways ? { withAndWithoutWaveMixing: waysWords(d.ways) } : {}),
       verify: d.verify && { source: d.verify.source, verdict: d.verify.verdict, caseChangedSince: d.verify.stale, ...(d.verify.made.older ? { earlierProgram: EARLIER } : {}), ...(d.verify.mixingWithheld ? { evaporatedMassNotCompared: TANK_MIXING_WITHHELD } : {}), report: d.verify.markdown.slice(0, 12_000) },

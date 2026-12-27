@@ -41,6 +41,21 @@ describe('GUI-15: how large a run is', () => {
     // It is kept with the speed, where no path belongs.
     expect(await kind([arg('-rigidBody', 'cases/secretBody.json')])).toBe(`${await kind([])} -rigidBody`)
   })
+  it('GUI-20 C543: a run with cartesianMG on p is of another kind than the same with DIC, whose kind stays as it was kept', async () => {
+    const kind = async (binary: string, at: string) => (await plan(binary, at))!.kind
+    const text = await fsp.readFile(path.join(ws.root, 'cases/plume.jsonc'), 'utf8')
+    await fsp.writeFile(path.join(ws.root, 'cases/fast.jsonc'), text.replace('"preconditioner": "DIC"', '"preconditioner": "cartesianMG"'))
+    expect([await kind('ofgpu-lowmach', 'cases/plume.jsonc'), await kind('ofgpu-lowmach', 'cases/fast.jsonc')]).toEqual(['double steady kEpsilon', 'double steady kEpsilon p cartesianMG'])
+    // A frozen flow solves no pressure.
+    expect(await kind('ofgpu-k-epsilon', 'cases/fast.jsonc')).toBe(await kind('ofgpu-k-epsilon', 'cases/plume.jsonc'))
+    const dir = path.join(ws.root, 'cases/room')
+    for (const d of ['system', 'constant/polyMesh']) await fsp.mkdir(path.join(dir, d), { recursive: true })
+    const entry = (w: string) => fsp.writeFile(path.join(dir, 'system/fvSolution'), `solvers { ".*" { solver PBiCGStab; preconditioner diagonal; } p { solver PCG; preconditioner ${w}; } }`)
+    await entry('DIC')
+    const was = await kind('ofgpu-buoyant', 'cases/room')
+    await entry('cartesianMG')
+    expect(await kind('ofgpu-buoyant', 'cases/room')).toBe(`${was} p cartesianMG`)
+  })
   it('a data centre is solved once and once for each supply temperature', async () => {
     expect(await plan('ofgpu-datacentre', 'cases/coldAisle.dc.jsonc')).toMatchObject({ cells: 4320, steps: 3600, each: 600, steady: true, atMost: false })
   })

@@ -133,6 +133,8 @@ export interface TankResultsReply {
   /** The case states a tank of its own inside the block (vof.tank): ofgpu-ultrafast then writes the field `open`. */
   shaped: boolean
   plates: TankPlate[]
+  /** In a tank with plates: whether the own period that the hits and the balance of the forces go by has them in it; null without plates. */
+  ownPeriod: 'counted' | 'plain' | null
   results: TankResult[]
   verify: TankVerify | null
   /** The fast run beside the same tank standing still; null where that is no question: no motion, no evaporation, no fast run. */

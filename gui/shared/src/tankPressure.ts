@@ -2,6 +2,7 @@
 // No GPL-licensed source was consulted.
 // GUI-09: how ofgpu-vof solves the pressure of a tank. "cartesianMG" (SPEC-LIT 20.18) gives DIC's answer to the case's
 // tolerance in a fraction of the time, on a mesh that is a full box of cells.
+import { jsoncSolves, mgFaults } from './pressureSolve'
 import type { TankForm } from './tank'
 import type { TankGasFault } from './tankGas'
 
@@ -65,33 +66,12 @@ export function tankPressureOffer(f: TankForm): 'cartesianMG' | 'DIC' | null {
 }
 export const withTankPreconditioner = (f: TankForm, preconditioner: string): TankForm => (f.pressureSolver ? { ...f, pressureSolver: { ...f.pressureSolver, preconditioner } } : f)
 
-const ONLY = 'cartesianMG preconditions PCG on p_rgh of ofgpu-vof only (SPEC-LIT 20.18)'
-/** The parts of mesh that make something else of the block than a box of cells, with what the program says of it. */
-const NO_BOX: Array<[string, string]> = [
-  ['cyclic', 'it has a cyclic pair of patches, which cartesianMG does not take'],
-  ['wedge', 'a wedge has faces that are not normal to an axis'],
-  ['sector', 'a sector has faces that are not normal to an axis'],
-]
-
-/** Where a case names cartesianMG and ofgpu-vof refuses it, in its words; `unsure`: what the mesh of a file decides. */
-export function cartesianMgFaults(json: unknown): { faults: TankGasFault[]; unsure: TankGasFault[] } {
-  const out = { faults: [] as TankGasFault[], unsure: [] as TankGasFault[] }
-  const doc = obj(json)
-  const rules = rulesOf(json)
-  const [mesh, governs] = [obj(doc.mesh), (i: number, v: string) => rules.findIndex((r) => takes(r, v)) === i]
-  rules.forEach((r, i) => {
-    if (r.preconditioner !== TANK_MG) return
-    const at = `/numerics/solvers/${i}`
-    if (!isObj(doc.vof) || !governs(i, 'p_rgh') || ['U', 'T', 'k', 'epsilon', 'omega'].some((v) => governs(i, v))) out.faults.push({ pointer: `${at}/preconditioner`, message: ONLY })
-    else if (r.solver !== 'PCG') out.faults.push({ pointer: `${at}/solver`, message: 'preconditioner cartesianMG goes with solver PCG alone (SPEC-LIT 20.18); GAMG, DIC and DILU precondition the others' })
-    else {
-      const needs = 'cartesianMG needs a mesh that is a full box of cells with faces along the axes'
-      const instead = 'Use preconditioner GAMG or DIC on this mesh (SPEC-LIT 141.13)'
-      const part = NO_BOX.find(([k]) => (Array.isArray(mesh[k]) ? (mesh[k] as unknown[]).length > 0 : isObj(mesh[k])))
-      if (part) out.faults.push({ pointer: `${at}/preconditioner`, message: `${needs}: ${part[1]}. ${instead}` })
-      else if (mesh.kind === 'polymesh') out.unsure.push({ pointer: `${at}/preconditioner`, message: `${needs}; ofgpu-vof refuses it as it starts where the mesh of the file is none. ${instead}` })
-      else if (isObj(obj(doc.vof).tank)) out.unsure.push({ pointer: `${at}/preconditioner`, message: `${needs}, and vof.tank takes cells out of it. ofgpu-vof does not run this tank and ofgpu-ultrafast does not read the entry; DIC is the word that fits` })
-    }
-  })
+/** What ofgpu-vof refuses of cartesianMG in a case with a vof block, and the other programs in one without (pressureSolve.ts). */
+export function cartesianMgFaults(json: unknown, model: string | null = null): { faults: TankGasFault[]; unsure: TankGasFault[] } {
+  const out = mgFaults(jsoncSolves(json, model))
+  const i = isObj(obj(obj(json).vof).tank) && !out.faults.length ? rulesOf(json).findIndex((r) => takes(r, 'p_rgh')) : -1
+  if (rulesOf(json)[i]?.preconditioner === TANK_MG && obj(obj(json).mesh).kind !== 'polymesh') {
+    out.unsure.push({ pointer: `/numerics/solvers/${i}/preconditioner`, message: 'cartesianMG needs a mesh that is a full box of cells with faces along the axes, and vof.tank takes cells out of it. ofgpu-vof does not run this tank and ofgpu-ultrafast does not read the entry; DIC is the word that fits' })
+  }
   return out
 }

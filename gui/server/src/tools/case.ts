@@ -14,6 +14,7 @@ import { monitorChecks } from './monitorFacts.js'
 import { unifiedDiff } from './diff.js'
 import { resolveTool } from './paths.js'
 import { compressibleTemperatureChecks, polymeshFileChecks, polymeshPathOf, readCaseBoundary } from './polymeshCase.js'
+import { folderPressure, jsoncMgFaults, jsoncPressureWarning, withFastPressure } from './pressure.js'
 import { sweepOffer, sweepOfferFolder } from './radiationSweep.js'
 import { caseFluid, tankFluidAt, tankFluidProgram, tankFluidRanges } from './tankFluid.js'
 import { chosenShip, seaRefusal } from './tankSea.js'
@@ -593,7 +594,7 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
     }
   }
   // ofgpu-ultrafast does not read numerics.solvers: in a case that it alone runs, the entry is only odd.
-  const mg = cartesianMgFaults(info.json)
+  const mg = isObject(info.json) && isObject(info.json.vof) ? cartesianMgFaults(info.json, info.model) : await jsoncMgFaults(info.json, info.model, relPath, workspaceRoot)
   sem.errors.push(...(fastOnly.length ? [] : mg.faults))
   sem.warnings.push(...(fastOnly.length ? mg.faults : []), ...mg.unsure)
   const layer = layerChecks(info.json)
@@ -621,8 +622,21 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   const errors = [...parseErrors, ...schemaErrors, ...sem.errors]
   const format: CaseFormat = 'jsonc'
   const suggestedDrivers = runs.filter((d) => !monitor.not.includes(d))
+  if (!errors.length) warnings.push(...(await jsoncPressureWarning(text, info.model, relPath, workspaceRoot, suggestedDrivers)))
   const problems = [...toProblems(relPath, text, 'schema', 'error', [...parseErrors, ...schemaErrors]), ...toProblems(relPath, text, 'semantic', 'error', sem.errors), ...toProblems(relPath, text, 'semantic', 'warning', warnings)]
   return { ok: errors.length === 0, format, errors, warnings, suggestedDrivers, problems, model: info.model }
+}
+
+/** Whether a case is right as it is, and the programs that run it: of a .jsonc or a folder. */
+export async function judgeCase(rel: string, root: string): Promise<{ ok: boolean; drivers: string[]; model: string | null }> {
+  const abs = path.resolve(root, rel)
+  if (isJsonCase(rel)) {
+    const r = await validateCaseText(await fsp.readFile(abs, 'utf8'), rel, root)
+    return { ok: r.ok, drivers: r.suggestedDrivers, model: r.model }
+  }
+  const { suggestedDrivers, summary } = await readFoamDir(abs, rel)
+  const { errors } = await folderPressure(abs, suggestedDrivers, summary.model)
+  return { ok: !errors.length && summary.patches.length > 0 && summary.initialFields.length > 0, drivers: suggestedDrivers, model: summary.model }
 }
 
 export function broadcastProblems(ctx: ToolContext, relPath: string, problems: Problem[]): void {
@@ -771,7 +785,9 @@ export const caseValidate: ToolDef<typeof ValidateSchema> = {
       const errors: PointerError[] = []
       if (!foam.summary.patches.length) errors.push({ pointer: '/constant/polyMesh/boundary', message: 'no polyMesh boundary file: generate the mesh first (mesh_generate)' })
       if (!foam.summary.initialFields.length) errors.push({ pointer: '/0', message: 'no 0/ directory with initial fields' })
-      return okResult({ ok: errors.length === 0, format: 'foamDir', errors, warnings: await sweepOfferFolder(r.path.abs), suggestedDrivers: foam.suggestedDrivers, problems: [], model: foam.summary.model })
+      const pressure = await folderPressure(r.path.abs, foam.suggestedDrivers, foam.summary.model)
+      errors.push(...pressure.errors)
+      return okResult({ ok: errors.length === 0, format: 'foamDir', errors, warnings: [...(await sweepOfferFolder(r.path.abs)), ...pressure.warnings], suggestedDrivers: foam.suggestedDrivers, problems: [], model: foam.summary.model })
     }
     if (!isJsonCase(r.path.rel)) return fail('NOT_A_CASE', `${r.path.rel} is not a .jsonc case`)
     const text = await fsp.readFile(r.path.abs, 'utf8')
@@ -942,6 +958,11 @@ export const caseCreate: ToolDef<typeof CreateSchema> = {
     const before = await fsp.readFile(source.abs, 'utf8')
     const applied = applyCaseEdits(before, edits)
     if (applied.errors.length) return fail('EDIT_FAILED', applied.errors.join('; '))
+    // A new case on a box solves its pressure the fast way, unless its solvers are stated here.
+    if (!edits.some((e) => e.pointer === '/numerics' || e.pointer.startsWith('/numerics/solvers'))) {
+      const first = await validateCaseText(applied.text, target.path.rel, ctx.workspaceRoot)
+      if (first.ok) applied.text = await withFastPressure(applied.text, first.model, target.path.rel, ctx.workspaceRoot, first.suggestedDrivers)
+    }
     try {
       await fsp.mkdir(path.dirname(target.path.abs), { recursive: true })
       await fsp.writeFile(target.path.abs, applied.text, { encoding: 'utf8', flag: 'wx' })

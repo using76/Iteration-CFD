@@ -2,6 +2,7 @@
 // No GPL-licensed source was consulted.
 // The liquid's own periods in a tank with plates (GUI-17), as ofgpu-ultrafast works them out: asked once, on a case of the same
 // shape, level and plates outside the workspace, so nothing need be saved. A fraction of a second, and no GPU.
+import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -13,7 +14,10 @@ const MOST = 200
 
 export function tankOwn(form: TankForm, exe: string | null): Promise<TankOwn | null> {
   if (!exe || !form.baffles.length || form.level === null) return Promise.resolve(null)
-  const key = `${exe} ${tankOwnKey(form)}`
+  const built = fs.statSync(exe, { throwIfNoEntry: false })
+  if (!built) return Promise.resolve(null)
+  // A program built anew in the same place is another one, and may count otherwise (docs/17 C589).
+  const key = `${exe} ${built.size} ${built.mtimeMs} ${tankOwnKey(form)}`
   const had = answers.get(key)
   if (had) return had
   if (answers.size >= MOST) answers.clear()

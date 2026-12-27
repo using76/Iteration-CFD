@@ -31,7 +31,7 @@ const withBoilOff = (c: Partial<TankResult> = {}): TankResult => {
   const r = result(c)
   return { ...r, boilOff: tankBoilOff(r) }
 }
-const reply = (results: TankResult[], c: Partial<TankResultsReply> = {}): TankResultsReply => ({ path: 'cases/a.jsonc', axes: [0, 1, 2], flat: false, liquid: 'water', shaped: false, plates: [], results, verify: null, still: null, ways: null, ...c })
+const reply = (results: TankResult[], c: Partial<TankResultsReply> = {}): TankResultsReply => ({ path: 'cases/a.jsonc', axes: [0, 1, 2], flat: false, liquid: 'water', shaped: false, plates: [], ownPeriod: null, results, verify: null, still: null, ways: null, ...c })
 const show = (data: TankResultsReply, t = ko, other: TankResultsReply | null = null) => renderToStaticMarkup(<TankResultsView data={data} other={other} t={t} onOpenFile={() => {}} onView={() => {}} />)
 
 describe('the tank form', () => {
