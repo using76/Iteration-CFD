@@ -1,10 +1,12 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
-import { NO_MONITOR, type FieldInfo, type MonitorCaseReply, type MonitorResultsReply, type MonitorSpec } from '@cfd/shared'
+import { NO_MONITOR, type FieldInfo, type MonitorCaseReply, type MonitorResultsReply, type MonitorSpec, type RunInfo } from '@cfd/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { tx, type UiKey } from '../i18n/extra'
 import { fieldOptions } from '../viewer/ui/Toolbar'
+
+vi.mock('../ws/actions', () => ({ actions: {} }))
 
 const T = (l: 'ko' | 'en') => (k: UiKey, v?: Record<string, string | number>) => tx(l, k, v)
 const field = (name: string, components: 1 | 3) => ({ name, components }) as FieldInfo
@@ -53,5 +55,61 @@ describe('GUI-13 2 to 4: the page', () => {
     const html = renderToStaticMarkup(<MonitorResults r={r} t={T('ko')} locale="ko" onFrom={() => undefined} onView={() => undefined} />)
     for (const s of ['2.5 Hz', '3주기', '주기가 적어', '탱크와 함께 움직이는', '0.2', '난류 모델', 'forces.csv']) expect(html).toContain(s)
     expect(html).not.toContain('# ')
+  })
+})
+
+describe('GUI-15: the time before the run', () => {
+  it('is told in both languages, with what it leaves open', async () => {
+    const { RunExpectedLine } = await import('../components/common/RunProgress')
+    const { useUiStore } = await import('../state/uiStore')
+    const of = (locale: 'ko' | 'en') => {
+      useUiStore.getInitialState().locale = locale
+      return renderToStaticMarkup(<RunExpectedLine expected={{ quiet: 32, busy: 62, steps: 300, steady: true, atMost: true }} />)
+    }
+    const was = useUiStore.getInitialState().locale
+    expect(of('ko')).toMatch(/예상 시간.*최대 32~62초 \(반복 300번까지, 이 컴퓨터에서 전에 잰 값\).*바쁘거나/)
+    expect(of('en')).toMatch(/Expected time.*at most 32~62 s \(up to 300 iterations, measured on this computer\).*busier/)
+    useUiStore.getInitialState().locale = was
+    expect(renderToStaticMarkup(<RunExpectedLine expected={null} />)).toBe('')
+  })
+})
+
+describe('GUI-18: how a run is told', () => {
+  const run = { id: 'r_1', status: 'running', binary: 'ofgpu-datacentre', casePath: 'cases/a.jsonc', startedAt: new Date(0).toISOString(), endedAt: null, iter: 480, targetIter: 1200, fixedSteps: true, endTime: null, time: null, lastResidual: null, written: [], exitCode: null, error: null, part: 'sweep 2 of 5', pace: { at: 60_000, done: 480, unit: 'steps', quick: 10, slow: 10, gap: 2000 } } as unknown as RunInfo
+  it('a share over the whole is not told as that of the part', async () => {
+    const { progressText } = await import('../components/common/RunProgress')
+    expect(progressText(run, 60_000, T('en'), 'en')).toMatch(/^40 % \(sweep 2 of 5\) · about 72 s left/)
+  })
+  it('one that ended before its limit leaves no bar behind, and the radiation solve has its cure in the words of the screen', async () => {
+    const { RunProgressCard } = await import('../assistant/RunProgressCard')
+    const { useSessionStore } = await import('../state/sessionStore')
+    const { useUiStore } = await import('../state/uiStore')
+    const card = (over: Partial<RunInfo>, locale: 'ko' | 'en' = 'en') => {
+      useSessionStore.getInitialState().runs = { r_1: { ...run, ...over } as RunInfo }
+      useUiStore.getInitialState().locale = locale
+      return renderToStaticMarkup(<RunProgressCard runId="r_1" />)
+    }
+    const was = useUiStore.getInitialState().locale
+    expect(card({})).toContain('class="progress"')
+    const over = { endedAt: new Date(9000).toISOString(), pace: undefined }
+    for (const status of ['done', 'killed', 'diverged'] as const) expect(card({ ...over, status })).not.toContain('class="progress"')
+    const error = 'diverged at outer iteration 3: fvDOM: G is not a finite number in 1684 of 1684 cells after sweep 3, 7 of its 24'
+    expect(card({ ...over, status: 'diverged', error })).toMatch(/in 1,684 of 1,684 cells.*&quot;solver&quot;: &quot;sweep&quot;/)
+    expect(card({ ...over, status: 'diverged', error }, 'ko')).toMatch(/열복사 계산이 발산했습니다/)
+    expect(card({ ...over, status: 'failed', error: 'boom' })).toContain('boom')
+    useUiStore.getInitialState().locale = was
+    useSessionStore.getInitialState().runs = {}
+  })
+})
+
+describe('GUI-16: a run in parts', () => {
+  it('names the part whose share and time left it gives', async () => {
+    const { progressText, RunTook } = await import('../components/common/RunProgress')
+    const run = { status: 'running', binary: 'ofgpu-cht', startedAt: new Date(0).toISOString(), endedAt: null, iter: 37, targetIter: 200, endTime: null, time: null, part: 'region die', pace: { at: 60_000, done: 37, unit: 'steps', quick: 1, slow: 1, gap: 2000, part: 'region die' } } as unknown as RunInfo
+    expect(progressText(run, 60_000, T('ko'), 'ko')).toMatch(/^region die: 18 % · 이 부분은 최대 2.7분 남음.* · 60초 지남$/)
+    expect(progressText(run, 60_000, T('en'), 'en')).toMatch(/^region die: 18 % · at most .* left of this part/)
+    expect(progressText({ ...run, pace: { ...run.pace!, done: 200 } }, 60_000, T('en'), 'en')).toMatch(/^region die: 100 % · this part is done/)
+    // Its number of iterations is that of one part.
+    expect(renderToStaticMarkup(<RunTook run={{ ...run, status: 'done', endedAt: new Date(9000).toISOString() }} />)).not.toContain('37')
   })
 })

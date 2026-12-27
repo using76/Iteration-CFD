@@ -180,6 +180,13 @@ pub fn wetted_wall(case: &Case, r: &Row) -> Option<f64> {
     Some(r.v[44] * h.iter().product::<f64>() / hmin)
 }
 
+/// Very last with `mixing` "waves" (THEORY.md 9.10): the diffusivity of the liquid's
+/// layer in the step over the molecular one, 1 where waves add nothing.
+pub const MIXING_HEADER: &str = ",layerMixing";
+pub fn layer_mixing(case: &Case, r: &Row) -> Option<f64> {
+    case.heat.as_ref().filter(|q| q.mixing).map(|_| r.v[65])
+}
+
 /// `program.json` beside the history: which program solved which case. No time of day
 /// and no folder, so that the same run writes the same bytes.
 pub fn write_program(dir: &Path, case: &Case, file: &str) -> Result<()> {
@@ -197,7 +204,8 @@ impl History {
         let mut w = std::io::BufWriter::new(f);
         let on = |yes: bool, h: &'static str| if yes { h } else { "" };
         let (heat, gas, tank) = (on(case.heat.is_some(), HEAT_HEADER), on(case.gas.is_some(), GAS_HEADER), on(case.tank.is_some(), TANK_HEADER));
-        writeln!(w, "{HEADER}{heat}{gas}{tank}{}", skin_header(case)).map_err(|e| Error(e.to_string()))?;
+        let mixing = on(case.heat.as_ref().is_some_and(|q| q.mixing), MIXING_HEADER);
+        writeln!(w, "{HEADER}{heat}{gas}{tank}{}{mixing}", skin_header(case)).map_err(|e| Error(e.to_string()))?;
         Ok(Self(w))
     }
     /// `liquid0` is the volume the run started with, m3.
@@ -228,6 +236,9 @@ impl History {
             if let Some(b) = boiled(case, r) {
                 line.push_str(&format!(",{b:e}"));
             }
+        }
+        if let Some(m) = layer_mixing(case, r) {
+            line.push_str(&format!(",{m:e}"));
         }
         line.push('\n');
         self.0.write_all(line.as_bytes()).map_err(|e| Error(e.to_string()))

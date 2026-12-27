@@ -134,6 +134,11 @@ impl FoamDict {
         }
     }
 
+    /// [`FoamDict::scalar`] as the case writes it, not rounded to the build's.
+    pub fn number(&self, k: &str, d: f64) -> f64 {
+        self.entries.get(k).and_then(|raw| last_number(raw)).unwrap_or(d)
+    }
+
     /// Same rule as [`FoamDict::scalar`], then rounded. Reading through f64 is
     /// deliberate: `nCorrectors 2` and `nCorrectors 2.0` both occur in the
     /// wild, and OpenFOAM accepts both.

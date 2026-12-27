@@ -3,7 +3,7 @@
 // GUI-05: a tank closed at a pressure of its own, its vent, buoyancy, and the boil-off with its words.
 import { describe, expect, it } from 'vitest'
 import { newTankCase, newTankForm, readTankForm, tankAccurateBar, tankEdits, tankNamedBar, tankNotes, tankRunWords, tankStatesName, tankSummary, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, type TankEdit, type TankForm } from './tank'
-import { tankBoilOff, tankGasFaults } from './tankGas'
+import { TANK_GENTLE_PRESSURE, tankBoilOff, tankGasFaults, tankGentlyShaken } from './tankGas'
 import type { TankSaturated } from './tankFluid'
 
 const N2: TankSaturated = { TSat: 77.354995, latentHeat: 199176.051, liquid: { cp: 2041.49296, kappa: 0.144772669, mu: 0.000160661427, rho: 806.084424 }, molarMass: 0.02801348, name: 'nitrogen', pressure: 101325, sigma: 0.00891636531, vapour: { cp: 1123.92614, kappa: 0.00718755094, mu: 5.44401239e-6, rho: 4.61213717 } }
@@ -116,6 +116,24 @@ describe('what the form says of it', () => {
     expect(note.en).toMatch(/Only the fast program.*not a second opinion/)
     expect(tankNotes({ ...f, buoyancy: true }).map((n) => n.code)).toEqual(expect.arrayContaining(['buoyancy', 'buoyancyWall']))
     expect(tankSummary({ ...c, closed: { pressure: null, vent: 150000 } })).toMatchObject({ gasPressure: { closed: true, start_bar: 1.01325, vent_bar: 1.5 }, onlyFastSolver: 'closed' })
+  })
+})
+
+describe('GUI-15: the pressure of a shut tank shaken gently', () => {
+  const at = (columns: string[], ...rows: number[][]) => tankGentlyShaken({ columns, rows, total: rows.length })
+  const SHUT = ['t', 'ty', 'breakingLoss', 'p0']
+  it('is for a shut tank that moved and was whole for most of its time', () => {
+    expect(at(SHUT, [0, 0, 0, 1e5], [1, 0.1, 0, 1e5], [10, 0, 0, 9e4])).toBe(true)
+    // Broken for 4 s of 10, then for 6; the row says it of the time since the row before.
+    expect(at(SHUT, [0, 0, 0, 1e5], [6, 0.1, 0, 1e5], [10, 0, 2, 9e4])).toBe(true)
+    expect(at(SHUT, [0, 0, 0, 1e5], [4, 0.1, 0, 1e5], [10, 0, 2, 9e4])).toBe(false)
+    // Standing still, its pressure held, or no longer than its start.
+    expect(at(SHUT, [0, 0, 0, 1e5], [10, 0, 0, 1.1e5])).toBe(false)
+    expect(at(['t', 'ty', 'breakingLoss'], [0, 0, 0], [10, 0.1, 0])).toBe(false)
+    expect(at(SHUT, [0, 0.1, 0, 1e5])).toBe(false)
+  })
+  it('is said with the two numbers of the test and what happens when shaken hard', () => {
+    for (const words of Object.values(TANK_GENTLE_PRESSURE)) for (const w of ['869', '8 %', '29 %', '15']) expect(words).toContain(w)
   })
 })
 

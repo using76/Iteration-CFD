@@ -171,11 +171,13 @@ use ofgpu::pressure::{
 };
 use ofgpu::scalar_transport::{weighted_stats, ScalarTransport, ScalarTransportCoeffs};
 use ofgpu::simple::{nan_propagating_max, PinnedBoundary, Simple, SimpleControls};
+use ofgpu::progress::At;
 use ofgpu::{Error, Gpu, GpuMesh, Graph, HostMesh, Label, Result, Scalar, Vec3};
 
 #[path = "common/mod.rs"]
 mod common;
 
+use common::progress::Progress;
 use common::{
     atoi, build_writers, device_banner, find_restart_field, from_restart_scalars,
     from_restart_vectors, g, mean, next_arg, parse_output_formats, restart_scalar, restart_shell,
@@ -1274,7 +1276,7 @@ fn write_restart_checkpoint(
     gpu: &Gpu,
     case_dir: &Path,
     mesh_hash: u64,
-    t: Scalar,
+    t: f64,
     s: &Simple<'_>,
     turb: &dyn CoupledTurbulence,
     heat: &ScalarTransport<'_>,
@@ -1314,7 +1316,7 @@ fn write_restart_checkpoint(
     println!(
         "    restart checkpoint written to {} (t = {}, p0 = {})",
         path.display(),
-        g(f64::from(t)),
+        g(t),
         sci(f64::from(p0), 3)
     );
     Ok(())
@@ -1783,6 +1785,7 @@ fn run_loop(
 
     gpu.sync()?;
     let t_loop = Instant::now();
+    let mut progress = Progress::start();
 
     for step in 1..=sched.n_steps {
         done = step;
@@ -1868,6 +1871,8 @@ fn run_loop(
 
         let t = sched.t0 + step as f64 * sched.dt;
         let last = step == sched.n_steps;
+        let (k, n) = (step as u64, sched.n_steps as u64);
+        progress.at(if sched.transient { At::steps(k, Some(n), t, sched.t0 + n as f64 * sched.dt) } else { At::iterations(k, n) });
         if let Some((m, mesh, b)) = monitor.as_mut() {
             m.step(gpu, mesh, t, sched.dt, &monitor_view(s, turb, heat, b, hm))?;
         }
@@ -1960,7 +1965,7 @@ fn run_loop(
                     gpu,
                     writer.case_dir,
                     sched.mesh_hash,
-                    t as Scalar,
+                    t,
                     s,
                     &*turb,
                     heat,
@@ -1984,6 +1989,7 @@ fn run_loop(
             break;
         }
     }
+    progress.end();
 
     if let Some((m, ..)) = monitor.as_mut() {
         m.flush()?;

@@ -3,6 +3,7 @@
 // The gas of a tank (GUI-05): a tank closed at a pressure of its own with a vent, warm liquid and gas that rise, and
 // the boil-off a day with the words that must stand beside it. The refusals are ofgpu-ultrafast's (`read_gas`,
 // ultrafast-mode/src/case.rs); it alone reads these keys.
+import type { TankHistory } from './tank'
 import type { TankWords } from './tankFluid'
 import { isNum, isObj, kindWords as kind, obj, UNKNOWN_KEY as UNKNOWN, type Json } from './tankJson'
 
@@ -83,6 +84,36 @@ export function tankGasFaults(json: unknown, fluid: { name: string; pressure: nu
   if (set !== null && start !== null && set < start) add('/vof/gasSpace/vent/setPressure', `${set} Pa; the tank starts above it, at ${start} Pa`)
   else if (set !== null && end && set > end.pa) add('/vof/gasSpace/vent/setPressure', `${set} Pa; the tables of the gas end at ${end.pa.toFixed(0)} Pa, ${end.why}`)
   return out
+}
+
+// ---------------------------------------------------------------------------
+// The pressure of a shut tank that is shaken
+// ---------------------------------------------------------------------------
+
+/** What two kinds of NASA's tests of a hydrogen tank say of the pressure (ultrafast-mode/THEORY.md 9.9; docs/17 C455). This is the one place of it. Of a run without vof.phaseChange.mixing, or by a program too old to know it. */
+export const TANK_GENTLE_PRESSURE: TankWords = {
+  ko: '밀폐 탱크를 살살 흔들어 수면이 부서지지 않을 때는 압력이 실제보다 적게 떨어지게 계산되므로 예측으로 쓰지 마세요. NASA의 액체수소 시험(869번)에서 올린 압력의 29 %가 도로 빠졌는데 이 프로그램은 8 %만 빠졌고, 세게 흔든 시험에서는 거꾸로 대부분 8~15 %포인트 더 빠졌습니다. 부서지지 않는 파도가 섞는 몫(열과 증발의 "파도가 수면 아래를 섞음")을 켜고 계산하면 이보다 가까워지지만, 그래도 실제보다 훨씬 적게 떨어질 수 있습니다.',
+  en: 'In a shut tank that is shaken too gently to break its surface the computed pressure falls too little, so do not use it as a prediction: in NASA test 869 with liquid hydrogen 29 % of the pressure put in was lost again and this program lost 8 %, while in the tests shaken hard it mostly lost 8 to 15 points too much. It comes nearer when what waves that do not break mix into the layer is counted ("Waves mix the warm layer" under heat and evaporation), but may still fall far too little.',
+}
+/** The same with vof.phaseChange.mixing "waves" (ultrafast-mode/THEORY.md, UF-14; docs/17 A319, A321). */
+export const TANK_GENTLE_PRESSURE_MIXED: TankWords = {
+  ko: '밀폐 탱크를 살살 흔들었습니다. 부서지지 않는 파도가 섞는 몫을 넣었으므로 뺀 계산보다는 압력이 실제에 가깝지만, 아직 예측으로 쓰지는 마세요. NASA의 액체수소 시험 셋(877, 869, 886번)에서 올린 압력의 69, 23, 11 %가 도로 빠지는 것으로 계산되었는데 실제로는 65, 29, 21 %가 빠졌습니다. 가운데 시험(869번)은 이 식을 만들 때 쓴 자료이기도 합니다. 식을 만들 때 쓰지 않은 실험(물과 수증기)에서는 훨씬 모자랐습니다. 압력이 10.1 % 떨어졌는데 계산은 이 몫을 빼면 1.4~2.9 %, 넣으면 2.1~4.3 %였습니다. 두 값은 한계가 아니며, 압력은 둘보다 더 떨어질 수 있습니다.',
+  en: 'This shut tank is shaken gently. With what waves that do not break mix into the layer the pressure is nearer to the truth than without, but do not use it as a prediction yet: in three NASA tests with liquid hydrogen (877, 869 and 886) it computes that 69, 23 and 11 % of the pressure put in was lost again, where 65, 29 and 21 % were measured. The middle one, 869, is also among the data the law was made from. In an experiment that it was not made from (water and its steam) it fell far short: the pressure fell by 10.1 %, and the runs gave 1.4 to 2.9 % without this and 2.1 to 4.3 % with it. The two are no bounds: the pressure can fall by more than both.',
+}
+/** `mixed`: the run had that law (its table then has the column `layerMixing`). */
+export const tankGentleWords = (mixed: boolean): TankWords => (mixed ? TANK_GENTLE_PRESSURE_MIXED : TANK_GENTLE_PRESSURE)
+/** Below this share of the time with a broken surface the words above stand beside the pressure. */
+export const TANK_MOSTLY_BROKEN = 0.5
+
+/** Whether a run is of such a tank: shut, moved, and its surface whole for most of the time. */
+export function tankGentlyShaken(h: TankHistory): boolean {
+  const at = (name: string) => h.columns.indexOf(name)
+  const [t, loss] = [at('t'), at('breakingLoss')]
+  const end = h.rows.at(-1)?.[t] ?? 0
+  const moves = ['tx', 'ty', 'tz', 'rx', 'ry', 'rz'].map(at).filter((i) => i >= 0)
+  if (at('p0') < 0 || !(end > 0) || !h.rows.some((r) => moves.some((i) => r[i]))) return false
+  const broken = h.rows.reduce((s, r, i) => s + (i > 0 && (r[loss] ?? 0) > 0 ? (r[t] ?? 0) - (h.rows[i - 1][t] ?? 0) : 0), 0)
+  return broken < TANK_MOSTLY_BROKEN * end
 }
 
 // ---------------------------------------------------------------------------

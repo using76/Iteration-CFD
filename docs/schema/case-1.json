@@ -3371,6 +3371,14 @@
           ],
           "format": "double"
         },
+        "directionsPerStep": {
+          "description": "fvDOM with `solver` `sweep`, transient runs only: a radiation solve\nsweeps this many of the directions and the others keep their value;\nthe first of a run, and the last, sweep all (§136.10).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
         "every": {
           "description": "Solve when the outer-iteration count `i mod every = 0`; 1 by default.",
           "type": [
@@ -3439,6 +3447,13 @@
             "null"
           ],
           "format": "double"
+        },
+        "solver": {
+          "description": "fvDOM only: `krylov` (default) iterates on every direction; `sweep`\nsolves the same rows in the order in which each direction's ray meets\nthe cells, without iterating (§136.10). The case's linear solver rule\nfor `Ii` is not read under it.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "viewFactorQuadrature": {
           "description": "s2s only (SPEC-LIT §51.1): a forced Gauss-Legendre order; 0 selects\n§49.2's own table.",

@@ -32,7 +32,7 @@ import { shellExec } from './shell.js'
 import { specLookup } from './spec.js'
 import { suggestFollowups } from './suggest.js'
 import { monitorReadTool, monitorSetTool } from './monitor.js'
-import { tankFluidTool, tankRead, tankResultsTool, tankSet, tankStillTool } from './tank.js'
+import { tankFluidTool, tankRead, tankResultsTool, tankMixingTool, tankSet, tankStillTool } from './tank.js'
 import { plotResiduals, viewerCommand } from './viewer.js'
 
 export type { ToolContext, ToolDef, ToolResult } from './context.js'
@@ -95,6 +95,7 @@ export const TOOLS: ToolDef[] = [
   tankSet,
   tankResultsTool,
   tankStillTool,
+  tankMixingTool,
   tankFluidTool,
   monitorSetTool,
   monitorReadTool,

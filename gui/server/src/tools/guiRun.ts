@@ -144,10 +144,8 @@ export async function guiRunPreview(cmd: UiCommand, ctx: ToolContext): Promise<s
   if (d === 'run_start') {
     const r = resolveStartInput(ctx)
     if ('refusal' in r) return null
-    // The exact line approvalPreview draws for run_start.
-    return [r.input.binary, r.input.casePath ?? '', ...r.input.args.map((a) => (a.value === true || a.value === null ? a.flag : `${a.flag} ${String(a.value)}`)), r.input.precision === 'single' ? '(precision single)' : '']
-      .filter(Boolean)
-      .join(' ')
+    // The very card of run_start.
+    return runStart.preview!(r.input, ctx)
   }
   if (d === 'run_stop') {
     const id = (cmd as { runId?: string | null }).runId ?? ctx.hub.getUiState(ctx.sessionId)?.runId ?? null

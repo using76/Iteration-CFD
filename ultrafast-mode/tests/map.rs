@@ -153,11 +153,15 @@ fn m1_a_map_is_its_runs_byte_for_byte() {
             }
         }
     }
+    // the command stands in the report as it was typed, without the folder
+    let command = format!("`command`: `ofgpu-ultrafast map {} -histories -lang en -over fill={} -over roll.period=1:1.6:0.2 -over roll.amplitude={}`",
+        whole().0.display(), FILL.map(|v| v.to_string()).join(","), AMPLITUDE.map(|v| v.to_string()).join(","));
+    let md = std::fs::read_to_string(out.join("map.md")).unwrap();
+    assert!(md.lines().any(|l| l == command), "{command}\n{md}");
     // near to breaking is a note, not distrust, and the report says so
     let is = |r: &Vec<String>, trust: &str, codes: &str| r[map.at("trust")] == trust && r[map.at("warnings")] == codes;
     let (good, near) = (map.rows.iter().filter(|r| r[map.at("trust")] == "yes").count(), map.rows.iter().filter(|r| is(r, "yes", "nearBreaking")).count());
     assert!(near > 0 && !map.rows.iter().any(|r| is(r, "no", "nearBreaking")));
-    let md = std::fs::read_to_string(out.join("map.md")).unwrap();
     assert!(md.contains(&format!("The figures of {good} can be trusted ({near} of them near to breaking); 0 failed.")), "{md}");
     assert!(md.contains("| yes (near to breaking) |") && !md.contains("no (near to breaking)"), "{md}");
     println!("[M1] 24 rows of a map against 24 runs by hand: the same bytes; {broke} of them broke, {held} were near to it");
@@ -245,6 +249,29 @@ fn m4_a_still_tank_is_solved_once() {
     // all of it is done: nothing is solved again
     let o = run(&args);
     assert!(said(&o).contains("12 of them are done already") && std::fs::read(out.join("map.csv")).unwrap() == table, "{}", said(&o));
+}
+
+#[test]
+fn waves_that_mix_are_in_the_map() {
+    let dir = place("mixes");
+    let case = dir.join("voyage.jsonc");
+    for (name, change) in [("on", "\"mixing\": \"waves\", "), ("off", "")] {
+        std::fs::write(&case, tank("", 0.4, [1.4, 2.0]).replace("\"model\"", &format!("{change}\"model\""))).unwrap();
+        let out = dir.join(name);
+        let o = run(&["map", case.to_str().unwrap(), "-out", out.to_str().unwrap(), "-over", "roll.amplitude=0,1", "-endTime", "3", "-histories", "-lang", "en"]);
+        assert!(o.status.success(), "{}", said(&o));
+        let (map, md) = (Csv::read(&out.join("map.csv")), std::fs::read_to_string(out.join("map.md")).unwrap());
+        assert_eq!(md.contains("diffusivity of the layer that waves mix") && md.contains("not tested in a ship's"), name == "on", "{md}");
+        if name == "off" {
+            assert!(map.rows.iter().all(|r| r[map.at("layerMixing")].is_empty()));
+            continue;
+        }
+        let h = Csv::read(&out.join("runs/roll.amplitude=1/tankHistory.csv"));
+        let (t, m) = (h.column("t"), h.column("layerMixing"));
+        let mean = (1..t.len()).map(|i| m[i] * (t[i] - t[i - 1])).sum::<f64>() / 3.0;
+        let mixing = map.column("layerMixing");
+        assert!((mixing[0] - 1.0).abs() < 1e-9 && mean > 1.1 && (mixing[1] / mean - 1.0).abs() < 1e-9, "{mixing:?} {mean}");
+    }
 }
 
 #[test]

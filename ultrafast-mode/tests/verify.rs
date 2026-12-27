@@ -430,6 +430,30 @@ fn the_mass_is_judged_only_against_a_run_that_can_tell() {
     // One that broke by the law all the same is another model.
     let r = verify_by(newer, &none, "4", &place("breaks_there"), &good, "", &en);
     assert!(mass(&r) == "otherModel" && r.md.contains("in the fast solver it is off"), "{}", r.md);
+
+    // Waves that mix the layer here and not there: named, and the mass is not judged
+    // once they do. The other solver is not told of the key.
+    let out = place("mixes");
+    let case = out.join("mixes.jsonc");
+    let text = calm.replace("\"TSat\"", "\"mixing\": \"waves\", \"TSat\"");
+    std::fs::write(&case, &text).unwrap();
+    let good = plain(&case, "2", "2", &out.join("good"));
+    let theirs = without(&good, &["layerMixing"]);
+    let waves = sampled(&out.join("good/tankHistory.csv"), "layerMixing", &[2.0]).unwrap()[0];
+    assert!(waves > 1.5, "{waves}");
+    for (with, more) in [(stand_in(), &OURS[..]), (newer, &[])] {
+        let to = place("mixes_law");
+        let r = verify_by(with, &case, "2", &to, &without(&theirs, more), "", &en);
+        assert!(r.whole && mass(&r) == "otherModel" && of(&r, "centroidPath") == "agrees", "{}", r.md);
+        assert!(r.md.contains("(`mixing`), and the accurate solver has none") && !r.md.contains("in neither"), "{}", r.md);
+        let sent: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(to.join("accurate/case.jsonc")).unwrap()).unwrap();
+        assert!(sent["vof"]["phaseChange"]["mixing"].is_null() && sent["vof"]["phaseChange"]["TSat"] == 77.355);
+    }
+    // A sway under which no wave mixes: one law in both, and judged.
+    std::fs::write(&case, text.replace("\"amplitude\": 2,", "\"amplitude\": 0.02,").replace("\"TSat\"", "\"layer\": \"age\", \"TSat\"")).unwrap();
+    let theirs = without(&plain(&case, "2", "2", &out.join("still")), &["layerMixing"]);
+    let r = verify(&case, "2", &place("mixes_not"), &without(&theirs, &OURS), "", &en);
+    assert!(mass(&r) == "agrees" && !r.md.contains("the models differ"), "{}", r.md);
 }
 
 #[test]

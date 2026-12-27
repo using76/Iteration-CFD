@@ -272,7 +272,7 @@ pub(crate) fn parse_case(bytes: &[u8]) -> Result<Value> {
 /// The case as `ofgpu-vof` is to read it: the same bytes, unless its mesh is
 /// another, it names a fluid, whose numbers are written out for a program that
 /// does not know the name, it asks for the loads on the tank, which that program
-/// does not give, it names a motion table beside itself or states a sea, which
+/// does not give, or waves that mix the layer, which it does not know, it names a motion table beside itself or states a sea, which
 /// becomes the table this solver made of it, in the file that `sea` names, it has the
 /// layer's law, or a wall states no `T` where heat is solved: `ofgpu-vof` would hold it at its
 /// starting temperature, and is told the insulated wall that this solver takes
@@ -326,6 +326,7 @@ fn copy_for(cli: &Cli, sea: Option<(&Sea, &Path)>, renewal: Option<bool>, bytes:
             return fail(format!("vof.phaseChange.strain: {}; ofgpu-ultrafast has no such law, and the two would solve different problems; state \"none\"", p["strain"]));
         }
         let before = p.clone();
+        p.remove("mixing"); // a law of this solver alone
         if renewal.is_none() || p.get("layer").is_none_or(|l| l != "age") {
             p.remove("renewal");
             p.remove("strain");

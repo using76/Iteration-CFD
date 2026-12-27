@@ -200,6 +200,7 @@ impl Report {
             _ if !self.whole() => Verdict::Withheld,
             d if d.still => Verdict::TooSmall,
             // The mean rate is the mass at the end over the time: one verdict.
+            d if matches!(d.what, What::Mass | What::Rate) && self.mixed().is_some() => Verdict::OtherModel,
             d if matches!(d.what, What::Mass | What::Rate) && self.broke().is_some() => match self.broke() {
                 Some(b) if !b.alike => Verdict::OtherModel,
                 _ if at_end(d) <= BROKEN => Verdict::Near,
@@ -222,6 +223,13 @@ impl Report {
     /// writes the loss by breaking with it alone.
     fn renewal_law(&self) -> bool {
         self.fine || self.other.table.as_ref().is_some_and(|t| t.has("breakingLoss").is_some())
+    }
+
+    /// What waves did to the fast run's layer where the second run has no law
+    /// for it (`Table::mixed`): `ofgpu-vof` has none.
+    fn mixed(&self) -> Option<[f64; 3]> {
+        let c = self.compared.as_ref().filter(|_| !self.fine)?;
+        self.fast.table.as_ref()?.mixed(c.t)
     }
 
     /// Whether a surface broke in a run whose heat then came by `renewal`.
@@ -261,7 +269,10 @@ impl Report {
             ["벽 마찰은 셀이 분해하는 만큼만 있습니다. 벽 경계층은 대개 셀보다 얇습니다.", "Wall friction as far as the cells resolve it; the layer at a wall is mostly thinner than a cell."],
         ];
         let renewal = self.case.heat.as_ref().is_some_and(|q| q.renewal);
-        v.push(if renewal && !self.renewal_law() {
+        let mixing = self.case.heat.as_ref().is_some_and(|q| q.mixing);
+        v.push(if mixing {
+            ["난류 모형이 없습니다. 셀보다 작은 소용돌이는 흐름에 없고, 열에는 문헌의 두 식으로만 들어갑니다(`renewal`, `mixing`).", "No turbulence model: eddies below the cell are not in the flow, and in the heat by two laws of the literature alone (`renewal`, `mixing`)."]
+        } else if renewal && !self.renewal_law() {
             ["난류 모형이 없습니다. 셀보다 작은 소용돌이는 흐름에 없고, 열에는 수면이 부서질 때만, 빠른 솔버에만 있습니다(`renewal`).", "No turbulence model: eddies below the cell are not in the flow, and in the heat only where the surface breaks and in the fast solver alone (`renewal`)."]
         } else if renewal {
             ["난류 모형이 없습니다. 셀보다 작은 소용돌이는 흐름에 없고, 열에는 수면이 부서질 때만 문헌의 식으로 들어갑니다(`renewal`).", "No turbulence model: eddies below the cell are not in the flow, and in the heat only where the surface breaks, by a law of the literature (`renewal`)."]
@@ -280,8 +291,12 @@ impl Report {
                     ["포화 온도가 하나로 일정하고, 표면은 언제나 그 온도입니다.", "One constant saturation temperature, and the surface is at it always."],
                 ]
             });
+            if !mixing {
+                v.push(["부서지지 않는 파도 밑의 약한 난류가 증발에 더하는 몫은 없습니다. 오래 이어지는 잔잔한 흔들림에서는 둘 다 적을 수 있습니다.", "What the weak turbulence under waves that do not break adds to the evaporation is in neither: over long gentle motion both may give too little."]);
+            } else if self.fine {
+                v.push(["부서지지 않는 파도가 표면 온도층을 섞는 몫(`mixing`)은 작은 탱크의 측정 아홉 개에서 나온 식 하나입니다.", "What waves that do not break mix into the surface's layer (`mixing`) is one law, from nine measurements in small tanks."]);
+            }
             v.extend([
-                ["부서지지 않는 파도 밑의 약한 난류가 증발에 더하는 몫은 없습니다. 오래 이어지는 잔잔한 흔들림에서는 둘 다 적을 수 있습니다.", "What the weak turbulence under waves that do not break adds to the evaporation is in neither: over long gentle motion both may give too little."],
                 if self.case.gas.is_some() {
                     ["액체의 밀도와 두 상의 점도, 비열, 열전도율이 일정합니다.", "Constant density of the liquid, and constant viscosity, heat capacity and conductivity of both phases."]
                 } else {
@@ -327,6 +342,9 @@ impl Report {
             v.push(["증발한 기체의 부피는 정확한 솔버의 흐름에만 들어갑니다.", "The volume of the vapour is in the accurate solver's flow alone."]);
             if self.case.heat.as_ref().is_some_and(|q| q.renewal) && !self.renewal_law() {
                 v.push(["수면이 부서질 때 새 액체로 바뀌는 몫(`renewal`)은 빠른 솔버에만 있습니다. 부서진 뒤의 증발량 차이는 모형의 차이입니다.", "What a breaking surface renews (`renewal`) is in the fast solver alone: once it breaks, a difference in evaporated mass is one of models."]);
+            }
+            if self.case.heat.as_ref().is_some_and(|q| q.mixing) {
+                v.push(["부서지지 않는 파도가 표면 온도층을 섞는 몫(`mixing`)은 빠른 솔버에만 있습니다. 그런 파도가 있으면 증발량 차이는 모형의 차이입니다.", "What waves that do not break mix into the surface's layer (`mixing`) is in the fast solver alone: where there are such waves, a difference in evaporated mass is one of models."]);
             }
             if !self.layer_law() {
                 v.push(["표면 온도층을 빠른 솔버는 정확한 해의 법칙으로, 정확한 솔버는 셀로 풉니다.", "The surface's thermal layer: by a law from the exact solution in the fast solver, by the cells in the accurate one."]);
@@ -462,7 +480,14 @@ impl Report {
                 format!("Not compared, columns that only one of the histories has: {names}."),
             ]));
         }
-        if let Some(Broke { from, alike: true }) = self.broke() {
+        if let Some([from, mean, most]) = self.mixed() {
+            let (from, mean, most) = (figure(from), figure(mean), figure(most));
+            out.push(l.of([
+                format!("**증발량은 판정하지 않습니다. 두 솔버의 모형이 다릅니다.** {one}에는 부서지지 않는 파도가 표면 온도층을 섞는 식(`mixing`)이 켜져 있고 {two}에는 그런 식이 없습니다. {from} s부터 층의 열 확산이 시간 평균 {mean}배, 최대 {most}배였습니다. 움직임은 비교할 수 있습니다. 증발량까지 대조하려면 `\"mixing\": \"none\"`으로 두고 다시 돌리십시오."),
+                format!("**The evaporated mass is not judged: the models differ.** The {one} has a law for what waves that do not break mix into the surface's layer (`mixing`), and the {two} has none. From {from} s on the layer's diffusivity was raised, {mean} times the molecular one in the mean of time and {most} times at most. The motion is compared. To compare the mass as well, run it again with `\"mixing\": \"none\"`."),
+            ]));
+        }
+        if let Some(Broke { from, alike: true }) = self.broke().filter(|_| self.mixed().is_none()) {
             let bar = 100.0 * BROKEN;
             // A single step of it counts as a beginning, so how long it lasted is said as well.
             let [a, b] = [(&self.fast, from[0]), (&self.other, from[1])].map(|(s, f)| match f {

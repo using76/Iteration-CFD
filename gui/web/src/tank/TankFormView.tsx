@@ -3,7 +3,7 @@
 // The tank form: a function of the form's value, in the words of the person who
 // carries the liquid. The solver's own terms are under "자세히".
 import {
-  withTankSea, TANK_BREAKING, TANK_MAX_LOAD, tankNoteText, tankTime, tankTimeRange, tankMapShortSea, tankShortRun, type RunSpeed, type TankCostRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVE_DRIVES, TANK_MOVES, TANK_START_PRESSURE, tankMoveOwn, tankOwnRounded, withTankOwnPeriod, tankAccurateStep, newTankPoint, tankBoilingBar, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPeriods, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
+  withTankSea, TANK_BREAKING, TANK_MAX_LOAD, tankNoteText, tankTime, tankTimeRange, tankMapShortSea, tankShortRun, tankOwnPeriods, type TankOwn, type RunSpeed, type TankCostRange, type TankNote, barOf, barRange, paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_FLUID_MISSED, TANK_FLUIDS, TANK_MOVE_DRIVES, TANK_MOVES, TANK_START_PRESSURE, tankMoveOwn, tankOwnRounded, withTankOwnPeriod, tankAccurateStep, newTankPoint, tankBoilingBar, tankMixingBar, withTankMixing, tankCellsFor, tankCellSize, tankCost, tankExtent, tankFluidOf, tankGasStart, tankLevelAt, tankNeedsFast, tankOwnNumbers, tankPlaceHasHeight, tankPointOn, tankPointPlace, TANK_MAX_POINTS, tankWallPlaces, tankResonances, tankStatesName, tankVolume, tankWords, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankShape, withTankWall, withWallOwn, wallCapacityOf, wallUOf,
   type TankBaffle, type TankCryogen, type TankFluid, type TankFluidId, type TankFluidRange, type TankForm, type TankMove, type TankPhase, type TankWall, type TankWallPlace, type TankWords,
 } from '@cfd/shared'
 import { memo, useDeferredValue, useState, type ReactNode } from 'react'
@@ -25,6 +25,8 @@ export interface TankFormViewProps {
   boilingSet?: boolean
   /** What this computer's finished runs were timed at. */
   speeds?: readonly RunSpeed[]
+  /** The own periods with the plates, once the program has given them. */
+  counted?: TankOwn | null
   /** The fast program's table of fluids; none = no such program here, and then the round numbers without a pressure. */
   fluids?: TankFluids
   /** The ship's files, and the ship in this sea. */
@@ -239,7 +241,9 @@ export function FillCard(p: TankFormViewProps) {
   return (
     <Card id="fill" title={t('tank.fill')}>
       <FluidRows {...p} />
-      {f.level === null || share === null || filled === null ? (
+      {f.startAsWritten ? (
+        <p className="tank-hint" data-testid="tank-start-as-written">{t('tank.startAsWritten')}</p>
+      ) : f.level === null || share === null || filled === null ? (
         <>
           <p className="tank-hint">{t('tank.levelOther')}</p>
           <button type="button" className="btn btn-sm" data-testid="tank-set-level" onClick={() => onChange({ ...f, level: tankLevelAt(f, 0.5) })}>
@@ -270,14 +274,14 @@ export function FillCard(p: TankFormViewProps) {
 const unitOf = (m: TankMove) => (m === 'roll' || m === 'pitch' || m === 'yaw' ? '°' : 'm')
 
 /** A round tank's period takes a fifth of a second to find: it follows the typing and does not hold it up. */
-function OwnPeriod({ form, t }: { form: TankForm; t: Translate }) {
+function OwnPeriod({ form, counted, t }: { form: TankForm; counted?: TankOwn | null; t: Translate }) {
   const f = useDeferredValue(form)
-  return <OwnPeriodBox f={f} t={t} />
+  return <OwnPeriodBox f={f} counted={counted} t={t} />
 }
 
-const OwnPeriodBox = memo(function OwnPeriodBox({ f, t }: { f: TankForm; t: Translate }) {
-  const own = tankPeriods(f)
-  const near = tankResonances(f).filter((r) => r.near)
+const OwnPeriodBox = memo(function OwnPeriodBox({ f, counted, t }: { f: TankForm; counted?: TankOwn | null; t: Translate }) {
+  const own = tankOwnPeriods(f, counted)
+  const near = tankResonances(f, counted).filter((r) => r.near)
   return (
     <div className={`tank-own${near.length ? ' near' : ''}`} data-testid="tank-own-period">
       <span>
@@ -289,6 +293,7 @@ const OwnPeriodBox = memo(function OwnPeriodBox({ f, t }: { f: TankForm; t: Tran
         own[d] === null ? null : (
           <span key={d}>
             {t(d === 'across' ? 'tank.sideways' : 'tank.foreAft')} <b data-testid={`tank-own-${d}`}>{shown(own[d]!, 3)} s</b>
+            {f.baffles.length ? <em data-testid={`tank-own-plates-${d}`}> {t(own.plain.includes(d) ? 'tank.ownPlain' : 'tank.ownCounted')}</em> : null}
             {near.some((r) => r.direction === d) ? <em> {t('tank.near')}</em> : null}
           </span>
         ),
@@ -298,25 +303,25 @@ const OwnPeriodBox = memo(function OwnPeriodBox({ f, t }: { f: TankForm; t: Tran
 })
 
 /** One press to the period of the sway that this move drives; without one, why. */
-function ToOwn({ form, move, i, t, onPress }: { form: TankForm; move: TankMove; i: number; t: Translate; onPress(form: TankForm): void }) {
+function ToOwn({ form, counted, move, i, t, onPress }: { form: TankForm; counted?: TankOwn | null; move: TankMove; i: number; t: Translate; onPress(form: TankForm): void }) {
   const late = useDeferredValue(form)
-  const q = tankMoveOwn(late, move)
+  const q = tankMoveOwn(late, move, counted)
   const there = q.own !== null && late.motion?.moves[move][i]?.period === tankOwnRounded(q.own)
   return (
     <div className="tank-to-own">
-      <button type="button" className="btn btn-sm" disabled={q.own === null || there} data-testid={`tank-to-own-${move}-${i}`} onClick={() => onPress(withTankOwnPeriod(form, move, i))}>
+      <button type="button" className="btn btn-sm" disabled={q.own === null || there} data-testid={`tank-to-own-${move}-${i}`} onClick={() => onPress(withTankOwnPeriod(form, move, i, counted))}>
         {q.own === null ? t('tank.toOwnNone') : t(there ? 'tank.toOwnThere' : 'tank.toOwn', { T: String(tankOwnRounded(q.own)) })}
       </button>
-      {q.own === null ? <small className="tank-hint" data-testid={`tank-to-own-why-${move}-${i}`}>{t(({ drive: 'tank.toOwnDrive', slice: 'tank.toOwnSlice', surface: 'tank.toOwnSurface' } as const)[q.why])}</small> : null}
+      {q.own === null ? <small className="tank-hint" data-testid={`tank-to-own-why-${move}-${i}`}>{t(({ drive: 'tank.toOwnDrive', slice: 'tank.toOwnSlice', start: 'tank.toOwnStart', surface: 'tank.toOwnSurface' } as const)[q.why])}</small> : null}
     </div>
   )
 }
 
-export function MotionCard({ form: f, t, onChange, onPress, sea }: TankFormViewProps) {
+export function MotionCard({ form: f, t, onChange, onPress, sea, counted }: TankFormViewProps) {
   const m = f.motion
   const offered = f.flat ? (['roll', 'sway', 'heave'] as const) : (['roll', 'pitch', 'sway', 'surge', 'heave', 'yaw'] as const)
   // Well off the liquid's own period, so the first thing seen is not a resonance.
-  const guess = () => Number(((tankPeriods(f).across ?? 2) * 1.5).toPrecision(2))
+  const guess = () => Number(((tankOwnPeriods(f, counted).across ?? 2) * 1.5).toPrecision(2))
   const kind = !m ? 'still' : m.sea ? 'sea' : 'moving'
   const set = (move: TankMove, i: number, c: Partial<{ amplitude: number; period: number; phase: number }> | null) => {
     if (!m) return
@@ -346,7 +351,7 @@ export function MotionCard({ form: f, t, onChange, onPress, sea }: TankFormViewP
                 <Row label={t('tank.period')}>
                   <Num id={`tank-period-${move}-${i}`} value={h.period} unit="s" onChange={(v) => v !== null && v > 0 && set(move, i, { period: v })} />
                 </Row>
-                <ToOwn form={f} move={move} i={i} t={t} onPress={onPress ?? onChange} />
+                <ToOwn form={f} counted={counted} move={move} i={i} t={t} onPress={onPress ?? onChange} />
               </div>
             )),
           )
@@ -369,13 +374,14 @@ export function MotionCard({ form: f, t, onChange, onPress, sea }: TankFormViewP
       ) : null}
       {m?.table ? <p className="tank-hint">{t('tank.table')}: <code>{m.table}</code>. {t('tank.toOwnTable')}</p> : null}
       {m?.sea ? <p className="tank-hint" data-testid="tank-to-own-sea">{t('tank.toOwnSea')}</p> : null}
-      <OwnPeriod form={f} t={t} />
+      <OwnPeriod form={f} counted={counted} t={t} />
     </Card>
   )
 }
 
 export function HeatCard({ form: f, t, onChange, boilingSet }: TankFormViewProps) {
   const noBoiling = tankBoilingBar(f)
+  const noMixing = tankMixingBar(f)
   const q = f.evaporation
   const set = (c: Partial<NonNullable<TankForm['evaporation']>>) => q && onChange({ ...f, evaporation: { ...q, ...c } })
   const odd = f.wall.kind === 'unstated' || f.wall.kind === 'asWritten' ? f.wall.kind : null
@@ -386,12 +392,23 @@ export function HeatCard({ form: f, t, onChange, boilingSet }: TankFormViewProps
       </Row>
       {q ? (
         <>
-          <Row label={t('tank.liquidT')} hint={t(q.liquidT < q.boilingT ? 'tank.below' : 'tank.above', { dT: shown(Math.abs(q.liquidT - q.boilingT), 3) })}>
-            <Num id="tank-liquidT" value={q.liquidT} unit="K" onChange={(v) => v !== null && v > 0 && set({ liquidT: v })} />
-          </Row>
-          <Row label={t('tank.gasT')}>
-            <Num id="tank-gasT" value={q.gasT} unit="K" onChange={(v) => v !== null && v > 0 && set({ gasT: v })} />
-          </Row>
+          {f.startAsWritten ? (
+            <dl className="tank-facts" data-testid="tank-start-temperatures">
+              <dt>{t('tank.liquidTSurface')}</dt>
+              <dd>{shown(q.liquidT, 5)} K ({t(q.liquidT < q.boilingT ? 'tank.below' : 'tank.above', { dT: shown(Math.abs(q.liquidT - q.boilingT), 3) })})</dd>
+              <dt>{t('tank.gasTMean')}</dt>
+              <dd>{shown(q.gasT, 5)} K</dd>
+            </dl>
+          ) : (
+            <>
+              <Row label={t('tank.liquidT')} hint={t(q.liquidT < q.boilingT ? 'tank.below' : 'tank.above', { dT: shown(Math.abs(q.liquidT - q.boilingT), 3) })}>
+                <Num id="tank-liquidT" value={q.liquidT} unit="K" onChange={(v) => v !== null && v > 0 && set({ liquidT: v })} />
+              </Row>
+              <Row label={t('tank.gasT')}>
+                <Num id="tank-gasT" value={q.gasT} unit="K" onChange={(v) => v !== null && v > 0 && set({ gasT: v })} />
+              </Row>
+            </>
+          )}
           <Row label={t('tank.wall')}>
             <Pick
               id="tank-wall" label={t('tank.wall')} value={f.wall.kind}
@@ -404,6 +421,9 @@ export function HeatCard({ form: f, t, onChange, boilingSet }: TankFormViewProps
           {f.wall.kind === 'outside' ? <OutsideRows wall={f.wall} t={t} onWall={(wall) => onChange({ ...f, wall })} /> : null}
           <Row label={t('tank.boiling')} hint={t(noBoiling === null ? 'tank.boilingHint' : noBoiling === 'fluid' ? 'tank.boilingNoFluid' : 'tank.boilingNoWall')}>
             <Choice id="tank-boiling" label={t('tank.boiling')} value={q.boiling ? 'on' : 'off'} options={[{ value: 'off', label: t('tank.boilingOff') }, { value: 'on', label: t('tank.boilingOn'), disabled: noBoiling !== null && !q.boiling }]} onChange={(v) => onChange(withTankBoiling(f, v === 'on'))} />
+          </Row>
+          <Row label={t('tank.mixing')} hint={t(noMixing === null ? 'tank.mixingHint' : noMixing === 'layer' ? 'tank.mixingNoLayer' : 'tank.mixingNoRenewal')}>
+            <Choice id="tank-mixing" label={t('tank.mixing')} value={q.mixing ? 'on' : 'off'} options={[{ value: 'off', label: t('tank.mixingOff') }, { value: 'on', label: t('tank.mixingOn'), disabled: noMixing !== null && !q.mixing }]} onChange={(v) => onChange(withTankMixing(f, v === 'on'))} />
           </Row>
           {boilingSet && q.boiling ? <p className="tank-hint" role="status" data-testid="tank-boiling-set">{t('tank.boilingSet')}</p> : null}
         </>
@@ -598,8 +618,8 @@ export function loadText(load: number, seconds: number, t: Translate): string {
 export const cardLoad = (gpu: { state: string; load?: number | null } | null): number | null => (gpu?.state === 'ready' && gpu.load != null && gpu.load >= 5 ? gpu.load / 100 : null)
 
 /** Beside a note that the run ends too soon, of the liquid's own periods or of a sea's waves: the end that would do, in one press. */
-export function LongEnough({ code, form, t, onPress }: { code: string; form: TankForm; t: Translate; onPress(form: TankForm): void }) {
-  const short = code === 'shortRun' ? tankShortRun(form) : code === 'seaPeaks' ? tankMapShortSea([], form) : null
+export function LongEnough({ code, form, counted, t, onPress }: { code: string; form: TankForm; counted?: TankOwn | null; t: Translate; onPress(form: TankForm): void }) {
+  const short = code === 'shortRun' ? tankShortRun(form, counted) : code === 'seaPeaks' ? tankMapShortSea([], form) : null
   if (!short) return null
   return (
     <button className="btn btn-sm" data-testid="tank-long-enough" onClick={() => onPress({ ...form, endTime: short.end })}>
@@ -714,7 +734,7 @@ export function DetailsCard({ form: f, t, onChange }: TankFormViewProps) {
             <Num value={q.latentHeat} unit="J/kg" onChange={(v) => v !== null && v > 0 && onChange({ ...f, evaporation: { ...q, latentHeat: v } })} />
           </Row>
           <Row label={t('tank.layer')}>
-            <Choice label={t('tank.layer')} value={q.layer} options={[{ value: 'age', label: t('tank.layerAge') }, { value: 'none', label: t('tank.layerNone') }]} onChange={(layer) => onChange({ ...f, evaporation: { ...q, layer } })} />
+            <Choice label={t('tank.layer')} value={q.layer} options={[{ value: 'age', label: t('tank.layerAge') }, { value: 'none', label: t('tank.layerNone') }]} onChange={(layer) => onChange({ ...f, evaporation: { ...q, layer, mixing: q.mixing && layer === 'age' } })} />
           </Row>
           {q.layer === 'age' ? (
             <Row label={t('tank.age0')}>
@@ -725,7 +745,7 @@ export function DetailsCard({ form: f, t, onChange }: TankFormViewProps) {
             <Row label={t('tank.renewal')}>
               <Pick
                 label={t('tank.renewal')} value={q.renewal ?? 'default'} options={[{ value: 'default', label: t('tank.renewalDefault') }, { value: 'breaking', label: t('tank.renewalOn') }, { value: 'none', label: t('tank.renewalOff') }]}
-                onChange={(v) => onChange({ ...f, evaporation: { ...q, renewal: v === 'default' ? null : v } })}
+                onChange={(v) => onChange({ ...f, evaporation: { ...q, renewal: v === 'default' ? null : v, mixing: q.mixing && v !== 'none' } })}
               />
             </Row>
           ) : null}

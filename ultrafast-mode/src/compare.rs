@@ -111,6 +111,16 @@ impl Table {
         self.rows.windows(2).take_while(|r| r[1][0] <= until * (1.0 + 1e-6)).filter(|r| r[1][c] > 0.0).map(|r| r[1][0] - r[0][0]).sum()
     }
 
+    /// From when on waves mixed the layer (THEORY.md 9.10), the mean of time of its
+    /// diffusivity over the molecular one up to `until`, and the largest.
+    pub fn mixed(&self, until: f64) -> Option<[f64; 3]> {
+        let c = self.has("layerMixing")?;
+        let rows = || self.rows.windows(2).take_while(|r| r[1][0] <= until * (1.0 + 1e-6)).map(|r| (r[1][0], r[1][0] - r[0][0], r[1][c]));
+        let from = rows().find(|r| r.2 > 1.0)?;
+        let (sum, time, most) = rows().fold((0.0, 0.0, 0.0f64), |(s, t, m), r| (s + r.1 * r.2, t + r.1, m.max(r.2)));
+        Some([from.0, sum / time, most])
+    }
+
     /// First time that more than [`SPILL`] of the liquid is gone, what
     /// evaporated not counted.
     pub fn spills(&self, rho: f64) -> Option<f64> {

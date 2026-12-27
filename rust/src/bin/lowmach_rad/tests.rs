@@ -747,17 +747,35 @@ fn s2s_restart_with_relaxation_is_refused() {
     )
     .expect("parse");
     let rad = relaxed.lower().expect("lowers");
-    let e = super::refuse_combinations(Some(&rad), false, false, true)
+    let e = super::refuse_combinations(Some(&rad), false, false, true, true)
         .expect_err("the relaxed restart is refused")
         .to_string();
     println!("{e}");
     assert!(e.contains("-restartFrom"), "{e}");
     assert!(e.contains("radiationRelaxation"), "{e}");
-    super::refuse_combinations(Some(&rad), false, false, false).expect("no restart, no refusal");
+    super::refuse_combinations(Some(&rad), false, false, false, true).expect("no restart, no refusal");
     let unrelaxed: ofgpu::io::case_rad::JsonRadiation = serde_json::from_str(
         r#"{ "model": "s2s", "walls": { "xmin": { "emissivity": 0.8 } }, "radiationRelaxation": 1.0 }"#,
     )
     .expect("parse");
     let rad1 = unrelaxed.lower().expect("lowers");
-    super::refuse_combinations(Some(&rad1), false, false, true).expect("relaxation 1 restarts");
+    super::refuse_combinations(Some(&rad1), false, false, true, true).expect("relaxation 1 restarts");
+}
+
+/// SPEC-LIT 136.10: a part of the directions a step is for a transient run
+/// that starts from nothing.
+#[test]
+fn directions_per_step_needs_time_steps_of_one_run() {
+    let rad: ofgpu::io::case_rad::JsonRadiation = serde_json::from_str(
+        r#"{ "model": "fvDOM", "absorption": { "kappa": 1.0 }, "solver": "sweep", "directionsPerStep": 4 }"#,
+    )
+    .expect("parse");
+    let rad = rad.lower().expect("lowers");
+    for (restart, transient, word) in [(false, false, "steady"), (true, true, "-restartFrom")] {
+        let e = super::refuse_combinations(Some(&rad), false, false, restart, transient)
+            .expect_err(word)
+            .to_string();
+        assert!(e.contains("directionsPerStep") && e.contains(word), "{e}");
+    }
+    super::refuse_combinations(Some(&rad), false, false, false, true).expect("a transient run");
 }

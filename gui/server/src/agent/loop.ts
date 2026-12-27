@@ -9,6 +9,7 @@ import type { ServerConfig } from '../config.js'
 import type { DatasetService } from '../datasets/types.js'
 import type { RunManager } from '../runs/types.js'
 import { isToolResult, previewCaseEdit, type CaseEditInput } from '../tools/case.js'
+import { runLine } from '../tools/run.js'
 import { fail, type ToolContext, type ToolResult } from '../tools/context.js'
 import { forgiveToolInput, getTool, runTool, toolDefinitions, toolResultBlock } from '../tools/index.js'
 import { meshArgs } from '../tools/mesh.js'
@@ -120,8 +121,7 @@ export async function approvalPreview(name: string, input: unknown, workspaceRoo
     case 'case_create':
       return `${String(i.path)} ← ${String(i.template)}${Array.isArray(i.overrides) && i.overrides.length ? `\n${(i.overrides as Array<{ pointer: string; valueJson: string }>).map((o) => `${o.pointer} = ${o.valueJson}`).join('\n')}` : ''}`
     case 'run_start':
-      // F32-19: a single-precision run says so on the approval card; double is the default and says nothing.
-      return [String(i.binary), i.casePath ? String(i.casePath) : '', ...(Array.isArray(i.positionals) ? (i.positionals as string[]) : []), formatArgs((i.args as Array<{ flag: string; value: unknown }>) ?? []), i.precision === 'single' ? '(precision single)' : ''].filter(Boolean).join(' ')
+      return runLine(i)
     case 'mesh_generate': {
       const m = meshArgs(input as Parameters<typeof meshArgs>[0])
       return [m.binary, ...m.positionals, formatArgs(m.args)].filter(Boolean).join(' ')
@@ -133,6 +133,8 @@ export async function approvalPreview(name: string, input: unknown, workspaceRoo
     }
     case 'tank_still':
       return `ofgpu-ultrafast ${String(i.path)} (without its motion)`
+    case 'tank_mixing':
+      return `ofgpu-ultrafast ${String(i.path)} (vof.phaseChange.mixing the other way round)`
     case 'tank_set':
       return `${i.create ? 'new tank' : 'change'} ${String(i.path)}\n${Object.entries(i).filter(([k, v]) => v !== null && k !== 'path' && k !== 'create').map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join('\n')}`
     case 'run_stop':

@@ -7,6 +7,8 @@
 // continuity, dk_k, dnuTilda_nuTilda. Non-residual quantities (fan operating
 // points, Courant numbers, temperature ranges, wall time) become metrics.
 
+import { FVDOM_CURE, RE_FVDOM_NO_NUMBER } from './runEnding'
+
 export type ResidualStyle =
   | 'kEpsilon'
   | 'kOmega'
@@ -250,6 +252,23 @@ export function parseRunEndLine(line: string): RunEnded | null {
   const m = RE_RUN_ENDED.exec(line.replace(/\r$/, ''))
   if (!m) return null
   return { word: m[1] as RunEndWord, detail: m[2], exitCode: Number(m[3]) }
+}
+
+/** `progress: 1200 of 4000 steps, t = 0.6 of 2 s, <part>`, which every program writes on stderr at most every two seconds (SPEC-LIT 31.5). */
+export interface ProgressLine {
+  done: number
+  total: number | null
+  unit: 'steps' | 'iterations'
+  /** Seconds of the flow, and the end of them; both or neither. */
+  time: number | null
+  end: number | null
+  /** What it is of, in the program's own free words: a region, a sweep. */
+  part: string | null
+}
+const RE_PROGRESS = new RegExp(String.raw`^progress: (\d+)(?: of (\d+))? (steps|iterations)(?:, t = (${NUM}) of (${NUM}) s)?(?:, (\S.*))?$`)
+export function parseProgressLine(line: string): ProgressLine | null {
+  const m = RE_PROGRESS.exec(line.replace(/\r$/, ''))
+  return m && { done: Number(m[1]), total: m[2] === undefined ? null : Number(m[2]), unit: m[3] as ProgressLine['unit'], time: m[4] === undefined ? null : num(m[4]), end: m[5] === undefined ? null : num(m[5]), part: m[6] ?? null }
 }
 
 function parseCommon(line: string): ParsedLine | null {
@@ -621,6 +640,7 @@ export const RESIDUAL_SERIES_COLORS: Record<string, string> = {
 
 /** Problems the Problems panel raises from solver output (stderr and stdout). */
 export const SOLVER_PROBLEM_PATTERNS: Array<{ re: RegExp; severity: 'error' | 'warning'; hint: string | null }> = [
+  { re: new RegExp(`^\\s*error: .*${RE_FVDOM_NO_NUMBER.source}`), severity: 'error', hint: FVDOM_CURE },
   { re: /^\s*(error|ofgpu-[\w-]+|benchmark aborted):\s*(.+)$/, severity: 'error', hint: null },
   { re: /is not supported by ofgpu; available: /, severity: 'error', hint: 'Use one of the listed values in the case file.' },
   { re: /run it with (ofgpu-[\w-]+)/, severity: 'error', hint: 'Run the named driver instead.' },

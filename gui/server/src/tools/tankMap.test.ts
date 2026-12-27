@@ -92,6 +92,27 @@ describe('what stands beside the case', () => {
     await put('cases/t_map/map.csv', [HEAD, ...ROWS].join('\n'), 5)
     expect(await map()).toMatchObject({ state: 'whole', runId: null, asked: null, wanted: 4 })
   })
+
+  // GUI-18; docs/17 C544.
+  it('a map made outside the studio is asked for again by the command in its map.md, where that is of this table', async () => {
+    const md = (over: string[]) => `# 지도: t\n\n\`command\`: \`ofgpu-ultrafast map D:\\\\work\\\\t.jsonc ${over.map((o) => `-over ${o}`).join(' ')} -cells 24 16 16 -maxCo 1\`\n`
+    const asked = { over: OVER, verify: 'none', cells: [24, 16, 16], endTime: null, more: [{ flag: '-maxCo', value: '1' }] }
+    await put('cases/t_map/map.csv', [HEAD, ...ROWS].join('\n'), 5)
+    await put('cases/t_map/map.md', md(OVER), 5)
+    expect(await map()).toMatchObject({ state: 'whole', runId: null, asked, wanted: 4 })
+    // One that was stopped can go on.
+    await put('cases/t_map/map.csv', [HEAD, ...ROWS.slice(0, 2)].join('\n'), 5)
+    expect(await map()).toMatchObject({ state: 'stopped', asked, wanted: 4 })
+    await put('cases/t_map/map.md', md(['fill=0.3,0.6', 'roll.period=4,8']), 5)
+    expect(await map()).toMatchObject({ state: 'whole', asked: null })
+    // The studio's own run is what counts, until a later map is made without it.
+    await put('cases/t_map/map.csv', [HEAD, ...ROWS].join('\n'), 12)
+    await put('cases/t_map/map.md', md(OVER), 12)
+    runs = [{ ...run('done', 10, ['fill=0.25,0.5']), endedAt: new Date(T0 + 6e4 * 12).toISOString() }]
+    expect((await map()).asked).toMatchObject({ over: ['fill=0.25,0.5'] })
+    await at('cases/t_map/map.md', 20)
+    expect(await map()).toMatchObject({ state: 'whole', runId: null, asked })
+  })
 })
 
 it('the command line has every value, and a map with ofgpu-vof is refused for a tank it has no numbers of', async () => {

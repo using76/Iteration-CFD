@@ -70,6 +70,7 @@ use crate::io::schemes::DivEntry;
 use crate::mesh::{GpuMesh, HostMesh};
 use crate::momentum::{BuoyancyCoeffs, BuoyancyForm, MomentumControls};
 use crate::pressure::{PbicgstabBackend, PressureBackend, SystemProbe};
+use crate::progress::{self, At};
 use crate::radiation::SIGMA_SB;
 use crate::s2s::{RadiantFaces, S2s};
 use crate::simple::{Simple, SimpleControls};
@@ -1596,6 +1597,7 @@ pub fn run_flow_case(gpu: &Gpu, case: &FlowCase<'_>) -> Result<ChtFlowSolution> 
             .iter()
             .fold(0.0 as Scalar, |a, p| a.max(p.initial_residual));
         residuals = (u_res, sperf.p.initial_residual, tperf.initial_residual);
+        progress::tell(At::iterations(taken as u64, case.flow.iterations as u64));
 
         if case.flow.residual > 0.0
             && u_res < case.flow.residual

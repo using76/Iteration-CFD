@@ -327,6 +327,12 @@ pub trait PressureBackend {
         let _ = on;
     }
 
+    /// What a trial is solved to, where the matrix does not let it reach
+    /// [`reference_controls`]' (SPEC-LIT 118.12). Defaulted to a no-op.
+    fn set_trial_tolerance(&mut self, tolerance: Scalar) {
+        let _ = tolerance;
+    }
+
     /// Wall seconds the backend's last set-up of the system took inside
     /// its solves (a hierarchy, a factorisation), for the decision
     /// table's set-up column (SPEC-LIT §141.8). Defaulted to `None`: the
@@ -578,6 +584,9 @@ pub struct BackendChoice {
     /// inside the first solve ([`PressureBackend::setup_secs`]), `None`
     /// where the candidate was never set up (SPEC-LIT §141.8).
     pub setup: Vec<Option<f64>>,
+
+    /// The most iterations that one solve of the trial took (OUT-01).
+    pub most_iterations: usize,
 }
 
 impl BackendChoice {
@@ -639,6 +648,10 @@ pub const AGREEMENT_TOL: Scalar = 1e-8;
 /// an answer has to pass two independent tests, only one of which involves
 /// another solver's opinion.
 pub const REFERENCE_RESIDUAL_MAX: Scalar = 1e-6;
+
+/// The most of [`free_level`]'s floor that rounding is believed to leave. A
+/// source out of balance by more has no solution, and is refused as before.
+const FLOOR_MAX: Scalar = 1e-5;
 
 /// The agreement threshold actually applied, given how well the reference
 /// itself did.
@@ -712,7 +725,7 @@ pub fn choose_pressure_backend(
     reference.setup(gpu, hm, m, probe)?;
     let ref_setup = t_setup.elapsed().as_secs_f64();
     gpu.fill_zero(&mut psi)?;
-    reference.solve(gpu, &mut psi, a, m)?;
+    choice.most_iterations = reference.solve(gpu, &mut psi, a, m)?.n_iterations;
     let ref_setup = ref_setup + reference.setup_secs().unwrap_or(0.0);
 
     // `!(x <= tol)` rather than `x > tol`, here and at every other gate below:
@@ -721,26 +734,32 @@ pub fn choose_pressure_backend(
     let mut ref_solution = answer_of(gpu, &*reference, &psi)?;
     let mut truth_residual = ref_residual;
     let mut ref_note = format!("(reference)  residual {ref_residual:.2e}");
+    let free = free_level(gpu, &solk, &mut resw, &*reference, &mut psi, a, m, (hm, probe))?;
+    let tolerance = free.map_or(reference_controls().tolerance, |floor| {
+        reference_controls().tolerance.max(4.0 * floor.min(FLOOR_MAX))
+    });
+    // No answer has less than the floor left, so none is asked for less.
+    let bound = REFERENCE_RESIDUAL_MAX.max(tolerance);
 
     // The caller is free to hand over a PBiCGStab configured for the case,
     // and a case tolerance can be far looser than a yardstick needs. Rather
     // than certify against something that cannot certify - or refuse outright
     // and leave the run with no backend - run one tight solve purely to have
     // something true to compare with, and say so in the table.
-    if !(ref_residual <= REFERENCE_RESIDUAL_MAX) {
-        let mut tight = PbicgstabBackend::reference();
+    if !(ref_residual <= bound) {
+        let mut tight = PbicgstabBackend::new(SolverControls { tolerance, ..reference_controls() });
         tight.setup(gpu, hm, m, probe)?;
         gpu.fill_zero(&mut psi)?;
-        tight.solve(gpu, &mut psi, a, m)?;
+        let took = tight.solve(gpu, &mut psi, a, m)?.n_iterations;
+        choice.most_iterations = choice.most_iterations.max(took);
         truth_residual = measured_residual(gpu, &solk, &mut resw, &tight, &psi, a, m)?;
 
-        if !(truth_residual <= REFERENCE_RESIDUAL_MAX) {
+        if !(truth_residual <= bound) {
             return Err(Error::Config(format!(
                 "pressure backend selection: a PBiCGStab solve to tolerance \
-                 {:.0e} still left a residual of {truth_residual:.3e}, above the \
-                 {REFERENCE_RESIDUAL_MAX:.0e} needed to certify anything. Nothing \
-                 can be verified, so no backend is chosen.",
-                reference_controls().tolerance
+                 {tolerance:.0e} still left a residual of {truth_residual:.3e}, above the \
+                 {bound:.0e} needed to certify anything. Nothing \
+                 can be verified, so no backend is chosen."
             )));
         }
 
@@ -751,6 +770,9 @@ pub fn choose_pressure_backend(
         );
     }
 
+    if free.is_some() {
+        take_level_out(&mut ref_solution);
+    }
     let agree_tol = agreement_tolerance(truth_residual);
     let ref_scale = inf_norm64(&ref_solution).max(f64::MIN_POSITIVE);
 
@@ -789,6 +811,7 @@ pub fn choose_pressure_backend(
 
         // SPEC-LIT §141.8: a backend with a tolerance solves the trial to
         // the reference's own; the timed solve below keeps the run's.
+        cand.set_trial_tolerance(tolerance);
         cand.set_agreement_trial(true);
         gpu.fill_zero(&mut psi)?;
         let trial = match cand.solve(gpu, &mut psi, a, m) {
@@ -800,10 +823,13 @@ pub fn choose_pressure_backend(
                 continue;
             }
         };
-        let _ = trial;
+        choice.most_iterations = choice.most_iterations.max(trial.n_iterations);
         let setup_secs = setup_secs + cand.setup_secs().unwrap_or(0.0);
 
-        let got = answer_of(gpu, &*cand, &psi)?;
+        let mut got = answer_of(gpu, &*cand, &psi)?;
+        if free.is_some() {
+            take_level_out(&mut got);
+        }
         let disagreement = inf_diff64(&got, &ref_solution) / ref_scale;
 
         if !(disagreement <= agree_tol as f64) {
@@ -820,12 +846,12 @@ pub fn choose_pressure_backend(
         // satisfying the equation are not the same statement, and a backend
         // has to do both.
         let res = measured_residual(gpu, &solk, &mut resw, &*cand, &psi, a, m)?;
-        if !(res <= REFERENCE_RESIDUAL_MAX) {
+        if !(res <= bound) {
             choice.considered.push((name, true, None));
             choice.setup.push(Some(setup_secs));
             choice.notes.push(format!(
                 "DISQUALIFIED: left a residual of {res:.2e}, above \
-                 {REFERENCE_RESIDUAL_MAX:.0e}"
+                 {bound:.0e}"
             ));
             continue;
         }
@@ -935,6 +961,76 @@ fn answer_of(gpu: &Gpu, b: &dyn PressureBackend, psi: &DevBuf<Scalar>) -> Result
         }
         None => Ok(gpu.download(psi)?.into_iter().map(f64::from).collect()),
     }
+}
+
+/// Whether the level of the pressure is free: no row of the matrix has more
+/// on its diagonal than its neighbours balance, but for the coefficients'
+/// rounding. The number is what no solve can take off the residual then, the
+/// sum of `b - A x` over the cells in units of section 8.4's factor (SPEC-LIT 118.12).
+/// The f64 build does not ask: there it is below every tolerance, and its
+/// answers are compared with their levels, as before.
+#[cfg(not(feature = "single"))]
+fn free_level(
+    _gpu: &Gpu,
+    _k: &SolverKernels,
+    _w: &mut SolverWorkspace,
+    _b: &dyn PressureBackend,
+    _psi: &mut DevBuf<Scalar>,
+    _a: &GpuLduMatrix,
+    _m: &GpuMesh,
+    _of: (&HostMesh, &SystemProbe),
+) -> Result<Option<Scalar>> {
+    Ok(None)
+}
+
+#[cfg(feature = "single")]
+fn free_level(
+    gpu: &Gpu,
+    k: &SolverKernels,
+    w: &mut SolverWorkspace,
+    b: &dyn PressureBackend,
+    psi: &mut DevBuf<Scalar>,
+    a: &GpuLduMatrix,
+    m: &GpuMesh,
+    (hm, probe): (&HostMesh, &SystemProbe),
+) -> Result<Option<Scalar>> {
+    let n = a.n_cells;
+    let ones = gpu.upload(&vec![1.0 as Scalar; n])?;
+    solver::amul(gpu, k, &mut w.apsi, &ones, a, m)?;
+    let (sums, diag) = (gpu.download(&w.apsi)?, gpu.download(&a.diag)?);
+    if sums.iter().zip(&diag).any(|(s, d)| !(s.abs() <= 1e-5 * d.abs())) {
+        return Ok(None);
+    }
+    // A solve asked for less than the floor can run away, its level first, and
+    // such an answer says nothing: one of our own does, asked for little.
+    let mut rough = PbicgstabBackend::new(SolverControls { tolerance: 1e-4, ..reference_controls() });
+    let mut b = b;
+    if !(measured_residual(gpu, k, w, b, psi, a, m)? <= 1e-3) {
+        rough.setup(gpu, hm, m, probe)?;
+        gpu.fill_zero(psi)?;
+        rough.solve(gpu, psi, a, m)?;
+        b = &rough;
+    }
+    let mut wide: DevBuf<f64> = gpu.zeros(n)?;
+    let x = match b.refined_solution() {
+        Some(x) => x,
+        None => {
+            solver::widen(gpu, k, &mut wide, psi, n)?;
+            &wide
+        }
+    };
+    let size = residual_norm64(gpu, k, w, x, a, m)?;
+    solver::scaled_residual64(gpu, k, &mut w.r, x, a, m, 1.0)?;
+    let r = gpu.download(&w.r)?;
+    let sum = |f: fn(f64) -> f64| r[..n].iter().map(|r| f(f64::from(*r))).sum::<f64>();
+    let (net, all) = (sum(|r| r).abs(), sum(f64::abs));
+    Ok(Some(if all > 0.0 { (size * net / all) as Scalar } else { 0.0 }))
+}
+
+/// Two answers whose level is free are compared about their means.
+fn take_level_out(v: &mut [f64]) {
+    let mean = v.iter().sum::<f64>() / v.len().max(1) as f64;
+    v.iter_mut().for_each(|x| *x -= mean);
 }
 
 /// The §8.4 residual the selector gates on: [`residual_norm`] of the field.
@@ -1613,6 +1709,32 @@ mod tests {
         assert!(report.contains("(reference)"), "{report}");
     }
 
+    /// OUT-01 (C500), SPEC-LIT 118.12: in a sealed box the level is free, and
+    /// under `single` the coefficients' rounding leaves the source a part no
+    /// solve removes. A trial asked for more ran its 20000 iterations and
+    /// then compared two answers by their levels.
+    #[test]
+    fn a_trial_in_a_sealed_box_ends_and_agrees() {
+        for (cells, tolerance) in [([4, 4, 8], 1e-5), ([4, 4, 8], 1e-7), ([16, 12, 10], 1e-6)] {
+            let Some(sys) = build(cells, Vec3::new(0.3, 0.3, 0.3), &[], 77) else {
+                return;
+            };
+            let ctrl = SolverControls { tolerance, max_iter: 1000, ..SolverControls::default() };
+            let candidates: Vec<Box<dyn PressureBackend>> =
+                vec![Box::new(PbicgstabBackend::new(ctrl)), Box::new(GamgBackend::new(ctrl))];
+            let t0 = std::time::Instant::now();
+            let (_, choice) =
+                choose_pressure_backend(&sys.gpu, &sys.hm, &sys.m, &sys.a, &sys.probe, candidates).expect("selection");
+            println!("{cells:?} {tolerance:e}: {:.2} s, {} iterations at most\n{}", t0.elapsed().as_secs_f64(), choice.most_iterations, choice.report());
+            // Counted and not timed: on a full machine the same trial takes 3 or 15 s.
+            assert!(choice.most_iterations < 2000, "the trial has no end: {}", choice.most_iterations);
+            // The f64 build still compares the levels, and strikes GAMG off for its own.
+            if cfg!(feature = "single") {
+                assert!(choice.considered[1].2.is_some(), "GAMG is not timed: {}", choice.report());
+            }
+        }
+    }
+
     /// The selector inserts the reference itself when the caller forgot, so
     /// there is always something correct to fall back to and always something
     /// to compare against.
@@ -1742,6 +1864,7 @@ mod tests {
                 "feature 'amgx' not enabled".into(),
             ],
             setup: Vec::new(),
+            most_iterations: 0,
         };
 
         let text = c.report();

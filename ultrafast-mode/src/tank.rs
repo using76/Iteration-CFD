@@ -73,19 +73,51 @@ pub enum Shape {
 }
 
 /// Kept apart from the others, so that two questions are worked out at once.
-type Answer = Arc<OnceLock<(f64, f64)>>;
+type Answer = Arc<OnceLock<Rest>>;
 
 /// What was worked out before in this program for the same question: the runs
 /// of a map ask the same of the same tank over and over, a fifth of a second
 /// each time. Those that ask the same at once wait for the one that works it out.
-fn once(asked: String, work: impl FnOnce() -> (f64, f64)) -> (f64, f64) {
+fn once(asked: String, work: impl FnOnce() -> Rest) -> Rest {
     static KNOWN: LazyLock<Mutex<HashMap<String, Answer>>> = LazyLock::new(Default::default);
     let one = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).entry(asked).or_default().clone();
     *one.get_or_init(work)
 }
 
-/// A volume and what `Case::still` says of it.
-type Still = (f64, (f64, f64));
+/// The largest square of a wave's height over its mean square on the surface
+/// `top`. Of two waves of one frequency every mixture is a wave too, and which of
+/// them the iteration ends on is chance: of all their mixtures the one with the
+/// least crest is taken, the wave that goes straight along a side or, in a round
+/// tank, any. A wave alone is given twice.
+fn crest_of(top: &[f64], [a, b]: [&[f64]; 2]) -> f64 {
+    let area: f64 = top.iter().sum();
+    let on: Vec<[f64; 3]> = top.iter().zip(a.iter().zip(b)).filter(|(t, _)| **t > 0.0).map(|(t, (a, b))| [t / area, *a, *b]).collect();
+    let crest = |angle: f64| {
+        let (s, c) = angle.sin_cos();
+        let (mean, most) = on.iter().map(|[t, a, b]| (t, (c * a + s * b).powi(2))).fold((0.0, 0.0f64), |(m, h), (t, y)| (m + t * y, h.max(y)));
+        most / mean
+    };
+    if std::ptr::eq(a, b) {
+        return crest(0.0);
+    }
+    let step = std::f64::consts::PI / 180.0;
+    let best = (0..180).map(|i| step * f64::from(i)).min_by(|p, q| crest(*p).total_cmp(&crest(*q))).unwrap_or(0.0);
+    // the least one is a kink, which the degree before or after may miss by 2 %
+    let (mut from, mut to) = (best - step, best + step);
+    for _ in 0..24 {
+        let (p, q) = (from + (to - from) / 3.0, to - (to - from) / 3.0);
+        if crest(p) < crest(q) { to = q } else { from = p }
+    }
+    crest(0.5 * (from + to))
+}
+
+/// Of a liquid at rest: its first natural frequency, 1/s, the area of its surface,
+/// and how much larger the square of that wave's height is at the wall than in
+/// the mean over the surface (THEORY.md 12.4).
+pub type Rest = (f64, f64, f64);
+
+/// A volume and what `Case::at_rest` says of it.
+type Still = (f64, Rest);
 
 #[derive(Debug, Clone)]
 pub struct Tank {
@@ -336,7 +368,7 @@ impl Tank {
     /// Where the liquid stands that fills `share` of the tank.
     pub fn filled(&self, up: usize, share: f64, min: [f64; 3], max: [f64; 3]) -> f64 {
         let asked = format!("filled {:?}", (&self.shape, self.centre, up, share.to_bits(), min, max));
-        once(asked, || (self.level_of(up, share * self.up_to(up, max[up], min, max), min, max, 40), 0.0)).0
+        once(asked, || (self.level_of(up, share * self.up_to(up, max[up], min, max), min, max, 40), 0.0, 0.0)).0
     }
 
     /// Where the tank begins and ends along `up`.
@@ -345,28 +377,30 @@ impl Tank {
         ((self.centre[up] - e[up]).max(min[up]), (self.centre[up] + e[up]).min(max[up]))
     }
 
-    /// First natural frequency (1/s, for gravity `g`) of `volume` m3 of liquid
-    /// at rest and the area of its surface, m2; zeros without a free surface.
-    pub fn still(&self, up: usize, volume: f64, g: f64, min: [f64; 3], max: [f64; 3], two_d: bool) -> (f64, f64) {
+    /// `volume` m3 of liquid at rest under the gravity `g`; its surface in m2.
+    /// Zeros without a free surface.
+    pub fn still(&self, up: usize, volume: f64, g: f64, min: [f64; 3], max: [f64; 3], two_d: bool) -> Rest {
         // the wall's temperature moves nothing here
         let asked = format!("{:?}", (&self.shape, self.centre, &self.plates, up, volume.to_bits(), g, min, max, two_d));
         once(asked, || self.at_rest(up, volume, g, min, max, two_d))
     }
 
-    fn at_rest(&self, up: usize, volume: f64, g: f64, min: [f64; 3], max: [f64; 3], two_d: bool) -> (f64, f64) {
+    fn at_rest(&self, up: usize, volume: f64, g: f64, min: [f64; 3], max: [f64; 3], two_d: bool) -> Rest {
         let (_, hi) = self.span(up, min, max);
         if !(volume > 0.0 && volume < 0.999_99 * self.up_to(up, hi, min, max)) {
-            return (0.0, 0.0);
+            return (0.0, 0.0, 0.0);
         }
         let level = self.level_of(up, volume, min, max, 30);
         let area = self.section(up, level, min, max);
-        ((g * self.first_mode(up, level, min, max, two_d)).sqrt(), area)
+        let (k, crest) = self.first_mode(up, level, min, max, two_d);
+        ((g * k).sqrt(), area, crest)
     }
 
     /// omega^2/g of the lowest wave on a level surface at `level`, 1/m, from
     /// the equations of THEORY.md 12.1 on 32 cells of their own along the
-    /// longest side: the smallest K > 0 with A phi = K B phi, B the surface's.
-    fn first_mode(&self, up: usize, level: f64, min: [f64; 3], max: [f64; 3], two_d: bool) -> f64 {
+    /// longest side: the smallest K > 0 with A phi = K B phi, B the surface's;
+    /// and `crest_of` that wave.
+    fn first_mode(&self, up: usize, level: f64, min: [f64; 3], max: [f64; 3], two_d: bool) -> (f64, f64) {
         let (mut lo, mut hi) = (min, max);
         for d in 0..3 {
             if d != 2 || !two_d {
@@ -503,7 +537,7 @@ impl Tank {
             // 0 is the level that rises as a whole, once for every part a plate cuts off
             let next = waves.iter().zip(&x).filter(|(k, v)| **k > 1e-3 / long && v.iter().any(|v| *v != 0.0)).fold(f64::INFINITY, |m, (k, _)| m.min(*k));
             if !next.is_finite() {
-                return 0.0;
+                return (0.0, 0.0);
             }
             let done = (next / first - 1.0).abs() < 1e-5;
             first = next;
@@ -511,7 +545,10 @@ impl Tank {
                 break;
             }
         }
-        first
+        let mut low: Vec<usize> = (0..M).filter(|m| waves[*m] >= first && waves[*m] <= 1.01 * first).collect();
+        low.sort_by(|a, b| waves[*a].total_cmp(&waves[*b]));
+        let twin = low.get(1).map_or(&x[low[0]], |m| &x[*m]);
+        (first, crest_of(&top, [&x[low[0]], twin]))
     }
 
     /// The open shares of a mesh of `n` cells over min..max; with `rule` small
@@ -786,5 +823,70 @@ impl Open {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tank(shape: Shape) -> Tank {
+        Tank { shape, centre: [0.5; 3], plates: Vec::new(), wall: Thermal::Insulated, rest: Default::default() }
+    }
+    fn crest(shape: Shape, up: usize, volume: f64) -> f64 {
+        tank(shape).still(up, volume, 9.81, [0.0; 3], [1.0; 3], false).2
+    }
+
+    /// Of a cosine along a box 2; of J1(k r) cos in an upright cylinder
+    /// 2/(1 - 1/(k R)^2), k R = 1.8412 (THEORY.md 12.4).
+    #[test]
+    fn the_crest_of_the_first_wave() {
+        let mut worst = 0.0f64;
+        for (what, shape, up, volume, exact) in [
+            ("a square box", Shape::Box { half: [0.5; 3] }, 1, 0.5, 2.0),
+            ("an upright cylinder", Shape::Round { axis: 1, radius: 0.5, half: 0.5, depth: 0.0 }, 1, 0.4, 2.0 / (1.0 - 1.841_183_781f64.powi(-2))),
+            ("the same along z", Shape::Round { axis: 2, radius: 0.5, half: 0.5, depth: 0.0 }, 2, 0.4, 2.0 / (1.0 - 1.841_183_781f64.powi(-2))),
+        ] {
+            let own = crest(shape, up, volume);
+            println!("{what}: {own:.4}, exact {exact:.4}, mean square {:.4} of that at the wall", 1.0 / own);
+            worst = worst.max((own / exact - 1.0).abs());
+        }
+        for (what, shape) in [
+            ("a sphere half full", Shape::Round { axis: 2, radius: 0.5, half: 0.0, depth: 0.5 }),
+            ("a lying cylinder half full", Shape::Round { axis: 0, radius: 0.15, half: 0.5, depth: 0.0 }),
+        ] {
+            println!("{what}: {:.4}", crest(shape, 1, 0.5 * tank(shape).whole([0.0; 3], [1.0; 3])));
+        }
+        assert!(worst < 0.02, "{worst}");
+    }
+
+    /// Two waves of one frequency, and two others that are their mixtures: the
+    /// same number, where the crest of the first alone goes from 2 to 4 in a
+    /// square box.
+    #[test]
+    fn it_is_no_matter_which_of_two_waves_was_found() {
+        let n = 32;
+        let place = |i: usize| (i as f64 + 0.5) / n as f64 - 0.5;
+        let field = |f: &dyn Fn(f64, f64) -> f64| (0..n * n).map(|c| f(place(c % n), place(c / n))).collect::<Vec<_>>();
+        let pi = std::f64::consts::PI;
+        let disc = |x: f64, z: f64| x.hypot(z) < 0.5;
+        for (what, top, a, b) in [
+            ("square box", field(&|_, _| 1.0), field(&|x, _| (pi * x).sin()), field(&|_, z| (pi * z).sin())),
+            // near enough to J1 for this
+            ("disc", field(&|x, z| f64::from(u8::from(disc(x, z)))), field(&|x, z| x * (1.0 - 1.13 * (x * x + z * z))), field(&|x, z| z * (1.0 - 1.13 * (x * x + z * z)))),
+        ] {
+            let (mut all, mut alone) = (Vec::new(), Vec::new());
+            for i in 0..12 {
+                let (s, c) = (0.131 * f64::from(i)).sin_cos();
+                let mix = |p: f64, q: f64| a.iter().zip(&b).map(|(a, b)| p * a + q * b).collect::<Vec<_>>();
+                let (u, v) = (mix(c, s), mix(-s, c));
+                all.push(crest_of(&top, [&u, &v]));
+                alone.push(crest_of(&top, [&u, &u]));
+            }
+            let ends = |v: &[f64]| (v.iter().copied().fold(f64::MAX, f64::min), v.iter().copied().fold(0.0, f64::max));
+            let ((lo, hi), one) = (ends(&all), ends(&alone));
+            println!("{what}: {lo:.4} to {hi:.4}; of one wave alone {:.4} to {:.4}", one.0, one.1);
+            assert!(hi / lo - 1.0 < 2e-3, "{what}: {lo} to {hi}");
+        }
     }
 }

@@ -19,6 +19,9 @@ import { isNum, isObj, obj, type Json } from './tankJson'
 import { newTankPressure, readTankPressure, TANK_PRESSURE, tankPressureOffer, tankPressureRule, tankTakesMg, withTankPreconditioner } from './tankPressure'
 import { TANK_BREAKING, TANK_BUSY, TANK_FAST_SPEED, TANK_SPEED, tankFastTime, tankStepTime } from './tankSpeed'
 import { BULK_SUPERHEAT, tankBoilingBar, tankTooWarm } from './tankBoiling'
+import { tankMixingBar } from './tankMixing'
+import { tankStart, tankWarmRegions } from './tankStart'
+import { tankOwnPeriods, type TankOwn } from './tankOwn'
 import { isPointName, TANK_MAX_POINTS, tankMayShut, tankPointNear, tankPointOn, tankPointPlace, tankShutPlates } from './tankLoads'
 import { TANK_SEA_PEAKS, tankSeaFrom } from './tankSea'
 import { speedsLike, type RunSpeed } from './runSpeeds'
@@ -83,6 +86,7 @@ export const TankFormSchema = z.object({
   baffles: z.array(BaffleSchema),
   top: z.enum(['closed', 'open']),
   level: z.number().nullable().describe('Height of the liquid above the lowest point of the tank, m; null = the file sets the start otherwise'),
+  startAsWritten: z.boolean().default(false).describe("The file states the temperatures of the start in boxes of its own, which the form cannot hold and leaves as they are: `level` is then null, and liquidT and gasT below are what those boxes come to, the liquid's at its surface and the gas's mean"),
   cells: z.tuple([z.number().int(), z.number().int(), z.number().int()]).describe('[along, across, up]'),
   liquid: PhaseSchema,
   gas: PhaseSchema,
@@ -102,6 +106,7 @@ export const TankFormSchema = z.object({
       renewal: z.enum(['breaking', 'none']).nullable().describe('With layer age. null = not stated, and then "breaking" in both programs'),
       boiling: z.boolean().default(false).describe('Liquid boils at walls that are hot enough (vof.phaseChange.boiling "poolBoiling"; ofgpu-ultrafast alone). Needs the fluid by name and a wall that passes heat'),
       bulkSuperheat: z.number().positive().nullable().default(null).describe('With boiling: how far above boiling the liquid itself may be, K; null = the 2 of the program'),
+      mixing: z.boolean().default(false).describe('What waves that do not break mix into the thin warm layer is counted (vof.phaseChange.mixing "waves"; ofgpu-ultrafast alone). A law from small tanks; needs layer age and renewal not none'),
     })
     .nullable(),
   closed: z
@@ -248,7 +253,7 @@ export function withTankClosed(f: TankForm, on: boolean): TankForm {
 /** The form with water or another fluid's round numbers. The start: the liquid 1 K above boiling, the gas at boiling. */
 export function withTankFluid(f: TankForm, id: TankFluid['id']): TankForm {
   const q = TANK_FLUIDS.find((x) => x.id === id)!
-  const heat = f.evaporation && q.boiling ? { ...f.evaporation, boilingT: q.boiling.T, latentHeat: q.boiling.latentHeat, liquidT: tidy(q.boiling.T + 1), gasT: q.boiling.T } : null
+  const heat = f.evaporation && q.boiling ? { ...f.evaporation, boilingT: q.boiling.T, latentHeat: q.boiling.latentHeat, ...(f.startAsWritten ? {} : { liquidT: tidy(q.boiling.T + 1), gasT: q.boiling.T }) } : null
   const closed = f.closed && heat ? { ...f.closed, pressure: ROUND_PRESSURE[id] ?? null } : null
   return { ...f, liquid: { ...q.liquid }, gas: { ...q.gas }, sigma: q.sigma, evaporation: heat, fluid: null, closed, buoyancy: f.buoyancy && heat !== null, beta: null }
 }
@@ -274,7 +279,7 @@ export function withTankSaturated(f: TankForm, t: TankSaturated): TankForm {
     ...f, liquid: phase('liquid', liquidName), gas: phase('gas', gasName), sigma: own.has('sigma') ? f.sigma : t.sigma,
     evaporation: heat && {
       ...heat, boilingT, latentHeat: own.has('evaporation.latentHeat') ? heat.latentHeat : t.latentHeat,
-      liquidT: kelvin(boilingT + (old ? heat.liquidT - heat.boilingT : 1)), gasT: kelvin(boilingT + (old ? heat.gasT - heat.boilingT : 0)),
+      ...(f.startAsWritten ? {} : { liquidT: kelvin(boilingT + (old ? heat.liquidT - heat.boilingT : 1)), gasT: kelvin(boilingT + (old ? heat.gasT - heat.boilingT : 0)) }),
     },
     fluid: { ...t, named: f.fluid?.named ?? false },
     closed: f.closed && { ...f.closed, pressure: null }, beta: old ? f.beta : null,
@@ -285,7 +290,7 @@ export function withTankSaturated(f: TankForm, t: TankSaturated): TankForm {
 export function withTankEvaporation(f: TankForm, on: boolean): TankForm {
   if (!on) return { ...f, evaporation: null, closed: null, buoyancy: false, beta: null }
   const wall: TankWall = f.wall.kind === 'unstated' ? { kind: 'insulated' } : f.wall
-  const start = (T: number, latentHeat: number): TankForm['evaporation'] => ({ boilingT: T, latentHeat, liquidT: kelvin(T + 1), gasT: kelvin(T), layer: 'age', layerAge: 0, renewal: null, boiling: false, bulkSuperheat: null })
+  const start = (T: number, latentHeat: number): TankForm['evaporation'] => ({ boilingT: T, latentHeat, liquidT: kelvin(T + 1), gasT: kelvin(T), layer: 'age', layerAge: 0, renewal: null, boiling: false, bulkSuperheat: null, mixing: false })
   const t = f.fluid
   if (t) return { ...f, wall, liquid: { ...f.liquid, cp: f.liquid.cp ?? t.liquid.cp, kappa: f.liquid.kappa ?? t.liquid.kappa }, gas: { ...f.gas, cp: f.gas.cp ?? t.vapour.cp, kappa: f.gas.kappa ?? t.vapour.kappa }, evaporation: start(t.TSat, t.latentHeat) }
   const q = TANK_FLUIDS.find((x) => x.id === tankFluidOf({ ...f, evaporation: null }))
@@ -561,19 +566,19 @@ export interface TankResonance {
   near: boolean
 }
 
-/** The own period that a move drives, s. `null` with the reason: the move throws the liquid no way, a slice has none fore and aft, or there is no free surface. */
-export function tankMoveOwn(f: TankForm, move: TankMove): { own: number; direction: 'along' | 'across' } | { own: null; why: 'drive' | 'slice' | 'surface' } {
+/** The own period that a move drives, s; with the plates where `own` has the program's. `null` with the reason: the move throws the liquid no way, a slice has none fore and aft, there is no free surface, or the file sets the start and the form does not know the level. */
+export function tankMoveOwn(f: TankForm, move: TankMove, counted?: TankOwn | null): { own: number; direction: 'along' | 'across' } | { own: null; why: 'drive' | 'slice' | 'start' | 'surface' } {
   const direction = TANK_MOVE_DRIVES[move]
   if (!direction) return { own: null, why: 'drive' }
   if (direction === 'along' && f.flat) return { own: null, why: 'slice' }
-  const own = tankPeriods(f)[direction]
-  return own === null ? { own, why: 'surface' } : { own, direction }
+  const own = tankOwnPeriods(f, counted)[direction]
+  return own === null ? { own, why: f.startAsWritten ? 'start' : 'surface' } : { own, direction }
 }
 /** An own period as it is shown and written into a motion. */
 export const tankOwnRounded = (own: number): number => Number(own.toPrecision(3))
 /** One motion set to the liquid's own period; its size and all else stay. The same form where there is no such period. */
-export function withTankOwnPeriod(f: TankForm, move: TankMove, i: number): TankForm {
-  const { own } = tankMoveOwn(f, move)
+export function withTankOwnPeriod(f: TankForm, move: TankMove, i: number, counted?: TankOwn | null): TankForm {
+  const { own } = tankMoveOwn(f, move, counted)
   if (own === null || !f.motion?.moves[move][i]) return f
   return { ...f, motion: { ...f.motion, moves: { ...f.motion.moves, [move]: f.motion.moves[move].map((h, k) => (k === i ? { ...h, period: tankOwnRounded(own) } : h)) } } }
 }
@@ -588,19 +593,18 @@ export const roundUp = (v: number): number => {
 /** A round tank's own period is good to 1.5 % (tank.test.ts): an end time that is offered keeps clear of that. */
 export const tankPeriodClear = (f: TankForm): number => (f.shape === 'box' ? 1 : 1.02)
 /** A moving tank whose run ends before five of the longest own period, as a map marks it, and an end time that would do. A sea is held against its own hundred waves. */
-export function tankShortRun(f: TankForm): { own: number; end: number } | null {
+export function tankShortRun(f: TankForm, counted?: TankOwn | null): { own: number; end: number } | null {
   const m = f.motion
   if (!m || m.sea || !(m.table || TANK_MOVES.some((k) => m.moves[k].some((h) => h.amplitude !== 0)))) return null
-  const { along, across } = tankPeriods(f)
-  const own = Math.max(along ?? 0, across ?? 0)
-  return own > 0 && f.endTime < TANK_OWN_PERIODS * own * (1 - 1e-9) ? { own, end: roundUp(tankPeriodClear(f) * TANK_OWN_PERIODS * own) } : null
+  const own = tankOwnPeriods(f, counted).longest
+  return own !== null && f.endTime < TANK_OWN_PERIODS * own * (1 - 1e-9) ? { own, end: roundUp(tankPeriodClear(f) * TANK_OWN_PERIODS * own) } : null
 }
 
 /** Every stated motion beside the own period it drives. */
-export function tankResonances(f: TankForm): TankResonance[] {
+export function tankResonances(f: TankForm, counted?: TankOwn | null): TankResonance[] {
   if (!f.motion) return []
   return TANK_MOVES.flatMap((move) => {
-    const q = tankMoveOwn(f, move)
+    const q = tankMoveOwn(f, move, counted)
     if (q.own === null) return []
     const { own: T, direction } = q
     return f.motion!.moves[move].filter((h) => h.amplitude !== 0).map((h) => ({ move, period: h.period, own: T, direction, near: Math.abs(h.period / T - 1) <= TANK_RESONANCE }))
@@ -772,7 +776,7 @@ export function readTankForm(source: unknown, table: TankSaturated | null = null
   const form: TankForm = {
     name: typeof json.name === 'string' && json.name ? json.name : 'tank',
     flat, shape, size: box, axis: 'along', radius: Math.min(box[1], box[2]) / 2, length: box[0], headDepth: 0,
-    baffles: [], top: 'closed', level: null, cells: ship(cells), liquid, gas,
+    baffles: [], top: 'closed', level: null, startAsWritten: false, cells: ship(cells), liquid, gas,
     sigma: isNum(vof.sigma) ? vof.sigma : 0,
     fluid: null, evaporation: null, closed: null, buoyancy: false, beta: null, wall: { kind: 'unstated' }, motion: null, loads: null, points: [], endTime: 1, pressureSolver: readTankPressure(json),
     accurateStep: isNum(obj(json.run).maxDeltaT) ? (obj(json.run).maxDeltaT as number) : null,
@@ -819,16 +823,20 @@ export function readTankForm(source: unknown, table: TankSaturated | null = null
   const initial = obj(json.initial)
   const regions = list(initial.regions).map(obj)
   const start = regions.length === 1 && initial.alpha === 0 && regions[0].alpha === 1 ? obj(regions[0].box) : null
+  form.startAsWritten = !start && tankWarmRegions(json) > 0
   if (isObj(vof.phaseChange)) {
     const q = vof.phaseChange
     if (q.model !== 'InterfaceHeat' || (q.kinetics !== undefined && q.kinetics !== null && q.kinetics !== 'none') || !isNum(q.TSat) || !isNum(q.latentHeat)) return no('evaporation', `the evaporation model ${String(q.model)}${q.kinetics ? ` with kinetics ${String(q.kinetics)}` : ''} is not the one the form sets (InterfaceHeat, the surface held at boiling)`)
     if (q.boiling !== undefined && q.boiling !== 'none' && q.boiling !== 'poolBoiling') return no('evaporation', `vof.phaseChange.boiling is ${JSON.stringify(q.boiling)}: the form knows "poolBoiling" and "none"`)
+    if (q.mixing !== undefined && q.mixing !== 'none' && q.mixing !== 'waves') return no('evaporation', `vof.phaseChange.mixing is ${JSON.stringify(q.mixing)}: the form knows "waves" and "none"`)
     if (!isNum(initial.T)) return no('evaporation', 'evaporation is on and initial.T is not stated')
+    const held = form.startAsWritten ? tankStart(json) : null
     form.evaporation = {
-      boilingT: q.TSat, latentHeat: q.latentHeat, gasT: initial.T, liquidT: start && isNum(regions[0].T) ? regions[0].T : initial.T,
+      boilingT: q.TSat, latentHeat: q.latentHeat, gasT: held?.gasT ? kelvin(held.gasT) : initial.T, liquidT: held?.liquid.length ? kelvin(held.liquid[0].T) : start && isNum(regions[0].T) ? regions[0].T : initial.T,
       layer: q.layer === 'age' ? 'age' : 'none', layerAge: isNum(q.initialAge) ? q.initialAge : 0,
       renewal: q.renewal === 'breaking' || q.renewal === 'none' ? q.renewal : null,
       boiling: q.boiling === 'poolBoiling', bulkSuperheat: q.boiling === 'poolBoiling' && isNum(q.bulkSuperheat) && q.bulkSuperheat > 0 ? q.bulkSuperheat : null,
+      mixing: q.mixing === 'waves',
     }
     const walls = t ? [t.T] : sides.filter((s, i) => s.kind === 'wall' && !(flat && i >= 4)).map((s) => s.T)
     const kinds = walls.map(readWall)
@@ -892,7 +900,7 @@ export function readTankForm(source: unknown, table: TankSaturated | null = null
   if (table && (named || !tankOwnNumbers({ ...form, fluid: { ...table, named } }).length)) form.fluid = { ...table, named }
   if (form.closed && form.fluid?.pressure === form.closed.pressure) form.closed.pressure = null
   // Without the key ofgpu-vof goes by the cells and ofgpu-ultrafast by the layer's age: the one that runs this tank counts.
-  if (form.evaporation && obj(vof.phaseChange).layer === undefined && tankAccurateBar(form)) form.evaporation.layer = 'age'
+  if (form.evaporation && obj(vof.phaseChange).layer === undefined && (tankAccurateBar(form) || form.evaporation.mixing)) form.evaporation.layer = 'age'
   return { ok: true, form, frame: { axes, flat } }
 }
 
@@ -1032,7 +1040,8 @@ function overlay(f: TankForm, json: Json | null, frame: TankFrame, topAsRead: Ta
   const wallNames = [...(f.shape === 'box' ? SIDES.filter((_, i) => !(flat && i >= 4) && !(f.top === 'open' && i === 2 * axes[2] + 1)).map((s) => names[s]) : ['tank']), ...f.baffles.map((_, i) => `baffle${i}`)]
   const loadPatches = f.loads?.patches?.length ? ((q) => (q.length ? q : null))(f.loads.patches.filter((p) => wallNames.includes(p))) : f.loads?.patches
 
-  const initial: Json = { T: heat ? heat.gasT : undefined }
+  // Boxes with temperatures of their own stay with the temperature they lie over.
+  const initial: Json = { T: heat && !(f.startAsWritten && isNum(obj(json?.initial).T)) ? heat.gasT : undefined }
   if (f.level !== null) {
     const old = obj(obj(list(obj(json?.initial).regions)[0]).box)
     const top = origin[2] + f.level
@@ -1061,7 +1070,7 @@ function overlay(f: TankForm, json: Json | null, frame: TankFrame, topAsRead: Ta
       phases: [phase(f.liquid, 0), phase(f.gas, 1)],
       sigma: f.sigma,
       motion: motion ?? undefined,
-      phaseChange: heat ? { model: 'InterfaceHeat', TSat: heat.boilingT, latentHeat: heat.latentHeat, layer: heat.layer, initialAge: heat.layer === 'age' && heat.layerAge ? heat.layerAge : undefined, renewal: heat.layer === 'age' ? (heat.renewal ?? undefined) : undefined, boiling: heat.boiling ? 'poolBoiling' : undefined, bulkSuperheat: heat.boiling ? (heat.bulkSuperheat ?? undefined) : undefined } : undefined,
+      phaseChange: heat ? { model: 'InterfaceHeat', TSat: heat.boilingT, latentHeat: heat.latentHeat, layer: heat.layer, initialAge: heat.layer === 'age' && heat.layerAge ? heat.layerAge : undefined, renewal: heat.layer === 'age' ? (heat.renewal ?? undefined) : undefined, boiling: heat.boiling ? 'poolBoiling' : undefined, bulkSuperheat: heat.boiling ? (heat.bulkSuperheat ?? undefined) : undefined, mixing: heat.mixing ? 'waves' : undefined } : undefined,
       gasSpace: f.closed ? { pressure: named ? undefined : (tankGasStart(f) ?? undefined), vent: f.closed.vent === null ? undefined : { setPressure: f.closed.vent } } : undefined,
       buoyancy: f.buoyancy || undefined,
       tank,
@@ -1132,7 +1141,7 @@ export function tankEdits(json: unknown, form: TankForm, table: TankSaturated | 
   let out: TankEdit[] = []
   const source = json as Json
   const full = read.form.fluid?.named ? withTankNumbers(source, read.form.fluid) : source
-  const f = { ...form, flat: read.form.flat }
+  const f = { ...form, flat: read.form.flat, ...(read.form.startAsWritten ? { startAsWritten: true, level: null } : {}) }
   const [was, r] = [read.form.fluid?.named ?? false, read.form]
   // A closed or buoyant tank whose file has numbers keeps them, unless buoyancy or boiling now needs what the name alone gives.
   const names = tankStatesName(f) && (f.fluid!.named || !(r.closed || r.buoyancy) || (f.buoyancy && f.beta === null) || f.evaporation?.boiling === true)
@@ -1156,7 +1165,7 @@ export function tankEdits(json: unknown, form: TankForm, table: TankSaturated | 
     return obj(T).type === 'inletOutlet' ? [e] : []
   })
   // Read as "age" for a tank that the fast program alone runs; once both can run it the key has to say so.
-  if (out.length && f.evaporation?.layer === 'age' && read.form.evaporation?.layer === 'age' && obj(obj(source.vof).phaseChange).layer === undefined && !tankAccurateBar(f)) out.push({ path: ['vof', 'phaseChange', 'layer'], value: 'age' })
+  if (out.length && f.evaporation?.layer === 'age' && read.form.evaporation?.layer === 'age' && obj(obj(source.vof).phaseChange).layer === undefined && !tankAccurateBar(f) && !f.evaporation.mixing) out.push({ path: ['vof', 'phaseChange', 'layer'], value: 'age' })
   // A form that is saved with evaporation states the walls: without T one program insulates them and the other holds them.
   if (out.length && f.evaporation && f.wall.kind === 'unstated') return tankEdits(json, { ...form, wall: { kind: 'insulated' } }, table)
   return out
@@ -1166,7 +1175,7 @@ export function tankEdits(json: unknown, form: TankForm, table: TankSaturated | 
 export function newTankForm(): TankForm {
   const q = TANK_FLUIDS[0]
   const f: TankForm = {
-    name: 'tank', flat: false, shape: 'box', size: [2, 1, 1], axis: 'along', radius: 0.5, length: 1, headDepth: 0.25, baffles: [], top: 'open', level: 0.5, cells: [80, 40, 40],
+    name: 'tank', flat: false, shape: 'box', size: [2, 1, 1], axis: 'along', radius: 0.5, length: 1, headDepth: 0.25, baffles: [], top: 'open', level: 0.5, startAsWritten: false, cells: [80, 40, 40],
     liquid: { ...q.liquid }, gas: { ...q.gas }, sigma: q.sigma, fluid: null, evaporation: null, closed: null, buoyancy: false, beta: null, wall: { kind: 'insulated' },
     motion: { pivot: [0, 0, 0], ramp: 2, table: null, sea: null, moves: { ...noMoves(), roll: [{ amplitude: 3, period: 2, phase: 0 }] } },
     loads: { about: null, patches: null }, points: [], endTime: 10, accurateStep: null, pressureSolver: newTankPressure(),
@@ -1176,7 +1185,7 @@ export function newTankForm(): TankForm {
 
 /** The new case's text: what the form states, and settings as in cases/sloshingTank.jsonc. */
 export function newTankCase(form: TankForm, schemaPath = '../docs/schema/case-1.json'): string {
-  const f: TankForm = { ...form, level: form.level ?? tankExtent(form)[2] / 2, wall: form.wall.kind === 'unstated' || form.wall.kind === 'asWritten' ? { kind: 'insulated' } : form.wall }
+  const f: TankForm = { ...form, startAsWritten: false, level: form.level ?? tankExtent(form)[2] / 2, wall: form.wall.kind === 'unstated' || form.wall.kind === 'asWritten' ? { kind: 'insulated' } : form.wall }
   const frame: TankFrame = { axes: f.flat ? [2, 0, 1] : [0, 1, 2], flat: f.flat }
   const named = tankStatesName(f)
   const states = overlay(f, null, frame, null, named)
@@ -1245,7 +1254,8 @@ const MOVE_WORDS: Record<TankMove, [string, string]> = { surge: ['앞뒤 이동'
 const short = (v: number, n = 3): string => String(Number(v.toPrecision(n)))
 
 /** Errors stop a save; warnings and the rest are shown beside the form. */
-export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = []): TankNote[] {
+/** `counted`: the own periods with the plates, by the program (tankOwn.ts). */
+export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = [], counted?: TankOwn | null): TankNote[] {
   const out: TankNote[] = []
   const add = (level: TankNoteLevel, code: string, ko: string, en: string) => out.push({ level, code, ko, en })
   const ext = tankExtent(f)
@@ -1265,10 +1275,15 @@ export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = []): TankNo
     else if (!(b.at > lo + h / 2 && b.at < hi - h / 2)) add('error', 'baffle', `칸막이 ${i + 1}: 위치 ${short(b.at)} m가 탱크 벽에 닿거나 밖에 있습니다.`, `Baffle ${i + 1}: its place, ${short(b.at)} m, is on a wall of the tank or outside.`)
   })
   const heat = f.evaporation
+  if (f.startAsWritten) add('info', 'startAsWritten', '처음 온도를 파일이 여러 영역으로 나누어 정한 케이스입니다. 설정 화면은 이것을 담지 못해 파일에 적힌 그대로 둡니다. 채운 양과 처음 온도는 파일에서 고치세요.', 'The file sets the temperatures of the start in regions of its own. The form cannot hold them and leaves them as they are in the file: change the fill and the temperatures at the start there.')
   if (heat) {
     if ([f.liquid, f.gas].some((p) => !p.cp || !p.kappa)) add('error', 'heatNumbers', '증발을 계산하려면 액체와 기체의 비열과 열전도도가 필요합니다.', 'Evaporation needs the specific heat and the conductivity of both fluids.')
     if (heat.layer === 'none') add('warning', 'layer', '표면 바로 아래의 얇은 온도층을 계산하지 않습니다. 칸이 그 층보다 크면 증발량이 크게 어긋납니다. 빠른 계산은 이 설정을 받지 않습니다.', "The thin warm layer under the surface is left to the cells; on cells wider than the layer the evaporation is far off. The fast program refuses this setting.")
     if (heat.liquidT <= heat.boilingT) add('info', 'cold', '액체가 끓는점보다 따뜻하지 않아 액체의 열로는 증발하지 않습니다.', "The liquid is not above its boiling point, so its own heat evaporates nothing.")
+    const mixes = heat.mixing ? tankMixingBar(f) : null
+    if (mixes === 'renewal') add('error', 'mixingRenewal', '"파도가 수면 아래를 섞음"은 부서지지 않는 수면의 식이라, 수면이 부서질 때 새 액체로 바뀌는 몫도 함께 넣어야 합니다. 둘 중 하나를 바꾸세요.', '"Waves mix the warm layer" is the law of a surface that does not break; new liquid where the surface breaks has to be counted beside it. Change one of the two.')
+    else if (mixes === 'layer') add('error', 'mixingLayer', '"파도가 수면 아래를 섞음"은 수면 아래 얇은 온도층을 지난 시간으로 셈할 때만 됩니다.', '"Waves mix the warm layer" needs the thin warm layer under the surface counted by its age.')
+    else if (heat.mixing) add('info', 'mixing', '부서지지 않는 파도가 수면 아래 온도층을 섞는 몫을 넣습니다. 작은 탱크에서 잰 아홉 개의 값으로 만든 식이라 배의 탱크에서는 확인되지 않았고, 식을 만들 때 쓰지 않은 실험에서는 훨씬 모자랐습니다. 결과 화면에서 이 몫을 뺀 계산도 함께 돌려 두 값을 보세요. 두 값은 한계가 아니며, 실제 값은 둘보다 클 수 있습니다. 정확한 계산에는 이 식이 없어, 파도가 층을 섞은 계산의 검증은 액체의 움직임만 견주고 증발량은 견주지 않습니다.', 'What waves that do not break mix into the warm layer under the surface is counted. The law is from nine measurements in small tanks and has not been tested in a ship\'s; in an experiment it was not made from it fell far short. Compute it without that too, on the results page, and look at both values. The two are no bounds: the true value can be larger than both. The accurate solver has no such law: where waves did mix the layer, the check compares the motion of the liquid and leaves the evaporated mass out.')
     if (tankTooWarm(f)) add('error', 'tooWarm', `액체가 끓는점보다 ${short(heat.liquidT - heat.boilingT)} K 뜨거워 저절로 끓습니다. 이 계산은 벽에서 끓는 것만 풀고, 액체가 끓는점보다 ${short(heat.bulkSuperheat ?? BULK_SUPERHEAT)} K 넘게 뜨거우면 시작하지 않습니다. 처음 액체 온도를 낮추세요.`, `The liquid is ${short(heat.liquidT - heat.boilingT)} K above boiling and would boil by itself. Boiling is solved at the walls alone, and with liquid more than ${short(heat.bulkSuperheat ?? BULK_SUPERHEAT)} K above boiling the run does not start. Lower the temperature of the liquid at the start.`)
     if (f.wall.kind === 'unstated') add('warning', 'wall', '벽의 온도 조건이 파일에 없습니다. 빠른 계산은 단열로, 정확한 계산은 처음 온도로 고정한 벽으로 풀어 서로 다른 문제가 됩니다. 고쳐서 저장하면 단열로 적습니다.', 'The file states nothing for the walls. The fast program insulates them and the accurate one holds them at their first temperature: two different problems. Saving a change writes them as insulated.')
   }
@@ -1315,14 +1330,14 @@ export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = []): TankNo
   })
   if (out.some((n) => n.level === 'error')) return out
 
-  for (const r of tankResonances(f).filter((r) => r.near)) {
+  const own = tankOwnPeriods(f, counted)
+  for (const r of tankResonances(f, counted).filter((r) => r.near)) {
     const [ko, en] = MOVE_WORDS[r.move]
     add('warning', 'resonance', `${ko} 주기 ${short(r.period)} s가 액체의 고유 주기 ${short(r.own)} s와 20 % 안으로 가깝습니다. 출렁임이 크게 자랄 수 있습니다.`, `The ${en} period, ${short(r.period)} s, is within 20 % of the liquid's own, ${short(r.own)} s: the sloshing can grow large.`)
   }
-  const brief = tankShortRun(f)
+  const brief = tankShortRun(f, counted)
   if (brief) add('warning', 'shortRun', `계산하는 시간 ${short(f.endTime)} s가 액체의 고유 주기 ${short(brief.own)} s의 다섯 배보다 짧습니다. 출렁임이 다 자라기 전에 끝나므로 결과로 말할 수 있는 것이 적습니다. ${brief.end} s 이상이면 됩니다.`, `The run, ${short(f.endTime)} s, is shorter than five of the liquid's own periods of ${short(brief.own)} s: it ends before the sloshing has grown and says little. ${brief.end} s or more would do.`)
   if (sea) {
-    const own = tankPeriods(f)
     for (const [T, ko, en] of [[own.along, '앞뒤', 'fore and aft'], [own.across, '좌우', 'from side to side']] as const) {
       if (T !== null && Math.abs(sea.Tp / T - 1) <= TANK_RESONANCE) add('warning', 'seaNear', `파도의 피크 주기 ${short(sea.Tp)} s가 액체가 ${ko}로 출렁이는 주기 ${short(T)} s와 20 % 안으로 가깝습니다. 출렁임이 크게 자랄 수 있습니다.`, `The sea's peak period, ${short(sea.Tp)} s, is within 20 % of the liquid's own ${en}, ${short(T)} s: the sloshing can grow large.`)
     }
@@ -1338,7 +1353,11 @@ export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = []): TankNo
   }
   if (offer === 'DIC') add('warning', 'pressureUnfit', '파일에 적힌 압력 풀이 방법(cartesianMG)은 칸막이 없는 상자 탱크에만 맞습니다. 이 모양에서는 ofgpu-vof가 받지 않으니 DIC로 바꾸세요. "빠르게"는 이 값을 읽지 않습니다.', 'The way the file solves the pressure (cartesianMG) fits a box without plates alone. In this shape ofgpu-vof refuses it: change it to DIC. "Fast" does not read it.')
   if (tankNamedBar(f)) add('info', 'named', '이 파일은 유체를 이름과 압력으로 적었습니다(vof.fluid). 빠른 계산과 검증은 그대로 됩니다. 정확한 계산만 따로 하려면 숫자로 바꿔 써야 합니다.', 'This file states its fluid by name and pressure (vof.fluid). The fast run and the check take it as it is; the accurate program on its own needs the numbers written out.')
-  if (f.baffles.length) add('info', 'platesPeriod', '고유 주기는 칸막이가 없는 탱크의 값입니다.', "The liquid's own period is that of the tank without its baffles.")
+  if (own.counted ? own.plain.length > 1 : f.baffles.length) add('info', 'platesPeriod', '고유 주기는 칸막이가 없는 탱크의 값입니다.', "The liquid's own period is that of the tank without its baffles.")
+  else if (own.plain.length) {
+    const [ko, en] = own.plain[0] === 'along' ? ['앞뒤', 'fore and aft'] : ['좌우', 'from side to side']
+    add('info', 'platesPeriod', `액체가 ${ko}로 출렁이는 고유 주기는 칸막이가 없는 탱크의 값입니다. 칸막이가 있으면 더 길고, 가장 긴 고유 주기는 ${short(own.longest!)} s입니다.`, `The liquid's own period ${en} is that of the tank without its baffles; with them it is longer. The longest of all is ${short(own.longest!)} s.`)
+  } else if (own.counted) add('info', 'platesCounted', '고유 주기는 칸막이까지 넣고 프로그램이 셈한 값입니다.', "The liquid's own period is the program's, with the baffles counted.")
   if (gas) add('info', 'closed', '밀폐 탱크는 빠른 계산만 풉니다. 정확한 계산은 기체 압력이 일정하다고 보기 때문입니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program runs a closed tank: the accurate one holds the pressure of the gas. The check compares the fast program with itself on finer cells: a test of the cells, not a second opinion.')
   else if (f.buoyancy) add('info', 'buoyancy', '부력은 빠른 계산에만 있습니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program has buoyancy. The check compares it with itself on finer cells: a test of the cells, not a second opinion.')
   else if (tankAccurateBar(f) === 'walls') add('info', 'walls', '이런 벽은 빠른 계산만 풉니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program knows such walls. The check compares it with itself on finer cells: a test of the cells, not a second opinion.')
@@ -1380,6 +1399,9 @@ export const tankNeedsFast = (f: TankForm): boolean => tankAccurateBar(f) !== nu
 /** ofgpu-vof does not read a fluid's name: started on its own it needs the numbers; `verify` writes them out for it. */
 export const tankNamedBar = (f: TankForm): boolean => !OFGPU_VOF_READS_FLUID && f.fluid !== null && f.fluid.named && !f.closed && !f.buoyancy && !(f.evaporation && (f.evaporation.boiling || isWallFastOnly(f.wall)))
 
+/** ofgpu-vof does not read vof.phaseChange.mixing either; `verify` takes it out and leaves the evaporated mass unjudged. */
+export const tankMixesBar = (f: TankForm): boolean => f.evaporation?.mixing === true && !tankAccurateBar(f)
+
 /** Why ofgpu-vof refuses this tank: it holds the gas's pressure, has no buoyancy inside a phase, knows no wall with a history or boiling, reads no vof.tank, and evaporates only where a side lets the vapour out. */
 export function tankAccurateBar(f: TankForm): 'closed' | 'buoyancy' | 'walls' | 'shape' | 'sealed' | null {
   if (f.closed) return 'closed'
@@ -1390,20 +1412,20 @@ export function tankAccurateBar(f: TankForm): 'closed' | 'buoyancy' | 'walls' | 
 }
 
 /** The form in a few lines for the agent: sizes, amounts and periods, computed. */
-export function tankSummary(f: TankForm, speeds: readonly RunSpeed[] = []): Record<string, unknown> {
+export function tankSummary(f: TankForm, speeds: readonly RunSpeed[] = [], counted?: TankOwn | null): Record<string, unknown> {
   const whole = tankVolume(f, tankExtent(f)[2])
   const filled = f.level === null ? null : tankVolume(f, f.level)
-  const own = tankPeriods(f)
+  const own = tankOwnPeriods(f, counted)
   const cost = tankCost(f, 0, speeds)
   const told = (c: TankCostRange) => (c.measured ? { quickest: Number(c.quiet.toPrecision(2)), slowest: Number(c.busy.toPrecision(2)), from: 'earlier runs of this program on this kind of tank, measured on this computer' } : { onAQuietCard: Number(c.quiet.toPrecision(2)), onABusyCard: Number(c.busy.toPrecision(2)) })
   return {
     extentAlongAcrossUp_m: tankExtent(f), tankVolume_m3: Number(whole.toPrecision(5)), liquidVolume_m3: filled === null ? null : Number(filled.toPrecision(5)),
     fillPercentOfVolume: filled === null ? null : Number(((100 * filled) / whole).toPrecision(4)), liquidMass_kg: filled === null ? null : Number((filled * f.liquid.rho).toPrecision(5)),
     cells: cost.cells, cellSize_m: tankCellSize(f).map((v) => Number(v.toPrecision(4))),
-    ownPeriod_s: { along: own.along && Number(own.along.toPrecision(4)), across: own.across && Number(own.across.toPrecision(4)) },
+    ownPeriod_s: { along: own.along && Number(own.along.toPrecision(4)), across: own.across && Number(own.across.toPrecision(4)), ...(f.baffles.length ? { longest: own.longest && Number(own.longest.toPrecision(4)), plates: own.counted ? (own.plain.length ? `counted by ofgpu-ultrafast in the longest; left out ${own.plain.join(' and ')}, where it is longer than this` : 'counted, by ofgpu-ultrafast') : 'left out: with them it is longer' } : {}) },
     estimatedWallTime_s: { fast: { ...told(cost.fast), ifTheSurfaceBreaks: `up to ${TANK_BREAKING} times as long; it cannot be known before the run` }, accurate: tankNeedsFast(f) ? null : told(cost.accurate), pressureSolver: f.pressureSolver?.preconditioner ?? null, note: 'rough estimates; where they are not said to be of this computer, from speeds measured on an RTX 5070 Ti; accurate: the two ends of a range, say both' },
     fluid: tankFluidOf(f) ?? 'custom', ...(f.fluid && tankFluidOf(f) === f.fluid.name ? { pressure_bar: barOf(f.fluid.pressure), boilingT_K: f.fluid.TSat, fluidByNameInCase: f.fluid.named, numbersNotOfTheTable: tankOwnNumbers(f) } : {}),
-    gasPressure: f.closed ? { closed: true, start_bar: tankGasStart(f) && barOf(tankGasStart(f)!), vent_bar: f.closed.vent && barOf(f.closed.vent) } : 'held', buoyancy: f.buoyancy, wallBoiling: f.evaporation?.boiling ? { computed: true, liquidMayBeAboveBoiling_K: f.evaporation.bulkSuperheat ?? BULK_SUPERHEAT } : { computed: false, cannotBecause: tankBoilingBar(f) }, onlyFastSolver: tankAccurateBar(f), ...(f.motion?.sea ? { sea: { lengthInPeakPeriods: Number((f.endTime / f.motion.sea.Tp).toPrecision(3)), wavesCome: tankSeaFrom(f.motion.sea.heading, 'en'), accurateAlone: 'no: only ofgpu-ultrafast-verify hands ofgpu-vof this motion, as a table' } } : {}),
+    gasPressure: f.closed ? { closed: true, start_bar: tankGasStart(f) && barOf(tankGasStart(f)!), vent_bar: f.closed.vent && barOf(f.closed.vent) } : 'held', buoyancy: f.buoyancy, wallBoiling: f.evaporation?.boiling ? { computed: true, liquidMayBeAboveBoiling_K: f.evaporation.bulkSuperheat ?? BULK_SUPERHEAT } : { computed: false, cannotBecause: tankBoilingBar(f) }, waveMixing: f.evaporation?.mixing ? { computed: true, onlyFastSolver: true } : { computed: false, cannotBecause: tankMixingBar(f) }, onlyFastSolver: tankAccurateBar(f), ...(f.motion?.sea ? { sea: { lengthInPeakPeriods: Number((f.endTime / f.motion.sea.Tp).toPrecision(3)), wavesCome: tankSeaFrom(f.motion.sea.heading, 'en'), accurateAlone: 'no: only ofgpu-ultrafast-verify hands ofgpu-vof this motion, as a table' } } : {}),
     loads: f.loads ? { computed: true, momentsAbout_m: f.loads.about ?? f.motion?.pivot ?? [0, 0, tidy(tankExtent(f)[2] / 2)] } : { computed: false }, pressurePoints: f.points,
   }
 }

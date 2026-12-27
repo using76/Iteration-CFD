@@ -74,6 +74,14 @@ pub mod dom_quad;
 /// specular symmetry - and the M-matrix property the step scheme gives.
 pub mod dom;
 
+/// The same rows solved in the order in which each direction's ray meets the
+/// cells, without iterating on a direction (SPEC-LIT §136.10).
+pub mod dom_sweep;
+
+/// That order on any mesh: the levels of each direction's graph, and the faces
+/// that lag where the graph has a cycle (SPEC-LIT §136.10).
+pub mod sweep_order;
+
 /// The weighted sum of grey gases (SPEC-LIT §136.4, §136.9): Bordbar 2021's
 /// user-supplied coefficient file read and digest-checked, the grey gases'
 /// `a_i` and `kappa_i` from `T`, `X_H2O` and `X_CO2` with the fitted range

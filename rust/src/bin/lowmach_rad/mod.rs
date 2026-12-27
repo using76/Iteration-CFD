@@ -30,7 +30,8 @@ use ofgpu::field::{BcKind, GpuScalarField};
 use ofgpu::io::case::{LinearSolverKind, Preconditioner, SolverControls};
 use ofgpu::io::case_rad::LoweredRadiation;
 use ofgpu::io::fields::{RawScalarField, RawVectorField};
-use ofgpu::radiation::dom::{DomControls, DomMedium, DomSolve};
+use ofgpu::radiation::dom::{DomControls, DomMedium};
+use ofgpu::radiation::dom_sweep::{Dom, DomMethod, SweepControls};
 use ofgpu::radiation::dom_quad::Quadrature;
 use ofgpu::radiation::p1::{P1, P1Medium};
 use ofgpu::radiation::{RadiationModel, SIGMA_SB};
@@ -64,7 +65,7 @@ pub struct RadiationEnd {
 /// The one radiation solve a run carries: CHR-18's P1 or CHR-20/21's fvDOM.
 enum Solver {
     P1(P1),
-    Dom(DomSolve),
+    Dom(Dom),
 }
 
 /// Radiation as `ofgpu-lowmach` runs it (SPEC-LIT 137.8). Built once, before
@@ -155,25 +156,25 @@ impl CaseRadiation {
                 let medium = DomMedium::from_config(&rad.config)?;
                 // The default quadrature is S4 (SPEC-LIT 137.2's table).
                 let quad = Quadrature::from_name(rad.quadrature.as_deref().unwrap_or("S4"))?;
-                let mut ctrl = DomControls::default();
-                ctrl.linear = num.solver("Ii", ctrl.linear)?;
                 // The sweep tolerance and cap are the case's when it gave
                 // them, else the library's own defaults.
-                if let Some(v) = rad.scatter_tol {
-                    ctrl.tol = v;
-                }
-                if let Some(v) = rad.max_sweeps {
-                    ctrl.max_sweeps = v;
-                }
-                Solver::Dom(DomSolve::new(
-                    gpu,
-                    hm,
-                    m,
-                    &medium,
-                    &quad,
-                    &rad.dom_patches(hm)?,
-                    ctrl,
-                )?)
+                let method = if rad.sweep {
+                    let d = SweepControls::default();
+                    DomMethod::Sweep(SweepControls {
+                        tol: rad.scatter_tol.unwrap_or(d.tol),
+                        max_sweeps: rad.max_sweeps.unwrap_or(d.max_sweeps),
+                        per_step: rad.directions_per_step,
+                        ..d
+                    })
+                } else {
+                    let d = DomControls::default();
+                    DomMethod::Krylov(DomControls {
+                        linear: num.solver("Ii", d.linear)?,
+                        tol: rad.scatter_tol.unwrap_or(d.tol),
+                        max_sweeps: rad.max_sweeps.unwrap_or(d.max_sweeps),
+                    })
+                };
+                Solver::Dom(Dom::new(gpu, hm, m, &medium, &quad, &rad.dom_patches(hm)?, method)?)
             }
             RadiationModel::ViewFactor => {
                 return Err(Error::Config(
@@ -266,6 +267,9 @@ impl CaseRadiation {
                 Solver::P1(p) => {
                     p.solve(gpu, m, t)?;
                 }
+                // SPEC-LIT 136.10: a run's first solve sweeps every direction,
+                // whatever part of them the ones after it sweep.
+                Solver::Dom(Dom::Sweep(d)) if d.parts() > 0 && self.solves > 0 => d.step(gpu, m, t)?,
                 Solver::Dom(d) => {
                     d.solve(gpu, m, t)?;
                 }
@@ -538,8 +542,15 @@ impl CaseRadiation {
             RadiationModel::P1 => "P1",
             _ => "fvDOM",
         };
+        let sweep = match &self.solver {
+            Solver::Dom(Dom::Sweep(d)) => {
+                let part = if d.parts() > 0 { format!(", 1/{} of them a solve", d.parts()) } else { String::new() };
+                format!("\nradiation: {}{part}", d.plan())
+            }
+            _ => String::new(),
+        };
         format!(
-            "radiation: {} medium, kappa {} 1/m, solve every {} ({} wall faces balanced)",
+            "radiation: {} medium, kappa {} 1/m, solve every {} ({} wall faces balanced){sweep}",
             model,
             crate::common::g(f64::from(self.kappa)),
             self.every,
@@ -550,13 +561,14 @@ impl CaseRadiation {
 
 /// SPEC-LIT 137.8's refusals of what radiation cannot ride with:
 /// a `motion` block or `-rigidBody` (the radiation geometry is built once),
-/// and `every > 1` with `-restartFrom` (the solve phase is not in the
-/// checkpoint).
+/// `every > 1` with `-restartFrom` (the solve phase is not in the
+/// checkpoint), and `directionsPerStep` with that or in a steady run.
 pub fn refuse_combinations(
     rad: Option<&LoweredRadiation>,
     motion: bool,
     rigid_body: bool,
     restart: bool,
+    transient: bool,
 ) -> Result<()> {
     let Some(rad) = rad else { return Ok(()) };
     if motion {
@@ -581,6 +593,22 @@ pub fn refuse_combinations(
              solved for (SPEC-LIT 137.8)",
             rad.every
         )));
+    }
+    if !transient && rad.directions_per_step.is_some() {
+        return Err(Error::Config(
+            "radiation: directionsPerStep is refused in a steady run - it \
+             spreads the directions over time steps, and a steady run has none \
+             (SPEC-LIT 136.10)"
+                .to_string(),
+        ));
+    }
+    if restart && rad.directions_per_step.is_some() {
+        return Err(Error::Config(
+            "radiation: directionsPerStep with -restartFrom is refused - the \
+             intensities the other directions keep are not in the checkpoint \
+             (SPEC-LIT 136.10)"
+                .to_string(),
+        ));
     }
     // SPEC-LIT 137.9: the enclosure's relaxed irradiation is not in the
     // checkpoint either - `S2s`'s `h_old` starts at zero, so a resumed run

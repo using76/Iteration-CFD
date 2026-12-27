@@ -69,6 +69,7 @@ check('every tool has a schema', (list.result?.tools ?? []).every((t) => t.input
 const says = (name) => (list.result?.tools ?? []).find((t) => t.name === name)?.description ?? ''
 check('the boil-off caveat stands in ofgpu_solve, ofgpu_verify and ofgpu_map', ['ofgpu_solve', 'ofgpu_verify', 'ofgpu_map'].every((n) => /length of the run.*never a ship's daily boil-off rate/.test(says(n))))
 check('a closed tank, buoyancy, boiling and walls with an outside are sent to finerCells', /vof\.gasSpace.*vof\.buoyancy.*phaseChange\.boiling.*externalConvection.*finerCells/.test(says('ofgpu_verify')))
+check('what waves mix is named, with both values and that they are no bounds, and that ofgpu_verify leaves the mass out', /phaseChange\.mixing.*1\.3 to 4\.3 times.*no bounds, the true value can be larger/.test((list.result?.tools ?? []).find((t) => t.name === 'ofgpu_solve')?.inputSchema.properties.solver.description ?? '') && /phaseChange\.mixing.*evaporated mass/.test(says('ofgpu_verify')))
 check('the loads and pressure points are named, and a peak is not to be quoted', /vof\.loads.*vof\.pressurePoints.*grows as the cells shrink.*never quote/.test((list.result?.tools ?? []).find((t) => t.name === 'ofgpu_solve')?.inputSchema.properties.solver.description ?? '') && /vof\.loads.*vof\.pressurePoints.*taken out/.test(says('ofgpu_verify')))
 
 const cases = await call('tools/call', { name: 'ofgpu_list_cases', arguments: {} })

@@ -499,6 +499,10 @@ pub const REGISTRY: &[(&str, Stance)] = &[
         Stance::Gate("dom_replays_under_capture"),
     ),
     (
+        "src/radiation/dom_sweep.rs",
+        Stance::Gate("the_sweep_replays_under_capture"),
+    ),
+    (
         "src/radiation/p1.rs",
         Stance::Gate("p1_solve_replays_under_capture"),
     ),

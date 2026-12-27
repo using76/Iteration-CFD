@@ -1,7 +1,7 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
 // How fast the finished runs of this computer went (GUI-14), kept in the studio's own data folder: numbers, the program and
-// the card, never the path or the name of a case.
+// the card, and since GUI-15 which physics and options it had; never the path or the name of a case.
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { RUN_SPEEDS_KEPT, type RunSpeed } from '@cfd/shared'

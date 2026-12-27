@@ -44,6 +44,12 @@ FN float layerDistance(float L, float a, float r) {
     return (erff(x) + expm1f(-y) / (x * 1.7724538509f)) * (w * 1.7724538509f);
 }
 
+// Waves that do not break mix the liquid as if it conducted Nu times as well: its
+// heat runs on a clock that goes as much faster (THEORY.md 9.2), and tau is that
+// clock's. The gas's goes on as it was, and tau with it where there is one alone.
+FN float mixOf(int ph) { return ph ? 1.f : G.ctl->mix; }
+FN bool twoAges() { if constexpr (CLOSED) return true; else return G.age[0] != nullptr; }
+
 // ---- the surface in a cell ------------------------------------------------
 
 // dV/dt of cutVolume: the plane's area over |m| (Euclid) in the unit cube.
@@ -138,7 +144,7 @@ FN float layerShare(const Column &c, int ph, int id, float r, float dt, float &A
     if (!(c.V > 0.f) || !(c.S > 0.f)) return 0.f;
     const float L = c.V / (c.S * k);
     // A film too thin to hold its heat for a step gives a quarter of it.
-    return fminf(kdOf(ph) * dt * (A * G.ctl->exchange) / (layerDistance(L, kdOf(ph), r) * c.V), 0.25f);
+    return fminf(kdOf(ph) * (dt * mixOf(ph)) * (A * G.ctl->exchange) / (layerDistance(L, kdOf(ph), r) * c.V), 0.25f);
 }
 
 // Mean of the layer's profile over the depth L, of the value far below.
@@ -193,7 +199,7 @@ FN float sweptHeat(const float *th, const float *a, int ph, int id, int x, int n
     const float v0 = share(ph, a[id]);
     float lo = fminf(t, surfaceT(ph)), hi = fmaxf(t, surfaceT(ph)), r = 0.f, wall = 0.f;
     auto seen = [&](float q) { lo = fminf(lo, q); hi = fmaxf(hi, q); };
-    const float g = kdOf(ph) * G.ctl->lam * G.rh[d] * G.rh[d];
+    const float g = kdOf(ph) * G.ctl->lam * G.rh[d] * G.rh[d], mixed = g * mixOf(ph);
     float gain[2] = {0.f, 0.f};
     for (int m = 0; m < 2; m++) {
         const int side = 2 * d + m;
@@ -203,7 +209,7 @@ FN float sweptHeat(const float *th, const float *a, int ph, int id, int x, int n
             if constexpr (SHAPED) b *= G.open[d][m ? q : id];
             if (b > MIXED_EPS) {
                 seen(th[q]);
-                gain[m] = g * b * (th[q] - t);
+                gain[m] = mixed * b * (th[q] - t);
             }
         } else if (G.tbc[side] == 1 || G.tbc[side] == 2) {
             const float w = v0 * (G.tbc[side] == 1 ? 2.f * g * (wallT(ph, G.tval[side][ph]) - t) : G.ctl->lam * G.rh[d] * wallFlux(ph, G.tval[side][ph]));

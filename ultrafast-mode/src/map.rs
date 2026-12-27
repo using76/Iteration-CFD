@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::case::{nine_digits, Case};
 use crate::compare::SPILL;
-use crate::history::{boiled, columns, gas_columns, heat_columns, write_program, History, NEAR};
+use crate::history::{boiled, columns, gas_columns, heat_columns, layer_mixing, write_program, History, NEAR};
 use crate::loads::{Reader, Record};
 use crate::report::{figure, Lang};
 use crate::solver::{check, Options, Solver};
@@ -61,10 +61,10 @@ const SEED: &str = "vof.motion.spectrum.seed";
 const MOVES: [&str; 6] = ["surge", "sway", "heave", "roll", "pitch", "yaw"];
 
 /// The columns after the values; a figure that a run does not have is empty.
-pub const FIGURES: [&str; 23] = [
+pub const FIGURES: [&str; 24] = [
     "trust", "warnings", "naturalPeriod", "time", "steps", "evaporatedMass", "meanRate", "peakRate", "peakRateAt", "borPerDay", "ventedMass",
     "pressureEnd", "largestAreaRatio", "brokenShare", "largestForce", "largestForceAt", "largestMoment", "largestMomentAt", "forceBalance", "lengthInTp",
-    "breakingRatio", "liquidHeight", "error",
+    "breakingRatio", "liquidHeight", "layerMixing", "error",
 ];
 /// What `-verify` adds after them: by whom, how far in time, the evaporated
 /// mass there of this solver and of the other, their difference as a share of
@@ -340,7 +340,7 @@ fn solve(case: Case, max_co: f64, dir: Option<&Path>, gone: &AtomicU64) -> Resul
     let (w1, still) = case.still(v0);
     let still = still * cell;
     let (mut last, mut largest, mut hottest, mut near) = (first, 0.0f64, 0.0f64, 0.0f64);
-    let mut made = vec![(0.0, 0.0)];
+    let (mut made, mut mixed) = (vec![(0.0, 0.0)], 0.0);
     let done = s.run_with(end, &mut |r, of| {
         if STOP.load(Ordering::Relaxed) {
             return stopped();
@@ -357,6 +357,7 @@ fn solve(case: Case, max_co: f64, dir: Option<&Path>, gone: &AtomicU64) -> Resul
             made.push((r.v[0], q.evaporated));
             near = near.max(q.near);
         }
+        mixed += layer_mixing(&case, r).unwrap_or(0.0) * r.v[15];
         hottest = hottest.max(r.v[63]);
         last = *r;
         gone.store((r.v[0] / end).to_bits(), Ordering::Relaxed);
@@ -403,7 +404,8 @@ fn solve(case: Case, max_co: f64, dir: Option<&Path>, gone: &AtomicU64) -> Resul
         say(peak.map(|p| p.0)), say(peak.map(|p| p.1)), say(bor), say(vented), say(gas.map(|g| g[0])),
         say((still > 0.0).then(|| largest / still)), say(heat.map(|q| q.broke / end)),
         say(most.map(|m| m.0.value)), say(most.map(|m| m.0.t)), say(most.map(|m| m.1.value)), say(most.map(|m| m.1.t)),
-        say(most.map(|m| m.2.worst.value)), say(sea.map(|s| end / s.tp)), say(heat.map(|_| near)), say(case.stands().map(|s| s.0)), String::new(),
+        say(most.map(|m| m.2.worst.value)), say(sea.map(|s| end / s.tp)), say(heat.map(|_| near)), say(case.stands().map(|s| s.0)),
+        say(layer_mixing(&case, &last).map(|_| mixed / end)), String::new(),
     ])
 }
 
@@ -639,7 +641,7 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
         }
     }
     replace(&out.join("map.csv"), &csv(&cli.axes, &rows))?;
-    write(&out.join("map.md"), report(&cli, &case, &rows).as_bytes())?;
+    write(&out.join("map.md"), report(&cli, &typed(args), &case, &rows).as_bytes())?;
     let (done, bad) = (rows.iter().filter(|r| r.figures.is_some()).count(), rows.iter().filter(|r| r.word("trust") == "failed").count());
     println!("{done} of {} rows, {bad} of them failed: {} and {}", rows.len(), out.join("map.csv").display(), out.join("map.md").display());
     if halted {
@@ -884,6 +886,7 @@ fn named(key: &str) -> [&'static str; 2] {
         "naturalPeriod" => ["고유 주기, s", "natural period, s"],
         "brokenShare" => ["부서진 시간의 비율", "share of the time broken"],
         "breakingRatio" => ["부서짐에 가까운 정도(1이면 부서짐)", "nearness to breaking (1 breaks)"],
+        "layerMixing" => ["파도가 섞은 온도층의 열 확산, 분자 확산의 몇 배(시간 평균)", "diffusivity of the layer that waves mix over the molecular one, mean of time"],
         _ => ["", ""],
     }
 }
@@ -943,8 +946,25 @@ fn spread(v: &[f64]) -> (f64, Option<f64>) {
     (mean, (v.len() > 1).then(|| (v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt()))
 }
 
+/// The command as it was typed, on one line, but for `-out`: that is where the
+/// report lies. What has a space in it stands in double quotes.
+fn typed(args: &[String]) -> String {
+    let mut line = "ofgpu-ultrafast map".to_string();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "-out" {
+            it.next();
+        } else if a.is_empty() || a.contains(char::is_whitespace) {
+            line += &format!(" \"{a}\"");
+        } else {
+            line += &format!(" {a}");
+        }
+    }
+    line
+}
+
 /// `map.md`.
-fn report(cli: &Cli, case: &Case, rows: &[Row]) -> String {
+fn report(cli: &Cli, command: &str, case: &Case, rows: &[Row]) -> String {
     let l = cli.lang;
     let mut s = String::new();
     let mut put = |line: &str| {
@@ -971,6 +991,7 @@ fn report(cli: &Cli, case: &Case, rows: &[Row]) -> String {
         ]));
     }
     put(&format!("`program`: {}\n", crate::program_name()));
+    put(&format!("`command`: `{command}`\n"));
     put(l.of(["| 바꾼 값 | |\n|---|---|", "| varied | |\n|---|---|"]));
     for a in &cli.axes {
         put(&format!("| `{}` | {} |", a.name, a.values.iter().map(f64::to_string).collect::<Vec<_>>().join(", ")));
@@ -989,7 +1010,7 @@ fn report(cli: &Cli, case: &Case, rows: &[Row]) -> String {
             codes => format!("{word} ({})", codes.split(';').map(|w| l.of(reason(w))).collect::<Vec<_>>().join(", ")),
         }
     };
-    for k in ["borPerDay", "evaporatedMass", "peakRate", "pressureEnd", "largestForce", "largestMoment", "largestAreaRatio", "breakingRatio", "brokenShare"] {
+    for k in ["borPerDay", "evaporatedMass", "peakRate", "pressureEnd", "largestForce", "largestMoment", "largestAreaRatio", "breakingRatio", "brokenShare", "layerMixing"] {
         if let Some(r) = by(rows, k).first().map(|i| &rows[*i]).filter(|r| r.get(k).is_some_and(|v| v != 0.0)) {
             put(&format!("| {} | {} | {} | {} |", l.of(named(k)), values(r), show(r.get(k)), yes(r)));
         }
@@ -1110,6 +1131,12 @@ fn report(cli: &Cli, case: &Case, rows: &[Row]) -> String {
             "- 가장 빠른 증발은 고유 주기 하나에 걸친 평균의 최댓값입니다. 처음부터 얇은 층(`initialAge` 0)으로 시작하면 첫 주기가 가장 빠르기 쉽습니다(`peakRateAt`).",
             "- The fastest evaporation is the largest mean over one natural period. A run that starts with a new layer (`initialAge` 0) tends to have it in its first period (`peakRateAt`).",
         ]));
+        if case.heat.as_ref().is_some_and(|q| q.mixing) {
+            put(l.of([
+                "- 부서지지 않는 파도가 표면 온도층을 섞는 몫(`mixing`)이 들어 있습니다. 작은 탱크의 측정 아홉 개에서 나온 식이라 큰 배의 탱크에서는 확인되지 않았고, `ofgpu-vof`에는 없습니다. 섞은 정도는 `map.csv`의 `layerMixing`입니다.",
+                "- What waves that do not break mix into the surface's layer (`mixing`) is in these figures: a law from nine measurements in small tanks, not tested in a ship's, and not in `ofgpu-vof`. `layerMixing` of `map.csv` says how much it was.",
+            ]));
+        }
     } else {
         put(l.of([
             "- 증발을 풀지 않은 케이스라 수면이 부서졌는지는 재지 않았습니다.",

@@ -5,7 +5,7 @@
 import { execFileSync } from 'node:child_process'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { newTankForm, OFGPU_VOF_READS_FLUID, TANK_CRYOGENS, TANK_FLUID_LINE, type TankCaseReply, type TankSaturated, type TankSaveReply } from '@cfd/shared'
+import { newTankCase, newTankForm, withTankEvaporation, OFGPU_VOF_READS_FLUID, TANK_CRYOGENS, TANK_FLUID_LINE, type TankCaseReply, type TankSaturated, type TankSaveReply } from '@cfd/shared'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { fakeDatasets, fakeHub, fakeRuns, makeWorkspace, type TempWorkspace } from '../agent/test-fakes.js'
 import { parseJsonc } from '../formats/casejsonc.js'
@@ -52,7 +52,7 @@ afterAll(async () => {
   await ws.cleanup()
 })
 
-const set = (over: Record<string, unknown>) => ({ path: 'cases/t.jsonc', create: true, example: null, fluid: null, pressure_bar: null, writeNumbers: null, shape: null, flat: null, size_m: null, cylinderAxis: null, radius_m: null, length_m: null, headDepth_m: null, baffles: null, top: null, closed: null, vent_bar: null, buoyancy: null, beta_per_K: null, fillPercent: null, level_m: null, cellSize_m: null, evaporation: null, liquidT_K: null, gasT_K: null, wall: null, wallValue: null, wallU_W_per_m2K: null, outsideT_K: null, wallHeatCapacity_J_per_m2K: null, wallStartT_K: null, wallLayer: null, boiling: null, bulkSuperheat_K: null, motion: null, sea: null, ramp_s: null, pivotHeight_m: null, endTime_s: null, loads: null, momentsAbout_m: null, pressurePoints: null, pressureSolver: null, ...over })
+const set = (over: Record<string, unknown>) => ({ path: 'cases/t.jsonc', create: true, example: null, fluid: null, pressure_bar: null, writeNumbers: null, shape: null, flat: null, size_m: null, cylinderAxis: null, radius_m: null, length_m: null, headDepth_m: null, baffles: null, top: null, closed: null, vent_bar: null, buoyancy: null, beta_per_K: null, fillPercent: null, level_m: null, cellSize_m: null, evaporation: null, liquidT_K: null, gasT_K: null, wall: null, wallValue: null, wallU_W_per_m2K: null, outsideT_K: null, wallHeatCapacity_J_per_m2K: null, wallStartT_K: null, wallLayer: null, boiling: null, bulkSuperheat_K: null, waveMixing: null, motion: null, sea: null, ramp_s: null, pivotHeight_m: null, endTime_s: null, loads: null, momentsAbout_m: null, pressurePoints: null, pressureSolver: null, ...over })
 const vofOf = (t: string) => (parseJsonc(t).json as { vof: Record<string, unknown> }).vof
 const file = (name: string) => fsp.readFile(path.join(ws.root, 'cases', name), 'utf8')
 
@@ -216,5 +216,31 @@ describe.skipIf(!knows)('with the program', () => {
         expect(m && `${m.pointer.slice(1).replace('/', '.')}: ${m.message}`, name).toContain(word)
       }
     }
+  }, 60_000)
+
+  it('C385: properties that no fluid has are refused in the program’s words, by the name of a fluid or by numbers', async () => {
+    const numbers = parseJsonc(newTankCase(withTankEvaporation(newTankForm(), true))).json as { vof: Vof }
+    type Vof = { phases: Array<Record<string, unknown>>; phaseChange: Record<string, unknown>; sigma: number }
+    const wrong: Array<[string, (v: Vof) => void]> = [
+      ['TSat', (v) => (v.phaseChange.TSat = 0)], ['TSat below', (v) => (v.phaseChange.TSat = -5)], ['latentHeat', (v) => (v.phaseChange.latentHeat = 0)], ['latentHeat below', (v) => (v.phaseChange.latentHeat = -2e6)],
+      ['mu and nu', (v) => (v.phases[0].nu = 1e-6)], ['neither', (v) => delete v.phases[1].mu], ['rho', (v) => (v.phases[0].rho = -1000)], ['rho 0', (v) => (v.phases[1].rho = 0)], ['mu', (v) => (v.phases[0].mu = -1e-3)],
+      ['nu', (v) => (v.phases[1] = { ...v.phases[1], mu: undefined, nu: -1e-6 })], ['sigma', (v) => (v.sigma = -0.07)], ['cp', (v) => (v.phases[0].cp = 0)], ['kappa', (v) => (v.phases[1].kappa = -0.6)],
+      ['as it is', () => {}], ['no viscosity', (v) => (v.phases[0].mu = 0)], ['no surface tension', (v) => (v.sigma = 0)],
+    ]
+    const at = path.join(ws.root, 'cases', 'numbers.jsonc')
+    for (const [name, change] of wrong) {
+      const doc = structuredClone(numbers)
+      change(doc.vof)
+      const t = JSON.stringify(doc)
+      await fsp.writeFile(at, t)
+      const word = (await checkTank(at, ctx)).lines.at(-1)!.replace(/^ofgpu-ultrafast: /, '')
+      const mine = (await validateCaseText(t, 'cases/numbers.jsonc', ws.root)).errors.map((e) => `${e.pointer.slice(1).replace(/\/(\d)/, '[$1]').replaceAll('/', '.')}: ${e.message}`)
+      expect([name, mine], word).toEqual([name, /^vof\./.test(word) ? [word] : []])
+    }
+    const named = parseJsonc(text).json as { vof: Vof }
+    const says = async (change: Partial<Record<keyof Vof, unknown>>) => (await validateCaseText(JSON.stringify({ ...named, vof: { ...named.vof, ...change } }), 'cases/numbers.jsonc', ws.root)).errors.map((e) => e.pointer)
+    expect(await says({ phaseChange: { ...named.vof.phaseChange, TSat: 0 } })).toEqual(['/vof/phaseChange/TSat'])
+    expect(await says({ phases: [{ mu: 1e-4, nu: 1e-7 }, {}] })).toEqual(['/vof/phases/0'])
+    expect(await says({ phases: [{ nu: 1e-7 }, {}] })).toEqual([])
   }, 60_000)
 })

@@ -1,7 +1,7 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
 // GUI-12: the button to the liquid's own period, its undo, and the map from standing still to there, as they are on the page.
-import { newTankForm, tankExample, tankMapRuns, tankMapToOwn, tankShortRun, withTankOwnPeriod, type TankForm } from '@cfd/shared'
+import { newTankForm, tankOwnKey, type TankOwn, tankExample, tankMapRuns, tankMapToOwn, tankShortRun, withTankOwnPeriod, type TankForm } from '@cfd/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { Translate } from '../app/hooks'
@@ -34,6 +34,12 @@ describe('on the motion', () => {
     expect(text(show(f))).toContain('액체를 한쪽으로 밀지 않아')
     expect(button(show({ ...f, level: null }), 'tank-to-own-roll-0')).toContain('disabled')
     expect(text(show({ ...f, level: null }, en))).toContain('no free surface')
+    // GUI-18: where the file sets the start there is a surface; only its height is not known here.
+    const set = { ...f, startAsWritten: true, level: null }
+    expect(button(show(set), 'tank-to-own-roll-0')).toContain('disabled')
+    expect(text(show(set))).toMatch(/액체의 처음 모양을 파일이 여러 영역으로 정해/)
+    expect(text(show(set, en))).toMatch(/The file sets the start of the liquid in regions/)
+    for (const t of [ko, en]) expect(text(show(set, t))).not.toMatch(/자유 수면이 없어|no free surface/)
     const table = show({ ...ship, motion: { ...ship.motion!, table: 'm.csv' } })
     expect([table.includes('tank-to-own-roll'), text(table).includes('표에 적혀 있어')]).toEqual([false, true])
     const sea = show({ ...ship, motion: { ...ship.motion!, sea: { rao: null, Hs: 2, Tp: 8, heading: 90, seed: 1, gamma: null, duration: null } as unknown as NonNullable<TankForm['motion']>['sea'] } })
@@ -64,6 +70,27 @@ describe('taking a press back', () => {
   })
 })
 
+describe('C481: a tank with plates', () => {
+  const plated: TankForm = { ...ship, baffles: [{ normal: 'across', at: 0, min: null, max: null, holes: [{ centre: [0, 0, 1], radius: 0.5 }] }] }
+  const counted: TankOwn = { key: tankOwnKey(plated), along: 6.44, across: 5.55, longest: 6.44, plain: [] }
+  const show = (f: TankForm, own: TankOwn | null, t = ko) => renderToStaticMarkup(<TankFormView form={f} isNew t={t} onChange={() => {}} counted={own} />)
+  it('until the program has said it the period is that without them and is called that; then the form, the press and the map take the new one', () => {
+    const before = show(plated, null)
+    expect(text(before)).toMatch(/좌우로 3\.27 s 칸막이는 빼고 셈한 값/)
+    expect(text(before)).toContain('맞추기 (3.27초)')
+    const after = show(plated, counted)
+    expect(text(after)).toMatch(/좌우로 5\.55 s 칸막이까지 셈한 값/)
+    expect(text(after)).toContain('맞추기 (5.55초)')
+    expect(text(show(plated, counted, en))).toMatch(/side to side 5\.55 s with the baffles/)
+    expect(text(show(plated, { ...counted, across: 3.27, plain: ['across'] }, en))).toMatch(/side to side 3\.27 s without the baffles.*6\.44 s with the baffles/)
+    // Said of another tank it is not taken.
+    expect(text(show({ ...plated, level: plated.level! * 0.9 }, counted))).not.toContain('5.55')
+    expect(show(ship, null)).not.toContain('tank-own-plates')
+    const map = renderToStaticMarkup(<TankMapSetup form={plated} counted={counted} ranges={[]} verify="none" check={null} dirty={false} load={null} disabled={null} t={ko} onRanges={() => {}} onVerify={() => {}} onStart={() => {}} />)
+    expect(text(map)).toContain('고유 주기 5.55초')
+  })
+})
+
 describe('on the page of the map', () => {
   const show = (f: TankForm, t = ko, on: (n: number) => void = () => {}) => renderToStaticMarkup(<TankMapSetup form={f} ranges={tankMapToOwn(f).maps[0]?.ranges ?? []} verify="none" check={null} dirty={false} load={null} disabled={null} t={t} onRanges={(r) => on(tankMapRuns(r, f))} onVerify={() => {}} onStart={() => on(-1)} />)
   it('says the runs and the time before anything starts, and what is held still', () => {
@@ -78,6 +105,7 @@ describe('on the page of the map', () => {
     expect(other).not.toMatch(/[가-힣]|tank\.(map|toOwn)|held at size 0/)
   })
   it('without one it says why', () => {
+    expect(text(show({ ...ship, startAsWritten: true, level: null }, en))).toMatch(/The file sets the start of the liquid in regions/)
     expect(text(show({ ...ship, motion: null }))).toContain('탱크가 움직이지 않습니다')
     expect(text(show({ ...ship, motion: { ...ship.motion!, table: 'm.csv' } }, en))).toContain('The motion is in a table')
     expect(show(newTankForm())).toContain('tank-map-to-own-roll')

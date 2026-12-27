@@ -486,3 +486,36 @@ describe('the mesh of a polymesh case is read (T18-GUI-05)', () => {
     for (const words of ['is cyclic in the file - no `patches` rule can say cyclic, so a cyclic polyMesh is not read', 'has kind "wedge" and governs polyMesh patch', '- a wedge rule is for mesh.wedge\'s mesh, and a polyMesh has no wedge sides to state', 'no rule matches boundary patch "{name}" - every case should end with a catch-all, e.g. {{ "match": ".*", "kind": "wall" }}', 'cannot find a polyMesh under']) expect(rs).toContain(words)
   })
 })
+
+describe('fvDOM is offered the sweep (GUI-15; SPEC-LIT §136.10)', () => {
+  const schema = getCaseSchema([path.join(REPO_ROOT, 'docs', 'schema', 'case-1.json')])
+  beforeAll(() => setSchemaValidator((j) => schema.validate(j)))
+  afterAll(() => setSchemaValidator(structuralValidate))
+  /** The warnings of the shipped plume with this radiation. */
+  async function said(radiation: Record<string, unknown>): Promise<string[]> {
+    const json = parseJsoncText(await fsp.readFile(path.join(REPO_ROOT, 'cases', 'plumeMcCaffreyRad.jsonc'), 'utf8'), [], { allowTrailingComma: true }) as { radiation: object }
+    return (await validateCaseText(JSON.stringify({ ...json, radiation: { ...json.radiation, ...radiation } }), 'cases/rad.jsonc', ws.root)).warnings.filter((w) => w.pointer.startsWith('/radiation')).map((w) => `${w.pointer} ${w.message}`)
+  }
+
+  it('says of the default solve that the sweep gives the same answer sooner, and nothing where it is on or the model has none', async () => {
+    for (const r of [{ model: 'fvDOM' }, { model: 'fvDOM', solver: 'krylov' }]) expect(await said(r)).toEqual([expect.stringMatching(/^\/radiation\/solver .*"sweep".*same answer.*faster/)])
+    expect(await said({ model: 'fvDOM', solver: 'sweep' })).toEqual([])
+    expect(await said({ model: 'P1' })).toEqual([])
+  })
+  it('does not offer what the schema here does not know', async () => {
+    setSchemaValidator((j) => ('solver' in (j as { radiation: object }).radiation ? [{ pointer: '/radiation/solver', message: 'must NOT have additional properties' }] : []))
+    expect(await said({ model: 'fvDOM' })).toEqual([])
+    setSchemaValidator((j) => schema.validate(j))
+  })
+  it('a case folder too', async () => {
+    const dir = path.join(ws.root, 'cases', 'radFolder', 'constant')
+    await fsp.mkdir(path.join(dir, 'polyMesh'), { recursive: true })
+    const at = async (text: string) => {
+      await fsp.writeFile(path.join(dir, 'radiationProperties'), text)
+      return ((await runTool('case_validate', { path: 'cases/radFolder' }, ctx())).data as { warnings: Array<{ pointer: string }> }).warnings.map((w) => w.pointer)
+    }
+    expect(await at('radiationModel  fvDOM;\nquadrature S4;\n')).toEqual(['/constant/radiationProperties/solver'])
+    expect(await at('radiationModel  fvDOM;\nsolver  sweep;\n')).toEqual([])
+    expect(await at('// radiationModel  fvDOM;\nradiationModel  P1;\n')).toEqual([])
+  })
+})

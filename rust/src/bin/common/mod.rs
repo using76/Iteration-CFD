@@ -35,6 +35,8 @@
 
 #![allow(dead_code)]
 
+pub mod progress;
+
 use std::path::{Path, PathBuf};
 
 use ofgpu::io::case::CaseControls;
@@ -1245,10 +1247,10 @@ pub fn mean(v: &[Scalar]) -> Scalar {
 
 /// Build the header half of a [`RestartData`] from the mesh alone - callers
 /// fill in `fields`.
-pub fn restart_shell(mesh_hash: u64, time: Scalar, p0: Scalar, hm: &ofgpu::HostMesh) -> RestartData {
+pub fn restart_shell(mesh_hash: u64, time: f64, p0: Scalar, hm: &ofgpu::HostMesh) -> RestartData {
     RestartData {
         mesh_hash,
-        time: f64::from(time),
+        time,
         p0: f64::from(p0),
         // `ofgpu-buoyant`/`ofgpu-vof` have no `p0` ODE (SPEC-LIT §25.2 is
         // `ofgpu-lowmach`-only) and so nothing to carry here; `ofgpu-lowmach`'s

@@ -1,7 +1,7 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
 // GUI-09 part B: the page of the map - its ranges and the time before a start, and what came out.
-import { newTankForm, parseTankMap, tankMapCheck, tankMapWays, type TankForm, type TankMapReply } from '@cfd/shared'
+import { TANK_GENTLE_PRESSURE_MIXED, newTankForm, parseTankMap, tankMapCheck, tankMapWays, type TankForm, type TankMapReply } from '@cfd/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { tx, type UiKey } from '../i18n/extra'
@@ -43,13 +43,36 @@ const CSV = ['run,fill,roll.period,trust,warnings,naturalPeriod,time,steps,evapo
   '0,0.2,6,yes,,3.1,10,900,0.01,120,1000,,,,,', '1,0.2,8,no,surfaceBroke,3.1,10,900,0.05,600,3000,,vof,10,-0.031,agreesAtEnd', '2,0.5,6,failed,,,,,,,,the reason,,,,', '3,0.5,8,yes,,2.4,10,900,,,2000,,,,,'].join('\n')
 const data = (over: Partial<TankMapReply> = {}): TankMapReply => ({
   path: 'cases/t.jsonc', dir: 'cases/t_map', source: 'cases/t_map/map.csv', table: parseTankMap(CSV), report: '# Map', runId: 'r', asked: { over: ['fill=0.2,0.5,0.8', 'roll.period=6,8'], verify: 'vof', cells: null, endTime: null },
-  state: 'whole', wanted: 6, progress: null, stale: false, error: null, ...over,
+  state: 'whole', wanted: 6, progress: null, stale: false, made: { numerics: 13, older: false }, error: null, ...over,
 })
 
 describe('what came out', () => {
-  const render = (d = data(), t = ko) => renderToStaticMarkup(<TankMapView data={d} busy={false} t={t} onOpen={() => {}} onOpenFile={() => {}} />)
+  const render = (d = data(), t = ko) => renderToStaticMarkup(<TankMapView data={d} busy={false} t={t} onOpen={() => {}} onOpenFile={() => {}} onAgain={() => {}} />)
   const cell = (html: string, y: number, x: number) => new RegExp(`<button[^>]*data-testid="tank-map-cell-${y}-${x}"[^>]*>(.*?)</button>`).exec(html)!
 
+  it('GUI-15: a map of an earlier version of the program says so and offers the same map again', () => {
+    const old = { made: { numerics: null, older: true } }
+    expect(render(data(old))).toMatch(/data-testid="tank-older".*이전 판의 계산식.*data-testid="tank-again".*tank-map-summary/)
+    expect(text(render(data(old), en))).toContain('An earlier version of the program made this result')
+    expect(render(data({ ...old, asked: null }))).not.toContain('tank-again')
+    expect(render()).not.toContain('tank-older')
+  })
+  it('GUI-15: the pressure at the end of a shut tank that broke for less than half of the time has its caution', () => {
+    const at = (share: string) => render(data({ table: parseTankMap(`run,fill,trust,warnings,pressureEnd,brokenShare,error\n0,0.2,yes,,96000,${share},\n1,0.5,yes,,95000,0.9,`) }))
+    expect(text(at('0.1'))).toContain('NASA의 액체수소 시험(869번)')
+    expect(at('0.1').match(/data-testid="tank-gentle"/g)).toHaveLength(1)
+    expect(at('0.6')).not.toContain('tank-gentle')
+    // With another figure on the map it stands above the chosen condition, which has the pressure too.
+    expect(render(data({ table: parseTankMap('run,fill,trust,warnings,evaporatedMass,pressureEnd,brokenShare,error\n0,0.2,yes,,1,96000,0,') }))).toMatch(/data-testid="tank-gentle".*tank-map-detail/)
+  })
+  it('GUI-16: a map with what waves mix shows it as a figure, not as a value that was varied, and its caution is of that law', () => {
+    const table = parseTankMap('run,fill,trust,warnings,pressureEnd,brokenShare,layerMixing,error\n0,0.2,yes,,96000,0,2.5,\n1,0.5,yes,,95000,0,3.1,')!
+    expect(table.axes).toEqual(['fill'])
+    const html = text(render(data({ table })))
+    expect(html).toContain(TANK_GENTLE_PRESSURE_MIXED.ko.slice(0, 60))
+    expect(html).toContain('파도가 섞은 온도층')
+    expect(text(render(data({ table: parseTankMap('run,fill,trust,warnings,pressureEnd,brokenShare,layerMixing,error\n0,0.2,yes,,96000,0,,') })))).not.toContain(TANK_GENTLE_PRESSURE_MIXED.ko.slice(0, 60))
+  })
   it('a cell: the figure, the worst marked, an untrusted one hatched and starred; without a figure it is empty, never zero', () => {
     const html = render()
     // Three fills across, two periods down.

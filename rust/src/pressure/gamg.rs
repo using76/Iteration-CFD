@@ -57,6 +57,8 @@ pub struct GamgBackend {
     run: SolverControls,
     /// The selector's agreement trial is running (SPEC-LIT §141.8).
     trial: bool,
+    /// What a trial is solved to.
+    trial_tolerance: Scalar,
     /// The next solve refreshes the hierarchy even on the held matrix, so
     /// the selector's timed solve after a trial pays what a solve in a
     /// time loop pays: the download and the re-gather (SPEC-LIT §141.8).
@@ -79,6 +81,7 @@ impl GamgBackend {
             case: ctrl,
             run: ctrl,
             trial: false,
+            trial_tolerance: reference_controls().tolerance,
             stale: false,
             kernels: None,
             ws: None,
@@ -295,7 +298,7 @@ impl PressureBackend for GamgBackend {
         let mut ctrl = self.run;
         if self.trial {
             let r = reference_controls();
-            ctrl.tolerance = r.tolerance;
+            ctrl.tolerance = self.trial_tolerance;
             ctrl.rel_tol = r.rel_tol;
             ctrl.max_iter = r.max_iter;
             ctrl.min_iter = r.min_iter;
@@ -305,6 +308,10 @@ impl PressureBackend for GamgBackend {
         let k = self.kernels.as_ref().ok_or_else(not_set_up)?;
         let w = self.ws.as_mut().ok_or_else(not_set_up)?;
         solver::solve(gpu, k, p, a, m, w, &ctrl)
+    }
+
+    fn set_trial_tolerance(&mut self, tolerance: Scalar) {
+        self.trial_tolerance = tolerance;
     }
 
     fn set_agreement_trial(&mut self, on: bool) {

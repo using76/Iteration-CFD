@@ -121,13 +121,15 @@ OFGPU_DEV ofscalar bcValueInternal(ofscalar fr)
     return 1 - fr;
 }
 
-//- the part of psi_b that does not depend on psi_P
+//- the part of psi_b that does not depend on psi_P; the gradient's part is 0
+//  where the face stands on the cell's centre (delta 0), as in field.cu's
+//  fldMixed
 OFGPU_DEV ofscalar bcValueBoundary
 (
     ofscalar fr, ofscalar refValue, ofscalar refGrad, ofscalar delta
 )
 {
-    return fr*refValue + (1 - fr)*refGrad/delta;
+    return fr*refValue + (delta != 0 ? (1 - fr)*refGrad/delta : (ofscalar)0);
 }
 
 //- d(snGrad_b)/d(psi_P), where snGrad_b = Delta_b*(psi_b - psi_P)

@@ -121,6 +121,35 @@ impl DomMedium {
         }
         Ok(Self { kappa, sigma_s: c.scatter.sigma(), a1: c.scatter.a1() })
     }
+
+    /// Refuse numbers (136.3) has no row for.
+    pub(super) fn check(&self) -> Result<()> {
+        let DomMedium { kappa, sigma_s, a1 } = *self;
+        // (136.3) needs a finite, non-negative beta; kappa = 0 is a
+        // transparent medium and its row is fine - unlike the P1 equation,
+        // whose level has nothing else to hold it.
+        if !kappa.is_finite() || kappa < 0.0 {
+            return Err(Error::Config(format!(
+                "radiation::dom::DomMedium: kappa {kappa} is refused - kappa \
+                 must be non-negative and finite (SPEC-LIT §136.2)"
+            )));
+        }
+        if !sigma_s.is_finite() || sigma_s < 0.0 {
+            return Err(Error::Config(format!(
+                "radiation::dom::DomMedium: sigma_s {sigma_s} is refused - \
+                 the scattering coefficient must be non-negative and finite \
+                 (SPEC-LIT §136.2)"
+            )));
+        }
+        if a1.abs() > 1.0 {
+            return Err(Error::Config(format!(
+                "radiation::dom::DomMedium: a1 {a1} is refused - |A1| > 1 \
+                 makes the phase function Phi = 1 + A1 Omega' . Omega \
+                 negative for some pair of directions (SPEC-LIT §135.1)"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// One boundary condition of SPEC-LIT §136.2's table, as a case names it per
@@ -159,11 +188,16 @@ pub struct DomPatch {
 }
 
 /// The per-face condition kind the boundary-intensity kernel switches on.
-const KIND_WALL: Label = 0;
+pub(super) const KIND_WALL: Label = 0;
 const KIND_OPEN: Label = 1;
-const KIND_SYMMETRY: Label = 2;
+pub(super) const KIND_SYMMETRY: Label = 2;
 /// An `empty` face - it contributes nothing anywhere.
-const KIND_NONE: Label = 3;
+pub(super) const KIND_NONE: Label = 3;
+/// A cyclic face, which only [`super::dom_sweep`] takes.
+pub(super) const KIND_CYCLIC: Label = 4;
+
+/// The per-face condition data of [`DomRows::face_conditions`].
+type FaceConditions = (Vec<Label>, Vec<Scalar>, Vec<Scalar>, Vec<Label>, Vec<Label>);
 
 // ==========================================================================
 //  The device kernels of cuda/radiation.cu
@@ -291,31 +325,9 @@ impl DomRows {
         quad: &Quadrature,
         patches: &[DomPatch],
     ) -> Result<Self> {
-        let DomMedium { kappa, sigma_s, a1 } = *medium;
-        // (136.3) needs a finite, non-negative beta; kappa = 0 is a
-        // transparent medium and its row is fine - unlike the P1 equation,
-        // whose level has nothing else to hold it.
-        if !kappa.is_finite() || kappa < 0.0 {
-            return Err(Error::Config(format!(
-                "radiation::dom::DomMedium: kappa {kappa} is refused - kappa \
-                 must be non-negative and finite (SPEC-LIT §136.2)"
-            )));
-        }
-        if !sigma_s.is_finite() || sigma_s < 0.0 {
-            return Err(Error::Config(format!(
-                "radiation::dom::DomMedium: sigma_s {sigma_s} is refused - \
-                 the scattering coefficient must be non-negative and finite \
-                 (SPEC-LIT §136.2)"
-            )));
-        }
-        if a1.abs() > 1.0 {
-            return Err(Error::Config(format!(
-                "radiation::dom::DomMedium: a1 {a1} is refused - |A1| > 1 \
-                 makes the phase function Phi = 1 + A1 Omega' . Omega \
-                 negative for some pair of directions (SPEC-LIT §135.1)"
-            )));
-        }
-        let (cond, eps, tw, fixf, axis) = Self::face_conditions(hm, patches)?;
+        medium.check()?;
+        let DomMedium { kappa, sigma_s, .. } = *medium;
+        let (cond, eps, tw, fixf, axis) = Self::face_conditions(hm, patches, false)?;
 
         // The quadrature, cast to Scalar once (SPEC-LIT §136.5): the
         // directions and their weights travel to the kernels as scalar
@@ -381,10 +393,13 @@ impl DomRows {
     /// or coupled, and its numbers must be physical; every symmetry face's
     /// axis is checked against `hm.b_sf` HERE, in f64, and the first
     /// offending face is refused naming its patch (SPEC-LIT §136.2).
-    fn face_conditions(
+    /// With `cyclic`, a cyclic pair that no condition names is let through
+    /// (SPEC-LIT §136.10); it is refused otherwise.
+    pub(super) fn face_conditions(
         hm: &HostMesh,
         patches: &[DomPatch],
-    ) -> Result<(Vec<Label>, Vec<Scalar>, Vec<Scalar>, Vec<Label>, Vec<Label>)> {
+        cyclic: bool,
+    ) -> Result<FaceConditions> {
         let n_bf = hm.n_boundary_faces;
         let mut cond = vec![KIND_NONE; n_bf];
         let mut eps = vec![0.0 as Scalar; n_bf];
@@ -503,6 +518,10 @@ impl DomRows {
         // every other non-empty patch with at least one face must have been
         // named above. A zero-face patch and an empty one may stay unnamed.
         for (pi, p) in hm.patches.iter().enumerate() {
+            if cyclic && p.kind == PatchKind::Cyclic {
+                cond[p.start..p.start + p.size].fill(KIND_CYCLIC);
+                continue;
+            }
             if matches!(
                 p.kind,
                 PatchKind::Cyclic | PatchKind::Processor | PatchKind::Interface
@@ -535,7 +554,7 @@ impl DomRows {
     /// The step addresses one mesh only: its buffers were sized at
     /// [`DomRows::new`] and a captured graph bakes the launches' grids. A
     /// different mesh is refused by name, never silently substituted.
-    fn check_mesh(
+    pub(super) fn check_mesh(
         m: &GpuMesh,
         n_cells: usize,
         n_if: usize,
@@ -1199,7 +1218,8 @@ impl DomSolve {
     /// until `max_sweeps` (SPEC-LIT §136.7). Reaching the cap prints one
     /// line and returns `converged: false` - never an `Err`, never silent;
     /// stopping on `change` while some direction solve of the last sweep
-    /// did not report convergence prints one line too.
+    /// did not report convergence prints one line too. A `G` that is not
+    /// finite in some cell is [`Error::Diverged`], naming the cells' number.
     /// It reads `G` back after every sweep, so it is refused inside a
     /// capture; capture [`DomSolve::sweep`] instead.
     pub fn solve(&mut self, gpu: &Gpu, m: &GpuMesh, t: &GpuScalarField) -> Result<DomReport> {
@@ -1221,6 +1241,20 @@ impl DomSolve {
             let g = gpu.download(&self.g)?;
             let mut d_max = 0.0f64;
             let mut g_max = 0.0f64;
+            // `max` passes over a NaN, so the cells of one are counted.
+            let bad = g.iter().filter(|v| !v.is_finite()).count();
+            if bad > 0 {
+                return Err(Error::Diverged {
+                    iteration: report.sweeps,
+                    what: format!(
+                        "fvDOM: G is not a finite number in {bad} of {n} cells after \
+                         sweep {}, {} of its {} direction solve(s) unconverged; \
+                         where T is finite, `solver sweep` in the radiation block solves the \
+                         same rows without a Krylov iteration (SPEC-LIT §136.7, §136.10)",
+                        report.sweeps, report.unconverged_solves, self.rows.n_dirs
+                    ),
+                });
+            }
             for (p, gv) in prev.iter_mut().zip(g.iter()) {
                 let v = f64::from(*gv);
                 d_max = d_max.max((v - *p).abs());

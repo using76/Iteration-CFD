@@ -1,0 +1,76 @@
+// meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
+// No GPL-licensed source was consulted.
+// C481: the own period in a tank with plates is the one that ofgpu-ultrafast's own `map -check` prints for the very case.
+import { execFileSync } from 'node:child_process'
+import fsp from 'node:fs/promises'
+import path from 'node:path'
+import { newTankCase, newTankForm, tankOwnPeriods, tankOwnSaid, tankPeriods, tankShortRun, withTankOwnPeriod, withTankShape, type TankCaseReply, type TankForm } from '@cfd/shared'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { fakeDatasets, fakeHub, fakeRuns, makeWorkspace, type TempWorkspace } from '../agent/test-fakes.js'
+import { findBinary } from '../runs/dispatch.js'
+import { REPO_ROOT } from '../runs/test-helpers.js'
+import type { ToolContext } from './context.js'
+import { runTool } from './index.js'
+import { readTank } from './tank.js'
+import { tankOwn } from './tankOwn.js'
+
+const EXE = findBinary({ binDir: process.env.OFGPU_BIN_DIR ?? null, workspaceRoot: REPO_ROOT }, 'ofgpu-ultrafast', 'single')
+let ws: TempWorkspace
+const ctx = (binDir: string | null) => ({ config: { ...ws.config, demo: false, binDir }, hub: fakeHub(), runs: fakeRuns(), datasets: fakeDatasets(), sessionId: 's1', signal: new AbortController().signal, workspaceRoot: ws.root, settings: { autoApprove: 'reads', overrides: {}, locale: 'en' } }) as unknown as ToolContext
+beforeAll(async () => {
+  ws = await makeWorkspace()
+})
+afterAll(() => ws.cleanup())
+
+const hole = [{ centre: [0, 0, 0.3] as [number, number, number], radius: 0.12 }]
+const box: TankForm = {
+  ...newTankForm(), flat: false, size: [2, 1, 1], level: 0.5, cells: [64, 32, 32], evaporation: null, endTime: 12,
+  motion: { pivot: [0, 0, 0], ramp: 0, table: null, sea: null, moves: { surge: [], sway: [], heave: [], roll: [], pitch: [{ amplitude: 2, period: 5, phase: 0 }], yaw: [] } },
+}
+const plate = (normal: 'along' | 'across', holes = hole) => ({ normal, at: 0, min: null, max: null, holes })
+const round = { ...withTankShape(box, { shape: 'cylinder', axis: 'along', radius: 1, length: 4, headDepth: 0.5 }), level: 1, cells: [64, 32, 32] as [number, number, number] }
+/** The case itself, on its own cells, held against the program. */
+const printed = async (f: TankForm): Promise<number> => {
+  const file = path.join(ws.root, 'cases', 'said.jsonc')
+  await fsp.writeFile(file, newTankCase(f))
+  return tankOwnSaid(execFileSync(EXE!, ['map', file, '-over', 'run.endTime=1000', '-check'], { encoding: 'utf8' }).split('\n'))!
+}
+
+describe('the own period with plates', () => {
+  it.each([
+    ['one plate across the length of a box', { ...box, baffles: [plate('along')] }],
+    ['one of each', { ...box, baffles: [plate('along'), plate('across')] }],
+    ['one in a round tank', { ...round, baffles: [plate('along', [{ centre: [0, 0, 0.6], radius: 0.3 }])] }],
+  ] as Array<[string, TankForm]>)('%s: as the program prints it', async (_, f) => {
+    if (!EXE) return
+    const own = await tankOwn(f, EXE)
+    const T = await printed(f)
+    expect(own?.longest).toBe(T)
+    expect(T).toBeGreaterThan(1.2 * tankPeriods(f).along!)
+    // The press gives the program's own number for the direction the plate stands in.
+    if (f.baffles.length === 1) {
+      expect(own).toMatchObject({ along: T, across: tankPeriods(f).across, plain: [] })
+      expect(withTankOwnPeriod(f, 'pitch', 0, own).motion!.moves.pitch[0].period).toBe(Number(T.toPrecision(3)))
+      expect(tankShortRun(f, own)!.own).toBe(T)
+    }
+  })
+  it('without a plate the program prints what the form has already, and is not asked', async () => {
+    if (!EXE) return
+    expect(await tankOwn(box, EXE)).toBeNull()
+    expect(Math.abs((await printed(box)) / tankOwnPeriods(box).longest! - 1)).toBeLessThan(1e-4)
+  })
+  it('tank_read counts them; the page is not kept waiting; without a program all is as before', async () => {
+    const f = { ...box, baffles: [plate('along')] }
+    const file = 'cases/plated.jsonc'
+    await fsp.writeFile(path.join(ws.root, file), newTankCase(f))
+    const codes = (r: unknown) => ((r as { data: TankCaseReply }).data.notes).map((n) => n.code)
+    const none = await runTool('tank_read', { path: file }, ctx(path.join(ws.root, 'nothing')))
+    expect(codes(none)).toContain('platesPeriod')
+    if (!EXE) return
+    const has = ctx(path.dirname(EXE))
+    expect(codes(await readTank(file, has))).toContain('platesPeriod')
+    const told = await runTool('tank_read', { path: file }, has)
+    expect(codes(told)).toEqual(expect.arrayContaining(['platesCounted', 'shortRun']))
+    expect((told.data as TankCaseReply).summary!.ownPeriod_s).toMatchObject({ along: Number((await printed(f)).toPrecision(4)), plates: 'counted, by ofgpu-ultrafast' })
+  })
+})

@@ -61,6 +61,12 @@ use ofgpu::sources::{CellSelector, SourceTerm};
 use ofgpu::turbulence::TurbulenceControls;
 use ofgpu::{Gpu, Label, Scalar, Vec3};
 
+#[path = "common/mod.rs"]
+mod common;
+
+use common::progress::of_library;
+use ofgpu::progress::{tell, At};
+
 const USAGE: &str = "\
 ofgpu-datacentre <case.jsonc> [-json <out.json>] [-run-id <id>] [-csv <out.csv>]
                  [-schema] [-permissive]
@@ -170,9 +176,9 @@ fn run(
     }
 
     let gpu = Gpu::new(0)?;
-    let mut sol = solve(&gpu, &lowered)?;
+    let mut sol = of_library(|| solve(&gpu, &lowered))?;
     if let Some(sw) = &lowered.supply_sweep {
-        let result = run_sweep(&gpu, &case, sw)?;
+        let result = of_library(|| run_sweep(&gpu, &case, sw))?;
         sol.report.pue.free_cooling_ceiling = ceiling_of(&result.points);
         sol.sweep = Some(result);
     }
@@ -444,7 +450,9 @@ fn run_sweep(gpu: &Gpu, case: &DcCase, sweep: &SupplySweep) -> Result<SweepResul
             t - 273.15
         );
         let lc_t = case.with_supply_temperature(f64::from(*t))?.lower()?;
+        ofgpu::progress::part(Some(&format!("sweep {} of {n}", i + 1)));
         let s_t = solve(gpu, &lc_t)?;
+        ofgpu::progress::part(None);
         points.push(SweepPoint {
             t_set: *t,
             t_supply: s_t.report.t_supply,
@@ -843,6 +851,7 @@ fn solve(gpu: &Gpu, lc: &LoweredDcCase) -> Result<RoomSolution> {
         if let Some((yv, _)) = humidity.as_mut() {
             yv.correct(gpu, &flow, turb.nut())?;
         }
+        tell(At::iterations(it as u64 + 1, lc.run.iterations as u64));
 
         if lc.run.report_every > 0 && (it + 1) % lc.run.report_every == 0 {
             if let Some(d) = simple.flow_devices() {

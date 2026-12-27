@@ -85,6 +85,17 @@ pub struct JsonRadiation {
     /// fvDOM only: the sweep cap (§136.2's `maxScatterIterations`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_scatter_iterations: Option<i64>,
+    /// fvDOM only: `krylov` (default) iterates on every direction; `sweep`
+    /// solves the same rows in the order in which each direction's ray meets
+    /// the cells, without iterating (§136.10). The case's linear solver rule
+    /// for `Ii` is not read under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solver: Option<String>,
+    /// fvDOM with `solver` `sweep`, transient runs only: a radiation solve
+    /// sweeps this many of the directions and the others keep their value;
+    /// the first of a run, and the last, sweep all (§136.10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directions_per_step: Option<i64>,
     /// Solve when the outer-iteration count `i mod every = 0`; 1 by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub every: Option<i64>,
@@ -220,6 +231,10 @@ pub struct LoweredRadiation {
     pub scatter_tol: Option<f64>,
     /// fvDOM only; `None` -> `dom::DEFAULT_MAX_SWEEPS`.
     pub max_sweeps: Option<usize>,
+    /// fvDOM only: `solver sweep` (SPEC-LIT §136.10).
+    pub sweep: bool,
+    /// Under `sweep` only: the directions one solve of a transient run sweeps.
+    pub directions_per_step: Option<usize>,
     /// Solve when `i mod every = 0`; `>= 1`, 1 by default.
     pub every: usize,
     /// Only the patches the case stated.
@@ -276,6 +291,30 @@ fn checked_emissivity(key: &str, e: f64) -> Result<f64> {
     Ok(e)
 }
 
+/// `solver`: whether it is the sweep (SPEC-LIT §136.10).
+fn checked_solver(name: Option<&str>) -> std::result::Result<bool, String> {
+    match name {
+        None | Some("krylov") => Ok(false),
+        Some("sweep") => Ok(true),
+        Some(other) => Err(format!("\"{other}\" is refused - an fvDOM solve is `krylov` (the default) or `sweep`")),
+    }
+}
+
+/// `directionsPerStep`; that it is no more than there are directions is
+/// checked where the quadrature is known.
+fn checked_directions(v: Option<f64>, sweep: bool) -> std::result::Result<Option<usize>, String> {
+    match v {
+        None => Ok(None),
+        Some(_) if !sweep => {
+            Err("is read by `solver` `sweep` only - it would be read and then ignored".to_string())
+        }
+        Some(v) if v < 1.0 || v.fract() != 0.0 || !v.is_finite() => {
+            Err(format!("{v} is refused - a solve sweeps a whole number of directions, at least 1"))
+        }
+        Some(v) => Ok(Some(v as usize)),
+    }
+}
+
 impl JsonRadiation {
     /// The one lowering of both routes (SPEC-LIT §137.2, §137.8): the block
     /// is written out as §137.2's dictionary entries and read by
@@ -299,6 +338,8 @@ impl JsonRadiation {
             ("quadrature", self.quadrature.is_some()),
             ("scatterTol", self.scatter_tol.is_some()),
             ("maxScatterIterations", self.max_scatter_iterations.is_some()),
+            ("solver", self.solver.is_some()),
+            ("directionsPerStep", self.directions_per_step.is_some()),
         ] {
             if set && !fvdom {
                 return Err(refused(
@@ -353,6 +394,9 @@ impl JsonRadiation {
             }
             Some(v) => Some(v as usize),
         };
+        let sweep = checked_solver(self.solver.as_deref()).map_err(|m| refused("solver", &m))?;
+        let directions_per_step = checked_directions(self.directions_per_step.map(|v| v as f64), sweep)
+            .map_err(|m| refused("directionsPerStep", &m))?;
         let every = match self.every {
             None => 1,
             Some(v) if v < 1 => {
@@ -378,6 +422,8 @@ impl JsonRadiation {
             quadrature,
             scatter_tol,
             max_sweeps,
+            sweep,
+            directions_per_step,
             every,
             walls,
             open,
@@ -400,6 +446,8 @@ impl JsonRadiation {
             ("quadrature", self.quadrature.is_some()),
             ("scatterTol", self.scatter_tol.is_some()),
             ("maxScatterIterations", self.max_scatter_iterations.is_some()),
+            ("solver", self.solver.is_some()),
+            ("directionsPerStep", self.directions_per_step.is_some()),
         ] {
             if set {
                 let hint = if key == "quadrature" { " - use viewFactorQuadrature" } else { "" };
@@ -536,6 +584,8 @@ impl JsonRadiation {
             quadrature: None,
             scatter_tol: None,
             max_sweeps: None,
+            sweep: false,
+            directions_per_step: None,
             every: 1,
             walls: self
                 .walls
@@ -587,6 +637,8 @@ pub fn read_radiation_dir(case_dir: &Path) -> Result<Option<LoweredRadiation>> {
                 quadrature: None,
                 scatter_tol: None,
                 max_sweeps: None,
+                sweep: false,
+                directions_per_step: None,
                 every: 1,
                 walls: Vec::new(),
                 open: Vec::new(),
@@ -692,12 +744,28 @@ pub fn read_radiation_dir(case_dir: &Path) -> Result<Option<LoweredRadiation>> {
             Some(v as usize)
         }
     };
+    let solver = word(&d, "solver")?;
+    let per_step = read_num("directionsPerStep")?;
+    for (entry, set) in [("solver", solver.is_some()), ("directionsPerStep", per_step.is_some())] {
+        if set && !fvdom {
+            return Err(Error::Config(format!(
+                "{FILE}/{entry}: it is read by fvDOM only, and radiationModel {} - it would be \
+                 read and then ignored (SPEC-LIT §137.2, §13.4.1)",
+                model.name()
+            )));
+        }
+    }
+    let named = |entry: &str, m: String| Error::Config(format!("{FILE}/{entry}: {m} (SPEC-LIT §137.2)"));
+    let sweep = checked_solver(solver.as_deref()).map_err(|m| named("solver", m))?;
+    let directions_per_step = checked_directions(per_step, sweep).map_err(|m| named("directionsPerStep", m))?;
     let field_file = read_field_file(case_dir, model)?;
     Ok(Some(LoweredRadiation {
         config,
         quadrature,
         scatter_tol,
         max_sweeps,
+        sweep,
+        directions_per_step,
         every,
         walls: Vec::new(),
         open: Vec::new(),
@@ -991,6 +1059,17 @@ impl LoweredRadiation {
                         return Err(open_on_wall(p.name.as_str()));
                     }
                     out.push((p.name.clone(), Resolved::Symmetry));
+                }
+                // The sweep carries a cyclic pair's intensity a sweep late
+                // (SPEC-LIT §136.10); no other solve has a row for it.
+                PatchKind::Cyclic if self.sweep => {
+                    if walls.contains_key(p.name.as_str()) {
+                        return Err(walls_on_other(&p.name));
+                    }
+                    if open.contains_key(p.name.as_str()) {
+                        return Err(open_on_wall(&p.name));
+                    }
+                    out.push((p.name.clone(), Resolved::Nothing));
                 }
                 PatchKind::Cyclic | PatchKind::Processor | PatchKind::Interface => {
                     return Err(Error::Config(format!(

@@ -1,0 +1,40 @@
+# H. T. Grotle and V. Aesoy, Numerical Simulations of Sloshing and the Thermodynamic Response Due to Mixing,
+# Energies 10 (2017) 1338, https://doi.org/10.3390/en10091338, CC BY 4.0, https://creativecommons.org/licenses/by/4.0/.
+# Measured, their Fig. 5 (vectors): temperature over the height in the middle of the tank at the start, a curve through six thermocouples; the surface is at 0.1737 m.
+height,celsius
+0.002,119.97
+0.05,119.98
+0.07,119.98
+0.08,119.99
+0.09,120.01
+0.095,120.03
+0.1,120.07
+0.105,120.12
+0.11,120.20
+0.115,120.30
+0.12,120.43
+0.125,120.58
+0.13,120.76
+0.135,120.98
+0.14,121.23
+0.145,121.52
+0.15,121.85
+0.155,122.22
+0.16,122.64
+0.165,123.10
+0.17,123.62
+0.1725,123.89
+0.1745,124.53
+0.1765,126.24
+0.178,127.86
+0.18,129.92
+0.1825,131.52
+0.185,131.67
+0.19,131.84
+0.2,132.12
+0.21,132.31
+0.22,132.43
+0.24,132.52
+0.27,132.55
+0.3,132.58
+0.34,132.61

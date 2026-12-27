@@ -147,7 +147,8 @@ impl CpuScalarBc {
     /// The part of `psi_b` that does not depend on `psi_P`.
     #[inline]
     pub fn value_boundary(&self, bf: usize, delta: Scalar) -> Scalar {
-        self.fr[bf] * self.ref_value[bf] + (1.0 - self.fr[bf]) * self.ref_grad[bf] / delta
+        let g = if delta != 0.0 { (1.0 - self.fr[bf]) * self.ref_grad[bf] / delta } else { 0.0 };
+        self.fr[bf] * self.ref_value[bf] + g
     }
 
     /// `d(snGrad_b)/d(psi_P)`, with `snGrad_b = Delta_b*(psi_b - psi_P)`.

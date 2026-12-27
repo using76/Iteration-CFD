@@ -431,7 +431,7 @@ stops the run with a message: an incompressible gas has no meaning beyond it.
 
 ### 6.5 The numerics' number
 
-Every run says which program it is, `ofgpu-ultrafast 0.1.0 numerics 13`: on its first line, in `program.json` beside the history, in `map.md`, in the last column of `map.csv`, and in the fast side's version in `verify.md`. The number goes up when an unchanged case gives other results.
+Every run says which program it is, `ofgpu-ultrafast 0.1.0 numerics 14`: on its first line, in `program.json` beside the history, in `map.md` beside the command that made it, in the last column of `map.csv`, and in the fast side's version in `verify.md`. The number goes up when an unchanged case gives other results.
 Files without it are of an earlier program.
 
 | numerics | since | what changed |
@@ -440,6 +440,7 @@ Files without it are of an earlier program.
 | 11 | UF-11, 11b | traces of gas are no surface; the area shown in a round tank (12.2) |
 | 12 | UF-12 | no wave breaks that is not steep (9.4) |
 | 13 | UF-13, 13b | no cell gives more than it has (12.2); the steepness by the liquid's energy alone, and gas that leaves takes its motion along (9.4); a harmonic of size 0 does not bound the step (6.2) |
+| 14 | UF-15 | with `mixing` in a tank that is no box, the wave's height at the wall is that of the tank's first mode (9.10, 12.4). Without `mixing`, and in a box, the bytes are those of 13 |
 
 Programs up to 12, and those of UF-13 before 13b, did not write it.
 
@@ -532,6 +533,17 @@ equal numbers. `1/sqrt(tau)` is singular at a new surface; the step uses the
 mean of `sqrt(tau)` at its two ends, which is exact for `b = 0`:
 `int dt/sqrt(tau) = 2 (sqrt tau1 - sqrt tau0)`. On the device `D` is within
 3.5e-7 and one step of `tau` within 2.4e-7 of f64.
+
+**A diffusivity that changes in time.** Let it be `N(t) a` with `N >= 1`, the same at every depth (9.10). On the
+clock `ds = N dt` the equation above is itself again, with `a` constant and the rate `b/N`, and so is its solution. Written in `t`:
+
+    dtau/dt = N - 2 b tau,    flux = N k th_inf / sqrt(pi a tau)
+
+`a tau` is a quarter of the square of the layer's thickness, whatever `N` made it. **So when `N` jumps the thickness and `tau` stay, and the
+flux jumps by the ratio of the two `N`.** (Taking `sqrt(pi N a tau)` with `tau` the time gone by would be wrong: it gives a
+layer that has grown for long without mixing the thickness of one that was mixed all along.) A half space at rest gives
+`2 k th sqrt(s/(pi a))/L`, `s = int N dt`. In the device `N dt` stands where `dt` stood in the liquid's `e` of 9.3, in the growth of its
+`tau` and in the conduction `P` of 9.5; `N` is 1 wherever `b` is not 0 (9.10), so the two never meet in a step. With `N = 1` every product is exact.
 
 ### 9.3 Where the heat is taken from
 
@@ -776,9 +788,9 @@ above saturation is about their limit.
 - **The vapour's volume**, without `vof.gasSpace` (14). Vapour is not put into the flow. The largest speed
   this neglects, `m''/rho_v`, is printed at the end. A sealed tank is thus held
   at constant pressure with its vapour drawn off: no pressure rise.
-- **Turbulence that is not of breaking.** A planar wave's measured `k`, a renewal
-  every 4 to 17 s, is not in the model: over long gentle motion it gives too
-  little. Nor is a steady upwelling (9.4). Nor is there any renewal by breaking in the first natural period, and with
+- **Turbulence that is not of breaking**, unless `mixing` is `"waves"` (9.10). A planar wave's measured `k`, a renewal
+  every 4 to 17 s, is not in the model otherwise: over long gentle motion it gives too
+  little. In the gas it is never there. Nor is a steady upwelling (9.4). Nor is there any renewal by breaking in the first natural period, and with
   `"none"` never: the mass is then far too low where the surface breaks, and grows
   with the mesh (9.8).
 - **Liquid that spills.** The loss is per kg of what is in the tank. Liquid that
@@ -1050,7 +1062,8 @@ In 869 the measured fall needs some 35 kJ in 250 s: about 25 kJ, 100 W, leave th
 | `maxCo` 1 | 34.0 | 16.2 |
 | `renewal` none | 33.9 | 24.0 |
 
-The last row is what breaking is worth: without it 870 loses 55 %, not 92. What 869 lacks is probably what 9.6 names: the turbulence of a wave that does not break, and pipes, lid and probes that lead heat past the gas. Neither was tested.
+The last row is what breaking is worth: without it 870 loses 55 %, not 92. What 869 lacks is mostly what 9.6 names, the turbulence of a wave that does not break: with the law of 9.10 it ends at 30.9 psia, and 877 and 886 fall within 20 points too. All of 9.9 is without it, for it is off unless asked for.
+What is left may be pipes, lid and probes that lead heat past the gas. That was not tested.
 
 **B. Water in a lying cylinder** (Kirar, Ruffini and others, Computers and Fluids 324 (2027) 107351, CC BY 4.0; the measurements are Martin's at UPM), 438 mm across, 500 mm long, swayed across by 10 mm. Sideways force over the liquid's mass times the largest acceleration, rms from the sixth period on; 72 cells across.
 
@@ -1097,9 +1110,210 @@ The report's own measure, its equation 7, is the rms of the difference over the 
 
 As they stand the solver's figures are larger than the codes' median in ten of twelve, up to 3.3 times it. The surface is taken to break where the ratio passes 1.
 
+### 9.10 Waves that mix without breaking
+
+`vof.phaseChange.mixing` `"waves"`, off unless asked for. Under a wave that keeps its shape a weak turbulence still mixes the layer. Ludwig, Dreyer and
+Hopfinger (Int. J. Heat Mass Transfer 66 (2013) 223) put it into one number, the layer's diffusivity over the molecular one:
+
+    N = (Re/Re_c)^0.69 Pr^(1/3),    Re = omega b^2/nu,    Re_c = 4.0e3 +- 20 %
+
+with `b` the wave's amplitude at the wall, from nine measurements of the literature. **Their paper was not read**, only four that quote it. A poster of Wang, Hughes and
+Webley (CERN, Indico event 1296489, contribution 455) writes `Re` as above, and names 869 and 870 of 9.9 as two of the nine. arXiv:2508.21802 (17, 18) and arXiv:2310.11399 (16) write, for a cylinder of radius `R`,
+`(b/R)^2 (g R^3)^(1/2)/nu` times the root of 1.8 or 1.841 and the frequency over the first natural one: the same number wherever the liquid is deep, for there
+`w1^2 = 1.841 g/R`. So does arXiv:2212.12246 (7), but the numbers of its Table 2 follow only with `b/R` to the first power. `omega b^2/nu` is taken.
+
+`N` is a factor on `a` in the liquid's layer and between the liquid's cells, 9.2 with `N(t)`. It is 1 where the law gives less, and 1 in every step in which the surface breaks:
+there 9.4 renews it, and nothing is counted twice. At a wall the liquid's layer stays as it was (16.1), and so does the gas's side everywhere.
+
+**What the run knows of the wave.** `b` comes from the energy, `b^2 = 4 q d K/g`: `q` the square of the first mode's height at the wall over its mean on the surface (12.4; 2 for the cosine along a box, and then this is the relation 9.4 bounds the steepness with), `K` the liquid's kinetic energy per kg in the mean
+over a period, `d` its volume over its still surface. It needs no search for a crest and no pass over the mesh. The frequency is `w1`, not the motion's. Every run has a `w1`,
+also one in a sea, from a table or left to itself; and the energy wants it so. A wave driven at `W` has the kinetic energy `(W/w1)^2` of one of the same height at `w1`, so `w1 b^2` out of `K` is
+`W/w1` times the true `W b^2`; with `W` in place of `w1` it would be the square of that. In a box of 1 m, 0.4 m deep, nitrogen, `N` against the law with the true height and frequency:
+
+| wave | cells across | height at the wall | N | the law's |
+|---|---|---|---|---|
+| left to itself | 25, 50, 100 | 24 mm | 3.29, 3.35, 3.41 | 3.30, 3.36, 3.42 |
+| driven at 0.8 `w1` | 50 | 21 mm | 2.48 | 2.43 |
+| driven at 1.25 `w1` | 50 | 21 mm | 3.67 | 3.26 |
+
+(The driven ones carry a free wave with them, so they are not off by the full `0.8^0.69` and `1.25^0.69`.) The mass is that of `N(t)` in the half space's formula of 9.2 to 1 %, and within 0.5 % on the three meshes.
+
+*Where this is off.*
+- **Another wave than the first.** `q` is that of the first mode, whatever moves. In a round tank it is found with it (12.4), and `N` against the law with the height measured at the wall, a free wave of 24 mm, is 3.42 against 3.46 in an upright cylinder (1 m across, 32 cells) and 2.79 against
+  2.70 in a lying one along its axis (48 cells). Before, `q` was 2 in every tank: 2.70 in the first, 22 % low, and 2.73 in the second.
+- **A slow roll, far below `w1`: too low** by `(W/w1)^0.69`, 0.5 for 10 s in a tank of 4 s.
+- **Any motion of the liquid counts as a wave**: a swirl, which has two of them, or a current. The mean over a period begins at 0, and so does what waves mix.
+- **All of the liquid is mixed alike**, for its cells conduct `N` times as well too: the turbulence of a wave fades with depth, and once the layer is as deep as a wave's motion reaches this mixes too much. The law itself is for the first stage of the shaking.
+- **The step into breaking.** `N` is as high as it gets just before the surface is found to break and 1 the step after. In 870, 887 and 893 the heat through the surface falls to a fiftieth then, and in the first and the last is back within 0.5 s, when the renewal of 9.4 has made the layer thin; 887 goes in and out of breaking at first and takes longer.
+- `Re_c` is known to 20 %, which is 15 % of `N`.
+
+**What it gives** (numerics 14; "without" is `"none"`, the default). The still layer whose `N` is given by hand and jumps from 1 to 8 or 50 and back is within 1.4 % of the exact flux and 0.4 % of the exact heat on 5, 10, 20 and 50 mm cells (bar 2 %). A
+liquid mixed at a constant `N` evaporates what one with `N` times the conductivity does to 1.4e-6, in a box and a sphere, shut or not. W3's waves are too low to mix anything, and give the same to every digit. S/P (9.5), with `P` on the layer's clock, is at most 1.02 in X3.
+
+*K-Site* (9.9), 48 cells across. **869 and 870 are among the nine points the law was made from. They cannot test it, only show whether it is used rightly here.** The others are not named by those who quote it. Collapse, % of the pressing up that is lost again (in brackets with `b^2 = 8 d K/g`, as it was before the height of 12.4):
+
+| reading | inch | gas, % | without | with | measured | steepest fall, psi/s: without, with, measured | N, mean of time |
+|---|---|---|---|---|---|---|---|
+| 877 | 0.5 | 13 | 41 | 69 (68) | 65 | 0.08, 0.43 (0.39), 1.11 | 21.9 (18.5) |
+| **869** | 0.5 | 33 | 8 | 23 (20) | 29 | 0.02, 0.08 (0.06), 0.11 | 8.5 (6.9) |
+| 886 | 0.5 | 51 | 3 | 11 (10) | 21 | 0.01, 0.04, 0.08 | 6.1 (4.7) |
+| 892 | 1.5 | 13 | 95 | 95 | 80 | 1.63, 1.51 (1.54), 1.04 | 1.2 |
+| 878 | 1.5 | 15 | 96 | 96 | 83 | 1.79, 1.70, 1.57 | 1.2 |
+| 893 | 1.5 | 31 | 93 | 94 | 83 | 1.81, 1.58 (1.62), 2.49 | 1.7 (1.5) |
+| **870** | 1.5 | 36 | 92 | 92 | 84 | 1.69, 1.48, 2.55 | 1.9 (1.7) |
+| 895 | 1.5 | 51 | 89 | 89 | 77 | 0.96, 0.71 (0.83), 0.48 | 51.3 (31.7) |
+| 887 | 1.5 | 54 | 68 | 66 (79) | 78 | 0.86, 0.63 (0.67), 0.34 | 67.4 (46.8) |
+
+| bar | came out |
+|---|---|
+| 869 on 32, 48 and 64 cells: collapse within 5 points | 25.5, 22.6 and 20.0: 5.5 apart, **MISSED** (before 12.4 23.4, 20.5 and 18.0: 5.5; without mixing 10.2, 7.6 and 5.5: 4.7) |
+| 869: mean `N` between 5.7 and 9.7 | 8.5 (6.9 before) |
+| 869: at 100 and 250 s within 1.5 psi; steepest fall within a factor of 2 | 32.30 and 30.88 psia against 31.71 and 29.95: 0.6 and 0.9 off; a factor of 1.5 (before: 0.9 and 1.3 off, 1.7) |
+| 877 and 886: collapse within 20 points | 4.3 and 9.6 off (2.6 and 11.3 before); the steepest fall of 877, for which no bar was set, is 0.43 psi/s against 1.11 |
+| the six at 1.5 in: none further off than without by more than 3 points | 887 is 1.3 further off (9.9 nearer before), the others at most 0.3 |
+
+*Gentle shaking comes much nearer: a little further than measured in 877, three quarters as far in 869, half as far in 886. The violent runs are as they were.* In 887 the surface breaks late, and when is chance: after 134 s without mixing, 135 with it before 12.4's height and 149 now, one second before the run ends, so that its fall is cut short. Until then it is lower with mixing: after 100 s 32.1 psia without, 25.9 before, 24.9 now.
+The spread over the meshes is not the layer's (looked into before 12.4's height): on 32, 48 and 64 cells the surface gives the liquid 51.9, 51.8 and 50.2 kJ in 250 s. It is the gas that ends 1.15 K colder on the coarsest than on the finest, some 6.5 kJ by its mass and temperature.
+Of these 2.4 went from the gas to the surface by conduction (7.7, 5.8 and 5.3 kJ, over half of a cell of 47, 31 and 24 mm), and most of the rest is how the walls' 52 kJ divide between gas and liquid, reckoned by hand from the mean temperatures. That
+part is as large without mixing; the first was 1.1 there. Neither is touched by this law.
+
+How much hangs on what is not known, 869 on 48 cells, with `b^2 = 8 d K/g`:
+
+| trial | N | collapse, % | psia after 250 s |
+|---|---|---|---|
+| as it is | 6.9 | 20.5 | 31.29 |
+| `Re_c` 20 % lower | 8.0 | 22.1 | 30.99 |
+| `Re_c` 20 % higher | 6.1 | 19.4 | 31.52 |
+| `b^2` 1/0.7 as large | 8.8 | 23.0 | 30.80 |
+| the same law on the gas's side too, with the gas's `nu` and `Pr` | 6.9, in the gas 3.4 | 20.9 | 31.21 |
+
+(measured 29, 29.95). **So the gas's side, if this law held there, is worth 0.08 psi of the 1.3 that are left**: 7.2 kJ in place of 5.8 go from the gas to the surface, and 3.7 g less vapour condenses for it. That is not where the rest is. The
+poster's own simulation of 869 has 12 in the mean and at most 17 for the liquid from 5 to 10 s, and 236 for the gas; it is a computation and not a measurement.
+
+*Other measurements*, as the boxes of 9.8, `k` in m/s after the first periods, on 24, 48 and 72 cells:
+
+| | without | with | N | measured |
+|---|---|---|---|---|
+| X3 Arndt, planar, 0.78 of resonance | 0.7, 0.7, 0.7e-4 | 2.1, 2.3, 2.4e-4 | 8.6, 9.8, 10.3 | 0.8e-4 to 1.7e-4 |
+| the same in an upright cylinder | 0.7, 0.7, 0.8e-4 | 2.2, 2.5, 2.7e-4 | 8.6, 9.4, 9.6 | |
+| X2 Lacapere, near resonance, not found to break here | 1.0, 1.1, 1.2e-4 | 4.6, 5.1, 5.7e-4 | 15, 14, 14 | 1.4e-3 |
+
+(The cylinder's are with `b^2 = 8 d K/g`; by the height of 12.4 `N` is 1.27 times that and `k` 1.13 times, up to 3.0e-4. Not run again.) Arndt's come out at up to 1.4 times the largest measured, in the cylinder 1.8, where without it they lie below the least; the bar of 9.8, twice the largest, is met by both. Whether they are among the nine points is not known to us. Lacapere's were called chaotic: the law is not for them, but
+its surface is not found to break, and with the law it is a third of what was measured in place of a twelfth.
+
+*A measurement that speaks against it.* arXiv:2212.12246 shakes a cylinder of 80 mm with HFE-7200 without breaking. By `b^2` its planar cases have `Re` near 2.7e3, below the critical number, `N = 1`; yet the
+heat transfer it finds on the liquid's side is some 25 times that at rest. It could not be made a test here: its gas is air with a little vapour while a closed tank's is pure vapour (14), and the surface's temperature, which that alone sets, the liquid's
+properties and the age of the layer, which had an hour to grow, are not in the paper.
+
+*Ships' tanks*, evaporated in the time given, kg; no bar, and nothing to compare with. Boxes give this still; the lying cylinder was not run again, its `N` is some 2 % higher now. The roll is about the long axis; the sea is one of 1.5 m and 10 s from abeam with the response of README's example, which is no ship's:
+
+| tank | motion | without | with | | N, mean and largest |
+|---|---|---|---|---|---|
+| 1.2 x 0.8 x 0.8 m, nitrogen, open (`cases/nitrogenTank.jsonc`) | 1 degree at 2 s, 60 s | 0.0409 | 0.0570 | 1.39 | 1.9, 2.8 |
+| the same, closed (`sealedNitrogenTank`) | the same | 0.0376 | 0.0506 | 1.35 | 1.9, 2.8 |
+| the first with its own motion, at its natural period, not broken | 2 degrees at 1.4 s, 20 s | 0.0345 | 0.2515 | 7.3 | 53, 85 |
+| the second with its own motion, broken from 10 s on for a quarter of the time | the same | 0.1446 | 0.2254 | 1.6 | 32, 80 |
+| the same with hydrogen below saturation, warm walls (`warmHydrogenTank`) | the same | 0.01142 | 0.01136 | 0.99 | 1.6, 2.4 |
+| 20 x 15 x 12 m, 9 m deep, nitrogen 2 K above saturation, 200 mm | 2 degrees at 10 s, 100 s | 13.3 | 43.9 | 3.3 | 10.9, 13.3 |
+| | the sea, 100 s | 13.3 | 57.6 | 4.3 | 19, 34 |
+| the same on 100 mm | the roll; the sea | 13.3; 13.3 | 43.9; 57.6 | 3.3; 4.3 | 10.9, 13.4; 19, 34 |
+| lying cylinder 8.8 x 22 m with flat heads, 0.7 full, hydrogen 0.3 K above saturation | 2 degrees at 10 s, 100 s | 0.367 | 0.667 | 1.8 | 3.3, 4.0 |
+| | the sea, 100 s | 0.367 | 0.487 | 1.3 | 1.8, 2.8 |
+
+The walls of the large two are insulated and their pressure is constant. The nearer to resonance, the more hangs on the law: from 10 to 14 s the first tank with its own motion evaporates 1.7e-2 kg/s, its wave just holding, and 1.8e-3 without the law; the second, broken then, 2.0e-2 and 2.7e-2.
+
+**So in a ship's tank it is not a correction but most of the answer.** In 869 and 870 `Re` is 5e4 and 5e6, and here 1e4 to 4e5, so it is not that number that is out of reach; but their tank is 1.5 m across and was shaken for minutes. Whether a wave of
+centimetres in a tank of 20 m mixes its layer by this law nobody has measured, as far as we know.
+
+*Cost.* One number a step from sums that the step makes anyway: no kernel more (56 and 93 nodes in the graph of an open box and of 869, as before), nothing read back, and 12 bytes a cell more in an open tank, for the gas's layer then has an age of its own.
+In time it could not be told from nothing, and no better than that: eight pairs by turns on a card that other programs kept at 98 % gave, for the program before this against now with the law off, medians of 9.5 and -7.6 % slower in a box of 1.3 million cells and
+0.6 and 5.3 % in 869 on 64 cells, single pairs from -45 to 52 %; for the law on against off 2.7 and -11.7 %, 1.8 and -1.4 %. On an idle card it is still to be measured. Off, a box, a sphere, two shut boxes and two of the K-Site cases leave the same bytes as before.
+
+### 9.11 A test the law was not made from
+
+H. T. Grotle and V. Aesoy, Energies 10 (2017) 1338 (CC BY 4.0), four years younger than the law: a lying steel cylinder, 0.3473 m across inside, 0.89 m long between its heads, half full of water under its own steam, insulated, turned by 3 degrees about the
+middle of its lowest line, end over end, at 0.29, 0.40 and 0.57 Hz, and not at all. Only the five pages with the experiment were read. Cases: `experiments/grotle_*.jsonc`; the curves: `tests/data/grotle2017_*.csv`; run by `tests/experiments.rs`.
+
+**Chosen, and written here, before any shaken case was run,** by the tank at rest and by their Fig. 5, the temperatures over the height at the start, alone:
+
+- *Water and steam*: saturation by NIST's Chemistry WebBook (SRD 69), read 2026-12-27: the liquid at 120 C (943.1 kg/m3, 2.320e-4 Pa s, 4243 J/(kg K), 0.6822 W/(m K)), the steam at 132.6 C, one latent heat of 2.179e6 J/kg so that Clapeyron's curve meets both.
+- *Air in the steam.* Their gas has 132.6 C, and steam boils at 133.75 C under the 3.02 bar measured. So 2.92 bar are taken as steam's, what boils at 132.6, and 0.10 bar as air's, which stay as they are. The pressure compared is the sum. That air hinders the steam on its way to the surface is not in it.
+- *The wall*: 4.15 mm of steel, for 355.6 mm is a usual pipe's outside: 16 kJ/(m2 K), nothing from outside, at the start as warm as the fluid beside it.
+- *The heads*: half ellipsoids 0.0868 m deep, a quarter of the diameter, the usual ones; the pages do not give it.
+- *The motion* grows in one period of its own.
+- *The liquid at the start*: Fig. 5 up to 124.0 C at the surface, and over it a layer whose age is the one the tank at rest asks for: 5000 s, by least squares over the 30 s of that curve (5000 s on 64 cells, 6000 on 96).
+
+*The two sources of that last choice do not agree.* A layer of 5000 s is 58 mm thick and makes the water 35 mm under the surface 4.6 K warmer than the thermocouple there has it. Fig. 5's two sensors in the water, 121.2 C at 35 mm and 120.1 C at 69 mm, are those of a layer 1280 s old over water
+of 120 C, and that layer passes so much heat that the tank at rest loses 2.3 % of its pressure in 30 s where 0.8 % were measured. So a **second start** is run beside the first: 120 C and 1280 s. The gates are judged with the first.
+
+*What came out.* Lost of the pressure, %, on 64 and 96 cells along the tank; `mixing` with the height of 12.4, and as it was before that (`b^2 = 8 d K/g`), which changes nothing here, for the waves run along the tank:
+
+| | after s | measured | first start: without | with | with, as before | second start: without | with |
+|---|---|---|---|---|---|---|---|
+| at rest | 30 | 0.8 | 0.9, 1.0 | the same | the same | 2.3, 2.3 | the same |
+| 0.29 Hz | 10 | 4.6 | 0.4, 0.4 | 0.9 (0.6), 0.6 | 0.6, 0.6 | 0.9, 1.0 | 1.2, 1.3 |
+| | 30 | 10.1 | 1.4, 1.5 | 4.4 (2.1), 2.1 | 2.1, 2.1 | 2.6, 2.9 | 3.8, 4.3 |
+| | 60 | 14.9 | 2.7, 2.9 | 6.8 (3.9), 4.0 | 3.9, 4.0 | 4.7, 5.3 | 6.7, 7.4 |
+| 0.40 Hz | 10 | 15.6 | 12.9, 10.9 | 12.8, 10.9 | 13.0, 11.0 | 20.1, 18.7 | 20.2, 18.7 |
+| | 30 | 24.7 | 19.7, stopped | 19.6, 18.5 | 19.7, 18.8 | 26.1, 25.2 | 25.8, 26.3 |
+| | 60 | 28.1 | 21.6, stopped | 22.0, 19.9 | 21.6, 19.9 | 26.5, 25.6 | 26.6, 25.8 |
+| 0.57 Hz | 5 | 17.5 | 8.2, 6.7 | 8.3, 6.7 | 8.3, 6.7 | 14.6, 12.8 | 14.7, 12.9 |
+| | 10 | 26.3 | 20.8, 20.9 | 20.7, 20.8 | 21.2, 20.9 | 25.6, 26.4 | 25.1, 25.8 |
+
+(In brackets: five runs whose angle is 1e-5 to 5e-5 of itself larger, which agree within 0.1 at 60 s. The run without that is hit by the fault described below.)
+
+| bar, first start | came out |
+|---|---|
+| at rest: `P/P0` after 30 s within 0.01 | 0.0015 off; this was fitted and proves nothing |
+| 0.29 Hz: with, within a factor of 1.5 at 10, 30, 60 s | 4.8, 2.3, 2.2 too little, **MISSED**; without the chance hit 8, 5, 4 |
+| 0.29 Hz: nearer with than without | met at each time |
+| 0.40 Hz: with, within a factor of 1.5 | 1.2, 1.3, 1.3 |
+| 0.40 Hz: nearer with than without | **MISSED** at 10 and 30 s by 0.1 points, met at 60 s by 0.4: chance, for here the surface breaks and the law is not in force |
+| 0.57 Hz: within a factor of 1.5 at 5 and 10 s, with and without | 2.1 at 5 s, **MISSED**, 1.3 at 10 s; both the same |
+| two meshes within 15 % at 30 s | 0.29 Hz 7 % without; with, 107 % by the chance hit, **MISSED** (its five neighbours 2 to 7 %). 0.40 Hz 6 % with; without, the finer run stopped, **MISSED** |
+| the first mode of this tank against the time between crests of a wave left to itself in it, 3 % | 0.5456 against 0.5444 Hz, 0.2 % |
+
+**In plain words.** At 0.29 Hz nothing breaks, neither there nor here, and this is where the law is needed. It goes the right way and closes 8 to 20 % of the gap: `N` is 1.5 in the mean and 2.1 at most. If the heat goes as the root of `N`, some 15 would be needed with the second start and
+55 with the first. It does not go too far. At 0.40 Hz this solver finds the surface breaking from 4.7 s on and at 0.57 Hz from 3.5 s on; there 9.4 is at work, it gives most of the fall, and `mixing` does next to nothing. The paper calls the first "oscillating waves"
+and says of the second that the liquid's surface is broken up. (It gives 0.427, 0.495 and 0.840 of the first frequency of a box as long as the straight part; the second does not go with the other two, 0.40 Hz would be 0.59.)
+
+*Why it is short.* `N` depends on the frequency as 9.10 says: at 0.53 of the first one the law with the true frequency would give 1.5 times the `N`, which is a fifth to a quarter more heat and not enough. The law's `Re_c` is not it either (table). What this program has not:
+the wall above the liquid is wetted by each wave and by condensate, and gives its heat to that film. 9.6 kJ/K are stored in the steel beside the gas against 4.5 in the steam itself. Held at the saturation temperature it would give back the more the faster the pressure falls. That works against a fall, so it does not explain the gap; it may
+explain why the tank at rest lost so little while the temperatures of Fig. 5 ask for three times as much. With the start uncertain by that factor, 0.29 Hz decides that the law is too weak here, but not by how much.
+
+*How much hangs on each choice*, 64 cells, with `mixing` as it was before 12.4's height, % lost (measured 10.1, 14.9 and 24.7, 28.1):
+
+| trial | 0.29 Hz: `N` | 30 s | 60 s | 0.40 Hz: 30 s | 60 s |
+|---|---|---|---|---|---|
+| as it is, first start | 1.5 | 2.1 | 3.9 | 19.7 | 21.6 |
+| second start: 120 C, 1280 s | 1.5 | 3.8 | 6.6 | 25.9 | 26.7 |
+| layer 1700 s | 1.5 | 3.1 | 5.5 | 23.8 | 24.9 |
+| layer 15000 s | 1.5 | 1.3 | 2.5 | 14.7 | 16.9 |
+| Fig. 5 as drawn, layer 100 s (at rest 5.2 % in 30 s, measured 0.8) | 1.5 | 7.3 | 10.9 | 27.6 | 27.6 |
+| the same without `mixing` | 1 | 5.3 | 8.5 | | |
+| no air, steam at 3.02 bar | 1.5 | 2.3 | 4.3 | 21.8 | 24.1 |
+| no heat in the wall | 1.5 | 2.1 | 4.1 | 20.3 | 22.2 |
+| heads half spheres | 2.2 | 3.5 | 6.2 | | |
+| the motion full from the start | 1.7 | 2.5 | 4.6 | | |
+| the motion grows in 3 periods | 1.1 | 1.2 | 2.5 | 18.8 | 22.3 |
+| the paper's Table 2, water of 20 C | 1.05 | 1.6 | 3.1 | 24.1 | 23.6 |
+| `Re_c` 20 % lower | 1.8 | 2.4 | 4.4 | | |
+| `-maxCo 1` | 1.5 | 1.9 | 3.6 | 18.5 | 21.0 |
+
+The age of the layer matters most, then the shape of the heads. With the paper's own properties, water of 20 C in a tank of 120 C, the law gives next to nothing: the viscosity is four times too high.
+
+**Two faults of the program that this case shows.** Neither was mended here, for neither is the law's.
+
+- *A patch of the surface that forgets its age.* In one of the seven runs above that differ by nothing but 1e-5 of the angle or 1 % of `N`, some cells of the open surface, 0.26 m from the middle and not at a wall, are 190 s old in place of 5000 at about 4.5 s, and the ages fall further. It lies there close to a face between two layers of cells; whether that is why was not found. The youth spreads
+  with the ages' interpolation (9.4), the mean age falls to 38 s, and at 30 s the loss is 2.1 times that of its neighbours. A layer of 5000 s has much to lose; with 1280 s none of ten runs shows it.
+- *A pressure that runs away.* At 0.40 Hz on 96 cells without `mixing` the run stops at 9.74 s: the pressure goes from 3.04 to 36 bar in one step, after jumps up to 7.9 bar from 8.5 to 8.9 s. It came back, to the digit, when repeated. With `-maxCo 1`, on 80 or 104 cells, without the air, without the wall's heat or with `mixing` it does not happen.
+
+**The default stays off.** Against turning it on: here it gives a tenth of what is missing, in the K-Site tank half to all of it, in a tank of a ship's size it is most of the answer (9.10) with no measurement behind it, and it cannot be told beforehand which of these a tank is like. For it: in every gentle run of a closed tank with a measurement
+it is nearer than without. So both values are to be shown, and **the two are no bounds: here the truth lies far above both.**
+
 ## 10. Known limits
 
-- No surface tension or turbulence. Phase change as in 9.6. Laminar walls: the
+- No surface tension. No turbulence but what 9.4 and 9.10 put into the heat at the surface. Phase change as in 9.6. Laminar walls: the
   boundary layer of water in a tank is thinner than a cell, so its friction and
   the damping it gives are not resolved. V2 loses 0.3 % over five periods where
   the laminar layers would take 1.0 %.
@@ -1186,13 +1400,15 @@ excursion or 1e-3 of the volume, or the tanks were not moved alike. A column tha
 history alone has is "not compared", never a zero: `energyLoss`, `breakingLoss` and
 `renewalVelocity` where `ofgpu-vof` has no law for a breaking surface.
 
-The evaporated mass and its rate are not judged in two cases more:
+The evaporated mass and its rate are not judged in three cases more:
 
 - **The surface broke** in the fast run (`breakingLoss` above 0 by `T`) with
   `"breaking"` on, and the accurate run has no such law: its history has no
   `breakingLoss`. So with a build older than the law, without `"layer": "age"`, or beside a
   turbulence model. Or the law is off here and the surface broke by it there. The
   difference is one of models. The motion is judged.
+- **Waves mix the layer here** (`mixing` `"waves"`, 9.10). `ofgpu-vof` has no such law, and the copy it gets leaves the
+  key out. The report names it as what the two do not share; the motion is judged.
 - **The accurate run does not resolve the layer.** Without a law for the layer
   `ofgpu-vof` finds the heat by its cells. For a column of nitrogen at rest it then gives,
   of a half space's mass (rust/SPEC-LIT.md 20.16; the layer is `sqrt(pi a t)`, 0.86 mm there):
@@ -1245,7 +1461,7 @@ On these, agreement says nothing. The report's list is `Report::shared` in
 `src/report.rs`, the only one: a rigid tank that moves as stated; an incompressible gas;
 friction as far as the cells resolve it; no turbulence model; and with phase change
 constant pressure, one saturation temperature at the surface, constant properties, and
-nothing for the weak turbulence under waves that hold. Where both take the layer from its law,
+nothing for the weak turbulence under waves that hold, unless `mixing` is on here. Where both take the layer from its law,
 that too, and the law of a breaking surface likewise.
 
 ### 11.4 Reusing a run
@@ -1254,7 +1470,7 @@ A finished accurate run is used again if `ofgpu-vof`'s file, the case's bytes, t
 it was given, the motion table and the history it wrote all have the same hash, and it
 went as far as is asked. A run that died or was stopped is not kept. The copy differs
 from the case by `-accurateCells`, by the full path of a motion table, by the `T` of
-walls that state none (11.2), by the full path of a mesh in files, whose hash is asked too, and by `renewal` (11.2).
+walls that state none (11.2), by the full path of a mesh in files, whose hash is asked too, and by `renewal` and `mixing` (11.2).
 
 ### 11.5 Measured
 
@@ -1485,6 +1701,17 @@ both by quadrature. The frequency is the smallest K = w^2/g > 0 of
 found once on the host by inverse iteration on six functions, on a mesh of its own of 32
 cells along the longest side, with the shares of 12.1. Plates are in it.
 It is found at the start of a run, for the liquid then in the tank. No table is used.
+
+**Its height at the wall.** With `phi` go the surface's heights, and 9.10 asks for `q = max(phi^2)/mean(phi^2)`, both over the surface. For a standing wave the mean energy of motion per area is `rho g <h^2>/4` with `<h^2>` the mean of the amplitude's square over
+the surface, and the same number is `rho d K`; so `<h^2> = 4 d K/g` and `b^2 = 4 q d K/g`. Nothing is fitted. `q` is 2 for the cosine along a box; in an upright cylinder the mode is `J1(k r) cos` with `k R = 1.8412` and
+
+    q = 2/(1 - 1/(k R)^2) = 2.837
+
+for the mean square of `J1(k r)` over the disc is `J1(k R)^2 (1 - 1/(k R)^2)`. The program finds 2.822 (0.5 % off, bar 2 %, the outermost cells' middles being short of the wall), 1.995 in a square box, 2.92 in a sphere half full, 2.02 in a lying cylinder half full.
+
+**Two modes of one frequency.** In an upright cylinder, a sphere or a square box any mixture of the two is a first mode, and which one the iteration ends on is chance. In a round tank all have the same `q`; in a square box it goes from 2, along a side, to 4, along the diagonal.
+So of all mixtures `cos(a) phi_1 + sin(a) phi_2` the one with the least `q` is taken, over modes within 1 % of the first frequency. It does not depend on the two one begins with: twelve pairs turned against each other give 1.9952 each time in the square box and 3.0385 on a made-up disc, where one of the two alone gives 1.995 to 3.990 and 3.039 to 3.080.
+Of a wave along the diagonal of a square box `N` is thus low by up to `2^0.69`; the least is chosen for it goes over into that of a box with unequal sides. The bound of 9.4 on the steepness keeps the relation of the box, for it holds without `mixing` too and what it gave was to stay.
 
 ### 12.5 Measured
 
@@ -1809,6 +2036,7 @@ What the layer lacks of heat goes as `E = dT sqrt(tau)`, `dT` from the surface t
 
     d tau/dt = 1 - 2 b tau - 2 tau (d dT/dt)/dT
 
+with `N` in place of 1 for the liquid where waves mix it (9.10).
 A step of the program does the last term first: `tau <- tau (dT_before/dT_after)^2`. `dT` is read
 where the layer has ended, two to twelve cells below the surface cell's column. The gas's layer has
 an age of its own, for its temperature moves by another amount.
@@ -2381,6 +2609,7 @@ A run for which there is no room on the card beside the others is put back, and 
   area of the gradient of the fraction.
 - `brokenShare` is the time for which 9.4 finds breaking over the time of the run.
 - `breakingRatio` is the largest value of that of 9.4, and `liquidHeight` how high the liquid stands at the start above the tank's lowest point.
+- `layerMixing` is the mean of time of the `N` of 9.10; without `mixing` there is none.
 - `largestForce`, `largestMoment` and `forceBalance` are those of 18; no peak of a pressure, which has no limit as the cells shrink (18.3).
 
 `trust` is `no` where one of these holds: the surface broke (9.4: a factor of two at best); a closed tank boiled at its walls while

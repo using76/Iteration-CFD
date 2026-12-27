@@ -1420,7 +1420,8 @@ fn slab_psi(g: &Gpu, order: SnOrder, tau: f64, n: usize) -> Result<(f64, f64, us
 /// §136.7: the crate's float PBiCGStab breaks down on the 256-cell upwind
 /// chain (BiCGStab needs about N iterations on it, and in f32 it ends in
 /// NaN or diverges from N = 64 up), so the direction solves report no
-/// convergence. One sweep shows it; the test asserts the miss and prints
+/// convergence. One [`DomSolve::sweep`] shows it, whose `G` nobody judges
+/// ([`DomSolve::solve`] refuses a NaN by name); the test asserts the miss and prints
 /// it, and the f64 build holds the gate. If this assertion ever fails, the
 /// f32 solve has been fixed and the gate must be restored in both builds.
 fn slab_f32_miss(g: &Gpu, order: SnOrder, tau: f64) -> Result<()> {
@@ -1431,16 +1432,15 @@ fn slab_f32_miss(g: &Gpu, order: SnOrder, tau: f64) -> Result<()> {
 fn slab_f32_miss_in(g: &Gpu, order: SnOrder, med: &DomMedium, what: &str) -> Result<()> {
     let ctrl = DomControls { max_sweeps: 1, ..dom_controls() };
     let (_hm, m, t, mut dom) = slab_case_in(g, order, med, 256, ctrl)?;
-    let rep = dom.solve(g, &m, &t)?;
+    let unconverged = dom.sweep(g, &m, &t)?;
     println!(
-        "  {order:?} {what} N 256 under single: MISSED - {} of {} direction solves \
+        "  {order:?} {what} N 256 under single: MISSED - {unconverged} of {} direction solves \
          unconverged in one sweep: the f32 PBiCGStab breaks down on the 256-cell upwind \
          chain (SPEC-LIT 136.7; the gate holds in the f64 build)",
-        rep.unconverged_solves,
         dom.rows().n_dirs()
     );
     assert!(
-        rep.unconverged_solves > 0,
+        unconverged > 0,
         "{order:?} {what}: the f32 miss of SPEC-LIT 136.7 is gone - restore the N = 256 gate \
          under single"
     );

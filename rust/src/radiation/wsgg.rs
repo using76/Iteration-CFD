@@ -20,7 +20,7 @@
 //!   ([`mean_beam_length`]).
 //! * [`WsggP1`] and [`WsggDom`] are the non-grey loop: one grey P1 or fvDOM
 //!   solve per gas in one storage ([`P1::set_grey_gas`],
-//!   [`DomSolve::set_grey_gas`]: `kappa -> kappa_i`, every emission weighted
+//!   [`super::dom::DomSolve::set_grey_gas`]: `kappa -> kappa_i`, every emission weighted
 //!   by `a_i`), with `G`, `q` and the wall flux summed over the gases in
 //!   `ofacc` (§118.1) and rounded once. The transparent window (`kappa_0 =
 //!   0`) carries no medium source and is not solved (§136.4).
@@ -44,7 +44,8 @@ use crate::solver::{SolverControls, SolverPerformance};
 use crate::{Acc, Label, Scalar, Vec3};
 use cudarc::driver::{CudaFunction, PushKernelArg};
 
-use super::dom::{DomControls, DomMedium, DomPatch, DomReport, DomSolve};
+use super::dom::{DomControls, DomMedium, DomPatch, DomReport};
+use super::dom_sweep::{Dom, DomMethod};
 use super::dom_quad::Quadrature;
 use super::p1::{MarshakPatch, P1Medium, P1};
 
@@ -663,19 +664,19 @@ impl WsggP1 {
     }
 }
 
-/// The non-grey fvDOM loop (SPEC-LIT §136.9): one [`DomSolve`] reused for
+/// The non-grey fvDOM loop (SPEC-LIT §136.9): one [`super::dom::DomSolve`] reused for
 /// every grey gas of the set - the same rows with `kappa -> kappa_i` and
 /// emission `a_i kappa_i I_b`, the intensity storage shared (§136.4) - with
 /// `G`, `q` and the wall flux summed over the gases.
 pub struct WsggDom {
-    dom: DomSolve,
+    dom: Dom,
     set: GreyGasSet,
     sums: GasSums,
 }
 
 impl WsggDom {
     /// The loop for `set` in a medium scattering with `sigma_s` and `a1`,
-    /// with [`DomSolve::new`]'s quadrature, patches, controls and refusals.
+    /// with [`super::dom::DomSolve::new`]'s quadrature, patches, controls and refusals.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         gpu: &Gpu,
@@ -688,17 +689,33 @@ impl WsggDom {
         patches: &[DomPatch],
         ctrl: DomControls,
     ) -> Result<Self> {
+        Self::with(gpu, hm, m, set, sigma_s, a1, quad, patches, DomMethod::Krylov(ctrl))
+    }
+
+    /// [`WsggDom::new`] with the solve of a gas named (SPEC-LIT §136.10).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with(
+        gpu: &Gpu,
+        hm: &HostMesh,
+        m: &GpuMesh,
+        set: GreyGasSet,
+        sigma_s: f64,
+        a1: f64,
+        quad: &Quadrature,
+        patches: &[DomPatch],
+        method: DomMethod,
+    ) -> Result<Self> {
         let medium = DomMedium { kappa: set.gases()[0].kappa, sigma_s, a1 };
-        let dom = DomSolve::new(gpu, hm, m, &medium, quad, patches, ctrl)?;
+        let dom = Dom::new(gpu, hm, m, &medium, quad, patches, method)?;
         let sums = GasSums::new(gpu, hm.n_cells, hm.n_boundary_faces)?;
         Ok(Self { dom, set, sums })
     }
 
-    /// Solve every grey gas to [`DomSolve::solve`]'s own convergence and sum
+    /// Solve every grey gas to [`super::dom::DomSolve::solve`]'s own convergence and sum
     /// `G`, `q` and the wall flux over the gases in `ofacc`, rounded once.
     /// Returns each gas's report, in order - an unconverged gas is reported
-    /// there (and printed by [`DomSolve::solve`]), never accepted silently.
-    /// [`DomSolve::solve`] reads `G` back every sweep, so the loop is
+    /// there (and printed by [`super::dom::DomSolve::solve`]), never accepted silently.
+    /// [`super::dom::DomSolve::solve`] reads `G` back every sweep, so the loop is
     /// refused inside a capture, as it is.
     pub fn solve(&mut self, gpu: &Gpu, m: &GpuMesh, t: &GpuScalarField) -> Result<Vec<DomReport>> {
         self.sums.zero(gpu)?;
@@ -719,7 +736,7 @@ impl WsggDom {
     }
 
     /// The solve the loop reuses.
-    pub fn dom(&self) -> &DomSolve {
+    pub fn dom(&self) -> &Dom {
         &self.dom
     }
 

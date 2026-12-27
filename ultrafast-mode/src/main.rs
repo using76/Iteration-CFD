@@ -14,7 +14,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 use ofgpu_ultrafast::case::{nine_digits, Behind, Case, Side, Skin, Thermal};
-use ofgpu_ultrafast::history::{boiled, skin_columns, columns, gas_columns, heat_columns, write_program, HeatRow, History, NEAR};
+use ofgpu_ultrafast::history::{boiled, skin_columns, columns, gas_columns, heat_columns, layer_mixing, write_program, HeatRow, History, NEAR};
 use ofgpu_ultrafast::loads::{Reader, Record};
 use ofgpu_ultrafast::output::Writer;
 use ofgpu_ultrafast::saturation::{Fluid, Phase, FLUIDS};
@@ -168,6 +168,16 @@ fn describe(case: &Case) {
                  24 to 144 cells, where the other gives 19 to 24); vof.phaseChange.renewal \"breaking\", the default, is for that"
             }
         );
+        println!(
+            "  mixing of its layer by waves that do not break: {}",
+            if q.mixing {
+                "waves, the law of Ludwig, Dreyer and Hopfinger, from the liquid's kinetic energy. It comes from nine tests in small tanks and is \
+                 for a layer that is still thin; known to about 15 %"
+            } else {
+                "none. Over long gentle motion too little heat reaches the surface (a shut tank of hydrogen lost 8 % of what it \
+                 had been pressed up by, measured 29 %); vof.phaseChange.mixing \"waves\" is for that"
+            }
+        );
         let walls: Vec<String> = (0..6)
             .filter_map(|s| match q.sides[s] {
                 Thermal::Insulated => None,
@@ -279,6 +289,7 @@ fn run(cli: &Cli) -> Result<Ran> {
     let cell = case.spacing().iter().product::<f64>();
     let mut n_write = 0u64;
     let mut walls = 0.0f64; // J through walls with a history
+    let mut mixed = (0.0f64, 0.0f64); // of the layer's diffusivity over the molecular one: over time, s, and the largest
     let mut heat: Option<HeatRow> = None;
     let mut limit = case.heat.as_ref().and_then(|q| q.boiling.as_ref()).map(|b| b.bulk);
     let mut last = first;
@@ -298,6 +309,7 @@ fn run(cli: &Cli) -> Result<Ran> {
             }
             heat = heat_columns(&case, r, v0);
             most = heat.map_or(most, |q| most.max(q.near));
+            mixed = layer_mixing(&case, r).map_or(mixed, |m| (mixed.0 + m * r.v[15], mixed.1.max(m)));
             walls += skin_columns(&case, r).map_or(0.0, |w| w.0.iter().sum::<f64>() * r.v[15]);
             last = *r;
             if let Some(most) = limit.filter(|m| r.v[63] > *m) {
@@ -406,6 +418,9 @@ fn run(cli: &Cli) -> Result<Ran> {
         } else {
             let near = if most > NEAR { ". That is near to breaking: most such runs hold with finer cells too, but one that breaks evaporates several times as much, so solve it again with cells of half the size" } else { "" };
             println!("  the surface did not break: at most it lost {most:.2} times what a wave that holds may lose{near}");
+        }
+        if case.heat.as_ref().is_some_and(|q| q.mixing) {
+            println!("  waves mixed the liquid's layer: its diffusivity was {:.2} times the molecular one in the mean of time, {:.2} times at most", mixed.0 / end, mixed.1);
         }
         if let Some((_, Some(t), held)) = skin_columns(&case, &last) {
             println!("walls: {walls:.4e} J went through them into the fluid; at the end they are at {t:.4} K in the mean and hold {held:+.4e} J of their own from the start");

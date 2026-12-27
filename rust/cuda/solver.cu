@@ -239,6 +239,8 @@ extern "C" __global__ void solDot2Stage1
 }
 
 
+//- max|x|. A NaN counts as an infinity: the comparison in accMax_ would pass
+//  over it, and a change that is no number would read as no change.
 extern "C" __global__ void solMaxMagStage1
 (
     ofacc* __restrict__ partials,
@@ -248,7 +250,7 @@ extern "C" __global__ void solMaxMagStage1
 {
     const oflabel stride = (oflabel)(blockDim.x*gridDim.x);
     ofacc acc = 0;
-    for (oflabel i = (oflabel)OFGPU_TID; i < n; i += stride) acc = accMax_(acc, (ofacc)ofabs_(x[i]));
+    for (oflabel i = (oflabel)OFGPU_TID; i < n; i += stride) acc = accMax_(acc, x[i] == x[i] ? (ofacc)ofabs_(x[i]) : (ofacc)INFINITY);
 
     acc = blockMax_(acc);
     if (threadIdx.x == 0) partials[blockIdx.x] = acc;
@@ -901,7 +903,8 @@ extern "C" __global__ void solConvergenceTest
     bool done = r <= tolerance*normFactor[0];
     if (relTol > (ofscalar)0) done = done || (r <= relTol*res0[0]);
 
-    if (done) { OFGPU_STOP_SET(flag, iter); }
+    // `inf <= tolerance*inf` is no convergence.
+    if (done && isfinite(normFactor[0])) { OFGPU_STOP_SET(flag, iter); }
 }
 
 
@@ -1099,7 +1102,7 @@ extern "C" __global__ void solSumStage2Converged
         {
             bool done = r <= tolerance*normFactor[0];
             if (relTol > (ofscalar)0) done = done || (r <= relTol*res0[0]);
-            if (done) { OFGPU_STOP_SET(flag, iter); }
+            if (done && isfinite(normFactor[0])) { OFGPU_STOP_SET(flag, iter); }
         }
     }
 }

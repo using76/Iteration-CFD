@@ -97,6 +97,7 @@ pub mod s2s;
 pub mod precon;
 pub mod precision;
 pub mod pressure;
+pub mod progress;
 pub mod properties;
 pub mod function1;
 pub mod scalar_transport;

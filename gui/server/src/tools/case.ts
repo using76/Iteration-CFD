@@ -4,7 +4,7 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { applyEdits, findNodeAtLocation, modify, parseTree, type JSONPath, type Node } from 'jsonc-parser'
-import { caseSides, driversFor, getModel, isJsonCase, isTankNamed, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, readTankForm, tankBoilingFaults, tankBoilingKeys, tankGasFaults, tankLoadFaults, tankLoadKeys, tankSeaFaults, tankSeaKeys, tankPointNear, cartesianMgFaults, tankMayShut, tankShutPlates, tankTooWarm, BULK_SUPERHEAT, tankWallFaults, tankWallKeys, withoutBoiling, withoutLoads, withPlainWalls, withTankNumbers, type CaseFormat, type Problem, type TankSaturated } from '@cfd/shared'
+import { caseSides, driversFor, getModel, isJsonCase, isTankNamed, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, readTankForm, tankBoilingFaults, tankBoilingKeys, tankGasFaults, tankLoadFaults, tankLoadKeys, tankSeaFaults, tankSeaKeys, tankPointNear, cartesianMgFaults, tankMayShut, tankMixingFaults, tankMixingKeys, tankShutPlates, tankStart, BULK_SUPERHEAT, tankWallFaults, tankWallKeys, withoutBoiling, withoutLoads, withoutMixing, withPlainWalls, withTankNumbers, type CaseFormat, type Problem, type TankSaturated } from '@cfd/shared'
 import { z } from 'zod'
 import { replaceFile } from '../replaceFile.js'
 import { caseInfoFromText, type CaseJsoncInfo } from '../formats/casejsonc.js'
@@ -14,7 +14,8 @@ import { monitorChecks } from './monitorFacts.js'
 import { unifiedDiff } from './diff.js'
 import { resolveTool } from './paths.js'
 import { compressibleTemperatureChecks, polymeshFileChecks, polymeshPathOf, readCaseBoundary } from './polymeshCase.js'
-import { caseFluid, tankFluidProgram, tankFluidRanges } from './tankFluid.js'
+import { sweepOffer, sweepOfferFolder } from './radiationSweep.js'
+import { caseFluid, tankFluidAt, tankFluidProgram, tankFluidRanges } from './tankFluid.js'
 import { chosenShip, seaRefusal } from './tankSea.js'
 import { refuseCaseEdit } from './writeGuards.js'
 
@@ -405,6 +406,10 @@ const ULTRAFAST_KEYS: ReadonlySet<string> = new Set(['/vof/tank', '/vof/fluid', 
 
 /** What the schema asks for and ofgpu-ultrafast has no use for: a case only it runs may leave them out. */
 const FAST_UNREAD: ReadonlySet<string> = new Set(['/numerics', '/physics/fluid', '/run/deltaT'])
+/** Nor of vof.sigma, 0 when it is absent; written in, since what is missing inside the optional block fails the whole block (`anyOf`). */
+function withSigma(json: unknown): unknown {
+  return isObject(json) && isObject(json.vof) && json.vof.sigma === undefined ? { ...json, vof: { ...json.vof, sigma: 0 } } : json
+}
 
 /** The ship's response a sea names: there, whole, and with the sea's heading. */
 async function shipFaults(vof: Record<string, unknown>, dir: string): Promise<PointerError[]> {
@@ -454,6 +459,27 @@ function layerChecks(json: unknown): { errors: PointerError[]; warnings: Pointer
   return out
 }
 
+/** Properties of the two fluids that both tank programs refuse and the schema lets through, in ofgpu-ultrafast's words (its case.rs; SPEC-LIT 20.12). */
+function propertyFaults(json: unknown, named: boolean): PointerError[] {
+  const vof = isObject(json) && isObject(json.vof) ? json.vof : {}
+  const change = isObject(vof.phaseChange) ? vof.phaseChange : null
+  const out: PointerError[] = []
+  const above = (of: Record<string, unknown>, at: string, keys: string[]) => {
+    for (const k of keys) if (typeof of[k] === 'number' && !(of[k] > 0)) out.push({ pointer: `${at}/${k}`, message: `${of[k]}; it is above zero` })
+  }
+  if (change) above(change, '/vof/phaseChange', ['TSat', 'latentHeat'])
+  for (const [i, p] of (Array.isArray(vof.phases) ? vof.phases : []).entries()) {
+    if (!isObject(p)) continue
+    const at = `/vof/phases/${i}`
+    if (change) above(p, at, ['cp', 'kappa'])
+    const thick = [p.mu, p.nu].filter((v) => v !== undefined && v !== null)
+    if (thick.length === 2 || (!thick.length && !named)) out.push({ pointer: at, message: 'state one of mu (dynamic) and nu (kinematic)' })
+    else if ((typeof p.rho === 'number' && !(p.rho > 0)) || (typeof thick[0] === 'number' && !(thick[0] >= 0))) out.push({ pointer: at, message: 'a density is above zero and a viscosity not below it' })
+  }
+  if (typeof vof.sigma === 'number' && !(vof.sigma >= 0)) out.push({ pointer: '/vof/sigma', message: `${vof.sigma}; a surface tension is not negative` })
+  return out
+}
+
 function withoutKeys(json: unknown, pointers: string[]): unknown {
   const copy = structuredClone(json)
   for (const p of pointers) {
@@ -477,14 +503,37 @@ function withFluid(json: unknown, table: TankSaturated | null): unknown {
   return full
 }
 
+/**
+ * With boiling at the walls ofgpu-ultrafast refuses liquid that starts further above saturation than `bulkSuperheat` at its
+ * own depth, in whichever region or cell it is; `json` has the numbers of the fluid in it. In its words.
+ */
+async function warmLiquid(json: unknown, table: TankSaturated): Promise<{ errors: PointerError[]; warnings: PointerError[] }> {
+  const { vof, physics } = json as { vof: Record<string, unknown>; physics: { gravity: number[] } }
+  const change = vof.phaseChange as Record<string, unknown> | undefined
+  if (change?.model !== 'InterfaceHeat' || change.boiling !== 'poolBoiling') return { errors: [], warnings: [] }
+  const start = tankStart(json)
+  if (!start) return { errors: [], warnings: [{ pointer: '/initial/T', message: 'not checked whether liquid starts too warm for vof.phaseChange.boiling: the mesh, the gravity or the start is not plain; ofgpu-ultrafast <case> -check tells it' }] }
+  const bulk = typeof change.bulkSuperheat === 'number' ? change.bulkSuperheat : BULK_SUPERHEAT
+  const [rho, TSat] = [(vof.phases as Array<{ rho: number }>)[0].rho, change.TSat as number]
+  const g = Math.hypot(...physics.gravity)
+  let [most, depth] = [0, 0]
+  // At a depth liquid boils later than at the surface: what is not above there needs no question.
+  for (const q of [...start.liquid].sort((a, b) => b.T - a.T || a.depth - b.depth)) {
+    if (q.T - TSat <= Math.max(most, bulk + 1e-3)) break
+    const at = q.depth > 0 ? await tankFluidAt(tankFluidProgram(), table.name, table.pressure + rho * g * q.depth) : null
+    const above = q.T - TSat - (at && 'table' in at ? at.table.TSat - table.TSat : 0)
+    if (above > most) [most, depth] = [above, q.depth]
+  }
+  if (!(most > bulk + 1e-3)) return { errors: [], warnings: [] }
+  return { errors: [{ pointer: '/initial/T', message: `${depth.toFixed(3)} m below the surface there is liquid ${most.toFixed(3)} K above saturation at its depth, more than vof.phaseChange.bulkSuperheat (${bulk} K): it would boil by itself, which is not solved` }], warnings: [] }
+}
+
 /** What ofgpu-ultrafast refuses once it has the mesh, as far as the tank form can tell it: what is sure, and what the cells decide. */
 function meshRefusals(json: unknown, table: TankSaturated | null): { errors: PointerError[]; warnings: PointerError[] } {
   const read = readTankForm(json, table)
   const out = { errors: [] as PointerError[], warnings: [] as PointerError[] }
   if (!read.ok) return out
   const at = (json as { vof: { pressurePoints?: Array<{ position: number[] }> } }).vof.pressurePoints
-  const heat = read.form.evaporation
-  if (heat && tankTooWarm(read.form)) out.errors.push({ pointer: '/initial/T', message: `0.000 m below the surface there is liquid ${(heat.liquidT - heat.boilingT).toFixed(3)} K above saturation at its depth, more than vof.phaseChange.bulkSuperheat (${heat.bulkSuperheat ?? BULK_SUPERHEAT} K): it would boil by itself, which is not solved` })
   const rooms = 'the tank into rooms that share no opening, one or more of them closed all round, and the pressure is solved as that of one room; a hole in the plate, of a cell or more, joins them'
   if (tankShutPlates(read.form).length) out.errors.push({ pointer: '/vof/tank/baffles', message: `part ${rooms}` })
   else if (tankMayShut(read.form)) out.warnings.push({ pointer: '/vof/tank/baffles', message: `may part ${rooms}. Whether each room of this round tank reaches the open top depends on the cells; ofgpu-ultrafast refuses it where one does not` })
@@ -510,31 +559,25 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   const boiling = info.json !== null && !parseErrors.length ? tankBoilingKeys(info.json) : []
   // What asks for output alone does not make a case one program's: the run manager takes it out for ofgpu-vof.
   const loads = info.json !== null && !parseErrors.length ? tankLoadKeys(info.json) : []
-  const judged = withoutLoads(withoutBoiling(withPlainWalls(fluid ? withFluid(info.json, fluid.table) : info.json)))
+  const mixing = info.json !== null && !parseErrors.length ? tankMixingKeys(info.json) : []
+  const judged = withoutLoads(withoutMixing(withoutBoiling(withPlainWalls(fluid ? withFluid(info.json, fluid.table) : info.json))))
   const complaints = info.json === null || parseErrors.length ? [] : validate(judged)
   const keys = complaints.filter((e, i) => ULTRAFAST_KEYS.has(e.pointer) && complaints.findIndex((o) => o.pointer === e.pointer) === i).map((e) => e.pointer)
-  const fastOnly = [...keys, ...walls, ...boiling]
+  const fastOnly = [...keys, ...walls, ...boiling, ...mixing]
   // One such key makes the whole optional block fail its `anyOf`, with complaints of their own: the rest is judged without the keys.
-  const schemaErrors: PointerError[] = fastOnly.length ? validate(withoutKeys(judged, keys)).filter((e) => !(FAST_UNREAD.has(e.pointer) && e.message.startsWith('must have required property'))) : complaints
+  const schemaErrors: PointerError[] = fastOnly.length ? validate(withSigma(withoutKeys(judged, keys))).filter((e) => !(FAST_UNREAD.has(e.pointer) && e.message.startsWith('must have required property'))) : complaints
   const sem = info.json === null ? { errors: [], warnings: [] } : semanticChecks(info.json)
   if (fluid?.fault) sem.errors.push({ pointer: fluid.fault.pointer, message: fluid.fault.words.en })
   const phases = named ? (info.json as { vof: { phases?: unknown } }).vof.phases : undefined
   if (Array.isArray(phases) && phases.length !== 2) sem.errors.push({ pointer: '/vof/phases', message: `names ${phases.length} phase(s); this is a two-phase solver` })
   // The table fills in what a phase does not state; what it does state is used as it is.
-  if (fluid?.table && Array.isArray(phases)) {
-    phases.forEach((p: unknown, i) => {
-      const { rho, mu } = (typeof p === 'object' && p !== null ? p : {}) as { rho?: unknown; mu?: unknown }
-      if ((typeof rho === 'number' && !(rho > 0)) || (typeof mu === 'number' && !(mu >= 0))) sem.errors.push({ pointer: `/vof/phases/${i}`, message: 'a density is above zero and a viscosity not below it' })
-    })
-  }
-  const sigma = named ? (info.json as { vof: { sigma?: unknown } }).vof.sigma : undefined
-  if (typeof sigma === 'number' && !(sigma >= 0)) sem.errors.push({ pointer: '/vof/sigma', message: `${sigma}; a surface tension is not negative` })
+  if (!fluid?.fault) sem.errors.push(...propertyFaults(info.json, named))
   // The gas of the tank, buoyancy and the layer. A fluid that is wrong itself is told alone, as the program does.
   if (!parseErrors.length && isObject(info.json) && isObject(info.json.vof) && !fluid?.fault) {
     const vof = info.json.vof
     const highest = named ? ((await tankFluidRanges(tankFluidProgram()))?.find((r) => r.name === vof.fluid)?.pressure[1] ?? null) : null
     const open = (caseSides(info.json) ?? []).some((s) => s.kind !== 'wall' && s.kind !== 'empty')
-    sem.errors.push(...tankGasFaults(info.json, named ? { name: String(vof.fluid), pressure: Number(vof.pressure), highest } : null, open), ...tankWallFaults(info.json), ...tankBoilingFaults(info.json), ...tankLoadFaults(info.json), ...tankSeaFaults(info.json))
+    sem.errors.push(...tankGasFaults(info.json, named ? { name: String(vof.fluid), pressure: Number(vof.pressure), highest } : null, open), ...tankWallFaults(info.json), ...tankBoilingFaults(info.json), ...tankMixingFaults(info.json), ...tankLoadFaults(info.json), ...tankSeaFaults(info.json))
     if (tankSeaKeys(info.json).length && !sem.errors.some((e) => e.pointer.startsWith('/vof/motion'))) {
       const dir = path.dirname(path.resolve(workspaceRoot, relPath))
       const ship = await shipFaults(vof, dir)
@@ -544,8 +587,9 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
     }
     if (!sem.errors.length) {
       const more = meshRefusals(info.json, fluid?.table ?? null)
-      sem.errors.push(...more.errors)
-      sem.warnings.push(...more.warnings)
+      const warm = fluid?.table ? await warmLiquid(withTankNumbers(info.json, fluid.table), fluid.table) : { errors: [], warnings: [] }
+      sem.errors.push(...warm.errors, ...more.errors)
+      sem.warnings.push(...warm.warnings, ...more.warnings)
     }
   }
   // ofgpu-ultrafast does not read numerics.solvers: in a case that it alone runs, the entry is only odd.
@@ -563,8 +607,10 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   const monitor = parseErrors.length || file !== 'case-1.json' ? { errors: [], warnings: [], not: [] } : await monitorChecks(info.json, relPath, workspaceRoot, runs)
   sem.errors.push(...monitor.errors)
   sem.warnings.push(...monitor.warnings)
+  if (!parseErrors.length) sem.warnings.push(...sweepOffer(info.json, (j) => !validate(j).some((e) => e.pointer === '/radiation/solver')))
   const warnings = [...sem.warnings, ...loads.filter((p) => !sem.errors.some((o) => o.pointer.startsWith(p))).map((pointer) => ({ pointer, message: 'only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it, so the studio starts ofgpu-vof on a copy without it, and ofgpu-ultrafast-verify does the same' })),
     ...[...keys, ...boiling].filter((p) => !sem.errors.some((o) => o.pointer === p)).map((pointer) => ({ pointer, message: `only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it${pointer === '/vof/motion/spectrum' ? ', and gets the motion as a table from ofgpu-ultrafast-verify' : ''}` })),
+    ...mixing.filter((p) => !sem.errors.some((o) => o.pointer === p)).map((pointer) => ({ pointer, message: 'only ofgpu-ultrafast reads this key; ofgpu-vof refuses a case that states it, so ofgpu-ultrafast-verify takes it out for ofgpu-vof and, where waves did mix the layer, leaves the evaporated mass out of its judgement' })),
     ...walls.filter((p) => !sem.errors.some((o) => o.pointer.startsWith(p))).map((pointer) => ({ pointer, message: 'only ofgpu-ultrafast knows a wall with externalConvection, "wall" or "layer"; ofgpu-vof refuses the case' }))]
   // The cht and data-centre schemas are generated by the solver; while the workspace has
   // none, say so once so a green structural report is not mistaken for full coverage.
@@ -725,7 +771,7 @@ export const caseValidate: ToolDef<typeof ValidateSchema> = {
       const errors: PointerError[] = []
       if (!foam.summary.patches.length) errors.push({ pointer: '/constant/polyMesh/boundary', message: 'no polyMesh boundary file: generate the mesh first (mesh_generate)' })
       if (!foam.summary.initialFields.length) errors.push({ pointer: '/0', message: 'no 0/ directory with initial fields' })
-      return okResult({ ok: errors.length === 0, format: 'foamDir', errors, warnings: [], suggestedDrivers: foam.suggestedDrivers, problems: [], model: foam.summary.model })
+      return okResult({ ok: errors.length === 0, format: 'foamDir', errors, warnings: await sweepOfferFolder(r.path.abs), suggestedDrivers: foam.suggestedDrivers, problems: [], model: foam.summary.model })
     }
     if (!isJsonCase(r.path.rel)) return fail('NOT_A_CASE', `${r.path.rel} is not a .jsonc case`)
     const text = await fsp.readFile(r.path.abs, 'utf8')

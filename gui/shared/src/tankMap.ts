@@ -5,9 +5,12 @@
 // that comes back, and two of its values as a grid. Pure: no files and no clock.
 import type { Locale } from './i18n'
 import type { TankCheck } from './tankApi'
+import { tankNumerics, type TankMade } from './tankProgram'
 import { TANK_MAX_LOAD, tankMapRowTime } from './tankSpeed'
+import { getBinary } from './registry'
 import { speedsLike, type RunSpeed } from './runSpeeds'
 import { TANK_SEA_PEAKS, tankSeaSaid, type TankSeaSaid } from './tankSea'
+import { tankOwnPeriods, type TankOwn } from './tankOwn'
 import { roundUp, TANK_MOVES, TANK_OWN_PERIODS, tankCost, tankExtent, tankLevelAt, tankMoveOwn, tankNeedsFast, tankOwnRounded, tankPeriodClear, tankPeriods, type TankForm, type TankHarmonic, type TankMove } from './tank'
 
 export const TANK_MAP_BINARY = 'ofgpu-ultrafast-map'
@@ -68,13 +71,13 @@ export interface TankMapToOwn {
  * One for each move that throws the liquid to and fro: its size from 0 to the stated one, and its period from 0.7 to 1.6 of the
  * own one, which is among them. Every other move is held at 0, for only then is the size 0 the tank standing still. Else why there is none.
  */
-export function tankMapToOwn(f: TankForm): { maps: TankMapToOwn[]; why: null | 'still' | 'table' | 'sea' | 'several' | 'none' } {
+export function tankMapToOwn(f: TankForm, counted?: TankOwn | null): { maps: TankMapToOwn[]; why: null | 'still' | 'table' | 'sea' | 'several' | 'start' | 'none' } {
   const m = f.motion
   const bar = !m ? 'still' : m.table ? 'table' : m.sea ? 'sea' : TANK_MOVES.some((k) => m.moves[k].length > 1) ? 'several' : null
   if (!m || bar) return { maps: [], why: bar }
   const moved = TANK_MOVES.filter((k) => m.moves[k].length)
   const maps = moved.flatMap((move): TankMapToOwn[] => {
-    const { own } = tankMoveOwn(f, move)
+    const { own } = tankMoveOwn(f, move, counted)
     const size = Math.abs(m.moves[move][0].amplitude)
     if (own === null || size === 0) return []
     const T = tankOwnRounded(own)
@@ -84,7 +87,8 @@ export function tankMapToOwn(f: TankForm): { maps: TankMapToOwn[]; why: null | '
       : [{ name: `${k}.amplitude`, from: 0, to: 0, count: 1 }])
     return [{ move, own: T, ranges: all }]
   })
-  return { maps, why: maps.length ? null : 'none' }
+  const start = moved.some((k) => m.moves[k][0].amplitude !== 0 && (tankMoveOwn(f, k, counted) as { why?: string }).why === 'start')
+  return { maps, why: maps.length ? null : start ? 'start' : 'none' }
 }
 
 /** The liquid's height has to end on a face of the cells for ofgpu-vof to start from the same volume. */
@@ -131,13 +135,14 @@ export const TANK_MAP_CHECKED = 3
 
 export const tankMapOver = (ranges: readonly TankMapRange[], f: TankForm): string[] => ranges.map((r) => `${r.name}=${tankMapValues(r, f).join(',')}`)
 
-/** The command line; `as` states the mesh and the end time of an earlier map that had its own. */
-export function tankMapArgs(over: readonly string[], verify: TankMapVerify, locale: Locale, as: Pick<TankMapAsked, 'cells' | 'endTime'> | null = null): Args {
+/** The command line; `as` states what an earlier map had of its own: the mesh, the end time, and options the page does not set. */
+export function tankMapArgs(over: readonly string[], verify: TankMapVerify, locale: Locale, as: Pick<TankMapAsked, 'cells' | 'endTime' | 'checked' | 'more'> | null = null): Args {
   return [
     ...over.map((value) => ({ flag: '-over', value })),
     ...(as?.cells ? [{ flag: '-cells', value: as.cells.join(' ') }] : []),
     ...(as?.endTime ? [{ flag: '-endTime', value: as.endTime }] : []),
-    ...(verify === 'none' ? [] : [{ flag: '-verify', value: TANK_MAP_CHECKED }, verify === 'vof' ? { flag: '-with', value: 'ofgpu-vof' } : { flag: '-fine', value: true }]),
+    ...(as?.more ?? []),
+    ...(verify === 'none' ? [] : [{ flag: '-verify', value: as?.checked ?? TANK_MAP_CHECKED }, verify === 'vof' ? { flag: '-with', value: 'ofgpu-vof' } : { flag: '-fine', value: true }]),
     { flag: '-lang', value: locale },
   ]
 }
@@ -148,14 +153,50 @@ export interface TankMapAsked {
   verify: TankMapVerify
   cells: [number, number, number] | null
   endTime: number | null
+  /** How many rows it had solved a second time, where not TANK_MAP_CHECKED. */
+  checked?: number
+  /** Options that change what it gives and are not the page's. */
+  more?: Array<{ flag: string; value: string | true }>
 }
+const MORE = ['-maxCo', '-beside', '-histories', '-accurateCase']
 export function tankMapAsked(argv: readonly string[]): TankMapAsked | null {
   const after = (flag: string) => (argv.includes(flag) ? (argv[argv.indexOf(flag) + 1] ?? null) : null)
   const over = argv.flatMap((a, i) => (a === '-over' && argv[i + 1] ? [argv[i + 1]] : []))
   if (!over.length) return null
   const at = argv.indexOf('-cells')
   const cells = at < 0 ? null : argv.slice(at + 1, at + 4).map(Number)
-  return { over, verify: after('-with') ? 'vof' : argv.includes('-fine') ? 'fine' : 'none', cells: cells?.length === 3 ? (cells as [number, number, number]) : null, endTime: after('-endTime') === null ? null : Number(after('-endTime')) }
+  const more = MORE.flatMap((flag) => (argv.includes(flag) ? [{ flag, value: flag === '-histories' ? (true as const) : String(after(flag)) }] : []))
+  const checked = Number(after('-verify') ?? TANK_MAP_CHECKED)
+  return { over, verify: after('-with') ? 'vof' : argv.includes('-fine') ? 'fine' : 'none', cells: cells?.length === 3 ? (cells as [number, number, number]) : null, endTime: after('-endTime') === null ? null : Number(after('-endTime')), ...(checked === TANK_MAP_CHECKED ? {} : { checked }), ...(more.length ? { more } : {}) }
+}
+/**
+ * The same from the line `command` of map.md (docs/17 C544): as it was typed, what has a space in it between double quotes. Null where
+ * there is none, for a case of another name, and with an option that is not known here or a second case file, whose path
+ * is from wherever it was typed: that map could not be repeated.
+ */
+export function tankMapCommand(report: string, casePath: string): TankMapAsked | null {
+  const line = /^`command`: `ofgpu-ultrafast map (.*)`\s*$/m.exec(report)?.[1]
+  if (!line) return null
+  const words = [...line.matchAll(/"([^"]*)"|(\S+)/g)].map((m) => m[1] ?? m[2])
+  const flags = getBinary(TANK_MAP_BINARY)!.flags
+  const given: string[] = []
+  for (let i = 0; i < words.length; i++) {
+    if (!words[i].startsWith('-')) {
+      given.push(words[i])
+      continue
+    }
+    const flag = flags.find((f) => f.name === words[i])
+    if (!flag || flag.name === '-accurateCase') return null
+    i += flag.type === 'flag' ? 0 : (flag.count ?? 1)
+    if (i >= words.length) return null
+  }
+  const name = (p: string) => p.split(/[\\/]/).at(-1)!.toLowerCase()
+  return given.length === 1 && name(given[0]) === name(casePath) ? tankMapAsked(words) : null
+}
+/** Whether every row of the table is one of the conditions of those words: else it is another map's. */
+export function tankMapFits(t: TankMapTable, over: readonly string[]): boolean {
+  const axes = over.map(tankMapAxis)
+  return axes.length === t.axes.length && axes.every((a, i) => a?.name === t.axes[i] && t.rows.every((r) => a.values.some((v) => same(v, r.values[i]))))
 }
 /** The name and values of an `-over` word; a range is counted as the program counts it. */
 export function tankMapAxis(word: string): { name: string; values: number[] } | null {
@@ -183,10 +224,10 @@ export function tankMapRanges(over: readonly string[], f: TankForm): TankMapRang
 
 /** With fewer of the liquid's own swings a row is not to be trusted. */
 export const TANK_MAP_PERIODS = TANK_OWN_PERIODS
-/** The longest own period, s, as the program will find it; null where only a run would tell: it counts the plates, and `tankPeriods` does not. */
-const longest = (f: TankForm): number | null => {
-  const own = f.baffles.length ? null : tankPeriods(f)
-  return own ? Math.max(own.along ?? 0, own.across ?? 0) || null : null
+/** The longest own period, s, as the program will find it; null where only the program can tell and has not: it counts the plates. */
+const longest = (f: TankForm, counted?: TankOwn | null): number | null => {
+  const own = tankOwnPeriods(f, counted)
+  return f.baffles.length && !own.counted ? null : own.longest
 }
 export interface TankMapShort {
   /** How many of the fills (or of the waves' periods) run for too short a time, and of how many. */
@@ -201,10 +242,10 @@ function tooShort(ends: Array<number | null>, end: number, clear = 1): TankMapSh
   return n ? { n, of: ends.length, end: roundUp(clear * Math.max(...need)) } : null
 }
 /** The fills whose runs end before five of the liquid's own periods: none of those rows will be trusted. Null when there is none, or none that can be told. */
-export function tankMapShort(ranges: readonly TankMapRange[], f: TankForm): TankMapShort | null {
+export function tankMapShort(ranges: readonly TankMapRange[], f: TankForm, counted?: TankOwn | null): TankMapShort | null {
   const fill = ranges.find((r) => r.name === 'fill')
   const tanks = fill ? tankMapValues(fill, f).map((v) => tankOfMapRow(f, ['fill'], [v])!) : [f]
-  return tooShort(tanks.map((g) => { const T = longest(g); return T === null ? null : TANK_MAP_PERIODS * T }), f.endTime, tankPeriodClear(f))
+  return tooShort(tanks.map((g) => { const T = longest(g, counted); return T === null ? null : TANK_MAP_PERIODS * T }), f.endTime, tankPeriodClear(f))
 }
 /** The same for a sea: under a hundred peak periods the largest values are not those of the sea. */
 export function tankMapShortSea(ranges: readonly TankMapRange[], f: TankForm): TankMapShort | null {
@@ -257,6 +298,8 @@ export interface TankMapRow {
 export interface TankMapTable {
   axes: string[]
   rows: TankMapRow[]
+  /** The numerics of the program that solved it, the least of its rows; null where a row does not say. */
+  numerics: number | null
 }
 
 function csvWords(line: string): string[] {
@@ -281,8 +324,10 @@ export function parseTankMap(text: string): TankMapTable | null {
   const names = head ? csvWords(head) : []
   const first = names.indexOf('trust')
   if (names[0] !== 'run' || first < 2) return null
-  const WORDS = new Set(['trust', 'warnings', 'error', 'checkedBy', 'verdict'])
-  const rows = lines.map(csvWords).filter((w) => w.length === names.length).map((w): TankMapRow => {
+  const WORDS = new Set(['trust', 'warnings', 'error', 'checkedBy', 'verdict', 'sameRunAs', 'program'])
+  const whole = lines.map(csvWords).filter((w) => w.length === names.length)
+  const made = whole.map((w) => tankNumerics(w[names.indexOf('program')]))
+  const rows = whole.map((w): TankMapRow => {
     const word = (name: string) => w[names.indexOf(name)] ?? ''
     const figures: TankMapRow['figures'] = {}
     names.forEach((n, i) => {
@@ -293,13 +338,13 @@ export function parseTankMap(text: string): TankMapTable | null {
       warnings: word('warnings').split(';').filter(Boolean), figures, error: word('error'), checkedBy: word('checkedBy'), verdict: word('verdict'),
     }
   })
-  return { axes: names.slice(1, first), rows }
+  return { axes: names.slice(1, first), rows, numerics: made.length && !made.includes(null) ? Math.min(...made.map(Number)) : null }
 }
 
 /** The figures a map can be coloured by, in the order map.md looks for what it is about. */
-export const TANK_MAP_FIGURES = ['borPerDay', 'evaporatedMass', 'timesStill', 'largestForce', 'largestAreaRatio', 'peakRate', 'largestMoment', 'pressureEnd', 'ventedMass', 'brokenShare'] as const
+export const TANK_MAP_FIGURES = ['borPerDay', 'evaporatedMass', 'timesStill', 'largestForce', 'largestAreaRatio', 'peakRate', 'largestMoment', 'pressureEnd', 'ventedMass', 'brokenShare', 'layerMixing'] as const
 export type TankMapFigure = (typeof TANK_MAP_FIGURES)[number]
-export const tankMapFigures = (t: TankMapTable): TankMapFigure[] => TANK_MAP_FIGURES.filter((k) => t.rows.some((r) => r.figures[k] !== undefined))
+export const tankMapFigures = (t: Pick<TankMapTable, 'rows'>): TankMapFigure[] => TANK_MAP_FIGURES.filter((k) => t.rows.some((r) => r.figures[k] !== undefined))
 
 export interface TankMapCell {
   /** Its place in the table's rows; null where nothing with these values has the figure. */
@@ -459,6 +504,7 @@ const FIGURE_WORDS: Record<TankMapFigure, [string, string, string]> = {
   pressureEnd: ['끝날 때의 압력(절대압)', 'Pressure at the end (absolute)', 'Pa'],
   ventedMass: ['밖으로 내보낸 기체', 'Gas let out', 'kg'],
   brokenShare: ['수면이 부서져 있던 시간의 비율', 'Share of the time the surface was broken', ''],
+  layerMixing: ['파도가 섞은 온도층이 열을 전하는 정도(평균, 섞지 않으면 1)', 'How well the layer that waves mix conducts heat (mean; 1 = not mixed)', ''],
 }
 export const tankMapFigureWords = (k: TankMapFigure, locale: Locale): { name: string; unit: string } => ({ name: FIGURE_WORDS[k][locale === 'ko' ? 0 : 1], unit: FIGURE_WORDS[k][2] })
 
@@ -521,6 +567,8 @@ export interface TankMapReply {
   progress: TankMapProgress | null
   /** The case was changed after this map began. */
   stale: boolean
+  /** The version of ofgpu-ultrafast that made the table; null without one. */
+  made: TankMade | null
   /** Why it stopped, in the program's words. */
   error: string | null
 }

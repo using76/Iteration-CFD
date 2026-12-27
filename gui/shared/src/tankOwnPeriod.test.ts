@@ -64,6 +64,11 @@ describe('G2: no own period, with its reason', () => {
       expect(tankMapToOwn({ ...f, level }).why).toBe('none')
     }
   })
+  it('GUI-18: where the file sets the start the reason is that, and not a tank without a surface', () => {
+    const f = { ...moving(tank(SHAPES.box, 0.5), { roll: [one(9)], heave: [one(9)] }), startAsWritten: true, level: null }
+    expect([tankMoveOwn(f, 'roll'), tankMoveOwn(f, 'heave'), tankMoveOwn({ ...f, flat: true }, 'pitch')]).toEqual([{ own: null, why: 'start' }, { own: null, why: 'drive' }, { own: null, why: 'slice' }])
+    expect([tankMapToOwn(f).why, tankMapToOwn(moving(f, { heave: [one(9)] })).why, tankMapToOwn(moving(f, { roll: [one(9, 0)] })).why]).toEqual(['start', 'none', 'none'])
+  })
   it('a slice has none fore and aft; no map for a table, a sea, a still tank, or two motions in one direction', () => {
     const f = moving(tank(SHAPES.box, 0.5), { roll: [one(9)] })
     expect([tankMoveOwn({ ...f, flat: true }, 'pitch'), tankMoveOwn({ ...f, flat: true }, 'roll').own]).toEqual([{ own: null, why: 'slice' }, tankPeriods(f).across])

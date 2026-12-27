@@ -6,6 +6,7 @@ import { compileUserRegex } from '../regex.js'
 import type { RunManager } from '../runs/types.js'
 import { caseReaders } from '../prompts/system.js'
 import { errorMessage, fail, okResult, type ToolDef } from './context.js'
+import { expectedWords } from './runExpected.js'
 import { refuseRunStart } from './writeGuards.js'
 
 export const RUN_WAIT_MAX_SECONDS = 120
@@ -32,6 +33,8 @@ export function runSummary(run: RunInfo, runs: RunManager, lines = 20) {
     status: run.status,
     iter: run.iter,
     targetIter: run.targetIter,
+    // iter and targetIter are of this part alone, unless it says which of how many it is.
+    part: run.part,
     time: run.time,
     endTime: run.endTime,
     lastResidual: run.lastResidual,
@@ -62,12 +65,22 @@ const StartSchema = z.object({
   precision: RunPrecisionSchema.nullish().describe('Build to run: double (default, f64) or single (the f32 build in rust/target/single/release; not for pipelines). Leave null for ofgpu-ultrafast, which is single only'),
 })
 
+/** The command as the approval card shows it. F32-19: a single-precision run says so; double is the default and says nothing. */
+export function runLine(i: { binary?: unknown; casePath?: unknown; positionals?: unknown; args?: unknown; precision?: unknown }): string {
+  const args = (Array.isArray(i.args) ? (i.args as Array<{ flag: string; value: unknown }>) : []).map((a) => (a.value === true || a.value === null ? a.flag : `${a.flag} ${String(a.value)}`))
+  return [String(i.binary), i.casePath ? String(i.casePath) : '', ...(Array.isArray(i.positionals) ? (i.positionals as string[]) : []), ...args, i.precision === 'single' ? '(precision single)' : ''].filter(Boolean).join(' ')
+}
+
 export const runStart: ToolDef<typeof StartSchema> = {
   name: 'run_start',
   description:
-    `Start an ofgpu binary on a case and return immediately with a runId. Flags are validated against the registry (unknown flags are refused). JSONC cases are read only by ${caseReaders('jsonc')} (case_validate says which of them runs a given case); the others need an OpenFOAM case directory. Follow with run_wait. Do not start a second GPU solver while one is running.`,
+    `Start an ofgpu binary on a case and return immediately with a runId. Flags are validated against the registry (unknown flags are refused). JSONC cases are read only by ${caseReaders('jsonc')} (case_validate says which of them runs a given case); the others need an OpenFOAM case directory. Follow with run_wait. Do not start a second GPU solver while one is running. expected, where it is there, is what the run will take, from runs like it on this computer: tell the user that and no time of your own.`,
   schema: StartSchema,
   refuse: refuseRunStart,
+  async preview(input, ctx) {
+    const told = await expectedWords(input, ctx, ctx.settings.locale)
+    return `${runLine(input)}${told ? `\n${ctx.settings.locale === 'ko' ? '예상 시간' : 'Expected time'}: ${told}` : ''}`
+  },
   async run(input, ctx) {
     const spec = getBinary(input.binary)
     if (!spec) return fail('UNKNOWN_BINARY', `unknown binary ${input.binary}`)
@@ -79,9 +92,10 @@ export const runStart: ToolDef<typeof StartSchema> = {
       }
     }
     const busy = spec.gpu ? ctx.runs.list().filter((r) => r.status === 'running' && getBinary(r.binary)?.gpu) : []
+    const expected = await expectedWords(input, ctx, 'en')
     try {
       const run = await ctx.runs.start({ binary: input.binary, casePath: input.casePath, args: input.args, positionals: input.positionals ?? [], label: input.label, ...(input.precision ? { precision: input.precision } : {}), sessionId: ctx.sessionId })
-      return okResult({ runId: run.id, argv: run.argv, outputRoot: run.outputRoot, status: run.status, mode: run.mode, precision: run.precision ?? 'double', queuedBehind: busy.map((r) => r.id) }, { runId: run.id })
+      return okResult({ runId: run.id, argv: run.argv, outputRoot: run.outputRoot, status: run.status, mode: run.mode, precision: run.precision ?? 'double', queuedBehind: busy.map((r) => r.id), ...(expected ? { expected } : {}) }, { runId: run.id })
     } catch (err) {
       return fail('START_FAILED', errorMessage(err))
     }

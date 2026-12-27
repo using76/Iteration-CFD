@@ -357,3 +357,26 @@ fn f32_exactsum_gathers_through_acc() {
         "max_mag over the halves: device {got_max:.17e}, expected {Z_MAX:.17e}"
     );
 }
+
+/// `max|x|` of values one of which is a NaN is not a finite number, wherever
+/// it stands: the turbulence models stop on `max|k - k_prev| / max|k|`.
+#[test]
+fn the_maximum_does_not_lose_a_nan() {
+    let Some(gpu) = gpu() else {
+        eprintln!("no GPU");
+        return;
+    };
+    let k = SolverKernels::new(&gpu).expect("solver kernels");
+    let mut partials = gpu.zeros(reduce_partitions(N)).expect("partials");
+    let mut out = gpu.zeros::<Scalar>(1).expect("out");
+    for n in [1, 40, 1000, N] {
+        for at in [0, n / 3, n - 1] {
+            let mut x = vec![1.0 as Scalar; n];
+            x[at] = Scalar::NAN;
+            let x = gpu.upload(&x).expect("x");
+            device_max_mag(&gpu, &k, &mut out, &x, &mut partials, n).expect("max");
+            let got = gpu.download(&out).expect("dl")[0];
+            assert!(!got.is_finite(), "a NaN at {at} of {n}: max|x| came out {got}");
+        }
+    }
+}

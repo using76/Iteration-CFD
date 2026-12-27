@@ -3,7 +3,7 @@
 // GUI-09 part B: the map of many conditions - its ranges, command, times, table and grid.
 import { describe, expect, it } from 'vitest'
 import {
-  getBinary, newTankForm, parseTankMap, tankCost, TANK_MAP_FIGURES, TANK_MAP_WARNINGS, tankLevelAt, tankMapArgs, tankMapAsked, tankMapAxes, tankMapAxis, tankMapCheck, tankMapFault, tankMapFigureWords, tankMapGrid, tankMapLabel, tankMapName, tankMapOver,
+  getBinary, newTankForm, parseTankMap, tankCost, TANK_MAP_FIGURES, TANK_MAP_WARNINGS, tankLevelAt, tankMapArgs, tankMapAsked, tankMapCommand, tankMapFits, tankMapAxes, tankMapAxis, tankMapCheck, tankMapFault, tankMapFigureWords, tankMapGrid, tankMapLabel, tankMapName, tankMapOver,
   tankMapProgress, tankMapRanges, tankMapRowTime, tankMapRuns, tankMapSnapped, tankMapTime, tankMapValues, tankMapWarning, tankMapWays, tankOfMapRow, withTankShape, type TankForm,
 } from './index'
 
@@ -47,6 +47,9 @@ describe('the ranges', () => {
       expect(asked).toEqual({ over, verify, cells: [24, 16, 16], endTime: 4 })
       expect(tankMapArgs(asked.over, asked.verify, 'ko', asked)).toEqual(args)
     }
+    // GUI-18: options the page does not set are kept too, so that "again" is the same map.
+    const typed = tankMapAsked(['map', 'a.jsonc', '-over', over[1], '-maxCo', '1', '-histories', '-verify', '5', '-fine'])!
+    expect(tankMapArgs(typed.over, typed.verify, 'en', typed)).toEqual([{ flag: '-over', value: over[1] }, { flag: '-maxCo', value: '1' }, { flag: '-histories', value: true }, { flag: '-verify', value: 5 }, { flag: '-fine', value: true }, { flag: '-lang', value: 'en' }])
     expect(tankMapRanges(over, f)?.map((r) => [r.name, r.count])).toEqual([['fill', 8], ['roll.period', 5]])
     expect(tankMapOver(tankMapRanges(over, f)!, f)).toEqual(over)
     expect(tankMapOver(tankMapRanges(['roll.period=5,6,9'], f)!, f)).toEqual(['roll.period=5,6,9'])
@@ -54,6 +57,23 @@ describe('the ranges', () => {
     expect(tankMapRanges(over, { ...f, cells: [48, 32, 20] })).toBeNull()
     expect(tankMapRanges(['vof.pressure=1e5,2e5'], f)).toBeNull()
     expect(tankMapAxis('fill=0.2:0.9:0.1')?.values).toEqual([0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9])
+  })
+})
+
+describe('GUI-18: the command in map.md', () => {
+  const md = (line: string) => `# 지도: t\n\n\`program\`: ofgpu-ultrafast 0.1.0 numerics 14\n\n${line}\n\n| 바꾼 값 | |\n|---|---|`
+  const said = (line: string, name = 'cases/my tank.jsonc') => tankMapCommand(md(`\`command\`: \`${line}\``), name)
+  it('is read back as it was typed, with quotes around what has a space', () => {
+    expect(said('ofgpu-ultrafast map "D:\\my work\\my tank.jsonc" -over fill=0.2,0.5 -cells 24 16 16 -over "roll.period=6, 8" -with "C:/Program Files/x/ofgpu-vof.exe" -verify 3 -maxCo 1')).toEqual({ over: ['fill=0.2,0.5', 'roll.period=6, 8'], verify: 'vof', cells: [24, 16, 16], endTime: null, more: [{ flag: '-maxCo', value: '1' }] })
+    expect(said('ofgpu-ultrafast map -over fill=0.2 t.jsonc -endTime 5 -lang en', 'cases/t.jsonc')).toEqual({ over: ['fill=0.2'], verify: 'none', cells: null, endTime: 5 })
+  })
+  it('of another case, with an option nobody knows, cut short, or not there: none', () => {
+    for (const line of ['ofgpu-ultrafast map other.jsonc -over fill=0.2', 'ofgpu-ultrafast map "my tank.jsonc" -over fill=0.2 -secret 3', 'ofgpu-ultrafast map "my tank.jsonc" -over fill=0.2 -verify 3 -with ofgpu-vof.exe -accurateCase ../other.jsonc', 'ofgpu-ultrafast map "my tank.jsonc" -over', 'ofgpu-ultrafast map -over fill=0.2', 'ofgpu-ultrafast map "my tank.jsonc"', 'rm "my tank.jsonc" -over fill=0.2']) expect(said(line), line).toBeNull()
+    expect(tankMapCommand(md(''), 'cases/t.jsonc')).toBeNull()
+  })
+  it('belongs to the table beside it, or is not taken', () => {
+    const t = parseTankMap('run,fill,roll.period,trust,error\n0,0.2,6,yes,\n1,0.2,8,yes,\n2,0.5,6,yes,')!
+    expect([['fill=0.2,0.5', 'roll.period=6,8'], ['fill=0.2,0.5', 'roll.period=6,9'], ['fill=0.2,0.5'], ['fill=0.2', 'roll.period=6,8']].map((over) => tankMapFits(t, over))).toEqual([true, false, false, false])
   })
 })
 

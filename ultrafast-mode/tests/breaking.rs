@@ -21,7 +21,8 @@ use ofgpu_ultrafast::solver::{Options, Solver};
 /// The sum of A sqrt(tau) over the surface may only grow by conduction, of
 /// sum A / (2 sqrt(tau)) a second: strain and transport make no missing heat.
 /// Sampled; conduction over the time between two samples is taken as that of a
-/// surface left alone, a little too small where a renewal holds it young.
+/// surface left alone, a little too small where a renewal holds it young. `dt`
+/// is that of the layer's clock, which waves that mix it make faster (THEORY.md 9.2).
 #[derive(Default)]
 struct Budget {
     before: Vec<[f64; 2]>,
@@ -79,14 +80,16 @@ fn go(t: &Tank, on: bool, depth: f64, th: f64, every: Option<f64>) -> Ran {
     let count = every.map_or(1, |d| (end / d).round() as usize);
     for i in 1..=count {
         let stop = end * i as f64 / count as f64;
+        let mut clock = 0.0;
         s.run_to(stop, &mut |r| {
+            clock += r.v[65] * r.v[15];
             rows.push(columns(&case, r));
             heat.push(heat_columns(&case, r, v0).unwrap());
             Ok(())
         })
         .unwrap();
         if every.is_some() {
-            budget.sample(&s, stop, end / count as f64);
+            budget.sample(&s, stop, clock);
         }
     }
     Ran { rows, heat, budget }
@@ -193,7 +196,8 @@ const KNOWN: [&str; 16] = [
 ];
 
 /// An experiment as a box: the fluid (diffusivity as stated with it), size,
-/// depth, amplitude and period of the sway along x.
+/// depth, amplitude and period of the sway along x, and whether waves mix the
+/// layer (THEORY.md 9.10).
 struct Trial {
     fluid: Fluid,
     size: [f64; 2],
@@ -201,6 +205,7 @@ struct Trial {
     sway: [f64; 2],
     end: f64,
     th: f64,
+    mixing: bool,
 }
 
 impl Trial {
@@ -208,7 +213,8 @@ impl Trial {
         let [l, top] = self.size;
         let h = l / n as f64;
         let ny = (top / h).round();
-        let mut t = tank_of(&self.fluid, [l, ny * h, l], [n, ny as usize, n], self.end, "");
+        let more = if self.mixing { r#", "mixing": "waves""# } else { "" };
+        let mut t = tank_of(&self.fluid, [l, ny * h, l], [n, ny as usize, n], self.end, more);
         t.two_d = false;
         t.vof += &format!(
             r#", "motion": {{ "centre": [{}, 0, {}], "rampTime": {}, "translation": {{ "x": [ {{ "amplitude": {}, "period": {} }} ] }} }}"#,
@@ -282,7 +288,7 @@ fn against(g: &mut Gate, t: &Trial, name: &str, band: [f64; 2], neighbours: bool
 fn x1_hydrogen_in_chaotic_motion() {
     let mut g = Gate::new("X1");
     let fluid = liquid("LH2", [70.8, 1.338], [1.33e-5, 1.1e-6], [9700.0, 12000.0], 1.28e-7, 0.0169, 20.3, 4.46e5);
-    let t = Trial { fluid, size: [1.18, 1.18], depth: 0.60, sway: [0.0381, 1.0 / 0.74], end: 24.0, th: 3.5 };
+    let t = Trial { fluid, size: [1.18, 1.18], depth: 0.60, sway: [0.0381, 1.0 / 0.74], end: 24.0, th: 3.5, mixing: false };
     against(&mut g, &t, "Moran", [1.5e-3, 5e-3], true);
     g.judge(&KNOWN);
 }
@@ -292,20 +298,21 @@ fn x1_hydrogen_in_chaotic_motion() {
 fn x2_oxygen_that_breaks_now_and_then() {
     let mut g = Gate::new("X2");
     let fluid = liquid("LOX", [1141.0, 4.45], [1.86e-4, 6.5e-6], [1700.0, 970.0], 7.34e-8, 0.0085, 90.2, 2.13e5);
-    let t = Trial { fluid, size: [0.1621, 0.52], depth: 0.36, sway: [0.003, 1.0 / 2.1], end: 10.0, th: 3.0 };
+    let t = Trial { fluid, size: [0.1621, 0.52], depth: 0.36, sway: [0.003, 1.0 / 2.1], end: 10.0, th: 3.0, mixing: false };
     against(&mut g, &t, "Lacapere", [0.7e-3, 2.8e-3], false);
     g.judge(&KNOWN);
 }
 
 /// X3: Arndt, liquid nitrogen, a cylinder of 0.145 m radius, in a wave that
-/// does not break.
+/// does not break; and with waves that mix the layer.
 #[test]
 fn x3_nitrogen_that_does_not_break() {
     let mut g = Gate::new("X3");
     let fluid = liquid("LN2", [806.1, 4.612], [1.6e-4, 5.4e-6], [2041.0, 1124.0], 8.6e-8, 0.0075, 77.355, 1.992e5);
-    let t = Trial { fluid, size: [0.2474, 0.38], depth: 0.29, sway: [0.0119, 0.7222], end: 14.4, th: 3.0 };
-    for n in [24usize, 48, 72] {
-        let what = format!("Arndt {n} cells");
+    let mut t = Trial { fluid, size: [0.2474, 0.38], depth: 0.29, sway: [0.0119, 0.7222], end: 14.4, th: 3.0, mixing: false };
+    for (n, mixing) in [(24usize, false), (48, false), (72, false), (24, true), (48, true)] {
+        t.mixing = mixing;
+        let what = format!("Arndt {n} cells{}", if mixing { ", waves that mix" } else { "" });
         let r = t.run(n);
         t.report(&mut g, &what, &r);
         let late = r.mean(3.0 * t.sway[1], |q| q.breaking > 0.0, |_| 1.0).1;

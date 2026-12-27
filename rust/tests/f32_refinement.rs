@@ -394,6 +394,27 @@ fn a_spent_budget_is_not_converged() {
     assert!(perf.n_iterations <= 3);
 }
 
+/// 6b. A right side of no finite size is not converged: `inf <= tol*inf`.
+#[test]
+fn an_infinite_right_side_is_not_converged() {
+    let Some(gpu) = gpu() else { return };
+    let mut sys = make_system(&gpu, false, 1.0).unwrap();
+    let mut b = gpu.download(&sys.a.source).unwrap();
+    b[3] = Scalar::INFINITY;
+    gpu.write(&mut sys.a.source, &b).unwrap();
+    let k = SolverKernels::new(&gpu).unwrap();
+    for rel_tol in [0.0, 1e-2] {
+        let ctrl = SolverControls { max_iter: 20, rel_tol, ..ctrl() };
+        let mut ws = SolverWorkspace::for_mesh(&gpu, &sys.gm).unwrap();
+        let mut psi: DevBuf<Scalar> = gpu.zeros(sys.m.n_cells).unwrap();
+        let bicg = solve_pbicgstab(&gpu, &k, &mut psi, &sys.a, &sys.gm, &mut ws, &ctrl).unwrap();
+        gpu.fill_zero(&mut psi).unwrap();
+        let cg = solve_pcg(&gpu, &k, &mut psi, &sys.a, &sys.gm, &mut ws, &ctrl).unwrap();
+        gpu.sync().unwrap();
+        assert!(!bicg.converged && !cg.converged, "relTol {rel_tol}: {bicg:?}, {cg:?}");
+    }
+}
+
 /// 2. The same on the asymmetric system with PBiCGStab, for Jacobi and for
 ///    the multi-colour DILU.
 #[test]
