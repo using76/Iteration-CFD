@@ -3054,8 +3054,6 @@
           "additionalProperties": false,
           "required": [
             "model",
-            "TSat",
-            "latentHeat",
             "rEvap",
             "rCond"
           ]
@@ -3141,9 +3139,7 @@
           },
           "additionalProperties": false,
           "required": [
-            "model",
-            "TSat",
-            "latentHeat"
+            "model"
           ]
         }
       ]
@@ -4519,6 +4515,18 @@
             }
           ]
         },
+        "fluid": {
+          "description": "A liquid and its vapour by their name (SPEC-LIT 20.20): the case gets\ntheir numbers at saturation at `pressure` wherever it states none.",
+          "type": "string",
+          "enum": [
+            "nitrogen",
+            "parahydrogen",
+            "normalHydrogen",
+            "carbonDioxide",
+            "methane",
+            "oxygen"
+          ]
+        },
         "interfaceGravity": {
           "description": "Where gravity's face force takes g . x: `mixture` (default), at the\nface, or `sharp`, on the interface (SPEC-LIT 20.15).",
           "type": [
@@ -4566,6 +4574,11 @@
             "$ref": "#/$defs/JsonVofPhase"
           }
         },
+        "pressure": {
+          "description": "The tank's absolute pressure, Pa; with `fluid`, and then required.",
+          "type": "number",
+          "format": "double"
+        },
         "sigma": {
           "description": "Surface tension, N/m (SPEC-LIT 20.4); 0 for none.",
           "type": "number",
@@ -4573,10 +4586,59 @@
         }
       },
       "additionalProperties": false,
-      "required": [
-        "phases",
-        "sigma"
-      ]
+      "dependentRequired": {
+        "fluid": [
+          "pressure"
+        ],
+        "pressure": [
+          "fluid"
+        ]
+      },
+      "if": {
+        "not": {
+          "required": [
+            "fluid"
+          ]
+        }
+      },
+      "then": {
+        "properties": {
+          "phaseChange": {
+            "if": {
+              "type": "object",
+              "properties": {
+                "model": {
+                  "enum": [
+                    "Lee",
+                    "InterfaceHeat"
+                  ]
+                }
+              },
+              "required": [
+                "model"
+              ]
+            },
+            "then": {
+              "required": [
+                "TSat",
+                "latentHeat"
+              ]
+            }
+          },
+          "phases": {
+            "items": {
+              "required": [
+                "name",
+                "rho"
+              ]
+            }
+          }
+        },
+        "required": [
+          "phases",
+          "sigma"
+        ]
+      }
     },
     "JsonVofAlpha": {
       "description": "`vof.alpha`: the alpha step's settings, by their dictionary spellings.",
@@ -4671,11 +4733,7 @@
           "format": "double"
         }
       },
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "rho"
-      ]
+      "additionalProperties": false
     },
     "JsonWallFunctions": {
       "type": "object",

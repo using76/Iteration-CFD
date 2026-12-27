@@ -143,6 +143,22 @@ describe('case_validate of ofgpu-lowmach and ofgpu-buoyant, against the programs
     }
   }, 240_000)
 
+  it('C596: ofgpu-compressible names a solver that its p does not take before it comes to cartesianMG', async () => {
+    const COMPRESSIBLE = exeOf('ofgpu-compressible')
+    const file = path.join(ws.root, 'cases', 'gas.jsonc')
+    for (const [name, solver, at] of [['PCG', 'PCG', ['solver', 'preconditioner']], ['CG', 'CG', ['solver', 'preconditioner']], ['GAMG', 'GAMG', ['solver', 'preconditioner']], ['PBiCGStab', 'PBiCGStab', ['preconditioner']]] as const) {
+      const d = parseJsonc(await fsp.readFile(path.join(REPO_ROOT, 'cases', 'sodShockTube.jsonc'), 'utf8')).json as Doc
+      set('p', { solver, preconditioner: 'cartesianMG' })(d)
+      const text = JSON.stringify(d)
+      const { errors } = await validateCaseText(text, 'cases/gas.jsonc', ws.root)
+      expect([name, errors.map((e) => e.pointer)]).toEqual([name, at.map((k) => `/numerics/solvers/0/${k}`)])
+      if (!COMPRESSIBLE) continue
+      await fsp.writeFile(file, text)
+      const { said } = start(COMPRESSIBLE, file)
+      expect([name, said]).toEqual([name, expect.stringContaining(errors[0].message)])
+    }
+  }, 60_000)
+
   it('ofgpu-lowmach, of a cyclic pair and of a mesh that is graded', async () => {
     for (const [name, template, cells, f, at] of [['cyclic', 'channelPeriodicWF.jsonc', [8, 6, 4], () => undefined, '/numerics/solvers/0/preconditioner'], ['graded', 'plumeMcCaffrey.jsonc', [12, 12, 10], (d: Doc) => void (d.mesh.grading = { z: { expansion: 4 } }), null]] as Array<[string, string, number[], (d: Doc) => void, string | null]>) {
       const text = await of(template, both(set('p', MG), f), cells)

@@ -50,6 +50,7 @@ use crate::io::polymesh::PolyMeshRaw;
 use crate::io::regex::Regex;
 use crate::marangoni::MarangoniModel;
 use crate::tank_motion::{JsonTankMotion, TankMotionSpec};
+use crate::vof_fluid::Named;
 use crate::vof_interface_gravity::InterfaceGravity;
 use crate::vof_interface_heat::Kinetics;
 use crate::vof_interface_layer::{Renewal, Strain, SurfaceLayer};
@@ -75,7 +76,19 @@ fn config(key: &str, why: impl std::fmt::Display) -> Error {
 /// it; every other driver refuses the case by name.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = named_or_stated)]
 pub struct JsonVof {
+    /// A liquid and its vapour by their name (SPEC-LIT 20.20): the case gets
+    /// their numbers at saturation at `pressure` wherever it states none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fluid: Option<String>,
+    /// The tank's absolute pressure, Pa; with `fluid`, and then required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<f64>,
+    /// The numbers of `fluid` and where each came from, for the start of the
+    /// run to print; the reader's, not a key.
+    #[serde(skip)]
+    pub named: Option<Named>,
     /// Exactly two; the first is phase 1, the one `alpha` counts.
     pub phases: Vec<JsonVofPhase>,
     /// Surface tension, N/m (SPEC-LIT 20.4); 0 for none.
@@ -103,6 +116,7 @@ pub struct JsonVof {
 /// `kappa` with `initial.T` only, and then required.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = phase_by_name)]
 pub struct JsonVofPhase {
     /// Phase 1's name also names the fraction field, `alpha.<name>`.
     pub name: String,
@@ -166,6 +180,7 @@ pub struct JsonMarangoni {
 /// 20.9's thermal model and InterfaceHeat 20.16's (both need `initial.T`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "model", deny_unknown_fields)]
+#[schemars(transform = change_by_name)]
 pub enum JsonPhaseChange {
     Kunz {
         /// Saturation pressure, Pa, in the level of `p`.
@@ -266,12 +281,66 @@ pub enum JsonPhaseChange {
 }
 
 // ==========================================================================
+//  The schema of a named fluid (SPEC-LIT 20.20)
+// ==========================================================================
+
+/// Take `keys` out of a definition's `required` list.
+fn no_longer_required(of: &mut serde_json::Map<String, serde_json::Value>, keys: &[&str]) {
+    if let Some(list) = of.get_mut("required").and_then(|r| r.as_array_mut()) {
+        list.retain(|k| !keys.iter().any(|x| k == x));
+        if list.is_empty() {
+            of.remove("required");
+        }
+    }
+}
+
+fn phase_by_name(s: &mut schemars::Schema) {
+    no_longer_required(s.ensure_object(), &["name", "rho"]);
+}
+
+fn change_by_name(s: &mut schemars::Schema) {
+    for model in s.get_mut("oneOf").and_then(|o| o.as_array_mut()).into_iter().flatten() {
+        if let Some(model) = model.as_object_mut() {
+            no_longer_required(model, &["TSat", "latentHeat"]);
+        }
+    }
+}
+
+/// What a name gives is required without one, and a name needs its pressure.
+fn named_or_stated(s: &mut schemars::Schema) {
+    use serde_json::json;
+    let s = s.ensure_object();
+    no_longer_required(s, &["phases", "sigma"]);
+    let names = crate::saturation::FLUIDS.map(|f| f.name());
+    for (key, kind) in [("fluid", "string"), ("pressure", "number")] {
+        s["properties"][key]["type"] = json!(kind);
+    }
+    s["properties"]["fluid"]["enum"] = json!(names);
+    s.insert("dependentRequired".into(), json!({ "fluid": ["pressure"], "pressure": ["fluid"] }));
+    s.insert("if".into(), json!({ "not": { "required": ["fluid"] } }));
+    let thermal = json!({
+        "if": { "type": "object", "properties": { "model": { "enum": ["Lee", "InterfaceHeat"] } }, "required": ["model"] },
+        "then": { "required": ["TSat", "latentHeat"] }
+    });
+    s.insert(
+        "then".into(),
+        json!({
+            "required": ["phases", "sigma"],
+            "properties": { "phases": { "items": { "required": ["name", "rho"] } }, "phaseChange": thermal }
+        }),
+    );
+}
+
+// ==========================================================================
 //  Lowering
 // ==========================================================================
 
 /// The `vof` block, lowered: plain data, every number already a `Scalar`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoweredVof {
+    /// The fluid the case names, if it names one; its numbers are in the
+    /// fields below like any others.
+    pub fluid: Option<Named>,
     /// Phase 1, phase 2.
     pub names: [String; 2],
     /// The mixture, `g` from `physics.gravity`.
@@ -352,6 +421,7 @@ impl JsonVof {
             }
         };
         Ok(LoweredVof {
+            fluid: self.named.clone(),
             names: [p1.name.clone(), p2.name.clone()],
             props,
             prt: physics.fluid.prt as Scalar,
@@ -2014,6 +2084,16 @@ mod tests {
             ("physics.fluid.beta", one(G1, "/physics/fluid/beta", json!(2e-4), Refused("physics.fluid.beta"))),
             ("physics.compressible", one(G1, "/physics/compressible", json!({ "gamma": 1.4, "W": 0.029, "viscosity": { "model": "const", "mu": 0 }, "pOperating": 1e5 }), Refused("physics.compressible"))),
             ("vof", one(G1, "/vof", Value::Null, Refused("vof"))),
+            ("vof.fluid", vec![
+                (G1, vec![("/vof/fluid", json!("nitrogen")), ("/vof/pressure", json!(101325)), ("/vof/sigma", Value::Null)], Moves("props", "sigma")),
+                (G1, vec![("/vof/fluid", json!("helium")), ("/vof/pressure", json!(101325))], Refused("vof.fluid")),
+                (G1, vec![("/vof/fluid", json!("nitrogen"))], Refused("vof.pressure")),
+            ]),
+            ("vof.pressure", vec![
+                (G4H, vec![("/vof/fluid", json!("nitrogen")), ("/vof/pressure", json!(3e5)), ("/vof/phaseChange/TSat", Value::Null)], Moves("phase_change", "t_sat")),
+                (G1, vec![("/vof/pressure", json!(101325))], Refused("vof.pressure")),
+                (G1, vec![("/vof/fluid", json!("nitrogen")), ("/vof/pressure", json!(1000))], Refused("vof.pressure")),
+            ]),
             ("vof.phases", one(G1, "/vof/phases/-", json!({ "name": "oil", "rho": 900, "mu": 0.1 }), Refused("vof.phases"))),
             ("vof.phases[].name", vec![
                 (G1, vec![("/vof/phases/0/name", json!("oil"))], Moves("names", "")),
@@ -2378,7 +2458,11 @@ mod tests {
                         let e = e.to_string();
                         // `config`'s own texts carry no double space.
                         // The motion's keys are refused by its own section.
-                        let section = if k.starts_with("vof.motion") { "20.14" } else { SECTION };
+                        let section = match k {
+                            "vof.fluid" | "vof.pressure" => "20.20",
+                            k if k.starts_with("vof.motion") => "20.14",
+                            _ => SECTION,
+                        };
                         let bad = !e.contains(k) || !e.contains(section);
                         bad.then(|| format!("{what}: does not name {k} and {section}: {e}"))
                     }
@@ -2521,6 +2605,7 @@ mod tests {
                 || name.ends_with(".cht.jsonc")
                 || name.ends_with(".dc.jsonc")
                 || name == "damBreak.jsonc"
+                || name == "nitrogenTankAccurate.jsonc"
                 || name == "sloshingTank.jsonc"
             {
                 continue;
@@ -2594,6 +2679,42 @@ mod tests {
         let k = std::f64::consts::PI / 1.0;
         let natural = 2.0 * std::f64::consts::PI / (9.81 * k * (k * 0.5_f64).tanh()).sqrt();
         assert!((dofs[5][0].period / natural - 1.0).abs() < 0.05, "{} against {natural}", dofs[5][0].period);
+    }
+
+    /// SPEC-LIT 20.20: the shipped nitrogen tank lowers strictly with every
+    /// number from the table. The schema asks for the numbers of a case that
+    /// names no fluid, not of one that does.
+    #[test]
+    fn the_shipped_nitrogen_tank_lowers_and_reads_in_the_schema() {
+        let _g = permissive_test_guard();
+        set_permissive(false);
+        let case = crate::io::case_json::read_case_jsonc(&cases_dir().join("nitrogenTankAccurate.jsonc")).expect("reads");
+        let l = lower_for_vof(&case).expect("lowers");
+        let props = vof_properties(&l).expect("properties");
+        let named = l.vof.as_ref().and_then(|v| v.fluid.as_ref()).expect("its fluid");
+        assert!(named.values.len() == 11 && named.values.iter().all(|v| !v.own), "{named:?}");
+        assert!((props.rho1 - 806.1).abs() < 0.1 && (props.sigma - 8.9e-3).abs() < 1e-4, "{props:?}");
+        let hm = build_host_mesh(&vof_raw_mesh(&l).expect("mesh")).expect("host mesh");
+        assert_eq!(vof_fields(&l, &hm).expect("fields").region_cells, vec![1250]);
+
+        let s: Value = serde_json::from_str(&crate::io::case_json::emit_schema()).expect("JSON");
+        let vof = &s["$defs"]["JsonVof"];
+        let names = crate::saturation::FLUIDS.map(|f| f.name());
+        assert_eq!(vof["properties"]["fluid"]["enum"], json!(names));
+        assert_eq!(vof["properties"]["pressure"]["type"], json!("number"));
+        assert!(vof.get("required").is_none() && vof["properties"].get("named").is_none(), "{vof}");
+        assert_eq!(vof["if"], json!({ "not": { "required": ["fluid"] } }));
+        assert_eq!(vof["then"]["required"], json!(["phases", "sigma"]));
+        assert_eq!(vof["then"]["properties"]["phases"]["items"]["required"], json!(["name", "rho"]));
+        assert_eq!(vof["then"]["properties"]["phaseChange"]["then"]["required"], json!(["TSat", "latentHeat"]));
+        assert_eq!(vof["dependentRequired"], json!({ "fluid": ["pressure"], "pressure": ["fluid"] }));
+        let models = s["$defs"]["JsonPhaseChange"]["oneOf"].as_array().expect("the models");
+        let of = |name: &str| {
+            let m = models.iter().find(|m| m["properties"]["model"]["const"] == name).expect(name);
+            m["required"].clone()
+        };
+        assert_eq!(of("Lee"), json!(["model", "rEvap", "rCond"]));
+        assert_eq!(of("InterfaceHeat"), json!(["model"]));
     }
 
     /// The raw mesh of a wedge case carries the case's own patch names, as

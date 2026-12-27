@@ -8,7 +8,7 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import readline from 'node:readline'
-import { runOfParts, RUN_CHECK, BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, tankBoilingKeys, tankGasOf, tankMixingKeys, tankLoadKeys, tankSeaKeys, tankWallKeys, TANK_MAP_BINARY, jsonCaseOutputDir, LogLineParser, parseProgressLine, runClock, runSpeedOf, tankKindOf, tankMapProgress, OFGPU_VOF_READS_FLUID, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunSpeedTank, type RunStatus } from '@cfd/shared'
+import { runOfParts, RUN_CHECK, BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, tankBoilingKeys, tankGasOf, tankMixingKeys, tankLoadKeys, tankSeaKeys, tankWallKeys, TANK_MAP_BINARY, jsonCaseOutputDir, LogLineParser, parseProgressLine, runClock, runSpeedOf, tankKindOf, tankMapProgress, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunSpeedTank, type RunStatus } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
 import { createGpuMonitor, type GpuMonitor } from '../gpu/index.js'
 import { silentLogger, type Logger } from '../log.js'
@@ -16,11 +16,12 @@ import { readCaseJsonc } from '../formats/casejsonc.js'
 import { tankCopyOf, writeTankCopy } from '../formats/tankCopy.js'
 import { monitorRunFault } from '../tools/monitor.js'
 import { resolveInWorkspace } from '../workspace/paths.js'
-import { availableBinaries as detectBinaries, buildArgv, dispatch, killTree, readsNoCase, runHeaderLine, type DispatchOptions, type SpawnedRun } from './dispatch.js'
+import { availableBinaries as detectBinaries, buildArgv, dispatch, findBinary, killTree, readsNoCase, runHeaderLine, SINGLE_BUILD_COMMAND, type DispatchOptions, type SpawnedRun } from './dispatch.js'
 import { runPlan, type RunPlan } from './plan.js'
 import { collectRunProvenance } from './provenance.js'
 import { createRunSpeeds } from './speeds.js'
 import { loadPastRuns, nullRunFiles, openRun, readPastLog, readPastSeries, type RunFiles } from './store.js'
+import { vofReadsNames } from './vofNames.js'
 import { isTerminal, RunRequestError, type LogWindow, type RunEvent, type RunManagerHandle, type StartRunOptions, type WaitOptions } from './types.js'
 
 export type { RunManagerHandle } from './types.js'
@@ -67,6 +68,8 @@ export interface RunManagerDeps {
   gpuMonitor?: GpuMonitor
   /** Injected in tests: spawn something other than the registry's binary. Defaults to dispatch. */
   dispatch?: (opts: DispatchOptions) => SpawnedRun
+  /** Injected in tests: an ofgpu-vof that reads a fluid's name, or an older one. */
+  vofNames?: (exe: string | null) => Promise<boolean | null>
 }
 
 /**
@@ -89,6 +92,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
   const log = deps.log ?? silentLogger
   const gpuMonitor = deps.gpuMonitor ?? createGpuMonitor({ demo: config.demo })
   const spawnRun = deps.dispatch ?? dispatch
+  const readsNames = deps.vofNames ?? vofReadsNames
 
   const runs = new Map<string, LiveRun>()
   const speeds = await createRunSpeeds(path.join(config.runsDir, 'speeds.json'))
@@ -435,7 +439,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
   }
 
   /** What ofgpu-vof cannot run, alone or as the second program of a check: said here, before a run is made of it, with what to do. */
-  async function refuseForVof(binary: string, casePath: string | null, args: StartRunOptions['args']): Promise<{ copies: boolean }> {
+  async function refuseForVof(binary: string, casePath: string | null, args: StartRunOptions['args'], precision: RunPrecision): Promise<{ copies: boolean }> {
     const alone = binary === 'ofgpu-vof'
     if (!(alone || (['ofgpu-ultrafast-verify', TANK_MAP_BINARY].includes(binary) && args.some((a) => a.flag === '-with'))) || !casePath || !isJsonCase(casePath)) return { copies: false }
     const { json } = await readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath)
@@ -448,7 +452,10 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     if (boiling) throw new RunRequestError(400, `${casePath} states boiling at the walls (${boiling}), which ofgpu-ultrafast alone knows. ${FAST_ALONE}`)
     if (alone && tankMixingKeys(json).length) throw new RunRequestError(400, `${casePath} states what waves mix into the surface's layer (vof.phaseChange.mixing), which ofgpu-ultrafast alone reads. Run ofgpu-ultrafast, or ofgpu-ultrafast-verify with -with ofgpu-vof, which takes the key out for ofgpu-vof and, where waves did mix the layer, compares all but the evaporated mass.`)
     if (alone && tankSeaKeys(json).length) throw new RunRequestError(400, `${casePath} moves its tank by a sea (vof.motion.spectrum), which ofgpu-ultrafast alone reads. Run ofgpu-ultrafast, or ofgpu-ultrafast-verify with -with ofgpu-vof, which makes the motion once and hands it to ofgpu-vof as a table.`)
-    if (alone && !OFGPU_VOF_READS_FLUID && isTankNamed(json)) throw new RunRequestError(400, `${casePath} names its fluid (vof.fluid), which ofgpu-vof does not read. Either compare the two programs with ofgpu-ultrafast-verify and -with ofgpu-vof, which hands ofgpu-vof the numbers, or write the numbers into the case first: "숫자로 바꿔 쓰기" / "Write the numbers" in its tank tab, or tank_set with writeNumbers true.`)
+    // An older ofgpu-vof does not know the key. `verify` hands it the numbers.
+    if (alone && isTankNamed(json) && !config.demo && (await readsNames(findBinary(config, 'ofgpu-vof', precision))) === false) {
+      throw new RunRequestError(400, `${casePath} names its fluid (vof.fluid), which the ofgpu-vof on this computer is too old to read: build it anew (\`${precision === 'single' ? SINGLE_BUILD_COMMAND : 'cargo build --release'}\` in rust/), or write the numbers into the case ("숫자로 바꿔 쓰기" / "Write the numbers" in its tank tab, or tank_set with writeNumbers true).`)
+    }
     return { copies: alone && tankLoadKeys(json).length > 0 }
   }
 
@@ -516,7 +523,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     async start(opts) {
       if (closing) throw new RunRequestError(503, 'the server is shutting down')
       const { spec, casePath, outputRoot: usual, precision, args } = validate(opts)
-      const { copies } = await refuseForVof(spec.name, casePath, args)
+      const { copies } = await refuseForVof(spec.name, casePath, args, precision)
       const fault = await monitorRunFault(config.workspaceRoot, spec.name, casePath, args)
       if (fault) throw new RunRequestError(400, fault)
       const outputRoot = copies ? tankCopyOf(casePath!).dir : usual

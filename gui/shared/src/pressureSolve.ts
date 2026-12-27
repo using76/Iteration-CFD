@@ -85,6 +85,8 @@ export function jsoncSolves(json: unknown, model: string | null): SolveCase {
 export interface MgFault { pointer: string; message: string }
 const ONLY = "cartesianMG preconditions the pressure (p, p_rgh) and P1's G only (SPEC-LIT 20.18)"
 const NONE = "this solver workspace has no Cartesian levels attached; they are built for p_rgh, for the p of the pressure backends and for P1's G (SPEC-LIT 20.18)"
+const ASYMMETRIC = "solvers/p/solver named PCG, and the all-speed pressure matrix is ASYMMETRIC: (124.7)'s retarded convection term has no transpose, so conjugate gradients - defined only for symmetric systems (SPEC-LIT §8.2) - are not guaranteed to converge on it. Alternative: `PBiCGStab` with `DILU`"
+const NO_AMGX = 'solvers/p/solver named GAMG, and only the incompressible pressure equation has the AMGX backend (SPEC-LIT §8.3); the all-speed equation is not served by it. Alternative: `PBiCGStab` with `DILU`'
 const NEEDS = 'cartesianMG needs a mesh that is a full box of cells with faces along the axes'
 const INSTEAD = 'Use preconditioner GAMG or DIC on this mesh (SPEC-LIT 141.13)'
 
@@ -98,7 +100,12 @@ export function mgFaults(c: SolveCase): { faults: MgFault[]; unsure: MgFault[] }
     const at = `${e.at}/preconditioner`
     if (of.some((v) => !OWN.includes(v))) out.faults.push({ pointer: at, message: ONLY })
     else if (own === undefined) return
-    else if (c.program === 'compressible' && own === 'p') out.faults.push({ pointer: at, message: NONE })
+    else if (c.program === 'compressible' && own === 'p') {
+      // The program names the solver before it comes to the preconditioner.
+      const why = PCG.includes(e.solver ?? '') ? ASYMMETRIC : e.solver === 'GAMG' ? NO_AMGX : null
+      if (why) out.faults.push({ pointer: `${e.at}/solver`, message: why })
+      out.faults.push({ pointer: at, message: NONE })
+    }
     else if (c.program === 'vof' ? !PCG.includes(e.solver ?? '') : e.solver === 'GAMG') {
       out.faults.push({ pointer: `${e.at}/solver`, message: c.program === 'vof' ? 'preconditioner cartesianMG goes with solver PCG alone (SPEC-LIT 20.18); GAMG, DIC and DILU precondition the others' : `solvers/${own}: preconditioner cartesianMG goes with solver PCG or PBiCGStab, and solver GAMG would leave it unread; use solver PCG (SPEC-LIT 20.18, 141.13)` })
     } else {

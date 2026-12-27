@@ -300,10 +300,11 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
   }, [ownKey, counted?.key])
 
   const settled = useDeferredValue(form)
-  const notes = useMemo(() => (settled ? tankNotes(settled, speeds, counted) : []), [settled, speeds, counted])
+  const notes = useMemo(() => (settled ? tankNotes(settled, speeds, counted, reply?.accurateNames ?? true) : []), [settled, speeds, counted, reply?.accurateNames])
   const wrong = notes.some((n) => n.level === 'error')
   const bar = form && tankAccurateBar(form)
-  const byName = form !== null && tankNamedBar(form)
+  // An ofgpu-vof from before it could read a fluid's name.
+  const byName = form !== null && reply?.accurateNames === false && tankNamedBar(form)
   // A new tank asks nothing of the server until it is saved: the run itself then says what is not built.
   const [hasFast, hasAccurate] = [reply?.fast ?? true, reply?.accurate ?? true]
   // A changed form is another tank than the one that ran.

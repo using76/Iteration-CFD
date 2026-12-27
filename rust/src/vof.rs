@@ -214,6 +214,7 @@ use crate::contact_angle::{self, ContactAngleDevice, ContactAngleFaces};
 use crate::marangoni::{self, Marangoni, MarangoniModel};
 use crate::momentum::BuoyancyCoeffs;
 use crate::solver::{self, SolverKernels, SolverPerformance, SolverWorkspace};
+use crate::vof_fluid::read_properties;
 use crate::vof_interface_gravity::{self, InterfaceGravity};
 use crate::vof_interface_heat::{HeatMeasure, InterfaceHeat, Kinetics, Link};
 use crate::vof_interface_layer::{Dissipation, Energy, LayerStep, Renewal, Strain, SurfaceLayer};
@@ -837,7 +838,7 @@ impl PhaseChangeModel {
         for nm in ["transportProperties", "physicalProperties"] {
             let p = case_dir.join("constant").join(nm);
             if p.exists() {
-                file = Some((nm, FoamDict::read(&p)?));
+                file = Some((nm, read_properties(&p, true)?.0));
                 break;
             }
         }
@@ -6259,7 +6260,7 @@ pub fn phase_names(case_dir: &Path) -> Result<[String; 2]> {
         if !p.exists() {
             continue;
         }
-        let d = FoamDict::read(&p)?;
+        let d = read_properties(&p, true)?.0;
         let Some(raw) = d.get("phases") else { break };
 
         let inner = raw
@@ -6814,11 +6815,12 @@ impl VofThermal {
     /// [`VofProperties::from_case_with_energy`] when `T` exists.
     pub fn from_case(case_dir: &Path, props: &VofProperties, start_dir: &Path) -> Result<Option<Self>> {
         let names = phase_names(case_dir)?;
+        let energy = start_dir.join("T").exists();
         let mut file = None;
         for nm in ["transportProperties", "physicalProperties"] {
             let p = case_dir.join("constant").join(nm);
             if p.exists() {
-                file = Some((nm, FoamDict::read(&p)?));
+                file = Some((nm, read_properties(&p, energy)?.0));
                 break;
             }
         }
@@ -6836,7 +6838,7 @@ impl VofThermal {
             return Ok(None);
         };
 
-        if !start_dir.join("T").exists() {
+        if !energy {
             let mut stray = None;
             for n in &names {
                 for k in ["cp", "Cp", "kappa"] {
@@ -7078,7 +7080,7 @@ impl VofProperties {
             if !p.exists() {
                 continue;
             }
-            let d = FoamDict::read(&p)?;
+            let d = read_properties(&p, energy)?.0;
             found = true;
 
             let phase = |i: usize, rho_d: Scalar, mu_d: Scalar| -> Result<(Scalar, Scalar)> {

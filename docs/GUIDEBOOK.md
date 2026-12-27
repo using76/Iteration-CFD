@@ -728,6 +728,8 @@ physics.compressible을 적은 JSONC 케이스는 ofgpu-compressible에서만 �
 
 `ofgpu-vof`의 JSONC 케이스는 두 상을 `vof` 블록에 적습니다: `phases`(첫째가 `alpha`가 세는 상), `sigma`, 선택으로 `alpha`·`marangoni`·`phaseChange`. 초기 상 분율은 `initial.alpha`와 `initial.regions[].alpha`, 적응 시간 간격의 상한은 `run.maxDeltaT`입니다. 이 드라이버에서 `p`는 `p_rgh`(Pa)입니다. 결과는 `<파일 이름>_jsonc/`에 쓰입니다. 이 실행이 읽지 않는 키는 이름으로 거부합니다. 예제는 `cases/damBreak.jsonc`, 키 표는 SPEC-LIT §20.12입니다.
 
+액체질소 같은 극저온 유체는 이름으로 적을 수 있습니다: `"fluid": "nitrogen", "pressure": 101325`(절대압, Pa). 두 상의 밀도·점성·비열·열전도도, 표면장력, 포화온도, 잠열을 포화 상태의 값으로 채우고, 케이스에 직접 적은 값이 우선합니다. 실행을 시작할 때 값마다 표에서 왔는지 케이스에서 왔는지 출력합니다. 케이스 디렉터리에서는 `constant/transportProperties`에 `fluid`와 `pressure`를 적습니다. 같은 파일을 `ofgpu-ultrafast`도 읽습니다. 예제는 `cases/nitrogenTankAccurate.jsonc`, 설명은 SPEC-LIT §20.20입니다.
+
 ### 어떤 모델이 어느 드라이버로 가는가
 
 모델 이름이 어느 바이너리에서 돌아가는지는 코드가 정합니다.
@@ -894,7 +896,7 @@ error: solution diverged (NaN/Inf)
 
 처음 온도를 여러 영역(`initial.regions`)으로 적은 케이스는 탱크 설정에서 채운 양과 처음 온도를 바꿀 수 없습니다. 화면은 파일에 적힌 그대로 두니 파일에서 고치십시오.
 
-액화가스는 물성을 적는 대신 이름과 압력으로 정할 수 있습니다: `"vof": { "fluid": "nitrogen", "pressure": 101325, "phaseChange": { "model": "InterfaceHeat" } }`. 이름은 `nitrogen`, `parahydrogen`, `normalHydrogen`, `carbonDioxide`, `methane`, `oxygen`이고 압력은 절대 압력(Pa)입니다. 케이스에 직접 적은 값이 먼저이며, 시작할 때 값마다 표에서 왔는지 케이스에서 왔는지 출력합니다. 삼중점부터 임계 온도의 0.9배까지만 됩니다. 지금은 `ofgpu-ultrafast`만 이 이름을 읽고, `verify`가 숫자로 풀어 `ofgpu-vof`에 넘깁니다. 예제는 `ultrafast-mode/cases/nitrogenTank.jsonc`, 출처와 오차는 `ultrafast-mode/THEORY.md` 13장에 있습니다.
+액화가스는 물성을 적는 대신 이름과 압력으로 정할 수 있습니다: `"vof": { "fluid": "nitrogen", "pressure": 101325, "phaseChange": { "model": "InterfaceHeat" } }`. 이름은 `nitrogen`, `parahydrogen`, `normalHydrogen`, `carbonDioxide`, `methane`, `oxygen`이고 압력은 절대 압력(Pa)입니다. 케이스에 직접 적은 값이 먼저이며, 시작할 때 값마다 표에서 왔는지 케이스에서 왔는지 출력합니다. 삼중점부터 임계 온도의 0.9배까지만 됩니다. `ofgpu-ultrafast`와 `ofgpu-vof`가 모두 이 이름을 읽습니다. `ofgpu-vof`가 ``unknown field `fluid` ``라고 거부하면 이름을 모르는 옛 판이니 새로 빌드하십시오. 스튜디오는 실행하기 전에 이를 확인하고, 옛 판이면 새로 빌드하거나 "숫자로 바꿔 쓰기"를 누르라고 알려 줍니다. 예제는 `ultrafast-mode/cases/nitrogenTank.jsonc`, 출처와 오차는 `ultrafast-mode/THEORY.md` 13장에 있습니다.
 
 값만 보려면 `ofgpu-ultrafast fluid nitrogen 101325`를 실행하십시오. 스튜디오의 탱크 화면에서는 유체와 절대 압력(bar)을 고르면 끓는점, 증발열, 밀도가 바로 나오고, 케이스에는 숫자로 적혀 두 프로그램이 모두 읽습니다. 두 프로그램으로 견줄 탱크는 액체 높이를 셀의 면에 맞추십시오. 화면이 가까운 높이를 알려 줍니다.
 
@@ -929,6 +931,8 @@ target/release/ofgpu-ultrafast verify ../cases/sloshingTank.jsonc -with <ofgpu-v
 **`ofgpu-vof`를 빠르게 돌리기.** 구멍이나 장애물, 칸막이가 없는 상자 탱크이면 케이스의 `numerics.solvers`에서 `p_rgh`에 `"solver": "PCG", "preconditioner": "cartesianMG"`를 적으십시오. 압력을 푸는 GPU 시간이 40만 셀에서 한 스텝 81 ms에서 2.3 ms로 줄고, 답은 적어 둔 허용 오차 안에서 같습니다. 한 스텝 전체로는 다른 작업이 함께 쓰는 카드에서 40만 셀이 2~5배, 320만 셀이 3배쯤 빨라졌습니다. 셀이 정육면체에 가까울수록 빠릅니다. 구멍이 있는 탱크와 둥근 탱크, 주기 경계에는 쓸 수 없고 프로그램이 이유와 함께 거절합니다. 그때는 `GAMG`나 `DIC`를 쓰십시오. 압력이 허용 오차까지 풀리지 않으면 실행 중에 한 번 알립니다. 2026-12-26부터는 한 스텝에 GPU를 기다리는 횟수도 크게 줄었습니다(40만 셀, 배정밀도에서 복사 53번과 대기 57번이 복사 5번으로). 설정할 것은 없고 결과는 바이트까지 같습니다. 작은 탱크에서는 1.2~1.4배 빨라졌고, 40만 셀에서는 차이가 작습니다. 스튜디오에서 새로 만드는 상자 탱크에는 이 설정이 들어갑니다. 예전에 만든 파일을 열면 "더 빠르게 바꾸기" 버튼이 나오고, 누르면 파일에서 한 단어만 바뀝니다. "정확하게"의 예상 시간에서 앞 숫자는 그래픽카드가 이 계산만 할 때, 뒤 숫자는 다른 프로그램이 카드의 80 %를 쓸 때의 어림값입니다. 카드가 더 바쁘면 더 걸립니다.
 
 **`ofgpu-lowmach`와 `ofgpu-buoyant`를 빠르게 돌리기.** 격자가 구멍 없는 상자이면 `numerics.solvers`의 `p`에 `"solver": "PCG", "preconditioner": "cartesianMG"`를 적으십시오. 다른 작업과 함께 쓰는 카드에서, 35만 셀 화재 기둥의 반복 한 번이 0.144초에서 0.048초로, 280만 셀에서는 3.1초에서 0.46초로 줄었습니다. 압력은 그대로 적어 둔 허용 오차까지 풉니다. 다만 아직 수렴하지 않은 정상 계산이나 스스로 흔들리는 흐름에서는 순간값이 DIC로 푼 것과 갈릴 수 있습니다. `ofgpu-lowmach`는 P1 복사의 `G`에도 받습니다. `-graph`와는 함께 쓰지 못합니다. 주기 경계가 있거나 상자가 아닌 격자에서는 이유를 말하고 멈춥니다. 스튜디오의 "측정" 화면은 이렇게 풀 수 있는 케이스에 "더 빠르게 바꾸기" 단추를 보입니다. 누르면 그 항목만 바뀌고, "되돌리기"로 되돌립니다. 스튜디오가 새로 만드는 상자 격자의 케이스에는 처음부터 들어 있습니다.
+
+**상자가 아닌 큰 격자의 압력.** `ofgpu-lowmach -backend amgx`는 압력을 NVIDIA AMGX로 풉니다. 케이스의 `tolerance`, `relTol`, `maxIter`를 그대로 따릅니다. 격자가 구멍 없는 상자이면 `preconditioner cartesianMG`를 쓰고, 그 밖의 격자에서는 약 100만 셀부터(벽을 따라 얇은 셀이 있으면 약 20만 셀부터) `-backend amgx`를 쓰십시오. 그보다 작으면 `DIC`로 충분합니다. 다른 작업과 함께 쓰는 카드에서 268만 셀의 반복 한 번이 3.19초에서 1.16초로 줄었습니다. `--features amgx`로 빌드하고 환경 변수 `AMGX_DLL`에 라이브러리의 경로를 적어야 합니다. 단정밀도 빌드에서는 허용 오차에 못 미칠 수 있으므로 배정밀도 빌드를 쓰십시오. `-pLog 파일`은 압력 풀이마다 한 줄을 CSV로 남깁니다. 설명은 SPEC-LIT §161.28입니다.
 
 **정확도: 움직임**
 

@@ -4,7 +4,7 @@
 // fast program's own (`ofgpu-ultrafast fluid <name> <Pa>`, ultrafast-mode/THEORY.md 13);
 // nothing here knows an equation of state. A case holds them as numbers, for
 // both programs, with one comment line that names the fluid and its pressure; or
-// it holds `vof.fluid` and `vof.pressure`, which ofgpu-ultrafast alone reads.
+// it holds `vof.fluid` and `vof.pressure`, which both read (SPEC-LIT 20.20).
 import { z } from 'zod'
 import type { Locale } from './i18n'
 
@@ -12,9 +12,6 @@ import type { Locale } from './i18n'
 export const TANK_CRYOGENS = ['nitrogen', 'parahydrogen', 'normalHydrogen', 'carbonDioxide', 'methane', 'oxygen'] as const
 export type TankCryogen = (typeof TANK_CRYOGENS)[number]
 export const isTankCryogen = (v: unknown): v is TankCryogen => (TANK_CRYOGENS as readonly unknown[]).includes(v)
-
-/** ofgpu-vof does not read `vof.fluid` yet: a case that names its fluid goes to it through `verify`, or with its numbers written out. */
-export const OFGPU_VOF_READS_FLUID = false
 
 /** Absolute pressure a fluid starts at, Pa: 1 atm, and for carbon dioxide, which has no liquid there, the 7 bar of its carriers. */
 export const TANK_START_PRESSURE: Record<TankCryogen, number> = { nitrogen: 101325, parahydrogen: 101325, normalHydrogen: 101325, carbonDioxide: 700000, methane: 101325, oxygen: 101325 }
@@ -102,7 +99,7 @@ export function tankFluidClaim(text: string, json: unknown): { name: string; pre
   return m && isTankCryogen(m[1]) && Number(m[2]) > 0 ? { name: m[1], pressure: Number(m[2]), named: false } : null
 }
 
-/** What is wrong with `vof.fluid` and `vof.pressure` before a table is asked: ofgpu-ultrafast's own refusals (`write_numbers`, ultrafast-mode/src/case.rs). */
+/** What is wrong with `vof.fluid` and `vof.pressure` before a table is asked: the refusals of both programs (`write_numbers`, ultrafast-mode/src/case.rs and rust/src/vof_fluid.rs). */
 export function namedFluidFault(json: unknown): { pointer: '/vof/fluid' | '/vof/pressure'; words: TankWords } | null {
   const vof = isObj(json) && isObj(json.vof) ? json.vof : null
   if (!vof || (vof.fluid === undefined && vof.pressure === undefined)) return null
@@ -114,16 +111,20 @@ export function namedFluidFault(json: unknown): { pointer: '/vof/fluid' | '/vof/
   return null
 }
 
-/** The names ofgpu-ultrafast gives the phases of a fluid it is told by name. */
+/** The names the programs give the phases of a fluid it is told by name. */
 export const tankPhaseNames = (name: string): [string, string] => [`${name}Liquid`, `${name}Vapour`]
 
-/** The case with the numbers of the fluid it names typed in where it states none itself, and without the name: `write_numbers` of ultrafast-mode/src/case.rs. */
+/**
+ * The case with the numbers of the fluid it names typed in where it states none itself, and without the name: `write_numbers` of
+ * rust/src/vof_fluid.rs, which gives cp and kappa to every case with a temperature. ofgpu-ultrafast goes by the evaporation,
+ * and takes neither without the other.
+ */
 export function withTankNumbers(json: unknown, table: TankSaturated): Json {
   const out = structuredClone(json) as Json
   const vof = out.vof as Json
   delete vof.fluid
   delete vof.pressure
-  const hot = vof.phaseChange !== undefined
+  const hot = isObj(out.initial) && out.initial.T !== undefined && out.initial.T !== null
   // As contains_key: a key that holds null is stated, and is the reader's to refuse.
   const put = (o: Json, key: string, value: unknown) => {
     if (o[key] === undefined) o[key] = value
@@ -144,9 +145,12 @@ export function withTankNumbers(json: unknown, table: TankSaturated): Json {
     }
   }
   put(vof, 'sigma', table.sigma)
-  if (isObj(vof.phaseChange)) {
-    put(vof.phaseChange, 'TSat', table.TSat)
-    put(vof.phaseChange, 'latentHeat', table.latentHeat)
+  const change = vof.phaseChange
+  // The cavitation models take none of these.
+  if (isObj(change) && (change.model === 'Lee' || change.model === 'InterfaceHeat')) {
+    put(change, 'TSat', table.TSat)
+    put(change, 'latentHeat', table.latentHeat)
+    if (change.model === 'InterfaceHeat' && ['Tanasawa', 'Schrage'].includes(String(change.kinetics).trim())) put(change, 'molarMass', table.molarMass)
   }
   return out
 }
