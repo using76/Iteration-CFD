@@ -1790,6 +1790,10 @@ FN float movedAge(const Column &c, int q, int ph, int id, const int cc[3], float
         if (y < 0 || y >= l.n[d] || capAt(o) == 0.f || share(ph, a[o]) < 1.f - MIXED_EPS) break;
         q = o;
     }
+    // A film, a drop or a corner that no whole cell lies behind has no liquid
+    // far below and so no dT. Condensed at saturation it would have next to none,
+    // and an age of 0 or without end for the pieces beside it to take over.
+    if (share(ph, a[q]) < 1.f - MIXED_EPS) return t0;
     const float is = aboveSurface(ph, G.th[0][ph][q]), was = is + moved;
     if (!(was * is > 0.f)) return 0.f;
     return fminf(t0 * sq(was / is), OLDEST);

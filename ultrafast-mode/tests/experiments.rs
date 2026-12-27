@@ -29,10 +29,10 @@ const KNOWN_MIXING: [&str; 1] = ["869, three meshes, points apart"];
 const KNOWN_B: [&str; 2] = ["0.8 Hz, 25 %: rms, % off", "1.6 Hz, 75 %: rms, % off"];
 
 /// What is missed, as THEORY.md 9.11 states it.
-const KNOWN_C: [&str; 10] = [
-    "0.29 Hz, 10 s: with, factor off", "0.29 Hz, 30 s: with, factor off", "0.29 Hz, 60 s: with, factor off", "0.29 Hz, 64 and 96 cells, 30 s, with: apart",
+const KNOWN_C: [&str; 8] = [
+    "0.29 Hz, 10 s: with, factor off", "0.29 Hz, 30 s: with, factor off", "0.29 Hz, 60 s: with, factor off",
     "0.40 Hz, 10 s: with further off than without, points", "0.40 Hz, 30 s: with further off than without, points", "0.40 Hz, 60 s: with further off than without, points",
-    "0.40 Hz, 64 and 96 cells, 30 s, without: apart", "0.57 Hz, 5 s: with, factor off", "0.57 Hz, 5 s: without, factor off",
+    "0.57 Hz, 5 s: with, factor off", "0.57 Hz, 5 s: without, factor off",
 ];
 /// Lost of its pressure by the lying tank at 0.29 Hz after 10 s, second start, 64 cells, with `mixing`.
 const LOST_10: f64 = 0.0121;
@@ -325,7 +325,8 @@ fn both_in_short() {
 const AIR: f64 = 302_000.0 - 291_974.0;
 
 /// What the lying tank lost of its pressure, measured or in a run.
-struct Steam { t: Vec<f64>, lost: Vec<f64>, mixing: f64, ratio: f64 }
+/// `jump`: the largest change of the pressure in a step over what `most_a_step_can` allows it.
+struct Steam { t: Vec<f64>, lost: Vec<f64>, mixing: f64, ratio: f64, jump: f64 }
 impl Steam {
     /// `second`: the start that their Fig. 5 alone gives, 120 C with a layer 1280 s old.
     /// `more`: the angle this part of itself larger, to see what is chance.
@@ -348,8 +349,29 @@ impl Steam {
             lost: p.iter().map(|q| 1.0 - (q + AIR) / (p[0] + AIR)).collect(),
             mixing: mixed / t[t.len() - 1],
             ratio: h.get("breakingRatio").iter().copied().fold(0.0, f64::max),
+            jump: (1..t.len()).map(|i| (p[i] - p[i - 1]).abs() / Self::most_a_step_can(&h, i)).fold(0.0, f64::max),
             t,
         })
+    }
+    /// Pa, the most that the pressure can move in the step to row `i` (THEORY.md 14.7): the heat
+    /// that layers of age 0 at its start pass, in the liquid and in the gas at the surface and at
+    /// the wall, all of the surface and the coldest liquid counted.
+    fn most_a_step_can(h: &Table, i: usize) -> f64 {
+        use std::f64::consts::PI;
+        let ([rho, cp, kappa, nu], latent) = ([943.11, 4243.5, 0.68224, 0.00023203 / 943.11], 2179300.0);
+        let ([rho_g, cp_g, kappa_g], p0, t0) = ([1.6094, 2256.6, 0.028104], 291974.0, 405.75);
+        let (r, v) = (p0 / (rho_g * t0), h.get("gasMass")[0] / rho_g);
+        let larger = |n: &str| h.get(n)[i].max(h.get(n)[i - 1]);
+        let dt = h.get("t")[i] - h.get("t")[i - 1];
+        // the integral of dt/sqrt(tau) from tau = 0 under the renewal b, THEORY.md 9.4
+        let b = 0.08 * PI * (h.get("breakingLoss")[i - 1].max(0.0) / nu).sqrt();
+        let young = if b * dt > 1e-6 { (2.0 / b).sqrt() * ((1.0 - (-2.0 * b * dt).exp()).sqrt().ln_1p() + b * dt) } else { 2.0 * dt.sqrt() };
+        let mixed = h.0.get("layerMixing").map_or(1.0, |m| m[i]);
+        let area = larger("interfaceArea");
+        let liquid = (kappa * rho * cp * mixed / PI).sqrt() * (larger("TSat") - 393.15) * area * young;
+        let (gas, wall) = (h.get("gasTemperature")[i], 2.0 * PI * 0.17365 * (0.89 + 0.17365));
+        let own = (kappa_g * rho_g * cp_g / PI).sqrt() * 2.0 * dt.sqrt() * (area * (gas - h.get("TSat")[i]).abs() + wall * (gas - h.get("wallTemperature")[i]).abs());
+        r / (cp_g - r) / v * (liquid / latent * cp_g * t0 + own)
     }
     /// To 30 s from their Fig. 11, after it and at rest from Fig. 6.
     fn measured(hertz: &str) -> Self {
@@ -368,7 +390,7 @@ impl Steam {
                 lost.push(1.0 - p);
             }
         }
-        Self { t, lost, mixing: 0.0, ratio: 0.0 }
+        Self { t, lost, mixing: 0.0, ratio: 0.0, jump: 0.0 }
     }
     fn at(&self, t: f64) -> f64 {
         at(&self.t, &self.lost, t)
@@ -412,7 +434,7 @@ fn c_water_under_its_steam_turned_end_over_end() {
                 continue;
             }
             if hertz == "0.29" {
-                // a young patch in the surface can double what is lost (THEORY.md 9.11)
+                // neighbours, one of which lost twice as much before numerics 15 (THEORY.md 14.7)
                 for more in [1e-5, 2e-5, 3e-5] {
                     let s = Steam::run(hertz, 64, end, true, false, more).expect("a run");
                     println!("{hertz:5} first   64    waves | {} | {:.2}, {:.2}, the angle {more:e} of itself larger", row(&s), s.mixing, s.ratio);
@@ -441,6 +463,41 @@ fn c_water_under_its_steam_turned_end_over_end() {
     g.judge(&KNOWN_C);
 }
 
+/// The two faults that THEORY.md 9.11 found (14.7): the pressure that ran away at 0.40 Hz on 96
+/// cells, on four meshes and for all four cases, and at 0.29 Hz seven runs with next to the same
+/// angle, one of which lost twice what the others did.
+#[test]
+#[ignore = "some twenty minutes"]
+fn d_the_lying_tank_on_four_meshes() {
+    let mut g = Gate::new("UF-17");
+    println!("Hz    cells mixing | lost, %, after 10 and 30 s | largest step of the pressure over the most it can be");
+    for hertz in ["rest", "0.29", "0.40", "0.57"] {
+        for mixing in [false, true] {
+            let (mut stopped, mut jump) = (0, 0.0f64);
+            for cells in [64, 80, 96, 104] {
+                match Steam::run(hertz, cells, 30.0, mixing, false, 0.0) {
+                    Ok(s) => {
+                        println!("{hertz:5} {cells:4}  {mixing:5}  | {:5.2} {:5.2} | {:.3}", 100.0 * s.at(10.0), 100.0 * s.at(30.0), s.jump);
+                        jump = jump.max(s.jump);
+                    }
+                    Err(why) => {
+                        println!("{hertz:5} {cells:4}  {mixing:5}  | {why}");
+                        stopped += 1;
+                    }
+                }
+            }
+            let what = format!("{hertz} Hz, mixing {mixing}");
+            g.below(&format!("{what}: runs of four that stopped"), stopped as f64, 0.0);
+            g.below(&format!("{what}: a step of the pressure over the most it can be"), jump, 1.0);
+        }
+    }
+    let lost: Vec<f64> = (0..7).map(|i| Steam::run("0.29", 64, 60.0, true, false, 1e-5 * i as f64).expect("a run").at(60.0)).collect();
+    println!("0.29 Hz, 64 cells, mixing, lost after 60 s with the angle 0 to 6e-5 larger: {:.2?} %", lost.iter().map(|v| 100.0 * v).collect::<Vec<_>>());
+    let (least, most) = lost.iter().fold((f64::MAX, 0.0f64), |(l, m), v| (l.min(*v), m.max(*v)));
+    g.below("0.29 Hz, seven neighbours after 60 s: the largest over the least, less 1", most / least - 1.0, 0.1);
+    g.judge(&[]);
+}
+
 /// The lying tank on the coarse mesh: its first natural frequency (THEORY.md 12.4) against the
 /// time between the crests of a wave left to itself, and that the gentlest case gives what it gave.
 #[test]
@@ -464,6 +521,10 @@ fn c_in_short() {
     println!("a wave left to itself: {found:.4} Hz over {} periods; the first mode {own:.4} Hz", up.len() - 1);
     g.above("periods", (up.len() - 1) as f64, 5.0);
     g.below("the first mode against the free wave", (own / found - 1.0).abs(), 0.03);
+    // this one ran away from 8 s on (THEORY.md 14.7)
+    let s = Steam::run("0.40", 96, 10.0, false, false, 0.0).expect("a run");
+    println!("0.40 Hz on 96 cells after 10 s: {:.2} % lost; no step moved the pressure by more than {:.3} of the most it can", 100.0 * s.at(10.0), s.jump);
+    g.below("0.40 Hz on 96 cells: a step of the pressure over the most it can be", s.jump, 1.0);
     let s = Steam::run("0.29", 64, 10.0, true, true, 0.0).expect("a run");
     println!("0.29 Hz after 10 s: {:.3} % lost, mean factor {:.2}; measured {:.2} %", 100.0 * s.at(10.0), s.mixing, 100.0 * Steam::measured("0.29").at(10.0));
     g.below("0.29 Hz, lost after 10 s against that of numerics 14, points", 100.0 * (s.at(10.0) - LOST_10).abs(), 0.05);

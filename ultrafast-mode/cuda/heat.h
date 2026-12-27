@@ -73,7 +73,14 @@ FN int faceDir(unsigned short f) { return f & 3; }
 FN int faceSign(unsigned short f) { return f & 4 ? 1 : -1; }
 FN float faceCos(unsigned short f) { return (float)(f >> 3) / 8191.f; }
 
-FN float share(int ph, float a) { return ph ? 1.f - a : a; }
+// The share a phase has of a cell. In a closed tank liquid follows the gas that
+// condenses, and a cell may end a hair over full: it has no gas then, and not
+// less than none, for a mean of temperatures by such shares has no bound
+// (THEORY.md 14.7).
+FN float share(int ph, float a) {
+    if constexpr (CLOSED) if (ph) return fmaxf(1.f - a, 0.f);
+    return ph ? 1.f - a : a;
+}
 // That of cell q; none in the solid.
 FN float shareIn(int ph, const float *a, int q) {
     if constexpr (SHAPED) if (G.cap[q] == 0.f) return 0.f;

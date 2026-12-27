@@ -33,7 +33,7 @@ pub mod wall;
 
 /// Raised when an unchanged case gives other results; THEORY.md 6.5 says what
 /// each number stands for.
-pub const NUMERICS: u32 = 14;
+pub const NUMERICS: u32 = 15;
 
 /// Which program made a result: its name, its version, its numerics.
 pub fn program_name() -> String {

@@ -9,7 +9,8 @@
 //! mass and energy of tanks at rest and in violent motion, from the files a run
 //! writes; P3, the state a tank ends in; P5, the layer under a surface whose
 //! temperature moves; P7, the graph against the kernels one by one; P8, the
-//! price. The references are worked out here, from the fluids' equations and
+//! price; T1 and T2, traces of a phase: gas beside a wall where the next cell is
+//! a hair over full, and a film whose liquid says nothing of the liquid far below. The references are worked out here, from the fluids' equations and
 //! balances over the whole tank, not from the solver's tables.
 
 mod common;
@@ -438,6 +439,82 @@ fn p5_a_surface_whose_temperature_moves() {
         "a sine of 10 s, cells of 5 mm: amplitude",
         "a sine of 10 s, cells of 0.4 mm: peak",
     ]);
+}
+
+/// T1: a trace of gas beside a wall with a history, where the cell further in holds
+/// a hair more liquid than fits. The wall's slab takes the mean of the two cells'
+/// gas; a share below nothing would make that mean of any size (THEORY.md 16.1).
+#[test]
+fn t1_a_trace_of_gas_beside_a_wall() {
+    let mut g = Gate::new("T1");
+    let mut t = Closed::new(Fluid::Nitrogen, 101325.0, [0.4, 0.4, 0.4], [16, 16, 16], 0.3);
+    let wall = r#"{ "type": "externalConvection", "h": 0, "TInf": 77, "wall": { "rhoCpDelta": 4000 } }"#;
+    t.more = format!(r#", "tank": {{ "shape": "cylinder", "axis": "x", "centre": [0.2, 0.2, 0.2], "radius": 0.19, "length": 0.39, "T": {wall} }}"#);
+    t.every_wall = format!(r#", "T": {wall}"#);
+    let s = Solver::new(t.case(), Options::default()).unwrap();
+    let (cap, mut a) = (s.field(s.g.cap).unwrap(), s.field(s.g.real[0]).unwrap());
+    let one = *s.skins().unwrap().iter().find(|q| q.inner >= 0 && a[q.id as usize] == 1.0 && a[q.inner as usize] == 1.0).expect("a small cell under the liquid");
+    let (at, inner) = (one.id as usize, one.inner as usize);
+    // 1e-3 of a cell of gas at the wall, and 0.99e-3 too much liquid in the next one
+    a[at] = 1.0 - 1e-3 / cap[at];
+    a[inner] = 1.0 + 0.99e-3 / cap[inner];
+    s.put_field(s.g.real[0], &a).unwrap();
+    s.put_field(s.g.a[0], &a).unwrap();
+    let mut th = vec![0.0f32; a.len()];
+    (th[at], th[inner]) = (5.0, 1.0);
+    s.put_field(s.g.th[0][1], &th).unwrap();
+    let mut c = s.control().unwrap();
+    c.dt = 0.1;
+    s.write_control(&c).unwrap();
+    s.launch("skinHeat", [(s.g.skins as u32).div_ceil(256), 1, 1], [32, 8, 1], &[]).unwrap();
+    s.launch("skinGive", [(s.g.skin_cells as u32).div_ceil(128), 1, 1], [128, 1, 1], &[]).unwrap();
+    let after = f64::from(s.field(s.g.th[0][1]).unwrap()[at]);
+    g.note(&format!("the gas in the cell at the wall: 5 K above saturation before the step, {after:.3} K after it; the wall is as warm as the fluid beside it"));
+    g.below("warmer than the warmest there was, K", after - 5.0, 1e-3);
+    g.above("not colder than the coldest there was, K", after, -1e-3);
+    g.judge(&[]);
+}
+
+/// T2: a film on the floor, at saturation, beside a pool that is colder. As the
+/// pool condenses the gas the surface's temperature falls, and the ages follow
+/// `dT` far below the surface (THEORY.md 14.3). In a film there is no far below.
+#[test]
+fn t2_a_film_keeps_its_age() {
+    let mut g = Gate::new("T2");
+    let n = [32, 16, 1];
+    let mut t = Closed::new(Fluid::Nitrogen, 101325.0, [0.32, 0.16, 0.01], n, 0.05);
+    (t.gravity, t.end, t.change) = (0.0, 0.5, r#", "initialAge": 100"#.into());
+    let film = |i: usize| i > 16;
+    let mut a = vec![0.0f32; n[0] * n[1]];
+    let mut th = a.clone();
+    for j in 0..n[1] {
+        for i in 0..n[0] {
+            if i < 10 && j < 8 {
+                (a[i + n[0] * j], th[i + n[0] * j]) = (1.0, -2.0);
+            } else if film(i) && j == 0 {
+                a[i + n[0] * j] = 0.02;
+            }
+        }
+    }
+    let mut s = Solver::new(t.case(), Options::default()).unwrap();
+    s.set_fractions(&a).unwrap();
+    s.set_superheats([&th, &vec![0.0; a.len()]]).unwrap();
+    let (case, mut last) = (t.case(), 0.0);
+    for step in 1..=50 {
+        s.run_to(0.01 * step as f64, &mut |r| {
+            last = gas_columns(&case, r).unwrap()[0];
+            Ok(())
+        })
+        .unwrap();
+    }
+    let v = s.surface().unwrap();
+    let ages: Vec<f64> = (0..n[0]).filter(|i| film(*i) && v[*i][0] > 0.0).map(|i| v[i][1]).collect();
+    let (least, most) = ages.iter().fold((f64::MAX, 0.0f64), |(l, m), a| (l.min(*a), m.max(*a)));
+    g.note(&format!("{} cells of film, {least:.3} to {most:.3e} s old after {} s; {last:.1} Pa, 101325 at the start", ages.len(), t.end));
+    g.above("cells of film", ages.len() as f64, 12.0);
+    g.above("the youngest of the film, s", least, 95.0);
+    g.below("the oldest of the film, s", most, 105.0);
+    g.judge(&[]);
 }
 
 /// What a case may not state beside vof.gasSpace, each refused by its key.
