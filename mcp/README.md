@@ -158,11 +158,13 @@ with its `warnings`, and an empty figure is not zero.
 판정합니다. 부서진 수면의 법칙이 두 솔버에서 같으므로, 이때 맞는 것은 같은 법칙을 두 번 셈한 것입니다.
 
 액화가스는 케이스에 이름과 절대압력(Pa)만 적어도 됩니다. `"fluid": "nitrogen", "pressure": 101325`를 `vof`에
-넣으면 `ultrafast`와 `ofgpu_verify`가 두 상의 값을 표에서 채웁니다. `vof`만 돌리려면 값을 숫자로 적어야 합니다.
-그 숫자는 `ofgpu_fluid`가 알려 줍니다.
+넣으면 `ultrafast`, `vof`, `ofgpu_verify`가 모두 두 상의 값을 표에서 채웁니다. 케이스에 직접 적은 값이 먼저입니다.
+그 값은 `ofgpu_fluid`로 볼 수 있습니다. `vof`가 ``unknown field `fluid` ``라고 거부하면 이름을 모르는 옛 판이니
+`ofgpu-vof`를 새로 빌드하거나 값을 숫자로 적으십시오.
 
 `ofgpu_fluid` gives a cryogen's numbers at a pressure. A case may name the fluid (`vof.fluid`, `vof.pressure`)
-for `ultrafast` and `ofgpu_verify`; `vof` on its own needs the numbers.
+for `ultrafast`, `vof` and `ofgpu_verify` alike; a number the case states itself goes first. A `vof` that answers
+``unknown field `fluid` `` is an older build: build `ofgpu-vof` anew, or write the numbers.
 
 밀폐 탱크(`vof.gasSpace`)와 부력(`vof.buoyancy`)은 `ultrafast`만 풉니다. 밀폐 탱크는 들어온 열로 기체 압력이
 오르고, `"vent": {"setPressure": 150000}`(절대압력, Pa)을 적으면 그 압력에서 기체를 내보냅니다. 확인은

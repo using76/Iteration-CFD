@@ -40,6 +40,8 @@ export interface TankCaseReply {
   /** Programs built on this machine. */
   fast: boolean
   accurate: boolean
+  /** The ofgpu-vof here reads a fluid's name (SPEC-LIT 20.20); false only of an older one that says it does not. */
+  accurateNames: boolean
 }
 
 export interface TankSaveReply extends TankCaseReply {

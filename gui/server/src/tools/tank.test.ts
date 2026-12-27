@@ -2,7 +2,7 @@
 // No GPL-licensed source was consulted.
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { newTankCase, newTankForm, readTankForm, tankCellsFor, tankEdits, tankExtent, tankLevelAt, tankNotes, withTankEvaporation, withTankFluid, withTankPressure, withTankShape, TANK_FLUIDS, TANK_MOVES, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
+import { isTankNamed, newTankCase, newTankForm, readTankForm, tankCellsFor, tankEdits, tankExtent, tankLevelAt, tankNotes, withTankEvaporation, withTankFluid, withTankPressure, withTankShape, TANK_FLUIDS, TANK_MOVES, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaturated, type TankSaveReply } from '@cfd/shared'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fakeDatasets, fakeHub, fakeRuns, makeWorkspace, type TempWorkspace } from '../agent/test-fakes.js'
 import { parseJsonc } from '../formats/casejsonc.js'
@@ -15,6 +15,8 @@ import { runTool } from './index.js'
 import { applyTankEdits, changeTank, checkTank, saveTank } from './tank.js'
 
 const CASES = path.join(REPO_ROOT, 'cases')
+/** As `ofgpu-ultrafast fluid nitrogen 101325` prints it. */
+const N2: TankSaturated = { TSat: 77.354995, latentHeat: 199176.051, liquid: { cp: 2041.49296, kappa: 0.144772669, mu: 0.000160661427, rho: 806.084424 }, molarMass: 0.02801348, name: 'nitrogen', pressure: 101325, sigma: 0.00891636531, vapour: { cp: 1123.92614, kappa: 0.00718755094, mu: 5.44401239e-6, rho: 4.61213717 } }
 let ws: TempWorkspace
 let ctx: ToolContext
 beforeAll(async () => {
@@ -47,11 +49,15 @@ describe('a tank read and written back', () => {
       const doc = json(text) as { vof?: unknown } | null
       if (!doc?.vof) continue
       seen.push(name)
-      const after = applyTankEdits(text, tankEdits(doc, form(text)))
+      // A case that names its fluid is read with the numbers of the table, which only the program has: here those of 1 atm.
+      const table = isTankNamed(doc) ? N2 : null
+      const read = readTankForm(doc, table)
+      if (!read.ok) throw new Error(`${name}: ${read.reason}`)
+      const after = applyTankEdits(text, tankEdits(doc, read.form, table))
       expect(after, name).toBe(text)
       expect(json(after), name).toEqual(doc)
     }
-    expect(seen).toEqual(expect.arrayContaining(['damBreak.jsonc', 'sloshingTank.jsonc']))
+    expect(seen).toEqual(expect.arrayContaining(['damBreak.jsonc', 'nitrogenTankAccurate.jsonc', 'sloshingTank.jsonc']))
   })
 
   it('the shipped sloshing tank in the words of the form', async () => {

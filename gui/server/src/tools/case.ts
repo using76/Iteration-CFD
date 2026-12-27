@@ -4,7 +4,7 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { applyEdits, findNodeAtLocation, modify, parseTree, type JSONPath, type Node } from 'jsonc-parser'
-import { caseSides, driversFor, getModel, isJsonCase, isTankNamed, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, readTankForm, tankBoilingFaults, tankBoilingKeys, tankGasFaults, tankLoadFaults, tankLoadKeys, tankSeaFaults, tankSeaKeys, tankPointNear, cartesianMgFaults, tankMayShut, tankMixingFaults, tankMixingKeys, tankShutPlates, tankStart, BULK_SUPERHEAT, tankWallFaults, tankWallKeys, withoutBoiling, withoutLoads, withoutMixing, withPlainWalls, withTankNumbers, type CaseFormat, type Problem, type TankSaturated } from '@cfd/shared'
+import { caseSides, driversFor, getModel, isJsonCase, isTankNamed, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, readTankForm, tankBoilingFaults, tankBoilingKeys, tankGasFaults, tankLoadFaults, tankLoadKeys, tankSeaFaults, tankSeaKeys, tankPointNear, cartesianMgFaults, tankMayShut, tankMixingFaults, tankMixingKeys, tankShutPlates, tankStart, BULK_SUPERHEAT, tankWallFaults, tankWallKeys, withoutBoiling, withoutLoads, withoutMixing, withPlainWalls, withTankNumbers, vofChecks, type CaseFormat, type Problem, type TankSaturated } from '@cfd/shared'
 import { z } from 'zod'
 import { replaceFile } from '../replaceFile.js'
 import { caseInfoFromText, type CaseJsoncInfo } from '../formats/casejsonc.js'
@@ -403,7 +403,7 @@ function jsoncDrivers(info: CaseJsoncInfo): string[] {
  * not have (ultrafast-mode/README.md). Such a case is right for the fast solver and refused by ofgpu-vof, so the
  * schema's complaint becomes a warning. A key the schema learns is no complaint any more and needs nothing here.
  */
-const ULTRAFAST_KEYS: ReadonlySet<string> = new Set(['/vof/tank', '/vof/fluid', '/vof/pressure', '/vof/gasSpace', '/vof/buoyancy', '/vof/phases/0/beta', '/vof/phases/1/beta', '/vof/motion/spectrum'])
+const ULTRAFAST_KEYS: ReadonlySet<string> = new Set(['/vof/tank', '/vof/gasSpace', '/vof/buoyancy', '/vof/phases/0/beta', '/vof/phases/1/beta', '/vof/motion/spectrum'])
 
 /** What the schema asks for and ofgpu-ultrafast has no use for: a case only it runs may leave them out. */
 const FAST_UNREAD: ReadonlySet<string> = new Set(['/numerics', '/physics/fluid', '/run/deltaT'])
@@ -464,6 +464,7 @@ function layerChecks(json: unknown): { errors: PointerError[]; warnings: Pointer
 function propertyFaults(json: unknown, named: boolean): PointerError[] {
   const vof = isObject(json) && isObject(json.vof) ? json.vof : {}
   const change = isObject(vof.phaseChange) ? vof.phaseChange : null
+  const hot = isObject(json) && isObject(json.initial) && json.initial.T !== undefined && json.initial.T !== null
   const out: PointerError[] = []
   const above = (of: Record<string, unknown>, at: string, keys: string[]) => {
     for (const k of keys) if (typeof of[k] === 'number' && !(of[k] > 0)) out.push({ pointer: `${at}/${k}`, message: `${of[k]}; it is above zero` })
@@ -472,7 +473,7 @@ function propertyFaults(json: unknown, named: boolean): PointerError[] {
   for (const [i, p] of (Array.isArray(vof.phases) ? vof.phases : []).entries()) {
     if (!isObject(p)) continue
     const at = `/vof/phases/${i}`
-    if (change) above(p, at, ['cp', 'kappa'])
+    if (change || hot) above(p, at, ['cp', 'kappa'])
     const thick = [p.mu, p.nu].filter((v) => v !== undefined && v !== null)
     if (thick.length === 2 || (!thick.length && !named)) out.push({ pointer: at, message: 'state one of mu (dynamic) and nu (kinematic)' })
     else if ((typeof p.rho === 'number' && !(p.rho > 0)) || (typeof thick[0] === 'number' && !(thick[0] >= 0))) out.push({ pointer: at, message: 'a density is above zero and a viscosity not below it' })
@@ -495,14 +496,6 @@ function withoutKeys(json: unknown, pointers: string[]): unknown {
 /** Numbers for a case whose fluid the program could not give: they fill the places the schema wants filled, and are shown to nobody. */
 const ANY_SIDE = { rho: 1, mu: 1, cp: 1, kappa: 1 }
 const ANY_FLUID: TankSaturated = { name: 'nitrogen', pressure: 1, TSat: 1, latentHeat: 1, sigma: 0, molarMass: 1, liquid: ANY_SIDE, vapour: ANY_SIDE }
-
-/** The case with the numbers of the fluid it names, and the two keys still in it. */
-function withFluid(json: unknown, table: TankSaturated | null): unknown {
-  const own = (json as { vof: Record<string, unknown> }).vof
-  const full = withTankNumbers(json, table ?? ANY_FLUID) as { vof: Record<string, unknown> }
-  for (const key of ['fluid', 'pressure']) if (own[key] !== undefined) full.vof[key] = own[key]
-  return full
-}
 
 /**
  * With boiling at the walls ofgpu-ultrafast refuses liquid that starts further above saturation than `bulkSuperheat` at its
@@ -552,7 +545,7 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   const file = schemaFileFor(relPath)
   const parseErrors: PointerError[] = info.errors.map((e) => ({ pointer: '/', message: `parse error at line ${e.line}:${e.col}: ${e.message}` }))
   const validate = await loadSchemaValidator(workspaceRoot, file)
-  // A fluid by its name gives the numbers the schema asks for: the rest of the case is judged with them in it.
+  // A fluid by its name gives the numbers of both phases: the schema sees them in place of the name, which is judged in the programs' words below.
   const named = info.json !== null && !parseErrors.length && isTankNamed(info.json)
   const fluid = named ? await caseFluid(text, info.json, tankFluidProgram()) : null
   // Walls that ofgpu-ultrafast alone reads are judged by its own words below, and the schema sees plain ones.
@@ -561,7 +554,7 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   // What asks for output alone does not make a case one program's: the run manager takes it out for ofgpu-vof.
   const loads = info.json !== null && !parseErrors.length ? tankLoadKeys(info.json) : []
   const mixing = info.json !== null && !parseErrors.length ? tankMixingKeys(info.json) : []
-  const judged = withoutLoads(withoutMixing(withoutBoiling(withPlainWalls(fluid ? withFluid(info.json, fluid.table) : info.json))))
+  const judged = withoutLoads(withoutMixing(withoutBoiling(withPlainWalls(fluid ? withTankNumbers(info.json, fluid.table ?? ANY_FLUID) : info.json))))
   const complaints = info.json === null || parseErrors.length ? [] : validate(judged)
   const keys = complaints.filter((e, i) => ULTRAFAST_KEYS.has(e.pointer) && complaints.findIndex((o) => o.pointer === e.pointer) === i).map((e) => e.pointer)
   const fastOnly = [...keys, ...walls, ...boiling, ...mixing]
@@ -597,6 +590,10 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   const mg = isObject(info.json) && isObject(info.json.vof) ? cartesianMgFaults(info.json, info.model) : await jsoncMgFaults(info.json, info.model, relPath, workspaceRoot)
   sem.errors.push(...(fastOnly.length ? [] : mg.faults))
   sem.warnings.push(...(fastOnly.length ? mg.faults : []), ...mg.unsure)
+  // A fluid that is wrong itself is told alone.
+  const phasesAs = fastOnly.length || fluid?.fault || parseErrors.length ? { errors: [], warnings: [], not: [] } : vofChecks(info.json, fluid?.table ?? null)
+  sem.errors.push(...phasesAs.errors)
+  sem.warnings.push(...phasesAs.warnings)
   const layer = layerChecks(info.json)
   sem.errors.push(...layer.errors)
   sem.warnings.push(...layer.warnings)
@@ -604,7 +601,7 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   if (fluid?.unasked) sem.warnings.push({ pointer: '/vof/fluid', message: 'not checked at this pressure: the table is in ofgpu-ultrafast, which is not built on this machine or is older than its command "fluid"' })
   if (!parseErrors.length) sem.errors.push(...(await polymeshFileChecks(info.json, relPath, workspaceRoot)), ...(await compressibleTemperatureChecks(info.json, relPath, workspaceRoot)))
   // SPEC-LIT §166: probes, forces and averages, refused as the programs do; and ofgpu-ultrafast takes no `output` at all.
-  const runs = jsoncDrivers(info).filter((d) => (fastOnly.length === 0 || d !== 'ofgpu-vof') && !layer.not.includes(d))
+  const runs = jsoncDrivers(info).filter((d) => (fastOnly.length === 0 || d !== 'ofgpu-vof') && ![...layer.not, ...phasesAs.not].includes(d))
   const monitor = parseErrors.length || file !== 'case-1.json' ? { errors: [], warnings: [], not: [] } : await monitorChecks(info.json, relPath, workspaceRoot, runs)
   sem.errors.push(...monitor.errors)
   sem.warnings.push(...monitor.warnings)

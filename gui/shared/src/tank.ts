@@ -14,7 +14,7 @@
 // in no edit, so a file read and written back keeps every byte.
 import { z } from 'zod'
 import type { Locale } from './i18n'
-import { barOf, OFGPU_VOF_READS_FLUID, tankPhaseNames, TankSaturatedSchema, withTankNumbers, type TankCryogen, type TankSaturated } from './tankFluid'
+import { barOf, tankPhaseNames, TankSaturatedSchema, withTankNumbers, type TankCryogen, type TankSaturated } from './tankFluid'
 import { isNum, isObj, obj, type Json } from './tankJson'
 import { newTankPressure, readTankPressure, TANK_PRESSURE, tankPressureOffer, tankPressureRule, tankTakesMg, withTankPreconditioner } from './tankPressure'
 import { TANK_BREAKING, TANK_BUSY, TANK_FAST_SPEED, TANK_SPEED, tankFastTime, tankStepTime } from './tankSpeed'
@@ -91,7 +91,7 @@ export const TankFormSchema = z.object({
   liquid: PhaseSchema,
   gas: PhaseSchema,
   sigma: z.number().nonnegative().describe('Surface tension, N/m; ofgpu-vof alone applies it'),
-  fluid: TankSaturatedSchema.extend({ named: z.boolean().describe('The case states vof.fluid and vof.pressure, which ofgpu-ultrafast alone reads; false = the numbers, for both programs') })
+  fluid: TankSaturatedSchema.extend({ named: z.boolean().describe('The case states vof.fluid and vof.pressure in place of the numbers; false = the numbers. Both programs read both') })
     .nullable()
     .default(null)
     .describe('The table the numbers above are from; null = none'),
@@ -973,10 +973,13 @@ function overlay(f: TankForm, json: Json | null, frame: TankFrame, topAsRead: Ta
   const { corner, origin } = tankPlace(f, json, frame)
   const abs = (v: readonly number[]): Vec3 => back(v.map((x, i) => x + origin[i]))
   const heat = f.evaporation
+  // A case may have a temperature and no evaporation: ofgpu-vof then needs both numbers of both phases.
+  const warm = heat !== null || (isNum(obj(json?.initial).T) && !isObj(obj(json?.vof).phaseChange))
   const phase = (p: TankPhase, i: number): Json => {
     const old = obj(list(obj(json?.vof).phases)[i])
     const byNu = old.nu !== undefined && old.mu === undefined
-    return { name: p.name, rho: p.rho, ...(byNu ? { nu: tidy(p.mu / p.rho) } : { mu: p.mu }), cp: heat ? (p.cp ?? undefined) : undefined, kappa: heat ? (p.kappa ?? undefined) : undefined, beta: i === 0 && f.buoyancy ? (f.beta ?? undefined) : undefined }
+    const [cp, kappa] = [p.cp ?? (heat ? undefined : old.cp), p.kappa ?? (heat ? undefined : old.kappa)]
+    return { name: p.name, rho: p.rho, ...(byNu ? { nu: tidy(p.mu / p.rho) } : { mu: p.mu }), cp: warm ? cp : undefined, kappa: warm ? kappa : undefined, beta: i === 0 && f.buoyancy ? (f.beta ?? undefined) : undefined }
   }
   const plates = f.baffles.map((b) => ({
     normal: XYZ[axes[SHIP.indexOf(b.normal)]],
@@ -1254,8 +1257,8 @@ const MOVE_WORDS: Record<TankMove, [string, string]> = { surge: ['앞뒤 이동'
 const short = (v: number, n = 3): string => String(Number(v.toPrecision(n)))
 
 /** Errors stop a save; warnings and the rest are shown beside the form. */
-/** `counted`: the own periods with the plates, by the program (tankOwn.ts). */
-export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = [], counted?: TankOwn | null): TankNote[] {
+/** `counted`: the own periods with the plates, by the program (tankOwn.ts). `namesRead`: the ofgpu-vof here knows a fluid by its name. */
+export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = [], counted?: TankOwn | null, namesRead = true): TankNote[] {
   const out: TankNote[] = []
   const add = (level: TankNoteLevel, code: string, ko: string, en: string) => out.push({ level, code, ko, en })
   const ext = tankExtent(f)
@@ -1352,7 +1355,7 @@ export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = [], counted
     add('info', 'pressureFaster', `이 탱크는 칸막이 없는 상자라 압력을 더 빨리 푸는 방법(cartesianMG)을 쓸 수 있습니다. "정확하게"의 예상 시간: ${ko[0]} → ${ko[1]}. 답은 파일에 적힌 허용 오차 안에서 같고, 파일에서 한 단어만 바뀝니다.`, `This tank is a box without plates, so its pressure can be solved in a faster way (cartesianMG). The time told for "Accurate" goes from ${en[0]} to ${en[1]}, and the answer is the same to the tolerance in the file. One word of the file changes.`)
   }
   if (offer === 'DIC') add('warning', 'pressureUnfit', '파일에 적힌 압력 풀이 방법(cartesianMG)은 칸막이 없는 상자 탱크에만 맞습니다. 이 모양에서는 ofgpu-vof가 받지 않으니 DIC로 바꾸세요. "빠르게"는 이 값을 읽지 않습니다.', 'The way the file solves the pressure (cartesianMG) fits a box without plates alone. In this shape ofgpu-vof refuses it: change it to DIC. "Fast" does not read it.')
-  if (tankNamedBar(f)) add('info', 'named', '이 파일은 유체를 이름과 압력으로 적었습니다(vof.fluid). 빠른 계산과 검증은 그대로 됩니다. 정확한 계산만 따로 하려면 숫자로 바꿔 써야 합니다.', 'This file states its fluid by name and pressure (vof.fluid). The fast run and the check take it as it is; the accurate program on its own needs the numbers written out.')
+  if (!namesRead && tankNamedBar(f)) add('info', 'named', '이 파일은 유체를 이름과 압력으로 적었는데(vof.fluid), 이 컴퓨터의 ofgpu-vof는 이름을 모르는 옛 판입니다. "빠르게"와 "검증"은 그대로 됩니다. "정확하게"는 ofgpu-vof를 새로 빌드하거나 유체를 숫자로 바꿔 써야 됩니다.', 'This file states its fluid by name and pressure (vof.fluid), and the ofgpu-vof on this computer is an older one that does not know the name. "Fast" and "Check" work as they are. For "Accurate", build ofgpu-vof anew or write the numbers.')
   if (own.counted ? own.plain.length > 1 : f.baffles.length) {
     const [ko, en] = own.counted ? [` 칸막이가 있으면 더 길고, 가장 긴 고유 주기는 ${short(own.longest!)} s입니다.`, ` With them it is longer: the longest is ${short(own.longest!)} s.`] : ['', '']
     add('info', 'platesPeriod', `고유 주기는 칸막이가 없는 탱크의 값입니다.${ko}`, `The liquid's own period is that of the tank without its baffles.${en}`)
@@ -1399,10 +1402,10 @@ export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = [], counted
 /** ofgpu-vof does not know vof.tank, so a tank that needs it runs in the fast program alone. */
 export const tankNeedsFast = (f: TankForm): boolean => tankAccurateBar(f) !== null
 
-/** ofgpu-vof does not read a fluid's name: started on its own it needs the numbers; `verify` writes them out for it. */
-export const tankNamedBar = (f: TankForm): boolean => !OFGPU_VOF_READS_FLUID && f.fluid !== null && f.fluid.named && !f.closed && !f.buoyancy && !(f.evaporation && (f.evaporation.boiling || isWallFastOnly(f.wall)))
+/** An ofgpu-vof from before SPEC-LIT 20.20 does not know a fluid's name: it runs this tank anew built, or with the numbers written out. */
+export const tankNamedBar = (f: TankForm): boolean => f.fluid?.named === true && !tankAccurateBar(f)
 
-/** ofgpu-vof does not read vof.phaseChange.mixing either; `verify` takes it out and leaves the evaporated mass unjudged. */
+/** ofgpu-vof does not read vof.phaseChange.mixing; `verify` takes it out and leaves the evaporated mass unjudged. */
 export const tankMixesBar = (f: TankForm): boolean => f.evaporation?.mixing === true && !tankAccurateBar(f)
 
 /** Why ofgpu-vof refuses this tank: it holds the gas's pressure, has no buoyancy inside a phase, knows no wall with a history or boiling, reads no vof.tank, and evaporates only where a side lets the vapour out. */

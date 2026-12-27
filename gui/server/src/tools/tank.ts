@@ -21,6 +21,7 @@ import { parseJsonc } from '../formats/casejsonc.js'
 import { accurateOutput } from '../formats/tankCopy.js'
 import { readLoads, readPressures } from '../formats/tankTables.js'
 import { findBinary } from '../runs/dispatch.js'
+import { vofReadsNames } from '../runs/vofNames.js'
 import { writeWorkspaceFile } from '../workspace/fs.js'
 import { broadcastProblems, compactArrays, validateCaseText } from './case.js'
 import { errorMessage, fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
@@ -67,7 +68,8 @@ export async function readCase(text: string, ctx: ToolContext) {
 async function reply(rel: string, text: string, ctx: ToolContext, plates: boolean): Promise<TankCaseReply> {
   const { read, words } = await readCase(text, ctx)
   const own = plates && read.ok ? await tankOwn(read.form, fastProgram(ctx)) : null
-  return { path: rel, hash: sha1(text), form: read.ok ? read.form : null, reason: read.ok ? null : read.reason, reasonKo: words?.ko ?? null, notes: read.ok ? tankNotes(read.form, ctx.runs.speeds(), own) : [], summary: read.ok ? tankSummary(read.form, ctx.runs.speeds(), own) : null, begunFrom: tankBegunFrom(text), ...built(ctx) }
+  const accurateNames = ctx.config.demo || (await vofReadsNames(findBinary(ctx.config, 'ofgpu-vof'))) !== false
+  return { path: rel, hash: sha1(text), form: read.ok ? read.form : null, reason: read.ok ? null : read.reason, reasonKo: words?.ko ?? null, notes: read.ok ? tankNotes(read.form, ctx.runs.speeds(), own, accurateNames) : [], summary: read.ok ? tankSummary(read.form, ctx.runs.speeds(), own) : null, begunFrom: tankBegunFrom(text), ...built(ctx), accurateNames }
 }
 
 export async function readTank(input: string, ctx: ToolContext, plates = false): Promise<ToolResult> {
@@ -320,7 +322,7 @@ const SetSchema = z.object({
   example: z.enum(TANK_EXAMPLE_IDS).nullable().describe("New tank only: begin from a tank like one that exists, and change with the other parameters what the user states. labNitrogen: an upright laboratory cylinder of liquid nitrogen, 0.8 m; shipHydrogen: a ship's lying tank of liquid hydrogen, 1,250 m3; shipCarbonDioxide: a ship's tank of liquid carbon dioxide, 3,750 m3. The answer names which numbers are published, by whom, and which are our choice: tell the user both, and that it is not that ship. null: the plain box"),
   fluid: z.enum([...TANK_CRYOGENS, 'LN2', 'LH2', 'LCO2', 'water']).nullable().describe("Liquid and its vapour, with the numbers of ofgpu-ultrafast's table at the tank's pressure. LN2 = nitrogen, LH2 = parahydrogen (stored liquid hydrogen), LCO2 = carbonDioxide; without pressure_bar at 1.01325 bar, carbon dioxide at 7 bar"),
   pressure_bar: n.describe('ABSOLUTE pressure of the tank, bar (gauge + 1.013): it sets the boiling point and every number of the two phases. Carbon dioxide has no liquid under 5.18 bar'),
-  writeNumbers: z.boolean().nullable().describe('true: a case that names its fluid (vof.fluid) gets the numbers instead, so that ofgpu-vof runs it too'),
+  writeNumbers: z.boolean().nullable().describe('true: a case that names its fluid (vof.fluid) gets the numbers instead. Both programs read the name; only an older ofgpu-vof, which run_start then says, needs the numbers'),
   shape: z.enum(['box', 'cylinder', 'sphere']).nullable(),
   flat: z.boolean().nullable().describe('New tank only: true = a 2-D slice across the ship (seconds instead of minutes)'),
   size_m: z.tuple([z.number(), z.number(), z.number()]).nullable().describe('Box: [length along the ship, width, height] inside'),

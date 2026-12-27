@@ -80,7 +80,9 @@ describe('a case that names its fluid', () => {
     const f = read(doc, N2)
     expect(f).toMatchObject({ liquid: { name: 'nitrogenLiquid', rho: 806.084424 }, sigma: 0.00891636531, evaporation: { boilingT: 77.354995 }, fluid: { named: true } })
     expect(tankEdits(doc, f, N2)).toEqual([])
-    expect(tankNotes(f).map((n) => n.code)).toContain('named')
+    // Both programs read the name; only beside an older ofgpu-vof is there anything to say, and nothing where it runs no such tank.
+    const told = (g: TankForm, reads?: boolean) => tankNotes(g, [], null, reads).some((n) => n.code === 'named')
+    expect([told(f), told(f, true), told(f, false), told({ ...f, shape: 'cylinder' }, false), told({ ...f, fluid: { ...f.fluid!, named: false } }, false)]).toEqual([false, false, true, false, false])
     expect(readTankForm(doc)).toMatchObject({ ok: false, code: 'fluid' })
   })
 
@@ -123,6 +125,26 @@ describe('a case that names its fluid', () => {
     const water = apply(doc, tankEdits(doc, withTankFluid(f, 'water'), N2))
     expect(water.vof).toMatchObject({ phases: [{ name: 'water', rho: 998.2 }, { name: 'air', rho: 1.2 }], sigma: 0.0728 })
     expect(Object.keys(water.vof)).not.toContain('fluid')
+  })
+
+  it('a case with a temperature and no evaporation: the table gives cp and kappa, and they are written with the other numbers', () => {
+    const doc = byName({ phaseChange: undefined })
+    expect(withTankNumbers(doc, N2).vof).toMatchObject({ phases: [N2.liquid, N2.vapour] })
+    const f = read(doc, N2)
+    expect([f.evaporation, tankEdits(doc, f, N2)]).toEqual([null, []])
+    const plain = apply(doc, tankEdits(doc, { ...f, fluid: { ...f.fluid!, named: false } }, N2))
+    expect(plain.vof.phases).toEqual([{ name: 'nitrogenLiquid', ...N2.liquid }, { name: 'nitrogenVapour', ...N2.vapour }])
+    // Another fluid in the numbers takes all of its own; evaporation off takes the two away with the temperature.
+    expect(apply(plain, tankEdits(plain, withTankSaturated(read(plain, N2), CO2), N2)).vof.phases).toMatchObject([CO2.liquid, CO2.vapour])
+    const numbers = apply(byName(), tankEdits(byName(), { ...read(byName(), N2), fluid: { ...N2, named: false } }, N2))
+    expect(apply(numbers, tankEdits(numbers, withTankEvaporation(read(numbers, N2), false), N2)).vof.phases![0]).not.toHaveProperty('cp')
+    // No temperature, no cp; a molar mass only where the kinetics read it; nothing for a cavitation model.
+    const cold = withTankNumbers({ vof: { fluid: 'nitrogen', pressure: 101325, phaseChange: { model: 'Kunz', pSat: 1 } }, initial: { T: null } }, N2)
+    expect(cold.vof).toMatchObject({ phaseChange: { model: 'Kunz', pSat: 1 } })
+    expect((cold.vof as Doc['vof']).phaseChange).not.toHaveProperty('TSat')
+    expect((cold.vof as Doc['vof']).phases![0]).not.toHaveProperty('cp')
+    const molar = (kinetics?: string) => ((withTankNumbers(byName({ phaseChange: { model: 'InterfaceHeat', kinetics } }), N2).vof as Doc['vof']).phaseChange!).molarMass
+    expect([molar(), molar('none'), molar('Tanasawa'), molar('Schrage')]).toEqual([undefined, undefined, N2.molarMass, N2.molarMass])
   })
 
   it('evaporation off and on again states no number either', () => {
