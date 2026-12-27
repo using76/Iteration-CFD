@@ -3,6 +3,7 @@
 // GUI-08: the loads on the tank and the pressure points in the form, in a case and in what a run gave.
 import { describe, expect, it } from 'vitest'
 import { newTankCase, newTankForm, readTankForm, tankEdits, tankNotes, tankPeriods, tankSummary, withTankShape, type TankForm } from './tank'
+import { tankOwnKey } from './tankOwn'
 import { newTankPoint, tankColumnNames, tankColumnPlaces, tankForceBalance, tankHit, tankHitTime, tankSureTime, tankPeaks, tankPointNear, tankPointOn, tankPointPlace, tankWallNames, tankWallPlaces, type TankHitRule, withoutLoads, withTankHoles } from './tankLoads'
 
 const parse = (text: string) => JSON.parse(text.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n')) as Record<string, any>
@@ -187,6 +188,17 @@ describe('what a run gave', () => {
     expect(tankHitTime({ ...f, motion: { ...f.motion!, table: 'a.csv', moves: { ...moves, roll: [] } } })).toBeCloseTo(0.1 * own.across!, 12)
     expect(tankHitTime({ ...f, motion: null })).toBeCloseTo(0.1 * own.across!, 12)
     expect([tankHitTime({ ...f, level: null }), tankHitTime({ ...f, level: null, motion: null })]).toEqual([0.2, null])
+  })
+
+  it('GUI-20 C587: with plates the time follows the period that the program gave with them, and the bare one until it has', () => {
+    const f = { ...newTankForm(), baffles: [{ normal: 'across' as const, at: 0, min: null, max: null, holes: [{ centre: [0, 0, 0.3] as [number, number, number], radius: 0.1 }] }] }
+    const bare = tankPeriods(f)
+    const own = { key: tankOwnKey(f), along: bare.along, across: 3 * bare.across!, longest: 3 * bare.across!, plain: [] }
+    // Rolled at 1 s or more, so that the own period or the roll decides, whichever is shorter.
+    const slow = { ...f, motion: { ...f.motion!, moves: { ...f.motion!.moves, roll: [{ amplitude: 3, period: 90, phase: 0 }] } } }
+    expect(tankHitTime(slow, own)).toBeCloseTo(0.3 * bare.across!, 12)
+    expect(tankHitTime(slow)).toBeCloseTo(0.1 * bare.across!, 12)
+    expect(tankHitTime({ ...slow, level: 0.3 }, own)).toBeCloseTo(0.1 * tankPeriods({ ...slow, level: 0.3 }).across!, 12)
   })
 
   it('the line on how the forces add up is read with a period and without', () => {

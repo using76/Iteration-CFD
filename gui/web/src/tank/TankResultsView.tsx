@@ -26,6 +26,7 @@ export interface ShownResult {
   /** The case's own tank inside the block, and its baffles. */
   shaped: boolean
   plates: TankPlate[]
+  ownPeriod?: TankResultsReply['ownPeriod']
 }
 
 export function column(r: TankResult, name: string, factor = 1): Array<number | null> | null {
@@ -361,6 +362,7 @@ function RunSummary({ s, t, busy, onStill, onWays, onAgain, onOpenFile, onView }
       ) : null}
       <LoadFacts r={r} t={t} />
       <PointFacts r={r} t={t} />
+      {s.ownPeriod && (r.loads || r.pressures) ? <p className="tank-hint" data-testid="tank-load-period">{t(s.ownPeriod === 'counted' ? 'tank.load.ownCounted' : 'tank.load.ownPlain')}</p> : null}
       {r.said.length ? (
         <details>
           <summary>{t('tank.said')}</summary>
@@ -428,7 +430,7 @@ export function TankPlots({ results, flat, t }: { results: ShownResult[]; flat: 
   )
 }
 
-const named = (d: TankResultsReply, results: TankResult[], other: boolean): ShownResult[] => results.map((result) => ({ result, axes: d.axes, name: basename(d.path).replace(/\.jsonc$/i, ''), other, flat: d.flat, liquid: d.liquid, still: d.still, ways: d.ways, shaped: d.shaped, plates: d.plates }))
+const named = (d: TankResultsReply, results: TankResult[], other: boolean): ShownResult[] => results.map((result) => ({ result, axes: d.axes, name: basename(d.path).replace(/\.jsonc$/i, ''), other, flat: d.flat, liquid: d.liquid, still: d.still, ways: d.ways, shaped: d.shaped, plates: d.plates, ownPeriod: d.ownPeriod }))
 
 export interface TankResultsViewProps {
   data: TankResultsReply

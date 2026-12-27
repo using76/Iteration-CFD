@@ -654,6 +654,8 @@ fn refuse_graph_symmetry(entries: &[(&str, &SolverControls)]) -> Result<()> {
             format!("-graph: solvers/{e}/solver GAMG builds its hierarchy from a host copy of the pressure matrix on every solve (SPEC-LIT 141.7), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/solver PBiCGStab with preconditioner DILU, or run without -graph.")
         } else if sc.precon == Preconditioner::Dic {
             format!("-graph: solvers/{e}/preconditioner DIC checks that the matrix is symmetric before every solve with a device-to-host copy (SPEC-LIT 21), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/preconditioner DILU, the asymmetric form of the same factorisation, which runs no check, or run without -graph.")
+        } else if sc.precon == Preconditioner::CartesianMg {
+            format!("-graph: solvers/{e}/preconditioner cartesianMG checks that the matrix is symmetric before every solve with a device-to-host copy (SPEC-LIT 141.13), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/preconditioner DILU, or run without -graph.")
         } else if gamg && sc.precon == Preconditioner::Gamg {
             format!("-graph: solvers/{e}/preconditioner GAMG builds its hierarchy from a host copy of the pressure matrix on every solve (SPEC-LIT 141.7), and a CUDA graph cannot record it (SPEC-LIT 81.3, 113.2). Alternative: solvers/{e}/preconditioner DILU, or run without -graph.")
         } else {
@@ -4615,6 +4617,9 @@ mod buoyant_tests {
         assert_eq!(msg(refuse_graph_symmetry(&[("p", &pg_p)])), BUO01_RG1_GAMG_PRECON);
         assert_eq!(msg(refuse_graph_symmetry(&[("p", &pcg_g)])), buo01_rg1_solver("p"));
         refuse_graph_symmetry(&[("p", &d), ("U", &pg_s), ("T", &pg_p)]).expect("GAMG off p is not R-G1's");
+        // SPEC-LIT 20.18 (SPD-03).
+        let e = msg(refuse_graph_symmetry(&[("p", &sc(pb, Preconditioner::CartesianMg))]));
+        assert!(["-graph", "solvers/p/preconditioner cartesianMG", "DILU"].iter().all(|w| e.contains(w)), "{e}");
     }
 
     // ------------------------------------------------------------------
@@ -5262,7 +5267,10 @@ mod solv01_tests {
         run(&parse(&args).expect("the command line must parse")).map(|_| ())
     }
 
+    /// The refusal of a strict run: another test's `-permissive` would let it go on.
     fn refusal(case: &Path, flags: &[&str]) -> String {
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
         run_on(case, flags).expect_err("the run must be refused").to_string()
     }
 

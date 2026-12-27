@@ -224,10 +224,13 @@ periods are not those of the sea.
 
 칸막이 없는 상자 탱크라면 `vof`의 압력 풀이에 `"solver": "PCG", "preconditioner": "cartesianMG"`를 적으십시오
 (`numerics.solvers`의 `p_rgh`). `DIC`와 허용 오차 안에서 같은 답을 훨씬 빨리 냅니다. 상자가 아닌 격자에서는
-거절하므로 `DIC`를 씁니다.
+거절하므로 `DIC`를 씁니다. `lowmach`와 `buoyant`도 상자 격자(주기 경계 없음)에서 `p`에 같은 두 낱말을 받고,
+`lowmach`는 복사 P1의 `G`에도 받습니다. 폴더 케이스에서는 `system/fvSolution`에 적습니다. `U`, `T`, `k`에 적거나 `-graph`로 돌리면 거절합니다.
 
 On a box without plates give `p_rgh` in `numerics.solvers` `"solver": "PCG", "preconditioner": "cartesianMG"`: `vof` then gives
 the answer of `DIC`, to the stated tolerance, much sooner. Any other mesh is refused; it takes `DIC`.
+`lowmach` and `buoyant` take the same two words for `p` on a box without a cyclic pair, and `lowmach` for `G` of radiation P1 too; a
+folder has them in `system/fvSolution`. On `U`, `T` or `k`, and with `-graph`, they are refused.
 
 ---
 

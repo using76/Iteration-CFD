@@ -425,7 +425,13 @@ describe('models and drivers <-> the solver\'s registries', () => {
 
   it('GUI-09 cartesianMG is offered, for the driver that builds it', () => {
     expect(PICK_LISTS.preconditioners).toContain('cartesianMG')
-    const takes = BINARIES.filter((b) => b.kind === 'solver' && !b.root && /p_rgh: cartesianMG as/.test(bin(path.basename(b.source)))).map((b) => `${b.name} p_rgh`)
+    // GUI-20: PbicgstabBackend builds its levels for p; a data-centre case has no word for a preconditioner.
+    expect(read(path.join(RUST, 'src', 'pressure', 'mod.rs'))).toMatch(/CartesianMg::for_field\(gpu, hm, "p"\)/)
+    expect(read(path.join(RUST, 'src', 'io', 'case.rs'))).toMatch(/s == "cartesianMG" && matches!\(var, "p" \| "p_rgh" \| "G"\)/)
+    const takes = BINARIES.filter((b) => b.kind === 'solver' && !b.root && b.name !== 'ofgpu-datacentre').flatMap((b) => {
+      const src = bin(path.basename(b.source))
+      return /p_rgh: cartesianMG as/.test(src) ? [`${b.name} p_rgh`] : /PbicgstabBackend/.test(src) ? [`${b.name} p`] : []
+    })
     expect(BINARIES.filter((b) => b.cartesianMG).map((b) => `${b.name} ${b.cartesianMG}`)).toEqual(takes)
   })
 

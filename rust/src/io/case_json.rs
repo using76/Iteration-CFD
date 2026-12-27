@@ -1266,8 +1266,9 @@ pub struct JsonSolverRule {
     pub pattern: String,
     pub solver: String,
     /// `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on the pressure (SPEC-LIT
-    /// 141.7); `cartesianMG` on `p_rgh` of `ofgpu-vof` with solver `PCG`, on a
-    /// mesh that is a full box of cells (SPEC-LIT 20.18).
+    /// 141.7); `cartesianMG` on `p_rgh` of `ofgpu-vof` with solver `PCG`, and on
+    /// `p` and P1's `G` with solver `PCG` or `PBiCGStab`, on a mesh that is a
+    /// full box of cells (SPEC-LIT 20.18).
     pub preconditioner: String,
     pub tolerance: f64,
     /// `SolverControls::default`'s own `0.0` (no relative tolerance) when

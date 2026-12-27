@@ -864,14 +864,9 @@ impl<'m> Reacting<'m> {
         Ok(())
     }
 
-    /// Whether every solved field and the heat release hold finite values.
-    pub fn finite(&self, gpu: &Gpu) -> Result<bool> {
-        for y in self.ys() {
-            if !gpu.download(&y.f)?.iter().all(|v| v.is_finite()) {
-                return Ok(false);
-            }
-        }
-        Ok(gpu.download(&self.q)?.iter().all(|v| v.is_finite()))
+    /// What a step must leave finite: every solved field and the heat release.
+    pub fn must_be_finite(&self) -> Vec<&DevBuf<Scalar>> {
+        self.ys().into_iter().map(|y| &y.f).chain([&self.q]).collect()
     }
 
     /// `T`, `rho`, `HRR` and every field of [`Self::field_names`] but `HRR`,

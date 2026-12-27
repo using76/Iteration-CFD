@@ -16,6 +16,7 @@ import { resolveInWorkspace } from '../workspace/paths.js'
 import { buildMeshSummary, parseAutomesherSummary, parseBoundaryTextSafe, parseMeshLog, writeMeshSummaryRecord } from '../formats/meshSummary.js'
 import { errorMessage, fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
 import { resolveTool } from './paths.js'
+import { presetFastPressure } from './pressure.js'
 import { isTerminalStatus, lastLogLines } from './run.js'
 
 const MESH_WAIT_MAX_SECONDS = 3600
@@ -261,6 +262,7 @@ export const meshGenerate: ToolDef<typeof MeshSchema> = {
       label = `mesh ${kind}`
     }
 
+    const newSolution = presetDirRel !== null && !(await fsp.stat(path.join(ctx.workspaceRoot, presetDirRel, 'system', 'fvSolution')).catch(() => null))
     let run
     try {
       run = await ctx.runs.start({ binary, casePath: null, args, positionals, label, sessionId: ctx.sessionId })
@@ -272,8 +274,14 @@ export const meshGenerate: ToolDef<typeof MeshSchema> = {
     // summary is parsed and written; memoised so the exit event and the wait
     // below share one write. The subscription removes itself once it has
     // fired, so an immediate return leaves no handler behind.
+    // A preset leaves a system/fvSolution that is there already as it is, and so does this: only a new one gets the faster solve.
     let persist: Promise<string | null> | null = null
-    const once = (): Promise<string | null> => (persist ??= persistRunSummary(ctx, run.id, binary, presetDirRel))
+    let faster = false
+    const once = (): Promise<string | null> =>
+      (persist ??= persistRunSummary(ctx, run.id, binary, presetDirRel).then(async (dir) => {
+        if (dir && presetDirRel && kind && newSolution && ctx.runs.get(run.id)?.status === 'done') faster = await presetFastPressure(ctx.workspaceRoot, presetDirRel, kind).catch(() => false)
+        return dir
+      }))
     let off: (() => void) | null = ctx.runs.on((ev) => {
       if (ev.type !== 'exit' || ev.run.id !== run.id) return
       void once()
@@ -325,7 +333,7 @@ export const meshGenerate: ToolDef<typeof MeshSchema> = {
     }
     const caseDir = await once()
     if (caseDir) ctx.hub.broadcast({ t: 'fs.changed', paths: [presetDirRel ?? caseDir] })
-    return okResult({ ...data, summary: caseDir ? `${caseDir}/constant/polyMesh/.meshSummary.json` : null }, { runId: run.id })
+    return okResult({ ...data, summary: caseDir ? `${caseDir}/constant/polyMesh/.meshSummary.json` : null, ...(faster ? { pressure: 'system/fvSolution solves p by PCG with cartesianMG, the faster way on a full box of cells (SPEC-LIT 20.18); a run with -graph refuses it' } : {}) }, { runId: run.id })
   },
 }
 

@@ -4,14 +4,14 @@
 import { execFileSync } from 'node:child_process'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { newTankCase, newTankForm, tankOwnPeriods, tankOwnSaid, tankPeriods, tankShortRun, withTankOwnPeriod, withTankShape, type TankCaseReply, type TankOwnSaid, type TankForm } from '@cfd/shared'
+import { newTankCase, newTankForm, tankOwnPeriods, tankOwnSaid, tankPeriods, tankShortRun, withTankOwnPeriod, withTankShape, type TankCaseReply, type TankOwnSaid, type TankResultsReply, type TankForm } from '@cfd/shared'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fakeDatasets, fakeHub, fakeRuns, makeWorkspace, type TempWorkspace } from '../agent/test-fakes.js'
 import { findBinary } from '../runs/dispatch.js'
 import { REPO_ROOT } from '../runs/test-helpers.js'
 import type { ToolContext } from './context.js'
 import { runTool } from './index.js'
-import { readTank } from './tank.js'
+import { readTank, tankResults } from './tank.js'
 import { tankOwn } from './tankOwn.js'
 
 const EXE = findBinary({ binDir: process.env.OFGPU_BIN_DIR ?? null, workspaceRoot: REPO_ROOT }, 'ofgpu-ultrafast', 'single')
@@ -82,5 +82,39 @@ describe('the own period with plates', () => {
     const told = await runTool('tank_read', { path: file }, has)
     expect(codes(told)).toEqual(expect.arrayContaining(['platesCounted', 'shortRun']))
     expect((told.data as TankCaseReply).summary!.ownPeriod_s).toMatchObject({ along: Number((await printed(f)).longest.toPrecision(4)), plates: 'counted, by ofgpu-ultrafast' })
+  })
+
+  it('GUI-20 C587: the results judge a hit and average the forces by the period with the plates, and say which it was', async () => {
+    const f: TankForm = { ...box, loads: { about: null, patches: null }, motion: null, baffles: [plate('along'), plate('across')] }
+    await fsp.writeFile(path.join(ws.root, 'cases', 'hits.jsonc'), newTankCase(f))
+    const dir = path.join(ws.root, 'cases', 'hits_ultrafast')
+    await fsp.mkdir(dir, { recursive: true })
+    const head = ['F', 'M', 'frictionF', 'frictionM'].flatMap((k) => ['x', 'y', 'z'].map((c) => k + c)).concat(['groundFx', 'groundFy', 'groundFz', 'balanceFx', 'balanceFy', 'balanceFz'])
+    // A peak of 0.2 s, once: longer than a tenth of the bare tank's period, shorter than a tenth of that with the plates.
+    const n = Array.from({ length: 3000 }, (_, i) => i / 100)
+    await fsp.writeFile(path.join(dir, 'tankLoads.csv'), `t,${head.join(',')}\n${n.map((t) => [t, 0, 0, -8000 - 4000 * Math.exp(-(((t - 9) / 0.12) ** 2)), ...head.slice(3).map(() => 0)].join(',')).join('\n')}\n`)
+    await fsp.writeFile(path.join(dir, 'tankHistory.csv'), `t,cx,cy,cz\n${n.map((t) => `${t},1,1,1`).join('\n')}\n`)
+    const of = async (binDir: string | null) => (await tankResults('cases/hits.jsonc', ctx(binDir))).data as TankResultsReply
+    const plain = await of(path.join(ws.root, 'nothing'))
+    expect([plain.ownPeriod, plain.results[0].loads!.balance!.window, plain.results[0].loads!.force.impact]).toEqual(['plain', tankOwnPeriods(f).longest, null])
+    if (!EXE) return
+    const has = await of(path.dirname(EXE))
+    const { longest, ways } = await printed(f)
+    expect([0.1 * tankPeriods(f).across! < 0.2, 0.1 * Math.min(ways!.along!, ways!.across!) > 0.2]).toEqual([true, true])
+    expect([has.ownPeriod, has.results[0].loads!.balance!.window, has.results[0].loads!.force.impact]).toEqual(['counted', longest, 'short'])
+    expect(JSON.stringify((await runTool('tank_results', { path: 'cases/hits.jsonc' }, ctx(path.dirname(EXE)))).data)).toMatch(/own period with the plates/)
+  })
+  it('GUI-20 C589: a program built anew in the same place is asked again', async () => {
+    if (!EXE) return
+    const f = { ...box, baffles: [plate('along')] }
+    const copy = path.join(ws.root, path.basename(EXE))
+    await fsp.copyFile(EXE, copy)
+    const first = await tankOwn(f, copy)
+    expect(first).not.toBeNull()
+    expect(await tankOwn(f, copy)).toBe(first)
+    await fsp.writeFile(copy, 'no program any more')
+    expect(await tankOwn(f, copy)).toBeNull()
+    await fsp.copyFile(EXE, copy)
+    expect(await tankOwn(f, copy)).toEqual(first)
   })
 })

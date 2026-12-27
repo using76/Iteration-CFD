@@ -1066,14 +1066,9 @@ impl<'m> Mixing<'m> {
         Ok(())
     }
 
-    /// Whether every solved field holds finite values.
-    pub fn finite(&self, gpu: &Gpu) -> Result<bool> {
-        for y in self.ys() {
-            if !gpu.download(&y.f)?.iter().all(|v| v.is_finite()) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+    /// What a step must leave finite: every solved field.
+    pub fn must_be_finite(&self) -> Vec<&DevBuf<Scalar>> {
+        self.ys().into_iter().map(|y| &y.f).collect()
     }
 
     /// `T`, `rho` and every field of [`Self::field_names`], downloaded at

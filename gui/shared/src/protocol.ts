@@ -1027,6 +1027,8 @@ export const REST = {
   monitorResults: '/api/monitor/results',
   /** GET ?path=&kind=probes|forces: that table as the program wrote it. */
   monitorCsv: '/api/monitor/csv',
+  /** GET ?path=: cartesianMG for a case that could have it and has not, or null; POST {path, hash}: write it into the case. */
+  casePressure: '/api/case/pressure',
   fsTree: '/api/fs/tree',
   fsFile: '/api/fs/file',
   fsSearch: '/api/fs/search',

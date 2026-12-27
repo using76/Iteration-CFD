@@ -94,8 +94,8 @@ export interface BinarySpec {
   defaultField?: string
   /** The pressure equation it takes GAMG on, in a case's `solvers` (absent: it refuses GAMG or cannot be asked for it). */
   gamg?: 'p' | 'p_rgh'
-  /** The pressure equation it takes `preconditioner cartesianMG` on, with PCG, on a full box of cells (SPEC-LIT 20.18). */
-  cartesianMG?: 'p_rgh'
+  /** The pressure equation it takes `preconditioner cartesianMG` on, on a full box of cells (SPEC-LIT 20.18): `p_rgh` with PCG, `p` with PCG or PBiCGStab. */
+  cartesianMG?: 'p' | 'p_rgh'
   /** The Cargo package folder, from the repository root, when it is not rust/. Its target/release is searched for the program. */
   root?: string
   /** The program's file name when it is not `name` (a second entry of one program). */
@@ -353,6 +353,7 @@ export const BINARIES: BinarySpec[] = [
     accepts: ['foamDir'],
     builds: COUPLED_MODELS,
     gamg: 'p',
+    cartesianMG: 'p',
     residualStyle: 'buoyant',
     writes: { formats: ['foam', 'vtu', 'nvdb', 'vdb', 'usda'], restart: true, csv: false },
     longRunning: true,
@@ -508,6 +509,7 @@ export const BINARIES: BinarySpec[] = [
     accepts: ['jsonc', 'foamDir'],
     builds: COUPLED_MODELS,
     gamg: 'p',
+    cartesianMG: 'p',
     residualStyle: 'lowmach',
     writes: { formats: ['foam', 'vtu', 'nvdb', 'vdb', 'usda'], restart: true, csv: false },
     longRunning: true,

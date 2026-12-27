@@ -85,12 +85,111 @@ describe('case_validate', () => {
       if (!fits) expect([name, (await validateCaseText(made(solver({ preconditioner: 'cartesianMG' }), tank(form)), 'cases/x.jsonc', ws.root)).warnings.some((w) => /full box of cells/.test(w.message))]).toEqual([name, true])
     }
   }, 120_000)
+})
 
-  it('a case of another program is told that the word is ofgpu-vof\'s', async () => {
-    const text = await fsp.readFile(path.join(REPO_ROOT, 'cases', 'plume.jsonc'), 'utf8')
-    const { errors } = await validateCaseText(text.replace(/"preconditioner":\s*"[^"]*"/, '"preconditioner": "cartesianMG"'), 'cases/x.jsonc', ws.root)
-    expect(errors.map((e) => e.message)).toEqual([expect.stringMatching(/p_rgh of ofgpu-vof only/)])
+/** GUI-20: the same of the programs whose pressure is `p`; a build before SPD-03 refuses the word there. */
+describe('case_validate of ofgpu-lowmach and ofgpu-buoyant, against the programs', () => {
+  const exeOf = (name: string) => findBinary({ binDir: process.env.OFGPU_BIN_DIR ?? null, workspaceRoot: REPO_ROOT }, name, 'double')
+  const [LOWMACH, BUOYANT, MESHER] = ['ofgpu-lowmach', 'ofgpu-buoyant', 'ofgpu-generate-mesh'].map(exeOf)
+  /** Null where the program takes it; its lines on the levels are handed over too. */
+  const start = (exe: string, at: string, args = ['-iters', '1']) => {
+    const p = spawnSync(exe, [at, ...args], { encoding: 'utf8' })
+    return { said: p.status === 0 ? null : p.stderr.replace(/\s+/g, ' '), lines: `${p.stdout}${p.stderr}`.split('\n').filter((l) => /cartesianMG as the preconditioner/.test(l)).map((l) => l.trim().split(',')[0]) }
+  }
+  /** What a build before SPD-03 says of the word on p. */
+  const OLD = /p_rgh of ofgpu-vof only/
+  const MG = { solver: 'PCG', preconditioner: 'cartesianMG' }
+  const set = (match: string, over: T) => (d: Doc) => void Object.assign(d.numerics.solvers.find((r) => r.match === match)!, over)
+  const noP1 = (d: Doc) => void delete d.radiation
+  const first = (match: string, over: T = MG) => (d: Doc) => void d.numerics.solvers.unshift({ match, tolerance: 1e-8, relTol: 0.01, maxIter: 200, ...over })
+  const both = (...fs: Array<(d: Doc) => void>) => (d: Doc) => fs.forEach((f) => f(d))
+  const of = (template: string, f: (d: Doc) => void, cells: number[]) => fsp.readFile(path.join(REPO_ROOT, 'cases', template), 'utf8').then((t) => {
+    const d = parseJsonc(t).json as Doc
+    Object.assign(d.mesh, { cells })
+    f(d)
+    return JSON.stringify(d)
   })
+  /** name, the change, where it is refused (null: taken), the fields that are solved with it. */
+  const RAD: Array<[string, (d: Doc) => void, string | null, string[]]> = [
+    ['as it is', () => undefined, null, []],
+    ['a box', set('p', MG), null, ['p: PCG']],
+    ['PBiCGStab', set('p', { ...MG, solver: 'PBiCGStab' }), null, ['p: PBiCGStab']],
+    ['GAMG as the solver', set('p', { ...MG, solver: 'GAMG' }), '/numerics/solvers/0/solver', []],
+    ['the velocity', set('U', MG), '/numerics/solvers/1/preconditioner', []],
+    ['G with P1', set('G', MG), null, ['G: PCG']],
+    ['G with P1 and GAMG', first('G', { ...MG, solver: 'GAMG' }), '/numerics/solvers/0/solver', []],
+    ['G without P1', both(set('G', MG), noP1), null, []],
+    ['G and GAMG without P1', both(set('G', { ...MG, solver: 'GAMG' }), noP1), null, []],
+    ['one entry for the two', first('(p|G)'), null, ['G: PCG', 'p: PCG']],
+    ['p and nothing that is read', first('p.*'), null, ['p: PCG']],
+    ['all fields', first('.*'), '/numerics/solvers/0/preconditioner', []],
+    ['one that the model does not read', first('omega'), null, []],
+    ['the same with the model that does', both(first('omega'), (d) => void ((d.turbulence as T).model = 'kOmegaSST')), '/numerics/solvers/0/preconditioner', []],
+    ['k', first('k'), '/numerics/solvers/0/preconditioner', []],
+  ]
+  it('ofgpu-lowmach, of a .jsonc: p and G, the solver, the other fields', async () => {
+    const file = path.join(ws.root, 'cases', 'run.jsonc')
+    await fsp.writeFile(file, await of('plumeMcCaffreyRad.jsonc', set('p', MG), [12, 12, 10]))
+    const knowsP = LOWMACH !== null && !OLD.test(start(LOWMACH, file).said ?? '')
+    for (const [name, f, at, lines] of RAD) {
+      const text = await of('plumeMcCaffreyRad.jsonc', f, [12, 12, 10])
+      const { errors } = await validateCaseText(text, 'cases/x.jsonc', ws.root)
+      expect([name, errors.map((e) => e.pointer)]).toEqual([name, at ? [at] : []])
+      if (!knowsP) continue
+      await fsp.writeFile(file, text)
+      const r = start(LOWMACH!, file)
+      expect([name, r.said !== null, r.lines.sort()]).toEqual([name, at !== null, lines.map((l) => l.replace(': ', ': cartesianMG as the preconditioner of '))])
+      if (at) expect([name, r.said]).toEqual([name, expect.stringContaining(errors[0].message)])
+    }
+  }, 240_000)
+
+  it('ofgpu-lowmach, of a cyclic pair and of a mesh that is graded', async () => {
+    for (const [name, template, cells, f, at] of [['cyclic', 'channelPeriodicWF.jsonc', [8, 6, 4], () => undefined, '/numerics/solvers/0/preconditioner'], ['graded', 'plumeMcCaffrey.jsonc', [12, 12, 10], (d: Doc) => void (d.mesh.grading = { z: { expansion: 4 } }), null]] as Array<[string, string, number[], (d: Doc) => void, string | null]>) {
+      const text = await of(template, both(set('p', MG), f), cells)
+      const { errors } = await validateCaseText(text, 'cases/x.jsonc', ws.root)
+      expect([name, errors.map((e) => e.pointer)]).toEqual([name, at ? [at] : []])
+      if (!LOWMACH) continue
+      const file = path.join(ws.root, 'cases', 'run.jsonc')
+      await fsp.writeFile(file, text)
+      const { said } = start(LOWMACH, file)
+      if (OLD.test(said ?? '')) continue
+      expect([name, said]).toEqual([name, at ? expect.stringContaining(errors[0].message) : null])
+    }
+  }, 60_000)
+
+  it('ofgpu-buoyant, of a folder: the words of its system/fvSolution', async () => {
+    if (!MESHER) return
+    const make = (dir: string, ...more: string[]) => expect(spawnSync(MESHER, ['plume', path.join(ws.root, 'cases', dir), '16', '8', '10', ...more]).status).toBe(0)
+    make('duct')
+    make('ring', '-cyclic', 'y')
+    const file = (dir: string) => path.join(ws.root, 'cases', dir, 'system', 'fvSolution')
+    const base = (await fsp.readFile(file('duct'), 'utf8')).replace(/\r\n/g, '\n')
+    const word = (t: string, key: string, solver: string, precon = 'cartesianMG') => t.replace(new RegExp(`(\\n    ${key}\\s*\\{[^}]*?solver\\s+)\\w+(;\\s*preconditioner\\s+)[^;]+;`), `$1${solver}$2${precon};`)
+    const add = (key: string, solver = 'PCG') => base.replace(/solvers\s*\{/, `solvers\n{\n    ${key} { solver ${solver}; preconditioner cartesianMG; tolerance 1e-8; relTol 0.01; maxIter 200; } // mine\n`)
+    const rows: Array<[string, string, string, string | null, string[]]> = [
+      ['as it is', 'duct', base, null, []],
+      ['a box', 'duct', word(base, 'p', 'PCG'), null, ['p: PCG']],
+      ['PBiCGStab', 'duct', word(base, 'p', 'PBiCGStab'), null, ['p: PBiCGStab']],
+      ['a word inside', 'duct', word(base, 'p', 'PCG', '{ preconditioner cartesianMG; }').replace('; };', '; }'), null, ['p: PCG']],
+      ['GAMG', 'duct', word(base, 'p', 'GAMG'), '/system/fvSolution/solvers/p/solver', []],
+      ['the velocity', 'duct', word(base, 'U', 'PCG'), '/system/fvSolution/solvers/U/preconditioner', []],
+      ['a model that is not there', 'duct', word(base, 'omega', 'PCG'), null, []],
+      ['G', 'duct', add('G'), null, []],
+      ['a pattern after every plain key', 'duct', add('".*"'), null, []],
+      ['a pattern that governs p', 'duct', add('"(p|p_rgh)"').replace('\n    p\n', '\n    pUnread\n'), null, ['p: PCG']],
+      ['a cyclic pair', 'ring', word(base, 'p', 'PCG'), '/system/fvSolution/solvers/p/preconditioner', []],
+    ]
+    for (const [name, dir, text, at, lines] of rows) {
+      await fsp.writeFile(file(dir), text)
+      const { errors } = (await runTool('case_validate', { path: `cases/${dir}` }, ctx)).data as { errors: Array<{ pointer: string; message: string }> }
+      expect([name, errors.map((e) => e.pointer)]).toEqual([name, at ? [at] : []])
+      if (!BUOYANT) continue
+      const r = start(BUOYANT, path.join(ws.root, 'cases', dir))
+      if (OLD.test(r.said ?? '')) continue
+      expect([name, r.said !== null, r.lines]).toEqual([name, at !== null, lines.map((l) => l.replace(': ', ': cartesianMG as the preconditioner of '))])
+      if (at) expect([name, r.said]).toEqual([name, expect.stringContaining(errors[0].message)])
+    }
+  }, 240_000)
 })
 
 describe('the tank tools', () => {

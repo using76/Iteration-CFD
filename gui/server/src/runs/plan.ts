@@ -4,9 +4,10 @@
 // (rust/src/bin/*.rs), and what else a step's time goes by. The time told before a run is made of this and of earlier runs.
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { getBinary, isJsonCase, type StartRunRequest } from '@cfd/shared'
+import { getBinary, governing, isJsonCase, jsoncSolves, type SolveEntry, type StartRunRequest } from '@cfd/shared'
 import { readCaseJsonc } from '../formats/casejsonc.js'
 import { readOwnerHeaderNote } from '../formats/polymesh.js'
+import { dictEntries } from '../formats/solveEntries.js'
 import { findCasePolyMesh, polymeshPathOf } from '../tools/polymeshCase.js'
 
 export interface RunPlan {
@@ -33,7 +34,13 @@ const PHYSICS = ['species', 'chemistry', 'combustion', 'parcels', 'dust', 'motio
 /** Options that change how long a run is or what it writes, not how fast a step goes. */
 const NO_COST = /^-(iters|endTime|deltaT|check|reportEvery|write\w*|noWrite|output|restart\w*|permissive|csv|json|quiet|histor\w+|snapshot\w*|vdb|nvdb|usda|probe|monitor|mean)$/
 
-interface Read { cells: number | null; endTime: number | null; deltaT: number | null; steady: boolean; physics: string[]; json: Json | null }
+interface Read { precon: string | null; cells: number | null; endTime: number | null; deltaT: number | null; steady: boolean; physics: string[]; json: Json | null }
+
+/** What the pressure is solved with; DIC is not told, as the speeds kept before it was looked at do not. */
+function preconOf(entries: readonly SolveEntry[]): string | null {
+  const p = entries[governing(entries, 'p')]?.preconditioner ?? null
+  return p === 'DIC' ? null : p
+}
 
 async function readJson(abs: string, rel: string, root: string): Promise<Read> {
   const json = obj((await readCaseJsonc(abs, rel)).json)
@@ -43,7 +50,7 @@ async function readJson(abs: string, rel: string, root: string): Promise<Read> {
   const cells = dir ? ((await readOwnerHeaderNote(dir)).nCells ?? null) : Array.isArray(mesh.cells) ? above(mesh.cells.reduce((n: number, v) => n * Number(v), 1)) : null
   const ddt = obj(json.numerics).ddt
   return {
-    cells, endTime: above(run.endTime), deltaT: above(run.deltaT), steady: ddt === 'steadyState' || ddt === 'localEuler', json,
+    precon: preconOf(jsoncSolves(json, null).entries), cells, endTime: above(run.endTime), deltaT: above(run.deltaT), steady: ddt === 'steadyState' || ddt === 'localEuler', json,
     physics: [String(turb.model ?? 'laminar'), ...(['correctors', 'outerCorrectors'].flatMap((k) => (alg[k] ? [`${k} ${String(alg[k])}`] : []))), ...PHYSICS.filter((k) => json[k] !== undefined && json[k] !== null).map((k) => (Array.isArray(json[k]) ? `${k} ${(json[k] as unknown[]).length}` : k)), ...(rad.model ? [`radiation ${[rad.model, rad.quadrature, rad.solver, rad.directionsPerStep, rad.every].filter(Boolean).join(' ')}`] : [])],
   }
 }
@@ -55,7 +62,7 @@ async function readFolder(abs: string): Promise<Read> {
   const ddt = /ddtSchemes\s*\{[^}]*?default\s+(\w+)/.exec(schemes)?.[1]
   const model = word(rad, 'radiationModel')
   return {
-    cells: (await readOwnerHeaderNote(path.join(abs, 'constant', 'polyMesh')).catch(() => ({}) as Record<string, number>)).nCells ?? null,
+    precon: preconOf(dictEntries(solution).entries), cells: (await readOwnerHeaderNote(path.join(abs, 'constant', 'polyMesh')).catch(() => ({}) as Record<string, number>)).nCells ?? null,
     endTime: above(word(control, 'endTime')), deltaT: above(word(control, 'deltaT')), steady: ddt === undefined || ddt === 'steadyState' || ddt === 'localEuler', json: null,
     physics: [word(turb, 'model') ?? 'laminar', ...['nCorrectors', 'nOuterCorrectors'].flatMap((k) => (word(solution, k) ? [`${k} ${word(solution, k)}`] : [])), ...(model && model !== 'none' ? [`radiation ${[model, word(rad, 'quadrature'), word(rad, 'solver')].filter(Boolean).join(' ')}`] : [])],
   }
@@ -88,6 +95,6 @@ export async function runPlan(root: string, q: { binary: string; casePath: strin
   const options = args.filter((a) => !NO_COST.test(a.flag)).map((a) => (isPath(a.flag) ? a.flag : `${a.flag} ${String(a.value)}`)).sort()
   return {
     cells: c.cells, steps, each, steady, atMost: steady && COUNTING.has(binary),
-    kind: [q.precision ?? 'double', steady ? 'steady' : 'transient', ...c.physics, ...options].join(' '),
+    kind: [q.precision ?? 'double', steady ? 'steady' : 'transient', ...c.physics, ...(c.precon && getBinary(binary)?.cartesianMG === 'p' ? [`p ${c.precon}`] : []), ...options].join(' '),
   }
 }

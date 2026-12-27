@@ -16,6 +16,9 @@
 //!   is missed on the finer mesh; those rows are printed and do not fail;
 //! * P3 - `ofgpu-vof` on four cases gives with it the answer it gives with
 //!   DIC;
+//! * P7 - PCG and PBiCGStab with it give DIC's answer about the mean, open and
+//!   closed, and stand still at the floor of a closed box asked for less;
+//! * P8 - `ofgpu-lowmach` with it on `p` gives the answer it gives with DIC;
 //! * P5, P6 - the box is found whatever the cells' numbers are, and everything
 //!   else is refused by name.
 //!
@@ -407,9 +410,7 @@ fn p2_the_iterations_on_the_large_meshes() {
 
 fn case(name: &str) -> Value {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../cases").join(format!("{name}.jsonc"));
-    let text = std::fs::read_to_string(p).expect("a shipped case");
-    let bare: Vec<&str> = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
-    let mut v: Value = serde_json::from_str(&bare.join("\n")).expect("JSON");
+    let mut v: Value = ofgpu::io::case_json::parse_jsonc_file(&p).expect("a shipped case");
     v.as_object_mut().expect("an object").remove("$schema");
     v
 }
@@ -442,9 +443,13 @@ fn set_pressure(v: &mut Value, preconditioner: &str, tolerance: Option<f64>) {
 }
 
 fn run(dir: &Path, name: &str, v: &Value, flags: &[&str]) -> (bool, String) {
+    run_with(env!("CARGO_BIN_EXE_ofgpu-vof"), dir, name, v, flags)
+}
+
+fn run_with(program: &str, dir: &Path, name: &str, v: &Value, flags: &[&str]) -> (bool, String) {
     let p = dir.join(format!("{name}.jsonc"));
     std::fs::write(&p, serde_json::to_string(v).expect("JSON")).expect("write");
-    let out = Command::new(env!("CARGO_BIN_EXE_ofgpu-vof")).arg(&p).args(flags).output().expect("ofgpu-vof");
+    let out = Command::new(program).arg(&p).args(flags).output().expect("the program");
     let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     (out.status.success(), text)
 }
@@ -609,6 +614,156 @@ fn p3_the_long_runs() {
     rows.finish();
 }
 
+// ------------------------------------------ the other methods, and closed boxes
+
+/// With the mean off, for a closed box's answers are free by a constant.
+fn about_mean(x: &[Scalar]) -> Vec<f64> {
+    let mean = x.iter().map(|v| f64::from(*v)).sum::<f64>() / x.len() as f64;
+    x.iter().map(|v| f64::from(*v) - mean).collect()
+}
+
+fn range(x: &[f64]) -> f64 {
+    x.iter().fold(f64::NEG_INFINITY, |m, v| m.max(*v)) - x.iter().fold(f64::INFINITY, |m, v| m.min(*v))
+}
+
+fn furthest(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, |m, d| if d <= m { m } else { d })
+}
+
+#[test]
+fn p7_both_methods_give_the_answer_of_dic_open_and_closed() {
+    let Ok(gpu) = Gpu::new(0) else { return };
+    let k = SolverKernels::new(&gpu).expect("kernels");
+    let mut rows = Rows::default();
+    let hm = shuffled(&mesh([20, 16, 12], [1.0, 0.8, 0.5], 4.0));
+    let m = GpuMesh::upload(&gpu, &hm).expect("mesh");
+    let mut seed = 5;
+    let b: Vec<f64> = hm.v.iter().map(|v| (scatter(&mut seed) - 0.5) * f64::from(*v)).collect();
+    let mean = b.iter().sum::<f64>() / b.len() as f64;
+    for open in [true, false] {
+        let mut a = pressure_matrix(&hm, &|x| f64::from(x[1] < 0.4), 100.0, open);
+        a.source = b.iter().map(|v| (v - mean) as Scalar).collect();
+        let dev = a.upload(&gpu).expect("matrix");
+        // Below what a closed box of f32 can reach, and in the last row below
+        // what f64 can: nothing may run away.
+        let solve = |solver, precon, tolerance: f64, most: Label| {
+            let mut w = SolverWorkspace::for_mesh(&gpu, &m).expect("workspace");
+            if precon == Preconditioner::CartesianMg {
+                w.set_cartesian_mg(CartesianMg::new(&gpu, &hm).expect("levels")).expect("size");
+            }
+            let ctrl = SolverControls {
+                solver, precon, tolerance: tolerance as Scalar, rel_tol: 0.0, max_iter: most, ..SolverControls::default()
+            };
+            let mut x = gpu.zeros::<Scalar>(hm.n_cells).expect("x");
+            let p = solver::solve(&gpu, &k, &mut x, &dev, &m, &mut w, &ctrl).expect("solve");
+            let x = gpu.download(&x).expect("x");
+            println!(
+                "[141.13] P7 open {open} {solver:?} {precon:?} to {tolerance:e}: {} iterations, residual {:.2e}, largest {:.3e}",
+                p.n_iterations, p.final_residual, x.iter().fold(0.0 as Scalar, |m, v| if v.abs() <= m { m } else { v.abs() })
+            );
+            (p, x)
+        };
+        let to = if SINGLE { 1e-6 } else { 1e-12 };
+        let (_, want) = solve(LinearSolverKind::PCG, Preconditioner::Dic, to, 2000);
+        let (want, r) = (about_mean(&want), range(&about_mean(&want)));
+        for solver in [LinearSolverKind::PCG, LinearSolverKind::PBiCGStab] {
+            let name = format!("P7 open {open} {solver:?}");
+            let (p, x) = solve(solver, Preconditioner::CartesianMg, to, 200);
+            assert!(p.converged, "{name} did not converge");
+            rows.at_most(&format!("{name}, iterations"), p.n_iterations as f64, if solver == LinearSolverKind::PCG { 40.0 } else { 25.0 });
+            rows.at_most(&format!("{name}, to DIC of the range"), furthest(&about_mean(&x), &want) / r, if SINGLE { 1e-4 } else { 1e-10 });
+            let (p, x) = solve(solver, Preconditioner::CartesianMg, 1e-30, 300);
+            assert!(p.final_residual.is_finite(), "{name}: {p:?}");
+            // The floor of 141.13 is said to be none of the case's.
+            assert!(SINGLE || solver != LinearSolverKind::PCG || !p.converged, "{name}: {p:?}");
+            rows.at_most(&format!("{name}, asked for 1e-30, residual"), f64::from(p.final_residual), if SINGLE { 1e-5 } else { 1e-13 });
+            rows.at_most(&format!("{name}, asked for 1e-30, to DIC of the range"), furthest(&about_mean(&x), &want) / r, if SINGLE { 1e-4 } else { 1e-10 });
+            let mean = x.iter().map(|v| f64::from(*v)).sum::<f64>().abs() / x.len() as f64;
+            rows.at_most(&format!("{name}, asked for 1e-30, its level of the range"), mean / r, 1.0);
+        }
+    }
+    rows.finish();
+}
+
+/// The puff of `cases/nh3PuffBox.jsonc` on a quarter of its cells.
+#[test]
+fn p8_lowmach_gives_the_answer_of_dic() {
+    if Gpu::new(0).is_err() {
+        return;
+    }
+    let mut rows = Rows::default();
+    let s = Scratch::new("lowmach");
+    let to = if SINGLE { 1e-6 } else { 1e-12 };
+    let go = |name: &str, solver: &str, precon: &str, edit: &dyn Fn(&mut Value)| {
+        let mut v = case("nh3PuffBox");
+        v["mesh"]["cells"] = json!([20, 10, 10]);
+        for r in v["numerics"]["solvers"].as_array_mut().expect("rules") {
+            r["tolerance"] = json!(to);
+        }
+        let p = &mut v["numerics"]["solvers"][0];
+        assert_eq!(p["match"], "p");
+        p["solver"] = json!(solver);
+        p["preconditioner"] = json!(precon);
+        edit(&mut v);
+        let flags = ["-endTime", "0.05", "-deltaT", "0.01", "-restartWrite", "5"];
+        run_with(env!("CARGO_BIN_EXE_ofgpu-lowmach"), &s.0, name, &v, &flags)
+    };
+    let end = |name: &str| {
+        let p = s.0.join(format!("{name}_jsonc")).join("restart.mcr");
+        let bytes = std::fs::read(&p).expect("a checkpoint");
+        let hash = u64::from_le_bytes(bytes[16..24].try_into().expect("8 bytes"));
+        read_restart(&p, hash).expect("checkpoint").fields
+    };
+    let (ok, text) = go("dic", "PCG", "DIC", &|_| {});
+    assert!(ok && !text.contains("cartesianMG"), "{text}");
+    let want = end("dic");
+    for (name, solver) in [("cg", "PCG"), ("bicg", "PBiCGStab")] {
+        let (ok, text) = go(name, solver, "cartesianMG", &|_| {});
+        assert!(ok && text.contains(&format!("p: cartesianMG as the preconditioner of {solver}, a box of 20 x 10 x 10 cells")), "{text}");
+        for (f, w) in end(name).iter().zip(&want) {
+            assert_eq!(f.name, w.name);
+            if ["U", "p", "T", "NH3"].contains(&f.name.as_str()) {
+                // The puff is isothermal: T has no range but its own rounding.
+                let scale = if f.name == "T" { 293.15 } else { range(&w.internal) };
+                let off = furthest(&f.internal, &w.internal) / scale;
+                rows.at_most(&format!("P8 {solver} {}, of its range", f.name), off, if SINGLE { 1e-3 } else { 1e-7 });
+            }
+        }
+    }
+    // SPEC-LIT 13.4: what it cannot serve is refused by name.
+    for (name, solver, words, edit) in [
+        ("gamg", "GAMG", ["solvers/p", "PBiCGStab"], (&|_: &mut Value| {}) as &dyn Fn(&mut Value)),
+        ("on_u", "PCG", ["preconditioner", "p_rgh"], &|v| v["numerics"]["solvers"][1]["preconditioner"] = json!("cartesianMG")),
+    ] {
+        let (ok, text) = go(name, solver, "cartesianMG", edit);
+        assert!(!ok && text.contains("cartesianMG") && words.iter().all(|w| text.contains(w)), "{name}: {text}");
+    }
+    rows.finish();
+}
+
+/// A matrix that is not symmetric is refused by name, whichever method runs.
+#[test]
+fn p9_an_asymmetric_matrix_is_refused_by_name() {
+    let Ok(gpu) = Gpu::new(0) else { return };
+    let k = SolverKernels::new(&gpu).expect("kernels");
+    let hm = mesh([6, 5, 4], [1.0; 3], 1.0);
+    let m = GpuMesh::upload(&gpu, &hm).expect("mesh");
+    let mut a = pressure_matrix(&hm, &|_| 0.0, 1.0, true);
+    a.source.fill(1.0);
+    a.lower[7] *= 1.01;
+    let dev = a.upload(&gpu).expect("matrix");
+    for (solver, word) in [(LinearSolverKind::PCG, "PCG"), (LinearSolverKind::PBiCGStab, "cartesianMG"), (LinearSolverKind::Gamg, "unread")] {
+        for fixed_iters in [false, true] {
+            let mut w = SolverWorkspace::for_mesh(&gpu, &m).expect("workspace");
+            w.set_cartesian_mg(CartesianMg::new(&gpu, &hm).expect("levels")).expect("size");
+            let ctrl = SolverControls { solver, precon: Preconditioner::CartesianMg, fixed_iters, max_iter: 5, ..SolverControls::default() };
+            let mut x = gpu.zeros::<Scalar>(hm.n_cells).expect("x");
+            let e = solver::solve(&gpu, &k, &mut x, &dev, &m, &mut w, &ctrl).expect_err("refused").to_string();
+            assert!(e.contains(word), "{e}");
+        }
+    }
+}
+
 // ---------------------------------------------------- the box, the refusals
 
 #[test]
@@ -685,7 +840,7 @@ fn p6_every_other_mesh_and_use_is_refused_by_name() {
         }
     }
     // Another driver reads the same entry under another name.
-    let e = Preconditioner::from_name_for("cartesianMG", "p").expect_err("p").to_string();
-    assert!(e.contains("ofgpu-vof") && e.contains("available: none, diagonal, DIC, DILU, GAMG"), "{e}");
+    let e = Preconditioner::from_name_for("cartesianMG", "U").expect_err("U").to_string();
+    assert!(e.contains("p_rgh") && e.contains("available: none, diagonal, DIC, DILU, GAMG"), "{e}");
     assert_eq!(Preconditioner::from_name_for("cartesianMG", "p_rgh").expect("p_rgh"), Preconditioner::CartesianMg);
 }

@@ -238,6 +238,10 @@ pub fn wall_distance_from_faces(
     // `magSf` and no scratch face field is needed.
     let mut a = GpuLduMatrix::new(gpu, m)?;
     let mut ws = SolverWorkspace::for_mesh(gpu, m)?;
+    // The pressure's entry serves here too, with levels of its own.
+    if ctrl.precon == solver::Preconditioner::CartesianMg {
+        ws.set_cartesian_mg(crate::cartesian_mg::CartesianMg::for_field(gpu, hm, "p")?)?;
+    }
     let lduk = LduKernels::new(gpu)?;
     let solk = SolverKernels::new(gpu)?;
 

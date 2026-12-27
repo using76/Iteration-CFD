@@ -15,6 +15,7 @@ import { Num, Pick, Row } from '../tank/fields'
 import { actions } from '../ws/actions'
 import { MonitorResults } from './MonitorResults'
 import { MonitorSetup } from './MonitorSetup'
+import { PressureCard } from './PressureCard'
 import '../tank/tank.css'
 import './monitor.css'
 
@@ -62,6 +63,15 @@ export function MonitorTab({ path, active }: { path: string; active: boolean }) 
       setError(message(err))
     }
   }, [path])
+  // The solve of the pressure changed in the file: what is typed here and not saved stays.
+  const [changes, setChanges] = useState(0)
+  const pressureChanged = () => {
+    setChanges((n) => n + 1)
+    void api.monitor(path).then((r) => {
+      setReply(r)
+      if (!dirtyRef.current) setSpec(r.spec)
+    }, () => undefined)
+  }
   // A slower answer for the figures' older start must not overwrite the newer.
   const asked = useRef(0)
   const loadResults = useCallback(async () => {
@@ -108,7 +118,7 @@ export function MonitorTab({ path, active }: { path: string; active: boolean }) 
     if (ask === null || going.length) setExpected(null)
     else void api.runExpected(JSON.parse(ask) as Parameters<typeof api.runExpected>[0]).then((r) => !old && setExpected(r.expected), () => !old && setExpected(null))
     return () => void (old = true)
-  }, [ask, reply?.hash, going.length, key])
+  }, [ask, reply?.hash, going.length, key, changes])
 
   const save = async (): Promise<MonitorCaseReply | null> => {
     if (!reply || !spec) return null
@@ -179,6 +189,7 @@ export function MonitorTab({ path, active }: { path: string; active: boolean }) 
                 {iterates ? <Row label={t('monitor.iterations')} hint={t('monitor.iterationsHint')}><Num id="monitor-iterations" empty value={iterations} step="1" unit="" onChange={(v) => (v === null || (Number.isInteger(v) && v > 0)) && setIterations(v)} /></Row> : null}
                 {iterates ? <p className="tank-hint">{t('monitor.iterates')}</p> : null}
                 <RunExpectedLine expected={expected} />
+                <PressureCard path={path} program={program!.name} unfit={runs[0]?.argv.some((a) => a === '-graph' || a === '-rigidBody') === true} disabled={busy || going.length > 0} onChanged={pressureChanged} />
                 {needsTime ? <p className="tank-bad" data-testid="monitor-needs-time">{t('monitor.needsTime')}</p> : null}
                 <div className="tank-actions">
                   <button className="btn" disabled={busy || !dirty || faults.length > 0} data-testid="monitor-save" onClick={() => void save()}><Icon name="check" size={13} /> {t('tank.save')}</button>

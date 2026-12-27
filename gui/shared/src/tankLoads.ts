@@ -4,8 +4,9 @@
 // refusals are those of `read_loads` (ultrafast-mode/src/case.rs), and the distance of a point from the walls is that of
 // `point` (ultrafast-mode/src/loads.rs). What a run gives is in tankLoads.csv and tankPressures.csv; the words that go
 // with a peak are those of ultrafast-mode/THEORY.md 18.3.
-import { caseSides, TANK_MOVE_DRIVES, TANK_MOVES, tankCellSize, tankExtent, tankHalfAlong, tankPeriods, tidy, type TankForm } from './tank'
+import { caseSides, TANK_MOVE_DRIVES, TANK_MOVES, tankCellSize, tankExtent, tankHalfAlong, tidy, type TankForm } from './tank'
 import type { TankGasFault } from './tankGas'
+import { tankOwnPeriods, type TankOwn } from './tankOwn'
 import { isNum, isObj, kindWords, obj, UNKNOWN_KEY, type Json } from './tankJson'
 
 type Vec3 = [number, number, number]
@@ -336,8 +337,8 @@ export const TANK_HIT_SHARE = 0.1
 const LEVEL = 0.01
 
 /** How short a largest value must be to be a hit, s; null where neither the liquid's own period nor the shaking's is known. */
-export function tankHitTime(f: TankForm): number | null {
-  const own = tankPeriods(f)
+export function tankHitTime(f: TankForm, counted?: TankOwn | null): number | null {
+  const own = tankOwnPeriods(f, counted)
   const shaken = f.motion ? TANK_MOVES.flatMap((m) => f.motion!.moves[m].filter((h) => h.amplitude !== 0 && h.period > 0).map((h) => ({ T: h.period, way: TANK_MOVE_DRIVES[m] }))) : []
   const ways = new Set(shaken.map((h) => h.way).filter((w) => w !== null))
   // A motion that drives neither way, one from a file, or none: either way may sway.

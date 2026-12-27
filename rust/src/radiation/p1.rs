@@ -319,6 +319,13 @@ impl P1 {
         }
         gpu.write(&mut g.bc_kind, &kind)?;
 
+        let mut ws = SolverWorkspace::for_mesh(gpu, m)?;
+        solver::refuse_cartesian_mg_with_gamg(&ctrl, "G")?;
+        if ctrl.precon == solver::Preconditioner::CartesianMg {
+            let g = crate::cartesian_mg::CartesianMg::for_field(gpu, hm, "G")?;
+            println!("{}", g.line("G", ctrl.solver.name()));
+            ws.set_cartesian_mg(g)?;
+        }
         let kappa_h = vec![kappa as Scalar; hm.n_cells];
         Ok(Self {
             medium: *medium,
@@ -340,7 +347,7 @@ impl P1 {
             qr: gpu.zeros(hm.n_cells)?,
             g,
             a: GpuLduMatrix::new(gpu, m)?,
-            ws: SolverWorkspace::for_mesh(gpu, m)?,
+            ws,
             k: RadiationKernels::new(gpu)?,
             fvk: FvKernels::new(gpu)?,
             lduk: LduKernels::new(gpu)?,

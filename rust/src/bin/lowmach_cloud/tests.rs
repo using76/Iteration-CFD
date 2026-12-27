@@ -402,7 +402,7 @@ fn dust_b_refusals_name_the_setting() {
     );
     assert_ne!(edm, base, "the case must name its combustion");
     let path = write_case("b_edm", &edm);
-    let err = run_case(&path, &["-endTime", "2e-3", "-deltaT", "1e-4", "-sealed"])
+    let err = crate::strictly(|| run_case(&path, &["-endTime", "2e-3", "-deltaT", "1e-4", "-sealed"]))
         .map(drop)
         .expect_err("the EDM box must be refused")
         .to_string();

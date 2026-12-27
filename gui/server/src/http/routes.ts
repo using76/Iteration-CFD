@@ -20,6 +20,8 @@ import { geometryEdit, geometryImportStep } from '../tools/geomTool.js'
 import { geometryStlBoolean } from '../tools/geometryBoolean.js'
 import { readBoundaryTable, setPatchAt } from '../tools/guiBoundary.js'
 import { validateCaseBuffer } from '../tools/guiCase.js'
+import { judgeCase } from '../tools/case.js'
+import { pressPressure, readPressureOffer } from '../tools/pressure.js'
 import { MonitorSpecSchema, monitorCsv, monitorResults, readMonitorCase, saveMonitor } from '../tools/monitor.js'
 import { expectedRun } from '../tools/runExpected.js'
 import { fastProgram, readTank, saveTank, tankFluidReply, tankResults } from '../tools/tank.js'
@@ -123,6 +125,7 @@ function engineFailureStatus(code: string): number {
 
 const TankSaveSchema = z.object({ path: z.string(), form: TankFormSchema, baseHash: z.string().nullable(), create: z.boolean(), example: z.enum(TANK_EXAMPLE_IDS).nullish() })
 
+const PressureSchema = z.object({ path: z.string(), hash: z.string() })
 const MonitorSaveSchema = z.object({ path: z.string(), spec: MonitorSpecSchema, baseHash: z.string().nullable() })
 const TankStillSchema = z.object({ twin: z.enum(['still', 'mixing']).default('still'), path: z.string(), label: z.string().max(200).nullable(), sessionId: z.string().nullable() })
 const TankOwnSchema = z.object({ form: TankFormSchema })
@@ -299,6 +302,19 @@ export function registerApiRoutes(router: Router, deps: ApiDeps): Router {
   // A sea as the form has it now: the ship's files to choose from, and the program's own words on this ship in it.
   router.post('/api/tank/sea', async (rc) => {
     const r = await tankSea(await rc.json(TankSeaSchema), httpToolContext(deps, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  // The faster solve of the pressure, offered where the case is looked at (GUI-20).
+  router.get('/api/case/pressure', async ({ query }) => {
+    const p = query.get('path')
+    if (!p) throw new HttpError(400, 'path is required')
+    const r = await readPressureOffer(p, httpToolContext(deps, root), (rel) => judgeCase(rel, root))
+    if (!r.ok) throw toolHttpError(r)
+    return r.data
+  })
+  router.post('/api/case/pressure', async (rc) => {
+    const r = await pressPressure(await rc.json(PressureSchema), httpToolContext(deps, root), (rel) => judgeCase(rel, root))
     if (!r.ok) throw toolHttpError(r)
     return r.data
   })

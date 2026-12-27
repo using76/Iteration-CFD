@@ -512,3 +512,72 @@ extern "C" __global__ void cmgScatter
     const oflabel c = OFGPU_TID;
     if (c < nCells) y[cellOf[c]] = (ofscalar)z[c];
 }
+
+// --------------------------------------------------------------------------
+//  The cycle as the preconditioner of a method in the mesh's order (SPD-03)
+// --------------------------------------------------------------------------
+
+//- Where the matrix is singular, the mean off a residual, which no iteration
+//  can remove.
+extern "C" __global__ void cmgOffMean
+(
+    ofscalar* __restrict__ r,
+    const ofscalar* __restrict__ sum,
+    const float* exLast,
+    oflabel nCells
+)
+{
+    const oflabel c = OFGPU_TID;
+    if (c < nCells) r[c] -= mgShift(sum, (ofscalar)nCells, exLast);
+}
+
+//- The vector to be preconditioned into the box's order.
+extern "C" __global__ void cmgTake
+(
+    float* __restrict__ rf,
+    const ofscalar* __restrict__ x,
+    const oflabel* __restrict__ cellOf,
+    oflabel nCells
+)
+{
+    OFGPU_STOP_GATE
+    const oflabel c = OFGPU_TID;
+    if (c < nCells) rf[c] = (float)x[cellOf[c]];
+}
+
+//- The sum of z weighted by the diagonal, in parts.
+extern "C" __global__ void cmgWeigh
+(
+    ofacc* __restrict__ partials,
+    const float* __restrict__ z,
+    const ofscalar* __restrict__ weight,
+    const float* exLast,
+    oflabel nCells
+)
+{
+    OFGPU_STOP_GATE
+    if (exLast[0] != 0.f) return;
+    ofacc s = 0;
+    for (int id = OFGPU_TID; id < nCells; id += blockDim.x*gridDim.x) s += (ofacc)z[id]*(ofacc)weight[id];
+    s = mgBlockSum(s);
+    if (threadIdx.x == 0) partials[blockIdx.x] = s;
+}
+
+//- y = z in the mesh's order, and where the matrix is singular with the
+//  weighted mean off it, as cmgFinish takes it off the answer: each direction
+//  of the search is then without a constant, and so is their sum.
+extern "C" __global__ void cmgGive
+(
+    ofscalar* __restrict__ y,
+    const float* __restrict__ z,
+    const ofscalar* __restrict__ sum,
+    const ofscalar* __restrict__ weight,
+    const float* exLast,
+    const oflabel* __restrict__ cellOf,
+    oflabel nCells
+)
+{
+    OFGPU_STOP_GATE
+    const oflabel c = OFGPU_TID;
+    if (c < nCells) y[cellOf[c]] = (ofscalar)z[c] - mgShift(sum, weight[0], exLast);
+}

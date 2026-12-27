@@ -3855,7 +3855,7 @@
           "default": 1000
         },
         "preconditioner": {
-          "description": "`none`, `diagonal`, `DIC`, `DILU`; `GAMG` on the pressure (SPEC-LIT\n141.7); `cartesianMG` on `p_rgh` of `ofgpu-vof` with solver `PCG`, on a\nmesh that is a full box of cells (SPEC-LIT 20.18).",
+          "description": "`none`, `diagonal`, `DIC`, `DILU`; `GAMG` on the pressure (SPEC-LIT\n141.7); `cartesianMG` on `p_rgh` of `ofgpu-vof` with solver `PCG`, and on\n`p` and P1's `G` with solver `PCG` or `PBiCGStab`, on a mesh that is a\nfull box of cells (SPEC-LIT 20.18).",
           "type": "string"
         },
         "relTol": {

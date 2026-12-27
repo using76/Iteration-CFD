@@ -91,12 +91,12 @@ impl Preconditioner {
             // equation with the settings of SPEC-LIT 141.7.
             "GAMG" => Ok(Preconditioner::Gamg),
 
-            // SPEC-LIT 20.18: known, and `ofgpu-vof`'s pressure only.
+            // SPEC-LIT 20.18: known, and [`Self::from_name_for`] takes it.
             "cartesianMG" => unsupported_note(
                 "solvers/<var>/preconditioner",
                 s,
                 &["none", "diagonal", "DIC", "DILU", "GAMG (pressure equation only)"],
-                "cartesianMG preconditions PCG on p_rgh of ofgpu-vof only (SPEC-LIT 20.18)",
+                "cartesianMG preconditions the pressure (p, p_rgh) and P1's G only (SPEC-LIT 20.18)",
                 "diagonal (Jacobi)",
                 Preconditioner::Diagonal,
             ),
@@ -126,10 +126,10 @@ impl Preconditioner {
         }
     }
 
-    /// [`Self::from_name`] for the equation `var`: `p_rgh`, which `ofgpu-vof`
-    /// alone solves, also takes `cartesianMG` (SPEC-LIT 20.18).
+    /// [`Self::from_name`] for the equation `var`: the pressures and P1's
+    /// `G` also take `cartesianMG` (SPEC-LIT 20.18).
     pub fn from_name_for(s: &str, var: &str) -> Result<Preconditioner> {
-        if s == "cartesianMG" && var == "p_rgh" {
+        if s == "cartesianMG" && matches!(var, "p" | "p_rgh" | "G") {
             return Ok(Preconditioner::CartesianMg);
         }
         Self::from_name(s)

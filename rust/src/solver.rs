@@ -1558,8 +1558,8 @@ pub fn effective_preconditioner(
                     requested.name(),
                     &["none", "diagonal", "DIC", "DILU"],
                     "diagonal (Jacobi): this solver workspace has no Cartesian \
-                     levels attached; ofgpu-vof builds them for p_rgh alone \
-                     (SPEC-LIT 20.18)",
+                     levels attached; they are built for p_rgh, for the p of the \
+                     pressure backends and for P1's G (SPEC-LIT 20.18)",
                     Preconditioner::Diagonal,
                 )
             }
@@ -1599,14 +1599,13 @@ pub fn build_preconditioner(
         return Ok(());
     }
 
-    // Every other method comes here; PCG runs it in the box's order
-    // (`cartesian_mg::pcg`) before it would.
+    // PCG runs it in the box's order (`cartesian_mg::pcg`) and does not come
+    // here.
     if precon == Preconditioner::CartesianMg {
-        return Err(Error::Config(
-            "preconditioner cartesianMG goes with solver PCG alone (SPEC-LIT \
-             141.13); use solver PCG, or preconditioner GAMG, DIC or DILU"
-                .to_string(),
-        ));
+        let Some(mg) = w.cartesian.as_mut() else {
+            return Err(Error::Config("cartesianMG was selected without its levels (SPEC-LIT 141.13)".into()));
+        };
+        return mg.prepare(gpu, a);
     }
 
     if precon == Preconditioner::Diagonal {
@@ -1707,9 +1706,9 @@ pub(crate) fn precondition_parts(
             mc.apply(gpu, y, r_diag, a, m)
         }
 
-        // `build_preconditioner` refused it.
+        // The distributed solvers refused it (SPEC-LIT 141.13).
         Preconditioner::CartesianMg => Err(Error::Config(
-            "precondition: cartesianMG goes with solver PCG alone (SPEC-LIT 141.13)".to_string(),
+            "precondition: cartesianMG has no partwise form (SPEC-LIT 141.13)".to_string(),
         )),
 
         // Only distributed code reaches this function: the SPMD solvers
@@ -1763,6 +1762,7 @@ fn precondition_ws(
         r_diag,
         multicolour,
         gamg,
+        cartesian,
         ..
     } = w;
 
@@ -1783,6 +1783,13 @@ fn precondition_ws(
                  effective_preconditioner should have rejected this already"
                     .to_string(),
             )),
+        };
+    }
+
+    if precon == Preconditioner::CartesianMg {
+        return match cartesian {
+            Some(mg) => mg.precondition(gpu, k, dst, src),
+            None => Err(Error::Config("precondition: cartesianMG was selected without its levels".into())),
         };
     }
 
@@ -2187,6 +2194,9 @@ pub fn solve_pbicgstab(
     w: &mut SolverWorkspace,
     ctrl: &SolverControls,
 ) -> Result<SolverPerformance> {
+    if let Some(mg) = w.cartesian.as_mut() {
+        mg.new_matrix();
+    }
     pbicgstab_float(gpu, k, psi, &a.source, a, m, w, ctrl)
 }
 
@@ -2206,6 +2216,9 @@ pub fn solve_pbicgstab(
 ) -> Result<SolverPerformance> {
     if let Some(i) = w.ir.as_mut() {
         i.outer_steps = 0;
+    }
+    if let Some(mg) = w.cartesian.as_mut() {
+        mg.new_matrix();
     }
     if ctrl.fixed_iters || a.n_cells == 0 {
         return pbicgstab_float(gpu, k, psi, &a.source, a, m, w, ctrl);
@@ -2250,9 +2263,18 @@ fn pbicgstab_float(
     // subtraction rather than a second matrix product.
     device_norm_factor_rhs(gpu, k, w, &*psi, b, a, m)?;
     vec_sub(gpu, k, &mut w.r, b, &w.apsi, n)?;
-    vec_copy(gpu, k, &mut w.r0, &w.r, n)?;
+    if precon != Preconditioner::CartesianMg {
+        vec_copy(gpu, k, &mut w.r0, &w.r, n)?;
+    }
 
     device_sum_mag(gpu, k, &mut w.initial_res, &w.r, &mut w.partials, n)?;
+    if precon == Preconditioner::CartesianMg {
+        let SolverWorkspace { cartesian, r, partials, .. } = w;
+        if let Some(mg) = cartesian {
+            mg.enter(gpu, k, r, partials, ctrl.fixed_iters)?;
+        }
+        vec_copy(gpu, k, &mut w.r0, &w.r, n)?;
+    }
     // Report honestly if the loop never runs.
     copy_scalar(gpu, k, &mut w.final_res, &w.initial_res)?;
 
@@ -3739,8 +3761,10 @@ pub fn solve(
     w: &mut SolverWorkspace,
     ctrl: &SolverControls,
 ) -> Result<SolverPerformance> {
+    let mg = ctrl.precon == Preconditioner::CartesianMg;
+    refuse_cartesian_mg_with_gamg(ctrl, "<var>")?;
     let needs_symmetry =
-        ctrl.solver == LinearSolverKind::PCG || ctrl.precon == Preconditioner::Dic;
+        ctrl.solver == LinearSolverKind::PCG || ctrl.precon == Preconditioner::Dic || mg;
 
     if needs_symmetry {
         // R-S1 (T20-BUO-01a, SPEC-LIT 113.2): the check below reads two
@@ -3753,6 +3777,13 @@ pub fn solve(
                  copy (SPEC-LIT 8.2), and a graph cannot record that copy or the decision the \
                  host makes on it. Use solver PBiCGStab for a captured solve - SPEC-LIT 113.2 \
                  and SPEC-LIT 81.3"
+                    .to_string()
+            } else if mg {
+                "solver::solve was called inside a CUDA-graph capture with preconditioner cartesianMG. \
+                 cartesianMG checks that the matrix is symmetric before every solve with a \
+                 device-to-host copy (SPEC-LIT 141.13), and a graph cannot record that copy or the \
+                 decision the host makes on it. Use solver PBiCGStab with preconditioner DILU for a \
+                 captured solve - SPEC-LIT 113.2 and SPEC-LIT 81.3"
                     .to_string()
             } else {
                 "solver::solve was called inside a CUDA-graph capture with preconditioner DIC. \
@@ -3790,9 +3821,29 @@ pub fn solve(
     out
 }
 
+/// `solver GAMG` is a method of its own and would leave `preconditioner
+/// cartesianMG` unread: refused (SPEC-LIT 13.4).
+pub(crate) fn refuse_cartesian_mg_with_gamg(ctrl: &SolverControls, field: &str) -> Result<()> {
+    if ctrl.precon == Preconditioner::CartesianMg && ctrl.solver == LinearSolverKind::Gamg {
+        return Err(Error::Config(format!(
+            "solvers/{field}: preconditioner cartesianMG goes with solver PCG or PBiCGStab, and solver GAMG would \
+             leave it unread; use solver PCG (SPEC-LIT 20.18, 141.13)"
+        )));
+    }
+    Ok(())
+}
+
 /// The refusal of a matrix that is not symmetric where the case's method
 /// needs one that is.
 pub(crate) fn asymmetric(d: &SymmetryDefects, ctrl: &SolverControls) -> Error {
+    if ctrl.precon == Preconditioner::CartesianMg && ctrl.solver != LinearSolverKind::PCG {
+        return Error::Config(format!(
+            "preconditioner cartesianMG was requested for an asymmetric matrix: {} disagree. Its levels keep one \
+             coupling for the two sides of a face (SPEC-LIT 141.13), so it takes the matrix of a pure diffusion \
+             equation alone. Use DILU.",
+            d.what_failed()
+        ));
+    }
     if ctrl.solver == LinearSolverKind::PCG {
         return Error::Config(format!(
             "solver PCG was requested for an asymmetric system: {} \

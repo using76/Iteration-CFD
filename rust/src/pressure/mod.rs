@@ -498,7 +498,13 @@ impl PressureBackend for PbicgstabBackend {
         _probe: &SystemProbe,
     ) -> Result<()> {
         self.kernels = Some(SolverKernels::new(gpu)?);
-        self.ws = Some(SolverWorkspace::for_mesh(gpu, m)?);
+        let mut ws = SolverWorkspace::for_mesh(gpu, m)?;
+        // SPEC-LIT 20.18: the levels are the mesh's and serve every matrix.
+        solver::refuse_cartesian_mg_with_gamg(&self.ctrl, "p")?;
+        if self.ctrl.precon == solver::Preconditioner::CartesianMg {
+            ws.set_cartesian_mg(crate::cartesian_mg::CartesianMg::for_field(gpu, hm, "p")?)?;
+        }
+        self.ws = Some(ws);
         // SPEC-LIT 141.7: GAMG is served here; its hierarchy is built from
         // the matrix the first solve receives, on this mesh.
         self.gamg_mesh = if self.wants_gamg() { Some(hm.clone()) } else { None };
@@ -549,6 +555,11 @@ impl PressureBackend for PbicgstabBackend {
             .as_mut()
             .ok_or_else(|| Error::Config("PBiCGStab backend: setup() was not called".into()))?;
         solver::solve(gpu, k, p, a, m, w, &self.ctrl)
+    }
+
+    /// The entry runs as written; what is said is the box it was given.
+    fn controls_note(&self) -> Option<String> {
+        self.ws.as_ref()?.cartesian_mg().map(|g| g.line("p", self.ctrl.solver.name()))
     }
 
     /// The workspace's refined solution (SPEC-LIT §118.4), unless these
