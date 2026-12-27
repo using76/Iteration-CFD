@@ -35,6 +35,19 @@ fn main() {
     let text = std::fs::read_to_string(std::env::var("STAND_IN_HISTORY").expect("STAND_IN_HISTORY")).expect("the history");
     let keep = if how == "dies" { text.lines().take(text.lines().count() / 2).map(|l| format!("{l}\n")).collect() } else { text };
     std::fs::write(dir.join("tankHistory.csv"), keep).expect("the history");
+    // Where it is, as ofgpu-vof says it (rust/SPEC-LIT.md 31.5), oftener than it does.
+    if how.starts_with("tells") {
+        for k in 1..=25 {
+            eprintln!("progress: {k} of 25 steps, t = {} of 1 s", f64::from(k) / 25.0);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    if how == "tellsAndDies" {
+        eprintln!("ofgpu-vof: a planted fault");
+        eprintln!("progress: 25 of 25 steps, t = 1 of 1 s");
+        eprint!("progress: 25 of 2");
+        std::process::exit(1);
+    }
     println!("step     1  t =      0.001  dt      0.001  alphaCo 0  x1 sub");
     if how == "dies" {
         eprintln!("ofgpu-vof: a planted fault");

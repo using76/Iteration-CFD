@@ -9,17 +9,18 @@
 //! a process of its own, or this solver on finer cells, and a report of how
 //! far the two agree. It reads what the runs wrote and changes neither.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
 use crate::case::{strip_jsonc, write_numbers, Case};
 use crate::compare::{compare, Table, ALIKE, ALIKE_OWN_CASE};
+use crate::progress::{is_line, part, within, Due};
 use crate::report::{self, Lang, Report, Side};
 use crate::sea::Sea;
 use crate::{fail, Error, Result};
@@ -215,7 +216,7 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
         make_dir(&dir)?;
         let _ = std::fs::remove_file(dir.join("tankHistory.csv"));
         let clock = Instant::now();
-        let r = plain(&Ask { case: &cli.case, cells, until, max_co: cli.max_co, out: &dir })?;
+        let r = within(&format!("the {}", title[1]), || plain(&Ask { case: &cli.case, cells, until, max_co: cli.max_co, out: &dir }))?;
         Ok(Side {
             title, version: mine.clone(), options: format!("-endTime {until} -maxCo {}", cli.max_co), cells, count: None,
             steps: r.steps, wall: r.wall, whole: clock.elapsed().as_secs_f64(),
@@ -385,6 +386,22 @@ pub(crate) fn deaf() {
     unsafe { signal(SIGINT, 0) };
 }
 
+/// What a program says on its stderr but where it is, which goes to `tell`
+/// (`crate::progress`). It may be stopped in the middle of such a line.
+fn complaints(mut from: impl BufRead, tell: &Sender<String>) -> String {
+    let (mut said, mut line) = (Vec::new(), Vec::new());
+    while from.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        let text = String::from_utf8_lossy(&line);
+        if is_line(text.trim_end()) {
+            let _ = tell.send(text.trim_end().to_string());
+        } else if text.ends_with('\n') || !text.starts_with("progress: ") {
+            said.extend(&line);
+        }
+        line.clear();
+    }
+    String::from_utf8_lossy(&said).into_owned()
+}
+
 /// Runs `ofgpu-vof` on the case, or takes over a finished run of the same case
 /// by the same program from the same folder.
 fn accurate(cli: &Cli, sea: Option<&Sea>, renewal: Option<bool>, bytes: &[u8], (solver, version): (&Path, &str), until: f64, out: &Path) -> Result<Side> {
@@ -456,16 +473,18 @@ fn accurate(cli: &Cli, sea: Option<&Sea>, renewal: Option<bool>, bytes: &[u8], (
             }
         }
     });
-    let mut from = child.stderr.take().expect("piped");
-    let complaints = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = from.read_to_end(&mut b);
-        String::from_utf8_lossy(&b).into_owned()
-    });
+    let from = child.stderr.take().expect("piped");
+    let (tell, told) = channel::<String>();
+    let complaints = std::thread::spawn(move || complaints(BufReader::new(from), &tell));
     println!("ofgpu-vof {version} on {} cells to t = {until} s", report::mesh(cells, count));
     let mut log = std::io::BufWriter::new(std::fs::File::create(dir.join("log.txt")).map_err(|e| Error(e.to_string()))?);
     let (mut progress, mut banner) = (Progress::new(until), None);
+    let mut due = Due::new();
+    let whose = within("the accurate solver", part).unwrap_or_default();
+    let pass = |l: String| eprintln!("{l}, {whose}");
     loop {
+        told.try_iter().for_each(|l| due.take(l));
+        due.now(clock.elapsed().as_secs_f64()).into_iter().for_each(pass);
         match lines.recv_timeout(Duration::from_millis(200)) {
             Ok(l) => {
                 let _ = writeln!(log, "{l}");
@@ -486,6 +505,10 @@ fn accurate(cli: &Cli, sea: Option<&Sea>, renewal: Option<bool>, bytes: &[u8], (
     deaf();
     side.whole = clock.elapsed().as_secs_f64();
     let complaints = complaints.join().unwrap_or_default();
+    told.try_iter().for_each(|l| due.take(l));
+    if status.success() {
+        due.end().into_iter().for_each(pass);
+    }
     let _ = write!(log, "{complaints}").and_then(|()| log.flush());
 
     side.steps = progress.steps;
@@ -586,6 +609,20 @@ pub(crate) fn clock(s: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_a_program_is_is_no_complaint() {
+        let of = |s: &str| {
+            let (tell, told) = channel();
+            let said = complaints(s.as_bytes(), &tell);
+            (said, told.try_iter().collect::<Vec<_>>())
+        };
+        let (said, told) = of("a note\nprogress: 5 of 20 steps, t = 1 of 4 s\r\nit broke\nprogress: 9 steps\n");
+        assert_eq!((said.as_str(), told), ("a note\nit broke\n", vec!["progress: 5 of 20 steps, t = 1 of 4 s".to_string(), "progress: 9 steps".to_string()]));
+        // stopped in the middle of a line, and words that only begin alike
+        assert_eq!(of("no\nprogress: 5 of 2"), ("no\n".into(), vec![]));
+        assert_eq!(of("progress: half way\nno room"), ("progress: half way\nno room".into(), vec![]));
+    }
 
     #[test]
     fn progress_reads_the_solvers_lines() {

@@ -302,6 +302,25 @@ fn v3_planted_faults_never_pass_as_agreement() {
     assert!(withheld(&r) && r.md.contains("탱크 움직임이 다릅니다"), "{}", r.md);
 }
 
+/// UF-16 (docs/17 C553): the lines that say where the other program is are passed on
+/// with its name, and are never the reason it gave up.
+#[test]
+fn where_the_other_program_is_is_no_reason() {
+    let out = place("tells");
+    let case = Path::new(CASE);
+    let good = plain(case, "1", "2", &out.join("good"));
+    let passed = |r: &Outcome| r.said.lines().filter(|l| l.starts_with("progress: ") && l.ends_with(" of 1 s, the accurate solver")).count();
+    let r = verify(case, "1", &out, &good, "tells", &[]);
+    assert!(r.whole && passed(&r) >= 1, "{}", r.said);
+    let log = std::fs::read_to_string(out.join("accurate/log.txt")).unwrap();
+    assert!(!log.contains("progress: ") && !r.md.contains("progress: "), "{log}");
+    let out = place("tells_and_dies");
+    let r = verify(case, "1", &out, &good, "tellsAndDies", &[]);
+    assert!(!r.whole && passed(&r) >= 1 && r.md.contains("`ofgpu-vof: a planted fault`"), "{}", r.md);
+    let log = std::fs::read_to_string(out.join("accurate/log.txt")).unwrap();
+    assert!(log.ends_with("ofgpu-vof: a planted fault\n") && !log.contains("progress: "), "{log}");
+}
+
 #[test]
 fn v3_an_old_run_is_used_again_only_for_the_same_case_and_program() {
     let out = place("again");

@@ -20,6 +20,7 @@ pub mod map;
 pub mod motion;
 pub mod output;
 pub mod program;
+pub mod progress;
 // House code, kept as it is in rust/.
 #[allow(clippy::if_same_then_else)]
 pub mod regex;

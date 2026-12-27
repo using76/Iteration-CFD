@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use crate::case::{nine_digits, Case};
 use crate::compare::SPILL;
 use crate::history::{boiled, columns, gas_columns, heat_columns, layer_mixing, write_program, History, NEAR};
 use crate::loads::{Reader, Record};
+use crate::progress::{line, within, At, Due};
 use crate::report::{figure, Lang};
 use crate::solver::{check, Options, Solver};
 use crate::verify::{clock, comparable, deaf, listen, make_dir, mark, parse_case, read, write, Ask, Ran, STOP};
@@ -323,8 +324,8 @@ pub fn peak_rate(made: &[(f64, f64)], window: f64) -> Option<(f64, f64)> {
 }
 
 /// One run: its figures in the order of [`FIGURES`]. `dir`: where its files go;
-/// `gone`: the share of the time that is solved, as bits.
-fn solve(case: Case, max_co: f64, dir: Option<&Path>, gone: &AtomicU64) -> Result<Vec<String>> {
+/// `under`: where it is, for the thread that tells of all.
+fn solve(case: Case, max_co: f64, dir: Option<&Path>, under: &dyn Fn(At)) -> Result<Vec<String>> {
     let mut s = Solver::new(case, Options { max_co, ..Options::default() })?;
     let mut history = dir.map(|d| History::create(d, &s.case)).transpose()?;
     dir.map(|d| write_program(d, &s.case, "case.jsonc")).transpose()?;
@@ -360,7 +361,7 @@ fn solve(case: Case, max_co: f64, dir: Option<&Path>, gone: &AtomicU64) -> Resul
         mixed += layer_mixing(&case, r).unwrap_or(0.0) * r.v[15];
         hottest = hottest.max(r.v[63]);
         last = *r;
-        gone.store((r.v[0] / end).to_bits(), Ordering::Relaxed);
+        under(At { steps: r.v[22] as i64, t: r.v[0], end });
         Ok(())
     });
     if done.is_err() {
@@ -623,14 +624,15 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
 
     if cli.verify > 0 && !halted {
         let by = solver.unwrap_or_else(|| "fine".into());
-        for i in chosen(&rows, cli.verify) {
+        let wanted = chosen(&rows, cli.verify);
+        for (nth, i) in wanted.iter().copied().enumerate() {
             let r = &mut rows[i];
             let key = format!("{} {by} {}", r.key, theirs.as_ref().map_or(String::new(), |t| mark(t.to_string().as_bytes())));
             r.checked = match found.get(&key).and_then(|o| o.1.clone()).filter(|c| c.len() == CHECKED.len()) {
                 Some(c) => Some(c),
                 None => {
                     println!("\nchecking {}", r.name);
-                    let c = compared(&cli, r, &out, theirs.as_ref(), plain);
+                    let c = within(&format!("check {} of {}", nth + 1, wanted.len()), || compared(&cli, r, &out, theirs.as_ref(), plain));
                     if c.0 {
                         journal.add(&json!({ "key": key, "checked": c.1 }))?;
                     }
@@ -655,7 +657,8 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
 }
 
 /// The natural period at each fill, or at the case's own, with the plates
-/// counted as a run counts them, and how many of them the run is long.
+/// counted as a run counts them, and how many of them the run is long; then that
+/// along and across the ship.
 fn periods(cli: &Cli, rows: &[Row]) -> Vec<String> {
     let at = cli.axes.iter().position(|a| a.name == "fill");
     let mut out: Vec<String> = Vec::new();
@@ -672,8 +675,24 @@ fn periods(cli: &Cli, rows: &[Row]) -> Vec<String> {
             format!("{head}none")
         };
         // other axes change neither, or a line tells each period there is
-        if !out.contains(&line) {
-            out.push(line);
+        if out.contains(&line) {
+            continue;
+        }
+        out.push(line);
+        let ship = crate::sea::ship_axes(c.up(), c.two_d());
+        for (d, w) in c.ways(volume) {
+            let axis = ["x", "y", "z"][d];
+            let way = match ship.map(|s| s.iter().position(|a| *a == d)) {
+                Some(Some(0)) => format!("along the ship ({axis})"),
+                Some(Some(1)) => format!("across the ship ({axis})"),
+                _ => format!("along {axis}"),
+            };
+            let long = if w > 0.0 && w == w1 { ", the longest" } else { "" };
+            let period = if w > 0.0 { format!("{:.4} s{long}", 2.0 * std::f64::consts::PI / w) } else { "none".into() };
+            let line = format!("natural period {way}, {of} ({height} m high): {period}");
+            if !out.contains(&line) {
+                out.push(line);
+            }
         }
     }
     out
@@ -723,18 +742,21 @@ fn run_all(cli: &Cli, rows: &mut [Row], out: &Path, journal: &Journal) -> Result
     }).collect::<Result<_>>()?;
     let queue = Mutex::new(work.into_iter().collect::<VecDeque<_>>());
     let beside = cli.beside.min(n);
-    let (busy, gone) = (AtomicUsize::new(beside), (0..beside).map(|_| AtomicU64::new(0)).collect::<Vec<_>>());
+    // Of each of them the run it is at, by its place among the `n`, and where that is.
+    let (busy, under) = (AtomicUsize::new(beside), (0..beside).map(|_| Mutex::new(None)).collect::<Vec<Mutex<Option<(usize, At)>>>>());
+    let place: HashMap<usize, usize> = left.iter().enumerate().map(|(k, i)| (*i, k + 1)).collect();
     let (send, results) = channel::<(usize, Result<Vec<String>>)>();
     let start = Instant::now();
     println!("{n} to run, {beside} side by side; Ctrl-C keeps what is done");
     std::thread::scope(|scope| {
-        for g in &gone {
-            let (send, queue, busy) = (send.clone(), &queue, &busy);
+        for u in &under {
+            let (send, queue, busy, place) = (send.clone(), &queue, &busy, &place);
+            let set = move |v| *u.lock().unwrap_or_else(|e| e.into_inner()) = v;
             scope.spawn(move || {
                 while !STOP.load(Ordering::SeqCst) {
                     let Some((i, case, dir)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else { break };
-                    let r = solve(case.clone(), cli.max_co, dir.as_deref(), g);
-                    g.store(0, Ordering::Relaxed);
+                    let r = solve(case.clone(), cli.max_co, dir.as_deref(), &|at| set(Some((place[&i], at))));
+                    set(None);
                     // No room beside the others: later, with fewer of them.
                     if r.as_ref().is_err_and(|e| e.0.contains("OUT_OF_MEMORY")) && busy.load(Ordering::SeqCst) > 1 {
                         queue.lock().unwrap_or_else(|e| e.into_inner()).push_front((i, case, dir));
@@ -749,13 +771,20 @@ fn run_all(cli: &Cli, rows: &mut [Row], out: &Path, journal: &Journal) -> Result
         }
         drop(send);
         let (mut done, mut told, mut saved) = (0, 0.0, 0.0);
+        let at = || under.iter().filter_map(|u| *u.lock().unwrap_or_else(|e| e.into_inner()));
         let left = |done: usize, now: f64| {
-            let part: f64 = gone.iter().map(|g| f64::from_bits(g.load(Ordering::Relaxed))).sum();
+            let part: f64 = at().map(|(_, a)| a.t / a.end).sum();
             clock(now * (n as f64 / (done as f64 + part).max(1e-3) - 1.0).max(0.0))
         };
+        let mut due = Due::new();
         loop {
             let got = results.recv_timeout(Duration::from_millis(200));
             let now = start.elapsed().as_secs_f64();
+            // Of those side by side the one that began first.
+            due.take(at().min_by_key(|(k, _)| *k));
+            if let Some((k, a)) = due.now(now) {
+                eprintln!("{}", line(&a, Some(&format!("run {k} of {n}"))));
+            }
             match got {
                 Ok((i, r)) => {
                     done += 1;

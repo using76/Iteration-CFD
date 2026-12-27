@@ -483,6 +483,16 @@ and 2 shares in 4 bytes, the liquid owed twice in 8, the direction in 2 (206
 against 129 with the padding of 400,000 cells). Blocks of cells without a
 surface skip its kernels.
 
+### 8.1 Where a run is
+
+On stderr, in the form that the programs of `rust/` have (`rust/SPEC-LIT.md` 31.5):
+
+    progress: 1200 steps, t = 0.6 of 2 s
+
+The first line comes after 2 s of the time loop, then one in 2 s at most, and one at its end if any came before. The numbers are those of the last history row read, so nothing is asked of the card. How many steps
+there will be is not known and not said. A run that is a part of more ends the line with which: `the fast solver`, `the finer cells`, `the accurate solver` of `verify`, with `check 1 of 2` before it in `map`; and in `map` itself `run 3 of 12`,
+of those side by side the one that began first, counted among those this command has to solve (its last word is the line `[12/12]` on stdout). stdout is what it was.
+
 ## 9. Evaporation
 
 With `vof.phaseChange`, model `InterfaceHeat`. The surface is at `T_sat`. Each
@@ -1473,6 +1483,8 @@ went as far as is asked. A run that died or was stopped is not kept. The copy di
 from the case by `-accurateCells`, by the full path of a motion table, by the `T` of
 walls that state none (11.2), by the full path of a mesh in files, whose hash is asked too, and by `renewal` and `mixing` (11.2).
 
+What `ofgpu-vof` says on its stderr is kept as the reason if it gives up. The lines there that say where it is (8.1) are none: they are passed on, one in 2 s at most, and stand in neither the log nor the report.
+
 ### 11.5 Measured
 
 2026-12-25, RTX 5070 Ti, another program on the card part of the time; the same mesh for both.
@@ -1717,6 +1729,15 @@ for the mean square of `J1(k r)` over the disc is `J1(k R)^2 (1 - 1/(k R)^2)`. T
 So of all mixtures `cos(a) phi_1 + sin(a) phi_2` the one with the least `q` is taken, over modes within 1 % of the first frequency. It does not depend on the two one begins with: twelve pairs turned against each other give 1.9952 each time in the square box and 3.0385 on a made-up disc, where one of the two alone gives 1.995 to 3.990 and 3.039 to 3.080.
 Of a wave along the diagonal of a square box `N` is thus low by up to `2^0.69`; the least is chosen for it goes over into that of a box with unequal sides. The bound of 9.4 on the steepness keeps the relation of the box, for it holds without `mixing` too and what it gave was to stay.
 
+**Along and across.** The run uses the lowest wave of all; a motion meets that of its own direction. The first wave of the axis `x` is the lowest that a push along `x` starts. Such a push holds the level aslant, `s = x - mean(x)` on the
+surface, and each mode has the share `<s phi>^2/(<s^2> <phi^2>)` of it, <> over the surface; the shares add up to 1. Lanczos' steps on `(A + B/L)^-1 B` from `s` give the modes that `s` is made of, and their shares are the squares of the
+first entries of the small matrix' eigenvectors. Of those above 0.05 the lowest is taken. No other mode comes in, however many lie lower: a tank ten times as long as wide has ten along it before the first across it. In a plain box the first wave has 0.986 of the push. In twelve boxes
+with plates across one way, both, half the width, with slits or a hole, the waves of the other way had less than 1e-4, and those taken 0.28 and more; the bound decides nothing there.
+Two waves that a plate makes run aslant are started by a push along either axis, and both axes then have the lower.
+
+The cells are 32 along the axis in question, for the short side would have six by the rule above, and at most 96 in the depth. Where the wave is the one a run uses (1e-4 apart on that run's mesh), it has that number, on that mesh. A plate lies on the nearest face of these cells, and a gap
+narrower than one is not told well. `map -check` prints both, `Case::ways`; no run uses the second.
+
 ### 12.5 Measured
 
 2026-12-25, RTX 5070 Ti, other solvers on the card. `tests/tank.rs`; f32. H is the
@@ -1732,6 +1753,8 @@ height of the tank, r its radius.
 | S2 volume, 30 and 200 tanks | 1e-5 | 2.3e-6; **2.2e-5: missed** |
 | S3 first frequency over the exact one, 32 across: vertical, lying cylinder, sphere | 2 % | 0.02, 0.13, 0.08 % |
 | S3 the same by 12.4 | 2 % | 0.05, 0.04, 0.08 % |
+| S3 of each direction by 12.4: eight boxes, a plate over half the depth across x or z, one side up to ten times the other; upright and lying cylinders without a plate and with one across x; where a number is known | 1 % | 0.8 % the way the plate stands across, 0.1 % the other |
+| S3 the same against a free wave, box and upright cylinder with a plate, along and across | 2 % | 0.16, 0.24, 0.15, 0.03 % |
 | S4 a vertical cylinder that sways, 0.7 and 1.4 of the first frequency | 5 % | 4.2, 2.9 % |
 | S5 20 violent sealed runs: volume; steps short of the tolerance | 1e-5; 0 | 2.6e-6; 0 |
 | S5 energy above that at the start, of rho g r V | 0 | none; at least 2.4e-3 below it |
@@ -2653,7 +2676,7 @@ A run for which there is no room on the card beside the others is put back, and 
   digits as the top of the liquid's box.
 - `meanRate` is the mass that left the liquid over the time of the run. `borPerDay` is 100 x 86400 s times that rate over the mass at
   the start; in a closed tank with a vent it is of what the vent let out, and in one without there is none.
-- `peakRate` is the largest of (m(t) - m(t - T))/T over all rows t >= T, T the first natural period (that of the longer way), m straight between rows. The rate of a
+- `peakRate` is the largest of (m(t) - m(t - T))/T over all rows t >= T, T the first natural period (the longest, mostly that of the longer way), m straight between rows. The rate of a
   single step is no figure: it carries the rounding of the volume.
 - `largestAreaRatio` is the largest area through which heat passes (9.2) over the area at rest; without phase change the
   area of the gradient of the fraction.
@@ -2678,7 +2701,7 @@ those that did not break; where all broke, the one that broke for the shortest t
 
 A start's refusals that need no card stand before the card is touched (`solver::check`), and `-check` gives them: rooms that
 share no opening (12.6), a tank with no gas for its pressure or its vapour, liquid too warm at its depth (17.5), a pressure point far from any wall. It also gives the natural period at each fill, by 12.4 with the plates
-in it as a run has it, and how many of them the run is long.
+in it as a run has it, and how many of them the run is long; then the period along and across the ship, and which is the longest. A slice has one.
 
 ### 19.5 Measured
 
