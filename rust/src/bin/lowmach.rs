@@ -220,7 +220,7 @@ use std::time::Instant;
 
 use ofgpu::device::DevBuf;
 use ofgpu::energy::{
-    kays_crawford_prt, mach_number, refuse_above_low_mach, DomainKind, Energy, EnergyControls,
+    kays_crawford_prt, refuse_above_low_mach, DomainKind, Energy, EnergyControls,
     GasProperties, GasState, LOW_MACH_LIMIT, MachReport, PrtModel, KAYS_CRAWFORD_C,
 };
 use ofgpu::field::{BcKind, GpuScalarField, GpuSurfaceScalarField};
@@ -531,13 +531,24 @@ pub struct IterReport {
     /// SPEC-LIT §93.5: the Mach number of the field as it stands after this
     /// unit of work - the number the banner printed at start-up and the one
     /// `refuse_above_low_mach` judges at the end of every iteration.
-    pub mach: MachReport,
+    /// Its mean is for the lines that print it: [`Self::mach_at_end`].
+    pub mach_max: Scalar,
+    pub cell_of_max: usize,
     /// SPEC-LIT §155.2: cells the c~ solve left below -tol, above 1 + tol or
     /// not a number - a dust run's own bound report, 0 without one.
     pub c_out_of_bounds: u64,
     /// False the moment `T`, `rho`, `U` or `p` is caught holding a NaN or an
     /// infinity - the §25/§26 gate this driver exists to demonstrate.
     pub finite: bool,
+}
+
+impl IterReport {
+    /// The Mach number with its mean over the volume, while the card holds
+    /// the fields this was made of.
+    fn mach_at_end(&self, gpu: &Gpu, gas: &mut GasState, s: &Simple, energy: &Energy) -> Result<MachReport> {
+        let volume_mean = gas.mean_mach(gpu, s.u(), energy.field())?;
+        Ok(MachReport { max: self.mach_max, cell_of_max: self.cell_of_max, volume_mean })
+    }
 }
 
 /// Open a transient time step from the SECOND step on - SPEC-LIT 105.16 and
@@ -863,60 +874,37 @@ pub fn outer_iteration(
         .map(|r| r.initial_residual)
         .fold(0.0 as Scalar, Scalar::max);
 
-    let t = gpu.download(&energy.field().f)?;
-    let rho = gpu.download(&gas.rho().f)?;
-    let u = gpu.download(&s.u().f)?;
-    let p = gpu.download(&s.p().f)?;
-    // SPEC-LIT §93.5: a HOST reduction over fields this report already has
-    // in hand - no kernel, no capture-registry entry.
-    let v = gpu.download(&m.v)?;
-    let mach = mach_number(gas.props(), &u, &t, &v)?;
-
-    let finite = t.iter().all(|v| v.is_finite())
-        && rho.iter().all(|v| v.is_finite())
-        && u.iter().all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
-        && p.iter().all(|v| v.is_finite())
-        && match chem.as_deref() {
-            Some(r) => r.finite(gpu)?,
-            None => true,
-        }
-        && match mix.as_deref() {
-            Some(x) => x.finite(gpu)?,
-            None => true,
-        }
-        && match &dust {
-            Some(st) => gpu.download(&st.src.c().f)?.iter().all(|v| v.is_finite()),
-            None => true,
-        };
-
-    let (mut t_min, mut t_max) = (Scalar::INFINITY, Scalar::NEG_INFINITY);
-    let (mut rho_min, mut rho_max) = (Scalar::INFINITY, Scalar::NEG_INFINITY);
-    for &v in &t {
-        t_min = t_min.min(v);
-        t_max = t_max.max(v);
+    // SPEC-LIT §93.5: found where the fields are, and read as seven numbers.
+    let mut others: Vec<&DevBuf<Scalar>> = Vec::new();
+    if let Some(r) = chem.as_deref() {
+        others.extend(r.must_be_finite());
     }
-    for &v in &rho {
-        rho_min = rho_min.min(v);
-        rho_max = rho_max.max(v);
+    if let Some(x) = mix.as_deref() {
+        others.extend(x.must_be_finite());
     }
+    if let Some(st) = &dust {
+        others.push(&st.src.c().f);
+    }
+    let end = gas.scan(gpu, s.u(), energy.field(), s.p(), &others)?;
 
     Ok(IterReport {
         u_residual,
         p_residual: perf.p.initial_residual,
         continuity_error: perf.continuity_error,
-        t_min,
-        t_max,
-        rho_min,
-        rho_max,
+        t_min: end.t[0],
+        t_max: end.t[1],
+        rho_min: end.rho[0],
+        rho_max: end.rho[1],
         p0: gas.p0(),
         dp0dt: gas.dp0dt(),
-        mach,
+        mach_max: end.mach_max,
+        cell_of_max: end.cell_of_max,
         c_out_of_bounds,
-        finite,
+        finite: end.finite,
     })
 }
 
-fn print_report(iter: usize, r: &IterReport) {
+fn print_report(iter: usize, r: &IterReport, mach: &MachReport) {
     println!(
         "iter {iter:6}  |U| res {}  |p| res {}  contErr {}  T [{}, {}] K  rho [{}, {}] kg/m3  \
          p0 {} Pa  dp0/dt {} Pa/s  M max {} (cell {}) mean {}{}",
@@ -929,9 +917,9 @@ fn print_report(iter: usize, r: &IterReport) {
         g(f64::from(r.rho_max)),
         g(f64::from(r.p0)),
         g(f64::from(r.dp0dt)),
-        g(f64::from(r.mach.max)),
-        r.mach.cell_of_max,
-        g(f64::from(r.mach.volume_mean)),
+        g(f64::from(mach.max)),
+        mach.cell_of_max,
+        g(f64::from(mach.volume_mean)),
         if r.finite { "" } else { "  *** NaN/Inf ***" },
     );
 }
@@ -2007,6 +1995,15 @@ enum OpenDomainFinding {
 thread_local! {
     static OPEN_DOMAIN_FINDING: std::cell::RefCell<Option<OpenDomainFinding>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Tests only (docs/17 C577): `f` with `-permissive` off and no other test
+/// turning it on meanwhile. Not for an `f` that takes the guard itself.
+#[cfg(test)]
+fn strictly<T>(f: impl FnOnce() -> T) -> T {
+    let _g = ofgpu::io::contract::permissive_test_guard();
+    ofgpu::io::contract::set_permissive(false);
+    f()
 }
 
 /// Tests only (D17-U03): run the case at `path` with `args` and
@@ -3920,6 +3917,9 @@ fn run(o: &Options) -> Result<RunEnd> {
 
     let mut backend = PbicgstabBackend::new(simple_ctrl.p_solver);
     backend.setup(&gpu, &hm, &mesh, &SystemProbe::default())?;
+    if let Some(n) = backend.controls_note() {
+        println!("{n}");
+    }
 
     println!(
         "gas: R_s = {} J/(kg K), cp = {}, gamma = {}, k = {} W/(m K), Pr = {}, Prt = {} ({})",
@@ -4112,7 +4112,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         g(f64::from(LOW_MACH_LIMIT))
     );
     refuse_above_low_mach(&m0, "the initial field")?;
-    let mut last_mach = m0;
+    let mut last_report: Option<IterReport> = None;
     // SPEC-LIT §156: a dust case's turbulence is laminar or the rho-weighted
     // kOmegaSST - the lowering refuses every other model - so this one
     // boolean is the whole question of which turbulence correction the loop
@@ -4357,7 +4357,7 @@ fn run(o: &Options) -> Result<RunEnd> {
 
         if !report.finite {
             eprintln!("[ofgpu-lowmach] a field went non-finite at step {step} - stopping");
-            print_report(step, &report);
+            print_report(step, &report, &report.mach_at_end(&gpu, &mut gas, &s, &energy)?);
             return Err(Error::Diverged {
                 iteration: step,
                 what: "a field went non-finite (NaN/Inf)".to_string(),
@@ -4367,8 +4367,9 @@ fn run(o: &Options) -> Result<RunEnd> {
         // SPEC-LIT §93.6: the premise is re-checked on the field every
         // iteration produced, not only on the initial one - the run stops
         // (or warns, under -permissive) the step it leaves the regime.
-        refuse_above_low_mach(&report.mach, &format!("step {step}"))?;
-        last_mach = report.mach;
+        let mach = MachReport { max: report.mach_max, cell_of_max: report.cell_of_max, volume_mean: Scalar::NAN };
+        refuse_above_low_mach(&mach, &format!("step {step}"))?;
+        last_report = Some(report);
         // SPEC-LIT 161.6: the force the next step's body advance uses -
         // with the eddy viscosity's wall values under a RAS model (SPEC-LIT 161.12).
         // A touchdown ends the run after this step (SPEC-LIT 161.15).
@@ -4391,7 +4392,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         progress.at(if transient { At::steps(k, Some(n), t_phys, t0 + n as f64 * o.delta_t) } else { At::iterations(k, n) });
 
         if step % o.check_every.max(1) as usize == 0 || step + 1 == n_steps {
-            print_report(step, &report);
+            print_report(step, &report, &report.mach_at_end(&gpu, &mut gas, &s, &energy)?);
             if let Some(pc) = &parcels {
                 println!("  {}", pc.report_line(&gpu)?);
             }
@@ -4423,6 +4424,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         // docs/17 A160). The checkpoints below keep their own conditions.
         let last = step + 1 == n_steps || touched_down;
         if !last && pipeline.any_due(f64::from(t_phys as Scalar)) {
+            let mach = report.mach_at_end(&gpu, &mut gas, &s, &energy)?;
             write_time(
                 &gpu,
                 &s,
@@ -4437,7 +4439,7 @@ fn run(o: &Options) -> Result<RunEnd> {
                 &fields,
                 &raw_turb,
                 &raw_rho_seed,
-                last_mach,
+                mach,
                 volume.as_ref(),
                 reacting.as_ref(),
                 mixing.as_ref(),
@@ -4645,6 +4647,10 @@ fn run(o: &Options) -> Result<RunEnd> {
     // The final state, always - exactly `ofgpu-buoyant`/`ofgpu-vof`'s own
     // "write at least once even with no -writeInterval" rule, which
     // SPEC-LIT §44.4 keeps for the case route too.
+    let last_mach = match &last_report {
+        Some(r) => r.mach_at_end(&gpu, &mut gas, &s, &energy)?,
+        None => m0,
+    };
     write_time(
         &gpu,
         &s,
@@ -5763,7 +5769,7 @@ mod lowmach_tests {
     #[test]
     fn a_boussinesq_case_is_refused_by_name() {
         // Strict: refused, naming the setting, this driver and the fallback.
-        let e = lowmach_buoyancy_form(BuoyancyForm::Boussinesq { beta: 1e-3 })
+        let e = strictly(|| lowmach_buoyancy_form(BuoyancyForm::Boussinesq { beta: 1e-3 }))
             .err()
             .expect("boussinesq is refused by name");
         let m = format!("{e}");
@@ -6970,7 +6976,7 @@ mod lowmach_tests {
         // driver's own to refuse.
         let k = Knobs { ddt: "Euler", algo_kind: "PIMPLE", ..Knobs::default() };
         let (path, cc, lowered) = lower_knobs(&k, "ddtx");
-        let e = lowmach_controls(&path, &cc, Some(&lowered), false, 1.0)
+        let e = strictly(|| lowmach_controls(&path, &cc, Some(&lowered), false, 1.0))
             .expect_err("Euler with no -endTime must be refused");
         let msg = format!("{e}");
         assert!(msg.contains("ddtSchemes"), "the error must name the setting: {msg}");
@@ -9806,7 +9812,7 @@ mod lowmach_tests {
             "-iters", "3", "-endTime", "0.003", "-deltaT", "0.001", "-check", "100",
         ]))
         .expect("parse");
-        match run(&o) {
+        match strictly(|| run(&o)) {
             Ok(_) => panic!("{tag}: the case must be refused"),
             Err(e) => e.to_string(),
         }
@@ -10156,7 +10162,7 @@ mod lowmach_tests {
         std::fs::write(&path, &text).expect("write case");
         let o = parse(&argv(&[path.to_string_lossy().as_ref(), "-iters", "2", "-check", "100"]))
             .expect("parse");
-        let e = match run(&o) {
+        let e = match strictly(|| run(&o)) {
             Ok(_) => panic!("nutkWallFunction under SpalartAllmaras must be refused"),
             Err(e) => e.to_string(),
         };

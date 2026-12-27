@@ -884,6 +884,37 @@ pub struct GasState<'m> {
     /// SPEC-LIT 133.10: `None` is §25's one gas of constant `W`, and every
     /// launch it ran before CHR-11.
     mix: Option<MixState>,
+    /// SPEC-LIT 93.5: made by the first [`Self::scan`].
+    scan: Option<ScanKernels>,
+}
+
+/// Doubles of one block's part; `LmScan` of `cuda/energy.cu`.
+const SCAN_WORDS: usize = 7;
+
+struct ScanKernels {
+    part: CudaFunction,
+    fold: CudaFunction,
+    not_finite: CudaFunction,
+    terms: CudaFunction,
+    mean: CudaFunction,
+    parts: DevBuf<f64>,
+    out: DevBuf<f64>,
+    /// Made by the first [`GasState::mean_mach`].
+    m_v: Option<DevBuf<Scalar>>,
+    mean_out: DevBuf<f64>,
+}
+
+/// What a low-Mach run says of the fields a step left ([`GasState::scan`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StepScan {
+    /// The largest cell Mach number, and the first cell that has it.
+    pub mach_max: Scalar,
+    pub cell_of_max: usize,
+    /// The least and the largest `T` and `rho`.
+    pub t: [Scalar; 2],
+    pub rho: [Scalar; 2],
+    /// Every value of `T`, `rho`, `U`, `p` and the other fields is finite.
+    pub finite: bool,
 }
 
 impl<'m> GasState<'m> {
@@ -913,6 +944,7 @@ impl<'m> GasState<'m> {
             rho: GpuScalarField::zeros(gpu, m, "rho")?,
             fldk: FieldKernels::new(gpu)?,
             mix: None,
+            scan: None,
         })
     }
 
@@ -1337,6 +1369,108 @@ impl<'m> GasState<'m> {
         let t = gpu.download(&t.f)?;
         let v = gpu.download(&self.m.v)?;
         mach_number(&self.props, &u, &t, &v)
+    }
+
+    fn scan_kernels(&mut self, gpu: &Gpu) -> Result<&mut ScanKernels> {
+        if self.scan.is_none() {
+            let k = KernelSet::new(gpu, crate::kernels::ENERGY)?;
+            self.scan = Some(ScanKernels {
+                part: k.func("energyStepScan")?,
+                fold: k.func("energyStepScanFold")?,
+                not_finite: k.func("energyStepNotFinite")?,
+                terms: k.func("energyMachTerms")?,
+                mean: k.func("energyMeanMach")?,
+                parts: gpu.zeros(solver::reduce_partitions(self.m.n_cells) * SCAN_WORDS)?,
+                out: gpu.zeros(SCAN_WORDS)?,
+                m_v: None,
+                mean_out: gpu.zeros(1)?,
+            });
+        }
+        Ok(self.scan.as_mut().expect("made above"))
+    }
+
+    fn check_scanned(&self, what: &str, sizes: &[usize]) -> Result<usize> {
+        let n = self.m.n_cells;
+        if n == 0 || sizes.iter().any(|s| *s < n) {
+            return Err(Error::Config(format!("{what}: {n} cells and fields of {sizes:?} values (SPEC-LIT 93.5)")));
+        }
+        Ok(n)
+    }
+
+    /// The largest Mach number of [`mach_number`], the ranges of `t` and of
+    /// this gas's `rho`, and whether these two, `u`, `p` and the `others`
+    /// are finite everywhere: found on the card and read in one copy of 56
+    /// bytes. Each is to the bit what a loop over the fields finds.
+    pub fn scan(
+        &mut self,
+        gpu: &Gpu,
+        u: &GpuVectorField,
+        t: &GpuScalarField,
+        p: &GpuScalarField,
+        others: &[&DevBuf<Scalar>],
+    ) -> Result<StepScan> {
+        let mut sizes = vec![u.f.len(), t.f.len(), p.f.len()];
+        sizes.extend(others.iter().map(|x| x.len()));
+        let n = self.check_scanned("GasState::scan", &sizes)?;
+        let gamma_rs: Scalar = self.props.gamma * self.props.r_s();
+        let (cfg, nparts) = solver::reduce_geometry(n);
+        let (nl, np) = (n as Label, nparts as Label);
+        self.scan_kernels(gpu)?;
+        let Self { scan, rho, .. } = self;
+        let k = scan.as_mut().expect("made above");
+        // SAFETY: every field holds `n` values, `parts` one part a block.
+        unsafe {
+            gpu.stream()
+                .launch_builder(&k.part)
+                .arg(&mut k.parts)
+                .arg(&u.f)
+                .arg(&t.f)
+                .arg(&rho.f)
+                .arg(&p.f)
+                .arg(&gamma_rs)
+                .arg(&nl)
+                .launch(cfg)?;
+            gpu.stream().launch_builder(&k.fold).arg(&mut k.out).arg(&k.parts).arg(&np).launch(solver::one_block())?;
+            for x in others {
+                gpu.stream().launch_builder(&k.not_finite).arg(&mut k.out).arg(*x).arg(&nl).launch(cfg_for(n))?;
+            }
+        }
+        let v = gpu.download(&k.out)?;
+        Ok(StepScan {
+            mach_max: v[0] as Scalar,
+            cell_of_max: v[5] as usize,
+            t: [v[1] as Scalar, v[3] as Scalar],
+            rho: [v[2] as Scalar, v[4] as Scalar],
+            finite: v[6] == 0.0,
+        })
+    }
+
+    /// [`MachReport::volume_mean`] to the bit of [`mach_number`]'s, whose sum
+    /// runs cell after cell: one block of the card adds in that order. Some
+    /// 20 ns a cell, so it is for the steps that print it.
+    pub fn mean_mach(&mut self, gpu: &Gpu, u: &GpuVectorField, t: &GpuScalarField) -> Result<Scalar> {
+        let n = self.check_scanned("GasState::mean_mach", &[u.f.len(), t.f.len()])?;
+        let gamma_rs: Scalar = self.props.gamma * self.props.r_s();
+        let (nl, m) = (n as Label, self.m);
+        let k = self.scan_kernels(gpu)?;
+        if k.m_v.is_none() {
+            k.m_v = Some(gpu.zeros(n)?);
+        }
+        let mv = k.m_v.as_mut().expect("made above");
+        // SAFETY: every field holds `n` values.
+        unsafe {
+            gpu.stream()
+                .launch_builder(&k.terms)
+                .arg(&mut *mv)
+                .arg(&u.f)
+                .arg(&t.f)
+                .arg(&m.v)
+                .arg(&gamma_rs)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+            gpu.stream().launch_builder(&k.mean).arg(&mut k.mean_out).arg(&*mv).arg(&m.v).arg(&nl).launch(solver::one_block())?;
+        }
+        Ok(gpu.download(&k.mean_out)?[0] as Scalar)
     }
 }
 
@@ -4365,6 +4499,65 @@ mod tests {
         refuse_above_low_mach(&hot, "step 12")
             .expect("-permissive warns instead of refusing");
         crate::io::contract::set_permissive(false);
+    }
+
+    /// [`GasState::scan`] and [`GasState::mean_mach`] on 1728 cells are the
+    /// host's loops to the bit: the largest M and the FIRST of the two cells
+    /// that have it, the ranges, the mean; a NaN of any field is seen and is
+    /// neither the largest nor the least of anything.
+    #[test]
+    fn the_scan_on_the_card_is_the_hosts_to_the_bit() -> Result<()> {
+        let Some(g) = gpu() else { return Ok(()) };
+        let hm = tiny_box_mesh(12);
+        let m = crate::GpuMesh::upload(&g, &hm)?;
+        let n = hm.n_cells;
+        let props = GasProperties::default();
+        let mut gas = GasState::new(&g, &m, props, DomainKind::Open, 101_325.0)?;
+        let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((s >> 11) as f64 / (1u64 << 53) as f64) as Scalar
+        };
+        let mut u: Vec<Vec3> =
+            (0..n).map(|_| Vec3::new(40.0 * next() - 20.0, 40.0 * next() - 20.0, 40.0 * next() - 20.0)).collect();
+        let mut t: Vec<Scalar> = (0..n).map(|_| 250.0 + 150.0 * next()).collect();
+        for c in [1500usize, 37] {
+            u[c] = Vec3::new(90.0, -30.0, 12.5);
+            t[c] = 260.0;
+        }
+        let p: Vec<Scalar> = (0..n).map(|_| 50.0 * next() - 25.0).collect();
+        let (mut uf, mut tf, mut pf) =
+            (GpuVectorField::zeros(&g, &m, "U")?, GpuScalarField::zeros(&g, &m, "T")?, GpuScalarField::zeros(&g, &m, "p")?);
+        tf.f = g.upload(&t)?;
+        gas.update_density(&g, &tf)?;
+        let (rho, v) = (g.download(&gas.rho().f)?, g.download(&m.v)?);
+        let range = |x: &[Scalar]| x.iter().fold([Scalar::INFINITY, Scalar::NEG_INFINITY], |[a, b], &v| [a.min(v), b.max(v)]);
+        let bits = |x: [Scalar; 2]| x.map(|x| x.to_bits());
+
+        // Nothing wrong; then a NaN in p, U, T and in a field of the caller's.
+        for bad in ["", "p", "U", "T", "Y", "inf"] {
+            let (mut u, mut t, mut p, mut y) = (u.clone(), t.clone(), p.clone(), vec![0.0 as Scalar; n]);
+            match bad {
+                "p" => p[5] = Scalar::NAN,
+                "U" => u[37].y = Scalar::NAN,
+                "T" => t[37] = Scalar::NAN,
+                "Y" => y[n - 1] = Scalar::NAN,
+                "inf" => p[n - 1] = Scalar::INFINITY,
+                _ => {}
+            }
+            (uf.f, tf.f, pf.f) = (g.upload(&u)?, g.upload(&t)?, g.upload(&p)?);
+            let more = [g.upload(&vec![1.0 as Scalar; n])?, g.upload(&y)?];
+            let want = mach_number(&props, &u, &t, &v)?;
+            let got = gas.scan(&g, &uf, &tf, &pf, &[&more[0], &more[1]])?;
+            assert_eq!(got.mach_max.to_bits(), want.max.to_bits(), "{bad}");
+            assert_eq!(got.cell_of_max, want.cell_of_max, "{bad}");
+            assert_eq!(got.cell_of_max, if matches!(bad, "U" | "T") { 1500 } else { 37 }, "{bad}");
+            assert_eq!((bits(got.t), bits(got.rho)), (bits(range(&t)), bits(range(&rho))), "{bad}");
+            assert_eq!(got.finite, bad.is_empty(), "{bad}");
+            let mean = gas.mean_mach(&g, &uf, &tf)?;
+            assert!(mean.to_bits() == want.volume_mean.to_bits() || (mean.is_nan() && want.volume_mean.is_nan()), "{bad}: {mean:e} {:e}", want.volume_mean);
+        }
+        Ok(())
     }
 
     // ----------------------------------------------------------------------

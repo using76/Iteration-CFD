@@ -13,7 +13,9 @@
 //! maps and the levels ([`joined`]) are made once; a solve gathers the
 //! matrix's coefficients and sums them onto the levels on the device. The
 //! cycle is `f32` in both builds, the conjugate gradients the build's own
-//! precision with the stopping rule of [`crate::solver::solve_pcg`].
+//! precision with the stopping rule of [`crate::solver::solve_pcg`]. Other
+//! methods stay in the mesh's order and take the cycle alone
+//! ([`CartesianMg::precondition`]).
 //!
 //! Provenance: ORIGINAL - the levels of a graded box, the carried excess of
 //! the diagonal and the launch schedule, over the V-cycle of this
@@ -264,6 +266,10 @@ struct Kernels {
     update: CudaFunction,
     finish: CudaFunction,
     scatter: CudaFunction,
+    off_mean: CudaFunction,
+    take: CudaFunction,
+    weigh: CudaFunction,
+    give: CudaFunction,
 }
 
 /// The preconditioner of one mesh, with the vectors of the solve in the box's
@@ -313,9 +319,14 @@ pub struct CartesianMg {
 impl CartesianMg {
     /// The levels of `hm`, or a refusal that says what the mesh is not.
     pub fn new(gpu: &Gpu, hm: &HostMesh) -> Result<Self> {
+        Self::for_field(gpu, hm, "p_rgh")
+    }
+
+    /// [`Self::new`] for `solvers/<field>`, which the refusal names.
+    pub fn for_field(gpu: &Gpu, hm: &HostMesh, field: &str) -> Result<Self> {
         let b = recognise(hm).map_err(|why| {
             Error::Config(format!(
-                "solvers/p_rgh/preconditioner cartesianMG needs a mesh that is a full box of cells with faces along \
+                "solvers/{field}/preconditioner cartesianMG needs a mesh that is a full box of cells with faces along \
                  the axes: {why}. Use preconditioner GAMG or DIC on this mesh (SPEC-LIT 141.13)"
             ))
         })?;
@@ -404,6 +415,10 @@ impl CartesianMg {
                 update: f("cmgUpdate")?,
                 finish: f("cmgFinish")?,
                 scatter: f("cmgScatter")?,
+                off_mean: f("cmgOffMean")?,
+                take: f("cmgTake")?,
+                weigh: f("cmgWeigh")?,
+                give: f("cmgGive")?,
             },
             begin: krylov.start.clone(),
             krylov: Some(krylov),
@@ -441,6 +456,16 @@ impl CartesianMg {
     /// Cells of the mesh it was built for.
     pub fn n_cells(&self) -> usize {
         self.sides[0].iter().product()
+    }
+
+    /// What a driver says of it once: `field: cartesianMG as the ...`.
+    pub fn line(&self, field: &str, method: &str) -> String {
+        let [nx, ny, nz] = self.sides[0];
+        format!(
+            "{field}: cartesianMG as the preconditioner of {method}, a box of {nx} x {ny} x {nz} cells in {} levels \
+             (SPEC-LIT 20.18, 141.13)",
+            self.sides.len()
+        )
     }
 
     /// The next solve has a matrix of its own.
@@ -617,6 +642,84 @@ impl CartesianMg {
         Ok(())
     }
 
+    /// The matrix for [`Self::precondition`].
+    pub(crate) fn prepare(&mut self, gpu: &Gpu, a: &GpuLduMatrix) -> Result<()> {
+        self.same_size(a.n_cells)?;
+        self.gather(gpu, a)
+    }
+
+    /// Before the first iteration of a method in the mesh's order, on its
+    /// first residual: a singular matrix has the mean off it.
+    pub(crate) fn enter(&mut self, gpu: &Gpu, k: &SolverKernels, r: &mut DevBuf<Scalar>, partials: &mut DevBuf<Acc>, fixed: bool) -> Result<()> {
+        let n = self.n_cells();
+        let nl = to_label(n)?;
+        if fixed {
+            krylov::begin(gpu, &self.begin)?;
+        }
+        solver::device_sum(gpu, k, &mut self.total, &self.weight, partials, n)?;
+        solver::device_sum(gpu, k, &mut self.sum, r, partials, n)?;
+        let ex_last = self.pool.slice(self.ex_last..self.ex_last + 1);
+        // SAFETY: `r` holds one value a cell.
+        unsafe {
+            gpu.stream()
+                .launch_builder(&self.k.off_mean)
+                .arg(r)
+                .arg(&self.sum)
+                .arg(&ex_last)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+        }
+        Ok(())
+    }
+
+    /// `y = M^-1 x` in the mesh's order. Where the matrix is singular, `y` has
+    /// no mean weighted by the diagonal.
+    pub(crate) fn precondition(&mut self, gpu: &Gpu, k: &SolverKernels, y: &mut DevBuf<Scalar>, x: &DevBuf<Scalar>) -> Result<()> {
+        let n = self.n_cells();
+        let nl = to_label(n)?;
+        let (cfg, nparts) = reduce_geometry(n);
+        let mut rf = self.pool.slice_mut(self.r0..self.r0 + n);
+        // SAFETY: every array holds one value a cell.
+        unsafe {
+            gpu.stream()
+                .launch_builder(&self.k.take)
+                .arg(&mut rf)
+                .arg(x)
+                .arg(&self.cell_of)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+        }
+        self.cycle(gpu)?;
+        let z = self.pool.slice(self.x0..self.x0 + n);
+        let ex_last = self.pool.slice(self.ex_last..self.ex_last + 1);
+        // SAFETY: as above; `rz` holds one value a block and is used no more.
+        unsafe {
+            gpu.stream()
+                .launch_builder(&self.k.weigh)
+                .arg(&mut self.rz)
+                .arg(&z)
+                .arg(&self.weight)
+                .arg(&ex_last)
+                .arg(&nl)
+                .launch(cfg)?;
+        }
+        solver::finish_sum(gpu, k, &mut self.sum, &self.rz, nparts, 0.0)?;
+        // SAFETY: as above.
+        unsafe {
+            gpu.stream()
+                .launch_builder(&self.k.give)
+                .arg(y)
+                .arg(&z)
+                .arg(&self.sum)
+                .arg(&self.total)
+                .arg(&ex_last)
+                .arg(&self.cell_of)
+                .arg(&nl)
+                .launch(cfg_for(n))?;
+        }
+        Ok(())
+    }
+
     /// `1/D` and the diagonal's excess of every level, downloaded: what the
     /// coarse row sums are tested on.
     pub fn level_rows(&self, gpu: &Gpu, a: usize) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -637,10 +740,12 @@ impl CartesianMg {
     }
 }
 
+/// The least tolerance the conjugate gradients solve to: 64 roundings of f64.
+const FLOOR: Scalar = 64.0 * f64::EPSILON as Scalar;
+
 /// [`crate::solver::solve_pcg`]'s float body with `cartesianMG`: its initial
 /// residual, its norm, its test after every iteration and its closing
 /// residual, with the iteration itself in the box's order.
-///
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pcg(
     gpu: &Gpu,
@@ -656,9 +761,18 @@ pub(crate) fn pcg(
         .cartesian
         .take()
         .ok_or_else(|| Error::Config("solve_pcg: cartesianMG was selected without its levels".into()))?;
-    let out = iterate(gpu, k, psi, b, a, m, w, ctrl, &mut mg);
+    // What rounding puts into the residual's sum in a closed box no direction
+    // takes out again, and below it the directions grow without end. So an
+    // f64 solve stops there; `single` stops by its refinement (SPEC-LIT 118.4).
+    let floor = if cfg!(feature = "single") { 0.0 } else { FLOOR };
+    let to = SolverControls { tolerance: ctrl.tolerance.max(floor), ..ctrl.clone() };
+    let out = iterate(gpu, k, psi, b, a, m, w, &to, &mut mg);
     w.cartesian = Some(mg);
-    out
+    let mut perf = out?;
+    if to.tolerance > ctrl.tolerance {
+        perf.converged &= perf.final_residual <= ctrl.tolerance.max(ctrl.rel_tol * perf.initial_residual);
+    }
+    Ok(perf)
 }
 
 #[allow(clippy::too_many_arguments)]

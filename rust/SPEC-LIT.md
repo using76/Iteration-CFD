@@ -1774,7 +1774,7 @@ that no reader asks for are listed as owed rather than hidden.
 | setting | honoured | aliases (same thing) | refused by name | `-permissive` runs | proof |
 |---|---|---|---|---|---|
 | `solvers/<var>/solver` (`src/io/case.rs`, `LinearSolverKind::from_name`) | `PBiCGStab`; `PCG` (symmetric matrices only, checked at solve time, §8.2); `GAMG` on a pressure equation solved by `PbicgstabBackend`, with the sub-entries of §141.7; `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`); under the GAMG pressure backend (`ofgpu-buoyant -backend gamg`, or `auto` when it picks GAMG) the stated `PBiCGStab` or `PCG` with the GAMG cycle as its preconditioner (§141.8.2); on the cuFFT and AMGX pressure backends the entry is not read, and the run prints so (N2, N3, §141.8.2) | `BiCGStab`, `PBiCCCG`, empty → PBiCGStab; `CG`, `PPCG` → PCG | `GAMG` where no hierarchy is built: every equation outside `PbicgstabBackend` (§141.7), refused by `solver::solve` naming `set_gamg` (§141.5); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `smoothSolver`, `PBiCG`, `PPCR`, anything else; `PCG` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1); `PCG` on the GAMG backend when its probe finds the system asymmetric or `nPreSweeps != nPostSweeps` (R-GM1, §141.8.2; `-permissive` → PBiCGStab) | PBiCGStab | `io::case::tests::an_unimplemented_solver_is_an_error_that_names_it`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::gamg_without_a_hierarchy_is_refused_by_name`; `pressure::tests::gamg_on_the_pressure_equation_is_served_with_a_hierarchy_of_its_matrix`; `tests/gamg_case.rs` (§141.7); the `solvers/p/solver` knob of `ofgpu-buoyant`'s pair test; `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, the `solvers/p_rgh/solver` knob of `ofgpu-vof`'s pair test, `tests/vof_gamg.rs` (§20.10); `tests/gamg_backend.rs::the_case_s_krylov_solver_runs_with_the_gamg_cycle`, `pressure::gamg::tests::a_pcg_entry_the_cycle_cannot_serve_is_refused_by_name` (§141.8.2) |
-| `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7); `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`); `cartesianMG` there with solver `PCG` on a full box of cells (§20.18, §141.13); on the GAMG backend an entry naming no GAMG has its preconditioner replaced by the GAMG cycle, printed under the backend line (N1, §141.8.2) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `cartesianMG` on any other field, driver, solver or mesh (§20.18); `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace; `DIC` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1) | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7); `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, `vof_tests::a_gamg_entry_on_u_is_a_named_error`, `tests/vof_gamg.rs` (§20.10); `tests/vof_cartesian_mg.rs` (§20.18); `tests/gamg_backend.rs::the_case_s_krylov_solver_runs_with_the_gamg_cycle`, `pressure::tests::the_backends_say_what_they_run_in_place_of_the_entry` (§141.8.2) |
+| `solvers/<var>/preconditioner` (`Preconditioner::from_name`), a bare word or OpenFOAM's `preconditioner { preconditioner <name>; ... }` sub-dictionary (§141.7; the sub-dictionary **was silent**: read by nobody, the default kept) | `none`, `diagonal`, `DIC`, `DILU`; `GAMG` on a pressure equation solved by `PbicgstabBackend` (§141.7); `GAMG` on `ofgpu-vof`'s `p_rgh` (§20.10, `GamgBackend`); `cartesianMG` there with solver `PCG`, and on the `p` of every driver that solves by `PbicgstabBackend` and on P1's `G` with solver `PCG` or `PBiCGStab`, on a full box of cells (§20.18, §141.13); on the GAMG backend an entry naming no GAMG has its preconditioner replaced by the GAMG cycle, printed under the backend line (N1, §141.8.2) | `no`, empty → none; `diag`, `Jacobi` → diagonal; `FDIC` → DIC | `GAMG` where no hierarchy is built (§141.5's refusal naming `set_gamg`); `GAMG` on `ofgpu-vof`'s `U` and `T`, refused when the case is read (§20.10); `cartesianMG` on any other field, driver or mesh, with solver `GAMG`, on an asymmetric matrix, or on a captured solve (§20.18, §141.13); `GaussSeidel`, anything else; `DIC` on an asymmetric matrix (names `DILU`); `DIC`/`DILU` on a mesh-free workspace; `DIC` on a solve inside a CUDA-graph capture (§113.2, R-S1) and GAMG on a captured solve (R-S2); `ofgpu-buoyant -graph` refuses them before the run (R-G1) | diagonal (Jacobi) | `io::case::tests::dic_and_dilu_are_honoured_rather_than_silently_downgraded`; `solver::tests::a_symmetry_checked_solve_is_refused_by_name_inside_a_capture`; `pressure::tests::a_gamg_request_is_refused_by_name_inside_a_capture`; `ofgpu-buoyant`'s `graph_refuses_a_solve_a_graph_cannot_hold_by_name` (§113.2); `solver::tests::pcg_on_an_asymmetric_matrix_is_an_error`; `solver::tests::dic_on_an_asymmetric_matrix_is_an_error_that_names_dilu`; the `solvers/p/preconditioner` knob of `ofgpu-buoyant`'s pair test; `tests/gamg_case.rs` (§141.7); `vof::tests::the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name`, `vof_tests::a_gamg_entry_on_u_is_a_named_error`, `tests/vof_gamg.rs` (§20.10); `tests/vof_cartesian_mg.rs` (§20.18); `tests/gamg_backend.rs::the_case_s_krylov_solver_runs_with_the_gamg_cycle`, `pressure::tests::the_backends_say_what_they_run_in_place_of_the_entry` (§141.8.2) |
 | GAMG sub-entries `smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `cacheAgglomeration`, `precision`, `mergeLevels`, `agglomerator` (`src/io/case.rs`, `read_gamg_controls`; JSONC `numerics.solvers[].gamg`, §141.7, §141.12) | `Chebyshev`, `l1Jacobi`, `Jacobi`; whole-number counts (sweeps `>= 0` with a non-zero sum, the other two `>= 1`); a Switch; `precision` `native` or `single` (dictionary route only); `mergeLevels 1` | — | `GaussSeidel`, `DICGaussSeidel`, `symGaussSeidel`, `nonBlockingGaussSeidel`, `DIC`, `DILU`, `FDIC` and anything else as `smoother`; `mergeLevels` other than 1; every `agglomerator`; a malformed count or switch, a `precision` other than `native`/`single` (not downgradable); in JSONC `mergeLevels`/`agglomerator`/`precision` as unknown keys and a `gamg` block on a rule naming no GAMG | Chebyshev; `mergeLevels 1`; the native aggregation | `tests/gamg_case.rs`: `every_gamg_key_reaches_the_solve` (one §13.4.1 pair per key), `unsupported_gamg_values_are_refused_by_name_with_the_alternative`; `tests/amg_single.rs`: `the_gamg_precision_key_reaches_the_solve` (§141.12.1); `io::case_json::tests::a_jsonc_gamg_block_reaches_the_controls_and_its_refusals_name_the_key` |
 | CHT `numerics.solver`, `numerics.preconditioner` (`src/io/case_cht.rs`) | `PCG`, `PBiCGStab`; `DIC`, `DILU`, `diagonal`, `none` | none | `GAMG`, anything else | PCG; DIC | `io::case_cht::tests::a_preconditioner_of_none_lowers_to_none` — `none` lowered to Jacobi, **was silent**; `io::case_cht::tests::two_cases_differing_only_in_the_preconditioner_produce_different_output` |
 | `ddtSchemes/default` (`src/timescheme.rs`, `DdtScheme::parse`) | `steadyState`, `Euler`, `backward`, `CrankNicolson <θ>` with θ in (0, 1], `localEuler`; a `bounded` prefix is accepted and ignored (documented) | `euler`; `LocalEuler`; `CrankNicholson` | `CoEuler`, `SLTS`, bare `bounded` (recognised, not implemented); anything else; per equation: `CrankNicolson` under implicit relaxation, `localEuler`/`CrankNicolson` on `T`, a steady scheme under DES; `CrankNicolson` on the mass-weighted §86 equation, on a decomposed equation, and in a `RasCore` solve with a relaxation factor other than 1 (§13.1); `CrankNicolson` on `U` with a relaxation factor other than 1 at the solve, on a routed or decomposed momentum equation, or on a moving mesh (§13.1); in `ofgpu-vof` everything but `Euler` and `backward` (§20.11) — an UNPARSEABLE name **was silent** there (folded into Euler) | Euler (OpenFOAM route, `read_fv_schemes`); the JSONC route's `numerics.ddt` refusal is NOT downgradable — a stated asymmetry | `timescheme::tests`; `io::case::tests::ddt_schemes_reaches_the_controls_in_full`; `vof::tests::a_ddt_scheme_other_than_euler_or_backward_is_refused_by_name_even_when_unparseable`; `scalar_transport::tests::crank_nicolson_refusals_name_the_setting`; `momentum::tests::crank_nicolson_on_momentum_refuses_what_it_cannot_weight` |
@@ -5632,8 +5632,33 @@ It is opt-in; without it a run launches and writes what it did.
 **What it takes.** A mesh that is a full box of cells (§141.13), found when the run
 starts and printed: `p_rgh: cartesianMG as the preconditioner of PCG, a box of ...
 in N levels`. A tank with a hole or an obstacle, a ball, any other mesh, a cyclic
-pair, `PBiCGStab`, `U`, `T` or a closure's field, and every other driver refuse it by
+pair, `PBiCGStab`, `U`, `T` or a closure's field refuse it by
 name, with GAMG and DIC (DILU) in its place.
+
+**The other drivers** (SPD-03). The same key is taken on `p` by the drivers whose pressure is solved by
+`PbicgstabBackend` (`ofgpu-lowmach`, `ofgpu-buoyant`) and on `G` of P1 (§135), with
+`PCG` or `PBiCGStab`; the last runs the cycle twice an iteration and stays in the mesh's order (§141.13).
+The run says it once: `p: cartesianMG as the preconditioner of PCG, a box of ... in N levels`. A closure's
+wall distance is solved with `p`'s entry there and gets levels of its own. `ofgpu-datacentre` chooses its own. `ofgpu-plume` holds its velocity
+and has no `p` to solve. `ofgpu-compressible`'s `p` (its matrix carries convection) and `-graph` refuse it.
+
+Measured on the plume of `cases/plumeMcCaffrey.jsonc` in `ofgpu-lowmach`, f64, on a shared card, the shipped
+solver settings (relTol 0.01), against the case's own `PBiCGStab` with `DIC` before SPD-03:
+
+| cells | PCG iterations of `p`, most (relTol 0.01) | the same (relTol 1e-6) | launches an outer iteration | read back | wall, an outer iteration |
+|---|---|---|---|---|---|
+| 33 x 33 x 40 | 5 | 10 | | | |
+| 66 x 66 x 80 | 6 | 11 | 3017 → 890 | 19.5 MB → 736 bytes | 0.144 → 0.048 s, 3.0 times |
+| 132 x 132 x 160 | 6 | 12 | 5209 → 880 | 156 MB → 736 bytes | 3.1 → 0.46 s, 6.8 times |
+
+`PBiCGStab` takes at most 8, 7 and 7 iterations to 1e-6, with two cycles in each. The walls are the slopes between a run of one iteration and one of
+120 (eight alternating pairs) or 20 (two pairs). The fields after 200 iterations at tolerance 1e-12 are within 2e-13 of
+their ranges of `DIC`'s, those of a heated channel (300) and an ammonia puff within 7e-13 and those of a closed cavity (150)
+within 4e-12. In a room with a fire they part: 4e-10 after 40 iterations, 2e-6 after 80, and 0.3 after 150. **MISSED**, but
+`DIC` at 1e-11 parts from `DIC` at 1e-12 just so (8e-8, 2e-4, 0.24): the flow there multiplies any rounding.
+Under `single` at 1e-6 all of them are within 5e-5 of `DIC`'s but for temperatures that have no range of their own.
+`ofgpu-buoyant` on 66 x 66 x 80 cells took 233 ms an iteration before and 55 with it, and P1's `G` gives `DIC`'s fields to
+6e-12 with either method.
 
 **What it leaves alone.** The matrix with all the driver puts in it (open sides,
 §20.15's faces; a closed tank's stays singular), the tolerances, the norm and
@@ -32949,11 +32974,16 @@ M_max  = max_P M_P ,     M_mean = sum_P M_P V_P / sum_P V_P                     
 
 `gamma R_s T` is the perfect-gas isentropic sound speed squared, stated
 in the Written-from paragraph above; no gas-dynamics text is cited. Both
-numbers are HOST reductions over fields the driver has already downloaded
-for its iteration line - `energy::mach_number` on host slices,
-`GasState::mach` on the device fields (`src/energy.rs`) - no kernel, no
-capture-registry entry. The max is taken by a plain `>` so a NaN never
-becomes it, and no value is ever an `Err`: a non-positive `T_P` gives a
+numbers were host reductions over five downloaded fields, and
+`energy::mach_number` and `GasState::mach` still are, for the banner. After
+every outer iteration the fields stay on the card (SPD-03):
+`GasState::scan` finds `M_max` with the first cell that has it, the ranges of
+`T` and `rho` and whether every value of the step is finite, and the host
+reads seven numbers; `GasState::mean_mach` adds (93.7)'s mean cell after cell
+in one block, on the steps that print or write it. Both have the bits of the host's
+loops in both builds (`energy::tests::the_scan_on_the_card_is_the_hosts_to_the_bit`):
+one rounding an operation, and sums in the loop's order. The max is taken by a plain `>`
+so a NaN never becomes it, and no value is ever an `Err`: a non-positive `T_P` gives a
 NaN `M_P` that the mean carries through, which is the honest answer for a
 temperature the gas law cannot stand behind.
 
@@ -39859,7 +39889,8 @@ never met the test.
 and a matrix it refuses sets the word to 2, so `psi` does not move; the host words the refusal as before. The part of the
 faces with a partner is launched only on a mesh that has one.
 
-**Three components.** `ofgpu-vof` sends the three solves of `U` one after another into three places and reads
+**Three components.** `ofgpu-vof`, and since SPD-03 the momentum predictor of the SIMPLE and PIMPLE drivers
+(`src/momentum.rs`), send the three solves of `U` one after another into three places and read
 them once. A kernel behind each writes the component into `U` if its solve stopped. One that had not is
 solved again alone from the `U` it started from, waited for. In f64 only.
 
@@ -64928,9 +64959,11 @@ coarse coefficients and the sweeps come; derived here: the levels of a graded bo
 of the diagonal and the exact last level. W. L. Briggs, V. E. Henson, S. F. McCormick, *A Multigrid
 Tutorial*, 2nd ed. (2000) for the V-cycle, cited, **not read**. No GPL-licensed source was consulted.
 
-`preconditioner cartesianMG` for `solver PCG`: `src/cartesian_mg.rs`, `cuda/cartesian_mg.cu`. It is
-opt-in, `ofgpu-vof` offers it for `p_rgh` (§20.18), and nothing else names it. A run without it builds
-nothing of this section and launches what it launched.
+`preconditioner cartesianMG` for `solver PCG` and `PBiCGStab`: `src/cartesian_mg.rs`,
+`cuda/cartesian_mg.cu`. It is opt-in, for the equations §20.18 names. A run without it builds
+nothing of this section and launches what it launched. The matrix has to be symmetric, whichever
+method runs: the levels keep one coupling for the two sides of a face. It is looked at before every solve
+as for PCG (§8.2) and refused by name.
 
 **The mesh.** A full box of `nx x ny x nz` cells with its faces along the axes: any counts, one cell
 thick allowed, any spacing along each axis. `recognise` finds it in the mesh, not in how the mesh was
@@ -64992,6 +65025,19 @@ In `f32`, from zero to 1e-6 on closed boxes: without the three the iteration gre
 cells; with the first two and a plain mean it stopped at 1e-6 to 2e-5 at density ratios 175 and 1000; with
 all three every case of gate P2 converges, and so do the closed 64^3 and 128^3 of cells 2:1.6:1, where DIC does
 not on 128^3 in 600 iterations.
+
+In `f64` the conjugate gradients solve to no less than 64 roundings, 1.4e-14 of the norm, whatever a case asks for (SPD-03): below it
+they would divide by what rounding put into the residual's sum, and asked for 1e-30 on a closed box of 3840 cells
+they ran 300 iterations to a residual of 11.9. A solve stopped so says that it has not reached the case's tolerance.
+
+**PBiCGStab** (SPD-03) runs in the mesh's order as with any preconditioner (§8.1), with `y = M^-1 x` the
+cycle between two reorderings. In a closed box the residual at the start is shifted to a zero mean here
+too, and every `y` so that its mean weighted by the diagonal is zero. The answer's change is a sum of such `y`,
+so it has none either, and no direction of the search carries a constant that the residual's rounding could make grow.
+
+**In the selector** (§141.8, §118.12) the cycle is not a candidate of its own. A case that names it has it in
+the PBiCGStab row, which is the reference: it is measured against the equation and never compared with another
+answer, so its level cannot strike it off. A case that does not name it is offered what it was.
 
 **Launches.** The index maps are made once a run. A solve gathers the coefficients and sums them onto
 the levels, one launch for each level above 4096 cells and one for all the rest. An iteration is four

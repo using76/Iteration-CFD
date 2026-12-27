@@ -359,7 +359,7 @@ fn mixture_refusals_name_the_setting() {
     let base = duct_case(NH3_AIR, "[0, 0, 0]", 0.02, 0.01);
     let refuse_in = |tag: &str, text: &str, args: &[&str], key: &str, sec: &str| {
         let path = write_mix_case(tag, text);
-        let err = run_case(&path, args).map(drop).expect_err("must be refused").to_string();
+        let err = crate::strictly(|| run_case(&path, args)).map(drop).expect_err("must be refused").to_string();
         assert!(err.contains(key) && err.contains(sec), "{tag}: {err}");
         println!("  [{sec}] {tag}: refused: {err}");
     };

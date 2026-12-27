@@ -541,3 +541,174 @@ extern "C" __global__ void energyMixtureConstraint
         partialsG[blockIdx.x] = sg;
     }
 }
+
+/*---------------------------------------------------------------------------*\
+  SPEC-LIT 93.5 - what ofgpu-lowmach says of a step, found on the card: the
+  largest cell Mach number and its cell, the ranges of T and rho, and whether
+  a field holds a value that is not finite.
+
+  Every number is the one a loop over the downloaded fields finds. M is formed
+  in that loop's order with one rounding an operation (this unit is compiled
+  with contraction on), the largest is a selection, the first of equal cells
+  stays, and fmin and fmax pass over a NaN as Rust's min and max do.
+\*---------------------------------------------------------------------------*/
+
+#define LM_INF __longlong_as_double(0x7ff0000000000000LL)
+
+#ifdef OFGPU_SINGLE
+#define LM_MUL(a, b) __fmul_rn((a), (b))
+#define LM_ADD(a, b) __fadd_rn((a), (b))
+#define LM_DIV(a, b) __fdiv_rn((a), (b))
+#define LM_SQRT(a) __fsqrt_rn(a)
+#else
+#define LM_MUL(a, b) __dmul_rn((a), (b))
+#define LM_ADD(a, b) __dadd_rn((a), (b))
+#define LM_DIV(a, b) __ddiv_rn((a), (b))
+#define LM_SQRT(a) __dsqrt_rn(a)
+#endif
+
+//- (93.6), gammaRs the host's own product gamma R_s.
+OFGPU_DEV ofscalar lmMach(const ofvec3& u, ofscalar T, ofscalar gammaRs)
+{
+    const ofscalar speed = LM_SQRT(LM_ADD(LM_ADD(LM_MUL(u.x, u.x), LM_MUL(u.y, u.y)), LM_MUL(u.z, u.z)));
+    return LM_DIV(speed, LM_SQRT(LM_MUL(gammaRs, T)));
+}
+
+//- One block's part; mirrored by SCAN_WORDS.
+struct LmScan
+{
+    double mach, low[2], high[2];  // T, rho
+    double cell, bad;
+};
+
+OFGPU_DEV LmScan lmNothing()
+{
+    LmScan s;
+    s.mach = -LM_INF;
+    s.low[0] = s.low[1] = LM_INF;
+    s.high[0] = s.high[1] = -LM_INF;
+    s.cell = s.bad = 0;
+    return s;
+}
+
+OFGPU_DEV LmScan lmJoin(const LmScan& a, const LmScan& b)
+{
+    LmScan s;
+    const bool other = b.mach > a.mach || (b.mach == a.mach && b.cell < a.cell);
+    s.mach = other ? b.mach : a.mach;
+    s.cell = other ? b.cell : a.cell;
+    for (int k = 0; k < 2; k++)
+    {
+        s.low[k] = fmin(a.low[k], b.low[k]);
+        s.high[k] = fmax(a.high[k], b.high[k]);
+    }
+    s.bad = a.bad + b.bad;
+    return s;
+}
+
+//- Over a block of 256; valid in thread 0.
+OFGPU_DEV LmScan lmBlockJoin(const LmScan& v)
+{
+    __shared__ LmScan s[256];
+    s[threadIdx.x] = v;
+    __syncthreads();
+    for (unsigned k = blockDim.x/2; k > 0; k /= 2)
+    {
+        if (threadIdx.x < k) s[threadIdx.x] = lmJoin(s[threadIdx.x], s[threadIdx.x + k]);
+        __syncthreads();
+    }
+    return s[0];
+}
+
+extern "C" __global__ void energyStepScan
+(
+    LmScan* __restrict__ parts,
+    const ofvec3* __restrict__ U,
+    const ofscalar* __restrict__ T,
+    const ofscalar* __restrict__ rho,
+    const ofscalar* __restrict__ p,
+    ofscalar gammaRs,
+    oflabel n
+)
+{
+    LmScan s = lmNothing();
+    for (oflabel i = OFGPU_TID; i < n; i += (oflabel)(blockDim.x*gridDim.x))
+    {
+        const ofvec3 u = U[i];
+        LmScan c = lmNothing();
+        const double m = (double)lmMach(u, T[i], gammaRs);
+        if (m > c.mach) { c.mach = m; c.cell = i; }
+        c.low[0] = fmin(LM_INF, (double)T[i]);
+        c.high[0] = fmax(-LM_INF, (double)T[i]);
+        c.low[1] = fmin(LM_INF, (double)rho[i]);
+        c.high[1] = fmax(-LM_INF, (double)rho[i]);
+        c.bad = isfinite(T[i]) && isfinite(rho[i]) && isfinite(u.x) && isfinite(u.y) && isfinite(u.z)
+             && isfinite(p[i]) ? 0. : 1.;
+        s = lmJoin(s, c);
+    }
+    s = lmBlockJoin(s);
+    if (threadIdx.x == 0) parts[blockIdx.x] = s;
+}
+
+extern "C" __global__ void energyStepScanFold(LmScan* __restrict__ out, const LmScan* __restrict__ parts, oflabel nParts)
+{
+    LmScan s = lmNothing();
+    for (oflabel i = threadIdx.x; i < nParts; i += (oflabel)blockDim.x) s = lmJoin(s, parts[i]);
+    s = lmBlockJoin(s);
+    if (threadIdx.x == 0) out[0] = s;
+}
+
+//- One more field of the step: a value that is not finite is one cell more.
+//  Every thread that writes, writes the same number.
+extern "C" __global__ void energyStepNotFinite(LmScan* __restrict__ out, const ofscalar* __restrict__ x, oflabel n)
+{
+    const oflabel i = OFGPU_TID;
+    if (i < n && !isfinite(x[i])) out[0].bad = 1.;
+}
+
+//- (93.7)'s mean in the order of the loop it replaces, cell after cell in the
+//  build's precision, so that its rounding is the loop's too: the terms are
+//  worked out by all the card, and one thread adds each of the two sums. For
+//  the steps that print it.
+extern "C" __global__ void energyMachTerms
+(
+    ofscalar* __restrict__ mv,
+    const ofvec3* __restrict__ U,
+    const ofscalar* __restrict__ T,
+    const ofscalar* __restrict__ V,
+    ofscalar gammaRs,
+    oflabel n
+)
+{
+    const oflabel i = OFGPU_TID;
+    if (i < n) mv[i] = LM_MUL(lmMach(U[i], T[i], gammaRs), V[i]);
+}
+
+extern "C" __global__ void energyMeanMach
+(
+    double* __restrict__ out,
+    const ofscalar* __restrict__ mv,
+    const ofscalar* __restrict__ V,
+    oflabel n
+)
+{
+    __shared__ ofscalar x[2][256];
+    const int t = threadIdx.x;
+    ofscalar sum = 0;
+    for (oflabel at = 0; at < n; at += 256)
+    {
+        const oflabel i = at + t;
+        if (i < n) { x[0][t] = mv[i]; x[1][t] = V[i]; }
+        __syncthreads();
+        // Two warps: the one adds while the other waits for its last sum.
+        if ((t & 31) == 0 && t < 64)
+        {
+            const int m = n - at < 256 ? n - at : 256;
+            for (int k = 0; k < m; k++) sum = LM_ADD(sum, x[t >> 5][k]);
+        }
+        __syncthreads();
+    }
+    if (t == 32) x[1][0] = sum;
+    __syncthreads();
+    if (t == 0) out[0] = (double)LM_DIV(sum, x[1][0]);
+}

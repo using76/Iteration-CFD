@@ -621,7 +621,7 @@ fn dust_refusals_name_the_setting() {
     let tr = ["-endTime", "2e-3", "-deltaT", "1e-4"];
     let refuse = |tag: &str, text: &str, args: &[&str], key: &str| {
         let path = write_case(tag, text);
-        let err = run_case(&path, args).map(drop).expect_err("must be refused").to_string();
+        let err = crate::strictly(|| run_case(&path, args)).map(drop).expect_err("must be refused").to_string();
         assert!(err.contains(key) && err.contains("157.4"), "{tag}: {err}");
         println!("  [157.4] {tag}: refused: {err}");
     };

@@ -136,8 +136,8 @@ pub struct F1 {
 /// rounds to (n! is exact in f64 through 22!, SPEC-LIT 120.1); index k is
 /// 1/k!, index 0 unused.
 const INV_FACT: [f64; 20] = [
-    1.0 / 1.0,
-    1.0 / 1.0,
+    1.0,
+    1.0,
     1.0 / 2.0,
     1.0 / 6.0,
     1.0 / 24.0,

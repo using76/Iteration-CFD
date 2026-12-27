@@ -628,7 +628,7 @@ fn lowmach_reacting_refusals_name_the_setting() {
     let base = box_case(&chem_blocks(None), r#"{ "endTime": 1e-5, "deltaT": 1e-6 }"#);
     let refuse = |tag: &str, text: &str, args: &[&str], key: &str| {
         let path = write_case(tag, text);
-        let err = run_case(&path, args).map(drop).expect_err("must be refused").to_string();
+        let err = crate::strictly(|| run_case(&path, args)).map(drop).expect_err("must be refused").to_string();
         assert!(err.contains(key) && err.contains("133.11"), "{tag}: {err}");
         println!("  [133.11] {tag}: refused: {err}");
     };
@@ -755,7 +755,7 @@ fn lowmach_edc_refusals_name_the_setting() {
         r#""combustion": { "model": "EDC", "variant": "1989", "psrSpan": 1 }"#,
     );
     let path = write_case("edc_no_turb", &edc);
-    let err = run_case(&path, &["-endTime", "1e-5", "-deltaT", "1e-5"])
+    let err = crate::strictly(|| run_case(&path, &["-endTime", "1e-5", "-deltaT", "1e-5"]))
         .expect_err("EDC under laminar must be refused")
         .to_string();
     assert!(err.contains("EDC"), "the refusal must name the closure: {err}");
@@ -767,7 +767,7 @@ fn lowmach_edc_refusals_name_the_setting() {
         r#""combustion": { "model": "EDM", "A": 4.0, "B": 0.5 }"#,
     );
     let path = write_case("edm_tube", &edm);
-    let err = run_case(&path, &["-endTime", "1e-5", "-deltaT", "1e-5"])
+    let err = crate::strictly(|| run_case(&path, &["-endTime", "1e-5", "-deltaT", "1e-5"]))
         .expect_err("EDM must be refused")
         .to_string();
     assert!(err.contains("combustion.model"), "the refusal must carry the key: {err}");

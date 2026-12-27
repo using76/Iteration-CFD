@@ -95,6 +95,7 @@ use crate::fv::{self, FvKernels};
 use crate::fv::{GradScheme, SnGradScheme};
 use crate::io::case::{DivScheme, SolverControls};
 use crate::io::dict::FoamDict;
+use crate::krylov::Sent;
 use crate::ldu::GpuLduMatrix;
 use crate::ldu_ops::{self, LduKernels};
 use crate::mesh::GpuMesh;
@@ -1806,59 +1807,90 @@ impl<'m> Momentum<'m> {
         ale: Option<&AleMesh>,
     ) -> Result<[SolverPerformance; 3]> {
         let m = self.m;
-        let n = m.n_cells;
 
         for c in 0..3 {
             self.assemble_component(gpu, u, phi, c as Label, ale)?;
         }
 
+        // The three go out one after another and are read together, as
+        // `ofgpu-vof`'s (SPEC-LIT 113.6). One that had not stopped has left
+        // its part of `U` alone and is solved again.
         let mut perf = [SolverPerformance::default(); 3];
+        let mut sent = [None; 3];
         for c in 0..3 {
-            let cmpt = c as Label;
-
-            // The initial guess is the current component, which is what makes
-            // a converged SIMPLE iteration cost one sweep.
-            {
-                let Self { mk, uc, .. } = self;
-                launch_component(gpu, &mk.vec_component, &mut uc.f, &u.f, cmpt, n)?;
-            }
-
-            {
-                let nl = n as Label;
-                let f = self.mk.solve_source.clone();
-                unsafe {
-                    gpu.stream()
-                        .launch_builder(&f)
-                        .arg(&mut self.a.source)
-                        .arg(&self.su)
-                        .arg(&self.force)
-                        .arg(&m.v)
-                        .arg(&cmpt)
-                        .arg(&nl)
-                        .launch(cfg_for(n))?;
+            sent[c] = self.solve_component(gpu, u, c, true, &mut perf[c])?;
+        }
+        if sent.iter().any(Option::is_some) {
+            let ends = self.ws.read_sent(gpu)?;
+            for c in 0..3 {
+                let Some(s) = &sent[c] else { continue };
+                match ends[c].performance(s, &self.ctrl.u_solver, &mut self.ws.ahead)? {
+                    Some(p) => perf[c] = p,
+                    None => {
+                        self.solve_component(gpu, u, c, false, &mut perf[c])?;
+                    }
                 }
-            }
-
-            let Self { solk, uc, a, ws, ctrl, route, .. } = self;
-            // SPEC-LIT 13.4: `solvers/U/solver`, honoured. SPEC-LIT 139.3
-            // (PAR-10b): `route` is `None` on every path the crate shipped
-            // before it, which keeps the call below launch for launch the
-            // same; `Some` hands the component system to the route instead -
-            // a part's solve, whose residual norms must be the world's.
-            perf[c] = match route {
-                Some(r) => r.solve_component(gpu, &mut uc.f, a, m, &ctrl.u_solver)?,
-                None => solver::solve(gpu, solk, &mut uc.f, a, m, ws, &ctrl.u_solver)?,
-            };
-
-            {
-                let Self { mk, uc, .. } = self;
-                launch_set_component(gpu, &mk.set_component, &mut u.f, &uc.f, cmpt, n)?;
             }
         }
 
         field_ops::correct_boundary_conditions_vector(gpu, &self.fldk, u, m)?;
 
         Ok(perf)
+    }
+
+    /// Component `c` of [`Self::solve_once`], into `u`. Where it may stay
+    /// `unread` and does, what [`SolverWorkspace::read_sent`] then brings is
+    /// its end.
+    fn solve_component(&mut self, gpu: &Gpu, u: &mut GpuVectorField, c: usize, unread: bool, perf: &mut SolverPerformance) -> Result<Option<Sent>> {
+        let m = self.m;
+        let n = m.n_cells;
+        let cmpt = c as Label;
+
+        // The initial guess is the current component, which is what makes
+        // a converged SIMPLE iteration cost one sweep.
+        {
+            let Self { mk, uc, .. } = self;
+            launch_component(gpu, &mk.vec_component, &mut uc.f, &u.f, cmpt, n)?;
+        }
+
+        {
+            let nl = n as Label;
+            let f = self.mk.solve_source.clone();
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&f)
+                    .arg(&mut self.a.source)
+                    .arg(&self.su)
+                    .arg(&self.force)
+                    .arg(&m.v)
+                    .arg(&cmpt)
+                    .arg(&nl)
+                    .launch(cfg_for(n))?;
+            }
+        }
+
+        let Self { mk, solk, uc, a, ws, ctrl, route, .. } = self;
+        // SPEC-LIT 13.4: `solvers/U/solver`, honoured. SPEC-LIT 139.3
+        // (PAR-10b): `route` is `None` on every path the crate shipped
+        // before it; `Some` hands the component system to the route instead -
+        // a part's solve, whose residual norms must be the world's.
+        *perf = match route {
+            Some(r) => r.solve_component(gpu, &mut uc.f, a, m, &ctrl.u_solver)?,
+            None => {
+                ws.ahead.nth = c;
+                // A refined solve is read once a correction (SPEC-LIT 118.4).
+                ws.ahead.unread = unread && cfg!(not(feature = "single"));
+                let solved = solver::solve(gpu, solk, &mut uc.f, a, m, ws, &ctrl.u_solver);
+                ws.ahead.unread = false;
+                solved?
+            }
+        };
+        let sent = ws.ahead.sent.take();
+        match &sent {
+            Some(s) => ws.leave_unread(gpu, s, c, &mut u.f, &uc.f, n)?,
+            None => launch_set_component(gpu, &mk.set_component, &mut u.f, &uc.f, cmpt, n)?,
+        }
+        Ok(sent)
     }
 
     /// The convection weights, shared by the three components.
