@@ -687,6 +687,14 @@ fn run(o: &Options) -> Result<()> {
 
     println!("\n{}", props.describe(&names));
     println!("Atwood number {}", g(f64::from(props.atwood())));
+    // SPEC-LIT 20.20: a fluid by its name, and where each number came from.
+    let fluid = match &source {
+        CaseSource::Dictionary => ofgpu::vof_fluid::of_directory(case, t_present)?,
+        CaseSource::Json { lowered: l, .. } => l.vof.as_ref().and_then(|v| v.fluid.clone()),
+    };
+    if let Some(f) = &fluid {
+        println!("{}", f.describe());
+    }
     println!(
         "PISO: {} corrector(s), {} non-orthogonal; momentum predictor {}",
         ctrl.n_correctors,
@@ -4175,6 +4183,111 @@ mod vof_tests {
         edit(&case, "system/fvSchemes", rho_u, &format!("{rho_u}    div(phi,alpha.water) {scheme};\n"));
         edit(&case, "system/fvSolution", "    cAlpha          1;\n", "");
         case
+    }
+
+    /// F5 (SPEC-LIT 20.20): the shipped nitrogen tank on fewer cells, by name,
+    /// with the numbers that run prints typed in, and as a case directory by
+    /// name write the same files; the name, the pressure and a number of the
+    /// case's own each move them.
+    #[test]
+    fn a_named_fluid_writes_what_its_numbers_typed_in_write_and_each_word_moves_the_answer() {
+        if let Ok(case) = std::env::var("OFGPU_TEST_FLUID_CASE") {
+            return run_with(Path::new(&case), SHORT).expect("the child's run");
+        }
+        const SHORT: &[&str] = &["-endTime", "0.02", "-writeInterval", "0.01", "-reportEvery", "1000", "-tankHistory"];
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let dir = scratch_dir("slo04b");
+        let shipped = read_case_jsonc(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../cases/nitrogenTankAccurate.jsonc"));
+        let mut v = serde_json::to_value(shipped.expect("the shipped tank reads")).expect("a tree");
+        v["mesh"]["cells"] = json!([25, 20, 1]);
+        v["vof"] = json!({ "fluid": "nitrogen", "pressure": 101325, "phaseChange": { "model": "InterfaceHeat", "layer": "age" },
+            "motion": v["vof"]["motion"] });
+        let place = |tag: &str, v: &Value| {
+            let d = dir.join(tag);
+            std::fs::create_dir_all(&d).expect("a folder");
+            json_case(&d, &v.to_string())
+        };
+        let files = |case: &Path| {
+            let root = case.parent().expect("a folder").join("case_jsonc");
+            let mut f = time_dir_bytes(&root);
+            f.push(("tankHistory".into(), history(&root).expect("a history").into_bytes()));
+            f
+        };
+        let named = place("named", &v);
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", "vof_tests::a_named_fluid_writes_what_its_numbers_typed_in_write_and_each_word_moves_the_answer"])
+            .arg("--nocapture")
+            .env("OFGPU_TEST_FLUID_CASE", &named)
+            .output()
+            .expect("the child runs");
+        let said = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(out.status.success(), "{said}\n{}", String::from_utf8_lossy(&out.stderr));
+        let by_name = files(&named);
+
+        // What the run printed, typed into a case without the name.
+        assert!(said.contains("  nitrogen at 101325 Pa: saturated at 77.35500 K, molar mass 28.01348 g/mol"), "{said}");
+        let mut typed = v.clone();
+        let vof = typed["vof"].as_object_mut().expect("the block");
+        vof.remove("fluid");
+        vof.remove("pressure");
+        vof.insert("phases".into(), json!([{ "name": "nitrogenLiquid" }, { "name": "nitrogenVapour" }]));
+        let mut numbers = 0;
+        for l in said.lines().filter(|l| l.ends_with(" (the table)")) {
+            let (key, value) = l.trim().split_once(" = ").expect("a number");
+            let at = format!("/{}", key.replace(['.', '['], "/").replace(']', ""));
+            let (block, key) = at.rsplit_once('/').expect("a key");
+            let value: f64 = value.split(' ').next().and_then(|n| n.parse().ok()).expect("its value");
+            typed.pointer_mut(block).expect("its block")[key] = json!(value);
+            numbers += 1;
+        }
+        assert_eq!(numbers, 11, "{said}");
+        let run = |tag: &str, v: &Value| {
+            let case = place(tag, v);
+            run_with(&case, SHORT).unwrap_or_else(|e| panic!("{tag}: {e}"));
+            files(&case)
+        };
+        assert!(by_name.len() > 6, "{} files", by_name.len());
+        assert_eq!(first_difference(&by_name, &run("typed", &typed)), None, "the numbers typed in");
+
+        for (tag, ptr, to) in [
+            ("name", "/vof/fluid", json!("oxygen")),
+            ("pressure", "/vof/pressure", json!(103000)),
+            ("own", "/vof/phaseChange/latentHeat", json!(2.5e5)),
+        ] {
+            let (block, key) = ptr.rsplit_once('/').expect("a pointer");
+            let mut w = v.clone();
+            w.pointer_mut(block).expect("the block")[key] = to;
+            let moved = run(tag, &w);
+            assert!(first_difference(&moved, &by_name).is_some(), "{ptr} moved nothing");
+        }
+
+        // The directory: the generated dam break as nitrogen under a warm start.
+        let tank = |tag: &str, text: &str| {
+            let case = energy_dam_break(tag);
+            std::fs::write(case.join("constant").join("transportProperties"), text).expect("write");
+            let alpha = std::fs::read(case.join("0").join("alpha.water")).expect("0/alpha.water");
+            std::fs::write(case.join("0").join("alpha.nitrogenLiquid"), alpha).expect("write");
+            run_with(&case, &["-endTime", "0.004", "-deltaT", "0.0005", "-writeInterval", "0.002", "-reportEvery", "1000"])
+                .unwrap_or_else(|e| panic!("{tag}: {e}"));
+            time_dir_bytes(&case)
+        };
+        let lee = "phaseChangeModel Lee;\nLeeCoeffs { rEvap 1e-4; rCond 1e-4;";
+        let named = tank("slo04bDir", &format!("fluid nitrogen;\npressure 101325;\n{lee} }}\n"));
+        let n = ofgpu::saturation::Fluid::Nitrogen.at_pressure(101325.0).expect("nitrogen at 1 atm");
+        let phase = |p: ofgpu::saturation::Phase| format!("rho {:.8e}; mu {:.8e}; cp {:.8e}; kappa {:.8e};", p.rho, p.mu, p.cp, p.kappa);
+        let typed = tank(
+            "slo04bDirTyped",
+            &format!(
+                "phases (nitrogenLiquid nitrogenVapour);\nnitrogenLiquid {{ {} }}\nnitrogenVapour {{ {} }}\nsigma {:.8e};\n\
+                 {lee} TSat {:.8e}; latentHeat {:.8e}; }}\n",
+                phase(n.liquid), phase(n.vapour), n.sigma, n.t, n.latent
+            ),
+        );
+        assert!(named.len() > 6);
+        assert_eq!(first_difference(&named, &typed), None, "a directory by name");
+        println!("[20.20] F5: {} files of a JSONC case and {} of a directory identical", by_name.len(), named.len());
     }
 
     /// What `ofgpu-vof` prints for `case`: this test binary again, on the one

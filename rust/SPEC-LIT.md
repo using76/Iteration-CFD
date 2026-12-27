@@ -1801,6 +1801,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `layer`, `initialAge`, `strain`, `renewal` in `InterfaceHeatCoeffs` (`src/vof_interface_layer.rs`, SLO-06, §20.17); JSONC `vof.phaseChange` | how the surface's thermal layer is found: `none` (default) by the cells, `age` by its law; `initialAge` the layer's age at a first start, s; `strain` `none` (default) or `resolved`, that of the cells' velocity; `renewal` `breaking` (default) or `none`, of a surface that breaks | `vof_tests::an_interface_heat_run_reads_its_entries_and_moves_the_answer` (both move `alpha.water` and `T`; `meanLayerAge` in the history with `age` alone); §20.12's group G4H | an unknown `layer` (`unsupported`); `initialAge` below 0, or any of the three beside `none` (`unsupported_note`); an unknown `strain` or `renewal` (`unsupported`); `renewal breaking` stated without gravity or a viscosity of the liquid, or beside a closure; a checkpoint without `layerAge`, or without `liquidEnergy` with `renewal breaking`; a turbulence model without `epsilon` and `omega` | `none` (`-permissive`) | `vof_tests::an_interface_heat_run_refuses_what_it_cannot_honour`; `tests/vof_interface_layer.rs` (the §20.17 gates) |
 | `solvers/p_rgh` GAMG keys in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-07) | `solver GAMG`, `preconditioner GAMG` (of PCG or PBiCGStab), and every §141.7 key (`smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `precision`, `mergeLevels`, `agglomerator`, read and refused by the shared reader exactly as §141.7 states), served by a `GamgBackend` of its own; `cacheAgglomeration` with `GamgBackend`'s meaning (§141.8: on, the aggregation kept and each new matrix re-gathered onto it; off, built at every solve) | `solver` and `smoother` by `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `solvers/p_rgh/solver GAMG` and `solvers/p_rgh/smoother` knobs); `cacheAgglomeration` by `vof::tests::the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves` (15 builds against 1); the others have no pair test here, because they are mapped by the shared reader, whose pairs are `tests/gamg_case.rs`'s (§141.7) | as §141.7; `solvers/U/solver`, `solvers/U/preconditioner`, `solvers/T/solver` and `solvers/T/preconditioner` naming GAMG (`unsupported_note`, naming p_rgh and SPEC-LIT 20.10), which before T20-VOF-07 failed at the first solve with `solve_gamg`'s internal-API message; a `u_solver` or `t_solver` naming GAMG in the library (`Error::Config` from `VofControls::validate` / `VofThermal::validate`) | `U`/`T`: PBiCGStab with the diagonal preconditioner for `solver GAMG`, the diagonal preconditioner for `preconditioner GAMG`, the entry's tolerances kept (`-permissive`) | `vof::tests::{the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name, the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves}`; `vof_tests::{a_gamg_entry_on_u_is_a_named_error, a_two_phase_energy_run_refuses_what_it_cannot_honour}`; `tests/vof_gamg.rs` (the §20.10 gates) |
 | `PIMPLE/nOuterCorrectors` and `ddtSchemes/default backward` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-08) | `nOuterCorrectors` 1 to 1024, the passes of §20.11's outer loop; `backward` (a `bounded` prefix read as the scheme): BDF2 on `U` and `T` with the BDF2 mass flux, `alpha` explicit, step 1 Euler | — | `nOuterCorrectors` 0 or above 1024 (`VofControls::validate`); `CoEuler`, `CrankNicolson <θ>`, `steadyState`, `localEuler` and any unparseable name (`unsupported`, menu `Euler`, `backward`); with `backward`: `-restartWrite`/`-restartFrom` and a `phaseChangeModel` (§20.8, §20.9), in the driver and in `Vof::enable_phase_change`; a step ratio above `1 + sqrt(2)` (`Vof::step`) | the scheme refusal: `Euler`; the count and the `backward` refusals are not downgradable | `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `PIMPLE/nOuterCorrectors` and `ddtSchemes/default` knobs); `vof_tests::{a_ddt_scheme_other_than_euler_is_a_named_error, a_zero_outer_corrector_count_is_a_named_error, a_backward_run_refuses_a_checkpoint_by_name, a_backward_run_refuses_phase_change_by_name, a_backward_outer_loop_dam_break_runs_and_reports_its_passes}`; `vof::tests::{a_ddt_scheme_other_than_euler_or_backward_is_refused_by_name_even_when_unparseable, phase_change_refuses_backward}`; `tests/vof_pimple.rs` (the §20.11 gates) |
+| `fluid`, `pressure` in `transportProperties` or `physicalProperties` of `ofgpu-vof` (`src/vof_fluid.rs`, `src/saturation.rs`, SLO-04B, §20.20); JSONC `vof.fluid`, `vof.pressure` | six liquids by name at an absolute pressure, Pa, from the triple point to 0.9 of the critical temperature: `rho`, `mu`, `cp`, `kappa` of both phases, `sigma`, `TSat`, `latentHeat` and `molarMass`, each where the case states none; the start of the run prints every value with where it came from | `vof_tests::a_named_fluid_writes_what_its_numbers_typed_in_write_and_each_word_moves_the_answer` (the name, the pressure, and a number of the case's own) | an unknown name, a pressure that is no number or outside the range, either word without the other (`Error::Config`, not downgradable). Before SLO-04B both entries **were silent** in a directory (read by nothing) and the JSONC keys unknown | — | `vof_fluid::tests` (both routes); `io::case_vof::tests::every_vof_json_key_is_honoured_or_refused_by_name` |
 | the JSONC route of `ofgpu-vof` (`src/io/case_vof.rs`, `src/bin/vof.rs`, T20-VOF-09) | every key of §20.12's table marked honoured | the pairs of §20.12's table | every other key of the format, by its JSONC path (§20.12) | as §20.12 marks them, (P) | `io::case_vof::tests::every_vof_json_key_is_honoured_or_refused_by_name` (a pair or a refusal per key); `vof_tests::the_jsonc_<group>_case_writes_what_its_dictionary_twin_writes` (nine groups, byte for byte) |
 | polyMesh `boundary` `type` (`src/mesh.rs`, `PatchKind::from_type`) | `wall`, `empty`, `symmetry`, `cyclic`, `processor`, `patch` | `mappedWall` → wall; `symmetryPlane` → symmetry; `wedge` is its own kind (§119.1); `cyclicAMI`, `cyclicSlip` → cyclic; `processorCyclic` → processor; unknown → generic | none — a mesh's patch type is a fact about the mesh, not a setting; a `cyclicAMI` pair is imprinted into a conformal one by `io::polymesh` first (§120.13) | — | no test of its own: `from_type` is total, and `io::polymesh` refuses a `cyclic` without a `neighbourPatch` |
 | JSONC `motion` block (`src/io/case_json.rs`, `JsonMotion::lower`; §105.12) | `patches[]` rules `fixed`, `slide`, `move` with a `linear` or `sine` law, and `walls`, in `ofgpu-lowmach` on a transient laminar run | none | an unknown key; a law on `fixed`/`slide`; a `move` without one; a sine period that is not positive; a law that moves nothing; in `ofgpu-lowmach` a steady run, `-restartFrom`, `-restartWrite`, `-heaterPower`, `-sealed`, a turbulence model, `sources`, the `output` block, `-output` other than `foam`, a cyclic pair, a wall whose `U` is not a fixed value, a wall whose `U` value is not its law's velocity at `t = 0`, a moving fixed-velocity patch not in `walls`; the whole block in `ofgpu-k-epsilon`, `ofgpu-sample`, `ofgpu-decompose` | NOT downgradable | `io::case_json::tests::{a_motion_block_lowers_to_its_rule_table, a_motion_law_that_moves_nothing_or_has_no_period_is_refused_by_name, the_motion_reader_refuses_a_law_on_a_fixed_patch_and_a_move_without_one}`; `ofgpu-lowmach`'s `the_motion_block_is_refused_by_name_where_it_cannot_be_honoured` and `the_motion_block_changes_what_the_run_writes_and_the_stroke_follows_its_law` |
@@ -3763,6 +3764,8 @@ differ.
 | `physics.fluid.beta` | - | - | refused |
 | `physics.compressible` | - | - | refused (`ofgpu-compressible` runs it) |
 | `vof` | the block | - | required |
+| `vof.fluid` | a liquid and its vapour by their name (§20.20): their numbers wherever the case states none | `fluid` | honoured; an unknown name, or none beside `vof.pressure`, refused |
+| `vof.pressure` | the tank's absolute pressure, Pa, with `vof.fluid` | `pressure` | honoured; missing beside `vof.fluid`, or outside the fluid's range, refused |
 | `vof.phases` | exactly two, phase 1 first | `phases (a b);` | honoured; any other count refused |
 | `vof.phases[].name` | phase name; phase 1's names `alpha.<name>` | `phases` | honoured; empty, repeated, with a space or a slash refused |
 | `vof.phases[].rho` | density | `<phase>/rho` | honoured; `<= 0` refused |
@@ -3920,7 +3923,7 @@ load through that seam: its own route refuses `physics.compressible`, so
 | test | class | what it holds |
 |---|---|---|
 | `each_group_lowers_to_what_the_dictionary_route_reads` (L-J1) | D | for the nine groups below, every value above, the start fields and the read-back polyMesh are equal in `Debug` text on the two routes |
-| `every_vof_json_key_is_honoured_or_refused_by_name` (L-J2) | D, refusals | the 119 keys of the table: a second legal value moves the field it should, a refused one names its key and this section, a (P) one leaves under `-permissive` what the dictionary route leaves |
+| `every_vof_json_key_is_honoured_or_refused_by_name` (L-J2) | D, refusals | every key of the table (119 at first, two more in §20.20): a second legal value moves the field it should, a refused one names its key and this section, a (P) one leaves under `-permissive` what the dictionary route leaves |
 | `the_alpha_field_and_the_regions_lower_by_preset` (L-J3) | D | the presets, the refusals, and the 80 cells of the column |
 | `a_case_without_the_new_keys_lowers_exactly_as_before` (L-J4) | D | the shipped cases |
 | `the_shipped_dam_break_lowers_and_builds` (L-J6) | D | `cases/damBreak.jsonc` gives the generator's properties, controls and water column |
@@ -5051,8 +5054,9 @@ ran 9.5 % ahead at 200 cells, and E6 gave a ratio of 3.3 to 5.1, most of which
 was the scheme's.
 
 **E6: at rest and at resonance.** Nitrogen at 1 atm (`rho` 806.1 and 4.612, `cp`
-2041 and 1124, `k` 0.146 and 0.0075, `L` 1.992e5, `T_sat` 77.355: **the
-supervisor's textbook values, source to be checked in SLO-04**), 0.1 m of
+2041 and 1124, `k` 0.146 and 0.0075, `L` 1.992e5, `T_sat` 77.355: textbook
+values, *2026-12-27, SLO-04B*, within 0.9 % of §20.20's table but for the
+vapour's `k`, 4.3 % above it), 0.1 m of
 liquid 2 K above `T_sat` in a tank 0.2 m wide, open at the top; five natural
 periods, 2.643 s, swayed by 2 mm at the first mode. The mass evaporated, kg per
 0.01 m of depth, f64, `interfaceGravity mixture`:
@@ -5789,6 +5793,82 @@ an older file, whose time a `single` run had rounded, is read as it is.
 
 *Test*: `tests/clock.rs`; `the_clock_takes_the_steps_it_is_given` in `src/bin/vof.rs`, a million steps against
 `n dt`.
+
+### 20.20 A fluid by its name (SLO-04B)
+
+*Sources:* `ultrafast-mode/THEORY.md` 13, this repository's own, which has the
+equations, the papers each coefficient was read in and the gates; the head of
+`src/saturation.rs` names the same papers. This section adds no equation. No
+GPL-licensed source was consulted.
+
+`fluid nitrogen; pressure 101325;` in `constant/transportProperties` (or
+`physicalProperties`), or JSONC's `vof.fluid` and `vof.pressure`, stand for the
+numbers of a liquid and its vapour at saturation at that absolute pressure, Pa.
+The names are `nitrogen`, `parahydrogen`, `normalHydrogen`, `carbonDioxide`,
+`methane` and `oxygen`. The two words are `ofgpu-ultrafast`'s, and a case that names
+its fluid is read by both programs.
+
+**What a name gives**, each number only where the case states none:
+
+| number | where |
+|---|---|
+| `rho` and `mu` of both phases | always; a phase that states `nu` keeps it, `mu = rho nu` |
+| `cp` and `kappa` of both phases | with the energy equation (`initial.T`, or a start-time `T`) |
+| `sigma` | always |
+| `TSat`, `latentHeat` | with `phaseChange` `Lee` or `InterfaceHeat` |
+| `molarMass` | with `InterfaceHeat` and kinetics `Tanasawa` or `Schrage` |
+| the phases' names | `<fluid>Liquid`, `<fluid>Vapour`, where the case has none; the fraction is then `alpha.<fluid>Liquid` |
+
+What is no property of the fluid stays the case's: Lee's `rEvap` and `rCond`, the
+accommodation coefficient, and Schrage's `pRef`, which is required as before. The
+cavitation models get nothing for their `pSat`, whose level is that of `p`. The
+liquid's thermal expansion is not given: this solver has no use for it.
+
+**How.** `vof_fluid::write_numbers` and `vof_fluid::read_properties` write the
+numbers into the case as it is read, before any of §20.12's readers sees it. The
+table is f64 in both builds; a number of it is rounded to nine digits and becomes a
+`Scalar` by the one conversion a typed number has (§20.12, D9). So a case by name is,
+bit for bit, the case with the printed numbers typed in, in either build. The numbers
+hold for the whole run: nothing is added to a step. The start of a run prints each
+with `(the table)` or `(the case)`, in f64; the lines above it show the build's own.
+
+**Refused**, by the key and with the fluid's range: a name not in the list; a
+pressure under the triple point (`no liquid below the triple point`: carbon dioxide
+under 5.18 bar) or above 0.9 of the critical temperature; `pressure` without `fluid`
+and `fluid` without `pressure`; a value of the wrong kind. None is downgradable. What
+a phase states wrongly itself is refused as without a name.
+
+**One file, two crates.** `src/saturation.rs` is `ultrafast-mode/src/saturation.rs`
+byte for byte; the crates do not depend on one another. A change is made there, where
+the table's own tests are, and copied here.
+
+**The numbers used so far against the table.** Nitrogen at 1 atm of §20.16's E6 and
+of the tests of §20.16 to §20.18, off by, in per cent:
+
+| | `rho` | `mu` | `cp` | `kappa` |
+|---|---|---|---|---|
+| liquid | +0.002 | -0.4 | -0.02 | +0.8 |
+| vapour | -0.003 | -0.8 | +0.007 | **+4.3** |
+
+`sigma` -0.2, `latentHeat` +0.01, `TSat` 5e-6 K. These tests keep their numbers.
+Hydrogen and carbon dioxide have no tank in this solver's tests; THEORY 13.4 has the
+fast solver's, 4.4 % at most.
+
+**The tests** (both builds):
+
+| test | what it holds |
+|---|---|
+| `vof_fluid::tests::the_table_is_the_fast_solver_s_byte_for_byte` | the two files |
+| `vof_fluid::tests::{f1_the_fixed_points, f4_the_curve_is_its_own_inverse}` | triple points and boiling points to 0.05 K, latent heats to 0.5 %; `p_sat(T_sat(p)) = p` to 1e-10 |
+| `vof_fluid::tests::a_name_gives_what_its_numbers_typed_in_give` | JSONC by name, typed in, and a directory by name: the same properties, energy entries and model to the bit |
+| `vof_fluid::tests::a_number_of_the_case_goes_before_the_table_s` | the case's own numbers, and what the run says of them |
+| `vof_fluid::tests::what_a_name_cannot_do_is_refused_by_its_key` | every refusal, both routes |
+| `io::case_vof::tests::the_shipped_nitrogen_tank_lowers_and_reads_in_the_schema` | `cases/nitrogenTankAccurate.jsonc`; the schema asks for the numbers without a name and not with one |
+| `vof_tests::a_named_fluid_writes_what_its_numbers_typed_in_write_and_each_word_moves_the_answer` (`ofgpu-vof`) | the files of three runs of that case, by name, typed in and as a directory; the pressure and the name move them |
+
+**Not claimed.** The bars the table itself missed (THEORY 13.4): `mu` of hydrogen and
+methane, `sigma` of normal hydrogen and carbon dioxide. This solver applies `sigma`,
+which the fast one does not.
 
 ---
 

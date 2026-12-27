@@ -1792,7 +1792,14 @@ pub fn read_case_jsonc(path: &Path) -> Result<JsonCase> {
 /// [`read_case_jsonc`] on text already in memory - what a test that writes
 /// two cases differing in one byte needs.
 pub fn read_case_jsonc_str(text: &str, what: &str) -> Result<JsonCase> {
-    deserialize_value(jsonc_value(text, what)?, what)
+    let mut value = jsonc_value(text, what)?;
+    // SPEC-LIT 20.20: a named fluid's numbers, where the case states none.
+    let named = crate::vof_fluid::write_numbers(&mut value)?;
+    let mut case: JsonCase = deserialize_value(value, what)?;
+    if let Some(vof) = &mut case.vof {
+        vof.named = named;
+    }
+    Ok(case)
 }
 
 /// Parse any JSONC document into any `serde` type, with the same comment and

@@ -1,0 +1,72 @@
+// SPEC-LIT 20.20 - a small tank of liquid nitrogen by its name: a 2-D tank
+// 0.2 m wide and 0.16 m high, 0.1 m of nitrogen at 1 atm under its own vapour,
+// open at the top, the liquid 2 K above saturation, pushed 2 mm to either side
+// at its first natural period of 0.529 s, for one period.
+//
+// Run: ofgpu-vof cases/nitrogenTankAccurate.jsonc -tankHistory
+// The same file runs in ofgpu-ultrafast as it is.
+//
+// vof.fluid and vof.pressure give the density, viscosity, heat capacity and
+// conductivity of both phases, the surface tension, the saturation temperature
+// and the latent heat; the start of the run prints each of them. A number that
+// the case states itself goes before the table's. An example, not a gate: the
+// evaporated mass depends on the mesh (SPEC-LIT 20.16, 20.17).
+{
+  "$schema": "../docs/schema/case-1.json",
+  "name": "nitrogenTankAccurate",
+  "mesh": {
+    "kind": "cartesian",
+    "bounds": { "min": [0, 0, 0], "max": [0.2, 0.16, 0.01] },
+    "cells": [50, 40, 1],
+    "boundaries": {
+      "xmin": "leftWall", "xmax": "rightWall",
+      "ymin": "lowerWall", "ymax": "atmosphere",
+      "zmin": "back", "zmax": "front"
+    }
+  },
+  "physics": {
+    "gravity": [0, -9.81, 0],
+    // Required by the format and read by nothing here (see damBreak.jsonc).
+    "fluid": { "nu": 2.0e-7, "Pr": 0.71, "Prt": 0.85, "TRef": 77.355 },
+    "buoyancy": "densityRatio"
+  },
+  "vof": {
+    "fluid": "nitrogen",
+    "pressure": 101325, // Pa, absolute
+    // "age": the thermal layer under the surface is thinner than a cell.
+    "phaseChange": { "model": "InterfaceHeat", "layer": "age" },
+    "motion": {
+      "centre": [0.1, 0, 0],
+      "rampTime": 0.529,
+      "translation": { "x": [ { "amplitude": 0.002, "period": 0.529 } ] }
+    }
+  },
+  "patches": [
+    { "match": "(back|front)", "kind": "empty" },
+    { "match": "atmosphere", "kind": "open", "p": { "type": "fixedValue", "value": 0 } },
+    { "match": ".*", "kind": "wall", "T": { "type": "zeroGradient" } }
+  ],
+  "initial": {
+    "U": [0, 0, 0], "p": 0, "alpha": 0,
+    "T": 77.355,
+    "regions": [
+      { "box": { "min": [-1, -1, -1], "max": [1, 0.1, 1] }, "alpha": 1, "T": 79.355 }
+    ]
+  },
+  "numerics": {
+    "algorithm": { "kind": "PIMPLE", "correctors": 3 },
+    "ddt": "Euler",
+    "div": {
+      "default": "Gauss upwind",
+      "div(rhoPhi,U)": "Gauss linearUpwind grad(U)"
+    },
+    "grad": "Gauss linear",
+    "laplacian": { "snGrad": "uncorrected", "nonOrthogonalCorrectors": 0 },
+    "relaxation": { "U": 1 },
+    "solvers": [
+      { "match": "p_rgh", "solver": "PCG", "preconditioner": "DIC", "tolerance": 1e-8, "relTol": 0.001, "maxIter": 2000 },
+      { "match": "(U|T)", "solver": "PBiCGStab", "preconditioner": "diagonal", "tolerance": 1e-8, "relTol": 0, "maxIter": 200 }
+    ]
+  },
+  "run": { "endTime": 0.529, "deltaT": 0.0005, "maxDeltaT": 0.002, "adjustTimeStep": true, "maxCo": 0.4 }
+}
