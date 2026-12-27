@@ -49,6 +49,19 @@
 //!   -rigidBody FILE   the whole mesh moves as one rigid body, driven by the
 //!                     flow and by jet thrusters (SPEC-LIT §161); transient,
 //!                     laminar or a RAS model verified there (§161.16)
+//!
+//!   -backend NAME     who solves the pressure (SPEC-LIT §161.28):
+//!                     pbicgstab (default) - the case's own solvers/p. On a
+//!                     full Cartesian box give that entry `preconditioner
+//!                     cartesianMG`;
+//!                     amgx - NVIDIA AMGX, PCG with one V cycle of
+//!                     aggregation AMG, to the case's tolerance, relTol and
+//!                     maxIter: for large meshes that are no box. Needs a
+//!                     build with --features amgx and the AMGX library
+//!   -pLog FILE        one CSV row a pressure solve: step, solve, backend,
+//!                     iterations, first and last residual (SPEC-LIT §8.4),
+//!                     converged, seconds; -backend amgx writes pSolve.csv
+//!                     beside the results without it
 //! ```
 //!
 //! Written from `ofgpu SPEC-LIT.md` sections 25 (the low-Mach formulation)
@@ -245,8 +258,10 @@ use ofgpu::models::{
 };
 use ofgpu::momentum::{BuoyancyCoeffs, BuoyancyForm, MomentumControls};
 use ofgpu::monitor::{HalfColumn, Monitor, PressureForm, Program, Traction, View};
-use ofgpu::pressure::{PbicgstabBackend, PressureBackend, SystemProbe};
+use ofgpu::ldu::GpuLduMatrix;
+use ofgpu::pressure::{AmgxBackend, PbicgstabBackend, PressureBackend, SystemProbe};
 use ofgpu::simple::{Simple, SimpleControls};
+use ofgpu::solver::SolverPerformance;
 use ofgpu::turbulence::FlowState;
 use ofgpu::timescheme::DdtScheme;
 use ofgpu::progress::At;
@@ -323,6 +338,10 @@ struct Options {
     /// `-rigidBody FILE` - SPEC-LIT 161: the whole mesh moves as one rigid
     /// body; the file is the body, its patches and its thrusters.
     rigid_body: Option<PathBuf>,
+    /// `-backend pbicgstab|amgx` - SPEC-LIT §161.28: who solves the pressure.
+    backend: PBackend,
+    /// `-pLog FILE` - SPEC-LIT §161.28: one CSV row per pressure solve.
+    p_log: Option<PathBuf>,
     /// Which of `-output`, `-writeInterval`, `-writeEvery`, `-restartWrite`
     /// this command line actually NAMED - SPEC-LIT §44.6.
     ///
@@ -346,8 +365,207 @@ fn usage() {
     eprintln!(
         "usage: ofgpu-lowmach <case> [-iters N] [-check N] [-endTime T] [-deltaT dt]\n       \
          [-sealed] [-p0 PA] [-heaterPower W] [-output LIST]\n       \
-         [-writeInterval W] [-writeEvery N] [-restartWrite N] [-restartFrom FILE] [-rigidBody FILE] [-monitor FILE] [-permissive]"
+         [-writeInterval W] [-writeEvery N] [-restartWrite N] [-restartFrom FILE] [-rigidBody FILE] [-monitor FILE] [-permissive]\n       \
+         [-backend pbicgstab|amgx] [-pLog FILE]"
     );
+}
+
+/// SPEC-LIT §161.28: the p equation's solver, `-backend`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PBackend {
+    /// `pbicgstab`, the default: [`PbicgstabBackend`], which honours the
+    /// case's `solvers/p` (PCG, PBiCGStab or GAMG) - the run every case
+    /// made before the flag existed. The name is `ofgpu-buoyant`'s.
+    Native,
+    /// `amgx`: [`AmgxBackend::for_case`], the case's stopping rule carried.
+    Amgx,
+}
+
+impl PBackend {
+    /// `ofgpu-buoyant`'s names, the two this driver runs; the other three
+    /// are refused by name, each with its reason.
+    fn from_name(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "pbicgstab" | "pbicg" => Ok(Self::Native),
+            "amgx" => Ok(Self::Amgx),
+            "auto" => Err(Error::Config(
+                "-backend auto: ofgpu-lowmach does not measure backends - name one: \
+                 pbicgstab (the case's own solvers/p) or amgx (SPEC-LIT §161.28)"
+                    .to_string(),
+            )),
+            "fft" | "cufft" => Err(Error::Config(
+                "-backend fft: the cuFFT backend inverts a constant-coefficient Poisson \
+                 operator on a uniform Cartesian box, and the low-Mach p equation's \
+                 coefficient rho rAU varies from cell to cell; use pbicgstab or amgx \
+                 (SPEC-LIT §161.28)"
+                    .to_string(),
+            )),
+            "gamg" => Err(Error::Config(
+                "-backend gamg: the native GAMG is the case's own `solver GAMG;` (or \
+                 `preconditioner GAMG;`) under solvers/p, which -backend pbicgstab \
+                 already honours (SPEC-LIT §141.7, §161.28)"
+                    .to_string(),
+            )),
+            other => Err(Error::Config(format!(
+                "-backend takes pbicgstab|amgx, got \"{other}\" (SPEC-LIT §161.28)"
+            ))),
+        }
+    }
+}
+
+/// SPEC-LIT §161.28: `-backend amgx` refused by name before the mesh is
+/// read - a binary built without the `amgx` feature, or no AMGX library
+/// where SPEC-LIT 141.20's search looks.
+fn refuse_amgx_unavailable() -> Result<()> {
+    if !AmgxBackend::compiled_in() {
+        return Err(Error::Config(
+            "-backend amgx: this ofgpu-lowmach was built without the `amgx` Cargo \
+             feature, which is off by default; rebuild with `cargo build --release \
+             --features amgx` and point AMGX_DLL at amgxsh.dll (SPEC-LIT §141.20, §161.28)"
+                .to_string(),
+        ));
+    }
+    #[cfg(feature = "amgx")]
+    if let Err(reason) = ofgpu::pressure::amgx::library() {
+        return Err(Error::Config(format!(
+            "-backend amgx: {reason} (SPEC-LIT §141.20, §161.28)"
+        )));
+    }
+    Ok(())
+}
+
+/// SPEC-LIT §161.28: the run's pressure backend, and `-pLog`'s one CSV row
+/// per solve. Without a log every call goes straight through to `inner`;
+/// with one, the device is synchronised before the solve so the row's
+/// seconds are the solve's own.
+struct PLogged {
+    inner: Box<dyn PressureBackend>,
+    log: Option<PLog>,
+}
+
+struct PLog {
+    out: std::io::BufWriter<std::fs::File>,
+    path: PathBuf,
+    step: usize,
+    solve: usize,
+    rows: usize,
+}
+
+impl PLogged {
+    fn new(inner: Box<dyn PressureBackend>, log: Option<&Path>) -> Result<Self> {
+        use ofgpu::error::IoContext;
+        use std::io::Write;
+        let log = match log {
+            Some(path) => {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir).path(dir)?;
+                }
+                let f = std::fs::File::create(path).path(path)?;
+                let mut out = std::io::BufWriter::new(f);
+                writeln!(
+                    out,
+                    "step,solve,backend,iterations,initial_residual,final_residual,converged,seconds"
+                )
+                .path(path)?;
+                Some(PLog { out, path: path.to_path_buf(), step: 0, solve: 0, rows: 0 })
+            }
+            None => None,
+        };
+        Ok(Self { inner, log })
+    }
+
+    /// The time step the next solves belong to.
+    fn begin_step(&mut self, step: usize) {
+        if let Some(l) = self.log.as_mut() {
+            l.step = step;
+            l.solve = 0;
+        }
+    }
+}
+
+impl PressureBackend for PLogged {
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn applicable(&self, probe: &SystemProbe) -> bool {
+        self.inner.applicable(probe)
+    }
+
+    fn why_not(&self, probe: &SystemProbe) -> String {
+        self.inner.why_not(probe)
+    }
+
+    fn setup(&mut self, gpu: &Gpu, hm: &HostMesh, m: &GpuMesh, probe: &SystemProbe) -> Result<()> {
+        self.inner.setup(gpu, hm, m, probe)
+    }
+
+    fn solve(
+        &mut self,
+        gpu: &Gpu,
+        p: &mut DevBuf<Scalar>,
+        a: &GpuLduMatrix,
+        m: &GpuMesh,
+    ) -> Result<SolverPerformance> {
+        use ofgpu::error::IoContext;
+        use std::io::Write;
+        let Some(l) = self.log.as_mut() else {
+            return self.inner.solve(gpu, p, a, m);
+        };
+        gpu.sync()?;
+        let t0 = Instant::now();
+        let perf = self.inner.solve(gpu, p, a, m)?;
+        gpu.sync()?;
+        let secs = t0.elapsed().as_secs_f64();
+        writeln!(
+            l.out,
+            "{},{},{},{},{:.6e},{:.6e},{},{:.6}",
+            l.step,
+            l.solve,
+            self.inner.name(),
+            perf.n_iterations,
+            f64::from(perf.initial_residual),
+            f64::from(perf.final_residual),
+            u8::from(perf.converged),
+            secs
+        )
+        .path(&l.path)?;
+        l.solve += 1;
+        l.rows += 1;
+        Ok(perf)
+    }
+
+    #[cfg(feature = "single")]
+    fn refined_solution(&self) -> Option<&DevBuf<f64>> {
+        self.inner.refined_solution()
+    }
+
+    fn set_agreement_trial(&mut self, on: bool) {
+        self.inner.set_agreement_trial(on)
+    }
+
+    fn set_trial_tolerance(&mut self, tolerance: Scalar) {
+        self.inner.set_trial_tolerance(tolerance)
+    }
+
+    fn setup_secs(&self) -> Option<f64> {
+        self.inner.setup_secs()
+    }
+
+    fn controls_note(&self) -> Option<String> {
+        self.inner.controls_note()
+    }
+
+    fn run_summary(&self) -> Option<String> {
+        let log = self
+            .log
+            .as_ref()
+            .map(|l| format!("p solves: {} row(s) in {} (SPEC-LIT §161.28)", l.rows, l.path.display()));
+        match (self.inner.run_summary(), log) {
+            (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+            (a, b) => a.or(b),
+        }
+    }
 }
 
 fn parse_time(flag: &str, s: &str) -> Result<f64> {
@@ -380,6 +598,8 @@ fn parse(args: &[String]) -> Result<Options> {
         restart_write: None,
         restart_from: None,
         rigid_body: None,
+        backend: PBackend::Native,
+        p_log: None,
         output_flags: Vec::new(),
         monitor: None,
         snapshot: false,
@@ -437,6 +657,8 @@ fn parse(args: &[String]) -> Result<Options> {
             }
             "-restartFrom" => o.restart_from = Some(PathBuf::from(next_arg(args, &mut i)?)),
             "-rigidBody" => o.rigid_body = Some(PathBuf::from(next_arg(args, &mut i)?)),
+            "-backend" => o.backend = PBackend::from_name(&next_arg(args, &mut i)?)?,
+            "-pLog" => o.p_log = Some(PathBuf::from(next_arg(args, &mut i)?)),
             "-monitor" => o.monitor = Some(PathBuf::from(next_arg(args, &mut i)?)),
             "-permissive" => {
                 ofgpu::io::contract::set_permissive(true);
@@ -2612,6 +2834,11 @@ fn lowmach_buoyancy_form(f: BuoyancyForm) -> Result<BuoyancyForm> {
 
 fn run(o: &Options) -> Result<RunEnd> {
     let t_total = Instant::now();
+    // SPEC-LIT §161.28: before the card and the mesh, so a missing feature
+    // or library costs nothing.
+    if o.backend == PBackend::Amgx {
+        refuse_amgx_unavailable()?;
+    }
 
     let gpu = Gpu::new(0)?;
     println!("{}", device_banner(&gpu, "lowmach")?);
@@ -3915,7 +4142,17 @@ fn run(o: &Options) -> Result<RunEnd> {
         );
     }
 
-    let mut backend = PbicgstabBackend::new(simple_ctrl.p_solver);
+    // SPEC-LIT §161.28: the default is the case's own solver, as it was.
+    let inner: Box<dyn PressureBackend> = match o.backend {
+        PBackend::Native => Box::new(PbicgstabBackend::new(simple_ctrl.p_solver)),
+        PBackend::Amgx => Box::new(AmgxBackend::for_case(&simple_ctrl.p_solver)?),
+    };
+    let p_log_path = match (&o.p_log, o.backend) {
+        (Some(path), _) => Some(path.clone()),
+        (None, PBackend::Amgx) => Some(output_root(&o.case_path).join("pSolve.csv")),
+        (None, PBackend::Native) => None,
+    };
+    let mut backend = PLogged::new(inner, p_log_path.as_deref())?;
     backend.setup(&gpu, &hm, &mesh, &SystemProbe::default())?;
     if let Some(n) = backend.controls_note() {
         println!("{n}");
@@ -4324,6 +4561,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         }
 
         let is_final = transient; // one outer corrector - see the module doc
+        backend.begin_step(step);
         let tfields = turb.output_fields();
         let report = outer_iteration(
             &gpu,
@@ -4641,6 +4879,9 @@ fn run(o: &Options) -> Result<RunEnd> {
     };
 
     mem.sample(&gpu)?;
+    if let Some(line) = backend.run_summary() {
+        println!("{line}");
+    }
     println!("done in {} s", g(t_total.elapsed().as_secs_f64()));
     println!("{}", mem.describe(hm.n_cells));
 
@@ -5696,6 +5937,35 @@ mod lowmach_tests {
         std::iter::once("ofgpu-lowmach".to_string())
             .chain(v.iter().map(|s| (*s).to_string()))
             .collect()
+    }
+
+    /// SPEC-LIT §161.28: `-backend` takes the two of `ofgpu-buoyant`'s names
+    /// this driver runs and refuses the other three by name; the default is
+    /// the case's own solver; `-pLog` is a path; and a build without the
+    /// `amgx` feature refuses `amgx` before the card.
+    #[test]
+    fn the_backend_flag_takes_two_names_and_refuses_three_by_name() {
+        let o = parse(&argv(&["case"])).expect("a bare case path");
+        assert_eq!(o.backend, PBackend::Native);
+        assert!(o.p_log.is_none());
+        for (name, want) in [("pbicgstab", PBackend::Native), ("PBiCG", PBackend::Native), ("amgx", PBackend::Amgx)] {
+            assert_eq!(parse(&argv(&["case", "-backend", name])).expect(name).backend, want);
+        }
+        for (name, needle) in [
+            ("auto", "does not measure"),
+            ("fft", "cuFFT"),
+            ("gamg", "solver GAMG"),
+            ("nope", "pbicgstab|amgx"),
+        ] {
+            let e = parse(&argv(&["case", "-backend", name])).expect_err(name).to_string();
+            assert!(e.contains(needle) && e.contains("161.28"), "{e}");
+        }
+        let o = parse(&argv(&["case", "-pLog", "p.csv"])).expect("-pLog");
+        assert_eq!(o.p_log, Some(PathBuf::from("p.csv")));
+        if !AmgxBackend::compiled_in() {
+            let e = refuse_amgx_unavailable().expect_err("no feature").to_string();
+            assert!(e.contains("`amgx` Cargo feature"), "{e}");
+        }
     }
 
     #[test]

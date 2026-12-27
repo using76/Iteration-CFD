@@ -73303,6 +73303,203 @@ before the time loop, instead of every step; the comparison covers it.
 * The lateral demand is evaluated at the step's start and held over the step in body axes (the
   zero-order hold of §161.18). Version 2's limits (§161.18) stand.
 
+### 161.28 The pressure solve on AMGX: `-backend`, the case's stopping rule, the kept hierarchy
+
+`No GPL-licensed source was consulted.` `ofgpu-lowmach -backend amgx` solves the pressure on NVIDIA AMGX
+(T20-SPD-03b), with or without `-rigidBody`. It was written on a branch for the roadster of §161.19 and measured there (§161.30).
+§161.24 to §161.27 belong to a part of that branch that is not merged, a ground immersed in the moving
+mesh, and §161.29, the step's report made on the card, is §93.5's here: these five numbers are left free.
+Written for `src/pressure/amgx.rs`, `src/bin/lowmach.rs` and `tests/amgx.rs`. Sources: **Naumov, M. et al. (2015), "AmgX: a library for GPU
+accelerated algebraic multigrid and preconditioned iterative methods", *SIAM J. Sci. Comput.* 37(5)
+S602-S626, doi:10.1137/140980260** (AMGX's split into a set-up and a solve phase, its classical and its
+aggregation AMG), and **NVIDIA AMGX 2.5.0's reference manual** (`doc/AMGX_Reference.pdf`): §2.3 General
+Settings (`convergence`: "ABSOLUTE tests whether the norm of the residual is less than tolerance"; `norm`
+L1, L2 or LMAX; `tolerance`; `max_iters`; `monitor_residual`; `determinism_flag`: "AMGX often relies on
+randomized algorithms ... When this value is set to 1, the algorithms will be tuned such that the results
+should be deterministic and repeatable"), §2.6 Aggregation Multigrid (plain, unsmoothed aggregation by
+graph matching, selectors `SIZE_2`, `SIZE_4`, `SIZE_8`; less memory than classical AMG and numerically
+weaker, its iteration count growing with the problem size), and the API pages of `AMGX_solver_solve`
+(the solve starts from `sol` and ends at `max_iters` or at the convergence test). §141.20's run-time load
+and §141.21's kept structure are reused unchanged. No AMGX source was read for this unit; nothing of
+AMGX is reproduced. **ORIGINAL**: the stopping-rule mapping, the kept hierarchy's test, the choice of
+method and the log.
+
+**Which to take.** On a full box `preconditioner cartesianMG` (§20.18); on any other mesh `-backend amgx` from
+about a million cells on, and from about two hundred thousand where thin cells lie along the walls; else the case's `DIC`.
+§161.30 has the times this rests on;
+the two sizes are read between a few meshes, not found by a search.
+
+**The flag.** `-backend NAME`, `ofgpu-buoyant`'s names:
+
+| name | what runs |
+|---|---|
+| `pbicgstab` (or `pbicg`), the default | `PbicgstabBackend`, which honours the case's `solvers/p` (PCG, PBiCGStab or GAMG, §13.4, §141.7, and `cartesianMG`, §20.18) - the only path before the flag, unchanged |
+| `amgx` | `AmgxBackend::for_case`: AMGX on the `p` equation with the case's `tolerance`, `relTol` and `maxIter` |
+| `auto` | refused by name: this driver does not measure backends |
+| `fft` | refused by name: the cuFFT backend inverts a constant-coefficient operator on a uniform box, and the low-Mach `p` equation's coefficient `rho rAU` varies from cell to cell |
+| `gamg` | refused by name: the native GAMG is the case's own `solver GAMG;`, which `pbicgstab` already honours |
+
+`amgx` is refused by name, before the card is opened, when the binary was built without the `amgx`
+Cargo feature ("rebuild with `cargo build --release --features amgx` and point AMGX_DLL at amgxsh.dll")
+and when §141.20's search finds no library (its "AMGX library not loaded: tried ..." string). It is also
+refused, by name, for a `p` entry with `minIter > 0` (AMGX has no minimum), `maxIter < 1`, or neither
+`tolerance` nor `relTol` positive, for one that names `preconditioner cartesianMG` (two answers to one question),
+and at any solve whose matrix fails §48.3's symmetry test (AMGX runs
+conjugate gradients). `ofgpu-buoyant` refuses `-graph` with any backend but `pbicgstab` because a CUDA
+graph cannot record AMGX's host round trips; `ofgpu-lowmach` captures nothing (it has no `-graph` and no
+capture path), so there is no combination of that kind to refuse here. One AMGX session lives in a
+process at a time (`AMGX_initialize` refuses a second while the first is alive); the driver makes one.
+Any other `solver` or `preconditioner` of the entry is left unread, and so is `checkInterval`; the run says so in the line
+that names the library. A closure's wall distance is solved with `p`'s entry by the native solver, as before.
+
+**The stopping rule.** The native solvers stop on §8.4's normalised residual: with `nf` §8.4's factor of
+the solve's initial `x0` and `r = b - A x`, `solConvergenceTest` stops at the first check where
+`||r||_1 <= tolerance nf` or, `relTol` being positive, `||r||_1 <= relTol ||r0||_1`. That is one
+absolute threshold per solve,
+
+```
+tau = max( tolerance nf , relTol ||b - A x0||_1 )      (relTol > 0)
+tau = tolerance nf                                     (relTol = 0)                                (161.28a)
+```
+
+AMGX documents one test against one tolerance fixed when its solver is created, so the solve is handed to
+it scaled:
+
+```
+A y = b / tau ,   y0 = x0 / tau ;   norm L1, convergence ABSOLUTE, tolerance 1, max_iters maxIter
+stop at the first k with  ||b/tau - A y_k||_1 < 1 ;   x = tau y                                  (161.28b)
+```
+
+Conjugate gradients with a fixed linear preconditioner are equivariant under scaling `b` and `x0`
+together: `r0`, `z0` and `p0` scale by `1/tau`, every `alpha` and `beta` is a ratio of two products that
+scale alike and is unchanged, and `y_k = x_k / tau`. The V cycle is linear in its input (fixed sweeps of a
+linear smoother, a direct coarsest solve). So AMGX's iterates are the unscaled iterates divided by `tau`,
+up to round-off, and its ABSOLUTE test on them is `||b - A x_k||_1 < tau` - the native test, `<` for
+`<=`, which differ only at equality. When `||r0||_1 <= tau` already, AMGX is not called and `x` is left
+as it is, which is the native solver's test at iteration 0. The matrix itself is not scaled.
+
+**The kept hierarchy.** §141.21 re-sets up on every solve. Because the matrix is not scaled, a solve can
+tell whether it has changed:
+
+```
+sum_j | val_j - val_set,j | == 0   ->   no upload, no set-up: AMGX solves on the hierarchy it holds  (161.28c)
+otherwise                          ->   AMGX_matrix_replace_coefficients, AMGX_solver_resetup (§141.21)
+```
+
+`val` is the CSR value array `lduCsrFill` gathers every solve and `val_set` a device copy of the values of
+the last set-up. The sum is zero only when every difference is a signed zero, and a NaN anywhere makes it
+NaN, so (161.28c) keeps the hierarchy exactly when the matrix is the one it was built from. Within a PISO
+time step the `p` matrix's coefficient is the step's `rho_f rAU_f` (one momentum assembly, one density per
+step), so the solves of a step (four with two correctors and one non-orthogonal correction each) share it: one set-up
+per step. A steady run has a new matrix every iteration.
+
+**A closed room.** With no fixed pressure anywhere the matrix is singular, and the dense LU of the last level
+divides by what rounding left there: on §141.20.1's box without its open side the solve took 126 iterations to 1e-10 and
+ended at 2.9 times the threshold, its own residual having drifted from the true one. So the first cell is held. With `d` its diagonal,
+
+```
+A' = A + d e_0 e_0^T ,   b' = b + d x0_0 e_0                                                      (161.28d)
+```
+
+is what AMGX gets. `A'` is not singular, and where `sum b = 0`, which a singular `A` needs to have an answer
+at all, its answer is the one of `A x = b` that keeps the first cell's initial value. Whether a matrix is
+singular is asked once a run, at the first solve that iterates: no row's sum is above 1e-11 of its diagonal
+(1e-5 under `single`). That reads two fields; after it a solve of a closed room reads three numbers more.
+The residual reported stays that of `A` and `b`.
+
+**The residuals reported.** After AMGX, `x = tau y` and the native kernels form `||b - A x||_1`, so the
+solve reports §8.4's initial `||r0||_1 / nf` and final `||r||_1 / nf` - the numbers PCG and PBiCGStab
+report, from the same kernels - and `converged` is the native test on that final sum, not AMGX's status.
+The `|p| res` of the iteration line is therefore the same measure under both backends.
+
+**The method** (`CASE_METHOD`, *DESIGN*): conjugate gradients preconditioned by one V cycle of
+aggregation AMG (`algorithm=AGGREGATION`, `selector=SIZE_8`), one block-Jacobi sweep before and after on
+every level - a symmetric cycle, which conjugate gradients need - and a dense LU on the coarsest level;
+`structure_reuse_levels=-1` as §141.21; `determinism_flag=1`. Classical AMG (§141.20's `DEFAULT_CONFIG`)
+was measured beside it, on the branch, on the roadster drop (709 260 cells, 10 steps, the card shared with a production
+run): classical takes 3.8 iterations a solve and aggregation 16, but classical's re-set-up took 167 ms and
+aggregation's 35 ms, and classical held about 1.7 GB of device memory beyond the native run against
+aggregation's 0.8 GB, which a 2.71 M-cell case next to the 9-10 GB of the native solver cannot afford.
+`SIZE_4` and `SIZE_2` took fewer iterations (12.8, 11.1) and were no faster a step within the shared
+card's noise, `SIZE_2`'s re-set-up the slowest of the three (54 ms); `SIZE_8` coarsens fastest and so
+holds the smallest hierarchy. Two sweeps (`SIZE_8`) gained nothing. Without `determinism_flag` two runs
+of one case took different iteration counts and wrote different `k`, `omega` and `nut`; with it they took
+the same counts, at no cost measurable here, and two 10-step runs wrote the same fields (a 40-step pair did
+not quite, §161.30's limits). The method can be replaced for experiments by `OFGPU_AMGX_CONFIG` (an AMGX configuration string whose main solver is
+scoped `main`); the four stopping keys of (161.28b) are always dropped from it and the case's appended.
+
+**The log.** Each `p` solve can write one CSV row - `step, solve, backend, iterations,
+initial_residual, final_residual, converged, seconds` - with `-pLog FILE` under either backend, the
+residuals in §8.4's measure; `-backend amgx` writes `pSolve.csv` beside the results without the flag. With a log the
+card is synchronised before each solve so the row's seconds are the solve's own; without one every call
+goes straight through. At the end of a run AMGX prints its set-ups (§141.21's line) and a second line:
+the solves, how many met the test before an iteration, how many kept the hierarchy (161.28c), the mean and
+largest iteration count, the mean `AMGX_solver_solve` time, and how many final residuals lie above
+(161.28a)'s threshold, with the worst ratio.
+
+**Under `single`.** AMGX runs in dFFI (§141.20): matrix and vectors in float, the native kernels of
+(161.28a) and the report in the build's own precision. The native PCG under `single` is refined to an
+f64 residual (§118.4); the AMGX solve is not refined, so its answer is the float solve's.
+
+**`ofgpu-buoyant`**'s `-backend amgx` is §141.20's: AMGX's own configuration to 1e-12, with `solvers/p` unread. It
+does not take the case's rule.
+
+### 161.30 The tests and the measurements of §161.28, and their limits
+
+| test | bar | measured |
+|---|---|---|
+| `lowmach_tests::the_backend_flag_takes_two_names_and_refuses_three_by_name` | the default, two names, three refusals naming this section, `-pLog`; a build without the feature refuses `amgx` naming the feature | passed |
+| `pressure::amgx::tests::the_case_rule_carries_the_controls_and_refuses_what_it_cannot`, `the_case_config_keeps_the_method_and_appends_the_case_rule` | the controls carried, (161.28a)'s branches, four refusals, the line a run prints; the method's keys kept and the four stopping keys the case's | passed, with the feature and without |
+| `tests/amgx.rs` `the_case_rule_stops_where_the_native_test_does`, §141.20.1's 82,320 cells, `tolerance` 1e-9 (f64) and 1e-6 (single), `relTol` 0.01 | the first residual the native's to 1e-6; every last one within (161.28a); an unchanged matrix keeps its hierarchy and a changed one re-sets it up; with `tolerance` 1 no call and `x` unmoved | f64: 27 iterations against 96, again 18, another matrix 15, all within. `single`: 23 against 97; the second solve **MISSED**, 1.25e-5 against 1e-6 |
+| `tests/amgx.rs` `a_closed_room_is_solved_to_the_case_rule`, the same box closed, `relTol` 0, `tolerance` 1e-10 (f64) and 1e-4 (single) | converged; the answer DIC's about its mean to 1e-8 and 1e-2; at most a quarter more iterations than with the open side | f64: 73 iterations against 79 with the open side and 231 of DIC, 3.8e-10 about the mean; without (161.28d) 126, ending at 2.9e-10, not converged. `single`: 27 against 37 and 120, 5.5e-4 |
+
+**The same answer.** The straight pipe of `cases/pipe_tet_L1` (Re 100, laminar, 179,955 tetrahedra and prisms
+fitted to the wall), every tolerance at 1e-10 with `relTol` 0, 60 iterations: `-backend amgx` against PCG with `DIC`
+parts by 2.6e-10 of its range in `U`, 1.3e-10 in `p` and 2.7e-11 in the fluxes, with 43 iterations of `p` a solve against
+396. The same pipe closed at both ends and stirred by one of them, 40 iterations: 3.4e-11, 1.9e-11 and 2.5e-11, with
+45 against 358. On the box with a car cut out of its cells (k-epsilon, 313,967 cells), 40 iterations: 3.2e-10 in `U` and at most 1.6e-10 in
+the other fields, 65 against 322. Every solve met its tolerance.
+
+**What it saves.** RTX 5070 Ti, f64, the cases' own entries (`tolerance` 1e-8, `relTol` 0.01), 13 steady iterations (9 at 2.7
+million cells) by turns in five pairs, seconds between the lines of two iterations, medians of the last two
+thirds. Other programs held the card at 98 % throughout, so a time is good to a factor of two and a ratio not much better:
+
+| mesh | solver | s an iteration, median | iterations of `p`, mean | DIC over it, the pairs | median | card memory, MiB |
+|---|---|---|---|---|---|---|
+| pipe, tetrahedra and wall prisms, 179,955 | DIC | 0.391 | 117 | | | 362 |
+| | `amgx` | 0.214 | 7.9 | 1.64 3.19 1.32 1.83 1.69 | **1.69** | 932 |
+| box with a car cut out, 313,967 | DIC | 0.206 | 113 | | | 844 |
+| | `amgx` | 0.282 | 13.9 | 1.35 0.57 0.57 1.05 0.97 | **0.97** | 1588 |
+| | `solver GAMG` | 1.62 | 26.6 | 0.11 (one run) | | 972 |
+| | PCG with `GAMG` | 1.30 | 10.6 | 0.13 (one run) | | 972 |
+| the same box, 2,680,562 | DIC | 3.19 | 240 | | | 12,374 |
+| | `amgx` | 1.16 | 19.4 | 0.91 3.05 2.78 2.56 3.85 | **2.78** | 14,420 |
+| the full box, 314,432 | DIC | 0.276 | 132 | | | 844 |
+| | `amgx` | 0.335 | 17.0 | 0.64 1.19 0.64 0.71 0.82 | **0.71** | 1588 |
+| | `cartesianMG` | 0.117 | 3.9 | 1.79 3.30 2.29 1.97 2.36 | **2.29** | 908 |
+
+The native GAMG builds its levels anew from a host copy of every matrix (§141.7); how much of its time that is was not profiled. The
+memory is the change of the whole card's, so other programs move it; at 2.7 million cells the card was nearly full.
+In kernels alone AMGX takes 0.55 of DIC's time on the 313,967 cells (0.69 s against 1.25 in 13 iterations, `nsys`) and 0.54 on the pipe
+(0.38 against 0.70), but it waits for the card 222 and 173 times an iteration, and on a card that
+others share each wait costs a turn. On a free card it should gain from fewer cells on; that was not measured.
+
+**On the branch**, on a free card: the roadster drop (`-rigidBody`, 2,705,317 cells, kOmegaSST, a ground immersed in the mesh),
+40 steps of four solves, took 0.426 s a step with `amgx` against 1.143 s with `DIC`, 2.7 times as fast, with 15.5
+against 86 iterations a solve and 1786 MiB more memory. On a card shared with a production run the same drop without the ground, 709,260 cells, took
+0.805 s against 1.153, 1.43 times as fast. That program is not this tree's, and the case is no longer at hand: it was not run again.
+
+**Known limits.**
+
+* **Aggregation's iterations grow with the mesh** (the manual's §2.6): 13.9 on 314 thousand cells, 19.4 on 2.7 million.
+* **Memory**: 570 to 740 MiB more on the two small meshes and about 2 GB at 2.7 million cells, for the hierarchy, the native
+  workspace, `b/tau`, `x/tau` and two copies of the CSR values.
+* **Not bitwise reproducible.** On the branch two runs took the same iteration counts and wrote `p` that differed by 9.7e-8 of
+  itself; so did two runs with DIC.
+* **One AMGX session per process**, and its solve is opaque to the capture registry (`src/pressure/amgx.rs` stays Refused, §141.20).
+* **`single` - MISSED.** The AMGX answer is the float solve's, not refined: it stops on AMGX's own float residual, and the native measure
+  of the answer can lie above (161.28a)'s threshold. Such a solve reports itself unconverged. The f64 build is the one to run.
+
 ## 162. Vreman, Sigma and kEqn — three more subgrid models (T20-TRB-04)
 
 T20-TRB-04a (2026-12-19) adds two algebraic subgrid viscosities to the `Les` type of §6.5: Vreman (2004) and

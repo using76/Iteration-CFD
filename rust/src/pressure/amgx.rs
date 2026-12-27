@@ -73,6 +73,24 @@
 //! copies with `cudaMemcpyDefault`, which under unified addressing accepts a
 //! device pointer. So the matrix goes device to device.
 //!
+//! # The case's stopping rule (SPEC-LIT §161.28)
+//!
+//! [`AmgxBackend::for_case`] is the backend `ofgpu-lowmach -backend amgx`
+//! builds: [`CASE_METHOD`] - PCG preconditioned by one V cycle of
+//! aggregation AMG - stopped by the case's own rule. The native solver stops
+//! when `||b - A x||_1 <= max(tolerance * nf, relTol * ||b - A x0||_1)`,
+//! with `nf` SPEC-LIT §8.4's normalisation, and AMGX documents only an
+//! ABSOLUTE test against one tolerance fixed when the solver is created. So
+//! each solve forms `nf` and the initial residual with the native kernels,
+//! takes that threshold `tau` (161.28a), hands AMGX
+//! `A y = b / tau` from `y0 = x0 / tau`, asks for `||b/tau - A y||_1 < 1`
+//! and takes `x = tau y` (161.28b). The matrix is not scaled, so a matrix
+//! that has not changed since the last set-up - the PISO correctors of one
+//! time step share it - keeps its hierarchy without a set-up (161.28c). A
+//! closed room's matrix is singular and is grounded at one cell (161.28d).
+//! The solve's residuals are measured again with the native kernels, in
+//! §8.4's measure, so the two backends report the same number.
+//!
 //! # What it cannot represent
 //!
 //! The CSR carries `diag`, `upper` and `lower` only. A cyclic patch's
@@ -89,6 +107,7 @@
 
 use crate::device::{DevBuf, Gpu};
 use crate::error::{Error, Result};
+use crate::io::case::{Preconditioner, SolverControls};
 use crate::ldu::GpuLduMatrix;
 use crate::mesh::{GpuMesh, HostMesh};
 use crate::solver::SolverPerformance;
@@ -158,6 +177,24 @@ pub(crate) fn amgx_note(config: &str) -> String {
     )
 }
 
+/// [`amgx_note`]'s counterpart for a backend that carries the case's rule
+/// (SPEC-LIT §161.28): what of `solvers/p` is read and what is not.
+pub(crate) fn case_note(rule: &CaseRule) -> String {
+    let method = match std::env::var("OFGPU_AMGX_CONFIG") {
+        Ok(v) if !v.trim().is_empty() => "the method of OFGPU_AMGX_CONFIG",
+        _ => "PCG with one V cycle of aggregation AMG",
+    };
+    #[cfg(feature = "amgx")]
+    let from = library().map(|p| format!(" from {}", p.display())).unwrap_or_default();
+    #[cfg(not(feature = "amgx"))]
+    let from = "";
+    format!(
+        "pressure backend: AMGX{from}, {method}, to the case's tolerance {:e}, relTol {:e} and maxIter {} \
+         of solvers/p; its solver, preconditioner and checkInterval are not read (SPEC-LIT §161.28)",
+        rule.tolerance, rule.rel_tol, rule.max_iter
+    )
+}
+
 /// The key that keeps AMGX's hierarchy structure across solves (SPEC-LIT
 /// §141.21): `-1` reuses every level's coarsening, prolongation and
 /// restriction on `AMGX_solver_resetup`, and the Galerkin coarse operators
@@ -184,6 +221,161 @@ pub fn reuse_from(v: Option<&std::ffi::OsStr>) -> bool {
 /// [`reuse_from`] of the process environment.
 pub fn reuse_requested() -> bool {
     reuse_from(std::env::var_os("OFGPU_AMGX_REUSE").as_deref())
+}
+
+/// SPEC-LIT §161.28: the case's `p` controls as AMGX honours them - the
+/// stopping rule of (161.28a) and the iteration cap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaseRule {
+    /// `tolerance`, on SPEC-LIT §8.4's normalised residual.
+    pub tolerance: Scalar,
+    /// `relTol`, on the ratio to the solve's own initial residual; `0` is
+    /// off, as in the native test.
+    pub rel_tol: Scalar,
+    /// `maxIter`, AMGX's `max_iters`.
+    pub max_iter: usize,
+}
+
+impl CaseRule {
+    /// The case's controls, or a refusal naming the one that cannot be
+    /// carried (SPEC-LIT §161.28): `minIter` (AMGX has no minimum), a cap
+    /// below one iteration, and a rule with neither test on (the scaled
+    /// system's threshold would be zero).
+    pub fn from_controls(ctrl: &SolverControls) -> Result<Self> {
+        let who = "-backend amgx (SPEC-LIT §161.28)";
+        if ctrl.min_iter > 0 {
+            return Err(Error::Config(format!(
+                "{who}: the p solver's minIter {} cannot be carried - AMGX stops at the \
+                 first iteration that meets its test and has no minimum; drop minIter \
+                 or use -backend pbicgstab",
+                ctrl.min_iter
+            )));
+        }
+        if ctrl.max_iter < 1 {
+            return Err(Error::Config(format!(
+                "{who}: the p solver's maxIter is {}; AMGX needs at least one iteration",
+                ctrl.max_iter
+            )));
+        }
+        if ctrl.precon == Preconditioner::CartesianMg {
+            return Err(Error::Config(format!(
+                "{who}: solvers/p names `preconditioner cartesianMG`, which AMGX does not run. \
+                 On a full box keep it and leave -backend amgx out, and on any other mesh name DIC in \
+                 its place, which -backend amgx leaves unread"
+            )));
+        }
+        let pos = |v: Scalar| v > 0.0 && v.is_finite();
+        if !pos(ctrl.tolerance) && !pos(ctrl.rel_tol) {
+            return Err(Error::Config(format!(
+                "{who}: the p solver's tolerance {} and relTol {} leave no stopping test; \
+                 AMGX is asked for ||r||_1 < tau with tau = max(tolerance nf, relTol \
+                 ||r0||_1), (161.28a), which needs one of them positive",
+                ctrl.tolerance, ctrl.rel_tol
+            )));
+        }
+        Ok(Self {
+            tolerance: if pos(ctrl.tolerance) { ctrl.tolerance } else { 0.0 },
+            rel_tol: if pos(ctrl.rel_tol) { ctrl.rel_tol } else { 0.0 },
+            max_iter: ctrl.max_iter as usize,
+        })
+    }
+
+    /// (161.28a): the L1 threshold the native test compares the residual
+    /// sum with, from the solve's §8.4 factor `nf` and initial residual sum
+    /// `r0`.
+    pub fn threshold(&self, nf: f64, r0: f64) -> f64 {
+        let abs = f64::from(self.tolerance) * nf;
+        if self.rel_tol > 0.0 {
+            abs.max(f64::from(self.rel_tol) * r0)
+        } else {
+            abs
+        }
+    }
+}
+
+/// SPEC-LIT §161.28: the method `-backend amgx` solves with - conjugate
+/// gradients preconditioned by one V cycle of AMGX's aggregation AMG
+/// (unsmoothed aggregation by graph matching into aggregates of about
+/// [`CASE_SELECTOR`]'s size, the AMGX reference manual's Aggregation Multigrid), one Jacobi
+/// sweep before and after on every level - a symmetric cycle, as conjugate
+/// gradients need - and a dense LU on the coarsest. Chosen over
+/// [`DEFAULT_CONFIG`]'s classical AMG, measured on the roadster drop in
+/// SPEC-LIT §161.28: its re-set-up is about a fifth of classical's and it
+/// holds about half the extra device memory, for four times the
+/// iterations. `determinism_flag=1` (the manual's General Settings): the aggregation's
+/// matching is randomised, and without the flag two runs of one case take
+/// different iteration counts and write different fields; with it they take
+/// the same counts, at no cost measurable here, and two 10-step runs wrote
+/// the same fields (a 40-step pair still differed in the sixth digit of `p`,
+/// SPEC-LIT §161.30). The stopping keys are not here:
+/// [`case_config`] appends the case's.
+pub const CASE_METHOD: &str = concat!(
+    "config_version=2,",
+    "determinism_flag=1,",
+    "solver(main)=PCG,",
+    "main:monitor_residual=1,",
+    "main:store_res_history=1,",
+    "main:print_solve_stats=0,",
+    "main:obtain_timings=0,",
+    "main:preconditioner(amg)=AMG,",
+    "amg:algorithm=AGGREGATION,",
+    "amg:selector=SIZE_8,",
+    "amg:max_iters=1,",
+    "amg:cycle=V,",
+    "amg:presweeps=1,",
+    "amg:postsweeps=1,",
+    "amg:max_levels=50,",
+    "amg:smoother(jac)=BLOCK_JACOBI,",
+    "amg:coarse_solver=DENSE_LU_SOLVER,",
+    "amg:monitor_residual=0,",
+    "amg:print_solve_stats=0,",
+    "amg:print_grid_stats=0",
+);
+
+/// [`CASE_METHOD`]'s aggregate size, named for the documentation.
+pub const CASE_SELECTOR: &str = "SIZE_8";
+
+/// The four keys (161.28b) owns: whatever a method string says about them is
+/// dropped and the case's appended.
+const CASE_RULE_KEYS: [&str; 4] =
+    ["main:max_iters", "main:tolerance", "main:norm", "main:convergence"];
+
+/// SPEC-LIT §161.28: `method` (default [`CASE_METHOD`]; `OFGPU_AMGX_CONFIG`
+/// replaces it, see [`case_method`]) with the stopping rule of (161.28b) -
+/// the L1 norm, the ABSOLUTE test, tolerance `1` on the scaled pair - and
+/// `max_iters` the case's `maxIter`. Any of those four keys the method
+/// names is dropped first, so the case's rule is the one AMGX reads.
+pub fn case_config_from(method: &str, max_iter: usize) -> String {
+    let mut parts: Vec<String> = method
+        .split(',')
+        .map(str::trim)
+        .filter(|kv| !kv.is_empty())
+        .filter(|kv| {
+            let key = kv.split('=').next().unwrap_or("").trim();
+            !CASE_RULE_KEYS.contains(&key)
+        })
+        .map(str::to_string)
+        .collect();
+    parts.push(format!("main:max_iters={max_iter}"));
+    parts.push("main:tolerance=1".to_string());
+    parts.push("main:norm=L1".to_string());
+    parts.push("main:convergence=ABSOLUTE".to_string());
+    parts.join(",")
+}
+
+/// The method of a `-backend amgx` run: `OFGPU_AMGX_CONFIG` when set and
+/// not empty - an AMGX config string whose main solver is scoped `main` -
+/// else [`CASE_METHOD`].
+pub fn case_method() -> String {
+    match std::env::var("OFGPU_AMGX_CONFIG") {
+        Ok(v) if !v.trim().is_empty() => v,
+        _ => CASE_METHOD.to_string(),
+    }
+}
+
+/// [`case_config_from`] on [`case_method`].
+pub fn case_config(max_iter: usize) -> String {
+    case_config_from(&case_method(), max_iter)
 }
 
 // ==========================================================================
@@ -272,6 +464,9 @@ pub struct AmgxBackend {
     config: String,
     /// Keep the hierarchy structure across solves (SPEC-LIT §141.21).
     reuse: bool,
+    /// SPEC-LIT §161.28: the case's stopping rule, carried by scaling; `None`
+    /// is [`DEFAULT_CONFIG`]'s own relative test, the selector's backend.
+    rule: Option<CaseRule>,
     #[cfg(feature = "amgx")]
     inner: Option<imp::Session>,
     #[cfg(not(feature = "amgx"))]
@@ -293,11 +488,28 @@ impl AmgxBackend {
         Self {
             config: config.to_string(),
             reuse: reuse_requested(),
+            rule: None,
             #[cfg(feature = "amgx")]
             inner: None,
             #[cfg(not(feature = "amgx"))]
             _unused: (),
         }
+    }
+
+    /// SPEC-LIT §161.28: the backend that solves with the case's `p`
+    /// controls - [`case_config`] and the scaled system of (161.28b), its
+    /// residuals reported in SPEC-LIT §8.4's measure. Refused by name when
+    /// the controls cannot be carried ([`CaseRule::from_controls`]).
+    pub fn for_case(ctrl: &SolverControls) -> Result<Self> {
+        let rule = CaseRule::from_controls(ctrl)?;
+        let mut b = Self::with_config(&case_config(rule.max_iter));
+        b.rule = Some(rule);
+        Ok(b)
+    }
+
+    /// The case's rule this backend carries, if [`Self::for_case`] built it.
+    pub fn case_rule(&self) -> Option<CaseRule> {
+        self.rule
     }
 
     pub fn config(&self) -> &str {
@@ -394,7 +606,7 @@ impl PressureBackend for AmgxBackend {
     }
 
     fn controls_note(&self) -> Option<String> {
-        Some(amgx_note(&self.config))
+        Some(self.rule.as_ref().map_or_else(|| amgx_note(&self.config), case_note))
     }
 }
 
@@ -445,7 +657,7 @@ impl PressureBackend for AmgxBackend {
         // `Session::new` below.
         library().map_err(Error::Config)?;
         let config = config_for(&self.config, self.reuse);
-        self.inner = Some(imp::Session::new(gpu, hm, m, &config, self.reuse)?);
+        self.inner = Some(imp::Session::new(gpu, hm, m, &config, self.reuse, self.rule)?);
         Ok(())
     }
 
@@ -473,7 +685,7 @@ impl PressureBackend for AmgxBackend {
     }
 
     fn controls_note(&self) -> Option<String> {
-        Some(amgx_note(&self.config))
+        Some(self.rule.as_ref().map_or_else(|| amgx_note(&self.config), case_note))
     }
 }
 
@@ -527,11 +739,14 @@ mod imp {
 
     use crate::device::{DevBuf, Gpu};
     use crate::error::{Error, Result};
+    use crate::field_ops::{self, FieldKernels};
     use crate::ldu::{CsrPattern, GpuCsrMatrix, GpuLduMatrix};
     use crate::ldu_ops::{self, LduKernels};
     use crate::mesh::{GpuMesh, HostMesh};
-    use crate::solver::SolverPerformance;
+    use crate::solver::{self as native, SolverKernels, SolverPerformance, SolverWorkspace};
     use crate::Scalar;
+
+    use super::CaseRule;
 
     pub type AmgxRc = c_int;
     pub type Handle = *mut c_void;
@@ -749,6 +964,269 @@ mod imp {
         Api::open_with(path, lib)
     }
 
+    /// SPEC-LIT §161.28: what carries the case's stopping rule - the native
+    /// kernels and workspace that form the threshold of (161.28a), scale the
+    /// right-hand side and the solution of (161.28b), measure the solve in
+    /// SPEC-LIT §8.4's terms, and keep the hierarchy while the matrix stays
+    /// the same to the bit (161.28c).
+    pub struct CaseMeasure {
+        rule: CaseRule,
+        k: SolverKernels,
+        w: SolverWorkspace,
+        fk: FieldKernels,
+        /// `b / tau` and `x / tau`, what AMGX is handed (161.28b).
+        b: DevBuf<Scalar>,
+        y: DevBuf<Scalar>,
+        /// The CSR values of the last set-up, and their difference from the
+        /// current ones (161.28c).
+        val_set: DevBuf<Scalar>,
+        diff: DevBuf<Scalar>,
+        /// Where the first cell's diagonal lands in the CSR values, and
+        /// whether the matrix is singular: known from the first solve on,
+        /// since a run keeps the kinds of its boundaries (161.28d).
+        diag0: usize,
+        closed: Option<bool>,
+        /// The current solve's `nf`, `||r0||_1` and `tau`, on the host.
+        nf: Scalar,
+        r0: Scalar,
+        tau: f64,
+        solves: usize,
+        without_iteration: usize,
+        kept: usize,
+        iterations: usize,
+        max_iterations: usize,
+        above: usize,
+        worst: f64,
+        solve_secs: f64,
+    }
+
+    impl CaseMeasure {
+        fn new(gpu: &Gpu, m: &GpuMesh, nnz: usize, diag0: usize, rule: CaseRule) -> Result<Self> {
+            let n = m.n_cells.max(1);
+            Ok(Self {
+                rule,
+                k: SolverKernels::new(gpu)?,
+                w: SolverWorkspace::for_mesh(gpu, m)?,
+                fk: FieldKernels::new(gpu)?,
+                b: gpu.zeros(n)?,
+                y: gpu.zeros(n)?,
+                val_set: gpu.zeros(nnz.max(1))?,
+                diff: gpu.zeros(nnz.max(1))?,
+                diag0,
+                closed: None,
+                nf: 0.0,
+                r0: 0.0,
+                tau: 0.0,
+                solves: 0,
+                without_iteration: 0,
+                kept: 0,
+                iterations: 0,
+                max_iterations: 0,
+                above: 0,
+                worst: 0.0,
+                solve_secs: 0.0,
+            })
+        }
+
+        /// The §8.4 ratio of a residual sum, as `solver::collect_report`
+        /// forms it: `r * (1/nf)` in `Scalar`.
+        fn normalised(&self, r: Scalar) -> Scalar {
+            let inv = if self.nf > 0.0 { 1.0 / self.nf } else { 1.0 };
+            r * inv
+        }
+
+        /// Before AMGX: refuse an asymmetric matrix (AMGX runs PCG), form
+        /// `nf` and `||b - A x0||_1` with the native kernels, and either
+        /// answer at once - the initial residual already meets the case's
+        /// test, so the native solver would not iterate either - or write
+        /// `b / tau` and `x0 / tau` for AMGX.
+        fn prepare(
+            &mut self,
+            gpu: &Gpu,
+            p: &DevBuf<Scalar>,
+            a: &GpuLduMatrix,
+            m: &GpuMesh,
+        ) -> Result<Option<SolverPerformance>> {
+            let n = a.n_cells;
+            let d = native::symmetry_defects(gpu, &self.k, &mut self.w, a, m)?;
+            if !d.is_symmetric() {
+                return Err(Error::Config(format!(
+                    "-backend amgx (SPEC-LIT §161.28): the p matrix is asymmetric - {} \
+                     disagree - and AMGX is run as conjugate gradients, which need a \
+                     symmetric positive definite matrix; use -backend pbicgstab",
+                    d.what_failed()
+                )));
+            }
+            native::device_norm_factor(gpu, &self.k, &mut self.w, p, a, m)?;
+            native::vec_sub(gpu, &self.k, &mut self.w.r, &a.source, &self.w.apsi, n)?;
+            native::device_sum_mag(
+                gpu,
+                &self.k,
+                &mut self.w.initial_res,
+                &self.w.r,
+                &mut self.w.partials,
+                n,
+            )?;
+            self.nf = gpu.download(&self.w.norm_factor)?.first().copied().unwrap_or(0.0);
+            self.r0 = gpu.download(&self.w.initial_res)?.first().copied().unwrap_or(0.0);
+            self.tau = self.rule.threshold(f64::from(self.nf), f64::from(self.r0));
+            self.solves += 1;
+            if f64::from(self.r0) <= self.tau {
+                // The native test at iteration 0: no iteration, x unchanged.
+                self.without_iteration += 1;
+                let r = self.normalised(self.r0);
+                return Ok(Some(SolverPerformance {
+                    initial_residual: r,
+                    final_residual: r,
+                    n_iterations: 0,
+                    converged: true,
+                }));
+            }
+            let s = (1.0 / self.tau) as Scalar;
+            if !(s.is_finite() && s > 0.0 && (self.tau as Scalar).is_finite()) {
+                return Err(Error::Config(format!(
+                    "-backend amgx (SPEC-LIT §161.28): the threshold tau = {:e} (nf {:e}, \
+                     ||r0||_1 {:e}) cannot scale the system: 1/tau or tau is not finite",
+                    self.tau, self.nf, self.r0
+                )));
+            }
+            native::vec_copy(gpu, &self.k, &mut self.b, &a.source, n)?;
+            field_ops::scale_field(gpu, &self.fk, &mut self.b, s, n)?;
+            native::vec_copy(gpu, &self.k, &mut self.y, p, n)?;
+            field_ops::scale_field(gpu, &self.fk, &mut self.y, s, n)?;
+            Ok(None)
+        }
+
+        /// (161.28d): a closed room's matrix is singular, and the dense LU of
+        /// AMGX's last level divides by what rounding left there. Doubling
+        /// the first cell's diagonal and adding to the right-hand side what
+        /// that takes from the initial value there gives a matrix that is not
+        /// singular and has the same answer, with that cell's value kept.
+        fn ground(
+            &mut self,
+            gpu: &Gpu,
+            csr: &mut GpuCsrMatrix,
+            a: &GpuLduMatrix,
+            m: &GpuMesh,
+        ) -> Result<()> {
+            let closed = match self.closed {
+                Some(c) => c,
+                None => {
+                    // No row has more on its diagonal than its neighbours
+                    // balance, but for rounding. Two whole fields, once a run.
+                    let ones = gpu.upload(&vec![1.0 as Scalar; a.n_cells])?;
+                    native::amul(gpu, &self.k, &mut self.w.apsi, &ones, a, m)?;
+                    let (sums, diag) = (gpu.download(&self.w.apsi)?, gpu.download(&a.diag)?);
+                    let bar: Scalar = if cfg!(feature = "single") { 1e-5 } else { 1e-11 };
+                    let c = sums.iter().zip(&diag).all(|(s, d)| s.abs() <= bar * d.abs());
+                    self.closed = Some(c);
+                    c
+                }
+            };
+            if !closed {
+                return Ok(());
+            }
+            let st = gpu.stream();
+            let at = self.diag0..self.diag0 + 1;
+            let d = st.clone_dtoh(&csr.val.slice(at.clone()))?[0];
+            let (b, y) = (st.clone_dtoh(&self.b.slice(0..1))?[0], st.clone_dtoh(&self.y.slice(0..1))?[0]);
+            st.memcpy_htod(&[d + d], &mut csr.val.slice_mut(at))?;
+            st.memcpy_htod(&[b + d * y], &mut self.b.slice_mut(0..1))?;
+            Ok(())
+        }
+
+        /// (161.28c): `true` when the CSR values differ from the last
+        /// set-up's in any bit that matters - `sum |val - val_set|` is zero
+        /// only when every difference is a signed zero, and a NaN anywhere
+        /// makes it NaN, which is not zero.
+        fn matrix_changed(&mut self, gpu: &Gpu, csr: &GpuCsrMatrix) -> Result<bool> {
+            let nnz = csr.nnz;
+            native::vec_sub(gpu, &self.k, &mut self.diff, &csr.val, &self.val_set, nnz)?;
+            native::device_sum_mag(
+                gpu,
+                &self.k,
+                &mut self.w.final_res,
+                &self.diff,
+                &mut self.w.partials,
+                nnz,
+            )?;
+            let d = gpu.download(&self.w.final_res)?.first().copied().unwrap_or(1.0);
+            Ok(d != 0.0)
+        }
+
+        /// Keep the values the hierarchy was just built from.
+        fn record_setup(&mut self, gpu: &Gpu, csr: &GpuCsrMatrix) -> Result<()> {
+            native::vec_copy(gpu, &self.k, &mut self.val_set, &csr.val, csr.nnz)
+        }
+
+        /// After AMGX: `x = tau y`, then the final residual in §8.4's
+        /// measure, with the native kernels, judged against `tau`.
+        fn finish(
+            &mut self,
+            gpu: &Gpu,
+            p: &mut DevBuf<Scalar>,
+            a: &GpuLduMatrix,
+            m: &GpuMesh,
+            iterations: usize,
+            solve_secs: f64,
+        ) -> Result<SolverPerformance> {
+            let n = a.n_cells;
+            native::vec_copy(gpu, &self.k, p, &self.y, n)?;
+            field_ops::scale_field(gpu, &self.fk, p, self.tau as Scalar, n)?;
+            native::amul(gpu, &self.k, &mut self.w.apsi, p, a, m)?;
+            native::vec_sub(gpu, &self.k, &mut self.w.tmp, &a.source, &self.w.apsi, n)?;
+            native::device_sum_mag(
+                gpu,
+                &self.k,
+                &mut self.w.final_res,
+                &self.w.tmp,
+                &mut self.w.partials,
+                n,
+            )?;
+            let rf = gpu.download(&self.w.final_res)?.first().copied().unwrap_or(0.0);
+            let converged = f64::from(rf) <= self.tau;
+            self.iterations += iterations;
+            self.max_iterations = self.max_iterations.max(iterations);
+            self.solve_secs += solve_secs;
+            if !converged {
+                self.above += 1;
+            }
+            let ratio = f64::from(rf) / self.tau;
+            if ratio > self.worst || ratio.is_nan() {
+                self.worst = ratio;
+            }
+            Ok(SolverPerformance {
+                initial_residual: self.normalised(self.r0),
+                final_residual: self.normalised(rf),
+                n_iterations: iterations,
+                converged,
+            })
+        }
+
+        fn summary(&self) -> String {
+            let iterated = self.solves - self.without_iteration;
+            let per = |x: f64| if iterated == 0 { 0.0 } else { x / iterated as f64 };
+            format!(
+                "AMGX case rule (SPEC-LIT §161.28: tolerance {:e}, relTol {:e}, maxIter {}): \
+                 {} p solve(s), {} met the test before an iteration, {} kept the hierarchy \
+                 of an unchanged matrix; iterations mean {:.2}, max {}; AMGX_solver_solve \
+                 {:.2} ms each; final residual in the native measure above the case's \
+                 threshold in {} solve(s), the worst at {:.3} of it",
+                self.rule.tolerance,
+                self.rule.rel_tol,
+                self.rule.max_iter,
+                self.solves,
+                self.without_iteration,
+                self.kept,
+                per(self.iterations as f64),
+                self.max_iterations,
+                1e3 * per(self.solve_secs),
+                self.above,
+                self.worst
+            )
+        }
+    }
+
     /// Everything AMGX owns for one matrix, freed in reverse order on drop.
     pub struct Session {
         cfg: Handle,
@@ -771,19 +1249,31 @@ mod imp {
         resetup_secs: f64,
         /// The last solve's matrix upload plus set-up, wall seconds.
         pub last_setup_secs: Option<f64>,
+
+        /// SPEC-LIT §161.28: the case's stopping rule and its measure;
+        /// `None` is DEFAULT_CONFIG's relative test, solved unscaled.
+        case: Option<CaseMeasure>,
     }
 
     impl Session {
         pub fn new(
             gpu: &Gpu,
             hm: &HostMesh,
-            _m: &GpuMesh,
+            m: &GpuMesh,
             config: &str,
             reuse: bool,
+            rule: Option<CaseRule>,
         ) -> Result<Self> {
             let pattern = CsrPattern::build(hm)?;
             let csr = pattern.upload(gpu)?;
             let lduk = LduKernels::new(gpu)?;
+            let case = match rule {
+                Some(r) => {
+                    let diag0 = pattern.diag_slot.first().map_or(0, |s| *s as usize);
+                    Some(CaseMeasure::new(gpu, m, csr.nnz, diag0, r)?)
+                }
+                None => None,
+            };
 
             let options = CString::new(config).map_err(|_| {
                 Error::Config("AMGX: the configuration string contains a NUL".into())
@@ -832,6 +1322,7 @@ mod imp {
                 resetups: 0,
                 resetup_secs: 0.0,
                 last_setup_secs: None,
+                case,
             })
         }
 
@@ -840,10 +1331,11 @@ mod imp {
             (self.full_setups, self.resetups)
         }
 
-        /// The line `ofgpu-buoyant` prints at the end of a run.
+        /// The line `ofgpu-buoyant` prints at the end of a run; with the
+        /// case's rule (SPEC-LIT §161.28) a second line, its solves.
         pub fn summary(&self) -> String {
             let mean = |s: f64, n: usize| if n == 0 { 0.0 } else { 1e3 * s / n as f64 };
-            format!(
+            let mut out = format!(
                 "AMGX: {} full set-up(s), {:.2} ms each; {} re-set-up(s) on the kept structure, \
                  {:.2} ms each; structure reuse {} (SPEC-LIT 141.21)",
                 self.full_setups,
@@ -851,7 +1343,12 @@ mod imp {
                 self.resetups,
                 mean(self.resetup_secs, self.resetups),
                 if self.reuse { "on" } else { "off (OFGPU_AMGX_REUSE=0)" }
-            )
+            );
+            if let Some(c) = &self.case {
+                out.push('\n');
+                out.push_str(&c.summary());
+            }
+            out
         }
 
         pub fn solve(
@@ -859,36 +1356,85 @@ mod imp {
             gpu: &Gpu,
             p: &mut DevBuf<Scalar>,
             a: &GpuLduMatrix,
-            _m: &GpuMesh,
+            m: &GpuMesh,
         ) -> Result<SolverPerformance> {
             // Device-to-device: the LDU coefficients are gathered into the CSR
             // value array by a kernel, and AMGX's uploads go through
             // cudaMemcpyDefault, so the matrix never reaches the host.
             ldu_ops::csr_fill(gpu, &self.lduk, &mut self.csr, a)?;
+            if self.case.is_some() {
+                return self.solve_case(gpu, p, a, m);
+            }
             gpu.sync()?;
+            self.set_up(gpu)?;
+            let n = self.csr.n_rows as c_int;
+            let (iters, status, res0, res1, _) =
+                Self::run_solve(gpu, (self.slv, self.rhs, self.sol), n, &a.source, p)?;
+            Ok(SolverPerformance {
+                initial_residual: res0 as Scalar,
+                final_residual: res1 as Scalar,
+                n_iterations: iters.max(0) as usize,
+                // AMGX_SOLVE_SUCCESS == 0
+                converged: status == 0,
+            })
+        }
 
+        /// SPEC-LIT §161.28: the case's rule. The threshold of (161.28a), or the
+        /// answer when the initial residual meets it; a set-up only when the
+        /// matrix changed (161.28c); AMGX on `A y = b / tau` from `x0 / tau`
+        /// (161.28b), a closed room's matrix grounded (161.28d); `x = tau y`
+        /// and the residuals in the native measure.
+        fn solve_case(
+            &mut self,
+            gpu: &Gpu,
+            p: &mut DevBuf<Scalar>,
+            a: &GpuLduMatrix,
+            m: &GpuMesh,
+        ) -> Result<SolverPerformance> {
+            let c = self.case.as_mut().expect("solve_case is called with a case rule");
+            if let Some(perf) = c.prepare(gpu, p, a, m)? {
+                return Ok(perf);
+            }
+            c.ground(gpu, &mut self.csr, a, m)?;
+            let changed = !self.uploaded || c.matrix_changed(gpu, &self.csr)?;
+            gpu.sync()?;
+            if changed {
+                self.set_up(gpu)?;
+                let c = self.case.as_mut().expect("present");
+                c.record_setup(gpu, &self.csr)?;
+            } else {
+                self.case.as_mut().expect("present").kept += 1;
+                self.last_setup_secs = Some(0.0);
+            }
+            let n = self.csr.n_rows as c_int;
+            let handles = (self.slv, self.rhs, self.sol);
+            let c = self.case.as_mut().expect("present");
+            let (iters, _, _, _, secs) = Self::run_solve(gpu, handles, n, &c.b, &mut c.y)?;
+            c.finish(gpu, p, a, m, iters.max(0) as usize, secs)
+        }
+
+        /// Upload (the first time) or replace the coefficients, then set up
+        /// in full the first time or with reuse off, on the kept structure
+        /// after (SPEC-LIT §141.21). The crate's stream must be idle.
+        fn set_up(&mut self, gpu: &Gpu) -> Result<()> {
             let n = self.csr.n_rows as c_int;
             let nnz = self.csr.nnz as c_int;
+            let api = api().map_err(Error::Config)?;
             let stream = gpu.stream();
-
             let (row_ptr, _g0) = self.csr.row_ptr.device_ptr(stream);
             let (col_ind, _g1) = self.csr.col_ind.device_ptr(stream);
             let (val, _g2) = self.csr.val.device_ptr(stream);
-            let (source, _g3) = a.source.device_ptr(stream);
-            let (psi, _g4) = p.device_ptr_mut(stream);
-
-            // SAFETY: the five pointers are live device allocations of exactly
-            // the lengths passed alongside them, and AMGX only reads/writes
-            // within those lengths.
-            let api = api().map_err(Error::Config)?;
 
             // SPEC-LIT §141.21: the set-up is timed from the matrix upload to
             // the end of the set-up call. Before it, the crate's stream is
-            // idle (`gpu.sync()` after `csr_fill`) and so is AMGX's (the last
-            // solve ended on a context sync); after it, the context is
-            // synchronised, which waits for AMGX's legacy stream too.
+            // idle and so is AMGX's (the last solve ended on a context sync);
+            // after it, the context is synchronised, which waits for AMGX's
+            // legacy stream too.
             let resetup = self.reuse && self.full_setups > 0;
             let t0 = std::time::Instant::now();
+            // SAFETY: the three pointers are live device allocations of
+            // exactly the lengths passed alongside them, and AMGX only reads
+            // within those lengths.
             unsafe {
                 if !self.uploaded {
                     check(
@@ -937,53 +1483,71 @@ mod imp {
                 self.full_secs += secs;
             }
             self.last_setup_secs = Some(secs);
+            Ok(())
+        }
 
-            // SAFETY: as above.
-            unsafe {
-                check(
-                    "vector_upload(rhs)",
-                    (api.AMGX_vector_upload)(self.rhs, n, 1, source as *const c_void),
-                )?;
-                check(
-                    "vector_upload(sol)",
-                    (api.AMGX_vector_upload)(self.sol, n, 1, psi as *const c_void),
-                )?;
-                check("solver_solve", (api.AMGX_solver_solve)(self.slv, self.rhs, self.sol))?;
-                check(
-                    "vector_download",
-                    (api.AMGX_vector_download)(self.sol, psi as *mut c_void),
-                )?;
+        /// One `AMGX_solver_solve` on the matrix last set up, from `sol` as
+        /// the initial guess against `rhs`, the solution landing in `sol`.
+        /// Returns AMGX's iterations, status, first and last recorded
+        /// residual, and the solve's wall seconds. An associated function
+        /// over the three handles, so `rhs` and `sol` may be the session's
+        /// own case buffers.
+        fn run_solve(
+            gpu: &Gpu,
+            handles: (Handle, Handle, Handle),
+            n: c_int,
+            rhs: &DevBuf<Scalar>,
+            sol: &mut DevBuf<Scalar>,
+        ) -> Result<(c_int, c_int, f64, f64, f64)> {
+            let (slv, rhs_h, sol_h) = handles;
+            let api = api().map_err(Error::Config)?;
+            let stream = gpu.stream();
+            let t1 = std::time::Instant::now();
+            {
+                let (source, _g3) = rhs.device_ptr(stream);
+                let (psi, _g4) = sol.device_ptr_mut(stream);
+                // SAFETY: both pointers are live device allocations of `n`
+                // values, and AMGX only reads/writes within them.
+                unsafe {
+                    check(
+                        "vector_upload(rhs)",
+                        (api.AMGX_vector_upload)(rhs_h, n, 1, source as *const c_void),
+                    )?;
+                    check(
+                        "vector_upload(sol)",
+                        (api.AMGX_vector_upload)(sol_h, n, 1, psi as *const c_void),
+                    )?;
+                    check("solver_solve", (api.AMGX_solver_solve)(slv, rhs_h, sol_h))?;
+                    check(
+                        "vector_download",
+                        (api.AMGX_vector_download)(sol_h, psi as *mut c_void),
+                    )?;
+                }
+                // Everything above - the download included - AMGX issued on
+                // the CUDA runtime's legacy default stream, while this crate
+                // runs on a non-blocking stream; a device-to-device copy does
+                // not host-synchronise, so `gpu.sync()` (the crate's stream
+                // only) would not order the caller's next read after it.
+                // Synchronise the CONTEXT, which waits for AMGX's stream too.
+                gpu.ctx().synchronize()?;
             }
-
-            // Everything above - the download included - AMGX issued on the
-            // CUDA runtime's legacy default stream, while this crate runs on
-            // a non-blocking stream; a device-to-device copy does not
-            // host-synchronise, so `gpu.sync()` (the crate's stream only)
-            // would not order the caller's next read of `psi` after it.
-            // Synchronise the CONTEXT, which waits for AMGX's stream too.
-            gpu.ctx().synchronize()?;
-
+            let secs = t1.elapsed().as_secs_f64();
             let mut iters: c_int = 0;
             let mut status: c_int = 0;
             let mut res0 = 0.0f64;
             let mut res1 = 0.0f64;
+            // SAFETY: the handle is this session's solver; AMGX writes the
+            // four scalars it is handed.
             unsafe {
-                let _ = (api.AMGX_solver_get_iterations_number)(self.slv, &mut iters);
-                let _ = (api.AMGX_solver_get_status)(self.slv, &mut status);
+                let _ = (api.AMGX_solver_get_iterations_number)(slv, &mut iters);
+                let _ = (api.AMGX_solver_get_status)(slv, &mut status);
                 if iters > 0 {
-                    let _ = (api.AMGX_solver_get_iteration_residual)(self.slv, 0, 0, &mut res0);
+                    let _ = (api.AMGX_solver_get_iteration_residual)(slv, 0, 0, &mut res0);
                     let _ =
-                        (api.AMGX_solver_get_iteration_residual)(self.slv, iters - 1, 0, &mut res1);
+                        (api.AMGX_solver_get_iteration_residual)(slv, iters - 1, 0, &mut res1);
                 }
             }
-
-            Ok(SolverPerformance {
-                initial_residual: res0 as Scalar,
-                final_residual: res1 as Scalar,
-                n_iterations: iters.max(0) as usize,
-                // AMGX_SOLVE_SUCCESS == 0
-                converged: status == 0,
-            })
+            Ok((iters, status, res0, res1, secs))
         }
     }
 
@@ -1143,5 +1707,65 @@ mod tests {
         assert_eq!(config_for("a=1", false), "a=1");
         assert!(!DEFAULT_CONFIG.contains("structure_reuse_levels"));
         assert!(DEFAULT_CONFIG.contains("preconditioner(amg)=AMG"));
+    }
+
+    /// SPEC-LIT §161.28: the case's controls carried, the threshold of (161.28a),
+    /// and the four refusals by name.
+    #[test]
+    fn the_case_rule_carries_the_controls_and_refuses_what_it_cannot() {
+        let ctrl = SolverControls { tolerance: 1e-7, rel_tol: 0.01, max_iter: 300, ..Default::default() };
+        let r = CaseRule::from_controls(&ctrl).expect("the roadster's p controls");
+        assert_eq!((r.tolerance, r.rel_tol, r.max_iter), (1e-7, 0.01, 300));
+        // tau = max(tol nf, relTol r0): the absolute test binds below, the
+        // relative one above.
+        assert_eq!(r.threshold(2.0, 1e-6), (1e-7 as Scalar as f64) * 2.0);
+        assert_eq!(r.threshold(2.0, 1.0), f64::from(0.01 as Scalar) * 1.0);
+        let off = CaseRule::from_controls(&SolverControls { rel_tol: 0.0, ..ctrl }).expect("relTol 0");
+        assert_eq!(off.threshold(2.0, 1e6), (1e-7 as Scalar as f64) * 2.0);
+
+        for (bad, needle) in [
+            (SolverControls { min_iter: 2, ..ctrl }, "minIter"),
+            (SolverControls { max_iter: 0, ..ctrl }, "maxIter"),
+            (SolverControls { precon: Preconditioner::CartesianMg, ..ctrl }, "cartesianMG"),
+            (SolverControls { tolerance: 0.0, rel_tol: 0.0, ..ctrl }, "no stopping"),
+        ] {
+            let e = CaseRule::from_controls(&bad).expect_err(needle).to_string();
+            assert!(e.contains(needle) && e.contains("161.28"), "{e}");
+            assert!(AmgxBackend::for_case(&bad).is_err());
+        }
+        let b = AmgxBackend::for_case(&ctrl).expect("for_case");
+        assert_eq!(b.case_rule(), Some(r));
+        assert!(AmgxBackend::new().case_rule().is_none());
+        // The line a run prints says that the case's rule is the one read.
+        let note = b.controls_note().expect("a note");
+        assert!(note.contains("maxIter 300 of solvers/p") && !note.contains("solvers/p is not read"), "{note}");
+        assert!(AmgxBackend::new().controls_note().expect("a note").contains("solvers/p is not read"));
+    }
+
+    /// SPEC-LIT §161.28: the method's own keys kept, the four stopping keys
+    /// the case's - also when the method string names them itself.
+    #[test]
+    fn the_case_config_keeps_the_method_and_appends_the_case_rule() {
+        let c = case_config_from(CASE_METHOD, 300);
+        for kv in [
+            "solver(main)=PCG",
+            "determinism_flag=1",
+            "amg:algorithm=AGGREGATION",
+            "amg:selector=SIZE_8",
+            "amg:smoother(jac)=BLOCK_JACOBI",
+            "amg:presweeps=1",
+            "amg:postsweeps=1",
+        ] {
+            assert!(c.contains(kv), "{kv} missing from {c}");
+        }
+        assert!(c.ends_with(
+            "main:max_iters=300,main:tolerance=1,main:norm=L1,main:convergence=ABSOLUTE"
+        ), "{c}");
+        assert!(CASE_METHOD.contains(&format!("amg:selector={CASE_SELECTOR}")));
+        let o = case_config_from("config_version=2, main:tolerance=1e-12 ,main:norm=L2,x=1", 7);
+        assert_eq!(
+            o,
+            "config_version=2,x=1,main:max_iters=7,main:tolerance=1,main:norm=L1,main:convergence=ABSOLUTE"
+        );
     }
 }
