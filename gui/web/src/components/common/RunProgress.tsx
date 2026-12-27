@@ -1,7 +1,7 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
 // How far a run is and what it still needs, in one wording wherever a run is shown (GUI-14); the numbers are runProgress's.
-import { runExpectedWords, runProgress, TANK_MAP_BINARY, tankTime, type Locale, type RunExpected, type RunInfo } from '@cfd/shared'
+import { runExpectedWords, runPartWords, runProgress, TANK_MAP_BINARY, tankTime, type Locale, type RunExpected, type RunInfo } from '@cfd/shared'
 import { useLocale, useNow, useT, type Translate } from '../../app/hooks'
 
 /** "42 % · 약 3분 남음 (이 계산의 속도로 잼) · 2분 지남", with the part it is in before it; without a known end the time gone alone. */
@@ -10,7 +10,8 @@ export function progressText(run: RunInfo, now: number, t: Translate, locale: Lo
   const p = runProgress(run, now)
   const time = (s: number) => tankTime(s, locale)
   const gone = t('tank.elapsed', { time: time(runGoneMs(run, now) / 1000) })
-  if (!p) return gone
+  const part = run.part === undefined ? null : runPartWords(run.part, locale)
+  if (!p) return part === null ? gone : `${part} · ${gone}`
   const left = {
     told: () => t(p.part !== null ? (p.atMost ? 'pace.mostPart' : 'pace.leftPart') : p.atMost ? 'pace.most' : 'pace.left', { time: time(p.left!) }),
     begun: () => t('pace.begun'),
@@ -19,7 +20,7 @@ export function progressText(run: RunInfo, now: number, t: Translate, locale: Lo
     ending: () => t(p.part !== null ? 'pace.partDone' : 'pace.ending'),
   }[p.state]()
   // The share is of the part alone, or of all of them with the one it is in beside it.
-  return `${p.part !== null ? `${p.part}: ` : ''}${Math.floor(100 * p.share)} %${p.part === null && run.part ? ` (${run.part})` : ''} · ${left} · ${gone}`
+  return `${p.part !== null ? `${p.part}: ` : ''}${Math.floor(100 * p.share)} %${p.part === null && part !== null ? ` (${part})` : ''} · ${left} · ${gone}`
 }
 
 /** From the start of its process; of a run that waits, or of an older version, from when it was asked for. */

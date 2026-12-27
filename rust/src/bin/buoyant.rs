@@ -665,7 +665,7 @@ fn refuse_graph_symmetry(entries: &[(&str, &SolverControls)]) -> Result<()> {
 }
 
 /// SPEC-LIT §5.5 (T20-BUO-02, R-B1/R-B2): `None` when the pressure is not pinned. Ok for Balanced and Adaptive;
-/// Open -> R-B1, Unbalanced -> R-B2, through `unsupported_note` (`-permissive` keeps today's run).
+/// Open -> R-B1, Unbalanced -> R-B2, Drawn -> R-B3, through `unsupported_note` (`-permissive` keeps today's run).
 fn refuse_unposed_pinned_boundary(b: Option<&PinnedBoundary>) -> Result<()> {
     let Some(b) = b else {
         return Ok(());
@@ -682,6 +682,7 @@ fn refuse_unposed_pinned_boundary(b: Option<&PinnedBoundary>) -> Result<()> {
              or a velocity condition that fixes or closes its flux (fixedValue, flowRateInletVelocity, a wall, \
              slip)"
         ),
+        PinnedBoundary::Drawn { .. } => ofgpu::simple::PINNED_DRAWN_NOTE.to_string(),
         _ => "no patch of this mesh fixes the pressure, so the volume the velocity conditions put in cannot \
               leave (or the volume they take out cannot be replaced): continuity has no solution, and the \
               pressure equation removes the imbalance every iteration as a uniform sink (or source) in every \
@@ -2518,9 +2519,13 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
             // opt-in too, so the seed accepts the mapped names; the seed
             // holds the plane's first sample, an initial guess only.
             mapped: true,
+            // SPEC-LIT 120.10, 120.12: as the loop's own setup below; the
+            // seed holds the condition's own first draw.
+            turbulent_inlet: transient,
             ..BcInputs::default()
         },
     )?;
+    common::refuse_inflow_restart("ofgpu-buoyant", restart_data.is_some(), &seed_u)?;
     correct_boundary_conditions_vector(&gpu, &fk, &mut seed_u, &mesh)?;
 
     let mut seed_phi = GpuSurfaceScalarField::zeros(&gpu, &mesh, "phi")?;
@@ -2589,6 +2594,9 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
             // SPEC-LIT 120.10: Simple::correct_outer refreshes the mapped
             // inlets on U and p every outer iteration too.
             mapped: true,
+            // SPEC-LIT 120.10, 120.12: the fluctuation is drawn once per time
+            // step, so a transient run alone may carry one.
+            turbulent_inlet: transient,
             ..BcInputs::default()
         },
     )?;
@@ -2611,6 +2619,11 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
             // SPEC-LIT 120.10: Simple::correct_outer refreshes the mapped
             // inlets on U and p every outer iteration too.
             mapped: true,
+            // SPEC-LIT 120.2: Simple::correct_outer adds a cyclic jump to the
+            // assembly and refreshes a flux law every corrector; nu is the
+            // momentum's own, for the Darcy term of (120.2h).
+            jumps: true,
+            nu: Some(cc.nu),
             prgh: Some(PrghInputs {
                 g: buoy.g,
                 rho_b: None,
@@ -3099,6 +3112,8 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
     if transient {
         ofgpu::field_ops::advance_time_levels_vector(&gpu, &fk, s.u_mut())?;
         ofgpu::field_ops::advance_time_levels(&gpu, &fk, s.p_mut())?;
+        // SPEC-LIT 120.10, 120.12: the first step draws its inflow too.
+        s.open_step_boundaries(&gpu, dt as Scalar)?;
     }
 
     let spec = ofgpu::monitor::spec_from(None, o.monitor.as_deref())?;
@@ -5073,6 +5088,10 @@ mod buoyant_tests {
         let t = buo02_refused(refuse_unposed_pinned_boundary(Some(&open)), "Open");
         buo02_has_all(&t, BUO02_OPEN, "Open");
 
+        let drawn = PinnedBoundary::Drawn { patch: p("inlet"), kind: "turbulentInlet" };
+        let t = buo02_refused(refuse_unposed_pinned_boundary(Some(&drawn)), "Drawn");
+        buo02_has_all(&t, super::common::inflow_cases::CLOSED_ROOM, "Drawn");
+
         let out = PinnedBoundary::Unbalanced { net: 3.0, gross: 9.0, scale: 9.0, patch: p("exhaust") };
         let t = buo02_refused(refuse_unposed_pinned_boundary(Some(&out)), "net outflow");
         buo02_has_all(&t, &["net outflow", "exhaust"], "net outflow");
@@ -5222,5 +5241,152 @@ mod buoyant_tests {
             ];
             assert_eq!(got, want, "{upper} / {lower}");
         }
+    }
+}
+
+/// The inflow fluctuations (SPEC-LIT 120.10, 120.12) and the cyclic jumps
+/// (120.2) as this driver runs them.
+#[cfg(test)]
+mod solv01_tests {
+    use super::common::inflow_cases::*;
+    use super::*;
+
+    /// `parse` + `run` on `case` with `flags`.
+    fn run_on(case: &Path, flags: &[&str]) -> Result<()> {
+        let case = case.to_string_lossy();
+        let args: Vec<String> = ["ofgpu-buoyant", &case, "-backend", "pbicgstab"]
+            .iter()
+            .chain(flags)
+            .map(|s| s.to_string())
+            .collect();
+        run(&parse(&args).expect("the command line must parse")).map(|_| ())
+    }
+
+    fn refusal(case: &Path, flags: &[&str]) -> String {
+        run_on(case, flags).expect_err("the run must be refused").to_string()
+    }
+
+    const THREE_STEPS: &[&str] = &["-endTime", "0.03", "-deltaT", "0.01", "-restartWrite", "3"];
+    const STEADY: &[&str] = &["-iters", "2"];
+
+    /// The step solved at `t_k` runs on draw `k`, the first step included,
+    /// and a restart, which holds no draw state, is refused by name.
+    #[test]
+    fn solv01_a_transient_turbulent_inlet_draws_once_per_step_from_the_first() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let case = inflow_case("solv01ti", TURBULENT_INLET);
+        let mut flags = THREE_STEPS.to_vec();
+        flags.extend(["-writeInterval", "0.01"]);
+        run_on(&case, &flags).expect("the case must run");
+        assert_inlet_is_draw(&case, 3);
+        assert_written_draw(&case, "0.01", 1);
+        assert_written_draw(&case, "0.02", 2);
+
+        let mcr = case.join("restart.mcr").to_string_lossy().to_string();
+        let e = refusal(&case, &["-restartFrom", &mcr, "-endTime", "0.05", "-deltaT", "0.01"]);
+        assert_eq!(
+            e,
+            "ofgpu-buoyant: U carries turbulentInlet, turbulentDigitalFilterInlet or turbulentDFSEMInlet, \
+             and a restart cannot continue its fluctuation - the draw state is not in the \
+             checkpoint, so the continued run would draw another sequence (SPEC-LIT 120.10, \
+             120.12); run the case from its start"
+        );
+    }
+
+    /// A room with no fixed pressure and a drawn inflow is refused by name
+    /// (SPEC-LIT 5.5).
+    #[test]
+    fn solv01_a_closed_room_with_a_drawn_inflow_is_refused() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        for (name, body) in [
+            ("turbulentInlet", TURBULENT_INLET),
+            ("turbulentDigitalFilterInlet", DIGITAL_FILTER),
+            ("turbulentDFSEMInlet", DFSEM),
+        ] {
+            let case = inflow_case("solv01closed", body);
+            close_outlet(&case, WALL);
+            assert_closed_room(&refusal(&case, THREE_STEPS), name);
+        }
+    }
+
+    /// With no fixed pressure either, a matched outlet takes the drawn inflow
+    /// up as the last outer iteration left it (SPEC-LIT 5.5): the draw before
+    /// with one iteration a step, the step's own with two.
+    #[test]
+    fn solv01_a_matched_outlet_takes_a_drawn_inflow_up() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        for (outers, draw) in [("1", 2), ("2", 3)] {
+            let case = inflow_case("solv01matched", TURBULENT_INLET);
+            close_outlet(&case, MATCHED);
+            let mut flags = THREE_STEPS.to_vec();
+            flags.extend(["-nCorrectors", outers]);
+            run_on(&case, &flags).expect("a matched outlet takes the inflow up");
+            assert_outlet_carries_draw(&case, draw);
+        }
+    }
+
+    /// A steady run has no time step to draw in, and says so.
+    #[test]
+    fn solv01_a_steady_inflow_fluctuation_is_refused_naming_the_transient_run() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        for (name, body, cite) in [
+            ("turbulentInlet", TURBULENT_INLET, "120.10"),
+            ("turbulentDigitalFilterInlet", DIGITAL_FILTER, "120.12"),
+            ("turbulentDFSEMInlet", DFSEM, "120.12"),
+        ] {
+            let e = refusal(&inflow_case("solv01steady", body), STEADY);
+            for w in [name, "BcInputs::turbulent_inlet", "in a transient run only", cite] {
+                assert!(e.contains(w), "{name}: no {w:?} in: {e}");
+            }
+        }
+    }
+
+    /// A captured graph draws the next step at every replay: step 8, three
+    /// replays in, holds draw 8.
+    #[test]
+    fn solv01_a_captured_graph_draws_the_next_step() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let case = inflow_case("solv01graph", TURBULENT_INLET);
+        // A graph cannot hold DIC's symmetry check (SPEC-LIT 81.3).
+        let p = case.join("system/fvSolution");
+        let text = std::fs::read_to_string(&p).expect("read fvSolution");
+        std::fs::write(&p, text.replacen("DIC;", "DILU;", 1)).expect("write fvSolution");
+        run_on(
+            &case,
+            &["-endTime", "0.08", "-deltaT", "0.01", "-restartWrite", "8", "-fixedIters", "8", "-graph"],
+        )
+        .expect("the case must run");
+        assert_inlet_is_draw(&case, 8);
+    }
+
+    /// The periodic box under a fixed pressure jump `J = -0.25`. The starting
+    /// iteration moves `U` before the first step, so what is judged is the
+    /// gain between the first step's end and the third's.
+    #[test]
+    fn solv01_a_fixed_jump_drives_the_periodic_box_at_its_closed_form() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let u = |tag: &str, end: &str, steps: &str| {
+            let case = box_case(tag, "(0 0 0)", FIXED_JUMP);
+            run_on(&case, &["-endTime", end, "-deltaT", "0.01", "-restartWrite", steps])
+                .expect("the case must run");
+            assert_box(&case, 0.25, 1e-10)
+        };
+        let gain = u("solv01jump3", "0.03", "3") - u("solv01jump1", "0.01", "1");
+        println!("U_x gains {gain:e} over two steps, closed form 0.005");
+        let held = if cfg!(feature = "single") { 1e-5 } else { 1e-8 };
+        assert!((gain / 0.005 - 1.0).abs() <= held, "{gain:e}");
+        run_on(&duct_case("solv01duct"), STEADY).expect("the steady run");
     }
 }

@@ -91,6 +91,18 @@ describe('C481: a tank with plates', () => {
   })
 })
 
+it('C572: where the file sets the start, or there is no surface, there is no box of periods without one', () => {
+  const show = (f: TankForm) => renderToStaticMarkup(<TankFormView form={f} isNew t={ko} onChange={() => {}} />)
+  expect(show(ship)).toContain('tank-own-period')
+  for (const f of [{ ...ship, startAsWritten: true, level: null }, { ...ship, level: null }]) {
+    const html = show(f)
+    expect(html).not.toContain('tank-own-period')
+    expect(text(html)).not.toContain('액체가 스스로 출렁이는 주기')
+    // Why there is none stands with the button.
+    expect(html).toContain('tank-to-own-why-roll-0')
+  }
+})
+
 describe('on the page of the map', () => {
   const show = (f: TankForm, t = ko, on: (n: number) => void = () => {}) => renderToStaticMarkup(<TankMapSetup form={f} ranges={tankMapToOwn(f).maps[0]?.ranges ?? []} verify="none" check={null} dirty={false} load={null} disabled={null} t={t} onRanges={(r) => on(tankMapRuns(r, f))} onVerify={() => {}} onStart={() => on(-1)} />)
   it('says the runs and the time before anything starts, and what is held still', () => {

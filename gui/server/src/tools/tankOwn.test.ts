@@ -1,10 +1,10 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
-// C481: the own period in a tank with plates is the one that ofgpu-ultrafast's own `map -check` prints for the very case.
+// C481, C568: the own periods in a tank with plates are those that ofgpu-ultrafast's own `map -check` prints for the very case.
 import { execFileSync } from 'node:child_process'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { newTankCase, newTankForm, tankOwnPeriods, tankOwnSaid, tankPeriods, tankShortRun, withTankOwnPeriod, withTankShape, type TankCaseReply, type TankForm } from '@cfd/shared'
+import { newTankCase, newTankForm, tankOwnPeriods, tankOwnSaid, tankPeriods, tankShortRun, withTankOwnPeriod, withTankShape, type TankCaseReply, type TankOwnSaid, type TankForm } from '@cfd/shared'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fakeDatasets, fakeHub, fakeRuns, makeWorkspace, type TempWorkspace } from '../agent/test-fakes.js'
 import { findBinary } from '../runs/dispatch.js'
@@ -30,7 +30,7 @@ const box: TankForm = {
 const plate = (normal: 'along' | 'across', holes = hole) => ({ normal, at: 0, min: null, max: null, holes })
 const round = { ...withTankShape(box, { shape: 'cylinder', axis: 'along', radius: 1, length: 4, headDepth: 0.5 }), level: 1, cells: [64, 32, 32] as [number, number, number] }
 /** The case itself, on its own cells, held against the program. */
-const printed = async (f: TankForm): Promise<number> => {
+const printed = async (f: TankForm): Promise<TankOwnSaid> => {
   const file = path.join(ws.root, 'cases', 'said.jsonc')
   await fsp.writeFile(file, newTankCase(f))
   return tankOwnSaid(execFileSync(EXE!, ['map', file, '-over', 'run.endTime=1000', '-check'], { encoding: 'utf8' }).split('\n'))!
@@ -40,16 +40,26 @@ describe('the own period with plates', () => {
   it.each([
     ['one plate across the length of a box', { ...box, baffles: [plate('along')] }],
     ['one of each', { ...box, baffles: [plate('along'), plate('across')] }],
+    ['one across the short way, which the longest does not show', { ...box, baffles: [plate('across')] }],
+    ['one that lies', { ...box, baffles: [{ normal: 'up', at: 0.25, min: [-0.5, -0.5, 0.25], max: [0.5, 0.5, 0.25], holes: [] }] }],
+    ['one in a slice', { ...box, motion: null, flat: true, size: [1, 2, 1], cells: [1, 64, 32], baffles: [{ ...plate('across', []), min: [-0.5, 0, 0], max: [0.5, 0, 0.35] }] }],
+    ['one in a sphere', { ...withTankShape({ ...box, endTime: 5 }, { shape: 'sphere', radius: 1 }), level: 1, cells: [32, 32, 32], baffles: [plate('along', [{ centre: [0, 0, 0.6], radius: 0.3 }])] }],
     ['one in a round tank', { ...round, baffles: [plate('along', [{ centre: [0, 0, 0.6], radius: 0.3 }])] }],
   ] as Array<[string, TankForm]>)('%s: as the program prints it', async (_, f) => {
     if (!EXE) return
     const own = await tankOwn(f, EXE)
-    const T = await printed(f)
-    expect(own?.longest).toBe(T)
-    expect(T).toBeGreaterThan(1.2 * tankPeriods(f).along!)
-    // The press gives the program's own number for the direction the plate stands in.
-    if (f.baffles.length === 1) {
-      expect(own).toMatchObject({ along: T, across: tankPeriods(f).across, plain: [] })
+    const { longest: T, ways } = await printed(f)
+    expect(own).toMatchObject({ longest: T, plain: [], ...ways })
+    expect(ways).not.toBeNull()
+    // A plate makes no swing faster; one with a small hole that stands across it makes it far slower.
+    for (const d of ['along', 'across'] as const) {
+      const bare = tankPeriods(f)[d]
+      if (bare !== null) expect(ways![d]!).toBeGreaterThan((f.baffles.some((b) => b.normal === d) ? 1.1 : 0.98) * bare)
+    }
+    if (f.flat) expect(ways!.along).toBeNull()
+    // The press gives the program's own number for the direction the plate stands in, and the other is as it was.
+    if (f.baffles.length === 1 && f.baffles[0].normal === 'along') {
+      expect(Math.abs(own!.across! / tankPeriods(f).across! - 1)).toBeLessThan(0.02)
       expect(withTankOwnPeriod(f, 'pitch', 0, own).motion!.moves.pitch[0].period).toBe(Number(T.toPrecision(3)))
       expect(tankShortRun(f, own)!.own).toBe(T)
     }
@@ -57,7 +67,7 @@ describe('the own period with plates', () => {
   it('without a plate the program prints what the form has already, and is not asked', async () => {
     if (!EXE) return
     expect(await tankOwn(box, EXE)).toBeNull()
-    expect(Math.abs((await printed(box)) / tankOwnPeriods(box).longest! - 1)).toBeLessThan(1e-4)
+    expect(Math.abs((await printed(box)).longest / tankOwnPeriods(box).longest! - 1)).toBeLessThan(1e-4)
   })
   it('tank_read counts them; the page is not kept waiting; without a program all is as before', async () => {
     const f = { ...box, baffles: [plate('along')] }
@@ -71,6 +81,6 @@ describe('the own period with plates', () => {
     expect(codes(await readTank(file, has))).toContain('platesPeriod')
     const told = await runTool('tank_read', { path: file }, has)
     expect(codes(told)).toEqual(expect.arrayContaining(['platesCounted', 'shortRun']))
-    expect((told.data as TankCaseReply).summary!.ownPeriod_s).toMatchObject({ along: Number((await printed(f)).toPrecision(4)), plates: 'counted, by ofgpu-ultrafast' })
+    expect((told.data as TankCaseReply).summary!.ownPeriod_s).toMatchObject({ along: Number((await printed(f)).longest.toPrecision(4)), plates: 'counted, by ofgpu-ultrafast' })
   })
 })

@@ -34,6 +34,9 @@ target/release/ofgpu-ultrafast ../cases/sloshingTank.jsonc
 | `-check` | 케이스를 읽어 보이고, 돌릴 수 있는지 말하고 끝냄. 그래픽카드가 없어도 됨. 시작할 때 거절하는 것(칸막이로 나뉜 탱크, 가득 찬 탱크, 그 깊이의 포화 온도보다 뜨거운 액체, 벽에서 먼 압력 점)도 여기서 같은 말로 거절함 |
 | `-noGraph` | 커널을 하나씩 실행 (느림, 시험용) |
 
+2초 넘게 걸리는 계산은 어디까지 왔는지를 stderr에 2초마다 많아야 한 줄 적습니다. `progress: 1200 steps, t = 0.6 of 2 s`처럼 `rust/`의 프로그램들과 같은 꼴입니다.
+`verify`와 `map`에서는 줄 끝에 어느 계산인지가 붙습니다(`the fast solver`, `the finer cells`, `the accurate solver`, `run 3 of 12`). `map`은 나란히 도는 것 가운데 먼저 시작한 하나를 적습니다. stdout은 그대로입니다.
+
 결과는 세 가지입니다(`vof.loads`와 `vof.pressurePoints`를 적으면 아래 "탱크가 받는 힘"의 두 파일이 더해집니다).
 
 - `tankHistory.csv`: 탱크 자세, 유효 중력, 물의 부피와 무게중심, 계면 넓이.
@@ -592,7 +595,7 @@ target/release/ofgpu-ultrafast map <케이스.jsonc> -over fill=0.2:0.9:0.1 -ove
 | `-with <ofgpu-vof>` 또는 `-fine` | 무엇으로 확인할지. `-fine`은 격자 점검이며 검증이 아님 |
 | `-accurateCase 파일` | `ofgpu-vof`가 읽을 같은 탱크의 케이스. 바꾼 값을 여기에도 넣음 |
 | `-lang ko` 또는 `en` | `map.md`의 말 (기본 ko) |
-| `-check` | 몇 개인지, 하나하나 돌릴 수 있는지, 채움마다 고유 주기(칸막이도 셈)가 얼마인지 보고 끝냄. 그래픽카드가 없어도 됨 |
+| `-check` | 몇 개인지, 하나하나 돌릴 수 있는지, 채움마다 고유 주기(칸막이도 셈)가 얼마인지 보고 끝냄. 가장 긴 것 하나와, 배의 길이 방향·너비 방향의 것을 따로 적고 어느 쪽이 가장 긴지 알림. 2차원 케이스는 한 방향뿐. 그래픽카드가 없어도 됨 |
 
 바꿀 수 있는 값은 다음과 같습니다.
 
@@ -614,7 +617,7 @@ target/release/ofgpu-ultrafast map <케이스.jsonc> -over fill=0.2:0.9:0.1 -ove
 | `run`, 바꾼 값들 | | 차례와 값 |
 | `trust` | | 증발량을 믿을 수 있으면 `yes`, 아니면 `no`, 풀지 못했으면 `failed` |
 | `warnings` | | 믿을 수 없는 까닭, `;`로 이어 적음(아래). `nearBreaking`은 알림일 뿐이라 그것만 있으면 `trust`는 `yes` |
-| `naturalPeriod` | s | 탱크의 긴 쪽으로 출렁이는 고유 주기. 짧은 쪽의 것은 이보다 짧음 |
+| `naturalPeriod` | s | 가장 긴 고유 주기. 대개 탱크의 긴 쪽으로 출렁이는 것이고, 칸막이가 있으면 짧은 쪽일 수 있음. 방향마다의 값은 `-check`가 적음 |
 | `time`, `steps` | s | 푼 시간과 스텝 수 |
 | `evaporatedMass`, `meanRate` | kg, kg/s | 증발한 양과 평균 속도 |
 | `peakRate`, `peakRateAt` | kg/s, s | 고유 주기 하나에 걸친 평균의 최댓값과 그 구간이 끝나는 때 |

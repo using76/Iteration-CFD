@@ -17,6 +17,7 @@ use ofgpu_ultrafast::case::{nine_digits, Behind, Case, Side, Skin, Thermal};
 use ofgpu_ultrafast::history::{boiled, skin_columns, columns, gas_columns, heat_columns, layer_mixing, write_program, HeatRow, History, NEAR};
 use ofgpu_ultrafast::loads::{Reader, Record};
 use ofgpu_ultrafast::output::Writer;
+use ofgpu_ultrafast::progress::{At, Progress};
 use ofgpu_ultrafast::saturation::{Fluid, Phase, FLUIDS};
 use ofgpu_ultrafast::solver::{check, Options, Solver};
 use ofgpu_ultrafast::verify::{self, Ask, Ran};
@@ -293,6 +294,7 @@ fn run(cli: &Cli) -> Result<Ran> {
     let mut heat: Option<HeatRow> = None;
     let mut limit = case.heat.as_ref().and_then(|q| q.boiling.as_ref()).map(|b| b.bulk);
     let mut last = first;
+    let mut progress = Progress::start();
     loop {
         n_write += 1;
         let stop = cli.write.map_or(end, |d| (d * n_write as f64).min(end));
@@ -324,6 +326,7 @@ fn run(cli: &Cli) -> Result<Ran> {
             worst = worst.max(r.v[21]);
             fastest = fastest.max(r.v[18]);
             co = co.max(r.v[19]);
+            progress.at(At { steps: r.v[22] as i64, t: v[0], end });
             if r.v[22] as i64 % cli.every == 0 || v[0] >= end {
                 println!(
                     "step {:>6}  t {:.5}  dt {:.3e}  Co {:.2}  pressure {:>2} iterations, dt div u {:.1e}  max |U| {:.3}  volume {:+.1e}",
@@ -342,6 +345,7 @@ fn run(cli: &Cli) -> Result<Ran> {
         }
     }
     let wall = clock.elapsed().as_secs_f64();
+    progress.end();
     if let Some(h) = history {
         h.close()?;
     }

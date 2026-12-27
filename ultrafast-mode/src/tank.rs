@@ -84,6 +84,142 @@ fn once(asked: String, work: impl FnOnce() -> Rest) -> Rest {
     *one.get_or_init(work)
 }
 
+fn dot(a: &[f64], c: &[f64]) -> f64 {
+    a.iter().zip(c).map(|(a, c)| a * c).sum::<f64>()
+}
+
+/// Makes a small symmetric matrix diagonal by Jacobi's rotations; their product.
+fn jacobi<const M: usize>(t: &mut [[f64; M]; M]) -> [[f64; M]; M] {
+    let mut turn = [[0.0; M]; M];
+    (0..M).for_each(|m| turn[m][m] = 1.0);
+    for _ in 0..12 {
+        for p in 0..M {
+            for q in p + 1..M {
+                if t[p][q].abs() < 1e-300 {
+                    continue;
+                }
+                let (s, c) = (0.5 * (2.0 * t[p][q]).atan2(t[q][q] - t[p][p])).sin_cos();
+                for row in t.iter_mut().chain(turn.iter_mut()) {
+                    (row[p], row[q]) = (c * row[p] - s * row[q], s * row[p] + c * row[q]);
+                }
+                let (a, z) = t.split_at_mut(q);
+                for (u, v) in a[p].iter_mut().zip(z[0].iter_mut()) {
+                    (*u, *v) = (c * *u - s * *v, s * *u + c * *v);
+                }
+            }
+        }
+    }
+    turn
+}
+
+/// The liquid at rest as cells joined by conductances: A of A phi = K B phi, and
+/// B, the areas of the level surface (THEORY.md 12.4).
+struct Links {
+    /// (a, b, conductance)
+    pairs: Vec<(usize, usize, f64)>,
+    diag: Vec<f64>,
+    top: Vec<f64>,
+    /// Of a cell along the two level axes, from the middle, over `long`.
+    place: Vec<[f64; 2]>,
+    long: f64,
+    /// The cells' height.
+    h_up: f64,
+}
+
+impl Links {
+    /// (A + shift b) v
+    fn apply(&self, v: &[f64], b: &[f64], shift: f64) -> Vec<f64> {
+        let mut y: Vec<f64> = v.iter().zip(b).map(|(v, b)| shift * b * v).collect();
+        for (p, q, g) in &self.pairs {
+            let f = g * (v[*p] - v[*q]);
+            y[*p] += f;
+            y[*q] -= f;
+        }
+        y
+    }
+
+    /// (A + shift b) y = f by conjugate gradients from `y`, until the residual's
+    /// square is `tight` of the start's.
+    fn solve(&self, b: &[f64], shift: f64, f: &[f64], mut y: Vec<f64>, tight: f64, most: usize) -> Vec<f64> {
+        let ay = self.apply(&y, b, shift);
+        let mut r: Vec<f64> = f.iter().zip(&ay).map(|(f, a)| f - a).collect();
+        let pre = |r: &[f64]| -> Vec<f64> { r.iter().enumerate().map(|(c, r)| if self.diag[c] > 0.0 { r / (self.diag[c] + shift * b[c]) } else { 0.0 }).collect() };
+        let mut z = pre(&r);
+        let mut p = z.clone();
+        let (mut rz, stop) = (dot(&r, &z), tight * dot(f, &pre(f)));
+        for _ in 0..most {
+            if rz <= stop {
+                break;
+            }
+            let q = self.apply(&p, b, shift);
+            let a = rz / dot(&p, &q);
+            for c in 0..y.len() {
+                y[c] += a * p[c];
+                r[c] -= a * q[c];
+            }
+            z = pre(&r);
+            let next = dot(&r, &z);
+            for c in 0..p.len() {
+                p[c] = z[c] + next / rz * p[c];
+            }
+            rz = next;
+        }
+        y
+    }
+
+    /// omega^2/g, 1/m, of the lowest wave that a push along the level axis `e` (0
+    /// or 1) starts, `None` if it starts none. Lanczos' steps from the level that
+    /// the push would hold give each wave's share of it.
+    fn started(&self, e: usize) -> Option<f64> {
+        const STEPS: usize = 10;
+        let (b, shift) = (&self.top, 1.0 / self.long);
+        let within = |a: &[f64], c: &[f64]| a.iter().zip(b).zip(c).map(|((a, b), c)| a * b * c).sum::<f64>();
+        let all = b.iter().sum::<f64>();
+        let mean = self.place.iter().zip(b).map(|(p, b)| p[e] * b).sum::<f64>() / all;
+        let mut v: Vec<f64> = self.place.iter().zip(b).map(|(p, b)| if *b > 0.0 { p[e] - mean } else { 0.0 }).collect();
+        let (mut waves, mut t) = (Vec::<Vec<f64>>::new(), [[0.0; STEPS]; STEPS]);
+        let mut size = within(&v, &v).sqrt();
+        let whole = size;
+        while waves.len() < STEPS && size > 1e-9 * whole {
+            v.iter_mut().for_each(|v| *v /= size);
+            let f: Vec<f64> = v.iter().zip(b).map(|(v, b)| v * b).collect();
+            let start = v.iter().map(|v| 0.5 * v / shift).collect();
+            waves.push(v);
+            v = self.solve(b, shift, &f, start, 1e-12, 2000);
+            let last = waves.len() - 1;
+            // twice, for the first pass leaves its rounding
+            for _ in 0..2 {
+                for (m, w) in waves.iter().enumerate() {
+                    let share = within(&v, w);
+                    v.iter_mut().zip(w).for_each(|(v, w)| *v -= share * w);
+                    if m == last {
+                        t[m][m] += share;
+                    }
+                }
+            }
+            size = within(&v, &v).sqrt();
+            if last + 1 < STEPS {
+                (t[last][last + 1], t[last + 1][last]) = (size, size);
+            }
+        }
+        let n = waves.len();
+        if n < STEPS {
+            (t[n - 1][n], t[n][n - 1]) = (0.0, 0.0);
+        }
+        let turn = jacobi(&mut t);
+        // 0 is the level that rises as a whole in a part a plate cuts off
+        let k = (0..STEPS).filter(|m| t[*m][*m] > 0.0 && turn[0][*m].powi(2) > STARTED).map(|m| 1.0 / t[m][m] - shift).filter(|k| *k > 1e-3 / self.long);
+        let k = k.fold(f64::INFINITY, f64::min);
+        // the potential at the surface is half a cell above the top centre
+        let half = 0.5 * self.h_up;
+        k.is_finite().then(|| if half * k < 1.0 { k / (1.0 + half * k) } else { 0.5 * k })
+    }
+}
+
+/// Of the level that a push along an axis holds, the share a wave has at least to
+/// be called one of that direction; the first wave along a box has 0.986.
+const STARTED: f64 = 0.05;
+
 /// The largest square of a wave's height over its mean square on the surface
 /// `top`. Of two waves of one frequency every mixture is a wave too, and which of
 /// them the iteration ends on is chance: of all their mixtures the one with the
@@ -396,11 +532,8 @@ impl Tank {
         ((g * k).sqrt(), area, crest)
     }
 
-    /// omega^2/g of the lowest wave on a level surface at `level`, 1/m, from
-    /// the equations of THEORY.md 12.1 on 32 cells of their own along the
-    /// longest side: the smallest K > 0 with A phi = K B phi, B the surface's;
-    /// and `crest_of` that wave.
-    fn first_mode(&self, up: usize, level: f64, min: [f64; 3], max: [f64; 3], two_d: bool) -> (f64, f64) {
+    /// The box of the liquid under a level surface, and 32 cells along its longest side.
+    fn basin(&self, up: usize, level: f64, min: [f64; 3], max: [f64; 3], two_d: bool) -> ([f64; 3], [f64; 3], [usize; 3]) {
         let (mut lo, mut hi) = (min, max);
         for d in 0..3 {
             if d != 2 || !two_d {
@@ -410,11 +543,15 @@ impl Tank {
         hi[up] = level;
         let long = (0..3).filter(|d| *d != up && !(*d == 2 && two_d)).fold(0.0f64, |m, d| m.max(hi[d] - lo[d]));
         let cells = |d: usize| if d == 2 && two_d { 1 } else { (((hi[d] - lo[d]) / long * 32.0).ceil() as usize).max(if d == up { 4 } else { 6 }) };
-        let n = [cells(0), cells(1), cells(2)];
+        (lo, hi, [cells(0), cells(1), cells(2)])
+    }
+
+    fn links(&self, up: usize, lo: [f64; 3], hi: [f64; 3], n: [usize; 3], two_d: bool) -> Links {
+        let long = (0..3).filter(|d| *d != up && !(*d == 2 && two_d)).fold(0.0f64, |m, d| m.max(hi[d] - lo[d]));
         let o = self.open(lo, hi, n, two_d, false);
         let h: [f64; 3] = std::array::from_fn(|d| (hi[d] - lo[d]) / n[d] as f64);
         let s = [1, n[0] + 1, (n[0] + 1) * (n[1] + 1)];
-        let mut links = Vec::new(); // (a, b, conductance)
+        let mut pairs = Vec::new();
         let mut top = vec![0.0; o.volume.len()];
         let mut diag = vec![0.0; o.volume.len()];
         let mut place = vec![[0.0f64; 2]; o.volume.len()];
@@ -431,7 +568,7 @@ impl Tank {
                         if at[d] > 0 && o.face[d][c] > 0.0 {
                             let w = 0.5 * (o.capacity[c] + o.capacity[c - s[d]]);
                             let g = o.face[d][c].powi(2) / w * h[(d + 1) % 3] * h[(d + 2) % 3] / h[d];
-                            links.push((c, c - s[d], g));
+                            pairs.push((c, c - s[d], g));
                             diag[c] += g;
                             diag[c - s[d]] += g;
                         }
@@ -442,96 +579,98 @@ impl Tank {
                 }
             }
         }
+        Links { pairs, diag, top, place, long, h_up: h[up] }
+    }
+
+    /// The first natural frequencies, 1/s, of the waves that a push along each
+    /// level axis starts, in the axes' order; 0 where there is none, and along z in
+    /// a slice. The lowest of all is `still`'s to the last bit (THEORY.md 12.4).
+    pub fn ways(&self, up: usize, volume: f64, g: f64, min: [f64; 3], max: [f64; 3], two_d: bool) -> [f64; 2] {
+        let asked = format!("ways {:?}", (&self.shape, self.centre, &self.plates, up, volume.to_bits(), g, min, max, two_d));
+        let (a, b, _) = once(asked, || {
+            let first = self.still(up, volume, g, min, max, two_d).0;
+            if first <= 0.0 {
+                return (0.0, 0.0, 0.0);
+            }
+            let level = self.level_of(up, volume, min, max, 30);
+            let (lo, hi, n) = self.basin(up, level, min, max, two_d);
+            let coarse = self.links(up, lo, hi, n, two_d);
+            let axes: Vec<usize> = (0..3).filter(|d| *d != up).collect();
+            let w = |k: Option<f64>| k.map_or(0.0, |k| (g * k).sqrt());
+            let same = |w: f64| (w / first - 1.0).abs() < 1e-4;
+            let mut out = [0.0; 2];
+            // The longest side first: it mostly has the lowest wave.
+            for e in if n[axes[1]] > n[axes[0]] { [1, 0] } else { [0, 1] } {
+                let d = axes[e];
+                if d == 2 && two_d {
+                    continue;
+                }
+                let whole = n[d] >= 32;
+                if whole || !out.contains(&first) {
+                    out[e] = w(coarse.started(e));
+                    if same(out[e]) {
+                        out[e] = first; // the same wave, one number
+                    }
+                }
+                if !whole && out[e] != first {
+                    // the shorter side has few of those cells: a mesh of its own
+                    let mut fine = [32; 3];
+                    fine[up] = (((hi[up] - lo[up]) / (hi[d] - lo[d]) * 32.0).ceil() as usize).clamp(4, 96);
+                    out[e] = w(self.links(up, lo, hi, fine, two_d).started(e));
+                }
+            }
+            (out[0], out[1], 0.0)
+        });
+        [a, b]
+    }
+
+    /// omega^2/g of the lowest wave on a level surface at `level`, 1/m, from
+    /// the equations of THEORY.md 12.1 on 32 cells of their own along the
+    /// longest side: the smallest K > 0 with A phi = K B phi, B the surface's;
+    /// and `crest_of` that wave.
+    fn first_mode(&self, up: usize, level: f64, min: [f64; 3], max: [f64; 3], two_d: bool) -> (f64, f64) {
+        let (lo, hi, n) = self.basin(up, level, min, max, two_d);
+        let q = self.links(up, lo, hi, n, two_d);
+        let (Links { diag, top, place, .. }, long) = (&q, q.long);
         // Inverse iteration on six waves at once, from polynomials of the place.
         const M: usize = 6;
         let mut x: Vec<Vec<f64>> = (0..M)
-            .map(|m| place.iter().zip(&diag).map(|([a, b], d)| if *d == 0.0 { 0.0 } else { [1.0, *a, *b, a * b, a * a - b * b, a * a * a][m] }).collect())
+            .map(|m| place.iter().zip(diag).map(|([a, b], d)| if *d == 0.0 { 0.0 } else { [1.0, *a, *b, a * b, a * a - b * b, a * a * a][m] }).collect())
             .collect();
         let shift = 1.0 / long;
         let mut waves = [0.0; M];
         let mut first = 2.0 / long;
         for round in 0..12 {
             // the potential at the surface is half a cell above the top centre
-            let lift = 1.0 / (1.0 - (0.5 * h[up] * first).min(0.5));
+            let lift = 1.0 / (1.0 - (0.5 * q.h_up * first).min(0.5));
             let b: Vec<f64> = top.iter().map(|t| t * lift).collect();
-            let apply = |v: &[f64], sh: f64| {
-                let mut y: Vec<f64> = v.iter().zip(&b).map(|(v, b)| sh * b * v).collect();
-                for (p, q, g) in &links {
-                    let f = g * (v[*p] - v[*q]);
-                    y[*p] += f;
-                    y[*q] -= f;
-                }
-                y
-            };
-            let dot = |a: &[f64], c: &[f64]| a.iter().zip(c).map(|(a, c)| a * c).sum::<f64>();
             for v in &mut x {
                 // (A + shift B) y = B v by conjugate gradients from y = v/(2 shift)
                 let f: Vec<f64> = v.iter().zip(&b).map(|(v, b)| v * b).collect();
-                let mut y: Vec<f64> = v.iter().map(|v| 0.5 * v / shift).collect();
-                let ay = apply(&y, shift);
-                let mut r: Vec<f64> = f.iter().zip(&ay).map(|(f, a)| f - a).collect();
-                let pre = |r: &[f64]| -> Vec<f64> { r.iter().enumerate().map(|(c, r)| if diag[c] > 0.0 { r / (diag[c] + shift * b[c]) } else { 0.0 }).collect() };
-                let mut z = pre(&r);
-                let mut p = z.clone();
-                let (mut rz, stop) = (dot(&r, &z), 1e-10 * dot(&f, &pre(&f)));
-                for _ in 0..400 {
-                    if rz <= stop {
-                        break;
-                    }
-                    let q = apply(&p, shift);
-                    let a = rz / dot(&p, &q);
-                    for c in 0..y.len() {
-                        y[c] += a * p[c];
-                        r[c] -= a * q[c];
-                    }
-                    z = pre(&r);
-                    let next = dot(&r, &z);
-                    for c in 0..p.len() {
-                        p[c] = z[c] + next / rz * p[c];
-                    }
-                    rz = next;
-                }
-                *v = y;
+                let y: Vec<f64> = v.iter().map(|v| 0.5 * v / shift).collect();
+                *v = q.solve(&b, shift, &f, y, 1e-10, 400);
             }
             // The waves in the span of the six: B-orthogonal, then Jacobi's
             // rotations on A.
             for m in 0..M {
                 for o in 0..m {
                     let bx: Vec<f64> = x[o].iter().zip(&b).map(|(v, b)| v * b).collect();
-                    let q = dot(&x[m], &bx);
+                    let share = dot(&x[m], &bx);
                     let (a, c) = x.split_at_mut(m);
-                    c[0].iter_mut().zip(&a[o]).for_each(|(v, u)| *v -= q * u);
+                    c[0].iter_mut().zip(&a[o]).for_each(|(v, u)| *v -= share * u);
                 }
                 let size = x[m].iter().zip(&b).map(|(v, b)| v * v * b).sum::<f64>().sqrt();
                 let by = if size > 1e-12 { 1.0 / size } else { 0.0 };
                 x[m].iter_mut().for_each(|v| *v *= by);
             }
-            let ax: Vec<Vec<f64>> = x.iter().map(|v| apply(v, 0.0)).collect();
+            let ax: Vec<Vec<f64>> = x.iter().map(|v| q.apply(v, &b, 0.0)).collect();
             let mut t = [[0.0; M]; M];
             for m in 0..M {
                 for o in 0..M {
                     t[m][o] = dot(&x[m], &ax[o]);
                 }
             }
-            let mut turn = [[0.0; M]; M];
-            (0..M).for_each(|m| turn[m][m] = 1.0);
-            for _ in 0..12 {
-                for p in 0..M {
-                    for q in p + 1..M {
-                        if t[p][q].abs() < 1e-300 {
-                            continue;
-                        }
-                        let (s, c) = (0.5 * (2.0 * t[p][q]).atan2(t[q][q] - t[p][p])).sin_cos();
-                        for row in t.iter_mut().chain(turn.iter_mut()) {
-                            (row[p], row[q]) = (c * row[p] - s * row[q], s * row[p] + c * row[q]);
-                        }
-                        let (a, z) = t.split_at_mut(q);
-                        for (u, v) in a[p].iter_mut().zip(z[0].iter_mut()) {
-                            (*u, *v) = (c * *u - s * *v, s * *u + c * *v);
-                        }
-                    }
-                }
-            }
+            let turn = jacobi(&mut t);
             x = (0..M).map(|m| (0..diag.len()).map(|c| (0..M).map(|o| x[o][c] * turn[o][m]).sum()).collect()).collect();
             (0..M).for_each(|m| waves[m] = t[m][m]);
             // 0 is the level that rises as a whole, once for every part a plate cuts off
@@ -548,7 +687,7 @@ impl Tank {
         let mut low: Vec<usize> = (0..M).filter(|m| waves[*m] >= first && waves[*m] <= 1.01 * first).collect();
         low.sort_by(|a, b| waves[*a].total_cmp(&waves[*b]));
         let twin = low.get(1).map_or(&x[low[0]], |m| &x[*m]);
-        (first, crest_of(&top, [&x[low[0]], twin]))
+        (first, crest_of(top, [&x[low[0]], twin]))
     }
 
     /// The open shares of a mesh of `n` cells over min..max; with `rule` small

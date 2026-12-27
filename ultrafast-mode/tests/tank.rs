@@ -280,6 +280,85 @@ fn s3_the_first_natural_frequency() {
     g.judge(&[]);
 }
 
+/// The first wave along each level axis (THEORY.md 12.4), against closed forms and
+/// the potential problem of a box with a plate. A plate across one axis leaves
+/// the wave along the other as it is.
+#[test]
+fn s3_the_period_of_each_direction() {
+    let mut g = Gate::new("S3 ways");
+    let of = |k: f64, d: f64| k * (k * d).tanh();
+    // half a tank high as the liquid is deep, 0.5 m; a plate up to 0.25 m on the floor
+    let plate = |d: &str, e: [f64; 3]| format!(r#", "baffles": [ {{ "normal": "{d}", "at": 0.5, "max": {e:?} }} ]"#);
+    let bx = |more: String| format!(r#", "tank": {{ "shape": "box"{more} }}"#);
+    let over = 2.5263; // 1/m, of a side of 1 m with that plate (THEORY.md 12.5)
+    let r = 0.5;
+    let up = Round { axis: Some(1), r, long: 1.0, head: 0.0 };
+    let lying = Round { axis: Some(0), r, long: 3.0, head: 0.0 };
+    let high = |t: &Round, more: &str| t.json(t.extent().map(|e| 0.5 * e), more);
+    let round = |d: f64| FIRST / r * (FIRST * d / r).tanh();
+    let mut say = |what: &str, size: [f64; 3], vof: String, exact: [Option<f64>; 2]| {
+        let cells = size.map(|l| (l * 32.0).round() as usize);
+        let case = Tank { size, cells, two_d: false, vof, ..Tank::default() }.case();
+        let volume = case.tank.as_ref().map_or(0.5 * size[0] * size[2], |t| t.up_to(1, 0.5, case.min, case.max));
+        let (ways, first) = (case.ways(volume), case.still(volume).0);
+        assert_eq!(ways.iter().map(|w| w.0).collect::<Vec<_>>(), [0, 2]);
+        for ((d, w), k) in ways.iter().zip(exact) {
+            let along = ["x", "y", "z"][*d];
+            match k {
+                Some(k) => g.below(&format!("{what}, along {along}: {:.4} s, exact {:.4}", 2.0 * PI / w, 2.0 * PI / (k * G).sqrt()), (w / (k * G).sqrt() - 1.0).abs(), 0.01),
+                None => g.note(&format!("{what}, along {along}: {:.4} s", 2.0 * PI / w)),
+            }
+        }
+        let least = ways.iter().map(|w| w.1).fold(f64::MAX, f64::min);
+        g.below(&format!("{what}: the longest against the program's one number"), (least / first - 1.0).abs(), 0.0);
+        [ways[0].1, ways[1].1]
+    };
+    say("a box", [1.2, 0.8, 0.8], String::new(), [Some(of(PI / 1.2, 0.5)), Some(of(PI / 0.8, 0.5))]);
+    for w in [0.4, 0.96, 1.5] {
+        let k = Some(of(PI / w, 0.5));
+        say(&format!("1 x {w} m, a plate across x"), [1.0, 0.75, w], bx(plate("x", [1.0, 0.25, w])), [Some(over), k]);
+        say(&format!("{w} x 1 m, a plate across z"), [w, 0.75, 1.0], bx(plate("z", [w, 0.25, 1.0])), [k, Some(over)]);
+    }
+    say("a long box", [8.0, 0.75, 0.8], bx(String::new()), [Some(of(PI / 8.0, 0.5)), Some(of(PI / 0.8, 0.5))]);
+    let k = round(0.5);
+    let bare = say("an upright cylinder", up.extent(), high(&up, ""), [Some(k), Some(k)]);
+    let half = say("the same, a plate across x", up.extent(), high(&up, &plate("x", [1.0, 0.25, 1.0])), [None, Some(k)]);
+    let lie = [Some(of(PI / 3.0, 0.4)), Some(1.3557 / r)];
+    say("a lying cylinder", lying.extent(), high(&lying, ""), [None, lie[1]]);
+    let more = plate("x", [3.0, 0.4, 1.0]).replace(r#""at": 0.5"#, r#""at": 1.5"#);
+    say("the same, a plate across x", lying.extent(), high(&lying, &more), [None, lie[1]]);
+    g.above("a plate lengthens the wave it stands across", bare[0] / half[0], 1.02);
+    g.judge(&[]);
+}
+
+/// The same against a wave left to itself in the tank, along x and along z.
+#[test]
+fn s3_a_free_wave_each_way_beside_a_plate() {
+    let mut g = Gate::new("S3 free waves");
+    let up = Round { axis: Some(1), r: 0.5, long: 0.75, head: 0.0 };
+    let n = 32usize;
+    let h = 1.0 / n as f64;
+    let plate = r#", "baffles": [ { "normal": "x", "at": 0.5, "max": [2, 0.25, 2] } ]"#;
+    for (what, size, vof) in [
+        ("a box", [1.0, 0.75, 0.75], format!(r#", "tank": {{ "shape": "box"{plate} }}"#)),
+        ("an upright cylinder", [1.0, 0.75, 1.0], up.json([0.5, 0.375, 0.5], plate)),
+    ] {
+        let cells = size.map(|l: f64| (l / h).round() as usize);
+        let make = |end| Tank { size, cells, two_d: false, mu: [1e-6, 1e-8], end, vof: vof.clone(), ..Tank::default() }.case();
+        let case = make(1.0);
+        let volume = case.tank.as_ref().unwrap().up_to(1, 0.5, case.min, case.max);
+        for (d, w) in case.ways(volume) {
+            let along = |x: f64, z: f64| [x, 0.0, z][d];
+            let a = below(cells, [h; 3], |x, z| 0.5 + 0.004 * (PI * along(x, z) / size[d]).cos());
+            let ran = run(make(5.0 * 2.0 * PI / w), Options { max_co: 1.0, ..Options::default() }, Some(&a));
+            let path: Vec<[f64; 2]> = ran.rows.iter().map(|r| [r[0], r[11 + d] - 0.5 * size[d]]).collect();
+            let found = frequency_of(&path, w);
+            g.below(&format!("{what}, a plate across x, along {}: {:.4} s, the free wave {:.4} s", ["x", "y", "z"][d], 2.0 * PI / w, 2.0 * PI / found), (w / found - 1.0).abs(), 0.02);
+        }
+    }
+    g.judge(&[]);
+}
+
 /// The way of the centroid of a vertical cylinder `d` deep under the sideways
 /// force a(t) of a row's gravity, linear: M x = sum m_n q_n, q'' + w_n^2 q = a,
 /// m_n/M = 2 tanh(e d/r) / (e (d/r) (e^2 - 1)), e the zeros of J1' (Ibrahim,

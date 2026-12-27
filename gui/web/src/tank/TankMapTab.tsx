@@ -4,7 +4,7 @@
 // map of two values. The run belongs to the server: it goes on when this page is closed.
 import {
   TANK_BREAKING, TANK_MOVES, tankMapMove, tankMapToOwn, tankAccurateBar, TANK_MAP_BINARY, TANK_MAP_CHECKED, tankMapArgs, tankMapAxes, tankMapFault, tankMapFigures, tankMapFigureWords, tankMapGrid, tankMapName, TANK_MOSTLY_BROKEN, tankMapOver, tankMapRanges, tankMapRuns, tankMapSnapped, tankMapTime,
-  tankMapUnit, tankMapValue, tankMapValues, tankMapWarning, tankMapWays, tankNeedsFast, tankTime, tankTimeRange, type RunSpeed, type TankOwn, tankMapPeriods, tankMapShort, tankMapShortSea, tankMapSpread, tankOfMapRow, tankExtent, type RunInfo, type TankForm, type TankMapAsked, type TankMapCheck, type TankMapFigure, type TankMapRange, type TankMapReply, type TankMapRow, type TankMapVerify,
+  tankMapUnit, tankMapValue, tankMapValues, tankMapWarning, tankMapWays, tankNeedsFast, tankTime, tankTimeRange, runPartWords, type RunSpeed, type TankOwn, tankMapPeriods, tankMapShort, tankMapShortSea, tankMapSpread, tankOfMapRow, tankExtent, type RunInfo, type TankForm, type TankMapAsked, type TankMapCheck, type TankMapFigure, type TankMapRange, type TankMapReply, type TankMapRow, type TankMapVerify,
 } from '@cfd/shared'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/rest'
@@ -367,14 +367,16 @@ export function TankMapView({ data, form = null, busy, t, onOpen, onOpenFile, on
   )
 }
 
-export function TankMapBar({ data, t }: { data: TankMapReply; t: Translate }) {
+export function TankMapBar({ data, part, t }: { data: TankMapReply; part?: string; t: Translate }) {
   const p = data.progress
   const share = p && p.total > 0 && !p.checking ? p.done / p.total : null
+  // Of the run's own lines, which may be ahead of `data` by a moment.
+  const at = p?.checking && part?.startsWith('check ') ? runPartWords(part, localeOf(t)) : null
   return (
     <div className="tank-map-bar" data-testid="tank-map-progress">
       <div className={`progress${share === null ? ' indeterminate' : ''}`}><i style={share === null ? undefined : { width: `${100 * share}%` }} /></div>
       <span className="tank-hint">
-        {p?.checking ? t('tank.map.checkingRows') : p ? `${t('tank.map.progress', { n: String(p.done), of: String(p.total) })}${p.left === null ? '' : ` · ${t('tank.left', { time: tankTime(p.left, localeOf(t)) })}`}` : t('tank.queued')} {t('tank.map.closable')}
+        {p?.checking ? `${t('tank.map.checkingRows')}${at ? ` (${at})` : ''}` : p ? `${t('tank.map.progress', { n: String(p.done), of: String(p.total) })}${p.left === null ? '' : ` · ${t('tank.left', { time: tankTime(p.left, localeOf(t)) })}`}` : t('tank.queued')}. {t('tank.map.closable')}
       </span>
     </div>
   )
@@ -456,7 +458,7 @@ export function TankMapPane({ path, form, dirty, run, going, active, load, speed
   const asked = data?.asked ?? null
   return (
     <div className="tank-map">
-      {data?.state === 'running' ? <TankMapBar data={data} t={t} /> : null}
+      {data?.state === 'running' ? <TankMapBar data={data} part={run?.part} t={t} /> : null}
       {data?.state === 'stopped' && asked && !live ? (
         <div className="notice-card warning" data-testid="tank-map-stopped">
           <span className="grow">

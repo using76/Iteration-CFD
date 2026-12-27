@@ -503,6 +503,8 @@ or more pressure correctors, with `H` re-evaluated between correctors.
 
 `ofgpu::simple::pinned_boundary(gpu, hm, u)` measures it once, at setup, on the pinned path only (one download of `u.bc_kind` and `u.bf`), and `classify_pinned_boundary` (host) decides. Each face's `U` kind takes one of four roles: **skipped** (no flux by geometry) `Empty`, `Symmetry` (`slip` included), `Wedge`, `Cyclic` (`processor`, `cyclicAMI` included); **prescribed** `FixedValue` (walls, `noSlip`, the wall-velocity names and the inlet names that lower to it), `FlowRateInletVelocity`, `MovingWallVelocity`, `DirectionMixed`; **adaptive** (the setup value is a seed or a draw, refreshed while the run goes) every face in a rule range of `u.mapped`, `u.turbulent`, `u.synthetic` or `u.vof_rules`, and the kinds `outletMappedUniformInlet` and `matchedFlowRateOutletVelocity`; **open** every other kind (an unknown label too: refusing by name is the conservative default). Over the prescribed faces, in f64 and face order, `φ_b = U_b·S_f`, `net = Σφ_b` (outward positive), `gross = Σ|φ_b|` and `scale = Σ|U_b||S_f|`. The verdict, in this order: **Open** (the first open face in mesh order, naming its patch and kind), then **Adaptive** (the first adaptive face: the setup sum cannot decide it, so the run goes on as before), then **Unbalanced** when `scale > 0` and `|net| > PINNED_BALANCE_TOL · scale` (`PINNED_BALANCE_TOL = 1e-6`; the named patch is the one whose own prescribed net flux is largest in magnitude, the first in mesh order on a tie), else **Balanced**. The tolerance is taken against `scale`, not `gross`, because a tangential lid on a non-Cartesian mesh gives `|φ_b|` of round-off size on every face, so a `gross`-relative test would refuse a closed cavity on noise (`pinned_boundary_tests` L6: a unit lid plus 1e-12 of its normal, `|net|/scale` = 1e-12 while `|net|/gross` = 1); 1e-6 cannot be tripped by f32 rounding of a balanced case (the 4³ plume balanced at 0.61 m/s, `pinned_boundary_tests` L2: `|net|/scale` 1.6e-16 in f64 and 3.8e-8 in the single build), while a real imbalance is O(1). `PinnedBoundary::value()` is the value string every driver's refusal quotes: `a prescribed net {inflow|outflow} of {|net|:.6e} m3/s ({100|net|/gross:.3}% of the {gross:.6e} m3/s the velocity conditions prescribe), most of it through patch {patch}` and `patch {patch}: U {kind} leaves its face flux to the momentum predictor`. It is a setup-time check of the velocity boundary and changes no number; `ofgpu-lowmach` refuses Open and Unbalanced as R-O2 (§25.2).
 
+*(2026-12-27, T18-SOLV-01, amends the adaptive role above)* **An inflow drawn every time step balances nothing by itself.** A face in a rule range of `u.turbulent` or `u.synthetic` (`turbulentInlet`, §120.10; `turbulentDigitalFilterInlet`, `turbulentDFSEMInlet`, §120.12) is no longer adaptive but **drawn**, and is left out of the prescribed sums. The verdict's order becomes Open, Adaptive (the first adaptive face that is not drawn), **Drawn** (the first drawn face, naming its patch and condition), Unbalanced, Balanced. So a drawn inlet runs on a pinned pressure only beside a face that is adaptive for another reason; mapped faces and `u.vof_rules` keep their role. An outlet with a fixed velocity of the same mean does not help, because a draw does not sum to the mean, and it is refused as well; the rule does not look at the size of the normal fluctuation either. `value()` is `patch {patch}: U {kind} draws another net flux every time step`; `ofgpu-buoyant` (R-B3), `ofgpu-lowmach` (R-O2, `-sealed` or not) and `ofgpu-vof` (which no such face reaches today) refuse it with the note `PINNED_DRAWN_NOTE`, and `-permissive` keeps the run as for the other two. *What the matched outlet does:* (120.6e) reads the inlet flux that the previous outer iteration left. With one outer iteration a step, which is all `ofgpu-lowmach` has, the outlet therefore carries the draw of the step before, and the difference of the two is still removed as a uniform source: in the 6 x 4 x 4 room (§120.10) step 3 brings in 0.99639 m3/s and lets out 0.95418, draw 2's, a net of 4.2 %. The nets of successive steps telescope, so they do not add up to a loss that grows. With two outer iterations (`ofgpu-buoyant`, `nOuterCorrectors 2` or `-nCorrectors 2`) the net is 1.1e-16 m3/s. A fixed pressure has neither defect. Tests: `pinned_boundary_tests` L8 and L9, `solv01_a_closed_room_with_a_drawn_inflow_is_refused` and `solv01_a_matched_outlet_takes_a_drawn_inflow_up` in both drivers.
+
 *(2026-12-21, T20-BUO-02a, decided by recommendation)* **`ofgpu-buoyant` refuses Open (R-B1) and Unbalanced (R-B2) by name, steady and transient, with every pressure backend; `-permissive` keeps today's run.** Measured before the refusal (the generated plume at 8³: a 14.64 × 6.24 × 3 m box, 274.0608 m³, 512 cells; one inlet floor face of 1.83 × 0.78 m with `U` fixedValue (0 0 2) and T 1173.15 K, so `Φ_in` = 2.8548 m³/s and `Φ_in/n` = 5.57578125e-3 m³/s per cell; PCG + DIC on `p`, `-backend pbicgstab`, 200 SIMPLE iterations or 50 Euler/PIMPLE steps of 0.01 s; per-cell `Σ_f φ` read back from the written `phi`), every run exiting 0 with only the "cell 0 is pinned" line: b1, the outlet made a wall, steady: per-cell `Σ_f φ` −5.575781e-3 mean (spread 1.4e-5), net −2.8548 m³/s, so 1.041667 %/s of the box vanishes; b2, the same transient: −5.575781e-3 every report; b13, the outlet's `U` and `p` both zeroGradient (an open face), steady: +3.261745e-3 mean, the outlet carrying 4.5248 m³/s out against 2.8548 in, net +1.670 m³/s created; b14, the same transient: net +4.153 m³/s; b3, the outlet `U` fixedValue (0.1525 0 0) with `p` zeroGradient (pinned, Balanced): net 2.2e-15; b11/b12, the outlet `matchedFlowRateOutletVelocity` (pinned, Adaptive): net 0 / 1.8e-15; b17, the cavity preset (pinned, closed, the lid tangential): net 0. The pressure solve neither diverged nor stalled (≤ 33 iterations against a cap of 1000): the mean-removed system is consistent, so nothing but this check sees it. The 4³ test fixtures (inlet 3.66 × 1.56 m, `Φ_in` = 11.4192 m³/s, 64 cells, outlet 18.72 m²): t1/t2 the outlet a wall, mean −0.178425 = −`Φ_in`/64 (4.1667 %/s of the box); t3/t4 only `0/p`'s outlet made zeroGradient (`U` stays inletOutlet), net +3.49 / +3.03 m³/s; t5 the outlet `U` fixedValue (0.61 0 0), net 3.6e-15, `|net|/gross` 4.142e-9 with f32-rounded inputs; t6 matched, net 1.8e-15. The check runs once, after `initialise` and the restart boundary overwrite and before the turbulence build, the radiation exchange, the sources and the boot iteration, so a refused run writes nothing and solves nothing past the starting flux (the potential-flow seed of a cold start). R-B1 and R-B2 (`unsupported_note`) are `patches (no pressure boundary): "{PinnedBoundary::value()}" is not supported by ofgpu; available: a fixedValue pressure patch (an outlet)`, fallback "the run as before (the boundary imbalance removed as a uniform source every iteration)", with R-B1's note "no patch of this mesh fixes the pressure, so the pressure equation fixes only its gradients and removes the mean of its source: the flux through {patch} is whatever the momentum predictor makes it, nothing balances it against the rest of the boundary, and the difference appears or vanishes as a uniform source in every cell (SPEC-LIT §5.5); give {patch} a fixedValue pressure (an outlet), or a velocity condition that fixes or closes its flux (fixedValue, flowRateInletVelocity, a wall, slip)" and R-B2's "no patch of this mesh fixes the pressure, so the volume the velocity conditions put in cannot leave (or the volume they take out cannot be replaced): continuity has no solution, and the pressure equation removes the imbalance every iteration as a uniform sink (or source) in every cell (SPEC-LIT §5.5); give the pressure a fixedValue patch, or balance the prescribed inflow and outflow". Nothing shipped is Open or Unbalanced: every `ofgpu-generate-mesh` preset but `cavity` has a Dirichlet `p` (`damBreak` its `atmosphere`), `cavity` is pinned and Balanced, and the tracked case directories and fixtures carry a fixedValue outlet. Drivers not concerned: `ofgpu-k-epsilon`, `-k-omega` and `-sa` freeze the velocity and solve no pressure equation (their start-up line prints the input's `max |sum_f phi|` by name, the reference alike); `ofgpu-plume` runs on a frozen flux, and with no `outlet` patch it names its `interpolate(U) & Sf` flux "NOT conservative" and runs (named, not refused; its owner's call); `ofgpu-datacentre`'s schema has no velocity-prescribing patch kind and its fans and tiles always fix the level; `ofgpu-cht` already refuses an inlet with no outlet by name; `ofgpu-vof`'s own pinned `p_rgh` path is not probed here.
 
 *(2026-12-21, T20-VOF-12, decided by recommendation)* **`ofgpu-vof` refuses Open (R-V1) and Unbalanced (R-V2) by name through the same classifier, `ofgpu::simple::pinned_boundary(gpu, hm, vof.u())`; `-permissive` keeps today's run.** `Vof::initialise` pins `p_rgh` when no patch is Dirichlet and its `assemble_pressure` removes the source mean the same way (§20.10's "The pinned system"). Measured before the refusal (the generated dam break at 16×16×1, 0.25 × 0.15 × 0.0025 m, 9.375e-5 m³, 256 cells; the floor made an inlet with `U` fixedValue (0 0.05 0) and `alpha` 1, so `Φ_in` = 3.125e-5 m³/s and `Φ_in/n` = 1.220703125e-7 m³/s per cell; PCG + DIC on `p_rgh`, 500 steps of 2e-4 s; `p_rgh` converging in ≤ 27 iterations), every run exiting 0 with only the `p_rgh is pinned` line: v3, the atmosphere made a wall, reports continuity 1.22e-7 = `Φ_in/n` at every report (every 25th step), `alpha` reaches 1.03377, and 3.125e-6 m³ of air (3.3 % of the tank) is destroyed while the mass ledger, +3.1156e-3 kg = (ρ1 − ρ2) `Φ_in` t, equals the posed run's, because the air vanishes instead of leaving; v4/v5, the atmosphere's `U` zeroGradient or `pressureInletOutletVelocity` with `p_rgh` zeroGradient (open), `alpha` max 1.07028 and a top outflow of 5.5 `Φ_in` (1.42e-4 m³/s created) respectively; v6, the shipped dam break with only the atmosphere's `p_rgh` made zeroGradient and no inlet, continuity 1.2e-13 growing to 5.77e-7 per cell, 1.48e-4 m³/s (1.6 tank volumes a second) of air flow invented through the top while the water looks right; v7, the top `U` fixedValue (0 0.05 0) out (pinned, Balanced), continuity 2.7e-14 to 1.9e-13 and water and `alpha` identical to the posed reference with a fixedValue atmosphere. The check runs once, after `initialise` and the restart boundary overwrite and before the RAS build, the first step and any write, and only when `p_rgh` is pinned and carries no VOF-family rule: a `p_rgh` rule of §120.14 (`phaseHydrostaticPressure`, whose dry face is zero-gradient) re-decides the pinned state from `alpha` every step, so it is not decided at setup. A VOF-family `U` inflow (`variableHeightFlowRateInletVelocity`, `outletPhaseMeanVelocity`) is Adaptive and runs as before. R-V1 and R-V2 quote `PinnedBoundary::value()` with the setting `patches (no pressure boundary)`, available "a fixedValue p_rgh patch (an atmosphere)" and fallback "the run as before (the boundary imbalance removed as a uniform source every step)", with notes that name `p_rgh` and what the run does to the phases (the phase fraction pushed past 1, or the other phase destroyed). Nothing shipped moves: the dam-break preset and every driver fixture keep the atmosphere's fixedValue `p_rgh` (the preset with `-cyclic y`, whose floor and atmosphere become a cyclic pair, is pinned and Balanced and runs as before), and the library tests and `ofgpu-validate`'s VOF sections build `Vof` directly.
@@ -47247,6 +47249,32 @@ and refreshes the flux laws each corrector. `Simple::correct_outer` does both,
 and no driver passes it yet: every driver refuses the four names on a cyclic
 pair, as with BC-06's timed path and BC-09's `advective`.
 
+*(2026-12-27, T18-SOLV-01)* `ofgpu-lowmach` (without `-rigidBody`) and
+`ofgpu-buoyant` pass `BcInputs::jumps` on `p`, steady and transient, and with
+it `BcInputs::nu`, the momentum's own laminar `nu`, for (120.2h)'s Darcy term;
+in `ofgpu-buoyant` the jump is one of the solved `p_rgh`, per density. A
+time-varying `uniformJump` stays refused there: no driver sets `p` up with a
+clock. Every other driver refuses the four names as before. Two boxes hold
+it, both of 8 x 4 x 4 cells, periodic in all three directions, laminar and
+without gravity, three steps of `dt = 0.01` with three correctors. Under
+`fixedJump -0.25` (`G = -J/L = 0.25`) every row of `p` steps by `J/8` a cell
+within 4.4e-15 relative and `U` is uniform within 2.5e-17 m/s: from rest,
+`ofgpu-lowmach` ends at `U_x = 7.499999999999992e-3` against `3 G dt = 0.0075`,
+and `ofgpu-buoyant`, whose starting iteration moves `U` before the first step,
+gains 5.000000000000006e-3 over two steps against 0.005. Under
+`porousBafflePressure` with `nu D L = 0.3` and `I L/2 = 1`, from 1 m/s,
+`ofgpu-lowmach` ends 2.3e-8 of the change off the recursion
+`v <- u^n - dt (0.3 v + v^2)`, taken three times a step. Under `single`
+the steps of `p` hold to 6.9e-6, `U_x` to 2.4e-7 and the gain to 2.3e-8,
+relative, and the baffle's run to 4.2e-6 of the change.
+A frictionless box has no steady state, so the steady run is a duct with walls.
+
+A relaxed pressure meets the whole jump: with `p` relaxed at 0.3 the cells hold
+0.3 of the slope while the pair's faces hold all of `J`, so a run's early
+iterations are not uniform along the pair's normal (4e-9 of the slope in the
+box above, 3e-4 with the baffle, in `ofgpu-buoyant` after its relaxed starting
+iteration and three steps of two correctors). It goes as `p` converges.
+
 **Gate (tests/bc_cyclic_jump.rs, both builds).** The duct is 16 cells on
 `[0, 1]` with its internal face at `x = 0.5` split into a baffle pair, `p = 1`
 and `p = 0` at the ends, and `laplacian(1, p) = 0`. Its answer is the
@@ -48587,10 +48615,35 @@ The draw is `field_ops::advance_turbulent_inlet_scalar`/`_vector`: one
 `fldTurbulentInlet` launch per patch, once per TIME step, with the step
 counter in a device buffer so a captured graph advances it (§81).
 `Simple::begin_time_step` runs it for `U`. `BcInputs::turbulent_inlet` is
-the caller's promise; no driver gives it today - the steady modes of
-`ofgpu-lowmach` and `ofgpu-buoyant` open a time step every outer unit,
-which would redraw the fluctuation every iteration - so every driver
-refuses the name, as §120.4 records for `advective`; the API carries it.
+the caller's promise.
+
+*(2026-12-27, T18-SOLV-01)* `ofgpu-lowmach` (without `-rigidBody`) and
+`ofgpu-buoyant` give it for `U` in a TRANSIENT run. A driver's first step
+opens no time step (§105.16), so it draws through
+`Simple::open_step_boundaries`, the two draws of `begin_time_step` and nothing
+else: the step solved at `t_k = t_0 + k dt` runs on draw `n = k`, and the
+setup's `x^0` is the face value of the initial condition alone. A steady run
+is refused by name and says why: it has no time step to draw in.
+(`ofgpu-buoyant`'s steady loop calls `begin_time_step` every iteration, which
+would redraw every iteration; `ofgpu-lowmach`'s never calls it, which would
+freeze the seed.) A restart is refused by name too, because the draw's state
+is not in the checkpoint and the continued run would draw another sequence.
+On a scalar field (`T`, `k`) no driver draws, and the name stays refused.
+
+Both drivers, both builds, on the generated 6 x 4 x 4 room with `alpha 0.5`,
+`seed 7`: the inlet's 16 faces hold draw 3 of `turbulent_advance` after three
+steps, bit for bit, and the fields written after steps 1 and 2 hold draws 1
+and 2. A captured graph (§81) holds draw 8 after eight steps, three of them
+replays. Without the first step's draw the runs hold draws 2 and 7.
+
+A pressure with no fixed value anywhere refuses such an inlet by name,
+because the draw's net flux changes every step and nothing takes it up (§5.5).
+Without the refusal the same room with its outlet made a wall ran and lost
+the 1 m3/s that comes in as a sink of 1.044e-2 m3/s in each of its 96 cells,
+in `ofgpu-buoyant` and in `ofgpu-lowmach -sealed`. An outlet with a fixed
+velocity of the same mean is refused too: it balances the mean and no draw.
+Give the room an outlet at a fixed pressure, or, second best,
+`matchedFlowRateOutletVelocity` there.
 
 **Gates** - `tests/bc_mapped.rs`, both builds (f64 [single]), 5 tests.
 `mapped_copies_the_sampled_cell` - 4 x 3 x 2 cells over [0,2] x [0,1]^2,
@@ -48805,12 +48858,15 @@ device and is moved on by a one-thread kernel after the per-face one.
 **The opt-in.** It is `BcInputs::turbulent_inlet`, the one `turbulentInlet`
 uses (§120.10): the caller draws once per time step, through
 `field_ops::advance_synthetic_inlet_vector(gpu, k, U, dt)`, which
-`Simple::begin_time_step` calls with its `dt`. No driver passes the opt-in
-today - the steady modes of `ofgpu-lowmach` and `ofgpu-buoyant` call
-`begin_time_step` every outer iteration, which would redraw the inflow every
-iteration - so every driver refuses both names by name, as BC-14 recorded for
-`turbulentInlet`. A transient driver path that passes `turbulent_inlet = true`
-makes them usable in a run.
+`Simple::begin_time_step` calls with its `dt`.
+*(2026-12-27, T18-SOLV-01)* The transient runs of `ofgpu-lowmach` (without
+`-rigidBody`) and `ofgpu-buoyant` pass it, from the first step on
+(§120.10), so the digital filter's first step, whose `dt` sets the time
+filter, runs on a draw and not on its seed `UMean`: on the generated
+6 x 4 x 4 room, `UMean (1 0 0)`, `dt = 0.01`, the first step's inflow departs
+from it by up to 0.34 m/s with the filter at `R_xx = 0.04` and 0.21 m/s with
+the eddies at `R_xx = 0.01`. A steady run and a restart are refused by name,
+for §120.10's reasons.
 
 **The draw** *(DESIGN - ours)*. With `mix` the SplitMix64 finaliser of
 `z + 0x9E3779B97F4A7C15` (Steele, Lea & Flood 2014) and `w_0 = 0x243F6A8885A308D3`:

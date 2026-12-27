@@ -1,6 +1,6 @@
 // Solver / analysis runs: start (validated by the run manager against the
 // registry), wait, status, log window and stop.
-import { BINARY_NAMES, driversFor, getBinary, isJsonCase, PIPELINES, RunPrecisionSchema, RunStatusSchema, type RunInfo } from '@cfd/shared'
+import { BINARY_NAMES, driversFor, getBinary, isJsonCase, PIPELINES, RunPrecisionSchema, RunStatusSchema, type RunInfo, runOfParts, runProgress } from '@cfd/shared'
 import { z } from 'zod'
 import { compileUserRegex } from '../regex.js'
 import type { RunManager } from '../runs/types.js'
@@ -27,6 +27,7 @@ export function lastLogLines(runs: RunManager, runId: string, count: number): st
 }
 
 export function runSummary(run: RunInfo, runs: RunManager, lines = 20) {
+  const share = runProgress(run, Date.now())?.share
   return {
     runId: run.id,
     binary: run.binary,
@@ -35,6 +36,8 @@ export function runSummary(run: RunInfo, runs: RunManager, lines = 20) {
     targetIter: run.targetIter,
     // iter and targetIter are of this part alone, unless it says which of how many it is.
     part: run.part,
+    // A map's or a check's, of the whole; absent where nobody can say.
+    ...(runOfParts(run.binary) && share !== undefined ? { share: Number(share.toFixed(3)) } : {}),
     time: run.time,
     endTime: run.endTime,
     lastResidual: run.lastResidual,

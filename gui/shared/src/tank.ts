@@ -1353,7 +1353,10 @@ export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = [], counted
   }
   if (offer === 'DIC') add('warning', 'pressureUnfit', '파일에 적힌 압력 풀이 방법(cartesianMG)은 칸막이 없는 상자 탱크에만 맞습니다. 이 모양에서는 ofgpu-vof가 받지 않으니 DIC로 바꾸세요. "빠르게"는 이 값을 읽지 않습니다.', 'The way the file solves the pressure (cartesianMG) fits a box without plates alone. In this shape ofgpu-vof refuses it: change it to DIC. "Fast" does not read it.')
   if (tankNamedBar(f)) add('info', 'named', '이 파일은 유체를 이름과 압력으로 적었습니다(vof.fluid). 빠른 계산과 검증은 그대로 됩니다. 정확한 계산만 따로 하려면 숫자로 바꿔 써야 합니다.', 'This file states its fluid by name and pressure (vof.fluid). The fast run and the check take it as it is; the accurate program on its own needs the numbers written out.')
-  if (own.counted ? own.plain.length > 1 : f.baffles.length) add('info', 'platesPeriod', '고유 주기는 칸막이가 없는 탱크의 값입니다.', "The liquid's own period is that of the tank without its baffles.")
+  if (own.counted ? own.plain.length > 1 : f.baffles.length) {
+    const [ko, en] = own.counted ? [` 칸막이가 있으면 더 길고, 가장 긴 고유 주기는 ${short(own.longest!)} s입니다.`, ` With them it is longer: the longest is ${short(own.longest!)} s.`] : ['', '']
+    add('info', 'platesPeriod', `고유 주기는 칸막이가 없는 탱크의 값입니다.${ko}`, `The liquid's own period is that of the tank without its baffles.${en}`)
+  }
   else if (own.plain.length) {
     const [ko, en] = own.plain[0] === 'along' ? ['앞뒤', 'fore and aft'] : ['좌우', 'from side to side']
     add('info', 'platesPeriod', `액체가 ${ko}로 출렁이는 고유 주기는 칸막이가 없는 탱크의 값입니다. 칸막이가 있으면 더 길고, 가장 긴 고유 주기는 ${short(own.longest!)} s입니다.`, `The liquid's own period ${en} is that of the tank without its baffles; with them it is longer. The longest of all is ${short(own.longest!)} s.`)

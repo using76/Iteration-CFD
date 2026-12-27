@@ -64,7 +64,8 @@ export async function tankMap(input: string, ctx: ToolContext): Promise<ToolResu
     path: r.path.rel, dir, source, table, runId: run?.id ?? null, asked, state, wanted,
     // The report is written at the end; one of an earlier map says nothing of this one.
     report: own && !live && state === 'whole' ? await fsp.readFile(path.join(ctx.workspaceRoot, dir, 'map.md'), 'utf8').catch(() => null) : null,
-    progress: live ? tankMapProgress(lines) : null,
+    // The rows are told by the run itself once a check's lines have pushed the last of them out of `lines`.
+    progress: live ? (tankMapProgress(lines) ?? (run.targetIter ? { done: run.iter, total: run.targetIter, left: null, checking: run.iter >= run.targetIter && asked?.verify !== 'none' } : null)) : null,
     made: table?.rows.length ? tankMade(table.numerics, await presentNumerics(fastProgram(ctx))) : null,
     stale: (table !== null || run !== null) && caseTime > (since ?? found!.at),
     error: state === 'stopped' && run?.status === 'failed' ? (run.error ?? lines.filter((l) => l.trim() !== '').at(-1) ?? null) : null,

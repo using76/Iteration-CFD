@@ -35,10 +35,11 @@ formulas.
 | `src/motion.rs` | carried over | `rust/src/tank_motion.rs`: the block, its checks, the spline, the table |
 | `src/output.rs` | format | the VTK XML image format and the ParaView collection |
 | `src/program.rs` | original | the CUDA driver API's graphs, from NVIDIA's documentation and `cuda.h` 13.3 |
+| `src/progress.rs` | original | the form of the line and its pace from `rust/SPEC-LIT.md` 31.5; THEORY.md 8.1 |
 | `src/regex.rs` | carried over | `rust/src/io/regex.rs`, unchanged but for a comment |
 | `src/report.rs` | original | THEORY.md 11; the calendar's rule for leap years |
 | `src/solver.rs` | original | THEORY.md 5.2, 6, 8 and 9 |
-| `src/tank.rs` | original, literature | THEORY.md 12: the shapes and their shares by Gauss's quadrature; open shares after Hirt and Sicilian 1985 and Johansen and Colella 1998, as known methods, the papers not opened; the small-cell rule designed here; the first mode by inverse iteration with conjugate gradients and Jacobi's rotations, textbook methods; how much higher that wave is at the wall than in the mean derived in 12.4 |
+| `src/tank.rs` | original, literature | THEORY.md 12: the shapes and their shares by Gauss's quadrature; open shares after Hirt and Sicilian 1985 and Johansen and Colella 1998, as known methods, the papers not opened; the small-cell rule designed here; the first mode by inverse iteration with conjugate gradients and Jacobi's rotations, textbook methods; those along and across by Lanczos' steps (1950), a textbook method; how much higher that wave is at the wall than in the mean derived in 12.4 |
 | `src/saturation.rs` | literature, original | THEORY.md 13.3: published equations of state, transport equations and surface tensions, each named with its paper, table and range at the head of the file, coefficients typed from the papers opened, two of them corrected by the same papers' tables; the solution for saturation and three fits of surface tension are this file's own. No code or data of CoolProp or REFPROP |
 | `cases/nitrogenTank.jsonc`, `cases/sealedNitrogenTank.jsonc`, `cases/warmHydrogenTank.jsonc` | original | |
 | `src/verify.rs` | original, literature | THEORY.md 11; the options and lines of `ofgpu-vof` (`rust/src/bin/vof.rs`); FNV-1a, the hash of Fowler, Noll and Vo, from its published definition; `signal` of the C standard |

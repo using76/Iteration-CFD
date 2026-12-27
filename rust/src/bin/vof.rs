@@ -453,6 +453,7 @@ fn refuse_unposed_pinned_tank(b: Option<&ofgpu::simple::PinnedBoundary>) -> Resu
              fixedValue p_rgh (an atmosphere), or a velocity condition that fixes or closes its flux (fixedValue, \
              a wall, slip)"
         ),
+        PinnedBoundary::Drawn { .. } => ofgpu::simple::PINNED_DRAWN_NOTE.to_string(),
         _ => "no patch of this mesh fixes p_rgh, so the volume the velocity conditions put in cannot leave (or the \
               volume they take out cannot be replaced): continuity has no solution, and the pressure equation \
               removes the imbalance every step as a uniform sink (or source) in every cell - the phase fraction \
@@ -3643,6 +3644,10 @@ mod vof_tests {
         let open = PinnedBoundary::Open { patch: p("atmosphere"), kind: "pressureInletOutletVelocity" };
         let t = vof12_refused(refuse_unposed_pinned_tank(Some(&open)), "Open");
         vof12_has_all(&t, VOF12_OPEN, "Open");
+
+        let drawn = PinnedBoundary::Drawn { patch: p("lowerWall"), kind: "turbulentInlet" };
+        let t = vof12_refused(refuse_unposed_pinned_tank(Some(&drawn)), "Drawn");
+        vof12_has_all(&t, &["lowerWall", "turbulentInlet", "nothing takes up", "SPEC-LIT §5.5"], "Drawn");
     }
 
     const VOF12_ATM_U: &str =

@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { parseParReport, type RunInfo } from '@cfd/shared'
+import { parseParReport, runOfParts, type RunInfo } from '@cfd/shared'
 import { formatDuration, useLocale, useNow, useT } from '../../app/hooks'
 import { runName } from '../../app/runName'
 import { pickActiveRun, selectRunData, sortRuns, useSessionStore } from '../../state/sessionStore'
@@ -81,7 +81,7 @@ export function RunsPane() {
             </span>
           </div>
           <div className="run-row-meta">
-            <span>{r.targetIter ? `${r.iter.toLocaleString()} / ${r.targetIter.toLocaleString()}` : r.time !== null ? `t = ${r.time}${r.endTime !== null ? ` / ${r.endTime}` : ''}` : `${t('runs.iter')} ${r.iter.toLocaleString()}`}</span>
+            <span>{r.targetIter ? `${r.iter.toLocaleString()} / ${r.targetIter.toLocaleString()}` : r.time !== null ? `t = ${r.time}${r.endTime !== null ? ` / ${r.endTime}` : ''}` : runOfParts(r.binary) ? '' : `${t('runs.iter')} ${r.iter.toLocaleString()}`}</span>
             {r.status === 'running' ? null : <span>{formatDuration(runElapsedMs(r, now))}</span>}
             {r.casePath ? <span className="truncate">{r.casePath}</span> : null}
           </div>

@@ -8,7 +8,7 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import readline from 'node:readline'
-import { BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, tankBoilingKeys, tankGasOf, tankMixingKeys, tankLoadKeys, tankSeaKeys, tankWallKeys, TANK_MAP_BINARY, jsonCaseOutputDir, LogLineParser, parseProgressLine, runClock, runSpeedOf, tankKindOf, tankMapProgress, OFGPU_VOF_READS_FLUID, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunSpeedTank, type RunStatus } from '@cfd/shared'
+import { runOfParts, RUN_CHECK, BINARY_NAMES, checkArgValue, DEFAULT_RUN_PRECISION, getBinary, isJsonCase, isTankNamed, tankBoilingKeys, tankGasOf, tankMixingKeys, tankLoadKeys, tankSeaKeys, tankWallKeys, TANK_MAP_BINARY, jsonCaseOutputDir, LogLineParser, parseProgressLine, runClock, runSpeedOf, tankKindOf, tankMapProgress, OFGPU_VOF_READS_FLUID, RUN_PRECISIONS, RESIDUAL_SERIES_ORDER, type LogLine, type MetricRecord, type ResidualRecord, type RunEndWord, type RunInfo, type RunPrecision, type RunSpeedTank, type RunStatus } from '@cfd/shared'
 import type { ServerConfig } from '../config.js'
 import { createGpuMonitor, type GpuMonitor } from '../gpu/index.js'
 import { silentLogger, type Logger } from '../log.js'
@@ -302,7 +302,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
 
   /** The clock of a step line. A map tells its own progress, and the check its long half's. */
   function timed(r: LiveRun, rec: ResidualRecord): void {
-    if ([TANK_MAP_BINARY, 'ofgpu-ultrafast-verify'].includes(r.info.binary)) return
+    if (runOfParts(r.info.binary)) return
     const at = Date.now()
     r.clock.step(r.info, rec, at)
     r.steps.from ??= { at, iter: rec.iter }
@@ -326,14 +326,16 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     // For the bar and the time left alone: neither the log nor its problems get it.
     const told = stream === 'stderr' ? parseProgressLine(text) : null
     if (told) {
-      r.clock.progress(r.info, told, Date.now())
+      if (r.info.binary === TANK_MAP_BINARY) r.clock.ofMap(r.info, told, Date.now())
+      else if (r.info.binary === RUN_CHECK) r.clock.ofCheck(r.info, told, r.args.some((a) => a.flag === '-fine' && a.value !== false), Date.now())
+      else r.clock.progress(r.info, told, Date.now())
       emit({ type: 'updated', run: snapshot(r) })
       return wake(r)
     }
     appendLines(r, [{ text, stream }])
     if (r.head.length < HEAD_LINES) r.head.push(text)
     let changed = false
-    const half = r.info.binary === 'ofgpu-ultrafast-verify' ? RE_ACCURATE.exec(text) : null
+    const half = r.info.binary === RUN_CHECK ? RE_ACCURATE.exec(text) : null
     if (half) {
       r.clock.take(r.info, Number(half[1]), 's', Date.now())
       changed = true
@@ -341,7 +343,11 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     const rows = r.info.binary === TANK_MAP_BINARY ? tankMapProgress([text]) : null
     if (rows) {
       Object.assign(r.info, { iter: rows.done, targetIter: rows.total, fixedSteps: true })
-      r.clock.take(r.info, rows.done, 'steps', Date.now())
+      r.clock.take(r.info, rows.done, 'steps', Date.now(), rows.left)
+      changed = true
+    }
+    if (r.info.binary === TANK_MAP_BINARY && text.startsWith('checking ')) {
+      r.clock.mapChecks(r.info)
       changed = true
     }
     for (const ev of r.parser.feed(text)) {
@@ -350,8 +356,10 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
           const rec: ResidualRecord = { seq: r.residuals.length + 1, iter: ev.rec.iter, time: ev.rec.time, wall: ev.rec.wall, fields: ev.rec.fields, solverIters: ev.rec.solverIters, raw: ev.raw }
           r.residuals.push(rec)
           r.files.appendResidual(rec)
-          if (rec.iter !== null && rec.iter > r.info.iter) r.info.iter = rec.iter
-          if (rec.time !== null) r.info.time = rec.time
+          if (!runOfParts(r.info.binary)) {
+            if (rec.iter !== null && rec.iter > r.info.iter) r.info.iter = rec.iter
+            if (rec.time !== null) r.info.time = rec.time
+          }
           r.info.lastResidual = rec.fields
           timed(r, rec)
           changed = true

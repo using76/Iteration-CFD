@@ -366,6 +366,12 @@ fn check_refuses_what_a_run_refuses_and_needs_no_card() {
         let own = 2.0 * std::f64::consts::PI / (9.81 * k * (k * d).tanh()).sqrt();
         let line = format!("  natural period, fill={fill} ({d} m high): {own:.4} s; the run is {:.1} of them", 9.0 / own);
         assert_eq!(said(&o).matches(&line).count(), 1, "{line}\n{}", said(&o));
+        // and the wave across it, k = pi / 0.8 m
+        let k = std::f64::consts::PI / 0.8;
+        let across = 2.0 * std::f64::consts::PI / (9.81 * k * (k * d).tanh()).sqrt();
+        for line in [format!("  natural period along the ship (x), fill={fill} ({d} m high): {own:.4} s, the longest\n"), format!("  natural period across the ship (z), fill={fill} ({d} m high): {across:.4} s\n")] {
+            assert_eq!(said(&o).matches(&line).count(), 1, "{line}\n{}", said(&o));
+        }
     }
     // plates across the way of the slosh shorten nothing, they lengthen it
     let plates = r#""tank": { "shape": "box", "baffles": [ { "normal": "x", "at": 0.6, "max": [1.2, 0.3, 0.8] } ] },"#;
@@ -377,6 +383,30 @@ fn check_refuses_what_a_run_refuses_and_needs_no_card() {
     assert!(said(&bare).contains("natural period, the liquid (0.4 m high): "), "{}", said(&bare));
     println!("[check] a box 0.4 m full: {} s; with a plate to 0.3 m {} s", period(&bare), period(&o));
     assert!(period(&o) > 1.02 * period(&bare));
+    // the way beside the plate stays; a slice has one way, a sphere two alike
+    let way = |o: &Output, name: &str| {
+        let text = said(o);
+        let line = text.lines().find(|l| l.starts_with(&format!("  natural period {name}, the liquid ("))).unwrap_or_else(|| panic!("{name}\n{text}"));
+        let (seconds, longest) = line.rsplit_once("): ").unwrap().1.split_once(" s").unwrap();
+        (seconds.parse::<f64>().unwrap(), longest == ", the longest")
+    };
+    let (along, across) = ("along the ship (x)", "across the ship (z)");
+    assert_eq!(way(&o, along), (period(&o), true));
+    let beside = (way(&o, across).0 / way(&bare, across).0 - 1.0).abs();
+    assert!(beside < 2e-3 && !way(&o, across).1, "{beside}");
+    let slice = tank("", 0.4, still).replace("[24,16,16]", "[24,16,1]").replace(r#"{ "match": ".*""#, r#"{ "match": "z.", "kind": "empty" }, { "match": ".*""#).replace(r#""rotation": { "x""#, r#""rotation": { "z""#);
+    let ball = tank(r#""tank": { "shape": "sphere", "radius": 0.4 },"#, 0.4, still);
+    let ask = |name: &str, text: &str| {
+        let case = dir.join(name);
+        std::fs::write(&case, text).unwrap();
+        let o = blind(&["map", case.to_str().unwrap(), "-check", "-over", "vof.pressure=1e5,1.1e5"]);
+        assert!(o.status.success(), "{}", said(&o));
+        o
+    };
+    let o = ask("slice.jsonc", &slice);
+    assert!(way(&o, "across the ship (x)") == (period(&o), true) && said(&o).matches("natural period ").count() == 1, "{}", said(&o));
+    let o = ask("ball.jsonc", &ball);
+    assert!(way(&o, along) == (period(&o), true) && way(&o, across) == (period(&o), true), "{}", said(&o));
     assert!(!dir.join("good_map").exists(), "-check writes nothing");
     let o = blind(&["map", good.to_str().unwrap(), "-over", "fill=0.3,0.5"]);
     assert!(!o.status.success() && said(&o).contains("no CUDA device"), "{}", said(&o));

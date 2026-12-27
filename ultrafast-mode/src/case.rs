@@ -611,6 +611,26 @@ impl Case {
         ((g * k * (k * depth).tanh()).sqrt(), area / self.spacing().iter().product::<f64>(), 2.0)
     }
 
+    /// The first natural frequency, 1/s, of the slosh along each level axis, for
+    /// `volume` m3 of liquid at rest: the lowest wave that a push along that axis
+    /// starts, the plates counted; 0 where there is none. In a slice one axis.
+    pub fn ways(&self, volume: f64) -> Vec<(usize, f64)> {
+        let g = self.gravity.iter().map(|v| v * v).sum::<f64>().sqrt();
+        let up = (0..3).fold(0, |m, d| if self.gravity[d].abs() > self.gravity[m].abs() { d } else { m });
+        let first = self.still(volume).0;
+        let size: [f64; 3] = std::array::from_fn(|d| self.max[d] - self.min[d]);
+        let own = match &self.tank {
+            _ if first <= 0.0 => [0.0; 2],
+            Some(t) => t.ways(up, volume, g, self.min, self.max, self.two_d()),
+            None => {
+                let depth = volume / (size.iter().product::<f64>() / size[up]);
+                let of = |d: usize| { let k = std::f64::consts::PI / size[d]; (g * k * (k * depth).tanh()).sqrt() };
+                [of(if up == 0 { 1 } else { 0 }), of(if up == 2 { 1 } else { 2 })]
+            }
+        };
+        (0..3).filter(|d| *d != up).zip(own).filter(|(d, _)| !(*d == 2 && self.two_d())).collect()
+    }
+
     /// Twice the kinetic energy of the liquid, per kg and in the mean of time,
     /// of the lowest wave whose steepness `k a` is `UNBROKEN` tanh(k d):
     /// g a^2/(4 d) by linear theory, d the mean depth and k that of the wave

@@ -7,6 +7,8 @@
 // path) rather than the solvers, so it passes on a machine with no GPU -- if
 // it fails here, the problem is the server or the config, not CUDA.
 import { spawn } from 'node:child_process'
+import { copyFileSync, linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import readline from 'node:readline'
@@ -15,29 +17,28 @@ const here = path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z
 const server = path.join(here, 'server.mjs')
 const workspace = process.env.OFGPU_WORKSPACE ?? path.resolve(here, '..')
 
-const child = spawn(process.execPath, [server], {
-  cwd: workspace,
-  env: { ...process.env, OFGPU_WORKSPACE: workspace },
-  stdio: ['pipe', 'pipe', 'inherit'],
-})
-
 const pending = new Map()
 let nextId = 1
-readline.createInterface({ input: child.stdout }).on('line', (line) => {
-  if (!line.trim()) return
-  let msg
-  try {
-    msg = JSON.parse(line)
-  } catch {
-    console.log('  ! not JSON:', line.slice(0, 120))
-    return
-  }
-  const resolve = pending.get(msg.id)
-  if (resolve) {
-    pending.delete(msg.id)
-    resolve(msg)
-  }
-})
+function serve(root, env = {}) {
+  const child = spawn(process.execPath, [server], { cwd: root, env: { ...process.env, OFGPU_WORKSPACE: root, ...env }, stdio: ['pipe', 'pipe', 'inherit'] })
+  readline.createInterface({ input: child.stdout }).on('line', (line) => {
+    if (!line.trim()) return
+    let msg
+    try {
+      msg = JSON.parse(line)
+    } catch {
+      console.log('  ! not JSON:', line.slice(0, 120))
+      return
+    }
+    const resolve = pending.get(msg.id)
+    if (resolve) {
+      pending.delete(msg.id)
+      resolve(msg)
+    }
+  })
+  return child
+}
+let child = serve(workspace)
 
 function call(method, params) {
   const id = nextId++
@@ -118,5 +119,34 @@ const pong = await call('ping', {})
 check('ping', pong.result !== undefined)
 
 child.stdin.end()
+
+// Where a run stands, on stderr, is no reason for its end. The program here is node itself, which runs the file that its
+// first argument names: `verify`, with lines of a real run and the reason it gave up at.
+const made = mkdtempSync(path.join(os.tmpdir(), 'ofgpu-smoke-'))
+try {
+  const exe = path.join(made, 'bin', `ofgpu-ultrafast${process.platform === 'win32' ? '.exe' : ''}`)
+  mkdirSync(path.join(made, 'bin'))
+  try {
+    linkSync(process.execPath, exe)
+  } catch {
+    copyFileSync(process.execPath, exe)
+  }
+  const real = [...Array(30)].map((_, i) => `progress: ${337 + 10 * i} steps, t = ${7 + i / 4} of 40 s, the finer cells`)
+  writeFileSync(path.join(made, 'case.jsonc'), '{}')
+  child = serve(made, { OFGPU_BIN_DIR: path.join(made, 'bin') })
+  const run = async (lines, code) => {
+    writeFileSync(path.join(made, 'verify'), `process.stderr.write(${JSON.stringify(lines)}); process.exitCode = ${code}`)
+    return (await call('tools/call', { name: 'ofgpu_verify', arguments: { casePath: 'case.jsonc', against: 'finerCells' } })).result
+  }
+  const bad = await run(['ofgpu-ultrafast: a planted fault', ...real, 'progress: 25 of 2'].join('\n'), 1)
+  const said = bad?.content?.[0]?.text ?? ''
+  check('a failed run gives its reason and no progress line', bad?.isError === true && /stderr:\nofgpu-ultrafast: a planted fault$/.test(said), JSON.stringify(said.slice(-120)))
+  const good = await run(`${real.join('\n')}\n`, 0)
+  check('progress lines alone are no failure and are not told', good?.isError === false && !/progress|stderr/.test(good?.content?.[0]?.text ?? ''), JSON.stringify(good?.content?.[0]?.text ?? ''))
+  child.stdin.end()
+  await new Promise((done) => child.on('close', done))
+} finally {
+  rmSync(made, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+}
 console.log(failures ? `\n${failures} check(s) failed` : '\nall checks passed')
 process.exit(failures ? 1 : 0)

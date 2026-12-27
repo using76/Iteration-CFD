@@ -324,6 +324,7 @@ anyone.
 | Thing | Where | SPEC-LIT |
 |---|---|---|
 | The single Robin triple `(fr, ref_value, ref_grad)` for every BC | `src/field.rs`, `src/field_setup.rs` | §4 |
+| Transient `ofgpu-lowmach`/`ofgpu-buoyant` runs draw U's `turbulentInlet` and synthetic inflow once per step from the first step on (the step a driver opens without rotating levels draws through `Simple::open_step_boundaries`), steady runs and restarts refuse the three names saying why, a pressure with no fixed value refuses such an inflow unless another face takes it up, and both drivers' pressure loops take the cyclic jumps | `src/simple.rs`, `src/field_setup.rs`, `src/bin/common/mod.rs`, `src/bin/lowmach.rs`, `src/bin/buoyant.rs`, `src/bin/vof.rs` | §5.5, §120.2, §120.10, §120.12 |
 | Vertex welding by exact bit-equality only — no epsilon weld, because an epsilon is a silent geometry edit | `src/surface/mod.rs`, `src/surface/stl.rs` | §23.1 |
 | Faces carved against solid cells are `wall` type and receive the same wall boundary conditions blockgen already writes, so a carved case runs unmodified | `src/blockgen.rs` | §23.4 |
 | Gather over a cell→face CSR instead of scatter over faces | `src/mesh/topology.rs` and every kernel | §1 |

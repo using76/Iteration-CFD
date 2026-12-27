@@ -881,13 +881,21 @@ impl<'m> Simple<'m> {
     pub fn begin_time_step(&mut self, gpu: &Gpu, dt: Scalar) -> Result<()> {
         field_ops::advance_time_levels_vector(gpu, &self.fldk, &mut self.u)?;
         field_ops::advance_time_levels(gpu, &self.fldk, &mut self.p)?;
+        self.open_step_boundaries(gpu, dt)?;
+        self.momentum.ddt.advance(dt);
+        Ok(())
+    }
+
+    /// The per-time-step boundary work of [`Self::begin_time_step`], for the
+    /// step a driver opens without rotating levels (SPEC-LIT 105.16's first
+    /// step): U's `turbulentInlet` draw (SPEC-LIT 120.10) and its synthetic
+    /// inflow with this `dt` (SPEC-LIT 120.12). No rule, no launch.
+    pub fn open_step_boundaries(&mut self, gpu: &Gpu, dt: Scalar) -> Result<()> {
         // SPEC-LIT 120.10: a turbulentInlet on U draws its next fluctuation
         // once per time step (BcInputs::turbulent_inlet); no rule, no launch.
         field_ops::advance_turbulent_inlet_vector(gpu, &self.fldk, &mut self.u)?;
         // SPEC-LIT 120.12: so does a synthetic LES inflow, with this dt.
-        field_ops::advance_synthetic_inlet_vector(gpu, &self.fldk, &mut self.u, dt)?;
-        self.momentum.ddt.advance(dt);
-        Ok(())
+        field_ops::advance_synthetic_inlet_vector(gpu, &self.fldk, &mut self.u, dt)
     }
 
     /// One TIME STEP (or, in a steady run, one outer iteration), as
@@ -1709,8 +1717,10 @@ pub enum PinnedBoundary {
     Unbalanced { net: f64, gross: f64, scale: f64, patch: String },
     /// The first face in mesh order whose U kind is in D4's open set.
     Open { patch: String, kind: &'static str },
-    /// No open face; the first face that is adaptive (D4).
+    /// No open face; the first face that is adaptive (D4) and not drawn.
     Adaptive { patch: String, kind: &'static str },
+    /// No open face, and every adaptive face is a drawn inflow (SPEC-LIT 120.10, 120.12): the first of them.
+    Drawn { patch: String, kind: &'static str },
 }
 
 impl PinnedBoundary {
@@ -1718,6 +1728,7 @@ impl PinnedBoundary {
     /// Unbalanced: "a prescribed net {inflow|outflow} of {|net|:.6e} m3/s ({100|net|/gross:.3}% of the {gross:.6e}
     ///   m3/s the velocity conditions prescribe), most of it through patch {patch}"   (inflow when net < 0)
     /// Open: "patch {patch}: U {kind} leaves its face flux to the momentum predictor"
+    /// Drawn: "patch {patch}: U {kind} draws another net flux every time step"
     pub fn value(&self) -> Option<String> {
         match self {
             Self::Unbalanced { net, gross, patch, .. } => Some(format!(
@@ -1731,10 +1742,21 @@ impl PinnedBoundary {
             Self::Open { patch, kind } => {
                 Some(format!("patch {patch}: U {kind} leaves its face flux to the momentum predictor"))
             }
+            Self::Drawn { patch, kind } => {
+                Some(format!("patch {patch}: U {kind} draws another net flux every time step"))
+            }
             Self::Balanced { .. } | Self::Adaptive { .. } => None,
         }
     }
 }
+
+/// The note of every driver's refusal of [`PinnedBoundary::Drawn`].
+pub const PINNED_DRAWN_NOTE: &str =
+    "no patch of this mesh fixes the pressure, and nothing takes up the inflow or its change from draw to \
+     draw: the pressure equation removes it as a uniform sink (or source) in every cell, and an outlet with a \
+     fixed velocity of the same mean does not balance a draw either (SPEC-LIT §5.5, §120.10); give the \
+     pressure a fixedValue patch, or the outlet's velocity matchedFlowRateOutletVelocity, which follows the \
+     draw one outer iteration late";
 
 /// A device `bc_kind` label back to its [`BcKind`] (`None` for a label no
 /// variant carries).
@@ -1864,15 +1886,24 @@ fn pinned_role(k: Option<BcKind>) -> PinnedRole {
 }
 
 /// Host only. `kinds`/`ub` are `bc_kind`/`bf` (n_boundary_faces each); `adaptive[bf]` is true on a face a refresh
-/// rule owns. Patch names from `hm.patches`; kind names from `field_setup::bc_kind_name` (a private Label -> BcKind
+/// rule owns, and `drawn[bf]` names the condition on a face whose inflow is drawn once per time step.
+/// Patch names from `hm.patches`; kind names from `field_setup::bc_kind_name` (a private Label -> BcKind
 /// match here; an unknown label prints as `an unknown kind`). Adds no pub API to `field.rs`.
 ///
 /// D5's order: an Open face anywhere wins (the first in mesh order), then
-/// an Adaptive one (the first), then the prescribed sum. φ_b = U_b·S_f is
+/// an Adaptive one (the first), then a drawn one, which balances nothing by
+/// itself, then the prescribed sum. φ_b = U_b·S_f is
 /// taken in f64 and summed in face order.
-pub fn classify_pinned_boundary(hm: &HostMesh, kinds: &[Label], ub: &[crate::Vec3], adaptive: &[bool]) -> PinnedBoundary {
+pub fn classify_pinned_boundary(
+    hm: &HostMesh,
+    kinds: &[Label],
+    ub: &[crate::Vec3],
+    adaptive: &[bool],
+    drawn: &[Option<&'static str>],
+) -> PinnedBoundary {
     let (mut net, mut gross, mut scale) = (0.0f64, 0.0f64, 0.0f64);
     let mut first_adaptive: Option<(String, &'static str)> = None;
+    let mut first_drawn: Option<(String, &'static str)> = None;
     // The patch whose own prescribed net flux is largest in magnitude, the
     // first in mesh order on a tie (strict `>`).
     let mut largest: Option<(f64, &str)> = None;
@@ -1880,6 +1911,10 @@ pub fn classify_pinned_boundary(hm: &HostMesh, kinds: &[Label], ub: &[crate::Vec
         let mut own = 0.0f64;
         let mut any = false;
         for f in p.start..p.start + p.size {
+            if let Some(kind) = drawn.get(f).copied().flatten() {
+                first_drawn.get_or_insert_with(|| (p.name.clone(), kind));
+                continue;
+            }
             let k = kinds.get(f).copied().and_then(pinned_kind);
             let name = k.map_or("an unknown kind", pinned_kind_name);
             let role = if adaptive.get(f).copied().unwrap_or(false) {
@@ -1915,6 +1950,9 @@ pub fn classify_pinned_boundary(hm: &HostMesh, kinds: &[Label], ub: &[crate::Vec
     if let Some((patch, kind)) = first_adaptive {
         return PinnedBoundary::Adaptive { patch, kind };
     }
+    if let Some((patch, kind)) = first_drawn {
+        return PinnedBoundary::Drawn { patch, kind };
+    }
     if scale > 0.0 && net.abs() > PINNED_BALANCE_TOL * scale {
         let patch = largest.map(|(_, n)| n.to_string()).unwrap_or_default();
         PinnedBoundary::Unbalanced { net, gross, scale, patch }
@@ -1923,9 +1961,9 @@ pub fn classify_pinned_boundary(hm: &HostMesh, kinds: &[Label], ub: &[crate::Vec
     }
 }
 
-/// One download of `u.bc_kind` and `u.bf`; `adaptive` from the face ranges of `u.mapped`, `u.turbulent`,
-/// `u.synthetic` and `u.vof_rules` (T18-CHEM-02 ADDENDUM 3; no timed-U rule lives on the field at this
-/// tree, D4); then `classify_pinned_boundary`.
+/// One download of `u.bc_kind` and `u.bf`; `adaptive` from the face ranges of `u.mapped` and `u.vof_rules`,
+/// `drawn` from those of `u.turbulent` and `u.synthetic` (T18-CHEM-02 ADDENDUM 3, T18-SOLV-01; no timed-U rule
+/// lives on the field at this tree, D4); then `classify_pinned_boundary`.
 /// Call only when the pressure is pinned.
 pub fn pinned_boundary(gpu: &Gpu, hm: &HostMesh, u: &GpuVectorField) -> Result<PinnedBoundary> {
     let kinds = gpu.download(&u.bc_kind)?;
@@ -1948,16 +1986,21 @@ pub fn pinned_boundary(gpu: &Gpu, hm: &HostMesh, u: &GpuVectorField) -> Result<P
     for r in &u.mapped {
         mark(r.rule.start, r.rule.size);
     }
-    for r in &u.turbulent {
-        mark(r.rule.start, r.rule.size);
-    }
-    for r in &u.synthetic {
-        mark(r.rule.start(), r.rule.size());
-    }
     for r in &u.vof_rules {
         mark(r.start, r.size);
     }
-    Ok(classify_pinned_boundary(hm, &kinds, &ub, &adaptive))
+    let mut drawn = vec![None; hm.n_boundary_faces];
+    for r in &u.turbulent {
+        drawn[r.rule.start..r.rule.start + r.rule.size].fill(Some("turbulentInlet"));
+    }
+    for r in &u.synthetic {
+        let name = match r.rule {
+            crate::field::synthetic::SyntheticRule::DigitalFilter(_) => "turbulentDigitalFilterInlet",
+            crate::field::synthetic::SyntheticRule::Dfsem(_) => "turbulentDFSEMInlet",
+        };
+        drawn[r.rule.start()..r.rule.start() + r.rule.size()].fill(Some(name));
+    }
+    Ok(classify_pinned_boundary(hm, &kinds, &ub, &adaptive, &drawn))
 }
 
 /// SPEC-LIT §5.5 (T20-BUO-02 L1-L7): the classifier on the generated plume
@@ -2002,7 +2045,14 @@ mod pinned_boundary_tests {
     }
 
     fn classify(hm: &HostMesh, b: &(Vec<Label>, Vec<Vec3>)) -> PinnedBoundary {
-        classify_pinned_boundary(hm, &b.0, &b.1, &vec![false; hm.n_boundary_faces])
+        classify_pinned_boundary(hm, &b.0, &b.1, &vec![false; hm.n_boundary_faces], &[])
+    }
+
+    /// As [`classify`], the inlet a `turbulentInlet` drawn every time step.
+    fn classify_drawn(hm: &HostMesh, b: &(Vec<Label>, Vec<Vec3>)) -> PinnedBoundary {
+        let mut drawn = vec![None; hm.n_boundary_faces];
+        drawn[range(hm, "inlet")].fill(Some("turbulentInlet"));
+        classify_pinned_boundary(hm, &b.0, &b.1, &vec![false; hm.n_boundary_faces], &drawn)
     }
 
     /// `2 Σ S_z` over the inlet, f64: L1's expected net.
@@ -2091,12 +2141,12 @@ mod pinned_boundary_tests {
         for f in range(&hm, "inlet") {
             adaptive[f] = true;
         }
-        let got = classify_pinned_boundary(&hm, &b.0, &b.1, &adaptive);
+        let got = classify_pinned_boundary(&hm, &b.0, &b.1, &adaptive, &[]);
         assert_eq!(got, PinnedBoundary::Adaptive { patch: "inlet".into(), kind: "fixedValue" });
         // D5: an open face wins over an adaptive one, and over the inflow.
         let mut b = b;
         set(&hm, &mut b, "outlet", BcKind::InletOutlet, Vec3::ZERO);
-        let got = classify_pinned_boundary(&hm, &b.0, &b.1, &adaptive);
+        let got = classify_pinned_boundary(&hm, &b.0, &b.1, &adaptive, &[]);
         assert_eq!(got, PinnedBoundary::Open { patch: "outlet".into(), kind: "inletOutlet" });
     }
 
@@ -2137,6 +2187,38 @@ mod pinned_boundary_tests {
             set(&hm, &mut b, "outlet", k, Vec3::new(5.0, 0.0, 0.0));
             assert_l1(&hm, &classify(&hm, &b));
         }
+    }
+
+    #[test]
+    fn l8_a_drawn_inlet_balances_nothing_by_itself() {
+        let hm = mesh(CaseKind::Plume, [4, 4, 4]);
+        let drawn = PinnedBoundary::Drawn { patch: "inlet".into(), kind: "turbulentInlet" };
+        let mut b = l1(&hm);
+        let got = classify_drawn(&hm, &b);
+        assert_eq!(got, drawn);
+        assert_eq!(
+            got.value().as_deref(),
+            Some("patch inlet: U turbulentInlet draws another net flux every time step")
+        );
+        // L2's outlet balances the draw's mean, and no draw.
+        set(&hm, &mut b, "outlet", BcKind::FixedValue, Vec3::new(0.61, 0.0, 0.0));
+        assert_eq!(classify_drawn(&hm, &b), drawn);
+    }
+
+    #[test]
+    fn l9_a_matched_or_open_outlet_decides_for_a_drawn_inlet() {
+        let hm = mesh(CaseKind::Plume, [4, 4, 4]);
+        let mut b = l1(&hm);
+        set(&hm, &mut b, "outlet", BcKind::MatchedFlowRateOutletVelocity, Vec3::ZERO);
+        assert_eq!(
+            classify_drawn(&hm, &b),
+            PinnedBoundary::Adaptive { patch: "outlet".into(), kind: "matchedFlowRateOutletVelocity" }
+        );
+        set(&hm, &mut b, "outlet", BcKind::InletOutlet, Vec3::ZERO);
+        assert_eq!(
+            classify_drawn(&hm, &b),
+            PinnedBoundary::Open { patch: "outlet".into(), kind: "inletOutlet" }
+        );
     }
 }
 
