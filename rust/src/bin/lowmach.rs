@@ -10695,7 +10695,10 @@ mod solv01_tests {
         run(&parse(&args).expect("the command line must parse")).map(|_| ())
     }
 
+    /// The refusal of a strict run: another test's `-permissive` would let it go on.
     fn refusal(case: &Path, flags: &[&str]) -> String {
+        let _g = ofgpu::io::contract::permissive_test_guard();
+        ofgpu::io::contract::set_permissive(false);
         run_on(case, flags).expect_err("the run must be refused").to_string()
     }
 
