@@ -995,6 +995,8 @@ The last two were timed while another program used the card. All `ofgpu-vof` row
 
 **Making `ofgpu-lowmach` and `ofgpu-buoyant` faster.** On a mesh that is a box with no hole, give `p` in `numerics.solvers` `"solver": "PCG", "preconditioner": "cartesianMG"`. On a card shared with other work an iteration of a fire plume went from 0.144 s to 0.048 on 350,000 cells and from 3.1 s to 0.46 on 2.8 million. The pressure is still solved to the tolerance you state, but a steady run that has not converged, or a flow that is unsteady by itself, may part from the run with DIC. `ofgpu-lowmach` takes it for P1's `G` too. It does not go with `-graph`. A mesh with a periodic pair, or one that is no box, is refused with the reason. The studio's page Measure offers "Make it faster" for a case that can be solved so. The button changes that entry alone, and "Undo" takes it back. New cases that the studio makes on a box have it from the start.
 
+**The pressure on a large mesh that is no box.** `ofgpu-lowmach -backend amgx` solves the pressure on NVIDIA AMGX, to the case's own `tolerance`, `relTol` and `maxIter`. On a box with no hole use `preconditioner cartesianMG`; on any other mesh use `-backend amgx` from about a million cells on (about two hundred thousand where thin cells lie along the walls); below that `DIC` is enough. On a card shared with other work an iteration on 2.68 million cells went from 3.19 s to 1.16 s. It needs a build with `--features amgx` and the environment variable `AMGX_DLL` set to the library's path. The single-precision build may stop short of the tolerance, so use the f64 build. `-pLog FILE` writes one CSV row for each pressure solve. See SPEC-LIT §161.28.
+
 **Accuracy: motion**
 
 | compared | result |

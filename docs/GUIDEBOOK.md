@@ -932,6 +932,8 @@ target/release/ofgpu-ultrafast verify ../cases/sloshingTank.jsonc -with <ofgpu-v
 
 **`ofgpu-lowmach`와 `ofgpu-buoyant`를 빠르게 돌리기.** 격자가 구멍 없는 상자이면 `numerics.solvers`의 `p`에 `"solver": "PCG", "preconditioner": "cartesianMG"`를 적으십시오. 다른 작업과 함께 쓰는 카드에서, 35만 셀 화재 기둥의 반복 한 번이 0.144초에서 0.048초로, 280만 셀에서는 3.1초에서 0.46초로 줄었습니다. 압력은 그대로 적어 둔 허용 오차까지 풉니다. 다만 아직 수렴하지 않은 정상 계산이나 스스로 흔들리는 흐름에서는 순간값이 DIC로 푼 것과 갈릴 수 있습니다. `ofgpu-lowmach`는 P1 복사의 `G`에도 받습니다. `-graph`와는 함께 쓰지 못합니다. 주기 경계가 있거나 상자가 아닌 격자에서는 이유를 말하고 멈춥니다. 스튜디오의 "측정" 화면은 이렇게 풀 수 있는 케이스에 "더 빠르게 바꾸기" 단추를 보입니다. 누르면 그 항목만 바뀌고, "되돌리기"로 되돌립니다. 스튜디오가 새로 만드는 상자 격자의 케이스에는 처음부터 들어 있습니다.
 
+**상자가 아닌 큰 격자의 압력.** `ofgpu-lowmach -backend amgx`는 압력을 NVIDIA AMGX로 풉니다. 케이스의 `tolerance`, `relTol`, `maxIter`를 그대로 따릅니다. 격자가 구멍 없는 상자이면 `preconditioner cartesianMG`를 쓰고, 그 밖의 격자에서는 약 100만 셀부터(벽을 따라 얇은 셀이 있으면 약 20만 셀부터) `-backend amgx`를 쓰십시오. 그보다 작으면 `DIC`로 충분합니다. 다른 작업과 함께 쓰는 카드에서 268만 셀의 반복 한 번이 3.19초에서 1.16초로 줄었습니다. `--features amgx`로 빌드하고 환경 변수 `AMGX_DLL`에 라이브러리의 경로를 적어야 합니다. 단정밀도 빌드에서는 허용 오차에 못 미칠 수 있으므로 배정밀도 빌드를 쓰십시오. `-pLog 파일`은 압력 풀이마다 한 줄을 CSV로 남깁니다. 설명은 SPEC-LIT §161.28입니다.
+
 **정확도: 움직임**
 
 | 비교한 것 | 결과 |
