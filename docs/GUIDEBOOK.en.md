@@ -782,6 +782,8 @@ Transient runs (`-endTime`) of `ofgpu-lowmach` and `ofgpu-buoyant` take `turbule
 
 A JSONC case of `ofgpu-vof` states its two phases in a `vof` block: `phases` (the first is the one `alpha` counts), `sigma`, and optionally `alpha`, `marangoni` and `phaseChange`. The starting phase fraction is `initial.alpha` with `initial.regions[].alpha`, and `run.maxDeltaT` caps the adaptive step. In this driver `p` is `p_rgh`, in Pa. Results go to `<file name>_jsonc/`. A key the run does not read is refused by name. The example is `cases/damBreak.jsonc`; the key table is SPEC-LIT §20.12.
 
+A cryogen can be given by its name: `"fluid": "nitrogen", "pressure": 101325` (absolute, Pa). The density, viscosity, heat capacity and conductivity of both phases, the surface tension, the saturation temperature and the latent heat are then those at saturation; a number the case states itself goes first. The start of a run prints each value and whether it came from the table or the case. In a case directory, write `fluid` and `pressure` in `constant/transportProperties`. `ofgpu-ultrafast` reads the same file. The example is `cases/nitrogenTankAccurate.jsonc`; see SPEC-LIT §20.20.
+
 ### Which model goes to which driver
 
 The code decides which binary a model name means. `driver_for` in

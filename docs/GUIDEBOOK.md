@@ -728,6 +728,8 @@ physics.compressible을 적은 JSONC 케이스는 ofgpu-compressible에서만 �
 
 `ofgpu-vof`의 JSONC 케이스는 두 상을 `vof` 블록에 적습니다: `phases`(첫째가 `alpha`가 세는 상), `sigma`, 선택으로 `alpha`·`marangoni`·`phaseChange`. 초기 상 분율은 `initial.alpha`와 `initial.regions[].alpha`, 적응 시간 간격의 상한은 `run.maxDeltaT`입니다. 이 드라이버에서 `p`는 `p_rgh`(Pa)입니다. 결과는 `<파일 이름>_jsonc/`에 쓰입니다. 이 실행이 읽지 않는 키는 이름으로 거부합니다. 예제는 `cases/damBreak.jsonc`, 키 표는 SPEC-LIT §20.12입니다.
 
+액체질소 같은 극저온 유체는 이름으로 적을 수 있습니다: `"fluid": "nitrogen", "pressure": 101325`(절대압, Pa). 두 상의 밀도·점성·비열·열전도도, 표면장력, 포화온도, 잠열을 포화 상태의 값으로 채우고, 케이스에 직접 적은 값이 우선합니다. 실행을 시작할 때 값마다 표에서 왔는지 케이스에서 왔는지 출력합니다. 케이스 디렉터리에서는 `constant/transportProperties`에 `fluid`와 `pressure`를 적습니다. 같은 파일을 `ofgpu-ultrafast`도 읽습니다. 예제는 `cases/nitrogenTankAccurate.jsonc`, 설명은 SPEC-LIT §20.20입니다.
+
 ### 어떤 모델이 어느 드라이버로 가는가
 
 모델 이름이 어느 바이너리에서 돌아가는지는 코드가 정합니다.
