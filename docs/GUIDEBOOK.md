@@ -151,7 +151,7 @@ Studio의 3D 뷰어로 열거나 ParaView로 바로 읽힙니다.
 읽는 드라이버: `ofgpu-lowmach`, `ofgpu-k-epsilon`, `ofgpu-cht`,
 `ofgpu-datacentre`, `ofgpu-decompose`.
 
-결과는 `<stem>_jsonc/<time>/`에 쓰입니다.
+결과는 `<stem>_jsonc/<time>/`에 쓰입니다. `ofgpu-datacentre`는 계산이 끝나면 격자와 마지막 상태(`U`, `p`, `T`, `phi`, `k`, `epsilon`, `nut`, 습도가 있으면 `Yv`)를 반복 수를 이름으로 한 폴더에 씁니다. `-write 이름`으로 폴더 이름을 바꾸고 `-noWrite`로 쓰지 않습니다. `p`는 m²/s² 단위이며 `air.rho`를 곱하면 Pa가 됩니다. 급기 온도 스윕은 기본 케이스만 씁니다.
 
 ### (b) OpenFOAM 케이스 디렉터리
 

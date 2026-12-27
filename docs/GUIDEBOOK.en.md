@@ -160,7 +160,7 @@ allows comments and trailing commas. The schema is generated into
 Drivers that read it: `ofgpu-lowmach`, `ofgpu-k-epsilon`, `ofgpu-cht`,
 `ofgpu-datacentre`, `ofgpu-decompose`.
 
-Results go to `<stem>_jsonc/<time>/`.
+Results go to `<stem>_jsonc/<time>/`. When it ends, `ofgpu-datacentre` writes the mesh and its last state (`U`, `p`, `T`, `phi`, `k`, `epsilon`, `nut`, and `Yv` in a humid case) into a folder named by the iteration count. `-write NAME` names the folder and `-noWrite` writes none. `p` is in m²/s²; times `air.rho` it is Pa. A supply-temperature sweep writes the base case alone.
 
 ### (b) An OpenFOAM case directory
 
