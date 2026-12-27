@@ -431,7 +431,7 @@ stops the run with a message: an incompressible gas has no meaning beyond it.
 
 ### 6.5 The numerics' number
 
-Every run says which program it is, `ofgpu-ultrafast 0.1.0 numerics 14`: on its first line, in `program.json` beside the history, in `map.md` beside the command that made it, in the last column of `map.csv`, and in the fast side's version in `verify.md`. The number goes up when an unchanged case gives other results.
+Every run says which program it is, `ofgpu-ultrafast 0.1.0 numerics 15`: on its first line, in `program.json` beside the history, in `map.md` beside the command that made it, in the last column of `map.csv`, and in the fast side's version in `verify.md`. The number goes up when an unchanged case gives other results.
 Files without it are of an earlier program.
 
 | numerics | since | what changed |
@@ -441,6 +441,7 @@ Files without it are of an earlier program.
 | 12 | UF-12 | no wave breaks that is not steep (9.4) |
 | 13 | UF-13, 13b | no cell gives more than it has (12.2); the steepness by the liquid's energy alone, and gas that leaves takes its motion along (9.4); a harmonic of size 0 does not bound the step (6.2) |
 | 14 | UF-15 | with `mixing` in a tank that is no box, the wave's height at the wall is that of the tank's first mode (9.10, 12.4). Without `mixing`, and in a box, the bytes are those of 13 |
+| 15 | UF-17 | in a closed tank a cell over full of liquid has no gas and not less than none, and a film without a whole cell behind it keeps its age when the pressure moves (14.7). Without `vof.gasSpace` the bytes are those of 14 |
 
 Programs up to 12, and those of UF-13 before 13b, did not write it.
 
@@ -1005,7 +1006,7 @@ settle; an experiment to set `r0` by, between X1 and X2.
 ### 9.9 Two published experiments
 
 Case files, read-off curves and what the reports leave open: `experiments/`; run by `tests/experiments.rs`. No constant was changed for them, and what was chosen where a report
-is silent was written down before the first run; one choice, the growth of the sway in B, was made anew after it. All figures are of numerics 13 but the table of choices (12). Bars were set beforehand.
+is silent was written down before the first run; one choice, the growth of the sway in B, was made anew after it. A's nine readings and its bars are of numerics 15, which moved them by 0.1 psi and a point at most but for 887; the rest is of 13, but for the table of choices (12). Bars were set beforehand.
 
 **A. Hydrogen, pressed up, shut and shaken** (Moran, McNelis, Kudlac, Haberbusch and Satornino, NASA TM-106625, 1994, read; the paper of X1, now with its own tank): a near-sphere of 1.76 m3 with aluminium walls.
 These are the nine tests of its Table I pressed to 35 or 36 psia with cold hydrogen, 71 to 111 R as it enters; the others with hydrogen, warm gas or 20 psia, were not run.
@@ -1017,12 +1018,12 @@ The liquid boils at 15 psia, cold hydrogen gas presses it up to 36, the valve is
 | 877 | 0.5 | 13 | 27.3, 22.1 | 41, 65 | 0.08, 1.11 |
 | 869 | 0.5 | 33 | 33.9, 29.5 | 8, 29 | 0.02, 0.11 |
 | 886 | 0.5 | 51 | 35.1, 31.2 | 3, 21 | 0.01, 0.08 |
-| 892 | 1.5 | 13 | 16.4, 18.9 | 95, 80 | 1.63, 1.04 |
+| 892 | 1.5 | 13 | 16.3, 18.9 | 95, 80 | 1.60, 1.04 |
 | 878 | 1.5 | 15 | 15.5, 18.1 | 96, 83 | 1.79, 1.57 |
-| 893 | 1.5 | 31 | 16.5, 18.2 | 93, 83 | 1.81, 2.49 |
-| 870 | 1.5 | 36 | 16.2, 18.0 | 92, 84 | 1.69, 2.55 |
-| 895 | 1.5 | 51 | 17.1, 19.4 | 89, 77 | 0.96, 0.48 |
-| 887 | 1.5 | 54 | 21.5, 19.4 | 68, 78 | 0.86, 0.34 |
+| 893 | 1.5 | 31 | 16.4, 18.2 | 93, 83 | 1.82, 2.49 |
+| 870 | 1.5 | 36 | 16.2, 18.0 | 93, 84 | 1.71, 2.55 |
+| 895 | 1.5 | 51 | 17.2, 19.4 | 88, 77 | 0.96, 0.48 |
+| 887 | 1.5 | 54 | 17.3 (21.5), 19.4 | 88 (68), 78 | 0.91 (0.86), 0.34 |
 
 | bar | came out |
 |---|---|
@@ -1031,9 +1032,9 @@ The liquid boils at 15 psia, cold hydrogen gas presses it up to 36, the valve is
 | A2: 869, steepest fall within a factor of 2 | 6.7, **MISSED** |
 | A3: collapse within 20 points in seven of nine | seven (877 is 24 off, 869 is 21) |
 | A3: with like gas every 1.5 in falls further than every 0.5 in | yes |
-| A4: 32, 48 and 64 cells within 10 points | 870: 93, 92, 92; 869: 10, 8, 6 |
+| A4: 32, 48 and 64 cells within 10 points | 870: 93, 93, 92; 869: 11, 8, 6 |
 
-*Violent shaking is right to 8 to 15 points, on the high side in five of six, gentle shaking falls far too little.* 887 depends on when the surface first breaks, 136 s here and 110 s with numerics 12, which had 86 %: that moment is not settled.
+*Violent shaking is right to 9 to 15 points, on the high side in all six, gentle shaking falls far too little.* 887 depends on when the surface first breaks, and that moment is chance: 97 s here, 134 s with numerics 13 and 14 (68 %, the brackets), 110 s with 12 (86 %). That it is on the high side like the others now says nothing.
 
 Where the energy of the gas goes, kJ since the valve closed; what the vapour brings (less than 0: it condenses), what goes to the surface by conduction, what the walls give, the work being below 0.5:
 
@@ -1062,7 +1063,7 @@ In 869 the measured fall needs some 35 kJ in 250 s: about 25 kJ, 100 W, leave th
 | `maxCo` 1 | 34.0 | 16.2 |
 | `renewal` none | 33.9 | 24.0 |
 
-The last row is what breaking is worth: without it 870 loses 55 %, not 92. What 869 lacks is mostly what 9.6 names, the turbulence of a wave that does not break: with the law of 9.10 it ends at 30.9 psia, and 877 and 886 fall within 20 points too. All of 9.9 is without it, for it is off unless asked for.
+The last row is what breaking is worth: without it 870 loses 55 %, not 92. What 869 lacks is mostly what 9.6 names, the turbulence of a wave that does not break: with the law of 9.10 it ends at 30.8 psia, and 877 and 886 fall within 20 points too. All of 9.9 is without it, for it is off unless asked for.
 What is left may be pipes, lid and probes that lead heat past the gas. That was not tested.
 
 **B. Water in a lying cylinder** (Kirar, Ruffini and others, Computers and Fluids 324 (2027) 107351, CC BY 4.0; the measurements are Martin's at UPM), 438 mm across, 500 mm long, swayed across by 10 mm. Sideways force over the liquid's mass times the largest acceleration, rms from the sixth period on; 72 cells across.
@@ -1150,29 +1151,29 @@ also one in a sea, from a table or left to itself; and the energy wants it so. A
 **What it gives** (numerics 14; "without" is `"none"`, the default). The still layer whose `N` is given by hand and jumps from 1 to 8 or 50 and back is within 1.4 % of the exact flux and 0.4 % of the exact heat on 5, 10, 20 and 50 mm cells (bar 2 %). A
 liquid mixed at a constant `N` evaporates what one with `N` times the conductivity does to 1.4e-6, in a box and a sphere, shut or not. W3's waves are too low to mix anything, and give the same to every digit. S/P (9.5), with `P` on the layer's clock, is at most 1.02 in X3.
 
-*K-Site* (9.9), 48 cells across. **869 and 870 are among the nine points the law was made from. They cannot test it, only show whether it is used rightly here.** The others are not named by those who quote it. Collapse, % of the pressing up that is lost again (in brackets with `b^2 = 8 d K/g`, as it was before the height of 12.4):
+*K-Site* (9.9), 48 cells across. **869 and 870 are among the nine points the law was made from. They cannot test it, only show whether it is used rightly here.** The others are not named by those who quote it. Collapse, % of the pressing up that is lost again (in brackets with `b^2 = 8 d K/g`, as it was before the height of 12.4; numerics 15, which moved the first seven rows by a point at most):
 
 | reading | inch | gas, % | without | with | measured | steepest fall, psi/s: without, with, measured | N, mean of time |
 |---|---|---|---|---|---|---|---|
-| 877 | 0.5 | 13 | 41 | 69 (68) | 65 | 0.08, 0.43 (0.39), 1.11 | 21.9 (18.5) |
+| 877 | 0.5 | 13 | 41 | 70 (68) | 65 | 0.08, 0.43 (0.39), 1.11 | 21.9 (18.5) |
 | **869** | 0.5 | 33 | 8 | 23 (20) | 29 | 0.02, 0.08 (0.06), 0.11 | 8.5 (6.9) |
 | 886 | 0.5 | 51 | 3 | 11 (10) | 21 | 0.01, 0.04, 0.08 | 6.1 (4.7) |
-| 892 | 1.5 | 13 | 95 | 95 | 80 | 1.63, 1.51 (1.54), 1.04 | 1.2 |
+| 892 | 1.5 | 13 | 95 | 95 | 80 | 1.60, 1.53 (1.54), 1.04 | 1.2 |
 | 878 | 1.5 | 15 | 96 | 96 | 83 | 1.79, 1.70, 1.57 | 1.2 |
-| 893 | 1.5 | 31 | 93 | 94 | 83 | 1.81, 1.58 (1.62), 2.49 | 1.7 (1.5) |
-| **870** | 1.5 | 36 | 92 | 92 | 84 | 1.69, 1.48, 2.55 | 1.9 (1.7) |
-| 895 | 1.5 | 51 | 89 | 89 | 77 | 0.96, 0.71 (0.83), 0.48 | 51.3 (31.7) |
-| 887 | 1.5 | 54 | 68 | 66 (79) | 78 | 0.86, 0.63 (0.67), 0.34 | 67.4 (46.8) |
+| 893 | 1.5 | 31 | 93 | 93 | 83 | 1.82, 1.71 (1.62), 2.49 | 1.6 (1.5) |
+| **870** | 1.5 | 36 | 93 | 93 | 84 | 1.71, 1.58 (1.48), 2.55 | 1.9 (1.7) |
+| 895 | 1.5 | 51 | 88 | 89 | 77 | 0.96, 0.87 (0.83; numerics 14: 0.71), 0.48 | 41 (31.7; 14: 51) |
+| 887 | 1.5 | 54 | 88 (14: 68) | 81 (79; 14: 66) | 78 | 0.91, 0.38 (0.67; 14: 0.63), 0.34 | 60.6 (46.8; 14: 67.4) |
 
 | bar | came out |
 |---|---|
-| 869 on 32, 48 and 64 cells: collapse within 5 points | 25.5, 22.6 and 20.0: 5.5 apart, **MISSED** (before 12.4 23.4, 20.5 and 18.0: 5.5; without mixing 10.2, 7.6 and 5.5: 4.7) |
+| 869 on 32, 48 and 64 cells: collapse within 5 points | 25.9, 22.9 and 20.2: 5.7 apart, **MISSED** (numerics 14 25.5, 22.6 and 20.0: 5.5; before 12.4 23.4, 20.5 and 18.0: 5.5; without mixing 5.0) |
 | 869: mean `N` between 5.7 and 9.7 | 8.5 (6.9 before) |
-| 869: at 100 and 250 s within 1.5 psi; steepest fall within a factor of 2 | 32.30 and 30.88 psia against 31.71 and 29.95: 0.6 and 0.9 off; a factor of 1.5 (before: 0.9 and 1.3 off, 1.7) |
-| 877 and 886: collapse within 20 points | 4.3 and 9.6 off (2.6 and 11.3 before); the steepest fall of 877, for which no bar was set, is 0.43 psi/s against 1.11 |
-| the six at 1.5 in: none further off than without by more than 3 points | 887 is 1.3 further off (9.9 nearer before), the others at most 0.3 |
+| 869: at 100 and 250 s within 1.5 psi; steepest fall within a factor of 2 | 32.27 and 30.82 psia against 31.71 and 29.95: 0.6 and 0.9 off; a factor of 1.5 (before: 0.9 and 1.3 off, 1.7) |
+| 877 and 886: collapse within 20 points | 5.0 and 9.5 off (2.6 and 11.3 before); the steepest fall of 877, for which no bar was set, is 0.43 psi/s against 1.11 |
+| the six at 1.5 in: none further off than without by more than 3 points | 895 is 1.0 further off, 887 6.4 nearer, the others at most 0.1 further off (numerics 14: 887 1.3 further off) |
 
-*Gentle shaking comes much nearer: a little further than measured in 877, three quarters as far in 869, half as far in 886. The violent runs are as they were.* In 887 the surface breaks late, and when is chance: after 134 s without mixing, 135 with it before 12.4's height and 149 now, one second before the run ends, so that its fall is cut short. Until then it is lower with mixing: after 100 s 32.1 psia without, 25.9 before, 24.9 now.
+*Gentle shaking comes much nearer: a little further than measured in 877, three quarters as far in 869, half as far in 886. The violent runs are as they were.* In 887 the surface breaks late, and when is chance: with mixing after 135 s before 12.4's height, 149 with numerics 14 and 132 now; without it after 134 and now 97 s. So its fall is cut short by the run's end or not, and the share it loses says little. Until it breaks it is lower with mixing: after 90 s 26.0 psia against 32.3 without.
 The spread over the meshes is not the layer's (looked into before 12.4's height): on 32, 48 and 64 cells the surface gives the liquid 51.9, 51.8 and 50.2 kJ in 250 s. It is the gas that ends 1.15 K colder on the coarsest than on the finest, some 6.5 kJ by its mass and temperature.
 Of these 2.4 went from the gas to the surface by conduction (7.7, 5.8 and 5.3 kJ, over half of a cell of 47, 31 and 24 mm), and most of the rest is how the walls' 52 kJ divide between gas and liquid, reckoned by hand from the mean temperatures. That
 part is as large without mixing; the first was 1.1 there. Neither is touched by this law.
@@ -1212,7 +1213,7 @@ properties and the age of the layer, which had an hour to grow, are not in the p
 | 1.2 x 0.8 x 0.8 m, nitrogen, open (`cases/nitrogenTank.jsonc`) | 1 degree at 2 s, 60 s | 0.0409 | 0.0570 | 1.39 | 1.9, 2.8 |
 | the same, closed (`sealedNitrogenTank`) | the same | 0.0376 | 0.0506 | 1.35 | 1.9, 2.8 |
 | the first with its own motion, at its natural period, not broken | 2 degrees at 1.4 s, 20 s | 0.0345 | 0.2515 | 7.3 | 53, 85 |
-| the second with its own motion, broken from 10 s on for a quarter of the time | the same | 0.1446 | 0.2254 | 1.6 | 32, 80 |
+| the second with its own motion, broken from 10 s on for a quarter of the time | the same | 0.146 (numerics 14: 0.145) | 0.223 (0.225) | 1.5 | 32, 80 |
 | the same with hydrogen below saturation, warm walls (`warmHydrogenTank`) | the same | 0.01142 | 0.01136 | 0.99 | 1.6, 2.4 |
 | 20 x 15 x 12 m, 9 m deep, nitrogen 2 K above saturation, 200 mm | 2 degrees at 10 s, 100 s | 13.3 | 43.9 | 3.3 | 10.9, 13.3 |
 | | the sea, 100 s | 13.3 | 57.6 | 4.3 | 19, 34 |
@@ -1220,7 +1221,7 @@ properties and the age of the layer, which had an hour to grow, are not in the p
 | lying cylinder 8.8 x 22 m with flat heads, 0.7 full, hydrogen 0.3 K above saturation | 2 degrees at 10 s, 100 s | 0.367 | 0.667 | 1.8 | 3.3, 4.0 |
 | | the sea, 100 s | 0.367 | 0.487 | 1.3 | 1.8, 2.8 |
 
-The walls of the large two are insulated and their pressure is constant. The nearer to resonance, the more hangs on the law: from 10 to 14 s the first tank with its own motion evaporates 1.7e-2 kg/s, its wave just holding, and 1.8e-3 without the law; the second, broken then, 2.0e-2 and 2.7e-2.
+The closed ones are of numerics 15; for the one that breaks 1e-5 of the angle changes the mass by up to 9 %. The walls of the large two are insulated and their pressure is constant. The nearer to resonance, the more hangs on the law: from 10 to 14 s the first tank with its own motion evaporates 1.7e-2 kg/s, its wave just holding, and 1.8e-3 without the law; the second, broken then, 2.0e-2 and 2.7e-2.
 
 **So in a ship's tank it is not a correction but most of the answer.** In 869 and 870 `Re` is 5e4 and 5e6, and here 1e4 to 4e5, so it is not that number that is out of reach; but their tank is 1.5 m across and was shaken for minutes. Whether a wave of
 centimetres in a tank of 20 m mixes its layer by this law nobody has measured, as far as we know.
@@ -1246,31 +1247,31 @@ middle of its lowest line, end over end, at 0.29, 0.40 and 0.57 Hz, and not at a
 *The two sources of that last choice do not agree.* A layer of 5000 s is 58 mm thick and makes the water 35 mm under the surface 4.6 K warmer than the thermocouple there has it. Fig. 5's two sensors in the water, 121.2 C at 35 mm and 120.1 C at 69 mm, are those of a layer 1280 s old over water
 of 120 C, and that layer passes so much heat that the tank at rest loses 2.3 % of its pressure in 30 s where 0.8 % were measured. So a **second start** is run beside the first: 120 C and 1280 s. The gates are judged with the first.
 
-*What came out.* Lost of the pressure, %, on 64 and 96 cells along the tank; `mixing` with the height of 12.4, and as it was before that (`b^2 = 8 d K/g`), which changes nothing here, for the waves run along the tank:
+*What came out.* Lost of the pressure, %, on 64 and 96 cells along the tank, numerics 15; in brackets what 14 gave where it is off by more than 0.1. `mixing` is with the height of 12.4; with that before it (`b^2 = 8 d K/g`, numerics 14) the first start gave the same within 0.5 points, for the waves run along the tank:
 
-| | after s | measured | first start: without | with | with, as before | second start: without | with |
-|---|---|---|---|---|---|---|---|
-| at rest | 30 | 0.8 | 0.9, 1.0 | the same | the same | 2.3, 2.3 | the same |
-| 0.29 Hz | 10 | 4.6 | 0.4, 0.4 | 0.9 (0.6), 0.6 | 0.6, 0.6 | 0.9, 1.0 | 1.2, 1.3 |
-| | 30 | 10.1 | 1.4, 1.5 | 4.4 (2.1), 2.1 | 2.1, 2.1 | 2.6, 2.9 | 3.8, 4.3 |
-| | 60 | 14.9 | 2.7, 2.9 | 6.8 (3.9), 4.0 | 3.9, 4.0 | 4.7, 5.3 | 6.7, 7.4 |
-| 0.40 Hz | 10 | 15.6 | 12.9, 10.9 | 12.8, 10.9 | 13.0, 11.0 | 20.1, 18.7 | 20.2, 18.7 |
-| | 30 | 24.7 | 19.7, stopped | 19.6, 18.5 | 19.7, 18.8 | 26.1, 25.2 | 25.8, 26.3 |
-| | 60 | 28.1 | 21.6, stopped | 22.0, 19.9 | 21.6, 19.9 | 26.5, 25.6 | 26.6, 25.8 |
-| 0.57 Hz | 5 | 17.5 | 8.2, 6.7 | 8.3, 6.7 | 8.3, 6.7 | 14.6, 12.8 | 14.7, 12.9 |
-| | 10 | 26.3 | 20.8, 20.9 | 20.7, 20.8 | 21.2, 20.9 | 25.6, 26.4 | 25.1, 25.8 |
+| | after s | measured | first start: without | with | second start: without | with |
+|---|---|---|---|---|---|---|
+| at rest | 30 | 0.8 | 0.9, 1.0 | the same | 2.3, 2.3 | the same |
+| 0.29 Hz | 10 | 4.6 | 0.4, 0.4 | 0.6 (0.9), 0.6 | 0.9, 1.0 | 1.2, 1.3 |
+| | 30 | 10.1 | 1.4, 1.4 | 2.1 (4.4), 2.1 | 2.6, 2.8 | 3.8, 4.2 |
+| | 60 | 14.9 | 2.8, 2.8 | 3.9 (6.8), 4.0 | 4.8, 5.1 (5.3) | 6.7, 7.4 |
+| 0.40 Hz | 10 | 15.6 | 13.0, 11.2 (10.9) | 13.0 (12.8), 11.3 (10.9) | 20.3 (20.1), 18.7 | 20.2, 18.6 |
+| | 30 | 24.7 | 19.5 (19.7), 18.9 (stopped) | 19.6, 18.9 (18.5) | 25.9 (26.1), 25.6 (25.2) | 25.9, 25.6 (26.3) |
+| | 60 | 28.1 | 22.0 (21.6), 19.8 (stopped) | 21.9, 19.9 | 26.5, 25.7 | 26.7, 25.7 |
+| 0.57 Hz | 5 | 17.5 | 8.2, 6.7 | 8.4, 6.9 (6.7) | 14.6, 12.9 | 14.7, 12.9 |
+| | 10 | 26.3 | 20.2 (20.8), 20.8 | 21.0 (20.7), 21.3 (20.8) | 25.6, 25.9 (26.4) | 25.1, 25.6 (25.8) |
 
-(In brackets: five runs whose angle is 1e-5 to 5e-5 of itself larger, which agree within 0.1 at 60 s. The run without that is hit by the fault described below.)
+A tank that breaks gives another 0.2 to 0.7 points for the least change of anything: the brackets there are chance, but for the run that stopped.
 
 | bar, first start | came out |
 |---|---|
 | at rest: `P/P0` after 30 s within 0.01 | 0.0015 off; this was fitted and proves nothing |
-| 0.29 Hz: with, within a factor of 1.5 at 10, 30, 60 s | 4.8, 2.3, 2.2 too little, **MISSED**; without the chance hit 8, 5, 4 |
+| 0.29 Hz: with, within a factor of 1.5 at 10, 30, 60 s | 8.1, 4.9, 3.8 too little, **MISSED** (4.8, 2.3, 2.2 with numerics 14, by the fault described below) |
 | 0.29 Hz: nearer with than without | met at each time |
 | 0.40 Hz: with, within a factor of 1.5 | 1.2, 1.3, 1.3 |
-| 0.40 Hz: nearer with than without | **MISSED** at 10 and 30 s by 0.1 points, met at 60 s by 0.4: chance, for here the surface breaks and the law is not in force |
+| 0.40 Hz: nearer with than without | **MISSED** at 10 s by 0.04 points and at 60 s by 0.1, met at 30 s by 0.1: chance, for here the surface breaks and the law is not in force |
 | 0.57 Hz: within a factor of 1.5 at 5 and 10 s, with and without | 2.1 at 5 s, **MISSED**, 1.3 at 10 s; both the same |
-| two meshes within 15 % at 30 s | 0.29 Hz 7 % without; with, 107 % by the chance hit, **MISSED** (its five neighbours 2 to 7 %). 0.40 Hz 6 % with; without, the finer run stopped, **MISSED** |
+| two meshes within 15 % at 30 s | 0.29 Hz 0.2 % both; 0.40 Hz 3 % without, 4 % with (numerics 14: 0.29 Hz with 107 % and 0.40 Hz without, where the finer run stopped, **MISSED**) |
 | the first mode of this tank against the time between crests of a wave left to itself in it, 3 % | 0.5456 against 0.5444 Hz, 0.2 % |
 
 **In plain words.** At 0.29 Hz nothing breaks, neither there nor here, and this is where the law is needed. It goes the right way and closes 8 to 20 % of the gap: `N` is 1.5 in the mean and 2.1 at most. If the heat goes as the root of `N`, some 15 would be needed with the second start and
@@ -1302,11 +1303,11 @@ explain why the tank at rest lost so little while the temperatures of Fig. 5 ask
 
 The age of the layer matters most, then the shape of the heads. With the paper's own properties, water of 20 C in a tank of 120 C, the law gives next to nothing: the viscosity is four times too high.
 
-**Two faults of the program that this case shows.** Neither was mended here, for neither is the law's.
+**Two faults of the program that this case showed**, mended with numerics 15. How each came about is in 14.7; neither was the law's.
 
-- *A patch of the surface that forgets its age.* In one of the seven runs above that differ by nothing but 1e-5 of the angle or 1 % of `N`, some cells of the open surface, 0.26 m from the middle and not at a wall, are 190 s old in place of 5000 at about 4.5 s, and the ages fall further. It lies there close to a face between two layers of cells; whether that is why was not found. The youth spreads
-  with the ages' interpolation (9.4), the mean age falls to 38 s, and at 30 s the loss is 2.1 times that of its neighbours. A layer of 5000 s has much to lose; with 1280 s none of ten runs shows it.
-- *A pressure that runs away.* At 0.40 Hz on 96 cells without `mixing` the run stops at 9.74 s: the pressure goes from 3.04 to 36 bar in one step, after jumps up to 7.9 bar from 8.5 to 8.9 s. It came back, to the digit, when repeated. With `-maxCo 1`, on 80 or 104 cells, without the air, without the wall's heat or with `mixing` it does not happen.
+- *A surface that forgets its age.* One of the seven runs above that differ by nothing but 1e-5 of the angle or 1 % of `N` lost 2.1 times what its neighbours did in 30 s. It was laid here to a patch of young surface whose youth spreads with the ages' interpolation. That was wrong: a wisp of liquid in a corner at the wall
+  was given an age without end, and the books then made the *whole* surface younger, step after step. The run gives 2.1 % in 30 s now, like its neighbours: 4.40 % before.
+- *A pressure that runs away.* At 0.40 Hz on 96 cells without `mixing` the run stopped at 9.74 s: the pressure went from 3.04 to 36 bar in one step, after jumps up to 7.9 bar from 8.5 to 8.9 s. One element of the wall did it, whose gas was a trace beside a cell a hair over full.
 
 **The default stays off.** Against turning it on: here it gives a tenth of what is missing, in the K-Site tank half to all of it, in a tank of a ship's size it is most of the answer (9.10) with no measurement behind it, and it cannot be told beforehand which of these a tank is like. For it: in every gentle run of a closed tank with a measurement
 it is nearer than without. So both values are to be shown, and **the two are no bounds: here the truth lies far above both.**
@@ -1609,6 +1610,9 @@ stopped with a speed of hundreds of m/s and no sign of it before:
 
 Nothing is cut from the result: what one cell gives the next one gets, so volume, momentum and heat are balanced as before.
 Neither depends on the step, and a smaller one did not help.
+
+This holds without `vof.gasSpace`. In a closed tank that condenses its gas a cell can still end over full, by up to 2 to 10 % in tanks that break: the gas that is to
+vanish in a cell (14.2) may have left it, pushed out by the liquid, before the step is over, and liquid comes in its place. No volume is lost by it. What reads the gas of such a cell takes it as none (14.7).
 
 **Gravity.** The force of 4.1 is a potential at the surface times the step of alpha.
 In a cell that the wall cuts the potential is taken where the surface's level
@@ -2048,6 +2052,8 @@ an age of its own, for its temperature moves by another amount.
   temperature by 22 degrees, not 45. The law has one number for the layer's past, and a sine needs more.
 - Where `dT` changes its sign a new layer begins, of age 0. What the old one lacked stays in the cells;
   no heat is made or lost by the change.
+- A film, a drop or a corner that no whole cell of the phase lies behind has nothing far below it, so no `dT` there, and its age
+  goes on without the last term (14.7).
 
 That last rule has a price where the cells are finer than the layer. There they still hold the old
 layer, which the new age of 0 then conducts far too fast: with cells of 0.4 mm the heat jumps to 13
@@ -2063,8 +2069,8 @@ jump. The heat stays conserved.
 | gate | bar | largest |
 |---|---|---|
 | P1 gas alone, heated through a wall, against the balance: nitrogen, parahydrogen, carbon dioxide | 0.5 % of p | 0.17 % |
-| P2 mass at the end over the gas's: at rest, violent, domed cylinder, condensing | 1e-6 | 2.7e-8, **1.5e-6**, 3.9e-7, 1.5e-7 |
-| P2 mass at any step | 1e-6 | **7.5e-6, 2.1e-5, 8.4e-6, 1.3e-5** |
+| P2 mass at the end over the gas's: at rest, violent, domed cylinder, condensing | 1e-6 | 2.7e-8, 1.0e-6, **4.2e-6**, 3.7e-7 (numerics 14: 2.7e-8, **1.5e-6**, 3.9e-7, 1.5e-7) |
+| P2 mass at any step | 1e-6 | **7.5e-6, 2.1e-5, 8.2e-6, 1.3e-5** |
 | P2 energy over the heat exchanged, with `owedMass` | 1 % | 0.09, 0.08, 0.17, 0.41 % |
 | P2 the same of the two phases alone | 1 % | 0.12, 0.08, 0.17, **5.0 %** |
 | P3 end state from 2 K (hydrogen 1 K) above and 2 K below saturation, five cases | 1 % of p | 0.011 % |
@@ -2072,11 +2078,14 @@ jump. The heat stays conserved.
 | P5 ramp against the exact heat, 5 and 0.4 mm | 2 % | **13.0, 13.2 %** |
 | P5 sine of 10 s, amplitude, 5 and 0.4 mm | 15 % | **25 %**, 12 % |
 | P5 the same, peak | 15 % | 5 %, **13 times the exact** |
+| T1 a trace of gas beside a wall with a history, the next cell a hair over full: its temperature after a step stays between those there were | 1e-3 K | met (62 K below the coldest before 14.7) |
+| T2 a film at saturation beside a pool that condenses the gas, 100 s old at the start, after 0.5 s | 95 to 105 s | 98.7 s (0.1 s before 14.7) |
 | P7 graph against `-noGraph` | the bits | the same |
 | P7 ten cases without the key against the build before | the bytes | the same |
 | P8 a step of 0.39 M cells over one with an open top | 5 % | **8 %** |
 
 The bold ones are missed. Of the 8 %, 3 are the closed box's own (5.5), without `gasSpace`.
+The mass at the end is what the last step happened to leave: over the last 200 steps the median of the domed cylinder is 9.4e-7 (numerics 14: 9.3e-7) and the largest 7.8e-6 (7.2e-6), so none of the four is worse than before.
 
 ### 14.5 What is left out
 
@@ -2111,6 +2120,47 @@ the step as well (9.8).
 
 The first two are kept by construction. The last row is the price of one `cv` for all temperatures
 (14.1); the bold one is missed.
+
+### 14.7 Traces and films
+
+Two faults that the tank of 9.11 showed, C557 and C556 of docs/17. Each came from a number read off next to nothing of a phase. They are two causes, not one.
+
+**A pressure that ran away.** Where a wall cuts a small cell, the slab of 16.1 is that cell and the next one inward, and its gas has the mean temperature
+
+    T_m = (w1 T1 + w2 T2)/(w1 + w2),    w = (1 - alpha) V
+
+A cell over full by a hair (12.2) has `w < 0`. Then `T_m` is no mean: it lies outside `T1` and `T2` by `|w2| |T1 - T2|/(w1 + w2)`, which has no bound as the sum goes to 0. At 0.40 Hz on 96 cells one element of the wall
+had `w1 = 9.67e-5` and `w2 = -9.27e-5` at 6.49 s: the sum is 4.0e-6, 24 times less than either. The gas of 20 K below the start's saturation at the wall then counted as 472 K below, the wall warmed it by 114 K, in the next step it counted as 2234 K above, and so on, five to six times more each step with the other sign.
+That trace was gone after some steps. Another, at 7.98 s, went from -1.6e5 through 3.5e6 and -9.2e7 to 1.5e9 K in four steps. There the heat passed 2^19 K cells, the end of the whole numbers it is counted in, and was cut off at that: the pressure moved by the same 1.2e4 Pa and the gas's mean by the same 18 K, up or down, in each of the next steps, and
+came to rest 34 K under its own saturation. The surface then met gas of 1e7 K, and in one step 0.03 kg went from the liquid's account to the gas's that no heat had evaporated: it stood as owed, below 0. So:
+
+- one element of the wall did it, a cell or two at a time, not the surface;
+- no heat of the liquid's layer was in it, and no change of sign of `dT`: the liquid took part only in answer to the pressure;
+- the pressure, read once a step, and the flux did not swing against each other. No step bounds this, for the step is not in the formula. That the run went well on other meshes, with `-maxCo 1` or with `mixing` was luck: a small one is in the run on 80 cells, 477 Pa in one step at 12.4 s.
+
+The cure: a cell over full has no gas, `w = max(1 - alpha, 0) V`, wherever a closed tank reads the share of a phase. Then `T_m` lies between `T1` and `T2` whatever they weigh, the slab relaxes towards the wall as 16.1 says, and nothing is left that grows.
+The volume, the mass and the heat are booked as before: gas that is not there had none.
+
+**A surface that forgot its age.** 14.3 moves the age of a layer by `(dT before/dT after)^2`, `dT` read where the layer has ended. In a corner between a wall and the surface lay a wisp of liquid, 1.5e-6 of a cell with 1.3e-3 of a cell's surface, with no whole cell behind it.
+So it read its own temperature. It had condensed at saturation, `dT` was rounding, and its age went from 5159 s to the largest number there is, 1e10 s, in one step. The pieces of surface beside it took a share of that over (9.4), and the sum `S` of 9.5 with them, by 8 % in a step. The books
+found a layer that lacked more heat than was ever conducted and took the excess off *every* age, by factors down to 0.8 and again in each step. So it was not a patch alone that was young: all of the surface became younger. With the other sign of the rounding the wisp would have been born new.
+The cure: where no whole cell of the phase is met there is no `dT`, and the age is left as 9.4 brings it. In such a film the layer is as deep as the film, `D` of 9.2 is `L/2` whatever the age, so nothing of the film's own heat hangs on it.
+
+**How far a step can move the pressure.** Not used by the program; the tests hold every step of 9.11's runs against it. The most a surface can pass in a step is what a layer of age 0 at its start does, with the liquid's coldest temperature right up to it:
+
+    Q <= k dT A/sqrt(pi a) J,    J = int dt/sqrt(tau) from tau = 0 = sqrt(2/b) (ln(1 + sqrt(1 - e^(-2 b dt))) + b dt),   2 sqrt(dt) for b = 0
+
+times `sqrt(N)` where waves mix (9.10), and the same with the gas's `k`, `a` and `dT` for the gas at the surface and at the wall, `Q_g`. For an ideal gas in a room `V` that the liquid's change of volume does not alter
+
+    V dp/(gamma - 1) = Q_g + cp T_sat dm,   |dm| <= Q/L:    |dp| <= (gamma - 1)/V (Q_g + cp T_sat Q/L)
+
+In the four cases of 9.11 on 64, 80, 96 and 104 cells along the tank, with `mixing` and without, 30 s, none stops now, and the largest step of the pressure is 0.24 of that, 211 Pa in the tank's 3 bar at most. Before, on 96 cells at 0.40 Hz, it was 201 times that, 3.3e6 Pa, and on 80 cells 477 Pa, half of it.
+Seven runs at 0.29 Hz with `mixing` whose angle differs by 1e-5 to 6e-5 of itself lose 3.85 to 3.94 % in 60 s; before, six lost 3.83 to 3.94 and one 6.76.
+
+*What it costs and moves.* Eight pairs by turns with the program before this, on a card that others kept at 99 %: the median 1 % faster in a box of 1.0 million cells and 16 % faster in 869 on 64 cells, single pairs from 25 % faster to 12 % slower. So nothing could be told; no kernel and no pass was added. A closed tank with phase change gives other
+digits; where it does not break and no film is there, the same (`sealedNitrogenTank` rolled by 1 degree at 2 s). In K-Site only 887 moved by more than a point (9.9).
+
+*What stays.* The cells over full themselves: 12.2. An age is still carried on by interpolation, and one of a whole cell behind which `dT` goes to 0 may still become very long; the books are one number for all the surface, so they would take it off the rest. No run here shows it.
 
 ## 15. Buoyancy
 

@@ -160,8 +160,8 @@ export function tankRange(a: TankWay, b: TankWay): TankRange {
       : { ko: `두 계산의 증발량은 ${lo}에서 ${hi} kg입니다.`, en: `The two runs give an evaporated mass from ${lo} to ${hi} kg.` },
     noBounds: TANK_WAYS_NO_BOUNDS,
     why: {
-      ko: '하나는 부서지지 않는 파도가 수면 아래 온도층을 섞는 몫을 넣은 계산이고, 다른 하나는 뺀 계산입니다. 그 식은 작은 탱크에서 잰 값으로 만들었고, 배의 탱크에서 잰 것은 없습니다. 식을 만들 때 쓰지 않은 실험에서 살살 흔들었더니 압력이 10.1 % 떨어졌는데, 계산은 빼면 1.4~2.9 %, 넣으면 2.1~4.3 %였습니다.',
-      en: 'One is the run with what waves that do not break mix into the warm layer, the other the run without. That law was made from what was measured in small tanks, and nothing was measured in a ship\'s. In an experiment that it was not made from, shaken gently, the pressure fell by 10.1 %, where the runs gave 1.4 to 2.9 % without the law and 2.1 to 4.3 % with it.',
+      ko: '하나는 부서지지 않는 파도가 수면 아래 온도층을 섞는 몫을 넣은 계산이고, 다른 하나는 뺀 계산입니다. 그 식은 작은 탱크에서 잰 값으로 만들었고, 배의 탱크에서 잰 것은 없습니다. 식을 만들 때 쓰지 않은 실험에서 살살 흔들었더니 압력이 10.1 % 떨어졌는데, 계산은 빼면 1.4~2.8 %, 넣으면 2.1~4.2 %였습니다.',
+      en: 'One is the run with what waves that do not break mix into the warm layer, the other the run without. That law was made from what was measured in small tanks, and nothing was measured in a ship\'s. In an experiment that it was not made from, shaken gently, the pressure fell by 10.1 %, where the runs gave 1.4 to 2.8 % without the law and 2.1 to 4.2 % with it.',
     },
   }
 }

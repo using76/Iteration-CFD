@@ -81,10 +81,10 @@ describe('what a run says of it', () => {
     for (const [l, off, name] of [['ko', '예측으로 쓰지', '파도가 섞는'], ['en', 'as a prediction', 'mix']] as const) {
       expect(TANK_GENTLE_PRESSURE[l]).toContain(name)
       for (const s of ['8 %', '29 %', '869', off]) expect(TANK_GENTLE_PRESSURE[l]).toContain(s)
-      for (const s of ['69', '23', '11 %', '65', '29', '21', '869', off]) expect(TANK_GENTLE_PRESSURE_MIXED[l]).toContain(s)
+      for (const s of ['70', '23', '11 %', '65', '29', '21', '869', off]) expect(TANK_GENTLE_PRESSURE_MIXED[l]).toContain(s)
       expect(TANK_GENTLE_PRESSURE_MIXED[l]).not.toContain('8 %만')
       // GUI-18: the one gentle experiment the law was not made from.
-      for (const s of ['10.1 %', '1.4', '2.9 %', '2.1', '4.3 %']) expect(TANK_GENTLE_PRESSURE_MIXED[l]).toContain(s)
+      for (const s of ['10.1 %', '1.4', '2.8 %', '2.1', '4.2 %']) expect(TANK_GENTLE_PRESSURE_MIXED[l]).toContain(s)
     }
   })
   it('a report that leaves the mass out because of it is told from one that leaves it out for the breaking law', () => {
@@ -127,7 +127,7 @@ describe('the two ways', () => {
     expect(r.why.en).toMatch(/measured/)
     // GUI-18: nobody may read it as the truth lying between them.
     expect(r.noBounds).toEqual({ ko: '이 두 값은 한계가 아닙니다. 실제 값은 둘보다 클 수 있습니다.', en: 'The two are no bounds: the true value can be larger than both.' })
-    for (const l of ['ko', 'en'] as const) expect(r.why[l]).toMatch(/10\.1 %.*1\.4.*2\.9 %.*2\.1.*4\.3 %/)
+    for (const l of ['ko', 'en'] as const) expect(r.why[l]).toMatch(/10\.1 %.*1\.4.*2\.8 %.*2\.1.*4\.2 %/)
   })
   it('within 5 % it does not matter', () => {
     for (const [a, b, same] of [[1, 1.04, true], [1.04, 1, true], [1, 1.06, false], [-0.2, -0.192, true], [-0.1, 0.1, false], [0, 0, true]] as const) expect([a, b, tankRange(way(a), way(b)).same]).toEqual([a, b, same])
