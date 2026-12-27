@@ -74,6 +74,8 @@ pub struct Gpu {
     /// True between `begin_capture` and `end_capture`. See
     /// [`Gpu::refuse_during_capture`] and `SPEC-LIT` 81.3.
     capturing: AtomicBool,
+    /// [`Gpu::use_step_kernels`].
+    step_kernels: AtomicBool,
 }
 
 /// This process's own device memory, read from the stream-ordered memory
@@ -130,7 +132,7 @@ impl Gpu {
         // something larger.
         let stream = ctx.new_stream()?;
 
-        Ok(Self { ctx, stream, capturing: AtomicBool::new(false) })
+        Ok(Self { ctx, stream, capturing: AtomicBool::new(false), step_kernels: AtomicBool::new(false) })
     }
 
     /// The number of CUDA devices the driver sees.
@@ -185,6 +187,8 @@ impl Gpu {
     /// Load one of the CUBIN blobs from [`crate::kernels`].
     pub fn load(&self, cubin: &[u8]) -> Result<Arc<CudaModule>> {
         self.refuse_during_capture("load")?;
+        let twins = self.step_kernels.load(Ordering::Relaxed);
+        let cubin = if twins { crate::step_graph::twin(cubin) } else { cubin };
         Ok(self.ctx.load_module(Ptx::from_binary(cubin.to_vec()))?)
     }
 
@@ -248,6 +252,23 @@ impl Gpu {
     #[inline]
     pub fn is_capturing(&self) -> bool {
         self.capturing.load(Ordering::Relaxed)
+    }
+
+    /// The recorder of [`crate::step_graph`] begins or ends.
+    pub(crate) fn set_capturing(&self, on: bool) {
+        self.capturing.store(on, Ordering::Relaxed);
+    }
+
+    /// From now on [`Gpu::load`] takes the twins a whole step can be recorded
+    /// from (SPEC-LIT 81.16), whose arithmetic is the units' own. Before the
+    /// solver is built.
+    pub fn use_step_kernels(&self) {
+        self.step_kernels.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`Gpu::use_step_kernels`] was called.
+    pub fn has_step_kernels(&self) -> bool {
+        self.step_kernels.load(Ordering::Relaxed)
     }
 
     /// Refuse `op` if a capture is in progress, naming it.

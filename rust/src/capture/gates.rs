@@ -857,8 +857,9 @@ fn the_momentum_predictor_replays_bitwise() {
 /// It used to measure two, the second being the discrete-ordinates sweep of
 /// a participating radiation model whose ordinate coupling ran through the
 /// host. That module is no longer in this engine; what the test is FOR - a
-/// refusal that is run rather than asserted - is unchanged, and the registry
-/// carries exactly one `Refused` row for it to run.
+/// refusal that is run rather than asserted - is unchanged. Since SPEC-LIT
+/// 81.16 the step has a recorder of its own, whose gate follows; what is
+/// refused here is [`Gpu::capture`] around it.
 #[test]
 fn the_refusal_is_measured_and_not_asserted() {
     let Some(gpu) = gpu() else { return };
@@ -896,9 +897,9 @@ fn the_refusal_is_measured_and_not_asserted() {
 
     let err = match gpu.capture(|_| v.step(&gpu, 1e-4).map(|_| ())) {
         Ok(_) => panic!(
-            "Vof::step CAPTURED. If the sub-cycle count no longer comes back \
-             to the host, VOF is capturable and src/vof.rs should be promoted \
-             from Refused to Gate in the capture registry - SPEC-LIT 81.10"
+            "Vof::step was CAPTURED by Gpu::capture, which would replay the \
+             sub-cycle count and the numbers of the step it saw for ever; \
+             SPEC-LIT 81.16 has the recorder for it"
         ),
         Err(e) => e.to_string(),
     };
@@ -907,6 +908,57 @@ fn the_refusal_is_measured_and_not_asserted() {
         "VOF must be refused by the download guard and not by something else \
          - got: {err}"
     );
+}
+
+/// `src/vof.rs` - a whole step of `Vof` recorded by the recorder of SPEC-LIT
+/// 81.16, solves that stop by their test and all, against the step launched
+/// one by one: every field after every step, the time step another each time.
+/// The refusal above is of [`Gpu::capture`], which holds no loop and no number
+/// of the step; `tests/vof_step_graph.rs` runs this for every model and
+/// setting.
+#[test]
+fn a_step_as_one_graph_replays_bitwise() {
+    if gpu().is_none() || cfg!(feature = "single") {
+        return;
+    }
+    let hm = box4();
+    let run = |graph: bool| -> Vec<Vec<u64>> {
+        let gpu = crate::Gpu::new(0).expect("a second handle");
+        if graph {
+            gpu.use_step_kernels();
+        }
+        let mesh = GpuMesh::upload(&gpu, &hm).expect("mesh");
+        let (rho1, rho2, mu1, mu2, c_alpha) = (1000.0, 1.0, 1e-3, 1.8e-5, 1.0);
+        let props = crate::vof::VofProperties { rho1, rho2, mu1, mu2, sigma: 0.0, g: Vec3::new(0.0, 0.0, -9.81), c_alpha };
+        let mut v = crate::vof::Vof::new(&gpu, &hm, &mesh, props, Default::default()).expect("vof");
+        let a: Vec<Scalar> = (0..hm.n_cells).map(|i| if i % 2 == 0 { 1.0 } else { 0.0 }).collect();
+        gpu.write(&mut v.alpha_mut().f, &a).expect("alpha");
+        v.initialise(&gpu).expect("init");
+        if graph {
+            v.enable_step_graph(&gpu).expect("a graph");
+        }
+        let mut out = Vec::new();
+        for i in 0..9 {
+            let p = v.step(&gpu, 1e-4 * (1 + i % 3) as Scalar).expect("a step");
+            let mut all = vec![p.p_rgh.n_iterations as u64, f64::from(p.p_rgh.final_residual).to_bits()];
+            for f in [&v.alpha().f, &v.p_rgh().f, &v.phi().f] {
+                all.extend(gpu.download(f).expect("field").iter().map(|v| f64::from(*v).to_bits()));
+            }
+            for u in gpu.download(&v.u().f).expect("U") {
+                all.extend([u.x, u.y, u.z].map(|v| f64::from(v).to_bits()));
+            }
+            out.push(all);
+        }
+        if graph {
+            assert_eq!(v.step_graphs().expect("on").1, 8, "every step but the first is a graph");
+        }
+        out
+    };
+    let (plain, graph) = (run(false), run(true));
+    assert!(plain[8][1] != 0, "the pressure was solved");
+    for (i, (a, b)) in plain.iter().zip(&graph).enumerate() {
+        assert_eq!(a.iter().zip(b).filter(|(a, b)| a != b).count(), 0, "step {i}: values that moved");
+    }
 }
 
 /// **A `PCG` or `DIC` solve cannot be captured, and this says which call.**

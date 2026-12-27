@@ -127,6 +127,7 @@ extern "C" __global__ void vofIlCarry
     oflabel n
 )
 {
+    OFGPU_STEP(dt);
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
     const IlFaces m = { owner, neighbour, bNbrCell, cfOffset, cfFace, cfOwn, bcfOffset, bcfFace };
@@ -315,6 +316,7 @@ extern "C" __global__ void vofIlSurface
     oflabel nCells
 )
 {
+    OFGPU_STEP(dt);
     const oflabel c = OFGPU_TID;
     if (c >= nCells) return;
     const IlFaces m = { owner, neighbour, bNbrCell, cfOffset, cfFace, cfOwn, bcfOffset, bcfFace };
@@ -465,6 +467,7 @@ extern "C" __global__ void vofIlGrant
     oflabel n
 )
 {
+    OFGPU_STEP(dt);
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
     const ofscalar q = part[0];
@@ -640,6 +643,11 @@ extern "C" __global__ void vofIlEnergy
     oflabel n
 )
 {
+    OFGPU_STEP(dt);
+    OFGPU_STEP(gx); OFGPU_STEP(gy); OFGPU_STEP(gz);
+    OFGPU_STEP(cx); OFGPU_STEP(cy); OFGPU_STEP(cz);
+    OFGPU_STEP(wx); OFGPU_STEP(wy); OFGPU_STEP(wz);
+    OFGPU_STEP(ex); OFGPU_STEP(ey); OFGPU_STEP(ez);
     __shared__ double sm[256];
     double v[IL_SUMS] = { 0, 0, 0, 0, 0, 0, 0, 0 };
     for (oflabel c = OFGPU_TID; c < n; c += (oflabel)gridDim.x*(oflabel)blockDim.x)
@@ -710,6 +718,7 @@ extern "C" __global__ void vofIlBreaking
     double dt, double renew
 )
 {
+    OFGPU_STEP(dt);
     __shared__ double sm[256];
     double v[IL_SUMS];
     for (int i = 0; i < IL_SUMS; ++i)

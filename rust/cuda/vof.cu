@@ -742,6 +742,7 @@ extern "C" __global__ void vofAdvance
     oflabel nCells
 )
 {
+    OFGPU_STEP(dtau);
     const oflabel c = OFGPU_TID;
     if (c >= nCells) return;
 
@@ -804,6 +805,7 @@ extern "C" __global__ void vofLimiterRoom
     oflabel nCells
 )
 {
+    OFGPU_STEP(dtau);
     const oflabel c = OFGPU_TID;
     if (c >= nCells) return;
 
@@ -1030,6 +1032,7 @@ extern "C" __global__ void vofBodyForceFlux
     oflabel n
 )
 {
+    OFGPU_STEP(gx); OFGPU_STEP(gy); OFGPU_STEP(gz);
     const oflabel f = OFGPU_TID;
     if (f >= n) return;
 
@@ -1063,6 +1066,7 @@ extern "C" __global__ void vofBodyForceFluxBoundary
     oflabel nbf
 )
 {
+    OFGPU_STEP(gx); OFGPU_STEP(gy); OFGPU_STEP(gz);
     const oflabel i = OFGPU_TID;
     if (i >= nbf) return;
 

@@ -25431,6 +25431,8 @@ downloads the alpha Courant number, to guard the prescribed count against
 `maxAlphaCo` and to drive the adaptive step, so the read-back and the refusal
 stand. **Alternative:** drop the download under a prescribed count with a
 fixed step.
+*(SPD-04)* This is still what `Gpu::capture` meets. §81.16 has a recorder that keeps a graph
+for each count instead, and `src/vof.rs` is gated by it.
 
 **(b) `PCG` and `DIC` — a correctness check that lands on the host.**
 `solver::solve` verifies that the matrix really is symmetric before running
@@ -25724,6 +25726,91 @@ gate.
 * **It cannot see a module that never joins an iteration.** A kernel launched
   only from a binary, never from a module, is outside the population by
   construction — which is correct, and is also a place to hide.
+
+### 81.16 A whole step as one graph (SPD-04)
+
+*Sources:* §20.18, §81.1 to §81.4 and §113.6 of this document; NVIDIA, *CUDA Programming Guide*, "CUDA Graphs"
+(conditional nodes), and the driver API reference, for what the runtime takes. No GPL-licensed source was consulted.
+
+`ofgpu-vof -graph` records its second step and sends every later one to the card as one graph, or two. No kernel,
+order of kernels or test changed: every number is the one it was. Off unless asked for.
+
+**What is recorded** is the step's own code (`src/step_graph.rs`, `src/vof_step_graph.rs`): between the start and the end of a
+recording its launches go into a graph and not to the card. §81.3's guard stands, so what would ask the host is refused by
+name. Two things differ from `Gpu::capture`, which holds neither.
+
+**A number of the step** — the time step and what is formed with it (`1/dt`, `dt` over the sub-cycles, `rho cp/dt` and `dt/(rho cp)` of
+either phase, `dt/L`, the mass transfer's Courant factor over `dt`), `g_eff` and the frame's centre, rate and angular
+acceleration — is not baked into the graph. It has a place among 21 doubles on the card, which the host writes before each launch, and the
+kernel is given the address of that place in the shape of a negative quiet NaN:
+
+```
+argument = 0xFFF8000000000000 | address                                                          (81.16a)
+```
+
+An argument of any other shape, the arithmetic's own NaN among them, is itself. Only the twins of eight units know this
+(`-DOFGPU_STEP_GRAPH`, `<STEM>_STEP`, f64 alone); the ordinary modules are, instruction for instruction, what they were, and a run without
+`-graph` loads those. While a step is recorded each place is compared with the number the step's code has there, bit for
+bit, and another number stops the program.
+
+**A solve** is its first iteration, a WHILE node and a rest. The node's body holds `L` iterations, `L` the check interval or
+twice it, even, because a method may exchange two vectors every iteration, and ends with a kernel that writes the condition:
+
+```
+go on  iff  the stop word is 0  and  passed + L <= maxIter - 1                                   (81.16b)
+```
+
+`passed` counts the loop's iterations and is added to the number the test is given, so `minIter` and the count that is
+reported are the ones of §113.6; `(maxIter - 1) mod L` iterations follow the node, for a solve that uses all of `maxIter`. What was
+sent past the end stands still by §113.6's first line. Everything the solve launches before and after is as it was. The method is any that has
+an iteration there: PCG and PBiCGStab with cartesianMG, DIC, DILU, Jacobi or nothing.
+
+**The count of sub-cycles** is still the host's, for a loop of launches is what it is. Where the step before measured the rate (§113.6), it is
+known, and the step is one graph. With phase change the rate belongs to the step that begins: the step is two graphs, and one
+number is read between them. A graph is kept for each count, for each number of parts the layer's age is carried in (§20.17) and for each way the
+layer's two pairs of buffers stand, 32 at most; a step that needs one not there yet records it and goes on.
+
+**What the host reads.** One block: §113.6's 34 numbers and 12 of each solve, once, at the step's end. From them the
+refusal of an asymmetric matrix, the warning of a solve stopped short, the next step's rate and the history's row
+follow as before; a refusal comes at the end of its step and not in the middle.
+
+**What leaves the graph.** The first step, launched one by one, makes every buffer and module; so does the step after a history was turned on.
+Fields written, checkpoints, printed ranges and probes come between steps and launch what they launched. A field handed
+out and written makes the step two graphs, its rate measured in the first.
+
+**Refused by name** with `-graph`: the single build, whose every solve is refined by a correction the host judges (§118.4);
+`solver` or `preconditioner GAMG`, whose hierarchy the host gathers; a fixed number of iterations; `ddt backward`; `nOuterCorrectors` above 1;
+a turbulence closure; the Marangoni force; a boundary condition weighted by the phase fraction (§120.14).
+
+**What it saves**, f64, `p_rgh` by cartesianMG, RTX 5070 Ti, a card other programs held at 96 to 98 %: four pairs by turns against
+the program before this section, the step's time in ms at the best; launches and waits for the card by Nsight Systems.
+
+| case | cells | launches | waits | before | with `-graph` | before / after, median (range) |
+|---|---|---|---|---|---|---|
+| the shipped sloshing case | 2,000 | 508 → 1 | 5 → 1 | 48.7 | 5.0 | 9.79 (9.32 to 9.91) |
+| a column that falls, in a tank that turns | 50,000 | 680 → 1 | 5 → 1 | 53.6 | 9.7 | 5.75 (5.52 to 5.84) |
+| the same | 400,000 | 676 → 1 | 5 → 1 | 61.0 | 47.4 | 1.30 (1.27 to 1.36) |
+| a tank of nitrogen, §20.17's layer | 50,000 | 804 → 2 | 8 → 2 | 65.4 | 13.1 | 4.91 (4.67 to 5.15) |
+| the same | 400,000 | 847 → 2 | 8 → 2 | 78.7 | 64.7 | 1.21 (1.20 to 1.31) |
+
+The kernels of a step of 50,000 cells are 2.3 ms of the 53.6. The rest was the queue: on a card that others use, a stream
+that sends its kernels one by one stands behind the others some 60 times a step. Some hours later, one other program on the
+card and a step without `-graph` three times as fast, five pairs each gave 6.81 (6.33 to 7.95) at 2,000 cells, 17.9 ms to 2.5 at the
+median; 3.35 (3.30 to 3.62) for the column at 50,000, 19.1 to 5.7; 1.11 (1.10 to 1.13) at 400,000, 31.7 to 28.6; and 3.46 (3.07 to
+3.80) for the nitrogen at 50,000, 26.0 to 7.4. With the card free for part of the time: 4.48 (3.83 to 5.46), 3.13 (2.81 to 3.38), 1.21 (1.17 to 1.24)
+and 2.84 (2.52 to 2.89) in the same order. The nitrogen at 400,000 cells gave 1.07, 1.06 and 1.09 in three rounds: the load changed within the
+first, whose pairs run from 0.76 to 1.32, and the twelve pairs of the other two from 1.05 to 1.12. In no other round was a pair slower.
+
+**Proof** (f64). `tests/vof_step_graph.rs`: a step launched one by one and as graphs, every field and every number a step reports
+compared bit for bit after every step, the time step another each time: 50 steps of a tank that is pushed and turned, with cartesianMG
+and DIC, with gravity of the mixture and at the interface; ten ways for a solve to end, by the test at every iteration or every second or third, by `minIter`, by
+`maxIter` from 0 to 12; a flux written, a frame that comes and goes and a history begun between two steps; 50 steps of boiling nitrogen with the layer
+resolved, by its age, and renewed where it breaks; Tanasawa's kinetics, Lee's model, the temperature alone, THINC and the three cavitation models; the refusals.
+`a_step_as_one_graph_replays_bitwise` is the gate of `src/vof.rs` in §81.7's table.
+
+**Not claimed.** `ofgpu-lowmach` has no such graph yet. What it saves on a card that no other
+program uses at any time was not measured. With DIC on a large mesh the kernels fill the step (§20.18) and
+little is left to save; that was not timed.
 
 ## 82. The mesh rebuild on the device — and the half of it that §75.8 named wrongly
 

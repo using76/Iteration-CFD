@@ -681,7 +681,7 @@ impl SolverWorkspace {
         x: &DevBuf<Scalar>,
         n: usize,
     ) -> Result<()> {
-        let mut g = self.take_krylov(gpu)?;
+        let g = self.take_krylov(gpu)?;
         let done = g.accept(gpu, out, x, to_label(c)?, n, sent.last()).and_then(|()| g.pack(gpu, self, c, None));
         self.krylov = Some(g);
         done
@@ -1316,7 +1316,7 @@ pub(crate) fn sum_mag_then_test(
 /// SPEC-LIT 113.2: inside a CUDA-graph capture, a solve that would make a
 /// host round-trip is refused by name before it launches anything.
 pub(crate) fn refuse_round_trip_in_capture(gpu: &Gpu, ctrl: &SolverControls, who: &str) -> Result<()> {
-    if !gpu.is_capturing() {
+    if !gpu.is_capturing() || crate::step_graph::recording(gpu) {
         return Ok(());
     }
     if !ctrl.fixed_iters {
@@ -3173,7 +3173,7 @@ fn correct64(
 /// `ir.scal` with the end of the last inner solve, in one read.
 #[cfg(feature = "single")]
 fn read_scal(gpu: &Gpu, w: &mut SolverWorkspace, ir: &IrWorkspace) -> Result<krylov::Outcome> {
-    let mut g = w.take_krylov(gpu)?;
+    let g = w.take_krylov(gpu)?;
     let out = g.pack(gpu, w, 0, Some(&ir.scal)).and_then(|()| g.read(gpu, 1));
     w.krylov = Some(g);
     Ok(out?.remove(0))
@@ -3770,7 +3770,7 @@ pub fn solve(
         // R-S1 (T20-BUO-01a, SPEC-LIT 113.2): the check below reads two
         // scalars back, the third host round trip of a solve. Inside a
         // capture it is refused here, by name, before anything launches.
-        if gpu.is_capturing() {
+        if gpu.is_capturing() && !crate::step_graph::recording(gpu) {
             return Err(Error::Config(if ctrl.solver == LinearSolverKind::PCG {
                 "solver::solve was called inside a CUDA-graph capture with solver PCG. PCG \
                  checks that the matrix is symmetric before every solve with a device-to-host \

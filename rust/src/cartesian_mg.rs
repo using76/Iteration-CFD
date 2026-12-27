@@ -770,6 +770,8 @@ pub(crate) fn pcg(
     w.cartesian = Some(mg);
     let mut perf = out?;
     if to.tolerance > ctrl.tolerance {
+        // For a solve in the graph of a step, whose end is read with it.
+        crate::step_graph::asked(ctrl.tolerance);
         perf.converged &= perf.final_residual <= ctrl.tolerance.max(ctrl.rel_tol * perf.initial_residual);
     }
     Ok(perf)

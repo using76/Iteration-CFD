@@ -116,6 +116,7 @@ extern "C" __global__ void vofPcKunz
     oflabel n
 )
 {
+    OFGPU_STEP(gx); OFGPU_STEP(gy); OFGPU_STEP(gz);
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
 
@@ -150,6 +151,7 @@ extern "C" __global__ void vofPcMerkle
     oflabel n
 )
 {
+    OFGPU_STEP(gx); OFGPU_STEP(gy); OFGPU_STEP(gz);
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
 
@@ -197,6 +199,7 @@ extern "C" __global__ void vofPcSchnerrSauer
     oflabel n
 )
 {
+    OFGPU_STEP(gx); OFGPU_STEP(gy); OFGPU_STEP(gz);
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
 
@@ -269,6 +272,7 @@ extern "C" __global__ void vofPcSource
     oflabel n
 )
 {
+    OFGPU_STEP(dtau);
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
 

@@ -896,7 +896,7 @@ extern "C" __global__ void solConvergenceTest
 {
     OFGPU_STOP_GATE
     if (OFGPU_TID != 0) return;
-    if (iter < minIter) return;
+    if (OFGPU_ITER(iter) < minIter) return;
 
     const ofscalar r = res[0];
 
@@ -1098,7 +1098,7 @@ extern "C" __global__ void solSumStage2Converged
     {
         const ofscalar r = (ofscalar)(acc + (ofacc)offset);
         res[0] = r;
-        if (iter >= minIter)
+        if (OFGPU_ITER(iter) >= minIter)
         {
             bool done = r <= tolerance*normFactor[0];
             if (relTol > (ofscalar)0) done = done || (r <= relTol*res0[0]);

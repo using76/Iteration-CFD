@@ -649,6 +649,7 @@ extern "C" __global__ void vofIhLimited
     oflabel nIf, oflabel n
 )
 {
+    OFGPU_STEP(dtByRc);
     // corr holds the internal faces, then the boundary's.
     const oflabel j = OFGPU_TID;
     if (j >= n) return;
@@ -712,6 +713,7 @@ extern "C" __global__ void vofIhRows
     oflabel nIf, oflabel n
 )
 {
+    OFGPU_STEP(rcByDt);
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
 
@@ -790,6 +792,7 @@ extern "C" __global__ void vofIhFound
     oflabel n
 )
 {
+    OFGPU_STEP(dtByL);
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
 
@@ -840,6 +843,7 @@ extern "C" __global__ void vofIhSettle
     oflabel n
 )
 {
+    OFGPU_STEP(dt);
     const oflabel c = OFGPU_TID;
     if (c >= n || alpha[c] < (ofscalar)0.5) return;
     ofscalar q = 0;
@@ -964,6 +968,7 @@ extern "C" __global__ void vofIhCourant
     oflabel n
 )
 {
+    OFGPU_STEP(kpcByDt);
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
     const ofscalar a = ihClamp01(alpha[c]);
@@ -986,6 +991,7 @@ extern "C" __global__ void vofIhSource
     oflabel n
 )
 {
+    OFGPU_STEP(rDeltaT);
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
 

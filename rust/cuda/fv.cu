@@ -255,6 +255,7 @@ extern "C" __global__ void fvDdtEuler
     oflabel nCells
 )
 {
+    OFGPU_STEP(rDeltaT);
     const oflabel c = OFGPU_TID;
     if (c >= nCells) return;
 
@@ -279,6 +280,7 @@ extern "C" __global__ void fvDdtEulerRho
     oflabel nCells
 )
 {
+    OFGPU_STEP(rDeltaT);
     const oflabel c = OFGPU_TID;
     if (c >= nCells) return;
 

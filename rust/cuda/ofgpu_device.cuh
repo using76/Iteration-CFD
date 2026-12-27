@@ -76,6 +76,28 @@ OFGPU_DEV ofscalar ofmin_(ofscalar a, ofscalar b) { return a < b ? a : b; }
 #define OFGPU_STOP_SET(flag, iter) (flag)[0] = 1
 #endif
 
+//- The iteration a test counts by: krylov.cu's twin adds what a loop on the
+//  card has passed.
+#ifndef OFGPU_ITER
+#define OFGPU_ITER(iter) (iter)
+#endif
+
+//- A number of the step, SPEC-LIT 81.16. In the twins a graph of a whole step
+//  is recorded from, a negative quiet NaN with an address behind it stands for
+//  the double at that address, which the host writes before each launch; the
+//  arithmetic's own NaN has none behind it and stays what it is.
+#ifdef OFGPU_STEP_GRAPH
+static __device__ __forceinline__ double ofgpuOfStep(double x)
+{
+    const unsigned long long b = (unsigned long long)__double2hiint(x) << 32 | (unsigned)__double2loint(x);
+    const unsigned long long at = b & 0x0007FFFFFFFFFFFFull;
+    return b >> 51 == 0x1FFF && at != 0 ? *(const double*)at : x;
+}
+#define OFGPU_STEP(x) x = ofgpuOfStep(x)
+#else
+#define OFGPU_STEP(x)
+#endif
+
 //- Flat 1-D index for a grid-stride-free launch
 #define OFGPU_TID (blockIdx.x*blockDim.x + threadIdx.x)
 

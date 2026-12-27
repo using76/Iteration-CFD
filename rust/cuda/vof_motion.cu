@@ -91,6 +91,9 @@ extern "C" __global__ void vofFrameForceFlux
     oflabel n
 )
 {
+    OFGPU_STEP(c.x); OFGPU_STEP(c.y); OFGPU_STEP(c.z);
+    OFGPU_STEP(W.x); OFGPU_STEP(W.y); OFGPU_STEP(W.z);
+    OFGPU_STEP(dW.x); OFGPU_STEP(dW.y); OFGPU_STEP(dW.z);
     const oflabel f = OFGPU_TID;
     if (f >= n) return;
 
@@ -126,6 +129,9 @@ extern "C" __global__ void vofFrameForceFluxBoundary
     oflabel nbf
 )
 {
+    OFGPU_STEP(c.x); OFGPU_STEP(c.y); OFGPU_STEP(c.z);
+    OFGPU_STEP(W.x); OFGPU_STEP(W.y); OFGPU_STEP(W.z);
+    OFGPU_STEP(dW.x); OFGPU_STEP(dW.y); OFGPU_STEP(dW.z);
     const oflabel i = OFGPU_TID;
     if (i >= nbf) return;
 

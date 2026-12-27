@@ -88,6 +88,7 @@ use crate::error::{Error, Result};
 use crate::field::{GpuScalarField, GpuSurfaceScalarField, GpuVectorField};
 use crate::ldu::GpuLduMatrix;
 use crate::mesh::GpuMesh;
+use crate::step_graph;
 use crate::{Label, Scalar, Tensor, Vec3};
 
 // ==========================================================================
@@ -826,6 +827,7 @@ pub fn fvm_ddt_euler(
         return Ok(());
     }
     let nl = n as Label;
+    let r_delta_t = step_graph::number(step_graph::Slot::PerDt, 0, r_delta_t);
 
     match (rho, rho0) {
         (None, None) => {

@@ -20,12 +20,21 @@
 \*---------------------------------------------------------------------------*/
 #define OFGPU_STOP_GATE if (kryStop[0] != 0) return;
 #define OFGPU_DONE_GATE if (kryStop[0] != 1) return;
-#define OFGPU_STOP_SET(flag, iter) kryStop[1] = (iter); kryStop[0] = 1
+#define OFGPU_STOP_SET(flag, iter) kryStop[1] = OFGPU_ITER(iter); kryStop[0] = 1
+#ifdef OFGPU_STEP_GRAPH
+#define OFGPU_ITER(iter) ((iter) + kryPassed)
+#endif
 #include "ofgpu_device.cuh"
 
 //- 0 running, 1 the test is met, 2 the matrix is not symmetric and has to be;
 //  and the iteration that met the test.
 __device__ oflabel kryStop[2];
+
+#ifdef OFGPU_STEP_GRAPH
+//- The iterations the loop of a graph has made before those it now makes
+//  (SPEC-LIT 81.16).
+__device__ oflabel kryPassed;
+#endif
 
 #include "solver.cu"
 #include "precon.cu"
@@ -37,7 +46,22 @@ extern "C" __global__ void kryStart()
     if (OFGPU_TID != 0) return;
     kryStop[0] = 0;
     kryStop[1] = 0;
+#ifdef OFGPU_STEP_GRAPH
+    kryPassed = 0;
+#endif
 }
+
+#ifdef OFGPU_STEP_GRAPH
+//- Before a loop with `made` 0 and at the end of its body with `by`: whether
+//  the body's `by` iterations are to be made once more. `room` is what
+//  maxIter leaves the loop.
+extern "C" __global__ void kryAgain(cudaGraphConditionalHandle loop, oflabel made, oflabel by, oflabel room)
+{
+    if (OFGPU_TID != 0) return;
+    kryPassed += made;
+    cudaGraphSetConditional(loop, kryStop[0] == 0 && kryPassed + by <= room ? 1u : 0u);
+}
+#endif
 
 //- `SymmetryDefects::is_symmetric` on the two defects and their scales.
 extern "C" __global__ void kryRefuse(const ofscalar* __restrict__ defects, ofscalar tolerance)

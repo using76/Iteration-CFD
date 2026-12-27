@@ -34,6 +34,7 @@ use crate::fv::{self, FvKernels, GradScheme};
 use crate::ldu::GpuLduMatrix;
 use crate::mesh::GpuMesh;
 use crate::solver::{self, SolverKernels, SolverWorkspace};
+use crate::step_graph::{number, Slot};
 use crate::vof::{Gather, VofProperties, VofThermal};
 use crate::vof_interface_layer::{at_rest, first_layer, unbroken, Energy, FirstSurface, Layer, LayerStep, Renewal, Strain, SurfaceLayer};
 use crate::{DVec3, Label, Scalar, Vec3};
@@ -574,6 +575,11 @@ impl InterfaceHeat {
         Ok(())
     }
 
+    /// J/kg.
+    pub(crate) fn latent(&self) -> Scalar {
+        self.latent
+    }
+
     /// The `T` the phases last gave, for one `initialise` has written over
     /// ([`Self::seed_layer`]); nothing without that.
     pub(crate) fn unseed(&self, gpu: &Gpu, fldk: &FieldKernels, m: &GpuMesh, t: &mut GpuScalarField) -> Result<()> {
@@ -654,7 +660,7 @@ impl InterfaceHeat {
                 .arg(alpha)
                 .arg(&m.v)
                 .arg(&self.rho1)
-                .arg(&kpc_by_dt)
+                .arg(&number(Slot::DilationPerDt, 0, kpc_by_dt))
                 .arg(&nl)
                 .launch(cfg_for(n))?;
         }
@@ -673,7 +679,7 @@ impl InterfaceHeat {
     ) -> Result<()> {
         let n = m.n_cells;
         let nl = n as Label;
-        let (share, r_dt) = (1.0 / to_go as Scalar, 1.0 / dt);
+        let (share, r_dt) = (1.0 / to_go as Scalar, number(Slot::PerDt, 0, 1.0 / dt));
         unsafe {
             gpu.stream()
                 .launch_builder(&self.source_k)
@@ -955,7 +961,7 @@ impl InterfaceHeat {
             }
         }
         if nif + nbf > 0 {
-            let dt_by_rc = dt / rho_cp;
+            let dt_by_rc = number(Slot::DtPerHeat, phase, dt / rho_cp);
             unsafe {
                 gpu.stream()
                     .launch_builder(&self.limited_k)
@@ -1009,6 +1015,7 @@ impl InterfaceHeat {
         let n = m.n_cells;
         let (nl, il, gas) = (n as Label, m.n_internal_faces as Label, phase as Label);
         let other = if phase == 0 { &self.th0[1] } else { &self.th[0] };
+        let rc_by_dt = number(Slot::HeatPerDt, phase, rc_by_dt);
         // Under this share of a full cell a row is only what rounding left.
         let none = 50.0 * Scalar::EPSILON;
         let (f, b) = (&self.faces, &self.b_faces);
@@ -1056,7 +1063,7 @@ impl InterfaceHeat {
     pub(crate) fn find(&mut self, gpu: &Gpu, m: &GpuMesh, alpha: &DevBuf<Scalar>, dt: Scalar) -> Result<()> {
         let n = m.n_cells;
         let nl = n as Label;
-        let by = dt / self.latent;
+        let (by, dt) = (number(Slot::DtPerLatent, 0, dt / self.latent), number(Slot::Dt, 0, dt));
         let (f, b) = (&self.faces, &self.b_faces);
         unsafe {
             gpu.stream()

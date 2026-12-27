@@ -378,6 +378,7 @@ export const BINARIES: BinarySpec[] = [
       { name: '-reportEvery', type: 'int', description: 'Print a step line every N steps.' },
       { name: '-forceSplitDouble', type: 'flag', description: 'Single build only: evaluate the VOF face pressure/gravity force split in double precision, which cuts the ~1e-5 m/s spurious velocity f32 round-off leaves at a water/air density jump. A little slower; off by default; no effect in the f64 build (SPEC-LIT §120.7).' },
       { name: '-tankHistory', type: 'flag', description: 'Write tankHistory.csv (time, effective gravity, liquid volume and centroid, interface area, one row per step). A case with a tank motion writes it without the flag (SPEC-LIT §20.14).' },
+      { name: '-graph', type: 'flag', description: 'Send each step to the card as one CUDA graph: the same numbers to the bit, sooner on a mesh of up to some hundred thousand cells or a card that other programs use. The program refuses it, and says why, in the single build and beside a turbulence closure, GAMG, ddt backward, nOuterCorrectors above 1 or the Marangoni force (SPEC-LIT §81.16).' },
       PERMISSIVE, MONITOR,
     ],
     accepts: ['foamDir', 'jsonc'],

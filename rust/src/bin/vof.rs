@@ -185,6 +185,8 @@ struct Options {
     force_split_double: bool,
     /// `-tankHistory` - the history file without a motion too.
     tank_history: bool,
+    /// `-graph` - each step as one CUDA graph, SPEC-LIT 81.16.
+    graph: bool,
     /// `-monitor FILE` - SPEC-LIT §166.1's three blocks.
     monitor: Option<PathBuf>,
 }
@@ -195,7 +197,7 @@ fn usage() {
          [-maxDeltaT dt]\n       \
          [-writeInterval W] [-noWrite] [-surge] [-a A] [-output LIST]\n       \
          [-restartWrite N] [-restartFrom FILE] [-reportEvery N]\n       \
-         [-forceSplitDouble] [-tankHistory] [-monitor FILE]\n\
+         [-forceSplitDouble] [-tankHistory] [-monitor FILE] [-graph]\n\
          -forceSplitDouble: single build only - evaluate the VOF face pressure/gravity \
          force split in double precision, to cut the ~1e-5 m/s spurious velocity f32 \
          round-off leaves at a water/air density jump; a little slower. Off by default; \
@@ -206,6 +208,9 @@ fn usage() {
          bit for bit, with the models it was written with (SPEC-LIT 20.6); not with ddt backward.\n\
          -monitor: a file with the blocks probes, forces and average of a case's output block, for a case \
          written as dictionaries (SPEC-LIT 166.1).\n\
+         -graph: send each step to the card as one CUDA graph; the same numbers, sooner on a mesh of up to some \
+         hundred thousand cells or a card that other programs use. Refused beside what a graph cannot hold: the \
+         single build, a turbulence closure, GAMG, ddt backward, nOuterCorrectors above 1 (SPEC-LIT 81.16).\n\
          {}",
         ofgpu::io::contract::PERMISSIVE_USAGE
     );
@@ -247,6 +252,7 @@ fn parse(args: &[String]) -> Result<Options> {
         report_every: 20,
         force_split_double: false,
         tank_history: false,
+        graph: false,
         monitor: None,
     };
 
@@ -265,6 +271,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "-noWrite" => o.do_write = false,
             "-surge" => o.surge = true,
             "-forceSplitDouble" => o.force_split_double = true,
+            "-graph" => o.graph = true,
             "-tankHistory" => o.tank_history = true,
             "-monitor" => o.monitor = Some(PathBuf::from(next_arg(args, &mut i)?)),
             "-a" => o.column_width = parse_number("-a", &next_arg(args, &mut i)?)?,
@@ -515,6 +522,9 @@ fn run(o: &Options) -> Result<()> {
     let case = o.case_dir.as_path();
     let source = CaseSource::open(case)?;
     let gpu = Gpu::new(0)?;
+    if o.graph {
+        gpu.use_step_kernels();
+    }
     println!("{}", device_banner(&gpu, "vof")?);
     source.print_banner(case);
     // Every path this run writes is under `out`; only the dictionary route
@@ -1204,6 +1214,17 @@ fn run(o: &Options) -> Result<()> {
         println!("turbulence model: {}", model.name());
         turb = Some((model, vec![("k", raw_k), (diss, raw_diss), ("nut", raw_nut)]));
     }
+    if o.graph {
+        if turb.is_some() {
+            return Err(Error::Config(
+                "-graph: the turbulence closure of simulationType RAS runs between the steps and reads its solves on \
+                 the host, and a step beside it is not recorded yet; leave -graph out (SPEC-LIT 81.16)"
+                    .into(),
+            ));
+        }
+        vof.enable_step_graph(&gpu)?;
+        println!("each step goes to the card as one CUDA graph, from the second on (SPEC-LIT 81.16)");
+    }
     let turb_fk = match &turb {
         Some(_) => Some(FieldKernels::new(&gpu)?),
         None => None,
@@ -1474,6 +1495,9 @@ fn run(o: &Options) -> Result<()> {
         elapsed,
         step as f64 / elapsed.max(1e-12)
     );
+    if let Some((kept, launched)) = vof.step_graphs() {
+        println!("CUDA graphs: {kept} recorded and kept, {launched} launched");
+    }
     println!(
         "phase volume {} -> {} (relative change {})",
         sci(f64::from(v0), 6),

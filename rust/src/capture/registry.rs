@@ -571,25 +571,12 @@ pub const REGISTRY: &[(&str, Stance)] = &[
     ),
     ("src/timescheme.rs", Stance::Via("src/momentum.rs")),
     ("src/turbulence.rs", Stance::Via("src/models/k_epsilon.rs")),
+    // `Gpu::capture` still refuses it: the count of the sub-cycles comes back
+    // to the host (`the_refusal_is_measured_and_not_asserted`). The recorder
+    // of SPEC-LIT 81.16 records a graph for each count.
     (
         "src/vof.rs",
-        Stance::Refused(
-            "`Vof::step` computes the alpha Courant number on the device, \
-             DOWNLOADS it, and derives from it the MULES sub-cycle count it \
-             then loops over on the host. A data-dependent trip count is the \
-             one thing a graph cannot hold: it would record the count the \
-             capture happened to see and replay that count for ever, on every \
-             flux field. Everything else in the step - the momentum \
-             predictor, the pressure correctors - is capturable and is gated \
-             through src/momentum.rs and src/solver.rs. Measured, not \
-             asserted: `the_refusal_is_measured_and_not_asserted`. \
-             A PRESCRIBED nAlphaSubCycles is now read (T20-VOF-01, SPEC-LIT \
-             20.2), but the step still downloads the alpha Courant number to \
-             guard that count against maxAlphaCo and to drive the adaptive \
-             step, so the read-back and this refusal stand. Remaining \
-             alternative: drop the download under a prescribed count with a \
-             fixed step",
-        ),
+        Stance::Gate("a_step_as_one_graph_replays_bitwise"),
     ),
     ("src/vof_interface_heat.rs", Stance::Via("src/vof.rs")),
     ("src/vof_interface_layer.rs", Stance::Via("src/vof.rs")),
@@ -867,7 +854,8 @@ mod tests {
             let body = &rest[..end];
 
             assert!(
-                body.contains("capture_replays_bitwise") || body.contains(".capture("),
+                // The third is the recorder of a whole step, SPEC-LIT 81.16.
+                ["capture_replays_bitwise", ".capture(", ".enable_step_graph("].iter().any(|w| body.contains(w)),
                 "'{p}' is gated by `{name}` in {file}, but that function \
                  neither calls capture_replays_bitwise nor captures a graph \
                  itself. A gate that does not capture is not a gate - \

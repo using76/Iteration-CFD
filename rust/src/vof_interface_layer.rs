@@ -21,13 +21,14 @@
 //!   J. C. Lamont, D. S. Scott, *AIChE J.* 16 (1970) 513 - cited, NOT read
 //! No GPL-licensed source was consulted.
 
-use cudarc::driver::{CudaFunction, PushKernelArg};
+use cudarc::driver::{CudaFunction, DevicePtr, PushKernelArg};
 
 use crate::device::{cfg_for, DevBuf, Gpu, KernelSet};
 use crate::error::{Error, Result};
 use crate::field::{GpuScalarField, GpuSurfaceScalarField, GpuVectorField};
 use crate::mesh::GpuMesh;
 use crate::solver::{self, SolverKernels, SolverWorkspace};
+use crate::step_graph::{number, number64, Slot};
 use crate::tank_motion::FrameState;
 use crate::vof::VofProperties;
 use crate::{DVec3, Label, Scalar, Vec3};
@@ -268,6 +269,11 @@ pub fn unbroken(mode: f64, level: f64, volume: f64, g: f64) -> f64 {
 /// Parts of a step the age is carried in, at most.
 const MOST_ROUNDS: Scalar = 16.0;
 
+/// Those of a step of Courant number `co`.
+pub(crate) fn rounds(co: Scalar) -> Label {
+    co.ceil().clamp(1.0, MOST_ROUNDS) as Label
+}
+
 /// Volume, kinetic energy and power, at a step's start and its end; the work.
 const ENERGY_SUMS: usize = 8;
 
@@ -473,11 +479,13 @@ impl Layer {
             return Ok(());
         }
         let n = m.n_cells;
-        let (nl, dt) = (n as Label, f64::from(dt));
+        let (nl, dt) = (n as Label, number64(Slot::Dt, 0, f64::from(dt)));
         let (cfg, parts) = solver::reduce_geometry(n);
         let np = parts as Label;
         let renew = 0.08 * std::f64::consts::PI / f64::from(self.nu).sqrt();
-        let (f, c, w, e) = (frame.g_eff, frame.centre, frame.omega, frame.omega_dot);
+        let of = |at: Slot, v: DVec3| DVec3::new(number64(at, 0, v.x), number64(at, 1, v.y), number64(at, 2, v.z));
+        let (f, c) = (of(Slot::Gravity, frame.g_eff), of(Slot::Centre, frame.centre));
+        let (w, e) = (of(Slot::Omega, frame.omega), of(Slot::OmegaDot, frame.omega_dot));
         unsafe {
             gpu.stream()
                 .launch_builder(&self.energy_k)
@@ -531,7 +539,24 @@ impl Layer {
 
     /// The alpha solve's Courant number over the whole step.
     pub(crate) fn note_courant(&mut self, co: Scalar) {
-        self.rounds = co.ceil().clamp(1.0, MOST_ROUNDS) as Label;
+        self.rounds = rounds(co);
+    }
+
+    /// Where the age and the budget stand, of the two buffers each has.
+    pub(crate) fn standing(&self, gpu: &Gpu) -> [u64; 2] {
+        [self.age.device_ptr(gpu.stream()).0, self.budget.device_ptr(gpu.stream()).0]
+    }
+
+    /// A step went over the card without this module's host code: the buffers
+    /// it changes about, changed about ([`Self::begin_step`],
+    /// [`Self::advance`]).
+    pub(crate) fn stepped_on_the_card(&mut self, co: Scalar) {
+        self.begin_step();
+        self.note_courant(co);
+        // `rounds` exchanges carrying it, two spreading it and one after.
+        if self.rounds % 2 == 0 {
+            std::mem::swap(&mut self.age, &mut self.tmp);
+        }
     }
 
     /// (20.17f), of the step to come.
@@ -575,6 +600,7 @@ impl Layer {
     ) -> Result<()> {
         let n = m.n_cells;
         let nl = n as Label;
+        let dt = number(Slot::Dt, 0, s.dt);
         for round in 1..=self.rounds {
             std::mem::swap(&mut self.tmp, &mut self.age);
             let from = if round == 1 { &self.age0 } else { &self.tmp };
@@ -596,7 +622,7 @@ impl Layer {
                     .arg(&m.cf_own)
                     .arg(&m.bcf_offset)
                     .arg(&m.bcf_face)
-                    .arg(&s.dt)
+                    .arg(&dt)
                     .arg(&round)
                     .arg(&self.rounds)
                     .arg(&nl)
@@ -642,7 +668,7 @@ impl Layer {
                 .arg(&m.cf_own)
                 .arg(&m.bcf_offset)
                 .arg(&m.bcf_face)
-                .arg(&s.dt)
+                .arg(&dt)
                 .arg(&self.resolved)
                 .arg(&turbulent)
                 .arg(&nl)
@@ -676,7 +702,7 @@ impl Layer {
                 .arg(&mut self.root)
                 .arg(&self.age)
                 .arg(&self.part)
-                .arg(&s.dt)
+                .arg(&dt)
                 .arg(&self.resolved)
                 .arg(&nl)
                 .launch(cfg_for(n))?;

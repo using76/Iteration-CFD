@@ -214,6 +214,7 @@ use crate::contact_angle::{self, ContactAngleDevice, ContactAngleFaces};
 use crate::marangoni::{self, Marangoni, MarangoniModel};
 use crate::momentum::BuoyancyCoeffs;
 use crate::solver::{self, SolverKernels, SolverPerformance, SolverWorkspace};
+use crate::step_graph::{self, number, Slot};
 use crate::vof_fluid::read_properties;
 use crate::vof_interface_gravity::{self, InterfaceGravity};
 use crate::vof_interface_heat::{HeatMeasure, InterfaceHeat, Kinetics, Link};
@@ -222,6 +223,9 @@ use crate::vof_thinc::{ThincControls, ThincGeometry, ThincSurface, ALPHA_DIV_MEN
 use crate::tank_motion::FrameState;
 use crate::timescheme::{self, DdtCoeffs, DdtScheme, TimeKernels};
 use crate::{DVec3, Label, Scalar, Tensor, Vec3};
+
+#[path = "vof_step_graph.rs"]
+mod step;
 
 // ==========================================================================
 //  Physical properties
@@ -1534,6 +1538,8 @@ pub struct Vof<'m> {
     /// SPEC-LIT 20.8: cavitation, when [`Self::enable_phase_change`] turned it on.
     phase_change: Option<VofPhaseChange>,
 
+    /// SPEC-LIT 81.16, when [`Self::enable_step_graph`] turned it on.
+    step_graph: Option<step::VofStepGraph>,
     /// SPEC-LIT 20.13: THINC, when [`Self::enable_thinc`] turned it on.
     thinc: Option<VofThinc>,
 
@@ -1642,6 +1648,16 @@ struct VofTankHistory {
     area_k: CudaFunction,
     x: DevBuf<Scalar>,
     grad: DevBuf<Vec3>,
+}
+
+/// The worse of two solves in each of its numbers.
+fn worse(w: SolverPerformance, p: SolverPerformance) -> SolverPerformance {
+    SolverPerformance {
+        initial_residual: w.initial_residual.max(p.initial_residual),
+        final_residual: w.final_residual.max(p.final_residual),
+        n_iterations: w.n_iterations.max(p.n_iterations),
+        converged: w.converged && p.converged,
+    }
 }
 
 /// The numbers a step leaves for the host, brought in one copy (SPEC-LIT
@@ -2046,6 +2062,7 @@ impl<'m> Vof<'m> {
             stress_live: false,
             energy: None,
             phase_change: None,
+            step_graph: None,
             thinc: None,
             sharp_gravity,
             motion: None,
@@ -3116,7 +3133,7 @@ impl<'m> Vof<'m> {
                 .arg(&m.cf_own)
                 .arg(&m.bcf_offset)
                 .arg(&m.bcf_face)
-                .arg(&dtau)
+                .arg(&number(Slot::Dtau, 0, dtau))
                 .arg(&nl)
                 .launch(cfg_for(n))?;
         }
@@ -3176,6 +3193,9 @@ impl<'m> Vof<'m> {
     fn alpha_sub_cycles(&mut self, gpu: &Gpu, dt: Scalar) -> Result<(Label, Scalar)> {
         if self.m.n_cells == 0 {
             return Ok((1, 0.0));
+        }
+        if let Some(count) = self.count_in_graph(gpu, dt)? {
+            return Ok(count);
         }
         let co_rate = match self.next_rate.take() {
             Some(rate) => {
@@ -3372,7 +3392,7 @@ impl<'m> Vof<'m> {
                 .arg(&m.cf_own)
                 .arg(&lo)
                 .arg(&hi)
-                .arg(&dtau)
+                .arg(&number(Slot::Dtau, 0, dtau))
                 .arg(&nl)
                 .launch(cfg_for(n))?;
         }
@@ -3487,7 +3507,7 @@ impl<'m> Vof<'m> {
         }
 
         // SPEC-LIT 20.15: gravity is its own flux there, added below.
-        let g = if self.sharp_gravity.is_some() { Vec3::ZERO } else { self.gravity() };
+        let g = if self.sharp_gravity.is_some() { Vec3::ZERO } else { step_graph::vector(Slot::Gravity, self.gravity()) };
         let sigma = self.props.sigma;
 
         // SPEC-LIT §87.2, §87.3: sigma(T), its face values, its gradient and
@@ -3580,7 +3600,7 @@ impl<'m> Vof<'m> {
 
     /// (20.15e) from the current `alpha` and its gradient.
     fn update_interface_potential(&mut self, gpu: &Gpu) -> Result<()> {
-        let g = self.gravity();
+        let g = step_graph::vector(Slot::Gravity, self.gravity());
         let Self { m, alpha, grad_alpha, eps_n, sharp_gravity, .. } = self;
         let Some(d) = sharp_gravity.as_mut() else { return Ok(()) };
         let n = m.n_cells;
@@ -3621,7 +3641,7 @@ impl<'m> Vof<'m> {
 
     /// (20.15a) with (20.15f), from the potentials and the mixture's `rho`.
     fn add_interface_gravity_flux(&mut self, gpu: &Gpu) -> Result<()> {
-        let g = self.gravity();
+        let g = step_graph::vector(Slot::Gravity, self.gravity());
         let Self { m, rho, sn_grad_rho, phib, u, sharp_gravity, .. } = self;
         let Some(d) = sharp_gravity.as_ref() else { return Ok(()) };
         let (nif, nbf) = (m.n_internal_faces, m.n_boundary_faces);
@@ -3681,7 +3701,8 @@ impl<'m> Vof<'m> {
         let Some(d) = frame_force.as_mut() else { return Ok(()) };
         let (nif, nbf) = (m.n_internal_faces, m.n_boundary_faces);
         let v = |a: DVec3| Vec3::new(a.x as Scalar, a.y as Scalar, a.z as Scalar);
-        let (c, w, dw) = (v(s.centre), v(s.omega), v(s.omega_dot));
+        let of = |at: Slot, a: DVec3| step_graph::vector(at, v(a));
+        let (c, w, dw) = (of(Slot::Centre, s.centre), of(Slot::Omega, s.omega), of(Slot::OmegaDot, s.omega_dot));
         if nif > 0 {
             let nl = nif as Label;
             unsafe {
@@ -4530,6 +4551,11 @@ impl<'m> Vof<'m> {
             }
         }
 
+        // SPEC-LIT 81.16: the step as a graph, where the caller asked for it.
+        if let Some(perf) = self.step_by_graph(gpu, dt, nut.is_some())? {
+            return Ok(perf);
+        }
+
         // The old levels this step differences against, taken BEFORE anything
         // moves (SPEC-LIT 20.11's rotation under backward), and phi^{n-1} for
         // the outer passes.
@@ -4615,14 +4641,39 @@ impl<'m> Vof<'m> {
         if !(heat || continuity || rate || self.each_step) {
             return Ok(0.0);
         }
-        let v = self.gather.read(gpu)?;
-        self.close_ledger(&v, dt);
-        self.next_rate = rate.then_some(v[Gather::RATE] as Scalar);
-        if self.each_step {
-            let tank = self.tank_of(&v);
-            self.ended = Some(Ended { tank, heat: self.heat_of(&v, tank.liquid_volume) });
+        if self.block_in_graph(gpu)? {
+            return Ok(0.0);
         }
-        Ok(if continuity { v[Gather::CONTINUITY] as Scalar } else { 0.0 })
+        let v = self.gather.read(gpu)?;
+        Ok(self.close_the_end(&v, dt))
+    }
+
+    /// The block of a step on the host: the ledger, the next step's rate and
+    /// the history's row; the continuity error.
+    fn close_the_end(&mut self, v: &[f64; Gather::LEN], dt: Scalar) -> Scalar {
+        self.close_ledger(v, dt);
+        self.next_rate = self.phase_change.is_none().then_some(v[Gather::RATE] as Scalar);
+        if self.each_step {
+            let tank = self.tank_of(v);
+            self.ended = Some(Ended { tank, heat: self.heat_of(v, tank.liquid_volume) });
+        }
+        if self.ctrl.report_continuity { v[Gather::CONTINUITY] as Scalar } else { 0.0 }
+    }
+
+    /// Once a run, that cartesianMG stopped a solve of `p_rgh` short.
+    fn say_if_short(&self, perf: &SolverPerformance) {
+        let c = &self.ctrl.p_solver;
+        if c.precon == crate::io::case::Preconditioner::CartesianMg && !perf.converged && !c.fixed_iters {
+            crate::io::contract::warn_once(
+                "vof/p_rgh/cartesianMG",
+                &format!(
+                    "p_rgh: a solve with preconditioner cartesianMG stopped short of its tolerance after {} \
+                     iterations, at {:.2e} from {:.2e}; preconditioner DIC may get further (SPEC-LIT 20.18). \
+                     Said once a run",
+                    perf.n_iterations, perf.final_residual, perf.initial_residual
+                ),
+            );
+        }
     }
 
     /// One outer pass of [`Self::step_impl`] (SPEC-LIT 20.11, D2 (b)-(f)):
@@ -4682,19 +4733,8 @@ impl<'m> Vof<'m> {
                         Some(b) => b.solve(gpu, &mut p_rgh.f, a_p, m)?,
                         None => solver::solve(gpu, solk, &mut p_rgh.f, a_p, m, ws, &ctrl.p_solver)?,
                     };
-                    let c = &ctrl.p_solver;
-                    if c.precon == crate::io::case::Preconditioner::CartesianMg && !p_perf.converged && !c.fixed_iters {
-                        crate::io::contract::warn_once(
-                            "vof/p_rgh/cartesianMG",
-                            &format!(
-                                "p_rgh: a solve with preconditioner cartesianMG stopped short of its tolerance after {} \
-                                 iterations, at {:.2e} from {:.2e}; preconditioner DIC may get further (SPEC-LIT 20.18). \
-                                 Said once a run",
-                                p_perf.n_iterations, p_perf.final_residual, p_perf.initial_residual
-                            ),
-                        );
-                    }
                 }
+                self.say_if_short(p_perf);
                 if self.pinned {
                     self.fix_pressure_level(gpu)?;
                 }
@@ -5224,7 +5264,7 @@ impl<'m> Vof<'m> {
     /// `rho` as they stand (the start of the step), the cell centres and `g`;
     /// for Lee's model (SPEC-LIT 20.9) from the energy equation's `T^n`.
     fn update_mass_transfer_coefficients(&mut self, gpu: &Gpu) -> Result<()> {
-        let g = self.gravity();
+        let g = step_graph::vector(Slot::Gravity, self.gravity());
         let Self { m, alpha, p_rgh, rho, phase_change, energy, .. } = self;
         let Some(pc) = phase_change.as_mut() else {
             return Err(Error::Config("Vof: phase change is off (SPEC-LIT 20.8)".into()));
@@ -5333,7 +5373,7 @@ impl<'m> Vof<'m> {
                 .arg(mdot)
                 .arg(&*mc)
                 .arg(&*mv)
-                .arg(&dtau)
+                .arg(&number(Slot::Dtau, 0, dtau))
                 .arg(&*inv_rho1)
                 .arg(&weight)
                 .arg(&nl)
@@ -5548,12 +5588,7 @@ impl<'m> Vof<'m> {
             h.rows(gpu, m, k, &alpha.f, mdot, &mut e.a, rc[k] / dt)?;
             let p = solver::solve(gpu, solk, &mut e.t.f, &e.a, m, &mut e.ws, &th.t_solver)?;
             std::mem::swap(&mut h.th[k], &mut e.t.f);
-            worst = Some(worst.map_or(p, |w| SolverPerformance {
-                initial_residual: w.initial_residual.max(p.initial_residual),
-                final_residual: w.final_residual.max(p.final_residual),
-                n_iterations: w.n_iterations.max(p.n_iterations),
-                converged: w.converged && p.converged,
-            }));
+            worst = Some(worst.map_or(p, |w| worse(w, p)));
         }
 
         std::mem::swap(&mut h.th_ref, &mut e.t.ref_value);

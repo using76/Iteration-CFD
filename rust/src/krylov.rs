@@ -18,10 +18,11 @@
 use cudarc::driver::{CudaFunction, DevicePtr, PushKernelArg};
 
 use crate::device::{cfg_for, DevBuf, Gpu, KernelSet};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::ldu::GpuLduMatrix;
 use crate::mesh::GpuMesh;
 use crate::solver::{self, one_thread, SolverControls, SolverKernels, SolverPerformance, SolverWorkspace, SymmetryDefects};
+use crate::step_graph;
 use crate::types::Vec3;
 use crate::{Label, Scalar};
 
@@ -130,6 +131,19 @@ fn next_batch(last: Option<[usize; 2]>, sent: usize) -> usize {
 pub(crate) struct Outcome([f64; VALUES]);
 
 impl Outcome {
+    /// The performance of a solve that ran in the graph of a step, from its
+    /// [`VALUES`] numbers.
+    pub(crate) fn of_step(v: &[f64], s: &step_graph::Solve) -> Result<SolverPerformance> {
+        let max = s.ctrl.max_iter.max(0) as usize;
+        let sent = Sent { key: (0, 0, 0), n: max, max };
+        let of = Self(std::array::from_fn(|i| v[i])).performance(&sent, &s.ctrl, &mut Ahead::default())?;
+        let mut perf = of.expect("every iteration was allowed");
+        if let Some(asked) = s.asked {
+            perf.converged &= perf.final_residual <= asked.max(s.ctrl.rel_tol * perf.initial_residual);
+        }
+        Ok(perf)
+    }
+
     /// `more` of [`Krylov::pack`].
     #[cfg(feature = "single")]
     pub(crate) fn more(&self, i: usize) -> f64 {
@@ -175,6 +189,8 @@ pub(crate) struct Krylov {
     refuse: CudaFunction,
     accept: CudaFunction,
     pack: CudaFunction,
+    /// The loop's own kernel, in the twin a step is recorded from alone.
+    again: Option<CudaFunction>,
     block: DevBuf<f64>,
     nothing: DevBuf<f64>,
 }
@@ -192,6 +208,7 @@ impl Krylov {
             refuse: set.func("kryRefuse")?,
             accept: set.func("kryAccept")?,
             pack: set.func("kryPack")?,
+            again: set.func("kryAgain").ok(),
             block: gpu.zeros(SOLVES * VALUES)?,
             nothing: gpu.zeros(3)?,
         })
@@ -225,14 +242,19 @@ impl Krylov {
 
     /// The solve just launched into place `at` of the block, with three more
     /// numbers of the caller's.
-    pub(crate) fn pack(&mut self, gpu: &Gpu, w: &SolverWorkspace, at: usize, more: Option<&DevBuf<f64>>) -> Result<()> {
+    pub(crate) fn pack(&self, gpu: &Gpu, w: &SolverWorkspace, at: usize, more: Option<&DevBuf<f64>>) -> Result<()> {
+        let out = self.block.device_ptr(gpu.stream()).0 + 8 * (at * VALUES) as u64;
+        self.pack_to(gpu, w, out, more)
+    }
+
+    /// [`Self::pack`] into the `VALUES` places from the address `out` on.
+    fn pack_to(&self, gpu: &Gpu, w: &SolverWorkspace, out: u64, more: Option<&DevBuf<f64>>) -> Result<()> {
         let more = more.unwrap_or(&self.nothing);
-        let mut out = self.block.slice_mut(at * VALUES..(at + 1) * VALUES);
         // SAFETY: scalars of the workspace, four of `defects`, three of `more`.
         unsafe {
             gpu.stream()
                 .launch_builder(&self.pack)
-                .arg(&mut out)
+                .arg(&out)
                 .arg(&w.initial_res)
                 .arg(&w.final_res)
                 .arg(&w.norm_factor)
@@ -308,6 +330,10 @@ fn checked(
     // A system that meets the test from the start is not iterated.
     solver::convergence_test(gpu, &g.k, &mut w.flag, &w.initial_res, &w.initial_res, &w.norm_factor, ctrl, 0)?;
 
+    if step_graph::recording(gpu) {
+        return recorded(gpu, k, psi, b, a, m, w, ctrl, method, g);
+    }
+
     let key = key_of(gpu, psi, &mut w.ahead);
     let last = w.ahead.last(key);
     let unread = std::mem::take(&mut w.ahead.unread) && last.is_some();
@@ -334,4 +360,65 @@ fn checked(
         }
         batch = next_batch(last, to);
     }
+}
+
+/// [`checked`] in the graph of a step (SPEC-LIT 81.16): the first iteration,
+/// a loop on the card that ends by the solve's test or by `maxIter`, and the
+/// iterations `maxIter` leaves behind the last whole turn of it. The numbers
+/// go to the step's results, and what is returned says nothing.
+#[allow(clippy::too_many_arguments)]
+fn recorded(
+    gpu: &Gpu,
+    k: &SolverKernels,
+    psi: &mut DevBuf<Scalar>,
+    b: &DevBuf<Scalar>,
+    a: &GpuLduMatrix,
+    m: &GpuMesh,
+    w: &mut SolverWorkspace,
+    ctrl: &SolverControls,
+    method: &mut dyn Iteration,
+    g: &mut Krylov,
+) -> Result<SolverPerformance> {
+    let again = g.again.clone().ok_or_else(|| {
+        Error::Config("a step is recorded from the step kernels; call Gpu::use_step_kernels first (SPEC-LIT 81.16)".into())
+    })?;
+    w.ahead.nth = 0;
+    w.ahead.key = None;
+    w.ahead.unread = false;
+    let max = ctrl.max_iter.max(0) as usize;
+    // An even number: a method may swap two vectors every iteration.
+    let every = ctrl.check_interval.max(1) as usize;
+    let by = if every % 2 == 0 { every } else { 2 * every };
+    let kn: Kernels = (&g.k, Some(&g.sweeps));
+    if max > 0 {
+        method.advance(gpu, kn, psi, w, 0)?;
+    }
+    let room = max.saturating_sub(1);
+    let mut left = room;
+    if room >= by {
+        left = room % by;
+        let (byl, rooml) = (solver::to_label(by)?, solver::to_label(room)?);
+        let ask = |handle: u64, made: Label| -> Result<()> {
+            // SAFETY: three numbers and the handle of the loop it stands in.
+            unsafe {
+                gpu.stream().launch_builder(&again).arg(&handle).arg(&made).arg(&byl).arg(&rooml).launch(one_thread())?;
+            }
+            Ok(())
+        };
+        step_graph::repeat(gpu, |h| ask(h, 0), |h| {
+            for it in 1..=by {
+                method.advance(gpu, kn, psi, w, it)?;
+            }
+            ask(h, byl)
+        })?;
+    }
+    for it in 1..=left {
+        method.advance(gpu, kn, psi, w, it)?;
+    }
+    method.close(gpu, k, psi, w, max > 0)?;
+    if ctrl.report_residuals {
+        solver::true_residual(gpu, k, psi, b, a, m, w)?;
+    }
+    g.pack_to(gpu, w, step_graph::solved(ctrl)?, None)?;
+    Ok(SolverPerformance { converged: true, ..Default::default() })
 }

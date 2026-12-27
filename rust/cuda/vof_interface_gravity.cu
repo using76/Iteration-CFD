@@ -223,6 +223,7 @@ extern "C" __global__ void vofInterfacePotential
     oflabel nCells
 )
 {
+    OFGPU_STEP(gx); OFGPU_STEP(gy); OFGPU_STEP(gz);
     const oflabel c = OFGPU_TID;
     if (c >= nCells) return;
 
@@ -302,6 +303,7 @@ extern "C" __global__ void vofSharpGravityFlux
     oflabel n
 )
 {
+    OFGPU_STEP(gx); OFGPU_STEP(gy); OFGPU_STEP(gz);
     const oflabel f = OFGPU_TID;
     if (f >= n) return;
 
@@ -339,6 +341,7 @@ extern "C" __global__ void vofSharpGravityFluxBoundary
     oflabel nbf
 )
 {
+    OFGPU_STEP(gx); OFGPU_STEP(gy); OFGPU_STEP(gz);
     const oflabel i = OFGPU_TID;
     if (i >= nbf) return;
     if (igFluxIsPrescribed(bKind[i], fr[i], uKind[i])) return;

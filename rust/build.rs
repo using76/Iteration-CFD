@@ -85,6 +85,22 @@ const FMAD_OFF_UNITS: &[&str] = &["meshgeom.cu", "ale.cu", "amg.cu", "function1.
 /// unit is already that build, and `<STEM>_F32` names `<STEM>`.
 const F32_TWIN_UNITS: &[&str] = &["amg.cu"];
 
+/// Translation units the f64 build ALSO compiles with `-DOFGPU_STEP_GRAPH`,
+/// into `<STEM>_STEP`, with the unit's own flags: the kernels of a step of
+/// `ofgpu-vof` that take a number of the step (SPEC-LIT §81.16), which there
+/// may be the address of the number, and the Krylov kernels with the loop of
+/// a conditional node. The ordinary cubins hold neither.
+const STEP_TWIN_UNITS: &[&str] = &[
+    "fv.cu",
+    "krylov.cu",
+    "vof.cu",
+    "vof_interface_gravity.cu",
+    "vof_interface_heat.cu",
+    "vof_interface_layer.cu",
+    "vof_motion.cu",
+    "vof_phase_change.cu",
+];
+
 fn cuda_root() -> PathBuf {
     // CUDA_PATH is set by the Windows installer; CUDA_HOME and /usr/local/cuda
     // cover the Linux conventions.
@@ -366,49 +382,52 @@ fn main() {
             ));
         }
 
-        // The float twin. See F32_TWIN_UNITS: the same unit, the same
-        // flags, with -DOFGPU_SINGLE, emitted as `<STEM>_F32`. Under the
-        // single feature the unit itself is already that build, so the
-        // constant names it instead of compiling it twice.
-        if F32_TWIN_UNITS.contains(unit) {
-            if single {
-                generated.push_str(&format!("pub const {const_name}_F32: &[u8] = {const_name};\n"));
-            } else {
-                let twin = out_dir.join(format!("{stem}_f32.cubin"));
-                let mut cmd = Command::new(&nvcc);
-                cmd.arg("--cubin")
-                    .arg(format!("--gpu-architecture=sm_{arch}"))
-                    .arg("-std=c++17")
-                    .arg("-lineinfo")
-                    .args(if FMAD_OFF_UNITS.contains(unit) {
-                        &["-fmad=false"][..]
-                    } else {
-                        &[][..]
-                    })
-                    .arg("-Xcompiler=/wd4819")
-                    .arg("-I")
-                    .arg(&cuda_dir)
-                    .arg("-o")
-                    .arg(&twin)
-                    .arg(&src)
-                    .arg("-DOFGPU_SINGLE");
-                for (k, v) in &host_env {
-                    cmd.env(k, v);
-                }
-                let out = cmd
-                    .output()
-                    .unwrap_or_else(|e| panic!("failed to run {}: {e}", nvcc.display()));
-                if !out.status.success() {
-                    panic!(
-                        "nvcc failed on the float twin of {unit}\n--- stderr ---\n{}",
-                        String::from_utf8_lossy(&out.stderr),
-                    );
-                }
-                generated.push_str(&format!(
-                    "pub const {const_name}_F32: &[u8] = include_bytes!(r\"{}\");\n",
-                    twin.display()
-                ));
+        // The float twin and the twin of the step's graph. See F32_TWIN_UNITS
+        // and STEP_TWIN_UNITS: the same unit, the same flags and one define,
+        // emitted as `<STEM>_F32` and `<STEM>_STEP`. Under the single feature
+        // the unit itself is already the float build and there is no graph of
+        // a step, so the constant names it instead of compiling it twice.
+        for (units, tag, define) in [
+            (F32_TWIN_UNITS, "F32", "-DOFGPU_SINGLE"),
+            (STEP_TWIN_UNITS, "STEP", "-DOFGPU_STEP_GRAPH"),
+        ] {
+            if !units.contains(unit) {
+                continue;
             }
+            if single {
+                generated.push_str(&format!("pub const {const_name}_{tag}: &[u8] = {const_name};\n"));
+                continue;
+            }
+            let twin = out_dir.join(format!("{stem}_{}.cubin", tag.to_lowercase()));
+            let mut cmd = Command::new(&nvcc);
+            cmd.arg("--cubin")
+                .arg(format!("--gpu-architecture=sm_{arch}"))
+                .arg("-std=c++17")
+                .arg("-lineinfo")
+                .args(if FMAD_OFF_UNITS.contains(unit) { &["-fmad=false"][..] } else { &[][..] })
+                .arg("-Xcompiler=/wd4819")
+                .arg("-I")
+                .arg(&cuda_dir)
+                .arg("-o")
+                .arg(&twin)
+                .arg(&src)
+                .arg(define);
+            for (k, v) in &host_env {
+                cmd.env(k, v);
+            }
+            let out = cmd
+                .output()
+                .unwrap_or_else(|e| panic!("failed to run {}: {e}", nvcc.display()));
+            if !out.status.success() {
+                panic!(
+                    "nvcc failed on the {tag} twin of {unit}\n--- stderr ---\n{}",
+                    String::from_utf8_lossy(&out.stderr),
+                );
+            }
+            generated.push_str(&format!(
+                "pub const {const_name}_{tag}: &[u8] = include_bytes!(r\"{}\");\n",
+                twin.display()
+            ));
         }
     }
 

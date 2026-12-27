@@ -73,6 +73,7 @@ pub struct Setup {
     pub saturated_backflow: bool,
     pub gravity: InterfaceGravity,
     pub p_tolerance: f64,
+    pub p_precon: Preconditioner,
     /// The momentum's convection.
     pub div_u: fv::DivScheme,
 }
@@ -112,7 +113,7 @@ impl Setup {
             // Not DIC: a line of cells is as many levels, one launch each.
             p_solver: SolverControls {
                 check_interval: 1,
-                ..Self::solver(LinearSolverKind::PCG, Preconditioner::Gamg, self.p_tolerance)
+                ..Self::solver(LinearSolverKind::PCG, self.p_precon, self.p_tolerance)
             },
             sn_grad: fv::SnGradScheme::Uncorrected,
             interface_gravity: self.gravity,
@@ -241,6 +242,7 @@ pub fn stefan_setup(n: usize) -> Setup {
         saturated_backflow: true,
         gravity: InterfaceGravity::Mixture,
         p_tolerance: if SINGLE { 1e-6 } else { 1e-13 },
+        p_precon: Preconditioner::Gamg,
         div_u: fv::DivScheme::Upwind,
     }
 }
