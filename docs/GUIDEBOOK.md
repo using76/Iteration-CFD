@@ -896,7 +896,7 @@ error: solution diverged (NaN/Inf)
 
 처음 온도를 여러 영역(`initial.regions`)으로 적은 케이스는 탱크 설정에서 채운 양과 처음 온도를 바꿀 수 없습니다. 화면은 파일에 적힌 그대로 두니 파일에서 고치십시오.
 
-액화가스는 물성을 적는 대신 이름과 압력으로 정할 수 있습니다: `"vof": { "fluid": "nitrogen", "pressure": 101325, "phaseChange": { "model": "InterfaceHeat" } }`. 이름은 `nitrogen`, `parahydrogen`, `normalHydrogen`, `carbonDioxide`, `methane`, `oxygen`이고 압력은 절대 압력(Pa)입니다. 케이스에 직접 적은 값이 먼저이며, 시작할 때 값마다 표에서 왔는지 케이스에서 왔는지 출력합니다. 삼중점부터 임계 온도의 0.9배까지만 됩니다. `ofgpu-ultrafast`와 `ofgpu-vof`가 모두 이 이름을 읽습니다. `ofgpu-vof`가 ``unknown field `fluid` ``라고 거부하면 이름을 모르는 옛 판이니 새로 빌드하십시오. 스튜디오는 실행하기 전에 이를 확인하고, 옛 판이면 새로 빌드하거나 "숫자로 바꿔 쓰기"를 누르라고 알려 줍니다. 예제는 `ultrafast-mode/cases/nitrogenTank.jsonc`, 출처와 오차는 `ultrafast-mode/THEORY.md` 13장에 있습니다.
+액화가스는 물성을 적는 대신 이름과 압력으로 정할 수 있습니다: `"vof": { "fluid": "nitrogen", "pressure": 101325, "phaseChange": { "model": "InterfaceHeat" } }`. 이름은 `nitrogen`, `parahydrogen`, `normalHydrogen`, `carbonDioxide`, `methane`, `oxygen`이고 압력은 절대 압력(Pa)입니다. 케이스에 직접 적은 값이 먼저이며, 시작할 때 값마다 표에서 왔는지 케이스에서 왔는지 출력합니다. 삼중점부터 임계 온도의 0.9배까지만 됩니다. `ofgpu-ultrafast`와 `ofgpu-vof`가 모두 이 이름을 읽습니다. `ofgpu-vof`가 ``unknown field `fluid` ``라고 거부하면 이름을 모르는 옛 판이니 새로 빌드하십시오. 스튜디오는 실행하기 전에 이를 확인하고, 옛 판이면 새로 빌드하거나 "숫자로 바꿔 쓰기"를 누르라고 알려 줍니다. 케이스 폴더의 `constant/transportProperties`에 적은 이름과 압력도 똑같이 확인합니다. 폴더에서는 "숫자로 바꿔 쓰기" 대신 그 파일에 값을 직접 적으십시오. 예제는 `ultrafast-mode/cases/nitrogenTank.jsonc`, 출처와 오차는 `ultrafast-mode/THEORY.md` 13장에 있습니다.
 
 값만 보려면 `ofgpu-ultrafast fluid nitrogen 101325`를 실행하십시오. 스튜디오의 탱크 화면에서는 유체와 절대 압력(bar)을 고르면 끓는점, 증발열, 밀도가 바로 나오고, 케이스에는 숫자로 적혀 두 프로그램이 모두 읽습니다. 두 프로그램으로 견줄 탱크는 액체 높이를 셀의 면에 맞추십시오. 화면이 가까운 높이를 알려 줍니다.
 
