@@ -50,6 +50,11 @@ export interface MirrorWriter {
   getRow(objectType: string, primaryKey: string): Promise<MirrorRow | null>
   putRow(row: MirrorRow): Promise<void>
   putLink(link: MirrorLink): Promise<void>
+  /** The primary keys of every row of a type. */
+  listKeys(objectType: string): Promise<string[]>
+  /** What a fold remembers between imports, beside the rows; written in the same transaction as they. */
+  getMark(name: string): Promise<string | null>
+  putMark(name: string, value: string): Promise<void>
   /**
    * The writer's own stored form of `properties`: what it would hand back from getRow after a
    * putRow. upsert hashes THIS on both sides, never the raw fold output (C6). Must be idempotent:
@@ -112,6 +117,8 @@ export interface FoldContext {
   /** Primary keys already written, per object type api name. Links resolve against this and nothing else. */
   seen: Map<string, Set<string>>
   extraMeshRoots: string[]
+  /** The time one git command may take, in ms; the fold's own limit when absent. */
+  gitLimitMs?: number
   /**
    * `.meshSummary.json` is the only shape naming a run beside a mesh, and the mesh fold runs before
    * the run fold, so the mesh fold appends the pair here and the RUN fold writes the usesMesh link

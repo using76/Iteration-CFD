@@ -1,6 +1,7 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
 // What the server answers about a tank (GUI-02): its form, and the results of its runs on disk.
+import type { RunPrecision } from './protocol'
 import type { Vec3 } from './viewerCommands'
 import type { TankForm, TankHistory, TankNote } from './tank'
 import type { TankOwn } from './tankOwn'
@@ -40,7 +41,9 @@ export interface TankCaseReply {
   /** Programs built on this machine. */
   fast: boolean
   accurate: boolean
-  /** The ofgpu-vof here reads a fluid's name (SPEC-LIT 20.20); false only of an older one that says it does not. */
+  /** The build of ofgpu-vof that `accurate` and `accurateNames` speak of; a run that is to be that one says so. */
+  accuratePrecision: RunPrecision
+  /** That ofgpu-vof reads a fluid's name (SPEC-LIT 20.20); false only of an older one that says it does not. */
   accurateNames: boolean
 }
 

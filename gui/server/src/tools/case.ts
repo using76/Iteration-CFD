@@ -4,7 +4,7 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import { applyEdits, findNodeAtLocation, modify, parseTree, type JSONPath, type Node } from 'jsonc-parser'
-import { caseSides, driversFor, getModel, isJsonCase, isTankNamed, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, readTankForm, tankBoilingFaults, tankBoilingKeys, tankGasFaults, tankLoadFaults, tankLoadKeys, tankSeaFaults, tankSeaKeys, tankPointNear, cartesianMgFaults, tankMayShut, tankMixingFaults, tankMixingKeys, tankShutPlates, tankStart, BULK_SUPERHEAT, tankWallFaults, tankWallKeys, withoutBoiling, withoutLoads, withoutMixing, withPlainWalls, withTankNumbers, vofChecks, type CaseFormat, type Problem, type TankSaturated } from '@cfd/shared'
+import { caseSides, driversFor, getModel, isJsonCase, isTankNamed, MESH_PRESETS, MODELS, PICK_LISTS, statedBlocks, statesCompressible, readTankForm, tankBoilingFaults, tankBoilingKeys, tankGasFaults, tankLoadFaults, tankLoadKeys, tankSeaFaults, tankSeaKeys, tankPointNear, cartesianMgFaults, tankMayShut, tankMixingFaults, tankMixingKeys, tankShutPlates, tankStart, BULK_SUPERHEAT, tankWallFaults, tankWallKeys, withoutBoiling, withoutLoads, withoutMixing, withPlainWalls, withTankNumbers, vofChecks, vofSetupFaults, type CaseFormat, type Problem, type TankSaturated } from '@cfd/shared'
 import { z } from 'zod'
 import { replaceFile } from '../replaceFile.js'
 import { caseInfoFromText, type CaseJsoncInfo } from '../formats/casejsonc.js'
@@ -16,6 +16,7 @@ import { resolveTool } from './paths.js'
 import { compressibleTemperatureChecks, polymeshFileChecks, polymeshPathOf, readCaseBoundary } from './polymeshCase.js'
 import { folderPressure, jsoncMgFaults, jsoncPressureWarning, withFastPressure } from './pressure.js'
 import { sweepOffer, sweepOfferFolder } from './radiationSweep.js'
+import { folderFluid, folderFluidFaults } from './folderFluid.js'
 import { caseFluid, tankFluidAt, tankFluidProgram, tankFluidRanges } from './tankFluid.js'
 import { chosenShip, seaRefusal } from './tankSea.js'
 import { refuseCaseEdit } from './writeGuards.js'
@@ -597,11 +598,17 @@ export async function validateCaseText(text: string, relPath: string, workspaceR
   const layer = layerChecks(info.json)
   sem.errors.push(...layer.errors)
   sem.warnings.push(...layer.warnings)
+  // What ofgpu-vof alone refuses is an error where ofgpu-ultrafast does not run the case either.
+  const setup = fastOnly.length || fluid?.fault || parseErrors.length || !isObject(info.json) || !isObject(info.json.vof) ? { alone: [], both: [] } : vofSetupFaults(info.json)
+  sem.errors.push(...setup.both)
+  const left = setup.both.length ? [] : jsoncDrivers(info).filter((d) => ![...layer.not, ...phasesAs.not].includes(d))
+  if (left.includes('ofgpu-ultrafast')) sem.warnings.push(...setup.alone.map((e) => ({ ...e, message: `${e.message}. ofgpu-vof refuses the case; ofgpu-ultrafast takes it` })))
+  else sem.errors.push(...setup.alone)
   if (fastOnly.length) for (const w of layer.warnings.filter((w) => w.message === NO_STRAIN)) sem.errors.push({ pointer: w.pointer, message: `${w.message}, and ${fastOnly[0].slice(1).replaceAll('/', '.')} is read by ofgpu-ultrafast alone: no program runs the two together` })
   if (fluid?.unasked) sem.warnings.push({ pointer: '/vof/fluid', message: 'not checked at this pressure: the table is in ofgpu-ultrafast, which is not built on this machine or is older than its command "fluid"' })
   if (!parseErrors.length) sem.errors.push(...(await polymeshFileChecks(info.json, relPath, workspaceRoot)), ...(await compressibleTemperatureChecks(info.json, relPath, workspaceRoot)))
   // SPEC-LIT §166: probes, forces and averages, refused as the programs do; and ofgpu-ultrafast takes no `output` at all.
-  const runs = jsoncDrivers(info).filter((d) => (fastOnly.length === 0 || d !== 'ofgpu-vof') && ![...layer.not, ...phasesAs.not].includes(d))
+  const runs = jsoncDrivers(info).filter((d) => ((fastOnly.length === 0 && setup.alone.length === 0) || d !== 'ofgpu-vof') && ![...layer.not, ...phasesAs.not].includes(d))
   const monitor = parseErrors.length || file !== 'case-1.json' ? { errors: [], warnings: [], not: [] } : await monitorChecks(info.json, relPath, workspaceRoot, runs)
   sem.errors.push(...monitor.errors)
   sem.warnings.push(...monitor.warnings)
@@ -632,7 +639,7 @@ export async function judgeCase(rel: string, root: string): Promise<{ ok: boolea
     return { ok: r.ok, drivers: r.suggestedDrivers, model: r.model }
   }
   const { suggestedDrivers, summary } = await readFoamDir(abs, rel)
-  const { errors } = await folderPressure(abs, suggestedDrivers, summary.model)
+  const errors = [...(await folderPressure(abs, suggestedDrivers, summary.model)).errors, ...(suggestedDrivers.includes('ofgpu-vof') ? (await folderFluidFaults(abs, tankFluidProgram())).errors : [])]
   return { ok: !errors.length && summary.patches.length > 0 && summary.initialFields.length > 0, drivers: suggestedDrivers, model: summary.model }
 }
 
@@ -724,8 +731,9 @@ async function readFoamDir(abs: string, rel: string) {
   const gas = constantFiles.includes('thermophysicalProperties') ? undefined : false
   // What ofgpu-vof starts from: the liquid's fraction in 0/, or the two names in the properties file
   // (`phase_names`, rust/src/vof.rs). The other programs would run such a case as one fluid.
+  // A fluid that is named there brings the names of its phases with it.
   const properties = (await readIfExists(path.join(abs, 'constant', 'transportProperties'))) ?? (await readIfExists(path.join(abs, 'constant', 'physicalProperties')))
-  const twoPhase = zeroFields.some((f) => f.startsWith('alpha.')) || /^\s*phases\s*\(/m.test(properties ?? '')
+  const twoPhase = (await folderFluid(abs))?.name != null || zeroFields.some((f) => f.startsWith('alpha.')) || /^\s*phases\s*\(/m.test(properties ?? '')
   return { format: 'foamDir' as const, text, summary, outputDir: rel, suggestedDrivers: driversFor(summary.model && getModel(summary.model) ? summary.model : null, 'foamDir', gas, twoPhase ? ['vof'] : []) }
 }
 
@@ -783,8 +791,9 @@ export const caseValidate: ToolDef<typeof ValidateSchema> = {
       if (!foam.summary.patches.length) errors.push({ pointer: '/constant/polyMesh/boundary', message: 'no polyMesh boundary file: generate the mesh first (mesh_generate)' })
       if (!foam.summary.initialFields.length) errors.push({ pointer: '/0', message: 'no 0/ directory with initial fields' })
       const pressure = await folderPressure(r.path.abs, foam.suggestedDrivers, foam.summary.model)
-      errors.push(...pressure.errors)
-      return okResult({ ok: errors.length === 0, format: 'foamDir', errors, warnings: [...(await sweepOfferFolder(r.path.abs)), ...pressure.warnings], suggestedDrivers: foam.suggestedDrivers, problems: [], model: foam.summary.model })
+      const fluid = foam.suggestedDrivers.includes('ofgpu-vof') ? await folderFluidFaults(r.path.abs, tankFluidProgram()) : { errors: [], warnings: [] }
+      errors.push(...pressure.errors, ...fluid.errors)
+      return okResult({ ok: errors.length === 0, format: 'foamDir', errors, warnings: [...(await sweepOfferFolder(r.path.abs)), ...pressure.warnings, ...fluid.warnings], suggestedDrivers: foam.suggestedDrivers, problems: [], model: foam.summary.model })
     }
     if (!isJsonCase(r.path.rel)) return fail('NOT_A_CASE', `${r.path.rel} is not a .jsonc case`)
     const text = await fsp.readFile(r.path.abs, 'utf8')

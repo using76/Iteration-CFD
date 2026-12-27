@@ -47,6 +47,21 @@ function tokens(text: string): Tok[] {
   return out
 }
 
+/** The entries `name value;` at the top of a dictionary, the last of a name; `unread`: some come from a macro or another file. */
+export function topEntries(text: string): { entries: Map<string, string>; unread: boolean } {
+  const toks = tokens(text)
+  const entries = new Map<string, string>()
+  let [deep, start] = [0, 0]
+  toks.forEach((t, i) => {
+    if (t.t === '{') deep++
+    else if (t.t === '}') deep--
+    if (deep || !/^[;}]$/.test(t.t)) return
+    if (t.t === ';' && i > start) entries.set(toks[start].t.replace(/^"|"$/g, ''), toks.slice(start + 1, i).map((v) => v.t).join(' '))
+    start = i + 1
+  })
+  return { entries, unread: toks.some((t) => /^[#$]/.test(t.t)) }
+}
+
 export function dictEntries(text: string): Placed {
   const toks = tokens(text)
   const out: Placed = { entries: [], unread: false, json: false }

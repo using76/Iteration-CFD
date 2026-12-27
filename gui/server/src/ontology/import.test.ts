@@ -1,7 +1,7 @@
-// gui/server/src/ontology/import.test.ts — the twenty-one tests of the importer. Fixtures are
+// gui/server/src/ontology/import.test.ts — the tests of the importer. Fixtures are
 // files in a mkdtemp tree, following the house vitest idiom (regions.test.ts). The two tests
-// that touch the real tree (R4, R17) pass the real repository root; they spawn git only through
-// the fold's own readGitLog/readGitBranch.
+// that touch the real tree (R4, R17) pass the real repository root.
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -261,11 +261,11 @@ describe('the importer', () => {
     }
   })
 
-  test('parseGitLog reads a three-commit log whose subject contains a pipe and counts files from shortstat', () => {
+  test('parseGitLog reads a three-commit log whose subject contains a pipe and counts the names of its files', () => {
     const RS = String.fromCharCode(30)
     const US = String.fromCharCode(31)
-    const log = RS + 'e4fac2d111111111111111111111111111111111' + US + 'e4fac2d' + US + 'using76' + US + '2026-09-15T00:01:02+09:00' + US + '2026-09-15T00:01:02+09:00' + US + 'The ontology mirror is one SQLite file the registry generates' + US + '\n 3 files changed, 120 insertions(+), 4 deletions(-)'
-      + RS + '74ba832222222222222222222222222222222222' + US + '74ba832' + US + 'using76' + US + '2026-09-14T10:00:00+09:00' + US + '2026-09-14T10:00:00+09:00' + US + 'A mesh cannot leave the automesher until it has passed a gate | and the gate names the cell' + US + '\n 1 file changed, 2 insertions(+)'
+    const log = RS + 'e4fac2d111111111111111111111111111111111' + US + 'e4fac2d' + US + 'using76' + US + '2026-09-15T00:01:02+09:00' + US + '2026-09-15T00:01:02+09:00' + US + 'The ontology mirror is one SQLite file the registry generates' + US + '\n\na.ts\nb/c.ts\n"\\352.md"\n'
+      + RS + '74ba832222222222222222222222222222222222' + US + '74ba832' + US + 'using76' + US + '2026-09-14T10:00:00+09:00' + US + '2026-09-14T10:00:00+09:00' + US + 'A mesh cannot leave the automesher until it has passed a gate | and the gate names the cell' + US + '\n\nd.ts\n'
       + RS + 'bde6245333333333333333333333333333333333' + US + 'bde6245' + US + 'using76' + US + '2026-09-13T09:00:00+09:00' + US + '2026-09-13T09:00:00+09:00' + US + 'A pool point can be raised' + US
     const rows = parseGitLog(log)
     expect(rows).toHaveLength(3)
@@ -297,24 +297,56 @@ describe('the importer', () => {
     }
   })
 
-  test('the real tree folds to at least 221 runs, 80 sessions, 422 distinct tool calls, 14 cases and 255 commits, with no mesh summary inside the workspace', async () => {
+  test('a tree of 221 runs, 80 sessions, 422 distinct tool calls, 14 cases and 255 commits folds to just that, with no mesh summary inside the workspace', async () => {
+    const tree = await fs.mkdtemp(path.join(os.tmpdir(), 'cfd-whole-'))
+    try {
+      const put = async (rel: string, value: unknown): Promise<void> => {
+        await fs.mkdir(path.dirname(path.join(tree, rel)), { recursive: true })
+        await fs.writeFile(path.join(tree, rel), JSON.stringify(value), 'utf8')
+      }
+      for (let i = 0; i < 14; i++) await put(`cases/c${i}.jsonc`, { name: 'c' + i, mesh: { kind: 'block', bounds: { min: [0, 0, 0], max: [1, 1, 1] }, cells: [4, 4, 4] }, patches: [], initial: {}, run: { endTime: 2, deltaT: 0.5 } })
+      for (let i = 0; i < 221; i++) await put(`gui/runs/r_${i}/run.json`, runJson('r_' + i, { casePath: `cases/c${i % 14}.jsonc` }))
+      // 524 tool-call rows, of which 102 repeat the id of a call in another session, as in the tree this was first held against.
+      const calls = Array.from({ length: 524 }, (_, i) => ({ toolUseId: 'tu_' + (i % 422), name: 'file_read', input: { i }, policy: 'auto', status: 'ok', summary: 'read', resultPreview: null, error: null, runId: null, startedAt: 1700000000000, endedAt: 1700000001000 }))
+      for (let i = 0; i < 80; i++) await put(`gui/sessions/s_${i}.json`, { id: 's_' + i, title: 't', createdAt: '2023-11-14T22:00:00.000Z', updatedAt: '2023-11-14T23:00:00.000Z', model: 'mock', settings, messages: [], ui: [], toolCalls: calls.slice(i * 7, i === 79 ? undefined : (i + 1) * 7), runs: [], allowedTools: [] })
+      const commits = Array.from({ length: 255 }, (_, i) => `commit refs/heads/main\ncommitter Test <test@example.invalid> ${1700000000 + i} +0000\ndata 2\nc\nM 100644 inline f${i % 9}\ndata ${String(i).length}\n${i}\n`).join('')
+      execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: tree })
+      execFileSync('git', ['fast-import', '--quiet'], { cwd: tree, input: commits })
+
+      const writer = memoryWriter()
+      const opts = { workspaceRoot: tree, guiDir: path.join(tree, 'gui'), writer, ontologyVersion: ONTOLOGY_VERSION, git: true }
+      const report = await importAll(opts)
+      expect(report.errors).toEqual([])
+      const inserted = (r: typeof report) => Object.fromEntries(['Run', 'Session', 'ToolCall', 'Case', 'Commit', 'Mesh'].map((t) => [t, repOf(r, t).inserted]))
+      expect(inserted(report)).toEqual({ Run: 221, Session: 80, ToolCall: 422, Case: 14, Commit: 255, Mesh: 0 })
+      // A repeated id is refused, never rewritten: one primary key stays one row, so a re-import
+      // of this tree is unchanged rather than an update.
+      const callRep = repOf(report, 'ToolCall')
+      expect(callRep.updated).toBe(0)
+      expect(callRep.skipped.find((s) => s.what === 'repeated toolUseId')?.count).toBe(102)
+      // No summary is zero rows and a skip that says so.
+      expect(repOf(report, 'Mesh').skipped.find((s) => s.what === '*_summary.json')?.why).toContain('no mesh summary exists in this workspace')
+      const again = await importAll(opts)
+      expect(again.totals).toMatchObject({ inserted: 0, updated: 0, unchanged: report.totals.inserted })
+    } finally {
+      await rmTemp(tree)
+    }
+  }, 120_000)
+
+  // What lies in this folder besides the repository is one person's work and changes from day to day, so no
+  // count of it is claimed: the files are read, and each is a row or a refusal with a reason.
+  test('the real tree folds without an error, and every run, session and mesh summary in it is a row or a named refusal', async () => {
     const writer = memoryWriter()
     const report = await importAll({ workspaceRoot: REPO_ROOT, guiDir: path.join(REPO_ROOT, 'gui'), writer, ontologyVersion: ONTOLOGY_VERSION, git: true })
-    expect(repOf(report, 'Run').inserted).toBeGreaterThanOrEqual(221)
-    expect(repOf(report, 'Session').inserted).toBeGreaterThanOrEqual(80)
-    // The files carry 524 tool-call rows, but 12 toolUseIds are reused across sessions
-    // (facts §2.4 measured rows; the mirror's primary key makes the distinct count 422).
-    const calls = repOf(report, 'ToolCall')
-    expect(calls.inserted).toBeGreaterThanOrEqual(422)
-    // A repeated id is refused, never rewritten: one primary key stays one row, so a re-import
-    // of this tree is unchanged rather than an update.
-    expect(calls.updated).toBe(0)
-    expect(calls.skipped.find((s) => s.what === 'repeated toolUseId')?.count).toBeGreaterThan(0)
+    expect(report.errors).toEqual([])
+    const refused = (type: string, ...whats: string[]) => repOf(report, type).skipped.filter((s) => whats.includes(s.what)).reduce((n, s) => n + s.count, 0)
+    const mesh = repOf(report, 'Mesh')
+    expect(mesh.inserted + refused('Mesh', 'unreadable summary', '.meshSummary.json', '*_summary.json')).toBe(mesh.filesRead)
+    expect(repOf(report, 'Run').inserted + refused('Run', 'run.json')).toBe(repOf(report, 'Run').filesRead)
+    expect(repOf(report, 'Session').inserted + refused('Session', 'session settings')).toBe(repOf(report, 'Session').filesRead)
+    expect(repOf(report, 'ToolCall').updated).toBe(0)
     expect(repOf(report, 'Case').inserted).toBeGreaterThanOrEqual(14)
     expect(repOf(report, 'Commit').inserted).toBeGreaterThanOrEqual(255)
-    expect(repOf(report, 'Mesh').inserted).toBe(0)
-    expect(repOf(report, 'Mesh').skipped.length).toBeGreaterThan(0)
-    expect(report.errors).toEqual([])
   }, 120_000)
 
   test('importAll writes through the real store and the rows come back out of it', async () => {

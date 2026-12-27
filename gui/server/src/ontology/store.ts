@@ -325,6 +325,8 @@ export interface OntologyStore {
   list(type: string, page?: Page): ObjectRow[]
   query(spec: QuerySpec): ObjectRow[]
   count(type: string, where?: Filter[]): number
+  /** The id of every row of a type, unpaged: ids alone are small. */
+  ids(type: string): string[]
 
   putLink(link: LinkInput): void
   putLinks(links: LinkInput[]): number
@@ -607,6 +609,11 @@ class OntologyStoreImpl implements OntologyStore {
     }
     const sql = `SELECT count(*) AS n FROM ${q(`obj_${def.apiName}`)}${clauses.length > 0 ? ` WHERE ${clauses.join(' AND ')}` : ''}`
     return Number((this.stmt(sql).get(...args) as { n: SQLOut }).n)
+  }
+
+  ids(type: string): string[] {
+    const def = this.requireType(type)
+    return this.stmt(`SELECT id FROM ${q(`obj_${def.apiName}`)}`).all().map((r) => String((r as { id: SQLOut }).id))
   }
 
   get(type: string, id: string): ObjectRow | null {

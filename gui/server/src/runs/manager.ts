@@ -14,6 +14,7 @@ import { createGpuMonitor, type GpuMonitor } from '../gpu/index.js'
 import { silentLogger, type Logger } from '../log.js'
 import { readCaseJsonc } from '../formats/casejsonc.js'
 import { tankCopyOf, writeTankCopy } from '../formats/tankCopy.js'
+import { folderFluid } from '../tools/folderFluid.js'
 import { monitorRunFault } from '../tools/monitor.js'
 import { resolveInWorkspace } from '../workspace/paths.js'
 import { availableBinaries as detectBinaries, buildArgv, dispatch, findBinary, killTree, readsNoCase, runHeaderLine, SINGLE_BUILD_COMMAND, type DispatchOptions, type SpawnedRun } from './dispatch.js'
@@ -441,7 +442,14 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
   /** What ofgpu-vof cannot run, alone or as the second program of a check: said here, before a run is made of it, with what to do. */
   async function refuseForVof(binary: string, casePath: string | null, args: StartRunOptions['args'], precision: RunPrecision): Promise<{ copies: boolean }> {
     const alone = binary === 'ofgpu-vof'
-    if (!(alone || (['ofgpu-ultrafast-verify', TANK_MAP_BINARY].includes(binary) && args.some((a) => a.flag === '-with'))) || !casePath || !isJsonCase(casePath)) return { copies: false }
+    if (!(alone || (['ofgpu-ultrafast-verify', TANK_MAP_BINARY].includes(binary) && args.some((a) => a.flag === '-with'))) || !casePath) return { copies: false }
+    const oldVof = async () => alone && !config.demo && (await readsNames(findBinary(config, 'ofgpu-vof', precision))) === false
+    const anew = `build it anew (\`${precision === 'single' ? SINGLE_BUILD_COMMAND : 'cargo build --release'}\` in rust/)`
+    if (!isJsonCase(casePath)) {
+      const named = alone ? await folderFluid(path.resolve(config.workspaceRoot, casePath)) : null
+      if (named?.name != null && (await oldVof())) throw new RunRequestError(400, `${casePath}/${named.file} names its fluid (fluid), which the ofgpu-vof on this computer is too old to read: ${anew}, or write the numbers into that file (\`ofgpu-ultrafast fluid ${named.name} ${named.pressure ?? '<Pa>'}\` prints them) and take fluid and pressure out.`)
+      return { copies: false }
+    }
     const { json } = await readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath)
     const FAST_ALONE = 'Run ofgpu-ultrafast, and check it with ofgpu-ultrafast-verify and -fine: the same program on finer cells, a test of the cells and not a second opinion.'
     const gas = tankGasOf(json)
@@ -453,8 +461,8 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     if (alone && tankMixingKeys(json).length) throw new RunRequestError(400, `${casePath} states what waves mix into the surface's layer (vof.phaseChange.mixing), which ofgpu-ultrafast alone reads. Run ofgpu-ultrafast, or ofgpu-ultrafast-verify with -with ofgpu-vof, which takes the key out for ofgpu-vof and, where waves did mix the layer, compares all but the evaporated mass.`)
     if (alone && tankSeaKeys(json).length) throw new RunRequestError(400, `${casePath} moves its tank by a sea (vof.motion.spectrum), which ofgpu-ultrafast alone reads. Run ofgpu-ultrafast, or ofgpu-ultrafast-verify with -with ofgpu-vof, which makes the motion once and hands it to ofgpu-vof as a table.`)
     // An older ofgpu-vof does not know the key. `verify` hands it the numbers.
-    if (alone && isTankNamed(json) && !config.demo && (await readsNames(findBinary(config, 'ofgpu-vof', precision))) === false) {
-      throw new RunRequestError(400, `${casePath} names its fluid (vof.fluid), which the ofgpu-vof on this computer is too old to read: build it anew (\`${precision === 'single' ? SINGLE_BUILD_COMMAND : 'cargo build --release'}\` in rust/), or write the numbers into the case ("숫자로 바꿔 쓰기" / "Write the numbers" in its tank tab, or tank_set with writeNumbers true).`)
+    if (isTankNamed(json) && (await oldVof())) {
+      throw new RunRequestError(400, `${casePath} names its fluid (vof.fluid), which the ofgpu-vof on this computer is too old to read: ${anew}, or write the numbers into the case ("숫자로 바꿔 쓰기" / "Write the numbers" in its tank tab, or tank_set with writeNumbers true).`)
     }
     return { copies: alone && tankLoadKeys(json).length > 0 }
   }

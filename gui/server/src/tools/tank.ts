@@ -10,7 +10,7 @@ import { createHash } from 'node:crypto'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import {
-  barOf, tankHitTime, tankOwnPeriods, tankSureTime, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankColumnPlaces, tankExtent, tankForceBalance, tankPlaceHasHeight, tankPointOn, tankWallPlaces, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankBoilOffCaveat, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
+  DEFAULT_RUN_PRECISION, type RunPrecision, barOf, tankHitTime, tankOwnPeriods, tankSureTime, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankColumnPlaces, tankExtent, tankForceBalance, tankPlaceHasHeight, tankPointOn, tankWallPlaces, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankBoilOffCaveat, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
   paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, withTankSea, WALL_U_START, withBoilingDefault, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankStill, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankHistory, type TankHitRule, type TankImpact, type TankWallPlace, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
   NEAR_BREAKING, tankBegunComment, tankBegunFrom, tankGentleWords, tankGentlyShaken, tankMixed, tankMixingBar, tankMixingWithheld, tankMixingWords, TANK_MIXING_WITHHELD, TANK_WAYS_NO_BOUNDS, withTankMixing, type TankWays, tankMade, tankNumerics, TANK_OLDER, type TankExampleId, TANK_EXAMPLE_IDS, TANK_EXAMPLE_IS, tankExample, TANK_MG, tankTakesMg, withTankPreconditioner, withTankPressure,
 } from '@cfd/shared'
@@ -25,6 +25,7 @@ import { vofReadsNames } from '../runs/vofNames.js'
 import { writeWorkspaceFile } from '../workspace/fs.js'
 import { broadcastProblems, compactArrays, validateCaseText } from './case.js'
 import { errorMessage, fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
+import { getRunDraft } from './guiRun.js'
 import { resolveTool } from './paths.js'
 import { tankOwn } from './tankOwn.js'
 import { chosenShip } from './tankSea.js'
@@ -45,8 +46,12 @@ export function applyTankEdits(text: string, edits: TankEdit[]): string {
   return cur
 }
 
-function built(ctx: ToolContext): { fast: boolean; accurate: boolean } {
-  return { fast: findBinary(ctx.config, 'ofgpu-ultrafast', 'single') !== null, accurate: findBinary(ctx.config, 'ofgpu-vof') !== null }
+/** The build of ofgpu-vof that a run from here takes: what the session's run settings say, else the default. The tank tab sends it back with its run. */
+const accuratePrecision = (ctx: ToolContext): RunPrecision => getRunDraft(ctx.sessionId).precision ?? DEFAULT_RUN_PRECISION
+const accurateProgram = (ctx: ToolContext) => findBinary(ctx.config, 'ofgpu-vof', accuratePrecision(ctx))
+
+function built(ctx: ToolContext): { fast: boolean; accurate: boolean; accuratePrecision: RunPrecision } {
+  return { fast: findBinary(ctx.config, 'ofgpu-ultrafast', 'single') !== null, accurate: accurateProgram(ctx) !== null, accuratePrecision: accuratePrecision(ctx) }
 }
 
 export const fastProgram = (ctx: ToolContext) => findBinary(ctx.config, 'ofgpu-ultrafast', 'single')
@@ -68,7 +73,7 @@ export async function readCase(text: string, ctx: ToolContext) {
 async function reply(rel: string, text: string, ctx: ToolContext, plates: boolean): Promise<TankCaseReply> {
   const { read, words } = await readCase(text, ctx)
   const own = plates && read.ok ? await tankOwn(read.form, fastProgram(ctx)) : null
-  const accurateNames = ctx.config.demo || (await vofReadsNames(findBinary(ctx.config, 'ofgpu-vof'))) !== false
+  const accurateNames = ctx.config.demo || (await vofReadsNames(accurateProgram(ctx))) !== false
   return { path: rel, hash: sha1(text), form: read.ok ? read.form : null, reason: read.ok ? null : read.reason, reasonKo: words?.ko ?? null, notes: read.ok ? tankNotes(read.form, ctx.runs.speeds(), own, accurateNames) : [], summary: read.ok ? tankSummary(read.form, ctx.runs.speeds(), own) : null, begunFrom: tankBegunFrom(text), ...built(ctx), accurateNames }
 }
 

@@ -10,7 +10,7 @@ import { TankFormView, wallTime, type TankFluids } from './TankFormView'
 import { range, strokes, tickLabels, ticks } from './TankPlot'
 import { evaporation, plotLines, TankResultsView, TankVerifyView } from './TankResultsView'
 import { keepsTank, tankViewCommands } from './tankView'
-import { tankRunArgs } from './tankRun'
+import { tankRunArgs, tankRunBuild } from './tankRun'
 
 const ko = ((k: UiKey, p?: Record<string, string | number>) => tx('ko', k, p)) as Translate
 const en = ((k: UiKey, p?: Record<string, string | number>) => tx('en', k, p)) as Translate
@@ -206,6 +206,9 @@ describe('the buttons', () => {
     const f = { ...form, endTime: 12 }
     expect(tankRunArgs('fast', f, 30, 'ko')).toContainEqual({ flag: '-write', value: 0.4 })
     expect(tankRunArgs('accurate', f, 30, 'ko')).toContainEqual({ flag: '-writeInterval', value: 0.4 })
+    // C603: the run is the ofgpu-vof that the page was told of; the other two have one build.
+    expect((['accurate', 'fast', 'verify'] as const).map((a) => tankRunBuild(a, { accuratePrecision: 'single' }))).toEqual([{ precision: 'single' }, {}, {}])
+    expect(tankRunBuild('accurate', null)).toEqual({})
     expect(tankRunArgs('accurate', f, 0, 'ko').map((a) => a.flag)).not.toContain('-writeInterval')
     // C402: all the digits, or the last picture falls a sliver before the end.
     for (const endTime of [10, 1.4, 7.3]) expect(30 * Number(tankRunArgs('fast', { ...form, endTime }, 30, 'ko')[0].value)).toBeCloseTo(endTime, 13)

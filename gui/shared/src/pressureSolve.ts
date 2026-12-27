@@ -85,27 +85,47 @@ export function jsoncSolves(json: unknown, model: string | null): SolveCase {
 export interface MgFault { pointer: string; message: string }
 const ONLY = "cartesianMG preconditions the pressure (p, p_rgh) and P1's G only (SPEC-LIT 20.18)"
 const NONE = "this solver workspace has no Cartesian levels attached; they are built for p_rgh, for the p of the pressure backends and for P1's G (SPEC-LIT 20.18)"
-const ASYMMETRIC = "solvers/p/solver named PCG, and the all-speed pressure matrix is ASYMMETRIC: (124.7)'s retarded convection term has no transpose, so conjugate gradients - defined only for symmetric systems (SPEC-LIT §8.2) - are not guaranteed to converge on it. Alternative: `PBiCGStab` with `DILU`"
-const NO_AMGX = 'solvers/p/solver named GAMG, and only the incompressible pressure equation has the AMGX backend (SPEC-LIT §8.3); the all-speed equation is not served by it. Alternative: `PBiCGStab` with `DILU`'
+/** What ofgpu-compressible says of a solver and a preconditioner of its two scalar equations, T first as it builds them (rust/src/compressible/energy.rs, pressure.rs). */
+const GAS: Record<'T' | 'p', { pcg: string; dic: string; gamg: string }> = {
+  T: {
+    pcg: 'solvers/T/solver named PCG, and the energy matrix is ASYMMETRIC: its convection term div(mdot T) has no transpose, so conjugate gradients - defined only for symmetric systems (SPEC-LIT §8.2) - are not guaranteed to converge on it. Alternative: `PBiCGStab` with `DILU`',
+    dic: 'solvers/T/preconditioner named DIC, and the energy matrix is asymmetric: DIC is the incomplete CHOLESKY factorisation (SPEC-LIT §21) and an asymmetric matrix has no Cholesky factor to approximate. Alternative: `PBiCGStab` with `DILU`',
+    gamg: 'solvers/T/solver named GAMG, and the energy matrix is asymmetric; the compressible equations are PBiCGStab systems (SPEC-LIT §124.4, §125.5). Alternative: `PBiCGStab` with `DILU`',
+  },
+  p: {
+    pcg: "solvers/p/solver named PCG, and the all-speed pressure matrix is ASYMMETRIC: (124.7)'s retarded convection term has no transpose, so conjugate gradients - defined only for symmetric systems (SPEC-LIT §8.2) - are not guaranteed to converge on it. Alternative: `PBiCGStab` with `DILU`",
+    dic: 'solvers/p/preconditioner named DIC, and the all-speed pressure matrix is asymmetric: DIC is the incomplete CHOLESKY factorisation (SPEC-LIT §21) and an asymmetric matrix has no Cholesky factor to approximate. Alternative: `PBiCGStab` with `DILU`, the asymmetric case of the same algorithm',
+    gamg: 'solvers/p/solver named GAMG, and only the incompressible pressure equation has the AMGX backend (SPEC-LIT §8.3); the all-speed equation is not served by it. Alternative: `PBiCGStab` with `DILU`',
+  },
+}
 const NEEDS = 'cartesianMG needs a mesh that is a full box of cells with faces along the axes'
 const INSTEAD = 'Use preconditioner GAMG or DIC on this mesh (SPEC-LIT 141.13)'
 
-/** Where a case names cartesianMG and its program refuses it, in its words; `unsure`: what the mesh of a file decides. */
+/** A solver or a preconditioner that the equation of T or of p of ofgpu-compressible does not take, whatever stands beside it. */
+function gasFaults(c: SolveCase, i: number): MgFault[] {
+  const e = c.entries[i]
+  const of = (['T', 'p'] as const).find((v) => governing(c.entries, v) === i)
+  if (c.program !== 'compressible' || !of) return []
+  const solver = PCG.includes(e.solver ?? '') ? GAS[of].pcg : e.solver === 'GAMG' ? GAS[of].gamg : null
+  return [
+    ...(solver ? [{ pointer: `${e.at}/solver`, message: solver }] : []),
+    ...(['DIC', 'FDIC'].includes(e.preconditioner ?? '') ? [{ pointer: `${e.at}/preconditioner`, message: GAS[of].dic }] : []),
+  ]
+}
+
+/** Where a case names cartesianMG and its program refuses it, in its words, and what ofgpu-compressible refuses of any solver; `unsure`: what the mesh of a file decides. */
 export function mgFaults(c: SolveCase): { faults: MgFault[]; unsure: MgFault[] } {
   const out = { faults: [] as MgFault[], unsure: [] as MgFault[] }
   c.entries.forEach((e, i) => {
+    // The program names the solver before it comes to the preconditioner.
+    out.faults.push(...gasFaults(c, i))
     if (e.preconditioner !== CARTESIAN_MG) return
     const of = c.reads.filter((v) => governing(c.entries, v) === i)
     const own = of.find((v) => (c.program === 'vof' ? v === 'p_rgh' : OWN.includes(v)))
     const at = `${e.at}/preconditioner`
     if (of.some((v) => !OWN.includes(v))) out.faults.push({ pointer: at, message: ONLY })
     else if (own === undefined) return
-    else if (c.program === 'compressible' && own === 'p') {
-      // The program names the solver before it comes to the preconditioner.
-      const why = PCG.includes(e.solver ?? '') ? ASYMMETRIC : e.solver === 'GAMG' ? NO_AMGX : null
-      if (why) out.faults.push({ pointer: `${e.at}/solver`, message: why })
-      out.faults.push({ pointer: at, message: NONE })
-    }
+    else if (c.program === 'compressible' && own === 'p') out.faults.push({ pointer: at, message: NONE })
     else if (c.program === 'vof' ? !PCG.includes(e.solver ?? '') : e.solver === 'GAMG') {
       out.faults.push({ pointer: `${e.at}/solver`, message: c.program === 'vof' ? 'preconditioner cartesianMG goes with solver PCG alone (SPEC-LIT 20.18); GAMG, DIC and DILU precondition the others' : `solvers/${own}: preconditioner cartesianMG goes with solver PCG or PBiCGStab, and solver GAMG would leave it unread; use solver PCG (SPEC-LIT 20.18, 141.13)` })
     } else {

@@ -50,6 +50,8 @@ export interface ImportOptions {
   dc?: boolean
   /** Absolute paths of report documents OUTSIDE the workspace to also fold. Default []. */
   dcReportPaths?: string[]
+  /** The time one git command may take, in ms. Default 30 s. */
+  gitLimitMs?: number
   /** Injected clock, so a test can prove importedAt did not move. Default () => new Date().toISOString(). */
   now?: () => string
 }
@@ -72,6 +74,7 @@ export function memoryWriter(): MirrorWriter & { rows: MirrorRow[]; links: Mirro
   const byKey = new Map<string, MirrorRow>()
   const rows: MirrorRow[] = []
   const links: MirrorLink[] = []
+  const marks = new Map<string, string>()
   return {
     hasObjectType: (n) => DC_ONTOLOGY.objectType(n) !== null,
     hasLinkType: (n) => DC_ONTOLOGY.linkType(n) !== null,
@@ -84,6 +87,9 @@ export function memoryWriter(): MirrorWriter & { rows: MirrorRow[]; links: Mirro
       byKey.set(key, row)
     },
     putLink: async (link) => { links.push(link) },
+    listKeys: async (t) => rows.filter((r) => r.objectType === t).map((r) => r.primaryKey),
+    getMark: async (name) => marks.get(name) ?? null,
+    putMark: async (name, value) => { marks.set(name, value) },
     normalize: (_objectType, properties) => properties,
     transaction: async <T,>(fn: () => Promise<T>): Promise<T> => fn(),
     rows,
@@ -126,7 +132,7 @@ function normalizeProperty(pd: PropertyDef, v: unknown): unknown {
  *  because a fold never reads back a row it wrote in the same import. */
 export function writerFromStore(store: OntologyStore, ontology: OntologyRegistry = ONTOLOGY): MirrorWriter {
   /** null = write through; an array = buffer, replayed inside one store.tx when fn completes. */
-  let buffered: Array<{ kind: 'row'; row: MirrorRow } | { kind: 'link'; link: MirrorLink }> | null = null
+  let buffered: Array<{ kind: 'row'; row: MirrorRow } | { kind: 'link'; link: MirrorLink } | { kind: 'mark'; name: string; value: string }> | null = null
   const writeRow = (row: MirrorRow): void => {
     store.put({ type: row.objectType, id: row.primaryKey, props: row.properties, sourcePath: row.sourcePath, importedAt: Date.parse(row.importedAt) })
   }
@@ -163,6 +169,12 @@ export function writerFromStore(store: OntologyStore, ontology: OntologyRegistry
       if (buffered !== null) { buffered.push({ kind: 'link', link }); return }
       writeLink(link)
     },
+    listKeys: async (t) => store.ids(t),
+    getMark: async (name) => store.meta(name),
+    putMark: async (name, value) => {
+      if (buffered !== null) { buffered.push({ kind: 'mark', name, value }); return }
+      store.setMeta(name, value)
+    },
     normalize,
     transaction: async <T,>(fn: () => Promise<T>): Promise<T> => {
       buffered = []
@@ -170,7 +182,7 @@ export function writerFromStore(store: OntologyStore, ontology: OntologyRegistry
         const result = await fn()
         const ops = buffered
         buffered = null
-        store.tx(() => { for (const op of ops) { if (op.kind === 'row') writeRow(op.row); else writeLink(op.link) } })
+        store.tx(() => { for (const op of ops) { if (op.kind === 'row') writeRow(op.row); else if (op.kind === 'link') writeLink(op.link); else store.setMeta(op.name, op.value) } })
         return result
       } finally {
         buffered = null
@@ -199,6 +211,7 @@ export async function importAll(opts: ImportOptions): Promise<ImportReport> {
     seen: new Map(),
     extraMeshRoots: opts.extraMeshRoots ?? [],
     pendingRunMeshLinks: [],
+    gitLimitMs: opts.gitLimitMs,
   }
   const folds: FoldReport[] = []
   const errors: ImportReport['errors'] = []

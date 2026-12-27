@@ -10,6 +10,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { fakeDatasets, fakeHub, fakeRuns, makeWorkspace, type TempWorkspace } from '../agent/test-fakes.js'
 import { parseJsonc } from '../formats/casejsonc.js'
 import { getCaseSchema } from '../registry/schema.js'
+import { applyRunSetting, resetRunDrafts } from './guiRun.js'
 import { findBinary } from '../runs/dispatch.js'
 import { createRunManager } from '../runs/manager.js'
 import { REPO_ROOT } from '../runs/test-helpers.js'
@@ -114,6 +115,23 @@ it('ofgpu-vof is started on a case that names its fluid; an older one that does 
       await runs.shutdown()
     }
   }
+})
+
+it('the tank page is told of the ofgpu-vof that its run takes: the build of the session, and the default without a word', async () => {
+  const exe = process.platform === 'win32' ? 'ofgpu-vof.exe' : 'ofgpu-vof'
+  const of = { ...bare, sessionId: 'precise', config: { ...bare.config, demo: false, binDir: null } } as typeof bare
+  const single = path.join(ws.root, 'rust', 'target', 'single', 'release')
+  await fsp.mkdir(single, { recursive: true })
+  await fsp.writeFile(path.join(single, exe), 'the single build alone')
+  const told = async () => {
+    const { accurate, accuratePrecision } = (await readTank('cases/plain.jsonc', of)).data as TankCaseReply
+    return { accurate, accuratePrecision }
+  }
+  expect(await told()).toEqual({ accurate: false, accuratePrecision: 'double' })
+  applyRunSetting({ type: 'set_run_setting', precision: 'single' } as never, of)
+  expect(await told()).toEqual({ accurate: true, accuratePrecision: 'single' })
+  resetRunDrafts()
+  await fsp.rm(path.join(ws.root, 'rust', 'target'), { recursive: true })
 })
 
 it('a program is asked once for each build of it, and again when it gave no answer', async () => {

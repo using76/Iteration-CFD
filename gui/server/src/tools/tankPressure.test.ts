@@ -159,6 +159,29 @@ describe('case_validate of ofgpu-lowmach and ofgpu-buoyant, against the programs
     }
   }, 60_000)
 
+  it('C603: ofgpu-compressible takes PBiCGStab on T and p alone, and no DIC, whatever stands beside it', async () => {
+    const COMPRESSIBLE = exeOf('ofgpu-compressible')
+    const file = path.join(ws.root, 'cases', 'gas.jsonc')
+    const rows: Array<[string, string, string, string[]]> = [
+      ['p', 'PCG', 'DIC', ['solver', 'preconditioner']], ['p', 'PCG', 'DILU', ['solver']], ['p', 'CG', 'diagonal', ['solver']], ['p', 'PPCG', 'none', ['solver']], ['p', 'GAMG', 'DILU', ['solver']],
+      ['p', 'PBiCGStab', 'DIC', ['preconditioner']], ['p', 'PBiCGStab', 'FDIC', ['preconditioner']], ['p', 'PBiCGStab', 'DILU', []], ['p', 'BiCGStab', 'diagonal', []],
+      ['T', 'PCG', 'DILU', ['solver']], ['T', 'GAMG', 'DILU', ['solver']], ['T', 'PBiCGStab', 'DIC', ['preconditioner']], ['T', 'PBiCGStab', 'none', []],
+    ]
+    for (const [field, solver, preconditioner, at] of rows) {
+      const name = `${field} ${solver} ${preconditioner}`
+      const d = parseJsonc(await fsp.readFile(path.join(REPO_ROOT, 'cases', 'sodShockTube.jsonc'), 'utf8')).json as Doc
+      set(field, { solver, preconditioner })(d)
+      const i = d.numerics.solvers.findIndex((r) => r.match === field)
+      const text = JSON.stringify(d)
+      const { errors } = await validateCaseText(text, 'cases/gas.jsonc', ws.root)
+      expect([name, errors.map((e) => e.pointer)]).toEqual([name, at.map((k) => `/numerics/solvers/${i}/${k}`)])
+      if (!COMPRESSIBLE) continue
+      await fsp.writeFile(file, text)
+      const { said } = start(COMPRESSIBLE, file)
+      expect([name, said]).toEqual([name, at.length ? expect.stringContaining(errors.find((e) => said?.includes(e.message))?.message ?? 'one of the messages') : null])
+    }
+  }, 120_000)
+
   it('ofgpu-lowmach, of a cyclic pair and of a mesh that is graded', async () => {
     for (const [name, template, cells, f, at] of [['cyclic', 'channelPeriodicWF.jsonc', [8, 6, 4], () => undefined, '/numerics/solvers/0/preconditioner'], ['graded', 'plumeMcCaffrey.jsonc', [12, 12, 10], (d: Doc) => void (d.mesh.grading = { z: { expansion: 4 } }), null]] as Array<[string, string, number[], (d: Doc) => void, string | null]>) {
       const text = await of(template, both(set('p', MG), f), cells)

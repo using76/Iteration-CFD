@@ -24,7 +24,7 @@ import { takeShipFile, type ShipShelf } from './shipFile'
 import { TankBegunCard, TankStart } from './TankStart'
 import { pressed, takeBack, type TankPress } from './tankPress'
 import { showTank } from './tankView'
-import { TANK_BINARIES, tankRunArgs, type TankAction } from './tankRun'
+import { TANK_BINARIES, tankRunArgs, tankRunBuild, type TankAction } from './tankRun'
 import './tank.css'
 
 const live = (r: RunInfo) => r.status === 'running' || r.status === 'queued'
@@ -261,7 +261,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
     const at = typeof r === 'string' ? r : r.path
     let to: Section = action === 'verify' ? 'verify' : 'results'
     try {
-      await api.startRun({ binary: TANK_BINARIES[action], casePath: at, args, label: tankRunLabel(TANK_BINARIES[action], basename(at), locale), sessionId })
+      await api.startRun({ binary: TANK_BINARIES[action], casePath: at, args, label: tankRunLabel(TANK_BINARIES[action], basename(at), locale), sessionId, ...tankRunBuild(action, typeof r === 'string' ? reply : r) })
       setSection(to)
     } catch (err) {
       to = 'setup'
