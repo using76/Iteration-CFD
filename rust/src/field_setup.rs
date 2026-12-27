@@ -274,7 +274,9 @@ pub struct BcInputs<'a> {
     pub cmu: Option<Scalar>,
     /// The LAMINAR kinematic viscosity, which `fixedShearStress` divides its
     /// `tau` by - (120.3f) of SPEC-LIT 120.3. `None` refuses the name; no
-    /// driver passes it yet (SPEC-LIT 120.3 records that).
+    /// driver passes it for `U` yet (SPEC-LIT 120.3 records that). On `p` it
+    /// is the Darcy term's of `porousBafflePressure`, (120.2h), and the
+    /// drivers that pass [`Self::jumps`] pass it too.
     pub nu: Option<Scalar>,
     /// The caller refreshes the `advective` faces every step through
     /// `field::advective` (SPEC-LIT 120.4). False - the default, which every
@@ -309,8 +311,9 @@ pub struct BcInputs<'a> {
     pub mapped: bool,
     /// The caller draws the `turbulentInlet` fluctuation of SPEC-LIT 120.10
     /// once per TIME STEP through `field_ops::advance_turbulent_inlet_*` -
-    /// `Simple::begin_time_step` does, for `U`. False - the default, which
-    /// every driver passes today - refuses the name: a frozen draw would be
+    /// `Simple::begin_time_step` does, for `U`, and `ofgpu-lowmach` (without
+    /// `-rigidBody`) and `ofgpu-buoyant` pass it for `U` in a transient run.
+    /// False - the default - refuses the name: a frozen draw would be
     /// a fixed, randomly perturbed value under a name that promises a
     /// fluctuation (SPEC-LIT 13.4). The same opt-in covers SPEC-LIT 120.12's
     /// `turbulentDigitalFilterInlet` and `turbulentDFSEMInlet` on a vector
@@ -339,7 +342,8 @@ pub struct BcInputs<'a> {
     /// adds `ldu_ops::add_jump_source` to the assembly and, for the fan and
     /// porousBafflePressure pairs, calls `DeviceCyclicJumps::refresh` from
     /// the current flux once per corrector. `Simple::correct_outer` does
-    /// both. False - the default, which every driver passes today - refuses
+    /// both, and `ofgpu-lowmach` (without `-rigidBody`) and `ofgpu-buoyant`
+    /// pass it for `p`. False - the default - refuses
     /// the jump names on a cyclic pair: a jump the matrix never sees would be
     /// read by the face value and the flux but not by the equation, a
     /// condition half applied (SPEC-LIT 13.4).
@@ -3755,7 +3759,9 @@ fn recycled_inflow(
                 &base,
                 "`turbulentInlet` is refused - its fluctuation must be drawn once \
                  per time step through advance_turbulent_inlet_*, and this setup \
-                 was given BcInputs::turbulent_inlet = false, so nothing would",
+                 was given BcInputs::turbulent_inlet = false, so nothing would; \
+                 ofgpu-lowmach and ofgpu-buoyant draw it in a transient run only \
+                 (-endTime), and a steady run has no time step to draw in",
             ));
         }
         return turbulent_inlet_seed(spec, n, at, patch, field, ncomp, &base);
@@ -3890,7 +3896,9 @@ fn synthetic_inflow(
             msg: format!(
                 "{base}: `{name}` is refused - its fluctuation must be drawn once per \
                  time step through advance_synthetic_inlet_vector, and this setup was \
-                 given BcInputs::turbulent_inlet = false, so nothing would (SPEC-LIT 120.12)"
+                 given BcInputs::turbulent_inlet = false, so nothing would; \
+                 ofgpu-lowmach and ofgpu-buoyant draw it in a transient run only \
+                 (-endTime), and a steady run has no time step to draw in (SPEC-LIT 120.12)"
             ),
         });
     }

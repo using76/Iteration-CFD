@@ -82,6 +82,25 @@ pub fn json_case_output_dir(path: &Path) -> PathBuf {
     path.with_file_name(format!("{stem}_jsonc"))
 }
 
+/// Refuse a restart whose `U` carries an inflow fluctuation: the draw's step
+/// counter and its filter or eddy state are not in the checkpoint (SPEC-LIT
+/// 120.10, 120.12).
+pub fn refuse_inflow_restart(
+    driver: &str,
+    restart: bool,
+    u: &ofgpu::GpuVectorField,
+) -> Result<()> {
+    if !restart || (u.turbulent.is_empty() && u.synthetic.is_empty()) {
+        return Ok(());
+    }
+    Err(Error::Refused(format!(
+        "{driver}: U carries turbulentInlet, turbulentDigitalFilterInlet or \
+         turbulentDFSEMInlet, and a restart cannot continue its fluctuation - the draw \
+         state is not in the checkpoint, so the continued run would draw another sequence \
+         (SPEC-LIT 120.10, 120.12); run the case from its start"
+    )))
+}
+
 /// The mesh and controls a driver needs, from either format.
 ///
 /// The OpenFOAM branch is exactly what every driver's `run()` did before this
@@ -1596,6 +1615,25 @@ pub mod knobs {
              solver will not honour them (SPEC-LIT 13.4.1): {inert:?}"
         );
     }
+
+    /// Replace the body of `patch`'s entry in `<case>/0/<field>` (the lines
+    /// between its `{` and `}`) with `body`; panics naming the file and patch
+    /// when the entry is absent.
+    pub fn set_patch(case: &Path, field: &str, patch: &str, body: &str) {
+        let p = case.join("0").join(field);
+        let text =
+            std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        let head = format!("\n    {patch}\n    {{\n");
+        let from = text
+            .find(&head)
+            .map(|i| i + head.len())
+            .unwrap_or_else(|| panic!("{}: no boundaryField entry for patch {patch}", p.display()));
+        let len = text[from..]
+            .find("\n    }")
+            .unwrap_or_else(|| panic!("{}: patch {patch}'s entry is not closed", p.display()));
+        let new = format!("{}{}{}", &text[..from], body.trim_end(), &text[from + len..]);
+        std::fs::write(&p, new).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    }
 }
 
 // ==========================================================================
@@ -1725,5 +1763,269 @@ mod tests {
         let d = driver_for(RasModel::KOmega2006);
         assert!(d.contains("ofgpu-lowmach") && d.contains("ofgpu-buoyant") && d.contains("143.4"), "{d}");
         assert!(!d.contains("ofgpu-k-omega"), "{d}");
+    }
+}
+
+/// The cases and the closed forms of the inflow fluctuation (SPEC-LIT 120.10,
+/// 120.12) and of the cyclic jumps (120.2), for the two drivers that run them
+/// - `ofgpu-lowmach` and `ofgpu-buoyant`.
+#[cfg(test)]
+pub mod inflow_cases {
+    use super::knobs::{scratch_dir, set_patch};
+    use super::*;
+    use ofgpu::blockgen::{write_case, write_case_cyclic, CaseKind};
+    use ofgpu::field::mapped::{turbulent_advance, turbulent_seed, TurbulentInletRule};
+    use ofgpu::restart::RestartData;
+    use ofgpu::Vec3;
+
+    /// The generated `inlet`'s faces: the first patch, 4 x 4.
+    pub const N_INLET: usize = 16;
+
+    pub const TURBULENT_INLET: &str = "        type            turbulentInlet;
+        referenceField  uniform (1 0 0);
+        fluctuationScale (0.1 0.05 0.05);
+        alpha           0.5;
+        seed            7;
+        value           uniform (1 0 0);";
+
+    pub const DIGITAL_FILTER: &str = "        type            turbulentDigitalFilterInlet;
+        R               (0.04 0.01 0 0.02 0 0.01);
+        UMean           (1 0 0);
+        L               (0.2 0.25 0.2 0.1 0.1 0.1 0.1 0.2 0.1);
+        planeDivisions  (4 4);
+        seed            3;
+        value           uniform (1 0 0);";
+
+    pub const DFSEM: &str = "        type            turbulentDFSEMInlet;
+        R               (0.01 0 0 0.005 0 0.005);
+        UMean           (1 0 0);
+        sigma           0.25;
+        seed            3;
+        value           uniform (1 0 0);";
+
+    /// `p_outlet - p_inlet = -0.25`: the pressure falls along +x at
+    /// `G = 0.25` over the unit box, by (120.2a).
+    pub const FIXED_JUMP: &str = "        type            fixedJump;
+        patchType       cyclic;
+        jump            uniform -0.25;";
+
+    /// The generated `big` room of 6 x 4 x 4 cells with `body` on U's inlet.
+    pub fn inflow_case(tag: &str, body: &str) -> PathBuf {
+        let case = scratch_dir(tag).join("case");
+        write_case(&case, CaseKind::Big, 6, 4, 4).expect("generate the big case");
+        set_patch(&case, "U", "inlet", body);
+        case
+    }
+
+    pub const WALL: &str = "        type            noSlip;";
+
+    pub const MATCHED: &str = "        type            matchedFlowRateOutletVelocity;
+        inletPatch      inlet;
+        value           uniform (0 0 0);";
+
+    /// `u_body` on U's outlet and no fixed pressure there: none is left.
+    pub fn close_outlet(case: &Path, u_body: &str) {
+        set_patch(case, "U", "outlet", u_body);
+        set_patch(case, "p", "outlet", "        type            zeroGradient;");
+    }
+
+    /// What the refusal of a closed room with a drawn `inlet` says.
+    pub const CLOSED_ROOM: &[&str] = &[
+        "patches (no pressure boundary)",
+        "patch inlet: U ",
+        "draws another net flux every time step",
+        "nothing takes up",
+        "a fixedValue patch",
+        "matchedFlowRateOutletVelocity",
+        "SPEC-LIT §5.5, §120.10",
+    ];
+
+    pub fn assert_closed_room(e: &str, name: &str) {
+        for w in CLOSED_ROOM.iter().chain([&name]) {
+            assert!(e.contains(w), "{name}: no {w:?} in: {e}");
+        }
+    }
+
+    /// Assert that after three steps the inlet brings in draw 3's flux and the
+    /// rest of the boundary, the outlet, carries out draw `n`'s.
+    pub fn assert_outlet_carries_draw(case: &Path, n: usize) {
+        let rd = checkpoint(case);
+        let phi = &field(&rd, "phi").boundary;
+        let (inflow, out) = phi.split_at(N_INLET);
+        let d = draws(3);
+        // The inlet's faces are 1/16 m2 each, their outward normal -x.
+        let of = |k: usize| d[k].chunks(3).map(|v| f64::from(v[0])).sum::<f64>() / N_INLET as f64;
+        let (i, o) = (-inflow.iter().sum::<f64>(), out.iter().sum::<f64>());
+        println!("in {i:e}, out {o:e}; draws 2 and 3 bring {:e} and {:e}", of(2), of(3));
+        let held = if cfg!(feature = "single") { 1e-5 } else { 1e-12 };
+        assert!((i - of(3)).abs() <= held, "the inlet brings {i:e}");
+        assert!((o - of(n)).abs() <= held, "the outlet carries {o:e}, draw {n} brings {:e}", of(n));
+        assert!((of(3) - of(2)).abs() > 1e-2, "draws 2 and 3 bring the same");
+    }
+
+    /// Every `from` in the file becomes `to`; at least one there.
+    fn edit(case: &Path, file: &str, from: &str, to: &str) {
+        let p = case.join(file);
+        let text = std::fs::read_to_string(&p).expect("read the generated file");
+        assert!(text.contains(from), "{file} no longer holds {from:?}");
+        std::fs::write(&p, text.replace(from, to)).expect("write the edited file");
+    }
+
+    /// The unit box of 8 x 4 x 4 cells, every pair cyclic, laminar, without
+    /// gravity, at the uniform velocity `u0`, with `body` on p's `inlet` - the
+    /// owner half of the x pair. Three pressure correctors: a step from
+    /// `p = 0` is uniform again to `(d/A)^3`, some 1e-14, `A` the momentum
+    /// diagonal and `d` its viscous part. `p` unrelaxed: a relaxed `p` would
+    /// carry a part of its slope against the whole jump.
+    pub fn box_case(tag: &str, u0: &str, body: &str) -> PathBuf {
+        let case = scratch_dir(tag).join("case");
+        write_case_cyclic(&case, CaseKind::Big, 8, 4, 4, &[0, 1, 2]).expect("generate the box");
+        edit(&case, "constant/momentumTransport", "simulationType  RAS;", "simulationType  laminar;");
+        edit(&case, "system/fvSchemes", "Gauss linearUpwind grad(U);", "Gauss linear;");
+        edit(
+            &case,
+            "system/fvSolution",
+            "    nNonOrthogonalCorrectors 0;",
+            "    nNonOrthogonalCorrectors 0;\n    nCorrectors 3;",
+        );
+        edit(&case, "system/fvSolution", "        p               0.3;", "        p               1;");
+        std::fs::write(
+            case.join("constant/g"),
+            "dimensions      [0 1 -2 0 0 0 0];\nvalue           (0 0 0);\n",
+        )
+        .expect("write constant/g");
+        // Every solve to the round-off of the build.
+        let tol = if cfg!(feature = "single") { "1e-06" } else { "1e-15" };
+        edit(&case, "system/fvSolution", "tolerance       1e-08;", &format!("tolerance       {tol};"));
+        edit(&case, "system/fvSolution", "relTol          0.01;", "relTol          0;");
+        edit(&case, "system/fvSolution", "relTol          0.1;", "relTol          0;");
+        let p = case.join("0").join("U");
+        let text = std::fs::read_to_string(&p).expect("read 0/U");
+        let (a, b) = (
+            text.find("internalField").expect("internalField"),
+            text.find("boundaryField").expect("boundaryField"),
+        );
+        let new = format!("{}internalField   uniform {u0};\n\n{}", &text[..a], &text[b..]);
+        std::fs::write(&p, new).expect("write 0/U");
+        set_patch(&case, "p", "inlet", body);
+        case
+    }
+
+    /// The generated `big` room as a duct along x, `inlet` to `outlet` a
+    /// cyclic pair between walls, with [`FIXED_JUMP`] driving it. Its walls
+    /// give it a steady state, which [`box_case`] has not.
+    pub fn duct_case(tag: &str) -> PathBuf {
+        let case = scratch_dir(tag).join("case");
+        write_case_cyclic(&case, CaseKind::Big, 8, 4, 4, &[0]).expect("generate the duct");
+        set_patch(&case, "p", "inlet", FIXED_JUMP);
+        case
+    }
+
+    /// The face values of [`TURBULENT_INLET`] for the draws `0..=n`, by the
+    /// host twins of SPEC-LIT 120.10.
+    pub fn draws(n: u64) -> Vec<Vec<Scalar>> {
+        let rule = TurbulentInletRule {
+            start: 0,
+            size: N_INLET,
+            ncomp: 3,
+            reference: [1.0, 0.0, 0.0].repeat(N_INLET),
+            scale: Vec3::new(0.1, 0.05, 0.05),
+            alpha: 0.5,
+            seed: 7,
+        };
+        let mut v = vec![0.0 as Scalar; 3 * N_INLET];
+        turbulent_seed(&rule, &mut v);
+        let mut out = vec![v.clone()];
+        for k in 1..=n {
+            turbulent_advance(&rule, k, &mut v);
+            out.push(v.clone());
+        }
+        out
+    }
+
+    /// `<case>/restart.mcr`.
+    pub fn checkpoint(case: &Path) -> RestartData {
+        let hm = load_case(case).expect("read the mesh").0;
+        ofgpu::restart::read_restart(&case.join("restart.mcr"), ofgpu::restart::mesh_hash(&hm))
+            .expect("read the checkpoint")
+    }
+
+    fn field<'a>(rd: &'a RestartData, name: &str) -> &'a ofgpu::restart::RestartField {
+        rd.fields.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    /// U's values on the inlet in a checkpoint, component-fastest.
+    pub fn inlet_u(rd: &RestartData) -> Vec<Scalar> {
+        field(rd, "U").boundary[..3 * N_INLET].iter().map(|&v| v as Scalar).collect()
+    }
+
+    /// Assert that the checkpoint's inlet is draw `n`, bit for bit.
+    pub fn assert_inlet_is_draw(case: &Path, n: usize) {
+        let d = draws(n as u64);
+        let got = inlet_u(&checkpoint(case));
+        for (i, (a, b)) in got.iter().zip(&d[n]).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "face {} component {}: the run holds {a}, draw {n} is {b}, draw {} is {}",
+                i / 3,
+                i % 3,
+                n - 1,
+                d[n - 1][i]
+            );
+        }
+        assert!((d[n][0] - d[n - 1][0]).abs() > 1e-3, "draws {n} and {} agree on face 0", n - 1);
+    }
+
+    /// Assert that `<case>/<time>/U` was written with draw `n` on the inlet.
+    pub fn assert_written_draw(case: &Path, time: &str, n: usize) {
+        let want = draws(n as u64).remove(n);
+        let u = ofgpu::io::fields::read_vector_field(&case.join(time).join("U"), 96)
+            .expect("read the written U");
+        let got = &u.boundary["inlet"].value_v;
+        assert_eq!(got.len(), N_INLET, "{time}/U: the inlet's list");
+        for (i, v) in got.iter().enumerate() {
+            for (k, a) in [v.x, v.y, v.z].into_iter().enumerate() {
+                let b = want[3 * i + k];
+                assert!(
+                    (f64::from(a) - f64::from(b)).abs() <= 5e-6 * f64::from(b).abs() + 1e-12,
+                    "{time}/U face {i} component {k}: written {a}, draw {n} is {b}"
+                );
+            }
+        }
+    }
+
+    /// The largest departure of the inlet's U from (1 0 0).
+    pub fn inlet_fluctuation(case: &Path) -> f64 {
+        let u = inlet_u(&checkpoint(case));
+        u.chunks(3)
+            .map(|v| (v[0] - 1.0).abs().max(v[1].abs()).max(v[2].abs()))
+            .fold(0.0, Scalar::max)
+            .into()
+    }
+
+    /// The uniform `U_x` of a box whose pressure falls along x by `drop` in
+    /// all: each row's `p` steps by `-drop / 8` a cell to `tol` relative, `U`
+    /// is uniform and along x. The single build is held at 1e-5.
+    pub fn assert_box(case: &Path, drop: f64, tol: f64) -> f64 {
+        let single = cfg!(feature = "single");
+        let held = |t: f64| if single { 1e-5 } else { t };
+        let rd = checkpoint(case);
+        let p = &field(&rd, "p").internal;
+        let want = -drop / 8.0;
+        let worst = p
+            .chunks(8)
+            .flat_map(|row| row.windows(2).map(|w| ((w[1] - w[0]) / want - 1.0).abs()))
+            .fold(0.0, f64::max);
+        println!("p steps by {want:e} a cell, worst {worst:.3e} relative");
+        assert!(worst <= held(tol), "p does not step by {want:e} a cell: {worst:e}");
+        let u = &field(&rd, "U").internal;
+        let mean = u.chunks(3).map(|v| v[0]).sum::<f64>() / (u.len() / 3) as f64;
+        let spread = u.chunks(3).map(|v| (v[0] - mean).abs()).fold(0.0, f64::max);
+        let across = u.chunks(3).map(|v| v[1].abs().max(v[2].abs())).fold(0.0, f64::max);
+        println!("U_x = {mean:e}, spread {spread:.3e}, |U_y|, |U_z| <= {across:.3e}");
+        assert!(spread <= held(1e-12) * mean.abs(), "U_x is not uniform: {spread:e}");
+        assert!(across <= if single { 1e-5 * mean.abs() } else { 1e-14 }, "U_y, U_z: {across:e}");
+        mean
     }
 }
