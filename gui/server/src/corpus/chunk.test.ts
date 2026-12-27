@@ -63,11 +63,11 @@ describe('chunk', () => {
   test('spec_lit_52_to_55_chunks_once_per_heading', () => {
     const cs = chunks('speclit-52-55')
     console.log(`speclit 52-55: ${cs.length} chunks`)
-    expect(cs.length).toBe(40)
+    expect(cs.length).toBe(41)
     expect(cs.filter((c) => c.locator.startsWith('52')).length).toBe(13)
     expect(cs.filter((c) => c.locator.startsWith('53')).length).toBe(9)
     expect(cs.filter((c) => c.locator.startsWith('54')).length).toBe(9)
-    expect(cs.filter((c) => c.locator.startsWith('55')).length).toBe(9)
+    expect(cs.filter((c) => c.locator.startsWith('55')).length).toBe(10)
     expect(cs[0]!.locator).toBe('52')
     expect(cs.some((c) => c.locator === PREAMBLE_LOCATOR)).toBe(false)
   })

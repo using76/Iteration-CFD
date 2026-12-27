@@ -8,7 +8,7 @@ import { g, sci } from './format.js'
 import { presetSpec, faceCount, foamPatchesFor, bcContext } from './mesh.js'
 import { analyticFields, uniformGrid } from './fields.js'
 import { buildMesh, type V3 } from '../formats/fixtures/mixedCube.js'
-import { writePolyMesh } from '../formats/polymesh.js'
+import { readPolyMesh, writePolyMesh } from '../formats/polymesh.js'
 import { readVtuArray, readVtuInfo } from '../formats/vtu.js'
 import { makeRegionCase } from '../datasets/fixtures/makeCase.js'
 import { runMockSolver, type SolverIo } from './solver.js'
@@ -187,6 +187,34 @@ describe('mock ofgpu-par (PAR-17)', () => {
     expect(quiet.mesh).toBeNull()
     expect(mockParRefusal(parseMockArgs('ofgpu-par', ['cases/plume.jsonc', '-comm', 'threads']))).toBeNull()
     expect(mockParRefusal(parseMockArgs('ofgpu-par', ['cases/plume.jsonc', '-comm', 'mpi']))).toBe('-comm mpi: the MPI transport is deferred (PAR-06) and is not built. Use -comm threads')
+  })
+})
+
+describe('demo ofgpu-datacentre (GUI-23)', () => {
+  it('leaves the mesh and the last state under the names of the real program, and says where', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'mock-room-'))
+    try {
+      const json = (await fs.readFile(new URL('../../../../cases/coldAisle.dc.jsonc', import.meta.url), 'utf8')).replace('"iterations": 600', '"iterations": 40')
+      await fs.writeFile(path.join(root, 'room.dc.jsonc'), json)
+      await fs.writeFile(path.join(root, 'dry.dc.jsonc'), json.replace(/"humidity": \{[^}]*\},/, '').replace(/,\s*"plenumRelativeHumidity": [\d.]+/g, ''))
+      const run = async (file: string, ...flags: string[]) => {
+        const lines: string[] = []
+        const code = await runMockSolver(parseMockArgs('ofgpu-datacentre', [path.join(root, file), ...flags]), { out: (l) => void lines.push(l), err: (l) => void lines.push(l) }, { speed: 1000, fail: false, workspace: null })
+        expect(code, lines.join('\n')).toBe(0)
+        return lines.flatMap((l) => classifyLine(l, 'datacentre')).flatMap((e) => (e.kind === 'written' ? [e.dir] : []))
+      }
+      const out = path.join(root, 'room.dc_jsonc')
+      expect(await run('room.dc.jsonc', '-noWrite')).toEqual([])
+      await expect(fs.access(out)).rejects.toThrow()
+      expect(await run('room.dc.jsonc')).toEqual([path.join(out, '40')])
+      expect((await fs.readdir(path.join(out, '40'))).sort()).toEqual(['T', 'U', 'Yv', 'epsilon', 'k', 'nut', 'p', 'phi'])
+      const mesh = await readPolyMesh(path.join(out, 'constant', 'polyMesh'))
+      expect([mesh.nCells, mesh.boundary.map((b) => `${b.name} ${b.type}`)]).toEqual([4320, ['westWall', 'corridorGrille', 'southWall', 'northWall', 'floorSupply', 'ceilingReturn'].map((n) => `${n} patch`)])
+      expect(await run('dry.dc.jsonc', '-write', 'last')).toEqual([path.join(root, 'dry.dc_jsonc', 'last')])
+      expect(await fs.readdir(path.join(root, 'dry.dc_jsonc', 'last'))).not.toContain('Yv')
+    } finally {
+      await fs.rm(root, { recursive: true, force: true })
+    }
   })
 })
 

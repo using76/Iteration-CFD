@@ -215,6 +215,8 @@ const RE_COMPRESSIBLE_MET = /^ofgpu-compressible: \d+ \w+, (residualControl met)
 // datacentre: "  iter {n:5}  fan1: Q = 0.1234 m^3/s, dp = 12.3 Pa  |  fan2: ..."
 const RE_DC_HEAD = /^\s*iter\s+(\d+)\s+(.*)$/
 const RE_DC_FAN = new RegExp(String.raw`([\w.-]+): Q = (${NUM}) m\^3/s, dp = (${NUM}) Pa`, 'g')
+// "fields written to {folder} in {} s", once, after the last iteration (SPEC-LIT §55.9)
+const RE_DC_WRITTEN = /^\s*fields written to (.+) in [\d.]+ s\s*$/
 
 // generic / mockup-like: "Iter 1000: Continuity: 2.3e-3  U: 4.1e-4  k: 6.2e-4  epsilon: 8.1e-4"
 const RE_GENERIC_HEAD = /^\s*(?:iter(?:ation)?|step)\s*:?\s*(\d+)\s*:?\s+(.*)$/i
@@ -401,6 +403,8 @@ function parseCompressible(line: string): ParsedLine[] {
 }
 
 function parseDatacentre(line: string): ParsedLine | null {
+  const dir = line.match(RE_DC_WRITTEN)
+  if (dir) return { kind: 'written', dir: dir[1] }
   const m = line.match(RE_DC_HEAD)
   if (!m) return null
   const metrics: Record<string, number> = {}

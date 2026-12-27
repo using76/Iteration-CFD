@@ -20,7 +20,7 @@
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { describeBcType, getModel, IMPLEMENTED_BC_TYPES, isJsonCase, PATCH_FIELDS, PATCH_PRESET_IDS, UiCommandSchema, type BoundaryCondition, type BoundaryConditionType, type BoundaryPatchRow, type BoundaryTable, type PatchBc, type PatchField, type PatchPresetId, type UiCommand } from '@cfd/shared'
+import { describeBcType, getModel, IMPLEMENTED_BC_TYPES, isJsonCase, PATCH_FIELDS, PATCH_PRESET_IDS, roomOf, UiCommandSchema, type BoundaryCondition, type BoundaryConditionType, type BoundaryPatchRow, type BoundaryTable, type PatchBc, type PatchField, type PatchPresetId, type UiCommand } from '@cfd/shared'
 import { parseJsonc } from '../formats/casejsonc.js'
 import { parseBoundaryText } from '../formats/polymesh.js'
 import { caseEdit, isToolResult, previewCaseEdit, type CaseEdit, type CaseEditInput } from './case.js'
@@ -239,6 +239,7 @@ export function planSetPatch(cmd: SetPatchCmd, text: string, relPath: string): S
   const meshKind = polymeshRefusal(json, relPath)
   if (meshKind !== null) return refusal('MESH_KIND', meshKind)
   const name = cmd.patch
+  if (roomOf(json)) return refusal('NO_PATCH', `${relPath} is a data-centre room: its sides are fans, tiles and patches of the case file, each by the name of the side; change them there with case_edit`)
   const names = casePatchNames(json)
   if (!names.includes(name)) {
     return refusal('NO_PATCH', `${relPath} has no patch "${name}"; its patches are: ${names.length ? names.join(', ') : '(none: the case has no mesh.boundaries)'}`, { patches: names })
@@ -471,6 +472,14 @@ function orderFields(names: Iterable<string>): string[] {
  *  When the case is meshed, `meshed` is its polyMesh boundary: each patch gets its face count, and a mesh patch the case does not name is listed after them with no presets (set_patch would refuse it NO_PATCH). A polymesh case names none and is not editable. Pure. */
 export function boundaryTable(json: unknown, relPath: string, meshed: { dir: string; patches: Array<{ name: string; nFaces: number }> } | null = null): BoundaryTable {
   const obj: Json = isObj(json) ? json : {}
+  const room = roomOf(obj)
+  if (room) {
+    const sides = [...new Set(room.patches.map((p) => p.name))].map((name): BoundaryPatchRow => {
+      const at = room.patches.filter((p) => p.name === name)
+      return { name, faces: at.map((p) => p.face), nFaces: meshed?.patches.find((p) => p.name === name)?.nFaces ?? null, kind: at[0].kind || null, preset: null, rule: null, ownRule: null, match: null, fields: {}, presets: [] }
+    })
+    return { path: relPath, format: 'jsonc', editable: false, room: true, meshDir: meshed?.dir ?? null, fields: [], patches: sides }
+  }
   const mesh: Json = isObj(obj.mesh) ? obj.mesh : {}
   const rules: unknown[] = Array.isArray(obj.patches) ? obj.patches : []
   const named = casePatchNames(obj)

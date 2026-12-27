@@ -11,7 +11,7 @@ import { getBinary } from './registry'
 import { speedsLike, type RunSpeed } from './runSpeeds'
 import { TANK_SEA_PEAKS, tankSeaSaid, type TankSeaSaid } from './tankSea'
 import { tankOwnPeriods, type TankOwn } from './tankOwn'
-import { roundUp, TANK_MOVES, TANK_OWN_PERIODS, tankCost, tankExtent, tankLevelAt, tankMoveOwn, tankNeedsFast, tankOwnRounded, tankPeriodClear, tankPeriods, type TankForm, type TankHarmonic, type TankMove } from './tank'
+import { roundUp, TANK_MOVES, TANK_OWN_PERIODS, tankCost, tankExtent, tankLevelAt, tankMoveOwn, tankNeedsFast, tankOwnRounded, tankPeriodClear, tankPeriods, tankSpeeds, type TankForm, type TankHarmonic, type TankMove } from './tank'
 
 export const TANK_MAP_BINARY = 'ofgpu-ultrafast-map'
 /** Its most combinations: ultrafast-mode/src/map.rs MOST_ROWS. */
@@ -270,7 +270,7 @@ export function tankMapTime(f: TankForm, runs: number, verify: TankMapVerify, lo
   const row = (cells: number, endTime: number) => tankMapRowTime(cells, endTime, round)
   const own = speedsLike(speeds, TANK_MAP_BINARY, { round, heat: f.evaporation !== null }, cost.cells).filter((s) => s.endTime !== null)
   if (own.length) {
-    const again = (g: TankForm) => tankCost(g, 0, speeds)
+    const again = (g: TankForm) => tankCost(g, 0, tankSpeeds(g, speeds, false))
     const checked = verify === 'none' ? [0, 0] : verify === 'vof' ? [again(f).accurate.quiet, again(f).accurate.busy] : ([[f, 'quiet'], [f, 'busy']] as const).map(([g, k]) => again(g).fast[k] + again({ ...g, cells: g.cells.map((n) => (n === 1 ? 1 : Math.ceil(n * 1.5))) as TankForm['cells'] }).fast[k])
     const all = own.map((s) => s.rest + runs * s.step * row(cost.cells, f.endTime) / row(s.cells, s.endTime!))
     return { quiet: Math.min(...all) + checks * checked[0], busy: Math.max(...all) + checks * checked[1], now: all[0] + checks * checked[1], measured: true }

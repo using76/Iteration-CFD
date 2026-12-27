@@ -9,7 +9,7 @@ export type RepresentationPreset = 'surface' | 'surfaceEdges' | 'surfaceStreamli
 
 export const REPRESENTATION_PRESETS: readonly RepresentationPreset[] = ['surface', 'surfaceEdges', 'surfaceStreamlines', 'wireframe', 'slice', 'iso', 'outline', 'points']
 
-const NAMED_FIELDS = ['U', 'p', 'p_rgh', 'T', 'k', 'epsilon', 'omega', 'nut', 'rho', 'alpha'] as const
+const NAMED_FIELDS = ['U', 'p', 'p_rgh', 'T', 'k', 'epsilon', 'omega', 'nut', 'rho', 'alpha', 'Yv'] as const
 const COMPONENTS: FieldComponent[] = ['magnitude', 'x', 'y', 'z']
 
 export function fieldOptionValue(name: string, component: FieldComponent | null): string {

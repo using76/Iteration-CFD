@@ -137,13 +137,13 @@ it('the tank page is told of the ofgpu-vof that its run takes: the build of the 
 it('a program is asked once for each build of it, and again when it gave no answer', async () => {
   const exe = path.join(ws.root, 'program.exe')
   await fsp.writeFile(exe, 'one')
-  let [asked, answer] = [0, null as boolean | null]
+  let [asked, answer] = [0, '']
   const ask = async () => (asked++, answer)
   expect([await vofReadsNames(null, ask), await vofReadsNames(path.join(ws.root, 'none.exe'), ask), asked]).toEqual([null, null, 0])
   expect([await vofReadsNames(exe, ask), asked]).toEqual([null, 1])
-  answer = false
+  answer = 'unknown field `fluid`, expected one of'
   expect([await vofReadsNames(exe, ask), await vofReadsNames(exe, ask), asked]).toEqual([false, false, 2])
-  answer = true
+  answer = '"?" is not a fluid known here'
   await fsp.writeFile(exe, 'two, built anew')
   expect([await vofReadsNames(exe, ask), await vofReadsNames(exe, ask), asked]).toEqual([true, true, 3])
 })

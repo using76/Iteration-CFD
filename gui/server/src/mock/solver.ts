@@ -9,7 +9,7 @@ import { driversFor, getModel, isJsonCase, jsonCaseOutputDir, type CaseFormat } 
 import { cartesianToPolyMesh, type CartesianGrid, type CartesianSpec } from '../formats/cartesian.js'
 import { extractCartesianSpec, parseJsonc, readCaseJsonc } from '../formats/casejsonc.js'
 import { formatTimeName } from '../formats/foam.js'
-import { detectLattice, readPolyMesh, type PolyMesh } from '../formats/polymesh.js'
+import { detectLattice, readPolyMesh, writePolyMesh, type PolyMesh } from '../formats/polymesh.js'
 import { polymeshPathOf } from '../tools/polymeshCase.js'
 import { writePvd, type PvdEntry } from '../formats/pvd.js'
 import { writeVtuFromPolyMesh, writeVtuPoints } from '../formats/vtu.js'
@@ -459,7 +459,7 @@ export async function runMockSolver(args: MockArgs, io: SolverIo, env: SolverEnv
   if (c.model !== 'kEpsilon') io.out(`turbulence model: ${c.model}`)
   if (args.has('-permissive')) io.out('permissive: unsupported settings are downgraded to warnings')
 
-  if (binary === 'ofgpu-datacentre') return runDatacentre(c, io, env, noise)
+  if (binary === 'ofgpu-datacentre') return runDatacentre(c, args, io, env, noise)
 
   const transientFlag = args.has('-endTime') || args.has('-deltaT')
   const transient = vof || ((binary === 'ofgpu-plume' || binary === 'ofgpu-buoyant' || binary === 'ofgpu-lowmach') && transientFlag)
@@ -724,10 +724,11 @@ async function runUltrafast(c: LoadedCase, args: MockArgs, io: SolverIo, env: So
   return 0
 }
 
-async function runDatacentre(c: LoadedCase, io: SolverIo, env: SolverEnv, noise: () => number): Promise<number> {
+async function runDatacentre(c: LoadedCase, args: MockArgs, io: SolverIo, env: SolverEnv, noise: () => number): Promise<number> {
+  const json = (await readCaseJsonc(c.caseAbs, c.casePath).then((i) => i.json, () => null)) as { run?: { iterations?: number }; humidity?: unknown } | null
   io.out(`=== ${c.name} ===`)
   io.out('fans: crac1 (curve, 3 points), crac2 (curve, 3 points) | porous jumps: tiles (Darcy-Forchheimer) | humid air on')
-  const iters = c.run ? Math.max(1, Math.round(c.run.endTime / (c.run.deltaT || 1))) : 600
+  const iters = Math.max(1, Math.round(Number(json?.run?.iterations ?? 600)))
   const every = 25
   io.out('')
   io.out(`iterating ${iters} times, relax U 0.7 p 0.3 T 0.7 k 0.7 epsilon 0.7`)
@@ -748,9 +749,21 @@ async function runDatacentre(c: LoadedCase, io: SolverIo, env: SolverEnv, noise:
   io.out('--- fans (S52) ---')
   io.out('  crac1: Q = 0.12000 m^3/s, dp = 12.30 Pa, shaft power 1.5 W')
   io.out('  crac2: Q = 0.20000 m^3/s, dp = 8.00 Pa, shaft power 1.6 W')
-  const dir = path.join(c.outputRoot, c.run ? timeName(c.run.endTime) : String(iters))
-  await fsp.mkdir(path.join(c.outputRootAbs, path.basename(dir)), { recursive: true })
-  io.out(`    written to ${dir}`)
+  if (args.has('-noWrite')) return 0
+  // The mesh and the last state, as SPEC-LIT §55.9 has them: every patch of the file is a `patch`.
+  const time = args.str('-write') ?? String(iters)
+  if (c.spec) await writePolyMesh(path.join(c.outputRootAbs, 'constant', 'polyMesh'), cartesianToPolyMesh(c.grid, { ...c.spec, patchTypes: {} }))
+  const f = analyticFields(c.grid, { uRef: 0.5, thermal: true, vof: false, time: 0, nu: 1.5e-5 })
+  // The air of a room: 291 K where it comes in, 303 K where it is warmest.
+  const [lo, hi] = f.T.reduce(([a, b], v) => [Math.min(a, v), Math.max(b, v)], [Infinity, -Infinity])
+  f.T = f.T.map((v) => 291 + (12 * (v - lo)) / Math.max(hi - lo, 1e-9))
+  const fields = fieldSet(['U', 'p', 'T', 'k', 'epsilon', 'nut'], f)
+  if (json?.humidity) fields.push({ name: 'Yv', data: f.T.map((v) => 0.0075 - 1e-4 * (v - 291)), components: 1 })
+  const dirAbs = path.join(c.outputRootAbs, time)
+  await writeFieldSet(dirAbs, time, fields, c.patches, bcContext(0.5, 1, 1.5e-5, 291.15), io.out)
+  await fsp.writeFile(path.join(dirAbs, 'phi'), 'FoamFile\n{\n    format      ascii;\n    class       surfaceScalarField;\n    object      phi;\n}\n\ndimensions      [0 3 -1 0 0 0 0];\n\ninternalField   uniform 0;\n\nboundaryField\n{\n}\n')
+  io.out('')
+  io.out(`fields written to ${path.join(c.outputRoot, time)} in 0.003 s`)
   return 0
 }
 

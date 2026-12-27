@@ -4,6 +4,8 @@
 // machine at startup. Text parsing (OpenFOAM ASCII, VTU XML) never happens
 // in the browser.
 
+import type { CaseRoom } from './room'
+
 export type DatasetSource = 'cartesian' | 'polymesh' | 'vtu'
 export type GeometryFidelity = 'exact' | 'proxy'
 export type UpAxis = 'y' | 'z'
@@ -128,6 +130,8 @@ export interface ViewerDataset {
   meta: Record<string, string | number | boolean>
   /** Notes for the person at the screen collected while reading (e.g. proxy geometry, skipped files). */
   warnings: ViewerNote[]
+  /** Of a data-centre room: what its patches and racks are, and where it opens cut (GUI-23). */
+  room?: CaseRoom
 }
 
 /** A note the server writes for the screen, in both its languages. */

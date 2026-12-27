@@ -22,7 +22,7 @@ import {
   type ViewerResult,
   type ViewerState,
 } from '@cfd/shared'
-import { defaultFieldOf } from '@cfd/shared'
+import { openingFieldOf, type CaseRoom } from '@cfd/shared'
 import { DatasetLoader, LoadError, scopedKey, type LoadedDataset, type LoaderOptions } from '../data/DatasetLoader'
 import type { DatasetTransport } from '../data/transport'
 import { colormapTable, effectiveRange, type ColorTable } from '../gpu/colormaps'
@@ -30,6 +30,7 @@ import type { BlobProvider, Compute } from '../worker/Compute'
 import type { ComputeRequest, ComputeResult, FieldRef } from '../worker/protocol'
 import { minPositive, scalarOf, scalarRange, type MapperSpec, type ScalarTransform } from '../worker/sampling'
 import { lineSeeds, planeSeeds } from '../worker/streamlines'
+import { PRESET_IDS } from '../ui/representation'
 import { AXIS_INDEX, DEFAULT_DISPLAY, summarize, type CameraPose, type ClipBox, type DisplaySettings, type FieldSelection, type LayerEntry, type LayerSpec, type SlicePosition, type ViewerTool } from './model'
 import type { LegendSpec, SceneView, SurfaceColoring } from './SceneView'
 
@@ -107,6 +108,8 @@ export class ViewerController {
   private message: string | null = null
   /** What the message says when it is notes: both languages, for the screen. */
   private notes: ViewerNote[] = []
+  /** The representation there was before a room set its own for itself (openRoom); null when none did. */
+  private beforeRoom: DisplaySettings['representation'] | null = null
   private queue: Promise<unknown> = Promise.resolve()
   private readonly listeners = new Set<Listener>()
   private readonly mountWaiters: ((mounted: boolean) => void)[] = []
@@ -384,6 +387,8 @@ export class ViewerController {
       this.coloring = null
       this.mapper = null
       this.displayRange = null
+      if (this.beforeRoom) this.display.representation = this.beforeRoom
+      this.beforeRoom = null
       this.observedRanges.clear()
       this.speedRanges.clear()
       this.cuts.clear()
@@ -391,7 +396,7 @@ export class ViewerController {
       this.streams.clear()
       this.timeIndex = this.resolveTime(cmd.timeIndex ?? 'last')
       this.display.patches = this.defaultPatches()
-      const wanted = cmd.field ?? defaultFieldOf(ds.manifest.fields.map((f) => f.name))
+      const wanted = cmd.field ?? openingFieldOf(ds.manifest)
       const info = this.findField(wanted) ?? ds.manifest.fields[0] ?? null
       this.field = info ? selectionFor(info) : null
       const fallbackNote =
@@ -405,6 +410,7 @@ export class ViewerController {
         this.view.setClipBox(null)
       }
       await this.refreshColoring()
+      if (cmd.field == null && ds.manifest.room && info) await this.openRoom(ds.manifest.room)
       this.prefetchNeighbours()
       this.applyCamera({ preset: 'fit', position: null, target: null, projection: null })
       // With nothing to show at all the result's own words are the reason, and "not there" says no more.
@@ -414,6 +420,13 @@ export class ViewerController {
     } finally {
       this.setLoading(false, null)
     }
+  }
+
+  /** How a data-centre room opens when no field is asked for: the toolbar's "slice", at the height of the racks' inlets. */
+  private async openRoom(room: CaseRoom): Promise<void> {
+    this.beforeRoom = this.display.representation
+    await this.setRepresentation({ type: 'setRepresentation', mode: 'outline' })
+    await this.addSlice({ type: 'addSlice', id: PRESET_IDS.slice, ...room.cut })
   }
 
   private resolveTime(index: number | 'last'): number {

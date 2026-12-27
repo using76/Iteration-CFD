@@ -2,7 +2,7 @@
 // and extraction of the parts the GUI needs.
 import fs from 'node:fs/promises'
 import { parse as parseJsoncText, printParseErrorCode, type ParseError } from 'jsonc-parser'
-import { jsonCaseOutputDir } from '@cfd/shared'
+import { jsonCaseOutputDir, roomOf } from '@cfd/shared'
 import { BOX_FACES, type AxisGrading, type BoxFace, type CartesianRegion, type CartesianSpec } from './cartesian.js'
 
 export interface JsoncParseError {
@@ -192,6 +192,15 @@ export function extractCartesianSpec(json: unknown): CartesianSpec | null {
   return { bounds: { min, max }, cells: [cells[0], cells[1], cells[2]], grading, boundaries, regions, cyclic, patchTypes }
 }
 
+/** The block of a data-centre room (.dc.jsonc): its box, its cells and its six sides, walls told from openings. */
+function extractRoomSpec(json: unknown): CartesianSpec | null {
+  const room = roomOf(json)
+  if (!room || !isObject(json) || !isObject(json.room)) return null
+  const boundaries = Object.fromEntries(room.patches.map((p) => [p.face, p.name]))
+  const spec = extractCartesianSpec({ mesh: { ...json.room, kind: 'cartesian', boundaries } })
+  return spec && { ...spec, patchTypes: Object.fromEntries(room.patches.map((p) => [p.name, p.wall ? 'wall' : (KIND_TO_TYPE[p.kind] ?? 'patch')])) }
+}
+
 function extractMechanics(v: unknown): CaseMechanicsInfo | null {
   if (!isObject(v)) return null
   let material: CaseMechanicsInfo['material'] = null
@@ -260,10 +269,10 @@ export function caseInfoFromText(text: string, relPath: string): CaseJsoncInfo {
     json,
     errors,
     name: obj ? str(obj.name) : null,
-    mesh: extractCartesianSpec(json),
+    mesh: extractCartesianSpec(json) ?? extractRoomSpec(json),
     turbulenceKind: turbulence ? str(turbulence.kind) : null,
     model: turbulence ? str(turbulence.model) : null,
-    gravity: physics ? vec3(physics.gravity) : null,
+    gravity: physics ? vec3(physics.gravity) : obj && isObject(obj.air) ? vec3(obj.air.gravity) : null,
     run: run && typeof run.endTime === 'number' && typeof run.deltaT === 'number' ? { endTime: run.endTime, deltaT: run.deltaT } : null,
     output: obj && obj.output !== undefined ? obj.output : null,
     outputDir: jsonCaseOutputDir(relPath),

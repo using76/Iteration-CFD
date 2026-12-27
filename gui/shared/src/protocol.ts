@@ -454,6 +454,8 @@ export interface BoundaryTable {
   path: string
   format: 'jsonc' | 'foamDir'
   editable: boolean
+  /** A data-centre room: its sides are fans, tiles and patches of the case, and are changed there. */
+  room?: boolean
   /** The case directory whose constant/polyMesh/boundary the face counts come from; null when the case is not meshed yet. */
   meshDir: string | null
   /** The field columns, in PATCH_FIELDS order then by name. */
@@ -1127,7 +1129,7 @@ export interface ResultsResponse {
   hasPolyMesh: boolean
   hasVtu: boolean
   times: Array<{ label: string; value: number; fields: string[] }>
-  /** Time folders of an earlier run of this case, and its files in a folder that both wrote (`0.5/T`): on disk, and not among `times`. */
+  /** Time folders of an earlier run of this case and of a run on another mesh, and its files in a folder that both wrote (`0.5/T`): on disk, and not among `times`. */
   leftOut: string[]
   vtk: Array<{ path: string; kind: 'pvd' | 'vtu' | 'vtp' | 'vti' }>
   cellCount: number | null

@@ -89,6 +89,7 @@ const line = async (name, args) => {
 const tank = 'cases/sloshingTank.jsonc'
 for (const [name, args, want] of [
   ['ofgpu_solve', { solver: 'vof', casePath: tank, endTime: 0.5, tankHistory: true }, `$ ofgpu-vof ${tank} -endTime 0.5 -tankHistory`],
+  ['ofgpu_solve', { solver: 'vof', casePath: tank, graph: true }, `$ ofgpu-vof ${tank} -graph`],
   ['ofgpu_solve', { solver: 'ultrafast', casePath: tank, cells: [50, 40, 1], writeInterval: 0.1 }, `$ ofgpu-ultrafast ${tank} -cells 50 40 1 -write 0.1`],
   ['ofgpu_solve', { solver: 'compressible', casePath: 'cases/sodShockTube.jsonc', iterations: 50 }, '$ ofgpu-compressible cases/sodShockTube.jsonc -iters 50 -reportEvery 5'],
   ['ofgpu_solve', { solver: 'vof', casePath: tank, endTime: 0.5, monitor: tank }, `$ ofgpu-vof ${tank} -endTime 0.5 -monitor ${tank}`],

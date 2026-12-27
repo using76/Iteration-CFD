@@ -48,6 +48,10 @@ describe('GUI-14: a run is timed', () => {
       const again = await createRunManager({ config: ws.config })
       expect(again.speeds()).toEqual(runs.speeds())
       await again.shutdown()
+      // GUI-23: one with -graph is kept as such.
+      expect(kept.tank).not.toHaveProperty('graph')
+      await runs.wait((await runs.start({ binary: 'ofgpu-vof', casePath: 'cases/secretName.jsonc', positionals: [], args: [{ flag: '-graph', value: true }], label: null })).id, { maxMs: 20_000 })
+      expect(runs.speeds()[0]).toMatchObject({ step: 0.25, tank: { heat: false, graph: true } })
     } finally {
       await runs.shutdown()
       await ws.cleanup()

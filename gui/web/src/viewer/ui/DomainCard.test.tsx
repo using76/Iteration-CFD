@@ -14,6 +14,17 @@ function render(locale: 'en' | 'ko', hidden?: string[]): string {
   return renderToStaticMarkup(<DomainCard locale={locale} manifest={manifest} projection="perspective" onToggleProjection={noop} {...props} />)
 }
 
+describe('DomainCard of a room (GUI-23)', () => {
+  const side = (name: string, kind: string, wall = false) => ({ name, face: 'xmin' as const, kind, wall })
+  const room = { patches: [side('west', 'adiabaticWall', true), side('floor', 'tile'), side('door', 'tile'), side('top', 'fan'), side('window', 'fixedPressure')], racks: ['A1', 'A2'], cut: { axis: 'z' as const, position: 1 } }
+  const of = (locale: 'en' | 'ko') => renderToStaticMarkup(<DomainCard locale={locale} manifest={{ ...manifest, room }} projection="perspective" onToggleProjection={noop} />).replace(/<[^>]+>/g, '|')
+  it('says which sides are walls, fans, tiles and openings, and names the racks', () => {
+    for (const w of ['Walls:| west', 'Fans:| top', 'Tiles and grilles:| floor, door', 'Openings:| window', 'Racks:| A1, A2']) expect(of('en')).toContain(w)
+    for (const w of ['벽:| west', '팬:| top', '타일·그릴:| floor, door', '열린 면:| window', '랙:| A1, A2']) expect(of('ko')).toContain(w)
+    expect(render('en')).not.toContain('Racks')
+  })
+})
+
 describe('DomainCard hidden patches', () => {
   it('names the hidden patches', () => {
     const html = render('en', ['xmin', 'ymin'])

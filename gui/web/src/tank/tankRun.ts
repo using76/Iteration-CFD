@@ -16,5 +16,8 @@ export function tankRunArgs(action: TankAction, form: TankForm, frames: number, 
   return [tankNeedsFast(form) ? { flag: '-fine', value: true } : { flag: '-with', value: 'ofgpu-vof' }, { flag: '-lang', value: locale }]
 }
 
+/** "Accurate" with each step as one graph where the server says that its program takes this case so (GUI-23): the same numbers, sooner. The case may have changed since a run that is started again. */
+export const tankRunGraph = (action: TankAction, args: Args, reply: Pick<TankCaseReply, 'accurateGraph'> | null): Args => (action === 'accurate' ? [...args.filter((a) => a.flag !== '-graph'), ...(reply?.accurateGraph ? [{ flag: '-graph', value: true }] : [])] : args)
+
 /** The build a button asks for: "Accurate" runs the ofgpu-vof the page was told of. The other two have one build. */
 export const tankRunBuild = (action: TankAction, reply: Pick<TankCaseReply, 'accuratePrecision'> | null): { precision?: RunPrecision } => (action === 'accurate' && reply ? { precision: reply.accuratePrecision } : {})

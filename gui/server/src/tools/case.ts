@@ -654,7 +654,7 @@ export function broadcastProblems(ctx: ToolContext, relPath: string, problems: P
 
 function jsoncSummary(info: CaseJsoncInfo) {
   const json = isObject(info.json) ? info.json : {}
-  const patches = Array.isArray(json.patches) ? json.patches.filter(isObject).map((p) => ({ match: String(p.match ?? ''), kind: p.kind === undefined ? null : String(p.kind) })) : []
+  const patches = Array.isArray(json.patches) ? json.patches.filter(isObject).map((p) => ({ match: String(p.match ?? p.patch ?? ''), kind: p.kind === undefined ? null : String(p.kind) })) : []
   const cellsOf = (spec: { cells: [number, number, number] }): number => spec.cells[0] * spec.cells[1] * spec.cells[2]
   const mesh = isObject(json.mesh) ? json.mesh : null
   return {

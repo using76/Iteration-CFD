@@ -542,6 +542,19 @@ export async function readFoamFieldHeader(filePath: string): Promise<FoamFieldHe
   return headerFromDict(parser.headerDict, parser.dimensions)
 }
 
+/** The number of values a field file says it holds; null for a uniform one, which fits any mesh, and where it says none. */
+export async function fieldFileCount(filePath: string): Promise<number | null> {
+  const fh = await fs.open(filePath, 'r')
+  try {
+    const buf = Buffer.alloc(8192)
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0)
+    const m = /\binternalField\s+nonuniform\s+List<\w+>\s*(\d+)\s*[({]/.exec(buf.toString('latin1', 0, bytesRead))
+    return m ? Number(m[1]) : null
+  } finally {
+    await fh.close()
+  }
+}
+
 function assemble(parser: FieldParser, name: string, nCells: number | null): FoamField {
   const header = headerFromDict(parser.headerDict, parser.dimensions)
   const fieldName = header.object || name

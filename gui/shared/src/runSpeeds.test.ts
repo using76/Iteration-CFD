@@ -2,7 +2,7 @@
 // No GPL-licensed source was consulted.
 // GUI-14 2: the time told before a run, from the finished runs of this computer.
 import { describe, expect, it } from 'vitest'
-import { newTankCase, newTankForm, runCost, runExpectedWords, runSpeedOf, speedsLike, tankCost, tankExample, tankKindOf, tankMapTime, tankNotes, tankSummary, withTankEvaporation, withTankShape, type RunSpeed } from './index'
+import { newTankCase, newTankForm, runCost, runExpectedWords, runSpeedOf, speedsLike, tankCost, tankExample, tankKindOf, tankMapTime, tankNotes, tankSpeeds, tankSummary, vofTakesGraph, withTankClosed, withTankEvaporation, withTankShape, type RunSpeed } from './index'
 
 const parseJsoncish = (t: string) => JSON.parse(t.replace(/^\s*\/\/.*$/gm, '')) as unknown
 const box = newTankForm()
@@ -57,6 +57,42 @@ describe('the time told before a run', () => {
     expect(said([vof])).not.toBe(said([]))
     expect(JSON.stringify(tankSummary(box, [speed()]))).toContain('measured on this computer')
     expect(tankExample('shipHydrogen').form.shape).not.toBe('box')
+  })
+})
+
+describe('GUI-23: ofgpu-vof with each step as one graph', () => {
+  it('is a kind of its own: told from runs with -graph, where there is none from those without, and those never from it', () => {
+    const run = (step: number, graph: boolean, more = 1) => speed({ program: 'ofgpu-vof', cells: cells * more, step, tank: { round: false, heat: box.evaporation !== null, pressure: 'DIC', ...(graph ? { graph } : {}) } })
+    const told = (graph: boolean, ...s: RunSpeed[]) => tankCost(box, 0, tankSpeeds(box, s, graph)).accurate
+    const [slow, fast] = [run(0.2, false), run(0.05, true)]
+    expect(told(true, fast, slow)).toEqual(tankCost(box, 0, [fast]).accurate)
+    expect(told(false, fast, slow)).toEqual(tankCost(box, 0, [slow]).accurate)
+    // Nothing measured of it: the time without it, and without any run the table's.
+    expect(told(true, slow)).toEqual(told(false, slow))
+    expect(told(true, run(0.05, true, 9), slow)).toEqual(told(false, slow))
+    expect(told(false, fast)).toEqual(tankCost(box).accurate)
+    expect(told(true)).toEqual(tankCost(box).accurate)
+    // The fast program's runs are left as they are, and a map checks its rows without the graph.
+    expect(tankCost(box, 0, tankSpeeds(box, [speed(), fast], true)).fast).toEqual(tankCost(box, 0, [speed()]).fast)
+    const map = speed({ program: 'ofgpu-ultrafast-map', steps: 20, step: 1.5, rest: 2, endTime: box.endTime })
+    expect(tankMapTime(box, 100, 'vof', null, [map, fast, slow])).toEqual(tankMapTime(box, 100, 'vof', null, [map, slow]))
+  })
+  it('the cases that the program takes with it', () => {
+    const of = (edit: (c: any) => void = () => {}, f = withTankEvaporation(box, false)) => {
+      const c = parseJsoncish(newTankCase(f)) as any
+      edit(c)
+      return vofTakesGraph(c)
+    }
+    expect([of(), of(undefined, box), of((c) => (c.numerics.algorithm.outerCorrectors = 1)), of((c) => (c.vof.gasSpace = null))]).toEqual([true, true, true, true])
+    expect([
+      of((c) => (c.numerics.ddt = 'backward')), of((c) => (c.numerics.algorithm.outerCorrectors = 2)), of((c) => (c.vof.marangoni = { dSigmaDT: -1e-4 })),
+      of((c) => (c.turbulence = { kind: 'RAS', model: 'kEpsilon' })), of(undefined, withTankClosed(box, true)),
+      of((c) => (c.numerics.solvers.find((s: any) => new RegExp(`^(${s.match})$`).test('p_rgh')).preconditioner = 'GAMG')),
+      of((c) => c.numerics.solvers.unshift({ match: 'U', solver: 'GAMG', preconditioner: 'none', tolerance: 1e-7 })),
+    ]).toEqual(Array(7).fill(false))
+    // GAMG on a field that this program does not solve is not in its way.
+    expect(of((c) => c.numerics.solvers.unshift({ match: 'k', solver: 'GAMG', preconditioner: 'none', tolerance: 1e-7 }))).toBe(true)
+    expect([vofTakesGraph({ mesh: {} }), vofTakesGraph(null)]).toEqual([false, false])
   })
 })
 

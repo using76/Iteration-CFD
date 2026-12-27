@@ -75,7 +75,7 @@ function told(changes: readonly PressureChange[], placed: Placed, count: number)
   const edits = changes.map((c) => (c.own ? `an entry of its own for ${c.field} before ${placed.entries[c.entry].at}, with the tolerances of that one` : `${placed.entries[c.entry].at}`))
   return {
     pointer: `${e.at}/preconditioner`,
-    message: `the mesh is a full box of cells, so the pressure can be solved faster by preconditioner "${CARTESIAN_MG}" with solver "PCG"${count >= MG_MANY_CELLS ? ': about 3 to 7 times faster an iteration on large meshes' : ''}, and still to the tolerance in the file (a steady run that has not converged, or a flow that never settles, may still part from the run with DIC). Offer it and change it only if the user agrees: ${edits.join('; ')}. Not for a run with -graph, which refuses it, or with -rigidBody, where it is untried (SPEC-LIT 20.18)`,
+    message: `the mesh is a full box of cells, so the pressure can be solved faster by preconditioner "${CARTESIAN_MG}" with solver "PCG"${count >= MG_MANY_CELLS ? ': about 3 to 7 times faster an iteration on large meshes' : ''}, and still to the tolerance in the file (a steady run that has not converged, or a flow that never settles, may still part from the run with DIC). Offer it and change it only if the user agrees: ${edits.join('; ')}. Not for a run with -graph, which refuses it in every program but ofgpu-vof, or with -rigidBody, where it is untried (SPEC-LIT 20.18)`,
   }
 }
 

@@ -21,6 +21,29 @@ describe('the field a result opens with', () => {
   })
 })
 
+describe('a data-centre room (GUI-23)', () => {
+  const room = { patches: [], racks: ['A1'], cut: { axis: 'z' as const, position: 0.4 } }
+  const open = async (field: string | null) => {
+    const ds = buildSyntheticChannel({ dims: [24, 12, 8] })
+    ds.manifest.fields.find((f) => f.name === 'p')!.name = 'T'
+    ds.manifest.room = room
+    const c = new ViewerController({ transport: new SyntheticTransport([ds, buildSyntheticChannel({ dims: [24, 12, 1] })]), createCompute: (provider) => new InlineCompute(provider), requireMount: false, loader: { pollMs: 1, sleep: async () => {} } })
+    return { c, state: (await c.execute({ type: 'load', path: SYNTHETIC_CHANNEL_PATH, timeIndex: null, field })).state! }
+  }
+  it('opens cut at the height of the inlets of its racks and coloured by T, inside the outline of its box', async () => {
+    const { c, state } = await open(null)
+    expect([state.field, state.representation, state.layers.map((l) => [l.id, l.type])]).toEqual(['T', 'outline', [['preset-slice', 'slice']]])
+    expect(c.layers.get('preset-slice')!.spec).toMatchObject({ axis: 'z', position: 0.4 })
+    // What the room set for itself is not left to the next result.
+    const next = (await c.execute({ type: 'load', path: SYNTHETIC_CHANNEL_2D_PATH, timeIndex: null, field: null })).state!
+    expect([next.field, next.representation, next.layers]).toEqual(['U', 'surface', []])
+  })
+  it('a field that is asked for is shown as it was asked', async () => {
+    const { state } = await open('U')
+    expect([state.field, state.representation, state.layers]).toEqual(['U', 'surface', []])
+  })
+})
+
 describe('a tank inside its block (GUI-03)', () => {
   const tank = () => {
     const ds = buildSyntheticChannel({ dims: [24, 12, 8] })

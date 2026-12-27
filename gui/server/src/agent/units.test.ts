@@ -5,6 +5,7 @@ import { BINARIES, DEFAULT_SESSION_SETTINGS, TOOL_NAMES, type RunInfo, type Serv
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { STATIC_SYSTEM } from '../prompts/system.js'
 import { runStart } from '../tools/run.js'
+import { tankRead } from '../tools/tank.js'
 import { buildStreamParams } from './anthropic.js'
 import { createApprovalManager } from './approvals.js'
 import { classifyTool, parsePolicyOverrides } from './policy.js'
@@ -292,6 +293,13 @@ describe('prompt', () => {
     expect(STATIC_SYSTEM).toMatch(/GAMG .*: ofgpu-buoyant p, ofgpu-vof p_rgh, ofgpu-lowmach p/)
     for (const w of ['InterfaceHeat', 'tankHistory.csv', 'ofgpu-ultrafast-verify', 'verify.md', 'vof.tank', 'marangoni', 'vof.fluid', 'vof.pressure', 'tank_fluid', 'normalHydrogen', 'writeNumbers']) expect(STATIC_SYSTEM).toContain(w)
     expect(STATIC_SYSTEM).toMatch(/and the optional species, chemistry, combustion, radiation, parcels, dust, vent and vof blocks/)
+  })
+
+  it('GUI-23: says that the data-centre program writes its room and how to look at it, and when a tank goes with -graph', () => {
+    expect(STATIC_SYSTEM).toMatch(/ofgpu-datacentre writes the mesh and its last state.*Yv.*viewer_command load <stem>_jsonc/)
+    expect(STATIC_SYSTEM).toMatch(/run_start ofgpu-vof, with the flag -graph when tank_read's accurateGraph is true/)
+    expect(STATIC_SYSTEM).toMatch(/not with -graph \(ofgpu-vof takes the two together\)/)
+    expect(tankRead.description).toContain('accurateGraph')
   })
 
   it('volatile context lists runs in a parseable form and folds into the user turn', () => {

@@ -94,6 +94,10 @@ describe('datacentre (datacentre.rs:546)', () => {
     expect(m.kind).toBe('metric')
     expect(m.kind === 'metric' && m.rec.metrics).toEqual({ 'crac1.Q': 0.1234, 'crac1.dp': 12.3, 'crac2.Q': 0.2, 'crac2.dp': 8 })
   })
+  it('GUI-23: the folder of the last state is a written one, however the program spells it', () => {
+    expect(classifyLine('fields written to cases\\room.dc_jsonc\\60 in 0.064 s', 'datacentre')).toEqual([{ kind: 'written', dir: 'cases\\room.dc_jsonc\\60' }])
+    expect(classifyLine('fields written to cases/a in b_jsonc/last in 1.250 s', 'datacentre')).toEqual([{ kind: 'written', dir: 'cases/a in b_jsonc/last' }])
+  })
 })
 
 describe('common lines', () => {

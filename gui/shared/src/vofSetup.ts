@@ -3,6 +3,7 @@
 // GUI-22: what ofgpu-vof refuses of a .jsonc as it sets up its run, and the schema lets through: the step, the alpha settings,
 // the blocks of other programs, and the numbers of its models (SPEC-LIT 20.2, 20.8 to 20.12, 20.16; rust/src/io/case_vof.rs,
 // VofControls::validate of rust/src/vof.rs), in its words. `alone`: ofgpu-ultrafast does not read the key and takes the case.
+import { governing, jsoncSolves } from './pressureSolve'
 import type { TankGasFault } from './tankGas'
 
 type Json = Record<string, unknown>
@@ -105,4 +106,19 @@ export function vofSetupFaults(json: unknown): { alone: TankGasFault[]; both: Ta
     }
   }
   return out
+}
+
+/**
+ * Whether ofgpu-vof takes the case with -graph, each step sent to the card as one graph (GUI-23; Vof::enable_step_graph of
+ * rust/src/vof_step_graph.rs). What else it refuses no .jsonc can state: the single build, a fixed number of iterations, and the
+ * boundary conditions weighted by the phase fraction. A closed tank (vof.gasSpace) runs without it.
+ */
+export function vofTakesGraph(json: unknown): boolean {
+  const doc = obj(json)
+  if (!isObj(doc.vof)) return false
+  const numerics = obj(doc.numerics)
+  const outer = obj(numerics.algorithm).outerCorrectors
+  const { entries } = jsoncSolves(json, null)
+  const gamg = ['p_rgh', 'U', 'T'].map((name) => entries[governing(entries, name)]).some((e) => e?.solver === 'GAMG' || e?.preconditioner === 'GAMG')
+  return !(gamg || stated(doc.turbulence) || stated(doc.vof.marangoni) || stated(doc.vof.gasSpace) || (num(outer) && outer > 1) || (typeof numerics.ddt === 'string' && /\bbackward\b/.test(numerics.ddt)))
 }

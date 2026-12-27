@@ -10,7 +10,7 @@ import { TankFormView, wallTime, type TankFluids } from './TankFormView'
 import { range, strokes, tickLabels, ticks } from './TankPlot'
 import { evaporation, plotLines, TankResultsView, TankVerifyView } from './TankResultsView'
 import { keepsTank, tankViewCommands } from './tankView'
-import { tankRunArgs, tankRunBuild } from './tankRun'
+import { tankRunArgs, tankRunBuild, tankRunGraph } from './tankRun'
 
 const ko = ((k: UiKey, p?: Record<string, string | number>) => tx('ko', k, p)) as Translate
 const en = ((k: UiKey, p?: Record<string, string | number>) => tx('en', k, p)) as Translate
@@ -209,6 +209,11 @@ describe('the buttons', () => {
     // C603: the run is the ofgpu-vof that the page was told of; the other two have one build.
     expect((['accurate', 'fast', 'verify'] as const).map((a) => tankRunBuild(a, { accuratePrecision: 'single' }))).toEqual([{ precision: 'single' }, {}, {}])
     expect(tankRunBuild('accurate', null)).toEqual({})
+    // GUI-23: with -graph where the server says that this program takes this case with it, also when a run is started again.
+    const graph = (action: 'fast' | 'accurate' | 'verify', accurateGraph: boolean, args = tankRunArgs(action, f, 30, 'ko')) => tankRunGraph(action, args, { accurateGraph }).filter((a) => a.flag === '-graph').length
+    expect([graph('accurate', true), graph('accurate', false), graph('fast', true), graph('verify', true)]).toEqual([1, 0, 0, 0])
+    expect([graph('accurate', true, [{ flag: '-graph', value: true }]), graph('accurate', false, [{ flag: '-graph', value: true }])]).toEqual([1, 0])
+    expect(tankRunGraph('accurate', tankRunArgs('accurate', f, 30, 'ko'), null)).toEqual(tankRunArgs('accurate', f, 30, 'ko'))
     expect(tankRunArgs('accurate', f, 0, 'ko').map((a) => a.flag)).not.toContain('-writeInterval')
     // C402: all the digits, or the last picture falls a sliver before the end.
     for (const endTime of [10, 1.4, 7.3]) expect(30 * Number(tankRunArgs('fast', { ...form, endTime }, 30, 'ko')[0].value)).toBeCloseTo(endTime, 13)

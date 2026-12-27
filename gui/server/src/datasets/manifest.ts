@@ -7,6 +7,7 @@ import path from 'node:path'
 import type { BlobRef, FieldInfo, FieldTimeInfo, PatchInfo, StructuredGridInfo, SurfaceInfo, TimeStepInfo, UpAxis, ViewerNote } from '@cfd/shared'
 import type { CartesianGrid } from '../formats/cartesian.js'
 import { emptyBounds, extendBounds, type Bounds, type SurfaceGeometry } from '../formats/geometry.js'
+import { fieldFileCount } from '../formats/foam.js'
 import { readPvd } from '../formats/pvd.js'
 import { listResultTimes, fieldTimeFallback, type ResultRoot, type TimeDirInfo } from '../formats/results.js'
 import { readVtuInfo, type VtuArrayInfo } from '../formats/vtu.js'
@@ -38,7 +39,7 @@ export interface TimeSeries {
   fingerprint: string[]
 }
 
-const UNITS: Record<string, string> = { U: 'm/s', T: 'K', p: 'm^2/s^2', p_rgh: 'm^2/s^2', k: 'm^2/s^2', epsilon: 'm^2/s^3', omega: '1/s', nut: 'm^2/s', nuTilda: 'm^2/s', rho: 'kg/m^3', alpha: '-', phi: 'm^3/s', u: 'm', magU: 'm', sigma: 'Pa', vonMises: 'Pa', sigmaPrincipal: 'Pa' }
+const UNITS: Record<string, string> = { U: 'm/s', T: 'K', p: 'm^2/s^2', p_rgh: 'm^2/s^2', k: 'm^2/s^2', epsilon: 'm^2/s^3', omega: '1/s', nut: 'm^2/s', nuTilda: 'm^2/s', rho: 'kg/m^3', Yv: 'kg/kg', alpha: '-', phi: 'm^3/s', u: 'm', magU: 'm', sigma: 'Pa', vonMises: 'Pa', sigmaPrincipal: 'Pa' }
 
 export function fieldUnit(name: string): string | null {
   return UNITS[name] ?? null
@@ -165,19 +166,32 @@ export async function vtuSeries(root: ResultRoot): Promise<TimeSeries> {
   return { kind: 'vtu', times, fields, warnings, fingerprint }
 }
 
-/** Foam time directories when there are any, else the VTK series, else an empty series. */
-export async function scanSeries(root: ResultRoot): Promise<TimeSeries> {
+/** The time folders that are of the mesh with so many cells, and those of a run on another one (C611). */
+export async function timesOnMesh(dirs: TimeDirInfo[], cells: number | null): Promise<{ times: TimeDirInfo[]; other: Array<{ name: string; cells: number }> }> {
+  if (cells === null) return { times: dirs, other: [] }
+  const held = await Promise.all(dirs.map((d) => fieldFileCount(path.join(d.abs, d.fields[0])).catch(() => null)))
+  const off = (i: number) => held[i] !== null && held[i] !== cells
+  return { times: dirs.filter((_, i) => !off(i)), other: dirs.flatMap((d, i) => (off(i) ? [{ name: d.name, cells: held[i]! }] : [])) }
+}
+
+/** Foam time directories when there are any, else the VTK series, else an empty series. `cells`: of the mesh they are drawn on, where it is known. */
+export async function scanSeries(root: ResultRoot, cells: number | null = null): Promise<TimeSeries> {
   if (root.kind !== 'vtu' && root.kind !== 'pvd') {
-    const { times, leftOut, oldFiles } = await listResultTimes(root.rootAbs, root.timeDir)
+    const { times: mine, leftOut, oldFiles } = await listResultTimes(root.rootAbs, root.timeDir)
+    const { times, other } = await timesOnMesh(mine, cells)
     const [n, m] = [leftOut.length, oldFiles.length]
     const many = (k: number, what: string) => `${k} ${what}${k > 1 ? 's' : ''}`
     const [ko, en] = [[...(n ? [`폴더 ${n}개`] : []), ...(m ? [`파일 ${m}개`] : [])], [...(n ? [many(n, 'result folder')] : []), ...(m ? [many(m, n ? 'file' : 'result file')] : [])]]
     const note = n + m
       ? [{ ko: `이 케이스를 전에 돌린 결과 ${ko.join('와 ')}는 뺐습니다(파일은 그대로 있습니다).${times.length ? '' : ' 지금 계산은 아직 결과를 쓰지 않았습니다.'}`, en: `${en.join(' and ')} of an earlier run of this case ${n + m > 1 ? 'are' : 'is'} left out (the files are still there)${times.length ? '' : '; the present run has written none yet'}` }]
       : []
-    if (times.length || n) {
+    if (other.length) {
+      const named = (of: string) => other.map((d) => `${d.name}${of.replace('N', String(d.cells))}`).join(', ')
+      note.push({ ko: `다른 격자에서 돌린 결과 폴더는 그리지 않습니다(지금 격자는 ${cells}칸): ${named('(N칸)')}. 파일은 그대로 있습니다.`, en: `result folders of a run on another mesh are not drawn (this one has ${cells} cells): ${named(' (N cells)')}; the files are still there` })
+    }
+    if (times.length || n || other.length) {
       const s = foamSeries(times)
-      return { ...s, kind: times.length ? 'foam' : 'none', warnings: [...note, ...s.warnings], fingerprint: [...s.fingerprint, ...leftOut.map((d) => `-${d.name}`), ...oldFiles.map((f) => `-${f}`)] }
+      return { ...s, kind: times.length ? 'foam' : 'none', warnings: [...note, ...s.warnings], fingerprint: [...s.fingerprint, ...[...leftOut, ...other].map((d) => `-${d.name}`), ...oldFiles.map((f) => `-${f}`)] }
     }
   }
   if (root.vtk.length) return vtuSeries(root)

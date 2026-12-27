@@ -14,6 +14,8 @@ export interface RunSpeedTank {
   heat: boolean
   /** The pressure solver ofgpu-vof is given. */
   pressure: string
+  /** ofgpu-vof with -graph. */
+  graph?: boolean
 }
 export interface RunSpeed {
   program: string

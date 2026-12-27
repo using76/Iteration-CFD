@@ -485,9 +485,10 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
     }
   }
 
-  async function tankOf(casePath: string | null): Promise<RunSpeedTank | null> {
+  async function tankOf(casePath: string | null, args: StartRunOptions['args']): Promise<RunSpeedTank | null> {
     if (!casePath || !isJsonCase(casePath)) return null
-    return readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath).then((c) => tankKindOf(c.json), () => null)
+    const tank = await readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath).then((c) => tankKindOf(c.json), () => null)
+    return tank && args.some((a) => a.flag === '-graph') ? { ...tank, graph: true } : tank
   }
 
   /** Drivers print paths relative to their own cwd, which is the workspace root. */
@@ -546,7 +547,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
         isMeshRun: spec.kind === 'mesh',
         gpuName: gpuMonitor.state().name,
       })
-      const [endTime, tank] = [await endTimeOf(spec.name, casePath, args), await tankOf(casePath)]
+      const [endTime, tank] = [await endTimeOf(spec.name, casePath, args), await tankOf(casePath, args)]
       const plan = await runPlan(config.workspaceRoot, { binary: spec.name, casePath, args, precision })
       const rooms = spec.name === 'ofgpu-datacentre' ? (plan?.steps ?? null) : null
       const info: RunInfo = {

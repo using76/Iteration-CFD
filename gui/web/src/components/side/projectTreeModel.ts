@@ -4,6 +4,7 @@
 // -> Boundaries -> Solver -> Run -> Results, with their children read from the
 // open case. Pure and DOM-free, so uiBridge's select_step and the node tests
 // import it without React; ProjectTree.tsx draws it.
+import { ROOM_FACES, roomOf } from '@cfd/shared'
 
 /** The seven steps, in the tree's order. Their ids are what select_step names. */
 export const STEP_IDS = ['geometry', 'mesh', 'physics', 'boundaries', 'solver', 'run', 'results'] as const
@@ -123,14 +124,20 @@ export function buildProjectTree(json: unknown, locale: 'en' | 'ko' = 'en'): Pro
   const meshKeys: Json = {}
   if (mesh) for (const [k, v] of Object.entries(mesh)) if (k !== 'regions') meshKeys[k] = v
   const sides = mesh && isObj(mesh.boundaries) ? mesh.boundaries : null
-  const meshChildren = sides ? BOX_FACES.filter((f) => sides[f] !== undefined).map((f) => child('mesh', f, { side: f, patch: sides[f] })) : []
+  const room = roomOf(c)
+  const meshChildren = room
+    ? ROOM_FACES.flatMap((f) => room.patches.filter((p) => p.face === f).map((p) => child('mesh', f, { side: f, patch: p.name })))
+    : sides ? BOX_FACES.filter((f) => sides[f] !== undefined).map((f) => child('mesh', f, { side: f, patch: sides[f] })) : []
 
   const physics: ProjectNode[] = []
   if (isObj(c.physics)) for (const [k, v] of Object.entries(c.physics)) physics.push(child('physics', k, v))
   for (const k of ['turbulence', 'air', 'humidity', 'initial']) if (c[k] !== undefined) physics.push(child('physics', k, c[k]))
 
   const rules = Array.isArray(c.patches) ? c.patches : []
-  const boundaries = casePatchNames(c).map((name) => {
+  // A room says what a side is in fans, tiles or patches, each by the side's own name.
+  const said = (name: string) => [c.fans, c.tiles, c.patches].flatMap((l) => (Array.isArray(l) ? l.filter(isObj) : [])).find((r) => r.patch === name)
+  const roomSides = room ? [...new Map(room.patches.map((p) => [p.name, p])).values()].map((p) => child('boundaries', p.name, { name: p.name, ...said(p.name), kind: p.kind })) : []
+  const boundaries = room ? roomSides : casePatchNames(c).map((name) => {
     const i = rules.findIndex((r) => ruleMatches(r, name))
     const r = i >= 0 ? (rules[i] as Json) : null
     return child('boundaries', name, { name, rule: i, match: r?.match ?? null, kind: r?.kind ?? null })

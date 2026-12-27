@@ -119,9 +119,18 @@ stdio로 JSON-RPC를 주고받는 표준 MCP 서버입니다. 실행 명령은
 | `buoyant` | 폴더 | `lowmach`와 같음 |
 | `plume` | 폴더 | `lowmach`와 같고 `output`과 `monitor`는 없음 |
 | `compressible` | 폴더, 기체 물성이 적힌 `*.jsonc` | `iterations`, `checkEvery`, `writeInterval`, `output`, `monitor` |
-| `vof` | 폴더, `vof`가 적힌 `*.jsonc` | `endTime`, `deltaT`, `writeInterval`, `maxCo`, `tankHistory`, `checkEvery`, `output`, `monitor` |
+| `vof` | 폴더, `vof`가 적힌 `*.jsonc` | `endTime`, `deltaT`, `writeInterval`, `maxCo`, `tankHistory`, `graph`, `checkEvery`, `output`, `monitor` |
 | `ultrafast` | `vof`가 적힌 `*.jsonc` | `endTime`, `writeInterval`, `maxCo`, `cells`, `checkEvery` |
 | `cht`, `datacentre` | 전용 `*.jsonc` | 없음. 케이스가 정합니다 |
+
+`vof`의 `graph: true`는 스텝마다 할 일을 한 묶음으로 그래픽카드에 보냅니다. 답은 마지막 비트까지 같고, 칸이 수십만 개까지이거나
+다른 프로그램이 카드를 함께 쓸 때 빨라집니다. 난류 모델, `GAMG`, `backward`, 1보다 큰 `outerCorrectors`, `marangoni`가 있는
+케이스와 단정밀도 빌드는 거절합니다. `datacentre`는 끝나면 격자와 마지막 상태를 `<stem>_jsonc/`에 적습니다.
+
+`graph: true` of `vof` sends each step to the card as one CUDA graph: the same numbers to the bit, sooner on up to some
+hundred thousand cells or on a card that other programs use. It is refused with a turbulence closure, `GAMG`, `backward`,
+`outerCorrectors` above 1 or `marangoni`, and by the single build. `datacentre` writes its mesh and its last state into
+`<stem>_jsonc/` when it is done.
 
 솔버에 없는 항목을 주면 실행하지 않고 그 항목의 이름을 알려 줍니다. `commandOnly: true`를 주면
 실행하지 않고 명령 줄만 돌려줍니다.

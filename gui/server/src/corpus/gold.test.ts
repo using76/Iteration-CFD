@@ -212,7 +212,7 @@ describe('the gold set and its scorer', () => {
     const lines = sliceByAnchors(readFileSync(path.join(REPO, 'rust', 'SPEC-LIT.md'), 'utf8'), '## 52.', '## 56.').split('\n')
     expect(lines[0]?.startsWith('## 52.')).toBe(true)
     expect(lines.some((l) => l.startsWith('## 56.'))).toBe(false)
-    expect(PASSAGES.size).toBe(36)
+    expect(PASSAGES.size).toBe(37)
     for (const key of ['55.1', '55.2', '55.3', '55.4']) expect(PASSAGES.has(key), key).toBe(true)
   })
   it('loads the gold set with no chunk text at all, and still refuses a foreign document', () => {

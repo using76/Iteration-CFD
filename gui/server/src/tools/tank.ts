@@ -12,7 +12,7 @@ import path from 'node:path'
 import {
   DEFAULT_RUN_PRECISION, type RunPrecision, barOf, tankHitTime, tankOwnPeriods, tankSureTime, isJsonCase, isTankNamed, newTankCase, newTankForm, parseTankHistory, readTankForm, tankCellsFor, tankEdits, tankBoilingBar, tankColumnPlaces, tankExtent, tankForceBalance, tankPlaceHasHeight, tankPointOn, tankWallPlaces, TankFormSchema, tankFluidOf, tankLevelAt, tankBoilOff, tankBoilOffCaveat, tankGasStart, tankNotes, tankRunWords, tankSummary, thinTankHistory,
   paOf, TANK_ALIAS, TANK_CRYOGENS, TANK_START_PRESSURE, tankWallHeat, tankWords, Vec3Schema, withTankSea, WALL_U_START, withBoilingDefault, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, withTankWall, withWallOwn, type RunInfo, type TankStill, type TankCryogen, type TankFluidReply, type TankSaturated, type TankWords, type TankCaseReply, type TankCheck, type TankEdit, type TankForm, type TankHistory, type TankHitRule, type TankImpact, type TankWallPlace, type TankPlate, type TankResult, type TankResultKind, type TankResultsReply, type TankSaveReply, type TankVerify,
-  NEAR_BREAKING, tankBegunComment, tankBegunFrom, tankGentleWords, tankGentlyShaken, tankMixed, tankMixingBar, tankMixingWithheld, tankMixingWords, TANK_MIXING_WITHHELD, TANK_WAYS_NO_BOUNDS, withTankMixing, type TankWays, tankMade, tankNumerics, TANK_OLDER, type TankExampleId, TANK_EXAMPLE_IDS, TANK_EXAMPLE_IS, tankExample, TANK_MG, tankTakesMg, withTankPreconditioner, withTankPressure,
+  NEAR_BREAKING, tankBegunComment, tankBegunFrom, tankGentleWords, tankGentlyShaken, tankMixed, tankMixingBar, tankMixingWithheld, tankMixingWords, TANK_MIXING_WITHHELD, TANK_WAYS_NO_BOUNDS, withTankMixing, type TankWays, tankMade, tankNumerics, tankSpeeds, TANK_OLDER, type TankExampleId, TANK_EXAMPLE_IDS, TANK_EXAMPLE_IS, tankExample, TANK_MG, tankTakesMg, vofTakesGraph, withTankPreconditioner, withTankPressure,
 } from '@cfd/shared'
 import { applyEdits, modify } from 'jsonc-parser'
 import { z } from 'zod'
@@ -21,7 +21,7 @@ import { parseJsonc } from '../formats/casejsonc.js'
 import { accurateOutput } from '../formats/tankCopy.js'
 import { readLoads, readPressures } from '../formats/tankTables.js'
 import { findBinary } from '../runs/dispatch.js'
-import { vofReadsNames } from '../runs/vofNames.js'
+import { vofKnows } from '../runs/vofNames.js'
 import { writeWorkspaceFile } from '../workspace/fs.js'
 import { broadcastProblems, compactArrays, validateCaseText } from './case.js'
 import { errorMessage, fail, okResult, type ToolContext, type ToolDef, type ToolResult } from './context.js'
@@ -71,10 +71,13 @@ export async function readCase(text: string, ctx: ToolContext) {
 
 /** `plates`: wait for the own periods with the plates, a second at most; the page asks for them by itself. */
 async function reply(rel: string, text: string, ctx: ToolContext, plates: boolean): Promise<TankCaseReply> {
-  const { read, words } = await readCase(text, ctx)
+  const { json, read, words } = await readCase(text, ctx)
   const own = plates && read.ok ? await tankOwn(read.form, fastProgram(ctx)) : null
-  const accurateNames = ctx.config.demo || (await vofReadsNames(accurateProgram(ctx))) !== false
-  return { path: rel, hash: sha1(text), form: read.ok ? read.form : null, reason: read.ok ? null : read.reason, reasonKo: words?.ko ?? null, notes: read.ok ? tankNotes(read.form, ctx.runs.speeds(), own, accurateNames) : [], summary: read.ok ? tankSummary(read.form, ctx.runs.speeds(), own) : null, begunFrom: tankBegunFrom(text), ...built(ctx), accurateNames }
+  const knows = ctx.config.demo ? { names: true, graph: true } : await vofKnows(accurateProgram(ctx))
+  const accurateNames = knows.names !== false
+  const accurateGraph = knows.graph === true && accuratePrecision(ctx) !== 'single' && vofTakesGraph(json)
+  const speeds = read.ok ? tankSpeeds(read.form, ctx.runs.speeds(), accurateGraph) : []
+  return { path: rel, hash: sha1(text), form: read.ok ? read.form : null, reason: read.ok ? null : read.reason, reasonKo: words?.ko ?? null, notes: read.ok ? tankNotes(read.form, speeds, own, accurateNames) : [], summary: read.ok ? tankSummary(read.form, speeds, own) : null, begunFrom: tankBegunFrom(text), ...built(ctx), accurateNames, accurateGraph }
 }
 
 export async function readTank(input: string, ctx: ToolContext, plates = false): Promise<ToolResult> {
@@ -315,7 +318,7 @@ const ReadSchema = z.object({ path: z.string().describe('Workspace-relative .jso
 export const tankRead: ToolDef<typeof ReadSchema> = {
   name: 'tank_read',
   description:
-    "Read a sloshing tank (a .jsonc case with a vof block) in plain terms: shape and sizes, liquid level, fluids, motion, evaporation, walls (also heat from outside, and a heat of their own), cells. Also computed: volume and mass of the liquid, percent full, the liquid's own first period along and across the ship (plates counted by ofgpu-ultrafast where it is built, and `plates` says so; with plates also the longest), estimated run times, for a tank begun from an example what of it was published and what was our choice (begunFrom: the numbers it began with, not those changed since), whether the force on the tank is computed and the pressure points, and notes (a plate without a hole that parts the tank into closed rooms, which the program refuses, a motion within 20 % of the own period, walls the two programs read differently, what the accurate program cannot run, walls whose heat comes out too small because boiling or rising liquid is not in the program). Lengths are along the ship, across it and up, from the middle of the tank's floor. A case the form cannot show comes back with form null and the reason: use case_read and case_edit there.",
+    "Read a sloshing tank (a .jsonc case with a vof block) in plain terms: shape and sizes, liquid level, fluids, motion, evaporation, walls (also heat from outside, and a heat of their own), cells. Also computed: volume and mass of the liquid, percent full, the liquid's own first period along and across the ship (plates counted by ofgpu-ultrafast where it is built, and `plates` says so; with plates also the longest), estimated run times, for a tank begun from an example what of it was published and what was our choice (begunFrom: the numbers it began with, not those changed since), whether the force on the tank is computed and the pressure points, and notes (a plate without a hole that parts the tank into closed rooms, which the program refuses, a motion within 20 % of the own period, walls the two programs read differently, what the accurate program cannot run, walls whose heat comes out too small because boiling or rising liquid is not in the program), and accurateGraph: whether ofgpu-vof here takes this case with -graph, the same numbers sooner (give run_start the flag then). Lengths are along the ship, across it and up, from the middle of the tank's floor. A case the form cannot show comes back with form null and the reason: use case_read and case_edit there.",
   schema: ReadSchema,
   run: (input, ctx) => readTank(input.path, ctx, true),
 }

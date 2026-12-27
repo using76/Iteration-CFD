@@ -112,7 +112,7 @@ describe('ingest', () => {
     expect(document.accessNote).toBe(doc('speclit-52-55').licenceNote)
     expect(document.importedAt).toBe(stamped)
     console.log(`speclit planIngest: ${chunks.length} chunks`)
-    expect(chunks.length).toBe(40)
+    expect(chunks.length).toBe(41)
   })
 
   test('chunk_ids_are_document_locator_part_and_are_unique', () => {
@@ -151,7 +151,7 @@ describe('ingest', () => {
     }
     console.log(`tier-A ingest counts: ${counts.join(', ')}`)
     expect(TIER_A_ORDER).toEqual(['speclit-52-55', 'coldaisle-dc', 'jrc-coc-2024', 'lbnl-selfbenchmark-2009'])
-    expect(counts).toEqual([40, 12, 9, 7])
+    expect(counts).toEqual([41, 12, 9, 7])
     expect(licences).toEqual([
       'Prosperity Public License 3.0.0',
       'Prosperity Public License 3.0.0',
@@ -180,11 +180,11 @@ describe('ingest', () => {
     const result = ingestDocument(writer, doc('speclit-52-55'), { now: () => 1700000000000 })
     console.log(`store ingest: ${result.chunks} chunks, reingested=${result.reingested}`)
     expect(result.reingested).toBe(false)
-    expect(result.chunks).toBe(40)
+    expect(result.chunks).toBe(41)
     const docCount = debugSql(store, 'SELECT count(*) AS n FROM document')
     expect(Number(docCount[0]!.n)).toBe(1)
     const chunkCount = debugSql(store, 'SELECT count(*) AS n FROM chunk')
-    expect(Number(chunkCount[0]!.n)).toBe(40)
+    expect(Number(chunkCount[0]!.n)).toBe(41)
     const hits = debugSql(
       store,
       `SELECT c.locator AS locator FROM chunk c JOIN chunk_fts ON c.seq = chunk_fts.rowid WHERE chunk_fts MATCH '${ftsQuote('free cooling')}'`,

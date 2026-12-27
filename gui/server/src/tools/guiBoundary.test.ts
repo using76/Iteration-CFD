@@ -321,6 +321,16 @@ describe('the Boundary editor table and its set_patch', () => {
     for (const r of t.patches) expect(r.presets, r.name).toEqual(ALL8.filter((p) => p !== 'empty'))
   })
 
+  it('GUI-23: the sides of a data-centre room, each for what it is; its own blocks are where they are edited', async () => {
+    const json = parse(await fsp.readFile(path.join(REPO_ROOT, 'cases', 'coldAisle.dc.jsonc'), 'utf8'), [], { allowTrailingComma: true })
+    const t = boundaryTable(json, 'cases/a.dc.jsonc', { dir: 'cases/a.dc_jsonc', patches: [{ name: 'westWall', nFaces: 180 }] })
+    expect([t.editable, t.room, t.fields]).toEqual([false, true, []])
+    expect(t.patches.map((r) => [r.name, r.faces[0], r.kind, r.nFaces, r.presets.length])).toEqual([
+      ['westWall', 'xmin', 'adiabaticWall', 180, 0], ['corridorGrille', 'xmax', 'tile', null, 0], ['southWall', 'ymin', 'adiabaticWall', null, 0],
+      ['northWall', 'ymax', 'adiabaticWall', null, 0], ['floorSupply', 'zmin', 'tile', null, 0], ['ceilingReturn', 'zmax', 'fan', null, 0],
+    ])
+  })
+
   it('a wedge side offers only wedge, a one-cell side offers empty, a cyclic half nothing', () => {
     const json = {
       mesh: { cells: [8, 1, 4], wedge: { angle: 5 }, boundaries: { xmin: 'axis', xmax: 'rim', ymin: 'front', ymax: 'back', zmin: 'lo', zmax: 'hi' }, cyclic: [{ a: 'lo', b: 'hi' }] },

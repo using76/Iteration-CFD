@@ -104,6 +104,20 @@ describe('ProjectTree', () => {
     expect(parseCaseText('{ not json')).toBeNull()
   })
 
+  it('GUI-23: the sides of a data-centre room are named for what they are, beside its racks', () => {
+    const tree = buildProjectTree({
+      room: { bounds: { min: [0, 0, 0], max: [1, 1, 1] }, cells: [1, 1, 1], boundaries: { xMin: 'west', zMin: 'floor', zMax: 'top' } },
+      racks: [{ name: 'A1', power: 8000 }], fans: [{ patch: 'top', direction: 'outflow' }], tiles: [{ patch: 'floor', K: 873 }], patches: [{ patch: 'west', kind: 'adiabaticWall' }],
+    })
+    expect(ids(step(tree, 'geometry').children)).toEqual(['geometry/A1'])
+    expect(step(tree, 'mesh').children.map((n) => n.keys)).toEqual([{ side: 'xmin', patch: 'west' }, { side: 'zmin', patch: 'floor' }, { side: 'zmax', patch: 'top' }])
+    expect(step(tree, 'boundaries').children.map((n) => n.keys)).toEqual([
+      { name: 'west', kind: 'adiabaticWall', patch: 'west' },
+      { name: 'floor', kind: 'tile', patch: 'floor', K: 873 },
+      { name: 'top', kind: 'fan', patch: 'top', direction: 'outflow' },
+    ])
+  })
+
   it('the tree from the fixture case has the seven steps with their children', () => {
     const tree = buildProjectTree(parseCaseText(PLUME))
     expect(ids(tree)).toEqual([...STEP_IDS])

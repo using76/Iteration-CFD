@@ -45,6 +45,8 @@ export interface TankCaseReply {
   accuratePrecision: RunPrecision
   /** That ofgpu-vof reads a fluid's name (SPEC-LIT 20.20); false only of an older one that says it does not. */
   accurateNames: boolean
+  /** "Accurate" goes with -graph: that build has the option and takes this case with it. */
+  accurateGraph: boolean
 }
 
 export interface TankSaveReply extends TankCaseReply {

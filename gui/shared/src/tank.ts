@@ -1417,6 +1417,14 @@ export function tankAccurateBar(f: TankForm): 'closed' | 'buoyancy' | 'walls' | 
   return f.evaporation && f.top === 'closed' ? 'sealed' : null
 }
 
+/** The runs that tell of the next "Accurate" of this tank, which goes with -graph or without: those of its own kind, and for one with it, where there is none, those without. */
+export function tankSpeeds(f: TankForm, speeds: readonly RunSpeed[], graph: boolean): RunSpeed[] {
+  const of = (g: boolean) => speeds.filter((s) => s.program === 'ofgpu-vof' && (s.tank?.graph ?? false) === g)
+  const kind = { round: f.shape !== 'box' || f.baffles.length > 0, heat: f.evaporation !== null }
+  const measured = graph && speedsLike(of(true), 'ofgpu-vof', kind, f.cells[0] * f.cells[1] * f.cells[2]).length > 0
+  return [...speeds.filter((s) => s.program !== 'ofgpu-vof'), ...of(measured)]
+}
+
 /** The form in a few lines for the agent: sizes, amounts and periods, computed. */
 export function tankSummary(f: TankForm, speeds: readonly RunSpeed[] = [], counted?: TankOwn | null): Record<string, unknown> {
   const whole = tankVolume(f, tankExtent(f)[2])
