@@ -449,6 +449,9 @@ pub struct LoweredRack {
 #[derive(Debug)]
 pub struct LoweredDcCase {
     pub name: String,
+    /// The block `mesh` was built from: `blockgen::raw_mesh` of it is the
+    /// polyMesh a run writes beside its fields (§55.9).
+    pub block: BlockSpec,
     pub mesh: HostMesh,
     pub air: DcAir,
     /// Kinematic ambient pressures, m^2/s^2 - already divided by `air.rho`.
@@ -942,6 +945,7 @@ impl DcCase {
 
         Ok(LoweredDcCase {
             name: self.name.clone(),
+            block: spec,
             mesh,
             air: self.air,
             fans,

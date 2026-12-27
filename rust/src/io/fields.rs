@@ -1007,6 +1007,20 @@ pub fn write_scalar_field_prec(
     precision: usize,
     collapse_uniform: bool,
 ) -> Result<()> {
+    write_scalar_field_noted(path, f, time, precision, collapse_uniform, "")
+}
+
+/// As [`write_scalar_field_prec`], with `note` under the header, every line
+/// of it a `//` comment: what the names in the file cannot say themselves.
+/// An empty note adds no byte.
+pub fn write_scalar_field_noted(
+    path: &Path,
+    f: &RawScalarField,
+    time: &str,
+    precision: usize,
+    collapse_uniform: bool,
+    note: &str,
+) -> Result<()> {
     let obj = if f.name.is_empty() {
         base_name(path)
     } else {
@@ -1015,6 +1029,11 @@ pub fn write_scalar_field_prec(
 
     let mut out = String::new();
     write_foamfile_header(&mut out, "volScalarField", time, &obj);
+    for line in note.lines() {
+        out.push_str("// ");
+        out.push_str(line);
+        out.push('\n');
+    }
     write_dimensions(&mut out, &f.dimensions);
 
     write_scalar_entry(

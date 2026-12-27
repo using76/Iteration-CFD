@@ -111,17 +111,25 @@ pub enum FoamPayload<'a> {
 pub struct FoamField<'a> {
     pub name: &'a str,
     pub payload: FoamPayload<'a>,
+    /// What the file says of itself under its header; empty for no note.
+    /// Only [`FoamField::noted_scalar`] sets it.
+    note: &'a str,
 }
 
 impl<'a> FoamField<'a> {
     pub fn scalar(name: &'a str, f: &'a RawScalarField) -> Self {
-        Self { name, payload: FoamPayload::Scalar(f) }
+        Self::noted_scalar(name, f, "")
+    }
+    /// A `volScalarField` whose file carries `note` as a comment under its
+    /// header, for what its names cannot say (`fields::write_scalar_field_noted`).
+    pub fn noted_scalar(name: &'a str, f: &'a RawScalarField, note: &'a str) -> Self {
+        Self { name, payload: FoamPayload::Scalar(f), note }
     }
     pub fn vector(name: &'a str, f: &'a RawVectorField) -> Self {
-        Self { name, payload: FoamPayload::Vector(f) }
+        Self { name, payload: FoamPayload::Vector(f), note: "" }
     }
     pub fn surface(name: &'a str, f: &'a RawScalarField) -> Self {
-        Self { name, payload: FoamPayload::Surface(f) }
+        Self { name, payload: FoamPayload::Surface(f), note: "" }
     }
 }
 
@@ -194,7 +202,11 @@ impl ResultWriter for FoamWriter {
             let path = out_dir.join(f.name);
             match &f.payload {
                 FoamPayload::Scalar(raw) => {
-                    crate::io::fields::write_scalar_field(&path, raw, ctx.name)?;
+                    // The precision `write_scalar_field` writes at; without a
+                    // note the bytes are its bytes.
+                    crate::io::fields::write_scalar_field_noted(
+                        &path, raw, ctx.name, 6, true, f.note,
+                    )?;
                 }
                 FoamPayload::Vector(raw) => {
                     crate::io::fields::write_vector_field(&path, raw, ctx.name)?;
@@ -799,6 +811,41 @@ mod tests {
         let text = std::fs::read_to_string(dir.join("0.1").join("p")).expect("read back");
         assert!(text.contains("volScalarField"));
         assert!(text.contains("fixedValue"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A note is `//` lines under the header and nothing else: the file less
+    /// those lines is the file without one, and it reads back the same.
+    #[test]
+    fn a_noted_scalar_field_differs_by_its_comment_lines_alone() {
+        let dir = tmp("foam_note");
+        let mut p = RawScalarField::default();
+        p.dimensions = "[0 2 -2 0 0 0 0]".to_string();
+        p.internal = vec![1.0, 2.0];
+        let m = mesh_2x1x1();
+        let foam = [
+            FoamField::scalar("p", &p),
+            FoamField::noted_scalar("pNoted", &p, "first line\nsecond; { line"),
+        ];
+        let ctx = WriteCtx {
+            time: 0.0,
+            step: 0,
+            name: "1",
+            mesh: &m,
+            cart: None,
+            vox: None,
+            fields: &[],
+            foam: &foam,
+        };
+        FoamWriter::new(&dir).write_step(&ctx).expect("write");
+
+        let text = |n: &str| std::fs::read_to_string(dir.join("1").join(n)).expect(n);
+        let noted = text("pNoted");
+        assert!(noted.contains("//\n\n// first line\n// second; { line\ndimensions"), "{noted}");
+        let bare = noted.replace("// first line\n// second; { line\n", "");
+        assert_eq!(bare.replace("pNoted", "p"), text("p"));
+        let back = crate::io::fields::read_scalar_field(&dir.join("1/pNoted"), 2).expect("read");
+        assert_eq!(back.internal, p.internal);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

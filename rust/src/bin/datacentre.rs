@@ -15,7 +15,7 @@
 //!
 //! ```text
 //! ofgpu-datacentre <case.jsonc> [-json <out.json>] [-run-id <id>] [-csv <out.csv>]
-//!                  [-schema] [-permissive]
+//!                  [-write <name>] [-noWrite] [-schema] [-permissive]
 //! ```
 //!
 //! # What it solves
@@ -38,9 +38,18 @@
 //!
 //! Where the case carries a porous jump it also prints §53.6's caveat, naming
 //! what a pressure-jump tile gets wrong.
+//!
+//! # What it writes
+//!
+//! The mesh and the last state of the room (§55.9), into `<stem>_jsonc/`
+//! beside the case: `constant/polyMesh/` and one time directory named by the
+//! iteration count, or by `-write`. `-noWrite` leaves both out. A sweep's own
+//! solves write nothing.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 use ofgpu::dcmetrics::{
     dt_equipment_from_heat, rci_hi, rci_lo, rti, shi_rhi, MetricReport, Metrics, PueInputs,
@@ -49,8 +58,13 @@ use ofgpu::dcmetrics::{
 use ofgpu::error::Result;
 use ofgpu::fan::FlowDevices;
 use ofgpu::field::{BcKind, GpuScalarField};
+use ofgpu::field_setup::{
+    harvest_scalar_field, harvest_surface_scalar_field, harvest_vector_field,
+};
 use ofgpu::io::case_dc::{DcCase, LoweredDcCase, SupplySweep};
-use ofgpu::mesh::{GpuMesh, PatchKind};
+use ofgpu::io::fields::{PatchFieldSpec, RawScalarField, RawVectorField};
+use ofgpu::io::{FoamField, FoamWriter, ResultWriter, WriteCtx};
+use ofgpu::mesh::{GpuMesh, PatchInfo, PatchKind};
 use ofgpu::models::k_epsilon::{KEpsilon, KEpsilonCoeffs};
 use ofgpu::momentum::{BuoyancyCoeffs, MomentumControls};
 use ofgpu::pressure::{PressureBackend, SystemProbe};
@@ -69,7 +83,7 @@ use ofgpu::progress::{tell, At};
 
 const USAGE: &str = "\
 ofgpu-datacentre <case.jsonc> [-json <out.json>] [-run-id <id>] [-csv <out.csv>]
-                 [-schema] [-permissive]
+                 [-write <name>] [-noWrite] [-schema] [-permissive]
 
   SPEC-LIT S52 to S55: a data-centre room with fan curves, porous-jump tiles,
   humidity and the RCI/RTI/SHI metrics a customer report must contain.
@@ -77,6 +91,9 @@ ofgpu-datacentre <case.jsonc> [-json <out.json>] [-run-id <id>] [-csv <out.csv>]
   -json <path>    write the whole S55 report as one JSON document
   -run-id <id>    the run this document belongs to (default: v_<UTC stamp>)
   -csv <path>     write a final snapshot of the metrics, one row per quantity
+  -write <name>   the folder the last fields go to, in <stem>_jsonc beside the
+                  case (default: the number of iterations)
+  -noWrite        write no mesh and no fields
   -schema         print the case format's JSON Schema on stdout and exit 0
   -permissive     downgrade unsupported-setting errors to warnings";
 
@@ -86,6 +103,8 @@ fn main() -> ExitCode {
     let mut csv: Option<PathBuf> = None;
     let mut json: Option<PathBuf> = None;
     let mut run_id: Option<String> = None;
+    let mut write_name = String::new();
+    let mut do_write = true;
 
     let mut i = 1;
     while i < args.len() {
@@ -128,6 +147,17 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            "-write" => {
+                i += 1;
+                match args.get(i) {
+                    Some(n) => write_name = n.clone(),
+                    None => {
+                        eprintln!("-write needs a name");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "-noWrite" => do_write = false,
             "-permissive" => ofgpu::io::contract::set_permissive(true),
             "-h" | "--help" => {
                 println!("{USAGE}");
@@ -147,7 +177,8 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    match run(&case_path, csv.as_deref(), json.as_deref(), run_id.as_deref()) {
+    let write = do_write.then_some(write_name.as_str());
+    match run(&case_path, csv.as_deref(), json.as_deref(), run_id.as_deref(), write) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("\nofgpu-datacentre: {e}");
@@ -156,11 +187,14 @@ fn main() -> ExitCode {
     }
 }
 
+/// `write` is the name of the time directory, empty for the iteration count;
+/// `None` is `-noWrite`.
 fn run(
     case_path: &Path,
     csv: Option<&Path>,
     json: Option<&Path>,
     run_id: Option<&str>,
+    write: Option<&str>,
 ) -> Result<()> {
     let started_ms = epoch_ms(std::time::SystemTime::now());
     let case = DcCase::read(case_path)?;
@@ -176,7 +210,7 @@ fn run(
     }
 
     let gpu = Gpu::new(0)?;
-    let mut sol = of_library(|| solve(&gpu, &lowered))?;
+    let mut sol = of_library(|| solve(&gpu, &lowered, write.is_some()))?;
     if let Some(sw) = &lowered.supply_sweep {
         let result = of_library(|| run_sweep(&gpu, &case, sw))?;
         sol.report.pue.free_cooling_ceiling = ceiling_of(&result.points);
@@ -205,6 +239,10 @@ fn run(
         let meta = DocMeta { run_id: &rid, case_path, started_ms, ended_ms, device };
         write_document(p, &build_document(&lowered, &sol, &meta))?;
         println!("\nwrote {}", p.display());
+    }
+    // After the report and its files, so a full disk costs the picture alone.
+    if let (Some(name), Some(fields)) = (write, &sol.fields) {
+        write_fields(case_path, name, &lowered, fields)?;
     }
     Ok(())
 }
@@ -309,6 +347,8 @@ struct RoomSolution {
     sweep: Option<SweepResult>,
     /// §6.4 y+ and EQ-B4 Gr/Re^2 per wall patch; empty when the case has no wall.
     wall_patches: Vec<WallPatchReport>,
+    /// The last state on the host, when the run is to write it (§55.9).
+    fields: Option<RoomFields>,
 }
 
 /// One point of §55.4's sweep: the supply temperature the case was SET to, the
@@ -451,7 +491,7 @@ fn run_sweep(gpu: &Gpu, case: &DcCase, sweep: &SupplySweep) -> Result<SweepResul
         );
         let lc_t = case.with_supply_temperature(f64::from(*t))?.lower()?;
         ofgpu::progress::part(Some(&format!("sweep {} of {n}", i + 1)));
-        let s_t = solve(gpu, &lc_t)?;
+        let s_t = solve(gpu, &lc_t, false)?;
         ofgpu::progress::part(None);
         points.push(SweepPoint {
             t_set: *t,
@@ -464,8 +504,10 @@ fn run_sweep(gpu: &Gpu, case: &DcCase, sweep: &SupplySweep) -> Result<SweepResul
     Ok(SweepResult { points, monotone })
 }
 
+/// `keep_fields` brings the last state back with the report, for
+/// [`write_fields`].
 #[allow(clippy::too_many_lines)]
-fn solve(gpu: &Gpu, lc: &LoweredDcCase) -> Result<RoomSolution> {
+fn solve(gpu: &Gpu, lc: &LoweredDcCase, keep_fields: bool) -> Result<RoomSolution> {
     let hm = &lc.mesh;
     let mesh = GpuMesh::upload(gpu, hm)?;
     let rho = lc.air.rho as Scalar;
@@ -1086,6 +1128,13 @@ fn solve(gpu: &Gpu, lc: &LoweredDcCase) -> Result<RoomSolution> {
         }
     }
 
+    let fields = if keep_fields {
+        let yv = humidity.as_ref().map(|(yv, _)| yv.field());
+        Some(harvest_room(gpu, lc, &simple, heat.field(), yv, &turb)?)
+    } else {
+        None
+    };
+
     Ok(RoomSolution {
         report: MetricReport {
             rci_hi: rci_hi(hi, n_samples, lc.class),
@@ -1118,7 +1167,166 @@ fn solve(gpu: &Gpu, lc: &LoweredDcCase) -> Result<RoomSolution> {
         probe: probe_out,
         sweep: None,
         wall_patches,
+        fields,
     })
+}
+
+// ---- §55.9: the fields a run leaves -------------------------------------
+
+/// The last state of a room on the host, as [`write_fields`] writes it.
+struct RoomFields {
+    u: RawVectorField,
+    p: RawScalarField,
+    phi: RawScalarField,
+    /// `T`, `k`, `epsilon`, `nut`, and `Yv` in a humid case.
+    scalars: Vec<(&'static str, RawScalarField)>,
+}
+
+/// Download the last state, once, with every patch under the name of the
+/// condition the run solved with (§55.9).
+fn harvest_room(
+    gpu: &Gpu,
+    lc: &LoweredDcCase,
+    simple: &Simple<'_>,
+    t: &GpuScalarField,
+    yv: Option<&GpuScalarField>,
+    turb: &KEpsilon<'_>,
+) -> Result<RoomFields> {
+    let hm = &lc.mesh;
+    let named = |ty: &str| PatchFieldSpec { type_name: ty.to_string(), ..Default::default() };
+    let boundary = |of: &dyn Fn(&PatchInfo) -> PatchFieldSpec| {
+        hm.patches
+            .iter()
+            .map(|p| {
+                (p.name.clone(), if p.kind == PatchKind::Empty { named("empty") } else { of(p) })
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let scalar = |dims: &str, f: &GpuScalarField, of: &dyn Fn(&PatchInfo) -> PatchFieldSpec| {
+        let mut out = RawScalarField {
+            dimensions: dims.to_string(),
+            boundary: boundary(of),
+            ..Default::default()
+        };
+        harvest_scalar_field(gpu, &mut out, f, hm)?;
+        Ok::<_, ofgpu::Error>(out)
+    };
+    // `patch_pressure` holds `None` for a wall and a value for a
+    // `fixedPressure`; a fan or a tile is absent from it.
+    let at_wall = |p: &PatchInfo, wall: &str, opening: &str| {
+        named(if matches!(lc.patch_pressure.get(&p.name), Some(None)) { wall } else { opening })
+    };
+    // A transported scalar's inflow value, zero gradient where it has none.
+    let fed = |v: Option<&Scalar>| match v {
+        Some(v) => PatchFieldSpec { inlet_value: vec![*v], ..named("inletOutlet") },
+        None => named("zeroGradient"),
+    };
+
+    let mut u = RawVectorField {
+        dimensions: "[0 1 -1 0 0 0 0]".to_string(),
+        boundary: boundary(&|p| at_wall(p, "noSlip", "zeroGradient")),
+        ..Default::default()
+    };
+    harvest_vector_field(gpu, &mut u, simple.u(), hm)?;
+
+    // A fan and a tile leave the triple of the last iteration.
+    let fp = simple.p();
+    let (fr, rv, rg) =
+        (gpu.download(&fp.fr)?, gpu.download(&fp.ref_value)?, gpu.download(&fp.ref_grad)?);
+    let p = scalar("[0 2 -2 0 0 0 0]", fp, &|p| match lc.patch_pressure.get(&p.name) {
+        Some(None) => named("zeroGradient"),
+        Some(Some(_)) => named("fixedValue"),
+        None => {
+            let faces = p.start..p.start + p.size;
+            PatchFieldSpec {
+                ref_value: rv[faces.clone()].to_vec(),
+                ref_gradient: rg[faces.clone()].to_vec(),
+                value_fraction: fr[faces].to_vec(),
+                ..named("mixed")
+            }
+        }
+    })?;
+
+    let mut phi = RawScalarField::default();
+    harvest_surface_scalar_field(gpu, &mut phi, simple.phi(), hm)?;
+
+    let mut scalars = vec![
+        (
+            "T",
+            scalar("[0 0 0 1 0 0 0]", t, &|p| match lc.patch_temperature.get(&p.name) {
+                Some(Some(_)) => named("fixedValue"),
+                _ => fed(lc.inflow_temperature.get(&p.name)),
+            })?,
+        ),
+        (
+            "k",
+            scalar("[0 2 -2 0 0 0 0]", turb.k(), &|p| {
+                at_wall(p, "kqRWallFunction", "zeroGradient")
+            })?,
+        ),
+        (
+            "epsilon",
+            scalar("[0 2 -3 0 0 0 0]", turb.epsilon(), &|p| {
+                at_wall(p, "epsilonWallFunction", "zeroGradient")
+            })?,
+        ),
+        (
+            "nut",
+            scalar("[0 2 -1 0 0 0 0]", turb.nut(), &|p| {
+                at_wall(p, "nutkWallFunction", "calculated")
+            })?,
+        ),
+    ];
+    if let Some(yv) = yv {
+        let of = |p: &PatchInfo| fed(lc.inflow_humidity.get(&p.name));
+        scalars.push(("Yv", scalar("[0 0 0 0 0 0 0]", yv, &of)?));
+    }
+    Ok(RoomFields { u, p, phi, scalars })
+}
+
+/// Write the mesh and one time directory into `<stem>_jsonc/` beside the case
+/// (§55.9). `name` empty names the directory by the iteration count.
+fn write_fields(case_path: &Path, name: &str, lc: &LoweredDcCase, f: &RoomFields) -> Result<()> {
+    let clock = Instant::now();
+    let count = lc.run.iterations.to_string();
+    let name = if name.is_empty() { count.as_str() } else { name };
+    let root = common::json_case_output_dir(case_path);
+    ofgpu::io::polymesh::write_poly_mesh_raw(
+        &root.join("constant").join("polyMesh"),
+        &ofgpu::blockgen::raw_mesh(&lc.block)?,
+    )?;
+
+    // What the names in the file cannot say: the units a case is written in,
+    // and that `mixed` is a state here and not the law.
+    let note = format!(
+        "p is kinematic, m^2/s^2, gauge, less the column of air at air.tRef: times air.rho = {} \
+         it is Pa.\n\
+         A mixed patch is a fan or a tile of the case (SPEC-LIT 52, 53). Its refValue, \
+         refGradient and valueFraction\n\
+         are those of the last iteration; the run made them anew in every one from the fan's \
+         curve or the tile's\n\
+         resistance, which are in the case file and not here.",
+        lc.air.rho
+    );
+    let mut foam = vec![FoamField::vector("U", &f.u), FoamField::noted_scalar("p", &f.p, &note)];
+    foam.extend(f.scalars.iter().map(|(n, s)| FoamField::scalar(n, s)));
+    foam.push(FoamField::surface("phi", &f.phi));
+    FoamWriter::new(&root).write_step(&WriteCtx {
+        time: 0.0,
+        step: lc.run.iterations as usize,
+        name,
+        mesh: &lc.mesh,
+        cart: None,
+        vox: None,
+        fields: &[],
+        foam: &foam,
+    })?;
+    println!(
+        "\nfields written to {} in {:.3} s",
+        root.join(name).display(),
+        clock.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 fn print_report(lc: &LoweredDcCase, s: &RoomSolution) {
@@ -1976,6 +2184,7 @@ mod tests {
                     regime: "mixed",
                 },
             ],
+            fields: None,
         }
     }
 
@@ -2524,8 +2733,8 @@ mod tests {
         let mut boussinesq = boussinesq;
         boussinesq.run.iterations = 20;
 
-        let a = solve(&gpu, &density_ratio).expect("the density-ratio run");
-        let b = solve(&gpu, &boussinesq).expect("the boussinesq run");
+        let a = solve(&gpu, &density_ratio, false).expect("the density-ratio run");
+        let b = solve(&gpu, &boussinesq, false).expect("the boussinesq run");
 
         assert!(!a.rack_inlets.is_empty(), "the case has racks");
         for ((_, x), (_, y)) in a.rack_inlets.iter().zip(&b.rack_inlets) {
@@ -2541,6 +2750,202 @@ mod tests {
             "the two forms' rack inlets are bit-identical: the buoyancy form \
              did not reach the room run (SPEC-LIT 121.7)"
         );
+    }
+
+    // ---- §55.9: the fields a run leaves ----------------------------------
+
+    /// Run a case text in a folder of its own, with the report beside it.
+    /// Gives the folder; the report is `r.json`, the snapshot `r.csv`.
+    fn run_in_scratch(tag: &str, text: &str, write: Option<&str>) -> PathBuf {
+        let dir = common::knobs::scratch_dir(tag);
+        let case = dir.join("room.dc.jsonc");
+        std::fs::write(&case, text).unwrap();
+        let (csv, json) = (dir.join("r.csv"), dir.join("r.json"));
+        run(&case, Some(csv.as_path()), Some(json.as_path()), Some("t"), write).expect("the run");
+        dir
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+        let mut v: Vec<String> =
+            rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    }
+
+    /// Gates F1 and F2 of the writing: what the files hold gives back the
+    /// report of the run that wrote them.
+    #[test]
+    fn the_written_room_gives_back_its_own_report() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let dir = run_in_scratch("dc_fields", CASE, Some(""));
+        let root = dir.join("room.dc_jsonc");
+        assert_eq!(names_in(&root), ["20", "constant"]);
+        assert_eq!(
+            names_in(&root.join("20")),
+            ["T", "U", "Yv", "epsilon", "k", "nut", "p", "phi"]
+        );
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("r.json")).unwrap()).unwrap();
+        let num = |v: &serde_json::Value| v.as_f64().expect("a number") as Scalar;
+
+        // The mesh on the disk is the mesh of the run.
+        let raw = ofgpu::io::polymesh::read_poly_mesh(&root).expect("the written mesh");
+        let hm = ofgpu::io::polymesh::build_host_mesh(&raw).expect("the written mesh builds");
+        let lc = lowered();
+        assert_eq!((hm.n_cells, hm.n_boundary_faces), (lc.mesh.n_cells, lc.mesh.n_boundary_faces));
+        let read = |n: &str, len: usize| {
+            ofgpu::io::fields::read_scalar_field(&root.join("20").join(n), len).expect(n)
+        };
+
+        // F1: T at the racks' inlets. Six digits of ~295 K are 5e-4 K.
+        let t = read("T", hm.n_cells);
+        let digits: Scalar = 5.1e-4;
+        let (_, lo_rec, hi_rec, _) = lc.class.envelope();
+        let mut excess = [0.0 as Scalar; 2];
+        let mut n = 0;
+        for (r, row) in lc.racks.iter().zip(doc["rackInlets"].as_array().unwrap()) {
+            let mut sum = 0.0 as Scalar;
+            for c in r.samples.iter().map(|c| *c as usize) {
+                assert!((hm.c[c] - lc.mesh.c[c]).mag() < 1e-6, "cell {c} moved");
+                sum += t.internal[c];
+                excess[0] += (t.internal[c] - 273.15 - hi_rec).max(0.0);
+                excess[1] += (lo_rec - t.internal[c] + 273.15).max(0.0);
+                n += 1;
+            }
+            let (got, want) = (sum / r.samples.len() as Scalar, num(&row["inletT"]));
+            println!("{}: inlet mean {got} from the file, {want} in the report", r.name);
+            assert!((got - want).abs() < digits, "{}: {got} against {want}", r.name);
+        }
+        for (key, got) in [
+            ("rciHi", rci_hi(excess[0], n, lc.class)),
+            ("rciLo", rci_lo(excess[1], n, lc.class)),
+        ] {
+            let want = num(&doc["report"][key]);
+            println!("{key}: {got} from the file, {want} in the report");
+            // In per cent of A1's narrower band, 3 K.
+            assert!((got - want).abs() < 100.0 * digits / 3.0, "{key}: {got} against {want}");
+        }
+
+        // F2: phi, patch by patch and over the whole boundary.
+        let phi = read("phi", hm.n_internal_faces);
+        let mut net = 0.0 as Scalar;
+        for row in doc["patchFlow"].as_array().unwrap() {
+            let name = row["patch"].as_str().unwrap();
+            let v = &phi.boundary[name].value;
+            let size = hm.patches.iter().find(|p| p.name == name).unwrap().size;
+            let q: Scalar = if v.len() == 1 { v[0] * size as Scalar } else { v.iter().sum() };
+            let want = num(&row["q"]);
+            println!("{name}: {q} m^3/s from the file, {want} in the report");
+            assert!((q - want).abs() <= 4.0 * Scalar::EPSILON * want.abs(), "{name}");
+            net += q;
+        }
+        let largest = num(&doc["continuity"]["largestOpening"]);
+        let want = num(&doc["continuity"]["net"]);
+        println!("net {net} from the file, {want} in the report, largest {largest}");
+        assert!((net - want).abs() <= 16.0 * Scalar::EPSILON * largest);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The files name the conditions the run solved with, `p`'s fan and tile
+    /// carry a triple that gives their own face values back, and the file says
+    /// what `mixed` leaves out.
+    #[test]
+    fn the_written_boundary_is_what_the_run_solved_with() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        // One wall held at a temperature and one opening at a fixed pressure,
+        // so every kind of patch is there.
+        let text = CASE
+            .replace(
+                r#""west", "kind": "adiabaticWall""#,
+                r#""west", "kind": "wall", "temperature": 299.0"#,
+            )
+            .replace(
+                r#""east", "kind": "adiabaticWall""#,
+                r#""east", "kind": "fixedPressure", "pressure": 0.6"#,
+            );
+        let dir = run_in_scratch("dc_bcs", &text, Some("last"));
+        let root = dir.join("room.dc_jsonc");
+        assert_eq!(names_in(&root), ["constant", "last"], "-write names the folder");
+        let lc = lowered();
+        let hm = &lc.mesh;
+        let read = |n: &str| {
+            ofgpu::io::fields::read_scalar_field(&root.join("last").join(n), hm.n_cells).expect(n)
+        };
+        // fan, tile, wall at a temperature, adiabatic wall, opening.
+        let patches = ["ret", "supply", "west", "south", "east"];
+        for (file, want) in [
+            ("p", ["mixed", "mixed", "zeroGradient", "zeroGradient", "fixedValue"]),
+            ("T", ["zeroGradient", "inletOutlet", "fixedValue", "zeroGradient", "zeroGradient"]),
+            ("Yv", ["zeroGradient", "inletOutlet", "zeroGradient", "zeroGradient", "zeroGradient"]),
+            (
+                "nut",
+                ["calculated", "calculated", "nutkWallFunction", "nutkWallFunction", "calculated"],
+            ),
+        ] {
+            let f = read(file);
+            let got = patches.map(|p| f.boundary[p].type_name.clone());
+            assert_eq!(got, want, "{file}");
+        }
+        let u = std::fs::read_to_string(root.join("last/U")).unwrap();
+        assert_eq!(u.matches("noSlip;").count(), 3, "west, south and north");
+
+        let p = read("p");
+        for name in ["ret", "supply"] {
+            let (s, pi) = (&p.boundary[name], hm.patches.iter().find(|p| p.name == name).unwrap());
+            let at = |v: &[Scalar], i: usize| if v.len() == 1 { v[0] } else { v[i] };
+            for i in 0..pi.size {
+                let bf = pi.start + i;
+                let (w, pc) =
+                    (at(&s.value_fraction, i), p.internal[hm.b_face_cells[bf] as usize]);
+                let (rv, value) = (at(&s.ref_value, i), at(&s.value, i));
+                let grad = pc + at(&s.ref_gradient, i) / hm.b_delta_coeffs[bf];
+                let face = w * rv + (1.0 - w) * grad;
+                assert!(w > 0.0 && w <= 1.0, "{name}: valueFraction {w}");
+                // Four numbers of six digits each.
+                let digits = 1e-5 * (pc.abs() + rv.abs());
+                assert!((face - value).abs() < digits, "{name}[{i}]: {face} against {value}");
+            }
+        }
+        let text = std::fs::read_to_string(root.join("last/p")).unwrap();
+        assert!(text.contains("// p is kinematic, m^2/s^2") && text.contains("air.rho = 1.2 "));
+        assert!(text.contains("// A mixed patch is a fan or a tile"), "{}", &text[..1200]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `-noWrite` leaves the folder out and touches no byte of the report,
+    /// and a sweep writes its base case alone.
+    #[test]
+    fn writing_the_fields_changes_no_byte_of_the_report() {
+        if Gpu::new(0).is_err() {
+            return;
+        }
+        let text = CASE.replace(
+            r#""returnPatch": "ret""#,
+            r#""returnPatch": "ret", "supplyTemperatureSweep": [290.0, 292.0, 2.0]"#,
+        );
+        let with = run_in_scratch("dc_with", &text, Some(""));
+        let without = run_in_scratch("dc_without", &text, None);
+        assert_eq!(names_in(&with.join("room.dc_jsonc")), ["20", "constant"], "one folder");
+        assert_eq!(names_in(&without), ["r.csv", "r.json", "room.dc.jsonc"]);
+        let same = |d: &Path| {
+            let doc = std::fs::read_to_string(d.join("r.json")).unwrap();
+            let stamps = ["\"startedAt\"", "\"endedAt\"", "\"wallSeconds\"", "\"casePath\""];
+            let kept: Vec<&str> = doc
+                .lines()
+                .filter(|l| !stamps.iter().any(|k| l.trim_start().starts_with(k)))
+                .collect();
+            assert_eq!(doc.lines().count(), kept.len() + stamps.len());
+            (kept.join("\n"), std::fs::read(d.join("r.csv")).unwrap())
+        };
+        assert_eq!(same(&with), same(&without));
+        for d in [with, without] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     /// The test that GENERATES the shipped schema: written once here, then

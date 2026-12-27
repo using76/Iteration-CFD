@@ -14479,6 +14479,28 @@ and nothing about room airflow.
 `ofgpu-validate` prints the omission on every run rather than leaving it
 silent.
 
+### 55.9 The fields a run leaves
+
+`ofgpu-datacentre` writes its last state once, after the last iteration and
+after the report, into `<stem>_jsonc/` beside the case: the mesh
+(`constant/polyMesh/`) and one time directory, named by the iteration count or
+by `-write`, with `U`, `p`, `T`, `phi`, `k`, `epsilon`, `nut` and, in a humid
+case, `Yv` (§54's `Y_v`). `-noWrite` leaves both out; the report is the same to
+the byte either way. The solves of a sweep (§55.4) write nothing. `phi` is
+written at round-trip precision (§118.6), so the file closes as the report
+says; the other fields carry six digits.
+
+`p` is the kinematic gauge pressure the solver holds, in m²/s², less the column
+of air at `air.tRef`: times `air.rho` it is Pa. Every patch is named by the
+condition the run solved with. A fan (§52) and a tile (§53) are `mixed`, with
+the `refValue`, `refGradient` and `valueFraction` of the last iteration. The run
+makes that triple anew in every iteration, from the fan's curve or the tile's
+resistance, and the file holds neither; so it does not take the name
+`fanPressure` or `porousJumpPressure`, and says so in its header.
+
+The room format has no `output` block, so §166's probes, forces and averages
+are not part of it.
+
 ---
 
 ## 56. Spalart-Allmaras, and the negative continuation
