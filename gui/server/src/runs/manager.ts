@@ -22,7 +22,7 @@ import { runPlan, type RunPlan } from './plan.js'
 import { collectRunProvenance } from './provenance.js'
 import { createRunSpeeds } from './speeds.js'
 import { loadPastRuns, nullRunFiles, openRun, readPastLog, readPastSeries, type RunFiles } from './store.js'
-import { vofReadsNames } from './vofNames.js'
+import { vofKnows, type VofKnows } from './vofNames.js'
 import { isTerminal, RunRequestError, type LogWindow, type RunEvent, type RunManagerHandle, type StartRunOptions, type WaitOptions } from './types.js'
 
 export type { RunManagerHandle } from './types.js'
@@ -69,8 +69,8 @@ export interface RunManagerDeps {
   gpuMonitor?: GpuMonitor
   /** Injected in tests: spawn something other than the registry's binary. Defaults to dispatch. */
   dispatch?: (opts: DispatchOptions) => SpawnedRun
-  /** Injected in tests: an ofgpu-vof that reads a fluid's name, or an older one. */
-  vofNames?: (exe: string | null) => Promise<boolean | null>
+  /** Injected in tests: what the ofgpu-vof here knows (a fluid's name, a closed tank), or an older one. */
+  vofKnows?: (exe: string | null) => Promise<VofKnows>
 }
 
 /**
@@ -93,7 +93,7 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
   const log = deps.log ?? silentLogger
   const gpuMonitor = deps.gpuMonitor ?? createGpuMonitor({ demo: config.demo })
   const spawnRun = deps.dispatch ?? dispatch
-  const readsNames = deps.vofNames ?? vofReadsNames
+  const knowsOf = deps.vofKnows ?? vofKnows
 
   const runs = new Map<string, LiveRun>()
   const speeds = await createRunSpeeds(path.join(config.runsDir, 'speeds.json'))
@@ -443,25 +443,29 @@ export async function createRunManager(deps: RunManagerDeps): Promise<RunManager
   async function refuseForVof(binary: string, casePath: string | null, args: StartRunOptions['args'], precision: RunPrecision): Promise<{ copies: boolean }> {
     const alone = binary === 'ofgpu-vof'
     if (!(alone || (['ofgpu-ultrafast-verify', TANK_MAP_BINARY].includes(binary) && args.some((a) => a.flag === '-with'))) || !casePath) return { copies: false }
-    const oldVof = async () => alone && !config.demo && (await readsNames(findBinary(config, 'ofgpu-vof', precision))) === false
+    // null: the program's own words then stand.
+    const oldVof = async (of: 'names' | 'gas') => alone && !config.demo && (await knowsOf(findBinary(config, 'ofgpu-vof', precision)))[of] === false
     const anew = `build it anew (\`${precision === 'single' ? SINGLE_BUILD_COMMAND : 'cargo build --release'}\` in rust/)`
     if (!isJsonCase(casePath)) {
       const named = alone ? await folderFluid(path.resolve(config.workspaceRoot, casePath)) : null
-      if (named?.name != null && (await oldVof())) throw new RunRequestError(400, `${casePath}/${named.file} names its fluid (fluid), which the ofgpu-vof on this computer is too old to read: ${anew}, or write the numbers into that file (\`ofgpu-ultrafast fluid ${named.name} ${named.pressure ?? '<Pa>'}\` prints them) and take fluid and pressure out.`)
+      if (named?.name != null && (await oldVof('names'))) throw new RunRequestError(400, `${casePath}/${named.file} names its fluid (fluid), which the ofgpu-vof on this computer is too old to read: ${anew}, or write the numbers into that file (\`ofgpu-ultrafast fluid ${named.name} ${named.pressure ?? '<Pa>'}\` prints them) and take fluid and pressure out.`)
       return { copies: false }
     }
     const { json } = await readCaseJsonc(path.resolve(config.workspaceRoot, casePath), casePath)
-    const FAST_ALONE = 'Run ofgpu-ultrafast, and check it with ofgpu-ultrafast-verify and -fine: the same program on finer cells, a test of the cells and not a second opinion.'
+    const FINE = 'ofgpu-ultrafast-verify and -fine: the same program on finer cells, a test of the cells and not a second opinion.'
+    const FAST_ALONE = `Run ofgpu-ultrafast, and check it with ${FINE}`
     const gas = tankGasOf(json)
-    if (gas) throw new RunRequestError(400, `${casePath} ${gas === 'closed' ? 'closes its tank (vof.gasSpace)' : 'has buoyancy (vof.buoyancy)'}, which ofgpu-ultrafast alone runs: ofgpu-vof ${gas === 'closed' ? 'holds the pressure of the gas' : 'has no such force inside a phase'}. ${FAST_ALONE}`)
+    const has = gas === 'closed' ? 'closes its tank (vof.gasSpace)' : 'has buoyancy (vof.buoyancy)'
+    if (gas && !alone) throw new RunRequestError(400, `${casePath} ${has}, and in such a tank ofgpu-ultrafast-verify does not compare with ofgpu-vof yet. Check it with ${FINE} For a second opinion run ofgpu-vof by itself and look at the two results side by side.`)
     const [wall] = tankWallKeys(json)
     if (wall) throw new RunRequestError(400, `${casePath} has a wall that ofgpu-ultrafast alone knows (${wall}: externalConvection, "wall" or "layer"). ${FAST_ALONE}`)
     const [boiling] = tankBoilingKeys(json)
     if (boiling) throw new RunRequestError(400, `${casePath} states boiling at the walls (${boiling}), which ofgpu-ultrafast alone knows. ${FAST_ALONE}`)
-    if (alone && tankMixingKeys(json).length) throw new RunRequestError(400, `${casePath} states what waves mix into the surface's layer (vof.phaseChange.mixing), which ofgpu-ultrafast alone reads. Run ofgpu-ultrafast, or ofgpu-ultrafast-verify with -with ofgpu-vof, which takes the key out for ofgpu-vof and, where waves did mix the layer, compares all but the evaporated mass.`)
-    if (alone && tankSeaKeys(json).length) throw new RunRequestError(400, `${casePath} moves its tank by a sea (vof.motion.spectrum), which ofgpu-ultrafast alone reads. Run ofgpu-ultrafast, or ofgpu-ultrafast-verify with -with ofgpu-vof, which makes the motion once and hands it to ofgpu-vof as a table.`)
+    if (alone && tankMixingKeys(json).length) throw new RunRequestError(400, `${casePath} states what waves mix into the surface's layer (vof.phaseChange.mixing), which ofgpu-ultrafast alone reads. ${gas ? FAST_ALONE : 'Run ofgpu-ultrafast, or ofgpu-ultrafast-verify with -with ofgpu-vof, which takes the key out for ofgpu-vof and, where waves did mix the layer, compares all but the evaporated mass.'}`)
+    if (alone && tankSeaKeys(json).length) throw new RunRequestError(400, `${casePath} moves its tank by a sea (vof.motion.spectrum), which ofgpu-ultrafast alone reads. ${gas ? FAST_ALONE : 'Run ofgpu-ultrafast, or ofgpu-ultrafast-verify with -with ofgpu-vof, which makes the motion once and hands it to ofgpu-vof as a table.'}`)
+    if (gas && (await oldVof('gas'))) throw new RunRequestError(400, `${casePath} ${has}, which the ofgpu-vof on this computer is too old to run: ${anew}, or run ofgpu-ultrafast, and check it with ${FINE}`)
     // An older ofgpu-vof does not know the key. `verify` hands it the numbers.
-    if (isTankNamed(json) && (await oldVof())) {
+    if (isTankNamed(json) && (await oldVof('names'))) {
       throw new RunRequestError(400, `${casePath} names its fluid (vof.fluid), which the ofgpu-vof on this computer is too old to read: ${anew}, or write the numbers into the case ("숫자로 바꿔 쓰기" / "Write the numbers" in its tank tab, or tank_set with writeNumbers true).`)
     }
     return { copies: alone && tankLoadKeys(json).length > 0 }

@@ -69,7 +69,13 @@ describe('a case in a file', () => {
     expect(tankEdits(d, withTankPreconditioner(f, 'cartesianMG'))).toEqual(to('cartesianMG'))
     expect(tankNotes(withTankPreconditioner(f, 'cartesianMG')).some((n) => n.code === 'pressureFaster')).toBe(false)
     // ofgpu-vof does not run these: it gains nothing.
-    for (const over of [{ closed: { pressure: 2e5, vent: null }, top: 'closed' as const }, { shape: 'sphere' as const }]) expect(tankNotes({ ...f, ...over }).some((n) => n.code === 'pressureFaster')).toBe(false)
+    const shut = { ...f, closed: { pressure: 2e5, vent: null }, top: 'closed' as const }
+    const codes = (g: TankForm, knows?: { names: boolean; gas: boolean; single?: boolean }) => tankNotes(g, [], null, knows).map((n) => n.code).filter((c) => c === 'pressureFaster' || c === 'singleShut')
+    expect([codes({ ...f, shape: 'sphere' }), codes(shut, { names: true, gas: false })]).toEqual([[], []])
+    // A closed tank it runs since GUI-24, and the single build only with cartesianMG (SPEC-LIT 20.21).
+    const single = { names: true, gas: true, single: true }
+    expect([codes(shut), codes(shut, single), codes(f, single), codes(withTankPreconditioner(shut, 'cartesianMG'), single)]).toEqual([['pressureFaster'], ['singleShut'], ['pressureFaster'], []])
+    expect(tankNotes(shut, [], null, single).find((n) => n.code === 'singleShut')?.level).toBe('warning')
   })
 
   it('what a person wrote is left alone where it fits, and told and offered where it does not', () => {

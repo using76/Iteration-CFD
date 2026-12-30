@@ -2,7 +2,7 @@
 // No GPL-licensed source was consulted.
 // GUI-05: a tank closed at a pressure of its own, its vent, buoyancy, and the boil-off with its words.
 import { describe, expect, it } from 'vitest'
-import { newTankCase, newTankForm, readTankForm, tankAccurateBar, tankEdits, tankNamedBar, tankNotes, tankRunWords, tankStatesName, tankSummary, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, type TankEdit, type TankForm } from './tank'
+import { newTankCase, newTankForm, readTankForm, tankAccurateBar, tankChecksFine, tankEdits, tankNamedBar, tankNotes, tankRunWords, tankStatesName, tankSummary, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, type TankEdit, type TankForm } from './tank'
 import { TANK_GENTLE_PRESSURE, tankBoilOff, tankGasFaults, tankGentlyShaken } from './tankGas'
 import type { TankSaturated } from './tankFluid'
 
@@ -108,14 +108,59 @@ describe('what the form says of it', () => {
     expect(errors({ ...c, fluid: { ...c.fluid!, named: true }, gas: { ...c.gas, rho: 5 } })).toEqual(['closedOwn'])
   })
 
-  it('that only the fast program runs it, and that its check is one of the cells', () => {
+  it('GUI-24: "Accurate" runs it too, and the check still compares it with itself on finer cells', () => {
     const c = withTankClosed(f, true)
-    expect([tankAccurateBar(c), tankAccurateBar({ ...f, buoyancy: true })]).toEqual(['closed', 'buoyancy'])
+    const warm = { ...f, buoyancy: true }
+    expect([tankAccurateBar(c), tankAccurateBar(warm), tankAccurateBar({ ...c, buoyancy: true })]).toEqual([null, null, null])
+    expect([c, warm, { ...f, top: 'open' as const }].map(tankChecksFine)).toEqual([true, true, false])
     const note = tankNotes(c).find((n) => n.code === 'closed')!
-    expect(note.ko).toMatch(/빠른 계산만.*다른 프로그램의 확인이 아닙니다/)
-    expect(note.en).toMatch(/Only the fast program.*not a second opinion/)
-    expect(tankNotes({ ...f, buoyancy: true }).map((n) => n.code)).toEqual(expect.arrayContaining(['buoyancy', 'buoyancyWall']))
-    expect(tankSummary({ ...c, closed: { pressure: null, vent: 150000 } })).toMatchObject({ gasPressure: { closed: true, start_bar: 1.01325, vent_bar: 1.5 }, onlyFastSolver: 'closed' })
+    expect(note.ko).toMatch(/"빠르게"와 "정확하게"가 모두.*다른 프로그램의 확인이 아닙니다.*직접/)
+    expect(note.en).toMatch(/Both "Fast" and "Accurate".*not a second opinion.*yourself/)
+    expect(tankNotes(warm).map((n) => n.code)).toEqual(expect.arrayContaining(['buoyancy', 'buoyancyWall']))
+    const s = tankSummary({ ...c, closed: { pressure: null, vent: 150000 } })
+    expect(s).toMatchObject({ gasPressure: { closed: true, start_bar: 1.01325, vent_bar: 1.5 }, onlyFastSolver: null, checkedAgainst: 'the fast solver on finer cells' })
+    expect((s.estimatedWallTime_s as { accurate: unknown }).accurate).not.toBeNull()
+    expect(tankSummary(f)).toMatchObject({ checkedAgainst: 'ofgpu-vof' })
+    // What makes it a tank of the fast program besides still does.
+    expect(tankAccurateBar({ ...c, wall: { kind: 'outside', h: 0.1, TInf: 300 } })).toBe('walls')
+    expect(tankAccurateBar({ ...c, wall: { kind: 'flux', q: 5 } })).toBeNull()
+    expect(tankAccurateBar(withTankShape(c, { shape: 'sphere' }))).toBe('shape')
+    expect(tankAccurateBar({ ...f, top: 'closed' })).toBe('sealed')
+  })
+
+  it('GUI-24: with an ofgpu-vof that does not know the keys it is as before', () => {
+    const c = withTankClosed(f, true)
+    const warm = { ...f, buoyancy: true }
+    expect([tankAccurateBar(c, false), tankAccurateBar(warm, false), tankAccurateBar(f, false)]).toEqual(['closed', 'buoyancy', null])
+    expect([tankSummary(c, [], null, false), tankSummary(warm, [], null, false)].map((s) => s.onlyFastSolver)).toEqual(['closed', 'buoyancy'])
+    expect((tankSummary(c, [], null, false).estimatedWallTime_s as { accurate: unknown }).accurate).toBeNull()
+    const note = (g: TankForm, code: string) => tankNotes(g, [], null, { names: true, gas: false }).find((n) => n.code === code)!
+    expect(note(c, 'closed').ko).toMatch(/이 컴퓨터의 ofgpu-vof.*옛 판/)
+    expect(note(c, 'closed').en).toMatch(/ofgpu-vof on this computer is an older one.*build it anew.*not a second opinion/i)
+    expect(note(warm, 'buoyancy').en).toMatch(/older one/)
+    // What the accurate one alone needs is not asked of it.
+    expect(tankNotes({ ...c, level: 0.51 }, [], null, { names: true, gas: false }).map((n) => n.code)).not.toContain('levelCells')
+    expect(tankNotes({ ...c, level: 0.51 }).map((n) => n.code)).toContain('levelCells')
+  })
+
+  it('GUI-24: no program runs a closed tank whose surface has no layer of its own', () => {
+    const c = withTankClosed(f, true)
+    expect(errors({ ...c, evaporation: { ...c.evaporation!, layer: 'none' } })).toEqual(['closedLayer'])
+    expect(errors({ ...f, buoyancy: true, evaporation: { ...f.evaporation!, layer: 'none' } })).toEqual([])
+  })
+
+  it('GUI-24: a file that does not say how the surface has its layer: as both programs take it in a closed tank, as ofgpu-vof in a buoyant one', () => {
+    const without = (g: TankForm) => { const doc = parse(newTankCase(g)); delete doc.vof.phaseChange!.layer; return doc }
+    const shut = without(withTankClosed(f, true))
+    expect(read(shut, N2).evaporation!.layer).toBe('age')
+    // Nothing to write: "age" is the default of both.
+    expect(tankEdits(shut, { ...read(shut, N2), endTime: 7 }, N2)).toEqual([{ path: ['run', 'endTime'], value: 7 }])
+    expect(read(without({ ...f, buoyancy: true }), N2).evaporation!.layer).toBe('none')
+  })
+
+  it('GUI-24: heat stated through the walls of a tank that is not closed is nothing to the accurate program, and said', () => {
+    const q = (g: TankForm, v: number) => tankNotes({ ...g, wall: { kind: 'flux', q: v } }).filter((n) => n.code === 'fluxNotAccurate').length
+    expect([q(f, 50), q({ ...f, buoyancy: true }, 50), q(f, 0), q(withTankClosed(f, true), 50), q({ ...f, evaporation: null }, 50)]).toEqual([1, 1, 0, 0, 0])
   })
 })
 

@@ -1,5 +1,5 @@
 // Renderer-independent viewer model: what is shown, not how it is drawn.
-import type { ColormapName, FieldComponent, FieldInfo, RepresentationMode, Vec3 } from '@cfd/shared'
+import type { ColormapName, FieldComponent, FieldInfo, RackBox, RepresentationMode, Vec3 } from '@cfd/shared'
 import type { ComputeResult, PlateHole } from '../worker/protocol'
 
 export type QualityLevel = 'low' | 'medium' | 'high'
@@ -52,6 +52,7 @@ export type LayerSpec =
       maxLength: number | null
       direction: 'forward' | 'backward' | 'both'
     }
+  | { id: string; type: 'racks'; racks: RackBox[] }
   | { id: string; type: 'glyphs'; field: string; stride: number; scale: number; onSlice: string | null }
 
 export interface LayerEntry {
@@ -98,6 +99,8 @@ export function summarize(spec: LayerSpec, result: ComputeResult | null): string
       return `iso ${spec.field}=${spec.values.map(fmt).join(',')}${result && result.op === 'iso' ? ` (${result.triangleCount} tris)` : ''}`
     case 'plate':
       return `plate ${spec.axis}=${fmt(spec.position)}${spec.holes.length ? ` holes=${spec.holes.length}` : ''}`
+    case 'racks':
+      return `racks ${spec.racks.length > 4 ? spec.racks.length : spec.racks.map((r) => r.name).join(', ')}`
     case 'streamlines': {
       const n = result && result.op === 'streamlines' ? result.offsets.length - 1 : 0
       return `streamlines ${spec.field} n=${n}${spec.style === 'tube' ? ' tube' : ''}`

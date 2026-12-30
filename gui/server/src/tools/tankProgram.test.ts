@@ -5,7 +5,7 @@
 import { execFileSync } from 'node:child_process'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
-import { newTankCase, newTankForm, TANK_GENTLE_PRESSURE, TANK_OLDER, type TankMapReply, type TankResultsReply } from '@cfd/shared'
+import { newTankCase, newTankForm, TANK_GENTLE_PRESSURE, TANK_GENTLE_PRESSURE_ACCURATE, TANK_OLDER, type TankMapReply, type TankResultsReply } from '@cfd/shared'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { fakeDatasets, fakeHub, fakeRuns, makeWorkspace, type TempWorkspace } from '../agent/test-fakes.js'
 import { findBinary } from '../runs/dispatch.js'
@@ -67,6 +67,14 @@ describe.skipIf(!EXE)('which program made a result', () => {
       return JSON.stringify((await tankResultsTool.run({ path: 'cases/t.jsonc' }, ctx)).data).includes(JSON.stringify(TANK_GENTLE_PRESSURE.en).slice(1, -1))
     }
     expect([await told(0), await told(1)]).toEqual([true, false])
+    // GUI-24: the accurate program runs such a tank too, by the same law, and says so in its own words.
+    const accurate = async (loss: number) => {
+      await put('cases/t_jsonc/tankHistory.csv', `t,ty,liquidVolume,evaporatedMass,breakingLoss,p0\n0,0,1,0,0,101325\n1,0.1,1,0.3,${loss},100000\n`)
+      const d = (await tankResultsTool.run({ path: 'cases/t.jsonc' }, ctx)).data as { runs: Array<{ program: string; gasPressureCaution?: string }> }
+      return d.runs.find((r) => r.program === 'ofgpu-vof')?.gasPressureCaution ?? null
+    }
+    expect([await accurate(0), await accurate(1)]).toEqual([TANK_GENTLE_PRESSURE_ACCURATE.en, null])
+    await fsp.rm(path.join(ws.root, 'cases/t_jsonc'), { recursive: true })
   })
   it('a program.json that lay there before this run began is not of it', async () => {
     await results('ofgpu-ultrafast 0.1.0 numerics 9')

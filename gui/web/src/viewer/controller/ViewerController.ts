@@ -394,7 +394,8 @@ export class ViewerController {
       this.cuts.clear()
       this.isos.clear()
       this.streams.clear()
-      this.timeIndex = this.resolveTime(cmd.timeIndex ?? 'last')
+      // A time folder opened by its name shows that time; 'last' is what every opener says that has no wish of its own.
+      this.timeIndex = this.resolveTime(typeof cmd.timeIndex === 'number' ? cmd.timeIndex : (ds.manifest.openTime ?? 'last'))
       this.display.patches = this.defaultPatches()
       const wanted = cmd.field ?? openingFieldOf(ds.manifest)
       const info = this.findField(wanted) ?? ds.manifest.fields[0] ?? null
@@ -410,6 +411,7 @@ export class ViewerController {
         this.view.setClipBox(null)
       }
       await this.refreshColoring()
+      if (ds.manifest.room?.boxes.length) await this.upsertLayer({ id: 'racks', type: 'racks', racks: ds.manifest.room.boxes })
       if (cmd.field == null && ds.manifest.room && info) await this.openRoom(ds.manifest.room)
       this.prefetchNeighbours()
       this.applyCamera({ preset: 'fit', position: null, target: null, projection: null })
@@ -651,6 +653,8 @@ export class ViewerController {
 
   private async computeLayer(entry: LayerEntry): Promise<void> {
     const spec = entry.spec
+    // Boxes of the case, the same at every time: there is nothing to compute.
+    if (spec.type === 'racks') return this.view?.upsertLayer(entry, this.layerContext(spec))
     const req =
       this.isCutMesh() && (spec.type === 'slice' || spec.type === 'plane')
         ? await this.cutRequest(spec)
@@ -809,6 +813,8 @@ export class ViewerController {
         const slice = onSlice && onSlice.spec.type === 'slice' ? { axis: AXIS_INDEX[onSlice.spec.axis], position: onSlice.spec.position } : null
         return { op: 'glyphs', grid, field: ref, stride: spec.stride, cap: 50000, slice }
       }
+      case 'racks':
+        return null
     }
   }
 
@@ -855,7 +861,7 @@ export class ViewerController {
     await this.refreshColoring()
     this.prefetchNeighbours()
     for (const entry of this.layers.values()) {
-      if (entry.spec.type === 'slice' || entry.spec.type === 'plane') continue
+      if (entry.spec.type === 'slice' || entry.spec.type === 'plane' || entry.spec.type === 'racks') continue
       await this.computeLayer(entry)
     }
     this.notify()

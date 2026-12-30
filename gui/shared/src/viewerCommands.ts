@@ -112,7 +112,7 @@ export const ViewerCommandSchema = z.discriminatedUnion('type', [
     path: z
       .string()
       .describe('Workspace-relative path: a case.jsonc, a case/output directory, a time directory, a .vtu or a .pvd file'),
-    timeIndex: TimeIndexSchema.nullish().describe('Time step to show; null/omitted = last'),
+    timeIndex: TimeIndexSchema.nullish().describe('Time step to show; null/omitted = that of the time folder in path, else the last. A folder named by its time shows that time, whatever "last" says'),
     field: z
       .string()
       .nullish()

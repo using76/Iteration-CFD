@@ -175,14 +175,18 @@ with its `warnings`, and an empty figure is not zero.
 for `ultrafast`, `vof` and `ofgpu_verify` alike; a number the case states itself goes first. A `vof` that answers
 ``unknown field `fluid` `` is an older build: build `ofgpu-vof` anew, or write the numbers.
 
-밀폐 탱크(`vof.gasSpace`)와 부력(`vof.buoyancy`)은 `ultrafast`만 풉니다. 밀폐 탱크는 들어온 열로 기체 압력이
-오르고, `"vent": {"setPressure": 150000}`(절대압력, Pa)을 적으면 그 압력에서 기체를 내보냅니다. 확인은
-`against: "finerCells"`로만 할 수 있고, 이것은 칸 크기를 보는 검사이지 다른 솔버의 확인이 아닙니다.
+밀폐 탱크(`vof.gasSpace`)와 부력(`vof.buoyancy`)은 `ultrafast`와 `vof`가 모두 풉니다. 밀폐 탱크는 들어온 열로 기체 압력이
+오르고, `"vent": {"setPressure": 150000}`(절대압력, Pa)을 적으면 그 압력에서 기체를 내보냅니다. `ofgpu_verify`는
+이런 탱크를 아직 `against: "finerCells"`로만 받고, 이것은 칸 크기를 보는 검사이지 다른 솔버의 확인이 아닙니다.
+두 솔버를 견주려면 `vof`도 따로 돌려 두 `tankHistory.csv`를 나란히 보십시오. `vof`가 ``unknown field `gasSpace` ``라고
+거부하면 옛 판이니 새로 빌드하십시오.
 하루 증발률은 몇 초의 계산을 하루로 늘린 값입니다. 그 움직임과 그만큼 지난 온도층에만 맞고, 수면이 부서지면
 칸 크기와 시간 간격에 따라서도 달라집니다. 선박의 BOR로 쓰지 마십시오.
 
-`ultrafast` alone runs a closed tank (`vof.gasSpace`, with an optional `vent`) and buoyancy (`vof.buoyancy`);
-check them with `against: "finerCells"`. A boil-off a day is a run of seconds stretched to a day: it holds for that
+`ultrafast` and `vof` both run a closed tank (`vof.gasSpace`, with an optional `vent`) and buoyancy (`vof.buoyancy`).
+`ofgpu_verify` takes them with `against: "finerCells"` alone so far, a check of the cells and not a second opinion: to
+compare the two solvers run `vof` as well and set the two `tankHistory.csv` side by side. A `vof` that answers
+``unknown field `gasSpace` `` is an older build. A boil-off a day is a run of seconds stretched to a day: it holds for that
 motion and that age of the warm layer alone and is not a ship's BOR.
 
 벽에서 들어오는 열도 `ultrafast`만 풉니다. 벽의 `T`에 `{"type": "externalConvection", "h": 0.05, "TInf": 300}`을

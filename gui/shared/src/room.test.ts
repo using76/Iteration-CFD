@@ -19,8 +19,17 @@ describe('the room of a .dc.jsonc', () => {
         { name: 'ceilingReturn', face: 'zmax', kind: 'fan', wall: false },
       ],
       racks: ['rackA', 'rackB'],
+      boxes: [
+        { name: 'rackA', min: [1.2, 0.4, 0.1], max: [1.8, 2, 2] },
+        { name: 'rackB', min: [3, 0.4, 0.1], max: [3.6, 2, 2] },
+      ],
       cut: { axis: 'z', position: 1.05 },
     })
+  })
+  it('C626: a rack without a box that can be read has a name and is not drawn', () => {
+    const zone = { min: [0, 0, 0], max: [1, 1, 1] }
+    const r = roomOf({ ...shipped, racks: [{ name: 'a' }, { name: 'b', zone: { min: [0, 0], max: [1, 1, 1] } }, { zone }, { name: 'c', zone }, { name: 'flat', zone: { min: [0, 0, 1], max: [1, 1, 1] } }] })
+    expect([r?.racks, r?.boxes]).toEqual([['a', 'b', 'c', 'flat'], [{ name: 'c', ...zone }]])
   })
   it('cuts across gravity, through the middle of a room without racks, and is no room of any other case', () => {
     const up = roomOf({ ...shipped, air: { gravity: [0, -9.81, 0] } })

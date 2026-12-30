@@ -41,10 +41,14 @@ export interface TankCaseReply {
   /** Programs built on this machine. */
   fast: boolean
   accurate: boolean
-  /** The build of ofgpu-vof that `accurate` and `accurateNames` speak of; a run that is to be that one says so. */
+  /** The build of ofgpu-vof that `accurate`, `accurateNames` and `accurateGas` speak of; a run that is to be that one says so. */
   accuratePrecision: RunPrecision
   /** That ofgpu-vof reads a fluid's name (SPEC-LIT 20.20); false only of an older one that says it does not. */
   accurateNames: boolean
+  /** It runs a closed tank and buoyancy (SPEC-LIT 20.21); false only of an older one that does not know the keys. */
+  accurateGas: boolean
+  /** What this file is without and ofgpu-vof needs, by key; none for a case made here. */
+  accurateLacks: string[]
   /** "Accurate" goes with -graph: that build has the option and takes this case with it. */
   accurateGraph: boolean
 }

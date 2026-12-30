@@ -29,6 +29,8 @@ export interface TankFormViewProps {
   counted?: TankOwn | null
   /** The fast program's table of fluids; none = no such program here, and then the round numbers without a pressure. */
   fluids?: TankFluids
+  /** The ofgpu-vof of this computer runs a closed tank and buoyancy; false only of an older one. */
+  accurateGas?: boolean
   /** The ship's files, and the ship in this sea. */
   sea?: TankSeaProps
   /** Above the cards of a new tank: what it begins as. */
@@ -630,18 +632,18 @@ export function LongEnough({ code, form, counted, t, onPress }: { code: string; 
   )
 }
 
-/** What each button is told to take; from this computer's own runs where there are such (GUI-14), and said so. */
-export function estimateText(f: TankForm, t: Translate, speeds: readonly RunSpeed[] = []): string {
+/** What each button is told to take; from this computer's own runs where there are such (GUI-14), and said so. `gas`: the ofgpu-vof here runs a closed tank and buoyancy. */
+export function estimateText(f: TankForm, t: Translate, speeds: readonly RunSpeed[] = [], gas = true): string {
   const cost = tankCost(f, 0, speeds)
   const locale = localeOf(t)
   const said = (c: TankCostRange) => `${tankTimeRange(c, locale)}${c.measured ? ` (${t('tank.measuredHere')})` : ''}`
-  return `${t('tank.fast')} ${said(cost.fast)}${!tankNeedsFast(f) ? `, ${t('tank.accurate')} ${said(cost.accurate)}` : ''}`
+  return `${t('tank.fast')} ${said(cost.fast)}${!tankNeedsFast(f, gas) ? `, ${t('tank.accurate')} ${said(cost.accurate)}` : ''}`
 }
 
 /** Where the times come from: the table, this computer's runs, or both. */
-export function estimateNote(f: TankForm, t: Translate, speeds: readonly RunSpeed[] = []): string {
+export function estimateNote(f: TankForm, t: Translate, speeds: readonly RunSpeed[] = [], gas = true): string {
   const { fast, accurate } = tankCost(f, 0, speeds)
-  const own = [fast, ...(tankNeedsFast(f) ? [] : [accurate])].map((c) => c.measured === true)
+  const own = [fast, ...(tankNeedsFast(f, gas) ? [] : [accurate])].map((c) => c.measured === true)
   return [...(own.includes(false) ? [t('tank.estimateNote')] : []), ...(own.includes(true) ? [t('tank.estimateOwn')] : [])].join('. ')
 }
 
@@ -659,7 +661,7 @@ export function FasterCard({ notes, t, disabled, onPress }: { notes: TankNote[];
   ) : null
 }
 
-export function RunCard({ form: f, t, speeds, onChange }: TankFormViewProps) {
+export function RunCard({ form: f, t, speeds, accurateGas: gas, onChange }: TankFormViewProps) {
   const size = tankCellSize(f)
   const cell = Math.max(...size.filter((_, i) => !(f.flat && i === 0)))
   return (
@@ -682,8 +684,8 @@ export function RunCard({ form: f, t, speeds, onChange }: TankFormViewProps) {
         <dd data-testid="tank-cells">
           {tankCost(f).cells.toLocaleString('en-US')} ({f.cells.filter((_, i) => !(f.flat && i === 0)).join(' × ')})
         </dd>
-        <dt title={estimateNote(f, t, speeds)}>{t('tank.estimate')}</dt>
-        <dd data-testid="tank-estimate" title={estimateNote(f, t, speeds)}>{estimateText(f, t, speeds)}</dd>
+        <dt title={estimateNote(f, t, speeds, gas)}>{t('tank.estimate')}</dt>
+        <dd data-testid="tank-estimate" title={estimateNote(f, t, speeds, gas)}>{estimateText(f, t, speeds, gas)}</dd>
       </dl>
       {f.motion ? <p className="tank-hint" data-testid="tank-estimate-breaks">{t('tank.estimateBreaks', { times: String(TANK_BREAKING) })}</p> : null}
     </Card>

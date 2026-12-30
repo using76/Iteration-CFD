@@ -11,7 +11,7 @@ import { getBinary } from './registry'
 import { speedsLike, type RunSpeed } from './runSpeeds'
 import { TANK_SEA_PEAKS, tankSeaSaid, type TankSeaSaid } from './tankSea'
 import { tankOwnPeriods, type TankOwn } from './tankOwn'
-import { roundUp, TANK_MOVES, TANK_OWN_PERIODS, tankCost, tankExtent, tankLevelAt, tankMoveOwn, tankNeedsFast, tankOwnRounded, tankPeriodClear, tankPeriods, tankSpeeds, type TankForm, type TankHarmonic, type TankMove } from './tank'
+import { roundUp, TANK_MOVES, TANK_OWN_PERIODS, tankCost, tankExtent, tankLevelAt, tankMoveOwn, tankChecksFine, tankOwnRounded, tankPeriodClear, tankPeriods, tankSpeeds, type TankForm, type TankHarmonic, type TankMove } from './tank'
 
 export const TANK_MAP_BINARY = 'ofgpu-ultrafast-map'
 /** Its most combinations: ultrafast-mode/src/map.rs MOST_ROWS. */
@@ -91,8 +91,8 @@ export function tankMapToOwn(f: TankForm, counted?: TankOwn | null): { maps: Tan
   return { maps, why: maps.length ? null : start ? 'start' : 'none' }
 }
 
-/** The liquid's height has to end on a face of the cells for ofgpu-vof to start from the same volume. */
-const fillStep = (f: TankForm): number | null => (f.shape === 'box' && !tankNeedsFast(f) ? 1 / f.cells[2] : null)
+/** The liquid's height has to end on a face of the cells for ofgpu-vof to start from the same volume, where a map is checked with it. */
+const fillStep = (f: TankForm): number | null => (f.shape === 'box' && !tankChecksFine(f) ? 1 / f.cells[2] : null)
 
 /** The values of a range as the program gets them (a fill as a share), each once. */
 export function tankMapValues(r: TankMapRange, f: TankForm): number[] {

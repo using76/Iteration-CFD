@@ -9,12 +9,13 @@ import { GlyphLayer } from '../layers/GlyphLayer'
 import { ImageLayer } from '../layers/ImageLayer'
 import { UnstructuredSliceLayer } from '../layers/UnstructuredSliceLayer'
 import { IsoLayer } from '../layers/IsoLayer'
+import { RackLayer } from '../layers/RackLayer'
 import { StreamlineLayer } from '../layers/StreamlineLayer'
 import { SurfaceLayer } from '../layers/SurfaceLayer'
 import { Engine, type EngineOptions } from './Engine'
 import { composeScreenshot, downscale, toPngBase64 } from './screenshot'
 
-type SceneLayer = ImageLayer | UnstructuredSliceLayer | IsoLayer | StreamlineLayer | GlyphLayer
+type SceneLayer = ImageLayer | UnstructuredSliceLayer | IsoLayer | StreamlineLayer | GlyphLayer | RackLayer
 
 const PLATE_COLOR = 0x6b7686
 const ISO_PALETTE = [0x4f93f0, 0xf2a33a, 0x22a35c, 0x8a4fd6, 0xe0483f, 0x0ea5b7]
@@ -83,12 +84,17 @@ export class ThreeSceneView implements SceneView {
 
   upsertLayer(entry: LayerEntry, context: { table: ColorTable; speedRange: [number, number] | null }): void {
     const { spec, result } = entry
-    if (!result) return
     const existing = this.layers.get(spec.id)
     let object: SceneLayer | null = existing?.object ?? null
     const b = this.dataset?.manifest.bounds
     const diag = b ? Math.hypot(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]) : 1
-    if (result.op === 'slice' || result.op === 'plane') {
+    if (spec.type === 'racks') {
+      const layer = object instanceof RackLayer ? object : new RackLayer()
+      layer.update(spec.racks, this.dataset?.manifest.up ?? 'z', diag)
+      object = layer
+    } else if (!result) {
+      return
+    } else if (result.op === 'slice' || result.op === 'plane') {
       const layer = object instanceof ImageLayer ? object : new ImageLayer()
       layer.update(result, this.display?.interpolate ?? true)
       object = layer

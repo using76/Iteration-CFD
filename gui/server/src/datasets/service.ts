@@ -272,6 +272,7 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
         },
         warnings,
         ...(room ? { room } : {}),
+        ...openTimeOf(entry),
       }
       entry.manifest = manifest
       entry.status = 'ready'
@@ -296,15 +297,18 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
     }
   }
 
+  /** The time of the folder that was opened by its name, where it is one that can be drawn. */
+  function openTimeOf(entry: Entry): { openTime?: number } {
+    const at = entry.root.timeDir === null ? -1 : timeSteps(entry.series).findIndex((t) => t.label === entry.root.timeDir)
+    return at < 0 ? {} : { openTime: at }
+  }
+
   function initialField(entry: Entry, opts: { timeIndex?: number | 'last'; preferField?: string | null }): { field: string; timeIndex: number } | null {
     const m = entry.manifest
     if (!m || m.times.length === 0 || m.fields.length === 0) return null
     let timeIndex = m.times.length - 1
     if (typeof opts.timeIndex === 'number') timeIndex = Math.max(0, Math.min(m.times.length - 1, opts.timeIndex))
-    else if (entry.root.timeDir) {
-      const idx = m.times.findIndex((t) => t.label === entry.root.timeDir)
-      if (idx >= 0) timeIndex = idx
-    }
+    else if (m.openTime !== undefined) timeIndex = m.openTime
     const wanted = opts.preferField ?? openingFieldOf(m)
     const has = (name: string): boolean => m.fields.some((f) => f.name === name && f.perTime.some((p) => p.timeIndex === timeIndex))
     const field = has(wanted) ? wanted : (m.fields.find((f) => f.perTime.some((p) => p.timeIndex === timeIndex))?.name ?? null)
@@ -318,7 +322,10 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
     // Notes were English alone before GUI-03: read such a result again.
     if (manifest.warnings.some((w) => typeof w === 'string')) return false
     // Nor did a room say what its patches are before GUI-23.
-    if (!manifest.room && entry.caseInfo && roomOf(entry.caseInfo.json)) return false
+    const room = entry.caseInfo ? roomOf(entry.caseInfo.json) : null
+    if (!manifest.room && room) return false
+    // It is the case's word alone, so what was not read then comes now: the boxes of the racks (GUI-24).
+    if (room) manifest.room = room
     const needed = ['surface.positions', 'surface.normals', 'surface.indices', 'surface.cellOfTri', ...(manifest.surface.pointOfVertex ? ['surface.pointOfVertex'] : []), ...(manifest.grid ? ['grid.x', 'grid.y', 'grid.z'] : [])]
     for (const key of needed) if (!(await blobs.exists(entry.id, key))) return false
     let grid: CartesianGrid | null = null
@@ -336,6 +343,8 @@ export function createDatasetService(deps: DatasetServiceDeps): DatasetServiceHa
     // Ranges are recomputed lazily; the field list follows the current scan so new time steps show up.
     manifest.fields = fieldInfos(entry.series, manifest.cellCount, manifest.pointCount ?? null)
     manifest.times = timeSteps(entry.series)
+    delete manifest.openTime
+    Object.assign(manifest, openTimeOf(entry))
     for (const f of manifest.fields) {
       for (const pt of f.perTime) {
         if (await blobs.exists(entry.id, pt.blob.key)) {

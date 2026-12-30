@@ -1,16 +1,16 @@
 // The tank tab (GUI-02): the form says what a tank is before it says what a solver needs, the plots draw
 // the numbers of the table, and a result carries its state and the program's own warnings.
-import { TANK_GENTLE_PRESSURE, TANK_GENTLE_PRESSURE_MIXED, TANK_MIXING_WITHHELD, TANK_OLDER, tankNotes, tankRange, type TankWay, type TankWays, withTankMixing, newTankForm, parseTankHistory, tankBoilOff, tankVolume, ViewerCommandSchema, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, type TankForm, type TankSaturated, type TankResult, type TankStill, tankTimesStill, type TankResultsReply } from '@cfd/shared'
+import { TANK_GENTLE_PRESSURE, TANK_GENTLE_PRESSURE_ACCURATE, TANK_GENTLE_PRESSURE_MIXED, TANK_MIXING_WITHHELD, TANK_OLDER, tankNotes, tankRange, type TankWay, type TankWays, withTankMixing, newTankForm, parseTankHistory, tankBoilOff, tankVolume, ViewerCommandSchema, withTankBoiling, withTankClosed, withTankEvaporation, withTankFluid, withTankSaturated, withTankShape, type TankForm, type TankSaturated, type TankResult, type TankStill, tankTimesStill, type TankResultsReply } from '@cfd/shared'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { tx, type UiKey } from '../i18n/extra'
 import type { Translate } from '../app/hooks'
 import { TankDrawing } from './TankDrawing'
-import { TankFormView, wallTime, type TankFluids } from './TankFormView'
+import { estimateText, TankFormView, wallTime, type TankFluids } from './TankFormView'
 import { range, strokes, tickLabels, ticks } from './TankPlot'
 import { evaporation, plotLines, TankResultsView, TankVerifyView } from './TankResultsView'
 import { keepsTank, tankViewCommands } from './tankView'
-import { tankRunArgs, tankRunBuild, tankRunGraph } from './tankRun'
+import { tankAccurateBlocked, tankRunArgs, tankRunBuild, tankRunGraph } from './tankRun'
 
 const ko = ((k: UiKey, p?: Record<string, string | number>) => tx('ko', k, p)) as Translate
 const en = ((k: UiKey, p?: Record<string, string | number>) => tx('en', k, p)) as Translate
@@ -221,10 +221,29 @@ describe('the buttons', () => {
     // The accurate program evaporates only where the vapour can leave.
     expect(tankRunArgs('verify', { ...f, top: 'closed' }, 30, 'ko')[0]).toEqual({ flag: '-fine', value: true })
     expect(tankRunArgs('verify', { ...withTankEvaporation(f, false), top: 'closed' }, 30, 'ko')[0]).toEqual({ flag: '-with', value: 'ofgpu-vof' })
-    // Nor a closed tank or buoyancy, whatever the top.
+    // A closed tank and buoyancy it runs by itself (GUI-24), but the check does not compare with it there yet (docs/17 C609).
     expect(tankRunArgs('verify', withTankClosed(f, true), 30, 'ko')[0]).toEqual({ flag: '-fine', value: true })
     expect(tankRunArgs('verify', { ...f, buoyancy: true }, 30, 'ko')[0]).toEqual({ flag: '-fine', value: true })
     expect(tankRunArgs('verify', withTankShape(f, { shape: 'sphere' }), 30, 'en')).toEqual([{ flag: '-fine', value: true }, { flag: '-lang', value: 'en' }])
+  })
+  it('GUI-24: "Accurate" runs a closed tank and buoyancy; what it cannot run, and what an older one or the file lacks, is said', () => {
+    const here = { accurate: true, accurateNames: true, accurateGas: true, accurateLacks: [] as string[] }
+    const why = (f: TankForm, over: Partial<typeof here> = {}, t = ko) => tankAccurateBlocked(f, { ...here, ...over }, t)
+    const shut = withTankClosed(withTankEvaporation(form, true), true)
+    const warm = { ...withTankEvaporation(form, true), buoyancy: true }
+    expect([why(shut), why(warm), tankAccurateBlocked(shut, null, ko)]).toEqual([null, null, null])
+    expect([why(shut, { accurateGas: false }), why(warm, { accurateGas: false })]).toEqual([expect.stringMatching(/밀폐 탱크를 모르는 옛 판.*새로 빌드/), expect.stringMatching(/부력을 모르는 옛 판.*새로 빌드/)])
+    expect([why(shut, { accurateGas: false }, en), why(warm, { accurateGas: false }, en)]).toEqual([expect.stringMatching(/older one.*closed tank.*[Bb]uild it anew/), expect.stringMatching(/older one.*buoyancy.*[Bb]uild it anew/)])
+    expect(why(shut, { accurateLacks: ['numerics', 'run.deltaT'] })).toMatch(/numerics, run\.deltaT.*"빠르게"/)
+    expect(why(shut, { accurate: false })).toContain('ofgpu-vof')
+    expect(why(withTankShape(shut, { shape: 'sphere' }))).toMatch(/둥근 탱크/)
+    // The check of these goes on finer cells: it hands ofgpu-vof neither the tank without the mixing nor the sea as a table.
+    const mixed = withTankMixing(shut, true)
+    const sea = { ...shut, motion: { ...form.motion!, moves: {}, sea: { Hs: 4, Tp: 9, heading: 90, rao: 'ship.rao', seed: 1 } } } as unknown as TankForm
+    for (const f of [mixed, sea]) for (const t of [ko, en]) expect([why(f, {}, t), why({ ...f, closed: null, top: 'open' }, {}, t)]).toEqual([expect.not.stringMatching(/"검증"을 누르면|"Check" (runs|hands)/), expect.stringMatching(/"검증"을 누르면|"Check" (runs|hands)/)])
+    // The time told goes with the button.
+    expect([estimateText(shut, ko).includes('정확하게'), estimateText(shut, ko, [], false).includes('정확하게')]).toEqual([true, false])
+    for (const t of [ko, en]) expect(text(renderToStaticMarkup(<TankFormView form={shut} isNew t={t} onChange={() => {}} />))).not.toMatch(/(오르는 탱크|떠오르는 흐름)\. 빠른 계산만|(pressure|rise)\. Fast solver alone/)
   })
   it('times in a unit a person would take', () => {
     expect([wallTime(12.4, 'ko'), wallTime(200, 'ko'), wallTime(7200, 'en'), wallTime(0.3, 'en')]).toEqual(['12초', '3.3분', '2 h', '<1 s'])
@@ -424,6 +443,9 @@ describe('the results', () => {
     expect(text(show(reply([shut])))).toMatch(new RegExp(`bar .*${TANK_GENTLE_PRESSURE.ko.slice(0, 30)}`))
     expect(text(show(reply([shut]), en))).toContain(TANK_GENTLE_PRESSURE.en.slice(0, 40))
     expect(show(reply([result({ history: gas })]))).not.toContain('tank-gentle')
+    // GUI-24: beside the accurate one in its own words, for the numbers of NASA's test are not its own.
+    const both = text(show(reply([shut, { ...shut, kind: 'accurate', made: null }])))
+    for (const w of [TANK_GENTLE_PRESSURE, TANK_GENTLE_PRESSURE_ACCURATE]) expect(both.split(w.ko.slice(0, 60)).length).toBe(2)
     const v = { dir: 'cases/a_verify', source: 'cases/a_verify/verify.md', markdown: '# v', verdict: '**v**', stale: false, made: { numerics: null, older: true }, runs: [], mixingWithheld: false }
     const check = (made: TankResult['made']) => renderToStaticMarkup(<TankVerifyView data={reply([], { verify: { ...v, made: made! } })} t={ko} onAgain={() => {}} onOpenFile={() => {}} />)
     expect(check(old.made)).toMatch(/tank-older.*data-testid="tank-again".*tank-verdict/)

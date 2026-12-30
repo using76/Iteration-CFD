@@ -10,14 +10,14 @@ import { fakeDatasets, fakeHub, fakeRuns, makeWorkspace, type TempWorkspace } fr
 import { findBinary } from '../runs/dispatch.js'
 import { createRunManager } from '../runs/manager.js'
 import { REPO_ROOT } from '../runs/test-helpers.js'
-import { vofReadsNames } from '../runs/vofNames.js'
+import { vofKnows } from '../runs/vofNames.js'
 import type { ToolContext } from './context.js'
 import { runTool } from './index.js'
 import { setTankFluidProgram, tankFluidRanges } from './tankFluid.js'
 
 const at = { binDir: process.env.OFGPU_BIN_DIR ?? null, workspaceRoot: REPO_ROOT }
 const [VOF, MESHER, FAST] = [findBinary(at, 'ofgpu-vof'), findBinary(at, 'ofgpu-generate-mesh'), findBinary(at, 'ofgpu-ultrafast', 'single')]
-const knows = MESHER !== null && (await vofReadsNames(VOF)) === true
+const knows = MESHER !== null && (await vofKnows(VOF)).names === true
 const table = (await tankFluidRanges(FAST)) !== null
 
 const HEAD = 'FoamFile { version 2.0; format ascii; class dictionary; object transportProperties; }\n'
@@ -103,7 +103,7 @@ describe('a folder that names its fluid (C601)', () => {
   it('an older ofgpu-vof is named before the run, for a folder with a name alone', async () => {
     const start = async (reads: boolean | null, text: string) => {
       await put(text)
-      const runs = await createRunManager({ config: { ...ws.config, demo: false }, dispatch: () => { throw new Error('not spawned in this test') }, vofNames: async () => reads })
+      const runs = await createRunManager({ config: { ...ws.config, demo: false }, dispatch: () => { throw new Error('not spawned in this test') }, vofKnows: async () => ({ names: reads, graph: reads, gas: reads }) })
       try {
         return await runs.start({ binary: 'ofgpu-vof', casePath: DIR, args: [], positionals: [], label: null, sessionId: null } as never).then((r) => String(r.status), (e: Error) => e.message)
       } finally {

@@ -81,7 +81,7 @@ describe('a case that names its fluid', () => {
     expect(f).toMatchObject({ liquid: { name: 'nitrogenLiquid', rho: 806.084424 }, sigma: 0.00891636531, evaporation: { boilingT: 77.354995 }, fluid: { named: true } })
     expect(tankEdits(doc, f, N2)).toEqual([])
     // Both programs read the name; only beside an older ofgpu-vof is there anything to say, and nothing where it runs no such tank.
-    const told = (g: TankForm, reads?: boolean) => tankNotes(g, [], null, reads).some((n) => n.code === 'named')
+    const told = (g: TankForm, reads?: boolean) => tankNotes(g, [], null, reads === undefined ? undefined : { names: reads, gas: reads }).some((n) => n.code === 'named')
     expect([told(f), told(f, true), told(f, false), told({ ...f, shape: 'cylinder' }, false), told({ ...f, fluid: { ...f.fluid!, named: false } }, false)]).toEqual([false, false, true, false, false])
     expect(readTankForm(doc)).toMatchObject({ ok: false, code: 'fluid' })
   })

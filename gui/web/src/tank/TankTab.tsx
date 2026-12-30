@@ -3,7 +3,7 @@
 // The tank tab (GUI-02): set a tank up, run it fast or accurately, check one
 // against the other, and see what came out. The server reads and writes the case
 // file and the tables; the runs are the run manager's, as the assistant's are.
-import { argsAgain, newTankForm, TANK_BREAKING, tankOtherWayPath, tankStillPath, tankExample, tankExtent, type TankExampleId, type TankSaturated, type TankSeaReply, type TankOwn, type TankOwnReply, tankOwnKey, tankSpeeds, TANK_START_PRESSURE, tankAccurateBar, tankFluidOf, tankMixesBar, tankNamedBar, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MAP_BINARY, TANK_MG, tankCost, tankNeedsFast, type RunInfo, type RunSpeed, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
+import { argsAgain, newTankForm, TANK_BREAKING, tankOtherWayPath, tankStillPath, tankExample, tankExtent, type TankExampleId, type TankSaturated, type TankSeaReply, type TankOwn, type TankOwnReply, tankOwnKey, tankSpeeds, TANK_START_PRESSURE, tankChecksFine, tankFluidOf, tankNotes, tankNoteText, withBoilingDefault, withTankHoles, withTankPreconditioner, withTankPressure, withTankSaturated, TANK_MAP_BINARY, TANK_MG, tankCost, tankNeedsFast, type RunInfo, type RunSpeed, type TankFluidRange, type TankCryogen, type TankCaseReply, type TankForm, type TankResultsReply, type TankSaveReply } from '@cfd/shared'
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { basename, useLocale, useT, type Translate } from '../app/hooks'
 import { tankRunLabel } from '../app/runName'
@@ -24,7 +24,7 @@ import { takeShipFile, type ShipShelf } from './shipFile'
 import { TankBegunCard, TankStart } from './TankStart'
 import { pressed, takeBack, type TankPress } from './tankPress'
 import { showTank } from './tankView'
-import { TANK_BINARIES, tankRunArgs, tankRunBuild, tankRunGraph, type TankAction } from './tankRun'
+import { TANK_BINARIES, tankAccurateBlocked, tankRunArgs, tankRunBuild, tankRunGraph, type TankAction } from './tankRun'
 import './tank.css'
 
 const live = (r: RunInfo) => r.status === 'running' || r.status === 'queued'
@@ -301,11 +301,11 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
 
   const settled = useDeferredValue(form)
   const pace = useMemo(() => (settled ? tankSpeeds(settled, speeds, reply?.accurateGraph ?? false) : speeds), [settled, speeds, reply?.accurateGraph])
-  const notes = useMemo(() => (settled ? tankNotes(settled, pace, counted, reply?.accurateNames ?? true) : []), [settled, pace, counted, reply?.accurateNames])
+  // An ofgpu-vof from before it could run a closed tank says so; none, or none asked yet, is not in the way.
+  const accurateGas = reply?.accurateGas ?? true
+  const notes = useMemo(() => (settled ? tankNotes(settled, pace, counted, { names: reply?.accurateNames ?? true, gas: accurateGas, single: reply?.accuratePrecision === 'single' }) : []), [settled, pace, counted, reply?.accurateNames, accurateGas, reply?.accuratePrecision])
   const wrong = notes.some((n) => n.level === 'error')
-  const bar = form && tankAccurateBar(form)
-  // An ofgpu-vof from before it could read a fluid's name.
-  const byName = form !== null && reply?.accurateNames === false && tankNamedBar(form)
+  const fine = form !== null && tankChecksFine(form)
   // A new tank asks nothing of the server until it is saved: the run itself then says what is not built.
   const [hasFast, hasAccurate] = [reply?.fast ?? true, reply?.accurate ?? true]
   // A changed form is another tank than the one that ran.
@@ -361,7 +361,7 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
           <TankMapPane path={path} form={form} dirty={dirty} run={map} going={going.length > 0} active={active} load={cardBusy} speeds={speeds} counted={counted} blocked={wrong ? t('tank.map.wrongForm') : seaBad !== null ? seaBad : ask !== null || !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : null} t={t} onStart={startMap} onOpenTank={(p) => useUiStore.getState().openTankTab(p)} onOpenFile={(p) => useUiStore.getState().openFile(p)} onError={(err) => setError(message(err))} />
         ) : form ? (
           <div className="tank-setup">
-            <TankFormView form={form} isNew={!path} t={t} fluids={fluids} onChange={(next) => void change(next)} onPress={press} boilingSet={boilingSet} speeds={pace} counted={counted} sea={{ reply: sea?.reply ?? null, onAgain: () => askSea(), onTake: (file) => takeShipFile(file, path || 'cases/tank.jsonc', SHELF) }} start={path ? (reply?.begunFrom ? <TankBegunCard id={reply.begunFrom.example} t={t} /> : null) : <TankStart example={example} t={t} onStart={begin} />} />
+            <TankFormView form={form} isNew={!path} t={t} fluids={fluids} accurateGas={accurateGas} onChange={(next) => void change(next)} onPress={press} boilingSet={boilingSet} speeds={pace} counted={counted} sea={{ reply: sea?.reply ?? null, onAgain: () => askSea(), onTake: (file) => takeShipFile(file, path || 'cases/tank.jsonc', SHELF) }} start={path ? (reply?.begunFrom ? <TankBegunCard id={reply.begunFrom.example} t={t} /> : null) : <TankStart example={example} t={t} onStart={begin} />} />
             <aside className="tank-aside">
               <TankDrawing form={form} t={t} />
               {back ? (
@@ -412,11 +412,11 @@ export function TankTab({ path, active }: { path: string; active: boolean }) {
                   <Icon name="check" size={13} /> {t(path ? 'tank.save' : 'tank.create')}
                 </button>
                 {button('fast', 'zap', t('tank.fast'), t('tank.fastHint'), hasFast ? null : t('tank.notBuilt', { name: 'ofgpu-ultrafast' }))}
-                {button('accurate', 'play', t('tank.accurate'), t('tank.accurateHint'), bar ? t(({ shape: 'tank.noShape', sealed: 'tank.noSealed', closed: 'tank.noClosed', buoyancy: 'tank.noBuoyancy', walls: 'tank.noWalls' } as const)[bar]) : form && tankMixesBar(form) ? t('tank.noMixing') : form?.motion?.sea ? t('tank.noSea') : byName ? t('tank.needNumbers') : hasAccurate ? null : t('tank.notBuilt', { name: 'ofgpu-vof' }))}
-                {button('verify', 'validate', t('tank.check'), t(bar ? 'tank.checkFineHint' : 'tank.checkHint'), !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : !bar && !hasAccurate ? t('tank.notBuilt', { name: 'ofgpu-vof' }) : null)}
+                {button('accurate', 'play', t('tank.accurate'), t('tank.accurateHint'), tankAccurateBlocked(form, reply, t))}
+                {button('verify', 'validate', t('tank.check'), t(fine ? 'tank.checkFineHint' : 'tank.checkHint'), !hasFast ? t('tank.notBuilt', { name: 'ofgpu-ultrafast' }) : !fine && !hasAccurate ? t('tank.notBuilt', { name: 'ofgpu-vof' }) : null)}
               </div>
               <FasterCard notes={notes} t={t} disabled={busy || going.length > 0} onPress={faster} />
-              <p className="tank-hint">{t('tank.estimate')}: {estimateText(form, t, pace)}. {!tankNeedsFast(form) && cardBusy !== null && !going.length && !tankCost(form, 0, pace).accurate.measured ? <b data-testid="tank-load-now">{t('tank.accurate')}: {loadText(cardBusy, tankCost(form, cardBusy).accurate.now, t)}. </b> : null}{estimateNote(form, t, speeds)}{form.motion ? <b data-testid="tank-estimate-breaks">. {t('tank.estimateBreaks', { times: String(TANK_BREAKING) })}</b> : null}</p>
+              <p className="tank-hint">{t('tank.estimate')}: {estimateText(form, t, pace, accurateGas)}. {!tankNeedsFast(form, accurateGas) && cardBusy !== null && !going.length && !tankCost(form, 0, pace).accurate.measured ? <b data-testid="tank-load-now">{t('tank.accurate')}: {loadText(cardBusy, tankCost(form, cardBusy).accurate.now, t)}. </b> : null}{estimateNote(form, t, speeds, accurateGas)}{form.motion ? <b data-testid="tank-estimate-breaks">. {t('tank.estimateBreaks', { times: String(TANK_BREAKING) })}</b> : null}</p>
               {path && dirty ? <p className="tank-hint">{t('tank.unsaved')}</p> : null}
               {saved && !dirty && saved.hash === reply?.hash ? (
                 <div data-testid="tank-saved">

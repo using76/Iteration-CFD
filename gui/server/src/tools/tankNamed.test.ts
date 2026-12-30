@@ -12,14 +12,14 @@ import { parseJsonc } from '../formats/casejsonc.js'
 import { getCaseSchema } from '../registry/schema.js'
 import { findBinary } from '../runs/dispatch.js'
 import { REPO_ROOT } from '../runs/test-helpers.js'
-import { vofReadsNames } from '../runs/vofNames.js'
+import { vofKnows } from '../runs/vofNames.js'
 import { setSchemaValidator, validateCaseText } from './case.js'
 import { setTankFluidProgram, tankFluidRanges } from './tankFluid.js'
 
 const at = { binDir: process.env.OFGPU_BIN_DIR ?? null, workspaceRoot: REPO_ROOT }
 const VOF = findBinary(at, 'ofgpu-vof')
 const FAST = findBinary(at, 'ofgpu-ultrafast', 'single')
-const knows = (await vofReadsNames(VOF)) === true && (await tankFluidRanges(FAST)) !== null
+const knows = (await vofKnows(VOF)).names === true && (await tankFluidRanges(FAST)) !== null
 
 type Case = {
   vof: Record<string, unknown> & { phaseChange?: Record<string, unknown> }

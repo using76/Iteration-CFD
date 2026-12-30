@@ -586,7 +586,7 @@ export const UiCommandSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('open_result'),
     path: z.string().describe('Workspace-relative result path (case/output dir, time dir, .vtu or .pvd)'),
-    timeIndex: TimeIndexSchema.nullish().describe('Time step to show; null = last'),
+    timeIndex: TimeIndexSchema.nullish().describe('Time step to show; null = that of the time folder in path, else the last. A folder named by its time shows that time, whatever "last" says'),
     region: z.string().nullish().describe('Region of a multi-region case, named as regions.json / the case spell it; null = the whole root'),
   }),
   z.object({
@@ -695,7 +695,7 @@ export const UiCommandSchema = z.discriminatedUnion('type', [
     type: z.literal('open_result_in_view'),
     view: ViewIdSchema,
     path: z.string().describe('Workspace-relative result path, as open_result takes it'),
-    timeIndex: TimeIndexSchema.nullish().describe('Time step to show; null = last'),
+    timeIndex: TimeIndexSchema.nullish().describe('Time step to show; null = that of the time folder in path, else the last. A folder named by its time shows that time, whatever "last" says'),
   }),
   z.object({ type: z.literal('link_cameras'), on: Boolish.describe("Mirror the leader's camera into the follower (true) or free them (false); needs split_view first") }),
   z.object({ type: z.literal('compare_run'), runId: z.string().nullable().describe('Run to overlay on the residual chart; null removes the overlay') }),

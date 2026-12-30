@@ -7,10 +7,18 @@ import { defaultFieldOf } from './registry'
 export const ROOM_FACES = ['xmin', 'xmax', 'ymin', 'ymax', 'zmin', 'zmax'] as const
 export type RoomFace = (typeof ROOM_FACES)[number]
 
+export interface RackBox {
+  name: string
+  min: [number, number, number]
+  max: [number, number, number]
+}
+
 export interface CaseRoom {
   /** The sides of the room. `kind`: fan, tile, or that of its rule in `patches`; '' where the case says none. */
   patches: Array<{ name: string; face: RoomFace; kind: string; wall: boolean }>
   racks: string[]
+  /** Of the racks whose box the case states: what the 3-D view draws (GUI-24). */
+  boxes: RackBox[]
   /** Where the room opens cut: across gravity, at the middle of the racks' inlets. */
   cut: { axis: 'x' | 'y' | 'z'; position: number }
 }
@@ -23,6 +31,15 @@ const span = (box: unknown, a: number): [number, number] | null => {
   const at = (v: unknown) => (Array.isArray(v) ? Number(v[a]) : NaN)
   const ends: [number, number] = isObj(box) ? [at(box.min), at(box.max)] : [NaN, NaN]
   return ends.every(Number.isFinite) ? ends : null
+}
+
+/** The box of a rack with a name: its zone of cells. */
+function boxOf(rack: Json): RackBox[] {
+  const ends = [0, 1, 2].map((a) => span(rack.zone, a))
+  const name = typeof rack.name === 'string' ? rack.name : ''
+  if (!name || !ends.every((e) => e !== null && e[1] > e[0])) return []
+  const [x, y, z] = ends as Array<[number, number]>
+  return [{ name, min: [x[0], y[0], z[0]], max: [x[1], y[1], z[1]] }]
 }
 
 /** The room of a parsed .dc.jsonc; null for any other case and for one without its box or the names of its sides. */
@@ -46,7 +63,7 @@ export function roomOf(json: unknown): CaseRoom | null {
   const at = inlets.length ? inlets : box
   // 1e-6 m: what the sums of round numbers leave behind is no height.
   const position = Math.round((at.reduce((s, v) => s + v, 0) / at.length) * 1e6) / 1e6
-  return { patches, racks: racks.map((r) => String(r.name ?? '')).filter(Boolean), cut: { axis: (['x', 'y', 'z'] as const)[a], position } }
+  return { patches, racks: racks.map((r) => String(r.name ?? '')).filter(Boolean), boxes: racks.flatMap(boxOf), cut: { axis: (['x', 'y', 'z'] as const)[a], position } }
 }
 
 /** The field a result opens coloured by when none is asked for: a room's air temperature, else that of its driver. */

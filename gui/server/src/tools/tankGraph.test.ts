@@ -32,24 +32,6 @@ beforeAll(async () => {
 })
 afterAll(() => ws.cleanup())
 
-const NAME = 'ofgpu-vof: vof.fluid: "?" is not a fluid known here; the fluids are "nitrogen"'
-it('one question tells both, the name and the option; an older program is asked again without the option', async () => {
-  const asked: string[] = []
-  const program = (answers: Record<string, string>) => async (_exe: string, args: string[]) => (asked.push(args.join(' ')), answers[args.join(' ')] ?? '')
-  const of = async (name: string, answers: Record<string, string>) => {
-    const exe = path.join(ws.root, `${name}.exe`)
-    await fsp.writeFile(exe, name)
-    return vofKnows(exe, program(answers))
-  }
-  expect(await of('new', { '-noWrite -graph': NAME })).toEqual({ names: true, graph: true })
-  expect(asked.splice(0)).toEqual(['-noWrite -graph'])
-  expect(await of('older', { '-noWrite -graph': 'ofgpu-vof: unknown option -graph', '-noWrite': NAME })).toEqual({ names: true, graph: false })
-  expect(asked.splice(0)).toEqual(['-noWrite -graph', '-noWrite'])
-  expect(await of('oldest', { '-noWrite -graph': 'ofgpu-vof: unknown option -graph', '-noWrite': 'unknown field `fluid`, expected one of' })).toEqual({ names: false, graph: false })
-  expect(await of('silent', {})).toEqual({ names: null, graph: null })
-  expect(await vofKnows(null)).toEqual({ names: null, graph: null })
-})
-
 it('the tank page and the assistant are told where "Accurate" takes -graph: by the case, the build and the program', async () => {
   const told = async (file: string, of = ctx) => ((await readTank(`cases/${file}.jsonc`, of)).data as TankCaseReply).accurateGraph
   expect([await told('plain'), await told('backward')]).toEqual([true, false])

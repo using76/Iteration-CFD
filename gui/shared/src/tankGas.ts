@@ -100,8 +100,13 @@ export const TANK_GENTLE_PRESSURE_MIXED: TankWords = {
   ko: '밀폐 탱크를 살살 흔들었습니다. 부서지지 않는 파도가 섞는 몫을 넣었으므로 뺀 계산보다는 압력이 실제에 가깝지만, 아직 예측으로 쓰지는 마세요. NASA의 액체수소 시험 셋(877, 869, 886번)에서 올린 압력의 70, 23, 11 %가 도로 빠지는 것으로 계산되었는데 실제로는 65, 29, 21 %가 빠졌습니다. 가운데 시험(869번)은 이 식을 만들 때 쓴 자료이기도 합니다. 식을 만들 때 쓰지 않은 실험(물과 수증기)에서는 훨씬 모자랐습니다. 압력이 10.1 % 떨어졌는데 계산은 이 몫을 빼면 1.4~2.8 %, 넣으면 2.1~4.2 %였습니다. 두 값은 한계가 아니며, 압력은 둘보다 더 떨어질 수 있습니다.',
   en: 'This shut tank is shaken gently. With what waves that do not break mix into the layer the pressure is nearer to the truth than without, but do not use it as a prediction yet: in three NASA tests with liquid hydrogen (877, 869 and 886) it computes that 70, 23 and 11 % of the pressure put in was lost again, where 65, 29 and 21 % were measured. The middle one, 869, is also among the data the law was made from. In an experiment that it was not made from (water and its steam) it fell far short: the pressure fell by 10.1 %, and the runs gave 1.4 to 2.8 % without this and 2.1 to 4.2 % with it. The two are no bounds: the pressure can fall by more than both.',
 }
-/** `mixed`: the run had that law (its table then has the column `layerMixing`). */
-export const tankGentleWords = (mixed: boolean): TankWords => (mixed ? TANK_GENTLE_PRESSURE_MIXED : TANK_GENTLE_PRESSURE)
+/** Of ofgpu-vof, which has the same law of the surface and none for such waves: no test of NASA's was run with it, so it has no number of its own (GUI-24; SPEC-LIT 20.21). */
+export const TANK_GENTLE_PRESSURE_ACCURATE: TankWords = {
+  ko: '정확한 계산도 밀폐 탱크를 살살 흔들 때의 압력은 예측으로 쓰지 마세요. 부서지지 않는 파도가 수면 아래를 섞는 몫이 빠른 계산과 마찬가지로 들어 있지 않아, 압력이 실제보다 적게 떨어집니다. 살살 흔든 탱크에서 두 계산의 압력은 0.3 % 안에서 같았지만, 둘이 맞는다고 실제와 맞는 것은 아닙니다. 실험과 직접 견준 것은 빠른 계산뿐입니다.',
+  en: 'Do not use the pressure of a shut tank that is shaken gently as a prediction here either: like the fast program the accurate one leaves out what waves that do not break mix under the surface, so the pressure falls too little. In a tank rolled gently the two agreed to 0.3 %, but that they agree does not make them right. Only the fast one was held against experiments.',
+}
+/** `mixed`: the run had that law (its table then has the column `layerMixing`), which the accurate program does not know. */
+export const tankGentleWords = (mixed: boolean, kind: 'fast' | 'accurate' = 'fast'): TankWords => (kind === 'accurate' ? TANK_GENTLE_PRESSURE_ACCURATE : mixed ? TANK_GENTLE_PRESSURE_MIXED : TANK_GENTLE_PRESSURE)
 /** Below this share of the time with a broken surface the words above stand beside the pressure. */
 export const TANK_MOSTLY_BROKEN = 0.5
 

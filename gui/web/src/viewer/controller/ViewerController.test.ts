@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { SYNTHETIC_CHANNEL_2D_PATH, SYNTHETIC_CHANNEL_PATH, buildSyntheticChannel } from '../data/syntheticDataset'
 import { SyntheticTransport } from '../data/transport'
+import { applyRepresentationPreset } from '../ui/representation'
 import { InlineCompute } from '../worker/Compute'
 import { ViewerController } from './ViewerController'
 
@@ -22,7 +23,7 @@ describe('the field a result opens with', () => {
 })
 
 describe('a data-centre room (GUI-23)', () => {
-  const room = { patches: [], racks: ['A1'], cut: { axis: 'z' as const, position: 0.4 } }
+  const room = { patches: [], racks: ['A1'], boxes: [{ name: 'A1', min: [0.2, 0, 0] as [number, number, number], max: [0.4, 0.5, 0.5] as [number, number, number] }], cut: { axis: 'z' as const, position: 0.4 } }
   const open = async (field: string | null) => {
     const ds = buildSyntheticChannel({ dims: [24, 12, 8] })
     ds.manifest.fields.find((f) => f.name === 'p')!.name = 'T'
@@ -32,15 +33,44 @@ describe('a data-centre room (GUI-23)', () => {
   }
   it('opens cut at the height of the inlets of its racks and coloured by T, inside the outline of its box', async () => {
     const { c, state } = await open(null)
-    expect([state.field, state.representation, state.layers.map((l) => [l.id, l.type])]).toEqual(['T', 'outline', [['preset-slice', 'slice']]])
+    expect([state.field, state.representation, state.layers.map((l) => [l.id, l.type])]).toEqual(['T', 'outline', [['racks', 'racks'], ['preset-slice', 'slice']]])
     expect(c.layers.get('preset-slice')!.spec).toMatchObject({ axis: 'z', position: 0.4 })
     // What the room set for itself is not left to the next result.
     const next = (await c.execute({ type: 'load', path: SYNTHETIC_CHANNEL_2D_PATH, timeIndex: null, field: null })).state!
     expect([next.field, next.representation, next.layers]).toEqual(['U', 'surface', []])
   })
-  it('a field that is asked for is shown as it was asked', async () => {
+  it('a field that is asked for is shown as it was asked, with the racks', async () => {
     const { state } = await open('U')
-    expect([state.field, state.representation, state.layers]).toEqual(['U', 'surface', []])
+    expect([state.field, state.representation, state.layers.map((l) => l.id)]).toEqual(['U', 'surface', ['racks']])
+  })
+  it('C626: the racks are drawn from the case, over the cut, until they are switched off or another result comes', async () => {
+    const drawn: string[] = []
+    const { c } = await open(null)
+    expect(c.layers.get('racks')).toMatchObject({ visible: true, summary: 'racks A1', spec: { type: 'racks', racks: room.boxes } })
+    const view = new Proxy({}, { get: (_, k) => (k === 'upsertLayer' ? (e: { spec: { id: string }; visible: boolean }) => drawn.push(`${e.spec.id} ${e.visible}`) : k === 'getCamera' ? () => c.getState().camera : k === 'onCameraChange' ? () => () => {} : () => undefined) })
+    c.attachView(view as Parameters<typeof c.attachView>[0])
+    expect(drawn).toEqual(['racks true', 'preset-slice true'])
+    c.setLayerVisible('racks', false)
+    expect((await c.execute({ type: 'setTime', index: 0 })).ok).toBe(true)
+    expect([c.layers.get('racks')!.visible, drawn.includes('racks false')]).toEqual([false, false])
+    // As the toolbar changes how the result is shown: its own layers go, the racks stay.
+    await applyRepresentationPreset(c, 'surface', c.getState())
+    expect([...c.layers.keys()]).toEqual(['racks'])
+    expect((await c.execute({ type: 'remove', id: 'racks' })).state!.layers).toEqual([])
+  })
+})
+
+describe('the time a result opens at (GUI-24)', () => {
+  it('is that of the folder that was opened by name, and the last where none was; a stated step goes before both', async () => {
+    const at = async (openTime: number | undefined, timeIndex: number | 'last' | null) => {
+      const ds = buildSyntheticChannel({ dims: [8, 6, 4] })
+      if (openTime !== undefined) ds.manifest.openTime = openTime
+      const c = new ViewerController({ transport: new SyntheticTransport([ds]), createCompute: (provider) => new InlineCompute(provider), requireMount: false, loader: { pollMs: 1, sleep: async () => {} } })
+      const state = (await c.execute({ type: 'load', path: SYNTHETIC_CHANNEL_PATH, timeIndex, field: null })).state!
+      return [state.time!.index, state.time!.count, (await c.execute({ type: 'setTime', index: 'last' })).state!.time!.index]
+    }
+    // Every opener of the page says 'last' where it has no wish of its own.
+    expect([await at(1, 'last'), await at(1, null), await at(1, 0), await at(undefined, 'last')]).toEqual([[1, 3, 2], [1, 3, 2], [0, 3, 2], [2, 3, 2]])
   })
 })
 

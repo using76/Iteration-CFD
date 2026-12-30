@@ -3,6 +3,7 @@
 // run/gpu/problems/watcher events wired into the hub.
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
+import { runResultPath } from '@cfd/shared'
 import { createAgentService, warnActiveTurns } from './agent/service.js'
 import { ChatError, type AgentService } from './agent/types.js'
 import { loadConfig, type ServerConfig } from './config.js'
@@ -161,7 +162,8 @@ export async function startStudioServer(config: ServerConfig = loadConfig(), log
         hub.sendToRun(ev.runId, { t: 'run.written', runId: ev.runId, dir: ev.dir })
         if (!firstWritten.has(ev.runId)) {
           firstWritten.add(ev.runId)
-          hub.broadcast({ t: 'viewer.open', path: ev.dir, runId: ev.runId })
+          const run = runs.get(ev.runId)
+          hub.broadcast({ t: 'viewer.open', path: (run && runResultPath({ ...run, written: [ev.dir] })) ?? ev.dir, runId: ev.runId })
         }
         break
       case 'exit':

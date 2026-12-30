@@ -104,13 +104,15 @@ describe('case_validate', () => {
     expect(missed).toEqual([])
   }, 120_000)
 
-  it('names what only the fast program reads, and does not send such a case to ofgpu-vof', async () => {
+  it('names what only the fast program reads, by the schema, and does not send such a case to ofgpu-vof', async () => {
+    const knows = (await fsp.readFile(path.join(REPO_ROOT, 'docs', 'schema', 'case-1.json'), 'utf8')).includes('"gasSpace"')
     const r = await validateCaseText(made(ROWS.find((x) => x[0] === 'its own beta')!), 'cases/x.jsonc', ws.root)
-    // Nor what the schema asks for on ofgpu-vof's behalf: the shipped case has no numerics block.
+    // Nor what the schema asks for on ofgpu-vof's behalf: the shipped case has no numerics block, and so it does not run there.
     expect(r.errors).toEqual([])
-    expect(r.warnings.map((w) => w.pointer)).toEqual(expect.arrayContaining(['/vof/gasSpace', '/vof/buoyancy', '/vof/phases/0/beta']))
+    expect(r.warnings.map((w) => w.pointer).filter((p) => /gasSpace|buoyancy|beta/.test(p)).sort()).toEqual(knows ? [] : ['/vof/buoyancy', '/vof/gasSpace', '/vof/phases/0/beta'])
     expect(r.suggestedDrivers).toContain('ofgpu-ultrafast')
     expect(r.suggestedDrivers).not.toContain('ofgpu-vof')
+    if (knows) expect(r.warnings.find((w) => w.pointer === '/numerics')?.message).toMatch(/missing.*ofgpu-vof refuses the case; ofgpu-ultrafast takes it/)
   })
 
   const LAYERS: Array<[string, Record<string, unknown>, string | null, { vof: boolean; fast: boolean }]> = [
@@ -231,14 +233,13 @@ describe('the tank tools', () => {
   })
 })
 
-it('ofgpu-vof is started on a closed or buoyant tank neither alone nor as the second program of a check', async () => {
+it('ofgpu-vof is not started on a closed or buoyant tank as the second program of a check', async () => {
   await fsp.writeFile(path.join(ws.root, 'cases', 'warm.jsonc'), made(['', { gasSpace: undefined, buoyancy: true }]))
   const runs = await createRunManager({ config: ws.config, dispatch: () => { throw new Error('not spawned in this test') } })
   try {
     const start = (binary: string, casePath: string, flag?: string) => runs.start({ binary, casePath, positionals: [], args: flag ? [{ flag, value: flag === '-with' ? 'ofgpu-vof' : true }] : [], label: null })
-    await expect(start('ofgpu-vof', 'cases/sealed.jsonc')).rejects.toThrow(/closes its tank.*-fine/)
     await expect(start('ofgpu-ultrafast-verify', 'cases/sealed.jsonc', '-with')).rejects.toThrow(/closes its tank.*not a second opinion/)
-    await expect(start('ofgpu-vof', 'cases/warm.jsonc')).rejects.toThrow(/has buoyancy/)
+    await expect(start('ofgpu-ultrafast-verify', 'cases/warm.jsonc', '-with')).rejects.toThrow(/has buoyancy.*-fine/)
     await runs.wait((await start('ofgpu-ultrafast-verify', 'cases/sealed.jsonc', '-fine')).id, { maxMs: 5000 })
     expect(runs.list()).toHaveLength(1)
   } finally {

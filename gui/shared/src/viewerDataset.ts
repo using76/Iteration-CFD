@@ -128,6 +128,8 @@ export interface ViewerDataset {
   times: TimeStepInfo[]
   /** Extra facts for the overlay (solver, model, case name...). */
   meta: Record<string, string | number | boolean>
+  /** The index in `times` of the time folder that was opened by name; absent where none was, or it is left out (GUI-24). */
+  openTime?: number
   /** Notes for the person at the screen collected while reading (e.g. proxy geometry, skipped files). */
   warnings: ViewerNote[]
   /** Of a data-centre room: what its patches and racks are, and where it opens cut (GUI-23). */

@@ -97,7 +97,7 @@ export function WaysFacts({ q, t, busy, onRun }: { q: TankWays; t: Translate; bu
 
 /** What a closed tank's gas did, from the first row to the last. */
 /** Beside a pressure that falls too little: a shut tank, shaken without breaking. */
-export const GentleCard = ({ t, mixed }: { t: Translate; mixed: boolean }) => <div className="notice-card warning" data-testid="tank-gentle"><span className="grow">{tankGentleWords(mixed)[localeOf(t)]}</span></div>
+export const GentleCard = ({ t, mixed, kind = 'fast' }: { t: Translate; mixed: boolean; kind?: TankResult['kind'] }) => <div className="notice-card warning" data-testid="tank-gentle"><span className="grow">{tankGentleWords(mixed, kind)[localeOf(t)]}</span></div>
 
 function GasFacts({ r, t }: { r: TankResult; t: Translate }) {
   const p = column(r, 'p0', 1e-5)
@@ -352,7 +352,7 @@ function RunSummary({ s, t, busy, onStill, onWays, onAgain, onOpenFile, onView }
           {r.mixing ? <p className="tank-hint" data-testid="tank-mixed">{tankMixingWords(r.mixing)[localeOf(t)]}</p> : null}
           {r.kind === 'fast' && s.still ? <StillFacts q={s.still} t={t} busy={busy} onRun={s.other ? undefined : onStill} /> : null}
           <GasFacts r={r} t={t} />
-          {r.gentle ? <GentleCard t={t} mixed={r.mixing !== null} /> : null}
+          {r.gentle ? <GentleCard t={t} mixed={r.mixing !== null} kind={r.kind} /> : null}
           <WallFacts r={r} t={t} />
           <BoiledFacts r={r} t={t} />
           {range ? null : <BoilOff r={r} range={null} t={t} />}

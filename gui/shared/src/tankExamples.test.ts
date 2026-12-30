@@ -25,7 +25,8 @@ describe('the cargoes to begin a tank from', () => {
     expect(form.endTime).toBeGreaterThanOrEqual(1.02 * TANK_MAP_PERIODS * Math.max(own.along!, own.across!))
     expect(tankCost(form).cells).toBeLessThan(250_000)
     expect(tankCellsFor(form, tankExtent(form)[2] / form.cells[2])).toEqual(form.cells)
-    expect(tankAccurateBar(form)).toBe('closed')
+    // Closed, which ofgpu-vof runs (GUI-24); it is their shape and the heat from outside that it does not.
+    expect(tankAccurateBar(form)).toBe(id === 'shipHydrogen' ? 'walls' : 'shape')
   })
 
   it.each(TANK_EXAMPLE_IDS)('%s: the case it writes is read back as the same form', (id) => {

@@ -16,7 +16,7 @@ function render(locale: 'en' | 'ko', hidden?: string[]): string {
 
 describe('DomainCard of a room (GUI-23)', () => {
   const side = (name: string, kind: string, wall = false) => ({ name, face: 'xmin' as const, kind, wall })
-  const room = { patches: [side('west', 'adiabaticWall', true), side('floor', 'tile'), side('door', 'tile'), side('top', 'fan'), side('window', 'fixedPressure')], racks: ['A1', 'A2'], cut: { axis: 'z' as const, position: 1 } }
+  const room = { patches: [side('west', 'adiabaticWall', true), side('floor', 'tile'), side('door', 'tile'), side('top', 'fan'), side('window', 'fixedPressure')], racks: ['A1', 'A2'], boxes: [], cut: { axis: 'z' as const, position: 1 } }
   const of = (locale: 'en' | 'ko') => renderToStaticMarkup(<DomainCard locale={locale} manifest={{ ...manifest, room }} projection="perspective" onToggleProjection={noop} />).replace(/<[^>]+>/g, '|')
   it('says which sides are walls, fans, tiles and openings, and names the racks', () => {
     for (const w of ['Walls:| west', 'Fans:| top', 'Tiles and grilles:| floor, door', 'Openings:| window', 'Racks:| A1, A2']) expect(of('en')).toContain(w)

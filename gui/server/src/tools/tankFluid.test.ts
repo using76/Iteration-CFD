@@ -14,7 +14,7 @@ import { applyRunSetting, resetRunDrafts } from './guiRun.js'
 import { findBinary } from '../runs/dispatch.js'
 import { createRunManager } from '../runs/manager.js'
 import { REPO_ROOT } from '../runs/test-helpers.js'
-import { vofReadsNames } from '../runs/vofNames.js'
+import { vofKnows } from '../runs/vofNames.js'
 import { setSchemaValidator, validateCaseText } from './case.js'
 import type { ToolContext } from './context.js'
 import { runTool } from './index.js'
@@ -98,7 +98,7 @@ describe('the comment that names the fluid', () => {
 
 it('ofgpu-vof is started on a case that names its fluid; an older one that does not know the name is not, and the refusal says the two ways on', async () => {
   const tried: string[] = []
-  const of = (reads: boolean | null) => createRunManager({ config: { ...ws.config, demo: false }, dispatch: () => { throw new Error('not spawned in this test') }, vofNames: async () => (tried.push(String(reads)), reads) })
+  const of = (reads: boolean | null) => createRunManager({ config: { ...ws.config, demo: false }, dispatch: () => { throw new Error('not spawned in this test') }, vofKnows: async () => (tried.push(String(reads)), { names: reads, graph: reads, gas: reads }) })
   for (const reads of [true, null, false]) {
     const runs = await of(reads)
     const start = async (binary: string, casePath: string, args: Array<{ flag: string; value: string }> = []) => (await runs.wait((await runs.start({ binary, casePath, positionals: [], args, label: null })).id, { maxMs: 5000 })).binary
@@ -139,20 +139,21 @@ it('a program is asked once for each build of it, and again when it gave no answ
   await fsp.writeFile(exe, 'one')
   let [asked, answer] = [0, '']
   const ask = async () => (asked++, answer)
-  expect([await vofReadsNames(null, ask), await vofReadsNames(path.join(ws.root, 'none.exe'), ask), asked]).toEqual([null, null, 0])
-  expect([await vofReadsNames(exe, ask), asked]).toEqual([null, 1])
+  const names = async (file: string | null) => (await vofKnows(file, ask)).names
+  expect([await names(null), await names(path.join(ws.root, 'none.exe')), asked]).toEqual([null, null, 0])
+  expect([await names(exe), asked]).toEqual([null, 1])
   answer = 'unknown field `fluid`, expected one of'
-  expect([await vofReadsNames(exe, ask), await vofReadsNames(exe, ask), asked]).toEqual([false, false, 2])
-  answer = '"?" is not a fluid known here'
+  expect([await names(exe), await names(exe), asked]).toEqual([false, false, 2])
+  answer = 'unknown field `gasSpace`, expected one of'
   await fsp.writeFile(exe, 'two, built anew')
-  expect([await vofReadsNames(exe, ask), await vofReadsNames(exe, ask), asked]).toEqual([true, true, 3])
+  expect([await names(exe), await names(exe), asked]).toEqual([true, true, 3])
 })
 
 it('an ofgpu-vof here says of itself what its case reader does', async () => {
   const exe = findBinary({ binDir: process.env.OFGPU_BIN_DIR ?? null, workspaceRoot: REPO_ROOT }, 'ofgpu-vof')
   if (!exe) return
   const r = spawnSync(exe, [path.join(ws.root, 'cases', 'named.jsonc'), '-endTime', '0.0001', '-noWrite'], { encoding: 'utf8' })
-  expect([await vofReadsNames(exe), r.status === 0 || !/unknown field `fluid`/.test(r.stderr)]).toEqual(/unknown field `fluid`/.test(r.stderr) ? [false, false] : [true, true])
+  expect([(await vofKnows(exe)).names, r.status === 0 || !/unknown field `fluid`/.test(r.stderr)]).toEqual(/unknown field `fluid`/.test(r.stderr) ? [false, false] : [true, true])
 }, 60_000)
 
 it('the schema, which is made from the reader of ofgpu-vof, has the two keys: the check calls neither a key of ofgpu-ultrafast alone', async () => {
@@ -212,7 +213,7 @@ describe.skipIf(!knows)('with the program', () => {
     const at = 'cases/named.jsonc'
     const r = (await readTank(at, ctx)).data as TankCaseReply
     expect(r.form).toMatchObject({ liquid: { name: 'nitrogenLiquid', rho: 806.084424 }, fluid: { name: 'nitrogen', pressure: 101325, named: true } })
-    expect([r.notes.map((n) => n.code).includes('named'), r.accurateNames]).toEqual([!r.accurateNames, (await vofReadsNames(findBinary(ctx.config, 'ofgpu-vof'))) !== false])
+    expect([r.notes.map((n) => n.code).includes('named'), r.accurateNames]).toEqual([!r.accurateNames, (await vofKnows(findBinary(ctx.config, 'ofgpu-vof'))).names !== false])
     const kept = (await saveTank({ path: at, form: { ...r.form!, endTime: 4 }, baseHash: r.hash, create: false }, ctx)).data as TankSaveReply
     expect([kept.edited, kept.schemaErrors, kept.check.ok]).toEqual([['/run/endTime'], [], true])
     expect(await file('named.jsonc')).toBe(text.replace('"endTime": 5', '"endTime": 4'))

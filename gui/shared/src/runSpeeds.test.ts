@@ -83,13 +83,13 @@ describe('GUI-23: ofgpu-vof with each step as one graph', () => {
       edit(c)
       return vofTakesGraph(c)
     }
-    expect([of(), of(undefined, box), of((c) => (c.numerics.algorithm.outerCorrectors = 1)), of((c) => (c.vof.gasSpace = null))]).toEqual([true, true, true, true])
+    expect([of(), of(undefined, box), of((c) => (c.numerics.algorithm.outerCorrectors = 1)), of((c) => (c.vof.gasSpace = null)), of((c) => (c.vof.buoyancy = false))]).toEqual([true, true, true, true, true])
     expect([
       of((c) => (c.numerics.ddt = 'backward')), of((c) => (c.numerics.algorithm.outerCorrectors = 2)), of((c) => (c.vof.marangoni = { dSigmaDT: -1e-4 })),
-      of((c) => (c.turbulence = { kind: 'RAS', model: 'kEpsilon' })), of(undefined, withTankClosed(box, true)),
+      of((c) => (c.turbulence = { kind: 'RAS', model: 'kEpsilon' })), of(undefined, withTankClosed(box, true)), of(undefined, { ...box, buoyancy: true, beta: 5e-3 }),
       of((c) => (c.numerics.solvers.find((s: any) => new RegExp(`^(${s.match})$`).test('p_rgh')).preconditioner = 'GAMG')),
       of((c) => c.numerics.solvers.unshift({ match: 'U', solver: 'GAMG', preconditioner: 'none', tolerance: 1e-7 })),
-    ]).toEqual(Array(7).fill(false))
+    ]).toEqual(Array(8).fill(false))
     // GAMG on a field that this program does not solve is not in its way.
     expect(of((c) => c.numerics.solvers.unshift({ match: 'k', solver: 'GAMG', preconditioner: 'none', tolerance: 1e-7 }))).toBe(true)
     expect([vofTakesGraph({ mesh: {} }), vofTakesGraph(null)]).toEqual([false, false])

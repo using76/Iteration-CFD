@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { argWords, BINARIES, checkArgValue, driversFor, getBinary, getModel, jsonCaseOutputDir, statedBlocks, statesCompressible, type FlagSpec } from './registry.js'
+import { argWords, BINARIES, checkArgValue, driversFor, getBinary, getModel, jsonCaseOutputDir, runResultPath, statedBlocks, statesCompressible, type FlagSpec } from './registry.js'
 
 const spec = (type: FlagSpec['type'], name = '-x'): FlagSpec => ({ name, type, description: 'test' }) as FlagSpec
 
@@ -145,5 +145,20 @@ describe('driversFor and the blocks a case holds (GUI-02)', () => {
   it('statedBlocks lists the keys that hold something', () => {
     expect(statedBlocks({ name: 'a', vof: {}, dust: null })).toEqual(['name', 'vof'])
     for (const v of [null, 'x', 3, []]) expect(statedBlocks(v)).toEqual([])
+  })
+})
+
+describe('where the 3-D view opens a run (GUI-24)', () => {
+  const run = (over: Partial<Parameters<typeof runResultPath>[0]>) => runResultPath({ written: [], outputRoot: 'cases/tank_jsonc', casePath: 'cases/tank.jsonc', ...over })
+  it('is the folder of its times and not the first of them, for a time folder opened by name shows its own time', () => {
+    expect(run({ written: ['cases/tank_jsonc/0.5', 'cases/tank_jsonc/1'] })).toBe('cases/tank_jsonc')
+    expect(run({ written: ['cases\\tank_jsonc\\1e-05'] })).toBe('cases/tank_jsonc')
+  })
+  it('is what the run wrote where that is no time of its folder, and its folder or case where it wrote nothing', () => {
+    expect(run({ written: ['cases/tank_ultrafast/tank.pvd'] })).toBe('cases/tank_ultrafast/tank.pvd')
+    // A case folder called by a number is no time of the folder it lies in.
+    expect(run({ written: ['cases/100'], outputRoot: 'cases/100', casePath: 'cases/100' })).toBe('cases/100')
+    expect(run({ written: ['elsewhere/5'] })).toBe('elsewhere/5')
+    expect([run({}), run({ outputRoot: null }), run({ outputRoot: null, casePath: null })]).toEqual(['cases/tank_jsonc', 'cases/tank.jsonc', null])
   })
 })

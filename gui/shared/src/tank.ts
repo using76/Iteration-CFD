@@ -116,8 +116,8 @@ export const TankFormSchema = z.object({
     })
     .nullable()
     .default(null)
-    .describe('The tank is closed and its gas has a pressure of its own (vof.gasSpace; ofgpu-ultrafast alone); null = the pressure is held. Needs evaporation'),
-  buoyancy: z.boolean().default(false).describe('Warm liquid and gas rise (vof.buoyancy; ofgpu-ultrafast alone). Needs evaporation'),
+    .describe('The tank is closed and its gas has a pressure of its own (vof.gasSpace; both programs); null = the pressure is held. Needs evaporation'),
+  buoyancy: z.boolean().default(false).describe('Warm liquid and gas rise (vof.buoyancy; both programs). Needs evaporation'),
   beta: z.number().nonnegative().nullable().default(null).describe("How much the liquid expands with heat, 1/K, for buoyancy; null = the table's, for a fluid of the table"),
   wall: WallSchema.describe('Heat through the walls; read with evaporation alone'),
   motion: z
@@ -234,7 +234,7 @@ export const tankGasStart = (f: TankForm): number | null => (f.closed ? (f.close
 /**
  * The case states its fluid by name: because the file does, or because a closed tank, buoyancy or boiling needs what the name alone
  * gives (saturation and the gas at every pressure, and how the liquid expands, which the `fluid` command does not print).
- * Only ofgpu-ultrafast runs those, so the name costs nothing.
+ * An ofgpu-vof that runs a closed tank or buoyancy (SPEC-LIT 20.21) knows names too, so the name costs nothing.
  */
 export const tankStatesName = (f: TankForm): boolean => f.fluid !== null && (f.fluid.named || ((f.closed !== null || f.buoyancy || f.evaporation?.boiling === true) && !tankOwnNumbers(f).length))
 
@@ -899,8 +899,8 @@ export function readTankForm(source: unknown, table: TankSaturated | null = null
   form.endTime = end
   if (table && (named || !tankOwnNumbers({ ...form, fluid: { ...table, named } }).length)) form.fluid = { ...table, named }
   if (form.closed && form.fluid?.pressure === form.closed.pressure) form.closed.pressure = null
-  // Without the key ofgpu-vof goes by the cells and ofgpu-ultrafast by the layer's age: the one that runs this tank counts.
-  if (form.evaporation && obj(vof.phaseChange).layer === undefined && (tankAccurateBar(form) || form.evaporation.mixing)) form.evaporation.layer = 'age'
+  // Without the key ofgpu-vof goes by the cells and ofgpu-ultrafast by the layer's age: the one that runs this tank counts. In a closed tank both go by the age.
+  if (form.evaporation && obj(vof.phaseChange).layer === undefined && (tankAccurateBar(form) || form.closed || form.evaporation.mixing)) form.evaporation.layer = 'age'
   return { ok: true, form, frame: { axes, flat } }
 }
 
@@ -1168,7 +1168,7 @@ export function tankEdits(json: unknown, form: TankForm, table: TankSaturated | 
     return obj(T).type === 'inletOutlet' ? [e] : []
   })
   // Read as "age" for a tank that the fast program alone runs; once both can run it the key has to say so.
-  if (out.length && f.evaporation?.layer === 'age' && read.form.evaporation?.layer === 'age' && obj(obj(source.vof).phaseChange).layer === undefined && !tankAccurateBar(f) && !f.evaporation.mixing) out.push({ path: ['vof', 'phaseChange', 'layer'], value: 'age' })
+  if (out.length && f.evaporation?.layer === 'age' && read.form.evaporation?.layer === 'age' && obj(obj(source.vof).phaseChange).layer === undefined && !tankAccurateBar(f) && !f.closed && !f.evaporation.mixing) out.push({ path: ['vof', 'phaseChange', 'layer'], value: 'age' })
   // A form that is saved with evaporation states the walls: without T one program insulates them and the other holds them.
   if (out.length && f.evaporation && f.wall.kind === 'unstated') return tankEdits(json, { ...form, wall: { kind: 'insulated' } }, table)
   return out
@@ -1221,9 +1221,11 @@ export function newTankCase(form: TankForm, schemaPath = '../docs/schema/case-1.
   }
   const head = [
     `// ${f.name}: a tank made with the studio's tank form.`,
-    f.closed || f.buoyancy || (f.evaporation && isWallFastOnly(f.wall))
-      ? '// Fast: ofgpu-ultrafast alone, checked with "ofgpu-ultrafast verify <this file> -fine": ofgpu-vof knows no closed tank, no buoyancy and no wall with an outside, a heat or a layer of its own.'
-      : '// Fast: ofgpu-ultrafast. Accurate: ofgpu-vof (not with vof.tank, which it does not know).',
+    f.evaporation && isWallFastOnly(f.wall)
+      ? '// Fast: ofgpu-ultrafast alone, checked with "ofgpu-ultrafast verify <this file> -fine": ofgpu-vof knows no wall with an outside, a heat or a layer of its own.'
+      : f.closed || f.buoyancy
+        ? '// Fast: ofgpu-ultrafast, checked with "ofgpu-ultrafast verify <this file> -fine". Accurate: ofgpu-vof (SPEC-LIT 20.21; not with vof.tank, which it does not know).'
+        : '// Fast: ofgpu-ultrafast. Accurate: ofgpu-vof (not with vof.tank, which it does not know).',
     `// ${f.flat ? 'A slice across the ship: x is across, y is up, z is the thickness of the slice.' : 'x is along the ship, y across it, z up.'}`,
     `// The fluids' numbers: ${source}.`,
   ]
@@ -1256,9 +1258,12 @@ export const tankNoteText = (n: TankNote, locale: Locale): string => (locale ===
 const MOVE_WORDS: Record<TankMove, [string, string]> = { surge: ['앞뒤 이동', 'surge'], sway: ['좌우 이동', 'sway'], heave: ['위아래 이동', 'heave'], roll: ['좌우로 기욺(롤)', 'roll'], pitch: ['앞뒤로 기욺(피치)', 'pitch'], yaw: ['방향 돌기(요)', 'yaw'] }
 const short = (v: number, n = 3): string => String(Number(v.toPrecision(n)))
 
+/** The ofgpu-vof of this computer reads a fluid's name (SPEC-LIT 20.20), and a closed tank and buoyancy (20.21); `single`: it is the single build. */
+export interface TankAccurateKnows { names: boolean; gas: boolean; single?: boolean }
+
 /** Errors stop a save; warnings and the rest are shown beside the form. */
-/** `counted`: the own periods with the plates, by the program (tankOwn.ts). `namesRead`: the ofgpu-vof here knows a fluid by its name. */
-export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = [], counted?: TankOwn | null, namesRead = true): TankNote[] {
+/** `counted`: the own periods with the plates, by the program (tankOwn.ts). `knows`: what the ofgpu-vof here can do. */
+export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = [], counted?: TankOwn | null, knows: TankAccurateKnows = { names: true, gas: true }): TankNote[] {
   const out: TankNote[] = []
   const add = (level: TankNoteLevel, code: string, ko: string, en: string) => out.push({ level, code, ko, en })
   const ext = tankExtent(f)
@@ -1300,6 +1305,7 @@ export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = [], counted
     const own = tankStatesName(f) ? tankOwnNumbers(f).filter((k) => k === 'gas.rho' || k === 'evaporation.boilingT' || k === 'evaporation.latentHeat') : []
     if (own.length) add('error', 'closedOwn', '밀폐 탱크에서는 증기의 밀도, 끓는점, 증발열이 압력을 따라 바뀌므로 물성표의 값만 씁니다. "자세히"에서 바꾼 값을 되돌리거나 유체를 목록에서 다시 고르세요.', "In a closed tank the vapour's density, the boiling point and the latent heat follow the pressure, by the table alone: undo your own values under Details, or choose the fluid again.")
   }
+  if (gas && heat?.layer === 'none') add('error', 'closedLayer', '밀폐 탱크에서는 수면 아래 얇은 온도층을 지난 시간으로 셈해야 합니다. 온도층을 칸에 맡기는 설정은 두 프로그램 모두 받지 않습니다.', 'A closed tank needs the thin warm layer under the surface counted by its age: neither program takes one whose layer is left to the cells.')
   if (f.buoyancy && f.beta === null && !tankStatesName(f)) add('error', 'beta', '직접 정한 유체에 부력을 쓰려면 액체가 열로 불어나는 정도(1/K)를 적어야 합니다.', 'With numbers of your own buoyancy needs how much the liquid expands with heat, 1/K.')
   const sea = f.motion?.sea
   if (sea) {
@@ -1345,17 +1351,18 @@ export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = [], counted
       if (T !== null && Math.abs(sea.Tp / T - 1) <= TANK_RESONANCE) add('warning', 'seaNear', `파도의 피크 주기 ${short(sea.Tp)} s가 액체가 ${ko}로 출렁이는 주기 ${short(T)} s와 20 % 안으로 가깝습니다. 출렁임이 크게 자랄 수 있습니다.`, `The sea's peak period, ${short(sea.Tp)} s, is within 20 % of the liquid's own ${en}, ${short(T)} s: the sloshing can grow large.`)
     }
     if (f.endTime < TANK_SEA_PEAKS * sea.Tp * (1 - 1e-9)) add('warning', 'seaPeaks', `계산하는 시간이 파도의 피크 주기 ${short(f.endTime / sea.Tp)}개입니다. ${TANK_SEA_PEAKS}개(${short(TANK_SEA_PEAKS * sea.Tp)} s)보다 짧으면 가장 큰 값이 이 바다의 가장 큰 값이 아니니 믿지 마세요.`, `The run is ${short(f.endTime / sea.Tp)} peak periods long. Under ${TANK_SEA_PEAKS} (${short(TANK_SEA_PEAKS * sea.Tp)} s) its largest values are not those of this sea: do not trust them.`)
-    if (!tankNeedsFast(f)) add('info', 'seaFast', '바다는 빠른 계산만 직접 풉니다. "검증"은 만든 움직임을 표로 적어 정확한 계산에도 주므로 두 계산을 견줄 수 있습니다.', 'The fast program alone solves a sea. "Check" writes the motion as a table for the accurate one, so the two can be compared.')
+    if (!tankChecksFine(f)) add('info', 'seaFast', '바다는 빠른 계산만 직접 풉니다. "검증"은 만든 움직임을 표로 적어 정확한 계산에도 주므로 두 계산을 견줄 수 있습니다.', 'The fast program alone solves a sea. "Check" writes the motion as a table for the accurate one, so the two can be compared.')
   }
   if (f.motion?.table) add('info', 'table', '표로 준 움직임은 고유 주기와 견주지 않습니다.', "A motion from a table is not compared with the liquid's own period.")
   const offer = tankPressureOffer(f)
-  if (offer === 'cartesianMG' && !tankNeedsFast(f)) {
+  if (offer === 'cartesianMG' && knows.single && f.top === 'closed' && !tankNeedsFast(f, knows.gas)) add('warning', 'singleShut', '이 컴퓨터의 정확한 계산은 단정밀도 판입니다. 사방이 막힌 탱크를 파일에 적힌 압력 풀이 방법(DIC)으로 풀면 가만히 있는 액체가 저절로 움직이고 온도가 틀립니다. cartesianMG로 바꾸세요. 파일에서 한 단어만 바뀝니다.', 'The accurate solver of this computer is the single-precision build. With the way the file solves the pressure (DIC) liquid at rest in a tank closed all round starts to move by itself there, and the temperatures are wrong. Change it to cartesianMG: one word of the file.')
+  else if (offer === 'cartesianMG' && !tankNeedsFast(f, knows.gas)) {
     const [now, then] = [tankCost(f, 0, speeds).accurate, tankCost(withTankPreconditioner(f, offer), 0, speeds).accurate]
     const [ko, en] = (['ko', 'en'] as const).map((l) => [now, then].map((c) => tankTimeRange(c, l)))
     add('info', 'pressureFaster', `이 탱크는 칸막이 없는 상자라 압력을 더 빨리 푸는 방법(cartesianMG)을 쓸 수 있습니다. "정확하게"의 예상 시간: ${ko[0]} → ${ko[1]}. 답은 파일에 적힌 허용 오차 안에서 같고, 파일에서 한 단어만 바뀝니다.`, `This tank is a box without plates, so its pressure can be solved in a faster way (cartesianMG). The time told for "Accurate" goes from ${en[0]} to ${en[1]}, and the answer is the same to the tolerance in the file. One word of the file changes.`)
   }
   if (offer === 'DIC') add('warning', 'pressureUnfit', '파일에 적힌 압력 풀이 방법(cartesianMG)은 칸막이 없는 상자 탱크에만 맞습니다. 이 모양에서는 ofgpu-vof가 받지 않으니 DIC로 바꾸세요. "빠르게"는 이 값을 읽지 않습니다.', 'The way the file solves the pressure (cartesianMG) fits a box without plates alone. In this shape ofgpu-vof refuses it: change it to DIC. "Fast" does not read it.')
-  if (!namesRead && tankNamedBar(f)) add('info', 'named', '이 파일은 유체를 이름과 압력으로 적었는데(vof.fluid), 이 컴퓨터의 ofgpu-vof는 이름을 모르는 옛 판입니다. "빠르게"와 "검증"은 그대로 됩니다. "정확하게"는 ofgpu-vof를 새로 빌드하거나 유체를 숫자로 바꿔 써야 됩니다.', 'This file states its fluid by name and pressure (vof.fluid), and the ofgpu-vof on this computer is an older one that does not know the name. "Fast" and "Check" work as they are. For "Accurate", build ofgpu-vof anew or write the numbers.')
+  if (!knows.names && tankNamedBar(f)) add('info', 'named', '이 파일은 유체를 이름과 압력으로 적었는데(vof.fluid), 이 컴퓨터의 ofgpu-vof는 이름을 모르는 옛 판입니다. "빠르게"와 "검증"은 그대로 됩니다. "정확하게"는 ofgpu-vof를 새로 빌드하거나 유체를 숫자로 바꿔 써야 됩니다.', 'This file states its fluid by name and pressure (vof.fluid), and the ofgpu-vof on this computer is an older one that does not know the name. "Fast" and "Check" work as they are. For "Accurate", build ofgpu-vof anew or write the numbers.')
   if (own.counted ? own.plain.length > 1 : f.baffles.length) {
     const [ko, en] = own.counted ? [` 칸막이가 있으면 더 길고, 가장 긴 고유 주기는 ${short(own.longest!)} s입니다.`, ` With them it is longer: the longest is ${short(own.longest!)} s.`] : ['', '']
     add('info', 'platesPeriod', `고유 주기는 칸막이가 없는 탱크의 값입니다.${ko}`, `The liquid's own period is that of the tank without its baffles.${en}`)
@@ -1364,9 +1371,15 @@ export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = [], counted
     const [ko, en] = own.plain[0] === 'along' ? ['앞뒤', 'fore and aft'] : ['좌우', 'from side to side']
     add('info', 'platesPeriod', `액체가 ${ko}로 출렁이는 고유 주기는 칸막이가 없는 탱크의 값입니다. 칸막이가 있으면 더 길고, 가장 긴 고유 주기는 ${short(own.longest!)} s입니다.`, `The liquid's own period ${en} is that of the tank without its baffles; with them it is longer. The longest of all is ${short(own.longest!)} s.`)
   } else if (own.counted) add('info', 'platesCounted', '고유 주기는 칸막이까지 넣고 프로그램이 셈한 값입니다.', "The liquid's own period is the program's, with the baffles counted.")
-  if (gas) add('info', 'closed', '밀폐 탱크는 빠른 계산만 풉니다. 정확한 계산은 기체 압력이 일정하다고 보기 때문입니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program runs a closed tank: the accurate one holds the pressure of the gas. The check compares the fast program with itself on finer cells: a test of the cells, not a second opinion.')
-  else if (f.buoyancy) add('info', 'buoyancy', '부력은 빠른 계산에만 있습니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program has buoyancy. The check compares it with itself on finer cells: a test of the cells, not a second opinion.')
-  else if (tankAccurateBar(f) === 'walls') add('info', 'walls', '이런 벽은 빠른 계산만 풉니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program knows such walls. The check compares it with itself on finer cells: a test of the cells, not a second opinion.')
+  const bar = tankAccurateBar(f, knows.gas)
+  if (bar === 'closed') add('info', 'closed', '밀폐 탱크는 여기서 빠른 계산만 풉니다. 이 컴퓨터의 ofgpu-vof는 기체 압력이 일정하다고 보는 옛 판입니다. 새로 빌드하면 "정확하게"로도 풉니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program runs a closed tank here: the ofgpu-vof on this computer is an older one that holds the pressure of the gas. Build it anew and "Accurate" runs the tank too. The check compares the fast program with itself on finer cells: a test of the cells, not a second opinion.')
+  else if (bar === 'buoyancy') add('info', 'buoyancy', '부력은 여기서 빠른 계산에만 있습니다. 이 컴퓨터의 ofgpu-vof는 부력을 모르는 옛 판입니다. 새로 빌드하면 "정확하게"로도 풉니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program has buoyancy here: the ofgpu-vof on this computer is an older one without it. Build it anew and "Accurate" runs the tank too. The check compares the fast program with itself on finer cells: a test of the cells, not a second opinion.')
+  else if (!bar && (gas || f.buoyancy)) {
+    const [ko, en] = gas ? ['밀폐 탱크', 'a closed tank'] : ['부력', 'buoyancy']
+    add('info', gas ? 'closed' : 'buoyancy', `${ko}${gas ? '는' : '은'} "빠르게"와 "정확하게"가 모두 풉니다. 다만 "검증"은 아직 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다. 두 프로그램을 견주려면 둘 다 돌리고 결과 화면에서 직접 나란히 보세요.${gas ? ' 살살 흔든 탱크에서는 압력이 오른 폭이 0.3 % 안에서 같았지만, 수면이 부서지면 절반 넘게 달랐습니다.' : ''}`, `Both "Fast" and "Accurate" run ${en}. "Check" still compares the fast program with itself on finer cells: a test of the cells, not a second opinion. To compare the two programs run both and look at the results side by side yourself.${gas ? ' In a tank rolled gently the pressure rose by the same to 0.3 %; where the surface broke the rise differed by half and more.' : ''}`)
+  }
+  if (bar === 'walls') add('info', 'walls', '이런 벽은 빠른 계산만 풉니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다. 이것은 칸 크기를 보는 검사이지 다른 프로그램의 확인이 아닙니다.', 'Only the fast program knows such walls. The check compares it with itself on finer cells: a test of the cells, not a second opinion.')
+  if (heat && !gas && f.wall.kind === 'flux' && f.wall.q !== 0 && !bar) add('warning', 'fluxNotAccurate', '기체 압력을 일정하게 둔 탱크에서는 정확한 계산이 벽으로 들어오는 열(W/m2)을 넣지 않고 단열로 풉니다. 이 열은 "빠르게"만 넣으므로 두 계산은 서로 다른 문제입니다. 밀폐 탱크에서는 둘 다 넣습니다.', 'In a tank whose pressure is held the accurate program leaves out the heat stated through the walls (W/m2) and insulates them. "Fast" alone counts it, so the two solve different problems. In a closed tank both count it.')
   const byTime = isWallFastOnly(f.wall) && !('layer' in f.wall && f.wall.layer === 'none')
   if (f.buoyancy && !byTime) add('info', 'buoyancyWall', '벽 옆의 흐름은 칸보다 훨씬 얇습니다. 흐름의 방향과 온도층은 나오지만 벽이 전하는 열의 크기는 믿지 마세요.', 'The flow along a wall is far thinner than a cell: the direction of the flow and the layers of temperature come out, the heat a wall passes does not.')
   const limits = tankWallLimits(f)
@@ -1384,37 +1397,40 @@ export function tankNotes(f: TankForm, speeds: readonly RunSpeed[] = [], counted
   // Where a held wall boils, the curve and not the layer sets its heat.
   if (limits.thins !== null && !(boiling && limits.boils !== null && f.wall.kind === 'temperature')) add('warning', 'wallThins', `벽을 따라 데워진 액체가 오르는 흐름은 계산에 없습니다. 이 탱크에서는 약 ${short(limits.thins, 2)}초부터(어림) 벽에서 들어오는 열이 실제보다 적고, 길게 계산할수록 더 적습니다.`, `Liquid that rises along the warm wall is not in the calculation. In this tank the heat from the wall is too small from about ${short(limits.thins, 2)} s on (an estimate), the more the longer the run.`)
   if (limits.dry) add('warning', 'wallDry', '기체에 닿은 마른 벽에서는 들어오는 열이 실제보다 적을 수 있습니다. 벽 옆에서 기체가 도는 흐름이 계산에 없기 때문입니다.', 'Where the wall is dry its heat may be too small: the gas that stirs beside it is not in the calculation.')
-  if (tankAccurateBar(f) === 'sealed') add('info', 'sealed', '위가 막힌 탱크의 증발은 빠른 계산만 풉니다. 이때 압력은 일정하다고 봅니다. 압력이 오르는 것을 보려면 기체 압력을 "밀폐"로 바꾸세요. 정확한 계산은 증기가 빠져나갈 곳이 있어야 하므로, 견주려면 "탱크 위"를 열림으로 바꾸세요.', 'Only the fast program evaporates under a closed top, and it holds the pressure. To see the pressure rise, set the gas pressure to "Closed tank". The accurate program needs a way out for the vapour: to compare with it, open the top.')
-  if (tankAccurateBar(f) === 'shape') add('info', 'shape', '정확한 계산 프로그램은 이 탱크 모양이나 칸막이를 모릅니다. 빠른 계산만 됩니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다.', 'The accurate program does not know this shape or these baffles: only the fast one runs it, and is checked against itself on finer cells.')
+  if (bar === 'sealed') add('info', 'sealed', '위가 막힌 탱크의 증발은 빠른 계산만 풉니다. 이때 압력은 일정하다고 봅니다. 압력이 오르는 것을 보려면 기체 압력을 "밀폐"로 바꾸세요. 정확한 계산은 증기가 빠져나갈 곳이 있어야 하므로, 견주려면 "탱크 위"를 열림으로 바꾸세요.', 'Only the fast program evaporates under a closed top, and it holds the pressure. To see the pressure rise, set the gas pressure to "Closed tank". The accurate program needs a way out for the vapour: to compare with it, open the top.')
+  if (bar === 'shape') add('info', 'shape', '정확한 계산 프로그램은 이 탱크 모양이나 칸막이를 모릅니다. 빠른 계산만 됩니다. 검증은 칸을 더 잘게 나눈 빠른 계산과 견줍니다.', 'The accurate program does not know this shape or these baffles: only the fast one runs it, and is checked against itself on finer cells.')
   if (f.flat) add('info', 'slice', `두께 ${short(ext[0])} m인 단면의 값입니다. 질량(kg)도 이 두께만큼의 양입니다.`, `A slice ${short(ext[0])} m thick: masses (kg) are those of the slice.`)
   if (f.level !== null) {
     const h = ext[2] / f.cells[2]
     const off = Math.abs(f.level / h - Math.round(f.level / h))
     const face = short(Math.min(Math.max(Math.round(f.level / h), 1), f.cells[2] - 1) * h, 6)
     // A cell is filled when its centre lies in the liquid: with the level on the centres, rounding decides cell by cell.
-    if (off > 0.49 && !tankNeedsFast(f)) add('warning', 'levelMiddle', `액체 높이 ${short(f.level)} m가 칸의 한가운데(칸 ${short(h * 1000)} mm)입니다. 정확한 계산은 칸을 통째로 채우므로 이때 수면이 고르지 않게 시작합니다. 높이를 ${face} m로 두면 칸의 면에서 끝나고 두 계산의 액체 양이 같습니다.`, `The level, ${short(f.level)} m, runs through the middle of the cells (${short(h * 1000)} mm): the accurate program fills whole cells and then starts with an uneven surface. A level of ${face} m ends on a cell face and gives both programs the same amount of liquid.`)
-    else if (off > 0.01 && !tankNeedsFast(f)) add('info', 'levelCells', `액체 높이가 칸(${short(h * 1000)} mm) 안에 있습니다. 정확한 계산은 칸을 통째로 채우고 빠른 계산은 일부만 채워서 두 계산의 액체 양이 조금 다릅니다. 높이를 ${face} m로 두면 칸의 면에서 끝나 같아집니다.`, `The level lies inside a cell (${short(h * 1000)} mm): the accurate program fills whole cells and the fast one a part of them, so they start with slightly different amounts of liquid. A level of ${face} m ends on a cell face and makes them equal.`)
+    if (off > 0.49 && !tankNeedsFast(f, knows.gas)) add('warning', 'levelMiddle', `액체 높이 ${short(f.level)} m가 칸의 한가운데(칸 ${short(h * 1000)} mm)입니다. 정확한 계산은 칸을 통째로 채우므로 이때 수면이 고르지 않게 시작합니다. 높이를 ${face} m로 두면 칸의 면에서 끝나고 두 계산의 액체 양이 같습니다.`, `The level, ${short(f.level)} m, runs through the middle of the cells (${short(h * 1000)} mm): the accurate program fills whole cells and then starts with an uneven surface. A level of ${face} m ends on a cell face and gives both programs the same amount of liquid.`)
+    else if (off > 0.01 && !tankNeedsFast(f, knows.gas)) add('info', 'levelCells', `액체 높이가 칸(${short(h * 1000)} mm) 안에 있습니다. 정확한 계산은 칸을 통째로 채우고 빠른 계산은 일부만 채워서 두 계산의 액체 양이 조금 다릅니다. 높이를 ${face} m로 두면 칸의 면에서 끝나 같아집니다.`, `The level lies inside a cell (${short(h * 1000)} mm): the accurate program fills whole cells and the fast one a part of them, so they start with slightly different amounts of liquid. A level of ${face} m ends on a cell face and makes them equal.`)
   }
   if (total > 5e7) add('warning', 'many', '칸이 5천만 개를 넘습니다. 그래픽카드 메모리가 모자랄 수 있습니다.', 'More than 50 million cells: the card may run out of memory.')
   return out
 }
 
-/** ofgpu-vof does not know vof.tank, so a tank that needs it runs in the fast program alone. */
-export const tankNeedsFast = (f: TankForm): boolean => tankAccurateBar(f) !== null
+/** The fast program alone runs this tank. `gas` as below. */
+export const tankNeedsFast = (f: TankForm, gas = true): boolean => tankAccurateBar(f, gas) !== null
+
+/** `ofgpu-ultrafast verify -with ofgpu-vof` refuses this tank, and the check is one of the cells (-fine): what ofgpu-vof does not run, and a closed or buoyant tank, which it does run (docs/17 C609). */
+export const tankChecksFine = (f: TankForm): boolean => tankAccurateBar(f, false) !== null
 
 /** An ofgpu-vof from before SPEC-LIT 20.20 does not know a fluid's name: it runs this tank anew built, or with the numbers written out. */
-export const tankNamedBar = (f: TankForm): boolean => f.fluid?.named === true && !tankAccurateBar(f)
+export const tankNamedBar = (f: TankForm): boolean => f.fluid?.named === true && !tankAccurateBar(f, false)
 
 /** ofgpu-vof does not read vof.phaseChange.mixing; `verify` takes it out and leaves the evaporated mass unjudged. */
 export const tankMixesBar = (f: TankForm): boolean => f.evaporation?.mixing === true && !tankAccurateBar(f)
 
-/** Why ofgpu-vof refuses this tank: it holds the gas's pressure, has no buoyancy inside a phase, knows no wall with a history or boiling, reads no vof.tank, and evaporates only where a side lets the vapour out. */
-export function tankAccurateBar(f: TankForm): 'closed' | 'buoyancy' | 'walls' | 'shape' | 'sealed' | null {
-  if (f.closed) return 'closed'
-  if (f.buoyancy) return 'buoyancy'
+/** Why ofgpu-vof refuses this tank: it knows no wall with a history or boiling, reads no vof.tank, and evaporates only where a side lets the vapour out or the gas has a pressure of its own. `gas` false: one from before SPEC-LIT 20.21, which knows neither a closed tank nor buoyancy. */
+export function tankAccurateBar(f: TankForm, gas = true): 'closed' | 'buoyancy' | 'walls' | 'shape' | 'sealed' | null {
+  if (!gas && f.closed) return 'closed'
+  if (!gas && f.buoyancy) return 'buoyancy'
   if (f.evaporation && (f.evaporation.boiling || isWallFastOnly(f.wall))) return 'walls'
   if (f.shape !== 'box' || f.baffles.length > 0) return 'shape'
-  return f.evaporation && f.top === 'closed' ? 'sealed' : null
+  return f.evaporation && f.top === 'closed' && !f.closed ? 'sealed' : null
 }
 
 /** The runs that tell of the next "Accurate" of this tank, which goes with -graph or without: those of its own kind, and for one with it, where there is none, those without. */
@@ -1425,8 +1441,8 @@ export function tankSpeeds(f: TankForm, speeds: readonly RunSpeed[], graph: bool
   return [...speeds.filter((s) => s.program !== 'ofgpu-vof'), ...of(measured)]
 }
 
-/** The form in a few lines for the agent: sizes, amounts and periods, computed. */
-export function tankSummary(f: TankForm, speeds: readonly RunSpeed[] = [], counted?: TankOwn | null): Record<string, unknown> {
+/** The form in a few lines for the agent: sizes, amounts and periods, computed. `gas`: the ofgpu-vof here runs a closed tank and buoyancy. */
+export function tankSummary(f: TankForm, speeds: readonly RunSpeed[] = [], counted?: TankOwn | null, gas = true): Record<string, unknown> {
   const whole = tankVolume(f, tankExtent(f)[2])
   const filled = f.level === null ? null : tankVolume(f, f.level)
   const own = tankOwnPeriods(f, counted)
@@ -1437,9 +1453,9 @@ export function tankSummary(f: TankForm, speeds: readonly RunSpeed[] = [], count
     fillPercentOfVolume: filled === null ? null : Number(((100 * filled) / whole).toPrecision(4)), liquidMass_kg: filled === null ? null : Number((filled * f.liquid.rho).toPrecision(5)),
     cells: cost.cells, cellSize_m: tankCellSize(f).map((v) => Number(v.toPrecision(4))),
     ownPeriod_s: { along: own.along && Number(own.along.toPrecision(4)), across: own.across && Number(own.across.toPrecision(4)), ...(f.baffles.length ? { longest: own.longest && Number(own.longest.toPrecision(4)), plates: own.counted ? (own.plain.length ? `counted by ofgpu-ultrafast in the longest; left out ${own.plain.join(' and ')}, where it is longer than this` : 'counted, by ofgpu-ultrafast') : 'left out: with them it is longer' } : {}) },
-    estimatedWallTime_s: { fast: { ...told(cost.fast), ifTheSurfaceBreaks: `up to ${TANK_BREAKING} times as long; it cannot be known before the run` }, accurate: tankNeedsFast(f) ? null : told(cost.accurate), pressureSolver: f.pressureSolver?.preconditioner ?? null, note: 'rough estimates; where they are not said to be of this computer, from speeds measured on an RTX 5070 Ti; accurate: the two ends of a range, say both' },
+    estimatedWallTime_s: { fast: { ...told(cost.fast), ifTheSurfaceBreaks: `up to ${TANK_BREAKING} times as long; it cannot be known before the run` }, accurate: tankNeedsFast(f, gas) ? null : told(cost.accurate), pressureSolver: f.pressureSolver?.preconditioner ?? null, note: 'rough estimates; where they are not said to be of this computer, from speeds measured on an RTX 5070 Ti; accurate: the two ends of a range, say both' },
     fluid: tankFluidOf(f) ?? 'custom', ...(f.fluid && tankFluidOf(f) === f.fluid.name ? { pressure_bar: barOf(f.fluid.pressure), boilingT_K: f.fluid.TSat, fluidByNameInCase: f.fluid.named, numbersNotOfTheTable: tankOwnNumbers(f) } : {}),
-    gasPressure: f.closed ? { closed: true, start_bar: tankGasStart(f) && barOf(tankGasStart(f)!), vent_bar: f.closed.vent && barOf(f.closed.vent) } : 'held', buoyancy: f.buoyancy, wallBoiling: f.evaporation?.boiling ? { computed: true, liquidMayBeAboveBoiling_K: f.evaporation.bulkSuperheat ?? BULK_SUPERHEAT } : { computed: false, cannotBecause: tankBoilingBar(f) }, waveMixing: f.evaporation?.mixing ? { computed: true, onlyFastSolver: true } : { computed: false, cannotBecause: tankMixingBar(f) }, onlyFastSolver: tankAccurateBar(f), ...(f.motion?.sea ? { sea: { lengthInPeakPeriods: Number((f.endTime / f.motion.sea.Tp).toPrecision(3)), wavesCome: tankSeaFrom(f.motion.sea.heading, 'en'), accurateAlone: 'no: only ofgpu-ultrafast-verify hands ofgpu-vof this motion, as a table' } } : {}),
+    gasPressure: f.closed ? { closed: true, start_bar: tankGasStart(f) && barOf(tankGasStart(f)!), vent_bar: f.closed.vent && barOf(f.closed.vent) } : 'held', buoyancy: f.buoyancy, wallBoiling: f.evaporation?.boiling ? { computed: true, liquidMayBeAboveBoiling_K: f.evaporation.bulkSuperheat ?? BULK_SUPERHEAT } : { computed: false, cannotBecause: tankBoilingBar(f) }, waveMixing: f.evaporation?.mixing ? { computed: true, onlyFastSolver: true } : { computed: false, cannotBecause: tankMixingBar(f) }, onlyFastSolver: tankAccurateBar(f, gas), checkedAgainst: tankChecksFine(f) ? 'the fast solver on finer cells' : 'ofgpu-vof', ...(f.motion?.sea ? { sea: { lengthInPeakPeriods: Number((f.endTime / f.motion.sea.Tp).toPrecision(3)), wavesCome: tankSeaFrom(f.motion.sea.heading, 'en'), accurateAlone: 'no: only ofgpu-ultrafast-verify hands ofgpu-vof this motion, as a table' } } : {}),
     loads: f.loads ? { computed: true, momentsAbout_m: f.loads.about ?? f.motion?.pivot ?? [0, 0, tidy(tankExtent(f)[2] / 2)] } : { computed: false }, pressurePoints: f.points,
   }
 }

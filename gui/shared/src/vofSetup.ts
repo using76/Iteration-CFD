@@ -1,7 +1,7 @@
 // meteor-cfd - Copyright (c) 2026 주식회사 이터레이션즈 (Iterations Co., Ltd.). See LICENSE at the repository root.
 // No GPL-licensed source was consulted.
 // GUI-22: what ofgpu-vof refuses of a .jsonc as it sets up its run, and the schema lets through: the step, the alpha settings,
-// the blocks of other programs, and the numbers of its models (SPEC-LIT 20.2, 20.8 to 20.12, 20.16; rust/src/io/case_vof.rs,
+// the blocks of other programs, the numbers of its models and a closed tank (SPEC-LIT 20.2, 20.8 to 20.12, 20.16, 20.21; rust/src/io/case_vof.rs,
 // VofControls::validate of rust/src/vof.rs), in its words. `alone`: ofgpu-ultrafast does not read the key and takes the case.
 import { governing, jsoncSolves } from './pressureSolve'
 import type { TankGasFault } from './tankGas'
@@ -26,6 +26,27 @@ const FLUID: Array<[string, string]> = [
 const POSITIVE = 'it must be finite and above zero'
 const NOT_NEGATIVE = 'it must be finite and at least zero'
 
+/** A closed tank (`gas`) and buoyancy (SPEC-LIT 20.21): what is refused beside what vof.gasSpace itself holds, which is in tankGas.ts. */
+function gasFaults(gas: boolean, change: Json | null, outer: unknown, alone: (pointer: string, message: string) => void): void {
+  if (change && typeof change.model === 'string' && change.model !== 'InterfaceHeat') {
+    return gas
+      ? alone('/vof/gasSpace', 'the pressure of a closed tank follows from its heat; it needs vof.phaseChange, model InterfaceHeat')
+      : alone('/vof/buoyancy', 'what is warm rises, and the case has no temperature; it needs vof.phaseChange, model InterfaceHeat')
+  }
+  if (!gas) return
+  if (change?.layer === 'none') alone('/vof/phaseChange/layer', '"none" beside vof.gasSpace, whose surface needs "age"')
+  if (typeof change?.kinetics === 'string' && change.kinetics.trim() !== 'none') alone('/vof/phaseChange/kinetics', `"${change.kinetics.trim()}" beside vof.gasSpace, which holds the surface at the saturation of its pressure ("none")`)
+  if (num(outer) && outer > 1) alone('/numerics/algorithm/outerCorrectors', `${outer}: a closed tank takes one; its gas is booked once a step`)
+}
+
+/** What ofgpu-vof needs and ofgpu-ultrafast does not read: a case that was written for the fast program may be without. */
+export function vofLacks(json: unknown): string[] {
+  const doc = obj(json)
+  const vof = obj(doc.vof)
+  // The table gives a fluid's name its surface tension.
+  return ([['numerics', doc.numerics], ['physics.fluid', obj(doc.physics).fluid], ['run.deltaT', obj(doc.run).deltaT], ['vof.sigma', vof.fluid === undefined ? vof.sigma : 0]] as const).filter(([, v]) => !stated(v)).map(([k]) => k)
+}
+
 export function vofSetupFaults(json: unknown): { alone: TankGasFault[]; both: TankGasFault[] } {
   const out = { alone: [] as TankGasFault[], both: [] as TankGasFault[] }
   const alone = (pointer: string, message: string) => out.alone.push({ pointer, message })
@@ -39,6 +60,8 @@ export function vofSetupFaults(json: unknown): { alone: TankGasFault[]; both: Ta
   if (algorithm.kind === 'SIMPLE') alone('/numerics/algorithm/kind', 'SIMPLE is a steady algorithm and ofgpu-vof marches in time; write "PISO" or "PIMPLE", which mean the same step here')
   if (algorithm.correctors === 0) alone('/numerics/algorithm/correctors', '0; the step needs at least one pressure corrector')
   const outer = algorithm.outerCorrectors
+  const gas = isObj(vof.gasSpace)
+  if (gas || vof.buoyancy === true) gasFaults(gas, change, outer, alone)
   if (num(outer) && !(outer >= 1 && outer <= 1024)) alone('/numerics/algorithm/outerCorrectors', `${outer}; the outer loop takes 1 to 1024 passes per step (SPEC-LIT 20.11)`)
   if (typeof numerics.ddt === 'string') {
     const word = numerics.ddt.split(/[\s;]+/).find((t) => t !== '' && t !== 'bounded')
@@ -111,7 +134,7 @@ export function vofSetupFaults(json: unknown): { alone: TankGasFault[]; both: Ta
 /**
  * Whether ofgpu-vof takes the case with -graph, each step sent to the card as one graph (GUI-23; Vof::enable_step_graph of
  * rust/src/vof_step_graph.rs). What else it refuses no .jsonc can state: the single build, a fixed number of iterations, and the
- * boundary conditions weighted by the phase fraction. A closed tank (vof.gasSpace) runs without it.
+ * boundary conditions weighted by the phase fraction. A closed tank (vof.gasSpace) and buoyancy run without it.
  */
 export function vofTakesGraph(json: unknown): boolean {
   const doc = obj(json)
@@ -120,5 +143,5 @@ export function vofTakesGraph(json: unknown): boolean {
   const outer = obj(numerics.algorithm).outerCorrectors
   const { entries } = jsoncSolves(json, null)
   const gamg = ['p_rgh', 'U', 'T'].map((name) => entries[governing(entries, name)]).some((e) => e?.solver === 'GAMG' || e?.preconditioner === 'GAMG')
-  return !(gamg || stated(doc.turbulence) || stated(doc.vof.marangoni) || stated(doc.vof.gasSpace) || (num(outer) && outer > 1) || (typeof numerics.ddt === 'string' && /\bbackward\b/.test(numerics.ddt)))
+  return !(gamg || stated(doc.turbulence) || stated(doc.vof.marangoni) || stated(doc.vof.gasSpace) || doc.vof.buoyancy === true || (num(outer) && outer > 1) || (typeof numerics.ddt === 'string' && /\bbackward\b/.test(numerics.ddt)))
 }

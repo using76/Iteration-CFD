@@ -1,10 +1,10 @@
-import { runEndingWords, runOfParts, runProgress } from '@cfd/shared'
+import { runEndingWords, runOfParts, runProgress, runResultPath } from '@cfd/shared'
 import { formatDuration, useLocale, useNow, useT } from '../app/hooks'
 import { runName } from '../app/runName'
 import { formatResidual, leadingField } from '../chart/series'
 import { Icon } from '../components/common/Icon'
 import { RunProgress } from '../components/common/RunProgress'
-import { runElapsedMs, runStatusPill, statusKey, viewerPathFor } from '../components/side/RunsPane'
+import { runElapsedMs, runStatusPill, statusKey } from '../components/side/RunsPane'
 import { useSessionStore } from '../state/sessionStore'
 import { useUiStore } from '../state/uiStore'
 import { actions } from '../ws/actions'
@@ -26,7 +26,7 @@ export function RunProgressCard({ runId }: { runId: string }) {
   const isMesh = run.binary === 'ofgpu-generate-mesh'
   const title = live ? (isMesh ? `${t('task.mesh')}...` : t('run.running')) : runName(run, locale)
   const counter = run.targetIter ? `${run.iter.toLocaleString()} / ${run.targetIter.toLocaleString()}` : run.endTime && run.time !== null ? `t = ${run.time} / ${run.endTime} s` : run.iter ? `${run.iter.toLocaleString()} ${t('run.iterations')}` : ''
-  const viewerPath = viewerPathFor(run)
+  const viewerPath = runResultPath(run)
 
   return (
     <div className="run-card" data-testid="run-card" data-run-id={run.id} data-status={run.status}>

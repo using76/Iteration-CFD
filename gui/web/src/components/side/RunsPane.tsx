@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { parseParReport, runOfParts, type RunInfo } from '@cfd/shared'
+import { parseParReport, runOfParts, runResultPath, type RunInfo } from '@cfd/shared'
 import { formatDuration, useLocale, useNow, useT } from '../../app/hooks'
 import { runName } from '../../app/runName'
 import { pickActiveRun, selectRunData, sortRuns, useSessionStore } from '../../state/sessionStore'
@@ -45,10 +45,6 @@ export function statusKey(status: RunInfo['status']): 'run.running_short' | 'run
 /** Of its process alone: the wait for the card is no part of what it took. */
 export function runElapsedMs(run: RunInfo, now: number): number {
   return runGoneMs(run, now)
-}
-
-export function viewerPathFor(run: RunInfo): string | null {
-  return run.written[0] ?? run.outputRoot ?? run.casePath
 }
 
 export function RunsPane() {
@@ -104,8 +100,8 @@ export function RunsPane() {
             <button className="btn btn-sm" onClick={() => openResidualsTab(r.id)}>
               <Icon name="chart" size={11} /> {t('tab.residuals')}
             </button>
-            {viewerPathFor(r) ? (
-              <button className="btn btn-sm" onClick={() => actions.openInViewer(viewerPathFor(r)!, r.id)}>
+            {runResultPath(r) ? (
+              <button className="btn btn-sm" onClick={() => actions.openInViewer(runResultPath(r)!, r.id)}>
                 <Icon name="cube" size={11} /> {t('tab.viewer')}
               </button>
             ) : null}

@@ -18,7 +18,7 @@ const CASE = {
   air: { gravity: [0, 0, -9.81] },
   fans: [{ patch: 'top' }],
   tiles: [{ patch: 'floor' }, { patch: 'door' }],
-  racks: [{ name: 'A1', inletSamples: { min: [1, 0, 0.2], max: [1.2, 2, 2] } }],
+  racks: [{ name: 'A1', zone: { min: [1.2, 0, 0], max: [2, 2, 2] }, inletSamples: { min: [1, 0, 0.2], max: [1.2, 2, 2] } }],
   patches: ['west', 'south', 'north'].map((patch) => ({ patch, kind: 'adiabaticWall' })),
 }
 const N = 4 * 3 * 5
@@ -59,7 +59,7 @@ describe('the room of ofgpu-datacentre in the 3-D view', () => {
     const m = await opened('cases/hall.dc_jsonc/60')
     expect([m.source, m.cellCount, m.up, m.warnings]).toEqual(['polymesh', N, 'z', []])
     expect(m.surface.patches.map((p) => [p.name, p.type])).toEqual([['west', 'wall'], ['door', 'patch'], ['south', 'wall'], ['north', 'wall'], ['floor', 'patch'], ['top', 'patch']])
-    expect(m.room).toMatchObject({ racks: ['A1'], cut: { axis: 'z', position: 1.1 } })
+    expect(m.room).toMatchObject({ racks: ['A1'], boxes: [{ name: 'A1', min: [1.2, 0, 0], max: [2, 2, 2] }], cut: { axis: 'z', position: 1.1 } })
     expect(m.room!.patches.map((p) => p.kind)).toEqual(['adiabaticWall', 'tile', 'adiabaticWall', 'adiabaticWall', 'tile', 'fan'])
     expect(Object.fromEntries(m.fields.map((f) => [f.name, f.unit]))).toEqual({ T: 'K', U: 'm/s', Yv: 'kg/kg', p: 'm^2/s^2' })
   })
@@ -79,5 +79,34 @@ describe('the room of ofgpu-datacentre in the 3-D view', () => {
     expect(m.warnings[0].en).toContain('600 (8 cells)')
     expect(m.warnings[0].ko).toContain('600(8칸)')
     expect((await service.ensureField(m.id, 'T', 0)).range).toEqual({ min: 290, max: 290 + N - 1 })
+  })
+  test('C626: a room read before its racks were drawn is not read again: the boxes come from its case', async () => {
+    const before = await opened('cases/hall.dc_jsonc/60')
+    const { boxes: _, ...old } = before.room!
+    const file = (await fs.readdir(path.join(ws, 'gui'), { recursive: true })).find((f) => f.includes(before.id) && f.endsWith('manifest.json'))!
+    await fs.writeFile(path.join(ws, 'gui', file), JSON.stringify({ ...before, room: old }))
+    const again = createDatasetService({ config: loadConfig({ CFD_WORKSPACE: ws, CFD_GUI_DIR: path.join(ws, 'gui'), CFD_DEMO: '1' }), workers: 0 })
+    const m = await again.whenReady((await again.open('cases/hall.dc_jsonc/60')).datasetId)
+    expect(m.room!.boxes).toEqual([{ name: 'A1', min: [1.2, 0, 0], max: [2, 2, 2] }])
+    await again.close()
+  })
+  test('C627: a time folder opened by name says that it is its time that was asked for, also from the cache; its result does not', async () => {
+    await hall('three')
+    for (const t of ['60', '600']) await write('three.dc_jsonc', t, N)
+    await write('three.dc_jsonc', '900', 8)
+    const said = async (rel: string) => {
+      const m = await opened(rel)
+      return [m.times.map((t) => t.label), m.openTime ?? null]
+    }
+    expect(await said('cases/three.dc_jsonc/60')).toEqual([['60', '600'], 0])
+    expect(await said('cases/three.dc_jsonc')).toEqual([['60', '600'], null])
+    // On another mesh than the run's: left out, so there is no such time to open.
+    expect(await said('cases/three.dc_jsonc/900')).toEqual([['60', '600'], null])
+    await write('three.dc_jsonc', '30', N)
+    expect(await said('cases/three.dc_jsonc/60')).toEqual([['30', '60', '600'], 1])
+    const again = createDatasetService({ config: loadConfig({ CFD_WORKSPACE: ws, CFD_GUI_DIR: path.join(ws, 'gui'), CFD_DEMO: '1' }), workers: 0 })
+    const m = await again.whenReady((await again.open('cases/three.dc_jsonc/60')).datasetId)
+    expect(m.openTime).toBe(1)
+    await again.close()
   })
 })

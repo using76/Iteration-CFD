@@ -3,8 +3,8 @@
 // Many conditions of one tank at once (GUI-09): the ranges, how many runs they are and how long, and what came out as a
 // map of two values. The run belongs to the server: it goes on when this page is closed.
 import {
-  TANK_BREAKING, TANK_MOVES, tankMapMove, tankMapToOwn, tankAccurateBar, TANK_MAP_BINARY, TANK_MAP_CHECKED, tankMapArgs, tankMapAxes, tankMapFault, tankMapFigures, tankMapFigureWords, tankMapGrid, tankMapName, TANK_MOSTLY_BROKEN, tankMapOver, tankMapRanges, tankMapRuns, tankMapSnapped, tankMapTime,
-  tankMapUnit, tankMapValue, tankMapValues, tankMapWarning, tankMapWays, tankNeedsFast, tankTime, tankTimeRange, runPartWords, type RunSpeed, type TankOwn, tankMapPeriods, tankMapShort, tankMapShortSea, tankMapSpread, tankOfMapRow, tankExtent, type RunInfo, type TankForm, type TankMapAsked, type TankMapCheck, type TankMapFigure, type TankMapRange, type TankMapReply, type TankMapRow, type TankMapVerify,
+  TANK_BREAKING, TANK_MOVES, tankMapMove, tankMapToOwn, tankChecksFine, TANK_MAP_BINARY, TANK_MAP_CHECKED, tankMapArgs, tankMapAxes, tankMapFault, tankMapFigures, tankMapFigureWords, tankMapGrid, tankMapName, TANK_MOSTLY_BROKEN, tankMapOver, tankMapRanges, tankMapRuns, tankMapSnapped, tankMapTime,
+  tankMapUnit, tankMapValue, tankMapValues, tankMapWarning, tankMapWays, tankTime, tankTimeRange, runPartWords, type RunSpeed, type TankOwn, tankMapPeriods, tankMapShort, tankMapShortSea, tankMapSpread, tankOfMapRow, tankExtent, type RunInfo, type TankForm, type TankMapAsked, type TankMapCheck, type TankMapFigure, type TankMapRange, type TankMapReply, type TankMapRow, type TankMapVerify,
 } from '@cfd/shared'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api/rest'
@@ -75,7 +75,7 @@ export function TankMapSetup({ form, ranges, verify, check, asking = false, dirt
   const fault = tankMapFault(ranges, form)
   const runs = tankMapRuns(ranges, form)
   const time = tankMapTime(form, runs, verify, load, speeds)
-  const fast = tankNeedsFast(form)
+  const fast = tankChecksFine(form)
   const n = String(Math.min(runs, TANK_MAP_CHECKED))
   // With plates and several fills only the program's check of the map knows the periods.
   const brief = fault ? null : (tankMapShort(ranges, form, counted) ?? check?.short ?? null)
@@ -419,7 +419,7 @@ export function TankMapPane({ path, form, dirty, run, going, active, load, speed
   // The page opens on what was asked for last, where it can state it; then on the fill and the first move.
   const last = useMemo(() => (data?.asked ? tankMapRanges(data.asked.over, form) : null), [data?.asked, form])
   const now = ranges ?? last ?? tankMapWays(form).slice(0, 2)
-  const how = tankAccurateBar(form) && verify === 'vof' ? 'fine' : (verify ?? 'none')
+  const how = tankChecksFine(form) && verify === 'vof' ? 'fine' : (verify ?? 'none')
   const over = tankMapFault(now, form) ? null : tankMapOver(now, form)
 
   const asker = useRef<ReturnType<typeof latest<{ path: string; over: string[] }, TankMapCheck>> | null>(null)

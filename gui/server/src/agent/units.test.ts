@@ -1,11 +1,11 @@
 import fsp from 'node:fs/promises'
 import path from 'node:path'
 import type { BetaMessageParam, BetaRawMessageStreamEvent } from '@anthropic-ai/sdk/resources/beta/messages/messages'
-import { BINARIES, DEFAULT_SESSION_SETTINGS, TOOL_NAMES, type RunInfo, type ServerMsg, type ToolCallRecord } from '@cfd/shared'
+import { BINARIES, DEFAULT_SESSION_SETTINGS, getBinary, TOOL_NAMES, type RunInfo, type ServerMsg, type ToolCallRecord } from '@cfd/shared'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { STATIC_SYSTEM } from '../prompts/system.js'
 import { runStart } from '../tools/run.js'
-import { tankRead } from '../tools/tank.js'
+import { tankRead, tankSet } from '../tools/tank.js'
 import { buildStreamParams } from './anthropic.js'
 import { createApprovalManager } from './approvals.js'
 import { classifyTool, parsePolicyOverrides } from './policy.js'
@@ -300,6 +300,16 @@ describe('prompt', () => {
     expect(STATIC_SYSTEM).toMatch(/run_start ofgpu-vof, with the flag -graph when tank_read's accurateGraph is true/)
     expect(STATIC_SYSTEM).toMatch(/not with -graph \(ofgpu-vof takes the two together\)/)
     expect(tankRead.description).toContain('accurateGraph')
+  })
+
+  it('GUI-24: the accurate program closes a tank too; the check of such a tank is still one of the cells', () => {
+    const said = STATIC_SYSTEM + tankSet.description + BINARIES.map((b) => b.purpose + b.flags.map((f) => f.description).join()).join()
+    expect(said).not.toMatch(/It alone closes a tank|it alone reads vof\.tank \([^)]*\), a closed tank|runs none of these \(closed tank|ofgpu-vof has none of them/)
+    expect(STATIC_SYSTEM).toMatch(/Both programs run a closed tank .*vof\.gasSpace.*vof\.buoyancy.*SPEC-LIT 20\.21/)
+    expect(STATIC_SYSTEM).toMatch(/built before that is refused by run_start/)
+    for (const w of [STATIC_SYSTEM, getBinary('ofgpu-ultrafast-verify')!.purpose, tankSet.description]) expect(w).toMatch(/closed (tank|with a pressure).*-fine|-fine.*closed (tank|with a pressure)/)
+    expect(getBinary('ofgpu-vof')!.purpose).toMatch(/vof\.gasSpace.*vof\.buoyancy/)
+    expect(getBinary('ofgpu-vof')!.flags.find((f) => f.name === '-graph')!.description).toMatch(/closed tank/)
   })
 
   it('volatile context lists runs in a parseable form and folds into the user turn', () => {
