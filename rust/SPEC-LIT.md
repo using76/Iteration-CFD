@@ -10627,6 +10627,59 @@ field and magnitude, never hidden (§31.2's rule). The other steady drivers
 label their one write by `endTime` (`"1"` by default) and never wrote `0/`;
 they are outside this subsection.
 
+### 44.10 What a write costs, and the same bytes made faster (SPD-05)
+
+Measured at 400,000 cells: of a write of `alpha`, `U` and `p_rgh` the copy from
+the card is 4 ms, the disk 10 ms and the making of the text 900 ms; of a `.vtu`
+0.9 s are the mesh, made anew at every write, and 413 of its 429 MB are the
+same bytes in every file of a run. Both are made faster and neither file moves
+by a byte.
+
+**The numbers.** A number is written as C's `%.pg`: `p` significant digits of
+the exact value, rounded to nearest and a tie to the even digit. For `x > 0`
+write `x = M 2^(b-63)` with `2^63 <= M < 2^64`, and `10^q = P 2^s` with `P` the
+first 128 bits of the power, cut and not rounded. The exponent of the first
+digit is `k = floor(b log10 2)` or one more, and with `q = p - 1 - k` the
+digits are the whole number next to `x 10^q`:
+
+```
+T = floor(M P / 2^64),     T 2^-r <= x 10^q < (T + 2) 2^-r,     r = 63 - b - s - 64
+```
+
+because `P` is short by less than 1 (which is less than `2^64` in `M P`) and
+the cut by `2^64` loses less than 1 more. The digits are therefore certain
+unless a half lies in that interval, two units of `2^-r`, `r >= 66`, for `p` to
+17: in practice a tie itself. There, and for a NaN, an infinity or more than 17
+digits, the exact conversion the files were always written with is asked. The
+powers are made once in whole-number arithmetic, `5^q` by multiplying and
+`2^960 / 5^q` by dividing, whose cuts do not add up
+(`floor(floor(a/5)/5) = floor(a/25)`). To print from a cut power of ten and to
+ask an exact routine where that does not decide is a known scheme (Loitsch
+2010, "Printing floating-point numbers quickly and accurately with integers",
+PLDI); the bound above is derived here and no code was read for it.
+
+**The threads.** A list of more than 8192 entries is cut into one run a
+thread, each thread writes a string of its own, and the strings are put
+together in the order of the list. The characters do not depend on the count
+of threads.
+
+**The mesh of a `.vtu`.** The six blocks the mesh decides stand first in the
+appended section. They are made in place, on all threads, and kept to the next
+write with a copy of the arrays they were made from (face centres, area
+vectors, the cell-to-face lists, the local origin). At a write those are
+compared bit for bit, so a mesh that moved or was made anew is written as it
+is. One mesh is held, the last: a run that writes two by turns makes both every
+time. Held between writes: 1.03 kB a hexahedral cell and 0.2 kB for the
+comparison, 0.5 GB at 400,000 cells, where a write used to need 1.2 GB for
+itself; above 1 GiB of blocks nothing is held and the mesh is made at every
+write.
+
+*Tests*: `the_formatter_writes_what_the_exact_one_writes`,
+`a_long_list_is_written_in_its_order` (`io/fields.rs`),
+`the_mesh_is_kept_between_writes_and_is_the_old_bytes`,
+`one_mesh_is_held_and_none_that_is_too_large` (`io/vtu.rs`). What this does not
+do: the solver still waits for the file.
+
 ---
 
 ## 45. Half-precision voxels in the OpenVDB writer

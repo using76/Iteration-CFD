@@ -56,12 +56,13 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use crate::error::{Error, IoContext, Result};
 use crate::io::output_types::{FieldValues, OutputField};
 use crate::io::polymesh::PolyMeshRaw;
 use crate::mesh::HostMesh;
-use crate::types::to_vec3;
+use crate::types::{to_vec3, DVec3};
 use crate::{Label, Scalar, Vec3};
 
 const VTK_POLYHEDRON: u8 = 42;
@@ -113,28 +114,8 @@ fn face_quad(centroid: Vec3, area_vec: Vec3) -> [Vec3; 4] {
     ]
 }
 
-/// Push one face's four fresh points and its `[numPts, id...]` entry into the
-/// running buffers, and record its ids in the cell's `connectivity` slice.
-fn emit_face(
-    centroid: Vec3,
-    area_vec: Vec3,
-    points: &mut Vec<Vec3>,
-    connectivity: &mut Vec<i64>,
-    cell_faces: &mut Vec<i64>,
-) {
-    let quad = face_quad(centroid, area_vec);
-    let base = points.len() as i64;
-    points.extend_from_slice(&quad);
-    cell_faces.push(4);
-    for k in 0..4i64 {
-        cell_faces.push(base + k);
-        connectivity.push(base + k);
-    }
-}
-
 /// Everything the XML `<Piece>` and the appended binary blocks are built
-/// from: the reconstructed points and the VTK `faces`/`connectivity`
-/// arrays.
+/// from: the points and the VTK `faces`/`connectivity` arrays.
 struct Geometry {
     points: Vec<Vec3>,
     connectivity: Vec<i64>,
@@ -144,59 +125,161 @@ struct Geometry {
     faceoffsets: Vec<i64>,
 }
 
-fn build_geometry(m: &HostMesh) -> Geometry {
-    let mut points = Vec::new();
-    let mut connectivity = Vec::new();
-    let mut offsets = Vec::with_capacity(m.n_cells);
-    let mut types = Vec::with_capacity(m.n_cells);
-    let mut faces = Vec::new();
-    let mut faceoffsets = Vec::with_capacity(m.n_cells);
-
-    for c in 0..m.n_cells {
-        let mut cell_faces: Vec<i64> = Vec::new();
-        let mut n_faces_cell: i64 = 0;
-
-        let cf_start = m.cf_offset[c] as usize;
-        let cf_end = m.cf_offset[c + 1] as usize;
-        for i in cf_start..cf_end {
-            let f = m.cf_face[i] as usize;
-            let owns = m.cf_own[i] != 0;
-            let area = if owns { m.sf[f] } else { -m.sf[f] };
-            // The emitted centroid is the WORLD position (SPEC-LIT 118.7);
-            // the area vector needs no shift - a translation moves no normal.
-            emit_face(
-                to_vec3(m.world(m.cf[f])),
-                area,
-                &mut points,
-                &mut connectivity,
-                &mut cell_faces,
-            );
-            n_faces_cell += 1;
+/// Fill `out` cell by cell on the threads of the machine: the bytes of cell
+/// `c` stand from `at(c)` to `at(c + 1)`, and `cell` writes them.
+fn over_cells(
+    n: usize,
+    out: &mut [u8],
+    at: impl Fn(usize) -> usize + Sync,
+    cell: impl Fn(usize, &mut [u8]) + Sync,
+) {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(16);
+    let share = n.div_ceil(threads).max(4096);
+    std::thread::scope(|s| {
+        let (at, cell) = (&at, &cell);
+        let mut rest = out;
+        for first in (0..n).step_by(share) {
+            let last = (first + share).min(n);
+            let (mut mine, more) = rest.split_at_mut(at(last) - at(first));
+            rest = more;
+            s.spawn(move || {
+                for c in first..last {
+                    let (own, more) = mine.split_at_mut(at(c + 1) - at(c));
+                    mine = more;
+                    cell(c, own);
+                }
+            });
         }
+    });
+}
 
-        let bcf_start = m.bcf_offset[c] as usize;
-        let bcf_end = m.bcf_offset[c + 1] as usize;
-        for i in bcf_start..bcf_end {
-            let bf = m.bcf_face[i] as usize;
-            emit_face(
-                to_vec3(m.world(m.b_cf[bf])),
-                m.b_sf[bf],
-                &mut points,
-                &mut connectivity,
-                &mut cell_faces,
-            );
-            n_faces_cell += 1;
-        }
-
-        faces.push(n_faces_cell);
-        faces.extend_from_slice(&cell_faces);
-        faceoffsets.push(faces.len() as i64);
-
-        offsets.push(connectivity.len() as i64);
-        types.push(VTK_POLYHEDRON);
+fn put_i64(out: &mut [u8], vals: impl IntoIterator<Item = usize>) {
+    for (o, v) in out.chunks_exact_mut(8).zip(vals) {
+        o.copy_from_slice(&(v as i64).to_le_bytes());
     }
+}
 
-    Geometry { points, connectivity, offsets, types, faces, faceoffsets }
+/// What the mesh alone decides of a `.vtu`: its first six appended blocks -
+/// points, connectivity, offsets, types, faces, faceoffsets - as they stand
+/// in the file, each behind its byte count. A cell is a `VTK_POLYHEDRON` of
+/// one synthetic quad a face, its internal faces first and its boundary faces
+/// after them, each quad with four points of its own.
+struct MeshBytes {
+    bytes: Vec<u8>,
+    /// Where each block begins: its `offset` in the XML.
+    at: [u64; 6],
+    n_points: usize,
+}
+
+impl MeshBytes {
+    fn new(m: &HostMesh) -> Self {
+        let n = m.n_cells;
+        // The faces of the cells before `c`.
+        let before = |c: usize| m.cf_offset[c] as usize + m.bcf_offset[c] as usize;
+        let f = before(n);
+        let len = [96 * f, 32 * f, 8 * n, n, 8 * n + 40 * f, 8 * n];
+        let mut at = [0u64; 6];
+        for k in 1..6 {
+            at[k] = at[k - 1] + 8 + len[k - 1] as u64;
+        }
+        let mut bytes = vec![0u8; len.iter().sum::<usize>() + 8 * 6];
+        let mut rest = &mut bytes[..];
+        let [points, connectivity, offsets, types, faces, faceoffsets] = len.map(|l| {
+            let (count, more) = std::mem::take(&mut rest).split_at_mut(8);
+            count.copy_from_slice(&(l as u64).to_le_bytes());
+            let (block, more) = more.split_at_mut(l);
+            rest = more;
+            block
+        });
+
+        over_cells(n, points, |c| 96 * before(c), |c, out| {
+            let inner = (m.cf_offset[c] as usize..m.cf_offset[c + 1] as usize).map(|i| {
+                let f = m.cf_face[i] as usize;
+                (m.cf[f], if m.cf_own[i] != 0 { m.sf[f] } else { -m.sf[f] })
+            });
+            let outer = (m.bcf_offset[c] as usize..m.bcf_offset[c + 1] as usize).map(|i| {
+                let bf = m.bcf_face[i] as usize;
+                (m.b_cf[bf], m.b_sf[bf])
+            });
+            for ((centroid, area), out) in inner.chain(outer).zip(out.chunks_exact_mut(96)) {
+                // The emitted centroid is the WORLD position (SPEC-LIT 118.7);
+                // the area vector needs no shift - a translation moves no normal.
+                let quad = face_quad(to_vec3(m.world(centroid)), area);
+                let values = quad.iter().flat_map(|p| [p.x, p.y, p.z]);
+                for (o, v) in out.chunks_exact_mut(8).zip(values) {
+                    o.copy_from_slice(&(v as f64).to_le_bytes());
+                }
+            }
+        });
+        over_cells(n, connectivity, |c| 32 * before(c), |c, out| put_i64(out, 4 * before(c)..));
+        put_i64(offsets, (0..n).map(|c| 4 * before(c + 1)));
+        types.fill(VTK_POLYHEDRON);
+        over_cells(n, faces, |c| 8 * c + 40 * before(c), |c, out| {
+            let quads = before(c)..before(c + 1);
+            put_i64(out, std::iter::once(quads.len()).chain(quads.flat_map(|q| {
+                let id = 4 * q;
+                [4, id, id + 1, id + 2, id + 3]
+            })));
+        });
+        put_i64(faceoffsets, (0..n).map(|c| c + 1 + 5 * before(c + 1)));
+        Self { bytes, at, n_points: 4 * f }
+    }
+}
+
+/// A mesh's bytes and everything of the mesh they were made from, so that
+/// "the same mesh" is a comparison and not a promise: a mesh that moved or
+/// was made anew between two writes is another one.
+struct KeptMesh {
+    vectors: [Vec<Vec3>; 4],
+    labels: [Vec<Label>; 5],
+    origin: DVec3,
+    mesh: Arc<MeshBytes>,
+}
+
+fn vectors_of(m: &HostMesh) -> [&[Vec3]; 4] {
+    [&m.cf, &m.sf, &m.b_cf, &m.b_sf]
+}
+
+fn labels_of(m: &HostMesh) -> [&[Label]; 5] {
+    [&m.cf_offset, &m.cf_face, &m.cf_own, &m.bcf_offset, &m.bcf_face]
+}
+
+impl KeptMesh {
+    fn is_of(&self, m: &HostMesh) -> bool {
+        let bits64 = |o: DVec3| [o.x, o.y, o.z].map(f64::to_bits);
+        let bits = |p: &Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        let same = |a: &[Vec3], b: &[Vec3]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(p, q)| bits(p) == bits(q))
+        };
+        bits64(self.origin) == bits64(m.origin)
+            && self.labels.iter().zip(labels_of(m)).all(|(a, b)| a == b)
+            && self.vectors.iter().zip(vectors_of(m)).all(|(a, b)| same(a, b))
+    }
+}
+
+/// The most this module holds of a mesh between two writes: about a million
+/// hexahedra, at 1.03 kB a cell and 0.2 kB more to know it again by. The
+/// bytes of a larger mesh are made at every write and given back.
+const KEEP_AT_MOST: usize = 1 << 30;
+
+/// The bytes of `m`: those in `kept` where they are of the same mesh, else new
+/// ones, which are kept in their place if they are no more than `most`.
+fn mesh_bytes(kept: &mut Option<KeptMesh>, m: &HostMesh, most: usize) -> Arc<MeshBytes> {
+    if let Some(k) = kept.as_ref().filter(|k| k.is_of(m)) {
+        return k.mesh.clone();
+    }
+    // Given back before the new ones are made, so that two never stand.
+    *kept = None;
+    let mesh = Arc::new(MeshBytes::new(m));
+    if mesh.bytes.len() <= most {
+        *kept = Some(KeptMesh {
+            vectors: vectors_of(m).map(<[_]>::to_vec),
+            labels: labels_of(m).map(<[_]>::to_vec),
+            origin: m.origin,
+            mesh: mesh.clone(),
+        });
+    }
+    mesh
 }
 
 // ---------------------------------------------------------------------------
@@ -247,14 +330,13 @@ impl AppendedWriter {
         offset
     }
 
-    /// Concatenate `[len:u64][bytes]` for every registered block, in order.
-    fn into_bytes(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.cursor as usize);
-        for b in self.blocks {
-            out.extend_from_slice(&(b.bytes.len() as u64).to_le_bytes());
-            out.extend_from_slice(&b.bytes);
+    /// `[len:u64][bytes]` for every registered block, in order.
+    fn write_to(&self, out: &mut std::fs::File) -> std::io::Result<()> {
+        for b in &self.blocks {
+            out.write_all(&(b.bytes.len() as u64).to_le_bytes())?;
+            out.write_all(&b.bytes)?;
         }
-        out
+        Ok(())
     }
 }
 
@@ -285,20 +367,13 @@ pub fn write_vtu(
         }
     }
 
-    let geo = build_geometry(m);
-    let n_points = geo.points.len();
+    static KEPT: Mutex<Option<KeptMesh>> = Mutex::new(None);
+    let geo = mesh_bytes(&mut KEPT.lock().unwrap_or_else(|e| e.into_inner()), m, KEEP_AT_MOST);
+    let n_points = geo.n_points;
     let n_cells = m.n_cells;
+    let [off_points, off_connectivity, off_offsets, off_types, off_faces, off_faceoffsets] = geo.at;
 
-    let mut app = AppendedWriter::default();
-
-    let off_points = app.push(Block::f64(
-        geo.points.iter().flat_map(|p| [p.x as f64, p.y as f64, p.z as f64]),
-    ));
-    let off_connectivity = app.push(Block::i64(geo.connectivity.iter().copied()));
-    let off_offsets = app.push(Block::i64(geo.offsets.iter().copied()));
-    let off_types = app.push(Block::u8(geo.types.iter().copied()));
-    let off_faces = app.push(Block::i64(geo.faces.iter().copied()));
-    let off_faceoffsets = app.push(Block::i64(geo.faceoffsets.iter().copied()));
+    let mut app = AppendedWriter { cursor: geo.bytes.len() as u64, ..Default::default() };
 
     let off_time = time.map(|t| app.push(Block::f64([t as f64])));
 
@@ -410,11 +485,10 @@ pub fn write_vtu(
     xml.push_str("  </UnstructuredGrid>\n");
     xml.push_str("  <AppendedData encoding=\"raw\">\n_");
 
-    let appended_bytes = app.into_bytes();
-
     let mut out = std::fs::File::create(path).path(path)?;
     out.write_all(xml.as_bytes()).path(path)?;
-    out.write_all(&appended_bytes).path(path)?;
+    out.write_all(&geo.bytes).path(path)?;
+    app.write_to(&mut out).path(path)?;
     out.write_all(b"\n  </AppendedData>\n</VTKFile>\n").path(path)?;
 
     Ok(())
@@ -526,11 +600,9 @@ pub fn write_parcels_vtp(
     xml.push_str("  </PolyData>\n");
     xml.push_str("  <AppendedData encoding=\"raw\">\n_");
 
-    let appended_bytes = app.into_bytes();
-
     let mut out = std::fs::File::create(path).path(path)?;
     out.write_all(xml.as_bytes()).path(path)?;
-    out.write_all(&appended_bytes).path(path)?;
+    app.write_to(&mut out).path(path)?;
     out.write_all(b"\n  </AppendedData>\n</VTKFile>\n").path(path)?;
 
     Ok(())
@@ -809,11 +881,9 @@ pub fn write_vtu_points(
     xml.push_str("  </UnstructuredGrid>\n");
     xml.push_str("  <AppendedData encoding=\"raw\">\n_");
 
-    let appended_bytes = app.into_bytes();
-
     let mut out = std::fs::File::create(path).path(path)?;
     out.write_all(xml.as_bytes()).path(path)?;
-    out.write_all(&appended_bytes).path(path)?;
+    app.write_to(&mut out).path(path)?;
     out.write_all(b"\n  </AppendedData>\n</VTKFile>\n").path(path)?;
 
     Ok(())
@@ -990,6 +1060,170 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// SPEC-LIT 44.10: the way the arrays were made before they were made in
+    /// the file's own bytes, kept to hold the new way to it.
+    ///
+    /// Push one face's four fresh points and its `[numPts, id...]` entry into the
+    /// running buffers, and record its ids in the cell's `connectivity` slice.
+    fn emit_face(
+        centroid: Vec3,
+        area_vec: Vec3,
+        points: &mut Vec<Vec3>,
+        connectivity: &mut Vec<i64>,
+        cell_faces: &mut Vec<i64>,
+    ) {
+        let quad = face_quad(centroid, area_vec);
+        let base = points.len() as i64;
+        points.extend_from_slice(&quad);
+        cell_faces.push(4);
+        for k in 0..4i64 {
+            cell_faces.push(base + k);
+            connectivity.push(base + k);
+        }
+    }
+
+    fn build_geometry(m: &HostMesh) -> Geometry {
+        let mut points = Vec::new();
+        let mut connectivity = Vec::new();
+        let mut offsets = Vec::with_capacity(m.n_cells);
+        let mut types = Vec::with_capacity(m.n_cells);
+        let mut faces = Vec::new();
+        let mut faceoffsets = Vec::with_capacity(m.n_cells);
+
+        for c in 0..m.n_cells {
+            let mut cell_faces: Vec<i64> = Vec::new();
+            let mut n_faces_cell: i64 = 0;
+
+            let cf_start = m.cf_offset[c] as usize;
+            let cf_end = m.cf_offset[c + 1] as usize;
+            for i in cf_start..cf_end {
+                let f = m.cf_face[i] as usize;
+                let owns = m.cf_own[i] != 0;
+                let area = if owns { m.sf[f] } else { -m.sf[f] };
+                // The emitted centroid is the WORLD position (SPEC-LIT 118.7);
+                // the area vector needs no shift - a translation moves no normal.
+                emit_face(
+                    to_vec3(m.world(m.cf[f])),
+                    area,
+                    &mut points,
+                    &mut connectivity,
+                    &mut cell_faces,
+                );
+                n_faces_cell += 1;
+            }
+
+            let bcf_start = m.bcf_offset[c] as usize;
+            let bcf_end = m.bcf_offset[c + 1] as usize;
+            for i in bcf_start..bcf_end {
+                let bf = m.bcf_face[i] as usize;
+                emit_face(
+                    to_vec3(m.world(m.b_cf[bf])),
+                    m.b_sf[bf],
+                    &mut points,
+                    &mut connectivity,
+                    &mut cell_faces,
+                );
+                n_faces_cell += 1;
+            }
+
+            faces.push(n_faces_cell);
+            faces.extend_from_slice(&cell_faces);
+            faceoffsets.push(faces.len() as i64);
+
+            offsets.push(connectivity.len() as i64);
+            types.push(VTK_POLYHEDRON);
+        }
+
+        Geometry { points, connectivity, offsets, types, faces, faceoffsets }
+    }
+
+    /// The six blocks as the old way put them into a file.
+    fn old_mesh_bytes(m: &HostMesh) -> Vec<u8> {
+        let g = build_geometry(m);
+        let mut app = AppendedWriter::default();
+        app.push(Block::f64(g.points.iter().flat_map(|p| [p.x as f64, p.y as f64, p.z as f64])));
+        app.push(Block::i64(g.connectivity));
+        app.push(Block::i64(g.offsets));
+        app.push(Block::u8(g.types));
+        app.push(Block::i64(g.faces));
+        app.push(Block::i64(g.faceoffsets));
+        let mut out = Vec::new();
+        for b in &app.blocks {
+            out.extend_from_slice(&(b.bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(&b.bytes);
+        }
+        out
+    }
+
+    /// The mesh's bytes are the old arrays one after another, on a mesh large
+    /// enough for several threads; and a mesh that moved between two writes
+    /// is written where it is, though its shape is the one that is kept.
+    #[test]
+    fn the_mesh_is_kept_between_writes_and_is_the_old_bytes() {
+        let (mut m, points, faces) = box_mesh([23, 17, 31], Vec3::new(1.0, 0.7, 1.3));
+        m.compute_geometry(&points, &faces).expect("geometry");
+        m.build_cell_face_maps();
+        let path = std::env::temp_dir().join(format!("ofgpu_kept_{}.vtu", std::process::id()));
+        let hold = |m: &HostMesh, what: &str| {
+            write_vtu(&path, m, &[], None).expect("write_vtu");
+            let file = std::fs::read(&path).expect("read back");
+            let tag = b"encoding=\"raw\">\n_";
+            let from = find_bytes(&file, tag).expect("the appended section") + tag.len();
+            let tail = b"\n  </AppendedData>\n</VTKFile>\n".len();
+            assert!(file[from..file.len() - tail] == old_mesh_bytes(m)[..], "{what}");
+        };
+        hold(&m, "the first write");
+        hold(&m, "the same mesh again");
+        for f in m.cf.iter_mut().chain(&mut m.b_cf) {
+            f.x += 0.25;
+        }
+        hold(&m, "moved");
+        m.sf[5] = -m.sf[5];
+        hold(&m, "one face turned");
+        // Two meshes by turns, the second of another shape and so few cells
+        // that one thread writes it; then one of as many cells as the first.
+        let made = |n: [usize; 3]| {
+            let (mut m, points, faces) = box_mesh(n, Vec3::new(1.0, 1.0, 1.0));
+            m.compute_geometry(&points, &faces).expect("geometry");
+            m.build_cell_face_maps();
+            m
+        };
+        let (small, other) = (made([2, 1, 3]), made([31, 23, 17]));
+        for turn in 0..2 {
+            hold(&small, &format!("the small one, turn {turn}"));
+            hold(&m, &format!("the large one, turn {turn}"));
+        }
+        hold(&other, "as many cells, connected otherwise");
+        let mut shifted = made([2, 1, 3]);
+        shifted.origin = DVec3::new(1000.0, -0.0, 0.1);
+        hold(&shifted, "with an origin of its own");
+        shifted.origin.y = 7.0;
+        hold(&shifted, "and with another one");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// What is held between two writes: the bytes of the last mesh and no
+    /// other, not made again while it is the same, and nothing of a mesh that
+    /// is too large.
+    #[test]
+    fn one_mesh_is_held_and_none_that_is_too_large() {
+        let a = mesh_2x1x1();
+        let mut b = a.clone();
+        let mut kept = None;
+        let first = mesh_bytes(&mut kept, &a, 1 << 20);
+        assert!(Arc::ptr_eq(&first, &mesh_bytes(&mut kept, &a, 1 << 20)), "made again");
+        assert!(Arc::ptr_eq(&first, &mesh_bytes(&mut kept, &b, 1 << 20)), "an equal mesh");
+        b.b_cf[0].z += 0.125;
+        let moved = mesh_bytes(&mut kept, &b, 1 << 20);
+        assert!(!Arc::ptr_eq(&first, &moved) && first.bytes != moved.bytes, "one centre moved");
+        assert_eq!(Arc::strong_count(&first), 1, "the mesh before is still held");
+        let len = moved.bytes.len();
+        assert!(!Arc::ptr_eq(&moved, &mesh_bytes(&mut kept, &a, len - 1)));
+        assert!(kept.is_none(), "a mesh above the limit is held");
+        mesh_bytes(&mut kept, &a, len);
+        assert!(kept.is_some(), "a mesh at the limit is not held");
     }
 
     #[test]

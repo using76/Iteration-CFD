@@ -1157,14 +1157,52 @@ fn all_equal_vec3(v: &[Vec3]) -> bool {
         .all(|x| x.x == v[0].x && x.y == v[0].y && x.z == v[0].z)
 }
 
-fn push_vec3(out: &mut String, v: &Vec3, p: usize) {
+fn push_vec3(out: &mut String, pow: &[(u128, i32)], v: &Vec3, p: usize) {
     out.push('(');
-    out.push_str(&fmt_g(v.x, p));
+    push_g(out, pow, v.x, p);
     out.push(' ');
-    out.push_str(&fmt_g(v.y, p));
+    push_g(out, pow, v.y, p);
     out.push(' ');
-    out.push_str(&fmt_g(v.z, p));
+    push_g(out, pow, v.z, p);
     out.push(')');
+}
+
+/// Entries of a list under which another thread costs more than it saves.
+const LINES_PER_THREAD: usize = 8192;
+
+/// One line an entry of `v` onto the end of `out`, a long list shared among
+/// the threads of the machine: each writes a run of entries into a string of
+/// its own, and the strings go on in the order of the list, so the characters
+/// do not depend on how many threads there were.
+fn push_lines<T: Sync>(out: &mut String, v: &[T], line: impl Fn(&mut String, &T) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(16);
+    let share = v.len().div_ceil(threads).max(LINES_PER_THREAD);
+    let run = |out: &mut String, part: &[T]| {
+        for x in part {
+            line(out, x);
+            out.push('\n');
+        }
+    };
+    let (mine, others) = v.split_at(share.min(v.len()));
+    std::thread::scope(|s| {
+        let parts: Vec<_> = others
+            .chunks(share)
+            .map(|part| {
+                s.spawn(|| {
+                    let mut text = String::new();
+                    run(&mut text, part);
+                    text
+                })
+            })
+            .collect();
+        run(out, mine);
+        for p in parts {
+            match p.join() {
+                Ok(text) => out.push_str(&text),
+                Err(e) => std::panic::resume_unwind(e),
+            }
+        }
+    });
 }
 
 fn write_scalar_entry(
@@ -1183,7 +1221,7 @@ fn write_scalar_entry(
     }
     if v.len() == 1 || (collapse && all_equal_scalar(v)) {
         out.push_str("uniform ");
-        out.push_str(&fmt_g(v[0], p));
+        push_g(out, powers_of_ten(), v[0], p);
         out.push_str(";\n");
         return;
     }
@@ -1191,10 +1229,8 @@ fn write_scalar_entry(
     out.push_str("nonuniform List<scalar> \n");
     out.push_str(&v.len().to_string());
     out.push_str("\n(\n");
-    for x in v {
-        out.push_str(&fmt_g(*x, p));
-        out.push('\n');
-    }
+    let pow = powers_of_ten();
+    push_lines(out, v, |out, x| push_g(out, pow, *x, p));
     out.push_str(")\n;\n");
 }
 
@@ -1214,7 +1250,7 @@ fn write_vector_entry(
     }
     if v.len() == 1 || (collapse && all_equal_vec3(v)) {
         out.push_str("uniform ");
-        push_vec3(out, &v[0], p);
+        push_vec3(out, powers_of_ten(), &v[0], p);
         out.push_str(";\n");
         return;
     }
@@ -1222,10 +1258,8 @@ fn write_vector_entry(
     out.push_str("nonuniform List<vector> \n");
     out.push_str(&v.len().to_string());
     out.push_str("\n(\n");
-    for x in v {
-        push_vec3(out, x, p);
-        out.push('\n');
-    }
+    let pow = powers_of_ten();
+    push_lines(out, v, |out, x| push_vec3(out, pow, x, p));
     out.push_str(")\n;\n");
 }
 
@@ -1418,7 +1452,11 @@ fn write_all(path: &Path, text: &str) -> Result<()> {
 /// [`ROUND_TRIP_DIGITS`], whatever the caller asked for: digits past nine
 /// are the binary expansion's tail of a widened f32, not information
 /// (SPEC-LIT 118.6). In the f64 build there is no clamp at all.
-fn fmt_g(v: Scalar, precision: usize) -> String {
+///
+/// [`push_g`] writes the same characters without the strings made here
+/// (SPEC-LIT 44.10) and comes back to this for what it does not decide: a
+/// tie, a NaN, an infinity, more than 17 digits.
+fn fmt_g_exact(v: Scalar, precision: usize) -> String {
     let x = v as f64;
     if x.is_nan() {
         return "nan".to_string();
@@ -1457,6 +1495,166 @@ fn trim_zeros(s: &str) -> &str {
     s.trim_end_matches('0').trim_end_matches('.')
 }
 
+/// `10^q` for every power the formatter asks for, as `(m, s)` with
+/// `m 2^s <= 10^q < (m + 1) 2^s` and the top bit of `m` set.
+///
+/// Built once, exactly: `10^q = 5^q 2^q`, and `5^q` for `q > 0` is an integer
+/// of whole limbs multiplied by 5 a time; for `q < 0` it is `2^960` divided
+/// by 5 a time, and `floor(floor(a/5)/5) = floor(a/25)`, so no error gathers.
+fn powers_of_ten() -> &'static [(u128, i32)] {
+    static TABLE: std::sync::OnceLock<Vec<(u128, i32)>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        const LIMBS: usize = 15;
+        // The top 128 bits of a big integer, least limb first, and the power
+        // of two they stand at.
+        let top = |a: &[u64; LIMBS]| {
+            let n = a.iter().rposition(|&l| l != 0).expect("a power of five is not zero");
+            let limb = |i: usize| if i <= n { a[n - i] } else { 0 };
+            let z = limb(0).leading_zeros();
+            let mut m = u128::from(limb(0)) << 64 | u128::from(limb(1));
+            if z > 0 {
+                m = m << z | u128::from(limb(2) >> (64 - z));
+            }
+            (m, 64 * (n as i32 - 1) - z as i32)
+        };
+        let mut out = vec![(0, 0); (Q_MAX - Q_MIN + 1) as usize];
+        let mut a = [0u64; LIMBS];
+        a[0] = 1;
+        for q in 0..=Q_MAX {
+            let (m, s) = top(&a);
+            out[(q - Q_MIN) as usize] = (m, s + q);
+            let mut carry = 0u128;
+            for l in &mut a {
+                carry += u128::from(*l) * 5;
+                *l = carry as u64;
+                carry >>= 64;
+            }
+        }
+        // 2^960 / 5^n; 2^960 itself is one limb too long, so the first
+        // division starts from its remainder.
+        let mut a = [0u64; LIMBS];
+        let mut rem = 1u128;
+        for q in (Q_MIN..0).rev() {
+            for l in a.iter_mut().rev() {
+                rem = rem << 64 | u128::from(*l);
+                *l = (rem / 5) as u64;
+                rem %= 5;
+            }
+            rem = 0;
+            let (m, s) = top(&a);
+            out[(q - Q_MIN) as usize] = (m, s - 64 * LIMBS as i32 + q);
+        }
+        out
+    })
+}
+
+/// The powers `x 10^(p-1-k)` needs for every finite f64 and `p` to 17.
+const Q_MIN: i32 = -308;
+const Q_MAX: i32 = 16 + 324;
+
+/// `x > 0` to `p` significant digits, `p` in 1 to 17: the `p` digits as an
+/// integer and the decimal exponent of the first, the rounding of
+/// `{:.*e}` (to nearest of the exact value, a tie to the even digit). `None`
+/// where 128 bits do not tell on which side of a tie `x` is - in practice a
+/// tie itself - and the caller asks [`fmt_g_exact`].
+///
+/// With `x = M 2^(b-63)`, `M` of 64 bits, and `10^q = P 2^s` from the table,
+/// `x 10^q` lies in `[T, T + 2) 2^-r`, `T` the top 128 bits of `M P`: `P` is
+/// short by less than 1 and the 64 bits dropped by less than 1.
+fn digits(pow: &[(u128, i32)], x: f64, p: usize) -> Option<(u64, i32)> {
+    let bits = x.to_bits();
+    let (mut m, mut e) = (bits & ((1 << 52) - 1), (bits >> 52) as i32);
+    if e == 0 {
+        e = 1;
+    } else {
+        m |= 1 << 52;
+    }
+    let z = m.leading_zeros();
+    m <<= z;
+    let b = e - 1012 - z as i32;
+    // floor(b log10 2), which is the exponent of x or one below it.
+    let mut k = ((i64::from(b) * 1_292_913_986) >> 32) as i32;
+    let over = 10u64.pow(p as u32);
+    loop {
+        let (pm, ps) = pow[(p as i32 - 1 - k - Q_MIN) as usize];
+        let t = u128::from(m) * (pm >> 64) + ((u128::from(m) * (pm & u128::from(u64::MAX))) >> 64);
+        let r = -(b - 63 + ps + 64) as u32;
+        // An exact 1 can stand one unit below 2^128 here (`p` = 1).
+        if r > 127 {
+            return None;
+        }
+        let (n, frac, half) = ((t >> r) as u64, t & ((1 << r) - 1), 1u128 << (r - 1));
+        // One digit too many: `k` was the exponent below.
+        if n >= over {
+            k += 1;
+            continue;
+        }
+        if frac + 2 > half && frac <= half {
+            return None;
+        }
+        let n = n + u64::from(frac > half);
+        return Some(if n == over { (over / 10, k + 1) } else { (n, k) });
+    }
+}
+
+/// [`fmt_g_exact`] onto the end of `out`, the same characters without the
+/// strings it makes on the way.
+fn push_g(out: &mut String, pow: &[(u128, i32)], v: Scalar, precision: usize) {
+    let x = v as f64;
+    #[cfg(not(feature = "single"))]
+    let p = precision.max(1);
+    #[cfg(feature = "single")]
+    let p = precision.max(1).min(ROUND_TRIP_DIGITS);
+
+    if x == 0.0 {
+        return out.push_str(if x.is_sign_negative() { "-0" } else { "0" });
+    }
+    let found = if x.is_finite() && p <= 17 { digits(pow, x.abs(), p) } else { None };
+    let Some((mut n, exp)) = found else {
+        return out.push_str(&fmt_g_exact(v, precision));
+    };
+
+    let mut d = [b'0'; 17];
+    for c in d[..p].iter_mut().rev() {
+        *c = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    let len = d[..p].iter().rposition(|&c| c != b'0').map_or(1, |i| i + 1);
+
+    // The sign, four zeros and their point, 17 digits, a point, e-324.
+    let mut buf = [b'0'; 32];
+    let mut at = 0;
+    let mut put = |s: &[u8]| {
+        buf[at..at + s.len()].copy_from_slice(s);
+        at += s.len();
+    };
+    if x < 0.0 {
+        put(b"-");
+    }
+    if exp < -4 || exp >= p as i32 {
+        put(&d[..1]);
+        if len > 1 {
+            put(b".");
+            put(&d[1..len]);
+        }
+        put(if exp < 0 { b"e-" } else { b"e+" });
+        let a = exp.unsigned_abs();
+        let c = [b'0' + (a / 100) as u8, b'0' + (a / 10 % 10) as u8, b'0' + (a % 10) as u8];
+        put(if a < 100 { &c[1..] } else { &c });
+    } else if exp < 0 {
+        put(&b"0.000"[..1 - exp as usize]);
+        put(&d[..len]);
+    } else {
+        let whole = exp as usize + 1;
+        put(&d[..whole]);
+        if len > whole {
+            put(b".");
+            put(&d[whole..len]);
+        }
+    }
+    out.push_str(std::str::from_utf8(&buf[..at]).expect("digits are ASCII"));
+}
+
 // ==========================================================================
 //  Tests
 // ==========================================================================
@@ -1464,6 +1662,7 @@ fn trim_zeros(s: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::path::PathBuf;
 
     fn scratch(tag: &str) -> PathBuf {
@@ -1956,6 +2155,125 @@ boundaryField {}
         );
         assert_eq!(expand_vectors(&[], 1, "x").unwrap(), vec![Vec3::ZERO]);
         assert!(expand_vectors(&[Vec3::ZERO, Vec3::ZERO], 3, "x").is_err());
+    }
+
+    /// What the writers print for one number.
+    #[cfg(not(feature = "single"))]
+    fn fmt_g(v: Scalar, precision: usize) -> String {
+        let mut out = String::new();
+        push_g(&mut out, powers_of_ten(), v, precision);
+        out
+    }
+
+    /// SPEC-LIT 44.10: the formatter the files are written with against the
+    /// one they were written with before it, character for character, on
+    /// some millions of numbers: every exponent, subnormals, both zeros, NaN,
+    /// the infinities, ties, f32s widened, and 1 to 20 digits.
+    #[test]
+    fn the_formatter_writes_what_the_exact_one_writes() {
+        let pow = powers_of_ten();
+        let (asked, unsure) = (Cell::new(0u64), Cell::new(0u64));
+        let mut out = String::new();
+        let mut hold = |v: Scalar, p: usize| {
+            out.clear();
+            push_g(&mut out, pow, v, p);
+            assert_eq!(out, fmt_g_exact(v, p), "{v:e} to {p} digits");
+            if v.is_finite() && v != 0.0 && p <= 17 {
+                asked.set(asked.get() + 1);
+                if digits(pow, (v as f64).abs(), p).is_none() {
+                    unsure.set(unsure.get() + 1);
+                    // Every digit of the value: what follows the `p` asked for
+                    // is a 5 alone, or nothing where `p` = 1 is a power of ten.
+                    let all = format!("{:.780e}", (v as f64).abs()).replace('.', "");
+                    let rest = all[p..].split('e').next().expect("digits").trim_end_matches('0');
+                    assert!(rest == "5" || p == 1 && rest.is_empty(), "{v:e} to {p} digits is no tie");
+                }
+            }
+        };
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for i in 0..400_000usize {
+            let any = f64::from_bits(next()) as Scalar;
+            for p in [6, 1 + i % 17, ROUND_TRIP_DIGITS] {
+                hold(any, p);
+            }
+        }
+        // Ties are rare among doubles, so nearly all went the fast way. Not so
+        // among f32s: m 2^-15 with m odd and of 24 bits has 18 digits and is a
+        // tie at 17.
+        if !cfg!(feature = "single") {
+            assert!(unsure.get() * 1000 < asked.get(), "{unsure:?} of {asked:?} went the slow way");
+        }
+        for i in 0..400_000usize {
+            let short = f32::from_bits(next() as u32) as Scalar;
+            for p in [6, 1 + i % 17, ROUND_TRIP_DIGITS] {
+                hold(short, p);
+            }
+        }
+
+        for e in 0..2048u64 {
+            for m in [0, 1, (1 << 51) - 1, 1 << 51, (1 << 52) - 1] {
+                let v = f64::from_bits(e << 52 | m) as Scalar;
+                (1..=20).for_each(|p| hold(if m == 1 { -v } else { v }, p));
+            }
+        }
+        for e in 0..256u32 {
+            for m in [0, 1, 1 << 22, (1 << 23) - 1] {
+                let v = f32::from_bits(e << 23 | m) as Scalar;
+                (1..=20).for_each(|p| hold(v, p));
+            }
+        }
+        // Whole numbers of halves, quarters, ...: these end in a 5 exactly.
+        for k in -24..4 {
+            for a in 1..2000 {
+                let v = (f64::from(a) * f64::from(k).exp2()) as Scalar;
+                (1..=9).for_each(|p| hold(v, p));
+            }
+        }
+        // Next to every power of ten, where the rounding moves the exponent.
+        for q in -320..309 {
+            let t: f64 = format!("1e{q}").parse().expect("a power of ten");
+            for v in [t.next_down(), t, t.next_up(), 9.999995 * t, 9.99999499 * t] {
+                (1..=17).for_each(|p| hold(v as Scalar, p));
+            }
+        }
+        // The doubles next to a half of the last digit, where a tie is all but
+        // met: `p` random digits and a 5.
+        for i in 0..200_000 {
+            let p = 1 + i % 17;
+            let ten = 10u64.pow(p as u32 - 1);
+            let (n, q) = (ten + next() % (9 * ten), (next() % 600) as i32 - 310);
+            let t: f64 = format!("{n}5e{q}").parse().expect("a decimal");
+            for v in [t.next_down(), t, t.next_up()] {
+                hold(v as Scalar, p);
+            }
+        }
+        for v in [0.0, -0.0, Scalar::NAN, Scalar::INFINITY, Scalar::NEG_INFINITY] {
+            (0..=20).for_each(|p| hold(v, p));
+        }
+    }
+
+    /// A list long enough for every thread is the list written entry by
+    /// entry, scalars and vectors.
+    #[test]
+    fn a_long_list_is_written_in_its_order() {
+        let n = 40 * LINES_PER_THREAD + 7;
+        let v: Vec<Scalar> = (0..n).map(|i| (i as Scalar * 0.37).sin() * 1e-3).collect();
+        let w: Vec<Vec3> = v.iter().map(|&x| Vec3::new(x, -x, 1.0 + x)).collect();
+        let (mut a, mut b) = (String::new(), String::new());
+        write_scalar_entry(&mut a, "", "internalField", &v, 6, true);
+        write_vector_entry(&mut b, "", "internalField", &w, 6, true);
+        let g = |x: Scalar| fmt_g_exact(x, 6);
+        let lines: String = v.iter().map(|&x| g(x) + "\n").collect();
+        assert!(a == format!("internalField   nonuniform List<scalar> \n{n}\n(\n{lines})\n;\n"));
+        let lines: String =
+            w.iter().map(|p| format!("({} {} {})\n", g(p.x), g(p.y), g(p.z))).collect();
+        assert!(b == format!("internalField   nonuniform List<vector> \n{n}\n(\n{lines})\n;\n"));
     }
 
     /// `%g` is not a Rust format, and getting it wrong writes files that

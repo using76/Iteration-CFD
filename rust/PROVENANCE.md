@@ -405,6 +405,7 @@ anyone.
 | Refusing a source whose selection catches no cells | `src/sources.rs` | §18, §13.4 |
 | Choosing the inert species by the largest volume-weighted mean when the case names none | `src/species.rs` | §19 |
 | Writing `phi` at round-trip precision rather than at `writePrecision`, because its value carries a discrete constraint and not just a number - at the build's `ROUND_TRIP_DIGITS` (17 f64, 9 f32 - Matula 1968, Goldberg 1991 Theorem 15), and under `single` no field writer prints more than that | `src/io/fields.rs` | §5.1, §22, §118.6 |
+| Printing a number as `%.pg` from its first 128-bit product with a cut power of ten, the exact conversion asked where a tie is not decided; long lists written on all threads; a `.vtu`'s mesh blocks kept between writes and compared bit for bit with the mesh they are of | `src/io/fields.rs`, `src/io/vtu.rs` | §44.10 |
 | Three iterations of the Zalesak limiter, and the GLOBAL bounds `[0, 1]` rather than the local-extremum ones | `cuda/vof.cu` | §20.2 |
 | `eps = 1e-8/L` in the interface-normal normalisation, with `L` the cube root of the mean cell volume | `src/vof.rs` | §20.1 |
 | A ninety-degree contact angle at every non-cyclic boundary — the one choice that adds no unstated physics, since §20 specifies no contact-angle model | `cuda/vof.cu` | §20.4 |
