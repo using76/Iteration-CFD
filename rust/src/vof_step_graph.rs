@@ -119,6 +119,12 @@ impl Vof<'_> {
         if self.marangoni.is_some() {
             return refused("the Marangoni force (dSigmaDT) takes gravity in a unit that has no step kernels yet");
         }
+        if self.gas_state_buffer().is_some() {
+            return refused("vof.gasSpace has the state of its gas in a unit that has no step kernels yet");
+        }
+        if self.buoyancy.is_some() {
+            return refused("vof.buoyancy takes gravity in a unit that has no step kernels yet");
+        }
         if !(self.alpha.vof_rules.is_empty() && self.u.vof_rules.is_empty() && self.p_rgh.vof_rules.is_empty()) {
             return refused(
                 "a boundary condition weighted by the phase fraction (SPEC-LIT 120.14) is worked out on the host in \
@@ -361,7 +367,7 @@ impl Vof<'_> {
         let ends = v[Gather::LEN..].chunks_exact(SOLVE).zip(solves);
         let ends = ends.map(|(v, s)| Outcome::of_step(v, s)).collect::<Result<Vec<_>>>()?;
         let block = std::array::from_fn(|i| v[i]);
-        let continuity_error = self.close_the_end(&block, dt);
+        let continuity_error = self.close_the_end(&block, dt)?;
 
         let (energy, rest) = ends.split_at(self.energy_solves());
         let (u, p) = rest.split_at(if self.ctrl.momentum_predictor { 3 } else { 0 });

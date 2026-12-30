@@ -138,6 +138,7 @@ use ofgpu::tank_motion::{Pose, TankMotion, TankMotionSpec};
 use ofgpu::timescheme::DdtScheme;
 use ofgpu::turbulence::FlowState;
 use ofgpu::vof::{phase_names, PhaseChangeModel, Vof, VofControls, VofProperties, VofRas, VofThermal};
+use ofgpu::vof_gas_space::{self, GasState};
 use ofgpu::vof_interface_gravity::InterfaceGravity;
 use ofgpu::vof_interface_layer::{Dissipation, Energy, Renewal, SurfaceLayer};
 use ofgpu::vof_thinc::{ThincControls, ThincGeometry};
@@ -842,6 +843,12 @@ fn run(o: &Options) -> Result<()> {
         CaseSource::Dictionary => PhaseChangeModel::from_case(case, &props)?,
         CaseSource::Json { lowered: l, .. } => case_vof::vof_phase_change(l)?,
     };
+    // SPEC-LIT 20.21: a closed tank, whose saturation is then its tables', and
+    // the expansion of the liquid of a case with buoyancy.
+    let (gas_space, beta) = match &source {
+        CaseSource::Dictionary => vof_gas_space::of_directory(case, &props, thermal.as_ref(), &mut phase_change)?,
+        CaseSource::Json { lowered: l, .. } => case_vof::vof_gas_space(l)?,
+    };
     // SPEC-LIT 20.17: whether a surface that breaks is renewed here.
     if let Some(PhaseChangeModel::InterfaceHeat { layer, .. }) = phase_change.as_mut() {
         let (settled, note) = layer.settled(&props, ras.is_some())?;
@@ -880,7 +887,7 @@ fn run(o: &Options) -> Result<()> {
     }
 
     if let Some(rd) = &restart_data {
-        refuse_foreign_checkpoint(rd, thermal.is_some(), phase_change.as_ref(), ras.as_ref())?;
+        refuse_foreign_checkpoint(rd, thermal.is_some(), phase_change.as_ref(), ras.as_ref(), [gas_space.is_some(), beta.is_some()])?;
     }
 
     // `json_t` and `json_turb` are the JSONC case's `T` and closure fields,
@@ -941,6 +948,17 @@ fn run(o: &Options) -> Result<()> {
     }
     if let Some(pc) = phase_change {
         vof.enable_phase_change(&gpu, pc)?;
+    }
+    if let Some(s) = &gas_space {
+        println!("{}", vof_gas_space::describe(s, fluid.is_some()));
+        vof.enable_gas_space(&gpu, s)?;
+    }
+    if let Some(beta) = beta {
+        println!(
+            "buoyancy: the liquid expands by {beta} 1/K, the gas by one over its temperature; each phase counts from its mean \
+             temperature at the start (SPEC-LIT 20.21)"
+        );
+        vof.enable_buoyancy(&gpu, beta)?;
     }
     if let Some(t) = thinc {
         vof.enable_thinc(&gpu, &ThincGeometry::new(&raw, &hm)?, t)?;
@@ -1137,6 +1155,13 @@ fn run(o: &Options) -> Result<()> {
             let age = age.as_ref().map(|(age, budget, energy)| (&age[..], *budget, *energy));
             vof.restore_heat_state(&gpu, [&liquid?, &gas?, &written?, &owed?], [evaporated, used], age)?;
         }
+        if gas_space.is_some() {
+            let age = from_restart_scalars(&find_restart_field(rd, GAS_LAYER_AGE)?.internal);
+            vof.restore_gas_state(&gpu, &GasState::of(&restart_values(find_restart_field(rd, GAS_SPACE)?)), &age)?;
+        }
+        if beta.is_some() {
+            vof.set_buoyancy_levels(restart_values(find_restart_field(rd, BUOYANCY_LEVELS)?));
+        }
     }
 
     // SPEC-LIT §5.5, §20.5 (T20-VOF-12, R-V1/R-V2): a pinned p_rgh owns none
@@ -1286,12 +1311,13 @@ fn run(o: &Options) -> Result<()> {
     let ledger = restart_data.as_ref().and_then(Ledger::of);
     let Ledger([evaporated0, _, liquid0, t_first]) =
         ledger.unwrap_or(Ledger([0.0, 0.0, f64::from(v0) * f64::from(props.rho1), t_start]));
+    let gas_start = vof.gas_space(&gpu)?;
     let mut history = if o.do_write && (motion.is_some() || o.tank_history) {
         let resume = restart_data.is_some().then_some(t);
         let heat = vof.superheat().map(|_| (liquid0, t, evaporated0));
         let aged = vof.layer_age().is_some();
         let energy = vof.liquid_energy(&gpu)?.is_some();
-        let mut h = TankHistory::open(out, resume, vof.phase_change_is_on(), heat, [aged, energy])?;
+        let mut h = TankHistory::open(out, resume, vof.phase_change_is_on(), heat, [aged, energy], gas_start.is_some())?;
         h.row(&gpu, &mut vof, motion.as_ref(), t)?;
         vof.measure_each_step(true);
         Some(h)
@@ -1540,6 +1566,30 @@ fn run(o: &Options) -> Result<()> {
             );
         }
     }
+    if let (Some(s), Some(a), Some(b)) = (&gas_space, gas_start, vof.gas_space(&gpu)?) {
+        println!(
+            "gas space: {:.1} Pa at the start, {:.1} at the end; saturation {:.4} and {:.4} K; {:.5e} and {:.5e} kg of gas, at \
+             {:.4} K in the mean",
+            a.p, b.p, a.t_sat, b.t_sat, a.mass, b.mass, b.t
+        );
+        if let Some(set) = s.vent {
+            let broke = vof.interface_heat(&gpu)?.and_then(|k| k.energy).is_some_and(|e| e.broke > 0.0);
+            let (vented, end) = (b.vented, t - t_first);
+            if vented > 0.0 && liquid0 > 0.0 {
+                println!(
+                    "boil-off: {vented:.4e} kg vented at {set:.1} Pa in a run of {} s, {:.3} % of the liquid a day; it holds for this \
+                     motion and this age of the layer alone{}",
+                    g(end),
+                    100.0 * 86400.0 * vented / (liquid0 * end),
+                    if broke { "; the surface broke, so it depends on the cells and the step too" } else { "" }
+                );
+            } else if vented > 0.0 {
+                println!("vent: {vented:.4e} kg let out at {set:.1} Pa in a run of {} s", g(end));
+            } else {
+                println!("vent: shut all the time, the pressure did not pass {set:.1} Pa");
+            }
+        }
+    }
     if let Some(b) = vof.p_rgh_gamg() {
         println!("{}", b.summary());
     }
@@ -1594,6 +1644,8 @@ struct TankHistory {
     heat: Option<(f64, f64, f64)>,
     /// SPEC-LIT 20.17's columns: the age's, and those of the liquid's energy.
     aged: [bool; 2],
+    /// SPEC-LIT 20.21's columns.
+    closed: bool,
 }
 
 impl TankHistory {
@@ -1605,6 +1657,7 @@ impl TankHistory {
         phase_change: bool,
         heat: Option<(f64, f64, f64)>,
         aged: [bool; 2],
+        closed: bool,
     ) -> Result<Self> {
         let path = out.join("tankHistory.csv");
         let io = |source| Error::Io { path: path.display().to_string(), source };
@@ -1620,6 +1673,9 @@ impl TankHistory {
         }
         if aged[1] {
             header.push_str(",energyLoss,breakingLoss,renewalVelocity");
+        }
+        if closed {
+            header.push_str(",p0,TSat,gasMass,gasTemperature,liquidTemperature,ventedMass,ventRate,owedMass");
         }
         let mut text = format!("{header}\n");
         let mut skip_first = false;
@@ -1647,7 +1703,7 @@ impl TankHistory {
         std::fs::write(&path, text).map_err(io)?;
         let file = std::fs::OpenOptions::new().append(true).open(&path).map_err(io)?;
         println!("tank history: {} (SPEC-LIT 20.14)", path.display());
-        Ok(Self { file, path, skip_first, heat, aged })
+        Ok(Self { file, path, skip_first, heat, aged, closed })
     }
 
     fn row(&mut self, gpu: &Gpu, vof: &mut Vof<'_>, motion: Option<&TankMotion>, t: f64) -> Result<()> {
@@ -1695,6 +1751,19 @@ impl TankHistory {
                     line.push_str(&format!("{:e}", k.liquid_heat / (rc * e.level * k.mean_superheat)));
                 }
             }
+            if let Some(s) = vof.gas_space(gpu)?.filter(|_| self.closed) {
+                line.push_str(&format!(
+                    ",{:e},{:e},{:e},{:e},{:e},{:e},{:e},{:e}",
+                    s.p,
+                    s.t_sat,
+                    s.mass,
+                    s.t,
+                    s.t_surface + k.mean_superheat,
+                    s.vented,
+                    if t > t0 { s.vent / (t - t0) } else { 0.0 },
+                    k.pending_mass
+                ));
+            }
             self.heat = Some((liquid0, t, k.evaporated_mass));
         }
         line.push('\n');
@@ -1734,6 +1803,10 @@ const LAYER_BUDGET: &str = "layerBudget";
 /// [`Vof::liquid_energy`], with `renewal breaking` alone. `liquidEnergy` of
 /// older checkpoints was a balance of the liquid alone, and is not read.
 const FLUIDS_ENERGY: &str = "fluidsEnergy";
+/// [`Vof::gas_state`], and [`Vof::buoyancy_levels`] (SPEC-LIT 20.21).
+const GAS_SPACE: &str = "gasSpace";
+const GAS_LAYER_AGE: &str = "gasLayerAge";
+const BUOYANCY_LEVELS: &str = "buoyancyLevels";
 
 /// A checkpoint of a run with a phase change model has a field of this name
 /// and the model's, holding [`Ledger`]; one of a turbulent run names its
@@ -1782,7 +1855,15 @@ fn refuse_foreign_checkpoint(
     energy: bool,
     phase_change: Option<&PhaseChangeModel>,
     ras: Option<&VofRas>,
+    [closed, buoyancy]: [bool; 2],
 ) -> Result<()> {
+    if !closed && find_restart_field(rd, GAS_SPACE).is_ok() {
+        return Err(Error::Config(
+            "restart file: it was written by a run of a closed tank, and this case states no gasSpace; go on with the one that \
+             wrote it (SPEC-LIT 20.21)"
+                .into(),
+        ));
+    }
     let tagged = |tag: &str| rd.fields.iter().find_map(|f| f.name.strip_prefix(tag));
     let of = |what: &str, wrote: Option<&str>, runs: Option<&str>| {
         if wrote == runs || wrote.is_none() {
@@ -1808,6 +1889,8 @@ fn refuse_foreign_checkpoint(
             needs.extend((*renewal == Some(Renewal::Breaking)).then(|| FLUIDS_ENERGY.to_string()));
         }
     }
+    needs.extend([GAS_SPACE, GAS_LAYER_AGE].iter().filter(|_| closed).map(|f| f.to_string()));
+    needs.extend(buoyancy.then(|| BUOYANCY_LEVELS.to_string()));
     if let (Some(r), Some(model)) = (ras, model) {
         needs.extend(["k".to_string(), r.dissipation().to_string(), nut_field(model)]);
     }
@@ -1896,6 +1979,13 @@ fn write_restart_checkpoint(
         if let Some(e) = vof.liquid_energy(gpu)? {
             data.fields.push(restart_numbers(FLUIDS_ENERGY.to_string(), &e.numbers(), hm));
         }
+    }
+    if let Some((state, age)) = vof.gas_state(gpu)? {
+        data.fields.push(restart_numbers(GAS_SPACE.to_string(), &state.numbers(), hm));
+        data.fields.push(restart_scalar(GAS_LAYER_AGE, &gpu.download(age)?, &no_faces));
+    }
+    if let Some(level) = vof.buoyancy_levels() {
+        data.fields.push(restart_numbers(BUOYANCY_LEVELS.to_string(), &level, hm));
     }
     if let Some((model, selected)) = more.turb {
         for (name, f) in model.output_fields() {

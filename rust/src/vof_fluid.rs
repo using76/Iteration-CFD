@@ -29,7 +29,7 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use crate::error::{Error, Result};
-use crate::io::dict::last_number;
+use crate::io::dict::{last_number, parse_switch};
 use crate::io::FoamDict;
 use crate::saturation::{Fluid, Saturated};
 
@@ -97,6 +97,8 @@ struct Blocks {
     change: Option<(String, bool)>,
     /// The energy equation is on, and reads `cp` and `kappa`.
     energy: bool,
+    /// SPEC-LIT 20.21's buoyancy, which reads the liquid's `beta`.
+    buoyancy: Option<Fluid>,
 }
 
 /// Put every number the table has and the case does not state.
@@ -110,7 +112,7 @@ fn fill(case: &mut impl Numbers, at: &Saturated, blocks: &Blocks) -> Vec<Number>
         }
         values.push(Number { key: case.shown(block, key), value: v, unit, own: own.is_some() });
     };
-    for (block, p) in blocks.phases.iter().flatten().zip([at.liquid, at.vapour]) {
+    for (i, (block, p)) in blocks.phases.iter().flatten().zip([at.liquid, at.vapour]).enumerate() {
         put(case, block, "rho", p.rho, "kg/m3");
         if case.stated(block, "mu").is_none() && case.stated(block, "nu").is_some() {
             put(case, block, "nu", p.mu / p.rho, "m2/s");
@@ -122,6 +124,9 @@ fn fill(case: &mut impl Numbers, at: &Saturated, blocks: &Blocks) -> Vec<Number>
             let cp = if case.stated(block, "cp").is_none() && case.stated(block, "Cp").is_some() { "Cp" } else { "cp" };
             put(case, block, cp, p.cp, "J/(kg K)");
             put(case, block, "kappa", p.kappa, "W/(m K)");
+        }
+        if let Some(fluid) = blocks.buoyancy.filter(|_| i == 0) {
+            put(case, block, "beta", fluid.expansion(at), "1/K");
         }
     }
     put(case, "", "sigma", at.sigma, "N/m");
@@ -221,7 +226,8 @@ pub fn write_numbers(case: &mut Value) -> Result<Option<Named>> {
         "InterfaceHeat" => Some(("phaseChange".to_string(), reads_molar_mass(word("kinetics")))),
         _ => None,
     };
-    let values = fill(&mut Vof(vof), &at, &Blocks { phases, change, energy });
+    let buoyancy = (vof.get("buoyancy") == Some(&Value::Bool(true))).then_some(fluid);
+    let values = fill(&mut Vof(vof), &at, &Blocks { phases, change, energy, buoyancy });
     Ok(Some(Named { fluid, pressure, at, values }))
 }
 
@@ -279,7 +285,8 @@ pub fn read_properties(path: &Path, energy: bool) -> Result<(FoamDict, Option<Na
         }
         _ => None,
     };
-    let values = fill(&mut d, &at, &Blocks { phases: names.try_into().ok(), change, energy });
+    let buoyancy = d.get("buoyancy").and_then(|w| parse_switch(w.trim())).unwrap_or(false).then_some(fluid);
+    let values = fill(&mut d, &at, &Blocks { phases: names.try_into().ok(), change, energy, buoyancy });
     Ok((d, Some(Named { fluid, pressure, at, values })))
 }
 

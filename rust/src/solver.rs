@@ -238,6 +238,8 @@ pub struct SolverKernels {
     /// (118.4.7) `x += R_k·fl64(d)`.
     #[cfg(feature = "single")]
     pub axpy_widen: CudaFunction,
+    #[cfg(feature = "single")]
+    pub correct64: CudaFunction,
     /// Stage two storing its result in DOUBLE.
     #[cfg(feature = "single")]
     pub sum2_to64: CudaFunction,
@@ -322,6 +324,8 @@ impl SolverKernels {
             residual64_scaled: k.func("solResidual64Scaled")?,
             #[cfg(feature = "single")]
             axpy_widen: k.func("solAxpyWiden")?,
+            #[cfg(feature = "single")]
+            correct64: k.func("solCorrect64")?,
             #[cfg(feature = "single")]
             sum2_to64: k.func("solSumStage2To64")?,
             #[cfg(feature = "single")]
@@ -491,6 +495,10 @@ pub struct SolverWorkspace {
 pub struct IrWorkspace {
     /// `x^k`, the solution carried in double (118.4.1).
     pub x_hi: DevBuf<f64>,
+    /// `x^{k+1}` until `R_{k+1}` is known.
+    pub x_new: DevBuf<f64>,
+    /// The best `x` so far, once one behind it was worse.
+    pub x_best: Option<DevBuf<f64>>,
     /// The correction `d` the inner float solve computes (118.4.6).
     pub d: DevBuf<Scalar>,
     /// `btilde`, the unit-norm right-hand side of the correction system
@@ -588,6 +596,8 @@ impl SolverWorkspace {
             #[cfg(feature = "single")]
             ir: Some(IrWorkspace {
                 x_hi: gpu.zeros::<f64>(n_local)?,
+                x_new: gpu.zeros::<f64>(n_local)?,
+                x_best: None,
                 d: gpu.zeros(n_local)?,
                 b_in: gpu.zeros(n_local)?,
                 scal: gpu.zeros::<f64>(4)?,
@@ -3104,7 +3114,7 @@ pub fn sum2_to64(
 }
 
 /// (118.4.3) `R_k = sum|b - A·x|` into `ir.scal[2]`, stage one plus the
-/// double stage two.
+/// double stage two; of `x_new` if `new`.
 #[cfg(feature = "single")]
 #[allow(clippy::too_many_arguments)]
 fn residual64_stage1(
@@ -3115,15 +3125,17 @@ fn residual64_stage1(
     m: &GpuMesh,
     w: &mut SolverWorkspace,
     n: usize,
+    new: bool,
 ) -> Result<()> {
     let nl = to_label(n)?;
     let (cfg, nparts) = reduce_geometry(n);
+    let x = if new { &ir.x_new } else { &ir.x_hi };
     unsafe {
         gpu.stream()
             .launch_builder(&k.residual64_1)
             .arg(&mut w.partials)
             .arg(&a.source)
-            .arg(&ir.x_hi)
+            .arg(x)
             .arg(&a.diag)
             .arg(&a.upper)
             .arg(&a.lower)
@@ -3141,8 +3153,8 @@ fn residual64_stage1(
     sum2_to64(gpu, k, &mut slot, &w.partials, nparts, 0.0)
 }
 
-/// (118.4.7) `x += sigma·fl64(d)`; `if_stopped`: only where the solve that
-/// made `d` has.
+/// (118.4.7) `x_new = x + sigma·fl64(d)`; `if_stopped`: only where the solve
+/// that made `d` has.
 #[cfg(feature = "single")]
 fn correct64(
     gpu: &Gpu,
@@ -3155,13 +3167,14 @@ fn correct64(
 ) -> Result<()> {
     let nl = to_label(n)?;
     let f = match &w.krylov {
-        Some(g) if if_stopped => &g.k.axpy_widen,
-        _ => &k.axpy_widen,
+        Some(g) if if_stopped => &g.k.correct64,
+        _ => &k.correct64,
     };
     unsafe {
         gpu.stream()
             .launch_builder(f)
-            .arg(&mut ir.x_hi)
+            .arg(&mut ir.x_new)
+            .arg(&ir.x_hi)
             .arg(&ir.d)
             .arg(&sigma)
             .arg(&nl)
@@ -3276,7 +3289,7 @@ fn refine_loop(
         let mut slot = ir.scal.slice_mut(1..2);
         sum2_to64(gpu, k, &mut slot, &w.partials, nparts, f64::MIN_POSITIVE)?;
     }
-    residual64_stage1(gpu, k, ir, a, m, w, n)?;
+    residual64_stage1(gpu, k, ir, a, m, w, n, false)?;
     let first = read_scal(gpu, w, ir)?;
     if std::mem::take(&mut w.ahead.begun) {
         first.refused(ctrl)?;
@@ -3298,6 +3311,8 @@ fn refine_loop(
     let mut r_prev: Option<f64> = None;
     let mut sweeps: usize = 0;
     let mut outer: usize = 0;
+    // The smallest residual so far, and whether `x_hi` is not what left it.
+    let (mut best, mut behind) = (r_0, false);
 
     // (118.4.8) the stop rules, checked on the freshly computed R_k before
     // every step.
@@ -3356,7 +3371,7 @@ fn refine_loop(
         w.ahead.unread = false;
         let sent = w.ahead.sent.take();
         correct64(gpu, k, w, ir, sigma, n, sent.is_some_and(|s| !s.last()))?;
-        residual64_stage1(gpu, k, ir, a, m, w, n)?;
+        residual64_stage1(gpu, k, ir, a, m, w, n, true)?;
         let mut r = read_scal(gpu, w, ir)?;
         if let Some(s) = sent {
             done = match r.performance(&s, &inner_ctrl, &mut w.ahead)? {
@@ -3366,7 +3381,7 @@ fn refine_loop(
                     w.ahead.key = Some(key);
                     let p = inner(gpu, k, &mut ir.d, &ir.b_in, a, m, w, &inner_ctrl)?;
                     correct64(gpu, k, w, ir, sigma, n, false)?;
-                    residual64_stage1(gpu, k, ir, a, m, w, n)?;
+                    residual64_stage1(gpu, k, ir, a, m, w, n, true)?;
                     r = read_scal(gpu, w, ir)?;
                     p
                 }
@@ -3374,8 +3389,33 @@ fn refine_loop(
         }
         sweeps += done.n_iterations;
         outer += 1;
+        let r_new = r.more(2);
+        // A correction that overflowed, or that leaves more than the terms of
+        // the equation and more than the solve began with, is not taken: a
+        // singular system whose tolerance no float reaches ends here, at the
+        // best x it had.
+        if r.gone() || !(r_new <= norm.max(r_0)) {
+            if behind {
+                let x = ir.x_best.as_mut().expect("kept where the residual rose");
+                std::mem::swap(&mut ir.x_hi, x);
+                r_k = best;
+            }
+            break IrVerdict::Stagnated;
+        }
+        if r_new > r_k && !behind {
+            let spare = match ir.x_best.take() {
+                Some(x) => x,
+                None => gpu.zeros::<f64>(ir.x_hi.len())?,
+            };
+            ir.x_best = Some(std::mem::replace(&mut ir.x_hi, std::mem::replace(&mut ir.x_new, spare)));
+            behind = true;
+        } else {
+            std::mem::swap(&mut ir.x_hi, &mut ir.x_new);
+            behind = behind && r_new >= best;
+        }
+        best = best.min(r_new);
         r_prev = Some(r_k);
-        r_k = r.more(2);
+        r_k = r_new;
     };
 
     // (118.4.9) psi = fl32(x^final): the stored field. A caller that wants

@@ -1353,6 +1353,54 @@
       },
       "additionalProperties": false
     },
+    "JsonGasSpace": {
+      "description": "`vof.gasSpace`: the gas of a closed tank (SPEC-LIT 20.21).",
+      "type": "object",
+      "properties": {
+        "pressure": {
+          "description": "Pa, absolute, at the start; required without `vof.fluid`, whose\n`vof.pressure` states it otherwise.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "vent": {
+          "description": "Absent, the tank is sealed.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonGasVent"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "JsonGasVent": {
+      "description": "`vof.gasSpace.vent`.",
+      "type": "object",
+      "properties": {
+        "mode": {
+          "description": "`hold`, the default: gas leaves as fast as that takes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "setPressure": {
+          "description": "The pressure the vent does not let the gas pass, Pa, absolute.",
+          "type": "number",
+          "format": "double"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "setPressure"
+      ]
+    },
     "JsonGrading": {
       "description": "[`JsonMesh::grading`]'s three optional per-axis entries. A missing axis is\nuniform; a present one is validated and lowered by\n[`apply_axis_grading`].",
       "type": "object",
@@ -4515,6 +4563,13 @@
             }
           ]
         },
+        "buoyancy": {
+          "description": "Warm fluid weighs less, the liquid by `phases[0].beta`, the gas by one\nover its temperature (SPEC-LIT 20.21); needs `phaseChange` model\n`InterfaceHeat`. Default false.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "fluid": {
           "description": "A liquid and its vapour by their name (SPEC-LIT 20.20): the case gets\ntheir numbers at saturation at `pressure` wherever it states none.",
           "type": "string",
@@ -4525,6 +4580,17 @@
             "carbonDioxide",
             "methane",
             "oxygen"
+          ]
+        },
+        "gasSpace": {
+          "description": "The tank is closed: the vapour stays in it, and its pressure follows\nfrom its mass and its heat (SPEC-LIT 20.21). With `phaseChange` model\n`InterfaceHeat`, whose `layer` is then `age`, and walls all round.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsonGasSpace"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "interfaceGravity": {
@@ -4691,6 +4757,14 @@
       "description": "One phase of the `vof` block: exactly one of `mu` and `nu`; `cp` and\n`kappa` with `initial.T` only, and then required.",
       "type": "object",
       "properties": {
+        "beta": {
+          "description": "Thermal expansion of phase 1, 1/K, with `buoyancy` alone.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
         "cp": {
           "description": "Specific heat, J/(kg K).",
           "type": [

@@ -30,6 +30,19 @@
 //  long been the resolved cell's by then.
 #define IL_OLDEST ((ofscalar)1e12)
 
+//- As the IH_ macros of cuda/vof_interface_heat.cu: cuda/vof_gas_space.cu
+//  defines them otherwise and includes this file (SLO-05, section 20.21).
+#ifndef IH_CLOSED_TANK
+#define IL_ABOVE(gas, t) t          // th less the surface's
+#define IL_WIDE                     // the root of the gas's thinning
+#define IL_SHIFT(root)              // what the pressure's change did to sqrt(tau)
+#define IL_SHIFTED(area)
+#define IL_BUDGET(b) b
+#define IL_OWN_AGE(age, liquid, c) age[c]
+#define IL_AGE_PARAM
+#define IL_GONE(k, own)             // what vented gas takes along
+#endif
+
 //- The state of the two fluids' energy, f64 (src/vof_interface_layer.rs, `Energy`):
 //  means over a natural period of the loss, W/kg, and of the kinetic energy,
 //  J/kg; the time they run over, s; the whole loss, J/kg; how long the surface
@@ -320,6 +333,7 @@ extern "C" __global__ void vofIlSurface
     const oflabel c = OFGPU_TID;
     if (c >= nCells) return;
     const IlFaces m = { owner, neighbour, bNbrCell, cfOffset, cfFace, cfOwn, bcfOffset, bcfFace };
+    IL_SHIFT(root[c])
     age[c] = -1; root[c] = 0; start[c] = 0; strain[c] = 0;
     made[c] = 0; held[c] = 0; gain[c] = 0; whole[c] = 0;
     ofvec3 n = mkvec(0, 0, 0);
@@ -414,13 +428,13 @@ extern "C" __global__ void vofIlSurface
     {
         // Nothing is gained: what conducts makes it, over the whole area.
         held[c] = area*r1;
-        made[c] = area*(ofscalar)0.5*dt/root[c] + (enters ? area*r1 : (ofscalar)0);
+        made[c] = area*(ofscalar)0.5*dt/root[c] + (enters ? area*r1 : (ofscalar)0) IL_SHIFTED(area);
         return;
     }
     gain[c] = r1 > still1 ? area*(r1 - still1) : (ofscalar)0;
     held[c] = area*ofmin_(r1, still1);
     // Liquid that enters through a patch brings a layer of its own.
-    made[c] = area*dt/(still1 + r0) + (enters ? area*r1 : (ofscalar)0);
+    made[c] = area*dt/(still1 + r0) + (enters ? area*r1 : (ofscalar)0) IL_SHIFTED(area);
 }
 
 
@@ -449,7 +463,7 @@ extern "C" __global__ void vofIlBudget
     energy[IL_SHARE] = breaks > 0 && area > energy[IL_LEVEL]
         ? 1.0 - breaks/energy[IL_LOSS]*(1.0 - energy[IL_LEVEL]/area) : 1.0;
     const double has = held[0], more = gain[0];
-    const double b = budget0[0] < 0 ? has + more : budget0[0] + made[0];
+    const double b = budget0[0] < 0 ? has + more : IL_BUDGET(budget0[0] + made[0]);
     const double room = b - has;
     budget[0] = b;
     if (!resolved) { part[0] = has > b ? (ofscalar)(b/has) : (ofscalar)1; return; }
@@ -730,7 +744,7 @@ extern "C" __global__ void vofIlBreaking
     if (threadIdx.x != 0 || !(v[0] > 0) || !(v[1] > 0)) return;
 
     const double tau = 6.283185307179586, w = energy[IL_MODE];
-    const double k = v[3]/v[1], loss = v[6]/v[0] + 0.5*dt*(v[5]/v[1] - v[4]/v[0]) - (k - v[2]/v[0]);
+    const double k = v[3]/v[1], loss = v[6]/v[0] + 0.5*dt*(v[5]/v[1] - v[4]/v[0]) - (k - v[2]/v[0]) IL_GONE(k, v[7]/v[1]);
     const double part = -expm1(-dt*w/tau);
     energy[IL_TIME] += dt;
     energy[IL_LOST] += loss;
@@ -781,7 +795,7 @@ extern "C" __global__ void vofIlFar
     const oflabel* __restrict__ bcfOffset,
     const oflabel* __restrict__ bcfFace,
     ofscalar aL, ofscalar aG,
-    oflabel n
+    oflabel n IL_AGE_PARAM
 )
 {
     const oflabel c = OFGPU_TID;
@@ -793,9 +807,9 @@ extern "C" __global__ void vofIlFar
     const bool liquid = alpha[c] >= (ofscalar)0.5;
     const ofscalar* th = liquid ? thL : thG;
     if (liquid) to = mkvec(-to.x, -to.y, -to.z);
-    const ofscalar ended = IL_ENDED*(liquid ? aL : aG)*sqrt(age[c]);
+    const ofscalar ended = IL_ENDED*(liquid ? aL : aG IL_WIDE)*sqrt(IL_OWN_AGE(age, liquid, c));
 
-    ofscalar most = th[c], deep = 0;
+    ofscalar most = IL_ABOVE(!liquid, th[c]), deep = 0;
     oflabel a = c;
     for (int step = 1; step <= IL_REACH; ++step)
     {
@@ -814,7 +828,7 @@ extern "C" __global__ void vofIlFar
         if (next < 0 || (alpha[next] >= (ofscalar)0.5) != liquid) return;
         a = next;
         deep += by;
-        const ofscalar t = th[a];
+        const ofscalar t = IL_ABOVE(!liquid, th[a]);
         if (t*t > most*most) most = t;
         if (step >= 2 && deep >= ended) { far[c] = most; return; }
     }

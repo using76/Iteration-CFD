@@ -141,7 +141,9 @@ fn a_solve_does_not_depend_on_when_the_host_looks() -> Result<()> {
                 "maxIter" => assert!(!met && n == 3),
                 "maxIter 0" => assert!(!met && n == 0),
                 "the start" => assert!(met && n == 0),
-                "NaN" => assert!(!met && n == 9 && f64::from_bits(last).is_nan()),
+                // f32: the refinement refuses a correction that is no number
+                // and ends there (SPEC-LIT 118.4).
+                "NaN" => assert!(!met && n == if SINGLE { 1 } else { 9 } && f64::from_bits(last).is_nan()),
                 // f32: refined, so what a correction takes is not a multiple.
                 "its test" => assert!(met && n > 1),
                 _ => assert!(met && (n % 3 == 0 || SINGLE)),

@@ -34,8 +34,10 @@ use crate::fv::{self, FvKernels, GradScheme};
 use crate::ldu::GpuLduMatrix;
 use crate::mesh::GpuMesh;
 use crate::solver::{self, SolverKernels, SolverWorkspace};
+use crate::gas_law::GasSpace;
 use crate::step_graph::{number, Slot};
 use crate::vof::{Gather, VofProperties, VofThermal};
+use crate::vof_gas_space::GasTank;
 use crate::vof_interface_layer::{at_rest, first_layer, unbroken, Energy, FirstSurface, Layer, LayerStep, Renewal, Strain, SurfaceLayer};
 use crate::{DVec3, Label, Scalar, Vec3};
 
@@ -265,6 +267,8 @@ pub(crate) struct InterfaceHeat {
     /// §20.17's state, for `layer age` alone.
     pub(crate) layer: Option<Layer>,
     none: DevBuf<f64>,
+    /// §20.21's state, for a closed tank alone.
+    pub(crate) gas: Option<GasTank>,
 }
 
 impl InterfaceHeat {
@@ -278,9 +282,17 @@ impl InterfaceHeat {
         latent: Scalar,
         kinetics: Kinetics,
         layer: SurfaceLayer,
+        space: Option<&GasSpace>,
     ) -> Result<Self> {
         let g = KernelSet::new(gpu, crate::kernels::VOF_INTERFACE_GRAVITY)?;
-        let k = KernelSet::new(gpu, crate::kernels::VOF_INTERFACE_HEAT)?;
+        // One module holds the state its kernels read (SPEC-LIT 20.21).
+        let closed = space.map(|_| KernelSet::new(gpu, crate::kernels::VOF_GAS_SPACE)).transpose()?;
+        let open = if closed.is_none() { Some(KernelSet::new(gpu, crate::kernels::VOF_INTERFACE_HEAT)?) } else { None };
+        let k = closed.as_ref().or(open.as_ref()).expect("one of the two");
+        let gas = match (space, &closed) {
+            (Some(s), Some(k)) => Some(GasTank::new(gpu, m, k, s, props, th, [t_sat, latent])?),
+            _ => None,
+        };
         let (n, nl, nif, nbf) = (m.n_cells.max(1), m.n_local().max(1), m.n_internal_faces, m.n_boundary_faces.max(1));
         let two = |n: usize| -> Result<[DevBuf<Scalar>; 2]> { Ok([gpu.zeros(n)?, gpu.zeros(n)?]) };
         let (len, b_len, opp, b_opp) = Self::lines(gpu, m)?;
@@ -290,7 +302,7 @@ impl InterfaceHeat {
                 let does = [strain == Strain::Resolved, renewal == Some(Renewal::Breaking)];
                 let a = [th.kappa1 / (props.rho1 * th.cp1), th.kappa2 / (props.rho2 * th.cp2)];
                 let thin = f64::from(props.rho2) / f64::from(props.rho1);
-                Some(Layer::new(gpu, m, initial, does, a, props.mu1 / props.rho1, thin)?)
+                Some(Layer::new(gpu, m, initial, does, a, props.mu1 / props.rho1, thin, closed.as_ref())?)
             }
         };
         Ok(Self {
@@ -354,6 +366,7 @@ impl InterfaceHeat {
             evaporated_mass: 0.0,
             layer,
             none: gpu.zeros(1)?,
+            gas,
         })
     }
 
@@ -496,6 +509,7 @@ impl InterfaceHeat {
             field_ops::copy_field(gpu, fldk, &mut l.age0, &l.age, n)?;
             l.begin_step();
             l.place(gpu, m, [&alpha.f, &m.v], [&self.normal, &self.width], false)?;
+            l.follow_pressure(gpu, m, &alpha.f, &self.normal, &self.th0)?;
         }
         Ok(())
     }
@@ -756,13 +770,14 @@ impl InterfaceHeat {
         let use_nut = Label::from(nut.is_some());
         let nut = nut.unwrap_or(&self.dist);
         let c = self.kinetic;
-        let (kind, h_i, flux, b) = (c.kind, c.h_i as Scalar, c.flux as Scalar, c.b as Scalar);
+        // SPEC-LIT 20.21: in a closed tank the gas's layer has its own age.
+        let own = self.layer.as_ref().and_then(|l| l.gas.as_ref()).map(|g| if layered { (&g.root, &g.start) } else { (nowhere, nowhere) });
+        let (kind, h_i, flux, c_b) = (c.kind, c.h_i as Scalar, c.flux as Scalar, c.b as Scalar);
         if nif > 0 {
             let (o, il) = (&mut self.faces, nif as Label);
             unsafe {
-                gpu.stream()
-                    .launch_builder(&self.links_k)
-                    .arg(&mut o.side)
+                let mut b = gpu.stream().launch_builder(&self.links_k);
+                b.arg(&mut o.side)
                     .arg(&mut o.s)
                     .arg(&mut o.a_p)
                     .arg(&mut o.a_n)
@@ -788,7 +803,7 @@ impl InterfaceHeat {
                     .arg(&kind)
                     .arg(&h_i)
                     .arg(&flux)
-                    .arg(&b)
+                    .arg(&c_b)
                     .arg(&self.t_sat)
                     .arg(&layer)
                     .arg(root)
@@ -797,16 +812,18 @@ impl InterfaceHeat {
                     .arg(far)
                     .arg(start)
                     .arg(energy)
-                    .arg(&il)
-                    .launch(cfg_for(nif))?;
+                    .arg(&il);
+                if let Some((root, start)) = own {
+                    b.arg(root).arg(start);
+                }
+                b.launch(cfg_for(nif))?;
             }
         }
         if nbf > 0 {
             let (o, bl) = (&mut self.b_faces, nbf as Label);
             unsafe {
-                gpu.stream()
-                    .launch_builder(&self.links_boundary_k)
-                    .arg(&mut o.side)
+                let mut b = gpu.stream().launch_builder(&self.links_boundary_k);
+                b.arg(&mut o.side)
                     .arg(&mut o.s)
                     .arg(&mut o.a_p)
                     .arg(&mut o.a_n)
@@ -834,7 +851,7 @@ impl InterfaceHeat {
                     .arg(&kind)
                     .arg(&h_i)
                     .arg(&flux)
-                    .arg(&b)
+                    .arg(&c_b)
                     .arg(&self.t_sat)
                     .arg(&layer)
                     .arg(root)
@@ -843,29 +860,32 @@ impl InterfaceHeat {
                     .arg(far)
                     .arg(start)
                     .arg(energy)
-                    .arg(&bl)
-                    .launch(cfg_for(nbf))?;
+                    .arg(&bl);
+                if let Some((root, start)) = own {
+                    b.arg(root).arg(start);
+                }
+                b.launch(cfg_for(nbf))?;
             }
         }
         Ok(())
     }
 
     /// `T - T_sat` of the boundary's reference values, which stand in for
-    /// `T`'s own while the phases are solved.
-    pub(crate) fn shift_boundary(&mut self, gpu: &Gpu, m: &GpuMesh, t: &GpuScalarField) -> Result<()> {
+    /// `T`'s own while the phases are solved. `phase` counts in a closed tank
+    /// alone, whose gas has a zero of its own.
+    pub(crate) fn shift_boundary(&mut self, gpu: &Gpu, m: &GpuMesh, t: &GpuScalarField, phase: usize) -> Result<()> {
         let nbf = m.n_boundary_faces;
         if nbf == 0 {
             return Ok(());
         }
-        let nl = nbf as Label;
+        let (nl, gas) = (nbf as Label, phase as Label);
         unsafe {
-            gpu.stream()
-                .launch_builder(&self.shift_k)
-                .arg(&mut self.th_ref)
-                .arg(&t.ref_value)
-                .arg(&self.t_sat)
-                .arg(&nl)
-                .launch(cfg_for(nbf))?;
+            let mut b = gpu.stream().launch_builder(&self.shift_k);
+            b.arg(&mut self.th_ref).arg(&t.ref_value).arg(&self.t_sat).arg(&nl);
+            if self.gas.is_some() {
+                b.arg(&gas);
+            }
+            b.launch(cfg_for(nbf))?;
         }
         Ok(())
     }
@@ -1167,6 +1187,9 @@ impl InterfaceHeat {
     ) -> Result<()> {
         let n = m.n_cells;
         let nl = n as Label;
+        if let Some(g) = &self.gas {
+            g.look(gpu)?;
+        }
         let (f, b) = (&self.faces, &self.b_faces);
         let [ql, qv, area] = &mut self.sums;
         unsafe {
@@ -1220,6 +1243,9 @@ impl InterfaceHeat {
                 .arg(&m.v)
                 .arg(&nl)
                 .launch(cfg_for(n))?;
+        }
+        if let Some(g) = &self.gas {
+            g.look(gpu)?;
         }
         out.sum(gpu, k, ws, ql, n, at + 5)
     }

@@ -31,6 +31,8 @@ use crate::solver::{self, SolverKernels, SolverWorkspace};
 use crate::step_graph::{number, number64, Slot};
 use crate::tank_motion::FrameState;
 use crate::vof::VofProperties;
+use crate::vof_buoyancy::Buoyancy;
+use crate::vof_gas_space::GasAge;
 use crate::{DVec3, Label, Scalar, Vec3};
 
 /// No wave whose steepness `k a` is less than this times `tanh(k d)` is taken
@@ -344,6 +346,8 @@ pub(crate) struct Layer {
     /// Into how many parts the carrying is cut, from the alpha solve's
     /// Courant number.
     rounds: Label,
+    /// The gas's own age, in a closed tank alone (SPEC-LIT 20.21).
+    pub gas: Option<GasAge>,
 }
 
 impl Layer {
@@ -356,8 +360,10 @@ impl Layer {
         diffusivity: [Scalar; 2],
         nu: Scalar,
         thin: f64,
+        closed: Option<&KernelSet>,
     ) -> Result<Self> {
-        let k = KernelSet::new(gpu, crate::kernels::VOF_INTERFACE_LAYER)?;
+        let open = if closed.is_none() { Some(KernelSet::new(gpu, crate::kernels::VOF_INTERFACE_LAYER)?) } else { None };
+        let k = closed.or(open.as_ref()).expect("one of the two");
         let nl = m.n_local().max(1);
         let no = if breaking { nl } else { 1 };
         Ok(Self {
@@ -401,6 +407,7 @@ impl Layer {
             whole: gpu.zeros(1)?,
             part: gpu.zeros(1)?,
             rounds: 1,
+            gas: closed.map(|k| GasAge::new(gpu, k, nl, initial)).transpose()?,
         })
     }
 
@@ -474,6 +481,7 @@ impl Layer {
         u: &GpuVectorField,
         frame: &FrameState,
         dt: Scalar,
+        warm: Option<(&Buoyancy, [&[DevBuf<Scalar>; 2]; 2])>,
     ) -> Result<()> {
         if !self.breaking || m.n_cells == 0 {
             return Ok(());
@@ -525,6 +533,9 @@ impl Layer {
                 .arg(&e.z)
                 .arg(&nl)
                 .launch(cfg)?;
+            if let Some((w, th)) = warm {
+                w.work(gpu, m, &mut self.parts, alpha, th, u, frame, dt)?;
+            }
             gpu.stream()
                 .launch_builder(&self.breaking_k)
                 .arg(&mut self.energy)
@@ -629,6 +640,9 @@ impl Layer {
                     .launch(cfg_for(n))?;
             }
         }
+        if let Some(g) = self.gas.as_mut() {
+            g.carry(gpu, m, &self.carry_k, alpha, &s, self.rounds)?;
+        }
         let turbulent = Label::from(s.turbulent);
         let [made, held, gain] = sums;
         unsafe {
@@ -707,6 +721,9 @@ impl Layer {
                 .arg(&nl)
                 .launch(cfg_for(n))?;
         }
+        if let Some(g) = self.gas.as_mut() {
+            g.advance(gpu, m, &self.spread_k, [&self.tmp, &self.strain, &self.part], s.dt, self.resolved)?;
+        }
         // tmp -> age -> tmp, and that is the age.
         for _ in 0..2 {
             unsafe {
@@ -745,9 +762,8 @@ impl Layer {
     ) -> Result<()> {
         let nl = m.n_cells as Label;
         unsafe {
-            gpu.stream()
-                .launch_builder(&self.far_k)
-                .arg(&mut self.far)
+            let mut b = gpu.stream().launch_builder(&self.far_k);
+            b.arg(&mut self.far)
                 .arg(&th[0])
                 .arg(&th[1])
                 .arg(alpha)
@@ -768,10 +784,29 @@ impl Layer {
                 .arg(&m.bcf_face)
                 .arg(&self.root_a[0])
                 .arg(&self.root_a[1])
-                .arg(&nl)
-                .launch(cfg_for(m.n_cells))?;
+                .arg(&nl);
+            if let Some(g) = &self.gas {
+                b.arg(&g.age);
+            }
+            b.launch(cfg_for(m.n_cells))?;
         }
         Ok(())
+    }
+
+    /// SPEC-LIT 20.21: both ages after the change of saturation the last step
+    /// left, at a step's start, from the planes and the `th` it starts with. A
+    /// no-op but in a closed tank.
+    pub(crate) fn follow_pressure(
+        &mut self,
+        gpu: &Gpu,
+        m: &GpuMesh,
+        alpha: &DevBuf<Scalar>,
+        normal: &DevBuf<Vec3>,
+        th: &[DevBuf<Scalar>; 2],
+    ) -> Result<()> {
+        let Some(g) = self.gas.as_mut() else { return Ok(()) };
+        g.begin();
+        g.moved(gpu, m, [&mut self.age0, &mut self.root], alpha, normal, th, self.root_a)
     }
 
     /// `x = area/sqrt(tau)` of each cell.

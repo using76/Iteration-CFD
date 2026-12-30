@@ -580,6 +580,8 @@ pub const REGISTRY: &[(&str, Stance)] = &[
     ),
     ("src/vof_interface_heat.rs", Stance::Via("src/vof.rs")),
     ("src/vof_interface_layer.rs", Stance::Via("src/vof.rs")),
+    ("src/vof_gas_space.rs", Stance::Via("src/vof.rs")),
+    ("src/vof_buoyancy.rs", Stance::Via("src/vof.rs")),
     (
         "src/vv/rans1d.rs",
         Stance::Outside(

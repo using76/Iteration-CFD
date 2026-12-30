@@ -43,6 +43,31 @@
 #define IH_NONE 0
 #define IH_SCHRAGE 2
 
+//- The surface of a tank whose gas has a pressure of its own is not at 0 but
+//  where cuda/vof_gas_space.cu says, which defines these otherwise and includes
+//  this file (SLO-05, section 20.21). `gas` is 1 for the gas's side.
+#ifndef IH_CLOSED_TANK
+#define IH_ABOVE(gas, t) (t)        // th less the surface's
+#define IH_REF(gas, r) r            // `ref`, from th's own zero
+#define IH_THIN(gas)                // the start's density over that of now
+#define IH_WHOLE(gas)               // the reverse, for W of what a row has
+#define IH_WIDE                     // the root of IH_THIN(1)
+#define IH_OFF                      // what the gas's th leaves out of T
+#define IH_OFF_BACK
+#define IH_BY_LATENT                // the start's latent heat over that of now
+#define IH_GIVEN_UP(source, gives)
+#define IH_PHASE_PARAM
+#define IH_OFF_OF(gas)
+#define IH_LINE_ARG
+#define IH_ROOT_PARAMS
+#define IH_ROOT_ARGS(P, N)
+#define IH_GAS_ROOT(r, liqP) r
+#define IH_START_PARAM
+#define IH_START_ARG
+#define IH_GAS_START(r0, l) r0
+#define IH_AGE_PARAMS
+#endif
+
 OFGPU_DEV ofscalar ihAbs(ofscalar a) { return a < 0 ? -a : a; }
 OFGPU_DEV ofscalar ihClamp01(ofscalar a)
 {
@@ -142,7 +167,7 @@ OFGPU_DEV IhLink ihLink
     ofscalar kP, ofscalar kN, ofscalar thP, ofscalar thN,
     oflabel kinetics, ofscalar hi, ofscalar flux, ofscalar B, ofscalar Tsat,
     oflabel layer, ofscalar rP, ofscalar rN, ofscalar aL, ofscalar aG,
-    const IhFar& liquid, const IhFar& gas
+    const IhFar& liquid, const IhFar& gas IH_ROOT_PARAMS
 )
 {
     IhLink l;
@@ -162,8 +187,8 @@ OFGPU_DEV IhLink ihLink
         // The liquid's cell of the face is one of the surface's (20.17d).
         const ofscalar r = liqP ? rP : rN, c = ihAbs(dot3(n, d))/magD;
         const ofscalar lP = (s + half)*magD, lN = ((ofscalar)1 - s + half)*magD;
-        gP = kP*magS/ihLayer(lP, c, (liqP ? aL : aG)*r)*ihCut(liqP ? liquid : gas, lP, c);
-        gN = kN*magS/ihLayer(lN, c, (liqP ? aG : aL)*r)*ihCut(liqP ? gas : liquid, lN, c);
+        gP = kP*magS/ihLayer(lP, c, (liqP ? aL : aG)*(liqP ? r : IH_GAS_ROOT(r, liqP)))*ihCut(liqP ? liquid : gas, lP, c);
+        gN = kN*magS/ihLayer(lN, c, (liqP ? aG : aL)*(liqP ? IH_GAS_ROOT(r, liqP) : r))*ihCut(liqP ? gas : liquid, lN, c);
     }
 
     l.side = liqP ? 1 : -1;
@@ -219,15 +244,18 @@ OFGPU_DEV void ihSides
     IhFar& liquid, IhFar& gas,
     const ofscalar* __restrict__ alpha, const ofscalar* __restrict__ thL, const ofscalar* __restrict__ thG,
     const ofscalar* __restrict__ far, const ofscalar* __restrict__ start,
-    ofscalar aL, ofscalar aG, oflabel P, oflabel N
+    ofscalar aL, ofscalar aG, oflabel P, oflabel N IH_START_PARAM
 )
 {
     const bool liqP = alpha[P] >= (ofscalar)0.5;
     const oflabel l = liqP ? P : N, g = liqP ? N : P;
     const ofscalar r0 = start[l];
     const ofscalar vP = alpha[P], vN = alpha[N];
-    liquid = ihFar(vP, thL[P], vN, thL[N], far[l], aL*r0);
-    gas = ihFar((ofscalar)1 - vP, thG[P], (ofscalar)1 - vN, thG[N], far[g], aG*r0);
+    liquid = ihFar(vP, IH_ABOVE(0, thL[P]), vN, IH_ABOVE(0, thL[N]), far[l], aL*r0);
+    gas = ihFar
+    (
+        (ofscalar)1 - vP, IH_ABOVE(1, thG[P]), (ofscalar)1 - vN, IH_ABOVE(1, thG[N]), far[g], aG*IH_GAS_START(r0, l)
+    );
 }
 
 //- The conductivity of cell c's own phase, with rho cp nu_t/Prt of it.
@@ -238,7 +266,7 @@ OFGPU_DEV ofscalar ihConductivity
 )
 {
     const bool liq = al >= (ofscalar)0.5;
-    const ofscalar k = liq ? k1 : k2;
+    const ofscalar k = liq ? k1 : k2 IH_THIN(1);
     return useNut ? k + (liq ? t1 : t2)*nut[c] : k;
 }
 
@@ -281,7 +309,7 @@ extern "C" __global__ void vofIhLinks
     oflabel layer, const ofscalar* __restrict__ root, ofscalar aL, ofscalar aG,
     const ofscalar* __restrict__ far, const ofscalar* __restrict__ start,
     const double* __restrict__ energy,
-    oflabel n
+    oflabel n IH_AGE_PARAMS
 )
 {
     const oflabel f = OFGPU_TID;
@@ -291,7 +319,7 @@ extern "C" __global__ void vofIhLinks
     const ofvec3 x = C[P], y = C[N];
     IhFar liquid = { 0, 0, 0 }, gas = { 0, 0, 0 };
     if (layer && (alpha[P] >= (ofscalar)0.5) != (alpha[N] >= (ofscalar)0.5))
-        ihSides(liquid, gas, alpha, thL, thG, far, start, aL, aG, P, N);
+        ihSides(liquid, gas, alpha, thL, thG, far, start, aL, aG IH_WIDE, P, N IH_START_ARG);
     IhLink l = ihLink
     (
         alpha[P], alpha[N], normal[P], dist[P], normal[N], dist[N],
@@ -299,7 +327,7 @@ extern "C" __global__ void vofIhLinks
         ihConductivity(alpha[P], k1, k2, t1, t2, nut, P, useNut),
         ihConductivity(alpha[N], k1, k2, t1, t2, nut, N, useNut),
         ihOwn(alpha, thL, thG, P), ihOwn(alpha, thL, thG, N), kinetics, hi, flux, B, Tsat,
-        layer, root[P], root[N], aL, aG, liquid, gas
+        layer, root[P], root[N], aL, aG IH_WIDE, liquid, gas IH_ROOT_ARGS(P, N)
     );
     if (layer) ihShare(l, energy[IH_SHARE]);
     side[f] = l.side; s[f] = l.s;
@@ -335,7 +363,7 @@ extern "C" __global__ void vofIhLinksBoundary
     oflabel layer, const ofscalar* __restrict__ root, ofscalar aL, ofscalar aG,
     const ofscalar* __restrict__ far, const ofscalar* __restrict__ start,
     const double* __restrict__ energy,
-    oflabel n
+    oflabel n IH_AGE_PARAMS
 )
 {
     const oflabel i = OFGPU_TID;
@@ -349,7 +377,7 @@ extern "C" __global__ void vofIhLinksBoundary
     const ofvec3 x = C[P], y = C[N], p = bCf[i], q = bCf[j];
     IhFar liquid = { 0, 0, 0 }, gas = { 0, 0, 0 };
     if (layer && (alpha[P] >= (ofscalar)0.5) != (alpha[N] >= (ofscalar)0.5))
-        ihSides(liquid, gas, alpha, thL, thG, far, start, aL, aG, P, N);
+        ihSides(liquid, gas, alpha, thL, thG, far, start, aL, aG IH_WIDE, P, N IH_START_ARG);
     IhLink l = ihLink
     (
         alpha[P], alpha[N], normal[P], dist[P], normal[N], dist[N],
@@ -358,7 +386,7 @@ extern "C" __global__ void vofIhLinksBoundary
         ihConductivity(alpha[P], k1, k2, t1, t2, nut, P, useNut),
         ihConductivity(alpha[N], k1, k2, t1, t2, nut, N, useNut),
         ihOwn(alpha, thL, thG, P), ihOwn(alpha, thL, thG, N), kinetics, hi, flux, B, Tsat,
-        layer, root[P], root[N], aL, aG, liquid, gas
+        layer, root[P], root[N], aL, aG IH_WIDE, liquid, gas IH_ROOT_ARGS(P, N)
     );
     if (layer) ihShare(l, energy[IH_SHARE]);
     side[i] = l.side; s[i] = l.s;
@@ -385,7 +413,7 @@ extern "C" __global__ void vofIhRead
     const oflabel c = OFGPU_TID;
     if (c >= n || T[c] == written[c]) return;
     thL[c] = T[c] - Tsat;
-    thG[c] = thL[c];
+    thG[c] = thL[c] IH_OFF;
     written[c] = T[c];
 }
 
@@ -395,12 +423,12 @@ extern "C" __global__ void vofIhShift
     ofscalar* __restrict__ th,
     const ofscalar* __restrict__ T,
     ofscalar Tsat,
-    oflabel n
+    oflabel n IH_PHASE_PARAM
 )
 {
     const oflabel i = OFGPU_TID;
     if (i >= n) return;
-    th[i] = T[i] - Tsat;
+    th[i] = T[i] - Tsat IH_OFF_OF(gas);
 }
 
 //- (20.16g): the mixture's T, by the heat capacities the two phases hold.
@@ -418,7 +446,7 @@ extern "C" __global__ void vofIhWrite
 {
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
-    T[c] = Tsat + (rcL[c]*thL[c] + rcG[c]*thG[c])/(rcL[c] + rcG[c]);
+    T[c] = Tsat + (rcL[c]*thL[c] + rcG[c]*(thG[c] IH_OFF_BACK))/(rcL[c] + rcG[c]);
     written[c] = T[c];
 }
 
@@ -456,7 +484,7 @@ OFGPU_DEV ofscalar ihTie
     const ofscalar p = gas ? (ofscalar)1 - alpha[P] : alpha[P], q = gas ? (ofscalar)1 - alpha[N] : alpha[N];
     const bool hP = ihMajority(alpha, P, gas), hN = ihMajority(alpha, N, gas);
     const ofscalar v = ofmin_(p, q);
-    return IH_TIE*((v > (ofscalar)1e-9 ? g*v : 0) + (hP != hN ? cp*ihLeaving(mdot, V, hP ? N : P, gas) : 0));
+    return IH_TIE*((v > (ofscalar)1e-9 ? g*v : 0) + (hP != hN ? cp*ihLeaving(mdot, V, hP ? N : P, gas) IH_THIN(gas) : 0));
 }
 
 extern "C" __global__ void vofIhConduction
@@ -480,7 +508,7 @@ extern "C" __global__ void vofIhConduction
     const oflabel f = OFGPU_TID;
     if (f >= n) return;
     const oflabel P = owner[f], N = neighbour[f];
-    const ofscalar g = magSf[f]*(useNut ? k + t*(weights[f]*nut[P] + ((ofscalar)1 - weights[f])*nut[N]) : k);
+    const ofscalar g = magSf[f]*(useNut ? k IH_THIN(gas) + t*(weights[f]*nut[P] + ((ofscalar)1 - weights[f])*nut[N]) : k IH_THIN(gas));
     const bool both = ihMajority(alpha, P, gas) && ihMajority(alpha, N, gas);
     kMagSf[f] = both ? g : 0;
     tie[f] = both ? 0 : ihTie(g*deltaCoeffs[f], alpha, mdot, V, cp, P, N, gas)/deltaCoeffs[f];
@@ -512,7 +540,7 @@ extern "C" __global__ void vofIhConductionBoundary
     const oflabel i = OFGPU_TID;
     if (i >= n) return;
     const oflabel P = bFaceCells[i], N = bNbrCell[i];
-    const ofscalar g = bMagSf[i]*(useNut ? k + t*bnut[i] : k);
+    const ofscalar g = bMagSf[i]*(useNut ? k IH_THIN(gas) + t*bnut[i] : k IH_THIN(gas));
     const bool both = ihMajority(alpha, P, gas) && (N < 0 || ihMajority(alpha, N, gas));
     const bool out = N < 0 && !both && bflux[i] > 0;
     bout[i] = out ? bflux[i] : 0;
@@ -579,11 +607,14 @@ OFGPU_DEV ofscalar ihMean(const IhLines& m, oflabel c, oflabel g)
 //- The slope of th from the mean of cell c, `x` towards g of its centre,
 //  through g: to th = 0 on the interface, or to the mean of the cell across.
 //  False where there is neither.
-OFGPU_DEV bool ihSlope(ofscalar& slope, const IhLines& m, const ofscalar* __restrict__ th, oflabel c, oflabel g, ofscalar x)
+OFGPU_DEV bool ihSlope
+(
+    ofscalar& slope, const IhLines& m, const ofscalar* __restrict__ th, oflabel c, oflabel g, ofscalar x IH_PHASE_PARAM
+)
 {
     if (ihCrosses(m, g))
     {
-        slope = -th[c]/ofmax_(ihToEnd(m, c, g) - x, (ofscalar)1e-3*ihToFace(m, c, g));
+        slope = -IH_ABOVE(gas, th[c])/ofmax_(ihToEnd(m, c, g) - x, (ofscalar)1e-3*ihToFace(m, c, g));
         return true;
     }
     oflabel a, h = g;
@@ -620,12 +651,12 @@ OFGPU_DEV ofscalar ihLimited
     if (o < 0) return 0;
     const ofscalar x = ihMean(m, c, g);
     ofscalar on, back;
-    if (!ihSlope(on, m, th, c, g, x) || !ihSlope(back, m, th, c, o, -x)) return 0;
+    if (!ihSlope(on, m, th, c, g, x IH_LINE_ARG) || !ihSlope(back, m, th, c, o, -x IH_LINE_ARG)) return 0;
     back = -back;
     if (on*back <= 0) return 0;
     const ofscalar least = ofmin_((ofscalar)2*ofmin_(ihAbs(on), ihAbs(back)), (ofscalar)0.5*ihAbs(on + back));
     const ofscalar at = ihToFace(m, c, g) - x + (ofscalar)0.5*ofmin_(travel, V/magS);
-    const ofscalar d = (on > 0 ? least : -least)*at, most = ihAbs(th[c]);
+    const ofscalar d = (on > 0 ? least : -least)*at, most = ihAbs(IH_ABOVE(gas, th[c]));
     return F*(d > most ? most : (d < -most ? -most : d));
 }
 
@@ -731,7 +762,7 @@ extern "C" __global__ void vofIhRows
         if (!own) continue;
         const ofscalar g = P ? aP[f] : aN[f];
         a += g + across[f];
-        b += g*ref[f];
+        b += g*IH_REF(gas, ref[f]);
         if (across[f] > 0) b += across[f]*other[o];
     }
     for (oflabel j = bcfOffset[c]; j < bcfOffset[c + 1]; ++j)
@@ -743,14 +774,15 @@ extern "C" __global__ void vofIhRows
         if (o >= 0 && ihMajority(alpha, o, gas)) alone = false;
         if (!own) continue;
         a += baP[i] + bacross[i];
-        b += baP[i]*bref[i];
+        b += baP[i]*IH_REF(gas, bref[i]);
         if (bacross[i] > 0) b += bacross[i]*other[o];
     }
-    gives[c] = alone ? cp*ihLeaving(mdot, V, c, gas) : 0;
+    gives[c] = alone ? cp*ihLeaving(mdot, V, c, gas) IH_THIN(gas) : 0;
     diag[c] += a + gives[c];
     source[c] += b;
     const ofscalar whole = rcByDt*V[c];
     if (diag[c] < none*whole) { diag[c] += whole; gives[c] += whole; }
+    IH_GIVEN_UP(source[c], gives[c])
 }
 
 
@@ -796,13 +828,13 @@ extern "C" __global__ void vofIhFound
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
 
-    ofscalar q = givesL[c]*thL[c] + givesG[c]*thG[c];
+    ofscalar q = givesL[c]*IH_ABOVE(0, thL[c]) + givesG[c]*IH_ABOVE(1, thG[c]) IH_WHOLE(1);
     for (oflabel j = cfOffset[c]; j < cfOffset[c + 1]; ++j)
     {
         const oflabel f = cfFace[j];
         if (side[f] == 0) continue;
-        const ofscalar Q = aP[f]*((side[f] > 0 ? thL : thG)[owner[f]] - ref[f])
-            + aN[f]*((side[f] > 0 ? thG : thL)[neighbour[f]] - ref[f]);
+        const ofscalar Q = aP[f]*((side[f] > 0 ? thL : thG)[owner[f]] - IH_REF(side[f] < 0, ref[f])) IH_WHOLE(side[f] < 0)
+            + aN[f]*((side[f] > 0 ? thG : thL)[neighbour[f]] - IH_REF(side[f] > 0, ref[f])) IH_WHOLE(side[f] > 0);
         const bool liquid = cfOwn[j] ? side[f] > 0 : side[f] < 0;
         if ((Q > 0) != liquid) q += Q;
     }
@@ -810,11 +842,11 @@ extern "C" __global__ void vofIhFound
     {
         const oflabel i = bcfFace[j];
         if (bside[i] == 0) continue;
-        const ofscalar Q = baP[i]*((bside[i] > 0 ? thL : thG)[c] - bref[i])
-            + baN[i]*((bside[i] > 0 ? thG : thL)[bNbrCell[i]] - bref[i]);
+        const ofscalar Q = baP[i]*((bside[i] > 0 ? thL : thG)[c] - IH_REF(bside[i] < 0, bref[i])) IH_WHOLE(bside[i] < 0)
+            + baN[i]*((bside[i] > 0 ? thG : thL)[bNbrCell[i]] - IH_REF(bside[i] > 0, bref[i])) IH_WHOLE(bside[i] > 0);
         if ((Q > 0) != (bside[i] > 0)) q += Q;
     }
-    found[c] = q*dtByL;
+    found[c] = q*dtByL IH_BY_LATENT;
     pend[c] = left[c] + found[c];
 }
 
@@ -1051,7 +1083,7 @@ extern "C" __global__ void vofIhMeasure
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
 
-    ofscalar ql = givesL[c]*thL[c], qg = givesG[c]*thG[c], A = 0;
+    ofscalar ql = givesL[c]*IH_ABOVE(0, thL[c]), qg = givesG[c]*IH_ABOVE(1, thG[c]) IH_WHOLE(1), A = 0;
     for (oflabel j = cfOffset[c]; j < cfOffset[c + 1]; ++j)
     {
         const oflabel f = cfFace[j];
@@ -1059,7 +1091,7 @@ extern "C" __global__ void vofIhMeasure
         const bool own = cfOwn[j] != 0;
         const bool liquid = own ? side[f] > 0 : side[f] < 0;
         const ofscalar th = (liquid ? thL : thG)[c], past = (liquid ? thG : thL)[own ? neighbour[f] : owner[f]];
-        const ofscalar q = (own ? aP[f] : aN[f])*(th - ref[f]) + across[f]*(th - past);
+        const ofscalar q = (own ? aP[f] : aN[f])*(th - IH_REF(!liquid, ref[f])) IH_WHOLE(!liquid) + across[f]*(th - past);
         if (liquid) { ql += q; A += area[f]; } else { qg += q; }
     }
     for (oflabel j = bcfOffset[c]; j < bcfOffset[c + 1]; ++j)
@@ -1067,7 +1099,7 @@ extern "C" __global__ void vofIhMeasure
         const oflabel i = bcfFace[j];
         if (bside[i] == 0) continue;
         const ofscalar th = (bside[i] > 0 ? thL : thG)[c], past = (bside[i] > 0 ? thG : thL)[bNbrCell[i]];
-        const ofscalar q = baP[i]*(th - bref[i]) + bacross[i]*(th - past);
+        const ofscalar q = baP[i]*(th - IH_REF(bside[i] < 0, bref[i])) IH_WHOLE(bside[i] < 0) + bacross[i]*(th - past);
         if (bside[i] > 0) { ql += q; A += barea[i]; } else { qg += q; }
     }
     fromLiquid[c] = ql;
@@ -1087,5 +1119,5 @@ extern "C" __global__ void vofIhLiquidHeat
 {
     const oflabel c = OFGPU_TID;
     if (c >= n) return;
-    x[c] = V[c]*alpha[c]*th[c];
+    x[c] = V[c]*alpha[c]*IH_ABOVE(0, th[c]);
 }

@@ -50,7 +50,9 @@ use crate::io::polymesh::PolyMeshRaw;
 use crate::io::regex::Regex;
 use crate::marangoni::MarangoniModel;
 use crate::tank_motion::{JsonTankMotion, TankMotionSpec};
+use crate::gas_law::GasSpace;
 use crate::vof_fluid::Named;
+use crate::vof_gas_space::{close, expansion, StatedGas};
 use crate::vof_interface_gravity::InterfaceGravity;
 use crate::vof_interface_heat::Kinetics;
 use crate::vof_interface_layer::{Renewal, Strain, SurfaceLayer};
@@ -107,6 +109,16 @@ pub struct JsonVof {
     /// the liquid.
     #[serde(rename = "phaseChange", default, skip_serializing_if = "Option::is_none")]
     pub phase_change: Option<JsonPhaseChange>,
+    /// The tank is closed: the vapour stays in it, and its pressure follows
+    /// from its mass and its heat (SPEC-LIT 20.21). With `phaseChange` model
+    /// `InterfaceHeat`, whose `layer` is then `age`, and walls all round.
+    #[serde(rename = "gasSpace", default, skip_serializing_if = "Option::is_none")]
+    pub gas_space: Option<JsonGasSpace>,
+    /// Warm fluid weighs less, the liquid by `phases[0].beta`, the gas by one
+    /// over its temperature (SPEC-LIT 20.21); needs `phaseChange` model
+    /// `InterfaceHeat`. Default false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buoyancy: Option<bool>,
     /// The tank's motion (SPEC-LIT 20.14); absent, the tank stands still.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion: Option<JsonTankMotion>,
@@ -134,6 +146,34 @@ pub struct JsonVofPhase {
     /// Thermal conductivity, W/(m K).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kappa: Option<f64>,
+    /// Thermal expansion of phase 1, 1/K, with `buoyancy` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beta: Option<f64>,
+}
+
+/// `vof.gasSpace`: the gas of a closed tank (SPEC-LIT 20.21).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JsonGasSpace {
+    /// Pa, absolute, at the start; required without `vof.fluid`, whose
+    /// `vof.pressure` states it otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<f64>,
+    /// Absent, the tank is sealed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vent: Option<JsonGasVent>,
+}
+
+/// `vof.gasSpace.vent`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JsonGasVent {
+    /// The pressure the vent does not let the gas pass, Pa, absolute.
+    #[serde(rename = "setPressure")]
+    pub set_pressure: f64,
+    /// `hold`, the default: gas leaves as fast as that takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 /// `vof.alpha`: the alpha step's settings, by their dictionary spellings.
@@ -360,6 +400,9 @@ pub struct LoweredVof {
     /// `Some` only for a non-zero `dSigmaDT`.
     pub marangoni: Option<MarangoniModel>,
     pub phase_change: Option<PhaseChangeModel>,
+    /// SPEC-LIT 20.21: the closed tank, and the liquid's expansion, 1/K.
+    pub gas_space: Option<GasSpace>,
+    pub beta: Option<f64>,
     /// SPEC-LIT 20.14: the tank's motion, its table not yet read.
     pub motion: Option<TankMotionSpec>,
     /// SPEC-LIT 20.13: the THINC spelling of `numerics.div`'s alpha entry,
@@ -420,6 +463,10 @@ impl JsonVof {
                 None
             }
         };
+        let mut phase_change =
+            self.phase_change.as_ref().map(|p| p.lower(&self.phases, &props, self.gas_space.is_some())).transpose()?;
+        let gas_space = self.lower_gas_space(&props, cp_kappa, &mut phase_change)?;
+        let beta = self.lower_buoyancy(phase_change.as_ref())?;
         Ok(LoweredVof {
             fluid: self.named.clone(),
             names: [p1.name.clone(), p2.name.clone()],
@@ -435,10 +482,40 @@ impl JsonVof {
                 None => InterfaceGravity::Mixture,
             },
             marangoni: self.marangoni.as_ref().map(|m| m.lower(sigma, initial_t)).transpose()?.flatten(),
-            phase_change: self.phase_change.as_ref().map(|p| p.lower(&self.phases, &props)).transpose()?,
+            phase_change,
+            gas_space,
+            beta,
             motion: self.motion.as_ref().map(|m| m.lower("vof.motion")).transpose()?,
             thinc: None,
         })
+    }
+}
+
+impl JsonVof {
+    /// `gasSpace`; the saturation `change` starts at is then the tables'.
+    fn lower_gas_space(
+        &self,
+        props: &VofProperties,
+        cp_kappa: Option<[(Scalar, Scalar); 2]>,
+        change: &mut Option<PhaseChangeModel>,
+    ) -> Result<Option<GasSpace>> {
+        let Some(g) = &self.gas_space else { return Ok(None) };
+        let stated = StatedGas {
+            pressure: g.pressure,
+            vent: g.vent.as_ref().map(|v| (Some(v.set_pressure), v.mode.clone())),
+        };
+        let cp = cp_kappa.map_or(0.0, |c| f64::from(c[1].0));
+        close("vof.gasSpace", "vof.phaseChange", &stated, self.named.as_ref(), props, cp, change).map(Some)
+    }
+
+    /// The liquid's expansion, for a case with `buoyancy`.
+    fn lower_buoyancy(&self, change: Option<&PhaseChangeModel>) -> Result<Option<f64>> {
+        let on = self.buoyancy == Some(true);
+        for (i, p) in self.phases.iter().enumerate().filter(|(i, p)| p.beta.is_some() && !(on && *i == 0)) {
+            let why = if i == 0 { "read with vof.buoyancy: true alone" } else { "the gas expands by 1/T; leave it out" };
+            return Err(config(&format!("vof.phases[{i}].beta"), format!("{}: {why} (SPEC-LIT 20.21)", p.beta.unwrap_or(0.0))));
+        }
+        on.then(|| expansion("vof.phases[0].beta", self.phases[0].beta, change)).transpose()
     }
 }
 
@@ -543,7 +620,8 @@ impl JsonMarangoni {
 }
 
 impl JsonPhaseChange {
-    fn lower(&self, phases: &[JsonVofPhase], props: &VofProperties) -> Result<PhaseChangeModel> {
+    /// `closed`: with `gasSpace`, whose surface has a layer by its age.
+    fn lower(&self, phases: &[JsonVofPhase], props: &VofProperties, closed: bool) -> Result<PhaseChangeModel> {
         let s = |v: f64| v as Scalar;
         let model = match *self {
             Self::Kunz { p_sat, u_inf, t_inf, c_c, c_v } => PhaseChangeModel::Kunz {
@@ -577,7 +655,7 @@ impl JsonPhaseChange {
                     t_sat: s(t_sat),
                     latent_heat: s(latent_heat),
                     kinetics: lower_kinetics(kinetics.as_deref(), [sigma, molar_mass, p_ref])?,
-                    layer: lower_layer(layer.as_deref(), initial_age, [strain.as_deref(), renewal.as_deref()])?,
+                    layer: lower_layer(layer.as_deref().or(closed.then_some("age")), initial_age, [strain.as_deref(), renewal.as_deref()])?,
                 }
             }
         };
@@ -1389,6 +1467,12 @@ pub fn vof_phase_change(l: &LoweredCase) -> Result<Option<PhaseChangeModel>> {
     Ok(block(l)?.phase_change)
 }
 
+/// The closed tank and the liquid's expansion, 1/K (SPEC-LIT 20.21).
+pub fn vof_gas_space(l: &LoweredCase) -> Result<(Option<GasSpace>, Option<f64>)> {
+    let v = block(l)?;
+    Ok((v.gas_space.clone(), v.beta))
+}
+
 /// The THINC controls `numerics.div` states, what
 /// `ThincControls::from_case` reads from `divSchemes` (SPEC-LIT 20.13).
 pub fn vof_thinc(l: &LoweredCase) -> Result<Option<ThincControls>> {
@@ -1889,6 +1973,11 @@ mod tests {
         s.insert("patches", format!("{:?}", raw.patches));
     }
 
+    fn closed((space, beta): (Option<GasSpace>, Option<f64>)) -> String {
+        let of = space.map(|s| (s.pressure, s.vent));
+        format!("pressure: {:?}, vent: {:?}, beta: {beta:?}", of.map(|o| o.0), of.and_then(|o| o.1))
+    }
+
     fn snapshot(text: &str) -> Result<Snapshot> {
         let l = lower_text(text)?;
         let mut s = Snapshot::new();
@@ -1902,6 +1991,7 @@ mod tests {
         s.insert("thermal", format!("{:?}", vof_thermal(&l, &props)?));
         put_ras(&mut s, &vof_ras(&l, &props, &ctrl)?);
         s.insert("phase_change", format!("{:?}", vof_phase_change(&l)?));
+        s.insert("closed", closed(vof_gas_space(&l)?));
         s.insert("thinc", format!("{:?}", vof_thinc(&l)?));
         s.insert("motion", format!("{:?}", vof_motion(&l)?));
         let f = vof_fields(&l, &hm)?;
@@ -1933,7 +2023,9 @@ mod tests {
         s.insert("thermal", format!("{:?}", VofThermal::from_case(dir, &props, &start)?));
         let ras = VofRas::from_case(dir, &props, &ctrl)?;
         put_ras(&mut s, &ras);
-        s.insert("phase_change", format!("{:?}", PhaseChangeModel::from_case(dir, &props)?));
+        let mut change = PhaseChangeModel::from_case(dir, &props)?;
+        s.insert("closed", closed(crate::vof_gas_space::of_directory(dir, &props, None, &mut change)?));
+        s.insert("phase_change", format!("{change:?}"));
         s.insert("thinc", format!("{:?}", ThincControls::from_case(dir, &names[0])?));
         s.insert("motion", format!("{:?}", TankMotionSpec::from_case(dir)?));
         let scalar = |name: &str| read_scalar_field(&start.join(name), n);
@@ -2062,6 +2154,18 @@ mod tests {
         let bc = |t: &str, v: Value| json!({ "type": t, "value": v });
         let sst = || json!({ "kind": "RAS", "model": "realizableKE", "wallFunctions": { "kappa": 0.41, "E": 9.8 } });
         let region = |k: &str, v: Value| json!({ "box": { "min": [0, 0, -1], "max": [0.05, 0.1, 1] }, "alpha": 1, k: v });
+        // Nitrogen in a closed tank, by its name or by what one can state of it.
+        let closes = |space: Value, named: bool| {
+            let mut v = vec![("/vof/gasSpace", space)];
+            if named {
+                v.extend([("/vof/fluid", json!("nitrogen")), ("/vof/pressure", json!(101325)), ("/vof/phases/1/rho", Value::Null)]);
+                v.push(("/vof/phaseChange", json!({ "model": "InterfaceHeat" })));
+            } else {
+                v.extend([("/vof/phases/1/rho", json!(4.61)), ("/vof/phases/1/cp", json!(1124))]);
+                v.push(("/vof/phaseChange", json!({ "model": "InterfaceHeat", "TSat": 77.355, "latentHeat": 199180 })));
+            }
+            v
+        };
         let rule = |m: &str, s: &str, p: &str| json!({ "match": m, "solver": s, "preconditioner": p, "tolerance": 1e-6 });
         vec![
             ("$schema", one(G1, "/$schema", json!("../docs/schema/case-1.json"), Same)),
@@ -2123,6 +2227,33 @@ mod tests {
             ("vof.phases[].kappa", vec![
                 (G3, vec![("/vof/phases/1/kappa", json!(2))], Moves("thermal", "kappa2")),
                 (G1, vec![("/vof/phases/1/kappa", json!(2))], Noted("thermal")),
+            ]),
+            ("vof.phases[].beta", vec![
+                (G4H, vec![("/vof/buoyancy", json!(true)), ("/vof/phases/0/beta", json!(1e-3))], Moves("closed", "beta")),
+                (G4H, vec![("/vof/phases/0/beta", json!(1e-3))], Refused("vof.phases[0].beta")),
+                (G4H, vec![("/vof/buoyancy", json!(true)), ("/vof/phases/0/beta", json!(-1))], Refused("vof.phases[0].beta")),
+                (G4H, vec![("/vof/buoyancy", json!(true)), ("/vof/phases/0/beta", json!(1e-3)), ("/vof/phases/1/beta", json!(1e-3))], Refused("vof.phases[1].beta")),
+            ]),
+            ("vof.buoyancy", vec![
+                (G4H, vec![("/vof/buoyancy", json!(true)), ("/vof/phases/0/beta", json!(0))], Moves("closed", "beta")),
+                (G4H, vec![("/vof/buoyancy", json!(true))], Refused("vof.phases[0].beta")),
+                (G1, vec![("/vof/buoyancy", json!(true)), ("/vof/phases/0/beta", json!(1e-3))], Refused("vof.buoyancy")),
+            ]),
+            ("vof.gasSpace.pressure", vec![
+                (G4H, closes(json!({ "pressure": 101325 }), false), Moves("closed", "pressure")),
+                (G4H, closes(json!({}), false), Refused("vof.gasSpace.pressure")),
+                (G4H, closes(json!({ "pressure": 0 }), false), Refused("vof.gasSpace.pressure")),
+                (G4H, closes(json!({ "pressure": 101325 }), true), Refused("vof.gasSpace.pressure")),
+                (G1, vec![("/vof/gasSpace", json!({ "pressure": 101325 }))], Refused("vof.gasSpace")),
+            ]),
+            ("vof.gasSpace.vent.setPressure", vec![
+                (G4H, closes(json!({ "vent": { "setPressure": 110000 } }), true), Moves("closed", "vent")),
+                (G4H, closes(json!({ "vent": { "setPressure": 100000 } }), true), Refused("vof.gasSpace.vent.setPressure")),
+                (G4H, closes(json!({ "vent": { "setPressure": 9e6 } }), true), Refused("vof.gasSpace.vent.setPressure")),
+            ]),
+            ("vof.gasSpace.vent.mode", vec![
+                (G4H, closes(json!({ "vent": { "setPressure": 110000, "mode": "hold" } }), true), Moves("closed", "vent")),
+                (G4H, closes(json!({ "vent": { "setPressure": 110000, "mode": "cycle" } }), true), Refused("vof.gasSpace.vent.mode")),
             ]),
             ("vof.sigma", vec![
                 (G1, vec![("/vof/sigma", json!(0.5))], Moves("props", "sigma")),
@@ -2461,6 +2592,7 @@ mod tests {
                         let section = match k {
                             "vof.fluid" | "vof.pressure" => "20.20",
                             k if k.starts_with("vof.motion") => "20.14",
+                            k if k.starts_with("vof.") && ["beta", "buoyancy", "gasSpace"].iter().any(|w| k.contains(w)) => "20.21",
                             _ => SECTION,
                         };
                         let bad = !e.contains(k) || !e.contains(section);
@@ -2605,6 +2737,7 @@ mod tests {
                 || name.ends_with(".cht.jsonc")
                 || name.ends_with(".dc.jsonc")
                 || name == "damBreak.jsonc"
+                || name == "closedNitrogenTank.jsonc"
                 || name == "nitrogenTankAccurate.jsonc"
                 || name == "sloshingTank.jsonc"
             {

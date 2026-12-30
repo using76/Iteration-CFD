@@ -218,6 +218,9 @@ use crate::step_graph::{self, number, Slot};
 use crate::vof_fluid::read_properties;
 use crate::vof_interface_gravity::{self, InterfaceGravity};
 use crate::vof_interface_heat::{HeatMeasure, InterfaceHeat, Kinetics, Link};
+use crate::gas_law::GasSpace;
+use crate::vof_buoyancy::Buoyancy;
+use crate::vof_gas_space::{GasMeasure, GasState};
 use crate::vof_interface_layer::{Dissipation, Energy, LayerStep, Renewal, Strain, SurfaceLayer};
 use crate::vof_thinc::{ThincControls, ThincGeometry, ThincSurface, ALPHA_DIV_MENU};
 use crate::tank_motion::FrameState;
@@ -979,7 +982,10 @@ impl PhaseChangeModel {
                     }
                     unsupported(&format!("constant/{nm}: InterfaceHeatCoeffs/{key}"), &word, menu, default, None)
                 };
-                let layer = match first_word(&d, "InterfaceHeatCoeffs/layer").as_str() {
+                // The surface of a closed tank has a layer by its age (SPEC-LIT 20.21).
+                let closed = d.dict_exists("gasSpace") && !d.has("InterfaceHeatCoeffs/layer");
+                let word = if closed { "age".to_string() } else { first_word(&d, "InterfaceHeatCoeffs/layer") };
+                let layer = match word.as_str() {
                     "age" => SurfaceLayer::Age {
                         initial: number("InterfaceHeatCoeffs/initialAge", Some(false), Some(0.0))?,
                         strain: choice("strain", &Strain::MENU, "none (SPEC-LIT 20.17)")?
@@ -1200,6 +1206,10 @@ struct VofPhaseChange {
     heat: Option<InterfaceHeat>,
 }
 
+/// `vof.buoyancy` without a temperature of each phase.
+pub(crate) const BUOYANCY_NEEDS_HEAT: &str = "vof.buoyancy: what is warm rises, and the case has no temperature; it needs \
+     vof.phaseChange, model InterfaceHeat (SPEC-LIT 20.21)";
+
 impl VofPhaseChange {
     /// `thermal` is the energy equation's, which Lee's model requires
     /// ([`Vof::enable_phase_change`] checked it); the cavitation models
@@ -1210,6 +1220,7 @@ impl VofPhaseChange {
         model: PhaseChangeModel,
         props: &VofProperties,
         thermal: Option<&VofThermal>,
+        space: Option<&GasSpace>,
     ) -> Result<Self> {
         let k = KernelSet::new(gpu, crate::kernels::VOF_PHASE_CHANGE)?;
         let (r1, r2) = (props.rho1, props.rho2);
@@ -1243,7 +1254,7 @@ impl VofPhaseChange {
         let heat = match model {
             PhaseChangeModel::InterfaceHeat { t_sat, latent_heat, kinetics, layer } => {
                 let th = thermal.ok_or_else(|| Error::Config(interface_heat_energy_refusal()))?;
-                Some(InterfaceHeat::new(gpu, m, props, th, t_sat, latent_heat, kinetics, layer)?)
+                Some(InterfaceHeat::new(gpu, m, props, th, t_sat, latent_heat, kinetics, layer, space)?)
             }
             _ => None,
         };
@@ -1546,6 +1557,10 @@ pub struct Vof<'m> {
     /// SPEC-LIT 20.15: gravity at the interface's potential, loaded by `new`
     /// for `interface_gravity == Sharp` alone.
     sharp_gravity: Option<VofSharpGravity>,
+    /// SPEC-LIT 20.21, for a case with buoyancy alone.
+    buoyancy: Option<Buoyancy>,
+    /// The gas of a closed tank as the last step left it.
+    gas_now: Option<GasMeasure>,
 
     /// SPEC-LIT 20.14: the tank's frame, `None` for a tank at rest.
     motion: Option<FrameState>,
@@ -1678,7 +1693,9 @@ impl Gather {
     /// [`InterfaceHeat::close_step`]'s two, then [`InterfaceHeat::measure`]'s.
     pub(crate) const HEAT: usize = 8;
     const RANGES: usize = 28;
-    pub(crate) const LEN: usize = 34;
+    /// [`GasState`], in a closed tank.
+    pub(crate) const GAS: usize = 34;
+    pub(crate) const LEN: usize = Self::GAS + GasState::LEN;
 
     fn new(gpu: &Gpu, vk: &VofKernels) -> Result<Self> {
         Ok(Self {
@@ -2065,6 +2082,8 @@ impl<'m> Vof<'m> {
             step_graph: None,
             thinc: None,
             sharp_gravity,
+            buoyancy: None,
+            gas_now: None,
             motion: None,
             frame_force: None,
             tank_history: None,
@@ -2267,15 +2286,21 @@ impl<'m> Vof<'m> {
         }
         if self.energy.is_some() {
             self.update_energy_properties(gpu, None)?;
-            let Self { fvk, fldk, energy, phase_change, alpha, ctrl, eps_n, .. } = self;
+            let Self { fvk, fldk, energy, phase_change, alpha, ctrl, eps_n, buoyancy, .. } = self;
             let e = energy.as_mut().expect("checked above");
             field_ops::copy_field(gpu, fldk, &mut e.rho_cp0, &e.rho_cp.f, m.n_cells)?;
             if let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) {
                 h.begin_step(gpu, fvk, fldk, m, &e.t, alpha, ctrl.grad_alpha, *eps_n)?;
+                if let Some(b) = buoyancy.as_mut() {
+                    b.find_levels(gpu, m, &alpha.f, &h.th)?;
+                }
                 // SPEC-LIT 20.17: the layer of `initialAge`.
                 if h.seed_layer(gpu, m, &mut e.t, &alpha.f)? {
                     field_ops::correct_boundary_conditions(gpu, fldk, &mut e.t, m)?;
                     field_ops::store_old_time(gpu, fldk, &mut e.t)?;
+                }
+                if let Some(g) = h.gas.as_mut() {
+                    g.start(gpu, m, &alpha.f, &h.th[1])?;
                 }
             }
             self.copy_temperature_to_marangoni(gpu)?;
@@ -3538,7 +3563,8 @@ impl<'m> Vof<'m> {
                 m,
             )?;
             self.add_sharp_gravity(gpu)?;
-            return self.add_frame_force(gpu);
+            self.add_frame_force(gpu)?;
+            return self.add_buoyancy(gpu);
         }
 
         if nif > 0 {
@@ -3585,7 +3611,27 @@ impl<'m> Vof<'m> {
         }
 
         self.add_sharp_gravity(gpu)?;
-        self.add_frame_force(gpu)
+        self.add_frame_force(gpu)?;
+        self.add_buoyancy(gpu)
+    }
+
+    /// The frame a step is solved in: the motion's, or one at rest.
+    fn frame(&self) -> FrameState {
+        let g = self.props.g;
+        let g = DVec3::new(f64::from(g.x), f64::from(g.y), f64::from(g.z));
+        self.motion.unwrap_or(FrameState { g_eff: g, omega: DVec3::ZERO, omega_dot: DVec3::ZERO, centre: DVec3::ZERO })
+    }
+
+    /// SPEC-LIT 20.21: what warm fluid weighs less, added to `phib`. No-op
+    /// without buoyancy.
+    fn add_buoyancy(&mut self, gpu: &Gpu) -> Result<()> {
+        let f = self.frame();
+        let Self { m, vk, phib, alpha, u, phase_change, buoyancy, .. } = self;
+        let heat = phase_change.as_ref().and_then(|pc| pc.heat.as_ref());
+        let (Some(b), Some(h)) = (buoyancy.as_mut(), heat) else { return Ok(()) };
+        b.update(gpu, m, &alpha.f, &h.th, u, &f)?;
+        launch_accumulate(gpu, &vk.accumulate, &mut phib.f, &b.flux.f, 1.0, m.n_internal_faces)?;
+        launch_accumulate(gpu, &vk.accumulate, &mut phib.bf, &b.flux.bf, 1.0, m.n_boundary_faces)
     }
 
     /// SPEC-LIT 20.15: gravity's face force at the interface's potential,
@@ -3798,6 +3844,9 @@ impl<'m> Vof<'m> {
                     if let Some(d) = &self.frame_force {
                         launch_accumulate(gpu, &self.vk.accumulate, &mut self.force_flux.f, &d.flux.f, 1.0, nif)?;
                     }
+                }
+                if let Some(b) = &self.buoyancy {
+                    launch_accumulate(gpu, &self.vk.accumulate, &mut self.force_flux.f, &b.flux.f, 1.0, nif)?;
                 }
             }
         } else if nif > 0 {
@@ -4107,6 +4156,11 @@ impl<'m> Vof<'m> {
             fv::fvm_su(gpu, fvk, a, m, &d.scratch, 1.0)?;
         }
 
+        // SPEC-LIT 20.21: the gas that gives way in a closed tank.
+        if let Some(g) = self.phase_change.as_ref().and_then(|pc| pc.heat.as_ref()?.gas.as_ref()) {
+            g.still(gpu, m, &mut self.a.diag, &self.alpha.f0)?;
+        }
+
         if relax < 1.0 {
             let alpha = relax;
             let Self { lduk, a, uc, .. } = self;
@@ -4359,11 +4413,16 @@ impl<'m> Vof<'m> {
         }
 
         // SPEC-LIT 20.8 (D4): the dilatation, div u = mdot (1/rho1 - 1/rho2).
-        // A pinned p_rgh was refused, so the block below never sees it.
+        // A pinned p_rgh was refused, so the block below never sees it - but of
+        // a closed tank (SPEC-LIT 20.21), whose gas gives way by as much, so
+        // that the source adds up to rounding.
         {
-            let Self { a_p, fvk, phase_change, .. } = self;
+            let Self { a_p, fvk, phase_change, alpha, .. } = self;
             if let Some(pc) = phase_change.as_ref() {
-                fv::fvm_su(gpu, fvk, a_p, m, &pc.mdot, pc.k_dil)?;
+                match pc.heat.as_ref().and_then(|h| h.gas.as_ref()) {
+                    Some(g) => g.dilate(gpu, m, &mut a_p.source, &alpha.f, &pc.mdot)?,
+                    None => fv::fvm_su(gpu, fvk, a_p, m, &pc.mdot, pc.k_dil)?,
+                }
             }
         }
 
@@ -4645,19 +4704,19 @@ impl<'m> Vof<'m> {
             return Ok(0.0);
         }
         let v = self.gather.read(gpu)?;
-        Ok(self.close_the_end(&v, dt))
+        self.close_the_end(&v, dt)
     }
 
     /// The block of a step on the host: the ledger, the next step's rate and
     /// the history's row; the continuity error.
-    fn close_the_end(&mut self, v: &[f64; Gather::LEN], dt: Scalar) -> Scalar {
-        self.close_ledger(v, dt);
+    fn close_the_end(&mut self, v: &[f64; Gather::LEN], dt: Scalar) -> Result<Scalar> {
+        self.close_ledger(v, dt)?;
         self.next_rate = self.phase_change.is_none().then_some(v[Gather::RATE] as Scalar);
         if self.each_step {
             let tank = self.tank_of(v);
             self.ended = Some(Ended { tank, heat: self.heat_of(v, tank.liquid_volume) });
         }
-        if self.ctrl.report_continuity { v[Gather::CONTINUITY] as Scalar } else { 0.0 }
+        Ok(if self.ctrl.report_continuity { v[Gather::CONTINUITY] as Scalar } else { 0.0 })
     }
 
     /// Once a run, that cartesianMG stopped a solve of `p_rgh` short.
@@ -5021,8 +5080,93 @@ impl<'m> Vof<'m> {
         if let PhaseChangeModel::InterfaceHeat { layer, .. } = &mut model {
             *layer = layer.settled(&self.props, false)?.0;
         }
-        self.phase_change = Some(VofPhaseChange::new(gpu, self.m, model, &self.props, thermal)?);
+        self.phase_change = Some(VofPhaseChange::new(gpu, self.m, model, &self.props, thermal, None)?);
         Ok(())
+    }
+
+    /// SPEC-LIT 20.21: the tank is closed, and its gas has a pressure of its own.
+    /// Call after [`Self::enable_phase_change`] and before `initialise`.
+    pub fn enable_gas_space(&mut self, gpu: &Gpu, space: &GasSpace) -> Result<()> {
+        let refuse = |why: String| Err(Error::Config(format!("Vof::enable_gas_space: {why} (SPEC-LIT 20.21)")));
+        let Some(PhaseChangeModel::InterfaceHeat { kinetics, layer, .. }) = self.phase_change() else {
+            return refuse(
+                "vof.gasSpace: the pressure of a closed tank follows from its heat; it needs vof.phaseChange, model InterfaceHeat".into(),
+            );
+        };
+        if *layer == SurfaceLayer::Resolved {
+            return refuse("vof.phaseChange.layer: \"none\" beside vof.gasSpace, whose surface needs \"age\"".into());
+        }
+        if *kinetics != Kinetics::Equilibrium {
+            return refuse(format!(
+                "vof.phaseChange.kinetics: \"{}\" beside vof.gasSpace, which holds the surface at the saturation of its pressure (\"none\")",
+                kinetics.name()
+            ));
+        }
+        if self.ctrl.n_outer_correctors > 1 {
+            return refuse(format!("nOuterCorrectors {}: a closed tank takes one; its gas is booked once a step", self.ctrl.n_outer_correctors));
+        }
+        let model = self.phase_change().expect("checked above").clone();
+        let thermal = self.energy.as_ref().map(|e| &e.th);
+        self.phase_change = Some(VofPhaseChange::new(gpu, self.m, model, &self.props, thermal, Some(space))?);
+        Ok(())
+    }
+
+    /// SPEC-LIT 20.21: warm fluid weighs less, the liquid by `beta`, 1/K, the
+    /// gas by one over its temperature. After [`Self::enable_phase_change`]
+    /// with InterfaceHeat and before `initialise`.
+    pub fn enable_buoyancy(&mut self, gpu: &Gpu, beta: f64) -> Result<()> {
+        let Some(PhaseChangeModel::InterfaceHeat { t_sat, .. }) = self.phase_change() else {
+            return Err(Error::Config(BUOYANCY_NEEDS_HEAT.into()));
+        };
+        self.buoyancy = Some(Buoyancy::new(gpu, self.m, beta, &self.props, *t_sat)?);
+        Ok(())
+    }
+
+    /// The `T - T_sat` of the liquid and of the gas at which they weigh what
+    /// their densities say, for a checkpoint, and back (SPEC-LIT 20.21).
+    pub fn buoyancy_levels(&self) -> Option<[f64; 2]> {
+        self.buoyancy.as_ref().map(Buoyancy::levels)
+    }
+
+    pub fn set_buoyancy_levels(&mut self, level: [f64; 2]) {
+        if let Some(b) = self.buoyancy.as_mut() {
+            b.set_levels(level);
+        }
+    }
+
+    fn gas_state_buffer(&self) -> Option<&DevBuf<f64>> {
+        Some(&self.phase_change.as_ref()?.heat.as_ref()?.gas.as_ref()?.state)
+    }
+
+    /// The gas of a closed tank, with the age of its side of the surface's
+    /// layer, for a checkpoint (SPEC-LIT 20.21).
+    pub fn gas_state(&self, gpu: &Gpu) -> Result<Option<(GasState, &DevBuf<Scalar>)>> {
+        let Some(state) = self.gas_state_buffer() else { return Ok(None) };
+        let v = gpu.download(state)?;
+        let age = self.phase_change.as_ref().and_then(|pc| pc.heat.as_ref()?.layer.as_ref()?.gas.as_ref());
+        Ok(Some((GasState::of(&std::array::from_fn(|i| v[i])), &age.expect("a closed tank has a layer").age)))
+    }
+
+    /// [`Self::gas_state`], put back, after [`Self::restore_heat_state`].
+    pub fn restore_gas_state(&mut self, gpu: &Gpu, s: &GasState, age: &[Scalar]) -> Result<()> {
+        self.moved();
+        self.gas_now = None;
+        let Some(h) = self.phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) else { return Ok(()) };
+        if let Some(a) = h.layer.as_mut().and_then(|l| l.gas.as_mut()) {
+            gpu.write(&mut a.age, age)?;
+        }
+        h.gas.as_mut().map_or(Ok(()), |g| g.set_state(gpu, s))
+    }
+
+    /// The gas of a closed tank as the last step left it, without a reading of
+    /// its own; before a step, read once.
+    pub fn gas_space(&mut self, gpu: &Gpu) -> Result<Option<GasMeasure>> {
+        if self.gas_now.is_none() {
+            let Some((s, _)) = self.gas_state(gpu)? else { return Ok(None) };
+            let g = self.phase_change.as_ref().and_then(|pc| pc.heat.as_ref()?.gas.as_ref()).expect("it has a state");
+            self.gas_now = Some(g.measure(&s));
+        }
+        Ok(self.gas_now)
     }
 
     /// Whether a phase-change model of SPEC-LIT 20.8 or 20.9 is on.
@@ -5207,14 +5351,15 @@ impl<'m> Vof<'m> {
     /// a no-op without `renewal breaking`.
     fn weigh_liquid(&mut self, gpu: &Gpu, dt: Scalar) -> Result<()> {
         let v = |a: Vec3| DVec3::new(f64::from(a.x), f64::from(a.y), f64::from(a.z));
-        let Self { m, props, motion, alpha, alpha_phi_sum, phi, u, phase_change, .. } = self;
+        let frame = self.frame();
+        let Self { m, props, alpha, alpha_phi_sum, phi, u, phase_change, buoyancy, .. } = self;
         let Some(h) = phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) else { return Ok(()) };
         let g = v(props.g);
         h.find_rest(gpu, m, &alpha.f0, g)?;
         h.place_liquid(gpu, m, &alpha.f)?;
         let Some(l) = h.layer.as_mut() else { return Ok(()) };
-        let still = FrameState { g_eff: g, omega: DVec3::ZERO, omega_dot: DVec3::ZERO, centre: DVec3::ZERO };
-        l.weigh(gpu, m, alpha, [alpha_phi_sum, phi], u, motion.as_ref().unwrap_or(&still), dt)
+        let warm = buoyancy.as_ref().map(|b| (b, [&h.th0, &h.th]));
+        l.weigh(gpu, m, alpha, [alpha_phi_sum, phi], u, &frame, dt, warm)
     }
 
     /// The end of a step for SPEC-LIT 20.16's ledger; a no-op for any other
@@ -5222,7 +5367,7 @@ impl<'m> Vof<'m> {
     fn close_interface_heat(&mut self, gpu: &Gpu, dt: Scalar) -> Result<()> {
         if self.launch_ledger(gpu)? {
             let v = self.gather.read(gpu)?;
-            self.close_ledger(&v, dt);
+            self.close_ledger(&v, dt)?;
         }
         Ok(())
     }
@@ -5236,19 +5381,35 @@ impl<'m> Vof<'m> {
         let n = m.n_cells;
         launch_weigh(gpu, vk, div_phi, &pc.mdot, m)?;
         h.sum_step(gpu, solk, ws, div_phi, n, gather)?;
+        if let Some(g) = &h.gas {
+            gather.copy(gpu, &g.state, Gather::GAS)?;
+        }
         Ok(true)
     }
 
-    fn close_ledger(&mut self, v: &[f64; Gather::LEN], dt: Scalar) {
-        if let Some(h) = self.phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) {
-            h.close_step(v, dt);
-        }
+    /// Fails where the gas of a closed tank has left its tables (SPEC-LIT 20.21).
+    fn close_ledger(&mut self, v: &[f64; Gather::LEN], dt: Scalar) -> Result<()> {
+        let Some(h) = self.phase_change.as_mut().and_then(|pc| pc.heat.as_mut()) else { return Ok(()) };
+        h.close_step(v, dt);
+        let Some(g) = &h.gas else { return Ok(()) };
+        let s = GasState::of(&std::array::from_fn(|i| v[Gather::GAS + i]));
+        self.gas_now = Some(g.measure(&s));
+        g.check(&s)
     }
 
     /// D4: incompressible phases that change volume need a fixed `p_rgh`
     /// level for the dilatation to leave through; a sealed (pinned) domain is
     /// refused with phase change on.
     fn refuse_sealed_phase_change(&self) -> Result<()> {
+        if self.gas_state_buffer().is_some() {
+            if !self.pinned {
+                return Err(Error::Config(
+                    "vof.gasSpace: the tank is closed, and patches opens a side of it; make every side a wall (SPEC-LIT 20.21)"
+                        .into(),
+                ));
+            }
+            return Ok(());
+        }
         if self.phase_change.is_some() && self.pinned {
             return Err(Error::Config(
                 "Vof: phase change (SPEC-LIT 20.8) changes the volume of the two incompressible phases, so p_rgh \
@@ -5560,16 +5721,29 @@ impl<'m> Vof<'m> {
         launch_mixture(gpu, &vk.mixture, liquid, gas, &alpha.f, rc[0], 0.0, 0.0, rc[1], n)?;
         let [liquid, gas] = &mut h.rc0;
         launch_mixture(gpu, &vk.mixture, liquid, gas, &alpha.f0, rc[0], 0.0, 0.0, rc[1], n)?;
-        h.shift_boundary(gpu, m, &e.t)?;
+        h.shift_boundary(gpu, m, &e.t, 0)?;
         std::mem::swap(&mut h.th_ref, &mut e.t.ref_value);
+        // SPEC-LIT 20.21: what the fluxes of the step's start left in each cell.
+        if let Some(g) = h.gas.as_mut() {
+            launch_face_flux_sum(gpu, &vk.face_flux_sum, &mut g.fresh, &phi.f, &phi.bf, m, false)?;
+            g.find_fresh(gpu, m, &alpha.f0, mdot)?;
+        }
 
         let mut worst: Option<SolverPerformance> = None;
         for k in 0..2 {
+            if k == 1 && h.gas.is_some() {
+                std::mem::swap(&mut h.th_ref, &mut e.t.ref_value);
+                h.shift_boundary(gpu, m, &e.t, 1)?;
+                std::mem::swap(&mut h.th_ref, &mut e.t.ref_value);
+            }
             // rho_k cp_k times alpha_phi, or phi - alpha_phi.
             let of = |phase: usize| if phase == k { rc[k] } else { 0.0 };
             launch_rho_phi(gpu, &vk.rho_phi, &mut h.flux.f, &phi.f, &alpha_phi_sum.f, of(0), of(1), nif)?;
             launch_rho_phi(gpu, &vk.rho_phi, &mut h.flux.bf, &phi.bf, &alpha_phi_sum.bf, of(0), of(1), nbf)?;
             h.phase_faces(gpu, m, k, alpha, mdot, nut, dt, rc[k])?;
+            if let Some(g) = h.gas.as_mut() {
+                g.wall_flux(gpu, m, &mut e.t, &h.th_ref, &h.k_mag_sf.bf, k)?;
+            }
 
             std::mem::swap(&mut h.th[k], &mut e.t.f);
             field_ops::correct_boundary_conditions(gpu, fldk, &mut e.t, m)?;
@@ -5585,6 +5759,9 @@ impl<'m> Vof<'m> {
             }
             fv::fvm_laplacian(gpu, fvk, &mut e.a, m, &h.tie.f, &h.tie.bf, &e.t, -1.0)?;
             ldu_ops::add_boundary_contributions(gpu, lduk, &mut e.a, m)?;
+            if let Some(g) = &h.gas {
+                g.rows(gpu, m, &mut e.a, &alpha.f0, mdot, rc[k], k)?;
+            }
             h.rows(gpu, m, k, &alpha.f, mdot, &mut e.a, rc[k] / dt)?;
             let p = solver::solve(gpu, solk, &mut e.t.f, &e.a, m, &mut e.ws, &th.t_solver)?;
             std::mem::swap(&mut h.th[k], &mut e.t.f);
@@ -5593,6 +5770,9 @@ impl<'m> Vof<'m> {
 
         std::mem::swap(&mut h.th_ref, &mut e.t.ref_value);
         h.find(gpu, m, &alpha.f, dt)?;
+        if let Some(g) = h.gas.as_mut() {
+            g.step(gpu, m, alpha, mdot, &h.th[1], &h.rc[1], dt)?;
+        }
         h.write(gpu, m, &mut e.t)?;
         field_ops::correct_boundary_conditions(gpu, fldk, &mut e.t, m)?;
         Ok(worst.expect("two solves"))
@@ -5673,15 +5853,19 @@ impl<'m> Vof<'m> {
         // the dilatation V mdot (1/rho1 - 1/rho2), which is not an error.
         if let Some(pc) = &self.phase_change {
             let nl = n as Label;
-            unsafe {
-                gpu.stream()
-                    .launch_builder(&pc.continuity)
-                    .arg(&mut self.div_phi)
-                    .arg(&pc.mdot)
-                    .arg(&m.v)
-                    .arg(&pc.k_cont)
-                    .arg(&nl)
-                    .launch(cfg_for(n))?;
+            if let Some(g) = pc.heat.as_ref().and_then(|h| h.gas.as_ref()) {
+                g.continuity(gpu, m, &mut self.div_phi, &self.alpha.f, &pc.mdot)?;
+            } else {
+                unsafe {
+                    gpu.stream()
+                        .launch_builder(&pc.continuity)
+                        .arg(&mut self.div_phi)
+                        .arg(&pc.mdot)
+                        .arg(&m.v)
+                        .arg(&pc.k_cont)
+                        .arg(&nl)
+                        .launch(cfg_for(n))?;
+                }
             }
         }
         let Self { solk, ws, div_phi, .. } = self;

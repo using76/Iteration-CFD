@@ -1802,6 +1802,7 @@ that no reader asks for are listed as owed rather than hidden.
 | `solvers/p_rgh` GAMG keys in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-07) | `solver GAMG`, `preconditioner GAMG` (of PCG or PBiCGStab), and every §141.7 key (`smoother`, `nPreSweeps`, `nPostSweeps`, `nCellsInCoarsestLevel`, `maxLevels`, `precision`, `mergeLevels`, `agglomerator`, read and refused by the shared reader exactly as §141.7 states), served by a `GamgBackend` of its own; `cacheAgglomeration` with `GamgBackend`'s meaning (§141.8: on, the aggregation kept and each new matrix re-gathered onto it; off, built at every solve) | `solver` and `smoother` by `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `solvers/p_rgh/solver GAMG` and `solvers/p_rgh/smoother` knobs); `cacheAgglomeration` by `vof::tests::the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves` (15 builds against 1); the others have no pair test here, because they are mapped by the shared reader, whose pairs are `tests/gamg_case.rs`'s (§141.7) | as §141.7; `solvers/U/solver`, `solvers/U/preconditioner`, `solvers/T/solver` and `solvers/T/preconditioner` naming GAMG (`unsupported_note`, naming p_rgh and SPEC-LIT 20.10), which before T20-VOF-07 failed at the first solve with `solve_gamg`'s internal-API message; a `u_solver` or `t_solver` naming GAMG in the library (`Error::Config` from `VofControls::validate` / `VofThermal::validate`) | `U`/`T`: PBiCGStab with the diagonal preconditioner for `solver GAMG`, the diagonal preconditioner for `preconditioner GAMG`, the entry's tolerances kept (`-permissive`) | `vof::tests::{the_p_rgh_entry_reaches_gamg_and_u_and_t_entries_naming_gamg_are_refused_by_name, the_p_rgh_hierarchy_is_built_once_and_regathered_while_the_matrix_moves}`; `vof_tests::{a_gamg_entry_on_u_is_a_named_error, a_two_phase_energy_run_refuses_what_it_cannot_honour}`; `tests/vof_gamg.rs` (the §20.10 gates) |
 | `PIMPLE/nOuterCorrectors` and `ddtSchemes/default backward` in `ofgpu-vof` (`src/vof.rs`, `src/bin/vof.rs`, T20-VOF-08) | `nOuterCorrectors` 1 to 1024, the passes of §20.11's outer loop; `backward` (a `bounded` prefix read as the scheme): BDF2 on `U` and `T` with the BDF2 mass flux, `alpha` explicit, step 1 Euler | — | `nOuterCorrectors` 0 or above 1024 (`VofControls::validate`); `CoEuler`, `CrankNicolson <θ>`, `steadyState`, `localEuler` and any unparseable name (`unsupported`, menu `Euler`, `backward`); with `backward`: `-restartWrite`/`-restartFrom` and a `phaseChangeModel` (§20.8, §20.9), in the driver and in `Vof::enable_phase_change`; a step ratio above `1 + sqrt(2)` (`Vof::step`) | the scheme refusal: `Euler`; the count and the `backward` refusals are not downgradable | `vof_tests::every_wired_setting_changes_what_the_run_writes` (the `PIMPLE/nOuterCorrectors` and `ddtSchemes/default` knobs); `vof_tests::{a_ddt_scheme_other_than_euler_is_a_named_error, a_zero_outer_corrector_count_is_a_named_error, a_backward_run_refuses_a_checkpoint_by_name, a_backward_run_refuses_phase_change_by_name, a_backward_outer_loop_dam_break_runs_and_reports_its_passes}`; `vof::tests::{a_ddt_scheme_other_than_euler_or_backward_is_refused_by_name_even_when_unparseable, phase_change_refuses_backward}`; `tests/vof_pimple.rs` (the §20.11 gates) |
 | `fluid`, `pressure` in `transportProperties` or `physicalProperties` of `ofgpu-vof` (`src/vof_fluid.rs`, `src/saturation.rs`, SLO-04B, §20.20); JSONC `vof.fluid`, `vof.pressure` | six liquids by name at an absolute pressure, Pa, from the triple point to 0.9 of the critical temperature: `rho`, `mu`, `cp`, `kappa` of both phases, `sigma`, `TSat`, `latentHeat` and `molarMass`, each where the case states none; the start of the run prints every value with where it came from | `vof_tests::a_named_fluid_writes_what_its_numbers_typed_in_write_and_each_word_moves_the_answer` (the name, the pressure, and a number of the case's own) | an unknown name, a pressure that is no number or outside the range, either word without the other (`Error::Config`, not downgradable). Before SLO-04B both entries **were silent** in a directory (read by nothing) and the JSONC keys unknown | — | `vof_fluid::tests` (both routes); `io::case_vof::tests::every_vof_json_key_is_honoured_or_refused_by_name` |
+| `gasSpace` (`pressure`, `vent/setPressure`, `vent/mode`), `buoyancy`, `<phase1>/beta` in `transportProperties` or `physicalProperties` of `ofgpu-vof` (`src/vof_gas_space.rs`, `src/vof_buoyancy.rs`, SLO-05, §20.21); JSONC `vof.gasSpace`, `vof.buoyancy`, `vof.phases[0].beta` | a closed tank whose pressure follows from the gas's mass and heat, a vent that holds a pressure, and the weight of warm fluid, with `phaseChange` model `InterfaceHeat` | `tests/vof_gas_space.rs` | §20.21's list, each by its key (`Error::Config`, not downgradable). Before SLO-05 the entries **were silent** in a directory and the JSONC keys unknown | — | `tests/vof_gas_space.rs` (both routes) |
 | the JSONC route of `ofgpu-vof` (`src/io/case_vof.rs`, `src/bin/vof.rs`, T20-VOF-09) | every key of §20.12's table marked honoured | the pairs of §20.12's table | every other key of the format, by its JSONC path (§20.12) | as §20.12 marks them, (P) | `io::case_vof::tests::every_vof_json_key_is_honoured_or_refused_by_name` (a pair or a refusal per key); `vof_tests::the_jsonc_<group>_case_writes_what_its_dictionary_twin_writes` (nine groups, byte for byte) |
 | polyMesh `boundary` `type` (`src/mesh.rs`, `PatchKind::from_type`) | `wall`, `empty`, `symmetry`, `cyclic`, `processor`, `patch` | `mappedWall` → wall; `symmetryPlane` → symmetry; `wedge` is its own kind (§119.1); `cyclicAMI`, `cyclicSlip` → cyclic; `processorCyclic` → processor; unknown → generic | none — a mesh's patch type is a fact about the mesh, not a setting; a `cyclicAMI` pair is imprinted into a conformal one by `io::polymesh` first (§120.13) | — | no test of its own: `from_type` is total, and `io::polymesh` refuses a `cyclic` without a `neighbourPatch` |
 | JSONC `motion` block (`src/io/case_json.rs`, `JsonMotion::lower`; §105.12) | `patches[]` rules `fixed`, `slide`, `move` with a `linear` or `sine` law, and `walls`, in `ofgpu-lowmach` on a transient laminar run | none | an unknown key; a law on `fixed`/`slide`; a `move` without one; a sine period that is not positive; a law that moves nothing; in `ofgpu-lowmach` a steady run, `-restartFrom`, `-restartWrite`, `-heaterPower`, `-sealed`, a turbulence model, `sources`, the `output` block, `-output` other than `foam`, a cyclic pair, a wall whose `U` is not a fixed value, a wall whose `U` value is not its law's velocity at `t = 0`, a moving fixed-velocity patch not in `walls`; the whole block in `ofgpu-k-epsilon`, `ofgpu-sample`, `ofgpu-decompose` | NOT downgradable | `io::case_json::tests::{a_motion_block_lowers_to_its_rule_table, a_motion_law_that_moves_nothing_or_has_no_period_is_refused_by_name, the_motion_reader_refuses_a_law_on_a_fixed_patch_and_a_move_without_one}`; `ofgpu-lowmach`'s `the_motion_block_is_refused_by_name_where_it_cannot_be_honoured` and `the_motion_block_changes_what_the_run_writes_and_the_stroke_follows_its_law` |
@@ -3773,6 +3774,11 @@ differ.
 | `vof.phases[].nu` | kinematic viscosity, `mu = rho nu` | `<phase>/nu` | honoured; neither `mu` nor `nu` refused |
 | `vof.phases[].cp` | specific heat | `<phase>/cp` | honoured with `initial.T` (then required); without it refused (P) |
 | `vof.phases[].kappa` | conductivity | `<phase>/kappa` | as `cp` |
+| `vof.phases[].beta` | the liquid's thermal expansion, 1/K, with `vof.buoyancy` | `<phase1>/beta` | honoured (§20.21); without `buoyancy`, below 0 or on phase 2 refused |
+| `vof.buoyancy` | warm fluid weighs less (§20.21) | `buoyancy` | honoured with `InterfaceHeat`; without it refused |
+| `vof.gasSpace.pressure` | the closed tank's pressure at the start, Pa (§20.21) | `gasSpace/pressure` | honoured; missing without `vof.fluid`, beside it, or `<= 0` refused |
+| `vof.gasSpace.vent.setPressure` | the pressure the vent holds, Pa | `gasSpace/vent/setPressure` | honoured; below the start or above the tables refused |
+| `vof.gasSpace.vent.mode` | `hold` | `gasSpace/vent/mode` | honoured; anything else refused |
 | `vof.sigma` | surface tension | `sigma` | honoured; negative refused |
 | `vof.alpha.cAlpha` | §20.1's compression | `PIMPLE/cAlpha` | honoured; beside THINC refused (P), §20.13 |
 | `vof.alpha.nAlphaSubCycles` | a prescribed sub-cycle count | `PIMPLE/nAlphaSubCycles` | honoured; outside 1 to `maxAlphaSubCycles` refused |
@@ -4392,7 +4398,7 @@ B105), met in f32 at everyday tolerances, and no part of the frame.
 
 - Impact pressures: a slam's peak depends on the step, the mesh and the gas,
   and none was measured. The gas is incompressible, so an air pocket has no
-  cushion and a sealed tank no ullage pressure.
+  cushion; a sealed tank has an ullage pressure with `gasSpace` alone (§20.21), one number.
 - A mesh that moves or deforms, a tank whose motion answers the liquid's load,
   and forces and moments on the tank, which are not written.
 - The wall value of `p_rgh`. The momentum balance on a wall is `d p_rgh/dn =
@@ -4923,7 +4929,7 @@ an ideal gas and leaves out what `T_v` differs from `T_sat`.
 with the dictionary `InterfaceHeatCoeffs` (`TSat`, `latentHeat`, `kinetics`,
 `sigma`, `molarMass` in kg/mol, `pRef` in Pa), or JSONC's `vof.phaseChange` with
 the same names; both build one struct. The model needs `<start>/T` and refuses
-what Lee's refuses: a sealed domain, `backward`, `rho1 <
+what Lee's refuses: a sealed domain (but with `gasSpace`, §20.21), `backward`, `rho1 <
 rho2`, a `pSat`. It also refuses a missing or non-positive value, `sigma` above
 1, a `molarMass` above 1 kg/mol (it would be g/mol), an entry the chosen
 `kinetics` does not read, an unknown `kinetics`, and a `div(rhoPhi,T)` other than
@@ -5257,8 +5263,8 @@ is weighed less the gas it displaces, `s`; the rest is a gas that fills every ce
 left out: it is a pressure's, and does none but on what leaves at the top. That of `h` is counted, for the
 turning is no pressure. The gas that leaves takes its motion along, and what comes
 back through an opening has little: `phi - F`, the gas's flux through the boundary's faces, carries that off, and it is not
-lost either. (`ofgpu-ultrafast` counts it the same way since its numerics 13.) With `q = 0` the sums are the ones they were. This solver has no
-force on warm fluid (§20.5), so none is weighed.
+lost either. (`ofgpu-ultrafast` counts it the same way since its numerics 13.) With `q = 0` the sums are the ones they were. The
+force on warm fluid is weighed where there is one (§20.21).
 
 `F` is §20.3's limited flux summed over the sub-cycles; in the kernel each cell counts
 the way from its centre to its faces by its own `f`, and the liquid's way ends at a
@@ -5822,7 +5828,7 @@ its fluid is read by both programs.
 What is no property of the fluid stays the case's: Lee's `rEvap` and `rCond`, the
 accommodation coefficient, and Schrage's `pRef`, which is required as before. The
 cavitation models get nothing for their `pSat`, whose level is that of `p`. The
-liquid's thermal expansion is not given: this solver has no use for it.
+liquid's thermal expansion is given to a case with `buoyancy` alone (§20.21).
 
 **How.** `vof_fluid::write_numbers` and `vof_fluid::read_properties` write the
 numbers into the case as it is read, before any of §20.12's readers sees it. The
@@ -5869,6 +5875,180 @@ fast solver's, 4.4 % at most.
 **Not claimed.** The bars the table itself missed (THEORY 13.4): `mu` of hydrogen and
 methane, `sigma` of normal hydrogen and carbon dioxide. This solver applies `sigma`,
 which the fast one does not.
+
+### 20.21 A closed tank: the gas has a pressure of its own (SLO-05)
+
+*Sources:* `ultrafast-mode/THEORY.md` 14 and 15, this repository's own, which has the
+derivations, the papers and the gates of the fast solver; `src/gas_law.rs` is the tables'
+part of `ultrafast-mode/src/gas.rs`, byte for byte, and a test holds the two together. The
+buoyancy is Boussinesq's (1903). No GPL-licensed source was consulted.
+
+`vof.gasSpace` says that nothing leaves the tank: every side is a wall, and what evaporates
+raises the pressure, with it saturation, and so slows the evaporation. It needs `phaseChange`
+model `InterfaceHeat` (§20.16) with `layer age` (§20.17), which it makes the default.
+`vof.buoyancy` lets warm fluid rise, with a gas space or without. A run with neither loads none
+of this: its kernels are the ones it had, to the bit.
+
+**The gas** has one density `rho = m/V_g` and one pressure `p` in all of the room `V_g` that the
+liquid leaves,
+
+```
+p = A(rho) + S(rho) T,   u = c_v T + E(rho),   dE/drho = A/rho^2,   u(T_sat(p), rho_sat) as the fluid's    (20.21a)
+T_sat, L and h_v at p                                                                                     (20.21b)
+```
+
+by the tables of THEORY 14.1: 257 nodes over `rho`, 65 over `ln p`, made on the host at the
+start, read on the device by cubics. Without `vof.fluid` the case states the pressure in
+`vof.gasSpace.pressure`; the gas then keeps the `p/(rho T)` of the vapour stated, and
+saturation follows Clausius and Clapeyron with one latent heat. All of it is f64 in both builds.
+
+**Temperatures.** §20.16 counts each phase's from `T_sat`. That number now moves. It stays the one
+of the start, `T_0`, and the surface has its own, `s = T_sat(p) - T_0`, wherever §20.16 and §20.17 had 0:
+
+```
+Q_f = a_P (th_P - ref - s) + ...,    dT = th - s                                                           (20.21c)
+T = T_0 + th_l,      T = T_0 + th_g + off                                                                  (20.21d)
+```
+
+Compression warms all the gas by one amount, which is no flux between cells; it goes into the one
+number `off`, not into the cells, where `single` would lose it. The surface as the gas counts it is
+`s_g = s - off`. The gas's diffusivity is `kappa/(rho c_p)` with the `rho` of now, so its heat
+rows carry `rho_2/rho` (the density of the flow over that of the gas) and `Q` of the gas `rho/rho_2`.
+
+**The volume.** `m'''`, the rate of §20.8, below 0 where liquid evaporates, makes `m'''(1/rho_1 - 1/rho)` of
+volume. The gas gives way by it at one rate `K` in every cell more than half gas, by its gas:
+
+```
+div u = m'''(1/rho_1 - 1/rho) - K r,    r = (1 - alpha) if alpha < 1/2, else 0
+K = -sum m''' V (1/rho - 1/rho_1) / sum r V                                                                (20.21g)
+```
+
+both sums over the same `alpha` and `m'''` the pressure equation is then assembled with. So its right
+side adds up to rounding by construction, and the matrix is the singular one of any closed box: no term
+of the gas's compressibility is in it, and §141.13's threshold for a missing excess is not met with a
+small one. (A gas whose pressure were solved in the matrix would have `V/(rho c^2 dt^2)` on the
+diagonal, 1e-8 of it here.) The pinned mean (§5.5) only takes rounding out.
+
+**The fraction stays bounded and keeps its mass.** §20.2's flux and limiter are as they were, and nothing is
+added for `div u`: `alpha` is stepped in flux form with `m'''/rho_1` as its one source. So the liquid's
+volume changes by what evaporated and by nothing else. Where gas gives way the flux into a cell is
+`K (1 - alpha) V`, and an upwind value stays below 1 by `(alpha + dt K (1 - alpha))`; where vapour is made the
+flux goes out, as with §20.8's. `K dt` is 1e-6 to 1e-3.
+
+**Momentum** is conservative with `rho_1 F + rho_2 (phi - F)` for its mass flux, so what gives way must be
+taken with the velocity it has: `rho_2 K_0 r V` on the diagonal, `K_0` that of the flux the step starts with.
+
+**The heat of the gas's cells**, in flux form with `phi^n`: a cell was given `g = sum phi - (m''' of its liquid's volume)`
+more gas than its fraction has room for, and `K r V` of it gave way. What comes is at the surface's `s_g`:
+
+```
+diag   += rho_2 cp_2 K r V,      source += rho_2 cp_2 g s_g
+source += cp_1 m''' V s          for the liquid, which leaves and comes at the surface's own temperature    (20.21h)
+```
+
+A wall with `fixedFluxTemperature` gives its `q` to the phase that has the face, as the gradient `q/k` with the
+conductivity that phase has there. (Without a gas space `ofgpu-vof` still takes such a wall for an insulated one.)
+
+**The books**, once a step after the heat, `dm = -dt sum m''' V`, `y = dm/rho_1`, `Q` the heat that the gas's cells
+hold more by than (20.21h) accounts for, times `rho/rho_2`:
+
+```
+m += dm,   U += Q + dm h_v(p) - p y,   rho = m/V_g,   T = (U/m - E)/c_v,   p = A + S T                       (20.21i)
+off = T - T_0 - mean of th_g over max(1 - alpha, 0) V
+```
+
+One reduction of eight sums and one block; the state stays on the device and comes to the host with the
+numbers §20.16 brings at the end of a step anyhow. A cell over full has no gas in a mean (THEORY 14.7). A
+run whose pressure leaves the tables stops with the pressure and the bound.
+
+**The age when the surface's temperature moves.** Each phase has an age of its own. Before §20.17's step
+
+```
+tau <- tau (dT_before/dT_after)^2,    0 where dT changes its sign                                           (20.21j)
+```
+
+with `dT` read where the layer has ended, two to twelve cells into the phase from the surface's cell. Where no whole
+cell of the phase is met there is no such `dT`, and the age is left. What this does to the liquid's
+`sqrt(tau)` goes into §20.17's budget of heat. The law's own shortfall is THEORY 14.3's: 13.4 % under a ramp,
+27 % under a sine.
+
+**The vent**, `vent { setPressure; mode hold; }`: after (20.21i), with the pressure above `p_set`, the mass `x` with
+
+```
+m - x,   U - x h,   h = mean of c_v T + E + p/rho before and after,   p(m - x, U - x h) = p_set               (20.21k)
+```
+
+leaves the whole gas alike, by the secant method. There is no opening and no flow towards one. The end of a
+run says it as a share of the liquid a day, with the time, the motion and the age that it holds for.
+`borPerDay` stays what §20.16 has: what evaporated.
+
+**Buoyancy.** On every face where §20.5's force is, beside either of §20.15's two,
+
+```
+rho' = alpha rho_1 beta_1 (th_l - th0_l) + (1 - alpha) rho_2 beta_2 (th_g - th0_g),   beta_2 = 1/(T_0 + th0_g)  (20.21m)
+phi_g -= rho'_f (f . S_f),    f = g_e - Omega' x r - Omega x (Omega x r)                                     (20.21n)
+W = -(dt/rho_1) sum 1/2 (rho'^n f . U^n + rho'^{n+1} f . U^{n+1}) V                                         (20.21o)
+```
+
+`th0` is the phase's mean at the start, `beta_1` the fluid's (THEORY 15) or `phases[0].beta`. `rho'` of a face is the
+mean of its cells', so a stratification by the height alone is balanced by a pressure as §20.5's own force
+is, and stays at rest. `W` goes into (20.17k)'s loss, so that liquid that sinks is not taken for a surface
+that breaks; and what the vent took of the gas's motion is taken out of it.
+
+**Where this differs from the fast solver**, and why:
+
+| | fast solver | here |
+|---|---|---|
+| where vapour is made | the surface cell or the next outwards | where §20.8 puts it, in the cells of the rate |
+| the heat equation of the gas | advects `th` | flux form, hence (20.21h) |
+| the sink of the pressure equation | whole numbers, summed exactly | f64 sums of a `Scalar` field; the rest is rounding |
+| the momentum of the gas that gives way | not conservative, nothing to take out | the diagonal above |
+| outer correctors | none | refused: the gas is booked once a step, and a second pass would carry another `K` |
+
+The density of the flow stays `rho_2` in both.
+
+**Refused**, by the key: another model, `layer none`, kinetics other than `none` (the surface is held at the
+saturation of `p`), a side that is open, `nOuterCorrectors` above 1, a tank that is full, `pressure` beside
+`vof.fluid` and its absence without, a vapour's `rho`, `TSat` or `latentHeat` stated beside a named fluid, a
+vent below the start or above the tables or in another mode, `beta` without `buoyancy` or on the gas, and
+`buoyancy` without `InterfaceHeat`. In a directory: `gasSpace { pressure; vent { setPressure; mode; } }`,
+`buoyancy yes;` and `beta` in the liquid's block, all in `constant/transportProperties`.
+
+**A checkpoint** has the state, the gas's age and the buoyancy's `th0`; one without them is refused by the
+name of the field, and one of a closed tank by a case that is open. A run cut in two is the whole one to the bit.
+The history has the fast solver's columns, after §20.17's: `p0, TSat, gasMass, gasTemperature, liquidTemperature,
+ventedMass, ventRate, owedMass`.
+
+**Measured** (f64, `tests/vof_gas_space.rs` and, for the last two, runs of the two programs on one file;
+a missed bound says so):
+
+| gate | bound | measured |
+|---|---|---|
+| P1: gas alone, heated through a wall, pressure against the balance: nitrogen, parahydrogen, carbon dioxide | 0.5 % | 0.04, 0.15, 0.11 % |
+| P2: mass of the tank at any step over the gas's: at rest, rolled 8 degrees until it breaks, without and with buoyancy, subcooled | 1e-6 | 4e-11 at most |
+| P2: energy over the heat exchanged, the same four | 1 % | 0.09, 0.09, 0.09, 0.40 % |
+| P3: the pressure a tank ends at, against the balances: nitrogen, hydrogen, carbon dioxide, warm and cold | 1 % | 0.014 % at most |
+| P4: the vent's pressure, at rest and breaking | 1e-4 | 1e-12 at most |
+| P4: gas alone heated at a held pressure, vented mass against the tables' law, the three gases | 0.1 % | 0.004 % at most |
+| P5: heat under a ramp against the exact one | 2 % | 14.0 % low, MISSED: the law's own 13.4 %, as in THEORY 14.3 |
+| P5: heat under a sine of 10 s, first harmonic; its lead | 15 % | 24 % low, MISSED; 25 degrees for 45 |
+| P6: de Vahl Davis's cavity, Nusselt number at Ra 1e4 and 1e5, 64 cells | 3 % | 0.7, 1.1 % |
+| warm above cold at rest, speed over `sqrt(g beta dT H)`, either of §20.15's forces | 5 % | 0.1 % |
+| the two programs, rolled 0.5 degrees, 24 and 48 cells across, 5 s: rise of the pressure and evaporated mass | 10 % | 0.3, 0.1 % |
+| the two programs, rolled 4 degrees near resonance until it breaks, 24 and 48 cells, 6 s | 25 % | 128, 50 %, MISSED; 24 cells at 14 s: 20 % |
+
+In the last row both agree to 4 % until the wave breaks at 5 to 6 s, and differ in when it does, by 0.4 s: §20.17's
+criterion is a threshold. The same tank open at the top, with neither key, differs as much. A step of a
+closed tank of 2000 cells has 14 launches more than one of the same tank open at the top, of about 1450 with
+`DIC`, buoyancy 5 more, and no reading more.
+
+**The single build** needs `"preconditioner": "cartesianMG"` for `p_rgh` in a box of two fluids that nothing
+opens, with a gas space or without. With `DIC` 36 x 24 cells of nitrogen at rest start to move by themselves:
+without a gas space the run ends with temperatures of 17 to 120 K where all is at 77.355 K, and says nothing
+(as before this section); with one, it stops at a gas without a pressure. With `cartesianMG` the pressure
+after 5 s is 102235.7 Pa, in f64 102235.4. There P1 and P3 to P6 are met or missed as above, and the mass of P2 is
+MISSED: 5e-5, 2e-4 and 2e-5 of the gas's at rest, breaking and subcooled, for `alpha` carries the liquid, 175
+times the gas's mass, in f32; of the whole tank's mass it is 2e-6 at most. The gas's own books close.
 
 ---
 
@@ -25780,7 +25960,7 @@ out and written makes the step two graphs, its rate measured in the first.
 
 **Refused by name** with `-graph`: the single build, whose every solve is refined by a correction the host judges (§118.4);
 `solver` or `preconditioner GAMG`, whose hierarchy the host gathers; a fixed number of iterations; `ddt backward`; `nOuterCorrectors` above 1;
-a turbulence closure; the Marangoni force; a boundary condition weighted by the phase fraction (§120.14).
+a turbulence closure; the Marangoni force; a boundary condition weighted by the phase fraction (§120.14); a closed tank and buoyancy (§20.21).
 
 **What it saves**, f64, `p_rgh` by cartesianMG, RTX 5070 Ti, a card other programs held at 96 to 98 %: four pairs by turns against
 the program before this section, the step's time in ms at the best; launches and waits for the card by Nsight Systems.
@@ -40072,7 +40252,7 @@ step to step; without a memory 1, 1, 2, 4, 8 and then 16. Behind them go what cl
 solve, the true residual and one kernel that gathers the word, the count, the three residuals and the
 symmetry of the matrix in 12 numbers: one copy, which the host waits in. Where the word is not set, more go out, an 8th of
 the last count or of those sent at a time. The count reported is the word's, or `maxIter`; NaN never sets the word, as it
-never met the test.
+never met the test. Under `single` a residual that is no number sets it to 3, `gone`: what is sent behind it stands still and §118.4 is told.
 
 **Symmetry** (§8.2, §21): the four numbers stay on the card, the comparison is made there before the first iteration,
 and a matrix it refuses sets the word to 2, so `psi` does not move; the host words the refusal as before. The part of the
@@ -45010,7 +45190,13 @@ order: CONVERGED when `R_k = 0`, or when a finite `R_k <= T` and the inner sweep
 far are at least `minIter`; NOT CONVERGED when the inner sweeps have spent
 `maxIter`, when `R_{k+1} > 0.5·R_k` (the float correction no longer
 contracts: `κ·u32` is near 1, and refinement cannot help), or after 12 outer
-steps. The constants are `IR_INNER_REL = 1e-4`, `IR_STAGNATION = 0.5` and
+steps. A correction is not taken where the inner solve has met what is no number, or where it leaves a residual
+that is none or that is above both `N` and `R_0`, more than the terms of the equation: `x_new = x + R d` is a
+vector of its own beside `x`, the two change places only where `R_{k+1}` is none of these, and the solve ends NOT CONVERGED with
+the best `x` it had (C586). A singular system meets that: once the residual is down to the
+rounding of its right side's sum, that sum is all of it, no `d` answers it, and float's iterations run off. The inner solve's stop
+word is then 3 (§113.6). A correction that leaves a larger residual below those two is taken as before, which ends
+the solve. A solve that ends well takes the same corrections in the same launches. The constants are `IR_INNER_REL = 1e-4`, `IR_STAGNATION = 0.5` and
 `IR_MAX_OUTER = 12` in `src/precision.rs`.
 
 **What is reported.** `initial_residual = R_0/N` and

@@ -150,6 +150,12 @@ impl Outcome {
         self.0[9 + i]
     }
 
+    /// The solve's residual has ceased to be a number, and it stopped.
+    #[cfg(feature = "single")]
+    pub(crate) fn gone(&self) -> bool {
+        self.0[0] == 3.0
+    }
+
     /// The refusal of an asymmetric matrix, if that is how it ended.
     pub(crate) fn refused(&self, ctrl: &SolverControls) -> Result<()> {
         if self.0[0] != 2.0 {
@@ -164,11 +170,12 @@ impl Outcome {
     pub(crate) fn performance(&self, sent: &Sent, ctrl: &SolverControls, ahead: &mut Ahead) -> Result<Option<SolverPerformance>> {
         self.refused(ctrl)?;
         let converged = self.0[0] == 1.0;
-        if !converged && !sent.last() {
+        let gone = self.0[0] == 3.0;
+        if !converged && !gone && !sent.last() {
             return Ok(None);
         }
         let mut perf = SolverPerformance {
-            n_iterations: if converged { self.0[1] as usize } else { sent.n },
+            n_iterations: if converged || gone { self.0[1] as usize } else { sent.n },
             converged,
             ..Default::default()
         };

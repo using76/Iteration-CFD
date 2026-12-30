@@ -47,6 +47,10 @@
 \*---------------------------------------------------------------------------*/
 #include "ofgpu_device.cuh"
 
+#ifndef OFGPU_STOP_GONE
+#define OFGPU_STOP_GONE(iter)
+#endif
+
 //- Smallest denominator that is allowed to divide. Below it the quotient is
 //  taken to be zero, which freezes the affected update instead of producing an
 //  infinity. Set well above the denormal range of each precision.
@@ -1104,6 +1108,11 @@ extern "C" __global__ void solSumStage2Converged
             if (relTol > (ofscalar)0) done = done || (r <= relTol*res0[0]);
             if (done && isfinite(normFactor[0])) { OFGPU_STOP_SET(flag, iter); }
         }
+#ifdef OFGPU_SINGLE
+        // The sum is a double: no finite float residual makes it overflow, and
+        // no iteration brings one back that is gone.
+        if (!isfinite(acc)) { OFGPU_STOP_GONE(iter); }
+#endif
     }
 }
 
@@ -1393,6 +1402,23 @@ extern "C" __global__ void solResidual64Scaled
                                  neighbour, rfOffset, rfFace, rfFlags,
                                  boundaryCoeffs, bNbrCell);
     out[c] = (ofscalar)(((double)b[c] - ax) * invSigma);
+}
+
+
+//- (118.4.7) of a solve that keeps x^k until R_{k+1} is known to be a number.
+extern "C" __global__ void solCorrect64
+(
+    double* __restrict__ out,
+    const double* __restrict__ x,
+    const ofscalar* __restrict__ d,
+    double sigma,
+    oflabel n
+)
+{
+    OFGPU_DONE_GATE
+    const oflabel i = (oflabel)OFGPU_TID;
+    if (i >= n) return;
+    out[i] = x[i] + sigma * (double)d[i];
 }
 
 

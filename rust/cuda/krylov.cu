@@ -21,13 +21,15 @@
 #define OFGPU_STOP_GATE if (kryStop[0] != 0) return;
 #define OFGPU_DONE_GATE if (kryStop[0] != 1) return;
 #define OFGPU_STOP_SET(flag, iter) kryStop[1] = OFGPU_ITER(iter); kryStop[0] = 1
+#define OFGPU_STOP_GONE(iter) kryStop[1] = OFGPU_ITER(iter); kryStop[0] = 3
 #ifdef OFGPU_STEP_GRAPH
 #define OFGPU_ITER(iter) ((iter) + kryPassed)
 #endif
 #include "ofgpu_device.cuh"
 
-//- 0 running, 1 the test is met, 2 the matrix is not symmetric and has to be;
-//  and the iteration that met the test.
+//- 0 running, 1 the test is met, 2 the matrix is not symmetric and has to be,
+//  3 the residual is no number any more (OFGPU_SINGLE, SPEC-LIT 118.4); and the
+//  iteration that said so.
 __device__ oflabel kryStop[2];
 
 #ifdef OFGPU_STEP_GRAPH
