@@ -15,6 +15,9 @@
 #pragma once
 #include <cuda_runtime.h>
 #include <cstdint>
+#ifdef OFGPU_SAME_MATH // to compare with the processor's build: cpu/README.md
+#include "../../cpu/shim/same_math.h"
+#endif
 
 #define FN __device__ __forceinline__
 #define BX 32 // threads of a block along x: one warp reads one 128-byte line
@@ -285,6 +288,9 @@ FN int parent(const Level &l, int d, int i) {
     return (i - l.sh[d]) >> 1;
 }
 
+#ifdef OFGPU_CPU // compiled for the processor (cpu/shim), where a block has no barriers
+#include "lanes.h"
+#else
 // The reductions: one value per thread, added in pairs inside each warp, then
 // over the block's warps, in f64 or integers; reduceParts adds the blocks. The
 // order is fixed, so two runs give the same bits. The result is thread 0's;
@@ -300,6 +306,7 @@ template <class T, class Op> FN T blockReduce(T v, T *sm, Op op) {
     }
     return v;
 }
+#endif
 struct Add { template <class T> FN T operator()(T a, T b) const { return a + b; } };
 struct Max { template <class T> FN T operator()(T a, T b) const { return a > b ? a : b; } };
 FN int blockId() { return blockIdx.x + gridDim.x * (blockIdx.y + gridDim.y * blockIdx.z); }

@@ -24,6 +24,7 @@ use crate::history::{boiled, columns, gas_columns, heat_columns, layer_mixing, w
 use crate::loads::{Reader, Record};
 use crate::progress::{line, within, At, Due};
 use crate::report::{figure, Lang};
+use crate::device::{self, Device};
 use crate::solver::{check, Options, Solver};
 use crate::verify::{clock, comparable, deaf, listen, make_dir, mark, parse_case, read, write, Ask, Ran, STOP};
 use crate::{fail, verify, Error, Result};
@@ -40,7 +41,8 @@ pub const USAGE: &str = "usage: ofgpu-ultrafast map <case.jsonc> -over <what>=<v
   -endTime T            s, instead of run.endTime
   -maxCo C              largest Courant number of a flow step (default 2)
   -out DIR              where all of it goes (default: <case>_map beside the case)
-  -beside N             runs side by side on the card (default 8)
+  -beside N             runs side by side on the card (default 8; on the processor 1, for
+                        each run has all of its threads)
   -histories            keep each run's case, tankHistory.csv and loads, in runs/
   -verify N             take the N rows that matter most, the largest, the middle one and
                         the one nearest to breaking first, to
@@ -49,6 +51,7 @@ pub const USAGE: &str = "usage: ofgpu-ultrafast map <case.jsonc> -over <what>=<v
     -accurateCase FILE  ofgpu-vof's own case for the same tank; the values go into it too
   -lang ko|en           the language of map.md (default ko)
   -check                say how many runs it is and whether each can be run, stop; needs no card
+  -device gpu|cpu, -threads N   as for a run
 Ctrl-C keeps the rows that are done; the same command goes on with the others.";
 
 /// Runs side by side unless told: THEORY.md 19.1.
@@ -126,7 +129,7 @@ fn axis(word: &str) -> Result<Axis> {
 
 fn parse(args: &[String]) -> Result<Cli> {
     let mut c = Cli {
-        case: PathBuf::new(), axes: Vec::new(), cells: None, end: None, max_co: 2.0, out: None, beside: BESIDE, histories: false,
+        case: PathBuf::new(), axes: Vec::new(), cells: None, end: None, max_co: 2.0, out: None, beside: 0, histories: false,
         verify: 0, with: None, fine: false, accurate_case: None, lang: Lang::Ko, check: false,
     };
     let mut it = args.iter();
@@ -162,6 +165,7 @@ fn parse(args: &[String]) -> Result<Cli> {
                     l => return fail(format!("-lang: \"{l}\"; ko or en")),
                 }
             }
+            _ if device::option(a, || next(&mut it, a))? => {}
             _ if a.starts_with('-') => return fail(format!("{a}: no such option\n{USAGE}")),
             _ if c.case.as_os_str().is_empty() => c.case = a.into(),
             _ => return fail(format!("{a}: a second case\n{USAGE}")),
@@ -169,6 +173,10 @@ fn parse(args: &[String]) -> Result<Cli> {
     }
     if c.case.as_os_str().is_empty() || c.axes.is_empty() {
         return fail(format!("map needs a case and one -over at least\n{USAGE}"));
+    }
+    device::check()?;
+    if c.beside == 0 {
+        c.beside = if device::chosen() == Device::Cpu { 1 } else { BESIDE };
     }
     if (c.verify > 0) != (c.with.is_some() || c.fine) || c.with.is_some() && c.fine {
         return fail("-verify N goes with one of -with <ofgpu-vof> and -fine");
@@ -522,7 +530,9 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
         table.extend(read(&dir.join(name))?);
     }
     let mine = std::env::current_exe().map_err(|e| Error(e.to_string())).and_then(|p| read(&p))?;
-    let same = format!("{} {} {} {:?} {:?} {}", mark(&mine), mark(&bytes), mark(&table), cli.cells, cli.end, cli.max_co);
+    // Rows of the card and of the processor differ in their last digits.
+    let on = if device::chosen() == Device::Cpu { " cpu" } else { "" };
+    let same = format!("{} {} {} {:?} {:?} {}{on}", mark(&mine), mark(&bytes), mark(&table), cli.cells, cli.end, cli.max_co);
 
     let mut rows = Vec::new();
     let mut count = vec![0usize; cli.axes.len()];
@@ -730,7 +740,7 @@ fn run_all(cli: &Cli, rows: &mut [Row], out: &Path, journal: &Journal) -> Result
     }
     // Held as long as the map takes: the runs share it, and starting it anew
     // is most of what a run alone costs.
-    let _context = cudarc::driver::CudaContext::new(0).map_err(|e| Error(format!("no CUDA device: {e:?}")))?;
+    let _context = device::context()?;
     let work: Vec<(usize, Case, Option<PathBuf>)> = left.iter().map(|i| {
         let r = &rows[*i];
         let dir = cli.histories.then(|| out.join("runs").join(&r.name));

@@ -13,6 +13,7 @@ use std::process::Command;
 
 use ofgpu_ultrafast::case::{Case, Side, Thermal};
 use ofgpu_ultrafast::history::{HEADER, HEAT_HEADER};
+use ofgpu_ultrafast::device::{self, Device};
 use ofgpu_ultrafast::{program_name, NUMERICS};
 
 fn shipped(name: &str) -> PathBuf {
@@ -95,6 +96,7 @@ fn the_program_writes_what_ofgpu_vof_writes() {
     let about: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("program.json")).unwrap()).unwrap();
     let cells = Case::read(Path::new(case)).unwrap().cells.map(|n| n.div_ceil(2));
     let own = serde_json::json!({ "program": program_name(), "numerics": NUMERICS, "case": "sloshingTank.jsonc", "endTime": 0.5, "cells": cells });
+    let own = if device::chosen() == Device::Cpu { let mut v = own; v["device"] = "cpu".into(); v } else { own };
     assert_eq!(about, own);
     let theirs = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../rust/src/bin/vof.rs")).unwrap();
     assert!(theirs.contains(HEADER), "ofgpu-vof's header has changed");

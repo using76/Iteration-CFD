@@ -409,6 +409,10 @@ fn check_refuses_what_a_run_refuses_and_needs_no_card() {
     assert!(way(&o, along) == (period(&o), true) && way(&o, across) == (period(&o), true), "{}", said(&o));
     assert!(!dir.join("good_map").exists(), "-check writes nothing");
     let o = blind(&["map", good.to_str().unwrap(), "-over", "fill=0.3,0.5"]);
+    if std::env::var("OFGPU_DEVICE").is_ok_and(|v| v == "cpu") {
+        assert!(o.status.success(), "{}", said(&o)); // the processor needs no card
+        return println!("skipped: what is said without a card, for this run is on the processor");
+    }
     assert!(!o.status.success() && said(&o).contains("no CUDA device"), "{}", said(&o));
 }
 

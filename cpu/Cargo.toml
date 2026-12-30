@@ -1,0 +1,28 @@
+[package]
+name = "ofgpu-cpu"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "The solvers' own kernels on the processor, behind the entry points of the CUDA driver"
+authors = [
+  "주식회사 이터레이션즈 (Iterations Co., Ltd.) <simul@msimul.com>",
+  "주식회사 메테오시뮬레이션 (Meteo Simulation Co., Ltd.)",
+]
+repository = "https://github.com/using76/Iteration-CFD"
+license-file = "../LICENSE"
+publish = false
+
+[workspace]
+
+# The name is what makes it work: cudarc asks the loader for "nvcuda", and the
+# loader gives it the library of that name that is loaded already (README.md).
+[lib]
+name = "nvcuda"
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+
+[profile.test]
+opt-level = 2

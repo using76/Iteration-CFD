@@ -14,6 +14,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 use ofgpu_ultrafast::case::{nine_digits, Behind, Case, Side, Skin, Thermal};
+use ofgpu_ultrafast::device;
 use ofgpu_ultrafast::history::{boiled, skin_columns, columns, gas_columns, heat_columns, layer_mixing, write_program, HeatRow, History, NEAR};
 use ofgpu_ultrafast::loads::{Reader, Record};
 use ofgpu_ultrafast::output::Writer;
@@ -37,7 +38,10 @@ const USAGE: &str = "usage: ofgpu-ultrafast <case.jsonc> [options]
   -reportEvery N    a line every N steps (default 100)
   -check            read the case, print it, say whether it can be run, stop;
                     needs no card
-  -noGraph          launch the kernels one by one (slow; for tests)";
+  -noGraph          launch the kernels one by one (slow; for tests)
+  -device gpu|cpu   the NVIDIA card (default), or the processor's cores: the same
+                    kernels, and no card and no driver is touched
+  -threads N        of -device cpu: how many (default: the physical cores)";
 
 struct Cli {
     case: PathBuf,
@@ -75,6 +79,7 @@ fn parse(args: &[String]) -> Result<Cli> {
             "-reportEvery" => c.every = next::<i64>(&mut it, a)?.max(1),
             "-check" => c.check = true,
             "-noGraph" => c.o.graph = false,
+            _ if device::option(a, || next(&mut it, a))? => {}
             _ if a.starts_with('-') => return fail(format!("{a}: no such option\n{USAGE}")),
             _ if c.case.as_os_str().is_empty() => c.case = a.into(),
             _ => return fail(format!("{a}: a second case\n{USAGE}")),
@@ -83,6 +88,7 @@ fn parse(args: &[String]) -> Result<Cli> {
     if c.case.as_os_str().is_empty() {
         return fail(USAGE);
     }
+    device::check()?;
     if c.cells.is_some() && c.coarsen > 1 {
         return fail("-cells beside -coarsen: state the mesh once");
     }
@@ -241,6 +247,9 @@ fn run(cli: &Cli) -> Result<Ran> {
     }
     println!("program: {}", ofgpu_ultrafast::program_name());
     describe(&case);
+    if let Some(p) = if cli.check { None } else { device::processor() } {
+        println!("on the {p}");
+    }
     if cli.check {
         check(&case)?;
         println!("the case can be run");

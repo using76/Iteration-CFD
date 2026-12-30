@@ -11,6 +11,7 @@
 ## 실행
 
 NVIDIA 그래픽카드와 CUDA 툴킷(13.3에서 확인), Rust가 필요합니다.
+그래픽카드가 없는 컴퓨터에서는 `-device cpu`로 프로세서에서 돌립니다. 빌드에는 그때도 CUDA 툴킷이 필요합니다.
 
 ```
 cd ultrafast-mode
@@ -33,6 +34,8 @@ target/release/ofgpu-ultrafast ../cases/sloshingTank.jsonc
 | `-reportEvery N` | N스텝마다 한 줄 출력 |
 | `-check` | 케이스를 읽어 보이고, 돌릴 수 있는지 말하고 끝냄. 그래픽카드가 없어도 됨. 시작할 때 거절하는 것(칸막이로 나뉜 탱크, 가득 찬 탱크, 그 깊이의 포화 온도보다 뜨거운 액체, 벽에서 먼 압력 점)도 여기서 같은 말로 거절함 |
 | `-noGraph` | 커널을 하나씩 실행 (느림, 시험용) |
+| `-device gpu\|cpu` | 그래픽카드(기본) 또는 프로세서 코어. `cpu`는 같은 커널을 프로세서에서 돌리며 그래픽카드도 드라이버도 건드리지 않음. 먼저 [`../cpu`](../cpu/README.md)를 빌드해야 함 |
+| `-threads N` | `-device cpu`의 스레드 수 (기본: 물리 코어 수) |
 
 2초 넘게 걸리는 계산은 어디까지 왔는지를 stderr에 2초마다 많아야 한 줄 적습니다. `progress: 1200 steps, t = 0.6 of 2 s`처럼 `rust/`의 프로그램들과 같은 꼴입니다.
 `verify`와 `map`에서는 줄 끝에 어느 계산인지가 붙습니다(`the fast solver`, `the finer cells`, `the accurate solver`, `run 3 of 12`). `map`은 나란히 도는 것 가운데 먼저 시작한 하나를 적습니다. stdout은 그대로입니다.
@@ -51,6 +54,7 @@ target/release/ofgpu-ultrafast ../cases/sloshingTank.jsonc
   `"mixing": "waves"`를 켜면 맨 끝에 `layerMixing`이 붙습니다. 그 스텝에 파도가 수면 아래 온도층의 열 확산을 분자 확산의 몇 배로 키웠는지입니다. 1이면 더한 것이 없습니다.
 - `program.json`: 어느 프로그램이 어느 케이스를 풀었는지. 프로그램 이름과 버전, 수치 번호(`numerics`, THEORY.md 6.5), 케이스 파일 이름, 끝 시각, 셀 수.
   시각과 폴더는 적지 않으므로 같은 계산은 같은 파일을 남깁니다.
+  `-device cpu`로 푼 것에는 `"device": "cpu"`가 더 있고, 이 줄이 없으면 그래픽카드로 푼 것입니다.
 - `.vti`와 `.pvd`: 물의 부피 분율, 속도, 압력(증발을 켜면 온도도). ParaView에서 `.pvd`를 엽니다.
 
 ## 정확한 솔버로 검증
@@ -733,6 +737,7 @@ target/release/ofgpu-ultrafast map <케이스.jsonc> -over fill=0.2:0.9:0.1 -ove
 
 ```
 cargo test --release -- --nocapture                                  # 카드를 혼자 쓸 때 약 10분, 함께 쓰면 40분까지
+cargo test --release --test engine -- --nocapture                    # 프로세서 엔진과 카드의 비교, 스레드와 명령어 수준. `../cpu`를 먼저 빌드. `OFGPU_DEVICE=cpu`를 주면 다른 시험도 프로세서에서 돎
 cargo test --release --test map -- --ignored --nocapture             # 한 시간에 몇 조건을 푸는지, 카드를 혼자 쓸 때
 cargo test --release --test speed -- --ignored --nocapture           # 속도, 카드를 혼자 쓸 때
 cargo test --release --test tank -- --ignored --nocapture            # 둥근 탱크 200개와 촘촘한 파도, 무작위로 흔든 물 탱크 60개, 약 20분

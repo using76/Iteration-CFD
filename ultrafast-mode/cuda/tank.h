@@ -353,6 +353,17 @@ extern "C" __global__ void rimPlanes(int dst, int fill) {
         Wall w = {};
         w.id = -9;
         if (one) w = G.wall[slot];
+#ifdef OFGPU_CPU // each for itself: the neighbours' answers are the same, and the place is the next one free
+        if (!one) return;
+        const float own = w.layer ? G.a[1 - dst][w.id] : G.real[dst][w.id];
+        busy = !isLone(own, phasesAt(w, dst, -1) & phasesAt(w, dst, 0) & phasesAt(w, dst, 1));
+        if (busy) {
+            G.busy[atomicAdd(&G.ctl->busy, 1)] = slot;
+        } else {
+            G.a[dst][w.id] = own > 0.5f ? 1.f : 0.f;
+            keepPlane(dst, slot, {{0.f, 0.f, 0.f}, 0.f});
+        }
+#else
         const int lane = threadIdx.x & 31, mine = one ? phasesAt(w, dst, 0) : 0;
         const int lowId = __shfl_up_sync(0xffffffffu, w.id, 1), highId = __shfl_down_sync(0xffffffffu, w.id, 1);
         int low = __shfl_up_sync(0xffffffffu, mine, 1), high = __shfl_down_sync(0xffffffffu, mine, 1);
@@ -373,6 +384,7 @@ extern "C" __global__ void rimPlanes(int dst, int fill) {
         if (__ffs(row) - 1 == lane) from = atomicAdd(&G.ctl->busy, __popc(row));
         from = __shfl_sync(0xffffffffu, from, __ffs(row) - 1);
         if (busy) G.busy[from + __popc(row & ((1u << lane) - 1))] = slot;
+#endif
         return;
     }
     const Level &l = G.L[0];

@@ -37,6 +37,7 @@ pub const USAGE: &str = "usage: ofgpu-ultrafast verify <case.jsonc> -with <ofgpu
   -maxCo C                this solver's largest Courant number (default 2)
   -out DIR                where all of it goes (default: <case>_verify beside the case)
   -lang ko|en             the report's language (default ko)
+  -device gpu|cpu, -threads N   as for a run; of this solver alone
 Ctrl-C stops ofgpu-vof; what was compared until then is reported.";
 
 /// What the caller's plain run is asked for, and what it tells.
@@ -94,11 +95,13 @@ fn parse(args: &[String]) -> Result<Cli> {
                     l => return fail(format!("-lang: \"{l}\"; ko or en")),
                 }
             }
+            _ if crate::device::option(a, || next(&mut it, a))? => {}
             _ if a.starts_with('-') => return fail(format!("{a}: no such option\n{USAGE}")),
             _ if c.case.as_os_str().is_empty() => c.case = a.into(),
             _ => return fail(format!("{a}: a second case\n{USAGE}")),
         }
     }
+    crate::device::check()?;
     if c.case.as_os_str().is_empty() || c.with.is_some() == c.fine {
         return fail(format!("verify needs a case and one of -with and -fine\n{USAGE}"));
     }
@@ -189,7 +192,8 @@ pub fn command(args: &[String], plain: &dyn Fn(&Ask) -> Result<Ran>) -> Result<b
         let _ = std::fs::remove_file(out.join(old));
     }
     let mine = std::env::current_exe().map_err(|e| Error(e.to_string())).and_then(|p| version(&p))?;
-    let mine = format!("{}, {mine}", crate::program_name());
+    let on = crate::device::processor().map_or(String::new(), |p| format!(", on the {p}"));
+    let mine = format!("{}, {mine}{on}", crate::program_name());
 
     let mut case = Case::read(&cli.case);
     if let (Ok(c), Some(n)) = (&mut case, cli.cells) {

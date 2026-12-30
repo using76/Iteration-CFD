@@ -12,6 +12,7 @@ pub mod abi;
 pub mod boiling;
 pub mod case;
 pub mod compare;
+pub mod device;
 pub mod gas;
 pub mod gpu;
 pub mod history;
@@ -38,7 +39,9 @@ pub const NUMERICS: u32 = 15;
 
 /// Which program made a result: its name, its version, its numerics.
 pub fn program_name() -> String {
-    format!("{} {} numerics {NUMERICS}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+    // Kernels built with OFGPU_SAME_MATH are for a comparison, not for results.
+    let same = if env!("OFGPU_SAME_MATH_BUILD") == "1" { ", the library functions of cpu/shim: for tests" } else { "" };
+    format!("{} {} numerics {NUMERICS}{same}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
 }
 
 /// One line for the user; nothing here is recovered from by its kind.

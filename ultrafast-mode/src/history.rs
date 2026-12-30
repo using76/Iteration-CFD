@@ -188,10 +188,14 @@ pub fn layer_mixing(case: &Case, r: &Row) -> Option<f64> {
 }
 
 /// `program.json` beside the history: which program solved which case. No time of day
-/// and no folder, so that the same run writes the same bytes.
+/// and no folder, so that the same run writes the same bytes. `device` is there for
+/// the processor alone: without it the card did the run, as always before.
 pub fn write_program(dir: &Path, case: &Case, file: &str) -> Result<()> {
     let p = dir.join("program.json");
-    let v = serde_json::json!({ "program": crate::program_name(), "numerics": crate::NUMERICS, "case": file, "endTime": case.end_time, "cells": case.cells });
+    let mut v = serde_json::json!({ "program": crate::program_name(), "numerics": crate::NUMERICS, "case": file, "endTime": case.end_time, "cells": case.cells });
+    if crate::device::chosen() == crate::device::Device::Cpu {
+        v["device"] = "cpu".into();
+    }
     std::fs::write(&p, format!("{v:#}\n")).map_err(|e| Error(format!("{}: {e}", p.display())))
 }
 

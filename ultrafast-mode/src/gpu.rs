@@ -15,6 +15,7 @@ use std::sync::Arc;
 use cudarc::driver::{sys, CudaContext};
 
 use crate::abi::Pod;
+use crate::device::{self, Device};
 use crate::{Error, Result};
 
 pub static CUBIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/uf.cubin"));
@@ -47,19 +48,27 @@ impl Gpu {
     /// `shaped`: the kernels for a tank that is not its box; `closed`: for one
     /// whose gas has a pressure of its own.
     pub fn new(shaped: bool, closed: bool) -> Result<Self> {
-        let ctx = CudaContext::new(0).map_err(|e| Error(format!("no CUDA device: {e:?}")))?;
+        let ctx = device::context()?;
         let mut stream = std::ptr::null_mut();
         let mut module = std::ptr::null_mut();
-        let kernels = match (shaped, closed) {
-            (false, false) => CUBIN,
-            (true, false) => CUBIN_TANK,
-            (false, true) => CUBIN_CLOSED,
-            (true, true) => CUBIN_TANK_CLOSED,
+        let (kernels, name) = match (shaped, closed) {
+            (false, false) => (CUBIN, "uf"),
+            (true, false) => (CUBIN_TANK, "uf_tank"),
+            (false, true) => (CUBIN_CLOSED, "uf_closed"),
+            (true, true) => (CUBIN_TANK_CLOSED, "uf_tank_closed"),
         };
+        // The processor's engine has them in itself: it is given their name and
+        // the mark of the sources that this program was built from.
+        let own = format!("OFGPU-CPU\0{name}\0{}\0", env!("OFGPU_KERNELS"));
+        let on_cpu = device::chosen() == Device::Cpu;
+        let kernels = if on_cpu { own.as_bytes() } else { kernels };
         // SAFETY: plain driver calls on out-parameters that outlive them.
         unsafe {
             ok(sys::cuStreamCreate(&mut stream, 0), "cuStreamCreate")?;
             let r = sys::cuModuleLoadData(&mut module, kernels.as_ptr() as *const c_void);
+            if r != sys::CUresult::CUDA_SUCCESS && on_cpu {
+                return Err(Error(format!("the processor's engine ({r:?}): it was built from other kernels than this program; build cpu/ again")));
+            }
             if r != sys::CUresult::CUDA_SUCCESS {
                 return Err(Error(format!(
                     "the kernels do not load ({r:?}): they were built for one GPU architecture; build again with \

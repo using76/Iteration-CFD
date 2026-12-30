@@ -14,6 +14,7 @@ use std::time::Instant;
 
 use crate::abi::*;
 use crate::case::{Case, Side, Thermal};
+use crate::device::{self, Device};
 use crate::gpu::{Buf, Event, Gpu, Pinned};
 use crate::loads::{Map, Openings};
 use crate::motion::Path6;
@@ -922,7 +923,8 @@ impl Solver {
         let cells_all: usize = n.iter().product();
         let mut s = Self {
             ops, first_row, graph, slots: [slot()?, slot()?], totals: Totals::default(), rooms, loads: loads.map(Arc::new), parts, pad,
-            batch: if cells_all < 8_000_000 { 16 } else { 4 },
+            // On the processor a step may take a second: from one step up.
+            batch: if device::chosen() == Device::Cpu { 1 } else if cells_all < 8_000_000 { 16 } else { 4 },
             floats, _bytes: bytes, _doubles: doubles, _longs: longs, _shorts: shorts, _slots: slots, _walls: walls, _near: near, skins: skin_list, _skin_cells: skin_cells, _gains: gains, _boil: boil, _steam: steam, _faces: load_faces, _points: points, _first: first, _load_sums: load_sums, load_ring, awake, ctl, _ring: ring, gpu, g, case,
         };
         if let Some(t) = &shaped {
@@ -999,6 +1001,11 @@ impl Solver {
     pub fn field(&self, at: Ptr) -> Result<Vec<f32>> {
         let from = (at - self.floats.at) as usize / 4;
         Ok(self.floats.read(&self.gpu)?[from..from + self.padded()].to_vec())
+    }
+
+    /// All f32 fields as they lie on the device, from the first level's on.
+    pub fn pool(&self) -> Result<Vec<f32>> {
+        self.floats.read(&self.gpu)
     }
 
     /// `len` values of the pool from the address `at`, a coarse level's field.

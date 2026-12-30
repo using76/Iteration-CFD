@@ -679,8 +679,19 @@ extern "C" __global__ void upLastDot() { // the finest level, with r.z
 // than the work there.
 extern "C" __global__ void tail() {
     const int T = blockDim.x;
+#ifdef OFGPU_CPU // one lane does the cells of all, but for the sums, which keep the card's order
+#define FIRST_CELL 0
+#define NEXT_CELL 1
+#define SUM_OF_CELLS LaneSums
+#define MINE(sum) sum.v[q % T]
+#else
+#define FIRST_CELL threadIdx.x
+#define NEXT_CELL T
+#define SUM_OF_CELLS double
+#define MINE(sum) sum
+#endif
 #define EACH(l, body)                                                        \
-    for (int q = threadIdx.x; q < (l).cells; q += T) {                       \
+    for (int q = FIRST_CELL; q < (l).cells; q += NEXT_CELL) {                \
         const int k = q / ((l).n[0] * (l).n[1]), w = q - k * (l).n[0] * (l).n[1]; \
         const int j = w / (l).n[0], i = w - j * (l).n[0];                    \
         body;                                                                \
@@ -709,17 +720,21 @@ extern "C" __global__ void tail() {
     if (G.sealed) {
         __shared__ double sm[16];
         const Level &l = G.L[G.tail];
-        double a = 0.0, b = 0.0;
-        EACH(l, { const int c = i + l.s[1] * j + l.s[2] * k; const double D = diagonal(l, c); a += D * l.x[c]; b += D; })
-        a = blockReduce(a, sm, Add());
+        SUM_OF_CELLS x = {}, y = {};
+        EACH(l, { const int c = i + l.s[1] * j + l.s[2] * k; const double D = diagonal(l, c); MINE(x) += D * l.x[c]; MINE(y) += D; })
+        const double a = blockReduce(x, sm, Add());
         __syncthreads();
-        b = blockReduce(b, sm, Add());
+        const double b = blockReduce(y, sm, Add());
         if (threadIdx.x == 0) sm[0] = a / b;
         __syncthreads();
         const float m = (float)sm[0];
         EACH(l, l.x[i + l.s[1] * j + l.s[2] * k] -= m)
     }
 #undef EACH
+#undef FIRST_CELL
+#undef NEXT_CELL
+#undef SUM_OF_CELLS
+#undef MINE
 }
 
 // ==========================================================================
@@ -1025,7 +1040,12 @@ extern "C" __global__ void courant() {
     if constexpr (CLOSED) {
         long long v[2] = {power, all};
         blockReduceAll(v, 2, 2, (long long *)space);
+#ifdef OFGPU_CPU
+        const int w = laneId();
+        WITH_SUMS(w, 0, 2) G.ipart[blockId() + w * gridDim.x * gridDim.y * gridDim.z] = SUM_OF(v, w);
+#else
         if (threadIdx.y == 0 && threadIdx.x < 2) G.ipart[blockId() + threadIdx.x * gridDim.x * gridDim.y * gridDim.z] = v[0];
+#endif
         return;
     }
     const long long w = blockReduce(power, (long long *)space, Add());
@@ -1447,7 +1467,7 @@ template <bool BOIL> FN void skinStep(long long *sm) {
     }
     blockReduceAll(v, SKIN_SUMS, SKIN_SUMS, sm);
     const int id = threadIdx.x + BX * threadIdx.y;
-    if (id < SKIN_SUMS && v[0]) atomicAdd((unsigned long long *)G.ctl->skin + id, (unsigned long long)v[0]);
+    WITH_SUMS(id, 0, SKIN_SUMS) if (SUM_OF(v, id)) atomicAdd((unsigned long long *)G.ctl->skin + id, (unsigned long long)SUM_OF(v, id));
 }
 
 extern "C" __global__ void skinHeat() {
@@ -1726,7 +1746,7 @@ extern "C" __global__ void surfaceAge() {
     unsigned short face = 0;
     const bool here = INSIDE(l), is = here && surfaceIn(f, cc, id, A, face);
     // Nothing now and nothing before: the block is as it was.
-    if (!__syncthreads_or(is) && !G.awake[blockId()]) return;
+    if (!__syncthreads_or(is) && !blockAwake()) return;
     if (!here) return;
     if constexpr (CLOSED) if (G.made[id]) G.made[id] = 0; // of the step before
     const long long owed = G.owed[0][id];
@@ -1851,7 +1871,7 @@ extern "C" __global__ void layerStartEnd(int ph) {
 
 extern "C" __global__ void surfaceHeat() {
     CELL
-    if (!INSIDE(G.L[0]) || !G.awake[blockId()]) return;
+    if (!INSIDE(G.L[0]) || !blockAwake()) return;
     const Level &l = G.L[0];
     const int id = i + l.s[1] * j + l.s[2] * k, cc[3] = {i, j, k};
     if (!(G.area[id] > 0.f)) return;
@@ -1897,7 +1917,7 @@ extern "C" __global__ void exchangeHeat() {
     const int n = gridDim.x * gridDim.y * gridDim.z, id = i + l.s[1] * j + l.s[2] * k, cc[3] = {i, j, k};
     constexpr int N = CLOSED ? 7 : 6;
     const int at[7] = {H_LIQUID, H_GAS, H_AREA, H_AGE, H_DEPTH, CLOSED ? H_MOVED : H_SPEED, H_SPEED}, thread = threadIdx.x + BX * threadIdx.y;
-    if (!G.awake[blockId()]) {
+    if (!blockAwake()) {
         if (thread < N) G.ipart[blockId() + at[thread] * n] = 0;
         return;
     }
@@ -1935,7 +1955,7 @@ extern "C" __global__ void exchangeHeat() {
         }
     }
     blockReduceAll(v, N - 1, N, sm);
-    if (thread < N) G.ipart[blockId() + at[thread] * n] = v[0];
+    WITH_SUMS(thread, 0, N) G.ipart[blockId() + at[thread] * n] = SUM_OF(v, thread);
 }
 
 // The cells give their heat, and the liquid owed leaves them as far as the
@@ -1949,7 +1969,7 @@ extern "C" __global__ void evaporate() {
     // The largest last; in a closed tank before it the vapour made and the room
     // of the cells of gas (THEORY.md 14.2).
     constexpr int N = CLOSED ? 8 : 6;
-    const int at[8] = {H_CONTENT1, H_CONTENT2, H_CARRIED1, H_CARRIED2, H_OWED, CLOSED ? H_MADE : H_WARM, H_ROOM, H_WARM}, awake = G.awake[blockId()];
+    const int at[8] = {H_CONTENT1, H_CONTENT2, H_CARRIED1, H_CARRIED2, H_OWED, CLOSED ? H_MADE : H_WARM, H_ROOM, H_WARM}, awake = blockAwake();
     long long v[8] = {};
     bool stay = false; // something for the next step to find
     if (INSIDE(l) && capAt(i + l.s[1] * j + l.s[2] * k) > 0.f) {
@@ -2021,7 +2041,7 @@ extern "C" __global__ void evaporate() {
         if (thread == 0) G.awake[blockId()] = on;
     }
     blockReduceAll(v, N - 1, N, sm);
-    if (thread < N) G.ipart[blockId() + at[thread] * n] = v[0];
+    WITH_SUMS(thread, 0, N) G.ipart[blockId() + at[thread] * n] = SUM_OF(v, thread);
 }
 
 extern "C" __global__ void heatEnd(int n) {
@@ -2034,7 +2054,7 @@ extern "C" __global__ void heatEnd(int n) {
     }
     blockReduceAll(q, H_SPEED, H_PARTS, sm);
     __syncthreads(); // the others may still be reading
-    if (id < H_PARTS) sm[id] = q[0]; // gathered for thread 0
+    WITH_SUMS(id, 0, H_PARTS) sm[id] = SUM_OF(q, id); // gathered for thread 0
     __syncthreads();
     if (id) return;
     double s[H_PARTS];
@@ -2117,8 +2137,8 @@ extern "C" __global__ void bulkHeat() {
     }
     blockReduceAll(v, 2, 3, sm);
     const int t = threadIdx.x + BX * threadIdx.y;
-    if (t < 2 && v[0]) atomicAdd((unsigned long long *)c.crests + t, (unsigned long long)v[0]);
-    if (t == 2 && v[0]) atomicMax(&c.hottest, v[0]);
+    WITH_SUMS(t, 0, 2) if (SUM_OF(v, t)) atomicAdd((unsigned long long *)c.crests + t, (unsigned long long)SUM_OF(v, t));
+    WITH_SUMS(t, 2, 3) if (SUM_OF(v, t)) atomicMax(&c.hottest, SUM_OF(v, t));
 }
 
 // ==========================================================================

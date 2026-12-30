@@ -239,6 +239,13 @@ FN long long fixed50(float v) { return llrintf(v * 1125899906842624.f); }
 FN long long fixed44(float v) { return llrintf(v * 17592186044416.f); }
 FN long long fixed28(float v) { return llrintf(v * 268435456.f); }
 
+#ifdef OFGPU_CPU
+FN bool blockAwake() { // asked once a block: another may wake it meanwhile
+    if (lane.awake < 0) lane.awake = G.awake[blockId()] != 0;
+    return lane.awake;
+}
+#else
+FN int blockAwake() { return G.awake[blockId()]; }
 // blockReduce for n values, `sums` of them to be added and of the rest the
 // largest: two barriers for all.
 FN void blockReduceAll(long long *v, int sums, int n, long long *sm) {
@@ -255,6 +262,11 @@ FN void blockReduceAll(long long *v, int sums, int n, long long *sm) {
         for (int q = 1; q < warps; q++) v[0] = id < sums ? v[0] + sm[id * warps + q] : max(v[0], sm[id * warps + q]);
     }
 }
+// What follows is done for the sums from `from` up to `to`, each by the thread
+// that has it; `id` is that thread's number.
+#define WITH_SUMS(id, from, to) if (id >= from && id < to)
+#define SUM_OF(v, id) v[0]
+#endif
 
 // Blocks that hold a surface, or cells that give heat to one or owe liquid.
 FN void wake(int id) {

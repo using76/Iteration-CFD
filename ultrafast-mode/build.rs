@@ -14,6 +14,8 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+include!("../cpu/src/sources.rs");
+
 fn cuda_root() -> PathBuf {
     let stated = ["CUDA_PATH", "CUDA_HOME", "CUDA_ROOT"].iter().filter_map(|v| env::var(v).ok()).map(PathBuf::from);
     let usual = if cfg!(windows) { r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" } else { "/usr/local/cuda" };
@@ -64,6 +66,16 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda");
     println!("cargo:rerun-if-env-changed=OFGPU_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    // By this the processor's engine knows whether it has the same kernels.
+    println!("cargo:rerun-if-changed=../cpu/src/sources.rs");
+    println!("cargo:rustc-env=OFGPU_KERNELS={:016x}", hash_of(&manifest.join("cuda")));
+    // For the comparison with it alone: see cpu/README.md.
+    println!("cargo:rerun-if-env-changed=OFGPU_SAME_MATH");
+    let same = env::var("OFGPU_SAME_MATH").is_ok_and(|v| v == "1");
+    println!("cargo:rustc-env=OFGPU_SAME_MATH_BUILD={}", u8::from(same));
+    if same {
+        println!("cargo:rerun-if-changed=../cpu/shim");
+    }
 
     // Once for a tank that is its box and once for one that is not, whose
     // openings the first then does not pay for (cuda/tank.h); and both again for
@@ -77,6 +89,7 @@ fn main() {
                 .args(["--cubin", "-std=c++17", "-fmad=false", "-Xcompiler=/wd4819"])
                 .arg(format!("--gpu-architecture=sm_{arch}"))
                 .args(define)
+                .args(same.then_some("-DOFGPU_SAME_MATH"))
                 .arg("-o")
                 .arg(&cubin)
                 .arg(manifest.join("cuda").join("uf.cu"))

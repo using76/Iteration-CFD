@@ -119,6 +119,7 @@ FN float onCutWall(const Near &q, const Face &w) {
     return (w.lo * p[0] - w.hi * p[1]) + w.cap * (q.heavy * (phi[1] - phi[0]) + q.turn[d] * G.h[d]);
 }
 
+#ifndef OFGPU_CPU // there lanes.h has it
 // Sums of a block, N at once, with one wait where `blockReduce` for each would
 // have fifty: every warp its own, then a thread for each sum over the warps. The
 // warp adds in the type it is given: f64 is 64 times dearer than f32 here, and a
@@ -136,6 +137,7 @@ template <int N, class T> FN void blockSums(T (&v)[N], double *sm, double *to, i
     for (int b = 0; b < BY; b++) sum += sm[w + N * b];
     to[w * stride] = sum;
 }
+#endif
 
 // The surface's potential, which a closed tank writes over before the pressure is known.
 extern "C" __global__ void loadPotential() {
