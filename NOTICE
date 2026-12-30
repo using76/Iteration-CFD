@@ -58,7 +58,9 @@ the OpenFOAM Foundation, or OpenCFD Ltd.
 
 `ultrafast-mode/` is a second solver, a cargo workspace of its own. Its files carry the
 same two lines, `ultrafast-mode/THEORY.md` states and cites every formula, and
-`ultrafast-mode/PROVENANCE.md` classifies every file.
+`ultrafast-mode/PROVENANCE.md` classifies every file. `cpu/` compiles the kernels of
+`ultrafast-mode/cuda` for the processor, behind the entry points of the CUDA driver. Its
+files carry the same two lines, and `cpu/PROVENANCE.md` classifies every file.
 
 `rust/PROVENANCE.md` is the per-file record. `LICENSING.md` records what was
 removed from this repository's history, and why.
