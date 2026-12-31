@@ -38,6 +38,7 @@ struct Lane {
     int any;   // of __syncthreads_or
     int awake; // of blockAwake; -1: not asked yet
     int asks;  // reductions this lane has come to
+    int rooms; // and declarations of shared memory (rust_runtime.h)
     bool probe; // before __syncthreads_or, see kernel.h
 };
 static thread_local Lane lane;

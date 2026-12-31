@@ -76,6 +76,7 @@ pub struct Gpu {
     capturing: AtomicBool,
     /// [`Gpu::use_step_kernels`].
     step_kernels: AtomicBool,
+    processor: bool,
 }
 
 /// This process's own device memory, read from the stream-ordered memory
@@ -99,8 +100,15 @@ pub struct PoolUsage {
 }
 
 impl Gpu {
+    /// The card `ordinal`, or the processor where [`crate::processor`] was asked for it.
     pub fn new(ordinal: usize) -> Result<Self> {
-        let ctx = CudaContext::new(ordinal)?;
+        let processor = crate::processor::begin()?;
+        let ctx = CudaContext::new(ordinal).map_err(|e| match e.0 {
+            cudarc::driver::sys::cudaError_enum::CUDA_ERROR_NO_DEVICE => {
+                Error::Config(crate::processor::no_card("the NVIDIA driver sees none"))
+            }
+            _ => e.into(),
+        })?;
 
         // Event tracking OFF, and it must be off BEFORE the first allocation:
         // cudarc only skips it for buffers created afterwards. With it on,
@@ -132,11 +140,12 @@ impl Gpu {
         // something larger.
         let stream = ctx.new_stream()?;
 
-        Ok(Self { ctx, stream, capturing: AtomicBool::new(false), step_kernels: AtomicBool::new(false) })
+        Ok(Self { ctx, stream, capturing: AtomicBool::new(false), step_kernels: AtomicBool::new(false), processor })
     }
 
     /// The number of CUDA devices the driver sees.
     pub fn device_count() -> Result<usize> {
+        crate::processor::begin()?;
         let n = CudaContext::device_count()?;
         Ok(usize::try_from(n).unwrap_or(0))
     }
@@ -189,7 +198,16 @@ impl Gpu {
         self.refuse_during_capture("load")?;
         let twins = self.step_kernels.load(Ordering::Relaxed);
         let cubin = if twins { crate::step_graph::twin(cubin) } else { cubin };
+        if self.processor {
+            let image = Ptx::from_binary(crate::processor::image(cubin)?);
+            return self.ctx.load_module(image).map_err(|e| crate::processor::refused(cubin, e));
+        }
         Ok(self.ctx.load_module(Ptx::from_binary(cubin.to_vec()))?)
+    }
+
+    /// The engine of `cpu/` stands where the card does (SPEC-LIT 81.18).
+    pub fn is_processor(&self) -> bool {
+        self.processor
     }
 
     pub fn sync(&self) -> Result<()> {
@@ -391,6 +409,9 @@ impl Gpu {
     where
         F: FnOnce(&Arc<CudaStream>) -> Result<()>,
     {
+        if self.processor {
+            return Err(Error::Config("-device cpu: a CUDA graph is a card's; the launches go one by one (SPEC-LIT 81.18)".into()));
+        }
         // One stream, so one capture. A nested `capture` would silently fold
         // the inner region into the outer graph and hand back `None`, which
         // reads as "the body launched nothing" - the most misleading answer

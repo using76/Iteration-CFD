@@ -26157,6 +26157,42 @@ same bytes: a puff of ammonia with cartesianMG and with DIC, with fields and che
 and in every third; closed heated rooms, Euler, `backward` and a mixture into which ammonia is let, whose `p0` rises from step to step; a steady run; a history and a run from a checkpoint; the
 refusals.
 
+### 81.18 The kernels on the processor (CPU-02)
+
+*Sources:* §20.18, §81.1, §81.16, §111.2 and §113 of this document; NVIDIA, *CUDA C++ Programming Guide* and *CUDA Driver API reference*, for what the words of the
+kernels and the calls of the driver mean. No GPL-licensed source was consulted.
+
+`ofgpu-vof -device cpu` runs its kernels on the processor's cores, with `-threads N` of them. The card is the default; one never takes the place of the other unasked.
+
+**One source of the laws.** The library of `cpu/` has the entry points of the CUDA driver and is loaded by its full path before the driver's first call. It holds units of
+`cuda/` compiled a second time by the host's C++ compiler, in both precisions and for three levels of instructions (SSE2, AVX2, AVX-512). No kernel was written again and no
+file of `cuda/` was changed. A module's image is the unit's name with a hash of `cuda/`: an engine built from other kernels is refused.
+
+**The units** are those that `ofgpu-vof` loads: `amg`, `field`, `fv`, `ke_variants`, `krylov`, `ldu`, `marangoni`, `momentum`, `monitor`, `precon`, `simple`,
+`solver`, `sst`, `timescheme`, `turbulence`, `vof` and the eight `vof_*`, `wallfunctions`. The others belong to other programs and are not there: whoever loads one is told the
+unit by its name, and a kernel that a unit has not is an error with the kernel's name.
+
+**The lanes of a block** run one after another, from the last to the first, each once through. The sums of `cuda/` go in halves: `__shfl_down_sync` or `__shfl_xor_sync` in a
+warp of 32, then an array in `__shared__` over the warps. What lane 0 takes at each halving comes from a higher lane, which has been; so its sum has the terms of the card's in the
+card's order, and the blocks are the card's own. The other lanes hold numbers that no kernel here uses. Four kernels do need every lane, `amgCoarseSolve`, `amgCoarseLu`,
+`cmgCoarsenTail` and `cmgTail`: they share loops out over one block with a barrier behind each, and one lane then does all of each loop. An array in `__shared__` that a kernel fills more
+than once is one array for each time. Variables a module keeps on the card
+(`kryStop`, the gas's of §20.21) are the module's own here too.
+
+**The answer** is the same bytes for every count of threads and every level of instructions. Against the card it differs in the last places, for two reasons: nvcc
+rounds a product and a sum once where it can (`-fmad`), the engine always twice; and `exp`, `log`, `pow` and their like are CUDA's there and `cpu/shim`'s here.
+A build with `OFGPU_SAME_MATH=1` takes both away from the card's side, for tests alone: with it every byte is the same. Without it no cubin changes.
+
+**Graphs.** A launch waits in no queue on the processor, so a graph would spare nothing. `-graph` with `-device cpu` is refused by name; cartesianMG, which records its cycle by
+itself on the card, goes by launches.
+
+**Memory.** §111.2's reading of the pool is of the engine's own allocations, and what is freed goes back at once. The banner names the processor, its threads and its instructions, and no
+memory of a card.
+
+**Refused by name**, before the first step: `-graph`; `-threads` without `-device cpu`; a unit that is not in the engine. AMGX and cuFFT are not choices of `ofgpu-vof`; GAMG (§20.10) runs.
+
+**Proof.** `tests/engine.rs`, through the program, on four shipped cases, and one of them with GAMG, at 1 and 20 steps, with the checkpoint among the files.
+
 ## 82. The mesh rebuild on the device — and the half of it that §75.8 named wrongly
 
 §75.8 measured what an adapt costs and found the CUDA graph was not it. Capture

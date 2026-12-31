@@ -574,7 +574,8 @@ impl CartesianMg {
 
     /// `z = M^-1 r` on level 0, with the blocks' parts of `r.z` in `rz`.
     fn cycle(&mut self, gpu: &Gpu) -> Result<()> {
-        if gpu.is_capturing() {
+        // Nor is anything gained by a graph on the processor (SPEC-LIT 81.18).
+        if gpu.is_capturing() || gpu.is_processor() {
             return self.launch_cycle(gpu);
         }
         if self.graph.is_none() {

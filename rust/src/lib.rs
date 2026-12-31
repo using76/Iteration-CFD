@@ -98,6 +98,7 @@ pub mod s2s;
 pub mod precon;
 pub mod precision;
 pub mod pressure;
+pub mod processor;
 pub mod progress;
 pub mod properties;
 pub mod function1;

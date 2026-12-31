@@ -69,6 +69,11 @@ impl Cores {
     }
 }
 
+/// The machine's memory, free and in all, bytes; zeros where the system does not say.
+pub fn memory() -> (usize, usize) {
+    system::memory()
+}
+
 /// Asks the system to run this thread on one of `cpus` when it can.
 pub fn stay_near(cpus: &[u32]) {
     if !cpus.is_empty() {
@@ -100,12 +105,28 @@ mod system {
         scheduling: u32,
         tag: u64,
     }
+    /// MEMORYSTATUSEX of sysinfoapi.h.
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatus {
+        size: u32,
+        load: u32,
+        total: u64,
+        free: u64,
+        _of_page_files: [u64; 5],
+    }
+    pub fn memory() -> (usize, usize) {
+        let mut m = MemoryStatus { size: size_of::<MemoryStatus>() as u32, ..Default::default() };
+        // SAFETY: the struct with its size, as the call asks.
+        if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { (0, 0) } else { (m.free as usize, m.total as usize) }
+    }
     #[link(name = "kernel32")]
     extern "system" {
         fn GetSystemCpuSetInformation(to: *mut c_void, len: u32, needs: *mut u32, process: *mut c_void, flags: u32) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
         fn GetCurrentThread() -> *mut c_void;
         fn GetCurrentProcessorNumber() -> u32;
+        fn GlobalMemoryStatusEx(to: *mut MemoryStatus) -> i32;
         fn SetThreadSelectedCpuSets(thread: *mut c_void, ids: *const u32, count: u32) -> i32;
     }
 
@@ -168,6 +189,11 @@ mod system {
                 Some(Cpu { id: n, core, cache, class })
             })
             .collect()
+    }
+    pub fn memory() -> (usize, usize) {
+        let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let of = |what: &str| text.lines().find_map(|l| l.strip_prefix(what)?.split_whitespace().next()?.parse::<usize>().ok()).unwrap_or(0) * 1024;
+        (of("MemAvailable:"), of("MemTotal:"))
     }
     pub fn current() -> Option<u32> {
         None

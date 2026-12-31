@@ -198,7 +198,8 @@ fn usage() {
          [-maxDeltaT dt]\n       \
          [-writeInterval W] [-noWrite] [-surge] [-a A] [-output LIST]\n       \
          [-restartWrite N] [-restartFrom FILE] [-reportEvery N]\n       \
-         [-forceSplitDouble] [-tankHistory] [-monitor FILE] [-graph]\n\
+         [-forceSplitDouble] [-tankHistory] [-monitor FILE] [-graph]\n       \
+         [-device gpu|cpu] [-threads N]\n\
          -forceSplitDouble: single build only - evaluate the VOF face pressure/gravity \
          force split in double precision, to cut the ~1e-5 m/s spurious velocity f32 \
          round-off leaves at a water/air density jump; a little slower. Off by default; \
@@ -212,6 +213,11 @@ fn usage() {
          -graph: send each step to the card as one CUDA graph; the same numbers, sooner on a mesh of up to some \
          hundred thousand cells or a card that other programs use. Refused beside what a graph cannot hold: the \
          single build, a turbulence closure, GAMG, ddt backward, nOuterCorrectors above 1 (SPEC-LIT 81.16).\n\
+         -device: where the kernels run, the card (gpu, the default) or the processor (cpu), which needs no NVIDIA \
+         card or driver and the engine of cpu/ beside the program; never one in place of the other unasked. No \
+         -graph with it (SPEC-LIT 81.18).\n\
+         -threads: threads of -device cpu, 1 to 1024; one for each physical core by default. The numbers are the \
+         same for any count.\n\
          {}",
         ofgpu::io::contract::PERMISSIVE_USAGE
     );
@@ -295,6 +301,7 @@ fn parse(args: &[String]) -> Result<Options> {
             // Set before any dictionary is opened, so every rejection this run
             // makes sees the same policy.
             "-permissive" => ofgpu::io::contract::set_permissive(true),
+            other if ofgpu::processor::option(other, || next_arg(args, &mut i))? => {}
             other => {
                 usage();
                 return Err(Error::Config(format!("unknown option {other}")));
@@ -302,6 +309,7 @@ fn parse(args: &[String]) -> Result<Options> {
         }
         i += 1;
     }
+    ofgpu::processor::check(o.graph)?;
 
     Ok(o)
 }

@@ -1118,6 +1118,10 @@ pub fn precision_name() -> &'static str {
 /// `ofgpu k-epsilon | <device> sm_<cc> | <n> MiB | precision double`.
 pub fn device_banner(gpu: &Gpu, tag: &str) -> Result<String> {
     let ctx = gpu.ctx();
+    if gpu.is_processor() {
+        // The engine's name says the threads and the instructions; no memory of a card.
+        return Ok(format!("ofgpu {tag} | {} | precision {}", ctx.name()?, precision_name()));
+    }
     let (major, minor) = ctx.compute_capability()?;
     let total = ctx.total_mem()?;
 
@@ -1126,7 +1130,7 @@ pub fn device_banner(gpu: &Gpu, tag: &str) -> Result<String> {
         ctx.name()?,
         total >> 20,
         precision_name()
-    ))
+    ) + if env!("OFGPU_SAME_MATH_BUILD") == "1" { " | OFGPU_SAME_MATH, for tests" } else { "" })
 }
 
 /// Resident device memory on the whole card, `total - free` from

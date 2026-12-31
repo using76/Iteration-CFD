@@ -33,6 +33,24 @@ pub struct RawSet {
     count: u32,
     constants: *mut u8,
     bytes: u64,
+    globals: *const RawGlobal,
+    global_count: u64,
+}
+/// `GlobalRow`: a `__device__` variable, which the kernels write.
+#[repr(C)]
+struct RawGlobal {
+    name: *const c_char,
+    at: *mut u8,
+    bytes: u64,
+}
+impl RawSet {
+    fn globals(&self) -> &'static [RawGlobal] {
+        if self.global_count == 0 {
+            return &[];
+        }
+        // SAFETY: a static table of the shim's, of so many rows.
+        unsafe { std::slice::from_raw_parts(self.globals, self.global_count as usize) }
+    }
 }
 // SAFETY: tables of constants; `constants` is written under `RUN` alone.
 unsafe impl Sync for RawKernel {}
@@ -144,21 +162,45 @@ static RUN: Mutex<[(u64, u64); SETS.len()]> = Mutex::new([(0, 0); SETS.len()]);
 
 fn raw(set: usize) -> &'static RawSet {
     // SAFETY: the shim's functions return the address of a static table.
-    unsafe { &*SETS[set].1[level() as usize]() }
+    unsafe { &*SETS[set].2[level() as usize]() }
 }
 
 impl Module {
-    pub fn load(name: &CStr) -> Option<Box<Self>> {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
+    /// The place of a set by its name, and the hash of the sources it is of.
+    pub fn find(name: &CStr) -> Option<(usize, u64)> {
         let set = SETS.iter().position(|s| Some(s.0) == name.to_str().ok())?;
+        Some((set, SETS[set].1))
+    }
+
+    pub fn load(set: usize) -> Box<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         let bytes = raw(set).bytes as usize;
-        let mut constants = vec![0u64; bytes.div_ceil(8)].into_boxed_slice();
+        // A set has constants or variables, not both.
+        let room = bytes + raw(set).globals().iter().map(|g| g.bytes as usize).sum::<usize>();
+        let mut constants = vec![0u64; room.div_ceil(8)].into_boxed_slice();
         let at = constants.as_mut_ptr() as u64;
         let m = Box::new(Self {
             set, id: NEXT.fetch_add(1, Relaxed), constants: Mutex::new(constants), at, bytes, version: AtomicU64::new(1), functions: Mutex::default(),
         });
         MODULES.lock().unwrap().push(&raw const *m as usize);
-        Some(m)
+        m
+    }
+
+    /// The variables of its kernels: into it, or back into them.
+    ///
+    /// # Safety
+    /// No kernel of its set runs.
+    unsafe fn move_globals(&self, out: bool) {
+        let mut mine = self.at as *mut u8;
+        for g in raw(self.set).globals() {
+            let n = g.bytes as usize;
+            if out {
+                std::ptr::copy_nonoverlapping(g.at, mine, n);
+            } else {
+                std::ptr::copy_nonoverlapping(mine, g.at, n);
+            }
+            mine = mine.add(n);
+        }
     }
 
     /// Where the constants lie, for the host to write.
@@ -222,6 +264,9 @@ pub fn written(at: u64, len: usize) {
     }
 }
 
+/// Parameters of a kernel at most; vofIlEnergy has near forty.
+const MOST_PARAMS: usize = 64;
+
 /// A launch with its parameters copied, as a graph keeps it.
 #[derive(Clone)]
 pub struct Launch {
@@ -242,7 +287,7 @@ impl Launch {
         let k = (*function).kernel;
         let blocks: u64 = grid.iter().map(|v| u64::from(*v)).product();
         // The lanes that lanes.h has room for, in whole warps where there are more than one.
-        if blocks > u64::from(MOST_BLOCKS) || block[2] != 1 || u64::from(block[0]) * u64::from(block[1]) > 512 {
+        if blocks > u64::from(MOST_BLOCKS) || block[2] != 1 || u64::from(block[0]) * u64::from(block[1]) > 512 || k.params as usize > MOST_PARAMS {
             return None;
         }
         let (mut all, mut starts) = (Vec::new(), Vec::new());
@@ -262,11 +307,21 @@ impl Launch {
         let mut held = RUN.lock().unwrap();
         let want = (m.id, m.version.load(Relaxed));
         if held[m.set] != want {
-            // SAFETY: no kernel runs, and both sides have `bytes`.
-            unsafe { std::ptr::copy_nonoverlapping(m.at as *const u8, raw(m.set).constants, m.bytes) };
+            // SAFETY: no kernel runs, and both sides have `bytes`; a module leaves the list before it goes.
+            unsafe {
+                if m.bytes > 0 {
+                    std::ptr::copy_nonoverlapping(m.at as *const u8, raw(m.set).constants, m.bytes);
+                } else if held[m.set].0 != m.id && !raw(m.set).globals().is_empty() {
+                    let modules = MODULES.lock().unwrap();
+                    if let Some(was) = modules.iter().map(|w| &*(*w as *const Module)).find(|w| w.id == held[m.set].0) {
+                        was.move_globals(true);
+                    }
+                    m.move_globals(false);
+                }
+            }
             held[m.set] = want;
         }
-        let mut params = [std::ptr::null::<c_void>(); 16];
+        let mut params = [std::ptr::null::<c_void>(); MOST_PARAMS];
         for (p, s) in params.iter_mut().zip(&self.starts) {
             *p = self.params[*s..].as_ptr().cast();
         }
@@ -294,6 +349,7 @@ mod tests {
     /// A kernel that the shim's list forgets is found only when it is launched.
     #[test]
     fn every_kernel_of_the_sources_is_in_the_table() {
+        // Those of rust/ are listed by build.rs from the sources themselves.
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ultrafast-mode/cuda");
         let mut names: Vec<String> = Vec::new();
         for f in std::fs::read_dir(dir).unwrap() {
@@ -302,7 +358,7 @@ mod tests {
         }
         names.sort();
         assert!(names.len() > 50, "{names:?}");
-        for (set, named) in SETS.iter().enumerate() {
+        for (set, named) in SETS.iter().enumerate().filter(|s| s.1.0.starts_with("uf")) {
             let r = raw(set);
             // SAFETY: the shim's table.
             let mut has: Vec<String> = (0..r.count as usize).map(|k| unsafe { CStr::from_ptr((*r.kernels.add(k)).name) }.to_str().unwrap().into()).collect();
@@ -316,7 +372,7 @@ mod tests {
     #[test]
     fn a_kernel_that_asks_too_often_is_stopped_by_name() {
         if std::env::var_os("CPU_ASKS").is_some() {
-            let m = Module::load(c"uf").unwrap();
+            let m = Module::load(Module::find(c"uf").unwrap().0);
             // SAFETY: a kernel without parameters.
             unsafe { Launch::new(m.function(c"asksTooOften").unwrap(), [4, 1, 1], [32, 8, 1], std::ptr::null()) }.unwrap().run();
             panic!("it went on");

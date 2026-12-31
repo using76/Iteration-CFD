@@ -31,6 +31,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::ptr::{null_mut, NonNull};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 
 use graph::{Graph, Node};
@@ -96,6 +97,17 @@ pub unsafe extern "C" fn cuDeviceGet(dev: *mut c_int, ordinal: c_int) -> c_int {
     *dev = 0;
     if ordinal == 0 { SUCCESS } else { INVALID_DEVICE }
 }
+/// The memory of the machine.
+#[no_mangle]
+pub unsafe extern "C" fn cuDeviceTotalMem_v2(bytes: *mut usize, _dev: c_int) -> c_int {
+    *bytes = cores::memory().1;
+    SUCCESS
+}
+#[no_mangle]
+pub unsafe extern "C" fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> c_int {
+    (*free, *total) = cores::memory();
+    SUCCESS
+}
 /// Every attribute is 0: no memory pools, and no size to rely on.
 #[no_mangle]
 pub unsafe extern "C" fn cuDeviceGetAttribute(v: *mut c_int, _what: c_int, _dev: c_int) -> c_int {
@@ -114,6 +126,10 @@ pub extern "C" fn cuDevicePrimaryCtxRelease_v2(_dev: c_int) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn cuCtxGetCurrent(ctx: *mut *mut c_void) -> c_int {
     *ctx = CURRENT.get();
+    SUCCESS
+}
+#[no_mangle]
+pub extern "C" fn cuCtxSynchronize() -> c_int {
     SUCCESS
 }
 #[no_mangle]
@@ -160,12 +176,12 @@ pub unsafe extern "C" fn cuModuleLoadData(module: *mut *mut Module, image: *cons
         return INVALID_IMAGE;
     }
     let name = CStr::from_ptr(image.add(MAGIC.len()).cast());
+    let Some((set, sources)) = Module::find(name) else { return NOT_FOUND };
     let hash = CStr::from_ptr(image.add(MAGIC.len() + name.count_bytes() + 1).cast());
-    if hash.to_str().ok().and_then(|h| u64::from_str_radix(h, 16).ok()) != Some(kernels::SOURCES) {
+    if hash.to_str().ok().and_then(|h| u64::from_str_radix(h, 16).ok()) != Some(sources) {
         return OTHER_SOURCES;
     }
-    let Some(m) = Module::load(name) else { return NOT_FOUND };
-    *module = Box::into_raw(m);
+    *module = Box::into_raw(Module::load(set));
     SUCCESS
 }
 #[no_mangle]
@@ -197,6 +213,8 @@ pub unsafe extern "C" fn cuModuleGetGlobal_v2(at: *mut u64, bytes: *mut usize, m
 // ---- memory: the machine's -----------------------------------------------------
 
 static MEMORY: Mutex<Option<HashMap<usize, Layout>>> = Mutex::new(None);
+/// Bytes the program holds as the device's, and the most it ever did.
+static HELD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 const MARGIN: usize = 256;
 
@@ -244,10 +262,16 @@ pub unsafe extern "C" fn cuMemAlloc_v2(at: *mut u64, bytes: usize) -> c_int {
         return INVALID_VALUE;
     }
     *at = take(bytes) as u64;
-    if *at == 0 { OUT_OF_MEMORY } else { SUCCESS }
+    if *at == 0 {
+        return OUT_OF_MEMORY;
+    }
+    HELD[1].fetch_max(HELD[0].fetch_add(bytes as u64, Relaxed) + bytes as u64, Relaxed);
+    SUCCESS
 }
 #[no_mangle]
 pub unsafe extern "C" fn cuMemFree_v2(at: u64) -> c_int {
+    let bytes = MEMORY.lock().unwrap().as_ref().and_then(|m| m.get(&(at as usize))).map_or(0, |l| l.size() - 2 * MARGIN);
+    HELD[0].fetch_sub(bytes as u64, Relaxed);
     give_back(at as usize)
 }
 #[no_mangle]
@@ -255,9 +279,46 @@ pub unsafe extern "C" fn cuMemAllocHost_v2(p: *mut *mut c_void, bytes: usize) ->
     *p = take(bytes.max(1)).cast();
     if (*p).is_null() { OUT_OF_MEMORY } else { SUCCESS }
 }
+/// The flags say how a card would reach it.
+#[no_mangle]
+pub unsafe extern "C" fn cuMemHostAlloc(p: *mut *mut c_void, bytes: usize, _flags: u32) -> c_int {
+    cuMemAllocHost_v2(p, bytes)
+}
 #[no_mangle]
 pub unsafe extern "C" fn cuMemFreeHost(p: *mut c_void) -> c_int {
     give_back(p as usize)
+}
+/// Not a pool the program could take from, for the device says it has none: what
+/// `cuMemPoolGetAttribute` tells is of the allocations above.
+#[no_mangle]
+pub unsafe extern "C" fn cuDeviceGetMemPool(pool: *mut *mut c_void, _dev: c_int) -> c_int {
+    token(pool)
+}
+#[no_mangle]
+pub unsafe extern "C" fn cuMemPoolGetAttribute(_pool: *mut c_void, what: c_int, v: *mut u64) -> c_int {
+    *v = match what {
+        4 => 0, // RELEASE_THRESHOLD: what is freed goes back at once
+        5 | 7 => HELD[0].load(Relaxed), // RESERVED_MEM_CURRENT, USED_MEM_CURRENT
+        6 | 8 => HELD[1].load(Relaxed), // their highest
+        _ => return NOT_SUPPORTED,
+    };
+    SUCCESS
+}
+#[no_mangle]
+pub unsafe extern "C" fn cuMemsetD8Async(at: u64, v: u8, n: usize, _stream: *mut c_void) -> c_int {
+    cuMemsetD8_v2(at, v, n)
+}
+#[no_mangle]
+pub unsafe extern "C" fn cuMemcpyHtoDAsync_v2(to: u64, from: *const c_void, bytes: usize, _stream: *mut c_void) -> c_int {
+    copy(to as *mut u8, from.cast(), bytes)
+}
+#[no_mangle]
+pub unsafe extern "C" fn cuMemcpyDtoD_v2(to: u64, from: u64, bytes: usize) -> c_int {
+    copy(to as *mut u8, from as *const u8, bytes)
+}
+#[no_mangle]
+pub unsafe extern "C" fn cuMemcpyDtoDAsync_v2(to: u64, from: u64, bytes: usize, _stream: *mut c_void) -> c_int {
+    copy(to as *mut u8, from as *const u8, bytes)
 }
 #[no_mangle]
 pub unsafe extern "C" fn cuMemsetD8_v2(at: u64, v: u8, n: usize) -> c_int {
@@ -320,6 +381,10 @@ pub extern "C" fn cuEventDestroy_v2(_event: *mut c_void) -> c_int {
 }
 #[no_mangle]
 pub extern "C" fn cuEventRecord(_event: *mut c_void, _stream: *mut c_void) -> c_int {
+    SUCCESS
+}
+#[no_mangle]
+pub extern "C" fn cuEventQuery(_event: *mut c_void) -> c_int {
     SUCCESS
 }
 #[no_mangle]

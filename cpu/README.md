@@ -1,22 +1,23 @@
 # ofgpu-cpu: 같은 커널을 프로세서에서
 
-`ofgpu-ultrafast`의 계산을 NVIDIA 그래픽카드 없이 프로세서 코어에서 돌리는 엔진입니다.
-식은 다시 쓰지 않았습니다. `ultrafast-mode/cuda`의 커널 소스를 C++ 컴파일러로 한 번 더 컴파일합니다.
+`ofgpu-ultrafast`와 `ofgpu-vof`의 계산을 NVIDIA 그래픽카드 없이 프로세서 코어에서 돌리는 엔진입니다.
+식은 다시 쓰지 않았습니다. `ultrafast-mode/cuda`와 `rust/cuda`의 커널 소스를 C++ 컴파일러로 한 번 더 컴파일합니다.
 
 ## 빌드와 실행
 
 Visual Studio C++ 빌드 도구(nvcc가 이미 쓰는 `cl.exe`)와 Rust가 필요합니다. x86-64 전용입니다.
-이 엔진의 빌드에 CUDA 툴킷은 필요 없습니다. `ofgpu-ultrafast`의 빌드에는 여전히 필요합니다.
+이 엔진의 빌드에 CUDA 툴킷은 필요 없습니다. 두 프로그램의 빌드에는 여전히 필요합니다.
 
 ```
 cd cpu
 cargo build --release
 ../ultrafast-mode/target/release/ofgpu-ultrafast ../cases/sloshingTank.jsonc -device cpu
+../rust/target/release/ofgpu-vof ../cases/sloshingTank.jsonc -device cpu
 ```
 
 | 옵션, 환경 변수 | 뜻 |
 |---|---|
-| `-device gpu\|cpu` | 그래픽카드(기본) 또는 프로세서. 실행, `verify`, `map`에 씁니다. `fluid`는 어느 장치도 쓰지 않습니다 |
+| `-device gpu\|cpu` | 그래픽카드(기본) 또는 프로세서. `ofgpu-vof`와, `ofgpu-ultrafast`의 실행, `verify`, `map`에 씁니다. `fluid`는 어느 장치도 쓰지 않습니다 |
 | `-threads N` | 스레드 수. 기본은 물리 코어 수(두 종류의 코어가 있으면 빠른 쪽) |
 | `OFGPU_CPU_LEVEL=base\|avx2` | 명령어 수준을 낮춤. 기본은 이 프로세서가 할 수 있는 가장 높은 것(SSE2, AVX2, AVX-512) |
 | `OFGPU_CPU_ENGINE` | 엔진 파일의 경로 |
@@ -30,13 +31,15 @@ cargo build --release
 ## 어떻게 맞물리는가
 
 - 엔진은 CUDA 드라이버와 같은 이름의 함수를 가진 라이브러리입니다. 프로그램이 전체 경로로 먼저 열어 두면,
-  `cudarc`가 `nvcuda`를 찾을 때 이미 열린 이것을 받습니다. 그래서 `solver.rs`는 하나입니다.
+  `cudarc`가 `nvcuda`를 찾을 때 이미 열린 이것을 받습니다. 그래서 솔버의 코드는 하나입니다.
 - `-device cpu`가 없으면 엔진을 열지 않고, 있으면 드라이버를 열지 않습니다. 한쪽이 안 된다고 다른 쪽으로 바꾸지도 않습니다.
 - 프로그램과 엔진은 커널 소스의 표식(해시)을 서로 맞춰 봅니다. 다르면 엔진을 다시 빌드하라고 말합니다.
 - `shim/`이 CUDA C++의 낱말을 프로세서의 것으로 바꿉니다. 한 블록의 스레드는 "레인"으로, 끝에서부터 하나씩 돕니다.
   합은 0번 레인이 마지막에 그래픽카드와 같은 순서로 더합니다(`shim/lanes.h`).
 - 시간이 많이 드는 커널은 한 줄의 셀을 한꺼번에 계산하는 짝이 따로 있습니다(`shim/twins.h`, `flow_twins.h`, `step_twins.h`).
   연산과 순서는 공통 소스와 같고, 한 줄에 드문 경우는 공통 소스가 그 셀만 맡습니다. `tests/engine.rs`의 G7이 무작위 필드로 둘을 비트까지 맞춰 봅니다.
+- `ofgpu-vof`의 유닛은 `build.rs`의 `UNITS`에 있고, 커널 목록은 소스에서 읽어 만듭니다. 두 정밀도(`fv.f64`, `fv.f32`)로 들어갑니다.
+  다른 `rust/` 프로그램만 쓰는 유닛은 넣지 않았고, 불러오면 그 이름으로 오류가 납니다. 아직 짝은 없습니다. 규칙은 [`../rust/SPEC-LIT.md`](../rust/SPEC-LIT.md) 81.18절에 있습니다.
 - 스레드는 저마다 같은 블록을 맡고, 먼저 끝나면 남의 것을 나눕니다. 한 캐시(L3)에 드는 수라면 그 캐시의 코어를 부탁하되 고정하지는 않습니다.
 
 ## 답이 같은가
@@ -51,6 +54,12 @@ cargo build --release
 cd ultrafast-mode
 OFGPU_SAME_MATH=1 CARGO_TARGET_DIR=<다른 폴더> cargo test --test engine
 ```
+
+`ofgpu-vof`는 한 가지가 더 다릅니다. nvcc는 곱과 합을 한 번에 반올림하는 명령(FMA)을 쓰고 이 엔진은 쓰지 않습니다.
+`rust/`에서 `OFGPU_SAME_MATH=1`은 함수와 이것을 함께 맞춥니다. 그러면 f64와 single에서 배포 케이스 넷과 GAMG 하나가 1스텝, 20스텝 뒤에 체크포인트까지 바이트로 같습니다.
+배포되는 커널끼리는 그만큼 다릅니다. f64로 20스텝 뒤 셀 속도의 가장 큰 차이는 `damBreak` 1.0e-6 m/s(가장 빠른 셀 0.47), `nitrogenTankAccurate` 1.0e-8(0.0092), `closedNitrogenTank` 1.0e-12(0.0069),
+`sloshingTank` 3.9e-5(9.3e-4, 물이 거의 멈춰 있을 때)입니다. 마지막 것은 압력 해의 허용 오차가 남긴 것으로, 허용 오차를 1e-12로 조이면 1.0e-9가 됩니다.
+single은 더 다릅니다. `nitrogenTankAccurate`에서 셀 속도가 8.4e-3 m/s까지 다른데(가장 빠른 셀 0.0090), 그래픽카드의 single과 f64도 9.1e-3만큼 다릅니다. 거의 멈춘 탱크의 속도를 single로 읽지 마세요.
 
 ## 얼마나 빠른가, 언제 그래픽카드인가
 
@@ -73,6 +82,18 @@ OFGPU_SAME_MATH=1 CARGO_TARGET_DIR=<다른 폴더> cargo test --test engine
 - **그래픽카드가 비어 있으면** 훨씬 일찍 갈립니다. 빈 카드는 40만 셀의 물을 초당 605~1,165 스텝 풉니다([`../ultrafast-mode/README.md`](../ultrafast-mode/README.md)의 "속도와 정확도"). 이 비교는 빈 카드에서 다시 재지 않았습니다.
 - 셀이 적으면 스레드를 늘려도 빨라지지 않습니다. 2천 셀에는 4~8개면 됩니다.
 
+### `ofgpu-vof`
+
+출렁이는 물탱크, `cartesianMG`, f64. 초당 스텝 수이며 번갈아 세 번 잰 가운뎃값입니다. 재는 동안 다른 일로 프로세서는 94~100 %, 그래픽카드는 93~100 % 차 있었습니다.
+
+| 셀 | 그래픽카드 | 그래픽카드 `-graph` | 1스레드 | 8스레드 |
+|---|---|---|---|---|
+| 2천 | 12 | 144 | 93 | 173 |
+| 5만 | 7.2 | 41 | 2.9 | 6.0 |
+| 40만 | 7.1 | 8.4 | 0.3 | 1.0 |
+
+이렇게 붐빌 때 40만 셀에서 8스레드는 1스레드의 3.0~3.3배입니다. 목표 5배에는 못 미쳤습니다. 여러 셀을 한꺼번에 계산하는 코드는 이 프로그램의 커널에 아직 없습니다.
+
 ## 아직 없는 것
 
-`rust/`의 프로그램(`ofgpu-vof` 등)은 아직 이 엔진으로 돌지 않습니다. 리눅스용 코드는 있으나 돌려 보지 않았습니다.
+`rust/`에서는 `ofgpu-vof`만 이 엔진으로 돕니다. `-graph`는 `-device cpu`와 함께 쓰지 못합니다. 리눅스용 코드는 있으나 돌려 보지 않았습니다.
