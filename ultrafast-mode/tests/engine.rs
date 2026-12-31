@@ -8,7 +8,8 @@
 //! The gates of the processor's engine (cpu/README.md): G1, it against the card,
 //! every field and every number after one step and after about fifty; G2, the
 //! same bytes for any count of threads and any level of instructions; G6, it runs
-//! where there is no card and never opens the driver.
+//! where there is no card and never opens the driver; G7, its kernels that do a
+//! row of lanes at once against the common source of each.
 //!
 //! A process has one device, so each run is a process of its own: this program
 //! again, for its test `child` alone.
@@ -25,7 +26,8 @@ use std::process::Command;
 
 use common::*;
 use ofgpu_ultrafast::abi::{Ctl, Row};
-use ofgpu_ultrafast::case::Case;
+use ofgpu_ultrafast::case::{Case, Thermal};
+use ofgpu_ultrafast::program::Arg;
 use ofgpu_ultrafast::program_name;
 use ofgpu_ultrafast::solver::{Options, Solver};
 
@@ -91,6 +93,14 @@ fn case(name: &str) -> Case {
             rounded("warmHydrogenTank.jsonc", r#", "T": { "type": "externalConvection", "h": 0.05, "TInf": 300, "wall": { "rhoCpDelta": 1200 } }"#)
         },
         "boiling walls" => shipped("warmHydrogenTank.jsonc", [36, 24, 24]),
+        // For the twins alone: heat through every side of a box, held on some and stated on others.
+        "held walls" => {
+            let mut c = tank_of(&FLUIDS[0], [1.0, 0.5, 0.5], [40, 20, 20], 1.0, "").case();
+            let q = c.heat.as_mut().unwrap();
+            q.sides = [Thermal::Held(80.0), Thermal::Flux(50.0), Thermal::Insulated, Thermal::Held(75.0), Thermal::Flux(-20.0), Thermal::Held(79.0)];
+            c
+        }
+        "open and hot" => Tank { open: true, ..tank_of(&FLUIDS[0], [1.0, 0.5, 0.5], [45, 21, 11], 1.0, "") }.case(),
         n => panic!("{n}?"),
     }
 }
@@ -278,4 +288,164 @@ fn g6_the_driver_stays_shut() {
     let all: Vec<String> = String::from_utf8_lossy(&o.stdout).lines().map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect();
     println!("[G6] NVIDIA's names in the process: {all:?}");
     assert!(all.len() == 1 && all[0].ends_with("nvcuda.dll") && !all[0].contains("system32") && !all[0].contains("driverstore"), "{all:?}");
+}
+
+// ---- the twins ------------------------------------------------------------------
+
+/// Numbers in [0, 1), the same in every run (a linear congruence).
+struct Dice(u64);
+impl Dice {
+    fn throw(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 40) as f32 / (1u64 << 24) as f32
+    }
+    fn below(&mut self, n: usize) -> usize {
+        (self.throw() * n as f32) as usize
+    }
+    /// A velocity or a flux: often none, up to `most` either way.
+    fn signed(&mut self, most: f32) -> f32 {
+        if self.below(6) == 0 { 0.0 } else { most * (2.0 * self.throw() - 1.0) }
+    }
+    /// Liquid's share: full, empty, a trace, over full, or between.
+    fn share(&mut self) -> f32 {
+        match self.below(10) {
+            0..=2 => 0.0,
+            3..=5 => 1.0,
+            6 => 5e-7,
+            7 => 1.0 + 3e-7 * self.throw(),
+            _ => self.throw(),
+        }
+    }
+}
+fn put<T>(at: u64, v: &[T]) {
+    // SAFETY: `at` is one of the device's arrays, as long as `v` at least.
+    let r = unsafe { cudarc::driver::sys::cuMemcpyHtoD_v2(at, v.as_ptr().cast(), size_of_val(v)) };
+    assert_eq!(r, cudarc::driver::sys::CUresult::CUDA_SUCCESS);
+}
+fn get(at: u64, bytes: usize) -> Vec<u8> {
+    let mut v = vec![0u8; bytes];
+    // SAFETY: as above.
+    let r = unsafe { cudarc::driver::sys::cuMemcpyDtoH_v2(v.as_mut_ptr().cast(), at, bytes) };
+    assert_eq!(r, cudarc::driver::sys::CUresult::CUDA_SUCCESS);
+    v
+}
+fn mark(h: u64, v: &[u8]) -> u64 {
+    v.iter().fold(h, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3))
+}
+
+/// Fields that no run would have, so that every row has every branch.
+fn scramble(s: &Solver, dice: &mut Dice) {
+    let g = &s.g;
+    let full = s.field(g.p).unwrap().len();
+    let fill = |at: u64, len: usize, f: &mut dyn FnMut() -> f32| if at != 0 { put(at, &(0..len).map(|_| f()).collect::<Vec<f32>>()) };
+    for l in &g.l[..g.nlev as usize] {
+        let len = (l.s[2] * (l.n[2] + g.three)) as usize;
+        for b in l.b { fill(b, len, &mut || dice.throw().max(0.2) - 0.2); }
+        fill(l.di, len, &mut || if dice.below(9) == 0 { 0.0 } else { dice.throw() });
+        for a in [l.r, l.x, l.t] { fill(a, len, &mut || dice.signed(1.0)); }
+    }
+    for a in g.a.into_iter().chain(g.real) { fill(a, full, &mut || dice.share()); }
+    for v in g.u.into_iter().chain(g.q[0]).chain(g.q[1]) { fill(v, full, &mut || dice.signed(1.5)); }
+    for v in [g.f, g.p, g.pd, g.ap] { fill(v, full, &mut || dice.signed(0.2)); }
+    // Where the divergence is asked for; and half steps, of which many cells have none.
+    fill(g.phi, full, &mut || if dice.below(2) == 0 { 0.0 } else { dice.signed(0.3) });
+    for v in [g.l[0].x, g.l[0].t, g.ap] { fill(v, full, &mut || if dice.below(3) == 0 { 1e30 } else { dice.signed(0.1) }); }
+    // Heat: even stretches, so that some rows have nothing to do, and jumps.
+    for t in g.th[0].into_iter().chain(g.th[1]).chain([g.th0]) {
+        let mut now = 0.0;
+        fill(t, full, &mut || { if dice.below(12) == 0 { now = dice.signed(3.0); } now });
+    }
+    fill(g.src, full, &mut || if dice.below(3) == 0 { dice.signed(1e-3) } else { 0.0 });
+    put(g.c, &(0..full).map(|_| [0u8, 1, 1, 3, 4, 5, 7, 0][dice.below(8)] & if g.src != 0 { 7 } else { 1 }).collect::<Vec<u8>>());
+}
+
+/// The kernels that have a twin, on such fields, each launch with its mark.
+/// Does nothing unless the gate below started it.
+#[test]
+fn twin_child() {
+    let Ok(to) = std::env::var("UF_TWINS") else { return };
+    let (path, name) = to.split_once('|').unwrap();
+    let s = Solver::new(case(name), Options::default()).unwrap();
+    let (g, mut dice, mut lines) = (&s.g, Dice(name.len() as u64), Vec::new());
+    let grid = |n: [i32; 3]| [(n[0] as u32).div_ceil(32), (n[1] as u32).div_ceil(8), n[2] as u32];
+    let faces = |n: [i32; 3]| grid([n[0] + 1, n[1] + 1, if g.three == 1 { n[2] + 1 } else { 1 }]);
+    let nd = if g.three == 1 { 3 } else { 2 };
+    let (parts, many) = (s.parts() as usize, if g.heat == 1 { 15 } else { 10 });
+    let mut go = |name: &'static str, on: [u32; 3], block: [u32; 3], args: &[i32], dice: &mut Dice| {
+        scramble(&s, dice);
+        let mut c = s.control().unwrap();
+        (c.pairs, c.dt, c.kick, c.dt_prev) = (1 + dice.below(2) as i32, 0.01, 0.01, 0.01 * dice.below(2) as f64);
+        (c.lam, c.fkick, c.alpha, c.beta) = (0.3 * g.hmin, 0.01, 0.7, 0.4);
+        (c.fg, c.phi0) = ([0.3, -9.7, 0.9], 1.7);
+        (c.fw, c.fwd) = if dice.below(3) == 0 { ([0.0; 3], [0.0; 3]) } else { ([0.2, -0.3, 0.5], [0.7, 0.1, -0.4]) };
+        (c.gas.flow, c.gas.surf) = (400.0, [0.02, -0.03]);
+        s.write_control(&c).unwrap();
+        put(g.part, &vec![0.0f64; 4 * parts]);
+        put(g.ipart, &vec![0i64; many * parts]);
+        if g.heat == 1 { put(g.awake, &(0..parts).map(|_| dice.below(2) as i32).collect::<Vec<_>>()); }
+        s.launch(name, on, block, &args.iter().map(|a| Arg::I(*a)).collect::<Vec<_>>()).unwrap();
+        let pool = s.pool().unwrap();
+        assert!(pool.iter().all(|v| !v.is_nan()), "{name} {args:?} makes numbers that are none");
+        let mut h = mark(0xcbf2_9ce4_8422_2325, bytes(&pool));
+        h = mark(mark(h, &get(g.c, s.field(g.p).unwrap().len())), &get(g.part, 32 * parts));
+        h = mark(h, &get(g.ipart, 8 * many * parts));
+        lines.push(format!("{name} {args:?} {:016x}", mark(h, bytes(&[s.control().unwrap()]))));
+    };
+    const B: [u32; 3] = [32, 8, 1];
+    for _ in 0..3 {
+        for v in 0..g.nlev {
+            let n = g.l[v as usize].n;
+            go("down", grid(n), B, &[v], &mut dice);
+            go("upLast", grid(n), B, &[v], &mut dice);
+            if v + 1 < g.nlev {
+                go("restriction", grid(g.l[v as usize + 1].n), B, &[v + 1], &mut dice);
+                go("up", grid(n), B, &[v], &mut dice);
+            }
+        }
+        go("tail", [1, 1, 1], [512, 1, 1], &[], &mut dice);
+        let (cells, all) = (grid(g.l[0].n), faces(g.l[0].n));
+        for k in ["upLastDot", "cgDirection", "cgUpdate"] { go(k, cells, B, &[], &mut dice); }
+        for k in ["pressureSetup", "courant", "tankSums"] { go(k, cells, B, &[], &mut dice); }
+        if g.heat == 1 { go("evaporate", cells, B, &[], &mut dice); }
+        for k in ["predictor", "project"] { go(k, all, B, &[], &mut dice); }
+        for d in 0..nd {
+            for (src, a, b) in [(0, 0, 0), (1, 1, 1), (0, 1, 1), (1, 0, 1)] {
+                go("liquidFlux", all, B, &[d, src, a], &mut dice);
+                if g.heat == 1 { go("transportHeat", all, B, &[d, src, a, b], &mut dice) } else { go("transport", all, B, &[d, src, b], &mut dice) }
+                if g.walls == 0 { continue; }
+                let list = [((g.nears[d as usize + 1] - g.nears[d as usize]) as u32).div_ceil(128).max(1), 1, 1];
+                if g.heat == 1 { go("transportHeatNear", list, [128, 1, 1], &[d, src, a, b], &mut dice) } else { go("transportNear", list, [128, 1, 1], &[d, src, b], &mut dice) }
+            }
+        }
+    }
+    std::fs::write(path, lines.join("\n")).unwrap();
+}
+
+/// The twins of cpu/shim against the kernels they stand for: the same bits on
+/// fields that take every branch, at every level.
+#[test]
+fn g7_twins() {
+    let dir = scratch("twins");
+    let mut missed = Vec::new();
+    for (name, _) in CASES.into_iter().chain([("held walls", 0.0), ("open and hot", 0.0)]) {
+        let run = |tag: &str, env: &[(&str, &str)]| {
+            let file = dir.join(format!("{name}-{tag}").replace(' ', "_"));
+            let mut c = Command::new(std::env::current_exe().unwrap());
+            c.args(["twin_child", "--exact", "--nocapture"]).env("OFGPU_DEVICE", "cpu").env("UF_TWINS", format!("{}|{name}", file.display()));
+            let o = c.envs(env.iter().copied()).output().unwrap();
+            assert!(o.status.success(), "{name}, {tag}: {}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            std::fs::read_to_string(file).unwrap()
+        };
+        let plain = run("plain", &[("OFGPU_CPU_PLAIN", "1")]);
+        for level in ["base", "avx2", "avx512"] {
+            let twin = run(level, &[("OFGPU_CPU_LEVEL", level)]);
+            let mut wrong: Vec<&str> = plain.lines().zip(twin.lines()).filter(|(a, b)| a != b).map(|(a, _)| a.rsplit_once(' ').unwrap().0).collect();
+            wrong.dedup();
+            println!("[G7] {name}, {level}: {} launches, {}", twin.lines().count(), if wrong.is_empty() { "the same bits".into() } else { format!("OTHER BITS: {wrong:?}") });
+            if !wrong.is_empty() || plain.lines().count() != twin.lines().count() {
+                missed.push(format!("{name}, {level}"));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{missed:?}");
 }

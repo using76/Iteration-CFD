@@ -14,7 +14,9 @@ struct KernelRow {
     void (*run)(void *const *params, const unsigned *grid, const unsigned *block, unsigned first, unsigned last);
     const unsigned *sizes; // of the parameters, bytes
     unsigned params;
+    void (*twin)(void *const *params, const unsigned *grid, const unsigned *block, unsigned first, unsigned last); // of twins.h, or null
 };
+extern "C" void ofgpuCpuTooMany(const char *kernel); // src/kernels.rs: says so and ends the program
 struct KernelSet {
     const KernelRow *kernels;
     unsigned count;
@@ -58,7 +60,8 @@ template <auto F> static __forceinline void everyLane(void *const *p, bool back)
     }
 }
 
-template <auto F, Way W> static void run(void *const *p, const unsigned *grid, const unsigned *block, unsigned first, unsigned last) {
+template <auto F> static const char *nameOf = "a kernel";
+template <auto F, Way HOW> static void run(void *const *p, const unsigned *grid, const unsigned *block, unsigned first, unsigned last) {
     lane.size = {block[0], block[1], block[2]};
     lane.grid = {grid[0], grid[1], grid[2]};
     lane.thread.z = 0;
@@ -67,20 +70,22 @@ template <auto F, Way W> static void run(void *const *p, const unsigned *grid, c
         lane.any = 0;
         lane.awake = -1;
         lane.probe = false;
-        if (W == ONE_LANE) {
+        if (HOW == ONE_LANE) {
             lane.thread.x = lane.thread.y = 0;
             Call<F>::once(p);
             continue;
         }
-        if (W == ASK_FIRST && !blockAwake()) {
+        if (HOW == ASK_FIRST && !blockAwake()) {
             lane.probe = true;
             everyLane<F>(p, false);
             lane.probe = false;
             if (!lane.any) continue;
         }
-        everyLane<F>(p, W == LAST_FIRST);
+        everyLane<F>(p, HOW == LAST_FIRST);
+        if (HOW == LAST_FIRST && lane.asks > MOST_ASKS) ofgpuCpuTooMany(nameOf<F>);
     }
 }
 
-#define KERNEL(name, way) {#name, run<name, way>, Call<name>::sizes, Call<name>::count}
+#define KERNEL(name, way) {(nameOf<name> = #name), run<name, way>, Call<name>::sizes, Call<name>::count, nullptr}
+#define KERNEL_AND(name, way, twin) {(nameOf<name> = #name), run<name, way>, Call<name>::sizes, Call<name>::count, twin}
 }

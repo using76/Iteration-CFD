@@ -54,6 +54,8 @@ struct Shared {
     seats: Vec<Seat>,
     launch: Line<AtomicU64>,
     job: AtomicPtr<Job<'static>>,
+    /// Blocks a claim takes at most.
+    chunk: AtomicU32,
     /// Blocks not yet done.
     left: Line<AtomicU32>,
 }
@@ -73,9 +75,11 @@ impl Shared {
             if was >> (2 * FIELD) != n & 0xff_ffff || first >= last {
                 return false;
             }
-            // A quarter of what is left: enough to leave the word alone, little
-            // enough that one who is held up holds up little.
-            let to = first + (last - first).div_ceil(4);
+            // A quarter of what is left, and no more than a sixteenth of a part: who
+            // is held up holds up little, and a list with all its work at its
+            // beginning (continueSurface) is shared all the same. A number from
+            // another launch does no harm here.
+            let to = first + (last - first).div_ceil(4).min(self.chunk.load(Relaxed).max(1));
             let job = self.job.load(Acquire);
             match seat.compare_exchange_weak(was, part(n & 0xff_ffff, to, last), AcqRel, Acquire) {
                 Ok(_) => {
@@ -105,6 +109,7 @@ impl Team {
             seats: (0..threads.max(1)).map(seat).collect(),
             launch: Line(AtomicU64::new(0)),
             job: AtomicPtr::new(std::ptr::null_mut()),
+            chunk: AtomicU32::new(1),
             left: Line(AtomicU32::new(0)),
         });
         let near = cores.preferred(threads);
@@ -143,6 +148,7 @@ impl Team {
         // The job before the parts: who takes a part finds it.
         s.job.store((&raw const job).cast_mut().cast(), Release);
         s.left.0.store(blocks, Relaxed);
+        s.chunk.store(blocks / (16 * most as u32), Relaxed);
         for (m, seat) in s.seats.iter().enumerate() {
             let at = |m: usize| (blocks as usize * m.min(most) / most) as u32;
             seat.part.store(part(n & 0xff_ffff, at(m), at(m + 1)), Release);

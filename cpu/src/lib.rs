@@ -198,23 +198,31 @@ pub unsafe extern "C" fn cuModuleGetGlobal_v2(at: *mut u64, bytes: *mut usize, m
 
 static MEMORY: Mutex<Option<HashMap<usize, Layout>>> = Mutex::new(None);
 
+const MARGIN: usize = 256;
+
 unsafe fn take(bytes: usize) -> *mut u8 {
-    // A field begins on a line of the caches as it does on the card.
-    let Ok(l) = Layout::from_size_align(bytes, 256) else { return null_mut() };
+    // A field begins on a line of the caches as it does on the card. Rows are read
+    // a little beyond their ends (shim/twins.h): room before and after.
+    let Ok(l) = Layout::from_size_align(bytes + 2 * MARGIN, MARGIN) else { return null_mut() };
     if bytes == 0 {
         return null_mut();
     }
     let p = alloc(l);
-    if !p.is_null() {
-        MEMORY.lock().unwrap().get_or_insert_default().insert(p as usize, l);
+    if p.is_null() {
+        return p;
     }
-    p
+    // Read and never used; numbers all the same.
+    std::ptr::write_bytes(p, 0, MARGIN);
+    std::ptr::write_bytes(p.add(bytes + MARGIN), 0, MARGIN);
+    let at = p.add(MARGIN);
+    MEMORY.lock().unwrap().get_or_insert_default().insert(at as usize, l);
+    at
 }
 unsafe fn give_back(at: usize) -> c_int {
     let l = MEMORY.lock().unwrap().as_mut().and_then(|m| m.remove(&at));
     match l {
         Some(l) => {
-            dealloc(at as *mut u8, l);
+            dealloc((at - MARGIN) as *mut u8, l);
             SUCCESS
         }
         None if at == 0 => SUCCESS,

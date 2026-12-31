@@ -246,6 +246,18 @@ FN bool facesUp(const float n[3]) {
 // How far a neighbour o cells off lies at the same height: 1 at it, 0 above
 // and below; 1 for all where nothing is known of the height.
 FN float levelWith(const int o[3], const float g[3]) { // g: Ctl::geff
+#ifdef OFGPU_CPU // the same for every cell of a launch
+    static thread_local float of[6], kept[27];
+    static thread_local unsigned known = 0;
+    const int at = (o[0] + 1) + 3 * (o[1] + 1) + 9 * (o[2] + 1);
+    for (int e = 0; e < 3; e++)
+        if (of[e] != g[e] || of[e + 3] != G.h[e]) { of[e] = g[e]; of[e + 3] = G.h[e]; known = 0; }
+    if (known >> at & 1) return kept[at];
+    known |= 1u << at;
+    float &level = kept[at];
+#else
+    float level;
+#endif
     float up = 0.f, oo = 0.f, gg = 0.f;
     for (int e = 0; e < 3; e++) {
         const float x = (float)o[e] * G.h[e];
@@ -253,7 +265,8 @@ FN float levelWith(const int o[3], const float g[3]) { // g: Ctl::geff
         oo += x * x;
         gg += g[e] * g[e];
     }
-    return gg > 0.f ? sq(sq(1.f - up * up / (oo * gg))) : 1.f;
+    level = gg > 0.f ? sq(sq(1.f - up * up / (oo * gg))) : 1.f;
+    return level;
 }
 
 // The normal there. Three cells hold a column of a surface as steep as one cell
@@ -334,6 +347,27 @@ FN int phasesAt(const Wall &w, int dst, int a) {
         }
     return (most <= MIXED_EPS) | (least >= 1.f - MIXED_EPS) << 1;
 }
+#ifdef OFGPU_CPU
+// `phasesAt` of all three at once: a row of cells a load.
+FN int phasesRound(const Wall &w, int dst) {
+    const float *__restrict__ now = G.a[dst], *__restrict__ old = G.a[1 - dst];
+    const Level &l = G.L[0];
+    const int k = w.id / l.s[2], j = (w.id - k * l.s[2]) / l.s[1], i = w.id - k * l.s[2] - j * l.s[1];
+    if (i == 0 || i == l.n[0] - 1) return phasesAt(w, dst, -1) & phasesAt(w, dst, 0) & phasesAt(w, dst, 1);
+    __m128 least = _mm_set1_ps(1.f), most = _mm_setzero_ps();
+    const __m128i lanes = _mm_setr_epi32(1, 2, 4, 0);
+    for (int c = -1; c <= 1; c++)
+        for (int b = -1; b <= 1; b++) {
+            const int q = i - 1 + l.s[1] * min(max(j + b, 0), l.n[1] - 1) + l.s[2] * min(max(k + c, 0), l.n[2] - 1);
+            const __m128 listed = _mm_castsi128_ps(_mm_cmpeq_epi32(_mm_and_si128(_mm_set1_epi32(w.listed >> (12 + 3 * b + 9 * c)), lanes), lanes));
+            const __m128 v = _mm_or_ps(_mm_and_ps(listed, _mm_loadu_ps(old + q)), _mm_andnot_ps(listed, _mm_loadu_ps(now + q)));
+            least = _mm_min_ps(v, least); // of a number and none the number, as fminf
+            most = _mm_max_ps(v, most);
+        }
+    const int none = _mm_movemask_ps(_mm_cmple_ps(most, _mm_set1_ps(MIXED_EPS))) & 7, full = _mm_movemask_ps(_mm_cmpge_ps(least, _mm_set1_ps(1.f - MIXED_EPS))) & 7;
+    return (none == 7) | (full == 7) << 1;
+}
+#endif
 // Is a cell like all 27 round it? Most of the list is, far from the surface.
 FN bool isLone(float own, int phases) { return !isMixed(own) && (own <= MIXED_EPS ? phases & 1 : phases & 2); }
 
@@ -353,15 +387,23 @@ extern "C" __global__ void rimPlanes(int dst, int fill) {
         Wall w = {};
         w.id = -9;
         if (one) w = G.wall[slot];
-#ifdef OFGPU_CPU // each for itself: the neighbours' answers are the same, and the place is the next one free
-        if (!one) return;
-        const float own = w.layer ? G.a[1 - dst][w.id] : G.real[dst][w.id];
-        busy = !isLone(own, phasesAt(w, dst, -1) & phasesAt(w, dst, 0) & phasesAt(w, dst, 1));
-        if (busy) {
-            G.busy[atomicAdd(&G.ctl->busy, 1)] = slot;
-        } else {
-            G.a[dst][w.id] = own > 0.5f ? 1.f : 0.f;
-            keepPlane(dst, slot, {{0.f, 0.f, 0.f}, 0.f});
+#ifdef OFGPU_CPU // each for itself: the neighbours' answers are the same; the block's take places next to each other
+        static thread_local int found[128], count;
+        const int x = threadIdx.x;
+        if (x == 0 || slot == 0) count = 0;
+        if (one) {
+            const float own = w.layer ? G.a[1 - dst][w.id] : G.real[dst][w.id];
+            busy = isMixed(own) || !isLone(own, phasesRound(w, dst));
+            if (busy) {
+                found[count++] = slot;
+            } else {
+                G.a[dst][w.id] = own > 0.5f ? 1.f : 0.f;
+                keepPlane(dst, slot, {{0.f, 0.f, 0.f}, 0.f});
+            }
+        }
+        if (x == (int)blockDim.x - 1 && count) {
+            const int from = atomicAdd(&G.ctl->busy, count);
+            for (int m = 0; m < count; m++) G.busy[from + m] = found[m];
         }
 #else
         const int lane = threadIdx.x & 31, mine = one ? phasesAt(w, dst, 0) : 0;
@@ -402,6 +444,24 @@ extern "C" __global__ void rimPlanes(int dst, int fill) {
     if (rim >= 0) q[3] = cutPlane(fabsf(n[0]), fabsf(n[1]), fabsf(n[2]), al) - 0.5f;
 }
 
+#ifdef OFGPU_CPU
+// The 27 cells round one, known before: how far off, squared, and which of the
+// plates `shut` counts lie between.
+struct Around { int far[27], shut[27]; };
+constexpr Around around() {
+    Around a = {};
+    for (int m = 0; m < 27; m++) {
+        const int o[3] = {m % 3 - 1, m / 3 % 3 - 1, m / 9 - 1};
+        for (int e = 0; e < 3; e++) {
+            a.far[m] += o[e] * o[e];
+            if (o[e]) a.shut[m] |= 1 << (2 * e + (o[e] > 0));
+        }
+    }
+    return a;
+}
+static constexpr Around AROUND = around();
+#endif
+
 // The fraction of every cell of the wall's list after a sweep. With `fill`, at
 // the start, the fractions of whole cells are stated for the case's mesh: the
 // liquid that the open parts have is what lies below, and the closed cells the
@@ -438,6 +498,19 @@ extern "C" __global__ void continueSurface(int dst, int fill) {
     int at[27], sq[27];
     float there[27];
     int in = 0; // those in the mesh
+#ifdef OFGPU_CPU
+    if (i > 0 && j > 0 && k > 0 && i < l.n[0] - 1 && j < l.n[1] - 1 && k < l.n[2] - 1) { // as below, for a cell inside
+        in = (1 << 27) - 1;
+        for (int m = 0, c = -1; c <= 1; c++)
+            for (int b = -1; b <= 1; b++)
+                for (int a = -1; a <= 1; a++, m++) {
+                    const int q = id + a + l.s[1] * b + l.s[2] * c;
+                    at[m] = q;
+                    sq[m] = slots[q];
+                    there[m] = sq[m] >= 0 ? old[q] : now[q];
+                }
+    } else
+#endif
     for (int m = 0; m < 27; m++) {
         const int o[3] = {m % 3 - 1, m / 3 % 3 - 1, m / 9 - 1};
         bool inside = true;
@@ -465,6 +538,9 @@ extern "C" __global__ void continueSurface(int dst, int fill) {
     float g[27], held[27];
     for (int m = 0; m < 27; m++) { g[m] = cap[at[m]]; held[m] = real[at[m]]; }
     for (int m = 0; m < 27; m++) {
+#ifdef OFGPU_CPU // what is asked of few is not worked out for all
+        if (const int layer = layerOf(sq[m]); m == 13 || !(in >> m & 1) || (w.shut & AROUND.shut[m]) || layer > 2 || !(layer < w.layer || (open && layer == 0))) continue;
+#endif
         const int o[3] = {m % 3 - 1, m / 3 % 3 - 1, m / 9 - 1};
         const int far = o[0] * o[0] + o[1] * o[1] + o[2] * o[2];
         bool asked = m != 13 && (in >> m & 1);

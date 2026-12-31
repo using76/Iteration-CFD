@@ -16,8 +16,14 @@
 #pragma once
 
 constexpr int MOST_LANES = 512, MOST_ASKS = 16, WARP = 32;
-alignas(64) static thread_local unsigned long long left[MOST_ASKS][MOST_LANES];
+alignas(64) static thread_local unsigned long long left[MOST_ASKS + 1][MOST_LANES]; // one to spare
 
+// The place of the next value; too many of them all go to the spare one, and the
+// kernel is stopped at the end of its block (kernel.h).
+FROM unsigned long long *nextPlace() {
+    const int at = lane.asks++;
+    return left[at < MOST_ASKS ? at : MOST_ASKS];
+}
 FROM int laneId() { return (int)(threadIdx.x + blockDim.x * threadIdx.y); }
 FROM int lanesOf() { return (int)(blockDim.x * blockDim.y); }
 
@@ -30,18 +36,18 @@ template <class T, class Op> FROM T warpTree(const T *from, Op op) {
     for (int m = 0; m < 2; m++) v[m] = op(v[m], v[m + 2]);
     return op(v[0], v[1]);
 }
-template <class T, class Op> FROM T blockTree(const T *from, Op op) {
+template <class T, class Op> FROM T blockTree(const T *from, int lanes, Op op) {
     T v = warpTree(from, op);
-    for (int w = WARP; w < lanesOf(); w += WARP) v = op(v, warpTree(from + w, op));
+    for (int w = WARP; w < lanes; w += WARP) v = op(v, warpTree(from + w, op));
     return v;
 }
 
 template <class T, class Op> FROM T blockReduce(T v, T *, Op op) {
     static_assert(sizeof(T) <= 8, "a value has eight bytes");
-    T *all = (T *)left[lane.asks++];
+    T *all = (T *)nextPlace();
     const int id = laneId();
     all[id] = v;
-    return id ? v : blockTree(all, op);
+    return id ? v : blockTree(all, lanesOf(), op);
 }
 
 struct AddAll { template <class T> __forceinline T operator()(T a, T b) const { return a + b; } };
@@ -50,13 +56,12 @@ struct MaxAll { template <class T> __forceinline T operator()(T a, T b) const { 
 // n values at once; lane 0 has all the results, in v[0] to v[n - 1].
 FROM void blockReduceAll(long long *v, int sums, int n, long long *) {
     const int id = laneId();
-    for (int w = 0; w < n; w++) ((long long *)left[lane.asks + w])[id] = v[w];
-    if (id == 0)
-        for (int w = 0; w < n; w++) {
-            const long long *all = (const long long *)left[lane.asks + w];
-            v[w] = w < sums ? blockTree(all, AddAll()) : blockTree(all, MaxAll());
-        }
-    lane.asks += n;
+    for (int w = 0; w < n; w++) {
+        long long *all = (long long *)nextPlace();
+        all[id] = v[w];
+        if (id == 0)
+            v[w] = w < sums ? blockTree(all, lanesOf(), AddAll()) : blockTree(all, lanesOf(), MaxAll());
+    }
 }
 #define WITH_SUMS(id, from, to) if (id == 0) for (int id = from; id < to; id++)
 #define SUM_OF(v, id) v[id]
@@ -75,4 +80,4 @@ template <int N, class T> FROM void blockSums(T (&v)[N], double *, double *to, i
 
 // The sums of `tail`, whose one lane does the work of all: each has its own part.
 struct LaneSums { double v[MOST_LANES]; };
-template <class Op> FROM double blockReduce(const LaneSums &v, double *, Op op) { return blockTree(v.v, op); }
+template <class Op> FROM double blockReduce(const LaneSums &v, double *, Op op) { return blockTree(v.v, lanesOf(), op); }

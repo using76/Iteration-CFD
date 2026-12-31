@@ -20,10 +20,13 @@ use crate::team::{Team, MOST_BLOCKS, WORTH};
 #[repr(C)]
 pub struct RawKernel {
     name: *const c_char,
-    run: unsafe extern "C" fn(*const *const c_void, *const u32, *const u32, u32, u32),
+    run: Run,
     sizes: *const u32,
     params: u32,
+    /// A row of lanes at once, for the dear kernels: shim/twins.h.
+    twin: Option<Run>,
 }
+type Run = unsafe extern "C" fn(*const *const c_void, *const u32, *const u32, u32, u32);
 #[repr(C)]
 pub struct RawSet {
     kernels: *const RawKernel,
@@ -46,6 +49,17 @@ pub enum Level {
 pub const LOWER: &str = "OFGPU_CPU_LEVEL";
 /// If set, a module says at its end where its time went, on stderr.
 const PROFILE: &str = "OFGPU_CPU_PROFILE";
+/// If set, the common source of every kernel, lane by lane, and no twin.
+const PLAIN: &str = "OFGPU_CPU_PLAIN";
+
+/// The shim's: a kernel with more sums over a block than lanes.h has room for.
+#[no_mangle]
+extern "C" fn ofgpuCpuTooMany(kernel: *const c_char) {
+    // SAFETY: a name of the shim's table.
+    let name = unsafe { CStr::from_ptr(kernel) }.to_string_lossy();
+    eprintln!("the processor's engine: {name} asks for more sums over a block than there is room for (MOST_ASKS in cpu/shim/lanes.h)");
+    std::process::exit(101);
+}
 
 /// The best this processor has, or what `OFGPU_CPU_LEVEL` lowers it to.
 pub fn level() -> Level {
@@ -113,6 +127,7 @@ pub struct Module {
 pub struct Function {
     module: *const Module,
     kernel: &'static RawKernel,
+    run: Run,
     /// ns a block has taken of late: what decides how many threads are worth it.
     cost: AtomicU32,
     /// ns and launches since the start, for `PROFILE`.
@@ -155,7 +170,8 @@ impl Module {
         let set = raw(self.set);
         // SAFETY: the table has `count` rows, and names are C strings.
         let kernel = (0..set.count as usize).map(|k| unsafe { &*set.kernels.add(k) }).find(|k| unsafe { CStr::from_ptr(k.name) } == name)?;
-        let f = Box::new(Function { module: self, kernel, cost: AtomicU32::new(5000), spent: Default::default() });
+        let run = kernel.twin.filter(|_| std::env::var_os(PLAIN).is_none()).unwrap_or(kernel.run);
+        let f = Box::new(Function { module: self, kernel, run, cost: AtomicU32::new(5000), spent: Default::default() });
         let at = &raw const *f;
         self.functions.lock().unwrap().push(f);
         Some(at)
@@ -261,7 +277,7 @@ impl Launch {
         let clock = Instant::now();
         let (grid, block) = (self.grid, self.block);
         // SAFETY: the parameters live to the end of the launch, and blocks are independent.
-        team.run(blocks, most, &|a, b| unsafe { (f.kernel.run)(at as *const *const c_void, grid.as_ptr(), block.as_ptr(), a, b) });
+        team.run(blocks, most, &|a, b| unsafe { (f.run)(at as *const *const c_void, grid.as_ptr(), block.as_ptr(), a, b) });
         let took = clock.elapsed().as_nanos();
         f.spent[0].fetch_add(took as u64, Relaxed);
         f.spent[1].fetch_add(1, Relaxed);
@@ -286,12 +302,28 @@ mod tests {
         }
         names.sort();
         assert!(names.len() > 50, "{names:?}");
-        for set in 0..SETS.len() {
+        for (set, named) in SETS.iter().enumerate() {
             let r = raw(set);
             // SAFETY: the shim's table.
             let mut has: Vec<String> = (0..r.count as usize).map(|k| unsafe { CStr::from_ptr((*r.kernels.add(k)).name) }.to_str().unwrap().into()).collect();
+            has.retain(|n| n != "asksTooOften"); // the shim's own
             has.sort();
-            assert_eq!(has, names, "{}", SETS[set].0);
+            assert_eq!(has, names, "{}", named.0);
         }
+    }
+
+    /// A process of its own, for it ends there.
+    #[test]
+    fn a_kernel_that_asks_too_often_is_stopped_by_name() {
+        if std::env::var_os("CPU_ASKS").is_some() {
+            let m = Module::load(c"uf").unwrap();
+            // SAFETY: a kernel without parameters.
+            unsafe { Launch::new(m.function(c"asksTooOften").unwrap(), [4, 1, 1], [32, 8, 1], std::ptr::null()) }.unwrap().run();
+            panic!("it went on");
+        }
+        let o = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_kernel_that_asks_too_often", "--nocapture"]).env("CPU_ASKS", "1").output().unwrap();
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.code() == Some(101) && said.contains("asksTooOften asks for more sums") && !said.contains("it went on"), "{said}");
     }
 }

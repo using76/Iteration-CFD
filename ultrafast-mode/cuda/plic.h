@@ -103,6 +103,9 @@ FN float slabVolume(const float n[3], float al, int d, bool hi, float w) {
 struct Frac {
     const float *a;
     int n[3], s[3];
+#ifdef OFGPU_CPU
+    FN float operator[](int c) const { return a[c]; }
+#endif
     FN float at(int i, int j, int k) const {
         i = min(max(i, 0), n[0] - 1);
         j = min(max(j, 0), n[1] - 1);
@@ -141,6 +144,14 @@ FN void goOn(float A[3][3][3], int i, int j, int k) {
 // column estimates, or Youngs' weighted differences where these are flatter.
 template <class F> FN void planeNormal(const F &f, int i, int j, int k, float n[3]) {
     float A[3][3][3];
+#ifdef OFGPU_CPU // no neighbour to hold inside the mesh
+    if (i > 0 && j > 0 && k > 0 && i < f.n[0] - 1 && j < f.n[1] - 1 && k < f.n[2] - 1) {
+        const int id = i + f.s[1] * j + f.s[2] * k;
+        for (int c = 0; c < 3; c++)
+            for (int b = 0; b < 3; b++)
+                for (int a = 0; a < 3; a++) A[c][b][a] = f[id + (a - 1) + f.s[1] * (b - 1) + f.s[2] * (c - 1)];
+    } else
+#endif
     for (int c = 0; c < 3; c++)
         for (int b = 0; b < 3; b++)
             for (int a = 0; a < 3; a++) A[c][b][a] = f.at(i + a - 1, j + b - 1, k + c - 1);
