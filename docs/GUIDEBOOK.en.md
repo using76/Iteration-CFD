@@ -1070,6 +1070,12 @@ Equations and tests: `ultrafast-mode/THEORY.md`, sections 9 and 11.
 | `nvdb` / `vdb` | NanoVDB / OpenVDB volume |
 | `usda` | USD ASCII |
 
+The solvers that write many times (`ofgpu-vof`, `ofgpu-lowmach`, `ofgpu-buoyant`,
+`ofgpu-compressible`, `ofgpu-plume`) go on computing while their files are written. A time
+folder gets its name when it is complete, so any folder you see can be opened at any moment.
+A folder whose name starts with a dot, such as `.0.05.part`, is still being written; leave it
+alone. If a write fails, because the disk is full for example, the run reports the error and stops.
+
 ### Values while a run goes: probes, forces on walls, time averages
 
 Add these to the case's `output`. Without them the files are the same as before to the byte.
