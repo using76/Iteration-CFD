@@ -196,6 +196,22 @@ extern "C" __global__ void radSourcePair
     spSrc[c] = -(ofscalar)16 * kappa * sigma * t3;
 }
 
+//- (137.5): the stated flux of a balanced wall face plus what radiation
+//  takes to it, into the face's refValue (SPEC-LIT 81.17). -
+extern "C" __global__ void radBalanceWalls
+(
+    ofscalar* __restrict__ refValue,
+    const ofscalar* __restrict__ wallFlux,
+    const ofscalar* __restrict__ stated,
+    const oflabel* __restrict__ face,
+    oflabel n
+)
+{
+    const oflabel i = OFGPU_TID;
+    if (i >= n) return;
+    refValue[face[i]] = stated[i] + wallFlux[face[i]];
+}
+
 //- (135.15): the Marshak faces' wall flux out of the medium,
 //  (q.n)_b = a_b (G_b - 4 sigma T_w^4), with G_b the triple's evaluated
 //  face value fr*G_w + (1-fr)*G_P (refGrad is 0 on a Marshak face). A

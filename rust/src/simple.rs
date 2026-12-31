@@ -107,11 +107,13 @@ use crate::fv::{self, FvKernels};
 use crate::io::case::SolverControls;
 use crate::ldu::GpuLduMatrix;
 use crate::ldu_ops::{self, LduKernels};
+use crate::lowmach_step_graph::StepEnd;
 use crate::mesh::ale::AleMesh;
 use crate::mesh::{GpuMesh, HostMesh};
 use crate::momentum::{BuoyancyCoeffs, ComponentRoute, Momentum, MomentumControls};
 use crate::pressure::PressureBackend;
 use crate::solver::{self, SolverKernels, SolverPerformance};
+use crate::step_graph::{self, Left};
 use crate::turbulence::FlowState;
 use crate::timescheme::DdtScheme;
 use crate::{Label, Scalar};
@@ -1134,6 +1136,9 @@ impl<'m> Simple<'m> {
             self.momentum.assemble_only_on(gpu, &self.u, conv, nut, ale)?;
             [SolverPerformance::default(); 3]
         };
+        if self.ctrl.momentum_predictor {
+            step_graph::leave_solves(Left::Momentum, 3);
+        }
 
         // SPEC-LIT 139.4: the predictor's coupled faces read the ghost U at
         // the halo index, so the velocity a decomposed run is about to feed
@@ -1222,6 +1227,8 @@ impl<'m> Simple<'m> {
             }
         }
 
+        step_graph::leave_solves(Left::Pressure, 1);
+
         // SPEC-LIT 105.7: and again from the corrected flux, so `flow_state()`
         // after this corrector hands out phi - phi_mesh of the flux it made.
         if let Some(mm) = self.motion.as_mut() {
@@ -1246,6 +1253,11 @@ impl<'m> Simple<'m> {
             continuity_error,
         };
 
+        self.refuse_divergence(perf)
+    }
+
+    /// Stop on a residual or a flux imbalance that has ceased to be a number.
+    fn refuse_divergence(&self, perf: SimplePerformance) -> Result<SimplePerformance> {
         // The run stops HERE rather than limping on. The negated comparison in
         // `all_satisfied` already keeps NaN from reading as converged, but the
         // iterations after a NaN one would still poison every field the driver
@@ -1261,6 +1273,24 @@ impl<'m> Simple<'m> {
         }
 
         Ok(perf)
+    }
+
+    /// What an outer iteration that ran in the graph of a step says, and its
+    /// stop (SPEC-LIT 81.17). `counts`: a kept graph stood in for the host's
+    /// code, whose counts move on here, the time step's by the `dt` it opened.
+    pub fn end_of_graph(&mut self, end: &StepEnd, counts: bool, opened: Option<Scalar>) -> Result<SimplePerformance> {
+        if counts {
+            self.outer_correctors += 1;
+            if let Some(dt) = opened {
+                self.momentum.ddt.advance(dt);
+            }
+        }
+        self.refuse_divergence(SimplePerformance { u: end.u, p: end.p, continuity_error: end.continuity_error })
+    }
+
+    /// The field kernels of this solver, for a driver's own use of them.
+    pub fn field_kernels(&self) -> &FieldKernels {
+        &self.fldk
     }
 
     /// One SIMPLE iteration - one outer corrector, relaxed.
@@ -1525,6 +1555,10 @@ impl<'m> Simple<'m> {
             solver::device_max_mag(gpu, solk, &mut ws.den, div_phi, &mut ws.partials, n)?;
         }
 
+        if step_graph::recording(gpu) {
+            step_graph::leave(gpu, Left::Continuity, &self.momentum.workspace().den, 1)?;
+            return Ok(0.0);
+        }
         let v = gpu.download(&self.momentum.workspace().den)?;
         let local = v.first().copied().unwrap_or(0.0);
 

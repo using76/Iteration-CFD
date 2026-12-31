@@ -87,10 +87,12 @@ const F32_TWIN_UNITS: &[&str] = &["amg.cu"];
 
 /// Translation units the f64 build ALSO compiles with `-DOFGPU_STEP_GRAPH`,
 /// into `<STEM>_STEP`, with the unit's own flags: the kernels of a step of
-/// `ofgpu-vof` that take a number of the step (SPEC-LIT §81.16), which there
+/// `ofgpu-vof` or `ofgpu-lowmach` that take a number of the step (SPEC-LIT §81.16), which there
 /// may be the address of the number, and the Krylov kernels with the loop of
 /// a conditional node. The ordinary cubins hold neither.
 const STEP_TWIN_UNITS: &[&str] = &[
+    "energy.cu",
+    "field.cu",
     "fv.cu",
     "krylov.cu",
     "vof.cu",

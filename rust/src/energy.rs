@@ -155,8 +155,10 @@ use crate::io::schemes::DivEntry;
 use crate::ldu::GpuLduMatrix;
 use crate::ldu_ops::{self, LduKernels};
 use crate::cht::{Conduction, ConjugateInterfaces, InterfaceFlux, RegionKind, ThermalMesh};
+use crate::lowmach_step_graph::StepEnd;
 use crate::mesh::GpuMesh;
 use crate::solver::{self, SolverKernels, SolverPerformance, SolverWorkspace};
+use crate::step_graph::{self, number, number64, Left, Slot, Table};
 use crate::timescheme::{Ddt, DdtScheme, TimeKernels};
 use crate::wallfunctions::{ThermalWallData, WallFunctionCoeffs};
 use crate::{Acc, Label, Scalar, Vec3};
@@ -433,6 +435,7 @@ struct EnergyKernels {
     k_eff_kays_crawford: CudaFunction,
     target_divergence: CudaFunction,
     fixed_flux: CudaFunction,
+    cp_refused: CudaFunction,
     /// SPEC-LIT 120.8 - the thermal wall family's triple rewrite.
     thermal_wall: CudaFunction,
 }
@@ -446,6 +449,7 @@ impl EnergyKernels {
             k_eff_kays_crawford: k.func("energyKEffKaysCrawford")?,
             target_divergence: k.func("energyTargetDivergence")?,
             fixed_flux: k.func("energyFixedFluxTemperature")?,
+            cp_refused: k.func("energyCpRefused")?,
             thermal_wall: k.func("energyThermalWall")?,
         })
     }
@@ -917,6 +921,18 @@ pub struct StepScan {
     pub finite: bool,
 }
 
+impl StepScan {
+    pub(crate) fn of(v: &[f64]) -> Self {
+        Self {
+            mach_max: v[0] as Scalar,
+            cell_of_max: v[5] as usize,
+            t: [v[1] as Scalar, v[3] as Scalar],
+            rho: [v[2] as Scalar, v[4] as Scalar],
+            finite: v[6] == 0.0,
+        }
+    }
+}
+
 impl<'m> GasState<'m> {
     pub fn new(
         gpu: &Gpu,
@@ -1038,16 +1054,16 @@ impl<'m> GasState<'m> {
         // rho from both sides (`interpolate_linear`'s processor-face pass).
         // A whole mesh has no ghosts: `n_local` is `n`, the same launch.
         let nl = self.m.n_local();
-        field_ops::set_field(gpu, &self.fldk, &mut self.rho.f, self.p0 / rs, nl)?;
+        field_ops::set_field(gpu, &self.fldk, &mut self.rho.f, number(Slot::P0PerRs, 0, self.p0 / rs), nl)?;
         field_ops::divide_field(gpu, &self.fldk, &mut self.rho.f, &t.f, nl)?;
 
-        field_ops::set_field(gpu, &self.fldk, &mut self.rho.bf, self.p0 / rs, nbf)?;
+        field_ops::set_field(gpu, &self.fldk, &mut self.rho.bf, number(Slot::P0PerRs, 0, self.p0 / rs), nbf)?;
         field_ops::divide_field(gpu, &self.fldk, &mut self.rho.bf, &t.bf, nbf)?;
 
-        field_ops::set_field(gpu, &self.fldk, &mut self.rho.f0, self.p0_0 / rs, n)?;
+        field_ops::set_field(gpu, &self.fldk, &mut self.rho.f0, number(Slot::P0PerRs, 1, self.p0_0 / rs), n)?;
         field_ops::divide_field(gpu, &self.fldk, &mut self.rho.f0, &t.f0, n)?;
 
-        field_ops::set_field(gpu, &self.fldk, &mut self.rho.f00, self.p0_00 / rs, n)?;
+        field_ops::set_field(gpu, &self.fldk, &mut self.rho.f00, number(Slot::P0PerRs, 2, self.p0_00 / rs), n)?;
         field_ops::divide_field(gpu, &self.fldk, &mut self.rho.f00, &t.f00, n)?;
 
         Ok(())
@@ -1195,7 +1211,8 @@ impl<'m> GasState<'m> {
     ) -> Result<()> {
         let (n, nbf) = (self.m.n_cells, self.m.n_boundary_faces);
         let r = Acc::from(self.props.r_universal);
-        let (p0, p0_0, p0_00) = (Acc::from(self.p0), Acc::from(self.p0_0), Acc::from(self.p0_00));
+        let [p0_r, p0_0_r, p0_00_r] =
+            [(0, self.p0), (1, self.p0_0), (2, self.p0_00)].map(|(k, p)| number64(Slot::P0PerR, k, Acc::from(p) / r));
         let GasState { mix, rho, .. } = self;
         let Some(x) = mix.as_mut() else {
             return Err(Error::Config(
@@ -1224,16 +1241,16 @@ impl<'m> GasState<'m> {
         let MixState { table, k, inv_w, inv_w_s, scratch, formed, .. } = x;
         if n > 0 {
             k.inv_w(gpu, table, inv_w, |m| &ys[m].f, n)?;
-            k.density(gpu, &mut rho.f, &t.f, inv_w, p0 / r, n)?;
+            k.density(gpu, &mut rho.f, &t.f, inv_w, p0_r, n)?;
             k.round(gpu, inv_w_s, inv_w, n)?;
             k.inv_w(gpu, table, scratch, |m| &ys[m].f0, n)?;
-            k.density(gpu, &mut rho.f0, &t.f0, scratch, p0_0 / r, n)?;
+            k.density(gpu, &mut rho.f0, &t.f0, scratch, p0_0_r, n)?;
             k.inv_w(gpu, table, scratch, |m| &ys[m].f00, n)?;
-            k.density(gpu, &mut rho.f00, &t.f00, scratch, p0_00 / r, n)?;
+            k.density(gpu, &mut rho.f00, &t.f00, scratch, p0_00_r, n)?;
         }
         if nbf > 0 {
             k.inv_w(gpu, table, scratch, |m| &ys[m].bf, nbf)?;
-            k.density(gpu, &mut rho.bf, &t.bf, scratch, p0 / r, nbf)?;
+            k.density(gpu, &mut rho.bf, &t.bf, scratch, p0_r, nbf)?;
         }
         *formed = true;
         Ok(())
@@ -1435,14 +1452,29 @@ impl<'m> GasState<'m> {
                 gpu.stream().launch_builder(&k.not_finite).arg(&mut k.out).arg(*x).arg(&nl).launch(cfg_for(n))?;
             }
         }
-        let v = gpu.download(&k.out)?;
-        Ok(StepScan {
-            mach_max: v[0] as Scalar,
-            cell_of_max: v[5] as usize,
-            t: [v[1] as Scalar, v[3] as Scalar],
-            rho: [v[2] as Scalar, v[4] as Scalar],
-            finite: v[6] == 0.0,
-        })
+        if step_graph::recording(gpu) {
+            step_graph::leave(gpu, Left::Scan, &k.out, SCAN_WORDS)?;
+            return Ok(StepScan::of(&[0.0; SCAN_WORDS]));
+        }
+        Ok(StepScan::of(&gpu.download(&k.out)?))
+    }
+
+    /// The numbers of a step that are arguments of its kernels: the pressure
+    /// at the levels it will have once the step `opens`, and its rate
+    /// (SPEC-LIT 81.17).
+    pub(crate) fn numbers_of_step(&self, opens: bool) -> Table {
+        let levels = if opens { [self.p0, self.p0, self.p0_0] } else { [self.p0, self.p0_0, self.p0_00] };
+        let (rs, r) = (self.props.r_s(), Acc::from(self.props.r_universal));
+        let mut t = Table::new();
+        for (k, p) in levels.into_iter().enumerate() {
+            t.set(Slot::P0PerRs, k, p / rs);
+            t.set(Slot::P0PerR, k, (Acc::from(p) / r) as Scalar);
+        }
+        t.set(Slot::P0, 0, self.p0);
+        t.set(Slot::Dp0dt, 0, self.dp0dt);
+        t.set(Slot::InvGammaP0, 0, 1.0 / (self.props.gamma * self.p0));
+        t.set(Slot::CpP0PerRs, 0, self.props.cp * self.p0 / rs);
+        t
     }
 
     /// [`MachReport::volume_mean`] to the bit of [`mach_number`]'s, whose sum
@@ -1806,6 +1838,10 @@ impl EnergySources {
         // sink live, the last `constraint_q`'s `q_div`, else plain `q`.
         let q = if self.q_div_valid { &self.q_div } else { &self.q };
         solver::device_dot(gpu, &self.solk, &mut self.dot_out, q, &m.v, &mut self.partials, self.n)?;
+        if step_graph::recording(gpu) {
+            step_graph::leave(gpu, Left::SourceQ, &self.dot_out, 1)?;
+            return Ok(0.0);
+        }
         Ok(gpu.download(&self.dot_out)?[0])
     }
 }
@@ -2322,6 +2358,8 @@ pub struct Energy<'m> {
     /// `None` is the constant `props.cp` and every bit that path produced
     /// before.
     cp_field: Option<CpField>,
+    /// What `energyCpRefused` says of its cells and of its boundary faces.
+    cp_refused: Option<DevBuf<u64>>,
 
     /// SPEC-LIT 133.10: the (133.21) launch and its (133.22) partial sums,
     /// built the first time [`Self::update_target_divergence`] meets a gas
@@ -2417,6 +2455,7 @@ impl<'m> Energy<'m> {
             cht: None,
             k_curve: None,
             cp_field: None,
+            cp_refused: None,
             mix: None,
             route: None,
             exchange: None,
@@ -2517,26 +2556,72 @@ impl<'m> Energy<'m> {
                 )));
             }
         }
-        let host_c = gpu.download(cells)?;
-        let host_b = gpu.download(boundary)?;
-        for (what, vals) in [("cell", &host_c[..n]), ("boundary face", &host_b[..nbf])] {
-            if let Some(i) = vals.iter().position(|&c| !(c.is_finite() && c > 0.0)) {
-                return Err(Error::Config(format!(
-                    "Energy::set_cp_field: the cp field is {} at {what} {i}; cp must be finite \
-                     and positive, J/(kg K) (SPEC-LIT 133.8)",
-                    vals[i]
-                )));
+        // Judged on the card and read as two numbers (SPEC-LIT 81.17).
+        if self.cp_refused.is_none() {
+            self.cp_refused = Some(gpu.zeros(2)?);
+        }
+        let Self { cp_refused: Some(out), ek, .. } = self else { unreachable!("made above") };
+        gpu.fill_zero(out)?;
+        for (k, (values, len)) in [(cells, n), (boundary, nbf)].into_iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let nl = len as Label;
+            // SAFETY: `len` values, checked above, and one place of two.
+            unsafe {
+                gpu.stream()
+                    .launch_builder(&ek.cp_refused)
+                    .arg(&mut out.slice_mut(k..k + 1))
+                    .arg(values)
+                    .arg(&nl)
+                    .launch(cfg_for(len))?;
             }
         }
-        let mut f = CpField {
-            cp: GpuScalarField::zeros(gpu, m, "cpField")?,
-            cp_face: GpuSurfaceScalarField::zeros(gpu, m, "cpFieldf")?,
+        if step_graph::recording(gpu) {
+            step_graph::leave(gpu, Left::CpRefused, out, 2)?;
+        } else {
+            let bad = gpu.download(out)?;
+            self.refuse_cp(gpu, [bad[0], bad[1]], cells, boundary)?;
+        }
+        let mut f = match self.cp_field.take() {
+            Some(f) => f,
+            None => CpField {
+                cp: GpuScalarField::zeros(gpu, m, "cpField")?,
+                cp_face: GpuSurfaceScalarField::zeros(gpu, m, "cpFieldf")?,
+            },
         };
         field_ops::copy_field(gpu, &self.fldk, &mut f.cp.f, cells, n)?;
         field_ops::copy_field(gpu, &self.fldk, &mut f.cp.bf, boundary, nbf)?;
         fv::interpolate_linear(gpu, &self.fvk, &mut f.cp_face, &f.cp, m)?;
         self.cp_field = Some(f);
         Ok(())
+    }
+
+    /// The refusal of a cp field by what `energyCpRefused` left of it.
+    fn refuse_cp(&self, gpu: &Gpu, bad: [u64; 2], cells: &DevBuf<Scalar>, boundary: &DevBuf<Scalar>) -> Result<()> {
+        let m = self.m;
+        for (what, bad, len, values) in
+            [("cell", bad[0], m.n_cells, cells), ("boundary face", bad[1], m.n_boundary_faces, boundary)]
+        {
+            if bad != 0 {
+                let i = len - bad as usize;
+                return Err(Error::Config(format!(
+                    "Energy::set_cp_field: the cp field is {} at {what} {i}; cp must be finite \
+                     and positive, J/(kg K) (SPEC-LIT 133.8)",
+                    gpu.download_part(values, i..i + 1)?[0]
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// What a step that ran as a graph left for this equation to refuse
+    /// (SPEC-LIT 81.17).
+    pub fn end_of_graph(&self, gpu: &Gpu, end: &StepEnd) -> Result<()> {
+        match (end.cp_refused, &self.cp_field) {
+            (Some(bad), Some(f)) => self.refuse_cp(gpu, bad, &f.cp.f, &f.cp.bf),
+            _ => Ok(()),
+        }
     }
 
     /// SPEC-LIT 133.8: back to the constant [`GasProperties::cp`].
@@ -3359,7 +3444,7 @@ impl<'m> Energy<'m> {
                 // (133.20) at T*: `(p0/R) cp / ((1/W) T*)`, the current level's
                 // 1/W, as (133.13) takes the cp field as last set.
                 if let Some(iw) = gas.mixture_inv_w_scalar() {
-                    field_ops::set_field(gpu, &self.fldk, level, gas.p0() / gas.props().r_universal, n)?;
+                    field_ops::set_field(gpu, &self.fldk, level, number(Slot::P0PerR, 0, gas.p0() / gas.props().r_universal), n)?;
                     field_ops::divide_field(gpu, &self.fldk, level, iw, n)?;
                     match &self.cp_field {
                         None => field_ops::scale_field(gpu, &self.fldk, level, cp, n)?,
@@ -3369,10 +3454,10 @@ impl<'m> Energy<'m> {
                     continue;
                 }
                 match &self.cp_field {
-                    None => field_ops::set_field(gpu, &self.fldk, level, cp * gas.p0() / rs, n)?,
+                    None => field_ops::set_field(gpu, &self.fldk, level, number(Slot::CpP0PerRs, 0, cp * gas.p0() / rs), n)?,
                     // (133.13) under backward: `(p0/R_s) cp_c / T*_c`.
                     Some(f) => {
-                        field_ops::set_field(gpu, &self.fldk, level, gas.p0() / rs, n)?;
+                        field_ops::set_field(gpu, &self.fldk, level, number(Slot::P0PerRs, 0, gas.p0() / rs), n)?;
                         field_ops::multiply_field(gpu, &self.fldk, level, &f.cp.f, n)?;
                     }
                 }
@@ -3732,7 +3817,7 @@ impl<'m> Energy<'m> {
             return Ok(());
         }
 
-        field_ops::set_field(gpu, &self.fldk, &mut self.dp0dt_su, gas.dp0dt(), m.n_cells)?;
+        field_ops::set_field(gpu, &self.fldk, &mut self.dp0dt_su, number(Slot::Dp0dt, 0, gas.dp0dt()), m.n_cells)?;
         // SPEC-LIT (S59.3): a solid has no thermodynamic pressure, so §25.2's
         // term is exactly zero there. A no-op on the single-region path.
         self.mask_dp0dt(gpu)?;
@@ -3989,7 +4074,7 @@ impl<'m> Energy<'m> {
         if let Some(mx) = &mut self.mix {
             mx.nparts = 0;
         }
-        let inv_gamma_p0 = 1.0 / (self.props.gamma * gas.p0());
+        let inv_gamma_p0 = number(Slot::InvGammaP0, 0, 1.0 / (self.props.gamma * gas.p0()));
         // (137.4)'s `Q = q + sp*T` when a sink is live (SPEC-LIT 137.4).
         let q = self.sources.constraint_q(gpu, &self.t.f)?;
         self.ek.target_divergence(
@@ -4001,7 +4086,7 @@ impl<'m> Energy<'m> {
             &self.t.f,
             self.props.cp,
             inv_gamma_p0,
-            gas.dp0dt(),
+            number(Slot::Dp0dt, 0, gas.dp0dt()),
             n,
         )
     }
@@ -4048,8 +4133,8 @@ impl<'m> Energy<'m> {
             None => (&mx.cp_one, 0),
         };
         let r = Acc::from(gas.props().r_universal);
-        let p0 = Acc::from(gas.p0());
-        let dp0dt = Acc::from(gas.dp0dt());
+        let p0 = number64(Slot::P0, 0, Acc::from(gas.p0()));
+        let dp0dt = number64(Slot::Dp0dt, 0, Acc::from(gas.dp0dt()));
         let nl = n as Label;
         // (137.4)'s `Q = q + sp*T` when a sink is live (SPEC-LIT 137.4).
         let q = sources.constraint_q(gpu, &t.f)?;
@@ -4091,6 +4176,12 @@ impl<'m> Energy<'m> {
                     .to_string(),
             ));
         };
+        if step_graph::recording(gpu) {
+            step_graph::leave(gpu, Left::Dilatation, &mx.part_d, mx.nparts)?;
+            step_graph::leave(gpu, Left::InvGamma, &mx.part_g, mx.nparts)?;
+            // No change of the pressure: the step's end has it.
+            return Ok(ConstraintIntegrals { dilatation: 0.0, inv_gamma_volume: 1.0 });
+        }
         let d = gpu.download(&mx.part_d)?;
         let g = gpu.download(&mx.part_g)?;
         Ok(ConstraintIntegrals {
@@ -4186,6 +4277,10 @@ impl<'m> Energy<'m> {
             &mut self.ws.partials,
             n,
         )?;
+        if step_graph::recording(gpu) {
+            step_graph::leave(gpu, Left::ConductionQ, &self.ws.num, 1)?;
+            return Ok(0.0);
+        }
         Ok(gpu.download(&self.ws.num)?[0])
     }
 

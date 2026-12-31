@@ -16,15 +16,13 @@
 //! read between them. A graph is kept for each number of sub-cycles, and for
 //! each way the layer's two pairs of buffers stand.
 
-use cudarc::driver::DevicePtr;
-
 use super::{Gather, Vof, VofPerformance};
 use crate::device::{DevBuf, Gpu};
 use crate::error::{Error, Result};
-use crate::io::case::{LinearSolverKind, Preconditioner};
+use crate::io::case::LinearSolverKind;
 use crate::krylov::Outcome;
 use crate::solver::{SolverControls, SolverPerformance};
-use crate::step_graph::{self, Program, Slot, Table, SLOTS, SOLVE};
+use crate::step_graph::{self, refuse_solver, Program, Slot, Table, SLOTS, SOLVE};
 use crate::{Label, Scalar};
 
 /// Graphs kept; past it the oldest goes.
@@ -50,7 +48,6 @@ pub(super) struct VofStepGraph {
     table: DevBuf<f64>,
     /// [`Gather`]'s block, then each solve's numbers.
     results: DevBuf<f64>,
-    most_solves: usize,
     /// A step launched one by one has gone before, with this `each_step`: it
     /// made every buffer and module a step makes when it first needs it.
     ready: Option<bool>,
@@ -72,25 +69,6 @@ impl VofStepGraph {
         }
         self.held.push((key, p));
     }
-}
-
-/// Why a solve cannot be in the graph of a step.
-fn refuse_solver(field: &str, c: &SolverControls) -> Result<()> {
-    let gamg = c.solver == LinearSolverKind::Gamg || c.precon == Preconditioner::Gamg;
-    if gamg {
-        return Err(Error::Config(format!(
-            "-graph: solvers/{field} names GAMG, whose hierarchy is gathered by the host in the middle of a step, and a \
-             graph holds no work of the host; use preconditioner cartesianMG, DIC, DILU or Jacobi with -graph, or \
-             leave -graph out (SPEC-LIT 81.16)"
-        )));
-    }
-    if c.fixed_iters {
-        return Err(Error::Config(format!(
-            "-graph: solvers/{field} runs a fixed number of iterations, and the loop of a step's graph ends by the \
-             solve's test; leave -graph out (SPEC-LIT 81.16)"
-        )));
-    }
-    Ok(())
 }
 
 impl Vof<'_> {
@@ -147,7 +125,6 @@ impl Vof<'_> {
             held: Vec::new(),
             table: gpu.zeros(SLOTS)?,
             results: gpu.zeros(Gather::LEN + SOLVE * most_solves)?,
-            most_solves,
             ready: None,
             first: Key { count: None, split: false, each_step: false, turns: false, layer: [0; 2] },
             count: None,
@@ -272,8 +249,7 @@ impl Vof<'_> {
         let table = self.numbers_of(dt, n_sub);
         let g = self.step_graph.as_mut().expect("the caller has it");
         table.write(gpu, &mut g.table)?;
-        let results = g.results.device_ptr(gpu.stream()).0 + 8 * Gather::LEN as u64;
-        step_graph::start(gpu, table, &g.table, results, g.most_solves)
+        step_graph::start(gpu, table, &g.table, &g.results, Gather::LEN)
     }
 
     /// Record the step, or what is left of it where `count` is what the first

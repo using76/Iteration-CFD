@@ -596,7 +596,8 @@ impl P1 {
         // refuse inside a capture for its host-side symmetry check. Every
         // other combination lets `solver::solve` decide, so a P1 built with
         // PBiCGStab solves with PBiCGStab captured too.
-        let perf = if gpu.is_capturing() && self.ctrl.solver == solver::LinearSolverKind::PCG {
+        let direct = gpu.is_capturing() && !crate::step_graph::recording(gpu);
+        let perf = if direct && self.ctrl.solver == solver::LinearSolverKind::PCG {
             solver::solve_pcg(gpu, &self.solk, &mut self.g.f, &self.a, m, &mut self.ws, &self.ctrl)?
         } else {
             solver::solve(gpu, &self.solk, &mut self.g.f, &self.a, m, &mut self.ws, &self.ctrl)?
@@ -812,6 +813,50 @@ impl P1 {
 // ==========================================================================
 //  Tests
 // ==========================================================================
+
+/// (137.5) on the card: the balanced wall faces and their stated flux, for a
+/// step that is recorded as a graph (SPEC-LIT 81.17). The host's sum to the bit.
+pub struct WallBalance {
+    f: CudaFunction,
+    face: DevBuf<Label>,
+    stated: DevBuf<Scalar>,
+    n: usize,
+}
+
+impl WallBalance {
+    pub fn new(gpu: &Gpu, faces: &[usize], stated: &[Scalar]) -> Result<Self> {
+        if faces.len() != stated.len() {
+            return Err(Error::Config(format!("WallBalance::new: {} faces and {} fluxes (SPEC-LIT 137.8)", faces.len(), stated.len())));
+        }
+        let face: Vec<Label> = faces.iter().map(|&f| f as Label).collect();
+        Ok(Self {
+            f: KernelSet::new(gpu, crate::kernels::RADIATION)?.func("radBalanceWalls")?,
+            face: if faces.is_empty() { gpu.zeros(1)? } else { gpu.upload(&face)? },
+            stated: if faces.is_empty() { gpu.zeros(1)? } else { gpu.upload(stated)? },
+            n: faces.len(),
+        })
+    }
+
+    /// `ref_value = stated + wall_flux` on the balanced faces.
+    pub fn apply(&self, gpu: &Gpu, ref_value: &mut DevBuf<Scalar>, wall_flux: &DevBuf<Scalar>) -> Result<()> {
+        if self.n == 0 {
+            return Ok(());
+        }
+        let nl = self.n as Label;
+        // SAFETY: faces of the boundary both arrays hold a value of.
+        unsafe {
+            gpu.stream()
+                .launch_builder(&self.f)
+                .arg(ref_value)
+                .arg(wall_flux)
+                .arg(&self.stated)
+                .arg(&self.face)
+                .arg(&nl)
+                .launch(cfg_for(self.n))?;
+        }
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {

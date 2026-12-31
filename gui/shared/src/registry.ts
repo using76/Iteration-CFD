@@ -513,6 +513,7 @@ export const BINARIES: BinarySpec[] = [
       { name: '-rigidBody', type: 'path', description: 'Rigid-body file: the whole mesh moves as one six-degree-of-freedom rigid body driven by the flow and by jet thrusters (SPEC-LIT §161); transient and laminar only.' },
       { name: '-backend', type: 'enum', values: ['pbicgstab', 'amgx'], default: 'pbicgstab', description: "Who solves the pressure (SPEC-LIT §161.28). pbicgstab: the case's own entry for p. amgx: NVIDIA AMGX to the same tolerance, for a mesh that is no full box and has about a million cells or more; the program refuses it unless it was built with --features amgx and AMGX_DLL names the library. On a full box give p the preconditioner cartesianMG instead." },
       { name: '-pLog', type: 'path', description: 'Write one CSV row a pressure solve to this file: step, solve, backend, iterations, first and last residual, converged, seconds.' },
+      { name: '-graph', type: 'flag', description: 'Send each step to the card as one CUDA graph: the same numbers to the bit, sooner, most of all up to some hundred thousand cells or on a card that others use. In time and steady. Refused by name in the single build and beside GAMG, -backend amgx, -pLog, a moving mesh, chemistry, dust, parcels, fvDOM, s2s, a thermostat, and models other than laminar, kEpsilon and kOmegaSST (SPEC-LIT §81.17).' },
       PERMISSIVE, MONITOR,
     ],
     accepts: ['jsonc', 'foamDir'],

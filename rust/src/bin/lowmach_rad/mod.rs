@@ -33,7 +33,7 @@ use ofgpu::io::fields::{RawScalarField, RawVectorField};
 use ofgpu::radiation::dom::{DomControls, DomMedium};
 use ofgpu::radiation::dom_sweep::{Dom, DomMethod, SweepControls};
 use ofgpu::radiation::dom_quad::Quadrature;
-use ofgpu::radiation::p1::{P1, P1Medium};
+use ofgpu::radiation::p1::{P1, P1Medium, WallBalance};
 use ofgpu::radiation::{RadiationModel, SIGMA_SB};
 use ofgpu::mesh::PatchKind;
 use ofgpu::{Error, Gpu, GpuMesh, HostMesh, KernelSet, Label, Result, Scalar, Vec3};
@@ -100,6 +100,10 @@ pub struct CaseRadiation {
     /// absorption `a_p` (1/m) and grey emission `e_p` (W/m3) last handed to
     /// P1, when a cloud set them - (137.6)'s particle rows in [`Self::finish`].
     particles_host: Option<(Vec<Scalar>, Vec<Scalar>)>,
+    /// The controls of P1's `G` solve; `None` under fvDOM.
+    g_solver: Option<SolverControls>,
+    /// Rule 3 on the card, for a step recorded as a graph (SPEC-LIT 81.17).
+    on_card: Option<WallBalance>,
 }
 
 impl CaseRadiation {
@@ -139,6 +143,7 @@ impl CaseRadiation {
             }
         };
         let model = rad.config.model;
+        let mut g_solver = None;
         let solver = match model {
             RadiationModel::P1 => {
                 let medium = P1Medium::from_config(&rad.config)?;
@@ -150,6 +155,7 @@ impl CaseRadiation {
                     ..SolverControls::default()
                 };
                 let ctrl = num.solver("G", fallback)?;
+                g_solver = Some(ctrl);
                 Solver::P1(P1::new(gpu, hm, m, &medium, &rad.p1_walls(hm)?, ctrl)?)
             }
             RadiationModel::FvDom => {
@@ -201,6 +207,8 @@ impl CaseRadiation {
             source_pair,
             n,
             particles_host: None,
+            g_solver,
+            on_card: None,
         };
         rad_case.claim_walls(gpu, hm, t)?;
         Ok(rad_case)
@@ -261,7 +269,7 @@ impl CaseRadiation {
     /// from 0, and iteration `i` solves when `i mod every = 0`; between
     /// solves `G` is held. `true` when this call solved.
     pub fn step(&mut self, gpu: &Gpu, m: &GpuMesh, t: &GpuScalarField) -> Result<bool> {
-        let due = self.calls % self.every == 0;
+        let due = self.due();
         if due {
             match &mut self.solver {
                 Solver::P1(p) => {
@@ -278,6 +286,29 @@ impl CaseRadiation {
         }
         self.calls += 1;
         Ok(due)
+    }
+
+    /// Whether the next [`Self::step`] solves.
+    pub fn due(&self) -> bool {
+        self.calls % self.every == 0
+    }
+
+    /// The controls of P1's `G` solve; `None` under fvDOM, whose solve no
+    /// graph of a step holds yet.
+    pub fn g_solver(&self) -> Option<SolverControls> {
+        self.g_solver
+    }
+
+    /// Rule 3 goes to the card from here on (SPEC-LIT 81.17).
+    pub fn balance_on_the_card(&mut self, gpu: &Gpu) -> Result<()> {
+        self.on_card = Some(WallBalance::new(gpu, &self.balanced, &self.q_stated)?);
+        Ok(())
+    }
+
+    /// A kept graph stood in for this iteration: the schedule moves on.
+    pub fn stepped_by_graph(&mut self) {
+        self.solves += usize::from(self.due());
+        self.calls += 1;
     }
 
     /// Rule 2: register (137.2) at `T* =` the current `T`, every iteration,
@@ -318,6 +349,9 @@ impl CaseRadiation {
     pub fn balance_walls(&self, gpu: &Gpu, t: &mut GpuScalarField) -> Result<()> {
         if self.balanced.is_empty() {
             return Ok(());
+        }
+        if let (Some(b), Solver::P1(p)) = (&self.on_card, &self.solver) {
+            return b.apply(gpu, &mut t.ref_value, p.wall_flux());
         }
         let flux = self.wall_flux(gpu)?;
         let mut rv = gpu.download(&t.ref_value)?;

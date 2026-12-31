@@ -199,6 +199,7 @@ extern "C" __global__ void energyTargetDivergence
     oflabel n
 )
 {
+    OFGPU_STEP(invGammaP0); OFGPU_STEP(dp0dt);
     const oflabel i = OFGPU_TID;
     if (i >= n) return;
     dst[i] = (q[i] + qCond[i])/(rho[i]*cp*t[i]) - invGammaP0*dp0dt;
@@ -460,10 +461,11 @@ extern "C" __global__ void energyMixtureDensity
     ofscalar* __restrict__ rho,
     const ofscalar* __restrict__ t,
     const ofacc* __restrict__ invW,
-    const ofacc p0OverR,
+    ofacc p0OverR,
     oflabel n
 )
 {
+    OFGPU_STEP(p0OverR);
     const oflabel i = OFGPU_TID;
     if (i >= n) return;
     rho[i] = (ofscalar)(p0OverR / ((ofacc)t[i] * invW[i]));
@@ -511,11 +513,12 @@ extern "C" __global__ void energyMixtureConstraint
     const oflabel cpStride,
     const ofscalar* __restrict__ v,
     const ofacc rUniv,
-    const ofacc p0,
-    const ofacc dp0dt,
+    ofacc p0,
+    ofacc dp0dt,
     oflabel n
 )
 {
+    OFGPU_STEP(p0); OFGPU_STEP(dp0dt);
     __shared__ ofacc warpD[32];
     __shared__ ofacc warpG[32];
     const oflabel stride = (oflabel)(blockDim.x*gridDim.x);
@@ -664,6 +667,14 @@ extern "C" __global__ void energyStepNotFinite(LmScan* __restrict__ out, const o
 {
     const oflabel i = OFGPU_TID;
     if (i < n && !isfinite(x[i])) out[0].bad = 1.;
+}
+
+//- The first value of a cp field that is not finite and positive: n less its
+//  index stands in out[0], which is 0 where there is none (SPEC-LIT 133.8).
+extern "C" __global__ void energyCpRefused(unsigned long long* __restrict__ out, const ofscalar* __restrict__ cp, oflabel n)
+{
+    const oflabel i = OFGPU_TID;
+    if (i < n && !(isfinite(cp[i]) && cp[i] > (ofscalar)0)) atomicMax(out, (unsigned long long)(n - i));
 }
 
 //- (93.7)'s mean in the order of the loop it replaces, cell after cell in the

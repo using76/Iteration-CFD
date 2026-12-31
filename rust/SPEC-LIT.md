@@ -25974,14 +25974,14 @@ name. Two things differ from `Gpu::capture`, which holds neither.
 
 **A number of the step** — the time step and what is formed with it (`1/dt`, `dt` over the sub-cycles, `rho cp/dt` and `dt/(rho cp)` of
 either phase, `dt/L`, the mass transfer's Courant factor over `dt`), `g_eff` and the frame's centre, rate and angular
-acceleration — is not baked into the graph. It has a place among 21 doubles on the card, which the host writes before each launch, and the
+acceleration — is not baked into the graph. It has a place among 31 doubles on the card (21 of `ofgpu-vof`'s, ten of §81.17's), which the host writes before each launch, and the
 kernel is given the address of that place in the shape of a negative quiet NaN:
 
 ```
 argument = 0xFFF8000000000000 | address                                                          (81.16a)
 ```
 
-An argument of any other shape, the arithmetic's own NaN among them, is itself. Only the twins of eight units know this
+An argument of any other shape, the arithmetic's own NaN among them, is itself. Only the twins of ten units know this (two of them §81.17's)
 (`-DOFGPU_STEP_GRAPH`, `<STEM>_STEP`, f64 alone); the ordinary modules are, instruction for instruction, what they were, and a run without
 `-graph` loads those. While a step is recorded each place is compared with the number the step's code has there, bit for
 bit, and another number stops the program.
@@ -26041,9 +26041,67 @@ and DIC, with gravity of the mixture and at the interface; ten ways for a solve 
 resolved, by its age, and renewed where it breaks; Tanasawa's kinetics, Lee's model, the temperature alone, THINC and the three cavitation models; the refusals.
 `a_step_as_one_graph_replays_bitwise` is the gate of `src/vof.rs` in §81.7's table.
 
-**Not claimed.** `ofgpu-lowmach` has no such graph yet. What it saves on a card that no other
+**Not claimed.** What it saves on a card that no other
 program uses at any time was not measured. With DIC on a large mesh the kernels fill the step (§20.18) and
 little is left to save; that was not timed.
+
+### 81.17 A whole step of `ofgpu-lowmach` as one graph (SPD-04b)
+
+*Sources:* §25, §81.16, §113.6, §133.10 and §137.8 of this document. No GPL-licensed source was consulted.
+
+`ofgpu-lowmach -graph` does the same for the low-Mach step, in time or steady: its second step is recorded by §81.16's recorder and every later one is one
+graph. No kernel's arithmetic, order of kernels or test changed. Off unless asked for.
+
+**What is recorded** is the driver's own step: the levels in time, the turbulence model, the outer iteration with its flow, energy and species, P1's solve
+where it is due, and the scan of §93.5. A graph is kept for each shape of a step; there are two where radiation is solved in every n-th step alone.
+
+**The numbers of the step** are the pressure of the gas and its rate, which move in a sealed domain: `p0/R_s` and `p0/R` at the step's three levels, `p0`,
+`1/(gamma p0)`, `cp p0/R_s` and `dp0/dt`, ten places of §81.16's table. While a step is recorded each is held against the number the step's code has there, bit
+for bit, in an open domain too, where they stand still. The time step is one number for a whole run and stands in the graph; the coefficients of
+`backward` are the same from the second step on, the first that is recorded.
+
+**What the host reads** in the middle of a step - the end of each solve, the largest flux imbalance, the integrals of (25.2) or the parts of
+(133.22)'s, the scan, the verdict on a mixture's `cp` - is left among the results and read in one copy at the step's end. While the step is recorded the host's code
+goes on with values that change nothing: no flux imbalance, no source for `p0`. What it does with the real ones, `p0`'s advance and the refusals, follows
+the read, with the same arithmetic. A refusal therefore comes at the end of its step. A history, a checkpoint, written fields and the mean Mach number of a printed line
+read what they read, between the steps.
+
+**Two copies a step are gone without the option too.** §133.8's judgement of a `cp` field downloaded it, cells and faces, in every step; it is made on the card and read as
+two numbers, and the field's buffers are made once. The field kernels of the outer iteration were loaded anew in every iteration; they are the flow solver's. (137.5)'s
+wall balance is one kernel with `-graph` and the host's loop without it, the same sum.
+
+**Refused by name** with `-graph`: the single build; GAMG and a fixed number of iterations (§81.16); `-backend amgx`; `-pLog`; a mesh that moves; a turbulence model other than laminar, `kEpsilon`
+and `kOmegaSST`; chemistry; dust; parcels; fvDOM; surface-to-surface radiation; a thermostat; `lumpedMassTemperature`; a species inlet that changes with time; `mixtureAveraged` diffusion; an inlet of
+`U` that fluctuates; a pressure jump over a cyclic pair.
+
+**What it saves**, f64, `p` by cartesianMG but where DIC is named, RTX 5070 Ti: the program before this section, then this one with `-graph`, by turns, the medians of a step's time in
+ms over three to five rounds. The puff is `cases/nh3PuffBox.jsonc`, the plume `cases/plumeMcCaffreyRad.jsonc` in time (`kEpsilon`, P1 in every step), the room a closed one with a warm wall and a
+heater; all in finer or coarser meshes. The processor was near 100 % throughout.
+
+| case | cells | the card's load | before | with `-graph` | before / after, median (range) |
+|---|---|---|---|---|---|
+| puff | 2,000 | 0 to 9 % | 14.9 | 2.3 | 6.13 (4.83 to 25.3) |
+| puff | 50,400 | 0 to 24 % | 16.5 | 3.8 | 4.03 (3.60 to 8.98) |
+| puff, DIC | 50,400 | 0 to 16 % | 51.9 | 11.5 | 4.52 (4.28 to 5.06) |
+| puff | 403,200 | 0 to 8 % | 28.4 | 19.1 | 1.56 (1.46 to 1.64) |
+| puff, DIC | 403,200 | 0 to 51 %, rising | 169 | 159 | 1.06 (0.82 to 1.17) |
+| plume | 4,356 | 1 to 87 % | 20.2 | 3.3 | 5.95 (3.81 to 12.4) |
+| plume | 50,094 | 1 to 57 % | 19.0 | 4.8 | 3.93 (2.30 to 6.12) |
+| plume | 400,752 | 0 to 97 % | 64.0 | 52.0 | 1.36 (0.69 to 1.73) |
+| puff | 2,000 | 98 to 99 % | 216 | 12.5 | 17.7 (14.8 to 19.8) |
+| puff | 50,400 | 98 % | 177 | 21.6 | 8.17 (4.96 to 8.50) |
+| puff | 403,200 | 97 to 98 % | 209 | 111 | 1.78 (1.57 to 2.16) |
+| plume | 50,094 | 98 % | 236 | 21.7 | 11.7 (8.01 to 20.2) |
+| room | 50,688 | 97 to 99 % | 258 | 21.1 | 12.2 (6.71 to 16.9) |
+| room | 405,504 | 98 to 100 % | 340 | 162 | 2.14 (1.89 to 2.28) |
+
+Two single rounds were slower with the graph, 0.82 and 0.69, both while the card's load rose within the round. At 50,000 cells a step goes from 1,122 requests (1,015 kernels, 18 small graphs of
+cartesianMG and 89 clearings of memory) to one and from 11 waits to one in the puff; from 1,457 and 11 in the plume; from 1,706 and 35 in the room. The kernels of a step are 2.4, 3.6 and 3.3 ms of it.
+
+**Proof** (f64). `tests/lowmach_step_graph.rs`: the program with and without the option, every file and every printed line but the clock's, the memory's and the option's own the
+same bytes: a puff of ammonia with cartesianMG and with DIC, with fields and checkpoints written on the way; a hot plume with `kEpsilon` and with `kOmegaSST`; the same with P1 in every step
+and in every third; closed heated rooms, Euler, `backward` and a mixture into which ammonia is let, whose `p0` rises from step to step; a steady run; a history and a run from a checkpoint; the
+refusals.
 
 ## 82. The mesh rebuild on the device — and the half of it that §75.8 named wrongly
 

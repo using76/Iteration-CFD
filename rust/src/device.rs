@@ -341,6 +341,12 @@ impl Gpu {
         Ok(self.stream.clone_dtoh(src)?)
     }
 
+    /// The places `part` of `src`, [`Self::download`]'s copy of them.
+    pub(crate) fn download_part<T: DeviceRepr>(&self, src: &DevBuf<T>, part: std::ops::Range<usize>) -> Result<Vec<T>> {
+        self.refuse_during_capture("download")?;
+        Ok(self.stream.clone_dtoh(&src.slice(part))?)
+    }
+
     /// Zero a buffer in place.
     ///
     /// Deliberately **not** guarded against capture: `cuMemsetD8Async` becomes

@@ -511,7 +511,7 @@ impl JsonVof {
     /// The liquid's expansion, for a case with `buoyancy`.
     fn lower_buoyancy(&self, change: Option<&PhaseChangeModel>) -> Result<Option<f64>> {
         let on = self.buoyancy == Some(true);
-        for (i, p) in self.phases.iter().enumerate().filter(|(i, p)| p.beta.is_some() && !(on && *i == 0)) {
+        if let Some((i, p)) = self.phases.iter().enumerate().find(|(i, p)| p.beta.is_some() && !(on && *i == 0)) {
             let why = if i == 0 { "read with vof.buoyancy: true alone" } else { "the gas expands by 1/T; leave it out" };
             return Err(config(&format!("vof.phases[{i}].beta"), format!("{}: {why} (SPEC-LIT 20.21)", p.beta.unwrap_or(0.0))));
         }

@@ -1119,6 +1119,7 @@ extern "C" __global__ void fldSet
     oflabel n
 )
 {
+    OFGPU_STEP(value);
     const oflabel i = OFGPU_TID;
     if (i >= n) return;
     dst[i] = value;

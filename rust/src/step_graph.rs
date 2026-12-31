@@ -25,11 +25,13 @@
 //!   of the solve, and its end is read with the step.
 
 use std::cell::RefCell;
+use std::ops::Range;
 
 use cudarc::driver::{sys, DevicePtr};
 
 use crate::device::{DevBuf, Gpu};
 use crate::error::{Error, Result};
+use crate::io::case::{LinearSolverKind, Preconditioner};
 use crate::solver::SolverControls;
 use crate::types::Vec3;
 use crate::Scalar;
@@ -56,10 +58,21 @@ pub(crate) enum Slot {
     DtPerLatent = 19,
     /// The factor of the mass transfer's Courant number over `dt`.
     DilationPerDt = 20,
+    /// `p0 / R_s` of the gas at the step's level and its two old ones.
+    P0PerRs = 21,
+    /// `p0 / R`, the same.
+    P0PerR = 24,
+    P0 = 27,
+    /// `dp0/dt`, of the step before.
+    Dp0dt = 28,
+    /// `1 / (gamma p0)`.
+    InvGammaP0 = 29,
+    /// `cp p0 / R_s`.
+    CpP0PerRs = 30,
 }
 
 /// Places in a [`Table`].
-pub(crate) const SLOTS: usize = 21;
+pub(crate) const SLOTS: usize = 31;
 /// Numbers of one solve among the results; `kryPack`'s.
 pub(crate) const SOLVE: usize = 12;
 
@@ -92,6 +105,29 @@ pub(crate) struct Solve {
     pub ctrl: SolverControls,
     /// The tolerance the case asked for, where the solve ran to another.
     pub asked: Option<Scalar>,
+    /// Where its [`SOLVE`] numbers stand among the step's results.
+    pub at: usize,
+}
+
+/// What a step of `ofgpu-lowmach` leaves for the host to read at its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Left {
+    /// The three solves of the momentum predictor's last pass, by number.
+    Momentum,
+    /// The last pressure solve, by number.
+    Pressure,
+    /// The largest flux imbalance.
+    Continuity,
+    /// The parts of (133.22)'s two integrals.
+    Dilatation,
+    InvGamma,
+    /// The integrals of the sources and of the conduction.
+    SourceQ,
+    ConductionQ,
+    /// [`crate::energy::GasState::scan`].
+    Scan,
+    /// Where a cp field may not be used, cells and boundary faces.
+    CpRefused,
 }
 
 struct Recording {
@@ -100,10 +136,25 @@ struct Recording {
     /// The table on the card, and what it holds of the step being recorded.
     at: u64,
     table: Table,
-    /// Where the first solve's [`SOLVE`] numbers go.
+    /// Where the step's results go, how many numbers there is room for and
+    /// how many are taken.
     results: u64,
+    room: usize,
+    used: usize,
     solves: Vec<Solve>,
-    most: usize,
+    left: Vec<(Left, Range<usize>)>,
+}
+
+impl Recording {
+    /// `n` places among the results.
+    fn take(&mut self, n: usize) -> Result<usize> {
+        let at = self.used;
+        if at + n > self.room {
+            return Err(Error::Config(format!("step_graph: a step leaves more than {} numbers (SPEC-LIT 81.16)", self.room)));
+        }
+        self.used += n;
+        Ok(at)
+    }
 }
 
 thread_local! {
@@ -151,15 +202,17 @@ fn ok(r: sys::CUresult) -> Result<()> {
 }
 
 /// Begin to record: `gpu`'s launches go into a graph of their own until
-/// [`finish`] or [`give_up`]. `table` stands in `on`; the ends of at most
-/// `most` solves go to the address `results`.
-pub(crate) fn start(gpu: &Gpu, table: Table, on: &DevBuf<f64>, results: u64, most: usize) -> Result<()> {
+/// [`finish`] or [`give_up`]. `table` stands in `on`; what the step leaves
+/// goes into `results` from place `from` on.
+pub(crate) fn start(gpu: &Gpu, table: Table, on: &DevBuf<f64>, results: &DevBuf<f64>, from: usize) -> Result<()> {
     if gpu.is_capturing() {
         return Err(Error::Config("step_graph: this stream is being captured already (SPEC-LIT 81.16)".into()));
     }
     gpu.ctx().bind_to_thread()?;
     let (stream, mut graph) = (gpu.stream().cu_stream(), std::ptr::null_mut());
     let at = on.device_ptr(gpu.stream()).0;
+    let room = results.len() - from;
+    let results = results.device_ptr(gpu.stream()).0 + 8 * from as u64;
     // SAFETY: a graph made here and this `Gpu`'s own stream.
     unsafe {
         ok(sys::cuGraphCreate(&mut graph, 0))?;
@@ -169,7 +222,7 @@ pub(crate) fn start(gpu: &Gpu, table: Table, on: &DevBuf<f64>, results: u64, mos
         }
     }
     gpu.set_capturing(true);
-    NOW.set(Some(Recording { stream, graph, at, table, results, solves: Vec::new(), most }));
+    NOW.set(Some(Recording { stream, graph, at, table, results, room, used: 0, solves: Vec::new(), left: Vec::new() }));
     Ok(())
 }
 
@@ -233,12 +286,9 @@ pub(crate) fn repeat(
 /// The address the numbers of the solve that ends here go to.
 pub(crate) fn solved(ctrl: &SolverControls) -> Result<u64> {
     with(|r| {
-        if r.solves.len() == r.most {
-            return Err(Error::Config(format!("step_graph: a step has more than the {} solves it said (SPEC-LIT 81.16)", r.most)));
-        }
-        let at = r.results + 8 * (SOLVE * r.solves.len()) as u64;
-        r.solves.push(Solve { ctrl: ctrl.clone(), asked: None });
-        Ok(at)
+        let at = r.take(SOLVE)?;
+        r.solves.push(Solve { ctrl: ctrl.clone(), asked: None, at });
+        Ok(r.results + 8 * at as u64)
     })
     .ok_or_else(nothing_recorded)?
 }
@@ -252,11 +302,55 @@ pub(crate) fn asked(tolerance: Scalar) {
     });
 }
 
+/// Leave the first `n` numbers of `from` for the end of the step.
+pub(crate) fn leave<T>(gpu: &Gpu, what: Left, from: &DevBuf<T>, n: usize) -> Result<()> {
+    if std::mem::size_of::<T>() != 8 || from.len() < n {
+        return Err(Error::Config(format!("step_graph: {what:?} is not {n} doubles (SPEC-LIT 81.17)")));
+    }
+    with(|r| {
+        let at = r.take(n)?;
+        r.left.push((what, at..at + n));
+        // SAFETY: `n` doubles of either array, on the stream being captured.
+        unsafe {
+            let from = from.device_ptr(gpu.stream()).0;
+            ok(sys::cuMemcpyDtoDAsync_v2(r.results + 8 * at as u64, from, 8 * n, r.stream))
+        }
+    })
+    .ok_or_else(nothing_recorded)?
+}
+
+/// The last `n` solves are `what`.
+pub(crate) fn leave_solves(what: Left, n: usize) {
+    with(|r| {
+        let end = r.solves.len();
+        r.left.push((what, end.saturating_sub(n)..end));
+    });
+}
+
+/// Why the solve of `field` cannot be in the graph of a step.
+pub(crate) fn refuse_solver(field: &str, c: &SolverControls) -> Result<()> {
+    let gamg = c.solver == LinearSolverKind::Gamg || c.precon == Preconditioner::Gamg;
+    if gamg {
+        return Err(Error::Config(format!(
+            "-graph: solvers/{field} names GAMG, whose hierarchy is gathered by the host in the middle of a step, and a \
+             graph holds no work of the host; use preconditioner cartesianMG, DIC, DILU or Jacobi with -graph, or \
+             leave -graph out (SPEC-LIT 81.16)"
+        )));
+    }
+    if c.fixed_iters {
+        return Err(Error::Config(format!(
+            "-graph: solvers/{field} runs a fixed number of iterations, and the loop of a step's graph ends by the \
+             solve's test; leave -graph out (SPEC-LIT 81.16)"
+        )));
+    }
+    Ok(())
+}
+
 /// The recorded step as a graph to launch.
 pub(crate) fn finish(gpu: &Gpu) -> Result<Program> {
     let r = NOW.take().ok_or_else(nothing_recorded)?;
     gpu.set_capturing(false);
-    let mut p = Program { graph: r.graph, exec: std::ptr::null_mut(), solves: r.solves };
+    let mut p = Program { graph: r.graph, exec: std::ptr::null_mut(), solves: r.solves, left: r.left, used: r.used };
     let mut same = std::ptr::null_mut();
     // SAFETY: the stream was captured into `p.graph`, which `p` now owns.
     unsafe {
@@ -268,8 +362,14 @@ pub(crate) fn finish(gpu: &Gpu) -> Result<Program> {
 
 /// End a recording that failed or is not wanted, and forget it.
 pub(crate) fn give_up(gpu: &Gpu) {
-    let Some(r) = NOW.take() else { return };
-    gpu.set_capturing(false);
+    if abandon() {
+        gpu.set_capturing(false);
+    }
+}
+
+/// [`give_up`] where the stream is not used again; whether there was one.
+pub(crate) fn abandon() -> bool {
+    let Some(r) = NOW.take() else { return false };
     let mut same = std::ptr::null_mut();
     // SAFETY: as in `finish`. A recording may fail with the capture ended,
     // which the driver then says and which is what is wanted.
@@ -277,6 +377,7 @@ pub(crate) fn give_up(gpu: &Gpu) {
         let _ = sys::cuStreamEndCapture(r.stream, &mut same);
         sys::cuGraphDestroy(r.graph);
     }
+    true
 }
 
 /// A recorded step.
@@ -284,6 +385,10 @@ pub(crate) struct Program {
     graph: sys::CUgraph,
     exec: sys::CUgraphExec,
     pub solves: Vec<Solve>,
+    /// What the step left, by place among the results or by solve.
+    pub left: Vec<(Left, Range<usize>)>,
+    /// Numbers among the results.
+    pub used: usize,
 }
 
 impl Program {
@@ -312,7 +417,9 @@ impl Drop for Program {
 /// (`build.rs`, `STEP_TWIN_UNITS`), or `cubin` itself where it has none.
 pub(crate) fn twin(cubin: &[u8]) -> &[u8] {
     use crate::kernels as k;
-    let pairs: [(&'static [u8], &'static [u8]); 8] = [
+    let pairs: [(&'static [u8], &'static [u8]); 10] = [
+        (k::ENERGY, k::ENERGY_STEP),
+        (k::FIELD, k::FIELD_STEP),
         (k::FV, k::FV_STEP),
         (k::KRYLOV, k::KRYLOV_STEP),
         (k::VOF, k::VOF_STEP),

@@ -58,6 +58,9 @@
 //!                     aggregation AMG, to the case's tolerance, relTol and
 //!                     maxIter: for large meshes that are no box. Needs a
 //!                     build with --features amgx and the AMGX library
+//!   -graph            each step from the second on as one CUDA graph: the same
+//!                     bytes, sooner; what it cannot hold is refused by name
+//!                     (SPEC-LIT 81.17)
 //!   -pLog FILE        one CSV row a pressure solve: step, solve, backend,
 //!                     iterations, first and last residual (SPEC-LIT §8.4),
 //!                     converged, seconds; -backend amgx writes pSolve.csv
@@ -234,7 +237,7 @@ use std::time::Instant;
 use ofgpu::device::DevBuf;
 use ofgpu::energy::{
     kays_crawford_prt, refuse_above_low_mach, DomainKind, Energy, EnergyControls,
-    GasProperties, GasState, LOW_MACH_LIMIT, MachReport, PrtModel, KAYS_CRAWFORD_C,
+    GasProperties, GasState, LOW_MACH_LIMIT, MachReport, PrtModel, StepScan, KAYS_CRAWFORD_C,
 };
 use ofgpu::field::{BcKind, GpuScalarField, GpuSurfaceScalarField};
 use ofgpu::field_ops::{update_inlet_outlet_scalar, FieldKernels};
@@ -260,7 +263,7 @@ use ofgpu::momentum::{BuoyancyCoeffs, BuoyancyForm, MomentumControls};
 use ofgpu::monitor::{HalfColumn, Monitor, PressureForm, Program, Traction, View};
 use ofgpu::ldu::GpuLduMatrix;
 use ofgpu::pressure::{AmgxBackend, PbicgstabBackend, PressureBackend, SystemProbe};
-use ofgpu::simple::{Simple, SimpleControls};
+use ofgpu::simple::{Simple, SimpleControls, SimplePerformance};
 use ofgpu::solver::SolverPerformance;
 use ofgpu::turbulence::FlowState;
 use ofgpu::timescheme::DdtScheme;
@@ -273,6 +276,10 @@ mod common;
 #[path = "lowmach_chem/mod.rs"]
 mod lowmach_chem;
 use lowmach_chem::Reacting;
+
+#[path = "lowmach_graph/mod.rs"]
+mod lowmach_graph;
+use ofgpu::lowmach_step_graph::Turn;
 
 #[path = "lowmach_mix/mod.rs"]
 mod lowmach_mix;
@@ -352,6 +359,8 @@ struct Options {
     /// an error naming both rather than a silent winner - which needs this
     /// list, not those values.
     output_flags: Vec<&'static str>,
+    /// `-graph` - SPEC-LIT 81.17: each step as one CUDA graph.
+    graph: bool,
     /// `-monitor FILE` - SPEC-LIT §166.1's three blocks.
     monitor: Option<PathBuf>,
     /// Tests only, no flag sets it: hand the final cell values of `U`, `p`
@@ -366,7 +375,7 @@ fn usage() {
         "usage: ofgpu-lowmach <case> [-iters N] [-check N] [-endTime T] [-deltaT dt]\n       \
          [-sealed] [-p0 PA] [-heaterPower W] [-output LIST]\n       \
          [-writeInterval W] [-writeEvery N] [-restartWrite N] [-restartFrom FILE] [-rigidBody FILE] [-monitor FILE] [-permissive]\n       \
-         [-backend pbicgstab|amgx] [-pLog FILE]"
+         [-backend pbicgstab|amgx] [-pLog FILE] [-graph]"
     );
 }
 
@@ -600,6 +609,7 @@ fn parse(args: &[String]) -> Result<Options> {
         rigid_body: None,
         backend: PBackend::Native,
         p_log: None,
+        graph: false,
         output_flags: Vec::new(),
         monitor: None,
         snapshot: false,
@@ -660,6 +670,7 @@ fn parse(args: &[String]) -> Result<Options> {
             "-backend" => o.backend = PBackend::from_name(&next_arg(args, &mut i)?)?,
             "-pLog" => o.p_log = Some(PathBuf::from(next_arg(args, &mut i)?)),
             "-monitor" => o.monitor = Some(PathBuf::from(next_arg(args, &mut i)?)),
+            "-graph" => o.graph = true,
             "-permissive" => {
                 ofgpu::io::contract::set_permissive(true);
             }
@@ -900,15 +911,13 @@ pub fn outer_iteration(
     parcels: Option<&lowmach_parcels::CaseParcels<'_>>,
     mut dust: Option<DustStep<'_, '_>>,
 ) -> Result<IterReport> {
-    let fk = FieldKernels::new(gpu)?;
-
     // `inletOutlet` faces on T (an open boundary: ambient in, whatever is
     // there out) switch on the sign of the flux the PREVIOUS iteration
     // produced, exactly like `Simple::correct_outer_impl` already does for
     // `U` and `p` at its own top - `crate::field_ops::update_inlet_outlet`'s
     // own doc: "faces of every other kind are untouched", so this is a no-op
     // wherever the case gave `T` a plain fixedValue/zeroGradient instead.
-    update_inlet_outlet_scalar(gpu, &fk, energy.field_mut(), s.convective_flux())?;
+    update_inlet_outlet_scalar(gpu, s.field_kernels(), energy.field_mut(), s.convective_flux())?;
 
     match chem.as_deref_mut() {
         Some(r) => {
@@ -1001,7 +1010,7 @@ pub fn outer_iteration(
     // `T`, whose Robin triple the energy solve below assembles from. `k_eff`
     // is the previous iteration's, §50.7's lag.
     if let Some(e) = encl.as_deref_mut() {
-        ofgpu::field_ops::copy_field(gpu, &fk, e.k_wall_mut(), energy.k_eff_wall(), m.n_boundary_faces)?;
+        ofgpu::field_ops::copy_field(gpu, s.field_kernels(), e.k_wall_mut(), energy.k_eff_wall(), m.n_boundary_faces)?;
         e.exchange(gpu, energy.field_mut())?;
     }
 
@@ -1090,12 +1099,6 @@ pub fn outer_iteration(
         gas.advance_p0(total_q, dt)?;
     }
 
-    let u_residual = perf
-        .u
-        .iter()
-        .map(|r| r.initial_residual)
-        .fold(0.0 as Scalar, Scalar::max);
-
     // SPEC-LIT §93.5: found where the fields are, and read as seven numbers.
     let mut others: Vec<&DevBuf<Scalar>> = Vec::new();
     if let Some(r) = chem.as_deref() {
@@ -1108,8 +1111,17 @@ pub fn outer_iteration(
         others.push(&st.src.c().f);
     }
     let end = gas.scan(gpu, s.u(), energy.field(), s.p(), &others)?;
+    Ok(report_of(&perf, &end, gas, c_out_of_bounds))
+}
 
-    Ok(IterReport {
+/// What an outer iteration says of itself.
+fn report_of(perf: &SimplePerformance, end: &StepScan, gas: &GasState, c_out_of_bounds: u64) -> IterReport {
+    let u_residual = perf
+        .u
+        .iter()
+        .map(|r| r.initial_residual)
+        .fold(0.0 as Scalar, Scalar::max);
+    IterReport {
         u_residual,
         p_residual: perf.p.initial_residual,
         continuity_error: perf.continuity_error,
@@ -1123,7 +1135,7 @@ pub fn outer_iteration(
         cell_of_max: end.cell_of_max,
         c_out_of_bounds,
         finite: end.finite,
-    })
+    }
 }
 
 fn print_report(iter: usize, r: &IterReport, mach: &MachReport) {
@@ -2841,6 +2853,9 @@ fn run(o: &Options) -> Result<RunEnd> {
     }
 
     let gpu = Gpu::new(0)?;
+    if o.graph {
+        gpu.use_step_kernels();
+    }
     println!("{}", device_banner(&gpu, "lowmach")?);
     // Before the mesh, before the first field.
     let mut mem = MemWatch::new(&gpu)?;
@@ -4389,10 +4404,74 @@ fn run(o: &Options) -> Result<RunEnd> {
         let view = monitor_view(&s, &*turb, &energy, &gas, &cc.buoyancy, t_buoy, &hm);
         Monitor::new(&gpu, &hm, monitor_spec.as_ref(), &program, &view, restart_data.as_ref())?
     };
+    let mut graph = if o.graph {
+        let mut solvers = vec![
+            ("p", simple_ctrl.p_solver),
+            ("U", simple_ctrl.momentum.u_solver),
+            ("T", energy.controls().t_solver),
+        ];
+        if let Some(diss) = diss_name {
+            solvers.extend([("k", cc.turb.k_solver), (diss, cc.turb.epsilon_solver)]);
+        }
+        if mixing.is_some() {
+            let num = CaseNumerics::read(&o.case_path, &cc, lowered.as_ref())?;
+            solvers.push(("Yi", species_controls(&num, &cc.turb)?.0.k_solver));
+        }
+        if let Some(c) = rad.as_ref().and_then(|r| r.g_solver()) {
+            solvers.push(("G", c));
+        }
+        let u = s.u();
+        let held = [
+            (o.backend == PBackend::Amgx, "-backend amgx solves the pressure through the host"),
+            (o.p_log.is_some(), "-pLog waits for the card before and after every pressure solve"),
+            (s.motion().is_some() || rigid.is_some() || motion.is_some(), "a mesh that moves is advanced by the host in every step"),
+            (reacting.is_some(), "the chemistry's split step is not recorded yet"),
+            (dust.is_some(), "a dust flame reads its bounds and its pressure in the middle of a step"),
+            (parcels.is_some(), "the parcels' walk is directed by the host"),
+            (
+                rad.as_ref().is_some_and(|r| r.g_solver().is_none()),
+                "radiation by fvDOM balances the walls on the host, and its sweeps are not recorded yet",
+            ),
+            (encl.is_some(), "a surface-to-surface enclosure (s2s) is not recorded yet"),
+            (thermostat.is_some(), "a thermostat forms its source from the mean the host reads"),
+            (!t_thermal_walls.lumps.is_empty(), "lumpedMassTemperature takes the step's coefficients from the host"),
+            (
+                mix_case.as_ref().is_some_and(|(x, _)| x.timed),
+                "species.patches has an inlet that changes with time, whose value the host works out in every step",
+            ),
+            (
+                mix_case.as_ref().is_some_and(|(x, _)| x.mixture_averaged.is_some()),
+                "species.transport.model mixtureAveraged has its temperatures judged by the host in every step",
+            ),
+            (
+                !u.turbulent.is_empty() || !u.synthetic.is_empty(),
+                "an inlet of U that fluctuates (turbulentInlet, a synthetic inflow) is not recorded yet",
+            ),
+            (s.p().cyclic_jump.is_some(), "a pressure jump over a cyclic pair is not recorded yet"),
+        ];
+        let shape = lowmach_graph::Shape { model: selection.model, held: &held, solvers: &solvers };
+        let graph = lowmach_graph::enable(&gpu, &shape)?;
+        if let Some(r) = rad.as_mut() {
+            r.balance_on_the_card(&gpu)?;
+        }
+        println!("each step goes to the card as one CUDA graph, from the second on (SPEC-LIT 81.17)");
+        Some(graph)
+    } else {
+        None
+    };
     let mut steps_done = n_steps;
     let mut progress = Progress::start();
     for step in 0..n_steps {
-        if transient {
+        let opens = transient && step > 0;
+        let turn = match graph.as_mut() {
+            Some(g) => g.begin(&gpu, &gas, opens, u32::from(rad.as_ref().is_some_and(|r| r.due())))?,
+            None => Turn::OneByOne,
+        };
+        // The step's launches have gone to the card already.
+        let sent = turn == Turn::Launched;
+        if transient && sent {
+            t_phys += f64::from(dt);
+        } else if transient {
             // SPEC-LIT 105.16 and 105.17: the FIRST step opens no time step,
             // so the counter is 0 during it and `backward` takes its Euler
             // row, as §105.10's gate loops start; `initialise` already made
@@ -4501,7 +4580,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         if let Some(r) = reacting.as_mut() {
             r.update_virtual_temperature(&gpu, energy.field())?;
         }
-        if let Some(x) = mixing.as_mut() {
+        if let Some(x) = mixing.as_mut().filter(|_| !sent) {
             x.update_virtual_temperature(&gpu, energy.field())?;
         }
         let t_buoy: &GpuScalarField = match (reacting.as_ref(), mixing.as_ref()) {
@@ -4541,7 +4620,7 @@ fn run(o: &Options) -> Result<RunEnd> {
                     FlowState::new(s.u(), ds.phi_mass(), cc.nu);
                 turb.correct_rho(&gpu, &rho_flow, &dens)?;
             }
-        } else {
+        } else if !sent {
             turb.correct(&gpu, &flow, Some(&thermal))?;
         }
 
@@ -4563,7 +4642,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         let is_final = transient; // one outer corrector - see the module doc
         backend.begin_step(step);
         let tfields = turb.output_fields();
-        let report = outer_iteration(
+        let report = if sent { None } else { Some(outer_iteration(
             &gpu,
             &mesh,
             &mut s,
@@ -4591,7 +4670,22 @@ fn run(o: &Options) -> Result<RunEnd> {
                 },
                 t_new: t_phys,
             }),
-        )?;
+        )?) };
+        let report = match (report, graph.as_mut().filter(|_| turn != Turn::OneByOne)) {
+            (_, Some(g)) => {
+                if turn == Turn::Record {
+                    g.run(&gpu)?;
+                }
+                let end = g.end(&gpu)?;
+                let dt_for_p0 = transient.then_some(dt);
+                if let Some(r) = rad.as_mut().filter(|_| sent) {
+                    r.stepped_by_graph();
+                }
+                lowmach_graph::report(&gpu, &end, turn, opens, &mut s, &mut energy, &mut gas, dt_for_p0)?
+            }
+            (Some(r), None) => r,
+            (None, None) => unreachable!("a step is launched one by one or as a graph"),
+        };
 
         if !report.finite {
             eprintln!("[ofgpu-lowmach] a field went non-finite at step {step} - stopping");
@@ -4883,6 +4977,10 @@ fn run(o: &Options) -> Result<RunEnd> {
         println!("{line}");
     }
     println!("done in {} s", g(t_total.elapsed().as_secs_f64()));
+    if let Some(gr) = &graph {
+        let (kept, launched) = gr.count();
+        println!("CUDA graphs: {kept} recorded and kept, {launched} launched");
+    }
     println!("{}", mem.describe(hm.n_cells));
 
     // The final state, always - exactly `ofgpu-buoyant`/`ofgpu-vof`'s own
