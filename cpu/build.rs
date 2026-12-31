@@ -9,11 +9,11 @@
 //! level of instructions, and writes the table that src/kernels.rs reads.
 
 use std::env;
-use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 include!("src/sources.rs");
+include!("src/wholes.rs");
 
 /// A set of kernels: its name in an image, the file of cpu/shim that lists them,
 /// and what the card's build defines for it.
@@ -31,9 +31,6 @@ const UNITS: &[&str] = &[
     "timescheme", "turbulence", "vof", "vof_buoyancy", "vof_gas_space", "vof_interface_gravity", "vof_interface_heat",
     "vof_interface_layer", "vof_motion", "vof_phase_change", "vof_thinc", "wallfunctions",
 ];
-/// Kernels of one block whose loops, each with a barrier behind it, are shared
-/// out over the lanes: one lane does all of each loop.
-const ALONE: &[&str] = &["amgCoarseSolve", "amgCoarseLu", "cmgCoarsenTail", "cmgTail"];
 /// Lowest first, as `Level` in src/kernels.rs. Of cl.exe and of g++ or clang.
 const LEVELS: [(&str, &[&str], &[&str]); 3] = [
     ("base", &[], &["-msse2"]),
@@ -70,71 +67,6 @@ fn compiler() -> (PathBuf, Vec<(String, String)>) {
     (env::var("CXX").unwrap_or_else(|_| "c++".into()).into(), Vec::new())
 }
 
-/// The kernels and the `__device__` variables of a unit, from its text after the
-/// preprocessor, as the rows that shim/rust.cpp includes.
-fn rows_of(text: &str) -> (String, String) {
-    let text: String = text.lines().filter(|l| !l.trim_start().starts_with('#')).map(|l| format!("{} ", l.trim())).collect();
-    // What stands outside of braces, and the braces' own text.
-    let (mut items, mut depth, mut head, mut body) = (Vec::new(), 0, String::new(), String::new());
-    for c in text.chars() {
-        match c {
-            '{' => {
-                depth += 1;
-                if depth > 1 {
-                    body.push(c);
-                }
-            }
-            '}' => {
-                depth -= 1;
-                if depth > 0 {
-                    body.push(c);
-                } else {
-                    items.push((std::mem::take(&mut head), std::mem::take(&mut body)));
-                }
-            }
-            ';' if depth == 0 => items.push((std::mem::take(&mut head), String::new())),
-            _ if depth == 0 => head.push(c),
-            _ => body.push(c),
-        }
-    }
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let words = |t: &str| t.split(|c| !is_word(c)).map(String::from).collect::<Vec<_>>();
-    let name = |h: &str| h.split('(').next().and_then(|h| words(h).into_iter().rfind(|w| !w.is_empty())).unwrap_or_default();
-    // Who waits for the other lanes, itself or by a function it calls.
-    let mut waits = vec!["__syncthreads".to_string(), "__shfl_down_sync".into(), "__shfl_xor_sync".into()];
-    for (h, b) in items.iter().filter(|(h, _)| h.contains('(')) {
-        if words(b).iter().any(|w| waits.contains(w)) {
-            waits.push(name(h));
-        }
-    }
-    let (mut kernels, mut globals) = (String::new(), String::new());
-    for (h, b) in &items {
-        if h.contains("__global__") {
-            let (n, tight) = (name(h), b.split_whitespace().collect::<String>());
-            let mut first = tight.as_str();
-            for gate in ["if(kryStop[0]!=0)return;", "if(kryStop[0]!=1)return;"] {
-                first = first.strip_prefix(gate).unwrap_or(first);
-            }
-            let way = if ALONE.contains(&n.as_str()) {
-                "ALONE"
-            } else if waits.contains(&n) {
-                "LAST_FIRST"
-            } else if first.starts_with("if((blockIdx.x*blockDim.x+threadIdx.x)!=0)return;") {
-                "ONE_LANE"
-            } else {
-                "EACH_LANE"
-            };
-            writeln!(kernels, "    KERNEL({n}, {way}),").unwrap();
-        } else if h.contains("__device__") && !h.contains('(') && !h.contains("__constant__") {
-            assert!(!h.contains('='), "a __device__ variable with a first value: {h}");
-            let n = words(h.split('[').next().unwrap()).into_iter().rfind(|w| !w.is_empty()).unwrap();
-            writeln!(globals, "    {{\"{n}\", &{n}, sizeof {n}}},").unwrap();
-        }
-    }
-    assert!(!kernels.is_empty(), "a unit without kernels");
-    (kernels, globals)
-}
-
 fn main() {
     let here = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -143,6 +75,7 @@ fn main() {
     let shim = here.join("shim");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/sources.rs");
+    println!("cargo:rerun-if-changed=src/wholes.rs");
     println!("cargo:rerun-if-changed={}", shim.display());
     println!("cargo:rerun-if-changed={}", kernels.display());
     println!("cargo:rerun-if-changed={}", units.display());
@@ -190,20 +123,22 @@ fn main() {
     jobs.push(("shuffled".into(), c));
     for unit in UNITS {
         for (of, precision) in [("f64", None), ("f32", Some("OFGPU_SINGLE"))] {
+            let (twin_file, twins) = TWINS.iter().find(|t| t.0 == *unit).map_or((None, &[][..]), |t| (Some(t.1), t.2));
             let source = units.join(format!("{unit}.cu"));
             let mut c = Command::new(&cxx);
             c.envs(vars.iter().cloned()).args(if msvc { &["/nologo", "/EP", "/TP"][..] } else { &["-E", "-P", "-x", "c++"] });
             let out = c.args(precision.map(define)).arg(include(&units)).arg(&source).output().expect("the C++ compiler");
             assert!(out.status.success(), "{unit}: {}", String::from_utf8_lossy(&out.stderr));
-            let (rows, globals) = rows_of(&String::from_utf8_lossy(&out.stdout));
-            for (kind, text) in [("rows", rows), ("globals", globals)] {
+            let (rows, globals, wholes) = rows_of(&String::from_utf8_lossy(&out.stdout), twins);
+            for (kind, text) in [("rows", rows), ("globals", globals), ("wholes", wholes)] {
                 std::fs::write(out_dir.join(format!("{unit}_{of}.{kind}")), text).unwrap();
             }
             for (level, cl, gcc) in LEVELS {
                 let name = format!("{unit}_{of}_{level}");
                 let mut c = compile(&name, if msvc { cl } else { gcc }, &quiet);
                 c.arg(define(&format!("KERNELS=k_{name}"))).arg(define(&format!("EXPORT=ofgpu_set_{name}")));
-                c.arg(define(&format!("UNIT=<{unit}.cu>"))).arg(define(&format!("ROWS_OF=<{unit}_{of}.rows>"))).arg(define(&format!("GLOBALS_OF=<{unit}_{of}.globals>")));
+                c.arg(define(&format!("UNIT=<{unit}.cu>"))).arg(define(&format!("ROWS_OF=<{unit}_{of}.rows>"))).arg(define(&format!("GLOBALS_OF=<{unit}_{of}.globals>"))).arg(define(&format!("WHOLES_OF=<{unit}_{of}.wholes>")));
+                c.args(twin_file.map(|f| define(&format!("TWINS_OF=<{f}>"))));
                 c.args(precision.map(define)).args([include(&shim), include(&units), include(&out_dir)]).arg("rust.cpp");
                 jobs.push((name, c));
             }

@@ -26179,6 +26179,12 @@ card's order, and the blocks are the card's own. The other lanes hold numbers th
 than once is one array for each time. Variables a module keeps on the card
 (`kryStop`, the gas's of §20.21) are the module's own here too.
 
+**Many blocks at once.** A lane by itself costs more than most of these kernels compute. The engine's build therefore moves the statements of a kernel, and writes none: where a
+lane does one cell, the cells of the launch become one loop; where the lanes of a block stride over the cells and add up, the block goes row by row with every lane's variables in arrays, and
+lane 0's sum is made in the halves above. Five kernels have neither shape and stay lane by lane, and so do the four that need every lane. Seven, all of cartesianMG, have a twin written by hand
+that takes a row of cells one term at a time, in the source's order of operations. A twin and a moved kernel have the bits of the source
+run lane by lane, which stays in the engine beside them.
+
 **The answer** is the same bytes for every count of threads and every level of instructions. Against the card it differs in the last places, for two reasons: nvcc
 rounds a product and a sum once where it can (`-fmad`), the engine always twice; and `exp`, `log`, `pow` and their like are CUDA's there and `cpu/shim`'s here.
 A build with `OFGPU_SAME_MATH=1` takes both away from the card's side, for tests alone: with it every byte is the same. Without it no cubin changes.
@@ -26191,7 +26197,8 @@ memory of a card.
 
 **Refused by name**, before the first step: `-graph`; `-threads` without `-device cpu`; a unit that is not in the engine. AMGX and cuFFT are not choices of `ofgpu-vof`; GAMG (§20.10) runs.
 
-**Proof.** `tests/engine.rs`, through the program, on four shipped cases, and one of them with GAMG, at 1 and 20 steps, with the checkpoint among the files.
+**Proof.** `tests/engine.rs`, through the program, on four shipped cases, and one of them with GAMG, at 1 and 20 steps, with the checkpoint among the files. The test of `cpu/` holds every
+twin against its source on fields of chance at each level of instructions; `OFGPU_CPU_CHECK=1` does so for every launch of a run, over all of the device's memory.
 
 ## 82. The mesh rebuild on the device — and the half of it that §75.8 named wrongly
 

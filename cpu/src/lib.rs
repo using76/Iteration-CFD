@@ -21,6 +21,7 @@
 // The callers' contract is the driver's, and stated in its reference.
 #![allow(clippy::missing_safety_doc)]
 
+mod check;
 pub mod cores;
 pub mod graph;
 pub mod kernels;
@@ -235,6 +236,10 @@ unsafe fn take(bytes: usize) -> *mut u8 {
     let at = p.add(MARGIN);
     MEMORY.lock().unwrap().get_or_insert_default().insert(at as usize, l);
     at
+}
+/// Every allocation, the host's too.
+fn allocations() -> Vec<(*mut u8, usize)> {
+    MEMORY.lock().unwrap().iter().flatten().map(|(at, l)| (*at as *mut u8, l.size() - 2 * MARGIN)).collect()
 }
 unsafe fn give_back(at: usize) -> c_int {
     let l = MEMORY.lock().unwrap().as_mut().and_then(|m| m.remove(&at));

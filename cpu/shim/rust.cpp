@@ -8,9 +8,10 @@
 // One unit of rust/cuda for the processor. build.rs compiles this once for each
 // unit, precision and level of instructions, with UNIT the file, KERNELS the
 // namespace, EXPORT the name of the table, and ROWS_OF and GLOBALS_OF the lists it
-// read from the unit after the preprocessor.
+// read from the unit after the preprocessor; WHOLES_OF has the text of whole.h.
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 #include <immintrin.h>
 #ifdef _MSC_VER
@@ -38,7 +39,12 @@ namespace KERNELS {
 #define lane laneNow
 #include "kernel.h"
 #undef lane
+#include "whole.h"
+#ifdef TWINS_OF
+#include TWINS_OF
+#endif
 namespace KERNELS {
+#include WHOLES_OF
 static const KernelRow ROWS[] = {
 #include ROWS_OF
 };

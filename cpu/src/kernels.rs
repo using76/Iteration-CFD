@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use crate::check;
 use crate::cores::Cores;
 use crate::team::{Team, MOST_BLOCKS, WORTH};
 
@@ -332,7 +333,15 @@ impl Launch {
         let clock = Instant::now();
         let (grid, block) = (self.grid, self.block);
         // SAFETY: the parameters live to the end of the launch, and blocks are independent.
-        team.run(blocks, most, &|a, b| unsafe { (f.run)(at as *const *const c_void, grid.as_ptr(), block.as_ptr(), a, b) });
+        let go = |run: Run| team.run(blocks, most, &|a, b| unsafe { run(at as *const *const c_void, grid.as_ptr(), block.as_ptr(), a, b) });
+        if check::asked() && !std::ptr::fn_addr_eq(f.run, f.kernel.run) {
+            let set = raw(m.set);
+            let more: Vec<_> = set.globals().iter().map(|g| (g.at, g.bytes as usize)).chain((m.bytes > 0).then_some((set.constants, m.bytes))).collect();
+            // SAFETY: nothing else runs, and the shim's names are C strings.
+            unsafe { check::both(&CStr::from_ptr(f.kernel.name).to_string_lossy(), &more, &|| go(f.kernel.run), &|| go(f.run)) };
+        } else {
+            go(f.run);
+        }
         let took = clock.elapsed().as_nanos();
         f.spent[0].fetch_add(took as u64, Relaxed);
         f.spent[1].fetch_add(1, Relaxed);
@@ -382,4 +391,214 @@ mod tests {
         let said = String::from_utf8_lossy(&o.stderr).into_owned();
         assert!(o.status.code() == Some(101) && said.contains("asksTooOften asks for more sums") && !said.contains("it went on"), "{said}");
     }
+
+    /// Numbers that look like chance and are the same every time.
+    struct Chance(u64);
+    impl Chance {
+        fn next(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+    /// An argument of a kernel: an array that it may write, or a number.
+    #[derive(Clone)]
+    enum Arg {
+        Reals(Vec<f64>),
+        Floats(Vec<f32>),
+        Ints(Vec<i32>),
+        Real(f64),
+        Int(i32),
+    }
+    use Arg::*;
+
+    /// The arrays as they are after a launch of `run`.
+    fn after(run: Run, single: bool, args: &[Arg], grid: u32) -> Vec<Vec<u8>> {
+        let bytes = |r: f64| if single { (r as f32).to_le_bytes().to_vec() } else { r.to_le_bytes().to_vec() };
+        let mut room: Vec<Vec<u64>> = Vec::new();
+        for a in args {
+            let b: Vec<u8> = match a {
+                Reals(v) => v.iter().flat_map(|r| bytes(*r)).collect(),
+                Floats(v) => v.iter().flat_map(|r| r.to_le_bytes()).collect(),
+                Ints(v) => v.iter().flat_map(|r| r.to_le_bytes()).collect(),
+                Real(r) => bytes(*r),
+                Int(i) => i.to_le_bytes().to_vec(),
+            };
+            let mut words = vec![0u64; b.len().div_ceil(8) + 16];
+            // SAFETY: there is room for them.
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), words.as_mut_ptr().cast(), b.len()) };
+            room.push(words);
+        }
+        let at: Vec<u64> = room.iter_mut().map(|r| r.as_mut_ptr() as u64).collect();
+        let params: Vec<*const c_void> = args.iter().zip(&at).map(|(a, at)| match a {
+            Real(_) | Int(_) => *at as *const c_void,
+            _ => (&raw const *at).cast(),
+        }).collect();
+        // SAFETY: the arguments are the kernel's, checked by its sizes below.
+        unsafe { run(params.as_ptr(), [grid, 1, 1].as_ptr(), [256u32, 1, 1].as_ptr(), 0, grid) };
+        room.iter().map(|r| r.iter().flat_map(|w| w.to_le_bytes()).collect()).collect()
+    }
+
+    /// Every twin of rust/'s kernels against the common source, on fields of chance
+    /// over a box, at every level of instructions; and four of those that build.rs
+    /// makes (src/wholes.rs), among them kernels with a branch for each kind of face.
+    #[test]
+    fn a_twin_has_the_bits_of_its_source() {
+        // The common source and the twin of one kernel, at each level this processor has.
+        let forms = |set: &str, kernel: &str| -> Vec<(usize, Run, Run)> {
+            let of = SETS.iter().find(|s| s.0 == set).unwrap();
+            (0..=level() as usize).map(|l| {
+                // SAFETY: the shim's table.
+                let k = unsafe { let r = &*of.2[l](); (0..r.count as usize).map(|k| &*r.kernels.add(k)).find(|k| CStr::from_ptr(k.name).to_str() == Ok(kernel)).unwrap() };
+                (l, k.run, k.twin.expect("a twin"))
+            }).collect()
+        };
+        let mut wrong = Vec::new();
+        let mut held = 0;
+        for (box_of, single) in [[37, 23, 5], [600, 9, 1], [1, 7, 300], [64, 64, 8]].iter().flat_map(|b| [(*b, false), (*b, true)]) {
+            let mut c = Chance(box_of[0] as u64);
+            let precision = if single { "f32" } else { "f64" };
+            // The levels, each cell of the next one of two by two by two.
+            let (mut lev, mut maps, mut at, mut n) = (Vec::<i32>::new(), Vec::<i32>::new(), 0usize, box_of);
+            loop {
+                let cells = n.iter().product::<usize>();
+                let mut d = vec![0i32; 24];
+                (0..3).for_each(|a| d[a] = n[a] as i32);
+                d[3] = cells as i32;
+                for a in 0..3 {
+                    d[4 + a] = maps.len() as i32;
+                    maps.extend((0..n[a] as i32).map(|i| i / 2));
+                    if let Some(finer) = lev.len().checked_sub(24) {
+                        d[7 + a] = maps.len() as i32;
+                        let of = lev[finer + a];
+                        maps.extend((0..=n[a] as i32).map(|i| (2 * i).min(of)));
+                    }
+                }
+                for q in 0..8 {
+                    d[13 + q] = at as i32;
+                    at += cells;
+                }
+                lev.extend(d);
+                if cells == 1 {
+                    break;
+                }
+                n = n.map(|v| v.div_ceil(2));
+            }
+            let cells = box_of.iter().product::<usize>();
+            let levels = lev.len() / 24;
+            let mut reals = |n: usize, low: f64| Reals((0..n).map(|_| low + (1.0 - low) * c.next()).collect());
+            let (pa, pb, pc, coef, sums) = (reals(cells, -1.0), reals(cells, -1.0), reals(cells, -1.0), reals(4 * cells, -1.0), reals(4096, 0.0));
+            let mut c = Chance(7);
+            let pool = Floats((0..at).map(|_| 2.0 * c.next() as f32 - 1.0).collect());
+            let z = Floats((0..cells).map(|_| 2.0 * c.next() as f32 - 1.0).collect());
+            let (l, m) = (Ints(lev), Ints(maps));
+            let count = |v: usize| v.div_ceil(256) as u32;
+            let mut try_it = |kernel: &str, unit: &str, args: Vec<Arg>, grid: u32| {
+                for (level, plain, twin) in forms(&format!("{unit}.{precision}"), kernel) {
+                    held += 1;
+                    let before = after(noop, single, &args, grid);
+                    let want = after(plain, single, &args, grid);
+                    assert!(before != want, "{kernel} wrote nothing");
+                    if want != after(twin, single, &args, grid) {
+                        wrong.push(format!("{kernel}, {precision}, {box_of:?}, level {level}"));
+                    }
+                }
+            };
+            let mg = |v: i32| vec![l.clone(), m.clone(), pool.clone(), Int(v)];
+            for v in 0..levels as i32 - 1 {
+                for kernel in ["cmgDown", "cmgUp", "cmgLast"] {
+                    try_it(kernel, "krylov", mg(v), count(cells));
+                }
+                try_it("cmgRestrict", "krylov", mg(v + 1), count(cells));
+            }
+            for tail in 1..levels as i32 {
+                try_it("cmgTail", "krylov", vec![l.clone(), m.clone(), pool.clone(), Int(tail), Int(levels as i32)], 1);
+            }
+            // As many blocks as cells want, and fewer, whose lanes stride over the cells.
+            for grid in [count(cells), 3] {
+                try_it("cmgLastDot", "krylov", vec![sums.clone(), l.clone(), m.clone(), pool.clone()], grid);
+                for first in [0, 1] {
+                    let sides = box_of.map(|v| Int(v as i32));
+                    let mut a = vec![sums.clone(), pa.clone(), pb.clone(), pc.clone(), z.clone(), coef.clone(), Reals(vec![0.37])];
+                    a.extend(sides);
+                    a.push(Int(first));
+                    try_it("cmgDirection", "krylov", a, grid);
+                }
+            }
+
+            // The faces of the box, in an order of chance, and those of its sides.
+            let stride = [1, box_of[0], box_of[0] * box_of[1]];
+            let place = |i: usize, a: usize| i / stride[a] % box_of[a];
+            let mut faces: Vec<(usize, usize)> = (0..cells).flat_map(|i| (0..3).filter(move |a| place(i, *a) + 1 < box_of[*a]).map(move |a| (i, a))).collect();
+            for k in (1..faces.len()).rev() {
+                faces.swap(k, (c.next() * (k + 1) as f64) as usize);
+            }
+            let mut face_of = vec![-1i32; 3 * cells];
+            let mut rows = vec![Vec::new(); cells];
+            for (f, (i, a)) in faces.iter().enumerate() {
+                face_of[a * cells + i] = f as i32;
+                rows[*i].push(f as i32);
+                rows[i + stride[*a]].push(f as i32);
+            }
+            let (mut outer_of, mut sides) = (Vec::new(), vec![Vec::new(); cells]);
+            for a in 0..3 {
+                let (o, p) = ((a + 1) % 3, (a + 2) % 3);
+                for end in [0, box_of[a] - 1] {
+                    for i in 0..box_of[o] * box_of[p] {
+                        let cell = end * stride[a] + i % box_of[o] * stride[o] + i / box_of[o] * stride[p];
+                        sides[cell].push(outer_of.len() as i32);
+                        outer_of.push(outer_of.len() as i32);
+                    }
+                }
+            }
+            let list = |rows: &[Vec<i32>]| {
+                let mut off = vec![0i32];
+                rows.iter().for_each(|r| off.push(off.last().unwrap() + r.len() as i32));
+                (Ints(off), Ints(rows.concat()))
+            };
+            let ((off, face), (side_off, side)) = (list(&rows), list(&sides));
+            let own = Ints(vec![1; 2 * faces.len()]);
+            let outer = outer_of.len();
+            let mut reals = |n: usize, low: f64, none: f64| Reals((0..n).map(|_| if c.next() < none { 0.0 } else { low + (1.0 - low) * c.next() }).collect());
+            // Diagonals of either sign, of none, and of less than the faces' sum.
+            for (low, none, scale) in [(0.0, 0.0, 9.0), (-1.0, 0.1, 9.0), (0.0, 0.05, 2.0)] {
+                let Reals(d) = reals(cells, low, none) else { unreachable!() };
+                try_it("cmgGather", "krylov", vec![
+                    coef.clone(), pa.clone(), Reals(d.iter().map(|d| scale * d).collect()), reals(faces.len(), -1.0, 0.0), reals(outer, -0.5, 0.3),
+                    Ints((0..cells as i32).rev().collect()), Ints(face_of.clone()), Ints(outer_of.clone()), l.clone(), m.clone(), pool.clone(), Real(1e-6), Int(cells as i32),
+                ], count(cells));
+            }
+            // Faces of the mixed kind alone, and with those that have a branch of their own among them.
+            for apart in [0.0, 0.02, 0.5] {
+                let mut d = Chance(11);
+                let mut kinds = |own: &[i32]| Ints((0..outer).map(|_| if d.next() < apart { own[(d.next() * own.len() as f64) as usize] } else { [0, 1, 2, 3, 5, 9, 41, 50][(d.next() * 8.0) as usize] }).collect());
+                let (of_scalar, of_vector) = (kinds(&[4, 7]), kinds(&[4, 6, 7, 37]));
+                let mut e = Chance(12);
+                let inner = Ints((0..outer).map(|_| (e.next() * cells as f64) as i32).collect());
+                let beside = Ints((0..outer).map(|_| (e.next() * (cells + 1) as f64) as i32 - 1).collect());
+                let (delta, weight) = (reals(outer, 0.5, 0.1), reals(outer, 0.0, 0.1));
+                try_it("fldCorrectBcScalar", "field", vec![
+                    reals(outer, -1.0, 0.0), pa.clone(), reals(outer, 0.0, 0.3), reals(outer, -1.0, 0.2), reals(outer, -1.0, 0.2), of_scalar, inner.clone(),
+                    delta.clone(), beside.clone(), weight.clone(), reals(outer, -1.0, 0.0), Int(outer as i32),
+                ], count(outer));
+                try_it("fldCorrectBcVector", "field", vec![
+                    reals(3 * outer, -1.0, 0.0), reals(3 * cells, -1.0, 0.0), reals(outer, 0.0, 0.3), reals(3 * outer, -1.0, 0.2), reals(3 * outer, -1.0, 0.2), reals(12 * outer, -1.0, 0.0),
+                    of_vector, inner, delta, reals(3 * outer, -1.0, 0.1), beside, weight, Int(outer as i32),
+                ], count(outer));
+            }
+            for none in [0.0, 0.3, 1.0] {
+                try_it("fvReconstruct", "fv", vec![
+                    reals(3 * cells, 0.0, 0.0), reals(faces.len(), -1.0, 0.0), reals(outer, -1.0, 0.0), reals(3 * faces.len(), -1.0, 0.1), reals(faces.len(), 0.1, none),
+                    reals(3 * outer, -1.0, 0.1), reals(outer, 0.1, none), off.clone(), face.clone(), own.clone(), side_off.clone(), side.clone(), Int(cells as i32),
+                ], count(cells));
+            }
+        }
+        println!("{held} comparisons");
+        wrong.sort();
+        assert!(wrong.is_empty(), "OTHER BITS: {wrong:#?}");
+        // None of the shim's twins is left out.
+        for t in include_str!("wholes.rs").split("const TWINS").nth(1).unwrap().split("];").next().unwrap().split('"').skip(1).step_by(2).filter(|t| !t.ends_with(".h")) {
+            assert!(include_str!("kernels.rs").contains(&format!("\"{t}\"")), "{t} is held against nothing");
+        }
+    }
+    unsafe extern "C" fn noop(_: *const *const c_void, _: *const u32, _: *const u32, _: u32, _: u32) {}
 }
