@@ -69,6 +69,7 @@ pub mod thrust;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use cudarc::driver::{CudaFunction, LaunchConfig, PushKernelArg};
@@ -1731,7 +1732,7 @@ pub struct RigidBodyCoupling {
     rho: f64,
     nu: f64,
     g_hyd: V3,
-    rest_world: Vec<V3>,
+    rest_world: Arc<Vec<V3>>,
     csv: BufWriter<File>,
     every: usize,
     jets_on: Vec<bool>,
@@ -2182,7 +2183,7 @@ impl RigidBodyCoupling {
             rho,
             nu,
             g_hyd,
-            rest_world,
+            rest_world: Arc::new(rest_world),
             csv,
             every: spec.write.every,
             clock: Instant::now(),
@@ -2752,23 +2753,23 @@ impl RigidBodyCoupling {
         self.csv.flush().map_err(|source| Error::Io { path, source })
     }
 
-    /// Write the moved points as `<dir>/polyMesh/points`, the OpenFOAM
-    /// layout of a moving mesh's time directory, from the host point map.
-    pub fn write_points(&self, dir: &Path) -> Result<()> {
-        let pm = dir.join("polyMesh");
-        fs::create_dir_all(&pm).map_err(|source| Error::Io { path: pm.display().to_string(), source })?;
-        let path = pm.join("points");
-        let mut out = String::with_capacity(self.rest_world.len() * 48 + 1024);
-        let loc = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        out.push_str("FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       vectorField;\n");
-        out.push_str(&format!("    location    \"{loc}/polyMesh\";\n    object      points;\n}}\n\n"));
-        out.push_str(&format!("{}\n(\n", self.rest_world.len()));
-        for &p in &self.rest_world {
-            let x = self.body.map_point(p);
-            out.push_str(&format!("({:.12e} {:.12e} {:.12e})\n", x[0], x[1], x[2]));
+    /// The moved points as `polyMesh/points` of the time folder `time`, the
+    /// OpenFOAM layout of a moving mesh, from the host point map: what writes
+    /// the file, with the body as it is now.
+    pub fn points_file(&self, time: &str) -> impl Fn(&Path) -> Result<()> + Send + 'static {
+        let (rest, body, time) = (self.rest_world.clone(), self.body.clone(), time.to_string());
+        move |path| {
+            let mut out = String::with_capacity(rest.len() * 48 + 1024);
+            out.push_str("FoamFile\n{\n    version     2.0;\n    format      ascii;\n    class       vectorField;\n");
+            out.push_str(&format!("    location    \"{time}/polyMesh\";\n    object      points;\n}}\n\n"));
+            out.push_str(&format!("{}\n(\n", rest.len()));
+            for &p in rest.iter() {
+                let x = body.map_point(p);
+                out.push_str(&format!("({:.12e} {:.12e} {:.12e})\n", x[0], x[1], x[2]));
+            }
+            out.push_str(")\n");
+            fs::write(path, out).map_err(|source| Error::Io { path: path.display().to_string(), source })
         }
-        out.push_str(")\n");
-        fs::write(&path, out).map_err(|source| Error::Io { path: path.display().to_string(), source })
     }
 }
 

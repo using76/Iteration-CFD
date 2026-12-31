@@ -10677,8 +10677,62 @@ write.
 *Tests*: `the_formatter_writes_what_the_exact_one_writes`,
 `a_long_list_is_written_in_its_order` (`io/fields.rs`),
 `the_mesh_is_kept_between_writes_and_is_the_old_bytes`,
-`one_mesh_is_held_and_none_that_is_too_large` (`io/vtu.rs`). What this does not
-do: the solver still waits for the file.
+`one_mesh_is_held_and_none_that_is_too_large` (`io/vtu.rs`). The wait for the
+file itself is 44.11's.
+
+### 44.11 Results are written while the solver goes on (SPD-05b)
+
+Five programs write many times in a run: `ofgpu-vof`, `ofgpu-lowmach`,
+`ofgpu-buoyant`, `ofgpu-compressible` and `ofgpu-plume`. Each names its fields
+in one snapshot, and one thread, the same code for all (`io/background.rs`),
+writes them.
+
+**The copy.** The device's buffers are brought over in one batch with one wait,
+into page-locked memory that is made once and used again. 17.4 MB took 0.43 ms
+so, 1.9 ms into plain memory that was kept, and 3.4 ms into new memory, as every
+write did before (medians of 200, an idle card on PCIe). What is made from the
+values on the host (a Mach number, a Reynolds stress from its sums, the values
+of each patch, a moving body's points), the text and the disk are the thread's.
+`G` and `qr` of a radiating run, the fields of a dust run in `ofgpu-lowmach` and
+the live parcels are still made on the host before the hand-over.
+
+**Two at most.** Two snapshots are held, the one being written among them. A
+third waits for the first, and the log says once how long. The two copies take
+twice a snapshot's size of locked memory. Where that is more than half of the
+physical memory that is free, or the driver gives none, the log says so once and
+every write is made before the solver goes on.
+
+**Whole or not there.** A time folder `0.05` is made as `.0.05.part` beside its
+place and renamed when it is whole. Where `0.05` is there already, the files that
+this write does not make are linked into the new folder, the old one is renamed
+to `.0.05.old`, the new one renamed in, and the old one deleted last. A program
+killed between the two renames leaves both under those names, and the next write
+of that time mends it. If a reader keeps the old folder from being renamed for a
+second (Windows refuses that while a file in it is open), the new files take the
+old ones' places one by one, each whole. The files `*.vtu`, `*.pvd`, `*.vdb`,
+`*.nvdb`, `*.usda` and `*.mcr` are made and renamed the same way. A single file
+that a reader holds for longer than that second is written over in its place, as
+every file was before: a program that shows a result does not end the run. No reader takes
+the other names for a time: they begin with a dot and end in a word, a time's
+name is a number. There is no `fsync`: a killed program is covered, a power cut
+is not. The programs that write once at their end (`ofgpu-k-epsilon`,
+`ofgpu-k-omega`, `ofgpu-sa`, `ofgpu-datacentre`) go through the same writers
+without the thread, so their folders are whole too.
+
+**Order.** A checkpoint is written after every snapshot handed over before it is
+on the disk, so it never names a time that is not whole; the solver waits for
+that. The `.pvd` is written after its `.vtu`, by the thread. The rows of
+`probes.csv`, of the histories and of a moving body stay the solver's and can be
+ahead of the folders by two writes.
+
+**Errors.** An error of the thread, or a panic, ends the run at its next step
+with that error and the exit code 1; nothing is written after it, so no later
+time stands beside one that is missing. The end of the run waits for the thread
+and tells an error of the last write. The line `written to` stands where it
+stood and means handed over.
+
+*Tests*: `io/background/tests.rs`, `io/replace.rs`, `tests/results_thread.rs`
+(killed in the middle of a write and gone on from the checkpoint, byte for byte).
 
 ---
 

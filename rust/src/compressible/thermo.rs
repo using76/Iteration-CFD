@@ -458,6 +458,7 @@ pub fn sound_mach(
 /// constant `c_p` per pseudo-species, so `h_X(T) = a_X + cp_X T` per kg on
 /// the 0 K datum, `R_mix(c~)` from (152.8), and Δh_c the formation-enthalpy
 /// difference of U and B. Every number is host f64; a launcher rounds once.
+#[derive(Clone)]
 pub struct DustHConst {
     /// J/(kg K), the unburned pseudo-species' constant `c_p`.
     pub cp_u: f64,

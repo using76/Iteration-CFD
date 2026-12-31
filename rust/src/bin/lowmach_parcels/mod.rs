@@ -409,9 +409,11 @@ impl<'m> CaseParcels<'m> {
         Some(VapourSource { index, mdot: self.cp.vapour_production(), factor })
     }
 
-    /// The live parcels beside the fields, as `<time>/parcels.vtp` in `dir`.
-    pub fn write_vtp(&self, gpu: &Gpu, dir: &Path, t: Scalar) -> Result<()> {
-        self.parcels.write_vtp(gpu, &dir.join("parcels.vtp"), Some(t))
+    /// The live parcels beside the fields, `parcels.vtp` of the time folder:
+    /// brought over now, and what writes them.
+    pub fn vtp_file(&self, gpu: &Gpu, t: Scalar) -> Result<impl Fn(&Path) -> Result<()> + Send + 'static> {
+        let live = self.parcels.snapshot(gpu)?;
+        Ok(move |path: &Path| ofgpu::io::vtu::write_parcels_vtp(path, &live, Some(t)))
     }
 
     /// One line for the periodic report. `slots` is `ParcelStats::n_slots`,

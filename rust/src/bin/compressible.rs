@@ -93,7 +93,7 @@ use ofgpu::dust::source::{CompressibleDust, DustSetup};
 use ofgpu::dust::vent;
 use ofgpu::energy::PrtModel;
 use ofgpu::field_setup::{
-    harvest_scalar_field, harvest_vector_field, setup_scalar_field, wall_coeffs_from_case,
+    place_scalar_field, setup_scalar_field, wall_coeffs_from_case,
     NutRoughness, WallFaces,
 };
 use ofgpu::fv::DivScheme;
@@ -1028,199 +1028,130 @@ fn monitor_view<'a>(solver: &'a Compressible<'_>, s: &'a CompressibleState, g: V
 /// vent (SPEC-LIT §158.10) is the same: the dust fields' boundary arrays
 /// start with `hm`'s own faces on either mesh.
 #[allow(clippy::too_many_arguments)]
-fn write_time(
+fn write_time<'f>(
     gpu: &Gpu,
-    solver: &Compressible,
-    s: &CompressibleState,
+    results: &mut ofgpu::io::Results,
+    solver: &'f Compressible,
+    s: &'f CompressibleState,
     gas: &PerfectGas,
-    hm: &HostMesh,
     fields: &InitialFields,
     t: f64,
     pipeline: &mut ofgpu::io::OutputPipeline,
     force: bool,
-    volume: Option<&ofgpu::io::VolumeTarget>,
-    dust: Option<&CompressibleDust>,
+    dust: Option<&'f CompressibleDust>,
     cof: Option<f64>,
     // SPEC-LIT §166.6: the averages, beside the fields.
-    monitor: Option<&Monitor>,
+    monitor: Option<&'f Monitor>,
 ) -> Result<bool> {
     if !force && !pipeline.any_due(t) {
         return Ok(false);
     }
-    let name = format_time_name(t as Scalar);
+    let mut snap = ofgpu::io::Snapshot::new(format_time_name(t as Scalar), t as Scalar);
 
     let mut out_u = fields.u.types_only();
     let mut out_p = fields.p.types_only();
     let mut out_t = fields.t.types_only();
-    harvest_vector_field(gpu, &mut out_u, &s.u, hm)?;
-    harvest_scalar_field(gpu, &mut out_p, &s.p, hm)?;
-    harvest_scalar_field(gpu, &mut out_t, &s.t, hm)?;
     out_u.dimensions = "[0 1 -1 0 0 0 0]".to_string();
     out_p.dimensions = "[1 -1 -2 0 0 0 0]".to_string();
     out_t.dimensions = "[0 0 0 1 0 0 0]".to_string();
+    let (u, ub) = snap.vector("U", out_u, &s.u);
+    snap.scalar("p", out_p, &s.p);
+    let (tt, tb) = snap.scalar("T", out_t, &s.t);
 
     let mut out_rho = calculated_like(&fields.t, "rho");
-    harvest_scalar_field(gpu, &mut out_rho, &s.rho, hm)?;
     out_rho.dimensions = "[1 -3 0 0 0 0 0]".to_string();
+    snap.scalar("rho", out_rho, &s.rho);
 
     // (122.12) per cell and per boundary face, from the solver's u and T:
-    // the patch entries are T's (expanded per patch by the harvest), and
-    // each patch's values are overwritten from its own slice of the
-    // boundary arrays, as the harvest itself slices them. With a dust
-    // coupling the gas law is the mixture's (152.8)-(152.9), so Mach reads
+    // the patch entries are T's, expanded per patch, and each patch's values
+    // its own slice of the boundary arrays. With a dust coupling the gas law
+    // is the mixture's (152.8)-(152.9), so Mach reads
     // `a^2 = gamma(c~) r(c~) T` with `gamma = cp(c~)/(cp(c~) - r(c~))` of
     // the hConst pair, host f64 - not the case gas (SPEC-LIT §158.6).
-    let k = gas.constants();
     let mut out_m = calculated_like(&fields.t, "Mach");
-    harvest_scalar_field(gpu, &mut out_m, &s.t, hm)?;
     out_m.dimensions = "[0 0 0 0 0 0 0]".to_string();
-    let (ub, tb) = (gpu.download(&s.u.bf)?, gpu.download(&s.t.bf)?);
     match dust {
         None => {
-            out_m.internal = out_u
-                .internal
-                .iter()
-                .zip(&out_t.internal)
-                .map(|(u, tt)| k.mach(*u, *tt))
-                .collect();
-            let face_mach: Vec<Scalar> = ub.iter().zip(&tb).map(|(u, tt)| k.mach(*u, *tt)).collect();
-            for patch in &hm.patches {
-                if let Some(spec) = out_m.boundary.get_mut(&patch.name) {
-                    spec.value = face_mach[patch.start..patch.start + patch.size].to_vec();
-                }
-            }
+            let k = gas.constants();
+            snap.derived("Mach", move |h, hm| {
+                let mach = |u: &[Vec3], t: &[Scalar]| -> Vec<Scalar> {
+                    u.iter().zip(t).map(|(u, t)| k.mach(*u, *t)).collect()
+                };
+                place_scalar_field(&mut out_m, mach(h.get(u), h.get(tt)), &mach(h.get(ub), h.get(tb)), hm)?;
+                Ok(out_m)
+            });
         }
         Some(d) => {
-            let hc = d.hconst();
-            let cf = gpu.download(&d.c().f)?;
-            let cfb = gpu.download(&d.c().bf)?;
-            let mach_mix = |c: f64, sp2: f64, tt: f64| -> Scalar {
-                let (cp, r) = (hc.cp(c), hc.r(c));
-                let gamma = cp / (cp - r);
-                (sp2.sqrt() / (gamma * r * tt).sqrt()) as Scalar
-            };
-            let speed2 = |u: &Vec3| -> f64 {
-                let (ux, uy, uz) = (f64::from(u.x), f64::from(u.y), f64::from(u.z));
-                ux * ux + uy * uy + uz * uz
-            };
-            out_m.internal = out_u
-                .internal
-                .iter()
-                .zip(&out_t.internal)
-                .zip(&cf)
-                .map(|((u, tt), c)| mach_mix(f64::from(*c), speed2(u), f64::from(*tt)))
-                .collect();
-            let face_mach: Vec<Scalar> = ub
-                .iter()
-                .zip(&tb)
-                .zip(&cfb)
-                .map(|((u, tt), c)| mach_mix(f64::from(*c), speed2(u), f64::from(*tt)))
-                .collect();
-            for patch in &hm.patches {
-                if let Some(spec) = out_m.boundary.get_mut(&patch.name) {
-                    spec.value = face_mach[patch.start..patch.start + patch.size].to_vec();
+            let hc = d.hconst().clone();
+            let (c, cb) = (snap.copy(&d.c().f), snap.copy(&d.c().bf));
+            snap.derived("Mach", move |h, hm| {
+                let mach_mix = |c: f64, u: &Vec3, t: f64| -> Scalar {
+                    let (ux, uy, uz) = (f64::from(u.x), f64::from(u.y), f64::from(u.z));
+                    let (cp, r) = (hc.cp(c), hc.r(c));
+                    let gamma = cp / (cp - r);
+                    ((ux * ux + uy * uy + uz * uz).sqrt() / (gamma * r * t).sqrt()) as Scalar
+                };
+                let mach = |u: &[Vec3], t: &[Scalar], c: &[Scalar]| -> Vec<Scalar> {
+                    u.iter().zip(t).zip(c).map(|((u, t), c)| mach_mix(f64::from(*c), u, f64::from(*t))).collect()
+                };
+                let cells = mach(h.get(u), h.get(tt), h.get(c));
+                place_scalar_field(&mut out_m, cells, &mach(h.get(ub), h.get(tb), h.get(cb)), hm)?;
+                Ok(out_m)
+            });
+        }
+    }
+
+    // The four dust fields (SPEC-LIT §158.6): `c`; `Ut` (U_t', m/s), `Cof`
+    // (the last measured number, uniform) and `HRR` (q~ of (158.4), W/m3)
+    // from the coupling's own cell buffers, each boundary face its owner's
+    // value.
+    if let Some(d) = dust {
+        let mut out_c = calculated_like(&fields.t, "c");
+        out_c.dimensions = "[0 0 0 0 0 0 0]".to_string();
+        snap.scalar("c", out_c, d.c());
+        // (155.9) per cell, as the last measurement formed it; zeros before
+        // the first one.
+        for (name, dims, from) in [
+            ("Ut", "[0 1 -1 0 0 0 0]", Some(d.u_t_local())),
+            ("Cof", "[0 0 0 0 0 0 0]", cof.map(|_| d.courant())),
+            ("HRR", "[1 -1 -3 0 0 0 0]", Some(d.heat_release())),
+        ] {
+            let mut raw = calculated_like(&fields.t, name);
+            raw.dimensions = dims.to_string();
+            let cell = from.map(|b| snap.copy(b));
+            snap.derived(name, move |h, hm| {
+                raw.internal = match cell {
+                    Some(c) => h.get(c)[..hm.n_cells].to_vec(),
+                    None => vec![0.0 as Scalar; hm.n_cells],
+                };
+                for p in &hm.patches {
+                    if let Some(spec) = raw.boundary.get_mut(&p.name) {
+                        spec.value =
+                            (p.start..p.start + p.size).map(|f| raw.internal[hm.b_face_cells[f] as usize]).collect();
+                    }
                 }
-            }
+                Ok(raw)
+            });
         }
     }
 
     // §127.1.2: the SA fields carry the case's own patch types as read, and
-    // kinematic viscosity dimensions. Gathered first, so the writes below
-    // can borrow them.
-    let (out_nt, out_nut) = match solver.turbulence() {
-        Some(sa) => {
-            let missing = |f: &str| {
-                Error::Config(format!("{DRIVER}: SpalartAllmaras is attached but {f} was not read"))
-            };
-            let raw_nt = fields.nu_tilda.as_ref().ok_or_else(|| missing("nuTilda"))?;
-            let raw_nut = fields.nut.as_ref().ok_or_else(|| missing("nut"))?;
-            let mut o1 = raw_nt.types_only();
-            harvest_scalar_field(gpu, &mut o1, sa.nu_tilda(), hm)?;
-            o1.dimensions = "[0 2 -1 0 0 0 0]".to_string();
-            let mut o2 = raw_nut.types_only();
-            harvest_scalar_field(gpu, &mut o2, sa.nut(), hm)?;
-            o2.dimensions = "[0 2 -1 0 0 0 0]".to_string();
-            (Some(o1), Some(o2))
+    // kinematic viscosity dimensions.
+    if let Some(sa) = solver.turbulence() {
+        for (name, raw, f) in [("nuTilda", &fields.nu_tilda, sa.nu_tilda()), ("nut", &fields.nut, sa.nut())] {
+            let raw = raw.as_ref().ok_or_else(|| {
+                Error::Config(format!("{DRIVER}: SpalartAllmaras is attached but {name} was not read"))
+            })?;
+            let mut out = raw.types_only();
+            out.dimensions = "[0 2 -1 0 0 0 0]".to_string();
+            snap.scalar(name, out, f);
         }
-        None => (None, None),
-    };
-
-    let mut foam = vec![
-        ofgpu::io::FoamField::vector("U", &out_u),
-        ofgpu::io::FoamField::scalar("p", &out_p),
-        ofgpu::io::FoamField::scalar("T", &out_t),
-        ofgpu::io::FoamField::scalar("rho", &out_rho),
-        ofgpu::io::FoamField::scalar("Mach", &out_m),
-    ];
-    let mut vis = vec![
-        ofgpu::io::OutputField::vector("U", &out_u.internal),
-        ofgpu::io::OutputField::scalar("p", &out_p.internal),
-        ofgpu::io::OutputField::scalar("T", &out_t.internal),
-        ofgpu::io::OutputField::scalar("rho", &out_rho.internal),
-        ofgpu::io::OutputField::scalar("Mach", &out_m.internal),
-    ];
-    // The four dust fields (SPEC-LIT §158.6): `c` harvested from the c~
-    // field into a calculated_like copy; `Ut` (U_t', m/s), `Cof` (the last
-    // measured number, uniform) and `HRR` (q~ of (158.4), W/m3) from the
-    // coupling's own cell buffers, each boundary face its owner's value.
-    let mut out_c = calculated_like(&fields.t, "c");
-    let mut out_ut = calculated_like(&fields.t, "Ut");
-    let mut out_cof = calculated_like(&fields.t, "Cof");
-    let mut out_hrr = calculated_like(&fields.t, "HRR");
-    if let Some(d) = dust {
-        harvest_scalar_field(gpu, &mut out_c, d.c(), hm)?;
-        out_c.dimensions = "[0 0 0 0 0 0 0]".to_string();
-        let owner_fill = |raw: &mut RawScalarField, dims: &str, cell: &[Scalar]| {
-            raw.dimensions = dims.to_string();
-            raw.internal = cell[..hm.n_cells].to_vec();
-            for p in &hm.patches {
-                if let Some(spec) = raw.boundary.get_mut(&p.name) {
-                    spec.value = (p.start..p.start + p.size)
-                        .map(|f| cell[hm.b_face_cells[f] as usize])
-                        .collect();
-                }
-            }
-        };
-        let ut: Vec<Scalar> = gpu.download(d.u_t_local())?;
-        let hrr: Vec<Scalar> = gpu.download(d.heat_release())?;
-        // (155.9) per cell, as the last measurement formed it; zeros before
-        // the first one.
-        let cof_cell: Vec<Scalar> = match cof {
-            Some(_) => gpu.download(d.courant())?,
-            None => vec![0.0 as Scalar; hm.n_cells],
-        };
-        owner_fill(&mut out_ut, "[0 1 -1 0 0 0 0]", &ut);
-        owner_fill(&mut out_cof, "[0 0 0 0 0 0 0]", &cof_cell);
-        owner_fill(&mut out_hrr, "[1 -1 -3 0 0 0 0]", &hrr);
-        foam.push(ofgpu::io::FoamField::scalar("c", &out_c));
-        foam.push(ofgpu::io::FoamField::scalar("Ut", &out_ut));
-        foam.push(ofgpu::io::FoamField::scalar("Cof", &out_cof));
-        foam.push(ofgpu::io::FoamField::scalar("HRR", &out_hrr));
-        vis.push(ofgpu::io::OutputField::scalar("c", &out_c.internal));
-        vis.push(ofgpu::io::OutputField::scalar("Ut", &out_ut.internal));
-        vis.push(ofgpu::io::OutputField::scalar("Cof", &out_cof.internal));
-        vis.push(ofgpu::io::OutputField::scalar("HRR", &out_hrr.internal));
     }
-    if let (Some(nt), Some(nut)) = (&out_nt, &out_nut) {
-        foam.push(ofgpu::io::FoamField::scalar("nuTilda", nt));
-        foam.push(ofgpu::io::FoamField::scalar("nut", nut));
-        vis.push(ofgpu::io::OutputField::scalar("nuTilda", &nt.internal));
-        vis.push(ofgpu::io::OutputField::scalar("nut", &nut.internal));
-    }
-    let averages = ofgpu::monitor::averages_of(monitor, gpu, hm)?;
-    averages.push(&mut foam, &mut vis);
-    let cart = ofgpu::pressure::cartesian::detect(hm).ok().map(|c| ofgpu::io::cartesian_info(hm, &c));
-    let ctx = ofgpu::io::WriteCtx {
-        time: t as Scalar,
-        step: 0,
-        name: &name,
-        mesh: hm,
-        cart: cart.as_ref(),
-        vox: volume.and_then(|v| v.vox()),
-        fields: &vis,
-        foam: &foam,
-    };
-    pipeline.write(&ctx, t, force)
+    ofgpu::monitor::stage_averages(monitor, &mut snap);
+    let targets = pipeline.due(t, force);
+    let wrote = !targets.is_empty();
+    results.hand_over(gpu, snap, targets)?;
+    Ok(wrote)
 }
 
 // ==========================================================================
@@ -1571,6 +1502,7 @@ fn run(o: &Options) -> Result<RunEnd> {
     println!("{}", device_banner(&gpu, "compressible")?);
 
     let (hm, cc, lowered) = load_case_vented(&o.case_path)?;
+    let hm = std::sync::Arc::new(hm);
     refuse_out_of_scope(&o.case_path, &cc, lowered.as_ref())?;
     hm.print_report();
 
@@ -2023,7 +1955,10 @@ fn run(o: &Options) -> Result<RunEnd> {
     let mut end =
         RunEnd { steps: 0, converged: false, last: None, seconds: 0.0, vent: None, mass: None };
     let mut progress = Progress::start();
+    // SPEC-LIT 44.11: the results are written while the steps go on.
+    let mut results = ofgpu::io::Results::new(hm.clone(), volume.map(std::sync::Arc::new), &out_root);
     for step in 1..=dc.n_steps {
+        results.check()?;
         let r = solver.step(&gpu, &mut s)?;
         // (158.10g) of SPEC-LIT 158.10: straight after the step, BEFORE the
         // membrane check, so a step taken on the split mesh is counted with
@@ -2100,7 +2035,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         if o.do_write
             && !last_step
             && write_time(
-                &gpu, &solver, &s, &gas, &hm, &fields, clock, &mut pipeline, false, volume.as_ref(),
+                &gpu, &mut results, &solver, &s, &gas, &fields, clock, &mut pipeline, false,
                 solver.dust(), last_cof, monitor.as_ref(),
             )?
         {
@@ -2109,7 +2044,7 @@ fn run(o: &Options) -> Result<RunEnd> {
         if last_step {
             if o.do_write {
                 write_time(
-                    &gpu, &solver, &s, &gas, &hm, &fields, clock, &mut pipeline, true, volume.as_ref(),
+                    &gpu, &mut results, &solver, &s, &gas, &fields, clock, &mut pipeline, true,
                     solver.dust(), last_cof, monitor.as_ref(),
                 )?;
                 println!("    final state written at {} to {}", g(clock), out_root.display());
@@ -2118,6 +2053,8 @@ fn run(o: &Options) -> Result<RunEnd> {
         }
     }
     progress.end();
+    // Every file of the run is on the disk, or the run says why not.
+    results.finish()?;
     if let Some(m) = monitor.as_mut() {
         m.flush()?;
     }

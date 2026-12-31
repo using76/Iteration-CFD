@@ -191,6 +191,32 @@ pub struct RawVectorField {
     pub boundary_patterns: Vec<String>,
 }
 
+impl RawScalarField {
+    /// Everything but the cells: what a write needs of the file it began with.
+    pub fn without_cells(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            dimensions: self.dimensions.clone(),
+            internal: Vec::new(),
+            boundary: self.boundary.clone(),
+            boundary_patterns: self.boundary_patterns.clone(),
+        }
+    }
+}
+
+impl RawVectorField {
+    /// [`RawScalarField::without_cells`].
+    pub fn without_cells(&self) -> Self {
+        Self {
+            name: self.name.clone(),
+            dimensions: self.dimensions.clone(),
+            internal: Vec::new(),
+            boundary: self.boundary.clone(),
+            boundary_patterns: self.boundary_patterns.clone(),
+        }
+    }
+}
+
 // ==========================================================================
 //  Pattern keys
 // ==========================================================================

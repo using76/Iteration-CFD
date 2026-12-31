@@ -49,7 +49,7 @@ use ofgpu::device::DevBuf;
 use ofgpu::energy::{Energy, GasMixture, GasState};
 use ofgpu::field::{GpuScalarField, GpuSurfaceScalarField};
 use ofgpu::field_ops::{self, update_inlet_outlet_scalar, FieldKernels};
-use ofgpu::field_setup::{harvest_scalar_field, setup_scalar_field_timed, BcInputs, F1Setup, TimedBcs};
+use ofgpu::field_setup::{setup_scalar_field_timed, BcInputs, F1Setup, TimedBcs};
 use ofgpu::function1::{F1Clock, F1Kernels};
 use ofgpu::fv::{self, FvKernels};
 use ofgpu::io::case_chem::{LoweredMixture, LoweredSpeciesSource, MemberCp, MemberMasses};
@@ -1082,7 +1082,7 @@ impl<'m> Mixing<'m> {
         Ok(v)
     }
 
-    /// The names [`Self::output`] writes, in order: the solved members, then
+    /// The names [`Self::stage`] writes, in order: the solved members, then
     /// the inert one.
     pub fn field_names(&self) -> Vec<String> {
         let mut v: Vec<String> = self.species.names().to_vec();
@@ -1090,10 +1090,9 @@ impl<'m> Mixing<'m> {
         v
     }
 
-    /// Every field of [`Self::field_names`], harvested for the writers.
-    pub fn output(&self, gpu: &Gpu, hm: &HostMesh) -> Result<Vec<(String, RawScalarField)>> {
+    /// Every field of [`Self::field_names`], for the writers.
+    pub fn stage<'f>(&'f self, snap: &mut ofgpu::io::Snapshot<'f>) {
         const NONE: &str = "[0 0 0 0 0 0 0]";
-        let mut out = Vec::with_capacity(self.seeds.len() + 1);
         for (i, seed) in self.seeds.iter().enumerate() {
             let mut r = seed.types_only();
             // SPEC-LIT 120.15: a baffle's partner is part of its entry, and
@@ -1110,15 +1109,12 @@ impl<'m> Mixing<'m> {
                     }
                 }
             }
-            harvest_scalar_field(gpu, &mut r, self.species.get(i).expect("i < n_solved").field(), hm)?;
             r.dimensions = NONE.to_string();
-            out.push((self.species.names()[i].clone(), r));
+            snap.scalar(self.species.names()[i].clone(), r, self.species.get(i).expect("i < n_solved").field());
         }
         let mut r = calculated_seed(&self.seeds[0]);
-        harvest_scalar_field(gpu, &mut r, self.species.inert(), hm)?;
         r.dimensions = NONE.to_string();
-        out.push((self.species.inert_name().to_string(), r));
-        Ok(out)
+        snap.scalar(self.species.inert_name().to_string(), r, self.species.inert());
     }
 
     /// One line for the start-up banner.

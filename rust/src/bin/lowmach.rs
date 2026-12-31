@@ -242,7 +242,7 @@ use ofgpu::energy::{
 use ofgpu::field::{BcKind, GpuScalarField, GpuSurfaceScalarField};
 use ofgpu::field_ops::{update_inlet_outlet_scalar, FieldKernels};
 use ofgpu::field_setup::{
-    faces_where, harvest_scalar_field, harvest_vector_field, les_nut_wall_faces,
+    faces_where, les_nut_wall_faces,
     setup_scalar_field, setup_scalar_field_with, setup_vector_field_with, thermal_walls,
     validate_wall_rows, wall_coeffs_from_case,
     BcInputs, NutRoughness, WallFaces,
@@ -1288,12 +1288,14 @@ fn monitor_view<'a>(
 /// `nut` - SPEC-LIT §30.2's `CoupledTurbulence::output_fields`) and `rho`
 /// (SPEC-LIT §25).
 #[allow(clippy::too_many_arguments)]
-fn write_time(
+fn write_time<'f>(
     gpu: &Gpu,
-    s: &Simple<'_>,
-    turb: &dyn CoupledTurbulence,
-    energy: &Energy<'_>,
-    gas: &GasState<'_>,
+    // SPEC-LIT 44.11: writes what this hands over while the run goes on.
+    results: &mut ofgpu::io::Results,
+    s: &'f Simple<'_>,
+    turb: &'f dyn CoupledTurbulence,
+    energy: &'f Energy<'_>,
+    gas: &'f GasState<'_>,
     hm: &HostMesh,
     case_path: &Path,
     t: Scalar,
@@ -1313,19 +1315,20 @@ fn write_time(
     // one `outer_iteration` reported, carried here so the file's own line
     // says what the iteration line said.
     mach: MachReport,
-    // SPEC-LIT 117.6: the lattice the volume writers sample onto, laid once
-    // in `run`; `None` when no vdb/nvdb is written or the box is Cartesian.
-    volume: Option<&ofgpu::io::VolumeTarget>,
     // SPEC-LIT §133.11: a reacting run's mass fractions and heat release.
-    chem: Option<&Reacting<'_>>,
+    chem: Option<&'f Reacting<'_>>,
     // SPEC-LIT §133.13: a non-reacting mixture's members.
-    mix: Option<&Mixing<'_>>,
+    mix: Option<&'f Mixing<'_>>,
     // SPEC-LIT 137.8: the radiation fields `G` and `qr`, at every write.
     rad: Option<&CaseRadiation>,
     // SPEC-LIT §157.4: a dust run's c~, cbar, Ut, Cof, HRR and p0.
     dust: Option<&mut DustSource<'_>>,
     // SPEC-LIT §166.6: the averages, beside the fields.
-    monitor: Option<&Monitor>,
+    monitor: Option<&'f Monitor>,
+    // SPEC-LIT 161.6: a moving body's points, in the same folder.
+    rigid: Option<&ofgpu::rigid_body::RigidBodyCoupling>,
+    // SPEC-LIT §137.10: the live parcels, beside them (66.13).
+    parcels: Option<&lowmach_parcels::CaseParcels<'_>>,
 ) -> Result<()> {
     let out_root = output_root(case_path);
     let name = format_time_name(t);
@@ -1333,9 +1336,6 @@ fn write_time(
     let mut out_u = fields.u.types_only();
     let mut out_p = fields.p.types_only();
     let mut out_t = fields.t.types_only();
-    harvest_vector_field(gpu, &mut out_u, s.u(), hm)?;
-    harvest_scalar_field(gpu, &mut out_p, s.p(), hm)?;
-    harvest_scalar_field(gpu, &mut out_t, energy.field(), hm)?;
     out_u.dimensions = "[0 1 -1 0 0 0 0]".to_string();
     out_p.dimensions =
         if fields.p.dimensions.is_empty() { "[1 -1 -2 0 0 0 0]".to_string() } else { fields.p.dimensions.clone() };
@@ -1343,95 +1343,48 @@ fn write_time(
         if fields.t.dimensions.is_empty() { "[0 0 0 1 0 0 0]".to_string() } else { fields.t.dimensions.clone() };
 
     let mut out_rho = raw_rho_seed.types_only();
-    harvest_scalar_field(gpu, &mut out_rho, gas.rho(), hm)?;
     out_rho.dimensions = "[1 -3 0 0 0 0 0]".to_string();
 
-    let mut out_turb: Vec<(&'static str, RawScalarField)> = Vec::new();
+    let mut snap = ofgpu::io::Snapshot::new(&name, t);
+    snap.vector("U", out_u, s.u());
+    snap.scalar("p", out_p, s.p());
+    snap.scalar("T", out_t, energy.field());
+    snap.scalar("rho", out_rho, gas.rho());
     for (fname, field) in turb.output_fields() {
         let mut out = seed_for(raw_turb, fname);
-        harvest_scalar_field(gpu, &mut out, field, hm)?;
         out.dimensions = turb_field_dimensions(fname).to_string();
-        out_turb.push((fname, out));
+        snap.scalar(fname, out, field);
     }
-
-    let mut foam_fields: Vec<ofgpu::io::FoamField> = vec![
-        ofgpu::io::FoamField::vector("U", &out_u),
-        ofgpu::io::FoamField::scalar("p", &out_p),
-        ofgpu::io::FoamField::scalar("T", &out_t),
-        ofgpu::io::FoamField::scalar("rho", &out_rho),
-    ];
-    for (fname, out) in &out_turb {
-        foam_fields.push(ofgpu::io::FoamField::scalar(fname, out));
+    if let Some(r) = chem {
+        r.stage(&mut snap);
     }
-    let mut out_chem = match chem {
-        Some(r) => r.output(gpu, hm)?,
-        None => Vec::new(),
-    };
     if let Some(x) = mix {
-        out_chem.extend(x.output(gpu, hm)?);
+        x.stage(&mut snap);
     }
-    for (fname, out) in &out_chem {
-        foam_fields.push(ofgpu::io::FoamField::scalar(fname, out));
+    // SPEC-LIT 137.8: `G` and `qr` at every write time. These and a dust
+    // run's fields are made on the host here, before the hand-over.
+    if let Some(r) = rad {
+        let (g, qr) = r.output(gpu, hm)?;
+        snap.derived("G", move |_, _| Ok(g));
+        snap.derived_vector("qr", move |_, _| Ok(qr));
     }
-    // SPEC-LIT 137.8: `G` and `qr` at every write time.
-    let out_rad = match rad {
-        Some(r) => {
-            let (g, qr) = r.output(gpu, hm)?;
-            Some((g, qr))
+    if let Some(ds) = dust {
+        for (fname, out) in ds.output(gpu, hm, gas)? {
+            snap.derived(fname, move |_, _| Ok(out));
         }
-        None => None,
-    };
-    if let Some((g, qr)) = &out_rad {
-        foam_fields.push(ofgpu::io::FoamField::scalar("G", g));
-        foam_fields.push(ofgpu::io::FoamField::vector("qr", qr));
     }
-    let out_dust = match dust {
-        Some(ds) => ds.output(gpu, hm, gas)?,
-        None => Vec::new(),
-    };
-    for (fname, out) in &out_dust {
-        foam_fields.push(ofgpu::io::FoamField::scalar(fname, out));
+    ofgpu::monitor::stage_averages(monitor, &mut snap);
+    if let Some(rb) = rigid {
+        snap.file("polyMesh/points", rb.points_file(&name));
+    }
+    if let Some(pc) = parcels {
+        snap.file("parcels.vtp", pc.vtp_file(gpu, t)?);
     }
 
-    let mut vis_fields: Vec<ofgpu::io::OutputField> = vec![
-        ofgpu::io::OutputField::vector("U", &out_u.internal),
-        ofgpu::io::OutputField::scalar("p", &out_p.internal),
-        ofgpu::io::OutputField::scalar("T", &out_t.internal),
-        ofgpu::io::OutputField::scalar("rho", &out_rho.internal),
-    ];
-    for (fname, out) in &out_turb {
-        vis_fields.push(ofgpu::io::OutputField::scalar(fname, &out.internal));
-    }
-    for (fname, out) in &out_chem {
-        vis_fields.push(ofgpu::io::OutputField::scalar(fname, &out.internal));
-    }
-    if let Some((g, qr)) = &out_rad {
-        vis_fields.push(ofgpu::io::OutputField::scalar("G", &g.internal));
-        vis_fields.push(ofgpu::io::OutputField::vector("qr", &qr.internal));
-    }
-    for (fname, out) in &out_dust {
-        vis_fields.push(ofgpu::io::OutputField::scalar(fname, &out.internal));
-    }
-    let averages = ofgpu::monitor::averages_of(monitor, gpu, hm)?;
-    averages.push(&mut foam_fields, &mut vis_fields);
-
-    let cart = ofgpu::pressure::cartesian::detect(hm)
-        .ok()
-        .map(|c| ofgpu::io::cartesian_info(hm, &c));
-    let ctx = ofgpu::io::WriteCtx {
-        time: t,
-        // Ignored: each stage numbers its own files - see
-        // `OutputPipeline::write`. It was a hard-coded `0` here, which made
-        // every `.vtu`/`.vdb`/`.nvdb` of a run overwrite the last.
-        step: 0,
-        name: &name,
-        mesh: hm,
-        cart: cart.as_ref(),
-        vox: volume.and_then(|v| v.vox()),
-        fields: &vis_fields,
-        foam: &foam_fields,
-    };
-    if pipeline.write(&ctx, f64::from(t), force)? {
+    let targets = pipeline.due(f64::from(t), force);
+    let wrote = !targets.is_empty();
+    results.hand_over(gpu, snap, targets)?;
+    if wrote {
         println!(
             "    written to {}  M max {} mean {}",
             out_root.join(&name).display(),
@@ -2865,6 +2818,7 @@ fn run(o: &Options) -> Result<RunEnd> {
     // §137.7's seam; the dictionary route is still refused there.
     let (hm, mut cc, _lowered_for_controls): (HostMesh, CaseControls, _) =
         load_case_with(&o.case_path, true)?;
+    let hm = std::sync::Arc::new(hm);
     // SPEC-LIT 121.7: this formulation carries the full variable density
     // `rho = p0/(R_s T)` (SPEC-LIT 25) in its mass and energy balances, so a
     // linearised body force would be a second density law contradicting the
@@ -4461,7 +4415,10 @@ fn run(o: &Options) -> Result<RunEnd> {
     };
     let mut steps_done = n_steps;
     let mut progress = Progress::start();
+    let mut results =
+        ofgpu::io::Results::new(hm.clone(), volume.map(std::sync::Arc::new), output_root(&o.case_path));
     for step in 0..n_steps {
+        results.check()?;
         let opens = transient && step > 0;
         let turn = match graph.as_mut() {
             Some(g) => g.begin(&gpu, &gas, opens, u32::from(rad.as_ref().is_some_and(|r| r.due())))?,
@@ -4759,6 +4716,7 @@ fn run(o: &Options) -> Result<RunEnd> {
             let mach = report.mach_at_end(&gpu, &mut gas, &s, &energy)?;
             write_time(
                 &gpu,
+                &mut results,
                 &s,
                 &*turb,
                 &energy,
@@ -4772,26 +4730,14 @@ fn run(o: &Options) -> Result<RunEnd> {
                 &raw_turb,
                 &raw_rho_seed,
                 mach,
-                volume.as_ref(),
                 reacting.as_ref(),
                 mixing.as_ref(),
                 rad.as_ref(),
                 dust.as_mut(),
                 monitor.as_ref(),
+                rigid.as_ref(),
+                parcels.as_ref(),
             )?;
-            // SPEC-LIT 161.6: the moved points beside the fields.
-            if let Some(rb) = &rigid {
-                rb.write_points(&output_root(&o.case_path).join(format_time_name(t_phys as Scalar)))?;
-            }
-            // SPEC-LIT §137.10: the live parcels beside them (66.13); the
-            // directory exists after write_time.
-            if let Some(pc) = &parcels {
-                pc.write_vtp(
-                    &gpu,
-                    &output_root(&o.case_path).join(format_time_name(t_phys as Scalar)),
-                    t_phys as Scalar,
-                )?;
-            }
         }
 
         // The command-line checkpoint counts STEPS; the case's counts
@@ -4799,6 +4745,8 @@ fn run(o: &Options) -> Result<RunEnd> {
         // name one or the other, so these two cannot both fire.
         if let Some(interval) = o.restart_write {
             if (step as u64 + 1) % interval == 0 {
+                // No checkpoint of a time whose folder is not whole.
+                results.settle()?;
                 write_restart_checkpoint(
                     &gpu,
                     &s,
@@ -4815,6 +4763,7 @@ fn run(o: &Options) -> Result<RunEnd> {
             }
         }
         if transient && pipeline.restart_mut().is_some_and(|c| c.due(t_phys)) {
+            results.settle()?;
             write_series_checkpoint(
                 &gpu, &s, &*turb, &energy, &gas, &hm, &mut pipeline,
                 mesh_hash, t_phys, mixing.as_ref(), monitor.as_mut(),
@@ -4992,6 +4941,7 @@ fn run(o: &Options) -> Result<RunEnd> {
     };
     write_time(
         &gpu,
+        &mut results,
         &s,
         &*turb,
         &energy,
@@ -5005,27 +4955,18 @@ fn run(o: &Options) -> Result<RunEnd> {
         &raw_turb,
         &raw_rho_seed,
         last_mach,
-        volume.as_ref(),
         reacting.as_ref(),
         mixing.as_ref(),
         rad.as_ref(),
         dust.as_mut(),
         monitor.as_ref(),
+        rigid.as_ref(),
+        parcels.as_ref(),
     )?;
+    // Every file of the run is on the disk, or the run says why not.
+    results.finish()?;
     if let Some(m) = monitor.as_mut() {
         m.flush()?;
-    }
-    // SPEC-LIT 161.6: the final state's moved points.
-    if let Some(rb) = &rigid {
-        rb.write_points(&output_root(&o.case_path).join(format_time_name(t_phys as Scalar)))?;
-    }
-    // SPEC-LIT §137.10: the final state's live parcels, same rule.
-    if let Some(pc) = &parcels {
-        pc.write_vtp(
-            &gpu,
-            &output_root(&o.case_path).join(format_time_name(t_phys as Scalar)),
-            t_phys as Scalar,
-        )?;
     }
     // ... and a final checkpoint, for the same reason, when the case asked
     // for a series at all.

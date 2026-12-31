@@ -29,6 +29,7 @@ use cudarc::driver::{CudaEvent, CudaFunction, CudaStream, LaunchConfig, PinnedHo
 use crate::device::{cfg_for, DevBuf, Gpu, KernelSet};
 use crate::field::{GpuScalarField, GpuVectorField};
 use crate::io::case_json::{JsonOutputAverage, JsonOutputForce, JsonOutputProbe};
+use crate::io::background::Snapshot;
 use crate::io::fields::{PatchFieldSpec, RawScalarField, RawVectorField};
 use crate::momentum::{BuoyancyCoeffs, BuoyancyForm};
 use crate::mesh::{GpuMesh, HostMesh, PatchKind};
@@ -1448,34 +1449,12 @@ impl Averages {
     }
 }
 
-/// The averages as a driver writes them.
-#[derive(Debug, Default)]
-pub struct AverageFields {
-    pub vectors: Vec<(String, RawVectorField)>,
-    pub scalars: Vec<(String, RawScalarField)>,
-}
-
-impl AverageFields {
-    /// The averages, after a driver's own fields, for its writers.
-    pub fn push<'a>(
-        &'a self,
-        foam: &mut Vec<crate::io::FoamField<'a>>,
-        vis: &mut Vec<crate::io::OutputField<'a>>,
-    ) {
-        for (name, f) in &self.vectors {
-            foam.push(crate::io::FoamField::vector(name, f));
-            vis.push(crate::io::OutputField::vector(name, &f.internal));
-        }
-        for (name, f) in &self.scalars {
-            foam.push(crate::io::FoamField::scalar(name, f));
-            vis.push(crate::io::OutputField::scalar(name, &f.internal));
-        }
+/// The averages, after a driver's own fields, into what it writes; nothing
+/// without a monitor or without an `average` block.
+pub fn stage_averages<'f>(monitor: Option<&'f Monitor>, snap: &mut Snapshot<'f>) {
+    if let Some(m) = monitor {
+        m.stage_averages(snap);
     }
-}
-
-/// [`Monitor::averages`], empty without a monitor.
-pub fn averages_of(monitor: Option<&Monitor>, gpu: &Gpu, hm: &HostMesh) -> Result<AverageFields> {
-    monitor.map_or_else(|| Ok(AverageFields::default()), |m| m.averages(gpu, hm))
 }
 
 /// The names the averages are written under.
@@ -1516,63 +1495,58 @@ fn patch_entries<T: Copy>(
 }
 
 impl Monitor {
-    /// The averages on the host, for the driver's writers; empty without an
-    /// `average` block. Waits, as every field write does.
-    pub fn averages(&self, gpu: &Gpu, hm: &HostMesh) -> Result<AverageFields> {
-        let mut out = AverageFields::default();
-        let Some(a) = &self.average else { return Ok(out) };
+    /// The vectors' averages, then the scalars' and the variances, each field
+    /// by field.
+    fn stage_averages<'f>(&'f self, snap: &mut Snapshot<'f>) {
+        let Some(a) = &self.average else { return };
         if a.weight == 0.0 {
             println!("    averages: none yet, they start at t = {}; written as zero", a.spec.from);
         }
-        let (n, nb) = (hm.n_cells, hm.n_boundary_faces);
-        for f in &a.fields {
-            let (c, b) = (gpu.download(&f.mean[0])?, gpu.download(&f.mean[1])?);
-            let name = format!("{}Mean", f.field);
-            let round = |v: &[f64]| v.iter().map(|&x| x as Scalar).collect::<Vec<Scalar>>();
-            if f.vector {
+        for f in a.fields.iter().filter(|f| f.vector) {
+            let (c, b) = (snap.copy(&f.mean[0]), snap.copy(&f.mean[1]));
+            let (name, dimensions) = (format!("{}Mean", f.field), dimension_text(f.dimensions, 1));
+            snap.derived_vector(name.clone(), move |h, hm| {
                 let zip = |v: &[f64], n: usize| -> Vec<Vec3> {
                     (0..n)
                         .map(|i| Vec3::new(v[i] as Scalar, v[n + i] as Scalar, v[2 * n + i] as Scalar))
                         .collect()
                 };
-                let raw = RawVectorField {
-                    name: name.clone(),
-                    dimensions: dimension_text(f.dimensions, 1),
-                    internal: zip(&c, n),
-                    boundary: patch_entries(hm, &zip(&b, nb), |s, v| s.value_v = v),
-                    ..Default::default()
-                };
-                out.vectors.push((name, raw));
-            } else {
-                let raw_name = name.clone();
-                out.scalars.push((raw_name, scalar_field(
-                    hm,
+                Ok(RawVectorField {
                     name,
-                    dimension_text(f.dimensions, 1),
-                    &round(&c[..n]),
-                    &round(&b[..nb]),
-                )));
+                    dimensions,
+                    internal: zip(h.get(c), hm.n_cells),
+                    boundary: patch_entries(hm, &zip(h.get(b), hm.n_boundary_faces), |s, v| s.value_v = v),
+                    ..Default::default()
+                })
+            });
+        }
+        for f in &a.fields {
+            // The arrays, and each field's name and its place in them.
+            let mut parts = Vec::new();
+            if !f.vector {
+                parts.push((&f.mean, 1, vec![format!("{}Mean", f.field)]));
             }
             if let Some(v) = &f.var {
-                let (c, b) = (gpu.download(&v[0])?, gpu.download(&v[1])?);
-                let names: Vec<String> = if f.vector {
+                parts.push((v, 2, if f.vector {
                     STRESSES.iter().map(|s| format!("{}Var_{s}", f.field)).collect()
                 } else {
                     vec![format!("{}Var", f.field)]
-                };
+                }));
+            }
+            for (from, power, names) in parts {
+                let (c, b) = (snap.copy(&from[0]), snap.copy(&from[1]));
                 for (k, name) in names.into_iter().enumerate() {
-                    let raw = scalar_field(
-                        hm,
-                        name.clone(),
-                        dimension_text(f.dimensions, 2),
-                        &round(&c[k * n..][..n]),
-                        &round(&b[k * nb..][..nb]),
-                    );
-                    out.scalars.push((name, raw));
+                    let dimensions = dimension_text(f.dimensions, power);
+                    snap.derived(name.clone(), move |h, hm| {
+                        let part = |v: &[f64], n: usize| -> Vec<Scalar> {
+                            v[k * n..][..n].iter().map(|&x| x as Scalar).collect()
+                        };
+                        let (c, b) = (part(h.get(c), hm.n_cells), part(h.get(b), hm.n_boundary_faces));
+                        Ok(scalar_field(hm, name, dimensions, &c, &b))
+                    });
                 }
             }
         }
-        Ok(out)
     }
 
     /// What a checkpoint carries: the count of steps, and the averages in f64

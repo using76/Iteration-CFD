@@ -144,8 +144,7 @@ use std::time::Instant;
 use ofgpu::field::{BcKind, GpuSurfaceScalarField, GpuVectorField};
 use ofgpu::field_ops::{correct_boundary_conditions_vector, FieldKernels};
 use ofgpu::field_setup::{
-    compute_phi_from_u, harvest_scalar_field, harvest_surface_scalar_field,
-    harvest_vector_field, les_nut_wall_faces, max_div_phi, setup_scalar_field,
+    compute_phi_from_u, les_nut_wall_faces, max_div_phi, setup_scalar_field,
     setup_scalar_field_with, setup_vector_field_with, update_inlet_outlet, BcInputs,
     NutRoughness, PrghInputs, WallFaces,
 };
@@ -1123,13 +1122,9 @@ struct FieldWriter<'a> {
     raw_turb: &'a [(&'static str, RawScalarField)],
     raw_t: &'a RawScalarField,
     output: &'a [OutputFormat],
-    /// `WriteCtx.cart` of every write: `cartesian::detect` as a
-    /// `CartesianInfo`, `None` off a uniform Cartesian box.
-    cart: Option<ofgpu::io::CartesianInfo>,
-    /// What the volume writers sample onto off a uniform box (SPEC-LIT
-    /// 117.12), laid once before the loop; `None` when no `vdb`/`nvdb` is
-    /// written.
-    volume: Option<&'a ofgpu::io::VolumeTarget>,
+    /// Writes what [`Self::write`] hands over while the run goes on
+    /// (SPEC-LIT 44.11).
+    results: ofgpu::io::Results,
 }
 
 /// The dimensions SPEC-LIT's own field list gives each turbulence quantity -
@@ -1164,17 +1159,16 @@ impl FieldWriter<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn write(
-        &self,
+    fn write<'f>(
+        &mut self,
         gpu: &Gpu,
         name: &str,
         step: usize,
         time: Scalar,
-        s: &Simple<'_>,
-        turb: &dyn CoupledTurbulence,
-        heat: &ScalarTransport<'_>,
-        hm: &HostMesh,
-        monitor: Option<&Monitor>,
+        s: &'f Simple<'_>,
+        turb: &'f dyn CoupledTurbulence,
+        heat: &'f ScalarTransport<'_>,
+        monitor: Option<&'f Monitor>,
     ) -> Result<PathBuf> {
         let out_dir = self.case_dir.join(name);
 
@@ -1184,24 +1178,18 @@ impl FieldWriter<'_> {
         // `phi` has no input file to inherit boundary types from - it is the
         // pressure equation's output, not the case's input - so the harvest
         // invents them.
-        let mut out_phi = RawScalarField::default();
-
-        harvest_vector_field(gpu, &mut out_u, s.u(), hm)?;
-        harvest_scalar_field(gpu, &mut out_p, s.p(), hm)?;
-        harvest_scalar_field(gpu, &mut out_t, heat.field(), hm)?;
-        harvest_surface_scalar_field(gpu, &mut out_phi, s.phi(), hm)?;
+        let out_phi = RawScalarField::default();
 
         // The turbulence model's own fields - `k`/`epsilon` for k-epsilon,
         // `k`/`omega` for k-omega and SST, `nut` alone for laminar - named
         // and dimensioned generically through SPEC-LIT §30.2's
         // `CoupledTurbulence::output_fields` rather than by a `model.k()`/
         // `model.epsilon()` this driver used to have to know by name.
-        let mut out_turb: Vec<(&'static str, RawScalarField)> = Vec::new();
+        let mut out_turb = Vec::new();
         for (fname, field) in turb.output_fields() {
             let mut out = self.seed_for(fname);
-            harvest_scalar_field(gpu, &mut out, field, hm)?;
             out.dimensions = turb_field_dimensions(fname).to_string();
-            out_turb.push((fname, out));
+            out_turb.push((fname, out, field));
         }
 
         out_u.dimensions = "[0 1 -1 0 0 0 0]".to_string();
@@ -1214,46 +1202,24 @@ impl FieldWriter<'_> {
             self.raw_t.dimensions.clone()
         };
 
-        // One seam call per requested format, replacing what used to be six
-        // scattered `fields::write_*` sites - see `ofgpu::io::writer`.
-        let mut foam_fields: Vec<ofgpu::io::FoamField> = vec![
-            ofgpu::io::FoamField::vector("U", &out_u),
-            ofgpu::io::FoamField::scalar("p", &out_p),
-        ];
-        for (fname, out) in &out_turb {
-            foam_fields.push(ofgpu::io::FoamField::scalar(fname, out));
+        let mut snap = ofgpu::io::Snapshot::new(name, time);
+        snap.vector("U", out_u, s.u());
+        snap.scalar("p", out_p, s.p());
+        for (fname, out, field) in out_turb {
+            snap.scalar(fname, out, field);
         }
-        foam_fields.push(ofgpu::io::FoamField::scalar("T", &out_t));
+        snap.scalar("T", out_t, heat.field());
         // The conservative flux, so a restart from this directory begins
         // on the flux the pressure equation produced rather than on
         // `interpolate(U)·Sf` - SPEC-LIT §5.1 and the restart check of §22.
-        foam_fields.push(ofgpu::io::FoamField::surface("phi", &out_phi));
-
-        let mut vis_fields: Vec<ofgpu::io::OutputField> = vec![
-            ofgpu::io::OutputField::vector("U", &out_u.internal),
-            ofgpu::io::OutputField::scalar("p", &out_p.internal),
-        ];
-        for (fname, out) in &out_turb {
-            vis_fields.push(ofgpu::io::OutputField::scalar(fname, &out.internal));
-        }
-        vis_fields.push(ofgpu::io::OutputField::scalar("T", &out_t.internal));
+        snap.surface("phi", out_phi, s.phi());
         // SPEC-LIT §166.6: the averages, beside the fields.
-        let averages = ofgpu::monitor::averages_of(monitor, gpu, hm)?;
-        averages.push(&mut foam_fields, &mut vis_fields);
-        let ctx = ofgpu::io::WriteCtx {
-            time,
-            step,
-            name,
-            mesh: hm,
-            cart: self.cart.as_ref(),
-            vox: self.volume.and_then(|v| v.vox()),
-            fields: &vis_fields,
-            foam: &foam_fields,
-        };
-        let mut writers = build_writers(self.case_dir, "buoyant", self.output, ofgpu::io::nvdb::Precision::F32)?;
-        for w in &mut writers {
-            w.write_step(&ctx)?;
-        }
+        ofgpu::monitor::stage_averages(monitor, &mut snap);
+        let (root, formats) = (self.case_dir.to_path_buf(), self.output.to_vec());
+        let target = ofgpu::io::Target::new(step, move || {
+            build_writers(&root, "buoyant", &formats, ofgpu::io::nvdb::Precision::F32)
+        });
+        self.results.hand_over(gpu, snap, vec![target])?;
 
         Ok(out_dir)
     }
@@ -1767,7 +1733,7 @@ fn run_loop(
     f: Fields<'_, '_>,
     hm: &HostMesh,
     sched: &Schedule,
-    writer: &FieldWriter<'_>,
+    writer: &mut FieldWriter<'_>,
     up: Vec3,
     t_ref: Scalar,
 ) -> Result<RunReport> {
@@ -1791,6 +1757,7 @@ fn run_loop(
     let mut progress = Progress::start();
 
     for step in 1..=sched.n_steps {
+        writer.results.check()?;
         done = step;
         let open_step = !sched.transient || step > 1;
 
@@ -1957,13 +1924,15 @@ fn run_loop(
             } else {
                 format_time_name(t as Scalar)
             };
-            let dir = writer.write(gpu, &name, step as usize, t as Scalar, s, &*turb, heat, hm, monitor.as_ref().map(|(m, ..)| &**m))?;
+            let dir = writer.write(gpu, &name, step as usize, t as Scalar, s, &*turb, heat, monitor.as_ref().map(|(m, ..)| &**m))?;
             writes += 1;
             println!("    written to {}", dir.display());
         }
 
         if let Some(interval) = sched.restart_write {
             if (step as u64) % interval == 0 {
+                // No checkpoint of a time whose folder is not whole.
+                writer.results.settle()?;
                 write_restart_checkpoint(
                     gpu,
                     writer.case_dir,
@@ -2171,7 +2140,7 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
     let t0 = Instant::now();
 
     let raw_mesh = read_poly_mesh(&o.case_dir)?;
-    let hm = build_host_mesh(&raw_mesh)?;
+    let hm = std::sync::Arc::new(build_host_mesh(&raw_mesh)?);
     // SPEC-LIT §34.1 (D17-U12 A2): an empty patch on a resolved direction.
     common::refuse_multilayer_empty(&hm)?;
     hm.print_report();
@@ -2202,7 +2171,7 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
     // before a kernel runs; a lattice that cannot be laid is refused here
     // rather than at the first write, and `-permissive` drops only the
     // volume formats.
-    let (output, cart, volume) = common::command_line_volume(&raw_mesh, &hm, &o.output, o.do_write)?;
+    let (output, _, volume) = common::command_line_volume(&raw_mesh, &hm, &o.output, o.do_write)?;
 
     // ---- controls ---------------------------------------------------------
     let mut cc = read_case_controls(&o.case_dir)?;
@@ -2965,15 +2934,14 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
     };
     // SPEC-LIT §58.1 (T20-TRB-02a D1): the extra fields keep their patch types.
     raw_turb.extend(raw_extra);
-    let writer = FieldWriter {
+    let mut writer = FieldWriter {
         case_dir: &o.case_dir,
         raw_u: &raw_u,
         raw_p: &raw_p,
         raw_turb: &raw_turb,
         raw_t: &raw_t,
         output: &output,
-        cart,
-        volume: volume.as_ref(),
+        results: ofgpu::io::Results::new(hm.clone(), volume.map(std::sync::Arc::new), &o.case_dir),
     };
 
     // ---- what will actually run --------------------------------------------
@@ -3153,10 +3121,12 @@ fn run_report(o: &Options) -> Result<Option<ofgpu::cht::flow::EnclosureReport>> 
         },
         &hm,
         &sched,
-        &writer,
+        &mut writer,
         up,
         buoy.t_ref,
     )?;
+    // Every file of the run is on the disk, or the run says why not.
+    writer.results.finish()?;
     if let Some(line) = backend.run_summary() {
         println!("{line}");
     }

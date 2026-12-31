@@ -124,7 +124,9 @@ export async function listTimeDirs(rootAbs: string): Promise<TimeDirInfo[]> {
       const fieldClasses = await listVolFields(abs)
       const fields = Object.keys(fieldClasses).sort()
       if (fields.length === 0) return null
-      const [st, fieldStamps] = await Promise.all([fs.stat(abs), statFields(abs, fields)])
+      // Null: a run that writes this time again has the folder away for a moment; the next look finds it.
+      const [st, fieldStamps] = await Promise.all([fs.stat(abs).catch(() => null), statFields(abs, fields)])
+      if (st === null) return null
       return { name: e.name, value: parseTimeName(e.name), abs, fields, fieldClasses, fieldStamps, mtimeMs: st.mtimeMs }
     }),
   )

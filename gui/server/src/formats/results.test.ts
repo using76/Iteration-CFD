@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from 'vitest'
 import { writeFoamField } from './foam.js'
 import type { RunInfo } from '@cfd/shared'
 import { scanSeries } from '../datasets/manifest.js'
@@ -79,6 +79,18 @@ describe('listTimeDirs / fieldTimeFallback', () => {
     expect(fieldTimeFallback(times, 'p', 2)?.name).toBe('0.5')
     expect(fieldTimeFallback(times, 'p', 99)?.name).toBe('results')
     expect(fieldTimeFallback(times, 'zeta', 3)).toBeNull()
+  })
+
+  // A run that writes a time again renames its folder away and the new one in (SPEC-LIT 44.11).
+  test('a folder that goes away between its listing and its stat is left out, the rest stay', async () => {
+    const real = fs.stat
+    const spy = vi.spyOn(fs, 'stat').mockImplementation(((p: string, ...rest: []) =>
+      path.basename(p) === '0.5' ? Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })) : real(p, ...rest)) as typeof fs.stat)
+    try {
+      expect((await listTimeDirs(root)).map((t) => t.name)).toEqual(['0', '1e-05', 'results'])
+    } finally {
+      spy.mockRestore()
+    }
   })
 })
 

@@ -122,7 +122,7 @@ use std::time::Instant;
 
 use ofgpu::field_ops::{self, FieldKernels};
 use ofgpu::field_setup::{
-    harvest_scalar_field, harvest_vector_field, setup_scalar_field, setup_scalar_field_with,
+    setup_scalar_field, setup_scalar_field_with,
     setup_vector_field_with, validate_wall_rows, BcInputs, NutRoughness, PrghInputs, WallFaces,
 };
 use ofgpu::io::case::{find_start_time, format_time_name, LinearSolverKind, PressureReference};
@@ -540,7 +540,7 @@ fn run(o: &Options) -> Result<()> {
         CaseSource::Dictionary => read_poly_mesh(case)?,
         CaseSource::Json { lowered: l, .. } => case_vof::vof_raw_mesh(l)?,
     };
-    let hm = build_host_mesh(&raw)?;
+    let hm = std::sync::Arc::new(build_host_mesh(&raw)?);
     // SPEC-LIT §34.1 (D17-U12 A2): an empty patch on a resolved direction.
     common::refuse_multilayer_empty(&hm)?;
     hm.print_report();
@@ -573,7 +573,7 @@ fn run(o: &Options) -> Result<()> {
     // before a kernel runs; a lattice that cannot be laid is refused here
     // rather than at the first write, and `-permissive` drops only the
     // volume formats.
-    let (output, cart, volume) = common::command_line_volume(&raw, &hm, &o.output, o.do_write)?;
+    let (output, _, volume) = common::command_line_volume(&raw, &hm, &o.output, o.do_write)?;
 
     // ---- the case ---------------------------------------------------------
     let names = match &source {
@@ -892,7 +892,7 @@ fn run(o: &Options) -> Result<()> {
 
     // `json_t` and `json_turb` are the JSONC case's `T` and closure fields,
     // which the dictionary route reads where it needs them, below.
-    let (mut raw_alpha, mut raw_u, mut raw_p, json_t, json_turb) = match &source {
+    let (raw_alpha, raw_u, raw_p, json_t, json_turb) = match &source {
         CaseSource::Dictionary => {
             let alpha_path = dir.join(&alpha_name);
             if !alpha_path.exists() {
@@ -1029,7 +1029,7 @@ fn run(o: &Options) -> Result<()> {
 
     // SPEC-LIT 20.7: `T`, set up as any scalar field; `raw_t` is the template
     // `write_time` harvests into.
-    let mut raw_t = match vof.temperature_mut() {
+    let raw_t = match vof.temperature_mut() {
         Some(t) => {
             let raw = match json_t {
                 Some(raw) => raw,
@@ -1358,7 +1358,10 @@ fn run(o: &Options) -> Result<()> {
     let clock = Instant::now();
     let mut progress = Progress::start();
 
+    // SPEC-LIT 44.11: the results are written while the steps go on.
+    let mut results = ofgpu::io::Results::new(hm.clone(), volume.map(std::sync::Arc::new), out);
     while t < end_time - no_time(end_time) {
+        results.check()?;
         // Do not step past the end; `free` is the step without it.
         let free = dt;
         dt = step_towards(end_time, t, dt);
@@ -1485,10 +1488,9 @@ fn run(o: &Options) -> Result<()> {
 
         if o.do_write && t + 1e-12 >= next_write {
             write_time(
-                &gpu, &vof, &hm, out, t, &output, cart.as_ref(), volume.as_ref(), &alpha_name,
-                &mut raw_alpha, &mut raw_u, &mut raw_p,
-                turb.as_mut().map(|(t, raws)| (&**t, raws)),
-                raw_t.as_mut(),
+                &gpu, &mut results, &vof, out, t, &output, &alpha_name, &raw_alpha, &raw_u, &raw_p,
+                turb.as_ref().map(|(t, raws)| (&**t, &raws[..])),
+                raw_t.as_ref(),
                 monitor.as_ref(),
             )?;
             next_write += write_interval;
@@ -1496,6 +1498,8 @@ fn run(o: &Options) -> Result<()> {
 
         if let Some(interval) = o.restart_write {
             if step % interval == 0 {
+                // No checkpoint of a time whose folder is not whole.
+                results.settle()?;
                 let more = Carried {
                     turb: turb.as_ref().map(|(m, _)| (&**m, ras.as_ref().expect("RAS").selection.model.name())),
                     start: [liquid0, t_first],
@@ -1596,15 +1600,14 @@ fn run(o: &Options) -> Result<()> {
 
     if o.do_write {
         write_time(
-            &gpu, &vof, &hm, out, t, &output, cart.as_ref(), volume.as_ref(), &alpha_name,
-            &mut raw_alpha, &mut raw_u, &mut raw_p,
-            turb.as_mut().map(|(t, raws)| (&**t, raws)),
-            raw_t.as_mut(),
+            &gpu, &mut results, &vof, out, t, &output, &alpha_name, &raw_alpha, &raw_u, &raw_p,
+            turb.as_ref().map(|(t, raws)| (&**t, &raws[..])),
+            raw_t.as_ref(),
             monitor.as_ref(),
         )?;
     }
-
-    Ok(())
+    // The files of the last writes too: a run that ends well has written all.
+    results.finish()
 }
 
 /// The state SPEC-LIT §166's monitor reads after a step (§166.3's table).
@@ -2012,97 +2015,56 @@ fn write_restart_checkpoint(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn write_time(
+fn write_time<'f>(
     gpu: &Gpu,
-    vof: &Vof<'_>,
-    hm: &HostMesh,
+    results: &mut ofgpu::io::Results,
+    vof: &'f Vof<'_>,
     case: &Path,
     t: f64,
     output: &[OutputFormat],
-    cart: Option<&ofgpu::io::CartesianInfo>,
-    volume: Option<&ofgpu::io::VolumeTarget>,
     alpha_name: &str,
-    raw_alpha: &mut ofgpu::io::fields::RawScalarField,
-    raw_u: &mut ofgpu::io::fields::RawVectorField,
-    raw_p: &mut ofgpu::io::fields::RawScalarField,
+    raw_alpha: &RawScalarField,
+    raw_u: &ofgpu::io::fields::RawVectorField,
+    raw_p: &RawScalarField,
     // SPEC-LIT 20.6: the model and its `0/` templates (k, the dissipation
     // field, nut), written after alpha, U and p_rgh; `None` for a laminar run.
-    turb: Option<(&dyn CoupledTurbulence, &mut Vec<(&'static str, RawScalarField)>)>,
+    turb: Option<(&'f dyn CoupledTurbulence, &[(&'static str, RawScalarField)])>,
     // SPEC-LIT 20.7: `T`'s `0/` template, written after every field above;
     // `None` without the energy equation.
-    raw_t: Option<&mut RawScalarField>,
+    raw_t: Option<&RawScalarField>,
     // SPEC-LIT §166.6: the averages, written last.
-    monitor: Option<&Monitor>,
+    monitor: Option<&'f Monitor>,
 ) -> Result<()> {
     let t = t as Scalar;
     let name = format_time_name(t);
 
-    harvest_scalar_field(gpu, raw_alpha, vof.alpha(), hm)?;
-    harvest_vector_field(gpu, raw_u, vof.u(), hm)?;
-    harvest_scalar_field(gpu, raw_p, vof.p_rgh(), hm)?;
-
-    let raws: &[(&'static str, RawScalarField)] = match turb {
-        Some((model, raws)) => {
-            for (fname, raw) in raws.iter_mut() {
-                let f = model
-                    .output_fields()
-                    .into_iter()
-                    .find(|(n, _)| n == fname)
-                    .map(|(_, f)| f)
-                    .ok_or_else(|| Error::Config(format!("ofgpu-vof: the model has no {fname} field")))?;
-                harvest_scalar_field(gpu, raw, f, hm)?;
-            }
-            &raws[..]
+    let mut snap = ofgpu::io::Snapshot::new(&name, t);
+    snap.scalar(alpha_name, raw_alpha.without_cells(), vof.alpha());
+    snap.vector("U", raw_u.without_cells(), vof.u());
+    snap.scalar("p_rgh", raw_p.without_cells(), vof.p_rgh());
+    if let Some((model, raws)) = turb {
+        for (fname, raw) in raws {
+            let f = model
+                .output_fields()
+                .into_iter()
+                .find(|(n, _)| n == fname)
+                .map(|(_, f)| f)
+                .ok_or_else(|| Error::Config(format!("ofgpu-vof: the model has no {fname} field")))?;
+            snap.scalar(*fname, raw.without_cells(), f);
         }
-        None => &[],
-    };
-    let raw_t: Option<&RawScalarField> = match raw_t {
-        Some(raw) => {
-            let t = vof.temperature().ok_or_else(|| {
-                Error::Config("ofgpu-vof: a T template without the energy equation (SPEC-LIT 20.7)".into())
-            })?;
-            harvest_scalar_field(gpu, raw, t, hm)?;
-            Some(&*raw)
-        }
-        None => None,
-    };
-
-    // One seam call per requested format, replacing what used to be three
-    // scattered `fields::write_*` sites - see `ofgpu::io::writer`.
-    let mut foam_fields = vec![
-        ofgpu::io::FoamField::scalar(alpha_name, raw_alpha),
-        ofgpu::io::FoamField::vector("U", raw_u),
-        ofgpu::io::FoamField::scalar("p_rgh", raw_p),
-    ];
-    let mut vis_fields = vec![
-        ofgpu::io::OutputField::scalar(alpha_name, &raw_alpha.internal),
-        ofgpu::io::OutputField::vector("U", &raw_u.internal),
-        ofgpu::io::OutputField::scalar("p_rgh", &raw_p.internal),
-    ];
-    for (fname, raw) in raws {
-        foam_fields.push(ofgpu::io::FoamField::scalar(fname, raw));
-        vis_fields.push(ofgpu::io::OutputField::scalar(fname, &raw.internal));
     }
     if let Some(raw) = raw_t {
-        foam_fields.push(ofgpu::io::FoamField::scalar("T", raw));
-        vis_fields.push(ofgpu::io::OutputField::scalar("T", &raw.internal));
+        let t = vof.temperature().ok_or_else(|| {
+            Error::Config("ofgpu-vof: a T template without the energy equation (SPEC-LIT 20.7)".into())
+        })?;
+        snap.scalar("T", raw.without_cells(), t);
     }
-    let averages = ofgpu::monitor::averages_of(monitor, gpu, hm)?;
-    averages.push(&mut foam_fields, &mut vis_fields);
-    let ctx = ofgpu::io::WriteCtx {
-        time: t,
-        step: 0,
-        name: &name,
-        mesh: hm,
-        cart,
-        vox: volume.and_then(|v| v.vox()),
-        fields: &vis_fields,
-        foam: &foam_fields,
-    };
-    let mut writers = build_writers(case, "vof", output, ofgpu::io::nvdb::Precision::F32)?;
-    for w in &mut writers {
-        w.write_step(&ctx)?;
-    }
+    ofgpu::monitor::stage_averages(monitor, &mut snap);
+    let (root, formats) = (case.to_path_buf(), output.to_vec());
+    let target = ofgpu::io::Target::new(0, move || {
+        build_writers(&root, "vof", &formats, ofgpu::io::nvdb::Precision::F32)
+    });
+    results.hand_over(gpu, snap, vec![target])?;
 
     println!("  written to {}", case.join(&name).display());
     Ok(())

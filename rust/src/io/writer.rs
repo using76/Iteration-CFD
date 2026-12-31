@@ -48,7 +48,7 @@
 //! name here would be the redefinition SPEC-LIT §0 warns against for a
 //! shared type; an alias documents the reuse instead.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 use crate::io::contract;
@@ -56,7 +56,7 @@ use crate::io::fields::{RawScalarField, RawVectorField};
 use crate::io::output_plan::{IsaacKind, IsaacScaling, IsaacSpec};
 use crate::io::output_types::{FieldValues, OutputField};
 use crate::io::voxelmap::{self, VoxelMap};
-use crate::io::{nvdb, usda, vdb, vtu};
+use crate::io::{nvdb, replace, usda, vdb, vtu};
 use crate::mesh::HostMesh;
 use crate::types::{to_vec3, DVec3};
 use crate::Scalar;
@@ -105,6 +105,9 @@ pub enum FoamPayload<'a> {
     /// one per boundary face (grouped by patch, in `boundary`) - never cell
     /// data. `phi` is the only field this crate writes this way.
     Surface(&'a RawScalarField),
+    /// No field: a file of its own kind, which the function makes at the
+    /// path it is given; the name is the file's under the time folder.
+    File(&'a dyn Fn(&Path) -> Result<()>),
 }
 
 /// One named field, in the shape [`FoamWriter`] writes it.
@@ -130,6 +133,9 @@ impl<'a> FoamField<'a> {
     }
     pub fn surface(name: &'a str, f: &'a RawScalarField) -> Self {
         Self { name, payload: FoamPayload::Surface(f), note: "" }
+    }
+    pub fn file(name: &'a str, write: &'a dyn Fn(&Path) -> Result<()>) -> Self {
+        Self { name, payload: FoamPayload::File(write), note: "" }
     }
 }
 
@@ -169,8 +175,16 @@ pub struct WriteCtx<'a> {
 /// One output format. A driver holds one boxed instance per format named on
 /// `-output`, in the order given, and calls [`ResultWriter::write_step`] on
 /// each, once, every time it used to call the old scattered write sites.
-pub trait ResultWriter {
+/// `Send`, for a run's writers work on a thread of their own
+/// ([`crate::io::background`]).
+pub trait ResultWriter: Send {
     fn write_step(&mut self, ctx: &WriteCtx) -> Result<()>;
+
+    /// Whether it writes the time folder, and with it `ctx.foam` and nothing
+    /// of `ctx.cart`.
+    fn writes_folder(&self) -> bool {
+        false
+    }
 }
 
 // ==========================================================================
@@ -179,25 +193,36 @@ pub trait ResultWriter {
 
 /// Writes `ctx.foam` into an OpenFOAM time directory `case_dir/ctx.name/`,
 /// through the pre-existing field writers - unchanged, so the bytes are
-/// unchanged. See the module doc.
+/// unchanged. See the module doc. The folder is made under another name and
+/// takes its place when it is whole ([`replace::folder`]).
 pub struct FoamWriter {
     case_dir: PathBuf,
+    precision: usize,
 }
 
 impl FoamWriter {
     pub fn new(case_dir: impl Into<PathBuf>) -> Self {
-        Self { case_dir: case_dir.into() }
+        Self { case_dir: case_dir.into(), precision: 6 }
+    }
+
+    /// Significant digits of every field but a surface field (default 6).
+    pub fn with_precision(self, precision: usize) -> Self {
+        Self { precision, ..self }
     }
 }
 
 impl ResultWriter for FoamWriter {
     fn write_step(&mut self, ctx: &WriteCtx) -> Result<()> {
-        let out_dir = self.case_dir.join(ctx.name);
-        std::fs::create_dir_all(&out_dir).map_err(|e| crate::Error::Io {
-            path: out_dir.display().to_string(),
-            source: e,
-        })?;
+        replace::folder(&self.case_dir.join(ctx.name), |out_dir| self.fill(out_dir, ctx))
+    }
 
+    fn writes_folder(&self) -> bool {
+        true
+    }
+}
+
+impl FoamWriter {
+    fn fill(&self, out_dir: &Path, ctx: &WriteCtx) -> Result<()> {
         for f in ctx.foam {
             let path = out_dir.join(f.name);
             match &f.payload {
@@ -205,11 +230,11 @@ impl ResultWriter for FoamWriter {
                     // The precision `write_scalar_field` writes at; without a
                     // note the bytes are its bytes.
                     crate::io::fields::write_scalar_field_noted(
-                        &path, raw, ctx.name, 6, true, f.note,
+                        &path, raw, ctx.name, self.precision, true, f.note,
                     )?;
                 }
                 FoamPayload::Vector(raw) => {
-                    crate::io::fields::write_vector_field(&path, raw, ctx.name)?;
+                    crate::io::fields::write_vector_field_prec(&path, raw, ctx.name, self.precision, true)?;
                 }
                 FoamPayload::Surface(raw) => {
                     // `phi` is written at this build's round-trip precision -
@@ -218,6 +243,7 @@ impl ResultWriter for FoamWriter {
                     // nothing here overrides it.
                     crate::io::fields::write_surface_scalar_field(&path, raw, ctx.name)?;
                 }
+                FoamPayload::File(write) => crate::io::background::write_file(out_dir, f.name, *write)?,
             }
         }
 
@@ -251,11 +277,11 @@ impl ResultWriter for VtuWriter {
     fn write_step(&mut self, ctx: &WriteCtx) -> Result<()> {
         let file_name = format!("{}_{:06}.vtu", self.stem, ctx.step);
         let path = self.dir.join(&file_name);
-        vtu::write_vtu(&path, ctx.mesh, ctx.fields, Some(ctx.time))?;
+        replace::file(&path, |p| vtu::write_vtu(p, ctx.mesh, ctx.fields, Some(ctx.time)))?;
 
         self.series.push((ctx.time, PathBuf::from(file_name)));
         let pvd_path = self.dir.join(format!("{}.pvd", self.stem));
-        vtu::write_pvd(&pvd_path, &self.series)
+        replace::file(&pvd_path, |p| vtu::write_pvd(p, &self.series))
     }
 }
 
@@ -310,11 +336,11 @@ impl ResultWriter for NvdbWriter {
         let path = self.dir.join(format!("{}_{:06}.nvdb", self.stem, ctx.step));
         let Some(cart) = ctx.cart else {
             if let Some(vm) = ctx.vox {
-                return nvdb::write_lattice(&path, vm, ctx.fields, self.precision);
+                return replace::file(&path, |p| nvdb::write_lattice(p, vm, ctx.fields, self.precision));
             }
             return no_lattice("nvdb");
         };
-        nvdb::write(&path, cart, ctx.fields, self.precision)
+        replace::file(&path, |p| nvdb::write(p, cart, ctx.fields, self.precision))
     }
 }
 
@@ -541,24 +567,21 @@ impl ResultWriter for VdbWriter {
         let Some(isaac) = self.isaac.as_mut() else {
             let Some(cart) = ctx.cart else {
                 if let Some(vm) = ctx.vox {
-                    return vdb::write_lattice(&path, vm, ctx.fields, self.precision);
+                    return replace::file(&path, |p| vdb::write_lattice(p, vm, ctx.fields, self.precision));
                 }
                 return no_lattice("vdb");
             };
-            return vdb::write(&path, cart, ctx.fields, self.precision);
+            return replace::file(&path, |p| vdb::write(p, cart, ctx.fields, self.precision));
         };
         let density = isaac.grid(ctx)?;
+        let grids: [(&str, &[f64]); 1] = [("density", &density)];
         match (ctx.cart, ctx.vox) {
             (Some(cart), _) => {
-                vdb::write_with_grids(&path, cart, ctx.fields, &[("density", &density)], self.precision)
+                replace::file(&path, |p| vdb::write_with_grids(p, cart, ctx.fields, &grids, self.precision))
             }
-            (None, Some(vm)) => vdb::write_lattice_with_grids(
-                &path,
-                vm,
-                ctx.fields,
-                &[("density", &density)],
-                self.precision,
-            ),
+            (None, Some(vm)) => {
+                replace::file(&path, |p| vdb::write_lattice_with_grids(p, vm, ctx.fields, &grids, self.precision))
+            }
             (None, None) => no_lattice("vdb"),
         }
     }
@@ -670,7 +693,7 @@ impl ResultWriter for UsdaWriter {
             extent,
             boundary: Some(usda::boundary_surface(ctx.mesh)),
         };
-        usda::write_isaac_scene(&self.path, &scene)
+        replace::file(&self.path, |p| usda::write_isaac_scene(p, &scene))
     }
 }
 
@@ -711,7 +734,7 @@ impl UsdaWriter {
             .collect();
 
         let spec = usda::SceneSpec { volumes, boundary: Some(usda::boundary_surface(ctx.mesh)) };
-        usda::write_usda_scene(&self.path, &spec)
+        replace::file(&self.path, |p| usda::write_usda_scene(p, &spec))
     }
 }
 

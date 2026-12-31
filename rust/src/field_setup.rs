@@ -5822,8 +5822,18 @@ pub fn harvest_scalar_field(
     f: &GpuScalarField,
     m: &HostMesh,
 ) -> Result<()> {
-    out.internal = gpu.download(&f.f)?;
-    let bvals = gpu.download(&f.bf)?;
+    place_scalar_field(out, gpu.download(&f.f)?, &gpu.download(&f.bf)?, m)
+}
+
+/// The part of [`harvest_scalar_field`] after the copy: the values of the
+/// cells and of the boundary faces into `out`.
+pub fn place_scalar_field(
+    out: &mut RawScalarField,
+    cells: Vec<Scalar>,
+    bvals: &[Scalar],
+    m: &HostMesh,
+) -> Result<()> {
+    out.internal = cells;
 
     // A pattern key is expanded into one entry per patch it governs, so the
     // written file names every patch explicitly and can be read back as the
@@ -5849,8 +5859,12 @@ pub fn harvest_vector_field(
     f: &GpuVectorField,
     m: &HostMesh,
 ) -> Result<()> {
-    out.internal = gpu.download(&f.f)?;
-    let bvals = gpu.download(&f.bf)?;
+    place_vector_field(out, gpu.download(&f.f)?, &gpu.download(&f.bf)?, m)
+}
+
+/// [`place_scalar_field`] for a vector field.
+pub fn place_vector_field(out: &mut RawVectorField, cells: Vec<Vec3>, bvals: &[Vec3], m: &HostMesh) -> Result<()> {
+    out.internal = cells;
 
     let expanded = expand_patterns(&out.boundary, &out.boundary_patterns, m)?;
     if let Some(b) = expanded {
@@ -6906,8 +6920,13 @@ pub fn harvest_surface_scalar_field(
     phi: &crate::field::GpuSurfaceScalarField,
     m: &HostMesh,
 ) -> Result<()> {
-    out.internal = gpu.download(&phi.f)?;
-    let bvals = gpu.download(&phi.bf)?;
+    place_surface_scalar_field(out, gpu.download(&phi.f)?, &gpu.download(&phi.bf)?, m);
+    Ok(())
+}
+
+/// The part of [`harvest_surface_scalar_field`] after the copy.
+pub fn place_surface_scalar_field(out: &mut RawScalarField, faces: Vec<Scalar>, bvals: &[Scalar], m: &HostMesh) {
+    out.internal = faces;
 
     // Written fresh every time: a stale entry from a previous harvest would
     // survive into a file whose mesh had changed under it.
@@ -6933,7 +6952,6 @@ pub fn harvest_surface_scalar_field(
     if out.dimensions.is_empty() {
         out.dimensions = "[0 3 -1 0 0 0 0]".to_string();
     }
-    Ok(())
 }
 
 /// The worst continuity error in the mesh, read back from the device.

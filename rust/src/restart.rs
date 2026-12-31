@@ -310,9 +310,13 @@ fn write_f64_array(w: &mut impl Write, path: &Path, values: &[f64]) -> Result<()
 /// Every field's `internal`/`boundary` lengths are checked against its
 /// `kind` and `data`'s cell/face counts before anything is written, so a
 /// caller mistake produces a named error instead of a file nobody can read
-/// back.
+/// back. A checkpoint that stood at `path` stands until the new one is whole
+/// (SPEC-LIT 44.11).
 pub fn write_restart(path: impl AsRef<Path>, data: &RestartData) -> Result<()> {
-    let path = path.as_ref();
+    crate::io::replace::file(path.as_ref(), |p| write_restart_at(p, data))
+}
+
+fn write_restart_at(path: &Path, data: &RestartData) -> Result<()> {
     let file = File::create(path).path(path)?;
     let mut w = BufWriter::new(file);
 

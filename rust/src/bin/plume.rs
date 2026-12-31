@@ -118,11 +118,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use ofgpu::error::IoContext;
 use ofgpu::field::{GpuSurfaceScalarField, GpuVectorField};
 use ofgpu::field_ops::{correct_boundary_conditions_vector, FieldKernels};
 use ofgpu::field_setup::{
-    compute_phi_from_u, harvest_scalar_field, harvest_surface_scalar_field, max_div_phi,
+    compute_phi_from_u, max_div_phi,
     setup_scalar_field, setup_vector_field,
     update_inlet_outlet, wall_coeffs_from_case, NutRoughness, WallFaces,
 };
@@ -698,32 +697,27 @@ struct FieldWriter<'a> {
     /// `controlDict`'s `writePrecision` for k, epsilon, T and nut
     /// ([`read_write_controls`]); phi keeps its round-trip precision.
     precision: usize,
+    /// Writes what [`Self::write`] hands over while the run goes on
+    /// (SPEC-LIT 44.11).
+    results: ofgpu::io::Results,
 }
 
 impl FieldWriter<'_> {
-    fn write(
-        &self,
+    fn write<'f>(
+        &mut self,
         gpu: &Gpu,
         name: &str,
-        model: &PlumeTurbulence<'_>,
-        heat: &ScalarTransport<'_>,
-        phi: &GpuSurfaceScalarField,
-        hm: &HostMesh,
+        time: Scalar,
+        model: &'f PlumeTurbulence<'_>,
+        heat: &'f ScalarTransport<'_>,
+        phi: &'f GpuSurfaceScalarField,
     ) -> Result<PathBuf> {
         let out_dir = self.case_dir.join(name);
-        std::fs::create_dir_all(&out_dir).path(&out_dir)?;
 
         let mut out_k = seed_types(self.raw_k);
         let mut out_e = seed_types(self.raw_e);
         let mut out_t = seed_types(self.raw_t);
         let mut out_nut = RawScalarField::default();
-        let mut out_phi = RawScalarField::default();
-
-        harvest_scalar_field(gpu, &mut out_k, model.k(), hm)?;
-        harvest_scalar_field(gpu, &mut out_e, model.epsilon(), hm)?;
-        harvest_scalar_field(gpu, &mut out_t, heat.field(), hm)?;
-        harvest_scalar_field(gpu, &mut out_nut, model.nut(), hm)?;
-        harvest_surface_scalar_field(gpu, &mut out_phi, phi, hm)?;
 
         out_k.dimensions = "[0 2 -2 0 0 0 0]".to_string();
         out_e.dimensions = "[0 2 -3 0 0 0 0]".to_string();
@@ -737,19 +731,17 @@ impl FieldWriter<'_> {
             self.raw_t.dimensions.clone()
         };
 
-        // SPEC-LIT 13.4.4 (T20-PLM-02): `writePrecision`'s digits; the
-        // `true` is what `write_scalar_field` passes, so 6 is its bytes.
-        let write = |file: &str, f: &RawScalarField| {
-            let p = out_dir.join(file);
-            ofgpu::io::fields::write_scalar_field_prec(&p, f, name, self.precision, true)
-        };
-        write("k", &out_k)?;
-        write("epsilon", &out_e)?;
-        write("T", &out_t)?;
-        write("nut", &out_nut)?;
+        let mut snap = ofgpu::io::Snapshot::new(name, time);
+        snap.scalar("k", out_k, model.k());
+        snap.scalar("epsilon", out_e, model.epsilon());
+        snap.scalar("T", out_t, heat.field());
+        snap.scalar("nut", out_nut, model.nut());
         // The flux this run was driven by, so a restart reproduces it exactly
         // instead of re-deriving one - SPEC-LIT §5.1.
-        ofgpu::io::fields::write_surface_scalar_field(&out_dir.join("phi"), &out_phi, name)?;
+        snap.surface("phi", RawScalarField::default(), phi);
+        // SPEC-LIT 13.4.4 (T20-PLM-02): `writePrecision`'s digits.
+        let foam = ofgpu::io::FoamWriter::new(self.case_dir).with_precision(self.precision);
+        self.results.hand_over(gpu, snap, vec![ofgpu::io::Target::new(0, move || Ok(vec![Box::new(foam)]))])?;
 
         Ok(out_dir)
     }
@@ -1296,7 +1288,7 @@ fn run_transient(
     flow: &FlowState,
     hm: &HostMesh,
     tr: &Transient,
-    writer: &FieldWriter<'_>,
+    writer: &mut FieldWriter<'_>,
 ) -> Result<TransientReport> {
     // Without -graph nothing is ever captured, so "warm-up" is the whole run.
     let warmup = if tr.graph {
@@ -1314,6 +1306,7 @@ fn run_transient(
     let mut progress = Progress::start();
 
     for step in 1..=tr.n_steps {
+        writer.results.check()?;
         // A capture executes nothing, so the step it happens on is advanced by
         // the replay immediately below - exactly as in the steady path.
         if tr.graph && graph.is_none() && step > warmup {
@@ -1392,7 +1385,7 @@ fn run_transient(
             } else {
                 format_time_name(t as Scalar)
             };
-            let dir = writer.write(gpu, &name, model, heat, flow.phi, hm)?;
+            let dir = writer.write(gpu, &name, t as Scalar, model, heat, flow.phi)?;
             writes += 1;
             println!("    written to {}", dir.display());
         }
@@ -1472,7 +1465,7 @@ fn run(o: &Options) -> Result<()> {
     let t0 = Instant::now();
 
     let raw_mesh = read_poly_mesh(&o.case_dir)?;
-    let hm = build_host_mesh(&raw_mesh)?;
+    let hm = std::sync::Arc::new(build_host_mesh(&raw_mesh)?);
     // SPEC-LIT §34.1 (D17-U12 A2): an empty patch on a resolved direction.
     common::refuse_multilayer_empty(&hm)?;
     hm.print_report();
@@ -1746,12 +1739,13 @@ fn run(o: &Options) -> Result<()> {
     model.initialise(&gpu, &flow)?;
     heat.initialise(&gpu)?;
 
-    let writer = FieldWriter {
+    let mut writer = FieldWriter {
         case_dir: &o.case_dir,
         raw_k: &raw_k,
         raw_e: &raw_e,
         raw_t: &raw_t,
         precision: wc.precision,
+        results: ofgpu::io::Results::new(hm.clone(), None, &o.case_dir),
     };
 
     // ---- transient: device only between writes ----------------------------
@@ -1820,7 +1814,9 @@ fn run(o: &Options) -> Result<()> {
         }
         println!();
 
-        let rep = run_transient(&gpu, &mut model, &mut heat, &flow, &hm, &tr, &writer)?;
+        let rep = run_transient(&gpu, &mut model, &mut heat, &flow, &hm, &tr, &mut writer)?;
+        // Every file of the run is on the disk, or the run says why not.
+        writer.results.finish()?;
 
         // Volume weighting is mass weighting at constant density, so this is
         // the mean a reader can compare against the inlet value: with a
@@ -1892,7 +1888,8 @@ fn run(o: &Options) -> Result<()> {
         } else {
             o.write_time.clone()
         };
-        let out_dir = writer.write(&gpu, &wt, &model, &heat, &phi, &hm)?;
+        let out_dir = writer.write(&gpu, &wt, 0.0, &model, &heat, &phi)?;
+        writer.results.finish()?;
         println!("written to {}", out_dir.display());
     }
 

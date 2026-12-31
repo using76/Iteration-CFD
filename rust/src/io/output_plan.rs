@@ -42,6 +42,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
+use crate::io::background::{SharedWriters, Target};
 use crate::io::case_json::{JsonIsaac, JsonLattice, JsonOutput};
 use crate::io::contract;
 use crate::io::nvdb::Precision;
@@ -1077,10 +1078,15 @@ impl OutputPlan {
 //  SPEC-LIT §44.4 - the pipeline a driver runs
 // ==========================================================================
 
+fn share(writers: Vec<Box<dyn ResultWriter>>) -> SharedWriters {
+    std::sync::Arc::new(std::sync::Mutex::new(writers))
+}
+
 /// One scheduled group of writers, with its own field selection.
 struct Stage {
     label: &'static str,
-    writers: Vec<Box<dyn ResultWriter>>,
+    /// Shared with the thread that writes ([`crate::io::background`]).
+    writers: SharedWriters,
     formats: Vec<OutputFormat>,
     interval: f64,
     next: f64,
@@ -1152,7 +1158,7 @@ impl OutputPipeline {
         Ok(Self {
             stages: vec![Stage {
                 label: "output",
-                writers,
+                writers: share(writers),
                 formats: formats.to_vec(),
                 interval: write_interval.max(0.0),
                 next: write_interval.max(0.0),
@@ -1176,7 +1182,7 @@ impl OutputPipeline {
         if let Some(v) = &plan.vis {
             stages.push(Stage {
                 label: "visualisation",
-                writers: build_writers_isaac(root, stem, &v.formats, v.precision, v.isaac.as_ref())?,
+                writers: share(build_writers_isaac(root, stem, &v.formats, v.precision, v.isaac.as_ref())?),
                 formats: v.formats.clone(),
                 interval: v.interval,
                 next: v.interval,
@@ -1188,7 +1194,7 @@ impl OutputPipeline {
         if let Some(e) = &plan.exact {
             stages.push(Stage {
                 label: "exact",
-                writers: build_writers(root, stem, &e.formats, Precision::F32)?,
+                writers: share(build_writers(root, stem, &e.formats, Precision::F32)?),
                 formats: e.formats.clone(),
                 interval: e.interval,
                 next: e.interval,
@@ -1249,13 +1255,31 @@ impl OutputPipeline {
                 fields: &selected,
                 foam: ctx.foam,
             };
-            for w in &mut stage.writers {
+            for w in stage.writers.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
                 w.write_step(&sub)?;
             }
             stage.count += 1;
             wrote = true;
         }
         Ok(wrote)
+    }
+
+    /// [`Self::write`]'s schedule for [`crate::io::Results`]: the stages that
+    /// are due at `t`, or all of them with `force`, each counted as written.
+    pub fn due(&mut self, t: f64, force: bool) -> Vec<Target> {
+        let mut out = Vec::new();
+        for stage in &mut self.stages {
+            if stage.take(t) || force {
+                out.push(Target {
+                    writers: stage.writers.clone(),
+                    step: stage.count,
+                    fields: stage.fields.clone(),
+                    make: None,
+                });
+                stage.count += 1;
+            }
+        }
+        out
     }
 
     /// The checkpoint series, when the case asked for one.
