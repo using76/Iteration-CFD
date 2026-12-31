@@ -28,7 +28,7 @@
 //!
 //! Host only, f64 in both builds. Nothing here launches a kernel.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::error::{Error, Result};
 
@@ -310,7 +310,9 @@ pub fn patch_geometry(points: &[V3], faces: &[&[usize]]) -> PatchGeometry {
     let mut area = 0.0;
     let mut moment = [0.0; 3];
     let mut sv = [0.0; 3];
-    let mut edges: HashMap<(usize, usize), u32> = HashMap::new();
+    // In the order of the points: a `HashMap` has another order in every run,
+    // and the sum of the lengths below another last digit with it.
+    let mut edges: BTreeMap<(usize, usize), u32> = BTreeMap::new();
     for f in faces {
         let n = f.len();
         if n < 3 {

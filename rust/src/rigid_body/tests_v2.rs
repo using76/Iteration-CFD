@@ -229,6 +229,24 @@ fn the_plume_and_its_refusal_meet_their_closed_forms() {
     assert!(norm(sub(pg.centroid, [1.0, 0.5, 0.0])) <= 1e-15);
 }
 
+/// The outline of a patch is summed in one order: a jet's hydraulic diameter,
+/// and with it the whole run, has the same last digit every time.
+#[test]
+fn a_patchs_outline_is_the_same_number_every_time() {
+    let n = 24;
+    let pts: Vec<V3> = (0..n)
+        .map(|i| {
+            let a = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+            [(1.0 + 0.1 * (3.0 * a).sin()) * a.cos(), a.sin(), 0.0]
+        })
+        .collect();
+    let face: Vec<usize> = (0..pts.len()).collect();
+    let first = patch_geometry(&pts, &[&face[..]]).perimeter;
+    for _ in 0..200 {
+        assert_eq!(patch_geometry(&pts, &[&face[..]]).perimeter.to_bits(), first.to_bits());
+    }
+}
+
 /// The minimum-jerk reference (SPEC-LIT 161.14): zero rate and acceleration
 /// at both ends of a segment, the waypoints themselves at their times, the
 /// shortest rotation between them, a rate and an acceleration that are the
